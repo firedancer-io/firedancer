@@ -111,7 +111,7 @@ shred0( fd_repair_t *     repair,
   memcpy( buf+FD_SHRED_DATA_HEADER_SZ, ser, sz );
 
   fd_shred_t * shred = (fd_shred_t *)buf;
-  shred->variant          = fd_shred_variant( FD_SHRED_TYPE_MERKLE_DATA, 6 );
+  shred->variant          = fd_shred_variant( FD_SHRED_TYPE_MERKLE_DATA_CHAINED, 6 );
   shred->slot             = slot;
   shred->idx              = 0U;
   shred->data.parent_off  = (ushort)( slot-parent_slot );
@@ -150,7 +150,7 @@ shred_up( fd_repair_t *     repair,
   }
 
   fd_shred_t * shred = (fd_shred_t *)buf;
-  shred->variant          = fd_shred_variant( FD_SHRED_TYPE_MERKLE_DATA, 6 );
+  shred->variant          = fd_shred_variant( FD_SHRED_TYPE_MERKLE_DATA_CHAINED, 6 );
   shred->slot             = slot;
   shred->idx              = fec_idx*FD_FEC_SHRED_CNT;
   shred->fec_set_idx      = fec_idx*FD_FEC_SHRED_CNT;
@@ -1131,7 +1131,7 @@ test_repair_blk_treap( void ) {
   FD_TEST( role( repair, e3 )==ROLE_EAGER && pop( repair, ROLE_EAGER )==e3 );
   fd_shred_t shred[1]; memset( shred, 0, sizeof(fd_shred_t) );
   shred->slot = 3UL; shred->idx = 2U*FD_FEC_SHRED_CNT; shred->data.parent_off = 3;
-  shred->variant = fd_shred_variant( FD_SHRED_TYPE_MERKLE_DATA, 6 ); shred->data.size = (ushort)FD_SHRED_DATA_HEADER_SZ; /* header only, no payload */
+  shred->variant = fd_shred_variant( FD_SHRED_TYPE_MERKLE_DATA_CHAINED, 6 ); shred->data.size = (ushort)FD_SHRED_DATA_HEADER_SZ; /* header only, no payload */
   fd_repair_shred_insert( repair, shred, &m32, 77L );
   FD_TEST( queued( repair, e3 ) && e3->eager_ts==77L && e3->rcvd_fec_cnt==3U );
   pop( repair, ROLE_EAGER );
@@ -1301,7 +1301,7 @@ test_eager_bit( void ) {
   FD_TEST( fin && fin!=e1 && e1->eager && queued( repair, e1 ) ); check_eager( repair, e1 ); check_eager( repair, fin ); /* still repaired by position */
   fd_shred_t shred[1]; memset( shred, 0, sizeof(fd_shred_t) );
   shred->slot = 1UL; shred->idx = 2U*FD_FEC_SHRED_CNT; shred->data.parent_off = 1;
-  shred->variant = fd_shred_variant( FD_SHRED_TYPE_MERKLE_DATA, 6 ); shred->data.size = (ushort)FD_SHRED_DATA_HEADER_SZ; /* header only, no payload */
+  shred->variant = fd_shred_variant( FD_SHRED_TYPE_MERKLE_DATA_CHAINED, 6 ); shred->data.size = (ushort)FD_SHRED_DATA_HEADER_SZ; /* header only, no payload */
   fd_repair_shred_insert( repair, shred, &m12, 0L );                            /* turbine moves its limit */
   FD_TEST( e1->rcvd_fec_cnt==3U && queued( repair, e1 ) ); check_eager( repair, e1 );
 
@@ -3477,7 +3477,7 @@ test_up_rules( void ) {
   FD_STORE( ulong,  ser+off, 0UL );                             off += sizeof(ulong);
   memcpy( ser+off, root.uc, sizeof(fd_mr32_t) );                off += sizeof(fd_mr32_t);
   fd_shred_t * shred = (fd_shred_t *)buf;
-  shred->variant         = fd_shred_variant( FD_SHRED_TYPE_MERKLE_DATA, 6 );
+  shred->variant         = fd_shred_variant( FD_SHRED_TYPE_MERKLE_DATA_CHAINED, 6 );
   shred->slot            = 4UL;
   shred->data.parent_off = 2;
   shred->data.size       = (ushort)( FD_SHRED_DATA_HEADER_SZ+off );

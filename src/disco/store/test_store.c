@@ -706,7 +706,7 @@ disk_make_shred( uchar buf[ FD_SHRED_MAX_SZ ],
                  uchar marker ) {
   fd_memset( buf, 0, FD_SHRED_MAX_SZ );
   fd_shred_t * shred = fd_type_pun( buf );
-  shred->variant   = fd_shred_variant( FD_SHRED_TYPE_LEGACY_DATA, 0 );
+  shred->variant   = fd_shred_variant( FD_SHRED_TYPE_MERKLE_DATA_CHAINED, 0 );
   shred->slot      = slot;
   shred->idx       = idx;
   shred->data.size = (ushort)(FD_SHRED_DATA_HEADER_SZ+1UL);
@@ -748,7 +748,7 @@ test_disk_query_highest( fd_wksp_t * wksp ) {
   uchar buf[ FD_SHRED_MAX_SZ ];
   fd_memset( buf, 0, sizeof(buf) );
   fd_shred_t * shred = (fd_shred_t *)fd_type_pun( buf );
-  shred->variant   = fd_shred_variant( FD_SHRED_TYPE_LEGACY_DATA, 0 );
+  shred->variant   = fd_shred_variant( FD_SHRED_TYPE_MERKLE_DATA_CHAINED, 0 );
   shred->slot      = 42UL;
   shred->idx       = 3U;
   shred->data.size = (ushort)FD_SHRED_DATA_HEADER_SZ;
@@ -780,7 +780,7 @@ test_disk_query_highest( fd_wksp_t * wksp ) {
   ulong first_tag = raw_entry->tag;
 
   fd_memset( buf, 0, sizeof(buf) );
-  shred->variant   = fd_shred_variant( FD_SHRED_TYPE_LEGACY_DATA, 0 );
+  shred->variant   = fd_shred_variant( FD_SHRED_TYPE_MERKLE_DATA_CHAINED, 0 );
   shred->slot      = 43UL;
   shred->idx       = 3U;
   shred->data.size = (ushort)FD_SHRED_DATA_HEADER_SZ;
@@ -1016,7 +1016,7 @@ test_disk_concurrent_writes( fd_wksp_t * wksp ) {
   for( ulong tile_idx=0UL; tile_idx<tile_cnt; tile_idx++ ) {
     fd_memset( disk_concurrent_shred[ tile_idx ], 0, FD_SHRED_MAX_SZ );
     fd_shred_t * shred = fd_type_pun( disk_concurrent_shred[ tile_idx ] );
-    shred->variant   = fd_shred_variant( FD_SHRED_TYPE_LEGACY_DATA, 0 );
+    shred->variant   = fd_shred_variant( FD_SHRED_TYPE_MERKLE_DATA_CHAINED, 0 );
     shred->slot      = 100UL + tile_idx;
     shred->idx       = 0U;
     shred->data.size = (ushort)FD_SHRED_DATA_HEADER_SZ;
@@ -1208,7 +1208,7 @@ test_disk_lazy_highest( fd_wksp_t * wksp ) {
   for( ulong i=0UL; i<3UL; i++ ) {
     fd_memset( buf, 0, sizeof(buf) );
     fd_shred_t * shred = fd_type_pun( buf );
-    shred->variant   = fd_shred_variant( FD_SHRED_TYPE_LEGACY_DATA, 0 );
+    shred->variant   = fd_shred_variant( FD_SHRED_TYPE_MERKLE_DATA_CHAINED, 0 );
     shred->slot      = slots[i];
     shred->idx       = idxs[i];
     shred->data.size = (ushort)FD_SHRED_DATA_HEADER_SZ;
@@ -1249,7 +1249,7 @@ test_disk_collision_eviction( fd_wksp_t * wksp ) {
   for( ulong i=0UL; i<3UL; i++ ) {
     fd_memset( buf, 0, sizeof(buf) );
     fd_shred_t * shred = (fd_shred_t *)fd_type_pun( buf );
-    shred->variant   = fd_shred_variant( FD_SHRED_TYPE_LEGACY_DATA, 0 );
+    shred->variant   = fd_shred_variant( FD_SHRED_TYPE_MERKLE_DATA_CHAINED, 0 );
     shred->slot      = fd_shredb_key_slot( keys[ i ] );
     shred->idx       = fd_shredb_key_shred_idx( keys[ i ] );
     shred->data.size = (ushort)(FD_SHRED_DATA_HEADER_SZ+1UL);
@@ -1268,12 +1268,12 @@ test_disk_collision_eviction( fd_wksp_t * wksp ) {
      entry copy past either its source or destination buffer. */
   fd_memset( buf, 0, sizeof(buf) );
   fd_shred_t * oversized = (fd_shred_t *)fd_type_pun( buf );
-  oversized->variant   = fd_shred_variant( FD_SHRED_TYPE_LEGACY_DATA, 0 );
+  oversized->variant   = fd_shred_variant( FD_SHRED_TYPE_MERKLE_DATA_CHAINED, 0 );
   oversized->slot      = 9UL;
   oversized->idx       = 0U;
   oversized->data.size = USHRT_MAX;
   FD_TEST( disk_insert( store, disk_fd, oversized )==FD_STORE_DISK_INSERT_SUCCESS );
-  FD_TEST( fd_store_disk_query( store, disk_fd, 9UL, 0U, out )==(int)FD_SHRED_MAX_SZ );
+  FD_TEST( fd_store_disk_query( store, disk_fd, 9UL, 0U, out )==(int)FD_SHRED_MIN_SZ );
 
   /* A busy ring cell consumes a ticket so the next insert can try a
      different cell. */

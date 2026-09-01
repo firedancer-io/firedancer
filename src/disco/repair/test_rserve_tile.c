@@ -310,7 +310,7 @@ make_shred( uchar buf[ FD_SHRED_MAX_SZ ],
             uchar marker ) {
   fd_memset( buf, 0, FD_SHRED_MAX_SZ );
   fd_shred_t * shred = fd_type_pun( buf );
-  shred->variant   = fd_shred_variant( FD_SHRED_TYPE_LEGACY_DATA, 0 );
+  shred->variant   = fd_shred_variant( FD_SHRED_TYPE_MERKLE_DATA_CHAINED, 0 );
   shred->slot      = slot;
   shred->idx       = idx;
   shred->data.size = (ushort)(FD_SHRED_DATA_HEADER_SZ+1UL);

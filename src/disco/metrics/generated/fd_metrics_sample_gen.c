@@ -1392,7 +1392,7 @@ static fd_metrics_sample_field_t const fields_execle[ 247 ] = {
   { 0, 0U, FD_METRICS_SAMPLE_CLOSE, NULL, 0UL },
 };
 
-static fd_metrics_sample_field_t const fields_shred[ 177 ] = {
+static fd_metrics_sample_field_t const fields_shred[ 176 ] = {
   { FD_METRICS_GAUGE_TILE_PID_OFF, 8U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_GAUGE_TILE_TID_OFF, 9U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_GAUGE_TILE_LAST_CPU_INDEX_OFF, 10U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
@@ -1541,7 +1541,6 @@ static fd_metrics_sample_field_t const fields_shred[ 177 ] = {
   { 0, 0U, FD_METRICS_SAMPLE_CLOSE, NULL, 0UL },
   { FD_METRICS_COUNTER_SHRED_FEC_INCOMPLETE_EVICTED_OFF, 34U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_SHRED_INITIAL_REJECTED_OFF, 35U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
-  { FD_METRICS_COUNTER_SHRED_UNCHAINED_REJECTED_OFF, 36U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_SHRED_FEC_FATAL_REJECTED_OFF, 37U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_SHRED_REPAIR_NONCE_FAILED_OFF, 38U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_SHRED_REPAIR_RX_OFF, 39U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
@@ -4844,7 +4843,7 @@ fd_metrics_sample_schema_t const fd_metrics_sample_tiles[] = {
   { "resolv", 29U, fields_resolv, 81UL, 915UL },
   { "pack", 30U, fields_pack, 316UL, 3355UL },
   { "execle", 31U, fields_execle, 247UL, 2599UL },
-  { "shred", 32U, fields_shred, 177UL, 1962UL },
+  { "shred", 32U, fields_shred, 176UL, 1950UL },
   { "accdb", 33U, fields_accdb, 132UL, 1361UL },
   { "replay", 34U, fields_replay, 307UL, 3296UL },
   { "repair", 66U, fields_repair, 158UL, 1769UL },
