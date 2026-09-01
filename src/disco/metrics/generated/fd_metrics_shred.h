@@ -31,7 +31,6 @@ enum {
   FD_METRICS_COUNTER_SHRED_PROCESSED_COMPLETED_OFF,
   FD_METRICS_COUNTER_SHRED_FEC_INCOMPLETE_EVICTED_OFF,
   FD_METRICS_COUNTER_SHRED_INITIAL_REJECTED_OFF,
-  FD_METRICS_COUNTER_SHRED_UNCHAINED_REJECTED_OFF,
   FD_METRICS_COUNTER_SHRED_FEC_FATAL_REJECTED_OFF,
   FD_METRICS_COUNTER_SHRED_REPAIR_NONCE_FAILED_OFF,
   FD_METRICS_COUNTER_SHRED_REPAIR_RX_OFF,
@@ -89,7 +88,7 @@ enum {
 
 #define FD_METRICS_COUNTER_SHRED_PROCESSED_NAME "shred_processed"
 #define FD_METRICS_COUNTER_SHRED_PROCESSED_TYPE (FD_METRICS_TYPE_COUNTER)
-#define FD_METRICS_COUNTER_SHRED_PROCESSED_DESC "Shreds assigned to this tile that passed the initial parse and chained check, by processing result, plus received frags that failed the initial parse; InitialRejected and FecFatalRejected are subsets of Rejected"
+#define FD_METRICS_COUNTER_SHRED_PROCESSED_DESC "Shreds assigned to this tile that passed the initial parse, by processing result, plus received frags that failed the initial parse; InitialRejected and FecFatalRejected are subsets of Rejected"
 #define FD_METRICS_COUNTER_SHRED_PROCESSED_CVT  (FD_METRICS_CONVERTER_NONE)
 #define FD_METRICS_COUNTER_SHRED_PROCESSED_CNT  (9UL)
 
@@ -102,11 +101,6 @@ enum {
 #define FD_METRICS_COUNTER_SHRED_INITIAL_REJECTED_TYPE (FD_METRICS_TYPE_COUNTER)
 #define FD_METRICS_COUNTER_SHRED_INITIAL_REJECTED_DESC "Shreds rejected before any resources were allocated for the FEC set"
 #define FD_METRICS_COUNTER_SHRED_INITIAL_REJECTED_CVT  (FD_METRICS_CONVERTER_NONE)
-
-#define FD_METRICS_COUNTER_SHRED_UNCHAINED_REJECTED_NAME "shred_unchained_rejected"
-#define FD_METRICS_COUNTER_SHRED_UNCHAINED_REJECTED_TYPE (FD_METRICS_TYPE_COUNTER)
-#define FD_METRICS_COUNTER_SHRED_UNCHAINED_REJECTED_DESC "Shreds rejected because they're not chained merkle shreds"
-#define FD_METRICS_COUNTER_SHRED_UNCHAINED_REJECTED_CVT  (FD_METRICS_CONVERTER_NONE)
 
 #define FD_METRICS_COUNTER_SHRED_FEC_FATAL_REJECTED_NAME "shred_fec_fatal_rejected"
 #define FD_METRICS_COUNTER_SHRED_FEC_FATAL_REJECTED_TYPE (FD_METRICS_TYPE_COUNTER)
@@ -159,7 +153,7 @@ enum {
 #define FD_METRICS_COUNTER_SHRED_STORE_FEC_SYNC_SPILLED_BYTES_DESC "FEC payload bytes the shred tile spilled to the store synchronously"
 #define FD_METRICS_COUNTER_SHRED_STORE_FEC_SYNC_SPILLED_BYTES_CVT  (FD_METRICS_CONVERTER_NONE)
 
-#define FD_METRICS_SHRED_TOTAL (29UL)
+#define FD_METRICS_SHRED_TOTAL (28UL)
 extern const fd_metrics_meta_t FD_METRICS_SHRED[FD_METRICS_SHRED_TOTAL];
 
 #endif /* HEADER_fd_src_disco_metrics_generated_fd_metrics_shred_h */

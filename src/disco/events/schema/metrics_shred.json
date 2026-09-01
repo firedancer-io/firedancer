@@ -228,7 +228,7 @@
         },
         "processed": {
             "type": "Tuple",
-            "description": "Shreds assigned to this tile that passed the initial parse and chained check, by processing result, plus received frags that failed the initial parse; InitialRejected and FecFatalRejected are subsets of Rejected",
+            "description": "Shreds assigned to this tile that passed the initial parse, by processing result, plus received frags that failed the initial parse; InitialRejected and FecFatalRejected are subsets of Rejected",
             "aliases": {
                 "all": ["own_leader_echoed", "leader_unknown", "parse_failed", "equivocated", "rejected", "ignored", "duplicate", "accepted", "completed"]
             },
@@ -246,7 +246,7 @@
         },
         "fec_incomplete_evicted":       { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Incomplete FEC sets evicted from the resolver to make room for new ones" },
         "initial_rejected":             { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Shreds rejected before any resources were allocated for the FEC set" },
-        "unchained_rejected":           { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Shreds rejected because they're not chained merkle shreds" },
+        "unchained_rejected":           { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Shreds rejected because they're not chained merkle shreds", "deprecated": true },
         "fec_fatal_rejected":           { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "FEC sets rejected for reasons that cause the whole FEC set to become invalid" },
         "repair_nonce_failed":          { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Shreds that looked like repair responses but had an incorrect nonce" },
         "repair_rx":                    { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Repair shreds received" },

@@ -594,11 +594,6 @@ fd_fec_resolver_add_shred( fd_fec_resolver_t         * resolver,
     }
   }
 
-  if( FD_UNLIKELY( !fd_shred_is_chained( shred_type ) ) ) {
-    /* Reject any legacy and unchained shreds */
-    return FD_FEC_RESOLVER_SHRED_REJECTED;
-  }
-
   /* For the purposes of the shred header, tree_depth means the number
      of nodes, counting the leaf but excluding the root.  For bmtree,
      depth means the number of layers, which counts both. */

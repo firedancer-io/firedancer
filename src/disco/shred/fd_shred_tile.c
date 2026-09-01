@@ -264,7 +264,6 @@ typedef struct {
     fd_histf_t fec_fallback_write_timing[ 1 ];
     ulong shred_processing_result[ FD_FEC_RESOLVER_ADD_SHRED_RETVAL_CNT+FD_SHRED_ADD_SHRED_EXTRA_RETVAL_CNT ];
     ulong invalid_block_id_cnt;
-    ulong shred_rejected_unchained_cnt;
     ulong repair_rcv_cnt;
     ulong repair_rcv_bytes;
     ulong turbine_rcv_cnt;
@@ -403,7 +402,6 @@ metrics_write( fd_shred_ctx_t * ctx ) {
   FD_MCNT_SET  ( SHRED, STORE_FEC_SYNC_SPILLED_BYTES,        ctx->metrics->fec_fallback_write_bytes               );
 
   FD_MCNT_SET  ( SHRED, PARENT_BLOCK_ID_ZEROED, ctx->metrics->invalid_block_id_cnt         );
-  FD_MCNT_SET  ( SHRED, UNCHAINED_REJECTED,     ctx->metrics->shred_rejected_unchained_cnt );
 
   FD_MCNT_ENUM_COPY( SHRED, PROCESSED,      ctx->metrics->shred_processing_result      );
 }
@@ -786,14 +784,6 @@ alpenglow_marker:
       ctx->metrics->turbine_rcv_cnt++;
       ctx->metrics->turbine_rcv_bytes += sz;
     }
-
-    /* Drop unchained merkle shreds */
-    int is_unchained = !fd_shred_is_chained( fd_shred_type( shred->variant ) );
-    if( FD_UNLIKELY( is_unchained ) ) {
-      ctx->metrics->shred_rejected_unchained_cnt++;
-      ctx->skip_frag = 1;
-      return;
-    };
 
     fd_memcpy( ctx->shred_buffer, dcache_entry+hdr_sz, sz-hdr_sz );
     ctx->shred_buffer_sz = sz-hdr_sz;
@@ -1190,9 +1180,7 @@ after_frag( fd_shred_ctx_t *    ctx,
                      shred->version==ctx->shredder->shred_version &&
                      shred->slot>ctx->future_slot &&
                      ctx->new_root<ULONG_MAX &&
-                     shred->slot>=ctx->new_root+ctx->slot_max &&
-                     fd_shred_type( shred->variant )!=FD_SHRED_TYPE_LEGACY_DATA &&
-                     fd_shred_type( shred->variant )!=FD_SHRED_TYPE_LEGACY_CODE ) ) {
+                     shred->slot>=ctx->new_root+ctx->slot_max ) ) {
       fd_bmtree_node_t root[1];
       int signed_ = fd_shred_merkle_root( shred, ctx->bmtree_mem, root ) &&
                     FD_ED25519_SUCCESS==fd_ed25519_verify( root->hash, FD_SHRED_MERKLE_ROOT_SZ, shred->signature, slot_leader->uc, ctx->sha512 );
@@ -1522,7 +1510,6 @@ unprivileged_init( fd_topo_t const *      topo,
   fd_histf_join( fd_metrics_histf_new_ns( ctx->metrics->fec_fallback_write_timing, FD_MHIST_EDGES_NS( SHRED, STORE_FEC_SYNC_SPILL_DURATION_NANOS ) ) );
   memset( ctx->metrics->shred_processing_result, '\0', sizeof(ctx->metrics->shred_processing_result) );
   ctx->metrics->invalid_block_id_cnt         = 0UL;
-  ctx->metrics->shred_rejected_unchained_cnt = 0UL;
   ctx->metrics->repair_rcv_cnt               = 0UL;
   ctx->metrics->repair_rcv_bytes             = 0UL;
   ctx->metrics->turbine_rcv_cnt              = 0UL;
