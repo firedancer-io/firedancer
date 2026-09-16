@@ -135,7 +135,8 @@ typedef int
 #define FD_SBPF_SYSCALL_SHA512          (0x04U)
 #define FD_SBPF_SYSCALL_BIG_MOD_EXP     (0x08U)
 #define FD_SBPF_SYSCALL_MULTI3          (0x10U)
-#define FD_SBPF_SYSCALL_ALL             (0x1fU)
+#define FD_SBPF_SYSCALL_GET_LEADER      (0x20U)
+#define FD_SBPF_SYSCALL_ALL             (0x3fU)
 
 /* FD_SBPF_SYSCALLS lists all syscalls as
    X( murmur3_32(name), name, VM handler, gate ).
@@ -168,6 +169,7 @@ typedef int
   X( 0x188a0031U, "sol_get_last_restart_slot",             fd_vm_syscall_sol_get_last_restart_slot_sysvar,      FD_SBPF_SYSCALL_BASE            ) \
   X( 0x13c1b505U, "sol_get_sysvar",                        fd_vm_syscall_sol_get_sysvar,                        FD_SBPF_SYSCALL_BASE            ) \
   X( 0x5be92f4aU, "sol_get_epoch_stake",                   fd_vm_syscall_sol_get_epoch_stake,                   FD_SBPF_SYSCALL_BASE            ) \
+  X( 0x5ac11466U, "sol_get_leader",                        fd_vm_syscall_sol_get_leader,                        FD_SBPF_SYSCALL_GET_LEADER      ) \
   X( 0x717cc4a3U, "sol_memcpy_",                           fd_vm_syscall_sol_memcpy,                            FD_SBPF_SYSCALL_BASE            ) \
   X( 0x434371f8U, "sol_memmove_",                          fd_vm_syscall_sol_memmove,                           FD_SBPF_SYSCALL_BASE            ) \
   X( 0x5fdcde31U, "sol_memcmp_",                           fd_vm_syscall_sol_memcmp,                            FD_SBPF_SYSCALL_BASE            ) \

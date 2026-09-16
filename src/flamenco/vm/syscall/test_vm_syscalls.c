@@ -1,7 +1,10 @@
 #include "fd_vm_syscall.h"
 #include "../test_vm_util.h"
 #include "../../runtime/fd_bank.h"
+#include "../../runtime/fd_runtime_helpers.h"
+#include "../../runtime/fd_runtime_stack_tmpl.h"
 #include "../../../ballet/murmur3/fd_murmur3.h"
+#include "../../features/fd_features.h"
 
 #include <stdlib.h> // ARM64: malloc(3), free(3)
 
@@ -15,6 +18,7 @@ test_vm_syscall_sysvar_errors( fd_vm_t * vm ) {
     fd_vm_syscall_sol_get_rent_sysvar,
     fd_vm_syscall_sol_get_last_restart_slot_sysvar,
     fd_vm_syscall_sol_get_epoch_rewards_sysvar,
+    fd_vm_syscall_sol_get_leader,
   };
   for( ulong i=0UL; i<sizeof(getters)/sizeof(getters[0]); i++ ) {
     test_vm_clear_txn_ctx_err( vm->instr_ctx->txn_out );
@@ -307,6 +311,318 @@ test_vm_syscall_sol_log_data( char const *            test_case_name,
   FD_LOG_NOTICE(( "Passed test program (%s)", test_case_name ));
 }
 
+static void
+test_vm_syscall_sol_get_leader( fd_vm_t *   vm,
+                                fd_wksp_t * wksp,
+                                ulong       wksp_tag ) {
+  ulong const expected_cu = FD_VM_SYSVAR_BASE_COST + FD_VM_MEM_OP_BASE_COST;
+  FD_TEST( expected_cu==110UL );
+
+  /* Test insufficient compute budget: cost is 110 CU, nothing written */
+  vm->cu = expected_cu - 1UL;
+  vm->reg[0] = 12345UL;
+  memset( vm->heap, 0xaa, 128UL );
+  int err = fd_vm_syscall_sol_get_leader( vm, FD_VM_MEM_MAP_HEAP_REGION_START, 0, 0, 0, 0 );
+  FD_TEST( err==FD_VM_SYSCALL_ERR_COMPUTE_BUDGET_EXCEEDED );
+  FD_TEST( vm->cu==0UL );
+  FD_TEST( vm->reg[0]==12345UL );
+  for( ulong i=0UL; i<128UL; i++ ) FD_TEST( vm->heap[i]==0xaa );
+  test_vm_clear_txn_ctx_err( vm->instr_ctx->txn_out );
+
+  /* Test exact CU budget (110 CU) with mock bank (no banks_data_offset -> all zeros) */
+  vm->cu = expected_cu;
+  vm->reg[0] = 12345UL;
+  set_memory_region( vm->heap, vm->heap_max );
+  err = fd_vm_syscall_sol_get_leader( vm, FD_VM_MEM_MAP_HEAP_REGION_START, 0, 0, 0, 0 );
+  FD_TEST( err==FD_VM_SUCCESS );
+  FD_TEST( vm->reg[0]==0UL );
+  FD_TEST( vm->cu==0UL );
+  uchar zeros[128] = {0};
+  FD_TEST( !memcmp( vm->heap, zeros, 128UL ) );
+  test_vm_clear_txn_ctx_err( vm->instr_ctx->txn_out );
+
+  /* Test unaligned destination succeeds (LeaderInfo alignment is 1) */
+  vm->cu = 1000UL;
+  vm->reg[0] = 12345UL;
+  memset( vm->heap, 0x55, 256UL );
+  err = fd_vm_syscall_sol_get_leader( vm, FD_VM_MEM_MAP_HEAP_REGION_START + 1UL, 0, 0, 0, 0 );
+  FD_TEST( err==FD_VM_SUCCESS );
+  FD_TEST( vm->reg[0]==0UL );
+  FD_TEST( vm->cu==1000UL - expected_cu );
+  FD_TEST( vm->heap[0]==0x55 );
+  FD_TEST( !memcmp( vm->heap + 1UL, zeros, 128UL ) );
+  FD_TEST( vm->heap[129]==0x55 );
+  test_vm_clear_txn_ctx_err( vm->instr_ctx->txn_out );
+
+  /* Test deprecated loader: fails with UNALIGNED_POINTER before input-region / segfault checks */
+  vm->is_deprecated = 1;
+  vm->cu = 1000UL;
+  err = fd_vm_syscall_sol_get_leader( vm, FD_VM_MEM_MAP_INPUT_REGION_START, 0, 0, 0, 0 );
+  FD_TEST( err==FD_VM_SYSCALL_ERR_UNALIGNED_POINTER );
+  FD_TEST( vm->cu==1000UL - expected_cu );
+  vm->is_deprecated = 0;
+  test_vm_clear_txn_ctx_err( vm->instr_ctx->txn_out );
+
+  /* Test input region destination is rejected unconditionally
+     and before memory translation */
+  vm->cu = 1000UL;
+  err = fd_vm_syscall_sol_get_leader( vm, FD_VM_MEM_MAP_INPUT_REGION_START, 0, 0, 0, 0 );
+  FD_TEST( err==FD_VM_SYSCALL_ERR_INVALID_POINTER );
+  FD_TEST( vm->cu==1000UL - expected_cu );
+  test_vm_clear_txn_ctx_err( vm->instr_ctx->txn_out );
+
+  vm->cu = 1000UL;
+  err = fd_vm_syscall_sol_get_leader( vm, FD_VM_MEM_MAP_INPUT_REGION_START + 0x10000000UL, 0, 0, 0, 0 );
+  FD_TEST( err==FD_VM_SYSCALL_ERR_INVALID_POINTER );
+  FD_TEST( vm->cu==1000UL - expected_cu );
+  test_vm_clear_txn_ctx_err( vm->instr_ctx->txn_out );
+
+  /* Test address 0, unmapped address, read-only region, and out-of-bounds range -> SEGFAULT */
+  vm->cu = 1000UL;
+  err = fd_vm_syscall_sol_get_leader( vm, 0UL, 0, 0, 0, 0 );
+  FD_TEST( err==FD_VM_SYSCALL_ERR_SEGFAULT );
+  FD_TEST( vm->cu==1000UL - expected_cu );
+  test_vm_clear_txn_ctx_err( vm->instr_ctx->txn_out );
+
+  vm->cu = 1000UL;
+  err = fd_vm_syscall_sol_get_leader( vm, 0x1000UL, 0, 0, 0, 0 );
+  FD_TEST( err==FD_VM_SYSCALL_ERR_SEGFAULT );
+  FD_TEST( vm->cu==1000UL - expected_cu );
+  test_vm_clear_txn_ctx_err( vm->instr_ctx->txn_out );
+
+  vm->cu = 1000UL;
+  err = fd_vm_syscall_sol_get_leader( vm, FD_VM_MEM_MAP_PROGRAM_REGION_START, 0, 0, 0, 0 );
+  FD_TEST( err==FD_VM_SYSCALL_ERR_SEGFAULT );
+  FD_TEST( vm->cu==1000UL - expected_cu );
+  test_vm_clear_txn_ctx_err( vm->instr_ctx->txn_out );
+
+  vm->cu = 1000UL;
+  err = fd_vm_syscall_sol_get_leader( vm, FD_VM_MEM_MAP_HEAP_REGION_START + vm->heap_max - 64UL, 0, 0, 0, 0 );
+  FD_TEST( err==FD_VM_SYSCALL_ERR_SEGFAULT );
+  FD_TEST( vm->cu==1000UL - expected_cu );
+  test_vm_clear_txn_ctx_err( vm->instr_ctx->txn_out );
+
+  /* Test populated leader schedules via fd_runtime_populate_leader_info:
+     mid-epoch, rotation boundary, epoch boundary with root still in E-1
+     (so E+1 is not in fd_banks_t and E-1 must remain intact), executor
+     isolation from epoch_leaders mutation/pointers, geo-aware epoch
+     boundary, and clone zeroing. */
+  ulong banks_fp = fd_banks_footprint( 4UL, 4UL, 16UL, 16UL );
+  void * banks_mem = fd_wksp_alloc_laddr( wksp, fd_banks_align(), banks_fp, wksp_tag );
+  FD_TEST( banks_mem );
+  fd_banks_t * banks = fd_banks_join( fd_banks_new( banks_mem, FD_STAKE_DELEGATIONS_FD, 4UL, 4UL, 16UL, 128UL, 16UL, 0, 8888UL ) );
+  FD_TEST( banks );
+
+  ulong rstack_fp = fd_runtime_stack_footprint( 16UL, 16UL, 16UL );
+  void * rstack_mem = fd_wksp_alloc_laddr( wksp, fd_runtime_stack_align(), rstack_fp, wksp_tag );
+  FD_TEST( rstack_mem );
+  fd_runtime_stack_t * runtime_stack = fd_runtime_stack_join( fd_runtime_stack_new( rstack_mem, 16UL, 16UL, 16UL, 999UL ) );
+  FD_TEST( runtime_stack );
+
+  fd_bank_t * bank = fd_banks_init_bank( banks );
+  FD_TEST( bank );
+  fd_features_disable_all( &bank->f.features );
+  bank->f.epoch_schedule = (fd_epoch_schedule_t){
+    .slots_per_epoch             = 32UL,
+    .leader_schedule_slot_offset = 32UL,
+    .warmup                      = 0,
+    .first_normal_epoch          = 0UL,
+    .first_normal_slot           = 0UL,
+  };
+  bank->f.epoch = 2UL;
+
+  /* Epoch 1 (slots 32..63) occupies slot 1 of fd_banks_t's 2-slot ring
+     (simulating root still in epoch 1 while replaying epoch 2).
+     Epoch 2 (slots 64..95) occupies slot 0: three vote accounts across
+     two identities (two distinct vote accounts share id_a). */
+  fd_pubkey_t id_ep1, id_a, id_b, id_ep3;
+  fd_pubkey_t vote_ep1, vote_a1, vote_a2, vote_b, vote_ep3;
+  memset( id_ep1.uc,   0x09, 32UL );
+  memset( vote_ep1.uc, 0x0a, 32UL );
+  memset( id_a.uc,     0x11, 32UL );
+  memset( vote_a1.uc,  0x21, 32UL );
+  memset( vote_a2.uc,  0x22, 32UL );
+  memset( id_b.uc,     0x33, 32UL );
+  memset( vote_b.uc,   0x44, 32UL );
+  memset( id_ep3.uc,   0x55, 32UL );
+  memset( vote_ep3.uc, 0x66, 32UL );
+
+  fd_vote_stake_weight_t ep1_weights[1] = {
+    { .vote_key = vote_ep1, .id_key = id_ep1, .stake = 400UL },
+  };
+  fd_vote_stake_weight_t ep2_weights[3] = {
+    { .vote_key = vote_b,  .id_key = id_b, .stake = 300UL },
+    { .vote_key = vote_a1, .id_key = id_a, .stake = 200UL },
+    { .vote_key = vote_a2, .id_key = id_a, .stake = 100UL },
+  };
+
+  /* Place epoch 1 into slot (3 % 2 == 1) so epoch 3 is absent from banks */
+  fd_epoch_leaders_t const * ep1 = fd_epoch_leaders_join( fd_epoch_leaders_new(
+      fd_bank_epoch_leaders_modify( bank, 3UL ), 1UL, 32UL, 32UL, 1UL, ep1_weights, 0 ) );
+  FD_TEST( ep1 && ep1->epoch==1UL );
+  fd_epoch_leaders_t const * ep2 = fd_epoch_leaders_join( fd_epoch_leaders_new(
+      fd_bank_epoch_leaders_modify( bank, 2UL ), 2UL, 64UL, 32UL, 3UL, ep2_weights, 0 ) );
+  FD_TEST( ep2 && ep2->epoch==2UL );
+
+  /* Populate bank's t-1 vote stakes (which determine epoch 3 leaders) */
+  fd_vote_stakes_t * vote_stakes = fd_bank_vote_stakes( bank );
+  fd_vote_stakes_reset( vote_stakes );
+  bank->vote_stakes_fork_id = fd_vote_stakes_init( vote_stakes, 2UL );
+  uchar const no_bls[ FD_BLS_PUBKEY_COMPRESSED_SZ ] = {0};
+  fd_validator_location_t const no_loc = {0};
+  fd_vote_stakes_snap_insert_t_1( vote_stakes, bank->vote_stakes_fork_id, &vote_ep3, &id_ep3, 500UL, 0U, no_bls,
+                                  FD_VOTE_DEFAULT_BLOCK_REVENUE_COMMISSION_BPS, 0UL, NULL, NULL, &no_loc );
+
+  fd_exec_instr_ctx_t * instr_ctx = (fd_exec_instr_ctx_t *)vm->instr_ctx;
+  fd_bank_t * saved_bank = instr_ctx->bank;
+  instr_ctx->bank = bank;
+
+  /* Check every mid-epoch slot (64..94) and verify at least one rotation
+     boundary transitions between distinct leaders/votes. */
+  int saw_distinct_next = 0;
+  for( ulong s=64UL; s<95UL; s++ ) {
+    bank->f.slot = s;
+    fd_runtime_populate_leader_info( bank, runtime_stack );
+    vm->cu       = 1000UL;
+    vm->reg[0]   = 12345UL;
+    memset( vm->heap, 0xcc, 128UL );
+
+    err = fd_vm_syscall_sol_get_leader( vm, FD_VM_MEM_MAP_HEAP_REGION_START, 0, 0, 0, 0 );
+    FD_TEST( err==FD_VM_SUCCESS );
+    FD_TEST( vm->reg[0]==0UL );
+    FD_TEST( vm->cu==1000UL - expected_cu );
+
+    fd_pubkey_t const * exp_id        = fd_epoch_leaders_get     ( ep2, s       );
+    fd_pubkey_t const * exp_vote      = fd_epoch_leaders_get_vote( ep2, s       );
+    fd_pubkey_t const * exp_next_id   = fd_epoch_leaders_get     ( ep2, s + 1UL );
+    fd_pubkey_t const * exp_next_vote = fd_epoch_leaders_get_vote( ep2, s + 1UL );
+    FD_TEST( exp_id && exp_vote && exp_next_id && exp_next_vote );
+
+    /* Verify exact SIMD-0558 #[repr(C)] field layout:
+       [0..32)   leader_identity
+       [32..64)  leader_vote
+       [64..96)  next_leader_identity
+       [96..128) next_leader_vote */
+    FD_TEST( !memcmp( vm->heap +  0UL, exp_id->uc,        32UL ) );
+    FD_TEST( !memcmp( vm->heap + 32UL, exp_vote->uc,      32UL ) );
+    FD_TEST( !memcmp( vm->heap + 64UL, exp_next_id->uc,   32UL ) );
+    FD_TEST( !memcmp( vm->heap + 96UL, exp_next_vote->uc, 32UL ) );
+
+    if( memcmp( exp_id->uc, exp_next_id->uc, 32UL ) && memcmp( exp_vote->uc, exp_next_vote->uc, 32UL ) ) {
+      saw_distinct_next = 1;
+    }
+    test_vm_clear_txn_ctx_err( vm->instr_ctx->txn_out );
+  }
+  FD_TEST( saw_distinct_next );
+
+  /* Last slot of epoch 2 (slot 95): next leader must come from epoch 3
+     (slot 96) via t-1 stakes, without overwriting epoch 1 in banks. */
+  bank->f.slot = 95UL;
+  fd_runtime_populate_leader_info( bank, runtime_stack );
+
+  /* Epoch 1 schedule in banks must remain intact for older banks. */
+  fd_epoch_leaders_t const * still_ep1 = fd_bank_epoch_leaders_query( bank, 3UL );
+  FD_TEST( still_ep1->epoch==1UL );
+  FD_TEST( !memcmp( fd_epoch_leaders_get( still_ep1, 32UL )->uc, id_ep1.uc, 32UL ) );
+
+  fd_pubkey_t last_id   = *fd_epoch_leaders_get     ( ep2, 95UL );
+  fd_pubkey_t last_vote = *fd_epoch_leaders_get_vote( ep2, 95UL );
+  FD_TEST( memcmp( last_id.uc,   id_ep3.uc,   32UL )!=0 );
+  FD_TEST( memcmp( last_vote.uc, vote_ep3.uc, 32UL )!=0 );
+
+  vm->cu     = 1000UL;
+  vm->reg[0] = 12345UL;
+  memset( vm->heap, 0xdd, 128UL );
+  err = fd_vm_syscall_sol_get_leader( vm, FD_VM_MEM_MAP_HEAP_REGION_START, 0, 0, 0, 0 );
+  FD_TEST( err==FD_VM_SUCCESS );
+  FD_TEST( vm->reg[0]==0UL );
+  FD_TEST( vm->cu==1000UL - expected_cu );
+
+  FD_TEST( !memcmp( vm->heap +  0UL, last_id.uc,   32UL ) );
+  FD_TEST( !memcmp( vm->heap + 32UL, last_vote.uc, 32UL ) );
+  FD_TEST( !memcmp( vm->heap + 64UL, id_ep3.uc,    32UL ) );
+  FD_TEST( !memcmp( vm->heap + 96UL, vote_ep3.uc,  32UL ) );
+  test_vm_clear_txn_ctx_err( vm->instr_ctx->txn_out );
+
+  /* Poison both epoch_leaders slots (simulating invalid cross-process
+     pointers or concurrent regeneration scratch bytes): sol_get_leader
+     must remain completely unaffected because it reads bank->f.leader_info. */
+  memset( fd_bank_epoch_leaders_modify( bank, 2UL ), 0xde, banks->epoch_leaders_footprint );
+  memset( fd_bank_epoch_leaders_modify( bank, 3UL ), 0xad, banks->epoch_leaders_footprint );
+
+  vm->cu     = 1000UL;
+  vm->reg[0] = 12345UL;
+  memset( vm->heap, 0xee, 128UL );
+  err = fd_vm_syscall_sol_get_leader( vm, FD_VM_MEM_MAP_HEAP_REGION_START, 0, 0, 0, 0 );
+  FD_TEST( err==FD_VM_SUCCESS );
+  FD_TEST( vm->reg[0]==0UL );
+  FD_TEST( vm->cu==1000UL - expected_cu );
+  FD_TEST( !memcmp( vm->heap +  0UL, last_id.uc,   32UL ) );
+  FD_TEST( !memcmp( vm->heap + 32UL, last_vote.uc, 32UL ) );
+  FD_TEST( !memcmp( vm->heap + 64UL, id_ep3.uc,    32UL ) );
+  FD_TEST( !memcmp( vm->heap + 96UL, vote_ep3.uc,  32UL ) );
+  test_vm_clear_txn_ctx_err( vm->instr_ctx->txn_out );
+
+  /* Verify geo-aware next-epoch leader resolution on the last slot of
+     epoch 2 matches a full geo-aware epoch 3 schedule. */
+  ep2 = fd_epoch_leaders_join( fd_epoch_leaders_new(
+      fd_bank_epoch_leaders_modify( bank, 2UL ), 2UL, 64UL, 32UL, 3UL, ep2_weights, 0 ) );
+  FD_TEST( ep2 );
+  bank->f.features.geo_aware_leader_schedule = 32UL; /* epoch 1 < epoch 3 */
+
+  fd_validator_location_t const loc0 = {  4051542,   618526, 4870645 }; /* FRA */
+  fd_validator_location_t const loc1 = {  1333729, -4654333, 4138065 }; /* NYC */
+  fd_validator_location_t const loc2 = { -3955214,  3355452, 3699409 }; /* TYO */
+  fd_vote_stakes_reset( vote_stakes );
+  bank->vote_stakes_fork_id = fd_vote_stakes_init( vote_stakes, 2UL );
+  fd_vote_stakes_snap_insert_t_1( vote_stakes, bank->vote_stakes_fork_id, &vote_b,   &id_b,   300UL, 0U, no_bls,
+                                  FD_VOTE_DEFAULT_BLOCK_REVENUE_COMMISSION_BPS, 0UL, NULL, NULL, &loc0 );
+  fd_vote_stakes_snap_insert_t_1( vote_stakes, bank->vote_stakes_fork_id, &vote_a1,  &id_a,   200UL, 0U, no_bls,
+                                  FD_VOTE_DEFAULT_BLOCK_REVENUE_COMMISSION_BPS, 0UL, NULL, NULL, &loc1 );
+  fd_vote_stakes_snap_insert_t_1( vote_stakes, bank->vote_stakes_fork_id, &vote_ep3, &id_ep3, 100UL, 0U, no_bls,
+                                  FD_VOTE_DEFAULT_BLOCK_REVENUE_COMMISSION_BPS, 0UL, NULL, NULL, &loc2 );
+
+  fd_vote_stake_weight_t geo_weights[3] = {
+    { .vote_key = vote_b,   .id_key = id_b,   .stake = 300UL, .location = loc0 },
+    { .vote_key = vote_a1,  .id_key = id_a,   .stake = 200UL, .location = loc1 },
+    { .vote_key = vote_ep3, .id_key = id_ep3, .stake = 100UL, .location = loc2 },
+  };
+  uchar ref_geo_mem[ FD_ULONG_ALIGN_UP( FD_EPOCH_LEADERS_FOOTPRINT( 3UL, 32UL ), FD_EPOCH_LEADERS_ALIGN ) ]
+        __attribute__((aligned(FD_EPOCH_LEADERS_ALIGN)));
+  fd_epoch_leaders_t * ref_geo = fd_epoch_leaders_join( fd_epoch_leaders_new(
+      ref_geo_mem, 3UL, 96UL, 32UL, 3UL, geo_weights, 1 ) );
+  FD_TEST( ref_geo );
+
+  bank->f.slot = 95UL;
+  fd_runtime_populate_leader_info( bank, runtime_stack );
+  vm->cu     = 1000UL;
+  vm->reg[0] = 12345UL;
+  memset( vm->heap, 0xff, 128UL );
+  err = fd_vm_syscall_sol_get_leader( vm, FD_VM_MEM_MAP_HEAP_REGION_START, 0, 0, 0, 0 );
+  FD_TEST( err==FD_VM_SUCCESS );
+  FD_TEST( vm->reg[0]==0UL );
+  FD_TEST( !memcmp( vm->heap +  0UL, last_id.uc,                                     32UL ) );
+  FD_TEST( !memcmp( vm->heap + 32UL, last_vote.uc,                                   32UL ) );
+  FD_TEST( !memcmp( vm->heap + 64UL, fd_epoch_leaders_get     ( ref_geo, 96UL )->uc, 32UL ) );
+  FD_TEST( !memcmp( vm->heap + 96UL, fd_epoch_leaders_get_vote( ref_geo, 96UL )->uc, 32UL ) );
+  fd_epoch_leaders_delete( fd_epoch_leaders_leave( ref_geo ) );
+  test_vm_clear_txn_ctx_err( vm->instr_ctx->txn_out );
+
+  /* Cloning a bank must clear leader_info so a child never inherits stale
+     parent leader info before fd_runtime_block_execute_prepare runs. */
+  fd_bank_t * child = fd_banks_new_bank( banks, bank->idx, 0L, 0 );
+  FD_TEST( child );
+  child = fd_banks_clone_from_parent( banks, child->idx );
+  FD_TEST( child );
+  FD_TEST( !memcmp( &child->f.leader_info, zeros, sizeof(fd_leader_info_t) ) );
+
+  instr_ctx->bank = saved_bank;
+  fd_wksp_free_laddr( rstack_mem );
+  fd_wksp_free_laddr( banks_mem );
+
+  FD_LOG_NOTICE(( "Passed test_vm_syscall_sol_get_leader" ));
+}
+
 /* Every table entry sits in its hash slot under murmur3_32(name) and
    the loader's table agrees with the VM's. */
 
@@ -347,28 +663,40 @@ test_syscall_set( void ) {
   uint sha512_key     = fd_murmur3_32( "sol_sha512",      10UL, 0U );
   uint alloc_free_key = fd_murmur3_32( "sol_alloc_free_", 15UL, 0U );
   uint multi3_key     = fd_murmur3_32( "sol_multi3",      10UL, 0U );
+  uint get_leader_key = fd_murmur3_32( "sol_get_leader",  14UL, 0U );
   FD_TEST( multi3_key==0xdb0f6d13U );
+  FD_TEST( get_leader_key==0x5ac11466U );
 
   fd_features_t features[1];
   fd_features_disable_all( features );
   FD_TEST( fd_vm_syscall_set( 0UL, features, 0 )==(FD_SBPF_SYSCALL_BASE|FD_SBPF_SYSCALL_NODEPLOY) );
-  FD_TEST( !fd_vm_syscall_query( sha512_key, fd_vm_syscall_set( 0UL, features, 0 ) ) );
-  FD_TEST( !fd_vm_syscall_query( multi3_key, fd_vm_syscall_set( 0UL, features, 0 ) ) );
-  FD_TEST( !fd_vm_syscall_query( multi3_key, fd_vm_syscall_set( 0UL, features, 1 ) ) );
+  FD_TEST( !fd_vm_syscall_query( sha512_key,     fd_vm_syscall_set( 0UL, features, 0 ) ) );
+  FD_TEST( !fd_vm_syscall_query( multi3_key,     fd_vm_syscall_set( 0UL, features, 0 ) ) );
+  FD_TEST( !fd_vm_syscall_query( multi3_key,     fd_vm_syscall_set( 0UL, features, 1 ) ) );
+  FD_TEST( !fd_vm_syscall_query( get_leader_key, fd_vm_syscall_set( 0UL, features, 0 ) ) );
+  FD_TEST( !fd_vm_syscall_query( get_leader_key, fd_vm_syscall_set( 0UL, features, 1 ) ) );
 
   features->enable_sha512_syscall = 0UL;
   FD_TEST( fd_vm_syscall_query( sha512_key, fd_vm_syscall_set( 0UL, features, 0 ) ) );
-  FD_TEST( !fd_vm_syscall_query( multi3_key, fd_vm_syscall_set( 0UL, features, 0 ) ) );
+  FD_TEST( !fd_vm_syscall_query( multi3_key,     fd_vm_syscall_set( 0UL, features, 0 ) ) );
+  FD_TEST( !fd_vm_syscall_query( get_leader_key, fd_vm_syscall_set( 0UL, features, 0 ) ) );
 
   features->enable_sol_multi3 = 0UL;
   FD_TEST( fd_vm_syscall_query( multi3_key, fd_vm_syscall_set( 0UL, features, 0 ) ) );
   FD_TEST( fd_vm_syscall_query( multi3_key, fd_vm_syscall_set( 0UL, features, 1 ) ) );
+  FD_TEST( !fd_vm_syscall_query( get_leader_key, fd_vm_syscall_set( 0UL, features, 0 ) ) );
+
+  features->enable_get_leader_syscall = 0UL;
+  FD_TEST( fd_vm_syscall_query( get_leader_key, fd_vm_syscall_set( 0UL, features, 0 ) ) );
+  FD_TEST( fd_vm_syscall_query( get_leader_key, fd_vm_syscall_set( 0UL, features, 1 ) ) );
 
   FD_TEST( fd_vm_syscall_set( 0UL, NULL, 0 )==FD_SBPF_SYSCALL_ALL );
   FD_TEST(  fd_vm_syscall_query( alloc_free_key, fd_vm_syscall_set( 0UL, NULL, 0 ) ) );
   FD_TEST( !fd_vm_syscall_query( alloc_free_key, fd_vm_syscall_set( 0UL, NULL, 1 ) ) );
   FD_TEST(  fd_vm_syscall_query( multi3_key,     fd_vm_syscall_set( 0UL, NULL, 0 ) ) );
   FD_TEST(  fd_vm_syscall_query( multi3_key,     fd_vm_syscall_set( 0UL, NULL, 1 ) ) );
+  FD_TEST(  fd_vm_syscall_query( get_leader_key, fd_vm_syscall_set( 0UL, NULL, 0 ) ) );
+  FD_TEST(  fd_vm_syscall_query( get_leader_key, fd_vm_syscall_set( 0UL, NULL, 1 ) ) );
 }
 
 static void
@@ -1017,6 +1345,8 @@ main( int     argc,
   test_vm_clear_txn_ctx_err( vm->instr_ctx->txn_out );
 
 # undef APPEND
+
+  test_vm_syscall_sol_get_leader( vm, wksp, wksp_tag );
 
   fd_vm_delete    ( fd_vm_leave    ( vm  ) );
   fd_sha256_delete( fd_sha256_leave( sha ) );

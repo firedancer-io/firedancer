@@ -35,6 +35,10 @@ void
 fd_runtime_update_leaders( fd_bank_t *          bank,
                            fd_runtime_stack_t * runtime_stack );
 
+void
+fd_runtime_populate_leader_info( fd_bank_t *          bank,
+                                 fd_runtime_stack_t * runtime_stack );
+
 /* Load accounts in lookup tables into out_accts_alt. */
 int
 fd_runtime_load_txn_address_lookup_tables( fd_txn_t const *         txn,
