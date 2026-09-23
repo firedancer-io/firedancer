@@ -16,6 +16,7 @@
 #include "../../disco/events/generated/fd_event_gen.h"
 #include "../../disco/sleep/fd_sleep.h"
 #include "../runtime/fd_runtime_const.h" /* FD_RUNTIME_ACC_SZ_MAX */
+#include "../../util/io_uring/fd_io_uring.h"
 
 FD_STATIC_ASSERT( sizeof(fd_accdb_cache_line_t)==FD_ACCDB_CACHE_META_SZ, cache_meta_sz );
 
@@ -89,6 +90,7 @@ typedef struct fd_accdb_fork fd_accdb_fork_t;
 
 struct __attribute__((aligned(FD_ACCDB_ALIGN))) fd_accdb_private {
   int fd;
+  struct fd_io_uring * uring; /* optional, Linux only */
 
   int acquire_state;
 
@@ -227,6 +229,195 @@ fd_accdb_partition_read_bump( fd_accdb_t * accdb,
   FD_ATOMIC_FETCH_AND_ADD( &p->read_ops,   1UL   );
 }
 
+/* fd_accdb_io_op_t describes one positional read or write.
+   iov[0,iov_cnt) are the buffers still to be transferred, starting at
+   file offset off, and rem is the sum of their lengths.  iov either
+   points to iov_inline or to a caller-owned array that the op may
+   modify.  iov_cnt is at most IOV_MAX. */
+
+struct fd_accdb_io_op {
+  ulong          off;
+  ulong          rem;
+  struct iovec * iov;
+  uint           iov_cnt;
+  struct iovec   iov_inline[ 2 ];
+};
+
+typedef struct fd_accdb_io_op fd_accdb_io_op_t;
+
+static inline void
+fd_accdb_io_op_init( fd_accdb_io_op_t * op,
+                     ulong              off,
+                     void *             buf0,
+                     ulong              sz0,
+                     void *             buf1,
+                     ulong              sz1 ) {
+  op->off           = off;
+  op->rem           = sz0+sz1;
+  op->iov           = op->iov_inline;
+  op->iov_cnt       = sz1 ? 2U : 1U;
+  op->iov_inline[0] = (struct iovec){ .iov_base = buf0, .iov_len = sz0 };
+  op->iov_inline[1] = (struct iovec){ .iov_base = buf1, .iov_len = sz1 };
+}
+
+/* fd_accdb_io_op_advance consumes sz transferred bytes from op. */
+
+static inline void
+fd_accdb_io_op_advance( fd_accdb_io_op_t * op,
+                        ulong              sz ) {
+  op->off += sz;
+  op->rem -= sz;
+  while( op->iov_cnt && sz>=op->iov[0].iov_len ) {
+    sz -= op->iov[0].iov_len;
+    op->iov++;
+    op->iov_cnt--;
+  }
+  if( sz ) {
+    op->iov[0].iov_base = (uchar *)op->iov[0].iov_base + sz;
+    op->iov[0].iov_len -= sz;
+  }
+}
+
+static inline void
+fd_accdb_io_op_complete( fd_accdb_t *       accdb,
+                         fd_accdb_io_op_t * op,
+                         int                write,
+                         ulong              sz ) {
+  if( write ) {
+    accdb->metrics->bytes_written += sz;
+    accdb->metrics->write_ops++;
+  } else {
+    fd_accdb_partition_read_bump( accdb, op->off, sz );
+    accdb->metrics->bytes_read += sz;
+    accdb->metrics->read_ops++;
+  }
+  fd_accdb_io_op_advance( op, sz );
+}
+
+/* preadv2/pwritev2, not pread/pwrite: tile seccomp policies allow only
+   those on the accounts fd. */
+
+static void
+fd_accdb_io_batch_sync( fd_accdb_t *       accdb,
+                        fd_accdb_io_op_t * ops,
+                        ulong              cnt,
+                        int                write ) {
+  for( ulong i=0UL; i<cnt; i++ ) {
+    fd_accdb_io_op_t * op = &ops[ i ];
+    while( FD_LIKELY( op->rem ) ) {
+      long result = write ? pwritev2( accdb->fd, op->iov, (int)op->iov_cnt, (long)op->off, 0 )
+                          : preadv2 ( accdb->fd, op->iov, (int)op->iov_cnt, (long)op->off, 0 );
+      if( FD_UNLIKELY( -1==result && (errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK ) ) ) continue;
+      else if( FD_UNLIKELY( -1==result ) ) FD_LOG_ERR(( "%s() failed (%d-%s)", write ? "pwritev2" : "preadv2", errno, fd_io_strerror( errno ) ));
+      else if( FD_UNLIKELY( !result ) ) FD_LOG_ERR(( "accounts database is corrupt, %s() returned 0 at offset %lu with %lu bytes remaining",
+                                                     write ? "pwritev2" : "preadv2", op->off, op->rem ));
+      fd_accdb_io_op_complete( accdb, op, write, (ulong)result );
+    }
+  }
+}
+
+#if defined(__linux__)
+
+/* FD_ACCDB_IO_URING_INFLIGHT_MAX bounds the number of requests
+   fd_accdb_io_batch_uring keeps in flight, regardless of ring depth. */
+
+#define FD_ACCDB_IO_URING_INFLIGHT_MAX (1024UL)
+
+static void
+fd_accdb_io_batch_uring( fd_accdb_t *       accdb,
+                         fd_accdb_io_op_t * ops,
+                         ulong              cnt,
+                         int                write ) {
+  fd_io_uring_t * ring   = accdb->uring;
+  ulong           cap    = fd_ulong_min( fd_ulong_min( ring->sq->depth, ring->cq->depth ), FD_ACCDB_IO_URING_INFLIGHT_MAX );
+  uchar           opcode = write ? FD_IORING_OP_WRITEV : FD_IORING_OP_READV;
+
+  ulong retry[ FD_ACCDB_IO_URING_INFLIGHT_MAX ];
+  ulong retry_cnt = 0UL;
+  ulong next      = 0UL;
+  ulong inflight  = 0UL;
+  ulong done      = 0UL;
+
+  while( done<cnt ) {
+    ulong space = fd_io_uring_sq_space_left( ring->sq );
+    while( inflight<cap && space && ( retry_cnt || next<cnt ) ) {
+      ulong idx = retry_cnt ? retry[ --retry_cnt ] : next++;
+      if( FD_UNLIKELY( !ops[ idx ].rem ) ) { done++; continue; }
+      fd_io_uring_sqe_t * sqe = fd_io_uring_get_sqe( ring->sq );
+      *sqe = (fd_io_uring_sqe_t){
+        .opcode    = opcode,
+        .flags     = FD_IOSQE_FIXED_FILE,
+        .fd        = 0,
+        .off       = ops[ idx ].off,
+        .addr      = (ulong)ops[ idx ].iov,
+        .len       = ops[ idx ].iov_cnt,
+        .user_data = idx
+      };
+      inflight++;
+      space--;
+    }
+    if( FD_UNLIKELY( !inflight ) ) continue;
+
+    /* Wait for everything once the batch is fully queued, otherwise
+       for one completion so the queue can be refilled. */
+    ulong wait_cnt = ( retry_cnt || next<cnt ) ? 1UL : inflight;
+    int submitted = fd_io_uring_submit( ring->sq, ring->ioring_fd, (uint)wait_cnt, FD_IORING_ENTER_GETEVENTS );
+    if( FD_UNLIKELY( submitted<0 && errno!=EINTR && errno!=EAGAIN && errno!=EBUSY ) ) {
+      FD_LOG_ERR(( "io_uring_enter() failed (%d-%s)", errno, fd_io_strerror( errno ) ));
+    }
+    if( FD_UNLIKELY( fd_io_uring_cq_overflow( ring->cq ) ) ) FD_LOG_ERR(( "accdb io_uring completion queue overflowed" ));
+
+    uint ready = fd_io_uring_cq_ready( ring->cq );
+    for( uint i=0U; i<ready; i++ ) {
+      fd_io_uring_cqe_t const * cqe = fd_io_uring_cq_head( ring->cq );
+      ulong idx = cqe->user_data;
+      int   res = cqe->res;
+      fd_io_uring_cq_advance( ring->cq, 1U );
+      FD_CHECK_CRIT( idx<cnt, "accdb io_uring completion for unknown request" );
+      inflight--;
+
+      fd_accdb_io_op_t * op = &ops[ idx ];
+      if( FD_UNLIKELY( res==-EINTR || res==-EAGAIN ) ) { retry[ retry_cnt++ ] = idx; continue; }
+      else if( FD_UNLIKELY( res<0 ) ) FD_LOG_ERR(( "io_uring %s failed (%d-%s)", write ? "writev" : "readv", -res, fd_io_strerror( -res ) ));
+      else if( FD_UNLIKELY( !res ) ) FD_LOG_ERR(( "accounts database is corrupt, io_uring %s returned 0 at offset %lu with %lu bytes remaining",
+                                                  write ? "writev" : "readv", op->off, op->rem ));
+      fd_accdb_io_op_complete( accdb, op, write, (ulong)res );
+      if( FD_UNLIKELY( op->rem ) ) retry[ retry_cnt++ ] = idx;
+      else                         done++;
+    }
+  }
+}
+
+#endif /* defined(__linux__) */
+
+/* fd_accdb_io_batch performs all ops, returning once every one has
+   completed.  Data is visible to the caller on return. */
+
+static void
+fd_accdb_io_batch( fd_accdb_t *       accdb,
+                   fd_accdb_io_op_t * ops,
+                   ulong              cnt,
+                   int                write ) {
+  if( FD_UNLIKELY( !cnt ) ) return;
+#if defined(__linux__)
+  if( accdb->uring ) { fd_accdb_io_batch_uring( accdb, ops, cnt, write ); return; }
+#endif
+  fd_accdb_io_batch_sync( accdb, ops, cnt, write );
+}
+
+#if defined(__linux__)
+
+void
+fd_accdb_attach_io_uring( fd_accdb_t *    accdb,
+                          fd_io_uring_t * ring ) {
+  if( ring ) {
+    FD_TEST( fd_ulong_is_pow2( ring->sq->depth ) && fd_ulong_is_pow2( ring->cq->depth ) );
+  }
+  accdb->uring = ring;
+}
+
+#endif /* defined(__linux__) */
+
 /* Bump the per-partition write counters.  bytes is how much landed on
    this partition, over num_ops reservations. */
 static inline void
@@ -331,6 +522,7 @@ fd_accdb_new( void *              ljoin,
   uchar * _bounce         = compaction ? FD_SCRATCH_ALLOC_APPEND( l2, FD_ACCDB_ALIGN, FD_ACCDB_BOUNCE_SZ ) : NULL;
 
   accdb->fd = fd;
+  accdb->uring = NULL;
   accdb->acquire_state = FD_ACCDB_ACQUIRE_STATE_IDLE;
   accdb->sleep         = sleep;
   accdb->sleep_tile_id = sleep_tile_id;
@@ -775,6 +967,7 @@ fd_accdb_join_readonly( void *             ljoin,
   void * _local_fork_pool = FD_SCRATCH_ALLOC_APPEND( l2, alignof(fd_accdb_fork_t), max_live_slots*sizeof(fd_accdb_fork_t) );
 
   accdb->fd    = fd_ro;
+  accdb->uring = NULL;
   accdb->acquire_state = FD_ACCDB_ACQUIRE_STATE_IDLE;
   accdb->shmem = shmem;
   FD_TEST( acc_pool_join( accdb->acc_pool_join, shmem->acc_pool, _acc_pool_ele, max_accounts ) );
@@ -897,7 +1090,10 @@ grow_locked( fd_accdb_t * accdb,
     FD_LOG_INFO(( "growing accounts database from %lu GiB to %lu GiB", p*accdb->shmem->partition_sz/(1UL<<30UL), (p+1UL)*accdb->shmem->partition_sz/(1UL<<30UL) ));
 
     long fallocate_nanos = -fd_log_wallclock();
-    int  result          = fallocate( accdb->fd, 0, (long)(p*accdb->shmem->partition_sz), (long)accdb->shmem->partition_sz );
+    int  result;
+    do {
+      result = fallocate( accdb->fd, 0, (long)(p*accdb->shmem->partition_sz), (long)accdb->shmem->partition_sz );
+    } while( FD_UNLIKELY( -1==result && errno==EINTR ) );
     fallocate_nanos     += fd_log_wallclock();
     if( FD_UNLIKELY( -1==result ) ) {
       if( FD_LIKELY( preallocated ) ) return errno;
@@ -1073,8 +1269,8 @@ allocate_next_write( fd_accdb_t * accdb,
   return file_offset;
 }
 
-/* write_iov writes iov[0,n) (sz bytes in all) at file offset off,
-   retrying partial writes.  n<=IOV_MAX. */
+/* write_iov writes iov[0,n) (sz bytes in all) at file offset off.
+   n<=IOV_MAX.  May modify iov. */
 
 static void
 write_iov( fd_accdb_t *   accdb,
@@ -1082,41 +1278,8 @@ write_iov( fd_accdb_t *   accdb,
            struct iovec * iov,
            ulong          n,
            ulong          sz ) {
-  ulong i0 = 0UL;
-  for( ulong done=0UL; done<sz; ) {
-    long r = pwritev2( accdb->fd, iov+i0, (int)( n-i0 ), (long)( off+done ), 0 );
-    if( FD_UNLIKELY( -1==r && ( errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK ) ) ) continue;
-    else if( FD_UNLIKELY( -1==r ) ) FD_LOG_ERR(( "pwritev2() failed (%d-%s)", errno, fd_io_strerror( errno ) ));
-    else if( FD_UNLIKELY( !r ) ) FD_LOG_ERR(( "accounts database is corrupt, pwritev2() returned 0 at offset %lu", off+done ));
-    done += (ulong)r;
-    accdb->metrics->bytes_written += (ulong)r;
-    accdb->metrics->write_ops++;
-    for( ulong u=(ulong)r; u; ) {
-      if( u>=iov[ i0 ].iov_len ) { u -= iov[ i0 ].iov_len; iov[ i0 ].iov_len = 0UL; i0++; }
-      else { iov[ i0 ].iov_base = (uchar *)iov[ i0 ].iov_base + u; iov[ i0 ].iov_len -= u; u = 0UL; }
-    }
-  }
-}
-
-/* read_full reads sz bytes at file offset off into buf.  preadv2, not
-   pread: tile seccomp policies allow only preadv2 on the accounts fd. */
-
-static void
-read_full( fd_accdb_t * accdb,
-           ulong        off,
-           void *       buf,
-           ulong        sz ) {
-  for( ulong done=0UL; done<sz; ) {
-    struct iovec iov = { .iov_base = (uchar *)buf+done, .iov_len = sz-done };
-    long r = preadv2( accdb->fd, &iov, 1, (long)( off+done ), 0 );
-    if( FD_UNLIKELY( -1==r && ( errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK ) ) ) continue;
-    else if( FD_UNLIKELY( -1==r ) ) FD_LOG_ERR(( "preadv2() failed (%d-%s)", errno, fd_io_strerror( errno ) ));
-    else if( FD_UNLIKELY( !r ) ) FD_LOG_ERR(( "accounts database is corrupt, data expected at offset %lu with size %lu exceeded file extents", off+done, sz ));
-    fd_accdb_partition_read_bump( accdb, off+done, (ulong)r );
-    done += (ulong)r;
-    accdb->metrics->bytes_read += (ulong)r;
-    accdb->metrics->read_ops++;
-  }
+  fd_accdb_io_op_t op[1] = {{ .off = off, .rem = sz, .iov = iov, .iov_cnt = (uint)n }};
+  fd_accdb_io_batch( accdb, op, 1UL, 1 );
 }
 
 /* Data word and disk offset.  A version is bound to a line while its
@@ -2554,22 +2717,29 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
   }
 
   // PHASE 5.
-  //   Read cold accounts from disk.
+  //   Read cold accounts from disk, as one batch (in parallel if an
+  //   io_uring is attached).
 
+  fd_accdb_io_op_t read_ops[ FD_ACCDB_MAX_ACQUIRE_CNT ];
+  ulong            read_cnt = 0UL;
   for( ulong k=0UL; k<cold_cnt; k++ ) {
     ulong                   i = cold[ k ];
     fd_accdb_accmeta_t *    m = &accdb->acc_pool[ acc[ i ] ];
     fd_accdb_cache_line_t * l = line_at( accdb, hz[ base+i ] );
     ulong                   n = FD_ACCDB_SIZE_DATA( m->executable_size );
     accdb->metrics->accounts_not_found_per_class[ fd_accdb_cache_class( n ) ]++;
-    if( FD_LIKELY( m->lamports ) ) {   /* a tombstone has no payload */
-      ulong off = fd_accdb_acc_offset( m );
+    if( FD_UNLIKELY( !m->lamports ) ) continue;   /* a tombstone has no payload */
+    ulong off = fd_accdb_acc_offset( m );
 #if FD_TMPL_USE_HANDHOLDING
-      FD_TEST( FD_ACCDB_OFF_CLEAN( off ) );
+    FD_TEST( FD_ACCDB_OFF_CLEAN( off ) );
 #endif
-      fd_racesan_hook( "accdb_acquire:pre_read" );
-      read_full( accdb, off+offsetof( fd_accdb_disk_meta_t, owner ), l->owner, 32UL+n );
-    }
+    fd_racesan_hook( "accdb_acquire:pre_read" );
+    fd_accdb_io_op_init( &read_ops[ read_cnt++ ], off+offsetof( fd_accdb_disk_meta_t, owner ), l->owner, 32UL+n, NULL, 0UL );
+  }
+  fd_accdb_io_batch( accdb, read_ops, read_cnt, 0 );
+  for( ulong k=0UL; k<cold_cnt; k++ ) {
+    ulong                   i = cold[ k ];
+    fd_accdb_cache_line_t * l = line_at( accdb, hz[ base+i ] );
     l->acc_idx = acc[ i ];
     line_seq_close( l );
     line_publish( l );
@@ -2951,26 +3121,18 @@ fd_accdb_unwrite_one( fd_accdb_t * accdb,
   fd_accdb_release( accdb, 1UL, acc );
 }
 
-int
-fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
-                           fd_accdb_fork_id_t fork_id,
-                           uchar const *      pubkey,
-                           ulong *            out_lamports,
-                           int *              out_executable,
-                           uchar *            out_owner,
-                           uchar *            out_data,
-                           ulong *            out_data_len ) {
-  /* The epoch keeps the accmeta and its record alive */
-  FD_COMPILER_MFENCE();
-  FD_VOLATILE( *accdb->my_epoch_slot ) = FD_VOLATILE_CONST( accdb->shmem->epoch );
-  FD_HW_MFENCE();
+/* nocache_lookup returns the version of pubkey visible at fork_id, as
+   acquire finds it, or NULL if there is none.  The caller holds an
+   epoch. */
 
-  /* Find the visible version, as acquire does. */
+static fd_accdb_accmeta_t const *
+nocache_lookup( fd_accdb_t *       accdb,
+                fd_accdb_fork_id_t fork_id,
+                uchar const *      pubkey ) {
   uint root_generation = accdb->fork_pool[ accdb->shmem->root_fork_id.val ].shmem->generation;
   fd_accdb_fork_t * fork = &accdb->fork_pool[ fork_id.val ];
   ulong hash = fd_hash32( pubkey, accdb->shmem->seed )&(accdb->shmem->chain_cnt-1UL);
   uint acc_idx = FD_VOLATILE_CONST( accdb->acc_map[ hash ] );
-  fd_accdb_accmeta_t const * accmeta = NULL;
   while( acc_idx!=UINT_MAX ) {
     fd_accdb_accmeta_t const * candidate = &accdb->acc_pool[ acc_idx ];
     uint next_idx = FD_VOLATILE_CONST( candidate->map.next );
@@ -2978,30 +3140,50 @@ fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
                    ( candidate->key.generation<=root_generation ||
                      fd_accdb_acc_fork_id( candidate )==fork_id.val ||
                      descends_set_test( fork->descends, fd_accdb_acc_fork_id( candidate ) ) ) ) ) {
-      accmeta = candidate;
-      break;
+      return candidate;
     }
     if( FD_UNLIKELY( fd_accdb_acc_unlinked( candidate ) ) ) { acc_idx = FD_VOLATILE_CONST( accdb->acc_map[ hash ] ); continue; }
     acc_idx = next_idx;
   }
+  return NULL;
+}
 
-  int result = FD_ACCDB_READ_ONE_NOCACHE_MISS;
+/* nocache_load reads the version accmeta (NULL: none) into out_owner
+   and out_data (NULL: no data wanted), and returns
+   FD_ACCDB_READ_ONE_NOCACHE_*.  On MISS, *out_lamports is 0 and the
+   other outputs are untouched.  On CACHE, the bytes were copied from
+   the cache.  On DISK, op is set to the read that fills them, and the
+   caller issues it before it drops its epoch.  If the data is larger
+   than data_max, returns NOCACHE_NOFIT having read and counted
+   nothing. */
+
+#define NOCACHE_NOFIT (-1)
+
+static int
+nocache_load( fd_accdb_t *               accdb,
+              fd_accdb_accmeta_t const * accmeta,
+              uchar *                    out_owner,
+              uchar *                    out_data,
+              ulong                      data_max,
+              ulong *                    out_lamports,
+              int *                      out_executable,
+              ulong *                    out_data_len,
+              fd_accdb_io_op_t *         op ) {
   *out_lamports = 0UL;
   if( FD_UNLIKELY( !accmeta ) ) {
     accdb->metrics->accounts_acquired_per_class[ 0 ]++;
-    goto done;
+    return FD_ACCDB_READ_ONE_NOCACHE_MISS;
   }
-
-  accdb->metrics->accounts_acquired_per_class[ fd_accdb_cache_class( FD_ACCDB_SIZE_DATA( FD_VOLATILE_CONST( accmeta->executable_size ) ) ) ]++;
 
   /* Copy from the line without holding it, else read the disk.  A
      dirty version has no record yet, so retry until it is clean.  The
      fields are stable while another fork can see the version, but an
      overwrite on its own fork changes them, so each try reloads them:
      the lengths are those of the word the copy is checked against. */
+  int   result = FD_ACCDB_READ_ONE_NOCACHE_MISS;
   ulong lamports;
-  uint  es;
-  ulong data_len;
+  uint  es       = FD_VOLATILE_CONST( accmeta->executable_size );
+  ulong data_len = FD_ACCDB_SIZE_DATA( es );
   for(;;) {
     lamports = FD_VOLATILE_CONST( accmeta->lamports );
     if( FD_UNLIKELY( !lamports ) ) goto done;
@@ -3009,6 +3191,7 @@ fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
     es       = FD_ACCDB_DATA_ES( d );
     data_len = FD_ACCDB_SIZE_DATA( es );
     ulong read_len = out_data ? data_len : 0UL;
+    if( FD_UNLIKELY( read_len>data_max ) ) return NOCACHE_NOFIT;
     FD_COMPILER_MFENCE();  /* the word before the line */
     if( FD_LIKELY( FD_ACCDB_SIZE_CACHE_VALID( FD_ACCDB_DATA_ES( d ) ) &&
                    fd_accdb_line_read_unheld( line_at( accdb, FD_ACCDB_DATA_CIDX( d ) ), &accmeta->data, d, out_owner, out_data, read_len ) ) ) {
@@ -3028,9 +3211,7 @@ fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
     if( FD_UNLIKELY( FD_VOLATILE_CONST( accmeta->data )!=d ) ) continue;
     accdb->metrics->accounts_not_found_per_class[ fd_accdb_cache_class( data_len ) ]++;
     fd_racesan_hook( "accdb_nocache:pre_preadv2" );
-    ulong start = off+offsetof( fd_accdb_disk_meta_t, owner );
-    read_full( accdb, start, out_owner, 32UL );
-    if( read_len ) read_full( accdb, start+32UL, out_data, read_len );
+    fd_accdb_io_op_init( op, off+offsetof( fd_accdb_disk_meta_t, owner ), out_owner, 32UL, out_data, read_len );
     result = FD_ACCDB_READ_ONE_NOCACHE_DISK;
     break;
   }
@@ -3039,9 +3220,78 @@ fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
   *out_data_len   = data_len;
 
 done:
+  accdb->metrics->accounts_acquired_per_class[ fd_accdb_cache_class( data_len ) ]++;
+  return result;
+}
+
+int
+fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
+                           fd_accdb_fork_id_t fork_id,
+                           uchar const *      pubkey,
+                           ulong *            out_lamports,
+                           int *              out_executable,
+                           uchar *            out_owner,
+                           uchar *            out_data,
+                           ulong *            out_data_len ) {
+  /* The epoch keeps the accmeta and its record alive */
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( *accdb->my_epoch_slot ) = FD_VOLATILE_CONST( accdb->shmem->epoch );
+  FD_HW_MFENCE();
+
+  fd_accdb_io_op_t op[1];
+  int result = nocache_load( accdb, nocache_lookup( accdb, fork_id, pubkey ), out_owner, out_data, ULONG_MAX,
+                             out_lamports, out_executable, out_data_len, op );
+  if( result==FD_ACCDB_READ_ONE_NOCACHE_DISK ) fd_accdb_io_batch( accdb, op, 1UL, 0 );
+
   FD_COMPILER_MFENCE();
   FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
   return result;
+}
+
+ulong
+fd_accdb_read_nocache_batch( fd_accdb_t *             accdb,
+                             fd_accdb_fork_id_t       fork_id,
+                             ulong                    cnt,
+                             uchar const * const *    pubkeys,
+                             uchar *                  arena,
+                             ulong                    arena_sz,
+                             ulong                    prefix_sz,
+                             ulong                    align,
+                             fd_accdb_nocache_out_t * out ) {
+  FD_TEST( cnt<=FD_ACCDB_NOCACHE_BATCH_MAX );
+  FD_TEST( fd_ulong_is_pow2( align ) );
+
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( *accdb->my_epoch_slot ) = FD_VOLATILE_CONST( accdb->shmem->epoch );
+  FD_HW_MFENCE();
+
+  fd_accdb_io_op_t ops[ FD_ACCDB_NOCACHE_BATCH_MAX ];
+  ulong            op_cnt = 0UL;
+  ulong            cursor = 0UL;  /* a multiple of align */
+  ulong            i;
+  for( i=0UL; i<cnt; i++ ) {
+    fd_accdb_nocache_out_t * o = &out[ i ];
+
+    /* A record fits iff prefix_sz+data_len<=cap */
+    ulong cap = fd_ulong_align_dn( arena_sz-cursor, align );
+    if( FD_UNLIKELY( prefix_sz>cap ) ) break;
+
+    o->data       = arena+cursor+prefix_sz;
+    o->data_len   = 0UL;
+    o->executable = 0;
+    o->source     = nocache_load( accdb, nocache_lookup( accdb, fork_id, pubkeys[ i ] ), o->owner, o->data, cap-prefix_sz,
+                                  &o->lamports, &o->executable, &o->data_len, &ops[ op_cnt ] );
+    if( FD_UNLIKELY( o->source==NOCACHE_NOFIT ) ) break;
+    if( FD_UNLIKELY( o->source==FD_ACCDB_READ_ONE_NOCACHE_MISS ) ) memset( o->owner, 0, 32UL );
+    op_cnt += (ulong)( o->source==FD_ACCDB_READ_ONE_NOCACHE_DISK );
+    cursor += fd_ulong_align_up( prefix_sz+o->data_len, align );
+  }
+
+  fd_accdb_io_batch( accdb, ops, op_cnt, 0 );
+
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
+  return i;
 }
 
 int
