@@ -891,22 +891,37 @@ fd_vote_stakes_refresh( fd_vote_stakes_t * vote_stakes,
                         fd_accdb_fork_id_t  accdb_fork_id ) {
   uchar __attribute__((aligned(FD_VOTE_STAKES_ITER_ALIGN))) iter_mem[ FD_VOTE_STAKES_ITER_FOOTPRINT ];
 
-  for( fd_vote_stakes_iter_t * iter = fd_vote_stakes_iter_init( vote_stakes, fork_id, FD_VOTE_STAKES_ITER_T_2, iter_mem );
-       !fd_vote_stakes_iter_done( vote_stakes, fork_id, FD_VOTE_STAKES_ITER_T_2, iter );
-       fd_vote_stakes_iter_next( vote_stakes, fork_id, FD_VOTE_STAKES_ITER_T_2, iter ) ) {
-    fd_vote_stakes_ele_t ele[1];
-    fd_vote_stakes_iter_ele( vote_stakes, fork_id, FD_VOTE_STAKES_ITER_T_2, iter, ele );
-    fd_pubkey_t const * pubkey = &ele->pubkey;
+  fd_vote_stakes_iter_t * iter = fd_vote_stakes_iter_init( vote_stakes, fork_id, FD_VOTE_STAKES_ITER_T_2, iter_mem );
+  while( !fd_vote_stakes_iter_done( vote_stakes, fork_id, FD_VOTE_STAKES_ITER_T_2, iter ) ) {
+    fd_pubkey_t   vote_pubkeys[ FD_ACCDB_MAX_TX_ACCOUNT_LOCKS ];
+    uchar const * pubkeys     [ FD_ACCDB_MAX_TX_ACCOUNT_LOCKS ];
+    int           writable    [ FD_ACCDB_MAX_TX_ACCOUNT_LOCKS ];
+    fd_acc_t      accs        [ FD_ACCDB_MAX_TX_ACCOUNT_LOCKS ];
+    ulong batch_cnt = 0UL;
+    for( ; !fd_vote_stakes_iter_done( vote_stakes, fork_id, FD_VOTE_STAKES_ITER_T_2, iter ) && batch_cnt<FD_ACCDB_MAX_TX_ACCOUNT_LOCKS;
+         fd_vote_stakes_iter_next( vote_stakes, fork_id, FD_VOTE_STAKES_ITER_T_2, iter ) ) {
+      fd_vote_stakes_ele_t ele[1];
+      fd_vote_stakes_iter_ele( vote_stakes, fork_id, FD_VOTE_STAKES_ITER_T_2, iter, ele );
 
-    if( FD_UNLIKELY( !fd_stakes_vote_account_sz_ok( accdb, accdb_fork_id, pubkey ) ) ) {
-      fd_vote_stakes_update_state( vote_stakes, fork_id, pubkey, 0 );
-      continue;
+      if( FD_UNLIKELY( !fd_stakes_vote_account_sz_ok( accdb, accdb_fork_id, &ele->pubkey ) ) ) {
+        fd_vote_stakes_update_state( vote_stakes, fork_id, &ele->pubkey, 0 );
+        continue;
+      }
+
+      vote_pubkeys[ batch_cnt ] = ele->pubkey;
+      pubkeys     [ batch_cnt ] = vote_pubkeys[ batch_cnt ].uc;
+      writable    [ batch_cnt ] = 0;
+      batch_cnt++;
     }
+    if( !batch_cnt ) continue;
+    fd_accdb_acquire( accdb, accdb_fork_id, batch_cnt, pubkeys, writable, accs );
 
-    fd_acc_t acc = fd_accdb_read_one( accdb, accdb_fork_id, pubkey->uc );
-    int is_valid = acc.lamports && fd_vsv_is_correct_size_owner_and_init( acc.owner, acc.data, acc.data_len );
-    fd_accdb_unread_one( accdb, &acc );
-    fd_vote_stakes_update_state( vote_stakes, fork_id, pubkey, is_valid );
+    for( ulong i=0UL; i<batch_cnt; i++ ) {
+      fd_acc_t const * acc = &accs[ i ];
+      int is_valid = acc->lamports && fd_vsv_is_correct_size_owner_and_init( acc->owner, acc->data, acc->data_len );
+      fd_vote_stakes_update_state( vote_stakes, fork_id, &vote_pubkeys[ i ], is_valid );
+    }
+    fd_accdb_release( accdb, batch_cnt, accs );
   }
 }
 

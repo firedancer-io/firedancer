@@ -21,6 +21,10 @@
 #define FD_ORIGINAL_WARMUP_COOLDOWN_RATE_BPS (2500UL)
 #define FD_TOWER_WARMUP_COOLDOWN_RATE_BPS    (900UL)
 
+/* FD_STAKES_ACC_BATCH is the number of accounts acquired at once when
+   iterating vote accounts. */
+#define FD_STAKES_ACC_BATCH                  FD_ACCDB_MAX_TX_ACCOUNT_LOCKS
+
 /**********************************************************************/
 /* Types                                                              */
 /**********************************************************************/
@@ -498,64 +502,77 @@ fd_refresh_vote_accounts( fd_bank_t *                    bank,
   /* Iterate over the valid delegated vote accounts and insert them into
      the top votes set for the t-1 epoch. */
 
+  /* Vote accounts are read in batches so their disk reads are issued
+     together. */
   ulong top_votes_eligible = 0UL;
-  for( fd_stake_accum_map_iter_t iter = fd_stake_accum_map_iter_init( stake_accum_map, stake_accum_pool );
-       !fd_stake_accum_map_iter_done( iter, stake_accum_map, stake_accum_pool );
-       iter = fd_stake_accum_map_iter_next( iter, stake_accum_map, stake_accum_pool ) ) {
-    fd_stake_accum_t * stake_accum = fd_stake_accum_map_iter_ele( iter, stake_accum_map, stake_accum_pool );
+  fd_stake_accum_map_iter_t accum_iter = fd_stake_accum_map_iter_init( stake_accum_map, stake_accum_pool );
+  while( !fd_stake_accum_map_iter_done( accum_iter, stake_accum_map, stake_accum_pool ) ) {
+    fd_stake_accum_t * batch   [ FD_STAKES_ACC_BATCH ];
+    uchar const *      pubkeys [ FD_STAKES_ACC_BATCH ];
+    int                writable[ FD_STAKES_ACC_BATCH ];
+    fd_acc_t           accs    [ FD_STAKES_ACC_BATCH ];
+    ulong batch_cnt = 0UL;
+    for( ; !fd_stake_accum_map_iter_done( accum_iter, stake_accum_map, stake_accum_pool ) && batch_cnt<FD_STAKES_ACC_BATCH;
+         accum_iter = fd_stake_accum_map_iter_next( accum_iter, stake_accum_map, stake_accum_pool ) ) {
+      fd_stake_accum_t * stake_accum = fd_stake_accum_map_iter_ele( accum_iter, stake_accum_map, stake_accum_pool );
+      if( FD_UNLIKELY( !stake_accum->stake ) ) continue;
 
-    fd_pubkey_t node_account_t_1 = {0};
-    ulong       stake_t_1        = stake_accum->stake;
-    ushort      commission_t_1   = 0;
-    uchar       bls_key_t_1[ FD_BLS_PUBKEY_COMPRESSED_SZ ];
+      /* Stake can be delegated to any address, so reject accounts that
+         can't be vote accounts before reading their data. */
+      if( FD_UNLIKELY( !fd_stakes_vote_account_sz_ok( accdb, bank->accdb_fork_id, &stake_accum->pubkey ) ) ) continue;
 
-    if( FD_UNLIKELY( !stake_t_1 ) ) continue;
-
-    /* Stake can be delegated to any address, so reject accounts that
-       can't be vote accounts before reading their data. */
-    if( FD_UNLIKELY( !fd_stakes_vote_account_sz_ok( accdb, bank->accdb_fork_id, &stake_accum->pubkey ) ) ) continue;
-
-    fd_acc_t acc = fd_accdb_read_one( accdb, bank->accdb_fork_id, stake_accum->pubkey.uc );
-    if( FD_UNLIKELY( !acc.lamports ) ) {
-      fd_accdb_unread_one( accdb, &acc );
-      continue;
+      batch   [ batch_cnt ] = stake_accum;
+      pubkeys [ batch_cnt ] = stake_accum->pubkey.uc;
+      writable[ batch_cnt ] = 0;
+      batch_cnt++;
     }
+    if( !batch_cnt ) continue;
+    fd_accdb_acquire( accdb, bank->accdb_fork_id, batch_cnt, pubkeys, writable, accs );
 
-    /* SIMD-0123: delegator rewards do not count towards the balance
-       https://github.com/anza-xyz/agave/blob/v4.4/vote/src/vote_account.rs#L225-L234 */
-    ulong available_balance = acc.lamports;
-    if( block_revenue_sharing ) {
-      ulong pending_delegator_rewards = 0UL;
-      if( FD_LIKELY( !fd_vote_account_pending_delegator_rewards( acc.data, acc.data_len, &pending_delegator_rewards ) ) ) {
-        available_balance = fd_ulong_sat_sub( acc.lamports, pending_delegator_rewards );
+    for( ulong i=0UL; i<batch_cnt; i++ ) {
+      fd_stake_accum_t * stake_accum = batch[ i ];
+      fd_acc_t const *   acc         = &accs[ i ];
+
+      fd_pubkey_t node_account_t_1 = {0};
+      ulong       stake_t_1        = stake_accum->stake;
+      ushort      commission_t_1   = 0;
+      uchar       bls_key_t_1[ FD_BLS_PUBKEY_COMPRESSED_SZ ];
+
+      if( FD_UNLIKELY( !acc->lamports ) ) continue;
+
+      /* SIMD-0123: delegator rewards do not count towards the balance
+         https://github.com/anza-xyz/agave/blob/v4.4/vote/src/vote_account.rs#L225-L234 */
+      ulong available_balance = acc->lamports;
+      if( block_revenue_sharing ) {
+        ulong pending_delegator_rewards = 0UL;
+        if( FD_LIKELY( !fd_vote_account_pending_delegator_rewards( acc->data, acc->data_len, &pending_delegator_rewards ) ) ) {
+          available_balance = fd_ulong_sat_sub( acc->lamports, pending_delegator_rewards );
+        }
       }
-    }
-    if( FD_UNLIKELY( !fd_stakes_vote_account_is_admissible( bank, available_balance, acc.owner, acc.data, acc.data_len ) ) ) {
-      fd_accdb_unread_one( accdb, &acc );
-      continue;
-    }
+      if( FD_UNLIKELY( !fd_stakes_vote_account_is_admissible( bank, available_balance, acc->owner, acc->data, acc->data_len ) ) ) continue;
 
-    FD_TEST( !fd_vote_account_commission_bps( acc.data, acc.data_len, FD_FEATURE_ACTIVE_BANK( bank, commission_rate_in_basis_points ), &commission_t_1 ) );
-    FD_TEST( !fd_vote_account_node_pubkey( acc.data, acc.data_len, &node_account_t_1 ) );
-    if( FD_LIKELY( fd_vote_account_has_bls_pubkey( acc.data, acc.data_len ) ) ) {
-      FD_TEST( !fd_vote_account_bls_pubkey( acc.data, acc.data_len, bls_key_t_1 ) );
+      FD_TEST( !fd_vote_account_commission_bps( acc->data, acc->data_len, FD_FEATURE_ACTIVE_BANK( bank, commission_rate_in_basis_points ), &commission_t_1 ) );
+      FD_TEST( !fd_vote_account_node_pubkey( acc->data, acc->data_len, &node_account_t_1 ) );
+      if( FD_LIKELY( fd_vote_account_has_bls_pubkey( acc->data, acc->data_len ) ) ) {
+        FD_TEST( !fd_vote_account_bls_pubkey( acc->data, acc->data_len, bls_key_t_1 ) );
+      }
+
+      /* SIMD-0123 fields and SIMD-0232 collectors from the same account
+         image as the inflation commission. */
+      ushort      block_revenue_commission_bps;
+      ulong       pending_delegator_rewards;
+      fd_pubkey_t inflation_collector;
+      fd_pubkey_t block_collector;
+      FD_TEST( !fd_vote_account_block_revenue_commission_bps( acc->data, acc->data_len, &block_revenue_commission_bps ) );
+      FD_TEST( !fd_vote_account_pending_delegator_rewards( acc->data, acc->data_len, &pending_delegator_rewards ) );
+      FD_TEST( !fd_vote_account_collectors( acc->data, acc->data_len, &stake_accum->pubkey, &node_account_t_1, &inflation_collector, &block_collector ) );
+
+      fd_validator_location_t location = fd_vote_account_location( acc->data, acc->data_len );
+      fd_vote_stakes_insert( vote_stakes, fork_id, &stake_accum->pubkey, &node_account_t_1, stake_t_1, commission_t_1, bls_key_t_1,
+                             block_revenue_commission_bps, pending_delegator_rewards, &inflation_collector, &block_collector, &location );
+      top_votes_eligible++;
     }
-
-    /* SIMD-0123 fields and SIMD-0232 collectors from the same account
-       image as the inflation commission. */
-    ushort      block_revenue_commission_bps;
-    ulong       pending_delegator_rewards;
-    fd_pubkey_t inflation_collector;
-    fd_pubkey_t block_collector;
-    FD_TEST( !fd_vote_account_block_revenue_commission_bps( acc.data, acc.data_len, &block_revenue_commission_bps ) );
-    FD_TEST( !fd_vote_account_pending_delegator_rewards( acc.data, acc.data_len, &pending_delegator_rewards ) );
-    FD_TEST( !fd_vote_account_collectors( acc.data, acc.data_len, &stake_accum->pubkey, &node_account_t_1, &inflation_collector, &block_collector ) );
-
-    fd_validator_location_t location = fd_vote_account_location( acc.data, acc.data_len );
-    fd_vote_stakes_insert( vote_stakes, fork_id, &stake_accum->pubkey, &node_account_t_1, stake_t_1, commission_t_1, bls_key_t_1,
-                           block_revenue_commission_bps, pending_delegator_rewards, &inflation_collector, &block_collector, &location );
-    top_votes_eligible++;
-    fd_accdb_unread_one( accdb, &acc );
+    fd_accdb_release( accdb, batch_cnt, accs );
   }
 
   /* The t-1 set is fixed from here on: rank it for Alpenglow. */
@@ -577,48 +594,62 @@ fd_refresh_vote_accounts( fd_bank_t *                    bank,
      accounts for the t-1 epoch. */
   bank->f.total_epoch_stake = 0UL;
   uchar __attribute__((aligned(FD_VOTE_STAKES_ITER_ALIGN))) t_1_iter_mem[ FD_VOTE_STAKES_ITER_FOOTPRINT ];
-  for( fd_vote_stakes_iter_t * iter = fd_vote_stakes_iter_init( vote_stakes, fork_id, FD_VOTE_STAKES_ITER_T_1, t_1_iter_mem );
-       !fd_vote_stakes_iter_done( vote_stakes, fork_id, FD_VOTE_STAKES_ITER_T_1, iter );
-       fd_vote_stakes_iter_next( vote_stakes, fork_id, FD_VOTE_STAKES_ITER_T_1, iter ) ) {
-    fd_vote_stakes_ele_t ele[1];
-    fd_vote_stakes_iter_ele( vote_stakes, fork_id, FD_VOTE_STAKES_ITER_T_1, iter, ele );
-
-    fd_vote_stakes_ele_t ele_t_3[1];
-    fd_vote_stakes_ele_t ele_t_2[1];
-    int    exists_t_3     = fd_vote_stakes_query_t_3( vote_stakes, fork_id, &ele->pubkey, ele_t_3 );
-    int    exists_t_2     = fd_vote_stakes_query_t_2( vote_stakes, fork_id, &ele->pubkey, ele_t_2 );
-    ushort commission_t_3 = exists_t_3 ? ele_t_3->commission : 0;
-    ushort commission_t_2 = exists_t_2 ? ele_t_2->commission : 0;
-
-    fd_vote_rewards_t * vote_ele = &runtime_stack->stakes.vote_ele[ vote_reward_cnt ];
-    vote_ele->pubkey             = ele->pubkey;
-    vote_ele->vote_rewards       = 0UL;
-    if( FD_FEATURE_ACTIVE_BANK( bank, delay_commission_updates ) ) {
-      vote_ele->commission = exists_t_3 ? commission_t_3 : (exists_t_2 ? commission_t_2 : ele->commission);
-    } else {
-      vote_ele->commission = ele->commission;
+  fd_vote_stakes_iter_t * t_1_iter = fd_vote_stakes_iter_init( vote_stakes, fork_id, FD_VOTE_STAKES_ITER_T_1, t_1_iter_mem );
+  while( !fd_vote_stakes_iter_done( vote_stakes, fork_id, FD_VOTE_STAKES_ITER_T_1, t_1_iter ) ) {
+    fd_vote_stakes_ele_t batch   [ FD_STAKES_ACC_BATCH ];
+    uchar const *        pubkeys [ FD_STAKES_ACC_BATCH ];
+    int                  writable[ FD_STAKES_ACC_BATCH ];
+    fd_acc_t             accs    [ FD_STAKES_ACC_BATCH ];
+    ulong batch_cnt = 0UL;
+    for( ; !fd_vote_stakes_iter_done( vote_stakes, fork_id, FD_VOTE_STAKES_ITER_T_1, t_1_iter ) && batch_cnt<FD_STAKES_ACC_BATCH;
+         fd_vote_stakes_iter_next( vote_stakes, fork_id, FD_VOTE_STAKES_ITER_T_1, t_1_iter ) ) {
+      fd_vote_stakes_iter_ele( vote_stakes, fork_id, FD_VOTE_STAKES_ITER_T_1, t_1_iter, &batch[ batch_cnt ] );
+      pubkeys [ batch_cnt ] = batch[ batch_cnt ].pubkey.uc;
+      writable[ batch_cnt ] = 0;
+      batch_cnt++;
     }
+    fd_accdb_acquire( accdb, bank->accdb_fork_id, batch_cnt, pubkeys, writable, accs );
 
-    fd_acc_t acc = fd_accdb_read_one( accdb, bank->accdb_fork_id, ele->pubkey.uc );
-    FD_TEST( acc.lamports );
+    for( ulong i=0UL; i<batch_cnt; i++ ) {
+      fd_vote_stakes_ele_t const * ele = &batch[ i ];
+      fd_acc_t const *             acc = &accs[ i ];
 
-    if( FD_UNLIKELY( vote_reward_cnt>=FD_RUNTIME_MAX_VAT_VOTE_ACCOUNTS ) ) {
-      FD_LOG_ERR(( "invariant violation: vote_reward_cnt >= epoch credits max" ));
+      fd_vote_stakes_ele_t ele_t_3[1];
+      fd_vote_stakes_ele_t ele_t_2[1];
+      int    exists_t_3     = fd_vote_stakes_query_t_3( vote_stakes, fork_id, &ele->pubkey, ele_t_3 );
+      int    exists_t_2     = fd_vote_stakes_query_t_2( vote_stakes, fork_id, &ele->pubkey, ele_t_2 );
+      ushort commission_t_3 = exists_t_3 ? ele_t_3->commission : 0;
+      ushort commission_t_2 = exists_t_2 ? ele_t_2->commission : 0;
+
+      fd_vote_rewards_t * vote_ele = &runtime_stack->stakes.vote_ele[ vote_reward_cnt ];
+      vote_ele->pubkey             = ele->pubkey;
+      vote_ele->vote_rewards       = 0UL;
+      if( FD_FEATURE_ACTIVE_BANK( bank, delay_commission_updates ) ) {
+        vote_ele->commission = exists_t_3 ? commission_t_3 : (exists_t_2 ? commission_t_2 : ele->commission);
+      } else {
+        vote_ele->commission = ele->commission;
+      }
+
+      FD_TEST( acc->lamports );
+
+      if( FD_UNLIKELY( vote_reward_cnt>=FD_RUNTIME_MAX_VAT_VOTE_ACCOUNTS ) ) {
+        FD_LOG_ERR(( "invariant violation: vote_reward_cnt >= epoch credits max" ));
+      }
+      fd_epoch_credits_t * epoch_credits = &epoch_credits_view->credits[ vote_reward_cnt ];
+      fd_memcpy( epoch_credits->pubkey, &ele->pubkey, sizeof(fd_pubkey_t) );
+      get_vote_credits( acc->data, acc->data_len, vote_ele->commission, epoch_credits );
+
+      if( FD_UNLIKELY( fd_bank_report_runtime_diffs( bank ) ) ) {
+        fd_event_runtime_vote_account_emit( bank, ele->pubkey.uc, ele->node_account.uc, ele->stake,
+                                            ele->commission, exists_t_2, commission_t_2, exists_t_3, commission_t_3,
+                                            vote_ele->commission, epoch_credits );
+      }
+
+      fd_vote_rewards_map_ele_insert( vote_reward_map, vote_ele, runtime_stack->stakes.vote_ele );
+      vote_reward_cnt++;
+      bank->f.total_epoch_stake += ele->stake;
     }
-    fd_epoch_credits_t * epoch_credits = &epoch_credits_view->credits[ vote_reward_cnt ];
-    fd_memcpy( epoch_credits->pubkey, &ele->pubkey, sizeof(fd_pubkey_t) );
-    get_vote_credits( acc.data, acc.data_len, vote_ele->commission, epoch_credits );
-    fd_accdb_unread_one( accdb, &acc );
-
-    if( FD_UNLIKELY( fd_bank_report_runtime_diffs( bank ) ) ) {
-      fd_event_runtime_vote_account_emit( bank, ele->pubkey.uc, ele->node_account.uc, ele->stake,
-                                          ele->commission, exists_t_2, commission_t_2, exists_t_3, commission_t_3,
-                                          vote_ele->commission, epoch_credits );
-    }
-
-    fd_vote_rewards_map_ele_insert( vote_reward_map, vote_ele, runtime_stack->stakes.vote_ele );
-    vote_reward_cnt++;
-    bank->f.total_epoch_stake += ele->stake;
+    fd_accdb_release( accdb, batch_cnt, accs );
   }
   epoch_credits_view->len = vote_reward_cnt;
   fd_epoch_credits_view_fini( epoch_credits_view );
