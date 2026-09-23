@@ -273,7 +273,13 @@ FD_UNIT_TEST( resolv_stash_map_hashes_full_key ) {
 }
 
 FD_UNIT_TEST( resolv_stash_map_seed_initialized ) {
-  void * tile_mem = fd_wksp_alloc_laddr( mini->wksp, alignof(fd_resolv_ctx_t), sizeof(fd_resolv_ctx_t), TOPO_TAG );
+  fd_topo_tile_t tile = { .tile_obj_id = 0UL };
+  tile.resolv.max_live_slots = TEST_MAX_LIVE_SLOTS;
+
+  /* privileged_init creates an io_uring in the tile scratch.  The
+     kernel tears a closed ring down asynchronously, so the scratch is
+     never freed. */
+  void * tile_mem = fd_wksp_alloc_laddr( mini->wksp, scratch_align(), scratch_footprint( &tile ), TOPO_TAG );
   FD_TEST( tile_mem );
 
   static fd_topo_t topo[1];
@@ -283,15 +289,15 @@ FD_UNIT_TEST( resolv_stash_map_seed_initialized ) {
     .wksp_id = 0UL,
     .offset  = (ulong)tile_mem-(ulong)mini->wksp,
   };
-  fd_topo_tile_t tile = { .tile_obj_id = 0UL };
-
   fd_resolv_ctx_t * ctx = tile_mem;
   ctx->map_seed = TEST_HASH_SEED;
   FD_TEST( fd_tile_resolv.privileged_init );
   fd_tile_resolv.privileged_init( topo, &tile );
   FD_TEST( ctx->map_seed!=TEST_HASH_SEED );
 
-  fd_wksp_free_laddr( tile_mem );
+#if defined(__linux__)
+  if( ctx->accdb_ring->ioring_fd>=0 ) fd_accdb_io_uring_fini( ctx->accdb_ring );
+#endif
 }
 
 static void
