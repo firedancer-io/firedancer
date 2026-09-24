@@ -136,14 +136,15 @@
 #include "../syscall/fd_vm_syscall.h"
 #include "../../../ballet/murmur3/fd_murmur3.h"
 #include "fd_transpile.h"
+#include "fd_transpile_idiv.h"
 
 //|.arch x64
 #if DASM_VERSION != 10500
 #error "Version mismatch between DynASM and included encoding engine"
 #endif
-#line 133 "fd_transpile_x86.dasc"
+#line 134 "fd_transpile_x86.dasc"
 //|.actionlist actions
-static const unsigned char actions[4240] = {
+static const unsigned char actions[4341] = {
   248,10,73,137,132,253,36,233,73,137,180,253,36,233,73,137,148,253,36,233,
   73,137,140,253,36,233,77,137,132,253,36,233,77,137,140,253,36,233,77,137,
   148,253,36,233,77,137,156,253,36,233,73,137,156,253,36,233,77,137,172,253,
@@ -255,89 +256,94 @@ static const unsigned char actions[4240] = {
   16,62,65,252,255,231,248,1,65,191,237,252,233,244,249,248,4,65,191,237,252,
   233,244,249,248,2,72,139,124,36,8,73,137,188,253,36,233,65,191,237,248,3,
   72,139,68,36,16,232,244,10,49,252,255,252,233,244,12,255,64,184,240,42,237,
-  255,72,199,192,240,35,237,255,72,184,240,34,237,237,255,254,0,72,131,191,
-  233,0,15,137,244,247,184,237,195,248,1,85,72,137,229,85,83,65,84,65,85,65,
-  86,65,87,49,201,252,243,72,15,30,201,81,72,131,252,236,8,73,137,252,252,73,
-  139,188,253,36,233,73,3,188,253,36,233,73,137,188,253,36,233,73,199,132,253,
-  36,233,252,255,252,255,252,255,252,255,73,139,188,253,36,233,72,193,252,239,
-  12,73,137,188,253,36,233,77,139,188,253,36,233,73,141,127,1,72,193,231,12,
-  73,3,188,253,36,233,73,137,188,253,36,233,232,244,11,77,59,188,253,36,233,
-  15,130,244,247,255,232,244,26,248,1,232,244,248,15,11,248,2,85,252,255,117,
-  252,248,72,141,108,36,8,72,131,252,236,8,252,233,245,255,73,129,172,253,36,
-  233,239,15,136,244,31,255,249,255,77,139,188,253,36,233,65,139,135,253,240,
-  131,233,255,76,141,184,253,240,3,233,232,244,18,191,237,65,139,7,240,131,
-  255,77,139,188,253,36,233,65,15,183,135,253,240,132,233,255,76,141,184,253,
-  240,3,233,232,244,17,191,237,65,15,183,7,240,132,255,77,139,188,253,36,233,
-  65,15,182,135,253,240,132,233,255,76,141,184,253,240,3,233,232,244,13,191,
-  237,65,15,182,7,240,132,255,77,139,188,253,36,233,73,139,135,253,240,131,
-  233,255,76,141,184,253,240,3,233,232,244,19,191,237,73,139,7,240,131,255,
-  77,139,188,253,36,233,65,199,135,233,237,255,76,141,184,253,240,3,233,232,
-  244,22,191,237,65,199,7,237,255,77,139,188,253,36,233,65,137,135,253,240,
-  131,233,255,76,141,184,253,240,3,233,232,244,22,191,237,65,137,7,240,131,
-  255,77,139,188,253,36,233,102,65,199,135,233,236,255,76,141,184,253,240,3,
-  233,232,244,21,191,237,102,65,199,7,236,255,77,139,188,253,36,233,102,65,
-  137,135,253,240,131,233,255,76,141,184,253,240,3,233,232,244,21,191,237,102,
-  65,137,7,240,131,255,77,139,188,253,36,233,65,198,135,233,235,255,76,141,
-  184,253,240,3,233,232,244,20,191,237,65,198,7,235,255,77,139,188,253,36,233,
-  65,136,135,253,240,131,233,255,76,141,184,253,240,3,233,232,244,20,191,237,
-  65,136,7,240,131,255,77,139,188,253,36,233,73,199,135,233,237,255,76,141,
-  184,253,240,3,233,232,244,23,191,237,73,199,7,237,255,77,139,188,253,36,233,
-  73,137,135,253,240,131,233,255,76,141,184,253,240,3,233,232,244,23,191,237,
-  73,137,7,240,131,255,64,129,192,240,43,239,72,99,192,240,131,240,35,255,72,
-  129,192,240,35,239,255,64,1,192,240,131,240,51,72,99,192,240,131,240,35,255,
-  72,1,192,240,131,240,35,255,64,129,232,240,43,239,72,99,192,240,131,240,35,
-  255,72,129,232,240,35,239,255,64,41,192,240,131,240,51,72,99,192,240,131,
-  240,35,255,72,41,192,240,131,240,35,255,64,105,192,240,131,240,51,239,72,
-  99,192,240,131,240,35,255,72,105,192,240,131,240,35,239,255,64,15,175,192,
-  240,132,240,52,72,99,192,240,131,240,35,255,72,15,175,192,240,132,240,36,
-  255,72,137,4,36,255,72,137,84,36,8,255,64,137,192,240,139,49,210,191,237,
-  252,247,252,247,255,137,194,255,64,137,192,240,43,255,72,139,4,36,255,72,
-  139,84,36,8,255,72,137,192,240,131,49,210,255,72,252,247,252,247,255,72,137,
-  194,255,72,137,192,240,35,255,64,137,199,240,139,133,252,255,15,133,244,247,
-  191,237,252,233,244,32,248,1,255,72,137,68,36,252,240,255,72,137,84,36,252,
-  248,255,64,137,192,240,139,49,210,252,247,252,247,255,72,139,68,36,252,240,
-  255,72,139,84,36,252,248,255,72,137,199,240,131,72,133,252,255,15,133,244,
-  247,191,237,252,233,244,32,248,1,255,72,137,192,240,131,49,210,72,252,247,
-  252,247,255,64,129,200,240,43,239,255,72,129,200,240,35,239,255,64,9,192,
-  240,131,240,51,255,72,9,192,240,131,240,35,255,64,129,224,240,43,239,255,
-  72,129,224,240,35,239,255,64,33,192,240,131,240,51,255,72,33,192,240,131,
-  240,35,255,64,193,224,240,43,235,255,72,193,224,240,35,235,255,196,226,121,
-  240,160,252,247,192,240,133,240,37,255,196,226,252,249,240,160,252,247,192,
-  240,133,240,37,255,64,193,232,240,43,235,255,72,193,232,240,35,235,255,196,
-  226,123,240,160,252,247,192,240,133,240,37,255,196,226,252,251,240,160,252,
-  247,192,240,133,240,37,255,64,252,247,216,240,43,255,72,252,247,216,240,35,
-  255,72,137,208,255,72,137,208,240,35,255,64,137,208,240,43,255,64,129,252,
-  240,240,43,239,255,72,129,252,240,240,35,239,255,64,49,192,240,131,240,51,
-  255,72,49,192,240,131,240,35,255,64,137,192,240,131,240,51,255,72,137,192,
-  240,131,240,35,255,64,193,252,248,240,43,235,255,72,193,252,248,240,35,235,
-  255,196,226,122,240,160,252,247,192,240,133,240,37,255,196,226,252,250,240,
-  160,252,247,192,240,133,240,37,255,64,15,183,192,240,132,240,52,255,102,64,
-  193,192,240,43,8,64,15,183,192,240,132,240,52,255,64,15,200,240,43,255,72,
-  15,200,240,35,255,72,133,192,240,131,240,35,255,72,129,252,248,240,35,239,
-  255,15,132,245,255,64,133,192,240,131,240,51,255,64,129,252,248,240,43,239,
-  255,72,57,192,240,131,240,35,15,132,245,255,64,57,192,240,131,240,51,15,132,
-  245,255,72,129,252,248,240,35,239,15,135,245,255,64,129,252,248,240,43,239,
-  15,135,245,255,72,57,192,240,131,240,35,15,135,245,255,64,57,192,240,131,
-  240,51,15,135,245,255,72,129,252,248,240,35,239,15,131,245,255,64,129,252,
-  248,240,43,239,15,131,245,255,72,57,192,240,131,240,35,15,131,245,255,64,
-  57,192,240,131,240,51,15,131,245,255,72,252,247,192,240,35,237,15,133,245,
-  255,64,252,247,192,240,43,237,15,133,245,255,72,133,192,240,131,240,35,15,
-  133,245,255,64,133,192,240,131,240,51,15,133,245,255,72,57,192,240,131,240,
-  35,15,133,245,255,64,57,192,240,131,240,51,15,133,245,255,72,129,252,248,
-  240,35,239,15,143,245,255,64,129,252,248,240,43,239,15,143,245,255,72,57,
-  192,240,131,240,35,15,143,245,255,64,57,192,240,131,240,51,15,143,245,255,
-  72,129,252,248,240,35,239,15,141,245,255,64,129,252,248,240,43,239,15,141,
-  245,255,72,57,192,240,131,240,35,15,141,245,255,64,57,192,240,131,240,51,
-  15,141,245,255,72,129,252,248,240,35,239,15,130,245,255,64,129,252,248,240,
-  43,239,15,130,245,255,72,57,192,240,131,240,35,15,130,245,255,64,57,192,240,
-  131,240,51,15,130,245,255,72,129,252,248,240,35,239,15,134,245,255,64,129,
-  252,248,240,43,239,15,134,245,255,72,57,192,240,131,240,35,15,134,245,255,
-  64,57,192,240,131,240,51,15,134,245,255,72,129,252,248,240,35,239,15,140,
-  245,255,64,129,252,248,240,43,239,15,140,245,255,72,57,192,240,131,240,35,
-  15,140,245,255,64,57,192,240,131,240,51,15,140,245,255,72,129,252,248,240,
-  35,239,15,142,245,255,64,129,252,248,240,43,239,15,142,245,255,72,57,192,
-  240,131,240,35,15,142,245,255,64,57,192,240,131,240,51,15,142,245,255,73,
-  129,172,253,36,233,239,255,232,245,255,252,233,244,33,255,73,199,132,253,
+  255,72,199,192,240,35,237,255,72,184,240,34,237,237,255,64,129,224,240,43,
+  239,255,64,137,192,240,131,240,51,255,64,193,232,240,43,235,255,64,137,199,
+  240,139,255,65,191,237,73,15,175,252,255,72,193,252,239,235,255,65,191,237,
+  76,15,175,252,255,73,193,252,239,32,76,1,252,255,72,193,252,239,235,255,105,
+  252,255,239,64,41,252,248,240,43,255,64,137,252,248,240,43,255,73,199,199,
+  237,255,49,252,255,76,57,252,248,240,35,73,15,67,252,255,72,41,252,248,240,
+  35,255,76,57,252,248,240,35,72,25,252,255,72,252,255,199,72,137,252,248,240,
+  35,255,72,129,224,240,35,239,255,72,193,232,240,35,235,255,73,137,215,72,
+  137,194,240,131,255,196,226,195,252,246,252,255,255,76,137,252,250,255,72,
+  1,199,240,131,72,209,223,255,72,105,252,255,239,72,41,252,248,240,35,255,
+  254,0,72,131,191,233,0,15,137,244,247,184,237,195,248,1,85,72,137,229,85,
+  83,65,84,65,85,65,86,65,87,49,201,252,243,72,15,30,201,81,72,131,252,236,
+  8,73,137,252,252,73,139,188,253,36,233,73,3,188,253,36,233,73,137,188,253,
+  36,233,73,199,132,253,36,233,252,255,252,255,252,255,252,255,73,139,188,253,
+  36,233,72,193,252,239,12,73,137,188,253,36,233,77,139,188,253,36,233,73,141,
+  127,1,72,193,231,12,73,3,188,253,36,233,73,137,188,253,36,233,232,244,11,
+  77,59,188,253,36,233,15,130,244,247,255,232,244,26,248,1,232,244,248,15,11,
+  248,2,85,252,255,117,252,248,72,141,108,36,8,72,131,252,236,8,252,233,245,
+  255,73,129,172,253,36,233,239,15,136,244,31,255,249,255,77,139,188,253,36,
+  233,65,139,135,253,240,131,233,255,76,141,184,253,240,3,233,232,244,18,191,
+  237,65,139,7,240,131,255,77,139,188,253,36,233,65,15,183,135,253,240,132,
+  233,255,76,141,184,253,240,3,233,232,244,17,191,237,65,15,183,7,240,132,255,
+  77,139,188,253,36,233,65,15,182,135,253,240,132,233,255,76,141,184,253,240,
+  3,233,232,244,13,191,237,65,15,182,7,240,132,255,77,139,188,253,36,233,73,
+  139,135,253,240,131,233,255,76,141,184,253,240,3,233,232,244,19,191,237,73,
+  139,7,240,131,255,77,139,188,253,36,233,65,199,135,233,237,255,76,141,184,
+  253,240,3,233,232,244,22,191,237,65,199,7,237,255,77,139,188,253,36,233,65,
+  137,135,253,240,131,233,255,76,141,184,253,240,3,233,232,244,22,191,237,65,
+  137,7,240,131,255,77,139,188,253,36,233,102,65,199,135,233,236,255,76,141,
+  184,253,240,3,233,232,244,21,191,237,102,65,199,7,236,255,77,139,188,253,
+  36,233,102,65,137,135,253,240,131,233,255,76,141,184,253,240,3,233,232,244,
+  21,191,237,102,65,137,7,240,131,255,77,139,188,253,36,233,65,198,135,233,
+  235,255,76,141,184,253,240,3,233,232,244,20,191,237,65,198,7,235,255,77,139,
+  188,253,36,233,65,136,135,253,240,131,233,255,76,141,184,253,240,3,233,232,
+  244,20,191,237,65,136,7,240,131,255,77,139,188,253,36,233,73,199,135,233,
+  237,255,76,141,184,253,240,3,233,232,244,23,191,237,73,199,7,237,255,77,139,
+  188,253,36,233,73,137,135,253,240,131,233,255,76,141,184,253,240,3,233,232,
+  244,23,191,237,73,137,7,240,131,255,64,129,192,240,43,239,72,99,192,240,131,
+  240,35,255,72,129,192,240,35,239,255,64,1,192,240,131,240,51,72,99,192,240,
+  131,240,35,255,72,1,192,240,131,240,35,255,64,129,232,240,43,239,72,99,192,
+  240,131,240,35,255,72,129,232,240,35,239,255,64,41,192,240,131,240,51,72,
+  99,192,240,131,240,35,255,72,41,192,240,131,240,35,255,64,105,192,240,131,
+  240,51,239,72,99,192,240,131,240,35,255,72,105,192,240,131,240,35,239,255,
+  64,15,175,192,240,132,240,52,72,99,192,240,131,240,35,255,72,15,175,192,240,
+  132,240,36,255,64,137,199,240,139,133,252,255,15,133,244,247,191,237,252,
+  233,244,32,248,1,255,72,137,68,36,252,240,255,72,137,84,36,252,248,255,64,
+  137,192,240,139,49,210,252,247,252,247,255,137,194,255,64,137,192,240,43,
+  255,72,139,68,36,252,240,255,72,139,84,36,252,248,255,72,137,199,240,131,
+  72,133,252,255,15,133,244,247,191,237,252,233,244,32,248,1,255,72,137,192,
+  240,131,49,210,72,252,247,252,247,255,72,137,194,255,72,137,192,240,35,255,
+  64,129,200,240,43,239,255,72,129,200,240,35,239,255,64,9,192,240,131,240,
+  51,255,72,9,192,240,131,240,35,255,64,33,192,240,131,240,51,255,72,33,192,
+  240,131,240,35,255,64,193,224,240,43,235,255,72,193,224,240,35,235,255,196,
+  226,121,240,160,252,247,192,240,133,240,37,255,196,226,252,249,240,160,252,
+  247,192,240,133,240,37,255,196,226,123,240,160,252,247,192,240,133,240,37,
+  255,196,226,252,251,240,160,252,247,192,240,133,240,37,255,64,252,247,216,
+  240,43,255,72,252,247,216,240,35,255,72,137,208,255,72,137,208,240,35,255,
+  64,137,208,240,43,255,64,129,252,240,240,43,239,255,72,129,252,240,240,35,
+  239,255,64,49,192,240,131,240,51,255,72,49,192,240,131,240,35,255,72,137,
+  192,240,131,240,35,255,64,193,252,248,240,43,235,255,72,193,252,248,240,35,
+  235,255,196,226,122,240,160,252,247,192,240,133,240,37,255,196,226,252,250,
+  240,160,252,247,192,240,133,240,37,255,64,15,183,192,240,132,240,52,255,102,
+  64,193,192,240,43,8,64,15,183,192,240,132,240,52,255,64,15,200,240,43,255,
+  72,15,200,240,35,255,72,133,192,240,131,240,35,255,72,129,252,248,240,35,
+  239,255,15,132,245,255,64,133,192,240,131,240,51,255,64,129,252,248,240,43,
+  239,255,72,57,192,240,131,240,35,15,132,245,255,64,57,192,240,131,240,51,
+  15,132,245,255,72,129,252,248,240,35,239,15,135,245,255,64,129,252,248,240,
+  43,239,15,135,245,255,72,57,192,240,131,240,35,15,135,245,255,64,57,192,240,
+  131,240,51,15,135,245,255,72,129,252,248,240,35,239,15,131,245,255,64,129,
+  252,248,240,43,239,15,131,245,255,72,57,192,240,131,240,35,15,131,245,255,
+  64,57,192,240,131,240,51,15,131,245,255,72,252,247,192,240,35,237,15,133,
+  245,255,64,252,247,192,240,43,237,15,133,245,255,72,133,192,240,131,240,35,
+  15,133,245,255,64,133,192,240,131,240,51,15,133,245,255,72,57,192,240,131,
+  240,35,15,133,245,255,64,57,192,240,131,240,51,15,133,245,255,72,129,252,
+  248,240,35,239,15,143,245,255,64,129,252,248,240,43,239,15,143,245,255,72,
+  57,192,240,131,240,35,15,143,245,255,64,57,192,240,131,240,51,15,143,245,
+  255,72,129,252,248,240,35,239,15,141,245,255,64,129,252,248,240,43,239,15,
+  141,245,255,72,57,192,240,131,240,35,15,141,245,255,64,57,192,240,131,240,
+  51,15,141,245,255,72,129,252,248,240,35,239,15,130,245,255,64,129,252,248,
+  240,43,239,15,130,245,255,72,57,192,240,131,240,35,15,130,245,255,64,57,192,
+  240,131,240,51,15,130,245,255,72,129,252,248,240,35,239,15,134,245,255,64,
+  129,252,248,240,43,239,15,134,245,255,72,57,192,240,131,240,35,15,134,245,
+  255,64,57,192,240,131,240,51,15,134,245,255,72,129,252,248,240,35,239,15,
+  140,245,255,64,129,252,248,240,43,239,15,140,245,255,72,57,192,240,131,240,
+  35,15,140,245,255,64,57,192,240,131,240,51,15,140,245,255,72,129,252,248,
+  240,35,239,15,142,245,255,64,129,252,248,240,43,239,15,142,245,255,72,57,
+  192,240,131,240,35,15,142,245,255,64,57,192,240,131,240,51,15,142,245,255,
+  73,129,172,253,36,233,239,255,232,245,255,252,233,244,33,255,73,199,132,253,
   36,233,237,232,245,255,73,129,172,253,36,233,239,73,199,132,253,36,233,237,
   73,137,199,240,131,232,244,30,255,252,233,244,27,255,232,244,10,65,191,237,
   49,252,255,252,233,244,12,249,255,249,85,252,255,117,252,248,72,141,108,36,
@@ -353,7 +359,7 @@ static const unsigned char actions[4240] = {
   137,252,248,72,141,101,208,65,95,65,94,65,93,65,92,91,201,195,255
 };
 
-#line 134 "fd_transpile_x86.dasc"
+#line 135 "fd_transpile_x86.dasc"
 //|.globals fd_xlat_
 enum {
   fd_xlat_regs_save,
@@ -382,14 +388,14 @@ enum {
   fd_xlat_exception_ill,
   fd_xlat__MAX
 };
-#line 135 "fd_transpile_x86.dasc"
+#line 136 "fd_transpile_x86.dasc"
 //|.type vm, fd_vm_t, r12
 #define Dt1(_V) (int)(ptrdiff_t)&(((fd_vm_t *)0)_V)
-#line 136 "fd_transpile_x86.dasc"
+#line 137 "fd_transpile_x86.dasc"
 //|.section code
 #define DASM_SECTION_CODE	0
 #define DASM_MAXSECTION		1
-#line 137 "fd_transpile_x86.dasc"
+#line 138 "fd_transpile_x86.dasc"
 
 struct fd_transpiler {
   dasm_State ** Dst;
@@ -432,7 +438,7 @@ emit_regs_subroutines( dasm_State ** Dst ) {
   //| mov vm->reg[10], r14
   //| ret
   dasm_put(Dst, 0, Dt1(->reg[0]), Dt1(->reg[1]), Dt1(->reg[2]), Dt1(->reg[3]), Dt1(->reg[4]), Dt1(->reg[5]), Dt1(->reg[6]), Dt1(->reg[7]), Dt1(->reg[8]), Dt1(->reg[9]), Dt1(->reg[10]));
-#line 178 "fd_transpile_x86.dasc"
+#line 179 "fd_transpile_x86.dasc"
 
   /* regs_restore: load BPF register state from fd_vm_t */
   //|->regs_restore:
@@ -449,7 +455,7 @@ emit_regs_subroutines( dasm_State ** Dst ) {
   //| mov r14, vm->reg[10]
   //| ret
   dasm_put(Dst, 70, Dt1(->reg[0]), Dt1(->reg[1]), Dt1(->reg[2]), Dt1(->reg[3]), Dt1(->reg[4]), Dt1(->reg[5]), Dt1(->reg[6]), Dt1(->reg[7]), Dt1(->reg[8]), Dt1(->reg[9]), Dt1(->reg[10]));
-#line 193 "fd_transpile_x86.dasc"
+#line 194 "fd_transpile_x86.dasc"
 }
 
 /* CU budgeting math
@@ -536,7 +542,7 @@ emit_ffi_call( fd_transpiler_t * t,
   //|=>(t->dasm_lbl_reloc0 + idx):
   //| .dword 0
   dasm_put(Dst, 140, (t->dasm_lbl_reloc0 + idx));
-#line 278 "fd_transpile_x86.dasc"
+#line 279 "fd_transpile_x86.dasc"
 }
 
 static void
@@ -553,7 +559,7 @@ emit_rodata_reloc( fd_transpiler_t * t,
   //|=>(t->dasm_lbl_reloc0 + idx):
   //| .dword 0
   dasm_put(Dst, 147, (t->dasm_lbl_reloc0 + idx));
-#line 293 "fd_transpile_x86.dasc"
+#line 294 "fd_transpile_x86.dasc"
 }
 
 //|.macro mmu_tlb_invalidate
@@ -583,11 +589,11 @@ emit_syscall_call( fd_transpiler_t * t,
   //| call ->regs_save
   //| cu_save
   dasm_put(Dst, 156, Dt1(->transpiled.tlb_vaddr_lo), Dt1(->transpiled.ic_cu_anchor), Dt1(->cu), Dt1(->ic));
-#line 321 "fd_transpile_x86.dasc"
+#line 322 "fd_transpile_x86.dasc"
   /* TODO a full register file save isn't required for most syscalls */
   //| mov rdi, r12 // fd_vm_t * vm
   dasm_put(Dst, 197);
-#line 323 "fd_transpile_x86.dasc"
+#line 324 "fd_transpile_x86.dasc"
   emit_ffi_call( t, sym_id_syscall_handler( slot_idx ) );
   //| cu_restore
   //| test eax, eax
@@ -605,7 +611,7 @@ emit_syscall_call( fd_transpiler_t * t,
   //| xor edi, edi
   //| jmp ->exception_charge
   dasm_put(Dst, 201, Dt1(->ic), Dt1(->cu), Dt1(->transpiled.ic_cu_anchor), FD_VM_SYSCALL_ERR_COMPUTE_BUDGET_EXCEEDED, Dt1(->cu), FD_VM_ERR_EBPF_SYSCALL_ERROR);
-#line 339 "fd_transpile_x86.dasc"
+#line 340 "fd_transpile_x86.dasc"
 }
 
 /* Software address translation routines
@@ -699,62 +705,62 @@ emit_mmu_routines( fd_transpiler_t * t ) {
   //|  mmu_translate_ld,1
   dasm_put(Dst, 270, Dt1(->transpiled.tlb_vaddr_lo), Dt1(->transpiled.tlb_vaddr_ld_hi), FD_VM_STACK_REGION, Dt1(->region_ld_sz[FD_VM_STACK_REGION]));
   dasm_put(Dst, 348, Dt1(->region_haddr[FD_VM_STACK_REGION]), FD_VM_PROG_REGION, FD_VM_HEAP_REGION, Dt1(->region_ld_sz[FD_VM_HEAP_REGION]));
-#line 430 "fd_transpile_x86.dasc"
+#line 431 "fd_transpile_x86.dasc"
   //|.align 32
   //|->mmu_translate_ld_2:
   //|  mmu_translate_ld,2
   dasm_put(Dst, 421, Dt1(->region_haddr[FD_VM_HEAP_REGION]), Dt1(->region_ld_sz[FD_VM_PROG_REGION]), Dt1(->region_haddr[FD_VM_PROG_REGION]), (0*0x100)+1);
   dasm_put(Dst, 508, Dt1(->transpiled.tlb_vaddr_lo), Dt1(->transpiled.tlb_vaddr_ld_hi), FD_VM_STACK_REGION, Dt1(->region_ld_sz[FD_VM_STACK_REGION]));
   dasm_put(Dst, 586, Dt1(->region_haddr[FD_VM_STACK_REGION]), FD_VM_PROG_REGION, FD_VM_HEAP_REGION, Dt1(->region_ld_sz[FD_VM_HEAP_REGION]), Dt1(->region_haddr[FD_VM_HEAP_REGION]));
-#line 433 "fd_transpile_x86.dasc"
+#line 434 "fd_transpile_x86.dasc"
   //|.align 32
   //|->mmu_translate_ld_4:
   //|  mmu_translate_ld,4
   dasm_put(Dst, 669, Dt1(->region_ld_sz[FD_VM_PROG_REGION]), Dt1(->region_haddr[FD_VM_PROG_REGION]), (0*0x100)+2);
   dasm_put(Dst, 742, Dt1(->transpiled.tlb_vaddr_lo), Dt1(->transpiled.tlb_vaddr_ld_hi), FD_VM_STACK_REGION, Dt1(->region_ld_sz[FD_VM_STACK_REGION]));
   dasm_put(Dst, 820, Dt1(->region_haddr[FD_VM_STACK_REGION]), FD_VM_PROG_REGION, FD_VM_HEAP_REGION, Dt1(->region_ld_sz[FD_VM_HEAP_REGION]), Dt1(->region_haddr[FD_VM_HEAP_REGION]));
-#line 436 "fd_transpile_x86.dasc"
+#line 437 "fd_transpile_x86.dasc"
   //|.align 32
   //|->mmu_translate_ld_8:
   //|  mmu_translate_ld,8
   dasm_put(Dst, 903, Dt1(->region_ld_sz[FD_VM_PROG_REGION]), Dt1(->region_haddr[FD_VM_PROG_REGION]), (0*0x100)+4);
   dasm_put(Dst, 976, Dt1(->transpiled.tlb_vaddr_lo), Dt1(->transpiled.tlb_vaddr_ld_hi), FD_VM_STACK_REGION, Dt1(->region_ld_sz[FD_VM_STACK_REGION]));
   dasm_put(Dst, 1054, Dt1(->region_haddr[FD_VM_STACK_REGION]), FD_VM_PROG_REGION, FD_VM_HEAP_REGION, Dt1(->region_ld_sz[FD_VM_HEAP_REGION]), Dt1(->region_haddr[FD_VM_HEAP_REGION]));
-#line 439 "fd_transpile_x86.dasc"
+#line 440 "fd_transpile_x86.dasc"
   //|.align 32
   //|->mmu_translate_st_1:
   //|  mmu_translate_st,1
   dasm_put(Dst, 1137, Dt1(->region_ld_sz[FD_VM_PROG_REGION]), Dt1(->region_haddr[FD_VM_PROG_REGION]), (0*0x100)+8);
   dasm_put(Dst, 1210, Dt1(->transpiled.tlb_vaddr_lo), Dt1(->transpiled.tlb_vaddr_st_hi), FD_VM_STACK_REGION, Dt1(->region_st_sz[FD_VM_STACK_REGION]));
   dasm_put(Dst, 1288, Dt1(->region_haddr[FD_VM_STACK_REGION]), FD_VM_PROG_REGION, FD_VM_HEAP_REGION, Dt1(->region_st_sz[FD_VM_HEAP_REGION]), Dt1(->region_haddr[FD_VM_HEAP_REGION]));
-#line 442 "fd_transpile_x86.dasc"
+#line 443 "fd_transpile_x86.dasc"
   //|.align 32
   //|->mmu_translate_st_2:
   //|  mmu_translate_st,2
   dasm_put(Dst, 1371, Dt1(->region_st_sz[FD_VM_PROG_REGION]), Dt1(->region_haddr[FD_VM_PROG_REGION]), (1*0x100)+1);
   dasm_put(Dst, 508, Dt1(->transpiled.tlb_vaddr_lo), Dt1(->transpiled.tlb_vaddr_st_hi), FD_VM_STACK_REGION, Dt1(->region_st_sz[FD_VM_STACK_REGION]));
   dasm_put(Dst, 586, Dt1(->region_haddr[FD_VM_STACK_REGION]), FD_VM_PROG_REGION, FD_VM_HEAP_REGION, Dt1(->region_st_sz[FD_VM_HEAP_REGION]), Dt1(->region_haddr[FD_VM_HEAP_REGION]));
-#line 445 "fd_transpile_x86.dasc"
+#line 446 "fd_transpile_x86.dasc"
   //|.align 32
   //|->mmu_translate_st_4:
   //|  mmu_translate_st,4
   dasm_put(Dst, 1444, Dt1(->region_st_sz[FD_VM_PROG_REGION]), Dt1(->region_haddr[FD_VM_PROG_REGION]), (1*0x100)+2);
   dasm_put(Dst, 742, Dt1(->transpiled.tlb_vaddr_lo), Dt1(->transpiled.tlb_vaddr_st_hi), FD_VM_STACK_REGION, Dt1(->region_st_sz[FD_VM_STACK_REGION]));
   dasm_put(Dst, 820, Dt1(->region_haddr[FD_VM_STACK_REGION]), FD_VM_PROG_REGION, FD_VM_HEAP_REGION, Dt1(->region_st_sz[FD_VM_HEAP_REGION]), Dt1(->region_haddr[FD_VM_HEAP_REGION]));
-#line 448 "fd_transpile_x86.dasc"
+#line 449 "fd_transpile_x86.dasc"
   //|.align 32
   //|->mmu_translate_st_8:
   //|  mmu_translate_st,8
   dasm_put(Dst, 1517, Dt1(->region_st_sz[FD_VM_PROG_REGION]), Dt1(->region_haddr[FD_VM_PROG_REGION]), (1*0x100)+4);
   dasm_put(Dst, 976, Dt1(->transpiled.tlb_vaddr_lo), Dt1(->transpiled.tlb_vaddr_st_hi), FD_VM_STACK_REGION, Dt1(->region_st_sz[FD_VM_STACK_REGION]));
   dasm_put(Dst, 1054, Dt1(->region_haddr[FD_VM_STACK_REGION]), FD_VM_PROG_REGION, FD_VM_HEAP_REGION, Dt1(->region_st_sz[FD_VM_HEAP_REGION]), Dt1(->region_haddr[FD_VM_HEAP_REGION]));
-#line 451 "fd_transpile_x86.dasc"
+#line 452 "fd_transpile_x86.dasc"
   //|->mmu_tlb_hit:
   //| // mem_translate_* jump to this label on fast path success
   //| sub r15, vm->transpiled.tlb_vaddr_lo
   //| add r15, vm->transpiled.tlb_haddr_lo
   dasm_put(Dst, 1590, Dt1(->region_st_sz[FD_VM_PROG_REGION]), Dt1(->region_haddr[FD_VM_PROG_REGION]), (1*0x100)+8, Dt1(->transpiled.tlb_vaddr_lo));
-#line 455 "fd_transpile_x86.dasc"
+#line 456 "fd_transpile_x86.dasc"
   //| // fall through
   //|->mmu_translate_check:
   //| test r15, r15
@@ -766,7 +772,7 @@ emit_mmu_routines( fd_transpiler_t * t ) {
   //| // disabled due to Spectre mitigations (e.g. Linux 7.0 Zen5 with
   //| // SEV-SNP enabled).
   dasm_put(Dst, 1667, Dt1(->transpiled.tlb_haddr_lo));
-#line 465 "fd_transpile_x86.dasc"
+#line 466 "fd_transpile_x86.dasc"
 
   //|// mmu_tlb_miss: arbitrary virtual address translation via C fallback.
   //|// Input args:
@@ -791,7 +797,7 @@ emit_mmu_routines( fd_transpiler_t * t ) {
   //| mov rdi, r12  // arg 0: fd_vm_t * vm
   //| mov rsi, r15  // arg 1: ulong     vaddr
   dasm_put(Dst, 1685);
-#line 488 "fd_transpile_x86.dasc"
+#line 489 "fd_transpile_x86.dasc"
   emit_ffi_call( t, FD_VM_TRANSPILE_SYM_MMU_TRANSLATE );
   //| mov r15, rax
   //| add rsp, 8
@@ -805,7 +811,7 @@ emit_mmu_routines( fd_transpiler_t * t ) {
   //| pop rax
   //| jmp ->mmu_translate_check
   dasm_put(Dst, 1729);
-#line 500 "fd_transpile_x86.dasc"
+#line 501 "fd_transpile_x86.dasc"
 }
 
 /* BPF to BPF calls */
@@ -849,10 +855,10 @@ emit_frame_helpers( fd_transpiler_t * t ) {
   //|2:
   //| mov r15d, 1
   dasm_put(Dst, 1753, Dt1(->frame_cnt), (int)sizeof(fd_vm_shadow_t), offsetof(fd_vm_t, shadow), 0, 8, Dt1(->pc), Dt1(->frame_cnt), Dt1(->frame_cnt), FD_VM_STACK_FRAME_MAX, Dt1(->stack_frame_sz), Dt1(->region_haddr[FD_VM_STACK_REGION]), Dt1(->transpiled.frame_haddr), Dt1(->transpiled.frame_clean_cnt));
-#line 542 "fd_transpile_x86.dasc"
+#line 543 "fd_transpile_x86.dasc"
   //| ret
   dasm_put(Dst, 1871);
-#line 543 "fd_transpile_x86.dasc"
+#line 544 "fd_transpile_x86.dasc"
 
   //|->bpfcall_frame_init:
   //| sub rsp, 8
@@ -861,7 +867,7 @@ emit_frame_helpers( fd_transpiler_t * t ) {
   //| cu_save
   //| mov rdi, r12
   dasm_put(Dst, 1879, Dt1(->transpiled.tlb_vaddr_lo), Dt1(->transpiled.ic_cu_anchor), Dt1(->cu), Dt1(->ic));
-#line 550 "fd_transpile_x86.dasc"
+#line 551 "fd_transpile_x86.dasc"
   emit_ffi_call( t, FD_VM_TRANSPILE_SYM_FRAME_INIT );
   //| cu_restore
   //| call ->regs_restore
@@ -869,7 +875,7 @@ emit_frame_helpers( fd_transpiler_t * t ) {
   //| xor r15d, r15d
   //| ret
   dasm_put(Dst, 1925, Dt1(->ic), Dt1(->cu), Dt1(->transpiled.ic_cu_anchor));
-#line 556 "fd_transpile_x86.dasc"
+#line 557 "fd_transpile_x86.dasc"
 
   //|->bpfcall_frame_pop:
   //| mov r15, vm->frame_cnt
@@ -893,7 +899,7 @@ emit_frame_helpers( fd_transpiler_t * t ) {
   //| xor r15d, r15d
   //| jmp ->unwind
   dasm_put(Dst, 1956, Dt1(->frame_cnt), Dt1(->frame_cnt), (int)sizeof(fd_vm_shadow_t), offsetof(fd_vm_t, shadow), 0, 8, Dt1(->region_haddr[FD_VM_STACK_REGION]), Dt1(->transpiled.frame_haddr), Dt1(->transpiled.ic_cu_anchor), Dt1(->cu), Dt1(->ic));
-#line 578 "fd_transpile_x86.dasc"
+#line 579 "fd_transpile_x86.dasc"
 
   //|->call_imm_depth:
   //| call ->regs_save
@@ -901,7 +907,7 @@ emit_frame_helpers( fd_transpiler_t * t ) {
   //| xor edi, edi
   //| jmp ->exception_charge
   dasm_put(Dst, 2067, FD_VM_ERR_EBPF_CALL_DEPTH_EXCEEDED);
-#line 584 "fd_transpile_x86.dasc"
+#line 585 "fd_transpile_x86.dasc"
 }
 
 /* emit_callx_handler: generate subroutine for interpreting callx
@@ -952,7 +958,7 @@ emit_callx_handler( fd_transpiler_t * t ) {
   //| // check if it is a valid call destination (start of BB)
   //|
   dasm_put(Dst, 2083, 0, Dt1(->text_off), Dt1(->text_cnt));
-#line 633 "fd_transpile_x86.dasc"
+#line 634 "fd_transpile_x86.dasc"
   emit_rodata_reloc( t, FD_VM_TRANSPILE_SYM_BB_BITMAP );
   //| bt [rax], rdi
   //| jnc >2 // jump into middle of a basic block, bail to interpreter
@@ -967,7 +973,7 @@ emit_callx_handler( fd_transpiler_t * t ) {
   //| bzhi r15, [rax + rdi*8], r15
   //| popcnt r15, r15
   dasm_put(Dst, 2173);
-#line 646 "fd_transpile_x86.dasc"
+#line 647 "fd_transpile_x86.dasc"
   emit_rodata_reloc( t, FD_VM_TRANSPILE_SYM_BB_SEQ );
   //| add r15, qword [rax + rdi*8]
   //|
@@ -975,7 +981,7 @@ emit_callx_handler( fd_transpiler_t * t ) {
   //| // map it to the address of its first x86 instruction
   //|
   dasm_put(Dst, 2210);
-#line 652 "fd_transpile_x86.dasc"
+#line 653 "fd_transpile_x86.dasc"
   emit_rodata_reloc( t, FD_VM_TRANSPILE_SYM_BB_JMP );
   //| movsxd r15, dword [rax+r15*4]
   //| add r15, rax
@@ -1002,7 +1008,7 @@ emit_callx_handler( fd_transpiler_t * t ) {
   //| xor edi, edi
   //| jmp ->exception_charge
   dasm_put(Dst, 2216, FD_VM_ERR_EBPF_CALL_OUTSIDE_TEXT_SEGMENT, FD_VM_ERR_EBPF_CALL_DEPTH_EXCEEDED, Dt1(->pc), FD_VM_ERR_BAIL);
-#line 677 "fd_transpile_x86.dasc"
+#line 678 "fd_transpile_x86.dasc"
 }
 
 /* emit_const64: load a 64-bit immediate into an x86 register. */
@@ -1014,15 +1020,168 @@ emit_const64( dasm_State ** Dst,
   if( value<=(ulong)UINT_MAX ) {
     //| mov Rd(reg), (uint)value
     dasm_put(Dst, 2289, (reg), (uint)value);
-#line 687 "fd_transpile_x86.dasc"
+#line 688 "fd_transpile_x86.dasc"
   } else if( value==(ulong)(long)(int)(uint)value ) {
     //| mov Rq(reg), (int)(uint)value
     dasm_put(Dst, 2295, (reg), (int)(uint)value);
-#line 689 "fd_transpile_x86.dasc"
+#line 690 "fd_transpile_x86.dasc"
   } else {
     //| mov64 Rq(reg), value
     dasm_put(Dst, 2302, (reg), (unsigned int)(value), (unsigned int)((value)>>32));
-#line 691 "fd_transpile_x86.dasc"
+#line 692 "fd_transpile_x86.dasc"
+  }
+}
+
+/* emit_udiv32_imm: reg = (uint)reg / d (or % d if is_mod), zero
+   extended to 64 bits.  d must be non-zero.  Clobbers rdi, r15. */
+
+static void
+emit_udiv32_imm( dasm_State ** Dst,
+                 uchar         reg,
+                 uint          d,
+                 int           is_mod ) {
+  if( fd_uint_is_pow2( d ) ) {
+    int s = fd_uint_find_msb( d );
+    if( is_mod ) {
+      //| and Rd(reg), d-1U
+      dasm_put(Dst, 2309, (reg), d-1U);
+#line 707 "fd_transpile_x86.dasc"
+    } else if( s==0 ) {
+      //| mov Rd(reg), Rd(reg)
+      dasm_put(Dst, 2316, (reg), (reg));
+#line 709 "fd_transpile_x86.dasc"
+    } else {
+      //| shr Rd(reg), s
+      dasm_put(Dst, 2324, (reg), s);
+#line 711 "fd_transpile_x86.dasc"
+    }
+    return;
+  }
+
+  int   k;
+  ulong m = fd_transpile_udiv32_magic( d, &k );
+  //| mov edi, Rd(reg)
+  dasm_put(Dst, 2331, (reg));
+#line 718 "fd_transpile_x86.dasc"
+  if( m<=(ulong)UINT_MAX ) {
+    /* q = (n*m)>>k, n*m < 2^64 */
+    //| mov r15d, (uint)m
+    //| imul rdi, r15
+    //| shr rdi, k
+    dasm_put(Dst, 2337, (uint)m, k);
+#line 723 "fd_transpile_x86.dasc"
+  } else {
+    /* m = 2^32+m', (n*m)>>32 = n + ((n*m')>>32) < 2^33 */
+    //| mov r15d, (uint)m
+    //| imul r15, rdi
+    //| shr r15, 32
+    //| add rdi, r15
+    //| shr rdi, k-32
+    dasm_put(Dst, 2351, (uint)m, k-32);
+#line 730 "fd_transpile_x86.dasc"
+  }
+  if( is_mod ) {
+    //| imul edi, edi, d
+    //| sub Rd(reg), edi
+    dasm_put(Dst, 2374, d, (reg));
+#line 734 "fd_transpile_x86.dasc"
+  } else {
+    //| mov Rd(reg), edi
+    dasm_put(Dst, 2385, (reg));
+#line 736 "fd_transpile_x86.dasc"
+  }
+}
+
+/* emit_udiv64_imm: reg = reg / d (or % d if is_mod).  d is the sign
+   extended imm32, and must be non-zero.  Clobbers rdi, r15. */
+
+static void
+emit_udiv64_imm( dasm_State ** Dst,
+                 uchar         reg,
+                 uint          imm,
+                 int           is_mod ) {
+  ulong d = (ulong)(long)(int)imm;
+
+  if( (long)d<0L ) {
+    /* d>=2^63, so q = n>=d */
+    //| mov r15, (int)imm
+    dasm_put(Dst, 2392, (int)imm);
+#line 752 "fd_transpile_x86.dasc"
+    if( is_mod ) {
+      //| xor edi, edi
+      //| cmp Rq(reg), r15
+      //| cmovae rdi, r15
+      //| sub Rq(reg), rdi
+      dasm_put(Dst, 2397, (reg), (reg));
+#line 757 "fd_transpile_x86.dasc"
+    } else {
+      //| cmp Rq(reg), r15
+      //| sbb rdi, rdi
+      //| inc rdi
+      //| mov Rq(reg), rdi
+      dasm_put(Dst, 2418, (reg), (reg));
+#line 762 "fd_transpile_x86.dasc"
+    }
+    return;
+  }
+
+  if( fd_ulong_is_pow2( d ) ) {
+    int s = fd_ulong_find_msb( d );
+    if( is_mod ) {
+      //| and Rq(reg), (int)(d-1UL)
+      dasm_put(Dst, 2439, (reg), (int)(d-1UL));
+#line 770 "fd_transpile_x86.dasc"
+    } else if( s ) {
+      //| shr Rq(reg), s
+      dasm_put(Dst, 2446, (reg), s);
+#line 772 "fd_transpile_x86.dasc"
+    }
+    return;
+  }
+
+  int     k;
+  uint128 m = fd_transpile_udiv64_magic( d, &k );
+  /* mulx takes n in rdx */
+  if( reg!=2U ) {
+    //| mov r15, rdx
+    //| mov rdx, Rq(reg)
+    dasm_put(Dst, 2453, (reg));
+#line 782 "fd_transpile_x86.dasc"
+  }
+  emit_const64( Dst, 7U, (ulong)m );
+  //| mulx rdi, rdi, rdi
+  dasm_put(Dst, 2462);
+#line 785 "fd_transpile_x86.dasc"
+  if( reg!=2U ) {
+    //| mov rdx, r15
+    dasm_put(Dst, 2470);
+#line 787 "fd_transpile_x86.dasc"
+  }
+  if( m>>64 ) {
+    /* m = 2^64+m', (n*m)>>64 = n + ((n*m')>>64) < 2^65 */
+    //| add rdi, Rq(reg)
+    //| rcr rdi, 1
+    dasm_put(Dst, 2475, (reg));
+#line 792 "fd_transpile_x86.dasc"
+    if( k>65 ) {
+      //| shr rdi, k-65
+      dasm_put(Dst, 2345, k-65);
+#line 794 "fd_transpile_x86.dasc"
+    }
+  } else if( k>64 ) {
+    //| shr rdi, k-64
+    dasm_put(Dst, 2345, k-64);
+#line 797 "fd_transpile_x86.dasc"
+  }
+  if( is_mod ) {
+    //| imul rdi, rdi, (int)imm
+    //| sub Rq(reg), rdi
+    dasm_put(Dst, 2484, (int)imm, (reg));
+#line 801 "fd_transpile_x86.dasc"
+  } else {
+    //| mov Rq(reg), rdi
+    dasm_put(Dst, 2432, (reg));
+#line 803 "fd_transpile_x86.dasc"
   }
 }
 
@@ -1088,8 +1247,8 @@ fd_vm_transpile_code( dasm_State **   Dst,
   dasm_setup( Dst, actions );
 
   //|.code
-  dasm_put(Dst, 2309);
-#line 756 "fd_transpile_x86.dasc"
+  dasm_put(Dst, 2496);
+#line 868 "fd_transpile_x86.dasc"
   //| cmp qword [rdi+offsetof(fd_vm_t, cu)], 0
   //| jns >1
   //| mov eax, FD_VM_ERR_INVAL
@@ -1131,8 +1290,8 @@ fd_vm_transpile_code( dasm_State **   Dst,
   //| cmp r15, vm->transpiled.frame_clean_cnt
   //| jb >1
   //| call ->bpfcall_frame_init
-  dasm_put(Dst, 2311, offsetof(fd_vm_t, cu), FD_VM_ERR_INVAL, Dt1(->ic), Dt1(->cu), Dt1(->transpiled.ic_cu_anchor), Dt1(->transpiled.tlb_vaddr_lo), Dt1(->stack_clean), Dt1(->transpiled.frame_clean_cnt), Dt1(->frame_cnt), Dt1(->region_haddr[FD_VM_STACK_REGION]), Dt1(->transpiled.frame_haddr), Dt1(->transpiled.frame_clean_cnt));
-#line 797 "fd_transpile_x86.dasc"
+  dasm_put(Dst, 2498, offsetof(fd_vm_t, cu), FD_VM_ERR_INVAL, Dt1(->ic), Dt1(->cu), Dt1(->transpiled.ic_cu_anchor), Dt1(->transpiled.tlb_vaddr_lo), Dt1(->stack_clean), Dt1(->transpiled.frame_clean_cnt), Dt1(->frame_cnt), Dt1(->region_haddr[FD_VM_STACK_REGION]), Dt1(->transpiled.frame_haddr), Dt1(->transpiled.frame_clean_cnt));
+#line 909 "fd_transpile_x86.dasc"
   //|1:
   //| // enter the entrypoint function with a regular sBPF function frame
   //| // (program exit unwinds to the root frame, so the call never returns)
@@ -1142,8 +1301,8 @@ fd_vm_transpile_code( dasm_State **   Dst,
   //| sbpf_frame_enter
   //| sub rsp, 8
   //| jmp =>bpf_entry_pc
-  dasm_put(Dst, 2446, bpf_entry_pc);
-#line 806 "fd_transpile_x86.dasc"
+  dasm_put(Dst, 2633, bpf_entry_pc);
+#line 918 "fd_transpile_x86.dasc"
 
   static uchar const bpf_x86_reg[] = {
     /* r0  - rax */  0U,
@@ -1186,15 +1345,15 @@ fd_vm_transpile_code( dasm_State **   Dst,
     if( bpf_bb_splits[ pc>>6 ] & (1UL<<( pc&63UL )) ) {
       if( pc>bb_start ) {
         //| cu_charge (pc-bb_start-bb_lddw)
-        dasm_put(Dst, 2478, Dt1(->cu), (pc-bb_start-bb_lddw));
-#line 848 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 2665, Dt1(->cu), (pc-bb_start-bb_lddw));
+#line 960 "fd_transpile_x86.dasc"
       }
       bb_start = pc;
       bb_lddw  = 0UL;
     }
     //|=>pc:
-    dasm_put(Dst, 2490, pc);
-#line 853 "fd_transpile_x86.dasc"
+    dasm_put(Dst, 2677, pc);
+#line 965 "fd_transpile_x86.dasc"
 
     int is_branch = ( ( (opcode&7UL)==5UL ) |
                       ( (opcode&7UL)==6UL ) ) &
@@ -1202,8 +1361,8 @@ fd_vm_transpile_code( dasm_State **   Dst,
                     ( opcode!=0x8dUL );
     if( is_branch ) {
       //| cu_charge (pc+1UL-bb_start-bb_lddw)
-      dasm_put(Dst, 2478, Dt1(->cu), (pc+1UL-bb_start-bb_lddw));
-#line 860 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 2665, Dt1(->cu), (pc+1UL-bb_start-bb_lddw));
+#line 972 "fd_transpile_x86.dasc"
       bb_start = pc+1UL;
       bb_lddw  = 0UL;
     }
@@ -1240,60 +1399,60 @@ fd_vm_transpile_code( dasm_State **   Dst,
       if( is_stack_frame_access( sbpf_version, src, offset, 4 ) ) {
         //| mov r15, vm->transpiled.frame_haddr
         //| mov Rd(x86_dst), [r15+offset]
-        dasm_put(Dst, 2492, Dt1(->transpiled.frame_haddr), (x86_dst), offset);
-#line 896 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 2679, Dt1(->transpiled.frame_haddr), (x86_dst), offset);
+#line 1008 "fd_transpile_x86.dasc"
       } else {
         //| lea r15, [Rq(x86_src)+offset]
         //| call ->mmu_translate_ld_4
         //| mov edi, (uint)(pc+1UL-bb_start-bb_lddw)
         //| mov Rd(x86_dst), [r15]
-        dasm_put(Dst, 2506, (x86_src), offset, (uint)(pc+1UL-bb_start-bb_lddw), (x86_dst));
-#line 901 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 2693, (x86_src), offset, (uint)(pc+1UL-bb_start-bb_lddw), (x86_dst));
+#line 1013 "fd_transpile_x86.dasc"
       }
       break;
     case 0x69: /* LDXH */
       if( is_stack_frame_access( sbpf_version, src, offset, 2 ) ) {
         //| mov r15, vm->transpiled.frame_haddr
         //| movzx Rd(x86_dst), word [r15+offset]
-        dasm_put(Dst, 2524, Dt1(->transpiled.frame_haddr), (x86_dst), offset);
-#line 907 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 2711, Dt1(->transpiled.frame_haddr), (x86_dst), offset);
+#line 1019 "fd_transpile_x86.dasc"
       } else {
         //| lea r15, [Rq(x86_src)+offset]
         //| call ->mmu_translate_ld_2
         //| mov edi, (uint)(pc+1UL-bb_start-bb_lddw)
         //| movzx Rd(x86_dst), word [r15]
-        dasm_put(Dst, 2539, (x86_src), offset, (uint)(pc+1UL-bb_start-bb_lddw), (x86_dst));
-#line 912 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 2726, (x86_src), offset, (uint)(pc+1UL-bb_start-bb_lddw), (x86_dst));
+#line 1024 "fd_transpile_x86.dasc"
       }
       break;
     case 0x71: /* LDXB */
       if( is_stack_frame_access( sbpf_version, src, offset, 1 ) ) {
         //| mov r15, vm->transpiled.frame_haddr
         //| movzx Rd(x86_dst), byte [r15+offset]
-        dasm_put(Dst, 2558, Dt1(->transpiled.frame_haddr), (x86_dst), offset);
-#line 918 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 2745, Dt1(->transpiled.frame_haddr), (x86_dst), offset);
+#line 1030 "fd_transpile_x86.dasc"
       } else {
         //| lea r15, [Rq(x86_src)+offset]
         //| call ->mmu_translate_ld_1
         //| mov edi, (uint)(pc+1UL-bb_start-bb_lddw)
         //| movzx Rd(x86_dst), byte [r15]
-        dasm_put(Dst, 2573, (x86_src), offset, (uint)(pc+1UL-bb_start-bb_lddw), (x86_dst));
-#line 923 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 2760, (x86_src), offset, (uint)(pc+1UL-bb_start-bb_lddw), (x86_dst));
+#line 1035 "fd_transpile_x86.dasc"
       }
       break;
     case 0x79: /* LDXDW */
       if( is_stack_frame_access( sbpf_version, src, offset, 8 ) ) {
         //| mov r15, vm->transpiled.frame_haddr
         //| mov Rq(x86_dst), [r15+offset]
-        dasm_put(Dst, 2592, Dt1(->transpiled.frame_haddr), (x86_dst), offset);
-#line 929 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 2779, Dt1(->transpiled.frame_haddr), (x86_dst), offset);
+#line 1041 "fd_transpile_x86.dasc"
       } else {
         //| lea r15, [Rq(x86_src)+offset]
         //| call ->mmu_translate_ld_8
         //| mov edi, (uint)(pc+1UL-bb_start-bb_lddw)
         //| mov Rq(x86_dst), [r15]
-        dasm_put(Dst, 2606, (x86_src), offset, (uint)(pc+1UL-bb_start-bb_lddw), (x86_dst));
-#line 934 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 2793, (x86_src), offset, (uint)(pc+1UL-bb_start-bb_lddw), (x86_dst));
+#line 1046 "fd_transpile_x86.dasc"
       }
       break;
 
@@ -1303,120 +1462,120 @@ fd_vm_transpile_code( dasm_State **   Dst,
       if( is_stack_frame_access( sbpf_version, dst, offset, 4 ) ) {
         //| mov r15, vm->transpiled.frame_haddr
         //| mov dword [r15+offset], imm
-        dasm_put(Dst, 2624, Dt1(->transpiled.frame_haddr), offset, imm);
-#line 943 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 2811, Dt1(->transpiled.frame_haddr), offset, imm);
+#line 1055 "fd_transpile_x86.dasc"
       } else {
         //| lea r15, [Rq(x86_dst)+offset]
         //| call ->mmu_translate_st_4
         //| mov edi, (uint)(pc+1UL-bb_start-bb_lddw)
         //| mov dword [r15], imm
-        dasm_put(Dst, 2636, (x86_dst), offset, (uint)(pc+1UL-bb_start-bb_lddw), imm);
-#line 948 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 2823, (x86_dst), offset, (uint)(pc+1UL-bb_start-bb_lddw), imm);
+#line 1060 "fd_transpile_x86.dasc"
       }
       break;
     case 0x63: /* STXW */
       if( is_stack_frame_access( sbpf_version, dst, offset, 4 ) ) {
         //| mov r15, vm->transpiled.frame_haddr
         //| mov [r15+offset], Rd(x86_src)
-        dasm_put(Dst, 2653, Dt1(->transpiled.frame_haddr), (x86_src), offset);
-#line 954 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 2840, Dt1(->transpiled.frame_haddr), (x86_src), offset);
+#line 1066 "fd_transpile_x86.dasc"
       } else {
         //| lea r15, [Rq(x86_dst)+offset]
         //| call ->mmu_translate_st_4
         //| mov edi, (uint)(pc+1UL-bb_start-bb_lddw)
         //| mov [r15], Rd(x86_src)
-        dasm_put(Dst, 2667, (x86_dst), offset, (uint)(pc+1UL-bb_start-bb_lddw), (x86_src));
-#line 959 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 2854, (x86_dst), offset, (uint)(pc+1UL-bb_start-bb_lddw), (x86_src));
+#line 1071 "fd_transpile_x86.dasc"
       }
       break;
     case 0x6a: /* STH */
       if( is_stack_frame_access( sbpf_version, dst, offset, 2 ) ) {
         //| mov r15, vm->transpiled.frame_haddr
         //| mov word [r15+offset], (ushort)imm
-        dasm_put(Dst, 2685, Dt1(->transpiled.frame_haddr), offset, (ushort)imm);
-#line 965 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 2872, Dt1(->transpiled.frame_haddr), offset, (ushort)imm);
+#line 1077 "fd_transpile_x86.dasc"
       } else {
         //| lea r15, [Rq(x86_dst)+offset]
         //| call ->mmu_translate_st_2
         //| mov edi, (uint)(pc+1UL-bb_start-bb_lddw)
         //| mov word [r15], (ushort)imm
-        dasm_put(Dst, 2698, (x86_dst), offset, (uint)(pc+1UL-bb_start-bb_lddw), (ushort)imm);
-#line 970 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 2885, (x86_dst), offset, (uint)(pc+1UL-bb_start-bb_lddw), (ushort)imm);
+#line 1082 "fd_transpile_x86.dasc"
       }
       break;
     case 0x6b: /* STXH */
       if( is_stack_frame_access( sbpf_version, dst, offset, 2 ) ) {
         //| mov r15, vm->transpiled.frame_haddr
         //| mov [r15+offset], Rw(x86_src)
-        dasm_put(Dst, 2716, Dt1(->transpiled.frame_haddr), (x86_src), offset);
-#line 976 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 2903, Dt1(->transpiled.frame_haddr), (x86_src), offset);
+#line 1088 "fd_transpile_x86.dasc"
       } else {
         //| lea r15, [Rq(x86_dst)+offset]
         //| call ->mmu_translate_st_2
         //| mov edi, (uint)(pc+1UL-bb_start-bb_lddw)
         //| mov [r15], Rw(x86_src)
-        dasm_put(Dst, 2731, (x86_dst), offset, (uint)(pc+1UL-bb_start-bb_lddw), (x86_src));
-#line 981 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 2918, (x86_dst), offset, (uint)(pc+1UL-bb_start-bb_lddw), (x86_src));
+#line 1093 "fd_transpile_x86.dasc"
       }
       break;
     case 0x72: /* STB */
       if( is_stack_frame_access( sbpf_version, dst, offset, 1 ) ) {
         //| mov r15, vm->transpiled.frame_haddr
         //| mov byte [r15+offset], (uchar)imm
-        dasm_put(Dst, 2750, Dt1(->transpiled.frame_haddr), offset, (uchar)imm);
-#line 987 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 2937, Dt1(->transpiled.frame_haddr), offset, (uchar)imm);
+#line 1099 "fd_transpile_x86.dasc"
       } else {
         //| lea r15, [Rq(x86_dst)+offset]
         //| call ->mmu_translate_st_1
         //| mov edi, (uint)(pc+1UL-bb_start-bb_lddw)
         //| mov byte [r15], (uchar)imm
-        dasm_put(Dst, 2762, (x86_dst), offset, (uint)(pc+1UL-bb_start-bb_lddw), (uchar)imm);
-#line 992 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 2949, (x86_dst), offset, (uint)(pc+1UL-bb_start-bb_lddw), (uchar)imm);
+#line 1104 "fd_transpile_x86.dasc"
       }
       break;
     case 0x73: /* STXB */
       if( is_stack_frame_access( sbpf_version, dst, offset, 1 ) ) {
         //| mov r15, vm->transpiled.frame_haddr
         //| mov [r15+offset], Rb(x86_src)
-        dasm_put(Dst, 2779, Dt1(->transpiled.frame_haddr), (x86_src), offset);
-#line 998 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 2966, Dt1(->transpiled.frame_haddr), (x86_src), offset);
+#line 1110 "fd_transpile_x86.dasc"
       } else {
         //| lea r15, [Rq(x86_dst)+offset]
         //| call ->mmu_translate_st_1
         //| mov edi, (uint)(pc+1UL-bb_start-bb_lddw)
         //| mov [r15], Rb(x86_src)
-        dasm_put(Dst, 2793, (x86_dst), offset, (uint)(pc+1UL-bb_start-bb_lddw), (x86_src));
-#line 1003 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 2980, (x86_dst), offset, (uint)(pc+1UL-bb_start-bb_lddw), (x86_src));
+#line 1115 "fd_transpile_x86.dasc"
       }
       break;
     case 0x7a: /* STDW */
       if( is_stack_frame_access( sbpf_version, dst, offset, 8 ) ) {
         //| mov r15, vm->transpiled.frame_haddr
         //| mov qword [r15+offset], (int)imm
-        dasm_put(Dst, 2811, Dt1(->transpiled.frame_haddr), offset, (int)imm);
-#line 1009 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 2998, Dt1(->transpiled.frame_haddr), offset, (int)imm);
+#line 1121 "fd_transpile_x86.dasc"
       } else {
         //| lea r15, [Rq(x86_dst)+offset]
         //| call ->mmu_translate_st_8
         //| mov edi, (uint)(pc+1UL-bb_start-bb_lddw)
         //| mov qword [r15], (int)imm
-        dasm_put(Dst, 2823, (x86_dst), offset, (uint)(pc+1UL-bb_start-bb_lddw), (int)imm);
-#line 1014 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3010, (x86_dst), offset, (uint)(pc+1UL-bb_start-bb_lddw), (int)imm);
+#line 1126 "fd_transpile_x86.dasc"
       }
       break;
     case 0x7b: /* STXDW */
       if( is_stack_frame_access( sbpf_version, dst, offset, 8 ) ) {
         //| mov r15, vm->transpiled.frame_haddr
         //| mov [r15+offset], Rq(x86_src)
-        dasm_put(Dst, 2840, Dt1(->transpiled.frame_haddr), (x86_src), offset);
-#line 1020 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3027, Dt1(->transpiled.frame_haddr), (x86_src), offset);
+#line 1132 "fd_transpile_x86.dasc"
       } else {
         //| lea r15, [Rq(x86_dst)+offset]
         //| call ->mmu_translate_st_8
         //| mov edi, (uint)(pc+1UL-bb_start-bb_lddw)
         //| mov [r15], Rq(x86_src)
-        dasm_put(Dst, 2854, (x86_dst), offset, (uint)(pc+1UL-bb_start-bb_lddw), (x86_src));
-#line 1025 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3041, (x86_dst), offset, (uint)(pc+1UL-bb_start-bb_lddw), (x86_src));
+#line 1137 "fd_transpile_x86.dasc"
       }
       break;
 
@@ -1425,147 +1584,75 @@ fd_vm_transpile_code( dasm_State **   Dst,
     case 0x04: /* ADD32_IMM */
       //| add Rd(x86_dst), imm
       //| movsxd Rq(x86_dst), Rd(x86_dst)
-      dasm_put(Dst, 2872, (x86_dst), imm, (x86_dst), (x86_dst));
-#line 1033 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3059, (x86_dst), imm, (x86_dst), (x86_dst));
+#line 1145 "fd_transpile_x86.dasc"
       break;
     case 0x07: /* ADD64_IMM */
       //| add Rq(x86_dst), (int)imm
-      dasm_put(Dst, 2886, (x86_dst), (int)imm);
-#line 1036 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3073, (x86_dst), (int)imm);
+#line 1148 "fd_transpile_x86.dasc"
       break;
     case 0x0c: /* ADD32_REG */
       //| add Rd(x86_dst), Rd(x86_src)
       //| movsxd Rq(x86_dst), Rd(x86_dst)
-      dasm_put(Dst, 2893, (x86_src), (x86_dst), (x86_dst), (x86_dst));
-#line 1040 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3080, (x86_src), (x86_dst), (x86_dst), (x86_dst));
+#line 1152 "fd_transpile_x86.dasc"
       break;
     case 0x0f: /* ADD64_REG */
       //| add Rq(x86_dst), Rq(x86_src)
-      dasm_put(Dst, 2908, (x86_src), (x86_dst));
-#line 1043 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3095, (x86_src), (x86_dst));
+#line 1155 "fd_transpile_x86.dasc"
       break;
     case 0x14: /* SUB32_IMM */
       //| sub Rd(x86_dst), imm
       //| movsxd Rq(x86_dst), Rd(x86_dst)
-      dasm_put(Dst, 2916, (x86_dst), imm, (x86_dst), (x86_dst));
-#line 1047 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3103, (x86_dst), imm, (x86_dst), (x86_dst));
+#line 1159 "fd_transpile_x86.dasc"
       break;
     case 0x17: /* SUB64_IMM */
       //| sub Rq(x86_dst), (int)imm
-      dasm_put(Dst, 2930, (x86_dst), (int)imm);
-#line 1050 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3117, (x86_dst), (int)imm);
+#line 1162 "fd_transpile_x86.dasc"
       break;
     case 0x1c: /* SUB32_REG */
       //| sub Rd(x86_dst), Rd(x86_src)
       //| movsxd Rq(x86_dst), Rd(x86_dst)
-      dasm_put(Dst, 2937, (x86_src), (x86_dst), (x86_dst), (x86_dst));
-#line 1054 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3124, (x86_src), (x86_dst), (x86_dst), (x86_dst));
+#line 1166 "fd_transpile_x86.dasc"
       break;
     case 0x1f: /* SUB64_REG */
       //| sub Rq(x86_dst), Rq(x86_src)
-      dasm_put(Dst, 2952, (x86_src), (x86_dst));
-#line 1057 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3139, (x86_src), (x86_dst));
+#line 1169 "fd_transpile_x86.dasc"
       break;
     case 0x24: /* MUL32_IMM */
       //| imul Rd(x86_dst), Rd(x86_dst), imm
       //| movsxd Rq(x86_dst), Rd(x86_dst)
-      dasm_put(Dst, 2960, (x86_dst), (x86_dst), imm, (x86_dst), (x86_dst));
-#line 1061 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3147, (x86_dst), (x86_dst), imm, (x86_dst), (x86_dst));
+#line 1173 "fd_transpile_x86.dasc"
       break;
     case 0x27: /* MUL64_IMM */
       //| imul Rq(x86_dst), Rq(x86_dst), (int)imm
-      dasm_put(Dst, 2976, (x86_dst), (x86_dst), (int)imm);
-#line 1064 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3163, (x86_dst), (x86_dst), (int)imm);
+#line 1176 "fd_transpile_x86.dasc"
       break;
     case 0x2c: /* MUL32_REG */
       //| imul Rd(x86_dst), Rd(x86_src)
       //| movsxd Rq(x86_dst), Rd(x86_dst)
-      dasm_put(Dst, 2985, (x86_dst), (x86_src), (x86_dst), (x86_dst));
-#line 1068 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3172, (x86_dst), (x86_src), (x86_dst), (x86_dst));
+#line 1180 "fd_transpile_x86.dasc"
       break;
     case 0x2f: /* MUL64_REG */
       //| imul Rq(x86_dst), Rq(x86_src)
-      dasm_put(Dst, 3001, (x86_dst), (x86_src));
-#line 1071 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3188, (x86_dst), (x86_src));
+#line 1183 "fd_transpile_x86.dasc"
       break;
     case 0x34: /* DIV32_IMM */
-      if( dst!=0UL ) {
-        //| mov [rsp+0], rax
-        dasm_put(Dst, 3010);
-#line 1075 "fd_transpile_x86.dasc"
-      }
-      if( dst!=2UL ) {
-        //| mov [rsp+8], rdx
-        dasm_put(Dst, 3015);
-#line 1078 "fd_transpile_x86.dasc"
-      }
-      //| mov eax, Rd(x86_dst)
-      //| xor edx, edx
-      //| mov edi, imm
-      //| div edi
-      dasm_put(Dst, 3021, (x86_dst), imm);
-#line 1083 "fd_transpile_x86.dasc"
-      if( dst==2UL ) {
-        //| mov edx, eax
-        dasm_put(Dst, 3035);
-#line 1085 "fd_transpile_x86.dasc"
-      } else if( dst!=0UL ) {
-        //| mov Rd(x86_dst), eax
-        dasm_put(Dst, 3038, (x86_dst));
-#line 1087 "fd_transpile_x86.dasc"
-      }
-      if( dst!=0UL ) {
-        //| mov rax, [rsp+0]
-        dasm_put(Dst, 3044);
-#line 1090 "fd_transpile_x86.dasc"
-      }
-      if( dst!=2UL ) {
-        //| mov rdx, [rsp+8]
-        dasm_put(Dst, 3049);
-#line 1093 "fd_transpile_x86.dasc"
-      }
+      emit_udiv32_imm( Dst, x86_dst, imm, 0 );
       break;
-    case 0x37: { /* DIV64_IMM */
-      ulong imm64 = (ulong)(long)(int)imm;
-      if( dst!=0UL ) {
-        //| mov [rsp+0], rax
-        dasm_put(Dst, 3010);
-#line 1099 "fd_transpile_x86.dasc"
-      }
-      if( dst!=2UL ) {
-        //| mov [rsp+8], rdx
-        dasm_put(Dst, 3015);
-#line 1102 "fd_transpile_x86.dasc"
-      }
-      //| mov rax, Rq(x86_dst)
-      //| xor edx, edx
-      dasm_put(Dst, 3055, (x86_dst));
-#line 1105 "fd_transpile_x86.dasc"
-      emit_const64( Dst, 7U, imm64 );
-      //| div rdi
-      dasm_put(Dst, 3063);
-#line 1107 "fd_transpile_x86.dasc"
-      if( dst==2UL ) {
-        //| mov rdx, rax
-        dasm_put(Dst, 3069);
-#line 1109 "fd_transpile_x86.dasc"
-      } else if( dst!=0UL ) {
-        //| mov Rq(x86_dst), rax
-        dasm_put(Dst, 3073, (x86_dst));
-#line 1111 "fd_transpile_x86.dasc"
-      }
-      if( dst!=0UL ) {
-        //| mov rax, [rsp+0]
-        dasm_put(Dst, 3044);
-#line 1114 "fd_transpile_x86.dasc"
-      }
-      if( dst!=2UL ) {
-        //| mov rdx, [rsp+8]
-        dasm_put(Dst, 3049);
-#line 1117 "fd_transpile_x86.dasc"
-      }
+    case 0x37: /* DIV64_IMM */
+      emit_udiv64_imm( Dst, x86_dst, imm, 0 );
       break;
-    }
     case 0x3c: /* DIV32_REG */
       //| mov edi, Rd(x86_src)
       //| test edi, edi
@@ -1573,41 +1660,41 @@ fd_vm_transpile_code( dasm_State **   Dst,
       //| mov edi, (uint)(pc+1UL-bb_start-bb_lddw)
       //| jmp ->exception_div_zero
       //|1:
-      dasm_put(Dst, 3079, (x86_src), (uint)(pc+1UL-bb_start-bb_lddw));
-#line 1127 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3197, (x86_src), (uint)(pc+1UL-bb_start-bb_lddw));
+#line 1197 "fd_transpile_x86.dasc"
       if( dst!=0UL ) {
         //| mov [rsp-16], rax
-        dasm_put(Dst, 3100);
-#line 1129 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3218);
+#line 1199 "fd_transpile_x86.dasc"
       }
       if( dst!=2UL ) {
         //| mov [rsp-8], rdx
-        dasm_put(Dst, 3107);
-#line 1132 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3225);
+#line 1202 "fd_transpile_x86.dasc"
       }
       //| mov eax, Rd(x86_dst)
       //| xor edx, edx
       //| div edi
-      dasm_put(Dst, 3114, (x86_dst));
-#line 1136 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3232, (x86_dst));
+#line 1206 "fd_transpile_x86.dasc"
       if( dst==2UL ) {
         //| mov edx, eax
-        dasm_put(Dst, 3035);
-#line 1138 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3244);
+#line 1208 "fd_transpile_x86.dasc"
       } else if( dst!=0UL ) {
         //| mov Rd(x86_dst), eax
-        dasm_put(Dst, 3038, (x86_dst));
-#line 1140 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3247, (x86_dst));
+#line 1210 "fd_transpile_x86.dasc"
       }
       if( dst!=0UL ) {
         //| mov rax, [rsp-16]
-        dasm_put(Dst, 3126);
-#line 1143 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3253);
+#line 1213 "fd_transpile_x86.dasc"
       }
       if( dst!=2UL ) {
         //| mov rdx, [rsp-8]
-        dasm_put(Dst, 3133);
-#line 1146 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3260);
+#line 1216 "fd_transpile_x86.dasc"
       }
       break;
     case 0x3f: /* DIV64_REG */
@@ -1617,174 +1704,136 @@ fd_vm_transpile_code( dasm_State **   Dst,
       //| mov edi, (uint)(pc+1UL-bb_start-bb_lddw)
       //| jmp ->exception_div_zero
       //|1:
-      dasm_put(Dst, 3140, (x86_src), (uint)(pc+1UL-bb_start-bb_lddw));
-#line 1155 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3267, (x86_src), (uint)(pc+1UL-bb_start-bb_lddw));
+#line 1225 "fd_transpile_x86.dasc"
       if( dst!=0UL ) {
         //| mov [rsp-16], rax
-        dasm_put(Dst, 3100);
-#line 1157 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3218);
+#line 1227 "fd_transpile_x86.dasc"
       }
       if( dst!=2UL ) {
         //| mov [rsp-8], rdx
-        dasm_put(Dst, 3107);
-#line 1160 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3225);
+#line 1230 "fd_transpile_x86.dasc"
       }
       //| mov rax, Rq(x86_dst)
       //| xor edx, edx
       //| div rdi
-      dasm_put(Dst, 3162, (x86_dst));
-#line 1164 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3289, (x86_dst));
+#line 1234 "fd_transpile_x86.dasc"
       if( dst==2UL ) {
         //| mov rdx, rax
-        dasm_put(Dst, 3069);
-#line 1166 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3302);
+#line 1236 "fd_transpile_x86.dasc"
       } else if( dst!=0UL ) {
         //| mov Rq(x86_dst), rax
-        dasm_put(Dst, 3073, (x86_dst));
-#line 1168 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3306, (x86_dst));
+#line 1238 "fd_transpile_x86.dasc"
       }
       if( dst!=0UL ) {
         //| mov rax, [rsp-16]
-        dasm_put(Dst, 3126);
-#line 1171 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3253);
+#line 1241 "fd_transpile_x86.dasc"
       }
       if( dst!=2UL ) {
         //| mov rdx, [rsp-8]
-        dasm_put(Dst, 3133);
-#line 1174 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3260);
+#line 1244 "fd_transpile_x86.dasc"
       }
       break;
     case 0x44: /* OR32_IMM */
       //| or Rd(x86_dst), imm
-      dasm_put(Dst, 3175, (x86_dst), imm);
-#line 1178 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3312, (x86_dst), imm);
+#line 1248 "fd_transpile_x86.dasc"
       break;
     case 0x47: /* OR64_IMM */
       //| or Rq(x86_dst), (int)imm
-      dasm_put(Dst, 3182, (x86_dst), (int)imm);
-#line 1181 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3319, (x86_dst), (int)imm);
+#line 1251 "fd_transpile_x86.dasc"
       break;
     case 0x4c: /* OR32_REG */
       //| or Rd(x86_dst), Rd(x86_src)
-      dasm_put(Dst, 3189, (x86_src), (x86_dst));
-#line 1184 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3326, (x86_src), (x86_dst));
+#line 1254 "fd_transpile_x86.dasc"
       break;
     case 0x4f: /* OR64_REG */
       //| or Rq(x86_dst), Rq(x86_src)
-      dasm_put(Dst, 3197, (x86_src), (x86_dst));
-#line 1187 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3334, (x86_src), (x86_dst));
+#line 1257 "fd_transpile_x86.dasc"
       break;
     case 0x54: /* AND32_IMM */
       //| and Rd(x86_dst), imm
-      dasm_put(Dst, 3205, (x86_dst), imm);
-#line 1190 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 2309, (x86_dst), imm);
+#line 1260 "fd_transpile_x86.dasc"
       break;
     case 0x57: /* AND64_IMM */
       //| and Rq(x86_dst), (int)imm
-      dasm_put(Dst, 3212, (x86_dst), (int)imm);
-#line 1193 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 2439, (x86_dst), (int)imm);
+#line 1263 "fd_transpile_x86.dasc"
       break;
     case 0x5c: /* AND32_REG */
       //| and Rd(x86_dst), Rd(x86_src)
-      dasm_put(Dst, 3219, (x86_src), (x86_dst));
-#line 1196 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3342, (x86_src), (x86_dst));
+#line 1266 "fd_transpile_x86.dasc"
       break;
     case 0x5f: /* AND64_REG */
       //| and Rq(x86_dst), Rq(x86_src)
-      dasm_put(Dst, 3227, (x86_src), (x86_dst));
-#line 1199 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3350, (x86_src), (x86_dst));
+#line 1269 "fd_transpile_x86.dasc"
       break;
     case 0x64: /* LSH32_IMM */
       //| shl Rd(x86_dst), imm
-      dasm_put(Dst, 3235, (x86_dst), imm);
-#line 1202 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3358, (x86_dst), imm);
+#line 1272 "fd_transpile_x86.dasc"
       break;
     case 0x67: /* LSH64_IMM */
       //| shl Rq(x86_dst), imm
-      dasm_put(Dst, 3242, (x86_dst), imm);
-#line 1205 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3365, (x86_dst), imm);
+#line 1275 "fd_transpile_x86.dasc"
       break;
     case 0x6c: /* LSH32_REG */
       //| shlx Rd(x86_dst), Rd(x86_dst), Rd(x86_src)
-      dasm_put(Dst, 3249, (x86_src), (x86_dst), (x86_dst));
-#line 1208 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3372, (x86_src), (x86_dst), (x86_dst));
+#line 1278 "fd_transpile_x86.dasc"
       break;
     case 0x6f: /* LSH64_REG */
       //| shlx Rq(x86_dst), Rq(x86_dst), Rq(x86_src)
-      dasm_put(Dst, 3262, (x86_src), (x86_dst), (x86_dst));
-#line 1211 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3385, (x86_src), (x86_dst), (x86_dst));
+#line 1281 "fd_transpile_x86.dasc"
       break;
     case 0x74: /* RSH32_IMM */
       //| shr Rd(x86_dst), imm
-      dasm_put(Dst, 3276, (x86_dst), imm);
-#line 1214 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 2324, (x86_dst), imm);
+#line 1284 "fd_transpile_x86.dasc"
       break;
     case 0x77: /* RSH64_IMM */
       //| shr Rq(x86_dst), imm
-      dasm_put(Dst, 3283, (x86_dst), imm);
-#line 1217 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 2446, (x86_dst), imm);
+#line 1287 "fd_transpile_x86.dasc"
       break;
     case 0x7c: /* RSH32_REG */
       //| shrx Rd(x86_dst), Rd(x86_dst), Rd(x86_src)
-      dasm_put(Dst, 3290, (x86_src), (x86_dst), (x86_dst));
-#line 1220 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3399, (x86_src), (x86_dst), (x86_dst));
+#line 1290 "fd_transpile_x86.dasc"
       break;
     case 0x7f: /* RSH64_REG */
       //| shrx Rq(x86_dst), Rq(x86_dst), Rq(x86_src)
-      dasm_put(Dst, 3303, (x86_src), (x86_dst), (x86_dst));
-#line 1223 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3412, (x86_src), (x86_dst), (x86_dst));
+#line 1293 "fd_transpile_x86.dasc"
       break;
     case 0x84: /* NEG32 */
       //| neg Rd(x86_dst)
-      dasm_put(Dst, 3317, (x86_dst));
-#line 1226 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3426, (x86_dst));
+#line 1296 "fd_transpile_x86.dasc"
       break;
     case 0x87: /* NEG64 */
       //| neg Rq(x86_dst)
-      dasm_put(Dst, 3324, (x86_dst));
-#line 1229 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3433, (x86_dst));
+#line 1299 "fd_transpile_x86.dasc"
       break;
-    case 0x97: { /* MOD64_IMM */
-      ulong imm64 = (ulong)(long)(int)imm;
-      if( dst!=0UL ) {
-        //| mov [rsp+0], rax
-        dasm_put(Dst, 3010);
-#line 1234 "fd_transpile_x86.dasc"
-      }
-      if( dst!=2UL ) {
-        //| mov [rsp+8], rdx
-        dasm_put(Dst, 3015);
-#line 1237 "fd_transpile_x86.dasc"
-      }
-      //| mov rax, Rq(x86_dst)
-      //| xor edx, edx
-      dasm_put(Dst, 3055, (x86_dst));
-#line 1240 "fd_transpile_x86.dasc"
-      emit_const64( Dst, 7U, imm64 );
-      //| div rdi
-      dasm_put(Dst, 3063);
-#line 1242 "fd_transpile_x86.dasc"
-      if( dst==0UL ) {
-        //| mov rax, rdx
-        dasm_put(Dst, 3331);
-#line 1244 "fd_transpile_x86.dasc"
-      } else if( dst!=2UL ) {
-        //| mov Rq(x86_dst), rdx
-        dasm_put(Dst, 3335, (x86_dst));
-#line 1246 "fd_transpile_x86.dasc"
-      }
-      if( dst!=0UL ) {
-        //| mov rax, [rsp+0]
-        dasm_put(Dst, 3044);
-#line 1249 "fd_transpile_x86.dasc"
-      }
-      if( dst!=2UL ) {
-        //| mov rdx, [rsp+8]
-        dasm_put(Dst, 3049);
-#line 1252 "fd_transpile_x86.dasc"
-      }
+    case 0x97: /* MOD64_IMM */
+      emit_udiv64_imm( Dst, x86_dst, imm, 1 );
       break;
-    }
     case 0x9f: /* MOD64_REG */
       //| mov rdi, Rq(x86_src)
       //| test rdi, rdi
@@ -1792,79 +1841,45 @@ fd_vm_transpile_code( dasm_State **   Dst,
       //| mov edi, (uint)(pc+1UL-bb_start-bb_lddw)
       //| jmp ->exception_div_zero
       //|1:
-      dasm_put(Dst, 3140, (x86_src), (uint)(pc+1UL-bb_start-bb_lddw));
-#line 1262 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3267, (x86_src), (uint)(pc+1UL-bb_start-bb_lddw));
+#line 1310 "fd_transpile_x86.dasc"
       if( dst!=0UL ) {
         //| mov [rsp-16], rax
-        dasm_put(Dst, 3100);
-#line 1264 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3218);
+#line 1312 "fd_transpile_x86.dasc"
       }
       if( dst!=2UL ) {
         //| mov [rsp-8], rdx
-        dasm_put(Dst, 3107);
-#line 1267 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3225);
+#line 1315 "fd_transpile_x86.dasc"
       }
       //| mov rax, Rq(x86_dst)
       //| xor edx, edx
       //| div rdi
-      dasm_put(Dst, 3162, (x86_dst));
-#line 1271 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3289, (x86_dst));
+#line 1319 "fd_transpile_x86.dasc"
       if( dst==0UL ) {
         //| mov rax, rdx
-        dasm_put(Dst, 3331);
-#line 1273 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3440);
+#line 1321 "fd_transpile_x86.dasc"
       } else if( dst!=2UL ) {
         //| mov Rq(x86_dst), rdx
-        dasm_put(Dst, 3335, (x86_dst));
-#line 1275 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3444, (x86_dst));
+#line 1323 "fd_transpile_x86.dasc"
       }
       if( dst!=0UL ) {
         //| mov rax, [rsp-16]
-        dasm_put(Dst, 3126);
-#line 1278 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3253);
+#line 1326 "fd_transpile_x86.dasc"
       }
       if( dst!=2UL ) {
         //| mov rdx, [rsp-8]
-        dasm_put(Dst, 3133);
-#line 1281 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3260);
+#line 1329 "fd_transpile_x86.dasc"
       }
       break;
     case 0x94: /* MOD32_IMM */
-      if( dst!=0UL ) {
-        //| mov [rsp+0], rax
-        dasm_put(Dst, 3010);
-#line 1286 "fd_transpile_x86.dasc"
-      }
-      if( dst!=2UL ) {
-        //| mov [rsp+8], rdx
-        dasm_put(Dst, 3015);
-#line 1289 "fd_transpile_x86.dasc"
-      }
-      //| mov eax, Rd(x86_dst)
-      //| xor edx, edx
-      //| mov edi, imm
-      //| div edi
-      dasm_put(Dst, 3021, (x86_dst), imm);
-#line 1294 "fd_transpile_x86.dasc"
-      if( dst==0UL ) {
-        //| mov eax, edx
-        dasm_put(Dst, 3332);
-#line 1296 "fd_transpile_x86.dasc"
-      } else if( dst!=2UL ) {
-        //| mov Rd(x86_dst), edx
-        dasm_put(Dst, 3341, (x86_dst));
-#line 1298 "fd_transpile_x86.dasc"
-      }
-      if( dst!=0UL ) {
-        //| mov rax, [rsp+0]
-        dasm_put(Dst, 3044);
-#line 1301 "fd_transpile_x86.dasc"
-      }
-      if( dst!=2UL ) {
-        //| mov rdx, [rsp+8]
-        dasm_put(Dst, 3049);
-#line 1304 "fd_transpile_x86.dasc"
-      }
+      emit_udiv32_imm( Dst, x86_dst, imm, 1 );
       break;
     case 0x9c: /* MOD32_REG */
       //| mov edi, Rd(x86_src)
@@ -1873,73 +1888,73 @@ fd_vm_transpile_code( dasm_State **   Dst,
       //| mov edi, (uint)(pc+1UL-bb_start-bb_lddw)
       //| jmp ->exception_div_zero
       //|1:
-      dasm_put(Dst, 3079, (x86_src), (uint)(pc+1UL-bb_start-bb_lddw));
-#line 1313 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3197, (x86_src), (uint)(pc+1UL-bb_start-bb_lddw));
+#line 1341 "fd_transpile_x86.dasc"
       if( dst!=0UL ) {
         //| mov [rsp-16], rax
-        dasm_put(Dst, 3100);
-#line 1315 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3218);
+#line 1343 "fd_transpile_x86.dasc"
       }
       if( dst!=2UL ) {
         //| mov [rsp-8], rdx
-        dasm_put(Dst, 3107);
-#line 1318 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3225);
+#line 1346 "fd_transpile_x86.dasc"
       }
       //| mov eax, Rd(x86_dst)
       //| xor edx, edx
       //| div edi
-      dasm_put(Dst, 3114, (x86_dst));
-#line 1322 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3232, (x86_dst));
+#line 1350 "fd_transpile_x86.dasc"
       if( dst==0UL ) {
         //| mov eax, edx
-        dasm_put(Dst, 3332);
-#line 1324 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3441);
+#line 1352 "fd_transpile_x86.dasc"
       } else if( dst!=2UL ) {
         //| mov Rd(x86_dst), edx
-        dasm_put(Dst, 3341, (x86_dst));
-#line 1326 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3450, (x86_dst));
+#line 1354 "fd_transpile_x86.dasc"
       }
       if( dst!=0UL ) {
         //| mov rax, [rsp-16]
-        dasm_put(Dst, 3126);
-#line 1329 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3253);
+#line 1357 "fd_transpile_x86.dasc"
       }
       if( dst!=2UL ) {
         //| mov rdx, [rsp-8]
-        dasm_put(Dst, 3133);
-#line 1332 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3260);
+#line 1360 "fd_transpile_x86.dasc"
       }
       break;
     case 0xa4: /* XOR32_IMM */
       //| xor Rd(x86_dst), imm
-      dasm_put(Dst, 3347, (x86_dst), imm);
-#line 1336 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3456, (x86_dst), imm);
+#line 1364 "fd_transpile_x86.dasc"
       break;
     case 0xa7: /* XOR64_IMM */
       //| xor Rq(x86_dst), (int)imm
-      dasm_put(Dst, 3355, (x86_dst), (int)imm);
-#line 1339 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3464, (x86_dst), (int)imm);
+#line 1367 "fd_transpile_x86.dasc"
       break;
     case 0xac: /* XOR32_REG */
       //| xor Rd(x86_dst), Rd(x86_src)
-      dasm_put(Dst, 3363, (x86_src), (x86_dst));
-#line 1342 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3472, (x86_src), (x86_dst));
+#line 1370 "fd_transpile_x86.dasc"
       break;
     case 0xaf: /* XOR64_REG */
       //| xor Rq(x86_dst), Rq(x86_src)
-      dasm_put(Dst, 3371, (x86_src), (x86_dst));
-#line 1345 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3480, (x86_src), (x86_dst));
+#line 1373 "fd_transpile_x86.dasc"
       break;
     case 0xb4: /* MOV32_IMM */
       //| mov Rd(x86_dst), imm
       dasm_put(Dst, 2289, (x86_dst), imm);
-#line 1348 "fd_transpile_x86.dasc"
+#line 1376 "fd_transpile_x86.dasc"
       break;
     case 0xb7: { /* MOV64_IMM */
       if( !imm ) {
         //| xor Rd(x86_dst), Rd(x86_dst)
-        dasm_put(Dst, 3363, (x86_dst), (x86_dst));
-#line 1352 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3472, (x86_dst), (x86_dst));
+#line 1380 "fd_transpile_x86.dasc"
       } else {
         ulong imm64 = (ulong)(long)(int)imm;
         emit_const64( Dst, x86_dst, imm64 );
@@ -1948,59 +1963,59 @@ fd_vm_transpile_code( dasm_State **   Dst,
     }
     case 0xbc: /* MOV32_REG */
       //| mov Rd(x86_dst), Rd(x86_src)
-      dasm_put(Dst, 3379, (x86_src), (x86_dst));
-#line 1360 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 2316, (x86_src), (x86_dst));
+#line 1388 "fd_transpile_x86.dasc"
       break;
     case 0xbf: /* MOV64_REG */
       //| mov Rq(x86_dst), Rq(x86_src)
-      dasm_put(Dst, 3387, (x86_src), (x86_dst));
-#line 1363 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3488, (x86_src), (x86_dst));
+#line 1391 "fd_transpile_x86.dasc"
       break;
     case 0xc4: /* ARSH32_IMM */
       //| sar Rd(x86_dst), imm
-      dasm_put(Dst, 3395, (x86_dst), imm);
-#line 1366 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3496, (x86_dst), imm);
+#line 1394 "fd_transpile_x86.dasc"
       break;
     case 0xc7: /* ARSH64_IMM */
       //| sar Rq(x86_dst), imm
-      dasm_put(Dst, 3403, (x86_dst), imm);
-#line 1369 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3504, (x86_dst), imm);
+#line 1397 "fd_transpile_x86.dasc"
       break;
     case 0xcc: /* ARSH32_REG */
       //| sarx Rd(x86_dst), Rd(x86_dst), Rd(x86_src)
-      dasm_put(Dst, 3411, (x86_src), (x86_dst), (x86_dst));
-#line 1372 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3512, (x86_src), (x86_dst), (x86_dst));
+#line 1400 "fd_transpile_x86.dasc"
       break;
     case 0xcf: /* ARSH64_REG */
       //| sarx Rq(x86_dst), Rq(x86_dst), Rq(x86_src)
-      dasm_put(Dst, 3424, (x86_src), (x86_dst), (x86_dst));
-#line 1375 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3525, (x86_src), (x86_dst), (x86_dst));
+#line 1403 "fd_transpile_x86.dasc"
       break;
     case 0xd4: /* END_LE */
       if( imm==16U ) {
         //| movzx Rd(x86_dst), Rw(x86_dst)
-        dasm_put(Dst, 3438, (x86_dst), (x86_dst));
-#line 1379 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3539, (x86_dst), (x86_dst));
+#line 1407 "fd_transpile_x86.dasc"
       } else if( imm==32U ) {
         //| mov Rd(x86_dst), Rd(x86_dst)
-        dasm_put(Dst, 3379, (x86_dst), (x86_dst));
-#line 1381 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 2316, (x86_dst), (x86_dst));
+#line 1409 "fd_transpile_x86.dasc"
       }
       break;
     case 0xdc: /* END_BE */
       if( imm==16U ) {
         //| rol Rw(x86_dst), 8
         //| movzx Rd(x86_dst), Rw(x86_dst)
-        dasm_put(Dst, 3447, (x86_dst), (x86_dst), (x86_dst));
-#line 1387 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3548, (x86_dst), (x86_dst), (x86_dst));
+#line 1415 "fd_transpile_x86.dasc"
       } else if( imm==32U ) {
         //| bswap Rd(x86_dst)
-        dasm_put(Dst, 3463, (x86_dst));
-#line 1389 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3564, (x86_dst));
+#line 1417 "fd_transpile_x86.dasc"
       } else {
         //| bswap Rq(x86_dst)
-        dasm_put(Dst, 3469, (x86_dst));
-#line 1391 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3570, (x86_dst));
+#line 1419 "fd_transpile_x86.dasc"
       }
       break;
 
@@ -2008,304 +2023,304 @@ fd_vm_transpile_code( dasm_State **   Dst,
 
     case 0x05: /* JA */
       //| jmp =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 2474, ((ulong)((long)pc + 1L + offset)));
-#line 1398 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 2661, ((ulong)((long)pc + 1L + offset)));
+#line 1426 "fd_transpile_x86.dasc"
       break;
     case 0x15: /* JEQ_IMM */
       if( !imm ) {
         //| test Rq(x86_dst), Rq(x86_dst)
-        dasm_put(Dst, 3475, (x86_dst), (x86_dst));
-#line 1402 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3576, (x86_dst), (x86_dst));
+#line 1430 "fd_transpile_x86.dasc"
       } else {
         //| cmp Rq(x86_dst), (int)imm
-        dasm_put(Dst, 3483, (x86_dst), (int)imm);
-#line 1404 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3584, (x86_dst), (int)imm);
+#line 1432 "fd_transpile_x86.dasc"
       }
       //| je =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3491, ((ulong)((long)pc + 1L + offset)));
-#line 1406 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3592, ((ulong)((long)pc + 1L + offset)));
+#line 1434 "fd_transpile_x86.dasc"
       break;
     case 0x16: /* JEQ32_IMM */
       if( !imm ) {
         //| test Rd(x86_dst), Rd(x86_dst)
-        dasm_put(Dst, 3495, (x86_dst), (x86_dst));
-#line 1410 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3596, (x86_dst), (x86_dst));
+#line 1438 "fd_transpile_x86.dasc"
       } else {
         //| cmp Rd(x86_dst), (int)imm
-        dasm_put(Dst, 3503, (x86_dst), (int)imm);
-#line 1412 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3604, (x86_dst), (int)imm);
+#line 1440 "fd_transpile_x86.dasc"
       }
       //| je =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3491, ((ulong)((long)pc + 1L + offset)));
-#line 1414 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3592, ((ulong)((long)pc + 1L + offset)));
+#line 1442 "fd_transpile_x86.dasc"
       break;
     case 0x1d: /* JEQ_REG */
       //| cmp Rq(x86_dst), Rq(x86_src)
       //| je =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3511, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
-#line 1418 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3612, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
+#line 1446 "fd_transpile_x86.dasc"
       break;
     case 0x1e: /* JEQ32_REG */
       //| cmp Rd(x86_dst), Rd(x86_src)
       //| je =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3522, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
-#line 1422 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3623, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
+#line 1450 "fd_transpile_x86.dasc"
       break;
     case 0x25: /* JGT_IMM */
       //| cmp Rq(x86_dst), (int)imm
       //| ja =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3533, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
-#line 1426 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3634, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
+#line 1454 "fd_transpile_x86.dasc"
       break;
     case 0x26: /* JGT32_IMM */
       //| cmp Rd(x86_dst), (int)imm
       //| ja =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3544, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
-#line 1430 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3645, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
+#line 1458 "fd_transpile_x86.dasc"
       break;
     case 0x2d: /* JGT_REG */
       //| cmp Rq(x86_dst), Rq(x86_src)
       //| ja =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3555, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
-#line 1434 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3656, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
+#line 1462 "fd_transpile_x86.dasc"
       break;
     case 0x2e: /* JGT32_REG */
       //| cmp Rd(x86_dst), Rd(x86_src)
       //| ja =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3566, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
-#line 1438 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3667, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
+#line 1466 "fd_transpile_x86.dasc"
       break;
     case 0x35: /* JGE_IMM */
       //| cmp Rq(x86_dst), (int)imm
       //| jae =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3577, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
-#line 1442 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3678, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
+#line 1470 "fd_transpile_x86.dasc"
       break;
     case 0x36: /* JGE32_IMM */
       //| cmp Rd(x86_dst), (int)imm
       //| jae =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3588, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
-#line 1446 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3689, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
+#line 1474 "fd_transpile_x86.dasc"
       break;
     case 0x3d: /* JGE_REG */
       //| cmp Rq(x86_dst), Rq(x86_src)
       //| jae =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3599, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
-#line 1450 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3700, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
+#line 1478 "fd_transpile_x86.dasc"
       break;
     case 0x3e: /* JGE32_REG */
       //| cmp Rd(x86_dst), Rd(x86_src)
       //| jae =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3610, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
-#line 1454 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3711, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
+#line 1482 "fd_transpile_x86.dasc"
       break;
     case 0x45: /* JSET_IMM */
       //| test Rq(x86_dst), (int)imm
       //| jnz =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3621, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
-#line 1458 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3722, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
+#line 1486 "fd_transpile_x86.dasc"
       break;
     case 0x46: /* JSET32_IMM */
       //| test Rd(x86_dst), (int)imm
       //| jnz =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3632, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
-#line 1462 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3733, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
+#line 1490 "fd_transpile_x86.dasc"
       break;
     case 0x4d: /* JSET_REG */
       //| test Rq(x86_dst), Rq(x86_src)
       //| jnz =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3643, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
-#line 1466 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3744, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
+#line 1494 "fd_transpile_x86.dasc"
       break;
     case 0x4e: /* JSET32_REG */
       //| test Rd(x86_dst), Rd(x86_src)
       //| jnz =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3654, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
-#line 1470 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3755, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
+#line 1498 "fd_transpile_x86.dasc"
       break;
     case 0x55: /* JNE_IMM */
       if( !imm ) {
         //| test Rq(x86_dst), Rq(x86_dst)
-        dasm_put(Dst, 3475, (x86_dst), (x86_dst));
-#line 1474 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3576, (x86_dst), (x86_dst));
+#line 1502 "fd_transpile_x86.dasc"
       } else {
         //| cmp Rq(x86_dst), (int)imm
-        dasm_put(Dst, 3483, (x86_dst), (int)imm);
-#line 1476 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3584, (x86_dst), (int)imm);
+#line 1504 "fd_transpile_x86.dasc"
       }
       //| jne =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3628, ((ulong)((long)pc + 1L + offset)));
-#line 1478 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3729, ((ulong)((long)pc + 1L + offset)));
+#line 1506 "fd_transpile_x86.dasc"
       break;
     case 0x56: /* JNE32_IMM */
       if( !imm ) {
         //| test Rd(x86_dst), Rd(x86_dst)
-        dasm_put(Dst, 3495, (x86_dst), (x86_dst));
-#line 1482 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3596, (x86_dst), (x86_dst));
+#line 1510 "fd_transpile_x86.dasc"
       } else {
         //| cmp Rd(x86_dst), (int)imm
-        dasm_put(Dst, 3503, (x86_dst), (int)imm);
-#line 1484 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 3604, (x86_dst), (int)imm);
+#line 1512 "fd_transpile_x86.dasc"
       }
       //| jne =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3628, ((ulong)((long)pc + 1L + offset)));
-#line 1486 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3729, ((ulong)((long)pc + 1L + offset)));
+#line 1514 "fd_transpile_x86.dasc"
       break;
     case 0x5d: /* JNE_REG */
       //| cmp Rq(x86_dst), Rq(x86_src)
       //| jne =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3665, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
-#line 1490 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3766, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
+#line 1518 "fd_transpile_x86.dasc"
       break;
     case 0x5e: /* JNE32_REG */
       //| cmp Rd(x86_dst), Rd(x86_src)
       //| jne =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3676, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
-#line 1494 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3777, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
+#line 1522 "fd_transpile_x86.dasc"
       break;
     case 0x65: /* JSGT_IMM */
       //| cmp Rq(x86_dst), (int)imm
       //| jg =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3687, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
-#line 1498 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3788, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
+#line 1526 "fd_transpile_x86.dasc"
       break;
     case 0x66: /* JSGT32_IMM */
       //| cmp Rd(x86_dst), (int)imm
       //| jg =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3698, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
-#line 1502 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3799, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
+#line 1530 "fd_transpile_x86.dasc"
       break;
     case 0x6d: /* JSGT_REG */
       //| cmp Rq(x86_dst), Rq(x86_src)
       //| jg =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3709, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
-#line 1506 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3810, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
+#line 1534 "fd_transpile_x86.dasc"
       break;
     case 0x6e: /* JSGT32_REG */
       //| cmp Rd(x86_dst), Rd(x86_src)
       //| jg =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3720, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
-#line 1510 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3821, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
+#line 1538 "fd_transpile_x86.dasc"
       break;
     case 0x75: /* JSGE_IMM */
       //| cmp Rq(x86_dst), (int)imm
       //| jge =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3731, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
-#line 1514 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3832, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
+#line 1542 "fd_transpile_x86.dasc"
       break;
     case 0x76: /* JSGE32_IMM */
       //| cmp Rd(x86_dst), (int)imm
       //| jge =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3742, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
-#line 1518 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3843, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
+#line 1546 "fd_transpile_x86.dasc"
       break;
     case 0x7d: /* JSGE_REG */
       //| cmp Rq(x86_dst), Rq(x86_src)
       //| jge =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3753, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
-#line 1522 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3854, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
+#line 1550 "fd_transpile_x86.dasc"
       break;
     case 0x7e: /* JSGE32_REG */
       //| cmp Rd(x86_dst), Rd(x86_src)
       //| jge =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3764, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
-#line 1526 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3865, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
+#line 1554 "fd_transpile_x86.dasc"
       break;
     case 0xa5: /* JLT_IMM */
       //| cmp Rq(x86_dst), (int)imm
       //| jb =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3775, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
-#line 1530 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3876, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
+#line 1558 "fd_transpile_x86.dasc"
       break;
     case 0xa6: /* JLT32_IMM */
       //| cmp Rd(x86_dst), (int)imm
       //| jb =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3786, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
-#line 1534 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3887, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
+#line 1562 "fd_transpile_x86.dasc"
       break;
     case 0xad: /* JLT_REG */
       //| cmp Rq(x86_dst), Rq(x86_src)
       //| jb =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3797, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
-#line 1538 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3898, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
+#line 1566 "fd_transpile_x86.dasc"
       break;
     case 0xae: /* JLT32_REG */
       //| cmp Rd(x86_dst), Rd(x86_src)
       //| jb =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3808, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
-#line 1542 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3909, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
+#line 1570 "fd_transpile_x86.dasc"
       break;
     case 0xb5: /* JLE_IMM */
       //| cmp Rq(x86_dst), (int)imm
       //| jbe =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3819, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
-#line 1546 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3920, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
+#line 1574 "fd_transpile_x86.dasc"
       break;
     case 0xb6: /* JLE32_IMM */
       //| cmp Rd(x86_dst), (int)imm
       //| jbe =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3830, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
-#line 1550 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3931, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
+#line 1578 "fd_transpile_x86.dasc"
       break;
     case 0xbd: /* JLE_REG */
       //| cmp Rq(x86_dst), Rq(x86_src)
       //| jbe =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3841, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
-#line 1554 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3942, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
+#line 1582 "fd_transpile_x86.dasc"
       break;
     case 0xbe: /* JLE32_REG */
       //| cmp Rd(x86_dst), Rd(x86_src)
       //| jbe =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3852, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
-#line 1558 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3953, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
+#line 1586 "fd_transpile_x86.dasc"
       break;
     case 0xc5: /* JSLT_IMM */
       //| cmp Rq(x86_dst), (int)imm
       //| jl =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3863, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
-#line 1562 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3964, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
+#line 1590 "fd_transpile_x86.dasc"
       break;
     case 0xc6: /* JSLT32_IMM */
       //| cmp Rd(x86_dst), (int)imm
       //| jl =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3874, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
-#line 1566 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3975, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
+#line 1594 "fd_transpile_x86.dasc"
       break;
     case 0xcd: /* JSLT_REG */
       //| cmp Rq(x86_dst), Rq(x86_src)
       //| jl =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3885, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
-#line 1570 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3986, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
+#line 1598 "fd_transpile_x86.dasc"
       break;
     case 0xce: /* JSLT32_REG */
       //| cmp Rd(x86_dst), Rd(x86_src)
       //| jl =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3896, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
-#line 1574 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 3997, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
+#line 1602 "fd_transpile_x86.dasc"
       break;
     case 0xd5: /* JSLE_IMM */
       //| cmp Rq(x86_dst), (int)imm
       //| jle =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3907, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
-#line 1578 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 4008, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
+#line 1606 "fd_transpile_x86.dasc"
       break;
     case 0xd6: /* JSLE32_IMM */
       //| cmp Rd(x86_dst), (int)imm
       //| jle =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3918, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
-#line 1582 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 4019, (x86_dst), (int)imm, ((ulong)((long)pc + 1L + offset)));
+#line 1610 "fd_transpile_x86.dasc"
       break;
     case 0xdd: /* JSLE_REG */
       //| cmp Rq(x86_dst), Rq(x86_src)
       //| jle =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3929, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
-#line 1586 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 4030, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
+#line 1614 "fd_transpile_x86.dasc"
       break;
     case 0xde: /* JSLE32_REG */
       //| cmp Rd(x86_dst), Rd(x86_src)
       //| jle =>((ulong)((long)pc + 1L + offset))
-      dasm_put(Dst, 3940, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
-#line 1590 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 4041, (x86_src), (x86_dst), ((ulong)((long)pc + 1L + offset)));
+#line 1618 "fd_transpile_x86.dasc"
       break;
 
     /* Call */
@@ -2335,31 +2350,31 @@ fd_vm_transpile_code( dasm_State **   Dst,
         }
       }
       //| cu_settle (pc+1UL-bb_start-bb_lddw)
-      dasm_put(Dst, 3951, Dt1(->cu), (pc+1UL-bb_start-bb_lddw));
-#line 1619 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 4052, Dt1(->cu), (pc+1UL-bb_start-bb_lddw));
+#line 1647 "fd_transpile_x86.dasc"
       if( sys ) {
         ulong slot_idx = (ulong)( sys-fd_vm_syscall_tbl );
         syscall_used[ slot_idx >> 6 ] |= 1UL<<( slot_idx & 63UL );
         //| call =>(t->dasm_lbl_sys0 + slot_idx)
-        dasm_put(Dst, 3959, (t->dasm_lbl_sys0 + slot_idx));
-#line 1623 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 4060, (t->dasm_lbl_sys0 + slot_idx));
+#line 1651 "fd_transpile_x86.dasc"
       } else if( target_pc>=0L ) {
         ulong tpc = (ulong)target_pc;
         if( fd_vm_instr_opcode( FD_LOAD( ulong, bpf_text + (tpc<<3) ) )==0x00UL ) {
           //| jmp ->exception_ill
-          dasm_put(Dst, 3962);
-#line 1627 "fd_transpile_x86.dasc"
+          dasm_put(Dst, 4063);
+#line 1655 "fd_transpile_x86.dasc"
         } else {
           thunk_used[ tpc >> 6 ] |= 1UL<<( tpc & 63UL );
           //| mov qword vm->pc, pc
           //| call =>(t->dasm_lbl_thunk0 + tpc)
-          dasm_put(Dst, 3967, Dt1(->pc), pc, (t->dasm_lbl_thunk0 + tpc));
-#line 1631 "fd_transpile_x86.dasc"
+          dasm_put(Dst, 4068, Dt1(->pc), pc, (t->dasm_lbl_thunk0 + tpc));
+#line 1659 "fd_transpile_x86.dasc"
         }
       } else {
         //| jmp ->exception_ill
-        dasm_put(Dst, 3962);
-#line 1634 "fd_transpile_x86.dasc"
+        dasm_put(Dst, 4063);
+#line 1662 "fd_transpile_x86.dasc"
       }
       bb_start = pc+1UL;
       bb_lddw  = 0UL;
@@ -2380,15 +2395,15 @@ fd_vm_transpile_code( dasm_State **   Dst,
       //| mov qword vm->pc, pc
       //| mov r15, Rq(bpf_x86_reg[callx_reg])
       //| call ->callx
-      dasm_put(Dst, 3977, Dt1(->cu), (pc+1UL-bb_start-bb_lddw), Dt1(->pc), pc, (bpf_x86_reg[callx_reg]));
-#line 1654 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 4078, Dt1(->cu), (pc+1UL-bb_start-bb_lddw), Dt1(->pc), pc, (bpf_x86_reg[callx_reg]));
+#line 1682 "fd_transpile_x86.dasc"
       bb_start = pc+1UL;
       bb_lddw  = 0UL;
       break;
     case 0x95: /* EXIT */
       //| jmp ->bpfcall_frame_pop
-      dasm_put(Dst, 4000);
-#line 1659 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 4101);
+#line 1687 "fd_transpile_x86.dasc"
       break;
 
     default:
@@ -2401,16 +2416,16 @@ fd_vm_transpile_code( dasm_State **   Dst,
   /* Execution fell off the end of the text segment */
   if( bb_start<bpf_text_cnt ) {
     //| cu_charge (bpf_text_cnt-bb_start-bb_lddw)
-    dasm_put(Dst, 2478, Dt1(->cu), (bpf_text_cnt-bb_start-bb_lddw));
-#line 1671 "fd_transpile_x86.dasc"
+    dasm_put(Dst, 2665, Dt1(->cu), (bpf_text_cnt-bb_start-bb_lddw));
+#line 1699 "fd_transpile_x86.dasc"
   }
   //| call ->regs_save
   //| mov r15d, FD_VM_ERR_EBPF_EXECUTION_OVERRUN
   //| xor edi, edi
   //| jmp ->exception_charge
   //|=>(t->dasm_lbl_reloc0-1UL):
-  dasm_put(Dst, 4005, FD_VM_ERR_EBPF_EXECUTION_OVERRUN, (t->dasm_lbl_reloc0-1UL));
-#line 1677 "fd_transpile_x86.dasc"
+  dasm_put(Dst, 4106, FD_VM_ERR_EBPF_EXECUTION_OVERRUN, (t->dasm_lbl_reloc0-1UL));
+#line 1705 "fd_transpile_x86.dasc"
 
   if( bpf_func_starts ) {
     ulong word_cnt = (bpf_text_cnt+63UL)>>6;
@@ -2431,8 +2446,8 @@ fd_vm_transpile_code( dasm_State **   Dst,
       //| test r15d, r15d
       //| jnz ->call_imm_depth
       //| jmp =>pc
-      dasm_put(Dst, 4020, (t->dasm_lbl_thunk0 + pc), pc);
-#line 1697 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 4121, (t->dasm_lbl_thunk0 + pc), pc);
+#line 1725 "fd_transpile_x86.dasc"
     }
   }
   free( thunk_used );
@@ -2444,8 +2459,8 @@ fd_vm_transpile_code( dasm_State **   Dst,
       word &= ~(1UL<<bit);
       ulong slot_idx = (word_idx<<6) + (ulong)bit;
       //|=>(t->dasm_lbl_sys0 + slot_idx):
-      dasm_put(Dst, 2490, (t->dasm_lbl_sys0 + slot_idx));
-#line 1708 "fd_transpile_x86.dasc"
+      dasm_put(Dst, 2677, (t->dasm_lbl_sys0 + slot_idx));
+#line 1736 "fd_transpile_x86.dasc"
       emit_syscall_call( t, slot_idx );
     }
   }
@@ -2463,8 +2478,8 @@ fd_vm_transpile_code( dasm_State **   Dst,
   //| call ->regs_save
   //| mov r15d, FD_VM_ERR_EBPF_DIVIDE_BY_ZERO
   //| jmp ->exception_charge
-  dasm_put(Dst, 4052, FD_VM_ERR_EBPF_DIVIDE_BY_ZERO);
-#line 1725 "fd_transpile_x86.dasc"
+  dasm_put(Dst, 4153, FD_VM_ERR_EBPF_DIVIDE_BY_ZERO);
+#line 1753 "fd_transpile_x86.dasc"
 
   //|->exception_segfault:
   //| // r15: negative FD_VM_ERR_EBPF_* code returned by mmu_tlb_miss
@@ -2474,8 +2489,8 @@ fd_vm_transpile_code( dasm_State **   Dst,
   //| mov edi, [rdi+1]
   //| call ->regs_save
   //| jmp ->exception_charge
-  dasm_put(Dst, 4065);
-#line 1734 "fd_transpile_x86.dasc"
+  dasm_put(Dst, 4166);
+#line 1762 "fd_transpile_x86.dasc"
 
   //|->exception_ill:
   //| // Call to an invalid target (the verifier does not check call
@@ -2484,8 +2499,8 @@ fd_vm_transpile_code( dasm_State **   Dst,
   //| mov r15d, FD_VM_ERR_EBPF_UNSUPPORTED_INSTRUCTION
   //| xor edi, edi
   //| jmp ->exception_charge
-  dasm_put(Dst, 4082, FD_VM_ERR_EBPF_UNSUPPORTED_INSTRUCTION);
-#line 1742 "fd_transpile_x86.dasc"
+  dasm_put(Dst, 4183, FD_VM_ERR_EBPF_UNSUPPORTED_INSTRUCTION);
+#line 1770 "fd_transpile_x86.dasc"
 
   //|->exception_cost:
   //| // Reached from cu_charge in the instruction stream when the CU
@@ -2494,8 +2509,8 @@ fd_vm_transpile_code( dasm_State **   Dst,
   //| mov r15d, FD_VM_ERR_EBPF_EXCEEDED_MAX_INSTRUCTIONS
   //| xor edi, edi
   //| // fall through
-  dasm_put(Dst, 4098, FD_VM_ERR_EBPF_EXCEEDED_MAX_INSTRUCTIONS);
-#line 1750 "fd_transpile_x86.dasc"
+  dasm_put(Dst, 4199, FD_VM_ERR_EBPF_EXCEEDED_MAX_INSTRUCTIONS);
+#line 1778 "fd_transpile_x86.dasc"
 
   //|->exception_charge:
   //| // Bills the pending block and unwinds.  Expects BPF registers to
@@ -2511,8 +2526,8 @@ fd_vm_transpile_code( dasm_State **   Dst,
   //|1:
   //| mov esi, (FD_VM_STACK_FRAME_MAX-1)*48
   //| jmp ->unwind
-  dasm_put(Dst, 4110, Dt1(->cu), Dt1(->transpiled.ic_cu_anchor), Dt1(->cu), Dt1(->ic), Dt1(->cu), Dt1(->cu), FD_VM_ERR_EBPF_EXCEEDED_MAX_INSTRUCTIONS, (FD_VM_STACK_FRAME_MAX-1)*48);
-#line 1765 "fd_transpile_x86.dasc"
+  dasm_put(Dst, 4211, Dt1(->cu), Dt1(->transpiled.ic_cu_anchor), Dt1(->cu), Dt1(->ic), Dt1(->cu), Dt1(->cu), FD_VM_ERR_EBPF_EXCEEDED_MAX_INSTRUCTIONS, (FD_VM_STACK_FRAME_MAX-1)*48);
+#line 1793 "fd_transpile_x86.dasc"
 
   //|->unwind:
   //| // - r15d: return value
@@ -2539,8 +2554,8 @@ fd_vm_transpile_code( dasm_State **   Dst,
   //| pop rbx
   //| leave
   //| ret
-  dasm_put(Dst, 4169);
-#line 1791 "fd_transpile_x86.dasc"
+  dasm_put(Dst, 4270);
+#line 1819 "fd_transpile_x86.dasc"
 
   *reloc_cnt = t->reloc_cnt;
   return 0;
