@@ -170,12 +170,25 @@ struct fd_execrp_txn_exec_done_msg {
   ulong tips;
 
   /* used by monitoring tools */
-  ulong  slot;
-  ulong  bank_seq;
-  ushort start_shred_idx;
-  ushort end_shred_idx;
+  ulong bank_seq;
 };
 typedef struct fd_execrp_txn_exec_done_msg fd_execrp_txn_exec_done_msg_t;
+
+/* Sent from exec tiles to the gui for each executed transaction and
+   each LtHash task, on a link of its own so the gui is not woken by
+   the other completions.  The sig is that of the matching completion,
+   (task type<<32)|exec tile idx, and a TXN_EXEC one is published with
+   the tsorig and tspub of its completion. */
+
+struct fd_execrp_gui_msg {
+  ulong  slot;
+  ushort start_shred_idx; /* TXN_EXEC */
+  ushort end_shred_idx;   /* TXN_EXEC */
+  uint   lthash_cnt;      /* LTHASH_SUB, LTHASH_ADD */
+  long   tick_start;      /* LTHASH_SUB, LTHASH_ADD */
+  long   tick_end;        /* LTHASH_SUB, LTHASH_ADD */
+};
+typedef struct fd_execrp_gui_msg fd_execrp_gui_msg_t;
 
 struct fd_execrp_txn_sigverify_done_msg {
   ulong cnt;
