@@ -34,18 +34,14 @@ FD_PROTOTYPES_BEGIN
    CALL_IMM instructions naming a syscall in syscall_set (bit-or of
    FD_SBPF_SYSCALL_*) bind to its fd_vm_syscall_tbl handler.
    syscall_func, if non-NULL, is indexed by FD_SBPF_SYSCALL_SLOT and its
-   non-NULL entries replace those handlers (a test hook).  scratch
-   points to scratch_sz bytes of transpiler scratch memory (see
-   fd_vm_transpile_scratch_footprint).  prog, syscall_func and scratch
-   are not referenced after this function returns.
+   non-NULL entries replace those handlers (a test hook).  prog and
+   syscall_func are not referenced after this function returns.
    Returns NULL on failure (logs reason). */
 
 fd_transpiled_live_t *
 fd_transpiled_live_create( fd_sbpf_program_t const *      prog,
                            uint                           syscall_set,
-                           fd_sbpf_syscall_func_t const * syscall_func,
-                           void *                         scratch,
-                           ulong                          scratch_sz );
+                           fd_sbpf_syscall_func_t const * syscall_func );
 
 /* fd_transpiled_live_destroy unmaps a program created by
    fd_transpiled_live_create.  live is invalid after return.  No-op if
