@@ -542,6 +542,7 @@ fd_config_validatef( fd_configf_t const * config ) {
   if( FD_UNLIKELY( config->consensus.max_unfinalized_slots<32UL ) ) {
     FD_LOG_ERR(( "`consensus.max_unfinalized_slots` must be at least 32" ));
   }
+  CFG_HAS_NON_ZERO( runtime.jit_arena_size_mib );
 }
 
 static void
