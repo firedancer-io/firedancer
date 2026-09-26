@@ -66,6 +66,19 @@ case $what in
     sync; TIMEFORMAT='%R %U %S'
     { time taskset -c "$cpuset" make -j"$cpus" firedancer > "$out.log" 2>&1 ; } 2> "$out.time"
     make -j"$(nproc)" firedancer-dev >> "$out.log" 2>&1
+    sudo rm -rf build/transpiled  # a stale archive from another checkout must not link
+    if [ -f contrib/ci/bench/transpile.list ]; then  # AOT-transpile the replay ledger's hot programs into firedancer-dev
+      ledger=$DUMP_DIR/${BENCH_LEDGER:-mainnet-424669000-perf-ledger-v4.2.0-beta.1-vat}
+      # snapshot-load is not a local cluster command, so nothing defaults vote_account and the keys stage skips it,
+      # yet the genesis stage reads <base>/vote-account.json: name it so configure creates it, in a fresh base
+      tb=$BENCH_DIR/transpile-base
+      printf 'telemetry = false\n[paths]\n    base = "%s"\n    vote_account = "%s"\n    snapshots = "%s"\n    accounts = "%s"\n[accounts]\n    max_accounts = 4000000\n' "$tb" "$tb/vote-account.json" "$ledger" "$DUMP_DIR/accounts.db" > "$out.transpile.toml"
+      sudo rm -rf "$tb"
+      sudo "$(make --silent objdir)/bin/firedancer-dev" snapshot-load --offline --no-watch --config "$out.transpile.toml" \
+           --transpile-list contrib/ci/bench/transpile.list --log-path "$out.transpile.log" > /dev/null 2>&1
+      sudo rm -f "$DUMP_DIR/accounts.db"
+      make -j"$(nproc)" firedancer-dev >> "$out.log" 2>&1  # relinks against build/transpiled/x86/libfd_transpiled.a
+    fi
     cp "$(make --silent objdir)"/bin/{firedancer,firedancer-dev} "$bin/"
     # each side runs the config its checkout knows: bench.<shape>.toml if this runner shape has one
     cfg=contrib/ci/bench/bench.$(shape).toml
