@@ -15,6 +15,7 @@
 #include "fd_bpf_loader_serialization.h"
 #include "fd_builtin_programs.h"
 #include "fd_native_cpi.h"
+#include "../../vm/transpile/fd_transpile_bind.h"
 
 /* https://github.com/anza-xyz/solana-sdk/blob/instruction-error%40v3.1.0/instruction-error/src/lib.rs#L446-L492 */
 static inline int
@@ -395,9 +396,9 @@ common_close_account( fd_pubkey_t *         authority_address,
 
    https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L185-L526 */
 static int
-bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
-             fd_progcache_rec_t const * cache_entry,
-             uchar                      is_deprecated ) {
+bpf_execute( fd_exec_instr_ctx_t * instr_ctx,
+             fd_progcache_rec_t *  cache_entry,
+             uchar                 is_deprecated ) {
   long const regime0 = fd_tickcount();
 
   int err = FD_EXECUTOR_INSTR_SUCCESS;
@@ -504,7 +505,20 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
 
   long const regime1 = fd_tickcount();
 
+  /* Native code: a program transpiled ahead of time and linked into
+     the binary first, else the execution tile's JIT.  Syscall dumping
+     and tracing use the interpreter. */
+  fd_vm_transpiled_exec_func_t transpiled = ( vm->trace || dump_syscall_to_pb ) ? NULL : fd_transpile_bind_exec( cache_entry );
   int exec_err;
+  if( FD_UNLIKELY( transpiled ) ) {
+    instr_ctx->runtime->metrics.transpiled_exec_cnt++;
+    exec_err = transpiled( vm );
+    if( FD_UNLIKELY( exec_err==FD_VM_ERR_EBPF_BAIL ) ) {
+      instr_ctx->runtime->metrics.transpiled_bail_cnt++;
+      fd_transpile_bind_unbind( cache_entry, "bailed to interpreter" );
+      exec_err = fd_vm_exec( vm );
+    }
+  } else
 #if FD_VM_JIT_SUPPORTED
   if( instr_ctx->runtime->jit && !dump_syscall_to_pb ) {
     fd_vm_jit_key_t key = {
@@ -519,7 +533,9 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
     exec_err = fd_vm_jit_exec( instr_ctx->runtime->jit, &key, vm );
   } else
 #endif
-  exec_err = fd_vm_exec( vm );
+  {
+    exec_err = fd_vm_exec( vm );
+  }
   instr_ctx->txn_out->details.compute_budget.compute_meter = (ulong)vm->cu;
 
   long const regime2 = fd_tickcount();
@@ -678,9 +694,9 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
 }
 
 int
-fd_bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
-                fd_progcache_rec_t const * cache_entry,
-                uchar                      is_deprecated ) {
+fd_bpf_execute( fd_exec_instr_ctx_t * instr_ctx,
+                fd_progcache_rec_t *  cache_entry,
+                uchar                 is_deprecated ) {
   /* Tiles holding frames can wait on the program cache spill lock, so
      its holder must never wait for a frame. */
   fd_runtime_t * runtime = instr_ctx->runtime;
