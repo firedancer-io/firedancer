@@ -373,7 +373,7 @@ test_syscall_set( void ) {
 
 static void
 test_vm_syscall_sol_multi3( fd_vm_t * vm ) {
-  ulong orig_cu = vm->cu;
+  long  orig_cu = vm->cu;
   ulong orig_reg[ FD_VM_REG_CNT ];
   fd_memcpy( orig_reg, vm->reg, sizeof(orig_reg) );
 
@@ -409,7 +409,7 @@ test_vm_syscall_sol_multi3( fd_vm_t * vm ) {
   };
 
   for( ulong i=0UL; i<sizeof(vectors)/sizeof(vectors[0]); i++ ) {
-    ulong saved_cu = 12345UL;
+    long  saved_cu = 12345L;
     vm->cu     = saved_cu;
     vm->reg[0] = 0xdeadbeefcafebabeUL;
     vm->reg[1] = vectors[i].a_lo;

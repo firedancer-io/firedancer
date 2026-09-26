@@ -25,7 +25,7 @@
      dst/src/off/imm fields) just in time. */
 
   ulong pc = vm->pc;
-  ulong cu = vm->cu;
+  long  cu = vm->cu;
 
   void const * const * const version_interp_jump_table = interp_jump_table[ vm->sbpf_version ];
 
@@ -67,10 +67,9 @@
   vm->ic         = _ic_save;                                           \
   vm->frame_cnt  = _fc_save;                                           \
   /* Error handling */                                                 \
-  ulong cu_req = vm->cu;                                               \
-  cu = fd_ulong_min( cu_req, cu );                                     \
+  cu = fd_long_min( vm->cu, cu );                                      \
   if( FD_UNLIKELY( err ) ) {                                           \
-    if( err==FD_VM_SYSCALL_ERR_COMPUTE_BUDGET_EXCEEDED ) cu = 0UL;     \
+    if( err==FD_VM_SYSCALL_ERR_COMPUTE_BUDGET_EXCEEDED ) cu = 0L;      \
     FD_VM_TEST_ERR_EXISTS( vm );                                       \
     goto sigsyscall;                                                   \
   }
@@ -96,7 +95,7 @@
      The production path maintains `pc_bias = pc0 + ic_correction` as a
      single live register (for 2-word LDDW). */
   ulong pc_bias          = pc;
-  ulong block_text_limit = fd_ulong_min( text_cnt, pc+cu+cu+1UL );
+  ulong block_text_limit = fd_ulong_min( text_cnt, pc+(ulong)(cu+cu)+1UL );
 
 # define INTERP_LDDW_EXTRA pc_bias++
 
@@ -104,22 +103,22 @@
   interp_##opcode: {                                                                            \
     ulong _insns = pc - pc_bias + 1UL;                                                          \
     vm->ic += _insns;                                                                           \
-    if( FD_UNLIKELY( _insns>cu ) ) goto sigcost; /* Note: untaken branches don't consume BTB */ \
-    cu -= _insns;                                                                               \
+    cu -= (long)_insns;                                                                         \
+    if( FD_UNLIKELY( cu<0L ) ) goto sigcost; /* Note: untaken branches don't consume BTB */     \
   }
 
 # define INTERP_BRANCH_END                                     \
     pc++;                                                      \
     pc_bias          = pc;                                     \
-    block_text_limit = fd_ulong_min( text_cnt, pc+cu+cu+1UL ); \
+    block_text_limit = fd_ulong_min( text_cnt, pc+(ulong)(cu+cu)+1UL ); \
     INTERP_NEXT
 
 # define INTERP_FAULT                                                                \
   do {                                                                               \
     ulong _insns = pc - pc_bias + 1UL;                                               \
     vm->ic += _insns;                                                                \
-    if( FD_UNLIKELY( _insns > cu ) ) err = FD_VM_ERR_EBPF_EXCEEDED_MAX_INSTRUCTIONS; \
-    cu -= fd_ulong_min( _insns, cu );                                                \
+    cu -= (long)_insns;                                                              \
+    if( FD_UNLIKELY( cu<0L ) ) { err = FD_VM_ERR_EBPF_EXCEEDED_MAX_INSTRUCTIONS; cu = 0L; } \
   } while(0)
 
 # else /* FD_VM_INTERP_EXE_TRACING_ENABLED */
@@ -128,7 +127,7 @@
      each instruction. */
   ulong pc0              = pc;
   ulong ic_correction    = 0UL;
-  ulong block_text_limit = fd_ulong_min( text_cnt, pc0+cu+cu+1UL );
+  ulong block_text_limit = fd_ulong_min( text_cnt, pc0+(ulong)(cu+cu)+1UL );
 
 # define INTERP_LDDW_EXTRA ic_correction++
 
@@ -136,22 +135,22 @@
   interp_##opcode:                                                                                     \
     ic_correction = pc - pc0 + 1UL - ic_correction;                                                    \
     vm->ic += ic_correction;                                                                           \
-    if( FD_UNLIKELY( ic_correction>cu ) ) goto sigcost; /* Note: untaken branches don't consume BTB */ \
-    cu -= ic_correction;                                                                               \
+    cu -= (long)ic_correction;                                                                         \
+    if( FD_UNLIKELY( cu<0L ) ) goto sigcost; /* Note: untaken branches don't consume BTB */            \
     ic_correction = 0UL;
 
 # define INTERP_BRANCH_END                                      \
     pc++;                                                       \
     pc0              = pc;                                      \
-    block_text_limit = fd_ulong_min( text_cnt, pc0+cu+cu+1UL ); \
+    block_text_limit = fd_ulong_min( text_cnt, pc0+(ulong)(cu+cu)+1UL ); \
     goto interp_exec
 
 # define INTERP_FAULT                                                                       \
   do {                                                                                      \
     ic_correction = pc - pc0 + 1UL - ic_correction;                                         \
     vm->ic += ic_correction;                                                                \
-    if( FD_UNLIKELY( ic_correction > cu ) ) err = FD_VM_ERR_EBPF_EXCEEDED_MAX_INSTRUCTIONS; \
-    cu -= fd_ulong_min( ic_correction, cu );                                                \
+    cu -= (long)ic_correction;                                                              \
+    if( FD_UNLIKELY( cu<0L ) ) { err = FD_VM_ERR_EBPF_EXCEEDED_MAX_INSTRUCTIONS; cu = 0L; } \
   } while(0)
 
 # endif
@@ -589,7 +588,7 @@ sigill:      err = FD_VM_ERR_EBPF_UNSUPPORTED_INSTRUCTION;                      
 sigillbr:    err = FD_VM_ERR_EBPF_UNSUPPORTED_INSTRUCTION;                               /* ic current */  /* cu current */  goto interp_halt;
 siginv:      err = FD_VM_ERR_EBPF_INVALID_INSTRUCTION;                                   INTERP_FAULT;                       goto interp_halt;
 sigsegv:     err = fd_vm_generate_access_violation( vm->segv_vaddr, vm->sbpf_version );  INTERP_FAULT;                       goto interp_halt;
-sigcost:     err = FD_VM_ERR_EBPF_EXCEEDED_MAX_INSTRUCTIONS;                             /* ic current */  cu = 0UL;         goto interp_halt;
+sigcost:     err = FD_VM_ERR_EBPF_EXCEEDED_MAX_INSTRUCTIONS;                             /* ic current */  cu = 0L;          goto interp_halt;
 sigsyscall:  err = FD_VM_ERR_EBPF_SYSCALL_ERROR;                                         /* ic current */  /* cu current */  goto interp_halt;
 sigfpe:      err = FD_VM_ERR_EBPF_DIVIDE_BY_ZERO;                                        INTERP_FAULT;                       goto interp_halt;
 sigfpeof:    err = FD_VM_ERR_EBPF_DIVIDE_OVERFLOW;                                       INTERP_FAULT;                       goto interp_halt;
