@@ -2107,9 +2107,9 @@ run_trace_cpi( fd_svm_mini_t * mini,
   else           c_cpi_build   ( vm, cfg, &instr_va, &infos_va, &n_infos );
 
   cpi_syscall_fn_t fn = rust_abi ? fd_vm_syscall_cpi_rust : fd_vm_syscall_cpi_c;
-  ulong cu0 = vm->cu;
+  long  cu0 = vm->cu;
   int   got = fn( vm, instr_va, infos_va, n_infos, 0UL, 0UL );
-  *cu_used = cu0 - vm->cu;
+  *cu_used = (ulong)( cu0 - vm->cu );
   return got;
 }
 
@@ -2261,7 +2261,7 @@ test_callee_cu_exhaustion_during( fd_svm_mini_t * mini ) {
     if( abi==0 ) rust_cpi_build( vm, cfg, &instr_va, &infos_va, &n_infos );
     else         c_cpi_build   ( vm, cfg, &instr_va, &infos_va, &n_infos );
 
-    vm->cu = FD_VM_INVOKE_UNITS + 30UL;
+    vm->cu = FD_VM_INVOKE_UNITS + 30L;
 
     cpi_syscall_fn_t fn = (abi==0) ? fd_vm_syscall_cpi_rust : fd_vm_syscall_cpi_c;
     int got = fn( vm, instr_va, infos_va, n_infos, 0UL, 0UL );
