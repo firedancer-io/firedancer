@@ -1405,6 +1405,95 @@ fd_store_disk_insert( fd_store_t *       store,
   return result;
 }
 
+/* disk_insert_flush writes the reserved cells in [lo,hi) of a batch,
+   each maximal run of consecutive ring cells with one pwrite, then
+   publishes them in ticket order.  A cell that was not reserved has
+   ring_idx UINT_MAX.  Returns how many publishes succeeded. */
+
+static ulong
+disk_insert_flush( fd_store_t              * store,
+                   int                       disk_fd,
+                   disk_view_t const       * views,
+                   fd_shredb_entry_t const * entries,
+                   int                     * results,
+                   ulong                     lo,
+                   ulong                     hi ) {
+  ulong i=lo;
+  while( i<hi ) {
+    if( FD_UNLIKELY( views[ i ].ring_idx==UINT_MAX ) ) { i++; continue; }
+    ulong j=i+1UL;
+    while( j<hi && views[ j ].ring_idx!=UINT_MAX && views[ j ].ring_idx==views[ j-1UL ].ring_idx+1U ) j++;
+    ulong run_cnt = j-i;
+    if( FD_UNLIKELY( store_pwrite_all( disk_fd, entries+i, run_cnt*sizeof(fd_shredb_entry_t), disk_cell_off( store, views[ i ].ring_idx ) ) ) )
+      FD_LOG_ERR(( "error writing to disk store: (%d-%s)", errno, fd_io_strerror( errno ) ));
+    atomic_fetch_add_explicit( &store->disk_write_bytes, run_cnt*sizeof(fd_shredb_entry_t), memory_order_relaxed );
+    i = j;
+  }
+
+  ulong ok = 0UL;
+  fd_rwlock_write( &store->disk_lock );
+  for( ulong k=lo; k<hi; k++ ) {
+    if( FD_UNLIKELY( views[ k ].ring_idx==UINT_MAX ) ) continue;
+    results[ k ] = disk_insert_finish_write_locked( store, views[ k ], entries[ k ].key );
+    ok += results[ k ]==FD_STORE_DISK_INSERT_SUCCESS;
+  }
+  fd_rwlock_unwrite( &store->disk_lock );
+  atomic_fetch_add_explicit( &store->disk_insert_cnt, ok, memory_order_relaxed );
+  return ok;
+}
+
+ulong
+fd_store_disk_insert_batch( fd_store_t               * store,
+                            int                        disk_fd,
+                            fd_shred_t const * const * shreds,
+                            fd_hash_t const * const  * merkle_roots,
+                            ulong                      shred_cnt,
+                            fd_shredb_entry_t        * entries,
+                            int                      * results ) {
+  if( FD_UNLIKELY( !store || disk_fd<0 || !fd_store_has_disk( store ) ) ) {
+    for( ulong i=0UL; i<shred_cnt; i++ ) results[ i ] = FD_STORE_DISK_INSERT_ERR;
+    return 0UL;
+  }
+
+  /* Reserve the fast path cells ahead of writing them.  Tickets come
+     from one counter, so one caller's consecutive reservations are
+     consecutive ring indices (modulo the wrap) unless another writer
+     took a ticket in between, which just splits the run.  A shred that
+     needs the versioned path (a stored or pending version of its key,
+     records for its slot or in the next cell) publishes the pending
+     ones first and then takes fd_store_disk_insert, as the single-shred
+     calls would have. */
+  disk_view_t views[ FD_STORE_DISK_INSERT_BATCH_MAX ];
+  FD_TEST( shred_cnt<=FD_STORE_DISK_INSERT_BATCH_MAX );
+  ulong ok   = 0UL;
+  ulong pend = 0UL; /* first unflushed index */
+  for( ulong i=0UL; i<shred_cnt; i++ ) {
+    views[ i ].ring_idx = UINT_MAX;
+    fd_shred_t const * shred = shreds[ i ];
+    if( FD_UNLIKELY( shred->slot>=FD_SHREDB_KEY_SLOT_MAX || shred->idx>=store->max_shreds_per_block ) ) {
+      results[ i ] = FD_STORE_DISK_INSERT_ERR;
+      continue;
+    }
+    ulong key          = fd_shredb_key_pack( shred->slot, shred->idx );
+    int   old_recorded = 0;
+    fd_rwlock_write( &store->disk_lock );
+    int fast = disk_insert_fast_locked( store, key );
+    if( FD_LIKELY( fast ) ) results[ i ] = disk_insert_prepare_write_locked( store, key, FD_SHREDB_KIND_FIRST, views+i, &old_recorded );
+    fd_rwlock_unwrite( &store->disk_lock );
+    if( FD_LIKELY( fast ) ) {
+      if( FD_UNLIKELY( results[ i ]!=FD_STORE_DISK_INSERT_SUCCESS ) ) { views[ i ].ring_idx = UINT_MAX; continue; }
+      FD_TEST( !old_recorded );
+      disk_entry_build( entries+i, views+i, key, shred, merkle_roots[ i ] );
+      continue;
+    }
+    ok  += disk_insert_flush( store, disk_fd, views, entries, results, pend, i );
+    pend = i+1UL;
+    results[ i ] = fd_store_disk_insert( store, disk_fd, shred, merkle_roots[ i ] );
+    ok += results[ i ]==FD_STORE_DISK_INSERT_SUCCESS;
+  }
+  return ok + disk_insert_flush( store, disk_fd, views, entries, results, pend, shred_cnt );
+}
+
 static inline uint
 disk_tbl_cnt_query( fd_store_t const * store,
                     ulong              slot ) {
