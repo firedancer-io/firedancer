@@ -179,6 +179,21 @@ static void
 batch_flush( fd_verify_ctx_t *   ctx,
              fd_stem_context_t * stem,
              int                 partial ) {
+  /* The tcache inserts in batch_settle each evict ring[oldest+k] (the
+     k-th insert, if none is a dup or a bundle member); warm those tags'
+     map slots now so the misses overlap the signature verification.
+     The inserted tags' own slots were probed by the dedup query and are
+     still warm. */
+  ulong cnt0 = fd_ulong_min( ctx->batch.lane_tail-ctx->batch.lane_done, ctx->batch.sig_max );
+  int   verifies = cnt0 && ( cnt0==ctx->batch.sig_max || partial );
+  if( FD_LIKELY( verifies && ctx->tcache_depth>=FD_VERIFY_BATCH_TXN_MAX ) ) { /* so one wrap suffices; depth need not be a power of 2 */
+    for( ulong k=0UL; k<ctx->batch.txn_cnt; k++ ) {
+      ulong evict = *ctx->tcache_sync + k;
+      evict = fd_ulong_if( evict>=ctx->tcache_depth, evict-ctx->tcache_depth, evict );
+      __builtin_prefetch( ctx->tcache_map + fd_tcache_map_start( ctx->tcache_ring[ evict ], ctx->tcache_map_cnt ), 1, 3 );
+    }
+  }
+
   for(;;) {
     ulong cnt = fd_ulong_min( ctx->batch.lane_tail-ctx->batch.lane_done, ctx->batch.sig_max );
     if( FD_UNLIKELY( !cnt || ( cnt<ctx->batch.sig_max && !partial ) ) ) break;
