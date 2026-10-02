@@ -224,6 +224,62 @@ test_rx_routes( void ) {
   FD_TEST( proto_id==DST_PROTO_REPAIR );
 }
 
+/* test_rx_shred_steer checks that a net tile with one net_shred link
+   per shred tile maps link k to shred:k, and that a shared net_shred
+   link is not steered. */
+
+static void
+test_rx_shred_steer( void ) {
+  static fd_topo_t topo[1];
+  FD_TEST( fd_topob_new( topo, "test_mlx5_rx_steer" ) );
+  fd_topob_wksp( topo, "net_umem" );
+
+  ulong const shred_cnt = 4UL;
+  fd_topo_tile_t * net0 = fd_topob_tile( topo, "mlx5", "net_umem", "net_umem", 0UL, 0, 0, 0 );
+  fd_topo_tile_t * net1 = fd_topob_tile( topo, "mlx5", "net_umem", "net_umem", 1UL, 0, 0, 0 );
+  for( ulong k=0UL; k<shred_cnt; k++ ) fd_topob_tile( topo, "shred", "net_umem", "net_umem", 0UL, 0, 0, 0 );
+  fd_pod_insert_cstr( topo->props, "net.provider", "mlx5" );
+  for( ulong i=0UL; i<2UL; i++ ) {
+    fd_topo_obj_t * umem_obj = fd_topob_obj( topo, "dcache", "net_umem" );
+    fd_pod_insertf_ulong( topo->props, umem_obj->id, "net.%lu.umem", i );
+  }
+  net0->mlx5.batch_size = 8U;
+  net1->mlx5.batch_size = 8U;
+  net0->mlx5.net.shred_listen_port         = 8000U;
+  net0->mlx5.net.repair_client_listen_port = 8002U;
+  net1->mlx5.net.shred_listen_port         = 8000U;
+  net1->mlx5.net.repair_client_listen_port = 8002U;
+
+  /* net0: one link per shred tile, link k read by shred:k */
+  for( ulong k=0UL; k<shred_cnt; k++ ) fd_topos_net_rx_link( topo, "net_shred", 0UL, 128UL );
+  for( ulong k=0UL; k<shred_cnt; k++ ) fd_topob_tile_in( topo, "shred", k, "net_umem", "net_shred", k, 0, 1 );
+
+  /* net1 (negative control): one link read by every shred tile */
+  fd_topos_net_rx_link( topo, "net_shred",  1UL, 128UL );
+  for( ulong k=0UL; k<shred_cnt; k++ ) fd_topob_tile_in( topo, "shred", k, "net_umem", "net_shred", shred_cnt, 0, 1 );
+
+  fd_net_tile_t ctx0[1]; fd_memset( ctx0, 0, sizeof(ctx0) );
+  fd_net_tile_t ctx1[1]; fd_memset( ctx1, 0, sizeof(ctx1) );
+  fd_net_rx_protos_init( ctx0, topo, net0 );
+  fd_net_rx_protos_init( ctx1, topo, net1 );
+  FD_TEST( ctx0->shred_out_cnt==shred_cnt );
+  FD_TEST( ctx1->shred_out_cnt==1UL );
+  for( ulong k=0UL; k<shred_cnt; k++ ) {
+    FD_TEST( ctx0->shred_out_idx[ k ]==fd_topo_find_tile_out_link( topo, net0, "net_shred", k ) );
+  }
+  ulong shared_out = fd_topo_find_tile_out_link( topo, net1, "net_shred", shred_cnt );
+  FD_TEST( shared_out!=ULONG_MAX && ctx1->shred_out_idx[ 0 ]==shared_out );
+
+  /* Port lookup gives shred:0's link (fd_net_rx_pkt then steers) */
+  ulong out_idx; ulong proto_id;
+  FD_TEST( fd_net_rx_proto_lookup( ctx0, 8000U, &out_idx, &proto_id ) );
+  FD_TEST( out_idx==ctx0->shred_out_idx[ 0 ] && proto_id==DST_PROTO_SHRED );
+  FD_TEST( fd_net_rx_proto_lookup( ctx0, 8002U, &out_idx, &proto_id ) );
+  FD_TEST( out_idx==ctx0->shred_out_idx[ 0 ] && proto_id==DST_PROTO_REPAIR );
+  FD_TEST( fd_net_rx_proto_lookup( ctx1, 8000U, &out_idx, &proto_id ) );
+  FD_TEST( out_idx==shared_out );
+}
+
 #define SHRED_PORT ((ushort)4242)
 
 #define IF_IDX_LO   1U
@@ -868,6 +924,7 @@ main( int     argc,
   test_queue_footprint();
   test_rx_routes();
   test_if_polling();
+  test_rx_shred_steer();
   test_rx_cqe_normal();
   test_rx_cq_arm();
   test_park_flushes_tx();
