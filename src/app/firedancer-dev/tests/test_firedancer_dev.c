@@ -329,6 +329,21 @@ test_efficient_layout( config_t const * config ) {
   eff_config->tiles.gui.enabled = 1;
   fd_topo_initialize( eff_config );
   test_efficient_l3_layout( eff_config );
+
+  for( int efficient=0; efficient<2; efficient++ ) {
+    static config_t ag_config[1];
+    *ag_config = *config;
+    ag_config->firedancer.development.alpenglow = 1;
+    if( efficient ) strcpy( ag_config->firedancer.layout.mode, "efficient" );
+    ag_config->tiles.gui.enabled = 1;
+    fd_topo_initialize( ag_config );
+
+    /* votor reads gossip_ciaddr (content changes and removes), the gui
+       stays the only gossip_ciseen reader */
+    fd_topo_tile_t const * votor = &ag_config->topo.tiles[ fd_topo_find_tile( &ag_config->topo, "votor", 0UL ) ];
+    FD_TEST( fd_topo_find_tile_in_link( &ag_config->topo, votor, "gossip_ciaddr", 0UL )!=ULONG_MAX );
+    FD_TEST( fd_topo_find_tile_in_link( &ag_config->topo, votor, "gossip_ciseen", 0UL )==ULONG_MAX );
+  }
 }
 
 int
