@@ -521,6 +521,11 @@ FD_UNIT_TEST( bundle_client_status ) {
     FD_TEST( fd_bundle_client_status( state )==1 );
     state->auther.state = FD_BUNDLE_AUTH_STATE_DONE_WAIT;
   }
+  for( int auth_state=FD_BUNDLE_AUTH_STATE_REQ_REFRESH; auth_state<=FD_BUNDLE_AUTH_STATE_WAIT_REFRESH; auth_state++ ) {
+    state->auther.state = auth_state;
+    FD_TEST( fd_bundle_client_status( state )==2 ); /* refreshing the token without downtime */
+  }
+  state->auther.state = FD_BUNDLE_AUTH_STATE_DONE_WAIT;
 
   FD_TEST( fd_bundle_client_status( state )==2 );
   state->builder_info_wait = 1;
@@ -937,6 +942,172 @@ FD_UNIT_TEST( bundle_client_subscribe_bundles ) {
   test_bundle_env_destroy( env );
 }
 
+/* Encodes a GenerateAuthTokensResponse with tokens "AT1" and "RT1" */
+
+static ulong
+encode_auth_tokens_response( uchar * payload_buf,
+                             ulong   payload_buf_sz,
+                             long    access_expires_at,
+                             long    refresh_expires_at ) {
+  fd_pb_encoder_t enc[1]; fd_pb_encoder_init( enc, payload_buf, payload_buf_sz );
+
+  FD_TEST( fd_pb_submsg_open( enc, 1U ) ); /* access_token */
+  FD_TEST( fd_pb_push_bytes( enc, 1U, "AT1", 3UL ) ); /* value */
+  FD_TEST( fd_pb_submsg_open( enc, 2U ) ); /* expires_at_utc */
+  FD_TEST( fd_pb_push_int64( enc, 1U, access_expires_at/(long)1e9 ) ); /* seconds */
+  FD_TEST( fd_pb_submsg_close( enc ) );
+  FD_TEST( fd_pb_submsg_close( enc ) );
+
+  FD_TEST( fd_pb_submsg_open( enc, 2U ) ); /* refresh_token */
+  FD_TEST( fd_pb_push_bytes( enc, 1U, "RT1", 3UL ) ); /* value */
+  FD_TEST( fd_pb_submsg_open( enc, 2U ) ); /* expires_at_utc */
+  FD_TEST( fd_pb_push_int64( enc, 1U, refresh_expires_at/(long)1e9 ) ); /* seconds */
+  FD_TEST( fd_pb_submsg_close( enc ) );
+  FD_TEST( fd_pb_submsg_close( enc ) );
+
+  return fd_pb_encoder_out_sz( enc );
+}
+
+/* Verify that the client refreshes the access token */
+
+FD_UNIT_TEST( bundle_client_refresh_token ) {
+  test_bundle_env_t env[1];
+  test_bundle_env_create( env, wksp );
+  test_bundle_env_mock_conn( env );
+  fd_bundle_tile_t * const state       = env->state;
+  fd_grpc_client_t * const grpc_client = state->grpc_client;
+  state->builder_info_valid_until = LONG_MAX;
+  state->keepalive->ts_next_tx    = LONG_MAX;
+  int charge_busy = 0;
+
+  /* Access token expires in 1h, refresh token in 24h */
+  long const t0 = (long)1000e9;
+  g_clock = t0;
+  uchar pb_buf[ 256 ];
+  ulong pb_sz = encode_auth_tokens_response( pb_buf, sizeof(pb_buf), t0+(long)3600e9, t0+(long)86400e9 );
+  fd_bundle_client_grpc_rx_msg( state, pb_buf, pb_sz, FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthTokens );
+  FD_TEST( state->auther.state==FD_BUNDLE_AUTH_STATE_DONE_WAIT );
+
+  /* Refresh halfway to expiry */
+  FD_TEST( fd_bundle_client_next_deadline( state, t0 )==t0+(long)1800e9 );
+  g_clock = t0+(long)1800e9;
+  fd_bundle_client_step( state, &charge_busy );
+  FD_TEST( state->auther.state==FD_BUNDLE_AUTH_STATE_REQ_REFRESH );
+  fd_bundle_client_step( state, &charge_busy );
+  FD_TEST( state->auther.state==FD_BUNDLE_AUTH_STATE_WAIT_REFRESH );
+
+  /* The passed refresh_at must not keep the tile awake */
+  FD_TEST( fd_bundle_client_next_deadline( state, g_clock )>g_clock );
+
+  /* Get newly created stream */
+  FD_TEST( grpc_client->stream_cnt==3 );
+  fd_grpc_h2_stream_t * stream = &grpc_client->stream_pool[ 2 ];
+  FD_TEST( stream->s.stream_id==grpc_client->stream_ids[ 2 ] );
+  FD_TEST( stream->request_ctx==FD_BUNDLE_CLIENT_REQ_Auth_RefreshAccessToken );
+
+  /* Request header */
+  char const * const hdrs[] = {
+    ":method",      "POST",
+    ":scheme",      "https",
+    ":path",        "/auth.AuthService/RefreshAccessToken",
+    "te",           "trailers",
+    "content-type", "application/grpc+proto",
+    "user-agent",   "grpc-firedancer/0.0.0",
+    NULL
+  };
+  fd_h2_rbuf_t * wire = wire_rx( env );
+  expect_h2_hdr( wire, stream->s.stream_id, hdrs );
+
+  /* Other requests go out while the refresh is in flight, and no
+     second refresh does */
+  state->builder_info_valid_until = g_clock-1L;
+  fd_bundle_client_step( state, &charge_busy );
+  FD_TEST( state->builder_info_wait==1 );
+  FD_TEST( grpc_client->stream_cnt==4 );
+
+  /* Inject a response */
+  long const t1 = g_clock;
+  fd_pb_encoder_t enc[1]; fd_pb_encoder_init( enc, pb_buf, sizeof(pb_buf) );
+  FD_TEST( fd_pb_submsg_open( enc, 1U ) ); /* access_token */
+  FD_TEST( fd_pb_push_bytes( enc, 1U, "AT2", 3UL ) ); /* value */
+  FD_TEST( fd_pb_submsg_open( enc, 2U ) ); /* expires_at_utc */
+  FD_TEST( fd_pb_push_int64( enc, 1U, ( t1+(long)3600e9 )/(long)1e9 ) ); /* seconds */
+  FD_TEST( fd_pb_submsg_close( enc ) );
+  FD_TEST( fd_pb_submsg_close( enc ) );
+  fd_bundle_client_grpc_rx_msg( state, pb_buf, fd_pb_encoder_out_sz( enc ), FD_BUNDLE_CLIENT_REQ_Auth_RefreshAccessToken );
+  FD_TEST( state->auther.state==FD_BUNDLE_AUTH_STATE_DONE_WAIT );
+  FD_TEST( state->auther.access_token_sz==3 && fd_memeq( state->auther.access_token, "AT2", 3UL ) );
+
+  /* The next refresh waits for half the new token's lifetime */
+  g_clock = t1+(long)1800e9-1L;
+  fd_bundle_client_step( state, &charge_busy );
+  FD_TEST( state->auther.state==FD_BUNDLE_AUTH_STATE_DONE_WAIT );
+
+  test_bundle_env_destroy( env );
+}
+
+/* Verify that the client re-authenticates before the refresh token
+   expires */
+
+FD_UNIT_TEST( bundle_client_reauth ) {
+  test_bundle_env_t env[1];
+  test_bundle_env_create( env, wksp );
+  test_bundle_env_mock_conn( env );
+  fd_bundle_tile_t * const state       = env->state;
+  fd_grpc_client_t * const grpc_client = state->grpc_client;
+  state->builder_info_valid_until = LONG_MAX;
+  state->keepalive->ts_next_tx    = LONG_MAX;
+  int charge_busy = 0;
+
+  /* Refresh token expires in 30m, before the access token needs a
+     refresh */
+  long const t0 = (long)1000e9;
+  g_clock = t0;
+  uchar pb_buf[ 256 ];
+  ulong pb_sz = encode_auth_tokens_response( pb_buf, sizeof(pb_buf), t0+(long)3600e9, t0+(long)1800e9 );
+  fd_bundle_client_grpc_rx_msg( state, pb_buf, pb_sz, FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthTokens );
+  FD_TEST( state->auther.state==FD_BUNDLE_AUTH_STATE_DONE_WAIT );
+
+  /* Re-authenticate halfway to the refresh token's expiry */
+  FD_TEST( fd_bundle_client_next_deadline( state, t0 )==t0+(long)900e9 );
+  g_clock = t0+(long)900e9-1L;
+  fd_bundle_client_step( state, &charge_busy );
+  FD_TEST( state->auther.state==FD_BUNDLE_AUTH_STATE_DONE_WAIT );
+  g_clock = t0+(long)900e9;
+  fd_bundle_client_step( state, &charge_busy );
+  FD_TEST( state->auther.state==FD_BUNDLE_AUTH_STATE_REQ_CHALLENGE );
+  fd_bundle_client_step( state, &charge_busy );
+  FD_TEST( state->auther.state==FD_BUNDLE_AUTH_STATE_WAIT_CHALLENGE );
+  FD_TEST( grpc_client->stream_cnt==3 );
+  FD_TEST( grpc_client->stream_pool[ 2 ].s.stream_id==grpc_client->stream_ids[ 2 ] );
+  FD_TEST( grpc_client->stream_pool[ 2 ].request_ctx==FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthChallenge );
+
+  /* The current access token stays in use until a new one arrives */
+  FD_TEST( state->auther.access_token_sz==3 && fd_memeq( state->auther.access_token, "AT1", 3UL ) );
+
+  test_bundle_env_destroy( env );
+}
+
+/* Verify that a refresh rejected by the server re-authenticates */
+
+FD_UNIT_TEST( bundle_client_refresh_failed ) {
+  test_bundle_env_t env[1];
+  test_bundle_env_create( env, wksp );
+  test_bundle_env_mock_conn( env );
+
+  fd_bundle_tile_t * state = env->state;
+  fd_grpc_resp_hdrs_t hdrs = {
+    .h2_status   = 200,
+    .grpc_status = FD_GRPC_STATUS_UNAVAILABLE
+  };
+  state->auther.state = FD_BUNDLE_AUTH_STATE_WAIT_REFRESH;
+  fd_bundle_client_grpc_rx_end( state, FD_BUNDLE_CLIENT_REQ_Auth_RefreshAccessToken, &hdrs );
+  FD_TEST( state->auther.state==FD_BUNDLE_AUTH_STATE_REQ_CHALLENGE );
+  FD_TEST( state->auther.needs_poll==1 );
+  FD_TEST( state->defer_reset==0 );
+
+  test_bundle_env_destroy( env );
+}
 typedef struct {
   uchar const * payload;
   ulong         payload_sz;
