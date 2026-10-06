@@ -364,9 +364,9 @@ fd_bundle_client_step( fd_bundle_client_t * client,
    LONG_MAX if DNS is pending (callers advance fd_adns and combine with
    fd_adns_next_deadline), now once resolved, or the reconnect time (at
    least now).  Once connected, considers gRPC deadlines, keepalive,
-   builder info expiry and connection setup.  Returns now if decrypted
-   bytes are buffered in the native TLS/gRPC client and TLS TX is not
-   blocked; blocked TX waits for EPOLLOUT. */
+   builder info expiry, auth token refresh and connection setup.
+   Returns now if decrypted bytes are buffered in the native TLS/gRPC
+   client and TLS TX is not blocked; blocked TX waits for EPOLLOUT. */
 
 long
 fd_bundle_client_next_deadline( fd_bundle_client_t const * client,

@@ -912,6 +912,8 @@ fd_bundle_request_ctx_cstr( ulong request_ctx ) {
     return "GenerateAuthChallenge";
   case FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthTokens:
     return "GenerateAuthTokens";
+  case FD_BUNDLE_CLIENT_REQ_Auth_RefreshAccessToken:
+    return "RefreshAccessToken";
   case FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets:
     return "SubscribePackets";
   case FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles:

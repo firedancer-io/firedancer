@@ -30,7 +30,18 @@ fd_bundle_client_step_session( fd_bundle_client_t * client,
     fd_bundle_auther_poll( &client->auther, client->grpc.grpc_client, client->grpc.ctx->keyguard_client, client->grpc.ctx->identity_pubkey );
     return 1;
   }
-  if( FD_UNLIKELY( client->auther.state!=FD_BUNDLE_AUTH_STATE_DONE_WAIT ) ) return 0;
+  if( FD_UNLIKELY( client->auther.state<FD_BUNDLE_AUTH_STATE_DONE_WAIT ) ) return 0;
+  if( client->auther.state==FD_BUNDLE_AUTH_STATE_DONE_WAIT ) {
+    if( FD_UNLIKELY( now>=client->auther.reauth_at ) ) {
+      FD_LOG_INFO(( "Re-authenticating with bundle server" ));
+      fd_bundle_auther_reset( &client->auther );
+      return 1;
+    }
+    if( FD_UNLIKELY( now>=client->auther.refresh_at ) ) {
+      fd_bundle_auther_refresh( &client->auther );
+      return 1;
+    }
+  }
 
   /* Request block builder fee info */
   if( FD_UNLIKELY( !client->builder.wait && (!client->builder.avail || now>=client->builder.valid_until) ) ) {
@@ -96,10 +107,13 @@ fd_bundle_client_next_deadline( fd_bundle_client_t const * client,
       client->grpc.grpc_client &&
       fd_bundle_grpc_may_request( &client->grpc, now ) &&
       !client->auther.needs_poll &&
-      client->auther.state==FD_BUNDLE_AUTH_STATE_DONE_WAIT ) {
+      client->auther.state>=FD_BUNDLE_AUTH_STATE_DONE_WAIT ) {
     deadline = fd_long_min( deadline, fd_bundle_grpc_ping_deadline( &client->grpc ) );
     if( client->builder.avail && !client->builder.wait ) {
       deadline = fd_long_min( deadline, client->builder.valid_until );
+    }
+    if( client->auther.state==FD_BUNDLE_AUTH_STATE_DONE_WAIT ) {
+      deadline = fd_long_min( deadline, fd_long_min( client->auther.refresh_at, client->auther.reauth_at ) );
     }
   }
   return deadline;
@@ -110,7 +124,7 @@ fd_bundle_client_status( fd_bundle_client_t const * client ) {
   int status = fd_bundle_grpc_status( &client->grpc );
   if( FD_UNLIKELY( status!=FD_BUNDLE_STATE_CONNECTED ) ) return status;
 
-  if( FD_UNLIKELY( client->auther.state!=FD_BUNDLE_AUTH_STATE_DONE_WAIT ) ) {
+  if( FD_UNLIKELY( client->auther.state<FD_BUNDLE_AUTH_STATE_DONE_WAIT ) ) {
     return FD_BUNDLE_STATE_CONNECTING;
   }
   if( FD_UNLIKELY( ( !client->builder.avail            ) |
@@ -177,7 +191,13 @@ fd_bundle_client_grpc_rx_msg( void *       app_ctx,
     }
     break;
   case FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthTokens:
-    if( FD_UNLIKELY( !fd_bundle_auther_handle_tokens_resp( &client->auther, protobuf, protobuf_sz ) ) ) {
+    if( FD_UNLIKELY( !fd_bundle_auther_handle_tokens_resp( &client->auther, protobuf, protobuf_sz, fd_bundle_now( ctx ) ) ) ) {
+      ctx->metrics.decode_fail_cnt++;
+      fd_bundle_sock_backoff( &client->grpc.sock, ctx );
+    }
+    break;
+  case FD_BUNDLE_CLIENT_REQ_Auth_RefreshAccessToken:
+    if( FD_UNLIKELY( !fd_bundle_auther_handle_refresh_resp( &client->auther, protobuf, protobuf_sz, fd_bundle_now( ctx ) ) ) ) {
       ctx->metrics.decode_fail_cnt++;
       fd_bundle_sock_backoff( &client->grpc.sock, ctx );
     }
@@ -252,7 +272,8 @@ fd_bundle_client_grpc_rx_end( void *                app_ctx,
                   (int)resp->grpc_msg_len, resp->grpc_msg ));
     fd_bundle_sock_backoff( &client->grpc.sock, ctx );
     if( request_ctx==FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthChallenge ||
-        request_ctx==FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthTokens ) {
+        request_ctx==FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthTokens    ||
+        request_ctx==FD_BUNDLE_CLIENT_REQ_Auth_RefreshAccessToken ) {
       fd_bundle_auther_handle_request_fail( &client->auther );
     }
     if( resp->grpc_status==FD_GRPC_STATUS_UNAUTHENTICATED ||
