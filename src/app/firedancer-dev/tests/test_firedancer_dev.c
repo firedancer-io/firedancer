@@ -363,7 +363,7 @@ test_efficient_layout( config_t const * config ) {
   FD_TEST( pool_fp );
   void * pool_mem = aligned_alloc( fd_votor_pool_align(), fd_ulong_align_up( pool_fp, fd_votor_pool_align() ) );
   FD_TEST( pool_mem );
-  fd_votor_pool_t * pool = fd_votor_pool_join( fd_votor_pool_new( pool_mem, votor->votor.slot_max, 16UL, 42UL ) );
+  fd_votor_pool_t * pool = fd_votor_pool_join( fd_votor_pool_new( pool_mem, votor->votor.slot_max, 16UL, 42UL, -1 ) );
   FD_TEST( pool );
 
   static fd_epoch_info_t epoch_info[1];
