@@ -6,6 +6,7 @@
 #include "test_fd_cert_builder.h"
 #include "fd_cert_serde.h"
 #include <stdlib.h>
+#include <sys/mman.h>
 
 #define NV        (200UL)
 #define SLOT_MAX  (64UL)
@@ -25,9 +26,10 @@ main( int argc, char ** argv ) {
     bls_key_from_sec( info[i].bls_key, &sk[i] );
   }
   epoch_info_build( epoch_info, info, NV );
+  int fd = memfd_create( "spill", 0 ); FD_TEST( fd>=0 );
   ulong fp = fd_votor_pool_footprint( SLOT_MAX, BURST );
   void * mem = aligned_alloc( fd_votor_pool_align(), fd_ulong_align_up( fp, fd_votor_pool_align() ) ); FD_TEST( mem );
-  fd_votor_pool_t * pool = fd_votor_pool_join( fd_votor_pool_new( mem, SLOT_MAX, BURST, 42UL ) );
+  fd_votor_pool_t * pool = fd_votor_pool_join( fd_votor_pool_new( mem, SLOT_MAX, BURST, 42UL, fd ) );
   fd_votor_pool_from_genesis( pool, &(fd_block_id_t){ .slot = 0UL } );
   fd_votor_pool_advance_epoch( pool, epoch_info, USHORT_MAX, 0UL );
 
