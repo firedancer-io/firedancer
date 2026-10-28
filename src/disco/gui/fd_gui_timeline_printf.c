@@ -85,7 +85,7 @@ fd_gui_timeline_query_events( fd_gui_t * gui,
                               ulong      id,
                               int        fec ) {
   if( FD_UNLIKELY( start<0L || end<=start || end==LONG_MAX ) ) return -1;
-  fd_gui_shred_event_t * events = gui->timeline_scratch.events;
+  fd_gui_shred_event_t * events = gui->timeline_scratch->events;
   ulong n              = 0UL;
   ulong reference_slot = ULONG_MAX;
   long  reference_ts   = LONG_MAX;
@@ -189,7 +189,7 @@ fd_gui_printf_timeline_query_txn_meta( fd_gui_t * gui,
                                        ulong      id ) {
   char const * key = "query_txn_meta";
   if( FD_UNLIKELY( start<0L || end<=start || end==LONG_MAX ) ) return -1;
-  fd_gui_timeline_txn_ptr_t * txns = gui->timeline_scratch.txns;
+  fd_gui_timeline_txn_ptr_t * txns = gui->timeline_scratch->txns;
   ulong n       = 0UL;
   ulong refslot = ULONG_MAX;
   long  refts   = LONG_MAX;
@@ -288,7 +288,7 @@ fd_gui_printf_timeline_query_revenue( fd_gui_t * gui,
                                       ulong      id ) {
   char const * key = "query_revenue";
   if( FD_UNLIKELY( start<0L || end<=start || end==LONG_MAX ) ) return -1;
-  fd_gui_timeline_txn_ptr_t *   txns    = gui->timeline_scratch.txns;
+  fd_gui_timeline_txn_ptr_t *   txns    = gui->timeline_scratch->txns;
   int           dbi     = FD_GUI_HIST_REPLAY_TXN;
   ulong         n       = 0UL;
   ulong         refslot = ULONG_MAX;
@@ -391,7 +391,7 @@ fd_gui_tile_states_flush( fd_gui_t * gui,
                           ulong      cnt,
                           ulong      refslot ) {
   if( !cnt ) return;
-  void const * r = gui->timeline_scratch.tile_states.rows[ row ];
+  void const * r = gui->timeline_scratch->tile_states.rows[ row ];
   fd_gui_store_replay_txn_t const *        t = r;
   fd_gui_store_replay_slot_state_t const * s = r;
   fd_gui_store_replay_lthash_t const *     l = r;
@@ -440,7 +440,7 @@ fd_gui_tile_states_walk( fd_gui_t * gui,
                          ulong      refslot,
                          int        out,
                          ulong      seg_cnt_out[ FD_GUI_STATES_LANE_CNT ] ) {
-  fd_gui_timeline_state_entry_t const * e = gui->timeline_scratch.tile_states.entries;
+  fd_gui_timeline_state_entry_t const * e = gui->timeline_scratch->tile_states.entries;
   ulong k = 0UL; /* global state index */
   ulong j = 0UL;
   (void)end;
@@ -466,7 +466,7 @@ fd_gui_tile_states_walk( fd_gui_t * gui,
         uint  row   = idle ? 0U : e[ j ].row;
         ulong state = idle ? FD_GUI_TILE_STATE_IDLE : e[ j ].state;
         long  dur   = idle ? lo-t : e[ j ].hi-lo;
-        void const * const * rows = gui->timeline_scratch.tile_states.rows;
+        void const * const * rows = gui->timeline_scratch->tile_states.rows;
         int same = lane==seg_lane && ( row==seg_row || ( lane==FD_GUI_STATES_LANE_SLOT &&
                    ((fd_gui_store_replay_slot_state_t const *)rows[ row ])->slot==((fd_gui_store_replay_slot_state_t const *)rows[ seg_row ])->slot ) );
         if( !same ) {
@@ -523,8 +523,8 @@ fd_gui_printf_timeline_query_tile_states( fd_gui_t * gui,
                                           ulong      id ) {
   char const * key = "query_tile_states";
   if( FD_UNLIKELY( start<0L || end<=start || end==LONG_MAX ) ) return -1;
-  void const **                   rows     = gui->timeline_scratch.tile_states.rows;
-  fd_gui_timeline_state_entry_t * e        = gui->timeline_scratch.tile_states.entries;
+  void const **                   rows     = gui->timeline_scratch->tile_states.rows;
+  fd_gui_timeline_state_entry_t * e        = gui->timeline_scratch->tile_states.entries;
   ulong                           exec_cnt = gui->tile_state.exec_cnt;
   int                             dbi      = FD_GUI_HIST_REPLAY_TXN;
   ulong row_cnt  = 0UL;
@@ -844,7 +844,7 @@ fd_gui_printf_timeline_query_slots( fd_gui_t * gui,
                                     long       end,
                                     ulong      id ) {
   if( FD_UNLIKELY( start<0L || end<=start || end==LONG_MAX ) ) return -1;
-  fd_gui_timeline_query_slot_t * rows = gui->timeline_scratch.slots;
+  fd_gui_timeline_query_slot_t * rows = gui->timeline_scratch->slots;
   ulong n  = 0UL;
   int   rc = fd_gui_timeline_slots_collect( gui, start, end, rows, FD_GUI_TIMELINE_QUERY_SLOT_MAX, &n );
   if( FD_UNLIKELY( rc<0 ) ) goto done;
@@ -947,7 +947,7 @@ fd_gui_printf_timeline_query_votes( fd_gui_t * gui,
                                     ulong      id ) {
   char const * key = "query_votes";
   if( FD_UNLIKELY( start<0L || end<=start || end==LONG_MAX ) ) return -1;
-  fd_gui_store_vote_t const ** rows = gui->timeline_scratch.votes;
+  fd_gui_store_vote_t const ** rows = gui->timeline_scratch->votes;
   ulong n     = 0UL;
   int   limit = 0;
   if( gui->db && gui->hist ) {
@@ -1037,7 +1037,7 @@ fd_gui_printf_timeline_query_events( fd_gui_t * gui,
                                      long       end,
                                      ulong      id ) {
   if( FD_UNLIKELY( start<0L || end<=start || end==LONG_MAX ) ) return -1;
-  fd_gui_timeline_query_event_t * rows = gui->timeline_scratch.slot_events;
+  fd_gui_timeline_query_event_t * rows = gui->timeline_scratch->slot_events;
   ulong n  = 0UL;
   int   rc = fd_gui_timeline_events_collect( gui, start, end, rows, FD_GUI_TIMELINE_QUERY_EVENT_MAX, &n );
   if( FD_UNLIKELY( rc<0 ) ) return rc;
@@ -1096,7 +1096,7 @@ fd_gui_printf_timeline_query_agg( fd_gui_t *   gui,
   ulong ns = fd_gui_timeline_granularity_ns( g );
   if( FD_UNLIKELY( (ulong)reference+count*ns>=(ulong)LONG_MAX ) ) return -1; /* window end must be representable */
 
-  fd_gui_timeline_query_bucket_t * b = gui->timeline_scratch.buckets;
+  fd_gui_timeline_query_bucket_t * b = gui->timeline_scratch->buckets;
   for( ulong i=0UL; i<count; i++ ) {
     memset( b[ i ].fields, 0xFF, sizeof(b[ i ].fields) );
     b[ i ].slot_duration = ULONG_MAX;
@@ -1314,7 +1314,7 @@ fd_gui_printf_timeline_query_agg_cpu( fd_gui_t *    gui,
     /* Each requested tile is merged from its own day records; a missing
        record leaves that tile's buckets empty.  The buckets are visited
        in ascending time order, so a day's record is looked up once. */
-    memset( gui->timeline_scratch.cpu, 0, count*sizeof(gui->timeline_scratch.cpu[ 0 ]) );
+    memset( gui->timeline_scratch->cpu, 0, count*sizeof(gui->timeline_scratch->cpu[ 0 ]) );
     ulong cur_day_idx = ULONG_MAX;
     fd_gui_timeline_tile_day_t const * cur_day = NULL;
     for( ulong i=0UL; i<count; i++ ) {
@@ -1346,14 +1346,14 @@ fd_gui_printf_timeline_query_agg_cpu( fd_gui_t *    gui,
           cnt += (uint)c;
         }
       }
-      gui->timeline_scratch.cpu[ i ].sum = sum;
-      gui->timeline_scratch.cpu[ i ].cnt = cnt;
+      gui->timeline_scratch->cpu[ i ].sum = sum;
+      gui->timeline_scratch->cpu[ i ].cnt = cnt;
     }
 
     jsonp_open_array( gui->http, NULL );
     for( ulong i=0UL; i<count; i++ ) {
-      ulong sum = gui->timeline_scratch.cpu[ i ].sum;
-      ulong cnt = gui->timeline_scratch.cpu[ i ].cnt;
+      ulong sum = gui->timeline_scratch->cpu[ i ].sum;
+      ulong cnt = gui->timeline_scratch->cpu[ i ].cnt;
       if( !cnt ) jsonp_null( gui->http, NULL );
       else jsonp_ulong( gui->http, NULL, (sum + cnt/2UL)/cnt );
     }
@@ -1421,7 +1421,7 @@ fd_gui_printf_timeline_query_agg_tile_states( fd_gui_t *   gui,
     /* Like query_agg_cpu: buckets ascend, a bucket's tier buckets are
        contiguous within one day record.  Idle is the bucket's recorded
        time not in another state. */
-    memset( gui->timeline_scratch.agg_tile_states, 0, count*sizeof(gui->timeline_scratch.agg_tile_states[ 0 ]) );
+    memset( gui->timeline_scratch->agg_tile_states, 0, count*sizeof(gui->timeline_scratch->agg_tile_states[ 0 ]) );
     ulong cur_day_idx = ULONG_MAX;
     fd_gui_timeline_tile_state_day_t const * cur_day = NULL;
     for( ulong i=0UL; i<count; i++ ) {
@@ -1436,22 +1436,22 @@ fd_gui_printf_timeline_query_agg_tile_states( fd_gui_t *   gui,
       long known = fd_long_min( ts+ns, cur_day->last_ns ) - fd_long_max( ts, cur_day->first_ns );
       if( known<=0L ) continue;
       ulong   idx = (ulong)(ts%FD_GUI_TIMELINE_DAY_NS) / (ulong)step;
-      ulong * v   = gui->timeline_scratch.agg_tile_states[ i ].ns;
+      ulong * v   = gui->timeline_scratch->agg_tile_states[ i ].ns;
       ulong   sum = 0UL;
       for( ulong s=1UL; s<FD_GUI_TILE_STATE_CNT; s++ ) {
         for( ulong j=0UL; j<merge_cnt; j++ ) v[ s ] += fd_gui_timeline_tile_state_get( cur_day, stored, idx+j, s-1UL );
         sum += v[ s ];
       }
       v[ FD_GUI_TILE_STATE_IDLE ] = (ulong)known - fd_ulong_min( sum, (ulong)known );
-      gui->timeline_scratch.agg_tile_states[ i ].have = 1;
+      gui->timeline_scratch->agg_tile_states[ i ].have = 1;
     }
 
     jsonp_open_array( gui->http, NULL );
     for( ulong s=0UL; s<FD_GUI_TILE_STATE_CNT; s++ ) {
       jsonp_open_array( gui->http, NULL );
       for( ulong i=0UL; i<count; i++ ) {
-        if( !gui->timeline_scratch.agg_tile_states[ i ].have ) jsonp_null( gui->http, NULL );
-        else jsonp_ulong( gui->http, NULL, gui->timeline_scratch.agg_tile_states[ i ].ns[ s ]/1000UL );
+        if( !gui->timeline_scratch->agg_tile_states[ i ].have ) jsonp_null( gui->http, NULL );
+        else jsonp_ulong( gui->http, NULL, gui->timeline_scratch->agg_tile_states[ i ].ns[ s ]/1000UL );
       }
       jsonp_close_array( gui->http );
     }
