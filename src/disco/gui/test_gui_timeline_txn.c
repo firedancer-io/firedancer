@@ -450,9 +450,11 @@ test_limit( fd_gui_t * gui ) {
 int
 main( int argc, char ** argv ) {
   fd_boot( &argc, &argv );
-  fd_gui_t * gui = aligned_alloc( fd_gui_align(), fd_gui_footprint( 1UL, 1UL, 1UL ) );
+  fd_gui_t * gui = aligned_alloc( fd_gui_align(), fd_gui_footprint( 1UL, 1UL ) );
   FD_TEST( gui );
-  memset( gui, 0, fd_gui_footprint( 1UL, 1UL, 1UL ) );
+  memset( gui, 0, fd_gui_footprint( 1UL, 1UL ) );
+  static fd_gui_timeline_scratch_t timeline_scratch[ 1 ];
+  gui->timeline_scratch = timeline_scratch;
   char path[128];
   fd_cstr_printf_check( path, sizeof(path), NULL, "/tmp/fd_gui_timeline_txn.%i", (int)getpid() );
   ulong bytes = 10UL<<30;
