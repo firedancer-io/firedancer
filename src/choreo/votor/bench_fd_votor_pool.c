@@ -27,9 +27,10 @@ main( int argc, char ** argv ) {
   }
   epoch_info_build( epoch_info, info, NV );
   int fd = memfd_create( "spill", 0 ); FD_TEST( fd>=0 );
-  ulong fp = fd_votor_pool_footprint( SLOT_MAX, BURST );
+  ulong sig_pg_max = SLOT_MAX*FD_VOTOR_VOTES_PER_SLOT_MAX*fd_bls_set_word_cnt;
+  ulong fp = fd_votor_pool_footprint( SLOT_MAX, BURST, sig_pg_max );
   void * mem = aligned_alloc( fd_votor_pool_align(), fd_ulong_align_up( fp, fd_votor_pool_align() ) ); FD_TEST( mem );
-  fd_votor_pool_t * pool = fd_votor_pool_join( fd_votor_pool_new( mem, SLOT_MAX, BURST, 42UL, fd ) );
+  fd_votor_pool_t * pool = fd_votor_pool_join( fd_votor_pool_new( mem, SLOT_MAX, BURST, sig_pg_max, 42UL, fd ) );
   fd_votor_pool_from_genesis( pool, &(fd_block_id_t){ .slot = 0UL } );
   fd_votor_pool_advance_epoch( pool, epoch_info, USHORT_MAX, 0UL );
 
