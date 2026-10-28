@@ -171,7 +171,7 @@ struct fd_repair_blk {
   uchar orphan_req   : 1; /* tile: an ORPHAN req was made */
   uchar hard_dead    : 1; /* a notar blk agave rejects, eg. for a bad UpdateParent, never repaired or consumed, unlike an invalidated slot nothing revives it */
 
-  ulong * fecs; /* fec_pool idx of each FEC set, null if none, fec_blk_max of them */
+  uint * fecs; /* fec_pool idx of each FEC set, null if none, fec_blk_max of them */
 
   long eager_ts; /* eager_ts + eager_delta signals when to start eagerly repairing */
 
