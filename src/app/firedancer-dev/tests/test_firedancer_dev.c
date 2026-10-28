@@ -11,6 +11,7 @@
 #include "../../shared_dev/commands/wksp.h"
 #include "../../shared_dev/commands/dev.h"
 #include "../../../choreo/votor/fd_votor_pool.h"
+#include "../../../discof/votor/fd_votor_tile.h"
 #include "../../../discof/genesis/fd_genesi_tile.h"
 #include "../../../disco/topo/fd_cpu_topo.h"
 #include "../../../disco/topo/fd_topob.h"
@@ -359,11 +360,11 @@ test_efficient_layout( config_t const * config ) {
   fd_topo_configure_tile( votor, eff_config );
   FD_TEST( votor->votor.slot_max==min_unfinalized+FD_VOTOR_REWARD_SLOT_DELTA );
 
-  ulong pool_fp = fd_votor_pool_footprint( votor->votor.slot_max, 16UL );
+  ulong pool_fp = fd_votor_pool_footprint( votor->votor.slot_max, 16UL, VOTOR_SIG_PG_PER_SLOT*votor->votor.slot_max );
   FD_TEST( pool_fp );
   void * pool_mem = aligned_alloc( fd_votor_pool_align(), fd_ulong_align_up( pool_fp, fd_votor_pool_align() ) );
   FD_TEST( pool_mem );
-  fd_votor_pool_t * pool = fd_votor_pool_join( fd_votor_pool_new( pool_mem, votor->votor.slot_max, 16UL, 42UL, -1 ) );
+  fd_votor_pool_t * pool = fd_votor_pool_join( fd_votor_pool_new( pool_mem, votor->votor.slot_max, 16UL, VOTOR_SIG_PG_PER_SLOT*votor->votor.slot_max, 42UL, -1 ) );
   FD_TEST( pool );
 
   static fd_epoch_info_t epoch_info[1];
