@@ -558,10 +558,12 @@ static void
 store_open( test_store_t * s, ulong map_bytes, int instance ) {
   fd_cstr_printf_check( s->path, sizeof(s->path), NULL, "/tmp/fd_gui_hist_evict_test.%i.%i", (int)getpid(), instance );
 
-  s->gui = aligned_alloc( fd_gui_align(), fd_gui_footprint( 1UL, 1UL, 1UL ) );
+  s->gui = aligned_alloc( fd_gui_align(), fd_gui_footprint( 1UL, 1UL ) );
   FD_TEST( s->gui );
-  memset( s->gui, 0, fd_gui_footprint( 1UL, 1UL, 1UL ) );
+  memset( s->gui, 0, fd_gui_footprint( 1UL, 1UL ) );
   s->gui->slot_txn_scratch.max = 1UL;
+  static fd_gui_timeline_scratch_t timeline_scratch[ 1 ];
+  s->gui->timeline_scratch = timeline_scratch;
   static fd_gui_ag_slot_t ag_slot[ 1 ] = {{ .slot = ULONG_MAX, .bank_seq = ULONG_MAX }};
   s->gui->ag.slot     = ag_slot;
   s->gui->ag.slot_cnt = 1UL;
@@ -2039,7 +2041,7 @@ test_timeline_limits( fd_gui_t * gui ) {
   /* Epochs whose interval hull misses the window are not scanned, and
      the availability bounds come from the hull alone. */
   ulong rows = 0UL;
-  FD_TEST( !fd_gui_timeline_slots_collect( gui, 0L, 50L, gui->timeline_scratch.slots, 3UL, &rows ) && rows==3UL );
+  FD_TEST( !fd_gui_timeline_slots_collect( gui, 0L, 50L, gui->timeline_scratch->slots, 3UL, &rows ) && rows==3UL );
   /* Blocks whose hull misses the window are skipped whole: slot 200
      (block 3) is found alone, and the others still without it. */
   epoch->timeline_slot_start_ns[ 200 ] = 41L;
@@ -2049,15 +2051,15 @@ test_timeline_limits( fd_gui_t * gui ) {
   epoch->timeline_slot_max_end_ns      = 45L;
   epoch_reblk( epoch );
   FD_TEST( epoch->timeline_blk_min_start_ns[ 3 ]==41L );
-  FD_TEST( !fd_gui_timeline_slots_collect( gui, 40L, 50L, gui->timeline_scratch.slots, 3UL, &rows ) && rows==1UL &&
-           gui->timeline_scratch.slots[ 0 ].slot==200UL );
-  FD_TEST( !fd_gui_timeline_slots_collect( gui, 0L, 40L, gui->timeline_scratch.slots, 3UL, &rows ) && rows==3UL );
+  FD_TEST( !fd_gui_timeline_slots_collect( gui, 40L, 50L, gui->timeline_scratch->slots, 3UL, &rows ) && rows==1UL &&
+           gui->timeline_scratch->slots[ 0 ].slot==200UL );
+  FD_TEST( !fd_gui_timeline_slots_collect( gui, 0L, 40L, gui->timeline_scratch->slots, 3UL, &rows ) && rows==3UL );
   epoch->timeline_slot_state[ 200 ] = 0;
   epoch->timeline_slot_hi_idx       = 12UL;
   epoch->timeline_slot_max_end_ns   = 40L;
   epoch->timeline_slot_min_start_ns = 100L;
   epoch->timeline_slot_max_end_ns   = 200L;
-  FD_TEST( !fd_gui_timeline_slots_collect( gui, 0L, 50L, gui->timeline_scratch.slots, 3UL, &rows ) && !rows );
+  FD_TEST( !fd_gui_timeline_slots_collect( gui, 0L, 50L, gui->timeline_scratch->slots, 3UL, &rows ) && !rows );
   FD_TEST( !fd_gui_printf_timeline_query_slots( gui, 0L, 50L, 7UL ) );
   json = timeline_response( gui );
   FD_TEST( test_json_string_eq( timeline_value( json, "available_start_ns" ), "100" ) );

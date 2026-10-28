@@ -640,9 +640,11 @@ test_limit( fd_gui_t * gui ) {
 int
 main( int argc, char ** argv ) {
   fd_boot( &argc, &argv );
-  fd_gui_t * gui = aligned_alloc( fd_gui_align(), fd_gui_footprint( 1UL, 1UL, 1UL ) );
+  fd_gui_t * gui = aligned_alloc( fd_gui_align(), fd_gui_footprint( 1UL, 1UL ) );
   FD_TEST( gui );
-  memset( gui, 0, fd_gui_footprint( 1UL, 1UL, 1UL ) );
+  memset( gui, 0, fd_gui_footprint( 1UL, 1UL ) );
+  static fd_gui_timeline_scratch_t timeline_scratch[ 1 ];
+  gui->timeline_scratch = timeline_scratch;
   for( ulong i=0UL; i<FD_GUI_TXN_BATCH_TILE_MAX; i++ ) gui->tile_state.lthash_open[ i ].slot = ULONG_MAX;
   for( ulong l=0UL; l<2UL; l++ ) {
     for( ulong i=0UL; i<FD_GUI_TXN_BATCH_TILE_MAX; i++ ) gui->tile_state.txn_open[ l ][ i ].r.slot = ULONG_MAX;
