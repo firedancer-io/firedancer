@@ -92,7 +92,6 @@ static ulong          mock_sched_cancel_idx;
 static ulong          mock_sched_add_done_idx;
 static ulong          mock_sched_capacity;
 static int            mock_sched_lane_wait; /* fd_sched_fec_waits_for_lane's answer while the sched is mocked */
-static int            mock_sched_drained;
 static fd_sched_txn_info_t mock_sched_txn_info;
 static fd_txn_p_t     mock_sched_txn;
 static ulong          mock_sched_txn_idx;
@@ -119,7 +118,6 @@ int mock_sched_fec_ingest_fn( fd_sched_t * s, fd_sched_fec_t * f ) {
   return 1;
 }
 ulong mock_sched_can_ingest_fn  ( fd_sched_t * s FD_PARAM_UNUSED ) { return mock_sched_capacity; }
-int   mock_sched_is_drained_fn  ( fd_sched_t * s FD_PARAM_UNUSED ) { return mock_sched_drained; }
 int   mock_sched_owes_poll_fn   ( fd_sched_t * s FD_PARAM_UNUSED ) { return 0; }
 void  mock_sched_abandon_fn     ( fd_sched_t * s FD_PARAM_UNUSED, ulong i, int invalid FD_PARAM_UNUSED ) {
   mock_sched_abandon_cnt++;
@@ -181,7 +179,6 @@ mock_sched_get_txn_info_fn( fd_sched_t * s FD_PARAM_UNUSED,
 
 #define fd_sched_fec_ingest        mock_sched_fec_ingest_fn
 #define fd_sched_can_ingest_cnt    mock_sched_can_ingest_fn
-#define fd_sched_is_drained        mock_sched_is_drained_fn
 #define fd_sched_owes_poll         mock_sched_owes_poll_fn
 #define fd_sched_block_abandon     mock_sched_abandon_fn
 #define fd_sched_cancel            mock_sched_cancel_fn
@@ -593,7 +590,6 @@ setup_ctx( fd_replay_tile_t * ctx,
   mock_sched_root_notify_idx  = ULONG_MAX;
   mock_sched_capacity         = ULONG_MAX;
   mock_sched_lane_wait        = 0;
-  mock_sched_drained          = 1;
   mock_epoch_boundary_enabled = 0;
   mock_leader_for_slot_override = 0;
   mock_leader_schedule_loaded   = 0;
@@ -3146,7 +3142,7 @@ test_process_rotor_fec_skip_replayed( fd_wksp_t * wksp ) {
 }
 
 /* Exercises the drain_rotor_fecs gate in the REPAIR_SIG_FEC
-   handler: a bank eviction breaks the replayable FEC chain, so on the
+   handler: a missing parent breaks the replayable FEC chain, so on the
    first un-replayable FEC (parent absent from block_id_map ->
    PROCESS_FEC_DROP) replay enters drain, ignores subsequent FECs, and
    resumes on the first replayable one (PROCESS_FEC_OK). */
@@ -3182,14 +3178,14 @@ test_drain_rotor_fecs( fd_wksp_t * wksp ) {
   FD_TEST( ctx->drain_rotor_fecs==1 );              /* still draining */
   FD_TEST( test_stem_seqs[ out_idx ]==seq0+1UL );   /* no new publish */
 
-  /* Step 3: make a FEC replayable.  Insert the (non-prunable) root ele
+  /* Step 3: make a FEC replayable.  Insert the root ele
      into block_id_map keyed by {parent_slot, parent_bid}; a FEC 0
      whose parent is that entry returns PROCESS_FEC_OK, so the drain gate
      clears the flag before process_rotor_fec runs.  (process_rotor_fec
      itself may then drop for lack of a store FEC -- the exit is the
      flag clear, which happens first.) */
   fd_bank_t * root_bank = fd_banks_root( ctx->banks );
-  root_bank->state = FD_BANK_STATE_FROZEN;          /* valid, non-prunable parent */
+  root_bank->state = FD_BANK_STATE_FROZEN;
   fd_block_id_ele_t * root_ele = &ctx->block_id_arr[ root_bank->idx ];
   root_ele->block_info = fd_block_id( 3UL, parent_bid.uc );
   FD_TEST( fd_block_id_map_ele_insert( ctx->block_id_map, root_ele, ctx->block_id_arr ) );
@@ -3206,8 +3202,8 @@ test_drain_rotor_fecs( fd_wksp_t * wksp ) {
 /* Complements test_drain_rotor_fecs by exercising the SKIP and WAIT
    gate results while already draining (neither must exit drain nor
    crash), the OK exit + process, and re-entry into drain after a clean
-   exit (a second eviction must publish a fresh MISSING_FEC).  Together
-   with test_drain_rotor_fecs this pins down the full drain gate:
+   exit (another missing parent must publish a fresh MISSING_FEC).
+   Together with test_drain_rotor_fecs this pins down the full drain gate:
 
      enter (DROP, notify once) -> ignore (SKIP/DROP, consumed, no
        re-notify) -> retry (WAIT, frag kept, no re-notify) -> exit (OK,
@@ -3216,10 +3212,9 @@ test_drain_rotor_fecs( fd_wksp_t * wksp ) {
    Liveness note: while draining, SKIP and DROP return 0 (frag consumed,
    no re-notify) but WAIT keeps its keep-and-retry contract.  Recovery
    therefore hinges on the re-delivered path eventually presenting a FEC
-   whose parent is live, i.e. PROCESS_FEC_OK.  Rotor guarantees this by
-   re-delivering from the rotor root down; the root bank is the
-   (non-evictable) published root, so its direct child's FEC 0 is always
-   OK -- which is what the OK step below demonstrates. */
+   whose parent is live, i.e. PROCESS_FEC_OK.  Repair guarantees this by
+   redelivering from its root down.  Its direct child can be
+   replayed as soon as a bank is available. */
 static void
 test_drain_rotor_fecs_skip_wait_reentry( fd_wksp_t * wksp ) {
   static fd_replay_tile_t ctx[ 1 ];
@@ -3231,17 +3226,14 @@ test_drain_rotor_fecs_skip_wait_reentry( fd_wksp_t * wksp ) {
   fd_bank_t * root_bank = fd_banks_root( ctx->banks );
   FD_TEST( root_bank );
 
-  /* Synthetic parent for the SKIP step: an ele keyed by {slot 5, 0}
-     (unverified/turbine style) with latest_fec_idx 0, so a mid-slot FEC
-     for slot 5 at fec_set_idx 64 has a present-but-mismatched parent ->
-     PROCESS_FEC_SKIP.  It lives at a block_id_arr slot no bank occupies;
-     SKIP returns before any bank is touched, so a synthetic ele is safe. */
-  ulong skip_idx = 12UL;
-  FD_TEST( root_bank->idx!=skip_idx );
+  /* A live parent with a non-contiguous latest_fec_idx makes the
+     mid-slot FEC in step 2 a SKIP rather than a missing-parent DROP. */
+  fd_bank_t * tip = fd_banks_new_bank( ctx->banks, root_bank->idx, 0L, 0 );
+  FD_TEST( tip );
   fd_hash_t zero = {0};
-  fd_block_id_ele_t * skip_ele = &ctx->block_id_arr[ skip_idx ];
+  fd_block_id_ele_t * skip_ele = &ctx->block_id_arr[ tip->idx ];
   skip_ele->slot           = 5UL;
-  skip_ele->bank_seq       = 0UL;
+  skip_ele->bank_seq       = tip->bank_seq;
   skip_ele->latest_fec_idx = 0U;
   skip_ele->block_info     = fd_block_id( 5UL, zero.uc );
   FD_TEST( fd_block_id_map_ele_insert( ctx->block_id_map, skip_ele, ctx->block_id_arr ) );
@@ -3266,29 +3258,31 @@ test_drain_rotor_fecs_skip_wait_reentry( fd_wksp_t * wksp ) {
   FD_TEST( deliver_rotor_fec( ctx, 5UL, 64U, 4UL, &parent_bid, &mr2, 0, 0 )==0 );
   FD_TEST( ctx->drain_rotor_fecs==1 );              /* still draining */
   FD_TEST( test_stem_seqs[ out_idx ]==seq0+1UL );   /* no re-notify */
+  FD_TEST( ctx->metrics.parent_unavailable==1UL );   /* SKIP, not another DROP */
 
-  /* Step 3: a WAIT while draining (parent bank present but PRUNABLE)
-     must NOT exit drain and must NOT crash.  Unlike SKIP/DROP it is
-     not swallowed. */
+  /* Step 3: with a known parent but a full pool, keep the FEC for retry
+     without abandoning a live bank or requesting redelivery again. */
   fd_block_id_ele_t * root_ele = &ctx->block_id_arr[ root_bank->idx ];
   root_ele->block_info = fd_block_id( 0UL, parent_bid.uc );
   FD_TEST( fd_block_id_map_ele_insert( ctx->block_id_map, root_ele, ctx->block_id_arr ) );
-  root_bank->state = FD_BANK_STATE_PRUNABLE;
+  while( fd_banks_can_start_bank( ctx->banks ) ) {
+    tip = fd_banks_new_bank( ctx->banks, tip->idx, 0L, 0 );
+    FD_TEST( tip );
+  }
   fd_hash_t mr3 = { .ul = { 203 } };
   FD_TEST( deliver_rotor_fec( ctx, 8UL, 0U, 0UL, &parent_bid, &mr3, 0, 0 )==1 ); /* kept for retry */
   FD_TEST( ctx->drain_rotor_fecs==1 );              /* still draining */
   FD_TEST( test_stem_seqs[ out_idx ]==seq0+1UL );   /* no re-notify */
-  root_bank->state = FD_BANK_STATE_FROZEN;          /* parent now replayable */
+  FD_TEST( !mock_sched_abandon_cnt && tip->state==FD_BANK_STATE_INIT );
 
-  /* Step 4: the first OK clears drain and process_rotor_fec runs.  Exit
-     itself must NOT re-notify. */
-  mock_sched_capacity = ULONG_MAX;
-  fd_hash_t mr4 = { .ul = { 204 } };
-  deliver_rotor_fec( ctx, 7UL, 0U, 0UL, &parent_bid, &mr4, 0, 0 );
+  /* Step 4: after a dead leaf is pruned, retry the same FEC. */
+  fd_banks_mark_bank_dead( ctx->banks, tip->idx, NULL, NULL );
+  FD_TEST( fd_banks_prune_one_bank( ctx->banks, NULL ) );
+  FD_TEST( deliver_rotor_fec( ctx, 8UL, 0U, 0UL, &parent_bid, &mr3, 0, 0 )==0 );
   FD_TEST( ctx->drain_rotor_fecs==0 );              /* exited drain */
   FD_TEST( test_stem_seqs[ out_idx ]==seq0+1UL );   /* exit does not notify */
 
-  /* Step 5: a second eviction (fresh DROP after a clean exit) must
+  /* Step 5: another missing parent (fresh DROP after a clean exit) must
      re-enter drain and publish a fresh MISSING_FEC. */
   fd_hash_t parent_bid2 = { .ul = { 0xF00DUL } };
   fd_hash_t mr5         = { .ul = { 205 } };
@@ -3596,7 +3590,7 @@ test_rotor_fec_merged_copies( fd_wksp_t * wksp ) {
    verification.  mark_bank_dead publishes SLOT_DEAD; the dead bank is
    then eagerly pruned (fd_banks_prune_one_bank drains the dead deque),
    after which its idx reads as no bank at all.  A child FEC 0 chained
-   off it therefore DROPs ("parent bank evicted"): frag consumed, drain
+   off it therefore DROPs: frag consumed, drain
    entered, exactly one MISSING_FEC.  Further FECs of the dead block or
    its descendants are consumed silently while draining.  Finally the
    CURRENT behavior: rotor's redelivery brings the dead block's FEC 0
@@ -3684,7 +3678,7 @@ test_dead_block_children_drop( fd_wksp_t * wksp ) {
 }
 
 /* A stale {slot, id} map entry (left behind when the block's bank was
-   evicted or pruned) must not shadow the {slot, 0} key of a rebuild in
+   pruned) must not shadow the {slot, 0} key of a rebuild in
    flight: a second redelivered FEC 0 has to SKIP against the live
    zero-key element instead of allocating a duplicate bank and stealing
    the mapping.  The stale entry only survives if the rebuild lands on a
@@ -4291,7 +4285,6 @@ test_ag_leader_fec_not_gated( fd_wksp_t * wksp ) {
     FD_TEST( tip );
   }
   mock_sched_capacity  = 0UL;
-  mock_sched_drained   = 0;
   mock_sched_lane_wait = 1; /* and every lane is taken */
 
   /* Another block's FEC 0 waits, blocked on sched capacity. */
@@ -4319,7 +4312,6 @@ test_ag_leader_fec_not_gated( fd_wksp_t * wksp ) {
   FD_TEST( !ctx->drain_rotor_fecs && test_stem_seqs[ ctx->replay_out->idx ]==seq0 );
 
   mock_sched_capacity  = ULONG_MAX;
-  mock_sched_drained   = 1;
   mock_sched_lane_wait = 0;
   FD_LOG_NOTICE(( "pass: test_ag_leader_fec_not_gated" ));
 }

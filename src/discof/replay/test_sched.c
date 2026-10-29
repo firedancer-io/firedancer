@@ -954,7 +954,7 @@ drive_ticks_until_start( fd_sched_t * sched,
    invalid stays un-discarded, so the flag never masks a verdict. */
 static void
 run_abandon_flavor_case( void ) {
-  /* Discarded lineage: eviction, then two generations arriving under
+  /* Discarded lineage: skip timeout, then two generations arriving under
      it.  Both must come back DEAD_ANCESTOR and discarded. */
   {
     fd_sched_t * sched = new_sched( 8UL );

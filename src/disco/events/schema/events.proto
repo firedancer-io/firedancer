@@ -11082,7 +11082,7 @@ message MetricsReplay {
   uint64 chain_txn_height = 95;
   // Replay loop iterations that processed no FEC set, by reason
   MetricsReplayFecPollSkipped fec_poll_skipped = 96;
-  // FEC sets dropped because replay could not resolve the block's parent (Alpenglow), which was dropped on a dead lineage, evicted with its tracking slot reused, or rooted past
+  // FEC sets dropped because replay could not resolve the block's parent (Alpenglow), which was dropped on a dead lineage, discarded after a skip timeout, pruned with its fork, or rooted past
   uint64 fec_parent_missing_dropped = 97;
   // Times the storage root could not advance to the consensus root yet
   uint64 root_advance_deferred = 98;
