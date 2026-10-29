@@ -52,14 +52,26 @@ typedef struct {
 
 #define FD_VERIFY_OUT_MAX (8UL)
 
+/* fd_verify_dedup_route_ends is fd_verify_dedup_route from the 8
+   payload bytes at offset 1 (head) and the last 8 (tail). */
+
+static inline ulong
+fd_verify_dedup_route_ends( ulong head,
+                            ulong tail,
+                            ulong seed,
+                            ulong dedup_cnt ) {
+  if( FD_UNLIKELY( dedup_cnt<=1UL ) ) return 0UL;
+  ulong key = fd_ulong_hash( head ^ seed ) ^ tail;
+  return fd_ulong_hash( key ) % dedup_cnt;
+}
+
 static inline ulong
 fd_verify_dedup_route( uchar const * payload,
                        ulong         payload_sz,
                        ulong         seed,
                        ulong         dedup_cnt ) {
   if( FD_UNLIKELY( dedup_cnt<=1UL || payload_sz<17UL ) ) return 0UL;
-  ulong key = fd_ulong_hash( fd_ulong_load_8( payload+1UL ) ^ seed ) ^ fd_ulong_load_8( payload+payload_sz-8UL );
-  return fd_ulong_hash( key ) % dedup_cnt;
+  return fd_verify_dedup_route_ends( fd_ulong_load_8( payload+1UL ), fd_ulong_load_8( payload+payload_sz-8UL ), seed, dedup_cnt );
 }
 
 typedef struct {
