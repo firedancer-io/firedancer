@@ -16,6 +16,7 @@
 #include "../../disco/pack/fd_microblock.h"
 #include "../../ballet/shred/fd_shred.h"
 #include "../../ballet/txn/fd_txn.h"
+#include "../../choreo/votor/fd_votor_base.h"
 #include "../../discof/restore/utils/fd_ssarchive.h"
 #include "../../flamenco/accdb/fd_accdb_shmem.h"
 
@@ -681,6 +682,15 @@ fd_config_validate( fd_config_t const * config ) {
   CFG_HAS_NON_ZERO( tiles.pack.max_pending_transactions );
 
   CFG_HAS_NON_ZERO( tiles.shred.max_pending_shred_sets );
+
+  CFG_HAS_POW2( tiles.repair.slot_max );
+  if( FD_UNLIKELY( config->tiles.repair.slot_max<32UL ) ) {
+    FD_LOG_ERR(( "`tiles.repair.slot_max` must be at least 32" ));
+  }
+
+  if( FD_UNLIKELY( config->firedancer.consensus.max_unfinalized_slots<FD_VOTOR_SLOTS_PER_WINDOW+FD_VOTOR_REWARD_SLOT_DELTA ) ) {
+    FD_LOG_ERR(( "`consensus.max_unfinalized_slots` must be at least %lu", FD_VOTOR_SLOTS_PER_WINDOW+FD_VOTOR_REWARD_SLOT_DELTA ));
+  }
 
   if( FD_UNLIKELY( config->tiles.bundle.keepalive_interval_millis <    3000 ||
                    config->tiles.bundle.keepalive_interval_millis > 3600000 ) ) {
