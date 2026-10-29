@@ -254,10 +254,6 @@ test_timestamps( fd_gui_t * gui ) {
     .tick_check_start=LONG_MAX, .tick_exec_start=LONG_MAX, .tick_commit_start=LONG_MAX, .tick_commit_end=tick,
     .txn_err=-9
   };
-  /* Minimal parsed legacy transaction: one signature, one account. */
-  executed.txn->payload[0] = 1U; executed.txn->payload[65] = 1U; executed.txn->payload[68] = 1U;
-  executed.txn->payload_sz = 134U;
-  FD_TEST( fd_txn_parse( executed.txn->payload, executed.txn->payload_sz, TXN( executed.txn ), NULL ) );
   fd_gui_handle_replay_txn( gui, &executed, now );
   executed.tick_commit_end = LONG_MAX;
   fd_gui_handle_replay_txn( gui, &executed, now );
@@ -268,7 +264,11 @@ test_timestamps( fd_gui_t * gui ) {
   FD_TEST( number( element( field( value, "txn_error_code" ), 0UL ) )==9UL );
 
   /* Leader rows come from execle, use pack indices and have no sigverify. */
-  fd_txn_p_t txn = *executed.txn;
+  /* Minimal parsed legacy transaction: one signature, one account. */
+  fd_txn_p_t txn = {0};
+  txn.payload[0] = 1U; txn.payload[65] = 1U; txn.payload[68] = 1U;
+  txn.payload_sz = 134U;
+  FD_TEST( fd_txn_parse( txn.payload, txn.payload_sz, TXN( &txn ), NULL ) );
   txn.flags = FD_TXN_P_FLAGS_EXECUTE_SUCCESS | (200U<<24);
   fd_txn_ns_dt_t dt = { .load_start=10.4f, .check_start=20.6f, .exec_start=30.4f, .commit_start=60.6f, .commit_end=100.4f };
   long const leader_now = 30000000000L;
