@@ -601,7 +601,7 @@ fd_topo_initialize( config_t * config ) {
   if( FD_LIKELY( config->tiles.gui.enabled ) ) {
                        fd_topob_link( topo, "gossip_ciseen", "gossip_ciseen", 65536UL*2UL,                              sizeof(fd_gossip_update_message_t), 1UL );
   }
-  /**/                 fd_topob_link( topo, "gossip_misc",   "gossip_misc",   65536UL*2UL,                              sizeof(fd_gossip_update_message_t), 1UL );
+  /**/                 fd_topob_link( topo, "gossip_misc",   "gossip_misc",   65536UL*2UL,                              0UL,                                1UL ); /* WFS_DONE only, no duplicate-shred reader */
 
   if( FD_UNLIKELY( quic_tile_cnt && verify_tile_cnt+1UL>FD_TOPO_MAX_TILE_OUT_LINKS ) )
     FD_LOG_ERR(( "[layout.verify_tile_count] is %lu but a QUIC tile can publish to at most %lu verify tiles", verify_tile_cnt, FD_TOPO_MAX_TILE_OUT_LINKS-1UL ));
