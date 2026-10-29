@@ -56,6 +56,7 @@ fd_config_extract_podf( uchar *        pod,
 
   CFG_POP      ( ulong,  consensus.wait_for_supermajority_at_slot            );
   CFG_POP      ( cstr,   consensus.wait_for_supermajority_with_bank_hash     );
+  CFG_POP      ( ulong,  consensus.max_unfinalized_slots                     );
 
   CFG_POP      ( uint,   snapshots.sources.max_local_full_effective_age      );
   CFG_POP      ( uint,   snapshots.sources.max_local_incremental_age         );
@@ -242,6 +243,7 @@ fd_config_extract_pod( uchar *       pod,
   CFG_POP      ( bool,   tiles.rpc.delay_startup                          );
 
   CFG_POP      ( ushort, tiles.repair.repair_client_listen_port           );
+  CFG_POP      ( ulong,  tiles.repair.slot_max                            );
 
   CFG_POP      ( bool,   tiles.rserve.enabled                             );
   CFG_POP      ( ushort, tiles.rserve.repair_serve_listen_port            );
