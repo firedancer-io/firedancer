@@ -604,12 +604,12 @@ fd_topo_initialize( config_t * config ) {
      10x), and the MTU is 25 KiB so depth is the dominant cost.
      Consumer is unreliable: overrun drops, gossip retransmits. */
   FOR(gossvf_tile_cnt) fd_topob_link( topo, "gossvf_gossip", "gossvf_gossip", 2048UL,                                   FD_GOSSIP_GOSSVF_MTU,          1UL );
-  /**/                 fd_topob_link( topo, "gossip_gossvf", "gossip_gossvf", 65536UL*2UL,                              sizeof(fd_gossip_ping_update_t), 1UL ); /* min pow2 >= gossip's STEM_BURST */
-  /**/                 fd_topob_link( topo, "gossip_ciaddr", "gossip_ciaddr", 65536UL*2UL,                              sizeof(fd_gossip_update_message_t), 1UL ); /* min pow2 >= gossip's STEM_BURST */
+  /**/                 fd_topob_link( topo, "gossip_gossvf", "gossip_gossvf", 2048UL,                                   sizeof(fd_gossip_ping_update_t), 1UL ); /* min pow2 >= gossip's STEM_BURST */
+  /**/                 fd_topob_link( topo, "gossip_ciaddr", "gossip_ciaddr", 16384UL,                                  sizeof(fd_gossip_update_message_t), 1UL ); /* ~2 s of mainnet CI updates, >= gossip's STEM_BURST */
   if( FD_LIKELY( config->tiles.gui.enabled ) ) {
-                       fd_topob_link( topo, "gossip_ciseen", "gossip_ciseen", 65536UL*2UL,                              FD_GOSSIP_UPDATE_SZ_CONTACT_INFO, 1UL ); /* CONTACT_INFO and CONTACT_INFO_REMOVE only */
+                       fd_topob_link( topo, "gossip_ciseen", "gossip_ciseen", 16384UL,                                  FD_GOSSIP_UPDATE_SZ_CONTACT_INFO, 1UL ); /* CONTACT_INFO and CONTACT_INFO_REMOVE only */
   }
-  /**/                 fd_topob_link( topo, "gossip_misc",   "gossip_misc",   65536UL*2UL,                              0UL,                                1UL ); /* WFS_DONE only, no duplicate-shred reader */
+  /**/                 fd_topob_link( topo, "gossip_misc",   "gossip_misc",   2048UL,                                   0UL,                                1UL ); /* WFS_DONE only, no duplicate-shred reader */
 
   if( FD_UNLIKELY( quic_tile_cnt && verify_tile_cnt+1UL>FD_TOPO_MAX_TILE_OUT_LINKS ) )
     FD_LOG_ERR(( "[layout.verify_tile_count] is %lu but a QUIC tile can publish to at most %lu verify tiles", verify_tile_cnt, FD_TOPO_MAX_TILE_OUT_LINKS-1UL ));
