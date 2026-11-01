@@ -888,7 +888,7 @@ struct fd_accdb_shmem_private {
   ulong idx_bloom_off;
   ulong idx_bloom_words;    /* per fork                            */
   ulong spill_fork;         /* USHORT_MAX = none in progress       */
-  uint  spill_chunk;        /* chunk holding the next version to persist */
+  uint  spill_chunk;        /* chunk holding the next version to persist (index mode: the version) */
   uint  spill_slot;         /* its index in fd_accdb_chunk_accs    */
   ulong ovl_fork_cnt __attribute__((aligned(64)));
   ulong ovl_epoch;
