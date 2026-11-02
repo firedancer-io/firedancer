@@ -18,20 +18,43 @@ typedef fd_rwlock_t fd_spinlock_t;
 #define fd_spinlock_acquire fd_rwlock_write
 #define fd_spinlock_release fd_rwlock_unwrite
 
-struct fd_accdb_txn {
-  union {
-    struct { uint next; } pool;
-    struct { uint next; } fork;
-  };
+/* fd_accdb_chunk_t holds up to FD_ACCDB_CHUNK_ACC_MAX acc pool indices
+   of a fork's list (the versions it wrote).  A list is a chain of
+   chunks, newest first, linked through next and terminated by UINT_MAX.
+   Entries fill acc_idx from the back, so a list is newest first within
+   each chunk too. */
 
-  uint acc_pool_idx;
+#define FD_ACCDB_CHUNK_ACC_MAX (62UL)
+
+struct __attribute__((aligned(64))) fd_accdb_chunk {
+  uint next;
+
+  /* Number of acc_idx slots claimed.  Writers claim slots with an
+     atomic increment, so cnt can exceed FD_ACCDB_CHUNK_ACC_MAX once the
+     chunk is full. */
+  uint cnt;
+
+  uint acc_idx[ FD_ACCDB_CHUNK_ACC_MAX ];
 };
 
-typedef struct fd_accdb_txn fd_accdb_txn_t;
+typedef struct fd_accdb_chunk fd_accdb_chunk_t;
 
-#define POOL_NAME       txn_pool
-#define POOL_ELE_T      fd_accdb_txn_t
-#define POOL_NEXT       pool.next
+FD_STATIC_ASSERT( sizeof(fd_accdb_chunk_t)==256UL, layout );
+
+/* fd_accdb_chunk_accs returns the entries of chunk, newest first, and
+   stores their count in *cnt. */
+
+static inline uint const *
+fd_accdb_chunk_accs( fd_accdb_chunk_t const * chunk,
+                     ulong *                  cnt ) {
+  ulong n = fd_ulong_min( chunk->cnt, FD_ACCDB_CHUNK_ACC_MAX );
+  *cnt = n;
+  return chunk->acc_idx + FD_ACCDB_CHUNK_ACC_MAX - n;
+}
+
+#define POOL_NAME       chunk_pool
+#define POOL_ELE_T      fd_accdb_chunk_t
+#define POOL_NEXT       next
 #define POOL_IDX_T      uint
 #define POOL_IDX_WIDTH  32
 #define POOL_IMPL_STYLE 0
@@ -84,7 +107,7 @@ struct fd_accdb_fork_shmem {
     ulong next;
   } pool;
 
-  uint txn_head;
+  uint chunk_head;
 };
 
 typedef struct fd_accdb_fork_shmem fd_accdb_fork_shmem_t;
@@ -615,7 +638,7 @@ struct fd_accdb_shmem_private {
   ulong chain_cnt;
   ulong max_live_slots;
   ulong max_accounts;
-  ulong max_account_writes_per_slot;
+  ulong chunk_max;
 
   /* Hard upper bound on concurrent joiners, set at construction.
      Used to determine whether cache_class_used tracking can be
@@ -694,7 +717,7 @@ struct fd_accdb_shmem_private {
      set while T2 holds a batch of retired accounts / fork slots it
      will release to the pools once concurrent readers drain.  When
      done matches req and retiring is clear, T2 does not touch the
-     fork, acc or txn pools until the next request. */
+     fork, acc or chunk pools until the next request. */
 
   fd_accdb_req_t  req  __attribute__((aligned(64)));
   fd_accdb_done_t done __attribute__((aligned(64)));
@@ -719,9 +742,9 @@ struct fd_accdb_shmem_private {
   fd_accdb_fork_id_t deferred_fork_head;
   fd_accdb_fork_id_t deferred_fork_tail;
 
-  acc_pool_shmem_t  acc_pool [1];
-  fork_pool_shmem_t fork_pool[1];
-  txn_pool_shmem_t  txn_pool [1];
+  acc_pool_shmem_t   acc_pool  [1];
+  fork_pool_shmem_t  fork_pool [1];
+  chunk_pool_shmem_t chunk_pool[1];
 
   /* Track accounts modified since full snapshot.
 
