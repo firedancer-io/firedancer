@@ -10,72 +10,157 @@
    that decode to valid, not small order points enter and one-time keys do not evict useful entries.
    Each evaluated group equation earns a credit and a table build costs BUILD_COST credits, bounding
    the build overhead when every key is new; up to CREDIT_MAX credits bank for a burst. */
+#include "../../../util/racesan/fd_racesan_target.h"
+
 #define FD_ED25519_CRC_CACHE_WAY_CNT      (4UL)
 #define FD_ED25519_CRC_CACHE_FILTER_RATIO (4UL)
 #define FD_ED25519_CRC_CACHE_BUILD_COST   (8UL)
 #define FD_ED25519_CRC_CACHE_CREDIT_MAX   (64UL*FD_ED25519_CRC_CACHE_BUILD_COST)
-struct __attribute__((aligned(128))) fd_ed25519_cache_set { uchar key[ FD_ED25519_CRC_CACHE_WAY_CNT ][ 32 ]; ulong use[ FD_ED25519_CRC_CACHE_WAY_CNT ]; };
+#define FD_ED25519_CRC_CACHE_SHMEM_MAGIC  (FD_ED25519_CRC_CACHE_MAGIC^0x5e01UL)
+
+/* The keys and tables (the shmem) can be shared by several threads, each with its own user part
+   (admission filter, credits, counters). A set holds the keys of its ways; use[w] is the coarse time
+   of the last use of way w (0: invalid); seq is odd while an insert into the set is in progress.
+   Readers validate a hit against seq after the key compare and after the multiplication (a
+   conflict redoes the verify uncached), an insert is a compare-and-swap on seq skipped when it
+   fails: nothing waits and every result is exact. */
+struct __attribute__((aligned(128))) fd_ed25519_cache_set { uchar key[ FD_ED25519_CRC_CACHE_WAY_CNT ][ 32 ]; ulong use[ FD_ED25519_CRC_CACHE_WAY_CNT ]; ulong seq; };
 typedef struct fd_ed25519_cache_set fd_ed25519_cache_set_t;
+
+/* the shared part: followed by set_cnt sets and their tables */
+struct __attribute__((aligned(FD_ED25519_CACHE_ALIGN))) fd_ed25519_cache_shmem {
+  ulong magic;
+  ulong set_cnt;    /* power of 2 */
+  ulong seed;
+};
+typedef struct fd_ed25519_cache_shmem fd_ed25519_cache_shmem_t;
+
+/* the user part: followed by the admission filter */
 struct __attribute__((aligned(FD_ED25519_CACHE_ALIGN))) fd_ed25519_cache {
   ulong magic;
   ulong set_cnt;    /* power of 2 */
   ulong filter_cnt; /* power of 2 */
   ulong seed;
-  ulong tick;       /* incremented on every lookup and insert */
   ulong credit;     /* table builds are paid for with credits */
   ulong hit_cnt;
   ulong miss_cnt;
   ulong insert_cnt;
+  ulong conflict_cnt;
   fd_ed25519_cache_set_t * set;    /* set_cnt sets */
   ulong *                  filter; /* hashes of recent successful misses */
   fd_ed25519_crc_tbl_t *    tbl;    /* FD_ED25519_CRC_TBL_CNT entries per way */
 };
 
+/* LRU time is tickcount>>LRU_SHIFT, so a hot way's use is rewritten at most once per 2^LRU_SHIFT
+   ticks */
+#define FD_ED25519_CRC_CACHE_LRU_SHIFT (16)
+static inline ulong fd_ed25519_crc_cache_now( void ) { return ((ulong)fd_tickcount()>>FD_ED25519_CRC_CACHE_LRU_SHIFT)+1UL; }
+
+FD_FN_CONST static inline int
+fd_ed25519_crc_cache_ent_cnt_valid( ulong ent_cnt ) {
+  return ent_cnt>=FD_ED25519_CRC_CACHE_WAY_CNT && ent_cnt<=(1UL<<20) && fd_ulong_is_pow2( ent_cnt );
+}
+
 /* fd_ed25519_cache_{align,footprint} give the alignment and footprint of a memory region for a
-   cache of ent_cnt entries; ent_cnt is a power of 2 in [4, 2^20] (footprint returns 0 otherwise). */
+   cache of ent_cnt entries; ent_cnt is a power of 2 in [4, 2^20] (footprint returns 0 otherwise).
+   fd_ed25519_cache_{shmem,user}_footprint split footprint into the shared keys and tables and the
+   per user part. */
 FD_FN_CONST ulong
 fd_ed25519_cache_align( void ) {
   return FD_ED25519_CACHE_ALIGN;
 }
 
 FD_FN_CONST ulong
-fd_ed25519_cache_footprint( ulong ent_cnt ) {
-  if( FD_UNLIKELY( ent_cnt<FD_ED25519_CRC_CACHE_WAY_CNT || ent_cnt>(1UL<<20) || !fd_ulong_is_pow2( ent_cnt ) ) ) return 0UL;
-  ulong set_cnt = ent_cnt/FD_ED25519_CRC_CACHE_WAY_CNT;
+fd_ed25519_cache_shmem_footprint( ulong ent_cnt ) {
+  if( FD_UNLIKELY( !fd_ed25519_crc_cache_ent_cnt_valid( ent_cnt ) ) ) return 0UL;
   ulong l = FD_LAYOUT_INIT;
-  l = FD_LAYOUT_APPEND( l, alignof(fd_ed25519_cache_t),     sizeof(fd_ed25519_cache_t)                   );
-  l = FD_LAYOUT_APPEND( l, alignof(fd_ed25519_cache_set_t), set_cnt*sizeof(fd_ed25519_cache_set_t)       );
-  l = FD_LAYOUT_APPEND( l, alignof(ulong),                  FD_ED25519_CRC_CACHE_FILTER_RATIO*ent_cnt*sizeof(ulong) );
-  l = FD_LAYOUT_APPEND( l, alignof(fd_ed25519_crc_tbl_t), ent_cnt*FD_ED25519_CRC_TBL_CNT*sizeof(fd_ed25519_crc_tbl_t) );
+  l = FD_LAYOUT_APPEND( l, alignof(fd_ed25519_cache_shmem_t), sizeof(fd_ed25519_cache_shmem_t)                               );
+  l = FD_LAYOUT_APPEND( l, alignof(fd_ed25519_cache_set_t),   (ent_cnt/FD_ED25519_CRC_CACHE_WAY_CNT)*sizeof(fd_ed25519_cache_set_t) );
+  l = FD_LAYOUT_APPEND( l, alignof(fd_ed25519_crc_tbl_t),     ent_cnt*FD_ED25519_CRC_TBL_CNT*sizeof(fd_ed25519_crc_tbl_t)     );
   return FD_LAYOUT_FINI( l, FD_ED25519_CACHE_ALIGN );
 }
 
-/* fd_ed25519_cache_new formats mem (FD_ED25519_CACHE_ALIGN aligned, fd_ed25519_cache_footprint(
-   ent_cnt ) bytes; seed randomizes the placement of keys) as an empty cache and returns mem, or
-   NULL on a bad argument (logs a warning); join/leave/delete follow firedancer's object
+FD_FN_CONST ulong
+fd_ed25519_cache_user_footprint( ulong ent_cnt ) {
+  if( FD_UNLIKELY( !fd_ed25519_crc_cache_ent_cnt_valid( ent_cnt ) ) ) return 0UL;
+  ulong l = FD_LAYOUT_INIT;
+  l = FD_LAYOUT_APPEND( l, alignof(fd_ed25519_cache_t), sizeof(fd_ed25519_cache_t)                                   );
+  l = FD_LAYOUT_APPEND( l, alignof(ulong),              FD_ED25519_CRC_CACHE_FILTER_RATIO*ent_cnt*sizeof(ulong) );
+  return FD_LAYOUT_FINI( l, FD_ED25519_CACHE_ALIGN );
+}
+
+FD_FN_CONST ulong
+fd_ed25519_cache_footprint( ulong ent_cnt ) {
+  if( FD_UNLIKELY( !fd_ed25519_crc_cache_ent_cnt_valid( ent_cnt ) ) ) return 0UL;
+  return fd_ed25519_cache_user_footprint( ent_cnt ) + fd_ed25519_cache_shmem_footprint( ent_cnt );
+}
+
+/* fd_ed25519_cache_shmem_new formats shmem as the shared keys and tables of ent_cnt entries (seed
+   randomizes the placement of keys); fd_ed25519_cache_user_new formats mem as a user part of the
+   formatted shmem (ent_cnt sizes its admission filter), joinable with fd_ed25519_cache_join.
+   fd_ed25519_cache_new formats mem (FD_ED25519_CACHE_ALIGN aligned, fd_ed25519_cache_footprint(
+   ent_cnt ) bytes) as a private cache: a user part followed by its shmem. Each returns its region,
+   or NULL on a bad argument (logs a warning); join/leave/delete follow firedancer's object
    conventions (join and delete return NULL, logging, on a NULL or unformatted shcache). */
+void *
+fd_ed25519_cache_shmem_new( void * shmem,
+                            ulong ent_cnt,
+                            ulong seed ) {
+  if( FD_UNLIKELY( !shmem ) ) { FD_LOG_WARNING(( "NULL shmem" )); return NULL; }
+  if( FD_UNLIKELY( !fd_ulong_is_aligned( (ulong)shmem, FD_ED25519_CACHE_ALIGN ) ) ) { FD_LOG_WARNING(( "misaligned shmem" )); return NULL; }
+  if( FD_UNLIKELY( !fd_ed25519_crc_cache_ent_cnt_valid( ent_cnt ) ) ) { FD_LOG_WARNING(( "bad ent_cnt" )); return NULL; }
+  ulong set_cnt = ent_cnt/FD_ED25519_CRC_CACHE_WAY_CNT;
+  FD_SCRATCH_ALLOC_INIT( l, shmem );
+  fd_ed25519_cache_shmem_t * sh  = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_ed25519_cache_shmem_t), sizeof(fd_ed25519_cache_shmem_t)       );
+  void *                     set = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_ed25519_cache_set_t),   set_cnt*sizeof(fd_ed25519_cache_set_t) );
+  FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_ed25519_crc_tbl_t), ent_cnt*FD_ED25519_CRC_TBL_CNT*sizeof(fd_ed25519_crc_tbl_t) );
+  FD_SCRATCH_ALLOC_FINI( l, FD_ED25519_CACHE_ALIGN );
+  memset( set, 0, set_cnt*sizeof(fd_ed25519_cache_set_t) );
+  sh->set_cnt = set_cnt; sh->seed = seed;
+  FD_COMPILER_MFENCE();
+  sh->magic = FD_ED25519_CRC_CACHE_SHMEM_MAGIC;
+  FD_COMPILER_MFENCE();
+  return shmem;
+}
+
+void *
+fd_ed25519_cache_user_new( void * mem,
+                           ulong ent_cnt,
+                           void * shmem ) {
+  if( FD_UNLIKELY( !mem ) ) { FD_LOG_WARNING(( "NULL mem" )); return NULL; }
+  if( FD_UNLIKELY( !fd_ulong_is_aligned( (ulong)mem, FD_ED25519_CACHE_ALIGN ) ) ) { FD_LOG_WARNING(( "misaligned mem" )); return NULL; }
+  if( FD_UNLIKELY( !fd_ed25519_crc_cache_ent_cnt_valid( ent_cnt ) ) ) { FD_LOG_WARNING(( "bad ent_cnt" )); return NULL; }
+  fd_ed25519_cache_shmem_t * sh = (fd_ed25519_cache_shmem_t *)shmem;
+  if( FD_UNLIKELY( !sh || sh->magic!=FD_ED25519_CRC_CACHE_SHMEM_MAGIC ) ) { FD_LOG_WARNING(( "bad shmem" )); return NULL; }
+  ulong set_cnt = sh->set_cnt, filter_cnt = FD_ED25519_CRC_CACHE_FILTER_RATIO*ent_cnt;
+  FD_SCRATCH_ALLOC_INIT( l, mem );
+  fd_ed25519_cache_t * cache = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_ed25519_cache_t), sizeof(fd_ed25519_cache_t) );
+  ulong *              filt  = FD_SCRATCH_ALLOC_APPEND( l, alignof(ulong),              filter_cnt*sizeof(ulong)   );
+  FD_SCRATCH_ALLOC_FINI( l, FD_ED25519_CACHE_ALIGN );
+  FD_SCRATCH_ALLOC_INIT( s, shmem );
+  FD_SCRATCH_ALLOC_APPEND( s, alignof(fd_ed25519_cache_shmem_t), sizeof(fd_ed25519_cache_shmem_t) );
+  void * set = FD_SCRATCH_ALLOC_APPEND( s, alignof(fd_ed25519_cache_set_t), set_cnt*sizeof(fd_ed25519_cache_set_t) );
+  void * tbl = FD_SCRATCH_ALLOC_APPEND( s, alignof(fd_ed25519_crc_tbl_t),   FD_ED25519_CRC_CACHE_WAY_CNT*set_cnt*FD_ED25519_CRC_TBL_CNT*sizeof(fd_ed25519_crc_tbl_t) );
+  memset( filt, 0, filter_cnt*sizeof(ulong) );
+  cache->set_cnt = set_cnt; cache->filter_cnt = filter_cnt; cache->seed = sh->seed; cache->credit = FD_ED25519_CRC_CACHE_CREDIT_MAX;
+  cache->hit_cnt = 0UL; cache->miss_cnt = 0UL; cache->insert_cnt = 0UL; cache->conflict_cnt = 0UL;
+  cache->set = (fd_ed25519_cache_set_t *)set; cache->filter = filt; cache->tbl = (fd_ed25519_crc_tbl_t *)tbl;
+  FD_COMPILER_MFENCE();
+  cache->magic = FD_ED25519_CRC_CACHE_MAGIC;
+  FD_COMPILER_MFENCE();
+  return mem;
+}
+
 void *
 fd_ed25519_cache_new( void * mem,
                       ulong ent_cnt,
                       ulong seed ) {
   if( FD_UNLIKELY( !mem ) ) { FD_LOG_WARNING(( "NULL mem" )); return NULL; }
   if( FD_UNLIKELY( !fd_ulong_is_aligned( (ulong)mem, FD_ED25519_CACHE_ALIGN ) ) ) { FD_LOG_WARNING(( "misaligned mem" )); return NULL; }
-  if( FD_UNLIKELY( !fd_ed25519_cache_footprint( ent_cnt ) ) ) { FD_LOG_WARNING(( "bad ent_cnt" )); return NULL; }
-  ulong set_cnt = ent_cnt/FD_ED25519_CRC_CACHE_WAY_CNT, filter_cnt = FD_ED25519_CRC_CACHE_FILTER_RATIO*ent_cnt;
-  FD_SCRATCH_ALLOC_INIT( l, mem );
-  fd_ed25519_cache_t * cache = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_ed25519_cache_t),     sizeof(fd_ed25519_cache_t)             );
-  void *               set   = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_ed25519_cache_set_t), set_cnt*sizeof(fd_ed25519_cache_set_t) );
-  ulong *              filt  = FD_SCRATCH_ALLOC_APPEND( l, alignof(ulong),                  filter_cnt*sizeof(ulong)               );
-  void *               tbl   = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_ed25519_crc_tbl_t), ent_cnt*FD_ED25519_CRC_TBL_CNT*sizeof(fd_ed25519_crc_tbl_t) );
-  memset( set, 0, set_cnt*sizeof(fd_ed25519_cache_set_t) );
-  memset( filt, 0, filter_cnt*sizeof(ulong) );
-  cache->set_cnt = set_cnt; cache->filter_cnt = filter_cnt; cache->seed = seed; cache->tick = 0UL; cache->credit = FD_ED25519_CRC_CACHE_CREDIT_MAX;
-  cache->hit_cnt = 0UL; cache->miss_cnt = 0UL; cache->insert_cnt = 0UL;
-  cache->set = (fd_ed25519_cache_set_t *)set; cache->filter = filt; cache->tbl = (fd_ed25519_crc_tbl_t *)tbl;
-  FD_COMPILER_MFENCE();
-  cache->magic = FD_ED25519_CRC_CACHE_MAGIC;
-  FD_COMPILER_MFENCE();
-  return mem;
+  if( FD_UNLIKELY( !fd_ed25519_crc_cache_ent_cnt_valid( ent_cnt ) ) ) { FD_LOG_WARNING(( "bad ent_cnt" )); return NULL; }
+  void * shmem = (uchar *)mem + fd_ed25519_cache_user_footprint( ent_cnt );
+  fd_ed25519_cache_shmem_new( shmem, ent_cnt, seed );
+  return fd_ed25519_cache_user_new( mem, ent_cnt, shmem );
 }
 
 fd_ed25519_cache_t *
@@ -102,7 +187,8 @@ fd_ed25519_cache_delete( void * shcache ) {
   return shcache;
 }
 
-/* fd_ed25519_cache_{hit,miss,insert}_cnt: the counts since fd_ed25519_cache_new. */
+/* fd_ed25519_cache_{hit,miss,insert,conflict}_cnt: this user's counts since its
+   fd_ed25519_cache_user_new (conflict: hits redone uncached due to a racing insert). */
 ulong
 fd_ed25519_cache_hit_cnt( fd_ed25519_cache_t const * cache ) {
   return cache->hit_cnt;
@@ -115,30 +201,56 @@ ulong
 fd_ed25519_cache_insert_cnt( fd_ed25519_cache_t const * cache ) {
   return cache->insert_cnt;
 }
+ulong
+fd_ed25519_cache_conflict_cnt( fd_ed25519_cache_t const * cache ) {
+  return cache->conflict_cnt;
+}
 
 static inline void fd_ed25519_crc_cache_credit( fd_ed25519_cache_t * cache ) { cache->credit = fd_ulong_min( cache->credit+1UL, FD_ED25519_CRC_CACHE_CREDIT_MAX ); }
 
 /* fd_ed25519_cache_query returns the table of public_key or NULL, counting a hit or a miss and
    refreshing the entry's use; *_h receives the key's hash, the handle fd_ed25519_cache_admit
-   takes. The entry type is opaque: the layout belongs to the implementation. */
+   takes, and *_seq the sequence number of the key's set: a returned table is valid only while
+   fd_ed25519_cache_valid( cache, h, seq ) holds (another user may replace it). A set being written
+   misses. The entry type is opaque: the layout belongs to the implementation. */
 fd_ed25519_cache_ent_t const *
 fd_ed25519_cache_query( fd_ed25519_cache_t * cache,
                         uchar const public_key[ 32 ],
-                        ulong * _h ) {
+                        ulong * _h,
+                        ulong * _seq ) {
   ulong h = fd_hash( cache->seed, public_key, 32UL );
   ulong idx = h & (cache->set_cnt-1UL);
   *_h = h;
   fd_ed25519_cache_set_t * set = cache->set + idx;
-  ulong tick = ++cache->tick;
-  for( ulong w=0UL; w<FD_ED25519_CRC_CACHE_WAY_CNT; w++ ) {
-    if( FD_LIKELY( set->use[ w ] && fd_memeq( set->key[ w ], public_key, 32UL ) ) ) {
-      set->use[ w ] = tick;
-      cache->hit_cnt++;
-      return (fd_ed25519_cache_ent_t const *)( cache->tbl + (FD_ED25519_CRC_CACHE_WAY_CNT*idx+w)*FD_ED25519_CRC_TBL_CNT );
+  ulong seq = FD_VOLATILE_CONST( set->seq );
+  FD_COMPILER_MFENCE();
+  fd_racesan_hook( "ed25519_cache:query" );
+  if( FD_LIKELY( !(seq&1UL) ) ) {
+    for( ulong w=0UL; w<FD_ED25519_CRC_CACHE_WAY_CNT; w++ ) {
+      if( FD_LIKELY( set->use[ w ] && fd_memeq( set->key[ w ], public_key, 32UL ) ) ) {
+        FD_COMPILER_MFENCE();
+        if( FD_UNLIKELY( FD_VOLATILE_CONST( set->seq )!=seq ) ) break;
+        ulong now = fd_ed25519_crc_cache_now();
+        if( FD_UNLIKELY( set->use[ w ]!=now ) ) FD_VOLATILE( set->use[ w ] ) = now;
+        cache->hit_cnt++;
+        *_seq = seq;
+        fd_racesan_hook( "ed25519_cache:hit" );
+        return (fd_ed25519_cache_ent_t const *)( cache->tbl + (FD_ED25519_CRC_CACHE_WAY_CNT*idx+w)*FD_ED25519_CRC_TBL_CNT );
+      }
     }
   }
   cache->miss_cnt++;
   return NULL;
+}
+
+/* fd_ed25519_cache_valid: whether the set of hash h is still at sequence number seq, so a table
+   fd_ed25519_cache_query returned with seq was not replaced since */
+int
+fd_ed25519_cache_valid( fd_ed25519_cache_t const * cache,
+                        ulong h,
+                        ulong seq ) {
+  FD_COMPILER_MFENCE();
+  return FD_VOLATILE_CONST( cache->set[ h & (cache->set_cnt-1UL) ].seq )==seq;
 }
 
 /* fd_ed25519_cache_admit offers public_key (hash h from fd_ed25519_cache_query) after a signature
@@ -156,19 +268,31 @@ fd_ed25519_cache_admit( fd_ed25519_cache_t * cache,
   if( FD_LIKELY( *slot!=h ) ) { *slot = h; return; }
   ulong idx = h & (cache->set_cnt-1UL);
   fd_ed25519_cache_set_t * set = cache->set + idx;
-  for( ulong w=0UL; w<FD_ED25519_CRC_CACHE_WAY_CNT; w++ ) if( FD_UNLIKELY( set->use[ w ] && fd_memeq( set->key[ w ], public_key, 32UL ) ) ) { *slot = 0UL; return; }
-  if( FD_UNLIKELY( cache->credit<FD_ED25519_CRC_CACHE_BUILD_COST ) ) return;
+  /* the set is written under its odd sequence number, an insert into a set another user is
+     writing is skipped */
+  ulong seq = FD_VOLATILE_CONST( set->seq );
+  if( FD_UNLIKELY( (seq&1UL) || FD_ATOMIC_CAS( &set->seq, seq, seq+1UL )!=seq ) ) return;
+  fd_racesan_hook( "ed25519_cache:insert_locked" );
+  int dup = 0;
+  for( ulong w=0UL; w<FD_ED25519_CRC_CACHE_WAY_CNT; w++ ) dup |= set->use[ w ] && fd_memeq( set->key[ w ], public_key, 32UL );
   fd_ed25519_crc_pt_t A;
-  if( FD_UNLIKELY( !fd_ed25519_crc_decode1( &A, public_key ) ) ) return;
-  fd_ed25519_crc_neg( &A );
-  cache->credit -= FD_ED25519_CRC_CACHE_BUILD_COST;
-  *slot = 0UL;
-  ulong w = 0UL;
-  for( ulong v=1UL; v<FD_ED25519_CRC_CACHE_WAY_CNT; v++ ) w = fd_ulong_if( set->use[ v ]<set->use[ w ], v, w );
-  fd_ed25519_crc_split_table( cache->tbl + (FD_ED25519_CRC_CACHE_WAY_CNT*idx+w)*FD_ED25519_CRC_TBL_CNT, &A );
-  memcpy( set->key[ w ], public_key, 32UL );
-  set->use[ w ] = ++cache->tick;
-  cache->insert_cnt++;
+  if( FD_UNLIKELY( dup ) ) {
+    *slot = 0UL;
+  } else if( FD_LIKELY( cache->credit>=FD_ED25519_CRC_CACHE_BUILD_COST && fd_ed25519_crc_decode1( &A, public_key ) ) ) {
+    fd_ed25519_crc_neg( &A );
+    cache->credit -= FD_ED25519_CRC_CACHE_BUILD_COST;
+    *slot = 0UL;
+    ulong w = 0UL;
+    for( ulong v=1UL; v<FD_ED25519_CRC_CACHE_WAY_CNT; v++ ) w = fd_ulong_if( set->use[ v ]<set->use[ w ], v, w );
+    fd_ed25519_crc_split_table( cache->tbl + (FD_ED25519_CRC_CACHE_WAY_CNT*idx+w)*FD_ED25519_CRC_TBL_CNT, &A );
+    fd_racesan_hook( "ed25519_cache:insert_tbl" );
+    memcpy( set->key[ w ], public_key, 32UL );
+    set->use[ w ] = fd_ed25519_crc_cache_now();
+    cache->insert_cnt++;
+  }
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( set->seq ) = seq+2UL;
+  FD_COMPILER_MFENCE();
 }
 
 /* fd_ed25519_verify_cached is fd_ed25519_verify with a cache of per-key tables: a hit skips the
@@ -182,8 +306,8 @@ fd_ed25519_verify_cached( uchar const msg[], /* msg_sz */
                           fd_sha512_t * sha,
                           fd_ed25519_cache_t * cache ) {
   if( FD_UNLIKELY( !fd_curve25519_scalar_validate( sig+32 ) ) ) return FD_ED25519_ERR_SIG;
-  ulong h;
-  fd_ed25519_crc_tbl_t const * a_tbl = (fd_ed25519_crc_tbl_t const *)fd_ed25519_cache_query( cache, public_key, &h );
+  ulong h, seq = 0UL;
+  fd_ed25519_crc_tbl_t const * a_tbl = (fd_ed25519_crc_tbl_t const *)fd_ed25519_cache_query( cache, public_key, &h, &seq );
   if( FD_LIKELY( a_tbl ) ) {
     /* A is cached: it decodes and is not of small order, the checks reduce to R's. R is not
        decoded on the way to a success: its y decides small order, the encoding of the computed
@@ -197,11 +321,17 @@ fd_ed25519_verify_cached( uchar const msg[], /* msg_sz */
     fd_sha512_fini( fd_sha512_append( fd_sha512_append( fd_sha512_append( fd_sha512_init( sha ), r, 32UL ), public_key, 32UL ), msg, msg_sz ), k );
     fd_curve25519_scalar_reduce( k, k );
     fd_ed25519_crc_dsm_split( &Rc, k, a_tbl, S );
-    fd_ed25519_crc_cache_credit( cache );
-    ulong cx[ FD_ED25519_CRC_CANON_LIMBS ], cy[ FD_ED25519_CRC_CANON_LIMBS ]; uchar enc[32];
-    fd_ed25519_crc_affine_canon( cx, cy, &Rc ); fd_ed25519_crc_encode_canon( enc, cx, cy );
-    if( FD_UNLIKELY( !fd_memeq( enc, rc, 32UL ) ) ) return fd_ed25519_crc_decode1( &R, r ) ? FD_ED25519_ERR_MSG : FD_ED25519_ERR_SIG;
-    return FD_ED25519_SUCCESS;
+    fd_racesan_hook( "ed25519_cache:mul_done" );
+    /* the table was replaced during the multiplication: redone uncached below */
+    if( FD_LIKELY( fd_ed25519_cache_valid( cache, h, seq ) ) ) {
+      fd_ed25519_crc_cache_credit( cache );
+      ulong cx[ FD_ED25519_CRC_CANON_LIMBS ], cy[ FD_ED25519_CRC_CANON_LIMBS ]; uchar enc[32];
+      fd_ed25519_crc_affine_canon( cx, cy, &Rc ); fd_ed25519_crc_encode_canon( enc, cx, cy );
+      if( FD_UNLIKELY( !fd_memeq( enc, rc, 32UL ) ) ) return fd_ed25519_crc_decode1( &R, r ) ? FD_ED25519_ERR_MSG : FD_ED25519_ERR_SIG;
+      return FD_ED25519_SUCCESS;
+    }
+    cache->conflict_cnt++;
+    return fd_ed25519_verify( msg, msg_sz, sig, public_key, sha );
   }
   /* a miss: an evaluated equation earns a credit, a success offers the key for admission */
   int code = fd_ed25519_verify( msg, msg_sz, sig, public_key, sha );
