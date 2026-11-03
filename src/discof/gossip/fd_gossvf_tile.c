@@ -241,7 +241,7 @@ struct fd_gossvf_tile_ctx {
     ulong   map_cnt;
     ulong * sync;
     ulong * ring;
-    ulong * map;
+    uint *  map;
   } tcache;
 
   struct {
@@ -467,7 +467,7 @@ verify_crds( fd_gossvf_tile_ctx_t *  ctx,
     dedup_tag = fd_ulong_if( dedup_tag==FD_TCACHE_TAG_NULL, 1UL, dedup_tag );
     int ha_dup = 0;
     FD_FN_UNUSED ulong tcache_map_idx = 0; /* ignored */
-    FD_TCACHE_QUERY( ha_dup, tcache_map_idx, ctx->tcache.map, ctx->tcache.map_cnt, dedup_tag );
+    FD_TCACHE_QUERY( ha_dup, tcache_map_idx, ctx->tcache.ring, ctx->tcache.depth, ctx->tcache.map, ctx->tcache.map_cnt, dedup_tag );
     if( ha_dup || slot->lane[ i ]==FD_GOSSVF_BATCH_LANE_NULL ) { /* no lane: a duplicate when queued */
       if( FD_LIKELY( !failed[ i ] ) ) failed[ i ] = FD_GOSSIP_FAILED_DUPLICATE;
       i++;
@@ -1167,7 +1167,7 @@ net_frag( fd_gossvf_tile_ctx_t * ctx,
     dedup_tag = fd_ulong_if( dedup_tag==FD_TCACHE_TAG_NULL, 1UL, dedup_tag );
     int ha_dup = 0;
     FD_FN_UNUSED ulong tcache_map_idx = 0; /* ignored */
-    FD_TCACHE_QUERY( ha_dup, tcache_map_idx, ctx->tcache.map, ctx->tcache.map_cnt, dedup_tag );
+    FD_TCACHE_QUERY( ha_dup, tcache_map_idx, ctx->tcache.ring, ctx->tcache.depth, ctx->tcache.map, ctx->tcache.map_cnt, dedup_tag );
     slot->lane[ i ] = ha_dup ? FD_GOSSVF_BATCH_LANE_NULL :
                       batch_add_lane( batch, payload+values[ i ].offset+64UL, values[ i ].length-64UL, values[ i ].signature, values[ i ].origin );
   }
