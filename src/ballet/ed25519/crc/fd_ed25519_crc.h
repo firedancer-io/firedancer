@@ -78,21 +78,37 @@ FD_PROTOTYPES_BEGIN
    NULL on a bad argument (logs a warning); join/leave/delete follow firedancer's object
    conventions (join and delete return NULL, logging, on a NULL or unformatted shcache).
 
-   fd_ed25519_cache_{hit,miss,insert}_cnt: the counts since fd_ed25519_cache_new.
+   fd_ed25519_cache_{shmem,user}_footprint, fd_ed25519_cache_{shmem,user}_new: the split of a
+   cache into the shared keys and tables and a per user part (admission filter, credits, counters);
+   fd_ed25519_cache_new is a user part followed by its private shmem.
+
+   fd_ed25519_cache_{hit,miss,insert,conflict}_cnt: this user's counts since its
+   fd_ed25519_cache_user_new (conflict: hits redone uncached due to a racing insert).
 */
 
 /* fd_ed25519_cache_query returns the table of public_key or NULL, counting a hit or a miss and
    refreshing the entry's use; *_h receives the key's hash, the handle fd_ed25519_cache_admit
-   takes. The entry type is opaque: the layout belongs to the implementation. */
+   takes, and *_seq the sequence number of the key's set: a returned table is valid only while
+   fd_ed25519_cache_valid( cache, h, seq ) holds (another user of the shmem may replace it). A set
+   being written misses. The entry type is opaque: the layout belongs to the implementation. */
 fd_ed25519_cache_ent_t const *
 fd_ed25519_cache_query( fd_ed25519_cache_t * cache,
                         uchar const public_key[ 32 ],
-                        ulong * _h );
+                        ulong * _h,
+                        ulong * _seq );
+
+/* fd_ed25519_cache_valid: whether the set of hash h is still at sequence number seq, so a table
+   fd_ed25519_cache_query returned with seq was not replaced since. */
+int
+fd_ed25519_cache_valid( fd_ed25519_cache_t const * cache,
+                        ulong h,
+                        ulong seq );
 
 /* fd_ed25519_cache_admit offers public_key (hash h from fd_ed25519_cache_query) after a signature
    by it verified: the key is noted in the filter of recent misses on its first offer and
    inserted on its second while the note holds, if a table build's credits are available,
    replacing the least recently used entry of its set; a key already present is left as it is.
+   The insert is skipped when another user of the shmem is writing the set (never waits).
    The key must decode to a point that is not of small order (a verified signature guarantees it). */
 void
 fd_ed25519_cache_admit( fd_ed25519_cache_t * cache,
