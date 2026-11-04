@@ -108,6 +108,9 @@ class Field:
     dynamic: bool = False  # Array only: stored at the end of the C struct and
                            # shipped to the event tile at its used length
                            # rather than max_len capacity
+    total_max_len: Optional[int] = None  # nested Array only: optional cap on its
+                                         # entries summed over the outer array's
+                                         # elements, else all may be full
     field_number: Optional[int] = None  # pinned number of a backported field,
                                         # or provisional number of an addition;
                                         # fields are otherwise positional
@@ -123,7 +126,7 @@ class Schema:
     local: bool = False       # rendered by the event tile, never sent over a frag
     deprecated: bool = False  # no longer sent; proto message and server table stay
 
-_FIELD_KEYS = {"type", "description", "variants", "fields", "element", "max_len", "dynamic", "compression", "field_number", "deprecated", "renamed_from", "aliases"}
+_FIELD_KEYS = {"type", "description", "variants", "fields", "element", "max_len", "total_max_len", "dynamic", "compression", "field_number", "deprecated", "renamed_from", "aliases"}
 
 # Event ids of frag-reported schemas fit the 8-bit type of FD_EVENT_SIG.
 # Local schemas use any protobuf field number; ids at or above
@@ -150,6 +153,8 @@ def parse_field(f: dict, shared_types: Dict[str, dict]) -> Field:
 
     if f.get("dynamic") and f["type"] != "Array":
         raise ValueError("'dynamic' is only supported on Array fields")
+    if "total_max_len" in f and f["type"] != "Array":
+        raise ValueError("'total_max_len' is only supported on Array fields")
 
     compression = f.get("compression")
     if compression is not None:
@@ -178,6 +183,7 @@ def parse_field(f: dict, shared_types: Dict[str, dict]) -> Field:
         element=element,
         max_len=f.get("max_len"),
         dynamic=bool(f.get("dynamic")),
+        total_max_len=f.get("total_max_len"),
         field_number=f.get("field_number"),
         deprecated=bool(f.get("deprecated")),
     )
@@ -326,6 +332,125 @@ _SCALAR_C = {
     ClickHouseType.Bool:       ("int",    "bool"),
 }
 
+# Nested arrays.  The Tuple element of a dynamic Array may hold Array
+# subfields of integers or Bools, or of Tuples of them.  An element's
+# nested arrays are parallel.  They all hold the same number of entries,
+# at most max_len per element.  A total_max_len caps the entries summed
+# over the outer array, for when its elements cannot all be full at
+# once.  In C the entries of all elements sit back to back, in element
+# order, in one more dynamic array named <array>_nested.  Each entry is
+# a record with one member per nested array, and each element counts the
+# entries it owns in nested_cnt.  On the wire each nested array is a
+# repeated field of the element's message.  A nested Array of Tuple
+# contributes one record member per tuple member, named
+# <subfield>_<member>, and travels as one message per entry, like the
+# elements of any other Array of Tuple.
+
+# The event server builds arrays of these inside an array of tuples.
+_NESTED_ELEM = (ClickHouseType.UInt8, ClickHouseType.UInt16, ClickHouseType.UInt32,
+                ClickHouseType.UInt64, ClickHouseType.Int64, ClickHouseType.Bool)
+
+def nested_arrays(f: Field) -> Dict[str, Field]:
+    """The live arrays nested in the elements of f, in schema order.  Empty
+    if f is not a dynamic array or has none."""
+    if f.chtype != ClickHouseType.Array or not f.dynamic or f.element.chtype != ClickHouseType.Tuple:
+        return {}
+    return {sn: sf for sn, sf in live(f.element.fields).items() if sf.chtype == ClickHouseType.Array}
+
+def nested_members(nested: Dict[str, Field]) -> Dict[str, Field]:
+    """The members of one <array>_nested entry, by C name.  A nested array
+    of scalars contributes one member named after the array, and a nested
+    array of tuples one per tuple member, named <subfield>_<member>."""
+    out = {}
+    for sn, sf in nested.items():
+        if sf.element.chtype == ClickHouseType.Tuple:
+            for mn, m in live(sf.element.fields).items():
+                out[f"{sn}_{mn}"] = m
+        else:
+            out[sn] = sf.element
+    return out
+
+def nested_max_len(nested: Dict[str, Field]) -> int:
+    """Entries one element may own."""
+    return next(iter(nested.values())).max_len
+
+def nested_total_max_len(f: Field, nested: Dict[str, Field]) -> int:
+    """Entries all the elements of f, the outer array, may own together.
+    That is total_max_len when the schema gives one, and every element full
+    otherwise."""
+    first = next(iter(nested.values()))
+    return first.total_max_len if first.total_max_len is not None else f.max_len*first.max_len
+
+def nested_cnt_ctype(nested: Dict[str, Field]) -> str:
+    """The narrowest unsigned C type that holds an element's entry count.
+    nested_array_problem() keeps that count within a uint."""
+    max_len = nested_max_len(nested)
+    return "uchar" if max_len <= 0xFF else "ushort" if max_len <= 0xFFFF else "uint"
+
+def dyn_arrays(s: Schema) -> List[tuple]:
+    """The dynamic arrays at the end of the C struct, in order, as (member
+    name, capacity, element C type, fixed-byte width of the element or
+    0).  The entries nested in a dynamic array follow it."""
+    out = []
+    for name, f in live(s.fields).items():
+        if not f.dynamic: continue
+        el = f.element
+        byte_sz = 0
+        if el.chtype == ClickHouseType.Tuple:
+            ctype = c_tuple_name( s.name, name )
+        elif el.variants:
+            ctype = "int"
+        elif el.chtype in _FIXED_BYTE_SZ:
+            ctype, byte_sz = "uchar", _FIXED_BYTE_SZ[el.chtype]
+        else:
+            ctype = _SCALAR_C[el.chtype][0]
+        out.append((name, f.max_len, ctype, byte_sz))
+        nested = nested_arrays(f)
+        if nested: out.append((f"{name}_nested", nested_total_max_len(f, nested), c_tuple_name( s.name, f"{name}_nested" ), 0))
+    return out
+
+def nested_array_problem(f: Field, sf: Field) -> Optional[str]:
+    """What keeps the C codegen from emitting sf, or None if nothing does.
+    sf is an Array subfield of the element of f, and f is a dynamic array.
+    A deprecated nested array is held to the same shape as a live one,
+    except that it no longer has to stay parallel to the others."""
+    if f.max_len is None:
+        return "the outer array needs max_len"
+    if sf.dynamic:
+        return "a nested array cannot be dynamic itself"
+    members = sf.element.fields.values() if sf.element.chtype == ClickHouseType.Tuple else [sf.element]
+    if any(m.chtype not in _NESTED_ELEM or m.variants for m in members):
+        return "a nested array holds UInt8, UInt16, UInt32, UInt64, Int64 or Bool, or a Tuple of them"
+    if sf.max_len is None:
+        return "a nested array needs max_len"
+    if sf.max_len > 0xFFFFFFFF:
+        return "a nested array's max_len has to fit a uint"
+    if sf.total_max_len is not None and sf.total_max_len > sf.max_len*f.max_len:
+        return "total_max_len exceeds what the outer array's elements can hold"
+    first = next(iter(nested_arrays(f).values()), sf)
+    if not sf.deprecated and (sf.max_len, sf.total_max_len) != (first.max_len, first.total_max_len):
+        return "the nested arrays of an element are parallel, so they share max_len and total_max_len"
+    return None
+
+def check_nested_arrays(where: str, fields: Dict[str, Field]) -> None:
+    """Names what is wrong with a nested array of a dynamic array.  Left
+    alone, field_is_supported() would only drop its schema from the C
+    codegen."""
+    for name, f in fields.items():
+        if f.total_max_len is not None:
+            raise SystemExit(f"ERROR: {where}.{name}: total_max_len belongs to an array nested in a dynamic array's element")
+        inner = f.element if f.chtype == ClickHouseType.Array else f
+        for sn, sf in (inner.fields or {}).items():
+            if sf.chtype != ClickHouseType.Array:
+                continue
+            if not f.dynamic:
+                if sf.total_max_len is not None:
+                    raise SystemExit(f"ERROR: {where}.{name}.{sn}: total_max_len belongs to an array nested in a dynamic array's element")
+                continue
+            problem = nested_array_problem(f, sf)
+            if problem:
+                raise SystemExit(f"ERROR: {where}.{name}.{sn}: {problem}")
+
 def field_is_supported(f: Field) -> bool:
     """Whether the C codegen can emit a fixed-size struct + serializer for a
     field.  Variable-length types (Bytes/String/Array) are supported only when
@@ -335,24 +460,27 @@ def field_is_supported(f: Field) -> bool:
     no C value defines.  Tuple subfields and non-Tuple Array elements
     are otherwise limited to what the emitters actually handle: scalar or
     fixed-byte (a shape outside this set previously passed the gate and then
-    crashed the emitters with a raw KeyError)."""
+    crashed the emitters with a raw KeyError).  The element of a dynamic
+    Array may also hold the nested arrays nested_array_problem() accepts."""
     _NON_LEAF = (ClickHouseType.String, ClickHouseType.Bytes,
                  ClickHouseType.Tuple, ClickHouseType.Array)
     _SUB_UNSUPPORTED = _NON_LEAF + (ClickHouseType.LowCardinalityString,)
+    def sub_is_supported(sf: Field) -> bool:
+        return ((sf.chtype == ClickHouseType.LowCardinalityString and sf.variants is not None) or
+                (sf.chtype not in _SUB_UNSUPPORTED and sf.variants is None))
     if f.chtype == ClickHouseType.LowCardinalityString:
         return f.variants is not None
     if f.chtype in (ClickHouseType.String, ClickHouseType.Bytes):
         return f.max_len is not None
     if f.chtype == ClickHouseType.Tuple:
-        return all((sf.chtype == ClickHouseType.LowCardinalityString and sf.variants is not None) or
-                   (sf.chtype not in _SUB_UNSUPPORTED and sf.variants is None)
-                   for sf in f.fields.values())
+        return all(sub_is_supported(sf) for sf in f.fields.values())
     if f.chtype == ClickHouseType.Array:
         if f.max_len is None:
             return False
         el = f.element
         if el.chtype == ClickHouseType.Tuple:
-            return field_is_supported(el)
+            return all((f.dynamic and nested_array_problem(f, sf) is None) if sf.chtype == ClickHouseType.Array else sub_is_supported(sf)
+                       for sf in el.fields.values())
         return el.chtype not in _SUB_UNSUPPORTED and el.variants is None
     return True  # scalar or fixed-byte type
 
@@ -392,8 +520,14 @@ def scalar_max_encoded_sz(f: Field) -> int:
 
 def field_max_encoded_sz(f: Field) -> int:
     """Worst-case encoded bytes for one struct field (tag + value), accounting
-    for arrays via their max_len bound."""
+    for arrays via their max_len bound.  Nested arrays are charged for the
+    entries all the elements may own together.  See nested_total_max_len()."""
     if f.chtype == ClickHouseType.Array:
+        nested = nested_arrays(f)
+        if nested:
+            body  = sum(scalar_max_encoded_sz(sf) for sn, sf in live(f.element.fields).items() if sn not in nested)
+            entry = sum(scalar_max_encoded_sz(sf.element) for sf in nested.values())
+            return f.max_len * (_PB_TAG_MAX + _PB_LP_RESERVE + body) + nested_total_max_len(f, nested) * entry
         return f.max_len * scalar_max_encoded_sz(f.element)
     return scalar_max_encoded_sz(f)
 
@@ -426,13 +560,18 @@ def tuple_fields_of(f: Field) -> Optional[Dict[str, Field]]:
         return inner.fields
     return None
 
-def gen_tuple_struct( schema_name: str, field_name: str, flds: Dict[str, Field], desc: str, dynamic: bool = False ) -> List[str]:
+def gen_tuple_struct( schema_name: str, field_name: str, flds: Dict[str, Field], desc: str, dynamic: bool = False, nested: Optional[Dict[str, Field]] = None ) -> List[str]:
     """Emit a C struct definition for a Tuple field's element type.  Tuple
     subfields are themselves restricted to fixed-length scalar/enum/fixed-byte
-    types (no nested arrays/bytes), which covers current schemas."""
+    types.  The nested arrays of a dynamic array's element are not members.
+    nested_cnt takes their place.  See nested_arrays()."""
     tn = c_tuple_name( schema_name, field_name )
     members = []
     for sn, sf in live(flds).items():
+        if nested and sn in nested:
+            if sn == next(iter(nested)):
+                members.append((nested_cnt_ctype(nested), "nested_cnt", f"Number of {field_name}_nested entries the element owns (<= {nested_max_len(nested)}), one per entry of its {' and '.join(nested)}"))
+            continue
         if sf.variants:
             ctype, decl = "int", sn
         elif sf.chtype in _FIXED_BYTE_SZ:
@@ -515,7 +654,10 @@ def generate_c_header(schemas: List[Schema]) -> str:
             tflds = tuple_fields_of( f )
             if tflds is not None:
                 inner = f.element if f.chtype == ClickHouseType.Array else f
-                lines += gen_tuple_struct( s.name, name, tflds, inner.description, f.dynamic )
+                nested = nested_arrays( f )
+                lines += gen_tuple_struct( s.name, name, tflds, inner.description, f.dynamic, nested )
+                if nested:
+                    lines += gen_tuple_struct( s.name, f"{name}_nested", nested_members( nested ), f"One entry of the arrays nested in {name} elements.", True )
 
         # Main struct.  Each field becomes one or more members:
         #   scalar/enum/fixed-byte -> single member
@@ -525,7 +667,9 @@ def generate_c_header(schemas: List[Schema]) -> str:
         # Arrays tagged "dynamic" are placed at the end of the struct (their
         # _cnt stays in the prefix) so the event can travel to the event tile
         # packed: prefix bytes followed by each dynamic array's used entries,
-        # instead of full max_len capacity.
+        # instead of full max_len capacity.  A dynamic array with nested
+        # arrays is followed by a second dynamic array, <name>_nested, that
+        # holds their entries.
         def array_elem_decl(name, f):
             el = f.element
             if el.chtype == ClickHouseType.Tuple:
@@ -538,12 +682,17 @@ def generate_c_header(schemas: List[Schema]) -> str:
 
         members     = []  # (ctype, decl, desc) prefix members
         dyn_members = []  # (ctype, decl, desc) trailing dynamic arrays
-        dyn_names   = [n for n, f in live(s.fields).items() if f.dynamic]
+        dyn         = dyn_arrays( s )
         for name, f in live(s.fields).items():
             if f.dynamic:
                 ectype, decl = array_elem_decl( name, f )
                 members.append(("ulong", f"{name}_cnt", f"Number of {name} entries (<= {f.max_len})"))
                 dyn_members.append((ectype, decl, f.description + " (dynamic: stored at end, shipped at used length)"))
+                nested = nested_arrays( f )
+                if nested:
+                    total = nested_total_max_len( f, nested )
+                    members.append(("ulong", f"{name}_nested_cnt", f"Number of {name}_nested entries (<= {total})"))
+                    dyn_members.append((c_tuple_name( s.name, f"{name}_nested" ), f"{name}_nested[ {total}UL ]", f"Entries of the arrays nested in {name} elements, in element order (dynamic: stored at end, shipped at used length)"))
             elif f.variants:
                 members.append(("int", name, f.description))
             elif f.chtype in _FIXED_BYTE_SZ:
@@ -583,8 +732,8 @@ def generate_c_header(schemas: List[Schema]) -> str:
         # array member.  On the wire the event is the prefix followed by each
         # dynamic array's used entries (in declaration order), so the fixed
         # prefix of a packed event aliases the struct layout directly.
-        if dyn_names:
-            first = dyn_names[0]
+        if dyn:
+            first = dyn[0][0]
             up = s.name.upper()
             lines += [
                 f"#define FD_EVENT_{up}_PREFIX_SZ (offsetof(fd_event_{s.name}_t, {first}))",
@@ -592,13 +741,18 @@ def generate_c_header(schemas: List[Schema]) -> str:
             ]
             # Capacity of each dynamic array, so producers can clamp against
             # the real bound rather than a constant that might drift from it.
-            for dn in dyn_names:
-                lines += [f"#define FD_EVENT_{up}_{dn.upper()}_MAX ({s.fields[dn].max_len}UL)"]
+            # Nested arrays get their per-element capacity too.
+            for dn, cap, *_ in dyn:
+                lines += [f"#define FD_EVENT_{up}_{dn.upper()}_MAX ({cap}UL)"]
+            for name, f in live(s.fields).items():
+                nested = nested_arrays( f )
+                if nested:
+                    lines += [f"#define FD_EVENT_{up}_{name.upper()}_NESTED_ELEM_MAX ({nested_max_len( nested )}UL)"]
             lines += [""]
             # 8-aligned record sizes keep the packed tail at natural
             # alignment and make max fill equal the struct size; the assert
             # name identifies the offending schema and field.
-            for dn in dyn_names:
+            for dn, *_ in dyn:
                 lines += [f"FD_STATIC_ASSERT( sizeof(((fd_event_{s.name}_t *)0)->{dn}[0])%8UL==0UL, {s.name}_{dn}_align );"]
             lines += [
                 "",
@@ -610,7 +764,7 @@ def generate_c_header(schemas: List[Schema]) -> str:
                 f"  return FD_EVENT_{up}_PREFIX_SZ",
             ] + [
                 f"       + msg->{dn}_cnt*sizeof(((fd_event_{s.name}_t *)0)->{dn}[0])"
-                for dn in dyn_names
+                for dn, *_ in dyn
             ] + [
                 "       ;",
                 "}",
@@ -669,8 +823,8 @@ def generate_c_header(schemas: List[Schema]) -> str:
     # array) via the gather variant, so typical events consume only their
     # actual footprint of dcache rather than max_len capacity.
     for s in eligible:
-        dyn_names = [n for n, f in live(s.fields).items() if f.dynamic]
-        if not dyn_names:
+        dyn = dyn_arrays( s )
+        if not dyn:
             lines += [
                 f"/* Report a {s.name} event ({to_pascal_case(s.name)}, id {s.id}) to the event tile via",
                 "   the thread-local reporter (no-op when the tile has no event link). */",
@@ -683,7 +837,7 @@ def generate_c_header(schemas: List[Schema]) -> str:
         else:
             up = s.name.upper()
             iovs = [f"    {{ (void const *)msg, FD_EVENT_{up}_PREFIX_SZ }},"]
-            for dn in dyn_names:
+            for dn, *_ in dyn:
                 iovs.append(f"    {{ (void const *)msg->{dn}, msg->{dn}_cnt*sizeof(msg->{dn}[0]) }},")
             lines += [
                 f"/* Report a {s.name} event ({to_pascal_case(s.name)}, id {s.id}) to the event tile via",
@@ -693,7 +847,7 @@ def generate_c_header(schemas: List[Schema]) -> str:
                 "static inline void",
                 f"fd_event_report_{s.name}( fd_event_{s.name}_t const * msg ) {{",
             ] + [
-                f"  FD_TEST( msg->{dn}_cnt<={f.max_len}UL );" for dn, f in live(s.fields).items() if f.dynamic
+                f"  FD_TEST( msg->{dn}_cnt<={cap}UL );" for dn, cap, *_ in dyn
             ] + [
                 "  fd_event_report_iov_t iov[] = {",
             ] + iovs + [
@@ -723,13 +877,36 @@ def encode_scalar( f: Field, field_id: int, acc: str, ind: str, omit_default: bo
     guard  = f"if( {acc} ) " if omit_default else ""
     return [f"{ind}{guard}ok &= !!fd_pb_push_{suffix:<6}( encoder, {field_id}U, {cast}{acc} );"]
 
-def encode_tuple( f: Field, field_id: int, acc: str, ind: str ) -> List[str]:
+def encode_tuple( f: Field, field_id: int, acc: str, ind: str, nested: Optional[Dict[str, Field]] = None, nested_acc: str = "" ) -> List[str]:
     """Emit a submessage encoding a Tuple value at field_id.  acc is the C
-    accessor for the tuple struct (e.g. 'msg->x' or 'msg->arr[ k ]')."""
+    accessor for the tuple struct (e.g. 'msg->x' or 'msg->arr[ k ]').  For
+    an element with nested arrays, nested_acc is the C array of nested
+    entries and <nested_acc>_off the index of the element's first one.
+    Each nested array is written as one repeated field entry per value,
+    which a reader accepts just like the packed form.  The entries of a
+    nested array of tuples are written as one message each."""
     out = [f"{ind}ok &= !!fd_pb_submsg_open( encoder, {field_id}U );"]
+    if nested:
+        out += [f"{ind}ulong nested_cnt = {acc}.nested_cnt;",
+                f"{ind}FD_TEST( nested_cnt<={nested_max_len(nested)}UL && nested_cnt<={nested_acc}_cnt-{nested_acc}_off );"]
     for j, (sn, sf) in zip(field_numbers(f.fields), f.fields.items()):
         if sf.deprecated: continue
+        if nested and sn in nested:
+            entry = f"{nested_acc}[ {nested_acc}_off+n ]"
+            out += [f"{ind}for( ulong n=0UL; n<nested_cnt; n++ ) {{"]
+            if sf.element.chtype == ClickHouseType.Tuple:
+                out += [f"{ind}  ok &= !!fd_pb_submsg_open( encoder, {j}U );"]
+                for mj, (mn, m) in zip(field_numbers(sf.element.fields), sf.element.fields.items()):
+                    if m.deprecated: continue
+                    out += encode_scalar( m, mj, f"{entry}.{sn}_{mn}", ind + "  ", omit_default=True )
+                out += [f"{ind}  ok &= !!fd_pb_submsg_close( encoder );"]
+            else:
+                out += encode_scalar( sf.element, j, f"{entry}.{sn}", ind + "  ", omit_default=False )
+            out += [f"{ind}}}"]
+            continue
         out += encode_scalar( sf, j, f"{acc}.{sn}", ind, omit_default=True )
+    if nested:
+        out += [f"{ind}{nested_acc}_off += nested_cnt;"]
     out += [f"{ind}ok &= !!fd_pb_submsg_close( encoder );"]
     return out
 
@@ -742,13 +919,17 @@ def encode_field( f: Field, field_id: int, name: str, acc: str, ind: str ) -> Li
     if f.chtype == ClickHouseType.Array:
         el  = f.element
         out = [f"{ind}for( ulong k=0UL; k<{acc}_cnt; k++ ) {{"]
+        nested = nested_arrays( f )
+        if nested: out.insert( 0, f"{ind}ulong {acc}_nested_off = 0UL;" )
         if el.chtype == ClickHouseType.Tuple:
-            out += encode_tuple( el, field_id, f"{acc}[ k ]", ind + "  " )
+            out += encode_tuple( el, field_id, f"{acc}[ k ]", ind + "  ", nested, f"{acc}_nested" )
         else:
             # Scalar/enum/fixed-byte array element: always emit (do not omit
             # defaults - each element is a distinct repeated entry).
             out += encode_scalar( el, field_id, f"{acc}[ k ]", ind + "  ", omit_default=False )
         out += [f"{ind}}}"]
+        # Every nested entry belongs to some element.
+        if nested: out += [f"{ind}FD_TEST( {acc}_nested_off=={acc}_nested_cnt );"]
         return out
     return encode_scalar( f, field_id, acc, ind, omit_default=True )
 
@@ -792,32 +973,25 @@ def generate_c_source(schemas: List[Schema]) -> str:
                 bound_checks.append(f"  FD_TEST( msg->{name}_len<={f.max_len}UL );")
             elif f.chtype == ClickHouseType.Array:
                 bound_checks.append(f"  FD_TEST( msg->{name}_cnt<={f.max_len}UL );")
+                nested = nested_arrays( f )
+                if nested:
+                    bound_checks.append(f"  FD_TEST( msg->{name}_nested_cnt<={nested_total_max_len( f, nested )}UL );")
         if bound_checks:
             lines += bound_checks + [""]
         # Dynamic arrays arrive packed after the fixed prefix (see the report
         # helper): compute their base pointers by walking from the prefix end
         # in declaration order.  Also works for a full in-memory struct only
         # if it was packed first; serializers only ever see packed events.
-        dyn_names = [n for n, f in live(s.fields).items() if f.dynamic]
-        if dyn_names:
+        dyn = dyn_arrays( s )
+        if dyn:
             up = s.name.upper()
             lines += [f"  uchar const * _dyn = (uchar const *)msg + FD_EVENT_{up}_PREFIX_SZ;"]
-            for dn in dyn_names:
-                f  = s.fields[dn]
-                el = f.element
-                if el.chtype == ClickHouseType.Tuple:
-                    ct = c_tuple_name( s.name, dn ) + " const *"
-                elif el.variants:
-                    ct = "int const *"
-                elif el.chtype in _FIXED_BYTE_SZ:
-                    ct = f"uchar const (*)[ {_FIXED_BYTE_SZ[el.chtype]}UL ]"
+            for dn, _, ctype, byte_sz in dyn:
+                if byte_sz:
+                    lines += [f"  uchar const (* {dn})[ {byte_sz}UL ] = (uchar const (*)[ {byte_sz}UL ])_dyn;"]
+                    lines += [f"  _dyn += msg->{dn}_cnt*{byte_sz}UL;"]
                 else:
-                    ct = _SCALAR_C[el.chtype][0] + " const *"
-                if "(*)" in ct:
-                    lines += [f"  uchar const (* {dn})[ {_FIXED_BYTE_SZ[el.chtype]}UL ] = (uchar const (*)[ {_FIXED_BYTE_SZ[el.chtype]}UL ])_dyn;"]
-                    lines += [f"  _dyn += msg->{dn}_cnt*{_FIXED_BYTE_SZ[el.chtype]}UL;"]
-                else:
-                    lines += [f"  {ct} {dn} = ({ct})_dyn;"]
+                    lines += [f"  {ctype} const * {dn} = ({ctype} const *)_dyn;"]
                     lines += [f"  _dyn += msg->{dn}_cnt*sizeof({dn}[0]);"]
                 lines += [f"  ulong {dn}_cnt = msg->{dn}_cnt;"]
             lines += [""]
@@ -856,8 +1030,8 @@ def generate_c_source(schemas: List[Schema]) -> str:
         "  switch( type ) {",
     ]
     for s in eligible:
-        dyn_names = [n for n, f in live(s.fields).items() if f.dynamic]
-        if not dyn_names:
+        dyn = dyn_arrays( s )
+        if not dyn:
             lines += [
                 f"  case {s.id}UL:",
                 f"    FD_TEST( ev_sz==sizeof(fd_event_{s.name}_t) );",
@@ -873,7 +1047,7 @@ def generate_c_source(schemas: List[Schema]) -> str:
                 f"    FD_TEST( ev_sz>=FD_EVENT_{up}_PREFIX_SZ );",
                 f"    fd_event_{s.name}_t const * msg = (fd_event_{s.name}_t const *)ev;",
             ] + [
-                f"    FD_TEST( msg->{dn}_cnt<={f.max_len}UL );" for dn, f in live(s.fields).items() if f.dynamic
+                f"    FD_TEST( msg->{dn}_cnt<={cap}UL );" for dn, cap, *_ in dyn
             ] + [
                 f"    FD_TEST( ev_sz==fd_event_{s.name}_footprint( msg ) );",
                 f"    fd_event_{s.name}_serialize( circq, client, timestamp_nanos, link_seq, msg );",
@@ -920,12 +1094,29 @@ def fill_field( f: Field, acc: str, ind: str ) -> List[str]:
         el  = f.element
         out = [f"{ind}{acc}_cnt = {f.max_len}UL;",
                f"{ind}for( ulong k=0UL; k<{f.max_len}UL; k++ ) {{"]
+        nested = nested_arrays( f )
         if el.chtype == ClickHouseType.Tuple:
             for sn, sf in live(el.fields).items():
+                if sn in nested: continue
                 out += fill_scalar( sf, f"{acc}[ k ].{sn}", ind + "  " )
         else:
             out += fill_scalar( el, f"{acc}[ k ]", ind + "  " )
         out += [f"{ind}}}"]
+        if nested:
+            # Every nested entry is filled, and the leading elements own
+            # them all.  The encoded size does not depend on which
+            # elements own the entries.
+            total = nested_total_max_len( f, nested )
+            out += [f"{ind}{acc}_nested_cnt = {total}UL;",
+                    f"{ind}for( ulong k=0UL; k<{total}UL; k++ ) {{"]
+            for mn, m in nested_members( nested ).items():
+                out += fill_scalar( m, f"{acc}_nested[ k ].{mn}", ind + "  " )
+            out += [f"{ind}}}",
+                    f"{ind}for( ulong k=0UL, rem={total}UL; k<{f.max_len}UL; k++ ) {{",
+                    f"{ind}  ulong n = fd_ulong_min( rem, {nested_max_len( nested )}UL );",
+                    f"{ind}  {acc}[ k ].nested_cnt = ({nested_cnt_ctype( nested )})n;",
+                    f"{ind}  rem -= n;",
+                    f"{ind}}}"]
         return out
     return fill_scalar( f, acc, ind )
 
@@ -1025,6 +1216,7 @@ def main() -> None:
         if args.no_provisional and ( s.id >= EVENT_ID_PROVISIONAL or has_provisional(s.fields) ):
             raise SystemExit(f"ERROR: schema {s.name} has a provisional id or field number; run `make -C src/disco/metrics metrics-assign` and regenerate before landing")
         check_field_numbers(s.name, s.fields)
+        check_nested_arrays(s.name, s.fields)
         if s.id in seen_ids:
             raise SystemExit(f"ERROR: duplicate schema id {s.id}: {seen_ids[s.id]} and {s.name}")
         if s.name in seen_names:
