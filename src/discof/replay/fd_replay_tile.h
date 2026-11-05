@@ -114,6 +114,10 @@
 #define REPLAY_SIG_MISSING_FEC    (13)
 #define REPLAY_SIG_NEXT_LEADER    (14)
 #define REPLAY_SIG_SLOT_STATES    (15)
+#define REPLAY_SIG_UPDATE_PARENT  (16)
+#define REPLAY_SIG_CONFIRM_PARENT (17)
+#define REPLAY_SIG_ABANDON_LEADER     (18)
+#define REPLAY_SIG_UPDATE_PARENT_BANK (19) /* see fd_replay_update_parent_bank_t */
 
 /* fd_replay_slot_completed promises that it will deliver at most 2
    frags for a given slot (at most 2 equivocating blocks).  The first
@@ -309,6 +313,42 @@ struct fd_replay_next_leader {
 };
 typedef struct fd_replay_next_leader fd_replay_next_leader_t;
 
+/* fd_replay_update_parent tells pack that we lead the slot on an
+   optimistic parent and ParentReady named another: stop the slot's old
+   bank and drain it, it continues on a new bank built on parent_slot.
+   The block timer restarts from ParentReady.
+
+   REPLAY_SIG_UPDATE_PARENT_BANK then resumes the slot on that new bank,
+   as a fd_became_leader_t for the same slot on the new parent.  It only
+   goes to pack: it is not a new leader slot for anyone else. */
+
+struct fd_replay_update_parent {
+  ulong slot;
+  ulong parent_slot;      /* the new parent */
+  uchar parent_dmr[ 32 ]; /* its block id, which the UpdateParent marker names */
+  long  slot_end_ns;
+};
+typedef struct fd_replay_update_parent fd_replay_update_parent_t;
+
+/* fd_replay_{confirm_parent,abandon_leader} tells pack how our slot on
+   an optimistic parent resolved.  REPLAY_SIG_CONFIRM_PARENT:
+   ParentReady named the optimistic parent, so pack may end the slot.
+   REPLAY_SIG_ABANDON_LEADER: certs skipped our window before
+   ParentReady named a parent, so pack gives the slot up. */
+struct fd_replay_confirm_parent {
+  ulong slot;
+};
+typedef struct fd_replay_confirm_parent fd_replay_confirm_parent_t;
+typedef struct fd_replay_confirm_parent fd_replay_abandon_leader_t;
+
+/* fd_replay_update_parent_bank resumes our slot on its new bank after a
+   parent switch (REPLAY_SIG_UPDATE_PARENT_BANK): a fd_became_leader_t
+   for the same slot on the new parent.  slot_start_ns is the slot's
+   start on its first bank.  parent_slot, parent_cmr, parent_dmr and
+   parent_unconfirmed don't apply, the slot keeps its header's parent,
+   and UPDATE_PARENT named the new one. */
+typedef fd_became_leader_t fd_replay_update_parent_bank_t;
+
 struct fd_replay_slot_states {
   ulong                 cnt;
   fd_sched_slot_state_t states[ FD_SCHED_SLOT_STATE_MAX ];
@@ -327,6 +367,10 @@ union fd_replay_message {
   fd_replay_leader_footer_t   leader_footer;
   fd_replay_next_leader_t     next_leader;
   fd_replay_slot_states_t     slot_states;
+  fd_replay_update_parent_t   update_parent;
+  fd_replay_confirm_parent_t  confirm_parent;
+  fd_replay_abandon_leader_t  abandon_leader;
+  fd_replay_update_parent_bank_t update_parent_bank;
 };
 
 typedef union fd_replay_message fd_replay_message_t;

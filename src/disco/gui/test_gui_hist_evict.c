@@ -936,6 +936,7 @@ test_waterfall_snapshots( fd_gui_t * gui ) {
 
   fd_gui_leader_slot_t * first = fd_gui_slot_leader_get_or_create( gui, 100UL, 11UL );
   FD_TEST( first );
+  done_packing.bank_seq = 11UL;
   fd_gui_unbecame_leader( gui, 100UL, &done_packing );
   FD_TEST( !first->has_waterfall );
   FD_TEST( gui->leader_slot_pending==100UL && gui->leader_bank_seq_pending==11UL );
@@ -950,6 +951,7 @@ test_waterfall_snapshots( fd_gui_t * gui ) {
 
   fd_gui_leader_slot_t * second = fd_gui_slot_leader_get_or_create( gui, 104UL, 22UL );
   FD_TEST( second );
+  done_packing.bank_seq = 22UL;
   fd_gui_unbecame_leader( gui, 104UL, &done_packing );
   FD_TEST( !second->has_waterfall );
   fd_gui_done_draining( gui, 456L );
@@ -965,6 +967,90 @@ test_waterfall_snapshots( fd_gui_t * gui ) {
 
   free( topo );
   FD_LOG_NOTICE(( "test_waterfall_snapshots: ok" ));
+}
+
+/* A slot that switched parent (fast leader handover) has a record for
+   each bank.  Pack ends it on the new bank, so done packing and the
+   waterfall go to the new bank's record, which has the slot's start
+   (UPDATE_PARENT_BANK carries it), and the first bank's record gets
+   neither. */
+
+static void
+test_waterfall_parent_switch( fd_gui_t * gui ) {
+  fd_topo_t * topo = calloc( 1UL, sizeof(fd_topo_t) );
+  FD_TEST( topo );
+  gui->topo = topo;
+  gui->leader_slot_pending     = ULONG_MAX;
+  gui->leader_bank_seq_pending = ULONG_MAX;
+
+  long now = 1000L*1000L*1000L;
+  fd_gui_became_leader( gui, 200UL, now,               now+sec_ns( 1UL ), 60000000UL, 8UL, 31UL ); /* optimistic parent */
+  fd_gui_became_leader( gui, 200UL, now,               now+sec_ns( 2UL ), 60000000UL, 8UL, 32UL ); /* UPDATE_PARENT_BANK, the slot's start */
+  fd_gui_leader_slot_t * old = fd_gui_slot_leader_get( gui, 200UL, 31UL );
+  fd_gui_leader_slot_t * cur = fd_gui_slot_leader_get( gui, 200UL, 32UL );
+  FD_TEST( old && cur && old!=cur );
+  FD_TEST( cur->leader_start_time==now && cur->leader_end_time==now+sec_ns( 2UL ) );
+
+  fd_done_packing_t done_packing = { .microblocks_in_slot = 5UL, .bank_seq = 32UL };
+  fd_gui_unbecame_leader( gui, 200UL, &done_packing );
+  FD_TEST( cur->unbecame_leader && cur->microblocks_upper_bound==5U );
+  FD_TEST( !memcmp( cur->scheduler_stats, &done_packing, sizeof(done_packing) ) );
+  FD_TEST( !old->unbecame_leader );
+  FD_TEST( gui->leader_slot_pending==200UL && gui->leader_bank_seq_pending==32UL );
+
+  fd_gui_done_draining( gui, 77L );
+  FD_TEST( cur->has_waterfall && !old->has_waterfall );
+
+  free( topo );
+  FD_LOG_NOTICE(( "test_waterfall_parent_switch: ok" ));
+}
+
+/* Notices for a leader slot come from replay and pack on different
+   links, so a microblock can create the slot's record before its
+   became leader (with the microblock's later start), and pack's done
+   packing on the new bank after a parent switch can beat replay's
+   UPDATE_PARENT_BANK.  The slot keeps the earliest start and done
+   packing isn't lost. */
+
+static void
+test_leader_notice_order( fd_gui_t * gui ) {
+  fd_topo_t * topo = calloc( 1UL, sizeof(fd_topo_t) );
+  FD_TEST( topo );
+  gui->topo = topo;
+  gui->leader_slot_pending     = ULONG_MAX;
+  gui->leader_bank_seq_pending = ULONG_MAX;
+
+  long now = 1000L*1000L*1000L;
+
+  /* A microblock created the first bank's record: became leader moves
+     the start earlier. */
+  fd_gui_leader_slot_t * old = fd_gui_slot_leader_get_or_create( gui, 300UL, 41UL );
+  FD_TEST( old );
+  old->leader_start_time = now+sec_ns( 1UL );
+  fd_gui_became_leader( gui, 300UL, now, now+sec_ns( 1UL ), 60000000UL, 8UL, 41UL );
+  FD_TEST( old->leader_start_time==now );
+
+  /* Done packing on the new bank before its UPDATE_PARENT_BANK. */
+  fd_done_packing_t done_packing = { .microblocks_in_slot = 5UL, .bank_seq = 42UL };
+  fd_gui_unbecame_leader( gui, 300UL, &done_packing );
+  fd_gui_leader_slot_t * cur = fd_gui_slot_leader_get( gui, 300UL, 42UL );
+  FD_TEST( cur && cur!=old );
+  FD_TEST( cur->unbecame_leader && cur->microblocks_upper_bound==5U );
+  FD_TEST( !memcmp( cur->scheduler_stats, &done_packing, sizeof(done_packing) ) );
+  FD_TEST( gui->leader_slot_pending==300UL && gui->leader_bank_seq_pending==42UL );
+
+  /* A microblock on the new bank set a later start, then
+     UPDATE_PARENT_BANK brings the slot's start. */
+  cur->leader_start_time = now+sec_ns( 2UL );
+  fd_gui_became_leader( gui, 300UL, now, now+sec_ns( 4UL ), 60000000UL, 8UL, 42UL );
+  FD_TEST( cur->leader_start_time==now && cur->leader_end_time==now+sec_ns( 4UL ) );
+  FD_TEST( cur->unbecame_leader && cur->microblocks_upper_bound==5U );
+
+  fd_gui_done_draining( gui, 77L );
+  FD_TEST( cur->has_waterfall && !old->has_waterfall );
+
+  free( topo );
+  FD_LOG_NOTICE(( "test_leader_notice_order: ok" ));
 }
 
 static void
@@ -2529,14 +2615,17 @@ test_leader_active_slot( fd_gui_t * gui ) {
   gui->leader_bank_seq_pending = ULONG_MAX;
   fd_gui_became_leader( gui, 600UL, now, now+sec_ns( 1UL ), 60000000UL, 8UL, 9UL );
   FD_TEST( gui->leader_begin_slot>gui->leader_end_slot );
+  done_packing.bank_seq = 9UL;
   fd_gui_unbecame_leader( gui, 600UL, &done_packing );
   FD_TEST( gui->leader_begin_slot<=gui->leader_end_slot );
 
   /* The next slot begins before the previous one's completion lands. */
   fd_gui_became_leader( gui, 601UL, now, now+sec_ns( 1UL ), 60000000UL, 8UL, 10UL );
   fd_gui_became_leader( gui, 602UL, now, now+sec_ns( 1UL ), 60000000UL, 8UL, 11UL );
+  done_packing.bank_seq = 10UL;
   fd_gui_unbecame_leader( gui, 601UL, &done_packing );
   FD_TEST( gui->leader_begin_slot>gui->leader_end_slot );
+  done_packing.bank_seq = 11UL;
   fd_gui_unbecame_leader( gui, 602UL, &done_packing );
   FD_TEST( gui->leader_begin_slot<=gui->leader_end_slot );
 
@@ -4363,6 +4452,16 @@ main( int     argc,
   store_open( s5, TEST_STORE_BYTES, 7 );
   test_waterfall_snapshots( s5->gui );
   store_close( s5 );
+
+  test_store_t s5b[ 1 ];
+  store_open( s5b, TEST_STORE_BYTES, 7 );
+  test_waterfall_parent_switch( s5b->gui );
+  store_close( s5b );
+
+  test_store_t s5c[ 1 ];
+  store_open( s5c, TEST_STORE_BYTES, 7 );
+  test_leader_notice_order( s5c->gui );
+  store_close( s5c );
 
   test_store_t s6[ 1 ];
   store_open( s6, TEST_STORE_BYTES, 8 );
