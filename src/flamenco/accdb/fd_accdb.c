@@ -866,6 +866,24 @@ fd_accdb_snapshot_recover_delta( fd_accdb_t *       accdb,
 }
 
 void
+fd_accdb_for_each_modified( fd_accdb_t *           accdb,
+                            fd_accdb_fork_id_t     fork_id,
+                            fd_accdb_modified_fn_t fn,
+                            void *                 ctx ) {
+  if( FD_UNLIKELY( fork_id.val>=fork_pool_ele_max( accdb->fork_shmem_pool ) ) ) {
+    FD_LOG_CRIT(( "fd_accdb_for_each_modified: invalid fork id %u (capacity %lu)",
+                  (uint)fork_id.val, fork_pool_ele_max( accdb->fork_shmem_pool ) ));
+  }
+
+  fork_list_iter_t it[1];
+  fork_list_iter_init( it, accdb->fork_pool[ fork_id.val ].shmem->chunk_head );
+  uint const * accs;
+  for( ulong cnt; (cnt=fork_list_iter_next( accdb, it, &accs )); ) {
+    for( ulong i=0UL; i<cnt; i++ ) fn( ctx, accdb->acc_pool[ accs[ i ] ].key.pubkey );
+  }
+}
+
+void
 fd_accdb_snapshot_save_whead( fd_accdb_t *                   accdb,
                               fd_accdb_snapshot_recovery_t * out ) {
   /* Flush metrics to update disk_current_bytes. */
