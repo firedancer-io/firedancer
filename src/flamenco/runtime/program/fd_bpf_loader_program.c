@@ -700,7 +700,8 @@ fd_bpf_execute( fd_exec_instr_ctx_t * instr_ctx,
   /* Tiles holding frames can wait on the program cache spill lock, so
      its holder must never wait for a frame. */
   fd_runtime_t * runtime = instr_ctx->runtime;
-  uchar *        frame   = fd_bpf_frames_acquire( runtime->bpf_frames, fd_progcache_spill_held( runtime->progcache ) );
+  ulong          sz      = fd_bpf_loader_input_serialize_sz( instr_ctx );
+  uchar *        frame   = fd_bpf_frames_acquire( runtime->bpf_frames, sz, fd_progcache_spill_held( runtime->progcache ) );
   runtime->bpf_loader_serialization.frame[ runtime->instr.stack_sz-1UL ] = frame;
   int err = bpf_execute( instr_ctx, cache_entry, is_deprecated );
   fd_bpf_frames_release( runtime->bpf_frames, frame );
