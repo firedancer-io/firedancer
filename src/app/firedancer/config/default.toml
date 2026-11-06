@@ -1990,8 +1990,9 @@ telemetry = true
         # upper bound on the disk space used.  The GUI tile will start
         # with an empty database and grow the storage file on disk up to
         # the limit as needed.  When the database is full, the oldest
-        # values are evicted to make space for new data.  Must be at
-        # least 4 GiB.
+        # values are evicted to make space for new data.  If the disk
+        # fills up first, the database stops growing and evicts at its
+        # current size instead.  Must be at least 10 GiB.
         db_size_gib = 100
 
     [tiles.rpc]

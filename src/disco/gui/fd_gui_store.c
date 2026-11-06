@@ -90,6 +90,7 @@ struct fd_gui_store_private {
   void *                       mapped;       /* mmap base (the file) */
   ulong                        mapped_sz;    /* size of `mapped` in bytes */
   ulong                        file_sz;      /* current allocated file length */
+  int                          disk_full;    /* a grow failed: no regions past file_sz are used */
   fd_gui_store_super_t *       super;        /* == mapped (page 0) */
   fd_gui_store_kv_idx_t *      kv_idx[ FD_GUI_STORE_MAX_RINGS ]; /* per-KV-ring index (RAM); NULL for TS rings */
   fd_gui_store_kv_idx_node_t * kv_pool;      /* shared KV index node pool (RAM) */
@@ -104,6 +105,16 @@ struct fd_gui_store_private {
   ulong                        region_cnt;   /* total regions in the pool (== super->region_cnt; ring divisor) */
   fd_gui_store_metrics_t       metrics[ 1 ]; /* cumulative per-ring metrics */
 };
+
+/* fd_gui_store_shared_free returns the free regions not held back for
+   protected bases.  After a disk-full the free list can drop below the
+   reservation. */
+
+static inline ulong
+fd_gui_store_shared_free( fd_gui_store_t const * db ) {
+  ulong free_cnt = fd_gui_store_freelist_cnt( db->freelist );
+  return free_cnt>db->reserved ? free_cnt-db->reserved : 0UL;
+}
 
 /* fd_gui_store_region_ring returns `ring_idx` ring's region_id. */
 static inline ulong *
@@ -194,7 +205,7 @@ fd_gui_store_footprint( ulong                       size_bytes,
   l = FD_LAYOUT_APPEND( l, fd_gui_store_freelist_align(),      fd_gui_store_freelist_footprint( region_cnt ) );
   l = FD_LAYOUT_APPEND( l, alignof(fd_gui_store_ring_rt_t),    fd_ulong_max( ring_cnt, 1UL )*sizeof(fd_gui_store_ring_rt_t) );
   l = FD_LAYOUT_APPEND( l, alignof(ulong),                     fd_ulong_max( ring_cnt, 1UL )*region_cnt*sizeof(ulong) );
-  l = FD_LAYOUT_APPEND( l, alignof(ulong),                     region_cnt*sizeof(ulong) );
+  l = FD_LAYOUT_APPEND( l, alignof(ulong),                     2UL*region_cnt*sizeof(ulong) );
   return FD_LAYOUT_FINI( l, fd_gui_store_align() );
 }
 
@@ -261,7 +272,7 @@ fd_gui_store_new( void *                      mem,
   void *        freelist_mem= FD_SCRATCH_ALLOC_APPEND( l, fd_gui_store_freelist_align(), fd_gui_store_freelist_footprint( region_cnt ) );
   fd_gui_store_ring_rt_t * ring_rt_mem = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_gui_store_ring_rt_t), ring_cnt*sizeof(fd_gui_store_ring_rt_t) );
   ulong *       region_ids_mem = FD_SCRATCH_ALLOC_APPEND( l, alignof(ulong), ring_cnt*region_cnt*sizeof(ulong) );
-  ulong *       region_age_mem = FD_SCRATCH_ALLOC_APPEND( l, alignof(ulong), region_cnt*sizeof(ulong) );
+  ulong *       region_age_mem = FD_SCRATCH_ALLOC_APPEND( l, alignof(ulong), 2UL*region_cnt*sizeof(ulong) ); /* ages, then disk-full scratch */
   FD_SCRATCH_ALLOC_FINI( l, fd_gui_store_align() );
 
   db->fd         = -1;
@@ -316,6 +327,7 @@ fd_gui_store_new( void *                      mem,
   db->mapped    = mapped;
   db->mapped_sz = map_sz;
   db->file_sz   = data_off;
+  db->disk_full = 0;
   db->super     = (fd_gui_store_super_t *)mapped;
 
   fd_gui_store_super_t * super = db->super;
@@ -429,7 +441,7 @@ fd_gui_store_ring_stats( fd_gui_store_t * db,
     fd_gui_store_ring_t const *    p  = &db->super->ring[ ring_idx ];
     fd_gui_store_ring_rt_t const * rt = &db->ring_rt[ ring_idx ];
 
-    ulong free_cnt = fd_gui_store_freelist_cnt( db->freelist ) - db->reserved
+    ulong free_cnt = fd_gui_store_shared_free( db )
                    + ( rt->reg_cnt<rt->base ? rt->base-rt->reg_cnt : 0UL );
 
     *used_slots = p->head_cur - p->tail_cur;
@@ -461,7 +473,7 @@ fd_gui_store_free_region_cnt( fd_gui_store_t const * db ) {
 ulong
 fd_gui_store_shared_free_region_cnt( fd_gui_store_t const * db ) {
   if( FD_UNLIKELY( !db->super ) ) return 0UL;
-  return fd_gui_store_freelist_cnt( db->freelist ) - db->reserved;
+  return fd_gui_store_shared_free( db );
 }
 
 int
@@ -476,6 +488,22 @@ fd_gui_store_ring_head_limit( fd_gui_store_t const *      db,
                               fd_gui_store_ring_t const * p ) {
   fd_gui_store_ring_rt_t const * rt = &db->ring_rt[ ring_idx ];
   return ( rt->reg_base + rt->reg_cnt )*p->region_capacity;
+}
+
+/* fd_gui_store_disk_full stops the file from growing.  The popped
+   region that failed to allocate is already off the free list. */
+
+static void
+fd_gui_store_disk_full( fd_gui_store_t * db ) {
+  db->disk_full = 1;
+  ulong   cnt  = fd_gui_store_freelist_cnt( db->freelist );
+  ulong * keep = db->region_age + db->region_cnt; /* scratch, see fd_gui_store_footprint */
+  ulong   n    = 0UL;
+  for( ulong i=0UL; i<cnt; i++ ) {
+    ulong id = fd_gui_store_freelist_pop( db->freelist );
+    if( db->super->data_off + ( id + 1UL )*db->super->region_sz<=db->file_sz ) keep[ n++ ] = id;
+  }
+  while( n ) fd_gui_store_freelist_push( db->freelist, keep[ --n ] );
 }
 
 static int
@@ -494,10 +522,15 @@ fd_gui_store_region_grow( fd_gui_store_t * db, ulong ring_idx ) {
   if( region_end>db->file_sz ) {
     ulong grow_sz = region_end - db->file_sz;
     if( FD_UNLIKELY( fallocate( db->fd, 0, (off_t)db->file_sz, (off_t)grow_sz ) ) ) {
-      /* roll back the claim */
+      /* Out of disk (or another allocation error).  Roll back the
+         claim and stop growing the file: drop every free region past
+         the allocated length so later claims only reuse allocated
+         regions, and writers evict old records instead of retrying. */
       rt->reg_cnt--;
-      fd_gui_store_freelist_push( db->freelist, region_id );
-      FD_LOG_WARNING(( "fd_gui_store: fallocate grow to %lu failed (%d-%s)", region_end, errno, fd_io_strerror( errno ) ));
+      FD_LOG_WARNING(( "fd_gui_store: fallocate grow to %lu bytes failed (%d-%s); the database stays at %lu bytes "
+                       "and evicts older records from now on.  Free disk space or lower [tiles.gui.db_size_gib].",
+                       region_end, errno, fd_io_strerror( errno ), db->file_sz ));
+      fd_gui_store_disk_full( db );
       return 0;
     }
     db->file_sz = region_end;

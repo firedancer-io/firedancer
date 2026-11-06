@@ -26,7 +26,10 @@
    regions are claimed/released on demand from a shared LIFO free list
    (so a given ring has composite regions that are generally
    discontiguous) and the file is allocated up to the highest claimed
-   region with fallocate as needed, never exceeding size_bytes.  Region
+   region with fallocate as needed, never exceeding size_bytes.  If the
+   disk fills up, the store stops growing: later claims only reuse
+   regions already allocated, so writers evict old records instead of
+   failing.  Region
    ownership and the free list are in-memory; only the superblock
    persists.
 
@@ -95,8 +98,10 @@ typedef struct fd_gui_store_private fd_gui_store_t;
    their metadata in the value), so FD_GUI_STORE_MAX_REC_SZ is the whole
    region size.  Callers that know their record types at compile time
    should static-assert sizeof(their largest record) <=
-   FD_GUI_STORE_MAX_REC_SZ. */
-#define FD_GUI_STORE_REGION_SZ  (40UL<<20)
+   FD_GUI_STORE_MAX_REC_SZ.  96 MiB fits the GUI's ~84 MiB timeline
+   day record (including the vote latency and stake tiers) with ~12 MiB
+   of headroom for further day fields. */
+#define FD_GUI_STORE_REGION_SZ  (96UL<<20)
 #define FD_GUI_STORE_MAX_REC_SZ (FD_GUI_STORE_REGION_SZ)
 
 /* Each ring has a protected rolling base of desc->base_regions (>=1)

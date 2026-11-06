@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <signal.h>
+#include <sys/resource.h>
 
 /* DBs for the test. */
 #define DB_ENT8  (0UL)  /* entity, 8-byte key  (key + payload)          */
@@ -1019,6 +1021,54 @@ test_private_index_budget( void ) {
   FD_LOG_NOTICE(( "test_private_index_budget: ok" ));
 }
 
+/* test_disk_full checks that running out of disk while growing the
+   file fails gracefully: the claim is refused (MAP_FULL, so the caller
+   evicts), the file stops growing for good, and space returned by
+   eviction is reused.  A file size limit stands in for a full disk. */
+static void
+test_disk_full( void ) {
+  char path[ 128 ]; mk_path( path, sizeof(path) );
+  cleanup( path );
+  ulong size = fd_gui_store_min_size( DB_CNT, descs ) + 16UL*FD_GUI_STORE_REGION_SZ;
+  fd_gui_store_t * db = db_open( path, size );
+  ulong file0 = fd_gui_store_file_sz( db );
+
+  struct rlimit old;
+  FD_TEST( !getrlimit( RLIMIT_FSIZE, &old ) );
+  struct rlimit lim = old;
+  ulong limit = file0 + FD_GUI_STORE_REGION_SZ + FD_GUI_STORE_REGION_SZ/2UL; /* room for one region */
+  lim.rlim_cur = (rlim_t)limit;
+  FD_TEST( !setrlimit( RLIMIT_FSIZE, &lim ) );
+  void (*old_handler)( int ) = signal( SIGXFSZ, SIG_IGN );
+
+  ulong i = 0UL;
+  for(;;) {
+    int rc = entbig_put( db, i, (uchar)i );
+    if( rc==FD_GUI_STORE_MAP_FULL ) break;
+    FD_TEST( rc==FD_GUI_STORE_SUCCESS );
+    i++;
+  }
+  ulong file1 = fd_gui_store_file_sz( db );
+  FD_TEST( file1>file0 && file1<=limit );
+  FD_TEST( !fd_gui_store_free_region_cnt( db ) ); /* free regions past the file were dropped */
+
+  /* Full stays full without retrying the allocation ... */
+  FD_TEST( entbig_put( db, i, (uchar)i )==FD_GUI_STORE_MAP_FULL );
+  FD_TEST( fd_gui_store_file_sz( db )==file1 );
+
+  /* ... and evicting old records makes room within the file. */
+  FD_TEST( fd_gui_store_reclaim( db, DB_ENTBIG, ULONG_MAX, NULL, NULL ) );
+  FD_TEST( fd_gui_store_free_region_cnt( db ) );
+  FD_TEST( entbig_put( db, i, (uchar)i )==FD_GUI_STORE_SUCCESS );
+  FD_TEST( fd_gui_store_file_sz( db )==file1 );
+
+  signal( SIGXFSZ, old_handler );
+  FD_TEST( !setrlimit( RLIMIT_FSIZE, &old ) );
+  db_close( db );
+  cleanup( path );
+  FD_LOG_NOTICE(( "test_disk_full: ok" ));
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -1043,6 +1093,7 @@ main( int     argc,
   test_protected_bases( 2UL );
   test_per_ring_bases();
   test_private_index_budget();
+  test_disk_full();
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();
