@@ -64,37 +64,37 @@ privileges if it needs to actually change something.
 ## iavf
 The iavf provider uses one SR-IOV Virtual Function (VF) per Physical
 Function (PF) on `[net.interface]`. This stage only runs when `[net.provider]`
-is `iavf`. The PFs must use Intel `ice` or `i40e` drivers, SR-IOV and IOMMU
-must be enabled in the system's BIOS, with Virtualization Mode set to SR-IOV
-in the NIC's BIOS section.
+is `iavf` or if `auto` selects `iavf`. The PFs must use Intel `ice` or `i40e`
+drivers, SR-IOV and IOMMU must be enabled in the system's BIOS, with
+Virtualization Mode set to SR-IOV in the NIC's BIOS section, on some
+systems this is not the default.
 
-`init` loads the `vfio-pci` kernel module if needed, then reuses the
-highest index VF bound to `vfio-pci`. If VFs exist but none are bound
-to `vfio-pci`, init fails. If no VFs exist, it creates VF 0 and binds it
-to `vfio-pci`.
-It assigns the MAC address of `[net.interface]`
-to each VF used (this leads to all RX being sent to both the PF and VF,
-Firedancer adds drop rules on the PF so it processes less unnecessary FD packets),
-disables spoof checking and trust, and sets automatic link state. Repeated
-init does not add excess VFs.
+The iavf configure stage loads the `vfio-pci` kernel module if it's not
+already loaded. `[net.iavf.vf_index]` decides the VF index iavf should use
+on every PF in use by Firedancer. If set to `0` (the default), the
+stage creates one VF on each PF that has no VFs and binds these new VFs
+to `vfio-pci`. For a non-zero vf_index, it is up to the operator to
+create the necessary number of VFs and bind the vf_index VF to `vfio-pci`.
 
-The stage clears all existing PF ntuple rules and installs UDP port based
-drop rules for Firedancer's ports so unnecessary packets are not processed
-by the normal kernel (would otherwise waste CPU resources).
+This stage assigns the MAC address of `[net.interface]` to each VF used
+(this leads to all RX being sent to both the PF and VF, Firedancer adds
+drop rules on the PF so it processes less unnecessary FD packets),
+disables spoof checking and trust, and sets automatic link state.
+Before adding its own PF ntuple rules it clears all existing ntuple
+rules on the PFs which will be used.
 
 Changing VFs or PF filters requires root privileges. `CAP_SYS_MODULE`
-is also required when loading `vfio-pci`. If already configured, `init`
-does nothing. The `check` mode requires no privileges and makes no changes.
+is also required when loading `vfio-pci`.
 
-`fini` clears PF's ntuple rules and removes VF 0 if its PF has
-exactly one VF (PFs with multiple VFs retain all of them), it does not
+`fini` clears PF's ntuple rules and removes VF 0 if `net.iavf.vf_index` is 0
+and its PF has exactly one VF (PFs with multiple VFs retain all of them), it does not
 unload `vfio-pci`.
 
 ## mlx5
 The mlx5 network provider sets up the network device through the
 `/dev/infiniband/uverbs*` devices, which are provided by the `ib_uverbs`
 kernel module. The module is not always loaded at boot. This stage only
-runs when `[net.provider]` is `mlx5`.
+runs when `[net.provider]` is `mlx5` or if `auto` selects `mlx5`.
 
 If the uverbs interface is unavailable, the stage runs
 `modprobe ib_uverbs` to load the module. If the interface is still unavailable

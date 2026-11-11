@@ -1514,6 +1514,18 @@ telemetry = true
     # This section contains Intel i40e/ice specific network
     # configuration. Only active if [net.provider] is set to "iavf".
     [net.iavf]
+        # This option sets the VF (Virtual Function) index iavf should use
+        # on each PF (Physical Function) and is only relevant to operators
+        # who use VFs.
+        #
+        # If this option is set to 0 (the default), the iavf configure
+        # stage creates one VF on each PF that has no VFs currently
+        # (ie has sriov_numvfs = 0) and binds these new VFs to vfio-pci.
+        #
+        # If VFs already exist on a PF, the VF at `vf_index` must be
+        # manually created and bound to vfio-pci before configuring iavf.
+        vf_index = 0
+
         # Controls the depths of receive (RX) and transmit (TX) queues.
         # Queue depth values must be a power of two. The highest allowed
         # rx/tx_queue_size is 4096 due to Intel queue limits.
