@@ -1,8 +1,10 @@
 # Bundle tile
 
 The bundle tile (`fd_bundle_tile.c`) owns tile lifecycle, epoll/stem
-scheduling, keyguard/keyswitch integration, sleep-mode gating, and
-publishing received packets/bundles downstream to `verify`.
+scheduling, keyguard/keyswitch integration, sleep-mode gating,
+leader-state tracking, dynamic TPU/shred updates (`bundle_gossip`,
+`bundle_shred`), and publishing received packets/bundles downstream to
+`verify` and `pack`.
 
 Bundle DNS requires an IPv4 nameserver.  The tile reads up to three
 IPv4 nameservers from `/etc/resolv.conf` at startup.  Restart the

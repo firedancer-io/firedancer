@@ -12,7 +12,7 @@
    or knowingly skipped) before the constant is bumped.  String keys of
    the user's own file are separately forced through the classification
    lists below. */
-FD_STATIC_ASSERT( sizeof(fd_config_t)==24464624UL, update_fd_config_to_json_for_the_layout_change );
+FD_STATIC_ASSERT( sizeof(fd_config_t)==24465232UL, update_fd_config_to_json_for_the_layout_change );
 
 #define REDACTED "[redacted]"
 
@@ -128,6 +128,8 @@ static char const * const jw_redacted_keys[] = {
   "net.bind_address",
   "tiles.quic.ssl_key_log_file",
   "tiles.bundle.url",
+  "tiles.bundle.block_engine.url",
+  "tiles.bundle.block_engine.harmonic.relayer_url",
   "tiles.event.url",
   "tiles.shred.additional_shred_destinations_retransmit",
   "tiles.shred.additional_shred_destinations_leader",
@@ -164,6 +166,8 @@ static char const * const jw_reported_keys[] = {
   "net.xdp.rss_queue_mode",
   "net.xdp.listen_gre",
   "net.xdp.native_bond",
+  "tiles.bundle.block_engine.protocol",
+  "tiles.bundle.block_engine.harmonic.strategy",
   "tiles.bundle.tls_domain_name",
   "tiles.bundle.tip_distribution_program_addr",
   "tiles.bundle.tip_payment_program_addr",
@@ -594,6 +598,18 @@ fd_config_to_json( fd_config_t const * config,
       jw_ulong( &w, "commission_bps",                config->tiles.bundle.commission_bps );
       jw_ulong( &w, "keepalive_interval_millis",     config->tiles.bundle.keepalive_interval_millis );
       jw_bool ( &w, "tls_cert_verify",               config->tiles.bundle.tls_cert_verify );
+      jw_obj_open( &w, "block_engine" );
+        jw_url  ( &w, "url",                         config->tiles.bundle.block_engine.url );
+        jw_str  ( &w, "protocol",                    config->tiles.bundle.block_engine.protocol );
+        jw_bool ( &w, "advertise_tpu",               config->tiles.bundle.block_engine.advertise_tpu );
+        jw_bool ( &w, "forward_shreds",              config->tiles.bundle.block_engine.forward_shreds );
+        jw_ulong( &w, "pack_local_remaining_millis", config->tiles.bundle.block_engine.pack_local_remaining_millis );
+        jw_ulong( &w, "pack_local_remaining_cus",    config->tiles.bundle.block_engine.pack_local_remaining_cus );
+        jw_obj_open( &w, "harmonic" );
+          jw_url( &w, "relayer_url", config->tiles.bundle.block_engine.harmonic.relayer_url );
+          jw_str( &w, "strategy",    config->tiles.bundle.block_engine.harmonic.strategy    );
+        jw_obj_close( &w );
+      jw_obj_close( &w );
     jw_obj_close( &w );
     jw_obj_open( &w, "pack" );
       jw_ulong( &w, "max_pending_transactions", config->tiles.pack.max_pending_transactions );

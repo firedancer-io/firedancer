@@ -5,6 +5,7 @@
 #include "fd_bundle_tile.h"
 #include "fd_keepalive.h"
 #include "../fd_clock_tile.h"
+#include "../tiles.h"
 #include "../stem/fd_stem.h"
 #include "../keyguard/fd_keyswitch.h"
 #include "../keyguard/fd_keyguard_client.h"
@@ -98,6 +99,10 @@ struct fd_bundle_sock {
   uint backoff_iter;
   long backoff_until;
   long backoff_reset;
+
+  /* Connection status logging */
+  uchar status_logged;
+  long  last_status_log_nanos;
 };
 typedef struct fd_bundle_sock fd_bundle_sock_t;
 
@@ -191,16 +196,35 @@ struct fd_bundle_tile {
   /* App metrics */
   fd_bundle_metrics_t metrics;
 
+  /* Shared with pack: 1 when the block engine is connected, 0 otherwise
+     (NULL if no block engine is configured). */
+  ulong * active_fseq;
+
+  /* TPU to advertise in gossip (zero = use our local TPU).  tpu_dirty
+     is set until after_credit publishes the update on bundle_gossip. */
+  fd_bundle_tpu_t     tpu_advertised;
+  uchar               tpu_dirty;
+  fd_bundle_out_ctx_t tpu_out;
+
+  /* Extra shred destinations to forward to (empty = none).  shred_dirty
+     is set until after_credit publishes the update on bundle_shred. */
+  fd_bundle_shred_dests_t shreds_forwarded;
+  uchar                   shred_dirty;
+  fd_bundle_out_ctx_t     shred_out;
+
   /* Check engine light */
   uchar bundle_status_recent;  /* most recently observed 'check engine light' */
   uchar bundle_status_plugin;  /* last 'plugin' update written */
-  uchar bundle_status_logged;
   long  last_bundle_status_log_nanos;
 
   ulong next_leader_slot; /* from replay became leader and next leader messages, or ULONG_MAX */
   ulong reset_slot;       /* from replay became leader and next leader messages, or ULONG_MAX */
   int   sleep_mode;       /* 1 means sleeping, 0 means connecting/connected */
   long  sleep_check_ns;   /* next wallclock time to re-evaluate sleeping */
+
+  /* Leader state from pack (slot == ULONG_MAX until leader) */
+  fd_pack_leader_state_t leader_state[1];
+  fd_pack_leader_state_t leader_state_staged[1];
 
   fd_clock_tile_t clock[1]; /* fast wallclock-ns source for fd_bundle_now */
   int   halt_signing;     /* 1 means signing is halted, 0 means signing is not halted */
@@ -209,12 +233,13 @@ struct fd_bundle_tile {
   ulong next_leader_slot_staged;
   ulong reset_slot_staged;
 
-  int   in_kind[ 64 ];
+  int has_replay_in;
   struct {
+    int         kind;
     fd_wksp_t * mem;
     ulong       chunk0;
     ulong       wmark;
-  } replay_in;
+  } in[ 64 ];
 };
 typedef struct fd_bundle_tile fd_bundle_tile_t;
 
@@ -346,6 +371,39 @@ void
 fd_bundle_handle_builder_fee_info( fd_bundle_tile_t *    ctx,
                                    fd_bundle_builder_t * builder,
                                    fd_pb_inbuf_t         in );
+
+struct fd_bundle_batch {
+  ulong txn_cnt; /* transactions seen, including dropped ones */
+  uchar atomic;  /* 1 for revert-protected bundle, 0 for single txn */
+  uchar invalid; /* dropped on publish */
+  struct {
+    void const * data; /* in the message being decoded */
+    ulong        data_sz;
+    uint         source_ipv4;
+  } txn[ FD_BUNDLE_CLIENT_MAX_TXN_PER_BUNDLE ];
+};
+typedef struct fd_bundle_batch fd_bundle_batch_t;
+
+void
+fd_bundle_batch_push( fd_bundle_batch_t * batch,
+                      void const *        txn,
+                      ulong               txn_sz,
+                      uint                source_ipv4 );
+
+/* Returns the bundle ID, or 0 if the batch was dropped. */
+ulong
+fd_bundle_batch_publish( fd_bundle_tile_t *          ctx,
+                         fd_bundle_builder_t const * builder,
+                         fd_bundle_batch_t const *   batch,
+                         int                         is_engine,
+                         ulong                       min_slot,
+                         ulong                       max_slot );
+
+int
+fd_bundle_client_set_builder( fd_bundle_tile_t *    ctx,
+                              fd_bundle_builder_t * builder,
+                              char const *          pubkey,
+                              ulong                 commission );
 
 /* gRPC callbacks for the Jito client. */
 

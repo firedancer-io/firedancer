@@ -1697,24 +1697,21 @@ telemetry = true
         # in 1 GiB of memory using a single gigantic page.
         signature_cache_size = 33554430
 
-    # The bundle tile receives bundles from a block producer remote
-    # endpoint and forwards them for execution to pack.
+    # The bundle tile receives bundles and transactions from a block
+    # producer remote endpoint and forwards them for execution to pack.
     [tiles.bundle]
         # True if a bundle tile should be enabled, which receives
-        # bundles from a remote block engine and forwards them for
-        # atomic execution to the pack tile.
+        # transactions, bundles, and/or ordered blocks from a remote
+        # bundle engine or block engine and forwards them for execution
+        # to the pack tile.
         enabled = false
 
-        # The URL of the block engine to receive blocks from.
+        # URL of the bundle engine.  When the tile is enabled, set this
+        # URL, block_engine.url, or both.
         url = ""
 
-        # The domain name of the TLS certificate to use when verifying
-        # the peer.  If none is provided, the domain from the URL above
-        # will be used by default.
-        #
-        # This is only needed in special cases where the block engine
-        # peer presents a certificate for a different domain that where
-        # it is being accessed.
+        # Domain name to use when verifying the bundle engine's TLS
+        # certificate.  Defaults to the domain in the bundle engine URL.
         tls_domain_name = ""
 
         # The tip distribution program is used to control the
@@ -1756,6 +1753,60 @@ telemetry = true
         # specifies https.  To disable certificate verification, set
         # this option to 'false'.
         tls_cert_verify = true
+
+        # Configuration for a block engine.
+        [tiles.bundle.block_engine]
+            # The selected block engine protocol.  One of: "harmonic",
+            # "bam".  A block engine will not be connected if left
+            # blank.
+            protocol = ""
+
+            # URL of the block engine to receive ordered blocks from.
+            # Requires protocol to be set.
+            url = ""
+
+            # True to override the gossip advertised TPU with the one
+            # offered by the relayer or block engine.  Transactions can
+            # still be sent to the validator's TPU and the vote TPU
+            # stays unchanged.
+            advertise_tpu = false
+
+            # True to forward leader-produced shreds to block-engine
+            # provided addresses.
+            forward_shreds = false
+
+            # At the end of the last slot in a leader slot rotation, the
+            # validator may pack blocks with locally received
+            # transactions.  A block is considered to be at its end
+            # based on how much space (in compute units) is left or how
+            # much time is left at the block.  0 disables either one or
+            # both of these thresholds.
+
+            # Start packing local transactions when this many
+            # milliseconds or less remain in the final leader block.
+            pack_local_remaining_millis = 0
+
+            # Start packing local transactions when fewer than this many
+            # compute units remain in the final leader block.
+            pack_local_remaining_cus = 0
+
+            # Harmonic-specific block engine configuration
+            [tiles.bundle.block_engine.harmonic]
+                # The URL of a relayer, connected at the same time as
+                # the servers above.  The relayer offers a TPU for
+                # gossip to advertise, and forwards the transactions
+                # sent to it.  Empty for none.
+                relayer_url = ""
+
+                # The scheduling strategy run by the block engine.
+                #
+                #   "fba"  - Frequent batch auction: discrete batches
+                #            ordered by priority fees and tips
+                #   "fifo" - First-in, first-out: arrival order, without
+                #            fee or tip influence
+                #   "mrev" - Maximum revenue: continuous streaming with
+                #            revenue-prioritizing selection
+                strategy = "fba"
 
     # The pack tile takes incoming transactions that have been verified
     # by the verify tile and then deduplicated, and attempts to order

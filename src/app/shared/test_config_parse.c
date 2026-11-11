@@ -180,10 +180,20 @@ main( int     argc,
                                 "servers = [\"%s\"]\n"
                                 "[tiles.bundle]\n"
                                 "url = \"%s\"\n"
+                                "[tiles.bundle.block_engine]\n"
+                                "url = \"%s\"\n"
+                                "protocol = \"harmonic\"\n"
+                                "advertise_tpu = true\n"
+                                "forward_shreds = true\n"
+                                "pack_local_remaining_millis = 75\n"
+                                "pack_local_remaining_cus = 8000000\n"
+                                "[tiles.bundle.block_engine.harmonic]\n"
+                                "relayer_url = \"%s\"\n"
+                                "strategy = \"mrev\"\n"
                                 "[tiles.shred]\n"
                                 "additional_shred_destinations_retransmit = [\"%s\"]\n"
                                 "additional_shred_destinations_leader = [\"%s\"]\n",
-                                endpoint, endpoint, endpoint+8UL, endpoint+8UL ) );
+                                endpoint, endpoint, endpoint, endpoint, endpoint+8UL, endpoint+8UL ) );
 
   memset( config, 0, sizeof(config_t) );
   pod = fd_pod_join( fd_pod_new( pod_mem, sizeof(pod_mem) ) );
@@ -192,6 +202,14 @@ main( int     argc,
   FD_TEST( config->firedancer.snapshots.sources.servers_cnt==1UL );
   FD_TEST( !strcmp( config->firedancer.snapshots.sources.servers[0], endpoint ) );
   FD_TEST( !strcmp( config->tiles.bundle.url, endpoint ) );
+  FD_TEST( !strcmp( config->tiles.bundle.block_engine.url, endpoint ) );
+  FD_TEST( !strcmp( config->tiles.bundle.block_engine.protocol, "harmonic" ) );
+  FD_TEST( config->tiles.bundle.block_engine.advertise_tpu );
+  FD_TEST( config->tiles.bundle.block_engine.forward_shreds );
+  FD_TEST( config->tiles.bundle.block_engine.pack_local_remaining_millis==75UL );
+  FD_TEST( config->tiles.bundle.block_engine.pack_local_remaining_cus==8000000UL );
+  FD_TEST( !strcmp( config->tiles.bundle.block_engine.harmonic.relayer_url, endpoint ) );
+  FD_TEST( !strcmp( config->tiles.bundle.block_engine.harmonic.strategy, "mrev" ) );
   FD_TEST( config->tiles.shred.additional_shred_destinations_retransmit_cnt==1UL &&
            !strcmp( config->tiles.shred.additional_shred_destinations_retransmit[ 0 ], endpoint+8UL ) );
   FD_TEST( config->tiles.shred.additional_shred_destinations_leader_cnt==1UL &&
