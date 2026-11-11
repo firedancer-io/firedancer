@@ -27,6 +27,7 @@
 #include "../../disco/stem/fd_stem.h"
 #include "../../flamenco/accdb/fd_accdb.h"
 #include "../../disco/events/generated/fd_event_gen.h"
+#include "../genesis/fd_genesi_tile.h"
 
 #include <linux/futex.h>
 #include "generated/fd_snapin_tile_seccomp.h"
@@ -216,6 +217,7 @@ struct fd_snapin_lead {
     int manifest_done;
     int status_cache_done;
     int manifest_processed;
+    int manifest_pending;
   } flags;
 
   ulong advertised_slot;
@@ -225,6 +227,8 @@ struct fd_snapin_lead {
   fd_epoch_schedule_t epoch_schedule;
 
   ulong full_genesis_creation_time_seconds;
+  int   has_genesis;
+  ulong genesis_creation_time_seconds; /* from the local genesis */
   uchar advertised_hash[ FD_HASH_FOOTPRINT ];
 
   ulong manifest_capitalization; /* capitalization according to the current snapshot manifest */
@@ -304,6 +308,7 @@ struct fd_snapin_tile {
 
   ulong tile_idx;           /* tile kind ID */
   ulong lane_cnt;
+  ulong genesis_in_idx;     /* ULONG_MAX if none, else lane_cnt */
   ulong expected_frame;
   ulong pending_control;    /* control message expected from snapdc tiles */
   uchar control_seen[ FD_TOPO_MAX_TILE_IN_LINKS ];
@@ -1209,6 +1214,34 @@ populate_txncache( fd_snapin_tile_t *                     ctx,
   return 0;
 }
 
+/* verify_genesis rejects a snapshot from another cluster so snapct
+   retries with a different peer, rather than replay aborting. */
+
+static int
+verify_genesis( fd_snapin_tile_t const * ctx,
+                ulong                    creation_time_seconds ) {
+  if( FD_LIKELY( !ctx->lead.has_genesis || creation_time_seconds==ctx->lead.genesis_creation_time_seconds ) ) return 0;
+  FD_LOG_WARNING(( "snapshot is for a different cluster: snapshot genesis time %lu does not match local genesis time %lu",
+                   creation_time_seconds, ctx->lead.genesis_creation_time_seconds ));
+  return -1;
+}
+
+static void
+publish_manifest( fd_snapin_tile_t *  ctx,
+                  fd_stem_context_t * stem ) {
+  fd_snapshot_manifest_t const * manifest = fd_chunk_to_laddr_const( ctx->lead.manifest_out.mem, ctx->lead.manifest_out.chunk );
+  if( FD_UNLIKELY( verify_genesis( ctx, manifest->creation_time_seconds ) ) ) {
+    transition_malformed( ctx, stem );
+    return;
+  }
+
+  ulong sig = ctx->full ? fd_ssmsg_sig( FD_SSMSG_MANIFEST_FULL ) :
+                          fd_ssmsg_sig( FD_SSMSG_MANIFEST_INCREMENTAL );
+  /* sizeof(fd_snapshot_manifest_t) exceeds USHORT_MAX, so sz is 0 */
+  fd_stem_publish( stem, ctx->lead.manifest_out.idx, sig, ctx->lead.manifest_out.chunk, 0UL, 0UL, 0UL, 0UL );
+  ctx->lead.manifest_out.chunk = fd_dcache_compact_next( ctx->lead.manifest_out.chunk, sizeof(fd_snapshot_manifest_t), ctx->lead.manifest_out.chunk0, ctx->lead.manifest_out.wmark );
+}
+
 static void
 process_manifest( fd_snapin_tile_t *  ctx,
                   fd_stem_context_t * stem ) {
@@ -1219,6 +1252,11 @@ process_manifest( fd_snapin_tile_t *  ctx,
        https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/snapshot_bank_utils.rs#L472 */
     FD_LOG_WARNING(( "snapshot manifest bank slot %lu does not match advertised slot %lu from snapshot peer",
                      manifest->slot, ctx->lead.advertised_slot ));
+    transition_malformed( ctx, stem );
+    return;
+  }
+
+  if( FD_UNLIKELY( verify_genesis( ctx, manifest->creation_time_seconds ) ) ) {
     transition_malformed( ctx, stem );
     return;
   }
@@ -1356,11 +1394,14 @@ process_manifest( fd_snapin_tile_t *  ctx,
   manifest->accdb_fork_id    = fd_ushort_if( ctx->full, ctx->lead.accdb_root_fork_id.val, ctx->lead.accdb_incr_fork_id.val );
   manifest->txncache_fork_id = ctx->lead.txncache_root_fork_id.val;
 
-  ulong sig = ctx->full ? fd_ssmsg_sig( FD_SSMSG_MANIFEST_FULL ) :
-                          fd_ssmsg_sig( FD_SSMSG_MANIFEST_INCREMENTAL );
-  /* sizeof(fd_snapshot_manifest_t) exceeds USHORT_MAX, so sz is 0 */
-  fd_stem_publish( stem, ctx->lead.manifest_out.idx, sig, ctx->lead.manifest_out.chunk, 0UL, 0UL, 0UL, 0UL );
-  ctx->lead.manifest_out.chunk = fd_dcache_compact_next( ctx->lead.manifest_out.chunk, sizeof(fd_snapshot_manifest_t), ctx->lead.manifest_out.chunk0, ctx->lead.manifest_out.wmark );
+  /* Defer publication until genesis arrives so replay never observes
+     a manifest from a foreign cluster. */
+  if( FD_UNLIKELY( ctx->genesis_in_idx!=ULONG_MAX && !ctx->lead.has_genesis ) ) {
+    ctx->lead.flags.manifest_pending = 1;
+    return;
+  }
+
+  publish_manifest( ctx, stem );
 }
 
 static void
@@ -2072,6 +2113,8 @@ handle_control_frag( fd_snapin_tile_t *  ctx,
       /* Tile 0 only. */
       if( FD_LIKELY( !is_lead( ctx ) ) ) break;
 
+      FD_TEST( !ctx->lead.flags.manifest_pending );
+
       /* FINI acks make shared data stable. */
       if( FD_UNLIKELY( verify_sysvars( ctx ) ) ) {
         FD_LOG_WARNING(( "sysvar verification failed for full snapshot" ));
@@ -2097,6 +2140,8 @@ handle_control_frag( fd_snapin_tile_t *  ctx,
       FD_TEST( ctx->state==FD_SNAPSHOT_STATE_FINISHING );
       ctx->state = FD_SNAPSHOT_STATE_IDLE;
       if( FD_LIKELY( !is_lead( ctx ) ) ) break;
+
+      FD_TEST( !ctx->lead.flags.manifest_pending );
 
       if( FD_UNLIKELY( verify_sysvars( ctx ) ) ) {
         if( ctx->full ) FD_LOG_WARNING(( "sysvar verification failed for full snapshot" ));
@@ -2166,6 +2211,7 @@ handle_control_frag( fd_snapin_tile_t *  ctx,
           ctx->lead.accdb_incr_fork_id = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
         }
         ctx->lead.init_completed = 0;
+        ctx->lead.flags.manifest_pending = 0;
       }
 
       ctx->state = FD_SNAPSHOT_STATE_IDLE;
@@ -2206,11 +2252,18 @@ before_frag( fd_snapin_tile_t * ctx,
              ulong              in_idx,
              ulong              seq    FD_PARAM_UNUSED,
              ulong              sig ) {
+  if( FD_UNLIKELY( in_idx==ctx->genesis_in_idx ) ) return 0;
+
   /* If we're currently in ERROR state we should only process FAIL
      control frags */
   if( FD_UNLIKELY( ctx->state==FD_SNAPSHOT_STATE_ERROR ) ) {
     return sig!=FD_SNAPSHOT_MSG_CTRL_FAIL;
   }
+
+  /* Hold NEXT and DONE until genesis is known so a pending manifest
+     can be verified and published (or rejected) before advancing. */
+  if( FD_UNLIKELY( ( sig==FD_SNAPSHOT_MSG_CTRL_NEXT || sig==FD_SNAPSHOT_MSG_CTRL_DONE ) &&
+                   ctx->genesis_in_idx!=ULONG_MAX && !ctx->lead.has_genesis ) ) return -1;
 
   if( FD_UNLIKELY( sig==FD_SNAPSHOT_MSG_CTRL_ERROR ) ) {
     return 0;
@@ -2307,6 +2360,22 @@ returnable_frag( fd_snapin_tile_t *  ctx,
                  fd_stem_context_t * stem ) {
   FD_TEST( ctx->state!=FD_SNAPSHOT_STATE_SHUTDOWN );
 
+  if( FD_UNLIKELY( in_idx==ctx->genesis_in_idx ) ) {
+    /* genesi_out encodes the message length in sig (with sz==0). */
+    if( FD_UNLIKELY( chunk<ctx->in[ in_idx ].chunk0 || chunk>ctx->in[ in_idx ].wmark || sig<sizeof(fd_genesis_meta_t) || sig>ctx->in[ in_idx ].mtu ) )
+      FD_LOG_CRIT(( "chunk %lu %lu corrupt, not in range [%lu,%lu]", chunk, sig, ctx->in[ in_idx ].chunk0, ctx->in[ in_idx ].wmark ));
+    fd_genesis_meta_t const * meta = fd_chunk_to_laddr_const( ctx->in[ in_idx ].wksp, chunk );
+    ctx->lead.has_genesis                   = 1;
+    ctx->lead.genesis_creation_time_seconds = meta->creation_time_seconds;
+    if( FD_UNLIKELY( ctx->lead.flags.manifest_pending ) ) {
+      ctx->lead.flags.manifest_pending = 0;
+      if( FD_LIKELY( ctx->state==FD_SNAPSHOT_STATE_PROCESSING || ctx->state==FD_SNAPSHOT_STATE_FINISHING ) ) {
+        publish_manifest( ctx, stem );
+      }
+    }
+    return 0;
+  }
+
   if( FD_LIKELY( fd_snapdc_sig_type( sig )==FD_SNAPSHOT_MSG_DATA ) ) return handle_lane_data_frag( ctx, stem, in_idx, chunk, sz, ctl );
   else                                                               handle_control_barrier( ctx, stem, in_idx, sig, chunk, sz );
 
@@ -2389,7 +2458,10 @@ unprivileged_init( fd_topo_t const *      topo,
 
   ctx->full     = 1;
   ctx->state    = FD_SNAPSHOT_STATE_IDLE;
-  ctx->lane_cnt = tile->in_cnt;
+  ctx->genesis_in_idx = fd_topo_find_tile_in_link( topo, tile, "genesi_out", 0UL );
+  ctx->lane_cnt = tile->in_cnt - (ctx->genesis_in_idx!=ULONG_MAX);
+  if( FD_UNLIKELY( ctx->genesis_in_idx!=ULONG_MAX && ( !is_lead( ctx ) || ctx->genesis_in_idx!=ctx->lane_cnt ) ) )
+    FD_LOG_ERR(( "genesi_out must be the last input of " NAME ":0" ));
   clear_control_barrier( ctx );
   fd_memset( &ctx->metrics, 0, sizeof(ctx->metrics) );
   fd_histf_join( fd_metrics_histf_new_ns( ctx->metrics.disk_write_duration, FD_MHIST_EDGES_NS( SNAPIN, DISK_WRITE_DURATION_NANOS ) ) );
@@ -2415,10 +2487,12 @@ unprivileged_init( fd_topo_t const *      topo,
 
   ctx->gui_out = out1( topo, tile, "snapin_gui", ctx->tile_idx );
 
-  for( ulong i=0UL; i<ctx->lane_cnt; i++ ) {
+  for( ulong i=0UL; i<tile->in_cnt; i++ ) {
     fd_topo_link_t const * in_link = &topo->links[ tile->in_link_id[ i ] ];
-    FD_TEST( 0==strcmp( in_link->name, "snapdc_in" ) );
-    FD_TEST( in_link->kind_id==i );
+    if( i<ctx->lane_cnt ) {
+      FD_TEST( 0==strcmp( in_link->name, "snapdc_in" ) );
+      FD_TEST( in_link->kind_id==i );
+    }
     fd_topo_wksp_t const * in_wksp = &topo->workspaces[ topo->objs[ in_link->dcache_obj_id ].wksp_id ];
     ctx->in[ i ].wksp   = in_wksp->wksp;
     ctx->in[ i ].chunk0 = fd_dcache_compact_chunk0( ctx->in[ i ].wksp, in_link->dcache );
