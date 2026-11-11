@@ -24,7 +24,7 @@
    topology. */
 #define FD_TOPO_MAX_TILE_IN_LINKS  ( 256UL)
 /* Maximum number of links that a tile may write to. */
-#define FD_TOPO_MAX_TILE_OUT_LINKS (  64UL)
+#define FD_TOPO_MAX_TILE_OUT_LINKS ( 128UL)
 /* Maximum number of objects that a tile can use. */
 #define FD_TOPO_MAX_TILE_OBJS      (1024UL)
 
@@ -346,9 +346,9 @@ struct fd_topo_tile {
 
     struct {
       char  url[ FD_URL_MAX ];
-      ulong url_len;
       char  sni[ FD_SNI_BUF_MAX ];
-      ulong sni_len;
+      char  block_engine_url[ FD_URL_MAX ];
+      int   block_engine_protocol; /* FD_BUNDLE_PROTOCOL_* */
       char  identity_key_path[ PATH_MAX ];
       char  key_log_path[ PATH_MAX ];
       ulong keepalive_interval_nanos;
@@ -383,6 +383,8 @@ struct fd_topo_tile {
       ulong bench_max_shreds_per_block; /* [development.bench], floors the leader's per-slot shred limit */
       int   use_consumed_cus;
       int   schedule_strategy;
+      ulong block_engine_slot_end_ns;
+      ulong block_engine_slot_end_cus;
       struct {
         int   enabled;
         uchar tip_distribution_program_addr[ 32 ];
