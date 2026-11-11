@@ -105,6 +105,7 @@ test_bundle_env_create( test_bundle_env_t * env,
 
   fd_bundle_client_t * jito = env->jito;
   state->jito                = jito;
+  state->leader_state->slot  = ULONG_MAX;
   jito->grpc.ctx             = state;
   jito->grpc.sock.fd         = -1;
   jito->grpc.grpc_client_mem = fd_wksp_alloc_laddr( wksp, fd_grpc_client_align(), fd_grpc_client_footprint( state->grpc_buf_max ), 1UL );

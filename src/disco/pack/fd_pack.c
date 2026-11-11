@@ -1183,6 +1183,7 @@ fd_pack_can_fee_payer_afford( fd_acct_addr_t const * acct_addr,
 fd_txn_e_t *
 fd_pack_insert_txn_init( fd_pack_t * pack ) {
   fd_pack_ord_txn_t * ord = trp_pool_ele_acquire( pack->pool );
+  ord->txn_e->txnp->flags = 0U;
   /* fini clears the bitsets; nothing on the way there touches those
      lines and a just-evicted element has them cold.  The two sets are
      adjacent and span at most two lines, whatever the bitset mode. */
@@ -1654,7 +1655,10 @@ fd_pack_insert_bundle_init( fd_pack_t          * pack,
                             ulong                txn_cnt ) {
   FD_TEST( txn_cnt<=FD_PACK_MAX_TXN_PER_BUNDLE  );
   FD_TEST( trp_pool_free( pack->pool )>=txn_cnt );
-  for( ulong i=0UL; i<txn_cnt; i++ ) bundle[ i ] = trp_pool_ele_acquire( pack->pool )->txn_e;
+  for( ulong i=0UL; i<txn_cnt; i++ ) {
+    bundle[ i ] = trp_pool_ele_acquire( pack->pool )->txn_e;
+    bundle[ i ]->txnp->flags = 0U;
+  }
   return bundle;
 }
 
@@ -1750,7 +1754,8 @@ fd_pack_insert_bundle_fini( fd_pack_t          * pack,
   *delete_cnt = 0UL;
 
   ulong pending_b_txn_cnt = treap_ele_cnt( pack->pending_bundles );
-  int is_pre_rotation     = (bundle[ 0 ]->txnp->scheduler_arrival_time_nanos>=pack->rotation_end_ns) & (!initializer_bundle);
+  int is_block_engine     = !!(bundle[ 0 ]->txnp->flags & FD_TXN_P_FLAGS_BLOCK_ENGINE);
+  int is_pre_rotation     = (bundle[ 0 ]->txnp->scheduler_arrival_time_nanos>=pack->rotation_end_ns) & !initializer_bundle & !is_block_engine;
     /* We want to prevent bundles from consuming the whole treap, but in
        general, we assume bundles are lucrative.  We'll set the policy
        on capping bundles at half of the pack depth.  We assume that the
@@ -1894,9 +1899,9 @@ fd_pack_insert_bundle_fini( fd_pack_t          * pack,
     pack->relative_bundle_idx = 1UL;
   }
 
-  if( FD_LIKELY( bundle_meta ) ) {
-    memcpy( (uchar *)pack->bundle_meta + (ulong)((fd_pack_ord_txn_t *)bundle[0]-pack->pool)*pack->bundle_meta_sz, bundle_meta, pack->bundle_meta_sz );
-  }
+  void * meta_dst = (uchar *)pack->bundle_meta + (ulong)((fd_pack_ord_txn_t *)bundle[0]-pack->pool)*pack->bundle_meta_sz;
+  if( FD_LIKELY( bundle_meta ) ) memcpy( meta_dst, bundle_meta, pack->bundle_meta_sz );
+  else                           memset( meta_dst, 0,           pack->bundle_meta_sz );
 
   if( FD_UNLIKELY( nonce_txn_cnt>1UL ) ) {
     /* Do a ILP-friendly duplicate detect, naive O(n^2) algo.  With max
@@ -2151,21 +2156,32 @@ insert_pre_rotation_bundle_impl( fd_pack_t           * pack,
   return evicted;
 }
 
+/* Both the crank and scheduler must select the same first member: only
+   that member carries the bundle's metadata.  A deferred block-engine
+   submission or initializer must not be overtaken. */
+static inline treap_rev_iter_t
+next_bundle( fd_pack_t const * pack,
+             ulong           * skipped ) {
+  treap_rev_iter_t cur = treap_rev_iter_init( pack->pending_bundles, pack->pool );
+  while( !treap_rev_iter_done( cur ) ) {
+    fd_pack_ord_txn_t const * txn = treap_rev_iter_ele_const( cur, pack->pool );
+    if( FD_LIKELY( txn->skip!=pack->compressed_slot_number ) ) return cur;
+    if( skipped ) (*skipped)++;
+    if( txn->txn->flags & (FD_TXN_P_FLAGS_BLOCK_ENGINE | FD_TXN_P_FLAGS_INITIALIZER_BUNDLE) ) return treap_idx_null();
+    cur = treap_rev_iter_next( cur, pack->pool );
+  }
+  if( !pack->pre_rotation_bundle_cnt ) return treap_idx_null();
+  ulong best = pre_rotation_best_bundle_idx( pack );
+  return treap_rev_iter_init( pack->pre_rotation_bundles[ best ].treap, pack->pool );
+}
+
 void const *
 fd_pack_peek_bundle_meta( fd_pack_t const * pack ) {
   int ib_state = pack->initializer_bundle_state;
   if( FD_UNLIKELY( (ib_state==FD_PACK_IB_STATE_PENDING) | (ib_state==FD_PACK_IB_STATE_FAILED) ) ) return NULL;
 
-  treap_rev_iter_t _cur=treap_rev_iter_init( pack->pending_bundles, pack->pool );
-  /* If there are no normal bundles, the pre-rotation bundles will
-     be scheduled. */
-  if( FD_UNLIKELY( treap_rev_iter_done( _cur ) ) ) {
-    ulong best = pre_rotation_best_bundle_idx( pack );
-    if( FD_UNLIKELY( best==ULONG_MAX ) ) return NULL;
-    _cur = treap_rev_iter_init( pack->pre_rotation_bundles[ best ].treap, pack->pool );
-  }
-  if( FD_UNLIKELY( treap_rev_iter_done( _cur ) ) ) return NULL; /* empty */
-
+  treap_rev_iter_t _cur = next_bundle( pack, NULL );
+  if( FD_UNLIKELY( treap_rev_iter_done( _cur ) ) ) return NULL;
   fd_pack_ord_txn_t * cur = treap_rev_iter_ele( _cur, pack->pool );
   int is_ib = !!(cur->txn->flags & FD_TXN_P_FLAGS_INITIALIZER_BUNDLE);
   if( FD_UNLIKELY( is_ib ) ) return NULL;
@@ -2669,49 +2685,23 @@ fd_pack_microblock_complete( fd_pack_t * pack,
 static inline int
 fd_pack_try_schedule_bundle( fd_pack_t  * pack,
                              ulong        bank_tile,
-                             fd_txn_e_t * out ) {
+                             fd_txn_e_t * out,
+                             void       * bundle_meta_out ) {
   int state = pack->initializer_bundle_state;
-  if( FD_UNLIKELY( (state==FD_PACK_IB_STATE_PENDING) | (state==FD_PACK_IB_STATE_FAILED ) ) ) return TRY_BUNDLE_NO_READY_BUNDLES;
+  if( FD_UNLIKELY( (state==FD_PACK_IB_STATE_PENDING) | (state==FD_PACK_IB_STATE_FAILED) ) ) return TRY_BUNDLE_NO_READY_BUNDLES;
 
-  fd_pack_ord_txn_t * pool    = pack->pool;
-  treap_t           * bundles = pack->pending_bundles;
-
-  int require_ib;
-  if( FD_UNLIKELY( state==FD_PACK_IB_STATE_NOT_INITIALIZED ) ) { require_ib = 1; }
-  if( FD_LIKELY  ( state==FD_PACK_IB_STATE_READY           ) ) { require_ib = 0; }
-
-  treap_rev_iter_t _cur  = treap_rev_iter_init( bundles, pool );
-  ulong bundle_idx = ULONG_MAX;
-
-  /* Skip any that we've marked as won't fit in this block */
-  while( FD_UNLIKELY( !treap_rev_iter_done( _cur ) && treap_rev_iter_ele( _cur, pool )->skip==pack->compressed_slot_number ) ) {
-    _cur = treap_rev_iter_next( _cur, pool );
-    pack->sched_results[ FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_WRITE_COST_DEFERRED_IDX ]++;
-  }
-
-  /* If there are no normal bundles to run, then fall back to the
-     pre-rotation treap. This is because fresh bundles usually don't
-     arrive exactly at the start of our leader rotation, so whilst we
-     are waiting for fresh bundles we should try the pre-rotation ones. */
-  int                             is_pre_rotation     = 0;
-  fd_pack_pre_rotation_bundle_t * pre_rotation_bundle = NULL;
-  if( FD_UNLIKELY( treap_rev_iter_done( _cur ) ) ) {
-    if( FD_UNLIKELY( require_ib ) ) return TRY_BUNDLE_NO_READY_BUNDLES;
-    is_pre_rotation = 1;
-    ulong best = pre_rotation_best_bundle_idx( pack );
-    if( FD_UNLIKELY( best==ULONG_MAX ) ) return TRY_BUNDLE_NO_READY_BUNDLES;
-    pre_rotation_bundle = pack->pre_rotation_bundles + best;
-    _cur                = treap_rev_iter_init( pre_rotation_bundle->treap, pool );
-  }
-
+  fd_pack_ord_txn_t * pool = pack->pool;
+  treap_rev_iter_t    _cur = next_bundle( pack, &pack->sched_results[ FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_WRITE_COST_DEFERRED_IDX ] );
   if( FD_UNLIKELY( treap_rev_iter_done( _cur ) ) ) return TRY_BUNDLE_NO_READY_BUNDLES;
 
-  treap_rev_iter_t   _txn0 = _cur;
-  fd_pack_ord_txn_t * txn0 = treap_rev_iter_ele( _txn0, pool );
-  int is_ib = !!(txn0->txn->flags & FD_TXN_P_FLAGS_INITIALIZER_BUNDLE);
-  bundle_idx = RC_TO_REL_BUNDLE_IDX( txn0->rewards, txn0->compute_est );
+  treap_rev_iter_t    _txn0      = _cur;
+  fd_pack_ord_txn_t * txn0       = treap_rev_iter_ele( _txn0, pool );
+  ulong               bundle_idx = RC_TO_REL_BUNDLE_IDX( txn0->rewards, txn0->compute_est );
+  int                 is_ib      = !!(txn0->txn->flags & FD_TXN_P_FLAGS_INITIALIZER_BUNDLE);
+  if( FD_UNLIKELY( (state==FD_PACK_IB_STATE_NOT_INITIALIZED) & !is_ib ) ) return TRY_BUNDLE_NO_READY_BUNDLES;
 
-  if( FD_UNLIKELY( require_ib & !is_ib ) ) return TRY_BUNDLE_NO_READY_BUNDLES;
+  int is_pre_rotation = (txn0->root & FD_ORD_TXN_ROOT_TAG_MASK)==FD_ORD_TXN_ROOT_PRE_ROTATION_BUNDLE( 0 );
+  fd_pack_pre_rotation_bundle_t * pre_rotation_bundle = is_pre_rotation ? pack->pre_rotation_bundles + FD_ORD_TXN_ROOT_PRE_ROTATION_BUNDLE_IDX( txn0->root ) : NULL;
 
   /* At this point, we have our candidate bundle, so we'll schedule it
      if we can.  If we can't, we won't schedule anything. */
@@ -2887,6 +2877,7 @@ fd_pack_try_schedule_bundle( fd_pack_t  * pack,
   }
 
   /* This bundle passed validation, so now we'll take it! */
+  if( bundle_meta_out ) memcpy( bundle_meta_out, (uchar const *)pack->bundle_meta + _txn0*pack->bundle_meta_sz, pack->bundle_meta_sz );
   pack->outstanding_microblock_mask |= bank_tile_mask;
   FD_MCNT_INC( PACK, PRE_ROTATION_BUNDLE_SCHEDULED, (ulong)is_pre_rotation );
 
@@ -2921,6 +2912,7 @@ fd_pack_try_schedule_bundle( fd_pack_t  * pack,
     out_txnp->source_tpu                      = cur->txn->source_tpu;
     out_txnp->source_ipv4                     = cur->txn->source_ipv4;
     out_txnp->flags                           = cur->txn->flags;
+    if( FD_UNLIKELY( out_txnp->flags & FD_TXN_P_FLAGS_NO_REVERT ) ) out_txnp->flags &= ~FD_TXN_P_FLAGS_BUNDLE;
     /* Copy the ALT accounts from the source fd_txn_e_t */
     ulong alt_acct_cnt = (ulong)txn->addr_table_adtl_cnt;
     if( FD_UNLIKELY( alt_acct_cnt ) ) pack_memcpy_out( out->alt_accts, cur->txn_e->alt_accts, alt_acct_cnt*sizeof(fd_acct_addr_t) );
@@ -2995,7 +2987,8 @@ fd_pack_schedule_next_microblock( fd_pack_t *  pack,
                                   ulong        total_cus,
                                   ulong        bank_tile,
                                   int          schedule_flags,
-                                  fd_txn_e_t * out ) {
+                                  fd_txn_e_t * out,
+                                  void       * bundle_meta_out ) {
 
   /* TODO: Decide if these are exactly how we want to handle limits */
   total_cus = fd_ulong_min( total_cus, pack->lim->max_cost_per_block - pack->cumulative_block_cost );
@@ -3032,7 +3025,7 @@ fd_pack_schedule_next_microblock( fd_pack_t *  pack,
   sched_return_t status = {0};
 
   if( FD_UNLIKELY( schedule_flags & FD_PACK_SCHEDULE_BUNDLE ) ) {
-    int bundle_result = fd_pack_try_schedule_bundle( pack, bank_tile, out );
+    int bundle_result = fd_pack_try_schedule_bundle( pack, bank_tile, out, bundle_meta_out );
     if( FD_UNLIKELY( bundle_result>0                         ) ) return (ulong)bundle_result;
     if( FD_UNLIKELY( bundle_result==TRY_BUNDLE_HAS_CONFLICTS ) ) return 0UL;
     /* in the NO_READY_BUNDLES or DOES_NOT_FIT case, we schedule like
@@ -3055,6 +3048,7 @@ fd_pack_schedule_next_microblock( fd_pack_t *  pack,
   }
 
   ulong nonempty = (ulong)(scheduled>0UL);
+  if( nonempty && bundle_meta_out ) memset( bundle_meta_out, 0, pack->bundle_meta_sz );
   pack->microblock_cnt              += nonempty;
   pack->outstanding_microblock_mask |= nonempty << bank_tile;
   pack->data_bytes_consumed         += nonempty * MICROBLOCK_DATA_OVERHEAD;
@@ -3506,6 +3500,29 @@ delete_transaction( fd_pack_t         * pack,
   }
 
   return delete_cnt;
+}
+
+ulong
+fd_pack_delete_bundles( fd_pack_t * pack,
+                        int         block_engine ) {
+  ulong deleted = 0UL;
+  treap_fwd_iter_t next;
+  for( treap_fwd_iter_t cur=treap_fwd_iter_init( pack->pending_bundles, pack->pool );
+       !treap_fwd_iter_done( cur ); cur=next ) {
+    next = treap_fwd_iter_next( cur, pack->pool );
+    fd_pack_ord_txn_t * txn = treap_fwd_iter_ele( cur, pack->pool );
+    if( !!(txn->txn->flags & FD_TXN_P_FLAGS_BLOCK_ENGINE)==!!block_engine ) deleted += delete_transaction( pack, txn, 0, 0 );
+  }
+  /* Block-engine submissions are slot-bound and never enter these treaps. */
+  if( block_engine ) return deleted;
+  for( ulong i=0UL; i<FD_PACK_PRE_ROTATION_BUNDLE_CAPACITY; i++ ) {
+    treap_t * treap = pack->pre_rotation_bundles[ i ].treap;
+    while( treap_ele_cnt( treap ) ) {
+      fd_pack_ord_txn_t * cur = treap_fwd_iter_ele( treap_fwd_iter_init( treap, pack->pool ), pack->pool );
+      deleted += delete_transaction( pack, cur, 0, 0 );
+    }
+  }
+  return deleted;
 }
 
 ulong

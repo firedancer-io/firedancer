@@ -94,8 +94,8 @@ main( int     argc,
                                  config->paths.base ) );
   FD_TEST( !strcmp( config->paths.txncache, expected_txncache ) );
 
-  strcpy( config->tiles.bundle.url, "https://user:hunter2@mainnet.example.com:443/v1/txns?api-key=SECRET#frag" );
-  strcpy( config->tiles.event.url,  "https://events.example.com/submit" );
+  strcpy( config->tiles.bundle.bundle_url, "https://user:hunter2@mainnet.example.com:443/v1/txns?api-key=SECRET#frag" );
+  strcpy( config->tiles.event.url,         "https://events.example.com/submit" );
 
   static char json[ 262144 ];
   ulong len = fd_config_to_json( config, json, sizeof(json) );
@@ -150,7 +150,7 @@ main( int     argc,
   static char const user_toml[] =
     "name = \"fd1\"\n"
     "[tiles.bundle]\n"
-    "  url = \"https://mainnet.example.com/?api-key=SECRET\"\n"
+    "  bundle_url = \"https://mainnet.example.com/?api-key=SECRET\"\n"
     "[gossip]\n"
     "  entrypoints = [\"entrypoint.mainnet-beta.solana.com:8001\"]\n"
     "  port = 8001\n"

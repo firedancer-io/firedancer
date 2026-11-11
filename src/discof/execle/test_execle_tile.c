@@ -727,6 +727,7 @@ test_execle_run( test_env_t *     env,
     .pack_idx       = pack_idx,
     .pack_txn_idx   = pack_txn_idx,
     .is_bundle      = is_bundle,
+    .bundle_id      = is_bundle ? 0x1234567800000001UL : 0UL,
   };
 
   ulong sig = fd_disco_poh_sig( bank->f.slot, POH_PKT_TYPE_MICROBLOCK, env->execle->kind_id );
@@ -1081,6 +1082,7 @@ FD_UNIT_TEST( execle_vote ) {
     .pack_idx       = 0U,
     .pack_txn_idx   = 0UL,
     .is_bundle      = 0,
+    .bundle_id      = 0x1234567800000002UL,
   };
 
   ulong sig = fd_disco_poh_sig( bank->f.slot, POH_PKT_TYPE_MICROBLOCK, env->execle->kind_id );
@@ -1119,6 +1121,7 @@ FD_UNIT_TEST( execle_vote ) {
 
   fd_microblock_trailer_t const * trailer = test_out_poh_trailer_nonbundle( env, 1UL );
   FD_TEST( trailer->pack_txn_idx==0UL );
+  FD_TEST( trailer->bundle_id==0x1234567800000002UL && !trailer->bundle_txn_idx );
   FD_TEST( trailer->tips==0UL );
   fd_txn_p_t txn_copy = *out_txn;
   uchar expected_hash[32];
@@ -1220,6 +1223,7 @@ FD_UNIT_TEST( execle_simple_ok ) {
 
   fd_microblock_trailer_t const * trailer = test_out_poh_trailer_nonbundle( env, 1UL );
   FD_TEST( trailer->pack_txn_idx==17UL );
+  FD_TEST( !trailer->bundle_id && !trailer->bundle_txn_idx );
   FD_TEST( trailer->tips==0UL );
   fd_txn_p_t txn_copy = *out_txn;
   uchar expected_hash[32];
@@ -1471,6 +1475,7 @@ FD_UNIT_TEST( execle_bundle_ok ) {
 
     fd_microblock_trailer_t const * trailer = test_out_poh_trailer_bundle( env, i );
     FD_TEST( trailer->pack_txn_idx==21UL+i );
+    FD_TEST( trailer->bundle_id==0x1234567800000001UL && trailer->bundle_txn_idx==i );
     FD_TEST( trailer->tips==0UL );
     fd_txn_p_t txn_copy = *out_txn;
     uchar expected_hash[32];
@@ -1531,6 +1536,7 @@ FD_UNIT_TEST( execle_bundle_fail ) {
 
     fd_microblock_trailer_t const * trailer = test_out_poh_trailer_bundle( env, i );
     FD_TEST( trailer->pack_txn_idx==31UL+i );
+    FD_TEST( trailer->bundle_id==0x1234567800000001UL && trailer->bundle_txn_idx==i );
     FD_TEST( trailer->tips==0UL );
     /* hash not checked: empty bmtree (no EXECUTE_SUCCESS txns) */
   }

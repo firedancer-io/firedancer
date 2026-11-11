@@ -7,6 +7,7 @@
 #include "../waker/fd_waker.h"
 #include "../../waltz/http/fd_url.h"
 #include "../../ballet/hex/fd_hex.h"
+#include "../../util/pod/fd_pod_format.h"
 #include <errno.h>
 
 #include <dirent.h> /* opendir */
@@ -23,7 +24,8 @@
 #include <linux/futex.h>
 #include "generated/fd_bundle_tile_seccomp.h"
 
-#define IN_KIND_REPLAY_OUT (1)
+#define IN_KIND_REPLAY_OUT  (1)
+#define IN_KIND_PACK_LEADER (2)
 
 #define STEM_BURST (5UL)
 
@@ -56,7 +58,7 @@ scratch_footprint( fd_topo_tile_t const * tile ) {
 
 static void
 fd_bundle_tile_maybe_sleep( fd_bundle_tile_t * ctx, long now_ns ) {
-  if( FD_UNLIKELY( !ctx->replay_in.mem ) ) return;
+  if( FD_UNLIKELY( !ctx->has_replay_in ) ) return;
   if( FD_LIKELY( now_ns < ctx->sleep_check_ns ) ) return;
   ctx->sleep_check_ns = now_ns + FD_BUNDLE_SLEEP_CHECK_INTERVAL_NS;
 
@@ -258,19 +260,27 @@ during_frag( fd_bundle_tile_t * ctx,
              ulong              sz     FD_PARAM_UNUSED,
              ulong              ctl    FD_PARAM_UNUSED ) {
 
-  if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_REPLAY_OUT ) ) {
-    if( FD_LIKELY( sig!=REPLAY_SIG_BECAME_LEADER && sig!=REPLAY_SIG_NEXT_LEADER ) ) return;
+  int kind = ctx->in[ in_idx ].kind;
+  if( FD_UNLIKELY( !kind ) ) return;
+  if( FD_UNLIKELY( kind==IN_KIND_REPLAY_OUT && sig!=REPLAY_SIG_BECAME_LEADER && sig!=REPLAY_SIG_NEXT_LEADER ) ) return;
+  if( FD_UNLIKELY( chunk<ctx->in[ in_idx ].chunk0 || chunk>ctx->in[ in_idx ].wmark ) )
+    FD_LOG_ERR(( "chunk %lu %lu corrupt, not in range [%lu,%lu]", chunk, sz, ctx->in[ in_idx ].chunk0, ctx->in[ in_idx ].wmark ));
+  void const * src = fd_chunk_to_laddr_const( ctx->in[ in_idx ].mem, chunk );
+  if( FD_UNLIKELY( kind==IN_KIND_PACK_LEADER ) ) {
+    if( FD_UNLIKELY( sz!=sizeof(fd_pack_leader_state_t) ) )
+      FD_LOG_ERR(( "chunk %lu %lu corrupt, expected %lu", chunk, sz, sizeof(fd_pack_leader_state_t) ));
+    *ctx->leader_state_staged = *(fd_pack_leader_state_t const *)src;
+  } else if( FD_UNLIKELY( kind==IN_KIND_REPLAY_OUT ) ) {
     ulong want_sz = sig==REPLAY_SIG_BECAME_LEADER ? sizeof(fd_became_leader_t) : sizeof(fd_replay_next_leader_t);
-    if( FD_UNLIKELY( chunk<ctx->replay_in.chunk0 || chunk>ctx->replay_in.wmark || sz!=want_sz ) )
-      FD_LOG_ERR(( "chunk %lu %lu corrupt, not in range [%lu,%lu]", chunk, sz, ctx->replay_in.chunk0, ctx->replay_in.wmark ));
-
+    if( FD_UNLIKELY( sz!=want_sz ) )
+      FD_LOG_ERR(( "chunk %lu %lu corrupt, expected %lu", chunk, sz, want_sz ));
     if( sig==REPLAY_SIG_BECAME_LEADER ) {
       /* Becoming leader resets to the parent of the leader slot. */
-      fd_became_leader_t const * became_leader = fd_chunk_to_laddr_const( ctx->replay_in.mem, chunk );
+      fd_became_leader_t const * became_leader = src;
       ctx->next_leader_slot_staged = became_leader->slot;
       ctx->reset_slot_staged       = became_leader->parent_slot;
     } else {
-      fd_replay_next_leader_t const * next_leader = fd_chunk_to_laddr_const( ctx->replay_in.mem, chunk );
+      fd_replay_next_leader_t const * next_leader = src;
       ctx->next_leader_slot_staged = next_leader->next_leader_slot;
       ctx->reset_slot_staged       = next_leader->slot;
     }
@@ -287,7 +297,12 @@ after_frag( fd_bundle_tile_t *  ctx,
             ulong               tspub  FD_PARAM_UNUSED,
             fd_stem_context_t * stem   FD_PARAM_UNUSED ) {
 
-  if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_REPLAY_OUT ) ) {
+  int kind = ctx->in[ in_idx ].kind;
+  if( FD_UNLIKELY( kind==IN_KIND_PACK_LEADER ) ) {
+    *ctx->leader_state = *ctx->leader_state_staged;
+    return;
+  }
+  if( FD_UNLIKELY( kind==IN_KIND_REPLAY_OUT ) ) {
     if( FD_LIKELY( sig!=REPLAY_SIG_BECAME_LEADER && sig!=REPLAY_SIG_NEXT_LEADER ) ) return;
     ctx->next_leader_slot = ctx->next_leader_slot_staged;
     ctx->reset_slot       = ctx->reset_slot_staged;
@@ -361,6 +376,22 @@ after_credit( fd_bundle_tile_t *  ctx,
       ctx->bundle_status_plugin = (uchar)ctx->bundle_status_recent;
       *charge_busy = 1;
     }
+  }
+
+  if( FD_UNLIKELY( ctx->tpu_dirty ) && ctx->tpu_out.mem ) {
+    *(fd_bundle_tpu_t *)fd_chunk_to_laddr( ctx->tpu_out.mem, ctx->tpu_out.chunk ) = ctx->tpu_advertised;
+    fd_stem_publish( stem, ctx->tpu_out.idx, 0UL, ctx->tpu_out.chunk, sizeof(fd_bundle_tpu_t), 0UL, 0UL, 0UL );
+    ctx->tpu_out.chunk = fd_dcache_compact_next( ctx->tpu_out.chunk, sizeof(fd_bundle_tpu_t), ctx->tpu_out.chunk0, ctx->tpu_out.wmark );
+    ctx->tpu_dirty = 0;
+    *charge_busy = 1;
+  }
+
+  if( FD_UNLIKELY( ctx->shred_dirty ) && ctx->shred_out.mem ) {
+    *(fd_bundle_shred_dests_t *)fd_chunk_to_laddr( ctx->shred_out.mem, ctx->shred_out.chunk ) = ctx->shreds_forwarded;
+    fd_stem_publish( stem, ctx->shred_out.idx, 0UL, ctx->shred_out.chunk, sizeof(fd_bundle_shred_dests_t), 0UL, 0UL, 0UL );
+    ctx->shred_out.chunk = fd_dcache_compact_next( ctx->shred_out.chunk, sizeof(fd_bundle_shred_dests_t), ctx->shred_out.chunk0, ctx->shred_out.wmark );
+    ctx->shred_dirty = 0;
+    *charge_busy = 1;
   }
 }
 
@@ -510,6 +541,12 @@ privileged_init( fd_topo_t const *      topo,
                  fd_topo_tile_t const * tile ) {
   void * scratch = fd_topo_obj_laddr( topo, tile->tile_obj_id );
 
+  if( FD_UNLIKELY( tile->bundle.block_engine_url_len ) ) {
+    FD_LOG_ERR(( "[tiles.bundle.block_engine.url] is not supported yet" ));
+  }
+  if( FD_UNLIKELY( !tile->bundle.bundle_url_len ) ) {
+    FD_LOG_ERR(( "No bundle or block engine configured: set [tiles.bundle.bundle_url] or [tiles.bundle.block_engine.url]" ));
+  }
   FD_SCRATCH_ALLOC_INIT( l, scratch );
   fd_bundle_tile_t *   ctx      = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_bundle_tile_t),   sizeof(fd_bundle_tile_t)                        );
   fd_bundle_client_t * jito     = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_bundle_client_t), sizeof(fd_bundle_client_t)                      );
@@ -541,9 +578,9 @@ privileged_init( fd_topo_t const *      topo,
   }
 
   fd_bundle_tile_init_grpc_endpoint( ctx, &ctx->jito->grpc, grpc_mem,
-                                     tile->bundle.url, tile->bundle.url_len,
+                                     tile->bundle.bundle_url, tile->bundle.bundle_url_len,
                                      tile->bundle.sni, tile->bundle.sni_len,
-                                     "[tiles.bundle.url]" );
+                                     "[tiles.bundle.bundle_url]" );
 
   /* Initialize native TLS before seccomp (reads CA certs from disk) */
   fd_bundle_tile_init_tls( ctx, tile );
@@ -570,10 +607,11 @@ privileged_init( fd_topo_t const *      topo,
 
 static fd_bundle_out_ctx_t
 bundle_out_link( fd_topo_t const *      topo,
-                 fd_topo_link_t const * link,
-                 ulong                  out_link_idx ) {
-  fd_bundle_out_ctx_t out = {0};
-  out.idx    = out_link_idx;
+                 fd_topo_tile_t const * tile,
+                 char const *           name ) {
+  fd_bundle_out_ctx_t out = { .idx=fd_topo_find_tile_out_link( topo, tile, name, tile->kind_id ) };
+  if( out.idx==ULONG_MAX ) return out;
+  fd_topo_link_t const * link = &topo->links[ tile->out_link_id[ out.idx ] ];
   out.mem    = topo->workspaces[ topo->objs[ link->dcache_obj_id ].wksp_id ].wksp;
   out.chunk0 = fd_dcache_compact_chunk0( out.mem, link->dcache );
   out.wmark  = fd_dcache_compact_wmark ( out.mem, link->dcache, link->mtu );
@@ -630,15 +668,17 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->adns = fd_adns_join( fd_adns_new( ctx->adns_mem, FD_BUNDLE_DNS_REQ_MAX, FD_WAKER_INNER_FD( ctx->waker_client_idx ) ) );
   FD_TEST( ctx->adns );
 
-  ulong verify_out_idx = fd_topo_find_tile_out_link( topo, tile, "bundle_verif", tile->kind_id );
-  if( FD_UNLIKELY( verify_out_idx==ULONG_MAX ) ) FD_LOG_ERR(( "Missing bundle_verif link" ));
-  ctx->verify_out = bundle_out_link( topo, &topo->links[ tile->out_link_id[ verify_out_idx ] ], verify_out_idx );
+  ctx->verify_out = bundle_out_link( topo, tile, "bundle_verif"  );
+  ctx->plugin_out = bundle_out_link( topo, tile, "bundle_status" );
+  ctx->tpu_out    = bundle_out_link( topo, tile, "bundle_gossip" );
+  ctx->shred_out  = bundle_out_link( topo, tile, "bundle_shred"  );
+  if( FD_UNLIKELY( ctx->verify_out.idx==ULONG_MAX ) ) FD_LOG_ERR(( "Missing bundle_verif link" ));
 
-  ulong plugin_out_idx = fd_topo_find_tile_out_link( topo, tile, "bundle_status", tile->kind_id );
-  if( plugin_out_idx!=ULONG_MAX ) {
-    ctx->plugin_out = bundle_out_link( topo, &topo->links[ tile->out_link_id[ plugin_out_idx ] ], plugin_out_idx );
-  } else {
-    ctx->plugin_out = (fd_bundle_out_ctx_t){ .idx=ULONG_MAX };
+  ulong active_obj_id = fd_pod_query_ulong( topo->props, "bundle_active", ULONG_MAX );
+  if( active_obj_id!=ULONG_MAX ) {
+    ctx->active_fseq = fd_fseq_join( fd_topo_obj_laddr( topo, active_obj_id ) );
+    FD_TEST( ctx->active_fseq );
+    fd_fseq_update( ctx->active_fseq, 0UL );
   }
 
   /* Set socket receive buffer size */
@@ -654,30 +694,31 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->bundle_status_recent = (uchar)FD_BUNDLE_STATE_DISCONNECTED;
   ctx->last_bundle_status_log_nanos = fd_log_wallclock();
 
-  FD_TEST( tile->in_cnt<=sizeof(ctx->in_kind)/sizeof(ctx->in_kind[0]) );
-  int has_replay_in = 0;
+  FD_TEST( tile->in_cnt<=sizeof(ctx->in)/sizeof(ctx->in[0]) );
   ulong polled_in_idx = 0UL;
   for( ulong i=0UL; i<tile->in_cnt; i++ ) {
     if( FD_UNLIKELY( !tile->in_link_poll[ i ] ) ) continue;
 
     fd_topo_link_t const * link = &topo->links[ tile->in_link_id[ i ] ];
-    if( !strcmp( link->name, "replay_slot" ) ) {
-      ctx->in_kind[ polled_in_idx ] = IN_KIND_REPLAY_OUT;
-      fd_topo_wksp_t const * link_wksp = &topo->workspaces[ topo->objs[ link->dcache_obj_id ].wksp_id ];
-      ctx->replay_in.mem    = link_wksp->wksp;
-      ctx->replay_in.chunk0 = fd_dcache_compact_chunk0( ctx->replay_in.mem, link->dcache );
-      ctx->replay_in.wmark  = fd_dcache_compact_wmark ( ctx->replay_in.mem, link->dcache, link->mtu );
-      has_replay_in = 1;
+    int kind = 0;
+    if(      !strcmp( link->name, "replay_slot" ) ) { kind = IN_KIND_REPLAY_OUT; ctx->has_replay_in = 1; }
+    else if( !strcmp( link->name, "pack_bundle" ) )   kind = IN_KIND_PACK_LEADER;
+    if( kind ) {
+      fd_wksp_t * mem = topo->workspaces[ topo->objs[ link->dcache_obj_id ].wksp_id ].wksp;
+      ctx->in[ polled_in_idx ].kind   = kind;
+      ctx->in[ polled_in_idx ].mem    = mem;
+      ctx->in[ polled_in_idx ].chunk0 = fd_dcache_compact_chunk0( mem, link->dcache );
+      ctx->in[ polled_in_idx ].wmark  = fd_dcache_compact_wmark ( mem, link->dcache, link->mtu );
     }
     polled_in_idx++;
   }
 
-  ctx->next_leader_slot = ULONG_MAX;
-  ctx->reset_slot       = ULONG_MAX;
-  ctx->sleep_mode       = has_replay_in; /* start asleep until we learn leader schedule */
-  ctx->sleep_check_ns   = 0;
-  ctx->halt_signing     = 0;
-  if( !has_replay_in ) memset( &ctx->replay_in, 0, sizeof(ctx->replay_in) );
+  ctx->next_leader_slot   = ULONG_MAX;
+  ctx->reset_slot         = ULONG_MAX;
+  ctx->leader_state->slot = ULONG_MAX;
+  ctx->sleep_mode         = ctx->has_replay_in; /* start asleep until we learn leader schedule */
+  ctx->sleep_check_ns     = 0;
+  ctx->halt_signing       = 0;
 
   fd_bundle_grpc_t * jito_grpc = &ctx->jito->grpc;
   jito_grpc->grpc_client = fd_grpc_client_new( jito_grpc->grpc_client_mem, &fd_bundle_client_grpc_callbacks,

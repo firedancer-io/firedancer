@@ -33,13 +33,13 @@ main( int     argc,
       char ** argv ) {
   fd_boot( &argc, &argv );
 
-  fd_frag_meta_t   mcache[ 8 ];
+  fd_frag_meta_t   mcache[ 16 ];
   fd_frag_meta_t * mcaches [ 2 ] = { NULL, mcache };
   ulong            seqs    [ 2 ] = { 0UL, 0UL };
-  ulong            depths  [ 2 ] = { 0UL, 8UL };
+  ulong            depths  [ 2 ] = { 0UL, 16UL };
   int              reliable[ 2 ] = { 0, 1 };
-  ulong            credits [ 2 ] = { 0UL, 8UL };
-  ulong            min_credits   = 8UL;
+  ulong            credits [ 2 ] = { 0UL, 16UL };
+  ulong            min_credits   = 16UL;
   fd_stem_context_t stem = { .mcaches=mcaches, .seqs=seqs, .depths=depths, .out_reliable=reliable,
                              .cr_avail=credits, .min_cr_avail=&min_credits, .cr_decrement_amount=1UL };
   ctx.in_kind[ 0 ]  = IN_KIND_ADMIN;
@@ -79,6 +79,46 @@ main( int     argc,
   ctx.adtl_dests_retransmit_cnt = FD_TOPO_ADTL_DESTS_MAX;
   request( &stem, ip4, 8003, both, 1 );
   FD_TEST( ctx.adtl_dests_leader_cnt==3UL && ctx.adtl_dests_retransmit_cnt==FD_TOPO_ADTL_DESTS_MAX );
+
+  /* Dynamic leader destinations from the bundle tile live in their own
+     list, deduplicate against configured/admin destinations and
+     themselves, and are removed when added via admin. */
+  ctx.adtl_dests_retransmit_cnt = 0UL;
+  fd_bundle_shred_dests_t bundle_msg[ 1 ] __attribute__((aligned(FD_CHUNK_ALIGN)));
+  ctx.in_kind[ 1 ] = IN_KIND_BUNDLE;
+  ctx.in     [ 1 ].mem    = fd_type_pun( bundle_msg );
+  ctx.in     [ 1 ].chunk0 = 0UL;
+  ctx.in     [ 1 ].wmark  = 1UL;
+  uint dyn_ip4 = FD_IP4_ADDR( 192, 0, 2, 10 );
+  *bundle_msg = (fd_bundle_shred_dests_t){
+    .cnt  = 3UL,
+    .ip4  = { ip4,  dyn_ip4, dyn_ip4 },
+    .port = { 8001, 9001,    9001    },
+  };
+  FD_TEST( !before_frag( &ctx, 1UL, 0UL, 0UL ) );
+  during_frag( &ctx, 1UL, 0UL, 0UL, 0UL, sizeof(fd_bundle_shred_dests_t), 0UL );
+  after_frag ( &ctx, 1UL, 0UL, 0UL, sizeof(fd_bundle_shred_dests_t), 0UL, 0UL, &stem );
+  FD_TEST( ctx.adtl_dests_leader_cnt==3UL && ctx.bundle_shred_dest_cnt==1UL );
+  FD_TEST( ctx.bundle_shred_dests[ 0 ].ip4==dyn_ip4 && ctx.bundle_shred_dests[ 0 ].port==9001 );
+
+  /* Admin add of a brand-new leader dest leaves the dynamic list intact. */
+  request( &stem, dyn_ip4, 9002, leader, 0 );
+  FD_TEST( ctx.adtl_dests_leader_cnt==4UL && ctx.bundle_shred_dest_cnt==1UL );
+  FD_TEST( ctx.adtl_dests_leader[ 3 ].ip4==dyn_ip4 && ctx.adtl_dests_leader[ 3 ].port==9002 );
+  FD_TEST( ctx.bundle_shred_dests[ 0 ].ip4==dyn_ip4 && ctx.bundle_shred_dests[ 0 ].port==9001 );
+
+  /* Admin add of an existing dynamic dest removes it from the dynamic
+     list so it is not sent twice. */
+  request( &stem, dyn_ip4, 9001, leader, 0 );
+  FD_TEST( ctx.adtl_dests_leader_cnt==5UL && ctx.bundle_shred_dest_cnt==0UL );
+  FD_TEST( ctx.adtl_dests_leader[ 4 ].ip4==dyn_ip4 && ctx.adtl_dests_leader[ 4 ].port==9001 );
+
+  /* Clearing dynamic destinations keeps the admin-added entry. */
+  *bundle_msg = (fd_bundle_shred_dests_t){0};
+  during_frag( &ctx, 1UL, 1UL, 0UL, 0UL, sizeof(fd_bundle_shred_dests_t), 0UL );
+  after_frag ( &ctx, 1UL, 1UL, 0UL, sizeof(fd_bundle_shred_dests_t), 0UL, 0UL, &stem );
+  FD_TEST( ctx.adtl_dests_leader_cnt==5UL && ctx.bundle_shred_dest_cnt==0UL );
+  FD_TEST( has_shred_destination( ctx.adtl_dests_leader, ctx.adtl_dests_leader_cnt, dyn_ip4, 9001 ) );
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

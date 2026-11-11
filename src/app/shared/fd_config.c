@@ -409,6 +409,19 @@ fd_config_fill( fd_config_t * config,
   else if( FD_LIKELY( !strcmp( config->tiles.pack.schedule_strategy, "auction"  ) ) ) config->tiles.pack.schedule_strategy_enum = 2;
   else FD_LOG_ERR(( "[tiles.pack.schedule_strategy] %s not recognized", config->tiles.pack.schedule_strategy ));
 
+  if( config->tiles.bundle.block_engine.url[ 0 ] ) {
+    if( FD_UNLIKELY( !config->tiles.bundle.block_engine.protocol[ 0 ] ) ) {
+      FD_LOG_ERR(( "[tiles.bundle.block_engine.url] requires [tiles.bundle.block_engine.protocol]" ));
+    }
+    FD_LOG_ERR(( "[tiles.bundle.block_engine.protocol] \"%s\" not recognized", config->tiles.bundle.block_engine.protocol ));
+  } else if( FD_UNLIKELY( config->tiles.bundle.block_engine.protocol[ 0 ] ) ) {
+    FD_LOG_ERR(( "[tiles.bundle.block_engine.protocol] requires [tiles.bundle.block_engine.url]" ));
+  }
+
+  if( FD_UNLIKELY( config->tiles.bundle.block_engine.slot_end.remaining_millis>10000UL ) ) {
+    FD_LOG_ERR(( "[tiles.bundle.block_engine.slot_end.remaining_millis] must be at most 10000" ));
+  }
+
   fd_config_fill_net( config );
   fd_config_fillf( config );
 

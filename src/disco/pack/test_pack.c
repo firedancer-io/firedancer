@@ -380,7 +380,7 @@ schedule_validate_microblock( fd_pack_t * pack,
 
   ulong pre_txn_cnt  = fd_pack_avail_txn_cnt( pack );
   fd_pack_microblock_complete( pack, bank_tile );
-  ulong txn_cnt = fd_pack_schedule_next_microblock( pack, total_cus, bank_tile, ALL, outcome->results );
+  ulong txn_cnt = fd_pack_schedule_next_microblock( pack, total_cus, bank_tile, ALL, outcome->results, NULL );
   ulong post_txn_cnt = fd_pack_avail_txn_cnt( pack );
 
 #if DETAILED_STATUS_MESSAGES
@@ -754,7 +754,7 @@ performance_test2( void ) {
       }
       ulong scheduled = 0UL;
       for( ulong i=0UL; i<1024UL/MAX_TXN_PER_MICROBLOCK+1UL; i++ ) {
-        scheduled += fd_pack_schedule_next_microblock( pack, MAX_TXN_PER_MICROBLOCK*26000UL, i&3UL, ALL, outcome.results );
+        scheduled += fd_pack_schedule_next_microblock( pack, MAX_TXN_PER_MICROBLOCK*26000UL, i&3UL, ALL, outcome.results, NULL );
         fd_pack_microblock_complete( pack, i&3UL );
       }
       FD_TEST( scheduled==1024UL );
@@ -865,7 +865,7 @@ void performance_test( int extra_bench ) {
       for( ulong j=0UL; j<heap_sz/2UL; j++ ) {
         /* With a cap of tx2_cost-1 CUs, nothing fits, but we scan the whole heap
            each time to figure that out. */
-        fd_pack_schedule_next_microblock( pack, tx2_cost - 1UL, 0UL, ALL, outcome.results );
+        fd_pack_schedule_next_microblock( pack, tx2_cost - 1UL, 0UL, ALL, outcome.results, NULL );
         fd_pack_microblock_complete( pack, 0UL );
       }
       if( FD_LIKELY( iter>=WARMUP ) ) skip0     += fd_log_wallclock( );
@@ -877,7 +877,7 @@ void performance_test( int extra_bench ) {
       for( ulong j=0UL; j<heap_sz; j++ ) {
         /* With a cap of tx1_cost CUs, we schedule 1 transaction and then
            immediately break. */
-        FD_TEST( 1UL==fd_pack_schedule_next_microblock( pack, tx1_cost, 0UL, ALL, outcome.results ));
+        FD_TEST( 1UL==fd_pack_schedule_next_microblock( pack, tx1_cost, 0UL, ALL, outcome.results, NULL ));
         fd_pack_microblock_complete( pack, 0UL );
       }
       if( FD_LIKELY( iter>=WARMUP ) ) schedule += fd_log_wallclock( );
@@ -906,7 +906,7 @@ void performance_test( int extra_bench ) {
            1 (which conflict because of accounts), finally find an
            instance of transaction 2, schedule it, and then immediately
            break. */
-        FD_TEST( 2UL==fd_pack_schedule_next_microblock( pack, tx1_cost+tx2_cost+1, 0UL, ALL, outcome.results ) );
+        FD_TEST( 2UL==fd_pack_schedule_next_microblock( pack, tx1_cost+tx2_cost+1, 0UL, ALL, outcome.results, NULL ) );
         fd_pack_microblock_complete( pack, 0UL );
       }
       if( FD_LIKELY( iter>=WARMUP ) ) skip1 += fd_log_wallclock( );
@@ -935,7 +935,7 @@ void performance_test( int extra_bench ) {
            conflict because of accounts), finally find an instance of
            transaction 2, schedule it, then continue skipping through
            all the copies of transaction 2. */
-        FD_TEST( 2UL==fd_pack_schedule_next_microblock( pack, 5000000UL, 0UL, ALL, outcome.results ) );
+        FD_TEST( 2UL==fd_pack_schedule_next_microblock( pack, 5000000UL, 0UL, ALL, outcome.results, NULL ) );
         fd_pack_microblock_complete( pack, 0UL );
       }
       if( FD_LIKELY( iter>=WARMUP ) ) skip2 += fd_log_wallclock( );
@@ -1005,7 +1005,7 @@ void performance_end_block( void ) {
         fd_pack_insert_txn_fini( pack, slot, 0UL, &_deleted );
       }
       while( fd_pack_avail_txn_cnt( pack )>0UL ) {
-        FD_TEST( fd_pack_schedule_next_microblock( pack, 5000000UL, 0UL, ALL, outcome.results ) );
+        FD_TEST( fd_pack_schedule_next_microblock( pack, 5000000UL, 0UL, ALL, outcome.results, NULL ) );
         fd_pack_microblock_complete( pack, 0UL );
       }
 
@@ -1477,7 +1477,7 @@ test_copy_out( void ) {
 
       fd_pack_microblock_complete( pack, 0UL );
       fd_memset( outcome.results, COPY_OUT_CANARY, sizeof(fd_txn_e_t) );
-      FD_TEST( fd_pack_schedule_next_microblock( pack, 1000000UL, 0UL, FD_PACK_SCHEDULE_TXN, outcome.results )==1UL );
+      FD_TEST( fd_pack_schedule_next_microblock( pack, 1000000UL, 0UL, FD_PACK_SCHEDULE_TXN, outcome.results, NULL )==1UL );
       check_slot( outcome.results, 0UL );
       fd_pack_delete( fd_pack_leave( pack ) );
 
@@ -1494,10 +1494,10 @@ test_copy_out( void ) {
       FD_TEST( fd_pack_insert_bundle_fini( pack, bundle, 3UL, 1000UL, 0, NULL, &_deleted )>=0 );
 
       /* The previous iteration left pack_scratch READY */
-      FD_TEST( fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 0UL, FD_PACK_SCHEDULE_BUNDLE, outcome.results )==0UL );
+      FD_TEST( fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 0UL, FD_PACK_SCHEDULE_BUNDLE, outcome.results, NULL )==0UL );
       fd_pack_set_initializer_bundles_ready( pack );
       fd_memset( outcome.results, COPY_OUT_CANARY, 3UL*sizeof(fd_txn_e_t) );
-      FD_TEST( fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 0UL, FD_PACK_SCHEDULE_BUNDLE, outcome.results )==3UL );
+      FD_TEST( fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 0UL, FD_PACK_SCHEDULE_BUNDLE, outcome.results, NULL )==3UL );
       for( ulong j=0UL; j<3UL; j++ ) check_slot( outcome.results+j, j );
       fd_pack_delete( fd_pack_leave( pack ) );
     }
@@ -1782,7 +1782,7 @@ test_bundle_nonce( void ) {
   FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
 
   /* Schedule transactions */
-  ulong txn_cnt = fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 0UL, FD_PACK_SCHEDULE_BUNDLE, outcome.results );
+  ulong txn_cnt = fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 0UL, FD_PACK_SCHEDULE_BUNDLE, outcome.results, NULL );
   FD_TEST( txn_cnt == 3UL );
   FD_TEST( fd_pack_avail_txn_cnt( pack ) == 0UL );
   for( ulong j = 0UL; j < 3UL; j++ ) {
@@ -1843,7 +1843,7 @@ test_bundle_nonce( void ) {
   result = fd_pack_insert_bundle_fini( pack, bundle, 3UL, 1000UL, 0, NULL, &_deleted );
   FD_TEST( result==FD_PACK_INSERT_ACCEPT_NONCE_NONVOTE_REPLACE );
   FD_TEST( fd_pack_avail_txn_cnt( pack )==3UL );
-  fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 0UL, FD_PACK_SCHEDULE_BUNDLE|FD_PACK_SCHEDULE_TXN, outcome.results );
+  fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 0UL, FD_PACK_SCHEDULE_BUNDLE|FD_PACK_SCHEDULE_TXN, outcome.results, NULL );
   fd_pack_microblock_complete( pack, 0UL );
   FD_TEST( fd_pack_avail_txn_cnt( pack )==0UL );
   FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
@@ -1985,7 +1985,7 @@ result_id( fd_txn_e_t const * r ) {
    ULONG_MAX if nothing was scheduled */
 static ulong
 schedule_bundle_id( fd_pack_t * pack ) {
-  ulong cnt = fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 0UL, FD_PACK_SCHEDULE_BUNDLE, outcome.results );
+  ulong cnt = fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 0UL, FD_PACK_SCHEDULE_BUNDLE, outcome.results, NULL );
   if( !cnt ) return ULONG_MAX;
   fd_pack_microblock_complete( pack, 0UL );
   return result_id( outcome.results );
@@ -1995,6 +1995,54 @@ static ulong
 pre_rotation_bundle_cnt( fd_pack_t const * pack ) {
   fd_pack_metrics_write( pack );
   return FD_MGAUGE_GET( PACK, PRE_ROTATION_BUNDLE_PENDING );
+}
+
+/* A bundle of one without revert protection is copied out as a normal
+   transaction */
+static void
+test_bundle_no_revert( void ) {
+  for( uint no_revert=0U; no_revert<2U; no_revert++ ) {
+    fd_pack_t * pack = init_all( 32UL, 1UL, 32UL, &outcome );
+    fd_pack_set_initializer_bundles_ready( pack );
+    fd_pack_set_rotation_end_ns( pack, LONG_MAX );
+    fd_txn_e_t * _bundle[ 1 ];
+    fd_txn_e_t * const * bundle = fd_pack_insert_bundle_init( pack, _bundle, 1UL );
+    make_tip_transaction1( bundle[ 0 ]->txnp, 0UL, 10000U, 1UL, 0UL, "A" );
+    bundle[ 0 ]->txnp->flags = fd_uint_if( !!no_revert, FD_TXN_P_FLAGS_NO_REVERT, 0U );
+    ulong deleted;
+    FD_TEST( fd_pack_insert_bundle_fini( pack, bundle, 1UL, 1000UL, 0, NULL, &deleted )>=0 );
+    FD_TEST( fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 0UL, FD_PACK_SCHEDULE_BUNDLE, outcome.results, NULL )==1UL );
+    FD_TEST( (!(outcome.results->txnp->flags & FD_TXN_P_FLAGS_BUNDLE))==!!no_revert );
+    fd_pack_microblock_complete( pack, 0UL );
+
+    /* Reusing the released pool slot without setting flags must not
+       inherit NO_REVERT (e.g. initializer bundles generated by pack). */
+    bundle = fd_pack_insert_bundle_init( pack, _bundle, 1UL );
+    make_tip_transaction1( bundle[ 0 ]->txnp, 1UL, 10000U, 2UL, 0UL, "B" );
+    FD_TEST( fd_pack_insert_bundle_fini( pack, bundle, 1UL, 1000UL, 1, NULL, &deleted )>=0 );
+    FD_TEST( fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 0UL, FD_PACK_SCHEDULE_BUNDLE, outcome.results, NULL )==1UL );
+    FD_TEST(  (outcome.results->txnp->flags & FD_TXN_P_FLAGS_BUNDLE)             );
+    FD_TEST(  (outcome.results->txnp->flags & FD_TXN_P_FLAGS_INITIALIZER_BUNDLE) );
+    FD_TEST( !(outcome.results->txnp->flags & FD_TXN_P_FLAGS_NO_REVERT)          );
+    fd_pack_microblock_complete( pack, 0UL );
+  }
+
+  /* fd_pack_delete_bundles clears pending and pre-rotation bundles
+     while leaving regular transactions untouched. */
+  fd_pack_t * pack = init_all( 64UL, 1UL, 8UL, &outcome );
+  fd_pack_set_initializer_bundles_ready( pack );
+  fd_pack_set_rotation_end_ns( pack, LONG_MAX );
+  FD_TEST( insert_tip_bundle( pack, 0UL, 1000UL, 0UL, "A", 1000UL )>=0 );
+  fd_pack_set_rotation_end_ns( pack, LONG_MIN );
+  FD_TEST( insert_tip_bundle( pack, 1UL, 2000UL, 1UL, "B", 1000UL )>=0 );
+  fd_txn_e_t * txne = fd_pack_insert_txn_init( pack );
+  make_tip_transaction1( txne->txnp, 2UL, 10000U, 2UL, 0UL, "C" );
+  ulong del;
+  FD_TEST( fd_pack_insert_txn_fini( pack, txne, 1000UL, &del )>=0 );
+  FD_TEST( fd_pack_avail_txn_cnt( pack )==3UL );
+  FD_TEST( fd_pack_delete_bundles( pack, 0 )==2UL );
+  FD_TEST( fd_pack_avail_txn_cnt( pack )==1UL );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
 }
 
 static void
@@ -2081,7 +2129,7 @@ test_pre_rotation_bundles( void ) {
   FD_TEST( insert_tip_bundle ( pack, 40UL, 6000UL, 0UL, "A", 1000UL )>=0 );
   FD_TEST( insert_tip_bundle2( pack, 41UL, 3000UL, 42UL, 4000UL, 1000UL )>=0 );
   FD_TEST( pre_rotation_bundle_cnt( pack )==2UL );
-  FD_TEST( fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 0UL, FD_PACK_SCHEDULE_BUNDLE, outcome.results )==2UL );
+  FD_TEST( fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 0UL, FD_PACK_SCHEDULE_BUNDLE, outcome.results, NULL )==2UL );
   FD_TEST( result_id( outcome.results+0 )==41UL );
   FD_TEST( result_id( outcome.results+1 )==42UL );
   fd_pack_microblock_complete( pack, 0UL );
@@ -2097,9 +2145,9 @@ test_pre_rotation_bundles( void ) {
   fd_pack_set_rotation_end_ns( pack, LONG_MAX );
   make_transaction( 51UL, 1000U, 100U, 11.0, "A", "Z", NULL, NULL );
   FD_TEST( insert( 51UL, pack )>=0 );
-  FD_TEST( fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 0UL, FD_PACK_SCHEDULE_TXN, outcome.results )==1UL );
+  FD_TEST( fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 0UL, FD_PACK_SCHEDULE_TXN, outcome.results, NULL )==1UL );
   FD_TEST( insert_tip_bundle( pack, 52UL, 1UL, 1UL, "A", 1000UL )>=0 );
-  FD_TEST( fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 1UL, FD_PACK_SCHEDULE_BUNDLE, outcome.results )==0UL );
+  FD_TEST( fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 1UL, FD_PACK_SCHEDULE_BUNDLE, outcome.results, NULL )==0UL );
   fd_pack_microblock_complete( pack, 0UL );
   FD_TEST( schedule_bundle_id( pack )==52UL );
   FD_TEST( schedule_bundle_id( pack )==50UL );
@@ -2290,9 +2338,9 @@ test_next_auction( void ) {
 
   /* We expect only the transaction that arrived before the auction
      started to be scheduled. */
-  FD_TEST( 1UL==fd_pack_schedule_next_microblock( pack, 10000000UL, 0UL, ALL, outcome.results ) );
+  FD_TEST( 1UL==fd_pack_schedule_next_microblock( pack, 10000000UL, 0UL, ALL, outcome.results, NULL ) );
   fd_pack_microblock_complete( pack, 0UL );
-  FD_TEST( 0UL==fd_pack_schedule_next_microblock( pack, 10000000UL, 0UL, ALL, outcome.results ) );
+  FD_TEST( 0UL==fd_pack_schedule_next_microblock( pack, 10000000UL, 0UL, ALL, outcome.results, NULL ) );
   fd_pack_microblock_complete( pack, 0UL );
 
   /* When we end the auction, the transaction that is held in
@@ -2300,7 +2348,7 @@ test_next_auction( void ) {
   fd_pack_auction_end( pack );
   FD_TEST( fd_pack_next_auction_txn_cnt( pack )==0UL );
   FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
-  FD_TEST( 1UL==fd_pack_schedule_next_microblock( pack, 10000000UL, 0UL, ALL, outcome.results ) );
+  FD_TEST( 1UL==fd_pack_schedule_next_microblock( pack, 10000000UL, 0UL, ALL, outcome.results, NULL ) );
   fd_pack_microblock_complete( pack, 0UL );
   FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
 
@@ -2410,6 +2458,7 @@ main( int     argc,
   test_duplicate_sig();
   test_nonce();
   test_bundle_nonce();
+  test_bundle_no_revert();
   test_pre_rotation_bundles();
   test_pre_rotation_bundle_lifecycle();
   test_pre_rotation_bundle_size_limit();

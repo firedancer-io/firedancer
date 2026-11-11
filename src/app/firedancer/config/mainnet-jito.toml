@@ -13,7 +13,7 @@
         servers = [ "http://solana-mainnet-rpc.jumpisolated.com:8899" ]
 [tiles.bundle]
     enabled = true
-    url = "https://mainnet.block-engine.jito.wtf"
+    bundle_url = "https://mainnet.block-engine.jito.wtf"
     tip_distribution_program_addr = "4R3gSG8BpU4t19KYj8CfnbtRpnT8gtk4dvTHxVRwc2r7"
     tip_payment_program_addr = "T1pyyaTNZsKv2WcRAB8oVnk93mLJw2XzjtVYqCsaHqt"
     tip_distribution_authority = "8F4jGUmxF36vQ6yabnsxX6AQVXdKBhs8kGSUuRKSg8Xt"

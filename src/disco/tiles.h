@@ -58,6 +58,9 @@ struct fd_became_leader {
   /* The block height of the slot for which we are becoming leader. */
   ulong block_height;
 
+  /* 1 if we are also leader for the slot after it, 0 otherwise. */
+  int leader_next_slot;
+
   /* Consensus-critical cost limits for the slot we are becoming leader.
      These are typically unchanging, but may change after a feature
      activation. */
@@ -87,6 +90,41 @@ struct fd_became_leader {
   int parent_unconfirmed;
 };
 typedef struct fd_became_leader fd_became_leader_t;
+
+/* fd_pack_leader_state_t is published by pack to the bundle tile when
+   pack starts packing a leader slot, then periodically until the slot
+   ends. */
+struct fd_pack_leader_state {
+  ulong slot;
+  long  slot_start_ns; /* fd_log_wallclock() */
+  long  slot_end_ns;
+  ulong tick;          /* ticks elapsed in the slot, in [0,ticks_per_slot] */
+  ulong cus_remaining; /* block cost limit minus the cost packed so far */
+};
+typedef struct fd_pack_leader_state fd_pack_leader_state_t;
+
+/* fd_bundle_tpu is published by the bundle tile to gossip whenever the
+   TPU to advertise changes: a block engine's TPU while connected to it,
+   or all zero to advertise our own.  Ports are in host byte order. */
+struct fd_bundle_tpu {
+  uint   ip4;
+  uint   fwd_ip4;
+  ushort port;
+  ushort fwd_port;
+};
+typedef struct fd_bundle_tpu fd_bundle_tpu_t;
+
+/* fd_bundle_shred_dests is published by the bundle tile to the shred
+   tiles whenever the block engine's leader shred receivers change.
+   Addresses are IPv4 in network byte order and ports in host byte
+   order. */
+#define FD_BUNDLE_SHRED_DEST_MAX (32UL)
+struct fd_bundle_shred_dests {
+  ulong  cnt;
+  uint   ip4 [ FD_BUNDLE_SHRED_DEST_MAX ];
+  ushort port[ FD_BUNDLE_SHRED_DEST_MAX ];
+};
+typedef struct fd_bundle_shred_dests fd_bundle_shred_dests_t;
 
 /* fd_txn_ns_dt contains nanosecond offsets for an executed solana
    transaction relative to the publish event by pack for its
@@ -121,6 +159,11 @@ struct fd_microblock_trailer {
      executed against (the durable fork discriminator).  Used by
      monitoring (the GUI) to key per-fork transaction history. */
   ulong bank_seq;
+
+  /* Local builder submission and member position, for execution feedback.
+     bundle_id is zero for transactions not submitted by a block builder. */
+  ulong bundle_id;
+  uint  bundle_txn_idx;
 
   fd_txn_ns_dt_t txn_ns_dt;
 
@@ -214,6 +257,9 @@ struct fd_microblock_execle_trailer {
      conflicting transactions that should be executed in order, and
      all either commit or fail atomically. */
   int is_bundle;
+
+  /* Local builder submission, or zero for non-builder work. */
+  ulong bundle_id;
 };
 typedef struct fd_microblock_execle_trailer fd_microblock_execle_trailer_t;
 

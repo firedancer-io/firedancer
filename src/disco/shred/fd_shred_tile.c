@@ -101,6 +101,7 @@
 #define IN_KIND_GOSSIP  ( 8UL)
 #define IN_KIND_ROOTEDR (11UL) /* Alpenglow */
 #define IN_KIND_ADMIN   (12UL)
+#define IN_KIND_BUNDLE  (13UL)
 
 #define NET_OUT_IDX     1
 #define SIGN_OUT_IDX    2
@@ -186,6 +187,9 @@ typedef struct {
 
   ulong                    adtl_dests_leader_cnt;
   fd_shred_dest_weighted_t adtl_dests_leader    [ FD_TOPO_ADTL_DESTS_MAX ];
+  ulong                    bundle_shred_dest_cnt;
+  fd_shred_dest_weighted_t bundle_shred_dests   [ FD_BUNDLE_SHRED_DEST_MAX ];
+  fd_bundle_shred_dests_t  bundle_shred_staged  [ 1 ];
   ulong                    adtl_dests_retransmit_cnt;
   fd_shred_dest_weighted_t adtl_dests_retransmit[ FD_TOPO_ADTL_DESTS_MAX ];
 
@@ -424,6 +428,8 @@ before_frag( fd_shred_ctx_t * ctx,
     return 1;
   }
 
+  if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_BUNDLE ) ) return 0;
+
   if( FD_UNLIKELY( !ctx->shredder->shred_version && ctx->in_kind[ in_idx ]!=IN_KIND_ADMIN ) ) return -1;
 
   if( FD_LIKELY( ctx->in_kind[ in_idx ]==IN_KIND_POH ) ) {
@@ -461,6 +467,14 @@ during_frag( fd_shred_ctx_t * ctx,
   ctx->fwd_meta          = 0;
 
   ctx->tsorig = fd_frag_meta_ts_comp( fd_tickcount() );
+
+  if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_BUNDLE ) ) {
+    if( FD_UNLIKELY( chunk<ctx->in[ in_idx ].chunk0 || chunk>ctx->in[ in_idx ].wmark || sz!=sizeof(fd_bundle_shred_dests_t) ) )
+      FD_LOG_ERR(( "chunk %lu %lu corrupt, not in range [%lu,%lu]", chunk, sz,
+                   ctx->in[ in_idx ].chunk0, ctx->in[ in_idx ].wmark ));
+    *ctx->bundle_shred_staged = *(fd_bundle_shred_dests_t const *)fd_chunk_to_laddr_const( ctx->in[ in_idx ].mem, chunk );
+    return;
+  }
 
   if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_REPAIR ) ) {
     if( FD_UNLIKELY( chunk<ctx->in[ in_idx ].chunk0 || chunk>ctx->in[ in_idx ].wmark || sz>FD_NET_MTU ) )
@@ -886,7 +900,8 @@ fan_out( fd_shred_ctx_t *     ctx,
     }
   } else {
     for( ulong i=0UL; i<k; i++ ) {
-      for( ulong j=0UL; j<ctx->adtl_dests_leader_cnt; j++ ) send_shred( ctx, stem, shreds[ i ], ctx->adtl_dests_leader+j, tsorig );
+      for( ulong j=0UL; j<ctx->adtl_dests_leader_cnt; j++ ) send_shred( ctx, stem, shreds[ i ], ctx->adtl_dests_leader+j,  tsorig );
+      for( ulong j=0UL; j<ctx->bundle_shred_dest_cnt; j++ ) send_shred( ctx, stem, shreds[ i ], ctx->bundle_shred_dests+j, tsorig );
     }
     out_stride = k;
     *max_dest_cnt = 2UL; /* Root of turbine tree and next leader */
@@ -1085,7 +1100,15 @@ after_frag( fd_shred_ctx_t *    ctx,
       result = FD_ADD_SHRED_DEST_RESULT_FULL;
     } else {
       fd_shred_dest_weighted_t dest = { .ip4=ip4, .port=port };
-      if( add_leader     ) ctx->adtl_dests_leader    [ ctx->adtl_dests_leader_cnt++     ] = dest;
+      if( add_leader ) {
+        ctx->adtl_dests_leader[ ctx->adtl_dests_leader_cnt++ ] = dest;
+        for( ulong j=0UL; j<ctx->bundle_shred_dest_cnt; j++ ) {
+          if( ctx->bundle_shred_dests[ j ].ip4==ip4 && ctx->bundle_shred_dests[ j ].port==port ) {
+            ctx->bundle_shred_dests[ j ] = ctx->bundle_shred_dests[ --ctx->bundle_shred_dest_cnt ];
+            break;
+          }
+        }
+      }
       if( add_retransmit ) ctx->adtl_dests_retransmit[ ctx->adtl_dests_retransmit_cnt++ ] = dest;
     }
     fd_stem_publish( stem, ctx->admin_out_idx, result, 0UL, 0UL, 0UL, tsorig, fd_frag_meta_ts_comp( fd_tickcount() ) );
@@ -1125,6 +1148,20 @@ after_frag( fd_shred_ctx_t *    ctx,
         fd_stake_ci_dest_remove( ctx->stake_ci, fd_type_pun_const( ctx->gossip_upd_buf->origin ) );
       }
     }
+    return;
+  }
+
+  if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_BUNDLE ) ) {
+    ulong cnt = 0UL;
+    ulong dyn = fd_ulong_min( ctx->bundle_shred_staged->cnt, FD_BUNDLE_SHRED_DEST_MAX );
+    for( ulong j=0UL; j<dyn; j++ ) {
+      uint   ip4  = ctx->bundle_shred_staged->ip4 [ j ];
+      ushort port = ctx->bundle_shred_staged->port[ j ];
+      if( FD_UNLIKELY( has_shred_destination( ctx->adtl_dests_leader,  ctx->adtl_dests_leader_cnt, ip4, port ) ||
+                       has_shred_destination( ctx->bundle_shred_dests, cnt,                        ip4, port ) ) ) continue;
+      ctx->bundle_shred_dests[ cnt++ ] = (fd_shred_dest_weighted_t){ .ip4 = ip4, .port = port };
+    }
+    ctx->bundle_shred_dest_cnt = cnt;
     return;
   }
 
@@ -1320,6 +1357,7 @@ privileged_init( fd_topo_t const *      topo,
                                             "tiles.shred.additional_shred_destinations_retransmit",
                                             ctx->adtl_dests_retransmit );
   ctx->adtl_dests_leader_cnt = tile->shred.adtl_dests_leader_cnt;
+  ctx->bundle_shred_dest_cnt = 0UL;
   fd_shred_resolve_additional_destinations( tile->shred.adtl_dests_leader,
                                             tile->shred.adtl_dests_leader_cnt,
                                             "tiles.shred.additional_shred_destinations_leader",
@@ -1515,6 +1553,7 @@ unprivileged_init( fd_topo_t const *      topo,
       FD_TEST( ctx->admin_out_idx!=ULONG_MAX );
       ctx->in_kind[ i ] = IN_KIND_ADMIN;
     }
+    else if( FD_LIKELY( !strcmp( link->name, "bundle_shred"  ) ) ) ctx->in_kind[ i ] = IN_KIND_BUNDLE;
     else FD_LOG_ERR(( "shred tile has unexpected input link %lu %s", i, link->name ));
 
     if( FD_LIKELY( !!link->mtu ) ) {

@@ -1,8 +1,10 @@
 # Bundle tile
 
 The bundle tile (`fd_bundle_tile.c`) owns tile lifecycle, epoll/stem
-scheduling, keyguard/keyswitch integration, sleep-mode gating, and
-publishing received packets/bundles downstream to `verify`.
+scheduling, keyguard/keyswitch integration, sleep-mode gating,
+leader-state tracking, dynamic TPU/shred updates (`bundle_gossip`,
+`bundle_shred`), and publishing received packets/bundles downstream to
+`verify` and `pack`.
 
 Protocol clients are decoupled from the tile shell and share common
 non-blocking socket, async DNS (`fd_adns`), TLS, HTTP/2 gRPC, keepalive,

@@ -56,13 +56,23 @@ struct fd_txn_m {
        the block engine, and the validator will crank the tip payment
        program with these values, if it is not using them already.
        These fields are provided on every transaction in a bundle;
-       pack uses the values from the first transaction. */
+       pack uses the values from the first transaction.
+
+       A block builder sends ordered bundles and standalone
+       transactions valid for leader slots in [min_slot, max_slot]
+       (min_slot==max_slot for a single slot; min_slot==0 for an upper
+       bound).  Both are 0 for unscheduled bundle streams.  atomic is 1
+       if the batch reverts as a unit on error, and 0 for standalone
+       transactions that may land even if they fail. */
     ulong bundle_id;
     ulong bundle_txn_cnt;
+    ulong min_slot;
+    ulong max_slot;
     uchar commission;
     uchar commission_pubkey[ 32 ];
+    uchar atomic;
 
-    /* alignof is 8, so 7 bytes of padding here */
+    /* alignof is 8, so 6 bytes of padding here */
 
   } block_engine;
 

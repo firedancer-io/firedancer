@@ -47,10 +47,13 @@ bundle_client_topo( config_t *   config ) {
 
   /* Tile config */
 
-  fd_cstr_ncpy( bundle_tile->bundle.url, config->tiles.bundle.url, sizeof(bundle_tile->bundle.url) );
-  bundle_tile->bundle.url_len = strnlen( bundle_tile->bundle.url, sizeof(bundle_tile->bundle.url)-1UL );
+  fd_cstr_ncpy( bundle_tile->bundle.bundle_url, config->tiles.bundle.bundle_url, sizeof(bundle_tile->bundle.bundle_url) );
+  bundle_tile->bundle.bundle_url_len = strnlen( bundle_tile->bundle.bundle_url, sizeof(bundle_tile->bundle.bundle_url)-1UL );
   fd_cstr_ncpy( bundle_tile->bundle.sni, config->tiles.bundle.tls_domain_name, sizeof(bundle_tile->bundle.sni) );
   bundle_tile->bundle.sni_len = strnlen( bundle_tile->bundle.sni, sizeof(bundle_tile->bundle.sni)-1UL );
+  fd_cstr_ncpy( bundle_tile->bundle.block_engine_url, config->tiles.bundle.block_engine.url, sizeof(bundle_tile->bundle.block_engine_url) );
+  bundle_tile->bundle.block_engine_url_len = strnlen( bundle_tile->bundle.block_engine_url, sizeof(bundle_tile->bundle.block_engine_url)-1UL );
+  bundle_tile->bundle.block_engine_protocol = config->tiles.bundle.block_engine.protocol_enum;
   fd_cstr_ncpy( bundle_tile->bundle.identity_key_path, config->paths.identity_key, sizeof(bundle_tile->bundle.identity_key_path) );
   fd_cstr_ncpy( bundle_tile->bundle.key_log_path, config->development.bundle.ssl_key_log_file, sizeof(bundle_tile->bundle.key_log_path) );
   bundle_tile->bundle.buf_sz = config->development.bundle.buffer_size_kib<<10;
