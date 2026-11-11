@@ -963,7 +963,7 @@ fd_topo_initialize( config_t * config ) {
 
     /**/                 fd_topob_tile( topo, "bundle",  "bundle",  "metric_in", tile_to_cpu[ topo->tile_cnt ], 1, 0, 1 );
 
-    /**/                 fd_topob_tile_out( topo, "bundle", 0UL, "bundle_verif", 0UL );
+    /**/                 fd_topob_tile_out( topo, "bundle", 0UL,                        "bundle_verif",   0UL                                                );
     FOR(verify_tile_cnt) fd_topob_tile_in(  topo, "verify", i,             "metric_in", "bundle_verif",   0UL,        FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED   );
 
     /**/                 fd_topob_tile_in(  topo, "sign",   0UL,           "metric_in", "bundle_sign",    0UL,        FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED   );
@@ -971,14 +971,37 @@ fd_topo_initialize( config_t * config ) {
     /**/                 fd_topob_tile_in(  topo, "bundle", 0UL,           "metric_in", "sign_bundle",    0UL,        FD_TOPOB_UNRELIABLE, FD_TOPOB_UNPOLLED );
     /**/                 fd_topob_tile_out( topo, "sign",   0UL,                        "sign_bundle",    0UL                                                );
 
-    if( leader_enabled ) {
-      /**/               fd_topob_tile_in(  topo, "sign",   0UL,           "metric_in", "pack_sign",      0UL,        FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED   );
-      /**/               fd_topob_tile_out( topo, "pack",   0UL,                        "pack_sign",      0UL                                                );
-      /**/               fd_topob_tile_in(  topo, "pack",   0UL,           "metric_in", "sign_pack",      0UL,        FD_TOPOB_UNRELIABLE, FD_TOPOB_UNPOLLED );
-      /**/               fd_topob_tile_out( topo, "sign",   0UL,                        "sign_pack",      0UL                                                );
-    }
+    /**/                 fd_topob_tile_in(  topo, "sign",   0UL,           "metric_in", "pack_sign",      0UL,        FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED   );
+    /**/                 fd_topob_tile_out( topo, "pack",   0UL,                        "pack_sign",      0UL                                                );
+    /**/                 fd_topob_tile_in(  topo, "pack",   0UL,           "metric_in", "sign_pack",      0UL,        FD_TOPOB_UNRELIABLE, FD_TOPOB_UNPOLLED );
+    /**/                 fd_topob_tile_out( topo, "sign",   0UL,                        "sign_pack",      0UL                                                );
+    /**/                 fd_topob_tile_in(  topo, "bundle", 0UL,           "metric_in", "replay_slot",    0UL,        FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED   );
 
-    if( leader_enabled ) fd_topob_tile_in(  topo, "bundle", 0UL,           "metric_in", "replay_slot",    0UL,        FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED   );
+    if( config->tiles.bundle.block_engine.url[ 0 ] ) {
+      if( config->tiles.bundle.block_engine.advertise_tpu ) {
+        /**/                 fd_topob_wksp(     topo, "bundle_gossip" );
+        /**/                 fd_topob_link(     topo, "bundle_gossip", "bundle_gossip", 128UL, sizeof(fd_bundle_tpu_t),         1UL );
+        /**/                 fd_topob_tile_out( topo, "bundle", 0UL,                    "bundle_gossip",  0UL                                                );
+        /**/                 fd_topob_tile_in(  topo, "gossip", 0UL,       "metric_in", "bundle_gossip",  0UL,        FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED   );
+      }
+
+      if( config->tiles.bundle.block_engine.forward_shreds ) {
+        /**/                 fd_topob_wksp(     topo, "bundle_shred"  );
+        /**/                 fd_topob_link(     topo, "bundle_shred",  "bundle_shred",  16UL,  sizeof(fd_bundle_shred_dests_t), 1UL );
+        /**/                 fd_topob_tile_out( topo, "bundle", 0UL,                    "bundle_shred",   0UL                                                );
+        FOR(shred_tile_cnt)  fd_topob_tile_in(  topo, "shred",  i,         "metric_in", "bundle_shred",   0UL,        FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED   );
+      }
+
+      /**/                   fd_topob_wksp(     topo, "pack_bundle"   );
+      /**/                   fd_topob_link(     topo, "pack_bundle",   "pack_bundle",   128UL, sizeof(fd_pack_leader_state_t),  1UL );
+      /**/                   fd_topob_tile_out( topo, "pack",   0UL,                    "pack_bundle",    0UL                                                );
+      /**/                   fd_topob_tile_in(  topo, "bundle", 0UL,       "metric_in", "pack_bundle",    0UL,        FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED   );
+
+      fd_topo_obj_t * active_obj = fd_topob_obj( topo, "fseq", "pack_bundle" );
+      fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "bundle", 0UL ) ], active_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
+      fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "pack",   0UL ) ], active_obj, FD_SHMEM_JOIN_MODE_READ_ONLY  );
+      FD_TEST( fd_pod_insert_ulong( topo->props, "bundle_active", active_obj->id ) );
+    }
 
     if( config->tiles.gui.enabled ) { /* GUI is the only consumer of bundle_status */
       fd_topob_wksp( topo, "bundle_status" );
@@ -1932,6 +1955,8 @@ fd_topo_configure_tile( fd_topo_tile_t * tile,
     tile->pack.bench_max_shreds_per_block    = config->development.bench.max_shreds_per_block;
     tile->pack.use_consumed_cus              = config->tiles.pack.use_consumed_cus;
     tile->pack.schedule_strategy             = config->tiles.pack.schedule_strategy_enum;
+    tile->pack.block_engine_slot_end_ns      = config->tiles.bundle.block_engine.pack_local_remaining_millis * 1000000UL;
+    tile->pack.block_engine_slot_end_cus     = config->tiles.bundle.block_engine.pack_local_remaining_cus;
     tile->pack.acct_blocklist_cnt            = config->tiles.pack.account_blocklist_cnt;
 
     for( ulong i=0UL; i<tile->pack.acct_blocklist_cnt; i++ ) {
@@ -2090,14 +2115,14 @@ fd_topo_configure_tile( fd_topo_tile_t * tile,
     tile->backtest.boot_timestamp_nanos = config->boot_timestamp_nanos;
 
   } else if( FD_UNLIKELY( !strcmp( tile->name, "bundle" ) ) ) {
-    fd_cstr_ncpy( tile->bundle.url, config->tiles.bundle.url, sizeof(tile->bundle.url) );
-    tile->bundle.url_len = strnlen( tile->bundle.url, sizeof(tile->bundle.url)-1UL );
-    fd_cstr_ncpy( tile->bundle.sni, config->tiles.bundle.tls_domain_name, sizeof(tile->bundle.sni) );
-    tile->bundle.sni_len = strnlen( tile->bundle.sni, sizeof(tile->bundle.sni)-1UL );
-    fd_cstr_ncpy( tile->bundle.identity_key_path, identity_key_path, sizeof(tile->bundle.identity_key_path) );
-    fd_cstr_ncpy( tile->bundle.key_log_path, config->development.bundle.ssl_key_log_file, sizeof(tile->bundle.key_log_path) );
+    fd_cstr_ncpy( tile->bundle.url,               config->tiles.bundle.url,                    sizeof(tile->bundle.url) );
+    fd_cstr_ncpy( tile->bundle.sni,               config->tiles.bundle.tls_domain_name,        sizeof(tile->bundle.sni) );
+    fd_cstr_ncpy( tile->bundle.block_engine_url,  config->tiles.bundle.block_engine.url,       sizeof(tile->bundle.block_engine_url) );
+    tile->bundle.block_engine_protocol    = config->tiles.bundle.block_engine.protocol_enum;
+    fd_cstr_ncpy( tile->bundle.identity_key_path, identity_key_path,                           sizeof(tile->bundle.identity_key_path) );
+    fd_cstr_ncpy( tile->bundle.key_log_path,      config->development.bundle.ssl_key_log_file, sizeof(tile->bundle.key_log_path) );
     tile->bundle.keepalive_interval_nanos = config->tiles.bundle.keepalive_interval_millis * (ulong)1e6;
-    tile->bundle.tls_cert_verify = !!config->tiles.bundle.tls_cert_verify;
+    tile->bundle.tls_cert_verify          = !!config->tiles.bundle.tls_cert_verify;
 
   } else if( FD_UNLIKELY( !strcmp( tile->name, "solcap" ) ) ) {
 
