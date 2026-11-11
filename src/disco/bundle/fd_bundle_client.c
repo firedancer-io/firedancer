@@ -192,6 +192,64 @@ fd_bundle_sock_connect( fd_bundle_sock_t * sock,
   return 1;
 }
 
+/* fd_bundle_sock_step_connect drives non-blocking TCP connect (backoff
+   check, dial, POLLOUT completion, and connect timeout) on sock without
+   blocking other clients on the tile.  Returns:
+     1: TCP socket is connected
+     0: still backing off or connecting (tile wakes at next_deadline)
+    -1: connect failed or timed out (caller should reset) */
+
+int
+fd_bundle_sock_step_connect( fd_bundle_sock_t * sock,
+                             fd_bundle_tile_t * ctx,
+                             char const *       scheme,
+                             char const *       label,
+                             ulong              label_len,
+                             int *              charge_busy ) {
+  if( FD_LIKELY( sock->connected ) ) return 1;
+
+  if( FD_UNLIKELY( sock->fd>=0 && fd_bundle_now( ctx )>=sock->conn_deadline ) ) {
+    FD_LOG_INFO(( "Bundle connect to " FD_IP4_ADDR_FMT ":%hu timed out (TCP connect)",
+                  FD_IP4_ADDR_FMT_ARGS( sock->server_ip4_addr ), sock->server_tcp_port ));
+    return -1;
+  }
+
+  if( FD_UNLIKELY( sock->fd<0 ) ) {
+    if( FD_UNLIKELY( fd_bundle_sock_should_stall( sock, fd_bundle_now( ctx ) ) ) ) {
+      return 0;
+    }
+    fd_bundle_sock_connect( sock, ctx, scheme, label, label_len );
+    *charge_busy = 1;
+    return 0;
+  }
+
+  struct pollfd pfds[1] = {
+    { .fd = sock->fd, .events = POLLOUT }
+  };
+  int poll_res = fd_syscall_poll( pfds, 1, 0 );
+  if( FD_UNLIKELY( poll_res<0 ) ) {
+    FD_LOG_ERR(( "fd_syscall_poll(tcp_sock) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+  }
+  if( poll_res==0 ) return 0;
+
+  int connect_result = 0;
+  if( pfds[0].revents & (POLLERR|POLLHUP) ) {
+    connect_result = fd_bundle_sock_get_connect_result( sock );
+  connect_failed:
+    FD_LOG_INFO(( "Bundle TCP connect attempt failed (%i-%s)", connect_result, fd_io_strerror( connect_result ) ));
+    return -1;
+  }
+  if( FD_UNLIKELY( !(pfds[0].revents & POLLOUT) ) ) return 0;
+  connect_result = fd_bundle_sock_get_connect_result( sock );
+  if( FD_UNLIKELY( connect_result!=0 ) ) goto connect_failed;
+
+  FD_LOG_DEBUG(( "Bundle TCP socket connected" ));
+  sock->connected = 1;
+  fd_bundle_sock_epoll_out( sock, ctx, 0 );
+  *charge_busy = 1;
+  return 1;
+}
+
 /* Shared TLS + gRPC transport (fd_bundle_grpc_t) *********************/
 
 void
@@ -205,13 +263,8 @@ fd_bundle_grpc_reset( fd_bundle_grpc_t * grpc ) {
 }
 
 static void
-fd_bundle_grpc_create( fd_bundle_grpc_t * grpc ) {
-  fd_bundle_tile_t * ctx    = grpc->ctx;
-  char const *       scheme = grpc->is_ssl ? "https" : "http";
-  if( FD_UNLIKELY( !fd_bundle_sock_connect( &grpc->sock, ctx, scheme, grpc->server_sni, grpc->server_sni_len ) ) ) {
-    return;
-  }
-
+fd_bundle_grpc_init_conn( fd_bundle_grpc_t * grpc ) {
+  fd_bundle_tile_t * ctx = grpc->ctx;
   if( grpc->is_ssl ) {
     fd_tls_t * tls = grpc->tls;
     ulong sni_len = strlen( grpc->server_sni );
@@ -239,59 +292,20 @@ fd_bundle_grpc_io( fd_bundle_grpc_t * grpc,
   fd_bundle_tile_t * ctx  = grpc->ctx;
   fd_bundle_sock_t * sock = &grpc->sock;
 
-  if( FD_UNLIKELY( sock->fd>=0 &&
-                   !( sock->connected && fd_grpc_client_is_connected( grpc->grpc_client ) ) &&
-                   fd_bundle_now( ctx )>=sock->conn_deadline ) ) {
-    FD_LOG_INFO(( "Bundle connect to " FD_IP4_ADDR_FMT ":%hu timed out (%s)",
-                  FD_IP4_ADDR_FMT_ARGS( sock->server_ip4_addr ), sock->server_tcp_port,
-                  sock->connected ? "TLS/HTTP/2 setup" : "TCP connect" ));
-    return -1;
-  }
-
-  /* Wait for TCP socket to connect */
   if( FD_UNLIKELY( !sock->connected ) ) {
-    if( FD_UNLIKELY( sock->fd<0 ) ) goto reconnect;
-
-    struct pollfd pfds[1] = {
-      { .fd = sock->fd, .events = POLLOUT }
-    };
-    int poll_res = fd_syscall_poll( pfds, 1, 0 );
-    if( FD_UNLIKELY( poll_res<0 ) ) {
-      FD_LOG_ERR(( "fd_syscall_poll(tcp_sock) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
-    }
-    if( poll_res==0 ) return 0;
-
-    int connect_result = 0;
-    if( pfds[0].revents & (POLLERR|POLLHUP) ) {
-      connect_result = fd_bundle_sock_get_connect_result( sock );
-    connect_failed:
-      FD_LOG_INFO(( "Bundle gRPC connect attempt failed (%i-%s)", connect_result, fd_io_strerror( connect_result ) ));
-      return -1;
-    }
-    if( FD_UNLIKELY( !(pfds[0].revents & POLLOUT) ) ) return 0;
-    connect_result = fd_bundle_sock_get_connect_result( sock );
-    if( FD_UNLIKELY( connect_result!=0 ) ) {
-      goto connect_failed;
-    }
-    FD_LOG_DEBUG(( "Bundle TCP socket connected" ));
-    sock->connected = 1;
-    fd_bundle_sock_epoll_out( sock, ctx, 0 );
-    *charge_busy = 1;
+    char const * scheme = grpc->is_ssl ? "https" : "http";
+    int rc = fd_bundle_sock_step_connect( sock, ctx, scheme, grpc->server_sni, grpc->server_sni_len, charge_busy );
+    if( FD_LIKELY( rc<=0 ) ) return rc;
+    fd_bundle_grpc_init_conn( grpc );
   }
 
-  /* gRPC conn died? */
-  if( FD_UNLIKELY( !grpc->grpc_client ) ) {
-    long sleep_start;
-  reconnect:
-    sleep_start = fd_bundle_now( ctx );
-    if( FD_UNLIKELY( fd_bundle_sock_should_stall( sock, sleep_start ) ) ) {
-      long wait_dur = sock->backoff_until - sleep_start;
-      fd_log_sleep( fd_long_min( wait_dur, 1e6 ) );
-      return 0;
-    }
-    fd_bundle_grpc_create( grpc );
-    *charge_busy = 1;
-    return 0;
+  if( FD_UNLIKELY( !grpc->grpc_client ) ) return -1;
+
+  if( FD_UNLIKELY( !fd_grpc_client_is_connected( grpc->grpc_client ) &&
+                   fd_bundle_now( ctx )>=sock->conn_deadline ) ) {
+    FD_LOG_INFO(( "Bundle connect to " FD_IP4_ADDR_FMT ":%hu timed out (TLS/HTTP/2 setup)",
+                  FD_IP4_ADDR_FMT_ARGS( sock->server_ip4_addr ), sock->server_tcp_port ));
+    return -1;
   }
 
   /* Did an HTTP/2 PING time out? */
@@ -455,8 +469,9 @@ fd_bundle_txn_sz_valid( ulong txn_sz ) {
 }
 
 static inline ulong
-fd_bundle_tile_cr_avail( fd_bundle_tile_t const * ctx ) {
-  return ctx->stem->cr_avail[ ctx->verify_out.idx ];
+fd_bundle_tile_cr_avail( fd_bundle_tile_t const * ctx,
+                         ulong                    cr_reserve ) {
+  return fd_ulong_sat_sub( ctx->stem->cr_avail[ ctx->verify_out.idx ], cr_reserve );
 }
 
 /* Publishes a transaction to the verify tiles.  Assumes the caller
@@ -467,6 +482,9 @@ fd_bundle_tile_cr_avail( fd_bundle_tile_t const * ctx ) {
 static void
 fd_bundle_tile_publish_txn( fd_bundle_tile_t *          ctx,
                             fd_bundle_builder_t const * builder,
+                            ulong                       slot,
+                            int                         atomic,
+                            int                         max_slot,
                             void const *                txn,
                             ulong                       txn_sz,  /* <=FD_TXN_MTU */
                             uint                        source_ipv4,
@@ -483,7 +501,10 @@ fd_bundle_tile_publish_txn( fd_bundle_tile_t *          ctx,
     .block_engine = {
       .bundle_id      = is_bundle ? ctx->bundle_seq : 0UL,
       .bundle_txn_cnt = is_bundle ? bundle_txn_cnt : 1UL,
+      .slot           = is_bundle ? slot : 0UL,
       .commission     = is_bundle ? builder->commission : (uchar)0,
+      .atomic         = is_bundle ? (uchar)atomic : (uchar)0,
+      .max_slot       = is_bundle ? (uchar)max_slot : (uchar)0,
     },
   };
   if( is_bundle ) fd_memcpy( txnm->block_engine.commission_pubkey, builder->pubkey, 32UL );
@@ -497,24 +518,7 @@ fd_bundle_tile_publish_txn( fd_bundle_tile_t *          ctx,
   ctx->metrics.txn_received_cnt++;
 }
 
-/* Stack-local bundle accumulator.  Decoders push transactions pointing
-   into the message being decoded and publish on completion; a bundle
-   that is too large, has an invalid transaction, or hits backpressure
-   is dropped whole. */
-
-struct fd_bundle_batch {
-  ulong txn_cnt;     /* transactions seen, including dropped ones */
-  uchar invalid : 1; /* dropped on publish */
-  struct {
-    void const * data; /* in the message being decoded */
-    ulong        data_sz;
-    uint         source_ipv4;
-  } txn[ FD_BUNDLE_CLIENT_MAX_TXN_PER_BUNDLE ];
-};
-
-typedef struct fd_bundle_batch fd_bundle_batch_t;
-
-static void
+void
 fd_bundle_batch_push( fd_bundle_batch_t * batch,
                       void const *        txn,
                       ulong               txn_sz,
@@ -527,25 +531,28 @@ fd_bundle_batch_push( fd_bundle_batch_t * batch,
   batch->txn[ idx ].source_ipv4 = source_ipv4;
 }
 
-static void
+ulong
 fd_bundle_batch_publish( fd_bundle_tile_t *          ctx,
                          fd_bundle_builder_t const * builder,
-                         fd_bundle_batch_t const *   batch ) {
+                         fd_bundle_batch_t const *   batch,
+                         ulong                       slot,
+                         ulong                       cr_reserve ) {
   ulong n = batch->txn_cnt;
-  if( FD_UNLIKELY( !n ) ) return;
+  if( FD_UNLIKELY( !n ) ) return 0UL;
   if( FD_UNLIKELY( batch->invalid || n>FD_BUNDLE_CLIENT_MAX_TXN_PER_BUNDLE ) ) {
     FD_LOG_DEBUG(( "Dropping a bundle with %lu transactions", n ));
-    return;
+    return 0UL;
   }
-  if( FD_UNLIKELY( fd_bundle_tile_cr_avail( ctx )<n ) ) {
+  if( FD_UNLIKELY( fd_bundle_tile_cr_avail( ctx, cr_reserve )<n ) ) {
     ctx->metrics.backpressure_drop_cnt += n;
-    return;
+    return 0UL;
   }
   ctx->bundle_seq = fd_ulong_max( ctx->bundle_seq+1UL, 1UL );
   for( ulong i=0UL; i<n; i++ ) {
-    fd_bundle_tile_publish_txn( ctx, builder, batch->txn[ i ].data, batch->txn[ i ].data_sz, batch->txn[ i ].source_ipv4, n );
+    fd_bundle_tile_publish_txn( ctx, builder, slot, batch->atomic, batch->max_slot, batch->txn[ i ].data, batch->txn[ i ].data_sz, batch->txn[ i ].source_ipv4, n );
   }
   ctx->metrics.bundle_received_cnt++;
+  return ctx->bundle_seq;
 }
 
 /* Protobuf decoders for Jito packet/bundle/fee messages **************/
@@ -648,7 +655,7 @@ static int
 fd_bundle_client_handle_bundle( fd_bundle_client_t * client,
                                 fd_pb_inbuf_t        in ) {
   fd_bundle_tile_t * ctx   = client->grpc.ctx;
-  fd_bundle_batch_t  batch = {0};
+  fd_bundle_batch_t  batch = { .atomic = 1 };
   long ts = 0L;
 
   while( fd_pb_inbuf_sz( &in ) ) {
@@ -676,7 +683,7 @@ fd_bundle_client_handle_bundle( fd_bundle_client_t * client,
     if( FD_UNLIKELY( !fd_pb_tlv_skip( &in, tlv ) ) ) return 0;
   }
 
-  fd_bundle_batch_publish( ctx, &client->builder, &batch );
+  fd_bundle_batch_publish( ctx, &client->builder, &batch, 0UL, 0UL );
   fd_bundle_client_sample_rx_delay( ctx, ts );
   return 1;
 }
@@ -718,16 +725,17 @@ fail:
 
 static void
 fd_bundle_client_handle_packet( fd_bundle_tile_t *         ctx,
-                                fd_bundle_packet_t const * packet ) {
+                                fd_bundle_packet_t const * packet,
+                                ulong                      cr_reserve ) {
   if( FD_UNLIKELY( !fd_bundle_txn_sz_valid( packet->data_sz ) ) ) {
     FD_LOG_WARNING(( "Bundle server delivered a %lu byte packet, ignoring", packet->data_sz ));
     return;
   }
-  if( FD_UNLIKELY( !fd_bundle_tile_cr_avail( ctx ) ) ) {
+  if( FD_UNLIKELY( !fd_bundle_tile_cr_avail( ctx, cr_reserve ) ) ) {
     ctx->metrics.backpressure_drop_cnt++;
     return;
   }
-  fd_bundle_tile_publish_txn( ctx, NULL, packet->data, packet->data_sz, fd_bundle_packet_ip4( packet, 0U ), 0UL );
+  fd_bundle_tile_publish_txn( ctx, NULL, 0UL, 0, 0, packet->data, packet->data_sz, fd_bundle_packet_ip4( packet, 0U ), 0UL );
   ctx->metrics.packet_received_cnt++;
 }
 
@@ -757,7 +765,7 @@ fd_bundle_client_handle_packet_batch( fd_bundle_tile_t * ctx,
           fd_bundle_packet_t packet[1];
           if( FD_UNLIKELY( !fd_pb_tlv_submsg( batch, batch_tlv, sub ) ) ) goto fail;
           if( FD_UNLIKELY( !fd_bundle_client_decode_packet( *sub, packet ) ) ) goto fail;
-          fd_bundle_client_handle_packet( ctx, packet );
+          fd_bundle_client_handle_packet( ctx, packet, 0UL );
         }
         if( FD_UNLIKELY( !fd_pb_tlv_skip( batch, batch_tlv ) ) ) goto fail;
       }
@@ -777,7 +785,7 @@ fail:
   FD_LOG_WARNING(( "Protobuf decode of (block_engine.SubscribePacketsResponse) failed" ));
 }
 
-static int
+int
 fd_bundle_client_set_builder( fd_bundle_tile_t *    ctx,
                               fd_bundle_builder_t * builder,
                               char const *          pubkey,

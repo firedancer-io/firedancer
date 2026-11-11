@@ -37,6 +37,25 @@ wire_rx( test_bundle_env_t * env ) {
   return wire;
 }
 
+FD_UNIT_TEST( backoff_does_not_sleep ) {
+  test_bundle_env_t env[1]; test_bundle_env_create( env, wksp );
+  fd_bundle_tile_t * state = env->state;
+  state->jito->grpc.sock.fd            = -1;
+  state->jito->grpc.sock.connected     = 0;
+  state->jito->grpc.sock.backoff_until = g_clock + (long)1e9;
+
+  int  charge_busy = 0;
+  long t0          = fd_log_wallclock();
+  fd_bundle_client_step( state->jito, &charge_busy );
+  long elapsed     = fd_log_wallclock() - t0;
+
+  FD_TEST( !charge_busy );
+  FD_TEST( elapsed < (long)5e5 );
+  FD_TEST( fd_bundle_client_next_deadline( state->jito, g_clock )==state->jito->grpc.sock.backoff_until );
+
+  test_bundle_env_destroy( env );
+}
+
 FD_UNIT_TEST( maintenance_deadlines_require_ready_request ) {
   test_bundle_env_t env[1]; test_bundle_env_create( env, wksp );
   test_bundle_env_mock_conn_empty( env );

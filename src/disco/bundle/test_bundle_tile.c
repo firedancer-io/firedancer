@@ -27,7 +27,7 @@ inject_replay_frag( fd_bundle_tile_t * ctx,
                     ulong              chunk,
                     ulong              slot,
                     ulong              next_leader_slot ) {
-  fd_replay_next_leader_t * next_leader = (fd_replay_next_leader_t *)fd_chunk_to_laddr( ctx->replay_in.mem, chunk );
+  fd_replay_next_leader_t * next_leader = (fd_replay_next_leader_t *)fd_chunk_to_laddr( ctx->in[ in_idx ].mem, chunk );
   next_leader->slot             = slot;
   next_leader->next_leader_slot = next_leader_slot;
 
@@ -47,10 +47,11 @@ test_replay_frag_ingest( void ) {
   void * wksp = mock_replay_wksp_new();
 
   ulong const in_idx = 0UL;
-  ctx->in_kind[ in_idx ]  = IN_KIND_REPLAY_OUT;
-  ctx->replay_in.mem    = wksp;
-  ctx->replay_in.chunk0 = 0UL;
-  ctx->replay_in.wmark  = 1UL; /* allow chunk 0 and 1 */
+  ctx->has_replay_in       = 1;
+  ctx->in[ in_idx ].kind   = IN_KIND_REPLAY_OUT;
+  ctx->in[ in_idx ].mem    = wksp;
+  ctx->in[ in_idx ].chunk0 = 0UL;
+  ctx->in[ in_idx ].wmark  = 1UL; /* allow chunk 0 and 1 */
 
   ctx->next_leader_slot = ULONG_MAX;
   ctx->reset_slot       = ULONG_MAX;
@@ -81,7 +82,7 @@ test_replay_frag_ingest( void ) {
   FD_TEST( ctx->reset_slot==prev_rst );
 
   /* A different in_idx (not replay) should be ignored */
-  ctx->in_kind[ 1 ] = 0;
+  ctx->in[ 1 ].kind = 0;
   during_frag( ctx, 1UL, 0UL, REPLAY_SIG_NEXT_LEADER, 0UL, sizeof(fd_replay_next_leader_t), 0UL );
   after_frag( ctx, 1UL, 0UL, REPLAY_SIG_NEXT_LEADER, sizeof(fd_replay_next_leader_t), 0UL, 0UL, NULL );
   FD_TEST( ctx->next_leader_slot==prev_next );
@@ -98,10 +99,10 @@ test_maybe_sleep_no_replay( void ) {
 
   fd_bundle_tile_t * ctx = test_ctx;
   memset( ctx, 0, sizeof(fd_bundle_tile_t) );
-  ctx->replay_in.mem = NULL;
+  ctx->has_replay_in = 0;
   ctx->sleep_mode    = 0;
 
-  /* Should be a no-op when replay_in.mem is NULL */
+  /* Should be a no-op when has_replay_in is 0 */
   fd_bundle_tile_maybe_sleep( ctx, 0 );
   FD_TEST( ctx->sleep_mode==0 );
 }
@@ -113,9 +114,8 @@ test_maybe_sleep_unknown_schedule( void ) {
   fd_bundle_tile_t * ctx = test_ctx;
   memset( ctx, 0, sizeof(fd_bundle_tile_t) );
 
-  void * wksp = mock_replay_wksp_new();
-  ctx->replay_in.mem = wksp;
-  ctx->sleep_mode    = 0;
+  ctx->has_replay_in  = 1;
+  ctx->sleep_mode     = 0;
   ctx->sleep_check_ns = 0;
 
   /* next_leader_slot unknown → should enter sleep */
@@ -139,8 +139,6 @@ test_maybe_sleep_unknown_schedule( void ) {
   ctx->reset_slot       = ULONG_MAX;
   fd_bundle_tile_maybe_sleep( ctx, 1 );
   FD_TEST( ctx->sleep_mode==1 );
-
-  free( wksp );
 }
 
 static void
@@ -150,8 +148,7 @@ test_maybe_sleep_far_leader( void ) {
   fd_bundle_tile_t * ctx = test_ctx;
   memset( ctx, 0, sizeof(fd_bundle_tile_t) );
 
-  void * wksp = mock_replay_wksp_new();
-  ctx->replay_in.mem    = wksp;
+  ctx->has_replay_in    = 1;
   ctx->sleep_mode       = 0;
   ctx->sleep_check_ns   = 0;
 
@@ -160,8 +157,6 @@ test_maybe_sleep_far_leader( void ) {
   ctx->next_leader_slot = 600UL;
   fd_bundle_tile_maybe_sleep( ctx, 1 );
   FD_TEST( ctx->sleep_mode==1 );
-
-  free( wksp );
 }
 
 static void
@@ -171,8 +166,7 @@ test_maybe_sleep_close_leader( void ) {
   fd_bundle_tile_t * ctx = test_ctx;
   memset( ctx, 0, sizeof(fd_bundle_tile_t) );
 
-  void * wksp = mock_replay_wksp_new();
-  ctx->replay_in.mem    = wksp;
+  ctx->has_replay_in    = 1;
   ctx->sleep_mode       = 0;
   ctx->sleep_check_ns   = 0;
 
@@ -181,8 +175,6 @@ test_maybe_sleep_close_leader( void ) {
   ctx->next_leader_slot = 400UL;
   fd_bundle_tile_maybe_sleep( ctx, 1 );
   FD_TEST( ctx->sleep_mode==0 );
-
-  free( wksp );
 }
 
 static void
@@ -192,8 +184,7 @@ test_maybe_sleep_hysteresis( void ) {
   fd_bundle_tile_t * ctx = test_ctx;
   memset( ctx, 0, sizeof(fd_bundle_tile_t) );
 
-  void * wksp = mock_replay_wksp_new();
-  ctx->replay_in.mem    = wksp;
+  ctx->has_replay_in    = 1;
   ctx->sleep_mode       = 0;
   ctx->sleep_check_ns   = 0;
 
@@ -234,8 +225,6 @@ test_maybe_sleep_hysteresis( void ) {
   ctx->next_leader_slot = 551UL;
   fd_bundle_tile_maybe_sleep( ctx, 6 );
   FD_TEST( ctx->sleep_mode==1 );
-
-  free( wksp );
 }
 
 static void
@@ -245,8 +234,7 @@ test_maybe_sleep_check_interval( void ) {
   fd_bundle_tile_t * ctx = test_ctx;
   memset( ctx, 0, sizeof(fd_bundle_tile_t) );
 
-  void * wksp = mock_replay_wksp_new();
-  ctx->replay_in.mem    = wksp;
+  ctx->has_replay_in    = 1;
   ctx->sleep_mode       = 0;
   ctx->sleep_check_ns   = 0;
 
@@ -268,8 +256,6 @@ test_maybe_sleep_check_interval( void ) {
   /* Advance past interval → check fires, leader close → wake */
   fd_bundle_tile_maybe_sleep( ctx, expected_next + 1 );
   FD_TEST( ctx->sleep_mode==0 );
-
-  free( wksp );
 }
 
 static void
@@ -282,10 +268,11 @@ test_replay_triggers_sleep_transition( void ) {
   void * wksp = mock_replay_wksp_new();
 
   ulong const in_idx = 0UL;
-  ctx->in_kind[ in_idx ] = IN_KIND_REPLAY_OUT;
-  ctx->replay_in.mem     = wksp;
-  ctx->replay_in.chunk0  = 0UL;
-  ctx->replay_in.wmark   = 1UL;
+  ctx->has_replay_in       = 1;
+  ctx->in[ in_idx ].kind   = IN_KIND_REPLAY_OUT;
+  ctx->in[ in_idx ].mem    = wksp;
+  ctx->in[ in_idx ].chunk0 = 0UL;
+  ctx->in[ in_idx ].wmark  = 1UL;
 
   /* Start asleep (mimicking has_replay_in initial state) */
   ctx->next_leader_slot  = ULONG_MAX;
@@ -330,8 +317,7 @@ test_boundary_thresholds( void ) {
   fd_bundle_tile_t * ctx = test_ctx;
   memset( ctx, 0, sizeof(fd_bundle_tile_t) );
 
-  void * wksp = mock_replay_wksp_new();
-  ctx->replay_in.mem = wksp;
+  ctx->has_replay_in = 1;
 
   /* Exactly at sleep threshold (450): awake should stay awake */
   ctx->sleep_mode       = 0;
@@ -361,8 +347,6 @@ test_boundary_thresholds( void ) {
   ctx->next_leader_slot = FD_BUNDLE_WAKE_THRESHOLD_SLOTS + 1;
   fd_bundle_tile_maybe_sleep( ctx, 4 );
   FD_TEST( ctx->sleep_mode==1 );
-
-  free( wksp );
 }
 
 static void
@@ -372,8 +356,7 @@ test_saturating_sub( void ) {
   fd_bundle_tile_t * ctx = test_ctx;
   memset( ctx, 0, sizeof(fd_bundle_tile_t) );
 
-  void * wksp = mock_replay_wksp_new();
-  ctx->replay_in.mem = wksp;
+  ctx->has_replay_in = 1;
 
   /* If reset_slot > next_leader_slot, slots_until_leader saturates
      to 0.  This should wake the tile since 0 <= 400. */
@@ -383,8 +366,6 @@ test_saturating_sub( void ) {
   ctx->next_leader_slot = 500UL;
   fd_bundle_tile_maybe_sleep( ctx, 1 );
   FD_TEST( ctx->sleep_mode==0 );
-
-  free( wksp );
 }
 
 static void
@@ -438,6 +419,59 @@ test_tls_keylog( void ) {
   FD_TEST( !memcmp( actual, expected, actual_sz ) );
 }
 
+/* The tile keeps the latest pack leader state message whole.  The
+   sleep mode replay state is left alone. */
+
+static void
+inject_pack_leader_state( fd_bundle_tile_t *             ctx,
+                          ulong                          in_idx,
+                          fd_pack_leader_state_t const * state ) {
+  *(fd_pack_leader_state_t *)fd_chunk_to_laddr( ctx->in[ in_idx ].mem, 0UL ) = *state;
+  during_frag( ctx, in_idx, 0UL, state->slot, 0UL, sizeof(fd_pack_leader_state_t), 0UL );
+  after_frag( ctx, in_idx, 0UL, state->slot, sizeof(fd_pack_leader_state_t), 0UL, 0UL, NULL );
+}
+
+static void
+test_pack_leader_state( void ) {
+  FD_LOG_NOTICE(( "TEST pack leader state" ));
+
+  fd_bundle_tile_t * ctx = test_ctx;
+  memset( ctx, 0, sizeof(fd_bundle_tile_t) );
+
+  void * wksp = mock_replay_wksp_new();
+  ulong const in_idx = 0UL;
+  ctx->in[ in_idx ].kind   = IN_KIND_PACK_LEADER;
+  ctx->in[ in_idx ].mem    = wksp;
+  ctx->in[ in_idx ].chunk0 = 0UL;
+  ctx->in[ in_idx ].wmark  = 1UL;
+  ctx->next_leader_slot   = 500UL;
+  ctx->reset_slot         = 100UL;
+  ctx->leader_state->slot = ULONG_MAX;
+  ctx->next_step_deadline = LONG_MAX;
+
+  fd_pack_leader_state_t state = {
+    .slot          = 500UL,
+    .slot_start_ns = 1000L,
+    .slot_end_ns   = 2000L,
+    .tick          = 0UL,
+    .cus_remaining = 48000000UL
+  };
+
+  inject_pack_leader_state( ctx, in_idx, &state );
+  FD_TEST( !memcmp( ctx->leader_state, &state, sizeof(fd_pack_leader_state_t) ) );
+  FD_TEST( ctx->next_step_deadline==LONG_MAX );
+
+  /* Later updates replace the whole message */
+  state.tick          = 20UL;
+  state.cus_remaining = 1000000UL;
+  inject_pack_leader_state( ctx, in_idx, &state );
+  FD_TEST( !memcmp( ctx->leader_state, &state, sizeof(fd_pack_leader_state_t) ) );
+  FD_TEST( ctx->next_leader_slot==500UL );
+  FD_TEST( ctx->reset_slot==100UL );
+
+  free( wksp );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -461,6 +495,7 @@ main( int     argc,
   test_boundary_thresholds();
   test_saturating_sub();
   test_tls_keylog();
+  test_pack_leader_state();
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

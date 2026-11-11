@@ -5,6 +5,7 @@
 #include "fd_bundle_tile.h"
 #include "fd_keepalive.h"
 #include "../fd_clock_tile.h"
+#include "../tiles.h"
 #include "../stem/fd_stem.h"
 #include "../keyguard/fd_keyswitch.h"
 #include "../keyguard/fd_keyguard_client.h"
@@ -180,6 +181,24 @@ struct fd_bundle_tile {
   /* App metrics */
   fd_bundle_metrics_t metrics;
 
+  /* 1 while the block builder client is healthy, 0 otherwise, for pack.
+     NULL if the topology has none. */
+  ulong * active_fseq;
+
+  /* tpu_advertised is the last TPU published to gossip, from a healthy
+     client that offers one (zero for ours), tpu_dirty is set until it is. */
+  fd_bundle_tpu_t     tpu_advertised;
+  uchar               tpu_dirty;
+  fd_bundle_out_ctx_t tpu_out;
+
+  /* shreds_forwarded is the last shred receivers published to the shred
+     tiles, from a healthy conn that offers any (empty for none),
+     shred_dirty is set until published.  shred_out.mem is non-NULL if
+     the topology has the bundle_shred link. */
+  fd_bundle_shred_dests_t shreds_forwarded;
+  uchar                   shred_dirty;
+  fd_bundle_out_ctx_t     shred_out;
+
   /* Check engine light */
   uchar bundle_status_recent;  /* most recently observed 'check engine light' */
   uchar bundle_status_plugin;  /* last 'plugin' update written */
@@ -191,6 +210,10 @@ struct fd_bundle_tile {
   int   sleep_mode;       /* 1 means sleeping, 0 means connecting/connected */
   long  sleep_check_ns;   /* next wallclock time to re-evaluate sleeping */
 
+  /* Leader state from pack, slot==ULONG_MAX until the first leader slot */
+  fd_pack_leader_state_t leader_state[1];
+  fd_pack_leader_state_t leader_state_staged[1];
+
   fd_clock_tile_t clock[1]; /* fast wallclock-ns source for fd_bundle_now */
   int   halt_signing;     /* 1 means signing is halted, 0 means signing is not halted */
 
@@ -198,12 +221,13 @@ struct fd_bundle_tile {
   ulong next_leader_slot_staged;
   ulong reset_slot_staged;
 
-  int   in_kind[ 64 ];
+  int has_replay_in;
   struct {
+    int         kind;
     fd_wksp_t * mem;
     ulong       chunk0;
     ulong       wmark;
-  } replay_in;
+  } in[ 64 ];
 };
 
 /* Define 'request_ctx' IDs to identify different types of gRPC calls */
@@ -247,6 +271,14 @@ fd_bundle_sock_epoll_out( fd_bundle_sock_t * sock,
                           fd_bundle_tile_t * ctx,
                           int                want );
 
+int
+fd_bundle_sock_step_connect( fd_bundle_sock_t * sock,
+                             fd_bundle_tile_t * ctx,
+                             char const *       scheme,
+                             char const *       label,
+                             ulong              label_len,
+                             int *              charge_busy );
+
 /* Shared gRPC + TLS transport helpers (fd_bundle_client.c) */
 
 void
@@ -289,6 +321,42 @@ fd_bundle_grpc_start_req( fd_bundle_grpc_t * grpc,
                           ulong              token_sz,
                           int                is_streaming,
                           int                deadline_kind );
+
+/* Stack-local bundle accumulator shared across protocol decoders. */
+
+struct fd_bundle_batch {
+  ulong txn_cnt;     /* transactions seen, including dropped ones */
+  uchar atomic;      /* revert-protected bundle (0 for standalone builder txn) */
+  uchar max_slot;    /* 0 = exact slot (Harmonic/Gravity), 1 = upper bound (BAM) */
+  uchar invalid : 1; /* dropped on publish */
+  struct {
+    void const * data; /* in the message being decoded */
+    ulong        data_sz;
+    uint         source_ipv4;
+  } txn[ FD_BUNDLE_CLIENT_MAX_TXN_PER_BUNDLE ];
+};
+
+typedef struct fd_bundle_batch fd_bundle_batch_t;
+
+void
+fd_bundle_batch_push( fd_bundle_batch_t * batch,
+                      void const *        txn,
+                      ulong               txn_sz,
+                      uint                source_ipv4 );
+
+/* Returns the local submission ID, or zero if the batch was not published. */
+ulong
+fd_bundle_batch_publish( fd_bundle_tile_t *          ctx,
+                         fd_bundle_builder_t const * builder,
+                         fd_bundle_batch_t const *   batch,
+                         ulong                       slot,
+                         ulong                       cr_reserve );
+
+int
+fd_bundle_client_set_builder( fd_bundle_tile_t *    ctx,
+                              fd_bundle_builder_t * builder,
+                              char const *          pubkey,
+                              ulong                 commission );
 
 /* fd_bundle_client_grpc_callbacks provides callbacks for Jito's
    grpc_client (app_ctx = fd_bundle_client_t *). */
