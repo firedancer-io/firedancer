@@ -132,6 +132,7 @@ struct slot_state {
 
   ulong  slot;
   ulong  own_rank;
+  fd_bls_set_t sig_ok[ FD_VOTOR_VOTES_PER_SLOT_MAX ][ fd_bls_set_word_cnt ]; /* stored sig [ks][rank] is in G2 */
   ushort shred_version;
 };
 typedef struct slot_state slot_state_t;
@@ -175,6 +176,7 @@ struct slot_states {
   ulong                   next_epoch_rank;
   ulong                   next_epoch_slot;
   ulong                   bls_verify_cnt;
+  ulong                   sig_validate_cnt;
 };
 typedef struct slot_states slot_states_t;
 
@@ -267,6 +269,95 @@ slot_state_sigs( slot_state_t const *    self,
   return out;
 }
 
+/* sig_ks maps a vote kind (and notar fallback index j) to its kind
+   slot in sig_ok.  Slashing and ignore checks make notar|skip and
+   skip_fallback|final exclusive per rank, so 5 kind slots cover every
+   stored sig. */
+
+static inline ulong
+sig_ks( uint  kind,
+        ulong j ) {
+  switch( kind ) {
+  case FD_VOTE_KIND_NOTAR:
+  case FD_VOTE_KIND_SKIP:           return 0UL;
+  case FD_VOTE_KIND_NOTAR_FALLBACK: return 1UL+j;
+  case FD_VOTE_KIND_SKIP_FALLBACK:
+  case FD_VOTE_KIND_FINAL:          return 4UL;
+  default:                          FD_LOG_CRIT(( "unreachable" ));
+  }
+}
+
+/* Subgroup checks the sigs[ rank ] (from slot_state_sigs) of the
+   ranks in set not yet known in G2, caching passes in sig_ok.  Ranks
+   failing go to bad_g2. */
+
+static void
+slot_state_sigs_validate( slot_state_t *          self,
+                          slot_states_t *         states,
+                          uint                    kind,
+                          fd_block_hash_t const * block_hash,
+                          fd_bls_set_t const *    set,
+                          fd_bls_sig_t const *    sigs,
+                          fd_bls_set_t *          bad_g2 ) {
+  slot_votes_t const * votes = &self->votes;
+  ulong                nf    = ULONG_MAX;
+  if( FD_UNLIKELY( kind==FD_VOTE_KIND_NOTAR_FALLBACK ) ) {
+    fd_block_id_t key = fd_block_id( self->slot, block_hash->uc );
+    nf = vote_stake_map_idx_query_const( states->notar_fallback_hash_stake_map, &key, ULONG_MAX, states->notar_fallback_hash_stake_pool );
+  }
+  fd_bls_set_null( bad_g2 );
+  for( ulong rank = fd_bls_set_const_iter_init( set );
+                   !fd_bls_set_const_iter_done( rank );
+             rank = fd_bls_set_const_iter_next( set, rank ) ) {
+    ulong j = 0UL;
+    if( FD_UNLIKELY( nf!=ULONG_MAX ) ) while( votes->notar_fallback_hash_stake_idx[ rank ][ j ]!=nf ) j++; /* found, see slot_state_sigs */
+    fd_bls_set_t * ok = self->sig_ok[ sig_ks( kind, j ) ];
+    if( FD_LIKELY( fd_bls_set_test( ok, rank ) ) ) continue;
+    states->sig_validate_cnt++;
+    if( FD_LIKELY( fd_bls_sig_validate( sigs+rank ) ) ) fd_bls_set_insert( ok,     rank );
+    else                                                fd_bls_set_insert( bad_g2, rank );
+  }
+}
+
+/* fd_bls_agg_verify_subtract of agg (kind votes of self, block_hash
+   as in slot_state_sigs, sigs their slot_state_sigs) on msg.  Vote
+   sigs are not subgroup checked on arrival: the sum is checked before
+   the pairing (as fd_cert), and on failure every member, so bisection
+   only sees G2 points.  Members outside G2 are subtracted and
+   returned in bad.  A failure costs an (uncached) subgroup check per
+   member, ~20 us each: ~40 ms for a 2000 VAT notar quorum, about a
+   bisection of a G2 poison (~36 ms), but each stored sig is checked
+   once per slot. */
+
+static int
+slot_state_agg_verify( slot_state_t *          self,
+                       slot_states_t *         states,
+                       uint                    kind,
+                       fd_block_hash_t const * block_hash,
+                       uchar const *           msg,
+                       ulong                   msg_sz,
+                       fd_bls_agg_t *          agg,
+                       fd_bls_sig_t const *    sigs,
+                       fd_bls_set_t *          bad ) {
+  fd_bls_hash_t h[1];
+  fd_bls_hash_msg( msg, msg_sz, h );
+  states->sig_validate_cnt++;
+  if( FD_LIKELY( fd_bls_sig_validate( &agg->sig ) && fd_bls_agg_verify_hashed( h, &agg->pub, &agg->sig ) ) ) { fd_bls_set_null( bad ); return 0; } /* deferred g2 subgroup check */
+  fd_epoch_info_t const * epoch_info = fd_ptr_if( self->slot>=states->next_epoch_slot, states->next_epoch_info, fd_ptr_if( self->slot>=states->curr_epoch_slot, states->curr_epoch_info, states->prev_epoch_info ) );
+  fd_bls_set_t            bad_g2[ fd_bls_set_word_cnt ];
+  slot_state_sigs_validate( self, states, kind, block_hash, agg->set, sigs, bad_g2 );
+  for( ulong rank = fd_bls_set_const_iter_init( bad_g2 );
+                   !fd_bls_set_const_iter_done( rank );
+             rank = fd_bls_set_const_iter_next( bad_g2, rank ) ) {
+    fd_bls_pub_t pub; fd_bls_pub_neg( &pub, epoch_info->pubkeys+rank ); fd_bls_pub_add( &agg->pub, &agg->pub, &pub );
+    fd_bls_sig_t sig; fd_bls_sig_neg( &sig, sigs+rank );                fd_bls_sig_add( &agg->sig, &agg->sig, &sig );
+  }
+  fd_bls_set_subtract( agg->set, agg->set, bad_g2 );
+  int err = fd_bls_agg_verify_subtract( agg, msg, msg_sz, epoch_info->pubkeys, sigs, bad );
+  fd_bls_set_union( bad, bad, bad_g2 );
+  return err;
+}
+
 static int
 verify_subtract_votes( slot_state_t *          self,
                        slot_states_t *         states,
@@ -317,7 +408,7 @@ verify_subtract_votes( slot_state_t *          self,
   uchar msg[ FD_VOTE_SIGNING_SER_MAX ];
   ulong msg_sz = fd_vote_signing_ser( kind, self->slot, block_hash, self->shred_version, msg );
   states->bls_verify_cnt++;
-  int   err    = fd_bls_agg_verify_subtract( agg, msg, msg_sz, epoch_info->pubkeys, sigs, bad );
+  int   err    = slot_state_agg_verify( self, states, kind, block_hash, msg, msg_sz, agg, sigs, bad );
   if( FD_LIKELY( !err && fd_bls_set_is_null( bad ) ) ) return 1;
 
   fd_block_id_t key;
@@ -347,9 +438,11 @@ verify_subtract_votes( slot_state_t *          self,
       FD_CHECK_CRIT( j<votes->notar_fallback_sig_cnt[ rank ], "invariant violation" );
       vote_stake_pool_ele( notar_fallback_hash_stake_pool, id )->stake -= stake;
       bls_sig_pool_idx_release( states->bls_sig_pool, votes->notar_fallback_sig_idx[ rank ][ j ] );
-      votes->notar_fallback_sig_cnt[ rank ]--;
-      votes->notar_fallback_sig_idx       [ rank ][ j ] = votes->notar_fallback_sig_idx       [ rank ][ votes->notar_fallback_sig_cnt[ rank ] ];
-      votes->notar_fallback_hash_stake_idx[ rank ][ j ] = votes->notar_fallback_hash_stake_idx[ rank ][ votes->notar_fallback_sig_cnt[ rank ] ];
+      ulong last = --votes->notar_fallback_sig_cnt[ rank ];
+      votes->notar_fallback_sig_idx       [ rank ][ j ] = votes->notar_fallback_sig_idx       [ rank ][ last ];
+      votes->notar_fallback_hash_stake_idx[ rank ][ j ] = votes->notar_fallback_hash_stake_idx[ rank ][ last ];
+      if( fd_bls_set_test( self->sig_ok[ sig_ks( kind, last ) ], rank ) ) fd_bls_set_insert( self->sig_ok[ sig_ks( kind, j ) ], rank );
+      else                                                                fd_bls_set_remove( self->sig_ok[ sig_ks( kind, j ) ], rank );
       break;
     }
     case FD_VOTE_KIND_SKIP:
@@ -866,6 +959,7 @@ slot_state_null( slot_state_t *  self,
   votes->notar_or_skip_stake = 0UL;
   votes->top_notar_stake     = 0UL;
   fd_memset( &votes->top_notar_hash, 0, sizeof(fd_block_hash_t) );
+  fd_memset( self->sig_ok, 0, sizeof(self->sig_ok) );
 
   self->certs.notar.slot         = ULONG_MAX;
   self->certs.notar_fallback_cnt = 0UL;
@@ -923,6 +1017,7 @@ static int
 slot_state_add_vote( slot_state_t *    self,
                      slot_states_t *   states,
                      fd_vote_t const * vote,
+                     int               verified,
                      ulong             stake,
                      fd_cert_t *       out_cert_events,
                      ulong *           out_cert_event_cnt,
@@ -941,6 +1036,9 @@ slot_state_add_vote( slot_state_t *    self,
   FD_TEST( bls_sig_pool_free( states->bls_sig_pool ) );
   uint sig_idx = (uint)bls_sig_pool_idx_acquire( states->bls_sig_pool );
   bls_sig_pool_ele( states->bls_sig_pool, sig_idx )->sig = *sig;
+  ulong ks = sig_ks( vote->kind, self->votes.notar_fallback_sig_cnt[ rank ] );
+  if( FD_UNLIKELY( verified ) ) fd_bls_set_insert( self->sig_ok[ ks ], rank );
+  else                          fd_bls_set_remove( self->sig_ok[ ks ], rank );
 
   *out_cert_event_cnt = 0UL; *out_safe_to_notar_cnt = 0UL; *out_safe_to_skip_cnt = 0UL; *out_repair_event_cnt = 0UL; fd_bls_set_null( bad );
   self->shred_version = fd_vote_shred_version( vote );
@@ -1135,32 +1233,35 @@ slot_state_should_ignore_vote( slot_state_t const *  self,
 
 /* Accessors for reward certs */
 
-static fd_bls_agg_t *
-slot_state_notar_reward_agg( slot_state_t const *  self,
-                             slot_states_t const * states,
-                             fd_bls_agg_t *        out ) {
-  fd_epoch_info_t const * epoch_info = fd_ptr_if( self->slot>=states->next_epoch_slot, states->next_epoch_info, fd_ptr_if( self->slot>=states->curr_epoch_slot, states->curr_epoch_info, states->prev_epoch_info ) );
-  fd_block_id_t           key        = fd_block_id( self->slot, self->votes.top_notar_hash.uc );
-  ulong                   top        = vote_stake_map_idx_query_const( states->notar_hash_stake_map, &key, ULONG_MAX, states->notar_hash_stake_pool );
-  if( FD_UNLIKELY( top==ULONG_MAX ) ) return NULL;
-
-  fd_bls_set_t set[ fd_bls_set_word_cnt ];
-  fd_bls_set_null( set );
-  for( ulong rank = fd_bls_set_const_iter_init( self->votes.notar_set );
-                   !fd_bls_set_const_iter_done( rank );
-             rank = fd_bls_set_const_iter_next( self->votes.notar_set, rank ) ) {
-    if( FD_LIKELY( self->votes.notar_hash_stake_idx[ rank ]==top ) ) fd_bls_set_insert( set, rank );
-  }
-  fd_bls_sig_t sigs[ FD_VOTOR_VAT_MAX ];
-  slot_state_sigs( self, states, FD_VOTE_KIND_NOTAR, &key.hash, set, sigs );
-  fd_bls_agg_null( out );
-  fd_bls_agg_construct( out, epoch_info->pubkeys, sigs, set );
-  return out;
-}
-
 FD_FN_PURE static fd_bls_agg_t const *
 slot_state_skip_reward_agg( slot_state_t const * self ) {
   return fd_bls_set_is_null( self->votes.skip_agg.set ) ? NULL : &self->votes.skip_agg;
+}
+
+/* slot_state_vote_sig_g2 copies into out rank's stored sig of kind
+   (j: its notar fallback index) and returns 0 if it is not in G2
+   (only possible if it came from the network, never for our signed
+   votes). */
+
+static int
+slot_state_vote_sig_g2( slot_state_t const *  self,
+                        slot_states_t const * states,
+                        uint                  kind,
+                        ulong                 rank,
+                        ulong                 j,
+                        fd_bls_sig_t *        out ) {
+  slot_votes_t const * votes = &self->votes;
+  ulong idx;
+  switch( kind ) {
+  case FD_VOTE_KIND_NOTAR:          idx = votes->notar_sig_idx         [ rank ];      break;
+  case FD_VOTE_KIND_NOTAR_FALLBACK: idx = votes->notar_fallback_sig_idx[ rank ][ j ]; break;
+  case FD_VOTE_KIND_SKIP:           idx = votes->skip_sig_idx          [ rank ];      break;
+  case FD_VOTE_KIND_SKIP_FALLBACK:  idx = votes->skip_fallback_sig_idx [ rank ];      break;
+  case FD_VOTE_KIND_FINAL:          idx = votes->final_sig_idx         [ rank ];      break;
+  default:                          FD_LOG_CRIT(( "unreachable" ));
+  }
+  *out = bls_sig_pool_ele_const( states->bls_sig_pool, idx )->sig;
+  return fd_bls_set_test( self->sig_ok[ sig_ks( kind, j ) ], rank ) || fd_bls_sig_validate( out );
 }
 
 #define QUEUE_NAME pool_events
@@ -1379,6 +1480,7 @@ fd_votor_pool_new( void * mem,
   pool->slot_states->next_epoch_rank                = USHORT_MAX;
   pool->slot_states->next_epoch_slot                = ULONG_MAX;
   pool->slot_states->bls_verify_cnt                 = 0UL;
+  pool->slot_states->sig_validate_cnt               = 0UL;
 
   pool->parent_ready_tracker = fd_parent_ready_tracker_join( fd_parent_ready_tracker_new( parent_ready_tracker, ready_max, seed ) );
 
@@ -1445,7 +1547,8 @@ fd_votor_pool_metrics( fd_votor_pool_t const * self ) {
     .slot_state_pool_free = slot_state_pool_free( self->slot_states->pool ),
     .finalized_slot       = fd_votor_pool_finalized_slot( self ),
     .pool_events_cnt      = pool_events_cnt( self->pool_events ),
-    .bls_verify_cnt       = self->slot_states->bls_verify_cnt
+    .bls_verify_cnt       = self->slot_states->bls_verify_cnt,
+    .sig_validate_cnt     = self->slot_states->sig_validate_cnt
   };
 }
 
@@ -1786,13 +1889,14 @@ fd_votor_pool_add_vote( fd_votor_pool_t * self,
   } else if( FD_UNLIKELY( slot_state_should_ignore_vote( slot_state_, states, vote ) ) ) {
     return FD_VOTOR_POOL_ERR_DUPLICATE;
   }
-  if( FD_UNLIKELY( !verified && !fd_bls_sig_validate( fd_vote_sig( vote ) ) ) ) return FD_VOTOR_POOL_ERR_VOTE_VERIFY;
+  /* Per-vote G2 membership is not checked; aggregates are subgroup
+     checked before pairing, as fd_cert.c (slot_state_agg_verify). */
 
   fd_cert_t     cert_events  [ SLOT_STATE_OUT_CERT_MAX   ]; ulong cert_event_cnt;
   fd_block_id_t safe_to_notar[ SLOT_STATE_OUT_EVENT_MAX  ]; ulong safe_to_notar_cnt;
   ulong         safe_to_skip [ SLOT_STATE_OUT_EVENT_MAX  ]; ulong safe_to_skip_cnt;
   fd_block_id_t repair_events[ SLOT_STATE_OUT_REPAIR_MAX ]; ulong repair_event_cnt;
-  slot_state_add_vote( slot_state_, states, vote, voter_stake, cert_events, &cert_event_cnt, safe_to_notar, &safe_to_notar_cnt, safe_to_skip, &safe_to_skip_cnt, repair_events, &repair_event_cnt, bad );
+  slot_state_add_vote( slot_state_, states, vote, verified, voter_stake, cert_events, &cert_event_cnt, safe_to_notar, &safe_to_notar_cnt, safe_to_skip, &safe_to_skip_cnt, repair_events, &repair_event_cnt, bad );
 
   for( ulong i=0UL; i<cert_event_cnt;    i++ ) { add_verified_cert( self, &cert_events[i], bad ); *quorum_reached = fd_uchar_set_bit( *quorum_reached, (int)cert_events[i].kind ); }
   for( ulong i=0UL; i<safe_to_notar_cnt; i++ ) { pool_events_push  ( self->pool_events,   (fd_votor_pool_event_t){ .kind = FD_VOTOR_POOL_EVENT_SAFE_TO_NOTAR, .safe_to_notar = safe_to_notar[i] } ); *quorum_reached = fd_uchar_set_bit( *quorum_reached, FD_VOTOR_POOL_QUORUM_REACHED_SAFE_TO_NOTAR ); }
@@ -1810,33 +1914,32 @@ fd_votor_pool_agg_rewards( fd_votor_pool_t * self,
   fd_bls_agg_null( notar );
   fd_bls_agg_null( skip );
   fd_bls_set_null( bad );
-  slot_state_t const * state = slot_state_query( self, slot );
-  if( FD_UNLIKELY( !state ) ) return NULL;
+  slot_state_ele_t * ele = slot_state_map_ele_query( self->slot_states->map, &slot, NULL, self->slot_states->pool );
+  if( FD_UNLIKELY( !ele ) ) return NULL;
 
-  slot_states_t *         states     = self->slot_states;
-  fd_epoch_info_t const * epoch_info = fd_ptr_if( slot>=states->next_epoch_slot, states->next_epoch_info, fd_ptr_if( slot>=states->curr_epoch_slot, states->curr_epoch_info, states->prev_epoch_info ) );
-  fd_block_hash_t const * hash       = NULL;
-  fd_bls_sig_t            sigs    [ FD_VOTOR_VAT_MAX        ];
-  fd_bls_set_t            skip_bad[ fd_bls_set_word_cnt     ];
-  uchar                   msg     [ FD_VOTE_SIGNING_SER_MAX ];
-  ulong                   msg_sz;
+  /* Bad votes are removed from the pool so republishing does not
+     repeat the search.  A removal can change the top notar hash, so
+     retry with the new top; each retry follows at least one removal. */
 
-  if( FD_LIKELY( slot_state_notar_reward_agg( state, states, notar ) ) ) {
-    hash   = &state->votes.top_notar_hash;
-    slot_state_sigs( state, states, FD_VOTE_KIND_NOTAR, hash, notar->set, sigs );
-    msg_sz = fd_vote_signing_ser( FD_VOTE_KIND_NOTAR, slot, hash, state->shred_version, msg );
-    states->bls_verify_cnt++;
-    if( FD_UNLIKELY( fd_bls_agg_verify_subtract( notar, msg, msg_sz, epoch_info->pubkeys, sigs, bad ) ) ) { fd_bls_agg_null( notar ); hash = NULL; }
+  slot_state_t *          state  = &ele->slot_state;
+  slot_states_t *         states = self->slot_states;
+  fd_block_hash_t const * hash   = NULL;
+  fd_bls_set_t            agg_bad[ fd_bls_set_word_cnt ];
+
+  for(;;) {
+    fd_block_id_t key = fd_block_id( slot, state->votes.top_notar_hash.uc );
+    if( FD_UNLIKELY( vote_stake_map_idx_query_const( states->notar_hash_stake_map, &key, ULONG_MAX, states->notar_hash_stake_pool )==ULONG_MAX ) ) break;
+    fd_block_hash_t top = state->votes.top_notar_hash;
+    int ok = verify_subtract_votes( state, states, FD_VOTE_KIND_NOTAR, &top, notar, agg_bad );
+    fd_bls_set_union( bad, bad, agg_bad );
+    if( FD_LIKELY( ok && fd_memeq( &top, &state->votes.top_notar_hash, sizeof(fd_block_hash_t) ) ) ) { hash = &state->votes.top_notar_hash; break; }
+    fd_bls_agg_null( notar );
+    if( FD_UNLIKELY( fd_bls_set_is_null( agg_bad ) ) ) break;
   }
 
-  fd_bls_agg_t const * skip_agg = slot_state_skip_reward_agg( state );
-  if( FD_LIKELY( skip_agg ) ) {
-    *skip  = *skip_agg;
-    slot_state_sigs( state, states, FD_VOTE_KIND_SKIP, NULL, skip->set, sigs );
-    msg_sz = fd_vote_signing_ser( FD_VOTE_KIND_SKIP, slot, NULL, state->shred_version, msg );
-    states->bls_verify_cnt++;
-    if( FD_UNLIKELY( fd_bls_agg_verify_subtract( skip, msg, msg_sz, epoch_info->pubkeys, sigs, skip_bad ) ) ) fd_bls_agg_null( skip );
-    fd_bls_set_union( bad, bad, skip_bad );
+  if( FD_LIKELY( slot_state_skip_reward_agg( state ) ) ) {
+    if( FD_LIKELY( verify_subtract_votes( state, states, FD_VOTE_KIND_SKIP, NULL, &state->votes.skip_agg, agg_bad ) ) ) *skip = state->votes.skip_agg;
+    fd_bls_set_union( bad, bad, agg_bad );
   }
   return hash;
 }
@@ -1900,22 +2003,25 @@ fd_votor_pool_standstill_iter_next( fd_votor_pool_standstill_iter_t * iter,
     if( FD_UNLIKELY( idx<=STANDSTILL_SKIP && certs->skip.slot!=ULONG_MAX ) ) { iter->idx = STANDSTILL_SKIP+1UL; iter->cert = (fd_cert_t){ .kind = FD_CERT_KIND_SKIP, .skip = certs->skip }; return iter; }
 
     if( FD_UNLIKELY( own_rank==USHORT_MAX ) ) continue; /* unstaked */
+    /* Our stored votes not in G2 (arrived from the network under our
+       rank) are skipped, a vote that fails falls through. */
+    slot_state_t const * ss = &slot_state_->slot_state;
     iter->is_vote = 1;
     if( FD_UNLIKELY( idx<=STANDSTILL_NOTAR_VOTE && fd_bls_set_test( votes->notar_set, own_rank ) ) ) {
       iter->idx  = STANDSTILL_NOTAR_VOTE+1UL;
-      iter->vote = (fd_vote_t){ .kind = FD_VOTE_KIND_NOTAR, .notar = { .slot = slot, .sig = bls_sig_pool_ele_const( self->slot_states->bls_sig_pool, votes->notar_sig_idx[ own_rank ] )->sig, .rank = (ushort)own_rank, .shred_version = shred_version } };
+      iter->vote = (fd_vote_t){ .kind = FD_VOTE_KIND_NOTAR, .notar = { .slot = slot, .rank = (ushort)own_rank, .shred_version = shred_version } };
       memcpy( &iter->vote.notar.block_hash, &vote_stake_pool_ele_const( self->slot_states->notar_hash_stake_pool, votes->notar_hash_stake_idx[ own_rank ] )->block_id.hash, sizeof(fd_block_hash_t) );
-      return iter;
+      if( FD_LIKELY( slot_state_vote_sig_g2( ss, self->slot_states, FD_VOTE_KIND_NOTAR, own_rank, 0UL, &iter->vote.notar.sig ) ) ) return iter;
     }
-    if( FD_LIKELY  ( idx<=STANDSTILL_FINAL_VOTE && fd_bls_set_test( votes->final_agg.set, own_rank ) ) ) { iter->idx = STANDSTILL_FINAL_VOTE+1UL; iter->vote = (fd_vote_t){ .kind = FD_VOTE_KIND_FINAL, .final = { .slot = slot, .sig = bls_sig_pool_ele_const( self->slot_states->bls_sig_pool, votes->final_sig_idx[ own_rank ] )->sig, .rank = (ushort)own_rank, .shred_version = shred_version } }; return iter; }
-    if( FD_UNLIKELY( idx<=STANDSTILL_SKIP_VOTE  && fd_bls_set_test( votes->skip_agg.set,  own_rank ) ) ) { iter->idx = STANDSTILL_SKIP_VOTE+1UL;  iter->vote = (fd_vote_t){ .kind = FD_VOTE_KIND_SKIP,  .skip  = { .slot = slot, .sig = bls_sig_pool_ele_const( self->slot_states->bls_sig_pool, votes->skip_sig_idx [ own_rank ] )->sig, .rank = (ushort)own_rank, .shred_version = shred_version } }; return iter; }
-    if( FD_UNLIKELY( nf_vote<votes->notar_fallback_sig_cnt[ own_rank ] ) ) {
+    if( FD_LIKELY  ( idx<=STANDSTILL_FINAL_VOTE && fd_bls_set_test( votes->final_agg.set, own_rank ) ) ) { iter->idx = STANDSTILL_FINAL_VOTE+1UL; iter->vote = (fd_vote_t){ .kind = FD_VOTE_KIND_FINAL, .final = { .slot = slot, .rank = (ushort)own_rank, .shred_version = shred_version } }; if( FD_LIKELY( slot_state_vote_sig_g2( ss, self->slot_states, FD_VOTE_KIND_FINAL, own_rank, 0UL, &iter->vote.final.sig ) ) ) return iter; }
+    if( FD_UNLIKELY( idx<=STANDSTILL_SKIP_VOTE  && fd_bls_set_test( votes->skip_agg.set,  own_rank ) ) ) { iter->idx = STANDSTILL_SKIP_VOTE+1UL;  iter->vote = (fd_vote_t){ .kind = FD_VOTE_KIND_SKIP,  .skip  = { .slot = slot, .rank = (ushort)own_rank, .shred_version = shred_version } }; if( FD_LIKELY( slot_state_vote_sig_g2( ss, self->slot_states, FD_VOTE_KIND_SKIP,  own_rank, 0UL, &iter->vote.skip.sig  ) ) ) return iter; }
+    for( ; nf_vote<votes->notar_fallback_sig_cnt[ own_rank ]; nf_vote++ ) {
       iter->idx  = STANDSTILL_NOTAR_FALLBACK_VOTE+nf_vote+1UL;
-      iter->vote = (fd_vote_t){ .kind = FD_VOTE_KIND_NOTAR_FALLBACK, .notar_fallback = { .slot = slot, .sig = bls_sig_pool_ele_const( self->slot_states->bls_sig_pool, votes->notar_fallback_sig_idx[ own_rank ][ nf_vote ] )->sig, .rank = (ushort)own_rank, .shred_version = shred_version } };
+      iter->vote = (fd_vote_t){ .kind = FD_VOTE_KIND_NOTAR_FALLBACK, .notar_fallback = { .slot = slot, .rank = (ushort)own_rank, .shred_version = shred_version } };
       memcpy( &iter->vote.notar_fallback.block_hash, &vote_stake_pool_ele_const( self->slot_states->notar_fallback_hash_stake_pool, votes->notar_fallback_hash_stake_idx[ own_rank ][ nf_vote ] )->block_id.hash, sizeof(fd_block_hash_t) );
-      return iter;
+      if( FD_LIKELY( slot_state_vote_sig_g2( ss, self->slot_states, FD_VOTE_KIND_NOTAR_FALLBACK, own_rank, nf_vote, &iter->vote.notar_fallback.sig ) ) ) return iter;
     }
-    if( FD_UNLIKELY( idx<=STANDSTILL_SKIP_FALLBACK_VOTE && fd_bls_set_test( votes->skip_fallback_agg.set, own_rank ) ) ) { iter->idx = STANDSTILL_SKIP_FALLBACK_VOTE+1UL; iter->vote = (fd_vote_t){ .kind = FD_VOTE_KIND_SKIP_FALLBACK, .skip_fallback = { .slot = slot, .sig = bls_sig_pool_ele_const( self->slot_states->bls_sig_pool, votes->skip_fallback_sig_idx[ own_rank ] )->sig, .rank = (ushort)own_rank, .shred_version = shred_version } }; return iter; }
+    if( FD_UNLIKELY( idx<=STANDSTILL_SKIP_FALLBACK_VOTE && fd_bls_set_test( votes->skip_fallback_agg.set, own_rank ) ) ) { iter->idx = STANDSTILL_SKIP_FALLBACK_VOTE+1UL; iter->vote = (fd_vote_t){ .kind = FD_VOTE_KIND_SKIP_FALLBACK, .skip_fallback = { .slot = slot, .rank = (ushort)own_rank, .shred_version = shred_version } }; if( FD_LIKELY( slot_state_vote_sig_g2( ss, self->slot_states, FD_VOTE_KIND_SKIP_FALLBACK, own_rank, 0UL, &iter->vote.skip_fallback.sig ) ) ) return iter; }
   }
   iter->slot = ULONG_MAX;
   return iter;
