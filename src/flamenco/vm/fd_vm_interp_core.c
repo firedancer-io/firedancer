@@ -379,7 +379,7 @@ interp_dispatch:
   INTERP_BRANCH_END;
 
   /* SIMD-0178: Static syscalls (SBPF V3+)
-     https://github.com/anza-xyz/sbpf/blob/v0.14.4/src/interpreter.rs#L542-L577 */
+     https://github.com/anza-xyz/sbpf/blob/v0.27.0/src/interpreter.rs#L576-L611 */
   INTERP_BRANCH_BEGIN(0x85_static) { /* CALL_IMM (static syscalls) */
     ulong src = INS_SRC;
     uint  imm = INS_IMM;
@@ -552,7 +552,7 @@ interp_dispatch:
                     *_d = (ulong)( rdst % rsrc )          );
 
   /* SIMD-0377: JMP32
-     https://github.com/anza-xyz/sbpf/blob/v0.14.4/src/interpreter.rs#L480-L501
+     https://github.com/anza-xyz/sbpf/blob/v0.27.0/src/interpreter.rs#L514-L535
 
      0x16 - 0xde ******************************************************/
 
