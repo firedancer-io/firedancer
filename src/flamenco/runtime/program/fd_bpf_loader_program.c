@@ -15,7 +15,7 @@
 #include "fd_builtin_programs.h"
 #include "fd_native_cpi.h"
 
-/* https://github.com/anza-xyz/agave/blob/ced98f1ebe73f7e9691308afa757323003ff744f/sdk/program/src/program_error.rs#L290-L335 */
+/* https://github.com/anza-xyz/solana-sdk/blob/instruction-error%40v3.1.0/instruction-error/src/lib.rs#L446-L492 */
 static inline int
 program_error_to_instr_error( ulong  err,
                               uint * custom_err ) {
@@ -82,7 +82,7 @@ program_error_to_instr_error( ulong  err,
   }
 }
 
-/* https://github.com/anza-xyz/agave/blob/9b22f28104ec5fd606e4bb39442a7600b38bb671/programs/bpf_loader/src/lib.rs#L216-L229 */
+/* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L36-L47 */
 static ulong
 calculate_heap_cost( ulong heap_size, ulong heap_cost ) {
   #define KIBIBYTE_MUL_PAGES       (1024UL * 32UL)
@@ -105,7 +105,7 @@ deploy_program( fd_exec_instr_ctx_t *     instr_ctx,
                 fd_bpf_deploy_scratch_t * scratch ) {
   int deploy_mode = 1;
 
-  /* https://github.com/anza-xyz/agave/blob/v5.0.0-alpha.1/runtime/src/bank.rs#L2066-L2076 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/runtime/src/bank.rs#L2102-L2112 */
   int   single_env  = FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, single_program_runtime_environment );
   ulong deploy_env_slot = instr_ctx->bank->f.slot + (single_env ? 0UL : 1UL);
 
@@ -118,7 +118,7 @@ deploy_program( fd_exec_instr_ctx_t *     instr_ctx,
   /* SIMD-0500: when active, restrict program deployment to SBPF v3+.
      Older SBPF versions remain executable.
      TODO: fix link when 4.1 is released
-     https://github.com/anza-xyz/agave/blob/v4.1.0-alpha.0/program-runtime/src/deploy.rs#L30-L32 */
+     https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/deploy.rs#L32-L34 */
   if( disable_sbpf_v0_v1_v2_deployment ) {
     versions.min_sbpf_version = FD_SBPF_V3;
   }
@@ -197,7 +197,7 @@ fd_deploy_program( fd_exec_instr_ctx_t * instr_ctx,
    mirrors the let-chain short-circuit in agave).  See the call site
    in `process_loader_upgradeable_instruction` for the SetAuthority
    handler.
-   https://github.com/anza-xyz/agave/blob/v4.1.0-alpha.0/programs/bpf_loader/src/lib.rs#L580-L591 */
+   https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L678-L694 */
 int
 fd_bpf_loader_finalize_v3_check( int           feature_active,
                                  uchar const * programdata,
@@ -210,7 +210,7 @@ fd_bpf_loader_finalize_v3_check( int           feature_active,
 }
 
 /* SIMD-0433 ProgramData sizing for the Loader V3 Upgrade instruction.
-   https://github.com/anza-xyz/agave/blob/v4.4.0-alpha.6/programs/bpf_loader/src/lib.rs#L443-L468 */
+   https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L516-L537 */
 int
 fd_bpf_loader_v3_upgrade_sizing( int               set_programdata_to_elf_len,
                                  ulong             programdata_current_len,
@@ -236,7 +236,7 @@ fd_bpf_loader_v3_upgrade_sizing( int               set_programdata_to_elf_len,
   return FD_EXECUTOR_INSTR_SUCCESS;
 }
 
-/* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L195-L218 */
+/* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L78-L100 */
 static int
 write_program_data( fd_exec_instr_ctx_t *   instr_ctx,
                     ushort                  instr_acc_idx,
@@ -245,11 +245,11 @@ write_program_data( fd_exec_instr_ctx_t *   instr_ctx,
                     ulong                   bytes_len ) {
   int err;
 
-  /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L202 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L84 */
   fd_guarded_borrowed_account_t program = {0};
   FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, instr_acc_idx, &program );
 
-  /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L203 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L85 */
   uchar * data = NULL;
   ulong   dlen = 0UL;
   err = fd_borrowed_account_get_data_mut( &program, &data, &dlen );
@@ -296,7 +296,7 @@ fd_bpf_loader_program_get_state( fd_acc_t const * acc,
 }
 
 /* Mirrors solana_sdk::transaction_context::BorrowedAccount::set_state()
-   https://github.com/anza-xyz/agave/blob/v2.1.14/sdk/src/transaction_context.rs#L973 */
+   https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/instruction_accounts.rs#L262 */
 int
 fd_bpf_loader_v3_program_set_state( fd_borrowed_account_t * borrowed_acct,
                                     fd_bpf_state_t *        state ) {
@@ -322,20 +322,20 @@ fd_bpf_loader_v3_program_set_state( fd_borrowed_account_t * borrowed_acct,
   return FD_EXECUTOR_INSTR_SUCCESS;
 }
 
-/* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L1299-L1331 */
+/* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L1092-L1118 */
 static int
 common_close_account( fd_pubkey_t *         authority_address,
                       fd_exec_instr_ctx_t * instr_ctx,
                       fd_bpf_state_t *      state ) {
   int err;
 
-  /* https://github.com/anza-xyz/agave/blob/v2.1.14/programs/bpf_loader/src/lib.rs#L1307 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L1097 */
   if( FD_UNLIKELY( !authority_address ) ) {
     fd_log_collector_msg_literal( instr_ctx, "Account is immutable" );
     return FD_EXECUTOR_INSTR_ERR_ACC_IMMUTABLE;
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v2.1.14/programs/bpf_loader/src/lib.rs#L1312-L1313 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L1101 */
   fd_pubkey_t const * acc_key = NULL;
   err = fd_exec_instr_ctx_get_key_of_account_at_index( instr_ctx, 2UL, &acc_key );
   if( FD_UNLIKELY( err ) ) {
@@ -347,19 +347,19 @@ common_close_account( fd_pubkey_t *         authority_address,
     return FD_EXECUTOR_INSTR_ERR_INCORRECT_AUTHORITY;
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v2.1.14/programs/bpf_loader/src/lib.rs#L1319-L1322 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L1105-L1108 */
   if( FD_UNLIKELY( !fd_instr_acc_is_signer_idx( instr_ctx->instr, 2UL, &err ) ) ) {
-    /* https://github.com/anza-xyz/agave/blob/v3.0.3/transaction-context/src/lib.rs#L789 */
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/instruction.rs#L236 */
     if( FD_UNLIKELY( !!err ) ) return err;
     fd_log_collector_msg_literal( instr_ctx, "Authority did not sign" );
     return FD_EXECUTOR_INSTR_ERR_MISSING_REQUIRED_SIGNATURE;
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L1324 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L1110 */
   fd_guarded_borrowed_account_t close_account = {0};
   FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, 0UL, &close_account );
 
-  /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L1326 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L1111 */
   fd_guarded_borrowed_account_t recipient_account = {0};
   FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, 1UL, &recipient_account );
 
@@ -374,7 +374,7 @@ common_close_account( fd_pubkey_t *         authority_address,
     return err;
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v4.4.0-beta.0/programs/bpf_loader/src/lib.rs#L1043 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L1115 */
   err = fd_borrowed_account_set_data_length( &close_account, SIZE_OF_UNINITIALIZED );
   if( FD_UNLIKELY( err ) ) {
     return err;
@@ -392,7 +392,7 @@ common_close_account( fd_pubkey_t *         authority_address,
 
 /* Every loader-owned BPF program goes through this function, which goes into the VM.
 
-   https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L1332-L1501 */
+   https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L185-L526 */
 static int
 bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
              fd_progcache_rec_t const * cache_entry,
@@ -401,7 +401,7 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
 
   int err = FD_EXECUTOR_INSTR_SUCCESS;
 
-  /* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L1362-L1368 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L215-L228 */
   ulong                   input_sz                                 = 0UL;
   ulong                   pre_lens[256];
   fd_vm_input_region_t    input_mem_regions[1000]; /* We can have a max of (3 * num accounts + 1) regions */
@@ -413,7 +413,7 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
   ulong instruction_data_offset = 0UL;
   ulong account_pointers_offset = 0UL;
   /* 16-byte aligned buffer:
-     https://github.com/anza-xyz/agave/blob/v3.0.0/program-runtime/src/serialization.rs#L60 */
+     https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/serialization.rs#L79 */
   uchar * input = instr_ctx->runtime->bpf_loader_serialization.frame[ instr_ctx->runtime->instr.stack_sz-1UL ];
   err = fd_bpf_loader_input_serialize_parameters( instr_ctx, pre_lens,
                                                   input_mem_regions, &input_mem_regions_cnt,
@@ -434,7 +434,7 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
   ulong pre_insn_cus = instr_ctx->txn_out->details.compute_budget.compute_meter;
   ulong heap_size    = instr_ctx->txn_out->details.compute_budget.heap_size;
 
-  /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L275-L278 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L115-L119 */
   ulong heap_cost = calculate_heap_cost( heap_size, FD_VM_HEAP_COST );
   int heap_cost_result = fd_executor_consume_cus( instr_ctx->txn_out, heap_cost );
   if( FD_UNLIKELY( heap_cost_result ) ) {
@@ -448,11 +448,11 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
 
   /* Set up initial register values */
   ulong reg[ FD_VM_REG_CNT ] = { 0 };
-  /* https://github.com/anza-xyz/agave/blob/v4.5/program-runtime/src/vm.rs#L323 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L323 */
   reg[1] = FD_VM_MEM_MAP_INPUT_REGION_START;
-  /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/bpf_loader/src/lib.rs#L1525-L1528 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L324 */
   reg[2] = instruction_data_offset;
-  /* https://github.com/anza-xyz/agave/blob/v4.5/program-runtime/src/vm.rs#L326-L343 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L326-L343 */
   if( !is_deprecated && pass_input_metadata_in_vm_r3_r5 ) {
     if( FD_UNLIKELY( account_pointers_offset==ULONG_MAX ) ) {
       fd_log_collector_msg_literal( instr_ctx, "Failed to create SBF VM: cannot determine account pointers offset" );
@@ -492,7 +492,7 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
     /* We throw an error here because it could be the case that the given heap_size > HEAP_MAX.
        In this case, Agave fails the transaction but does not error out.
 
-       https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L1396 */
+       https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L308 */
     return FD_EXECUTOR_INSTR_ERR_PROGRAM_ENVIRONMENT_SETUP_FAILURE;
   }
 
@@ -523,18 +523,18 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
   }
 
   /* Log consumed compute units and return data.
-     https://github.com/anza-xyz/agave/blob/v4.3.0/program-runtime/src/vm.rs#L347-L353 */
+     https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L378-L384 */
   fd_log_collector_program_consumed( instr_ctx, pre_insn_cus-heap_cost-vm->cu, pre_insn_cus );
   if( FD_UNLIKELY( instr_ctx->txn_out->details.return_data.len ) ) {
     fd_log_collector_program_return( instr_ctx );
   }
 
   /* We have a big error-matching arm here
-     https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1674-L1744 */
+     https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L390-L485 */
 
   /* Handle non-zero return status with successful VM execution. This is
      the Ok(status) case, hence exec_err must be 0 for this case to be hit.
-     https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1675-L1678 */
+     https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L391-L394 */
   if( FD_LIKELY( !exec_err ) ) {
     ulong status = vm->reg[0];
     if( FD_UNLIKELY( status ) ) {
@@ -544,7 +544,7 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
       return err;
     }
   } else {
-    /* https://github.com/anza-xyz/agave/blob/v2.1.13/programs/bpf_loader/src/lib.rs#L1434-L1439 */
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L399-L415 */
     /* (SIMD-182) Consume ALL requested CUs on non-Syscall errors */
     if( FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, deplete_cu_meter_on_vm_failure ) &&
         exec_err!=FD_VM_ERR_EBPF_SYSCALL_ERROR ) {
@@ -553,7 +553,7 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
 
     /* Remap load and store access violations to more specific account
        errors.
-       https://github.com/anza-xyz/agave/blob/v3.0.4/programs/bpf_loader/src/lib.rs#L1556-L1618 */
+       https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L417-L477 */
     if( FD_UNLIKELY( ( exec_err==FD_VM_ERR_EBPF_ACCESS_VIOLATION || instr_ctx->txn_out->err.exec_err==FD_VM_ERR_EBPF_ACCESS_VIOLATION ) &&
                      vm->segv_vaddr!=ULONG_MAX ) ) {
 
@@ -561,15 +561,15 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
          serialized account vaddr range, then try to retrieve a more specific
          vm error based on the account's access permissions. */
       for( ushort i=0UL; i<instr_ctx->instr->acct_cnt; i++ ) {
-        /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L1455 */
+        /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L430-L434 */
 
         /* Find the input memory region that corresponds to the access
-           https://github.com/anza-xyz/agave/blob/v3.0.4/programs/bpf_loader/src/lib.rs#L1566-L1617 */
+           https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L427-L475 */
         ulong idx = acc_region_metas[i].region_idx;
         fd_vm_input_region_t const * input_mem_region = &input_mem_regions[idx];
         fd_vm_acc_region_meta_t const * acc_region_meta = &acc_region_metas[i];
 
-        /* https://github.com/anza-xyz/agave/blob/v3.0.4/programs/bpf_loader/src/lib.rs#L1484-L1492 */
+        /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L238-L246 */
         ulong region_data_vaddr_start = FD_VM_MEM_MAP_INPUT_REGION_START + input_mem_region->vaddr_offset + input_mem_region->region_sz;
         ulong region_data_vaddr_end   = fd_ulong_sat_add( region_data_vaddr_start, acc_region_meta->original_data_len );
         if( FD_LIKELY( !is_deprecated ) ) {
@@ -578,13 +578,13 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
 
         if( vm->segv_vaddr >= region_data_vaddr_start && vm->segv_vaddr <= region_data_vaddr_end ) {
 
-          /* https://github.com/anza-xyz/agave/blob/v3.0.4/programs/bpf_loader/src/lib.rs#L1575-L1616 */
+          /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L436-L474 */
           fd_guarded_borrowed_account_t instr_acc = {0};
           FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, i, &instr_acc );
 
-          /* https://github.com/anza-xyz/agave/blob/v3.0.4/programs/bpf_loader/src/lib.rs#L1581-L1616 */
+          /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L442-L474 */
           if( fd_ulong_sat_add( vm->segv_vaddr, vm->segv_access_len ) <= region_data_vaddr_end ) {
-            /* https://github.com/anza-xyz/agave/blob/v3.0.4/programs/bpf_loader/src/lib.rs#L1592-L1601 */
+            /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L451-L460 */
             if( vm->segv_access_type==FD_VM_ACCESS_TYPE_ST ) {
               int borrow_err = FD_EXECUTOR_INSTR_SUCCESS;
               if( !fd_borrowed_account_can_data_be_changed( &instr_acc, &borrow_err ) || borrow_err != FD_EXECUTOR_INSTR_SUCCESS ) {
@@ -675,68 +675,68 @@ fd_bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
   return err;
 }
 
-/* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1358-L1539 */
+/* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L894-L1090 */
 static int
 common_extend_program( fd_exec_instr_ctx_t * instr_ctx,
                        uint                  additional_bytes,
                        uchar                 check_authority ) {
   int err;
 
-  /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1366 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L902 */
   fd_pubkey_t const * program_id = NULL;
   err = fd_exec_instr_ctx_get_last_program_key( instr_ctx, &program_id );
   if( FD_UNLIKELY( err ) ) {
     return err;
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1368-L1370 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L904-L906 */
   #define PROGRAM_DATA_ACCOUNT_INDEX (0)
   #define PROGRAM_ACCOUNT_INDEX      (1)
   #define AUTHORITY_ACCOUNT_INDEX    (2)
 
-  /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1371-L1372 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L907-L908 */
   uchar optional_payer_account_index = check_authority ? 4 : 3;
 
-  /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1374-L1377 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L910-L913 */
   if( FD_UNLIKELY( additional_bytes==0U ) ) {
     fd_log_collector_msg_literal( instr_ctx, "Additional bytes must be greater than 0" );
     return FD_EXECUTOR_INSTR_ERR_INVALID_INSTR_DATA;
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1379-L1381 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L915-L917 */
   fd_guarded_borrowed_account_t programdata_account = {0};
   FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, PROGRAM_DATA_ACCOUNT_INDEX, &programdata_account );
   fd_pubkey_t const * programdata_key = (fd_pubkey_t*)programdata_account.acc->pubkey;
 
-  /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1383-L1386 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L919-L922 */
   if( FD_UNLIKELY( memcmp( program_id, fd_borrowed_account_get_owner( &programdata_account ), sizeof(fd_pubkey_t) ) ) ) {
     fd_log_collector_msg_literal( instr_ctx, "ProgramData owner is invalid" );
     return FD_EXECUTOR_INSTR_ERR_INVALID_ACC_OWNER;
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1387-L1390 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L923-L926 */
   if( FD_UNLIKELY( !fd_borrowed_account_is_writable( &programdata_account ) ) ) {
     fd_log_collector_msg_literal( instr_ctx, "ProgramData is not writable" );
     return FD_EXECUTOR_INSTR_ERR_INVALID_ARG;
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1392-L1393 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L928-L929 */
   fd_guarded_borrowed_account_t program_account = {0};
   FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, PROGRAM_ACCOUNT_INDEX, &program_account );
 
-  /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1394-L1397 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L930-L933 */
   if( FD_UNLIKELY( !fd_borrowed_account_is_writable( &program_account ) ) ) {
     fd_log_collector_msg_literal( instr_ctx, "Program account is not writable" );
     return FD_EXECUTOR_INSTR_ERR_INVALID_ARG;
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1398-L1401 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L934-L937 */
   if( FD_UNLIKELY( memcmp( program_id, fd_borrowed_account_get_owner( &program_account ), sizeof(fd_pubkey_t) ) ) ) {
     fd_log_collector_msg_literal( instr_ctx, "Program account not owned by loader" );
     return FD_EXECUTOR_INSTR_ERR_INVALID_ACC_OWNER;
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1403-L1419 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L939-L955 */
   fd_bpf_state_t program_state[1];
   err = fd_bpf_loader_program_get_state( program_account.acc, program_state );
   if( FD_UNLIKELY( err!=FD_EXECUTOR_INSTR_SUCCESS ) ) {
@@ -753,10 +753,10 @@ common_extend_program( fd_exec_instr_ctx_t * instr_ctx,
     return FD_EXECUTOR_INSTR_ERR_INVALID_ACC_DATA;
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1420 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L956 */
   fd_borrowed_account_drop( &program_account );
 
-  /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1422-L1432 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L958-L968 */
   ulong old_len = fd_borrowed_account_get_data_len( &programdata_account );
   ulong new_len = fd_ulong_sat_add( old_len, additional_bytes );
   if( FD_UNLIKELY( new_len>MAX_PERMITTED_DATA_LENGTH ) ) {
@@ -766,7 +766,7 @@ common_extend_program( fd_exec_instr_ctx_t * instr_ctx,
     return FD_EXECUTOR_INSTR_ERR_INVALID_REALLOC;
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v4.1.0-beta.1/programs/bpf_loader/src/lib.rs#L861-L883 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L970-L985 */
   ulong headroom = fd_ulong_sat_sub( MAX_PERMITTED_DATA_LENGTH, old_len );
   if( FD_UNLIKELY( additional_bytes<MINIMUM_EXTEND_PROGRAM_BYTES && additional_bytes!=headroom ) ) {
     /* Max msg_sz: 113 - (3+2) + (5+10) = 123 < 127 => we can use printf */
@@ -779,14 +779,14 @@ common_extend_program( fd_exec_instr_ctx_t * instr_ctx,
     return FD_EXECUTOR_INSTR_ERR_INVALID_ARG;
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1434-L1437 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L987-L991 */
   fd_sol_sysvar_clock_t clock[1];
   if( FD_UNLIKELY( !fd_sysvar_cache_clock_read( instr_ctx->sysvar_cache, clock ) ) ) {
     return FD_EXECUTOR_INSTR_ERR_UNSUPPORTED_SYSVAR;
   }
   ulong clock_slot = clock->slot;
 
-  /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1439-L1478 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L993-L1028 */
   fd_pubkey_t * upgrade_authority_address = NULL;
   fd_bpf_state_t programdata_state[1];
   err = fd_bpf_loader_program_get_state( programdata_account.acc, programdata_state );
@@ -794,52 +794,52 @@ common_extend_program( fd_exec_instr_ctx_t * instr_ctx,
     return err;
   }
   if( programdata_state->discriminant==FD_BPF_STATE_PROGRAM_DATA ) {
-    /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1444-L1447 */
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L998-L1001 */
     if( FD_UNLIKELY( clock_slot==programdata_state->inner.program_data.slot ) ) {
       fd_log_collector_msg_literal( instr_ctx, "Program was extended in this block already" );
       return FD_EXECUTOR_INSTR_ERR_INVALID_ARG;
     }
 
-    /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1449-L1455 */
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L1003-L1009 */
     if( FD_UNLIKELY( !programdata_state->inner.program_data.has_upgrade_authority_address ) ) {
       fd_log_collector_msg_literal( instr_ctx, "Cannot extend ProgramData accounts that are not upgradeable" );
       return FD_EXECUTOR_INSTR_ERR_ACC_IMMUTABLE;
     }
 
-    /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1457-L1472 */
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L1011-L1022 */
     if( check_authority ) {
-      /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1458-L1463 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L1012-L1013 */
       fd_pubkey_t const * authority_key = NULL;
       err = fd_exec_instr_ctx_get_key_of_account_at_index( instr_ctx, AUTHORITY_ACCOUNT_INDEX, &authority_key );
       if( FD_UNLIKELY( err ) ) {
         return err;
       }
 
-      /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1464-L1467 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L1014-L1017 */
       if( FD_UNLIKELY( !fd_pubkey_eq( &programdata_state->inner.program_data.upgrade_authority_address, authority_key ) ) ) {
         fd_log_collector_msg_literal( instr_ctx, "Incorrect upgrade authority provided" );
         return FD_EXECUTOR_INSTR_ERR_INCORRECT_AUTHORITY;
       }
 
-      /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1468-L1471 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L1018-L1021 */
       if( FD_UNLIKELY( !fd_instr_acc_is_signer_idx( instr_ctx->instr, AUTHORITY_ACCOUNT_INDEX, &err ) ) ) {
-        /* https://github.com/anza-xyz/agave/blob/v3.0.3/transaction-context/src/lib.rs#L789 */
+        /* https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/instruction.rs#L236 */
         if( FD_UNLIKELY( !!err ) ) return err;
         fd_log_collector_msg_literal( instr_ctx, "Upgrade authority did not sign" );
         return FD_EXECUTOR_INSTR_ERR_MISSING_REQUIRED_SIGNATURE;
       }
     }
 
-    /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1474 */
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L1024 */
     fd_bpf_state_program_data_t * pd = &programdata_state->inner.program_data;
     upgrade_authority_address = pd->has_upgrade_authority_address ? &pd->upgrade_authority_address : NULL;
   } else {
-    /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1476-L1477 */
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L1026-L1027 */
     fd_log_collector_msg_literal( instr_ctx, "ProgramData state is invalid" );
     return FD_EXECUTOR_INSTR_ERR_INVALID_ACC_DATA;
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1480-L1485 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L1030-L1038 */
   fd_rent_t rent_;
   fd_rent_t const * rent = fd_sysvar_cache_rent_read( instr_ctx->sysvar_cache, &rent_ );
   if( FD_UNLIKELY( !rent ) ) {
@@ -856,19 +856,19 @@ common_extend_program( fd_exec_instr_ctx_t * instr_ctx,
      readability. The scoped macro still successfully handles the case of
      freeing a write lock in case of an early termination. */
 
-  /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1488 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L1041 */
   fd_borrowed_account_drop( &programdata_account );
 
-  /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1492-L1502 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L1045-L1053 */
   if( FD_UNLIKELY( required_payment>0UL ) ) {
-    /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1493-L1496 */
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L1046-L1047 */
     fd_pubkey_t const * payer_key = NULL;
     err = fd_exec_instr_ctx_get_key_of_account_at_index( instr_ctx, optional_payer_account_index, &payer_key );
     if( FD_UNLIKELY( err ) ) {
       return err;
     }
 
-    /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1498-L1501 */
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L1049-L1052 */
     uchar instr_data[FD_TXN_MTU];
     fd_system_program_instruction_t instr = {
       .discriminant = FD_SYSTEM_PROGRAM_INSTR_TRANSFER,
@@ -900,33 +900,33 @@ common_extend_program( fd_exec_instr_ctx_t * instr_ctx,
     }
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1506-L1507 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L1057-L1058 */
   FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, PROGRAM_DATA_ACCOUNT_INDEX, &programdata_account );
 
-  /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1508 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L1059 */
   err = fd_borrowed_account_set_data_length( &programdata_account, new_len );
   if( FD_UNLIKELY( err ) ) {
     return err;
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1510 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L1061 */
   ulong programdata_data_offset = PROGRAMDATA_METADATA_SIZE;
 
-  /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1517-L1520 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L1067-L1070 */
   if( FD_UNLIKELY( programdata_data_offset>fd_borrowed_account_get_data_len( &programdata_account ) ) ) {
     return FD_EXECUTOR_INSTR_ERR_ACC_DATA_TOO_SMALL;
   }
   uchar const * programdata_data = fd_borrowed_account_get_data( &programdata_account ) + programdata_data_offset;
   ulong         programdata_size = new_len - PROGRAMDATA_METADATA_SIZE;
 
-  /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1512-L1522 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L1063-L1073 */
   /* SIMD-0500: extend_program is exempt from the deployment-version gate. */
   err = fd_deploy_program( instr_ctx, programdata_data, programdata_size, /* disable_sbpf_v0_v1_v2_deployment */ 0 );
   if( FD_UNLIKELY( err ) ) {
     return err;
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1523 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L1074 */
   fd_borrowed_account_drop( &programdata_account );
 
   /* Setting the discriminant and upgrade authority address here can likely
@@ -934,10 +934,10 @@ common_extend_program( fd_exec_instr_ctx_t * instr_ctx,
      removed, but can help to mirror against Agave client's implementation.
      The set_state function also contains an ownership check. */
 
-  /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1525-L1526 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L1076-L1077 */
   FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, 0UL, &programdata_account );
 
-  /* https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1527-L1530 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L1078-L1081 */
   programdata_state->discriminant            = FD_BPF_STATE_PROGRAM_DATA;
   programdata_state->inner.program_data.slot = clock_slot;
   programdata_state->inner.program_data.has_upgrade_authority_address = !!upgrade_authority_address;
@@ -950,7 +950,7 @@ common_extend_program( fd_exec_instr_ctx_t * instr_ctx,
   programdata_account.acc->pd_write = 1;
 
   /* Max msg_sz: 41 - 2 + 20 = 57 < 127 => we can use printf
-     https://github.com/anza-xyz/agave/blob/v2.3.1/programs/bpf_loader/src/lib.rs#L1532-L1536 */
+     https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L1083-L1087 */
   fd_log_collector_printf_dangerous_max_127( instr_ctx,
     "Extended ProgramData account by %u bytes", additional_bytes );
 
@@ -963,7 +963,7 @@ common_extend_program( fd_exec_instr_ctx_t * instr_ctx,
   #undef AUTHORITY_ACCOUNT_INDEX
 }
 
-/* https://github.com/anza-xyz/agave/blob/77daab497df191ef485a7ad36ed291c1874596e5/programs/bpf_loader/src/lib.rs#L566-L1444 */
+/* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L180-L892 */
 static int
 process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
   fd_bpf_instruction_t instruction[1] = {0};
@@ -974,7 +974,7 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
       FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, unbound_loader_v3_instruction_data ) ) ) ) {
     return FD_EXECUTOR_INSTR_ERR_INVALID_INSTR_DATA;
   }
-  /* https://github.com/anza-xyz/agave/blob/v2.2.0/programs/bpf_loader/src/lib.rs#L510 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L187 */
   fd_pubkey_t const * program_id = NULL;
   int err = fd_exec_instr_ctx_get_last_program_key( instr_ctx, &program_id );
   if( FD_UNLIKELY( err ) ) {
@@ -982,13 +982,13 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
   }
 
   switch( instruction->discriminant ) {
-    /* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L476-L493 */
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L207-L221 */
     case FD_BPF_INSTR_INITIALIZE_BUFFER: {
       if( FD_UNLIKELY( fd_exec_instr_ctx_check_num_insn_accounts( instr_ctx, 2U ) ) ) {
         return FD_EXECUTOR_INSTR_ERR_MISSING_ACC;
       }
 
-      /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L479 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L209 */
       fd_guarded_borrowed_account_t buffer = {0};
       FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, 0UL, &buffer );
 
@@ -1003,7 +1003,7 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
         return FD_EXECUTOR_INSTR_ERR_ACC_ALREADY_INITIALIZED;
       }
 
-      /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L487-L489 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L216 */
       fd_pubkey_t const * authority_key = NULL;
       err = fd_exec_instr_ctx_get_key_of_account_at_index( instr_ctx, 1UL, &authority_key );
       if( FD_UNLIKELY( err ) ) {
@@ -1023,13 +1023,13 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
 
       break;
     }
-    /* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L494-L525 */
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L222-L253 */
     case FD_BPF_INSTR_WRITE: {
       if( FD_UNLIKELY( fd_exec_instr_ctx_check_num_insn_accounts( instr_ctx, 2U ) ) ) {
         return FD_EXECUTOR_INSTR_ERR_MISSING_ACC;
       }
 
-      /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L497 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L226 */
       fd_guarded_borrowed_account_t buffer = {0};
       FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, 0UL, &buffer );
 
@@ -1045,7 +1045,7 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
           return FD_EXECUTOR_INSTR_ERR_ACC_IMMUTABLE;
         }
 
-        /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L505-L507 */
+        /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L233 */
         fd_pubkey_t const * authority_key = NULL;
         err = fd_exec_instr_ctx_get_key_of_account_at_index( instr_ctx, 1UL, &authority_key );
         if( FD_UNLIKELY( err ) ) {
@@ -1057,7 +1057,7 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
           return FD_EXECUTOR_INSTR_ERR_INCORRECT_AUTHORITY;
         }
         if( FD_UNLIKELY( !fd_instr_acc_is_signer_idx( instr_ctx->instr, 1UL, &err ) ) ) {
-          /* https://github.com/anza-xyz/agave/blob/v3.0.3/transaction-context/src/lib.rs#L789 */
+          /* https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/instruction.rs#L236 */
           if( FD_UNLIKELY( !!err ) ) return err;
           fd_log_collector_msg_literal( instr_ctx, "Buffer authority did not sign" );
           return FD_EXECUTOR_INSTR_ERR_MISSING_REQUIRED_SIGNATURE;
@@ -1067,7 +1067,7 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
         return FD_EXECUTOR_INSTR_ERR_INVALID_ACC_DATA;
       }
 
-      /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L520 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L246 */
       fd_borrowed_account_drop( &buffer );
 
       ulong program_data_offset = fd_ulong_sat_add( BUFFER_METADATA_SIZE, instruction->inner.write.offset );
@@ -1082,14 +1082,14 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
 
       break;
     }
-    /* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L526-L702 */
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L254-L436 */
     case FD_BPF_INSTR_DEPLOY_WITH_MAX_DATA_LEN: {
-      /* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L527-L541 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L255-L263 */
       if( FD_UNLIKELY( fd_exec_instr_ctx_check_num_insn_accounts( instr_ctx, 4U ) ) ) {
         return FD_EXECUTOR_INSTR_ERR_MISSING_ACC;
       }
 
-      /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L529-L534 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L256-L257 */
       fd_pubkey_t const * payer_key       = NULL;
       fd_pubkey_t const * programdata_key = NULL;
 
@@ -1125,21 +1125,21 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
         return FD_EXECUTOR_INSTR_ERR_UNSUPPORTED_SYSVAR;
       }
 
-      /* https://github.com/anza-xyz/agave/blob/v2.1.14/programs/bpf_loader/src/lib.rs#L538 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L262 */
       if( fd_exec_instr_ctx_check_num_insn_accounts( instr_ctx, 8U ) ) {
         return FD_EXECUTOR_INSTR_ERR_MISSING_ACC;
       }
 
-      /* https://github.com/anza-xyz/agave/blob/v2.1.14/programs/bpf_loader/src/lib.rs#L539-L541 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L263 */
       fd_pubkey_t const * authority_key = NULL;
       err = fd_exec_instr_ctx_get_key_of_account_at_index( instr_ctx, 7UL, &authority_key );
       if( FD_UNLIKELY( err ) ) return err;
 
-      /* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L542-L560 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L265-L281 */
       /* Verify Program account */
       fd_pubkey_t const * new_program_id = NULL;
 
-      /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L545 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L267 */
       fd_guarded_borrowed_account_t program = {0};
       FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, 2UL, &program );
 
@@ -1163,10 +1163,10 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
       }
       new_program_id = (fd_pubkey_t*)program.acc->pubkey;
 
-      /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L560 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L281 */
       fd_borrowed_account_drop( &program );
 
-      /* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L561-L600 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L283-L329 */
       /* Verify Buffer account */
 
       fd_pubkey_t const* buffer_key         = NULL;
@@ -1174,11 +1174,11 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
       ulong              buffer_data_len    = 0UL;
       ulong              programdata_len    = 0UL;
 
-      /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L564-L565 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L285 */
       fd_guarded_borrowed_account_t buffer = {0};
       FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, 3UL, &buffer );
 
-      /* https://github.com/anza-xyz/agave/blob/645f638832e19269d7d1c8614bed3b3b9badb158/programs/bpf_loader/src/lib.rs#L234-L241 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L286-L293 */
       if( FD_UNLIKELY( !fd_borrowed_account_is_writable( &buffer ) ) ) {
         fd_log_collector_msg_literal( instr_ctx, "Buffer account not writeable" );
         return FD_EXECUTOR_INSTR_ERR_INVALID_ARG;
@@ -1202,7 +1202,7 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
           return FD_EXECUTOR_INSTR_ERR_INCORRECT_AUTHORITY;
         }
         if( FD_UNLIKELY( !fd_instr_acc_is_signer_idx( instr_ctx->instr, 7UL, &err ) ) ) {
-          /* https://github.com/anza-xyz/agave/blob/v3.0.3/transaction-context/src/lib.rs#L789 */
+          /* https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/instruction.rs#L236 */
           if( FD_UNLIKELY( !!err ) ) return err;
           fd_log_collector_msg_literal( instr_ctx, "Upgrade authority did not sign" );
           return FD_EXECUTOR_INSTR_ERR_MISSING_REQUIRED_SIGNATURE;
@@ -1233,10 +1233,10 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
         return FD_EXECUTOR_INSTR_ERR_INVALID_ARG;
       }
 
-      /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L590 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L318 */
       fd_borrowed_account_drop( &buffer );
 
-      /* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L602-L608 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L331-L337 */
       /* Create ProgramData account */
 
       fd_pubkey_t derived_address[ 1UL ];
@@ -1258,14 +1258,14 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
       }
 
       /* Drain the Buffer account to payer before paying for programdata account in a local scope
-         https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L612-L628 */
+         https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L339-L345 */
 
       do {
-        /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L615 */
+        /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L342 */
         fd_guarded_borrowed_account_t payer = {0};
         FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, 0UL, &payer );
 
-        /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L613 */
+        /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L341 */
         fd_guarded_borrowed_account_t buffer = {0};
         FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, 3UL, &buffer );
 
@@ -1279,14 +1279,14 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
         }
       } while (0);
 
-      /* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L628-L642 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L374-L380 */
       /* Pass an extra account to avoid the overly strict unbalanced instruction error */
       /* Invoke the system program to create the new account */
       uchar instr_data[FD_TXN_MTU];
       fd_system_program_instruction_t instr;
       fd_vm_rust_account_meta_t       acct_metas[ 3UL ];
       ulong                           acct_metas_cnt = 0UL;
-      /* https://github.com/anza-xyz/agave/blob/v4.5/programs/bpf_loader/src/lib.rs#L348-L363 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L348-L363 */
       if( FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, loader_v3_allow_prefunded_programdata ) ) {
         fd_guarded_borrowed_account_t programdata = {0};
         FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, 1UL, &programdata );
@@ -1351,10 +1351,10 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
         return err;
       }
 
-      /* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L644-L665 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L382-L399 */
       /* Load and verify the program bits */
 
-      /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L648-L649 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L385 */
       FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, 3UL, &buffer );
 
       if( FD_UNLIKELY( buffer_data_offset>fd_borrowed_account_get_data_len( &buffer ) ) ) {
@@ -1369,13 +1369,13 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
         return err;
       }
 
-      /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L657 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L399 */
       fd_borrowed_account_drop( &buffer );
 
       /* Update the ProgramData account and record the program bits in a local scope
-         https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L669-L691 */
+         https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L404-L425 */
       do {
-        /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L670-L671 */
+        /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L406 */
         fd_guarded_borrowed_account_t programdata = {0};
         FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, 1UL, &programdata );
 
@@ -1393,7 +1393,7 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
         }
         programdata.acc->pd_write = 1;
 
-        /* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L675-L689 */
+        /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L411-L424 */
         if( FD_UNLIKELY( PROGRAMDATA_METADATA_SIZE+buffer_data_len>fd_borrowed_account_get_data_len( &programdata ) ) ) {
           return FD_EXECUTOR_INSTR_ERR_ACC_DATA_TOO_SMALL;
         }
@@ -1408,7 +1408,7 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
         uchar *   dst_slice = programdata_data + PROGRAMDATA_METADATA_SIZE;
         ulong dst_slice_len = buffer_data_len;
 
-        /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L683-L684 */
+        /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L418 */
         fd_guarded_borrowed_account_t buffer = {0};
         FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, 3UL, &buffer );
 
@@ -1425,10 +1425,10 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
         }
       } while(0);
 
-      /* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L692-L699 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L427-L433 */
 
       /* Update the Program account
-         https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L694-L695 */
+         https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L428 */
       FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, 2UL, &program );
 
       loader_state->discriminant = FD_BPF_STATE_PROGRAM;
@@ -1448,19 +1448,19 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
       /* Max msg_sz: 19 - 2 + 45 = 62 < 127 => we can use printf */
       fd_log_collector_printf_dangerous_max_127( instr_ctx, "Deployed program %s", program_b58 );
 
-      /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L700 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L433 */
       fd_borrowed_account_drop( &program );
 
       break;
     }
-    /* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L703-L891 */
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L437-L633 */
     case FD_BPF_INSTR_UPGRADE: {
-      /* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L704-L714 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L438-L445 */
       if( FD_UNLIKELY( fd_exec_instr_ctx_check_num_insn_accounts( instr_ctx, 3U ) ) ) {
         return FD_EXECUTOR_INSTR_ERR_MISSING_ACC;
       }
 
-      /* https://github.com/anza-xyz/agave/blob/v2.1.14/programs/bpf_loader/src/lib.rs#L706-L708 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L439 */
       fd_pubkey_t const * programdata_key = NULL;
       err = fd_exec_instr_ctx_get_key_of_account_at_index( instr_ctx, 0UL, &programdata_key );
       if( FD_UNLIKELY( err ) ) {
@@ -1496,15 +1496,15 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
         return FD_EXECUTOR_INSTR_ERR_MISSING_ACC;
       }
 
-      /* https://github.com/anza-xyz/agave/blob/v2.1.14/programs/bpf_loader/src/lib.rs#L713-L715 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L445 */
       fd_pubkey_t const * authority_key = NULL;
       err = fd_exec_instr_ctx_get_key_of_account_at_index( instr_ctx, 6UL, &authority_key );
       if( FD_UNLIKELY( err ) ) return err;
 
-      /* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L716-L745 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L451-L475 */
       /* Verify Program account */
 
-      /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L719-L720 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L453 */
       fd_guarded_borrowed_account_t program = {0};
       FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, 1UL, &program );
 
@@ -1531,22 +1531,22 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
         return FD_EXECUTOR_INSTR_ERR_INVALID_ACC_DATA;
       }
 
-      /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L746 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L475 */
       fd_pubkey_t new_program_id = *(fd_pubkey_t*)program.acc->pubkey;
       fd_borrowed_account_drop( &program );
 
-      /* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L747-L773 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L477-L510 */
       /* Verify Buffer account */
 
       ulong buffer_lamports    = 0UL;
       ulong buffer_data_offset = 0UL;
       ulong buffer_data_len    = 0UL;
 
-      /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L750-L751 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L479 */
       fd_guarded_borrowed_account_t buffer = {0};
       FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, 2UL, &buffer );
 
-      /* https://github.com/anza-xyz/agave/blob/645f638832e19269d7d1c8614bed3b3b9badb158/programs/bpf_loader/src/lib.rs#L407-L414 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L480-L487 */
       if( FD_UNLIKELY( !fd_borrowed_account_is_writable( &buffer ) ) ) {
         fd_log_collector_msg_literal( instr_ctx, "Buffer account not writeable" );
         return FD_EXECUTOR_INSTR_ERR_INVALID_ARG;
@@ -1569,7 +1569,7 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
           return FD_EXECUTOR_INSTR_ERR_INCORRECT_AUTHORITY;
         }
         if( FD_UNLIKELY( !fd_instr_acc_is_signer_idx( instr_ctx->instr, 6UL, &err ) ) ) {
-          /* https://github.com/anza-xyz/agave/blob/v3.0.3/transaction-context/src/lib.rs#L789 */
+          /* https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/instruction.rs#L236 */
           if( FD_UNLIKELY( !!err ) ) return err;
           fd_log_collector_msg_literal( instr_ctx, "Upgrade authority did not sign" );
           return FD_EXECUTOR_INSTR_ERR_MISSING_REQUIRED_SIGNATURE;
@@ -1586,17 +1586,17 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
         return FD_EXECUTOR_INSTR_ERR_INVALID_ACC_DATA;
       }
 
-      /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L774 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L510 */
       fd_borrowed_account_drop( &buffer );
 
-      /* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L775-L823 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L512-L572 */
       /* Verify ProgramData account */
 
       ulong programdata_data_offset      = PROGRAMDATA_METADATA_SIZE;
       ulong programdata_len              = 0UL;
       ulong programdata_balance_required = 0UL;
 
-      /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L778-L779 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L514 */
       fd_guarded_borrowed_account_t programdata = {0};
       FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, 0UL, &programdata );
 
@@ -1642,7 +1642,7 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
           return FD_EXECUTOR_INSTR_ERR_INCORRECT_AUTHORITY;
         }
         if( FD_UNLIKELY( !fd_instr_acc_is_signer_idx( instr_ctx->instr, 6UL, &err ) ) ) {
-          /* https://github.com/anza-xyz/agave/blob/v3.0.3/transaction-context/src/lib.rs#L789 */
+          /* https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/instruction.rs#L236 */
           if( FD_UNLIKELY( !!err ) ) return err;
           fd_log_collector_msg_literal( instr_ctx, "Upgrade authority did not sign" );
           return FD_EXECUTOR_INSTR_ERR_MISSING_REQUIRED_SIGNATURE;
@@ -1652,13 +1652,13 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
         return FD_EXECUTOR_INSTR_ERR_INVALID_ACC_DATA;
       }
 
-      /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L824 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L572 */
       fd_borrowed_account_drop( &programdata );
 
-      /* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L825-L845 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L574-L589 */
       /* Load and verify the program bits */
 
-      /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L827-L828 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L575 */
       FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, 2UL, &buffer );
 
       if( FD_UNLIKELY( buffer_data_offset>fd_borrowed_account_get_data_len( &buffer ) ) ) {
@@ -1672,24 +1672,24 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
         return err;
       }
 
-      /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L836 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L589 */
       fd_borrowed_account_drop( &buffer );
 
-      /* https://github.com/anza-xyz/agave/blob/v4.5.0-beta.0/programs/bpf_loader/src/lib.rs#L614 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L595 */
       FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, 0UL, &programdata );
 
-      /* https://github.com/anza-xyz/agave/blob/v4.5.0-beta.0/programs/bpf_loader/src/lib.rs#L613-L636 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L594-L617 */
       /* Update the ProgramData account, record the upgraded data, and zero the rest in a local scope */
       do {
         /* Replace the data with a zeroed header before growing it.
-           https://github.com/anza-xyz/agave/blob/v4.5.0-beta.0/programs/bpf_loader/src/lib.rs#L623-L625 */
+           https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L604-L606 */
         uchar const zero_header[ PROGRAMDATA_METADATA_SIZE ] = {0};
         err = fd_borrowed_account_set_data_from_slice( &programdata, zero_header, PROGRAMDATA_METADATA_SIZE );
         if( FD_UNLIKELY( err!=FD_EXECUTOR_INSTR_SUCCESS ) ) {
           return err;
         }
 
-        /* https://github.com/anza-xyz/agave/blob/v4.5.0-beta.0/programs/bpf_loader/src/lib.rs#L627-L631 */
+        /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L608-L612 */
         err = fd_borrowed_account_set_data_length( &programdata, programdata_len );
         if( FD_UNLIKELY( err!=FD_EXECUTOR_INSTR_SUCCESS ) ) {
           return err;
@@ -1705,7 +1705,7 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
         }
         programdata.acc->pd_write = 1;
 
-        /* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L846-L875 */
+        /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L596-L612 */
         /* We want to copy over the data and zero out the rest */
         if( FD_UNLIKELY( programdata_data_offset+buffer_data_len>fd_borrowed_account_get_data_len( &programdata ) ) ) {
           return FD_EXECUTOR_INSTR_ERR_ACC_DATA_TOO_SMALL;
@@ -1720,7 +1720,7 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
         uchar * dst_slice     = programdata_data + programdata_data_offset;
         ulong   dst_slice_len = buffer_data_len;
 
-        /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L863-L864 */
+        /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L597 */
         fd_guarded_borrowed_account_t buffer = {0};
         FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, 2UL, &buffer );
 
@@ -1735,13 +1735,13 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
         /* implicit drop of buffer */
       } while (0);
 
-      /* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L876-L891 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L619-L630 */
       /* Fund ProgramData to rent-exemption, spill the rest */
 
-      /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L878-L879 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L620 */
       FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, 2UL, &buffer );
 
-      /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L880-L881 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L621 */
       fd_guarded_borrowed_account_t spill = {0};
       FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, 3UL, &spill );
 
@@ -1776,18 +1776,18 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
 
       break;
     }
-    /* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L893-L957 */
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L634-L707 */
     case FD_BPF_INSTR_SET_AUTHORITY: {
       int err;
       if( FD_UNLIKELY( fd_exec_instr_ctx_check_num_insn_accounts( instr_ctx, 2U ) ) ) {
         return FD_EXECUTOR_INSTR_ERR_MISSING_ACC;
       }
 
-      /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L896-L897 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L636 */
       fd_guarded_borrowed_account_t account = {0};
       FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, 0UL, &account );
 
-      /* https://github.com/anza-xyz/agave/blob/v2.1.14/programs/bpf_loader/src/lib.rs#L898-L900 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L637 */
       fd_pubkey_t const * present_authority_key = NULL;
       err = fd_exec_instr_ctx_get_key_of_account_at_index( instr_ctx, 1UL, &present_authority_key );
       if( FD_UNLIKELY( err ) ) {
@@ -1795,7 +1795,7 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
       }
 
       /* Don't check the error here because the new_authority key is allowed to be NULL until further checks.
-         https://github.com/anza-xyz/agave/blob/v2.1.14/programs/bpf_loader/src/lib.rs#L901-L906 */
+         https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L638 */
       fd_pubkey_t const * new_authority = NULL;
       fd_exec_instr_ctx_get_key_of_account_at_index( instr_ctx, 2UL, &new_authority );
 
@@ -1819,14 +1819,14 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
           return FD_EXECUTOR_INSTR_ERR_INCORRECT_AUTHORITY;
         }
         if( FD_UNLIKELY( !fd_instr_acc_is_signer_idx( instr_ctx->instr, 1UL, &err ) ) ) {
-          /* https://github.com/anza-xyz/agave/blob/v3.0.3/transaction-context/src/lib.rs#L789 */
+          /* https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/instruction.rs#L236 */
           if( FD_UNLIKELY( !!err ) ) return err;
           fd_log_collector_msg_literal( instr_ctx, "Buffer authority did not sign" );
           return FD_EXECUTOR_INSTR_ERR_MISSING_REQUIRED_SIGNATURE;
         }
 
         /* copy in the authority public key into the authority address.
-           https://github.com/anza-xyz/agave/blob/v2.1.14/programs/bpf_loader/src/lib.rs#L926-L928 */
+           https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L658-L660 */
         account_state->inner.buffer.has_authority_address = !!new_authority;
         if( new_authority ) {
           account_state->inner.buffer.authority_address = *new_authority;
@@ -1846,7 +1846,7 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
           return FD_EXECUTOR_INSTR_ERR_INCORRECT_AUTHORITY;
         }
         if( FD_UNLIKELY( !fd_instr_acc_is_signer_idx( instr_ctx->instr, 1UL, &err ) ) ) {
-          /* https://github.com/anza-xyz/agave/blob/v3.0.3/transaction-context/src/lib.rs#L789 */
+          /* https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/instruction.rs#L236 */
           if( FD_UNLIKELY( !!err ) ) return err;
           fd_log_collector_msg_literal( instr_ctx, "Upgrade authority did not sign" );
           return FD_EXECUTOR_INSTR_ERR_MISSING_REQUIRED_SIGNATURE;
@@ -1863,7 +1863,7 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
         }
 
         /* copy in the authority public key into the upgrade authority address.
-           https://github.com/anza-xyz/agave/blob/v2.1.14/programs/bpf_loader/src/lib.rs#L946-L949 */
+           https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L695-L698 */
         account_state->inner.program_data.has_upgrade_authority_address = !!new_authority;
         if( new_authority ) {
           account_state->inner.program_data.upgrade_authority_address = *new_authority;
@@ -1890,18 +1890,18 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
 
       break;
     }
-    /* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L958-L1030 */
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L708-L775 */
     case FD_BPF_INSTR_SET_AUTHORITY_CHECKED: {
       int err;
       if( FD_UNLIKELY( fd_exec_instr_ctx_check_num_insn_accounts( instr_ctx, 3U ) ) ) {
         return FD_EXECUTOR_INSTR_ERR_MISSING_ACC;
       }
 
-      /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L968-L969 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L717 */
       fd_guarded_borrowed_account_t account = {0};
       FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, 0UL, &account );
 
-      /* https://github.com/anza-xyz/agave/blob/v2.1.14/programs/bpf_loader/src/lib.rs#L970-L975 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L718-L719 */
       fd_pubkey_t const * present_authority_key = NULL;
       fd_pubkey_t const * new_authority_key     = NULL;
 
@@ -1928,14 +1928,14 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
         }
         int instr_err_code = 0;
         if( FD_UNLIKELY( !fd_instr_acc_is_signer_idx( instr_ctx->instr, 1UL, &instr_err_code ) ) ) {
-          /* https://github.com/anza-xyz/agave/blob/v3.0.3/transaction-context/src/lib.rs#L789 */
+          /* https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/instruction.rs#L236 */
           if( FD_UNLIKELY( !!instr_err_code ) ) return instr_err_code;
           fd_log_collector_msg_literal( instr_ctx, "Buffer authority did not sign" );
           return FD_EXECUTOR_INSTR_ERR_MISSING_REQUIRED_SIGNATURE;
         }
         instr_err_code = 0;
         if( FD_UNLIKELY( !fd_instr_acc_is_signer_idx( instr_ctx->instr, 2UL, &instr_err_code ) ) ) {
-          /* https://github.com/anza-xyz/agave/blob/v3.0.3/transaction-context/src/lib.rs#L789 */
+          /* https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/instruction.rs#L236 */
           if( FD_UNLIKELY( !!instr_err_code ) ) return instr_err_code;
           fd_log_collector_msg_literal( instr_ctx, "New authority did not sign" );
           return FD_EXECUTOR_INSTR_ERR_MISSING_REQUIRED_SIGNATURE;
@@ -1957,14 +1957,14 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
         }
         int instr_err_code = 0;
         if( FD_UNLIKELY( !fd_instr_acc_is_signer_idx( instr_ctx->instr, 1UL, &instr_err_code ) ) ) {
-          /* https://github.com/anza-xyz/agave/blob/v3.0.3/transaction-context/src/lib.rs#L789 */
+          /* https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/instruction.rs#L236 */
           if( FD_UNLIKELY( !!instr_err_code ) ) return instr_err_code;
           fd_log_collector_msg_literal( instr_ctx, "Upgrade authority did not sign" );
           return FD_EXECUTOR_INSTR_ERR_MISSING_REQUIRED_SIGNATURE;
         }
         instr_err_code = 0;
         if( FD_UNLIKELY( !fd_instr_acc_is_signer_idx( instr_ctx->instr, 2UL, &instr_err_code ) ) ) {
-          /* https://github.com/anza-xyz/agave/blob/v3.0.3/transaction-context/src/lib.rs#L789 */
+          /* https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/instruction.rs#L236 */
           if( FD_UNLIKELY( !!instr_err_code ) ) return instr_err_code;
           fd_log_collector_msg_literal( instr_ctx, "New authority did not sign" );
           return FD_EXECUTOR_INSTR_ERR_MISSING_REQUIRED_SIGNATURE;
@@ -1988,24 +1988,24 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
 
       break;
     }
-    /* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L1031-L1134 */
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L776-L877 */
     case FD_BPF_INSTR_CLOSE: {
       int err;
-      /* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L1032-L1046 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L777-L789 */
       if( FD_UNLIKELY( fd_exec_instr_ctx_check_num_insn_accounts( instr_ctx, 2U ) ) ) {
         return FD_EXECUTOR_INSTR_ERR_MISSING_ACC;
       }
 
       /* It's safe to directly access the instruction accounts because we already checked for two
          instruction accounts previously.
-         https://github.com/anza-xyz/agave/blob/v2.1.14/programs/bpf_loader/src/lib.rs#L1034-L1035 */
+         https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L778-L779 */
       if( FD_UNLIKELY( instr_ctx->instr->accounts[ 0UL ].index_in_transaction ==
                        instr_ctx->instr->accounts[ 1UL ].index_in_transaction ) ) {
         fd_log_collector_msg_literal( instr_ctx, "Recipient is the same as the account being closed" );
         return FD_EXECUTOR_INSTR_ERR_INVALID_ARG;
       }
 
-      /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L1043-L1044 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L787 */
       fd_guarded_borrowed_account_t close_account = {0};
       FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, 0UL, &close_account );
 
@@ -2016,10 +2016,10 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
         return err;
       }
 
-      /* https://github.com/anza-xyz/agave/blob/v4.4.0-beta.0/programs/bpf_loader/src/lib.rs#L719-L728 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L790-L799 */
       if( close_account_state->discriminant==FD_BPF_STATE_UNINITIALIZED ) {
 
-        /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L1050-L1051 */
+        /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L792-L793 */
         fd_guarded_borrowed_account_t recipient_account = {0};
         FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, 1UL, &recipient_account );
 
@@ -2039,10 +2039,10 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
         FD_BASE58_ENCODE_32_BYTES( close_key->uc, close_key_b58 );
         fd_log_collector_printf_dangerous_max_127( instr_ctx, "Closed Uninitialized %s", close_key_b58 );
 
-      /* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L1057-L1068 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L800-L805 */
       } else if( close_account_state->discriminant==FD_BPF_STATE_BUFFER ) {
 
-        /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L1059 */
+        /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L802 */
         fd_borrowed_account_drop( &close_account );
 
         if( FD_UNLIKELY( fd_exec_instr_ctx_check_num_insn_accounts( instr_ctx, 3U ) ) ) {
@@ -2060,17 +2060,17 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
         FD_BASE58_ENCODE_32_BYTES( close_key->uc, close_key_b58 );
         fd_log_collector_printf_dangerous_max_127( instr_ctx, "Closed Buffer %s", close_key_b58 );
 
-      /* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L1069-L1129 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L806-L871 */
       } else if( close_account_state->discriminant==FD_BPF_STATE_PROGRAM_DATA ) {
         int err;
         if( FD_UNLIKELY( fd_exec_instr_ctx_check_num_insn_accounts( instr_ctx, 4U ) ) ) {
           return FD_EXECUTOR_INSTR_ERR_MISSING_ACC;
         }
 
-        /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L1074 */
+        /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L811 */
         fd_borrowed_account_drop( &close_account );
 
-        /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L1075-L1076 */
+        /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L812 */
         fd_guarded_borrowed_account_t program_account = {0};
         FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK(instr_ctx, 3UL, &program_account );
 
@@ -2104,7 +2104,7 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
             return FD_EXECUTOR_INSTR_ERR_INVALID_ARG;
           }
 
-          /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L1105 */
+          /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L844 */
           fd_borrowed_account_drop( &program_account );
 
           fd_bpf_state_program_data_t * pd = &close_account_state->inner.program_data;
@@ -2144,9 +2144,9 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
       /* implicit drop of close account */
       break;
     }
-    /* https://github.com/anza-xyz/agave/blob/v4.5/programs/bpf_loader/src/lib.rs#L878-L888 */
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L878-L888 */
     case FD_BPF_INSTR_EXTEND_PROGRAM: {
-      /* https://github.com/anza-xyz/agave/blob/v4.5/programs/bpf_loader/src/lib.rs#L879-L886 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L879-L886 */
       if( FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, loader_v3_remove_extend_program ) ) {
         fd_log_collector_msg_literal( instr_ctx, "ExtendProgram has been disabled" );
         return FD_EXECUTOR_INSTR_ERR_INVALID_INSTR_DATA;
@@ -2182,19 +2182,19 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
 }
 
 /* process_instruction_inner() */
-/* https://github.com/anza-xyz/agave/blob/77daab497df191ef485a7ad36ed291c1874596e5/programs/bpf_loader/src/lib.rs#L394-L564 */
+/* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L121-L178 */
 int
 fd_bpf_loader_program_execute( fd_exec_instr_ctx_t * ctx ) {
-  /* https://github.com/anza-xyz/agave/blob/77daab497df191ef485a7ad36ed291c1874596e5/programs/bpf_loader/src/lib.rs#L491-L529 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L127-L153 */
 
-  /* https://github.com/anza-xyz/agave/blob/v2.1.14/programs/bpf_loader/src/lib.rs#L403-L404 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L128 */
   fd_guarded_borrowed_account_t program_account = {0};
   int err = fd_exec_instr_ctx_try_borrow_last_program_account( ctx, &program_account );
   if( FD_UNLIKELY( err ) ) {
     return err;
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v2.2.0/programs/bpf_loader/src/lib.rs#L409 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L127 */
   fd_pubkey_t const * program_id = NULL;
   err = fd_exec_instr_ctx_get_last_program_key( ctx, &program_id );
   if( FD_UNLIKELY( err ) ) {
@@ -2223,7 +2223,7 @@ fd_bpf_loader_program_execute( fd_exec_instr_ctx_t * ctx ) {
     }
   }
 
-  /* https://github.com/anza-xyz/agave/blob/77daab497df191ef485a7ad36ed291c1874596e5/programs/bpf_loader/src/lib.rs#L551-L563 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L156-L177 */
   /* The Agave client stores a loaded program type state in its implementation
      of the loaded program cache. It checks to see if an account is able to be
      executed. It is possible for a program to be in the DelayVisibility state or
@@ -2263,11 +2263,11 @@ fd_bpf_loader_program_execute( fd_exec_instr_ctx_t * ctx ) {
       return FD_EXECUTOR_INSTR_ERR_UNSUPPORTED_PROGRAM_ID;
     }
 
-    /* https://github.com/anza-xyz/agave/blob/v2.0.9/svm/src/program_loader.rs#L96-L98
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/svm/src/program_loader.rs#L51-L53
        Program account and program data account discriminants get checked when loading in program accounts
        into the program cache. If the discriminants are incorrect, the program is marked as closed. */
     if( FD_UNLIKELY( program_account_state->discriminant!=FD_BPF_STATE_PROGRAM ) ) {
-      /* https://github.com/anza-xyz/agave/tree/v3.0.5/programs/bpf_loader/src/lib.rs#L424-L433
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L167-L176
          Agave's program cache will add any non-migrating built-ins as built-in
          accounts, even though they might be owned by the BPF loader. In these
          cases, Agave does not log this message. Meanwhile, non-migrating
@@ -2299,7 +2299,7 @@ fd_bpf_loader_program_execute( fd_exec_instr_ctx_t * ctx ) {
       return FD_EXECUTOR_INSTR_ERR_UNSUPPORTED_PROGRAM_ID;
     }
 
-    /* https://github.com/anza-xyz/agave/blob/v2.0.9/svm/src/program_loader.rs#L100-L104
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/svm/src/program_loader.rs#L55-L62
        Same as above comment. Program data discriminant must be set correctly. */
     if( FD_UNLIKELY( program_data_account_state->discriminant!=FD_BPF_STATE_PROGRAM_DATA ) ) {
       /* The account is closed. */
