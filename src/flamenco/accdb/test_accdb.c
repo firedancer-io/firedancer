@@ -312,6 +312,57 @@ test_background_preevict_ignores_uninitialized_tail( void ) {
   test_teardown( accdb, fd );
 }
 
+/* test_cache_line_seq_on_reuse: read_one_nocache copies from cache
+   lines without pinning them, and uses line->seq to detect that a line
+   was recycled and reloaded with the same key during the copy.  Churn a
+   tiny cache until K's line has held another account and then K again,
+   and check that seq moved. */
+
+static fd_accdb_cache_line_t *
+test_find_line( ulong         cls,
+                uchar const * pubkey ) {
+  for( ulong idx=0UL; idx<test_shmem_mem->cache_class_max[ cls ]; idx++ ) {
+    fd_accdb_cache_line_t * line = (fd_accdb_cache_line_t *)( (uchar *)test_shmem_mem + test_shmem_mem->cache_region_off[ cls ] + idx*fd_accdb_cache_slot_sz[ cls ] );
+    if( line->key.generation!=UINT_MAX && !memcmp( line->key.pubkey, pubkey, 32UL ) ) return line;
+  }
+  return NULL;
+}
+
+void
+test_cache_line_seq_on_reuse( void ) {
+  ulong cache_fp = 0UL;
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) cache_fp += 2UL*fd_accdb_cache_slot_sz[ c ];
+
+  int fd;
+  fd_accdb_t * accdb = test_setup_ex( &fd, 1024UL, 64UL, 8192UL, 8192UL, 1UL<<30UL, cache_fp, 2UL, 1UL );
+
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, SENTINEL );
+
+  uchar key[ 32UL ] = { 'K' };
+  accdb_write( accdb, root, key, 1UL, NULL, 0UL, owner2 );
+  fd_accdb_cache_line_t * line = test_find_line( 0UL, key );
+  FD_TEST( line );
+  uint seq0 = line->seq;
+
+  int reused = 0;
+  ulong i;
+  for( i=0UL; i<1024UL; i++ ) {
+    uchar other[ 32UL ] = { 'X' };
+    FD_STORE( ulong, other+1, i );
+    accdb_write( accdb, root, other, 1UL, NULL, 0UL, owner3 );
+    if( line->key.generation!=UINT_MAX && memcmp( line->key.pubkey, key, 32UL ) ) reused = 1;
+
+    uchar owner[ 32UL ];
+    FD_TEST( accdb_read( accdb, root, key, NULL, NULL, NULL, owner ) );
+    FD_TEST( !memcmp( owner, owner2, 32UL ) );
+    if( reused && test_find_line( 0UL, key )==line ) break;
+  }
+  FD_TEST( i<1024UL );
+  FD_TEST( line->seq!=seq0 );
+
+  test_teardown( accdb, fd );
+}
+
 void
 test_basic( void ) {
   int fd;
@@ -667,6 +718,60 @@ test_attach_child_drains_deferred_fork( void ) {
   FD_VOLATILE( bg.stop ) = 1;
   FD_COMPILER_MFENCE();
   FD_TEST( !pthread_join( thread, NULL ) );
+
+  test_teardown( accdb, fd );
+}
+
+/* read_one_nocache_gen must report STALE for a (fork_id, generation)
+   whose slot was purged and recycled to a different fork, rather than
+   reading the new fork.  retry_max==0 must not affect a read that
+   needs no retry. */
+void
+test_read_one_nocache_gen_stale( void ) {
+  int fd;
+  fd_accdb_t * accdb = test_setup( &fd, 64UL, 3UL, 64UL, 64UL, 1UL<<30UL );
+
+  uchar pk_a[ 32UL ] = { 0x5A };
+  uchar pk_b[ 32UL ] = { 0x5B };
+
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, SENTINEL );
+  fd_accdb_fork_id_t keep = fd_accdb_attach_child( accdb, root );
+  fd_accdb_fork_id_t drop = fd_accdb_attach_child( accdb, root );
+  accdb_write( accdb, drop, pk_a, 7UL, NULL, 0UL, owner2 );
+
+  uint drop_gen = fd_accdb_fork_generation( accdb, drop );
+  FD_TEST( drop_gen!=UINT_MAX );
+
+  static uchar data[ 10UL<<20 ]; /* FD_RUNTIME_ACC_SZ_MAX */
+  uchar owner[ 32UL ];
+  ulong lamports, data_len;
+  int   exec;
+
+  FD_TEST( fd_accdb_read_one_nocache_gen( accdb, drop, drop_gen, 0UL, pk_a, &lamports, &exec, owner, data, &data_len )==FD_ACCDB_READ_ONE_NOCACHE_CACHE );
+  FD_TEST( lamports==7UL );
+
+  fd_accdb_purge( accdb, drop );
+
+  test_background_ctx_t bg = { .accdb = accdb, .stop = 0 };
+  pthread_t thread;
+  FD_TEST( !pthread_create( &thread, NULL, run_background, &bg ) );
+  fd_accdb_fork_id_t child = fd_accdb_attach_child( accdb, keep );
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( bg.stop ) = 1;
+  FD_COMPILER_MFENCE();
+  FD_TEST( !pthread_join( thread, NULL ) );
+
+  FD_TEST( child.val==drop.val );
+  FD_TEST( fd_accdb_fork_generation( accdb, child )!=drop_gen );
+  accdb_write( accdb, child, pk_b, 9UL, NULL, 0UL, owner3 );
+
+  lamports = 1UL;
+  FD_TEST( fd_accdb_read_one_nocache_gen( accdb, drop, drop_gen, ULONG_MAX, pk_b, &lamports, &exec, owner, data, &data_len )==FD_ACCDB_READ_ONE_NOCACHE_STALE );
+  FD_TEST( !lamports );
+
+  /* The ungenerationed API still reads whatever fork the slot holds. */
+  FD_TEST( fd_accdb_read_one_nocache( accdb, drop, pk_b, &lamports, &exec, owner, data, &data_len )==FD_ACCDB_READ_ONE_NOCACHE_CACHE );
+  FD_TEST( lamports==9UL );
 
   test_teardown( accdb, fd );
 }
@@ -2246,6 +2351,9 @@ main( int     argc,
   FD_LOG_NOTICE(( "test_basic ..." ));
   test_basic();
 
+  FD_LOG_NOTICE(( "test_cache_line_seq_on_reuse ..." ));
+  test_cache_line_seq_on_reuse();
+
   FD_LOG_NOTICE(( "test_background_preevict_ignores_uninitialized_tail ..." ));
   test_background_preevict_ignores_uninitialized_tail();
 
@@ -2272,6 +2380,9 @@ main( int     argc,
 
   FD_LOG_NOTICE(( "test_purge ..." ));
   test_purge();
+
+  FD_LOG_NOTICE(( "test_read_one_nocache_gen_stale ..." ));
+  test_read_one_nocache_gen_stale();
 
   FD_LOG_NOTICE(( "test_attach_child_drains_deferred_fork ..." ));
   test_attach_child_drains_deferred_fork();

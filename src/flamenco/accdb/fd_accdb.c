@@ -13,6 +13,11 @@
 #include "../../disco/events/generated/fd_event_gen.h"
 #include "../../disco/sleep/fd_sleep.h"
 #include "../runtime/fd_runtime_const.h" /* FD_RUNTIME_ACC_SZ_MAX */
+#if FD_HAS_X86
+#include <immintrin.h> /* _mm_sfence */
+#else
+#define _mm_sfence() FD_COMPILER_MFENCE()
+#endif
 
 FD_STATIC_ASSERT( sizeof(fd_accdb_cache_line_t)==FD_ACCDB_CACHE_META_SZ, cache_meta_sz );
 
@@ -423,6 +428,7 @@ fd_accdb_reset( fd_accdb_t * accdb ) {
       line->refcnt         = 0U;
       line->referenced     = 0;
       line->persisted      = 1;
+      line->seq            = 0U;
     }
   }
 
@@ -1679,6 +1685,8 @@ acquire_cache_line( fd_accdb_t * accdb,
       FD_SPIN_PAUSE();
     }
     result->referenced = 0;
+    FD_VOLATILE( result->seq ) = result->seq+1U;
+    FD_COMPILER_MFENCE();
     *out_evicted_acc_idx = UINT_MAX;
     return result;
   }
@@ -1732,6 +1740,8 @@ acquire_cache_line( fd_accdb_t * accdb,
     }
     *out_evicted_acc_idx    = line->persisted ? UINT_MAX : line->acc_idx;
     line->key.generation    = UINT_MAX;
+    FD_VOLATILE( line->seq ) = line->seq+1U;
+    FD_COMPILER_MFENCE();
     line->refcnt            = 1;
     line->referenced        = 0;
     return line;
@@ -3225,6 +3235,29 @@ release_inner( fd_accdb_t * accdb,
     }
 #endif
 
+    if( FD_UNLIKELY( original_size_class==new_size_class && accs[ i ]._overwrite ) ) {
+      /* The in-place copy below mutates a published line.  Invalidate
+         key.generation, THEN bump seq, so a concurrent
+         fd_accdb_read_one_nocache cannot validate a torn copy (STEP 2
+         restores key.generation on republish, after the new bytes and
+         metadata are in place).  The order matters: seq is bumped only
+         once, so a reader whose seq0 observes the bump must also
+         observe gen==UINT_MAX (miss) or the restored generation (the
+         complete new version).  With the opposite order, a reader
+         could take the bumped seq0 plus the still-valid generation and
+         old metadata, then copy new bytes and pass both checks.
+
+         The sfence is needed because memcpy of a large line (class 6 is
+         up to 1 MiB) may use non-temporal stores, which x86 does not
+         order after earlier ordinary stores.  Without it the new bytes
+         could become visible before the invalidation.  (fd_memcpy_tt
+         does not avoid this: GCC turns its loop back into memmove.) */
+      FD_VOLATILE( target_cache_line->key.generation ) = UINT_MAX;
+      FD_COMPILER_MFENCE();
+      FD_VOLATILE( target_cache_line->seq ) = target_cache_line->seq+1U;
+      _mm_sfence();
+    }
+
     fd_memcpy( target_cache_line->owner, accs[ i ].owner, 32UL );
     fd_memcpy( target_cache_line+1UL, staging_line+1UL, accs[ i ].data_len );
     accdb->metrics->bytes_copied += accs[ i ].data_len;
@@ -3380,7 +3413,8 @@ release_inner( fd_accdb_t * accdb,
              our own pin only bounds refcnt from below. */
           uint ow_rc = FD_VOLATILE_CONST( original_cache_line->refcnt );
           FD_TEST( ow_rc>0U && ow_rc!=FD_ACCDB_EVICT_SENTINEL );
-          original_cache_line->key.generation = UINT_MAX;
+          /* key.generation is already UINT_MAX (set in STEP 1 before
+             the in-place copy). */
           /* Keep refcnt>=1 through the reuse window so CLOCK cannot
              steal the line between invalidation and re-publish. The
              pin is released in the destination cleanup loop after
@@ -3664,24 +3698,89 @@ fd_accdb_unwrite_one( fd_accdb_t * accdb,
   fd_accdb_release( accdb, 1UL, acc );
 }
 
-int
-fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
-                           fd_accdb_fork_id_t fork_id,
-                           uchar const *      pubkey,
-                           ulong *            out_lamports,
-                           int *              out_executable,
-                           uchar *            out_owner,
-                           uchar *            out_data,
-                           ulong *            out_data_len ) {
-  /* Publish epoch — protects against compaction freeing the partition
-     under us during the preadv2 path.  This is the only write the
-     readonly joiner makes into accdb shmem (and the pointer it stores
-     through is mapped through a separately-mmap'd writable page that
-     aliases shmem->joiner_epochs[idx]). */
-  FD_COMPILER_MFENCE();
-  FD_VOLATILE( *accdb->my_epoch_slot ) = FD_VOLATILE_CONST( accdb->shmem->epoch );
-  FD_HW_MFENCE();
+/* nocache_snap_t is the accmeta state fd_accdb_read_one_nocache
+   returns or depends on.  nocache_snap loads offset_fork first, then
+   the metadata, then cache_idx.  An unchanged re-snapshot
+   (nocache_snap_changed) after copying proves the copy and the metadata
+   belong to the same version, because of the writer orderings:
 
+     - an overwrite swaps offset_fork to INVAL before touching metadata,
+       and a disk offset cannot be reused while our epoch is published,
+       so an unchanged valid offset pins es/lamports to the record at
+       that offset;
+     - a cross-size overwrite clears CACHE_VALID/cache_idx
+       (evict_clear_acc_cache_ref) before touching metadata, and
+       republishes into a different line;
+     - a same-size overwrite sets the line's key.generation to UINT_MAX,
+       THEN bumps line->seq, before rewriting the line in place, and
+       restores key.generation only after the new metadata is stored. */
+
+typedef struct {
+  ulong off_packed;
+  uint  es;
+  uint  cidx;
+  ulong lamports;
+} nocache_snap_t;
+
+static inline void
+nocache_snap( fd_accdb_accmeta_t const * accmeta,
+              nocache_snap_t *           s ) {
+  s->off_packed = FD_VOLATILE_CONST( accmeta->offset_fork );
+  FD_COMPILER_MFENCE();
+  s->es         = FD_VOLATILE_CONST( accmeta->executable_size );
+  s->lamports   = FD_VOLATILE_CONST( accmeta->lamports );
+  FD_COMPILER_MFENCE();
+  s->cidx       = FD_VOLATILE_CONST( accmeta->cache_idx );
+  FD_COMPILER_MFENCE();
+}
+
+static inline int
+nocache_snap_changed( fd_accdb_accmeta_t const * accmeta,
+                      nocache_snap_t const *     s ) {
+  nocache_snap_t t[1];
+  nocache_snap( accmeta, t );
+  return t->off_packed!=s->off_packed || t->es!=s->es || t->lamports!=s->lamports || t->cidx!=s->cidx;
+}
+
+/* nocache_line_ok returns 1 if line currently holds a fully loaded copy
+   of (pubkey, gen) that is not claimed for eviction. */
+
+static inline int
+nocache_line_ok( fd_accdb_cache_line_t const * line,
+                 uchar const *                 pubkey,
+                 uint                          gen ) {
+  int ok = FD_VOLATILE_CONST( line->refcnt         )!=FD_ACCDB_EVICT_SENTINEL &&
+           FD_VOLATILE_CONST( line->key.generation )==gen &&
+           FD_VOLATILE_CONST( line->acc_idx        )!=UINT_MAX &&
+           !memcmp( line->key.pubkey, pubkey, 32UL );
+  FD_COMPILER_MFENCE();
+  return ok;
+}
+
+uint
+fd_accdb_fork_generation( fd_accdb_t const * accdb,
+                          fd_accdb_fork_id_t fork_id ) {
+  return FD_VOLATILE_CONST( accdb->fork_pool[ fork_id.val ].shmem->generation );
+}
+
+/* nocache_try makes one attempt at fd_accdb_read_one_nocache inside an
+   epoch section the caller already opened.  Returns MISS, CACHE or
+   DISK, or NOCACHE_RETRY / NOCACHE_RETRY_WAIT if the account changed
+   under it (the latter when waiting for a writer to publish a disk
+   offset).  Nothing it captures is valid after it returns. */
+
+#define NOCACHE_RETRY      (-1)
+#define NOCACHE_RETRY_WAIT (-2)
+
+static int
+nocache_try( fd_accdb_t *       accdb,
+             fd_accdb_fork_id_t fork_id,
+             uchar const *      pubkey,
+             ulong *            out_lamports,
+             int *              out_executable,
+             uchar *            out_owner,
+             uchar *            out_data,
+             ulong *            out_data_len ) {
   /// STEP 1.
   ///   Walk the hash chain at acc_map[hash(pubkey)] using the same
   //    visibility test as fd_accdb_acquire_inner.  See that function
@@ -3708,100 +3807,80 @@ fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
   if( FD_UNLIKELY( !accmeta ) ) {
     accdb->metrics->accounts_acquired_per_class[ 0 ]++;
     *out_lamports = 0UL;
-    FD_COMPILER_MFENCE();
-    FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
     return FD_ACCDB_READ_ONE_NOCACHE_MISS;
   }
 
   /// STEP 2.
-  ///   Snapshot acc fields.  The acc element's metadata is effectively
-  ///   immutable from the perspective of cross-fork readers (see the
-  ///   comment block in fd_accdb.h about cross-fork reads). */
-  uint  snap_es       = FD_VOLATILE_CONST( accmeta->executable_size );
-  uint  snap_gen      = accmeta->key.generation;
-  ulong snap_lamports = accmeta->lamports;
-  uint  snap_cidx     = FD_VOLATILE_CONST( accmeta->cache_idx );
-  ulong data_len      = (ulong)FD_ACCDB_SIZE_DATA( snap_es );
-  int   executable    = FD_ACCDB_SIZE_EXEC( snap_es );
+  ///   Snapshot the acc fields.  fork_id may still be executing, so a
+  ///   same-fork overwrite commit can change them in place at any time.
+  ///   Both paths below copy optimistically and only return if the
+  ///   snapshot is still unchanged afterwards; otherwise the caller
+  ///   retries.  See nocache_snap for why that is sufficient.
+  nocache_snap_t snap[1];
+  nocache_snap( accmeta, snap );
+  ulong data_len = (ulong)FD_ACCDB_SIZE_DATA( snap->es );
+  ulong cls      = fd_accdb_cache_class( data_len );
 
-  accdb->metrics->accounts_acquired_per_class[ fd_accdb_cache_class( data_len ) ]++;
-
-  if( FD_UNLIKELY( !snap_lamports ) ) {
+  if( FD_UNLIKELY( !snap->lamports ) ) {
+    accdb->metrics->accounts_acquired_per_class[ cls ]++;
     *out_lamports = 0UL;
-    FD_COMPILER_MFENCE();
-    FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
     return FD_ACCDB_READ_ONE_NOCACHE_MISS;
   }
 
   /// STEP 3.
-  ///    Cache hit fast path with try-read-test (ABA) loop.  Same
-  ///    primitives as cache_try_pin: re-check key.generation + pubkey
-  ///    before and after the bulk copy, and bail to the disk path if the
-  ///    line was claimed for eviction (refcnt ==
-  ///    FD_ACCDB_EVICT_SENTINEL).  No CAS on refcnt, we never pin the
-  ///    line.
-  if( FD_LIKELY( FD_ACCDB_SIZE_CACHE_VALID( snap_es ) && snap_cidx!=FD_ACCDB_ACC_CIDX_INVAL ) ) {
-    ulong cls = FD_ACCDB_ACC_CIDX_CLASS( snap_cidx );
-    ulong idx = FD_ACCDB_ACC_CIDX_IDX  ( snap_cidx );
-    fd_accdb_cache_line_t * line = cache_line( accdb, cls, idx );
-
-    for(;;) {
-      uint gen0 = FD_VOLATILE_CONST( line->key.generation );
-      uint rc0  = FD_VOLATILE_CONST( line->refcnt );
-      uint ai0  = FD_VOLATILE_CONST( line->acc_idx );
-      if( FD_UNLIKELY( rc0==FD_ACCDB_EVICT_SENTINEL ) ) goto miss;
-      if( FD_UNLIKELY( gen0!=snap_gen ) ) goto miss;
-      if( FD_UNLIKELY( memcmp( line->key.pubkey, pubkey, 32UL ) ) ) goto miss;
-      /* acc_idx==UINT_MAX is the "loading" sentinel set by cold_load_acc
-         before the preadv2 fills the line.  CACHE_VALID can be observed
-         set while the bytes are still stale, so fall to the disk path
-         (which spins on offset_fork and reads from the file) rather
-         than copying garbage. */
-      if( FD_UNLIKELY( ai0==UINT_MAX ) ) goto miss;
-
-      FD_COMPILER_MFENCE();
+  ///    Cache path: read, copy, revalidate; on any failed check fall
+  ///    through to the disk path.  Same primitives as cache_try_pin:
+  ///    check key.generation + pubkey before and after the bulk copy,
+  ///    and reject a line claimed for eviction (refcnt ==
+  ///    FD_ACCDB_EVICT_SENTINEL) or still being loaded (acc_idx ==
+  ///    UINT_MAX, CACHE_VALID can be observed before the bytes land).
+  ///    No CAS on refcnt, we never pin the line.  line->seq catches the
+  ///    line being rewritten (same-size overwrite) or recycled back to
+  ///    the same key during the copy.  The snapshot is re-validated
+  ///    after seq0 so the metadata returned is at least as new as the
+  ///    line version seq0 observed.
+  if( FD_LIKELY( FD_ACCDB_SIZE_CACHE_VALID( snap->es ) && snap->cidx!=FD_ACCDB_ACC_CIDX_INVAL ) ) {
+    fd_accdb_cache_line_t const * line = cache_line( accdb, FD_ACCDB_ACC_CIDX_CLASS( snap->cidx ), FD_ACCDB_ACC_CIDX_IDX( snap->cidx ) );
+    uint gen  = accmeta->key.generation;
+    uint seq0 = FD_VOLATILE_CONST( line->seq );
+    FD_COMPILER_MFENCE();
+    if( FD_LIKELY( nocache_line_ok( line, pubkey, gen ) && !nocache_snap_changed( accmeta, snap ) ) ) {
+      fd_racesan_hook( "accdb_nocache:pre_copy" );
       memcpy( out_owner, line->owner, 32UL );
-      memcpy( out_data,  (uchar const *)(line+1UL), data_len );
+      memcpy( out_data, (uchar const *)(line+1UL), data_len );
+      fd_racesan_hook( "accdb_nocache:post_copy" );
       FD_COMPILER_MFENCE();
 
-      uint gen1 = FD_VOLATILE_CONST( line->key.generation );
-      uint rc1  = FD_VOLATILE_CONST( line->refcnt );
-      uint ai1  = FD_VOLATILE_CONST( line->acc_idx );
-      if( FD_UNLIKELY( rc1==FD_ACCDB_EVICT_SENTINEL ) ) goto miss;
-      if( FD_UNLIKELY( gen1!=snap_gen ) ) goto miss;
-      if( FD_UNLIKELY( memcmp( line->key.pubkey, pubkey, 32UL ) ) ) goto miss;
-      if( FD_UNLIKELY( ai1==UINT_MAX ) ) goto miss;
-
-      *out_lamports   = snap_lamports;
-      *out_executable = executable;
-      *out_data_len   = data_len;
-      accdb->metrics->bytes_copied += data_len;
-      FD_COMPILER_MFENCE();
-      FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
-      return FD_ACCDB_READ_ONE_NOCACHE_CACHE;
+      if( FD_LIKELY( nocache_line_ok( line, pubkey, gen ) &&
+                     FD_VOLATILE_CONST( line->seq )==seq0 &&
+                     !nocache_snap_changed( accmeta, snap ) ) ) {
+        *out_lamports   = snap->lamports;
+        *out_executable = FD_ACCDB_SIZE_EXEC( snap->es );
+        *out_data_len   = data_len;
+        accdb->metrics->accounts_acquired_per_class[ cls ]++;
+        accdb->metrics->bytes_copied += data_len;
+        return FD_ACCDB_READ_ONE_NOCACHE_CACHE;
+      }
     }
   }
-
-miss:;
-  accdb->metrics->accounts_not_found_per_class[ fd_accdb_cache_class( FD_ACCDB_SIZE_DATA( snap_es ) ) ]++;
 
   /// STEP 4.
-  ///   Disk path.  Spin until the writer publishes a real offset
-  ///   (matches STEP 10 of fd_accdb_acquire_inner).  Compaction may
-  ///   concurrently relocate the record, but our published epoch
-  ///   prevents the source partition from being freed until we exit
-  ///   our critical section, so the bytes at the snapshotted offset
-  ///   remain stable for the duration of the read.
+  ///   Disk path.  If no offset is published yet, retry: that waits for
+  ///   the writer like STEP 10 of fd_accdb_acquire_inner, and also
+  ///   notices the acc being republished in cache (a same-fork
+  ///   overwrite leaves the offset INVAL until written back) or
+  ///   unlinked (never gets an offset again).  The snapshot is
+  ///   validated BEFORE the read so the length matches the record at
+  ///   the offset; a mismatched length could run past EOF into the
+  ///   fatal error below.  After validation the record is immutable:
+  ///   compaction may relocate it, but our published epoch keeps the
+  ///   source partition alive until we exit our critical section.
   fd_racesan_hook( "accdb_nocache:pre_offset" );
-  ulong off_packed = FD_VOLATILE_CONST( accmeta->offset_fork );
-  if( FD_UNLIKELY( (off_packed & FD_ACCDB_OFF_MASK)==FD_ACCDB_OFF_INVAL ) ) {
-    accdb->metrics->accounts_waited++;
-    while( FD_UNLIKELY( ((off_packed=FD_VOLATILE_CONST( accmeta->offset_fork )) & FD_ACCDB_OFF_MASK)==FD_ACCDB_OFF_INVAL ) ) {
-      fd_racesan_hook( "accdb_nocache:offset_wait" );
-      FD_SPIN_PAUSE();
-    }
+  if( FD_UNLIKELY( (snap->off_packed & FD_ACCDB_OFF_MASK)==FD_ACCDB_OFF_INVAL ) ) {
+    fd_racesan_hook( "accdb_nocache:offset_wait" );
+    return NOCACHE_RETRY_WAIT;
   }
-  ulong off = off_packed & FD_ACCDB_OFF_MASK;
+  if( FD_UNLIKELY( nocache_snap_changed( accmeta, snap ) ) ) return NOCACHE_RETRY;
   fd_racesan_hook( "accdb_nocache:pre_preadv2" );
 
   struct iovec iovs[ 2 ] = {
@@ -3809,7 +3888,7 @@ miss:;
     { .iov_base = out_data,  .iov_len = data_len },
   };
   ulong total = 32UL+data_len;
-  ulong start = off+offsetof( fd_accdb_disk_meta_t, owner );
+  ulong start = (snap->off_packed & FD_ACCDB_OFF_MASK)+offsetof( fd_accdb_disk_meta_t, owner );
   ulong got   = 0UL;
   int   nio   = data_len ? 2 : 1;
   while( FD_LIKELY( got<total ) ) {
@@ -3835,13 +3914,77 @@ miss:;
     }
   }
 
-  *out_lamports   = snap_lamports;
-  *out_executable = executable;
+  *out_lamports   = snap->lamports;
+  *out_executable = FD_ACCDB_SIZE_EXEC( snap->es );
   *out_data_len   = data_len;
-
-  FD_COMPILER_MFENCE();
-  FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
+  accdb->metrics->accounts_acquired_per_class[ cls ]++;
+  accdb->metrics->accounts_not_found_per_class[ cls ]++;
   return FD_ACCDB_READ_ONE_NOCACHE_DISK;
+}
+
+int
+fd_accdb_read_one_nocache_gen( fd_accdb_t *       accdb,
+                               fd_accdb_fork_id_t fork_id,
+                               uint               fork_gen,
+                               ulong              retry_max,
+                               uchar const *      pubkey,
+                               ulong *            out_lamports,
+                               int *              out_executable,
+                               uchar *            out_owner,
+                               uchar *            out_data,
+                               ulong *            out_data_len ) {
+  int check_gen = fork_gen!=UINT_MAX;
+  int waited    = 0;
+
+  for( ulong retry_cnt=0UL;; retry_cnt++ ) {
+    /* Publish epoch for this attempt only.  It holds off compaction
+       freeing the partition under the preadv2 path and keeps fork /
+       acc pool slots from being recycled.  This is the only write the
+       readonly joiner makes into accdb shmem (through a separately
+       mmap'd writable page aliasing shmem->joiner_epochs[idx]).
+       Re-published per attempt: holding the first epoch across a long
+       retry loop (hot account under repeated overwrite) would block
+       advance_root / purge in wait_for_epoch_drain. */
+    FD_COMPILER_MFENCE();
+    FD_VOLATILE( *accdb->my_epoch_slot ) = FD_VOLATILE_CONST( accdb->shmem->epoch );
+    FD_HW_MFENCE();
+
+    /* fork_id's slot may have been recycled for a different fork since
+       the caller obtained it.  Check before (fail fast) and after (a
+       fork deferred before our epoch was published can still be
+       recycled during the read, and the walk may then have resolved
+       against the new fork's ancestry). */
+    int r = FD_ACCDB_READ_ONE_NOCACHE_STALE;
+    if( FD_LIKELY( !check_gen || fd_accdb_fork_generation( accdb, fork_id )==fork_gen ) ) {
+      r = nocache_try( accdb, fork_id, pubkey, out_lamports, out_executable, out_owner, out_data, out_data_len );
+      FD_COMPILER_MFENCE();
+      if( FD_UNLIKELY( check_gen && fd_accdb_fork_generation( accdb, fork_id )!=fork_gen ) ) r = FD_ACCDB_READ_ONE_NOCACHE_STALE;
+    }
+
+    FD_COMPILER_MFENCE();
+    FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
+
+    if( FD_LIKELY( r>=0 ) ) {
+      if( FD_UNLIKELY( r==FD_ACCDB_READ_ONE_NOCACHE_STALE ) ) *out_lamports = 0UL;
+      return r;
+    }
+    if( r==NOCACHE_RETRY_WAIT && !waited ) { waited = 1; accdb->metrics->accounts_waited++; }
+    if( FD_UNLIKELY( retry_cnt>=retry_max ) ) { *out_lamports = 0UL; return FD_ACCDB_READ_ONE_NOCACHE_BUSY; }
+    FD_SPIN_PAUSE();
+  }
+}
+
+int
+fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
+                           fd_accdb_fork_id_t fork_id,
+                           uchar const *      pubkey,
+                           ulong *            out_lamports,
+                           int *              out_executable,
+                           uchar *            out_owner,
+                           uchar *            out_data,
+                           ulong *            out_data_len ) {
+  return fd_accdb_read_one_nocache_gen( accdb, fork_id, UINT_MAX, ULONG_MAX, pubkey,
+                                        out_lamports, out_executable, out_owner, out_data, out_data_len );
 }
 
 int

@@ -116,9 +116,9 @@ fd_accdb_join( void * shaccdb );
    external_epoch_slots[] pointer and defers partition reclamation
    accordingly, the same way it does for in-shmem joiner_epochs[].
 
-   Only fd_accdb_read_one_nocache, fd_accdb_exists, and
-   fd_accdb_lamports are supported on a readonly join; any other API is
-   undefined behavior. */
+   Only fd_accdb_read_one_nocache, fd_accdb_read_one_nocache_gen,
+   fd_accdb_fork_generation, fd_accdb_exists, and fd_accdb_lamports are
+   supported on a readonly join; any other API is undefined behavior. */
 
 fd_accdb_t *
 fd_accdb_join_readonly( void *             ljoin,
@@ -485,11 +485,41 @@ fd_accdb_probe_pd_this_fork( fd_accdb_t *       accdb,
    exist, FD_ACCDB_READ_ONE_NOCACHE_CACHE when read from cache, or
    FD_ACCDB_READ_ONE_NOCACHE_DISK when read from disk.
 
-   The function takes no reference; nothing needs to be released. */
+   fork_id may still be executing (not yet frozen): the result is then
+   some committed version of the account, with metadata and data from
+   the same version.  Successive calls may observe different versions.
+
+   The function takes no reference; nothing needs to be released.
+
+   fd_accdb_read_one_nocache_gen is the same, plus two safeguards for
+   callers that hold a fork_id across time (e.g. a consumer of an
+   unreliable account-change feed):
+
+     fork_gen   the fork's generation (fd_accdb_fork_generation) when
+                the caller obtained fork_id.  Fork pool slots are
+                recycled after root / purge, so a stale fork_id could
+                otherwise silently read a different fork.  If the
+                generation does not match before or after the read,
+                returns FD_ACCDB_READ_ONE_NOCACHE_STALE.  UINT_MAX
+                disables the check (generations never reach UINT_MAX).
+                This detects recycling, not a purge still in progress
+                on a slot that has not been reused yet.
+
+     retry_max  bound on internal retries (each is roughly one chain
+                walk; they happen while the account is being
+                overwritten or written back).  Exceeding it returns
+                FD_ACCDB_READ_ONE_NOCACHE_BUSY.  ULONG_MAX retries
+                forever.
+
+   On STALE and BUSY, *out_lamports is set to zero and the other outputs
+   are undefined.  fd_accdb_read_one_nocache is fork_gen=UINT_MAX,
+   retry_max=ULONG_MAX, so it never returns STALE or BUSY. */
 
 #define FD_ACCDB_READ_ONE_NOCACHE_MISS  (0)
 #define FD_ACCDB_READ_ONE_NOCACHE_CACHE (1)
 #define FD_ACCDB_READ_ONE_NOCACHE_DISK  (2)
+#define FD_ACCDB_READ_ONE_NOCACHE_STALE (3)
+#define FD_ACCDB_READ_ONE_NOCACHE_BUSY  (4)
 
 int
 fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
@@ -500,6 +530,27 @@ fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
                            uchar *            out_owner,
                            uchar *            out_data,
                            ulong *            out_data_len );
+
+int
+fd_accdb_read_one_nocache_gen( fd_accdb_t *       accdb,
+                               fd_accdb_fork_id_t fork_id,
+                               uint               fork_gen,
+                               ulong              retry_max,
+                               uchar const *      pubkey,
+                               ulong *            out_lamports,
+                               int *              out_executable,
+                               uchar *            out_owner,
+                               uchar *            out_data,
+                               ulong *            out_data_len );
+
+/* fd_accdb_fork_generation returns the generation of fork_id: unique
+   per attach_child, so (fork_id, generation) names a fork for its
+   whole life even after the slot is recycled.  Safe on a readonly
+   join. */
+
+uint
+fd_accdb_fork_generation( fd_accdb_t const * accdb,
+                          fd_accdb_fork_id_t fork_id );
 
 /* fd_accdb_lamports returns the lamports of the account at fork_id, or
    zero if the account does not exist. */
