@@ -30,6 +30,9 @@
   max_block_size_kib = 0
   schedule_strategy = "perf"
 
+[tiles.dragon]
+  enabled = false
+
 [tiles.gui]
   gui_listen_address = "0.0.0.0"
 

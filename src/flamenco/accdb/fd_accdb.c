@@ -2990,14 +2990,16 @@ fd_accdb_unwrite_one( fd_accdb_t * accdb,
 }
 
 int
-fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
-                           fd_accdb_fork_id_t fork_id,
-                           uchar const *      pubkey,
-                           ulong *            out_lamports,
-                           int *              out_executable,
-                           uchar *            out_owner,
-                           uchar *            out_data,
-                           ulong *            out_data_len ) {
+fd_accdb_read_one_nocache_max( fd_accdb_t *       accdb,
+                               fd_accdb_fork_id_t fork_id,
+                               uchar const *      pubkey,
+                               ulong *            out_lamports,
+                               int *              out_executable,
+                               uchar *            out_owner,
+                               uchar *            out_data,
+                               ulong              out_data_max,
+                               int                nowait,
+                               ulong *            out_data_len ) {
   /* The epoch keeps the accmeta and its record alive */
   FD_COMPILER_MFENCE();
   FD_VOLATILE( *accdb->my_epoch_slot ) = FD_VOLATILE_CONST( accdb->shmem->epoch );
@@ -3033,7 +3035,8 @@ fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
   accdb->metrics->accounts_acquired_per_class[ fd_accdb_cache_class( FD_ACCDB_SIZE_DATA( FD_VOLATILE_CONST( accmeta->executable_size ) ) ) ]++;
 
   /* Copy from the line without holding it, else read the disk.  A
-     dirty version has no record yet, so retry until it is clean.  The
+     dirty version has no record yet, so retry until it is clean, or
+     report BUSY when the caller asked not to wait.  The
      fields are stable while another fork can see the version, but an
      overwrite on its own fork changes them, so each try reloads them:
      the lengths are those of the word the copy is checked against. */
@@ -3046,7 +3049,7 @@ fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
     ulong d = FD_VOLATILE_CONST( accmeta->data );
     es       = FD_ACCDB_DATA_ES( d );
     data_len = FD_ACCDB_SIZE_DATA( es );
-    ulong read_len = out_data ? data_len : 0UL;
+    ulong read_len = out_data ? fd_ulong_min( data_len, out_data_max ) : 0UL;
     FD_COMPILER_MFENCE();  /* the word before the line */
     if( FD_LIKELY( FD_ACCDB_SIZE_CACHE_VALID( FD_ACCDB_DATA_ES( d ) ) &&
                    fd_accdb_line_read_unheld( line_at( accdb, FD_ACCDB_DATA_CIDX( d ) ), &accmeta->data, d, out_owner, out_data, read_len ) ) ) {
@@ -3057,6 +3060,10 @@ fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
     ulong off = fd_accdb_acc_offset( accmeta );
     if( FD_UNLIKELY( off==FD_ACCDB_OFF_DEAD ) ) goto done;   /* unlinked under us */
     if( FD_UNLIKELY( !FD_ACCDB_OFF_CLEAN( off ) ) ) {
+      if( FD_UNLIKELY( nowait ) ) {
+        result = FD_ACCDB_READ_ONE_NOCACHE_BUSY;
+        goto done;
+      }
       fd_racesan_hook( "accdb_nocache:dirty_wait" );
       FD_SPIN_PAUSE();
       continue;
@@ -3092,6 +3099,19 @@ fd_accdb_read_one_meta( fd_accdb_t *       accdb,
   int   executable;
   return fd_accdb_read_one_nocache( accdb, fork_id, pubkey, &lamports, &executable,
                                    out_owner, NULL, out_data_len );
+}
+
+int
+fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
+                           fd_accdb_fork_id_t fork_id,
+                           uchar const *      pubkey,
+                           ulong *            out_lamports,
+                           int *              out_executable,
+                           uchar *            out_owner,
+                           uchar *            out_data,
+                           ulong *            out_data_len ) {
+  return fd_accdb_read_one_nocache_max( accdb, fork_id, pubkey, out_lamports, out_executable,
+                                        out_owner, out_data, ULONG_MAX, 0, out_data_len );
 }
 
 int

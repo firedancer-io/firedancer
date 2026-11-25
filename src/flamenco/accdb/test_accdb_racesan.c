@@ -602,6 +602,50 @@ fiber_nocache( fiber_t *          fiber,
   return fiber->async;
 }
 
+/* nowait nocache reader fiber: fd_accdb_read_one_nocache_max with nowait
+   set, the read an executor makes of an account outside its own
+   transaction while another joiner may be committing that account in
+   place on the same fork.  Oracle: the read returns BUSY, or a
+   committed state, and never spins: the fiber exits within the weave.
+   The owner and the data come from one checked copy of one version
+   (TAG_A with 0x11 bytes, or TAG_B with 0x33 bytes, as
+   test_nocache_nowait_vs_commit writes them), so they must agree.  The
+   lamports are loaded apart from that copy, and an in-place commit
+   changes them separately, so they are only checked to be committed. */
+
+static void
+fiber_nocache_nowait_exec( void * _ctx ) {
+  fiber_t * f = _ctx;
+  ulong lamports = 0UL; int executable = 0; ulong data_len = 0UL;
+  uchar owner[ 32UL ];
+  memset( owner, 0xAB, 32UL );
+  int res = fd_accdb_read_one_nocache_max( f->accdb, f->nocache.fork_id, f->nocache.pubkey,
+                                           &lamports, &executable, owner, g_nocache_data, sizeof(g_nocache_data),
+                                           1, &data_len );
+  f->nocache.result = res;
+  if( res==FD_ACCDB_READ_ONE_NOCACHE_BUSY ) return;
+  FD_TEST( res==FD_ACCDB_READ_ONE_NOCACHE_CACHE || res==FD_ACCDB_READ_ONE_NOCACHE_DISK );
+  FD_TEST( data_len==100UL );
+  uchar fill = owner[0]==TAG_A ? (uchar)0x11 : owner[0]==TAG_B ? (uchar)0x33 : (uchar)0;
+  if( FD_UNLIKELY( !( lamports==LAMP_A || lamports==LAMP_B ) || !fill ||
+                   g_nocache_data[ 0 ]!=fill || g_nocache_data[ 99 ]!=fill ) )
+    FD_LOG_ERR(( "nowait read: (lamports=%lu owner0=0x%02x data=0x%02x..0x%02x) was never committed",
+                 lamports, (uint)owner[0], (uint)g_nocache_data[ 0 ], (uint)g_nocache_data[ 99 ] ));
+}
+
+static fd_racesan_async_t *
+fiber_nocache_nowait( fiber_t *          fiber,
+                      fd_accdb_t *       accdb,
+                      fd_accdb_fork_id_t fork_id,
+                      uchar const *      pubkey ) {
+  fiber->accdb           = accdb;
+  fiber->nocache.fork_id = fork_id;
+  fiber->nocache.result  = -1;
+  memcpy( fiber->nocache.pubkey, pubkey, 32UL );
+  fd_racesan_async_new( fiber->async, fiber->stack, FIBER_STACK_MAX, fiber_nocache_nowait_exec, fiber );
+  return fiber->async;
+}
+
 /* compaction-loop fiber: issues N fd_accdb_background calls, driving
    compaction (one record relocated per call per layer) and deferred-free
    partition reclamation to completion within a single weave. */
@@ -2627,6 +2671,101 @@ test_nocache_vs_commit( void ) {
   test_shmem_delete();
 }
 
+/* test_nocache_nowait_vs_commit: a nowait nocache reader of K races a
+   same-fork, same-length in-place commit of K, the read an executor
+   makes of an account outside its own transaction.  The commit takes
+   K's offset to UPDATING (dirty) and rewrites the line under an odd
+   seq, so a reader whose unheld copy fails in that window finds a
+   version with no record yet.  The waiting read spins there
+   (dirty_wait); the nowait read reports BUSY and returns.
+
+   First the window is pinned as in test_nocache_vs_commit: the reader
+   copies the old bytes and parks, the committer parks at
+   accdb_commit:pre_dirty, and the read must report BUSY without
+   touching the disk; once the commit finishes a read finds the new
+   bytes in the line.  Then a whole nowait read runs at every hook
+   position of the commit in turn: it must never spin (the fiber exits
+   within the weave) and must return BUSY or one of the two committed
+   states, never a torn one. */
+
+static void
+test_nocache_nowait_vs_commit( void ) {
+  test_shmem_new();
+  fd_accdb_t *       ctl  = join_new();
+  fd_accdb_t *       jr   = join_new();  /* nowait reader */
+  fd_accdb_t *       jw   = join_new();  /* in-place committer */
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( ctl, SENTINEL );
+
+  uchar K [ 32UL ]; mk_key( 9750UL, K );
+  uchar oa[ 32UL ] = { TAG_A };
+  seq_write_data( ctl, root, K, LAMP_A, oa, 100UL, 0x11 );
+  ulong cls, idx;
+  fd_accdb_cache_line_t * line = line_find( ctl, K, &cls, &idx );
+  FD_TEST( line );
+  fd_accdb_accmeta_t * m = accmeta_at( ctl, line->acc_idx );
+
+  {
+    fd_racesan_async_t * n = fiber_nocache_nowait( &g_fiber[0], jr, root, K );
+    FD_TEST( fd_racesan_async_step_until( n, "accdb_nocache:post_copy", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+    fd_racesan_async_t * w = fiber_io( &g_fiber[1], fiber_write_exec, jw, root, K, LAMP_B, TAG_B, 100UL, 0x33 );
+    FD_TEST( fd_racesan_async_step_until( w, "accdb_commit:pre_dirty", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+    FD_TEST( acc_off( m )==FD_ACCDB_OFF_UPDATING );
+
+    ulong rd0 = fd_accdb_metrics( jr )->read_ops;
+    async_finish( n );   /* must not reach dirty_wait */
+    FD_TEST( g_fiber[0].nocache.result==FD_ACCDB_READ_ONE_NOCACHE_BUSY );
+    FD_TEST( fd_accdb_metrics( jr )->read_ops==rd0 );
+    fiber_done( &g_fiber[0] );
+
+    async_finish( w );
+    fiber_done( &g_fiber[1] );
+
+    ulong lamports = 0UL; int executable = 0; ulong data_len = 0UL; uchar owner[ 32UL ];
+    int res = fd_accdb_read_one_nocache_max( jr, root, K, &lamports, &executable, owner, g_nocache_data, sizeof(g_nocache_data), 1, &data_len );
+    FD_TEST( res==FD_ACCDB_READ_ONE_NOCACHE_CACHE );
+    FD_TEST( lamports==LAMP_B && owner[0]==TAG_B && data_len==100UL && g_nocache_data[ 0 ]==0x33 && g_nocache_data[ 99 ]==0x33 );
+
+    /* The bound caps the copy, not the reported length. */
+    g_nocache_data[ 10 ] = 0;
+    res = fd_accdb_read_one_nocache_max( jr, root, K, &lamports, &executable, owner, g_nocache_data, 10UL, 1, &data_len );
+    FD_TEST( res==FD_ACCDB_READ_ONE_NOCACHE_CACHE && data_len==100UL && g_nocache_data[ 9 ]==0x33 && g_nocache_data[ 10 ]==0 );
+  }
+
+  ulong busy_cnt = 0UL;
+  ulong read_cnt = 0UL;
+  for( ulong round=0UL; round<4UL; round++ ) {
+    int   to_b = !( round & 1UL );   /* K holds A on even rounds, B on odd */
+    for( ulong k=0UL;; k++ ) {
+      fd_racesan_async_t * w = to_b ? fiber_io( &g_fiber[1], fiber_write_exec, jw, root, K, LAMP_B, TAG_B, 100UL, 0x33 )
+                                    : fiber_io( &g_fiber[1], fiber_write_exec, jw, root, K, LAMP_A, TAG_A, 100UL, 0x11 );
+      int exited = 0;
+      for( ulong step=0UL; step<k; step++ ) {
+        if( fd_racesan_async_step( w )==FD_RACESAN_ASYNC_RET_EXIT ) { exited = 1; break; }
+      }
+
+      async_finish( fiber_nocache_nowait( &g_fiber[0], jr, root, K ) );
+      read_cnt++;
+      busy_cnt += (ulong)( g_fiber[0].nocache.result==FD_ACCDB_READ_ONE_NOCACHE_BUSY );
+      fiber_done( &g_fiber[0] );
+
+      if( !exited ) async_finish( w );
+      fiber_done( &g_fiber[1] );
+
+      ulong lam; uchar o0;
+      seq_read_check( ctl, root, K, &lam, &o0 );
+      FD_TEST( to_b ? ( lam==LAMP_B && o0==TAG_B ) : ( lam==LAMP_A && o0==TAG_A ) );
+      if( exited ) break;
+      FD_TEST( k<STEP_MAX );
+    }
+  }
+  FD_LOG_NOTICE(( "  nowait reads: %lu of %lu busy", busy_cnt, read_cnt ));
+
+  join_delete( ctl );
+  join_delete( jr );
+  join_delete( jw );
+  test_shmem_delete();
+}
+
 /* test_commit_class_full: a commit to a class with no line to spare.
    jh holds every class-0 line, so commit_dst's two CLOCK laps find
    nothing and the commit goes straight to disk, unbound (an account is
@@ -3896,6 +4035,7 @@ main( int     argc,
     TEST( test_alloc_reclaim_vs_reader ),
     TEST( test_preevict_batch ),
     TEST( test_reclaim_vs_snapshot_capture ),
+    TEST( test_nocache_nowait_vs_commit ),
     TEST( test_tombstone_orphan_ebr_poison ),
     TEST( test_probe_vs_pd_commit ),
     TEST( test_pd_parent_read_vs_child_write ),

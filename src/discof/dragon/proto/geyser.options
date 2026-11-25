@@ -1,0 +1,46 @@
+# Bounds for src/ballet/pb/fd_pb_gen.py (see generate.sh).
+#
+# A request is decoded field by field with the fd_pb tokenizer
+# (fd_dragon_session.c), so what bounds it lives there.  The generated
+# code serves the unary calls and the few updates fd_dragon_rpc.c does
+# not assemble by hand, and these bounds make the fields those carry
+# inline: a string bound is its longest text (the struct holds one more
+# byte for the terminator), a bytes bound is its size.  Every other
+# bytes, string and repeated field is a pointer.
+
+geyser.SubscribeRequestFilterAccountsFilterMemcmp.bytes  max_size:128
+geyser.SubscribeRequestFilterAccountsFilterMemcmp.base58 max_length:176
+geyser.SubscribeRequestFilterAccountsFilterMemcmp.base64 max_length:172
+geyser.SubscribeRequestFilterTransactions.signature      max_length:88
+geyser.SubscribeUpdateAccountInfo.pubkey                 max_size:32
+geyser.SubscribeUpdateAccountInfo.owner                  max_size:32
+geyser.SubscribeUpdateAccountInfo.txn_signature          max_size:64
+geyser.WatchError.message                                max_length:191
+geyser.WatchAccount.pubkey                               max_size:32
+geyser.WatchAccount.owner                                max_size:32
+geyser.SubscribeUpdateSlot.dead_error                    max_length:255
+geyser.SubscribeUpdateTransactionInfo.signature          max_size:64
+geyser.SubscribeUpdateTransactionStatus.signature        max_size:64
+geyser.SubscribeUpdateBlock.blockhash                    max_length:44
+geyser.SubscribeUpdateBlock.parent_blockhash             max_length:44
+geyser.SubscribeUpdateBlockMeta.blockhash                max_length:44
+geyser.SubscribeUpdateBlockMeta.parent_blockhash         max_length:44
+geyser.SubscribeUpdateEntry.hash                         max_size:32
+geyser.SubscribeUpdateDeshredTransactionInfo.signature   max_size:64
+geyser.SubscribeUpdateContactInfoNode.pubkey             max_size:32
+geyser.SubscribeUpdateContactInfoNode.gossip             max_length:63
+geyser.SubscribeUpdateContactInfoNode.tpu_quic           max_length:63
+geyser.SubscribeUpdateContactInfoNode.tpu_forwards_quic  max_length:63
+geyser.SubscribeUpdateContactInfoNode.tpu_vote_udp       max_length:63
+geyser.SubscribeUpdateContactInfoNode.tpu_vote_quic      max_length:63
+geyser.SubscribeUpdateContactInfoNode.tvu_udp            max_length:63
+geyser.SubscribeUpdateContactInfoNode.tvu_quic           max_length:63
+geyser.SubscribeUpdateContactInfoNode.serve_repair_udp   max_length:63
+geyser.SubscribeUpdateContactInfoNode.serve_repair_quic  max_length:63
+geyser.SubscribeUpdateContactInfoNode.rpc                max_length:63
+geyser.SubscribeUpdateContactInfoNode.rpc_pubsub         max_length:63
+geyser.SubscribeUpdateContactInfoNode.alpenglow          max_length:63
+geyser.SubscribeUpdateContactInfoRemoved.pubkey          max_size:32
+geyser.GetLatestBlockhashResponse.blockhash              max_length:44
+geyser.IsBlockhashValidRequest.blockhash                 max_length:44
+geyser.GetVersionResponse.version                        max_length:639

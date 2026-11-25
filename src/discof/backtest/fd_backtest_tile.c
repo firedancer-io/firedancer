@@ -20,6 +20,15 @@
 #define BANK_HASH_BUFFER_LEN (4096UL)
 #define OUT_FECS_BUFFER_LEN  (2048UL)
 
+/* finish leaves once the dragon tiles have been idle for
+   DRAGON_IDLE_NANOS, and gives up on them after DRAGON_DRAIN_NANOS.
+   A dragon tile publishes what it has consumed and its metrics from
+   housekeeping, a few ms late at most, so the idle time is long enough
+   for what is read here to be current. */
+
+#define DRAGON_IDLE_NANOS  (   500000000L) /* 500 ms */
+#define DRAGON_DRAIN_NANOS (10000000000L)  /* 10 s   */
+
 #define IN_KIND_REPLAY (0)
 #define IN_KIND_SNAP   (1)
 #define IN_KIND_GENESI (2)
@@ -139,6 +148,8 @@ struct fd_backt_tile {
   ulong         event_in_cnt;
   ulong const * event_in_prod[ 64 ];
   ulong const * event_in_cons[ 64 ];
+
+  fd_topo_t const * topo;
 };
 
 typedef struct fd_backt_tile fd_backt_tile_t;
@@ -348,7 +359,68 @@ publish_shred_version( fd_backt_tile_t *   ctx,
   fd_stem_publish( stem, ctx->ipecho_out_idx, shred_version, 0UL, 0UL, 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
 }
 
-/* Log the run summary, drain telemetry and stop the tile. */
+/* dragon_drained returns 1 if every dragon tile has consumed all its
+   inputs and has no update queued past what each stream holds on its
+   own, and 0 otherwise.  Adds the messages the tiles sent to *msg_cnt. */
+
+static int
+dragon_drained( fd_topo_t const * topo,
+                ulong *           msg_cnt ) {
+  int drained = 1;
+  for( ulong i=0UL; i<topo->tile_cnt; i++ ) {
+    fd_topo_tile_t const * tile = &topo->tiles[ i ];
+    if( FD_LIKELY( strcmp( tile->name, "dragon" ) ) ) continue;
+
+    for( ulong j=0UL; j<tile->in_cnt; j++ ) {
+      if( FD_UNLIKELY( !tile->in_link_poll[ j ] ) ) continue;
+      ulong prod = fd_mcache_seq_query( fd_mcache_seq_laddr_const( topo->links[ tile->in_link_id[ j ] ].mcache ) );
+      ulong cons = fd_fseq_query( tile->in_link_fseq[ j ] );
+      if( FD_UNLIKELY( fd_seq_lt( cons, prod ) ) ) drained = 0;
+    }
+
+    volatile ulong const * metrics = fd_metrics_tile( tile->metrics );
+    if( FD_UNLIKELY( metrics[ FD_METRICS_GAUGE_DRAGON_UPDATE_QUEUE_CHUNK_FREE_OFF ]!=
+                     metrics[ FD_METRICS_GAUGE_DRAGON_UPDATE_QUEUE_CHUNK_CAPACITY_OFF ] ) ) drained = 0;
+    if( FD_UNLIKELY( metrics[ FD_METRICS_GAUGE_DRAGON_BURST_BUFFER_FREE_OFF ]!=
+                     metrics[ FD_METRICS_GAUGE_DRAGON_BURST_BUFFER_CAPACITY_OFF ] ) ) drained = 0;
+    *msg_cnt += metrics[ FD_METRICS_COUNTER_DRAGON_MSG_TX_OFF ];
+  }
+  return drained;
+}
+
+/* dragon_drain waits for the dragon tiles to serve what was replayed.
+   Replay does not wait for them to read the commit records, so they can
+   be several blocks behind when it is done, and leaving then would cut
+   the clients off in the middle of a block. */
+
+static void
+dragon_drain( fd_topo_t const * topo ) {
+  if( FD_LIKELY( fd_topo_find_tile( topo, "dragon", 0UL )==ULONG_MAX ) ) return;
+
+  long  start      = fd_log_wallclock();
+  long  idle_since = start;
+  ulong msg_seen   = ULONG_MAX;
+  for(;;) {
+    ulong msg_cnt = 0UL;
+    int   drained = dragon_drained( topo, &msg_cnt );
+    long  now     = fd_log_wallclock();
+    if( FD_UNLIKELY( !drained || msg_cnt!=msg_seen ) ) {
+      idle_since = now;
+      msg_seen   = msg_cnt;
+    }
+    if( FD_UNLIKELY( now-idle_since>=DRAGON_IDLE_NANOS ) ) {
+      FD_LOG_NOTICE(( "dragon served everything replayed, last active %.3f ms after the replay", (double)( idle_since-start )/1e6 ));
+      break;
+    }
+    if( FD_UNLIKELY( now-start>=DRAGON_DRAIN_NANOS ) ) {
+      FD_LOG_WARNING(( "exiting with dragon updates unsent (drain timed out)" ));
+      break;
+    }
+    FD_SPIN_PAUSE();
+  }
+}
+
+/* Log the run summary, drain telemetry and dragon and stop the tile. */
 
 static void
 finish( fd_backt_tile_t * ctx,
@@ -395,6 +467,7 @@ finish( fd_backt_tile_t * ctx,
       FD_SPIN_PAUSE();
     }
   }
+  dragon_drain( ctx->topo );
 
   ctx->finished = 1;
 }
@@ -626,6 +699,8 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->reasm_ready = 0;
   ctx->genesis = fd_topo_find_tile( topo, "snapct", 0UL )==ULONG_MAX;
   ctx->idle_cnt = 0UL;
+
+  ctx->topo = topo;
 
   ctx->event_metrics = NULL;
   ctx->event_in_cnt  = 0UL;
