@@ -104,6 +104,12 @@ FD_PROTOTYPES_BEGIN
                                             9UL + \
                                             (2UL * FD_RUNTIME_MAX_VAT_VOTE_ACCOUNTS))
 
+/* FD_RUNTIME_ACCDB_ACC_WRITES_PER_SLOT sizes the accdb write record
+   pool, which holds max_live_slots times this many records shared by
+   all unrooted slots.  Exhausting it requires more than half of
+   max_live_slots to be unrooted worst case blocks at once. */
+#define FD_RUNTIME_ACCDB_ACC_WRITES_PER_SLOT (FD_RUNTIME_MAX_ACC_WRITES_PER_SLOT/2UL)
+
 /* FD_RUNTIME_ACC_DATA_GROWTH_MAX_PER_TXN is the protocol level hardcoded
    limit on the total account data growth (sum of resize deltas) across a
    single transaction.  Defined here (alongside FD_RUNTIME_ACC_SZ_MAX) so
