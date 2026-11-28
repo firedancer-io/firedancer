@@ -8,7 +8,6 @@
 
 #include "../fd_net_tile.h"
 #include "../fd_net_tile_private.h"
-#include "../fd_net_router.h"
 #include "fd_vhost.h"
 #include "../../topo/fd_topo.h"
 
@@ -62,7 +61,6 @@ struct __attribute__((aligned(64UL))) fd_vhost_tile {
   int             epoll_fd;
 
   fd_net_tile_t   net;
-  fd_net_router_t router;
   ulong           netdev_seq;
 
   struct mmsghdr     lo_tx_msg [ FD_VHOST_BATCH_SIZE ];
@@ -211,7 +209,7 @@ static inline void
 before_credit( fd_vhost_tile_t *   ctx,
                fd_stem_context_t * stem,
                int *               charge_busy ) {
-  fd_net_router_solicit( &ctx->router, stem );
+  fd_net_router_solicit( &ctx->net.router, stem );
   long now = fd_tickcount();
   if( 0U!=ctx->lo_tx_cnt && now>=ctx->lo_tx_deadline_ticks ) {
     fd_vhost_tile_lo_tx_flush( ctx );
@@ -283,33 +281,9 @@ before_frag( fd_vhost_tile_t * ctx,
   (void)seq;
   if( FD_UNLIKELY( ctx->net.in_kind[ in_idx ]==FD_NET_IN_KIND_IPROUTE ) ) return 0;
 
-  ulong dst_proto = fd_disco_netmux_sig_proto( sig );
-  if( FD_UNLIKELY( dst_proto!=DST_PROTO_OUTGOING ) ) return 1;
+  if( !fd_net_tx_select( &ctx->net, sig ) ) return 1;
 
-  uint const dst_ip = fd_disco_netmux_sig_ip( sig );
-  fd_net_tx_route_t * route = &ctx->net.tx_route;
-  if( FD_UNLIKELY( !fd_net_tx_route( &ctx->router, &ctx->net, dst_ip, route ) ) ) return 1;
-  if( FD_UNLIKELY( route->use_gre ) ) {
-    fd_net_tx_route_t outer_route;
-    uint const inner_src_ip = route->src_ip;
-    uint const outer_src_ip = route->gre_outer_src_ip;
-    uint const outer_dst_ip = route->gre_outer_dst_ip;
-    if( FD_UNLIKELY( 0==inner_src_ip || 0==outer_dst_ip ) ) {
-      ctx->net.metrics.tx_drop_cnt[ FD_METRICS_ENUM_PKT_TX_DROP_REASON_V_GRE_NO_ROUTE_IDX ]++;
-      return 1;
-    }
-    if( FD_UNLIKELY( !fd_net_tx_route( &ctx->router, &ctx->net, outer_dst_ip, &outer_route ) ) ) return 1;
-    if( FD_UNLIKELY( outer_route.use_gre || outer_route.use_loopback ) ) {
-      ctx->net.metrics.tx_drop_cnt[ FD_METRICS_ENUM_PKT_TX_DROP_REASON_V_GRE_NO_ROUTE_IDX ]++;
-      return 1;
-    }
-    *route                  = outer_route;
-    route->src_ip           = inner_src_ip;
-    route->gre_outer_src_ip = fd_uint_if( 0==outer_src_ip, outer_route.src_ip, outer_src_ip );
-    route->gre_outer_dst_ip = outer_dst_ip;
-    route->use_gre          = 1U;
-  }
-
+  fd_net_tx_route_t const * route = &ctx->net.tx_route;
   if( FD_UNLIKELY( !route->use_loopback && 0U==tx_free_cnt( ctx ) ) ) {
     fd_vhost_tile_poll_tx( ctx );
     if( FD_UNLIKELY( 0U==tx_free_cnt( ctx ) ) ) {
@@ -317,6 +291,7 @@ before_frag( fd_vhost_tile_t * ctx,
       return 1;
     }
   }
+  fd_net_tx_route_result_increment( &ctx->net );
   return 0;
 }
 
@@ -353,19 +328,19 @@ after_frag( fd_vhost_tile_t *   ctx,
   if( FD_UNLIKELY( ctx->net.in_kind[ in_idx ]==FD_NET_IN_KIND_IPROUTE ) ) {
     fd_iproute_msg_t const * msg = &ctx->net.iproute_msg;
     if( msg->op==FD_IPROUTE_OP_FLUSH ) {
-      fd_fib4_clear( ctx->router.fib_local );
-      fd_fib4_clear( ctx->router.fib_main );
+      fd_fib4_clear( ctx->net.router.fib_local );
+      fd_fib4_clear( ctx->net.router.fib_main );
       return;
     }
 
     fd_fib4_t * fib;
-    if( msg->table_id==RT_TABLE_LOCAL )     fib = ctx->router.fib_local;
-    else if( msg->table_id==RT_TABLE_MAIN ) fib = ctx->router.fib_main;
+    if( msg->table_id==RT_TABLE_LOCAL )     fib = ctx->net.router.fib_local;
+    else if( msg->table_id==RT_TABLE_MAIN ) fib = ctx->net.router.fib_main;
     else return;
 
     if( msg->op==FD_IPROUTE_OP_UPSERT && FD_UNLIKELY( !fd_fib4_insert( fib, msg->dst_addr, msg->prefix, msg->prio, &msg->hop ) ) ) {
       FD_LOG_WARNING(( "route update dropped: route table full (increase [tiles.netlink].max_routes or [tiles.netlink].max_peer_routes)" ));
-      fd_stem_publish( stem, ctx->router.netlnk_out_idx, FD_NETLINK_ROUTE4_SYNC_SIG, 0UL, 0UL, 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
+      fd_stem_publish( stem, ctx->net.router.netlnk_out_idx, FD_NETLINK_ROUTE4_SYNC_SIG, 0UL, 0UL, 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
     } else if( msg->op==FD_IPROUTE_OP_DELETE ) {
       fd_fib4_remove( fib, msg->dst_addr, msg->prefix, msg->prio );
     }
@@ -379,6 +354,7 @@ after_frag( fd_vhost_tile_t *   ctx,
   uchar *     frame    = buf + hdr_sz;
 
   if( FD_UNLIKELY( !fd_net_tx_pkt_prep( &ctx->net, frame, &frame_sz, in_idx ) ) ) return;
+  if( FD_UNLIKELY( ctx->net.tx_route.routing_failure ) ) return;
 
   if( FD_UNLIKELY( ctx->net.tx_route.use_loopback ) ) {
     fd_eth_hdr_t const * eth_hdr   = (fd_eth_hdr_t const *)frame;
@@ -401,9 +377,9 @@ after_frag( fd_vhost_tile_t *   ctx,
     }
 
     int owns_udp_dst = 0;
-    if( 0==ctx->router.bind_address || ctx->router.bind_address==ip4->daddr ) {
+    if( !ctx->net.bind_address || ctx->net.bind_address==ip4->daddr ) {
       ushort const dst_port = fd_ushort_bswap( udp->net_dport );
-      for( ulong i=0UL; i<ctx->net.dst_port_cnt; i++ ) owns_udp_dst |= ctx->net.dst_ports[ i ]==dst_port;
+      for( ulong i=0UL; i<ctx->net.rx_proto_cnt; i++ ) owns_udp_dst |= ctx->net.rx_listen_ports[ i ]==dst_port;
     }
     if( !owns_udp_dst ) {
       fd_vhost_tile_lo_tx_enqueue( ctx, ip4, ip_sz );
@@ -460,8 +436,7 @@ metrics_write( fd_vhost_tile_t * ctx ) {
 
   FD_MCNT_SET(   VHOST, PKT_TX_COMPLETED,       ctx->net.metrics.tx_pkt_cnt           );
   FD_MCNT_SET(   VHOST, PKT_TX_COMPLETED_BYTES, ctx->net.metrics.tx_bytes_total       );
-  ctx->net.metrics.tx_drop_cnt[ FD_METRICS_ENUM_PKT_TX_DROP_REASON_V_NO_NEIGHBOR_IDX ] = ctx->router.metrics.tx_neigh_fail_cnt;
-  ctx->net.metrics.tx_drop_cnt[ FD_METRICS_ENUM_PKT_TX_DROP_REASON_V_RING_FULL_IDX   ] = ctx->metrics.tx_no_buffer_cnt;
+  ctx->net.metrics.tx_drop_cnt[ FD_METRICS_ENUM_PKT_TX_DROP_REASON_V_RING_FULL_IDX ] = ctx->metrics.tx_no_buffer_cnt;
   FD_MCNT_ENUM_COPY( VHOST, PKT_TX_DROPPED,     ctx->net.metrics.tx_drop_cnt          );
   FD_MCNT_SET(   VHOST, PKT_TX_LOOPBACK_FAILED, ctx->metrics.tx_loopback_fail_cnt     );
   FD_MCNT_SET(   VHOST, GRE_PKT_TX_SUBMITTED,   ctx->net.metrics.tx_gre_cnt           );
@@ -479,8 +454,8 @@ during_housekeeping( fd_vhost_tile_t * ctx ) {
     }
   }
 
-  if( FD_UNLIKELY( fd_netdev_tbl_refresh( &ctx->router.netdev_tbl, &ctx->router.netdev_shared, &ctx->netdev_seq ) ) ) {
-    fd_net_gre_tunnels_refresh( &ctx->net, &ctx->router.netdev_tbl );
+  if( FD_UNLIKELY( fd_netdev_tbl_refresh( &ctx->net.router.netdev_tbl, &ctx->net.router.netdev_shared, &ctx->netdev_seq ) ) ) {
+    fd_net_gre_tunnels_refresh( &ctx->net, &ctx->net.router.netdev_tbl );
   }
 }
 
@@ -548,6 +523,7 @@ fd_vhost_tile_fib4_join( fd_fib4_t *            out,
 static void
 privileged_init( fd_topo_t const *      topo,
                  fd_topo_tile_t const * tile ) {
+  (void)fd_net_sock_init;
   fd_vhost_tile_t * ctx = fd_topo_obj_laddr( topo, tile->tile_obj_id );
   fd_memset( ctx, 0, sizeof(*ctx) );
   fd_cstr_ncpy( ctx->socket_path, tile->vhost.socket_path, sizeof(ctx->socket_path) );
@@ -578,8 +554,8 @@ privileged_init( fd_topo_t const *      topo,
     FD_LOG_ERR(( "interface `%s` lookup failed (%i-%s)",
                  tile->vhost.if_name, errno, fd_io_strerror( errno ) ));
   }
-  ctx->router.if_virt         = interface_idx;
-  ctx->router.default_address = fd_vhost_tile_if_ip4_addr( tile->vhost.if_name );
+  ctx->net.router.if_virt         = interface_idx;
+  ctx->net.router.default_address = fd_vhost_tile_if_ip4_addr( tile->vhost.if_name );
 
   /* Loopback TX raw socket */
   ctx->lo_tx_sock = fd_vhost_tile_lo_tx_socket();
@@ -609,6 +585,7 @@ privileged_init( fd_topo_t const *      topo,
 static void
 unprivileged_init( fd_topo_t const *      topo,
                    fd_topo_tile_t const * tile ) {
+  (void)fd_net_sock_init;
   fd_vhost_tile_t * ctx = fd_topo_obj_laddr( topo, tile->tile_obj_id );
   FD_SCRATCH_ALLOC_INIT( scratch, ctx );
   (void)FD_SCRATCH_ALLOC_APPEND( scratch, alignof(fd_vhost_tile_t), sizeof(fd_vhost_tile_t) );
@@ -661,7 +638,7 @@ unprivileged_init( fd_topo_t const *      topo,
     FD_LOG_ERR(( "vhost packet dcache too small" ));
   }
 
-  fd_net_rx_dst_ports_init( &ctx->net, topo, tile );
+  fd_net_rx_protos_init( &ctx->net, topo, tile );
 
   /* Input links and buffer bounds */
   if( FD_UNLIKELY( tile->in_cnt>FD_NET_IN_MAX ) ) {
@@ -683,16 +660,15 @@ unprivileged_init( fd_topo_t const *      topo,
   }
 
   /* Join fib4 tables */
-  FD_TEST( NULL!=fd_fib4_join( ctx->router.fib_local, fd_fib4_new( fib_local_mem, tile->vhost.route_max, tile->vhost.route_peer_max, tile->vhost.route_peer_seed ) ) );
-  FD_TEST( NULL!=fd_fib4_join( ctx->router.fib_main,  fd_fib4_new( fib_main_mem,  tile->vhost.route_max, tile->vhost.route_peer_max, tile->vhost.route_peer_seed ) ) );
+  FD_TEST( NULL!=fd_fib4_join( ctx->net.router.fib_local, fd_fib4_new( fib_local_mem, tile->vhost.route_max, tile->vhost.route_peer_max, tile->vhost.route_peer_seed ) ) );
+  FD_TEST( NULL!=fd_fib4_join( ctx->net.router.fib_main,  fd_fib4_new( fib_main_mem,  tile->vhost.route_max, tile->vhost.route_peer_max, tile->vhost.route_peer_seed ) ) );
 
   /* Join shared and local netdev tables */
-  FD_TEST( NULL!=fd_netdev_tbl_join( &ctx->router.netdev_shared, fd_topo_obj_laddr( topo, tile->vhost.netdev_tbl_obj_id ) ) );
+  FD_TEST( NULL!=fd_netdev_tbl_join( &ctx->net.router.netdev_shared, fd_topo_obj_laddr( topo, tile->vhost.netdev_tbl_obj_id ) ) );
   FD_TEST( NULL!=fd_netdev_tbl_new( netdev_tbl_local, NETDEV_MAX, BOND_MASTER_MAX ) );
-  FD_TEST( NULL!=fd_netdev_tbl_join( &ctx->router.netdev_tbl, netdev_tbl_local ) );
-  ctx->netdev_seq = fd_netdev_tbl_copy( &ctx->router.netdev_tbl, &ctx->router.netdev_shared );
-  fd_net_gre_tunnels_refresh( &ctx->net, &ctx->router.netdev_tbl );
-  ctx->router.bind_address = tile->vhost.net.bind_address;
+  FD_TEST( NULL!=fd_netdev_tbl_join( &ctx->net.router.netdev_tbl, netdev_tbl_local ) );
+  ctx->netdev_seq = fd_netdev_tbl_copy( &ctx->net.router.netdev_tbl, &ctx->net.router.netdev_shared );
+  fd_net_gre_tunnels_refresh( &ctx->net, &ctx->net.router.netdev_tbl );
   ctx->net.bind_address    = tile->vhost.net.bind_address;
 
   /* Join shared neighbor table */
@@ -703,14 +679,14 @@ unprivileged_init( fd_topo_t const *      topo,
   if( FD_UNLIKELY( (ele_max==ULONG_MAX) | (probe_max==ULONG_MAX) | (seed==ULONG_MAX) ) ) {
     FD_LOG_ERR(( "neigh4 hmap properties not set" ));
   }
-  if( FD_UNLIKELY( NULL==fd_neigh4_hmap_join( ctx->router.neigh4, fd_topo_obj_laddr( topo, neigh4_obj_id ), ele_max, probe_max, seed ) ) ) {
+  if( FD_UNLIKELY( NULL==fd_neigh4_hmap_join( ctx->net.router.neigh4, fd_topo_obj_laddr( topo, neigh4_obj_id ), ele_max, probe_max, seed ) ) ) {
     FD_LOG_ERR(( "fd_neigh4_hmap_join failed" ));
   }
 
   /* Netlink requests for missing neighbors */
-  ctx->router.netlnk_out_idx = fd_topo_find_tile_out_link( topo, tile, "net_netlnk", tile->kind_id );
-  if( FD_UNLIKELY( ctx->router.netlnk_out_idx==ULONG_MAX ) ) FD_LOG_ERR(( "netlink request link not found" ));
-  ctx->router.solicit_ip = 0U;
+  ctx->net.router.netlnk_out_idx = fd_topo_find_tile_out_link( topo, tile, "net_netlnk", tile->kind_id );
+  if( FD_UNLIKELY( ctx->net.router.netlnk_out_idx==ULONG_MAX ) ) FD_LOG_ERR(( "netlink request link not found" ));
+  ctx->net.router.solicit_ip = 0U;
 
   ulong scratch_top = FD_SCRATCH_ALLOC_FINI( scratch, scratch_align() );
   if( FD_UNLIKELY( scratch_top>(ulong)ctx+scratch_footprint( tile ) ) ) {
@@ -723,6 +699,7 @@ populate_allowed_seccomp( fd_topo_t const *      topo,
                           fd_topo_tile_t const * tile,
                           ulong                  out_cnt,
                           struct sock_filter *   out ) {
+  (void)fd_net_sock_init;
   fd_vhost_tile_t * ctx = fd_topo_obj_laddr( topo, tile->tile_obj_id );
   populate_sock_filter_policy_fd_vhost_tile( out_cnt, out,
                                              (uint)fd_log_private_logfile_fd(),
@@ -740,6 +717,7 @@ populate_allowed_fds( fd_topo_t const *      topo,
                       fd_topo_tile_t const * tile,
                       ulong                  out_fds_cnt,
                       int *                  out_fds ) {
+  (void)fd_net_sock_init;
   fd_vhost_tile_t * ctx = fd_topo_obj_laddr( topo, tile->tile_obj_id );
   if( FD_UNLIKELY( out_fds_cnt<10UL ) ) FD_LOG_ERR(( "allowed FD array capacity %lu too small", out_fds_cnt ));
   ulong out_cnt = 0UL;
