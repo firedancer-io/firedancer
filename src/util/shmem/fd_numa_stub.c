@@ -31,6 +31,13 @@ fd_numa_mlock( void const * addr,
 }
 
 int
+fd_numa_mlock_onfault( void const * addr,
+                       ulong        len ) {
+  (void)addr; (void)len;
+  errno = ENOSYS;
+  return -1;
+}
+int
 fd_numa_munlock( void const * addr,
                  ulong        len ) {
   (void)addr; (void)len;
