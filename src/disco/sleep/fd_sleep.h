@@ -41,7 +41,7 @@
 #define FD_SLEEP_IN_MAX    ( 256UL) /* ==FD_TOPO_MAX_TILE_IN_LINKS */
 #define FD_SLEEP_OUT_MAX   (  64UL) /* ==FD_TOPO_MAX_TILE_OUT_LINKS */
 
-#define FD_SLEEP_LINGER_NS   (0L)        /* park as soon as caught up */
+#define FD_SLEEP_LINGER_NS   (25000L)    /* linger 25us before parking to avoid futex ping-pong */
 #define FD_SLEEP_PARK_CAP_NS (20000000L) /* longest park */
 #define FD_SLEEP_PARK_MIN_NS (5000L)     /* shorter than this and the futex round trip costs more than the spin */
 
