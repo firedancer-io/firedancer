@@ -1905,6 +1905,215 @@ test_log_download_peer_churn( fd_ssping_t * ssping ) {
   free( scratch );
 }
 
+static void
+test_keep_zero_skips_archive_writes( void ) {
+  fd_snap_pool_layout_t l00 = fd_snap_pool_layout( 0UL, 0UL );
+  FD_TEST( l00.full_max==0UL && l00.incr_max==0UL && l00.max==0UL );
+  fd_snap_pool_layout_t l01 = fd_snap_pool_layout( 0UL, 1UL );
+  FD_TEST( l01.full_max==0UL && l01.incr_max==1UL && l01.max==1UL );
+  fd_snap_pool_layout_t l10 = fd_snap_pool_layout( 1UL, 0UL );
+  FD_TEST( l10.full_max==1UL && l10.incr_max==0UL && l10.max==1UL );
+  fd_snap_pool_layout_t l22 = fd_snap_pool_layout( 2UL, 2UL );
+  FD_TEST( l22.full_max==2UL && l22.incr_max==2UL && l22.max==4UL );
+
+  fd_topo_tile_t tile = {0};
+  tile.snapct.sources.servers_cnt = 1UL;
+  tile.snapct.incremental_snapshots = 1;
+  tile.snapct.max_full_snapshots_to_keep = 0U;
+  tile.snapct.max_incremental_snapshots_to_keep = 0U;
+  ulong rlim_zero = rlimit_file_cnt( NULL, &tile );
+  tile.snapct.max_full_snapshots_to_keep = 1U;
+  tile.snapct.max_incremental_snapshots_to_keep = 0U;
+  FD_TEST( rlimit_file_cnt( NULL, &tile )==rlim_zero+2UL );
+  tile.snapct.max_full_snapshots_to_keep = 0U;
+  tile.snapct.max_incremental_snapshots_to_keep = 1U;
+  FD_TEST( rlimit_file_cnt( NULL, &tile )==rlim_zero+2UL );
+  tile.snapct.max_full_snapshots_to_keep = 1U;
+  tile.snapct.max_incremental_snapshots_to_keep = 1U;
+  ulong rlim_keep = rlimit_file_cnt( NULL, &tile );
+  FD_TEST( rlim_keep==rlim_zero+3UL );
+  void * scratch = aligned_alloc( scratch_align(), scratch_footprint( NULL ) ); FD_TEST( scratch );
+  uchar  output [ 4096 ]                     __attribute__((aligned(FD_CHUNK_ALIGN)));
+  uchar  in_buf [ sizeof(fd_ssctrl_meta_t) ] __attribute__((aligned(FD_CHUNK_ALIGN)));
+
+  fd_snapct_tile_t * ctx = (fd_snapct_tile_t *)scratch;
+  fd_memset( ctx, 0, sizeof(*ctx) );
+  test_ctx_wake_init( ctx );
+  ctx->download_enabled                  = 1;
+  ctx->load_incremental                  = 1;
+  ctx->local_out.dir_fd                  = -1;
+  ctx->local_out.full_snapshot_fd        = -1;
+  ctx->local_out.incremental_snapshot_fd = -1;
+  ctx->out_ld.mem                        = (fd_wksp_t *)output;
+  ctx->out_ld.wmark                      = 128UL;
+  ctx->snapld_in_mem                     = in_buf;
+  test_output                            = output;
+
+  /* Full HTTP download with keep=0 skips snapshot_output_prepare,
+     data writes, and rename_full_snapshot without touching disk. */
+  ctx->predicted_incremental.full_slot = 100UL;
+  ctx->state = FD_SNAPCT_STATE_READING_FULL_HTTP;
+  init_load( ctx, NULL, 1, 0 );
+
+  fd_ssctrl_meta_t * meta = (fd_ssctrl_meta_t *)in_buf;
+  fd_memset( meta, 0, sizeof(*meta) );
+  meta->total_sz      = 64UL;
+  meta->resolved_slot = 100UL;
+  fd_cstr_ncpy( meta->resolved_name, "snapshot-100-abc.tar.zst", sizeof(meta->resolved_name) );
+  snapld_frag( ctx, FD_SNAPSHOT_MSG_META, sizeof(*meta), 0UL, NULL );
+  FD_TEST( ctx->metrics.full.bytes_total==64UL );
+
+  fd_memset( in_buf, 0xAB, 64UL );
+  snapld_frag( ctx, FD_SNAPSHOT_MSG_DATA, 64UL, 0UL, NULL );
+  FD_TEST( ctx->metrics.full.bytes_read   ==64UL );
+  FD_TEST( ctx->metrics.full.bytes_written== 0UL );
+  snapld_frag( ctx, FD_SNAPSHOT_MSG_LOAD_COMPLETE, 0UL, 0UL, NULL );
+  FD_TEST( ctx->load_complete==1 && !ctx->malformed );
+  rename_full_snapshot( ctx );
+
+  /* Incremental HTTP download with keep=0 likewise writes nothing. */
+  ctx->predicted_incremental.slot = 200UL;
+  ctx->state = FD_SNAPCT_STATE_READING_INCREMENTAL_HTTP;
+  init_load( ctx, NULL, 0, 0 );
+  fd_cstr_ncpy( ctx->http_incr_snapshot_name, "incremental-snapshot-100-200-def.tar.zst", sizeof(ctx->http_incr_snapshot_name) );
+
+  fd_memset( meta, 0, sizeof(*meta) );
+  meta->total_sz = 32UL;
+  snapld_frag( ctx, FD_SNAPSHOT_MSG_META, sizeof(*meta), 0UL, NULL );
+  FD_TEST( ctx->metrics.incremental.bytes_total==32UL );
+
+  fd_memset( in_buf, 0xCD, 32UL );
+  snapld_frag( ctx, FD_SNAPSHOT_MSG_DATA, 32UL, 0UL, NULL );
+  FD_TEST( ctx->metrics.incremental.bytes_read   ==32UL );
+  FD_TEST( ctx->metrics.incremental.bytes_written== 0UL );
+  snapld_frag( ctx, FD_SNAPSHOT_MSG_LOAD_COMPLETE, 0UL, 0UL, NULL );
+  FD_TEST( ctx->load_complete==1 && !ctx->malformed );
+  rename_incr_snapshot( ctx );
+
+  /* Mixed retention with an open snapshot directory (dir_fd >= 0):
+     the disabled class (fd == -1) must write nothing and create no
+     file, while the retained class writes and renames its archive. */
+  char const * full_name = "snapshot-100-abc.tar.zst";
+  char const * incr_name = "incremental-snapshot-100-200-def.tar.zst";
+  uchar expected_full[ 64 ]; fd_memset( expected_full, 0xAB, sizeof(expected_full) );
+  uchar expected_incr[ 32 ]; fd_memset( expected_incr, 0xCD, sizeof(expected_incr) );
+
+  for( int retain_full=0; retain_full<2; retain_full++ ) {
+    int retain_incr = !retain_full;
+
+    char dir_path[] = "/tmp/fd-test-snapct-XXXXXX";
+    FD_TEST( mkdtemp( dir_path ) );
+    int dir_fd = open( dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC );
+    FD_TEST( dir_fd>=0 );
+
+    char partial_name[ FD_SNAP_NAME_MAX ];
+    fd_snap_pool_partial_name( partial_name, 0U );
+    int raw_fd = openat( dir_fd, partial_name, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600 );
+    FD_TEST( raw_fd>=0 );
+
+    /* Move the retained file onto FD_SNAP_FD( 0U ) when RLIMIT_NOFILE
+       permits so snapshot_output_prepare runs end-to-end too. */
+    int out_fd      = raw_fd;
+    int has_snap_fd = 0;
+    if( FD_LIKELY( dup2( raw_fd, FD_SNAP_FD( 0U ) )==FD_SNAP_FD( 0U ) ) ) {
+      FD_TEST( !close( raw_fd ) );
+      out_fd      = FD_SNAP_FD( 0U );
+      has_snap_fd = 1;
+    }
+
+    fd_memset( ctx, 0, sizeof(*ctx) );
+    test_ctx_wake_init( ctx );
+    ctx->download_enabled                  = 1;
+    ctx->load_incremental                  = 1;
+    ctx->local_out.dir_fd                  = dir_fd;
+    ctx->local_out.full_snapshot_fd        = retain_full ? out_fd : -1;
+    ctx->local_out.incremental_snapshot_fd = retain_incr ? out_fd : -1;
+    if( retain_full ) fd_cstr_ncpy( ctx->local_out.full_snapshot_name,        partial_name, FD_SNAP_NAME_MAX );
+    else              fd_cstr_ncpy( ctx->local_out.incremental_snapshot_name, partial_name, FD_SNAP_NAME_MAX );
+    ctx->out_ld.mem                        = (fd_wksp_t *)output;
+    ctx->out_ld.wmark                      = 128UL;
+    ctx->snapld_in_mem                     = in_buf;
+
+    /* Full HTTP download. */
+    ctx->predicted_incremental.full_slot = 100UL;
+    ctx->state = FD_SNAPCT_STATE_READING_FULL_HTTP;
+    if( !retain_full || has_snap_fd ) {
+      init_load( ctx, NULL, 1, 0 );
+    } else {
+      ctx->load_complete = 0;
+      FD_TEST( fd_cstr_printf_check( ctx->http_full_snapshot_name, PATH_MAX, NULL, "snapshot.tar.bz2" ) );
+    }
+
+    fd_memset( meta, 0, sizeof(*meta) );
+    meta->total_sz      = sizeof(expected_full);
+    meta->resolved_slot = 100UL;
+    fd_cstr_ncpy( meta->resolved_name, full_name, sizeof(meta->resolved_name) );
+    snapld_frag( ctx, FD_SNAPSHOT_MSG_META, sizeof(*meta), 0UL, NULL );
+    FD_TEST( ctx->metrics.full.bytes_total==sizeof(expected_full) );
+
+    fd_memcpy( in_buf, expected_full, sizeof(expected_full) );
+    snapld_frag( ctx, FD_SNAPSHOT_MSG_DATA, sizeof(expected_full), 0UL, NULL );
+    FD_TEST( ctx->metrics.full.bytes_read   ==sizeof(expected_full) );
+    FD_TEST( ctx->metrics.full.bytes_written==(retain_full ? sizeof(expected_full) : 0UL) );
+    snapld_frag( ctx, FD_SNAPSHOT_MSG_LOAD_COMPLETE, 0UL, 0UL, NULL );
+    FD_TEST( ctx->load_complete==1 && !ctx->malformed );
+    rename_full_snapshot( ctx );
+
+    struct stat st;
+    if( retain_full ) {
+      FD_TEST( !fstatat( dir_fd, full_name, &st, 0 ) && (ulong)st.st_size==sizeof(expected_full) );
+      FD_TEST( -1==fstatat( dir_fd, partial_name, &st, 0 ) && errno==ENOENT );
+      uchar got[ sizeof(expected_full) ];
+      FD_TEST( pread( out_fd, got, sizeof(got), 0L )==(long)sizeof(got) );
+      FD_TEST( !memcmp( got, expected_full, sizeof(expected_full) ) );
+    } else {
+      FD_TEST( -1==fstatat( dir_fd, full_name, &st, 0 ) && errno==ENOENT );
+      FD_TEST( !fstatat( dir_fd, partial_name, &st, 0 ) && st.st_size==0L );
+    }
+
+    /* Incremental HTTP download. */
+    ctx->predicted_incremental.slot = 200UL;
+    ctx->state = FD_SNAPCT_STATE_READING_INCREMENTAL_HTTP;
+    if( !retain_incr || has_snap_fd ) {
+      init_load( ctx, NULL, 0, 0 );
+    } else {
+      ctx->load_complete = 0;
+    }
+    fd_cstr_ncpy( ctx->http_incr_snapshot_name, incr_name, sizeof(ctx->http_incr_snapshot_name) );
+
+    fd_memset( meta, 0, sizeof(*meta) );
+    meta->total_sz = sizeof(expected_incr);
+    snapld_frag( ctx, FD_SNAPSHOT_MSG_META, sizeof(*meta), 0UL, NULL );
+    FD_TEST( ctx->metrics.incremental.bytes_total==sizeof(expected_incr) );
+
+    fd_memcpy( in_buf, expected_incr, sizeof(expected_incr) );
+    snapld_frag( ctx, FD_SNAPSHOT_MSG_DATA, sizeof(expected_incr), 0UL, NULL );
+    FD_TEST( ctx->metrics.incremental.bytes_read   ==sizeof(expected_incr) );
+    FD_TEST( ctx->metrics.incremental.bytes_written==(retain_incr ? sizeof(expected_incr) : 0UL) );
+    snapld_frag( ctx, FD_SNAPSHOT_MSG_LOAD_COMPLETE, 0UL, 0UL, NULL );
+    FD_TEST( ctx->load_complete==1 && !ctx->malformed );
+    rename_incr_snapshot( ctx );
+
+    if( retain_incr ) {
+      FD_TEST( !fstatat( dir_fd, incr_name, &st, 0 ) && (ulong)st.st_size==sizeof(expected_incr) );
+      FD_TEST( -1==fstatat( dir_fd, partial_name, &st, 0 ) && errno==ENOENT );
+      uchar got[ sizeof(expected_incr) ];
+      FD_TEST( pread( out_fd, got, sizeof(got), 0L )==(long)sizeof(got) );
+      FD_TEST( !memcmp( got, expected_incr, sizeof(expected_incr) ) );
+    } else {
+      FD_TEST( -1==fstatat( dir_fd, incr_name, &st, 0 ) && errno==ENOENT );
+      FD_TEST( !fstatat( dir_fd, full_name, &st, 0 ) && (ulong)st.st_size==sizeof(expected_full) );
+    }
+
+    FD_TEST( !unlinkat( dir_fd, retain_full ? full_name : incr_name, 0 ) );
+    FD_TEST( !close( out_fd ) );
+    FD_TEST( !close( dir_fd ) );
+    FD_TEST( !rmdir( dir_path ) );
+  }
+
+  free( scratch );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -1963,6 +2172,7 @@ main( int     argc,
   test_flushing_full_file_done_wfs_floor();
   test_incremental_selection_wfs_floor();
   test_collecting_peers_wfs_selection();
+  test_keep_zero_skips_archive_writes();
 
   fd_ssping_delete( fd_ssping_leave( ssping ) );
   free( _ssping_mem );

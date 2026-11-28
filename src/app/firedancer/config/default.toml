@@ -482,6 +482,10 @@ telemetry = true
     # A minimum of 2 is recommended so one useful snapshot remains if
     # the validator crashes while another snapshot is still being
     # created.
+    #
+    # If a value is 0, downloaded snapshots of that kind are loaded but
+    # not saved to disk.  If both values are 0, snapshots already in
+    # the snapshots directory are not deleted on boot.
     max_full_snapshots_to_keep = 2
     max_incremental_snapshots_to_keep = 4
 
