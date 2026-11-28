@@ -1755,7 +1755,7 @@ typedef struct {
   ulong loaded;
   ulong replaced_lamports;
   ulong ignored_lamports;
-  uchar results[ 8 ];
+  uchar results[ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
 } test_batch_result_t;
 
 static test_batch_result_t
@@ -1771,7 +1771,8 @@ test_write_batch( fd_accdb_t *                         accdb,
   ulong total_sz = 0UL;
   for( ulong i=0UL; i<cnt; i++ ) total_sz += sizeof(fd_accdb_disk_meta_t)+data_lens[ i ];
 
-  ulong file_offsets[ 8 ];
+  FD_TEST( cnt<=FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX );
+  ulong file_offsets[ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
   ulong file_off = fd_accdb_snapshot_reserve_write( accdb, total_sz, 0UL );
   FD_TEST( store->cnt<TEST_STORE_MAX );
   store->ranges[ store->cnt++ ] = (test_range_t){ .off=file_off, .sz=total_sz };
@@ -1983,6 +1984,86 @@ test_snapshot_equal_slot_rejected( void ) {
   while( acc_pool_acquire( pool_join ) ) free_cnt++;
   FD_TEST( free_cnt==max_accounts-1UL );
 
+  test_teardown( accdb, fd );
+}
+
+static void
+test_snapshot_write_batch_max( void ) {
+  int fd;
+  ulong max_accounts = 128UL;
+  fd_accdb_t * accdb = test_setup_ex( &fd, max_accounts, 64UL, 1024UL, 64UL, 11UL<<20UL,
+                                      TEST_CACHE_FOOTPRINT, TEST_CACHE_MIN_RESERVED, 1UL, 0UL );
+
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, SENTINEL );
+  fd_accdb_snapshot_load_begin( accdb );
+
+  ulong const n = FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX;
+  uchar         pk_buf   [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ][ 32UL ];
+  uchar const * pubkeys  [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
+  ulong         slots    [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
+  ulong         lamports [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
+  ulong         data_lens[ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
+  int           execs    [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
+  test_store_ctx_t store = { .fd=fd };
+
+  for( ulong i=0UL; i<n; i++ ) {
+    fd_memset( pk_buf[ i ], 0, 32UL );
+    pk_buf[ i ][ 0 ] = (uchar)(i+1UL);
+    pk_buf[ i ][ 1 ] = 0x5AU;
+    pubkeys  [ i ] = pk_buf[ i ];
+    slots    [ i ] = 100UL;
+    lamports [ i ] = 1000UL+i;
+    data_lens[ i ] = 0UL;
+    execs    [ i ] = 0;
+  }
+
+  /* Full 32-account fresh load. */
+  test_batch_result_t r = test_write_batch( accdb, SENTINEL, n, pubkeys, slots,
+                                            lamports, data_lens, execs, &store );
+  FD_TEST( !r.err && r.loaded==n && !r.replaced && !r.ignored );
+  for( ulong i=0UL; i<n; i++ ) {
+    FD_TEST( r.results[ i ]==FD_ACCDB_SNAPSHOT_WRITE_LOADED );
+    FD_TEST( fd_accdb_lamports( accdb, root, pk_buf[ i ] )==1000UL+i );
+  }
+
+  /* Second 32-account batch against populated chains: even indices
+     replace at a higher slot, odd indices are ignored at a lower slot. */
+  ulong exp_replaced_lamports = 0UL;
+  ulong exp_ignored_lamports  = 0UL;
+  for( ulong i=0UL; i<n; i++ ) {
+    if( !(i & 1UL) ) {
+      slots[ i ]    = 200UL;
+      lamports[ i ] = 2000UL+i;
+      exp_replaced_lamports += 1000UL+i;
+    } else {
+      slots[ i ]    = 50UL;
+      lamports[ i ] = 500UL+i;
+      exp_ignored_lamports += 500UL+i;
+    }
+  }
+  r = test_write_batch( accdb, SENTINEL, n, pubkeys, slots,
+                        lamports, data_lens, execs, &store );
+  FD_TEST( !r.err && !r.loaded && r.replaced==(n/2UL) && r.ignored==(n/2UL) );
+  FD_TEST( r.replaced_lamports==exp_replaced_lamports );
+  FD_TEST( r.ignored_lamports ==exp_ignored_lamports );
+  for( ulong i=0UL; i<n; i++ ) {
+    FD_TEST( r.results[ i ]==(!(i & 1UL) ? FD_ACCDB_SNAPSHOT_WRITE_REPLACED : FD_ACCDB_SNAPSHOT_WRITE_IGNORED) );
+    FD_TEST( fd_accdb_lamports( accdb, root, pk_buf[ i ] )==(!(i & 1UL) ? 2000UL+i : 1000UL+i) );
+  }
+
+  /* Duplicate pubkey at the same slot spanning indices 0 and n-1 must
+     be rejected by Phase 1b without mutating any entry. */
+  for( ulong i=0UL; i<n; i++ ) {
+    slots[ i ]    = 300UL;
+    lamports[ i ] = 3000UL+i;
+  }
+  pubkeys[ n-1UL ] = pk_buf[ 0 ];
+  r = test_write_batch( accdb, SENTINEL, n, pubkeys, slots,
+                        lamports, data_lens, execs, &store );
+  FD_TEST( r.err==-1 );
+  FD_TEST( fd_accdb_lamports( accdb, root, pk_buf[ 0 ] )==2000UL );
+
+  fd_accdb_snapshot_load_end( accdb );
   test_teardown( accdb, fd );
 }
 
@@ -2982,6 +3063,9 @@ main( int     argc,
 
   FD_LOG_NOTICE(( "test_snapshot_equal_slot_rejected ..." ));
   test_snapshot_equal_slot_rejected();
+
+  FD_LOG_NOTICE(( "test_snapshot_write_batch_max ..." ));
+  test_snapshot_write_batch_max();
 
   FD_LOG_NOTICE(( "test_snapshot_chain_locked_writers_incremental ..." ));
   test_snapshot_chain_locked_writers_incremental();
