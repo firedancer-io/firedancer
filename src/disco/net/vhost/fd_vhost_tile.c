@@ -27,7 +27,7 @@
 #define FD_VHOST_EPOLL_SOCK (ULONG_MAX-1UL)
 #include "generated/fd_vhost_tile_seccomp.h"
 
-#define FD_VHOST_TX_FLUSH_TIMEOUT_NS      (  20000L)
+#define FD_VHOST_TX_FLUSH_TIMEOUT_NS      (   1500L)
 #define FD_VHOST_LO_TX_TIMEOUT_NS         ( 500000L)
 #define FD_VHOST_HOUSEKEEPING_INTERVAL_NS (1000000L)
 
@@ -231,7 +231,7 @@ after_credit( fd_vhost_tile_t *   ctx,
   *charge_busy |= fd_vhost_tile_poll_rx( ctx, stem );
 }
 
-static inline int
+FD_FN_UNUSED static inline int
 prevent_park( fd_vhost_tile_t * ctx ) {
   if( FD_UNLIKELY( ctx->tx_avail_published!=ctx->vhost.tx.avail_idx ) ) fd_vhost_tile_tx_flush( ctx );
   if( FD_UNLIKELY( ctx->lo_tx_cnt ) ) fd_vhost_tile_lo_tx_flush( ctx );
@@ -248,7 +248,7 @@ prevent_park( fd_vhost_tile_t * ctx ) {
   return 0;
 }
 
-static inline int
+FD_FN_UNUSED static inline int
 park_wait( fd_vhost_tile_t * ctx,
            ulong *           word,
            long              deadline,
@@ -744,8 +744,8 @@ populate_allowed_fds( fd_topo_t const *      topo,
 #define STEM_CALLBACK_AFTER_FRAG          after_frag
 #define STEM_CALLBACK_METRICS_WRITE       metrics_write
 #define STEM_CALLBACK_DURING_HOUSEKEEPING during_housekeeping
-#define STEM_CALLBACK_PREVENT_PARK        prevent_park
-#define STEM_CALLBACK_PARK_WAIT           park_wait
+#define STEM_NEVER_PARK                   1
+#define STEM_STICKY_POLL_MAX              (FD_VHOST_BATCH_SIZE)
 #define STEM_BURST                        (FD_VHOST_BATCH_SIZE+1UL)
 #define STEM_LAZY                         270000UL
 #include "../../stem/fd_stem.c"
