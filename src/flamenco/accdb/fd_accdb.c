@@ -3348,7 +3348,7 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
                                uchar *             results ) {
 #define CHAIN_LOCKED (UINT_MAX-1U)
 
-  FD_TEST( cnt>0UL && cnt<=8UL );
+  FD_TEST( cnt>0UL && cnt<=FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX );
 
   int incremental = fork_id.val!=USHORT_MAX;
 
@@ -3382,7 +3382,7 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
 
   /* Phase 1: compute hashes and prefetch chain heads. */
 
-  ulong hashes[ 8 ];
+  ulong hashes[ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
   for( ulong i=0UL; i<cnt; i++ ) {
     hashes[ i ] = fd_hash32( pubkeys[ i ], seed ) & chain_msk;
     __builtin_prefetch( &accdb->acc_map[ hashes[ i ] ], 1, 1 );
@@ -3400,9 +3400,22 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
     }
   }
 
-  fd_accdb_accmeta_t * acquired[ 8 ];
+  fd_accdb_accmeta_t * acquired[ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
   if( FD_UNLIKELY( !acc_pool_acquire_batch( accdb->acc_pool_join, cnt, acquired ) ) ) {
     FD_LOG_ERR(( "accounts database ran out of space during snapshot loading, increase [accounts.max_accounts], current value is %lu", acc_pool_ele_max( accdb->acc_pool_join ) ));
+  }
+
+  /* Phase 1c: prefetch acquired accmetas for write (RFO) and
+     speculatively prefetch the first chain node of non-empty buckets
+     before Phase 2 serializes on per-chain CAS locks.  Valid pool
+     indices are < max_accounts < UINT_MAX, so both empty (UINT_MAX)
+     and locked (CHAIN_LOCKED) buckets fail h<CHAIN_LOCKED. */
+  for( ulong i=0UL; i<cnt; i++ ) {
+    __builtin_prefetch( acquired[ i ], 1, 1 );
+    uint h = FD_VOLATILE_CONST( accdb->acc_map[ hashes[ i ] ] );
+    if( h<CHAIN_LOCKED ) {
+      __builtin_prefetch( &accdb->acc_pool[ h ], 0, 1 );
+    }
   }
 
   /* Phase 2: walk and commit under the account chain lock. */
