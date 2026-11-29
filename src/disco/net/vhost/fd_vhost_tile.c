@@ -12,6 +12,7 @@
 #include "../../topo/fd_topo.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <stdlib.h>
@@ -23,6 +24,7 @@
 
 #include "../../sleep/fd_sleep.h"
 #include "../../../util/pod/fd_pod_format.h"
+#include "../../../util/shmem/fd_shmem_private.h"
 #define FD_VHOST_PEEK_FLAGS (MSG_PEEK|MSG_DONTWAIT)
 #define FD_VHOST_EPOLL_SOCK (ULONG_MAX-1UL)
 #include "generated/fd_vhost_tile_seccomp.h"
@@ -40,6 +42,8 @@ struct __attribute__((aligned(64UL))) fd_vhost_tile {
   uint            tx_free_head;
   uint            tx_free_tail;
   ushort          tx_desc_frame_sz[ FD_VHOST_QUEUE_DEPTH_MAX ];
+  ushort          tx_desc_next    [ FD_VHOST_QUEUE_DEPTH_MAX ];
+  uchar           tx_desc_chained [ FD_VHOST_QUEUE_DEPTH_MAX ];
   ushort          tx_avail_published;
   long            tx_flush_timeout_ticks;
   long            tx_flush_deadline_ticks;
@@ -105,6 +109,11 @@ fd_vhost_tile_poll_tx( fd_vhost_tile_t * ctx ) {
     uint const desc_idx = elem.id & mask;
     ctx->tx_free_ring[ ctx->tx_free_head & mask ] = (ushort)desc_idx;
     ctx->tx_free_head++;
+    if( ctx->tx_desc_chained[ desc_idx ] ) {
+      ctx->tx_desc_chained[ desc_idx ] = 0U;
+      ctx->tx_free_ring[ ctx->tx_free_head & mask ] = ctx->tx_desc_next[ desc_idx ];
+      ctx->tx_free_head++;
+    }
     comp_bytes += ctx->tx_desc_frame_sz[ desc_idx ];
     comp_cnt++;
     last++;
@@ -285,10 +294,11 @@ before_frag( fd_vhost_tile_t * ctx,
 
   if( !fd_net_tx_select( &ctx->net, sig ) ) return 1;
 
-  fd_net_tx_route_t const * route = &ctx->net.tx_route;
-  if( FD_UNLIKELY( !route->use_loopback && 0U==tx_free_cnt( ctx ) ) ) {
+  fd_net_tx_route_t const * route    = &ctx->net.tx_route;
+  uint const                min_desc = ctx->net.in_dcache_ctx[ in_idx ].pay_base ? 2U : 1U;
+  if( FD_UNLIKELY( !route->use_loopback && tx_free_cnt( ctx )<min_desc ) ) {
     fd_vhost_tile_poll_tx( ctx );
-    if( FD_UNLIKELY( 0U==tx_free_cnt( ctx ) ) ) {
+    if( FD_UNLIKELY( tx_free_cnt( ctx )<min_desc ) ) {
       ctx->metrics.tx_no_buffer_cnt++;
       return 1;
     }
@@ -305,15 +315,15 @@ during_frag( fd_vhost_tile_t * ctx,
              ulong             chunk,
              ulong             frame_sz,
              ulong             ctl ) {
-  (void)seq; (void)sig; (void)ctl;
-  fd_net_in_frag_validate( &ctx->net, in_idx, chunk, frame_sz );
+  (void)seq; (void)sig;
+  fd_net_in_frag_validate_ctl( &ctx->net, in_idx, chunk, frame_sz, ctl );
 
   if( FD_UNLIKELY( fd_net_iproute_msg_stage( &ctx->net, in_idx, chunk, frame_sz ) ) ) return;
 
   fd_vhost_vring_t const * tx = &ctx->vhost.tx;
   uint const desc_idx = ctx->tx_free_ring[ ctx->tx_free_tail & tx->mask ];
   uchar *    dst      = fd_vhost_buf_ptr( tx, desc_idx ) + ctx->vhost.virtio_hdr_sz;
-  fd_net_tx_pkt_cpy( &ctx->net, dst, chunk, frame_sz, in_idx );
+  fd_net_tx_pkt_stage( &ctx->net, dst, chunk, frame_sz, ctl, in_idx );
 }
 
 static void
@@ -355,10 +365,14 @@ after_frag( fd_vhost_tile_t *   ctx,
   uchar *     buf      = fd_vhost_buf_ptr( tx, desc_idx );
   uchar *     frame    = buf + hdr_sz;
 
+  if( FD_UNLIKELY( ctx->net.tx_split.is_split<0 ) ) {
+    FD_LOG_ERR(( "corrupt split tx descriptor on in_idx=%lu", in_idx ));
+  }
   if( FD_UNLIKELY( !fd_net_tx_pkt_prep( &ctx->net, frame, &frame_sz, in_idx ) ) ) return;
   if( FD_UNLIKELY( ctx->net.tx_route.routing_failure ) ) return;
 
   if( FD_UNLIKELY( ctx->net.tx_route.use_loopback ) ) {
+    fd_net_tx_split_linearize( &ctx->net, frame );
     fd_eth_hdr_t const * eth_hdr   = (fd_eth_hdr_t const *)frame;
     fd_ip4_hdr_t const * ip4       = (fd_ip4_hdr_t const *)(eth_hdr+1);
     ulong const          ip_hdr_sz = FD_IP4_GET_LEN( *ip4 );
@@ -399,12 +413,30 @@ after_frag( fd_vhost_tile_t *   ctx,
     return;
   }
 
-  /* Submit to TX split virtqueue */
+  /* Submit to TX split virtqueue (1 descriptor or 2-descriptor chain) */
   ctx->tx_free_tail++;
   fd_memset( buf, 0, hdr_sz );
-  tx->desc[ desc_idx ].len   = (uint)(hdr_sz + frame_sz);
-  tx->desc[ desc_idx ].flags = 0U;
-  tx->desc[ desc_idx ].next  = 0U;
+  tx->desc[ desc_idx ].addr = (ulong)buf;
+  if( ctx->net.tx_split.is_split ) {
+    uint const pay_desc_idx = ctx->tx_free_ring[ ctx->tx_free_tail & tx->mask ];
+    ctx->tx_free_tail++;
+    tx->desc[ desc_idx ].len   = (uint)(hdr_sz + ctx->net.tx_split.hdr_sz);
+    tx->desc[ desc_idx ].flags = FD_VHOST_VRING_DESC_F_NEXT;
+    tx->desc[ desc_idx ].next  = (ushort)pay_desc_idx;
+
+    tx->desc[ pay_desc_idx ].addr  = (ulong)ctx->net.tx_split.payload;
+    tx->desc[ pay_desc_idx ].len   = (uint)ctx->net.tx_split.payload_sz;
+    tx->desc[ pay_desc_idx ].flags = 0U;
+    tx->desc[ pay_desc_idx ].next  = 0U;
+
+    ctx->tx_desc_chained[ desc_idx ] = 1U;
+    ctx->tx_desc_next   [ desc_idx ] = (ushort)pay_desc_idx;
+  } else {
+    tx->desc[ desc_idx ].len         = (uint)(hdr_sz + frame_sz);
+    tx->desc[ desc_idx ].flags       = 0U;
+    tx->desc[ desc_idx ].next        = 0U;
+    ctx->tx_desc_chained[ desc_idx ] = 0U;
+  }
   ctx->tx_desc_frame_sz[ desc_idx ] = (ushort)frame_sz;
 
   tx->avail->ring[ tx->avail_idx & tx->mask ] = (ushort)desc_idx;
@@ -412,7 +444,7 @@ after_frag( fd_vhost_tile_t *   ctx,
   ctx->net.metrics.tx_gre_cnt += (ulong)ctx->net.tx_route.use_gre;
 
   ushort const pending = (ushort)(tx->avail_idx - ctx->tx_avail_published);
-  if( pending>=FD_VHOST_BATCH_SIZE || 0U==tx_free_cnt( ctx ) ) {
+  if( pending>=FD_VHOST_BATCH_SIZE || tx_free_cnt( ctx )<2U ) {
     fd_vhost_tile_tx_flush( ctx );
   } else if( pending==1U ) {
     ctx->tx_flush_deadline_ticks = fd_tickcount() + ctx->tx_flush_timeout_ticks;
@@ -494,12 +526,12 @@ fd_vhost_tile_lo_tx_socket( void ) {
   return sock;
 }
 
-static ulong
+FD_FN_UNUSED static ulong
 scratch_align( void ) {
   return FD_VHOST_PAGE_SZ;
 }
 
-static ulong
+FD_FN_UNUSED static ulong
 scratch_footprint( fd_topo_tile_t const * tile ) {
   ulong layout = FD_LAYOUT_INIT;
   layout = FD_LAYOUT_APPEND( layout, alignof(fd_vhost_tile_t), sizeof(fd_vhost_tile_t) );
@@ -522,7 +554,7 @@ fd_vhost_tile_fib4_join( fd_fib4_t *            out,
   return fd_fib4_join( out, main_table ? main_mem : local_mem );
 }
 
-static void
+FD_FN_UNUSED static void
 privileged_init( fd_topo_t const *      topo,
                  fd_topo_tile_t const * tile ) {
   (void)fd_net_sock_init;
@@ -530,17 +562,55 @@ privileged_init( fd_topo_t const *      topo,
   fd_memset( ctx, 0, sizeof(*ctx) );
   fd_cstr_ncpy( ctx->socket_path, tile->vhost.socket_path, sizeof(ctx->socket_path) );
 
-  /* Connect to vhost-user backend (VPP) before entering sandbox */
-  if( FD_UNLIKELY( 0!=fd_vhost_connect( &ctx->vhost,
-                                        ctx->socket_path,
-                                        tile->vhost.rx_queue_size,
-                                        tile->vhost.tx_queue_size ) ) ) {
-    FD_LOG_ERR(( "fd_vhost_connect(`%s`) failed (%i-%s)",
-                 ctx->socket_path, errno, fd_io_strerror( errno ) ));
+  /* Register optional `shred_pay` workspace in VHOST_USER_SET_MEM_TABLE
+     so the vhost-user backend (e.g. VPP) can gather shared UDP payloads
+     directly via 2-descriptor virtqueue chains without copying.  Note
+     that VPP mmaps every SET_MEM_TABLE region FD with PROT_READ|PROT_WRITE,
+     so the file descriptor passed over SCM_RIGHTS must be opened O_RDWR
+     even though this tile's own mapping of shred_pay is PROT_READ. */
+  fd_vhost_ext_mem_t ext_mem[ 1 ];
+  ulong              ext_mem_cnt = 0UL;
+  int                pay_fd      = -1;
+  ulong const shred_pay_obj_id = fd_pod_query_ulong( topo->props, "shred_pay", ULONG_MAX );
+  if( shred_pay_obj_id!=ULONG_MAX ) {
+    fd_topo_wksp_t const * pay_wksp = &topo->workspaces[ topo->objs[ shred_pay_obj_id ].wksp_id ];
+    FD_TEST( NULL!=pay_wksp->wksp );
+    char wksp_name[ PATH_MAX ];
+    FD_TEST( fd_cstr_printf_check( wksp_name, sizeof(wksp_name), NULL, "%s_%s.wksp", topo->app_name, pay_wksp->name ) );
+    char wksp_path[ FD_SHMEM_PRIVATE_PATH_BUF_MAX ];
+    fd_shmem_private_path( wksp_name, pay_wksp->page_sz, wksp_path );
+    pay_fd = open( wksp_path, O_RDWR|O_CLOEXEC );
+    if( FD_UNLIKELY( pay_fd<0 ) ) {
+      FD_LOG_ERR(( "open(`%s`,O_RDWR) for vhost shred_pay failed (%i-%s)",
+                   wksp_path, errno, fd_io_strerror( errno ) ));
+    }
+    ulong const pay_wksp_sz = pay_wksp->page_cnt * pay_wksp->page_sz;
+    ext_mem[ 0 ] = (fd_vhost_ext_mem_t) {
+      .guest_phys_addr = (ulong)pay_wksp->wksp,
+      .memory_size     = pay_wksp_sz,
+      .userspace_addr  = (ulong)pay_wksp->wksp,
+      .mmap_offset     = 0UL,
+      .fd              = pay_fd,
+    };
+    ext_mem_cnt = 1UL;
   }
-  FD_LOG_NOTICE(( "vhost-user connected to `%s` (rx=%u tx=%u features=0x%lx hdr=%luB)",
+
+  /* Connect to vhost-user backend (VPP) before entering sandbox */
+  int const conn_rc  = fd_vhost_connect_ext( &ctx->vhost,
+                                             ctx->socket_path,
+                                             tile->vhost.rx_queue_size,
+                                             tile->vhost.tx_queue_size,
+                                             ext_mem,
+                                             ext_mem_cnt );
+  int const conn_err = errno;
+  if( pay_fd>=0 ) close( pay_fd );
+  if( FD_UNLIKELY( 0!=conn_rc ) ) {
+    FD_LOG_ERR(( "fd_vhost_connect(`%s`) failed (%i-%s)",
+                 ctx->socket_path, conn_err, fd_io_strerror( conn_err ) ));
+  }
+  FD_LOG_NOTICE(( "vhost-user connected to `%s` (rx=%u tx=%u features=0x%lx hdr=%luB ext_regions=%lu)",
                   ctx->socket_path, tile->vhost.rx_queue_size, tile->vhost.tx_queue_size,
-                  ctx->vhost.features, ctx->vhost.virtio_hdr_sz ));
+                  ctx->vhost.features, ctx->vhost.virtio_hdr_sz, ext_mem_cnt ));
 
   /* Initialize free TX descriptor stack */
   for( uint i=0U; i<tile->vhost.tx_queue_size; i++ ) {
@@ -584,7 +654,7 @@ privileged_init( fd_topo_t const *      topo,
   }
 }
 
-static void
+FD_FN_UNUSED static void
 unprivileged_init( fd_topo_t const *      topo,
                    fd_topo_tile_t const * tile ) {
   (void)fd_net_sock_init;
@@ -652,13 +722,14 @@ unprivileged_init( fd_topo_t const *      topo,
       ctx->net.in_kind[ i ] = FD_NET_IN_KIND_IPROUTE;
     } else {
       ctx->net.in_kind[ i ] = FD_NET_IN_KIND_TX;
-      if( FD_UNLIKELY( link->mtu!=FD_NET_MTU ) ) {
-        FD_LOG_ERR(( "vhost tile in link %s MTU %lu, expected %lu", link->name, link->mtu, (ulong)FD_NET_MTU ));
+      if( FD_UNLIKELY( !fd_net_in_link_mtu_ok( link ) ) ) {
+        FD_LOG_ERR(( "vhost tile in link %s MTU %lu invalid", link->name, link->mtu ));
       }
     }
     ctx->net.in_dcache_ctx[ i ].wksp_base = topo->workspaces[ topo->objs[ link->dcache_obj_id ].wksp_id ].wksp;
     ctx->net.in_dcache_ctx[ i ].chunk0    = fd_dcache_compact_chunk0( ctx->net.in_dcache_ctx[ i ].wksp_base, link->dcache );
     ctx->net.in_dcache_ctx[ i ].wmark     = fd_dcache_compact_wmark(  ctx->net.in_dcache_ctx[ i ].wksp_base, link->dcache, link->mtu );
+    fd_net_in_shred_pay_init( &ctx->net.in_dcache_ctx[ i ], topo, link );
   }
 
   /* Join fib4 tables */
@@ -696,7 +767,7 @@ unprivileged_init( fd_topo_t const *      topo,
   }
 }
 
-static ulong
+FD_FN_UNUSED static ulong
 populate_allowed_seccomp( fd_topo_t const *      topo,
                           fd_topo_tile_t const * tile,
                           ulong                  out_cnt,
@@ -714,7 +785,7 @@ populate_allowed_seccomp( fd_topo_t const *      topo,
   return sock_filter_policy_fd_vhost_tile_instr_cnt;
 }
 
-static ulong
+FD_FN_UNUSED static ulong
 populate_allowed_fds( fd_topo_t const *      topo,
                       fd_topo_tile_t const * tile,
                       ulong                  out_fds_cnt,
@@ -752,6 +823,7 @@ populate_allowed_fds( fd_topo_t const *      topo,
 #define STEM_LAZY                         270000UL
 #include "../../stem/fd_stem.c"
 
+#ifndef FD_TILE_TEST
 fd_topo_run_tile_t fd_tile_vhost = {
   .name                     = "vhost",
   .populate_allowed_seccomp = populate_allowed_seccomp,
@@ -762,3 +834,4 @@ fd_topo_run_tile_t fd_tile_vhost = {
   .unprivileged_init        = unprivileged_init,
   .run                      = stem_run,
 };
+#endif

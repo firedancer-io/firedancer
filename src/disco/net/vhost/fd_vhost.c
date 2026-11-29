@@ -33,7 +33,7 @@ typedef struct fd_vhost_mem_region fd_vhost_mem_region_t;
 struct __attribute__((packed)) fd_vhost_mem_table {
   uint                  nregions;
   uint                  padding;
-  fd_vhost_mem_region_t regions[1];
+  fd_vhost_mem_region_t regions[ 1UL + FD_VHOST_EXT_MEM_MAX ];
 };
 typedef struct fd_vhost_mem_table fd_vhost_mem_table_t;
 
@@ -226,10 +226,12 @@ vhost_setup_vring( int                      sock_fd,
 }
 
 int
-fd_vhost_connect( fd_vhost_t * vhost,
-                  char const * socket_path,
-                  uint         rx_depth,
-                  uint         tx_depth ) {
+fd_vhost_connect_ext( fd_vhost_t *               vhost,
+                      char const *               socket_path,
+                      uint                       rx_depth,
+                      uint                       tx_depth,
+                      fd_vhost_ext_mem_t const * ext_mem,
+                      ulong                      ext_mem_cnt ) {
   memset( vhost, 0, sizeof(*vhost) );
   vhost->sock_fd    = -1;
   vhost->rx.kick_fd = -1;
@@ -239,9 +241,16 @@ fd_vhost_connect( fd_vhost_t * vhost,
 
   if( FD_UNLIKELY( !socket_path || !socket_path[0] ||
                    !fd_uint_is_pow2( rx_depth ) || rx_depth<FD_VHOST_QUEUE_DEPTH_MIN || rx_depth>FD_VHOST_QUEUE_DEPTH_MAX ||
-                   !fd_uint_is_pow2( tx_depth ) || tx_depth<FD_VHOST_QUEUE_DEPTH_MIN || tx_depth>FD_VHOST_QUEUE_DEPTH_MAX ) ) {
+                   !fd_uint_is_pow2( tx_depth ) || tx_depth<FD_VHOST_QUEUE_DEPTH_MIN || tx_depth>FD_VHOST_QUEUE_DEPTH_MAX ||
+                   ext_mem_cnt>FD_VHOST_EXT_MEM_MAX || (ext_mem_cnt && !ext_mem) ) ) {
     errno = EINVAL;
     return -1;
+  }
+  for( ulong i=0UL; i<ext_mem_cnt; i++ ) {
+    if( FD_UNLIKELY( ext_mem[ i ].fd<0 || !ext_mem[ i ].memory_size || !ext_mem[ i ].userspace_addr ) ) {
+      errno = EINVAL;
+      return -1;
+    }
   }
 
   /* 1. Connect to the vhost-user backend Unix domain socket */
@@ -341,18 +350,30 @@ fd_vhost_connect( fd_vhost_t * vhost,
     int err = errno; close( mem_fd ); errno = err; goto fail;
   }
 
-  /* 4. Share memfd region with backend (guest_phys_addr == userspace_addr == shm) */
-  fd_vhost_mem_table_t mem_tbl = {
-    .nregions = 1U,
-    .padding  = 0U,
-    .regions  = {{
-      .guest_phys_addr = (ulong)shm,
-      .memory_size     = shm_sz,
-      .userspace_addr  = (ulong)shm,
-      .mmap_offset     = 0UL,
-    }},
+  /* 4. Share memfd + optional external regions with backend */
+  ulong const nregions = 1UL + ext_mem_cnt;
+  fd_vhost_mem_table_t mem_tbl;
+  memset( &mem_tbl, 0, sizeof(mem_tbl) );
+  mem_tbl.nregions   = (uint)nregions;
+  mem_tbl.regions[0] = (fd_vhost_mem_region_t) {
+    .guest_phys_addr = (ulong)shm,
+    .memory_size     = shm_sz,
+    .userspace_addr  = (ulong)shm,
+    .mmap_offset     = 0UL,
   };
-  int send_rc = vhost_send_msg( sock_fd, FD_VHOST_USER_SET_MEM_TABLE, &mem_tbl, sizeof(mem_tbl), &mem_fd, 1UL );
+  int mem_fds[ 1UL + FD_VHOST_EXT_MEM_MAX ];
+  mem_fds[ 0 ] = mem_fd;
+  for( ulong i=0UL; i<ext_mem_cnt; i++ ) {
+    mem_tbl.regions[ 1UL + i ] = (fd_vhost_mem_region_t) {
+      .guest_phys_addr = ext_mem[ i ].guest_phys_addr,
+      .memory_size     = ext_mem[ i ].memory_size,
+      .userspace_addr  = ext_mem[ i ].userspace_addr,
+      .mmap_offset     = ext_mem[ i ].mmap_offset,
+    };
+    mem_fds[ 1UL + i ] = ext_mem[ i ].fd;
+  }
+  uint const mem_tbl_sz = (uint)(offsetof( fd_vhost_mem_table_t, regions ) + nregions * sizeof(fd_vhost_mem_region_t));
+  int send_rc = vhost_send_msg( sock_fd, FD_VHOST_USER_SET_MEM_TABLE, &mem_tbl, mem_tbl_sz, mem_fds, nregions );
   int send_err = errno;
   close( mem_fd ); /* Mapping stays valid in both processes */
   if( FD_UNLIKELY( 0!=send_rc ) ) { errno = send_err; goto fail; }

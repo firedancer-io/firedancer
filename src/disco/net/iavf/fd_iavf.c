@@ -1202,11 +1202,12 @@ fail:
 }
 
 int
-fd_iavf_vfio_dma_map( fd_iavf_vfio_t * vfio,
-                      void *           memory,
-                      ulong            memory_sz,
-                      ulong            iova ) {
-  if( FD_UNLIKELY( NULL==vfio || vfio->container_fd<0 || NULL==memory || 0==memory_sz || 0==vfio->iova_pgsizes ) ) {
+fd_iavf_vfio_dma_map_flags( fd_iavf_vfio_t * vfio,
+                            void *           memory,
+                            ulong            memory_sz,
+                            ulong            iova,
+                            uint             flags ) {
+  if( FD_UNLIKELY( NULL==vfio || vfio->container_fd<0 || NULL==memory || 0==memory_sz || 0==vfio->iova_pgsizes || 0U==flags ) ) {
     errno = EINVAL;
     return -1;
   }
@@ -1225,7 +1226,7 @@ fd_iavf_vfio_dma_map( fd_iavf_vfio_t * vfio,
 
   struct vfio_iommu_type1_dma_map dma_map = {
     .argsz = sizeof(dma_map),
-    .flags = VFIO_DMA_MAP_FLAG_READ|VFIO_DMA_MAP_FLAG_WRITE,
+    .flags = flags,
     .vaddr = (ulong)memory,
     .iova  = iova,
     .size  = memory_sz
@@ -1237,6 +1238,14 @@ fd_iavf_vfio_dma_map( fd_iavf_vfio_t * vfio,
     return -1;
   }
   return 0;
+}
+
+int
+fd_iavf_vfio_dma_map( fd_iavf_vfio_t * vfio,
+                      void *           memory,
+                      ulong            memory_sz,
+                      ulong            iova ) {
+  return fd_iavf_vfio_dma_map_flags( vfio, memory, memory_sz, iova, VFIO_DMA_MAP_FLAG_READ|VFIO_DMA_MAP_FLAG_WRITE );
 }
 
 static inline uint

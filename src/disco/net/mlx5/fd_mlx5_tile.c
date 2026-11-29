@@ -141,6 +141,8 @@ struct __attribute__((aligned(64UL))) fd_mlx5_tile {
   ulong           netdev_seq; /* netdev_shared seqlock value of the net.router.netdev_tbl copy */
   uint            prepared;
   uint            lkey;
+  uint            pay_lkey;
+  ulong           pay_wksp_iova;
   fd_uverbs_ctx_t uverbs;
 
   /* RX */
@@ -188,6 +190,7 @@ fd_mlx5_queue_footprint( uint rx_depth,
   layout = FD_LAYOUT_APPEND( layout, FD_MLX5_PAGE_SZ, tx_depth*sizeof(fd_mlx5_sq_wqe_t) );
   layout = FD_LAYOUT_APPEND( layout, FD_MLX5_PAGE_SZ, rx_depth*sizeof(uint)             );
   layout = FD_LAYOUT_APPEND( layout, FD_MLX5_PAGE_SZ, tx_depth*sizeof(uint)             );
+  layout = FD_LAYOUT_APPEND( layout, FD_MLX5_PAGE_SZ, tx_depth*sizeof(uchar)            );
   layout = FD_LAYOUT_APPEND( layout, FD_MLX5_PAGE_SZ, FD_MLX5_PAGE_SZ                   );
   return FD_LAYOUT_FINI( layout, FD_MLX5_PAGE_SZ );
 }
@@ -214,6 +217,7 @@ fd_mlx5_hw_join_queues( fd_mlx5_tile_t * ctx,
   fd_mlx5_sq_wqe_t * sq               = FD_SCRATCH_ALLOC_APPEND( queue, FD_MLX5_PAGE_SZ, tx_depth*sizeof(fd_mlx5_sq_wqe_t) );
   uint *             rq_wqe_buf_chunk = FD_SCRATCH_ALLOC_APPEND( queue, FD_MLX5_PAGE_SZ, rx_depth*sizeof(uint)             );
   uint *             sq_wqe_frame_sz  = FD_SCRATCH_ALLOC_APPEND( queue, FD_MLX5_PAGE_SZ, tx_depth*sizeof(uint)             );
+  uchar *            sq_wqe_extra_bb  = FD_SCRATCH_ALLOC_APPEND( queue, FD_MLX5_PAGE_SZ, tx_depth*sizeof(uchar)            );
   uchar *            control          = FD_SCRATCH_ALLOC_APPEND( queue, FD_MLX5_PAGE_SZ, FD_MLX5_PAGE_SZ                   );
   FD_TEST( FD_SCRATCH_ALLOC_FINI( queue, FD_MLX5_PAGE_SZ )==(ulong)queue_memory+queue_footprint );
 
@@ -235,6 +239,7 @@ fd_mlx5_hw_join_queues( fd_mlx5_tile_t * ctx,
   ctx->tx_qp.tx_cq           = &ctx->tx_cq;
   ctx->tx_qp.depth           = tx_depth;
   ctx->tx_qp.sq_wqe_frame_sz = sq_wqe_frame_sz;
+  ctx->tx_qp.sq_wqe_extra_bb = sq_wqe_extra_bb;
   ctx->tx_qp.control         = (fd_mlx5_qp_control_t *)(control+2UL*sizeof(fd_mlx5_cq_control_t)+sizeof(fd_mlx5_rwq_control_t));
   return ctx;
 }
@@ -316,6 +321,51 @@ fd_mlx5_hw_init_sq_wqe( fd_mlx5_sq_wqe_t * wqe,
   return 1;
 }
 
+static inline int
+fd_mlx5_hw_init_sq_wqe_split( fd_mlx5_sq_wqe_t * wqe0,
+                              fd_mlx5_sq_wqe_t * wqe1,
+                              uint               sq_idx,
+                              uint               qpn,
+                              void const *       hdr_frame,
+                              ulong              hdr_iova,
+                              ulong              hdr_sz,
+                              uint               hdr_lkey,
+                              ulong              pay_iova,
+                              ulong              pay_sz,
+                              uint               pay_lkey,
+                              ulong              inline_hdr_sz ) {
+  if( FD_UNLIKELY( !hdr_sz || !pay_sz || hdr_sz>UINT_MAX || pay_sz>UINT_MAX ||
+                   qpn>0xffffffU || inline_hdr_sz>=hdr_sz || inline_hdr_sz>18UL ||
+                   hdr_iova>ULONG_MAX-inline_hdr_sz || (inline_hdr_sz && !wqe1) ) ) return 0;
+  fd_memset( wqe0, 0, sizeof(*wqe0) );
+  if( inline_hdr_sz ) fd_memset( wqe1, 0, sizeof(*wqe1) );
+
+  uint const  wqe_seg_cnt       = inline_hdr_sz ? 5U : 4U;
+  ulong const wqe_data_seg0_off = inline_hdr_sz ? 48UL : 32UL;
+
+  fd_mlx5_hw_wqe_ctrl_seg_t * wqe_ctrl_seg  = (fd_mlx5_hw_wqe_ctrl_seg_t *)wqe0;
+  fd_mlx5_hw_wqe_eth_seg_t *  wqe_eth_seg   = (fd_mlx5_hw_wqe_eth_seg_t *)(wqe0->bytes+sizeof(*wqe_ctrl_seg));
+  fd_mlx5_hw_wqe_data_seg_t * wqe_data_seg0 = (fd_mlx5_hw_wqe_data_seg_t *)(wqe0->bytes+wqe_data_seg0_off);
+  fd_mlx5_hw_wqe_data_seg_t * wqe_data_seg1 = inline_hdr_sz
+                                              ? (fd_mlx5_hw_wqe_data_seg_t *)wqe1->bytes
+                                              : (fd_mlx5_hw_wqe_data_seg_t *)(wqe0->bytes+48UL);
+
+  wqe_ctrl_seg->opmod_idx_opcode = fd_uint_bswap( ((sq_idx & 0xffffU)<<8) | FD_MLX5_SQ_SEND_PKT );
+  wqe_ctrl_seg->qpn_ds           = fd_uint_bswap( (qpn<<8) | wqe_seg_cnt );
+
+  wqe_eth_seg->inline_hdr_sz = fd_ushort_bswap( (ushort)inline_hdr_sz );
+  if( inline_hdr_sz ) fd_memcpy( wqe_eth_seg->inline_hdr, hdr_frame, inline_hdr_sz );
+
+  wqe_data_seg0->byte_cnt = fd_uint_bswap( (uint)(hdr_sz-inline_hdr_sz) );
+  wqe_data_seg0->lkey     = fd_uint_bswap( hdr_lkey );
+  wqe_data_seg0->addr     = fd_ulong_bswap( hdr_iova+inline_hdr_sz );
+
+  wqe_data_seg1->byte_cnt = fd_uint_bswap( (uint)pay_sz );
+  wqe_data_seg1->lkey     = fd_uint_bswap( pay_lkey );
+  wqe_data_seg1->addr     = fd_ulong_bswap( pay_iova );
+  return 1;
+}
+
 static inline void
 fd_mlx5_hw_init_rq_wqe( fd_mlx5_rq_wqe_t * wqe,
                         ulong              frame_iova,
@@ -367,7 +417,45 @@ fd_mlx5_hw_sq_enqueue( fd_mlx5_tile_t * ctx,
     return -1;
   }
   tx_qp->sq_wqe_frame_sz[ sq_idx & (tx_qp->depth-1U) ] = frame_sz;
+  if( tx_qp->sq_wqe_extra_bb ) tx_qp->sq_wqe_extra_bb[ sq_idx & (tx_qp->depth-1U) ] = 0U;
+  tx_qp->sq_last_wqe_extra_bb = 0U;
   tx_qp->sq_prod++;
+  return 0;
+}
+
+static inline int
+fd_mlx5_hw_sq_enqueue_split( fd_mlx5_tile_t * ctx,
+                             uint             hdr_sz,
+                             ulong            pay_iova,
+                             uint             pay_sz,
+                             uint             frame_sz ) {
+  fd_mlx5_tx_qp_t * tx_qp      = &ctx->tx_qp;
+  uint const        extra_bb   = tx_qp->tx_inline_hdr_sz ? 1U : 0U;
+  uint const        wqebb_cnt  = 1U + extra_bb;
+  uint const        outstanding = tx_qp->sq_prod-tx_qp->sq_cons;
+  if( FD_UNLIKELY( outstanding+wqebb_cnt>tx_qp->depth ) ) {
+    errno = ENOSPC;
+    return -1;
+  }
+
+  uint const  sq_idx     = tx_qp->sq_prod;
+  uint const  mask       = tx_qp->depth-1U;
+  uint const  chunk      = fd_mlx5_tile_tx_chunk( ctx, sq_idx );
+  ulong const frame_iova = (ulong)chunk<<FD_CHUNK_LG_SZ;
+  fd_mlx5_sq_wqe_t * wqe0 = tx_qp->sq+(sq_idx & mask);
+  fd_mlx5_sq_wqe_t * wqe1 = extra_bb ? (tx_qp->sq+((sq_idx+1U) & mask)) : NULL;
+  if( FD_UNLIKELY( !fd_mlx5_hw_init_sq_wqe_split( wqe0, wqe1, sq_idx, tx_qp->qpn,
+                                                  fd_chunk_to_laddr( ctx->net.pkt_buf_wksp_base, chunk ),
+                                                  frame_iova, hdr_sz, ctx->lkey,
+                                                  pay_iova, pay_sz, ctx->pay_lkey,
+                                                  tx_qp->tx_inline_hdr_sz ) ) ) {
+    errno = EINVAL;
+    return -1;
+  }
+  tx_qp->sq_wqe_frame_sz[ sq_idx & mask ] = frame_sz;
+  if( tx_qp->sq_wqe_extra_bb ) tx_qp->sq_wqe_extra_bb[ sq_idx & mask ] = (uchar)extra_bb;
+  tx_qp->sq_last_wqe_extra_bb = (uchar)extra_bb;
+  tx_qp->sq_prod += wqebb_cnt;
   return 0;
 }
 
@@ -507,22 +595,37 @@ fd_mlx5_hw_poll_tx_cq( fd_mlx5_tx_qp_t * tx_qp,
   uint const sq_cons_idx = tx_qp->sq_cons;
   uint const wqe_counter = (uint)fd_ushort_bswap( tx_cqe->wqe_counter );
   uint const outstanding = tx_qp->sq_posted-sq_cons_idx;
-  uint const comp_cnt    = (uint)(ushort)(wqe_counter-sq_cons_idx)+1U;
 
-  if( FD_UNLIKELY( !outstanding || outstanding>tx_qp->depth || comp_cnt>outstanding ) ) {
+  if( FD_UNLIKELY( !outstanding || outstanding>tx_qp->depth ) ) {
     errno = EPROTO;
     return -1;
   }
 
-  *comp_bytes = 0UL;
-  for( uint i=0U; i<comp_cnt; i++ ) {
-    *comp_bytes += tx_qp->sq_wqe_frame_sz[ (sq_cons_idx+i) & (tx_qp->depth-1U) ];
+  uint const mask        = tx_qp->depth-1U;
+  uint       cur         = sq_cons_idx;
+  uint       bb_consumed = 0U;
+  uint       pkt_cnt     = 0U;
+  ulong      bytes       = 0UL;
+  for(;;) {
+    uint const extra  = tx_qp->sq_wqe_extra_bb ? (uint)tx_qp->sq_wqe_extra_bb[ cur & mask ] : 0U;
+    uint const wqebbs = 1U + extra;
+    if( FD_UNLIKELY( bb_consumed+wqebbs>outstanding ) ) {
+      errno = EPROTO;
+      return -1;
+    }
+    bytes       += tx_qp->sq_wqe_frame_sz[ cur & mask ];
+    pkt_cnt     += 1U;
+    bb_consumed += wqebbs;
+    if( ((cur & 0xffffU)==wqe_counter) || (((cur+extra) & 0xffffU)==wqe_counter) ) break;
+    cur += wqebbs;
   }
-  tx_qp->sq_cons  = sq_cons_idx+comp_cnt;
+
+  *comp_bytes     = bytes;
+  tx_qp->sq_cons  = sq_cons_idx+bb_consumed;
   tx_cq->cons_idx = cq_cons_idx+1U;
   FD_COMPILER_MFENCE();
   FD_VOLATILE( tx_cq->control->consumer_idx ) = fd_uint_bswap( (cq_cons_idx+1U) & FD_MLX5_CQ_CONS_IDX_MASK );
-  return (int)comp_cnt;
+  return (int)pkt_cnt;
 }
 
 static inline void
@@ -530,7 +633,7 @@ fd_mlx5_tile_sq_flush( fd_mlx5_tile_t * ctx ) {
   fd_mlx5_tx_qp_t * tx_qp = &ctx->tx_qp;
   if( FD_UNLIKELY( tx_qp->sq_posted==tx_qp->sq_prod ) ) return;
 
-  uint const         last_sq_idx = tx_qp->sq_prod-1U;
+  uint const         last_sq_idx = tx_qp->sq_prod - 1U - (uint)tx_qp->sq_last_wqe_extra_bb;
   fd_mlx5_sq_wqe_t * last_wqe    = tx_qp->sq+(last_sq_idx & (tx_qp->depth-1U));
   fd_mlx5_hw_ring_sq( tx_qp, last_wqe );
 }
@@ -776,10 +879,11 @@ before_frag( fd_mlx5_tile_t * ctx,
 
   if( !fd_net_tx_select( &ctx->net, sig ) ) return 1;
 
-  /* Drop the packet if no SQ WQE is available. */
+  /* Drop the packet if insufficient SQ WQEBBs are available. */
   fd_mlx5_tx_qp_t const * tx_qp       = &ctx->tx_qp;
   uint const              outstanding = tx_qp->sq_prod-tx_qp->sq_cons;
-  if( FD_UNLIKELY( outstanding>=tx_qp->depth ) ) {
+  uint const              needed      = (ctx->net.in_dcache_ctx[ in_idx ].pay_base && tx_qp->tx_inline_hdr_sz) ? 2U : 1U;
+  if( FD_UNLIKELY( outstanding+needed>tx_qp->depth ) ) {
     ctx->metrics.tx_no_buffer_cnt++;
     return 1;
   }
@@ -797,15 +901,15 @@ during_frag( fd_mlx5_tile_t * ctx,
              ulong            chunk,
              ulong            frame_sz,
              ulong            ctl ) {
-  (void)seq; (void)sig; (void)ctl;
-  fd_net_in_frag_validate( &ctx->net, in_idx, chunk, frame_sz );
+  (void)seq; (void)sig;
+  fd_net_in_frag_validate_ctl( &ctx->net, in_idx, chunk, frame_sz, ctl );
 
   if( FD_UNLIKELY( fd_net_iproute_msg_stage( &ctx->net, in_idx, chunk, frame_sz ) ) ) return;
 
   ulong   dst_chunk = fd_mlx5_tile_tx_chunk( ctx, ctx->tx_qp.sq_prod );
   uchar * dst       = fd_chunk_to_laddr( ctx->net.pkt_buf_wksp_base, dst_chunk );
-  /* Speculatively copy frame from in link into buffer */
-  fd_net_tx_pkt_cpy( &ctx->net, dst, chunk, frame_sz, in_idx );
+  /* Speculatively stage frame or split header from in link into buffer */
+  fd_net_tx_pkt_stage( &ctx->net, dst, chunk, frame_sz, ctl, in_idx );
 }
 
 /* after_frag applies a route update or completes and submits the staged packet */
@@ -845,12 +949,16 @@ after_frag( fd_mlx5_tile_t *    ctx,
   ulong   chunk = fd_mlx5_tile_tx_chunk( ctx, ctx->tx_qp.sq_prod );
   uchar * frame = fd_chunk_to_laddr( ctx->net.pkt_buf_wksp_base, chunk );
 
+  if( FD_UNLIKELY( ctx->net.tx_split.is_split<0 ) ) {
+    FD_LOG_ERR(( "corrupt split tx descriptor on in_idx=%lu", in_idx ));
+  }
   if( FD_UNLIKELY( !fd_net_tx_pkt_prep( &ctx->net, frame, &frame_sz, in_idx ) ) ) return;
 
   /* Packets that failed userland routing are sent on net.sock starting
      at the IPv4 header, and the kernel builds the L2 header.  The send
      is synchronous, so no WQE is posted and the chunk is reused. */
   if( FD_UNLIKELY( ctx->net.tx_route.routing_failure ) ) {
+    fd_net_tx_split_linearize( &ctx->net, frame );
     if( FD_LIKELY( fd_net_tx_sock_send( &ctx->net, frame, frame_sz ) ) ) {
       ctx->net.metrics.tx_pkt_cnt++;
       ctx->net.metrics.tx_bytes_total += frame_sz;
@@ -860,6 +968,7 @@ after_frag( fd_mlx5_tile_t *    ctx,
   }
 
   if( FD_UNLIKELY( ctx->net.tx_route.use_loopback ) ) {
+    fd_net_tx_split_linearize( &ctx->net, frame );
     fd_eth_hdr_t const * eth_hdr = (fd_eth_hdr_t const *)frame;
     fd_ip4_hdr_t const * ip4 = (fd_ip4_hdr_t const *)(eth_hdr+1);
     ulong const ip_hdr_sz = FD_IP4_GET_LEN( *ip4 );
@@ -898,16 +1007,24 @@ after_frag( fd_mlx5_tile_t *    ctx,
     return;
   }
 
-  FD_TEST( !fd_mlx5_hw_sq_enqueue( ctx, (uint)frame_sz ) );
+  if( ctx->net.tx_split.is_split ) {
+    FD_TEST( !fd_mlx5_hw_sq_enqueue_split( ctx,
+                                           ctx->net.tx_split.hdr_sz,
+                                           ctx->pay_wksp_iova + ctx->net.tx_split.payload_off,
+                                           ctx->net.tx_split.payload_sz,
+                                           (uint)frame_sz ) );
+  } else {
+    FD_TEST( !fd_mlx5_hw_sq_enqueue( ctx, (uint)frame_sz ) );
+  }
 
   ctx->net.metrics.tx_gre_cnt += (ulong)ctx->net.tx_route.use_gre;
 
   fd_mlx5_tx_qp_t * tx_qp          = &ctx->tx_qp;
   uint const        sq_pending_cnt = tx_qp->sq_prod-tx_qp->sq_posted;
 
-  if( sq_pending_cnt>=ctx->batch_size || tx_qp->sq_prod-tx_qp->sq_cons>=tx_qp->depth ) {
+  if( sq_pending_cnt>=ctx->batch_size || tx_qp->sq_prod-tx_qp->sq_cons+2U>tx_qp->depth ) {
     fd_mlx5_tile_sq_flush( ctx );
-  } else if( sq_pending_cnt==1U ) {
+  } else if( tx_qp->sq_posted==tx_qp->sq_prod - (1U + (uint)tx_qp->sq_last_wqe_extra_bb) ) {
     ctx->sq_flush_deadline_ticks = fd_tickcount()+ctx->sq_flush_timeout_ticks;
   }
 }
@@ -1081,6 +1198,18 @@ fd_topo_install_mlx5( fd_topo_t *     topo,
   char                   rdma_device_name[ FD_MLX5_RDMA_NAME_MAX ];
   uint                   rdma_port_num = 0U;
 
+  void * pay_memory    = NULL;
+  ulong  pay_memory_sz = 0UL;
+  ulong  pay_iova      = 0UL;
+  ulong const shred_pay_obj_id = fd_pod_query_ulong( topo->props, "shred_pay", ULONG_MAX );
+  if( shred_pay_obj_id!=ULONG_MAX ) {
+    fd_topo_wksp_t * pay_wksp = &topo->workspaces[ topo->objs[ shred_pay_obj_id ].wksp_id ];
+    if( !pay_wksp->wksp ) fd_topo_join_workspace( topo, pay_wksp, FD_SHMEM_JOIN_MODE_READ_ONLY, 0 );
+    pay_memory    = pay_wksp->wksp;
+    pay_memory_sz = pay_wksp->page_cnt * pay_wksp->page_sz;
+    pay_iova      = (ulong)pay_wksp->wksp;
+  }
+
   for( ulong i=0UL; i<tile_cnt; i++ ) {
     ulong const tile_id = fd_topo_find_tile( topo, "mlx5", i );
     FD_TEST( tile_id!=ULONG_MAX );
@@ -1096,6 +1225,7 @@ fd_topo_install_mlx5( fd_topo_t *     topo,
     fd_memset( ctx, 0, sizeof(*ctx) );
     ctx->rx_comp_channel_fd = -1;
     ctx->epoll_fd           = -1;
+    ctx->pay_wksp_iova      = pay_iova;
     FD_TEST( fd_mlx5_hw_init_queues( ctx, queue_memory,
                                      tile->mlx5.rx_queue_size,
                                      tile->mlx5.tx_queue_size ) );
@@ -1110,10 +1240,14 @@ fd_topo_install_mlx5( fd_topo_t *     topo,
       .rwq                = &ctx->rwq,
       .tx_qp              = &ctx->tx_qp,
       .lkey               = &ctx->lkey,
+      .pay_lkey           = pay_memory ? &ctx->pay_lkey : NULL,
       .rx_comp_channel_fd = tile->sleep_eventfd ? &ctx->rx_comp_channel_fd : NULL,
       .packet_memory      = packet_memory,
       .packet_memory_sz   = packet_memory_sz,
       .packet_iova        = packet_iova,
+      .pay_memory         = pay_memory,
+      .pay_memory_sz      = pay_memory_sz,
+      .pay_iova           = pay_iova,
     };
     fd_net_rx_protos_init( &ctx->net, topo, tile );
 
@@ -1317,12 +1451,13 @@ unprivileged_init( fd_topo_t const *      topo,
       ctx->net.in_kind[ i ] = FD_NET_IN_KIND_IPROUTE;
     } else {
       ctx->net.in_kind[ i ] = FD_NET_IN_KIND_TX;
-      if( FD_UNLIKELY( link->mtu!=FD_NET_MTU ) ) FD_LOG_ERR(( "mlx5 tile in link does not have a normal MTU" ));
+      if( FD_UNLIKELY( !fd_net_in_link_mtu_ok( link ) ) ) FD_LOG_ERR(( "mlx5 tile in link %s does not have a valid MTU (%lu)", link->name, link->mtu ));
     }
 
     ctx->net.in_dcache_ctx[ i ].wksp_base = topo->workspaces[ topo->objs[ link->dcache_obj_id ].wksp_id ].wksp;
     ctx->net.in_dcache_ctx[ i ].chunk0    = fd_dcache_compact_chunk0( ctx->net.in_dcache_ctx[ i ].wksp_base, link->dcache );
     ctx->net.in_dcache_ctx[ i ].wmark     = fd_dcache_compact_wmark(  ctx->net.in_dcache_ctx[ i ].wksp_base, link->dcache, link->mtu );
+    fd_net_in_shred_pay_init( &ctx->net.in_dcache_ctx[ i ], topo, link );
   }
 
   /* Join netbase objects */

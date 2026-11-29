@@ -402,6 +402,7 @@ fd_topo_initialize( config_t * config ) {
 
   fd_topob_wksp( topo, "net_gossip"   );
   fd_topob_wksp( topo, "net_shred"    );
+  fd_topob_wksp( topo, "shred_pay"    );
   fd_topob_wksp( topo, "net_repair"   );
   if( rserve_enabled ) fd_topob_wksp( topo, "net_rserve" );
   fd_topob_wksp( topo, "net_votor" );
@@ -525,7 +526,7 @@ fd_topo_initialize( config_t * config ) {
 
   /*                                  topo, link_name,       wksp_name,       depth,                                    mtu,                           burst */
   /**/                 fd_topob_link( topo, "gossip_net",    "net_gossip",    32768UL,                                  FD_NET_MTU,                    1UL );
-  FOR(shred_tile_cnt)  fd_topob_link( topo, "shred_net",     "net_shred",     32768UL,                                  FD_NET_MTU,                    1UL );
+  FOR(shred_tile_cnt)  fd_topob_link( topo, "shred_net",     "net_shred",     32768UL,                                  sizeof(fd_net_tx_split_desc_t), 1UL );
   /**/                 fd_topob_link( topo, "repair_net",    "net_repair",    config->net.ingress_buffer_size,          FD_NET_MTU,                    1UL );
   FOR(quic_tile_cnt)   fd_topob_link( topo, "quic_net",      "net_quic",      config->net.ingress_buffer_size,          FD_NET_MTU,                    1UL );
 
@@ -1462,6 +1463,30 @@ fd_topo_initialize( config_t * config ) {
     fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "gui", 0UL ) ], accdb_obj, FD_SHMEM_JOIN_MODE_READ_ONLY );
   }
   FD_TEST( fd_pod_insertf_ulong( topo->props, accdb_obj->id, "accdb" ) );
+
+  /* Shared read-only UDP payload dcache for two-segment shred_net TX
+     copy-offloading.  Only shred tiles map shred_pay READ_WRITE; all TX
+     network provider tiles map shred_pay READ_ONLY. */
+  {
+    fd_topo_obj_t * shred_pay_obj = fd_topob_obj( topo, "dcache", "shred_pay" );
+    FD_TEST( fd_pod_insertf_ulong( topo->props, shred_tile_cnt * FD_SHRED_PAY_SLOTS, "obj.%lu.depth", shred_pay_obj->id ) );
+    FD_TEST( fd_pod_insertf_ulong( topo->props, 1UL,                                 "obj.%lu.burst", shred_pay_obj->id ) );
+    FD_TEST( fd_pod_insertf_ulong( topo->props, FD_SHRED_PAY_STRIDE,                 "obj.%lu.mtu",   shred_pay_obj->id ) );
+    FD_TEST( fd_pod_insert_ulong(  topo->props, "shred_pay", shred_pay_obj->id ) );
+    FOR(shred_tile_cnt) {
+      fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "shred", i ) ], shred_pay_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
+    }
+    for( ulong i=0UL; i<topo->tile_cnt; i++ ) {
+      fd_topo_tile_t * t = &topo->tiles[ i ];
+      if( !strcmp( t->name, "net"   ) ||
+          !strcmp( t->name, "mlx5"  ) ||
+          !strcmp( t->name, "iavf"  ) ||
+          !strcmp( t->name, "vhost" ) ||
+          ( !strcmp( t->name, "sock" ) && !t->sock.only_recv_lo ) ) {
+        fd_topob_tile_uses( topo, t, shred_pay_obj, FD_SHMEM_JOIN_MODE_READ_ONLY );
+      }
+    }
+  }
 
   /* Each shred tile publishes the highest slot it relayed on turbine
      (getMaxRetransmitSlot) into an fseq that rpc reads on request. */
