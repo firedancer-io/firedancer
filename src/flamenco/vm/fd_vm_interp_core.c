@@ -84,11 +84,7 @@
      not fragment history across ~148 duplicate computed-goto PCs.
      Clang already merges `goto *` into one rotated indirectbr block,
      whereas GCC duplicates each `goto *` unless sent to interp_exec. */
-# if defined(__clang__) && !defined(FD_VM_INTERP_EXE_TRACING_ENABLED)
-# define INTERP_NEXT INTERP_INSTR_EXEC
-# else
 # define INTERP_NEXT goto interp_exec
-# endif
 
 # define INTERP_INSTR_BEGIN(opcode) interp_##opcode:
 # define INTERP_INSTR_END           pc++; INTERP_NEXT
