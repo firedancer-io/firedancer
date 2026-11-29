@@ -21,16 +21,40 @@
 #define LAZY      ((long)1e9) /* the maximum: no housekeeping after the first iteration */
 
 struct test_ctx {
-  ulong consumed;
-  uchar order[ LINK_CNT*FRAG_CNT ]; /* link idx of each consumed frag, in order */
-  ulong seen [ LINK_CNT ][ FRAG_CNT ];
-  long  now;                        /* stem->now of the previous callback */
+  ulong   consumed;
+  uchar   order[ LINK_CNT*FRAG_CNT ]; /* link idx of each consumed frag, in order */
+  ulong   seen [ LINK_CNT ][ FRAG_CNT ];
+  long    now;                        /* stem->now of the previous callback */
+  ulong * sync_cons_fseq;             /* optional synchronous consumer fseq */
+  ulong   credit_checks;
+  ulong   credit_passes;
 };
 typedef struct test_ctx test_ctx_t;
 
 static int
 should_shutdown( test_ctx_t * ctx ) {
   return ctx->consumed>=LINK_CNT*FRAG_CNT;
+}
+
+static void
+before_credit( test_ctx_t *        ctx,
+               fd_stem_context_t * stem,
+               int *               charge_busy ) {
+  (void)stem; (void)charge_busy;
+  /* Every previous iteration must have passed the credit check.  A
+     backpressured iteration skips after_credit, even if it resumes
+     before housekeeping publishes the backpressure counter. */
+  FD_TEST( ctx->credit_checks==ctx->credit_passes );
+  ctx->credit_checks++;
+}
+
+static void
+after_credit( test_ctx_t *        ctx,
+              fd_stem_context_t * stem,
+              int *               opt_poll_in,
+              int *               charge_busy ) {
+  (void)stem; (void)opt_poll_in; (void)charge_busy;
+  ctx->credit_passes++;
 }
 
 static void
@@ -46,11 +70,16 @@ after_frag( test_ctx_t *        ctx,
   FD_TEST( in_idx<LINK_CNT && sig==in_idx && seq<FRAG_CNT );
   FD_TEST( ctx->consumed<LINK_CNT*FRAG_CNT );
   FD_TEST( stem->now>=ctx->now && stem->now<=fd_tickcount() );
-  FD_TEST( stem->seqs[ 0 ]==ctx->consumed && stem->cr_avail[ 0 ]==DEPTH && !stem->out_reliable[ 0 ] ); /* no consumers: no credit accounting */
+  if( !ctx->sync_cons_fseq ) {
+    FD_TEST( stem->seqs[ 0 ]==ctx->consumed && stem->cr_avail[ 0 ]==DEPTH && !stem->out_reliable[ 0 ] ); /* no consumers: no credit accounting */
+  } else {
+    FD_TEST( stem->seqs[ 0 ]==ctx->consumed && stem->out_reliable[ 0 ] );
+  }
   ctx->now = stem->now;
   ctx->seen[ in_idx ][ seq ]++;
   ctx->order[ ctx->consumed++ ] = (uchar)in_idx;
   FD_TEST( fd_stem_publish( stem, 0UL, (in_idx<<32)|seq, seq, in_idx+1UL, 0UL, 1UL, 2UL )==ctx->consumed-1UL );
+  if( ctx->sync_cons_fseq ) fd_fseq_update( ctx->sync_cons_fseq, ctx->consumed );
 }
 
 #define STEM_BURST                    BURST
@@ -59,6 +88,8 @@ after_frag( test_ctx_t *        ctx,
 #define STEM_CALLBACK_CONTEXT_TYPE    test_ctx_t
 #define STEM_CALLBACK_CONTEXT_ALIGN   alignof(test_ctx_t)
 #define STEM_CALLBACK_SHOULD_SHUTDOWN should_shutdown
+#define STEM_CALLBACK_BEFORE_CREDIT   before_credit
+#define STEM_CALLBACK_AFTER_CREDIT    after_credit
 #define STEM_CALLBACK_AFTER_FRAG      after_frag
 #include "fd_stem.c"
 
@@ -99,6 +130,7 @@ main( int     argc,
   stem_run1( LINK_CNT, in_mcache, in_fseq, 1UL, out_mcache, 0UL, NULL, NULL, NULL, BURST, LAZY, rng, scratch, &ctx, sleep );
 
   FD_TEST( ctx.consumed==LINK_CNT*FRAG_CNT );
+  FD_TEST( ctx.credit_checks==ctx.credit_passes );
   for( ulong i=0UL; i<LINK_CNT; i++ ) for( ulong seq=0UL; seq<FRAG_CNT; seq++ ) FD_TEST( ctx.seen[ i ][ seq ]==1UL );
 
   /* The out mcache holds exactly the frags the callbacks published,
@@ -126,6 +158,33 @@ main( int     argc,
     pos += expected_len[ r ];
   }
   FD_TEST( pos==LINK_CNT*FRAG_CNT );
+
+  /* Verify immediate stale-credit refresh on shallow out links:
+     out_mcache has depth 16 (< 80 published frags), and the consumer
+     returns credits synchronously per frag.  LAZY = 1s keeps background
+     credit updates infrequent.  Stem must refresh cons_fseq immediately
+     on cached-credit exhaustion with zero backpressured iterations,
+     checked directly by the credit callbacks rather than waiting for
+     metrics to be published by housekeeping. */
+  static uchar shallow_out_mem[ FD_MCACHE_FOOTPRINT( 16UL, 0UL ) ] __attribute__((aligned(FD_MCACHE_ALIGN)));
+  static uchar cons_fseq_mem  [ FD_FSEQ_FOOTPRINT ]                __attribute__((aligned(FD_FSEQ_ALIGN)));
+  for( ulong i=0UL; i<LINK_CNT; i++ ) {
+    fd_frag_meta_t * mcache = (fd_frag_meta_t *)in_mcache[ i ];
+    for( ulong seq=0UL; seq<FRAG_CNT; seq++ ) fd_mcache_publish( mcache, DEPTH, seq, i, 0UL, 0UL, 0UL, 0UL, 0UL );
+    fd_mcache_seq_update( fd_mcache_seq_laddr( mcache ), FRAG_CNT );
+    *in_fseq[ i ] = 0UL;
+  }
+  fd_frag_meta_t * shallow_out[ 1 ] = { fd_mcache_join( fd_mcache_new( shallow_out_mem, 16UL, 0UL, 0UL ) ) };
+  ulong *          cons_fseq  [ 1 ] = { fd_fseq_join( fd_fseq_new( cons_fseq_mem, 0UL ) ) };
+  ulong            cons_out   [ 1 ] = { 0UL };
+  ulong            slow_val         = 0UL;
+  volatile ulong * cons_slow  [ 1 ] = { &slow_val };
+  memset( &ctx, 0, sizeof(ctx) );
+  ctx.sync_cons_fseq = cons_fseq[ 0 ];
+  stem_run1( LINK_CNT, in_mcache, in_fseq, 1UL, shallow_out, 1UL, cons_out, cons_fseq, cons_slow, 4UL, LAZY, rng, scratch, &ctx, sleep );
+  FD_TEST( ctx.consumed==LINK_CNT*FRAG_CNT );
+  FD_TEST( ctx.credit_checks==ctx.credit_passes );
+  FD_TEST( slow_val==0UL );
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();
