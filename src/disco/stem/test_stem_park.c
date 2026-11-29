@@ -167,9 +167,8 @@ after_credit( test_ctx_t *        ctx,
     break;
 
   case PHASE_UNTIMED:
-    /* Transitions are busy so no park follows them: the first call of
-       a phase parks (untimed), the second follows the wake */
-    if( ++ctx->phase_calls<2UL ) break;
+    /* Spin across FD_SLEEP_LINGER_NS until the untimed park completes on WAKER_RING */
+    if( ring==ctx->ring0 ) break;
     FD_TEST( fd_tickcount()-ctx->phase_t0>=(long)((double)RING_NS*fd_tempo_tick_per_ns( NULL )) );
     FD_TEST( ring==ctx->ring0+1UL && dead==ctx->dead0 );
     FD_TEST( sleep_obj->tile[ 0 ].deadline<=(ulong)( ctx->phase_t0+2L*ctx->cap_ticks ) ); /* the cap was left for the sweep */
@@ -181,8 +180,8 @@ after_credit( test_ctx_t *        ctx,
     break;
 
   case PHASE_SWEEP:
-    /* Still nothing due: the sweep ends the park at the cap */
-    if( ++ctx->phase_calls<2UL ) break;
+    /* Still nothing due: linger then park until the sweep ends it at the cap */
+    if( dead==ctx->dead0 ) break;
     FD_TEST( fd_tickcount()-ctx->phase_t0>=ctx->cap_ticks );
     FD_TEST( fd_tickcount()-ctx->phase_t0<10L*ctx->cap_ticks );
     FD_TEST( ring==ctx->ring0+1UL && dead==ctx->dead0+1UL );
@@ -194,16 +193,16 @@ after_credit( test_ctx_t *        ctx,
     *charge_busy    = 1;
     break;
 
-  case PHASE_IDLE:
-    /* Not busy, so each call after the first follows a park, now on
-       the tile's own deadline: timed, nobody rings, ends at the
-       deadline */
-    if( ctx->idle_wakes ) {
-      FD_TEST( stem->cr_avail[ 0 ]==DEPTH );
-      FD_TEST( *stem->min_cr_avail==DEPTH );
-      FD_TEST( ring==ctx->ring0+1UL && dead==ctx->dead0+1UL+ctx->idle_wakes );
-    }
-    if( ++ctx->idle_wakes>IDLE_WAKES ) {
+  case PHASE_IDLE: {
+    /* Not busy: after each FD_SLEEP_LINGER_NS spin, parks on the tile's
+       own timed deadline; count completed deadline parks via dead. */
+    ulong parks = dead - (ctx->dead0 + 1UL);
+    if( parks==ctx->idle_wakes ) break;
+    ctx->idle_wakes = parks;
+    FD_TEST( stem->cr_avail[ 0 ]==DEPTH );
+    FD_TEST( *stem->min_cr_avail==DEPTH );
+    FD_TEST( ring==ctx->ring0+1UL );
+    if( ctx->idle_wakes>=IDLE_WAKES ) {
       long  elapsed = fd_tickcount() - ctx->idle_t0;
       ulong hk      = ctx->hk_cnt - ctx->idle_hk0;
       FD_LOG_NOTICE(( "%lu idle wakes in %.1f ms ran %lu housekeepings (lazy %.1f ms)",
@@ -218,6 +217,7 @@ after_credit( test_ctx_t *        ctx,
       fd_fseq_update( waker_fseq, 1UL );
     }
     break;
+  }
 
   case PHASE_BP:
     /* Publish until out of credits, then the stem parks backpressured */

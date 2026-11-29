@@ -180,6 +180,7 @@ typedef struct {
     fd_votor_msg_t votor_out;
 
     uchar __attribute__((aligned(alignof(fd_txn_e_t)))) pack_execle[ FD_PACK_EXECLE_MTU ];
+    uchar __attribute__((aligned(alignof(fd_txn_p_t)))) execle_poh [ FD_EXECLE_POH_MTU  ];
   } parsed;
 
   fd_http_server_t * gui_server;
@@ -438,6 +439,18 @@ during_frag( fd_gui_ctx_t * ctx,
       fd_memcpy( ctx->parsed.pack_execle, src, sz );
       break;
     }
+    case IN_KIND_EXECLE_POH: {
+      if( FD_UNLIKELY( sz<sizeof(fd_microblock_trailer_t) ||
+                       sz>sizeof(ctx->parsed.execle_poh) ||
+                       (sz-sizeof(fd_microblock_trailer_t))%sizeof(fd_txn_p_t)!=0UL ) ) {
+        if( FD_UNLIKELY( ctx->in_reliable[ in_idx ] ) )
+          FD_LOG_ERR(( "invalid execle_poh frag sz=%lu", sz ));
+        ctx->skip_frag = 1;
+        return;
+      }
+      fd_memcpy( ctx->parsed.execle_poh, src, sz );
+      break;
+    }
     case IN_KIND_REPAIR_NET: {
       ctx->parsed.repair_net.slot = ULONG_MAX;
       uchar * payload;
@@ -659,11 +672,9 @@ after_frag( fd_gui_ctx_t *      ctx,
       break;
     }
     case IN_KIND_EXECLE_POH: {
-      FD_TEST( sz>=sizeof(fd_microblock_trailer_t) );
-      FD_TEST( (sz-sizeof(fd_microblock_trailer_t))%sizeof(fd_txn_p_t)==0UL );
-
+      uchar * buf = ctx->parsed.execle_poh;
       fd_microblock_trailer_t trailer[1];
-      fd_memcpy( trailer, src+sz-sizeof(fd_microblock_trailer_t), sizeof(fd_microblock_trailer_t) );
+      fd_memcpy( trailer, buf+sz-sizeof(fd_microblock_trailer_t), sizeof(fd_microblock_trailer_t) );
       long tspub_ns = fd_clock_tile_tickcomp_to_wallclock( ctx->clock, tspub );
       ulong txn_cnt = (sz-sizeof( fd_microblock_trailer_t ))/sizeof(fd_txn_p_t);
       fd_gui_microblock_execution_end( ctx->gui,
@@ -671,7 +682,7 @@ after_frag( fd_gui_ctx_t *      ctx,
                                       ctx->in_bank_idx[ in_idx ],
                                       fd_disco_execle_sig_slot( sig ),
                                       txn_cnt,
-                                      (fd_txn_p_t *)src,
+                                      (fd_txn_p_t *)buf,
                                       trailer->pack_txn_idx,
                                       trailer->txn_ns_dt,
                                       trailer->exec_end_ticks,

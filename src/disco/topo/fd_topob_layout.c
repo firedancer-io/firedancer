@@ -29,7 +29,7 @@ static struct { char const * name; uint flags; } const TILE_CLASS[] = {
   { "net",    ALWAYS                       },
   { "mlx5",   ALWAYS                       },
   { "iavf",   ALWAYS|PIN_EFF               },
-  { "vhost",  ALWAYS|PIN_EFF               },
+  { "vhost",  ALWAYS|PIN_EFF|THRUPUT       }, /* STEM_NEVER_PARK=1: 100% busy vring poll, never share physical core */
   { "sock",   ALWAYS|PIN_EFF               },
   { "quic",   ALWAYS                       },
   { "bundle", ALWAYS                       },

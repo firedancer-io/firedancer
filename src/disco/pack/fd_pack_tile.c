@@ -941,6 +941,20 @@ after_credit( fd_pack_ctx_t *     ctx,
 /* At this point, we have started receiving frag seq with details in
     mline at time now.  Speculatively process it here. */
 
+static inline int
+before_frag( fd_pack_ctx_t * ctx,
+             ulong           in_idx,
+             ulong           seq FD_PARAM_UNUSED,
+             ulong           sig ) {
+  if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_REPLAY ) ) {
+    return sig!=REPLAY_SIG_TXN_EXECUTED && sig!=REPLAY_SIG_BECAME_LEADER;
+  }
+  if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_EXECLE ) ) {
+    return sig!=ctx->leader_slot;
+  }
+  return 0;
+}
+
 static inline void
 during_frag( fd_pack_ctx_t * ctx,
              ulong           in_idx,
@@ -1528,6 +1542,7 @@ populate_allowed_fds( fd_topo_t const *      topo,
 #define STEM_CALLBACK_NEXT_DEADLINE       next_deadline
 #define STEM_CALLBACK_BEFORE_CREDIT       before_credit
 #define STEM_CALLBACK_AFTER_CREDIT        after_credit
+#define STEM_CALLBACK_BEFORE_FRAG         before_frag
 #define STEM_CALLBACK_DURING_FRAG         during_frag
 #define STEM_CALLBACK_AFTER_FRAG          after_frag
 #define STEM_CALLBACK_METRICS_WRITE       metrics_write

@@ -256,6 +256,9 @@ STEM_(STEM_RUN1_NAME)( ulong                        in_cnt,
 #ifdef STEM_CALLBACK_RECV_CREDIT
         STEM_CALLBACK_RECV_CREDIT( ctx, cons_out[ cons_idx ], out_seq[ cons_out[ cons_idx ] ], this_cons_seq );
 #endif
+        if( FD_UNLIKELY( metric_in_backp ) ) {
+          STEM_(cr_refresh)( out_cnt, out_depth, out_seq, cr_avail, &min_cr_avail, cr_max, cons_cnt, cons_out, cons_seq, cons_slow, 0UL );
+        }
 
       } else if( FD_LIKELY( event_idx>cons_cnt ) ) { /* in fctl for in in_idx */
         ulong in_idx = event_idx - cons_cnt - 1UL;
@@ -372,6 +375,26 @@ STEM_(STEM_RUN1_NAME)( ulong                        in_cnt,
 #ifdef STEM_CALLBACK_CHECK_CREDIT
     STEM_CALLBACK_CHECK_CREDIT( ctx, &stem, &charge_busy_before, &is_backpressured );
 #endif
+    if( FD_UNLIKELY( is_backpressured && !metric_in_backp && cons_cnt>0UL ) ) {
+      /* Cached cr_avail is normally refreshed once per STEM_LAZY cycle,
+         so high-rate bursts over shallow links (e.g. replay_execrp or
+         pack_execle where consumers return credits synchronously per
+         frag) can exhaust cached credits long before housekeeping runs.
+         Reload consumer fseqs once on the 0->1 transition before
+         charging backpressure or spinning. */
+      for( ulong cons_idx=0UL; cons_idx<cons_cnt; cons_idx++ ) {
+        ulong this_cons_seq = __atomic_load_n( cons_fseq[ cons_idx ], __ATOMIC_ACQUIRE );
+        cons_seq[ cons_idx ] = this_cons_seq;
+#ifdef STEM_CALLBACK_RECV_CREDIT
+        STEM_CALLBACK_RECV_CREDIT( ctx, cons_out[ cons_idx ], out_seq[ cons_out[ cons_idx ] ], this_cons_seq );
+#endif
+      }
+      STEM_(cr_refresh)( out_cnt, out_depth, out_seq, cr_avail, &min_cr_avail, cr_max, cons_cnt, cons_out, cons_seq, cons_slow, 0UL );
+      is_backpressured = min_cr_avail<burst;
+#ifdef STEM_CALLBACK_CHECK_CREDIT
+      STEM_CALLBACK_CHECK_CREDIT( ctx, &stem, &charge_busy_before, &is_backpressured );
+#endif
+    }
     if( FD_UNLIKELY( is_backpressured ) ) {
       metric_backp_cnt += (ulong)!metric_in_backp;
       metric_in_backp   = 1UL;

@@ -2450,17 +2450,21 @@ fd_gui_printf_slot_transactions_request( fd_gui_t *            gui,
         jsonp_null( gui->http, "scheduler_stats" );
       }
 
-      /* pack_execle is an unreliable GUI input link and may drop
-         microblock_execution_begin frags under burst load, whereas
-         pack_poh (unbecame_leader) and execle_poh (end_microblocks) are
-         reliable.  Once end_microblocks reaches microblocks_upper_bound,
-         all microblocks of the slot have finished execution and the
-         txn_idx merge-walk below self-heals by joining the surviving
-         (start, end) pairs. */
+      /* pack_execle and execle_poh are unreliable GUI input links and may
+         drop microblock_execution_begin or microblock_execution_end frags
+         under burst load, whereas pack_poh (unbecame_leader and
+         DONE_DRAINING -> has_waterfall) and replay_out (SLOT_COMPLETED ->
+         completed_time) remain reliable.  Once execution has finished
+         (all end_microblocks observed, pack_poh drained execle, or the
+         slot completed in replay), the symmetric txn_idx merge-walk below
+         self-heals by joining all surviving (start, end) pairs. */
+      int slot_exec_done = have_lmeta &&
+                           ( lmeta->end_microblocks==lmeta->microblocks_upper_bound ||
+                             lmeta->has_waterfall ||
+                             (slot && slot->completed_time!=LONG_MAX) );
       int processed_all_microblocks = have_lmeta && lmeta->unbecame_leader &&
                                       lmeta->microblocks_upper_bound!=UINT_MAX &&
-                                      lmeta->begin_microblocks<=lmeta->end_microblocks &&
-                                      lmeta->end_microblocks==lmeta->microblocks_upper_bound;
+                                      slot_exec_done;
 
       int have_leader_window = have_lmeta &&
                                lmeta->leader_start_time!=LONG_MAX &&
