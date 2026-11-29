@@ -421,7 +421,47 @@ test_unreliable_frag_staging( fd_gui_ctx_t * ctx ) {
   for( ulong s=0UL; s<4UL; s++ ) FD_TEST( gui->exec_done.ts[ ring*FD_SHRED_BLK_MAX + s ] < LONG_MAX );
   FD_TEST( gui->exec_done.ts[ ring*FD_SHRED_BLK_MAX + 4UL ]==LONG_MAX );
 
-  /* 4. Reliable pack_execle still returns credit immediately */
+  /* 4. Unreliable execle_poh soft-skips torn sizes and survives dcache clobber */
+  ctx->in_kind    [ 2 ] = IN_KIND_EXECLE_POH;
+  ctx->in_reliable[ 2 ] = 0;
+  ctx->in_bank_idx[ 2 ] = 0UL;
+  ctx->in[ 2 ].mem      = (fd_wksp_t *)dcache_buf;
+  ctx->in[ 2 ].mtu      = FD_EXECLE_POH_MTU;
+  ctx->in[ 2 ].chunk0   = 0UL;
+  ctx->in[ 2 ].wmark    = 4UL;
+
+  ulong execle_sig   = fd_disco_execle_sig( 777UL, 3UL );
+  ulong end_appends0 = metrics->ts_appends[ FD_GUI_HIST_TXN_END ];
+  during_frag( ctx, 2UL, 30UL, execle_sig, 0UL, sizeof(fd_microblock_trailer_t)+5UL /* unaligned */, 0UL );
+  FD_TEST( ctx->skip_frag==1 );
+  after_frag( ctx, 2UL, 30UL, execle_sig, sizeof(fd_microblock_trailer_t)+5UL, tscomp, tscomp, &stem );
+  FD_TEST( metrics->ts_appends[ FD_GUI_HIST_TXN_END ]==end_appends0 );
+
+  ulong end_sz = sizeof(fd_txn_p_t)+sizeof(fd_microblock_trailer_t);
+  memset( dcache_buf, 0, end_sz );
+  fd_txn_p_t * txnp = (fd_txn_p_t *)dcache_buf;
+  txnp->payload[ 0 ]  = 1U;
+  for( ulong b=0UL; b<64UL; b++ ) txnp->payload[ 1UL+b ] = expected_sig[ b ];
+  txnp->payload[ 65 ] = 1U;
+  txnp->payload[ 68 ] = 1U;
+  txnp->payload_sz    = 134U;
+  txnp->flags         = FD_TXN_P_FLAGS_EXECUTE_SUCCESS;
+  txnp->execle_cu.actual_consumed_cus = 777U;
+  FD_TEST( fd_txn_parse( txnp->payload, txnp->payload_sz, TXN( txnp ), NULL ) );
+  fd_microblock_trailer_t * etr = (fd_microblock_trailer_t *)(txnp + 1);
+  etr->pack_txn_idx   = 42UL;
+  etr->bank_seq       = 9UL;
+  etr->tips           = 12UL;
+  etr->exec_end_ticks = fd_tickcount();
+
+  during_frag( ctx, 2UL, 31UL, execle_sig, 0UL, end_sz, 0UL );
+  FD_TEST( !ctx->skip_frag );
+  memset( dcache_buf, 0xFF, end_sz ); /* simulate producer wrap */
+  after_frag( ctx, 2UL, 31UL, execle_sig, end_sz, tscomp, tscomp, &stem );
+  FD_TEST( metrics->ts_appends[ FD_GUI_HIST_TXN_END ]==end_appends0+1UL );
+  FD_TEST( lslot->end_microblocks==1U );
+
+  /* 5. Reliable pack_execle still returns credit immediately */
   ctx->in_reliable[ 0 ] = 1;
   memset( dcache_buf, 0, mb_sz );
   txne->txnp->payload[ 0 ]  = 1U;
