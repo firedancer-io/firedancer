@@ -49,10 +49,24 @@
 #define INT_SHR_WRAP(a,b)   ( ( a )>>( ( b )&31 ) )
 #define LONG_SHR_WRAP(a,b)  ( ( a )>>( ( b )&63 ) )
 
-# define INTERP_INSTR_EXEC                                                                                    \
+# if defined(__clang__) && !defined(FD_VM_INTERP_EXE_TRACING_ENABLED)
+# define INTERP_STR2(x) #x
+# define INTERP_STR(x)  INTERP_STR2(x)
+/* Give each handler its own indirectbr target expression so Clang
+   duplicates threaded dispatch per opcode instead of tail-merging all
+   handlers into a single shared indirect jump. */
+# define INTERP_INSTR_EXEC                                                                                          \
+  if( FD_UNLIKELY( pc>=block_text_limit ) ) goto sigtext_or_sigcost; /* Note: untaken branches don't consume BTB */ \
+  instr = text[ pc ];                                                /* Guaranteed in-bounds */                     \
+  { void const * const * _jt = version_interp_jump_table;                                                           \
+    __asm__( "# " INTERP_STR(__COUNTER__) : "+r"(_jt) );                                                            \
+    goto *_jt[ instr & 255UL ]; }
+# else
+# define INTERP_INSTR_EXEC                                                                                          \
   if( FD_UNLIKELY( pc>=block_text_limit ) ) goto sigtext_or_sigcost; /* Note: untaken branches don't consume BTB */ \
   instr = text[ pc ];                                                /* Guaranteed in-bounds */                     \
   goto *version_interp_jump_table[ instr & 255UL ]                   /* Guaranteed in-bounds */
+# endif
 
 # define INTERP_SYSCALL_EXEC_DUMP                  \
   /* Dumping for debugging purposes */                   \
@@ -80,11 +94,8 @@
     goto sigsyscall;                                                   \
   }
 
-  /* Route handlers through a single indirect-jump site so ITTAGE does
-     not fragment history across ~148 duplicate computed-goto PCs.
-     Clang already merges `goto *` into one rotated indirectbr block,
-     whereas GCC duplicates each `goto *` unless sent to interp_exec. */
-# if defined(__clang__) && !defined(FD_VM_INTERP_EXE_TRACING_ENABLED)
+  /* Each handler ends in its own indirect jump (threaded dispatch). */
+# ifndef FD_VM_INTERP_EXE_TRACING_ENABLED
 # define INTERP_NEXT INTERP_INSTR_EXEC
 # else
 # define INTERP_NEXT goto interp_exec
@@ -621,6 +632,10 @@ interp_halt:
 # undef INTERP_SYSCALL_EXEC
 # undef INTERP_SYSCALL_EXEC_DUMP
 # undef INTERP_INSTR_EXEC
+# ifdef INTERP_STR
+# undef INTERP_STR
+# undef INTERP_STR2
+# endif
 # undef LONG_SHR_WRAP
 # undef INT_SHR_WRAP
 # undef UINT_SHR_WRAP
