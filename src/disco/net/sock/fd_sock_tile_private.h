@@ -40,9 +40,11 @@ typedef struct fd_sock_tile_metrics fd_sock_tile_metrics_t;
 /* Tile private state */
 
 struct fd_sock_link_tx {
-  void * base;
-  ulong  chunk0;
-  ulong  wmark;
+  void *        base;
+  ulong         chunk0;
+  ulong         wmark;
+  uchar const * pay_base;
+  ulong         pay_sz;
 };
 
 typedef struct fd_sock_link_tx fd_sock_link_tx_t;
@@ -97,9 +99,10 @@ struct fd_sock_tile {
   /* Values parsed from the current frag in during_frag, validated in
      after_frag */
   struct {
-    int  invalid; /* set if the frag failed validation in during_frag */
-    uint ip_version;
-    uint ip_protocol;
+    int   invalid; /* set if the frag failed validation in during_frag */
+    uint  ip_version;
+    uint  ip_protocol;
+    ulong tx_advance;
   } parsed;
 
   fd_sock_tile_metrics_t metrics;

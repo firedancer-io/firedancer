@@ -38,6 +38,32 @@ typedef struct fd_net_rx_bounds fd_net_rx_bounds_t;
 
 #define FD_MLX5_QUEUE_DEPTH_MAX 65536U
 
+/* Two-segment (Header + Shared Payload) TX copy-offload contract.
+
+   When a TX producer (such as shred_tile) sets FD_NET_TX_CTL_SPLIT in
+   frag_meta.ctl, the link dcache fragment at `chunk` contains a 64-byte
+   fd_net_tx_split_desc_t rather than a full Ethernet frame, while
+   frag_meta.sz continues to report the full wire frame length
+   (hdr_sz + payload_sz) for stem/GUI byte accounting.  The UDP payload
+   lives at byte offset `payload_off` inside the shared `shred_pay`
+   dcache data region. */
+
+#define FD_NET_TX_CTL_SPLIT (1UL<<15)
+
+#define FD_SHRED_PAY_SLOTS  (32768UL)
+#define FD_SHRED_PAY_STRIDE ( 1280UL)
+
+struct __attribute__((aligned(64UL))) fd_net_tx_split_desc {
+  uchar  hdr[ 48 ];   /* L2 + IPv4 + UDP headers (hdr_sz bytes, typically 42B) */
+  ulong  payload_off; /* byte offset within shred_pay dcache data region */
+  ushort payload_sz;  /* UDP payload size in bytes */
+  ushort hdr_sz;      /* header size in hdr[] in bytes */
+  uint   reserved;
+};
+typedef struct fd_net_tx_split_desc fd_net_tx_split_desc_t;
+
+FD_STATIC_ASSERT( sizeof(fd_net_tx_split_desc_t)==64UL, split_desc_sz );
+
 FD_PROTOTYPES_BEGIN
 
 /* fd_net_rx_bounds_init initializes a bounds checker for RX packets

@@ -541,8 +541,8 @@ during_frag( fd_net_ctx_t * ctx,
              ulong          sig FD_PARAM_UNUSED,
              ulong          chunk,
              ulong          sz,
-             ulong          ctl FD_PARAM_UNUSED ) {
-  fd_net_in_frag_validate( &ctx->net, in_idx, chunk, sz );
+             ulong          ctl ) {
+  fd_net_in_frag_validate_ctl( &ctx->net, in_idx, chunk, sz, ctl );
 
   if( FD_UNLIKELY( fd_net_iproute_msg_stage( &ctx->net, in_idx, chunk, sz ) ) ) return;
 
@@ -553,8 +553,8 @@ during_frag( fd_net_ctx_t * ctx,
   if( FD_UNLIKELY( (ulong)umem_off > (ulong)ctx->umem_sz ) )
     FD_LOG_ERR(( "frame %p out of bounds (beyond %p)", frame, (void *)ctx->umem_sz ));
 
-  /* Speculatively copy frame into buffer from in link */
-  fd_net_tx_pkt_cpy( &ctx->net, ctx->tx_op.frame, chunk, sz, in_idx );
+  /* Speculatively stage frame or split header into buffer from in link */
+  fd_net_tx_pkt_stage( &ctx->net, ctx->tx_op.frame, chunk, sz, ctl, in_idx );
 }
 
 /* after_frag is called when the during_frag memcpy was _not_ overrun. */
@@ -596,7 +596,11 @@ after_frag( fd_net_ctx_t *      ctx,
   uchar * frame   = ctx->tx_op.frame;
   uint    xsk_idx = ctx->tx_op.xsk_idx;
 
+  if( FD_UNLIKELY( ctx->net.tx_split.is_split<0 ) ) {
+    FD_LOG_ERR(( "corrupt split tx descriptor on in_idx=%lu", in_idx ));
+  }
   if( FD_UNLIKELY( !fd_net_tx_pkt_prep( &ctx->net, frame, &sz, in_idx ) ) ) return;
+  fd_net_tx_split_linearize( &ctx->net, frame );
 
   /* Packets that failed userland routing are sent on net.sock starting
      at the IPv4 header, and the kernel builds the L2 header.  The send
@@ -1159,12 +1163,13 @@ unprivileged_init( fd_topo_t const *      topo,
     if( !strcmp( link->name, "iproute_out" ) ) ctx->net.in_kind[i] = FD_NET_IN_KIND_IPROUTE;
     else {
       ctx->net.in_kind[i] = FD_NET_IN_KIND_TX;
-      if( FD_UNLIKELY( link->mtu!=FD_NET_MTU ) ) FD_LOG_ERR(( "net tile in link %s does not have a normal MTU", link->name ));
+      if( FD_UNLIKELY( !fd_net_in_link_mtu_ok( link ) ) ) FD_LOG_ERR(( "net tile in link %s does not have a valid MTU (%lu)", link->name, link->mtu ));
     }
 
     ctx->net.in_dcache_ctx[ i ].wksp_base = topo->workspaces[ topo->objs[ link->dcache_obj_id ].wksp_id ].wksp;
     ctx->net.in_dcache_ctx[ i ].chunk0    = fd_dcache_compact_chunk0( ctx->net.in_dcache_ctx[ i ].wksp_base, link->dcache );
     ctx->net.in_dcache_ctx[ i ].wmark     = fd_dcache_compact_wmark( ctx->net.in_dcache_ctx[ i ].wksp_base, link->dcache, link->mtu );
+    fd_net_in_shred_pay_init( &ctx->net.in_dcache_ctx[ i ], topo, link );
   }
 
   fd_net_rx_protos_init( &ctx->net, topo, tile );

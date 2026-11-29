@@ -120,6 +120,7 @@ struct fd_mlx5_tx_qp {
   uint                   sq_posted;
   uint                   sq_cons;
   uint *                 sq_wqe_frame_sz;
+  uchar *                sq_wqe_extra_bb; /* 0 = 1 WQEBB, 1 = 2 WQEBBs */
 
   fd_mlx5_qp_control_t * control;
   volatile uchar *       sq_doorbell;      /* points to the SQ doorbell register in a non-cached UAR mapping. */
@@ -127,6 +128,7 @@ struct fd_mlx5_tx_qp {
   uint                   handle;           /* identifies this QP in later Linux uverbs commands. */
   uint                   qpn;              /* identifies this QP to the NIC. */
   uchar                  tx_inline_hdr_sz; /* number of Ethernet header bytes copied into each SQ WQE. */
+  uchar                  sq_last_wqe_extra_bb;
 
 };
 typedef struct fd_mlx5_tx_qp fd_mlx5_tx_qp_t;
@@ -145,10 +147,14 @@ struct fd_mlx5_uverbs_tile {
   fd_mlx5_rwq_t *   rwq;
   fd_mlx5_tx_qp_t * tx_qp;
   uint *            lkey;
+  uint *            pay_lkey;
   int *             rx_comp_channel_fd; /* NULL in performance mode */
   void *            packet_memory;
   ulong             packet_memory_sz;
   ulong             packet_iova;
+  void *            pay_memory;
+  ulong             pay_memory_sz;
+  ulong             pay_iova;
 };
 typedef struct fd_mlx5_uverbs_tile fd_mlx5_uverbs_tile_t;
 

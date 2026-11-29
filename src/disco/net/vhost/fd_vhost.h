@@ -51,6 +51,18 @@
 #define FD_VHOST_BUF_STRIDE            (2048UL)
 #define FD_VHOST_PAGE_SZ               (4096UL)
 #define FD_VHOST_TILE_MAX              (1UL)
+#define FD_VHOST_EXT_MEM_MAX           (2UL)
+
+/* Optional extra memory region registered in VHOST_USER_SET_MEM_TABLE
+   (e.g. read-only shared `shred_pay` workspace for two-segment TX). */
+struct fd_vhost_ext_mem {
+  ulong guest_phys_addr;
+  ulong memory_size;
+  ulong userspace_addr;
+  ulong mmap_offset;
+  int   fd;
+};
+typedef struct fd_vhost_ext_mem fd_vhost_ext_mem_t;
 
 /* Split virtqueue structures (standard Linux/Virtio ABI, naturally aligned) */
 struct fd_vring_desc {
@@ -134,10 +146,20 @@ fd_vhost_shm_footprint( uint rx_depth,
    handshake, and pre-fills the RX virtqueue with receive buffers.
    Returns 0 on success, -1 on failure (with errno set). */
 int
+fd_vhost_connect_ext( fd_vhost_t *              vhost,
+                      char const *              socket_path,
+                      uint                      rx_depth,
+                      uint                      tx_depth,
+                      fd_vhost_ext_mem_t const * ext_mem,
+                      ulong                     ext_mem_cnt );
+
+static inline int
 fd_vhost_connect( fd_vhost_t * vhost,
                   char const * socket_path,
                   uint         rx_depth,
-                  uint         tx_depth );
+                  uint         tx_depth ) {
+  return fd_vhost_connect_ext( vhost, socket_path, rx_depth, tx_depth, NULL, 0UL );
+}
 
 /* fd_vhost_close tears down a connected vhost-user instance. */
 void
