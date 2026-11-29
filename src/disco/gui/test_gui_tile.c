@@ -7,10 +7,12 @@
 
 #define FD_TILE_TEST
 #include "fd_gui_tile.c"
+#include "../fd_txn_m.h"
 
 #define ZSTD_STATIC_LINKING_ONLY
 #include <zstd.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 static uint
 crc32_( uchar const * p,
@@ -269,6 +271,184 @@ test_negotiation( fd_gui_ctx_t * ctx ) {
   }
 }
 
+static void
+test_unreliable_frag_staging( fd_gui_ctx_t * ctx ) {
+  ulong const map_bytes = 4UL<<30;
+  char path[ 128 ];
+  fd_cstr_printf_check( path, sizeof(path), NULL, "/tmp/fd_gui_tile_test.%i", (int)getpid() );
+  unlink( path );
+
+  void * gui_mem = aligned_alloc( fd_gui_align(), fd_gui_footprint( 1UL, 1UL, 1UL ) );
+  FD_TEST( gui_mem );
+  memset( gui_mem, 0, fd_gui_footprint( 1UL, 1UL, 1UL ) );
+  fd_gui_t * gui = (fd_gui_t *)gui_mem;
+
+  void * db_mem = aligned_alloc( fd_gui_store_align(),
+                                 fd_ulong_align_up( fd_gui_hist_store_footprint( map_bytes ), fd_gui_store_align() ) );
+  FD_TEST( db_mem );
+  gui->db = fd_gui_store_join( fd_gui_hist_store_new( db_mem, path, map_bytes, 0x0123456789abcdefUL ) );
+  FD_TEST( gui->db );
+
+  void * hist_mem = aligned_alloc( fd_gui_hist_align(),
+                                   fd_ulong_align_up( fd_gui_hist_footprint(), fd_gui_hist_align() ) );
+  FD_TEST( hist_mem );
+  gui->hist = fd_gui_hist_join( fd_gui_hist_new( hist_mem, gui->db ) );
+  FD_TEST( gui->hist );
+
+  gui->exec_done.ts = malloc( FD_GUI_EXEC_DONE_SLOT_CNT*FD_SHRED_BLK_MAX*sizeof(long) );
+  FD_TEST( gui->exec_done.ts );
+  for( ulong i=0UL; i<FD_GUI_EXEC_DONE_SLOT_CNT; i++ ) gui->exec_done.slot[ i ] = ULONG_MAX;
+
+  ctx->gui = gui;
+  ctx->db  = gui->db;
+  fd_clock_tile_init( ctx->clock );
+
+  ulong const dcache_sz = 2UL*FD_PACK_EXECLE_MTU + 4096UL;
+  uchar * dcache_buf = aligned_alloc( FD_CHUNK_ALIGN, dcache_sz );
+  FD_TEST( dcache_buf );
+  memset( dcache_buf, 0, dcache_sz );
+
+  /* Link 0: unreliable pack_execle; Link 1: unreliable execrp_replay */
+  ctx->in_kind    [ 0 ] = IN_KIND_PACK_EXECLE;
+  ctx->in_reliable[ 0 ] = 0;
+  ctx->in[ 0 ].mem      = (fd_wksp_t *)dcache_buf;
+  ctx->in[ 0 ].mtu      = FD_PACK_EXECLE_MTU;
+  ctx->in[ 0 ].chunk0   = 0UL;
+  ctx->in[ 0 ].wmark    = 4UL;
+
+  ctx->in_kind    [ 1 ] = IN_KIND_EXECRP_REPLAY;
+  ctx->in_reliable[ 1 ] = 0;
+  ctx->in[ 1 ].mem      = (fd_wksp_t *)dcache_buf;
+  ctx->in[ 1 ].mtu      = sizeof(fd_execrp_task_done_msg_t);
+  ctx->in[ 1 ].chunk0   = 0UL;
+  ctx->in[ 1 ].wmark    = 4UL;
+
+  ulong   fseq   [ 2 ] = { 77UL, 88UL };
+  ulong * in_fseq[ 2 ] = { &fseq[ 0 ], &fseq[ 1 ] };
+  fd_stem_context_t stem = { .in_fseq = in_fseq };
+
+  fd_gui_store_metrics_t const * metrics = fd_gui_store_metrics( gui->db );
+  ulong start_appends0 = metrics->ts_appends[ FD_GUI_HIST_TXN_START ];
+
+  /* 1. Torn / out-of-bounds metadata on unreliable links must soft-skip, never crash */
+  ulong mb_sig   = fd_disco_poh_sig( 777UL, POH_PKT_TYPE_MICROBLOCK, 0UL );
+  ulong exec_sig = ((ulong)FD_EXECRP_TT_TXN_EXEC)<<32;
+
+  during_frag( ctx, 0UL, 1UL, mb_sig, 99UL /* > wmark */, sizeof(fd_txn_e_t)+sizeof(fd_microblock_execle_trailer_t), 0UL );
+  FD_TEST( ctx->skip_frag==1 );
+  after_frag( ctx, 0UL, 1UL, mb_sig, sizeof(fd_txn_e_t)+sizeof(fd_microblock_execle_trailer_t), 0UL, 0UL, &stem );
+
+  during_frag( ctx, 0UL, 2UL, mb_sig, 0UL, FD_PACK_EXECLE_MTU+64UL /* > mtu */, 0UL );
+  FD_TEST( ctx->skip_frag==1 );
+  after_frag( ctx, 0UL, 2UL, mb_sig, FD_PACK_EXECLE_MTU+64UL, 0UL, 0UL, &stem );
+
+  during_frag( ctx, 0UL, 3UL, mb_sig, 0UL, sizeof(fd_microblock_execle_trailer_t)+7UL /* unaligned */, 0UL );
+  FD_TEST( ctx->skip_frag==1 );
+  after_frag( ctx, 0UL, 3UL, mb_sig, sizeof(fd_microblock_execle_trailer_t)+7UL, 0UL, 0UL, &stem );
+
+  ulong bad_poh_sig = fd_disco_poh_sig( 777UL, 1UL /* non-microblock */, 0UL );
+  during_frag( ctx, 0UL, 4UL, bad_poh_sig, 0UL, sizeof(fd_txn_e_t)+sizeof(fd_microblock_execle_trailer_t), 0UL );
+  FD_TEST( ctx->skip_frag==1 );
+  after_frag( ctx, 0UL, 4UL, bad_poh_sig, sizeof(fd_txn_e_t)+sizeof(fd_microblock_execle_trailer_t), 0UL, 0UL, &stem );
+
+  during_frag( ctx, 1UL, 5UL, exec_sig, 0UL, 16UL /* wrong sz */, 0UL );
+  FD_TEST( ctx->skip_frag==1 );
+  after_frag( ctx, 1UL, 5UL, exec_sig, 16UL, 0UL, 0UL, &stem );
+
+  FD_TEST( metrics->ts_appends[ FD_GUI_HIST_TXN_START ]==start_appends0 );
+  FD_TEST( fseq[ 0 ]==77UL && fseq[ 1 ]==88UL );
+
+  /* 2. Valid unreliable pack_execle staged in during_frag survives dcache clobber before after_frag */
+  memset( dcache_buf, 0, dcache_sz );
+  fd_txn_e_t * txne = (fd_txn_e_t *)dcache_buf;
+  txne->txnp->payload[ 0 ]  = 1U;
+  for( ulong b=0UL; b<64UL; b++ ) txne->txnp->payload[ 1UL+b ] = (uchar)(0xA0U+b);
+  txne->txnp->payload[ 65 ] = 1U;
+  txne->txnp->payload[ 68 ] = 1U;
+  txne->txnp->payload_sz    = 134U;
+  txne->txnp->source_tpu    = FD_TXN_M_TPU_SOURCE_QUIC;
+  txne->txnp->source_ipv4   = 0x0A010203U;
+  FD_TEST( fd_txn_parse( txne->txnp->payload, txne->txnp->payload_sz, TXN( txne->txnp ), NULL ) );
+
+  fd_microblock_execle_trailer_t * tr = (fd_microblock_execle_trailer_t *)(txne + 1);
+  tr->bank_idx       = 0UL;
+  tr->bank_seq       = 9UL;
+  tr->microblock_idx = 3UL;
+  tr->pack_txn_idx   = 42UL;
+
+  ulong mb_sz  = sizeof(fd_txn_e_t)+sizeof(fd_microblock_execle_trailer_t);
+  ulong tscomp = fd_frag_meta_ts_comp( fd_tickcount() );
+  during_frag( ctx, 0UL, 10UL, mb_sig, 0UL, mb_sz, 0UL );
+  FD_TEST( !ctx->skip_frag );
+
+  /* Simulate producer wrapping shared dcache while after_frag runs */
+  uchar expected_sig[ 64 ];
+  for( ulong b=0UL; b<64UL; b++ ) expected_sig[ b ] = (uchar)(0xA0U+b);
+  memset( dcache_buf, 0xFF, mb_sz );
+
+  after_frag( ctx, 0UL, 10UL, mb_sig, mb_sz, tscomp, tscomp, &stem );
+  FD_TEST( fseq[ 0 ]==77UL ); /* unreliable link must NOT write fseq */
+  FD_TEST( metrics->ts_appends[ FD_GUI_HIST_TXN_START ]==start_appends0+1UL );
+  fd_gui_leader_slot_t * lslot = fd_gui_slot_leader_get( gui, 777UL, 9UL );
+  FD_TEST( lslot && lslot->begin_microblocks==1U );
+
+  fd_gui_hist_iter_t it[ 1 ];
+  FD_TEST( !fd_gui_hist_range_begin( gui, it, FD_GUI_HIST_TXN_START, 0L, LONG_MAX-1L, NULL, NULL ) );
+  FD_TEST( fd_gui_hist_range_next( it ) );
+  fd_gui_store_txn_start_t const * srec = (fd_gui_store_txn_start_t const *)it->rec;
+  FD_TEST( srec->slot==777UL && srec->bank_seq==9UL && srec->txn_idx==42UL && srec->microblock_idx==3U );
+  FD_TEST( srec->source_tpu==FD_TXN_M_TPU_SOURCE_QUIC && srec->source_ipv4==0x0A010203U );
+  FD_TEST( !memcmp( srec->signature, expected_sig, 64UL ) );
+  fd_gui_hist_range_end( it );
+
+  /* 3. Valid unreliable execrp_replay staged in during_frag survives dcache clobber before after_frag */
+  memset( dcache_buf, 0, sizeof(fd_execrp_task_done_msg_t) );
+  fd_execrp_task_done_msg_t * emsg = (fd_execrp_task_done_msg_t *)dcache_buf;
+  emsg->txn_exec->slot            = 888UL;
+  emsg->txn_exec->start_shred_idx = 0U;
+  emsg->txn_exec->end_shred_idx   = 4U;
+
+  FD_TEST( !before_frag( ctx, 1UL, 20UL, exec_sig ) );
+  FD_TEST(  before_frag( ctx, 1UL, 20UL, 0UL      ) ); /* non-TXN_EXEC filtered */
+  during_frag( ctx, 1UL, 20UL, exec_sig, 0UL, sizeof(fd_execrp_task_done_msg_t), 0UL );
+  FD_TEST( !ctx->skip_frag );
+  memset( dcache_buf, 0xFF, sizeof(fd_execrp_task_done_msg_t) );
+
+  after_frag( ctx, 1UL, 20UL, exec_sig, sizeof(fd_execrp_task_done_msg_t), tscomp, tscomp, &stem );
+  FD_TEST( fseq[ 1 ]==88UL );
+  ulong ring = 888UL % FD_GUI_EXEC_DONE_SLOT_CNT;
+  FD_TEST( gui->exec_done.slot[ ring ]==888UL );
+  for( ulong s=0UL; s<4UL; s++ ) FD_TEST( gui->exec_done.ts[ ring*FD_SHRED_BLK_MAX + s ] < LONG_MAX );
+  FD_TEST( gui->exec_done.ts[ ring*FD_SHRED_BLK_MAX + 4UL ]==LONG_MAX );
+
+  /* 4. Reliable pack_execle still returns credit immediately */
+  ctx->in_reliable[ 0 ] = 1;
+  memset( dcache_buf, 0, mb_sz );
+  txne->txnp->payload[ 0 ]  = 1U;
+  txne->txnp->payload[ 65 ] = 1U;
+  txne->txnp->payload[ 68 ] = 1U;
+  txne->txnp->payload_sz    = 134U;
+  txne->txnp->source_tpu    = FD_TXN_M_TPU_SOURCE_UDP;
+  FD_TEST( fd_txn_parse( txne->txnp->payload, txne->txnp->payload_sz, TXN( txne->txnp ), NULL ) );
+  tr->bank_seq       = 9UL;
+  tr->microblock_idx = 4UL;
+  tr->pack_txn_idx   = 43UL;
+  during_frag( ctx, 0UL, 100UL, mb_sig, 0UL, mb_sz, 0UL );
+  after_frag( ctx, 0UL, 100UL, mb_sig, mb_sz, tscomp, tscomp, &stem );
+  FD_TEST( fseq[ 0 ]==101UL );
+
+  fd_gui_store_delete( fd_gui_store_leave( gui->db ) );
+  unlink( path );
+  free( dcache_buf );
+  free( gui->exec_done.ts );
+  free( hist_mem );
+  free( db_mem );
+  free( gui_mem );
+  ctx->gui = NULL;
+  ctx->db  = NULL;
+  FD_LOG_NOTICE(( "test_unreliable_frag_staging: ok" ));
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -281,6 +461,7 @@ main( int     argc,
 
   test_assets();
   test_negotiation( ctx );
+  test_unreliable_frag_staging( ctx );
 
   free( ctx );
 

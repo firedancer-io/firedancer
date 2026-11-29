@@ -850,6 +850,161 @@ test_txn_insert_bounds( fd_gui_t * gui ) {
   FD_LOG_NOTICE(( "test_txn_insert_bounds: ok" ));
 }
 
+/* Verify that when unreliable pack_execle drops microblock_execution_begin
+   frags (partial or total loss), slot.query_transactions still self-heals
+   once reliable execle_poh and pack_poh complete the slot, serving all
+   surviving (start, end) pairs while FD_GUI_HIST_REPLAY_TXN retains 100%
+   of landed leader transactions. */
+
+static void
+test_leader_missed_begin_self_heal( fd_gui_t * gui ) {
+  fd_txn_e_t txn[ 1 ] = {0};
+  txn->txnp->payload[ 0 ]  = 1U;
+  txn->txnp->payload[ 65 ] = 1U;
+  txn->txnp->payload[ 68 ] = 1U;
+  txn->txnp->payload_sz    = 134UL;
+  txn->txnp->source_tpu    = FD_TXN_M_TPU_SOURCE_UDP;
+  txn->txnp->flags         = FD_TXN_P_FLAGS_EXECUTE_SUCCESS;
+  txn->txnp->execle_cu.actual_consumed_cus = 300U;
+  FD_TEST( fd_txn_parse( txn->txnp->payload, txn->txnp->payload_sz, TXN( txn->txnp ), NULL ) );
+
+  gui->tick_per_ns             = 1e30;
+  gui->leader_slot_pending     = ULONG_MAX;
+  gui->leader_bank_seq_pending = ULONG_MAX;
+
+  /* Partial loss: 4 microblocks executed (txn_idx 10..13), begin missed for 0 and 2 */
+  ulong const slot_a   = 550UL;
+  ulong const seq_a    = 13UL;
+  long  const start_ns = sec_ns( 20UL );
+  fd_gui_became_leader( gui, slot_a, start_ns, start_ns+sec_ns( 2UL ), 60000000UL, 8UL, seq_a );
+
+  fd_txn_ns_dt_t dt = { .commit_end = 50.0f };
+  long tick = fd_tickcount();
+  for( ulong i=0UL; i<4UL; i++ ) {
+    long mb_ns = start_ns + (long)(i*1000UL);
+    if( i==1UL || i==3UL ) {
+      fd_gui_microblock_execution_begin( gui, mb_ns, slot_a, txn, 1UL, (uint)i, 10UL+i, seq_a, sec_ns( 200UL+i ) );
+    }
+    if( i<3UL ) {
+      fd_gui_microblock_execution_end( gui, mb_ns+100L, 0UL, slot_a, 1UL, txn->txnp, 10UL+i, dt, tick, 0UL, seq_a, sec_ns( 210UL+i ) );
+    }
+  }
+
+  fd_done_packing_t done_packing = { .microblocks_in_slot = 4UL, .end_slot_reason = FD_PACK_END_SLOT_REASON_TIME };
+  fd_gui_unbecame_leader( gui, slot_a, &done_packing );
+
+  fd_gui_leader_slot_t * lslot = fd_gui_slot_leader_get( gui, slot_a, seq_a );
+  FD_TEST( lslot && lslot->begin_microblocks==2U && lslot->end_microblocks==3U && lslot->microblocks_upper_bound==4U );
+
+  fd_gui_store_txn_start_t starts[ 4 ];
+  fd_gui_store_txn_end_t   ends  [ 4 ];
+  fd_gui_slot_txn_join_t   joined[ 4 ];
+  gui->slot_txn_scratch.starts = starts;
+  gui->slot_txn_scratch.ends   = ends;
+  gui->slot_txn_scratch.joined = joined;
+  gui->slot_txn_scratch.max    = 4UL;
+
+  fd_gui_slot_t slot = { .slot=slot_a, .bank_seq=seq_a, .parent_slot=ULONG_MAX,
+                         .completed_time=LONG_MAX, .level=FD_GUI_SLOT_LEVEL_COMPLETED,
+                         .skip=FD_GUI_SKIP_STATUS_NOT_SKIPPED, .vote_slot=ULONG_MAX };
+
+  void * http_mem = test_http_open( gui, 1UL<<20 );
+
+  /* While end_microblocks (3) < microblocks_upper_bound (4), transactions remain null */
+  fd_gui_printf_slot_transactions_request( gui, slot_a, 1UL, &slot );
+  FD_TEST( !gui->http->stage_err );
+  ulong len = fd_http_server_stage_len( gui->http );
+  fd_jtok_t j[ 1 ];
+  fd_jtok_str_t key;
+  int saw_null_txns = 0;
+  fd_jtok_init( j, (char const *)gui->http->oring+gui->http->stage_off%gui->http->oring_sz, len );
+  fd_jtok_obj_enter( j );
+  while( fd_jtok_obj_next( j, &key ) ) {
+    if( !fd_jtok_str_eq( &key, "value" ) ) continue;
+    fd_jtok_obj_enter( j );
+    while( fd_jtok_obj_next( j, &key ) ) {
+      if( fd_jtok_str_eq( &key, "transactions" ) ) {
+        fd_jtok_null( j );
+        saw_null_txns = !fd_jtok_err( j );
+      }
+    }
+  }
+  FD_TEST( !fd_jtok_fini( j ) && saw_null_txns );
+  fd_http_server_stage_trunc( gui->http, 0UL );
+
+  /* Deliver final end_microblock (4/4): self-heals despite begin_microblocks==2 */
+  fd_gui_microblock_execution_end( gui, start_ns+3100L, 0UL, slot_a, 1UL, txn->txnp, 13UL, dt, tick, 0UL, seq_a, sec_ns( 213UL ) );
+  lslot = fd_gui_slot_leader_get( gui, slot_a, seq_a );
+  FD_TEST( lslot && lslot->begin_microblocks==2U && lslot->end_microblocks==4U );
+  FD_TEST( count_ts( gui, FD_GUI_HIST_REPLAY_TXN, ULONG_MAX )==4UL ); /* 100% of landed txns recorded via execle_poh */
+
+  fd_gui_printf_slot_transactions_request( gui, slot_a, 2UL, &slot );
+  FD_TEST( !gui->http->stage_err );
+  len = fd_http_server_stage_len( gui->http );
+  fd_jtok_init( j, (char const *)gui->http->oring+gui->http->stage_off%gui->http->oring_sz, len );
+  ulong mb_ids[ 2 ] = { 99UL, 99UL };
+  ulong mb_cnt = 0UL;
+  fd_jtok_obj_enter( j );
+  while( fd_jtok_obj_next( j, &key ) ) {
+    if( !fd_jtok_str_eq( &key, "value" ) ) continue;
+    fd_jtok_obj_enter( j );
+    while( fd_jtok_obj_next( j, &key ) ) {
+      if( !fd_jtok_str_eq( &key, "transactions" ) ) continue;
+      fd_jtok_obj_enter( j );
+      while( fd_jtok_obj_next( j, &key ) ) {
+        if( !fd_jtok_str_eq( &key, "txn_microblock_id" ) ) continue;
+        fd_jtok_arr_enter( j );
+        while( fd_jtok_arr_next( j ) ) {
+          FD_TEST( mb_cnt<2UL );
+          fd_jtok_ulong( j, &mb_ids[ mb_cnt++ ] );
+        }
+      }
+    }
+  }
+  FD_TEST( !fd_jtok_fini( j ) && mb_cnt==2UL && mb_ids[ 0 ]==1UL && mb_ids[ 1 ]==3UL );
+  fd_http_server_stage_trunc( gui->http, 0UL );
+
+  /* Total pack_execle loss: 0 begins, 2 ends -> valid empty transactions object, no crash */
+  ulong const slot_b = 551UL;
+  ulong const seq_b  = 14UL;
+  fd_gui_became_leader( gui, slot_b, sec_ns( 30UL ), sec_ns( 32UL ), 60000000UL, 8UL, seq_b );
+  for( ulong i=0UL; i<2UL; i++ ) {
+    fd_gui_microblock_execution_end( gui, sec_ns( 30UL )+100L, 0UL, slot_b, 1UL, txn->txnp, 20UL+i, dt, tick, 0UL, seq_b, sec_ns( 220UL+i ) );
+  }
+  done_packing.microblocks_in_slot = 2UL;
+  fd_gui_unbecame_leader( gui, slot_b, &done_packing );
+
+  slot.slot     = slot_b;
+  slot.bank_seq = seq_b;
+  fd_gui_printf_slot_transactions_request( gui, slot_b, 3UL, &slot );
+  FD_TEST( !gui->http->stage_err );
+  len = fd_http_server_stage_len( gui->http );
+  int saw_empty_mb = 0;
+  fd_jtok_init( j, (char const *)gui->http->oring+gui->http->stage_off%gui->http->oring_sz, len );
+  fd_jtok_obj_enter( j );
+  while( fd_jtok_obj_next( j, &key ) ) {
+    if( !fd_jtok_str_eq( &key, "value" ) ) continue;
+    fd_jtok_obj_enter( j );
+    while( fd_jtok_obj_next( j, &key ) ) {
+      if( !fd_jtok_str_eq( &key, "transactions" ) ) continue;
+      fd_jtok_obj_enter( j );
+      while( fd_jtok_obj_next( j, &key ) ) {
+        if( !fd_jtok_str_eq( &key, "txn_microblock_id" ) ) continue;
+        ulong empty_cnt = 0UL;
+        fd_jtok_arr_enter( j );
+        while( fd_jtok_arr_next( j ) ) empty_cnt++;
+        saw_empty_mb = (empty_cnt==0UL && !fd_jtok_err( j ));
+      }
+    }
+  }
+  FD_TEST( !fd_jtok_fini( j ) && saw_empty_mb );
+  FD_TEST( count_ts( gui, FD_GUI_HIST_REPLAY_TXN, ULONG_MAX )==6UL );
+
+  test_http_close( gui, http_mem );
+  memset( &gui->slot_txn_scratch, 0, sizeof(gui->slot_txn_scratch) );
+  FD_LOG_NOTICE(( "test_leader_missed_begin_self_heal: ok" ));
+}
+
 static void
 test_waterfall_snapshots( fd_gui_t * gui ) {
   fd_topo_t * topo = calloc( 1UL, sizeof(fd_topo_t) );
@@ -2219,6 +2374,10 @@ main( int     argc,
   test_store_t la[ 1 ];
   store_open( la, TEST_STORE_BYTES, 30 );
   test_leader_active_slot( la->gui );
+  store_close( la );
+
+  store_open( la, TEST_STORE_BYTES, 31 );
+  test_leader_missed_begin_self_heal( la->gui );
   store_close( la );
 
   store_open( rv, TEST_STORE_BYTES, 32 );
