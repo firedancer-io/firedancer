@@ -79,6 +79,11 @@ typedef struct fd_vm_acc_region_meta fd_vm_acc_region_meta_t;
 
 struct __attribute__((aligned(FD_VM_HOST_REGION_ALIGN))) fd_vm {
 
+  /* registers, indexed [0,FD_VM_REG_CNT), with padding
+     Keeping these at the top of vm helps vm->reg[i] instruction coding,
+     and uses less uops. */
+  ulong reg[ FD_VM_REG_MAX ];
+
   /* VM configuration */
 
   /* FIXME: suspect these three should be replaced by some kind of VM
@@ -200,12 +205,7 @@ struct __attribute__((aligned(FD_VM_HOST_REGION_ALIGN))) fd_vm {
   fd_vm_acc_region_meta_t * acc_region_metas;                /* Represents a mapping from the instruction account indices
                                                                 from the instruction context to the input memory region index
                                                                 of the account's metadata region in the input space. */
-  uchar                     is_deprecated;                   /* The vm requires additional checks in certain CPIs if the
-                                                                vm's current instance was initialized by a deprecated program. */
 
-  ulong                     reg   [ FD_VM_REG_MAX         ]; /* registers, indexed [0,FD_VM_REG_CNT).  Note that FD_VM_REG_MAX>FD_VM_REG_CNT.
-                                                                As such, malformed instructions, which can have src/dst reg index in
-                                                                [0,FD_VM_REG_MAX), cannot access info outside reg.  Aligned 8. */
   fd_sha256_t * sha; /* Pre-joined SHA instance. This should be re-initialised before every use. */
 
   ulong magic;    /* ==FD_VM_MAGIC */
@@ -218,11 +218,12 @@ struct __attribute__((aligned(FD_VM_HOST_REGION_ALIGN))) fd_vm {
        data access violations. */
   ulong segv_vaddr;
   ulong segv_access_len;
-  uchar segv_access_type;
 
   ulong sbpf_version;     /* SBPF version, SIMD-0161 */
 
-  int dump_syscall_to_pb; /* If true, syscalls will be dumped to the specified output directory */
+  uchar is_deprecated;    /* Additional CPI checks if initialized by a deprecated loader */
+  uchar segv_access_type;
+  int   dump_syscall_to_pb; /* If true, syscalls will be dumped to the specified output directory */
 
   /* fd_vm_new zero-initializes up to this point only */
 
@@ -251,7 +252,7 @@ FD_PROTOTYPES_BEGIN
    integer power of 2.  FOOTPRINT is a multiple of align.
    These are provided to facilitate compile time declarations. */
 #define FD_VM_ALIGN     FD_VM_HOST_REGION_ALIGN
-#define FD_VM_FOOTPRINT (527840UL)
+#define FD_VM_FOOTPRINT (527824UL)
 
 /* fd_vm_{align,footprint} give the needed alignment and footprint
    of a memory region suitable to hold an fd_vm_t.
