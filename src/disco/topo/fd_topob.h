@@ -141,6 +141,14 @@ fd_topob_tile_in( fd_topo_t *  topo,
                   int          reliable,
                   int          polled );
 
+void
+fd_topob_tile_in_qos( fd_topo_t *  topo,
+                      char const * tile_name,
+                      ulong        tile_kind_id,
+                      char const * link_name,
+                      ulong        link_kind_id,
+                      uchar        qos );
+
 /* Add an output link to the tile.  This doesn't do much by itself,
    but will cause the link to get mapped in as writable for the tile,
    and the tile can later look up the link by name and write to it

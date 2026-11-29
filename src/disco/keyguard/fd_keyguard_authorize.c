@@ -256,6 +256,18 @@ fd_keyguard_authorize_bls_pubkey( fd_keyguard_authority_t const * authority FD_P
 }
 
 static int
+fd_keyguard_authorize_bls_key( fd_keyguard_authority_t const * authority FD_PARAM_UNUSED,
+                               uchar const *                   data,
+                               ulong                           sz,
+                               int                             sign_type ) {
+  if( FD_UNLIKELY( sign_type != FD_KEYGUARD_SIGN_TYPE_BLS_KEY ) ) return 0;
+  if( FD_UNLIKELY( sz != FD_KEYGUARD_BLS_KEY_REQ_SZ ) ) return 0;
+
+  ulong authority_idx = FD_LOAD( ulong, data );
+  return authority_idx==ULONG_MAX || authority_idx<FD_KEYGUARD_AUTH_VOTERS_MAX;
+}
+
+static int
 fd_keyguard_authorize_vote_history( fd_keyguard_authority_t const * authority,
                                     uchar const *                   data,
                                     ulong                           sz,
@@ -391,9 +403,11 @@ fd_keyguard_payload_authorize( fd_keyguard_authority_t const * authority,
                     fd_keyguard_authorize_ag_vote( authority, data, sz, sign_type );
     int pubkey_ok = (!!( payload_mask & FD_KEYGUARD_PAYLOAD_BLS_PUBKEY )) &&
                     fd_keyguard_authorize_bls_pubkey( authority, data, sz, sign_type );
+    int blskey_ok = (!!( payload_mask & FD_KEYGUARD_PAYLOAD_BLS_KEY )) &&
+                    fd_keyguard_authorize_bls_key( authority, data, sz, sign_type );
     int vh_ok     = (!!( payload_mask & FD_KEYGUARD_PAYLOAD_VOTE_HISTORY )) &&
                     fd_keyguard_authorize_vote_history( authority, data, sz, sign_type );
-    if( FD_UNLIKELY( !tls_ok && !vote_ok && !pubkey_ok && !vh_ok ) ) {
+    if( FD_UNLIKELY( !tls_ok && !vote_ok && !pubkey_ok && !blskey_ok && !vh_ok ) ) {
       FD_LOG_WARNING(( "unauthorized payload type for votor (mask=%#lx)", payload_mask ));
       return 0;
     }

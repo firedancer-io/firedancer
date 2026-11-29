@@ -698,6 +698,7 @@ fd_topos_sock_lo( fd_topo_t *            topo,
         char const * fseq_wksp = topo->workspaces[ topo->objs[ consumer->in_link_fseq_obj_id[ k ] ].wksp_id ].name;
         fd_topob_tile_in( topo, consumer->name, consumer->kind_id, fseq_wksp, sock_out_link->name, sock_out_link->kind_id,
                           consumer->in_link_reliable[ k ], consumer->in_link_poll[ k ] );
+        consumer->in_link_qos[ consumer->in_cnt-1UL ] = consumer->in_link_qos[ k ];
       }
     }
   }

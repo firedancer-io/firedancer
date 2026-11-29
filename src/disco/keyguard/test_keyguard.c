@@ -218,6 +218,37 @@ test_bls_pubkey_authorize( void ) {
 }
 
 static void
+test_bls_key_authorize( void ) {
+  fd_keyguard_authority_t authority = {0};
+  uchar query[ FD_KEYGUARD_BLS_KEY_REQ_SZ+1UL ] = {0};
+  fd_memset( query+sizeof(ulong), 0x5c, 32UL ); /* OTP */
+
+  FD_TEST( fd_keyguard_payload_match( query, FD_KEYGUARD_BLS_KEY_REQ_SZ, FD_KEYGUARD_SIGN_TYPE_BLS_KEY )==FD_KEYGUARD_PAYLOAD_BLS_KEY );
+  FD_TEST(  fd_keyguard_payload_authorize( &authority, query, FD_KEYGUARD_BLS_KEY_REQ_SZ,     FD_KEYGUARD_ROLE_VOTOR,  FD_KEYGUARD_SIGN_TYPE_BLS_KEY    ) );
+  /* wrong sign type */
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, query, FD_KEYGUARD_BLS_KEY_REQ_SZ,     FD_KEYGUARD_ROLE_VOTOR,  FD_KEYGUARD_SIGN_TYPE_BLS        ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, query, FD_KEYGUARD_BLS_KEY_REQ_SZ,     FD_KEYGUARD_ROLE_VOTOR,  FD_KEYGUARD_SIGN_TYPE_BLS_PUBKEY ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, query, FD_KEYGUARD_BLS_KEY_REQ_SZ,     FD_KEYGUARD_ROLE_VOTOR,  FD_KEYGUARD_SIGN_TYPE_ED25519    ) );
+  /* no role other than votor may request masked BLS keys */
+  for( int role=0; role<FD_KEYGUARD_ROLE_CNT; role++ ) {
+    if( role==FD_KEYGUARD_ROLE_VOTOR ) continue;
+    FD_TEST( !fd_keyguard_payload_authorize( &authority, query, FD_KEYGUARD_BLS_KEY_REQ_SZ, role, FD_KEYGUARD_SIGN_TYPE_BLS_KEY ) );
+  }
+  /* wrong size */
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, query, FD_KEYGUARD_BLS_KEY_REQ_SZ-1UL, FD_KEYGUARD_ROLE_VOTOR,  FD_KEYGUARD_SIGN_TYPE_BLS_KEY ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, query, FD_KEYGUARD_BLS_KEY_REQ_SZ+1UL, FD_KEYGUARD_ROLE_VOTOR,  FD_KEYGUARD_SIGN_TYPE_BLS_KEY ) );
+  /* authority index bounds */
+  FD_STORE( ulong, query, 15UL );
+  FD_TEST(  fd_keyguard_payload_authorize( &authority, query, FD_KEYGUARD_BLS_KEY_REQ_SZ,     FD_KEYGUARD_ROLE_VOTOR,  FD_KEYGUARD_SIGN_TYPE_BLS_KEY ) );
+  FD_STORE( ulong, query, ULONG_MAX );
+  FD_TEST(  fd_keyguard_payload_authorize( &authority, query, FD_KEYGUARD_BLS_KEY_REQ_SZ,     FD_KEYGUARD_ROLE_VOTOR,  FD_KEYGUARD_SIGN_TYPE_BLS_KEY ) );
+  FD_STORE( ulong, query, 16UL );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, query, FD_KEYGUARD_BLS_KEY_REQ_SZ,     FD_KEYGUARD_ROLE_VOTOR,  FD_KEYGUARD_SIGN_TYPE_BLS_KEY ) );
+  FD_STORE( ulong, query, ULONG_MAX-1UL );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, query, FD_KEYGUARD_BLS_KEY_REQ_SZ,     FD_KEYGUARD_ROLE_VOTOR,  FD_KEYGUARD_SIGN_TYPE_BLS_KEY ) );
+}
+
+static void
 test_vote_history_authorize( void ) {
   /* The only VoteHistory body the votor writes: identity, nine empty
      collections and root. */
@@ -300,6 +331,7 @@ main( int     argc,
   test_txn_v1_match();
   test_ag_vote_authorize();
   test_bls_pubkey_authorize();
+  test_bls_key_authorize();
   test_vote_history_authorize();
   test_failov_message();
   test_snapshot_hashes_authorize();

@@ -262,6 +262,9 @@ struct fd_votor_tile {
   ulong                auth_vtr_path_cnt;
   fd_keyswitch_t *     auth_vtr_keyswitch;
   fd_keyguard_client_t keyguard_client[1];
+  fd_bls_sec_t *       bls_sec_keys;     /* PKU-protected page [0]=identity, [1..16]=auth_voters; NULL in mock tests */
+  int                  bls_sec_pkey;     /* x86 PKU protection key, or -1 if unavailable */
+  fd_rng_t             bls_otp_rng[1];
 
   /* Vote history */
 
@@ -1081,14 +1084,107 @@ publish_reward_vote( fd_votor_tile_t *   ctx,
   rv->retry_ts = now + rv->backoff;
 }
 
-static void
+#if FD_HAS_X86
+static inline uint
+votor_rdpkru( void ) {
+  uint eax, edx;
+  uint ecx = 0U;
+  __asm__ __volatile__( ".byte 0x0f, 0x01, 0xee" : "=a"(eax), "=d"(edx) : "c"(ecx) );
+  return eax;
+}
+
+static inline void
+votor_wrpkru( uint pkru ) {
+  uint ecx = 0U, edx = 0U;
+  __asm__ __volatile__( ".byte 0x0f, 0x01, 0xef" : : "a"(pkru), "c"(ecx), "d"(edx) : "memory" );
+}
+#endif
+
+/* Hardware PKU transitions (~2 ns WRPKRU, zero syscalls):
+   - lock:      PKEY_DISABLE_ACCESS | PKEY_DISABLE_WRITE (3U): any stray
+                load/store or kernel copy_from_user faults at the MMU.
+   - unlock_ro: PKEY_DISABLE_WRITE (2U): read-only during fd_bls_sec_sign.
+   - unlock_rw: 0U: read-write only while unmasking a newly derived key. */
+
+static inline void
+votor_bls_pkey_lock( int pkey ) {
+#if FD_HAS_X86
+  if( FD_LIKELY( pkey>=0 ) ) {
+    uint shift = 2U*(uint)pkey;
+    votor_wrpkru( (votor_rdpkru() & ~(3U<<shift)) | (3U<<shift) );
+  }
+#else
+  (void)pkey;
+#endif
+  FD_COMPILER_MFENCE();
+}
+
+static inline void
+votor_bls_pkey_unlock_ro( int pkey ) {
+#if FD_HAS_X86
+  if( FD_LIKELY( pkey>=0 ) ) {
+    uint shift = 2U*(uint)pkey;
+    votor_wrpkru( (votor_rdpkru() & ~(3U<<shift)) | (2U<<shift) );
+  }
+#else
+  (void)pkey;
+#endif
+  FD_COMPILER_MFENCE();
+}
+
+static inline void
+votor_bls_pkey_unlock_rw( int pkey ) {
+#if FD_HAS_X86
+  if( FD_LIKELY( pkey>=0 ) ) {
+    uint shift = 2U*(uint)pkey;
+    votor_wrpkru( votor_rdpkru() & ~(3U<<shift) );
+  }
+#else
+  (void)pkey;
+#endif
+  FD_COMPILER_MFENCE();
+}
+
+static void FD_FN_SENSITIVE
+fetch_bls_key( fd_votor_tile_t * ctx,
+               ulong             authority_idx,
+               uchar             pubkey_out[ static FD_BLS_PUB_COMPRESSED_SZ ] ) {
+  if( FD_UNLIKELY( !ctx->bls_sec_keys ) ) {
+    fd_keyguard_client_bls_pubkey( ctx->keyguard_client, pubkey_out, authority_idx );
+    return;
+  }
+  uchar otp[ FD_BLS_SEC_SZ ];
+  uchar masked[ FD_BLS_SEC_SZ ];
+  for( ulong w=0UL; w<FD_BLS_SEC_SZ/sizeof(ulong); w++ ) {
+    ulong r = fd_rng_ulong( ctx->bls_otp_rng ) ^ (ulong)fd_tickcount();
+    FD_STORE( ulong, otp + w*sizeof(ulong), r );
+  }
+  fd_keyguard_client_bls_key_masked( ctx->keyguard_client, masked, pubkey_out, authority_idx, otp );
+
+  ulong slot_idx = authority_idx==ULONG_MAX ? 0UL : authority_idx+1UL;
+  votor_bls_pkey_unlock_rw( ctx->bls_sec_pkey );
+  uchar * dst = (uchar *)&ctx->bls_sec_keys[ slot_idx ];
+  for( ulong j=0UL; j<FD_BLS_SEC_SZ; j++ ) dst[ j ] = (uchar)(masked[ j ] ^ otp[ j ]);
+  votor_bls_pkey_lock( ctx->bls_sec_pkey );
+
+  fd_memzero_explicit( otp,    sizeof(otp)    );
+  fd_memzero_explicit( masked, sizeof(masked) );
+}
+
+static void FD_FN_SENSITIVE
 load_keys( fd_votor_tile_t * ctx,
            ulong             path_cnt ) {
+
+  if( FD_LIKELY( ctx->bls_sec_keys ) ) {
+    votor_bls_pkey_unlock_rw( ctx->bls_sec_pkey );
+    fd_memzero_explicit( ctx->bls_sec_keys, (1UL+FD_KEYGUARD_AUTH_VOTERS_MAX)*sizeof(fd_bls_sec_t) );
+    votor_bls_pkey_lock( ctx->bls_sec_pkey );
+  }
 
   /* special case the identity.  We already know the bls pubkey */
 
   auth_vtr_key_t bls_key;
-  fd_keyguard_client_bls_pubkey( ctx->keyguard_client, bls_key.uc, ULONG_MAX );
+  fetch_bls_key( ctx, ULONG_MAX, bls_key.uc );
   auth_vtr_clear( ctx->auth_vtr );
   auth_vtr_insert( ctx->auth_vtr, bls_key )->paths_idx = ULONG_MAX;
 
@@ -1096,7 +1192,7 @@ load_keys( fd_votor_tile_t * ctx,
      pubkey from the sign tile. */
 
   for( ulong i=0UL; i<path_cnt; i++ ) {
-    fd_keyguard_client_bls_pubkey( ctx->keyguard_client, bls_key.uc, i );
+    fetch_bls_key( ctx, i, bls_key.uc );
     auth_vtr_t const * exists = auth_vtr_query_const( ctx->auth_vtr, bls_key, NULL );
     if( FD_UNLIKELY( exists ) ) {
       if( FD_LIKELY( exists->paths_idx==ULONG_MAX ) ) continue; /* the identity is also an authorized voter */
@@ -1152,7 +1248,7 @@ update_own_bls_key( fd_votor_tile_t * ctx ) {
   }
 }
 
-static void
+static void FD_FN_SENSITIVE
 sign_vote( void *         signer_ctx,
            fd_bls_sig_t * sig,
            uchar const *  public_key,
@@ -1165,6 +1261,13 @@ sign_vote( void *         signer_ctx,
   }
   auth_vtr_t const * auth_vtr = auth_vtr_query_const( ctx->auth_vtr, *(auth_vtr_key_t const *)fd_type_pun_const( public_key ), NULL );
   if( FD_UNLIKELY( !auth_vtr ) ) FD_LOG_CRIT(( "no key derives the requested BLS public key" ));
+  if( FD_LIKELY( ctx->bls_sec_keys ) ) {
+    ulong key_idx = auth_vtr->paths_idx==ULONG_MAX ? 0UL : auth_vtr->paths_idx+1UL;
+    votor_bls_pkey_unlock_ro( ctx->bls_sec_pkey );
+    fd_bls_sec_sign( &ctx->bls_sec_keys[ key_idx ], payload, payload_sz, sig );
+    votor_bls_pkey_lock( ctx->bls_sec_pkey );
+    return;
+  }
   uchar sig_bytes[ FD_BLS_SIG_SZ ];
   fd_keyguard_client_ag_vote_sign( ctx->keyguard_client, sig_bytes, auth_vtr->paths_idx, payload, payload_sz );
   if( FD_UNLIKELY( fd_bls_sig_de( sig, sig_bytes ) ) ) FD_LOG_CRIT(( "sign tile returned an invalid BLS signature" ));
@@ -2042,7 +2145,7 @@ during_housekeeping( fd_votor_tile_t * ctx ) {
          tile and add to the auth voter map. */
 
       if( FD_UNLIKELY( ctx->auth_vtr_path_cnt==FD_KEYGUARD_AUTH_VOTERS_MAX ) ) FD_LOG_CRIT(( "keyswitch: too many authorized voters, keys not synced up with sign tile" ));
-      fd_keyguard_client_bls_pubkey( ctx->keyguard_client, bls_key.uc, ctx->auth_vtr_path_cnt );
+      fetch_bls_key( ctx, ctx->auth_vtr_path_cnt, bls_key.uc );
       auth_vtr_t const * exists = auth_vtr_query_const( ctx->auth_vtr, bls_key, NULL );
       if( FD_UNLIKELY( exists && exists->paths_idx!=ULONG_MAX ) ) FD_LOG_CRIT(( "keyswitch: duplicate authorized voter key, keys not synced up with sign tile" ));
       if( FD_LIKELY( !exists ) ) auth_vtr_insert( ctx->auth_vtr, bls_key )->paths_idx = ctx->auth_vtr_path_cnt;
@@ -2173,6 +2276,11 @@ during_housekeeping( fd_votor_tile_t * ctx ) {
       ulong next_window = fd_first_slot_in_window( ctx->highest_parent_ready_slot )+FD_VOTOR_SLOTS_PER_WINDOW;
       ctx->next_leader_slot = fd_multi_epoch_leaders_get_next_slot( ctx->mleaders, fd_ulong_max( fd_ulong_max( ctx->curr_epoch_slot, next_window ), ctx->vote_history_slot ), &ctx->id_key );
       if( FD_UNLIKELY( ctx->failover_enabled ) ) failover_switched( ctx );
+      if( FD_LIKELY( ctx->bls_sec_keys ) ) {
+        votor_bls_pkey_unlock_rw( ctx->bls_sec_pkey );
+        fd_memzero_explicit( ctx->bls_sec_keys, sizeof(fd_bls_sec_t) );
+        votor_bls_pkey_lock( ctx->bls_sec_pkey );
+      }
       ctx->keyswitch_state  = FD_KEYSWITCH_STATE_COMPLETED;
       fd_keyswitch_state( ctx->id_keyswitch, FD_KEYSWITCH_STATE_COMPLETED );
     }
@@ -2821,6 +2929,22 @@ privileged_init( fd_topo_t const *      topo,
   ctx->auth_vtr = auth_vtr_join( auth_vtr_new( auth_vtr ) );
   ctx->id_key   = *(fd_pubkey_t const *)fd_type_pun_const( fd_keyload_load( tile->votor.identity_key_path, /* pubkey only: */ 1 ) );
 
+  ctx->bls_sec_keys = fd_keyload_alloc_protected_pages( 1UL, 2UL );
+  ctx->bls_sec_pkey = -1;
+#if FD_HAS_X86 && defined(SYS_pkey_alloc) && defined(SYS_pkey_mprotect)
+  int pkey = (int)syscall( SYS_pkey_alloc, 0UL, 0UL );
+  if( FD_LIKELY( pkey>=0 ) ) {
+    if( FD_UNLIKELY( syscall( SYS_pkey_mprotect, ctx->bls_sec_keys, 4096UL, PROT_READ | PROT_WRITE, pkey ) ) ) {
+      FD_LOG_ERR(( "pkey_mprotect failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+    }
+    ctx->bls_sec_pkey = pkey;
+    votor_bls_pkey_lock( pkey );
+    FD_LOG_NOTICE(( "votor BLS secret keys isolated with hardware PKU (pkey=%d)", pkey ));
+  } else {
+    FD_LOG_WARNING(( "pkey_alloc unavailable (%i-%s); falling back to guard-paged BLS key storage", errno, fd_io_strerror( errno ) ));
+  }
+#endif
+
   ctx->vote_history_fd_dir       = -1;
   ctx->vote_history_fd           = -1;
   ctx->vote_history_fd_swp       = -1;
@@ -2929,6 +3053,9 @@ unprivileged_init( fd_topo_t const *      topo,
 
   ulong seed;
   FD_TEST( fd_rng_secure( &seed, sizeof(seed) ) );
+  ulong otp_seed;
+  FD_TEST( fd_rng_secure( &otp_seed, sizeof(otp_seed) ) );
+  FD_TEST( fd_rng_join( fd_rng_new( ctx->bls_otp_rng, (uint)otp_seed, otp_seed>>32 ) ) );
 
   ctx->pool = fd_votor_pool_join( fd_votor_pool_new( pool, tile->votor.max_live_slots, QUIC_DGRAM_BURST, seed ) );
   FD_TEST( ctx->pool );

@@ -127,6 +127,23 @@ main( int     argc,
   }
   FD_TEST( pos==LINK_CNT*FRAG_CNT );
 
+  /* Verify strict QoS drain: link 0 is LOW (2), link 1 is HIGH (0).
+     All FRAG_CNT=40 frags (< 63 fairness window) on link 1 must be
+     drained strictly before link 0 is consumed. */
+  for( ulong i=0UL; i<LINK_CNT; i++ ) {
+    fd_frag_meta_t * mcache = (fd_frag_meta_t *)in_mcache[ i ];
+    for( ulong seq=0UL; seq<FRAG_CNT; seq++ ) fd_mcache_publish( mcache, DEPTH, seq, i, 0UL, 0UL, 0UL, 0UL, 0UL );
+    fd_mcache_seq_update( fd_mcache_seq_laddr( mcache ), FRAG_CNT );
+    *in_fseq[ i ] = 0UL;
+  }
+  out_mcache[ 0 ] = fd_mcache_join( fd_mcache_new( out_mem[ 0 ], DEPTH, 0UL, 0UL ) );
+  uchar in_qos[ LINK_CNT ] = { 2U, 0U };
+  memset( &ctx, 0, sizeof(ctx) );
+  stem_run1_qos( LINK_CNT, in_mcache, in_fseq, in_qos, 1UL, out_mcache, 0UL, NULL, NULL, NULL, BURST, LAZY, rng, scratch, &ctx, sleep );
+  FD_TEST( ctx.consumed==LINK_CNT*FRAG_CNT );
+  for( ulong k=0UL;      k<FRAG_CNT;          k++ ) FD_TEST( ctx.order[ k ]==1U );
+  for( ulong k=FRAG_CNT; k<LINK_CNT*FRAG_CNT; k++ ) FD_TEST( ctx.order[ k ]==0U );
+
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();
   return 0;

@@ -114,9 +114,10 @@ fd_keyguard_client_sign( fd_keyguard_client_t * client,
                          int                    sign_type ) {
   ulong signature_sz;
   switch( sign_type ) {
-    case FD_KEYGUARD_SIGN_TYPE_BLS:        signature_sz = FD_BLS_SIG_SZ;            break;
-    case FD_KEYGUARD_SIGN_TYPE_BLS_PUBKEY: signature_sz = FD_BLS_PUB_COMPRESSED_SZ; break;
-    default:                               signature_sz = FD_ED25519_SIG_SZ;        break;
+    case FD_KEYGUARD_SIGN_TYPE_BLS:        signature_sz = FD_BLS_SIG_SZ;               break;
+    case FD_KEYGUARD_SIGN_TYPE_BLS_PUBKEY: signature_sz = FD_BLS_PUB_COMPRESSED_SZ;    break;
+    case FD_KEYGUARD_SIGN_TYPE_BLS_KEY:    signature_sz = FD_KEYGUARD_BLS_KEY_RESP_SZ; break;
+    default:                               signature_sz = FD_ED25519_SIG_SZ;           break;
   }
   fd_keyguard_client_sign_sz( client, signature, signature_sz, sign_data, sign_data_len, (ulong)(uint)sign_type );
 }
@@ -142,6 +143,29 @@ fd_keyguard_client_bls_pubkey( fd_keyguard_client_t * client,
                                ulong                  authority_idx ) {
   FD_CHECK_CRIT( authority_idx==ULONG_MAX || authority_idx<FD_KEYGUARD_AUTH_VOTERS_MAX, "unexpected authorized voter index" );
   fd_keyguard_client_sign( client, public_key, (uchar const *)&authority_idx, sizeof(authority_idx), FD_KEYGUARD_SIGN_TYPE_BLS_PUBKEY );
+}
+
+void FD_FN_SENSITIVE
+fd_keyguard_client_bls_key_masked( fd_keyguard_client_t * client,
+                                   uchar                  masked_secret[ static 32 ],
+                                   uchar                  public_key[ static 48 ],
+                                   ulong                  authority_idx,
+                                   uchar const            otp[ static 32 ] ) {
+  FD_CHECK_CRIT( authority_idx==ULONG_MAX || authority_idx<FD_KEYGUARD_AUTH_VOTERS_MAX, "unexpected authorized voter index" );
+  uchar req[ FD_KEYGUARD_BLS_KEY_REQ_SZ ];
+  uchar resp[ FD_KEYGUARD_BLS_KEY_RESP_SZ ];
+  FD_STORE( ulong, req, authority_idx );
+  fd_memcpy( req+sizeof(ulong), otp, FD_BLS_SEC_SZ );
+
+  ulong req_chunk = client->request_chunk;
+  fd_keyguard_client_sign( client, resp, req, sizeof(req), FD_KEYGUARD_SIGN_TYPE_BLS_KEY );
+  /* Wipe OTP from request shared-memory dcache immediately after sign tile read it */
+  fd_memzero_explicit( fd_chunk_to_laddr( client->request_mem, req_chunk ), sizeof(req) );
+
+  fd_memcpy( masked_secret, resp,               FD_BLS_SEC_SZ            );
+  fd_memcpy( public_key,    resp+FD_BLS_SEC_SZ, FD_BLS_PUB_COMPRESSED_SZ );
+  fd_memzero_explicit( req,  sizeof(req)  );
+  fd_memzero_explicit( resp, sizeof(resp) );
 }
 
 void

@@ -299,14 +299,15 @@ fd_topo_tile_nice( fd_topo_tile_t const * tile,
   if( !tile->floats && tile->cpu_idx<FD_TILE_MAX ) return -19;
 
   /* Shared floating pool CFS priority tiers:
-     - Tier 0 (-20, weight 88,761): sign, waker, shred, votor preempt
-       immediately on wakeup with zero runqueue stall behind background work.
+     - Tier 0 (-20, weight 88,761): sign, waker, shred, repair (forwards
+       shred_out -> repair_out to replay on every live FEC set), votor.
      - Tier 1 (-15, weight 29,154): leader block-production & TPU pipeline.
-     - Tier 2 ( +5, weight    335): background persistence, gossip, repair,
+     - Tier 2 ( +5, weight    335): background persistence, gossip,
        GUI, and telemetry. */
   char const * n = tile->name;
-  if( !strcmp( n, "sign"  ) || !strcmp( n, "waker" ) ||
-      !strcmp( n, "shred" ) || !strcmp( n, "votor" ) ) {
+  if( !strcmp( n, "sign"   ) || !strcmp( n, "waker"  ) ||
+      !strcmp( n, "shred"  ) || !strcmp( n, "repair" ) ||
+      !strcmp( n, "votor"  ) ) {
     return -20;
   }
   if( !strcmp( n, "quic"   ) || !strcmp( n, "bundle" ) ||

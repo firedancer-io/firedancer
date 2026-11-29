@@ -135,6 +135,19 @@ fd_keyguard_client_bls_pubkey( fd_keyguard_client_t * client,
                                uchar *                public_key,
                                ulong                  authority_idx );
 
+/* fd_keyguard_client_bls_key_masked queries the derived BLS secret key
+   (XOR-masked with the caller-supplied 32-byte one-time pad so the
+   shared-memory response dcache never holds plaintext secret material)
+   and the 48-byte compressed BLS public key for authority_idx, wiping
+   the request OTP in shared memory before returning. */
+
+void FD_FN_SENSITIVE
+fd_keyguard_client_bls_key_masked( fd_keyguard_client_t * client,
+                                   uchar                  masked_secret[ static 32 ],
+                                   uchar                  public_key[ static 48 ],
+                                   ulong                  authority_idx,
+                                   uchar const            otp[ static 32 ] );
+
 /* fd_keyguard_client_vote_txn_sign sends a remote signing request to
    the signing server, and blocks (spins) until the response is
    received.

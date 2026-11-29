@@ -370,11 +370,29 @@ after_frag_sensitive( void *              _ctx,
     out_sz = FD_BLS_PUB_COMPRESSED_SZ;
     break;
   }
+  case FD_KEYGUARD_SIGN_TYPE_BLS_KEY: {
+    FD_STATIC_ASSERT( sizeof(fd_bls_sec_t)==FD_BLS_SEC_SZ, bls_sec_sz );
+    if( FD_UNLIKELY( sig!=FD_KEYGUARD_SIGN_TYPE_BLS_KEY || sz!=FD_KEYGUARD_BLS_KEY_REQ_SZ ) ) {
+      FD_LOG_EMERG(( "invalid BLS key request (sig=%lu sz=%lu)", sig, sz ));
+    }
+    ulong authority_idx = FD_LOAD( ulong, ctx->_data );
+    if( FD_UNLIKELY( authority_idx!=ULONG_MAX && authority_idx>=ctx->authorized_voters_cnt ) ) {
+      FD_LOG_CRIT(( "invalid BLS key request from in_idx=%lu: authority_idx=%lu out of range (authorized_voters_cnt=%lu)", in_idx, authority_idx, ctx->authorized_voters_cnt ));
+    }
+    ulong         key_idx   = authority_idx==ULONG_MAX ? 0UL : authority_idx+1UL;
+    uchar const * sec_bytes = (uchar const *)&ctx->bls_keys[ key_idx ].secret_key;
+    uchar const * otp       = ctx->_data + sizeof(ulong);
+    for( ulong j=0UL; j<FD_BLS_SEC_SZ; j++ ) dst[ j ] = (uchar)(sec_bytes[ j ] ^ otp[ j ]);
+    memcpy( dst + FD_BLS_SEC_SZ, ctx->bls_keys[ key_idx ].public_key, FD_BLS_PUB_COMPRESSED_SZ );
+    fd_memzero_explicit( ctx->_data, FD_KEYGUARD_BLS_KEY_REQ_SZ );
+    out_sz = FD_KEYGUARD_BLS_KEY_RESP_SZ;
+    break;
+  }
   default:
     FD_LOG_EMERG(( "invalid sign type: %d", sign_type ));
   }
 
-  if( FD_LIKELY( sign_type!=FD_KEYGUARD_SIGN_TYPE_BLS_PUBKEY ) ) {
+  if( FD_LIKELY( sign_type!=FD_KEYGUARD_SIGN_TYPE_BLS_PUBKEY && sign_type!=FD_KEYGUARD_SIGN_TYPE_BLS_KEY ) ) {
     sign_duration += fd_tickcount();
     fd_histf_sample( ctx->sign_duration, (ulong)sign_duration );
   }
