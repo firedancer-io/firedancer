@@ -369,6 +369,13 @@ fd_keyguard_payload_matches_bls_pubkey( uchar const * data FD_PARAM_UNUSED,
   return sign_type==FD_KEYGUARD_SIGN_TYPE_BLS_PUBKEY && sz==sizeof(ulong);
 }
 
+FD_FN_PURE static int
+fd_keyguard_payload_matches_bls_key( uchar const * data FD_PARAM_UNUSED,
+                                     ulong         sz,
+                                     int           sign_type ) {
+  return sign_type==FD_KEYGUARD_SIGN_TYPE_BLS_KEY && sz==FD_KEYGUARD_BLS_KEY_REQ_SZ;
+}
+
 FD_FN_PURE int
 fd_keyguard_payload_matches_bundle( uchar const * data,
                                     ulong         sz,
@@ -436,6 +443,7 @@ fd_keyguard_payload_match( uchar const * data,
   res |= fd_ulong_if( fd_keyguard_payload_matches_event       ( data, sz, sign_type ), FD_KEYGUARD_PAYLOAD_EVENT,        0 );
   res |= fd_ulong_if( fd_keyguard_payload_matches_ag_vote     ( data, sz, sign_type ), FD_KEYGUARD_PAYLOAD_AG_VOTE,      0 );
   res |= fd_ulong_if( fd_keyguard_payload_matches_bls_pubkey  ( data, sz, sign_type ), FD_KEYGUARD_PAYLOAD_BLS_PUBKEY,   0 );
+  res |= fd_ulong_if( fd_keyguard_payload_matches_bls_key     ( data, sz, sign_type ), FD_KEYGUARD_PAYLOAD_BLS_KEY,      0 );
   res |= fd_ulong_if( fd_keyguard_payload_matches_vote_history( data, sz, sign_type ), FD_KEYGUARD_PAYLOAD_VOTE_HISTORY, 0 );
   res |= fd_ulong_if( fd_keyguard_payload_matches_failov      ( data, sz, sign_type ), FD_KEYGUARD_PAYLOAD_FAILOV,       0 );
   return res;

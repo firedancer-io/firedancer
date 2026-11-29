@@ -3,6 +3,8 @@
 #include "../../choreo/votor/fd_votor_pool.c" /* the pool's private slot state */
 
 #include <stdlib.h>
+#include <pthread.h>
+#include <sys/wait.h>
 
 #define TEST_VOTER_MAX (4UL)
 
@@ -1469,6 +1471,148 @@ test_sign_bls_request( void ) {
       FD_TEST( fd_bls_agg_verify( payload, payload_sz, &pubs[i], &sig ) );
     }
   }
+}
+
+struct pku_mock_signer {
+  fd_keyguard_client_t * client;
+  fd_bls_sec_t const *   secs;
+  uchar const          (*bls_keys)[ FD_BLS_PUB_COMPRESSED_SZ ];
+  ulong                  expected_reqs;
+};
+
+static void *
+pku_mock_signer_thread( void * arg ) {
+  struct pku_mock_signer * s = (struct pku_mock_signer *)arg;
+  fd_keyguard_authority_t authority = {0};
+  for( ulong seq=0UL; seq<s->expected_reqs; seq++ ) {
+    fd_frag_meta_t meta;
+    fd_frag_meta_t const * mline;
+    ulong seq_found;
+    long  seq_diff;
+    ulong poll_max = ULONG_MAX;
+    FD_MCACHE_WAIT( &meta, mline, seq_found, seq_diff, poll_max, s->client->request, s->client->request_depth, seq );
+    FD_TEST( poll_max && !seq_diff );
+    FD_HW_MFENCE_LD();
+    uchar const * req = (uchar const *)fd_chunk_to_laddr_const( s->client->request_mem, meta.chunk );
+    FD_TEST( meta.sig==FD_KEYGUARD_SIGN_TYPE_BLS_KEY );
+    FD_TEST( meta.sz==FD_KEYGUARD_BLS_KEY_REQ_SZ );
+    FD_TEST( fd_keyguard_payload_authorize( &authority, req, meta.sz, FD_KEYGUARD_ROLE_VOTOR, FD_KEYGUARD_SIGN_TYPE_BLS_KEY ) );
+
+    ulong authority_idx = FD_LOAD( ulong, req );
+    ulong key_idx       = authority_idx==ULONG_MAX ? 0UL : authority_idx+1UL;
+    uchar const * sec_b = (uchar const *)&s->secs[ key_idx ];
+    uchar const * otp   = req + sizeof(ulong);
+
+    uchar * dst = (uchar *)fd_chunk_to_laddr( s->client->response_mem, 0UL );
+    for( ulong j=0UL; j<FD_BLS_SEC_SZ; j++ ) dst[ j ] = (uchar)(sec_b[ j ] ^ otp[ j ]);
+    memcpy( dst + FD_BLS_SEC_SZ, s->bls_keys[ key_idx ], FD_BLS_PUB_COMPRESSED_SZ );
+    fd_mcache_publish( s->client->response, s->client->response_depth, seq, FD_KEYGUARD_SIGN_TYPE_BLS_KEY, 0UL, FD_KEYGUARD_BLS_KEY_RESP_SZ, 0UL, 0UL, 0UL );
+  }
+  return NULL;
+}
+
+static void
+test_sign_bls_pku( void ) {
+  static fd_votor_tile_t ctx;
+  static auth_vtr_t      auth_vtr_mem[ 1UL<<AUTH_VTR_LG_SLOT_CNT ];
+  static uchar request_mcache_mem [ FD_MCACHE_FOOTPRINT( 128UL, 0UL ) ] __attribute__((aligned(FD_MCACHE_ALIGN)));
+  static uchar response_mcache_mem[ FD_MCACHE_FOOTPRINT( 128UL, 0UL ) ] __attribute__((aligned(FD_MCACHE_ALIGN)));
+  static uchar request_data [ 4UL*FD_CHUNK_SZ ] __attribute__((aligned(FD_CHUNK_ALIGN)));
+  static uchar response_data[ 4UL*FD_CHUNK_SZ ] __attribute__((aligned(FD_CHUNK_ALIGN)));
+
+  memset( &ctx, 0, sizeof(ctx) );
+  ctx.auth_vtr = auth_vtr_join( auth_vtr_new( auth_vtr_mem ) );
+  FD_TEST( fd_rng_join( fd_rng_new( ctx.bls_otp_rng, 12345U, 67890UL ) ) );
+
+  ctx.bls_sec_keys = fd_keyload_alloc_protected_pages( 1UL, 2UL );
+  ctx.bls_sec_pkey = -1;
+#if FD_HAS_X86 && defined(SYS_pkey_alloc) && defined(SYS_pkey_mprotect)
+  int pkey = (int)syscall( SYS_pkey_alloc, 0UL, 0UL );
+  if( pkey>=0 ) {
+    FD_TEST( !syscall( SYS_pkey_mprotect, ctx.bls_sec_keys, 4096UL, PROT_READ | PROT_WRITE, pkey ) );
+    ctx.bls_sec_pkey = pkey;
+    votor_bls_pkey_lock( pkey );
+  }
+#endif
+
+  fd_keyguard_client_t * client = ctx.keyguard_client;
+  client->request        = fd_mcache_join( fd_mcache_new( request_mcache_mem,  128UL, 0UL, 0UL ) );
+  client->response       = fd_mcache_join( fd_mcache_new( response_mcache_mem, 128UL, 0UL, 0UL ) );
+  FD_TEST( client->request && client->response );
+  client->request_depth  = 128UL;
+  client->response_depth = 128UL;
+  client->request_mem    = (fd_wksp_t *)request_data;
+  client->response_mem   = (fd_wksp_t *)response_data;
+  client->request_chunk0 = 0UL;
+  client->request_wmark  = 2UL;
+  client->request_chunk  = 0UL;
+  client->request_mtu    = FD_KEYGUARD_SIGN_REQ_MTU;
+  client->response_chunk0 = 0UL;
+  client->response_wmark  = 2UL;
+  client->response_mtu   = FD_BLS_SIG_SZ;
+
+  uchar bls_keys[4][ FD_BLS_PUB_COMPRESSED_SZ ];
+  fd_bls_sec_t secs[4];
+  fd_bls_pub_t pubs[4];
+  build_bls_keys( bls_keys, secs, pubs, 4UL );
+
+  struct pku_mock_signer mock = {
+    .client        = client,
+    .secs          = secs,
+    .bls_keys      = bls_keys,
+    .expected_reqs = 4UL,
+  };
+  pthread_t thr;
+  FD_TEST( !pthread_create( &thr, NULL, pku_mock_signer_thread, &mock ) );
+  load_keys( &ctx, 3UL );
+  FD_TEST( !pthread_join( thr, NULL ) );
+  FD_TEST( client->request_seq==4UL && client->response_seq==4UL );
+
+  /* Verify OTP material in request shared memory was explicitly zeroed. */
+  uchar zero_buf[ sizeof(request_data) ] = {0};
+  FD_TEST( !memcmp( request_data, zero_buf, sizeof(request_data) ) );
+
+  if( ctx.bls_sec_pkey>=0 ) {
+    /* 1. Kernel copy_from_user (e.g. socket/file write primitive) must
+          fail with EFAULT while PKU-locked. */
+    int pipe_fds[2];
+    FD_TEST( !pipe( pipe_fds ) );
+    errno = 0;
+    FD_TEST( write( pipe_fds[1], ctx.bls_sec_keys, FD_BLS_SEC_SZ )==-1 && errno==EFAULT );
+
+    /* 2. Direct user-space load (arbitrary memory exposure bug in votor)
+          must trigger a hardware MMU fault (SIGSEGV). */
+    pid_t pid = fork();
+    FD_TEST( pid>=0 );
+    if( pid==0 ) {
+      uchar leak = *(volatile uchar const *)ctx.bls_sec_keys;
+      (void)leak;
+      _exit( 0 );
+    }
+    int status = 0;
+    FD_TEST( waitpid( pid, &status, 0 )==pid );
+    FD_TEST( WIFSIGNALED( status ) && WTERMSIG( status )==SIGSEGV );
+
+    /* 3. In-process sign_vote unlocks read-only via WRPKRU, signs
+          without touching sign_tile (request_seq stays 4), and re-locks. */
+    for( ulong i=0UL; i<4UL; i++ ) {
+      uchar payload[43];
+      memset( payload, (int)(0x30UL+i), sizeof(payload) );
+      payload[0] = 1U;
+      fd_bls_sig_t sig;
+      sign_vote( &ctx, &sig, bls_keys[i], payload, sizeof(payload) );
+      FD_TEST( client->request_seq==4UL ); /* zero IPC roundtrips! */
+      FD_TEST( fd_bls_agg_verify( payload, sizeof(payload), &pubs[i], &sig ) );
+
+      /* Verify PKU lock is immediately restored after every signature. */
+      errno = 0;
+      FD_TEST( write( pipe_fds[1], &ctx.bls_sec_keys[i], FD_BLS_SEC_SZ )==-1 && errno==EFAULT );
+    }
+    FD_TEST( !close( pipe_fds[0] ) && !close( pipe_fds[1] ) );
+    votor_bls_pkey_unlock_rw( ctx.bls_sec_pkey );
+    syscall( SYS_pkey_free, ctx.bls_sec_pkey );
+  }
+  FD_TEST( !munmap( (uchar *)ctx.bls_sec_keys - 2UL*4096UL, 5UL*4096UL ) );
 }
 
 static uchar          peers_mem        [ 1UL<<20 ] __attribute__((aligned(128)));
@@ -3241,6 +3385,7 @@ main( int     argc,
   test_votor_wfs_standstill_from_resume( 1 );
   test_votor_wfs_standstill_from_resume( 0 );
   test_sign_bls_request();
+  test_sign_bls_pku();
   test_connect_peer();
   test_server_conn_slots();
   test_conn_final_backoff();

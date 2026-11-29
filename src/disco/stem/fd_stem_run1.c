@@ -2,6 +2,7 @@ static inline __attribute__((always_inline)) void
 STEM_(STEM_RUN1_NAME)( ulong                        in_cnt,
                        fd_frag_meta_t const **      in_mcache,
                        ulong **                     in_fseq,
+                       uchar const *                in_qos,
                        ulong                        out_cnt,
                        fd_frag_meta_t **            out_mcache,
                        ulong                        cons_cnt,
@@ -92,12 +93,42 @@ STEM_(STEM_RUN1_NAME)( ulong                        in_cnt,
     if( FD_UNLIKELY( depth > UINT_MAX ) ) FD_LOG_ERR(( "in_mcache[%lu] too deep", in_idx ));
     this_in->depth = (uint)depth;
     this_in->idx   = (uint)in_idx;
+    this_in->qos   = in_qos ? (uchar)fd_uchar_min( in_qos[ in_idx ], 2U ) : 0U;
     this_in->seq   = 0UL;
     this_in->mline = this_in->mcache + fd_mcache_line_idx( this_in->seq, this_in->depth );
 
     this_in->accum[0] = 0U; this_in->accum[1] = 0U; this_in->accum[2] = 0U;
     this_in->accum[3] = 0U; this_in->accum[4] = 0U; this_in->accum[5] = 0U;
   }
+
+  /* Partition in[] into contiguous QoS bands [0, q0_end), [q0_end, q1_end),
+     [q1_end, in_cnt).  this_in->idx retains the original provider index, so
+     callbacks and metrics are unaffected by in[] ordering. */
+  ulong q0_end = 0UL;
+  ulong q1_end = 0UL;
+  if( in_qos && in_cnt>1UL ) {
+    for( ulong pass_qos=0UL; pass_qos<2UL; pass_qos++ ) {
+      ulong dst = (pass_qos==0UL) ? 0UL : q0_end;
+      for( ulong j=dst; j<in_cnt; j++ ) {
+        if( in[ j ].qos==(uchar)pass_qos ) {
+          if( j!=dst ) { fd_stem_tile_in_t tmp = in[ dst ]; in[ dst ] = in[ j ]; in[ j ] = tmp; }
+          dst++;
+        }
+      }
+      if( pass_qos==0UL ) q0_end = dst;
+      else                q1_end = dst;
+    }
+  } else {
+    q0_end = in_cnt;
+    q1_end = in_cnt;
+  }
+  int   qos_multi = (q0_end<in_cnt) && !(q0_end==0UL && q1_end==in_cnt) && !(q1_end==0UL);
+  ulong q0_seq    = 0UL;
+  ulong q1_seq    = q0_end;
+  ulong q2_seq    = q1_end;
+  ulong qos_fair  = 0UL;
+  ulong qos_defer = 0UL;
+  (void)qos_defer;
 
   /* out frag stream init */
 
@@ -295,11 +326,17 @@ STEM_(STEM_RUN1_NAME)( ulong                        in_cnt,
            downstream at extreme fan in and extreme in load. */
 
         if( FD_LIKELY( in_cnt>1UL ) ) {
-          swap_idx = (ulong)fd_rng_uint_roll( rng, (uint)in_cnt );
-          fd_stem_tile_in_t in_tmp;
-          in_tmp         = in[ swap_idx ];
-          in[ swap_idx ] = in[ 0        ];
-          in[ 0        ] = in_tmp;
+          if( FD_UNLIKELY( qos_multi ) ) {
+            if( q0_end>1UL        ) { ulong s = (ulong)fd_rng_uint_roll( rng, (uint)q0_end          ); fd_stem_tile_in_t t = in[ s ]; in[ s ] = in[ 0      ]; in[ 0      ] = t; }
+            if( q1_end-q0_end>1UL ) { ulong s = q0_end + (ulong)fd_rng_uint_roll( rng, (uint)(q1_end-q0_end) ); fd_stem_tile_in_t t = in[ s ]; in[ s ] = in[ q0_end ]; in[ q0_end ] = t; }
+            if( in_cnt-q1_end>1UL ) { ulong s = q1_end + (ulong)fd_rng_uint_roll( rng, (uint)(in_cnt-q1_end) ); fd_stem_tile_in_t t = in[ s ]; in[ s ] = in[ q1_end ]; in[ q1_end ] = t; }
+          } else {
+            swap_idx = (ulong)fd_rng_uint_roll( rng, (uint)in_cnt );
+            fd_stem_tile_in_t in_tmp;
+            in_tmp         = in[ swap_idx ];
+            in[ swap_idx ] = in[ 0        ];
+            in[ 0        ] = in_tmp;
+          }
 #ifdef STEM_STICKY_POLL_MAX
           sticky_rem = 0UL; /* sticky_in is a slot, not a link */
 #endif
@@ -416,23 +453,74 @@ STEM_(STEM_RUN1_NAME)( ulong                        in_cnt,
     }
 #endif
 
-    fd_stem_tile_in_t * this_in;
+    fd_stem_tile_in_t * this_in = NULL;
 #ifdef STEM_STICKY_POLL_MAX
     int this_in_rr = 0;
-    if( FD_LIKELY( sticky_rem ) ) {
-      this_in = sticky_in;
-      sticky_rem--;
+#endif
+    if( FD_UNLIKELY( qos_multi ) ) {
+      /* Strict QoS drain: always drain HIGH [0, q0_end) to empty before
+         polling NORMAL [q0_end, q1_end), and drain NORMAL before LOW
+         [q1_end, in_cnt).  Every 64 consumed frags (or when BEFORE_FRAG
+         defers a link via filter<0), fall back to flat round-robin for
+         one poll to guarantee zero reliable-link starvation or livelock. */
+      if( FD_UNLIKELY( qos_defer || ((qos_fair & 63UL)==63UL) ) ) {
+        if( qos_defer ) qos_defer--;
+        else            qos_fair++;
+        this_in = &in[ in_seq ];
+        in_seq++;
+        if( in_seq>=in_cnt ) in_seq = 0UL;
+      } else {
+        for( ulong k=0UL; k<q0_end; k++ ) {
+          ulong idx = q0_seq;
+          q0_seq++; if( q0_seq>=q0_end ) q0_seq = 0UL;
+          fd_stem_tile_in_t * cand = &in[ idx ];
+          if( fd_seq_diff( cand->seq, fd_frag_meta_seq_query( cand->mline ) )<=0L ) { this_in = cand; break; }
+        }
+        if( !this_in ) {
+          for( ulong k=q0_end; k<q1_end; k++ ) {
+            ulong idx = q1_seq;
+            q1_seq++; if( q1_seq>=q1_end ) q1_seq = q0_end;
+            fd_stem_tile_in_t * cand = &in[ idx ];
+            if( fd_seq_diff( cand->seq, fd_frag_meta_seq_query( cand->mline ) )<=0L ) { this_in = cand; break; }
+          }
+        }
+        if( !this_in ) {
+          for( ulong k=q1_end; k<in_cnt; k++ ) {
+            ulong idx = q2_seq;
+            q2_seq++; if( q2_seq>=in_cnt ) q2_seq = q1_end;
+            fd_stem_tile_in_t * cand = &in[ idx ];
+            if( fd_seq_diff( cand->seq, fd_frag_meta_seq_query( cand->mline ) )<=0L ) { this_in = cand; break; }
+          }
+        }
+        if( !this_in ) {
+          /* All links across all QoS bands were checked idle in one pass. */
+          this_in = &in[ in_seq ];
+          in_seq++; if( in_seq>=in_cnt ) in_seq = 0UL;
+#if STEM_SLEEP_PARKS
+          sleep_idle_streak += in_cnt - 1UL;
+#endif
+        }
+      }
+#ifdef STEM_STICKY_POLL_MAX
+      (void)sticky_in; (void)sticky_rem;
+#endif
     } else {
+#ifdef STEM_STICKY_POLL_MAX
+      if( FD_LIKELY( sticky_rem ) ) {
+        this_in = sticky_in;
+        sticky_rem--;
+      } else {
+        this_in = &in[ in_seq ];
+        this_in_rr = 1;
+        in_seq++;
+        if( in_seq>=in_cnt ) in_seq = 0UL; /* cmov */
+      }
+#else
       this_in = &in[ in_seq ];
-      this_in_rr = 1;
       in_seq++;
       if( in_seq>=in_cnt ) in_seq = 0UL; /* cmov */
-    }
-#else
-    this_in = &in[ in_seq ];
-    in_seq++;
-    if( in_seq>=in_cnt ) in_seq = 0UL; /* cmov */
 #endif
+    }
 
     /* Check if this in has any new fragments to mux */
 
@@ -522,6 +610,7 @@ STEM_(STEM_RUN1_NAME)( ulong                        in_cnt,
 #ifdef STEM_CALLBACK_BEFORE_FRAG
     int filter = STEM_CALLBACK_BEFORE_FRAG( ctx, (ulong)this_in->idx, seq_found, sig );
     if( FD_UNLIKELY( filter<0 ) ) {
+      qos_defer = in_cnt;
 #if STEM_SLEEP_PARKS
       sleep_idle_streak = 0UL;
       linger_start = now;
@@ -630,6 +719,7 @@ STEM_(STEM_RUN1_NAME)( ulong                        in_cnt,
 
     this_in->accum[ FD_METRICS_COUNTER_LINK_FRAG_CONSUMED_OFF ]++;
     this_in->accum[ FD_METRICS_COUNTER_LINK_FRAG_CONSUMED_BYTES_OFF ] += (uint)sz;
+    qos_fair++;
 
 #ifdef STEM_STICKY_POLL_MAX
     sticky_in  = this_in_rr ? this_in : sticky_in; /* cmov */

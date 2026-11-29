@@ -58,6 +58,7 @@ FD_STATIC_ASSERT( FD_KEYGUARD_AUTH_VOTERS_MAX<=16UL, auth_voters_max_fits_sign_r
 #define FD_KEYGUARD_PAYLOAD_LG_PONG         (10)  /* Gossip/Repair ping/pong protocol */
 #define FD_KEYGUARD_PAYLOAD_LG_AG_VOTE      (11)  /* Alpenglow BLS vote */
 #define FD_KEYGUARD_PAYLOAD_LG_BLS_PUBKEY   (12)  /* Alpenglow BLS public key query */
+#define FD_KEYGUARD_PAYLOAD_LG_BLS_KEY      (13)  /* Alpenglow OTP-masked BLS secret+public key query */
 #define FD_KEYGUARD_PAYLOAD_LG_VOTE_HISTORY (14)  /* Alpenglow vote history file */
 #define FD_KEYGUARD_PAYLOAD_LG_FAILOV       (15)  /* Failover admission proof */
 
@@ -73,8 +74,12 @@ FD_STATIC_ASSERT( FD_KEYGUARD_AUTH_VOTERS_MAX<=16UL, auth_voters_max_fits_sign_r
 #define FD_KEYGUARD_PAYLOAD_PONG         (1UL<<FD_KEYGUARD_PAYLOAD_LG_PONG        )
 #define FD_KEYGUARD_PAYLOAD_AG_VOTE      (1UL<<FD_KEYGUARD_PAYLOAD_LG_AG_VOTE     )
 #define FD_KEYGUARD_PAYLOAD_BLS_PUBKEY   (1UL<<FD_KEYGUARD_PAYLOAD_LG_BLS_PUBKEY  )
+#define FD_KEYGUARD_PAYLOAD_BLS_KEY      (1UL<<FD_KEYGUARD_PAYLOAD_LG_BLS_KEY     )
 #define FD_KEYGUARD_PAYLOAD_VOTE_HISTORY (1UL<<FD_KEYGUARD_PAYLOAD_LG_VOTE_HISTORY)
 #define FD_KEYGUARD_PAYLOAD_FAILOV       (1UL<<FD_KEYGUARD_PAYLOAD_LG_FAILOV      )
+
+#define FD_KEYGUARD_BLS_KEY_REQ_SZ  (40UL) /* u64 authority_idx + 32-byte one-time pad */
+#define FD_KEYGUARD_BLS_KEY_RESP_SZ (80UL) /* 32-byte OTP-masked BLS secret + 48-byte compressed pubkey */
 
 /* Sign types *********************************************************/
 
@@ -83,7 +88,8 @@ FD_STATIC_ASSERT( FD_KEYGUARD_AUTH_VOTERS_MAX<=16UL, auth_voters_max_fits_sign_r
 #define FD_KEYGUARD_SIGN_TYPE_PUBKEY_CONCAT_ED25519 (2)  /* ed25519_sign(pubkey-data) */
 #define FD_KEYGUARD_SIGN_TYPE_BLS                   (3)  /* bls_sign(vote) */
 #define FD_KEYGUARD_SIGN_TYPE_BLS_PUBKEY            (4)  /* ulong authority index -> 48-byte public key, no signing */
-#define FD_KEYGUARD_SIGN_TYPE_CNT                   (5)  /* number of sign types */
+#define FD_KEYGUARD_SIGN_TYPE_BLS_KEY               (5)  /* ulong authority index + 32B OTP -> 80B masked BLS keypair */
+#define FD_KEYGUARD_SIGN_TYPE_CNT                   (6)  /* number of sign types */
 
 /* Type confusion/ambiguity checks ************************************/
 

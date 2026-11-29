@@ -127,6 +127,10 @@ typedef struct fd_topo_net_tile fd_topo_net_tile_t;
    All input links will be automatically polled by the tile
    infrastructure, and output links will automatically source and manage
    credits from consumers. */
+#define FD_TOPO_QOS_HIGH   (0U) /* Drained strictly to empty before polling NORMAL or LOW links */
+#define FD_TOPO_QOS_NORMAL (1U) /* Standard data-plane priority, drained before LOW links */
+#define FD_TOPO_QOS_LOW    (2U) /* Background/control links, polled when HIGH and NORMAL are idle */
+
 struct fd_topo_tile {
   ulong id;                     /* The ID of this tile.  Indexed from [0, tile_cnt).  When placed in a topology, the ID must be the index of the tile in the tiles list. */
   char  name[ 7UL ];            /* The name of this tile.  There can be multiple of each tile name in a topology. */
@@ -148,6 +152,7 @@ struct fd_topo_tile {
   int   in_link_poll[ FD_TOPO_MAX_TILE_IN_LINKS ];     /* If each link that this tile reads from should be polled by the tile infrastructure, indexed in [0, in_cnt).
                                                           If the link is not polled, the tile will not receive frags for it and the tile writer is responsible for
                                                           reading from the link.  The link must be marked as unreliable as it is not flow controlled. */
+  uchar in_link_qos[ FD_TOPO_MAX_TILE_IN_LINKS ];      /* Stem polling QoS class (FD_TOPO_QOS_{HIGH,NORMAL,LOW}), indexed in [0, in_cnt). */
 
   ulong out_cnt;                                   /* The number of links that this tile writes to. */
   ulong out_link_id[ FD_TOPO_MAX_TILE_OUT_LINKS ]; /* The link_id of each link that this tile writes to, indexed in [0, link_cnt). */

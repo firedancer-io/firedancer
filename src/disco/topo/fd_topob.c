@@ -297,6 +297,7 @@ fd_topob_tile_in( fd_topo_t *  topo,
   tile->in_link_id[ tile->in_cnt ] = link->id;
   tile->in_link_reliable[ tile->in_cnt ] = reliable;
   tile->in_link_poll[ tile->in_cnt ] = polled;
+  tile->in_link_qos[ tile->in_cnt ] = FD_TOPO_QOS_HIGH;
   fd_topo_obj_t * obj = fd_topob_obj( topo, "fseq", fseq_wksp );
   fd_topob_tile_uses( topo, tile, obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
   tile->in_link_fseq_obj_id[ tile->in_cnt ] = obj->id;
@@ -306,6 +307,21 @@ fd_topob_tile_in( fd_topo_t *  topo,
   if( FD_LIKELY( link->mtu ) ) {
     fd_topob_tile_uses( topo, tile, &topo->objs[ link->dcache_obj_id ], FD_SHMEM_JOIN_MODE_READ_ONLY );
   }
+}
+
+void
+fd_topob_tile_in_qos( fd_topo_t *  topo,
+                      char const * tile_name,
+                      ulong        tile_kind_id,
+                      char const * link_name,
+                      ulong        link_kind_id,
+                      uchar        qos ) {
+  ulong tile_id = fd_topo_find_tile( topo, tile_name, tile_kind_id );
+  if( FD_UNLIKELY( tile_id==ULONG_MAX ) ) FD_LOG_ERR(( "tile not found: %s:%lu", tile_name, tile_kind_id ));
+  fd_topo_tile_t * tile = &topo->tiles[ tile_id ];
+  ulong in_idx = fd_topo_find_tile_in_link( topo, tile, link_name, link_kind_id );
+  if( FD_UNLIKELY( in_idx==ULONG_MAX ) ) FD_LOG_ERR(( "tile %s:%lu in link not found: %s:%lu", tile_name, tile_kind_id, link_name, link_kind_id ));
+  tile->in_link_qos[ in_idx ] = qos;
 }
 
 void

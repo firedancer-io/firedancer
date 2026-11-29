@@ -1236,6 +1236,48 @@ fd_topo_initialize( config_t * config ) {
   /**/               fd_topob_tile_in (   topo, "votor",  0UL,          "metric_in", "sign_votor",    0UL,          FD_TOPOB_UNRELIABLE, FD_TOPOB_UNPOLLED );
   /**/               fd_topob_tile_out(   topo, "sign",   0UL,                       "sign_votor",    0UL                                                  );
 
+  /* Configure strict stem input-link QoS tiers on latency-critical tiles
+     so high-priority completion/signing/FEC links are always drained to
+     empty before normal data-plane or background control-plane links. */
+  for( ulong i=0UL; i<shred_tile_cnt; i++ ) {
+    fd_topo_tile_t * st = &topo->tiles[ fd_topo_find_tile( topo, "shred", i ) ];
+    for( ulong j=0UL; j<st->in_cnt; j++ ) st->in_link_qos[ j ] = FD_TOPO_QOS_LOW;
+    fd_topob_tile_in_qos( topo, "shred", i, "sign_shred", i, FD_TOPO_QOS_HIGH );
+    for( ulong k=0UL; k<net_tile_cnt; k++ ) fd_topob_tile_in_qos( topo, "shred", i, "net_shred", k, FD_TOPO_QOS_NORMAL );
+    if( leader_enabled ) fd_topob_tile_in_qos( topo, "shred", i, "poh_shred", 0UL, FD_TOPO_QOS_NORMAL );
+  }
+  {
+    fd_topo_tile_t * s0 = &topo->tiles[ fd_topo_find_tile( topo, "sign", 0UL ) ];
+    for( ulong j=0UL; j<s0->in_cnt; j++ ) s0->in_link_qos[ j ] = FD_TOPO_QOS_LOW;
+    for( ulong i=0UL; i<shred_tile_cnt; i++ ) fd_topob_tile_in_qos( topo, "sign", 0UL, "shred_sign", i, FD_TOPO_QOS_HIGH );
+    fd_topob_tile_in_qos( topo, "sign", 0UL, "votor_sign", 0UL, FD_TOPO_QOS_NORMAL );
+  }
+  {
+    fd_topo_tile_t * rp = &topo->tiles[ fd_topo_find_tile( topo, "repair", 0UL ) ];
+    for( ulong j=0UL; j<rp->in_cnt; j++ ) rp->in_link_qos[ j ] = FD_TOPO_QOS_LOW;
+    for( ulong i=0UL; i<shred_tile_cnt; i++ ) fd_topob_tile_in_qos( topo, "repair", 0UL, "shred_out", i, FD_TOPO_QOS_HIGH );
+    fd_topob_tile_in_qos( topo, "repair", 0UL, "votor_out",     0UL, FD_TOPO_QOS_NORMAL );
+    fd_topob_tile_in_qos( topo, "repair", 0UL, "replay_slot",   0UL, FD_TOPO_QOS_NORMAL );
+    fd_topob_tile_in_qos( topo, "repair", 0UL, "replay_repair", 0UL, FD_TOPO_QOS_NORMAL );
+  }
+  {
+    fd_topo_tile_t * rl = &topo->tiles[ fd_topo_find_tile( topo, "replay", 0UL ) ];
+    for( ulong j=0UL; j<rl->in_cnt; j++ ) rl->in_link_qos[ j ] = FD_TOPO_QOS_LOW;
+    fd_topob_tile_in_qos( topo, "replay", 0UL, "repair_out", 0UL, FD_TOPO_QOS_HIGH );
+    for( ulong i=0UL; i<execrp_tile_cnt; i++ ) fd_topob_tile_in_qos( topo, "replay", 0UL, "execrp_replay", i, FD_TOPO_QOS_HIGH );
+    if( leader_enabled ) {
+      fd_topob_tile_in_qos( topo, "replay", 0UL, "poh_replay", 0UL, FD_TOPO_QOS_HIGH );
+      for( ulong i=0UL; i<resolv_tile_cnt; i++ ) fd_topob_tile_in_qos( topo, "replay", 0UL, "resolv_replay", i, FD_TOPO_QOS_NORMAL );
+    }
+    fd_topob_tile_in_qos( topo, "replay", 0UL, "votor_out", 0UL, FD_TOPO_QOS_NORMAL );
+  }
+  {
+    fd_topo_tile_t * vt = &topo->tiles[ fd_topo_find_tile( topo, "votor", 0UL ) ];
+    for( ulong j=0UL; j<vt->in_cnt; j++ ) vt->in_link_qos[ j ] = FD_TOPO_QOS_LOW;
+    fd_topob_tile_in_qos( topo, "votor", 0UL, "replay_slot", 0UL, FD_TOPO_QOS_HIGH );
+    for( ulong i=0UL; i<net_tile_cnt; i++ ) fd_topob_tile_in_qos( topo, "votor", 0UL, "net_votor", i, FD_TOPO_QOS_NORMAL );
+  }
+
   /* Grant the admin tile access to every keyswitch object in the
      topology for add authorized voters and set identity. */
   for( ulong i=0UL; i<topo->tile_cnt; i++ ) {

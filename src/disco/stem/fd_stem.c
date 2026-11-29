@@ -595,6 +595,7 @@ static __attribute__((noinline)) void
 STEM_(run_spin)( ulong                        in_cnt,
                   fd_frag_meta_t const **      in_mcache,
                   ulong **                     in_fseq,
+                  uchar const *                in_qos,
                   ulong                        out_cnt,
                   fd_frag_meta_t **            out_mcache,
                   ulong                        cons_cnt,
@@ -607,7 +608,7 @@ STEM_(run_spin)( ulong                        in_cnt,
                   void *                       scratch,
                   STEM_CALLBACK_CONTEXT_TYPE * ctx,
                   fd_stem_sleep_t const *      sleep ) {
-  STEM_(run1_spin)( in_cnt, in_mcache, in_fseq, out_cnt, out_mcache, cons_cnt, _cons_out, _cons_fseq, _cons_slow, burst, lazy, rng, scratch, ctx, sleep );
+  STEM_(run1_spin)( in_cnt, in_mcache, in_fseq, in_qos, out_cnt, out_mcache, cons_cnt, _cons_out, _cons_fseq, _cons_slow, burst, lazy, rng, scratch, ctx, sleep );
 }
 #endif
 
@@ -616,6 +617,7 @@ static __attribute__((noinline)) void
 STEM_(run_park)( ulong                        in_cnt,
                   fd_frag_meta_t const **      in_mcache,
                   ulong **                     in_fseq,
+                  uchar const *                in_qos,
                   ulong                        out_cnt,
                   fd_frag_meta_t **            out_mcache,
                   ulong                        cons_cnt,
@@ -628,9 +630,36 @@ STEM_(run_park)( ulong                        in_cnt,
                   void *                       scratch,
                   STEM_CALLBACK_CONTEXT_TYPE * ctx,
                   fd_stem_sleep_t const *      sleep ) {
-  STEM_(run1_park)( in_cnt, in_mcache, in_fseq, out_cnt, out_mcache, cons_cnt, _cons_out, _cons_fseq, _cons_slow, burst, lazy, rng, scratch, ctx, sleep );
+  STEM_(run1_park)( in_cnt, in_mcache, in_fseq, in_qos, out_cnt, out_mcache, cons_cnt, _cons_out, _cons_fseq, _cons_slow, burst, lazy, rng, scratch, ctx, sleep );
 }
 #endif
+
+static inline void
+STEM_(run1_qos)( ulong                        in_cnt,
+                 fd_frag_meta_t const **      in_mcache,
+                 ulong **                     in_fseq,
+                 uchar const *                in_qos,
+                 ulong                        out_cnt,
+                 fd_frag_meta_t **            out_mcache,
+                 ulong                        cons_cnt,
+                 ulong *                      _cons_out,
+                 ulong **                     _cons_fseq,
+                 volatile ulong **            _cons_slow,
+                 ulong                        burst,
+                 long                         lazy,
+                 fd_rng_t *                   rng,
+                 void *                       scratch,
+                 STEM_CALLBACK_CONTEXT_TYPE * ctx,
+                 fd_stem_sleep_t const *      sleep ) {
+#if STEM_ALWAYS_PARK
+  STEM_(run_park)( in_cnt, in_mcache, in_fseq, in_qos, out_cnt, out_mcache, cons_cnt, _cons_out, _cons_fseq, _cons_slow, burst, lazy, rng, scratch, ctx, sleep );
+#elif STEM_NEVER_PARK
+  STEM_(run_spin)( in_cnt, in_mcache, in_fseq, in_qos, out_cnt, out_mcache, cons_cnt, _cons_out, _cons_fseq, _cons_slow, burst, lazy, rng, scratch, ctx, sleep );
+#else
+  if( sleep->shmem ) STEM_(run_park)( in_cnt, in_mcache, in_fseq, in_qos, out_cnt, out_mcache, cons_cnt, _cons_out, _cons_fseq, _cons_slow, burst, lazy, rng, scratch, ctx, sleep );
+  else               STEM_(run_spin)( in_cnt, in_mcache, in_fseq, in_qos, out_cnt, out_mcache, cons_cnt, _cons_out, _cons_fseq, _cons_slow, burst, lazy, rng, scratch, ctx, sleep );
+#endif
+}
 
 static inline void
 STEM_(run1)( ulong                        in_cnt,
@@ -648,14 +677,7 @@ STEM_(run1)( ulong                        in_cnt,
              void *                       scratch,
              STEM_CALLBACK_CONTEXT_TYPE * ctx,
              fd_stem_sleep_t const *      sleep ) {
-#if STEM_ALWAYS_PARK
-  STEM_(run_park)( in_cnt, in_mcache, in_fseq, out_cnt, out_mcache, cons_cnt, _cons_out, _cons_fseq, _cons_slow, burst, lazy, rng, scratch, ctx, sleep );
-#elif STEM_NEVER_PARK
-  STEM_(run_spin)( in_cnt, in_mcache, in_fseq, out_cnt, out_mcache, cons_cnt, _cons_out, _cons_fseq, _cons_slow, burst, lazy, rng, scratch, ctx, sleep );
-#else
-  if( sleep->shmem ) STEM_(run_park)( in_cnt, in_mcache, in_fseq, out_cnt, out_mcache, cons_cnt, _cons_out, _cons_fseq, _cons_slow, burst, lazy, rng, scratch, ctx, sleep );
-  else               STEM_(run_spin)( in_cnt, in_mcache, in_fseq, out_cnt, out_mcache, cons_cnt, _cons_out, _cons_fseq, _cons_slow, burst, lazy, rng, scratch, ctx, sleep );
-#endif
+  STEM_(run1_qos)( in_cnt, in_mcache, in_fseq, NULL, out_cnt, out_mcache, cons_cnt, _cons_out, _cons_fseq, _cons_slow, burst, lazy, rng, scratch, ctx, sleep );
 }
 
 FD_FN_UNUSED static void
@@ -663,6 +685,7 @@ STEM_(run)( fd_topo_t *      topo,
             fd_topo_tile_t * tile ) {
   const fd_frag_meta_t * in_mcache[ FD_TOPO_MAX_LINKS ];
   ulong * in_fseq[ FD_TOPO_MAX_TILE_IN_LINKS ];
+  uchar   in_qos [ FD_TOPO_MAX_TILE_IN_LINKS ];
 
   ulong polled_in_cnt = 0UL;
   for( ulong i=0UL; i<tile->in_cnt; i++ ) {
@@ -672,6 +695,7 @@ STEM_(run)( fd_topo_t *      topo,
     FD_TEST( in_mcache[ polled_in_cnt ] );
     in_fseq[ polled_in_cnt ]   = tile->in_link_fseq[ i ];
     FD_TEST( in_fseq[ polled_in_cnt ] );
+    in_qos [ polled_in_cnt ]   = tile->in_link_qos[ i ];
     polled_in_cnt += 1;
   }
 
@@ -748,10 +772,11 @@ STEM_(run)( fd_topo_t *      topo,
 
   uchar __attribute__((aligned(FD_STEM_SCRATCH_ALIGN))) stem_scratch[ STEM_(scratch_footprint)( polled_in_cnt, tile->out_cnt, reliable_cons_cnt ) ];
 
-  STEM_(run1)( polled_in_cnt,
-               in_mcache,
-               in_fseq,
-               tile->out_cnt,
+  STEM_(run1_qos)( polled_in_cnt,
+                   in_mcache,
+                   in_fseq,
+                   in_qos,
+                   tile->out_cnt,
                out_mcache,
                reliable_cons_cnt,
                cons_out,
