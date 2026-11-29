@@ -447,6 +447,7 @@ fd_config_to_json( fd_config_t const * config,
     jw_str  ( &w, "interface",           config->net.interface );
     jw_path ( &w, "bind_address",        config->net.bind_address );
     jw_ulong( &w, "ingress_buffer_size", config->net.ingress_buffer_size );
+    jw_bool ( &w, "socket_fallback",     config->net.socket_fallback );
     jw_obj_open( &w, "xdp" );
       jw_str  ( &w, "xdp_mode",             config->net.xdp.xdp_mode );
       jw_bool ( &w, "xdp_zero_copy",        config->net.xdp.xdp_zero_copy );

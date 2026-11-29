@@ -646,7 +646,7 @@ STEM_(STEM_RUN1_NAME)( ulong                        in_cnt,
       continue;
     } else if( FD_UNLIKELY( filter>0 ) ) {
 #if STEM_SLEEP_PARKS
-      linger_start = now;
+      sleep_idle_streak = 0UL;
 #endif
       this_in->accum[ FD_METRICS_COUNTER_LINK_FRAG_FILTERED_OFF ]++;
       this_in->accum[ FD_METRICS_COUNTER_LINK_FRAG_FILTERED_BYTES_OFF ] += (uint)this_in_mline->sz; /* TODO: This might be overrun ... ? Not loaded atomically */

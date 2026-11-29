@@ -1329,9 +1329,9 @@ FD_UNIT_TEST( test_cpus_floating ) {
   fd_topo_cpus_floating( cpus, topo, launch, float_set, cpuless );
   FD_TEST( fd_cpuset_cnt( cpuless )==7UL && !fd_cpuset_test( cpuless, 1UL ) );
 
-  /* Efficient mode CCX: PIN_EFFICIENT-only tiles (mwaitx, iavf) leave
-     their HT siblings usable for floaters, while THROUGHPUT / non-parking
-     tiles (vhost, replay) keep their HT siblings idle. */
+  /* Efficient mode CCX: PIN_EFFICIENT-only tiles (mwaitx, iavf, vhost)
+     leave their HT siblings usable for floaters, while THROUGHPUT tiles
+     (replay) keep their HT siblings idle. */
   make_cpus( cpus, 8UL, 0UL );
   fd_memset( topo, 0, sizeof(*topo) );
   topo->sleep_obj_id = 0UL;
@@ -1343,14 +1343,14 @@ FD_UNIT_TEST( test_cpus_floating ) {
   floating_set_tile( topo, "shred",  10UL,      1 );
   floating_set_tile( topo, "repair", 11UL,      1 );
   floating_set_tile( topo, "replay", 4UL,       0 ); /* THROUGHPUT: sibling 12 claimed */
-  floating_set_tile( topo, "vhost",  5UL,       0 ); /* STEM_NEVER_PARK / THRUPUT: sibling 13 claimed */
-  floating_set_tile( topo, "gui",    13UL,      1 ); /* sibling 13 subtracted even if listed */
+  floating_set_tile( topo, "vhost",  5UL,       0 ); /* PIN_EFF-only: sibling 13 stays in float_set */
+  floating_set_tile( topo, "gui",    13UL,      1 );
   floating_set_tile( topo, "sign",   ULONG_MAX, 0 );
   fd_cpuset_new( launch ); for( ulong c=0UL; c<16UL; c++ ) fd_cpuset_insert( launch, c );
   fd_topo_cpus_floating( cpus, topo, launch, float_set, cpuless );
-  FD_TEST( fd_cpuset_cnt( float_set )==6UL );
-  FD_TEST( fd_cpuset_test( float_set, 8UL ) && fd_cpuset_test( float_set, 9UL ) );
-  FD_TEST( !fd_cpuset_test( float_set, 12UL ) && !fd_cpuset_test( float_set, 13UL ) );
+  FD_TEST( fd_cpuset_cnt( float_set )==7UL );
+  FD_TEST( fd_cpuset_test( float_set, 8UL ) && fd_cpuset_test( float_set, 9UL ) && fd_cpuset_test( float_set, 13UL ) );
+  FD_TEST( !fd_cpuset_test( float_set, 12UL ) );
   FD_TEST( fd_cpuset_eq( cpuless, float_set ) );
   FD_TEST( fd_topo_tile_nice( &topo->tiles[ 10 ], 1, 0 )==-20 ); /* sign */
   FD_TEST( fd_topo_tile_nice( &topo->tiles[  2 ], 1, 0 )==  5 ); /* gossip */

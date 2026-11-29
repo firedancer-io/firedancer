@@ -157,6 +157,7 @@ fd_config_extract_pod( uchar *       pod,
   CFG_POP      ( cstr,   net.bind_address                                 );
   CFG_POP      ( cstr,   net.provider                                     );
   CFG_POP      ( uint,   net.ingress_buffer_size                          );
+  CFG_POP      ( bool,   net.socket_fallback                              );
   CFG_POP      ( cstr,   net.xdp.xdp_mode                                 );
   CFG_POP      ( boolau, net.xdp.xdp_zero_copy                            );
   CFG_POP      ( cstr,   net.xdp.poll_mode                                );

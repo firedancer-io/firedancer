@@ -57,6 +57,7 @@ main( int     argc,
   static fd_config_t config[1];
   fd_config_load( 0, default_config, strlen( default_config ), NULL, NULL, 0UL, NULL, 0UL, NULL, config, 0 );
   FD_TEST( config->firedancer.runtime.transaction_cache_size_mib==480UL );
+  FD_TEST( config->net.socket_fallback==1 );
   char expected_stake_delegations[ PATH_MAX ];
   FD_TEST( fd_cstr_printf_check( expected_stake_delegations,
                                  sizeof(expected_stake_delegations),
@@ -121,6 +122,7 @@ main( int     argc,
   FD_TEST( !strstr( json, config->hostname ) );
   FD_TEST( !strstr( json, config->paths.base ) );
   FD_TEST(  strstr( json, "\"tick_per_ns_mu\"" ) );
+  FD_TEST(  strstr( json, "\"socket_fallback\":true" ) );
   FD_TEST(  strstr( json, "\"max_live_slots\"" ) );
   FD_TEST(  strstr( json, "\"shred_listen_port\"" ) );
 
