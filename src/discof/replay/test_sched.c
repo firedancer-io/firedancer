@@ -5327,6 +5327,69 @@ run_lthash_writer_bound_full_case( void ) {
   delete_sched( sched );
 }
 
+static void
+run_lthash_two_exec_tiles_parallel_case( void ) {
+  static fd_rng_t rng[ 1 ];
+  fd_rng_join( fd_rng_new( rng, 0U, 0UL ) );
+  ulong depth = fd_ulong_max( FD_SCHED_MIN_DEPTH, 2048UL );
+  ulong footprint = fd_sched_footprint( depth, 4UL, FD_SHRED_BLK_MAX, FD_MAX_TXN_PER_SLOT );
+  FD_TEST( footprint );
+  void * mem = fd_wksp_alloc_laddr( test_wksp, fd_sched_align(), footprint, TEST_WKSP_TAG );
+  FD_TEST( mem );
+  fd_sched_t * sched = fd_sched_join( fd_sched_new( mem, rng, depth, 4UL, FD_SHRED_BLK_MAX, FD_MAX_TXN_PER_SLOT, 2UL ) );
+  FD_TEST( sched );
+  fd_sched_set_sigverify_group( sched, 1UL );
+  fd_sched_set_bypass_poh_verify( sched, 1 );
+  fd_sched_block_add_done( sched, 1UL, ULONG_MAX, TEST_ROOT_SLOT );
+
+  ulong const acct_cnt = 2UL*FD_SCHED_LTHASH_BATCH_MAX;
+  fd_pubkey_t acct[ 2UL*FD_SCHED_LTHASH_BATCH_MAX ];
+  for( ulong i=0UL; i<acct_cnt; i++ ) {
+    fd_memset( acct[ i ].uc, 0, 32UL );
+    acct[ i ].ul[ 0 ] = 0x55aa0000UL + i;
+  }
+  uchar t1[ FD_TXN_MTU ]; ulong t1_sz = build_legacy_test_txn( t1, acct, NULL, 0UL, 0x01 );
+  uchar const * txns[ 1 ] = { t1 };
+  uchar encoded[ 8192 ];
+  ulong sz = encode_lthash_batch( encoded, txns, &t1_sz, 1UL );
+
+  fd_hash_t start_poh[ 1 ]; hash_from_seed( start_poh, 0x1122334455667788UL );
+  ingest_lthash_fec( sched, 2UL, 1UL, TEST_ROOT_SLOT+1UL, TEST_ROOT_SLOT, encoded, sz, 1, 1 );
+  fd_sched_set_poh_params( sched, 2UL, TEST_ROOT_TICK_HEIGHT, TEST_ROOT_TICK_HEIGHT+1UL, start_poh );
+
+  static test_lthash_ctx_t ctx[ 1 ]; fd_memset( ctx, 0, sizeof(test_lthash_ctx_t) );
+  fd_sched_task_t task[ 1 ];
+  FD_TEST( 1UL==fd_sched_task_next_ready( sched, task ) );
+  FD_TEST( task->task_type==FD_SCHED_TT_BLOCK_START && task->block_start->bank_idx==2UL );
+  fd_sched_block_start_writes( sched, 2UL, fd_type_pun_const( acct ), acct_cnt );
+  for( ulong i=0UL; i<acct_cnt; i++ ) lthash_write( ctx, 2UL, fd_type_pun_const( acct+i ) );
+  lthash_drive_task( sched, task, ctx );
+
+  /* Drain T1, PoH, and sigverify first so only LtHash work remains. */
+  while( fd_sched_task_next_ready( sched, task ) ) {
+    if( task->task_type==FD_SCHED_TT_LTHASH_SUB || task->task_type==FD_SCHED_TT_LTHASH_ADD ) break;
+    lthash_drive_task( sched, task, ctx );
+  }
+  /* First LtHash task takes tile 1, AND with exec_cnt==2 (<3), second
+     LtHash task immediately dispatches in parallel onto tile 0! */
+  FD_TEST( task->task_type==FD_SCHED_TT_LTHASH_SUB || task->task_type==FD_SCHED_TT_LTHASH_ADD );
+  fd_sched_task_t task0 = *task;
+  fd_lthash_value_t val0[ 1 ]; lthash_task_value( ctx, &task0, val0 );
+
+  fd_sched_task_t task1[ 1 ];
+  FD_TEST( 1UL==fd_sched_task_next_ready( sched, task1 ) );
+  FD_TEST( task1->task_type==FD_SCHED_TT_LTHASH_SUB || task1->task_type==FD_SCHED_TT_LTHASH_ADD );
+  FD_TEST( (1UL<<task0.lthash->exec_idx | 1UL<<task1->lthash->exec_idx)==0x3UL );
+  fd_lthash_value_t val1[ 1 ]; lthash_task_value( ctx, task1, val1 );
+
+  lthash_complete( sched, &task0, ctx, val0 );
+  lthash_complete( sched, task1,  ctx, val1 );
+  lthash_drive( sched, ctx, 100UL );
+  FD_TEST( ctx->block_end_cnt==1UL && ctx->sub_cnt==acct_cnt && ctx->add_cnt==acct_cnt );
+
+  delete_sched( sched );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -5400,6 +5463,7 @@ main( int     argc,
   run_lthash_writer_bound_case( 3 );
   run_lthash_writer_bound_case( 4 );
   run_lthash_writer_bound_full_case();
+  run_lthash_two_exec_tiles_parallel_case();
   run_sigverify_batch_case( 1UL );
   if( FD_ED25519_VERIFIER_GROUP==8UL ) run_sigverify_batch_case( 8UL ); /* the group is capped at FD_ED25519_VERIFIER_GROUP */
   run_sigverify_abandon_case();
