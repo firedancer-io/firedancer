@@ -324,7 +324,7 @@ fd_vhost_connect_ext( fd_vhost_t *               vhost,
     int err = errno; close( mem_fd ); errno = err; goto fail;
   }
 
-  ulong wanted = FD_VIRTIO_F_VERSION_1 | FD_VIRTIO_NET_F_MRG_RXBUF | FD_VHOST_USER_F_PROTOCOL_FEAT;
+  ulong wanted = FD_VIRTIO_F_VERSION_1 | FD_VIRTIO_NET_F_MRG_RXBUF | FD_VIRTIO_RING_F_INDIRECT_DESC | FD_VHOST_USER_F_PROTOCOL_FEAT;
   vhost->features = backend_features & wanted;
   vhost->virtio_hdr_sz = (vhost->features & (FD_VIRTIO_F_VERSION_1 | FD_VIRTIO_NET_F_MRG_RXBUF)) ? 12UL : 10UL;
 

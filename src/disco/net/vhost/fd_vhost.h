@@ -14,6 +14,7 @@
 /* Virtio ring constants (Virtio 1.1 split virtqueue) */
 #define FD_VHOST_VRING_DESC_F_NEXT     (1U)
 #define FD_VHOST_VRING_DESC_F_WRITE    (2U)
+#define FD_VHOST_VRING_DESC_F_INDIRECT (4U)
 #define FD_VHOST_VRING_AVAIL_F_NO_INTR (1U)
 #define FD_VHOST_VRING_USED_F_NO_NOTIF (1U)
 
@@ -21,6 +22,7 @@
 #define FD_VIRTIO_NET_F_MAC            (1UL<<5)
 #define FD_VIRTIO_NET_F_MRG_RXBUF      (1UL<<15)
 #define FD_VIRTIO_NET_F_STATUS         (1UL<<16)
+#define FD_VIRTIO_RING_F_INDIRECT_DESC (1UL<<28)
 #define FD_VIRTIO_F_VERSION_1          (1UL<<32)
 #define FD_VHOST_USER_F_PROTOCOL_FEAT  (1UL<<30)
 
