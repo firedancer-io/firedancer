@@ -228,7 +228,9 @@ after_credit( fd_vhost_tile_t *   ctx,
               int *               poll_in,
               int *               charge_busy ) {
   (void)poll_in;
-  *charge_busy |= fd_vhost_tile_poll_rx( ctx, stem );
+  int rx_busy = fd_vhost_tile_poll_rx( ctx, stem );
+  *charge_busy |= rx_busy;
+  if( FD_LIKELY( !rx_busy && ctx->tx_avail_published==ctx->vhost.tx.avail_idx && !ctx->lo_tx_cnt ) ) FD_SPIN_PAUSE();
 }
 
 FD_FN_UNUSED static inline int
