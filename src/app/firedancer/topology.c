@@ -551,8 +551,8 @@ fd_topo_initialize( config_t * config ) {
     FOR(snapin_tile_cnt) fd_topob_link( topo, "snapin_ct",     "snapin_ct",     128UL,                                    0UL,                           1UL );
   }
   FOR(snapzp_tile_cnt) fd_topob_link( topo, "snapmk_zp",     "snapmk_zp",     1024UL,                                   sizeof(fd_backup_frag_t),      1UL );
-  if( snapmk_enabled ) fd_topob_link( topo, "replay_snapmk", "replay_snapmk", 16UL,                                     sizeof(fd_replay_snap_start_t),1UL );
-  if( snapmk_enabled ) fd_topob_link( topo, "snapmk_out",    "snapmk_out",    128UL,                                    sizeof(fd_snapmk_msg_t),       1UL );
+  if( snapmk_enabled ) fd_topob_link( topo, "replay_snapmk", "replay_snapmk", 64UL,                                     sizeof(fd_replay_snap_start_t),1UL );
+  if( snapmk_enabled ) fd_topob_link( topo, "snapmk_out",    "snapmk_out",    512UL,                                    sizeof(fd_snapmk_msg_t),       1UL );
   if( snapmk_enabled ) fd_topob_link( topo, "snaprd_out",    "snaprd_out",    16UL,                                     FD_BACKUP_RD_MTU,              1UL );
   FOR(snapsv_tile_cnt) fd_topob_link( topo, "snapsv_out",    "snapsv_out",    16384UL,                                  sizeof(fd_snapsv_msg_t),       1UL )->permit_no_consumers = 1;
   fd_topo_obj_t * zp_fseq = NULL;
@@ -576,12 +576,12 @@ fd_topo_initialize( config_t * config ) {
   /**/                 fd_topob_link( topo, "gossip_misc",   "gossip_misc",   65536UL*2UL,                              sizeof(fd_gossip_update_message_t), 1UL );
 
   FOR(quic_tile_cnt)   fd_topob_link( topo, "quic_verify",   "quic_verify",   config->tiles.verify.receive_buffer_size, sizeof(fd_tpu_msg_t),          config->tiles.quic.txn_reassembly_count );
-  FOR(verify_tile_cnt) fd_topob_link( topo, "verify_dedup",  "verify_dedup",  1024UL,                                   FD_TPU_PARSED_MTU,             FD_VERIFY_BATCH_TXN_MAX ); /* shallow enough to stay in cache */
+  FOR(verify_tile_cnt) fd_topob_link( topo, "verify_dedup",  "verify_dedup",  4096UL,                                   FD_TPU_PARSED_MTU,             FD_VERIFY_BATCH_TXN_MAX );
   /**/                 fd_topob_link( topo, "replay_epoch",  "replay_epoch",  32UL,                                     FD_EPOCH_OUT_MTU,              1UL ); /* replay publishes two epochs at boot and must keep replay's STEM_BURST credits after */
   /**/                 fd_topob_link( topo, "replay_out",    "replay_out",    65536UL,                                  sizeof(fd_replay_message_t),   1UL )->permit_no_consumers = 1;
   /**/                 fd_topob_link( topo, "replay_slot",   "replay_slot",   4096UL,                                   sizeof(fd_replay_message_t),   1UL );
-  /**/                 fd_topob_link( topo, "replay_repair", "replay_slot",   16UL,                                     sizeof(fd_replay_message_t),   1UL ); /* REPLAY_SIG_MISSING_FEC; depth >= replay's STEM_BURST */
-  FOR(execrp_tile_cnt) fd_topob_link( topo, "replay_execrp", "replay_execrp", 64UL,                                     sizeof(fd_execrp_task_msg_t),  1UL ); /* one task in flight per tile; depth >= replay's STEM_BURST plus slack for credits refreshed only at housekeeping */
+  /**/                 fd_topob_link( topo, "replay_repair", "replay_slot",   64UL,                                     sizeof(fd_replay_message_t),   1UL ); /* REPLAY_SIG_MISSING_FEC; depth >= replay's STEM_BURST */
+  FOR(execrp_tile_cnt) fd_topob_link( topo, "replay_execrp", "replay_execrp", 256UL,                                    sizeof(fd_execrp_task_msg_t),  1UL ); /* one task in flight per tile; deep enough to absorb fast burst dispatches */
   /**/                 fd_topob_link( topo, "admin_replay",  "admin_replay",  32UL,                                     0UL,                           1UL );
   /**/                 fd_topob_link( topo, "replay_admin",  "admin_replay",  32UL,                                     0UL,                           1UL );
   if( FD_LIKELY( failover_enabled ) ) {
@@ -596,10 +596,10 @@ fd_topo_initialize( config_t * config ) {
   }
   if( leader_enabled ) {
     /**/                   fd_topob_link( topo, "dedup_resolv",  "dedup_resolv",  16384UL,                                  FD_TPU_PARSED_MTU,             1UL );
-    FOR(resolv_tile_cnt)   fd_topob_link( topo, "resolv_pack",   "resolv_pack",   4096UL,                                   FD_TPU_RESOLVED_MTU,           1UL );
+    FOR(resolv_tile_cnt)   fd_topob_link( topo, "resolv_pack",   "resolv_pack",   16384UL,                                  FD_TPU_RESOLVED_MTU,           1UL );
     /**/                   fd_topob_link( topo, "pack_poh",      "pack_poh",      4096UL,                                   sizeof(fd_done_packing_t),     1UL );
-    FOR(execle_tile_cnt)   fd_topob_link( topo, "execle_poh",    "execle_poh",    4096UL,                                   FD_EXECLE_POH_MTU,             1UL );
-    FOR(execle_tile_cnt)   fd_topob_link( topo, "pack_execle",   "pack_execle",   128UL,                                     FD_PACK_EXECLE_MTU,           1UL ); /* execle returns credits per frag, so this can be shallow enough for pack to keep in cache */
+    FOR(execle_tile_cnt)   fd_topob_link( topo, "execle_poh",    "execle_poh",    16384UL,                                  FD_EXECLE_POH_MTU,             1UL );
+    FOR(execle_tile_cnt)   fd_topob_link( topo, "pack_execle",   "pack_execle",   512UL,                                    FD_PACK_EXECLE_MTU,            1UL ); /* execle returns credits per frag, deep enough to absorb microblock schedule bursts */
     if( FD_LIKELY( config->tiles.pack.use_consumed_cus ) ) {
       FOR(execle_tile_cnt) fd_topob_link( topo, "execle_pack",   "execle_pack",   1024UL,                                   FD_PACK_REBATE_MAX_SZ,         1UL );
     }
@@ -1276,6 +1276,44 @@ fd_topo_initialize( config_t * config ) {
     for( ulong j=0UL; j<vt->in_cnt; j++ ) vt->in_link_qos[ j ] = FD_TOPO_QOS_LOW;
     fd_topob_tile_in_qos( topo, "votor", 0UL, "replay_slot", 0UL, FD_TOPO_QOS_HIGH );
     for( ulong i=0UL; i<net_tile_cnt; i++ ) fd_topob_tile_in_qos( topo, "votor", 0UL, "net_votor", i, FD_TOPO_QOS_NORMAL );
+  }
+  if( leader_enabled ) {
+    fd_topo_tile_t * dd = &topo->tiles[ fd_topo_find_tile( topo, "dedup", 0UL ) ];
+    for( ulong j=0UL; j<dd->in_cnt; j++ ) dd->in_link_qos[ j ] = FD_TOPO_QOS_NORMAL;
+    for( ulong i=0UL; i<verify_tile_cnt; i++ ) fd_topob_tile_in_qos( topo, "dedup", 0UL, "verify_dedup", i, FD_TOPO_QOS_HIGH );
+
+    fd_topo_tile_t * pk = &topo->tiles[ fd_topo_find_tile( topo, "pack", 0UL ) ];
+    for( ulong j=0UL; j<pk->in_cnt; j++ ) pk->in_link_qos[ j ] = FD_TOPO_QOS_NORMAL;
+    fd_topob_tile_in_qos( topo, "pack", 0UL, "replay_out", 0UL, FD_TOPO_QOS_HIGH );
+    if( FD_LIKELY( config->tiles.pack.use_consumed_cus ) ) {
+      for( ulong i=0UL; i<execle_tile_cnt; i++ ) fd_topob_tile_in_qos( topo, "pack", 0UL, "execle_pack", i, FD_TOPO_QOS_HIGH );
+    }
+
+    fd_topo_tile_t * mt = &topo->tiles[ fd_topo_find_tile( topo, "motor", 0UL ) ];
+    for( ulong j=0UL; j<mt->in_cnt; j++ ) mt->in_link_qos[ j ] = FD_TOPO_QOS_NORMAL;
+    fd_topob_tile_in_qos( topo, "motor", 0UL, "replay_slot", 0UL, FD_TOPO_QOS_HIGH );
+  }
+  if( FD_LIKELY( config->tiles.gui.enabled ) ) {
+    fd_topo_tile_t * gt = &topo->tiles[ fd_topo_find_tile( topo, "gui", 0UL ) ];
+    for( ulong j=0UL; j<gt->in_cnt; j++ ) gt->in_link_qos[ j ] = FD_TOPO_QOS_LOW;
+    fd_topob_tile_in_qos( topo, "gui", 0UL, "replay_epoch",  0UL, FD_TOPO_QOS_HIGH );
+    fd_topob_tile_in_qos( topo, "gui", 0UL, "genesi_out",    0UL, FD_TOPO_QOS_HIGH );
+    fd_topob_tile_in_qos( topo, "gui", 0UL, "votor_out",     0UL, FD_TOPO_QOS_HIGH );
+    fd_topob_tile_in_qos( topo, "gui", 0UL, "replay_out",    0UL, FD_TOPO_QOS_NORMAL );
+    fd_topob_tile_in_qos( topo, "gui", 0UL, "gossip_ciseen", 0UL, FD_TOPO_QOS_NORMAL );
+    for( ulong i=0UL; i<shred_tile_cnt; i++ ) fd_topob_tile_in_qos( topo, "gui", 0UL, "shred_out", i, FD_TOPO_QOS_NORMAL );
+    if( leader_enabled ) {
+      fd_topob_tile_in_qos( topo, "gui", 0UL, "pack_poh", 0UL, FD_TOPO_QOS_HIGH );
+      for( ulong i=0UL; i<execle_tile_cnt; i++ ) fd_topob_tile_in_qos( topo, "gui", 0UL, "execle_poh", i, FD_TOPO_QOS_NORMAL );
+    }
+    if( FD_LIKELY( snapshots_enabled ) ) {
+      fd_topob_tile_in_qos( topo, "gui", 0UL, "snapct_gui",   0UL, FD_TOPO_QOS_HIGH );
+      fd_topob_tile_in_qos( topo, "gui", 0UL, "snapin_manif", 0UL, FD_TOPO_QOS_HIGH );
+      for( ulong i=0UL; i<snapin_tile_cnt; i++ ) fd_topob_tile_in_qos( topo, "gui", 0UL, "snapin_gui", i, FD_TOPO_QOS_HIGH );
+    }
+    if( FD_UNLIKELY( config->tiles.bundle.enabled ) ) {
+      fd_topob_tile_in_qos( topo, "gui", 0UL, "bundle_status", 0UL, FD_TOPO_QOS_HIGH );
+    }
   }
 
   /* Grant the admin tile access to every keyswitch object in the

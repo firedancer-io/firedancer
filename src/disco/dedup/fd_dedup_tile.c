@@ -97,6 +97,15 @@ metrics_write( fd_dedup_ctx_t * ctx ) {
       and then overwrite the transaction while it's being processed by the
       banking stage. */
 
+static inline int
+before_frag( fd_dedup_ctx_t * ctx,
+             ulong            in_idx,
+             ulong            seq FD_PARAM_UNUSED,
+             ulong            sig ) {
+  if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_REPLAY ) ) return sig!=REPLAY_SIG_TXN_EXECUTED;
+  return 0;
+}
+
 static inline void
 during_frag( fd_dedup_ctx_t * ctx,
              ulong            in_idx,
@@ -318,6 +327,7 @@ populate_allowed_fds( fd_topo_t const *      topo,
 #define STEM_CALLBACK_CONTEXT_ALIGN alignof(fd_dedup_ctx_t)
 
 #define STEM_CALLBACK_METRICS_WRITE metrics_write
+#define STEM_CALLBACK_BEFORE_FRAG   before_frag
 #define STEM_CALLBACK_DURING_FRAG   during_frag
 #define STEM_CALLBACK_AFTER_FRAG    after_frag
 
