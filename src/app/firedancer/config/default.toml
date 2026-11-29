@@ -1328,6 +1328,10 @@ telemetry = true
     # excessive latency.
     ingress_buffer_size = 16384
 
+    # Spawn a loopback socket fallback tile (`sock:0`) alongside
+    # kernel-bypass or vhost network providers (`mlx5`, `iavf`, `vhost`).
+    socket_fallback = true
+
 
     # This section contains XDP-specific network configuration.
     # Only active if [net.provider] is set to "xdp".

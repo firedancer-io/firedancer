@@ -39,7 +39,7 @@ static char const cfg_str_failover[] =
   "  listen_port = 9010";
 
 static char const cfg_str_iavf[] =
-  "[net]\nprovider = \"iavf\"\n"
+  "[net]\nprovider = \"iavf\"\nsocket_fallback = false\n"
   "[net.iavf]\nrx_queue_size = 128\ntx_queue_size = 64\n";
 
 extern uchar const firedancer_default_config[];
@@ -247,6 +247,7 @@ main( int     argc,
   FD_TEST( fd_toml_parse( cfg_str_iavf, sizeof(cfg_str_iavf)-1UL, pod, scratch, sizeof(scratch), NULL )==FD_TOML_SUCCESS );
   FD_TEST( fd_config_extract_pod( pod, config )==config );
   FD_TEST( 0==strcmp( config->net.provider, "iavf" ) );
+  FD_TEST( !config->net.socket_fallback );
   FD_TEST( config->net.iavf.rx_queue_size==128U && config->net.iavf.tx_queue_size==64U );
   config->layout.net_tile_count = 1U;
   fd_config_validate( config );

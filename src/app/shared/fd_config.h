@@ -149,6 +149,7 @@ struct fd_config_net {
   uint ip_addr;
 
   uint ingress_buffer_size;
+  int  socket_fallback;
 
   struct {
     char xdp_mode[ 8 ]; /* "drv", "skb" or "auto" */
