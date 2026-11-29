@@ -1140,19 +1140,21 @@ print_all( fd_sched_t * sched, fd_sched_block_t * block ) {
    Once the block has all its FEC sets, a queued transaction only
    becomes ready when an in-flight one completes and frees its own
    tile, so there is nothing to reserve for.  The same holds while a
-   transaction is in flight.  A single exec tile is kept busy
-   regardless. */
+   transaction is in flight.  With fewer than three exec tiles, all
+   tiles are kept busy regardless so auxiliary/LtHash parallelism is
+   not starved. */
 static inline int
 idle_reserve( fd_sched_t const * sched, fd_sched_block_t const * block ) {
-  return !(block->fec_eos || block->txn_exec_in_flight_cnt>0U || sched->exec_cnt==1UL);
+  return !(block->fec_eos || block->txn_exec_in_flight_cnt>0U || sched->exec_cnt<3UL);
 }
 
 /* The reserve for an LtHash batch.  An LtHash batch may hold a tile for
    longer than a sigverify, since its accounts may be large or cold, so
-   it always leaves one tile idle, except with a single exec tile. */
+   it leaves one tile idle when three or more exec tiles are present,
+   and none when exec_cnt < 3 so two exec tiles can hash in parallel. */
 static inline int
 lthash_idle_reserve( fd_sched_t const * sched ) {
-  return sched->exec_cnt>1UL;
+  return sched->exec_cnt>=3UL;
 }
 
 /* Each tile runs at most one task at a time, so no tile may be busy
