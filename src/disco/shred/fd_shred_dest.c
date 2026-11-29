@@ -341,14 +341,18 @@ fd_shred_dest_compute_children( fd_shred_dest_t          * sdest,
   ulong               leader_idx       = query ?  query->idx                   : ULONG_MAX;
   if( FD_UNLIKELY( leader_idx==my_orig_idx ) ) return NULL; /* I am the leader. Use compute_first */
 
-  if( FD_UNLIKELY( (sdest->cnt<=1UL) |                    /* We don't know about a single destination, so we can't send
-                                                             anything. */
-        ( (!i_am_staked) & (sdest->staked_cnt-(ulong)leader_is_staked>fanout) ) ) ) {
-    /* My position is somewhere after all the staked nodes, which means
-       my shuffled index is always greater than fanout.  That means I'm
-       always at the bottom of the Turbine tree so I don't have to send
-       any shreds to anyone.  Contiguous rows take one memset, NO_DEST
-       is all bytes 0xFF. */
+  ulong non_leader_cnt = sdest->cnt - (ulong)(query!=NULL);
+  ulong max_parent_idx = non_leader_cnt > fanout ? fd_ulong_min( fanout, non_leader_cnt - fanout - 1UL ) : 0UL;
+
+  if( FD_UNLIKELY( (non_leader_cnt<=1UL) |                    /* At most one peer, so nobody has any children. */
+        ( (!i_am_staked) & (sdest->staked_cnt-(ulong)leader_is_staked>max_parent_idx) ) ) ) {
+    /* My position is strictly past max_parent_idx, which means my first
+       child index (my_idx + fanout, or 1 if my_idx==0) is past the end
+       of the Turbine tree so I don't have to send any shreds to anyone.
+       Contiguous rows take one memset, NO_DEST is all bytes 0xFF. */
+    if( FD_UNLIKELY( sdest->cnt>1UL ) ) {
+      for( ulong i=1UL; i<shred_cnt; i++ ) if( FD_UNLIKELY( input_shreds[ i ]->slot!=slot ) ) return NULL;
+    }
     if( FD_LIKELY( out_stride==shred_cnt ) ) fd_memset( out, 0xFF, dest_cnt*shred_cnt*sizeof(fd_shred_dest_idx_t) );
     else for( ulong j=0UL; j<dest_cnt; j++ ) for( ulong i=0UL; i<shred_cnt; i++ ) out[ j*out_stride + i ] = FD_SHRED_DEST_NO_DEST;
     return out;
@@ -383,17 +387,17 @@ fd_shred_dest_compute_children( fd_shred_dest_t          * sdest,
       my_idx += sdest->staked_cnt - (ulong)(query && leader_is_staked);
 
       prepare_unstaked_sampling( sdest, leader_idx );
-      while( my_idx <= fanout ) {
+      while( my_idx <= max_parent_idx ) {
         ulong sample = sample_unstaked( sdest );
         if( FD_UNLIKELY( sample==my_orig_idx      ) ) break; /* Found me! */
         if( FD_UNLIKELY( sample==FD_WSAMPLE_EMPTY ) ) return NULL; /* I couldn't find myself.  This should be impossible. */
         my_idx++;
       }
     } else {
-      staked_shuffle_populated_cnt = fd_ulong_min( fanout+1UL, sdest->staked_cnt+1UL );
+      staked_shuffle_populated_cnt = fd_ulong_min( max_parent_idx+1UL, sdest->staked_cnt+1UL );
       fd_wsample_sample_and_remove_many( sdest->staked, staked_shuffle, staked_shuffle_populated_cnt );
-      while( my_idx <= fanout ) {
-        /* my_idx < fanout+1UL because of the while loop condition.
+      while( my_idx <= max_parent_idx ) {
+        /* my_idx < max_parent_idx+1UL because of the while loop condition.
            my_idx < staked_cnt+1UL because my_idx==staked_cnt will
            trigger sample==FD_WSAMPLE_EMPTY below.  Thus, this access is
            safe. */
@@ -404,8 +408,8 @@ fd_shred_dest_compute_children( fd_shred_dest_t          * sdest,
       }
     }
 
-    if( FD_LIKELY( my_idx > fanout ) ) {
-      /* I'm at the bottom of Turbine tree for this shred.  Fill in all
+    if( FD_LIKELY( my_idx > max_parent_idx ) ) {
+      /* I'm a leaf in the Turbine tree for this shred.  Fill in all
          the destinations with NO_DEST. */
       for( ulong j=0UL; j<dest_cnt; j++ ) out[ j*out_stride + i ] = FD_SHRED_DEST_NO_DEST;
 

@@ -1,4 +1,5 @@
 #include "fd_cpu_topo.h"
+#include "fd_topob_layout.h"
 
 #include "../../util/shmem/fd_shmem_private.h"
 #include "../../util/tile/fd_tile_private.h"
@@ -229,20 +230,48 @@ fd_topo_cpus_floating( fd_topo_cpus_t const * cpus,
                        fd_cpuset_t const *    launch,
                        fd_cpuset_t *          float_cpu_set,
                        fd_cpuset_t *          cpuless_cpu_set ) {
+  int efficient = topo->sleep_obj_id!=ULONG_MAX;
+  for( ulong i=0UL; i<topo->tile_cnt; i++ ) efficient |= topo->tiles[ i ].floats;
+
   FD_CPUSET_DECL( pinned );
+  FD_CPUSET_DECL( pinned_smt );
   fd_cpuset_new( float_cpu_set );
   for( ulong i=0UL; i<topo->tile_cnt; i++ ) {
     fd_topo_tile_t const * tile = &topo->tiles[ i ];
     if( FD_UNLIKELY( tile->cpu_idx>=FD_TILE_MAX ) ) continue;
-    fd_cpuset_insert( tile->floats ? float_cpu_set : pinned, tile->cpu_idx );
+    if( tile->floats ) {
+      fd_cpuset_insert( float_cpu_set, tile->cpu_idx );
+    } else {
+      fd_cpuset_insert( pinned, tile->cpu_idx );
+      uint cls = fd_topob_tile_class( tile->name );
+      int pin_eff_only = efficient && !!(cls & FD_TOPOB_TILE_PIN_EFFICIENT) &&
+                         !(cls & (FD_TOPOB_TILE_SMT_CRITICAL|FD_TOPOB_TILE_THROUGHPUT));
+      if( !pin_eff_only ) fd_cpuset_insert( pinned_smt, tile->cpu_idx );
+    }
   }
 
   FD_CPUSET_DECL( claimed );
   fd_cpuset_copy( claimed, pinned );
   for( ulong cpu=0UL; cpu<fd_ulong_min( cpus->cpu_cnt, FD_TILE_MAX ); cpu++ ) {
     ulong sibling = cpus->cpu[ cpu ].sibling;
-    if( fd_cpuset_test( pinned, cpu ) && sibling<FD_TILE_MAX ) fd_cpuset_insert( claimed, sibling );
+    if( fd_cpuset_test( pinned_smt, cpu ) && sibling<FD_TILE_MAX ) fd_cpuset_insert( claimed, sibling );
   }
+
+  /* mwaitx sleeps in hardware MWAITX, yielding its physical core's
+     execution resources to its HT sibling; expose that sibling to the
+     floating pool when inside the launch mask and not claimed/isolated. */
+  if( efficient && fd_cpuset_cnt( float_cpu_set ) ) {
+    for( ulong i=0UL; i<topo->tile_cnt; i++ ) {
+      fd_topo_tile_t const * tile = &topo->tiles[ i ];
+      if( tile->cpu_idx>=FD_TILE_MAX || strcmp( tile->name, "mwaitx" ) ) continue;
+      ulong sibling = tile->cpu_idx<cpus->cpu_cnt ? cpus->cpu[ tile->cpu_idx ].sibling : ULONG_MAX;
+      if( sibling<cpus->cpu_cnt && cpus->cpu[ sibling ].online && !cpus->cpu[ sibling ].isolated &&
+          fd_cpuset_test( launch, sibling ) && !fd_cpuset_test( claimed, sibling ) ) {
+        fd_cpuset_insert( float_cpu_set, sibling );
+      }
+    }
+  }
+
   fd_cpuset_subtract( float_cpu_set, float_cpu_set, claimed );
 
   for( ulong cpu=0UL; cpu<fd_ulong_min( cpus->cpu_cnt, FD_TILE_MAX ); cpu++ ) {
@@ -258,4 +287,34 @@ fd_topo_cpus_floating( fd_topo_cpus_t const * cpus,
     fd_cpuset_subtract( cpuless_cpu_set, launch, claimed );
   }
   if( FD_UNLIKELY( !fd_cpuset_cnt( cpuless_cpu_set ) ) ) fd_cpuset_copy( cpuless_cpu_set, launch );
+}
+
+int
+fd_topo_tile_nice( fd_topo_tile_t const * tile,
+                   int                    any_floats,
+                   int                    save_priority ) {
+  if( !any_floats ) {
+    return tile->cpu_idx<FD_TILE_MAX ? -19 : save_priority;
+  }
+  if( !tile->floats && tile->cpu_idx<FD_TILE_MAX ) return -19;
+
+  /* Shared floating pool CFS priority tiers:
+     - Tier 0 (-20, weight 88,761): sign, waker, shred, votor preempt
+       immediately on wakeup with zero runqueue stall behind background work.
+     - Tier 1 (-15, weight 29,154): leader block-production & TPU pipeline.
+     - Tier 2 ( +5, weight    335): background persistence, gossip, repair,
+       GUI, and telemetry. */
+  char const * n = tile->name;
+  if( !strcmp( n, "sign"  ) || !strcmp( n, "waker" ) ||
+      !strcmp( n, "shred" ) || !strcmp( n, "votor" ) ) {
+    return -20;
+  }
+  if( !strcmp( n, "quic"   ) || !strcmp( n, "bundle" ) ||
+      !strcmp( n, "verify" ) || !strcmp( n, "dedup"  ) ||
+      !strcmp( n, "resolv" ) || !strcmp( n, "pack"   ) ||
+      !strcmp( n, "execle" ) || !strcmp( n, "motor"  ) ||
+      !strcmp( n, "accdb"  ) || !strcmp( n, "sock"   ) ) {
+    return -15;
+  }
+  return save_priority > 5 ? save_priority : 5;
 }

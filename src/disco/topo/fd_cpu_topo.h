@@ -61,6 +61,15 @@ fd_topo_cpus_floating( fd_topo_cpus_t const * cpus,
                        fd_cpuset_t *          float_cpu_set,
                        fd_cpuset_t *          cpuless_cpu_set );
 
+/* fd_topo_tile_nice returns the Linux nice value [-20, 19] for tile
+   given whether floating mode is active (any_floats) and the launcher's
+   initial nice value (save_priority). */
+
+int
+fd_topo_tile_nice( fd_topo_tile_t const * tile,
+                   int                    any_floats,
+                   int                    save_priority );
+
 FD_PROTOTYPES_END
 
 #endif /* HEADER_fd_src_disco_topo_fd_cpu_topo_h */
