@@ -14,6 +14,7 @@
 #include "fd_bpf_loader_serialization.h"
 #include "fd_builtin_programs.h"
 #include "fd_native_cpi.h"
+#include "../../vm/fd_vm_pmc.h"
 
 /* https://github.com/anza-xyz/agave/blob/ced98f1ebe73f7e9691308afa757323003ff744f/sdk/program/src/program_error.rs#L290-L335 */
 static inline int
@@ -529,7 +530,9 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
 
   long const regime1 = fd_tickcount();
 
+  fd_vm_pmc_begin();
   int exec_err = fd_vm_exec( vm );
+  fd_vm_pmc_end();
   instr_ctx->txn_out->details.compute_budget.compute_meter = vm->cu;
 
   long const regime2 = fd_tickcount();
