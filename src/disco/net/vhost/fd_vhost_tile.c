@@ -32,6 +32,12 @@
 #define FD_VHOST_TX_FLUSH_TIMEOUT_NS      (   1500L)
 #define FD_VHOST_LO_TX_TIMEOUT_NS         ( 500000L)
 #define FD_VHOST_HOUSEKEEPING_INTERVAL_NS (1000000L)
+#define FD_VHOST_IND_DESC_OFF             (    128UL)
+
+FD_STATIC_ASSERT( sizeof(fd_virtio_net_hdr_v1_t) + sizeof(((fd_net_tx_split_desc_t *)0)->hdr) + sizeof(fd_ip4_hdr_t) + sizeof(fd_gre_hdr_t) <= FD_VHOST_IND_DESC_OFF,
+                  vhost_split_hdr_fits_before_indirect_table );
+FD_STATIC_ASSERT( FD_VHOST_IND_DESC_OFF + 2UL*sizeof(fd_vring_desc_t) <= FD_VHOST_BUF_STRIDE,
+                  vhost_indirect_table_fits_in_buf );
 
 struct __attribute__((aligned(64UL))) fd_vhost_tile {
   fd_vhost_t      vhost;
@@ -295,12 +301,14 @@ before_frag( fd_vhost_tile_t * ctx,
   if( !fd_net_tx_select( &ctx->net, sig ) ) return 1;
 
   fd_net_tx_route_t const * route    = &ctx->net.tx_route;
-  uint const                min_desc = ctx->net.in_dcache_ctx[ in_idx ].pay_base ? 2U : 1U;
+  int const                 use_ind  = !!(ctx->vhost.features & FD_VIRTIO_RING_F_INDIRECT_DESC);
+  uint const                min_desc = (ctx->net.in_dcache_ctx[ in_idx ].pay_base && !use_ind) ? 2U : 1U;
   if( FD_UNLIKELY( !route->use_loopback && tx_free_cnt( ctx )<min_desc ) ) {
+    if( ctx->tx_avail_published!=ctx->vhost.tx.avail_idx ) fd_vhost_tile_tx_flush( ctx );
     fd_vhost_tile_poll_tx( ctx );
     if( FD_UNLIKELY( tx_free_cnt( ctx )<min_desc ) ) {
-      ctx->metrics.tx_no_buffer_cnt++;
-      return 1;
+      FD_SPIN_PAUSE();
+      return -1;
     }
   }
   fd_net_tx_route_result_increment( &ctx->net );
@@ -413,25 +421,48 @@ after_frag( fd_vhost_tile_t *   ctx,
     return;
   }
 
-  /* Submit to TX split virtqueue (1 descriptor or 2-descriptor chain) */
+  /* Submit to TX split virtqueue (indirect 2-entry table, 2-descriptor
+     direct chain fallback, or single-segment descriptor) */
   ctx->tx_free_tail++;
   fd_memset( buf, 0, hdr_sz );
-  tx->desc[ desc_idx ].addr = (ulong)buf;
   if( ctx->net.tx_split.is_split ) {
-    uint const pay_desc_idx = ctx->tx_free_ring[ ctx->tx_free_tail & tx->mask ];
-    ctx->tx_free_tail++;
-    tx->desc[ desc_idx ].len   = (uint)(hdr_sz + ctx->net.tx_split.hdr_sz);
-    tx->desc[ desc_idx ].flags = FD_VHOST_VRING_DESC_F_NEXT;
-    tx->desc[ desc_idx ].next  = (ushort)pay_desc_idx;
+    if( FD_LIKELY( ctx->vhost.features & FD_VIRTIO_RING_F_INDIRECT_DESC ) ) {
+      fd_vring_desc_t * ind = (fd_vring_desc_t *)(buf + FD_VHOST_IND_DESC_OFF);
+      ind[ 0 ] = (fd_vring_desc_t) {
+        .addr  = (ulong)buf,
+        .len   = (uint)(hdr_sz + ctx->net.tx_split.hdr_sz),
+        .flags = FD_VHOST_VRING_DESC_F_NEXT,
+        .next  = 1U,
+      };
+      ind[ 1 ] = (fd_vring_desc_t) {
+        .addr  = (ulong)ctx->net.tx_split.payload,
+        .len   = (uint)ctx->net.tx_split.payload_sz,
+        .flags = 0U,
+        .next  = 0U,
+      };
+      tx->desc[ desc_idx ].addr  = (ulong)ind;
+      tx->desc[ desc_idx ].len   = (uint)(2UL * sizeof(fd_vring_desc_t));
+      tx->desc[ desc_idx ].flags = FD_VHOST_VRING_DESC_F_INDIRECT;
+      tx->desc[ desc_idx ].next  = 0U;
+      ctx->tx_desc_chained[ desc_idx ] = 0U;
+    } else {
+      uint const pay_desc_idx = ctx->tx_free_ring[ ctx->tx_free_tail & tx->mask ];
+      ctx->tx_free_tail++;
+      tx->desc[ desc_idx ].addr  = (ulong)buf;
+      tx->desc[ desc_idx ].len   = (uint)(hdr_sz + ctx->net.tx_split.hdr_sz);
+      tx->desc[ desc_idx ].flags = FD_VHOST_VRING_DESC_F_NEXT;
+      tx->desc[ desc_idx ].next  = (ushort)pay_desc_idx;
 
-    tx->desc[ pay_desc_idx ].addr  = (ulong)ctx->net.tx_split.payload;
-    tx->desc[ pay_desc_idx ].len   = (uint)ctx->net.tx_split.payload_sz;
-    tx->desc[ pay_desc_idx ].flags = 0U;
-    tx->desc[ pay_desc_idx ].next  = 0U;
+      tx->desc[ pay_desc_idx ].addr  = (ulong)ctx->net.tx_split.payload;
+      tx->desc[ pay_desc_idx ].len   = (uint)ctx->net.tx_split.payload_sz;
+      tx->desc[ pay_desc_idx ].flags = 0U;
+      tx->desc[ pay_desc_idx ].next  = 0U;
 
-    ctx->tx_desc_chained[ desc_idx ] = 1U;
-    ctx->tx_desc_next   [ desc_idx ] = (ushort)pay_desc_idx;
+      ctx->tx_desc_chained[ desc_idx ] = 1U;
+      ctx->tx_desc_next   [ desc_idx ] = (ushort)pay_desc_idx;
+    }
   } else {
+    tx->desc[ desc_idx ].addr        = (ulong)buf;
     tx->desc[ desc_idx ].len         = (uint)(hdr_sz + frame_sz);
     tx->desc[ desc_idx ].flags       = 0U;
     tx->desc[ desc_idx ].next        = 0U;
@@ -444,7 +475,7 @@ after_frag( fd_vhost_tile_t *   ctx,
   ctx->net.metrics.tx_gre_cnt += (ulong)ctx->net.tx_route.use_gre;
 
   ushort const pending = (ushort)(tx->avail_idx - ctx->tx_avail_published);
-  if( pending>=FD_VHOST_BATCH_SIZE || tx_free_cnt( ctx )<2U ) {
+  if( pending>=FD_VHOST_BATCH_SIZE || tx_free_cnt( ctx )<=2U ) {
     fd_vhost_tile_tx_flush( ctx );
   } else if( pending==1U ) {
     ctx->tx_flush_deadline_ticks = fd_tickcount() + ctx->tx_flush_timeout_ticks;

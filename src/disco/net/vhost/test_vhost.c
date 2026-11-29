@@ -67,6 +67,7 @@ struct mock_server_ctx {
   fd_vring_used_t *         tx_used;
   uint                      rx_depth;
   uint                      tx_depth;
+  int                       enable_indirect;
   volatile int              ready;
   volatile int              stop;
 };
@@ -157,9 +158,12 @@ mock_server_thread( void * arg ) {
     if( 0!=recv_msg_with_fds( s->conn_fd, &hdr, payload, sizeof(payload), rfds, 4UL, &rfd_cnt ) ) break;
 
     switch( hdr.request ) {
-    case FD_VHOST_USER_GET_FEATURES:
-      send_u64_reply( s->conn_fd, hdr.request, FD_VIRTIO_F_VERSION_1 | FD_VHOST_USER_F_PROTOCOL_FEAT );
+    case FD_VHOST_USER_GET_FEATURES: {
+      ulong feat = FD_VIRTIO_F_VERSION_1 | FD_VHOST_USER_F_PROTOCOL_FEAT;
+      if( s->enable_indirect ) feat |= FD_VIRTIO_RING_F_INDIRECT_DESC;
+      send_u64_reply( s->conn_fd, hdr.request, feat );
       break;
+    }
     case FD_VHOST_USER_GET_PROTOCOL_FEATURES:
       send_u64_reply( s->conn_fd, hdr.request, 0UL );
       break;
@@ -251,20 +255,44 @@ done_handshake:
       uchar *      rx_dst = mock_gpa_to_va( s, s->rx_desc[ rx_id ].addr, s->rx_desc[ rx_id ].len );
       FD_TEST( NULL!=rx_dst );
 
-      uint   total_len = 0U;
-      ushort cur_id    = head_id;
-      uint   chain_cnt = 0U;
-      for(;;) {
-        FD_TEST( chain_cnt++ < 8U );
-        fd_vring_desc_t const d = s->tx_desc[ cur_id & (s->tx_depth - 1U) ];
-        FD_TEST( !(d.flags & FD_VHOST_VRING_DESC_F_WRITE) );
-        uchar const * seg_va = mock_gpa_to_va( s, d.addr, d.len );
-        FD_TEST( NULL!=seg_va );
-        FD_TEST( total_len + d.len <= s->rx_desc[ rx_id ].len );
-        memcpy( rx_dst + total_len, seg_va, d.len );
-        total_len += d.len;
-        if( !(d.flags & FD_VHOST_VRING_DESC_F_NEXT) ) break;
-        cur_id = d.next;
+      uint            total_len = 0U;
+      fd_vring_desc_t root_d    = s->tx_desc[ head_id & (s->tx_depth - 1U) ];
+      if( root_d.flags & FD_VHOST_VRING_DESC_F_INDIRECT ) {
+        FD_TEST( s->enable_indirect );
+        FD_TEST( root_d.flags==FD_VHOST_VRING_DESC_F_INDIRECT );
+        FD_TEST( root_d.len>=sizeof(fd_vring_desc_t) && 0U==(root_d.len % sizeof(fd_vring_desc_t)) );
+        uint const ind_cnt = root_d.len / (uint)sizeof(fd_vring_desc_t);
+        fd_vring_desc_t const * ind_tbl = (fd_vring_desc_t const *)mock_gpa_to_va( s, root_d.addr, root_d.len );
+        FD_TEST( NULL!=ind_tbl );
+        ushort cur_id    = 0U;
+        uint   chain_cnt = 0U;
+        for(;;) {
+          FD_TEST( chain_cnt++ < ind_cnt && cur_id < ind_cnt );
+          fd_vring_desc_t const d = ind_tbl[ cur_id ];
+          FD_TEST( !(d.flags & (FD_VHOST_VRING_DESC_F_WRITE | FD_VHOST_VRING_DESC_F_INDIRECT)) );
+          uchar const * seg_va = mock_gpa_to_va( s, d.addr, d.len );
+          FD_TEST( NULL!=seg_va );
+          FD_TEST( total_len + d.len <= s->rx_desc[ rx_id ].len );
+          memcpy( rx_dst + total_len, seg_va, d.len );
+          total_len += d.len;
+          if( !(d.flags & FD_VHOST_VRING_DESC_F_NEXT) ) break;
+          cur_id = d.next;
+        }
+      } else {
+        ushort cur_id    = head_id;
+        uint   chain_cnt = 0U;
+        for(;;) {
+          FD_TEST( chain_cnt++ < 8U );
+          fd_vring_desc_t const d = s->tx_desc[ cur_id & (s->tx_depth - 1U) ];
+          FD_TEST( !(d.flags & FD_VHOST_VRING_DESC_F_WRITE) );
+          uchar const * seg_va = mock_gpa_to_va( s, d.addr, d.len );
+          FD_TEST( NULL!=seg_va );
+          FD_TEST( total_len + d.len <= s->rx_desc[ rx_id ].len );
+          memcpy( rx_dst + total_len, seg_va, d.len );
+          total_len += d.len;
+          if( !(d.flags & FD_VHOST_VRING_DESC_F_NEXT) ) break;
+          cur_id = d.next;
+        }
       }
 
       s->rx_used->ring[ rx_last & (s->rx_depth - 1U) ].id  = rx_id;
@@ -288,9 +316,9 @@ done_handshake:
 }
 
 static void
-test_vhost_split_tx( void ) {
+test_vhost_split_tx( int enable_indirect ) {
   char sock_path[ 128 ];
-  snprintf( sock_path, sizeof(sock_path), "/tmp/test_fd_vhost_split_%d.sock", (int)getpid() );
+  snprintf( sock_path, sizeof(sock_path), "/tmp/test_fd_vhost_split_%d_%d.sock", (int)getpid(), enable_indirect );
   unlink( sock_path );
 
   int lfd = socket( AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0 );
@@ -304,8 +332,9 @@ test_vhost_split_tx( void ) {
 
   struct mock_server_ctx srv;
   memset( &srv, 0, sizeof(srv) );
-  srv.listen_fd = lfd;
-  srv.conn_fd   = -1;
+  srv.listen_fd       = lfd;
+  srv.conn_fd         = -1;
+  srv.enable_indirect = enable_indirect;
 
   pthread_t thr;
   FD_TEST( 0==pthread_create( &thr, NULL, mock_server_thread, &srv ) );
@@ -411,12 +440,20 @@ test_vhost_split_tx( void ) {
   FD_TEST( 0==before_frag( &ctx, 0UL, 0UL, sig1 ) );
   during_frag( &ctx, 0UL, 0UL, sig1, 1UL, frame_sz, FD_NET_TX_CTL_SPLIT );
   after_frag ( &ctx, 0UL, 0UL, sig1, frame_sz, 0UL, 0UL, NULL );
-  FD_TEST( tx_free_cnt( &ctx )==depth-2U );
-  FD_TEST( ctx.vhost.tx.desc[ 0 ].flags==FD_VHOST_VRING_DESC_F_NEXT );
-  FD_TEST( ctx.vhost.tx.desc[ 0 ].next==1U );
-  FD_TEST( ctx.vhost.tx.desc[ 0 ].len==ctx.vhost.virtio_hdr_sz + 42UL );
-  FD_TEST( ctx.vhost.tx.desc[ 1 ].addr==(ulong)(pay_base + pay_off) );
-  FD_TEST( ctx.vhost.tx.desc[ 1 ].len==pay_len );
+  if( enable_indirect ) {
+    FD_TEST( !!(ctx.vhost.features & FD_VIRTIO_RING_F_INDIRECT_DESC) );
+    FD_TEST( tx_free_cnt( &ctx )==depth-1U );
+    FD_TEST( ctx.vhost.tx.desc[ 0 ].flags==FD_VHOST_VRING_DESC_F_INDIRECT );
+    FD_TEST( ctx.vhost.tx.desc[ 0 ].len==2U*sizeof(fd_vring_desc_t) );
+  } else {
+    FD_TEST( !(ctx.vhost.features & FD_VIRTIO_RING_F_INDIRECT_DESC) );
+    FD_TEST( tx_free_cnt( &ctx )==depth-2U );
+    FD_TEST( ctx.vhost.tx.desc[ 0 ].flags==FD_VHOST_VRING_DESC_F_NEXT );
+    FD_TEST( ctx.vhost.tx.desc[ 0 ].next==1U );
+    FD_TEST( ctx.vhost.tx.desc[ 0 ].len==ctx.vhost.virtio_hdr_sz + 42UL );
+    FD_TEST( ctx.vhost.tx.desc[ 1 ].addr==(ulong)(pay_base + pay_off) );
+    FD_TEST( ctx.vhost.tx.desc[ 1 ].len==pay_len );
+  }
   fd_vhost_tile_tx_flush( &ctx );
 
   while( __atomic_load_n( &ctx.vhost.rx.used->idx, __ATOMIC_ACQUIRE )<1U ) usleep( 1000 );
@@ -460,10 +497,11 @@ test_vhost_split_tx( void ) {
   FD_TEST( inner_ip->daddr==gre_inner && 0==fd_ip4_hdr_check( inner_ip ) );
   FD_TEST( 0==memcmp( rx1 + 66UL, pay_base + pay_off, pay_len ) );
 
-  /* 3. Drain remaining free descriptors so a previously chained payload
-     descriptor (whose desc.addr pointed at pay_base) is reused as a
-     single-segment head descriptor, verifying desc.addr restoration. */
-  ctx.tx_free_tail = ctx.tx_free_head - 2U; /* points at the two descriptors just freed above */
+  /* 3. Drain remaining free descriptors so a previously chained or
+     indirect descriptor (whose desc.addr pointed at pay_base or ind[])
+     is reused as a single-segment head descriptor, verifying desc.addr
+     restoration and non-destructive ring-full backpressure (-1). */
+  ctx.tx_free_tail = ctx.tx_free_head - (enable_indirect ? 1U : 2U);
   uchar * contig = fd_chunk_to_laddr( in_buf, 4UL );
   memcpy( contig, desc->hdr, 42UL );
   memcpy( contig + 42UL, "ok!", 4UL );
@@ -474,7 +512,17 @@ test_vhost_split_tx( void ) {
   FD_TEST( 0==before_frag( &ctx, 0UL, 2UL, sig1 ) );
   during_frag( &ctx, 0UL, 2UL, sig1, 4UL, 46UL, 0UL );
   after_frag ( &ctx, 0UL, 2UL, sig1, 46UL, 0UL, 0UL, NULL );
-  FD_TEST( 1==before_frag( &ctx, 0UL, 3UL, sig1 ) ); /* 1 free < 2 required on shred_net */
+  /* Note: after_frag auto-flushed because tx_free_cnt<=2U; simulate an
+     in-flight ring where backend hasn't completed yet to test -1 defer. */
+  uint const saved_head = ctx.tx_free_head;
+  uint const saved_tail = ctx.tx_free_tail;
+  ushort const saved_used = ctx.vhost.tx.last_used_idx;
+  ctx.vhost.tx.last_used_idx = __atomic_load_n( &ctx.vhost.tx.used->idx, __ATOMIC_ACQUIRE );
+  ctx.tx_free_tail = ctx.tx_free_head - (enable_indirect ? 0U : 1U);
+  FD_TEST( -1==before_frag( &ctx, 0UL, 3UL, sig1 ) );
+  ctx.tx_free_head = saved_head;
+  ctx.tx_free_tail = saved_tail;
+  ctx.vhost.tx.last_used_idx = saved_used;
   fd_vhost_tile_tx_flush( &ctx );
   while( __atomic_load_n( &ctx.vhost.rx.used->idx, __ATOMIC_ACQUIRE )<3U ) usleep( 1000 );
   uint const rx2_id = ctx.vhost.rx.used->ring[ 2 ].id;
@@ -550,7 +598,8 @@ main( int     argc,
   close( lfd );
   unlink( sock_path );
 
-  test_vhost_split_tx();
+  test_vhost_split_tx( 0 );
+  test_vhost_split_tx( 1 );
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();
