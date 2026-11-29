@@ -1328,6 +1328,31 @@ FD_UNIT_TEST( test_cpus_floating ) {
   fd_cpuset_new( launch ); for( ulong c=0UL; c<8UL; c++ ) fd_cpuset_insert( launch, c );
   fd_topo_cpus_floating( cpus, topo, launch, float_set, cpuless );
   FD_TEST( fd_cpuset_cnt( cpuless )==7UL && !fd_cpuset_test( cpuless, 1UL ) );
+
+  /* Efficient mode CCX: PIN_EFFICIENT-only tiles (mwaitx, iavf) leave
+     their HT siblings usable for floaters, while THROUGHPUT tiles
+     (replay) keep their HT siblings idle. */
+  make_cpus( cpus, 8UL, 0UL );
+  fd_memset( topo, 0, sizeof(*topo) );
+  topo->sleep_obj_id = 0UL;
+  floating_set_tile( topo, "mwaitx", 0UL,       0 ); /* sibling 8 -> joins float_set */
+  floating_set_tile( topo, "iavf" ,  1UL,       0 ); /* sibling 9 -> stays in float_set */
+  floating_set_tile( topo, "gossip", 2UL,       1 );
+  floating_set_tile( topo, "shred",  3UL,       1 );
+  floating_set_tile( topo, "gossvf", 9UL,       1 );
+  floating_set_tile( topo, "shred",  10UL,      1 );
+  floating_set_tile( topo, "repair", 11UL,      1 );
+  floating_set_tile( topo, "replay", 4UL,       0 ); /* THROUGHPUT: sibling 12 claimed */
+  floating_set_tile( topo, "sign",   ULONG_MAX, 0 );
+  fd_cpuset_new( launch ); for( ulong c=0UL; c<16UL; c++ ) fd_cpuset_insert( launch, c );
+  fd_topo_cpus_floating( cpus, topo, launch, float_set, cpuless );
+  FD_TEST( fd_cpuset_cnt( float_set )==6UL );
+  FD_TEST( fd_cpuset_test( float_set, 8UL ) && fd_cpuset_test( float_set, 9UL ) );
+  FD_TEST( !fd_cpuset_test( float_set, 12UL ) );
+  FD_TEST( fd_cpuset_eq( cpuless, float_set ) );
+  FD_TEST( fd_topo_tile_nice( &topo->tiles[ 8 ], 1, 0 )==-20 ); /* sign */
+  FD_TEST( fd_topo_tile_nice( &topo->tiles[ 2 ], 1, 0 )==  5 ); /* gossip */
+  FD_TEST( fd_topo_tile_nice( &topo->tiles[ 7 ], 1, 0 )==-19 ); /* replay (pinned) */
 }
 
 /* ======================================================================== */
