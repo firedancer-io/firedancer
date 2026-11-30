@@ -52,7 +52,7 @@
 #define FD_RSERVE_URING_FIXED_FD_DISK (0)
 #define FD_RSERVE_URING_IO_WORKERS    (16U)
 
-#define FD_RSERVE_URING_WJOB_MAX      (128UL)
+#define FD_RSERVE_URING_WJOB_MAX      (512UL)
 #define FD_RSERVE_URING_WBATCH_MAX    (64UL)
 #define FD_RSERVE_URING_WBUF_CNT      (FD_RSERVE_URING_WJOB_MAX * FD_RSERVE_URING_WBATCH_MAX)
 #define FD_RSERVE_URING_SPILL_MAX     (64UL)
@@ -668,6 +668,30 @@ rserve_enqueue_read_request( ctx_t *       ctx,
   rserve_start_read( ctx, ridx );
 }
 
+static uint
+rserve_acquire_wjob( ctx_t * ctx ) {
+  if( FD_LIKELY( ctx->wjob_free_cnt ) ) {
+    return ctx->wjob_free[ --ctx->wjob_free_cnt ];
+  }
+  rserve_reap_cqes( ctx );
+  if( FD_LIKELY( ctx->wjob_free_cnt ) ) {
+    return ctx->wjob_free[ --ctx->wjob_free_cnt ];
+  }
+  if( ctx->ring->sq->sqe_tail != ctx->sqe_submitted_tail ) {
+    rserve_uring_submit( ctx, 0U );
+    rserve_reap_cqes( ctx );
+    if( FD_LIKELY( ctx->wjob_free_cnt ) ) {
+      return ctx->wjob_free[ --ctx->wjob_free_cnt ];
+    }
+  }
+  while( !ctx->wjob_free_cnt && ctx->uring_inflight ) {
+    rserve_uring_submit( ctx, 1U );
+    rserve_reap_cqes( ctx );
+  }
+  if( FD_UNLIKELY( !ctx->wjob_free_cnt ) ) return UINT_MAX;
+  return ctx->wjob_free[ --ctx->wjob_free_cnt ];
+}
+
 static void
 rserve_shred_insert_async( ctx_t *            ctx,
                            fd_shred_t const * shred,
@@ -685,14 +709,11 @@ rserve_shred_insert_async( ctx_t *            ctx,
   }
 
   if( ctx->cur_wjob_idx==UINT_MAX ) {
-    if( FD_UNLIKELY( !ctx->wjob_free_cnt ) ) {
-      rserve_reap_cqes( ctx );
-      if( FD_UNLIKELY( !ctx->wjob_free_cnt ) ) {
-        ctx->metrics->disk_write_failed++;
-        return;
-      }
+    uint jidx = rserve_acquire_wjob( ctx );
+    if( FD_UNLIKELY( jidx==UINT_MAX ) ) {
+      ctx->metrics->disk_write_failed++;
+      return;
     }
-    uint jidx = ctx->wjob_free[ --ctx->wjob_free_cnt ];
     ctx->wjobs[ jidx ].cnt           = 0U;
     ctx->wjobs[ jidx ].written_bytes = 0U;
     ctx->cur_wjob_idx                = jidx;
@@ -721,15 +742,12 @@ rserve_shred_insert_async( ctx_t *            ctx,
       /* Ring wrapped or skipped a busy cell: flush contiguous prefix and
          start a fresh batch with this entry. */
       rserve_flush_cur_wjob( ctx );
-      if( FD_UNLIKELY( !ctx->wjob_free_cnt ) ) {
-        rserve_reap_cqes( ctx );
-        if( FD_UNLIKELY( !ctx->wjob_free_cnt ) ) {
-          fd_store_disk_write_cancel( ctx->store, op, 1UL );
-          ctx->metrics->disk_write_failed++;
-          return;
-        }
+      jidx = rserve_acquire_wjob( ctx );
+      if( FD_UNLIKELY( jidx==UINT_MAX ) ) {
+        fd_store_disk_write_cancel( ctx->store, op, 1UL );
+        ctx->metrics->disk_write_failed++;
+        return;
       }
-      jidx = ctx->wjob_free[ --ctx->wjob_free_cnt ];
       job  = &ctx->wjobs[ jidx ];
       job->cnt           = 1U;
       job->written_bytes = 0U;
@@ -1371,8 +1389,7 @@ rserve_uring_setup( ctx_t * ctx,
                     void  * iobuf ) {
   fd_io_uring_params_t params[1];
   fd_io_uring_params_init( params, (uint)FD_RSERVE_URING_SQ_DEPTH );
-  params->cq_entries  = (uint)FD_RSERVE_URING_CQ_DEPTH;
-  params->flags      |= FD_IORING_SETUP_COOP_TASKRUN;
+  params->cq_entries = (uint)FD_RSERVE_URING_CQ_DEPTH;
 
   if( FD_UNLIKELY( !fd_io_uring_init_shmem( ctx->ring, params, ring_shmem, FD_RSERVE_URING_SQ_DEPTH, FD_RSERVE_URING_CQ_DEPTH ) ) ) {
     FD_LOG_ERR(( "fd_io_uring_init_shmem failed (%i-%s)", errno, fd_io_strerror( errno ) ));
