@@ -704,7 +704,7 @@ fd_vm_mem_haddr_slow( fd_vm_t *     vm,
   return fd_ulong_if( sz<=sz_max, vm_region_haddr[ region ] + offset, sentinel );
 }
 
-ulong
+FD_VM_SLOW_CALL ulong
 fd_vm_mem_haddr_ld_slow( fd_vm_t * vm,
                          ulong     vaddr,
                          ulong     sz ) {
@@ -717,7 +717,7 @@ fd_vm_mem_haddr_ld_slow( fd_vm_t * vm,
   return haddr;
 }
 
-ulong
+FD_VM_SLOW_CALL ulong
 fd_vm_mem_haddr_st_slow( fd_vm_t * vm,
                          ulong     vaddr,
                          ulong     sz ) {

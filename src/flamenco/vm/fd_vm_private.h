@@ -227,7 +227,11 @@ fd_vm_mem_cfg( fd_vm_t * vm ) {
   }
   vm->region_haddr[FD_VM_STACK_REGION]   = (ulong)vm->stack;  vm->region_ld_sz[FD_VM_STACK_REGION] = (uint)vm->stack_clean; vm->region_st_sz[FD_VM_STACK_REGION] = (uint)vm->stack_clean;
   vm->region_haddr[FD_VM_HEAP_REGION]    = (ulong)vm->heap;   vm->region_ld_sz[FD_VM_HEAP_REGION]  = (uint)vm->heap_clean;  vm->region_st_sz[FD_VM_HEAP_REGION]  = (uint)vm->heap_clean;
+  vm->region_haddr[FD_VM_INPUT_REGION]   = 0UL;               vm->region_ld_sz[FD_VM_INPUT_REGION] = (uint)0UL;             vm->region_st_sz[FD_VM_INPUT_REGION] = (uint)0UL;
   vm->region_haddr[5]                    = 0UL;               vm->region_ld_sz[5]                  = (uint)0UL;             vm->region_st_sz[5]                  = (uint)0UL;
+  memset( vm->region_voff, 0, sizeof(vm->region_voff) );
+  vm->input_cur_idx  = 0U;
+  vm->input_prev_idx = 0U;
   return vm;
 }
 
@@ -282,21 +286,46 @@ fd_vm_generate_access_violation( ulong vaddr, ulong sbpf_version ) {
    is passed in.  This function makes NO guarantees about the input being
    a valid input region offset; the caller is responsible for safely handling
    it. */
+#ifdef __has_builtin
+#define FD_VM_HAS_BUILTIN(x) __has_builtin(x)
+#else
+#define FD_VM_HAS_BUILTIN(x) 0
+#endif
+
 static inline ulong
 fd_vm_get_input_mem_region_idx( fd_vm_t const * vm, ulong offset ) {
   fd_vm_input_region_t const * regions = vm->input_mem_regions;
-  uint left  = 0U;
-  uint right = vm->input_mem_regions_cnt - 1U;
-  if( offset>=regions[ right ].vaddr_offset ) return right;
-
-  while( left<right ) {
-    uint  mid = (left+right) >> 1;
-    ulong end = regions[ mid ].vaddr_offset + regions[ mid ].address_space_reserved;
-    int   ge  = (offset>=end);
-    left  = fd_uint_if( ge, mid + 1U, left );
-    right = fd_uint_if( ge, right,    mid  );
+  uint cnt  = vm->input_mem_regions_cnt;
+  uint prev = vm->input_prev_idx;
+  if( FD_LIKELY( prev<cnt ) ) {
+    fd_vm_input_region_t const * rp = &regions[ prev ];
+    if( offset>=rp->vaddr_offset && offset - rp->vaddr_offset < rp->address_space_reserved ) return prev;
   }
-  return left;
+  uint cur1 = vm->input_cur_idx + 1U;
+  if( FD_LIKELY( cur1<cnt ) ) {
+    fd_vm_input_region_t const * r1 = &regions[ cur1 ];
+    if( offset>=r1->vaddr_offset && offset - r1->vaddr_offset < r1->address_space_reserved ) return cur1;
+    if( cur1 + 1U < cnt ) {
+      fd_vm_input_region_t const * r2 = &regions[ cur1 + 1U ];
+      if( offset>=r2->vaddr_offset && offset - r2->vaddr_offset < r2->address_space_reserved ) return cur1 + 1U;
+    }
+  }
+  if( offset>=regions[ cnt - 1U ].vaddr_offset ) return cnt - 1U;
+
+  uint base = 0U;
+  uint n    = cnt;
+  while( n>1U ) {
+    uint half = n >> 1;
+    uint mid  = base + half;
+    int  ge   = (offset>=regions[ mid ].vaddr_offset);
+#   if FD_VM_HAS_BUILTIN(__builtin_unpredictable)
+    base = __builtin_unpredictable( ge ) ? mid : base;
+#   else
+    base = fd_uint_if( ge, mid, base );
+#   endif
+    n   -= half;
+  }
+  return base;
 }
 
 /* If the region is an account, handle the resizing logic. This logic
@@ -368,11 +397,11 @@ fd_vm_handle_input_mem_region_oob( fd_vm_t const * vm,
 }
 
 static inline __attribute__((always_inline)) ulong
-fd_vm_find_input_mem_region( fd_vm_t const * vm,
-                             ulong           offset,
-                             ulong           sz,
-                             uchar           write,
-                             ulong           sentinel ) {
+fd_vm_find_input_mem_region( fd_vm_t * vm,
+                             ulong     offset,
+                             ulong     sz,
+                             uchar     write,
+                             ulong     sentinel ) {
   uint cnt = vm->input_mem_regions_cnt;
   if( FD_UNLIKELY( !cnt ) ) return sentinel;
 
@@ -380,7 +409,8 @@ fd_vm_find_input_mem_region( fd_vm_t const * vm,
   if( FD_UNLIKELY( region_idx>=(ulong)cnt ) ) return sentinel;
   fd_vm_input_region_t * region = &vm->input_mem_regions[ region_idx ];
 
-  ulong rel_off         = fd_ulong_sat_sub( offset, region->vaddr_offset );
+  if( FD_UNLIKELY( offset<region->vaddr_offset ) ) return sentinel;
+  ulong rel_off         = offset - region->vaddr_offset;
   ulong bytes_in_region = fd_ulong_sat_sub( (ulong)region->region_sz, rel_off );
 
   if( FD_UNLIKELY( sz>bytes_in_region ) ) {
@@ -396,6 +426,22 @@ fd_vm_find_input_mem_region( fd_vm_t const * vm,
       uchar * touched = vm->acc_region_metas[ region->acc_region_meta_idx ].touched;
       if( FD_LIKELY( touched ) ) *touched = 1;
     }
+  }
+
+  /* Publish the mapping after bounds and write-side bookkeeping succeed. */
+  if( (uint)region_idx != vm->input_cur_idx ) {
+    vm->input_prev_idx = vm->input_cur_idx;
+    vm->input_cur_idx  = (uint)region_idx;
+  }
+  if( FD_LIKELY( region->vaddr_offset + (ulong)region->region_sz <= (1UL<<32) ) ) {
+    vm->region_voff [FD_VM_INPUT_REGION] = (uint)region->vaddr_offset;
+    vm->region_haddr[FD_VM_INPUT_REGION] = region->haddr - region->vaddr_offset;
+    vm->region_ld_sz[FD_VM_INPUT_REGION] = region->region_sz;
+    int fast_st = region->is_writable &&
+      ( write || vm->acc_region_metas==NULL || region->acc_region_meta_idx==ULONG_MAX ||
+        !vm->acc_region_metas[ region->acc_region_meta_idx ].touched ||
+        *vm->acc_region_metas[ region->acc_region_meta_idx ].touched );
+    vm->region_st_sz[FD_VM_INPUT_REGION] = fast_st ? region->region_sz : 0U;
   }
 
   return region->haddr + offset - region->vaddr_offset;
@@ -456,12 +502,22 @@ fd_vm_mem_haddr_slow( fd_vm_t *     vm,
                       uchar         write,           /* 1 if the access is a write, 0 if it is a read */
                       ulong         sentinel );
 
-ulong
+/* Note: FD_VM_SLOW_CALL is not external ABI safe.  All translation
+   units calling or defining fd_vm_mem_haddr_{ld,st}_slow (fd_vm.c and
+   fd_vm_interp.c) are internal to fd_flamenco and must be compiled
+   with the same compiler. */
+#if defined(__clang__) && defined(__x86_64__)
+#define FD_VM_SLOW_CALL __attribute__((preserve_most))
+#else
+#define FD_VM_SLOW_CALL
+#endif
+
+FD_VM_SLOW_CALL ulong
 fd_vm_mem_haddr_ld_slow( fd_vm_t * vm,
                          ulong     vaddr,
                          ulong     sz );
 
-ulong
+FD_VM_SLOW_CALL ulong
 fd_vm_mem_haddr_st_slow( fd_vm_t * vm,
                          ulong     vaddr,
                          ulong     sz );
@@ -476,9 +532,10 @@ fd_vm_mem_haddr( fd_vm_t *       vm,
                  ulong           sentinel ) {
   ulong region = vaddr >> FD_VM_MEM_MAP_REGION_VIRT_ADDR_BITS;
   ulong offset = vaddr & FD_VM_OFFSET_MASK;
-  if( FD_LIKELY( region<4UL ) ) {
+  if( FD_LIKELY( region<5UL ) ) {
+    ulong rel       = (ulong)((uint)offset - vm->region_voff[ region ]);
     ulong region_sz = (ulong)vm_region_sz[ region ];
-    if( FD_LIKELY( sz<=region_sz && offset<=region_sz - sz ) ) {
+    if( FD_LIKELY( sz && sz<=region_sz && rel<=region_sz - sz ) ) {
       return vm_region_haddr[ region ] + offset;
     }
   }
