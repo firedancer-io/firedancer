@@ -1542,8 +1542,10 @@ telemetry = true
         # loss caused by excessive scheduling or inter-CPU latency.
         # Smaller values use less memory and better cache behavior
         # improving performance.  This comes at a cost of possible
-        # dropped packets during bursts of traffic.
-        rx_queue_size = 32768
+        # dropped packets during bursts of traffic.  16384 rx entries
+        # is ~80ms of tolerance at ~200k pps, matching the XDP queue
+        # sizes.
+        rx_queue_size = 16384
         tx_queue_size = 4096
 
 
