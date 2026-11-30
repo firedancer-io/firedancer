@@ -55,6 +55,7 @@ typedef struct fd_iavf_tile_rx_comp fd_iavf_tile_rx_comp_t;
 
 /* fd_iavf_tile_vf is private tile state for a single VF */
 struct fd_iavf_tile_vf {
+  uint              pf_ifindex;
   fd_iavf_vfio_t    vfio;
   fd_iavf_adminq_t  adminq;
   fd_iavf_vf_info_t vf_info;
@@ -76,6 +77,8 @@ typedef struct fd_iavf_tile_vf fd_iavf_tile_vf_t;
 struct __attribute__((aligned(64UL))) fd_iavf_tile {
   fd_iavf_tile_vf_t     vfs[ FD_IAVF_MEMBER_MAX ];
   ulong                 vf_cnt;
+  int                   active_backup;
+  ulong                 active_vf_idx;
   ulong                 tx_vf_idx;
   ulong                 rx_next_vf;
   /* vf_link_usable shares tile 0's PF link decision with the other tiles. */
@@ -301,6 +304,10 @@ fd_iavf_tile_rx_recycle( fd_iavf_tile_t *    ctx,
 static ulong
 fd_iavf_tile_select_tx_vf( fd_iavf_tile_t * ctx,
                            ulong            hash ) {
+  if( ctx->active_backup ) {
+    ulong idx = ctx->active_vf_idx;
+    return idx!=ULONG_MAX && ctx->vfs[idx].vf_info.link_usable ? idx : ULONG_MAX;
+  }
   ulong available[ FD_IAVF_MEMBER_MAX ];
   ulong available_cnt = 0UL;
   for( ulong vf_idx=0UL; vf_idx<ctx->vf_cnt; vf_idx++ ) {
@@ -309,6 +316,26 @@ fd_iavf_tile_select_tx_vf( fd_iavf_tile_t * ctx,
     }
   }
   return 0!=available_cnt ? available[ hash%available_cnt ] : ULONG_MAX;
+}
+
+static void
+fd_iavf_tile_set_active( fd_iavf_tile_t * ctx,
+                         uint             ifindex ) {
+  ulong idx = ULONG_MAX;
+  for( ulong i=0UL; i<ctx->vf_cnt; i++ ) {
+    if( ctx->vfs[i].pf_ifindex==ifindex ) {
+      idx = i;
+      break;
+    }
+  }
+  if( idx==ctx->active_vf_idx ) return;
+  if( ctx->active_vf_idx!=ULONG_MAX ) {
+    /* Discard the old member's batch that has not reached the NIC. */
+    fd_iavf_queue_t * queue = &ctx->vfs[ctx->active_vf_idx].tx_queue;
+    ctx->metrics.tx_no_link_cnt += queue->prod-queue->posted;
+    queue->prod = queue->posted;
+  }
+  ctx->active_vf_idx = idx;
 }
 
 static inline int
@@ -474,7 +501,11 @@ during_frag( fd_iavf_tile_t * ctx,
              ulong            chunk,
              ulong            frame_sz,
              ulong            ctl ) {
-  (void)seq; (void)sig; (void)ctl;
+  (void)seq; (void)ctl;
+  if( FD_UNLIKELY( ctx->net.in_kind[in_idx]==FD_NET_IN_KIND_IPROUTE && (sig & FD_NETLINK_BOND_ACTIVE_SIG) ) ) {
+    FD_TEST( ctx->active_backup && !frame_sz );
+    return;
+  }
   fd_net_in_frag_validate( &ctx->net, in_idx, chunk, frame_sz );
 
   if( FD_UNLIKELY( fd_net_iproute_msg_stage( &ctx->net, in_idx, chunk, frame_sz ) ) ) return;
@@ -496,9 +527,13 @@ after_frag( fd_iavf_tile_t *    ctx,
             ulong               tsorig,
             ulong               tspub,
             fd_stem_context_t * stem ) {
-  (void)seq; (void)sig; (void)tsorig; (void)tspub;
+  (void)seq; (void)tsorig; (void)tspub;
 
   if( FD_UNLIKELY( ctx->net.in_kind[ in_idx ]==FD_NET_IN_KIND_IPROUTE ) ) {
+    if( sig & FD_NETLINK_BOND_ACTIVE_SIG ) {
+      fd_iavf_tile_set_active( ctx, (uint)sig );
+      return;
+    }
     fd_iproute_msg_t const * msg = &ctx->net.iproute_msg;
     if( msg->op==FD_IPROUTE_OP_FLUSH ) {
       fd_fib4_clear( ctx->net.router.fib_local );
@@ -578,6 +613,10 @@ after_frag( fd_iavf_tile_t *    ctx,
     return;
   }
 
+  if( ctx->active_backup ) {
+    /* fail_over_mac=active changes the bond MAC along with the active PF. */
+    fd_memcpy( ((fd_eth_hdr_t *)frame)->src, vf->vf_info.mac_addr, 6UL );
+  }
   fd_iavf_hw_tx_enqueue( vf, frame_sz );
   ctx->net.metrics.tx_gre_cnt += (ulong)ctx->net.tx_route.use_gre;
   ulong const pending_desc_cnt = tx_queue->prod-tx_queue->posted;
@@ -968,11 +1007,17 @@ privileged_init( fd_topo_t const *      topo,
   fd_iavf_tile_t const * owner = fd_topo_obj_laddr( topo, topo->tiles[ owner_tile_id ].tile_obj_id );
   ctx->vf_link_usable_shared = owner->vf_link_usable;
 
+  ctx->active_backup = tile->iavf.active_backup;
+  ctx->active_vf_idx = ULONG_MAX;
   /* Queue IDs match IAVF tile indices */
   for( ulong vf_idx=0UL; vf_idx<ctx->vf_cnt; vf_idx++ ) {
     fd_iavf_tile_vf_t * vf = &ctx->vfs[vf_idx];
     char const * pf_if = tile->iavf.members[vf_idx];
 
+    if( ctx->active_backup ) {
+      vf->pf_ifindex = if_nametoindex( pf_if );
+      if( FD_UNLIKELY( !vf->pf_ifindex ) ) FD_LOG_ERR(( "Looking up PF %s failed (%i-%s)", pf_if, errno, fd_io_strerror( errno ) ));
+    }
     if( FD_UNLIKELY( -1==fd_iavf_hw_map_regs( vf, tile->kind_id ) ) ) {
       FD_LOG_ERR(( "VF register mapping for PF %s failed (%i-%s)", pf_if, errno, fd_io_strerror( errno ) ));
     }

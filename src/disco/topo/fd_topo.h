@@ -228,6 +228,7 @@ struct fd_topo_tile {
       char  if_name[ 16 ];
       char  members[ 16 ][ 16 ];
       ulong member_cnt;
+      int   active_backup;
       uint  rx_queue_size;
       uint  tx_queue_size;
 
