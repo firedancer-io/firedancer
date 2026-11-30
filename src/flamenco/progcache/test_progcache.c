@@ -2181,8 +2181,8 @@ FD_UNIT_TEST( spill_lock ) {
    it.  A watchdog fails the test if forward progress stalls (deadlock or a
    lost wakeup); an integrity check on every pulled program (rodata_sz must
    match the reference) catches spad corruption from a broken lock.  CONC_HOLD
-   stays <= FD_MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268 so whoever holds the spill can
-   always run to completion and release it, which is what makes the
+   stays <= FD_MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268 so whoever holds the spill
+   can always run to completion and release it, which is what makes the
    serialisation progress rather than deadlock. */
 
 #define CONC_NTHREAD 8UL

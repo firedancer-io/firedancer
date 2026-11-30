@@ -52,10 +52,11 @@ FD_PROTOTYPES_BEGIN
 /* fd_bpf_frames_shmem_{align,footprint,new} size and format a pool of
    frame_cnt shared frames, plus local_cnt local frames and one deploy
    scratch reserved for each of up to joiner_cnt_max joins.  footprint
-   returns 0 if local_cnt is more than FD_MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268,
-   frame_cnt is less than FD_BPF_FRAMES_HELD_CNT( local_cnt ), or the
-   pool would have more than FD_BPF_FRAMES_CNT_MAX frames.  new returns
-   shmem on success, NULL on failure (logs details). */
+   returns 0 if local_cnt is more than
+   FD_MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268, frame_cnt is less than
+   FD_BPF_FRAMES_HELD_CNT( local_cnt ), or the pool would have more than
+   FD_BPF_FRAMES_CNT_MAX frames.  new returns shmem on success, NULL on
+   failure (logs details). */
 
 FD_FN_CONST ulong
 fd_bpf_frames_shmem_align( void );
