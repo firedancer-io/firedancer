@@ -1811,6 +1811,46 @@ main( int     argc,
     FD_TEST( xsk->ring_fr.frame_ring[ fill_prod & (xsk->ring_fr.depth-1U) ]==last_frame_off );
   }
 
+  /* Two-segment split TX (direct Ethernet + GRE gather into XSK UMEM) */
+  {
+    static uchar pay_buf[ 4096 ] __attribute__((aligned(64UL)));
+    for( ulong i=0UL; i<sizeof(pay_buf); i++ ) pay_buf[ i ] = (uchar)(0x91U ^ i);
+
+    /* Ensure route table is restored after route flush/fill tests above */
+    fd_fib4_clear( ctx->net.router.fib_local );
+    fd_fib4_clear( ctx->net.router.fib_main );
+    setup_routing_table( ctx, fib4_local_mem, fib4_main_mem );
+    ctx->net.router.if_virt = IF_IDX_ETH1;
+
+    ctx->net.in_dcache_ctx[ 0 ].pay_base     = pay_buf;
+    ctx->net.in_dcache_ctx[ 0 ].pay_sz       = sizeof(pay_buf);
+    ctx->net.in_dcache_ctx[ 0 ].pay_base_off = 0UL;
+
+    ulong const pay_off  = 128UL;
+    ulong const pay_len  = 1203UL;
+    ulong const split_sz = sizeof(fd_ip4_udp_hdrs_t) + pay_len;
+    fd_net_tx_split_desc_t * desc = (fd_net_tx_split_desc_t *)fd_chunk_to_laddr( wksp, tx_chunk0 );
+    fd_memset( desc, 0, sizeof(*desc) );
+    fd_ip4_udp_hdrs_t * hdr = (fd_ip4_udp_hdrs_t *)desc->hdr;
+    fd_ip4_udp_hdr_init( hdr, pay_len, 0U, SHRED_PORT );
+    hdr->ip4->daddr   = random_ip;
+    hdr->ip4->check   = fd_ip4_hdr_check_fast( hdr->ip4 );
+    desc->payload_off = pay_off;
+    desc->payload_sz  = (ushort)pay_len;
+    desc->hdr_sz      = (ushort)sizeof(fd_ip4_udp_hdrs_t);
+
+    ulong const sig_eth = fd_disco_netmux_sig( random_ip, SHRED_PORT, random_ip, DST_PROTO_OUTGOING, sizeof(fd_ip4_udp_hdrs_t) );
+    uint  const tx_prod_before = xsk->ring_tx.cached_prod;
+    FD_TEST( 0==before_frag( ctx, 0UL, 0UL, sig_eth ) );
+    during_frag( ctx, 0UL, 0UL, sig_eth, tx_chunk0, split_sz, FD_NET_TX_CTL_SPLIT );
+    after_frag ( ctx, 0UL, 0UL, sig_eth, split_sz, 0UL, 0UL, stem );
+    FD_TEST( xsk->ring_tx.cached_prod==tx_prod_before+1U );
+    struct xdp_desc const d_eth = xsk->ring_tx.packet_ring[ tx_prod_before & (xsk->ring_tx.depth-1U) ];
+    FD_TEST( d_eth.len==split_sz );
+    uchar const * f_eth = (uchar const *)ctx->umem + d_eth.addr;
+    FD_TEST( 0==memcmp( f_eth + 42UL, pay_buf + pay_off, pay_len ) );
+  }
+
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();
 }
