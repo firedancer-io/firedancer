@@ -114,24 +114,31 @@ def render(a):
     done = {j for j, run in state["runs"].items() if run["status"] == "done"}
     failed = {j for j, run in state["runs"].items() if run["status"] == "failed"}
     dead = crashed(state, ds)
-    cell = lambda fmt, v: (format(v, fmt.split(" ")[0]) + " " + fmt.split(" ", 1)[1] if v is not None else "…").rjust(11)
-    lines = [rule(f" ┌─ ⚡ PERF · {state['head'][:7]} vs main@{state['base'][:7]} ", 70),  # ⚡ is two cells wide
-             " │ " + "SUITE".ljust(33) + "BASELINE".rjust(11) + "  " + "NEW".rjust(11) + "  " + "Δ".rjust(8)]
+    cell = lambda fmt, v: format(v, fmt.split(" ")[0]) + " " + fmt.split(" ", 1)[1] if v is not None else "…"
+    table = []
     for row in ROWS:
         rid, label, _, _, fmt, *_ = row
         m = known.get(rid, {"base": None, "new": None})
-        new = cell(fmt, m["new"])
+        base, new = cell(fmt, m["base"]), cell(fmt, m["new"])
         if rid in ds:
             d = ds[rid][2]
             t = tier(row, d)
-            arrow = "·" if t == " " else "▲" if d > 0 else "▼"
-            delta = arrow + pct(d, 8)
+            delta = ("·" if t == " " else "▲" if d > 0 else "▼", pct(d, 0))
         elif row in dead:
-            t, delta, new = "-", "…".rjust(8), "failed".rjust(11)
+            t, delta, new = "-", None, "failed"
         else:
-            t, delta = " ", "…".rjust(8)
-        lines.append(t + "│ " + label.ljust(33) + cell(fmt, m["base"]) + "  " + new + "  " + delta)
-    lines.append(rule(" ├", 71))
+            t, delta = " ", None
+        table.append((t, label, base, new, delta))
+    sw = max(27, max(len(r[1]) for r in table) + 2)
+    vw = max(14, max(max(len(r[2]), len(r[3])) for r in table))
+    pw = max(8, max((len(r[4][1]) + 1 for r in table if r[4]), default=0))
+    w = 3 + sw + vw + 2 + vw + 2 + pw + 1
+    lines = [rule(f" ┌─ ⚡ PERF · {state['head'][:7]} vs main@{state['base'][:7]} ", w - 1),  # ⚡ is two cells wide
+             " │ " + "SUITE".ljust(sw) + "BASELINE".rjust(vw) + "  " + "NEW".rjust(vw) + "  " + "Δ".rjust(pw + 1)]
+    for t, label, base, new, delta in table:
+        dcol = (delta[0] + delta[1].rjust(pw)) if delta else "…".rjust(pw + 1)
+        lines.append(t + "│ " + label.ljust(sw) + base.rjust(vw) + "  " + new.rjust(vw) + "  " + dcol)
+    lines.append(rule(" ├", w))
     if done | failed == set(JOBS):
         n = {t: sum(tier(r, ds[r[0]][2]) == t for r in ROWS if r[0] in ds) for t in TIERS}
         n["-"] += len(dead)
@@ -141,7 +148,7 @@ def render(a):
                      + (f" · {missing} UNMEASURED" if missing else "") + " @@")
     else:
         lines.append("@@ RUNNING · " + " · ".join(f"{j} {'done' if j in done else 'failed' if j in failed else 'pending'}" for j in JOBS) + " @@")
-    lines.append(rule(" └", 71))
+    lines.append(rule(" └", w))
     body = "```diff\n" + "\n".join(lines) + "\n```\n"
     if done | failed != set(JOBS) and a.get("spinner"):  # HTML can't render inside the fence, so the spinner sits above it
         body = f'<img src="{a["spinner"]}" width="14" height="14" alt="running">\n\n' + body
