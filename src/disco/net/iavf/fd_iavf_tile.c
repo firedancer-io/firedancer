@@ -19,6 +19,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <linux/rtnetlink.h>
+#include <linux/vfio.h>
 
 #include "../../../util/pod/fd_pod_format.h"
 #define FD_SOCKADDR_IN_SZ sizeof(struct sockaddr_in)
@@ -90,6 +91,7 @@ struct __attribute__((aligned(64UL))) fd_iavf_tile {
   long                  lo_tx_deadline_ticks;
   int                   lo_tx_sock;
   uint                  lo_tx_cnt;
+  ulong                 pay_wksp_iova;
   fd_net_tile_t         net;
   ulong                 netdev_seq;
 
@@ -200,6 +202,38 @@ fd_iavf_hw_tx_enqueue( fd_iavf_tile_vf_t * vf,
 }
 
 static void
+fd_iavf_hw_tx_enqueue_split( fd_iavf_tile_vf_t * vf,
+                             ulong               hdr_sz,
+                             ulong               pay_iova,
+                             ulong               pay_sz,
+                             ulong               frame_sz ) {
+  fd_iavf_queue_t * tx_queue = &vf->tx_queue;
+
+  FD_TEST( tx_queue->prod-tx_queue->cons+2UL<=tx_queue->depth-1UL );
+
+  uint const  idx0     = (uint)(tx_queue->prod & (tx_queue->depth-1U));
+  uint const  idx1     = (uint)((tx_queue->prod+1UL) & (tx_queue->depth-1U));
+  uint const  chunk    = vf->tx_desc_buf_chunk[ idx0 ];
+  ulong const hdr_iova = (ulong)chunk<<FD_CHUNK_LG_SZ;
+
+  fd_iavf_tx_desc_t * desc0 = (fd_iavf_tx_desc_t *)tx_queue->ring + idx0;
+  desc0->buffer_iova = hdr_iova;
+  desc0->cmd_type_offset_buffer_sz =
+      (FD_IAVF_TX_DESC_CMD_ICRC<<FD_IAVF_TX_DESC_CMD_SHIFT) |
+      (hdr_sz<<FD_IAVF_TX_DESC_BUFFER_SHIFT);
+  vf->tx_desc_frame_sz[ idx0 ] = 0U;
+
+  fd_iavf_tx_desc_t * desc1 = (fd_iavf_tx_desc_t *)tx_queue->ring + idx1;
+  desc1->buffer_iova = pay_iova;
+  desc1->cmd_type_offset_buffer_sz =
+      ((FD_IAVF_TX_DESC_CMD_EOP | FD_IAVF_TX_DESC_CMD_ICRC)<<FD_IAVF_TX_DESC_CMD_SHIFT) |
+      (pay_sz<<FD_IAVF_TX_DESC_BUFFER_SHIFT);
+  vf->tx_desc_frame_sz[ idx1 ] = (ushort)frame_sz;
+
+  tx_queue->prod += 2UL;
+}
+
+static void
 fd_iavf_hw_tx_flush( fd_iavf_queue_t * tx_queue ) {
   if( FD_UNLIKELY( tx_queue->posted==tx_queue->prod ) ) return;
 
@@ -233,9 +267,11 @@ fd_iavf_hw_poll_tx( fd_iavf_tile_vf_t * vf,
   FD_COMPILER_MFENCE();
 
   ulong const tx_cons  = tx_queue->cons;
-  ulong const comp_cnt = tx_end-tx_cons;
+  ulong       comp_cnt = 0UL;
   for( ulong i=tx_cons; i<tx_end; i++ ) {
-    *comp_bytes += vf->tx_desc_frame_sz[ i & (tx_queue->depth-1U) ];
+    ushort const sz = vf->tx_desc_frame_sz[ i & (tx_queue->depth-1U) ];
+    *comp_bytes += sz;
+    comp_cnt    += (ulong)(0U!=sz);
   }
   tx_queue->cons      = tx_end;
   tx_queue->comp_cons = comp_cons+1UL;
@@ -456,7 +492,8 @@ before_frag( fd_iavf_tile_t * ctx,
     return 1;
   }
   fd_iavf_queue_t const * tx_queue = &ctx->vfs[ ctx->tx_vf_idx ].tx_queue;
-  if( FD_UNLIKELY( !route->use_loopback && tx_queue->prod-tx_queue->cons>=tx_queue->depth-1UL ) ) {
+  ulong const             needed   = ctx->net.in_dcache_ctx[ in_idx ].pay_base ? 2UL : 1UL;
+  if( FD_UNLIKELY( !route->use_loopback && tx_queue->prod-tx_queue->cons+needed>tx_queue->depth-1UL ) ) {
     ctx->metrics.tx_no_buffer_cnt++;
     return 1;
   }
@@ -474,15 +511,15 @@ during_frag( fd_iavf_tile_t * ctx,
              ulong            chunk,
              ulong            frame_sz,
              ulong            ctl ) {
-  (void)seq; (void)sig; (void)ctl;
-  fd_net_in_frag_validate( &ctx->net, in_idx, chunk, frame_sz );
+  (void)seq; (void)sig;
+  fd_net_in_frag_validate_ctl( &ctx->net, in_idx, chunk, frame_sz, ctl );
 
   if( FD_UNLIKELY( fd_net_iproute_msg_stage( &ctx->net, in_idx, chunk, frame_sz ) ) ) return;
 
   ulong   dst_chunk = fd_iavf_tile_tx_chunk( ctx, ctx->vfs[ ctx->tx_vf_idx ].tx_queue.prod );
   uchar * dst       = fd_chunk_to_laddr( ctx->net.pkt_buf_wksp_base, dst_chunk );
-  /* Speculatively copy frame from in link into buffer */
-  fd_net_tx_pkt_cpy( &ctx->net, dst, chunk, frame_sz, in_idx );
+  /* Speculatively stage frame or split header from in link into buffer */
+  fd_net_tx_pkt_stage( &ctx->net, dst, chunk, frame_sz, ctl, in_idx );
 }
 
 /* after_frag enqueues the staged frame or applies the route update only
@@ -525,12 +562,16 @@ after_frag( fd_iavf_tile_t *    ctx,
   fd_iavf_tile_vf_t * vf       = &ctx->vfs[ ctx->tx_vf_idx ];
   fd_iavf_queue_t *   tx_queue = &vf->tx_queue;
 
+  if( FD_UNLIKELY( ctx->net.tx_split.is_split<0 ) ) {
+    FD_LOG_ERR(( "corrupt split tx descriptor on in_idx=%lu", in_idx ));
+  }
   if( FD_UNLIKELY( !fd_net_tx_pkt_prep( &ctx->net, frame, &frame_sz, in_idx ) ) ) return;
 
   /* Packets that failed userland routing are sent on net.sock starting
      at the IPv4 header, and the kernel builds the L2 header.  The send
      is synchronous, so no descriptor is posted and the chunk is reused. */
   if( FD_UNLIKELY( ctx->net.tx_route.routing_failure ) ) {
+    fd_net_tx_split_linearize( &ctx->net, frame );
     if( FD_LIKELY( fd_net_tx_sock_send( &ctx->net, frame, frame_sz ) ) ) {
       ctx->net.metrics.tx_pkt_cnt++;
       ctx->net.metrics.tx_bytes_total += frame_sz;
@@ -540,6 +581,7 @@ after_frag( fd_iavf_tile_t *    ctx,
   }
 
   if( FD_UNLIKELY( ctx->net.tx_route.use_loopback ) ) {
+    fd_net_tx_split_linearize( &ctx->net, frame );
     fd_eth_hdr_t const * eth_hdr   = (fd_eth_hdr_t const *)frame;
     fd_ip4_hdr_t const * ip4       = (fd_ip4_hdr_t const *)(eth_hdr+1);
     ulong const          ip_hdr_sz = FD_IP4_GET_LEN( *ip4 );
@@ -578,12 +620,21 @@ after_frag( fd_iavf_tile_t *    ctx,
     return;
   }
 
-  fd_iavf_hw_tx_enqueue( vf, frame_sz );
+  ulong const enqueued_descs = ctx->net.tx_split.is_split ? 2UL : 1UL;
+  if( ctx->net.tx_split.is_split ) {
+    fd_iavf_hw_tx_enqueue_split( vf,
+                                 ctx->net.tx_split.hdr_sz,
+                                 ctx->pay_wksp_iova + ctx->net.tx_split.payload_off,
+                                 ctx->net.tx_split.payload_sz,
+                                 frame_sz );
+  } else {
+    fd_iavf_hw_tx_enqueue( vf, frame_sz );
+  }
   ctx->net.metrics.tx_gre_cnt += (ulong)ctx->net.tx_route.use_gre;
   ulong const pending_desc_cnt = tx_queue->prod-tx_queue->posted;
-  if( pending_desc_cnt>=ctx->batch_size || tx_queue->prod-tx_queue->cons>=tx_queue->depth-1UL ) {
+  if( pending_desc_cnt>=ctx->batch_size || tx_queue->prod-tx_queue->cons+2UL>tx_queue->depth-1UL ) {
     fd_iavf_hw_tx_flush( tx_queue );
-  } else if( pending_desc_cnt==1UL ) {
+  } else if( pending_desc_cnt==enqueued_descs ) {
     vf->tx_flush_deadline_ticks = fd_tickcount()+ctx->tx_flush_timeout_ticks;
   }
 }
@@ -894,6 +945,19 @@ fd_topo_install_iavf( fd_topo_t *     topo,
   }
 
   /* Configure VFs through tile 0's Admin Queues */
+  void * pay_wksp_mem   = NULL;
+  ulong  pay_wksp_sz    = 0UL;
+  ulong  pay_wksp_align = FD_IAVF_PAGE_SZ;
+  ulong const shred_pay_obj_id = fd_pod_query_ulong( topo->props, "shred_pay", ULONG_MAX );
+  if( shred_pay_obj_id!=ULONG_MAX ) {
+    fd_topo_wksp_t * pay_wksp = &topo->workspaces[ topo->objs[ shred_pay_obj_id ].wksp_id ];
+    if( NULL==pay_wksp->wksp ) fd_topo_join_workspace( topo, pay_wksp, FD_SHMEM_JOIN_MODE_READ_ONLY, 0 );
+    pay_wksp_mem   = pay_wksp->wksp;
+    pay_wksp_sz    = pay_wksp->page_cnt * pay_wksp->page_sz;
+    pay_wksp_align = fd_ulong_max( pay_wksp->page_sz, FD_IAVF_PAGE_SZ );
+  }
+
+  ulong pay_wksp_iova = 0UL;
   fd_topo_tile_t const * first_tile = tiles[0];
   fd_iavf_tile_t *       owner      = ctxs[0];
   for( ulong vf_idx=0UL; vf_idx<owner->vf_cnt; vf_idx++ ) {
@@ -907,7 +971,23 @@ fd_topo_install_iavf( fd_topo_t *     topo,
                                        queues[vf_idx], (uint)tile_cnt, vf_pci, FD_NET_MTU, FD_NET_MTU ) ) ) {
       FD_LOG_ERR(( "VF %s setup failed (%i-%s)", vf_pci, errno, fd_io_strerror( errno ) ));
     }
+    if( NULL!=pay_wksp_mem ) {
+      if( 0UL==vf_idx ) {
+        ulong iova_end = 0UL;
+        ulong queue_sz_sum = 0UL;
+        for( ulong t=0UL; t<tile_cnt; t++ ) {
+          iova_end      = fd_ulong_max( iova_end, queues[0][t].packet_iova + queues[0][t].packet_memory_sz );
+          queue_sz_sum += queues[0][t].queue_memory_sz;
+        }
+        iova_end += fd_iavf_adminq_footprint() + queue_sz_sum;
+        pay_wksp_iova = fd_ulong_align_up( iova_end, pay_wksp_align );
+      }
+      if( FD_UNLIKELY( -1==fd_iavf_vfio_dma_map_flags( &vf->vfio, pay_wksp_mem, pay_wksp_sz, pay_wksp_iova, VFIO_DMA_MAP_FLAG_READ ) ) ) {
+        FD_LOG_ERR(( "VF %s shred_pay DMA map failed (%i-%s)", vf_pci, errno, fd_io_strerror( errno ) ));
+      }
+    }
   }
+  for( ulong tile_idx=0UL; tile_idx<tile_cnt; tile_idx++ ) ctxs[ tile_idx ]->pay_wksp_iova = pay_wksp_iova;
 
   /* Fill RX descriptors before enabling reception */
   for( ulong tile_idx=0UL; tile_idx<tile_cnt; tile_idx++ ) {
@@ -1025,12 +1105,13 @@ unprivileged_init( fd_topo_t const *      topo,
       ctx->net.in_kind[ i ] = FD_NET_IN_KIND_IPROUTE;
     } else {
       ctx->net.in_kind[ i ] = FD_NET_IN_KIND_TX;
-      if( FD_UNLIKELY( link->mtu!=FD_NET_MTU ) ) FD_LOG_ERR(( "iavf tile in link %s MTU %lu, expected %lu", link->name, link->mtu, (ulong)FD_NET_MTU ));
+      if( FD_UNLIKELY( !fd_net_in_link_mtu_ok( link ) ) ) FD_LOG_ERR(( "iavf tile in link %s MTU %lu invalid", link->name, link->mtu ));
     }
 
     ctx->net.in_dcache_ctx[ i ].wksp_base = topo->workspaces[ topo->objs[ link->dcache_obj_id ].wksp_id ].wksp;
     ctx->net.in_dcache_ctx[ i ].chunk0    = fd_dcache_compact_chunk0( ctx->net.in_dcache_ctx[ i ].wksp_base, link->dcache );
     ctx->net.in_dcache_ctx[ i ].wmark     = fd_dcache_compact_wmark(  ctx->net.in_dcache_ctx[ i ].wksp_base, link->dcache, link->mtu );
+    fd_net_in_shred_pay_init( &ctx->net.in_dcache_ctx[ i ], topo, link );
   }
 
   /* Join fib4 tables */

@@ -150,6 +150,13 @@ fd_iavf_vfio_unmap_bar( fd_iavf_vfio_t * vfio );
    the VF.  The memory, size, and I/O virtual address must be aligned to a page
    size supported by the VFIO IOMMU.  It returns 0 on success and -1 on failure. */
 int
+fd_iavf_vfio_dma_map_flags( fd_iavf_vfio_t * vfio,
+                            void *           memory,
+                            ulong            memory_sz,
+                            ulong            iova,
+                            uint             flags );
+
+int
 fd_iavf_vfio_dma_map( fd_iavf_vfio_t * vfio,
                       void *           memory,
                       ulong            memory_sz,
