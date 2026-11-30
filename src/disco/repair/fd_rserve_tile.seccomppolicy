@@ -1,7 +1,7 @@
 # logfile_fd: It can be disabled by configuration, but typically tiles
 #             will open a log file on boot and write all messages there.
-# store_fd: Store backing file.
-uint logfile_fd, uint store_fd
+# ring_fd:    io_uring instance restricted to fixed store backing file.
+uint logfile_fd, uint ring_fd
 
 # logging: all log messages are written to a file and/or pipe
 #
@@ -13,8 +13,8 @@ uint logfile_fd, uint store_fd
 write: (or (eq (arg 0) 2)
            (eq (arg 0) logfile_fd))
 
-pread64: (eq (arg 0) store_fd)
-pwrite64: (eq (arg 0) store_fd)
+# store: asynchronous shred ring reads/writes and FEC cache spills.
+io_uring_enter: (eq (arg 0) ring_fd)
 
 # logging: 'WARNING' and above fsync the logfile to disk immediately
 #

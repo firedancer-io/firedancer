@@ -233,6 +233,7 @@ struct fd_store {
   uint         cache_preevict_active;
   uint         cache_lru_head;
   uint         cache_lru_tail;
+  uint         cache_spilling_cnt;
   ulong        cache_pinned_cnt;
   ulong        spill_free_gaddr;
   ulong        spill_free_cnt;
@@ -460,6 +461,35 @@ fd_store_fec_data_preevict( fd_store_t                  * store,
                             int                           disk_fd,
                             fd_store_fec_spill_stats_t * spill );
 
+struct fd_store_fec_spill_op {
+  uchar const * buf;
+  ulong         off;
+  long          start_ticks;
+  uint          victim_idx;
+  uint          spill_slot;
+  uint          ram_slot;
+  uint          data_sz;
+};
+typedef struct fd_store_fec_spill_op fd_store_fec_spill_op_t;
+
+/* Non-blocking split-phase FEC cache pre-eviction for async I/O
+   (io_uring).  fd_store_fec_spill_prep selects at most one LRU victim
+   when free_cnt + spilling_cnt is below the refill target, marks it
+   SPILLING, and populates *op_out with the RAM buffer, file offset, and
+   byte length to write.  Returns 1 if a spill op was prepared (caller
+   must eventually call fd_store_fec_spill_complete), or 0 if no spill
+   is needed or possible. */
+
+int
+fd_store_fec_spill_prep( fd_store_t              * store,
+                         fd_store_fec_spill_op_t * op_out );
+
+int
+fd_store_fec_spill_complete( fd_store_t                    * store,
+                             fd_store_fec_spill_op_t const * op,
+                             int                             io_err,
+                             fd_store_fec_spill_stats_t    * spill );
+
 void
 fd_store_fec_cache_stats_query( fd_store_t                 * store,
                                 fd_store_fec_cache_stats_t * stats );
@@ -554,6 +584,88 @@ fd_store_disk_insert( fd_store_t       * store,
                       int                disk_fd,
                       fd_shred_t const * shred,
                       fd_hash_t const  * merkle_root );
+
+struct fd_store_disk_write_op {
+  ulong ticket;
+  ulong off;
+  uint  ring_idx;
+  int   linked;
+};
+typedef struct fd_store_disk_write_op fd_store_disk_write_op_t;
+
+/* Non-blocking split-phase shred ring insertion for async I/O.
+   fd_store_disk_write_prep reserves a ring cell in WRITING state and
+   formats the 1280-byte on-disk entry into *entry_out with its target
+   file byte offset in op_out->off.  Returns FD_STORE_DISK_INSERT_SUCCESS
+   if prepared (caller must call fd_store_disk_write_complete or
+   fd_store_disk_write_cancel), FD_STORE_DISK_INSERT_DUP, or
+   FD_STORE_DISK_INSERT_ERR. */
+
+int
+fd_store_disk_write_prep( fd_store_t               * store,
+                          fd_shred_t const         * shred,
+                          fd_hash_t const          * merkle_root,
+                          fd_shredb_entry_t        * entry_out,
+                          fd_store_disk_write_op_t * op_out );
+
+void
+fd_store_disk_write_complete( fd_store_t                     * store,
+                              fd_store_disk_write_op_t const * ops,
+                              ulong                            op_cnt );
+
+void
+fd_store_disk_write_cancel( fd_store_t                     * store,
+                            fd_store_disk_write_op_t const * ops,
+                            ulong                            op_cnt );
+
+#define FD_STORE_DISK_READ_KIND_SLOT    (0U)
+#define FD_STORE_DISK_READ_KIND_HIGHEST (1U)
+#define FD_STORE_DISK_READ_KIND_ROOT    (2U)
+
+struct fd_store_disk_read_op {
+  ulong                off;
+  ulong                ticket;
+  ulong                key;
+  ulong                hint;
+  fd_shredb_root_key_t root_key;
+  uint                 ring_idx;
+  uint                 shred_idx;
+  uint                 min_shred_idx;
+  uchar                kind;
+};
+typedef struct fd_store_disk_read_op fd_store_disk_read_op_t;
+
+/* Non-blocking split-phase shred ring reads for async I/O.
+   prep_* snapshots the cell's tag and populates *op_out (returning 0 on
+   ready, or negative MISS / BUSY / SCAN_LIMIT).  After reading
+   sizeof(fd_shredb_entry_t) bytes from op->off into *rd_entry,
+   fd_store_disk_read_complete validates that the cell was not replaced
+   during I/O and returns the positive shred byte length in
+   rd_entry->shred, or negative MISS / BUSY / SCAN_LIMIT. */
+
+int
+fd_store_disk_read_prep_slot( fd_store_t const        * store,
+                              ulong                     slot,
+                              uint                      shred_idx,
+                              fd_store_disk_read_op_t * op_out );
+
+int
+fd_store_disk_read_prep_root( fd_store_t const        * store,
+                              uchar const             * merkle_root,
+                              uint                      shred_idx,
+                              fd_store_disk_read_op_t * op_out );
+
+int
+fd_store_disk_read_prep_highest( fd_store_t const        * store,
+                                 ulong                     slot,
+                                 uint                      min_shred_idx,
+                                 fd_store_disk_read_op_t * op_out );
+
+int
+fd_store_disk_read_complete( fd_store_t const              * store,
+                             fd_store_disk_read_op_t const * op,
+                             fd_shredb_entry_t const       * rd_entry,
+                             int                             io_err );
 
 /* Copies (slot,shred_idx) to out, where shred_idx is below
    max_shreds_per_block.  Returns its positive byte count, MISS, or
