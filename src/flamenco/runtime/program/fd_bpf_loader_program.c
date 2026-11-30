@@ -431,7 +431,6 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
   fd_vm_input_region_t    input_mem_regions[1000]; /* We can have a max of (3 * num accounts + 1) regions */
   fd_vm_acc_region_meta_t acc_region_metas[256];   /* instr acc idx to idx */
   uint                    input_mem_regions_cnt                    = 0U;
-  int                     provide_instruction_data_offset_in_vm_r2 = FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, provide_instruction_data_offset_in_vm_r2 );
   int                     direct_account_pointers_in_program_input = FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, direct_account_pointers_in_program_input );
   int                     pass_input_metadata_in_vm_r3_r5          = FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, pass_input_metadata_in_vm_r3_r5 );
 
@@ -476,7 +475,7 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
   /* https://github.com/anza-xyz/agave/blob/v4.5/program-runtime/src/vm.rs#L323 */
   reg[1] = FD_VM_MEM_MAP_INPUT_REGION_START;
   /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/bpf_loader/src/lib.rs#L1525-L1528 */
-  reg[2] = provide_instruction_data_offset_in_vm_r2 ? instruction_data_offset : 0UL;
+  reg[2] = instruction_data_offset;
   /* https://github.com/anza-xyz/agave/blob/v4.5/program-runtime/src/vm.rs#L326-L343 */
   if( !is_deprecated && pass_input_metadata_in_vm_r3_r5 ) {
     if( FD_UNLIKELY( account_pointers_offset==ULONG_MAX ) ) {
