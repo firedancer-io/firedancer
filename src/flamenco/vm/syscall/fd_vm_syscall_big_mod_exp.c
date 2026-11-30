@@ -25,7 +25,7 @@
 
 /* BigModExpParams as laid out in VM memory (repr(C), 48 bytes, 8-byte
    aligned).  Pointers are VM virtual addresses. */
-struct fd_vm_big_mod_exp_params {
+struct __attribute__((packed)) fd_vm_big_mod_exp_params {
   ulong base;          /* vaddr */
   ulong base_len;
   ulong exponent;      /* vaddr */
