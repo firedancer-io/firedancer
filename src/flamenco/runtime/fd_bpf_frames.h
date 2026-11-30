@@ -24,7 +24,7 @@
    each join has local_cnt local frames, and so the fewest shared frames
    a pool can have. */
 
-#define FD_BPF_FRAMES_HELD_CNT( local_cnt ) (2UL*(FD_MAX_INSTRUCTION_STACK_DEPTH-(local_cnt)))
+#define FD_BPF_FRAMES_HELD_CNT( local_cnt ) (2UL*(FD_MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268-(local_cnt)))
 #define FD_BPF_FRAMES_CNT_MAX               (1UL<<16)
 
 /* FD_BPF_FRAMES_ALIGN is the alignment of every frame. */
@@ -52,7 +52,7 @@ FD_PROTOTYPES_BEGIN
 /* fd_bpf_frames_shmem_{align,footprint,new} size and format a pool of
    frame_cnt shared frames, plus local_cnt local frames and one deploy
    scratch reserved for each of up to joiner_cnt_max joins.  footprint
-   returns 0 if local_cnt is more than FD_MAX_INSTRUCTION_STACK_DEPTH,
+   returns 0 if local_cnt is more than FD_MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268,
    frame_cnt is less than FD_BPF_FRAMES_HELD_CNT( local_cnt ), or the
    pool would have more than FD_BPF_FRAMES_CNT_MAX frames.  new returns
    shmem on success, NULL on failure (logs details). */

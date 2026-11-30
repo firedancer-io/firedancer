@@ -9,6 +9,20 @@
 #include "../../../ballet/sbpf/fd_sbpf_loader.h"
 #include "../../../ballet/elf/fd_elf64.h"
 #include "../../../ballet/elf/fd_elf.h"
+#include "../../vm/fd_vm.h"
+
+/* Each instruction stack level puts one fd_bpf_execute frame on the
+   tile's native stack.  Check that the deepest stack fits. */
+
+#define FD_BPF_EXECUTE_STACK_EST                                        \
+  ( sizeof(fd_vm_t)                        /* _vm               */ +    \
+    1000UL*sizeof(fd_vm_input_region_t)    /* input_mem_regions */ +    \
+    256UL *sizeof(fd_vm_acc_region_meta_t) /* acc_region_metas  */ +    \
+    FD_SBPF_SYSCALLS_FOOTPRINT             /* syscalls_mem      */ +    \
+    (64UL<<10)                             /* other frames      */ )
+
+FD_STATIC_ASSERT( FD_MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268*FD_BPF_EXECUTE_STACK_EST +
+                  (768UL<<10) < FD_TILE_PRIVATE_STACK_SZ, tile_stack_budget );
 
 /* SBPF v0 ELF (e_flags=0). */
 FD_IMPORT_BINARY( elf_v0, "src/ballet/sbpf/fixtures/hello_solana_program.so" );
@@ -113,7 +127,7 @@ deploy_env_init( deploy_env_t * env,
   env->runtime->instr.stack_sz = 1;
   env->runtime->progcache      = deploy_progcache;
 
-  ulong local_cnt = FD_MAX_INSTRUCTION_STACK_DEPTH;
+  ulong local_cnt = FD_MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268;
   env->frames_shmem = fd_wksp_alloc_laddr( wksp, fd_bpf_frames_shmem_align(), fd_bpf_frames_shmem_footprint( 0UL, 1UL, local_cnt ), tag++ );
   env->frames_join  = fd_wksp_alloc_laddr( wksp, fd_bpf_frames_align(),       fd_bpf_frames_footprint(),                       tag++ );
   FD_TEST( env->frames_shmem && env->frames_join );

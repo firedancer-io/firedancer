@@ -911,7 +911,8 @@ fd_txn_ctx_push( fd_runtime_t *      runtime,
                  fd_txn_in_t const * txn_in,
                  fd_txn_out_t *      txn_out,
                  fd_instr_info_t *   instr,
-                 int                 detect_overflow_early ) {
+                 int                 detect_overflow_early,
+                 ulong               stack_depth_max ) {
   /* Earlier checks in the permalink are redundant since Agave maintains instr stack and trace accounts separately
      https://github.com/anza-xyz/agave/blob/v2.0.0/sdk/src/transaction_context.rs#L327-L328 */
   ulong starting_lamports_h = 0UL;
@@ -968,7 +969,7 @@ fd_txn_ctx_push( fd_runtime_t *      runtime,
   }
 
   /* https://github.com/anza-xyz/agave/blob/v2.0.0/sdk/src/transaction_context.rs#L352-L356 */
-  if( FD_UNLIKELY( runtime->instr.stack_sz>=FD_MAX_INSTRUCTION_STACK_DEPTH ) ) {
+  if( FD_UNLIKELY( runtime->instr.stack_sz>=stack_depth_max ) ) {
     return FD_EXECUTOR_INSTR_ERR_CALL_DEPTH;
   }
   runtime->instr.stack_sz++;
@@ -1046,8 +1047,10 @@ fd_instr_stack_push( fd_runtime_t *      runtime,
   }
   /* Push the instruction onto the stack
      https://github.com/anza-xyz/agave/blob/v2.0.0/program-runtime/src/invoke_context.rs#L289 */
-  int detect_overflow_early = FD_FEATURE_ACTIVE_BANK( bank, early_instruction_trace_overflow_detection );
-  return fd_txn_ctx_push( runtime, txn_in, txn_out, instr, detect_overflow_early );
+  int   detect_overflow_early = FD_FEATURE_ACTIVE_BANK( bank, early_instruction_trace_overflow_detection );
+  ulong stack_depth_max       = FD_FEATURE_ACTIVE_BANK( bank, raise_cpi_nesting_limit_to_8 ) ?
+                                FD_MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268 : FD_MAX_INSTRUCTION_STACK_DEPTH;
+  return fd_txn_ctx_push( runtime, txn_in, txn_out, instr, detect_overflow_early, stack_depth_max );
 }
 
 /* Pops an instruction from the instruction stack. Agave's implementation performs instruction balancing checks every time pop is called,

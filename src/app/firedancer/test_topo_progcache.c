@@ -86,7 +86,7 @@ main( int     argc,
 
   /* Non-multiples round up to the page size and no further. */
   check_exact_fit( max_live_slots, setup_topo_progcache_min_sz( max_live_slots )+(3UL<<20) );
-  check_exact_fit( max_live_slots,  256UL<<20 );
+  check_exact_fit( max_live_slots,  512UL<<20 );
   check_exact_fit( max_live_slots, 1792UL<<20 );
 
   /* The advertised minimum provisions, and is itself a huge-page multiple. */
