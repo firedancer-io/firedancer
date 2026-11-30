@@ -237,6 +237,103 @@ FD_UNIT_TEST( txn_keys ) {
   keys_env_destroy( env );
 }
 
+/* test_txn writes a transaction with the account keys k0 and k1 at out
+   and returns its size. */
+
+static ulong
+test_txn( uchar * out,
+          ulong   k0,
+          ulong   k1 ) {
+  uchar * p = out;
+  *p++ = 1; /* signatures */
+  memset( p, 0, 64UL ); p += 64UL;
+  *p++ = 1; *p++ = 0; *p++ = 1; /* header */
+  *p++ = 2; /* account keys */
+  memset( p, 0, 64UL );
+  memcpy( p,      &k0, sizeof(ulong) );
+  memcpy( p+32UL, &k1, sizeof(ulong) );
+  p += 64UL;
+  memset( p, 0, 32UL ); p += 32UL; /* blockhash */
+  *p++ = 1; /* instructions */
+  *p++ = 1; *p++ = 0; *p++ = 0;
+  return (ulong)( p-out );
+}
+
+/* The FEC sets of a block this node produced: the transactions are
+   read out of the batches, also across a FEC set boundary.  A tick,
+   trailing bytes and a block marker hold none.  The first FEC set of
+   a block starts over, whatever the block before left behind. */
+
+FD_UNIT_TEST( leader_fec_keys ) {
+  keys_env_t env[1];
+  keys_env_create( env );
+  fd_strmk_t *         ctx    = env->ctx;
+  fd_strmk_fec_msg_t * msg    = &ctx->frag.fec;
+  ulong                hdr_sz = offsetof( fd_strmk_fec_msg_t, data );
+
+  /* a batch: transactions (1,2) and (3,4), a tick, 3 trailing bytes */
+  static uchar        batch[ 1024 ];
+  fd_microblock_hdr_t mblk = { .txn_cnt = 2UL };
+  uchar *             p    = batch;
+  FD_STORE( ulong, p, 2UL ); p += sizeof(ulong);
+  memcpy( p, &mblk, sizeof(mblk) ); p += sizeof(mblk);
+  p += test_txn( p, 1UL, 2UL );
+  ulong cut = (ulong)( p-batch )+50UL;
+  p += test_txn( p, 3UL, 4UL );
+  mblk.txn_cnt = 0UL;
+  memcpy( p, &mblk, sizeof(mblk) ); p += sizeof(mblk);
+  p += 3UL;
+  ulong batch_sz = (ulong)( p-batch );
+
+  /* cut inside the microblock header and inside the second transaction */
+  ulong cut0 = sizeof(ulong)+20UL;
+  msg->slot  = 7UL;
+  msg->first = 1;
+  memcpy( msg->data, batch, cut0 );
+  after_frag( ctx, 1UL, 0UL, REPLAY_SIG_STREAM_FEC, hdr_sz+cut0, 0UL, 0UL, NULL );
+  FD_TEST( ctx->metrics.key_cnt==0UL );
+  msg->first = 0;
+  memcpy( msg->data, batch+cut0, cut-cut0 );
+  after_frag( ctx, 1UL, 1UL, REPLAY_SIG_STREAM_FEC, hdr_sz+cut-cut0, 0UL, 0UL, NULL );
+  FD_TEST( key_stored( env, 1UL ) && key_stored( env, 2UL ) && !key_stored( env, 3UL ) );
+  msg->eob = 1;
+  memcpy( msg->data, batch+cut, batch_sz-cut );
+  after_frag( ctx, 1UL, 2UL, REPLAY_SIG_STREAM_FEC, hdr_sz+batch_sz-cut, 0UL, 0UL, NULL );
+  FD_TEST( key_stored( env, 3UL ) && key_stored( env, 4UL ) && ctx->metrics.key_cnt==4UL );
+
+  /* a block marker */
+  memset( msg->data, 0, 64UL );
+  after_frag( ctx, 1UL, 3UL, REPLAY_SIG_STREAM_FEC, hdr_sz+64UL, 0UL, 0UL, NULL );
+  FD_TEST( ctx->metrics.key_cnt==4UL );
+
+  /* a block that stops inside its second transaction */
+  msg->slot  = 8UL;
+  msg->first = 1;
+  msg->eob   = 0;
+  memcpy( msg->data, batch, cut );
+  after_frag( ctx, 1UL, 4UL, REPLAY_SIG_STREAM_FEC, hdr_sz+cut, 0UL, 0UL, NULL );
+  FD_TEST( ctx->metrics.key_cnt==6UL );
+
+  /* a block whose transaction does not parse */
+  ulong bad_sz = sizeof(ulong)+sizeof(mblk)+6000UL;
+  msg->slot = 9UL;
+  memset( msg->data, 0xFF, bad_sz );
+  memcpy( msg->data, batch, sizeof(ulong)+sizeof(mblk) );
+  after_frag( ctx, 1UL, 5UL, REPLAY_SIG_STREAM_FEC, hdr_sz+bad_sz, 0UL, 0UL, NULL );
+  msg->first = 0;
+  after_frag( ctx, 1UL, 6UL, REPLAY_SIG_STREAM_FEC, hdr_sz+bad_sz, 0UL, 0UL, NULL );
+  FD_TEST( ctx->metrics.key_cnt==6UL );
+
+  /* the next block */
+  msg->slot  = 10UL;
+  msg->first = 1;
+  msg->eob   = 1;
+  memcpy( msg->data, batch, batch_sz );
+  after_frag( ctx, 1UL, 7UL, REPLAY_SIG_STREAM_FEC, hdr_sz+batch_sz, 0UL, 0UL, NULL );
+  FD_TEST( ctx->metrics.key_cnt==10UL );
+  keys_env_destroy( env );
+}
+
 /* Reading an upgradeable program for a stream sends its program data
    account too. */
 
@@ -267,10 +364,18 @@ FD_UNIT_TEST( stop ) {
   keys_env_t env[1];
   keys_env_create( env );
   env->ctx->replay_out_idx = 1UL;
+  env->ctx->in_cnt         = 1UL;
   fd_stem_context_t stem[ 1 ] = { { 0 } };
   test_publish_cnt = 0UL;
   after_frag( env->ctx, 0UL, 0UL, REPLAY_SIG_STREAM_STOP, 0UL, 0UL, 0UL, stem );
   FD_TEST( test_publish_cnt==1UL && test_publish_sig==0UL && env->ctx->cur==UINT_MAX );
+
+  /* with two queues the stream ends at the second stop */
+  env->ctx->in_cnt = 2UL;
+  after_frag( env->ctx, 1UL, 0UL, REPLAY_SIG_STREAM_STOP, 0UL, 0UL, 0UL, stem );
+  FD_TEST( test_publish_cnt==1UL );
+  after_frag( env->ctx, 0UL, 1UL, REPLAY_SIG_STREAM_STOP, 0UL, 0UL, 0UL, stem );
+  FD_TEST( test_publish_cnt==2UL );
   keys_env_destroy( env );
 }
 
