@@ -664,22 +664,21 @@ telemetry = true
         # in more memory use.  Must be a power of two.
         send_buffer_size_kib = 64
 
-    # Firedancer supports fast booting off other Firedancer nodes which
-    # allows clients to vote on blocks while snapshots are still
-    # loading.  Enabling this boots from the fast boot stream of the
-    # best server in [snapshots.sources]: the servers listed there and
-    # the gossip peers allowed there.  Servers without a fast boot
-    # stream are skipped.
+    # Configures fast boot.  A fast booting validator replays and votes
+    # on blocks from another Firedancer node's fast boot stream while
+    # its snapshots are still loading.
     [snapshots.fast_boot]
+        # True if the validator should fast boot.  The stream comes
+        # from the best peer in [snapshots.sources] that serves one.
         enabled = false
 
-    # Enabling this allows other Firedancer clients to connect to this
-    # validator and start up via fast boot.  Needs [snapshots.server]
-    # and incremental snapshot production both enabled.  Other
-    # validators are told over gossip that they can fast boot from
-    # this node.
-    [snapshots.fast_boot.serve]
-        enabled = false
+        [snapshots.fast_boot.serve]
+            # True if fast boot streams should be served to other
+            # Firedancer nodes.  Requires [snapshots.server] and
+            # incremental snapshot production to be enabled.  Other
+            # validators are told over gossip that they can fast boot
+            # from this node.
+            enabled = false
 
 [consensus]
     # The shred version is a small hash of the genesis block and any
