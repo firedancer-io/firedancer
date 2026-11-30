@@ -2269,8 +2269,9 @@ test_callee_cu_exhaustion_during( fd_svm_mini_t * mini ) {
   }
 }
 
-/* Verify that post-CPI loads use the updated caller input-region bounds
-   after a callee shrinks an account. */
+/* Verify that CPI invalidates the caller input MRU cache so post-CPI
+   loads and stores use the updated bounds after a callee shrinks an
+   account. */
 static void
 test_cpi_caller_input_bounds_after_shrink( fd_svm_mini_t * mini ) {
   uchar sys_mem[ FD_SBPF_SYSCALLS_FOOTPRINT ] __attribute__((aligned(FD_SBPF_SYSCALLS_ALIGN)));
@@ -2282,8 +2283,97 @@ test_cpi_caller_input_bounds_after_shrink( fd_svm_mini_t * mini ) {
     fd_murmur3_32( "sol_invoke_signed_c",    19UL, 0U ),
   };
 
+  /* split_at_dlen==0: realistic [0, 88) metadata + [88, 152) data layout.
+     split_at_dlen==1: [0, 80) metadata + [80, 152) dlen+data layout so
+     that update_caller_acc's write to caller_len (offset 80) caches
+     input_regs[1] itself in both region_ld_sz[4] and region_st_sz[4]
+     immediately before fd_vm_cpi_update_caller_account_region shrinks
+     input_regs[1] and invalidates slot 4. */
   for( int abi=0; abi<2; abi++ ) {
-    for( int oob_after_shrink=0; oob_after_shrink<2; oob_after_shrink++ ) {
+    for( int split_at_dlen=0; split_at_dlen<2; split_at_dlen++ ) {
+      for( int is_store=0; is_store<2; is_store++ ) {
+        for( int oob_after_shrink=0; oob_after_shrink<2; oob_after_shrink++ ) {
+          cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
+          cfg->accts[0].dlen      = 64UL;
+          cfg->accts[0].data_fill = 0x5AU;
+          cfg->text_sz            = build_set_data_len_text( cfg->text_buf, 0UL, 16UL );
+
+          env_build( mini, cfg );
+          fd_vm_t * vm = mini->vm;
+          ulong instr_va, infos_va, n_infos;
+          if( abi==0 ) rust_cpi_build( vm, cfg, &instr_va, &infos_va, &n_infos );
+          else         c_cpi_build   ( vm, cfg, &instr_va, &infos_va, &n_infos );
+
+          ulong split_off = split_at_dlen ? 80UL : 88UL;
+          uint  reg1_sz   = split_at_dlen ? 72U  : 64U;
+          vm->acc_region_metas[1].region_idx = 0U;
+          input_regs[0] = (fd_vm_input_region_t){
+            .vaddr_offset = 0UL,       .haddr = (ulong)input_buf,               .region_sz = (uint)split_off,
+            .address_space_reserved = split_off, .is_writable = 1U, .acc_region_meta_idx = 1UL,
+          };
+          input_regs[1] = (fd_vm_input_region_t){
+            .vaddr_offset = split_off, .haddr = (ulong)(input_buf + split_off), .region_sz = reg1_sz,
+            .address_space_reserved = (ulong)reg1_sz + MAX_PERMITTED_DATA_INCREASE, .is_writable = 1U, .acc_region_meta_idx = 1UL,
+          };
+          vm->input_mem_regions_cnt = 2U;
+
+          if( is_store ) {
+            /* Exhaust remaining growth budget (accounting for the 64->16
+               shrink delta of -48) so an OOB store must fault rather than
+               auto-resizing the account. */
+            vm->instr_ctx->txn_out->details.accounts_resize_delta =
+              FD_MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION + 48L;
+          }
+
+          short post_off = split_at_dlen
+            ? (short)( oob_after_shrink ? 96 : 88 )
+            : (short)( 88 + (oob_after_shrink ? 16 : 8) );
+          ulong post_insn = is_store
+            ? fd_vm_instr( FD_SBPF_OP_STXDW, 6UL, 7UL, post_off, 0U )
+            : fd_vm_instr( FD_SBPF_OP_LDXDW, 0UL, 6UL, post_off, 0U );
+
+          ulong caller_prog[] = {
+            /* 1. Pre-CPI load at data+32 caches the original region */
+            fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 6UL, 0UL, 0, 4U  ),
+            fd_vm_instr( FD_SBPF_OP_LSH64_IMM, 6UL, 0UL, 0, 32U ),
+            fd_vm_instr( FD_SBPF_OP_LDXDW,     7UL, 6UL, 88 + 32, 0U ),
+            /* 2. Invoke CPI (callee shrinks account 0 data_len from 64 -> 16) */
+            fd_vm_instr( FD_SBPF_OP_CALL_IMM,  0UL, 0UL, 0, cpi_hashes[abi] ),
+            /* 3. Post-CPI load/store at in-bounds vs out-of-bounds offset */
+            post_insn,
+            fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U ),
+          };
+
+          vm->text         = caller_prog;
+          vm->text_cnt     = sizeof(caller_prog) / sizeof(ulong);
+          vm->text_sz      = sizeof(caller_prog);
+          vm->sbpf_version = FD_SBPF_V3;
+          vm->syscalls     = syscalls;
+          vm->pc           = 0UL;
+          vm->ic           = 0UL;
+          vm->cu           = 200000UL;
+          vm->frame_cnt    = 0UL;
+          vm->reg[1]       = instr_va;
+          vm->reg[2]       = infos_va;
+          vm->reg[3]       = n_infos;
+          vm->reg[4]       = 0UL;
+          vm->reg[5]       = 0UL;
+          fd_vm_mem_cfg( vm );
+          vm->region_ld_sz[ FD_VM_HEAP_REGION ] = (uint)vm->heap_max;
+          vm->region_st_sz[ FD_VM_HEAP_REGION ] = (uint)vm->heap_max;
+
+          int exec_err = fd_vm_exec( vm );
+          if( oob_after_shrink ) {
+            FD_TEST( exec_err == FD_VM_ERR_EBPF_ACCESS_VIOLATION );
+          } else {
+            FD_TEST( exec_err == FD_VM_SUCCESS );
+            if( !is_store ) FD_TEST( vm->reg[0] == 0x5a5a5a5a5a5a5a5aUL );
+          }
+        }
+      }
+
+      /* Also verify directly that slot 4 load/store sizes are zeroed on
+         CPI return before any subsequent caller input access. */
       cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
       cfg->accts[0].dlen      = 64UL;
       cfg->accts[0].data_fill = 0x5AU;
@@ -2295,35 +2385,29 @@ test_cpi_caller_input_bounds_after_shrink( fd_svm_mini_t * mini ) {
       if( abi==0 ) rust_cpi_build( vm, cfg, &instr_va, &infos_va, &n_infos );
       else         c_cpi_build   ( vm, cfg, &instr_va, &infos_va, &n_infos );
 
-      /* Configure realistic direct-mapped caller input regions:
-         region 0 = [0, 88) metadata, region 1 = [88, 152) account 0 data */
+      ulong split_off = split_at_dlen ? 80UL : 88UL;
+      uint  reg1_sz   = split_at_dlen ? 72U  : 64U;
       vm->acc_region_metas[1].region_idx = 0U;
       input_regs[0] = (fd_vm_input_region_t){
-        .vaddr_offset = 0UL,  .haddr = (ulong)input_buf,        .region_sz = 88U,
-        .address_space_reserved = 88UL, .is_writable = 1U, .acc_region_meta_idx = 1UL,
+        .vaddr_offset = 0UL,       .haddr = (ulong)input_buf,               .region_sz = (uint)split_off,
+        .address_space_reserved = split_off, .is_writable = 1U, .acc_region_meta_idx = 1UL,
       };
       input_regs[1] = (fd_vm_input_region_t){
-        .vaddr_offset = 88UL, .haddr = (ulong)(input_buf + 88), .region_sz = 64U,
-        .address_space_reserved = 64UL + MAX_PERMITTED_DATA_INCREASE, .is_writable = 1U, .acc_region_meta_idx = 1UL,
+        .vaddr_offset = split_off, .haddr = (ulong)(input_buf + split_off), .region_sz = reg1_sz,
+        .address_space_reserved = (ulong)reg1_sz + MAX_PERMITTED_DATA_INCREASE, .is_writable = 1U, .acc_region_meta_idx = 1UL,
       };
       vm->input_mem_regions_cnt = 2U;
 
-      short post_off = (short)( 88 + (oob_after_shrink ? 16 : 8) );
-      ulong caller_prog[] = {
-        /* 1. Pre-CPI load at data+32 is within the original 64-byte region */
+      ulong cpi_only_prog[] = {
         fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 6UL, 0UL, 0, 4U  ),
         fd_vm_instr( FD_SBPF_OP_LSH64_IMM, 6UL, 0UL, 0, 32U ),
-        fd_vm_instr( FD_SBPF_OP_LDXDW,     7UL, 6UL, 88 + 32, 0U ),
-        /* 2. Invoke CPI (callee shrinks account 0 data_len from 64 -> 16) */
+        fd_vm_instr( FD_SBPF_OP_STXDW,     6UL, 6UL, 88 + 32, 0U ),
         fd_vm_instr( FD_SBPF_OP_CALL_IMM,  0UL, 0UL, 0, cpi_hashes[abi] ),
-        /* 3. Post-CPI load at data+8 (in-bounds) vs data+16 (now out-of-bounds!) */
-        fd_vm_instr( FD_SBPF_OP_LDXDW,     0UL, 6UL, post_off, 0U ),
         fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U ),
       };
-
-      vm->text         = caller_prog;
-      vm->text_cnt     = sizeof(caller_prog) / sizeof(ulong);
-      vm->text_sz      = sizeof(caller_prog);
+      vm->text         = cpi_only_prog;
+      vm->text_cnt     = sizeof(cpi_only_prog) / sizeof(ulong);
+      vm->text_sz      = sizeof(cpi_only_prog);
       vm->sbpf_version = FD_SBPF_V3;
       vm->syscalls     = syscalls;
       vm->pc           = 0UL;
@@ -2339,13 +2423,9 @@ test_cpi_caller_input_bounds_after_shrink( fd_svm_mini_t * mini ) {
       vm->region_ld_sz[ FD_VM_HEAP_REGION ] = (uint)vm->heap_max;
       vm->region_st_sz[ FD_VM_HEAP_REGION ] = (uint)vm->heap_max;
 
-      int exec_err = fd_vm_exec( vm );
-      if( oob_after_shrink ) {
-        FD_TEST( exec_err == FD_VM_ERR_EBPF_ACCESS_VIOLATION );
-      } else {
-        FD_TEST( exec_err == FD_VM_SUCCESS );
-        FD_TEST( vm->reg[0] == 0x5a5a5a5a5a5a5a5aUL );
-      }
+      FD_TEST( fd_vm_exec( vm ) == FD_VM_SUCCESS );
+      FD_TEST( vm->region_ld_sz[ FD_VM_INPUT_REGION ] == 0U );
+      FD_TEST( vm->region_st_sz[ FD_VM_INPUT_REGION ] == 0U );
     }
   }
 

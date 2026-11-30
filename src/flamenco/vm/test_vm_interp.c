@@ -437,7 +437,7 @@ test_trace_notrace_parity( fd_sbpf_syscalls_t *  syscalls,
 
 static void
 test_input_region_lookup( fd_sbpf_syscalls_t *  syscalls,
-                           fd_exec_instr_ctx_t * instr_ctx ) {
+                          fd_exec_instr_ctx_t * instr_ctx ) {
   fd_sha256_t _sha[1]; fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
   fd_vm_t     _vm [1]; fd_vm_t     * vm  = fd_vm_join    ( fd_vm_new    ( _vm  ) );
   FD_TEST( vm );
@@ -482,17 +482,20 @@ test_input_region_lookup( fd_sbpf_syscalls_t *  syscalls,
 
   ulong init_reg[ FD_VM_REG_CNT ] = { 0UL, FD_VM_MEM_MAP_INPUT_REGION_START, 0 };
 
-  /* 1. Loads across input regions and touched-flag transition on repeated stores. */
+  /* 1. Cache hits, backward offsets, and the first write to an untouched
+        account after a load has cached its mapping. */
   {
     ulong prog[] = {
-      fd_vm_instr( FD_SBPF_OP_LDXDW,     2UL, 1UL,    0, 0U          ), /* r0 */
-      fd_vm_instr( FD_SBPF_OP_LDXDW,     3UL, 1UL, 1120, 0U          ), /* r4 tail fast-path */
-      fd_vm_instr( FD_SBPF_OP_LDXDW,     4UL, 1UL,    8, 0U          ), /* r0 after r4 */
-      fd_vm_instr( FD_SBPF_OP_LDXDW,     5UL, 1UL,   40, 0U          ), /* r1 */
+      fd_vm_instr( FD_SBPF_OP_LDXDW,     2UL, 1UL,    0, 0U          ), /* r0 cold miss -> warms slot 4 */
+      fd_vm_instr( FD_SBPF_OP_LDXDW,     3UL, 1UL, 1120, 0U          ), /* r4 tail fast-path -> voff[4]=1120 */
+      fd_vm_instr( FD_SBPF_OP_LDXDW,     3UL, 1UL, 1128, 0U          ), /* r4 cache hit at a different offset */
+      fd_vm_instr( FD_SBPF_OP_LDXDW,     4UL, 1UL,    8, 0U          ), /* r0 < 1120 wraparound miss -> prev_idx hit */
+      fd_vm_instr( FD_SBPF_OP_LDXDW,     5UL, 1UL,   40, 0U          ), /* r1 miss -> cur_idx+1 hit, voff[4]=32 */
+      fd_vm_instr( FD_SBPF_OP_LDXDW,     4UL, 1UL,    8, 0U          ), /* cache untouched r0 again; stores stay gated */
       fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 6UL, 0UL,    0, 0x12345678U ),
-      fd_vm_instr( FD_SBPF_OP_STXDW,     1UL, 6UL,   16, 0U          ), /* r0 first ST marks account touched */
+      fd_vm_instr( FD_SBPF_OP_STXDW,     1UL, 6UL,   16, 0U          ), /* r0 first ST: slow path sets touched0=1, st_sz[4]=32 */
       fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 6UL, 0UL,    0, 0x76543210U ),
-      fd_vm_instr( FD_SBPF_OP_STXDW,     1UL, 6UL,   24, 0U          ), /* r0 second ST */
+      fd_vm_instr( FD_SBPF_OP_STXDW,     1UL, 6UL,   24, 0U          ), /* r0 second ST: inline TLB hit */
       fd_vm_instr( FD_SBPF_OP_MOV64_REG, 0UL, 2UL,    0, 0U          ),
       fd_vm_instr( FD_SBPF_OP_XOR64_REG, 0UL, 3UL,    0, 0U          ),
       fd_vm_instr( FD_SBPF_OP_XOR64_REG, 0UL, 4UL,    0, 0U          ),
@@ -503,19 +506,23 @@ test_input_region_lookup( fd_sbpf_syscalls_t *  syscalls,
                          (uchar const *)prog, sizeof(prog), prog, sizeof(prog)/8UL, 0UL, sizeof(prog),
                          0UL, NULL, FD_SBPF_V3, syscalls, NULL, sha,
                          regs, 5U, arm, 0, 0, init_reg ) );
+    FD_TEST( vm->region_ld_sz[ FD_VM_INPUT_REGION ] == 0U );
+    FD_TEST( vm->region_st_sz[ FD_VM_INPUT_REGION ] == 0U );
     FD_TEST( fd_vm_exec( vm ) == FD_VM_SUCCESS );
     ulong exp_xor = 0x1111111111111111UL ^ 0x5555555555555555UL ^ 0x1111111111111111UL ^ 0x2222222222222222UL;
     FD_TEST( vm->reg[0] == exp_xor );
     FD_TEST( touched0 == 1U && touched1 == 0U );
+    FD_TEST( vm->region_voff [ FD_VM_INPUT_REGION ] == 0U  );
+    FD_TEST( vm->region_st_sz[ FD_VM_INPUT_REGION ] == 32U );
     FD_TEST( FD_LOAD( ulong, buf0 + 16UL ) == 0x12345678UL );
     FD_TEST( FD_LOAD( ulong, buf0 + 24UL ) == 0x76543210UL );
   }
 
-  /* 2. Read-only region: ST faults after a successful LD */
-  {
+  /* 2. Read-only region: LD warms region_ld_sz[4], subsequent ST still faults */
+  for( int immediate=0; immediate<2; immediate++ ) {
     ulong prog_ro_st[] = {
-      fd_vm_instr( FD_SBPF_OP_LDXDW, 2UL, 1UL, 32, 0U ), /* reads r1 */
-      fd_vm_instr( FD_SBPF_OP_STXDW, 1UL, 2UL, 32, 0U ), /* must fault */
+      fd_vm_instr( FD_SBPF_OP_LDXDW, 2UL, 1UL, 32, 0U ), /* warms r1 in slot 4 */
+      fd_vm_instr( immediate ? FD_SBPF_OP_STDW : FD_SBPF_OP_STXDW, 1UL, 2UL, 32, 0U ), /* must fault */
       fd_vm_instr( FD_SBPF_OP_EXIT,  0UL, 0UL,  0, 0U ),
     };
     FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 100UL,
@@ -552,15 +559,15 @@ test_input_region_lookup( fd_sbpf_syscalls_t *  syscalls,
     test_vm_clear_txn_ctx_err( instr_ctx->txn_out );
   }
 
-  /* 4. OOB write auto-resize on r3 updates region_sz, zeroes gap, and sets touched2=1 */
+  /* 4. OOB write auto-resize on r3 updates region_sz, zeroes gap, sets touched2=1, and refreshes TLB */
   {
     instr_ctx->txn_out->details.accounts_resize_delta = 0L;
     ulong prog_resize[] = {
-      fd_vm_instr( FD_SBPF_OP_LDXDW,     2UL, 1UL,  96,     0U          ), /* reads r3 with old sz=16 */
+      fd_vm_instr( FD_SBPF_OP_LDXDW,     2UL, 1UL,  96,     0U          ), /* warms r3 with old sz=16 */
       fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 3UL, 0UL,   0,     0x42424242U ),
       fd_vm_instr( FD_SBPF_OP_STXDW,     1UL, 3UL,  96 + 24, 0U         ), /* OOB write -> auto-resizes r3 to 1024 */
       fd_vm_instr( FD_SBPF_OP_LDXDW,     0UL, 1UL,  96 + 16, 0U         ), /* zeroed gap [16..24) must read 0 */
-      fd_vm_instr( FD_SBPF_OP_LDXDW,     4UL, 1UL,  96 + 24, 0U         ), /* reads written word after resize */
+      fd_vm_instr( FD_SBPF_OP_LDXDW,     4UL, 1UL,  96 + 24, 0U         ), /* written word hits refreshed TLB */
       fd_vm_instr( FD_SBPF_OP_ADD64_REG, 0UL, 4UL,   0,      0U         ),
       fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL,   0,      0U         ),
     };
@@ -573,10 +580,21 @@ test_input_region_lookup( fd_sbpf_syscalls_t *  syscalls,
     FD_TEST( touched2 == 1U );
     FD_TEST( resizable_acc->data_len == 1024UL );
     FD_TEST( regs[3].region_sz == 1024U );
+    FD_TEST( vm->region_voff [ FD_VM_INPUT_REGION ] == 96U );
+    FD_TEST( vm->region_haddr[ FD_VM_INPUT_REGION ] == (ulong)buf3 - 96UL );
+    FD_TEST( vm->region_ld_sz[ FD_VM_INPUT_REGION ] == 1024U );
+    FD_TEST( vm->region_st_sz[ FD_VM_INPUT_REGION ] == 1024U );
+    /* Syscall fd_vm_mem_haddr fast-path hits slot 4 for r3 and falls back for r1 */
+    FD_TEST( fd_vm_mem_haddr( vm, FD_VM_MEM_MAP_INPUT_REGION_START + 96UL + 24UL, 8UL, vm->region_haddr, vm->region_ld_sz, 0, 0UL ) == (ulong)buf3 + 24UL );
+    FD_TEST( fd_vm_mem_haddr( vm, FD_VM_MEM_MAP_INPUT_REGION_START + 32UL +  8UL, 8UL, vm->region_haddr, vm->region_ld_sz, 0, 0UL ) == (ulong)buf1 +  8UL );
+    /* r1 is now cached in slot 4 as read-only: st_sz[4]==0 must reject writes (including sz==0) */
+    FD_TEST( vm->region_st_sz[ FD_VM_INPUT_REGION ] == 0U );
+    FD_TEST( fd_vm_mem_haddr( vm, FD_VM_MEM_MAP_INPUT_REGION_START + 32UL,        8UL, vm->region_haddr, vm->region_st_sz, 1, 0UL ) == 0UL );
+    FD_TEST( fd_vm_mem_haddr( vm, FD_VM_MEM_MAP_INPUT_REGION_START + 32UL,        0UL, vm->region_haddr, vm->region_st_sz, 1, 0UL ) == 0UL );
     instr_ctx->txn_out->details.accounts_resize_delta = 0L;
   }
 
-  /* 5. Unmapped high regions fault cleanly */
+  /* 5. Unmapped high regions (_region >= 5) fault cleanly without OOB reading region_voff[5] */
   {
     ulong hi_addrs[] = { 0x500000000UL, 0xfffffffffffffff8UL };
     for( ulong i=0UL; i<2UL; i++ ) {
@@ -599,7 +617,53 @@ test_input_region_lookup( fd_sbpf_syscalls_t *  syscalls,
     }
   }
 
-  FD_LOG_NOTICE(( "%-20s PASS", "input-region-lookup" ));
+  /* 6. Reusing a VM with no input regions clears a populated mapping. */
+  {
+    ulong prog_warm[] = {
+      fd_vm_instr( FD_SBPF_OP_STXDW, 1UL, 0UL, 96, 0U ),
+      fd_vm_instr( FD_SBPF_OP_EXIT,  0UL, 0UL,  0, 0U ),
+    };
+    FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 100UL,
+                         (uchar const *)prog_warm, sizeof(prog_warm), prog_warm, sizeof(prog_warm)/8UL, 0UL, sizeof(prog_warm),
+                         0UL, NULL, FD_SBPF_V3, syscalls, NULL, sha,
+                         regs, 5U, arm, 0, 0, init_reg ) );
+    FD_TEST( fd_vm_exec( vm ) == FD_VM_SUCCESS );
+    FD_TEST( vm->region_voff [ FD_VM_INPUT_REGION ] == 96U   );
+    FD_TEST( vm->region_haddr[ FD_VM_INPUT_REGION ] != 0UL   );
+    FD_TEST( vm->region_ld_sz[ FD_VM_INPUT_REGION ] == 1024U );
+    FD_TEST( vm->region_st_sz[ FD_VM_INPUT_REGION ] == 1024U );
+
+    for( int is_store=0; is_store<2; is_store++ ) {
+      if( is_store ) {
+        /* Re-warm before testing zero-region store fault as well. */
+        FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 100UL,
+                             (uchar const *)prog_warm, sizeof(prog_warm), prog_warm, sizeof(prog_warm)/8UL, 0UL, sizeof(prog_warm),
+                             0UL, NULL, FD_SBPF_V3, syscalls, NULL, sha,
+                             regs, 5U, arm, 0, 0, init_reg ) );
+        FD_TEST( fd_vm_exec( vm ) == FD_VM_SUCCESS );
+        FD_TEST( vm->region_ld_sz[ FD_VM_INPUT_REGION ] == 1024U );
+        FD_TEST( vm->region_st_sz[ FD_VM_INPUT_REGION ] == 1024U );
+      }
+
+      ulong prog[] = {
+        is_store ? fd_vm_instr( FD_SBPF_OP_STXDW, 1UL, 0UL, 96, 0U )
+                 : fd_vm_instr( FD_SBPF_OP_LDXDW, 0UL, 1UL, 96, 0U ),
+        fd_vm_instr( FD_SBPF_OP_EXIT, 0UL, 0UL, 0, 0U ),
+      };
+      FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 100UL,
+                           (uchar const *)prog, sizeof(prog), prog, sizeof(prog)/8UL, 0UL, sizeof(prog),
+                           0UL, NULL, FD_SBPF_V3, syscalls, NULL, sha,
+                           NULL, 0U, NULL, 0, 0, init_reg ) );
+      FD_TEST( vm->region_voff [ FD_VM_INPUT_REGION ] == 0U  );
+      FD_TEST( vm->region_haddr[ FD_VM_INPUT_REGION ] == 0UL );
+      FD_TEST( vm->region_ld_sz[ FD_VM_INPUT_REGION ] == 0U  );
+      FD_TEST( vm->region_st_sz[ FD_VM_INPUT_REGION ] == 0U  );
+      FD_TEST( fd_vm_exec( vm ) == FD_VM_ERR_EBPF_ACCESS_VIOLATION );
+      test_vm_clear_txn_ctx_err( instr_ctx->txn_out );
+    }
+  }
+
+  FD_LOG_NOTICE(( "%-20s PASS", "input-tlb-lookup" ));
 }
 
 static void

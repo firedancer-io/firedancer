@@ -164,13 +164,12 @@ struct __attribute__((aligned(FD_VM_HOST_REGION_ALIGN))) fd_vm {
      These mappings are encoded in a software TLB consisting of three
      6-element arrays: region_haddr, region_ld_sz and region_st_sz.
 
-     region_haddr[i] gives the location in host address space of the
-     first byte in region i.  region_{ld,st}_sz[i] gives the number of
-     mappable bytes in this region for {loads,stores}.  Note that
-     region_{ld,st}_sz[i]<2^32.  Further note that
-     [region_haddr[i],region_haddr[i]+region_{ld,st}_sz[i]) does not
-     wrap around in host address space and does not overlap with any
-     other usages.
+     region_haddr[i] + offset gives the host address of offset within
+     region i for offset in [region_voff[i],region_voff[i]+region_{ld,st}_sz[i])
+     (region_voff[i] is zero for regions 0..3).  region_{ld,st}_sz[i]
+     gives the number of mappable bytes for {loads,stores}.  Note that
+     region_{ld,st}_sz[i]<2^32, and the mapped host range does not wrap
+     around in host address space or overlap with any other usages.
 
      region_{ld,st}_sz[0] and region_{ld,st}_sz[5] are zero such that
      requests to access data from a positive sz range in these regions
@@ -182,8 +181,11 @@ struct __attribute__((aligned(FD_VM_HOST_REGION_ALIGN))) fd_vm {
      any positive sz range in this region will fail, making region 1
      unwritable.
 
-     Input addresses are translated through input_mem_regions, not these
-     arrays.  The entries at FD_VM_INPUT_REGION are unused. */
+     The entries at FD_VM_INPUT_REGION cache the most recently used
+     input sub-region.  region_voff gives its start offset within the
+     input address space and is zero for regions 0..3.  A zero
+     region_st_sz forces the first write to an untouched account through
+     the slow path. */
 
    /* FIXME: If accessing memory beyond the end of the current heap
       region is not allowed, sol_alloc_free will need to update the tlb
@@ -202,6 +204,9 @@ struct __attribute__((aligned(FD_VM_HOST_REGION_ALIGN))) fd_vm {
                                                                 The virtual addresses of each region are contiguous and
                                                                 strictly increasing. */
   uint                      input_mem_regions_cnt;
+  uint                      region_voff[5];                  /* Start offset of each cached mapping; zero for regions 0..3 */
+  uint                      input_cur_idx;                   /* Cached input sub-region index */
+  uint                      input_prev_idx;                  /* Previous input sub-region index */
   fd_vm_acc_region_meta_t * acc_region_metas;                /* Represents a mapping from the instruction account indices
                                                                 from the instruction context to the input memory region index
                                                                 of the account's metadata region in the input space. */
@@ -252,7 +257,7 @@ FD_PROTOTYPES_BEGIN
    integer power of 2.  FOOTPRINT is a multiple of align.
    These are provided to facilitate compile time declarations. */
 #define FD_VM_ALIGN     FD_VM_HOST_REGION_ALIGN
-#define FD_VM_FOOTPRINT (527824UL)
+#define FD_VM_FOOTPRINT (527856UL)
 
 /* fd_vm_{align,footprint} give the needed alignment and footprint
    of a memory region suitable to hold an fd_vm_t.
