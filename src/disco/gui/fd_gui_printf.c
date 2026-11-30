@@ -2450,10 +2450,14 @@ fd_gui_printf_slot_transactions_request( fd_gui_t *            gui,
         jsonp_null( gui->http, "scheduler_stats" );
       }
 
+      /* pack_execle is an unreliable GUI input link and may drop
+         microblock_execution_begin frags under burst load, whereas
+         pack_poh (unbecame_leader) and execle_poh (end_microblocks) are
+         reliable.  The txn_idx walk below self-heals from drops. */
       int processed_all_microblocks = have_lmeta && lmeta->unbecame_leader &&
                                       lmeta->microblocks_upper_bound!=UINT_MAX &&
-                                      lmeta->begin_microblocks==lmeta->end_microblocks &&
-                                      lmeta->begin_microblocks==lmeta->microblocks_upper_bound;
+                                      lmeta->begin_microblocks<=lmeta->end_microblocks &&
+                                      lmeta->end_microblocks==lmeta->microblocks_upper_bound;
 
       int have_leader_window = have_lmeta &&
                                lmeta->leader_start_time!=LONG_MAX &&

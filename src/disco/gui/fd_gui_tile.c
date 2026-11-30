@@ -157,11 +157,18 @@ typedef struct {
   fd_clock_tile_t clock[1];
 
   ulong chunk;
+  int   skip_frag;
   union {
     struct {
       ulong slot;
       ulong shred_idx;
     } repair_net;
+
+    struct {
+      ulong  slot;
+      ushort start_shred_idx;
+      ushort end_shred_idx;
+    } execrp_txn_exec;
 
     fd_gui_gossip_bw_rec_t gossip_bw[ FD_GUI_GOSSIP_BW_REC_MAX ];
 
@@ -171,6 +178,8 @@ typedef struct {
     };
 
     fd_votor_msg_t votor_out;
+
+    uchar __attribute__((aligned(alignof(fd_txn_e_t)))) pack_execle[ FD_PACK_EXECLE_MTU ];
   } parsed;
 
   fd_http_server_t * gui_server;
@@ -362,13 +371,16 @@ during_frag( fd_gui_ctx_t * ctx,
              ulong          chunk,
              ulong          sz,
              ulong          ctl ) {
-  uchar * src = (uchar *)fd_chunk_to_laddr( ctx->in[ in_idx ].mem, chunk );
+  ctx->skip_frag = 0;
 
-  if( FD_LIKELY( ctx->in_kind[ in_idx ]==IN_KIND_EPOCH ) ) {
-    fd_epoch_info_msg_t * epoch_info = (fd_epoch_info_msg_t *)src;
-    FD_TEST( epoch_info->staked_vote_cnt<=MAX_STAKE_WEIGHTS );
-    FD_TEST( epoch_info->staked_id_cnt<=MAX_STAKE_WEIGHTS );
-    sz = fd_epoch_info_msg_sz( epoch_info->staked_vote_cnt, epoch_info->staked_id_cnt );
+  if( FD_LIKELY( ctx->in_kind[ in_idx ]==IN_KIND_REPLAY_OUT ) ) {
+    if( FD_LIKELY( sig!=REPLAY_SIG_SLOT_COMPLETED &&
+                   sig!=REPLAY_SIG_BECAME_LEADER  &&
+                   sig!=REPLAY_SIG_ROOT_ADVANCED  &&
+                   sig!=REPLAY_SIG_TXN_EXECUTED ) ) {
+      ctx->skip_frag = 1;
+      return;
+    }
   }
 
   if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_GENESI_OUT ) ) {
@@ -379,17 +391,53 @@ during_frag( fd_gui_ctx_t * ctx,
     sz = sig;
   }
 
-  if( FD_LIKELY( ctx->in_kind[ in_idx ]==IN_KIND_REPLAY_OUT ) ) {
-    if( FD_LIKELY( sig!=REPLAY_SIG_SLOT_COMPLETED &&
-                   sig!=REPLAY_SIG_BECAME_LEADER  &&
-                   sig!=REPLAY_SIG_ROOT_ADVANCED  &&
-                   sig!=REPLAY_SIG_TXN_EXECUTED ) ) return;
+  if( FD_UNLIKELY( (sz>0UL && (chunk<ctx->in[ in_idx ].chunk0 || chunk>ctx->in[ in_idx ].wmark)) ||
+                   (ctx->in_kind[ in_idx ]!=IN_KIND_EPOCH && sz>ctx->in[ in_idx ].mtu) ) ) {
+    if( FD_LIKELY( !ctx->in_reliable[ in_idx ] ) ) {
+      ctx->skip_frag = 1;
+      return;
+    }
+    FD_LOG_ERR(( "in_kind %lu chunk %lu %lu corrupt, not in range [%lu,%lu] or too large (%lu)", ctx->in_kind[ in_idx ], chunk, sz, ctx->in[ in_idx ].chunk0, ctx->in[ in_idx ].wmark, ctx->in[ in_idx ].mtu ));
   }
 
-  if( FD_UNLIKELY( (sz>0UL && (chunk<ctx->in[ in_idx ].chunk0 || chunk>ctx->in[ in_idx ].wmark)) || sz>ctx->in[ in_idx ].mtu ) )
-    FD_LOG_ERR(( "in_kind %lu chunk %lu %lu corrupt, not in range [%lu,%lu] or too large (%lu)", ctx->in_kind[ in_idx ], chunk, sz, ctx->in[ in_idx ].chunk0, ctx->in[ in_idx ].wmark, ctx->in[ in_idx ].mtu ));
+  uchar * src = (uchar *)fd_chunk_to_laddr( ctx->in[ in_idx ].mem, chunk );
+
+  if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_EPOCH ) ) {
+    fd_epoch_info_msg_t * epoch_info = (fd_epoch_info_msg_t *)src;
+    FD_TEST( epoch_info->staked_vote_cnt<=MAX_STAKE_WEIGHTS );
+    FD_TEST( epoch_info->staked_id_cnt<=MAX_STAKE_WEIGHTS );
+    sz = fd_epoch_info_msg_sz( epoch_info->staked_vote_cnt, epoch_info->staked_id_cnt );
+    if( FD_UNLIKELY( (sz>0UL && (chunk<ctx->in[ in_idx ].chunk0 || chunk>ctx->in[ in_idx ].wmark)) || sz>ctx->in[ in_idx ].mtu ) )
+      FD_LOG_ERR(( "in_kind %lu chunk %lu %lu corrupt, not in range [%lu,%lu] or too large (%lu)", ctx->in_kind[ in_idx ], chunk, sz, ctx->in[ in_idx ].chunk0, ctx->in[ in_idx ].wmark, ctx->in[ in_idx ].mtu ));
+  }
 
   switch( ctx->in_kind[ in_idx ] ) {
+    case IN_KIND_EXECRP_REPLAY: {
+      if( FD_UNLIKELY( sig>>32!=FD_EXECRP_TT_TXN_EXEC || sz!=sizeof(fd_execrp_task_done_msg_t) ) ) {
+        if( FD_UNLIKELY( ctx->in_reliable[ in_idx ] && sig>>32==FD_EXECRP_TT_TXN_EXEC ) )
+          FD_LOG_ERR(( "invalid execrp_replay message size %lu", sz ));
+        ctx->skip_frag = 1;
+        return;
+      }
+      fd_execrp_task_done_msg_t const * msg = (fd_execrp_task_done_msg_t const *)src;
+      ctx->parsed.execrp_txn_exec.slot            = msg->txn_exec->slot;
+      ctx->parsed.execrp_txn_exec.start_shred_idx = msg->txn_exec->start_shred_idx;
+      ctx->parsed.execrp_txn_exec.end_shred_idx   = msg->txn_exec->end_shred_idx;
+      break;
+    }
+    case IN_KIND_PACK_EXECLE: {
+      if( FD_UNLIKELY( sz<sizeof(fd_microblock_execle_trailer_t) ||
+                       sz>sizeof(ctx->parsed.pack_execle) ||
+                       (sz-sizeof(fd_microblock_execle_trailer_t))%sizeof(fd_txn_e_t)!=0UL ||
+                       fd_disco_poh_sig_pkt_type( sig )!=POH_PKT_TYPE_MICROBLOCK ) ) {
+        if( FD_UNLIKELY( ctx->in_reliable[ in_idx ] ) )
+          FD_LOG_ERR(( "invalid pack_execle frag sz=%lu pkt_type=%lu", sz, fd_disco_poh_sig_pkt_type( sig ) ));
+        ctx->skip_frag = 1;
+        return;
+      }
+      fd_memcpy( ctx->parsed.pack_execle, src, sz );
+      break;
+    }
     case IN_KIND_REPAIR_NET: {
       ctx->parsed.repair_net.slot = ULONG_MAX;
       uchar * payload;
@@ -411,12 +459,20 @@ during_frag( fd_gui_ctx_t * ctx,
     }
     case IN_KIND_GOSSVF_GUI:
     case IN_KIND_GOSSIP_GUI: {
-      FD_TEST( sz<=sizeof(ctx->parsed.gossip_bw) && !(sz%sizeof(fd_gui_gossip_bw_rec_t)) );
+      if( FD_UNLIKELY( sz>sizeof(ctx->parsed.gossip_bw) || (sz%sizeof(fd_gui_gossip_bw_rec_t)) ) ) {
+        if( FD_UNLIKELY( ctx->in_reliable[ in_idx ] ) ) FD_LOG_ERR(( "invalid gossip_bw sz %lu", sz ));
+        ctx->skip_frag = 1;
+        return;
+      }
       fd_memcpy( ctx->parsed.gossip_bw, src, sz );
       break;
     }
     case IN_KIND_SNAPSV_OUT: {
-      FD_TEST( sz<=sizeof(ctx->parsed.snapsv_out) );
+      if( FD_UNLIKELY( sz>sizeof(ctx->parsed.snapsv_out) ) ) {
+        if( FD_UNLIKELY( ctx->in_reliable[ in_idx ] ) ) FD_LOG_ERR(( "invalid snapsv_out sz %lu", sz ));
+        ctx->skip_frag = 1;
+        return;
+      }
       fd_memcpy( &ctx->parsed.snapsv_out, src, sz );
       ctx->parsed.snapsv_eom = fd_frag_meta_ctl_eom( ctl );
       break;
@@ -443,19 +499,24 @@ after_frag( fd_gui_ctx_t *      ctx,
   (void)stem;
 
   if( FD_LIKELY( ctx->in_reliable[ in_idx ] ) ) ctx->idle_cnt = 0UL;
+  if( FD_UNLIKELY( ctx->skip_frag ) ) return;
 
   uchar * src = (uchar *)fd_chunk_to_laddr( ctx->in[ in_idx ].mem, ctx->chunk );
 
   switch( ctx->in_kind[ in_idx ] ) {
     case IN_KIND_EXECRP_REPLAY: {
-      if( FD_LIKELY( sig>>32==FD_EXECRP_TT_TXN_EXEC ) ) {
-        fd_execrp_task_done_msg_t * msg = (fd_execrp_task_done_msg_t *)src;
+      if( FD_UNLIKELY( ctx->parsed.execrp_txn_exec.start_shred_idx > ctx->parsed.execrp_txn_exec.end_shred_idx ||
+                       ctx->parsed.execrp_txn_exec.end_shred_idx   > FD_SHRED_BLK_MAX ) ) break;
 
-        long tsorig_ns = fd_clock_tile_tickcomp_to_wallclock( ctx->clock, tsorig );
-        long tspub_ns  = fd_clock_tile_tickcomp_to_wallclock( ctx->clock, tspub  );
-        fd_gui_handle_exec_txn_done( ctx->gui, msg->txn_exec->slot, msg->txn_exec->start_shred_idx, msg->txn_exec->end_shred_idx, tsorig_ns, tspub_ns, fd_clock_tile_now( ctx->clock ) );
-      }
-
+      long tsorig_ns = fd_clock_tile_tickcomp_to_wallclock( ctx->clock, tsorig );
+      long tspub_ns  = fd_clock_tile_tickcomp_to_wallclock( ctx->clock, tspub  );
+      fd_gui_handle_exec_txn_done( ctx->gui,
+                                   ctx->parsed.execrp_txn_exec.slot,
+                                   ctx->parsed.execrp_txn_exec.start_shred_idx,
+                                   ctx->parsed.execrp_txn_exec.end_shred_idx,
+                                   tsorig_ns,
+                                   tspub_ns,
+                                   fd_clock_tile_now( ctx->clock ) );
       break;
     }
     case IN_KIND_VOTOR_OUT: {
@@ -579,27 +640,22 @@ after_frag( fd_gui_ctx_t *      ctx,
       break;
     }
     case IN_KIND_PACK_EXECLE: {
-      FD_TEST( sz>=sizeof(fd_microblock_execle_trailer_t) );
-      FD_TEST( (sz-sizeof(fd_microblock_execle_trailer_t))%sizeof(fd_txn_e_t)==0UL );
+      uchar * buf = ctx->parsed.pack_execle;
+      fd_microblock_execle_trailer_t trailer[1];
+      fd_memcpy( trailer, buf+sz-sizeof(fd_microblock_execle_trailer_t), sizeof(fd_microblock_execle_trailer_t) );
+      long tspub_ns = fd_clock_tile_tickcomp_to_wallclock( ctx->clock, tspub );
+      fd_gui_microblock_execution_begin( ctx->gui,
+                                         tspub_ns,
+                                         fd_disco_poh_sig_slot( sig ),
+                                         (fd_txn_e_t *)buf,
+                                         (sz-sizeof( fd_microblock_execle_trailer_t ))/sizeof( fd_txn_e_t ),
+                                         (uint)trailer->microblock_idx,
+                                         trailer->pack_txn_idx,
+                                         trailer->bank_seq,
+                                         fd_clock_tile_now( ctx->clock ) );
 
-      if( FD_LIKELY( fd_disco_poh_sig_pkt_type( sig )==POH_PKT_TYPE_MICROBLOCK ) ) {
-        fd_microblock_execle_trailer_t trailer[1];
-        fd_memcpy( trailer, src+sz-sizeof(fd_microblock_execle_trailer_t), sizeof(fd_microblock_execle_trailer_t) );
-        long tspub_ns = fd_clock_tile_tickcomp_to_wallclock( ctx->clock, tspub );
-        fd_gui_microblock_execution_begin( ctx->gui,
-                                          tspub_ns,
-                                          fd_disco_poh_sig_slot( sig ),
-                                          (fd_txn_e_t *)src,
-                                          (sz-sizeof( fd_microblock_execle_trailer_t ))/sizeof( fd_txn_e_t ),
-                                          (uint)trailer->microblock_idx,
-                                          trailer->pack_txn_idx,
-                                          trailer->bank_seq,
-                                          fd_clock_tile_now( ctx->clock ) );
-      } else {
-        FD_LOG_ERR(( "unexpected poh packet type %lu", fd_disco_poh_sig_pkt_type( sig ) ));
-      }
-      /* The link is shallow; return the credit now, like the execle. */
-      fd_stem_credit_return( stem, in_idx, seq+1UL );
+      /* Avoid backpressure on shallow reliable links */
+      if( FD_UNLIKELY( ctx->in_reliable[ in_idx ] ) ) fd_stem_credit_return( stem, in_idx, seq+1UL );
       break;
     }
     case IN_KIND_EXECLE_POH: {
