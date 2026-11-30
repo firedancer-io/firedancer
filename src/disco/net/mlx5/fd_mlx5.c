@@ -977,7 +977,8 @@ fd_uverbs_register_mr( uint *         lkey,
                        void *         memory,
                        ulong          memory_sz,
                        ulong          iova,
-                       ulong          max_mr_size ) {
+                       ulong          max_mr_size,
+                       uint           access_flags ) {
   ulong memory_addr = (ulong)memory;
   if( FD_UNLIKELY( !memory || !memory_sz || memory_sz>ULONG_MAX-memory_addr || memory_sz>ULONG_MAX-iova ||
                    memory_sz>max_mr_size ||
@@ -995,7 +996,7 @@ fd_uverbs_register_mr( uint *         lkey,
   req->length       = memory_sz;
   req->hca_va       = iova;
   req->pd_handle    = pd->handle;
-  req->access_flags = IB_UVERBS_ACCESS_LOCAL_WRITE;
+  req->access_flags = access_flags;
   FD_TEST( !fd_uverbs_init_cmd_hdr( &req->hdr, IB_USER_VERBS_CMD_REG_MR,
                                     sizeof(req), sizeof(resp) ) );
   if( FD_UNLIKELY( fd_uverbs_write_cmd( pd->ctx->cmd_fd, req, sizeof(req) ) ) ) return NULL;
@@ -1177,9 +1178,10 @@ fd_uverbs_create_tx_qp( fd_uverbs_ctx_t * uverbs,
                         fd_mlx5_tx_qp_t * tx_qp,
                         fd_mlx5_pd_t *    pd,
                         uint              tx_cq_handle,
-                        uint              uar_page_id ) {
+                        uint              uar_page_id,
+                        uint              max_send_sge ) {
   if( FD_UNLIKELY( !uverbs || !tx_qp || !tx_qp->tx_cq || !tx_qp->sq ||
-                   !tx_qp->control || !pd || pd->ctx!=uverbs ) ) {
+                   !tx_qp->control || !pd || pd->ctx!=uverbs || !max_send_sge ) ) {
     errno = EINVAL;
     return NULL;
   }
@@ -1189,14 +1191,15 @@ fd_uverbs_create_tx_qp( fd_uverbs_ctx_t * uverbs,
   fd_memset( req,  0, sizeof(req ) );
   fd_memset( resp, 0, sizeof(resp) );
 
+  uint const max_send_wr = max_send_sge>1U ? fd_uint_max( tx_qp->depth>>1, 1U ) : tx_qp->depth;
   req->response          = (ulong)resp;
   req->user_handle       = (ulong)tx_qp;
   req->pd_handle         = pd->handle;
   req->send_cq_handle    = tx_cq_handle;
   /* Linux requires both CQ handles even when max_recv_wr is zero. */
   req->recv_cq_handle    = tx_cq_handle;
-  req->max_send_wr       = tx_qp->depth;
-  req->max_send_sge      = 1U;
+  req->max_send_wr       = max_send_wr;
+  req->max_send_sge      = max_send_sge;
   req->qp_type           = IB_UVERBS_QPT_RAW_PACKET;
   req->mlx5.db_addr      = (ulong)tx_qp->control;
   req->mlx5.sq_wqe_count = tx_qp->depth;
@@ -1208,9 +1211,9 @@ fd_uverbs_create_tx_qp( fd_uverbs_ctx_t * uverbs,
                                     sizeof(req), sizeof(resp) ) );
   if( FD_UNLIKELY( fd_uverbs_write_cmd( uverbs->cmd_fd, req, sizeof(req) ) ) ) return NULL;
 
-  if( FD_UNLIKELY( resp->core.max_send_wr<tx_qp->depth    ||
+  if( FD_UNLIKELY( resp->core.max_send_wr<max_send_wr     ||
                    resp->core.max_recv_wr                 ||
-                   resp->core.max_send_sge<1U             ||
+                   resp->core.max_send_sge<max_send_sge   ||
                    resp->core.max_recv_sge                ||
                    resp->core.qpn>0xffffffU ) ) {
     FD_LOG_WARNING(( "invalid mlx5 QP response (max send WRs %u, max receive WRs %u, max send SGEs %u, "
@@ -1504,6 +1507,16 @@ fd_uverbs_init( fd_uverbs_ctx_t *       uverbs,
   if( FD_UNLIKELY( !fd_uverbs_open_context( uverbs, caps, rdma_name, port_num ) ) ) return NULL;
   if( FD_UNLIKELY( !fd_uverbs_alloc_pd( pd, uverbs ) ) ) return NULL;
 
+  uint shared_pay_lkey = 0U;
+  int  has_shared_pay  = (NULL!=tiles[ 0 ].pay_memory && 0UL!=tiles[ 0 ].pay_memory_sz);
+  if( has_shared_pay ) {
+    if( FD_UNLIKELY( !fd_uverbs_register_mr( &shared_pay_lkey, pd,
+                                             tiles[ 0 ].pay_memory, tiles[ 0 ].pay_memory_sz,
+                                             tiles[ 0 ].pay_iova, caps->max_mr_size, 0U ) ) ) {
+      return NULL;
+    }
+  }
+
   for( ulong i=0UL; i<tile_cnt; i++ ) {
     fd_mlx5_uverbs_tile_t * tile = tiles+i;
     fd_mlx5_rwq_t *   rwq   = tile->rwq;
@@ -1525,19 +1538,21 @@ fd_uverbs_init( fd_uverbs_ctx_t *       uverbs,
       *tile->rx_comp_channel_fd = rx_comp_channel_fd;
     }
 
+    uint const max_send_sge = has_shared_pay ? 2U : 1U;
     uint uar_page_id;
     uint rx_cq_handle;
     uint tx_cq_handle;
     if( FD_UNLIKELY( !fd_uverbs_alloc_uar( uverbs, &uar_page_id, &tx_qp->uar_mmap_offset )                                                       ||
                      !fd_uverbs_create_cq( &rx_cq_handle, uverbs, tile->rx_cq, rx_comp_channel_fd, uar_page_id, caps->max_cqe )                  ||
                      !fd_uverbs_create_cq( &tx_cq_handle, uverbs, tile->tx_cq, -1, uar_page_id, caps->max_cqe )                                  ||
-                     !fd_uverbs_register_mr( tile->lkey, pd, tile->packet_memory, tile->packet_memory_sz, tile->packet_iova, caps->max_mr_size ) ||
-                     !fd_uverbs_create_tx_qp( uverbs, tx_qp, pd, tx_cq_handle, uar_page_id )                                                     ||
+                     !fd_uverbs_register_mr( tile->lkey, pd, tile->packet_memory, tile->packet_memory_sz, tile->packet_iova, caps->max_mr_size, IB_UVERBS_ACCESS_LOCAL_WRITE ) ||
+                     !fd_uverbs_create_tx_qp( uverbs, tx_qp, pd, tx_cq_handle, uar_page_id, max_send_sge )                                       ||
                      !fd_uverbs_start_tx_qp( uverbs, tx_qp )                                                                                     ||
                      !fd_uverbs_create_rwq( uverbs, rwq, pd, rx_cq_handle )                                                                      ||
                      !fd_uverbs_start_rwq( uverbs, rwq ) ) ) {
       return NULL;
     }
+    if( has_shared_pay && tile->pay_lkey ) *tile->pay_lkey = shared_pay_lkey;
     tx_qp->tx_inline_hdr_sz = caps->eth_min_inline_hdr_sz;
   }
 
