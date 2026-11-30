@@ -106,10 +106,21 @@ struct fd_strmk {
   ulong       in_chunk0[ FD_TOPO_MAX_TILE_IN_LINKS ];
   ulong       in_wmark [ FD_TOPO_MAX_TILE_IN_LINKS ];
   ulong       in_mtu   [ FD_TOPO_MAX_TILE_IN_LINKS ];
+  ulong       in_cnt;
+  ulong       stop_cnt;
   union {
     fd_replay_snap_start_t start;
     fd_strmk_txn_msg_t     txn;
+    fd_strmk_fec_msg_t     fec;
   } frag;
+
+  struct {
+    int   sob;
+    ulong mblks_rem;
+    ulong txns_rem;
+    ulong buf_sz;
+    uchar buf[ FD_TXN_MTU+FD_SHREDDER_NORMAL_FEC_SET_PAYLOAD_SZ ];
+  } leader;
 
   /* keys the blocks touched */
   ulong             key_seed;
@@ -605,6 +616,54 @@ strmk_store_txn( fd_strmk_t *               ctx,
   strmk_store_keys( ctx, msg->slot, keys, cnt );
 }
 
+static void
+strmk_leader_fec( fd_strmk_t *               ctx,
+                  fd_strmk_fec_msg_t const * msg,
+                  ulong                      data_sz ) {
+  if( msg->first || ctx->leader.sob ) {
+    ctx->leader.sob       = 1;
+    ctx->leader.mblks_rem = 0UL;
+    ctx->leader.txns_rem  = 0UL;
+    ctx->leader.buf_sz    = 0UL;
+  }
+
+  uchar * buf = ctx->leader.buf;
+  ulong   sz  = ctx->leader.buf_sz+data_sz;
+  ulong   off = 0UL;
+  memcpy( buf+ctx->leader.buf_sz, msg->data, data_sz );
+  for(;;) {
+    ulong rem = sz-off;
+    if( ctx->leader.txns_rem ) {
+      fd_strmk_txn_msg_t txn[1];
+      ulong              pay_sz = 0UL;
+      if( !fd_txn_parse_core( buf+off, rem, TXN( txn->txn ), NULL, &pay_sz ) ) break;
+      txn->slot           = msg->slot;
+      txn->parent_fork_id = msg->parent_fork_id;
+      memcpy( txn->txn->payload, buf+off, pay_sz );
+      strmk_store_txn( ctx, txn );
+      off += pay_sz;
+      ctx->leader.txns_rem--;
+    } else if( ctx->leader.mblks_rem ) {
+      if( rem<sizeof(fd_microblock_hdr_t) ) break;
+      ctx->leader.txns_rem = FD_LOAD( fd_microblock_hdr_t, buf+off ).txn_cnt;
+      off += sizeof(fd_microblock_hdr_t);
+      ctx->leader.mblks_rem--;
+    } else if( ctx->leader.sob ) {
+      if( rem<sizeof(ulong) ) break;
+      ctx->leader.mblks_rem = FD_LOAD( ulong, buf+off );
+      off += sizeof(ulong);
+      ctx->leader.sob = 0;
+    } else {
+      off = sz;
+      break;
+    }
+  }
+
+  ctx->leader.buf_sz = fd_ulong_min( sz-off, FD_TXN_MTU );
+  memmove( buf, buf+off, ctx->leader.buf_sz );
+  if( msg->eob ) ctx->leader.sob = 1;
+}
+
 /**********************************************************************/
 /* Message handling                                                   */
 /**********************************************************************/
@@ -694,19 +753,26 @@ after_frag( fd_strmk_t *        ctx,
             fd_stem_context_t * stem ) {
   (void)in_idx; (void)seq; (void)tsorig; (void)tspub;
 
-  /* one queue from replay: a transaction is read before the stop or
-     snapshot start that follows it */
+  /* each queue from replay is read in order, so what replay sent
+     before the stop is read before it.  The stream ends when the stop
+     has come on every queue. */
   switch( sig ) {
   case REPLAY_SIG_STREAM_TXN:
     FD_CHECK_CRIT( sz==sizeof(fd_strmk_txn_msg_t), "bad transaction message" );
     strmk_store_txn( ctx, &ctx->frag.txn );
     break;
   case REPLAY_SIG_STREAM_STOP:
+    if( ++ctx->stop_cnt<ctx->in_cnt ) break;
+    ctx->stop_cnt = 0UL;
     strmk_stream_close( ctx, stem );
     strmk_done( ctx, stem );
     break;
   case REPLAY_SIG_SNAP_START:
     strmk_stream_start( ctx, stem, &ctx->frag.start );
+    break;
+  case REPLAY_SIG_STREAM_FEC:
+    FD_CHECK_CRIT( sz-offsetof( fd_strmk_fec_msg_t, data )<=FD_SHREDDER_NORMAL_FEC_SET_PAYLOAD_SZ, "bad FEC set message" );
+    strmk_leader_fec( ctx, &ctx->frag.fec, sz-offsetof( fd_strmk_fec_msg_t, data ) );
     break;
   }
 }
@@ -831,9 +897,11 @@ unprivileged_init( fd_topo_t const *      topo,
   FD_TEST( ctx->accdb );
 
   FD_CHECK_ERR( fd_topo_find_tile_in_link( topo, tile, "replay_strmk", 0UL )!=ULONG_MAX, "missing replay_strmk link" );
+  ctx->in_cnt   = tile->in_cnt;
+  ctx->stop_cnt = 0UL;
   for( ulong i=0UL; i<tile->in_cnt; i++ ) {
     fd_topo_link_t const * link = &topo->links[ tile->in_link_id[ i ] ];
-    if( FD_UNLIKELY( strcmp( link->name, "replay_strmk" ) ) ) FD_LOG_ERR(( "unexpected input link \"%s\"", link->name ));
+    if( FD_UNLIKELY( strcmp( link->name, "replay_strmk" ) && strcmp( link->name, "replay_fec" ) ) ) FD_LOG_ERR(( "unexpected input link \"%s\"", link->name ));
     FD_TEST( link->dcache );
     ctx->in_mem   [ i ] = fd_wksp_containing( link->dcache );
     FD_TEST( ctx->in_mem[ i ] );

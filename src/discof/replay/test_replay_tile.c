@@ -439,6 +439,7 @@ setup_stem( fd_replay_tile_t * ctx, fd_wksp_t * wksp ) {
     else              *ctx->rotor_out  = out;
   }
   ctx->strmk_out->idx = ULONG_MAX; /* no stream maker unless a test gives it a link */
+  ctx->fec_out->idx   = ULONG_MAX;
 
   *test_stem_min_cr_avail = ULONG_MAX;
   *test_stem = (fd_stem_context_t) {
@@ -2389,7 +2390,8 @@ test_root_waits_for_snapshots( fd_wksp_t * wksp ) {
    keeps the root until the stream maker is done. */
 
 static void
-test_root_stop_settles_snapshot( fd_wksp_t * wksp ) {
+test_root_stop_settles_snapshot( fd_wksp_t * wksp,
+                                 int         fec_link ) {
   static fd_replay_tile_t ctx[ 1 ];
   fd_hash_t root_id = { .ul = { 100UL } };
   fd_hash_t id1     = { .ul = { 201UL } };
@@ -2407,8 +2409,11 @@ test_root_stop_settles_snapshot( fd_wksp_t * wksp ) {
   ctx->snapmk.incremental_interval_blocks   = 1UL;
   ctx->snapmk.base_slot                     = 0UL;
   *ctx->strmk_out = *ctx->slot_out;
+  if( fec_link ) *ctx->fec_out = *ctx->epoch_out;
   ulong out_idx = ctx->strmk_out->idx;
   ulong seq     = test_stem_seqs[ out_idx ];
+  ulong fec_idx = ctx->epoch_out->idx;
+  ulong fec_seq = test_stem_seqs[ fec_idx ];
 
   FD_TEST( try_advance_published_root( ctx, test_stem ) );
   FD_TEST( ctx->strmk.stopping && ctx->strmk.snap_incremental && ctx->strmk.snap_block_height==b1->f.block_height );
@@ -2416,12 +2421,16 @@ test_root_stop_settles_snapshot( fd_wksp_t * wksp ) {
   FD_TEST( test_stem_seqs[ out_idx ]==seq+1UL );
   fd_frag_meta_t const * line = test_stem_mcaches[ out_idx ]+fd_mcache_line_idx( seq, test_stem_depths[ out_idx ] );
   FD_TEST( line->sig==REPLAY_SIG_STREAM_STOP );
+  /* the stop also goes on the FEC set link, if there is one */
+  line = test_stem_mcaches[ fec_idx ]+fd_mcache_line_idx( fec_seq, test_stem_depths[ fec_idx ] );
+  FD_TEST( test_stem_seqs[ fec_idx ]==fec_seq+(ulong)fec_link );
+  FD_TEST( !fec_link || line->sig==REPLAY_SIG_STREAM_STOP );
 
   /* nothing more until the stream maker answers */
   FD_TEST( !try_advance_published_root( ctx, test_stem ) );
-  FD_TEST( test_stem_seqs[ out_idx ]==seq+1UL );
+  FD_TEST( test_stem_seqs[ out_idx ]==seq+1UL && test_stem_seqs[ fec_idx ]==fec_seq+(ulong)fec_link );
 
-  FD_LOG_NOTICE(( "pass: test_root_stop_settles_snapshot" ));
+  FD_LOG_NOTICE(( "pass: test_root_stop_settles_snapshot fec_link=%d", fec_link ));
 }
 
 /* test_footer_cert_tasks drives replay_block_finalize with real signed
@@ -4127,6 +4136,7 @@ deliver_leader_fec( fd_replay_tile_t * ctx,
   fec->parent_block_id = *parent_block_id;
   fec->block_id        = *block_id;
   fec->slot_complete   = !!slot_complete;
+  fec->data_complete   = !!slot_complete;
   fec->is_leader       = 1;
   ctx->execrp_idle_cnt = 2UL*ctx->in_cnt + 4UL;
   return returnable_frag( ctx, TEST_REPAIR_IN_IDX, 0UL, REPAIR_SIG_FEC, chunk,
@@ -4500,7 +4510,8 @@ test_ag_skip_timeout_cancels_replay( fd_wksp_t * wksp ) {
 
 /* Our leader FECs bind to the existing leader bank and never enter
    sched, so a full sched or a full bank pool must not hold them back
-   the way it holds back other FECs. */
+   the way it holds back other FECs.  With a stream maker their bytes
+   go out for the fast boot stream. */
 
 static void
 test_ag_leader_fec_not_gated( fd_wksp_t * wksp ) {
@@ -4534,11 +4545,26 @@ test_ag_leader_fec_not_gated( fd_wksp_t * wksp ) {
   fd_hash_t mr2_0  = { .ul = { 2001UL } };
   fd_hash_t mr2_32 = { .ul = { 2002UL } };
   ulong seq0 = test_stem_seqs[ ctx->replay_out->idx ];
+  *ctx->fec_out = *ctx->slot_out;
+  ulong fec_idx   = ctx->fec_out->idx;
+  ulong fec_seq   = test_stem_seqs[ fec_idx ];
+  ulong fec_chunk = ctx->fec_out->chunk;
+  mock_store_fec.data_sz = 100U;
+  for( ulong i=0UL; i<100UL; i++ ) mock_store_data[ i ] = (uchar)i;
   mock_sched_capacity = ULONG_MAX;
   FD_TEST( !deliver_leader_fec( ctx, 2UL, 0U,               1UL, &id1, &zero, &mr2_0,  0 ) );
   FD_TEST( fd_hash_eq( &ctx->block_id_arr[ leader->idx ].latest_mr, &mr2_0 ) );
+  fd_frag_meta_t const *     line = test_stem_mcaches[ fec_idx ]+fd_mcache_line_idx( fec_seq, test_stem_depths[ fec_idx ] );
+  fd_strmk_fec_msg_t const * msg  = fd_chunk_to_laddr_const( ctx->fec_out->mem, fec_chunk );
+  FD_TEST( line->sig==REPLAY_SIG_STREAM_FEC && line->sz==offsetof( fd_strmk_fec_msg_t, data )+100UL );
+  FD_TEST( msg->slot==2UL && msg->first && !msg->eob && msg->parent_fork_id.val==leader->parent_accdb_fork_id.val );
+  FD_TEST( !memcmp( msg->data, mock_store_data, 100UL ) );
+  fec_chunk = ctx->fec_out->chunk;
   mock_sched_capacity = 0UL;
   FD_TEST( !deliver_leader_fec( ctx, 2UL, FD_FEC_SHRED_CNT, 1UL, &id1, &id2,  &mr2_32, 1 ) );
+  msg = fd_chunk_to_laddr_const( ctx->fec_out->mem, fec_chunk );
+  FD_TEST( test_stem_seqs[ fec_idx ]==fec_seq+2UL && !msg->first && msg->eob );
+  mock_store_fec.data_sz = 0U;
   fd_block_id_ele_t * ele = &ctx->block_id_arr[ leader->idx ];
   FD_TEST( ele->block_id_seen && fd_hash_eq( &ele->dmr, &id2 ) );
   fd_block_id_t key2 = fd_block_id( 2UL, id2.uc );
@@ -5077,7 +5103,8 @@ main( int     argc,
   test_root_newer_first( wksp );                    fd_wksp_reset( wksp, 42U );
   test_root_from_footer( wksp );                    fd_wksp_reset( wksp, 42U );
   test_root_waits_for_snapshots( wksp );            fd_wksp_reset( wksp, 42U );
-  test_root_stop_settles_snapshot( wksp );          fd_wksp_reset( wksp, 42U );
+  test_root_stop_settles_snapshot( wksp, 0 );       fd_wksp_reset( wksp, 42U );
+  test_root_stop_settles_snapshot( wksp, 1 );       fd_wksp_reset( wksp, 42U );
   test_footer_cert_tasks( wksp );                   fd_wksp_reset( wksp, 42U );
   test_slot_completed_keeps_leader_sentinel( wksp ); fd_wksp_reset( wksp, 42U );
   test_drain_rotor_fecs( wksp );                    fd_wksp_reset( wksp, 42U );

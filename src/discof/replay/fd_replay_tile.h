@@ -116,6 +116,7 @@
 #define REPLAY_SIG_SLOT_STATES    (15)
 #define REPLAY_SIG_STREAM_STOP    (16)
 #define REPLAY_SIG_STREAM_TXN     (17)
+#define REPLAY_SIG_STREAM_FEC     (18)
 
 /* fd_replay_slot_completed promises that it will deliver at most 2
    frags for a given slot (at most 2 equivocating blocks).  The first
@@ -301,6 +302,15 @@ struct fd_strmk_txn_msg {
   fd_txn_p_t         txn[ 1 ];
 };
 typedef struct fd_strmk_txn_msg fd_strmk_txn_msg_t;
+
+struct fd_strmk_fec_msg {
+  ulong              slot;
+  fd_accdb_fork_id_t parent_fork_id;
+  int                first;
+  int                eob;
+  uchar              data[ FD_SHREDDER_NORMAL_FEC_SET_PAYLOAD_SZ ];
+};
+typedef struct fd_strmk_fec_msg fd_strmk_fec_msg_t;
 
 /* fd_replay_final_cert carries the finalization cert parsed out of an
    Alpenglow block footer. */

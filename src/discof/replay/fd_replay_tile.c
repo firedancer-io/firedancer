@@ -3305,6 +3305,7 @@ try_advance_published_root( fd_replay_tile_t *  ctx,
     if( FD_UNLIKELY( !ctx->strmk.stopping &&
                      snapshot_due_for_root( ctx, published_root_block_height, target_bank->f.slot, consensus_root_block_height, consensus_root_block_height, &incremental, &block_height ) ) ) {
       fd_stem_publish( stem, ctx->strmk_out->idx, REPLAY_SIG_STREAM_STOP, ctx->strmk_out->chunk, 0UL, 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
+      if( ctx->fec_out->idx!=ULONG_MAX ) fd_stem_publish( stem, ctx->fec_out->idx, REPLAY_SIG_STREAM_STOP, ctx->fec_out->chunk, 0UL, 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
       ctx->strmk.stopping          = 1;
       ctx->strmk.snap_incremental  = !!incremental;
       ctx->strmk.snap_block_height = block_height;
@@ -3942,6 +3943,18 @@ process_rotor_fec( fd_replay_tile_t       * ctx,
 
   /* For leader FECs, don't insert the FEC into the scheduler. */
   if( FD_UNLIKELY( fec->is_leader ) ) {
+    if( FD_UNLIKELY( ctx->fec_out->idx!=ULONG_MAX ) ) {
+      fd_strmk_fec_msg_t * strmk_msg = fd_chunk_to_laddr( ctx->fec_out->mem, ctx->fec_out->chunk );
+      ulong                sz        = offsetof( fd_strmk_fec_msg_t, data )+store_fec->data_sz;
+      FD_TEST( store_fec->data_sz<=FD_SHREDDER_NORMAL_FEC_SET_PAYLOAD_SZ );
+      strmk_msg->slot           = fec->slot;
+      strmk_msg->parent_fork_id = ctx->leader_bank->parent_accdb_fork_id;
+      strmk_msg->first          = fec->fec_set_idx==fec->update_parent_fec_idx;
+      strmk_msg->eob            = !!fec->data_complete;
+      fd_memcpy( strmk_msg->data, data_view->data, store_fec->data_sz );
+      fd_stem_publish( stem, ctx->fec_out->idx, REPLAY_SIG_STREAM_FEC, ctx->fec_out->chunk, sz, 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
+      ctx->fec_out->chunk = fd_dcache_compact_next( ctx->fec_out->chunk, sz, ctx->fec_out->chunk0, ctx->fec_out->wmark );
+    }
     fd_store_fec_data_view_release( ctx->store, data_view );
     return;
   }
@@ -4995,6 +5008,7 @@ unprivileged_init( fd_topo_t const *      topo,
   *ctx->rotor_out  = out1( topo, tile, "replay_repair" );
   *ctx->snapmk_out = out1( topo, tile, "replay_snapmk" ); FD_TEST( ctx->snapmk.supported == (ctx->snapmk_out->idx!=ULONG_MAX) );
   *ctx->strmk_out  = out1( topo, tile, "replay_strmk"  ); FD_TEST( ctx->strmk.supported  == (ctx->strmk_out->idx!=ULONG_MAX)  );
+  *ctx->fec_out    = out1( topo, tile, "replay_fec"    );
 
   ctx->exec_cnt = 0UL;
   for( ulong i=0UL; i<FD_SCHED_MAX_EXEC_TILE_CNT; i++ ) ctx->exec_out[ i ].idx = ULONG_MAX;
