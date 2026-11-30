@@ -146,7 +146,9 @@
    The callback should return 1 if the fragment was not fully processed
    and should be returned to the stem for further processing, or 0 if
    the fragment was fully processed and the consumer link should be
-   advanced.
+   advanced.  FD_STEM_FRAG_BLOCKED also keeps the frag, and lets a
+   parking stem treat the in as idle until it makes progress elsewhere
+   (see fd_stem.h).
 
       AFTER_FRAG
    Is called immediately after the DURING_FRAG, along with an additional
@@ -270,11 +272,23 @@ STEM_(out_publish)( fd_stem_sleep_t const * sleep,
   if( sleep->shmem ) __atomic_store_n( &sleep->shmem->seq_mirror[ sleep->out_link_id[ out_idx ] ], seq, __ATOMIC_RELEASE );
 }
 
+/* STEM_(in_blocked) is 1 if in's head frag is the one marked blocked
+   (FD_STEM_FRAG_BLOCKED). */
+
+static inline int
+STEM_(in_blocked)( fd_stem_tile_in_t const * in,
+                   ulong                     blocked_in,
+                   ulong                     blocked_seq ) {
+  return (in->idx==blocked_in) & (in->seq==blocked_seq);
+}
+
 static inline int
 STEM_(park)( STEM_CALLBACK_CONTEXT_TYPE * ctx,
              fd_stem_sleep_t const *      sleep,
              fd_stem_tile_in_t *          in,
              ulong                        in_cnt,
+             ulong                        blocked_in,
+             ulong                        blocked_seq,
              fd_frag_meta_t **            out_mcache,
              ulong                        out_cnt,
              ulong const *                out_seq,
@@ -292,7 +306,9 @@ STEM_(park)( STEM_CALLBACK_CONTEXT_TYPE * ctx,
 
   if( FD_LIKELY( !backpressured ) ) {
     for( ulong i=0UL; i<in_cnt; i++ ) {
-      /* If there's a frag to read on some in, then we don't park. */
+      /* If there's a frag to read on some in, then we don't park.  A
+         blocked head is not one. */
+      if( FD_UNLIKELY( STEM_(in_blocked)( &in[ i ], blocked_in, blocked_seq ) ) ) continue;
       if( FD_UNLIKELY( fd_seq_diff( in[ i ].seq, fd_frag_meta_seq_query( in[ i ].mline ) )<=0L ) ) return 0;
     }
   }
@@ -310,7 +326,10 @@ STEM_(park)( STEM_CALLBACK_CONTEXT_TYPE * ctx,
   }
 
 #ifdef STEM_CALLBACK_PREVENT_PARK
-  if( FD_UNLIKELY( STEM_CALLBACK_PREVENT_PARK( ctx ) ) ) return 0;
+  /* The veto is for idle parks.  Backpressured, it cannot clear before
+     credits return (after_credit doesn't run), and the park is how a
+     credit return gets seen.  Still called for its side effects. */
+  if( FD_UNLIKELY( STEM_CALLBACK_PREVENT_PARK( ctx ) && !backpressured ) ) return 0;
 #endif
 
 #ifdef STEM_CALLBACK_SHOULD_SHUTDOWN
@@ -360,6 +379,12 @@ STEM_(park)( STEM_CALLBACK_CONTEXT_TYPE * ctx,
     for( ulong i=0UL; i<in_cnt; i++ ) {
       ulong snap = in[ i ].seq;
       if( FD_UNLIKELY( backpressured ) ) snap = __atomic_load_n( &sleep->shmem->seq_mirror[ sleep->in_link_id[ in[ i ].idx ] ], __ATOMIC_ACQUIRE );
+      else if( FD_UNLIKELY( STEM_(in_blocked)( &in[ i ], blocked_in, blocked_seq ) ) ) {
+        /* The sweep must not wake us for the blocked frag or the
+           backlog already mirrored behind it */
+        ulong mirror = __atomic_load_n( &sleep->shmem->seq_mirror[ sleep->in_link_id[ in[ i ].idx ] ], __ATOMIC_ACQUIRE );
+        snap = fd_seq_gt( mirror, snap+1UL ) ? mirror : snap+1UL;
+      }
       sleep->shmem->seq_snap[ sleep->tile_id ][ in[ i ].idx ] = snap;
     }
     if( FD_UNLIKELY( backpressured ) ) __atomic_fetch_or( &sleep->shmem->credit_bits[ my_w ], my_bit, __ATOMIC_SEQ_CST );
@@ -385,7 +410,7 @@ STEM_(park)( STEM_CALLBACK_CONTEXT_TYPE * ctx,
   int pending = 0;
   if( FD_LIKELY( parked && !backpressured ) ) {
     for( ulong i=0UL; i<in_cnt; i++ ) {
-      pending |= fd_seq_diff( in[ i ].seq, fd_frag_meta_seq_query( in[ i ].mline ) )<=0L;
+      pending |= ( fd_seq_diff( in[ i ].seq, fd_frag_meta_seq_query( in[ i ].mline ) )<=0L ) & !STEM_(in_blocked)( &in[ i ], blocked_in, blocked_seq );
     }
   } else if( FD_LIKELY( parked ) ) {
     /* a credit return between the caller's snapshot and the credit
@@ -478,11 +503,33 @@ STEM_(cr_refresh)( ulong             out_cnt,
   }
 }
 
+/* STEM_(cons_reload) loads every consumer's fseq into cons_seq, as the
+   consumer housekeeping events do one at a time. */
+
+static inline void
+STEM_(cons_reload)( STEM_CALLBACK_CONTEXT_TYPE * ctx,
+                    ulong                        cons_cnt,
+                    ulong const **               cons_fseq,
+                    ulong *                      cons_seq,
+                    ulong const *                cons_out,
+                    ulong const *                out_seq ) {
+  (void)ctx; (void)cons_out; (void)out_seq;
+  for( ulong cons_idx=0UL; cons_idx<cons_cnt; cons_idx++ ) {
+    ulong this_cons_seq = __atomic_load_n( cons_fseq[ cons_idx ], __ATOMIC_ACQUIRE );
+    cons_seq[ cons_idx ] = this_cons_seq;
+#ifdef STEM_CALLBACK_RECV_CREDIT
+    STEM_CALLBACK_RECV_CREDIT( ctx, cons_out[ cons_idx ], out_seq[ cons_out[ cons_idx ] ], this_cons_seq );
+#endif
+  }
+}
+
 static inline void
 STEM_(park_attempt)( STEM_CALLBACK_CONTEXT_TYPE * ctx,
                      fd_stem_sleep_t const *      cfg,
                      fd_stem_tile_in_t *          in,
                      ulong                        in_cnt,
+                     ulong *                      blocked_in,
+                     ulong                        blocked_seq,
                      fd_frag_meta_t **            out_mcache,
                      ulong                        out_cnt,
                      ulong const *                out_depth,
@@ -510,9 +557,10 @@ STEM_(park_attempt)( STEM_CALLBACK_CONTEXT_TYPE * ctx,
                      ulong                        regime,
                      int                          backpressured,
                      long                         deadline_hint ) {
-  int slept = STEM_(park)( ctx, cfg, in, in_cnt, out_mcache, out_cnt, out_seq, out_seq_pub, cons_cnt, cons_fseq, cons_seq,
+  int slept = STEM_(park)( ctx, cfg, in, in_cnt, *blocked_in, blocked_seq, out_mcache, out_cnt, out_seq, out_seq_pub, cons_cnt, cons_fseq, cons_seq,
                            backpressured, deadline_hint, cap_ticks, min_ticks, tick_per_ns, *now );
   if( FD_UNLIKELY( !slept ) ) return; /* found work */
+  *blocked_in = ULONG_MAX; /* retry the blocked frag after a park */
 
   long next   = fd_tickcount();
   long waited = next - *now;
@@ -525,13 +573,7 @@ STEM_(park_attempt)( STEM_CALLBACK_CONTEXT_TYPE * ctx,
        backpressure park is woken by the consumer's credit return, so
        reload regardless, and turn cons_seq into cr_avail now, or we
        re-park on the stale count until the timer. */
-    for( ulong cons_idx=0UL; cons_idx<cons_cnt; cons_idx++ ) {
-      ulong this_cons_seq = __atomic_load_n( cons_fseq[ cons_idx ], __ATOMIC_ACQUIRE );
-      cons_seq[ cons_idx ] = this_cons_seq;
-#ifdef STEM_CALLBACK_RECV_CREDIT
-      STEM_CALLBACK_RECV_CREDIT( ctx, cons_out[ cons_idx ], out_seq[ cons_out[ cons_idx ] ], this_cons_seq );
-#endif
-    }
+    STEM_(cons_reload)( ctx, cons_cnt, cons_fseq, cons_seq, cons_out, out_seq );
     if( FD_UNLIKELY( (*now-hk_due)>=0L ) ) {
       /* A lazy interval passed, full housekeeping is due now. */
       for( ulong k=0UL; k<event_cnt; k++ ) {
