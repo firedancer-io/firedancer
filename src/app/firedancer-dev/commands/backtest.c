@@ -17,6 +17,7 @@
 #include "../../shared/commands/watch/watch.h"
 #include "../../shared/fd_config.h" /* config_t */
 #include "../../shared/fd_config_json.h"
+#include "../../../disco/metrics/fd_metrics.h"
 #include "../../../disco/topo/fd_topob.h"
 #include "../../../disco/topo/fd_cpu_topo.h"
 #include "../../../util/pod/fd_pod_format.h"
@@ -40,6 +41,8 @@
 #include <stdlib.h> /* getenv */
 #include <unistd.h>
 #include <fcntl.h>
+
+extern int fd_log_private_restore_stderr;
 
 extern fd_topo_obj_callbacks_t * CALLBACKS[];
 fd_topo_run_tile_t fdctl_tile_run( fd_topo_tile_t const * tile );
@@ -103,6 +106,7 @@ backtest_topo( config_t * config ) {
 
   fd_topob_wksp( topo, "backt" );
   fd_topo_tile_t * backt_tile = fd_topob_tile( topo, "backt", "backt", "metric_in", NEXT_CPU, 0, 0, 0 );
+  backt_tile->allow_shutdown = 1;
 
   fd_topob_wksp( topo, "replay" );
   fd_topo_tile_t * replay_tile = fd_topob_tile( topo, "replay", "replay", "metric_in", NEXT_CPU, 1, 0, 0 );
@@ -544,21 +548,38 @@ backtest_cmd_fn( args_t *   args,
 
   args_t watch_args;
   int pipefd[2];
+  int term_stderr = -1;
   if( !args->backtest.no_watch ) {
     if( FD_UNLIKELY( pipe2( pipefd, O_NONBLOCK ) ) ) FD_LOG_ERR(( "pipe2() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
 
     watch_args.watch.drain_output_fd = pipefd[0];
     watch_args.watch.full = 1;
+
+    term_stderr = dup( STDERR_FILENO );
+    if( FD_UNLIKELY( -1==term_stderr ) ) FD_LOG_ERR(( "dup() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+    fd_log_private_restore_stderr = term_stderr;
+
     if( FD_UNLIKELY( -1==dup2( pipefd[ 1 ], STDERR_FILENO ) ) ) FD_LOG_ERR(( "dup2() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
     if( FD_UNLIKELY( -1==close( pipefd[1] ) ) ) FD_LOG_ERR(( "close() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
   }
 
   fd_topo_run_single_process( &config->topo, config->uid, config->gid, fdctl_tile_run );
   if( args->backtest.no_watch ) {
-    for(;;) pause();
+    volatile ulong const * backt_metrics = fd_metrics_tile( config->topo.tiles[ fd_topo_find_tile( &config->topo, "backt", 0UL ) ].metrics );
+    while( backt_metrics[ FD_METRICS_GAUGE_TILE_STATE_OFF ]!=2UL ) fd_log_sleep( (long)10e6 );
   } else {
     watch_cmd_fn( &watch_args, config );
+
+    if( FD_UNLIKELY( -1==dup2( term_stderr, STDERR_FILENO ) ) ) FD_LOG_ERR(( "dup2() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+    for(;;) {
+      uchar buf[ 4096 ];
+      long  n = read( pipefd[ 0 ], buf, sizeof(buf) );
+      if( n<=0L ) break;
+      ulong wsz;
+      fd_io_write( STDERR_FILENO, buf, (ulong)n, (ulong)n, &wsz );
+    }
   }
+  exit( 0 );
 }
 
 action_t fd_action_backtest = {
