@@ -2258,8 +2258,8 @@ test_callee_cu_exhaustion_during( fd_svm_mini_t * mini ) {
   }
 }
 
-/* Verify that post-CPI loads use the updated caller input-region bounds
-   after a callee shrinks an account. */
+/* Verify that CPI invalidates the caller input MRU cache so post-CPI
+   loads use the updated bounds after a callee shrinks an account. */
 static void
 test_cpi_caller_input_bounds_after_shrink( fd_svm_mini_t * mini ) {
   uchar sys_mem[ FD_SBPF_SYSCALLS_FOOTPRINT ] __attribute__((aligned(FD_SBPF_SYSCALLS_ALIGN)));
@@ -2299,7 +2299,7 @@ test_cpi_caller_input_bounds_after_shrink( fd_svm_mini_t * mini ) {
 
       short post_off = (short)( 88 + (oob_after_shrink ? 16 : 8) );
       ulong caller_prog[] = {
-        /* 1. Pre-CPI load at data+32 is within the original 64-byte region */
+        /* 1. Pre-CPI load at data+32 caches the original 64-byte region */
         fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 6UL, 0UL, 0, 4U  ),
         fd_vm_instr( FD_SBPF_OP_LSH64_IMM, 6UL, 0UL, 0, 32U ),
         fd_vm_instr( FD_SBPF_OP_LDXDW,     7UL, 6UL, 88 + 32, 0U ),

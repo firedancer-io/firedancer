@@ -171,52 +171,54 @@
     reg[10] += vm->stack_frame_sz;                                                                                \
   } while(0)
 
-/* Memory load/store templates.  Regions 0..3 use direct inline mappings;
-   input memory is resolved through the slow path. */
+/* Memory load/store templates.  Regions 0..4 share a unified 5-slot
+   inline TLB (slot 4 caches the active MRU input sub-region via
+   region_voff[4] and pre-biased region_haddr[4] = haddr - voff);
+   non-NULL haddr is guaranteed on the fast path. */
 
-# define INTERP_LD(opcode, sz, ld_fn)                                                    \
-  INTERP_INSTR_BEGIN(opcode) {                                                           \
-    ulong _vaddr  = REG_SRC + INS_OFF;                                                   \
-    ulong _region = _vaddr >> 32;                                                        \
-    ulong _offset = (ulong)(uint)_vaddr;                                                 \
-    ulong _haddr;                                                                        \
-    if( FD_LIKELY( _region<4UL && _offset+(sz)<=(ulong)vm->region_ld_sz[ _region ] ) ) { \
-      _haddr = vm->region_haddr[ _region ] + _offset;                                    \
-    } else {                                                                             \
-      _haddr = fd_vm_mem_haddr_ld_slow( vm, _vaddr, (sz) );                              \
-      if( FD_UNLIKELY( !_haddr ) ) goto sigsegv;                                         \
-    }                                                                                    \
-    REG_DST = ld_fn( _haddr );                                                           \
+# define INTERP_LD(opcode, sz, ld_fn)                                                                                                \
+  INTERP_INSTR_BEGIN(opcode) {                                                                                                       \
+    ulong _vaddr  = REG_SRC + INS_OFF;                                                                                               \
+    ulong _region = _vaddr >> 32;                                                                                                    \
+    ulong _offset = (ulong)(uint)_vaddr;                                                                                             \
+    ulong _haddr;                                                                                                                    \
+    if( FD_LIKELY( _region<5UL && (ulong)((uint)_offset - vm->region_voff[ _region ])+(sz)<=(ulong)vm->region_ld_sz[ _region ] ) ) { \
+      _haddr = vm->region_haddr[ _region ] + _offset;                                                                                \
+    } else {                                                                                                                         \
+      _haddr = fd_vm_mem_haddr_ld_slow( vm, _vaddr, (sz) );                                                                          \
+      if( FD_UNLIKELY( !_haddr ) ) goto sigsegv;                                                                                     \
+    }                                                                                                                                \
+    REG_DST = ld_fn( _haddr );                                                                                                       \
   } INTERP_INSTR_END
 
-# define INTERP_ST_IMM(opcode, sz, st_fn, val_expr)                                      \
-  INTERP_INSTR_BEGIN(opcode) {                                                           \
-    ulong _vaddr  = REG_DST + INS_OFF;                                                   \
-    ulong _region = _vaddr >> 32;                                                        \
-    ulong _offset = (ulong)(uint)_vaddr;                                                 \
-    ulong _haddr;                                                                        \
-    if( FD_LIKELY( _region<4UL && _offset+(sz)<=(ulong)vm->region_st_sz[ _region ] ) ) { \
-      _haddr = vm->region_haddr[ _region ] + _offset;                                    \
-    } else {                                                                             \
-      _haddr = fd_vm_mem_haddr_st_slow( vm, _vaddr, (sz) );                              \
-      if( FD_UNLIKELY( !_haddr ) ) goto sigsegv;                                         \
-    }                                                                                    \
-    st_fn( _haddr, (val_expr) );                                                         \
+# define INTERP_ST_IMM(opcode, sz, st_fn, val_expr)                                                                                  \
+  INTERP_INSTR_BEGIN(opcode) {                                                                                                       \
+    ulong _vaddr  = REG_DST + INS_OFF;                                                                                               \
+    ulong _region = _vaddr >> 32;                                                                                                    \
+    ulong _offset = (ulong)(uint)_vaddr;                                                                                             \
+    ulong _haddr;                                                                                                                    \
+    if( FD_LIKELY( _region<5UL && (ulong)((uint)_offset - vm->region_voff[ _region ])+(sz)<=(ulong)vm->region_st_sz[ _region ] ) ) { \
+      _haddr = vm->region_haddr[ _region ] + _offset;                                                                                \
+    } else {                                                                                                                         \
+      _haddr = fd_vm_mem_haddr_st_slow( vm, _vaddr, (sz) );                                                                          \
+      if( FD_UNLIKELY( !_haddr ) ) goto sigsegv;                                                                                     \
+    }                                                                                                                                \
+    st_fn( _haddr, (val_expr) );                                                                                                     \
   } INTERP_INSTR_END
 
-# define INTERP_ST_REG(opcode, sz, st_fn, cast_t)                                        \
-  INTERP_INSTR_BEGIN(opcode) {                                                           \
-    ulong _vaddr  = REG_DST + INS_OFF;                                                   \
-    ulong _region = _vaddr >> 32;                                                        \
-    ulong _offset = (ulong)(uint)_vaddr;                                                 \
-    ulong _haddr;                                                                        \
-    if( FD_LIKELY( _region<4UL && _offset+(sz)<=(ulong)vm->region_st_sz[ _region ] ) ) { \
-      _haddr = vm->region_haddr[ _region ] + _offset;                                    \
-    } else {                                                                             \
-      _haddr = fd_vm_mem_haddr_st_slow( vm, _vaddr, (sz) );                              \
-      if( FD_UNLIKELY( !_haddr ) ) goto sigsegv;                                         \
-    }                                                                                    \
-    st_fn( _haddr, (cast_t)REG_SRC );                                                    \
+# define INTERP_ST_REG(opcode, sz, st_fn, cast_t)                                                                                    \
+  INTERP_INSTR_BEGIN(opcode) {                                                                                                       \
+    ulong _vaddr  = REG_DST + INS_OFF;                                                                                               \
+    ulong _region = _vaddr >> 32;                                                                                                    \
+    ulong _offset = (ulong)(uint)_vaddr;                                                                                             \
+    ulong _haddr;                                                                                                                    \
+    if( FD_LIKELY( _region<5UL && (ulong)((uint)_offset - vm->region_voff[ _region ])+(sz)<=(ulong)vm->region_st_sz[ _region ] ) ) { \
+      _haddr = vm->region_haddr[ _region ] + _offset;                                                                                \
+    } else {                                                                                                                         \
+      _haddr = fd_vm_mem_haddr_st_slow( vm, _vaddr, (sz) );                                                                          \
+      if( FD_UNLIKELY( !_haddr ) ) goto sigsegv;                                                                                     \
+    }                                                                                                                                \
+    st_fn( _haddr, (cast_t)REG_SRC );                                                                                                \
   } INTERP_INSTR_END
 
 /* Instruction that executes stmt without changing control flow */
