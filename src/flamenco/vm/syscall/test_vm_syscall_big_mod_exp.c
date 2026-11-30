@@ -16,24 +16,19 @@
    The math itself is covered exhaustively by ballet's test_big_mod_exp. */
 
 static int
-syscall_registered( fd_sbpf_syscalls_t * syscalls,
-                    char const *         name ) {
-  ulong key = (ulong)fd_murmur3_32( name, strlen( name ), 0U );
-  return fd_sbpf_syscalls_query( syscalls, key, NULL )!=NULL;
+syscall_registered( fd_features_t const * features,
+                    char const *          name ) {
+  uint key = fd_murmur3_32( name, strlen( name ), 0U );
+  return !!fd_vm_syscall_query( key, fd_vm_syscall_set( 1UL, features, 0 ) );
 }
 
 static void
 test_feature_disabled( void ) {
-  fd_sbpf_syscalls_t _syscalls[ 1UL<<FD_SBPF_SYSCALLS_LG_SLOT_CNT ] = {0};
-  fd_sbpf_syscalls_t * syscalls = fd_sbpf_syscalls_join( fd_sbpf_syscalls_new( _syscalls ) );
-  FD_TEST( syscalls );
-
   fd_features_t features[1];
   memset( features, 0, sizeof(fd_features_t) );          /* all features active at slot>=0 ... */
   features->enable_big_mod_exp_syscall = ULONG_MAX;      /* ... except this one (disabled) */
 
-  FD_TEST( fd_vm_syscall_register_slot( syscalls, 1UL, features, 0 )==FD_VM_SUCCESS );
-  FD_TEST( !syscall_registered( syscalls, "sol_big_mod_exp" ) );
+  FD_TEST( !syscall_registered( features, "sol_big_mod_exp" ) );
 
   FD_LOG_NOTICE(( "ok: feature disabled -> sol_big_mod_exp NOT registered" ));
 }
@@ -41,14 +36,9 @@ test_feature_disabled( void ) {
 static void
 test_feature_enabled( fd_vm_t * vm ) {
   /* (a) gate on -> registered */
-  fd_sbpf_syscalls_t _syscalls[ 1UL<<FD_SBPF_SYSCALLS_LG_SLOT_CNT ] = {0};
-  fd_sbpf_syscalls_t * syscalls = fd_sbpf_syscalls_join( fd_sbpf_syscalls_new( _syscalls ) );
-  FD_TEST( syscalls );
-
   fd_features_t features[1];
   memset( features, 0, sizeof(fd_features_t) );          /* enable_big_mod_exp_syscall = 0 -> active */
-  FD_TEST( fd_vm_syscall_register_slot( syscalls, 1UL, features, 0 )==FD_VM_SUCCESS );
-  FD_TEST( syscall_registered( syscalls, "sol_big_mod_exp" ) );
+  FD_TEST( syscall_registered( features, "sol_big_mod_exp" ) );
 
   /* (b) end-to-end: 5^2 mod 7 = 4 (little-endian, 1-byte operands).
      BigModExpParams (6 little-endian u64): base ptr, base_len, exp ptr,
@@ -348,7 +338,7 @@ main( int     argc,
   int vm_ok = !!fd_vm_init(
       vm, instr_ctx, FD_VM_HEAP_DEFAULT, FD_VM_COMPUTE_UNIT_LIMIT,
       rodata, rodata_sz, NULL, 0UL, 0UL, 0UL, 0UL, NULL,
-      TEST_VM_DEFAULT_SBPF_VERSION, NULL, NULL, sha,
+      TEST_VM_DEFAULT_SBPF_VERSION, NULL, sha,
       NULL, 0U, NULL, 0,
       0, (ulong[ FD_VM_REG_CNT ]){ 0 } );
   FD_TEST( vm_ok );

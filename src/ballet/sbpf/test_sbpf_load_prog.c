@@ -13,16 +13,6 @@
 #include <sys/stat.h>
 #include <unistd.h> /* close */
 
-uint const _syscalls[] = {
-  0xb6fc1a11, 0x686093bb, 0x207559bd, 0x5c2a3178, 0x52ba5096,
-  0x7ef088ca, 0x9377323c, 0x48504a38, 0x11f49d86, 0xd7793abb,
-  0x17e40350, 0x174c5122, 0xaa2607ca, 0xdd1c41a6, 0xd56b5fe9,
-  0x23a29a61, 0x3b97b73c, 0xbf7188f6, 0x717cc4a3, 0x434371f8,
-  0x5fdcde31, 0x3770fb22, 0xa22b9c85, 0xd7449092, 0x83f00e8f,
-  0xa226d3eb, 0x5d2245e4, 0x7317b434, 0xadb8efc8, 0x85532d94,
-  0U
-};
-
 int
 main( int     argc,
       char ** argv ) {
@@ -92,17 +82,11 @@ main( int     argc,
   fd_sbpf_program_t * prog = fd_sbpf_program_new( prog_buf, &elf_info, rodata );
   FD_TEST( prog );
 
-  fd_sbpf_syscalls_t * syscalls = fd_sbpf_syscalls_new(
-      aligned_alloc( fd_sbpf_syscalls_align(), fd_sbpf_syscalls_footprint() ) );
-  FD_TEST( syscalls );
 
   /* Load and reloc program */
 
-  for( uint const * x = _syscalls; *x; x++ )
-    fd_sbpf_syscalls_insert( syscalls, (ulong)*x );
-
   void * scratch = malloc( bin_sz );
-  int load_err = fd_sbpf_program_load( prog, bin_buf, bin_sz, syscalls, &config, scratch, bin_sz );
+  int load_err = fd_sbpf_program_load( prog, bin_buf, bin_sz, FD_SBPF_SYSCALL_ALL, &config, scratch, bin_sz );
 
   /* Undo calldest hashing */
 
@@ -143,7 +127,6 @@ main( int     argc,
   free( scratch );
   free( bin_buf  );
   free( prog_buf );
-  free( fd_sbpf_syscalls_delete( syscalls ) );
 
   if( FD_UNLIKELY( 0!=fclose( bin_file ) ) ) FD_LOG_WARNING(( "fclose() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
 

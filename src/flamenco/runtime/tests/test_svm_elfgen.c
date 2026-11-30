@@ -29,12 +29,8 @@ test_elfgen_roundtrip( uchar const * text,
       &info, rodata_buf );
   FD_TEST( prog );
 
-  fd_sbpf_syscalls_t * syscalls = fd_sbpf_syscalls_new(
-      fd_scratch_alloc( fd_sbpf_syscalls_align(), fd_sbpf_syscalls_footprint() ) );
-  FD_TEST( syscalls );
-
   void * scratch = fd_scratch_alloc( 1UL, info.bin_sz );
-  err = fd_sbpf_program_load( prog, elf, elf_sz, syscalls, &config, scratch, info.bin_sz );
+  err = fd_sbpf_program_load( prog, elf, elf_sz, 0U, &config, scratch, info.bin_sz );
   FD_TEST( err==0 );
 
   FD_TEST( prog->info.text_cnt == text_sz/8UL );

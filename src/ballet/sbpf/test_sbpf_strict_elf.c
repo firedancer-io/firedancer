@@ -46,12 +46,10 @@ peek_and_load( uchar * bin, ulong bin_sz ) {
   fd_sbpf_program_t * prog = fd_sbpf_program_new(
     fd_scratch_alloc( fd_sbpf_program_align(), fd_sbpf_program_footprint( &info ) ),
     &info, rodata );
-  fd_sbpf_syscalls_t * syscalls = fd_sbpf_syscalls_new(
-    fd_scratch_alloc( fd_sbpf_syscalls_align(), fd_sbpf_syscalls_footprint() ) );
 
   fd_sbpf_loader_config_t cfg = { .sbpf_min_version = FD_SBPF_V3,
                                   .sbpf_max_version = FD_SBPF_V3 };
-  FD_TEST( fd_sbpf_program_load( prog, bin, bin_sz, syscalls, &cfg, NULL, 0UL )
+  FD_TEST( fd_sbpf_program_load( prog, bin, bin_sz, 0U, &cfg, NULL, 0UL )
            == FD_SBPF_ELF_SUCCESS );
   return prog;
 }

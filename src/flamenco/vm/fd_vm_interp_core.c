@@ -360,8 +360,7 @@ interp_dispatch:
 
   INTERP_BRANCH_BEGIN(0x85) { /* CALL_IMM */
     uint imm = INS_IMM;
-    /* Note: imm is uint so (ulong)imm <= UINT_MAX < fd_sbpf_syscalls_key_null() (ULONG_MAX). */
-    fd_sbpf_syscalls_t const * syscall = fd_sbpf_syscalls_query_const( vm->syscalls, (ulong)imm, NULL );
+    fd_vm_syscall_t const * syscall = fd_vm_syscall_query( imm, vm->syscall_set );
     if( FD_LIKELY( !syscall ) ) {
       ulong target_pc;
       if( FD_UNLIKELY( imm==0x71e3cf81U ) ) { /* "entrypoint" */
@@ -391,7 +390,7 @@ interp_dispatch:
       INTERP_STACK_PUSH;
       pc = (ulong)target_pc_l - 1UL;
     } else if( src == 0UL ) {
-      fd_sbpf_syscalls_t const * syscall = fd_sbpf_syscalls_query_const( vm->syscalls, (ulong)imm, NULL );
+      fd_vm_syscall_t const * syscall = fd_vm_syscall_query( imm, vm->syscall_set );
       if( FD_UNLIKELY( !syscall ) ) goto sigillbr;
       INTERP_SYSCALL_EXEC;
     } else {

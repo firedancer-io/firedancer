@@ -18,7 +18,6 @@
   ( sizeof(fd_vm_t)                        /* _vm               */ +    \
     1000UL*sizeof(fd_vm_input_region_t)    /* input_mem_regions */ +    \
     256UL *sizeof(fd_vm_acc_region_meta_t) /* acc_region_metas  */ +    \
-    FD_SBPF_SYSCALLS_FOOTPRINT             /* syscalls_mem      */ +    \
     (64UL<<10)                             /* other frames      */ )
 
 FD_STATIC_ASSERT( FD_MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268*FD_BPF_EXECUTE_STACK_EST +

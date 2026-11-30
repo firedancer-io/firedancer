@@ -127,39 +127,92 @@ typedef int
                            ulong   arg3,
                            ulong   arg4 );
 
-/* fd_sbpf_syscalls_t maps syscall IDs => a name and a VM specific
-   context.  FIXME: THIS ALSO PROBABLY BELONGS IN FLAMENCO/VM */
+/* Syscall sets.  A syscall is callable iff its gate bit is in the set.
+   BASE is in every set. */
 
-#define FD_SBPF_SYSCALLS_LG_SLOT_CNT (7)
-#define FD_SBPF_SYSCALLS_SLOT_CNT    (1UL<<FD_SBPF_SYSCALLS_LG_SLOT_CNT)
+#define FD_SBPF_SYSCALL_BASE            (0x01U)
+#define FD_SBPF_SYSCALL_NODEPLOY        (0x02U) /* absent when deploying */
+#define FD_SBPF_SYSCALL_SHA512          (0x04U)
+#define FD_SBPF_SYSCALL_BIG_MOD_EXP     (0x08U)
+#define FD_SBPF_SYSCALL_ALL             (0x0fU)
 
-/* The syscalls map keys should technically be of type uint since they are
-   just murmur32 hashes. However, Agave's BTree allows the full range to be
-   used as a key [0, UINT_MAX]. So we need to define a wider key type to
-   allow for a NULL value that is outside this range. We use ulong here. */
+/* FD_SBPF_SYSCALLS lists all syscalls as
+   X( murmur3_32(name), name, VM handler, gate ).
+   FIXME: THIS ALSO PROBABLY BELONGS IN FLAMENCO/VM */
 
-struct fd_sbpf_syscalls {
-  ulong                  key;  /* Murmur3-32 hash of function name */
-  fd_sbpf_syscall_func_t func; /* Function pointer */
-  char const *           name; /* Infinite lifetime pointer to function name */
+#if FD_HAS_S2NBIGNUM
+#define FD_SBPF_SYSCALLS_BIG_MOD_EXP( X ) \
+  X( 0x780e4c15U, "sol_big_mod_exp", fd_vm_syscall_sol_big_mod_exp, FD_SBPF_SYSCALL_BIG_MOD_EXP )
+#else
+#define FD_SBPF_SYSCALLS_BIG_MOD_EXP( X )
+#endif
+
+#define FD_SBPF_SYSCALLS( X ) \
+  X( 0xb6fc1a11U, "abort",                                 fd_vm_syscall_abort,                                 FD_SBPF_SYSCALL_BASE            ) \
+  X( 0x686093bbU, "sol_panic_",                            fd_vm_syscall_sol_panic,                             FD_SBPF_SYSCALL_BASE            ) \
+  X( 0x83f00e8fU, "sol_alloc_free_",                       fd_vm_syscall_sol_alloc_free,                        FD_SBPF_SYSCALL_NODEPLOY        ) \
+  X( 0x207559bdU, "sol_log_",                              fd_vm_syscall_sol_log,                               FD_SBPF_SYSCALL_BASE            ) \
+  X( 0x5c2a3178U, "sol_log_64_",                           fd_vm_syscall_sol_log_64,                            FD_SBPF_SYSCALL_BASE            ) \
+  X( 0x52ba5096U, "sol_log_compute_units_",                fd_vm_syscall_sol_log_compute_units,                 FD_SBPF_SYSCALL_BASE            ) \
+  X( 0x7ef088caU, "sol_log_pubkey",                        fd_vm_syscall_sol_log_pubkey,                        FD_SBPF_SYSCALL_BASE            ) \
+  X( 0x9377323cU, "sol_create_program_address",            fd_vm_syscall_sol_create_program_address,            FD_SBPF_SYSCALL_BASE            ) \
+  X( 0x48504a38U, "sol_try_find_program_address",          fd_vm_syscall_sol_try_find_program_address,          FD_SBPF_SYSCALL_BASE            ) \
+  X( 0x11f49d86U, "sol_sha256",                            fd_vm_syscall_sol_sha256,                            FD_SBPF_SYSCALL_BASE            ) \
+  X( 0xd7793abbU, "sol_keccak256",                         fd_vm_syscall_sol_keccak256,                         FD_SBPF_SYSCALL_BASE            ) \
+  X( 0x17e40350U, "sol_secp256k1_recover",                 fd_vm_syscall_sol_secp256k1_recover,                 FD_SBPF_SYSCALL_BASE            ) \
+  X( 0x9229cdccU, "sol_sha512",                            fd_vm_syscall_sol_sha512,                            FD_SBPF_SYSCALL_SHA512          ) \
+  X( 0xd56b5fe9U, "sol_get_clock_sysvar",                  fd_vm_syscall_sol_get_clock_sysvar,                  FD_SBPF_SYSCALL_BASE            ) \
+  X( 0x23a29a61U, "sol_get_epoch_schedule_sysvar",         fd_vm_syscall_sol_get_epoch_schedule_sysvar,         FD_SBPF_SYSCALL_BASE            ) \
+  X( 0xbf7188f6U, "sol_get_rent_sysvar",                   fd_vm_syscall_sol_get_rent_sysvar,                   FD_SBPF_SYSCALL_BASE            ) \
+  X( 0x188a0031U, "sol_get_last_restart_slot",             fd_vm_syscall_sol_get_last_restart_slot_sysvar,      FD_SBPF_SYSCALL_BASE            ) \
+  X( 0x13c1b505U, "sol_get_sysvar",                        fd_vm_syscall_sol_get_sysvar,                        FD_SBPF_SYSCALL_BASE            ) \
+  X( 0x5be92f4aU, "sol_get_epoch_stake",                   fd_vm_syscall_sol_get_epoch_stake,                   FD_SBPF_SYSCALL_BASE            ) \
+  X( 0x717cc4a3U, "sol_memcpy_",                           fd_vm_syscall_sol_memcpy,                            FD_SBPF_SYSCALL_BASE            ) \
+  X( 0x434371f8U, "sol_memmove_",                          fd_vm_syscall_sol_memmove,                           FD_SBPF_SYSCALL_BASE            ) \
+  X( 0x5fdcde31U, "sol_memcmp_",                           fd_vm_syscall_sol_memcmp,                            FD_SBPF_SYSCALL_BASE            ) \
+  X( 0x3770fb22U, "sol_memset_",                           fd_vm_syscall_sol_memset,                            FD_SBPF_SYSCALL_BASE            ) \
+  X( 0xa22b9c85U, "sol_invoke_signed_c",                   fd_vm_syscall_cpi_c,                                 FD_SBPF_SYSCALL_BASE            ) \
+  X( 0xd7449092U, "sol_invoke_signed_rust",                fd_vm_syscall_cpi_rust,                              FD_SBPF_SYSCALL_BASE            ) \
+  X( 0xa226d3ebU, "sol_set_return_data",                   fd_vm_syscall_sol_set_return_data,                   FD_SBPF_SYSCALL_BASE            ) \
+  X( 0x5d2245e4U, "sol_get_return_data",                   fd_vm_syscall_sol_get_return_data,                   FD_SBPF_SYSCALL_BASE            ) \
+  X( 0x7317b434U, "sol_log_data",                          fd_vm_syscall_sol_log_data,                          FD_SBPF_SYSCALL_BASE            ) \
+  X( 0xadb8efc8U, "sol_get_processed_sibling_instruction", fd_vm_syscall_sol_get_processed_sibling_instruction, FD_SBPF_SYSCALL_BASE            ) \
+  X( 0x85532d94U, "sol_get_stack_height",                  fd_vm_syscall_sol_get_stack_height,                  FD_SBPF_SYSCALL_BASE            ) \
+  X( 0xfdba2b3bU, "sol_get_epoch_rewards_sysvar",          fd_vm_syscall_sol_get_epoch_rewards_sysvar,          FD_SBPF_SYSCALL_BASE            ) \
+  X( 0xaa2607caU, "sol_curve_validate_point",              fd_vm_syscall_sol_curve_validate_point,              FD_SBPF_SYSCALL_BASE            ) \
+  X( 0xdd1c41a6U, "sol_curve_group_op",                    fd_vm_syscall_sol_curve_group_op,                    FD_SBPF_SYSCALL_BASE            ) \
+  X( 0x60a40880U, "sol_curve_multiscalar_mul",             fd_vm_syscall_sol_curve_multiscalar_mul,             FD_SBPF_SYSCALL_BASE            ) \
+  X( 0x080c98b0U, "sol_curve_decompress",                  fd_vm_syscall_sol_curve_decompress,                  FD_SBPF_SYSCALL_BASE            ) \
+  X( 0xf111a47eU, "sol_curve_pairing_map",                 fd_vm_syscall_sol_curve_pairing_map,                 FD_SBPF_SYSCALL_BASE            ) \
+  X( 0xae0c318bU, "sol_alt_bn128_group_op",                fd_vm_syscall_sol_alt_bn128_group_op,                FD_SBPF_SYSCALL_BASE            ) \
+  X( 0x334fd5edU, "sol_alt_bn128_compression",             fd_vm_syscall_sol_alt_bn128_compression,             FD_SBPF_SYSCALL_BASE            ) \
+  X( 0xc4947c21U, "sol_poseidon",                          fd_vm_syscall_sol_poseidon,                          FD_SBPF_SYSCALL_BASE            ) \
+  FD_SBPF_SYSCALLS_BIG_MOD_EXP( X )
+
+/* Syscall tables are perfect hash tables indexed by
+   FD_SBPF_SYSCALL_SLOT( key ).  Unused slots have a zero gate. */
+
+#define FD_SBPF_SYSCALL_SLOT_CNT    (128UL)
+#define FD_SBPF_SYSCALL_SLOT( key ) (((uint)(key)*0x780b25d9U)>>25)
+
+struct fd_sbpf_syscall {
+  uint key;  /* Murmur3-32 hash of function name */
+  uint gate; /* FD_SBPF_SYSCALL_* bit */
 };
 
-typedef struct fd_sbpf_syscalls fd_sbpf_syscalls_t;
+typedef struct fd_sbpf_syscall fd_sbpf_syscall_t;
 
-#define MAP_NAME              fd_sbpf_syscalls
-#define MAP_T                 fd_sbpf_syscalls_t
-#define MAP_HASH_T            ulong
-#define MAP_KEY_NULL          ULONG_MAX         /* Any number greater than UINT_MAX works */
-#define MAP_KEY_INVAL(k)      ( k > UINT_MAX )  /* Force keys to uint size */
-#define MAP_KEY_EQUAL(k0,k1)  (k0)==(k1)
-#define MAP_KEY_EQUAL_IS_SLOW 0
-#define MAP_KEY_HASH(k)       (k)
-#define MAP_MEMOIZE           0
-#define MAP_LG_SLOT_CNT       FD_SBPF_SYSCALLS_LG_SLOT_CNT
-#include "../../util/tmpl/fd_map.c"
+extern fd_sbpf_syscall_t const fd_sbpf_syscall_tbl[ FD_SBPF_SYSCALL_SLOT_CNT ];
 
-#define FD_SBPF_SYSCALLS_FOOTPRINT (sizeof(fd_sbpf_syscalls_t) * (1UL<<FD_SBPF_SYSCALLS_LG_SLOT_CNT))
-#define FD_SBPF_SYSCALLS_ALIGN     alignof(fd_sbpf_syscalls_t)
+/* fd_sbpf_syscall_test returns 1 if key is a syscall in set (bit-or of
+   FD_SBPF_SYSCALL_*) and 0 otherwise. */
+
+FD_FN_PURE static inline int
+fd_sbpf_syscall_test( uint key,
+                      uint set ) {
+  fd_sbpf_syscall_t const * e = fd_sbpf_syscall_tbl + FD_SBPF_SYSCALL_SLOT( key );
+  return (e->key==key) & !!(e->gate & set);
+}
 
 /* fd_sbpf_elf_info_t contains basic information extracted from an ELF
    binary. Indicates how much scratch memory and buffer size is required
@@ -336,9 +389,9 @@ fd_sbpf_program_new( void *                     prog_mem,
 
    Memory region [bin,bin+bin_sz) contains the ELF file to be loaded.
 
-   syscalls should be a pointer to a map of registered syscalls and
-   will be checked against when registering calldests for potential
-   symbol collisions.
+   syscall_set is the set of available syscalls (bit-or of
+   FD_SBPF_SYSCALL_*) and will be checked against when registering
+   calldests for potential symbol collisions.
 
    scratch should be a pointer to a scratch area with size scratch_sz,
    used to allocate a temporary buffer for the parsed rodata sections
@@ -357,7 +410,7 @@ int
 fd_sbpf_program_load( fd_sbpf_program_t *             prog,
                       void const *                    bin,
                       ulong                           bin_sz,
-                      fd_sbpf_syscalls_t *            syscalls,
+                      uint                            syscall_set,
                       fd_sbpf_loader_config_t const * config,
                       void *                          scratch,
                       ulong                           scratch_sz );

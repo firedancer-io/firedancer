@@ -6,29 +6,20 @@
 #include "../../log_collector/fd_log_collector.h"
 #include "../program/fd_bpf_loader_serialization.h"
 #include "../../../ballet/sbpf/fd_sbpf_loader.h"
+#include "../../../ballet/murmur3/fd_murmur3.h"
 #include "../../vm/fd_vm.h"
 #include "../../vm/fd_vm_private.h"
 #include "generated/vm.pb.h"
 #include "generated/vm_serialization.pb.h"
 #include "../fd_bank.h"
 
-static fd_sbpf_syscalls_t *
-fd_solfuzz_vm_syscall_lookup_func( fd_sbpf_syscalls_t * syscalls,
-                                   const char *         syscall_name,
-                                   size_t               len) {
-  ulong i;
-
-  if (!syscall_name) return NULL;
-
-  for (i = 0; i < fd_sbpf_syscalls_slot_cnt(); ++i) {
-    if (!fd_sbpf_syscalls_key_inval(syscalls[i].key) && syscalls[i].name && strlen(syscalls[i].name) == len) {
-      if (!memcmp(syscalls[i].name, syscall_name, len)) {
-        return syscalls + i;
-      }
-    }
-  }
-
-  return NULL;
+static fd_vm_syscall_t const *
+fd_solfuzz_vm_syscall_lookup_func( const char * syscall_name,
+                                   size_t       len ) {
+  if( !syscall_name ) return NULL;
+  fd_vm_syscall_t const * syscall = fd_vm_syscall_query( fd_murmur3_32( syscall_name, len, 0U ), FD_SBPF_SYSCALL_ALL );
+  if( !syscall || strlen( syscall->name )!=len || memcmp( syscall->name, syscall_name, len ) ) return NULL;
+  return syscall;
 }
 
 static ulong
@@ -114,8 +105,6 @@ fd_solfuzz_pb_syscall_run( fd_solfuzz_runner_t * runner,
   fd_spad_t * spad = runner->spad;
   fd_sha256_t _sha[1];
   fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
-  fd_sbpf_syscalls_t * syscalls = fd_sbpf_syscalls_new( fd_spad_alloc_check( spad, fd_sbpf_syscalls_align(), fd_sbpf_syscalls_footprint() ) );
-  fd_vm_syscall_register_all( syscalls, 0 );
 
   /* Pull out the memory regions */
   if( !input->has_vm_ctx ) {
@@ -193,7 +182,6 @@ fd_solfuzz_pb_syscall_run( fd_solfuzz_runner_t * runner,
               0, // TODO
               NULL, // TODO
               input->vm_ctx.sbpf_version,
-              syscalls,
               NULL, // TODO
               sha,
               input_mem_regions,
@@ -234,7 +222,7 @@ fd_solfuzz_pb_syscall_run( fd_solfuzz_runner_t * runner,
 
   // Look up the syscall to execute
   char * syscall_name = (char *)input->syscall_invocation.function_name.bytes;
-  fd_sbpf_syscalls_t const * syscall = fd_solfuzz_vm_syscall_lookup_func(syscalls, syscall_name, input->syscall_invocation.function_name.size);
+  fd_vm_syscall_t const * syscall = fd_solfuzz_vm_syscall_lookup_func(syscall_name, input->syscall_invocation.function_name.size);
   if( !syscall ) {
     goto error;
   }
