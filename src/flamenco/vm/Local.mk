@@ -17,3 +17,7 @@ $(call run-unit-test,test_vm_instr)
 $(call make-unit-test,test_pointer_chase,test_pointer_chase,fd_util)
 $(call run-unit-test,test_pointer_chase)
 endif
+
+# Experiment: align loop headers (the shared dispatch block is one) so the dispatch
+# indirect jump lands at a fixed offset within its 64-byte line.
+$(OBJDIR)/obj/flamenco/vm/fd_vm_interp.o: CFLAGS+=-falign-loops=32
