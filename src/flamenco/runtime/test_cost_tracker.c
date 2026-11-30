@@ -1,102 +1,81 @@
 #include "fd_cost_tracker.h"
 #include "fd_slot_params.h"
-#include "../features/fd_features.h"
 #include "fd_runtime.h"
 #include <string.h>
 
 /* SIMD-525: verify fd_cost_tracker_init applies the per-regime
-   slot-params limits and the raise_block_limits_to_100m scaling, and
-   sets the per-regime data-size limit. */
+   slot-params limits and sets the per-regime data-size limit. */
 static void
 test_cost_tracker_init_reconciliation( fd_cost_tracker_t * ct ) {
-  ulong const   SLOT = 10UL; /* features with activation_slot 0 are active here */
-  fd_features_t f;
-
-  /* 400ms baseline, no features: table 60M / 24M / 100M. */
-  memset( &f, 0xFF, sizeof(f) );
-  fd_cost_tracker_init( ct, &f, &FD_SLOT_PARAMS_400MS, SLOT );
-  FD_TEST( ct->block_cost_limit  ==60000000UL  );
-  FD_TEST( ct->account_cost_limit==24000000UL  );
-  FD_TEST( ct->data_size_limit   ==100000000UL );
-
-  /* 400ms + raise_block_limits_to_100m: table scaled by 100/60 ->
-     100M / 40M. */
-  memset( &f, 0xFF, sizeof(f) );
-  f.raise_block_limits_to_100m = 0UL;
-  fd_cost_tracker_init( ct, &f, &FD_SLOT_PARAMS_400MS, SLOT );
+  /* 400ms: 100M / 40M / 100M. */
+  fd_cost_tracker_init( ct, &FD_SLOT_PARAMS_400MS );
   FD_TEST( ct->block_cost_limit  ==100000000UL );
   FD_TEST( ct->account_cost_limit==40000000UL  );
   FD_TEST( ct->data_size_limit   ==100000000UL );
 
-  /* 200ms + 100m: regime table scaled by 100/60 -> 50M / 20M / 50M. */
-  memset( &f, 0xFF, sizeof(f) );
-  f.raise_block_limits_to_100m = 0UL;
-  fd_cost_tracker_init( ct, &f, &FD_SLOT_PARAMS_200MS, SLOT );
-  FD_TEST( ct->block_cost_limit  ==50000000UL );
-  FD_TEST( ct->account_cost_limit==20000000UL );
-  FD_TEST( ct->data_size_limit   ==50000000UL );
-
-  /* 200ms, no 100m: regime table 30M / 12M / 50M (account = table
-     40%). */
-  memset( &f, 0xFF, sizeof(f) );
-  fd_cost_tracker_init( ct, &f, &FD_SLOT_PARAMS_200MS, SLOT );
-  FD_TEST( ct->block_cost_limit  ==30000000UL );
-  FD_TEST( ct->account_cost_limit==12000000UL );
-  FD_TEST( ct->data_size_limit   ==50000000UL );
-
-  /* 350ms + 100m: 52.5M*100/60=87.5M, 21M*100/60=35M, 87.5M. */
-  memset( &f, 0xFF, sizeof(f) );
-  f.raise_block_limits_to_100m = 0UL;
-  fd_cost_tracker_init( ct, &f, &FD_SLOT_PARAMS_350MS, SLOT );
+  /* 350ms: 87.5M / 35M / 87.5M. */
+  fd_cost_tracker_init( ct, &FD_SLOT_PARAMS_350MS );
   FD_TEST( ct->block_cost_limit  ==87500000UL );
   FD_TEST( ct->account_cost_limit==35000000UL );
   FD_TEST( ct->data_size_limit   ==87500000UL );
+
+  /* 300ms: 75M / 30M / 75M. */
+  fd_cost_tracker_init( ct, &FD_SLOT_PARAMS_300MS );
+  FD_TEST( ct->block_cost_limit  ==75000000UL );
+  FD_TEST( ct->account_cost_limit==30000000UL );
+  FD_TEST( ct->data_size_limit   ==75000000UL );
+
+  /* 250ms: 62.5M / 25M / 62.5M. */
+  fd_cost_tracker_init( ct, &FD_SLOT_PARAMS_250MS );
+  FD_TEST( ct->block_cost_limit  ==62500000UL );
+  FD_TEST( ct->account_cost_limit==25000000UL );
+  FD_TEST( ct->data_size_limit   ==62500000UL );
+
+  /* 200ms: 50M / 20M / 50M. */
+  fd_cost_tracker_init( ct, &FD_SLOT_PARAMS_200MS );
+  FD_TEST( ct->block_cost_limit  ==50000000UL );
+  FD_TEST( ct->account_cost_limit==20000000UL );
+  FD_TEST( ct->data_size_limit   ==50000000UL );
 }
 
 static void
 test_cost_tracker_block_limit( fd_cost_tracker_t * ct ) {
-  ulong const slot = 10UL;
-  fd_features_t f;
   static fd_txn_out_t txn_out = {0};
 
-  fd_features_disable_all( &f );
-  fd_cost_tracker_init( ct, &f, &FD_SLOT_PARAMS_400MS, slot );
+  fd_cost_tracker_init( ct, &FD_SLOT_PARAMS_400MS );
 
   FD_TEST( ct->block_cost == 0UL );
-  FD_TEST( ct->block_cost_limit == 60000000UL );
+  FD_TEST( ct->block_cost_limit == 100000000UL );
 
-  /* Multiple txns required because max add is 24M. Transaction 1: 24M */
-  txn_out.details.txn_cost.transaction.programs_execution_cost = 24000000U;
+  /* Multiple txns required because max add is 40M. Transaction 1: 40M */
+  txn_out.details.txn_cost.transaction.programs_execution_cost = 40000000U;
   int err = fd_cost_tracker_try_add_cost( ct, &txn_out );
   FD_TEST( err == FD_COST_TRACKER_SUCCESS );
-  FD_TEST( ct->block_cost == 24000000UL );
+  FD_TEST( ct->block_cost == 40000000UL );
 
-  /* Transaction 2: another 24M */
+  /* Transaction 2: another 40M */
   err = fd_cost_tracker_try_add_cost( ct, &txn_out );
   FD_TEST( err == FD_COST_TRACKER_SUCCESS );
-  FD_TEST( ct->block_cost == 48000000UL );
+  FD_TEST( ct->block_cost == 80000000UL );
 
-  /* Transaction 3: 12M, bringing the block exactly to 60M */
-  txn_out.details.txn_cost.transaction.programs_execution_cost = 12000000U;
+  /* Transaction 3: 20M, bringing the block exactly to 100M */
+  txn_out.details.txn_cost.transaction.programs_execution_cost = 20000000U;
   err = fd_cost_tracker_try_add_cost( ct, &txn_out );
   FD_TEST( err == FD_COST_TRACKER_SUCCESS );
-  FD_TEST( ct->block_cost == 60000000UL );
+  FD_TEST( ct->block_cost == 100000000UL );
 
   /* Transaction 4: 1 more CU should exceed the block limit */
   txn_out.details.txn_cost.transaction.programs_execution_cost = 1U;
   err = fd_cost_tracker_try_add_cost( ct, &txn_out );
   FD_TEST( err == FD_COST_TRACKER_ERROR_WOULD_EXCEED_BLOCK_MAX_LIMIT );
-  FD_TEST( ct->block_cost == 60000000UL );
+  FD_TEST( ct->block_cost == 100000000UL );
 }
 
 static void
 test_cost_tracker_account_limit( fd_cost_tracker_t * ct ) {
-  ulong const slot = 10UL;
-  fd_features_t f;
   static fd_txn_out_t txn_out = {0};
 
-  fd_features_enable_all( &f );
-  fd_cost_tracker_init( ct, &f, &FD_SLOT_PARAMS_400MS, slot );
+  fd_cost_tracker_init( ct, &FD_SLOT_PARAMS_400MS );
 
   ct->block_cost_limit  = 10000UL;
   ct->account_cost_limit = 1000UL;
@@ -117,12 +96,9 @@ test_cost_tracker_account_limit( fd_cost_tracker_t * ct ) {
 
 static void
 test_cost_tracker_txn_cost_sum( fd_cost_tracker_t * ct ) {
-  ulong const slot = 10UL;
-  fd_features_t f;
   static fd_txn_out_t txn_out = {0};
 
-  fd_features_enable_all( &f );
-  fd_cost_tracker_init( ct, &f, &FD_SLOT_PARAMS_400MS, slot );
+  fd_cost_tracker_init( ct, &FD_SLOT_PARAMS_400MS );
 
   ct->account_cost_limit = 1000UL;
   txn_out.details.txn_cost.transaction.signature_cost = 600U;
@@ -135,12 +111,9 @@ test_cost_tracker_txn_cost_sum( fd_cost_tracker_t * ct ) {
 
 static void
 test_cost_tracker_data_size_limit( fd_cost_tracker_t * ct ) {
-  ulong const slot = 10UL;
-  fd_features_t f;
   static fd_txn_out_t txn_out = {0};
 
-  fd_features_enable_all( &f );
-  fd_cost_tracker_init( ct, &f, &FD_SLOT_PARAMS_400MS, slot );
+  fd_cost_tracker_init( ct, &FD_SLOT_PARAMS_400MS );
   txn_out.details.txn_cost.transaction.allocated_accounts_data_size = ct->data_size_limit;
 
   int err = fd_cost_tracker_try_add_cost( ct, &txn_out );
@@ -155,12 +128,9 @@ test_cost_tracker_data_size_limit( fd_cost_tracker_t * ct ) {
 
 static void
 test_cost_tracker_rejection_non_mutating( fd_cost_tracker_t * ct ) {
-  ulong const slot = 10UL;
-  fd_features_t f;
   static fd_txn_out_t txn_out = {0};
 
-  fd_features_enable_all( &f );
-  fd_cost_tracker_init( ct, &f, &FD_SLOT_PARAMS_400MS, slot );
+  fd_cost_tracker_init( ct, &FD_SLOT_PARAMS_400MS );
   FD_TEST( ct->block_cost == 0UL );
 
   ct->block_cost_limit = 1000UL;
@@ -176,12 +146,9 @@ test_cost_tracker_rejection_non_mutating( fd_cost_tracker_t * ct ) {
 
 static void
 test_cost_tracker_multiple_accounts( fd_cost_tracker_t * ct ) {
-  ulong const slot = 10UL;
-  fd_features_t f;
   static fd_txn_out_t txn_out = {0};
 
-  fd_features_enable_all( &f );
-  fd_cost_tracker_init( ct, &f, &FD_SLOT_PARAMS_400MS, slot );
+  fd_cost_tracker_init( ct, &FD_SLOT_PARAMS_400MS );
 
   /* Set up two writable accounts */
   ct->account_cost_limit = 1000UL;

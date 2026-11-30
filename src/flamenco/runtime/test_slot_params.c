@@ -80,7 +80,7 @@ range_years( fd_slot_params_t const *    d,
     FD_TEST( params_eq( &_p, &(exp) ) );                                                        \
   } while( 0 )
 
-/* Cost-limit scaling now lives in fd_cost_tracker.c; exercised via
+/* Cost-limit initialization lives in fd_cost_tracker.c; exercised via
    fd_cost_tracker_init in test_cost_tracker.c. */
 
 static void
