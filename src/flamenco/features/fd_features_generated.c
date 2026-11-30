@@ -1708,7 +1708,7 @@ fd_feature_id_t const ids[] = {
                                  /* FKe75t4LXxGaQnVHdUKM6DSFifVVraGZ8LyNo7oPwy1Z */
     .name                      = "enable_get_epoch_stake_syscall",
     .implemented               = 1,
-    .cleaned_up                = 0,
+    .cleaned_up                = 1,
     .hardcode_for_fuzzing      = 1 },
 
   { .index                     = offsetof(fd_features_t, disable_account_loader_special_case)>>3,
