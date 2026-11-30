@@ -252,6 +252,7 @@ struct fd_topo_tile {
       ulong route_max;
       ulong route_peer_max;
       char  neigh_if[ 16 ];        /* neigh4 interface name */
+      int   iavf_active_backup;
       ulong neigh4_obj_id;         /* neigh4 hash map */
     } netlink;
 

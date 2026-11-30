@@ -89,7 +89,7 @@ populate_allowed_seccomp( fd_topo_t const *      topo,
   uint epoll_inner_fd = (uint)FD_WAKER_INNER_FD( tile->waker_client_idx );
   uint epoll_outer_fd = (uint)FD_WAKER_OUTER_FD;
 
-  populate_sock_filter_policy_netlink( out_cnt, out, (uint)fd_log_private_logfile_fd(), (uint)ctx->nl_monitor->fd, (uint)ctx->nl_req->fd, (uint)ctx->prober->sock_fd, epoll_inner_fd, epoll_outer_fd );
+  populate_sock_filter_policy_netlink( out_cnt, out, (uint)fd_log_private_logfile_fd(), (uint)ctx->nl_monitor->fd, (uint)ctx->nl_req->fd, (uint)ctx->nl_bond->fd, (uint)ctx->prober->sock_fd, epoll_inner_fd, epoll_outer_fd );
   return sock_filter_policy_netlink_instr_cnt;
 }
 
@@ -101,7 +101,7 @@ populate_allowed_fds( fd_topo_t const *      topo,
   fd_netlink_tile_ctx_t * ctx = fd_topo_obj_laddr( topo, tile->tile_obj_id );
   FD_TEST( ctx->magic==FD_NETLINK_TILE_CTX_MAGIC );
 
-  if( FD_UNLIKELY( out_fds_cnt<7UL ) ) FD_LOG_ERR(( "out_fds_cnt too low (%lu)", out_fds_cnt ));
+  if( FD_UNLIKELY( out_fds_cnt<7UL+(ulong)(ctx->nl_bond->fd>=0) ) ) FD_LOG_ERR(( "out_fds_cnt too low (%lu)", out_fds_cnt ));
 
   ulong out_cnt = 0UL;
   out_fds[ out_cnt++ ] = 2; /* stderr */
@@ -109,10 +109,25 @@ populate_allowed_fds( fd_topo_t const *      topo,
     out_fds[ out_cnt++ ] = fd_log_private_logfile_fd(); /* logfile */
   out_fds[ out_cnt++ ] = ctx->nl_monitor->fd;
   out_fds[ out_cnt++ ] = ctx->nl_req->fd;
+  if( ctx->nl_bond->fd>=0 ) out_fds[ out_cnt++ ] = ctx->nl_bond->fd;
   out_fds[ out_cnt++ ] = ctx->prober->sock_fd;
   out_fds[ out_cnt++ ] = FD_WAKER_OUTER_FD; /* waker outer epoll fd (rearm) */
   out_fds[ out_cnt++ ] = FD_WAKER_INNER_FD( tile->waker_client_idx ); /* waker inner epoll fd */
   return out_cnt;
+}
+
+static void
+bond_request( fd_netlink_tile_ctx_t * ctx ) {
+  struct {
+    struct nlmsghdr  nlh;
+    struct ifinfomsg ifi;
+  } req = {
+    .nlh = { .nlmsg_len=sizeof(req), .nlmsg_type=RTM_GETLINK, .nlmsg_flags=NLM_F_REQUEST, .nlmsg_seq=++ctx->nl_bond->seq },
+    .ifi = { .ifi_index=(int)ctx->neigh4_ifidx }
+  };
+  long n;
+  do { n = sendto( ctx->nl_bond->fd, &req, sizeof(req), 0, NULL, 0 ); } while( n<0 && errno==EINTR );
+  if( FD_UNLIKELY( n!=(long)sizeof(req) ) ) FD_LOG_ERR(( "Querying bond ifindex %u failed (%i-%s)", ctx->neigh4_ifidx, errno, fd_io_strerror( errno ) ));
 }
 
 static void
@@ -160,6 +175,23 @@ privileged_init( fd_topo_t const *      topo,
   struct epoll_event ev = { .events = EPOLLIN, .data.fd = ctx->nl_monitor->fd };
   if( FD_UNLIKELY( -1==epoll_ctl( FD_WAKER_INNER_FD( ctx->waker_client_idx ), EPOLL_CTL_ADD, ctx->nl_monitor->fd, &ev ) ) )
     FD_LOG_ERR(( "epoll_ctl(ADD,nl_monitor) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+
+  ctx->nl_bond->fd = -1;
+  if( tile->netlink.iavf_active_backup ) {
+    FD_TEST( fd_netlink_init( ctx->nl_bond, 0U ) );
+    sa.sanl.nl_groups = RTMGRP_LINK;
+    if( FD_UNLIKELY( bind( ctx->nl_bond->fd, &sa.sa, sizeof(sa.sanl) ) ) ) {
+      FD_LOG_ERR(( "Subscribing to bond notifications failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+    }
+    socklen_t addr_sz = sizeof(sa.sanl);
+    FD_TEST( !getsockname( ctx->nl_bond->fd, &sa.sa, &addr_sz ) );
+    ctx->bond_portid = sa.sanl.nl_pid;
+    ev.data.fd = ctx->nl_bond->fd;
+    FD_TEST( !epoll_ctl( FD_WAKER_INNER_FD( ctx->waker_client_idx ), EPOLL_CTL_ADD, ctx->nl_bond->fd, &ev ) );
+    ctx->bond_published_ifindex = UINT_MAX;
+    ctx->bond_resync = 1;
+    bond_request( ctx );
+  }
 }
 
 static void
@@ -417,6 +449,62 @@ during_housekeeping( fd_netlink_tile_ctx_t * ctx ) {
   }
 }
 
+/* bond_monitor_read coalesces link notifications into one publication.
+   After overflow, queued notifications can predate the lost change.
+   Wait for the reply to a fresh query before publishing again. */
+static int
+bond_monitor_read( fd_netlink_tile_ctx_t * ctx,
+                   fd_stem_context_t *     stem ) {
+  uint selected = ctx->bond_published_ifindex;
+  for( int i=0; i<16; i++ ) {
+    uchar buf[ 16384 ] __attribute__((aligned(4)));
+    long rem = recvfrom( ctx->nl_bond->fd, buf, sizeof(buf), MSG_DONTWAIT, NULL, NULL );
+    if( rem<0L ) {
+      if( errno==EAGAIN ) {
+        /* Linux clears netlink congestion when the receive queue empties. */
+        if( ctx->bond_need_query ) {
+          bond_request( ctx );
+          ctx->bond_need_query = 0;
+        }
+        break;
+      }
+      if( errno==EINTR ) continue;
+      if( errno!=ENOBUFS ) FD_LOG_ERR(( "Reading bond notifications failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+      fd_netlink_enobufs_cnt++;
+    } else if( rem<(long)sizeof(buf) ) {
+      for( struct nlmsghdr const * nlh=fd_type_pun_const( buf ); NLMSG_OK( nlh, rem ); nlh=NLMSG_NEXT( nlh, rem ) ) {
+        if( nlh->nlmsg_type==NLMSG_OVERRUN ) break;
+        if( ctx->bond_resync && (ctx->bond_need_query || nlh->nlmsg_pid!=ctx->bond_portid || nlh->nlmsg_seq!=ctx->nl_bond->seq) ) continue;
+        uint active;
+        int update;
+        if( nlh->nlmsg_type==NLMSG_ERROR ) {
+          if( nlh->nlmsg_len<NLMSG_LENGTH( sizeof(struct nlmsgerr) ) ) break;
+          int err = -((struct nlmsgerr const *)NLMSG_DATA( nlh ))->error;
+          if( !err ) continue;
+          if( err!=ENODEV ) break;
+          active = 0U;
+          update = 1;
+        } else {
+          update = fd_netdev_netlink_bond_update( nlh, ctx->neigh4_ifidx, selected, &active );
+        }
+        if( update<0 ) ctx->bond_need_query = 1;
+        if( update>0 ) {
+          selected = active;
+          ctx->bond_resync = 0;
+        }
+      }
+      if( !rem ) continue;
+    }
+    ctx->bond_published_ifindex = UINT_MAX;
+    ctx->bond_resync = 1;
+    ctx->bond_need_query = 1;
+  }
+  if( ctx->bond_resync || selected==ctx->bond_published_ifindex ) return 0;
+  fd_stem_publish( stem, 0UL, FD_NETLINK_BOND_ACTIVE_SIG | selected, 0UL, 0UL, 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
+  ctx->bond_published_ifindex = selected;
+  return 1;
+}
+
 /* after_credit is called once per loop iteration when Stem has at least
    one credit available. */
 
@@ -427,6 +515,14 @@ after_credit( fd_netlink_tile_ctx_t * ctx,
               int *                   charge_busy ) {
 
   long now = fd_tickcount();
+
+  /* Keep the wake pending until the ordinary monitor can also drain.
+     Route notifications must stay queued behind the route dump. */
+  if( ctx->nl_bond->fd>=0 && (ctx->bond_need_query || fd_fseq_query( ctx->waker_fseq )==1UL) && bond_monitor_read( ctx, stem ) ) {
+    *charge_busy = 1;
+    *opt_poll_in = 0;
+    return;
+  }
 
   if( !ctx->dump_table_id && (ctx->action & FD_NET_TILE_ACTION_ROUTE4_UPDATE) && now>=ctx->route4_update_ts ) {
     ctx->action &= ~FD_NET_TILE_ACTION_ROUTE4_UPDATE;

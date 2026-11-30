@@ -18,6 +18,10 @@ extern fd_topo_run_tile_t fd_tile_netlnk;
 
 #define FD_NETLINK_ROUTE4_SYNC_SIG (1UL<<63)
 
+/* On iproute_out, a bond update carries the active PF's ifindex in the
+   low 32 bits of sig. Zero means there is no active member. */
+#define FD_NETLINK_BOND_ACTIVE_SIG (1UL<<32)
+
 struct fdctl_config;
 
 FD_PROTOTYPES_BEGIN

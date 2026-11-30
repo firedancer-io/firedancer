@@ -3,6 +3,7 @@
 #include "../../util/net/fd_ip4.h"
 #include "fd_netdev_tbl.h"
 #include <linux/if_link.h>
+#include <linux/if_bonding.h>
 
 #if !defined(__linux__)
 #error "fd_netdev_netlink.c requires a Linux system with kernel headers"
@@ -15,6 +16,52 @@
 #include <linux/ip.h>
 #include <linux/ipv6.h>
 #include <linux/if_tunnel.h>
+
+static struct rtattr const *
+find_link_attr( void const * attrs,
+                long         sz,
+                ushort       type ) {
+  for( struct rtattr const * a=attrs; RTA_OK( a, sz ); a=RTA_NEXT( a, sz ) ) {
+    if( (a->rta_type & NLA_TYPE_MASK)==type ) return a;
+  }
+  return NULL;
+}
+
+int
+fd_netdev_netlink_bond_update( struct nlmsghdr const * nlh,
+                               uint                    bond_ifindex,
+                               uint                    active_ifindex,
+                               uint *                  selected ) {
+  if( nlh->nlmsg_type!=RTM_NEWLINK && nlh->nlmsg_type!=RTM_DELLINK ) return 0;
+  if( nlh->nlmsg_len<NLMSG_LENGTH( sizeof(struct ifinfomsg) ) ) return -1;
+  struct ifinfomsg const * ifi = NLMSG_DATA( nlh );
+  if( ifi->ifi_family!=AF_UNSPEC ) return 0;
+  long sz = (long)IFLA_PAYLOAD( nlh );
+  if( (uint)ifi->ifi_index!=bond_ifindex ) {
+    struct rtattr const * master = find_link_attr( IFLA_RTA( ifi ), sz, IFLA_MASTER );
+    if( master && RTA_PAYLOAD( master )==sizeof(uint) && FD_LOAD( uint, RTA_DATA( master ) )==bond_ifindex ) return -1;
+    /* A detached member can already have lost IFLA_MASTER. */
+    return (uint)ifi->ifi_index==active_ifindex ? -1 : 0;
+  }
+  *selected = 0U;
+  if( nlh->nlmsg_type==RTM_DELLINK || !(ifi->ifi_flags & IFF_UP) ) return 1;
+  struct rtattr const * info = find_link_attr( IFLA_RTA( ifi ), sz, IFLA_LINKINFO );
+  if( !info ) return -1;
+  struct rtattr const * data = find_link_attr( RTA_DATA( info ), (long)RTA_PAYLOAD( info ), IFLA_INFO_DATA );
+  if( !data ) return -1;
+  struct rtattr const * kind = find_link_attr( RTA_DATA( info ), (long)RTA_PAYLOAD( info ), IFLA_INFO_KIND );
+  if( !kind || RTA_PAYLOAD( kind )!=5UL || memcmp( RTA_DATA( kind ), "bond", 5UL ) ) return 1;
+  struct rtattr const * mode = find_link_attr( RTA_DATA( data ), (long)RTA_PAYLOAD( data ), IFLA_BOND_MODE );
+  if( !mode || RTA_PAYLOAD( mode )!=sizeof(uchar) ) return -1;
+  if( FD_LOAD( uchar, RTA_DATA( mode ) )!=BOND_MODE_ACTIVEBACKUP ) return 1;
+  /* Linux omits IFLA_BOND_ACTIVE_SLAVE when there is no active member. */
+  struct rtattr const * active = find_link_attr( RTA_DATA( data ), (long)RTA_PAYLOAD( data ), IFLA_BOND_ACTIVE_SLAVE );
+  if( active ) {
+    if( RTA_PAYLOAD( active )!=sizeof(uint) ) return -1;
+    *selected = FD_LOAD( uint, RTA_DATA( active ) );
+  }
+  return 1;
+}
 
 static fd_netdev_t *
 fd_netdev_init( fd_netdev_t * netdev ) {

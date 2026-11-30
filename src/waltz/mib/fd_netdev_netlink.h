@@ -15,6 +15,15 @@ int
 fd_netdev_netlink_load_table( fd_netdev_tbl_join_t * tbl,
                               fd_netlink_t *         netlink );
 
+/* fd_netdev_netlink_bond_update inspects RTM_NEWLINK and RTM_DELLINK.
+   Returns 1 with the active member's ifindex (zero if none), 0 for an
+   unrelated link, or -1 if the caller should query the bond master. */
+int
+fd_netdev_netlink_bond_update( struct nlmsghdr const * nlh,
+                               uint                    bond_ifindex,
+                               uint                    active_ifindex,
+                               uint *                  selected );
+
 FD_PROTOTYPES_END
 
 #endif /* defined(__linux__) */

@@ -10,13 +10,19 @@
 /* FD_NETLINK_TILE_CTX_MAGIC uniquely identifies a fd_netlink_tile_ctx_t.
    CHange this whenever the fd_netlink_tile_ctx_t struct changes. */
 
-#define FD_NETLINK_TILE_CTX_MAGIC (0xb86244c543ddca5fUL) /* random */
+#define FD_NETLINK_TILE_CTX_MAGIC (0x47a0d53bb0fde198UL) /* random */
 
 struct fd_netlink_tile_ctx {
   ulong magic; /* ==FD_NETLINK_TILE_CTX_MAGIC */
 
   fd_netlink_t nl_monitor[1];
   fd_netlink_t nl_req[1];
+  /* A separate link subscription can be drained during an IPv4 dump. */
+  fd_netlink_t nl_bond[1];
+  uint         bond_portid;
+  uint         bond_published_ifindex;
+  int          bond_resync;
+  int          bond_need_query;
 
   /* Pending actions */
   ulong action;
