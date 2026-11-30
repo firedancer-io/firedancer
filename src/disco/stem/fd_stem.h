@@ -58,6 +58,14 @@ struct __attribute__((aligned(64))) fd_stem_tile_in {
 
 typedef struct fd_stem_tile_in fd_stem_tile_in_t;
 
+/* FD_STEM_FRAG_BLOCKED is a RETURNABLE_FRAG return: keep the frag, and
+   the in is blocked on it.  A parking stem treats the in as caught up,
+   so it may park, until another in delivers a frag past before_frag,
+   the stem is busy while polling it, or it parks.  A spinning stem
+   retries it as for 1.  One in at a time is marked blocked. */
+
+#define FD_STEM_FRAG_BLOCKED (2)
+
 static inline ulong
 fd_stem_publish( fd_stem_context_t * stem,
                  ulong               out_idx,
