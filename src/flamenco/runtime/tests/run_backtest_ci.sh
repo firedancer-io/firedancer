@@ -10,3 +10,4 @@ src/flamenco/runtime/tests/run_ledger_backtest.sh -l alpenglow-update-parent-aga
 src/flamenco/runtime/tests/run_ledger_backtest.sh -l alpenglow-block-revenue-sharing-agave-v4.4-57a35916-pr15795 -m 2000000 -e 1400
 src/flamenco/runtime/tests/run_ledger_backtest.sh -l alpenglow-remove-inactive-stakes-agave-v4.4-6afe9919 -m 2000000 -e 1100
 src/flamenco/runtime/tests/run_ledger_backtest.sh -l alpenglow-block-revenue-sharing-remove-inactive-stakes-agave-v4.4-57a35916-pr15795 -m 2000000 -e 1400
+src/flamenco/runtime/tests/run_ledger_backtest.sh -l raise-cpi-nesting-limit-to-8-121e1be0 -g -m 3000 -e 340

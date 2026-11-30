@@ -49,7 +49,7 @@ FD_FN_CONST ulong
 fd_bpf_frames_shmem_footprint( ulong frame_cnt,
                                ulong joiner_cnt_max,
                                ulong local_cnt ) {
-  if( FD_UNLIKELY( local_cnt>FD_MAX_INSTRUCTION_STACK_DEPTH                 ) ) return 0UL;
+  if( FD_UNLIKELY( local_cnt>FD_MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268       ) ) return 0UL;
   if( FD_UNLIKELY( frame_cnt<FD_BPF_FRAMES_HELD_CNT( local_cnt )            ) ) return 0UL;
   if( FD_UNLIKELY( frame_cnt>FD_BPF_FRAMES_CNT_MAX                          ) ) return 0UL;
   if( FD_UNLIKELY( joiner_cnt_max>FD_BPF_FRAMES_CNT_MAX                     ) ) return 0UL;
@@ -148,7 +148,7 @@ fd_bpf_frames_join( void * ljoin,
   join->pool        = frame_pool_join( pool_mem( shmem ) );
   join->local       = local_frames( shmem )+idx*shmem->local_cnt;
   join->local_cnt   = shmem->local_cnt;
-  join->reserve_cnt = FD_MAX_INSTRUCTION_STACK_DEPTH-shmem->local_cnt;
+  join->reserve_cnt = FD_MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268-shmem->local_cnt;
   join->local_used  = 0UL;
   join->is_owner    = 0;
   join->held_cnt    = 0UL;

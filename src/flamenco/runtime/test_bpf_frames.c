@@ -2,7 +2,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 
-#define DEPTH FD_MAX_INSTRUCTION_STACK_DEPTH
+#define DEPTH FD_MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268
 #define LOCAL (2UL)
 #define HELD  FD_BPF_FRAMES_HELD_CNT( LOCAL )
 

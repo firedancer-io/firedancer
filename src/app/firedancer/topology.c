@@ -206,8 +206,8 @@ setup_topo_bpf_frames( fd_topo_t *  topo,
                        ulong        frame_cnt,
                        ulong        local_cnt,
                        ulong        join_cnt ) {
-  if( FD_UNLIKELY( local_cnt>FD_MAX_INSTRUCTION_STACK_DEPTH ) ) {
-    FD_LOG_ERR(( "Invalid [runtime]: bpf_local_frames must be at most %lu", FD_MAX_INSTRUCTION_STACK_DEPTH ));
+  if( FD_UNLIKELY( local_cnt>FD_MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268 ) ) {
+    FD_LOG_ERR(( "Invalid [runtime]: bpf_local_frames must be at most %lu", FD_MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268 ));
   }
   ulong frame_max = FD_BPF_FRAMES_CNT_MAX-join_cnt*local_cnt;
   if( FD_UNLIKELY( frame_cnt<FD_BPF_FRAMES_HELD_CNT( local_cnt ) || frame_cnt>frame_max ) ) {

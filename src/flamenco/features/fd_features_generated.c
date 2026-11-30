@@ -2358,7 +2358,7 @@ fd_feature_id_t const ids[] = {
     .id                        = {"\x51\x24\x7b\x81\x07\x76\x71\x7b\x32\x7a\x3a\x39\x52\x3b\x55\x90\x79\x36\x50\x59\x4c\xfb\xa8\x52\x5a\x52\xe7\xb5\x3c\x80\x92\x8a"},
                                  /* 6TkHkRmP7JZy1fdM6fg5uXn76wChQBWGokHBJzrLB3mj */
     .name                      = "raise_cpi_nesting_limit_to_8",
-    .implemented               = 0,
+    .implemented               = 1,
     .cleaned_up                = 0 },
 
   { .index                     = offsetof(fd_features_t, loader_v3_set_program_data_to_elf_length)>>3,
