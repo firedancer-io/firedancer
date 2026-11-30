@@ -1490,20 +1490,35 @@ enter_child( test_env_t * env,
 static void
 test_deploy_single_runtime_env( fd_svm_mini_t * mini ) {
   ulong const gate_off   = offsetof( fd_features_t, single_program_runtime_environment );
-  ulong const sysvar_off = offsetof( fd_features_t, get_sysvar_syscall_enabled         );
+  ulong const sha512_off = offsetof( fd_features_t, enable_sha512_syscall              );
   ulong const no_v0_off  = offsetof( fd_features_t, disable_sbpf_v0_execution          );
   int   const ok         = FD_EXECUTOR_INSTR_SUCCESS;
   int   const bad        = FD_EXECUTOR_INSTR_ERR_INVALID_ACC_DATA;
 
+  /* Patch spl_p_token's sol_get_sysvar import to sol_sha512 so we have
+     an SBPF v0 ELF importing a feature-gated syscall. */
+  uchar * sha512_elf = malloc( sysvar_elf_sz );
+  FD_TEST( sha512_elf );
+  memcpy( sha512_elf, sysvar_elf, sysvar_elf_sz );
+  int patched = 0;
+  for( ulong off=0UL; off+15UL<=sysvar_elf_sz; off++ ) {
+    if( !memcmp( sha512_elf+off, "sol_get_sysvar", 15UL ) ) {
+      memcpy( sha512_elf+off, "sol_sha512\0\0\0\0", 15UL );
+      patched = 1;
+      break;
+    }
+  }
+  FD_TEST( patched );
+
   /* gate: 0 no account, 1 pending, 2 active.  pending is the feature
      that activates at the epoch boundary.  The ELF either needs
-     sol_get_sysvar or is SBPF v0. */
-  struct { uint instr; ulong slot; int gate; ulong pending; int needs_sysvar; int err; } const cases[] = {
-    { FD_BPF_INSTR_DEPLOY_WITH_MAX_DATA_LEN, TEST_LAST_SLOT,     0, sysvar_off, 1, ok  },
-    { FD_BPF_INSTR_DEPLOY_WITH_MAX_DATA_LEN, TEST_LAST_SLOT,     1, sysvar_off, 1, ok  },
-    { FD_BPF_INSTR_DEPLOY_WITH_MAX_DATA_LEN, TEST_LAST_SLOT,     2, sysvar_off, 1, bad },
-    { FD_BPF_INSTR_DEPLOY_WITH_MAX_DATA_LEN, TEST_LAST_SLOT-1UL, 0, sysvar_off, 1, bad },
-    { FD_BPF_INSTR_DEPLOY_WITH_MAX_DATA_LEN, TEST_LAST_SLOT-1UL, 2, sysvar_off, 1, bad },
+     sol_sha512 or is SBPF v0. */
+  struct { uint instr; ulong slot; int gate; ulong pending; int needs_sha512; int err; } const cases[] = {
+    { FD_BPF_INSTR_DEPLOY_WITH_MAX_DATA_LEN, TEST_LAST_SLOT,     0, sha512_off, 1, ok  },
+    { FD_BPF_INSTR_DEPLOY_WITH_MAX_DATA_LEN, TEST_LAST_SLOT,     1, sha512_off, 1, ok  },
+    { FD_BPF_INSTR_DEPLOY_WITH_MAX_DATA_LEN, TEST_LAST_SLOT,     2, sha512_off, 1, bad },
+    { FD_BPF_INSTR_DEPLOY_WITH_MAX_DATA_LEN, TEST_LAST_SLOT-1UL, 0, sha512_off, 1, bad },
+    { FD_BPF_INSTR_DEPLOY_WITH_MAX_DATA_LEN, TEST_LAST_SLOT-1UL, 2, sha512_off, 1, bad },
     { FD_BPF_INSTR_DEPLOY_WITH_MAX_DATA_LEN, TEST_LAST_SLOT,     0, no_v0_off,  0, bad },
     { FD_BPF_INSTR_DEPLOY_WITH_MAX_DATA_LEN, TEST_LAST_SLOT,     1, no_v0_off,  0, bad },
     { FD_BPF_INSTR_DEPLOY_WITH_MAX_DATA_LEN, TEST_LAST_SLOT,     2, no_v0_off,  0, ok  },
@@ -1516,8 +1531,8 @@ test_deploy_single_runtime_env( fd_svm_mini_t * mini ) {
   };
 
   for( ulong i=0UL; i<sizeof(cases)/sizeof(cases[0]); i++ ) {
-    uchar const * elf    = cases[i].needs_sysvar ? sysvar_elf    : test_elf;
-    ulong         elf_sz = cases[i].needs_sysvar ? sysvar_elf_sz : test_elf_sz;
+    uchar const * elf    = cases[i].needs_sha512 ? sha512_elf    : test_elf;
+    ulong         elf_sz = cases[i].needs_sha512 ? sysvar_elf_sz : test_elf_sz;
 
     /* Upgrade and ExtendProgram act on a deployed program. */
     if( cases[i].instr==FD_BPF_INSTR_DEPLOY_WITH_MAX_DATA_LEN ) setup_env_undeployed( env, mini );
@@ -1574,6 +1589,7 @@ test_deploy_single_runtime_env( fd_svm_mini_t * mini ) {
                        o->err.exec_err==FD_EXECUTOR_INSTR_ERR_UNSUPPORTED_PROGRAM_ID;
     FD_TEST( not_deployed==( cases[i].pending==no_v0_off ) );
   }
+  free( sha512_elf );
   FD_LOG_NOTICE(( "deploy environment at the last slot of an epoch... ok" ));
 }
 
