@@ -1630,7 +1630,7 @@ fd_feature_id_t const ids[] = {
                                  /* CLCoTADvV64PSrnR6QXty6Fwrt9Xc6EdxSJE4wLRePjq */
     .name                      = "get_sysvar_syscall_enabled",
     .implemented               = 1,
-    .cleaned_up                = 0,
+    .cleaned_up                = 1,
     .hardcode_for_fuzzing      = 1 },
 
   { .index                     = offsetof(fd_features_t, disable_sbpf_v0_execution)>>3,

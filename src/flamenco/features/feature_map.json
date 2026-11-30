@@ -203,7 +203,7 @@
   {"name":"deprecate_legacy_vote_ixs","implemented":1,"pubkey":"depVvnQ2UysGrhwdiwU42tCadZL8GcBb1i2GYhMopQv"},
   {"name":"partitioned_epoch_rewards_superfeature","implemented":1,"pubkey":"PERzQrt5gBD1XEe2c9XdFWqwgHY3mr7cYWbm5V772V8","cleaned_up":1,"hardcode_for_fuzzing":1},
   {"name":"enable_secp256r1_precompile","implemented":1,"pubkey":"srremy31J5Y25FrAApwVb9kZcfXbusYMMsvTK9aWv5q","old":"sryYyFwxzJop1Bh9XpyiVWjZP4nfHExiqNp3Dh71W9i","cleaned_up":1,"hardcode_for_fuzzing":1},
-  {"name":"get_sysvar_syscall_enabled","implemented":1,"pubkey":"CLCoTADvV64PSrnR6QXty6Fwrt9Xc6EdxSJE4wLRePjq","hardcode_for_fuzzing":1},
+  {"name":"get_sysvar_syscall_enabled","implemented":1,"pubkey":"CLCoTADvV64PSrnR6QXty6Fwrt9Xc6EdxSJE4wLRePjq","cleaned_up":1,"hardcode_for_fuzzing":1},
   {"name":"disable_sbpf_v0_execution","implemented":1,"pubkey":"XTestFeature1111111111111111111111111111111","comment":"IMPORTANT:NEED REKEY"},
   {"name":"reenable_sbpf_v0_execution","implemented":1,"pubkey":"TestFeature21111111111111111111111111111111","comment":"for test only"},
   {"name":"enable_sbpf_v1_deployment_and_execution","implemented":1,"pubkey":"JE86WkYvTrzW8HgNmrHY7dFYpCmSptUpKupbo2AdQ9cG","cleaned_up":1,"hardcode_for_fuzzing":1},
