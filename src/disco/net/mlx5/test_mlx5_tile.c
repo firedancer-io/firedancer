@@ -492,6 +492,31 @@ test_sq_wqe( void ) {
   FD_TEST( !fd_mlx5_hw_init_sq_wqe( wqe, sq_idx, qpn, frame, frame_iova, (ulong)UINT_MAX+1UL, lkey, 0UL ) );
   FD_TEST( !fd_mlx5_hw_init_sq_wqe( wqe, sq_idx, qpn, frame, ULONG_MAX, sizeof(frame), lkey, 1UL ) );
 
+  /* Split WQE: 1-WQEBB (inline_hdr_sz==0) and 2-WQEBB (inline_hdr_sz==18) */
+  fd_mlx5_sq_wqe_t wqe2[2];
+  uint const  pay_lkey = 99U;
+  ulong const pay_iova = 0x9876000UL;
+  ulong const pay_sz   = 1203UL;
+  FD_TEST( fd_mlx5_hw_init_sq_wqe_split( wqe2, NULL, sq_idx, qpn, frame, frame_iova, 42UL, lkey, pay_iova, pay_sz, pay_lkey, 0UL ) );
+  FD_TEST( fd_uint_bswap( FD_LOAD( uint, wqe2[0].bytes+4 ) )==(qpn<<8 | 4U) );
+  FD_TEST( fd_uint_bswap(  FD_LOAD( uint,  wqe2[0].bytes+32 ) )==42U );
+  FD_TEST( fd_uint_bswap(  FD_LOAD( uint,  wqe2[0].bytes+36 ) )==lkey );
+  FD_TEST( fd_ulong_bswap( FD_LOAD( ulong, wqe2[0].bytes+40 ) )==frame_iova );
+  FD_TEST( fd_uint_bswap(  FD_LOAD( uint,  wqe2[0].bytes+48 ) )==(uint)pay_sz );
+  FD_TEST( fd_uint_bswap(  FD_LOAD( uint,  wqe2[0].bytes+52 ) )==pay_lkey );
+  FD_TEST( fd_ulong_bswap( FD_LOAD( ulong, wqe2[0].bytes+56 ) )==pay_iova );
+
+  FD_TEST( fd_mlx5_hw_init_sq_wqe_split( wqe2, wqe2+1, sq_idx, qpn, frame, frame_iova, 42UL, lkey, pay_iova, pay_sz, pay_lkey, inline_hdr_sz ) );
+  FD_TEST( fd_uint_bswap( FD_LOAD( uint, wqe2[0].bytes+4 ) )==(qpn<<8 | 5U) );
+  FD_TEST( fd_ushort_bswap( FD_LOAD( ushort, wqe2[0].bytes+28 ) )==inline_hdr_sz );
+  FD_TEST( !memcmp( wqe2[0].bytes+30, frame, inline_hdr_sz ) );
+  FD_TEST( fd_uint_bswap(  FD_LOAD( uint,  wqe2[0].bytes+48 ) )==(uint)(42UL-inline_hdr_sz) );
+  FD_TEST( fd_uint_bswap(  FD_LOAD( uint,  wqe2[0].bytes+52 ) )==lkey );
+  FD_TEST( fd_ulong_bswap( FD_LOAD( ulong, wqe2[0].bytes+56 ) )==frame_iova+inline_hdr_sz );
+  FD_TEST( fd_uint_bswap(  FD_LOAD( uint,  wqe2[1].bytes+ 0 ) )==(uint)pay_sz );
+  FD_TEST( fd_uint_bswap(  FD_LOAD( uint,  wqe2[1].bytes+ 4 ) )==pay_lkey );
+  FD_TEST( fd_ulong_bswap( FD_LOAD( ulong, wqe2[1].bytes+ 8 ) )==pay_iova );
+
   ulong sq_doorbell = 0UL;
   fd_mlx5_qp_control_t control = {0};
   fd_mlx5_tx_qp_t tx_qp = { .control=&control, .sq_doorbell=(volatile uchar *)&sq_doorbell };
@@ -546,6 +571,20 @@ test_tx_cqe_normal( void ) {
   FD_TEST( fd_mlx5_hw_poll_tx_cq( tx_qp, &comp_bytes )==1 );
   FD_TEST( comp_bytes==30UL );
   FD_TEST( cq->cons_idx==5U && tx_qp->sq_cons==65538U );
+
+  /* Mixed 2-WQEBB + 1-WQEBB batch completion */
+  uchar extra_bb[ 4 ] = { 0U, 0U, 1U, 0U }; /* WQE at idx 2 uses 2 WQEBBs (2 & 3), next WQE at idx 0 uses 1 WQEBB */
+  tx_qp->sq_wqe_extra_bb = extra_bb;
+  sq_wqe_frame_sz[ 2 ]   = 1270U;
+  sq_wqe_frame_sz[ 3 ]   = 9999U; /* ignored second WQEBB slot */
+  sq_wqe_frame_sz[ 0 ]   = 90U;
+  tx_qp->sq_cons         = 65538U; /* 65538 & 3 == 2 */
+  tx_qp->sq_posted       = 65541U; /* 3 WQEBBs total (2 + 1) */
+  tx_qp->sq_prod         = 65541U;
+  test_cqe_push( cq, 5U, FD_MLX5_CQE_OP_TX_OK, (65540U & 0xffffU), 0U );
+  FD_TEST( fd_mlx5_hw_poll_tx_cq( tx_qp, &comp_bytes )==2 );
+  FD_TEST( comp_bytes==1360UL );
+  FD_TEST( tx_qp->sq_cons==65541U );
 }
 
 static void
@@ -1907,6 +1946,79 @@ main( int     argc,
   FD_TEST( tile->net.metrics.tx_slow_path_submit_cnt==7UL );
   FD_TEST( fd_metrics_tl[ FD_METRICS_COUNTER_MLX5_PKT_TX_DROPPED_SOCKET_SEND_FAILURE_OFF ]==
            tile->net.metrics.tx_drop_cnt[ FD_METRICS_ENUM_PKT_TX_DROP_REASON_V_SOCKET_SEND_FAILURE_IDX ] );
+
+  /* Two-segment split TX (inline_hdr_sz=0 1-WQEBB, inline_hdr_sz=18 2-WQEBB + wrap, GRE, and slow-path fallback) */
+  {
+    ulong const pay_data_sz = 4UL * FD_SHRED_PAY_STRIDE;
+    void *  pay_mem = fd_wksp_alloc_laddr( wksp, fd_dcache_align(), fd_dcache_footprint( pay_data_sz, 0UL ), WKSP_TAG );
+    uchar * pay_buf = fd_dcache_join( fd_dcache_new( pay_mem, pay_data_sz, 0UL ) );
+    FD_TEST( pay_buf );
+    ulong const pay_off = FD_SHRED_PAY_STRIDE;
+    ulong const pay_len = 1203UL;
+    for( ulong i=0UL; i<pay_len; i++ ) pay_buf[ pay_off + i ] = (uchar)(0xa5U ^ i);
+
+    tile->pay_lkey                          = 77U;
+    tile->pay_wksp_iova                     = 0x200000000UL;
+    tile->net.in_dcache_ctx[ 0 ].pay_base     = pay_buf;
+    tile->net.in_dcache_ctx[ 0 ].pay_sz       = pay_data_sz;
+    tile->net.in_dcache_ctx[ 0 ].pay_base_off = (ulong)pay_buf - (ulong)wksp;
+
+    fd_net_tx_split_desc_t * desc = (fd_net_tx_split_desc_t *)fd_chunk_to_laddr( wksp, tx_chunk );
+    memset( desc, 0, sizeof(*desc) );
+    fd_ip4_udp_hdrs_t * hdr = (fd_ip4_udp_hdrs_t *)desc->hdr;
+    fd_ip4_udp_hdr_init( hdr, pay_len, 0U, SHRED_PORT );
+    hdr->ip4->daddr = neigh2_ip4_addr;
+    hdr->ip4->check = fd_ip4_hdr_check_fast( hdr->ip4 );
+    desc->payload_off = pay_off;
+    desc->payload_sz  = (ushort)pay_len;
+    desc->hdr_sz      = (ushort)sizeof(fd_ip4_udp_hdrs_t);
+    ulong const split_sz  = sizeof(fd_ip4_udp_hdrs_t) + pay_len;
+    ulong const split_sig = fd_disco_netmux_sig( neigh2_ip4_addr, SHRED_PORT, neigh2_ip4_addr, DST_PROTO_OUTGOING, sizeof(fd_ip4_udp_hdrs_t) );
+
+    for( uint inline_mode=0U; inline_mode<2U; inline_mode++ ) {
+      tile->tx_qp.tx_inline_hdr_sz = inline_mode ? 18U : 0U;
+      ulong const pkt_before   = tile->net.metrics.tx_pkt_cnt;
+      ulong const bytes_before = tile->net.metrics.tx_bytes_total;
+      uint  const sq_before    = tile->tx_qp.sq_prod;
+
+      FD_TEST( 0==before_frag( tile, 0UL, tx_seq, split_sig ) );
+      during_frag( tile, 0UL, tx_seq, split_sig, tx_chunk, split_sz, FD_NET_TX_CTL_SPLIT );
+      after_frag ( tile, 0UL, tx_seq, split_sig, split_sz, 0UL, 0UL, stem );
+      fd_mlx5_tile_sq_flush( tile );
+
+      uint const exp_bb = inline_mode ? 2U : 1U;
+      FD_TEST( tile->tx_qp.sq_prod==sq_before + exp_bb );
+      FD_TEST( tile->tx_qp.sq_posted==tile->tx_qp.sq_prod );
+      fd_mlx5_sq_wqe_t const * w0 = tile->tx_qp.sq + (sq_before & (tile->tx_qp.depth-1U));
+      FD_TEST( w0->bytes[ 11 ]==FD_MLX5_SQ_REQUEST_CQE );
+      FD_TEST( mock->sq_doorbell==FD_LOAD( ulong, w0->bytes ) );
+
+      mock->sq_nic_cons = tile->tx_qp.sq_posted;
+      test_cqe_push( &tile->tx_cq, mock->tx_cq_prod++, FD_MLX5_CQE_OP_TX_OK, sq_before & 0xffffU, 0U );
+      int cb = 0;
+      before_credit( tile, stem, &cb );
+      FD_TEST( tile->tx_qp.sq_cons==tile->tx_qp.sq_posted );
+      FD_TEST( tile->net.metrics.tx_pkt_cnt==pkt_before+1UL );
+      FD_TEST( tile->net.metrics.tx_bytes_total==bytes_before+split_sz );
+      tx_seq++;
+    }
+    tile->tx_qp.tx_inline_hdr_sz = 0U;
+
+    /* Split TX slow-path fallback linearizes header + payload onto net.sock */
+    hdr->ip4->saddr = 0U;
+    hdr->ip4->daddr = no_route_ip4_addr;
+    hdr->ip4->check = 0U;
+    hdr->ip4->check = fd_ip4_hdr_check_fast( hdr->ip4 );
+    memset( &mock_sock, 0, sizeof(mock_sock) );
+    ulong const fb_sig = fd_disco_netmux_sig( no_route_ip4_addr, SHRED_PORT, no_route_ip4_addr, DST_PROTO_OUTGOING, sizeof(fd_ip4_udp_hdrs_t) );
+    FD_TEST( 0==before_frag( tile, 0UL, tx_seq, fb_sig ) );
+    during_frag( tile, 0UL, tx_seq, fb_sig, tx_chunk, split_sz, FD_NET_TX_CTL_SPLIT );
+    after_frag ( tile, 0UL, tx_seq, fb_sig, split_sz, 0UL, 0UL, stem );
+    FD_TEST( mock_sock.sendto_cnt==1UL );
+    FD_TEST( mock_sock.len==split_sz - sizeof(fd_eth_hdr_t) );
+    FD_TEST( 0==memcmp( (uchar const *)mock_sock.buf + 28UL, pay_buf + pay_off, pay_len ) );
+    fd_wksp_free_laddr( pay_mem );
+  }
 
   /* Clean up */
   fd_wksp_free_laddr( metrics_mem );

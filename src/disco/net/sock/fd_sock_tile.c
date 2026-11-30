@@ -6,6 +6,7 @@
 #include "../../../util/net/fd_eth.h"
 #include "../../../util/net/fd_ip4.h"
 #include "../../../util/net/fd_udp.h"
+#include "../../../util/pod/fd_pod_format.h"
 
 #include <stdalign.h> /* alignof */
 #include <errno.h>
@@ -96,7 +97,7 @@ FD_FN_PURE static inline ulong
 scratch_footprint( fd_topo_tile_t const * tile ) {
   ulong l = FD_LAYOUT_INIT;
   l = FD_LAYOUT_APPEND( l, alignof(fd_sock_tile_t),     sizeof(fd_sock_tile_t)                );
-  l = FD_LAYOUT_APPEND( l, alignof(struct iovec),       STEM_BURST*sizeof(struct iovec)       );
+  l = FD_LAYOUT_APPEND( l, alignof(struct iovec),       2UL*STEM_BURST*sizeof(struct iovec)   );
   l = FD_LAYOUT_APPEND( l, alignof(struct cmsghdr),     STEM_BURST*FD_SOCK_CMSG_MAX           );
   l = FD_LAYOUT_APPEND( l, alignof(struct sockaddr_in), STEM_BURST*sizeof(struct sockaddr_in) );
   l = FD_LAYOUT_APPEND( l, alignof(struct mmsghdr),     STEM_BURST*sizeof(struct mmsghdr)     );
@@ -185,7 +186,7 @@ privileged_init( fd_topo_t const *      topo,
   void * scratch = fd_topo_obj_laddr( topo, tile->tile_obj_id );
   FD_SCRATCH_ALLOC_INIT( l, scratch );
   fd_sock_tile_t *     ctx        = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_sock_tile_t),     sizeof(fd_sock_tile_t)                );
-  struct iovec   *     batch_iov  = FD_SCRATCH_ALLOC_APPEND( l, alignof(struct iovec),       STEM_BURST*sizeof(struct iovec)       );
+  struct iovec   *     batch_iov  = FD_SCRATCH_ALLOC_APPEND( l, alignof(struct iovec),       2UL*STEM_BURST*sizeof(struct iovec)   );
   void *               batch_cmsg = FD_SCRATCH_ALLOC_APPEND( l, alignof(struct cmsghdr),     STEM_BURST*FD_SOCK_CMSG_MAX           );
   struct sockaddr_in * batch_sa   = FD_SCRATCH_ALLOC_APPEND( l, alignof(struct sockaddr_in), STEM_BURST*sizeof(struct sockaddr_in) );
   struct mmsghdr *     batch_msg  = FD_SCRATCH_ALLOC_APPEND( l, alignof(struct mmsghdr),     STEM_BURST*sizeof(struct mmsghdr)     );
@@ -195,7 +196,7 @@ privileged_init( fd_topo_t const *      topo,
   FD_DCHECK_CRIT( scratch==ctx, "invalid layout" );
 
   fd_memset( ctx,       0, sizeof(fd_sock_tile_t)                );
-  fd_memset( batch_iov, 0, STEM_BURST*sizeof(struct iovec)       );
+  fd_memset( batch_iov, 0, 2UL*STEM_BURST*sizeof(struct iovec)   );
   fd_memset( batch_sa,  0, STEM_BURST*sizeof(struct sockaddr_in) );
   fd_memset( batch_msg, 0, STEM_BURST*sizeof(struct mmsghdr)     );
 
@@ -313,6 +314,15 @@ unprivileged_init( fd_topo_t const *      topo,
   }
   ctx->tx_tile_cnt = fd_ulong_max( ctx->tx_tile_cnt, 1UL );
 
+  ulong const shred_pay_obj_id = fd_pod_query_ulong( topo->props, "shred_pay", ULONG_MAX );
+  uchar const * shred_pay_base = NULL;
+  ulong         shred_pay_sz   = 0UL;
+  if( shred_pay_obj_id!=ULONG_MAX && tile->in_cnt ) {
+    shred_pay_base = fd_dcache_join( fd_topo_obj_laddr( topo, shred_pay_obj_id ) );
+    FD_TEST( shred_pay_base );
+    shred_pay_sz = fd_dcache_data_sz( shred_pay_base );
+  }
+
   for( ulong i=0UL; i<(tile->in_cnt); i++ ) {
     if( !strstr( topo->links[ tile->in_link_id[ i ] ].name, "_net" ) ) {
       FD_LOG_ERR(( "in link %lu is not a net TX link", i ));
@@ -321,6 +331,13 @@ unprivileged_init( fd_topo_t const *      topo,
     ctx->link_tx[ i ].base   = topo->workspaces[ topo->objs[ link->dcache_obj_id ].wksp_id ].wksp;
     ctx->link_tx[ i ].chunk0 = fd_dcache_compact_chunk0( ctx->link_tx[ i ].base, link->dcache );
     ctx->link_tx[ i ].wmark  = fd_dcache_compact_wmark(  ctx->link_tx[ i ].base, link->dcache, link->mtu );
+    if( 0==strcmp( link->name, "shred_net" ) && shred_pay_base ) {
+      ctx->link_tx[ i ].pay_base = shred_pay_base;
+      ctx->link_tx[ i ].pay_sz   = shred_pay_sz;
+    } else {
+      ctx->link_tx[ i ].pay_base = NULL;
+      ctx->link_tx[ i ].pay_sz   = 0UL;
+    }
   }
 
 }
@@ -569,12 +586,13 @@ during_frag( fd_sock_tile_t * ctx,
              ulong            sig,
              ulong            chunk,
              ulong            sz,
-             ulong            ctl FD_PARAM_UNUSED ) {
+             ulong            ctl ) {
   if( FD_UNLIKELY( chunk<ctx->link_tx[ in_idx ].chunk0 || chunk>ctx->link_tx[ in_idx ].wmark || sz>FD_NET_MTU ) ) {
     FD_LOG_ERR(( "chunk %lu %lu corrupt, not in range [%lu,%lu]", chunk, sz, ctx->link_tx[ in_idx ].chunk0, ctx->link_tx[ in_idx ].wmark ));
   }
 
-  ctx->parsed.invalid = 0;
+  ctx->parsed.invalid    = 0;
+  ctx->parsed.tx_advance = 0UL;
 
   ulong const hdr_min = sizeof(fd_eth_hdr_t)+sizeof(fd_ip4_hdr_t)+sizeof(fd_udp_hdr_t);
   if( FD_UNLIKELY( sz<hdr_min ) ) {
@@ -582,6 +600,79 @@ during_frag( fd_sock_tile_t * ctx,
        Defer the error to after_frag, where we know we weren't
        overrun. */
     ctx->parsed.invalid = 1;
+    return;
+  }
+
+  ulong batch_idx = ctx->batch_cnt;
+  FD_DCHECK_CRIT( batch_idx<STEM_BURST, "flow control error" );
+  struct mmsghdr *     msg  = ctx->batch_msg + batch_idx;
+  struct sockaddr_in * sa   = ctx->batch_sa  + batch_idx;
+  struct iovec *       iov  = ctx->batch_iov + (2UL*batch_idx);
+  struct cmsghdr *     cmsg = (void *)( (ulong)ctx->batch_cmsg + batch_idx*FD_SOCK_CMSG_MAX );
+  uchar *              buf  = ctx->tx_ptr;
+
+  if( ctl & FD_NET_TX_CTL_SPLIT ) {
+    fd_sock_link_tx_t const * tx_link = &ctx->link_tx[ in_idx ];
+    if( FD_UNLIKELY( !tx_link->pay_base ) ) {
+      FD_LOG_ERR(( "split tx on unconfigured sock link %lu", in_idx ));
+    }
+    fd_net_tx_split_desc_t const desc = *(fd_net_tx_split_desc_t const *)fd_chunk_to_laddr_const( tx_link->base, chunk );
+    ulong const hdr_sz = (ulong)desc.hdr_sz;
+    ulong const pay_sz = (ulong)desc.payload_sz;
+    if( FD_UNLIKELY( hdr_sz!=fd_disco_netmux_sig_hdr_sz( sig ) ||
+                     hdr_sz<hdr_min ||
+                     hdr_sz>sizeof(desc.hdr) ||
+                     hdr_sz+pay_sz!=sz ||
+                     pay_sz>tx_link->pay_sz ||
+                     desc.payload_off>tx_link->pay_sz-pay_sz ) ) {
+      ctx->parsed.invalid = 2;
+      return;
+    }
+
+    fd_ip4_hdr_t const * ip_hdr  = (fd_ip4_hdr_t const *)( desc.hdr + sizeof(fd_eth_hdr_t) );
+    fd_udp_hdr_t const * udp_hdr = (fd_udp_hdr_t const *)( desc.hdr + hdr_sz - sizeof(fd_udp_hdr_t) );
+    ctx->parsed.ip_version  = FD_IP4_GET_VERSION( *ip_hdr );
+    ctx->parsed.ip_protocol = ip_hdr->protocol;
+    if( FD_UNLIKELY( ( ctx->parsed.ip_version !=4                       ) |
+                     ( ctx->parsed.ip_protocol!=FD_IP4_HDR_PROTOCOL_UDP ) ) ) {
+      ctx->parsed.invalid = 1;
+      return;
+    }
+
+    memcpy( buf, udp_hdr, sizeof(fd_udp_hdr_t) );
+    iov[ 0 ] = (struct iovec) {
+      .iov_base = buf,
+      .iov_len  = sizeof(fd_udp_hdr_t),
+    };
+    iov[ 1 ] = (struct iovec) {
+      .iov_base = (void *)(tx_link->pay_base + desc.payload_off),
+      .iov_len  = pay_sz,
+    };
+    sa->sin_family      = AF_INET;
+    sa->sin_addr.s_addr = FD_LOAD( uint, ip_hdr->daddr_c );
+    sa->sin_port        = 0;
+
+    cmsg->cmsg_level = IPPROTO_IP;
+    cmsg->cmsg_type  = IP_PKTINFO;
+    cmsg->cmsg_len   = CMSG_LEN( sizeof(struct in_pktinfo) );
+    struct in_pktinfo * pi = (struct in_pktinfo *)CMSG_DATA( cmsg );
+    pi->ipi_ifindex         = 0;
+    pi->ipi_addr.s_addr     = 0;
+    pi->ipi_spec_dst.s_addr = fd_uint_if( !!ip_hdr->saddr, ip_hdr->saddr, ctx->bind_address );
+
+    *msg = (struct mmsghdr) {
+      .msg_hdr = {
+        .msg_name       = sa,
+        .msg_namelen    = sizeof(struct sockaddr_in),
+        .msg_iov        = iov,
+        .msg_iovlen     = 2,
+        .msg_control    = cmsg,
+        .msg_controllen = CMSG_LEN( sizeof(struct in_pktinfo) )
+      }
+    };
+
+    ctx->parsed.tx_advance           = FD_CHUNK_ALIGN;
+    ctx->batch_frame_sz[ batch_idx ] = sz;
     return;
   }
 
@@ -607,14 +698,6 @@ during_frag( fd_sock_tile_t * ctx,
   }
 
   ulong msg_sz = sizeof(fd_udp_hdr_t) + payload_sz;
-
-  ulong batch_idx = ctx->batch_cnt;
-  FD_DCHECK_CRIT( batch_idx<STEM_BURST, "flow control error" );
-  struct mmsghdr *     msg  = ctx->batch_msg + batch_idx;
-  struct sockaddr_in * sa   = ctx->batch_sa  + batch_idx;
-  struct iovec   *     iov  = ctx->batch_iov + batch_idx;
-  struct cmsghdr *     cmsg = (void *)( (ulong)ctx->batch_cmsg + batch_idx*FD_SOCK_CMSG_MAX );
-  uchar *              buf  = ctx->tx_ptr;
 
   *iov = (struct iovec) {
     .iov_base = buf,
@@ -645,6 +728,7 @@ during_frag( fd_sock_tile_t * ctx,
 
   memcpy( buf, udp_hdr, sizeof(fd_udp_hdr_t) );
   fd_memcpy( buf+sizeof(fd_udp_hdr_t), payload, payload_sz );
+  ctx->parsed.tx_advance           = fd_ulong_align_up( sz, FD_CHUNK_ALIGN );
   ctx->batch_frame_sz[ batch_idx ] = sz;
 }
 
@@ -664,6 +748,9 @@ after_frag( fd_sock_tile_t *    ctx,
      invalid flag. */
 
   if( FD_UNLIKELY( ctx->parsed.invalid ) ) {
+    if( ctx->parsed.invalid==2 ) {
+      FD_LOG_ERR(( "corrupt split tx descriptor on in_idx=%lu", in_idx ));
+    }
     ulong const hdr_min = sizeof(fd_eth_hdr_t)+sizeof(fd_ip4_hdr_t)+sizeof(fd_udp_hdr_t);
     if( FD_UNLIKELY( sz<hdr_min ) ) {
       /* FIXME support ICMP messages in the future? */
@@ -677,9 +764,7 @@ after_frag( fd_sock_tile_t *    ctx,
 
   ctx->tx_idle_cnt = 0;
   ctx->batch_cnt++;
-  /* Technically leaves a gap.  sz is always larger than the payload
-     written to tx_ptr because Ethernet & IPv4 headers were stripped. */
-  ctx->tx_ptr += fd_ulong_align_up( sz, FD_CHUNK_ALIGN );
+  ctx->tx_ptr += ctx->parsed.tx_advance;
 
   if( ctx->batch_cnt >= STEM_BURST ) {
     flush_tx_batch( ctx );

@@ -21,6 +21,7 @@
 #include "../../util/net/fd_gre.h"
 #include "../../util/net/fd_ip4.h"
 #include "../../util/net/fd_udp.h"
+#include "../../util/pod/fd_pod_format.h"
 #include "fd_net_sock.h"
 
 #define FD_NET_IN_KIND_TX      (0U)
@@ -78,11 +79,14 @@ struct fd_net_tx_route {
 typedef struct fd_net_tx_route fd_net_tx_route_t;
 
 /* fd_net_in_dcache_ctx_t stores info needed to validate and locate a frag
-   in an input link's dcache. */
+   in an input link's dcache (and optional shared payload dcache). */
 typedef struct {
-  void * wksp_base;
-  ulong  chunk0;    /* Lowest allowed starting chunk */
-  ulong  wmark;     /* Highest allowed starting chunk */
+  void *        wksp_base;
+  ulong         chunk0;       /* Lowest allowed starting chunk */
+  ulong         wmark;        /* Highest allowed starting chunk */
+  uchar const * pay_base;     /* Shared payload dcache data base (NULL if non-split) */
+  ulong         pay_sz;       /* Byte size of pay_base region */
+  ulong         pay_base_off; /* Byte offset of pay_base from its workspace base */
 } fd_net_in_dcache_ctx_t;
 
 /* fd_net_tile_t stores provider agnostic private tile state */
@@ -98,6 +102,15 @@ struct fd_net_tile {
   /* iproute_msg stages route updates between during_frag and after_frag */
   fd_iproute_msg_t iproute_msg;
   fd_net_tx_route_t tx_route;
+
+  /* tx_split stages two-segment TX metadata between during_frag and after_frag */
+  struct {
+    int           is_split;    /* 0=contiguous, 1=split valid, -1=split invalid */
+    uchar const * payload;     /* pointer into shred_pay dcache */
+    ulong         payload_off; /* byte offset from shred_pay workspace base */
+    ushort        payload_sz;  /* UDP payload byte count */
+    ushort        hdr_sz;      /* staged wire header byte count (incl +24B GRE) */
+  } tx_split;
 
   void * pkt_buf_wksp_base;
   ulong  pkt_buf_chunk0;
@@ -359,12 +372,42 @@ fd_net_tx_route_result_increment( fd_net_tile_t * ctx ) {
   ctx->metrics.tx_route_result_cnt[ idx ]++;
 }
 
-/* fd_net_in_frag_validate checks input dcache bounds and TX packet length. */
+/* fd_net_in_shred_pay_init attaches the optional shared `shred_pay`
+   payload dcache to a `shred_net` input link context. */
 static inline void
-fd_net_in_frag_validate( fd_net_tile_t const * ctx,
-                         ulong                 in_idx,
-                         ulong                 chunk,
-                         ulong                 frame_sz ) {
+fd_net_in_shred_pay_init( fd_net_in_dcache_ctx_t * in_ctx,
+                          fd_topo_t const *        topo,
+                          fd_topo_link_t const *   link ) {
+  in_ctx->pay_base     = NULL;
+  in_ctx->pay_sz       = 0UL;
+  in_ctx->pay_base_off = 0UL;
+  if( 0!=strcmp( link->name, "shred_net" ) ) return;
+  ulong const pay_obj_id = fd_pod_query_ulong( topo->props, "shred_pay", ULONG_MAX );
+  if( pay_obj_id==ULONG_MAX ) return;
+  uchar const * pay_dcache = fd_dcache_join( fd_topo_obj_laddr( topo, pay_obj_id ) );
+  if( FD_UNLIKELY( !pay_dcache ) ) FD_LOG_ERR(( "failed to join shred_pay dcache" ));
+  void const * pay_wksp = topo->workspaces[ topo->objs[ pay_obj_id ].wksp_id ].wksp;
+  if( FD_UNLIKELY( !pay_wksp ) ) FD_LOG_ERR(( "shred_pay workspace not joined" ));
+  in_ctx->pay_base     = pay_dcache;
+  in_ctx->pay_sz       = fd_dcache_data_sz( pay_dcache );
+  in_ctx->pay_base_off = (ulong)pay_dcache - (ulong)pay_wksp;
+}
+
+static inline int
+fd_net_in_link_mtu_ok( fd_topo_link_t const * link ) {
+  if( link->mtu==FD_NET_MTU ) return 1;
+  if( 0==strcmp( link->name, "shred_net" ) && link->mtu==sizeof(fd_net_tx_split_desc_t) ) return 1;
+  return 0;
+}
+
+/* fd_net_in_frag_validate_ctl checks input dcache bounds, TX packet
+   length, and split-TX control flags. */
+static inline void
+fd_net_in_frag_validate_ctl( fd_net_tile_t const * ctx,
+                             ulong                 in_idx,
+                             ulong                 chunk,
+                             ulong                 frame_sz,
+                             ulong                 ctl ) {
   fd_net_in_dcache_ctx_t const * input_ctx = &ctx->in_dcache_ctx[ in_idx ];
   if( FD_UNLIKELY( chunk<input_ctx->chunk0 ||
                    chunk>input_ctx->wmark  ||
@@ -380,6 +423,18 @@ fd_net_in_frag_validate( fd_net_tile_t const * ctx,
   if( FD_UNLIKELY( frame_sz>FD_ETH_PAYLOAD_MAX ) ) {
     FD_LOG_ERR(( "packet too big %lu (in_idx=%lu)", frame_sz, in_idx ));
   }
+  if( FD_UNLIKELY( (ctl & FD_NET_TX_CTL_SPLIT) && !input_ctx->pay_base ) ) {
+    FD_LOG_ERR(( "split tx on unconfigured link (in_idx=%lu)", in_idx ));
+  }
+}
+
+/* fd_net_in_frag_validate checks input dcache bounds and TX packet length. */
+static inline void
+fd_net_in_frag_validate( fd_net_tile_t const * ctx,
+                         ulong                 in_idx,
+                         ulong                 chunk,
+                         ulong                 frame_sz ) {
+  fd_net_in_frag_validate_ctl( ctx, in_idx, chunk, frame_sz, 0UL );
 }
 
 /* fd_net_iproute_msg_stage returns 1 if it staged an IPROUTE message, 0 otherwise. */
@@ -411,6 +466,68 @@ fd_net_tx_pkt_cpy( fd_net_tile_t const * ctx,
     fd_memcpy( dst+inner_ip_off, src+sizeof(fd_eth_hdr_t), frame_sz-sizeof(fd_eth_hdr_t) );
   } else {
     fd_memcpy( dst, src, frame_sz );
+  }
+}
+
+/* fd_net_tx_pkt_stage stages either a contiguous TX frame or a
+   two-segment split descriptor's header into `dst`.  Descriptor field
+   validation errors are recorded in ctx->tx_split.is_split = -1 so they
+   are only raised in after_frag once stem confirms during_frag was not
+   overrun by the producer. */
+static inline void
+fd_net_tx_pkt_stage( fd_net_tile_t * ctx,
+                     uchar *         dst,
+                     ulong           chunk,
+                     ulong           frame_sz,
+                     ulong           ctl,
+                     ulong           in_idx ) {
+  if( !(ctl & FD_NET_TX_CTL_SPLIT) ) {
+    ctx->tx_split.is_split = 0;
+    fd_net_tx_pkt_cpy( ctx, dst, chunk, frame_sz, in_idx );
+    return;
+  }
+
+  fd_net_in_dcache_ctx_t const * input_ctx = &ctx->in_dcache_ctx[ in_idx ];
+  fd_net_tx_split_desc_t const   desc      = *(fd_net_tx_split_desc_t const *)fd_chunk_to_laddr_const( input_ctx->wksp_base, chunk );
+  ulong const hdr_min = sizeof(fd_eth_hdr_t)+sizeof(fd_ip4_hdr_t)+sizeof(fd_udp_hdr_t);
+  ulong const hdr_sz  = (ulong)desc.hdr_sz;
+  ulong const pay_sz  = (ulong)desc.payload_sz;
+  if( FD_UNLIKELY( hdr_sz<hdr_min ||
+                   hdr_sz>sizeof(desc.hdr) ||
+                   hdr_sz+pay_sz!=frame_sz ||
+                   pay_sz>input_ctx->pay_sz ||
+                   desc.payload_off>input_ctx->pay_sz-pay_sz ) ) {
+    ctx->tx_split.is_split = -1;
+    return;
+  }
+
+  ulong wire_hdr_sz = hdr_sz;
+  if( FD_UNLIKELY( ctx->tx_route.use_gre ) ) {
+    ulong const gre_extra    = sizeof(fd_ip4_hdr_t)+sizeof(fd_gre_hdr_t);
+    ulong const inner_ip_off = sizeof(fd_eth_hdr_t)+gre_extra;
+    fd_memcpy( dst,              desc.hdr,                      sizeof(fd_eth_hdr_t) );
+    fd_memcpy( dst+inner_ip_off, desc.hdr+sizeof(fd_eth_hdr_t), hdr_sz-sizeof(fd_eth_hdr_t) );
+    wire_hdr_sz += gre_extra;
+  } else {
+    fd_memcpy( dst, desc.hdr, hdr_sz );
+  }
+
+  ctx->tx_split.is_split    = 1;
+  ctx->tx_split.payload     = input_ctx->pay_base + desc.payload_off;
+  ctx->tx_split.payload_off = input_ctx->pay_base_off + desc.payload_off;
+  ctx->tx_split.payload_sz  = desc.payload_sz;
+  ctx->tx_split.hdr_sz      = (ushort)wire_hdr_sz;
+}
+
+/* fd_net_tx_split_linearize appends the shared UDP payload right after
+   the prepared wire header in `frame` for slow-path / loopback / XDP
+   paths that require a contiguous buffer. */
+static inline void
+fd_net_tx_split_linearize( fd_net_tile_t * ctx,
+                           uchar *         frame ) {
+  if( ctx->tx_split.is_split==1 ) {
+    fd_memcpy( frame + ctx->tx_split.hdr_sz, ctx->tx_split.payload, ctx->tx_split.payload_sz );
+    ctx->tx_split.is_split = 0;
   }
 }
 

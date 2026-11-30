@@ -1347,6 +1347,115 @@ test_packet_memory( void ) {
 }
 
 static void
+test_split_tx( void ) {
+  static uchar fib_local[ 262144 ] __attribute__((aligned(FD_FIB4_ALIGN)));
+  static uchar fib_main [ 262144 ] __attribute__((aligned(FD_FIB4_ALIGN)));
+  static fd_neigh4_entry_t neigh[ 256 ] __attribute__((aligned(128)));
+  static fd_iavf_tx_desc_t tx_ring[ 8 ];
+  static ulong             comp_ring[ 8 ];
+  static ushort            frame_sz_ring[ 8 ];
+  static uint              tx_chunks[ 8 ];
+  static uchar             pay_buf[ 4096 ] __attribute__((aligned(64UL)));
+
+  test_vfs_init();
+  test_tile.vf_cnt        = 1UL;
+  test_tile.batch_size    = 64U;
+  test_tile.pay_wksp_iova = 0x40000000UL;
+  FD_TEST( fd_net_sock_init_ops( &test_tile.net.sock, &mock_sock_ops )==&test_tile.net.sock );
+
+  memset( tx_ring, 0, sizeof(tx_ring) );
+  memset( comp_ring, 0, sizeof(comp_ring) );
+  memset( frame_sz_ring, 0, sizeof(frame_sz_ring) );
+  for( ulong i=0UL; i<sizeof(pay_buf); i++ ) pay_buf[ i ] = (uchar)(0x3cU ^ i);
+
+  uint tail_reg = 0U;
+  fd_iavf_tile_vf_t * vf = &test_tile.vfs[ 0 ];
+  vf->tx_queue = (fd_iavf_queue_t) {
+    .ring      = tx_ring,
+    .depth     = 8U,
+    .tail      = &tail_reg,
+    .comp_ring = comp_ring,
+  };
+  for( uint i=0U; i<8U; i++ ) {
+    tx_chunks[ i ] = (uint)fd_laddr_to_chunk( fb_pkt_mem, fb_pkt_mem + FB_PKT_MEM_SZ + (ulong)i*FD_NET_MTU );
+  }
+  vf->tx_desc_buf_chunk = tx_chunks;
+  vf->tx_desc_frame_sz  = frame_sz_ring;
+
+  test_tile.net.pkt_buf_wksp_base = fb_pkt_mem;
+  test_tile.net.in_kind[ 0 ]      = FD_NET_IN_KIND_TX;
+  test_tile.net.in_dcache_ctx[ 0 ] = (fd_net_in_dcache_ctx_t) {
+    .wksp_base    = fb_pkt_mem,
+    .chunk0       = FB_IN_CHUNK,
+    .wmark        = FB_IN_CHUNK,
+    .pay_base     = pay_buf,
+    .pay_sz       = sizeof(pay_buf),
+    .pay_base_off = 0x1000UL,
+  };
+
+  FD_TEST( fd_fib4_join( test_tile.net.router.fib_local, fd_fib4_new( fib_local, 16UL, 16UL, 1UL ) ) );
+  FD_TEST( fd_fib4_join( test_tile.net.router.fib_main,  fd_fib4_new( fib_main,  16UL, 16UL, 1UL ) ) );
+  FD_TEST( fd_neigh4_hmap_new( neigh, 16UL, 1 ) );
+  FD_TEST( fd_neigh4_hmap_join( test_tile.net.router.neigh4, neigh, 16UL, 8UL, 1UL ) );
+
+  uint const dst_ip = FD_IP4_ADDR( 10,0,0,9 );
+  fd_neigh4_entry_t * e = fd_neigh4_hmap_upsert( test_tile.net.router.neigh4, &dst_ip );
+  fd_neigh4_entry_t n = { .ip4_addr=dst_ip, .state=FD_NEIGH4_STATE_ACTIVE, .mac_addr={ 9,8,7,6,5,4 } };
+  fd_neigh4_entry_atomic_st( e, &n );
+  fd_fib4_hop_t hop = { .rtype=FD_FIB4_RTYPE_UNICAST, .if_idx=4U, .ip4_src=FD_IP4_ADDR( 10,0,0,2 ) };
+  FD_TEST( fd_fib4_insert( test_tile.net.router.fib_main, dst_ip, 32, 0U, &hop ) );
+
+  /* Position ring at index 7 so the 2-descriptor packet wraps (7 -> 0) */
+  vf->tx_queue.prod   = 7UL;
+  vf->tx_queue.posted = 7UL;
+  vf->tx_queue.cons   = 7UL;
+
+  ulong const pay_off  = 256UL;
+  ulong const pay_len  = 1228UL;
+  ulong const pkt_sz   = sizeof(fd_ip4_udp_hdrs_t) + pay_len;
+  ulong const sig      = fd_disco_netmux_sig( dst_ip, 8001U, dst_ip, DST_PROTO_OUTGOING, sizeof(fd_ip4_udp_hdrs_t) );
+  fd_net_tx_split_desc_t * desc = (fd_net_tx_split_desc_t *)fd_chunk_to_laddr( fb_pkt_mem, FB_IN_CHUNK );
+  memset( desc, 0, sizeof(*desc) );
+  fd_ip4_udp_hdrs_t * hdr = (fd_ip4_udp_hdrs_t *)desc->hdr;
+  fd_ip4_udp_hdr_init( hdr, pay_len, 0U, 8001U );
+  hdr->ip4->daddr   = dst_ip;
+  hdr->ip4->check   = fd_ip4_hdr_check_fast( hdr->ip4 );
+  desc->payload_off = pay_off;
+  desc->payload_sz  = (ushort)pay_len;
+  desc->hdr_sz      = (ushort)sizeof(fd_ip4_udp_hdrs_t);
+
+  /* With 1 free slot left (prod-cons == depth-2 == 6), split TX must backpressure */
+  vf->tx_queue.cons = 1UL;
+  FD_TEST( 1==before_frag( &test_tile, 0UL, 0UL, sig ) );
+  vf->tx_queue.cons = 7UL;
+
+  FD_TEST( 0==before_frag( &test_tile, 0UL, 0UL, sig ) );
+  during_frag( &test_tile, 0UL, 0UL, sig, FB_IN_CHUNK, pkt_sz, FD_NET_TX_CTL_SPLIT );
+  after_frag ( &test_tile, 0UL, 0UL, sig, pkt_sz, 0UL, 0UL, NULL );
+  FD_TEST( vf->tx_queue.prod==9UL );
+
+  /* Descriptor 7 is header (ICRC, no EOP); Descriptor 0 is payload (EOP|ICRC) */
+  FD_TEST( tx_ring[ 7 ].buffer_iova==((ulong)tx_chunks[ 7 ]<<FD_CHUNK_LG_SZ) );
+  FD_TEST( tx_ring[ 7 ].cmd_type_offset_buffer_sz==( (FD_IAVF_TX_DESC_CMD_ICRC<<FD_IAVF_TX_DESC_CMD_SHIFT) | (42UL<<FD_IAVF_TX_DESC_BUFFER_SHIFT) ) );
+  FD_TEST( frame_sz_ring[ 7 ]==0U );
+
+  FD_TEST( tx_ring[ 0 ].buffer_iova==(test_tile.pay_wksp_iova + 0x1000UL + pay_off) );
+  FD_TEST( tx_ring[ 0 ].cmd_type_offset_buffer_sz==( ((FD_IAVF_TX_DESC_CMD_EOP|FD_IAVF_TX_DESC_CMD_ICRC)<<FD_IAVF_TX_DESC_CMD_SHIFT) | (pay_len<<FD_IAVF_TX_DESC_BUFFER_SHIFT) ) );
+  FD_TEST( frame_sz_ring[ 0 ]==(ushort)pkt_sz );
+
+  fd_iavf_hw_tx_flush( &vf->tx_queue );
+  FD_TEST( tail_reg==1U );
+  FD_TEST( 0UL!=(tx_ring[ 0 ].cmd_type_offset_buffer_sz & (FD_IAVF_TX_DESC_CMD_REPORT_STATUS<<FD_IAVF_TX_DESC_CMD_SHIFT)) );
+
+  /* Complete batch and verify 1 packet (not 2!) and exact bytes are counted */
+  tx_ring[ 0 ].cmd_type_offset_buffer_sz = FD_IAVF_TX_DESC_DONE;
+  ulong comp_bytes = 0UL;
+  FD_TEST( fd_iavf_hw_poll_tx( vf, &comp_bytes )==1UL );
+  FD_TEST( comp_bytes==pkt_sz );
+  FD_TEST( vf->tx_queue.cons==9UL );
+}
+
+static void
 test_queue_join( void ) {
   fd_topo_tile_t tile = {0};
   tile.iavf.member_cnt     = 2UL;
@@ -1480,6 +1589,7 @@ main( int argc, char ** argv ) {
   test_vf_batches();
   test_shared_links();
   test_packet_memory();
+  test_split_tx();
   test_queue_join();
 
   (void)fd_env_strip_cmdline_cstr ( &argc, &argv, "--page-sz",  NULL, NULL );

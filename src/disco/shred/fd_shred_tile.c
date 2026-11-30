@@ -228,6 +228,9 @@ typedef struct {
   ulong       net_out_chunk0;
   ulong       net_out_wmark;
   ulong       net_out_chunk;
+  uchar *     net_pay_base;
+  ulong       net_pay_off0;
+  ulong       net_pay_idx;
 
   /* This is the output link for shreds that is currently consumed by
      the repair and replay tile. */
@@ -800,19 +803,70 @@ alpenglow_marker:
   }
 }
 
-static inline void
-send_shred( fd_shred_ctx_t                 * ctx,
-            fd_stem_context_t              * stem,
-            fd_shred_t const               * shred,
-            fd_shred_dest_weighted_t const * dest,
-            ulong                            tsorig ) {
+/* Stage a shred payload once into this shred tile's slice of `shred_pay`
+   so all fanout destinations share the single temporal L3-resident copy.
+   Returns ULONG_MAX when `shred_pay` is not configured (legacy full-pkt
+   fallback). */
+static inline ulong
+stage_shred_payload( fd_shred_ctx_t *   ctx,
+                     fd_shred_t const * shred,
+                     int *              out_is_data,
+                     ulong *            out_shred_sz ) {
+  uchar const shred_type = fd_shred_type( shred->variant );
+  int   const is_data    = fd_shred_is_data( shred_type );
+  ulong const shred_sz   = fd_ulong_if( is_data, FD_SHRED_MIN_SZ, FD_SHRED_MAX_SZ );
+  *out_is_data  = is_data;
+  *out_shred_sz = shred_sz;
+  if( FD_UNLIKELY( !ctx->net_pay_base ) ) return ULONG_MAX;
 
+  ulong const slot_idx = ctx->net_pay_idx & (FD_SHRED_PAY_SLOTS - 1UL);
+  ctx->net_pay_idx++;
+  ulong const pay_off  = ctx->net_pay_off0 + slot_idx * FD_SHRED_PAY_STRIDE;
+  fd_memcpy( ctx->net_pay_base + pay_off, shred, shred_sz );
+  return pay_off;
+}
+
+static inline void
+send_shred_staged( fd_shred_ctx_t *                 ctx,
+                   fd_stem_context_t *              stem,
+                   fd_shred_t const *               shred,
+                   ulong                            pay_off,
+                   int                              is_data,
+                   ulong                            shred_sz,
+                   fd_shred_dest_weighted_t const * dest,
+                   ulong                            tsorig ) {
   if( FD_UNLIKELY( !dest->ip4 ) ) return;
 
-  uchar * packet = fd_chunk_to_laddr( ctx->net_out_mem, ctx->net_out_chunk );
+  ulong const pkt_sz = shred_sz + sizeof(fd_ip4_udp_hdrs_t);
+  ulong const sig    = fd_disco_netmux_sig( dest->ip4, dest->port, dest->ip4, DST_PROTO_OUTGOING, sizeof(fd_ip4_udp_hdrs_t) );
+  ulong const chunk  = ctx->net_out_chunk;
 
-  int is_data = fd_shred_is_data( fd_shred_type( shred->variant ) );
-  fd_ip4_udp_hdrs_t * hdr  = (fd_ip4_udp_hdrs_t *)packet;
+  if( FD_LIKELY( pay_off!=ULONG_MAX ) ) {
+    fd_net_tx_split_desc_t * desc = (fd_net_tx_split_desc_t *)fd_chunk_to_laddr( ctx->net_out_mem, chunk );
+    fd_ip4_udp_hdrs_t *      hdr  = (fd_ip4_udp_hdrs_t *)desc->hdr;
+    *hdr = *( is_data ? ctx->data_shred_net_hdr : ctx->parity_shred_net_hdr );
+
+    fd_ip4_hdr_t * ip4 = hdr->ip4;
+    ip4->daddr  = dest->ip4;
+    ip4->net_id = fd_ushort_bswap( ctx->net_id++ );
+    ip4->check  = 0U;
+    ip4->check  = fd_ip4_hdr_check_fast( ip4 );
+    hdr->udp->net_dport = fd_ushort_bswap( dest->port );
+
+    fd_memset( desc->hdr + sizeof(fd_ip4_udp_hdrs_t), 0, sizeof(desc->hdr) - sizeof(fd_ip4_udp_hdrs_t) );
+    desc->payload_off = pay_off;
+    desc->payload_sz  = (ushort)shred_sz;
+    desc->hdr_sz      = (ushort)sizeof(fd_ip4_udp_hdrs_t);
+    desc->reserved    = 0U;
+
+    ulong const tspub = fd_frag_meta_ts_comp( fd_tickcount() );
+    fd_stem_publish( stem, NET_OUT_IDX, sig, chunk, pkt_sz, FD_NET_TX_CTL_SPLIT, tsorig, tspub );
+    ctx->net_out_chunk = fd_dcache_compact_next( chunk, sizeof(fd_net_tx_split_desc_t), ctx->net_out_chunk0, ctx->net_out_wmark );
+    return;
+  }
+
+  uchar * packet = fd_chunk_to_laddr( ctx->net_out_mem, chunk );
+  fd_ip4_udp_hdrs_t * hdr = (fd_ip4_udp_hdrs_t *)packet;
   *hdr = *( is_data ? ctx->data_shred_net_hdr : ctx->parity_shred_net_hdr );
 
   fd_ip4_hdr_t * ip4 = hdr->ip4;
@@ -823,7 +877,6 @@ send_shred( fd_shred_ctx_t                 * ctx,
 
   hdr->udp->net_dport = fd_ushort_bswap( dest->port );
 
-  ulong shred_sz = fd_ulong_if( is_data, FD_SHRED_MIN_SZ, FD_SHRED_MAX_SZ );
 #if FD_HAS_AVX
   /* We're going to copy this shred potentially a bunch of times without
      reading it again, and we'd rather not thrash our cache, so we want
@@ -835,10 +888,7 @@ send_shred( fd_shred_ctx_t                 * ctx,
   fd_memcpy   ( packet+sizeof(fd_ip4_udp_hdrs_t), shred, shred_sz );
 #endif
 
-  ulong pkt_sz = shred_sz + sizeof(fd_ip4_udp_hdrs_t);
-  ulong tspub  = fd_frag_meta_ts_comp( fd_tickcount() );
-  ulong sig    = fd_disco_netmux_sig( dest->ip4, dest->port, dest->ip4, DST_PROTO_OUTGOING, sizeof(fd_ip4_udp_hdrs_t) );
-  ulong const chunk = ctx->net_out_chunk;
+  ulong const tspub = fd_frag_meta_ts_comp( fd_tickcount() );
   fd_stem_publish( stem, NET_OUT_IDX, sig, chunk, pkt_sz, 0UL, tsorig, tspub );
   ctx->net_out_chunk = fd_dcache_compact_next( chunk, pkt_sz, ctx->net_out_chunk0, ctx->net_out_wmark );
 }
@@ -871,31 +921,49 @@ fan_out( fd_shred_ctx_t *     ctx,
   ulong out_stride;
   ulong max_dest_cnt[1];
   fd_shred_dest_idx_t * dests;
+  ulong adtl_cnt;
+  fd_shred_dest_weighted_t const * adtl_dests;
   if( FD_LIKELY( !is_leader ) ) {
     out_stride = k;
     dests = fd_shred_dest_compute_children( sdest, shreds, k, _dests, k, fanout, fanout, max_dest_cnt );
     if( FD_UNLIKELY( !dests ) ) return; /* our own slot, or unknown leader: nothing to retransmit */
-
-    for( ulong i=0UL; i<k; i++ ) {
-      for( ulong j=0UL; j<ctx->adtl_dests_retransmit_cnt; j++ ) send_shred( ctx, stem, shreds[ i ], ctx->adtl_dests_retransmit+j, tsorig );
-    }
+    adtl_cnt   = ctx->adtl_dests_retransmit_cnt;
+    adtl_dests = ctx->adtl_dests_retransmit;
   } else {
-    for( ulong i=0UL; i<k; i++ ) {
-      for( ulong j=0UL; j<ctx->adtl_dests_leader_cnt; j++ ) send_shred( ctx, stem, shreds[ i ], ctx->adtl_dests_leader+j, tsorig );
-    }
     out_stride = k;
     *max_dest_cnt = 2UL; /* Root of turbine tree and next leader */
     dests = fd_shred_dest_compute_first( sdest, shreds, k, _dests );
+    adtl_cnt   = ctx->adtl_dests_leader_cnt;
+    adtl_dests = ctx->adtl_dests_leader;
 
-    /* Send leader shreds to the next leader.  At the epoch boundary,
-       this will be a no-op so we don't need to get the other sdest. */
-    fd_shred_dest_idx_t next_leader = fd_shred_dest_leader_for_slot( sdest, shreds[ 0 ]->slot + 4UL );
-    for( ulong i=0UL; i<k; i++ ) _dests[ k+i ] = fd_uint_if( next_leader==_dests[ i ], FD_SHRED_DEST_NO_DEST, next_leader );
+    if( FD_LIKELY( dests ) ) {
+      /* Send leader shreds to the next leader.  At the epoch boundary,
+         this will be a no-op so we don't need to get the other sdest. */
+      fd_shred_dest_idx_t next_leader = fd_shred_dest_leader_for_slot( sdest, shreds[ 0 ]->slot + 4UL );
+      for( ulong i=0UL; i<k; i++ ) _dests[ k+i ] = fd_uint_if( next_leader==_dests[ i ], FD_SHRED_DEST_NO_DEST, next_leader );
+    } else if( !adtl_cnt ) {
+      return;
+    }
   }
-  if( FD_UNLIKELY( !dests ) ) return;
 
   for( ulong i=0UL; i<k; i++ ) {
-    for( ulong j=0UL; j<*max_dest_cnt; j++ ) send_shred( ctx, stem, shreds[ i ], fd_shred_dest_idx_to_dest( sdest, dests[ j*out_stride+i ]), tsorig );
+    int   has_dest = (adtl_cnt > 0UL);
+    ulong peer_cnt = dests ? *max_dest_cnt : 0UL;
+    if( !has_dest ) {
+      for( ulong j=0UL; j<peer_cnt; j++ ) {
+        if( fd_shred_dest_idx_to_dest( sdest, dests[ j*out_stride+i ] )->ip4 ) { has_dest = 1; break; }
+      }
+      if( FD_UNLIKELY( !has_dest ) ) continue;
+    }
+    int   is_data  = 0;
+    ulong shred_sz = 0UL;
+    ulong pay_off  = stage_shred_payload( ctx, shreds[ i ], &is_data, &shred_sz );
+    for( ulong j=0UL; j<adtl_cnt; j++ ) {
+      send_shred_staged( ctx, stem, shreds[ i ], pay_off, is_data, shred_sz, adtl_dests+j, tsorig );
+    }
+    for( ulong j=0UL; j<peer_cnt; j++ ) {
+      send_shred_staged( ctx, stem, shreds[ i ], pay_off, is_data, shred_sz, fd_shred_dest_idx_to_dest( sdest, dests[ j*out_stride+i ] ), tsorig );
+    }
   }
 }
 
@@ -1253,8 +1321,19 @@ after_frag( fd_shred_ctx_t *    ctx,
         fd_shred_dest_idx_t * dests = fd_shred_dest_compute_children( sdest, &shred, 1UL, ctx->scratchpad_dests, 1UL, fanout, fanout, max_dest_cnt );
         if( FD_UNLIKELY( !dests ) ) break;
 
-        for( ulong i=0UL; i<ctx->adtl_dests_retransmit_cnt; i++ ) send_shred( ctx, stem, *out_shred, ctx->adtl_dests_retransmit+i, ctx->tsorig );
-        for( ulong j=0UL; j<*max_dest_cnt; j++ ) send_shred( ctx, stem, *out_shred, fd_shred_dest_idx_to_dest( sdest, dests[ j ] ), ctx->tsorig );
+        int has_dest = (ctx->adtl_dests_retransmit_cnt > 0UL);
+        if( !has_dest ) {
+          for( ulong j=0UL; j<*max_dest_cnt; j++ ) {
+            if( fd_shred_dest_idx_to_dest( sdest, dests[ j ] )->ip4 ) { has_dest = 1; break; }
+          }
+        }
+        if( has_dest ) {
+          int   is_data  = 0;
+          ulong shred_sz = 0UL;
+          ulong pay_off  = stage_shred_payload( ctx, *out_shred, &is_data, &shred_sz );
+          for( ulong i=0UL; i<ctx->adtl_dests_retransmit_cnt; i++ ) send_shred_staged( ctx, stem, *out_shred, pay_off, is_data, shred_sz, ctx->adtl_dests_retransmit+i, ctx->tsorig );
+          for( ulong j=0UL; j<*max_dest_cnt; j++ ) send_shred_staged( ctx, stem, *out_shred, pay_off, is_data, shred_sz, fd_shred_dest_idx_to_dest( sdest, dests[ j ] ), ctx->tsorig );
+        }
       } while( 0 );
     }
 
@@ -1493,6 +1572,21 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->net_out_mem    = topo->workspaces[ topo->objs[ net_out->dcache_obj_id ].wksp_id ].wksp;
   ctx->net_out_wmark  = fd_dcache_compact_wmark ( ctx->net_out_mem, net_out->dcache, net_out->mtu );
   ctx->net_out_chunk  = ctx->net_out_chunk0;
+
+  ctx->net_pay_base = NULL;
+  ctx->net_pay_off0 = 0UL;
+  ctx->net_pay_idx  = 0UL;
+  ulong const shred_pay_obj_id = fd_pod_query_ulong( topo->props, "shred_pay", ULONG_MAX );
+  if( FD_LIKELY( shred_pay_obj_id!=ULONG_MAX ) ) {
+    FD_TEST( net_out->mtu>=sizeof(fd_net_tx_split_desc_t) );
+    uchar * pay_dcache = fd_dcache_join( fd_topo_obj_laddr( topo, shred_pay_obj_id ) );
+    FD_TEST( pay_dcache );
+    FD_TEST( fd_dcache_data_sz( pay_dcache ) >= ctx->round_robin_cnt * FD_SHRED_PAY_SLOTS * FD_SHRED_PAY_STRIDE );
+    ctx->net_pay_base = pay_dcache;
+    ctx->net_pay_off0 = ctx->round_robin_id * FD_SHRED_PAY_SLOTS * FD_SHRED_PAY_STRIDE;
+  } else {
+    FD_TEST( net_out->mtu>=FD_NET_MTU );
+  }
 
   if( FD_LIKELY( ctx->shred_out_idx!=ULONG_MAX ) ) {
     fd_topo_link_t const * shred_out = &topo->links[ tile->out_link_id[ ctx->shred_out_idx ] ];
