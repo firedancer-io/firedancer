@@ -2180,7 +2180,8 @@ fd_feature_id_t const ids[] = {
                                  /* YbbRLkvenrocjGPGyoQE4wjnvYzTgfsk38NFmcYK7a5 */
     .name                      = "loader_v3_minimum_extend_program_size",
     .implemented               = 1,
-    .cleaned_up                = 0 },
+    .cleaned_up                = 1,
+    .hardcode_for_fuzzing      = 1 },
 
   { .index                     = offsetof(fd_features_t, define_ltds_fee_only_semantics)>>3,
     .id                        = {"\x04\xfb\xad\x24\xc6\x0e\x2a\x90\xb8\xa3\x51\xeb\x9a\xa6\x3b\x69\x1b\xd3\x00\x63\x95\xc3\xd8\xfb\xd8\xa5\xef\xd6\x92\xf1\x3f\xa0"},
