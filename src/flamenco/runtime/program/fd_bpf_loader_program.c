@@ -105,22 +105,11 @@ deploy_program( fd_exec_instr_ctx_t *     instr_ctx,
                 fd_bpf_deploy_scratch_t * scratch ) {
   int deploy_mode = 1;
 
-  uchar syscalls_mem[ FD_SBPF_SYSCALLS_FOOTPRINT ] __attribute__((aligned(FD_SBPF_SYSCALLS_ALIGN)));
-  fd_sbpf_syscalls_t * syscalls = fd_sbpf_syscalls_join( fd_sbpf_syscalls_new( syscalls_mem ) );
-  if( FD_UNLIKELY( !syscalls ) ) {
-    //TODO: full log including err
-    fd_log_collector_msg_literal( instr_ctx, "Failed to register syscalls" );
-    return FD_EXECUTOR_INSTR_ERR_PROGRAM_ENVIRONMENT_SETUP_FAILURE;
-  }
-
   /* https://github.com/anza-xyz/agave/blob/v5.0.0-alpha.1/runtime/src/bank.rs#L2066-L2076 */
   int   single_env  = FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, single_program_runtime_environment );
   ulong deploy_env_slot = instr_ctx->bank->f.slot + (single_env ? 0UL : 1UL);
 
-  fd_vm_syscall_register_slot( syscalls,
-                               deploy_env_slot,
-                               &instr_ctx->bank->f.features,
-                               1 );
+  uint syscall_set = fd_vm_syscall_set( deploy_env_slot, &instr_ctx->bank->f.features, 1 );
 
   /* Load executable */
   fd_sbpf_elf_info_t elf_info[ 1UL ];
@@ -149,7 +138,7 @@ deploy_program( fd_exec_instr_ctx_t *     instr_ctx,
   }
 
   /* Load program */
-  int err = fd_sbpf_program_load( prog, programdata, programdata_size, syscalls, &config, scratch->programdata, programdata_size );
+  int err = fd_sbpf_program_load( prog, programdata, programdata_size, syscall_set, &config, scratch->programdata, programdata_size );
   if( FD_UNLIKELY( err ) ) {
     return FD_EXECUTOR_INSTR_ERR_INVALID_ACC_DATA;
   }
@@ -172,7 +161,6 @@ deploy_program( fd_exec_instr_ctx_t *     instr_ctx,
     /* entry_pc                               */ prog->entry_pc,
     /* calldests                              */ prog->calldests,
     /* sbpf_version                           */ elf_info->sbpf_version,
-    /* syscalls                               */ syscalls,
     /* trace                                  */ NULL,
     /* sha                                    */ NULL,
     /* mem_regions                            */ NULL,
@@ -413,18 +401,6 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
 
   int err = FD_EXECUTOR_INSTR_SUCCESS;
 
-  uchar syscalls_mem[ FD_SBPF_SYSCALLS_FOOTPRINT ] __attribute__((aligned(FD_SBPF_SYSCALLS_ALIGN)));
-  fd_sbpf_syscalls_t * syscalls = fd_sbpf_syscalls_join( fd_sbpf_syscalls_new( syscalls_mem ) );
-  if( FD_UNLIKELY( !syscalls ) ) {
-    FD_LOG_CRIT(( "Unable to allocate syscalls" ));
-  }
-
-  /* TODO do we really need to re-do this on every instruction? */
-  fd_vm_syscall_register_slot( syscalls,
-                               instr_ctx->bank->f.slot,
-                               &instr_ctx->bank->f.features,
-                               0 );
-
   /* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L1362-L1368 */
   ulong                   input_sz                                 = 0UL;
   ulong                   pre_lens[256];
@@ -504,7 +480,6 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
     /* entry_pc                               */ cache_entry->entry_pc,
     /* calldests                              */ fd_progcache_rec_calldests( cache_entry, progcache_wksp ),
     /* sbpf_version                           */ cache_entry->sbpf_version,
-    /* syscalls                               */ syscalls,
     /* trace                                  */ NULL,
     /* sha                                    */ sha,
     /* input_mem_regions                      */ input_mem_regions,

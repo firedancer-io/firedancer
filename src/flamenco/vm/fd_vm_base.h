@@ -628,61 +628,52 @@ fd_vm_trace_printf( fd_vm_trace_t const * trace );
 
 /* fd_vm_syscall API **************************************************/
 
-/* FIXME: fd_sbpf_syscalls_t and fd_sbpf_syscall_func_t probably should
-   be moved from ballet/sbpf to here. */
-
-/* Note: the syscall map is kept separate from the fd_vm_t itself to
-   support, for example, multiple fd_vm_t executing transactions
-   concurrently for a slot.  They could use the same syscalls for setup,
-   memory and cache efficiency. */
-
-/* fd_vm_syscall_register inserts the syscall with the given cstr name
-   into the given syscalls.  The VM syscall implementation to use is
-   given by func (NULL is fine though a VM itself may not accept such as
-   valid).  The caller promises there is room in the syscall map.
-   Returns FD_VM_SUCCESS (0) on success or a FD_VM_ERR code (negative)
-   on failure.  Reasons for failure include INVAL (NULL syscalls, NULL
-   name, name or the hash of name already in the map).  On success,
-   syscalls retains a read-only interest in name (e.g. use an infinite
-   lifetime cstr here).  (This function is exposed to allow VM users to
-   add custom syscalls but most use cases probably should just call
-   fd_vm_syscall_register_slot below.)
+/* fd_vm_syscall_tbl is the syscall table (see FD_SBPF_SYSCALL_SLOT).
 
    IMPORTANT SAFETY TIP!  See notes in syscall/fd_vm_syscall.h on what a
    syscall should expect to see and what to return. */
 
-int
-fd_vm_syscall_register( fd_sbpf_syscalls_t *   syscalls,
-                        char const *           name,
-                        fd_sbpf_syscall_func_t func );
+struct fd_vm_syscall {
+  uint                   key;  /* Murmur3-32 hash of function name */
+  uint                   gate; /* FD_SBPF_SYSCALL_* bit */
+  fd_sbpf_syscall_func_t func;
+  char const *           name;
+};
 
-/* fd_vm_syscall_register_slot unmaps all syscalls in the current map
-   (also ending any interest in the corresponding name cstr) and
-   registers all syscalls appropriate for the slot.  Returns
-   FD_VM_SUCCESS (0) on success and FD_VM_ERR code (negative) on
-   failure.  Reasons for failure include INVAL (NULL syscalls) and FULL
-   (tried to register too many system calls ... compile time map size
-   needs to be adjusted).
+typedef struct fd_vm_syscall fd_vm_syscall_t;
 
-   If features is NULL, slot is ignored and all feature-gated syscalls
-   are registered.
+extern fd_vm_syscall_t const fd_vm_syscall_tbl[ FD_SBPF_SYSCALL_SLOT_CNT ];
 
-   is_deploy should be 1 if the set of syscalls registered should be that
-   used to verify programs before they are deployed, and 0 if it
-   should be the set used to execute programs. */
+/* fd_vm_syscall_query returns the syscall with the given key if it is
+   in set (bit-or of FD_SBPF_SYSCALL_*) and NULL otherwise. */
 
-int
-fd_vm_syscall_register_slot( fd_sbpf_syscalls_t *  syscalls,
-                             ulong                 slot,
-                             fd_features_t const * features,
-                             uchar                 is_deploy );
+FD_FN_PURE static inline fd_vm_syscall_t const *
+fd_vm_syscall_query( uint key,
+                     uint set ) {
+  fd_vm_syscall_t const * e = fd_vm_syscall_tbl + FD_SBPF_SYSCALL_SLOT( key );
+  return fd_ptr_if( (e->key==key) & !!(e->gate & set), e, NULL );
+}
 
-/* fd_vm_syscall_register_all is a shorthand for registering all
-   syscalls (see register slot). */
+/* fd_vm_syscall_set returns the set of syscalls available at slot.  If
+   features is NULL, slot is ignored and all feature-gated syscalls are
+   included.
 
-static inline int
-fd_vm_syscall_register_all( fd_sbpf_syscalls_t * syscalls, uchar is_deploy ) {
-  return fd_vm_syscall_register_slot( syscalls, 0UL, NULL, is_deploy );
+   is_deploy should be 1 if the set should be that used to verify
+   programs before they are deployed, and 0 if it should be the set
+   used to execute programs. */
+
+FD_FN_PURE static inline uint
+fd_vm_syscall_set( ulong                 slot,
+                   fd_features_t const * features,
+                   int                   is_deploy ) {
+  uint set = FD_SBPF_SYSCALL_ALL;
+  if( features ) {
+    set = FD_SBPF_SYSCALL_BASE | FD_SBPF_SYSCALL_NODEPLOY
+        | fd_uint_if( FD_FEATURE_ACTIVE( slot, features, enable_sha512_syscall          ), FD_SBPF_SYSCALL_SHA512,          0U )
+        | fd_uint_if( FD_FEATURE_ACTIVE( slot, features, enable_big_mod_exp_syscall     ), FD_SBPF_SYSCALL_BIG_MOD_EXP,     0U );
+  }
+  if( is_deploy ) set &= ~FD_SBPF_SYSCALL_NODEPLOY;
+  return set;
 }
 
 FD_PROTOTYPES_END

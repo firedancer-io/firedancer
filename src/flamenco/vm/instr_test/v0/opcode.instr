@@ -134,6 +134,7 @@ $ op=82 imm=0 : vfy
 $ op=83 imm=0 : vfy
 $ op=84 imm=0 : ok   # neg32 reg
 $ op=85 imm=0 : err  # call imm
+$ op=85 imm=b6fc1a11 : err  # call imm (abort)
 $ op=86 imm=0 : vfy
 $ op=87 imm=0 : ok   # neg64 reg
 $ op=88 imm=0 : vfy

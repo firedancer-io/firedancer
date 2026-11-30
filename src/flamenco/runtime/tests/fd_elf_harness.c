@@ -60,16 +60,14 @@ fd_solfuzz_pb_elf_loader_run( fd_solfuzz_runner_t * runner,
   /* Set up loading context */
   void *               rodata         = fd_spad_alloc_check( spad, FD_SBPF_PROG_RODATA_ALIGN, info.bin_sz );
   fd_sbpf_program_t *  prog           = fd_sbpf_program_new( fd_spad_alloc_check( spad, fd_sbpf_program_align(), fd_sbpf_program_footprint( &info ) ), &info, rodata );
-  fd_sbpf_syscalls_t * syscalls       = fd_sbpf_syscalls_new( fd_spad_alloc_check( spad, fd_sbpf_syscalls_align(), fd_sbpf_syscalls_footprint() ));
   void *               rodata_scratch = fd_spad_alloc_check( spad, 1UL, elf_sz );
 
-  /* Register syscalls given the active feature set. We can pass in an
-     arbitrary slot as its just used to check if features should be
-     active or not. */
-  FD_TEST( !fd_vm_syscall_register_slot( syscalls, UINT_MAX, &feature_set, !!config.elf_deploy_checks ) );
+  /* We can pass in an arbitrary slot as its just used to check if
+     features should be active or not. */
+  uint syscall_set = fd_vm_syscall_set( UINT_MAX, &feature_set, !!config.elf_deploy_checks );
 
   /* Load */
-  err = fd_sbpf_program_load( prog, elf_bin, elf_sz, syscalls, &config, rodata_scratch, elf_sz );
+  err = fd_sbpf_program_load( prog, elf_bin, elf_sz, syscall_set, &config, rodata_scratch, elf_sz );
   if( err ) {
     effects->err_code = (uint)(-err);
     *output = effects;

@@ -579,7 +579,6 @@ fd_vm_init(
    ulong                     entry_pc,
    ulong const *             calldests,
    ulong                     sbpf_version,
-   fd_sbpf_syscalls_t *      syscalls,
    fd_vm_trace_t *           trace,
    fd_sha256_t *             sha,
    fd_vm_input_region_t *    mem_regions,
@@ -628,7 +627,11 @@ fd_vm_init(
   vm->entry_pc                               = entry_pc;
   vm->calldests                              = calldests;
   vm->sbpf_version                           = sbpf_version;
-  vm->syscalls                               = syscalls;
+  vm->syscall_set                            = 0U;
+  if( instr_ctx ) {
+    vm->syscall_set = instr_ctx->bank ? fd_vm_syscall_set( instr_ctx->bank->f.slot, &instr_ctx->bank->f.features, 0 )
+                                      : FD_SBPF_SYSCALL_ALL;
+  }
   vm->trace                                  = trace;
   vm->sha                                    = sha;
   vm->input_mem_regions                      = mem_regions;

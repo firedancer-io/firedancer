@@ -17,19 +17,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Same syscall hash set as test_sbpf_loader.c.  reject_broken_elfs is 0
-   (runtime), so syscall resolution is not enforced at load; using the same
-   set for both the fast and slow loads keeps them comparable regardless. */
-static uint const _syscalls[] = {
-  0xb6fc1a11, 0x686093bb, 0x207559bd, 0x5c2a3178, 0x52ba5096,
-  0x7ef088ca, 0x9377323c, 0x48504a38, 0x11f49d86, 0xd7793abb,
-  0x17e40350, 0x174c5122, 0xaa2607ca, 0xdd1c41a6, 0xd56b5fe9,
-  0x23a29a61, 0x3b97b73c, 0xbf7188f6, 0x717cc4a3, 0x434371f8,
-  0x5fdcde31, 0x3770fb22, 0xa22b9c85, 0xd7449092, 0x83f00e8f,
-  0xa226d3eb, 0x5d2245e4, 0x7317b434, 0xadb8efc8, 0x85532d94,
-  0U
-};
-
 /* fix_ prefix: an unprefixed fixture named after a libc symbol (clock)
    collides with it at link time. */
 
@@ -50,7 +37,6 @@ typedef struct {
   void *              rodata;
   void *              prog_buf;
   void *              scratch;  /* NULL on the fast path */
-  void *              sys_buf;
 } loaded_t;
 
 static int
@@ -63,21 +49,18 @@ do_load( uchar const *              bin,
 
   out->rodata   = malloc( fd_ulong_max( rodata_sz, 1UL ) );
   out->prog_buf = aligned_alloc( fd_sbpf_program_align(), fd_sbpf_program_footprint( info ) );
-  out->sys_buf  = aligned_alloc( fd_sbpf_syscalls_align(), fd_sbpf_syscalls_footprint() );
   out->scratch  = fast ? NULL : malloc( fd_ulong_max( bin_sz, 1UL ) );
-  FD_TEST( out->rodata && out->prog_buf && out->sys_buf );
+  FD_TEST( out->rodata && out->prog_buf );
 
   fd_sbpf_program_t *  prog = fd_sbpf_program_new( out->prog_buf, info, out->rodata );
   FD_TEST( prog );
-  fd_sbpf_syscalls_t * sys  = fd_sbpf_syscalls_new( out->sys_buf );
-  for( uint const * x=_syscalls; *x; x++ ) fd_sbpf_syscalls_insert( sys, (ulong)*x );
 
   fd_sbpf_loader_config_t config = { 0 };
   config.elf_deploy_checks = 0; /* runtime path */
   config.sbpf_min_version  = FD_SBPF_V0;
   config.sbpf_max_version  = FD_SBPF_V3;
 
-  int err = fd_sbpf_program_load( prog, bin, bin_sz, sys, &config,
+  int err = fd_sbpf_program_load( prog, bin, bin_sz, FD_SBPF_SYSCALL_ALL, &config,
                                   out->scratch, fast ? 0UL : bin_sz );
   out->prog = prog;
   return err;
@@ -86,7 +69,7 @@ do_load( uchar const *              bin,
 static void
 free_loaded( loaded_t * l ) {
   fd_sbpf_program_delete( l->prog );
-  free( l->rodata ); free( l->prog_buf ); free( l->sys_buf );
+  free( l->rodata ); free( l->prog_buf );
   if( l->scratch ) free( l->scratch );
 }
 

@@ -118,7 +118,7 @@ struct __attribute__((aligned(FD_VM_HOST_REGION_ALIGN))) fd_vm {
   /* FIXME: ADD BIT VECTOR OF FORBIDDEN BRANCH TARGETS (E.G.
      INTO THE MIDDLE OF A MULTIWORD INSTRUCTION) */
 
-  fd_sbpf_syscalls_t const * syscalls; /* The map of syscalls (sharable over multiple concurrently running vm) */
+  uint syscall_set; /* FD_SBPF_SYSCALL_* bit set */
 
   fd_vm_trace_t * trace; /* Location to stream traces (no tracing if NULL) */
 
@@ -316,7 +316,6 @@ fd_vm_init(
    ulong                     entry_pc,
    ulong const *             calldests,
    ulong                     sbpf_version,
-   fd_sbpf_syscalls_t *      syscalls,
    fd_vm_trace_t *           trace,
    fd_sha256_t *             sha,
    fd_vm_input_region_t *    mem_regions,

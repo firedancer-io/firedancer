@@ -326,7 +326,7 @@ env_build( fd_svm_mini_t *        mini,
     rodata, sizeof(rodata),
     NULL, 0UL, 0UL, 0UL, 0UL, NULL,
     TEST_VM_DEFAULT_SBPF_VERSION,
-    NULL, NULL, mini->sha256, NULL, 0U,
+    NULL, mini->sha256, NULL, 0U,
     arm, (uchar)cfg->is_deprecated,
     0, (ulong[ FD_VM_REG_CNT ]){ 0 }
   ) );
@@ -2274,10 +2274,6 @@ test_callee_cu_exhaustion_during( fd_svm_mini_t * mini ) {
    account. */
 static void
 test_cpi_caller_input_bounds_after_shrink( fd_svm_mini_t * mini ) {
-  uchar sys_mem[ FD_SBPF_SYSCALLS_FOOTPRINT ] __attribute__((aligned(FD_SBPF_SYSCALLS_ALIGN)));
-  fd_sbpf_syscalls_t * syscalls = fd_sbpf_syscalls_join( fd_sbpf_syscalls_new( sys_mem ) );
-  FD_TEST( fd_vm_syscall_register_all( syscalls, 0 ) == FD_VM_SUCCESS );
-
   uint cpi_hashes[2] = {
     fd_murmur3_32( "sol_invoke_signed_rust", 22UL, 0U ),
     fd_murmur3_32( "sol_invoke_signed_c",    19UL, 0U ),
@@ -2348,7 +2344,7 @@ test_cpi_caller_input_bounds_after_shrink( fd_svm_mini_t * mini ) {
           vm->text_cnt     = sizeof(caller_prog) / sizeof(ulong);
           vm->text_sz      = sizeof(caller_prog);
           vm->sbpf_version = FD_SBPF_V3;
-          vm->syscalls     = syscalls;
+          vm->syscall_set  = FD_SBPF_SYSCALL_ALL;
           vm->pc           = 0UL;
           vm->ic           = 0UL;
           vm->cu           = 200000UL;
@@ -2409,7 +2405,7 @@ test_cpi_caller_input_bounds_after_shrink( fd_svm_mini_t * mini ) {
       vm->text_cnt     = sizeof(cpi_only_prog) / sizeof(ulong);
       vm->text_sz      = sizeof(cpi_only_prog);
       vm->sbpf_version = FD_SBPF_V3;
-      vm->syscalls     = syscalls;
+      vm->syscall_set  = FD_SBPF_SYSCALL_ALL;
       vm->pc           = 0UL;
       vm->ic           = 0UL;
       vm->cu           = 200000UL;
@@ -2428,8 +2424,6 @@ test_cpi_caller_input_bounds_after_shrink( fd_svm_mini_t * mini ) {
       FD_TEST( vm->region_st_sz[ FD_VM_INPUT_REGION ] == 0U );
     }
   }
-
-  fd_sbpf_syscalls_delete( fd_sbpf_syscalls_leave( syscalls ) );
 }
 
 int

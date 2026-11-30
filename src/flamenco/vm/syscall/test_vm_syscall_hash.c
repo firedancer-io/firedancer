@@ -188,7 +188,7 @@ main( int     argc,
   int vm_ok = !!fd_vm_init(
       vm, instr_ctx, FD_VM_HEAP_DEFAULT, FD_VM_COMPUTE_UNIT_LIMIT,
       rodata, rodata_sz, NULL, 0UL, 0UL, 0UL, 0UL, NULL,
-      TEST_VM_DEFAULT_SBPF_VERSION, NULL, NULL, sha,
+      TEST_VM_DEFAULT_SBPF_VERSION, NULL, sha,
       NULL, 0U, NULL, 0,
       0, (ulong[ FD_VM_REG_CNT ]){ 0 } );
   FD_TEST( vm_ok );

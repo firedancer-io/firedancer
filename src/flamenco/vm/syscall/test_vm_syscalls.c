@@ -307,49 +307,57 @@ test_vm_syscall_sol_log_data( char const *            test_case_name,
   FD_LOG_NOTICE(( "Passed test program (%s)", test_case_name ));
 }
 
+/* Every table entry sits in its hash slot under murmur3_32(name) and
+   the loader's table agrees with the VM's. */
+
 static void
-dump_syscall_table( void ) {
-  fd_sbpf_syscalls_t _syscalls[ 1UL<<FD_SBPF_SYSCALLS_LG_SLOT_CNT ] = {0};
-  fd_sbpf_syscalls_t * syscalls = fd_sbpf_syscalls_join( fd_sbpf_syscalls_new( _syscalls ) );
-  FD_TEST( syscalls );
+test_syscall_tbl( void ) {
+  ulong cnt = 0UL;
+# define X( key, name, func, gate ) cnt++;
+  FD_SBPF_SYSCALLS( X )
+# undef X
 
-  FD_TEST( fd_vm_syscall_register_all( syscalls, 0 )==FD_VM_SUCCESS );
-
-  FD_LOG_NOTICE(( "Syscall table" ));
-  for( ulong slot=0UL; slot<(1UL<<FD_SBPF_SYSCALLS_LG_SLOT_CNT); slot++ ) {
-    fd_sbpf_syscalls_t * entry = syscalls+slot;
-    if( entry->func ) {
-      FD_LOG_NOTICE(( "  %08x %s", (uint)entry->key, entry->name ));
+  ulong used = 0UL;
+  for( ulong slot=0UL; slot<FD_SBPF_SYSCALL_SLOT_CNT; slot++ ) {
+    fd_vm_syscall_t const * e = fd_vm_syscall_tbl+slot;
+    FD_TEST( e->key ==fd_sbpf_syscall_tbl[ slot ].key  );
+    FD_TEST( e->gate==fd_sbpf_syscall_tbl[ slot ].gate );
+    if( !e->gate ) {
+      FD_TEST( !fd_vm_syscall_query( e->key, FD_SBPF_SYSCALL_ALL ) );
+      continue;
     }
+    FD_TEST( fd_uint_is_pow2( e->gate ) && (e->gate & FD_SBPF_SYSCALL_ALL) );
+    FD_TEST( e->func );
+    FD_TEST( e->key==fd_murmur3_32( e->name, strlen( e->name ), 0U ) );
+    FD_TEST( FD_SBPF_SYSCALL_SLOT( e->key )==slot );
+    FD_TEST( fd_vm_syscall_query ( e->key, e->gate )==e );
+    FD_TEST( fd_sbpf_syscall_test( e->key, e->gate ) );
+    FD_TEST( !fd_vm_syscall_query ( e->key, FD_SBPF_SYSCALL_ALL & ~e->gate ) );
+    FD_TEST( !fd_sbpf_syscall_test( e->key, FD_SBPF_SYSCALL_ALL & ~e->gate ) );
+    used++;
   }
-
-  fd_sbpf_syscalls_delete( fd_sbpf_syscalls_leave( syscalls ) );
+  FD_TEST( used==cnt );
 }
 
-/* Feature-gated syscalls must stay unregistered at slot 0 when their
+/* Feature-gated syscalls must stay unavailable at slot 0 when their
    feature is disabled (slot 0 is a valid feature_slot). */
 
 static void
-test_register_slot0( void ) {
-  fd_sbpf_syscalls_t _syscalls[ 1UL<<FD_SBPF_SYSCALLS_LG_SLOT_CNT ] = {0};
-  fd_sbpf_syscalls_t * syscalls = fd_sbpf_syscalls_join( fd_sbpf_syscalls_new( _syscalls ) );
-  FD_TEST( syscalls );
-
-  ulong sha512_key = (ulong)fd_murmur3_32( "sol_sha512", 10UL, 0U );
+test_syscall_set( void ) {
+  uint sha512_key     = fd_murmur3_32( "sol_sha512",      10UL, 0U );
+  uint alloc_free_key = fd_murmur3_32( "sol_alloc_free_", 15UL, 0U );
 
   fd_features_t features[1];
   fd_features_disable_all( features );
-  FD_TEST( fd_vm_syscall_register_slot( syscalls, 0UL, features, 0 )==FD_VM_SUCCESS );
-  FD_TEST( !fd_sbpf_syscalls_query( syscalls, sha512_key, NULL ) );
+  FD_TEST( fd_vm_syscall_set( 0UL, features, 0 )==(FD_SBPF_SYSCALL_BASE|FD_SBPF_SYSCALL_NODEPLOY) );
+  FD_TEST( !fd_vm_syscall_query( sha512_key, fd_vm_syscall_set( 0UL, features, 0 ) ) );
 
   features->enable_sha512_syscall = 0UL;
-  FD_TEST( fd_vm_syscall_register_slot( syscalls, 0UL, features, 0 )==FD_VM_SUCCESS );
-  FD_TEST( fd_sbpf_syscalls_query( syscalls, sha512_key, NULL ) );
+  FD_TEST( fd_vm_syscall_query( sha512_key, fd_vm_syscall_set( 0UL, features, 0 ) ) );
 
-  FD_TEST( fd_vm_syscall_register_all( syscalls, 0 )==FD_VM_SUCCESS );
-  FD_TEST( fd_sbpf_syscalls_query( syscalls, sha512_key, NULL ) );
-
-  fd_sbpf_syscalls_delete( fd_sbpf_syscalls_leave( syscalls ) );
+  FD_TEST( fd_vm_syscall_set( 0UL, NULL, 0 )==FD_SBPF_SYSCALL_ALL );
+  FD_TEST(  fd_vm_syscall_query( alloc_free_key, fd_vm_syscall_set( 0UL, NULL, 0 ) ) );
+  FD_TEST( !fd_vm_syscall_query( alloc_free_key, fd_vm_syscall_set( 0UL, NULL, 1 ) ) );
 }
 
 #define TEST_VM_U8_SLICE( _vaddr, _sz ) ((fd_vm_haddr_query_t){ .vaddr = (_vaddr), .align = FD_VM_ALIGN_RUST_U8,  .sz = (_sz), .is_slice = 1 })
@@ -454,7 +462,6 @@ main( int     argc,
       /* entry_pc                               */ 0UL,
       /* calldests                              */ NULL,
       /* sbpf_version                           */ TEST_VM_DEFAULT_SBPF_VERSION,
-      /* syscalls                               */ NULL,
       /* trace                                  */ NULL,
       /* sha                                    */ sha,
       /* mem_regions                            */ input_mem_regions,
@@ -930,8 +937,8 @@ main( int     argc,
   fd_sha256_delete( fd_sha256_leave( sha ) );
   fd_rng_delete   ( fd_rng_leave   ( rng ) );
 
-  dump_syscall_table();
-  test_register_slot0();
+  test_syscall_tbl();
+  test_syscall_set();
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();
