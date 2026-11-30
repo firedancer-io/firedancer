@@ -359,22 +359,45 @@ interp_dispatch:
   INTERP_ALU( 0x84, *_d = (ulong)( -(uint)*_d ) ); /* NEG */
 
   INTERP_BRANCH_BEGIN(0x85) { /* CALL_IMM */
-    uint imm = INS_IMM;
-    fd_vm_syscall_t const * syscall = fd_vm_syscall_query( imm, vm->syscall_set );
-    if( FD_LIKELY( !syscall ) ) {
-      ulong target_pc;
-      if( FD_UNLIKELY( imm==0x71e3cf81U ) ) { /* "entrypoint" */
-        target_pc = vm->entry_pc;
-      } else {
-        target_pc = (ulong)fd_pchash_inverse( imm );
-        if( FD_UNLIKELY( target_pc>=text_cnt || !fd_sbpf_calldests_test( vm->calldests, target_pc ) ) ) {
-          goto sigillbr;
-        }
-      }
+
+    /* Agave's order of checks
+       (https://github.com/anza-xyz/sbpf/blob/v0.14.4/src/interpreter.rs#L565-L572):
+        1. Lookup imm hash in the syscall registry
+        2. Lookup imm hash in FunctionRegistry (calldests_test is our equivalent)
+        3. Push stack frame
+        4. Check PC
+        5. Update PC
+
+       We do step 2 first as internal calls are the common case.  This
+       is safe because the loader rejects any call destination whose
+       hash collides with a syscall.  The PC check also serves as a
+       bounds check for the calldests_test call, so it has to precede
+       it.  The VM state matches in all ways except error code.
+
+       Note we do the stack push before updating the pc.  This implies
+       that the call stack frame gets allocated _before_ checking if the
+       call target is valid.  It would be fine to switch the order
+       though such would change the precise faulting semantics of
+       sigtextbr and sigstack. */
+
+    uint  imm       = INS_IMM;
+    ulong target_pc = (ulong)fd_pchash_inverse( imm );
+    if( FD_LIKELY( target_pc<text_cnt && fd_sbpf_calldests_test( vm->calldests, target_pc ) ) ) {
       INTERP_STACK_PUSH;
       pc = target_pc - 1UL;
     } else {
-      INTERP_SYSCALL_EXEC;
+      fd_vm_syscall_t const * syscall = fd_vm_syscall_query( imm, vm->syscall_set );
+      if( FD_LIKELY( syscall ) ) {
+        INTERP_SYSCALL_EXEC;
+      } else if( imm==0x71e3cf81U ) {
+        /* Special case to handle entrypoint.
+           ebpf::hash_symbol_name(b"entrypoint") = 0x71e3cf81, and
+           fd_pchash_inverse( 0x71e3cf81U ) = 0xb00c380U */
+        INTERP_STACK_PUSH;
+        pc = vm->entry_pc - 1UL;
+      } else {
+        goto sigillbr; /* different return between 0x85 and 0x8d */
+      }
     }
   }
   INTERP_BRANCH_END;
