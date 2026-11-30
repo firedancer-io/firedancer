@@ -1022,13 +1022,12 @@ disk_insert_prepare_write_locked( fd_store_t                 * store,
                                   disk_view_t                * view ) {
   fd_shredb_ring_entry_t * pool = disk_ring_pool_laddr( store );
 
-  /* A READY root-map key wins even when the new shred has a different
-     full index. */
+  /* A READY or in-flight WRITING root-map key wins even when the new
+     shred has a different full index. */
   uint exist_idx = disk_root_lookup_locked( store, root_key );
   if( exist_idx!=UINT_MAX ) {
     ulong state = disk_cell_state( pool[exist_idx].tag );
-    if( FD_UNLIKELY( state==FD_SHREDB_CELL_WRITING ) ) return FD_STORE_DISK_INSERT_ERR;
-    FD_TEST( state==FD_SHREDB_CELL_READY );
+    FD_TEST( state==FD_SHREDB_CELL_READY || state==FD_SHREDB_CELL_WRITING );
     return FD_STORE_DISK_INSERT_DUP;
   }
 
