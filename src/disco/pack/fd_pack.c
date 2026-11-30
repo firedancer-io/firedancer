@@ -1104,7 +1104,7 @@ fd_pack_estimate_rewards_and_compute( fd_txn_e_t             * txne,
       max_allocated_data_per_block             max_cost_per_block
 
      0       <=allocated_data      <=20 * 1024^2
-     30*10^6 <= max_cost_per_block < 2^32
+     50*10^6 <= max_cost_per_block < 2^32
      1020    <= cost_estimate      < 1.6 * 10^6
      50*10^6 <= max_allocated_data_per_block <= 100 * 1000^2
                 (changes with the slot time duration)
