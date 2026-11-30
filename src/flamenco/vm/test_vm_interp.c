@@ -421,6 +421,105 @@ test_trace_notrace_parity( fd_exec_instr_ctx_t * instr_ctx ) {
 }
 
 static void
+test_virtual_call_opcodes( fd_exec_instr_ctx_t * instr_ctx ) {
+  uint stack_height_hash = fd_murmur3_32( "sol_get_stack_height", 20UL, 0U );
+  uint abort_hash        = fd_murmur3_32( "abort",                 5UL, 0U );
+  uint stack_height_slot = FD_SBPF_SYSCALL_SLOT( stack_height_hash );
+  uint abort_slot        = FD_SBPF_SYSCALL_SLOT( abort_hash );
+
+  /* 1. Validator must reject raw virtual opcodes 0x88 and 0x89 in every SBPF version. */
+  ulong versions[] = { FD_SBPF_V0, FD_SBPF_V1, FD_SBPF_V2, FD_SBPF_V3 };
+  for( ulong i=0UL; i<sizeof(versions)/sizeof(versions[0]); i++ ) {
+    ulong raw_88[] = {
+      fd_vm_instr( 0x88, 0UL, 1UL, 0, 1U ),
+      fd_vm_instr( FD_SBPF_OP_EXIT, 0UL, 0UL, 0, 0U ),
+    };
+    ulong raw_89[] = {
+      fd_vm_instr( 0x89, 0UL, 0UL, 0, stack_height_slot ),
+      fd_vm_instr( FD_SBPF_OP_EXIT, 0UL, 0UL, 0, 0U ),
+    };
+    FD_TEST( test_vm_validate( versions[ i ], raw_88, 2UL, instr_ctx )!=FD_VM_SUCCESS );
+    FD_TEST( test_vm_validate( versions[ i ], raw_89, 2UL, instr_ctx )!=FD_VM_SUCCESS );
+  }
+
+  /* 2. On sBPFv0/v2, 0x88 and 0x89 must trap as unsupported instruction (never SIGSEGV on imm=0). */
+  ulong v0_88[] = {
+    fd_vm_instr( 0x88, 0UL, 0UL, 0, 0U ),
+    fd_vm_instr( FD_SBPF_OP_EXIT, 0UL, 0UL, 0, 0U ),
+  };
+  ulong v0_89[] = {
+    fd_vm_instr( 0x89, 0UL, 0UL, 0, 0U ),
+    fd_vm_instr( FD_SBPF_OP_EXIT, 0UL, 0UL, 0, 0U ),
+  };
+  assert_trace_notrace_eq( "vcall-88-sigill-v0", FD_SBPF_V0, 100UL, v0_88, 2UL, NULL,
+                           FD_VM_ERR_EBPF_UNSUPPORTED_INSTRUCTION, 0UL, instr_ctx );
+  assert_trace_notrace_eq( "vcall-89-sigill-v0", FD_SBPF_V0, 100UL, v0_89, 2UL, NULL,
+                           FD_VM_ERR_EBPF_UNSUPPORTED_INSTRUCTION, 0UL, instr_ctx );
+  assert_trace_notrace_eq( "vcall-88-sigill-v2", FD_SBPF_V2, 100UL, v0_88, 2UL, NULL,
+                           FD_VM_ERR_EBPF_UNSUPPORTED_INSTRUCTION, 0UL, instr_ctx );
+  assert_trace_notrace_eq( "vcall-89-sigill-v2", FD_SBPF_V2, 100UL, v0_89, 2UL, NULL,
+                           FD_VM_ERR_EBPF_UNSUPPORTED_INSTRUCTION, 0UL, instr_ctx );
+
+  /* 3. On sBPFv3, 0x88 (forward + backward calls, shadow stack r6 preservation) and
+        0x89 (pre-resolved syscall) execute identically in trace and notrace modes. */
+  ulong prog_v3_calls[] = {
+    fd_vm_instr( FD_SBPF_OP_JA,        0UL, 0UL, 2, 0U                ), /* pc=0: jump to pc=3 */
+    fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 0UL, 0UL, 0, 42U               ), /* pc=1: backward target */
+    fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U                ), /* pc=2 */
+    fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 6UL, 0UL, 0, 700U              ), /* pc=3 */
+    fd_vm_instr( 0x88,                 0UL, 1UL, 0, 7U                ), /* pc=4: fwd call -> pc=7 */
+    fd_vm_instr( FD_SBPF_OP_ADD64_REG, 0UL, 6UL, 0, 0U                ), /* pc=5: r6 restored to 700 */
+    fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U                ), /* pc=6 */
+    fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 6UL, 0UL, 0, 999U              ), /* pc=7: clobber r6 */
+    fd_vm_instr( 0x88,                 0UL, 1UL, 0, 1U                ), /* pc=8: bwd call -> pc=1 (r0=42) */
+    fd_vm_instr( FD_SBPF_OP_MOV64_REG, 7UL, 0UL, 0, 0U                ), /* pc=9: r7=42 */
+    fd_vm_instr( 0x89,                 0UL, 0UL, 0, stack_height_slot ), /* pc=10: sol_get_stack_height */
+    fd_vm_instr( FD_SBPF_OP_ADD64_REG, 0UL, 7UL, 0, 0U                ), /* pc=11: r0 = stack_sz + 42 */
+    fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U                ), /* pc=12 */
+  };
+  assert_trace_notrace_eq( "vcall-v3-fwd-bwd-sys", FD_SBPF_V3, 500UL, prog_v3_calls,
+                           sizeof(prog_v3_calls)/sizeof(ulong), NULL,
+                           FD_VM_SUCCESS, instr_ctx->runtime->instr.stack_sz + 742UL, instr_ctx );
+
+  /* 4. 0x88 targeting pc=0 (verifies target_pc - 1UL wraparound) both non-recursive and
+        recursive call-depth overflow. */
+  {
+    ulong prog_pc0[] = {
+      fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 0UL, 0UL, 0, 123U ), /* pc=0 */
+      fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U   ), /* pc=1 */
+      fd_vm_instr( 0x88,                 0UL, 1UL, 0, 0U   ), /* pc=2 (entry): call pc=0 */
+      fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U   ), /* pc=3 */
+    };
+    fd_sha256_t _sha[1]; fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
+    fd_vm_t     _vm [1]; fd_vm_t     * vm  = fd_vm_join    ( fd_vm_new    ( _vm  ) );
+    ulong init_reg[ FD_VM_REG_CNT ] = { 0 };
+    FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 100UL,
+                         (uchar const *)prog_pc0, sizeof(prog_pc0), prog_pc0, 4UL, 0UL, sizeof(prog_pc0),
+                         2UL, NULL, FD_SBPF_V3, NULL, sha,
+                         NULL, 0U, NULL, 0, 0, init_reg ) );
+    FD_TEST( fd_vm_exec( vm )==FD_VM_SUCCESS );
+    FD_TEST( vm->reg[0]==123UL );
+  }
+
+  ulong prog_v3_ovflw[] = {
+    fd_vm_instr( 0x88,            0UL, 1UL, 0, 0U ), /* self-call to pc=0 */
+    fd_vm_instr( FD_SBPF_OP_EXIT, 0UL, 0UL, 0, 0U ),
+  };
+  assert_trace_notrace_eq( "vcall-v3-stack-ovflw", FD_SBPF_V3, 1000UL, prog_v3_ovflw, 2UL, NULL,
+                           FD_VM_ERR_EBPF_CALL_DEPTH_EXCEEDED, 0UL, instr_ctx );
+
+  /* 5. 0x89 syscall error propagation (abort). */
+  ulong prog_v3_abort[] = {
+    fd_vm_instr( 0x89,            0UL, 0UL, 0, abort_slot ),
+    fd_vm_instr( FD_SBPF_OP_EXIT, 0UL, 0UL, 0, 0U         ),
+  };
+  assert_trace_notrace_eq( "vcall-v3-sys-abort", FD_SBPF_V3, 1000UL, prog_v3_abort, 2UL, NULL,
+                           FD_VM_ERR_EBPF_SYSCALL_ERROR, 0UL, instr_ctx );
+
+  FD_LOG_NOTICE(( "%-20s PASS", "virtual-call-ops" ));
+}
+
+static void
 test_input_region_lookup( fd_exec_instr_ctx_t * instr_ctx ) {
   fd_sha256_t _sha[1]; fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
   fd_vm_t     _vm [1]; fd_vm_t     * vm  = fd_vm_join    ( fd_vm_new    ( _vm  ) );
@@ -2389,6 +2488,7 @@ main( int     argc,
   test_lazy_stack_zeroing( instr_ctx );
   test_lazy_heap_zeroing( instr_ctx );
   test_trace_notrace_parity( instr_ctx );
+  test_virtual_call_opcodes( instr_ctx );
   test_input_region_lookup( instr_ctx );
 
   ulong   text_cnt = 1024UL*1024UL;

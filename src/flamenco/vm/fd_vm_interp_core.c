@@ -402,6 +402,19 @@ interp_dispatch:
   INTERP_ALU   ( 0x86,     *_d = (ulong)( (uint)*_d * INS_IMM )  ); /* LMUL32_IMM */
   INTERP_ST_IMM( 0x87,     sizeof(uint), fd_vm_mem_st_4, INS_IMM ); /* STW        */
   INTERP_ALU   ( 0x87depr, *_d = -*_d                            ); /* NEG64      */
+
+  INTERP_BRANCH_BEGIN(0x88) { /* BPF call virtual instruction */
+    INTERP_STACK_PUSH;
+    pc = (ulong)INS_IMM - 1UL;
+  }
+  INTERP_BRANCH_END;
+
+  INTERP_BRANCH_BEGIN(0x89) { /* Syscall virtual instruction */
+    fd_vm_syscall_t const * syscall = fd_vm_syscall_tbl + INS_IMM;
+    INTERP_SYSCALL_EXEC;
+  }
+  INTERP_BRANCH_END;
+
   INTERP_LD    ( 0x8c,     sizeof(uint), fd_vm_mem_ld_4          ); /* LDXW       */
 
   INTERP_BRANCH_BEGIN(0x8d) { /* CALL_REG */
