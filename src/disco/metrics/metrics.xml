@@ -1631,7 +1631,7 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="AccountProcessed" summary="Accounts processed across all snapshots" />
     <counter name="AccountBatchProcessed" summary="Account batches processed across all snapshots" />
     <counter name="FlushRegimeDurationNanos" enum="SnapinFlushRegime" source="ticks" summary="Time this tile spent flushing the account write buffer, by phase; subset of the tile's Busy regime" />
-    <histogram name="DiskWriteDurationNanos" min="1000000" max="1000000000" source="ticks">
+    <histogram name="DiskWriteDurationNanos" min="100000" max="1000000000" source="ticks">
         <summary>Duration of one write of the account write buffer to the accounts database file</summary>
     </histogram>
 </tile>

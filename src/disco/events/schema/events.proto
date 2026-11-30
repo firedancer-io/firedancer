@@ -5600,35 +5600,35 @@ message MetricsSnapdcRegimeDurationNanos {
 
 // Duration of one write of the account write buffer to the accounts database file
 message MetricsSnapinDiskWriteDurationNanos {
-  // [0, 1000000) nanos
+  // [0, 100000) nanos
   uint64 b0 = 1;
-  // [1000000, 1637894) nanos
+  // [100000, 193070) nanos
   uint64 b1 = 2;
-  // [1637894, 2682696) nanos
+  // [193070, 372760) nanos
   uint64 b2 = 3;
-  // [2682696, 4393971) nanos
+  // [372760, 719687) nanos
   uint64 b3 = 4;
-  // [4393971, 7196857) nanos
+  // [719687, 1389498) nanos
   uint64 b4 = 5;
-  // [7196857, 11787687) nanos
+  // [1389498, 2682700) nanos
   uint64 b5 = 6;
-  // [11787687, 19306978) nanos
+  // [2682700, 5179482) nanos
   uint64 b6 = 7;
-  // [19306978, 31622778) nanos
+  // [5179482, 10000012) nanos
   uint64 b7 = 8;
-  // [31622778, 51794749) nanos
+  // [10000012, 19306997) nanos
   uint64 b8 = 9;
-  // [51794749, 84834293) nanos
+  // [19306997, 37275969) nanos
   uint64 b9 = 10;
-  // [84834293, 138949554) nanos
+  // [37275969, 71968616) nanos
   uint64 b10 = 11;
-  // [138949554, 227584598) nanos
+  // [71968616, 138949620) nanos
   uint64 b11 = 12;
-  // [227584598, 372759378) nanos
+  // [138949620, 268269670) nanos
   uint64 b12 = 13;
-  // [372759378, 610540235) nanos
+  // [268269670, 517947555) nanos
   uint64 b13 = 14;
-  // [610540235, 1000000000) nanos
+  // [517947555, 1000000000) nanos
   uint64 b14 = 15;
   // [1000000000, inf) nanos
   uint64 b15 = 16;
