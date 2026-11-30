@@ -471,6 +471,42 @@ test_shred_for_block_id( fd_wksp_t * wksp ) {
   FD_LOG_NOTICE(( "pass: test_shred_for_block_id" ));
 }
 
+static void
+test_uring_burst_writes( fd_wksp_t * wksp ) {
+  static ctx_t ctx[1];
+  setup( ctx, 0 );
+
+  ulong const max_shreds = 4096UL;
+  ulong  footprint = fd_store_footprint( 8UL, 31840UL, max_shreds, 0UL, 0UL, 1UL );
+  void * store_mem = fd_wksp_alloc_laddr( wksp, fd_store_align(), footprint, 1UL );
+  FD_TEST( store_mem );
+  ctx->store = fd_store_join( fd_store_new( store_mem, 8UL, 31840UL, max_shreds, 0UL, 0UL, FD_SHRED_BLK_MAX, 43UL, 1UL ) );
+  FD_TEST( ctx->store );
+  ctx->disk_fd = fd_store_file_create( TEST_STORE_PATH, ctx->store->wire_off, ctx->store->disk_max_shreds );
+  FD_TEST( ctx->disk_fd>=0 );
+  FD_TEST( fd_io_uring_shmem_footprint( FD_RSERVE_URING_SQ_DEPTH, FD_RSERVE_URING_CQ_DEPTH )<=sizeof(ring_mem) );
+  rserve_uring_setup( ctx, ring_mem, iobuf_mem );
+  rserve_uring_pools_init( ctx, iobuf_mem );
+
+  uchar buf[ FD_SHRED_MAX_SZ ];
+  ulong const total = 2048UL;
+  for( ulong i=0UL; i<total; i++ ) {
+    uchar r20[ FD_SHRED_MERKLE_NODE_SZ ];
+    memset( r20, 0, sizeof(r20) );
+    FD_STORE( ulong, r20, i+1UL );
+    insert( ctx, make_shred( buf, 700UL + (i>>6), (uint)(i & 63UL), (uchar)(i & 0xFFUL) ), r20 );
+  }
+  drain_uring( ctx );
+  FD_TEST( ctx->metrics->disk_write_failed==0UL );
+  FD_TEST( ctx->metrics->disk_inserted==total );
+
+  fd_io_uring_fini( ctx->ring );
+  close( ctx->disk_fd );
+  FD_TEST( !unlink( TEST_STORE_PATH ) );
+  fd_wksp_free_laddr( fd_store_delete( fd_store_leave( ctx->store ) ) );
+  FD_LOG_NOTICE(( "pass: test_uring_burst_writes" ));
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -492,6 +528,7 @@ main( int     argc,
   test_legacy_sigverify  ();
   test_no_blockdb        ();
   test_shred_for_block_id( wksp );
+  test_uring_burst_writes( wksp );
 
   fd_wksp_delete_anonymous( wksp );
 
