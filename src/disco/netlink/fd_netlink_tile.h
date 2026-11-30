@@ -18,6 +18,17 @@ extern fd_topo_run_tile_t fd_tile_netlnk;
 
 #define FD_NETLINK_ROUTE4_SYNC_SIG (1UL<<63)
 
+/* A bond update on iproute_out replaces the TX member mask.
+   Bit i identifies member i in topology order. */
+#define FD_NETLINK_BOND_SIG (1UL<<32)
+
+FD_STATIC_ASSERT( FD_TOPO_BOND_MEMBER_MAX==16UL, bond_mask_width );
+
+static inline ulong
+fd_netlink_bond_sig( ushort tx_mask ) {
+  return FD_NETLINK_BOND_SIG | tx_mask;
+}
+
 struct fdctl_config;
 
 FD_PROTOTYPES_BEGIN
