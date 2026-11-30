@@ -3,7 +3,6 @@
 #include "../../../ballet/bn254/fd_bn254.h"
 #include "../../../ballet/bn254/fd_poseidon.h"
 #include "../../../ballet/secp256k1/fd_secp256k1.h"
-#include "../../runtime/fd_bank.h"
 
 int
 fd_vm_syscall_sol_alt_bn128_group_op( void *  _vm,
@@ -15,22 +14,6 @@ fd_vm_syscall_sol_alt_bn128_group_op( void *  _vm,
   /* https://github.com/anza-xyz/agave/blob/v1.18.12/programs/bpf_loader/src/syscalls/mod.rs#L1509 */
   fd_vm_t * vm  = (fd_vm_t *)_vm;
   ulong     ret = 1UL; /* by default return Ok(1) == error */
-
-  /* G2 syscalls are under feature gate enable_alt_bn128_g2_syscalls.
-     To clean up the feature gate after activation, just remove this block
-     (the rest of the function will behave correctly). */
-  {
-    if( FD_UNLIKELY(
-      !FD_FEATURE_ACTIVE_BANK( vm->instr_ctx->bank, enable_alt_bn128_g2_syscalls )
-      && ( group_op==FD_VM_SYSCALL_SOL_ALT_BN128_G2_ADD_BE
-        || group_op==FD_VM_SYSCALL_SOL_ALT_BN128_G2_ADD_LE
-        || group_op==FD_VM_SYSCALL_SOL_ALT_BN128_G2_MUL_BE
-        || group_op==FD_VM_SYSCALL_SOL_ALT_BN128_G2_MUL_LE )
-    ) ) {
-      FD_VM_ERR_FOR_LOG_SYSCALL( vm, FD_VM_SYSCALL_ERR_INVALID_ATTRIBUTE );
-      return FD_VM_SYSCALL_ERR_INVALID_ATTRIBUTE; /* SyscallError::InvalidAttribute */
-    }
-  }
 
   /* https://github.com/anza-xyz/agave/blob/v1.18.12/programs/bpf_loader/src/syscalls/mod.rs#L1520-L1549 */
   ulong cost = 0UL;

@@ -2055,7 +2055,7 @@ fd_feature_id_t const ids[] = {
                                  /* bn1hKNURMGQaQoEVxahcEAcqiX3NwRs6hgKKNSLeKxH */
     .name                      = "enable_alt_bn128_g2_syscalls",
     .implemented               = 1,
-    .cleaned_up                = 0,
+    .cleaned_up                = 1,
     .hardcode_for_fuzzing      = 1 },
 
   { .index                     = offsetof(fd_features_t, switch_to_chacha8_turbine)>>3,
