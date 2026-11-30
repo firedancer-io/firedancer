@@ -880,9 +880,10 @@ fd_log_private_2( int          level,
                   int          line,
                   char const * func,
                   char const * msg ) {
-  if( level<fd_log_level_core() && fd_log_private_restore_stderr!=-1 ) {
+  if( fd_log_private_restore_stderr!=-1 ) {
     /* Restore stderr to original fd in case it was redirected to
-       something that won't be able to process the fatal message */
+       something that won't be able to process the fatal message, which
+       ends the process whether it exits or aborts */
 
     fd_log_private_stderr_fileno = fd_log_private_restore_stderr;
     fd_log_private_restore_stderr = -1;
@@ -967,6 +968,8 @@ fd_log_private_sig_abort( int         sig,
                           void *      context ) {
   (void)sig; (void)info; (void)context;
 
+  if( fd_log_private_restore_stderr!=-1 ) fd_log_private_stderr_fileno = fd_log_private_restore_stderr;
+
 #define FD_LOG_ERR_NOEXIT(a) do { long _fd_log_msg_now = fd_log_wallclock(); fd_log_private_1( 4, _fd_log_msg_now, __FILE__, __LINE__, __func__, fd_log_private_0 a ); } while(0)
   FD_LOG_ERR_NOEXIT(( "Received signal %s%s%s %s(%s)%s", fd_log_style_bold(), fd_io_strsignal_name( sig ), fd_log_style_normal(), fd_log_style_dim(), fd_io_strsignal_desc( sig ), fd_log_style_normal() ));
 #undef FD_LOG_ERR_NOEXIT
@@ -976,7 +979,7 @@ fd_log_private_sig_abort( int         sig,
   void * btrace[ 128UL ];
   int btrace_cnt = backtrace( btrace, 128 );
 
-  fd_backtrace_log( btrace, (ulong)btrace_cnt );
+  fd_backtrace_log( fd_log_private_stderr_fileno, btrace, (ulong)btrace_cnt );
 
 # endif
 

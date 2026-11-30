@@ -9,7 +9,8 @@
 #include <link.h>
 
 void
-fd_backtrace_log( void ** addrs,
+fd_backtrace_log( int     fd,
+                  void ** addrs,
                   ulong   addrs_cnt ) {
   for( ulong i=0UL; i<addrs_cnt; i++ ) {
     void * addr = addrs[ i ];
@@ -28,16 +29,16 @@ fd_backtrace_log( void ** addrs,
 
     if( FD_LIKELY( found && info.dli_fname && info.dli_fname[0]!='\0' ) ) {
       if( FD_UNLIKELY( !info.dli_sname ) ) info.dli_saddr = info.dli_fbase;
-      if( FD_UNLIKELY( !info.dli_sname && !info.dli_saddr ) ) fd_log_private_fprintf_0( STDERR_FILENO, "%s(%s) [%p]\n", info.dli_fname ? info.dli_fname : "", info.dli_sname ? info.dli_sname : "", addr );
+      if( FD_UNLIKELY( !info.dli_sname && !info.dli_saddr ) ) fd_log_private_fprintf_0( fd, "%s(%s) [%p]\n", info.dli_fname ? info.dli_fname : "", info.dli_sname ? info.dli_sname : "", addr );
       else {
         char sign;
         long offset;
         if( addr>=info.dli_saddr ) { sign = '+'; offset = (long)( (ulong)addr - (ulong)info.dli_saddr ); }
         else                       { sign = '-'; offset = (long)( (ulong)info.dli_saddr - (ulong)addr ); }
-        fd_log_private_fprintf_0( STDERR_FILENO, "%s(%s%c%#lx) [%p]\n", info.dli_fname ? info.dli_fname : "", info.dli_sname ? info.dli_sname : "", sign, (ulong)offset, addr );
+        fd_log_private_fprintf_0( fd, "%s(%s%c%#lx) [%p]\n", info.dli_fname ? info.dli_fname : "", info.dli_sname ? info.dli_sname : "", sign, (ulong)offset, addr );
       }
     } else {
-      fd_log_private_fprintf_0( STDERR_FILENO, "%p\n", addr );
+      fd_log_private_fprintf_0( fd, "%p\n", addr );
     }
   }
 }
