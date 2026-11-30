@@ -5001,6 +5001,7 @@ during_housekeeping( fd_replay_tile_t * ctx ) {
 /* Housekeeping interval in ticks, tuned independently of output-link
    depths. */
 #define STEM_LAZY ((long)36865)
+#define FD_SLEEP_LINGER_NS (25000L)
 
 #define STEM_CALLBACK_CONTEXT_TYPE  fd_replay_tile_t
 #define STEM_CALLBACK_CONTEXT_ALIGN alignof(fd_replay_tile_t)
