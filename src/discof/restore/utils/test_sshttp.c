@@ -403,6 +403,318 @@ test_body_tail_wakes( void ) {
   FD_TEST( !close( epoll_fd ) );
 }
 
+/* Exercises Range requests (206 Partial Content), HTTP/1.1 keep-alive
+   socket reuse with SO_RCVLOWAT reset between ranges, stale keep-alive
+   transparent reconnect, 200 OK fallback on offset 0, 200 OK rejection
+   on offset > 0, and malformed/mismatched Content-Range rejection. */
+
+static void
+read_http_req( fd_sshttp_t * http,
+               int           server,
+               char *        req,
+               ulong         req_max ) {
+  ulong req_len = 0UL;
+  uchar buf[ 1 ];
+  struct iovec iov = { .iov_base = buf, .iov_len = sizeof(buf) };
+  req[ 0 ] = '\0';
+  for( ulong i=0UL; !strstr( req, "\r\n\r\n" ); i++ ) {
+    FD_TEST( i<4096UL );
+    ulong data_len    = 0UL;
+    int   downloading = 0;
+    int   res         = fd_sshttp_advance( http, &iov, 1UL, &data_len, &downloading, 0L );
+    FD_TEST( res==FD_SSHTTP_ADVANCE_AGAIN );
+    long n = recv( server, req+req_len, req_max-1UL-req_len, MSG_DONTWAIT );
+    if( n>0L ) { req_len += (ulong)n; req[ req_len ] = '\0'; }
+    else       FD_TEST( n<0L && (errno==EAGAIN || errno==EINTR) );
+  }
+}
+
+static void
+test_range_keepalive_and_stale_reconnect( void ) {
+  int prev_fuzz = fd_sshttp_fuzz;
+  fd_sshttp_fuzz = 0;
+
+  int listener = socket( AF_INET, SOCK_STREAM, 0 );
+  FD_TEST( listener!=-1 );
+  struct sockaddr_in addr = {
+    .sin_family = AF_INET,
+    .sin_addr   = { .s_addr = fd_uint_bswap( INADDR_LOOPBACK ) },
+  };
+  FD_TEST( !bind( listener, fd_type_pun_const( &addr ), sizeof(addr) ) );
+  FD_TEST( !listen( listener, 4 ) );
+  FD_TEST( !fcntl( listener, F_SETFL, fcntl( listener, F_GETFL, 0 )|O_NONBLOCK ) );
+  socklen_t addr_sz = sizeof(addr);
+  FD_TEST( !getsockname( listener, fd_type_pun( &addr ), &addr_sz ) );
+
+  int epoll_fd = epoll_create1( 0 );
+  FD_TEST( epoll_fd!=-1 );
+  fd_sshttp_t * http = fd_sshttp_join( fd_sshttp_new( test_http, epoll_fd ) );
+  fd_ip4_port_t peer = { .addr = addr.sin_addr.s_addr, .port = addr.sin_port };
+
+  /* 1. First range [0, 3] of a 12-byte object: server returns 206 with
+     keep-alive. */
+  char const * path = "/snapshot-100-11111111111111111111111111111112.tar.zst";
+  FD_TEST( !fd_sshttp_init_range( http, peer, "localhost", 0, path, strlen( path ), 0UL, 3UL, 4UL, 0L ) );
+  int server1 = -1;
+  for( ulong i=0UL; server1==-1; i++ ) {
+    FD_TEST( i<4096UL );
+    server1 = accept( listener, NULL, NULL );
+    if( server1==-1 ) { FD_TEST( errno==EAGAIN ); fd_log_sleep( (long)1e5 ); }
+  }
+  FD_TEST( !fcntl( server1, F_SETFL, fcntl( server1, F_GETFL, 0 )|O_NONBLOCK ) );
+
+  char req[ 4096 ];
+  read_http_req( http, server1, req, sizeof(req) );
+  FD_TEST( strstr( req, "Range: bytes=0-3\r\n" ) );
+
+  char const * resp1 = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/12\r\nContent-Length: 4\r\n\r\nABCD";
+  FD_TEST( (long)strlen( resp1 )==send( server1, resp1, strlen( resp1 ), 0 ) );
+
+  uchar out[ 64 ];
+  ulong got = 0UL;
+  for( ulong i=0UL; ; i++ ) {
+    FD_TEST( i<1024UL );
+    struct iovec iov = { .iov_base = out+got, .iov_len = sizeof(out)-got };
+    ulong data_len = 0UL; int dl = 0;
+    int res = fd_sshttp_advance( http, &iov, 1UL, &data_len, &dl, 0L );
+    if( res==FD_SSHTTP_ADVANCE_DATA ) got += data_len;
+    else if( res==FD_SSHTTP_ADVANCE_DONE ) break;
+    else FD_TEST( res==FD_SSHTTP_ADVANCE_AGAIN );
+  }
+  FD_TEST( got==4UL && !memcmp( out, "ABCD", 4UL ) );
+  FD_TEST( fd_sshttp_is_range_response( http ) && fd_sshttp_total_sz( http )==12UL );
+  FD_TEST( fd_sshttp_is_keepalive( http ) );
+  FD_TEST( http->epoll_events==0U ); /* detached from epoll while idle */
+  struct epoll_event ev;
+  FD_TEST( epoll_wait( epoll_fd, &ev, 1, 0 )==0 );
+  int kept_fd = http->sockfd;
+
+  /* 2. Second range [4, 7] reuses the exact same socket (keep-alive),
+     re-registers it in epoll, and resets SO_RCVLOWAT back to 1. */
+  FD_TEST( !fd_sshttp_next_range( http, 4UL, 7UL, 0L ) );
+  FD_TEST( http->sockfd==kept_fd );
+  FD_TEST( http->epoll_events!=0U );
+  FD_TEST( sock_opt( http->sockfd, SO_RCVLOWAT )==1 );
+  read_http_req( http, server1, req, sizeof(req) );
+  FD_TEST( strstr( req, "Range: bytes=4-7\r\n" ) );
+
+  char const * resp2 = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/12\r\nContent-Length: 4\r\n\r\nEFGH";
+  FD_TEST( (long)strlen( resp2 )==send( server1, resp2, strlen( resp2 ), 0 ) );
+  got = 0UL;
+  for( ulong i=0UL; ; i++ ) {
+    FD_TEST( i<1024UL );
+    struct iovec iov = { .iov_base = out+got, .iov_len = sizeof(out)-got };
+    ulong data_len = 0UL; int dl = 0;
+    int res = fd_sshttp_advance( http, &iov, 1UL, &data_len, &dl, 0L );
+    if( res==FD_SSHTTP_ADVANCE_DATA ) got += data_len;
+    else if( res==FD_SSHTTP_ADVANCE_DONE ) break;
+    else FD_TEST( res==FD_SSHTTP_ADVANCE_AGAIN );
+  }
+  FD_TEST( got==4UL && !memcmp( out, "EFGH", 4UL ) && fd_sshttp_is_keepalive( http ) );
+  FD_TEST( http->epoll_events==0U );
+
+  /* 3. Server resets/closes the idle keep-alive socket before third
+     range [8, 11]: because the idle fd was removed from epoll, the
+     peer hangup/reset must NOT wake epoll_fd; then next_range must
+     transparently reconnect and finish the range. */
+  struct linger rst = { .l_onoff = 1, .l_linger = 0 };
+  FD_TEST( !setsockopt( server1, SOL_SOCKET, SO_LINGER, &rst, sizeof(rst) ) );
+  FD_TEST( !close( server1 ) );
+  fd_log_sleep( (long)1e6 );
+  FD_TEST( epoll_wait( epoll_fd, &ev, 1, 0 )==0 );
+  FD_TEST( !fd_sshttp_next_range( http, 8UL, 11UL, 0L ) );
+  FD_TEST( http->epoll_events!=0U );
+  int server2 = -1;
+  for( ulong i=0UL; server2==-1; i++ ) {
+    FD_TEST( i<4096UL );
+    struct iovec iov = { .iov_base = out, .iov_len = sizeof(out) };
+    ulong data_len = 0UL; int dl = 0;
+    int res = fd_sshttp_advance( http, &iov, 1UL, &data_len, &dl, 0L );
+    FD_TEST( res==FD_SSHTTP_ADVANCE_AGAIN );
+    server2 = accept( listener, NULL, NULL );
+    if( server2==-1 ) { FD_TEST( errno==EAGAIN ); fd_log_sleep( (long)1e5 ); }
+    else FD_TEST( !fcntl( server2, F_SETFL, fcntl( server2, F_GETFL, 0 )|O_NONBLOCK ) );
+  }
+  read_http_req( http, server2, req, sizeof(req) );
+  FD_TEST( strstr( req, "Range: bytes=8-11\r\n" ) );
+  char const * resp3 = "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Range: bytes 8-11/12\r\nContent-Length: 4\r\n\r\nIJKL";
+  FD_TEST( (long)strlen( resp3 )==send( server2, resp3, strlen( resp3 ), 0 ) );
+  got = 0UL;
+  for( ulong i=0UL; ; i++ ) {
+    FD_TEST( i<1024UL );
+    struct iovec iov = { .iov_base = out+got, .iov_len = sizeof(out)-got };
+    ulong data_len = 0UL; int dl = 0;
+    int res = fd_sshttp_advance( http, &iov, 1UL, &data_len, &dl, 0L );
+    if( res==FD_SSHTTP_ADVANCE_DATA ) got += data_len;
+    else if( res==FD_SSHTTP_ADVANCE_DONE ) break;
+    else FD_TEST( res==FD_SSHTTP_ADVANCE_AGAIN );
+  }
+  FD_TEST( got==4UL && !memcmp( out, "IJKL", 4UL ) );
+  FD_TEST( !fd_sshttp_is_keepalive( http ) && http->sockfd==-1 && http->epoll_events==0U );
+
+  /* 4. Cancelling an idle detached keep-alive socket must succeed
+     cleanly without attempting EPOLL_CTL_DEL on an unregistered fd. */
+  FD_TEST( !fd_sshttp_init_range( http, peer, "localhost", 0, path, strlen( path ), 0UL, 3UL, 0UL, 0L ) );
+  int server3 = -1;
+  for( ulong i=0UL; server3==-1; i++ ) {
+    FD_TEST( i<4096UL );
+    server3 = accept( listener, NULL, NULL );
+    if( server3==-1 ) { FD_TEST( errno==EAGAIN ); fd_log_sleep( (long)1e5 ); }
+    else FD_TEST( !fcntl( server3, F_SETFL, fcntl( server3, F_GETFL, 0 )|O_NONBLOCK ) );
+  }
+  read_http_req( http, server3, req, sizeof(req) );
+  FD_TEST( (long)strlen( resp1 )==send( server3, resp1, strlen( resp1 ), 0 ) );
+  got = 0UL;
+  for( ulong i=0UL; ; i++ ) {
+    FD_TEST( i<1024UL );
+    struct iovec iov = { .iov_base = out+got, .iov_len = sizeof(out)-got };
+    ulong data_len = 0UL; int dl = 0;
+    int res = fd_sshttp_advance( http, &iov, 1UL, &data_len, &dl, 0L );
+    if( res==FD_SSHTTP_ADVANCE_DATA ) got += data_len;
+    else if( res==FD_SSHTTP_ADVANCE_DONE ) break;
+    else FD_TEST( res==FD_SSHTTP_ADVANCE_AGAIN );
+  }
+  FD_TEST( fd_sshttp_is_keepalive( http ) && http->epoll_events==0U && http->sockfd!=-1 );
+  fd_sshttp_cancel( http );
+  FD_TEST( http->sockfd==-1 && http->epoll_events==0U );
+  FD_TEST( !close( server3 ) );
+
+  FD_TEST( !close( server2 ) );
+  FD_TEST( !close( listener ) );
+  FD_TEST( !close( epoll_fd ) );
+  fd_sshttp_fuzz = prev_fuzz;
+}
+
+static void
+test_range_validation_and_200_fallback( void ) {
+  fd_sshttp_t * http = fd_sshttp_join( fd_sshttp_new( test_http, test_epoll_fd ) );
+  FD_TEST( http );
+
+  /* Server ignores Range on offset 0 and returns 200 OK -> accepted as
+     full non-range stream. */
+  int server = connect_pair( http );
+  http->range_enabled = 1;
+  http->range_start   = 0UL;
+  http->range_end     = 3UL;
+  char const * resp_200 = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789";
+  FD_TEST( (long)strlen( resp_200 )==send( server, resp_200, strlen( resp_200 ), 0 ) );
+  FD_TEST( FD_SSHTTP_ADVANCE_DONE==advance_until_terminal( http ) );
+  FD_TEST( !fd_sshttp_is_range_response( http ) && fd_sshttp_total_sz( http )==10UL );
+  FD_TEST( !close( server ) );
+  fd_sshttp_cancel( http );
+
+  /* Server returns 200 OK when range_start > 0 -> rejected. */
+  server = connect_pair( http );
+  http->range_enabled = 1;
+  http->range_start   = 4UL;
+  http->range_end     = 7UL;
+  FD_TEST( (long)strlen( resp_200 )==send( server, resp_200, strlen( resp_200 ), 0 ) );
+  FD_TEST( FD_SSHTTP_ADVANCE_ERROR==advance_until_terminal( http ) );
+  FD_TEST( !close( server ) );
+  fd_sshttp_cancel( http );
+
+  /* Mismatched Content-Range start/end/Content-Length/malformed -> rejected. */
+  char const * bad_resps[] = {
+    "HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nABCD",                                               /* missing Content-Range */
+    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/12\r\nContent-Length: 4\r\n\r\nABCD",               /* start != 4 */
+    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-6/12\r\nContent-Length: 3\r\n\r\nABC",                /* end != 7 */
+    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/12\r\nContent-Length: 5\r\n\r\nABCDE",              /* clen != 4 */
+    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes */12\r\nContent-Length: 4\r\n\r\nABCD",                 /* unsatisfied */
+    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/*\r\nContent-Length: 4\r\n\r\nABCD",                /* unknown total */
+  };
+  for( ulong i=0UL; i<sizeof(bad_resps)/sizeof(bad_resps[0]); i++ ) {
+    server = connect_pair( http );
+    http->range_enabled = 1;
+    http->range_start   = 4UL;
+    http->range_end     = 7UL;
+    FD_TEST( (long)strlen( bad_resps[ i ] )==send( server, bad_resps[ i ], strlen( bad_resps[ i ] ), 0 ) );
+    FD_TEST( FD_SSHTTP_ADVANCE_ERROR==advance_until_terminal( http ) );
+    FD_TEST( !close( server ) );
+    fd_sshttp_cancel( http );
+  }
+}
+
+static void
+test_accept_ranges_and_open_ended( void ) {
+  int prev_fuzz = fd_sshttp_fuzz;
+  fd_sshttp_fuzz = 0;
+  int epoll_fd = epoll_create1( 0 );
+  FD_TEST( epoll_fd!=-1 );
+  fd_sshttp_t * http = fd_sshttp_join( fd_sshttp_new( test_http, epoll_fd ) );
+  FD_TEST( http );
+
+  int listener = socket( AF_INET, SOCK_STREAM|SOCK_NONBLOCK, 0 );
+  FD_TEST( listener!=-1 );
+  struct sockaddr_in addr = { .sin_family = AF_INET, .sin_addr = { .s_addr = htonl( INADDR_LOOPBACK ) } };
+  FD_TEST( !bind( listener, (struct sockaddr *)&addr, sizeof(addr) ) );
+  socklen_t addrlen = sizeof(addr);
+  FD_TEST( !getsockname( listener, (struct sockaddr *)&addr, &addrlen ) );
+  FD_TEST( !listen( listener, 4 ) );
+  fd_ip4_port_t peer = { .addr = addr.sin_addr.s_addr, .port = addr.sin_port };
+
+  /* 1. Plain 200 OK with Accept-Ranges: bytes sets accepts_ranges. */
+  char const * path = "/snapshot-100-11111111111111111111111111111111111111111111.tar.zst";
+  FD_TEST( !fd_sshttp_init( http, peer, "localhost", 0, path, strlen( path ), 0UL, 0L ) );
+  int server1 = -1;
+  for( ulong i=0UL; server1==-1; i++ ) {
+    FD_TEST( i<4096UL );
+    server1 = accept( listener, NULL, NULL );
+    if( server1==-1 ) { FD_TEST( errno==EAGAIN ); fd_log_sleep( (long)1e5 ); }
+    else FD_TEST( !fcntl( server1, F_SETFL, fcntl( server1, F_GETFL, 0 )|O_NONBLOCK ) );
+  }
+  char req[ 4096 ];
+  read_http_req( http, server1, req, sizeof(req) );
+  FD_TEST( !strstr( req, "Range:" ) );
+  char const * resp1 = "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: 10\r\n\r\n0123456789";
+  FD_TEST( (long)strlen( resp1 )==send( server1, resp1, strlen( resp1 ), 0 ) );
+  uchar out[ 64 ]; ulong got = 0UL;
+  for( ulong i=0UL; ; i++ ) {
+    FD_TEST( i<1024UL );
+    struct iovec iov = { .iov_base = out+got, .iov_len = sizeof(out)-got };
+    ulong data_len = 0UL; int dl = 0;
+    int res = fd_sshttp_advance( http, &iov, 1UL, &data_len, &dl, 0L );
+    if( res==FD_SSHTTP_ADVANCE_DATA ) got += data_len;
+    else if( res==FD_SSHTTP_ADVANCE_DONE ) break;
+    else FD_TEST( res==FD_SSHTTP_ADVANCE_AGAIN );
+  }
+  FD_TEST( got==10UL && fd_sshttp_accepts_ranges( http ) && !fd_sshttp_is_range_response( http ) );
+  FD_TEST( !close( server1 ) );
+  fd_sshttp_cancel( http );
+
+  /* 2. Open-ended Range: bytes=4- via init_range validates 4-9/10 and
+     does not stay keep-alive at EOF. */
+  FD_TEST( !fd_sshttp_init_range( http, peer, "localhost", 0, path, strlen( path ), 4UL, ULONG_MAX, 0UL, 0L ) );
+  int server2 = -1;
+  for( ulong i=0UL; server2==-1; i++ ) {
+    FD_TEST( i<4096UL );
+    server2 = accept( listener, NULL, NULL );
+    if( server2==-1 ) { FD_TEST( errno==EAGAIN ); fd_log_sleep( (long)1e5 ); }
+    else FD_TEST( !fcntl( server2, F_SETFL, fcntl( server2, F_GETFL, 0 )|O_NONBLOCK ) );
+  }
+  read_http_req( http, server2, req, sizeof(req) );
+  FD_TEST( strstr( req, "Range: bytes=4-\r\n" ) );
+  char const * resp2 = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-9/10\r\nContent-Length: 6\r\n\r\n456789";
+  FD_TEST( (long)strlen( resp2 )==send( server2, resp2, strlen( resp2 ), 0 ) );
+  got = 0UL;
+  for( ulong i=0UL; ; i++ ) {
+    FD_TEST( i<1024UL );
+    struct iovec iov = { .iov_base = out+got, .iov_len = sizeof(out)-got };
+    ulong data_len = 0UL; int dl = 0;
+    int res = fd_sshttp_advance( http, &iov, 1UL, &data_len, &dl, 0L );
+    if( res==FD_SSHTTP_ADVANCE_DATA ) got += data_len;
+    else if( res==FD_SSHTTP_ADVANCE_DONE ) break;
+    else FD_TEST( res==FD_SSHTTP_ADVANCE_AGAIN );
+  }
+  FD_TEST( got==6UL && !memcmp( out, "456789", 6UL ) );
+  FD_TEST( fd_sshttp_is_range_response( http ) && fd_sshttp_total_sz( http )==10UL );
+  FD_TEST( !fd_sshttp_is_keepalive( http ) && http->sockfd==-1 );
+
+  FD_TEST( !close( server2 ) );
+  FD_TEST( !close( listener ) );
+  FD_TEST( !close( epoll_fd ) );
+  fd_sshttp_fuzz = prev_fuzz;
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -419,7 +731,9 @@ main( int     argc,
   test_headers_too_large();
   test_redirect_location();
   test_body_tail_wakes();
-
+  test_range_keepalive_and_stale_reconnect();
+  test_range_validation_and_200_fallback();
+  test_accept_ranges_and_open_ended();
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();
   return 0;
