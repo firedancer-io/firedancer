@@ -387,7 +387,7 @@ static void
 test_extend_then_invoke( fd_svm_mini_t * mini ) {
   setup_env( env, mini );
 
-  ulong const additional = 4096UL;
+  ulong const additional = MINIMUM_EXTEND_PROGRAM_BYTES;
   struct __attribute__((packed)) { uint discriminant; uint additional_bytes; } instr_data =
     { FD_BPF_INSTR_EXTEND_PROGRAM, (uint)additional };
   fd_pubkey_t const * accts[4] = { &env->programdata, &env->program, &fd_solana_system_program_id, &env->payer };
@@ -416,7 +416,7 @@ test_extend_disabled( fd_svm_mini_t * mini ) {
   FD_FEATURE_SET_ACTIVE( &env->bank->f.features, loader_v3_remove_extend_program, TEST_CHILD_SLOT );
 
   struct __attribute__((packed)) { uint discriminant; uint additional_bytes; } instr_data =
-    { FD_BPF_INSTR_EXTEND_PROGRAM, 4096U };
+    { FD_BPF_INSTR_EXTEND_PROGRAM, (uint)MINIMUM_EXTEND_PROGRAM_BYTES };
   fd_pubkey_t const * accts[4] = { &env->programdata, &env->program, &fd_solana_system_program_id, &env->payer };
   uint                cats [4] = { FD_TXN_ACCT_CAT_WRITABLE, FD_TXN_ACCT_CAT_WRITABLE, 0U, FD_TXN_ACCT_CAT_WRITABLE|FD_TXN_ACCT_CAT_SIGNER };
   fd_txn_p_t txn[1];
@@ -1563,7 +1563,7 @@ test_deploy_single_runtime_env( fd_svm_mini_t * mini ) {
       uint                cats [7] = { w, w, w, ws, 0U, 0U, FD_TXN_ACCT_CAT_SIGNER };
       build_loader_txn( env, txn, (uchar const *)&instr_data, sizeof(instr_data), accts, cats, 7UL );
     } else {
-      struct __attribute__((packed)) { uint discriminant; uint additional_bytes; } instr_data = { cases[i].instr, 4096U };
+      struct __attribute__((packed)) { uint discriminant; uint additional_bytes; } instr_data = { cases[i].instr, (uint)MINIMUM_EXTEND_PROGRAM_BYTES };
       fd_pubkey_t const * accts[4] = { &env->programdata, &env->program, &fd_solana_system_program_id, &env->payer };
       uint                cats [4] = { w, w, 0U, ws };
       build_loader_txn( env, txn, (uchar const *)&instr_data, sizeof(instr_data), accts, cats, 4UL );
