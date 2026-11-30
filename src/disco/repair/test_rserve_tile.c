@@ -477,11 +477,12 @@ test_uring_burst_writes( fd_wksp_t * wksp ) {
   setup( ctx, 0 );
 
   ulong const max_shreds = 4096UL;
-  ulong  footprint = fd_store_footprint( 8UL, 31840UL, max_shreds, 0UL, 0UL, 1UL );
+  ulong  footprint = fd_store_footprint( 8UL, 31840UL, 1UL, 0UL, 0UL, 1UL );
   void * store_mem = fd_wksp_alloc_laddr( wksp, fd_store_align(), footprint, 1UL );
   FD_TEST( store_mem );
-  ctx->store = fd_store_join( fd_store_new( store_mem, 8UL, 31840UL, max_shreds, 0UL, 0UL, FD_SHRED_BLK_MAX, 43UL, 1UL ) );
+  ctx->store = fd_store_join( fd_store_new( store_mem, 8UL, 31840UL, 1UL, 0UL, 0UL, FD_SHRED_BLK_MAX, 43UL, 1UL ) );
   FD_TEST( ctx->store );
+  ctx->store->disk_max_shreds = max_shreds;
   ctx->disk_fd = fd_store_file_create( TEST_STORE_PATH, ctx->store->wire_off, ctx->store->disk_max_shreds );
   FD_TEST( ctx->disk_fd>=0 );
   FD_TEST( fd_io_uring_shmem_footprint( FD_RSERVE_URING_SQ_DEPTH, FD_RSERVE_URING_CQ_DEPTH )<=sizeof(ring_mem) );
