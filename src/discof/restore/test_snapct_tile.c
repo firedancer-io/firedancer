@@ -354,6 +354,7 @@ test_stream_signals( void ) {
   test_ctx_wake_init( ctx );
 
   ctx->config.fast_boot_stream  = 1;
+  ctx->fast_boot.give_up_nanos  = LONG_MAX;
   ctx->state                    = FD_SNAPCT_STATE_READING_STREAM;
   ctx->metrics.full.bytes_total = 100UL;
   ctx->metrics.full.bytes_read  = 100UL;
@@ -689,6 +690,7 @@ test_stream_instance_init( void ) {
   ctx->state                        = FD_SNAPCT_STATE_INIT;
   ctx->config.fast_boot             = 1;
   ctx->config.fast_boot_stream      = 1;
+  ctx->fast_boot.give_up_nanos      = LONG_MAX;
   ctx->config.incremental_snapshots = 1;
   ctx->load_incremental             = 1;
   ctx->deadline_nanos               = LONG_MAX;
@@ -876,6 +878,7 @@ test_fast_boot_gossip_server( fd_ssping_t * ssping ) {
   ctx->state                   = FD_SNAPCT_STATE_INIT;
   ctx->config.fast_boot        = 1;
   ctx->config.fast_boot_stream = 1;
+  ctx->fast_boot.give_up_nanos = LONG_MAX;
   ctx->deadline_nanos          = LONG_MAX;
   ctx->flush_ack_cnt           = 1;
   ctx->config.sources.gossip.allow_any        = 0;
@@ -954,6 +957,7 @@ test_stream_unanswered( void ) {
   ctx->selector                = fd_sspeer_selector_join( fd_sspeer_selector_new( sel, TOTAL_PEERS_MAX, TEST_SELECTOR_SEED ) );
   ctx->config.fast_boot        = 1;
   ctx->config.fast_boot_stream = 1;
+  ctx->fast_boot.give_up_nanos = LONG_MAX;
   ctx->flush_ack_cnt           = 1;
   ctx->out_ld.mem              = (fd_wksp_t *)output;
   ctx->out_ld.wmark            = 128UL;
@@ -979,6 +983,18 @@ test_stream_unanswered( void ) {
   pid_t pid = fork(); FD_TEST( pid>=0 );
   if( !pid ) { after_credit( ctx, NULL, NULL, &busy ); _exit( 0 ); }
   int status; FD_TEST( waitpid( pid, &status, 0 )==pid );
+  FD_TEST( WIFEXITED( status ) && WEXITSTATUS( status )==1 );
+
+  /* With no server to pick, the boot waits for one until the peer
+     timeout and then ends. */
+  ctx->state                   = FD_SNAPCT_STATE_INIT;
+  ctx->malformed               = 0;
+  after_credit( ctx, NULL, NULL, &busy );
+  FD_TEST( ctx->state==FD_SNAPCT_STATE_INIT );
+  ctx->fast_boot.give_up_nanos = LONG_MIN;
+  pid = fork(); FD_TEST( pid>=0 );
+  if( !pid ) { after_credit( ctx, NULL, NULL, &busy ); _exit( 0 ); }
+  FD_TEST( waitpid( pid, &status, 0 )==pid );
   FD_TEST( WIFEXITED( status ) && WEXITSTATUS( status )==1 );
   free( sel );
 }

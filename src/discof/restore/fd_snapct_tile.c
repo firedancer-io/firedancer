@@ -148,8 +148,9 @@ struct fd_snapct_tile {
   struct {
     ulong stream_slot;
     uchar stream_hash[ FD_HASH_FOOTPRINT ];
-    ulong replay_slot;  /* newest slot replay has completed */
-    long  replay_nanos; /* when it completed */
+    ulong replay_slot;   /* newest slot replay has completed */
+    long  replay_nanos;  /* when it completed */
+    long  give_up_nanos; /* when to stop waiting for a server with a stream */
   } fast_boot;
 
   fd_netdb_fds_t netdb_fds[1];
@@ -1059,6 +1060,7 @@ stream_after_credit( fd_snapct_tile_t *  ctx,
     case FD_SNAPCT_STATE_INIT: {
       fd_sspeer_t best = fd_sspeer_selector_best( ctx->selector, 0, FD_SSPEER_SLOT_UNKNOWN, 0UL );
       if( FD_UNLIKELY( !best.addr.l ) ) {
+        if( FD_UNLIKELY( now>ctx->fast_boot.give_up_nanos ) ) FD_LOG_ERR(( "timed out waiting for a server with a fast boot stream in [snapshots.sources]" ));
         if( FD_UNLIKELY( now>ctx->deadline_nanos ) ) {
           FD_LOG_NOTICE(( "no server in [snapshots.sources] offers a snapshot "
                           "for the fast boot yet, waiting" ));
@@ -2843,6 +2845,7 @@ unprivileged_init( fd_topo_t const *      topo,
   fd_memset( &ctx->predicted_incremental.peer, 0, sizeof(fd_sspeer_t) );
   ctx->fast_boot.stream_slot           = ULONG_MAX;
   ctx->fast_boot.replay_slot           = ULONG_MAX;
+  ctx->fast_boot.give_up_nanos         = ctx->deadline_nanos;
 
   fd_memset( &ctx->metrics, 0, sizeof(ctx->metrics) );
 
