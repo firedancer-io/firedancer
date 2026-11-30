@@ -33,6 +33,8 @@ test_stem_publish( ulong chunk,
 static uchar rserve_mem [ 1UL<<16 ] __attribute__((aligned(128)));
 static uchar blockdb_mem[ 1UL<<20 ] __attribute__((aligned(FD_BLOCKDB_ALIGN)));
 static uchar out_mem    [ 1UL<<16 ] __attribute__((aligned(FD_CHUNK_ALIGN)));
+static uchar ring_mem   [ 1UL<<18 ] __attribute__((aligned(4096)));
+static uchar iobuf_mem  [ FD_RSERVE_IOBUF_SZ ] __attribute__((aligned(4096)));
 
 static uchar       client_priv[ 32 ];
 static fd_pubkey_t client_pub;
@@ -58,6 +60,9 @@ setup( ctx_t * ctx,
   }
   ctx->store   = NULL; /* legacy lookups miss */
   ctx->disk_fd = -1;
+  ctx->uring_enabled   = 0;
+  ctx->ring->ioring_fd = -1;
+  rserve_uring_pools_init( ctx, iobuf_mem );
   ctx->max_shreds_per_block = FD_SHRED_BLK_MAX;
   ctx->identity_public_key  = server_pub;
   fd_sha512_new( ctx->sha512 );
@@ -132,6 +137,26 @@ window_index_for_block_id( ulong ts, uint nonce, ulong slot, fd_hash_t const * b
   return sign( fd_repair_req_window_index_for_block_id_ser( &(fd_repair_shred_for_block_id_t){ .slot = slot, .shred_idx = shred_idx, .block_id = *block_id }, sig_null, &client_pub, &server_pub, ts, nonce, req ) );
 }
 
+static void
+drain_uring( ctx_t * ctx ) {
+  while( ctx->uring_enabled &&
+         (ctx->cur_wjob_idx!=UINT_MAX && ctx->wjobs[ ctx->cur_wjob_idx ].cnt) ) {
+    rserve_flush_cur_wjob( ctx );
+  }
+  for(;;) {
+    int charge = 0;
+    int poll_in = 1;
+    before_credit( ctx, NULL, &charge );
+    if( ctx->uring_enabled && (ctx->ring->sq->sqe_tail!=ctx->sqe_submitted_tail || ctx->uring_inflight) ) {
+      rserve_uring_submit( ctx, ctx->uring_inflight ? 1U : 0U );
+      rserve_reap_cqes( ctx );
+    }
+    after_credit( ctx, NULL, &poll_in, &charge );
+    if( !ctx->uring_inflight && !ctx->rbusy_cnt && ctx->rd_done_head==ctx->rd_done_tail &&
+        (!ctx->uring_enabled || ctx->ring->sq->sqe_tail==ctx->sqe_submitted_tail) ) break;
+  }
+}
+
 /* request sends payload to rserve from the client address and returns
    the response payload size, or 0 if nothing was sent. */
 
@@ -143,6 +168,7 @@ request( ctx_t *       ctx,
   fd_udp_hdr_t udp[1] = {{ .net_sport = CLIENT_PORT }};
   ulong before = pub_cnt;
   handle_net_request( ctx, NULL, payload, payload_sz, udp, ip4 );
+  drain_uring( ctx );
   if( pub_cnt==before ) return 0UL;
   FD_TEST( pub_cnt==before+1UL );
   FD_TEST( pub_sz>sizeof(fd_ip4_udp_hdrs_t) );
@@ -318,8 +344,8 @@ make_shred( uchar buf[ FD_SHRED_MAX_SZ ],
   return shred;
 }
 
-/* insert stores shred under a root whose first FD_SHRED_MERKLE_NODE_SZ
-   bytes are root20. */
+/* insert stores shred asynchronously via rserve's io_uring write path
+   under a root whose first FD_SHRED_MERKLE_NODE_SZ bytes are root20. */
 
 static void
 insert( ctx_t *       ctx,
@@ -328,7 +354,7 @@ insert( ctx_t *       ctx,
   fd_hash_t root;
   memset( root.uc, 0x77, sizeof(fd_hash_t) );
   memcpy( root.uc, root20, FD_SHRED_MERKLE_NODE_SZ );
-  FD_TEST( fd_store_disk_insert( ctx->store, ctx->disk_fd, shred, &root )==FD_STORE_DISK_INSERT_SUCCESS );
+  rserve_shred_insert_async( ctx, shred, &root );
 }
 
 /* check_shred checks a response of sz bytes is shred (slot, idx) with
@@ -362,6 +388,9 @@ test_shred_for_block_id( fd_wksp_t * wksp ) {
   ctx->store->disk_max_shreds = 16UL;
   ctx->disk_fd = fd_store_file_create( TEST_STORE_PATH, ctx->store->wire_off, ctx->store->disk_max_shreds );
   FD_TEST( ctx->disk_fd>=0 );
+  FD_TEST( fd_io_uring_shmem_footprint( FD_RSERVE_URING_SQ_DEPTH, FD_RSERVE_URING_CQ_DEPTH )<=sizeof(ring_mem) );
+  rserve_uring_setup( ctx, ring_mem, iobuf_mem );
+  rserve_uring_pools_init( ctx, iobuf_mem );
 
   uchar buf[ FD_SHRED_MAX_SZ ];
   uchar alt_root[ FD_SHRED_MERKLE_NODE_SZ ];
@@ -370,6 +399,8 @@ test_shred_for_block_id( fd_wksp_t * wksp ) {
   insert( ctx, make_shred( buf, blk_slot,  0U, 0x00U ), blk_roots[ 0 ] );
   insert( ctx, make_shred( buf, blk_slot, 33U, 0x21U ), blk_roots[ 1 ] );
   insert( ctx, make_shred( buf, blk_slot, 95U, 0x5FU ), blk_roots[ 2 ] );
+  /* Note: intentionally do NOT drain before the first request so the
+     unflushed-batch BUSY -> flush -> retry path is exercised live! */
 
   /* Each FEC set's shred is served by root */
   uint const idxs   [ 3 ] = { 0U, 33U, 95U };
@@ -412,6 +443,28 @@ test_shred_for_block_id( fd_wksp_t * wksp ) {
   FD_TEST( !request( ctx, req, sz-1UL ) );
   FD_TEST( ctx->metrics->received_malformed_count[ FD_METRICS_ENUM_REQUEST_MALFORMED_REASON_V_WRONG_SIZE_IDX ]==1UL );
 
+  /* Also exercise async multi-hop ORPHAN walk and async FEC pre-eviction
+     spill through io_uring! */
+  for( ulong s=600UL; s<=602UL; s++ ) {
+    fd_shred_t * sh = make_shred( buf, s, 7U, (uchar)(s-600UL+0x40U) );
+    sh->data.parent_off = (ushort)(s==600UL ? 0U : 1U);
+    sh->data.flags      = FD_SHRED_DATA_FLAG_SLOT_COMPLETE;
+    uchar r20[ FD_SHRED_MERKLE_NODE_SZ ];
+    memset( r20, (int)(s & 0xFFUL), sizeof(r20) );
+    insert( ctx, sh, r20 );
+  }
+  drain_uring( ctx );
+  FD_TEST( ctx->metrics->disk_inserted==7UL );
+
+  fd_ip4_hdr_t ip4[1] = {{ .saddr = CLIENT_IP, .daddr = 0x0A000001U }};
+  fd_udp_hdr_t udp[1] = {{ .net_sport = CLIENT_PORT }};
+  ulong before_orphan = pub_cnt;
+  handle_net_request( ctx, NULL, req, orphan( now_ms(), 333U, 602UL ), udp, ip4 );
+  drain_uring( ctx );
+  FD_TEST( pub_cnt==before_orphan+3UL );
+  check_shred( pub_sz-sizeof(fd_ip4_udp_hdrs_t), 600UL, 7U, 0x40U, 333U );
+
+  fd_io_uring_fini( ctx->ring );
   close( ctx->disk_fd );
   FD_TEST( !unlink( TEST_STORE_PATH ) );
   fd_wksp_free_laddr( fd_store_delete( fd_store_leave( ctx->store ) ) );

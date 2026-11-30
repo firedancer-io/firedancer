@@ -231,14 +231,11 @@ fd_store_fec_release( fd_store_t * store,
 }
 
 static int
-spill_one_locked( fd_store_t                 * store,
-                  int                          disk_fd,
-                  fd_store_fec_spill_stats_t * spill ) {
-  if( FD_UNLIKELY( disk_fd<0 ) ) return FD_STORE_SPILL_NONE;
-
+spill_prep_locked( fd_store_t              * store,
+                   fd_store_fec_spill_op_t * op ) {
   fd_store_fec_t * fec0 = pool_ele_laddr( store );
   uint victim_idx = store->cache_lru_head;
-  if( FD_UNLIKELY( victim_idx==UINT_MAX ) ) return FD_STORE_SPILL_NONE;
+  if( FD_UNLIKELY( victim_idx==UINT_MAX ) ) return 0;
   fd_store_fec_t * victim = fec0 + victim_idx;
   FD_TEST( victim->data_state==FD_STORE_FEC_DATA_RAM_READY && !victim->data_pin_cnt );
   FD_TEST( victim->data_sz<=store->fec_data_max );
@@ -247,7 +244,7 @@ spill_one_locked( fd_store_t                 * store,
   if( FD_LIKELY( store->spill_free_cnt ) ) {
     spill_slot = spill_free_laddr( store )[ --store->spill_free_cnt ];
   } else {
-    if( FD_UNLIKELY( store->spill_slot_cnt>=store->fec_max ) ) return FD_STORE_SPILL_NONE;
+    if( FD_UNLIKELY( store->spill_slot_cnt>=store->fec_max ) ) return 0;
     spill_slot = (uint)store->spill_slot_cnt++;
   }
 
@@ -258,18 +255,31 @@ spill_one_locked( fd_store_t                 * store,
 
   cache_lru_remove_locked( store, victim );
   victim->data_state = FD_STORE_FEC_DATA_SPILLING;
-  long evict_ticks = -fd_tickcount();
-  fd_rwlock_unwrite( &store->cache_lock );
+  store->cache_spilling_cnt++;
 
-  if( FD_UNLIKELY( store_pwrite_all( disk_fd, cache_data_laddr( store ) + ram_off, data_sz, (off_t)spill_off ) ) )
-    FD_LOG_ERR(( "error spilling FEC payload to disk: (%d-%s)", errno, fd_io_strerror( errno ) ));
+  op->buf         = cache_data_laddr( store ) + ram_off;
+  op->off         = spill_off;
+  op->start_ticks = fd_tickcount();
+  op->victim_idx  = victim_idx;
+  op->spill_slot  = spill_slot;
+  op->ram_slot    = (uint)ram_slot;
+  op->data_sz     = (uint)data_sz;
+  return 1;
+}
 
-  fd_rwlock_write( &store->cache_lock );
+static int
+spill_complete_locked( fd_store_t                    * store,
+                       fd_store_fec_spill_op_t const * op,
+                       fd_store_fec_spill_stats_t    * spill ) {
+  fd_store_fec_t * victim = pool_ele_laddr( store ) + op->victim_idx;
   FD_TEST( victim->data_state==FD_STORE_FEC_DATA_SPILLING );
+  FD_TEST( store->cache_spilling_cnt>0U );
+  store->cache_spilling_cnt--;
+
   int result;
   if( FD_UNLIKELY( victim->data_pin_cnt || victim->data_consume_pending ) ) {
     int try_next = !!victim->data_pin_cnt;
-    spill_free_push_locked( store, spill_slot );
+    spill_free_push_locked( store, op->spill_slot );
     victim->data_state = victim->data_consume_pending && !victim->data_pin_cnt
                        ? FD_STORE_FEC_DATA_RAM_WRITING
                        : FD_STORE_FEC_DATA_RAM_READY;
@@ -279,22 +289,39 @@ spill_one_locked( fd_store_t                 * store,
     result = try_next ? FD_STORE_SPILL_RETRY :
              store->cache_free_cnt ? FD_STORE_SPILL_COMPLETE : FD_STORE_SPILL_NONE;
   } else {
-    victim->data_idx   = spill_slot;
+    victim->data_idx   = op->spill_slot;
     victim->data_state = FD_STORE_FEC_DATA_DISK;
     atomic_fetch_add_explicit( &store->spill_live_cnt, 1UL, memory_order_relaxed );
     atomic_fetch_add_explicit( &store->fec_spill_cnt, 1UL, memory_order_relaxed );
-    atomic_fetch_add_explicit( &store->fec_spill_bytes, data_sz, memory_order_relaxed );
-    cache_slot_release_locked( store, ram_slot );
+    atomic_fetch_add_explicit( &store->fec_spill_bytes, (ulong)op->data_sz, memory_order_relaxed );
+    cache_slot_release_locked( store, (ulong)op->ram_slot );
     result = FD_STORE_SPILL_COMPLETE;
   }
 
-  evict_ticks += fd_tickcount();
+  long evict_ticks = fd_tickcount() - op->start_ticks;
   if( FD_LIKELY( spill ) ) {
     spill->write_cnt++;
-    spill->write_bytes += data_sz;
-    spill->write_ticks += (ulong)evict_ticks;
+    spill->write_bytes += (ulong)op->data_sz;
+    spill->write_ticks += (ulong)fd_long_max( 0L, evict_ticks );
   }
   return result;
+}
+
+static int
+spill_one_locked( fd_store_t                 * store,
+                  int                          disk_fd,
+                  fd_store_fec_spill_stats_t * spill ) {
+  if( FD_UNLIKELY( disk_fd<0 ) ) return FD_STORE_SPILL_NONE;
+
+  fd_store_fec_spill_op_t op[1];
+  if( FD_UNLIKELY( !spill_prep_locked( store, op ) ) ) return FD_STORE_SPILL_NONE;
+  fd_rwlock_unwrite( &store->cache_lock );
+
+  if( FD_UNLIKELY( store_pwrite_all( disk_fd, op->buf, (ulong)op->data_sz, (off_t)op->off ) ) )
+    FD_LOG_ERR(( "error spilling FEC payload to disk: (%d-%s)", errno, fd_io_strerror( errno ) ));
+
+  fd_rwlock_write( &store->cache_lock );
+  return spill_complete_locked( store, op, spill );
 }
 
 
@@ -612,6 +639,51 @@ fd_store_fec_data_preevict( fd_store_t                  * store,
     store->cache_preevict_active = 0U;
   fd_rwlock_unwrite( &store->cache_lock );
   return !!spill->write_cnt;
+}
+
+int
+fd_store_fec_spill_prep( fd_store_t              * store,
+                         fd_store_fec_spill_op_t * op_out ) {
+  if( FD_UNLIKELY( !store || !op_out ) ) return 0;
+
+  if( FD_LIKELY( !FD_VOLATILE_CONST( store->cache_preevict_active ) &&
+                 FD_VOLATILE_CONST( store->cache_free_cnt )>=store->cache_free_low_water ) ) return 0;
+
+  fd_rwlock_write( &store->cache_lock );
+  if( FD_UNLIKELY( !store->cache_preevict_active && store->cache_free_cnt<store->cache_free_low_water ) )
+    store->cache_preevict_active = 1U;
+  if( FD_UNLIKELY( store->cache_preevict_active && store->cache_free_cnt>=store->cache_free_target ) )
+    store->cache_preevict_active = 0U;
+
+  if( FD_LIKELY( !store->cache_preevict_active ||
+                 store->cache_free_cnt + store->cache_spilling_cnt >= store->cache_free_target ) ) {
+    fd_rwlock_unwrite( &store->cache_lock );
+    return 0;
+  }
+
+  int res = spill_prep_locked( store, op_out );
+  fd_rwlock_unwrite( &store->cache_lock );
+  return res==FD_STORE_SPILL_COMPLETE;
+}
+
+int
+fd_store_fec_spill_complete( fd_store_t                    * store,
+                             fd_store_fec_spill_op_t const * op,
+                             int                             io_err,
+                             fd_store_fec_spill_stats_t    * spill ) {
+  fd_store_fec_spill_stats_t local_spill[1];
+  if( FD_UNLIKELY( !spill ) ) spill = local_spill;
+  *spill = (fd_store_fec_spill_stats_t){0};
+  if( FD_UNLIKELY( !store || !op ) ) return 0;
+  if( FD_UNLIKELY( io_err ) )
+    FD_LOG_ERR(( "error spilling FEC payload to disk: (%d-%s)", io_err, fd_io_strerror( io_err ) ));
+
+  fd_rwlock_write( &store->cache_lock );
+  int res = spill_complete_locked( store, op, spill );
+  if( FD_UNLIKELY( store->cache_preevict_active && store->cache_free_cnt>=store->cache_free_target ) )
+    store->cache_preevict_active = 0U;
+  fd_rwlock_unwrite( &store->cache_lock );
+  return res==FD_STORE_SPILL_COMPLETE;
 }
 
 void
@@ -1001,11 +1073,12 @@ disk_insert_finish_write_locked( fd_store_t * store,
 FD_STATIC_ASSERT( __builtin_offsetof( fd_shredb_entry_t, shred )==__builtin_offsetof( fd_shredb_entry_t, shred_sz )+sizeof(ushort), shredb_entry_hdr_packed );
 
 int
-fd_store_disk_insert( fd_store_t *       store,
-                      int                disk_fd,
-                      fd_shred_t const * shred,
-                      fd_hash_t const *  merkle_root ) {
-  if( FD_UNLIKELY( !store || disk_fd<0 || !shred || !merkle_root || !fd_store_has_disk( store ) ) )
+fd_store_disk_write_prep( fd_store_t               * store,
+                          fd_shred_t const         * shred,
+                          fd_hash_t const          * merkle_root,
+                          fd_shredb_entry_t        * entry_out,
+                          fd_store_disk_write_op_t * op_out ) {
+  if( FD_UNLIKELY( !store || !shred || !merkle_root || !entry_out || !op_out || !fd_store_has_disk( store ) ) )
     return FD_STORE_DISK_INSERT_ERR;
 
   ulong slot      = shred->slot;
@@ -1020,28 +1093,86 @@ fd_store_disk_insert( fd_store_t *       store,
   fd_rwlock_unwrite( &store->disk_lock );
   if( FD_UNLIKELY( result!=FD_STORE_DISK_INSERT_SUCCESS ) ) return result;
 
-  /* The map entries remain WRITING while the syscall runs unlocked. */
-  fd_shredb_entry_t wr_entry[1];
   ulong shred_sz = fd_ulong_min( fd_shred_sz( shred ), FD_SHRED_MAX_SZ );
   ulong tail_off = __builtin_offsetof( fd_shredb_entry_t, shred )+shred_sz;
-  wr_entry->tag      = disk_cell_tag( view.ticket, FD_SHREDB_CELL_READY );
-  wr_entry->key      = key;
-  wr_entry->shred_sz = (ushort)shred_sz;
-  memcpy( wr_entry->root, merkle_root->uc, FD_SHRED_MERKLE_NODE_SZ );
-  fd_memcpy( wr_entry->shred, shred, shred_sz );
-  fd_memset( (uchar *)wr_entry+tail_off, 0, sizeof(wr_entry)-tail_off );
+  entry_out->tag      = disk_cell_tag( view.ticket, FD_SHREDB_CELL_READY );
+  entry_out->key      = key;
+  entry_out->shred_sz = (ushort)shred_sz;
+  memcpy( entry_out->root, merkle_root->uc, FD_SHRED_MERKLE_NODE_SZ );
+  fd_memcpy( entry_out->shred, shred, shred_sz );
+  fd_memset( (uchar *)entry_out+tail_off, 0, sizeof(*entry_out)-tail_off );
 
-  off_t off = (off_t)(store->wire_off + (ulong)view.ring_idx*sizeof(fd_shredb_entry_t));
-  if( FD_UNLIKELY( store_pwrite_all( disk_fd, wr_entry, sizeof(wr_entry), off ) ) )
-    FD_LOG_ERR(( "error writing to disk store: (%d-%s)", errno, fd_io_strerror( errno ) ));
-  atomic_fetch_add_explicit( &store->disk_write_bytes, sizeof(wr_entry), memory_order_relaxed );
+  op_out->ticket   = view.ticket;
+  op_out->off      = store->wire_off + (ulong)view.ring_idx*sizeof(fd_shredb_entry_t);
+  op_out->ring_idx = view.ring_idx;
+  op_out->linked   = view.linked;
+  return FD_STORE_DISK_INSERT_SUCCESS;
+}
+
+void
+fd_store_disk_write_complete( fd_store_t                     * store,
+                              fd_store_disk_write_op_t const * ops,
+                              ulong                            op_cnt ) {
+  if( FD_UNLIKELY( !store || !ops || !op_cnt ) ) return;
+
+  atomic_fetch_add_explicit( &store->disk_write_bytes, op_cnt*sizeof(fd_shredb_entry_t), memory_order_relaxed );
 
   fd_rwlock_write( &store->disk_lock );
-  result = disk_insert_finish_write_locked( store, view );
+  for( ulong i=0UL; i<op_cnt; i++ ) {
+    disk_view_t view = {
+      .ticket   = ops[ i ].ticket,
+      .ring_idx = ops[ i ].ring_idx,
+      .linked   = ops[ i ].linked,
+    };
+    disk_insert_finish_write_locked( store, view );
+  }
   fd_rwlock_unwrite( &store->disk_lock );
+
+  atomic_fetch_add_explicit( &store->disk_insert_cnt, op_cnt, memory_order_relaxed );
+}
+
+void
+fd_store_disk_write_cancel( fd_store_t                     * store,
+                            fd_store_disk_write_op_t const * ops,
+                            ulong                            op_cnt ) {
+  if( FD_UNLIKELY( !store || !ops || !op_cnt ) ) return;
+
+  fd_shredb_ring_entry_t * pool     = disk_ring_pool_laddr( store );
+  fd_shredb_slot_map_t   * slot_map = disk_slot_map_join( store );
+  fd_shredb_root_map_t   * root_map = disk_root_map_join( store );
+
+  fd_rwlock_write( &store->disk_lock );
+  for( ulong i=0UL; i<op_cnt; i++ ) {
+    uint ring_idx = ops[ i ].ring_idx;
+    fd_shredb_ring_entry_t * cell = pool + ring_idx;
+    FD_TEST( disk_cell_tag_load( cell )==disk_cell_tag( ops[ i ].ticket, FD_SHREDB_CELL_WRITING ) );
+    if( (uint)fd_shredb_slot_map_idx_query( slot_map, &cell->key, UINT_MAX, pool )==ring_idx ) {
+      fd_shredb_slot_map_idx_remove( slot_map, &cell->key, UINT_MAX, pool );
+    }
+    if( (uint)fd_shredb_root_map_idx_query( root_map, &cell->root_key, UINT_MAX, pool )==ring_idx ) {
+      fd_shredb_root_map_idx_remove( root_map, &cell->root_key, UINT_MAX, pool );
+    }
+    cell->tag = (cell->tag & ~(uint)FD_SHREDB_CELL_STATE_MASK) | (uint)FD_SHREDB_CELL_INVALID;
+  }
+  fd_rwlock_unwrite( &store->disk_lock );
+}
+
+int
+fd_store_disk_insert( fd_store_t *       store,
+                      int                disk_fd,
+                      fd_shred_t const * shred,
+                      fd_hash_t const *  merkle_root ) {
+  if( FD_UNLIKELY( disk_fd<0 ) ) return FD_STORE_DISK_INSERT_ERR;
+
+  fd_shredb_entry_t        wr_entry[1];
+  fd_store_disk_write_op_t op[1];
+  int result = fd_store_disk_write_prep( store, shred, merkle_root, wr_entry, op );
   if( FD_UNLIKELY( result!=FD_STORE_DISK_INSERT_SUCCESS ) ) return result;
 
-  atomic_fetch_add_explicit( &store->disk_insert_cnt, 1UL, memory_order_relaxed );
+  if( FD_UNLIKELY( store_pwrite_all( disk_fd, wr_entry, sizeof(wr_entry), (off_t)op->off ) ) )
+    FD_LOG_ERR(( "error writing to disk store: (%d-%s)", errno, fd_io_strerror( errno ) ));
+
+  fd_store_disk_write_complete( store, op, 1UL );
   return FD_STORE_DISK_INSERT_SUCCESS;
 }
 
@@ -1078,46 +1209,137 @@ disk_query_finish_read_locked( fd_store_t  const * store,
   return 0;
 }
 
-/* disk_read_once snapshots and validates under disk_lock, releasing it
-   only for pread. The tag and mapping checks reject a torn read if the
-   cell was overwritten during I/O. */
-static int
-disk_read_once( fd_store_t const *           store,
-                int                          disk_fd,
-                ulong                        key,
-                fd_shredb_root_key_t const * root_key,
-                uint                         shred_idx,
-                fd_shredb_entry_t *          rd_entry ) {
-  /* need mutable rwlock to read, even under a const ptr */
+int
+fd_store_disk_read_prep_slot( fd_store_t const        * store,
+                              ulong                     slot,
+                              uint                      shred_idx,
+                              fd_store_disk_read_op_t * op_out ) {
+  if( FD_UNLIKELY( !store || !op_out || !fd_store_has_disk( store ) ||
+                   slot>=FD_SHREDB_KEY_SLOT_MAX || shred_idx>=store->max_shreds_per_block ) ) return FD_STORE_DISK_QUERY_MISS;
+
   fd_rwlock_t * rwlock = (fd_rwlock_t *)fd_type_pun_const( &store->disk_lock );
-
-  disk_view_t view;
+  ulong         key    = fd_shredb_key_pack( slot, shred_idx );
+  disk_view_t   view;
   fd_rwlock_read( rwlock );
-  int result = disk_query_prepare_read_locked( store, key, root_key, shred_idx, &view );
+  int result = disk_query_prepare_read_locked( store, key, NULL, shred_idx, &view );
   fd_rwlock_unread( rwlock );
   if( FD_UNLIKELY( result ) ) return result;
 
-  off_t off = (off_t)(store->wire_off + (ulong)view.ring_idx*sizeof(fd_shredb_entry_t));
-  if( FD_UNLIKELY( store_pread_all( disk_fd, rd_entry, sizeof(*rd_entry), off ) ) ) {
-    FD_LOG_ERR(( "error reading disk store: (%d-%s)", errno, fd_io_strerror( errno ) ));
-    return FD_STORE_DISK_QUERY_BUSY;
+  op_out->off           = store->wire_off + (ulong)view.ring_idx*sizeof(fd_shredb_entry_t);
+  op_out->ticket        = view.ticket;
+  op_out->key           = key;
+  op_out->hint          = 0UL;
+  op_out->ring_idx      = view.ring_idx;
+  op_out->shred_idx     = shred_idx;
+  op_out->min_shred_idx = 0U;
+  op_out->kind          = FD_STORE_DISK_READ_KIND_SLOT;
+  return 0;
+}
+
+int
+fd_store_disk_read_prep_root( fd_store_t const        * store,
+                              uchar const             * merkle_root,
+                              uint                      shred_idx,
+                              fd_store_disk_read_op_t * op_out ) {
+  if( FD_UNLIKELY( !store || !merkle_root || !op_out || !fd_store_has_disk( store ) ||
+                   shred_idx>=store->max_shreds_per_block ) ) return FD_STORE_DISK_QUERY_MISS;
+
+  fd_rwlock_t *        rwlock = (fd_rwlock_t *)fd_type_pun_const( &store->disk_lock );
+  fd_shredb_root_key_t rk     = fd_shredb_root_key( merkle_root, shred_idx );
+  disk_view_t          view;
+  fd_rwlock_read( rwlock );
+  int result = disk_query_prepare_read_locked( store, 0UL, &rk, shred_idx, &view );
+  fd_rwlock_unread( rwlock );
+  if( FD_UNLIKELY( result ) ) return result;
+
+  op_out->off           = store->wire_off + (ulong)view.ring_idx*sizeof(fd_shredb_entry_t);
+  op_out->ticket        = view.ticket;
+  op_out->key           = 0UL;
+  op_out->hint          = 0UL;
+  op_out->root_key      = rk;
+  op_out->ring_idx      = view.ring_idx;
+  op_out->shred_idx     = shred_idx;
+  op_out->min_shred_idx = 0U;
+  op_out->kind          = FD_STORE_DISK_READ_KIND_ROOT;
+  return 0;
+}
+
+int
+fd_store_disk_read_prep_highest( fd_store_t const        * store,
+                                 ulong                     slot,
+                                 uint                      min_shred_idx,
+                                 fd_store_disk_read_op_t * op_out ) {
+  if( FD_UNLIKELY( !store || !op_out || !fd_store_has_disk( store ) || slot>=FD_SHREDB_KEY_SLOT_MAX ) )
+    return FD_STORE_DISK_QUERY_MISS;
+
+  atomic_ulong const * hint_ptr = disk_slot_hint_laddr( store ) + (slot % store->disk_max_slots);
+  ulong hint = atomic_load_explicit( hint_ptr, memory_order_relaxed );
+  if( FD_UNLIKELY( !(hint & FD_SHREDB_HINT_VALID) ) ) return FD_STORE_DISK_QUERY_MISS;
+  if( FD_UNLIKELY( fd_shredb_key_slot( hint )!=slot ) ) return FD_STORE_DISK_QUERY_BUSY;
+  uint idx = fd_shredb_key_shred_idx( hint & ~FD_SHREDB_HINT_VALID );
+  if( FD_UNLIKELY( idx>=store->max_shreds_per_block ) ) return FD_STORE_DISK_QUERY_MISS;
+
+  fd_rwlock_t * rwlock = (fd_rwlock_t *)fd_type_pun_const( &store->disk_lock );
+  ulong         key    = fd_shredb_key_pack( slot, idx );
+  disk_view_t   view;
+  fd_rwlock_read( rwlock );
+  int result = disk_query_prepare_read_locked( store, key, NULL, idx, &view );
+  fd_rwlock_unread( rwlock );
+
+  ulong hint_after = atomic_load_explicit( hint_ptr, memory_order_acquire );
+  if( FD_UNLIKELY( hint_after!=hint || result==FD_STORE_DISK_QUERY_BUSY ) ) return FD_STORE_DISK_QUERY_BUSY;
+  if( FD_UNLIKELY( result==FD_STORE_DISK_QUERY_MISS ) ) return FD_STORE_DISK_QUERY_SCAN_LIMIT;
+  if( FD_UNLIKELY( result<0 ) ) return result;
+
+  op_out->off           = store->wire_off + (ulong)view.ring_idx*sizeof(fd_shredb_entry_t);
+  op_out->ticket        = view.ticket;
+  op_out->key           = key;
+  op_out->hint          = hint;
+  op_out->ring_idx      = view.ring_idx;
+  op_out->shred_idx     = idx;
+  op_out->min_shred_idx = min_shred_idx;
+  op_out->kind          = FD_STORE_DISK_READ_KIND_HIGHEST;
+  return 0;
+}
+
+int
+fd_store_disk_read_complete( fd_store_t const              * store,
+                             fd_store_disk_read_op_t const * op,
+                             fd_shredb_entry_t const       * rd_entry,
+                             int                             io_err ) {
+  if( FD_UNLIKELY( !store || !op || !rd_entry || !fd_store_has_disk( store ) ) ) return FD_STORE_DISK_QUERY_MISS;
+  if( FD_UNLIKELY( io_err ) ) return FD_STORE_DISK_QUERY_BUSY;
+
+  fd_rwlock_t * rwlock = (fd_rwlock_t *)fd_type_pun_const( &store->disk_lock );
+  disk_view_t   view   = { .ticket = op->ticket, .ring_idx = op->ring_idx, .linked = 0 };
+  fd_rwlock_read( rwlock );
+  int result = disk_query_finish_read_locked( store, view );
+  fd_rwlock_unread( rwlock );
+
+  if( op->kind==FD_STORE_DISK_READ_KIND_HIGHEST ) {
+    ulong slot = fd_shredb_key_slot( op->key );
+    atomic_ulong const * hint_ptr = disk_slot_hint_laddr( store ) + (slot % store->disk_max_slots);
+    ulong hint_after = atomic_load_explicit( hint_ptr, memory_order_acquire );
+    if( FD_UNLIKELY( hint_after!=op->hint || result==FD_STORE_DISK_QUERY_BUSY ) ) return FD_STORE_DISK_QUERY_BUSY;
   }
-
-  fd_rwlock_read( rwlock );
-  result = disk_query_finish_read_locked( store, view );
-  fd_rwlock_unread( rwlock );
   if( FD_UNLIKELY( result ) ) return result;
 
-  ulong tag = disk_cell_tag( view.ticket, FD_SHREDB_CELL_READY );
-  if( root_key ) {
+  ulong tag = disk_cell_tag( op->ticket, FD_SHREDB_CELL_READY );
+  if( op->kind==FD_STORE_DISK_READ_KIND_ROOT ) {
     if( FD_UNLIKELY( rd_entry->tag!=tag ||
-                     memcmp( rd_entry->root, root_key->root, FD_SHRED_MERKLE_NODE_SZ ) ||
-                     fd_shredb_key_shred_idx( rd_entry->key )%FD_FEC_SHRED_CNT!=root_key->off ) ) return FD_STORE_DISK_QUERY_BUSY;
-    if( FD_UNLIKELY( fd_shredb_key_shred_idx( rd_entry->key )!=shred_idx ) ) return FD_STORE_DISK_QUERY_MISS;
+                     memcmp( rd_entry->root, op->root_key.root, FD_SHRED_MERKLE_NODE_SZ ) ||
+                     fd_shredb_key_shred_idx( rd_entry->key )%FD_FEC_SHRED_CNT!=op->root_key.off ) ) return FD_STORE_DISK_QUERY_BUSY;
+    if( FD_UNLIKELY( fd_shredb_key_shred_idx( rd_entry->key )!=op->shred_idx ) ) return FD_STORE_DISK_QUERY_MISS;
   } else {
-    if( FD_UNLIKELY( rd_entry->tag!=tag || rd_entry->key!=key ) ) return FD_STORE_DISK_QUERY_BUSY;
+    if( FD_UNLIKELY( rd_entry->tag!=tag || rd_entry->key!=op->key ) ) return FD_STORE_DISK_QUERY_BUSY;
   }
-  return (int)fd_ulong_min( rd_entry->shred_sz, FD_SHRED_MAX_SZ );
+
+  int len = (int)fd_ulong_min( rd_entry->shred_sz, FD_SHRED_MAX_SZ );
+  if( op->kind==FD_STORE_DISK_READ_KIND_HIGHEST ) {
+    fd_shred_t const * shred = (fd_shred_t const *)fd_type_pun_const( rd_entry->shred );
+    if( op->shred_idx<op->min_shred_idx && !(shred->data.flags & FD_SHRED_DATA_FLAG_SLOT_COMPLETE) ) return FD_STORE_DISK_QUERY_MISS;
+  }
+  return len;
 }
 
 int
@@ -1126,12 +1348,19 @@ fd_store_disk_query( fd_store_t const * store,
                      ulong              slot,
                      uint               shred_idx,
                      uchar              out[ FD_SHRED_MAX_SZ ] ) {
-  if( FD_UNLIKELY( !store || disk_fd<0 || !out || !fd_store_has_disk( store ) ||
-                   slot>=FD_SHREDB_KEY_SLOT_MAX || shred_idx>=store->max_shreds_per_block ) ) return FD_STORE_DISK_QUERY_MISS;
-  ulong key = fd_shredb_key_pack( slot, shred_idx );
+  if( FD_UNLIKELY( disk_fd<0 || !out ) ) return FD_STORE_DISK_QUERY_MISS;
   for( ulong retry=0UL; retry<FD_STORE_DISK_READ_RETRY_CNT; retry++ ) {
+    fd_store_disk_read_op_t op[1];
+    int result = fd_store_disk_read_prep_slot( store, slot, shred_idx, op );
+    if( FD_UNLIKELY( result==FD_STORE_DISK_QUERY_BUSY ) ) { FD_SPIN_PAUSE(); continue; }
+    if( FD_UNLIKELY( result<0 ) ) return result;
+
     fd_shredb_entry_t entry[1];
-    int result = disk_read_once( store, disk_fd, key, NULL, shred_idx, entry );
+    if( FD_UNLIKELY( store_pread_all( disk_fd, entry, sizeof(*entry), (off_t)op->off ) ) ) {
+      FD_LOG_ERR(( "error reading disk store: (%d-%s)", errno, fd_io_strerror( errno ) ));
+      return FD_STORE_DISK_QUERY_BUSY;
+    }
+    result = fd_store_disk_read_complete( store, op, entry, 0 );
     if( FD_UNLIKELY( result==FD_STORE_DISK_QUERY_BUSY ) ) { FD_SPIN_PAUSE(); continue; }
     if( FD_UNLIKELY( result<0 ) ) return result;
     fd_memcpy( out, entry->shred, (ulong)result );
@@ -1146,12 +1375,19 @@ fd_store_disk_query_root( fd_store_t const * store,
                           uchar const *      merkle_root,
                           uint               shred_idx,
                           uchar              out[ FD_SHRED_MAX_SZ ] ) {
-  if( FD_UNLIKELY( !store || disk_fd<0 || !merkle_root || !out || !fd_store_has_disk( store ) ||
-                   shred_idx>=store->max_shreds_per_block ) ) return FD_STORE_DISK_QUERY_MISS;
-  fd_shredb_root_key_t rk = fd_shredb_root_key( merkle_root, shred_idx );
+  if( FD_UNLIKELY( disk_fd<0 || !out ) ) return FD_STORE_DISK_QUERY_MISS;
   for( ulong retry=0UL; retry<FD_STORE_DISK_READ_RETRY_CNT; retry++ ) {
+    fd_store_disk_read_op_t op[1];
+    int result = fd_store_disk_read_prep_root( store, merkle_root, shred_idx, op );
+    if( FD_UNLIKELY( result==FD_STORE_DISK_QUERY_BUSY ) ) { FD_SPIN_PAUSE(); continue; }
+    if( FD_UNLIKELY( result<0 ) ) return result;
+
     fd_shredb_entry_t entry[1];
-    int result = disk_read_once( store, disk_fd, 0UL, &rk, shred_idx, entry );
+    if( FD_UNLIKELY( store_pread_all( disk_fd, entry, sizeof(*entry), (off_t)op->off ) ) ) {
+      FD_LOG_ERR(( "error reading disk store: (%d-%s)", errno, fd_io_strerror( errno ) ));
+      return FD_STORE_DISK_QUERY_BUSY;
+    }
+    result = fd_store_disk_read_complete( store, op, entry, 0 );
     if( FD_UNLIKELY( result==FD_STORE_DISK_QUERY_BUSY ) ) { FD_SPIN_PAUSE(); continue; }
     if( FD_UNLIKELY( result<0 ) ) return result;
     fd_memcpy( out, entry->shred, (ulong)result );
@@ -1183,28 +1419,21 @@ fd_store_disk_query_highest( fd_store_t const * store,
                              ulong              slot,
                              uint               min_shred_idx,
                              uchar              out[ FD_SHRED_MAX_SZ ] ) {
-  if( FD_UNLIKELY( !store || disk_fd<0 || !out || !fd_store_has_disk( store ) || slot>=FD_SHREDB_KEY_SLOT_MAX ) )
-    return FD_STORE_DISK_QUERY_MISS;
+  if( FD_UNLIKELY( disk_fd<0 || !out ) ) return FD_STORE_DISK_QUERY_MISS;
   for( ulong retry=0UL; retry<FD_STORE_DISK_READ_RETRY_CNT; retry++ ) {
-    atomic_ulong const * hint_ptr = disk_slot_hint_laddr( store ) + (slot % store->disk_max_slots);
-    ulong hint = atomic_load_explicit( hint_ptr, memory_order_relaxed );
-    if( FD_UNLIKELY( !(hint & FD_SHREDB_HINT_VALID) ) ) return FD_STORE_DISK_QUERY_MISS;
-    if( FD_UNLIKELY( fd_shredb_key_slot( hint )!=slot ) ) return FD_STORE_DISK_QUERY_BUSY;
-    uint idx = fd_shredb_key_shred_idx( hint & ~FD_SHREDB_HINT_VALID );
-    if( FD_UNLIKELY( idx>=store->max_shreds_per_block ) ) return FD_STORE_DISK_QUERY_MISS;
-
-    fd_shredb_entry_t entry[1];
-    int result = disk_read_once( store, disk_fd, fd_shredb_key_pack( slot, idx ), NULL, idx, entry );
-    ulong hint_after = atomic_load_explicit( hint_ptr, memory_order_acquire );
-    if( FD_UNLIKELY( hint_after!=hint || result==FD_STORE_DISK_QUERY_BUSY ) ) {
-      FD_SPIN_PAUSE();
-      continue;
-    }
-    if( FD_UNLIKELY( result==FD_STORE_DISK_QUERY_MISS ) ) return FD_STORE_DISK_QUERY_SCAN_LIMIT;
+    fd_store_disk_read_op_t op[1];
+    int result = fd_store_disk_read_prep_highest( store, slot, min_shred_idx, op );
+    if( FD_UNLIKELY( result==FD_STORE_DISK_QUERY_BUSY ) ) { FD_SPIN_PAUSE(); continue; }
     if( FD_UNLIKELY( result<0 ) ) return result;
 
-    fd_shred_t const * shred = (fd_shred_t const *)fd_type_pun_const( entry->shred );
-    if( idx<min_shred_idx && !(shred->data.flags & FD_SHRED_DATA_FLAG_SLOT_COMPLETE) ) return FD_STORE_DISK_QUERY_MISS;
+    fd_shredb_entry_t entry[1];
+    if( FD_UNLIKELY( store_pread_all( disk_fd, entry, sizeof(*entry), (off_t)op->off ) ) ) {
+      FD_LOG_ERR(( "error reading disk store: (%d-%s)", errno, fd_io_strerror( errno ) ));
+      return FD_STORE_DISK_QUERY_BUSY;
+    }
+    result = fd_store_disk_read_complete( store, op, entry, 0 );
+    if( FD_UNLIKELY( result==FD_STORE_DISK_QUERY_BUSY ) ) { FD_SPIN_PAUSE(); continue; }
+    if( FD_UNLIKELY( result<0 ) ) return result;
     fd_memcpy( out, entry->shred, (ulong)result );
     return result;
   }
