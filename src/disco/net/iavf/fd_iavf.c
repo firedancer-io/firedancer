@@ -448,15 +448,34 @@ fail:
 int
 fd_iavf_member_interfaces( char const * interface,
                            char         members[ FD_IAVF_MEMBER_MAX ][ IF_NAMESIZE ],
-                           ulong *      member_cnt ) {
-  if( NULL==interface || NULL==members || NULL==member_cnt || 0==interface[0] || strlen(interface)>=IF_NAMESIZE ) {
+                           ulong *      member_cnt,
+                           int *        opt_active_backup,
+                           char         diagnostic[ FD_IAVF_MEMBER_DIAG_SZ ] ) {
+  if( !interface || !members || !member_cnt ) {
+    fd_cstr_printf( diagnostic, FD_IAVF_MEMBER_DIAG_SZ, NULL, "Missing argument to fd_iavf_member_interfaces." );
+    errno = EINVAL;
+    return -1;
+  }
+  if( !interface[0] || strlen(interface)>=IF_NAMESIZE ) {
+    fd_cstr_printf( diagnostic, FD_IAVF_MEMBER_DIAG_SZ, NULL, "Interface names must be between 1 and %u bytes.", (uint)IF_NAMESIZE-1U );
     errno = EINVAL;
     return -1;
   }
   *member_cnt = 0UL;
-  /* Find PF interfaces, expanding 802.3ad bonds into their members */
-  if( fd_bonding_is_master( interface ) ) {
-    if( !fd_bonding_is_lacp( interface ) ) {
+  /* Find the PFs that will each supply a VF. */
+  int is_bond = fd_bonding_is_master( interface );
+  int active_backup = 0;
+  if( is_bond ) {
+    char mode[ FD_BONDING_MODE_SZ ];
+    if( -1==fd_bonding_read_mode( interface, mode ) ) {
+      int err = errno;
+      fd_cstr_printf( diagnostic, FD_IAVF_MEMBER_DIAG_SZ, NULL, "Reading the bonding mode of %s failed (%i-%s).", interface, err, fd_io_strerror( err ) );
+      errno = err;
+      return -1;
+    }
+    active_backup = 0==strcmp( mode, "active-backup" );
+    if( !active_backup && 0!=strcmp( mode, "802.3ad" ) ) {
+      fd_cstr_printf( diagnostic, FD_IAVF_MEMBER_DIAG_SZ, NULL, "Bond %s uses %s mode. IAVF supports 802.3ad and active-backup.", interface, mode );
       errno = EOPNOTSUPP;
       return -1;
     }
@@ -465,7 +484,13 @@ fd_iavf_member_interfaces( char const * interface,
          !fd_bonding_slave_iter_done( iter );
          fd_bonding_slave_iter_next( iter ) ) {
       char const * name = fd_bonding_slave_iter_ele( iter );
-      if( *member_cnt>=FD_IAVF_MEMBER_MAX || strlen(name)>=IF_NAMESIZE ) {
+      if( *member_cnt>=FD_IAVF_MEMBER_MAX ) {
+        fd_cstr_printf( diagnostic, FD_IAVF_MEMBER_DIAG_SZ, NULL, "Bond %s exceeds the IAVF limit of %lu members.", interface, FD_IAVF_MEMBER_MAX );
+        errno = E2BIG;
+        return -1;
+      }
+      if( strlen(name)>=IF_NAMESIZE ) {
+        fd_cstr_printf( diagnostic, FD_IAVF_MEMBER_DIAG_SZ, NULL, "Bond %s has a member name longer than %u bytes.", interface, (uint)IF_NAMESIZE-1U );
         errno = E2BIG;
         return -1;
       }
@@ -476,6 +501,7 @@ fd_iavf_member_interfaces( char const * interface,
     *member_cnt = 1UL;
   }
   if( 0==*member_cnt ) {
+    fd_cstr_printf( diagnostic, FD_IAVF_MEMBER_DIAG_SZ, NULL, "Bond %s has no members.", interface );
     errno = ENODEV;
     return -1;
   }
@@ -484,12 +510,20 @@ fd_iavf_member_interfaces( char const * interface,
     char path  [ PATH_MAX ];
     char driver[ FD_IAVF_DRIVER_NAME_MAX ];
     FD_TEST( fd_cstr_printf_check( path, sizeof(path), NULL, "/sys/class/net/%s/device/driver", members[i] ) );
-    if( -1==fd_iavf_read_link_name( driver, sizeof(driver), path, 0 ) ) return -1;
+    if( -1==fd_iavf_read_link_name( driver, sizeof(driver), path, 0 ) ) {
+      int err = errno;
+      fd_cstr_printf( diagnostic, FD_IAVF_MEMBER_DIAG_SZ, NULL, "Reading the driver for %s failed (%i-%s).", members[i], err, fd_io_strerror( err ) );
+      errno = err;
+      return -1;
+    }
     if( 0!=strcmp(driver,"ice") && 0!=strcmp(driver,"i40e") ) {
+      fd_cstr_printf( diagnostic, FD_IAVF_MEMBER_DIAG_SZ, NULL, "%s %s uses %s, iavf requires ice or i40e to use.",
+                      is_bond ? "Bond member" : "Interface", members[i], driver );
       errno = EPROTONOSUPPORT;
       return -1;
     }
   }
+  if( opt_active_backup ) *opt_active_backup = active_backup;
   return 0;
 }
 
@@ -622,9 +656,8 @@ fd_iavf_sriov_bios_guide( int vendor_only ) {
                "    https://enterprise-support.nvidia.com/s/article/howto-set-dell-poweredge-r730-bios-parameters-to-support-sr-iov";
       }
       if( is_amd ) {
-        return "This PowerEdge guide uses an Intel CPU and a Mellanox card, but the\n"
-               "  system and NIC BIOS changes are roughly the same for Intel NICs:\n"
-               "    https://enterprise-support.nvidia.com/s/article/howto-set-dell-poweredge-r730-bios-parameters-to-support-sr-iov";
+        return "Enable IOMMU and SR-IOV in the PowerEdge system BIOS.\n"
+               "  Under Device Settings, set the Intel NIC's Virtualization Mode to SR-IOV.";
       }
       return "Follow NVIDIA's PowerEdge SR-IOV configuration guide at\n"
              "    https://enterprise-support.nvidia.com/s/article/howto-set-dell-poweredge-r730-bios-parameters-to-support-sr-iov";

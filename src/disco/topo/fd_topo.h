@@ -232,6 +232,7 @@ struct fd_topo_tile {
       char  members[ FD_TOPO_BOND_MEMBER_MAX ][ 16 ];
       ulong member_cnt;
       uint  vf_index;
+      int   active_backup;
       uint  rx_queue_size;
       uint  tx_queue_size;
 

@@ -62,9 +62,18 @@ fini_perm( fd_cap_chk_t *      chk,
 }
 
 static int
-iavf_netdev_mac_get( char const * interface,
-                     uchar        mac[ 6 ] ) {
+iavf_vf_mac_get( char const * interface,
+                 char const * pf_if,
+                 int          active_backup,
+                 uchar        mac[ 6 ] ) {
   char path[ PATH_MAX ];
+  /* With fail_over_mac=active the bond takes the new active PF's MAC. */
+  if( active_backup ) {
+    char policy[ 32 ];
+    FD_TEST( fd_cstr_printf_check( path, sizeof(path), NULL, IAVF_SYSFS_ROOT "/class/net/%s/bonding/fail_over_mac", interface ) );
+    if( !fd_file_util_read_cstr( path, policy, sizeof(policy), NULL ) ) return -1;
+    if( 0==strcmp( policy, "active 1\n" ) ) interface = pf_if;
+  }
   FD_TEST( fd_cstr_printf_check( path, sizeof(path), NULL, IAVF_SYSFS_ROOT "/class/net/%s/address", interface ) );
 
   char  text[ 32 ];
@@ -654,6 +663,7 @@ iavf_pf_ntuple_drops_install( char const *        pf_if,
 static configure_result_t
 iavf_pf_config_check( fd_config_t const * config,
                       char const *        pf_if,
+                      int                 active_backup,
                       int                 check_type ) {
   uint numvfs;
   if( FD_UNLIKELY( -1==iavf_pf_sriov_numvfs_get( pf_if, &numvfs ) ) ) {
@@ -777,8 +787,8 @@ iavf_pf_config_check( fd_config_t const * config,
   }
   uchar mac[ 6 ];
   iavf_vf_policy_t policy;
-  if( -1==iavf_netdev_mac_get( config->net.interface, mac ) ) {
-    PARTIALLY_CONFIGURED( "Reading the MAC address of interface %s failed (%i-%s)", config->net.interface, errno, fd_io_strerror( errno ) );
+  if( -1==iavf_vf_mac_get( config->net.interface, pf_if, active_backup, mac ) ) {
+    PARTIALLY_CONFIGURED( "Determining the VF MAC address for PF %s failed (%i-%s)", pf_if, errno, fd_io_strerror( errno ) );
   }
   if( -1==iavf_vf_policy_get( pf_if, vf_idx, &policy ) ) {
     PARTIALLY_CONFIGURED( "Reading settings for VF %u on PF %s failed (%i-%s)", vf_idx, pf_if, errno, fd_io_strerror( errno ) );
@@ -887,8 +897,10 @@ init( fd_config_t const * config ) {
   }
   char members[ FD_IAVF_MEMBER_MAX ][ IFNAMSIZ ];
   ulong member_cnt;
-  if( -1==fd_iavf_member_interfaces( config->net.interface, members, &member_cnt ) ) {
-    FD_LOG_ERR(( "Discovering PFs for interface %s failed (%i-%s)", config->net.interface, errno, fd_io_strerror( errno ) ));
+  int active_backup;
+  char member_diagnostic[ FD_IAVF_MEMBER_DIAG_SZ ];
+  if( -1==fd_iavf_member_interfaces( config->net.interface, members, &member_cnt, &active_backup, member_diagnostic ) ) {
+    FD_LOG_ERR(( "%s", member_diagnostic ));
   }
   /* Resolve every PF's iommu_group and check VF bus numbers and BAR
      allocations on PFs with sriov_numvfs==0 before creating any VF or
@@ -904,15 +916,14 @@ init( fd_config_t const * config ) {
                    err==ENOENT ? "IOMMU is not enabled" : "IOMMU check failed",
                    members[i], members[i], err, fd_io_strerror( err ), diagnostic ));
     }
-    member_configured[i] = iavf_pf_config_check( config, members[i], FD_CONFIGURE_CHECK_TYPE_PRE_INIT ).result==CONFIGURE_OK;
-  }
-  /* Assign the bond MAC to the selected VF on each PF when using a bond */
-  uchar mac[ 6 ];
-  if( -1==iavf_netdev_mac_get( config->net.interface, mac ) ) {
-    FD_LOG_ERR(( "Reading the MAC address of interface %s failed (%i-%s)", config->net.interface, errno, fd_io_strerror( errno ) ));
+    member_configured[i] = iavf_pf_config_check( config, members[i], active_backup, FD_CONFIGURE_CHECK_TYPE_PRE_INIT ).result==CONFIGURE_OK;
   }
   for( ulong i=0UL; i<member_cnt; i++ ) {
     if( member_configured[i] ) continue;
+    uchar mac[ 6 ];
+    if( -1==iavf_vf_mac_get( config->net.interface, members[i], active_backup, mac ) ) {
+      FD_LOG_ERR(( "Determining the VF MAC address for PF %s failed (%i-%s)", members[i], errno, fd_io_strerror( errno ) ));
+    }
     iavf_pf_configure( members[i], mac, config );
   }
 }
@@ -926,8 +937,9 @@ fini( fd_config_t const * config,
   if( pre_init ) return 0;
   char members[ FD_IAVF_MEMBER_MAX ][ IFNAMSIZ ];
   ulong member_cnt;
-  if( -1==fd_iavf_member_interfaces( config->net.interface, members, &member_cnt ) ) {
-    FD_LOG_ERR(( "Discovering PFs for interface %s failed (%i-%s)", config->net.interface, errno, fd_io_strerror( errno ) ));
+  char member_diagnostic[ FD_IAVF_MEMBER_DIAG_SZ ];
+  if( -1==fd_iavf_member_interfaces( config->net.interface, members, &member_cnt, NULL, member_diagnostic ) ) {
+    FD_LOG_ERR(( "%s", member_diagnostic ));
   }
   int changed = 0;
   for( ulong i=0UL; i<member_cnt; i++ ) {
@@ -989,13 +1001,15 @@ check( fd_config_t const * config,
        int                 check_type ) {
   char members[ FD_IAVF_MEMBER_MAX ][ IFNAMSIZ ];
   ulong member_cnt;
-  if( -1==fd_iavf_member_interfaces( config->net.interface, members, &member_cnt ) ) {
-    PARTIALLY_CONFIGURED( "Discovering PFs for interface %s failed (%i-%s)", config->net.interface, errno, fd_io_strerror( errno ) );
+  int active_backup;
+  char member_diagnostic[ FD_IAVF_MEMBER_DIAG_SZ ];
+  if( -1==fd_iavf_member_interfaces( config->net.interface, members, &member_cnt, &active_backup, member_diagnostic ) ) {
+    PARTIALLY_CONFIGURED( "%s", member_diagnostic );
   }
   ulong missing_cnt = 0UL;
   configure_result_t first = { .result=CONFIGURE_OK };
   for( ulong i=0UL; i<member_cnt; i++ ) {
-    configure_result_t result = iavf_pf_config_check( config, members[i], check_type );
+    configure_result_t result = iavf_pf_config_check( config, members[i], active_backup, check_type );
     missing_cnt += (ulong)(result.result==CONFIGURE_NOT_CONFIGURED);
     if( first.result==CONFIGURE_OK && result.result!=CONFIGURE_OK ) first = result;
   }
