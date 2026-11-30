@@ -1099,10 +1099,10 @@ write_iov( fd_accdb_t *   accdb,
   for( ulong done=0UL; done<sz; ) {
     long before = fd_log_wallclock();
     long r      = pwritev2( accdb->fd, iov+i0, (int)( n-i0 ), (long)( off+done ), 0 );
-    fd_histf_sample( accdb->metrics->disk_write_duration, (ulong)fd_long_max( fd_log_wallclock()-before, 0L ) );
     if( FD_UNLIKELY( -1==r && ( errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK ) ) ) continue;
     else if( FD_UNLIKELY( -1==r ) ) FD_LOG_ERR(( "pwritev2() failed (%d-%s)", errno, fd_io_strerror( errno ) ));
     else if( FD_UNLIKELY( !r ) ) FD_LOG_ERR(( "accounts database is corrupt, pwritev2() returned 0 at offset %lu", off+done ));
+    fd_histf_sample( accdb->metrics->disk_write_duration, (ulong)fd_long_max( fd_log_wallclock()-before, 0L ) );
     done += (ulong)r;
     accdb->metrics->bytes_written += (ulong)r;
     accdb->metrics->write_ops++;
@@ -1125,10 +1125,10 @@ read_full( fd_accdb_t * accdb,
     struct iovec iov = { .iov_base = (uchar *)buf+done, .iov_len = sz-done };
     long before = fd_log_wallclock();
     long r      = preadv2( accdb->fd, &iov, 1, (long)( off+done ), 0 );
-    fd_histf_sample( accdb->metrics->disk_read_duration, (ulong)fd_long_max( fd_log_wallclock()-before, 0L ) );
     if( FD_UNLIKELY( -1==r && ( errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK ) ) ) continue;
     else if( FD_UNLIKELY( -1==r ) ) FD_LOG_ERR(( "preadv2() failed (%d-%s)", errno, fd_io_strerror( errno ) ));
     else if( FD_UNLIKELY( !r ) ) FD_LOG_ERR(( "accounts database is corrupt, data expected at offset %lu with size %lu exceeded file extents", off+done, sz ));
+    fd_histf_sample( accdb->metrics->disk_read_duration, (ulong)fd_long_max( fd_log_wallclock()-before, 0L ) );
     fd_accdb_partition_read_bump( accdb, off+done, (ulong)r );
     done += (ulong)r;
     accdb->metrics->bytes_read += (ulong)r;
@@ -2211,11 +2211,11 @@ background_compact( fd_accdb_t * accdb,
   while( bytes_read<want ) {
     long before = fd_log_wallclock();
     long result = pread( accdb->fd, accdb->bounce+bytes_read, want-bytes_read, (long)(compact_base+compact->compaction_offset+bytes_read) );
-    fd_histf_sample( accdb->metrics->disk_read_duration, (ulong)fd_long_max( fd_log_wallclock()-before, 0L ) );
     if( FD_UNLIKELY( -1==result && (errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK ) ) ) continue;
     else if( FD_UNLIKELY( -1==result ) ) FD_LOG_ERR(( "pread() failed (%d-%s)", errno, fd_io_strerror( errno ) ));
     else if( FD_UNLIKELY( !result ) ) FD_LOG_ERR(( "accounts database is corrupt, data expected at offset %lu with size %lu exceeded file extents",
                                                    compact_base+compact->compaction_offset+bytes_read, want ));
+    fd_histf_sample( accdb->metrics->disk_read_duration, (ulong)fd_long_max( fd_log_wallclock()-before, 0L ) );
     fd_accdb_partition_read_bump( accdb, compact_base+compact->compaction_offset+bytes_read, (ulong)result );
     bytes_read += (ulong)result;
   }
@@ -2287,10 +2287,10 @@ background_compact( fd_accdb_t * accdb,
     while( written<live_bytes ) {
       long before = fd_log_wallclock();
       long result = pwritev2( accdb->fd, iov+iov_idx, (int)(live_cnt-iov_idx), (long)(dest_base+written), 0 );
-      fd_histf_sample( accdb->metrics->disk_write_duration, (ulong)fd_long_max( fd_log_wallclock()-before, 0L ) );
       if( FD_UNLIKELY( -1==result && (errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK ) ) ) continue;
       else if( FD_UNLIKELY( -1==result ) ) FD_LOG_ERR(( "pwritev2() failed (%d-%s)", errno, fd_io_strerror( errno ) ));
       else if( FD_UNLIKELY( !result ) ) FD_LOG_ERR(( "accounts database is corrupt, pwritev2() returned 0 at offset %lu", dest_base+written ));
+      fd_histf_sample( accdb->metrics->disk_write_duration, (ulong)fd_long_max( fd_log_wallclock()-before, 0L ) );
       written += (ulong)result;
       accdb->metrics->copy_ops++;
       ulong adv = (ulong)result;
