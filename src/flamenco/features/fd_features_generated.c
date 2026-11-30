@@ -1028,7 +1028,7 @@ fd_feature_id_t const ids[] = {
                                  /* 5x3825XS7M2A3Ekbn5VGGkvFoAg5qrRWkTrY4bARP1GL */
     .name                      = "enable_bpf_loader_set_authority_checked_ix",
     .implemented               = 1,
-    .cleaned_up                = 0,
+    .cleaned_up                = 1,
     .hardcode_for_fuzzing      = 1 },
 
   { .index                     = offsetof(fd_features_t, enable_alt_bn128_syscall)>>3,
