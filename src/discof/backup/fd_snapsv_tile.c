@@ -1139,7 +1139,6 @@ shovel_comp_disk( fd_snapsv_t *       ctx,
   FD_CHECK_CRIT( conn->state==CONN_STATE_RES_SHOVEL && conn->disk_inflight,
                  "unexpected shovel disk completion" );
   conn->disk_inflight = 0U;
-  fd_histf_sample( ctx->disk_read_hist, (ulong)fd_long_max( now-conn->disk_ts, 0L ) );
 
   /* snapshot file recycled between submission and completion? */
   if( FD_UNLIKELY( !conn_snap_entry( ctx, conn ) ) ) {
@@ -1168,6 +1167,7 @@ shovel_comp_disk( fd_snapsv_t *       ctx,
   conn->snap.req_cur += (ulong)res;
   conn->rdbuf_len     = (uint)res;
   FD_MCNT_INC( SNAPSV, DISK_READ_BYTES, (ulong)res );
+  fd_histf_sample( ctx->disk_read_hist, (ulong)fd_long_max( now-conn->disk_ts, 0L ) );
   shovel( ctx, stem, conn_idx, now );
 }
 
