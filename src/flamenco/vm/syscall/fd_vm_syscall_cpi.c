@@ -334,7 +334,6 @@ Returns 1 if authorized, 0 otherwise.
 */
 static inline int
 fd_vm_syscall_cpi_check_authorized_program( fd_pubkey_t const * program_id,
-                                            fd_bank_t *         bank,
                                             uchar const *       instruction_data,
                                             ulong               instruction_data_len ) {
   /* FIXME: do this in a branchless manner? using bitwise comparison would probably be faster */
@@ -344,8 +343,7 @@ fd_vm_syscall_cpi_check_authorized_program( fd_pubkey_t const * program_id,
            ( fd_vm_syscall_cpi_check_id(program_id, fd_solana_bpf_loader_upgradeable_program_id.key) &&
              !(( instruction_data_len != 0 && instruction_data[0] == FD_BPF_INSTR_UPGRADE ) ||
                ( instruction_data_len != 0 && instruction_data[0] == FD_BPF_INSTR_SET_AUTHORITY ) ||
-               ( FD_FEATURE_ACTIVE_BANK( bank, enable_bpf_loader_set_authority_checked_ix ) &&
-                 ( instruction_data_len != 0 && instruction_data[0] == FD_BPF_INSTR_SET_AUTHORITY_CHECKED )) ||
+               ( instruction_data_len != 0 && instruction_data[0] == FD_BPF_INSTR_SET_AUTHORITY_CHECKED ) ||
                ( instruction_data_len != 0 && instruction_data[0] == FD_BPF_INSTR_CLOSE ))) ||
            fd_vm_syscall_cpi_is_precompile( program_id ) );
 }
