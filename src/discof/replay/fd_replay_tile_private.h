@@ -646,6 +646,7 @@ struct fd_replay_tile {
   ulong const *        slot_out_seq;
   fd_replay_out_link_t snapmk_out[1];
   fd_replay_out_link_t strmk_out[1];
+  fd_replay_out_link_t fec_out[1];
   ulong admin_out_idx;
 
   fd_replay_out_link_t epoch_out[1];
