@@ -183,8 +183,10 @@ fd_ssresolve_init_https( fd_ssresolve_t *           ssresolve,
 
 static void
 fd_ssresolve_render_req( fd_ssresolve_t * ssresolve ) {
-  char const * path = ssresolve->full ? "/snapshot.tar.bz2" : "/incremental-snapshot.tar.bz2";
-  if( ssresolve->stream ) path = "/fast-boot-stream.tar.zst";
+  char const * path;
+  if(      ssresolve->stream ) path = "/fast-boot-stream.tar.zst";
+  else if( ssresolve->full   ) path = "/snapshot.tar.bz2";
+  else                         path = "/incremental-snapshot.tar.bz2";
 
   if( FD_LIKELY( ssresolve->hostname && ssresolve->hostname[ 0 ]!='\0' ) ) {
     FD_TEST( fd_cstr_printf_check( ssresolve->request, sizeof(ssresolve->request), &ssresolve->request_len,
