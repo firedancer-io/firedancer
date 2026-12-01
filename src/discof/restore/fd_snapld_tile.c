@@ -324,14 +324,9 @@ transition_malformed( fd_snapld_tile_t *  ctx,
   fd_stem_publish( stem, 0UL, FD_SNAPSHOT_MSG_CTRL_ERROR, 0UL, 0UL, 0UL, 0UL, 0UL );
 }
 
-/* handle_connection_failure asks a fast boot stream for its bytes
-   again from the current offset.  A stream that has answered never
-   fails on its own: replay runs on it and it ends once the snapshots
-   behind it are in.  In a fast boot, a request that failed before any
-   of its response went downstream is sent again a few times.  So is
-   a snapshot request that failed later: it asks for the rest of the
-   file, since what was loaded cannot be undone.  Returns 0 otherwise,
-   the caller fails the load then. */
+/* handle_connection_failure asks for the rest of a failed request
+   again.  A stream that has answered is retried forever, other fast
+   boot requests a few times.  Returns 0 when the load must fail. */
 static int
 handle_connection_failure( fd_snapld_tile_t * ctx,
                            long               now ) {

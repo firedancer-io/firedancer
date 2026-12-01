@@ -184,7 +184,7 @@ fd_backup_tar_dir_hdr( fd_tar_meta_t * tar_meta ) {
 /* fd_backup_tar_named_hdr builds the tar header of a file entry named
    name holding sz bytes. */
 
-FD_FN_UNUSED static fd_tar_meta_t *
+static inline fd_tar_meta_t *
 fd_backup_tar_named_hdr( fd_tar_meta_t * tar_meta,
                          char const *    name,
                          ulong           sz ) {
@@ -200,7 +200,7 @@ fd_backup_tar_named_hdr( fd_tar_meta_t * tar_meta,
 /* fd_backup_manifest_name formats the name of the manifest entry of a
    snapshot at slot. */
 
-FD_FN_UNUSED static char *
+static inline char *
 fd_backup_manifest_name( char  name[ static FD_TAR_NAME_SZ ],
                          ulong slot ) {
   FD_TEST( fd_cstr_printf_check( name, FD_TAR_NAME_SZ, NULL, "snapshots/%lu/%lu", slot, slot ) );
@@ -212,7 +212,7 @@ fd_backup_manifest_name( char  name[ static FD_TAR_NAME_SZ ],
    directory of the slot, four tar blocks.  Returns how many bytes it
    wrote. */
 
-FD_FN_UNUSED static ulong
+static inline ulong
 fd_backup_tar_preamble( uchar * out,
                         ulong   slot ) {
   uchar *       p = out;
