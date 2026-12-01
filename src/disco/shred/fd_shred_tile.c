@@ -177,8 +177,10 @@ typedef struct {
   ushort net_id;
 
   int skip_frag;
-  int parse_failed; /* during_frag's parse failed and this tile owns the frag, counted in after_frag once not overrun */
-  int fwd_meta;     /* during_frag copied a repair ping or metadata response this tile owns, forwarded in after_frag */
+  int parse_failed;        /* during_frag's parse failed and this tile owns the frag, counted in after_frag once not overrun */
+  int net_misrouted;       /* during_frag observed that the net tile misrouted a packet to the incorrect shred tile. */
+  ulong net_misrouted_fec; /* The FEC of the packet misrouted by the net tile. */
+  int fwd_meta;            /* during_frag copied a repair ping or metadata response this tile owns, forwarded in after_frag */
 
   ulong                    adtl_dests_leader_cnt;
   fd_shred_dest_weighted_t adtl_dests_leader    [ FD_TOPO_ADTL_DESTS_MAX ];
@@ -448,9 +450,11 @@ during_frag( fd_shred_ctx_t * ctx,
              ulong            sz,
              ulong            ctl ) {
 
-  ctx->skip_frag    = 0;
-  ctx->parse_failed = 0;
-  ctx->fwd_meta     = 0;
+  ctx->skip_frag         = 0;
+  ctx->parse_failed      = 0;
+  ctx->net_misrouted     = 0;
+  ctx->net_misrouted_fec = 0;
+  ctx->fwd_meta          = 0;
 
   ctx->tsorig = fd_frag_meta_ts_comp( fd_tickcount() );
 
@@ -771,8 +775,13 @@ alpenglow_marker:
       return;
     };
 
-    /* Keep only this tile's FEC sets, by the rule net tiles steer by. */
-    if( FD_UNLIKELY( fd_net_shred_steer( dcache_entry+hdr_sz, dgram_sz, ctx->round_robin_cnt )!=ctx->round_robin_id ) ) {
+    /* Keep only this tile's FEC sets, by the rule net tiles steer by.
+       Net tiles publish each shred only to the net_shred link of its
+       owning shred tile, so a mismatch means a misrouted frag. */
+    ulong frag_fec = fd_net_shred_steer( dcache_entry+hdr_sz, dgram_sz, ctx->round_robin_cnt );
+    if( FD_UNLIKELY( frag_fec!=ctx->round_robin_id ) ) {
+      ctx->net_misrouted = 1;
+      ctx->net_misrouted_fec = frag_fec;
       ctx->skip_frag = 1;
       return;
     }
@@ -1028,6 +1037,8 @@ after_frag( fd_shred_ctx_t *    ctx,
 
   if( FD_UNLIKELY( ctx->skip_frag ) ) {
     ctx->metrics->shred_processing_result[ FD_METRICS_ENUM_SHRED_PROCESS_RESULT_V_PARSE_FAILED_IDX ] += (ulong)ctx->parse_failed;
+    /* Misrouting a packet indicates a programming bug so we abort the validator. */
+    if( FD_UNLIKELY( ctx->net_misrouted ) ) FD_LOG_ERR(( "net tile misrouted frag with incorrect fec: %lu != %lu", ctx->round_robin_id, ctx->net_misrouted_fec ));
     if( FD_UNLIKELY( ctx->fwd_meta ) ) {
       fd_memcpy( fd_chunk_to_laddr( ctx->repair_out_mem, ctx->repair_out_chunk ), ctx->shred_buffer, ctx->shred_buffer_sz );
       fd_stem_publish( stem, ctx->repair_out_idx, sig, ctx->repair_out_chunk, ctx->shred_buffer_sz, 0UL, 0UL, tspub );

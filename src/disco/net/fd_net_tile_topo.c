@@ -436,44 +436,119 @@ add_umem_rx_link( fd_topo_t *  topo,
   return link;
 }
 
-void
-fd_topos_net_rx_link( fd_topo_t *  topo,
-                      char const * link_name,
-                      ulong        net_kind_id,
-                      ulong        depth ) {
+/* net_rx_link creates one net->app RX link named link_name for the
+   configured net provider, registers it as an out link of net tile
+   net_kind_id, and returns it.  Returns NULL if the provider is not
+   recognized. */
+
+static fd_topo_link_t *
+net_rx_link( fd_topo_t *  topo,
+             char const * link_name,
+             ulong        net_kind_id,
+             ulong        depth ) {
   char const * provider = fd_pod_query_cstr( topo->props, "net.provider", "" );
   if( 0==strcmp( provider, "xdp" ) ) {
     fd_topo_link_t * link = add_umem_rx_link( topo, link_name, net_kind_id, depth, 0UL );
     fd_topob_tile_out( topo, "net", net_kind_id, link_name, link->kind_id );
+    return link;
   } else if( 0==strcmp( provider, "mlx5" ) ) {
     ulong tile_id = fd_topo_find_tile( topo, "mlx5", net_kind_id );
     if( FD_UNLIKELY( tile_id==ULONG_MAX ) ) FD_LOG_ERR(( "tile mlx5:%lu not found", net_kind_id ));
     fd_topo_link_t * link = add_umem_rx_link( topo, link_name, net_kind_id, depth, topo->tiles[ tile_id ].mlx5.batch_size );
     fd_topob_tile_out( topo, "mlx5", net_kind_id, link_name, link->kind_id );
+    return link;
   } else if( 0==strcmp( provider, "iavf" ) ) {
     ulong tile_id = fd_topo_find_tile( topo, "iavf", net_kind_id );
     if( FD_UNLIKELY( tile_id==ULONG_MAX ) ) FD_LOG_ERR(( "tile iavf:%lu not found", net_kind_id ));
     fd_topo_link_t * link = add_umem_rx_link( topo, link_name, net_kind_id, depth, topo->tiles[ tile_id ].iavf.member_cnt*FD_IAVF_BATCH_SIZE );
     fd_topob_tile_out( topo, "iavf", net_kind_id, link_name, link->kind_id );
+    return link;
   } else if( 0==strcmp( provider, "socket" ) ) {
     fd_topo_link_t * link = fd_topob_link( topo, link_name, "net_umem", depth, FD_NET_MTU, 64 );
     fd_topob_tile_out( topo, "sock", net_kind_id, link_name, link->kind_id );
+    return link;
   }
+  return NULL;
+}
+
+void
+fd_topos_net_rx_link( fd_topo_t *  topo,
+                      char const * link_name,
+                      ulong        net_kind_id,
+                      ulong        depth ) {
+  net_rx_link( topo, link_name, net_kind_id, depth );
+}
+
+void
+fd_topos_net_shred_rx_link( fd_topo_t *  topo,
+                            ulong        net_kind_id,
+                            ulong        shred_kind_id,
+                            char const * fseq_wksp,
+                            ulong        depth ) {
+  if( FD_UNLIKELY( fd_topo_find_tile( topo, "shred", shred_kind_id )==ULONG_MAX ) ) {
+    FD_LOG_ERR(( "tile shred:%lu must be created before its net_shred links", shred_kind_id ));
+  }
+
+  fd_topo_link_t * link = net_rx_link( topo, "net_shred", net_kind_id, depth );
+  if( FD_UNLIKELY( !link ) ) FD_LOG_ERR(( "unknown net provider, cannot create net_shred link for net %lu", net_kind_id ));
+
+  /* No reliable consumers of networking fragments, may be dropped or
+     overrun */
+  fd_topob_tile_in( topo, "shred", shred_kind_id, fseq_wksp, "net_shred", link->kind_id, FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED );
 }
 
 ulong
 fd_topo_net_shred_outs( fd_topo_t const *      topo,
                         fd_topo_tile_t const * net_tile,
                         ulong                  out_idx[ FD_NET_SHRED_OUT_MAX ] ) {
-  ulong cnt = 0UL;
+  FD_STATIC_ASSERT( FD_NET_SHRED_OUT_MAX<=64UL, seen_bits );
+  ulong seen = 0UL; /* bit k set if out_idx[ k ] was filled */
+  ulong cnt  = 0UL;
+  /* Loop is O(net tile out linke * num tiles) which will both be
+     small and this is only run at boot time. */
   for( ulong i=0UL; i<net_tile->out_cnt; i++ ) {
-    if( strcmp( topo->links[ net_tile->out_link_id[ i ] ].name, "net_shred" ) ) continue;
-    if( FD_UNLIKELY( cnt>=FD_NET_SHRED_OUT_MAX ) ) FD_LOG_ERR(( "%s:%lu has too many net_shred links", net_tile->name, net_tile->kind_id ));
-    out_idx[ cnt++ ] = i;
+    fd_topo_link_t const * link = &topo->links[ net_tile->out_link_id[ i ] ];
+    if( strcmp( link->name, "net_shred" ) ) continue;
+
+    /* Find the shred tile consuming this link */
+    ulong shred_kind_id = ULONG_MAX;
+    for( ulong t=0UL; t<topo->tile_cnt; t++ ) {
+      fd_topo_tile_t const * shred = &topo->tiles[ t ];
+      /* We only care about shred tiles. */
+      if( strcmp( shred->name, "shred" ) ) continue;
+      for( ulong j=0UL; j<shred->in_cnt; j++ ) {
+        if( shred->in_link_id[ j ]!=link->id ) continue;
+        if( FD_UNLIKELY( shred_kind_id!=ULONG_MAX ) ) {
+          FD_LOG_ERR(( "%s:%lu net_shred:%lu is consumed by multiple shred tiles", net_tile->name, net_tile->kind_id, link->kind_id ));
+        }
+        shred_kind_id = shred->kind_id;
+      }
+    }
+    if( FD_UNLIKELY( shred_kind_id==ULONG_MAX ) ) {
+      FD_LOG_ERR(( "%s:%lu net_shred:%lu has no shred consumer", net_tile->name, net_tile->kind_id, link->kind_id ));
+    }
+    if( FD_UNLIKELY( shred_kind_id>=FD_NET_SHRED_OUT_MAX ) ) {
+      FD_LOG_ERR(( "%s:%lu net_shred:%lu consumer shred:%lu exceeds max of %lu shred tiles",
+                   net_tile->name, net_tile->kind_id, link->kind_id, shred_kind_id, FD_NET_SHRED_OUT_MAX ));
+    }
+    if( FD_UNLIKELY( seen & (1UL<<shred_kind_id) ) ) {
+      FD_LOG_ERR(( "%s:%lu has multiple net_shred links to shred:%lu", net_tile->name, net_tile->kind_id, shred_kind_id ));
+    }
+    seen |= 1UL<<shred_kind_id;
+    out_idx[ shred_kind_id ] = i;
+    cnt++;
   }
 
   if( FD_UNLIKELY( !cnt && ( net_tile->net.shred_listen_port || net_tile->net.repair_client_listen_port ) ) ) {
     FD_LOG_ERR(( "%s:%lu listens for shreds but has no net_shred link", net_tile->name, net_tile->kind_id ));
+  }
+
+  /* Shred kind_ids are dense, so with unique destinations this implies
+     out_idx[0,cnt) is fully populated. */
+  ulong shred_cnt = fd_topo_tile_name_cnt( topo, "shred" );
+  if( FD_UNLIKELY( cnt && cnt!=shred_cnt ) ) {
+    FD_LOG_ERR(( "%s:%lu has %lu net_shred links, expected one per shred tile (%lu)",
+                 net_tile->name, net_tile->kind_id, cnt, shred_cnt ));
   }
 
   return cnt;
