@@ -175,24 +175,37 @@ typedef struct fd_pack_expq fd_pack_expq_t;
    maps an account address to the number of transactions that are
    referencing it and the bit that is reserved to indicate it in the
    bitset, if any. */
-struct fd_pack_bitset_acct_mapping {
+struct __attribute__((aligned(8))) fd_pack_bitset_acct_mapping {
   fd_acct_addr_t key; /* account address */
-  ulong          ref_cnt;
+  uint           hash;
+  /* This part is laid out very carefully.  We need one bit to cache
+     whether there's a penalty treap associated with this address, which
+     is a big performance win.  We avoid allocating a bit for accounts
+     that are referenced a single time, which means we need one bit to
+     store whether that's the case, and when it's true, we need 16 bits
+     to store the transaction pool index which references it and another
+     bit to store whether that's a write or a read reference.
+     In the general case where it's not the first, we need ~9 bits to
+     store which bit in the bitset has been allocated (or none) and 16
+     bits to store the ref_cnt.
 
-  /* first_instance and first_instance_was_write are only valid when
-     bit==FD_PACK_BITSET_FIRST_INSTANCE, which is set when ref_cnt
-     transitions from 0 to 1.  These just exist to implement the
-     optimization that accounts referenced a single time aren't
-     allocated a bit, but this seems to be an important optimization. */
-  fd_pack_ord_txn_t * first_instance;
-  int                 first_instance_was_write;
-
-  /* bit is in [0, FD_PACK_BITSET_MAX) U
-     { FD_PACK_BITSET_FIRST_INSTANCE, FD_PACK_BITSET_SLOWPATH }. */
-  ushort              bit;
+     All that should be able to fit relatively easily in 32 bits, but
+     it's kind of clunky to do so, and we can end up with a bunch of
+     compiler-generated bit-twiddling code if we're not careful.  The
+     operations we want to optimize for are extracting "bit" (where >
+     MAX) is a no-op, and ref_cnt++/--.  In the x86-64 System V ABI,
+     bitsets are laid out lsb to msb, which means that when is_first==1,
+     bit is large, as desired, and can be extracted with just one right
+     shift.  ref_cnt is ushort aligned, so it is also cheap to modify. */
+  union {
+    struct { ushort  penalty : 1; ushort _padding0 : 14;                      ushort is_first : 1;  ushort _padding1; };
+    struct { ushort _penalty : 1; ushort bit       : 15;                                            ushort ref_cnt;   };
+    struct { ushort _penalt0 : 1; ushort _padding2 : 13; ushort is_write : 1; ushort _is_first : 1; ushort pool_idx;  };
+  };
 };
 typedef struct fd_pack_bitset_acct_mapping fd_pack_bitset_acct_mapping_t;
 
+FD_STATIC_ASSERT( sizeof(fd_pack_bitset_acct_mapping_t)==40UL, fd_pack_bitset_acct_mapping_t );
 
 struct fd_pack_wcost_ele {
   fd_acct_addr_t key; /* account address */
@@ -463,7 +476,7 @@ static const fd_acct_addr_t null_addr = { 0 };
 #endif
 #define MAP_KEY_EQUAL(k0,k1)  (!memcmp((k0).b,(k1).b, FD_TXN_ACCT_ADDR_SZ))
 #define MAP_KEY_EQUAL_IS_SLOW 1
-#define MAP_MEMOIZE           0
+#define MAP_MEMOIZE           1
 #define MAP_KEY_HASH(key,s)   ((uint)fd_hash32( (key).b, (s) ))
 #include "../../util/tmpl/fd_map_dynamic.c"
 
@@ -1436,20 +1449,26 @@ populate_bitsets( fd_pack_t         * pack,
       iter!=fd_txn_acct_iter_end(); iter=fd_txn_acct_iter_next( iter ) ) {
     fd_acct_addr_t acct = *ACCT_ITER_TO_PTR( iter );
     fd_pack_bitset_acct_mapping_t * q = bitset_map_query( pack->acct_to_bitset, acct, NULL );
+    ulong ref_cnt = 0UL; /* the pre-increment ref_cnt */
     if( FD_UNLIKELY( q==NULL ) ) {
       q = bitset_map_insert( pack->acct_to_bitset, acct );
-      q->ref_cnt                  = 0UL;
-      q->first_instance           = ord;
-      q->first_instance_was_write = 1;
-      q->bit                      = FD_PACK_BITSET_FIRST_INSTANCE;
-    } else if( FD_UNLIKELY( q->bit == FD_PACK_BITSET_FIRST_INSTANCE ) ) {
-      q->bit = pack->bitset_avail[ pack->bitset_avail_cnt ];
+      q->penalty  = 0;
+      q->bit      = FD_PACK_BITSET_FIRST_INSTANCE_WRITE; /* sets is_first=1, is_write=1 */
+      q->pool_idx = (ushort)(ord - pack->pool);
+    } else if( FD_UNLIKELY( q->is_first ) ) {
+      ushort is_write = q->is_write;
+      ushort pool_idx = q->pool_idx;
+      q->bit = 0x7FFFU & pack->bitset_avail[ pack->bitset_avail_cnt ];
       pack->bitset_avail_cnt = fd_ulong_if( !!pack->bitset_avail_cnt, pack->bitset_avail_cnt-1UL, 0UL );
+      ref_cnt    = 1UL;
+      q->ref_cnt = 2;
 
-      FD_PACK_BITSET_SETN( q->first_instance->rw_bitset, q->bit );
-      if( q->first_instance_was_write ) FD_PACK_BITSET_SETN( q->first_instance->w_bitset, q->bit );
+      FD_PACK_BITSET_SETN( pack->pool[ pool_idx ].rw_bitset, q->bit );
+      if( is_write ) FD_PACK_BITSET_SETN( pack->pool[ pool_idx ].w_bitset, q->bit );
+    } else {
+      ref_cnt = q->ref_cnt++;
     }
-    ulong penalty = fd_ulong_max( q->ref_cnt, PENALTY_TREAP_THRESHOLD )-PENALTY_TREAP_THRESHOLD;
+    ulong penalty = fd_ulong_max( ref_cnt, PENALTY_TREAP_THRESHOLD )-PENALTY_TREAP_THRESHOLD;
     if( FD_UNLIKELY( penalty ) ) {
       penalties  [ penalty_i ] = (ushort)penalty;
       penalty_idx[ penalty_i ] = (uchar )fd_txn_acct_iter_idx( iter );
@@ -1457,7 +1476,6 @@ populate_bitsets( fd_pack_t         * pack,
       cumulative_penalty += penalty;
     }
 
-    q->ref_cnt++;
     FD_PACK_BITSET_SETN( ord->rw_bitset, q->bit );
     FD_PACK_BITSET_SETN( ord->w_bitset , q->bit );
   }
@@ -1471,19 +1489,22 @@ populate_bitsets( fd_pack_t         * pack,
     fd_pack_bitset_acct_mapping_t * q = bitset_map_query( pack->acct_to_bitset, acct, NULL );
     if( FD_UNLIKELY( q==NULL ) ) {
       q = bitset_map_insert( pack->acct_to_bitset, acct );
-      q->ref_cnt                  = 0UL;
-      q->first_instance           = ord;
-      q->first_instance_was_write = 0;
-      q->bit                      = FD_PACK_BITSET_FIRST_INSTANCE;
-    } else if( FD_UNLIKELY( q->bit == FD_PACK_BITSET_FIRST_INSTANCE ) ) {
-      q->bit = pack->bitset_avail[ pack->bitset_avail_cnt ];
+      q->penalty  = 0;
+      q->bit      = FD_PACK_BITSET_FIRST_INSTANCE; /* sets is_first=1, is_write=0 */
+      q->pool_idx = (ushort)(ord - pack->pool);
+    } else if( FD_UNLIKELY( q->is_first ) ) {
+      ushort is_write = q->is_write;
+      ushort pool_idx = q->pool_idx;
+      q->bit = 0x7FFFU & pack->bitset_avail[ pack->bitset_avail_cnt ];
       pack->bitset_avail_cnt = fd_ulong_if( !!pack->bitset_avail_cnt, pack->bitset_avail_cnt-1UL, 0UL );
+      q->ref_cnt = 2;
 
-      FD_PACK_BITSET_SETN( q->first_instance->rw_bitset, q->bit );
-      if( q->first_instance_was_write ) FD_PACK_BITSET_SETN( q->first_instance->w_bitset, q->bit );
+      FD_PACK_BITSET_SETN( pack->pool[ pool_idx ].rw_bitset, q->bit );
+      if( is_write ) FD_PACK_BITSET_SETN( pack->pool[ pool_idx ].w_bitset, q->bit );
+    } else {
+      q->ref_cnt++;
     }
 
-    q->ref_cnt++;
     FD_PACK_BITSET_SETN( ord->rw_bitset, q->bit );
   }
   return cumulative_penalty;
@@ -2201,9 +2222,9 @@ release_bit_reference( fd_pack_t            * pack,
   fd_pack_bitset_acct_mapping_t * q = bitset_map_query( pack->acct_to_bitset, *acct, NULL );
   FD_TEST( q ); /* q==NULL not be possible */
 
-  q->ref_cnt--;
+  q->ref_cnt--; /* if is_first, this trashes pool_idx, but we don't care */
 
-  if( FD_UNLIKELY( q->ref_cnt==0UL ) ) {
+  if( FD_UNLIKELY( (!!q->is_first) | (q->ref_cnt==0UL) ) ) {
     ushort bit = q->bit;
     bitset_map_remove( pack->acct_to_bitset, q );
     if( FD_LIKELY( bit<FD_PACK_BITSET_MAX ) ) pack->bitset_avail[ ++(pack->bitset_avail_cnt) ] = bit;
@@ -3528,14 +3549,15 @@ fd_pack_verify( fd_pack_t * pack,
 
   ulong total_references = 0UL;
   for( ulong i=0UL; i<bitset_map_slot_cnt( bitset_copy ); i++ ) {
-    if( !bitset_map_key_inval( bitset_copy[ i ].key ) ) {
-      VERIFY_TEST( bitset_copy[ i ].ref_cnt>0UL, "account address in table with 0 ref count" );
+    fd_pack_bitset_acct_mapping_t * mt = bitset_copy+i;
+    if( !bitset_map_key_inval( mt->key ) ) {
+      VERIFY_TEST( mt->is_first || mt->ref_cnt>0UL, "account address in table with 0 ref count" );
 
-      total_references += bitset_copy[ i ].ref_cnt;
+      total_references += mt->is_first ? 1UL : mt->ref_cnt;
 
       FD_PACK_BITSET_CLEAR( bit );
-      FD_PACK_BITSET_SETN( bit, bitset_copy[ i ].bit );
-      VERIFY_TEST( FD_PACK_BITSET_INTERSECT4_EMPTY( bit, bit, processed, processed ), "bit %hu used twice", bitset_copy[ i ].bit );
+      FD_PACK_BITSET_SETN( bit, mt->bit );
+      VERIFY_TEST( FD_PACK_BITSET_INTERSECT4_EMPTY( bit, bit, processed, processed ), "bit %hu used twice", mt->bit );
       FD_PACK_BITSET_OR( processed, bit );
     }
   }
@@ -3613,17 +3635,24 @@ fd_pack_verify( fd_pack_t * pack,
 
         fd_pack_bitset_acct_mapping_t * q = bitset_map_query( bitset_copy, acct, NULL );
         VERIFY_TEST( q, "account in transaction missing from bitset mapping" );
-        VERIFY_TEST( q->ref_cnt>0UL, "account in transaction ref_cnt already 0" );
-        q->ref_cnt--;
-        total_references--;
+        if( FD_UNLIKELY( q->is_first ) ) {
+          VERIFY_TEST( cur==pool+q->pool_idx, "acct with 1 ref points to wrong transaction" );
+          VERIFY_TEST( q->is_write,           "acct with 1 ref not marked as write"         );
+          q->is_first = 0;
+          q->ref_cnt  = 0;
+        } else {
+          VERIFY_TEST( q->ref_cnt>0UL, "account in transaction ref_cnt already 0" );
+          q->ref_cnt--;
 
-        FD_PACK_BITSET_CLEAR( bit );
-        FD_PACK_BITSET_SETN( bit, q->bit );
-        if( q->bit<FD_PACK_BITSET_MAX ) {
-          VERIFY_TEST( !FD_PACK_BITSET_INTERSECT4_EMPTY( bit, bit, cur->rw_bitset, cur->rw_bitset ), "missing from rw bitset" );
-          VERIFY_TEST( !FD_PACK_BITSET_INTERSECT4_EMPTY( bit, bit, cur->w_bitset,  cur->w_bitset  ), "missing from w bitset" );
+          FD_PACK_BITSET_CLEAR( bit );
+          FD_PACK_BITSET_SETN( bit, q->bit );
+          if( q->bit<FD_PACK_BITSET_MAX ) {
+            VERIFY_TEST( !FD_PACK_BITSET_INTERSECT4_EMPTY( bit, bit, cur->rw_bitset, cur->rw_bitset ), "missing from rw bitset" );
+            VERIFY_TEST( !FD_PACK_BITSET_INTERSECT4_EMPTY( bit, bit, cur->w_bitset,  cur->w_bitset  ), "missing from w bitset" );
+          }
+          FD_PACK_BITSET_CLEARN( complement, q->bit );
         }
-        FD_PACK_BITSET_CLEARN( complement, q->bit );
+        total_references--;
       }
       VERIFY_TEST( FD_PACK_BITSET_INTERSECT4_EMPTY( complement, complement, cur->w_bitset,  cur->w_bitset ), "extra in w bitset" );
 
@@ -3634,16 +3663,23 @@ fd_pack_verify( fd_pack_t * pack,
         if( FD_UNLIKELY( fd_pack_unwritable_contains( &acct ) ) ) continue;
         fd_pack_bitset_acct_mapping_t * q = bitset_map_query( bitset_copy, acct, NULL );
         VERIFY_TEST( q, "account in transaction missing from bitset mapping" );
-        VERIFY_TEST( q->ref_cnt>0UL, "account in transaction ref_cnt already 0" );
-        q->ref_cnt--;
-        total_references--;
+        if( FD_UNLIKELY( q->is_first ) ) {
+          VERIFY_TEST( cur==pool+q->pool_idx, "acct with 1 ref points to wrong transaction" );
+          VERIFY_TEST( !q->is_write,          "acct with 1 ref not marked as read"         );
+          q->is_first = 0;
+          q->ref_cnt  = 0;
+        } else {
+          VERIFY_TEST( q->ref_cnt>0UL, "account in transaction ref_cnt already 0" );
+          q->ref_cnt--;
 
-        FD_PACK_BITSET_CLEAR( bit );
-        FD_PACK_BITSET_SETN( bit, q->bit );
-        if( q->bit<FD_PACK_BITSET_MAX ) {
-          VERIFY_TEST( !FD_PACK_BITSET_INTERSECT4_EMPTY( bit, bit, cur->rw_bitset, cur->rw_bitset ), "missing from rw bitset" );
+          FD_PACK_BITSET_CLEAR( bit );
+          FD_PACK_BITSET_SETN( bit, q->bit );
+          if( q->bit<FD_PACK_BITSET_MAX ) {
+            VERIFY_TEST( !FD_PACK_BITSET_INTERSECT4_EMPTY( bit, bit, cur->rw_bitset, cur->rw_bitset ), "missing from rw bitset" );
+          }
+          FD_PACK_BITSET_CLEARN( complement, q->bit );
         }
-        FD_PACK_BITSET_CLEARN( complement, q->bit );
+        total_references--;
       }
       VERIFY_TEST( FD_PACK_BITSET_INTERSECT4_EMPTY( complement, complement, cur->rw_bitset,  cur->rw_bitset ), "extra in rw bitset" );
     }
