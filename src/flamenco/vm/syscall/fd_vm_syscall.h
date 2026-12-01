@@ -440,6 +440,27 @@ FD_VM_SYSCALL_DECL( sol_memset );
 
 FD_VM_SYSCALL_DECL( sol_memmove );
 
+/* syscall(db0f6d13) "sol_multi3" (SIMD-0645)
+   Wrapping 128-bit unsigned multiplication matching the __multi3 BPF ABI.
+   Does not read or write VM memory and incurs no additional CU charge
+   beyond the 1 CU CALL_IMM instruction meter charge.
+
+   Inputs:
+
+     r1 - low 64 bits of first operand a
+     r2 - high 64 bits of first operand a
+     r3 - low 64 bits of second operand b
+     r4 - high 64 bits of second operand b
+     r5 - ignored
+
+   Return:
+
+     FD_VM_SUCCESS: always succeeds.  vm->reg[0] holds the low 64 bits
+     and vm->reg[2] holds the high 64 bits of (a * b) mod 2^128.  All
+     other registers and vm->cu are unchanged. */
+
+FD_VM_SYSCALL_DECL( sol_multi3 );
+
 /* fd_vm_syscall_runtime **********************************************/
 
 /* syscall(d56b5fe9) "sol_get_clock_sysvar"

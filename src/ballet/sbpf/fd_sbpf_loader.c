@@ -2110,6 +2110,7 @@ fd_sbpf_program_load( fd_sbpf_program_t *             prog,
   if( FD_UNLIKELY( fd_sbpf_enable_stricter_elf_headers_enabled( prog->info.sbpf_version ) ) ) {
     return fd_sbpf_program_load_strict( prog, bin );
   }
+  loader.syscall_set &= ~FD_SBPF_SYSCALL_MULTI3; /* SBPF V3+ only */
   return fd_sbpf_program_load_lenient( prog, bin, bin_sz, &loader, config, scratch, scratch_sz );
 }
 

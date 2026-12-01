@@ -670,7 +670,8 @@ fd_vm_syscall_set( ulong                 slot,
   if( features ) {
     set = FD_SBPF_SYSCALL_BASE | FD_SBPF_SYSCALL_NODEPLOY
         | fd_uint_if( FD_FEATURE_ACTIVE( slot, features, enable_sha512_syscall          ), FD_SBPF_SYSCALL_SHA512,          0U )
-        | fd_uint_if( FD_FEATURE_ACTIVE( slot, features, enable_big_mod_exp_syscall     ), FD_SBPF_SYSCALL_BIG_MOD_EXP,     0U );
+        | fd_uint_if( FD_FEATURE_ACTIVE( slot, features, enable_big_mod_exp_syscall     ), FD_SBPF_SYSCALL_BIG_MOD_EXP,     0U )
+        | fd_uint_if( FD_FEATURE_ACTIVE( slot, features, enable_sol_multi3              ), FD_SBPF_SYSCALL_MULTI3,          0U );
   }
   if( is_deploy ) set &= ~FD_SBPF_SYSCALL_NODEPLOY;
   return set;

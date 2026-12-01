@@ -631,6 +631,9 @@ fd_vm_init(
   if( instr_ctx ) {
     vm->syscall_set = instr_ctx->bank ? fd_vm_syscall_set( instr_ctx->bank->f.slot, &instr_ctx->bank->f.features, 0 )
                                       : FD_SBPF_SYSCALL_ALL;
+    if( !fd_sbpf_static_syscalls_enabled( sbpf_version ) ) {
+      vm->syscall_set &= ~FD_SBPF_SYSCALL_MULTI3;
+    }
   }
   vm->trace                                  = trace;
   vm->sha                                    = sha;

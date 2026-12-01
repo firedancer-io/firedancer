@@ -516,3 +516,25 @@ fd_vm_syscall_sol_memset( /**/            void *  _vm,
 
   return FD_VM_SUCCESS;
 }
+
+/* SIMD-0645: sol_multi3 wrapping 128-bit unsigned multiplication.
+   Inputs: a = r1 | (r2 << 64), b = r3 | (r4 << 64).
+   Outputs: r0 = lo(a * b), r2 = hi(a * b).  All other registers,
+   VM memory, and vm->cu are untouched. */
+int
+fd_vm_syscall_sol_multi3( /**/            void *  _vm,
+                          /**/            ulong   a_lo,
+                          /**/            ulong   a_hi,
+                          /**/            ulong   b_lo,
+                          /**/            ulong   b_hi,
+                          FD_PARAM_UNUSED ulong   r5 ) {
+  fd_vm_t * vm = (fd_vm_t *)_vm;
+
+  uint128 a = (uint128)a_lo | ((uint128)a_hi << 64);
+  uint128 b = (uint128)b_lo | ((uint128)b_hi << 64);
+  uint128 p = a * b;
+
+  vm->reg[0] = (ulong)p;
+  vm->reg[2] = (ulong)(p >> 64);
+  return FD_VM_SUCCESS;
+}
