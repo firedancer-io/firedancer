@@ -3,6 +3,19 @@
 
 #include "fd_config.h"
 
+/* FD_CONFIG_DEPRECATED_KEYS lists config options that are no longer
+   used.  The extractor ignores them with a warning (fd_config_parse.c)
+   and the telemetry user config JSON renders them redacted
+   (fd_config_json.c).  X( path ) is invoked once per key. */
+
+#define FD_CONFIG_DEPRECATED_KEYS( X )        \
+  X( development.bundle.ssl_heap_size_mib )   \
+  X( tiles.tower.write_vote_history_file )    \
+  X( tiles.repair.slot_max )                  \
+  X( tiles.txsend.txsend_src_port )           \
+  X( consensus.alpenglow )                    \
+  X( consensus.wait_for_vote_to_start_leader )
+
 FD_PROTOTYPES_BEGIN
 
 /* fd_config_extract_pod() extracts the configuration from the provided
@@ -49,9 +62,9 @@ void
 fd_config_validate( fd_config_t const * config );
 
 /* fd_config_validate_consensus() checks the wait-for-supermajority
-   tuple and the leader gate.  Split out of fd_config_fill() so it can
-   be exercised directly: fill() also does uname and interface
-   discovery.  On any error it prints a message and exits. */
+   tuple.  Split out of fd_config_fill() so it can be exercised
+   directly: fill() also does uname and interface discovery.  On any
+   error it prints a message and exits. */
 
 void
 fd_config_validate_consensus( fd_config_t const * config );

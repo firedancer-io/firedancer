@@ -694,24 +694,6 @@ telemetry = true
     # abort with an error.
     expected_genesis_hash = ""
 
-    # Indicates if the client should wait for a vote published from this
-    # node to land in a rooted slot before publishing any leader slots.
-    # This check should be enabled to prevent a backup / failover node
-    # from accidentally equivocating (i.e. publishing two slots with the
-    # same slot number but different blockhash) in cases where the
-    # primary node may still be alive.
-    #
-    # During wait-for-supermajority (WFS) this option must be disabled,
-    # in order to prevent the chain from deadlocking on a hard restart
-    # (explicitly enabling it during WFS is rejected).  However, if the
-    # validator is booting after the chain has already moved forward,
-    # this flag must be enabled.  Therefore, set it to "auto" (default)
-    # so that WFS logic handles it automatically (when WFS is not
-    # configured, "auto" resolves to enabled).
-    #
-    # Allowed values are: "auto", true, "true", false or "false".
-    wait_for_vote_to_start_leader = "auto"
-
     # Wait-for-supermajority (WFS) is used during a coordinated hard
     # fork restart, so that all validators agree on the fork before
     # resuming: the network waits until at least 80% of stake is

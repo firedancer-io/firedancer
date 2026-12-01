@@ -140,7 +140,6 @@ fd_config_extract_pod( uchar *       pod,
 
   CFG_POP      ( ushort, consensus.expected_shred_version                 );
   CFG_POP      ( cstr,   consensus.expected_genesis_hash                  );
-  CFG_POP      ( boolau, consensus.wait_for_vote_to_start_leader          );
 
   CFG_POP      ( cstr,   layout.affinity                                  );
   CFG_POP      ( cstr,   layout.blocklist_cores                           );
@@ -346,13 +345,11 @@ fd_config_extract_pod( uchar *       pod,
         FD_LOG_ERR(( "failed to remove deprecated key `%s`", key ));   \
     }                                                                  \
   } while(0)
+# define CFG_DEPRECATED_( path ) CFG_DEPRECATED( path );
 
-  CFG_DEPRECATED( development.bundle.ssl_heap_size_mib );
-  CFG_DEPRECATED( tiles.tower.write_vote_history_file );
-  CFG_DEPRECATED( tiles.repair.slot_max );
-  CFG_DEPRECATED( tiles.txsend.txsend_src_port );
-  CFG_DEPRECATED( consensus.alpenglow );
+  FD_CONFIG_DEPRECATED_KEYS( CFG_DEPRECATED_ )
 
+# undef CFG_DEPRECATED_
 # undef CFG_DEPRECATED
 
   if( FD_UNLIKELY( !fdctl_pod_find_leftover( pod ) ) ) return NULL;

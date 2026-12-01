@@ -1,6 +1,6 @@
 #include "fd_config_json.h"
+#include "fd_config_private.h"
 
-#include "../../util/fd_boolau.h"
 #include "../../ballet/toml/fd_toml.h"
 
 #include <stdarg.h>
@@ -69,9 +69,6 @@ static void jw_ulong ( jw_t * w, char const * key, ulong val )        { jw_comma
 static void jw_long  ( jw_t * w, char const * key, long val )         { jw_comma( w ); jw_cstr( w, key ); jw_raw( w, ":%ld", val ); }
 static void jw_f64   ( jw_t * w, char const * key, double val )       { jw_comma( w ); jw_cstr( w, key ); jw_raw( w, ":%.17g", val ); }
 static void jw_bool  ( jw_t * w, char const * key, int val )          { jw_comma( w ); jw_cstr( w, key ); jw_raw( w, ":%s", val ? "true" : "false" ); }
-/* Only "auto" is a string; true and false stay JSON booleans so that
-   a config not using "auto" serializes as it did before boolau. */
-static void jw_boolau( jw_t * w, char const * key, int val )          { jw_comma( w ); jw_cstr( w, key ); jw_raw( w, ":" ); if( val==FD_BOOLAU_AUTO ) jw_cstr( w, "auto" ); else jw_raw( w, "%s", val ? "true" : "false" ); }
 
 /* a path (or other host-identifying string) is reported only as
    present-or-empty */
@@ -155,7 +152,6 @@ static char const * const jw_reported_keys[] = {
   "snapshots.sources.gossip.allow_list",
   "snapshots.sources.gossip.block_list",
   "consensus.expected_genesis_hash",
-  "consensus.wait_for_vote_to_start_leader",
   "consensus.wait_for_supermajority_with_bank_hash",
   "layout.affinity",
   "layout.blocklist_cores",
@@ -186,11 +182,26 @@ static char const * const jw_reported_keys[] = {
   "capture.dump_instr_program_id_filter",
 };
 
+/* deprecated keys (FD_CONFIG_DEPRECATED_KEYS) are ignored by the
+   extractor but can still appear in an operator's file; they are
+   matched before classification, and the whole value, of any type,
+   renders redacted */
+
+#define JW_DEPRECATED_KEY( path ) #path,
+static char const * const jw_deprecated_keys[] = { FD_CONFIG_DEPRECATED_KEYS( JW_DEPRECATED_KEY ) };
+#undef JW_DEPRECATED_KEY
+
 static int
 jw_key_redacted( char const * path ) {
   for( ulong i=0UL; i<sizeof(jw_redacted_keys)/sizeof(jw_redacted_keys[0]); i++ ) if( !strcmp( path, jw_redacted_keys[ i ] ) ) return 1;
   for( ulong i=0UL; i<sizeof(jw_reported_keys)/sizeof(jw_reported_keys[0]); i++ ) if( !strcmp( path, jw_reported_keys[ i ] ) ) return 0;
   FD_LOG_ERR(( "config key %s is not classified for telemetry redaction; add it to jw_redacted_keys or jw_reported_keys in fd_config_json.c", path ));
+}
+
+static int
+jw_key_deprecated( char const * path ) {
+  for( ulong i=0UL; i<sizeof(jw_deprecated_keys)/sizeof(jw_deprecated_keys[0]); i++ ) if( !strcmp( path, jw_deprecated_keys[ i ] ) ) return 1;
+  return 0;
 }
 
 /* an empty toml array parses to an empty subpod, indistinguishable
@@ -236,6 +247,7 @@ jw_pod( jw_t * w, uchar const * pod, char const * prefix ) {
     else                                FD_TEST( fd_cstr_printf_check( path, sizeof(path), NULL, "%s", info.key ) );
     jw_comma( w );
     if( !arr ) { jw_cstr( w, info.key ); jw_raw( w, ":" ); }
+    if( FD_UNLIKELY( jw_key_deprecated( path ) ) ) { jw_cstr( w, REDACTED ); continue; }
     switch( info.val_type ) {
       case FD_POD_VAL_TYPE_SUBPOD:
         if( FD_UNLIKELY( jw_key_is_index( info.key ) ) ) FD_LOG_ERR(( "config array %s has a table or nested array element which cannot be classified for telemetry redaction", path ));
@@ -347,7 +359,6 @@ fd_config_to_json( fd_config_t const * config,
   jw_obj_open( &w, "consensus" );
     jw_ulong ( &w, "expected_shred_version",                config->consensus.expected_shred_version );
     jw_str   ( &w, "expected_genesis_hash",                 config->consensus.expected_genesis_hash );
-    jw_boolau( &w, "wait_for_vote_to_start_leader",         config->consensus.wait_for_vote_to_start_leader );
     jw_ulong ( &w, "wait_for_supermajority_at_slot",        f->consensus.wait_for_supermajority_at_slot );
     jw_str   ( &w, "wait_for_supermajority_with_bank_hash", f->consensus.wait_for_supermajority_with_bank_hash );
   jw_obj_close( &w );
