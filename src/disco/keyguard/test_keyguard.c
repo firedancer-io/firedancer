@@ -346,6 +346,29 @@ test_snapshot_hashes_authorize( void ) {
   FD_TEST( !fd_keyguard_payload_authorize( &authority, body, sizeof(body),      FD_KEYGUARD_ROLE_GOSSIP, FD_KEYGUARD_SIGN_TYPE_ED25519        ) );
 }
 
+static void
+test_gravity_auth( void ) {
+  fd_keyguard_authority_t authority;
+  memset( &authority, 0xAA, sizeof(authority) );
+  uchar body[ 72 ];
+  memcpy( body,      "SOLGTC01",                8UL  );
+  memcpy( body+8UL,  authority.identity_pubkey, 32UL );
+  memset( body+40UL, 0x55,                      32UL );
+
+  FD_TEST( fd_keyguard_payload_match( body, 72UL, FD_KEYGUARD_SIGN_TYPE_ED25519 )==FD_KEYGUARD_PAYLOAD_GRAVITY );
+  FD_TEST(  fd_keyguard_payload_authorize( &authority, body, 72UL, FD_KEYGUARD_ROLE_BUNDLE, FD_KEYGUARD_SIGN_TYPE_ED25519        ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, body, 71UL, FD_KEYGUARD_ROLE_BUNDLE, FD_KEYGUARD_SIGN_TYPE_ED25519        ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, body, 72UL, FD_KEYGUARD_ROLE_BUNDLE, FD_KEYGUARD_SIGN_TYPE_SHA256_ED25519 ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, body, 72UL, FD_KEYGUARD_ROLE_GOSSIP, FD_KEYGUARD_SIGN_TYPE_ED25519        ) );
+  /* another identity */
+  body[ 8 ] ^= (uchar)1;
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, body, 72UL, FD_KEYGUARD_ROLE_BUNDLE, FD_KEYGUARD_SIGN_TYPE_ED25519        ) );
+  body[ 8 ] ^= (uchar)1;
+  /* another prefix */
+  body[ 0 ] ^= (uchar)1;
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, body, 72UL, FD_KEYGUARD_ROLE_BUNDLE, FD_KEYGUARD_SIGN_TYPE_ED25519        ) );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -357,6 +380,7 @@ main( int     argc,
   test_failov_message();
   test_snapshot_hashes_authorize();
   test_bam_auth();
+  test_gravity_auth();
   FD_LOG_NOTICE(( "pass" ));
   return 0;
 }

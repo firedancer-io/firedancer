@@ -67,6 +67,7 @@ FD_STATIC_ASSERT( FD_KEYGUARD_AUTH_VOTERS_MAX<=16UL, auth_voters_max_fits_sign_r
 #define FD_KEYGUARD_PAYLOAD_LG_VOTE_HISTORY (14)  /* Alpenglow vote history file */
 #define FD_KEYGUARD_PAYLOAD_LG_FAILOV       (15)  /* Failover admission proof */
 #define FD_KEYGUARD_PAYLOAD_LG_BAM          (16)  /* BAM node authentication */
+#define FD_KEYGUARD_PAYLOAD_LG_GRAVITY      (17)  /* Gravity relay login */
 
 #define FD_KEYGUARD_PAYLOAD_TXN          (1UL<<FD_KEYGUARD_PAYLOAD_LG_TXN         )
 #define FD_KEYGUARD_PAYLOAD_GOSSIP       (1UL<<FD_KEYGUARD_PAYLOAD_LG_GOSSIP      )
@@ -83,6 +84,7 @@ FD_STATIC_ASSERT( FD_KEYGUARD_AUTH_VOTERS_MAX<=16UL, auth_voters_max_fits_sign_r
 #define FD_KEYGUARD_PAYLOAD_VOTE_HISTORY (1UL<<FD_KEYGUARD_PAYLOAD_LG_VOTE_HISTORY)
 #define FD_KEYGUARD_PAYLOAD_FAILOV       (1UL<<FD_KEYGUARD_PAYLOAD_LG_FAILOV      )
 #define FD_KEYGUARD_PAYLOAD_BAM          (1UL<<FD_KEYGUARD_PAYLOAD_LG_BAM         )
+#define FD_KEYGUARD_PAYLOAD_GRAVITY      (1UL<<FD_KEYGUARD_PAYLOAD_LG_GRAVITY     )
 
 /* Sign types *********************************************************/
 

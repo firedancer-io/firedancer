@@ -592,7 +592,8 @@ fd_bundle_tile_txn_executed( fd_bundle_tile_t * ctx,
   res->executed          |= bit;
   if( flags & FD_TXN_P_FLAGS_EXECUTE_SUCCESS ) res->landed |= bit;
   if( res->executed==(1U<<res->txn_cnt)-1U ) {
-    if( ctx->bam ) fd_bam_client_report( ctx->bam, res );
+    if(      ctx->bam     ) fd_bam_client_report    ( ctx->bam,     res );
+    else if( ctx->gravity ) fd_gravity_client_report( ctx->gravity, res );
     res->bundle_id = 0UL;
   }
 }
@@ -1009,28 +1010,30 @@ fd_bundle_client_step_session( fd_bundle_client_t * client,
     return 1;
   }
 
-  /* Subscribe to packets */
-  if( FD_UNLIKELY( !client->packet_subscription_live && !client->packet_subscription_wait ) ) {
-    if( FD_LIKELY( fd_bundle_grpc_start_req(
-        &client->grpc, FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets,
-        BLOCK_ENGINE "SubscribePackets", "", 0UL,
-        client->auther.access_token, client->auther.access_token_sz,
-        0, FD_GRPC_DEADLINE_HEADER ) ) ) {
-      client->packet_subscription_wait = 1;
+  if( !client->pause_subs ) {
+    /* Subscribe to packets */
+    if( FD_UNLIKELY( !client->packet_subscription_live && !client->packet_subscription_wait ) ) {
+      if( FD_LIKELY( fd_bundle_grpc_start_req(
+          &client->grpc, FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets,
+          BLOCK_ENGINE "SubscribePackets", "", 0UL,
+          client->auther.access_token, client->auther.access_token_sz,
+          0, FD_GRPC_DEADLINE_HEADER ) ) ) {
+        client->packet_subscription_wait = 1;
+      }
+      return 1;
     }
-    return 1;
-  }
 
-  /* Subscribe to bundles */
-  if( FD_UNLIKELY( !client->bundle_subscription_live && !client->bundle_subscription_wait ) ) {
-    if( FD_LIKELY( fd_bundle_grpc_start_req(
-        &client->grpc, FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles,
-        BLOCK_ENGINE "SubscribeBundles", "", 0UL,
-        client->auther.access_token, client->auther.access_token_sz,
-        0, FD_GRPC_DEADLINE_HEADER ) ) ) {
-      client->bundle_subscription_wait = 1;
+    /* Subscribe to bundles */
+    if( FD_UNLIKELY( !client->bundle_subscription_live && !client->bundle_subscription_wait ) ) {
+      if( FD_LIKELY( fd_bundle_grpc_start_req(
+          &client->grpc, FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles,
+          BLOCK_ENGINE "SubscribeBundles", "", 0UL,
+          client->auther.access_token, client->auther.access_token_sz,
+          0, FD_GRPC_DEADLINE_HEADER ) ) ) {
+        client->bundle_subscription_wait = 1;
+      }
+      return 1;
     }
-    return 1;
   }
 
   /* Send a PING */
@@ -1089,8 +1092,9 @@ fd_bundle_client_status( fd_bundle_client_t const * client ) {
   if( FD_UNLIKELY( client->auther.state!=FD_BUNDLE_AUTH_STATE_DONE_WAIT ) ) {
     return FD_BUNDLE_STATE_CONNECTING;
   }
-  if( FD_UNLIKELY( ( !client->builder.avail            ) |
-                   ( !client->packet_subscription_live ) |
+  if( FD_UNLIKELY( !client->builder.avail ) ) return FD_BUNDLE_STATE_CONNECTING;
+  if( !client->pause_subs &&
+      FD_UNLIKELY( ( !client->packet_subscription_live ) |
                    ( !client->bundle_subscription_live ) ) ) {
     return FD_BUNDLE_STATE_CONNECTING;
   }
@@ -1156,10 +1160,14 @@ fd_bundle_client_grpc_rx_msg( void *       app_ctx,
     }
     break;
   case FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles:
-    fd_bundle_handle_bundle_batch( ctx, &client->builder, client->grpc.sock.server_ip4_addr, *in, fd_bundle_tile_cr_reserve( ctx ) );
+    if( FD_LIKELY( !client->pause_subs ) ) {
+      fd_bundle_handle_bundle_batch( ctx, &client->builder, client->grpc.sock.server_ip4_addr, *in, fd_bundle_tile_cr_reserve( ctx ) );
+    }
     break;
   case FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets:
-    fd_bundle_handle_packet_batch( ctx, *in, 2U, fd_bundle_tile_cr_reserve( ctx ) );
+    if( FD_LIKELY( !client->pause_subs ) ) {
+      fd_bundle_handle_packet_batch( ctx, *in, 2U, fd_bundle_tile_cr_reserve( ctx ) );
+    }
     break;
   case FD_BUNDLE_CLIENT_REQ_Bundle_GetBlockBuilderFeeInfo:
     fd_bundle_handle_builder_fee_info( ctx, &client->builder, *in );
