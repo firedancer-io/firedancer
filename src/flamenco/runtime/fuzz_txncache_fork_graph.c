@@ -1182,6 +1182,9 @@ LLVMFuzzerInitialize( int *    argc,
   fuzz_ljoin = aligned_alloc( ljoin_align, FD_ULONG_ALIGN_UP( fuzz_ljoin_fp, ljoin_align ) );
   FD_TEST( fuzz_shmem );
   FD_TEST( fuzz_ljoin );
+  /* Pages are spilled to disk whole, including the slots that were
+     never written.  This memory is zero filled in production. */
+  fd_memset( fuzz_shmem, 0, FD_ULONG_ALIGN_UP( fuzz_shmem_fp, shmem_align ) );
   atexit( fuzz_cleanup );
 
   return 0;
