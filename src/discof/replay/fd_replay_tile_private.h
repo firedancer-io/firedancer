@@ -687,7 +687,6 @@ struct fd_replay_tile {
 
   /* fast boot stream maker */
   struct {
-    uint  supported:1;
     uint  active:1;
     uint  stopping:1;         /* the stream is closing for the snapshot below */
     uint  snap_incremental:1;

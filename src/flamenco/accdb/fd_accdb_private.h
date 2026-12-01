@@ -631,10 +631,8 @@ struct fd_accdb_shmem_private {
   /* Per-layer write heads.  whead[0] is the hot (execution) write
      head, updated with atomic fetch-and-add by acquire/release
      threads.  whead[1..N-1] are compaction write heads, each
-     single-writer (compaction tile after snapshot loading).  During
-     snapshot loading the snapin tiles write whead[N-1] instead, with
-     atomic fetch-and-add: replay's writes to whead[0] are not aligned,
-     and the loader needs its partitions to itself for O_DIRECT. */
+     single-writer (compaction tile after snapshot loading).  Snapshot
+     loading writes to whead[N-1] instead. */
   accdb_offset_t whead[ FD_ACCDB_COMPACTION_LAYER_CNT ];
   int            has_partition[ FD_ACCDB_COMPACTION_LAYER_CNT ];
 

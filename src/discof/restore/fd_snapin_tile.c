@@ -1632,8 +1632,6 @@ writer_append_account( fd_snapin_tile_t * ctx,
   ctx->writer.batch.data_lens   [ idx ] = (uint)data_len;
   ctx->writer.batch.executables [ idx ] = executable;
   ctx->metrics.total_accounts_processed++;
-
-  if( FD_UNLIKELY( ctx->fast_boot.stream && ctx->writer.batch.cnt==FD_SSPARSE_ACC_BATCH_MAX ) ) return writer_flush( ctx );
   return 0;
 }
 
@@ -2423,16 +2421,9 @@ before_frag( fd_snapin_tile_t * ctx,
              ulong              in_idx,
              ulong              seq    FD_PARAM_UNUSED,
              ulong              sig ) {
-  /* Behind a fast boot the workers' fork comes from the stream's INIT
-     on tile 0, which may still be on its way.  A finished stream only
-     waits for its SHUTDOWN. */
-  if( FD_UNLIKELY( ctx->fast_boot.enabled ) ) {
-    if( FD_LIKELY( !is_lead( ctx ) ) ) {
-      if( FD_UNLIKELY( FD_VOLATILE_CONST( ctx->shmem->fork_id )==ULONG_MAX ) ) return -1;
-    } else if( FD_UNLIKELY( ctx->lead.fast_boot.snapshot_finished && sig!=FD_SNAPSHOT_MSG_CTRL_SHUTDOWN ) ) {
-      return 1;
-    }
-  }
+  /* A finished fast boot stream only waits for its SHUTDOWN. */
+  if( FD_UNLIKELY( ctx->fast_boot.enabled && is_lead( ctx ) && ctx->lead.fast_boot.snapshot_finished &&
+                   sig!=FD_SNAPSHOT_MSG_CTRL_SHUTDOWN ) ) return 1;
 
   /* If we're currently in ERROR state we should only process FAIL
      control frags */
