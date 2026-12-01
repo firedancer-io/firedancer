@@ -394,15 +394,18 @@ test_tls_keylog( void ) {
 
   int pipefd[2];
   FD_TEST( !pipe( pipefd ) );
+  fd_bundle_client_t jito[1]; fd_memset( jito, 0, sizeof(jito) );
   ctx->keylog_fd = pipefd[1];
+  ctx->jito      = jito;
+  ctx->jito->grpc.ctx = ctx;
 
   uchar client_random[32]; fd_memset( client_random, 0x11, sizeof(client_random) );
   uchar client_secret[32]; fd_memset( client_secret, 0x22, sizeof(client_secret) );
   uchar server_secret[32]; fd_memset( server_secret, 0x33, sizeof(server_secret) );
-  fd_memcpy( ctx->tls_conn->hs.base.client_random, client_random, sizeof(client_random) );
+  fd_memcpy( ctx->jito->grpc.tls_conn->hs.base.client_random, client_random, sizeof(client_random) );
 
-  fd_bundle_tls_keylog( &ctx->tls_conn->hs, server_secret, client_secret, FD_TLS_LEVEL_HANDSHAKE );
-  fd_bundle_tls_keylog( &ctx->tls_conn->hs, server_secret, client_secret, FD_TLS_LEVEL_APPLICATION );
+  fd_bundle_tls_keylog( &ctx->jito->grpc.tls_conn->hs, server_secret, client_secret, FD_TLS_LEVEL_HANDSHAKE );
+  fd_bundle_tls_keylog( &ctx->jito->grpc.tls_conn->hs, server_secret, client_secret, FD_TLS_LEVEL_APPLICATION );
   FD_TEST( !close( pipefd[1] ) );
 
   char random_hex[65];

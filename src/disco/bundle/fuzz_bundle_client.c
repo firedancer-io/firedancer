@@ -52,11 +52,12 @@ LLVMFuzzerTestOneInput( uchar const * data,
   test_bundle_env_create( env, wksp );
   test_bundle_env_mock_conn_empty( env );
 
-  fd_bundle_tile_t * const ctx      = env->state;
-  fd_h2_rbuf_t *     const frame_rx = ctx->grpc_client->frame_rx;
-  fd_h2_rbuf_t *     const frame_tx = ctx->grpc_client->frame_tx;
+  fd_bundle_tile_t *   const ctx      = env->state;
+  fd_bundle_client_t * const jito     = ctx->jito;
+  fd_h2_rbuf_t *       const frame_rx = jito->grpc.grpc_client->frame_rx;
+  fd_h2_rbuf_t *       const frame_tx = jito->grpc.grpc_client->frame_tx;
 
-  ctx->grpc_client->conn->ping_tx = 2; /* allow PING ACKs */
+  jito->grpc.grpc_client->conn->ping_tx = 2; /* allow PING ACKs */
 
   ulong const seed = fd_ulong_hash( FD_LOAD( ulong, data+size-8 ) );
   if( seed &  1 ) test_bundle_env_mock_h2_hs( env->state );
@@ -80,7 +81,7 @@ LLVMFuzzerTestOneInput( uchar const * data,
          reinitializing the buffer).  If still full, that
          indicates a real H2 bug. */
       int charge_busy = 0;
-      fd_bundle_client_step( ctx, &charge_busy );
+      fd_bundle_client_step( jito, &charge_busy );
       fd_h2_rbuf_skip( frame_tx, fd_h2_rbuf_used_sz( frame_tx ) );
       if( FD_UNLIKELY( !fd_h2_rbuf_free_sz( frame_rx ) ) ) {
         FD_LOG_CRIT(( "H2 rx buffer full but not drained" ));
@@ -91,9 +92,9 @@ LLVMFuzzerTestOneInput( uchar const * data,
     data += chunk_sz;
     size -= chunk_sz;
     int charge_busy = 0;
-    fd_bundle_client_step( ctx, &charge_busy );
+    fd_bundle_client_step( jito, &charge_busy );
     fd_h2_rbuf_skip( frame_tx, fd_h2_rbuf_used_sz( frame_tx ) );
-    if( ctx->defer_reset ) break;
+    if( jito->grpc.defer_reset ) break;
   }
 
   test_bundle_env_destroy( env );
