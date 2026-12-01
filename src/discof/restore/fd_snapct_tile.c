@@ -17,8 +17,6 @@
 #include "../../disco/events/fd_event_report.h"
 #include "../../disco/waker/fd_waker.h"
 #include "../../disco/fd_clock_tile.h"
-#include "../../disco/wait_info/fd_wait_info.h"
-#include "../../util/pod/fd_pod.h"
 #include "../../flamenco/gossip/fd_gossip_message.h"
 #include "../../waltz/resolv/fd_netdb.h"
 #include "../../waltz/resolv/fd_adns.h"
@@ -88,7 +86,6 @@ typedef struct fd_snapct_out_link fd_snapct_out_link_t;
 
 #define FD_SNAPCT_COLLECTING_PEERS_TIMEOUT (90L*1000L*1000L*1000L) /* 1.5 minutes */
 #define FD_SNAPCT_STREAM_ABSENT_NS         (10L*1000L*1000L*1000L) /* 10 seconds */
-#define FD_SNAPCT_REPLAY_STALL_NS          (30L*1000L*1000L*1000L) /* 30 seconds */
 
 struct gossip_ci_entry {
   fd_pubkey_t   pubkey;
@@ -148,8 +145,6 @@ struct fd_snapct_tile {
   struct {
     ulong stream_slot;
     uchar stream_hash[ FD_HASH_FOOTPRINT ];
-    ulong replay_slot;   /* newest slot replay has completed */
-    long  replay_nanos;  /* when it completed */
     long  give_up_nanos; /* when to stop waiting for a server with a stream */
   } fast_boot;
 
@@ -274,8 +269,6 @@ struct fd_snapct_tile {
   fd_snapct_out_link_t out_gui;
   fd_snapct_out_link_t out_rp;
   fd_snapct_out_link_t out_ct;
-
-  fd_wait_info_box_t * wait_info;
 };
 typedef struct fd_snapct_tile fd_snapct_tile_t;
 
@@ -1033,12 +1026,10 @@ stream_meta( fd_snapct_tile_t *       ctx,
   ctx->metrics.full.bytes_total = meta->total_sz;
   ctx->deadline_nanos           = LONG_MAX;
 
-  if( FD_LIKELY( !!ctx->out_ct.mem ) ) {
-    fd_ssctrl_stream_init_t * out = fd_chunk_to_laddr( ctx->out_ct.mem, ctx->out_ct.chunk );
-    out->server = ctx->peer;
-    fd_stem_publish( stem, ctx->out_ct.idx, FD_SNAPSHOT_MSG_STREAM_INIT, ctx->out_ct.chunk, sizeof(fd_ssctrl_stream_init_t), 0UL, 0UL, 0UL );
-    ctx->out_ct.chunk = fd_dcache_compact_next( ctx->out_ct.chunk, sizeof(fd_ssctrl_stream_init_t), ctx->out_ct.chunk0, ctx->out_ct.wmark );
-  }
+  fd_ssctrl_stream_init_t * out = fd_chunk_to_laddr( ctx->out_ct.mem, ctx->out_ct.chunk );
+  out->server = ctx->peer;
+  fd_stem_publish( stem, ctx->out_ct.idx, FD_SNAPSHOT_MSG_STREAM_INIT, ctx->out_ct.chunk, sizeof(fd_ssctrl_stream_init_t), 0UL, 0UL, 0UL );
+  ctx->out_ct.chunk = fd_dcache_compact_next( ctx->out_ct.chunk, sizeof(fd_ssctrl_stream_init_t), ctx->out_ct.chunk0, ctx->out_ct.wmark );
 }
 
 /* stream_after_credit runs the snapct instance that reads the fast
@@ -1202,23 +1193,7 @@ after_credit( fd_snapct_tile_t *  ctx,
     /* ============================================================== */
     case FD_SNAPCT_STATE_INIT: {
       if( FD_UNLIKELY( ctx->config.fast_boot ) ) {
-        /* The snapshots wait until replay has caught up on the
-           stream, or holds at an epoch boundary, to reduce disk
-           write contention. */
-        fd_wait_info_t wait_info;
-        if( FD_UNLIKELY( !fd_wait_info_try_read( &wait_info, ctx->wait_info ) ) ) break;
         if( FD_UNLIKELY( !ctx->peer.addr.l ) ) break;
-
-        if( FD_UNLIKELY( wait_info.reset_slot!=ctx->fast_boot.replay_slot ) ) {
-          ctx->fast_boot.replay_slot  = wait_info.reset_slot;
-          ctx->fast_boot.replay_nanos = now;
-        }
-
-        /* Replay may be stuck on a record only the snapshots have. */
-        if( FD_UNLIKELY( !wait_info.caught_up && !wait_info.epoch_boundary_hold ) ) {
-          if( FD_LIKELY( now<=ctx->fast_boot.replay_nanos+FD_SNAPCT_REPLAY_STALL_NS ) ) break;
-          FD_LOG_WARNING(( "replay has not completed a slot in %ld seconds, loading the snapshots behind the fast boot stream now", FD_SNAPCT_REPLAY_STALL_NS/(1000L*1000L*1000L) ));
-        }
 
         /* The snapct behind the stream reads the full from disk when
            it is the one the stream is on. */
@@ -1751,14 +1726,8 @@ after_credit( fd_snapct_tile_t *  ctx,
         break;
       }
 
-      if( FD_UNLIKELY( ctx->config.fast_boot ) ) {
-        set_state( ctx, FD_SNAPCT_STATE_READING_INCREMENTAL_HTTP );
-        init_load( ctx, stem, 0, 0 );
-        break;
-      }
-
       /* Get the best incremental peer to download from */
-      fd_sspeer_t best = best_incremental_peer( ctx );
+      fd_sspeer_t best = ctx->config.fast_boot ? ctx->peer : best_incremental_peer( ctx );
       if( FD_UNLIKELY( !best.addr.l ) ) {
         ctx->deadline_nanos = now;
         set_state( ctx, FD_SNAPCT_STATE_COLLECTING_PEERS_INCREMENTAL );
@@ -2838,7 +2807,6 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->predicted_incremental.committed = 0;
   fd_memset( &ctx->predicted_incremental.peer, 0, sizeof(fd_sspeer_t) );
   ctx->fast_boot.stream_slot           = ULONG_MAX;
-  ctx->fast_boot.replay_slot           = ULONG_MAX;
   ctx->fast_boot.give_up_nanos         = ctx->deadline_nanos;
 
   fd_memset( &ctx->metrics, 0, sizeof(ctx->metrics) );
@@ -2854,13 +2822,6 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->out_gui = out1( topo, tile, "snapct_gui"  );
   ctx->out_rp  = out1( topo, tile, "snapct_repr" );
   ctx->out_ct  = out1( topo, tile, "snapct_ct"   );
-
-  if( FD_UNLIKELY( ctx->config.fast_boot && !ctx->config.fast_boot_stream ) ) {
-    ulong wait_info_obj_id = fd_pod_query_ulong( topo->props, "wait_info", ULONG_MAX );
-    FD_TEST( wait_info_obj_id!=ULONG_MAX );
-    ctx->wait_info = fd_wait_info_box_join( fd_topo_obj_laddr( topo, wait_info_obj_id ) );
-    FD_TEST( ctx->wait_info );
-  }
 }
 
 #define STEM_BURST 7UL

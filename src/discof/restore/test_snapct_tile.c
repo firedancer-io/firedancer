@@ -419,19 +419,9 @@ test_background_snapshot_instance( void ) {
   ctx->local_out.full_snapshot_fd        = FD_SNAP_FD( 0U );
   ctx->local_out.incremental_snapshot_fd = FD_SNAP_FD( 1U );
 
-  /* Nothing moves until replay has caught up on the stream. */
-  static fd_wait_info_box_t box[ 1 ];
-  ctx->wait_info = fd_wait_info_box_join( fd_wait_info_box_new( box ) );
+  /* Nothing moves until the stream's snapct names its server and the
+     snapshots it has, on the snapct_ct link. */
   int busy = 0;
-  after_credit( ctx, NULL, NULL, &busy );
-  FD_TEST( ctx->state==FD_SNAPCT_STATE_INIT );
-
-  /* Replay holds at an epoch boundary, but nothing moves until the
-     stream's snapct names its server and the snapshots it has, on
-     the snapct_ct link. */
-  fd_wait_info_write_begin( ctx->wait_info );
-  ctx->wait_info->info.epoch_boundary_hold = 1;
-  fd_wait_info_write_end( ctx->wait_info );
   after_credit( ctx, NULL, NULL, &busy );
   FD_TEST( ctx->state==FD_SNAPCT_STATE_INIT );
 
@@ -456,23 +446,6 @@ test_background_snapshot_instance( void ) {
   if( !pid ) { returnable_frag( ctx, 0UL, 0UL, FD_SNAPSHOT_MSG_STREAM_INIT, 0UL, sizeof(*stream), 0UL, 0UL, 0UL, NULL ); _exit( 0 ); }
   FD_TEST( waitpid( pid, &status, 0 )==pid );
   FD_TEST( WIFEXITED( status ) && WEXITSTATUS( status )==1 );
-
-  /* Replay neither caught up nor holding: the load waits while
-     replay completes slots, and starts once it has completed none
-     for a while. */
-  fd_wait_info_write_begin( ctx->wait_info );
-  ctx->wait_info->info.epoch_boundary_hold = 0;
-  ctx->wait_info->info.reset_slot          = 7UL;
-  fd_wait_info_write_end( ctx->wait_info );
-  after_credit( ctx, NULL, NULL, &busy );
-  FD_TEST( ctx->state==FD_SNAPCT_STATE_INIT && ctx->fast_boot.replay_slot==7UL );
-  ctx->fast_boot.replay_nanos -= 2L*FD_SNAPCT_REPLAY_STALL_NS;
-  fd_wait_info_write_begin( ctx->wait_info );
-  ctx->wait_info->info.reset_slot = 8UL;
-  fd_wait_info_write_end( ctx->wait_info );
-  after_credit( ctx, NULL, NULL, &busy );
-  FD_TEST( ctx->state==FD_SNAPCT_STATE_INIT && ctx->fast_boot.replay_slot==8UL );
-  ctx->fast_boot.replay_nanos -= 2L*FD_SNAPCT_REPLAY_STALL_NS;
 
   /* The full is asked for by its exact name, no redirect, with its
      slot and hash. */
@@ -597,12 +570,6 @@ test_background_snapshot_full_on_disk( void ) {
   FD_TEST( dup2( incr_fd, FD_SNAP_FD( 1U ) )==FD_SNAP_FD( 1U ) ); close( incr_fd );
   ctx->local_out.full_snapshot_fd        = FD_SNAP_FD( 0U );
   ctx->local_out.incremental_snapshot_fd = FD_SNAP_FD( 1U );
-
-  static fd_wait_info_box_t box[ 1 ];
-  ctx->wait_info = fd_wait_info_box_join( fd_wait_info_box_new( box ) );
-  fd_wait_info_write_begin( ctx->wait_info );
-  ctx->wait_info->info.caught_up = 1;
-  fd_wait_info_write_end( ctx->wait_info );
 
   /* No stream yet: wait, however long. */
   int busy = 0;

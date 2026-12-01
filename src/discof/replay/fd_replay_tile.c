@@ -234,8 +234,7 @@ wait_info_publish( fd_replay_tile_t * ctx ) {
   int   healthy           = wait_info_healthy( ctx->caught_up, ctx->catch_up_max_fec_slot, ctx->reset_slot );
 
   fd_wait_info_write_begin( ctx->wait_info );
-  ctx->wait_info->info.caught_up                  = healthy && !ctx->epoch_boundary_hold;
-  ctx->wait_info->info.epoch_boundary_hold        = ctx->epoch_boundary_hold;
+  ctx->wait_info->info.caught_up                  = healthy;
   ctx->wait_info->info.reset_slot                 = ctx->reset_slot==ULONG_MAX ? 0UL : ctx->reset_slot;
   ctx->wait_info->info.tip_slot                   = ctx->catch_up_max_fec_slot==ULONG_MAX ? 0UL : ctx->catch_up_max_fec_slot;
   ctx->wait_info->info.leader_highwater_slot      = highwater;
