@@ -2475,6 +2475,13 @@ fd_feature_id_t const ids[] = {
     .implemented               = 1,
     .cleaned_up                = 0 },
 
+  { .index                     = offsetof(fd_features_t, enable_sol_multi3)>>3,
+    .id                        = {"\x05\x3e\x29\x9d\x73\x01\xa9\xf9\x16\x46\xe5\x3d\xd2\x70\xc4\x53\xc0\x08\x33\xbc\xbf\x19\xd3\xde\xb6\xb2\xd7\x52\x36\x7a\xdb\x77"},
+                                 /* MU1ti3U6qzMwbqT975cqUGkDLK1sHGqhK3aMr7HDrjp */
+    .name                      = "enable_sol_multi3",
+    .implemented               = 1,
+    .cleaned_up                = 0 },
+
   { .index = ULONG_MAX }
 };
 
@@ -2807,6 +2814,7 @@ typedef struct fd_feature_id_lookup_entry fd_feature_id_lookup_entry_t;
 #define MAP_PERFECT_313 0xb06b659889ad900cUL, .val = &ids[313]
 #define MAP_PERFECT_314 0x3a5381b36b7bfef7UL, .val = &ids[314]
 #define MAP_PERFECT_315 0xfe63230578b26cf7UL, .val = &ids[315]
+#define MAP_PERFECT_316 0xf9a901739d293e05UL, .val = &ids[316]
 
 #include "../../util/tmpl/fd_map_perfect.c"
 
@@ -3133,4 +3141,5 @@ FD_STATIC_ASSERT( offsetof( fd_features_t, loader_v3_allow_prefunded_programdata
 FD_STATIC_ASSERT( offsetof( fd_features_t, pass_input_metadata_in_vm_r3_r5                         )>>3==313UL, layout );
 FD_STATIC_ASSERT( offsetof( fd_features_t, single_program_runtime_environment                      )>>3==314UL, layout );
 FD_STATIC_ASSERT( offsetof( fd_features_t, early_instruction_trace_overflow_detection              )>>3==315UL, layout );
+FD_STATIC_ASSERT( offsetof( fd_features_t, enable_sol_multi3                                       )>>3==316UL, layout );
 FD_STATIC_ASSERT( sizeof( fd_features_t )>>3==FD_FEATURE_ID_CNT, layout );

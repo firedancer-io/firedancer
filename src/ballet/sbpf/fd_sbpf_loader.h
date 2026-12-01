@@ -134,7 +134,8 @@ typedef int
 #define FD_SBPF_SYSCALL_NODEPLOY        (0x02U) /* absent when deploying */
 #define FD_SBPF_SYSCALL_SHA512          (0x04U)
 #define FD_SBPF_SYSCALL_BIG_MOD_EXP     (0x08U)
-#define FD_SBPF_SYSCALL_ALL             (0x0fU)
+#define FD_SBPF_SYSCALL_MULTI3          (0x10U)
+#define FD_SBPF_SYSCALL_ALL             (0x1fU)
 
 /* FD_SBPF_SYSCALLS lists all syscalls as
    X( murmur3_32(name), name, VM handler, gate ).
@@ -187,13 +188,14 @@ typedef int
   X( 0xae0c318bU, "sol_alt_bn128_group_op",                fd_vm_syscall_sol_alt_bn128_group_op,                FD_SBPF_SYSCALL_BASE            ) \
   X( 0x334fd5edU, "sol_alt_bn128_compression",             fd_vm_syscall_sol_alt_bn128_compression,             FD_SBPF_SYSCALL_BASE            ) \
   X( 0xc4947c21U, "sol_poseidon",                          fd_vm_syscall_sol_poseidon,                          FD_SBPF_SYSCALL_BASE            ) \
+  X( 0xdb0f6d13U, "sol_multi3",                            fd_vm_syscall_sol_multi3,                            FD_SBPF_SYSCALL_MULTI3          ) \
   FD_SBPF_SYSCALLS_BIG_MOD_EXP( X )
 
 /* Syscall tables are perfect hash tables indexed by
    FD_SBPF_SYSCALL_SLOT( key ).  Unused slots have a zero gate. */
 
 #define FD_SBPF_SYSCALL_SLOT_CNT    (128UL)
-#define FD_SBPF_SYSCALL_SLOT( key ) (((uint)(key)*0x780b25d9U)>>25)
+#define FD_SBPF_SYSCALL_SLOT( key ) (((uint)(key)*0x0a3450fdU)>>25)
 
 struct fd_sbpf_syscall {
   uint key;  /* Murmur3-32 hash of function name */

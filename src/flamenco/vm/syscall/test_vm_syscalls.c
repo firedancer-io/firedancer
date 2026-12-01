@@ -346,18 +346,102 @@ static void
 test_syscall_set( void ) {
   uint sha512_key     = fd_murmur3_32( "sol_sha512",      10UL, 0U );
   uint alloc_free_key = fd_murmur3_32( "sol_alloc_free_", 15UL, 0U );
+  uint multi3_key     = fd_murmur3_32( "sol_multi3",      10UL, 0U );
+  FD_TEST( multi3_key==0xdb0f6d13U );
 
   fd_features_t features[1];
   fd_features_disable_all( features );
   FD_TEST( fd_vm_syscall_set( 0UL, features, 0 )==(FD_SBPF_SYSCALL_BASE|FD_SBPF_SYSCALL_NODEPLOY) );
   FD_TEST( !fd_vm_syscall_query( sha512_key, fd_vm_syscall_set( 0UL, features, 0 ) ) );
+  FD_TEST( !fd_vm_syscall_query( multi3_key, fd_vm_syscall_set( 0UL, features, 0 ) ) );
+  FD_TEST( !fd_vm_syscall_query( multi3_key, fd_vm_syscall_set( 0UL, features, 1 ) ) );
 
   features->enable_sha512_syscall = 0UL;
   FD_TEST( fd_vm_syscall_query( sha512_key, fd_vm_syscall_set( 0UL, features, 0 ) ) );
+  FD_TEST( !fd_vm_syscall_query( multi3_key, fd_vm_syscall_set( 0UL, features, 0 ) ) );
+
+  features->enable_sol_multi3 = 0UL;
+  FD_TEST( fd_vm_syscall_query( multi3_key, fd_vm_syscall_set( 0UL, features, 0 ) ) );
+  FD_TEST( fd_vm_syscall_query( multi3_key, fd_vm_syscall_set( 0UL, features, 1 ) ) );
 
   FD_TEST( fd_vm_syscall_set( 0UL, NULL, 0 )==FD_SBPF_SYSCALL_ALL );
   FD_TEST(  fd_vm_syscall_query( alloc_free_key, fd_vm_syscall_set( 0UL, NULL, 0 ) ) );
   FD_TEST( !fd_vm_syscall_query( alloc_free_key, fd_vm_syscall_set( 0UL, NULL, 1 ) ) );
+  FD_TEST(  fd_vm_syscall_query( multi3_key,     fd_vm_syscall_set( 0UL, NULL, 0 ) ) );
+  FD_TEST(  fd_vm_syscall_query( multi3_key,     fd_vm_syscall_set( 0UL, NULL, 1 ) ) );
+}
+
+static void
+test_vm_syscall_sol_multi3( fd_vm_t * vm ) {
+  ulong orig_cu = vm->cu;
+  ulong orig_reg[ FD_VM_REG_CNT ];
+  fd_memcpy( orig_reg, vm->reg, sizeof(orig_reg) );
+
+  static struct {
+    ulong a_lo, a_hi;
+    ulong b_lo, b_hi;
+    ulong exp_lo, exp_hi;
+  } const vectors[] = {
+    /* Zero */
+    { 0UL,                  0UL,                  0UL,                  0UL,                  0UL,                  0UL                  },
+    { 0UL,                  0UL,                  ULONG_MAX,            ULONG_MAX,            0UL,                  0UL                  },
+    { ULONG_MAX,            ULONG_MAX,            0UL,                  0UL,                  0UL,                  0UL                  },
+    /* One */
+    { 1UL,                  0UL,                  1UL,                  0UL,                  1UL,                  0UL                  },
+    { 1UL,                  0UL,                  ULONG_MAX,            ULONG_MAX,            ULONG_MAX,            ULONG_MAX            },
+    { ULONG_MAX,            ULONG_MAX,            1UL,                  0UL,                  ULONG_MAX,            ULONG_MAX            },
+    /* u64::MAX */
+    { ULONG_MAX,            0UL,                  ULONG_MAX,            0UL,                  1UL,                  0xfffffffffffffffeUL },
+    { ULONG_MAX,            0UL,                  2UL,                  0UL,                  0xfffffffffffffffeUL, 1UL                  },
+    /* 2^64 and 2^127 */
+    { 0UL,                  1UL,                  0UL,                  1UL,                  0UL,                  0UL                  },
+    { 0UL,                  0x8000000000000000UL, 1UL,                  0UL,                  0UL,                  0x8000000000000000UL },
+    { 0UL,                  0x8000000000000000UL, 2UL,                  0UL,                  0UL,                  0UL                  },
+    { 0UL,                  0x8000000000000000UL, 3UL,                  0UL,                  0UL,                  0x8000000000000000UL },
+    { 0UL,                  0x8000000000000000UL, 0UL,                  0x8000000000000000UL, 0UL,                  0UL                  },
+    /* u128::MAX */
+    { ULONG_MAX,            ULONG_MAX,            2UL,                  0UL,                  0xfffffffffffffffeUL, ULONG_MAX            },
+    { ULONG_MAX,            ULONG_MAX,            ULONG_MAX,            ULONG_MAX,            1UL,                  0UL                  },
+    /* Cross-limb without and with overflow */
+    { 0x0123456789abcdefUL, 0x0000000000000005UL, 0xfedcba9876543210UL, 0x0000000000000003UL, 0x2236d88fe5618cf0UL, 0xfedb6f319a203b5fUL },
+    { 0xfedcba9876543210UL, 0x0000000000000003UL, 0x0123456789abcdefUL, 0x0000000000000005UL, 0x2236d88fe5618cf0UL, 0xfedb6f319a203b5fUL },
+    { 0x1111111111111111UL, 0x2222222222222222UL, 0x3333333333333333UL, 0x4444444444444444UL, 0x2fc962fc962fc963UL, 0xa2b3c4d5e6f8091aUL },
+  };
+
+  for( ulong i=0UL; i<sizeof(vectors)/sizeof(vectors[0]); i++ ) {
+    ulong saved_cu = 12345UL;
+    vm->cu     = saved_cu;
+    vm->reg[0] = 0xdeadbeefcafebabeUL;
+    vm->reg[1] = vectors[i].a_lo;
+    vm->reg[2] = vectors[i].a_hi;
+    vm->reg[3] = vectors[i].b_lo;
+    vm->reg[4] = vectors[i].b_hi;
+    vm->reg[5] = 0x5555555555555555UL;
+    vm->reg[6] = 0x6666666666666666UL;
+    vm->reg[7] = 0x7777777777777777UL;
+    vm->reg[8] = 0x8888888888888888UL;
+    vm->reg[9] = 0x9999999999999999UL;
+    ulong saved_r10 = vm->reg[10];
+
+    int err = fd_vm_syscall_sol_multi3( vm, vm->reg[1], vm->reg[2], vm->reg[3], vm->reg[4], vm->reg[5] );
+    FD_TEST( err==FD_VM_SUCCESS );
+    FD_TEST( vm->reg[0]==vectors[i].exp_lo );
+    FD_TEST( vm->reg[2]==vectors[i].exp_hi );
+    /* All other registers and CU must remain unchanged */
+    FD_TEST( vm->reg[1]==vectors[i].a_lo );
+    FD_TEST( vm->reg[3]==vectors[i].b_lo );
+    FD_TEST( vm->reg[4]==vectors[i].b_hi );
+    FD_TEST( vm->reg[5]==0x5555555555555555UL );
+    FD_TEST( vm->reg[6]==0x6666666666666666UL );
+    FD_TEST( vm->reg[7]==0x7777777777777777UL );
+    FD_TEST( vm->reg[8]==0x8888888888888888UL );
+    FD_TEST( vm->reg[9]==0x9999999999999999UL );
+    FD_TEST( vm->reg[10]==saved_r10 );
+    FD_TEST( vm->cu==saved_cu );
+  }
+  vm->cu = orig_cu;
+  fd_memcpy( vm->reg, orig_reg, sizeof(orig_reg) );
+  FD_LOG_NOTICE(( "Passed test program (test_vm_syscall_sol_multi3)" ));
 }
 
 #define TEST_VM_U8_SLICE( _vaddr, _sz ) ((fd_vm_haddr_query_t){ .vaddr = (_vaddr), .align = FD_VM_ALIGN_RUST_U8,  .sz = (_sz), .is_slice = 1 })
@@ -475,6 +559,7 @@ main( int     argc,
   fd_vm_mem_init_full( vm );
 
   test_vm_syscall_sysvar_errors( vm );
+  test_vm_syscall_sol_multi3( vm );
 
 
   test_vm_syscall_sol_memset( "test_vm_syscall_sol_memset: memset at the heap region without offset",

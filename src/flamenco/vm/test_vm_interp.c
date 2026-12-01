@@ -925,6 +925,186 @@ test_block_text_limit( fd_exec_instr_ctx_t * instr_ctx ) {
   FD_LOG_NOTICE(( "test_block_text_limit: ok" ));
 }
 
+/* SIMD-0645: sol_multi3 conformance tests covering r0/r2 results,
+   preservation of all other registers and VM memory, exact 1 CU
+   metering, trace/notrace parity, feature gating, and SBPF V3. */
+static void
+test_sol_multi3( fd_exec_instr_ctx_t * instr_ctx ) {
+  uint const multi3_hash = fd_murmur3_32( "sol_multi3", 10UL, 0U );
+  FD_TEST( multi3_hash==0xdb0f6d13U );
+  FD_TEST( (int)multi3_hash==-619746029 );
+
+  static struct {
+    ulong a_lo, a_hi;
+    ulong b_lo, b_hi;
+    ulong exp_lo, exp_hi;
+  } const vectors[] = {
+    { 0UL,                  0UL,                  0UL,                  0UL,                  0UL,                  0UL                  },
+    { 0UL,                  0UL,                  ULONG_MAX,            ULONG_MAX,            0UL,                  0UL                  },
+    { ULONG_MAX,            ULONG_MAX,            0UL,                  0UL,                  0UL,                  0UL                  },
+    { 1UL,                  0UL,                  1UL,                  0UL,                  1UL,                  0UL                  },
+    { 1UL,                  0UL,                  ULONG_MAX,            ULONG_MAX,            ULONG_MAX,            ULONG_MAX            },
+    { ULONG_MAX,            ULONG_MAX,            1UL,                  0UL,                  ULONG_MAX,            ULONG_MAX            },
+    { ULONG_MAX,            0UL,                  ULONG_MAX,            0UL,                  1UL,                  0xfffffffffffffffeUL },
+    { ULONG_MAX,            0UL,                  2UL,                  0UL,                  0xfffffffffffffffeUL, 1UL                  },
+    { 0UL,                  1UL,                  0UL,                  1UL,                  0UL,                  0UL                  },
+    { 0UL,                  0x8000000000000000UL, 1UL,                  0UL,                  0UL,                  0x8000000000000000UL },
+    { 0UL,                  0x8000000000000000UL, 2UL,                  0UL,                  0UL,                  0UL                  },
+    { 0UL,                  0x8000000000000000UL, 3UL,                  0UL,                  0UL,                  0x8000000000000000UL },
+    { 0UL,                  0x8000000000000000UL, 0UL,                  0x8000000000000000UL, 0UL,                  0UL                  },
+    { ULONG_MAX,            ULONG_MAX,            2UL,                  0UL,                  0xfffffffffffffffeUL, ULONG_MAX            },
+    { ULONG_MAX,            ULONG_MAX,            ULONG_MAX,            ULONG_MAX,            1UL,                  0UL                  },
+    { 0x0123456789abcdefUL, 0x0000000000000005UL, 0xfedcba9876543210UL, 0x0000000000000003UL, 0x2236d88fe5618cf0UL, 0xfedb6f319a203b5fUL },
+    { 0xfedcba9876543210UL, 0x0000000000000003UL, 0x0123456789abcdefUL, 0x0000000000000005UL, 0x2236d88fe5618cf0UL, 0xfedb6f319a203b5fUL },
+    { 0x1111111111111111UL, 0x2222222222222222UL, 0x3333333333333333UL, 0x4444444444444444UL, 0x2fc962fc962fc963UL, 0xa2b3c4d5e6f8091aUL },
+  };
+
+  ulong prog[] = {
+    fd_vm_instr( FD_SBPF_OP_CALL_IMM, 0UL, 0UL, 0, multi3_hash ),
+    fd_vm_instr( FD_SBPF_OP_EXIT,     0UL, 0UL, 0, 0U          ),
+  };
+
+  fd_sha256_t _sha[1]; fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
+  fd_vm_t     _vm0[1]; fd_vm_t     * vm0 = fd_vm_join    ( fd_vm_new    ( _vm0 ) );
+  fd_vm_t     _vm1[1]; fd_vm_t     * vm1 = fd_vm_join    ( fd_vm_new    ( _vm1 ) );
+  FD_TEST( vm0 && vm1 );
+
+  ulong trace_sz = fd_vm_trace_footprint( 4096UL );
+  uchar * trace_mem = malloc( trace_sz );
+  FD_TEST( trace_mem );
+  fd_vm_trace_t * trace = fd_vm_trace_join( fd_vm_trace_new( trace_mem, 4096UL ) );
+  FD_TEST( trace );
+
+  uchar input_buf[ 64 ] __attribute__((aligned(8)));
+  uchar input_ref[ 64 ];
+  fd_memset( input_buf, 0xA5, sizeof(input_buf) );
+  fd_memcpy( input_ref, input_buf, sizeof(input_buf) );
+  fd_vm_input_region_t region = {
+    .vaddr_offset           = 0UL,
+    .haddr                  = (ulong)input_buf,
+    .region_sz              = (uint)sizeof(input_buf),
+    .address_space_reserved = sizeof(input_buf),
+    .is_writable            = 1U,
+  };
+
+  ulong const saved_feat = instr_ctx->bank->f.features.enable_sol_multi3;
+
+  /* 1. Feature enabled: verify all vectors on V3, trace & notrace */
+  instr_ctx->bank->f.features.enable_sol_multi3 = 0UL;
+
+  for( ulong i=0UL; i<sizeof(vectors)/sizeof(vectors[0]); i++ ) {
+    ulong init_reg[ FD_VM_REG_CNT ] = {
+      0x0101010101010101UL,
+      vectors[i].a_lo,
+      vectors[i].a_hi,
+      vectors[i].b_lo,
+      vectors[i].b_hi,
+      0x5555555555555555UL,
+      0x6666666666666666UL,
+      0x7777777777777777UL,
+      0x8888888888888888UL,
+      0x9999999999999999UL,
+      0UL,
+    };
+    ulong const entry_cu = 100UL;
+
+    FD_TEST( fd_vm_init( vm0, instr_ctx, FD_VM_HEAP_DEFAULT, entry_cu,
+                         (uchar *)prog, sizeof(prog), prog, 2UL, 0UL, sizeof(prog),
+                         0UL, NULL, FD_SBPF_V3, NULL, sha, &region, 1U, NULL, 0, 0, init_reg ) );
+    FD_TEST( fd_vm_validate( vm0 )==FD_VM_SUCCESS );
+    fd_memset( vm0->stack, 0x5A, 256UL );
+    fd_memset( vm0->heap,  0x3C, 256UL );
+    ulong saved_r10 = vm0->reg[10];
+
+    FD_TEST( fd_vm_exec_notrace( vm0 )==FD_VM_SUCCESS );
+    FD_TEST( vm0->reg[0]==vectors[i].exp_lo );
+    FD_TEST( vm0->reg[2]==vectors[i].exp_hi );
+    FD_TEST( vm0->reg[1]==vectors[i].a_lo );
+    FD_TEST( vm0->reg[3]==vectors[i].b_lo );
+    FD_TEST( vm0->reg[4]==vectors[i].b_hi );
+    FD_TEST( vm0->reg[5]==0x5555555555555555UL );
+    FD_TEST( vm0->reg[6]==0x6666666666666666UL );
+    FD_TEST( vm0->reg[7]==0x7777777777777777UL );
+    FD_TEST( vm0->reg[8]==0x8888888888888888UL );
+    FD_TEST( vm0->reg[9]==0x9999999999999999UL );
+    FD_TEST( vm0->reg[10]==saved_r10 );
+    /* CALL_IMM (1 CU) + EXIT (1 CU) = 2 CU total */
+    FD_TEST( vm0->ic==2UL );
+    FD_TEST( vm0->cu==entry_cu - 2UL );
+    /* VM memory untouched */
+    FD_TEST( !memcmp( input_buf, input_ref, sizeof(input_buf) ) );
+    for( ulong b=0UL; b<256UL; b++ ) {
+      FD_TEST( vm0->stack[b]==0x5AU );
+      FD_TEST( vm0->heap [b]==0x3CU );
+    }
+
+    /* Trace backend parity */
+    fd_vm_trace_reset( trace );
+    FD_TEST( fd_vm_init( vm1, instr_ctx, FD_VM_HEAP_DEFAULT, entry_cu,
+                         (uchar *)prog, sizeof(prog), prog, 2UL, 0UL, sizeof(prog),
+                         0UL, NULL, FD_SBPF_V3, trace, sha, &region, 1U, NULL, 0, 0, init_reg ) );
+    FD_TEST( fd_vm_exec_trace( vm1 )==FD_VM_SUCCESS );
+    FD_TEST( vm1->ic==vm0->ic );
+    FD_TEST( vm1->cu==vm0->cu );
+    FD_TEST( vm1->pc==vm0->pc );
+    for( ulong r=0UL; r<FD_VM_REG_CNT; r++ ) FD_TEST( vm1->reg[r]==vm0->reg[r] );
+  }
+
+  /* 2. Exact CU boundary: 1 CU allows CALL_IMM to complete and faults on EXIT;
+        0 CU faults on CALL_IMM before modifying r0/r2. */
+  {
+    ulong init_reg[ FD_VM_REG_CNT ] = { 0x11UL, 7UL, 0UL, 6UL, 0UL };
+    FD_TEST( fd_vm_init( vm0, instr_ctx, FD_VM_HEAP_DEFAULT, 1UL,
+                         (uchar *)prog, sizeof(prog), prog, 2UL, 0UL, sizeof(prog),
+                         0UL, NULL, FD_SBPF_V3, NULL, sha, NULL, 0U, NULL, 0, 0, init_reg ) );
+    FD_TEST( fd_vm_exec_notrace( vm0 )==FD_VM_ERR_EBPF_EXCEEDED_MAX_INSTRUCTIONS );
+    FD_TEST( vm0->pc==1UL );
+    FD_TEST( vm0->cu==0UL );
+    FD_TEST( vm0->reg[0]==42UL );
+    FD_TEST( vm0->reg[2]==0UL );
+
+    FD_TEST( fd_vm_init( vm0, instr_ctx, FD_VM_HEAP_DEFAULT, 0UL,
+                         (uchar *)prog, sizeof(prog), prog, 2UL, 0UL, sizeof(prog),
+                         0UL, NULL, FD_SBPF_V3, NULL, sha, NULL, 0U, NULL, 0, 0, init_reg ) );
+    FD_TEST( fd_vm_exec_notrace( vm0 )==FD_VM_ERR_EBPF_EXCEEDED_MAX_INSTRUCTIONS );
+    FD_TEST( vm0->pc==0UL );
+    FD_TEST( vm0->cu==0UL );
+    FD_TEST( vm0->reg[0]==0x11UL );
+    FD_TEST( vm0->reg[2]==0UL );
+  }
+
+  /* 3. V3 internal call (src=1) with imm=multi3_hash must NOT dispatch sol_multi3 */
+  {
+    ulong prog_src1[] = {
+      fd_vm_instr( FD_SBPF_OP_CALL_IMM, 0UL, 1UL, 0, multi3_hash ),
+      fd_vm_instr( FD_SBPF_OP_EXIT,     0UL, 0UL, 0, 0U          ),
+    };
+    FD_TEST( fd_vm_init( vm0, instr_ctx, FD_VM_HEAP_DEFAULT, 10UL,
+                         (uchar *)prog_src1, sizeof(prog_src1), prog_src1, 2UL, 0UL, sizeof(prog_src1),
+                         0UL, NULL, FD_SBPF_V3, NULL, sha, NULL, 0U, NULL, 0, 0, (ulong[FD_VM_REG_CNT]){0} ) );
+    FD_TEST( fd_vm_validate( vm0 )==FD_VM_SUCCESS );
+    FD_TEST( fd_vm_exec_notrace( vm0 )==FD_VM_ERR_EBPF_UNSUPPORTED_INSTRUCTION );
+  }
+
+  /* 4. Feature disabled: sol_multi3 fails with UNSUPPORTED_INSTRUCTION */
+  instr_ctx->bank->f.features.enable_sol_multi3 = FD_FEATURE_DISABLED;
+  {
+    FD_TEST( fd_vm_init( vm0, instr_ctx, FD_VM_HEAP_DEFAULT, 10UL,
+                         (uchar *)prog, sizeof(prog), prog, 2UL, 0UL, sizeof(prog),
+                         0UL, NULL, FD_SBPF_V3, NULL, sha, NULL, 0U, NULL, 0, 0, (ulong[FD_VM_REG_CNT]){0} ) );
+    FD_TEST( fd_vm_exec_notrace( vm0 )==FD_VM_ERR_EBPF_UNSUPPORTED_INSTRUCTION );
+  }
+
+  instr_ctx->bank->f.features.enable_sol_multi3 = saved_feat;
+  fd_vm_trace_delete( fd_vm_trace_leave( trace ) );
+  free( trace_mem );
+  fd_vm_delete( fd_vm_leave( vm1 ) );
+  fd_vm_delete( fd_vm_leave( vm0 ) );
+  fd_sha256_delete( fd_sha256_leave( sha ) );
+
+  FD_LOG_NOTICE(( "%-20s PASS", "sol-multi3" ));
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -2385,6 +2565,7 @@ main( int     argc,
     FD_LOG_NOTICE(( "%-20s PASS", "jmp32-vfy-gate" ));
   }
 
+  test_sol_multi3( instr_ctx );
   test_stack_configuration( instr_ctx );
   test_lazy_stack_zeroing( instr_ctx );
   test_lazy_heap_zeroing( instr_ctx );
