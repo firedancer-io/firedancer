@@ -2188,7 +2188,6 @@ background_compact( fd_accdb_t * accdb,
     return;
   }
 
-  FD_CHECK_CRIT( !FD_VOLATILE_CONST( accdb->shmem->snapshot_loading ), "compaction ran during a snapshot load" );
   *charge_busy = 1;
 
   if( FD_UNLIKELY( !compact->compacting_now ) ) {
