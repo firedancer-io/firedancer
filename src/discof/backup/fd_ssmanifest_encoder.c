@@ -80,19 +80,20 @@ ENCODE_FN {
     PUSH_VAL( ulong, frg->max_lamports_per_signature    );
     PUSH_VAL( uchar, frg->burn_percent                  );
     PUSH_VAL( ulong, 0UL );
-    PUSH_VAL( ulong, bank->f.epoch );
+
+    /* unused_rent_collector */
+    PUSH_VAL( ulong,  0UL ); /* epoch */
+    PUSH_VAL( ulong,  0UL ); /* slots_per_epoch */
+    PUSH_VAL( ulong,  0UL ); /* leader_schedule_slot_offset */
+    PUSH_VAL( uchar,  0   ); /* warmup */
+    PUSH_VAL( ulong,  0UL ); /* first_normal_epoch */
+    PUSH_VAL( ulong,  0UL ); /* first_normal_slot */
+    PUSH_VAL( double, 0.0 ); /* slots_per_year */
+    PUSH_VAL( ulong,  0UL ); /* lamports_per_uint8_year */
+    PUSH_VAL( double, 0.0 ); /* exemption_threshold */
+    PUSH_VAL( uchar,  0   ); /* burn_percent */
 
     fd_epoch_schedule_t const * es = &bank->f.epoch_schedule;
-    fd_rent_t const * rent = &bank->f.rent;
-    PUSH_VAL( ulong,  es->slots_per_epoch                );
-    PUSH_VAL( ulong,  es->leader_schedule_slot_offset    );
-    PUSH_VAL( uchar,  es->warmup                         );
-    PUSH_VAL( ulong,  es->first_normal_epoch             );
-    PUSH_VAL( ulong,  es->first_normal_slot              );
-    PUSH_VAL( double, bank->f.slot_params.slots_per_year );
-    PUSH_VAL( ulong,  rent->lamports_per_uint8_year      );
-    PUSH_VAL( double, rent->exemption_threshold          );
-    PUSH_VAL( uchar,  rent->burn_percent                 );
     PUSH_VAL( ulong,  es->slots_per_epoch                );
     PUSH_VAL( ulong,  es->leader_schedule_slot_offset    );
     PUSH_VAL( uchar,  es->warmup                         );
