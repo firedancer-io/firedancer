@@ -576,10 +576,9 @@ strmk_alut_keys( fd_strmk_t *                   ctx,
   ulong data_len   = 0UL;
   int   executable = 0;
   uchar owner[ 32 ];
-  int source = fd_accdb_read_one_nocache( ctx->accdb, fork_id, payload+lut->addr_off, &lamports, &executable, owner, NULL, &data_len );
+  int source = fd_accdb_read_one_nocache( ctx->accdb, fork_id, payload+lut->addr_off, &lamports, &executable, owner, ctx->raw, &data_len );
   if( FD_UNLIKELY( source==FD_ACCDB_READ_ONE_NOCACHE_MISS || data_len<FD_LOOKUP_TABLE_META_SIZE || data_len>FD_LOOKUP_TABLE_SZ_MAX ||
                    memcmp( owner, fd_solana_address_lookup_table_program_id.key, 32UL ) ) ) return 0UL;
-  fd_accdb_read_one_nocache( ctx->accdb, fork_id, payload+lut->addr_off, &lamports, &executable, owner, ctx->raw, &data_len );
 
   fd_pubkey_t const * addrs    = (fd_pubkey_t const *)( ctx->raw+FD_LOOKUP_TABLE_META_SIZE );
   ulong               addr_cnt = ( data_len-FD_LOOKUP_TABLE_META_SIZE )/sizeof(fd_pubkey_t);

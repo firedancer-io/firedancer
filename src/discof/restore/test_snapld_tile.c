@@ -864,16 +864,27 @@ test_request_retry( void ) {
   FD_TEST( ctx->request_retries==FD_SNAPLD_REQUEST_RETRY_MAX-1U );
   ctx->fast_boot_stream.wait = 0L;
 
-  /* The headers arrive but no body: the speed window fails the load
-     as before, a stall is not a failed request. */
+  /* The headers arrive but no body: when the speed window runs out
+     the request is sent again like a dropped one.  With no tries left
+     the load fails. */
   int conn = serve_one_open( ctx, server, "GET /snapshot.tar.bz2 HTTP/1.1", "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n" );
   for( int i=0; i<100; i++ ) woken_credit( ctx, &busy );
   FD_TEST( ctx->state==FD_SNAPSHOT_STATE_PROCESSING && !publish_cnt && ctx->window_deadline!=LONG_MAX );
   ctx->min_bytes_in_window = 1UL;
   ctx->window_deadline     = 1L;
+  FD_TEST( fd_sshttp_rx_parked( http ) );
+  after_credit( ctx, test_stem, NULL, &busy );
+  FD_TEST( ctx->state==FD_SNAPSHOT_STATE_PROCESSING && !publish_cnt && ctx->fast_boot_stream.wait!=LONG_MAX );
+  FD_TEST( ctx->request_retries==FD_SNAPLD_REQUEST_RETRY_MAX-2U && http->state==FD_SSHTTP_STATE_INIT );
+  FD_TEST( !close( conn ) );
+  ctx->fast_boot_stream.wait = 0L;
+  ctx->request_retries       = 0U;
+  conn = serve_one_open( ctx, server, "GET /snapshot.tar.bz2 HTTP/1.1", "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n" );
+  for( int i=0; i<100; i++ ) woken_credit( ctx, &busy );
+  FD_TEST( ctx->state==FD_SNAPSHOT_STATE_PROCESSING && !publish_cnt && ctx->window_deadline!=LONG_MAX );
+  ctx->window_deadline = 1L;
   drive_until( ctx, &publish_cnt, 1UL );
-  FD_TEST( publish_sig==FD_SNAPSHOT_MSG_CTRL_ERROR && ctx->state==FD_SNAPSHOT_STATE_ERROR );
-  FD_TEST( ctx->request_retries==FD_SNAPLD_REQUEST_RETRY_MAX-1U && http->state==FD_SSHTTP_STATE_INIT );
+  FD_TEST( publish_sig==FD_SNAPSHOT_MSG_CTRL_ERROR && ctx->state==FD_SNAPSHOT_STATE_ERROR && http->state==FD_SSHTTP_STATE_INIT );
   FD_TEST( !close( conn ) );
 
   /* After FAIL a new load has a fresh budget.  A request dropped
@@ -909,6 +920,58 @@ test_request_retry( void ) {
   woken_credit( ctx, &busy );
   FD_TEST( ctx->fast_boot_stream.wait==LONG_MAX && ctx->start_batch>1L && !ctx->bytes_in_batch );
   serve_one( ctx, server, "Range: bytes=4-\r\n", "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/8\r\nContent-Length: 4\r\n\r\nshot" );
+  for( int i=0; i<100000 && ctx->state==FD_SNAPSHOT_STATE_PROCESSING; i++ ) woken_credit( ctx, &busy );
+  FD_TEST( ctx->state==FD_SNAPSHOT_STATE_FINISHING && publish_sig==FD_SNAPSHOT_MSG_LOAD_COMPLETE && ctx->fast_boot_stream.off==8UL );
+
+  /* A download too slow over a batch of 100 MiB is sent again the
+     same way.  Not in a fast boot: it fails the load. */
+  for( int fast_boot=0; fast_boot<2; fast_boot++ ) {
+    FD_TEST( !returnable_frag( ctx, 0UL, 0UL, FD_SNAPSHOT_MSG_CTRL_FAIL, 0UL, 0UL, 0UL, 0UL, 0UL, NULL ) );
+    ctx->config.fast_boot = fast_boot;
+    init_full_download( ctx, input, &sa );
+    publish_cnt = 0UL;
+    conn = serve_one_open( ctx, server, "GET /snapshot.tar.bz2 HTTP/1.1", "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nsn" );
+    for( int i=0; i<100; i++ ) woken_credit( ctx, &busy );
+    FD_TEST( ctx->state==FD_SNAPSHOT_STATE_PROCESSING && ctx->sent_meta && ctx->fast_boot_stream.off==2UL );
+    ctx->config.min_download_speed_mibs = 1U;
+    ctx->start_batch    = 1L;
+    ctx->bytes_in_batch = 100UL<<20;
+    FD_TEST( 2L==send( conn, "ap", 2UL, 0 ) );
+    for( int i=0; i<100; i++ ) woken_credit( ctx, &busy );
+    FD_TEST( ctx->fast_boot_stream.off==4UL && http->state==FD_SSHTTP_STATE_INIT );
+    FD_TEST( !close( conn ) );
+    if( !fast_boot ) {
+      FD_TEST( ctx->state==FD_SNAPSHOT_STATE_ERROR && publish_sig==FD_SNAPSHOT_MSG_CTRL_ERROR );
+      FD_TEST( ctx->request_retries==FD_SNAPLD_REQUEST_RETRY_MAX );
+      continue;
+    }
+    FD_TEST( ctx->state==FD_SNAPSHOT_STATE_PROCESSING && ctx->fast_boot_stream.wait!=LONG_MAX );
+    FD_TEST( ctx->request_retries==FD_SNAPLD_REQUEST_RETRY_MAX-1U );
+    ctx->fast_boot_stream.wait = 0L;
+    serve_one( ctx, server, "Range: bytes=4-\r\n", "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/8\r\nContent-Length: 4\r\n\r\nshot" );
+    for( int i=0; i<100000 && ctx->state==FD_SNAPSHOT_STATE_PROCESSING; i++ ) woken_credit( ctx, &busy );
+    FD_TEST( ctx->state==FD_SNAPSHOT_STATE_FINISHING && publish_sig==FD_SNAPSHOT_MSG_LOAD_COMPLETE && ctx->fast_boot_stream.off==8UL );
+  }
+
+  /* Bytes read when the speed window runs out are not passed on: they
+     are asked for again. */
+  FD_TEST( !returnable_frag( ctx, 0UL, 0UL, FD_SNAPSHOT_MSG_CTRL_FAIL, 0UL, 0UL, 0UL, 0UL, 0UL, NULL ) );
+  init_full_download( ctx, input, &sa );
+  publish_cnt = 0UL;
+  conn = serve_one_open( ctx, server, "GET /snapshot.tar.bz2 HTTP/1.1", "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nsn" );
+  for( int i=0; i<100; i++ ) woken_credit( ctx, &busy );
+  FD_TEST( ctx->state==FD_SNAPSHOT_STATE_PROCESSING && ctx->sent_meta && ctx->fast_boot_stream.off==2UL );
+  FD_TEST( 2L==send( conn, "ap", 2UL, 0 ) );
+  wait_queued( http->sockfd, 2UL );
+  ctx->min_bytes_in_window = 1UL<<20;
+  ctx->window_deadline     = 1L;
+  woken_credit( ctx, &busy );
+  FD_TEST( ctx->state==FD_SNAPSHOT_STATE_PROCESSING && ctx->fast_boot_stream.off==2UL && ctx->fast_boot_stream.wait!=LONG_MAX );
+  FD_TEST( ctx->request_retries==FD_SNAPLD_REQUEST_RETRY_MAX-1U && http->state==FD_SSHTTP_STATE_INIT );
+  FD_TEST( !close( conn ) );
+  ctx->fast_boot_stream.wait = 0L;
+  ctx->min_bytes_in_window   = 1UL;
+  serve_one( ctx, server, "Range: bytes=2-\r\n", "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-7/8\r\nContent-Length: 6\r\n\r\napshot" );
   for( int i=0; i<100000 && ctx->state==FD_SNAPSHOT_STATE_PROCESSING; i++ ) woken_credit( ctx, &busy );
   FD_TEST( ctx->state==FD_SNAPSHOT_STATE_FINISHING && publish_sig==FD_SNAPSHOT_MSG_LOAD_COMPLETE && ctx->fast_boot_stream.off==8UL );
 
