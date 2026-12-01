@@ -4412,20 +4412,13 @@ snapmk_start( fd_replay_tile_t *  ctx,
      pinned in memory until snapmk_done. */
   FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( bank ), bank->epoch_credits_fork_id ) );
 
-  /* strmk cannot open a new stream during the rewards distribution
-     period as the stream does not serve all stake accounts. */
-  fd_sysvar_epoch_rewards_t epoch_rewards[1];
-  if( FD_UNLIKELY( !fd_sysvar_epoch_rewards_read( ctx->accdb, bank->accdb_fork_id, epoch_rewards ) ) ) epoch_rewards->active = 0;
-  int should_open_stream = !epoch_rewards->active && ctx->caught_up;
-
   /* Send SNAP_START message to snapmk. */
   fd_replay_snap_start_t * msg = fd_chunk_to_laddr( ctx->snapmk_out->mem, ctx->snapmk_out->chunk );
   *msg = (fd_replay_snap_start_t) {
-    .bank_idx           = ctx->published_root_bank_idx,
-    .base_slot          = incremental ? ctx->snapmk.base_slot : bank->f.slot,
-    .slot               = bank->f.slot,
-    .leader             = bank->leader,
-    .should_open_stream = should_open_stream
+    .bank_idx  = ctx->published_root_bank_idx,
+    .base_slot = incremental ? ctx->snapmk.base_slot : bank->f.slot,
+    .slot      = bank->f.slot,
+    .leader    = bank->leader
   };
   ulong out_idx = ctx->snapmk_out->idx;
   ulong sig     = REPLAY_SIG_SNAP_START;
@@ -4444,28 +4437,30 @@ snapmk_start( fd_replay_tile_t *  ctx,
     FD_LOG_ERR(( "FUTEX_WAKE(snap_sync,seq=%u) failed (%i-%s)", (uint)seq, errno, fd_io_strerror( errno ) ));
   }
 
-  /* The stream maker gets the same message on its own link, behind
-     the transactions it has to see first. */
-  if( FD_UNLIKELY( ctx->strmk_out->idx!=ULONG_MAX ) ) {
-    fd_replay_snap_start_t * strmk_msg = fd_chunk_to_laddr( ctx->strmk_out->mem, ctx->strmk_out->chunk );
-    *strmk_msg = *msg;
-    fd_stem_publish( stem, ctx->strmk_out->idx, sig, ctx->strmk_out->chunk, sz, 0UL, 0UL, tspub );
-    ctx->strmk_out->chunk = fd_dcache_compact_next( ctx->strmk_out->chunk, sz, ctx->strmk_out->chunk0, ctx->strmk_out->wmark );
-  }
-
   /* update internal state */
   ctx->snapmk.active  = 1;
   ctx->strmk.stopping = 0;
 
-  /* A stream keeps the bank and its epoch credits too, for its
-     manifest. */
-  if( should_open_stream && ctx->strmk.supported ) {
-    FD_CHECK_CRIT( !ctx->strmk.active, "stream start while a stream is open" );
-    bank->refcnt++;
-    FD_TEST( fd_epoch_credits_view_init( ctx->strmk.epoch_credits_view, fd_bank_epoch_credits( bank ), bank->epoch_credits_fork_id ) );
-    ctx->strmk.active   = 1;
-    ctx->strmk.bank_idx = bank->idx;
-  }
+  if( FD_LIKELY( ctx->strmk_out->idx==ULONG_MAX || !ctx->caught_up ) ) return;
+
+  /* strmk cannot open a new stream during the rewards distribution
+     period as the stream does not serve all stake accounts. */
+  fd_sysvar_epoch_rewards_t epoch_rewards[1];
+  if( FD_UNLIKELY( !fd_sysvar_epoch_rewards_read( ctx->accdb, bank->accdb_fork_id, epoch_rewards ) ) ) epoch_rewards->active = 0;
+  if( FD_UNLIKELY( epoch_rewards->active ) ) return;
+
+  /* The stream maker gets the same message on its own link, behind
+     the transactions it has to see first.  A stream keeps the bank
+     and its epoch credits too, for its manifest. */
+  FD_CHECK_CRIT( !ctx->strmk.active, "stream start while a stream is open" );
+  fd_replay_snap_start_t * strmk_msg = fd_chunk_to_laddr( ctx->strmk_out->mem, ctx->strmk_out->chunk );
+  *strmk_msg = *msg;
+  fd_stem_publish( stem, ctx->strmk_out->idx, sig, ctx->strmk_out->chunk, sz, 0UL, 0UL, tspub );
+  ctx->strmk_out->chunk = fd_dcache_compact_next( ctx->strmk_out->chunk, sz, ctx->strmk_out->chunk0, ctx->strmk_out->wmark );
+  bank->refcnt++;
+  FD_TEST( fd_epoch_credits_view_init( ctx->strmk.epoch_credits_view, fd_bank_epoch_credits( bank ), bank->epoch_credits_fork_id ) );
+  ctx->strmk.active   = 1;
+  ctx->strmk.bank_idx = bank->idx;
 }
 
 /* snapmk_done reacts to the snapmk tile reporting completion. */
@@ -5284,9 +5279,8 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->highwater_leader_slot = ULONG_MAX;
   ctx->leader_parent_unconfirmed = 0;
   ctx->votor_leader_switch->slot = ULONG_MAX;
-  ctx->strmk.supported = fd_topo_find_tile( topo, "strmk", 0UL )!=ULONG_MAX;
-  ctx->strmk.active    = 0;
-  ctx->strmk.stopping  = 0;
+  ctx->strmk.active   = 0;
+  ctx->strmk.stopping = 0;
 
   ctx->votor_final->slot       = ULONG_MAX;
   ctx->votor_parent_ready_slot = 0UL;
@@ -5366,7 +5360,7 @@ unprivileged_init( fd_topo_t const *      topo,
   *ctx->slot_out   = out1( topo, tile, "replay_slot"  ); FD_TEST( ctx->slot_out->idx!=ULONG_MAX );
   *ctx->rotor_out  = out1( topo, tile, "replay_repair" );
   *ctx->snapmk_out = out1( topo, tile, "replay_snapmk" ); FD_TEST( ctx->snapmk.supported == (ctx->snapmk_out->idx!=ULONG_MAX) );
-  *ctx->strmk_out  = out1( topo, tile, "replay_strmk"  ); FD_TEST( ctx->strmk.supported  == (ctx->strmk_out->idx!=ULONG_MAX)  );
+  *ctx->strmk_out  = out1( topo, tile, "replay_strmk"  );
   *ctx->fec_out    = out1( topo, tile, "replay_fec"    );
 
   ctx->exec_cnt = 0UL;

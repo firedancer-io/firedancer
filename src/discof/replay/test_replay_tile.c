@@ -1567,33 +1567,30 @@ test_snapmk_start_opens_stream( fd_wksp_t * wksp,
   ctx->published_root_bank_idx = bank->idx;
   ctx->snapmk.supported        = 1;
   ctx->snapmk.base_slot        = incremental ? 100UL : ULONG_MAX;
-  ctx->strmk.supported         = 1;
   ctx->strmk.stopping          = 1;
   *ctx->snapmk_out = *ctx->slot_out;
-  ulong refcnt = bank->refcnt;
+  *ctx->strmk_out  = *ctx->slot_out;
+  ulong refcnt      = bank->refcnt;
+  ulong strmk_chunk = ctx->strmk_out->chunk;
 
   /* Not before replay has caught up. */
   mock_epoch_rewards_active = 0;
-  ulong chunk = ctx->snapmk_out->chunk;
   snapmk_start( ctx, test_stem, incremental );
-  fd_replay_snap_start_t const * msg = fd_chunk_to_laddr_const( ctx->snapmk_out->mem, chunk );
-  FD_TEST( !msg->should_open_stream && !ctx->strmk.active );
+  FD_TEST( ctx->strmk_out->chunk==strmk_chunk && !ctx->strmk.active );
   snapmk_done( ctx, test_stem, 1 );
 
   /* Nor during a rewards payout. */
   ctx->caught_up            = 1;
   mock_epoch_rewards_active = 1;
-  chunk = ctx->snapmk_out->chunk;
   snapmk_start( ctx, test_stem, incremental );
-  msg = fd_chunk_to_laddr_const( ctx->snapmk_out->mem, chunk );
-  FD_TEST( !msg->should_open_stream && !ctx->strmk.active );
+  FD_TEST( ctx->strmk_out->chunk==strmk_chunk && !ctx->strmk.active );
   snapmk_done( ctx, test_stem, 1 );
 
   mock_epoch_rewards_active = 0;
-  chunk = ctx->snapmk_out->chunk;
+  ulong chunk = ctx->snapmk_out->chunk;
   snapmk_start( ctx, test_stem, incremental );
-  msg = fd_chunk_to_laddr_const( ctx->snapmk_out->mem, chunk );
-  FD_TEST( msg->should_open_stream && msg->slot==127UL && msg->base_slot==(incremental ? 100UL : 127UL) );
+  fd_replay_snap_start_t const * msg = fd_chunk_to_laddr_const( ctx->snapmk_out->mem, chunk );
+  FD_TEST( ctx->strmk_out->chunk!=strmk_chunk && msg->slot==127UL && msg->base_slot==(incremental ? 100UL : 127UL) );
   FD_TEST( ctx->strmk.active && ctx->strmk.bank_idx==bank->idx && bank->refcnt==refcnt+2UL );
   FD_TEST( !ctx->strmk.stopping );
   snapmk_done( ctx, test_stem, 1 );
@@ -2822,7 +2819,6 @@ test_root_stop_settles_snapshot( fd_wksp_t * wksp,
   ctx->consensus_root      = id1;
   ctx->consensus_root_slot = 1UL;
   ctx->caught_up           = 1;
-  ctx->strmk.supported     = 1;
   ctx->strmk.active        = 1;
   ctx->snapmk.supported    = 1;
   ctx->snapmk.scheduled_at_slot             = ULONG_MAX;

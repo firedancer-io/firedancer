@@ -770,7 +770,7 @@ test_stream_instance_init( void ) {
      path. */
   ctx->malformed = 1;
   after_credit( ctx, NULL, NULL, &busy );
-  FD_TEST( !fd_sspeer_selector_query( ctx->selector, &key ).addr.l && !ctx->malformed );
+  FD_TEST( !fd_sspeer_selector_best( ctx->selector, 0, FD_SSPEER_SLOT_UNKNOWN, 0UL ).addr.l && !ctx->malformed );
   FD_TEST( ctx->state==FD_SNAPCT_STATE_FLUSHING_STREAM_RESET && test_publish_cnt==published+1UL && test_publish_sig==FD_SNAPSHOT_MSG_CTRL_FAIL );
   uchar incr_hash2[ FD_HASH_FOOTPRINT ]; memset( incr_hash2, 0x44, FD_HASH_FOOTPRINT );
   fd_sspeer_selector_add( ctx->selector, &key, ctx->resolved_servers[ 0 ].addr, 5000UL, 100UL, 160UL, full_hash, incr_hash2 );
@@ -838,9 +838,8 @@ test_stream_instance_init( void ) {
   FD_TEST( !strcmp( ctx->http_full_snapshot_name, "fast-boot-stream-200-4Ss5JMkXAD9Z7cktFEdrqeMuT6jGMF1pVozTyPHZ6zT4.tar.zst" ) );
 
   /* The stream request fails before the stream answered, and the
-     answer arrives while the reset is being acked: the fail was too
-     late.  The stream is kept, the snapct behind it is told the
-     stream that answered and the wait is over. */
+     answer arrives while the reset is being acked: it is ignored
+     like data, and the reset goes on. */
   snapld_frag( ctx, FD_SNAPSHOT_MSG_CTRL_INIT_FULL, 0UL, 0UL, NULL );
   after_credit( ctx, NULL, NULL, &busy );
   FD_TEST( ctx->start_sent && test_publish_sig==FD_SNAPSHOT_MSG_CTRL_START );
@@ -851,12 +850,9 @@ test_stream_instance_init( void ) {
   FD_TEST( ctx->fast_boot.stream_slot==200UL && ctx->fast_boot.stream_hash[ 0 ]==0x33 );
   meta->total_sz = 2000UL;
   snapld_frag( ctx, FD_SNAPSHOT_MSG_META, sizeof(*meta), 0UL, NULL );
-  FD_TEST( ctx->state==FD_SNAPCT_STATE_READING_STREAM && ctx->metrics.full.bytes_total==2000UL && ctx->deadline_nanos==LONG_MAX );
-  fwd = fd_chunk_to_laddr_const( ct_out, test_publish_chunk );
-  FD_TEST( test_publish_sig==FD_SNAPSHOT_MSG_STREAM_INIT && test_publish_cnt==published+2UL );
-  FD_TEST( fwd->server.full_slot==200UL && fwd->server.full_hash[ 0 ]==0x33 && fwd->server.incr_slot==FD_SSPEER_SLOT_UNKNOWN );
+  FD_TEST( ctx->state==FD_SNAPCT_STATE_FLUSHING_STREAM_RESET && ctx->deadline_nanos!=LONG_MAX );
   after_credit( ctx, NULL, NULL, &busy );
-  FD_TEST( ctx->state==FD_SNAPCT_STATE_READING_STREAM && test_publish_cnt==published+2UL );
+  FD_TEST( ctx->state==FD_SNAPCT_STATE_FLUSHING_STREAM_RESET && test_publish_cnt==published+1UL );
 
   free( sel );
   free( scratch );

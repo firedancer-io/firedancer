@@ -124,8 +124,8 @@ handle_control_frag( fd_snapdc_tile_t *  ctx,
 
   /* snapld has caught up to the streaming server, but there are still
      more bytes to read.  Forward an empty message to snapin. */
-  if( FD_UNLIKELY( sig==FD_SNAPSHOT_MSG_STREAM_CAUGHT_UP ) ) {
-    if( FD_LIKELY( ctx->state==FD_SNAPSHOT_STATE_PROCESSING ) ) fd_stem_publish( stem, 0UL, sig, 0UL, 0UL, 0UL, 0UL, 0UL );
+  if( FD_UNLIKELY( sig==FD_SNAPSHOT_MSG_STREAM_CAUGHT_UP && ctx->state==FD_SNAPSHOT_STATE_PROCESSING ) ) {
+    fd_stem_publish( stem, 0UL, sig, 0UL, 0UL, 0UL, 0UL, 0UL );
     return;
   }
 
