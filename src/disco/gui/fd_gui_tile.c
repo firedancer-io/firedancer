@@ -89,6 +89,9 @@ FD_IMPORT_BINARY( firedancer_svg, "book/public/fire.svg" );
 #define FD_HTTP_SERVER_GUI_MAX_WS_RECV_FRAME_LEN 65536
 #define FD_HTTP_SERVER_GUI_MAX_WS_SEND_FRAME_CNT 8192
 
+/* Minimum time between accepted websocket upgrades */
+#define FD_GUI_WS_UPGRADE_INTERVAL_NANOS (250L*1000L*1000L)
+
 #define FD_GUI_TIMELINE_RAW_RESPONSE_MAX (32UL<<20)
 FD_STATIC_ASSERT( FD_GUI_TIMELINE_QUERY_SHRED_MAX*56UL+4096UL<=FD_GUI_TIMELINE_RAW_RESPONSE_MAX, shred_response_bound );
 /* Agg shreds has five numeric arrays: four counts and slot_duration.
@@ -151,6 +154,8 @@ typedef struct {
 
   ulong in_cnt;
   ulong idle_cnt;
+
+  long last_ws_upgrade_nanos;
 
   long deadline_ticks;
 
@@ -311,9 +316,10 @@ before_credit( fd_gui_ctx_t *      ctx,
                fd_stem_context_t * stem,
                int *               charge_busy ) {
   ctx->idle_cnt++;
-  int due = stem->now>=ctx->deadline_ticks;
-  if( FD_LIKELY( ctx->idle_cnt<2UL*ctx->in_cnt && !due ) ) return;
-  ctx->idle_cnt = 0UL;
+  int idle = ctx->idle_cnt>=2UL*ctx->in_cnt;
+  int due  = stem->now>=ctx->deadline_ticks;
+  if( FD_LIKELY( !idle && !due ) ) return;
+  if( FD_LIKELY( idle ) ) ctx->idle_cnt = 0UL;
 
   int charge_busy_server = 0;
   long now = fd_clock_tile_now( ctx->clock );
@@ -323,8 +329,8 @@ before_credit( fd_gui_ctx_t *      ctx,
      a reliable consumer of hot links; unbounded fd work here would
      backpressure replay): EPOLL_CTL_MOD re-polls the inner set
      immediately, so leftover or raced readiness re-fires the outer
-     set; servicing resumes when the idle/deadline gate above allows it. */
-  if( FD_UNLIKELY( fd_fseq_query( ctx->waker_fseq )==1UL ) ) {
+     set; servicing resumes on the next idle pass. */
+  if( FD_UNLIKELY( idle && fd_fseq_query( ctx->waker_fseq )==1UL ) ) {
     fd_fseq_update( ctx->waker_fseq, 0UL );
     /* 8 matches a browser's per-host parallel connection budget */
     charge_busy_server = fd_http_server_epoll_poll( ctx->gui_server, 8UL );
@@ -660,6 +666,18 @@ gui_http_request( fd_http_server_request_t const * request ) {
   }
 
   if( FD_LIKELY( !strcmp( request->path, "/websocket" ) ) ) {
+    /* Rate limit websocket upgrades so a reconnect loop cannot keep
+       the tile busy and backpressure replay. */
+    if( FD_LIKELY( request->headers.upgrade_websocket ) ) {
+      fd_gui_ctx_t * ctx = (fd_gui_ctx_t *)request->ctx;
+      long now = fd_clock_tile_now( ctx->clock );
+      if( FD_UNLIKELY( now-ctx->last_ws_upgrade_nanos<FD_GUI_WS_UPGRADE_INTERVAL_NANOS ) ) {
+        return (fd_http_server_response_t){
+          .status = 503,
+        };
+      }
+      ctx->last_ws_upgrade_nanos = now;
+    }
     return (fd_http_server_response_t){
       .status            = 200,
       .upgrade_websocket = 1,
@@ -975,6 +993,7 @@ unprivileged_init( fd_topo_t const *      topo,
   FD_TEST( ctx->waker_fseq );
 
   ctx->idle_cnt       = 0UL;
+  ctx->last_ws_upgrade_nanos = LONG_MIN/2L;
   deadline_update( ctx, fd_clock_tile_now( ctx->clock ) );
   FD_TEST( tile->in_cnt<=sizeof(ctx->in)/sizeof(ctx->in[0]) );
   ctx->in_cnt = tile->in_cnt;
