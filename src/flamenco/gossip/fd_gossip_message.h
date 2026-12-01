@@ -73,10 +73,10 @@
    * exceptions:
      - Contact Info outset (AKA instance creation wallclock) is encoded
        in micros */
-#define FD_NANOSEC_TO_MILLI(_ts_) ((long)(_ts_/1000000))
-#define FD_MILLI_TO_NANOSEC(_ts_) ((long)(_ts_*1000000))
-#define FD_NANOSEC_TO_MICRO(_ts_) ((long)(_ts_/1000))
-#define FD_MICRO_TO_NANOSEC(_ts_) ((long)(_ts_*1000))
+#define FD_NANOSEC_TO_MILLI(_ts_) ((long)((_ts_)/1000000))
+#define FD_MILLI_TO_NANOSEC(_ts_) ((long)((_ts_)*1000000))
+#define FD_NANOSEC_TO_MICRO(_ts_) ((long)((_ts_)/1000))
+#define FD_MICRO_TO_NANOSEC(_ts_) ((long)((_ts_)*1000))
 
 #define FD_GOSSIP_UPDATE_TAG_CONTACT_INFO        (0)
 #define FD_GOSSIP_UPDATE_TAG_CONTACT_INFO_REMOVE (1)
