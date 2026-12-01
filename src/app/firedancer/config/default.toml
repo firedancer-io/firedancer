@@ -483,7 +483,7 @@ telemetry = true
     # the validator crashes while another snapshot is still being
     # created.
     max_full_snapshots_to_keep = 2
-    max_incremental_snapshots_to_keep = 2
+    max_incremental_snapshots_to_keep = 4
 
     # Controls how many times the validator will retry loading a full or
     # incremental snapshot before aborting.  Reasons for retrying a
