@@ -467,6 +467,7 @@ fd_config_to_json( fd_config_t const * config,
     jw_obj_close( &w );
 
     jw_obj_open( &w, "iavf" );
+      jw_ulong( &w, "vf_index",      config->net.iavf.vf_index );
       jw_ulong( &w, "rx_queue_size", config->net.iavf.rx_queue_size );
       jw_ulong( &w, "tx_queue_size", config->net.iavf.tx_queue_size );
     jw_obj_close( &w );
