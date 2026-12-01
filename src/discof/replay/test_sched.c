@@ -1306,7 +1306,7 @@ complete_task( fd_sched_t *      sched,
       FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_BLOCK_END, ULONG_MAX, ULONG_MAX, NULL ) );
       break;
     case FD_SCHED_TT_TXN_SIGVERIFY:
-      FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_TXN_SIGVERIFY, task->txn_sigverify->txn_idx, task->txn_sigverify->exec_idx, NULL ) );
+      FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_TXN_SIGVERIFY, ULONG_MAX, task->txn_sigverify->exec_idx, NULL ) );
       break;
     case FD_SCHED_TT_POH_HASH: {
       fd_execrp_poh_hash_done_msg_t msg[ 1 ];
