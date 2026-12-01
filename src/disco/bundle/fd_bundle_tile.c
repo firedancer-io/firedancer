@@ -42,16 +42,27 @@ FD_STATIC_ASSERT( FD_BUNDLE_STATE_SLEEPING==FD_METRICS_ENUM_BUNDLE_CONN_STATE_V_
 
 FD_FN_CONST static ulong
 scratch_align( void ) {
-  return fd_ulong_max( fd_ulong_max( alignof(fd_bundle_tile_t), alignof(fd_bundle_client_t) ),
-                       fd_grpc_client_align() );
+  return fd_ulong_max( fd_ulong_max( alignof(fd_bundle_tile_t), fd_grpc_client_align() ),
+                       fd_ulong_max( alignof(fd_bundle_client_t),
+                                     fd_ulong_max( alignof(fd_harmonic_client_t), alignof(fd_relayer_client_t) ) ) );
 }
 
 FD_FN_CONST static ulong
 scratch_footprint( fd_topo_tile_t const * tile ) {
   ulong l = FD_LAYOUT_INIT;
-  l = FD_LAYOUT_APPEND( l, alignof(fd_bundle_tile_t),   sizeof(fd_bundle_tile_t)                        );
-  l = FD_LAYOUT_APPEND( l, alignof(fd_bundle_client_t), sizeof(fd_bundle_client_t)                      );
-  l = FD_LAYOUT_APPEND( l, fd_grpc_client_align(),      fd_grpc_client_footprint( tile->bundle.buf_sz ) );
+  l = FD_LAYOUT_APPEND( l, alignof(fd_bundle_tile_t), sizeof(fd_bundle_tile_t) );
+  if( tile->bundle.bundle_url_len ) {
+    l = FD_LAYOUT_APPEND( l, alignof(fd_bundle_client_t), sizeof(fd_bundle_client_t) );
+    l = FD_LAYOUT_APPEND( l, fd_grpc_client_align(),      fd_grpc_client_footprint( tile->bundle.buf_sz ) );
+  }
+  if( tile->bundle.block_engine_url_len && tile->bundle.block_engine_protocol==FD_BUNDLE_PROTOCOL_HARMONIC ) {
+    l = FD_LAYOUT_APPEND( l, alignof(fd_harmonic_client_t), sizeof(fd_harmonic_client_t) );
+    l = FD_LAYOUT_APPEND( l, fd_grpc_client_align(),        fd_grpc_client_footprint( tile->bundle.buf_sz ) );
+  }
+  if( tile->bundle.relayer_url_len ) {
+    l = FD_LAYOUT_APPEND( l, alignof(fd_relayer_client_t),  sizeof(fd_relayer_client_t) );
+    l = FD_LAYOUT_APPEND( l, fd_grpc_client_align(),        fd_grpc_client_footprint( tile->bundle.buf_sz ) );
+  }
   return FD_LAYOUT_FINI( l, scratch_align() );
 }
 
@@ -96,13 +107,22 @@ fd_bundle_tile_maybe_sleep( fd_bundle_tile_t * ctx, long now_ns ) {
 
 int
 fd_bundle_tile_status( fd_bundle_tile_t const * ctx ) {
-  return ctx->jito ? fd_bundle_client_status( ctx->jito ) : FD_BUNDLE_STATE_DISCONNECTED;
+  int any    = 0;
+  int status = FD_BUNDLE_STATE_CONNECTED;
+  if( ctx->jito     ) { any = 1; status = fd_int_min( status, fd_bundle_client_status  ( ctx->jito     ) ); }
+  if( ctx->harmonic ) { any = 1; status = fd_int_min( status, fd_harmonic_client_status( ctx->harmonic ) ); }
+  if( ctx->relayer  ) { any = 1; status = fd_int_min( status, fd_relayer_client_status ( ctx->relayer  ) ); }
+  return any ? status : FD_BUNDLE_STATE_DISCONNECTED;
 }
 
 long
 fd_bundle_tile_next_deadline( fd_bundle_tile_t const * ctx,
                               long                     now ) {
-  return ctx->jito ? fd_bundle_client_next_deadline( ctx->jito, now ) : LONG_MAX;
+  long deadline = LONG_MAX;
+  if( ctx->jito     ) deadline = fd_long_min( deadline, fd_bundle_client_next_deadline  ( ctx->jito,     now ) );
+  if( ctx->harmonic ) deadline = fd_long_min( deadline, fd_harmonic_client_next_deadline( ctx->harmonic, now ) );
+  if( ctx->relayer  ) deadline = fd_long_min( deadline, fd_relayer_client_next_deadline ( ctx->relayer,  now ) );
+  return deadline;
 }
 
 static void
@@ -126,7 +146,10 @@ fd_bundle_tile_log_status( fd_bundle_tile_t * ctx ) {
 void
 fd_bundle_tile_step( fd_bundle_tile_t * ctx,
                      int *              charge_busy ) {
-  if( ctx->jito ) fd_bundle_client_step( ctx->jito, charge_busy );
+  /* Step the block builder first for priority on verify_out credits */
+  if( ctx->harmonic ) fd_harmonic_client_step( ctx->harmonic, charge_busy );
+  if( ctx->jito     ) fd_bundle_client_step  ( ctx->jito,     charge_busy );
+  if( ctx->relayer  ) fd_relayer_client_step ( ctx->relayer,  charge_busy );
   fd_bundle_tile_log_status( ctx );
 }
 
@@ -142,10 +165,13 @@ metrics_write( fd_bundle_tile_t * ctx ) {
   FD_MCNT_SET  ( BUNDLE, CLIENT_FAILED_NO_FEE_INFO, ctx->metrics.missing_builder_info_fail_cnt );
   FD_MCNT_SET  ( BUNDLE, TXN_BUFFER_FULL_DROPPED,   ctx->metrics.backpressure_drop_cnt         );
 
-  if( ctx->jito ) {
-    FD_MGAUGE_SET( BUNDLE, LAST_RTT_NANOS,      (ulong)ctx->jito->grpc.rtt->latest_rtt   );
-    FD_MGAUGE_SET( BUNDLE, RTT_SMOOTHED_NANOS,  (ulong)ctx->jito->grpc.rtt->smoothed_rtt );
-    FD_MGAUGE_SET( BUNDLE, RTT_DEVIATION_NANOS, (ulong)ctx->jito->grpc.rtt->var_rtt      );
+  fd_rtt_estimate_t const * rtt = ctx->harmonic ? ctx->harmonic->grpc.rtt
+                                : ctx->jito     ? ctx->jito->grpc.rtt
+                                :                 NULL;
+  if( rtt ) {
+    FD_MGAUGE_SET( BUNDLE, LAST_RTT_NANOS,      (ulong)rtt->latest_rtt   );
+    FD_MGAUGE_SET( BUNDLE, RTT_SMOOTHED_NANOS,  (ulong)rtt->smoothed_rtt );
+    FD_MGAUGE_SET( BUNDLE, RTT_DEVIATION_NANOS, (ulong)rtt->var_rtt      );
   }
 
   FD_MHIST_COPY( BUNDLE, MESSAGE_RX_DELAY_NANOS, ctx->metrics.msg_rx_delay );
@@ -164,7 +190,6 @@ metrics_write( fd_bundle_tile_t * ctx ) {
   if( FD_UNLIKELY( ctx->sleep_mode ) ) state = FD_BUNDLE_STATE_SLEEPING;
 
   FD_MGAUGE_SET( BUNDLE, CONN_STATE, state );
-  ctx->bundle_status_recent = (uchar)state;
 }
 
 void
@@ -186,15 +211,21 @@ fd_bundle_tile_housekeeping( fd_bundle_tile_t * ctx ) {
       if( ctx->jito->grpc.sock.fd>=0 ) fd_bundle_client_reset( ctx->jito );
       fd_memcpy( ctx->jito->auther.pubkey, ctx->keyswitch->bytes, 32UL );
     }
+    if( ctx->harmonic ) {
+      if( ctx->harmonic->grpc.sock.fd>=0 ) fd_harmonic_client_reset( ctx->harmonic );
+      fd_memcpy( ctx->harmonic->auther.pubkey, ctx->keyswitch->bytes, 32UL );
+    }
+    if( ctx->relayer ) {
+      if( ctx->relayer->grpc.sock.fd>=0 ) fd_relayer_client_reset( ctx->relayer );
+      fd_memcpy( ctx->relayer->auther.pubkey, ctx->keyswitch->bytes, 32UL );
+    }
     fd_keyswitch_state( ctx->keyswitch, FD_KEYSWITCH_STATE_COMPLETED );
   }
 
   if( FD_UNLIKELY( fd_keyswitch_state_query( ctx->keyswitch )==FD_KEYSWITCH_STATE_UNHALT_PENDING ) ) {
-    if( ctx->jito ) {
-      if( ctx->jito->grpc.sock.fd>=0 ) ctx->jito->grpc.defer_reset = 1;
-      ctx->jito->grpc.sock.backoff_until = 0;
-      ctx->jito->grpc.sock.backoff_iter  = 0;
-    }
+    if( ctx->jito     ) { if( ctx->jito->grpc.sock.fd>=0     ) ctx->jito->grpc.defer_reset     = 1; ctx->jito->grpc.sock.backoff_until     = 0; ctx->jito->grpc.sock.backoff_iter     = 0; }
+    if( ctx->harmonic ) { if( ctx->harmonic->grpc.sock.fd>=0 ) ctx->harmonic->grpc.defer_reset = 1; ctx->harmonic->grpc.sock.backoff_until = 0; ctx->harmonic->grpc.sock.backoff_iter = 0; }
+    if( ctx->relayer  ) { if( ctx->relayer->grpc.sock.fd>=0  ) ctx->relayer->grpc.defer_reset  = 1; ctx->relayer->grpc.sock.backoff_until  = 0; ctx->relayer->grpc.sock.backoff_iter  = 0; }
     ctx->sleep_check_ns     = 0;
     ctx->halt_signing       = 0;
     ctx->next_step_deadline = 0L; /* the socket was closed outside a step: step now */
@@ -202,12 +233,15 @@ fd_bundle_tile_housekeeping( fd_bundle_tile_t * ctx ) {
   }
 
   fd_bundle_tile_maybe_sleep( ctx, now_ns );
+  ctx->bundle_status_check = 1;
 
-  int const active = 0;
+  int const active = fd_bundle_tile_builder_active( ctx );
   if( ctx->active_fseq && FD_UNLIKELY( fd_fseq_query( ctx->active_fseq )!=(ulong)active ) ) fd_fseq_update( ctx->active_fseq, (ulong)active );
 
   fd_bundle_tpu_t         tpu    = {0};
   fd_bundle_shred_dests_t shreds = {0};
+  if( ctx->relayer  && fd_relayer_client_status ( ctx->relayer  )==FD_BUNDLE_STATE_CONNECTED ) tpu    = ctx->relayer->tpu;
+  if( ctx->harmonic && fd_harmonic_client_status( ctx->harmonic )==FD_BUNDLE_STATE_CONNECTED ) shreds = ctx->harmonic->shreds;
   if( FD_UNLIKELY( memcmp( &tpu, &ctx->tpu_advertised, sizeof(fd_bundle_tpu_t) ) ) ) {
     ctx->tpu_advertised = tpu;
     ctx->tpu_dirty      = 1;
@@ -218,16 +252,21 @@ fd_bundle_tile_housekeeping( fd_bundle_tile_t * ctx ) {
   }
 }
 
-static void
+static int
 fd_bundle_tile_publish_block_engine_update( fd_bundle_tile_t *  ctx,
                                             fd_stem_context_t * stem ) {
-  fd_bundle_block_engine_update_t * update =
-      fd_chunk_to_laddr( ctx->plugin_out.mem, ctx->plugin_out.chunk );
-  memset( update, 0, sizeof(fd_bundle_block_engine_update_t) );
+  fd_bundle_grpc_t const * grpc;
+  char const *             name;
+  int                      status;
+  if(      ctx->harmonic ) { grpc = &ctx->harmonic->grpc; name = "harmonic"; status = fd_harmonic_client_status( ctx->harmonic ); }
+  else if( ctx->jito     ) { grpc = &ctx->jito->grpc;     name = "jito";     status = fd_bundle_client_status  ( ctx->jito     ); }
+  else return 0;
+  if( ctx->sleep_mode ) status = FD_BUNDLE_STATE_SLEEPING;
+  if( FD_LIKELY( status==ctx->bundle_status_plugin ) ) return 0;
 
-  if( FD_UNLIKELY( !ctx->jito ) ) return;
-  fd_bundle_grpc_t const * grpc = &ctx->jito->grpc;
-  fd_cstr_ncpy( update->name, "jito", sizeof(update->name) );
+  fd_bundle_block_engine_update_t * update = fd_chunk_to_laddr( ctx->plugin_out.mem, ctx->plugin_out.chunk );
+  memset( update, 0, sizeof(fd_bundle_block_engine_update_t) );
+  fd_cstr_ncpy( update->name, name, sizeof(update->name) );
 
   FD_TEST( fd_cstr_printf_check( update->url, sizeof(update->url), NULL,
                                 "%s://%.*s:%u",
@@ -245,7 +284,7 @@ fd_bundle_tile_publish_block_engine_update( fd_bundle_tile_t *  ctx,
   fd_stem_publish(
       stem,
       ctx->plugin_out.idx,
-      (ulong)ctx->bundle_status_recent,
+      (ulong)status,
       ctx->plugin_out.chunk,
       sizeof(fd_bundle_block_engine_update_t),
       0UL, /* ctl */
@@ -253,6 +292,8 @@ fd_bundle_tile_publish_block_engine_update( fd_bundle_tile_t *  ctx,
       tspub
   );
   ctx->plugin_out.chunk = fd_dcache_compact_next( ctx->plugin_out.chunk, sizeof(fd_bundle_block_engine_update_t), ctx->plugin_out.chunk0, ctx->plugin_out.wmark );
+  ctx->bundle_status_plugin = (uchar)status;
+  return 1;
 }
 
 static void
@@ -306,7 +347,11 @@ after_frag( fd_bundle_tile_t *  ctx,
 
   int kind = ctx->in[ in_idx ].kind;
   if( FD_UNLIKELY( kind==IN_KIND_PACK_LEADER ) ) {
+    int const new_slot = ctx->leader_state_staged->slot!=ctx->leader_state->slot;
     *ctx->leader_state = *ctx->leader_state_staged;
+    if( ctx->harmonic && fd_harmonic_client_leader_update( ctx->harmonic, new_slot ) ) {
+      ctx->next_step_deadline = 0L;
+    }
     return;
   }
 
@@ -332,11 +377,22 @@ before_credit( fd_bundle_tile_t *  ctx,
   }
 
   if( FD_UNLIKELY( ctx->halt_signing || ctx->sleep_mode ) ) {
-    if( ctx->sleep_mode && ctx->jito && ctx->jito->grpc.sock.fd>=0 ) {
-      fd_bundle_client_reset( ctx->jito );
-      /* Override backoff so we don't treat this as an error */
-      ctx->jito->grpc.sock.backoff_until = 0;
-      ctx->jito->grpc.sock.backoff_iter  = 0;
+    if( ctx->sleep_mode ) {
+      if( ctx->jito && ctx->jito->grpc.sock.fd>=0 ) {
+        fd_bundle_client_reset( ctx->jito );
+        ctx->jito->grpc.sock.backoff_until = 0;
+        ctx->jito->grpc.sock.backoff_iter  = 0;
+      }
+      if( ctx->harmonic && ctx->harmonic->grpc.sock.fd>=0 ) {
+        fd_harmonic_client_reset( ctx->harmonic );
+        ctx->harmonic->grpc.sock.backoff_until = 0;
+        ctx->harmonic->grpc.sock.backoff_iter  = 0;
+      }
+      if( ctx->relayer && ctx->relayer->grpc.sock.fd>=0 ) {
+        fd_relayer_client_reset( ctx->relayer );
+        ctx->relayer->grpc.sock.backoff_until = 0;
+        ctx->relayer->grpc.sock.backoff_iter  = 0;
+      }
     }
     /* The socket is closed so any wake (even one that raced the close)
        is stale: drain it or the stem never parks, and rearm so the next
@@ -369,12 +425,9 @@ after_credit( fd_bundle_tile_t *  ctx,
               int *               charge_busy ) {
   if( FD_UNLIKELY( fd_clock_tile_recal_due( ctx->clock ) ) ) fd_clock_tile_recal( ctx->clock );
 
-  if( ctx->plugin_out.mem ) {
-    if( FD_UNLIKELY( ctx->bundle_status_recent != ctx->bundle_status_plugin ) ) {
-      fd_bundle_tile_publish_block_engine_update( ctx, stem );
-      ctx->bundle_status_plugin = (uchar)ctx->bundle_status_recent;
-      *charge_busy = 1;
-    }
+  if( FD_UNLIKELY( ctx->plugin_out.mem && ctx->bundle_status_check ) ) {
+    ctx->bundle_status_check = 0;
+    if( fd_bundle_tile_publish_block_engine_update( ctx, stem ) ) *charge_busy = 1;
   }
 
   if( FD_UNLIKELY( ctx->tpu_dirty ) && ctx->tpu_out.mem ) {
@@ -516,7 +569,10 @@ fd_bundle_tile_init_tls( fd_bundle_tile_t *     ctx,
   fd_chacha_rng_init( ctx->tls_rng, rng_key, FD_CHACHA_RNG_ALGO_CHACHA8 );
   fd_memzero_explicit( rng_key, sizeof(rng_key) );
 
-  if( FD_LIKELY( ctx->jito->grpc.is_ssl ) ) {
+  int is_ssl = ( ctx->jito     && ctx->jito->grpc.is_ssl     ) ||
+               ( ctx->harmonic && ctx->harmonic->grpc.is_ssl ) ||
+               ( ctx->relayer  && ctx->relayer->grpc.is_ssl  );
+  if( FD_LIKELY( is_ssl ) ) {
     if( FD_UNLIKELY( !tile->bundle.tls_cert_verify ) ) {
       FD_LOG_WARNING(( "[tiles.bundle.tls_cert_verify] is disabled.  The block engine "
                        "certificate will not be verified.  This is insecure." ));
@@ -528,7 +584,9 @@ fd_bundle_tile_init_tls( fd_bundle_tile_t *     ctx,
     }
   }
 
-  fd_bundle_tile_init_grpc_tls( ctx, &ctx->jito->grpc, !!tile->bundle.tls_cert_verify );
+  if( ctx->jito     ) fd_bundle_tile_init_grpc_tls( ctx, &ctx->jito->grpc,     !!tile->bundle.tls_cert_verify );
+  if( ctx->harmonic ) fd_bundle_tile_init_grpc_tls( ctx, &ctx->harmonic->grpc, !!tile->bundle.tls_cert_verify );
+  if( ctx->relayer  ) fd_bundle_tile_init_grpc_tls( ctx, &ctx->relayer->grpc,  !!tile->bundle.tls_cert_verify );
 }
 
 static void
@@ -536,31 +594,41 @@ privileged_init( fd_topo_t const *      topo,
                  fd_topo_tile_t const * tile ) {
   void * scratch = fd_topo_obj_laddr( topo, tile->tile_obj_id );
 
-  if( FD_UNLIKELY( tile->bundle.block_engine_url_len ) ) {
-    FD_LOG_ERR(( "[tiles.bundle.block_engine.url] is not supported yet" ));
+  int const has_jito     = !!tile->bundle.bundle_url_len;
+  int const has_harmonic = tile->bundle.block_engine_url_len && tile->bundle.block_engine_protocol==FD_BUNDLE_PROTOCOL_HARMONIC;
+  int const has_relayer  = !!tile->bundle.relayer_url_len;
+  if( FD_UNLIKELY( tile->bundle.block_engine_url_len && !has_harmonic ) ) {
+    FD_LOG_ERR(( "[tiles.bundle.block_engine.url] protocol %d is not supported yet", tile->bundle.block_engine_protocol ));
   }
-  if( FD_UNLIKELY( !tile->bundle.bundle_url_len ) ) {
+  if( FD_UNLIKELY( !has_jito && !has_harmonic ) ) {
     FD_LOG_ERR(( "No bundle or block engine configured: set [tiles.bundle.bundle_url] or [tiles.bundle.block_engine.url]" ));
   }
+
   FD_SCRATCH_ALLOC_INIT( l, scratch );
-  fd_bundle_tile_t *   ctx      = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_bundle_tile_t),   sizeof(fd_bundle_tile_t)                        );
-  fd_bundle_client_t * jito     = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_bundle_client_t), sizeof(fd_bundle_client_t)                      );
-  void *               grpc_mem = FD_SCRATCH_ALLOC_APPEND( l, fd_grpc_client_align(),      fd_grpc_client_footprint( tile->bundle.buf_sz ) );
+  fd_bundle_tile_t *     ctx          = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_bundle_tile_t), sizeof(fd_bundle_tile_t) );
+  fd_bundle_client_t *   jito         = has_jito     ? FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_bundle_client_t),   sizeof(fd_bundle_client_t) ) : NULL;
+  void *                 jito_mem     = has_jito     ? FD_SCRATCH_ALLOC_APPEND( l, fd_grpc_client_align(),        fd_grpc_client_footprint( tile->bundle.buf_sz ) ) : NULL;
+  fd_harmonic_client_t * harmonic     = has_harmonic ? FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_harmonic_client_t), sizeof(fd_harmonic_client_t) ) : NULL;
+  void *                 harmonic_mem = has_harmonic ? FD_SCRATCH_ALLOC_APPEND( l, fd_grpc_client_align(),        fd_grpc_client_footprint( tile->bundle.buf_sz ) ) : NULL;
+  fd_relayer_client_t *  relayer      = has_relayer  ? FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_relayer_client_t),  sizeof(fd_relayer_client_t) ) : NULL;
+  void *                 relayer_mem  = has_relayer  ? FD_SCRATCH_ALLOC_APPEND( l, fd_grpc_client_align(),        fd_grpc_client_footprint( tile->bundle.buf_sz ) ) : NULL;
 
   ulong scratch_top = FD_SCRATCH_ALLOC_FINI( l, scratch_align() );
   if( FD_UNLIKELY( scratch_top > (ulong)scratch + scratch_footprint( tile ) ) )
     FD_LOG_ERR(( "scratch overflow %lu %lu %lu", scratch_top - (ulong)scratch - scratch_footprint( tile ), scratch_top, (ulong)scratch + scratch_footprint( tile ) ));
 
-  memset( ctx,  0, sizeof(fd_bundle_tile_t)   );
-  memset( jito, 0, sizeof(fd_bundle_client_t) );
-  ctx->jito             = jito;
+  memset( ctx, 0, sizeof(fd_bundle_tile_t) );
+  if( jito     ) memset( jito,     0, sizeof(fd_bundle_client_t)   );
+  if( harmonic ) memset( harmonic, 0, sizeof(fd_harmonic_client_t) );
+  if( relayer  ) memset( relayer,  0, sizeof(fd_relayer_client_t)  );
   ctx->grpc_buf_max     = tile->bundle.buf_sz;
   ctx->waker_client_idx = tile->waker_client_idx;
+  ctx->jito             = jito;
+  ctx->harmonic         = harmonic;
+  ctx->relayer          = relayer;
 
   uchar const * public_key = fd_keyload_load( tile->bundle.identity_key_path, 1 /* public key only */ );
   fd_memcpy( ctx->identity_pubkey, public_key, 32UL );
-  fd_bundle_auther_init( &ctx->jito->auther );
-  fd_memcpy( ctx->jito->auther.pubkey, public_key, 32UL );
 
   ctx->keylog_fd = -1;
 
@@ -571,10 +639,29 @@ privileged_init( fd_topo_t const *      topo,
     }
   }
 
-  fd_bundle_tile_init_grpc_endpoint( ctx, &ctx->jito->grpc, grpc_mem,
-                                     tile->bundle.bundle_url, tile->bundle.bundle_url_len,
-                                     tile->bundle.sni, tile->bundle.sni_len,
-                                     "[tiles.bundle.bundle_url]" );
+  if( has_jito ) {
+    fd_bundle_auther_init( &ctx->jito->auther );
+    fd_memcpy( ctx->jito->auther.pubkey, public_key, 32UL );
+    fd_bundle_tile_init_grpc_endpoint( ctx, &ctx->jito->grpc, jito_mem,
+                                       tile->bundle.bundle_url, tile->bundle.bundle_url_len,
+                                       tile->bundle.sni, tile->bundle.sni_len,
+                                       "[tiles.bundle.bundle_url]" );
+  }
+  if( has_harmonic ) {
+    harmonic->strategy = tile->bundle.strategy;
+    fd_bundle_auther_init( &harmonic->auther );
+    fd_memcpy( harmonic->auther.pubkey, public_key, 32UL );
+    fd_bundle_tile_init_grpc_endpoint( ctx, &harmonic->grpc, harmonic_mem,
+                                       tile->bundle.block_engine_url, tile->bundle.block_engine_url_len,
+                                       "", 0UL, "[tiles.bundle.block_engine.url]" );
+  }
+  if( has_relayer ) {
+    fd_bundle_auther_init( &relayer->auther );
+    fd_memcpy( relayer->auther.pubkey, public_key, 32UL );
+    fd_bundle_tile_init_grpc_endpoint( ctx, &relayer->grpc, relayer_mem,
+                                       tile->bundle.relayer_url, tile->bundle.relayer_url_len,
+                                       "", 0UL, "[tiles.bundle.block_engine.harmonic.relayer_url]" );
+  }
 
   /* Initialize native TLS before seccomp (reads CA certs from disk) */
   fd_bundle_tile_init_tls( ctx, tile );
@@ -695,8 +782,8 @@ unprivileged_init( fd_topo_t const *      topo,
   /* Set idle ping timer */
   ctx->keepalive_interval = (long)tile->bundle.keepalive_interval_nanos;
 
-  ctx->bundle_status_plugin = 127;
-  ctx->bundle_status_recent = (uchar)FD_BUNDLE_STATE_DISCONNECTED;
+  ctx->bundle_status_plugin = UCHAR_MAX;
+  ctx->bundle_status_check  = 1;
   ctx->last_bundle_status_log_nanos = fd_log_wallclock();
 
   FD_TEST( tile->in_cnt<=sizeof(ctx->in)/sizeof(ctx->in[0]) );
@@ -726,15 +813,33 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->sleep_check_ns     = 0;
   ctx->halt_signing       = 0;
 
-  fd_bundle_grpc_t * jito_grpc = &ctx->jito->grpc;
-  jito_grpc->grpc_client = fd_grpc_client_new( jito_grpc->grpc_client_mem, &fd_bundle_client_grpc_callbacks,
-                                               jito_grpc->grpc_metrics, ctx->jito, ctx->grpc_buf_max, ctx->map_seed );
-  if( FD_UNLIKELY( !jito_grpc->grpc_client ) ) {
-    FD_LOG_CRIT(( "fd_grpc_client_new failed" )); /* unreachable */
+  if( ctx->jito ) {
+    fd_bundle_grpc_t * g = &ctx->jito->grpc;
+    g->grpc_client = fd_grpc_client_new( g->grpc_client_mem, &fd_bundle_client_grpc_callbacks,
+                                         g->grpc_metrics, ctx->jito, ctx->grpc_buf_max, ctx->map_seed );
+    FD_TEST( g->grpc_client );
+    fd_grpc_client_set_version( g->grpc_client, fd_version_cstr, strlen( fd_version_cstr ) );
+    fd_grpc_client_set_authority( g->grpc_client, g->server_sni, g->server_sni_len, g->sock.server_tcp_port );
+    fd_grpc_client_set_https( g->grpc_client, g->is_ssl );
   }
-  fd_grpc_client_set_version( jito_grpc->grpc_client, fd_version_cstr, strlen( fd_version_cstr ) );
-  fd_grpc_client_set_authority( jito_grpc->grpc_client, jito_grpc->server_sni, jito_grpc->server_sni_len, jito_grpc->sock.server_tcp_port );
-  fd_grpc_client_set_https( jito_grpc->grpc_client, jito_grpc->is_ssl );
+  if( ctx->harmonic ) {
+    fd_bundle_grpc_t * g = &ctx->harmonic->grpc;
+    g->grpc_client = fd_grpc_client_new( g->grpc_client_mem, &fd_harmonic_client_grpc_callbacks,
+                                         g->grpc_metrics, ctx->harmonic, ctx->grpc_buf_max, ctx->map_seed );
+    FD_TEST( g->grpc_client );
+    fd_grpc_client_set_version( g->grpc_client, fd_version_cstr, strlen( fd_version_cstr ) );
+    fd_grpc_client_set_authority( g->grpc_client, g->server_sni, g->server_sni_len, g->sock.server_tcp_port );
+    fd_grpc_client_set_https( g->grpc_client, g->is_ssl );
+  }
+  if( ctx->relayer ) {
+    fd_bundle_grpc_t * g = &ctx->relayer->grpc;
+    g->grpc_client = fd_grpc_client_new( g->grpc_client_mem, &fd_relayer_client_grpc_callbacks,
+                                         g->grpc_metrics, ctx->relayer, ctx->grpc_buf_max, ctx->map_seed );
+    FD_TEST( g->grpc_client );
+    fd_grpc_client_set_version( g->grpc_client, fd_version_cstr, strlen( fd_version_cstr ) );
+    fd_grpc_client_set_authority( g->grpc_client, g->server_sni, g->server_sni_len, g->sock.server_tcp_port );
+    fd_grpc_client_set_https( g->grpc_client, g->is_ssl );
+  }
 
   fd_histf_new( ctx->metrics.msg_rx_delay,
       FD_MHIST_MIN( BUNDLE, MESSAGE_RX_DELAY_NANOS ),

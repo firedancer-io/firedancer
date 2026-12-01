@@ -13,6 +13,7 @@
 #include "../../waltz/http/fd_url.h"
 #include "../../waltz/resolv/fd_netdb.h"
 #include "../../waltz/fd_rtt_est.h"
+#include "../../ballet/pb/fd_pb_tokenize.h"
 #include "../../util/hist/fd_histf.h"
 
 #define FD_BUNDLE_CLIENT_MAX_TXN_PER_BUNDLE (5UL)
@@ -132,6 +133,51 @@ struct fd_bundle_client {
 
 typedef struct fd_bundle_client fd_bundle_client_t;
 
+/* fd_harmonic_client_t is a single-connection Harmonic block builder
+   client (SubscribePackets, SubscribeBundles2, SubscribeBlocks2,
+   SetStrategy, SubmitLeaderWindowInfo, GetBlockEngineEndpoints). */
+
+struct fd_harmonic_client {
+  fd_bundle_grpc_t    grpc;
+  fd_bundle_auther_t  auther;
+  fd_bundle_builder_t builder;
+
+  int   strategy; /* FD_BUNDLE_STRATEGY_*, kept across reconnects */
+  uchar packets_live   : 1;
+  uchar packets_wait   : 1;
+  uchar bundles_live   : 1;
+  uchar bundles_wait   : 1;
+  uchar blocks_live    : 1;
+  uchar blocks_wait    : 1;
+  uchar strategy_set   : 1;
+  uchar strategy_wait  : 1;
+  uchar endpoints_sent : 1;
+  uchar leader_pending : 1;
+  uchar block_lost     : 1;
+
+  fd_bundle_shred_dests_t shreds; /* kept across reconnects */
+};
+
+typedef struct fd_harmonic_client fd_harmonic_client_t;
+
+/* fd_relayer_client_t is a single-connection Harmonic relayer client
+   (relayer.Relayer/{SubscribePackets,GetTpuConfigs}). */
+
+struct fd_relayer_client {
+  fd_bundle_grpc_t   grpc;
+  fd_bundle_auther_t auther;
+
+  uchar packets_live : 1;
+  uchar packets_wait : 1;
+  uchar tpu_avail    : 1;
+  uchar tpu_wait     : 1;
+  long  tpu_next;
+
+  fd_bundle_tpu_t tpu; /* kept across reconnects */
+};
+
+typedef struct fd_relayer_client fd_relayer_client_t;
+
 /* fd_bundle_tile_t is the context object provided to callbacks from
    stem, and owns shared tile resources and client instances. */
 
@@ -165,8 +211,10 @@ struct fd_bundle_tile {
   /* Validator identity, copied into each auther on init and keyswitch */
   uchar identity_pubkey[ 32 ];
 
-  /* Client instances */
-  fd_bundle_client_t * jito;
+  /* Client instances (NULL unless configured) */
+  fd_bundle_client_t   * jito;
+  fd_harmonic_client_t * harmonic;
+  fd_relayer_client_t  * relayer;
 
   /* Bundle state */
   ulong bundle_seq;
@@ -200,8 +248,8 @@ struct fd_bundle_tile {
   fd_bundle_out_ctx_t     shred_out;
 
   /* Check engine light */
-  uchar bundle_status_recent;  /* most recently observed 'check engine light' */
-  uchar bundle_status_plugin;  /* last 'plugin' update written */
+  uchar bundle_status_check;  /* recheck the named engine on the next output credit */
+  uchar bundle_status_plugin; /* last state published for that engine, UCHAR_MAX if none */
   uchar bundle_status_logged;
   long  last_bundle_status_log_nanos;
 
@@ -235,6 +283,12 @@ struct fd_bundle_tile {
 #define FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets            4
 #define FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles            5
 #define FD_BUNDLE_CLIENT_REQ_Bundle_GetBlockBuilderFeeInfo      6
+#define FD_BUNDLE_CLIENT_REQ_Bundle_GetBlockEngineEndpoints     7
+#define FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBlocks             8
+#define FD_BUNDLE_CLIENT_REQ_Bundle_SetStrategy                 9
+#define FD_BUNDLE_CLIENT_REQ_Bundle_SubmitLeaderWindowInfo      10
+#define FD_BUNDLE_CLIENT_REQ_Relayer_SubscribePackets           11
+#define FD_BUNDLE_CLIENT_REQ_Relayer_GetTpuConfigs              12
 
 FD_PROTOTYPES_BEGIN
 
@@ -322,6 +376,19 @@ fd_bundle_grpc_start_req( fd_bundle_grpc_t * grpc,
                           int                is_streaming,
                           int                deadline_kind );
 
+void fd_bundle_grpc_on_conn_dead( fd_bundle_grpc_t * grpc, uint h2_err, int closed_by );
+void fd_bundle_grpc_on_ping_ack ( fd_bundle_grpc_t * grpc );
+
+/* Shared Jito/Harmonic/Relayer protobuf decoders (fd_bundle_client.c) */
+
+void fd_bundle_handle_bundle_batch    ( fd_bundle_tile_t * ctx, fd_bundle_builder_t const * builder, uint default_ip4, fd_pb_inbuf_t in, ulong cr_reserve );
+void fd_bundle_handle_packet_batch    ( fd_bundle_tile_t * ctx, fd_pb_inbuf_t in, uint batch_field, ulong cr_reserve );
+void fd_bundle_handle_builder_fee_info( fd_bundle_tile_t * ctx, fd_bundle_builder_t * builder, fd_pb_inbuf_t in );
+int  fd_bundle_pb_varint              ( fd_pb_inbuf_t in, uint field_id, ulong *         out );
+int  fd_bundle_pb_submsg              ( fd_pb_inbuf_t in, uint field_id, fd_pb_inbuf_t * out );
+int  fd_bundle_pb_cstr                ( fd_pb_inbuf_t in, uint field_id, char * out, ulong out_max );
+int  fd_bundle_decode_socket          ( fd_pb_inbuf_t in, uint * ip4, ushort * port );
+
 /* Stack-local bundle accumulator shared across protocol decoders. */
 
 struct fd_bundle_batch {
@@ -378,6 +445,34 @@ fd_bundle_client_status( fd_bundle_client_t const * client );
 
 void
 fd_bundle_client_reset( fd_bundle_client_t * client );
+
+/* Harmonic & Relayer client lifecycles (fd_bundle_harmonic.c) */
+
+extern fd_grpc_client_callbacks_t fd_harmonic_client_grpc_callbacks;
+extern fd_grpc_client_callbacks_t fd_relayer_client_grpc_callbacks;
+
+void fd_harmonic_client_step         ( fd_harmonic_client_t * client, int * charge_busy );
+long fd_harmonic_client_next_deadline( fd_harmonic_client_t const * client, long now );
+int  fd_harmonic_client_status       ( fd_harmonic_client_t const * client );
+void fd_harmonic_client_reset        ( fd_harmonic_client_t * client );
+int  fd_harmonic_client_leader_update( fd_harmonic_client_t * client, int new_slot );
+
+void fd_relayer_client_step          ( fd_relayer_client_t * client, int * charge_busy );
+long fd_relayer_client_next_deadline ( fd_relayer_client_t const * client, long now );
+int  fd_relayer_client_status        ( fd_relayer_client_t const * client );
+void fd_relayer_client_reset         ( fd_relayer_client_t * client );
+
+static inline int
+fd_bundle_tile_builder_active( fd_bundle_tile_t const * ctx ) {
+  return ctx->harmonic && fd_harmonic_client_status( ctx->harmonic )==FD_BUNDLE_STATE_CONNECTED;
+}
+
+/* Credits non-builder clients must leave free for the active builder. */
+
+static inline ulong
+fd_bundle_tile_cr_reserve( fd_bundle_tile_t const * ctx ) {
+  return fd_bundle_tile_builder_active( ctx ) ? ctx->stem->depths[ ctx->verify_out.idx ]/2UL : 0UL;
+}
 
 /* fd_bundle_tile_* multiplex all active client instances on the tile. */
 

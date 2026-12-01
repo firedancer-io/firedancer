@@ -1,5 +1,6 @@
 #define FD_TILE_TEST
 #include "fd_bundle_tile.c"
+#include "../../waltz/grpc/fd_grpc_client_private.h"
 #include <stdlib.h>
 
 long
@@ -369,6 +370,96 @@ test_saturating_sub( void ) {
 }
 
 static void
+test_block_engine_update( void ) {
+  FD_LOG_NOTICE(( "TEST named block engine status" ));
+
+  fd_bundle_tile_t * ctx = test_ctx;
+  memset( ctx, 0, sizeof(fd_bundle_tile_t) );
+
+  fd_grpc_client_t     grpc     = { .h2_hs_done = 1 };
+  fd_harmonic_client_t harmonic = { .grpc = { .ctx         = ctx,
+                                              .grpc_client = &grpc,
+                                              .is_ssl      = 0,
+                                              .sock        = { .server_fqdn     = "primary",
+                                                               .server_fqdn_len = 7UL,
+                                                               .server_tcp_port = 1234U,
+                                                               .server_ip4_addr = FD_IP4_ADDR( 192, 0, 2, 1 ),
+                                                               .connected       = 1 } },
+                                    .auther.state  = FD_BUNDLE_AUTH_STATE_DONE_WAIT,
+                                    .builder.avail = 1,
+                                    .packets_live  = 1,
+                                    .bundles_live  = 1 };
+  fd_bundle_client_t   jito     = { .grpc = { .ctx         = ctx,
+                                              .grpc_client = &grpc,
+                                              .is_ssl      = 1,
+                                              .sock        = { .server_fqdn     = "secondary",
+                                                               .server_fqdn_len = 9UL,
+                                                               .server_tcp_port = 443U,
+                                                               .server_ip4_addr = FD_IP4_ADDR( 192, 0, 2, 2 ) } },
+                                    .auther.state             = FD_BUNDLE_AUTH_STATE_DONE_WAIT,
+                                    .builder.avail            = 1,
+                                    .packet_subscription_live = 1,
+                                    .bundle_subscription_live = 1 };
+  ctx->harmonic = &harmonic;
+  ctx->jito     = &jito;
+
+  fd_bundle_block_engine_update_t update[1] __attribute__((aligned(FD_CHUNK_ALIGN)));
+  fd_frag_meta_t meta[1];
+  fd_stem_context_t stem = { .mcaches      = (fd_frag_meta_t *[]){ meta },
+                             .depths       = (ulong []){ 1UL },
+                             .seqs         = (ulong []){ 0UL },
+                             .out_reliable = (int   []){ 0   } };
+  ctx->plugin_out.mem       = fd_type_pun( update );
+  ctx->bundle_status_plugin = UCHAR_MAX;
+
+  /* The secondary is down throughout the primary's handshake. */
+  FD_TEST( fd_bundle_tile_status( ctx )==FD_BUNDLE_STATE_DISCONNECTED );
+  FD_TEST( fd_bundle_tile_publish_block_engine_update( ctx, &stem ) );
+  FD_TEST( meta->sz==sizeof(fd_bundle_block_engine_update_t) );
+  FD_TEST( meta->sig==FD_BUNDLE_STATE_CONNECTING );
+  FD_TEST( !strcmp( update->name,    "harmonic"            ) );
+  FD_TEST( !strcmp( update->url,     "http://primary:1234" ) );
+  FD_TEST( !strcmp( update->ip_cstr, "192.0.2.1"           ) );
+  harmonic.blocks_live = 1;
+  FD_TEST( fd_bundle_tile_status( ctx )==FD_BUNDLE_STATE_DISCONNECTED );
+  FD_TEST( fd_bundle_tile_publish_block_engine_update( ctx, &stem ) );
+  FD_TEST( meta->sig==FD_BUNDLE_STATE_CONNECTED );
+
+  /* Bringing the secondary up must not produce a primary update. */
+  jito.grpc.sock.connected = 1;
+  FD_TEST( fd_bundle_tile_status( ctx )==FD_BUNDLE_STATE_CONNECTED );
+  FD_TEST( !fd_bundle_tile_publish_block_engine_update( ctx, &stem ) );
+  FD_TEST( stem.seqs[ 0 ]==2UL );
+  harmonic.grpc.sock.connected = 0;
+  FD_TEST( fd_bundle_tile_publish_block_engine_update( ctx, &stem ) );
+  FD_TEST( meta->sig==FD_BUNDLE_STATE_DISCONNECTED );
+  FD_TEST( !strcmp( update->name, "harmonic" ) );
+
+  ctx->sleep_mode = 1;
+  FD_TEST( fd_bundle_tile_publish_block_engine_update( ctx, &stem ) );
+  FD_TEST( meta->sig==FD_BUNDLE_STATE_SLEEPING );
+  ctx->sleep_mode = 0;
+  FD_TEST( fd_bundle_tile_publish_block_engine_update( ctx, &stem ) );
+  FD_TEST( meta->sig==FD_BUNDLE_STATE_DISCONNECTED );
+
+  /* A Jito-only tile names Jito and publishes its own endpoint. */
+  ctx->harmonic             = NULL;
+  ctx->bundle_status_plugin = UCHAR_MAX;
+  FD_TEST( fd_bundle_tile_publish_block_engine_update( ctx, &stem ) );
+  FD_TEST( meta->sig==FD_BUNDLE_STATE_CONNECTED );
+  FD_TEST( !strcmp( update->name,    "jito"                  ) );
+  FD_TEST( !strcmp( update->url,     "https://secondary:443" ) );
+  FD_TEST( !strcmp( update->ip_cstr, "192.0.2.2"             ) );
+
+  /* A relayer alone is not a block engine. */
+  fd_relayer_client_t relayer = {0};
+  ctx->jito                 = NULL;
+  ctx->relayer              = &relayer;
+  ctx->bundle_status_plugin = UCHAR_MAX;
+  FD_TEST( !fd_bundle_tile_publish_block_engine_update( ctx, &stem ) );
+}
+
+static void
 test_tls_keylog( void ) {
   fd_bundle_tile_t * ctx = test_ctx;
   memset( ctx, 0, sizeof(fd_bundle_tile_t) );
@@ -494,6 +585,7 @@ main( int     argc,
   test_replay_triggers_sleep_transition();
   test_boundary_thresholds();
   test_saturating_sub();
+  test_block_engine_update();
   test_tls_keylog();
   test_pack_leader_state();
 

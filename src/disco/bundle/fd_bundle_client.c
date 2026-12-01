@@ -461,6 +461,27 @@ fd_bundle_grpc_status( fd_bundle_grpc_t const * grpc ) {
   return FD_BUNDLE_STATE_CONNECTED;
 }
 
+void
+fd_bundle_grpc_on_conn_dead( fd_bundle_grpc_t * grpc,
+                             uint               h2_err,
+                             int                closed_by ) {
+  FD_LOG_INFO(( "Bundle gRPC connection closed %s (%u-%s)",
+                closed_by ? "by peer" : "due to error",
+                h2_err, fd_h2_strerror( h2_err ) ));
+  grpc->defer_reset = 1;
+}
+
+void
+fd_bundle_grpc_on_ping_ack( fd_bundle_grpc_t * grpc ) {
+  fd_bundle_tile_t * ctx = grpc->ctx;
+  long rtt_sample = fd_keepalive_rx( grpc->keepalive, fd_bundle_now( ctx ) );
+  if( FD_LIKELY( rtt_sample ) ) {
+    fd_rtt_sample( grpc->rtt, (float)rtt_sample, 0 );
+    FD_LOG_DEBUG(( "Keepalive ACK" ));
+  }
+  ctx->metrics.ping_ack_cnt++;
+}
+
 /* Bundle publish helpers *********************************************/
 
 static inline int
@@ -652,10 +673,12 @@ fd_bundle_packet_ip4( fd_bundle_packet_t const * packet,
 }
 
 static int
-fd_bundle_client_handle_bundle( fd_bundle_client_t * client,
-                                fd_pb_inbuf_t        in ) {
-  fd_bundle_tile_t * ctx   = client->grpc.ctx;
-  fd_bundle_batch_t  batch = { .atomic = 1 };
+fd_bundle_handle_bundle( fd_bundle_tile_t *          ctx,
+                         fd_bundle_builder_t const * builder,
+                         uint                        default_ip4,
+                         fd_pb_inbuf_t               in,
+                         ulong                       cr_reserve ) {
+  fd_bundle_batch_t batch = { .atomic = 1 };
   long ts = 0L;
 
   while( fd_pb_inbuf_sz( &in ) ) {
@@ -674,7 +697,7 @@ fd_bundle_client_handle_bundle( fd_bundle_client_t * client,
       fd_bundle_packet_t packet[1];
       if( FD_UNLIKELY( !fd_pb_tlv_submsg( &in, tlv, sub ) ) ) return 0;
       if( FD_UNLIKELY( !fd_bundle_client_decode_packet( *sub, packet ) ) ) return 0;
-      fd_bundle_batch_push( &batch, packet->data, packet->data_sz, fd_bundle_packet_ip4( packet, client->grpc.sock.server_ip4_addr ) );
+      fd_bundle_batch_push( &batch, packet->data, packet->data_sz, fd_bundle_packet_ip4( packet, default_ip4 ) );
       break;
     }
     default:
@@ -683,16 +706,18 @@ fd_bundle_client_handle_bundle( fd_bundle_client_t * client,
     if( FD_UNLIKELY( !fd_pb_tlv_skip( &in, tlv ) ) ) return 0;
   }
 
-  fd_bundle_batch_publish( ctx, &client->builder, &batch, 0UL, 0UL );
+  fd_bundle_batch_publish( ctx, builder, &batch, 0UL, cr_reserve );
   fd_bundle_client_sample_rx_delay( ctx, ts );
   return 1;
 }
 
-static void
-fd_bundle_client_handle_bundle_batch( fd_bundle_client_t * client,
-                                      fd_pb_inbuf_t        in ) {
-  fd_bundle_tile_t * ctx = client->grpc.ctx;
-  if( FD_UNLIKELY( !client->builder.avail ) ) {
+void
+fd_bundle_handle_bundle_batch( fd_bundle_tile_t *          ctx,
+                               fd_bundle_builder_t const * builder,
+                               uint                        default_ip4,
+                               fd_pb_inbuf_t               in,
+                               ulong                       cr_reserve ) {
+  if( FD_UNLIKELY( !builder->avail ) ) {
     ctx->metrics.missing_builder_info_fail_cnt++; /* unreachable */
     return;
   }
@@ -712,7 +737,7 @@ fd_bundle_client_handle_bundle_batch( fd_bundle_client_t * client,
         }
         if( FD_UNLIKELY( !fd_pb_tlv_skip( uuid, uuid_tlv ) ) ) goto fail;
       }
-      if( FD_UNLIKELY( !fd_bundle_client_handle_bundle( client, *bundle ) ) ) goto fail;
+      if( FD_UNLIKELY( !fd_bundle_handle_bundle( ctx, builder, default_ip4, *bundle, cr_reserve ) ) ) goto fail;
     }
     if( FD_UNLIKELY( !fd_pb_tlv_skip( &in, tlv ) ) ) goto fail;
   }
@@ -739,22 +764,21 @@ fd_bundle_client_handle_packet( fd_bundle_tile_t *         ctx,
   ctx->metrics.packet_received_cnt++;
 }
 
-static void
-fd_bundle_client_handle_packet_batch( fd_bundle_tile_t * ctx,
-                                      fd_pb_inbuf_t      in ) {
+void
+fd_bundle_handle_packet_batch( fd_bundle_tile_t * ctx,
+                               fd_pb_inbuf_t      in,
+                               uint               batch_field,
+                               ulong              cr_reserve ) {
   long ts = 0L;
   while( fd_pb_inbuf_sz( &in ) ) {
     fd_pb_tlv_t tlv[1];
     if( FD_UNLIKELY( !fd_pb_tlv_read( &in, tlv ) ) ) goto fail;
-    switch( tlv->field_id ) {
-    case 1: { /* header */
+    if( tlv->field_id==1U ) { /* header */
       fd_pb_inbuf_t header[1];
       if( FD_UNLIKELY( !fd_pb_tlv_submsg( &in, tlv, header ) ) ) goto fail;
       ts = fd_bundle_client_decode_header_ts( *header );
       if( FD_UNLIKELY( ts<0L ) ) goto fail;
-      break;
-    }
-    case 2: { /* batch (PacketBatch) */
+    } else if( tlv->field_id==batch_field ) { /* batch (PacketBatch) */
       fd_pb_inbuf_t batch[1];
       if( FD_UNLIKELY( !fd_pb_tlv_submsg( &in, tlv, batch ) ) ) goto fail;
       while( fd_pb_inbuf_sz( batch ) ) {
@@ -765,14 +789,10 @@ fd_bundle_client_handle_packet_batch( fd_bundle_tile_t * ctx,
           fd_bundle_packet_t packet[1];
           if( FD_UNLIKELY( !fd_pb_tlv_submsg( batch, batch_tlv, sub ) ) ) goto fail;
           if( FD_UNLIKELY( !fd_bundle_client_decode_packet( *sub, packet ) ) ) goto fail;
-          fd_bundle_client_handle_packet( ctx, packet, 0UL );
+          fd_bundle_client_handle_packet( ctx, packet, cr_reserve );
         }
         if( FD_UNLIKELY( !fd_pb_tlv_skip( batch, batch_tlv ) ) ) goto fail;
       }
-      break;
-    }
-    default:
-      break;
     }
     if( FD_UNLIKELY( !fd_pb_tlv_skip( &in, tlv ) ) ) goto fail;
   }
@@ -783,6 +803,73 @@ fd_bundle_client_handle_packet_batch( fd_bundle_tile_t * ctx,
 fail:
   ctx->metrics.decode_fail_cnt++;
   FD_LOG_WARNING(( "Protobuf decode of (block_engine.SubscribePacketsResponse) failed" ));
+}
+
+/* Shared protobuf field-lookup helpers */
+
+static int
+fd_bundle_pb_find( fd_pb_inbuf_t   in,
+                   uint            field_id,
+                   fd_pb_tlv_t *   tlv,
+                   fd_pb_inbuf_t * val ) {
+  int found = 0;
+  while( fd_pb_inbuf_sz( &in ) ) {
+    fd_pb_tlv_t cur[1];
+    if( FD_UNLIKELY( !fd_pb_tlv_read( &in, cur ) ) ) return -1;
+    if( cur->field_id==field_id ) {
+      *tlv = *cur;
+      *val = in;
+      found = 1;
+    }
+    if( FD_UNLIKELY( !fd_pb_tlv_skip( &in, cur ) ) ) return -1;
+  }
+  return found;
+}
+
+int
+fd_bundle_pb_varint( fd_pb_inbuf_t in,
+                     uint          field_id,
+                     ulong *       out ) {
+  fd_pb_tlv_t tlv[1] = {{0}}; fd_pb_inbuf_t val[1] = {{0}};
+  int found = fd_bundle_pb_find( in, field_id, tlv, val );
+  if( found<=0 ) return found;
+  if( FD_UNLIKELY( tlv->wire_type!=FD_PB_WIRE_TYPE_VARINT ) ) return -1;
+  *out = tlv->varint;
+  return 1;
+}
+
+int
+fd_bundle_pb_submsg( fd_pb_inbuf_t   in,
+                     uint            field_id,
+                     fd_pb_inbuf_t * out ) {
+  fd_pb_tlv_t tlv[1] = {{0}}; fd_pb_inbuf_t val[1] = {{0}};
+  int found = fd_bundle_pb_find( in, field_id, tlv, val );
+  if( found<=0 ) return found;
+  return fd_pb_tlv_submsg( val, tlv, out ) ? 1 : -1;
+}
+
+int
+fd_bundle_pb_cstr( fd_pb_inbuf_t in,
+                   uint          field_id,
+                   char *        out,
+                   ulong         out_max ) {
+  fd_pb_tlv_t tlv[1] = {{0}}; fd_pb_inbuf_t val[1] = {{0}};
+  int found = fd_bundle_pb_find( in, field_id, tlv, val );
+  if( found<=0 ) return found;
+  return fd_pb_tlv_cstr( val, tlv, out, out_max ) ? 1 : -1;
+}
+
+int
+fd_bundle_decode_socket( fd_pb_inbuf_t in,
+                         uint *        ip4,
+                         ushort *      port ) {
+  char  ip[ 64 ] = {0};
+  ulong port_    = 0UL;
+  if( FD_UNLIKELY( fd_bundle_pb_cstr  ( in, 1U, ip, sizeof(ip) )<0 || /* ip */
+                   fd_bundle_pb_varint( in, 2U, &port_         )<0 ) ) return 0; /* port */
+  if( FD_UNLIKELY( !fd_cstr_to_ip4_addr( ip, ip4 ) || !*ip4 || !port_ || port_>USHORT_MAX-6U ) ) return 0;
+  *port = (ushort)port_;
+  return 1;
 }
 
 int
@@ -809,10 +896,10 @@ fd_bundle_client_set_builder( fd_bundle_tile_t *    ctx,
   return 1;
 }
 
-static void
-fd_bundle_client_handle_builder_fee_info( fd_bundle_client_t * client,
-                                          fd_pb_inbuf_t        in ) {
-  fd_bundle_tile_t * ctx = client->grpc.ctx;
+void
+fd_bundle_handle_builder_fee_info( fd_bundle_tile_t *    ctx,
+                                   fd_bundle_builder_t * builder,
+                                   fd_pb_inbuf_t         in ) {
   char  pubkey[ FD_BASE58_ENCODED_32_SZ ] = {0};
   ulong commission = 0UL;
   while( fd_pb_inbuf_sz( &in ) ) {
@@ -831,10 +918,10 @@ fd_bundle_client_handle_builder_fee_info( fd_bundle_client_t * client,
     }
     if( FD_UNLIKELY( !fd_pb_tlv_skip( &in, tlv ) ) ) goto decode_fail;
   }
-  if( FD_UNLIKELY( !fd_bundle_client_set_builder( ctx, &client->builder, pubkey, commission ) ) ) return;
+  if( FD_UNLIKELY( !fd_bundle_client_set_builder( ctx, builder, pubkey, commission ) ) ) return;
 
   long validity_duration_ns = (long)( 60e9 * 5. ); /* 5 minutes */
-  client->builder.next = fd_bundle_now( ctx ) + validity_duration_ns;
+  builder->next = fd_bundle_now( ctx ) + validity_duration_ns;
   return;
 
 decode_fail:
@@ -976,10 +1063,7 @@ fd_bundle_client_grpc_conn_dead( void * app_ctx,
                                  uint   h2_err,
                                  int    closed_by ) {
   fd_bundle_client_t * client = app_ctx;
-  FD_LOG_INFO(( "Bundle gRPC connection closed %s (%u-%s)",
-                closed_by ? "by peer" : "due to error",
-                h2_err, fd_h2_strerror( h2_err ) ));
-  client->grpc.defer_reset = 1;
+  fd_bundle_grpc_on_conn_dead( &client->grpc, h2_err, closed_by );
 }
 
 static void
@@ -1027,13 +1111,13 @@ fd_bundle_client_grpc_rx_msg( void *       app_ctx,
     }
     break;
   case FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles:
-    fd_bundle_client_handle_bundle_batch( client, *in );
+    fd_bundle_handle_bundle_batch( ctx, &client->builder, client->grpc.sock.server_ip4_addr, *in, fd_bundle_tile_cr_reserve( ctx ) );
     break;
   case FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets:
-    fd_bundle_client_handle_packet_batch( ctx, *in );
+    fd_bundle_handle_packet_batch( ctx, *in, 2U, fd_bundle_tile_cr_reserve( ctx ) );
     break;
   case FD_BUNDLE_CLIENT_REQ_Bundle_GetBlockBuilderFeeInfo:
-    fd_bundle_client_handle_builder_fee_info( client, *in );
+    fd_bundle_handle_builder_fee_info( ctx, &client->builder, *in );
     break;
   default:
     FD_LOG_ERR(( "Received unexpected gRPC message (request_ctx=%lu)", request_ctx ));
@@ -1119,13 +1203,7 @@ fd_bundle_client_grpc_rx_timeout( void * app_ctx,
 static void
 fd_bundle_client_grpc_ping_ack( void * app_ctx ) {
   fd_bundle_client_t * client = app_ctx;
-  fd_bundle_tile_t *   ctx    = client->grpc.ctx;
-  long rtt_sample = fd_keepalive_rx( client->grpc.keepalive, fd_bundle_now( ctx ) );
-  if( FD_LIKELY( rtt_sample ) ) {
-    fd_rtt_sample( client->grpc.rtt, (float)rtt_sample, 0 );
-    FD_LOG_DEBUG(( "Keepalive ACK" ));
-  }
-  ctx->metrics.ping_ack_cnt++;
+  fd_bundle_grpc_on_ping_ack( &client->grpc );
 }
 
 fd_grpc_client_callbacks_t fd_bundle_client_grpc_callbacks = {
@@ -1142,11 +1220,17 @@ fd_grpc_client_callbacks_t fd_bundle_client_grpc_callbacks = {
 FD_FN_CONST char const *
 fd_bundle_request_ctx_cstr( ulong request_ctx ) {
   static char const * const names[] = {
-    [ FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthChallenge    ] = "GenerateAuthChallenge",
-    [ FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthTokens       ] = "GenerateAuthTokens",
-    [ FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets       ] = "SubscribePackets",
-    [ FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles       ] = "SubscribeBundles",
-    [ FD_BUNDLE_CLIENT_REQ_Bundle_GetBlockBuilderFeeInfo ] = "GetBlockBuilderFeeInfo",
+    [ FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthChallenge     ] = "GenerateAuthChallenge",
+    [ FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthTokens        ] = "GenerateAuthTokens",
+    [ FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets        ] = "SubscribePackets",
+    [ FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles        ] = "SubscribeBundles",
+    [ FD_BUNDLE_CLIENT_REQ_Bundle_GetBlockBuilderFeeInfo  ] = "GetBlockBuilderFeeInfo",
+    [ FD_BUNDLE_CLIENT_REQ_Bundle_GetBlockEngineEndpoints ] = "GetBlockEngineEndpoints",
+    [ FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBlocks         ] = "SubscribeBlocks2",
+    [ FD_BUNDLE_CLIENT_REQ_Bundle_SetStrategy             ] = "SetStrategy",
+    [ FD_BUNDLE_CLIENT_REQ_Bundle_SubmitLeaderWindowInfo  ] = "SubmitLeaderWindowInfo",
+    [ FD_BUNDLE_CLIENT_REQ_Relayer_SubscribePackets       ] = "relayer.SubscribePackets",
+    [ FD_BUNDLE_CLIENT_REQ_Relayer_GetTpuConfigs          ] = "GetTpuConfigs",
   };
   if( request_ctx<sizeof(names)/sizeof(names[0]) && names[ request_ctx ] ) return names[ request_ctx ];
   return "unknown";
