@@ -925,7 +925,7 @@ fd_topo_initialize( config_t * config ) {
     fd_topob_wksp( topo, "bundle"       );
 
     /**/                 fd_topob_link( topo, "bundle_verif", "bundle_verif", config->tiles.verify.receive_buffer_size, FD_TPU_PARSED_MTU,         1UL );
-    /**/                 fd_topob_link( topo, "bundle_sign",  "bundle_sign",  65536UL,                                  9UL,                       1UL );
+    /**/                 fd_topob_link( topo, "bundle_sign",  "bundle_sign",  65536UL,                                  FD_KEYGUARD_BAM_AUTH_MTU,  1UL );
     /**/                 fd_topob_link( topo, "sign_bundle",  "sign_bundle",  128UL,                                    64UL,                      1UL );
     /**/                 fd_topob_link( topo, "pack_sign",    "pack_sign",    65536UL,                                  1232UL,                    1UL );
     /**/                 fd_topob_link( topo, "sign_pack",    "sign_pack",    128UL,                                    64UL,                      1UL );
@@ -976,6 +976,9 @@ fd_topo_initialize( config_t * config ) {
 
       /**/                 fd_topob_tile_out( topo, "pack",   0UL,                       "pack_bundle", 0UL                                                );
       /**/                 fd_topob_tile_in(  topo, "bundle", 0UL,          "metric_in", "pack_bundle", 0UL,        FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED   );
+      if( fd_bundle_protocol_reports_results( config->tiles.bundle.block_engine.protocol_enum ) ) {
+        FOR(execle_tile_cnt) fd_topob_tile_in(  topo, "bundle", 0UL,          "metric_in", "execle_poh",  i,          FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED   );
+      }
 
       fd_topo_obj_t * active_obj = fd_topob_obj( topo, "fseq", "pack_bundle" );
       fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "bundle", 0UL ) ], active_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
