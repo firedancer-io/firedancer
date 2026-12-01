@@ -229,11 +229,16 @@ FD_UNIT_TEST( txn_keys ) {
   FD_TEST( key_stored( env, 1UL ) && key_stored( env, 2UL ) && key_stored( env, 10UL ) );
   FD_TEST( key_stored( env, 102UL ) && key_stored( env, 100UL ) && !key_stored( env, 101UL ) );
 
+  /* an account that is not a table: only its key */
+  test_acc_owner[ 0 ] = fd_solana_system_program_id;
+  strmk_store_txn( env->ctx, msg );
+  FD_TEST( env->ctx->metrics.key_cnt==8UL );
+
   /* a table that does not exist: only the table key */
   test_acc_cnt = 0UL;
   ((fd_pubkey_t *)payload)[ 2 ].ul[0] = 11UL;
   strmk_store_txn( env->ctx, msg );
-  FD_TEST( env->ctx->metrics.key_cnt==8UL && key_stored( env, 11UL ) );
+  FD_TEST( env->ctx->metrics.key_cnt==11UL && key_stored( env, 11UL ) );
   keys_env_destroy( env );
 }
 

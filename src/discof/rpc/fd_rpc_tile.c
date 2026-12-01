@@ -695,7 +695,8 @@ before_credit( fd_rpc_tile_t *     ctx,
   if( FD_LIKELY( !stem->caught_up && stem->now<ctx->serve_due_ticks ) ) return;
   ctx->serve_due_ticks = stem->now + ctx->serve_ticks;
 
-  int replay_ready = ctx->confirmed_idx!=ULONG_MAX && ctx->processed_idx!=ULONG_MAX && ctx->finalized_idx!=ULONG_MAX;
+  int replay_ready = ctx->confirmed_idx!=ULONG_MAX && ctx->processed_idx!=ULONG_MAX && ctx->finalized_idx!=ULONG_MAX &&
+                     !fd_accdb_snapshot_still_loading( ctx->accdb );
   if( FD_UNLIKELY( ctx->delay_startup && !replay_ready ) ) {
     /* Consume readiness so an early connection does not veto every
        park, but do not rearm: the listen fd stays readable and would
@@ -2017,6 +2018,9 @@ _getHealth( fd_rpc_tile_t * ctx ) {
   /* Requests are not served until RPC has initialized banks */
   if( FD_UNLIKELY( ctx->confirmed_idx==ULONG_MAX ) ) return FD_RPC_HEALTH_STATUS_UNKNOWN;
   if( FD_UNLIKELY( ctx->cluster_confirmed_slot==ULONG_MAX ) ) return FD_RPC_HEALTH_STATUS_UNKNOWN;
+
+  /* A fast boot replays blocks before its snapshots are loaded */
+  if( FD_UNLIKELY( fd_accdb_snapshot_still_loading( ctx->accdb ) ) ) return FD_RPC_HEALTH_STATUS_UNKNOWN;
 
   ulong slots_behind = fd_ulong_sat_sub( ctx->cluster_confirmed_slot, ctx->banks[ ctx->confirmed_idx ].slot );
   if( FD_LIKELY( slots_behind<=FD_RPC_HEALTH_CHECK_SLOT_DISTANCE ) ) return FD_RPC_HEALTH_STATUS_OK;

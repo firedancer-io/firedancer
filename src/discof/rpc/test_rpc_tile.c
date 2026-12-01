@@ -1,5 +1,16 @@
 #define _GNU_SOURCE
+#include "../../util/fd_util_base.h"
+
+static ulong test_rearm_cnt;
+
+static void
+test_waker_client_rearm( ulong idx FD_PARAM_UNUSED ) {
+  test_rearm_cnt++;
+}
+
+#define fd_waker_client_rearm test_waker_client_rearm
 #include "fd_rpc_tile.c"
+#undef fd_waker_client_rearm
 #include "../../disco/topo/fd_topob.h"
 #include "../../waltz/http/fd_http_server_private.h"
 #include "../../util/pod/fd_pod.h"
@@ -1355,6 +1366,24 @@ main( int     argc,
     DRIVE_ROOT_ADVANCED( 4UL, 400UL );
     FD_TEST( ctx->cluster_confirmed_slot==400UL );
     EXPECT_HEALTH( HEALTH_OK );
+
+    /* While snapshots load, as behind a fast boot stream, health is
+       Unknown and a tile with delay_startup takes no connections */
+
+    int charge_busy = 0;
+    ctx->delay_startup = 1;
+    fd_accdb_snapshot_load_begin( writer_accdb );
+    EXPECT_HEALTH( HEALTH_BEHIND( "null" ) );
+    fd_fseq_update( ctx->waker_fseq, 1UL );
+    ctx->idle_cnt = 2UL*ctx->in_cnt;
+    before_credit( ctx, stem, &charge_busy );
+    FD_TEST( ctx->waker_rearm_pending && !fd_fseq_query( ctx->waker_fseq ) && !test_rearm_cnt );
+    fd_accdb_snapshot_load_end( writer_accdb );
+    EXPECT_HEALTH( HEALTH_OK );
+    ctx->idle_cnt = 2UL*ctx->in_cnt;
+    before_credit( ctx, stem, &charge_busy );
+    FD_TEST( !ctx->waker_rearm_pending && test_rearm_cnt==1UL );
+    ctx->delay_startup = 0;
 
     DRIVE_CERT( FD_CERT_KIND_FAST_FINAL, 600UL );
     ctx->banks[ 3 ].slot = 450UL;
