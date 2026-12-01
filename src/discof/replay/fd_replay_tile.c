@@ -3817,6 +3817,17 @@ finish_snapshot_load( fd_replay_tile_t * ctx ) {
   fd_bank_t * bank = fd_banks_root( ctx->banks );
   refresh_vote_account_staked( ctx, bank );
 
+  /* A fast boot makes its banks before the snapshots are loaded.  Give
+     them the stake totals now. */
+  fd_stake_history_entry_t totals = fd_stake_delegations_totals( fd_banks_stake_delegations_root_query( ctx->banks ) );
+  for( ulong b=0UL; b<ctx->max_live_slots; b++ ) {
+    fd_bank_t * live = fd_banks_bank_query( ctx->banks, b );
+    if( FD_UNLIKELY( !live ) ) continue;
+    live->f.total_effective_stake    = totals.effective;
+    live->f.total_activating_stake   = totals.activating;
+    live->f.total_deactivating_stake = totals.deactivating;
+  }
+
   /* Report every stake delegation as it stands now that the load is
      done. */
   if( FD_UNLIKELY( ctx->report_runtime_diffs ) ) {

@@ -18,7 +18,7 @@ FD_PROTOTYPES_BEGIN
 /* fd_backup_out_wake publishes seq as the producer sequence number of
    a link into snapsv and wakes the tile. */
 
-FD_FN_UNUSED static void
+static inline void
 fd_backup_out_wake( ulong * seq_prod,
                     ulong   seq ) {
   fd_mcache_seq_update( seq_prod, seq );
