@@ -1549,6 +1549,7 @@ insert_txn( fd_pack_t         * pack,
     if( FD_UNLIKELY( q==NULL ) ) {
       q = penalty_map_insert( pack->penalty_treaps, penalty_acct );
       treap_new( q->penalty_treap, trp_pool_max( pack->pool ) );
+      bitset_map_query( pack->acct_to_bitset, penalty_acct, NULL )->penalty = 1;
     }
     insert_into = q->penalty_treap;
     ord->root = FD_ORD_TXN_ROOT_PENALTY( penalty_idx[i] );
@@ -2213,6 +2214,7 @@ fd_pack_get_sched_metrics( fd_pack_t const * pack, ulong * metrics ) {
 typedef struct {
   ushort clear_rw_bit;
   ushort clear_w_bit;
+  uchar  has_penalty;
 } release_result_t;
 
 static inline release_result_t
@@ -2222,6 +2224,7 @@ release_bit_reference( fd_pack_t            * pack,
   fd_pack_bitset_acct_mapping_t * q = bitset_map_query( pack->acct_to_bitset, *acct, NULL );
   FD_TEST( q ); /* q==NULL not be possible */
 
+  uchar has_penalty = q->penalty;
   q->ref_cnt--; /* if is_first, this trashes pool_idx, but we don't care */
 
   if( FD_UNLIKELY( (!!q->is_first) | (q->ref_cnt==0UL) ) ) {
@@ -2233,11 +2236,12 @@ release_bit_reference( fd_pack_t            * pack,
     if( FD_LIKELY( use ) ) {
       use->in_use_by |= FD_PACK_IN_USE_BIT_CLEARED;
       release_result_t ret = { .clear_rw_bit = bit,
-                               .clear_w_bit = fd_ushort_if( !!(use->in_use_by & FD_PACK_IN_USE_WRITABLE), bit, FD_PACK_BITSET_MAX ) };
+                               .clear_w_bit = fd_ushort_if( !!(use->in_use_by & FD_PACK_IN_USE_WRITABLE), bit, FD_PACK_BITSET_MAX ),
+                               .has_penalty = has_penalty };
       return ret;
     }
   }
-  release_result_t ret = { .clear_rw_bit = FD_PACK_BITSET_MAX, .clear_w_bit = FD_PACK_BITSET_MAX };
+  release_result_t ret = { .clear_rw_bit = FD_PACK_BITSET_MAX, .clear_w_bit = FD_PACK_BITSET_MAX, .has_penalty = has_penalty };
   return ret;
 }
 
@@ -2630,6 +2634,8 @@ fd_pack_microblock_complete( fd_pack_t * pack,
         pack->pending_smallest->bytes = fd_ulong_min( pack->pending_smallest->bytes, best->txn_e->txnp->payload_sz );
 
         if( FD_UNLIKELY( !treap_ele_cnt( best_penalty->penalty_treap ) ) ) {
+          /* Update the cache */
+          bitset_map_query( pack->acct_to_bitset, best_penalty->key, NULL )->penalty = 0;
           treap_delete( treap_leave( best_penalty->penalty_treap ) );
           /* Removal invalidates any pointers we got from
              penalty_map_query, but we immediately set these to NULL, so
@@ -3404,15 +3410,33 @@ delete_transaction( fd_pack_t         * pack,
   }
 
 
-  if( FD_UNLIKELY( move_from_penalty_treap & (root==pack->pending) ) ) {
+  /* Transactions which are being held in the next_auction treap never
+     acquired their bitset reference, so there is nothing to release
+     here. */
+  if( FD_LIKELY( root!=pack->next_auction ) ) {
+
+    for( fd_txn_acct_iter_t iter=fd_txn_acct_iter_init( txn, FD_TXN_ACCT_CAT_READONLY );
+        iter!=fd_txn_acct_iter_end(); iter=fd_txn_acct_iter_next( iter ) ) {
+      if( FD_UNLIKELY( fd_pack_unwritable_contains( ACCT_ITER_TO_PTR( iter ) ) ) ) continue;
+
+      release_result_t ret = release_bit_reference( pack, ACCT_ITER_TO_PTR( iter ) );
+      FD_PACK_BITSET_CLEARN( pack->bitset_rw_in_use, ret.clear_rw_bit );
+      FD_PACK_BITSET_CLEARN( pack->bitset_w_in_use,  ret.clear_w_bit  );
+    }
 
     fd_pack_ord_txn_t       * best         = NULL;
     fd_pack_penalty_treap_t * best_penalty = NULL;
 
     for( fd_txn_acct_iter_t iter=fd_txn_acct_iter_init( txn, FD_TXN_ACCT_CAT_WRITABLE );
         iter!=fd_txn_acct_iter_end(); iter=fd_txn_acct_iter_next( iter ) ) {
-      fd_pack_penalty_treap_t * p_trp = penalty_map_query( pack->penalty_treaps, *ACCT_ITER_TO_PTR( iter ), NULL );
-      if( FD_UNLIKELY( p_trp ) ) {
+
+      release_result_t ret = release_bit_reference( pack, ACCT_ITER_TO_PTR( iter ) );
+      FD_PACK_BITSET_CLEARN( pack->bitset_rw_in_use, ret.clear_rw_bit );
+      FD_PACK_BITSET_CLEARN( pack->bitset_w_in_use,  ret.clear_w_bit  );
+
+      if( FD_UNLIKELY( ret.has_penalty & move_from_penalty_treap & (root==pack->pending) ) ) {
+        fd_pack_penalty_treap_t * p_trp = penalty_map_query( pack->penalty_treaps, *ACCT_ITER_TO_PTR( iter ), NULL );
+        FD_TEST( p_trp );
         fd_pack_ord_txn_t * best_in_trp = treap_rev_iter_ele( treap_rev_iter_init( p_trp->penalty_treap, pack->pool ), pack->pool );
         if( FD_UNLIKELY( !best || COMPARE_WORSE( best, best_in_trp ) ) ) {
           best         = best_in_trp;
@@ -3421,7 +3445,7 @@ delete_transaction( fd_pack_t         * pack,
       }
     }
 
-    if( FD_LIKELY( best ) ) {
+    if( FD_LIKELY( best ) ) { /* implies move_from_penalty_treap and root==pack->pending */
       /* move best to the main treap */
       treap_ele_remove( best_penalty->penalty_treap, best, pack->pool );
       best->root = FD_ORD_TXN_ROOT_PENDING;
@@ -3431,23 +3455,10 @@ delete_transaction( fd_pack_t         * pack,
       pack->pending_smallest->bytes = fd_ulong_min( pack->pending_smallest->bytes, best->txn_e->txnp->payload_sz );
 
       if( FD_UNLIKELY( !treap_ele_cnt( best_penalty->penalty_treap ) ) ) {
+        bitset_map_query( pack->acct_to_bitset, best_penalty->key, NULL )->penalty = 0;
         treap_delete( treap_leave( best_penalty->penalty_treap ) );
         penalty_map_remove( pack->penalty_treaps, best_penalty );
       }
-    }
-  }
-
-  /* Transactions which are being held in the next_auction treap never
-     acquired their bitset reference, so there is nothing to release
-     here. */
-  if( FD_LIKELY( root!=pack->next_auction ) ) {
-    for( fd_txn_acct_iter_t iter=fd_txn_acct_iter_init( txn, FD_TXN_ACCT_CAT_ALL );
-        iter!=fd_txn_acct_iter_end(); iter=fd_txn_acct_iter_next( iter ) ) {
-      if( FD_UNLIKELY( fd_pack_unwritable_contains( ACCT_ITER_TO_PTR( iter ) ) ) ) continue;
-
-      release_result_t ret = release_bit_reference( pack, ACCT_ITER_TO_PTR( iter ) );
-      FD_PACK_BITSET_CLEARN( pack->bitset_rw_in_use, ret.clear_rw_bit );
-      FD_PACK_BITSET_CLEARN( pack->bitset_w_in_use,  ret.clear_w_bit  );
     }
   }
 
@@ -3465,6 +3476,9 @@ delete_transaction( fd_pack_t         * pack,
   pack->pending_txn_cnt--;
 
   if( FD_UNLIKELY( penalty_treap && treap_ele_cnt( root )==0UL ) ) {
+    fd_pack_bitset_acct_mapping_t dummy[1];
+    bitset_map_query( pack->acct_to_bitset, penalty_treap->key, dummy )->penalty = 0;
+    treap_delete( treap_leave( root ) );
     penalty_map_remove( pack->penalty_treaps, penalty_treap );
   }
 
@@ -3559,6 +3573,8 @@ fd_pack_verify( fd_pack_t * pack,
       FD_PACK_BITSET_SETN( bit, mt->bit );
       VERIFY_TEST( FD_PACK_BITSET_INTERSECT4_EMPTY( bit, bit, processed, processed ), "bit %hu used twice", mt->bit );
       FD_PACK_BITSET_OR( processed, bit );
+
+      VERIFY_TEST( mt->penalty==!!penalty_map_query( pack->penalty_treaps, mt->key, NULL ), "penalty cache incorrect" );
     }
   }
   for( ulong i=0UL; i<FD_PACK_BITSET_MAX; i++ ) {

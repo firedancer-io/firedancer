@@ -677,9 +677,11 @@ test_expiration( void ) {
   for( ulong j=0UL; j<200UL; j++ ) {
     make_transaction( i, 800U, 500U, 12.0, "A", "B", NULL, NULL ); insert( i++, pack );
   }
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
   FD_TEST( fd_pack_expire_before( pack, i-100UL ) == 100UL );
   for( ulong i=100UL; i<200UL; i++ ) {
     schedule_validate_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 1UL, 0UL, 0UL, &outcome );
+    if( i%16UL==0UL ) FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
   }
   FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
 }
