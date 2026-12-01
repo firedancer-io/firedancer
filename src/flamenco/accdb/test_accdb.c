@@ -1320,12 +1320,12 @@ test_snapshot_write_one( fd_accdb_t *       accdb,
   ulong ignored, replaced, loaded, ignored_lamports;
   uchar results[ 1 ];
   ulong replaced_slots[ 1 ];
-  int mode = fork_id.val!=USHORT_MAX ? FD_ACCDB_RESTORE_MODE_INCREMENTAL : FD_ACCDB_RESTORE_MODE_FULL;
-  if( mode==FD_ACCDB_RESTORE_MODE_FULL ) fork_id = fd_accdb_root_fork_id( accdb );
-  int result = fd_accdb_restore_write_batch( accdb, fork_id, mode, 1UL, pubkeys, slots, lamports_arr,
-                                              data_lens, executables, file_offsets, NULL, &ignored,
-                                              &replaced, &loaded, out_replaced_lamports,
-                                              &ignored_lamports, replaced_slots, results );
+  int mode = fork_id.val!=USHORT_MAX ? FD_ACCDB_SNAPSHOT_MODE_INCREMENTAL : FD_ACCDB_SNAPSHOT_MODE_FULL;
+  if( mode==FD_ACCDB_SNAPSHOT_MODE_FULL ) fork_id = fd_accdb_root_fork_id( accdb );
+  int result = fd_accdb_snapshot_write_batch( accdb, fork_id, mode, 1UL, pubkeys, slots, lamports_arr,
+                                               data_lens, executables, file_offsets, &ignored,
+                                               &replaced, &loaded, out_replaced_lamports,
+                                               &ignored_lamports, replaced_slots, results );
   FD_TEST( !result );
   if( ignored ) return -1;
   if( replaced ) return 2;
@@ -1464,10 +1464,10 @@ test_reserve_write_dead_tail( void ) {
   test_teardown( accdb, fd );
 }
 
-/* test_snapshot_write_head: the loader writes through its own head,
+/* test_snapshot_write_head: the loader writes through the cold head,
    never the hot one.  Its partitions are Cold.  When the load ends
-   its last partition becomes the cold write head, or is closed when
-   that head is taken. */
+   the cold head stays where the loader stopped, and the next load
+   carries on from there. */
 static void
 test_snapshot_write_head( void ) {
   int fd;
@@ -1478,20 +1478,16 @@ test_snapshot_write_head( void ) {
 
   fd_accdb_snapshot_load_begin( accdb );
   ulong snap_idx = fd_accdb_snapshot_reserve_write( accdb, 8192UL, 0UL )/shmem->partition_sz;
-  FD_TEST( shmem->has_partition[ FD_ACCDB_SNAPSHOT_WHEAD ] && !shmem->has_partition[ 0 ] );
+  FD_TEST( shmem->has_partition[ cold ] && !shmem->has_partition[ 0 ] );
   FD_TEST( pool[ snap_idx ].layer==cold );
   fd_accdb_snapshot_load_end( accdb );
-  FD_TEST( !shmem->has_partition[ FD_ACCDB_SNAPSHOT_WHEAD ] );
   FD_TEST( shmem->has_partition[ cold ] && packed_partition_idx( &shmem->whead[ cold ] )==snap_idx );
   FD_TEST( packed_partition_offset( &shmem->whead[ cold ] )==8192UL );
 
-  /* The cold head is taken now, so the next load's partition is closed. */
   fd_accdb_snapshot_load_begin( accdb );
-  ulong next_idx = fd_accdb_snapshot_reserve_write( accdb, 8192UL, 0UL )/shmem->partition_sz;
-  FD_TEST( next_idx!=snap_idx );
+  FD_TEST( fd_accdb_snapshot_reserve_write( accdb, 8192UL, 0UL )/shmem->partition_sz==snap_idx );
   fd_accdb_snapshot_load_end( accdb );
-  FD_TEST( packed_partition_idx( &shmem->whead[ cold ] )==snap_idx );
-  FD_TEST( pool[ next_idx ].write_offset==8192UL && pool[ next_idx ].bytes_freed==shmem->partition_sz-8192UL );
+  FD_TEST( packed_partition_idx( &shmem->whead[ cold ] )==snap_idx && packed_partition_offset( &shmem->whead[ cold ] )==16384UL );
   test_teardown( accdb, fd );
 }
 
@@ -1813,6 +1809,10 @@ test_write_batch_on( fd_accdb_t *                         accdb,
   FD_TEST( store->cnt<TEST_STORE_MAX );
   store->ranges[ store->cnt++ ] = (test_range_t){ .off=file_off, .sz=total_sz };
 
+  /* A stream reads the whole record at its pubkey.  The records here
+     hold no data. */
+  fd_accdb_disk_meta_t metas[ 8 ];
+  uchar const *        records[ 8 ];
   for( ulong i=0UL; i<cnt; i++ ) {
     file_offsets[ i ] = file_off;
     fd_accdb_disk_meta_t meta;
@@ -1822,13 +1822,17 @@ test_write_batch_on( fd_accdb_t *                         accdb,
     fd_memset( meta.owner, 0, 32UL );
     FD_TEST( pwrite( store->fd, meta.b, sizeof(meta), (long)file_off )==(long)sizeof(meta) );
     file_off += sizeof(fd_accdb_disk_meta_t)+data_lens[ i ];
+    metas  [ i ] = meta;
+    records[ i ] = metas[ i ].pubkey;
+    FD_TEST( mode!=FD_ACCDB_SNAPSHOT_MODE_STREAM || !data_lens[ i ] );
+    if( mode==FD_ACCDB_SNAPSHOT_MODE_STREAM ) file_offsets[ i ] = ULONG_MAX;
   }
 
   test_batch_result_t result = {0};
-  result.err = fd_accdb_restore_write_batch( accdb, fork_id, mode, cnt, pubkeys, slots, lamports, data_lens,
-                                              executables, file_offsets, NULL, &result.ignored, &result.replaced,
-                                              &result.loaded, &result.replaced_lamports, &result.ignored_lamports,
-                                              result.replaced_slots, result.results );
+  result.err = fd_accdb_snapshot_write_batch( accdb, fork_id, mode, cnt, records, slots, lamports, data_lens,
+                                               executables, file_offsets, &result.ignored, &result.replaced,
+                                               &result.loaded, &result.replaced_lamports, &result.ignored_lamports,
+                                               result.replaced_slots, result.results );
   return result;
 }
 
@@ -1843,8 +1847,8 @@ test_write_batch( fd_accdb_t *                         accdb,
                   ulong const                          data_lens[],
                   int const                            executables[],
                   test_store_ctx_t *                   store ) {
-  int mode = fork_id.val!=USHORT_MAX ? FD_ACCDB_RESTORE_MODE_INCREMENTAL : FD_ACCDB_RESTORE_MODE_FULL;
-  if( mode==FD_ACCDB_RESTORE_MODE_FULL ) fork_id = fd_accdb_root_fork_id( accdb );
+  int mode = fork_id.val!=USHORT_MAX ? FD_ACCDB_SNAPSHOT_MODE_INCREMENTAL : FD_ACCDB_SNAPSHOT_MODE_FULL;
+  if( mode==FD_ACCDB_SNAPSHOT_MODE_FULL ) fork_id = fd_accdb_root_fork_id( accdb );
   return test_write_batch_on( accdb, fork_id, mode, cnt, pubkeys, slots, lamports, data_lens, executables, store );
 }
 
@@ -1906,11 +1910,11 @@ test_read_one_meta( void ) {
   test_teardown( accdb, fd );
 }
 
-/* test_fork_hide_ancestor: a fork reads past a hidden ancestor until
-   that ancestor is rooted, and its own records stay ahead of the
+/* test_fork_hide_parent: a fork reads past a hidden parent until
+   that parent is rooted, and its own records stay ahead of the
    hidden ones whichever side writes first. */
 static void
-test_fork_hide_ancestor( void ) {
+test_fork_hide_parent( void ) {
   int fd;
   fd_accdb_t * accdb = test_setup( &fd, 1024UL, 64UL, 8192UL, 8192UL, 1UL<<30UL );
   test_store_ctx_t store = { .fd=fd };
@@ -1918,7 +1922,7 @@ test_fork_hide_ancestor( void ) {
   fd_accdb_fork_id_t snap  = fd_accdb_attach_child( accdb, root );
   fd_accdb_fork_id_t seen  = fd_accdb_attach_child( accdb, snap );
   fd_accdb_fork_id_t blind = fd_accdb_attach_child( accdb, snap );
-  fd_accdb_restore_hide_ancestor( accdb, blind, snap );
+  fd_accdb_snapshot_hide_parent( accdb, blind );
   fd_accdb_fork_id_t child = fd_accdb_attach_child( accdb, blind ); /* inherits the hiding */
   fd_accdb_snapshot_load_begin( accdb );
 
@@ -1928,17 +1932,17 @@ test_fork_hide_ancestor( void ) {
   ulong snap_slot[ 1 ] = { 5UL };    ulong blind_slot[ 1 ] = { 7UL };
   ulong snap_lamp[ 1 ] = { 100UL };  ulong blind_lamp[ 1 ] = { 200UL };
   ulong len[ 1 ] = { 0UL }; int exec[ 1 ] = { 0 };
-  test_write_batch_on( accdb, snap,  FD_ACCDB_RESTORE_MODE_FULL, 1UL, k1, snap_slot,  snap_lamp,  len, exec, &store );
-  test_write_batch_on( accdb, snap,  FD_ACCDB_RESTORE_MODE_FULL, 1UL, k2, snap_slot,  snap_lamp,  len, exec, &store );
-  test_write_batch_on( accdb, blind, FD_ACCDB_RESTORE_MODE_STREAM, 1UL, k2, blind_slot, blind_lamp, len, exec, &store );
-  test_write_batch_on( accdb, blind, FD_ACCDB_RESTORE_MODE_STREAM, 1UL, k3, blind_slot, blind_lamp, len, exec, &store );
-  test_write_batch_on( accdb, snap,  FD_ACCDB_RESTORE_MODE_FULL, 1UL, k3, snap_slot,  snap_lamp,  len, exec, &store );
+  test_write_batch_on( accdb, snap,  FD_ACCDB_SNAPSHOT_MODE_FULL, 1UL, k1, snap_slot,  snap_lamp,  len, exec, &store );
+  test_write_batch_on( accdb, snap,  FD_ACCDB_SNAPSHOT_MODE_FULL, 1UL, k2, snap_slot,  snap_lamp,  len, exec, &store );
+  test_write_batch_on( accdb, blind, FD_ACCDB_SNAPSHOT_MODE_STREAM, 1UL, k2, blind_slot, blind_lamp, len, exec, &store );
+  test_write_batch_on( accdb, blind, FD_ACCDB_SNAPSHOT_MODE_STREAM, 1UL, k3, blind_slot, blind_lamp, len, exec, &store );
+  test_write_batch_on( accdb, snap,  FD_ACCDB_SNAPSHOT_MODE_FULL, 1UL, k3, snap_slot,  snap_lamp,  len, exec, &store );
 
   /* A hidden record is not there yet to the hiding fork, an empty
      streamed one is: that is how a fast boot peer tells a key not
      streamed yet from one that does not exist. */
   uchar pk4[ 32 ] = {6}; uchar const * k4[ 1 ] = { pk4 }; ulong zero[ 1 ] = { 0UL };
-  test_write_batch_on( accdb, blind, FD_ACCDB_RESTORE_MODE_STREAM, 1UL, k4, blind_slot, zero, len, exec, &store );
+  test_write_batch_on( accdb, blind, FD_ACCDB_SNAPSHOT_MODE_STREAM, 1UL, k4, blind_slot, zero, len, exec, &store );
   FD_TEST(  fd_accdb_has_record( accdb, blind, pk4 ) && !fd_accdb_exists( accdb, blind, pk4 ) );
   FD_TEST( !fd_accdb_has_record( accdb, blind, pk1 ) &&  fd_accdb_has_record( accdb, seen, pk1 ) );
   FD_TEST(  fd_accdb_has_record( accdb, blind, pk2 ) );
@@ -1985,7 +1989,7 @@ test_snapshot_load_written( void ) {
   fd_accdb_fork_id_t root   = fd_accdb_attach_child( accdb, SENTINEL );
   fd_accdb_fork_id_t snap   = fd_accdb_attach_child( accdb, root );
   fd_accdb_fork_id_t stream = fd_accdb_attach_child( accdb, snap );
-  fd_accdb_restore_hide_ancestor( accdb, stream, snap );
+  fd_accdb_snapshot_hide_parent( accdb, stream );
   fd_accdb_fork_id_t block  = fd_accdb_attach_child( accdb, stream );
   fd_accdb_snapshot_load_begin( accdb );
   FD_TEST( fd_accdb_snapshot_still_loading( accdb ) && !fd_accdb_snapshot_load_written( accdb ) );
@@ -1997,10 +2001,10 @@ test_snapshot_load_written( void ) {
   ulong snap_slot[ 1 ] = { 5UL };   ulong stream_slot[ 1 ] = { 7UL };
   ulong snap_lamp[ 1 ] = { 100UL }; ulong stream_lamp[ 1 ] = { 200UL }; ulong zero[ 1 ] = { 0UL };
   ulong len[ 1 ] = { 0UL }; int exec[ 1 ] = { 0 };
-  test_write_batch_on( accdb, snap,   FD_ACCDB_RESTORE_MODE_FULL,   1UL, k1, snap_slot,   snap_lamp,   len, exec, &store );
-  test_write_batch_on( accdb, snap,   FD_ACCDB_RESTORE_MODE_FULL,   1UL, k2, snap_slot,   snap_lamp,   len, exec, &store );
-  test_write_batch_on( accdb, stream, FD_ACCDB_RESTORE_MODE_STREAM, 1UL, k2, stream_slot, stream_lamp, len, exec, &store );
-  test_write_batch_on( accdb, stream, FD_ACCDB_RESTORE_MODE_STREAM, 1UL, k3, stream_slot, zero,        len, exec, &store );
+  test_write_batch_on( accdb, snap,   FD_ACCDB_SNAPSHOT_MODE_FULL,   1UL, k1, snap_slot,   snap_lamp,   len, exec, &store );
+  test_write_batch_on( accdb, snap,   FD_ACCDB_SNAPSHOT_MODE_FULL,   1UL, k2, snap_slot,   snap_lamp,   len, exec, &store );
+  test_write_batch_on( accdb, stream, FD_ACCDB_SNAPSHOT_MODE_STREAM, 1UL, k2, stream_slot, stream_lamp, len, exec, &store );
+  test_write_batch_on( accdb, stream, FD_ACCDB_SNAPSHOT_MODE_STREAM, 1UL, k3, stream_slot, zero,        len, exec, &store );
 
   /* Written is still loading: readers keep probing. */
   fd_accdb_snapshot_load_mark_written( accdb );
@@ -2030,8 +2034,8 @@ test_snapshot_load_written( void ) {
   test_teardown( accdb, fd );
 }
 
-/* test_write_cached writes one stream record that is kept in the
-   cache: the record bytes are passed instead of a file offset. */
+/* test_write_cached writes one stream record, header and data, which
+   is kept in the cache. */
 static test_batch_result_t
 test_write_cached( fd_accdb_t *       accdb,
                    fd_accdb_fork_id_t fork_id,
@@ -2040,8 +2044,8 @@ test_write_cached( fd_accdb_t *       accdb,
                    ulong              lamports,
                    uchar const *      data,
                    ulong              data_len ) {
-  static uchar rec[ sizeof(fd_accdb_disk_meta_t)+4096UL ];
-  FD_TEST( data_len<=4096UL );
+  static uchar rec[ sizeof(fd_accdb_disk_meta_t)+(1UL<<20)+1UL ];
+  FD_TEST( data_len<=(1UL<<20)+1UL );
   fd_accdb_disk_meta_t * meta = (fd_accdb_disk_meta_t *)rec;
   fd_memcpy( meta->pubkey, pubkey, 32UL );
   meta->size       = (uint)data_len;
@@ -2049,13 +2053,12 @@ test_write_cached( fd_accdb_t *       accdb,
   fd_memcpy( meta->owner, owner, 32UL );
   if( data_len ) fd_memcpy( rec+sizeof(fd_accdb_disk_meta_t), data, data_len );
 
-  uchar const * pubkeys[ 1 ] = { pubkey }; ulong slots[ 1 ] = { 7UL }; ulong lamp[ 1 ] = { lamports };
+  uchar const * records[ 1 ] = { rec }; ulong slots[ 1 ] = { 7UL }; ulong lamp[ 1 ] = { lamports };
   ulong lens[ 1 ] = { data_len }; int execs[ 1 ] = { 0 }; ulong offs[ 1 ] = { 0UL };
-  fd_accdb_disk_meta_t const * records[ 1 ] = { meta };
   test_batch_result_t result = {0};
-  result.err = fd_accdb_restore_write_batch( accdb, fork_id, FD_ACCDB_RESTORE_MODE_STREAM, 1UL, pubkeys, slots, lamp, lens, execs,
-                                              offs, records, &result.ignored, &result.replaced, &result.loaded,
-                                              &result.replaced_lamports, &result.ignored_lamports, result.replaced_slots, result.results );
+  result.err = fd_accdb_snapshot_write_batch( accdb, fork_id, FD_ACCDB_SNAPSHOT_MODE_STREAM, 1UL, records, slots, lamp, lens, execs,
+                                               offs, &result.ignored, &result.replaced, &result.loaded,
+                                               &result.replaced_lamports, &result.ignored_lamports, result.replaced_slots, result.results );
   FD_TEST( !result.err );
   return result;
 }
@@ -2075,19 +2078,30 @@ test_check_account( fd_accdb_t *       accdb,
   fd_accdb_unread_one( accdb, &acc );
 }
 
-/* test_restore_cached: a stream record kept in the cache is read
+/* test_bytes_freed sums the bytes marked freed over every partition. */
+static ulong
+test_bytes_freed( void ) {
+  fd_accdb_shmem_t const *     shmem = test_shmem_mem;
+  fd_accdb_partition_t const * pool  = (fd_accdb_partition_t const *)( (uchar const *)shmem + shmem->partition_pool_off );
+  ulong sum = 0UL;
+  for( ulong p=0UL; p<shmem->partition_max; p++ ) sum += pool[ p ].bytes_freed;
+  return sum;
+}
+
+/* test_snapshot_cached: a stream record kept in the cache is read
    from its line, a repeat gives the line back, a full class evicts
    earlier records to disk on the way in, the background pre-evict
-   writes more back, and every record reads right throughout.  The
-   counters move like a committed write's. */
+   writes more back, a record with no line to take goes to disk at
+   once, and every record reads right throughout.  The counters move
+   like a committed write's. */
 static void
-test_restore_cached( void ) {
+test_snapshot_cached( void ) {
   int fd;
   fd_accdb_t * accdb = test_setup( &fd, 1UL<<18, 64UL, 8192UL, 8192UL, 1UL<<30UL );
   fd_accdb_fork_id_t root  = fd_accdb_attach_child( accdb, SENTINEL );
   fd_accdb_fork_id_t snap  = fd_accdb_attach_child( accdb, root );
   fd_accdb_fork_id_t blind = fd_accdb_attach_child( accdb, snap );
-  fd_accdb_restore_hide_ancestor( accdb, blind, snap );
+  fd_accdb_snapshot_hide_parent( accdb, blind );
   fd_accdb_fork_id_t child = fd_accdb_attach_child( accdb, blind );
   fd_accdb_snapshot_load_begin( accdb );
 
@@ -2103,7 +2117,7 @@ test_restore_cached( void ) {
   /* In the cache, read from there by the stream fork and its child,
      not on disk. */
   test_batch_result_t r = test_write_cached( accdb, blind, pk1, owner, 500UL, data, sizeof(data) );
-  FD_TEST( r.loaded==1UL && r.results[ 0 ]==FD_ACCDB_RESTORE_WRITE_LOADED );
+  FD_TEST( r.loaded==1UL && r.results[ 0 ]==FD_ACCDB_SNAPSHOT_WRITE_LOADED );
   ulong misses0 = fd_accdb_metrics( accdb )->accounts_not_found_per_class[ cls ];
   test_check_account( accdb, blind, pk1, owner, 500UL, data, sizeof(data) );
   test_check_account( accdb, child, pk1, owner, 500UL, data, sizeof(data) );
@@ -2114,7 +2128,7 @@ test_restore_cached( void ) {
 
   /* A repeat is ignored and its line goes back. */
   r = test_write_cached( accdb, blind, pk1, owner, 501UL, data, sizeof(data) );
-  FD_TEST( r.ignored==1UL && r.results[ 0 ]==FD_ACCDB_RESTORE_WRITE_IGNORED );
+  FD_TEST( r.ignored==1UL && r.results[ 0 ]==FD_ACCDB_SNAPSHOT_WRITE_IGNORED );
   fd_accdb_cache_class_occupancy( accdb, used1, cmax, resv );
   FD_TEST( used1[ cls ]==used0[ cls ]+1UL );
   test_check_account( accdb, child, pk1, owner, 500UL, data, sizeof(data) );
@@ -2124,7 +2138,7 @@ test_restore_cached( void ) {
      streamed. */
   {
     static uchar recs[ 8 ][ sizeof(fd_accdb_disk_meta_t)+300UL ];
-    uchar const * pks8[ 8 ]; fd_accdb_disk_meta_t const * recs8[ 8 ];
+    uchar const * pks8[ 8 ];
     ulong slots8[ 8 ], lamp8[ 8 ], lens8[ 8 ], offs8[ 8 ]; int execs8[ 8 ];
     for( ulong i=0UL; i<8UL; i++ ) {
       fd_accdb_disk_meta_t * meta = (fd_accdb_disk_meta_t *)recs[ i ];
@@ -2136,7 +2150,6 @@ test_restore_cached( void ) {
       meta->size = (uint)lens8[ i ];
       for( ulong b=0UL; b<lens8[ i ]; b++ ) recs[ i ][ sizeof(fd_accdb_disk_meta_t)+b ] = (uchar)(i+b);
       pks8  [ i ] = meta->pubkey;
-      recs8 [ i ] = meta;
       slots8[ i ] = 7UL;
       lamp8 [ i ] = i==7UL ? 0UL : 600UL+i;
       execs8[ i ] = 0;
@@ -2145,9 +2158,9 @@ test_restore_cached( void ) {
     ulong before[ FD_ACCDB_CACHE_CLASS_CNT ];
     fd_accdb_cache_class_occupancy( accdb, before, cmax, resv );
     ulong ign, rep, ld, rl, il, rs[ 8 ]; uchar res[ 8 ];
-    FD_TEST( !fd_accdb_restore_write_batch( accdb, blind, FD_ACCDB_RESTORE_MODE_STREAM, 8UL, pks8, slots8, lamp8, lens8, execs8,
-                                            offs8, recs8, &ign, &rep, &ld, &rl, &il, rs, res ) );
-    FD_TEST( ign==1UL && ld==7UL && res[ 6 ]==FD_ACCDB_RESTORE_WRITE_IGNORED );
+    FD_TEST( !fd_accdb_snapshot_write_batch( accdb, blind, FD_ACCDB_SNAPSHOT_MODE_STREAM, 8UL, pks8, slots8, lamp8, lens8, execs8,
+                                             offs8, &ign, &rep, &ld, &rl, &il, rs, res ) );
+    FD_TEST( ign==1UL && ld==7UL && res[ 6 ]==FD_ACCDB_SNAPSHOT_WRITE_IGNORED );
     for( ulong i=0UL; i<6UL; i++ ) test_check_account( accdb, child, pks8[ i ], owner, lamp8[ i ], recs[ i ]+sizeof(fd_accdb_disk_meta_t), lens8[ i ] );
     FD_TEST( fd_accdb_has_record( accdb, blind, pks8[ 7 ] ) && !fd_accdb_exists( accdb, blind, pks8[ 7 ] ) );
     ulong cls300 = fd_accdb_cache_class( 300UL );
@@ -2166,10 +2179,9 @@ test_restore_cached( void ) {
   }
   FD_TEST( fd_accdb_shmetrics( accdb )->disk_used_bytes>=disk0+extra*sizeof(fd_accdb_disk_meta_t) );
   FD_TEST( fd_accdb_metrics( accdb )->accounts_evicted>=extra );
-  fd_accdb_cache_class_occupancy( accdb, used1, cmax, resv );
-  FD_TEST( used1[ cls ]==cmax[ cls ] );
+  fd_accdb_cache_class_occupancy( accdb, used0, cmax, resv );
 
-  /* The class is full of dirty lines, so the background pre-evict
+  /* The class holds dirty lines, so the background pre-evict
      writes some back to disk and frees their lines, given enough
      ticks for its sweep. */
   ulong preevicted0 = fd_accdb_metrics( accdb )->accounts_preevicted;
@@ -2178,7 +2190,7 @@ test_restore_cached( void ) {
   FD_TEST( fd_accdb_metrics( accdb )->accounts_preevicted>preevicted0 );
   FD_TEST( fd_accdb_shmetrics( accdb )->disk_used_bytes>disk0 );
   fd_accdb_cache_class_occupancy( accdb, used1, cmax, resv );
-  FD_TEST( used1[ cls ]<cmax[ cls ] );
+  FD_TEST( used1[ cls ]<used0[ cls ] );
 
   /* Every record reads right, from its line or from disk. */
   for( ulong i=0UL; i<n; i++ ) {
@@ -2186,6 +2198,29 @@ test_restore_cached( void ) {
     test_check_account( accdb, child, pk, owner, i+1UL, NULL, 0UL );
   }
   test_check_account( accdb, child, pk1, owner, 500UL, data, sizeof(data) );
+
+  /* A record of the largest class has no line to take.  It goes to
+     disk at once, and a repeat gives its disk bytes back. */
+  {
+    static uchar big[ (1UL<<20)+1UL ];
+    for( ulong i=0UL; i<sizeof(big); i++ ) big[ i ] = (uchar)(i*13UL);
+    uchar pkb[ 32 ] = {8};
+    FD_TEST( fd_accdb_cache_class( sizeof(big) )==FD_ACCDB_CACHE_CLASS_CNT-1UL );
+    fd_accdb_flush_metrics( accdb );
+    disk0 = fd_accdb_shmetrics( accdb )->disk_used_bytes;
+    r = test_write_cached( accdb, blind, pkb, owner, 700UL, big, sizeof(big) );
+    FD_TEST( r.loaded==1UL );
+    fd_accdb_flush_metrics( accdb );
+    FD_TEST( fd_accdb_shmetrics( accdb )->disk_used_bytes==disk0+sizeof(fd_accdb_disk_meta_t)+sizeof(big) );
+    test_check_account( accdb, child, pkb, owner, 700UL, big, sizeof(big) );
+    ulong freed0 = test_bytes_freed();
+    r = test_write_cached( accdb, blind, pkb, owner, 701UL, big, sizeof(big) );
+    FD_TEST( r.ignored==1UL );
+    FD_TEST( test_bytes_freed()==freed0+sizeof(fd_accdb_disk_meta_t)+sizeof(big) );
+    fd_accdb_flush_metrics( accdb );
+    FD_TEST( fd_accdb_shmetrics( accdb )->disk_used_bytes==disk0+sizeof(fd_accdb_disk_meta_t)+sizeof(big) );
+    test_check_account( accdb, child, pkb, owner, 700UL, big, sizeof(big) );
+  }
 
   /* Rooting keeps them. */
   fd_accdb_advance_root( accdb, snap );
@@ -2199,7 +2234,7 @@ test_restore_cached( void ) {
   }
   fd_accdb_snapshot_load_end( accdb );
   fd_accdb_flush_metrics( accdb );
-  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==7UL+n ); /* rooting dropped the empty record */
+  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==8UL+n ); /* rooting dropped the empty record */
   test_teardown( accdb, fd );
 }
 
@@ -2328,22 +2363,22 @@ test_snapshot_equal_slot_rejected( void ) {
   /* In stream mode the repeat is dropped instead, whether it is
      already in the chain or earlier in the same batch, and without
      looking at the slot. */
-  result = test_write_batch_on( accdb, root, FD_ACCDB_RESTORE_MODE_STREAM, 1UL, pubkeys, slots, lamports, data_lens, execs, &store );
+  result = test_write_batch_on( accdb, root, FD_ACCDB_SNAPSHOT_MODE_STREAM, 1UL, pubkeys, slots, lamports, data_lens, execs, &store );
   FD_TEST( !result.err && !result.loaded && result.ignored==1UL && result.ignored_lamports==3UL );
-  FD_TEST( result.results[0]==FD_ACCDB_RESTORE_WRITE_IGNORED );
+  FD_TEST( result.results[0]==FD_ACCDB_SNAPSHOT_WRITE_IGNORED );
   FD_TEST( fd_accdb_lamports( accdb, root, pubkey )==2UL );
   slots[ 0 ] = 200UL;
-  result = test_write_batch_on( accdb, root, FD_ACCDB_RESTORE_MODE_STREAM, 1UL, pubkeys, slots, lamports, data_lens, execs, &store );
-  FD_TEST( !result.err && !result.loaded && result.ignored==1UL && result.results[0]==FD_ACCDB_RESTORE_WRITE_IGNORED );
+  result = test_write_batch_on( accdb, root, FD_ACCDB_SNAPSHOT_MODE_STREAM, 1UL, pubkeys, slots, lamports, data_lens, execs, &store );
+  FD_TEST( !result.err && !result.loaded && result.ignored==1UL && result.results[0]==FD_ACCDB_SNAPSHOT_WRITE_IGNORED );
   FD_TEST( fd_accdb_lamports( accdb, root, pubkey )==2UL );
   slots[ 0 ] = 100UL;
 
   uchar pubkey2[ 32UL ] = {2};
   pubkeys[ 0 ] = pubkeys[ 1 ] = pubkey2;
   slots[ 1 ] = 100UL;
-  result = test_write_batch_on( accdb, root, FD_ACCDB_RESTORE_MODE_STREAM, 2UL, pubkeys, slots, lamports, data_lens, execs, &store );
+  result = test_write_batch_on( accdb, root, FD_ACCDB_SNAPSHOT_MODE_STREAM, 2UL, pubkeys, slots, lamports, data_lens, execs, &store );
   FD_TEST( !result.err && result.loaded==1UL && result.ignored==1UL );
-  FD_TEST( result.results[0]==FD_ACCDB_RESTORE_WRITE_LOADED && result.results[1]==FD_ACCDB_RESTORE_WRITE_IGNORED );
+  FD_TEST( result.results[0]==FD_ACCDB_SNAPSHOT_WRITE_LOADED && result.results[1]==FD_ACCDB_SNAPSHOT_WRITE_IGNORED );
   FD_TEST( fd_accdb_lamports( accdb, root, pubkey2 )==3UL );
 
   fd_accdb_snapshot_load_end( accdb );
@@ -2936,17 +2971,17 @@ test_snapshot_write_results( void ) {
 
   /* First versions load. */
   r = test_write_batch( accdb, SENTINEL, 2UL, pubkeys, (ulong[]){ 10UL, 10UL }, (ulong[]){ 100UL, 5UL }, (ulong[]){ 200UL, 64UL }, executables, &store );
-  FD_TEST( !r.err && r.results[0]==FD_ACCDB_RESTORE_WRITE_LOADED && r.results[1]==FD_ACCDB_RESTORE_WRITE_LOADED );
+  FD_TEST( !r.err && r.results[0]==FD_ACCDB_SNAPSHOT_WRITE_LOADED && r.results[1]==FD_ACCDB_SNAPSHOT_WRITE_LOADED );
 
   /* Newer pk0 replaces a funded version, older pk1 is ignored. */
   r = test_write_batch( accdb, SENTINEL, 2UL, pubkeys, (ulong[]){ 20UL, 5UL }, (ulong[]){ 0UL, 7UL }, (ulong[]){ 0UL, 64UL }, executables, &store );
-  FD_TEST( !r.err && r.results[0]==FD_ACCDB_RESTORE_WRITE_REPLACED && r.results[1]==FD_ACCDB_RESTORE_WRITE_IGNORED );
+  FD_TEST( !r.err && r.results[0]==FD_ACCDB_SNAPSHOT_WRITE_REPLACED && r.results[1]==FD_ACCDB_SNAPSHOT_WRITE_IGNORED );
   FD_TEST( r.ignored==1UL && r.replaced==1UL && r.loaded==0UL );
   FD_TEST( r.replaced_slots[0]==10UL && r.replaced_slots[1]==ULONG_MAX );
 
   /* Replacing an empty version reports LOADED. */
   r = test_write_batch( accdb, SENTINEL, 2UL, pubkeys, (ulong[]){ 30UL, 30UL }, (ulong[]){ 9UL, 6UL }, (ulong[]){ 200UL, 64UL }, executables, &store );
-  FD_TEST( !r.err && r.results[0]==FD_ACCDB_RESTORE_WRITE_LOADED && r.results[1]==FD_ACCDB_RESTORE_WRITE_REPLACED );
+  FD_TEST( !r.err && r.results[0]==FD_ACCDB_SNAPSHOT_WRITE_LOADED && r.results[1]==FD_ACCDB_SNAPSHOT_WRITE_REPLACED );
   FD_TEST( r.replaced_slots[0]==ULONG_MAX && r.replaced_slots[1]==10UL );
   fd_accdb_snapshot_load_end( accdb );
 
@@ -2955,16 +2990,16 @@ test_snapshot_write_results( void ) {
   fd_accdb_fork_id_t incr = fd_accdb_attach_child( accdb, root );
   fd_accdb_snapshot_load_begin( accdb );
   r = test_write_batch( accdb, incr, 2UL, pubkeys, (ulong[]){ 40UL, 25UL }, (ulong[]){ 11UL, 8UL }, (ulong[]){ 200UL, 64UL }, executables, &store );
-  FD_TEST( !r.err && r.results[0]==FD_ACCDB_RESTORE_WRITE_REPLACED_CROSS && r.results[1]==FD_ACCDB_RESTORE_WRITE_IGNORED );
+  FD_TEST( !r.err && r.results[0]==FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS && r.results[1]==FD_ACCDB_SNAPSHOT_WRITE_IGNORED );
   FD_TEST( r.replaced_slots[0]==30UL && r.replaced_slots[1]==ULONG_MAX );
   r = test_write_batch( accdb, incr, 2UL, pubkeys, (ulong[]){ 41UL, 41UL }, (ulong[]){ 12UL, 8UL }, (ulong[]){ 200UL, 64UL }, executables, &store );
-  FD_TEST( !r.err && r.results[0]==FD_ACCDB_RESTORE_WRITE_REPLACED && r.results[1]==FD_ACCDB_RESTORE_WRITE_REPLACED_CROSS );
+  FD_TEST( !r.err && r.results[0]==FD_ACCDB_SNAPSHOT_WRITE_REPLACED && r.results[1]==FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS );
   fd_accdb_snapshot_load_end( accdb );
 
   test_teardown( accdb, fd );
 }
 
-/* A fork that is not an ancestor of the snapshot loader's fork writes
+/* A fork newer than the snapshot loader's fork writes
    a key before the loader reaches it.  The loader must keep that write
    ahead of its own copy, so the fork keeps reading its own value
    during the load, after it, and after it is rooted. */
@@ -2985,11 +3020,11 @@ test_snapshot_behind_live_full( void ) {
   uchar const * pks[ 1 ] = { key };
   int execs[ 1 ] = { 0 };
   test_batch_result_t r = test_write_batch( accdb, SENTINEL, 1UL, pks, (ulong[]){ 10UL }, (ulong[]){ 100UL }, (ulong[]){ 0UL }, execs, &store );
-  FD_TEST( !r.err && r.results[0]==FD_ACCDB_RESTORE_WRITE_LOADED && r.loaded==1UL );
+  FD_TEST( !r.err && r.results[0]==FD_ACCDB_SNAPSHOT_WRITE_LOADED && r.loaded==1UL );
 
   /* A second copy from the stream replaces the first and is counted. */
   r = test_write_batch( accdb, SENTINEL, 1UL, pks, (ulong[]){ 20UL }, (ulong[]){ 150UL }, (ulong[]){ 0UL }, execs, &store );
-  FD_TEST( !r.err && r.results[0]==FD_ACCDB_RESTORE_WRITE_REPLACED && r.replaced_lamports==100UL );
+  FD_TEST( !r.err && r.results[0]==FD_ACCDB_SNAPSHOT_WRITE_REPLACED && r.replaced_lamports==100UL );
 
   ulong got = 0UL;
   FD_TEST( accdb_read( accdb, child, key, &got, NULL, NULL, NULL ) && got==500UL );
@@ -3026,12 +3061,12 @@ test_snapshot_behind_live_incremental( void ) {
   uchar const * pks[ 1 ] = { key };
   int execs[ 1 ] = { 0 };
   test_batch_result_t r = test_write_batch( accdb, SENTINEL, 1UL, pks, (ulong[]){ 5UL }, (ulong[]){ 100UL }, (ulong[]){ 0UL }, execs, &store );
-  FD_TEST( !r.err && r.results[0]==FD_ACCDB_RESTORE_WRITE_LOADED );
+  FD_TEST( !r.err && r.results[0]==FD_ACCDB_SNAPSHOT_WRITE_LOADED );
 
   accdb_write( accdb, d, key, 500UL, NULL, 0UL, owner );
 
   r = test_write_batch( accdb, incr, 1UL, pks, (ulong[]){ 20UL }, (ulong[]){ 200UL }, (ulong[]){ 0UL }, execs, &store );
-  FD_TEST( !r.err && r.results[0]==FD_ACCDB_RESTORE_WRITE_REPLACED_CROSS && r.replaced_lamports==100UL );
+  FD_TEST( !r.err && r.results[0]==FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS && r.replaced_lamports==100UL );
 
   ulong got = 0UL;
   FD_TEST( accdb_read( accdb, d,    key, &got, NULL, NULL, NULL ) && got==500UL );
@@ -3057,7 +3092,7 @@ test_snapshot_behind_live_incremental( void ) {
    fork sees it until it is rooted, and rooting a fork with no txn
    records works. */
 static void
-test_restore_full_on_fork( void ) {
+test_snapshot_full_on_fork( void ) {
   int fd;
   fd_accdb_t * accdb = test_setup( &fd, 1024UL, 64UL, 1024UL, 64UL, 11UL<<20UL );
   test_store_ctx_t store = { .fd=fd };
@@ -3070,8 +3105,8 @@ test_restore_full_on_fork( void ) {
   uchar key[ 32UL ] = { 0xF2 };
   uchar const * pks[ 1 ] = { key };
   int execs[ 1 ] = { 0 };
-  test_batch_result_t r = test_write_batch_on( accdb, snap, FD_ACCDB_RESTORE_MODE_FULL, 1UL, pks, (ulong[]){ 10UL }, (ulong[]){ 100UL }, (ulong[]){ 0UL }, execs, &store );
-  FD_TEST( !r.err && r.results[0]==FD_ACCDB_RESTORE_WRITE_LOADED );
+  test_batch_result_t r = test_write_batch_on( accdb, snap, FD_ACCDB_SNAPSHOT_MODE_FULL, 1UL, pks, (ulong[]){ 10UL }, (ulong[]){ 100UL }, (ulong[]){ 0UL }, execs, &store );
+  FD_TEST( !r.err && r.results[0]==FD_ACCDB_SNAPSHOT_WRITE_LOADED );
 
   ulong got = 0UL;
   FD_TEST( accdb_read( accdb, snap, key, &got, NULL, NULL, NULL ) && got==100UL );
@@ -3081,8 +3116,8 @@ test_restore_full_on_fork( void ) {
 
   /* An incremental on top of it supersedes the full copy. */
   fd_accdb_fork_id_t incr = fd_accdb_attach_child( accdb, snap );
-  r = test_write_batch_on( accdb, incr, FD_ACCDB_RESTORE_MODE_INCREMENTAL, 1UL, pks, (ulong[]){ 20UL }, (ulong[]){ 200UL }, (ulong[]){ 0UL }, execs, &store );
-  FD_TEST( !r.err && r.results[0]==FD_ACCDB_RESTORE_WRITE_REPLACED_CROSS && r.replaced_lamports==100UL );
+  r = test_write_batch_on( accdb, incr, FD_ACCDB_SNAPSHOT_MODE_INCREMENTAL, 1UL, pks, (ulong[]){ 20UL }, (ulong[]){ 200UL }, (ulong[]){ 0UL }, execs, &store );
+  FD_TEST( !r.err && r.results[0]==FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS && r.replaced_lamports==100UL );
 
   fd_accdb_snapshot_load_end( accdb );
   fd_accdb_advance_root( accdb, snap );
@@ -3966,12 +4001,12 @@ main( int     argc,
   test_reserve_write_dead_tail();
   FD_LOG_NOTICE(( "test_snapshot_write_head ..." ));
   test_snapshot_write_head();
-  FD_LOG_NOTICE(( "test_fork_hide_ancestor ..." ));
-  test_fork_hide_ancestor();
+  FD_LOG_NOTICE(( "test_fork_hide_parent ..." ));
+  test_fork_hide_parent();
   FD_LOG_NOTICE(( "test_snapshot_load_written ..." ));
   test_snapshot_load_written();
-  FD_LOG_NOTICE(( "test_restore_cached ..." ));
-  test_restore_cached();
+  FD_LOG_NOTICE(( "test_snapshot_cached ..." ));
+  test_snapshot_cached();
 
   FD_LOG_NOTICE(( "test_overwrite_same_fork ..." ));
   test_overwrite_same_fork();
@@ -4079,8 +4114,8 @@ main( int     argc,
   FD_LOG_NOTICE(( "test_snapshot_behind_live_incremental ..." ));
   test_snapshot_behind_live_incremental();
 
-  FD_LOG_NOTICE(( "test_restore_full_on_fork ..." ));
-  test_restore_full_on_fork();
+  FD_LOG_NOTICE(( "test_snapshot_full_on_fork ..." ));
+  test_snapshot_full_on_fork();
 
   FD_LOG_NOTICE(( "test_incremental_retry_reuses_acc_pool ..." ));
   test_incremental_retry_reuses_acc_pool();
