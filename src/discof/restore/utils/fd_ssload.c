@@ -356,11 +356,6 @@ fd_ssload_recover_apply( fd_snapshot_manifest_t * manifest,
   ulong epoch = fd_slot_to_epoch( epoch_schedule, manifest->slot, NULL );
   bank->f.epoch = epoch;
 
-  fd_rent_t * rent = &bank->f.rent;
-  rent->lamports_per_uint8_year = manifest->rent_params.lamports_per_uint8_year;
-  rent->exemption_threshold     = manifest->rent_params.exemption_threshold;
-  rent->burn_percent            = manifest->rent_params.burn_percent;
-
   /* https://github.com/anza-xyz/agave/blob/v3.0.6/ledger/src/blockstore_processor.rs#L1118
      None gets treated as 0 for hash verification. */
   ulong restored_hashes_per_tick = manifest->has_hashes_per_tick ? manifest->hashes_per_tick : 0UL;

@@ -528,8 +528,6 @@ test_manifest_roundtrip( fd_svm_mini_t * mini,
   FD_TEST( manifest->transaction_count==bank->f.parent_txn_count+bank->f.txn_count );
   FD_TEST( manifest->ticks_per_slot==bank->f.ticks_per_slot );
   FD_TEST( manifest->epoch_schedule_params.slots_per_epoch==bank->f.epoch_schedule.slots_per_epoch );
-  FD_TEST( manifest->rent_params.lamports_per_uint8_year==bank->f.rent.lamports_per_uint8_year );
-  FD_TEST( manifest->rent_params.burn_percent==bank->f.rent.burn_percent );
   FD_TEST( manifest->has_block_id );
   FD_TEST( !memcmp( manifest->block_id, block_id.uc, sizeof(fd_hash_t) ) );
 
