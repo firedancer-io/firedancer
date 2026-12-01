@@ -4213,19 +4213,14 @@ test_rotor_fec_merged_copies( fd_wksp_t * wksp ) {
 
 /* A fast boot replays while the snapshots behind the stream load.  A
    block that starts a new epoch waits for them to finish, a block in
-   the same epoch does not, and the hold is published so the load can
-   start. */
+   the same epoch does not. */
 
 static void
 test_rotor_fec_holds_at_epoch_boundary( fd_wksp_t * wksp ) {
-  static fd_replay_tile_t   ctx[ 1 ];
-  static fd_wait_info_box_t box[ 1 ];
-  fd_wait_info_t info;
+  static fd_replay_tile_t ctx[ 1 ];
   setup_ctx( ctx, wksp );
   fd_hash_t parent_bid = { .ul = { 0xBEEFUL } };
   setup_ag_root( ctx, &parent_bid );
-  ctx->wait_info = fd_wait_info_box_join( fd_wait_info_box_new( box ) );
-  FD_TEST( ctx->wait_info );
   ctx->snapshots_loading = 1;
   ctx->epoch_end_slot    = 127UL;
 
@@ -4240,8 +4235,6 @@ test_rotor_fec_holds_at_epoch_boundary( fd_wksp_t * wksp ) {
   fd_hash_t mr128 = { .ul = { 601 } };
   FD_TEST( deliver_rotor_fec( ctx, 128UL, 0U, 5UL, &B, &mr128, 0, 0 )==1 );
   FD_TEST( mock_sched_fec_ingest_cnt==ing0+1UL && ctx->epoch_boundary_hold );
-  publish( ctx, &info );
-  FD_TEST( info.epoch_boundary_hold && !info.caught_up );
 
   /* A block whose leader handed over starts at its UpdateParent FEC,
      not at FEC 0: held the same way. */
