@@ -381,6 +381,7 @@ check_download_progress( fd_snapld_tile_t *  ctx,
                        "is below the minimum download speed %u MiB/s, cancelling download",
                        download_speed_mibs, FD_SNAPLD_DOWNLOAD_WINDOW_NS / (ulong)1e9,
                        ctx->load_full ? "full" : "incremental", ctx->config.min_download_speed_mibs ));
+      if( FD_UNLIKELY( handle_connection_failure( ctx, now ) ) ) return -1;
       transition_malformed( ctx, stem );
       fd_sshttp_cancel( ctx->sshttp );
       return -1;
@@ -649,6 +650,7 @@ after_credit( fd_snapld_tile_t *  ctx,
                                "cancelling snapshot download",
                                ctx->download_speed_mibs, ctx->bytes_in_batch>>20UL, ctx->load_full ? "full" : "incremental",
                                (double)(ctx->config.min_download_speed_mibs) ));
+              if( FD_UNLIKELY( handle_connection_failure( ctx, now ) ) ) break;
               transition_malformed( ctx, stem );
               fd_sshttp_cancel( ctx->sshttp );
               break;
