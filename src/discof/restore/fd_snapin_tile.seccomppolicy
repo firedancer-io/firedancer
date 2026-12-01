@@ -62,7 +62,8 @@ pwrite64: (or (eq (arg 0) accounts_direct_fd)
 #
 # The fast boot stream tile keeps its records in the accounts database
 # cache.  When the cache gives up a dirty line to make room for one,
-# the tile writes that line's account to the file first.
+# the tile writes that line's account to the file first.  A record
+# the cache has no line for is written to the file right away.
 #
 # arg 0 is the file descriptor to write to.
 pwritev2: (eq (arg 0) accounts_fd)

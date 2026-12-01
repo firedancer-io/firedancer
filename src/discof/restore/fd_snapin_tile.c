@@ -1473,33 +1473,46 @@ writer_pwrite( fd_snapin_tile_t * ctx,
   }
 }
 
-/* writer_publish puts the records staged in the writer buffer into
-   the accounts database, in batches of 8, and updates the snooped
-   stake delegations and the counters.  The records are on disk at
-   base_off, or kept in the accounts db cache when cached is set. */
-
 static int
-writer_publish( fd_snapin_tile_t * ctx,
-                ulong              base_off,
-                int                cached ) {
+writer_flush( fd_snapin_tile_t * ctx ) {
+  if( FD_UNLIKELY( !ctx->writer.buf_used ) ) return 0;
+
+  /* Pad the range to FD_SNAPIN_DIRECT_ALIGN for O_DIRECT.  The padding
+     is a dead record so compaction reclaims it after snapshot loading
+     finishes. */
+  ulong used   = ctx->writer.buf_used;
+  ulong padded = fd_ulong_align_up( used+sizeof(fd_accdb_disk_meta_t), FD_SNAPIN_DIRECT_ALIGN );
+  FD_TEST( padded<=FD_SNAPIN_WRITE_BUF_SZ );
+  fd_memset( ctx->writer.buf+used, 0, padded-used );
+  fd_accdb_disk_meta_t * dummy_record = (fd_accdb_disk_meta_t *)( ctx->writer.buf+used );
+  dummy_record->size = (uint)( padded-used-sizeof(fd_accdb_disk_meta_t) );
+
+  /* The offset is aligned because partition sizes are multiples of
+     FD_SNAPIN_DIRECT_ALIGN (whole GiB), the snapin tiles are the only
+     cold head writers during the load, and every reservation they make
+     is a multiple of FD_SNAPIN_DIRECT_ALIGN.  A stream's records go
+     into the accounts db cache instead. */
+  ulong base_off = ctx->fast_boot.stream ? 0UL : fd_accdb_snapshot_reserve_write( ctx->accdb, padded, padded-used );
+  FD_TEST( fd_ulong_is_aligned( base_off, FD_SNAPIN_DIRECT_ALIGN ) );
+  if( FD_LIKELY( !ctx->fast_boot.stream ) ) writer_pwrite( ctx, ctx->writer.buf, padded, base_off );
+
   fd_accdb_fork_id_t          fork_id    = { .val = (ushort)ctx->load_fork };
   ushort                      stake_fork = FD_VOLATILE_CONST( ctx->shmem->stake_fork );
   fd_snapin_account_batch_t * batch      = &ctx->writer.batch;
   ulong                       tile_idx   = ctx->tile_idx;
 
-  uchar const *                pubkeys        [ FD_SSPARSE_ACC_BATCH_MAX ];
-  ulong                        slots          [ FD_SSPARSE_ACC_BATCH_MAX ];
-  ulong                        data_lens      [ FD_SSPARSE_ACC_BATCH_MAX ];
-  ulong                        file_offsets   [ FD_SSPARSE_ACC_BATCH_MAX ];
-  fd_accdb_disk_meta_t const * cache_records  [ FD_SSPARSE_ACC_BATCH_MAX ];
-  uchar                        results        [ FD_SSPARSE_ACC_BATCH_MAX ];
-  ulong                        replaced_slots [ FD_SSPARSE_ACC_BATCH_MAX ];
+  uchar const * pubkeys[ FD_SSPARSE_ACC_BATCH_MAX ];
+  ulong slots          [ FD_SSPARSE_ACC_BATCH_MAX ];
+  ulong data_lens      [ FD_SSPARSE_ACC_BATCH_MAX ];
+  ulong file_offsets   [ FD_SSPARSE_ACC_BATCH_MAX ];
+  uchar results        [ FD_SSPARSE_ACC_BATCH_MAX ];
+  ulong replaced_slots [ FD_SSPARSE_ACC_BATCH_MAX ];
   ulong buf_off = 0UL;
 
   /* In fast boot, incrementals and full snapshots share the same fork. */
-  int mode =   ctx->fast_boot.stream                 ? FD_ACCDB_RESTORE_MODE_STREAM :
-             ( ctx->full || ctx->fast_boot.enabled ) ? FD_ACCDB_RESTORE_MODE_FULL :
-                                                       FD_ACCDB_RESTORE_MODE_INCREMENTAL;
+  int mode =   ctx->fast_boot.stream                 ? FD_ACCDB_SNAPSHOT_MODE_STREAM :
+             ( ctx->full || ctx->fast_boot.enabled ) ? FD_ACCDB_SNAPSHOT_MODE_FULL :
+                                                       FD_ACCDB_SNAPSHOT_MODE_INCREMENTAL;
 
   /* Flush accounts in batches of 8 */
   for( ulong batch_off=0UL; batch_off<batch->cnt; batch_off+=FD_SSPARSE_ACC_BATCH_MAX ) {
@@ -1510,22 +1523,21 @@ writer_publish( fd_snapin_tile_t * ctx,
     for( ulong i=0UL; i<cnt; i++ ) {
       ulong idx = batch_off+i;
 
-      pubkeys      [ i ] = ctx->writer.buf+buf_off;
-      cache_records[ i ] = (fd_accdb_disk_meta_t const *)( ctx->writer.buf+buf_off );
-      slots        [ i ] = (ulong)batch->slots    [ idx ];
-      data_lens    [ i ] = (ulong)batch->data_lens[ idx ];
-      file_offsets [ i ] = base_off+buf_off;
+      pubkeys     [ i ] = ctx->writer.buf+buf_off;
+      slots       [ i ] = (ulong)batch->slots    [ idx ];
+      data_lens   [ i ] = (ulong)batch->data_lens[ idx ];
+      file_offsets[ i ] = base_off+buf_off;
 
       buf_off += sizeof(fd_accdb_disk_meta_t)+data_lens[ i ];
       fd_uwide_inc( &input_lamports_hi, &input_lamports, input_lamports_hi, input_lamports, batch->lamports[ idx ] );
     }
 
     ulong accounts_ignored, accounts_replaced, accounts_loaded, replaced_lamports, ignored_lamports;
-    if( FD_UNLIKELY( fd_accdb_restore_write_batch( ctx->accdb, fork_id, mode, cnt, pubkeys,
-                                                   slots, batch->lamports+batch_off,
-                                                   data_lens, batch->executables+batch_off,
-                                                   file_offsets, cached ? cache_records : NULL, &accounts_ignored, &accounts_replaced,
-                                                   &accounts_loaded, &replaced_lamports, &ignored_lamports, replaced_slots, results ) ) ) {
+    if( FD_UNLIKELY( fd_accdb_snapshot_write_batch( ctx->accdb, fork_id, mode, cnt, pubkeys,
+                                                    slots, batch->lamports+batch_off,
+                                                    data_lens, batch->executables+batch_off,
+                                                    file_offsets, &accounts_ignored, &accounts_replaced,
+                                                    &accounts_loaded, &replaced_lamports, &ignored_lamports, replaced_slots, results ) ) ) {
       return 1;
     }
 
@@ -1533,7 +1545,7 @@ writer_publish( fd_snapin_tile_t * ctx,
        delegation and replaced a funded version tombstones it, so a tile
        still holding the older version cannot leave it behind. */
     for( ulong i=0UL; i<cnt; i++ ) {
-      if( FD_UNLIKELY( results[ i ]==FD_ACCDB_RESTORE_WRITE_IGNORED ) ) continue;
+      if( FD_UNLIKELY( results[ i ]==FD_ACCDB_SNAPSHOT_WRITE_IGNORED ) ) continue;
 
       ulong               lamports = batch->lamports[ batch_off+i ];
       fd_pubkey_t const * pubkey   = (fd_pubkey_t const *)pubkeys[ i ];
@@ -1550,10 +1562,9 @@ writer_publish( fd_snapin_tile_t * ctx,
         }
       }
 
-      if( FD_UNLIKELY( replaced_slots[ i ]!=ULONG_MAX ) ) {
-        fd_stake_delegations_fork_remove( ctx->stake_delegations, stake_fork, slots[ i ], pubkey,
-                                          results[ i ]==FD_ACCDB_RESTORE_WRITE_REPLACED_CROSS ||
-                                          ( !ctx->full && replaced_slots[ i ]<=ctx->full_slot ) );
+      int replacing_full_entry = results[ i ]==FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS || ( !ctx->full && replaced_slots[ i ]<=ctx->full_slot );
+      if( FD_UNLIKELY( replacing_full_entry || results[ i ]==FD_ACCDB_SNAPSHOT_WRITE_REPLACED ) ) {
+        fd_stake_delegations_fork_remove( ctx->stake_delegations, stake_fork, slots[ i ], pubkey, replacing_full_entry );
       }
     }
 
@@ -1578,33 +1589,6 @@ writer_publish( fd_snapin_tile_t * ctx,
   ctx->writer.buf_used  = 0UL;
   ctx->writer.batch.cnt = 0UL;
   return 0;
-}
-
-static int
-writer_flush( fd_snapin_tile_t * ctx ) {
-  if( FD_UNLIKELY( !ctx->writer.buf_used ) ) return 0;
-
-  /* A stream's records go into the accounts db cache instead. */
-  if( FD_UNLIKELY( ctx->fast_boot.stream ) ) return writer_publish( ctx, 0UL, 1 );
-
-  /* Pad the range to FD_SNAPIN_DIRECT_ALIGN for O_DIRECT.  The padding
-     is a dead record so compaction reclaims it after snapshot loading
-     finishes. */
-  ulong used   = ctx->writer.buf_used;
-  ulong padded = fd_ulong_align_up( used+sizeof(fd_accdb_disk_meta_t), FD_SNAPIN_DIRECT_ALIGN );
-  FD_TEST( padded<=FD_SNAPIN_WRITE_BUF_SZ );
-  fd_memset( ctx->writer.buf+used, 0, padded-used );
-  fd_accdb_disk_meta_t * dummy_record = (fd_accdb_disk_meta_t *)( ctx->writer.buf+used );
-  dummy_record->size = (uint)( padded-used-sizeof(fd_accdb_disk_meta_t) );
-
-  /* The offset is aligned because partition sizes are multiples of
-     FD_SNAPIN_DIRECT_ALIGN (whole GiB), the snapin tiles are the only
-     writers on the loader's write head, and every reservation they
-     make is a multiple of FD_SNAPIN_DIRECT_ALIGN. */
-  ulong base_off = fd_accdb_snapshot_reserve_write( ctx->accdb, padded, padded-used );
-  FD_TEST( fd_ulong_is_aligned( base_off, FD_SNAPIN_DIRECT_ALIGN ) );
-  writer_pwrite( ctx, ctx->writer.buf, padded, base_off );
-  return writer_publish( ctx, base_off, 0 );
 }
 
 static int
@@ -2166,7 +2150,7 @@ handle_control_frag( fd_snapin_tile_t *  ctx,
            the load ends, so nothing outside that fork sees it until the
            whole load is complete. */
         ctx->lead.accdb_full_fork_id = fd_accdb_attach_child( ctx->accdb, parent );
-        if( FD_UNLIKELY( ctx->fast_boot.enabled ) ) fd_accdb_restore_hide_ancestor( ctx->accdb, ctx->lead.accdb_full_fork_id, ctx->lead.fast_boot.snapshot_fork_id );
+        if( FD_UNLIKELY( ctx->fast_boot.enabled ) ) fd_accdb_snapshot_hide_parent( ctx->accdb, ctx->lead.accdb_full_fork_id );
 
         fd_accdb_snapshot_load_begin( ctx->accdb );
       } else {

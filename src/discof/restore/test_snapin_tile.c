@@ -84,8 +84,7 @@ static ulong test_parser_call_cnt;
 static ulong test_accdb_advance_root_cnt;
 static ushort test_accdb_advance_root_ids[ 8UL ]; /* forks rooted, in order */
 static ulong  test_accdb_hide_cnt;
-static ushort test_accdb_hide_ids[ 4UL ];           /* ancestors hidden, in order */
-static ushort test_accdb_hide_forks[ 4UL ];         /* forks they were hidden from, in order */
+static ushort test_accdb_hide_fork;                 /* last fork whose parent was hidden */
 static ushort test_accdb_attach_parents[ 8UL ];     /* parent of each attach, in order */
 static ushort test_accdb_attach_seq;               /* when set, attach_child hands out these ids in turn */
 static ulong test_accdb_load_begin_cnt;
@@ -172,7 +171,7 @@ test_stem_publish( fd_stem_context_t * stem,
 
 #define fd_accdb_reset                               mock_accdb_reset
 #define fd_accdb_attach_child                        mock_accdb_attach_child
-#define fd_accdb_restore_hide_ancestor               mock_accdb_restore_hide_ancestor
+#define fd_accdb_snapshot_hide_parent                mock_accdb_snapshot_hide_parent
 #define fd_accdb_purge                               mock_accdb_purge
 #define fd_accdb_advance_root                        mock_accdb_advance_root
 #define fd_accdb_snapshot_load_begin                 mock_accdb_snapshot_load_begin
@@ -183,7 +182,7 @@ test_stem_publish( fd_stem_context_t * stem,
 #define fd_accdb_snapshot_save_whead                 mock_accdb_snapshot_save_whead
 #define fd_accdb_snapshot_revert_whead               mock_accdb_snapshot_revert_whead
 #define fd_accdb_snapshot_reserve_write              mock_accdb_snapshot_reserve_write
-#define fd_accdb_restore_write_batch                 mock_accdb_restore_write_batch
+#define fd_accdb_snapshot_write_batch                mock_accdb_snapshot_write_batch
 #define fd_accdb_read_one_nocache                    mock_accdb_read_one_nocache
 #define fd_txncache_reset                            mock_txncache_reset
 #define fd_txncache_snapin_stage                     mock_txncache_snapin_stage
@@ -225,7 +224,7 @@ test_padded_sz( ulong used ) {
 #undef fd_txncache_snapin_stage
 #undef fd_txncache_reset
 #undef fd_accdb_read_one_nocache
-#undef fd_accdb_restore_write_batch
+#undef fd_accdb_snapshot_write_batch
 #undef fd_accdb_snapshot_reserve_write
 #undef fd_accdb_snapshot_revert_whead
 #undef fd_accdb_snapshot_save_whead
@@ -237,7 +236,7 @@ test_padded_sz( ulong used ) {
 #undef fd_accdb_advance_root
 #undef fd_accdb_purge
 #undef fd_accdb_attach_child
-#undef fd_accdb_restore_hide_ancestor
+#undef fd_accdb_snapshot_hide_parent
 #undef fd_accdb_reset
 
 #include <stdlib.h>
@@ -257,8 +256,8 @@ typedef struct test_sysvar test_sysvar_t;
 static test_sysvar_t test_sysvars[ FD_SYSVAR_CACHE_ENTRY_CNT ];
 static test_sysvar_t test_slot_history;
 
-/* Outcome mock_accdb_restore_write_batch reports for every account. */
-static uchar test_write_result = FD_ACCDB_RESTORE_WRITE_LOADED;
+/* Outcome mock_accdb_snapshot_write_batch reports for every account. */
+static uchar test_write_result = FD_ACCDB_SNAPSHOT_WRITE_LOADED;
 static ulong test_write_replaced_slot = 1UL; /* reported for a REPLACED or REPLACED_CROSS result */
 static int   test_write_mode;
 
@@ -303,14 +302,10 @@ mock_accdb_attach_child( fd_accdb_t *       accdb,
 }
 
 void
-mock_accdb_restore_hide_ancestor( fd_accdb_t *       accdb,
-                                  fd_accdb_fork_id_t fork_id,
-                                  fd_accdb_fork_id_t ancestor_id ) {
+mock_accdb_snapshot_hide_parent( fd_accdb_t *       accdb,
+                                 fd_accdb_fork_id_t fork_id ) {
   (void)accdb;
-  if( test_accdb_hide_cnt<4UL ) {
-    test_accdb_hide_forks[ test_accdb_hide_cnt ] = fork_id.val;
-    test_accdb_hide_ids  [ test_accdb_hide_cnt ] = ancestor_id.val;
-  }
+  test_accdb_hide_fork = fork_id.val;
   test_accdb_hide_cnt++;
 }
 
@@ -397,35 +392,33 @@ mock_accdb_read_one_nocache( fd_accdb_t *       accdb,
 }
 
 int
-mock_accdb_restore_write_batch( fd_accdb_t *                         accdb,
-                                fd_accdb_fork_id_t                   fork_id,
-                                int                                  mode,
-                                ulong                                cnt,
-                                uchar const * const                  pubkeys[],
-                                ulong const                          slots[],
-                                ulong const                          lamports[],
-                                ulong const                          data_lens[],
-                                int const                            executables[],
-                                ulong const                          file_offsets[],
-                                fd_accdb_disk_meta_t const * const   cache_records[],
-                                ulong *                              accounts_ignored,
-                                ulong *                              accounts_replaced,
-                                ulong *                              accounts_loaded,
-                                ulong *                              out_replaced_lamports,
-                                ulong *                              out_ignored_lamports,
-                                ulong *                              replaced_slots,
-                                uchar *                              results ) {
+mock_accdb_snapshot_write_batch( fd_accdb_t *                         accdb,
+                                 fd_accdb_fork_id_t                   fork_id,
+                                 int                                  mode,
+                                 ulong                                cnt,
+                                 uchar const * const                  pubkeys[],
+                                 ulong const                          slots[],
+                                 ulong const                          lamports[],
+                                 ulong const                          data_lens[],
+                                 int const                            executables[],
+                                 ulong const                          file_offsets[],
+                                 ulong *                              accounts_ignored,
+                                 ulong *                              accounts_replaced,
+                                 ulong *                              accounts_loaded,
+                                 ulong *                              out_replaced_lamports,
+                                 ulong *                              out_ignored_lamports,
+                                 ulong *                              replaced_slots,
+                                 uchar *                              results ) {
   (void)accdb;
   (void)fork_id;
   test_write_mode = mode;
-  (void)pubkeys;
+  FD_TEST( mode!=FD_ACCDB_SNAPSHOT_MODE_STREAM || ((fd_accdb_disk_meta_t const *)pubkeys[ 0 ])->size==data_lens[ 0 ] );
   (void)slots;
   (void)lamports;
   (void)data_lens;
   (void)executables;
   (void)file_offsets;
-  FD_TEST( !!cache_records==(mode==FD_ACCDB_RESTORE_MODE_STREAM) && ( !cache_records || (void const *)cache_records[ 0 ]==(void const *)pubkeys[ 0 ] ) );
-  int replaced = test_write_result==FD_ACCDB_RESTORE_WRITE_REPLACED || test_write_result==FD_ACCDB_RESTORE_WRITE_REPLACED_CROSS;
+  int replaced = test_write_result==FD_ACCDB_SNAPSHOT_WRITE_REPLACED || test_write_result==FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS;
   for( ulong i=0UL; i<cnt; i++ ) replaced_slots[ i ] = replaced ? test_write_replaced_slot : ULONG_MAX;
   *accounts_ignored      = 0UL;
   *accounts_replaced     = 0UL;
@@ -709,7 +702,7 @@ test_counters_reset( void ) {
   test_stake_publish_fork       = USHORT_MAX;
   test_stake_evict_cnt          = 0UL;
   test_stake_evict_fork         = USHORT_MAX;
-  test_write_result             = FD_ACCDB_RESTORE_WRITE_LOADED;
+  test_write_result             = FD_ACCDB_SNAPSHOT_WRITE_LOADED;
   test_accdb_read_one_cnt       = 0UL;
   for( ulong i=0UL; i<FD_SYSVAR_CACHE_ENTRY_CNT; i++ ) test_sysvars[ i ].lamports = 0UL;
   test_slot_history.lamports    = 0UL;
@@ -1684,7 +1677,7 @@ write_one( fd_snapin_tile_t *  ctx,
   };
   FD_TEST( !process_account_batch( ctx, &result ) );
   FD_TEST( !writer_flush( ctx ) );
-  test_write_result = FD_ACCDB_RESTORE_WRITE_LOADED;
+  test_write_result = FD_ACCDB_SNAPSHOT_WRITE_LOADED;
 }
 
 static void
@@ -1695,7 +1688,7 @@ test_batch_stake_delegation( fd_wksp_t * wksp ) {
   fd_stake_state_t state[1];
   make_stake_state( state, &vote_account );
 
-  write_one( test_ctx, &stake_account, &fd_solana_stake_program_id, 5000UL, state, sizeof(fd_stake_state_t), 10UL, FD_ACCDB_RESTORE_WRITE_LOADED );
+  write_one( test_ctx, &stake_account, &fd_solana_stake_program_id, 5000UL, state, sizeof(fd_stake_state_t), 10UL, FD_ACCDB_SNAPSHOT_WRITE_LOADED );
   assert_stake_delegation( stake_delegations, &stake_account, &vote_account );
 }
 
@@ -1756,40 +1749,40 @@ test_snoop_outcomes( fd_wksp_t * wksp ) {
   fd_stake_delegation_t d[1];
 
   /* loaded: added. */
-  write_one( ctx, &acc_a, &fd_solana_stake_program_id, 5000UL, state, stake_sz, 10UL, FD_ACCDB_RESTORE_WRITE_LOADED );
+  write_one( ctx, &acc_a, &fd_solana_stake_program_id, 5000UL, state, stake_sz, 10UL, FD_ACCDB_SNAPSHOT_WRITE_LOADED );
   assert_stake_delegation( stake_delegations, &acc_a, &vote );
 
   /* ignored: no trace. */
-  write_one( ctx, &acc_a, &fd_solana_stake_program_id, 7000UL, state, stake_sz, 5UL, FD_ACCDB_RESTORE_WRITE_IGNORED );
+  write_one( ctx, &acc_a, &fd_solana_stake_program_id, 7000UL, state, stake_sz, 5UL, FD_ACCDB_SNAPSHOT_WRITE_IGNORED );
   FD_TEST( test_stake_delegations_find_copy( stake_delegations, &acc_a, d ) && d->lamports==5000UL );
 
   /* replaced by a closed account: tombstoned at the closing slot. */
-  write_one( ctx, &acc_a, &fd_solana_system_program_id, 0UL, NULL, 0UL, 30UL, FD_ACCDB_RESTORE_WRITE_REPLACED );
+  write_one( ctx, &acc_a, &fd_solana_system_program_id, 0UL, NULL, 0UL, 30UL, FD_ACCDB_SNAPSHOT_WRITE_REPLACED );
   FD_TEST( test_stake_delegations_find_copy( stake_delegations, &acc_a, d ) && !d->lamports && d->slot==30U );
 
   /* replaced a funded version from an earlier load: tombstoned only if
      present. */
-  write_one( ctx, &acc_b, &vote, 1UL, state, stake_sz, 32UL, FD_ACCDB_RESTORE_WRITE_REPLACED_CROSS );
+  write_one( ctx, &acc_b, &vote, 1UL, state, stake_sz, 32UL, FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS );
   FD_TEST( !test_stake_delegations_contains( stake_delegations, &acc_b ) );
 
   /* stake-owned but no longer delegated, replacing a funded version:
      tombstoned like any other non-delegation. */
-  write_one( ctx, &acc_c, &fd_solana_stake_program_id, 5000UL, initialized, stake_sz, 30UL, FD_ACCDB_RESTORE_WRITE_REPLACED );
+  write_one( ctx, &acc_c, &fd_solana_stake_program_id, 5000UL, initialized, stake_sz, 30UL, FD_ACCDB_SNAPSHOT_WRITE_REPLACED );
   FD_TEST( test_stake_delegations_find_copy( stake_delegations, &acc_c, d ) && !d->lamports );
 
   /* legacy 4008 byte delegation: added. */
-  write_one( ctx, &acc_d, &fd_solana_stake_program_id, 5000UL, legacy, sizeof(legacy), 30UL, FD_ACCDB_RESTORE_WRITE_LOADED );
+  write_one( ctx, &acc_d, &fd_solana_stake_program_id, 5000UL, legacy, sizeof(legacy), 30UL, FD_ACCDB_SNAPSHOT_WRITE_LOADED );
   FD_TEST( test_stake_delegations_find_copy( stake_delegations, &acc_d, d ) && d->acc_dlen==4008U );
 
   /* loaded non-delegation: nothing. */
-  write_one( ctx, &acc_b, &fd_solana_system_program_id, 0UL, NULL, 0UL, 30UL, FD_ACCDB_RESTORE_WRITE_LOADED );
+  write_one( ctx, &acc_b, &fd_solana_system_program_id, 0UL, NULL, 0UL, 30UL, FD_ACCDB_SNAPSHOT_WRITE_LOADED );
   FD_TEST( !test_stake_delegations_contains( stake_delegations, &acc_b ) );
 
   /* A slot 0 version replaced during the full is still a same-load
      replacement: tombstoned. */
   fd_pubkey_t acc_e = { .ul = { 105UL } };
   test_write_replaced_slot = 0UL;
-  write_one( ctx, &acc_e, &fd_solana_system_program_id, 0UL, NULL, 0UL, 31UL, FD_ACCDB_RESTORE_WRITE_REPLACED );
+  write_one( ctx, &acc_e, &fd_solana_system_program_id, 0UL, NULL, 0UL, 31UL, FD_ACCDB_SNAPSHOT_WRITE_REPLACED );
   FD_TEST( test_stake_delegations_find_copy( stake_delegations, &acc_e, d ) && !d->lamports && d->slot==31U );
   test_write_replaced_slot = 1UL;
 
@@ -1800,10 +1793,10 @@ test_snoop_outcomes( fd_wksp_t * wksp ) {
   ctx->full              = 0;
   ctx->full_slot         = 20UL;
   test_write_replaced_slot = 20UL;
-  write_one( ctx, &acc_b, &fd_solana_system_program_id, 0UL, NULL, 0UL, 40UL, FD_ACCDB_RESTORE_WRITE_REPLACED );
+  write_one( ctx, &acc_b, &fd_solana_system_program_id, 0UL, NULL, 0UL, 40UL, FD_ACCDB_SNAPSHOT_WRITE_REPLACED );
   FD_TEST( !test_stake_delegations_contains( stake_delegations, &acc_b ) );
   test_write_replaced_slot = 21UL;
-  write_one( ctx, &acc_b, &fd_solana_system_program_id, 0UL, NULL, 0UL, 41UL, FD_ACCDB_RESTORE_WRITE_REPLACED );
+  write_one( ctx, &acc_b, &fd_solana_system_program_id, 0UL, NULL, 0UL, 41UL, FD_ACCDB_SNAPSHOT_WRITE_REPLACED );
   FD_TEST( test_stake_delegations_find_copy( stake_delegations, &acc_b, d ) && !d->lamports && d->slot==41U );
   ctx->fast_boot.enabled = 0;
   ctx->full              = 1;
@@ -1824,11 +1817,11 @@ test_snoop_incremental_fork( fd_wksp_t * wksp ) {
   fd_stake_delegation_t d[1];
 
   /* Full snapshot left a delegation in the root. */
-  write_one( ctx, &acc_a, &fd_solana_stake_program_id, 5000UL, state, stake_sz, 10UL, FD_ACCDB_RESTORE_WRITE_LOADED );
+  write_one( ctx, &acc_a, &fd_solana_stake_program_id, 5000UL, state, stake_sz, 10UL, FD_ACCDB_SNAPSHOT_WRITE_LOADED );
 
   ctx->full = 0;
   ctx->shmem->stake_fork = fd_stake_delegations_new_fork( stake_delegations, USHORT_MAX );
-  write_one( ctx, &acc_a, &fd_solana_stake_program_id, 9000UL, state, stake_sz, 100UL, FD_ACCDB_RESTORE_WRITE_REPLACED_CROSS );
+  write_one( ctx, &acc_a, &fd_solana_stake_program_id, 9000UL, state, stake_sz, 100UL, FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS );
   FD_TEST( test_stake_delegations_find_copy( stake_delegations, &acc_a, d ) && d->lamports==5000UL ); /* root untouched */
 
   fd_stake_delegations_advance_root( 0UL, NULL, NULL, 1, stake_delegations, ctx->shmem->stake_fork, NULL );
@@ -3181,7 +3174,7 @@ test_stream_mode( void ) {
   cluster_barrier( cl, FD_SNAPSHOT_MSG_STREAM_CAUGHT_UP );
   for( ulong t=0UL; t<n; t++ ) FD_TEST( cl->ctx[ t ].state==FD_SNAPSHOT_STATE_PROCESSING );
   FD_TEST( test_pub_cnt==pub0+1UL && test_pub_sig[ pub0 ]==fd_ssmsg_sig( FD_SSMSG_REPLAY_READY ) && test_pub_out_idx[ pub0 ]==0UL );
-  FD_TEST( test_write_mode==FD_ACCDB_RESTORE_MODE_STREAM );
+  FD_TEST( test_write_mode==FD_ACCDB_SNAPSHOT_MODE_STREAM );
   FD_TEST( !test_accdb_advance_root_cnt && test_feature_restore_cnt==1UL && !test_accdb_load_end_cnt ); /* the stream fork stays unrooted */
   FD_TEST( !test_accdb_read_one_cnt );
   FD_TEST( !test_pwrite_call_cnt ); /* a stream's records stay in the accounts db cache */
@@ -3191,7 +3184,7 @@ test_stream_mode( void ) {
   for( ulong i=0UL; i<7UL; i++ ) FD_TEST( !writer_append_account( &cl->ctx[ 0 ], pubkey, owner, NULL, 100UL, 5UL, 0UL, 0 ) );
   FD_TEST( test_write_mode==-1 && cl->ctx[ 0 ].writer.batch.cnt==7UL );
   FD_TEST( !writer_append_account( &cl->ctx[ 0 ], pubkey, owner, NULL, 100UL, 5UL, 0UL, 0 ) );
-  FD_TEST( test_write_mode==FD_ACCDB_RESTORE_MODE_STREAM && !cl->ctx[ 0 ].writer.batch.cnt && !test_pwrite_call_cnt );
+  FD_TEST( test_write_mode==FD_ACCDB_SNAPSHOT_MODE_STREAM && !cl->ctx[ 0 ].writer.batch.cnt && !test_pwrite_call_cnt );
 
   /* The end of the archive: the records are flushed, the parser is
      reset for the next archive and the stream goes on. */
@@ -3202,7 +3195,7 @@ test_stream_mode( void ) {
   test_write_mode = -1;
   cluster_stream( cl, TEST_ORDER_ROUND_ROBIN, av_owner ); /* the end-of-archive marker */
   FD_TEST( test_pub_cnt==pub0 && !test_accdb_advance_root_cnt && !test_accdb_load_end_cnt );
-  FD_TEST( test_write_mode==FD_ACCDB_RESTORE_MODE_STREAM && !cl->ctx[ 0 ].writer.batch.cnt && !test_pwrite_call_cnt );
+  FD_TEST( test_write_mode==FD_ACCDB_SNAPSHOT_MODE_STREAM && !cl->ctx[ 0 ].writer.batch.cnt && !test_pwrite_call_cnt );
 
   /* The next archive repeats the manifest and the status cache, both
      skipped.  Its accounts are loaded. */
@@ -3251,7 +3244,7 @@ test_background_snapshot( void ) {
     FD_TEST( test_accdb_attach_cnt==3UL && test_accdb_load_begin_cnt==1UL );
     FD_TEST( test_accdb_attach_parents[ 0 ]==USHORT_MAX && test_accdb_attach_parents[ 1 ]==20U && test_accdb_attach_parents[ 2 ]==21U );
     FD_TEST( cl->ctx[ 0 ].shmem->fork_id==21UL ); /* the workers' fork */
-    FD_TEST( test_accdb_hide_cnt==1UL && test_accdb_hide_forks[ 0 ]==22U && test_accdb_hide_ids[ 0 ]==21U );
+    FD_TEST( test_accdb_hide_cnt==1UL && test_accdb_hide_fork==22U );
     start_processing_attempt( &cl->ctx[ 0 ] );
     FD_TEST( cl->ctx[ 0 ].load_fork==22UL && !cl->ctx[ 0 ].shmem->next_appendvec_ticket );
 
@@ -3275,7 +3268,7 @@ test_background_snapshot( void ) {
       test_write_mode = -1;
       FD_TEST( !writer_append_account( &cl->ctx[ t ], pubkey, owner, NULL, 100UL, 5UL, 0UL, 0 ) );
       FD_TEST( !writer_flush( &cl->ctx[ t ] ) );
-      FD_TEST( test_write_mode==FD_ACCDB_RESTORE_MODE_FULL && test_pwrite_call_cnt==pw+1UL );
+      FD_TEST( test_write_mode==FD_ACCDB_SNAPSHOT_MODE_FULL && test_pwrite_call_cnt==pw+1UL );
       cl->ctx[ t ].state = FD_SNAPSHOT_STATE_FINISHING;
       send_control( &cl->ctx[ t ], 0UL, FD_SNAPSHOT_MSG_CTRL_NEXT );
     }
@@ -3287,7 +3280,7 @@ test_background_snapshot( void ) {
       test_write_mode = -1;
       FD_TEST( !writer_append_account( &cl->ctx[ t ], pubkey, owner, NULL, 101UL, 5UL, 0UL, 0 ) );
       FD_TEST( !writer_flush( &cl->ctx[ t ] ) );
-      FD_TEST( test_write_mode==FD_ACCDB_RESTORE_MODE_FULL && test_pwrite_call_cnt==pw+1UL );
+      FD_TEST( test_write_mode==FD_ACCDB_SNAPSHOT_MODE_FULL && test_pwrite_call_cnt==pw+1UL );
       cl->ctx[ t ].state = FD_SNAPSHOT_STATE_FINISHING;
     }
     FD_TEST( !cl->ctx[ 0 ].shmem->fast_boot.snapshots_done && !test_accdb_advance_root_cnt );
