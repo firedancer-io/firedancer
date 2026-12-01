@@ -17,9 +17,7 @@
 #include "../../ballet/shred/fd_shred.h"
 #include "../../ballet/txn/fd_txn.h"
 #include "../../discof/restore/utils/fd_ssarchive.h"
-#include "../../discof/restore/utils/fd_wfs.h"
 #include "../../flamenco/accdb/fd_accdb_shmem.h"
-#include "../../util/fd_boolau.h"
 
 #include <unistd.h>
 #include <fcntl.h>
@@ -291,13 +289,6 @@ fd_config_validate_consensus( fd_config_t const * config ) {
   if( FD_UNLIKELY( config->firedancer.consensus.wait_for_supermajority_at_slot==ULONG_MAX ) ) {
     FD_LOG_ERR(( "[consensus.wait_for_supermajority_at_slot] is ULONG_MAX. "
                  "No boot slot could ever match it." ));
-  }
-  int wfs_configured = fd_wfs_configured( config->firedancer.consensus.wait_for_supermajority_at_slot,
-                                          !has_bank_hash,
-                                          (ulong)config->consensus.expected_shred_version );
-  if( FD_UNLIKELY( wfs_configured && config->consensus.wait_for_vote_to_start_leader==FD_BOOLAU_TRUE ) ) {
-    FD_LOG_ERR(( "wait-for-supermajority is configured, which requires "
-                 "[consensus.wait_for_vote_to_start_leader] to be false or \"auto\"." ));
   }
 }
 

@@ -192,10 +192,10 @@ struct fd_replay_tile {
 
   /* This flag is 1 If we have seen a vote signature that our node has
      sent out get rooted at least one time.  The value is 0 otherwise.
-     We can't become leader and pack blocks until this flag has been
-     set.  This parallels the Agave 'has_new_vote_been_rooted'. */
+     Nothing gates on it and vote_tracker is never populated, so it
+     only becomes 1 on genesis boot.  Remnant of the TowerBFT
+     'has_new_vote_been_rooted' gate. */
   int identity_vote_rooted;
-  int wait_for_vote_to_start_leader; /* FD_BOOLAU_{FALSE,TRUE,AUTO} */
 
   /* vote_account_staked is 1 if stake was delegated to our vote
      account at boot.  vote_account_inadmissible is 1 while our staked

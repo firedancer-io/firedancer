@@ -39,12 +39,6 @@
      - Booting from genesis with WFS configured is not allowed (ERROR).
      - WFS completion is signalled once.  Consumers MUST be idempotent:
        a repeat signal after completion is dropped.
-     - In MATCH mode the leader gate (the requirement that the
-       validator's vote account is rooted before it may lead) is
-       suppressed, otherwise a coordinated restart deadlocks: no
-       validator may lead, so no vote can ever root.  The suppression
-       is permanent for the lifetime of the process; it is not undone
-       when WFS completes.
 
     Regarding snapshot(s) (down)load:
      - A coordinated WFS restart implies moving backward in slots, and

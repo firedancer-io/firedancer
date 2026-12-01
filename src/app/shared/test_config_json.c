@@ -1,5 +1,5 @@
 #include "fd_config_json.h"
-#include "../../util/fd_boolau.h"
+#include "fd_config_private.h"
 
 #include <string.h>
 
@@ -129,24 +129,6 @@ main( int     argc,
   FD_TEST( strstr( json, "\"vf_index\":2" ) );
   config->net.iavf.vf_index = 0U;
 
-  /* Only "auto" is a string.  true and false stay JSON booleans, so a
-     config not using "auto" serializes exactly as it did before the
-     tri-state. */
-  static struct { int val; char const * expected; } const boolau_cases[] = {
-    { FD_BOOLAU_FALSE, "\"wait_for_vote_to_start_leader\":false"  },
-    { FD_BOOLAU_TRUE,  "\"wait_for_vote_to_start_leader\":true"   },
-    { FD_BOOLAU_AUTO,  "\"wait_for_vote_to_start_leader\":\"auto\"" }
-  };
-  for( ulong i=0UL; i<sizeof(boolau_cases)/sizeof(boolau_cases[0]); i++ ) {
-    static char boolau_json[ 262144 ];
-    config->consensus.wait_for_vote_to_start_leader = boolau_cases[ i ].val;
-    FD_TEST( fd_config_to_json( config, boolau_json, sizeof(boolau_json) ) );
-    FD_TEST( strstr( boolau_json, boolau_cases[ i ].expected ) );
-    for( ulong j=0UL; j<sizeof(boolau_cases)/sizeof(boolau_cases[0]); j++ ) {
-      if( j!=i ) FD_TEST( !strstr( boolau_json, boolau_cases[ j ].expected ) );
-    }
-  }
-
   /* external service urls are fully redacted */
   FD_TEST( !strstr( json, "SECRET" ) );
   FD_TEST( !strstr( json, "hunter2" ) );
@@ -213,6 +195,39 @@ main( int     argc,
   config->user_config_len = off;
   FD_TEST( fd_config_user_toml_to_json( config, user_json, sizeof(user_json) ) );
   FD_LOG_NOTICE(( "extractor vocabulary swept: %lu cstr keys", key_cnt ));
+
+  /* deprecated keys are dropped by the extractor but can still sit in
+     an operator's file with any value type, so they must render too,
+     always redacted */
+# define DEP_KEY( path ) #path,
+  static char const * const dep_keys[] = { FD_CONFIG_DEPRECATED_KEYS( DEP_KEY ) };
+# undef DEP_KEY
+  ulong dep_cnt = sizeof(dep_keys)/sizeof(dep_keys[0]);
+  for( ulong i=0UL; i<dep_cnt; i++ ) {
+    char quoted[ 96 ];
+    FD_TEST( fd_cstr_printf_check( quoted, sizeof(quoted), NULL, "\"%s\"", dep_keys[ i ] ) );
+    if( FD_UNLIKELY( strstr( config_json_src, quoted ) ) ) FD_LOG_ERR(( "deprecated key %s is also classified in fd_config_json.c; remove it from jw_redacted_keys or jw_reported_keys", dep_keys[ i ] ));
+  }
+  static char const * const dep_vals[] = {
+    "%s = \"SECRET\"\n",
+    "%s = true\n",
+    "%s = [\"SECRET\"]\n",
+    "%s = { a = \"SECRET\" }\n",
+    "[%s]\n  a = \"SECRET\"\n",
+    "[[%s]]\n  a = \"SECRET\"\n",
+  };
+  for( ulong v=0UL; v<sizeof(dep_vals)/sizeof(dep_vals[0]); v++ ) {
+    for( ulong i=0UL; i<dep_cnt; i++ ) {
+      FD_TEST( fd_cstr_printf_check( config->user_config, sizeof(config->user_config), &config->user_config_len, dep_vals[ v ], dep_keys[ i ] ) );
+      FD_TEST( fd_config_user_toml_to_json( config, user_json, sizeof(user_json) ) );
+      char const * leaf = strrchr( dep_keys[ i ], '.' );
+      char expected[ 96 ];
+      FD_TEST( fd_cstr_printf_check( expected, sizeof(expected), NULL, "\"%s\":\"[redacted]\"", leaf ? leaf+1 : dep_keys[ i ] ) );
+      FD_TEST( !strstr( user_json, "SECRET" ) );
+      FD_TEST(  strstr( user_json, expected ) );
+    }
+  }
+  FD_LOG_NOTICE(( "deprecated vocabulary swept: %lu keys", dep_cnt ));
 
   /* and the reverse: every classified key must exist in the extractor
      vocabulary, catching dead list entries */

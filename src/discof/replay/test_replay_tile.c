@@ -4386,105 +4386,6 @@ test_snapshot_boot_bank_migration_slot( fd_wksp_t * wksp ) {
 }
 
 static void
-test_wfs_auto_override( fd_wksp_t * wksp ) {
-  static fd_replay_tile_t  ctx[1];
-  static fd_runtime_stack_t stack[1];
-
-  /* auto + MATCH: override fires. */
-  memset( ctx, 0, sizeof(*ctx) );
-  fd_bank_t * root = setup_snapshot_test_ctx( ctx, wksp, stack, 100UL );
-  ctx->wfs_enabled                    = 1;
-  ctx->wfs_hash_is_zero               = 0;
-  ctx->expected_bank_hash             = root->f.bank_hash;
-  ctx->wait_for_supermajority_at_slot = 100UL;
-  ctx->expected_shred_version         = 1234;
-  ctx->wait_for_vote_to_start_leader  = FD_BOOLAU_AUTO;
-  snapshot_done( ctx );
-  FD_TEST( ctx->wait_for_vote_to_start_leader==FD_BOOLAU_FALSE );
-
-  fd_wksp_reset( wksp, 42U );
-
-  /* auto + NOOP (snapshot ahead): resolved to true, the leader gate
-     stays armed because WFS is a no-op. */
-  memset( ctx, 0, sizeof(*ctx) );
-  root = setup_snapshot_test_ctx( ctx, wksp, stack, 200UL );
-  ctx->wfs_enabled                    = 1;
-  ctx->wfs_hash_is_zero               = 0;
-  ctx->expected_bank_hash             = root->f.bank_hash;
-  ctx->wait_for_supermajority_at_slot = 100UL;
-  ctx->expected_shred_version         = 1234;
-  ctx->wait_for_vote_to_start_leader  = FD_BOOLAU_AUTO;
-  snapshot_done( ctx );
-  FD_TEST( ctx->wait_for_vote_to_start_leader==FD_BOOLAU_TRUE );
-  FD_TEST( ctx->wfs_complete );
-
-  fd_wksp_reset( wksp, 42U );
-
-  /* explicit true + MATCH: NOT overridden.  Config validation rejects
-     this combination at startup (see fd_config.c), so replay never sees
-     it in practice; the case is retained to pin the tile behavior. */
-  memset( ctx, 0, sizeof(*ctx) );
-  root = setup_snapshot_test_ctx( ctx, wksp, stack, 100UL );
-  ctx->wfs_enabled                    = 1;
-  ctx->wfs_hash_is_zero               = 0;
-  ctx->expected_bank_hash             = root->f.bank_hash;
-  ctx->wait_for_supermajority_at_slot = 100UL;
-  ctx->expected_shred_version         = 1234;
-  ctx->wait_for_vote_to_start_leader  = FD_BOOLAU_TRUE;
-  snapshot_done( ctx );
-  FD_TEST( ctx->wait_for_vote_to_start_leader==FD_BOOLAU_TRUE );
-
-  fd_wksp_reset( wksp, 42U );
-
-  /* explicit false: stays false. */
-  memset( ctx, 0, sizeof(*ctx) );
-  root = setup_snapshot_test_ctx( ctx, wksp, stack, 100UL );
-  ctx->wfs_enabled                    = 1;
-  ctx->wfs_hash_is_zero               = 0;
-  ctx->expected_bank_hash             = root->f.bank_hash;
-  ctx->wait_for_supermajority_at_slot = 100UL;
-  ctx->expected_shred_version         = 1234;
-  ctx->wait_for_vote_to_start_leader  = FD_BOOLAU_FALSE;
-  snapshot_done( ctx );
-  FD_TEST( ctx->wait_for_vote_to_start_leader==FD_BOOLAU_FALSE );
-
-  fd_wksp_reset( wksp, 42U );
-
-  /* auto + MATCH, but the gossip WFS_DONE raced ahead of the
-     snapshot.  MATCH still clears the gate: we booted at the restart
-     slot, so our vote cannot be rooted regardless of wfs_complete. */
-  memset( ctx, 0, sizeof(*ctx) );
-  root = setup_snapshot_test_ctx( ctx, wksp, stack, 100UL );
-  ctx->wfs_enabled                    = 1;
-  ctx->wfs_hash_is_zero               = 0;
-  ctx->expected_bank_hash             = root->f.bank_hash;
-  ctx->wait_for_supermajority_at_slot = 100UL;
-  ctx->expected_shred_version         = 1234;
-  ctx->wait_for_vote_to_start_leader  = FD_BOOLAU_AUTO;
-  ctx->wfs_complete                   = 1;
-  snapshot_done( ctx );
-  FD_TEST( ctx->wait_for_vote_to_start_leader==FD_BOOLAU_FALSE );
-
-  fd_wksp_reset( wksp, 42U );
-
-  /* WFS disabled: on_snapshot_message leaves the flag alone, because
-     unprivileged_init already resolved it (tested below). */
-  memset( ctx, 0, sizeof(*ctx) );
-  setup_snapshot_test_ctx( ctx, wksp, stack, 0UL );
-  ctx->wait_for_vote_to_start_leader  = FD_BOOLAU_AUTO;
-  snapshot_done( ctx );
-  FD_TEST( ctx->wait_for_vote_to_start_leader==FD_BOOLAU_AUTO );
-
-  /* The WFS disabled path resolves auto to true at init, and leaves
-     an explicit value untouched.  Idempotent. */
-  FD_TEST( wfs_resolve_leader_gate_auto( FD_BOOLAU_AUTO  )==FD_BOOLAU_TRUE  );
-  FD_TEST( wfs_resolve_leader_gate_auto( FD_BOOLAU_TRUE  )==FD_BOOLAU_TRUE  );
-  FD_TEST( wfs_resolve_leader_gate_auto( FD_BOOLAU_FALSE )==FD_BOOLAU_FALSE );
-
-  FD_LOG_NOTICE(( "pass: test_wfs_auto_override" ));
-}
-
-static void
 test_wfs_error_aborts( fd_wksp_t * wksp ) {
   static fd_replay_tile_t   ctx[1];
   static fd_runtime_stack_t stack[1];
@@ -4496,7 +4397,6 @@ test_wfs_error_aborts( fd_wksp_t * wksp ) {
   ctx->expected_bank_hash             = root->f.bank_hash;
   ctx->wait_for_supermajority_at_slot = 100UL;                           /* WFS slot 100 -> ERROR */
   ctx->expected_shred_version         = 1234;
-  ctx->wait_for_vote_to_start_leader  = FD_BOOLAU_AUTO;
 
   pid_t pid = fork();
   FD_TEST( pid>=0 );
@@ -4525,7 +4425,6 @@ test_wfs_bank_hash_mismatch( fd_wksp_t * wksp ) {
   ctx->expected_bank_hash.uc[ 31 ]   ^= 0x01;
   ctx->wait_for_supermajority_at_slot = 100UL;
   ctx->expected_shred_version         = 1234;
-  ctx->wait_for_vote_to_start_leader  = FD_BOOLAU_AUTO;
 
   pid_t pid = fork();
   FD_TEST( pid>=0 );
@@ -4550,7 +4449,6 @@ test_wfs_bank_hash_mismatch( fd_wksp_t * wksp ) {
   ctx->expected_bank_hash.uc[ 31 ]   ^= 0x01;
   ctx->wait_for_supermajority_at_slot = 100UL;
   ctx->expected_shred_version         = 1234;
-  ctx->wait_for_vote_to_start_leader  = FD_BOOLAU_AUTO;
   snapshot_done( ctx );
   FD_TEST( ctx->wfs_complete );
 
@@ -4571,7 +4469,6 @@ test_wfs_done_idempotency( fd_wksp_t * wksp ) {
   ctx->expected_bank_hash             = root->f.bank_hash;
   ctx->wait_for_supermajority_at_slot = 100UL;
   ctx->expected_shred_version         = 1234;
-  ctx->wait_for_vote_to_start_leader  = FD_BOOLAU_AUTO;
   snapshot_done( ctx );
   FD_TEST( !ctx->wfs_complete );
 
@@ -4603,6 +4500,29 @@ test_wfs_done_idempotency( fd_wksp_t * wksp ) {
 }
 
 static void
+test_wfs_match_done_raced( fd_wksp_t * wksp ) {
+  static fd_replay_tile_t   ctx[1];
+  static fd_runtime_stack_t stack[1];
+
+  /* MATCH, but the gossip WFS_DONE raced ahead of the snapshot.  The
+     boot must still succeed and keep wfs_complete set. */
+  memset( ctx, 0, sizeof(*ctx) );
+  fd_bank_t * root = setup_snapshot_test_ctx( ctx, wksp, stack, 100UL );
+  ctx->wfs_enabled                    = 1;
+  ctx->wfs_hash_is_zero               = 0;
+  ctx->expected_bank_hash             = root->f.bank_hash;
+  ctx->wait_for_supermajority_at_slot = 100UL;
+  ctx->expected_shred_version         = 1234;
+  ctx->wfs_complete                   = 1;
+  snapshot_done( ctx );
+  FD_TEST( ctx->wfs_complete );
+  FD_TEST( ctx->is_booted );
+  FD_TEST( ctx->consensus_root_slot==100UL );
+
+  FD_LOG_NOTICE(( "pass: test_wfs_match_done_raced" ));
+}
+
+static void
 test_wfs_boot_publish_order( fd_wksp_t * wksp ) {
   static fd_replay_tile_t   ctx[1];
   static fd_runtime_stack_t stack[1];
@@ -4618,7 +4538,6 @@ test_wfs_boot_publish_order( fd_wksp_t * wksp ) {
   ctx->expected_bank_hash             = root->f.bank_hash;
   ctx->wait_for_supermajority_at_slot = 100UL;
   ctx->expected_shred_version         = 1234;
-  ctx->wait_for_vote_to_start_leader  = FD_BOOLAU_AUTO;
 
   ulong out_idx = ctx->replay_out->idx;
   ulong seq0    = test_stem_seqs[ out_idx ];
@@ -4667,7 +4586,6 @@ test_wfs_leader_gate( fd_wksp_t * wksp ) {
   ctx->expected_bank_hash             = root->f.bank_hash;
   ctx->wait_for_supermajority_at_slot = 100UL;
   ctx->expected_shred_version         = 1234;
-  ctx->wait_for_vote_to_start_leader  = FD_BOOLAU_AUTO;
   snapshot_done( ctx );
   FD_TEST( !ctx->wfs_complete );
 
@@ -4784,11 +4702,11 @@ main( int     argc,
   test_wait_info_leader_gap();
   test_wait_info_snapshot_intervals();
   test_wait_info_produced_incr_cnt( wksp );         fd_wksp_reset( wksp, 42U );
-  test_wfs_auto_override( wksp );                   fd_wksp_reset( wksp, 42U );
   test_snapshot_boot_bank_migration_slot( wksp );   fd_wksp_reset( wksp, 42U );
   test_wfs_error_aborts( wksp );                    fd_wksp_reset( wksp, 42U );
   test_wfs_bank_hash_mismatch( wksp );              fd_wksp_reset( wksp, 42U );
   test_wfs_done_idempotency( wksp );                fd_wksp_reset( wksp, 42U );
+  test_wfs_match_done_raced( wksp );                fd_wksp_reset( wksp, 42U );
   test_wfs_boot_publish_order( wksp );              fd_wksp_reset( wksp, 42U );
   test_wfs_leader_gate( wksp );                     fd_wksp_reset( wksp, 42U );
   test_wfs_done_before_boot( wksp );                fd_wksp_reset( wksp, 42U );

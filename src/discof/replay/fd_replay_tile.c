@@ -32,7 +32,6 @@
 #include "../../disco/genesis/fd_genesis_cluster.h"
 #include "../../discof/genesis/genesis_hash.h"
 #include "../../util/pod/fd_pod.h"
-#include "../../util/fd_boolau.h"
 #include "../../flamenco/rewards/fd_rewards.h"
 #include "../../flamenco/leaders/fd_multi_epoch_leaders.h"
 #include "../../flamenco/stakes/fd_stakes.h"
@@ -119,18 +118,6 @@
 /* The first bank that the replay tile produces either for genesis
    or the snapshot boot will always be at bank index 0. */
 #define FD_REPLAY_BOOT_BANK_IDX (0UL)
-
-/* wfs_resolve_leader_gate_auto resolves to true when
-   wait_for_vote_to_start_leader is configured as auto, otherwise it
-   passes the config value through.  True keeps the leader gate armed,
-   which is correct for a non-WFS boot and for NOOP. */
-
-static inline int
-wfs_resolve_leader_gate_auto( int wait_for_vote_to_start_leader ) {
-  return fd_int_if( wait_for_vote_to_start_leader==FD_BOOLAU_AUTO,
-                    FD_BOOLAU_TRUE,
-                    wait_for_vote_to_start_leader );
-}
 
 static inline ulong
 fd_block_id_ele_get_idx( fd_block_id_ele_t * ele_arr, fd_block_id_ele_t * ele ) {
@@ -1541,12 +1528,6 @@ maybe_switch_identity( fd_replay_tile_t * ctx ) {
   ctx->identity_idx++;
   fd_vote_tracker_reset( ctx->vote_tracker );
 
-  /* identity_vote_rooted was just reset, so the gate rests on the flag
-     alone and a surviving auto would read as armed (see fd_wfs.h). */
-  if( FD_UNLIKELY( ctx->wait_for_vote_to_start_leader==FD_BOOLAU_AUTO ) ) {
-    FD_LOG_CRIT(( "wait_for_vote_to_start_leader unresolved (auto) at identity rotation" ));
-  }
-
   /* Save the current sequence so the voter knows what sequence to
      consume up to. */
   ctx->keyswitch->result = fd_mcache_seq_query( ctx->slot_out_seq );
@@ -1603,7 +1584,6 @@ try_become_leader( fd_replay_tile_t *  ctx,
 
   if( FD_LIKELY( ctx->next_leader_slot==ULONG_MAX ||
                  ctx->is_leader ||
-                 /* (!ctx->identity_vote_rooted && ctx->wait_for_vote_to_start_leader) ||  // deprecated */
                  ctx->replay_out->idx==ULONG_MAX ||
                  !ctx->wfs_complete ) ) {
     return 0;
@@ -2439,8 +2419,8 @@ boot_genesis( fd_replay_tile_t *        ctx,
      genesis certificate certifies slot 0 with a zero block id. */
   fd_memset( &ctx->initial_block_id, 0, sizeof(fd_hash_t) );
 
-  /* If we are bootstrapping, we can't wait to wait for our identity
-     vote to be rooted as this creates a circular dependency. */
+  /* Bootstrapping: no vote can root before we lead, so treat it as
+     rooted. */
   ctx->identity_vote_rooted = 1;
 
   ctx->caught_up = 1;
@@ -2599,13 +2579,6 @@ on_snapshot_message( fd_replay_tile_t *  ctx,
                          "=%lu bank_hash=%s. If you are loading a snapshot from the network, check that the slot matches the "
                          "cluster restart slot.", expected_bank_hash_cstr, snapshot_slot, actual_bank_hash_cstr ));
           }
-          /* Booting at the WFS target does not require our vote to be rooted. */
-          if( FD_UNLIKELY( ctx->wait_for_vote_to_start_leader==FD_BOOLAU_AUTO ) ) {
-            FD_LOG_NOTICE(( "auto-overriding wait_for_vote_to_start_leader to false "
-                            "(WFS target slot %lu, boot slot %lu)",
-                            ctx->wait_for_supermajority_at_slot, snapshot_slot ));
-            ctx->wait_for_vote_to_start_leader = FD_BOOLAU_FALSE;
-          }
           if( FD_LIKELY( !ctx->wfs_complete ) ) {
             FD_LOG_NOTICE(( "waiting for supermajority at snapshot slot %lu", snapshot_slot ));
           }
@@ -2624,7 +2597,6 @@ on_snapshot_message( fd_replay_tile_t *  ctx,
                            "skipping wait for supermajority and bank hash verification",
                            snapshot_slot, ctx->wait_for_supermajority_at_slot ));
           ctx->wfs_complete = 1;
-          ctx->wait_for_vote_to_start_leader = wfs_resolve_leader_gate_auto( ctx->wait_for_vote_to_start_leader );
           break;
         }
         default: {
@@ -2632,10 +2604,6 @@ on_snapshot_message( fd_replay_tile_t *  ctx,
           FD_LOG_CRIT(( "unexpected WFS mode %d (%s) at boot slot %lu",
                         wfs_mode, fd_wfs_mode_str( wfs_mode ), snapshot_slot ));
         }
-      }
-
-      if( FD_UNLIKELY( ctx->wait_for_vote_to_start_leader==FD_BOOLAU_AUTO ) ) {
-        FD_LOG_CRIT(( "wait_for_vote_to_start_leader unresolved (auto) after WFS boot classification" ));
       }
     }
 
@@ -3317,8 +3285,7 @@ try_advance_published_root( fd_replay_tile_t *  ctx,
   ulong published_root_block_height = published_root_bank->f.block_height;
   ulong consensus_root_block_height = target_bank->f.block_height;
 
-  /* If the identity vote has been seen on a bank that should be rooted,
-     then we are now ready to produce blocks. */
+  /* Track whether the identity vote landed on a bank being rooted. */
   if( FD_UNLIKELY( !ctx->identity_vote_rooted ) ) {
     if( target_bank->f.identity_vote_idx==ctx->identity_idx ) ctx->identity_vote_rooted = 1;
   }
@@ -3568,11 +3535,9 @@ process_exec_task_done( fd_replay_tile_t *          ctx,
       fd_cost_tracker_store_unpin( fd_bank_cost_tracker( bank ), bank->cost_tracker_fork_id );
 
       if( FD_UNLIKELY( !ctx->identity_vote_rooted ) ) {
-        /* Query the txn signature against our recently generated vote
-           txn signatures.  If the query is successful, then we have
-           seen our own vote transaction land and this should be marked
-           in the bank.  We go through this exercise until we've seen
-           our vote rooted. */
+        /* Query the txn signature against vote_tracker (never
+           populated, see identity_vote_rooted).  On a hit, mark our own
+           vote as landed in the bank. */
         fd_txn_p_t * txn_p = fd_sched_get_txn( ctx->sched, txn_idx );
 
         fd_signature_t sig = FD_LOAD( fd_signature_t, txn_p->payload+TXN( txn_p )->signature_off );
@@ -4749,8 +4714,6 @@ unprivileged_init( fd_topo_t const *      topo,
 
   ctx->identity_vote_rooted = 0;
 
-  ctx->wait_for_vote_to_start_leader = tile->replay.wait_for_vote_to_start_leader;
-
   ctx->wfs_hash_is_zero = !memcmp( tile->replay.wait_for_supermajority_with_bank_hash.uc, ((fd_hash_t){0}).uc, sizeof(fd_hash_t) );
   ctx->wfs_enabled = fd_wfs_configured( tile->replay.wait_for_supermajority_at_slot,
                                         ctx->wfs_hash_is_zero,
@@ -4758,11 +4721,6 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->wait_for_supermajority_at_slot = tile->replay.wait_for_supermajority_at_slot;
   ctx->expected_bank_hash = tile->replay.wait_for_supermajority_with_bank_hash;
   ctx->wfs_complete = !ctx->wfs_enabled;
-
-  /* With WFS, auto is resolved at boot instead (on_snapshot_message). */
-  if( FD_UNLIKELY( !ctx->wfs_enabled ) ) {
-    ctx->wait_for_vote_to_start_leader = wfs_resolve_leader_gate_auto( ctx->wait_for_vote_to_start_leader );
-  }
 
   ctx->mleaders = fd_multi_epoch_leaders_join( fd_multi_epoch_leaders_new( ctx->mleaders_mem ) );
   FD_TEST( ctx->mleaders );

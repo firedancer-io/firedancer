@@ -1,6 +1,5 @@
 #include "fd_config_private.h"
 #include "../../ballet/toml/fd_toml.h"
-#include "../../util/fd_boolau.h"
 
 #include <sys/wait.h>
 #include <unistd.h>
@@ -37,6 +36,15 @@ static char const cfg_str_failover[] =
   "  boot_to_standby = true\n"
   "  listen_address = \"10.0.0.1\"\n"
   "  listen_port = 9010";
+static char const * const cfg_str_deprecated[] = {
+  "[consensus]\n  wait_for_vote_to_start_leader = \"auto\"",
+  "[consensus]\n  wait_for_vote_to_start_leader = \"true\"",
+  "[consensus]\n  wait_for_vote_to_start_leader = \"false\"",
+  "[consensus]\n  wait_for_vote_to_start_leader = \"garbage\"",
+  "[consensus]\n  wait_for_vote_to_start_leader = true",
+  "[consensus]\n  wait_for_vote_to_start_leader = false",
+  "[consensus]\n  wait_for_vote_to_start_leader = 42",
+};
 
 static char const cfg_str_iavf[] =
   "[net]\nprovider = \"iavf\"\n"
@@ -90,8 +98,7 @@ vote_history_path_is_valid( char const * path ) {
 static int
 consensus_is_valid( ulong        wfs_slot,
                     char const * bank_hash,
-                    ushort       shred_version,
-                    int          leader_gate ) {
+                    ushort       shred_version ) {
   int pid = fork();
   FD_TEST( pid>=0 );
   if( FD_UNLIKELY( !pid ) ) {
@@ -99,8 +106,7 @@ consensus_is_valid( ulong        wfs_slot,
     config->firedancer.consensus.wait_for_supermajority_at_slot = wfs_slot;
     fd_cstr_ncpy( config->firedancer.consensus.wait_for_supermajority_with_bank_hash, bank_hash,
                   sizeof(config->firedancer.consensus.wait_for_supermajority_with_bank_hash) );
-    config->consensus.expected_shred_version         = shred_version;
-    config->consensus.wait_for_vote_to_start_leader  = leader_gate;
+    config->consensus.expected_shred_version = shred_version;
     fd_config_validate_consensus( config );
     _exit( 0 );
   }
@@ -321,31 +327,26 @@ main( int     argc,
   FD_TEST( !vote_history_path_is_valid( "data/vote_history"  ) ); /* relative */
 
 
-  /* The WFS tuple and the leader gate.  A mistake here either
-     deadlocks a coordinated restart or rejects a valid non-WFS
-     config, so pin the whole matrix. */
+  /* The WFS tuple.  A mistake here either breaks a coordinated
+     restart or rejects a valid non-WFS config, so pin the whole
+     matrix. */
 
 # define HASH "7LSPxRVx5cX1cPVgeEDqB6o2YjMMnH21CxZywpeesWiC"
 
-  /* WFS fully configured: an explicit true deadlocks. */
-  FD_TEST( !consensus_is_valid( 100UL, HASH, 1234, FD_BOOLAU_TRUE  ) );
-  FD_TEST(  consensus_is_valid( 100UL, HASH, 1234, FD_BOOLAU_AUTO  ) );
-  FD_TEST(  consensus_is_valid( 100UL, HASH, 1234, FD_BOOLAU_FALSE ) );
-
-  /* WFS off: true is the normal setting and stays legal. */
-  FD_TEST(  consensus_is_valid( 0UL, "", 0,    FD_BOOLAU_TRUE  ) );
-  FD_TEST(  consensus_is_valid( 0UL, "", 1234, FD_BOOLAU_TRUE  ) );
-  FD_TEST(  consensus_is_valid( 0UL, "", 0,    FD_BOOLAU_AUTO  ) );
+  /* WFS fully configured, or off. */
+  FD_TEST(  consensus_is_valid( 100UL, HASH, 1234 ) );
+  FD_TEST(  consensus_is_valid( 0UL,   "",   0    ) );
+  FD_TEST(  consensus_is_valid( 0UL,   "",   1234 ) );
 
   /* Slot and bank hash are configured together or not at all, and a
      bank hash needs a shred version to classify against. */
-  FD_TEST( !consensus_is_valid( 100UL, "",   1234, FD_BOOLAU_AUTO ) );
-  FD_TEST( !consensus_is_valid( 0UL,   HASH, 1234, FD_BOOLAU_AUTO ) );
-  FD_TEST( !consensus_is_valid( 100UL, HASH, 0,    FD_BOOLAU_AUTO ) );
+  FD_TEST( !consensus_is_valid( 100UL, "",   1234 ) );
+  FD_TEST( !consensus_is_valid( 0UL,   HASH, 1234 ) );
+  FD_TEST( !consensus_is_valid( 100UL, HASH, 0    ) );
 
   /* An all-zeros bank hash, and a slot no boot could ever match. */
-  FD_TEST( !consensus_is_valid( 100UL, "11111111111111111111111111111111", 1234, FD_BOOLAU_AUTO ) );
-  FD_TEST( !consensus_is_valid( ULONG_MAX, HASH, 1234, FD_BOOLAU_AUTO ) );
+  FD_TEST( !consensus_is_valid( 100UL, "11111111111111111111111111111111", 1234 ) );
+  FD_TEST( !consensus_is_valid( ULONG_MAX, HASH, 1234 ) );
 
 # undef HASH
 
@@ -359,6 +360,16 @@ main( int     argc,
   FD_TEST( config->firedancer.failover.boot_to_standby );
   FD_TEST( !strcmp( config->firedancer.failover.listen_address, "10.0.0.1" ) );
   FD_TEST( config->firedancer.failover.listen_port==9010 );
+
+  /* A removed option that existing configs may still set is accepted
+     and ignored, whatever its value type. */
+
+  for( ulong i=0UL; i<sizeof(cfg_str_deprecated)/sizeof(cfg_str_deprecated[0]); i++ ) {
+    fd_memset( config, 0, sizeof(config_t) );
+    pod = fd_pod_join( fd_pod_new( pod_mem, sizeof(pod_mem) ) );
+    FD_TEST( fd_toml_parse( cfg_str_deprecated[ i ], strlen( cfg_str_deprecated[ i ] ), pod, scratch, sizeof(scratch), NULL ) == FD_TOML_SUCCESS );
+    FD_TEST( fd_config_extract_pod( pod, config ) == config );
+  }
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

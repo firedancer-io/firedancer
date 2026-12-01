@@ -517,7 +517,6 @@ struct fd_topo_tile {
       fd_hash_t wait_for_supermajority_with_bank_hash;
       ulong     wait_for_supermajority_at_slot;
       ushort expected_shred_version;
-      int    wait_for_vote_to_start_leader;
 
       ulong sched_depth;
       ulong max_live_slots;
