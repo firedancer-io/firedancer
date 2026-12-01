@@ -966,8 +966,7 @@ next_deadline( fd_snapct_tile_t * ctx ) {
                    ctx->state==FD_SNAPCT_STATE_WAITING_FOR_PEERS_INCREMENTAL ||
                    ctx->state==FD_SNAPCT_STATE_COLLECTING_PEERS              ||
                    ctx->state==FD_SNAPCT_STATE_COLLECTING_PEERS_INCREMENTAL  ||
-                   ctx->state==FD_SNAPCT_STATE_INIT                          ||
-                   ctx->state==FD_SNAPCT_STATE_READING_STREAM ) ) next = fd_long_min( next, ctx->deadline_nanos );
+                   ctx->state==FD_SNAPCT_STATE_INIT ) ) next = fd_long_min( next, ctx->deadline_nanos );
   if( FD_UNLIKELY( next==LONG_MAX ) ) return LONG_MAX;
   if( FD_UNLIKELY( next<=0L ) ) return 0L;
   return fd_clock_tile_wallclock_to_tickcount( ctx->clock, next );
@@ -1018,26 +1017,21 @@ start_server( fd_snapct_tile_t *  ctx,
 }
 
 /* stream_meta handles the META snapld sends once the stream request
-   got a response: the stream exists.  It cancels any pending re-pick
+   got a response: the stream exists.  It marks the stream answered
    and sends STREAM_INIT to the snapct that loads the snapshots. */
 
 static void
 stream_meta( fd_snapct_tile_t *       ctx,
              fd_stem_context_t *      stem,
              fd_ssctrl_meta_t const * meta ) {
-  if( FD_UNLIKELY( ctx->state!=FD_SNAPCT_STATE_READING_STREAM &&
-                   ctx->state!=FD_SNAPCT_STATE_FLUSHING_STREAM_RESET ) ) {
+  if( FD_UNLIKELY( ctx->state==FD_SNAPCT_STATE_FLUSHING_STREAM_RESET ) ) return;
+  if( FD_UNLIKELY( ctx->state!=FD_SNAPCT_STATE_READING_STREAM ) ) {
     FD_LOG_ERR(( "invalid meta frag in state %s", fd_snapct_state_str( ctx->state ) ));
   }
 
   if( FD_UNLIKELY( !meta->total_sz ) ) FD_LOG_ERR(( "the fast boot stream at slot %lu is empty", ctx->fast_boot.stream_slot ));
   ctx->metrics.full.bytes_total = meta->total_sz;
   ctx->deadline_nanos           = LONG_MAX;
-
-  if( FD_UNLIKELY( ctx->state==FD_SNAPCT_STATE_FLUSHING_STREAM_RESET ) ) {
-    FD_LOG_NOTICE(( "the server opened the fast boot stream at slot %lu after all, keeping it", ctx->fast_boot.stream_slot ));
-    set_state( ctx, FD_SNAPCT_STATE_READING_STREAM );
-  }
 
   if( FD_LIKELY( !!ctx->out_ct.mem ) ) {
     fd_ssctrl_stream_init_t * out = fd_chunk_to_laddr( ctx->out_ct.mem, ctx->out_ct.chunk );

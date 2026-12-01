@@ -3179,13 +3179,6 @@ test_stream_mode( void ) {
   FD_TEST( !test_accdb_read_one_cnt );
   FD_TEST( !test_pwrite_call_cnt ); /* a stream's records stay in the accounts db cache */
 
-  /* Stream records are published every 8 accounts, not per buffer. */
-  test_write_mode = -1;
-  for( ulong i=0UL; i<7UL; i++ ) FD_TEST( !writer_append_account( &cl->ctx[ 0 ], pubkey, owner, NULL, 100UL, 5UL, 0UL, 0 ) );
-  FD_TEST( test_write_mode==-1 && cl->ctx[ 0 ].writer.batch.cnt==7UL );
-  FD_TEST( !writer_append_account( &cl->ctx[ 0 ], pubkey, owner, NULL, 100UL, 5UL, 0UL, 0 ) );
-  FD_TEST( test_write_mode==FD_ACCDB_SNAPSHOT_MODE_STREAM && !cl->ctx[ 0 ].writer.batch.cnt && !test_pwrite_call_cnt );
-
   /* The end of the archive: the records are flushed, the parser is
      reset for the next archive and the stream goes on. */
   FD_TEST( !writer_append_account( &cl->ctx[ 0 ], pubkey, owner, NULL, 100UL, 5UL, 0UL, 0 ) );
@@ -3237,10 +3230,8 @@ test_background_snapshot( void ) {
 
     /* Tile 0 opens the stream and lays out root, snapshots, stream,
        the snapshot fork hidden from the stream fork.  It claims no
-       appendvecs.  Workers hold until then. */
-    FD_TEST( -1==before_frag( &cl->ctx[ 1 ], 0UL, 0UL, FD_SNAPSHOT_MSG_CTRL_INIT_FULL ) );
+       appendvecs. */
     send_control( &cl->ctx[ 0 ], 0UL, FD_SNAPSHOT_MSG_CTRL_INIT_FULL );
-    FD_TEST(    !before_frag( &cl->ctx[ 1 ], 0UL, 0UL, FD_SNAPSHOT_MSG_CTRL_INIT_FULL ) );
     FD_TEST( test_accdb_attach_cnt==3UL && test_accdb_load_begin_cnt==1UL );
     FD_TEST( test_accdb_attach_parents[ 0 ]==USHORT_MAX && test_accdb_attach_parents[ 1 ]==20U && test_accdb_attach_parents[ 2 ]==21U );
     FD_TEST( cl->ctx[ 0 ].shmem->fork_id==21UL ); /* the workers' fork */

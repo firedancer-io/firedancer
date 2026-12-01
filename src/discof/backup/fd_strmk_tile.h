@@ -46,8 +46,8 @@ FD_PROTOTYPES_BEGIN
 
 /* fd_strmk_stream_name formats the on-disk name of pool file idx. */
 
-FD_FN_UNUSED static char *
-fd_strmk_stream_name( char name[ static FD_SNAP_NAME_MAX ],
+static inline char *
+fd_strmk_stream_name( char  name[ static FD_SNAP_NAME_MAX ],
                       ulong idx ) {
   FD_TEST( fd_cstr_printf_check( name, FD_SNAP_NAME_MAX, NULL, "fast-boot-stream-%lu.tar.zst", idx ) );
   return name;

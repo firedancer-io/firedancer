@@ -5,11 +5,11 @@
    appendvec per transaction, with the accounts the transaction touched
    as they were at that slot, so that a peer can start executing before
    its own snapshot has loaded.  Replay sends this tile every
-   transaction it dispatches, tells it about every snapshot it starts,
-   the same message the snapshot maker gets, and holds the published
-   root at the snapshot's slot until the tile is done with it: for a
-   stream, until replay ends the stream for the next snapshot.  The
-   snapsv tile serves the files over HTTP.
+   transaction it dispatches, tells it about every snapshot that opens
+   a stream, the same message the snapshot maker gets, and holds the
+   published root at the snapshot's slot until the tile is done with
+   it: for a stream, until replay ends the stream for the next
+   snapshot.  The snapsv tile serves the files over HTTP.
 
    The files are a small pool opened by run.c before the tiles start,
    like the snapshot pool.  A peer still downloading a file that is
@@ -345,7 +345,7 @@ strmk_done( fd_strmk_t *        ctx,
 static void
 strmk_stream_close( fd_strmk_t *        ctx,
                     fd_stem_context_t * stem ) {
-  if( FD_LIKELY( ctx->cur==UINT_MAX ) ) return;
+  if( FD_UNLIKELY( ctx->cur==UINT_MAX ) ) return;
   strmk_stream_t * stream = &ctx->stream[ ctx->cur ];
   static uchar const end[ 2UL*FD_TAR_BLOCK_SZ ] = {0};
   zip_push( ctx, stream, end, sizeof(end), ZSTD_e_end );
@@ -540,8 +540,7 @@ strmk_runtime_keys( fd_strmk_t *     ctx,
 }
 
 /* strmk_store_keys records the keys of one transaction and sends the
-   new ones to the open stream.  Keys of blocks at or below the stream
-   start are in the snapshot, so those are skipped. */
+   new ones to the open stream. */
 
 static void
 strmk_store_keys( fd_strmk_t *        ctx,
@@ -552,7 +551,6 @@ strmk_store_keys( fd_strmk_t *        ctx,
   ctx->current_slot = fd_ulong_max( ctx->current_slot, slot );
 
   strmk_stream_t * stream = ctx->cur!=UINT_MAX ? &ctx->stream[ ctx->cur ] : NULL;
-  if( stream && slot<=stream->start_slot ) return;
 
   for( ulong i=0UL; i<key_cnt; i++ ) {
     strmk_send_key( ctx, &keys[ i ], slot );
@@ -592,7 +590,9 @@ strmk_alut_keys( fd_strmk_t *                   ctx,
 
 /* strmk_store_txn records the accounts one transaction touches: its
    account keys, its lookup tables and the addresses it picks from
-   them.  The tables are read as the block's parent had them. */
+   them.  The tables are read as the block's parent had them.  Keys of
+   blocks at or below the stream start are in the snapshot, so those
+   are skipped. */
 
 static void
 strmk_store_txn( fd_strmk_t *               ctx,
@@ -678,12 +678,8 @@ static void
 strmk_stream_start( fd_strmk_t *                   ctx,
                     fd_stem_context_t *            stem,
                     fd_replay_snap_start_t const * msg ) {
-  if( FD_UNLIKELY( !msg->should_open_stream ) ) return;
-
-  strmk_stream_close( ctx, stem );
-
-  /* the next file: the file server drops the closed stream in it when
-     it sees the CLOSE just sent */
+  /* the next file: the file server dropped the closed stream in it
+     when it saw the last CLOSE */
   uint idx = ctx->next;
   ctx->next = ( idx+1U )%ctx->stream_max;
 
@@ -926,8 +922,8 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->out.seq_prod = fd_mcache_seq_laddr( out_link->mcache );
 }
 
-/* One snapshot start can close a stream, give the bank back and open
-   the next stream. */
+/* One frag can close a stream and give the bank back, or open the
+   next stream. */
 
 #define STEM_BURST (4UL)
 

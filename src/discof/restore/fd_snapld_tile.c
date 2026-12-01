@@ -794,12 +794,6 @@ returnable_frag( fd_snapld_tile_t *  ctx,
 
     case FD_SNAPSHOT_MSG_CTRL_FAIL:
       FD_TEST( ctx->state!=FD_SNAPSHOT_STATE_SHUTDOWN );
-      if( FD_UNLIKELY( ctx->state==FD_SNAPSHOT_STATE_PROCESSING && ctx->fast_boot_stream.active && ctx->sent_meta ) ) {
-        FD_LOG_INFO(( "keeping the fast boot stream at slot %lu, it answered before the fail arrived", ctx->fast_boot_stream.slot ));
-        forward_msg = 0;
-        break;
-      }
-
       fd_sshttp_cancel( ctx->sshttp );
       ctx->state = FD_SNAPSHOT_STATE_IDLE;
       ctx->pipeline_ready = 0;
