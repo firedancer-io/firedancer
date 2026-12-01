@@ -5465,6 +5465,7 @@ setup_snapshot_test_ctx( fd_replay_tile_t *   ctx,
   FD_TEST( banks_mem );
   ctx->banks = fd_banks_join( fd_banks_new( banks_mem, FD_STAKE_DELEGATIONS_FD, bank_cnt, bank_cnt, 8UL, 128UL, 8UL, 0, 43UL ) );
   FD_TEST( ctx->banks );
+  ctx->max_live_slots = bank_cnt;
 
   fd_bank_t * root = fd_banks_init_bank( ctx->banks );
   FD_TEST( root );
@@ -5545,7 +5546,7 @@ test_snapshot_boot_bank_migration_slot( fd_wksp_t * wksp ) {
 }
 
 /* Booting from a snapshot marks the snapshots as loading; the finish
-   step clears it. */
+   step clears it and gives every live bank the stake totals. */
 
 static void
 test_finish_snapshot_load( fd_wksp_t * wksp ) {
@@ -5556,8 +5557,16 @@ test_finish_snapshot_load( fd_wksp_t * wksp ) {
   setup_snapshot_test_ctx( ctx, wksp, stack, 100UL );
   snapshot_done( ctx );
   FD_TEST( ctx->snapshots_loading );
+
+  fd_bank_t * root  = fd_banks_root( ctx->banks );
+  fd_bank_t * child = fd_banks_new_bank( ctx->banks, root->idx, 0L, 0 );
+  child = fd_banks_clone_from_parent( ctx->banks, child->idx );
+  fd_stake_delegations_set_totals( fd_banks_stake_delegations_root_query( ctx->banks ), 7UL, 8UL, 9UL );
+
   finish_snapshot_load( ctx );
   FD_TEST( !ctx->snapshots_loading );
+  FD_TEST( root->f.total_effective_stake ==7UL && root->f.total_activating_stake ==8UL && root->f.total_deactivating_stake ==9UL );
+  FD_TEST( child->f.total_effective_stake==7UL && child->f.total_activating_stake==8UL && child->f.total_deactivating_stake==9UL );
 
   FD_LOG_NOTICE(( "pass: test_finish_snapshot_load" ));
 }
