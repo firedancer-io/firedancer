@@ -677,7 +677,7 @@ test_stream_fail( void ) {
   FD_TEST( ctx->state==FD_SNAPSHOT_STATE_IDLE && !ctx->pipeline_ready && publish_cnt==3UL && publish_sig==FD_SNAPSHOT_MSG_CTRL_FAIL );
   FD_TEST( http->state==FD_SSHTTP_STATE_INIT && http->sockfd==-1 );
 
-  /* A SHUTDOWN ends a stream that answered. */
+  /* A FAIL resets a stream that answered like any other load. */
   fd_memset( init, 0, sizeof(*init) );
   init->slot             = 123UL;
   init->fast_boot_stream = 1;
@@ -696,8 +696,9 @@ test_stream_fail( void ) {
   retry_now( ctx );
   for( int i=0; i<100 && http->state==FD_SSHTTP_STATE_INIT; i++ ) woken_credit( ctx, &busy );
   FD_TEST( http->state!=FD_SSHTTP_STATE_INIT && http->sockfd!=-1 && ctx->fast_boot_stream.wait==LONG_MAX );
-  FD_TEST( !returnable_frag( ctx, 0UL, 0UL, FD_SNAPSHOT_MSG_CTRL_SHUTDOWN, 0UL, 0UL, 0UL, 0UL, 0UL, NULL ) );
-  FD_TEST( ctx->state==FD_SNAPSHOT_STATE_SHUTDOWN && http->state==FD_SSHTTP_STATE_INIT && http->sockfd==-1 );
+  FD_TEST( !returnable_frag( ctx, 0UL, 0UL, FD_SNAPSHOT_MSG_CTRL_FAIL, 0UL, 0UL, 0UL, 0UL, 0UL, NULL ) );
+  FD_TEST( ctx->state==FD_SNAPSHOT_STATE_IDLE && !ctx->pipeline_ready && publish_cnt==3UL && publish_sig==FD_SNAPSHOT_MSG_CTRL_FAIL );
+  FD_TEST( http->state==FD_SSHTTP_STATE_INIT && http->sockfd==-1 );
 
   fd_sshttp_cancel( http );
   FD_TEST( !close( server ) );
