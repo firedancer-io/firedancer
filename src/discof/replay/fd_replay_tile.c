@@ -3779,8 +3779,6 @@ try_prune_sched( fd_replay_tile_t * ctx ) {
 
 static int
 try_prune_bank( fd_replay_tile_t * ctx ) {
-  /* Loading a fast boot stream keeps every bank until the load has
-     ended. */
   if( FD_UNLIKELY( ctx->snapshots_loading ) ) return 0;
 
   fd_banks_prune_cancel_info_t cancel_info[ 1 ];
