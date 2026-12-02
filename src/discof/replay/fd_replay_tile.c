@@ -3487,7 +3487,9 @@ can_process_rotor_fec( fd_replay_tile_t       * ctx,
     return PROCESS_FEC_WAIT;
   }
 
-  if( FD_UNLIKELY( !fd_banks_can_start_bank( ctx->banks ) ) ) {
+  /* snapin's root fork and snapshot fork have no bank, hence the 2. */
+  int forks_full = ctx->snapshots_loading && fd_banks_pool_used_cnt( ctx->banks )+2UL>=fd_banks_pool_max_cnt( ctx->banks );
+  if( FD_UNLIKELY( !fd_banks_can_start_bank( ctx->banks ) || forks_full ) ) {
     int is_new_block = fec->fec_set_idx==fec->update_parent_fec_idx;
     if( FD_UNLIKELY( is_new_block ) ) {
       ctx->metrics.banks_full++;
