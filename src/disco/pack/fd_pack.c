@@ -2232,7 +2232,9 @@ release_bit_reference( fd_pack_t            * pack,
     bitset_map_remove( pack->acct_to_bitset, q );
     if( FD_LIKELY( bit<FD_PACK_BITSET_MAX ) ) pack->bitset_avail[ ++(pack->bitset_avail_cnt) ] = bit;
 
-    fd_pack_addr_use_t * use = acct_uses_query( pack->acct_in_use,  *acct, NULL );
+    /* Much of the deleting happens when we aren't leader so we don't
+       have any accounts in use. */
+    fd_pack_addr_use_t * use = acct_uses_key_cnt( pack->acct_in_use ) ? acct_uses_query( pack->acct_in_use,  *acct, NULL ) : NULL;
     if( FD_LIKELY( use ) ) {
       use->in_use_by |= FD_PACK_IN_USE_BIT_CLEARED;
       release_result_t ret = { .clear_rw_bit = bit,
@@ -3349,6 +3351,9 @@ delete_transaction( fd_pack_t         * pack,
   fd_acct_addr_t const * accts   = fd_txn_get_acct_addrs( txn, containing->txn->payload );
   fd_acct_addr_t const * alt     = containing->txn_e->alt_accts;
 
+  for( ulong i=0UL; i<fd_txn_account_cnt( txn, FD_TXN_ACCT_CAT_IMM ); i+=2UL ) __builtin_prefetch( accts+i, 0, 3 );
+  for( ulong i=0UL; i<fd_txn_account_cnt( txn, FD_TXN_ACCT_CAT_ALT ); i+=2UL ) __builtin_prefetch( alt  +i, 0, 3 );
+
   treap_t * root = NULL;
   int root_idx = containing->root;
   fd_pack_penalty_treap_t       * penalty_treap       = NULL;
@@ -3414,6 +3419,17 @@ delete_transaction( fd_pack_t         * pack,
      acquired their bitset reference, so there is nothing to release
      here. */
   if( FD_LIKELY( root!=pack->next_auction ) ) {
+
+    /* Prefetch all the bitset_map entries */
+    ulong bm_seed = bitset_map_seed    ( pack->acct_to_bitset );
+    ulong bm_mask = bitset_map_slot_cnt( pack->acct_to_bitset ) - 1UL;
+    for( fd_txn_acct_iter_t iter=fd_txn_acct_iter_init( txn, FD_TXN_ACCT_CAT_ALL );
+        iter!=fd_txn_acct_iter_end(); iter=fd_txn_acct_iter_next( iter ) ) {
+      ulong hash = bitset_map_key_hash( *ACCT_ITER_TO_PTR( iter ), bm_seed ) & bm_mask;
+      __builtin_prefetch(                 pack->acct_to_bitset+hash,        0, 2 );
+      __builtin_prefetch( (uchar const *)(pack->acct_to_bitset+hash)+64UL,  0, 2 );
+      __builtin_prefetch( (uchar const *)(pack->acct_to_bitset+hash)+128UL, 0, 2 );
+    }
 
     for( fd_txn_acct_iter_t iter=fd_txn_acct_iter_init( txn, FD_TXN_ACCT_CAT_READONLY );
         iter!=fd_txn_acct_iter_end(); iter=fd_txn_acct_iter_next( iter ) ) {
