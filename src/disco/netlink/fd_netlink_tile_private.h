@@ -10,7 +10,7 @@
 /* FD_NETLINK_TILE_CTX_MAGIC uniquely identifies a fd_netlink_tile_ctx_t.
    CHange this whenever the fd_netlink_tile_ctx_t struct changes. */
 
-#define FD_NETLINK_TILE_CTX_MAGIC (0xb86244c543ddca5fUL) /* random */
+#define FD_NETLINK_TILE_CTX_MAGIC (0x815e07b6b3429dfaUL) /* random */
 
 struct fd_netlink_tile_ctx {
   ulong magic; /* ==FD_NETLINK_TILE_CTX_MAGIC */
@@ -31,6 +31,9 @@ struct fd_netlink_tile_ctx {
 
   /* Link table (shared, seqlock protected) */
   fd_netdev_tbl_join_t netdev_tbl[1];
+  fd_netdev_tbl_join_t netdev_dump[1];
+  int                  netdev_truncated;
+  int                  link_monitor_lost;
 
   /* Route update output */
   void * out_mem;

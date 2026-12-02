@@ -432,7 +432,8 @@ scrape_is_using_gre( void ) {
   FD_TEST( fd_netdev_tbl_new( netdev_tbl_mem, NETDEV_MAX, BOND_MASTER_MAX ) );
   FD_TEST( fd_netdev_tbl_join( netdev_tbl, netdev_tbl_mem ) );
 
-  int err = fd_netdev_netlink_load_table( netdev_tbl, netlink );
+  int truncated;
+  int err = fd_netdev_netlink_load_table( netdev_tbl, netlink, &truncated );
   fd_netlink_fini( netlink );
   if( FD_UNLIKELY( err ) ) {
     FD_LOG_WARNING(( "failed to load network interfaces for GRE auto detection (%i-%s)",
@@ -441,7 +442,7 @@ scrape_is_using_gre( void ) {
     return 1;
   }
 
-  int is_using_gre = 0;
+  int is_using_gre = truncated; /* An omitted interface may be a GRE tunnel. */
   for( ushort i=0U; i<netdev_tbl->hdr->dev_cnt; i++ ) {
     if( netdev_tbl->dev_tbl[ i ].dev_type==ARPHRD_IPGRE ) {
       is_using_gre = 1;
