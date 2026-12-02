@@ -18,11 +18,46 @@ def summary(d, s, what):  # "TAG k=v k=v ..." -> {k: v}
     if not m: raise LookupError(f"{s}.{what}.log: no {tag}")
     return {k: float(v) for k, v in (t.split("=") for t in m[1].split())}
 
+def line_stamp(line):  # seconds since midnight of a log line
+    h, m, s = re.match(r"\S+\s+\S+ (\d\d):(\d\d):(\S+) ", line).groups()
+    return int(h) * 3600 + int(m) * 60 + float(s)
+
 def stamp(log, needle):  # seconds since midnight of the first log line containing needle
     line = next((l for l in log.splitlines() if needle in l), None)
     if not line: raise LookupError(needle)
-    h, m, s = re.match(r"\S+\s+\S+ (\d\d):(\d\d):(\S+) ", line).groups()
-    return int(h) * 3600 + int(m) * 60 + float(s)
+    return line_stamp(line)
+
+def parse_replay_slots(log):  # [(slot, stamp, txns_or_None), ...]
+    slots = []
+    for l in log.splitlines():
+        if "Bank hash matches! slot=" not in l: continue
+        slot = int(re.search(r"slot=(\d+)", l)[1])
+        tm = re.search(r"txns (\d+)", l)
+        slots.append((slot, line_stamp(l), int(tm[1]) if tm else None))
+    return slots
+
+def replay_tps_warm(d, s):  # steady-state TPS after skipping warmup slots (default: first half of ledger)
+    log = read(d, s, "replay.log")
+    summ = summary(d, s, "replay")
+    slots = parse_replay_slots(log)
+    warmup = int(os.environ.get("BENCH_WARMUP_SLOTS") or len(slots) // 2)
+    if warmup <= 0 or warmup >= len(slots): raise LookupError("replay.log: insufficient slots for warmup")
+    dt = (slots[-1][1] - slots[warmup - 1][1]) % 86400  # midnight
+    if dt <= 0: raise LookupError("replay.log: non-positive warm duration")
+    warm_slots = slots[warmup:]
+    if all(t is not None for _, _, t in warm_slots):
+        warm_txns = sum(t for _, _, t in warm_slots)
+    else:
+        # Legacy base logs without per-slot txns: borrow exact per-slot counts from sibling side on the same ledger.
+        other = "head" if s == "base" else "base"
+        other_map = {}
+        if os.path.exists(f"{d}/{other}.replay.log"):
+            other_map = {sl: t for sl, _, t in parse_replay_slots(read(d, other, "replay.log")) if t is not None}
+        if all(sl in other_map for sl, _, _ in warm_slots):
+            warm_txns = sum(other_map[sl] for sl, _, _ in warm_slots)
+        else:
+            warm_txns = summ["txns"] * len(warm_slots) / len(slots)
+    return warm_txns / dt
 
 def snapshot_load(d, s, what="snapshot"):
     log = read(d, s, what + ".log")
@@ -39,8 +74,9 @@ def mem(d, s, cluster):
 
 # id, label, job ("*": every job, mean over jobs), value(bench_dir, side), format, warn %, regression %, higher is better
 ROWS = (
-    ("replay_tps",    "replay tps, mainnet",       "replay",   lambda d, s: summary(d, s, "replay")["tps"],                ",.0f tps",  1.25,  2.5, True),
-    ("bench_tps",     "bench tps, localnet",       "bench",    lambda d, s: summary(d, s, "bench")["tps"],                 ",.0f tps",  1.75,  3.5, True),
+    ("replay_tps",      "replay tps, mainnet",       "replay",   lambda d, s: summary(d, s, "replay")["tps"],                ",.0f tps",  1.25,  2.5, True),
+    ("replay_tps_warm", "replay tps warm, mainnet",  "replay",   replay_tps_warm,                                            ",.0f tps",  1.5,   3.0, True),
+    ("bench_tps",       "bench tps, localnet",       "bench",    lambda d, s: summary(d, s, "bench")["tps"],                 ",.0f tps",  1.75,  3.5, True),
     ("snapshot_load", "snapshot load, testnet",    "snapshot", snapshot_load,                                              ".2f s",      1.5,  3.0, False),
     ("snapshot_load_mainnet", "snapshot load, mainnet", "snapshot-mainnet", lambda d, s: snapshot_load(d, s, "snapshot-mainnet"), ".2f s", 3.0, 6.0, False),
     ("epoch_boundary","epoch boundary, mainnet",   "snapshot", epoch_boundary,                                             ".1f ms",     5.0, 10.0, False),
@@ -49,7 +85,7 @@ ROWS = (
     ("compile",       "clean compile, firedancer", "*",        lambda d, s: float(read(d, s, "build.time").split()[0]),   ".2f s",       1.5,  3.0, False),
     ("binsize",       "binary size, firedancer",   "replay",   lambda d, s: os.path.getsize(f"{d}/{s}/bin/firedancer") / 1e6, ".2f MB",  0.5,  2.0, False),
 )
-HIST_HDR = ("TPS", "BENCH", "SNAP·T", "SNAP·M", "EPOCH", "MEM·M", "MEM·T", "COMPILE", "BINARY")
+HIST_HDR = ("TPS", "TPS·W", "BENCH", "SNAP·T", "SNAP·M", "EPOCH", "MEM·M", "MEM·T", "COMPILE", "BINARY")
 
 def tier(row, d):
     _, _, _, _, _, warn, red, up = row
@@ -155,11 +191,12 @@ def render(a):
 
     if state["history"]:
         pushes = [{"head": state["head"], "rows": {k: v[2] for k, v in ds.items()}, "tier": worst(state, ds)}] + state["history"]
-        lines = [rule(" ┌─ HISTORY · Δ vs main, per push, newest first ", 91),
+        hw = 3 + 7 + 9 * len(HIST_HDR)
+        lines = [rule(" ┌─ HISTORY · Δ vs main, per push, newest first ", hw),
                  " │ " + "HEAD".ljust(7) + "".join(h.rjust(9) for h in HIST_HDR)]
         for p in pushes:
             lines.append(p["tier"] + "│ " + p["head"][:7].ljust(7) + "".join(pct(p["rows"][r[0]], 9) if r[0] in p["rows"] else "…".rjust(9) for r in ROWS))
-        lines.append(rule(" └", 91))
+        lines.append(rule(" └", hw))
         body += f"\n<details><summary>history · {len(pushes)} pushes</summary>\n\n```diff\n" + "\n".join(lines) + "\n```\n\n</details>\n"
 
     st = json.dumps(state, separators=(",", ":"))

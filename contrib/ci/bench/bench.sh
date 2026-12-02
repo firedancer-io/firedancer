@@ -62,7 +62,10 @@ case $what in
     "$bin/firedancer-dev" mem --testnet --json > "$out.mem.testnet.json"
     ;;
   replay)   backtest "${BENCH_LEDGER:-mainnet-474287194-perf-ledger}" \
-            -e "${BENCH_END_SLOT:-474287414}" -m 4000000 --cache-size-gib 12 --partition-size-gib 4 ;;
+            -e "${BENCH_END_SLOT:-474287414}" -m 4000000 --cache-size-gib 12 --partition-size-gib 4
+            # benchmark_comment.py reports both full-run (cold) and post-warmup (warm, default second half / BENCH_WARMUP_SLOTS) TPS from $out.log
+            python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import benchmark_comment as b; d, s = sys.argv[2], sys.argv[3]; c = b.summary(d, s, "replay")["tps"]; w = b.replay_tps_warm(d, s); print(f"Replay TPS ({s}): cold={c:.1f} tps, warm={w:.1f} tps")' \
+              "$(dirname "$0")" "$BENCH_DIR" "$side" ;;
   snapshot) # load-only ledger: no shreds
     if ! mountpoint -q $RAMDB; then  # brd allocates on first write: one untimed load touches the pages both sides reuse
       { findmnt -rn -o TARGET -S /dev/ram0 || true; } | xargs -r sudo umount  # findmnt exits 1 when nothing is mounted

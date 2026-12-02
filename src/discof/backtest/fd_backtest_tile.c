@@ -505,12 +505,14 @@ returnable_frag( fd_backt_tile_t *   ctx,
       if( FD_UNLIKELY( !fd_backtest_src_slot_info( ctx->src, &slot_info, msg->slot ) || !slot_info.bank_hash_set ) ) {
         FD_LOG_ERR(( "No bank hash available for slot %lu", msg->slot ));
       }
+      ulong slot_txns = msg->vote_success+msg->vote_failed+msg->nonvote_success+msg->nonvote_failed;
       if( FD_LIKELY( !memcmp( msg->bank_hash.uc, slot_info.bank_hash.uc, 32UL ) ) ) {
-        FD_LOG_NOTICE(( "Bank hash matches! slot=%lu, hash=%-44s (switch %.2f ms, begin %.2f ms, exec %6.2f ms, finish %.2f ms)", msg->slot, bh_got_b58,
+        FD_LOG_NOTICE(( "Bank hash matches! slot=%lu, hash=%-44s (switch %.2f ms, begin %.2f ms, exec %6.2f ms, finish %.2f ms, txns %lu)", msg->slot, bh_got_b58,
           (double)(msg->preparation_begin_nanos-prior_completion_timestamp)/1e6,
           (double)(msg->first_transaction_scheduled_nanos-msg->preparation_begin_nanos)/1e6,
           (double)(msg->last_transaction_finished_nanos-msg->first_transaction_scheduled_nanos)/1e6,
-          (double)(msg->completion_time_nanos-msg->last_transaction_finished_nanos)/1e6 ));
+          (double)(msg->completion_time_nanos-msg->last_transaction_finished_nanos)/1e6,
+          slot_txns ));
       } else {
         /* Do not change this log as it is used in offline replay */
         FD_BASE58_ENCODE_32_BYTES( slot_info.bank_hash.uc, bh_exp_b58 );
@@ -530,7 +532,7 @@ returnable_frag( fd_backt_tile_t *   ctx,
 
       if( FD_UNLIKELY( !ctx->slot_cnt ) ) ctx->first_slot_begin_nanos = msg->preparation_begin_nanos;
       ctx->slot_cnt++;
-      ctx->txn_cnt += msg->vote_success+msg->vote_failed+msg->nonvote_success+msg->nonvote_failed;
+      ctx->txn_cnt += slot_txns;
 
       ctx->prior_completion_timestamp = msg->completion_time_nanos;
 
