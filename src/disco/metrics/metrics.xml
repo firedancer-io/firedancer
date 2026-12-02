@@ -2285,6 +2285,10 @@ deliberate exception with lint-allow="<rule id>")
     <gauge name="ConnOpen" summary="Open HTTP connections to the snapshot service" />
     <counter name="HttpRxBytes" summary="Bytes received in requests to the snapshot service" />
     <counter name="HttpTxBytes" summary="Bytes sent in responses from the snapshot service" />
+    <counter name="DiskReadBytes" summary="Bytes read from snapshot files to serve requests" />
+    <histogram name="DiskReadDurationNanos" min="10000" max="10000000000">
+        <summary>Duration of one read from a snapshot file, from queueing the read until the tile sees it complete</summary>
+    </histogram>
     <gauge name="FastBootStreamAvailable" summary="Fast boot stream files currently available for download" />
     <counter name="FastBootRequestServed" summary="HTTP requests for fast boot streams served" />
     <counter name="FastBootTxBytes" summary="Bytes sent in fast boot stream responses" />

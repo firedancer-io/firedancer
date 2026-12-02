@@ -3422,7 +3422,7 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
                                ulong *             out_ignored_lamports,
                                ulong *             replaced_slots,
                                uchar *             results ) {
-  FD_TEST( cnt>0UL && cnt<=8UL );
+  FD_TEST( cnt>0UL && cnt<=FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX );
 
   int incremental = mode!=FD_ACCDB_SNAPSHOT_MODE_FULL;
 
@@ -3469,7 +3469,7 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
     }
   }
 
-  fd_accdb_accmeta_t * acquired[ 8 ];
+  fd_accdb_accmeta_t * acquired[ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
   if( FD_UNLIKELY( !acc_pool_acquire_batch( accdb->acc_pool_join, cnt, acquired ) ) ) {
     FD_LOG_ERR(( "accounts database ran out of space during snapshot loading, increase [accounts.max_accounts], current value is %lu", acc_pool_ele_max( accdb->acc_pool_join ) ));
   }

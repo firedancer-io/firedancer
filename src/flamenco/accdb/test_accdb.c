@@ -1785,8 +1785,8 @@ typedef struct {
   ulong loaded;
   ulong replaced_lamports;
   ulong ignored_lamports;
-  ulong replaced_slots[ 8 ];
-  uchar results[ 8 ];
+  ulong replaced_slots[ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
+  uchar results[ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
 } test_batch_result_t;
 
 static test_batch_result_t
@@ -1811,8 +1811,8 @@ test_write_batch_on( fd_accdb_t *                         accdb,
 
   /* A stream reads the whole record at its pubkey.  The records here
      hold no data. */
-  fd_accdb_disk_meta_t metas[ 8 ];
-  uchar const *        records[ 8 ];
+  fd_accdb_disk_meta_t metas[ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
+  uchar const *        records[ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
   for( ulong i=0UL; i<cnt; i++ ) {
     file_offsets[ i ] = file_off;
     fd_accdb_disk_meta_t meta;

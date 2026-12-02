@@ -2295,6 +2295,8 @@
 | <span class="metrics-name">snapsv_&#8203;conn_&#8203;open</span> | gauge | Open HTTP connections to the snapshot service |
 | <span class="metrics-name">snapsv_&#8203;http_&#8203;rx_&#8203;bytes</span> | counter | Bytes received in requests to the snapshot service |
 | <span class="metrics-name">snapsv_&#8203;http_&#8203;tx_&#8203;bytes</span> | counter | Bytes sent in responses from the snapshot service |
+| <span class="metrics-name">snapsv_&#8203;disk_&#8203;read_&#8203;bytes</span> | counter | Bytes read from snapshot files to serve requests |
+| <span class="metrics-name">snapsv_&#8203;disk_&#8203;read_&#8203;duration_&#8203;nanos</span> | histogram | Duration of one read from a snapshot file, from queueing the read until the tile sees it complete |
 | <span class="metrics-name">snapsv_&#8203;fast_&#8203;boot_&#8203;stream_&#8203;available</span> | gauge | Fast boot stream files currently available for download |
 | <span class="metrics-name">snapsv_&#8203;fast_&#8203;boot_&#8203;request_&#8203;served</span> | counter | HTTP requests for fast boot streams served |
 | <span class="metrics-name">snapsv_&#8203;fast_&#8203;boot_&#8203;tx_&#8203;bytes</span> | counter | Bytes sent in fast boot stream responses |
