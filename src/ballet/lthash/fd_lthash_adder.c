@@ -10,12 +10,7 @@ fd_lthash_adder_new( fd_lthash_adder_t * adder ) {
     FD_LOG_WARNING(( "misaligned lthash_adder" ));
     return NULL;
   }
-  fd_memset( adder, 0, sizeof(fd_lthash_adder_t) );
-#if FD_LTHASH_ADDER_PARA_CNT>1
-  for( ulong i=0UL; i<FD_LTHASH_ADDER_PARA_CNT; i++ ) {
-    adder->batch_ptrs[ i ] = (ulong)( adder->batch_data + i*FD_BLAKE3_CHUNK_SZ );
-  }
-#endif
+  fd_blake3_pipe_init( &adder->pipe );
   return adder;
 }
 

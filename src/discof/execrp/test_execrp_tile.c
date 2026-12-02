@@ -653,6 +653,7 @@ FD_UNIT_TEST( execrp_metrics_write ) {
   env->execrp->metrics.txn_check_cum_ticks   = 7UL;
   env->execrp->metrics.txn_exec_cum_ticks    = 11UL;
   env->execrp->metrics.txn_commit_cum_ticks  = 13UL;
+  env->execrp->metrics.lthash_hash_cum_ticks = 31UL;
   env->execrp->metrics.txn_result[ FD_METRICS_ENUM_TXN_RESULT_V_SUCCESS_IDX ]         = 1UL;
   env->execrp->metrics.txn_version[ FD_METRICS_ENUM_TXN_VERSION_V_LEGACY_IDX ]        = 1UL;
   env->execrp->runtime->metrics.cu_cum       = 17UL;
@@ -979,6 +980,7 @@ FD_UNIT_TEST( execrp_lthash ) {
   /* The exec tile only hashes.  Folding the values in is replay's job. */
   FD_TEST( fd_lthash_eq( &bank->f.lthash, lthash_before ) );
   FD_TEST( bank->f.capitalization==cap_before );
+  FD_TEST( env->execrp->metrics.lthash_hash_cum_ticks>0UL );
 
   test_env_destroy( env );
 }

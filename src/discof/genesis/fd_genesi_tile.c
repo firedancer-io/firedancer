@@ -11,6 +11,7 @@
 #include "../../disco/events/generated/fd_event_gen.h"
 #include "../../third_party/bzip2/bzlib.h"
 #include "../../ballet/sha256/fd_sha256.h"
+#include "../../ballet/lthash/fd_lthash_adder.h"
 #include "../../flamenco/runtime/fd_hashes.h"
 #include "../../util/archive/fd_tar.h"
 
@@ -155,6 +156,8 @@ initialize_accdb( fd_accdb_t *         accdb,
                   fd_lthash_value_t *  lthash ) {
   fd_accdb_fork_id_t fork_id = fd_accdb_attach_child( accdb, (fd_accdb_fork_id_t) {.val = USHORT_MAX } );
 
+  fd_lthash_adder_t adder[1];
+  fd_lthash_adder_new( adder );
   for( ulong i=0UL; i<genesis->account_cnt; i++ ) {
     fd_genesis_account_t account[1];
     fd_genesis_account( genesis, genesis_blob, account, i );
@@ -166,13 +169,15 @@ initialize_accdb( fd_accdb_t *         accdb,
     acc.data_len = account->data_len;
     fd_memcpy( acc.data, account->data, account->data_len );
 
-    fd_lthash_value_t new_hash[1];
-    fd_hashes_account_lthash_simple( account->pubkey.uc, acc.owner, acc.lamports, acc.executable, account->data, account->data_len, new_hash );
-    fd_lthash_add( lthash, new_hash );
+    if( FD_LIKELY( acc.lamports ) ) {
+      fd_lthash_adder_push_solana_account( adder, lthash, account->pubkey.uc, account->data, account->data_len, acc.lamports, (uchar)acc.executable, acc.owner );
+    }
 
     acc.commit = 1;
     fd_accdb_unwrite_one( accdb, &acc );
   }
+  fd_lthash_adder_flush( adder, lthash );
+  fd_lthash_adder_delete( adder );
   return fork_id;
 }
 

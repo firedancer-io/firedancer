@@ -1,8 +1,6 @@
-
 // Source originally from https://github.com/BLAKE3-team/BLAKE3
 // From commit: c0ea395cf91d242f078c23d5f8d87eb9dd5f7b78
 
-#include "fd_blake3.h"
 #include "fd_blake3_private.h"
 #include "../../util/simd/fd_sse.h"
 
@@ -56,266 +54,173 @@ g2( vu_t * row0,
   *row1 = vu_rot7(*row1);
 }
 
-// Note the optimization here of leaving row1 as the unrotated row, rather than
-// row0. All the message loads below are adjusted to compensate for this. See
-// discussion at https://github.com/sneves/blake2-avx2/pull/4
 static inline __attribute__((always_inline)) void
-diagonalize(vu_t *row0, vu_t *row2, vu_t *row3) {
+diagonalize( vu_t * row0, vu_t * row2, vu_t * row3 ) {
   *row0 = _mm_shuffle_epi32(*row0, _MM_SHUFFLE(2, 1, 0, 3));
   *row3 = _mm_shuffle_epi32(*row3, _MM_SHUFFLE(1, 0, 3, 2));
   *row2 = _mm_shuffle_epi32(*row2, _MM_SHUFFLE(0, 3, 2, 1));
 }
 
 static inline __attribute__((always_inline)) void
-undiagonalize(vu_t *row0, vu_t *row2, vu_t *row3) {
+undiagonalize( vu_t * row0, vu_t * row2, vu_t * row3 ) {
   *row0 = _mm_shuffle_epi32(*row0, _MM_SHUFFLE(0, 3, 2, 1));
   *row3 = _mm_shuffle_epi32(*row3, _MM_SHUFFLE(1, 0, 3, 2));
   *row2 = _mm_shuffle_epi32(*row2, _MM_SHUFFLE(2, 1, 0, 3));
 }
 
 static inline __attribute__((always_inline)) void
-compress_pre( vu_t        rows[4],
-              uint  const cv[ static 8 ],
+compress_pre( vu_t *      r0,
+              vu_t *      r1,
+              vu_t *      r2,
+              vu_t *      r3,
+              vu_t        cv0,
+              vu_t        cv1,
               uchar const block[ static FD_BLAKE3_BLOCK_SZ ],
               uint        block_len,
-              ulong       ctr,
+              uint        ctr_lo,
+              uint        ctr_hi,
               uint        flags ) {
-  rows[0] = vu_ld( cv   );
-  rows[1] = vu_ld( cv+4 );
-  rows[2] = vu( FD_BLAKE3_IV[0], FD_BLAKE3_IV[1], FD_BLAKE3_IV[2], FD_BLAKE3_IV[3] );
-  rows[3] = vu( (uint)(ctr&UINT_MAX), (uint)(ctr>>32),
-                block_len,            flags );
+  vu_t row0 = cv0;
+  vu_t row1 = cv1;
+  vu_t row2 = vu( FD_BLAKE3_IV[0], FD_BLAKE3_IV[1], FD_BLAKE3_IV[2], FD_BLAKE3_IV[3] );
+  vu_t row3 = vu( ctr_lo, ctr_hi, block_len, flags );
 
   vu_t m0 = vb_ldu( block    ); vu_t m1 = vb_ldu( block+16 );
   vu_t m2 = vb_ldu( block+32 ); vu_t m3 = vb_ldu( block+48 );
 
   vu_t t0, t1, t2, t3, tt;
 
-  // Round 1. The first round permutes the message words from the original
-  // input order, into the groups that get mixed in parallel.
-  t0 = _mm_shuffle_ps2(m0, m1, _MM_SHUFFLE(2, 0, 2, 0)); //  6  4  2  0
-  g1(&rows[0], &rows[1], &rows[2], &rows[3], t0);
-  t1 = _mm_shuffle_ps2(m0, m1, _MM_SHUFFLE(3, 1, 3, 1)); //  7  5  3  1
-  g2(&rows[0], &rows[1], &rows[2], &rows[3], t1);
-  diagonalize(&rows[0], &rows[2], &rows[3]);
-  t2 = _mm_shuffle_ps2(m2, m3, _MM_SHUFFLE(2, 0, 2, 0)); // 14 12 10  8
-  t2 = _mm_shuffle_epi32(t2, _MM_SHUFFLE(2, 1, 0, 3));   // 12 10  8 14
-  g1(&rows[0], &rows[1], &rows[2], &rows[3], t2);
-  t3 = _mm_shuffle_ps2(m2, m3, _MM_SHUFFLE(3, 1, 3, 1)); // 15 13 11  9
-  t3 = _mm_shuffle_epi32(t3, _MM_SHUFFLE(2, 1, 0, 3));   // 13 11  9 15
-  g2(&rows[0], &rows[1], &rows[2], &rows[3], t3);
-  undiagonalize(&rows[0], &rows[2], &rows[3]);
-  m0 = t0;
-  m1 = t1;
-  m2 = t2;
-  m3 = t3;
+  /* Round 1 */
+  t0 = _mm_shuffle_ps2(m0, m1, _MM_SHUFFLE(2, 0, 2, 0));
+  g1(&row0, &row1, &row2, &row3, t0);
+  t1 = _mm_shuffle_ps2(m0, m1, _MM_SHUFFLE(3, 1, 3, 1));
+  g2(&row0, &row1, &row2, &row3, t1);
+  diagonalize(&row0, &row2, &row3);
+  t2 = _mm_shuffle_ps2(m2, m3, _MM_SHUFFLE(2, 0, 2, 0));
+  t2 = _mm_shuffle_epi32(t2, _MM_SHUFFLE(2, 1, 0, 3));
+  g1(&row0, &row1, &row2, &row3, t2);
+  t3 = _mm_shuffle_ps2(m2, m3, _MM_SHUFFLE(3, 1, 3, 1));
+  t3 = _mm_shuffle_epi32(t3, _MM_SHUFFLE(2, 1, 0, 3));
+  g2(&row0, &row1, &row2, &row3, t3);
+  undiagonalize(&row0, &row2, &row3);
+  m0 = t0; m1 = t1; m2 = t2; m3 = t3;
 
-  // Round 2. This round and all following rounds apply a fixed permutation
-  // to the message words from the round before.
-  t0 = _mm_shuffle_ps2(m0, m1, _MM_SHUFFLE(3, 1, 1, 2));
-  t0 = _mm_shuffle_epi32(t0, _MM_SHUFFLE(0, 3, 2, 1));
-  g1(&rows[0], &rows[1], &rows[2], &rows[3], t0);
-  t1 = _mm_shuffle_ps2(m2, m3, _MM_SHUFFLE(3, 3, 2, 2));
-  tt = _mm_shuffle_epi32(m0, _MM_SHUFFLE(0, 0, 3, 3));
-  t1 = _mm_blend_epi16(tt, t1, 0xCC);
-  g2(&rows[0], &rows[1], &rows[2], &rows[3], t1);
-  diagonalize(&rows[0], &rows[2], &rows[3]);
-  t2 = _mm_unpacklo_epi64(m3, m1);
-  tt = _mm_blend_epi16(t2, m2, 0xC0);
-  t2 = _mm_shuffle_epi32(tt, _MM_SHUFFLE(1, 3, 2, 0));
-  g1(&rows[0], &rows[1], &rows[2], &rows[3], t2);
-  t3 = _mm_unpackhi_epi32(m1, m3);
-  tt = _mm_unpacklo_epi32(m2, t3);
-  t3 = _mm_shuffle_epi32(tt, _MM_SHUFFLE(0, 1, 3, 2));
-  g2(&rows[0], &rows[1], &rows[2], &rows[3], t3);
-  undiagonalize(&rows[0], &rows[2], &rows[3]);
-  m0 = t0;
-  m1 = t1;
-  m2 = t2;
-  m3 = t3;
+#define PERM_ROUND() do {                                           \
+    t0 = _mm_shuffle_ps2(m0, m1, _MM_SHUFFLE(3, 1, 1, 2));          \
+    t0 = _mm_shuffle_epi32(t0, _MM_SHUFFLE(0, 3, 2, 1));            \
+    g1(&row0, &row1, &row2, &row3, t0);                             \
+    t1 = _mm_shuffle_ps2(m2, m3, _MM_SHUFFLE(3, 3, 2, 2));          \
+    tt = _mm_shuffle_epi32(m0, _MM_SHUFFLE(0, 0, 3, 3));            \
+    t1 = _mm_blend_epi16(tt, t1, 0xCC);                             \
+    g2(&row0, &row1, &row2, &row3, t1);                             \
+    diagonalize(&row0, &row2, &row3);                               \
+    t2 = _mm_unpacklo_epi64(m3, m1);                                \
+    tt = _mm_blend_epi16(t2, m2, 0xC0);                             \
+    t2 = _mm_shuffle_epi32(tt, _MM_SHUFFLE(1, 3, 2, 0));            \
+    g1(&row0, &row1, &row2, &row3, t2);                             \
+    t3 = _mm_unpackhi_epi32(m1, m3);                                \
+    tt = _mm_unpacklo_epi32(m2, t3);                                \
+    t3 = _mm_shuffle_epi32(tt, _MM_SHUFFLE(0, 1, 3, 2));            \
+    g2(&row0, &row1, &row2, &row3, t3);                             \
+    undiagonalize(&row0, &row2, &row3);                             \
+    m0 = t0; m1 = t1; m2 = t2; m3 = t3;                             \
+  } while(0)
 
-  // Round 3
-  t0 = _mm_shuffle_ps2(m0, m1, _MM_SHUFFLE(3, 1, 1, 2));
-  t0 = _mm_shuffle_epi32(t0, _MM_SHUFFLE(0, 3, 2, 1));
-  g1(&rows[0], &rows[1], &rows[2], &rows[3], t0);
-  t1 = _mm_shuffle_ps2(m2, m3, _MM_SHUFFLE(3, 3, 2, 2));
-  tt = _mm_shuffle_epi32(m0, _MM_SHUFFLE(0, 0, 3, 3));
-  t1 = _mm_blend_epi16(tt, t1, 0xCC);
-  g2(&rows[0], &rows[1], &rows[2], &rows[3], t1);
-  diagonalize(&rows[0], &rows[2], &rows[3]);
-  t2 = _mm_unpacklo_epi64(m3, m1);
-  tt = _mm_blend_epi16(t2, m2, 0xC0);
-  t2 = _mm_shuffle_epi32(tt, _MM_SHUFFLE(1, 3, 2, 0));
-  g1(&rows[0], &rows[1], &rows[2], &rows[3], t2);
-  t3 = _mm_unpackhi_epi32(m1, m3);
-  tt = _mm_unpacklo_epi32(m2, t3);
-  t3 = _mm_shuffle_epi32(tt, _MM_SHUFFLE(0, 1, 3, 2));
-  g2(&rows[0], &rows[1], &rows[2], &rows[3], t3);
-  undiagonalize(&rows[0], &rows[2], &rows[3]);
-  m0 = t0;
-  m1 = t1;
-  m2 = t2;
-  m3 = t3;
+  /* Rounds 2..7 (unrolled explicitly so GCC never emits a loop) */
+  PERM_ROUND();
+  PERM_ROUND();
+  PERM_ROUND();
+  PERM_ROUND();
+  PERM_ROUND();
+  PERM_ROUND();
+#undef PERM_ROUND
 
-  // Round 4
-  t0 = _mm_shuffle_ps2(m0, m1, _MM_SHUFFLE(3, 1, 1, 2));
-  t0 = _mm_shuffle_epi32(t0, _MM_SHUFFLE(0, 3, 2, 1));
-  g1(&rows[0], &rows[1], &rows[2], &rows[3], t0);
-  t1 = _mm_shuffle_ps2(m2, m3, _MM_SHUFFLE(3, 3, 2, 2));
-  tt = _mm_shuffle_epi32(m0, _MM_SHUFFLE(0, 0, 3, 3));
-  t1 = _mm_blend_epi16(tt, t1, 0xCC);
-  g2(&rows[0], &rows[1], &rows[2], &rows[3], t1);
-  diagonalize(&rows[0], &rows[2], &rows[3]);
-  t2 = _mm_unpacklo_epi64(m3, m1);
-  tt = _mm_blend_epi16(t2, m2, 0xC0);
-  t2 = _mm_shuffle_epi32(tt, _MM_SHUFFLE(1, 3, 2, 0));
-  g1(&rows[0], &rows[1], &rows[2], &rows[3], t2);
-  t3 = _mm_unpackhi_epi32(m1, m3);
-  tt = _mm_unpacklo_epi32(m2, t3);
-  t3 = _mm_shuffle_epi32(tt, _MM_SHUFFLE(0, 1, 3, 2));
-  g2(&rows[0], &rows[1], &rows[2], &rows[3], t3);
-  undiagonalize(&rows[0], &rows[2], &rows[3]);
-  m0 = t0;
-  m1 = t1;
-  m2 = t2;
-  m3 = t3;
-
-  // Round 5
-  t0 = _mm_shuffle_ps2(m0, m1, _MM_SHUFFLE(3, 1, 1, 2));
-  t0 = _mm_shuffle_epi32(t0, _MM_SHUFFLE(0, 3, 2, 1));
-  g1(&rows[0], &rows[1], &rows[2], &rows[3], t0);
-  t1 = _mm_shuffle_ps2(m2, m3, _MM_SHUFFLE(3, 3, 2, 2));
-  tt = _mm_shuffle_epi32(m0, _MM_SHUFFLE(0, 0, 3, 3));
-  t1 = _mm_blend_epi16(tt, t1, 0xCC);
-  g2(&rows[0], &rows[1], &rows[2], &rows[3], t1);
-  diagonalize(&rows[0], &rows[2], &rows[3]);
-  t2 = _mm_unpacklo_epi64(m3, m1);
-  tt = _mm_blend_epi16(t2, m2, 0xC0);
-  t2 = _mm_shuffle_epi32(tt, _MM_SHUFFLE(1, 3, 2, 0));
-  g1(&rows[0], &rows[1], &rows[2], &rows[3], t2);
-  t3 = _mm_unpackhi_epi32(m1, m3);
-  tt = _mm_unpacklo_epi32(m2, t3);
-  t3 = _mm_shuffle_epi32(tt, _MM_SHUFFLE(0, 1, 3, 2));
-  g2(&rows[0], &rows[1], &rows[2], &rows[3], t3);
-  undiagonalize(&rows[0], &rows[2], &rows[3]);
-  m0 = t0;
-  m1 = t1;
-  m2 = t2;
-  m3 = t3;
-
-  // Round 6
-  t0 = _mm_shuffle_ps2(m0, m1, _MM_SHUFFLE(3, 1, 1, 2));
-  t0 = _mm_shuffle_epi32(t0, _MM_SHUFFLE(0, 3, 2, 1));
-  g1(&rows[0], &rows[1], &rows[2], &rows[3], t0);
-  t1 = _mm_shuffle_ps2(m2, m3, _MM_SHUFFLE(3, 3, 2, 2));
-  tt = _mm_shuffle_epi32(m0, _MM_SHUFFLE(0, 0, 3, 3));
-  t1 = _mm_blend_epi16(tt, t1, 0xCC);
-  g2(&rows[0], &rows[1], &rows[2], &rows[3], t1);
-  diagonalize(&rows[0], &rows[2], &rows[3]);
-  t2 = _mm_unpacklo_epi64(m3, m1);
-  tt = _mm_blend_epi16(t2, m2, 0xC0);
-  t2 = _mm_shuffle_epi32(tt, _MM_SHUFFLE(1, 3, 2, 0));
-  g1(&rows[0], &rows[1], &rows[2], &rows[3], t2);
-  t3 = _mm_unpackhi_epi32(m1, m3);
-  tt = _mm_unpacklo_epi32(m2, t3);
-  t3 = _mm_shuffle_epi32(tt, _MM_SHUFFLE(0, 1, 3, 2));
-  g2(&rows[0], &rows[1], &rows[2], &rows[3], t3);
-  undiagonalize(&rows[0], &rows[2], &rows[3]);
-  m0 = t0;
-  m1 = t1;
-  m2 = t2;
-  m3 = t3;
-
-  // Round 7
-  t0 = _mm_shuffle_ps2(m0, m1, _MM_SHUFFLE(3, 1, 1, 2));
-  t0 = _mm_shuffle_epi32(t0, _MM_SHUFFLE(0, 3, 2, 1));
-  g1(&rows[0], &rows[1], &rows[2], &rows[3], t0);
-  t1 = _mm_shuffle_ps2(m2, m3, _MM_SHUFFLE(3, 3, 2, 2));
-  tt = _mm_shuffle_epi32(m0, _MM_SHUFFLE(0, 0, 3, 3));
-  t1 = _mm_blend_epi16(tt, t1, 0xCC);
-  g2(&rows[0], &rows[1], &rows[2], &rows[3], t1);
-  diagonalize(&rows[0], &rows[2], &rows[3]);
-  t2 = _mm_unpacklo_epi64(m3, m1);
-  tt = _mm_blend_epi16(t2, m2, 0xC0);
-  t2 = _mm_shuffle_epi32(tt, _MM_SHUFFLE(1, 3, 2, 0));
-  g1(&rows[0], &rows[1], &rows[2], &rows[3], t2);
-  t3 = _mm_unpackhi_epi32(m1, m3);
-  tt = _mm_unpacklo_epi32(m2, t3);
-  t3 = _mm_shuffle_epi32(tt, _MM_SHUFFLE(0, 1, 3, 2));
-  g2(&rows[0], &rows[1], &rows[2], &rows[3], t3);
-  undiagonalize(&rows[0], &rows[2], &rows[3]);
+  *r0 = row0; *r1 = row1; *r2 = row2; *r3 = row3;
 }
 
 void
-fd_blake3_sse_compress1( uchar * restrict       out,
-                         uchar const * restrict msg,
-                         uint                   msg_sz,
-                         ulong                  counter,
-                         uint const             flags,
-                         uchar * restrict       out_chain,
-                         uchar const * restrict in_chain ) {
-  FD_BLAKE3_TRACE(( "fd_blake3_sse_compress1(out=%p,msg=%p,sz=%u,counter=%lu,flags=%02x)",
-                    (void *)out, (void *)msg, msg_sz, counter, flags ));
-  FD_DCHECK_CRIT( msg_sz<=FD_BLAKE3_CHUNK_SZ, "internal error" );
+fd_blake3_sse_step1( fd_blake3_lanes_t * lanes,
+                     ulong               lane,
+                     ulong               steps,
+                     int                 is_end ) {
+  uint const ctr_lo = lanes->ctr_lo[ lane ];
+  uint const ctr_hi = lanes->ctr_hi[ lane ];
+  uint       flags  = lanes->flags [ lane ];
+  uchar const * ptr = lanes->ptr   [ lane ];
 
-  uint cv[8] = { FD_BLAKE3_IV[0], FD_BLAKE3_IV[1], FD_BLAKE3_IV[2], FD_BLAKE3_IV[3],
-                 FD_BLAKE3_IV[4], FD_BLAKE3_IV[5], FD_BLAKE3_IV[6], FD_BLAKE3_IV[7] };
-  if( FD_UNLIKELY( in_chain ) ) {
-    memcpy( cv, in_chain, FD_BLAKE3_OUTCHAIN_SZ );
+  vu_t cv0 = vu( lanes->cv[0][lane], lanes->cv[1][lane], lanes->cv[2][lane], lanes->cv[3][lane] );
+  vu_t cv1 = vu( lanes->cv[4][lane], lanes->cv[5][lane], lanes->cv[6][lane], lanes->cv[7][lane] );
+
+  for( ulong s=0UL; s<steps-1UL; s++ ) {
+    vu_t r0, r1, r2, r3;
+    compress_pre( &r0, &r1, &r2, &r3, cv0, cv1, ptr, (uint)FD_BLAKE3_BLOCK_SZ, ctr_lo, ctr_hi, flags );
+    cv0 = vu_xor( r0, r2 );
+    cv1 = vu_xor( r1, r3 );
+    ptr   += FD_BLAKE3_BLOCK_SZ;
+    flags &= ~FD_BLAKE3_FLAG_CHUNK_START;
   }
-  vu_t rows[4];
 
-  uint flag_mask = ~fd_uint_if( flags&FD_BLAKE3_FLAG_PARENT,
-                                FD_BLAKE3_FLAG_CHUNK_START|FD_BLAKE3_FLAG_CHUNK_END,
-                                0U );
+  uchar const * src    = is_end ? lanes->tail_ptr[ lane ]            : ptr;
+  uint          blen   = is_end ? lanes->last_len[ lane ]            : (uint)FD_BLAKE3_BLOCK_SZ;
+  uint          bflags = is_end ? (flags | lanes->end_flags[ lane ]) : flags;
 
-  uint block_flags = flags | (flag_mask & FD_BLAKE3_FLAG_CHUNK_START);
-  if( FD_UNLIKELY( in_chain && !(flags&FD_BLAKE3_FLAG_CHUNK_START) ) ) {
-    block_flags &= ~FD_BLAKE3_FLAG_CHUNK_START;
+  vu_t r0, r1, r2, r3;
+  compress_pre( &r0, &r1, &r2, &r3, cv0, cv1, src, blen, ctr_lo, ctr_hi, bflags );
+  cv0 = vu_xor( r0, r2 );
+  cv1 = vu_xor( r1, r3 );
+
+  lanes->cv[0][lane] = (uint)vu_extract( cv0, 0 );
+  lanes->cv[1][lane] = (uint)vu_extract( cv0, 1 );
+  lanes->cv[2][lane] = (uint)vu_extract( cv0, 2 );
+  lanes->cv[3][lane] = (uint)vu_extract( cv0, 3 );
+  lanes->cv[4][lane] = (uint)vu_extract( cv1, 0 );
+  lanes->cv[5][lane] = (uint)vu_extract( cv1, 1 );
+  lanes->cv[6][lane] = (uint)vu_extract( cv1, 2 );
+  lanes->cv[7][lane] = (uint)vu_extract( cv1, 3 );
+  lanes->flags[ lane ] = flags & ~FD_BLAKE3_FLAG_CHUNK_START;
+  lanes->ptr  [ lane ] = ptr + FD_BLAKE3_BLOCK_SZ;
+}
+
+void
+fd_blake3_sse_xof2048( uint const * FD_RESTRICT root_cv,
+                       uint const * FD_RESTRICT root_msg,
+                       uint                     block_len,
+                       uint                     flags,
+                       uchar * FD_RESTRICT      out,
+                       ushort * FD_RESTRICT     acc,
+                       int                      sub ) {
+  vu_t const cv0 = vu_ldu( root_cv   );
+  vu_t const cv1 = vu_ldu( root_cv+4 );
+  uchar const * msg = (uchar const *)root_msg;
+
+  for( uint ctr=0U; ctr<32U; ctr++ ) {
+    vu_t r0, r1, r2, r3;
+    compress_pre( &r0, &r1, &r2, &r3, cv0, cv1, msg, block_len, ctr, 0U, flags );
+    vu_t o0 = vu_xor( r0,  r2 );
+    vu_t o1 = vu_xor( r1,  r3 );
+    vu_t o2 = vu_xor( cv0, r2 );
+    vu_t o3 = vu_xor( cv1, r3 );
+
+    if( out ) {
+      uchar * p = out + (ulong)ctr*64UL;
+      vu_stu( p,      o0 );
+      vu_stu( p + 16, o1 );
+      vu_stu( p + 32, o2 );
+      vu_stu( p + 48, o3 );
+    }
+    if( acc ) {
+      __m128i * a = (__m128i *)(acc + (ulong)ctr*32UL);
+      if( sub ) {
+        _mm_store_si128( a+0, _mm_sub_epi16( _mm_load_si128( a+0 ), o0 ) );
+        _mm_store_si128( a+1, _mm_sub_epi16( _mm_load_si128( a+1 ), o1 ) );
+        _mm_store_si128( a+2, _mm_sub_epi16( _mm_load_si128( a+2 ), o2 ) );
+        _mm_store_si128( a+3, _mm_sub_epi16( _mm_load_si128( a+3 ), o3 ) );
+      } else {
+        _mm_store_si128( a+0, _mm_add_epi16( _mm_load_si128( a+0 ), o0 ) );
+        _mm_store_si128( a+1, _mm_add_epi16( _mm_load_si128( a+1 ), o1 ) );
+        _mm_store_si128( a+2, _mm_add_epi16( _mm_load_si128( a+2 ), o2 ) );
+        _mm_store_si128( a+3, _mm_add_epi16( _mm_load_si128( a+3 ), o3 ) );
+      }
+    }
   }
-  do {
-    uint block_sz = fd_uint_min( msg_sz, FD_BLAKE3_BLOCK_SZ );
-    block_flags |= FD_BLAKE3_FLAG_CHUNK_END;
-    block_flags &= (flag_mask & ~fd_uint_if( msg_sz<=FD_BLAKE3_BLOCK_SZ, 0, (FD_BLAKE3_FLAG_CHUNK_END|FD_BLAKE3_FLAG_ROOT) ) );
-
-    uchar tail[ FD_BLAKE3_BLOCK_SZ ] __attribute__((aligned(16)));
-    uchar const * restrict block;
-    if( FD_LIKELY( msg_sz>=FD_BLAKE3_BLOCK_SZ ) ) {
-      block = msg;
-    } else {
-      vb_st( tail,    vu_zero() );
-      vb_st( tail+16, vu_zero() );
-      vb_st( tail+32, vu_zero() );
-      vb_st( tail+48, vu_zero() );
-      fd_memcpy( tail, msg, msg_sz );
-      block = tail;
-    }
-
-    if( FD_UNLIKELY( out_chain && msg_sz<=FD_BLAKE3_BLOCK_SZ ) ) {
-      /* FIXME better document and polish the transition from the compress
-               part to the expand part. */
-      fd_memcpy( out,       block, FD_BLAKE3_BLOCK_SZ    ); /* FIXME DOCUMENT OVERLOADING OF OUT ARGUMENT */
-      fd_memcpy( out_chain, cv,    FD_BLAKE3_OUTCHAIN_SZ );
-      FD_BLAKE3_TRACE(( "fd_blake3_sse_compress1: done (XOF mode)" ));
-      return;
-    }
-
-    FD_BLAKE3_TRACE(( "fd_blake3_sse_compress1: sz=%u counter=%u flags=%x", block_sz, (uint)counter, block_flags ));
-    compress_pre( rows, cv, block, block_sz, counter, block_flags );
-    if( FD_UNLIKELY( in_chain ) ) {
-      /* FIXME UGLY */
-      vu_stu( out+32, vu_xor( vu_ld( cv   ), rows[2] ) );
-      vu_stu( out+48, vu_xor( vu_ld( cv+4 ), rows[3] ) );
-    }
-    vu_st( cv,   vu_xor( rows[0], rows[2] ) );
-    vu_st( cv+4, vu_xor( rows[1], rows[3] ) );
-    msg    += FD_BLAKE3_BLOCK_SZ;
-    msg_sz -= block_sz;
-    block_flags = flags;
-  } while( (int)msg_sz>0 );
-
-  vu_stu( out,    vu_ld( cv   ) );
-  vu_stu( out+16, vu_ld( cv+4 ) );
-
-  FD_BLAKE3_TRACE(( "fd_blake3_sse_compress1: done" ));
 }

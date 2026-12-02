@@ -1185,10 +1185,8 @@ distribute_epoch_reward_to_stake_acc( fd_bank_t *         bank,
                                       ulong               partition_idx,
                                       fd_acc_t *          acc,
                                       uchar               lthash_mode,
-                                      fd_lthash_adder_t * adder_pre,
-                                      fd_lthash_value_t * sum_pre,
-                                      fd_lthash_adder_t * adder_post,
-                                      fd_lthash_value_t * sum_post ) {
+                                      fd_lthash_adder_t * adder,
+                                      fd_lthash_value_t * delta ) {
   if( FD_UNLIKELY( !acc->lamports ) ) {
     return 1; /* account does not exist */
   }
@@ -1202,7 +1200,7 @@ distribute_epoch_reward_to_stake_acc( fd_bank_t *         bank,
   fd_stake_state_t    stake_state[1] = { *stake_state_orig };
 
   if( lthash_mode==FD_BANK_LTHASH_MODE_INBAND ) {
-    fd_lthash_adder_push_solana_account( adder_pre, sum_pre, stake_pubkey->uc, acc->data, acc->data_len, acc->lamports, (uchar)!!acc->executable, acc->owner );
+    fd_lthash_adder_sub_solana_account( adder, delta, stake_pubkey->uc, acc->data, acc->data_len, acc->lamports, (uchar)!!acc->executable, acc->owner );
   }
 
   /* https://github.com/anza-xyz/agave/blob/v4.4.0-alpha.5/runtime/src/bank/partitioned_epoch_rewards/distribution.rs#L263-L268 */
@@ -1262,7 +1260,7 @@ distribute_epoch_reward_to_stake_acc( fd_bank_t *         bank,
 
   FD_STORE( fd_stake_state_t, acc->data, *stake_state );
   if( lthash_mode==FD_BANK_LTHASH_MODE_INBAND ) {
-    fd_lthash_adder_push_solana_account( adder_post, sum_post, stake_pubkey->uc, acc->data, acc->data_len, acc->lamports, (uchar)!!acc->executable, acc->owner );
+    fd_lthash_adder_push_solana_account( adder, delta, stake_pubkey->uc, acc->data, acc->data_len, acc->lamports, (uchar)!!acc->executable, acc->owner );
   } else if( lthash_mode==FD_BANK_LTHASH_MODE_OOB_RECORD ) {
     fd_bank_lthash_record( bank, acc->pubkey );
   }
@@ -1298,13 +1296,11 @@ distribute_epoch_rewards_in_partition( fd_stake_rewards_t *      stake_rewards,
   /* The mode does not change during distribution. */
   uchar lthash_mode = bank->lthash_mode;
 
-  fd_lthash_adder_t adder_pre[1], adder_post[1];
-  fd_lthash_value_t sum_pre[1], sum_post[1];
+  fd_lthash_adder_t adder[1];
+  fd_lthash_value_t delta[1];
   if( lthash_mode==FD_BANK_LTHASH_MODE_INBAND ) {
-    fd_lthash_adder_new( adder_pre  );
-    fd_lthash_adder_new( adder_post );
-    fd_lthash_zero( sum_pre  );
-    fd_lthash_zero( sum_post );
+    fd_lthash_adder_new( adder );
+    fd_lthash_zero( delta );
   }
 
   /* Acquire and process stake accounts in batches of 32 */
@@ -1349,8 +1345,7 @@ distribute_epoch_rewards_in_partition( fd_stake_rewards_t *      stake_rewards,
                                                             partition_idx,
                                                             &accs[ i ],
                                                             lthash_mode,
-                                                            adder_pre, sum_pre,
-                                                            adder_post, sum_post ) ) ) {
+                                                            adder, delta ) ) ) {
         lamports_distributed     += reward_lamports[ i ];
         block_reward_distributed += block_rewards[ i ];
       } else {
@@ -1363,12 +1358,10 @@ distribute_epoch_rewards_in_partition( fd_stake_rewards_t *      stake_rewards,
   }
 
   if( lthash_mode==FD_BANK_LTHASH_MODE_INBAND ) {
-    fd_lthash_adder_flush( adder_pre,  sum_pre  );
-    fd_lthash_adder_flush( adder_post, sum_post );
+    fd_lthash_adder_flush( adder, delta );
 
     fd_lthash_value_t * bank_lthash = fd_bank_lthash_locking_modify( bank );
-    fd_lthash_sub( bank_lthash, sum_pre  );
-    fd_lthash_add( bank_lthash, sum_post );
+    fd_lthash_add( bank_lthash, delta );
     fd_bank_lthash_end_locking_modify( bank );
   }
 

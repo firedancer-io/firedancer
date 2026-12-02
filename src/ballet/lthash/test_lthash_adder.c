@@ -38,8 +38,6 @@ test_lthash_adder( void ) {
   fd_lthash_value_t tmp  [1];
   fd_lthash_zero( sum   );
   fd_lthash_zero( check );
-  fd_blake3_t blake
-  [1];
 
   ulong iter_rem = 100000UL;
   int   checked  = 0;
@@ -49,43 +47,50 @@ test_lthash_adder( void ) {
     uint method_sample     =  sample     & 127;
     uint size_class_sample = (sample>>7) &  15;
     uint method;
-    if(      method_sample< 64 ) method = 0U; /* p ~ 50% */
-    else if( method_sample<126 ) method = 1U; /* p ~ 49% */
-    else                         method = 2U; /* p ~  1% */
+    if(      method_sample< 32 ) method = 0U; /* push */
+    else if( method_sample< 64 ) method = 3U; /* sub */
+    else if( method_sample< 96 ) method = 1U; /* push_solana_account */
+    else if( method_sample<126 ) method = 4U; /* sub_solana_account */
+    else                         method = 2U; /* flush */
     uint size_class = size_class_sample==0;
 
     /* Pick an input size */
     uint input_sz = fd_rng_uint( rng );
     if( size_class==1 ) input_sz &= (TEST_LTHASH_INPUT_MAX-1U); /* mod by pow2 */
-    else                input_sz  = 128U + (input_sz&256U);
+    else                input_sz  = (input_sz & 4095U);
 
     switch( method ) {
     case 0U: /* test fd_lthash_adder_push */
-      /* Generate a random input */
       test_lthash_adder_fill( rng, input_sz );
-      fd_blake3_init( blake );
-      fd_blake3_append( blake, test_lthash_adder_buf, input_sz );
-      fd_blake3_fini_2048( blake, tmp->bytes );
+      fd_blake3_hash_2048( test_lthash_adder_buf, input_sz, tmp->bytes );
       fd_lthash_add( check, tmp );
       fd_lthash_adder_push( adder, sum, test_lthash_adder_buf, input_sz );
       break;
-    case 1U: { /* test fd_lthash_adder_push_solana_account */
-      /* Generate an account input */
+    case 3U: /* test fd_lthash_adder_sub */
+      test_lthash_adder_fill( rng, input_sz );
+      fd_blake3_hash_2048( test_lthash_adder_buf, input_sz, tmp->bytes );
+      fd_lthash_sub( check, tmp );
+      fd_lthash_adder_sub( adder, sum, test_lthash_adder_buf, input_sz );
+      break;
+    case 1U: /* test fd_lthash_adder_push_solana_account */
+    case 4U: { /* test fd_lthash_adder_sub_solana_account */
       input_sz = fd_uint_max( input_sz, 73U ); /* account metadata overhead */
       test_lthash_adder_fill( rng, input_sz );
-      fd_blake3_init( blake );
-      fd_blake3_append( blake, test_lthash_adder_buf, input_sz );
-      fd_blake3_fini_2048( blake, tmp );
-      fd_lthash_add( check, tmp );
+      fd_blake3_hash_2048( test_lthash_adder_buf, input_sz, tmp->bytes );
       ulong         lamports   = FD_LOAD( ulong, test_lthash_adder_buf );
-      // /* clobber */ FD_STORE( ulong, test_lthash_adder_buf, 0x4141414141414141UL );
       uchar const * data       = test_lthash_adder_buf + sizeof(ulong);
       ulong const   data_sz    = input_sz - 73U;
       uchar const * tail       = test_lthash_adder_buf + sizeof(ulong) + data_sz;
       uchar         executable = FD_LOAD( uchar, tail );
       uchar const * owner      = tail  +  1;
       uchar const * pubkey     = owner + 32;
-      fd_lthash_adder_push_solana_account( adder, sum, pubkey, data, data_sz, lamports, executable, owner );
+      if( method==1U ) {
+        fd_lthash_add( check, tmp );
+        fd_lthash_adder_push_solana_account( adder, sum, pubkey, data, data_sz, lamports, executable, owner );
+      } else {
+        fd_lthash_sub( check, tmp );
+        fd_lthash_adder_sub_solana_account( adder, sum, pubkey, data, data_sz, lamports, executable, owner );
+      }
       break;
     }
     case 2U: /* test fd_lthash_adder_flush */
@@ -106,9 +111,9 @@ test_lthash_adder( void ) {
   fd_rng_delete( fd_rng_leave( rng ) );
 }
 
-/* Regression test: without the FD_LTHASH_ADDER_PARA_CNT<=1 guards,
-   builds without AVX crash here due to reads from uninitialized
-   batch_ptrs. */
+/* Regression test: verifies exact output of fd_lthash_adder_push and
+   fd_lthash_adder_push_solana_account across all ISA backends
+   (including builds without AVX). */
 
 static void
 test_lthash_adder_no_avx_regression( void ) {
@@ -124,9 +129,7 @@ test_lthash_adder_no_avx_regression( void ) {
   uchar input[128];
   fd_memset( input, 0x42, sizeof(input) );
 
-  /* Push a few small inputs (< 512 bytes) — these take the batching
-     path when FD_LTHASH_ADDER_PARA_CNT>1.  On builds without AVX
-     (PARA_CNT==1), the old code would dereference NULL batch_ptrs. */
+  /* Push small inputs (< 512 bytes) across every ISA backend. */
   for( uint i=0; i<4; i++ ) {
     input[0] = (uchar)i;
 

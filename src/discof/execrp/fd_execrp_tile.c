@@ -10,7 +10,7 @@
 #include "../../flamenco/runtime/fd_executor.h"
 #include "../../flamenco/runtime/fd_cost_tracker.h"
 #include "../../flamenco/runtime/fd_hashes.h"
-#include "../../ballet/blake3/fd_blake3.h" /* for FD_BLAKE3_XN_MAX */
+#include "../../ballet/lthash/fd_lthash_adder.h"
 #include "../../flamenco/runtime/tests/fd_dump_pb.h"
 #include "../../flamenco/progcache/fd_progcache_user.h"
 #include "../../flamenco/log_collector/fd_log_collector_base.h"
@@ -95,11 +95,16 @@ struct fd_execrp_tile {
     /* Ticks spent committing a txn (database writes) */
     ulong txn_commit_cum_ticks;
 
+    /* Ticks spent hashing accounts for the bank lthash */
+    ulong lthash_hash_cum_ticks;
+
     ulong txn_result[ FD_METRICS_ENUM_TXN_RESULT_CNT ];
     ulong txn_version[ FD_METRICS_ENUM_TXN_VERSION_CNT ];
   } metrics;
 
   ulong ed25519_cache_seed;
+
+  fd_blake3_pipe_t lthash_pipe[1];
 };
 
 typedef struct fd_execrp_tile fd_execrp_tile_t;
@@ -162,7 +167,8 @@ metrics_write( fd_execrp_tile_t * ctx ) {
   FD_MCNT_SET( EXECRP, CU_CONSUMED, runtime->metrics.cu_cum );
   FD_MCNT_SET( EXECRP, INSTRUCTION_EXECUTED,   runtime->metrics.instr_cum );
   FD_MCNT_SET( EXECRP, CPI_EXECUTED,           runtime->metrics.cpi_cum   );
-  FD_MCNT_SET( EXECRP, ACCOUNT_LTHASH_SKIPPED, runtime->metrics.lthash_unchanged_cnt );
+  FD_MCNT_SET( EXECRP, ACCOUNT_LTHASH_SKIPPED,        runtime->metrics.lthash_unchanged_cnt );
+  FD_MCNT_SET( EXECRP, ACCOUNT_LTHASH_DURATION_NANOS, ctx->metrics.lthash_hash_cum_ticks    );
   FD_MCNT_SET( EXECRP, BANK_SWITCHED, runtime->metrics.bank_switch_cnt );
 
   fd_txncache_join_metrics_t const * txncache = fd_txncache_join_metrics( ctx->txncache );
@@ -393,31 +399,25 @@ returnable_frag( fd_execrp_tile_t *  ctx,
         out_msg->lthash->cnt = msg->cnt;
         fd_lthash_value_t * sum = &ctx->result->lthash;
         fd_lthash_zero( sum );
-        for( ulong i=0UL; i<msg->cnt; i+=FD_BLAKE3_XN_MAX ) {
-          ulong               acc_cnt = fd_ulong_min( msg->cnt-i, FD_BLAKE3_XN_MAX );
-          fd_acc_t            acc       [ FD_BLAKE3_XN_MAX ];
-          uchar const *       pubkey    [ FD_BLAKE3_XN_MAX ];
-          int                 writable  [ FD_BLAKE3_XN_MAX ] = { 0 };
-          uchar const *       owner     [ FD_BLAKE3_XN_MAX ];
-          ulong               lamports  [ FD_BLAKE3_XN_MAX ];
-          int                 executable[ FD_BLAKE3_XN_MAX ];
-          uchar const *       data      [ FD_BLAKE3_XN_MAX ];
-          ulong               data_len  [ FD_BLAKE3_XN_MAX ];
-          fd_lthash_value_t   hash      [ FD_BLAKE3_XN_MAX ];
-          fd_lthash_value_t * hash_out  [ FD_BLAKE3_XN_MAX ];
+        fd_blake3_pipe_init( ctx->lthash_pipe );
+        for( ulong i=0UL; i<msg->cnt; i+=32UL ) {
+          ulong         acc_cnt = fd_ulong_min( msg->cnt-i, 32UL );
+          fd_acc_t      acc     [ 32 ];
+          uchar const * pubkey  [ 32 ];
+          int           writable[ 32 ] = { 0 };
           for( ulong j=0UL; j<acc_cnt; j++ ) pubkey[ j ] = msg->acct[ i+j ].b;
           fd_accdb_acquire( ctx->accdb, fork_id, acc_cnt, pubkey, writable, acc );
+          long hash_dt = -fd_tickcount();
           for( ulong j=0UL; j<acc_cnt; j++ ) {
-            owner     [ j ] = acc[ j ].owner;
-            lamports  [ j ] = acc[ j ].lamports;
-            executable[ j ] = acc[ j ].executable;
-            data      [ j ] = acc[ j ].data;
-            data_len  [ j ] = acc[ j ].data_len;
-            hash_out  [ j ] = hash+j;
+            if( FD_UNLIKELY( !acc[ j ].lamports ) ) continue;
+            fd_lthash_pipe_push_solana_account( ctx->lthash_pipe, NULL, sum, 0, 1,
+                                                pubkey[ j ], acc[ j ].data, acc[ j ].data_len,
+                                                acc[ j ].lamports, (uchar)!!acc[ j ].executable, acc[ j ].owner );
           }
-          fd_hashes_account_lthash_xn( acc_cnt, pubkey, owner, lamports, executable, data, data_len, hash_out );
+          fd_blake3_pipe_flush( ctx->lthash_pipe );
+          hash_dt += fd_tickcount();
+          ctx->metrics.lthash_hash_cum_ticks += (ulong)fd_long_max( hash_dt, 0L );
           fd_accdb_release( ctx->accdb, acc_cnt, acc );
-          for( ulong j=0UL; j<acc_cnt; j++ ) fd_lthash_add( sum, hash+j );
         }
         fd_stem_publish( stem, ctx->execrp_replay_out->idx, (kind<<32)|ctx->tile_idx, ctx->execrp_replay_out->chunk, sizeof(*out_msg), 0UL, 0UL, 0UL );
         ctx->execrp_replay_out->chunk = fd_dcache_compact_next( ctx->execrp_replay_out->chunk, sizeof(*out_msg), ctx->execrp_replay_out->chunk0, ctx->execrp_replay_out->wmark );
