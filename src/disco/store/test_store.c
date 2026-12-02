@@ -1442,6 +1442,94 @@ test_concurrent( fd_wksp_t * wksp ) {
   fd_wksp_free_laddr( fd_store_delete( fd_store_leave( g_store ) ) );
 }
 
+void
+test_async_split_ops( fd_wksp_t * wksp ) {
+  ulong fec_max      = 8UL;
+  ulong fec_data_max = 128UL;
+  ulong cache_bytes  = 4UL * fd_store_payload_slot_sz( fec_data_max );
+
+  void * mem = fd_wksp_alloc_laddr( wksp, fd_store_align(), fd_store_footprint( fec_max, fec_data_max, 1UL, cache_bytes, 0UL, 1UL ), 1UL );
+  fd_store_t * st = fd_store_join( fd_store_new( mem, fec_max, fec_data_max, 1UL, cache_bytes, 0UL, FD_SHRED_BLK_MAX, 42UL, 1UL ) );
+  FD_TEST( st );
+  st->disk_max_shreds = 16UL;
+  int fd = store_file_open( st, O_RDWR );
+  FD_TEST( fd>=0 );
+
+  fd_store_map_t map[1];
+  FD_TEST( fd_store_map_ljoin( st, map ) );
+
+  /* Fill all 4 RAM cache slots so free_cnt drops below low_water (2 -> 1). */
+  fd_store_fec_t * fecs[ 4 ];
+  for( ulong i=0UL; i<4UL; i++ ) {
+    fd_hash_t mr = { .ul = { 0x500UL + i } };
+    fecs[ i ] = insert_payload_slot( st, map, fd, &mr, 10UL+i, (uchar)(0x10+i), fec_data_max );
+  }
+  FD_TEST( st->cache_free_cnt==0UL );
+
+  /* Prepare multiple concurrent async FEC spills before completing any. */
+  fd_store_fec_spill_op_t sop0[1], sop1[1], sop2[1];
+  FD_TEST( fd_store_fec_spill_prep( st, sop0 )==1 );
+  FD_TEST( fd_store_fec_spill_prep( st, sop1 )==1 );
+  /* Target is 2, so 0 + 2 == 2 stops issuing further pre-evictions. */
+  FD_TEST( fd_store_fec_spill_prep( st, sop2 )==0 );
+  FD_TEST( st->cache_spilling_cnt==2UL );
+  FD_TEST( fecs[ 0 ]->data_state==FD_STORE_FEC_DATA_SPILLING );
+  FD_TEST( fecs[ 1 ]->data_state==FD_STORE_FEC_DATA_SPILLING );
+
+  /* Pinning fecs[1] while SPILLING still serves directly from RAM and
+     aborts its disk transition on completion, triggering a replacement. */
+  fd_store_fec_data_view_t view[1];
+  FD_TEST( !fd_store_fec_data_view( st, fd, fecs[ 1 ], view ) && view->data[ 0 ]==0x11 );
+
+  FD_TEST( !store_pwrite_all( fd, sop0->buf, sop0->data_sz, (off_t)sop0->off ) );
+  FD_TEST( !store_pwrite_all( fd, sop1->buf, sop1->data_sz, (off_t)sop1->off ) );
+
+  fd_store_fec_spill_stats_t sstats[1];
+  FD_TEST( fd_store_fec_spill_complete( st, sop0, sstats )==1 );
+  FD_TEST( fecs[ 0 ]->data_state==FD_STORE_FEC_DATA_DISK && st->cache_free_cnt==1UL );
+  FD_TEST( fd_store_fec_spill_complete( st, sop1, sstats )==0 ); /* pinned -> stayed RAM_READY */
+  FD_TEST( fecs[ 1 ]->data_state==FD_STORE_FEC_DATA_RAM_READY && st->cache_free_cnt==1UL );
+  fd_store_fec_data_view_release( st, view );
+
+  /* Because free_cnt is 1 < target (2), another async spill is now eligible. */
+  FD_TEST( fd_store_fec_spill_prep( st, sop2 )==1 );
+  FD_TEST( !store_pwrite_all( fd, sop2->buf, sop2->data_sz, (off_t)sop2->off ) );
+  FD_TEST( fd_store_fec_spill_complete( st, sop2, sstats )==1 );
+  FD_TEST( st->cache_free_cnt==2UL && !st->cache_preevict_active );
+
+  /* Split-phase shred ring batch write and read. */
+  fd_shredb_entry_t        entries[ 2 ];
+  fd_store_disk_write_op_t wops   [ 2 ];
+  uchar                    sbuf   [ FD_SHRED_MAX_SZ ];
+  for( uint i=0U; i<2U; i++ ) {
+    fd_hash_t root = disk_root( 77UL, 0U );
+    FD_TEST( fd_store_disk_write_prep( st, disk_make_shred( sbuf, 77UL, i, (uchar)(0x80U+i) ), &root, &entries[ i ], &wops[ i ] )==FD_STORE_DISK_INSERT_SUCCESS );
+  }
+  FD_TEST( wops[ 1 ].ring_idx==wops[ 0 ].ring_idx+1U );
+
+  /* Duplicate while WRITING returns DUP; query while WRITING returns BUSY. */
+  fd_hash_t dup_root = disk_root( 77UL, 0U );
+  fd_shredb_entry_t        dup_entry[1];
+  fd_store_disk_write_op_t dup_op[1];
+  FD_TEST( fd_store_disk_write_prep( st, disk_make_shred( sbuf, 77UL, 0U, 0x99U ), &dup_root, dup_entry, dup_op )==FD_STORE_DISK_INSERT_DUP );
+
+  fd_store_disk_read_op_t rop[1];
+  FD_TEST( fd_store_disk_read_prep_slot( st, 77UL, 0U, rop )==FD_STORE_DISK_QUERY_BUSY );
+
+  /* Coalesced single pwrite of entries[0..1], then batch complete. */
+  FD_TEST( !store_pwrite_all( fd, entries, 2UL*sizeof(fd_shredb_entry_t), (off_t)wops[ 0 ].off ) );
+  fd_store_disk_write_complete( st, wops, 2UL );
+
+  fd_shredb_entry_t rentry[1];
+  FD_TEST( !fd_store_disk_read_prep_highest( st, 77UL, 1U, rop ) );
+  FD_TEST( !store_pread_all( fd, rentry, sizeof(*rentry), (off_t)rop->off ) );
+  int rlen = fd_store_disk_read_complete( st, rop, rentry );
+  FD_TEST( rlen>0 && rentry->shred[ FD_SHRED_DATA_HEADER_SZ ]==0x81U );
+
+  close( fd );
+  fd_wksp_free_laddr( fd_store_delete( fd_store_leave( st ) ) );
+}
+
 int
 main( int argc, char ** argv ) {
   fd_boot( &argc, &argv );
@@ -1481,6 +1569,7 @@ main( int argc, char ** argv ) {
   test_disk_probe( wksp );
   test_disk_max_shreds_per_block( wksp );
   test_concurrent  ( wksp );
+  test_async_split_ops( wksp );
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();
