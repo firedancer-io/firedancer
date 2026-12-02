@@ -157,6 +157,12 @@ typedef struct {
 
   long last_ws_upgrade_nanos;
 
+  /* epoch_pending[ conn_id ] is 1 while that client still needs epoch
+     info, see fd_gui_ws_send_epochs. */
+  ulong max_ws_conn_cnt;
+  int * epoch_pending;
+  ulong epoch_pending_cnt;
+
   long deadline_ticks;
 
   fd_clock_tile_t clock[1];
@@ -223,6 +229,7 @@ scratch_footprint( fd_topo_tile_t const * tile ) {
   l = FD_LAYOUT_APPEND( l, fd_gui_peers_align(),    fd_gui_peers_footprint( http_param.max_ws_connection_cnt ) );
   l = FD_LAYOUT_APPEND( l, fd_gui_align(),          fd_gui_footprint( tile->gui.tile_cnt, tile->gui.max_live_slots, tile->gui.max_txn_per_slot ) );
   l = FD_LAYOUT_APPEND( l, fd_gui_store_align(),    fd_gui_hist_store_footprint( tile->gui.db_size_gib<<30 ) );
+  l = FD_LAYOUT_APPEND( l, alignof( int ),          http_param.max_ws_connection_cnt*sizeof( int ) );
   return FD_LAYOUT_FINI( l, scratch_align() );
 }
 
@@ -335,6 +342,20 @@ before_credit( fd_gui_ctx_t *      ctx,
     /* 8 matches a browser's per-host parallel connection budget */
     charge_busy_server = fd_http_server_epoll_poll( ctx->gui_server, 8UL );
     fd_waker_client_rearm( ctx->waker_client_idx );
+  }
+
+  if( FD_LIKELY( idle ) ) charge_busy_server |= fd_gui_peers_ws_send_pending( ctx->peers );
+
+  /* Likewise the epochs deferred from open, one client per pass. */
+  if( FD_UNLIKELY( idle && ctx->epoch_pending_cnt ) ) {
+    for( ulong conn_id=0UL; conn_id<ctx->max_ws_conn_cnt; conn_id++ ) {
+      if( FD_LIKELY( !ctx->epoch_pending[ conn_id ] ) ) continue;
+      ctx->epoch_pending[ conn_id ] = 0;
+      ctx->epoch_pending_cnt--;
+      fd_gui_ws_send_epochs( ctx->gui, conn_id );
+      charge_busy_server = 1;
+      break;
+    }
   }
 
   int charge_poll = 0;
@@ -796,8 +817,14 @@ gui_ws_open( ulong  conn_id,
              void * _ctx ) {
   fd_gui_ctx_t * ctx = (fd_gui_ctx_t *)_ctx;
 
-  fd_gui_ws_open( ctx->gui, conn_id, fd_clock_tile_now( ctx->clock ) );
-  fd_gui_peers_ws_open( ctx->peers, conn_id, fd_clock_tile_now( ctx->clock ) );
+  /* Register epoch and peer state before any initial sends: staging or
+     sending can synchronously close conn_id, and gui_ws_close must see
+     the registered state to clean it up. */
+  long now = fd_clock_tile_now( ctx->clock );
+  ctx->epoch_pending[ conn_id ] = 1;
+  ctx->epoch_pending_cnt++;
+  fd_gui_peers_ws_open( ctx->peers, conn_id, now );
+  fd_gui_ws_open( ctx->gui, conn_id, now );
 }
 
 static void
@@ -806,6 +833,10 @@ gui_ws_close( ulong  conn_id,
               void * _ctx ) {
   (void) reason;
   fd_gui_ctx_t * ctx = (fd_gui_ctx_t *)_ctx;
+  if( FD_UNLIKELY( ctx->epoch_pending[ conn_id ] ) ) {
+    ctx->epoch_pending[ conn_id ] = 0;
+    ctx->epoch_pending_cnt--;
+  }
   fd_gui_peers_ws_close( ctx->peers, conn_id );
 }
 
@@ -918,6 +949,7 @@ unprivileged_init( fd_topo_t const *      topo,
   void * _peers      = FD_SCRATCH_ALLOC_APPEND( l, fd_gui_peers_align(),    fd_gui_peers_footprint( http_param.max_ws_connection_cnt) );
   void * _gui        = FD_SCRATCH_ALLOC_APPEND( l, fd_gui_align(),          fd_gui_footprint( tile->gui.tile_cnt, tile->gui.max_live_slots, tile->gui.max_txn_per_slot ) );
                        FD_SCRATCH_ALLOC_APPEND( l, fd_gui_store_align(),       fd_gui_hist_store_footprint( tile->gui.db_size_gib<<30 ) );
+  int * _epoch_pending = FD_SCRATCH_ALLOC_APPEND( l, alignof( int ),          http_param.max_ws_connection_cnt*sizeof( int ) );
 
   fd_http_static_file_t const * index_html = index_html_etag_init( ctx );
 
@@ -994,6 +1026,10 @@ unprivileged_init( fd_topo_t const *      topo,
 
   ctx->idle_cnt       = 0UL;
   ctx->last_ws_upgrade_nanos = LONG_MIN/2L;
+  ctx->max_ws_conn_cnt   = http_param.max_ws_connection_cnt;
+  ctx->epoch_pending     = _epoch_pending;
+  ctx->epoch_pending_cnt = 0UL;
+  memset( ctx->epoch_pending, 0, ctx->max_ws_conn_cnt*sizeof( int ) );
   deadline_update( ctx, fd_clock_tile_now( ctx->clock ) );
   FD_TEST( tile->in_cnt<=sizeof(ctx->in)/sizeof(ctx->in[0]) );
   ctx->in_cnt = tile->in_cnt;
