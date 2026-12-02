@@ -2189,6 +2189,16 @@ test_park( void ) {
   after_credit( ctx, NULL, &poll_in, &charge_busy );
   FD_TEST( rv->slot==ULONG_MAX );
 
+  /* A buffered votor_gui batch below half full sets the deadline so
+     the tile wakes to publish it after FD_VOTOR_GUI_FLUSH_NS. */
+
+  FD_TEST( next_deadline( ctx )==LONG_MAX );
+  ctx->gui.rec_cnt = 1UL;
+  ctx->gui.rec_ts  = timeout;
+  FD_TEST( next_deadline( ctx )==fd_clock_tile_wallclock_to_tickcount( ctx->clock, timeout+FD_VOTOR_GUI_FLUSH_NS ) );
+  ctx->gui.rec_cnt = 0UL;
+  FD_TEST( next_deadline( ctx )==LONG_MAX );
+
   reconn_prq_delete( reconn_prq_leave( ctx->reconn_prq ) );
   free( park_pool_mem );
   FD_LOG_NOTICE(( "pass: test_park" ));
@@ -3230,6 +3240,69 @@ test_export_leaves_consensus_alone( void ) {
   FD_LOG_NOTICE(( "pass: test_export_leaves_consensus_alone" ));
 }
 
+/* test_gui_batching: gui_msg is a no-op without a votor_gui link,
+   records carry the voter's stake from the slot's epoch, and gui_publish
+   publishes a batch only when half full or FD_VOTOR_GUI_FLUSH_NS old. */
+
+static void
+test_gui_batching( void ) {
+  static fd_votor_tile_t ctx[1];
+  memset( ctx, 0, sizeof(fd_votor_tile_t) );
+  fd_vote_stake_weight_t stakes[ TEST_VOTER_MAX ];
+  build_stakes( stakes, 3UL, 10UL );
+  fd_epoch_info_t * epoch_info = test_epoch( stakes, 3UL, 1 );
+  ctx->prev_epoch_info = ctx->curr_epoch_info = ctx->next_epoch_info = epoch_info;
+  ctx->next_epoch_slot = ULONG_MAX;
+
+  gui_msg( ctx, FD_VOTOR_GUI_REC_KIND_VOTE, FD_VOTE_KIND_NOTAR, 5UL, 0, 1L );
+  FD_TEST( !ctx->gui.rec_cnt ); /* no votor_gui link */
+
+  fd_frag_meta_t * mcache = fd_mcache_join( fd_mcache_new( reward_mcache_mem, 128UL, 0UL, 0UL ) );
+  FD_TEST( mcache );
+  ctx->gui.out = (fd_votor_out_ctx_t){
+    .idx    = 0UL,
+    .mem    = reward_out_mem,
+    .chunk0 = 0UL,
+    .chunk  = 0UL,
+    .wmark  = ( sizeof(reward_out_mem) - fd_ulong_align_up( FD_VOTOR_GUI_MTU, 2UL*FD_CHUNK_SZ ) ) >> FD_CHUNK_LG_SZ,
+  };
+  fd_frag_meta_t *  mcaches[1]      = { mcache };
+  ulong             seqs[1]         = { 0UL };
+  ulong             depths[1]       = { 128UL };
+  ulong             cr_avail[1]     = { ULONG_MAX };
+  ulong             min_cr_avail[1] = { ULONG_MAX };
+  int               reliable[1]     = { 1 };
+  fd_stem_context_t stem[1]         = {{ .mcaches = mcaches, .seqs = seqs, .depths = depths, .cr_avail = cr_avail, .min_cr_avail = min_cr_avail, .out_reliable = reliable }};
+
+  long t0 = 1000L;
+  gui_msg( ctx, FD_VOTOR_GUI_REC_KIND_VOTE, FD_VOTE_KIND_NOTAR, 5UL, 2, t0 );
+  gui_msg( ctx, FD_VOTOR_GUI_REC_KIND_VOTE_CAST, FD_VOTE_KIND_FINAL, 5UL, 2, t0+1L );
+  FD_TEST( ctx->gui.rec_cnt==2UL );
+  FD_TEST( ctx->gui.rec[ 0 ].stake==epoch_info->validators[ 2 ].stake && ctx->gui.rec[ 0 ].stake && ctx->gui.rec[ 0 ].total_stake==33UL && ctx->gui.rec[ 0 ].rank==2 );
+  FD_TEST( ctx->gui.rec[ 1 ].stake==ctx->gui.rec[ 0 ].stake && ctx->gui.rec[ 1 ].total_stake==33UL );
+
+  gui_publish( ctx, stem, t0+FD_VOTOR_GUI_FLUSH_NS-1L );
+  FD_TEST( !seqs[ 0 ] && ctx->gui.rec_cnt==2UL ); /* too young */
+  gui_publish( ctx, stem, t0+FD_VOTOR_GUI_FLUSH_NS );
+  FD_TEST( seqs[ 0 ]==1UL && !ctx->gui.rec_cnt );
+  fd_frag_meta_t const * meta = mcache + fd_mcache_line_idx( 0UL, 128UL );
+  FD_TEST( meta->sz==2UL*sizeof(fd_votor_gui_rec_t) );
+  fd_votor_gui_rec_t const * recs = fd_chunk_to_laddr_const( reward_out_mem, meta->chunk );
+  FD_TEST( recs[ 0 ].kind==FD_VOTOR_GUI_REC_KIND_VOTE && recs[ 0 ].ts_ns==t0 );
+  FD_TEST( recs[ 1 ].kind==FD_VOTOR_GUI_REC_KIND_VOTE_CAST && recs[ 1 ].sub==FD_VOTE_KIND_FINAL );
+
+  /* Half full publishes regardless of age. */
+  for( ulong i=0UL; i<FD_VOTOR_GUI_REC_MAX/2UL; i++ ) gui_msg( ctx, FD_VOTOR_GUI_REC_KIND_VOTE, FD_VOTE_KIND_SKIP, 6UL, 1, t0+2L );
+  gui_publish( ctx, stem, t0+2L );
+  FD_TEST( seqs[ 0 ]==2UL && !ctx->gui.rec_cnt );
+
+  /* Overflow is dropped, not written. */
+  for( ulong i=0UL; i<FD_VOTOR_GUI_REC_MAX+3UL; i++ ) gui_msg( ctx, FD_VOTOR_GUI_REC_KIND_VOTE, FD_VOTE_KIND_SKIP, 6UL, 1, t0+3L );
+  FD_TEST( ctx->gui.rec_cnt==FD_VOTOR_GUI_REC_MAX );
+  gui_publish( ctx, stem, t0+3L );
+  FD_TEST( seqs[ 0 ]==3UL && fd_mcache_line_idx( 2UL, 128UL )[ mcache ].sz==FD_VOTOR_GUI_MTU );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -3239,6 +3312,7 @@ main( int     argc,
   test_epoch_resets_total_stake();
   test_quic_client_ack_range();
   test_net_rx_proto();
+  test_gui_batching();
   test_epoch_bls_keys();
   test_load_keys( 0 );
   test_load_keys( 1 );

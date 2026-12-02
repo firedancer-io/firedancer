@@ -2814,7 +2814,7 @@ Value is a flat array of base58-encoded identity pubkeys that have gone
 offline (activity timeout expired) since the last message.
 
 ### timeline
-Historical shred, slot, event, and aggregate data
+Historical shred, transaction, slot, event, vote, and aggregate data
 recorded by the validator, queryable over UNIX nanosecond timestamp
 windows.
 
@@ -2825,24 +2825,50 @@ must be greater than `start_ns`.
 Windows are half-open: `[start_ns, end_ns)`.
 
 Every successful response includes `available_start_ns` and
-`available_end_ns`. These are method-specific half-open lookup bounds,
-`[available_start_ns, available_end_ns)`, reflecting the data available
-in the server's database. Both are `null` when the server is missing
-data needed for a non-empty response.
+`available_end_ns`. `available_start_ns` is the inclusive start of
+retained data. `available_end_ns` is the exclusive completeness edge:
+data before it will not change, so a client can stop re-requesting a
+window that ends at or before it (data at or after `available_end_ns`
+may still be returned, and may still change). Both are `null` when no
+complete range is available yet.
 
-Historical shred lookups use insertion-time indices with a one-second
-margin on either side, then filter by event time. An event inserted more
-than one second away from its event timestamp can be missed by a narrow
-query.
+Lookups find rows by insertion time, scanning up to one second past
+`end_ns`, so a row inserted more than one second after its timestamp
+can be missed.
 
 The GUI's database is wiped on boot. When it reaches capacity, data is
 evicted approximately oldest-first.
 
+##### Chunked responses
+`query_shreds`, `query_tile_states`, `query_txn_meta` and
+`query_revenue` put their rows in a `chunks` array instead of directly
+in `value`. Currently the array always holds one chunk covering the
+whole request.
+
+**`TimelineChunked`**
+| field              | type           | description |
+|--------------------|----------------|-------------|
+| granularity        | `string`       | Echoes the request, if the method has one |
+| available_start_ns | `string\|null` | As for the method |
+| available_end_ns   | `string\|null` | As for the method |
+| chunks             | `TimelineChunk[]` | Chunks covering the request, see below |
+
+**`TimelineChunk`**
+| field     | type     | description |
+|-----------|----------|-------------|
+| chunk_ts  | `string` | Start of the chunk window |
+| chunk_dur | `string` | Length of the chunk window in nanoseconds |
+| ...       |          | The method's fields for the chunk window |
+
 | query                  | maximum result | outcome if exceeded |
 |------------------------|----------------|---------------------|
 | `query_shreds`         | 262,144 rows   | error message       |
+| `query_tile_states`    | 65,536 rows of each kind | error message |
+| `query_txn_meta`       | 65,536 rows    | error message       |
+| `query_revenue`        | 65,536 rows    | error message       |
 | `query_slots`          | 65,536 rows    | error message       |
 | `query_events`         | 65,536 rows    | error message       |
+| `query_votes`          | 262,144 rows   | error message       |
 | Each `query_agg_*`     | 4,096 buckets  | connection closed   |
 
 The server returns the following error message when response limits are
@@ -2872,29 +2898,31 @@ exceeded. Narrow the window and retry.
 
 At `shred` granularity, returns one row per recorded shred event as it
 arrives, including events in the active, unflushed batch.
-
 At `fec` granularity, returns one row per FEC set and event kind,
 available as shred events arrive. Each timestamp is the min over all of
 the shreds in the fec set, for that event.
 
 Empty results have empty arrays and `null` reference fields.
 
+The response is chunked (see above); each chunk holds the fields
+below other than `granularity` and `available_*`.
+
 **`TimelineShreds`**
 | field              | type               | description |
 |--------------------|--------------------|-------------|
 | granularity        | `string`           | Echoes `shred` or `fec` |
-| available_start_ns | `string\|null`     | Inclusive backing lookup start for the requested granularity |
-| available_end_ns   | `string\|null`     | Exclusive backing lookup end for the requested granularity |
+| available_start_ns | `string\|null`     | Inclusive start of retained data for the requested granularity |
+| available_end_ns   | `string\|null`     | Exclusive completeness edge for the requested granularity |
 | reference_slot     | `number\|null`     | Smallest slot in the response |
 | reference_ts       | `string\|null`     | Smallest event timestamp in the response |
 | slot_delta         | `number[]`         | Per row, `slot - reference_slot` |
 | idx                | `(number\|null)[]` | Shred or FEC index. `null` for a slot-complete marker |
 | event              | `number[]`         | Event kind, using the enum below |
 | event_ts_delta     | `string[]`         | Per row, nanoseconds since `reference_ts` |
-| skipped            | `number[]`         | Sparse slot deltas among returned rows classified as skipped; absence is not proof of known non-skipped coverage |
 
-The per-row arrays correspond by index; `skipped` is a separate sparse
-list. Clients should not assume timestamps are ordered.
+The per-row arrays correspond by index. Clients should not assume
+timestamps are ordered. Whether a slot was skipped comes from
+`timeline.query_slots`.
 
 | event | meaning |
 |-------|---------|
@@ -2929,14 +2957,283 @@ list. Clients should not assume timestamps are ordered.
     "value": {
         "granularity": "shred",
         "available_start_ns": "1739657040000000000",
-        "available_end_ns": "1739657043000000000",
-        "reference_slot": 289245044,
-        "reference_ts": "1739657041588242791",
-        "slot_delta": [0, 0],
-        "idx": [1234, null],
-        "event": [0, 4],
-        "event_ts_delta": ["0", "100000"],
-        "skipped": []
+        "available_end_ns": "1739657041600000000",
+        "chunks": [
+            {
+                "chunk_ts": "1739657041588000000",
+                "chunk_dur": "1000000",
+                "reference_slot": 289245044,
+                "reference_ts": "1739657041588242791",
+                "slot_delta": [0, 0],
+                "idx": [1234, null],
+                "event": [0, 4],
+                "event_ts_delta": ["0", "100000"]
+            }
+        ]
+    }
+}
+```
+
+:::
+
+#### `timeline.query_tile_states`
+| frequency | type                 | example |
+|-----------|----------------------|---------|
+| *Request* | `TimelineTileStates` | below   |
+
+| param       | type     | description |
+|-------------|----------|-------------|
+| start_ns    | `string` | Inclusive lower bound, using the timestamp rules above |
+| end_ns      | `string` | Exclusive upper bound |
+| granularity | `string` | `txn`. Required |
+
+Returns the states of each replay tile that end in `[start_ns, end_ns)`.
+Each state is returned whole, so a tile's first state may start before
+`start_ns`. Time between a tile's returned states is `Idle`.
+
+| state | name               |
+|-------|--------------------|
+| 0     | Idle               |
+| 1     | Sigverify          |
+| 2     | Loading            |
+| 3     | Validate           |
+| 4     | Execute            |
+| 5     | PostExecute        |
+| 6     | BlockedOnTiles     |
+| 7     | BlockedOnConflicts |
+| 8     | BlockedOnNetwork   |
+| 9     | SlotFinish         |
+| 10    | Lthash             |
+
+The response is chunked (see [Chunked responses](#chunked-responses));
+each chunk holds the fields below other than `granularity` and
+`available_*`.
+
+**`TimelineTileStates`**
+| field              | type               | description |
+|--------------------|--------------------|-------------|
+| granularity        | `string`           | Echoes `txn` |
+| available_start_ns | `string\|null`     | Inclusive start of retained transaction history |
+| available_end_ns   | `string\|null`     | Exclusive completeness edge for the selected transaction history |
+| start_ts           | `string`           | Equals the chunk's start; reference for `tile_start_ts_delta` |
+| tile_start_ts_delta | `(string\|null)[]` | Per tile, the start of its first state, relative to `start_ts` (negative if before it), or `null` if the tile has no states |
+| reference_slot     | `number\|null`     | Smallest slot among the returned segments, or `null` if none |
+| tile               | `(number\|null)[]` | Per tile, its index into `summary.tiles` |
+| state_cnt          | `number[]`         | Per tile, the number of its states. Tile `i`'s states start at the sum of the earlier tiles' counts |
+| state              | `number[]`         | All states, tile by tile and in time order |
+| dur                | `number[]`         | Per state, its duration in nanoseconds. A tile's first state starts at `start_ts + tile_start_ts_delta`, and each later state where the previous one ends |
+| slot_state_lo      | `number[]`         | Per slot segment, the index into `state` of its first state. A slot segment is a run of consecutive states of one tile in the same slot |
+| slot_state_cnt     | `number[]`         | Per slot segment, the number of its states |
+| slot_delta         | `number[]`         | Per slot segment, `slot - reference_slot` |
+| txn_state_lo       | `number[]`         | Per transaction segment, the index into `state` of its first state. A transaction segment is a run of consecutive states for one transaction on one tile |
+| txn_state_cnt      | `number[]`         | Per transaction segment, the number of its states |
+| txn_slot_delta     | `number[]`         | Per transaction segment, `slot - reference_slot` |
+| txn_idx            | `number[]`         | Per transaction segment, the transaction's index within its slot |
+| txn_error_code     | `(number\|null)[]` | Per transaction segment, the runtime error code (0 on success), or `null` for signature verification |
+| lthash_state_lo    | `number[]`         | Per LtHash task, the index into `state` of its Lthash state |
+| lthash_slot_delta  | `number[]`         | Per LtHash task, `slot - reference_slot` |
+| lthash_kind        | `number[]`         | Per LtHash task, 0 if it removed the accounts' previous versions, 1 if it added their new versions |
+| lthash_acct_cnt    | `number[]`         | Per LtHash task, the number of accounts hashed |
+
+Slot segments cover only the replay tile's states.
+
+::: details Example
+
+```json
+{
+    "topic": "timeline",
+    "key": "query_tile_states",
+    "id": 40,
+    "params": {
+        "start_ns": "1739657041500000000",
+        "end_ns": "1739657041600000000",
+        "granularity": "txn"
+    }
+}
+```
+
+```json
+{
+    "topic": "timeline",
+    "key": "query_tile_states",
+    "id": 40,
+    "value": {
+        "granularity": "txn",
+        "available_start_ns": "1739657000000000000",
+        "available_end_ns": "1739657042000000000",
+        "chunks": [
+            {
+                "chunk_ts": "1739657041500000000",
+                "chunk_dur": "100000000",
+                "start_ts": "1739657041500000000",
+                "tile_start_ts_delta": ["300000", "100000", "-50000"],
+                "reference_slot": 325000000,
+                "tile": [11, 12, 9],
+                "state_cnt": [1, 4, 3],
+                "state": [1,   2, 3, 4, 5,   6, 8, 9],
+                "dur": [200000,   50000, 20000, 400000, 30000,   300000, 600000, 150000],
+                "slot_state_lo": [5],
+                "slot_state_cnt": [3],
+                "slot_delta": [0],
+                "txn_state_lo": [0, 1],
+                "txn_state_cnt": [1, 4],
+                "txn_slot_delta": [0, 0],
+                "txn_idx": [17, 17],
+                "txn_error_code": [null, 0],
+                "lthash_state_lo": [],
+                "lthash_slot_delta": [],
+                "lthash_kind": [],
+                "lthash_acct_cnt": []
+            }
+        ]
+    }
+}
+```
+
+:::
+
+#### `timeline.query_txn_meta`
+| frequency | type              | example |
+|-----------|-------------------|---------|
+| *Request* | `TimelineTxnMeta` | below   |
+
+| param    | type     | description |
+|----------|----------|-------------|
+| start_ns | `string` | Inclusive lower bound, using the timestamp rules above |
+| end_ns   | `string` | Exclusive upper bound |
+
+Returns one row per replayed or locally produced transaction that
+completed in the window, ordered by `(slot, txn_idx)`. Its stages can
+start before `start_ns`. Empty results have empty arrays and `null`
+reference fields.
+
+The response is chunked (see [Chunked responses](#chunked-responses));
+each chunk holds the fields below other than `granularity` and
+`available_*`.
+
+**`TimelineTxnMeta`**
+| field                       | type               | description |
+|-----------------------------|--------------------|-------------|
+| available_start_ns          | `string\|null`     | Inclusive start of retained transaction history |
+| available_end_ns            | `string\|null`     | Exclusive completeness edge for the transaction history |
+| reference_slot              | `number\|null`     | Smallest slot in the response |
+| reference_ts                | `string\|null`     | Earliest stage timestamp in the response |
+| slot_delta                  | `number[]`         | Per row, `slot - reference_slot` |
+| txn_idx                     | `number[]`         | Transaction index within its slot (pack index for locally produced blocks) |
+| txn_exec_idx                | `number[]`         | Execution tile index; execle tile index for locally produced blocks |
+| txn_sigverify_exec_idx      | `(number\|null)[]` | Signature-verification tile index, or `null` if absent |
+| txn_start_shred_idx         | `(number\|null)[]` | Index of the shred containing the transaction's first byte; `null` for locally produced blocks |
+| txn_end_shred_idx           | `(number\|null)[]` | Index of the shred containing the byte after the transaction's last byte (exclusive; capped at the block's last shred index); `null` for locally produced blocks |
+| txn_signature               | `string[]`         | Base58 transaction signature |
+| txn_compute_units_requested | `(number\|null)[]` | Total pack compute-cost estimate (legacy field name); `null` when unavailable. This is not the block CU limit |
+| txn_compute_units_consumed  | `number[]`         | Actual transaction compute cost, including consensus-relevant costs |
+| txn_transaction_fee         | `string[]`         | Base transaction fee in lamports |
+| txn_priority_fee            | `string[]`         | Priority fee in lamports |
+| txn_tips                    | `string[]`         | Tips in lamports |
+| txn_is_fees_only            | `boolean[]`        | Whether only fees were charged |
+| txn_load_start_ts_delta     | `string[]`         | Load start minus `reference_ts`, in nanoseconds |
+| txn_commit_end_ts_delta     | `string[]`         | Commit/cancel end minus `reference_ts`, in nanoseconds |
+| txn_error_code              | `number[]`         | Runtime error code, 0 on success |
+
+Rows from blocks this validator produced have `null` sigverify and
+shred fields, and their `txn_idx` is pack's transaction index, which can
+have gaps.
+
+::: details Example
+
+```json
+{
+    "topic": "timeline",
+    "key": "query_txn_meta",
+    "id": 41,
+    "params": {
+        "start_ns": "1739657041588000000",
+        "end_ns": "1739657041589000000"
+    }
+}
+```
+
+:::
+
+#### `timeline.query_revenue`
+| frequency | type              | example |
+|-----------|-------------------|---------|
+| *Request* | `TimelineRevenue` | below   |
+
+| param       | type     | description |
+|-------------|----------|-------------|
+| start_ns    | `string` | Inclusive lower bound, using the timestamp rules above |
+| end_ns      | `string` | Exclusive upper bound |
+| granularity | `string` | `txn`. Required |
+
+Returns what each transaction that completed in the window paid,
+selected like `query_txn_meta`. Rows that paid nothing are omitted.
+Only fees actually paid count: transactions that did not land and
+invalid fee payers (errors 5 and 6) pay nothing, and failed
+transactions pay no tips. Empty results have empty arrays and `null`
+reference fields.
+
+The response is chunked (see [Chunked responses](#chunked-responses));
+each chunk holds the fields below other than `granularity` and
+`available_*`.
+
+**`TimelineRevenue`**
+| field              | type           | description |
+|--------------------|----------------|-------------|
+| granularity        | `string`       | Echoes `txn` |
+| available_start_ns | `string\|null` | Inclusive start of retained history |
+| available_end_ns   | `string\|null` | Exclusive completeness edge for the selected history |
+| reference_slot     | `number\|null` | Smallest slot in the response |
+| reference_ts       | `string\|null` | Smallest load start in the response |
+| slot_delta         | `number[]`     | Per row, `slot - reference_slot` |
+| exec_idx           | `number[]`     | Per row, the index of the execution tile (execrp for replay, execle for produced blocks) |
+| start_ts_delta     | `string[]`     | Per row, load start minus `reference_ts`, in nanoseconds |
+| end_ts_delta       | `string[]`     | Per row, completion minus `reference_ts`, in nanoseconds |
+| txn_fees           | `string[]`     | Per row, base transaction fees paid, in lamports |
+| prio_fees          | `string[]`     | Per row, priority fees paid, in lamports |
+| tips               | `string[]`     | Per row, tips paid, in lamports |
+| txn_cnt            | `number[]`     | Per row, the number of transactions (always 1) |
+
+::: details Example
+
+```json
+{
+    "topic": "timeline",
+    "key": "query_revenue",
+    "id": 45,
+    "params": {
+        "start_ns": "1739657041588000000",
+        "end_ns": "1739657041589000000",
+        "granularity": "txn"
+    }
+}
+```
+
+```json
+{
+    "topic": "timeline",
+    "key": "query_revenue",
+    "id": 45,
+    "value": {
+        "granularity": "txn",
+        "available_start_ns": "1739657000000000000",
+        "available_end_ns": "1739657100000000000",
+        "chunks": [
+            {
+                "chunk_ts": "1739657041588000000",
+                "chunk_dur": "1000000",
+                "reference_slot": 289245044,
+                "reference_ts": "1739657041587412000",
+                "slot_delta": [0, 0],
+                "exec_idx": [0, 3],
+                "start_ts_delta": ["0", "211000"],
+                "end_ts_delta": ["640000", "930000"],
+                "txn_fees": ["5000", "5000"],
+                "prio_fees": ["1204411", "88120"],
+                "tips": ["1000000", "0"],
+                "txn_cnt": [1, 1]
+            }
+        ]
     }
 }
 ```
@@ -2960,7 +3257,7 @@ request window, ordered by slot.
 | field              | type           | description |
 |--------------------|----------------|-------------|
 | available_start_ns | `string\|null` | Inclusive beginning of retained cached slot intervals |
-| available_end_ns   | `string\|null` | Exclusive end of retained cached slot intervals |
+| available_end_ns   | `string\|null` | Exclusive completeness edge (end of the newest rooted slot) |
 | reference_slot     | `number\|null` | First slot in the response |
 | reference_ts       | `string\|null` | Minimum start timestamp across returned rows |
 | slot_delta         | `number[]`     | Per row, `slot - reference_slot` |
@@ -2969,6 +3266,9 @@ request window, ordered by slot.
 | shred_cnt          | `(number\|null)[]` | Per row, the number of data shreds in the replayed block whose completion ends the interval. `null` for interpolated skipped slots or when unknown. The last FEC set index is `shred_cnt/32 - 1` |
 | skipped            | `number[]`     | Sparse slot deltas for skipped rows |
 | mine               | `number[]`     | Sparse slot deltas for locally produced rows |
+| txn_fees           | `(string\|null)[]` | Per row, base transaction fees in the slot's canonical block, in lamports. `null` for skipped slots or when unknown |
+| prio_fees          | `(string\|null)[]` | Per row, priority fees in the slot's canonical block, in lamports. `null` for skipped slots or when unknown |
+| tips               | `(string\|null)[]` | Per row, tips in the slot's canonical block, in lamports. `null` for skipped slots or when unknown |
 
 ::: details Example
 
@@ -2999,7 +3299,101 @@ request window, ordered by slot.
         "end_ts_delta": ["412000000", "812000000", "1212000000"],
         "shred_cnt": [1536, null, 1408],
         "skipped": [1],
-        "mine": [0]
+        "mine": [0],
+        "txn_fees": ["7520000", null, "6980000"],
+        "prio_fees": ["41200311", null, "38877102"],
+        "tips": ["120000000", null, "98000000"]
+    }
+}
+```
+
+:::
+
+#### `timeline.query_votes`
+| frequency | type            | example |
+|-----------|-----------------|---------|
+| *Request* | `TimelineVotes` | below   |
+
+| param       | type     | description |
+|-------------|----------|-------------|
+| start_ns    | `string` | Inclusive lower bound, using the timestamp rules above |
+| end_ns      | `string` | Exclusive upper bound |
+| granularity | `string` | `vote`. Required |
+
+Returns Alpenglow vote activity in the window, one row per event,
+ordered by timestamp:
+
+| event   | meaning |
+|---------|---------|
+| 0 - 4   | Votes of kind `event` (0 notar, 1 finalize, 2 skip, 3 notar fallback, 4 skip fallback) counted by this validator's votor, including its own; the only rows with `stake` |
+| 5 - 9   | A certificate of kind `event - 5` (0 finalize, 1 fast finalize, 2 notar, 3 notar fallback, 4 skip) was created or accepted |
+| 10 - 14 | This validator broadcast its vote of kind `event - 10` |
+| 15 - 19 | The reward leader acknowledged this validator's reward vote of kind `event - 15` (notar and skip only) |
+| 20      | The leader window starting at the slot became ParentReady |
+
+Rows 5 - 20 are markers, at most one of each per slot.
+
+To get a slot's stake for a kind, take the largest `cumulative_stake`
+of its rows rather than summing `stake`; it doesn't depend on how the
+slot was split across requests. It is approximate: later BLS rejections
+are not subtracted, and notar-fallback votes for different block hashes
+can count the same voter more than once.
+
+A row's total stake is `next_total_stake` if its slot is at least
+`next_epoch_start_slot`, and `total_stake` otherwise. Empty results
+have empty arrays and `null` reference fields.
+
+**`TimelineVotes`**
+| field              | type                | description |
+|--------------------|---------------------|-------------|
+| granularity        | `string`            | Echoes `vote` |
+| available_start_ns | `string\|null`      | Inclusive beginning of retained votes |
+| available_end_ns   | `string\|null`      | Exclusive completeness edge for retained votes |
+| reference_slot     | `number\|null`      | Lowest slot in the response |
+| reference_ts       | `string\|null`      | First timestamp in the response |
+| slot_delta         | `number[]`          | Per row, `slot - reference_slot` |
+| event              | `number[]`          | Per row, the event above |
+| event_ts_delta     | `string[]`          | Per row, timestamp minus `reference_ts`, in nanoseconds |
+| stake              | `(string\|null)[]`  | Per vote row, the voter's stake in lamports; `null` for markers |
+| cumulative_stake   | `(string\|null)[]`  | Per vote row, the slot's stake in lamports of the row's kind up to and including the row; `null` for markers, or for very late votes (totals are kept for the last ~4096 slots) |
+| total_stake        | `string\|null`      | Total stake in lamports of the epoch of the lowest voted slot; `null` without votes |
+| next_epoch_start_slot | `number\|null`   | First slot of the next epoch, if the response has votes for it |
+| next_total_stake   | `string\|null`      | Total stake in lamports of the next epoch, if the response has votes for it |
+
+::: details Example
+
+```json
+{
+    "topic": "timeline",
+    "key": "query_votes",
+    "id": 50,
+    "params": {
+        "start_ns": "1739657040000000000",
+        "end_ns": "1739657041000000000",
+        "granularity": "vote"
+    }
+}
+```
+
+```json
+{
+    "topic": "timeline",
+    "key": "query_votes",
+    "id": 50,
+    "value": {
+        "granularity": "vote",
+        "available_start_ns": "1739656000000000000",
+        "available_end_ns": "1739657100000000001",
+        "reference_slot": 1000,
+        "reference_ts": "1739657040010000000",
+        "slot_delta": [0, 0, 0, 0, 0],
+        "event": [0, 10, 0, 7, 1],
+        "event_ts_delta": ["0", "3000000", "5000000", "41000000", "45000000"],
+        "stake": ["4800000000000000", null, "136000000000000000", null, "32400000000000000"],
+        "cumulative_stake": ["4800000000000000", null, "140800000000000000", null, "32400000000000000"],
+        "total_stake": "400000000000000000",
+        "next_epoch_start_slot": null,
+        "next_total_stake": null
     }
 }
 ```
@@ -3016,20 +3410,27 @@ request window, ordered by slot.
 | start_ns | `string` | Inclusive lower bound, using the timestamp rules above |
 | end_ns   | `string` | Exclusive upper bound |
 
-Returns a sparse list of `(event, slot, ts)` tuples whose `ts` lies in
-the request window, ordered by slot. Empty results have empty arrays.
+Returns the minimap events in the window, ordered by slot then `ts`.
+The server keeps the most recent 65,536 events since it started. Slot
+events (`leader_skip`, `epoch_start`, `catch_up`) appear when their slot
+roots. Empty results have empty arrays.
 
-| event | name          | meaning |
-|-------|---------------|---------|
-| 0     | `leader_skip` | A slot scheduled to this validator's current identity that was classified skipped, as described for `query_slots`. `ts` is the midpoint of the slot's `query_slots` interval |
+| event | name                | meaning |
+|-------|---------------------|---------|
+| 0     | `leader_skip`       | A slot this validator's identity was leader for was skipped. `ts` is the middle of the slot |
+| 5     | `epoch_start`       | The first slot of an epoch. `ts` is the start of the slot |
+| 6     | `boot`              | This validator started. `slot` is the snapshot slot and `ts` the process start |
+| 7     | `catch_up`          | Replay began after the snapshot. `slot` is the first slot replayed and `ts` its start |
+
+Event kinds 1 to 4 are reserved.
 
 **`TimelineEvents`**
 | field              | type           | description |
 |--------------------|----------------|-------------|
-| available_start_ns | `string\|null` | Same as `TimelineSlots` |
-| available_end_ns   | `string\|null` | Same as `TimelineSlots` |
+| available_start_ns | `string\|null` | When the process started, or just after the newest dropped event |
+| available_end_ns   | `string\|null` | Exclusive completeness edge for events |
 | event              | `number[]`     | Per row, event kind from the table above |
-| slot               | `number[]`     | Per row, slot number |
+| slot               | `number[]`     | Per row, effective slot number |
 | ts                 | `string[]`     | Per row, UNIX nanosecond event timestamp |
 
 ::: details Example
@@ -3054,9 +3455,9 @@ the request window, ordered by slot. Empty results have empty arrays.
     "value": {
         "available_start_ns": "1739650000000000000",
         "available_end_ns": "1739660000000000000",
-        "event": [0, 0],
-        "slot": [289245044, 289245448],
-        "ts": ["1739657041588242791", "1739657203188242791"]
+        "event": [0, 5, 0],
+        "slot": [289245044, 289245100, 289245448],
+        "ts": ["1739657041588242791", "1739657064120000000", "1739657203188242791"]
     }
 }
 ```
@@ -3068,10 +3469,14 @@ the request window, ordered by slot. Empty results have empty arrays.
 |-----------|---------------|---------|
 | *Request* | `TimelineAgg` | below   |
 
-Six methods share the following parameters and common response fields:
+Eight methods share the following parameters and common response fields:
 `timeline.query_agg_slots`, `timeline.query_agg_shreds`,
 `timeline.query_agg_compute`, `timeline.query_agg_revenue`,
-`timeline.query_agg_txn`, and `timeline.query_agg_cpu`.
+`timeline.query_agg_txn`, `timeline.query_agg_votes`,
+`timeline.query_agg_cpu`, and `timeline.query_agg_tile_states`.
+
+Compute, revenue, and transaction aggregates include locally produced
+blocks. Transactions are bucketed by commit time.
 
 | param       | type     | description |
 |-------------|----------|-------------|
@@ -3086,21 +3491,18 @@ The granularities are `25ms`, `50ms`, `100ms`, `250ms`, `500ms`, `1s`,
 | method                       | minimum granularity |
 |------------------------------|---------------------|
 | `timeline.query_agg_cpu`     | `25ms`  |
-| `timeline.query_agg_compute` | `250ms` |
-| `timeline.query_agg_revenue` | `250ms` |
-| `timeline.query_agg_txn`     | `250ms` |
+| `timeline.query_agg_compute` | `100ms` |
+| `timeline.query_agg_revenue` | `100ms` |
 | `timeline.query_agg_shreds`  | `250ms` |
 | `timeline.query_agg_slots`   | `250ms` |
+| `timeline.query_agg_txn`     | `250ms` |
+| `timeline.query_agg_votes`   | `250ms` |
+| `timeline.query_agg_tile_states` | `250ms` |
 
 The request window is aligned to the request granularity bucket
 boundaries. At most 4,096 buckets may be requested, and the aligned
 exclusive end must also be less than `9223372036854775807`. The
 connection is closed if either limit is exceeded.
-
-Compute, revenue, and transaction aggregates include locally produced
-blocks. Transactions are bucketed by commit time into cached
-calendar-day aggregates, retained independently of detailed transaction
-history.
 
 **Common `TimelineAgg` fields**
 | field              | type           | description |
@@ -3108,12 +3510,13 @@ history.
 | granularity        | `string`       | Echoes the requested granularity |
 | reference_ts_ns    | `string`       | Start of the first aligned response bucket |
 | available_start_ns | `string\|null` | Inclusive start of the retained calendar-day aggregates |
-| available_end_ns   | `string\|null` | Exclusive end of the retained calendar-day aggregates |
+| available_end_ns   | `string\|null` | Exclusive completeness edge for the requested aggregate |
 
 Each array has one entry per aligned bucket. Bucket `i` covers
 `[reference_ts_ns + i*duration, reference_ts_ns + (i+1)*duration)`.
 An entry is `null` when the field is unknown, distinct from a known
-zero. `null` values are ignored when computing rolled-up aggregates.
+zero. `null` values are ignored when computing rolled-up aggregates,
+except that an unknown slot-duration sum or count makes its average unknown.
 
 ##### `timeline.query_agg_slots`
 | field        | type               | description |
@@ -3158,14 +3561,30 @@ They are `null` only outside the retained aggregates.
         "available_end_ns": "1739664000000000000",
         "start_slot": [289245044, 289245082, null, 289245157],
         "end_slot": [289245081, 289245119, null, 289245194],
-        "skipped": [2, 0, 0, 1],
-        "mine": [4, 0, 0, 0],
-        "mine_skipped": [1, 0, 0, 0]
+        "skipped": [2, 0, null, 1],
+        "mine": [4, 0, null, 0],
+        "mine_skipped": [1, 0, null, 0]
     }
 }
 ```
 
 :::
+
+##### `timeline.query_agg_votes`
+| field                     | type               | description |
+|---------------------------|--------------------|-------------|
+| notarized_latency_ns      | `(number\|null)[]` | Average latency to a slot's first notarization |
+| finalized_fast_latency_ns | `(number\|null)[]` | Average latency to finalization in one round |
+| finalized_slow_latency_ns | `(number\|null)[]` | Average latency to finalization in two rounds |
+| notar_stake               | `(number\|null)[]` | Average fraction of stake (0 to 1) that voted notar per slot |
+| finalized_stake           | `(number\|null)[]` | Average fraction of stake (0 to 1) that voted finalize per slot |
+
+Latencies run from the slot's start (as Agave measures it, from
+ParentReady) to the certificate's arrival, bucketed by arrival. A slot
+counts at most once per line and can count in several. Stake fractions
+are bucketed by the slot's first vote; values for about the last 25
+seconds can still rise as late votes arrive. Entries are `null` where
+the bucket has no samples.
 
 ##### `timeline.query_agg_shreds`
 | field         | type               | description |
@@ -3396,6 +3815,59 @@ unknown or repeated tile index closes the connection.
         "utilization": [
             [212, 250, 198, null],
             [3, 4, 2, null]
+        ]
+    }
+}
+```
+
+:::
+
+##### `timeline.query_agg_tile_states`
+| field       | type                           | description |
+|-------------|--------------------------------|-------------|
+| tiles       | `(number\|null)[]`             | The tiles that record states, as indices into `summary.tiles`: the execrp tiles followed by the replay tile. Same as `tile` in `timeline.query_tile_states` |
+| tile_states | `((number\|null)[]\|null)[][]` | One array per entry of `tiles`, in the same order, holding one entry per state `0` to `10` (see `timeline.query_tile_states`). Each entry is an array of the per-bucket time in that state, in microseconds, or `null` if the state is deprecated |
+
+::: details Example
+
+```json
+{
+    "topic": "timeline",
+    "key": "query_agg_tile_states",
+    "id": 52,
+    "params": {
+        "start_ns": "1739657040000000000",
+        "end_ns": "1739657044000000000",
+        "granularity": "2s"
+    }
+}
+```
+
+```json
+{
+    "topic": "timeline",
+    "key": "query_agg_tile_states",
+    "id": 52,
+    "value": {
+        "granularity": "2s",
+        "reference_ts_ns": "1739657040000000000",
+        "available_start_ns": "1739577600000000000",
+        "available_end_ns": "1739664000000000000",
+        "tiles": [11, 9],
+        "tile_states": [
+            [
+                [1150000, 1240000],
+                [100000, 50000],
+                ...
+                [50000, 60000]
+            ],
+            [
+                [400000, 350000],
+                ...
+                [900000, 1100000],
+                ...
+                [0, 0]
+            ]
         ]
     }
 }

@@ -2111,6 +2111,11 @@ deliberate exception with lint-allow="<rule id>")
     <int value="13" name="TimelineTileDay" label="timeline_tile_day" />
     <int value="14" name="FecEvents" label="fec_events" />
     <int value="15" name="FecEventArchive" label="fec_event_archive" />
+    <int value="16" name="ReplaySlotState" label="replay_slot_state" />
+    <int value="17" name="TimelineTileStateDay" label="timeline_tile_state_day" />
+    <int value="18" name="Votes" label="votes" />
+    <int value="19" name="VoteEvents" label="vote_events" />
+    <int value="20" name="ReplayLthash" label="replay_lthash" />
 </enum>
 
 <enum name="EventConnState">

@@ -212,7 +212,7 @@ static void populate_sock_filter_policy_fd_gui_tile( ulong out_cnt, struct sock_
 //  and_20:
     /* arg 1 low 32 bits */
     BPF_STMT( BPF_LD | BPF_W | BPF_ABS, FD_SECCOMP_ARG_LO_OFFSET(1)),
-    BPF_JUMP( BPF_JMP | BPF_JEQ | BPF_K, 0x00000000U, /* fallocate_ALLOW */ 1, /* fallocate_KILL */ 0 ),
+    BPF_JUMP( BPF_JMP | BPF_JEQ | BPF_K, FD_SECCOMP_ARG_LO(FALLOC_FL_ZERO_RANGE|FALLOC_FL_KEEP_SIZE), /* fallocate_ALLOW */ 1, /* fallocate_KILL */ 0 ),
 //  fallocate_KILL:
     BPF_STMT( BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS ),
 //  fallocate_ALLOW:
