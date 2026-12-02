@@ -19,3 +19,4 @@ $(call run-unit-test,test_blake3)
 ifdef FD_HAS_HOSTED
 $(call make-fuzz-test,fuzz_blake3,fuzz_blake3,fd_ballet fd_util)
 endif
+$(call make-proof,proof_blake3,fd_blake3_proofs.c)
