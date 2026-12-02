@@ -2544,9 +2544,10 @@ during_housekeeping( fd_snapsv_t * ctx ) {
 
 static void
 metrics_write( fd_snapsv_t * ctx ) {
-  FD_MGAUGE_SET( SNAPSV, SNAPSHOT_AVAILABLE_FULL,         ctx->snap_cnt_full );
-  FD_MGAUGE_SET( SNAPSV, SNAPSHOT_AVAILABLE_INCREMENTAL,  ctx->snap_cnt_incr );
-  FD_MGAUGE_SET( SNAPSV, CONN_OPEN,                       ctx->conn_cnt      );
+  FD_MGAUGE_SET( SNAPSV, SNAPSHOT_AVAILABLE_FULL,        ctx->snap_cnt_full  );
+  FD_MGAUGE_SET( SNAPSV, SNAPSHOT_AVAILABLE_INCREMENTAL, ctx->snap_cnt_incr  );
+  FD_MGAUGE_SET( SNAPSV, CONN_OPEN,                      ctx->conn_cnt       );
+  FD_MHIST_COPY( SNAPSV, DISK_READ_DURATION_NANOS,       ctx->disk_read_hist );
   ulong fast_boot_cnt = 0UL;
   for( ulong i=0UL; i<ctx->fast_boot.max; i++ ) {
     fast_boot_cnt += ctx->fast_boot.slot[ i ]!=ULONG_MAX && !ctx->fast_boot.closed[ i ];

@@ -1501,12 +1501,12 @@ writer_flush( fd_snapin_tile_t * ctx ) {
   fd_snapin_account_batch_t * batch      = &ctx->writer.batch;
   ulong                       tile_idx   = ctx->tile_idx;
 
-  uchar const * pubkeys[ FD_SSPARSE_ACC_BATCH_MAX ];
-  ulong slots          [ FD_SSPARSE_ACC_BATCH_MAX ];
-  ulong data_lens      [ FD_SSPARSE_ACC_BATCH_MAX ];
-  ulong file_offsets   [ FD_SSPARSE_ACC_BATCH_MAX ];
-  uchar results        [ FD_SSPARSE_ACC_BATCH_MAX ];
-  ulong replaced_slots [ FD_SSPARSE_ACC_BATCH_MAX ];
+  uchar const * pubkeys[ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
+  ulong slots          [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
+  ulong data_lens      [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
+  ulong file_offsets   [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
+  uchar results        [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
+  ulong replaced_slots [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
   ulong buf_off = 0UL;
 
   /* In fast boot, incrementals and full snapshots share the same fork. */
@@ -1514,9 +1514,9 @@ writer_flush( fd_snapin_tile_t * ctx ) {
              ( ctx->full || ctx->fast_boot.enabled ) ? FD_ACCDB_SNAPSHOT_MODE_FULL :
                                                        FD_ACCDB_SNAPSHOT_MODE_INCREMENTAL;
 
-  /* Flush accounts in batches of 8 */
-  for( ulong batch_off=0UL; batch_off<batch->cnt; batch_off+=FD_SSPARSE_ACC_BATCH_MAX ) {
-    ulong cnt = fd_ulong_min( FD_SSPARSE_ACC_BATCH_MAX, batch->cnt-batch_off );
+  /* Flush accounts in batches of FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX */
+  for( ulong batch_off=0UL; batch_off<batch->cnt; batch_off+=FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ) {
+    ulong cnt = fd_ulong_min( FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX, batch->cnt-batch_off );
     ulong input_lamports_hi = 0UL;
     ulong input_lamports    = 0UL;
 
