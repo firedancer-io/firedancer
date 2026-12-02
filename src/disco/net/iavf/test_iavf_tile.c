@@ -267,7 +267,7 @@ test_queue_mapping_failure( void ) {
   /* A mapping failure must leave descriptor memory and queue state untouched. */
   fd_memset( memory, 0xa5, sizeof(memory) );
   FD_TEST( -1==fd_iavf_virtchnl_configure_queues( &vfio, &adminq, &resources, &tile,
-                                                 1U, 4096UL, 2048U, 2048U ) && errno==EBADF );
+                                                 1U, 4096UL, 2048U, 2048U, 0 ) && errno==EBADF );
   for( ulong i=0UL; i<sizeof(memory); i++ ) FD_TEST( memory[i]==0xa5 );
   FD_TEST( NULL==tx_queue.ring && NULL==rx_queue.ring );
 }
@@ -328,6 +328,40 @@ test_vfs_init( void ) {
     test_tile.vfs[i].tx_queue.depth      = 64U;
   }
   test_netdevs[1] = (fd_netdev_t) { .if_idx=7U, .dev_type=ARPHRD_ETHER, .oper_status=FD_OPER_STATUS_UP };
+}
+
+static void
+test_park( void ) {
+  test_vfs_init();
+  static uint regs[2][ FD_IAVF_BAR0_MAP_SZ/sizeof(uint) ];
+  fd_iavf_rx_desc_t desc[2] = {0};
+  test_tile.epoll_fd = epoll_create1( EPOLL_CLOEXEC );
+  FD_TEST( test_tile.epoll_fd>=0 );
+  for( ulong i=0UL; i<2UL; i++ ) {
+    fd_iavf_tile_vf_t * vf = &test_tile.vfs[i];
+    vf->vfio.bar0 = (volatile uchar *)regs[i];
+    vf->rx_queue = (fd_iavf_queue_t){ .ring=&desc[i], .depth=1U, .posted=1UL };
+    vf->queue_irq_fd = eventfd( 0U, EFD_NONBLOCK );
+    struct epoll_event ev = { .events=EPOLLIN|EPOLLET, .data.u64=i };
+    FD_TEST( !epoll_ctl( test_tile.epoll_fd, EPOLL_CTL_ADD, vf->queue_irq_fd, &ev ) );
+  }
+  desc[1].qword[1] = FD_IAVF_RX_DESC_DONE;
+  FD_TEST( !prevent_park( &test_tile ) && !test_tile.vfs[1].queue_irq_armed );
+  test_tile.has_out_credit = 1;
+  FD_TEST( prevent_park( &test_tile ) );
+  desc[1].qword[1] = 0UL;
+  ulong word = 0UL;
+  double tick_per_ns = fd_tempo_tick_per_ns( NULL );
+  for( ulong i=0UL; i<4UL; i++ ) {
+    ulong idx = i & 1UL;
+    FD_TEST( !prevent_park( &test_tile ) );
+    FD_TEST( test_tile.vfs[0].queue_irq_armed && test_tile.vfs[1].queue_irq_armed );
+    FD_TEST( !eventfd_write( test_tile.vfs[idx].queue_irq_fd, 1UL ) );
+    FD_TEST( park_wait( &test_tile, &word, fd_tickcount()+(long)(1e8*tick_per_ns), tick_per_ns )==FD_SLEEP_UNPARK_RING );
+    FD_TEST( !test_tile.vfs[idx].queue_irq_armed && test_tile.vfs[idx^1UL].queue_irq_armed );
+  }
+  FD_TEST( !close( test_tile.vfs[0].queue_irq_fd ) && !close( test_tile.vfs[1].queue_irq_fd ) );
+  FD_TEST( !close( test_tile.epoll_fd ) );
 }
 
 static void
@@ -1395,7 +1429,8 @@ test_queue_join( void ) {
 
 static void
 test_hardware( char const * pci_addr,
-                uint         queue_cnt ) {
+               uint         queue_cnt,
+               int          efficient_mode ) {
   fd_iavf_vfio_t     vfio;
   fd_iavf_adminq_t   adminq = {0};
   fd_iavf_vf_info_t  info;
@@ -1434,7 +1469,7 @@ test_hardware( char const * pci_addr,
                                 &queues[i].packet_memory, &queues[i].packet_memory_sz, &queues[i].packet_iova );
   }
   FD_TEST( 0==posix_memalign( &adminq.dma_memory, FD_IAVF_PAGE_SZ, fd_iavf_adminq_footprint() ) );
-  FD_TEST( 0==fd_iavf_init( &vfio, &adminq, &info, queues, queue_cnt, pci_addr, 2048U, 2048U ) );
+  FD_TEST( 0==fd_iavf_init( &vfio, &adminq, &info, queues, queue_cnt, pci_addr, 2048U, 2048U, efficient_mode ) );
   FD_LOG_NOTICE(( "VF %s, VSI %hu, queue pairs %hu, vectors %hu, RSS key %u, RSS table %u",
                   pci_addr, info.vsi_id, info.queue_pair_cnt, info.vector_cnt,
                   info.rss_key_sz, info.rss_lut_sz ));
@@ -1448,8 +1483,42 @@ test_hardware( char const * pci_addr,
     FD_LOG_NOTICE(( "queue %u packet IOVA %#lx, size %lu, first descriptor %#lx",
                     i, queues[i].packet_iova, queues[i].packet_memory_sz, ((fd_iavf_rx_desc_t *)vf->rx_queue.ring)[0].qword[0] ));
   }
+  if( efficient_mode ) {
+    tiles[0].epoll_fd = epoll_create1( EPOLL_CLOEXEC );
+    FD_TEST( tiles[0].epoll_fd>=0 );
+    tiles[0].vfs[0].adminq_irq_fd = fd_iavf_tile_install_irq( &vfio, 0U, tiles[0].epoll_fd, FD_IAVF_MEMBER_MAX );
+    fd_iavf_hw_arm_adminq( &vfio );
+  }
   FD_TEST( 0==fd_iavf_virtchnl_enable_queues( &vfio, &adminq, &info, queues, queue_cnt ) );
   FD_LOG_NOTICE(( "%u queues enabled with RSS delivery and the PF-assigned MAC", queue_cnt ));
+
+  if( efficient_mode ) {
+    /* The PF queue-enable reply must wake tile 0 on the Admin Queue vector. */
+    struct epoll_event ev;
+    FD_TEST( 1==epoll_wait( tiles[0].epoll_fd, &ev, 1, 100 ) && ev.data.u64==FD_IAVF_MEMBER_MAX );
+    FD_TEST( !close( tiles[0].vfs[0].adminq_irq_fd ) && !close( tiles[0].epoll_fd ) );
+    for( uint i=0U; i<queue_cnt; i++ ) {
+      fd_iavf_tile_t * ctx = &tiles[i];
+      ctx->net.kind_id = i;
+      ctx->vf_cnt      = 1UL;
+      ctx->vfs[0].vfio = vfio;
+      ctx->vfs[0].vf_info = info;
+      ctx->epoll_fd    = epoll_create1( EPOLL_CLOEXEC );
+      FD_TEST( ctx->epoll_fd>=0 );
+      ctx->vfs[0].queue_irq_fd = fd_iavf_tile_install_irq( &vfio, i+1U, ctx->epoll_fd, 0UL );
+      /* IAVF_VFINT_DYN_CTLN1_SWINT_TRIG raises a real MSI-X on this queue vector. */
+      for( uint j=0U; j<2U; j++ ) {
+        ctx->has_out_credit = 1;
+        (void)prevent_park( ctx );
+        fd_iavf_mmio_write( &vfio, FD_IAVF_VFINT_DYN_CTL( i ), FD_IAVF_VFINT_INTENA | FD_IAVF_VFINT_NO_ITR_UPDATE | (1U<<2) );
+        double tick_per_ns = fd_tempo_tick_per_ns( NULL );
+        ulong  word = 0UL;
+        FD_TEST( park_wait( ctx, &word, fd_tickcount()+(long)(1e8*tick_per_ns), tick_per_ns )==FD_SLEEP_UNPARK_RING );
+        FD_TEST( !ctx->vfs[0].queue_irq_armed );
+      }
+      FD_TEST( !close( ctx->vfs[0].queue_irq_fd ) && !close( ctx->epoll_fd ) );
+    }
+  }
 
   FD_TEST( 0==fd_iavf_vfio_unmap_bar( &vfio ) );
   FD_TEST( 0==close( vfio.device_fd ) );
@@ -1475,6 +1544,7 @@ main( int argc, char ** argv ) {
   test_tx_poll();
   test_loopback_send();
   test_rx_ring();
+  test_park();
   test_vf_selection();
   test_bond_route();
   test_tx_sock_fallback();
@@ -1489,6 +1559,7 @@ main( int argc, char ** argv ) {
   (void)fd_env_strip_cmdline_cstr ( &argc, &argv, "--page-sz",  NULL, NULL );
   (void)fd_env_strip_cmdline_ulong( &argc, &argv, "--page-cnt", NULL, 0UL  );
   (void)fd_env_strip_cmdline_ulong( &argc, &argv, "--numa-idx", NULL, 0UL  );
+  int efficient_mode = fd_env_strip_cmdline_contains( &argc, &argv, "--efficient" );
   if( argc>=2 ) {
     uint queue_cnt = 1U;
     if( argc==3 ) {
@@ -1498,7 +1569,7 @@ main( int argc, char ** argv ) {
       queue_cnt = (uint)count;
     }
     FD_TEST( argc<=3 );
-    test_hardware( argv[1], queue_cnt );
+    test_hardware( argv[1], queue_cnt, efficient_mode );
   }
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

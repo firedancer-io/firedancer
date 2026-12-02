@@ -9,12 +9,15 @@
 #include "../fd_net_tile.h"
 #include "../fd_net_tile_private.h"
 #include "fd_iavf_private.h"
+#include "../../sleep/fd_sleep.h"
 #include "../../topo/fd_topo.h"
 
 #include <errno.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <stdlib.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -22,6 +25,7 @@
 
 #include "../../../util/pod/fd_pod_format.h"
 #define FD_SOCKADDR_IN_SZ sizeof(struct sockaddr_in)
+#define FD_IAVF_EPOLL_EVENT_MAX (2UL*FD_IAVF_MEMBER_MAX+1UL)
 #include "generated/fd_iavf_tile_seccomp.h"
 
 #define FD_IAVF_TX_FLUSH_TIMEOUT_NS         (  20000L)
@@ -69,6 +73,9 @@ struct fd_iavf_tile_vf {
   uint              rx_pending_chunk[ FD_IAVF_BATCH_SIZE ];
   uint              rx_pending_cnt;
   long              tx_flush_deadline_ticks;
+  int               queue_irq_fd;
+  int               adminq_irq_fd;
+  int               queue_irq_armed;
 };
 typedef struct fd_iavf_tile_vf fd_iavf_tile_vf_t;
 
@@ -84,6 +91,8 @@ struct __attribute__((aligned(64UL))) fd_iavf_tile {
   long                  vf_housekeeping_interval_ticks;
   long                  vf_housekeeping_deadline_ticks;
   uint                  prepared;
+  int                   epoll_fd;
+  int                   has_out_credit;
   uint                  batch_size;
   long                  tx_flush_timeout_ticks;
   long                  lo_tx_timeout_ticks;
@@ -410,6 +419,7 @@ static inline void
 before_credit( fd_iavf_tile_t *    ctx,
                fd_stem_context_t * stem,
                int *               charge_busy ) {
+  ctx->has_out_credit = 0;
   fd_net_router_solicit( &ctx->net.router, stem );
   long now = fd_tickcount();
   if( 0!=ctx->lo_tx_cnt && now>=ctx->lo_tx_deadline_ticks ) {
@@ -433,7 +443,29 @@ after_credit( fd_iavf_tile_t *    ctx,
               int *               poll_in,
               int *               charge_busy ) {
   (void)poll_in;
+  ctx->has_out_credit = 1;
   *charge_busy |= fd_iavf_tile_poll_rx( ctx, stem );
+}
+
+static inline int
+prevent_park( fd_iavf_tile_t * ctx ) {
+  if( FD_UNLIKELY( ctx->lo_tx_cnt ) ) fd_iavf_tile_lo_tx_flush( ctx );
+  int busy = 0;
+  for( ulong i=0UL; i<ctx->vf_cnt; i++ ) {
+    fd_iavf_tile_vf_t * vf = &ctx->vfs[i];
+    fd_iavf_hw_tx_flush( &vf->tx_queue );
+    if( FD_UNLIKELY( !ctx->has_out_credit ) ) continue;
+    if( !vf->queue_irq_armed ) {
+      fd_iavf_hw_arm_queue( &vf->vfio, ctx->net.kind_id );
+      vf->queue_irq_armed = 1;
+    }
+    fd_iavf_queue_t const * rx = &vf->rx_queue;
+    if( rx->cons!=rx->posted ) {
+      fd_iavf_rx_desc_t const * desc = (fd_iavf_rx_desc_t const *)rx->ring + (rx->cons & (rx->depth-1U));
+      busy |= !!(FD_VOLATILE_CONST( desc->qword[1] ) & FD_IAVF_RX_DESC_DONE);
+    }
+  }
+  return busy;
 }
 
 /* before_frag resolves the TX route and checks for space in the TX descriptor ring. */
@@ -638,6 +670,20 @@ fd_iavf_tile_publish_vf_link( fd_iavf_tile_t * ctx,
 }
 
 static inline void
+fd_iavf_tile_poll_link( fd_iavf_tile_t * ctx,
+                        ulong            vf_idx ) {
+  fd_iavf_tile_vf_t * vf = &ctx->vfs[vf_idx];
+  int changed;
+  if( FD_UNLIKELY( -1==fd_iavf_virtchnl_poll_link( &vf->vfio, &vf->adminq, &vf->vf_info, &changed ) ) ) {
+    FD_LOG_ERR(( "PF member %lu VF link event or reset failure (%i-%s)", vf_idx, errno, fd_io_strerror( errno ) ));
+  }
+  if( changed ) {
+    fd_iavf_tile_publish_vf_link( ctx, vf_idx );
+    FD_LOG_INFO(( "PF member %lu VF link %s", vf_idx, vf->vf_info.link_usable ? "up" : "down" ));
+  }
+}
+
+static inline void
 fd_iavf_tile_vf_housekeeping( fd_iavf_tile_t * ctx ) {
   /* Other tiles read tile 0's link decisions */
   if( 0!=ctx->net.kind_id ) {
@@ -654,16 +700,32 @@ fd_iavf_tile_vf_housekeeping( fd_iavf_tile_t * ctx ) {
 
   /* Only tile 0 consumes PF events */
   for( ulong vf_idx=0UL; vf_idx<ctx->vf_cnt; vf_idx++ ) {
-    fd_iavf_tile_vf_t * vf = &ctx->vfs[vf_idx];
-    int changed;
-    if( FD_UNLIKELY( -1==fd_iavf_virtchnl_poll_link( &vf->vfio, &vf->adminq, &vf->vf_info, &changed ) ) ) {
-      FD_LOG_ERR(( "PF member %lu VF link event or reset failure (%i-%s)", vf_idx, errno, fd_io_strerror( errno ) ));
-    }
-    if( changed ) {
-      fd_iavf_tile_publish_vf_link( ctx, vf_idx );
-      FD_LOG_INFO(( "PF member %lu VF link %s", vf_idx, vf->vf_info.link_usable ? "up" : "down" ));
+    fd_iavf_tile_poll_link( ctx, vf_idx );
+  }
+}
+
+static inline int
+park_wait( fd_iavf_tile_t * ctx,
+           ulong *          word,
+           long             deadline,
+           double           tick_per_ns ) {
+  struct epoll_event evs[ FD_IAVF_EPOLL_EVENT_MAX ];
+  int ev_cnt;
+  int cause = fd_sleep_park_wait_epoll( ctx->epoll_fd, word, evs, FD_IAVF_EPOLL_EVENT_MAX, &ev_cnt, deadline, tick_per_ns );
+  for( int i=0; i<ev_cnt; i++ ) {
+    ulong tag = evs[i].data.u64;
+    if( tag==FD_SLEEP_EPOLL_DOORBELL ) continue;
+    if( tag<FD_IAVF_MEMBER_MAX ) {
+      fd_iavf_tile_vf_t * vf = &ctx->vfs[tag];
+      vf->queue_irq_armed = 0;
+      if( vf->vf_info.wb_on_itr ) fd_iavf_hw_enable_writeback( &vf->vfio, ctx->net.kind_id );
+    } else {
+      ulong vf_idx = tag-FD_IAVF_MEMBER_MAX;
+      fd_iavf_hw_arm_adminq( &ctx->vfs[vf_idx].vfio );
+      fd_iavf_tile_poll_link( ctx, vf_idx );
     }
   }
+  return cause;
 }
 
 static inline void
@@ -904,7 +966,7 @@ fd_topo_install_iavf( fd_topo_t *     topo,
       FD_LOG_ERR(( "VF lookup for PF %s failed (%i-%s)", pf_if, errno, fd_io_strerror( errno ) ));
     }
     if( FD_UNLIKELY( -1==fd_iavf_init( &vf->vfio, &vf->adminq, &vf->vf_info,
-                                       queues[vf_idx], (uint)tile_cnt, vf_pci, FD_NET_MTU, FD_NET_MTU ) ) ) {
+                                       queues[vf_idx], (uint)tile_cnt, vf_pci, FD_NET_MTU, FD_NET_MTU, first_tile->sleep_eventfd ) ) ) {
       FD_LOG_ERR(( "VF %s setup failed (%i-%s)", vf_pci, errno, fd_io_strerror( errno ) ));
     }
   }
@@ -949,6 +1011,25 @@ fd_topo_install_iavf( fd_topo_t *     topo,
 }
 #endif
 
+/* fd_iavf_tile_install_irq uses edge-triggered epoll. Each VFIO signal
+   wakes the eventfd wait queue, including when its counter is nonzero. */
+static int
+fd_iavf_tile_install_irq( fd_iavf_vfio_t * vfio,
+                          uint             vector,
+                          int              epoll_fd,
+                          ulong            tag ) {
+  int fd = eventfd( 0U, EFD_CLOEXEC|EFD_NONBLOCK );
+  if( FD_UNLIKELY( -1==fd ) ) FD_LOG_ERR(( "eventfd() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+  struct epoll_event ev = { .events=EPOLLIN|EPOLLET, .data.u64=tag };
+  if( FD_UNLIKELY( -1==epoll_ctl( epoll_fd, EPOLL_CTL_ADD, fd, &ev ) ) ) {
+    FD_LOG_ERR(( "epoll_ctl(ADD,VF interrupt) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+  }
+  if( FD_UNLIKELY( -1==fd_iavf_vfio_bind_irq( vfio, vector, fd ) ) ) {
+    FD_LOG_ERR(( "VFIO could not bind MSI-X vector %u to its eventfd (%i-%s)", vector, errno, fd_io_strerror( errno ) ));
+  }
+  return fd;
+}
+
 FD_FN_UNUSED static void
 privileged_init( fd_topo_t const *      topo,
                  fd_topo_tile_t const * tile ) {
@@ -968,6 +1049,16 @@ privileged_init( fd_topo_t const *      topo,
   fd_iavf_tile_t const * owner = fd_topo_obj_laddr( topo, topo->tiles[ owner_tile_id ].tile_obj_id );
   ctx->vf_link_usable_shared = owner->vf_link_usable;
 
+  ctx->epoll_fd = -1;
+  if( FD_UNLIKELY( tile->sleep_eventfd ) ) {
+    ctx->epoll_fd = epoll_create1( EPOLL_CLOEXEC );
+    if( FD_UNLIKELY( -1==ctx->epoll_fd ) ) FD_LOG_ERR(( "epoll_create1() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+    struct epoll_event ev = { .events=EPOLLIN|EPOLLET, .data.u64=FD_SLEEP_EPOLL_DOORBELL };
+    if( FD_UNLIKELY( -1==epoll_ctl( ctx->epoll_fd, EPOLL_CTL_ADD, FD_SLEEP_EVENTFD( tile->id ), &ev ) ) ) {
+      FD_LOG_ERR(( "epoll_ctl(ADD,sleep_eventfd) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+    }
+  }
+
   /* Queue IDs match IAVF tile indices */
   for( ulong vf_idx=0UL; vf_idx<ctx->vf_cnt; vf_idx++ ) {
     fd_iavf_tile_vf_t * vf = &ctx->vfs[vf_idx];
@@ -975,6 +1066,13 @@ privileged_init( fd_topo_t const *      topo,
 
     if( FD_UNLIKELY( -1==fd_iavf_hw_map_regs( vf, tile->kind_id ) ) ) {
       FD_LOG_ERR(( "VF register mapping for PF %s failed (%i-%s)", pf_if, errno, fd_io_strerror( errno ) ));
+    }
+    if( tile->sleep_eventfd ) {
+      vf->queue_irq_fd = fd_iavf_tile_install_irq( &vf->vfio, (uint)tile->kind_id+1U, ctx->epoll_fd, vf_idx );
+      if( !tile->kind_id ) {
+        vf->adminq_irq_fd = fd_iavf_tile_install_irq( &vf->vfio, 0U, ctx->epoll_fd, FD_IAVF_MEMBER_MAX+vf_idx );
+        fd_iavf_hw_arm_adminq( &vf->vfio );
+      }
     }
   }
 
@@ -1079,7 +1177,7 @@ populate_allowed_seccomp( fd_topo_t const *      topo,
                           struct sock_filter *   out ) {
   fd_iavf_tile_t * ctx = fd_topo_obj_laddr( topo, tile->tile_obj_id );
   populate_sock_filter_policy_fd_iavf_tile( out_cnt, out, (uint)fd_log_private_logfile_fd(), (uint)ctx->lo_tx_sock,
-                                            (uint)ctx->net.sock.sock );
+                                            (uint)ctx->net.sock.sock, (uint)ctx->epoll_fd );
   return sock_filter_policy_fd_iavf_tile_instr_cnt;
 }
 
@@ -1089,7 +1187,9 @@ populate_allowed_fds( fd_topo_t const *      topo,
                       ulong                  out_fds_cnt,
                       int *                  out_fds ) {
   fd_iavf_tile_t * ctx = fd_topo_obj_laddr( topo, tile->tile_obj_id );
-  if( FD_UNLIKELY( out_fds_cnt<5UL+3UL*ctx->vf_cnt ) ) FD_LOG_ERR(( "allowed FD array capacity %lu, expected at least %lu", out_fds_cnt, 5UL+3UL*ctx->vf_cnt ));
+  ulong fd_max = 4UL+3UL*ctx->vf_cnt;
+  if( tile->sleep_eventfd ) fd_max += 2UL+ctx->vf_cnt*(tile->kind_id ? 1UL : 2UL);
+  if( FD_UNLIKELY( out_fds_cnt<fd_max ) ) FD_LOG_ERR(( "allowed FD array capacity %lu, expected at least %lu", out_fds_cnt, fd_max ));
   ulong out_cnt = 0UL;
   out_fds[ out_cnt++ ] = 2;
   if( fd_log_private_logfile_fd()!=-1 ) out_fds[ out_cnt++ ] = fd_log_private_logfile_fd();
@@ -1099,6 +1199,14 @@ populate_allowed_fds( fd_topo_t const *      topo,
     out_fds[ out_cnt++ ] = vfio->container_fd;
     out_fds[ out_cnt++ ] = vfio->group_fd;
     out_fds[ out_cnt++ ] = vfio->device_fd;
+    if( tile->sleep_eventfd ) {
+      out_fds[ out_cnt++ ] = ctx->vfs[vf_idx].queue_irq_fd;
+      if( !tile->kind_id ) out_fds[ out_cnt++ ] = ctx->vfs[vf_idx].adminq_irq_fd;
+    }
+  }
+  if( tile->sleep_eventfd ) {
+    out_fds[ out_cnt++ ] = ctx->epoll_fd;
+    out_fds[ out_cnt++ ] = FD_SLEEP_EVENTFD( tile->id );
   }
   if( ctx->lo_tx_sock>=0 ) out_fds[ out_cnt++ ] = ctx->lo_tx_sock;
   return out_cnt;
@@ -1113,7 +1221,8 @@ populate_allowed_fds( fd_topo_t const *      topo,
 #define STEM_CALLBACK_AFTER_FRAG          after_frag
 #define STEM_CALLBACK_METRICS_WRITE       metrics_write
 #define STEM_CALLBACK_DURING_HOUSEKEEPING during_housekeeping
-#define STEM_NEVER_PARK                   1
+#define STEM_CALLBACK_PREVENT_PARK        prevent_park
+#define STEM_CALLBACK_PARK_WAIT           park_wait
 /* Reserve output credit for one RX batch per VF and one direct loopback
    delivery in the same stem iteration. */
 #define STEM_BURST (FD_IAVF_MEMBER_MAX*FD_IAVF_BATCH_SIZE+1UL)

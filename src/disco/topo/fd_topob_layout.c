@@ -28,7 +28,7 @@ static struct { char const * name; uint flags; } const TILE_CLASS[] = {
   { "benchs", ALWAYS|THRUPUT               },
   { "net",    ALWAYS                       },
   { "mlx5",   ALWAYS                       },
-  { "iavf",   ALWAYS|PIN_EFF               },
+  { "iavf",   ALWAYS                       },
   { "sock",   ALWAYS                       },
   { "quic",   ALWAYS                       },
   { "bundle", ALWAYS                       },
@@ -573,7 +573,8 @@ name_idx( char const *         name,
 static ulong
 smt_rank( fd_topo_tile_t const * tile,
           ulong                  execrp_floor,
-          int                    replay_first ) {
+          int                    replay_first,
+          int                    efficient ) {
   static char const * const T4[] = { "votor", "shred", "net", "mlx5", "sock", "accdb", NULL };
   static char const * const T5[] = { "repair", NULL };
   static char const * const T6[] = { "execle", "dedup", "sign", "resolv", "quic", "verify", "bundle", "shred", "net", "mlx5", "sock", NULL };
@@ -581,6 +582,7 @@ smt_rank( fd_topo_tile_t const * tile,
 
   char const * name = tile->name;
   ulong        k    = tile->kind_id;
+  if( efficient && !strcmp( name, "iavf" ) ) name = "mlx5";
   if( fd_topob_tile_class( name ) & FD_TOPOB_TILE_SMT_CRITICAL ) return k;
   if( !strcmp( name, "replay" ) ) return replay_first ? 1UL<<24 : 2UL<<24;
   if( !strcmp( name, "execrp" ) ) return ( k>=execrp_floor ? 3UL<<24 : replay_first ? 2UL<<24 : 1UL<<24 ) | k;
@@ -637,7 +639,7 @@ smt_plan( fd_topo_t const *      topo,
   ulong key  [ FD_TOPO_MAX_TILES ];
   FD_TEST( cnt<=FD_TOPO_MAX_TILES );
   for( ulong i=0UL; i<cnt; i++ ) {
-    ulong k = smt_rank( &topo->tiles[ tile_idx[ i ] ], execrp_floor, replay_first );
+    ulong k = smt_rank( &topo->tiles[ tile_idx[ i ] ], execrp_floor, replay_first, efficient );
     ulong j = i;
     for( ; j && key[ j-1UL ]>k; j-- ) { key[ j ] = key[ j-1UL ]; order[ j ] = order[ j-1UL ]; }
     key[ j ] = k; order[ j ] = i;

@@ -38,7 +38,13 @@
 #define FD_IAVF_VFR_STATE_COMPLETED (1U)       /* VIRTCHNL_VFR_COMPLETED */
 #define FD_IAVF_VFR_STATE_ACTIVE    (2U)       /* VIRTCHNL_VFR_VFACTIVE */
 
-#define FD_IAVF_VFINT_DYN_CTL        (0x3800UL) /* IAVF_VFINT_DYN_CTLN1(0) */
+#define FD_IAVF_VFINT_DYN_CTL(q)     (0x3800UL+4UL*(q)) /* IAVF_VFINT_DYN_CTLN1 */
+#define FD_IAVF_VFINT_DYN_CTL0       (0x5c00UL) /* IAVF_VFINT_DYN_CTL01 */
+#define FD_IAVF_VFINT_ICR0           (0x4800UL) /* IAVF_VFINT_ICR01 */
+#define FD_IAVF_VFINT_ICR0_ENA       (0x5000UL) /* IAVF_VFINT_ICR0_ENA1 */
+#define FD_IAVF_VFINT_ADMINQ         (1U<<30)   /* IAVF_VFINT_ICR0_ENA1_ADMINQ_MASK */
+#define FD_IAVF_VFINT_INTENA         (1U)       /* IAVF_VFINT_DYN_CTLN1_INTENA_MASK */
+#define FD_IAVF_VFINT_NO_ITR_UPDATE  (3U<<3)    /* IAVF_VFINT_DYN_CTLN1_ITR_INDX_MASK */
 #define FD_IAVF_VFINT_WB_ON_ITR      (1U<<30)   /* IAVF_VFINT_DYN_CTLN1_WB_ON_ITR_MASK */
 #define FD_IAVF_VFINT_INTERVAL_SHIFT (5U)       /* IAVF_VFINT_DYN_CTLN1_INTERVAL_SHIFT */
 
@@ -248,22 +254,23 @@ typedef struct fd_iavf_virtchnl_queue_config fd_iavf_virtchnl_queue_config_t;
 
 FD_STATIC_ASSERT( sizeof(fd_iavf_virtchnl_queue_config_t)==8UL+64UL*(FD_IAVF_TILE_MAX+1UL), iavf_virtchnl_queue_config_sz );
 
-/* fd_iavf_virtchnl_irq_map holds Linux virtchnl_irq_map_info and one virtchnl_vector_map. */
-struct fd_iavf_virtchnl_irq_map {
-  ushort vector_cnt;
+struct fd_iavf_virtchnl_vector_map {
   ushort vsi_id;
   ushort vector_id;
   ushort rx_queue_map;
   ushort tx_queue_map;
   ushort rx_itr_idx;
   ushort tx_itr_idx;
-  /* Linux PF message validation requires space for one extra vector map. */
-  uchar legacy_padding[ 12 ];
 };
+typedef struct fd_iavf_virtchnl_vector_map fd_iavf_virtchnl_vector_map_t;
+FD_STATIC_ASSERT( sizeof(fd_iavf_virtchnl_vector_map_t)==12UL, iavf_virtchnl_vector_map_sz );
 
+/* fd_iavf_virtchnl_irq_map includes the unused last entry required by Linux virtchnl. */
+struct fd_iavf_virtchnl_irq_map {
+  ushort                        vector_cnt;
+  fd_iavf_virtchnl_vector_map_t vectors[ FD_IAVF_TILE_MAX+2UL ];
+};
 typedef struct fd_iavf_virtchnl_irq_map fd_iavf_virtchnl_irq_map_t;
-
-FD_STATIC_ASSERT( sizeof(fd_iavf_virtchnl_irq_map_t)==26UL, iavf_virtchnl_irq_map_sz );
 
 /* fd_iavf_virtchnl_queue_select is the Linux virtchnl_queue_select VF/PF message. */
 struct fd_iavf_virtchnl_queue_select {
@@ -1252,6 +1259,61 @@ fd_iavf_mmio_write( fd_iavf_vfio_t * vfio,
   FD_COMPILER_MFENCE();
 }
 
+void
+fd_iavf_hw_arm_queue( fd_iavf_vfio_t * vfio,
+                      ulong            queue_id ) {
+  fd_iavf_mmio_write( vfio, FD_IAVF_VFINT_DYN_CTL( queue_id ), FD_IAVF_VFINT_INTENA | FD_IAVF_VFINT_NO_ITR_UPDATE );
+  /* Flush the posted register write before the tile rechecks the RX descriptor. */
+  (void)fd_iavf_mmio_read( vfio, FD_IAVF_VFGEN_RSTAT );
+}
+
+void
+fd_iavf_hw_enable_writeback( fd_iavf_vfio_t * vfio,
+                             ulong            queue_id ) {
+  /* Flush sparse completions after two hardware timer counts while polling. */
+  fd_iavf_mmio_write( vfio, FD_IAVF_VFINT_DYN_CTL( queue_id ),
+                      FD_IAVF_VFINT_WB_ON_ITR | (2U<<FD_IAVF_VFINT_INTERVAL_SHIFT) );
+  (void)fd_iavf_mmio_read( vfio, FD_IAVF_VFGEN_RSTAT );
+}
+
+void
+fd_iavf_hw_arm_adminq( fd_iavf_vfio_t * vfio ) {
+  (void)fd_iavf_mmio_read( vfio, FD_IAVF_VFINT_ICR0 );
+  fd_iavf_mmio_write( vfio, FD_IAVF_VFINT_DYN_CTL0, FD_IAVF_VFINT_INTENA | FD_IAVF_VFINT_NO_ITR_UPDATE );
+  fd_iavf_mmio_write( vfio, FD_IAVF_VFINT_ICR0_ENA, FD_IAVF_VFINT_ADMINQ );
+  (void)fd_iavf_mmio_read( vfio, FD_IAVF_VFGEN_RSTAT );
+}
+
+/* fd_iavf_vfio_set_irqs reserves count vectors when event_fd is -1.
+   Each tile later binds its own eventfd before entering the sandbox. */
+static int
+fd_iavf_vfio_set_irqs( fd_iavf_vfio_t * vfio,
+                       uint             first,
+                       uint             count,
+                       int              event_fd ) {
+  union {
+    struct vfio_irq_set hdr;
+    uchar               buf[ sizeof(struct vfio_irq_set)+(1UL+FD_IAVF_TILE_MAX)*sizeof(int) ];
+  } req;
+  FD_TEST( count && count<=1U+FD_IAVF_TILE_MAX );
+  req.hdr = (struct vfio_irq_set) {
+    .argsz = (uint)(sizeof(struct vfio_irq_set)+count*sizeof(int)),
+    .flags = VFIO_IRQ_SET_DATA_EVENTFD | VFIO_IRQ_SET_ACTION_TRIGGER,
+    .index = VFIO_PCI_MSIX_IRQ_INDEX, .start = first, .count = count
+  };
+  for( uint i=0U; i<count; i++ ) fd_memcpy( req.hdr.data+i*sizeof(int), &event_fd, sizeof(int) );
+  int rc = ioctl( vfio->device_fd, VFIO_DEVICE_SET_IRQS, &req );
+  if( FD_UNLIKELY( rc>0 ) ) errno = ENOSPC;
+  return rc ? -1 : 0;
+}
+
+int
+fd_iavf_vfio_bind_irq( fd_iavf_vfio_t * vfio,
+                       uint             vector,
+                       int              event_fd ) {
+  return fd_iavf_vfio_set_irqs( vfio, vector, 1U, event_fd );
+}
+
 static int
 fd_iavf_mmio_verify( fd_iavf_vfio_t const * vfio,
                      ulong                  reg,
@@ -1805,7 +1867,8 @@ fd_iavf_virtchnl_configure_queues( fd_iavf_vfio_t *            vfio,
                                    uint                        queue_cnt,
                                    ulong                       dma_iova,
                                    uint                        rx_buffer_sz,
-                                   uint                        max_frame_sz ) {
+                                   uint                        max_frame_sz,
+                                   int                         efficient_mode ) {
   /* Check VF queue and frame limits */
   if( FD_UNLIKELY( queue_cnt>info->queue_pair_cnt ) ) {
     FD_LOG_WARNING(( "VF has %hu queue pairs but %u net tiles are configured. Please decrease [layout.net_tile_count] to %hu or less",
@@ -1813,8 +1876,10 @@ fd_iavf_virtchnl_configure_queues( fd_iavf_vfio_t *            vfio,
     errno = EINVAL;
     return -1;
   }
-  if( FD_UNLIKELY( info->vector_cnt<2U ) ) {
-    FD_LOG_WARNING(( "VF has %hu interrupt vectors, queue setup requires at least 2", info->vector_cnt ));
+  uint rx_vector_cnt = efficient_mode ? queue_cnt : 1U;
+  if( FD_UNLIKELY( info->vector_cnt<=rx_vector_cnt ) ) {
+    FD_LOG_WARNING(( "VF has %hu interrupt vectors. Configuring %u queue vectors requires %u including the Admin Queue",
+                     info->vector_cnt, rx_vector_cnt, rx_vector_cnt+1U ));
     errno = EINVAL;
     return -1;
   }
@@ -1907,28 +1972,35 @@ fd_iavf_virtchnl_configure_queues( fd_iavf_vfio_t *            vfio,
   if( FD_UNLIKELY( -1==fd_iavf_virtchnl_request( vfio, adminq, FD_IAVF_VIRTCHNL_CONFIG_QUEUES,
                                                  &config, config_sz, NULL, &response_sz ) ) ) return -1;
 
-  /* Virtchnl requires queue interrupt mappings even when polling
-     Vector 0 is reserved for Admin Queue events */
-  ushort queue_map = (ushort)((1U<<queue_cnt)-1U);
-  fd_iavf_virtchnl_irq_map_t irq_map = {
-    .vector_cnt   = 1U,
-    .vsi_id       = info->vsi_id,
-    .vector_id    = 1U,
-    .rx_queue_map = queue_map,
-    .tx_queue_map = queue_map,
-    .rx_itr_idx   = 0U,
-    .tx_itr_idx   = 0U
-  };
+  /* Virtchnl requires mappings even when polling. Vector 0 carries Admin
+     Queue events. Use a spare vector for timed TX writebacks when supported
+     so a TX completion does not interrupt a tile waiting for RX. */
+  int separate_tx = efficient_mode && info->wb_on_itr && info->vector_cnt>rx_vector_cnt+1U;
+  ushort all_queues = (ushort)((1U<<queue_cnt)-1U);
+  fd_iavf_virtchnl_irq_map_t irq_map = { .vector_cnt=(ushort)rx_vector_cnt };
+  for( uint i=0U; i<rx_vector_cnt; i++ ) {
+    ushort queue_map = efficient_mode ? (ushort)(1U<<i) : all_queues;
+    irq_map.vectors[i] = (fd_iavf_virtchnl_vector_map_t) {
+      .vsi_id = info->vsi_id, .vector_id = (ushort)(i+1U),
+      .rx_queue_map = queue_map, .tx_queue_map = separate_tx ? 0U : queue_map
+    };
+  }
+  if( separate_tx ) {
+    irq_map.vectors[irq_map.vector_cnt++] = (fd_iavf_virtchnl_vector_map_t) {
+      .vsi_id = info->vsi_id, .vector_id = (ushort)(rx_vector_cnt+1U), .tx_queue_map = all_queues
+    };
+  }
+  ulong irq_map_sz = offsetof(fd_iavf_virtchnl_irq_map_t, vectors) + (irq_map.vector_cnt+1UL)*sizeof(irq_map.vectors[0]);
   response_sz = 0UL;
   if( FD_UNLIKELY( -1==fd_iavf_virtchnl_request( vfio, adminq, FD_IAVF_VIRTCHNL_CONFIG_IRQ_MAP,
-                                                 &irq_map, sizeof(irq_map), NULL, &response_sz ) ) ) return -1;
+                                                 &irq_map, irq_map_sz, NULL, &response_sz ) ) ) return -1;
 
+  if( efficient_mode && FD_UNLIKELY( -1==fd_iavf_vfio_set_irqs( vfio, 0U, rx_vector_cnt+1U, -1 ) ) ) {
+    FD_LOG_WARNING(( "VFIO could not reserve %u MSI-X vectors (%i-%s)", rx_vector_cnt+1U, errno, fd_io_strerror( errno ) ));
+    return -1;
+  }
   if( info->wb_on_itr ) {
-    /* WB_ON_ITR flushes sparse RX completions without interrupts.
-       Use DPDK's interval of 2 hardware timer counts. */
-    fd_iavf_mmio_write( vfio, FD_IAVF_VFINT_DYN_CTL,
-                        FD_IAVF_VFINT_WB_ON_ITR | (2U<<FD_IAVF_VFINT_INTERVAL_SHIFT) );
-    (void)fd_iavf_mmio_read( vfio, FD_IAVF_VFGEN_RSTAT );
+    for( uint i=0U; i<irq_map.vector_cnt; i++ ) fd_iavf_hw_enable_writeback( vfio, i );
   }
   return 0;
 }
@@ -2035,7 +2107,8 @@ fd_iavf_init( fd_iavf_vfio_t *            vfio,
               uint                        tile_cnt,
               char const *                pci_addr,
               uint                        rx_buffer_sz,
-              uint                        max_frame_sz ) {
+              uint                        max_frame_sz,
+              int                         efficient_mode ) {
   if( FD_UNLIKELY( NULL==vfio || NULL==adminq || NULL==info || NULL==tiles || 0==tile_cnt || tile_cnt>FD_IAVF_TILE_MAX ) ) {
     errno = EINVAL;
     return -1;
@@ -2070,7 +2143,7 @@ fd_iavf_init( fd_iavf_vfio_t *            vfio,
 
   /* Configure tile queues and receive delivery */
   if( FD_UNLIKELY( -1==fd_iavf_virtchnl_configure_queues( vfio, adminq, info, tiles, tile_cnt,
-                                                          queue_iova, rx_buffer_sz, max_frame_sz ) ) ) return -1;
+                                                          queue_iova, rx_buffer_sz, max_frame_sz, efficient_mode ) ) ) return -1;
   if( FD_UNLIKELY( -1==fd_iavf_virtchnl_add_mac( vfio, adminq, info ) ) ) return -1;
   if( FD_UNLIKELY( -1==fd_iavf_virtchnl_configure_rss( vfio, adminq, info, tile_cnt ) ) ) return -1;
   /* Map packet buffers before the caller posts RX buffers and enables queues */

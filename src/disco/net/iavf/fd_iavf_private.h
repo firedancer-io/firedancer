@@ -134,7 +134,27 @@ fd_iavf_init( fd_iavf_vfio_t *            vfio,
               uint                        tile_cnt,
               char const *                pci_addr,
               uint                        rx_buffer_sz,
-              uint                        max_frame_sz );
+              uint                        max_frame_sz,
+              int                         efficient_mode );
+
+/* fd_iavf_vfio_bind_irq connects a reserved MSI-X vector to an eventfd. */
+int
+fd_iavf_vfio_bind_irq( fd_iavf_vfio_t * vfio,
+                       uint             vector,
+                       int              event_fd );
+
+/* fd_iavf_hw_arm_queue enables one interrupt for the tile's queue pair. */
+void
+fd_iavf_hw_arm_queue( fd_iavf_vfio_t * vfio,
+                      ulong            queue_id );
+
+/* fd_iavf_hw_arm_adminq acknowledges pending causes and enables PF event delivery. */
+void
+fd_iavf_hw_arm_adminq( fd_iavf_vfio_t * vfio );
+
+void
+fd_iavf_hw_enable_writeback( fd_iavf_vfio_t * vfio,
+                             ulong            queue_id );
 
 /* fd_iavf_vfio_map_bar restores register access in each tile through the
    inherited device FD, preserving the VF configuration prepared before launch. */
@@ -201,7 +221,8 @@ fd_iavf_virtchnl_configure_queues( fd_iavf_vfio_t *            vfio,
                                    uint                        queue_cnt,
                                    ulong                       dma_iova,
                                    uint                        rx_buffer_sz,
-                                   uint                        max_frame_sz );
+                                   uint                        max_frame_sz,
+                                   int                         efficient_mode );
 
 int
 fd_iavf_virtchnl_enable_queues( fd_iavf_vfio_t *            vfio,

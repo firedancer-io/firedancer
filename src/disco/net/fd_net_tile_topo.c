@@ -155,6 +155,7 @@ setup_iavf_tile( fd_topo_t *             topo,
                  ulong                   route_max,
                  ulong                   route_peer_max ) {
   fd_topo_tile_t * tile = fd_topob_tile( topo, "iavf", "iavf", "metric_in", tile_to_cpu[ topo->tile_cnt ], 0, 0, 0 );
+  tile->sleep_eventfd = topo->sleep_obj_id!=ULONG_MAX;
   fd_topo_tile_t const * first_tile = NULL;
   if( 0!=tile_kind_id ) {
     ulong first_tile_id = fd_topo_find_tile( topo, "iavf", 0UL );

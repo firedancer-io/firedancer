@@ -1175,6 +1175,18 @@ layout_isolated( ulong               physical_cores,
   }
 }
 
+FD_UNIT_TEST( test_efficient_net_layout ) {
+  char const * providers[] = { "mlx5", "iavf" };
+  for( ulong i=0UL; i<2UL; i++ ) {
+    layout_isolated( 3, 0, (ulong const[]){ ULONG_MAX }, (ulong const[]){ ULONG_MAX },
+                     (tile_spec_t const[]){ { providers[i], 1 }, { "quic", 1 }, { "dedup", 1 }, { "gossip", 1 }, { NULL, 0 } },
+                     (ulong const[]){ 0, 1, 2, 4 } );
+    layout_isolated( 3, 2, (ulong const[]){ 0, 1, 2, ULONG_MAX }, (ulong const[]){ ULONG_MAX },
+                     (tile_spec_t const[]){ { "rserve", 1 }, { "execrp", 1 }, { providers[i], 1 }, { "votor", 1 }, { NULL, 0 } },
+                     (ulong const[]){ 4, 0, 3, 5 } );
+  }
+}
+
 /* Whole cores are planned before isolated CPUs are handed out: verify
    taking isolated 3 and pack the non-isolated core 1/5 left rserve no
    CPU though isolated 7 was free */

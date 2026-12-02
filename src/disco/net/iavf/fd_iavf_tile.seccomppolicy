@@ -7,7 +7,9 @@
 #              userland routing.  The packet is sent starting at the
 #              IPv4 header and the kernel routes it and builds the L2
 #              header.
-uint logfile_fd, uint lo_tx_fd, uint net_sock_fd
+#
+# epoll_fd: Private epoll fd for VF interrupts and the tile's sleep eventfd.
+uint logfile_fd, uint lo_tx_fd, uint net_sock_fd, uint epoll_fd
 
 # logging: all log messages are written to a file and/or pipe
 #
@@ -41,3 +43,8 @@ sendmmsg: (and (eq (arg 0) lo_tx_fd)
 sendto: (and (eq (arg 0) net_sock_fd)
              (eq (arg 3) MSG_DONTWAIT)
              (eq (arg 5) FD_SOCKADDR_IN_SZ))
+
+# power saving: wait for a queue interrupt, PF event, ring or deadline
+epoll_pwait: (and (eq (arg 0) epoll_fd)
+                  (eq (arg 2) FD_IAVF_EPOLL_EVENT_MAX)
+                  (eq (arg 4) 0))
