@@ -185,8 +185,8 @@ test_oring( void ) {
   };
 
   /* zstd cctx estimate assumes the single-threaded vendored build */
-  uchar scratch[ 1633408 ] __attribute__((aligned(128UL)));
-  FD_TEST( fd_http_server_footprint( params )==1633408 );
+  uchar scratch[ 912512 ] __attribute__((aligned(128UL)));
+  FD_TEST( fd_http_server_footprint( params )==912512 );
   fd_http_server_t * http = fd_http_server_join( fd_http_server_new( scratch, params, callbacks, NULL ) );
 
   http->stage_off = 6UL;
@@ -271,7 +271,7 @@ test_content_length_overflow_close( void ) {
   };
 
   FD_LOG_NOTICE(( "footprint %lu", fd_http_server_footprint( params ) ));
-  uchar scratch[ 1306752 ] __attribute__((aligned(128UL)));
+  uchar scratch[ 585856 ] __attribute__((aligned(128UL)));
   FD_TEST( fd_http_server_footprint( params )==sizeof( scratch ) );
 
   fd_http_server_t * http = fd_http_server_join( fd_http_server_new( scratch, params, callbacks, &state ) );

@@ -1573,6 +1573,14 @@ fd_gui_ws_open( fd_gui_t *  gui,
                 ulong       conn_id,
                 long now );
 
+/* fd_gui_ws_send_epochs sends epoch messages for the current and next
+   epochs (those that are known) to ws_conn_id.  Epochs that start after
+   this are broadcast to all clients as usual. */
+
+void
+fd_gui_ws_send_epochs( fd_gui_t * gui,
+                       ulong      ws_conn_id );
+
 int
 fd_gui_ws_message( fd_gui_t *    gui,
                    ulong         ws_conn_id,

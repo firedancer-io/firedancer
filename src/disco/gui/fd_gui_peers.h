@@ -96,6 +96,7 @@ typedef struct fd_gui_wfs_peer fd_gui_wfs_peer_t;
 #define FD_GUI_PEERS_CI_TABLE_SORT_KEY_CNT                 (256UL) /* maximum number of maintained active sort keys */
 #define FD_GUI_PEERS_WS_VIEWPORT_MAX_SZ                    (200UL) /* the maximum number of rows a client can request for a table viewport */
 #define FD_GUI_PEERS_WS_VIEWPORT_UPDATE_INTERVAL_MILLIS    ( 150L)
+#define FD_GUI_PEERS_WS_SEND_CHUNK_CNT                     ( 200UL) /* ~1 ms of formatting and compression */
 #define FD_GUI_PEERS_METRIC_RATE_UPDATE_INTERVAL_MILLIS    ( 150L)
 #define FD_GUI_PEERS_GOSSIP_STATS_UPDATE_INTERVAL_MILLIS   ( 300L)
 
@@ -339,6 +340,11 @@ struct fd_gui_peers_ws_conn {
   int connected;
   long connected_time;
 
+  /* Initial peers are deferred from open and sent to the client in
+     chunks.  peer_send_idx is the next contact_info_table index
+     to send from, FD_CONTACT_INFO_TABLE_SIZE once done. */
+  ulong peer_send_idx;
+
   ulong start_row;
   ulong row_cnt;
   fd_gui_peers_row_t viewport[ FD_GUI_PEERS_WS_VIEWPORT_MAX_SZ ];
@@ -378,6 +384,8 @@ struct fd_gui_peers_ctx {
   ulong max_ws_conn_cnt;
   ulong open_ws_conn_cnt;
   ulong active_ws_conn_id;
+  ulong pending_ws_conn_cnt; /* connected clients with peer_send_idx<FD_CONTACT_INFO_TABLE_SIZE */
+  ulong pending_ws_conn_id;  /* round robin cursor for fd_gui_peers_ws_send_pending */
   fd_gui_peers_ws_conn_t * client_viewports; /* points to 2D array with max_ws_conn_cnt rows and FD_GUI_PEERS_WS_VIEWPORT_MAX_SZ columns */
 
   fd_gui_peers_gossip_stats_t gossip_stats  [ 1 ];
@@ -529,6 +537,16 @@ fd_gui_peers_ws_close( fd_gui_peers_ctx_t * peers,
 int
 fd_gui_peers_poll( fd_gui_peers_ctx_t * peers,
                    long                 now  );
+
+/* fd_gui_peers_ws_send_pending sends the next chunk of initial peers to
+   one client (round robin) that has not received them all yet.  Returns
+   1 if any work was done, 0 otherwise.
+
+   Live peer updates are broadcast to all clients regardless. Clients
+   insert unknown peers on update and ignore removes for unknown peers. */
+
+int
+fd_gui_peers_ws_send_pending( fd_gui_peers_ctx_t * peers );
 
 /* fd_gui_peers_next_deadline returns the wallclock nanos at which the
    earliest of the periodic timers run by fd_gui_peers_poll (client

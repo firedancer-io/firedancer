@@ -160,7 +160,12 @@ fd_gui_peers_new( void *             shmem,
   ZSTD_DCtx * zstd_dctx = ZSTD_initStaticDStream( ctx->dbip_image+FD_GUI_GEOIP_BIN_MAX, zstd_ctx_sz );
   FD_TEST( zstd_dctx );
 
-    for( ulong i = 0UL; i<max_ws_conn_cnt; i++ ) ctx->client_viewports[ i ].connected = 0;
+    for( ulong i = 0UL; i<max_ws_conn_cnt; i++ ) {
+      ctx->client_viewports[ i ].connected     = 0;
+      ctx->client_viewports[ i ].peer_send_idx = FD_CONTACT_INFO_TABLE_SIZE;
+    }
+    ctx->pending_ws_conn_cnt = 0UL;
+    ctx->pending_ws_conn_id  = 0UL;
 
     ctx->http = http;
     ctx->topo = topo;
@@ -1516,8 +1521,8 @@ fd_gui_peers_ws_open( fd_gui_peers_ctx_t *  peers,
   peers->client_viewports[ ws_conn_id ].sort_key = FD_GUI_PEERS_LIVE_TABLE_DEFAULT_SORT_KEY;
   fd_gui_peers_ws_conn_rr_grow( peers, ws_conn_id );
 
-  fd_gui_peers_printf_node_all( peers );
-  FD_TEST( !fd_http_server_ws_send( peers->http, ws_conn_id ) );
+  peers->client_viewports[ ws_conn_id ].peer_send_idx = 0UL;
+  peers->pending_ws_conn_cnt++;
 
   if( FD_UNLIKELY( peers->wfs_stakes_sent ) ) {
     fd_gui_peers_printf_wfs_stakes( peers );
@@ -1540,8 +1545,45 @@ void
 fd_gui_peers_ws_close( fd_gui_peers_ctx_t * peers,
                        ulong                ws_conn_id ) {
   fd_gui_peers_live_table_sort_key_remove( peers->live_table, &peers->client_viewports[ ws_conn_id ].sort_key );
+  if( FD_UNLIKELY( peers->client_viewports[ ws_conn_id ].peer_send_idx<FD_CONTACT_INFO_TABLE_SIZE ) ) {
+    peers->client_viewports[ ws_conn_id ].peer_send_idx = FD_CONTACT_INFO_TABLE_SIZE;
+    peers->pending_ws_conn_cnt--;
+  }
   peers->client_viewports[ ws_conn_id ].connected = 0;
   fd_gui_peers_ws_conn_rr_shrink( peers, ws_conn_id );
 }
 
 #undef LOGGING
+
+int
+fd_gui_peers_ws_send_pending( fd_gui_peers_ctx_t * peers ) {
+  if( FD_LIKELY( !peers->pending_ws_conn_cnt ) ) return 0;
+
+  for( ulong i=0UL; i<peers->max_ws_conn_cnt; i++ ) {
+    ulong ws_conn_id = (peers->pending_ws_conn_id+i)%peers->max_ws_conn_cnt;
+    fd_gui_peers_ws_conn_t * conn = &peers->client_viewports[ ws_conn_id ];
+    if( FD_LIKELY( conn->peer_send_idx>=FD_CONTACT_INFO_TABLE_SIZE ) ) continue;
+
+    ulong cnt = 0UL;
+    ulong idx = conn->peer_send_idx;
+    for( ; idx<FD_CONTACT_INFO_TABLE_SIZE && cnt<FD_GUI_PEERS_WS_SEND_CHUNK_CNT; idx++ ) {
+      fd_gui_peers_node_t const * node = &peers->contact_info_table[ idx ];
+      if( FD_UNLIKELY( !node->row.valid ) ) continue;
+      peers->scratch.actions[ cnt ] = FD_GUI_PEERS_NODE_ADD;
+      peers->scratch.idxs   [ cnt ] = idx;
+      cnt++;
+    }
+
+    conn->peer_send_idx = idx;
+    if( FD_UNLIKELY( idx>=FD_CONTACT_INFO_TABLE_SIZE ) ) peers->pending_ws_conn_cnt--;
+    peers->pending_ws_conn_id = (ws_conn_id+1UL)%peers->max_ws_conn_cnt;
+
+    if( FD_LIKELY( cnt ) ) {
+      fd_gui_peers_printf_nodes( peers, peers->scratch.actions, peers->scratch.idxs, cnt );
+      FD_TEST( !fd_http_server_ws_send( peers->http, ws_conn_id ) );
+    }
+    return 1;
+  }
+
+  FD_LOG_CRIT(( "pending_ws_conn_cnt %lu but no client pending", peers->pending_ws_conn_cnt ));
+}

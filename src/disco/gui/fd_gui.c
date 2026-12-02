@@ -574,15 +574,6 @@ fd_gui_ws_open( fd_gui_t * gui,
   }
 
   if( FD_LIKELY( gui->epoch.current_epoch!=ULONG_MAX ) ) {
-    for( ulong e=gui->epoch.current_epoch; e<=gui->epoch.current_epoch+1UL; e++ ) {
-      if( FD_LIKELY( fd_gui_epoch( gui, e ) ) ) {
-        fd_gui_printf_skip_rate( gui, e );
-        FD_TEST( !fd_http_server_ws_send( gui->http, ws_conn_id ) );
-        fd_gui_printf_epoch( gui, e );
-        FD_TEST( !fd_http_server_ws_send( gui->http, ws_conn_id ) );
-      }
-    }
-
     fd_gui_printf_skipped_history( gui, gui->epoch.current_epoch );
     FD_TEST( !fd_http_server_ws_send( gui->http, ws_conn_id ) );
     fd_gui_printf_skipped_history_cluster( gui, gui->epoch.current_epoch );
@@ -2245,6 +2236,20 @@ fd_gui_request_timeline( fd_gui_t *   gui,
   if( FD_UNLIKELY( err ) ) return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
   FD_TEST( !fd_http_server_ws_send( gui->http, ws_conn_id ) );
   return 0;
+}
+
+void
+fd_gui_ws_send_epochs( fd_gui_t * gui,
+                       ulong      ws_conn_id ) {
+  if( FD_UNLIKELY( gui->epoch.current_epoch==ULONG_MAX ) ) return;
+  for( ulong e=gui->epoch.current_epoch; e<=gui->epoch.current_epoch+1UL; e++ ) {
+    if( FD_LIKELY( fd_gui_epoch( gui, e ) ) ) {
+      fd_gui_printf_skip_rate( gui, e );
+      FD_TEST( !fd_http_server_ws_send( gui->http, ws_conn_id ) );
+      fd_gui_printf_epoch( gui, e );
+      FD_TEST( !fd_http_server_ws_send( gui->http, ws_conn_id ) );
+    }
+  }
 }
 
 int

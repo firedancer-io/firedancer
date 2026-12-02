@@ -66,9 +66,6 @@ fd_gui_peers_printf_nodes( fd_gui_peers_ctx_t *  peers,
                            ulong                 count );
 
 void
-fd_gui_peers_printf_node_all( fd_gui_peers_ctx_t *  peers );
-
-void
 fd_gui_printf_slot( fd_gui_t *            gui,
                     ulong                slot_number,
                     fd_gui_slot_t const * slot );
