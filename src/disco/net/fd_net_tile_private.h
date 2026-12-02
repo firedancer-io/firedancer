@@ -31,9 +31,9 @@
 
 /* FD_NET_GRE_MAX is the max number of GRE tunnels the net tile will
    monitor.  If a packet comes in with a source IP that doesn't match
-   the endpoint of one of the first FD_NET_GRE_MAX tunnels (in the order
-   the OS enumerates them), it will be dropped.  This is limited for
-   performance reasons. */
+   the endpoint of one of the first FD_NET_GRE_MAX tunnels (in order of
+   lowest to highest interface index), it will be dropped.  This is
+   limited for performance reasons. */
 #define FD_NET_GRE_MAX (4UL)
 
 /* fd_net_router_t stores userland route and neighbor state. */

@@ -68,7 +68,7 @@ fd_netlink_topo_join( fd_topo_t *      topo,
 
 FD_FN_CONST static inline ulong
 scratch_align( void ) {
-  return alignof(fd_netlink_tile_ctx_t);
+  return fd_ulong_max( alignof(fd_netlink_tile_ctx_t), FD_NETDEV_TBL_ALIGN );
 }
 
 FD_FN_PURE static inline ulong
@@ -76,6 +76,7 @@ scratch_footprint( fd_topo_tile_t const * tile ) {
   (void)tile;
   ulong l = FD_LAYOUT_INIT;
   l = FD_LAYOUT_APPEND( l, alignof(fd_netlink_tile_ctx_t), sizeof(fd_netlink_tile_ctx_t) );
+  l = FD_LAYOUT_APPEND( l, fd_netdev_tbl_align(), fd_netdev_tbl_footprint( NETDEV_MAX, BOND_MASTER_MAX ) );
   return FD_LAYOUT_FINI( l, scratch_align() );
 }
 
@@ -179,6 +180,8 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->route_peer_max = tile->netlink.route_peer_max;
 
   FD_TEST( fd_netdev_tbl_join( ctx->netdev_tbl, fd_topo_obj_laddr( topo, tile->netlink.netdev_tbl_obj_id ) ) );
+  void * dump_mem = FD_SCRATCH_ALLOC_APPEND( l, fd_netdev_tbl_align(), fd_netdev_tbl_footprint( NETDEV_MAX, BOND_MASTER_MAX ) );
+  FD_TEST( fd_netdev_tbl_join( ctx->netdev_dump, fd_netdev_tbl_new( dump_mem, NETDEV_MAX, BOND_MASTER_MAX ) ) );
 
   ulong neigh4_obj_id = tile->netlink.neigh4_obj_id;
   ulong neigh_ele_max   = fd_pod_queryf_ulong( topo->props, ULONG_MAX, "obj.%lu.ele_max",   neigh4_obj_id );
@@ -340,13 +343,24 @@ netlink_monitor_read( fd_netlink_tile_ctx_t * ctx,
   if( ctx->monitor_buf_off>=ctx->monitor_buf_sz ) {
     long msg_sz = recvfrom( ctx->nl_monitor->fd, ctx->monitor_buf, sizeof(ctx->monitor_buf), flags, NULL, NULL );
     if( msg_sz<=0L ) {
-      if( FD_LIKELY( errno==EAGAIN || errno==EINTR ) ) return 0;
-      if( errno==ENOBUFS ) {
-        fd_netlink_enobufs_cnt++;
-        ctx->action |= FD_NET_TILE_ACTION_ROUTE4_UPDATE;
+      if( errno==EINTR ) return 1;
+      if( FD_LIKELY( errno==EAGAIN ) ) {
+        /* After loss, drain older notifications before requesting a new dump. */
+        ctx->link_monitor_lost = 0;
         return 0;
       }
+      if( errno==ENOBUFS ) {
+        fd_netlink_enobufs_cnt++;
+        ctx->link_monitor_lost = 1;
+        ctx->action |= FD_NET_TILE_ACTION_LINK_UPDATE | FD_NET_TILE_ACTION_ROUTE4_UPDATE;
+        return 1;
+      }
       FD_LOG_ERR(( "recvfrom(nl_monitor) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+    }
+    /* recvfrom can discard a suffix that starts on a message boundary. */
+    if( FD_UNLIKELY( msg_sz==(long)sizeof(ctx->monitor_buf) ) ) {
+      ctx->link_monitor_lost = 1;
+      ctx->action |= FD_NET_TILE_ACTION_LINK_UPDATE | FD_NET_TILE_ACTION_ROUTE4_UPDATE;
     }
     ctx->monitor_buf_sz  = msg_sz;
     ctx->monitor_buf_off = 0L;
@@ -356,17 +370,31 @@ netlink_monitor_read( fd_netlink_tile_ctx_t * ctx,
   struct nlmsghdr * nlh = fd_type_pun( ctx->monitor_buf+ctx->monitor_buf_off );
   if( FD_UNLIKELY( !NLMSG_OK( nlh, rem ) ) ) {
     FD_LOG_WARNING(( "malformed netlink monitor message" ));
+    ctx->link_monitor_lost = 1;
+    ctx->action |= FD_NET_TILE_ACTION_LINK_UPDATE | FD_NET_TILE_ACTION_ROUTE4_UPDATE;
     ctx->monitor_buf_off = ctx->monitor_buf_sz;
     return 1;
   }
   ctx->monitor_buf_off += (long)NLMSG_ALIGN( nlh->nlmsg_len );
   FD_DTRACE_PROBE_4( netlink_update, nlh->nlmsg_seq, nlh->nlmsg_type, nlh->nlmsg_len, nlh->nlmsg_flags );
   switch( nlh->nlmsg_type ) {
+    case NLMSG_OVERRUN:
+      ctx->link_monitor_lost = 1;
+      ctx->action |= FD_NET_TILE_ACTION_LINK_UPDATE | FD_NET_TILE_ACTION_ROUTE4_UPDATE;
+      break;
     case RTM_NEWLINK:
-    case RTM_DELLINK:
-      ctx->action |= FD_NET_TILE_ACTION_LINK_UPDATE;
+    case RTM_DELLINK: {
+      if( !(ctx->action & FD_NET_TILE_ACTION_LINK_UPDATE) ) {
+        int err = fd_netdev_netlink_update( ctx->netdev_tbl, nlh );
+        if( FD_UNLIKELY( err ) ) {
+          FD_LOG_WARNING(( "Could not apply interface change (%i-%s), requesting a full interface dump", err, fd_io_strerror( err ) ));
+          ctx->link_monitor_lost = 1;
+          ctx->action |= FD_NET_TILE_ACTION_LINK_UPDATE;
+        }
+      }
       ctx->metrics.update_cnt[ FD_METRICS_ENUM_NETLINK_MESSAGE_TYPE_V_LINK_IDX ]++;
       break;
+    }
     case RTM_NEWROUTE:
     case RTM_DELROUTE: {
       fd_iproute_msg_t route;
@@ -395,14 +423,18 @@ netlink_monitor_read( fd_netlink_tile_ctx_t * ctx,
 static void
 during_housekeeping( fd_netlink_tile_ctx_t * ctx ) {
   long now = fd_tickcount();
-  if( !ctx->dump_table_id && (ctx->action & FD_NET_TILE_ACTION_LINK_UPDATE) ) {
-    if( now < ctx->link_update_ts ) return;
-    ctx->action &= ~FD_NET_TILE_ACTION_LINK_UPDATE;
-    fd_seqlock_write_lock( &ctx->netdev_tbl->hdr->seqlock );
-    fd_netdev_netlink_load_table( ctx->netdev_tbl, ctx->nl_req );
-    fd_seqlock_write_unlock( &ctx->netdev_tbl->hdr->seqlock );
-    ctx->link_update_ts = now+ctx->update_backoff;
-    ctx->metrics.link_full_syncs++;
+  if( !ctx->dump_table_id && (ctx->action & FD_NET_TILE_ACTION_LINK_UPDATE) && !ctx->link_monitor_lost && now>=ctx->link_update_ts ) {
+    int err = fd_netdev_netlink_load_table( ctx->netdev_dump, ctx->nl_req );
+    if( FD_UNLIKELY( err ) ) {
+      FD_LOG_WARNING(( "Could not read the interface dump (%i-%s), retrying", err, fd_io_strerror( err ) ));
+      ctx->link_update_ts = now+ctx->update_backoff;
+    } else {
+      fd_seqlock_write_lock( &ctx->netdev_tbl->hdr->seqlock );
+      fd_netdev_tbl_copy( ctx->netdev_tbl, ctx->netdev_dump );
+      fd_seqlock_write_unlock( &ctx->netdev_tbl->hdr->seqlock );
+      ctx->action &= ~FD_NET_TILE_ACTION_LINK_UPDATE;
+      ctx->metrics.link_full_syncs++;
+    }
   }
   if( !ctx->dump_table_id && (ctx->action & FD_NET_TILE_ACTION_NEIGH_UPDATE) ) {
     ctx->action &= ~FD_NET_TILE_ACTION_NEIGH_UPDATE;
@@ -486,7 +518,7 @@ after_credit( fd_netlink_tile_ctx_t * ctx,
   }
 
   int published = 0;
-  if( FD_UNLIKELY( fd_fseq_query( ctx->waker_fseq )==1UL ) ) {
+  if( FD_UNLIKELY( fd_fseq_query( ctx->waker_fseq )==1UL || ctx->monitor_buf_off<ctx->monitor_buf_sz || ctx->link_monitor_lost ) ) {
     fd_fseq_update( ctx->waker_fseq, 0UL );
     for(;;) {
       int read_res = netlink_monitor_read( ctx, stem, MSG_DONTWAIT );
