@@ -70,8 +70,12 @@
 #  endif
 #endif
 
-#define FD_PACK_BITSET_SLOWPATH       ((ushort)0xFFFF)
-#define FD_PACK_BITSET_FIRST_INSTANCE ((ushort)0xFFFE)
+/* These values were picked carefully to line up with the layout of
+   fd_pack_bitset_acct_mapping_t.  Do not change them without also
+   changing that struct. */
+#define FD_PACK_BITSET_SLOWPATH             ((ushort)0x3FFF)
+#define FD_PACK_BITSET_FIRST_INSTANCE       ((ushort)0x5FFF)
+#define FD_PACK_BITSET_FIRST_INSTANCE_WRITE ((ushort)0x7FFF)
 /* Define a little interface for the different bitset implementations.
 
    FD_PACK_BITSET_T is never used in the code, but is the type of the
