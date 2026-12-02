@@ -72,6 +72,7 @@ inductive FaultKind where
   | callOutsideText
   | exceededCu
   | accessViolation
+  | syscallErr
   deriving DecidableEq, Repr
 
 /-- Execution outcome of a single step or block. -/

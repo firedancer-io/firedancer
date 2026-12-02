@@ -491,10 +491,167 @@ cbmc_verify_frontend_one_opcode( void ) {
   }
 }
 
-/* Exhaustive 6-way partition of ALL 256 opcodes (cls 0..7): */
+/* Exhaustive 6-way partition of ALL 256 sBPFv3 opcodes (cls 0..7): */
 void cbmc_verify_frontend_mem_lddw    ( void ) { verify_frontend_for_class( 0U, 3U, 0 ); }
 void cbmc_verify_frontend_alu32_simple( void ) { verify_frontend_for_class( 4U, 4U, 1 ); }
 void cbmc_verify_frontend_alu32_muldiv( void ) { verify_frontend_for_class( 4U, 4U, 2 ); }
 void cbmc_verify_frontend_jmp_call    ( void ) { verify_frontend_for_class( 5U, 6U, 0 ); }
 void cbmc_verify_frontend_alu64_simple( void ) { verify_frontend_for_class( 7U, 7U, 1 ); }
 void cbmc_verify_frontend_alu64_muldiv( void ) { verify_frontend_for_class( 7U, 7U, 2 ); }
+
+/* ============================================================================
+   sBPFv0 Exhaustive Frontend Equivalence (ALL 256 opcodes, is_v0 = 1)
+   Covers V0-specific semantics in fd_recomp_translate_tb_ex():
+     - JMP32 (class 6) rejected as FD_RECOMP_FAULT_UNSUP_INSN
+     - CALL_IMM (0x85) resolved via v0_call_fn (0=syscall, 1=local, -1=fault)
+     - CALL_REG (0x8d) post-push reg[imm&15] (flags=1) or OOB imm&15>=11 (flags=2)
+     - All ALU32/ALU64/END/LDDW/MEM/JMP64/EXIT identical to interpreter
+   ============================================================================ */
+
+typedef struct {
+  int      kind;
+  uint64_t target_pc;
+} cbmc_v0_call_ctx_t;
+
+static int
+cbmc_v0_resolve_call( void const * ctx, uint32_t imm, uint64_t * out_target_pc ) {
+  (void)imm;
+  cbmc_v0_call_ctx_t const * c = (cbmc_v0_call_ctx_t const *)ctx;
+  if( c->kind == 1 ) *out_target_pc = c->target_pc;
+  return c->kind;
+}
+
+static void
+verify_frontend_v0_for_class( uint8_t cls_lo, uint8_t cls_hi, int muldiv_mode ) {
+  uint64_t instr0 = nondet_u64();
+  uint64_t instr1 = nondet_u64();
+  uint8_t  opc    = (uint8_t)(instr0 & 0xFFULL);
+  uint8_t  cls    = opc & 7U;
+  uint8_t  hi     = (uint8_t)(opc >> 4);
+  int      is_md  = (hi == 0x2U || hi == 0x3U || hi == 0x9U);
+  __CPROVER_assume( cls >= cls_lo && cls <= cls_hi );
+  if( muldiv_mode == 1 )      __CPROVER_assume( !is_md );
+  else if( muldiv_mode == 2 ) __CPROVER_assume(  is_md );
+
+  uint64_t text[3];
+  text[0] = instr0;
+  if( opc == 0x18 ) {
+    text[1] = instr1;
+    text[2] = 0x95ULL;
+  } else {
+    text[1] = 0x95ULL;
+    text[2] = 0x95ULL;
+  }
+
+  /* Nondeterministic sBPFv0 call oracle: -1 (invalid), 0 (syscall), or 1 (local) */
+  cbmc_v0_call_ctx_t v0_ctx;
+  int ksel = nondet_int();
+  v0_ctx.kind      = (ksel == 0) ? 0 : (ksel == 1) ? 1 : -1;
+  v0_ctx.target_pc = nondet_u64();
+
+  fd_recomp_ir_t ir;
+  int allow_stack_fast = nondet_int() ? 1 : 0;
+  fd_recomp_translate_tb_ex( text, 3ULL, 0ULL, allow_stack_fast,
+                          1 /* is_v0 */, cbmc_v0_resolve_call, &v0_ctx, &ir );
+
+  fd_recomp_eval_state_t st_ref = { 0 };
+  fd_recomp_eval_state_t st_recomp = { 0 };
+  st_ref.reg[ 0] = st_recomp.reg[ 0] = nondet_u64();
+  st_ref.reg[ 1] = st_recomp.reg[ 1] = nondet_u64();
+  st_ref.reg[ 2] = st_recomp.reg[ 2] = nondet_u64();
+  st_ref.reg[ 3] = st_recomp.reg[ 3] = nondet_u64();
+  st_ref.reg[ 4] = st_recomp.reg[ 4] = nondet_u64();
+  st_ref.reg[ 5] = st_recomp.reg[ 5] = nondet_u64();
+  st_ref.reg[ 6] = st_recomp.reg[ 6] = nondet_u64();
+  st_ref.reg[ 7] = st_recomp.reg[ 7] = nondet_u64();
+  st_ref.reg[ 8] = st_recomp.reg[ 8] = nondet_u64();
+  st_ref.reg[ 9] = st_recomp.reg[ 9] = nondet_u64();
+  st_ref.reg[10] = st_recomp.reg[10] = nondet_u64();
+  uint64_t init_r10     = st_ref.reg[10];
+  uint64_t mem_load_val = nondet_u64();
+
+  uint8_t  dst   = (uint8_t)((instr0 >>  8) & 0x0FULL);
+  uint8_t  src   = (uint8_t)((instr0 >> 12) & 0x0FULL);
+  uint32_t imm32 = (uint32_t)(instr0 >> 32);
+
+  /* Reference sBPFv0 step: differs from sBPFv3 ONLY on JMP32 (cls==6), CALL_IMM (0x85), CALL_REG (0x8d) */
+  if( dst >= FD_RECOMP_REG_CNT || src >= FD_RECOMP_REG_CNT ) {
+    st_ref.fault       = FD_RECOMP_FAULT_UNSUP_INSN;
+    st_ref.fault_insns = 1U;
+    st_ref.fault_pc    = 0ULL;
+  } else if( cls == 6U ) {
+    /* sBPFv0 has NO JMP32 instructions! */
+    st_ref.fault       = FD_RECOMP_FAULT_UNSUP_INSN;
+    st_ref.fault_insns = 1U;
+    st_ref.fault_pc    = 0ULL;
+  } else if( opc == 0x85U ) {
+    if( v0_ctx.kind == 0 ) {
+      st_ref.next_pc  = 1ULL;
+      st_ref.term_opc = FD_RECOMP_OP_CALL_SYSCALL;
+    } else if( v0_ctx.kind == 1 ) {
+      st_ref.next_pc  = v0_ctx.target_pc;
+      st_ref.term_opc = FD_RECOMP_OP_CALL_LOCAL;
+    } else {
+      st_ref.fault       = FD_RECOMP_FAULT_UNSUP_INSN;
+      st_ref.fault_insns = 1U;
+      st_ref.fault_pc    = 0ULL;
+    }
+  } else if( opc == 0x8dU ) {
+    st_ref.term_opc = FD_RECOMP_OP_CALL_REG;
+  } else {
+    ref_sbpfv3_step( text, 3ULL, 0ULL, mem_load_val, &st_ref );
+  }
+
+  assert( ir.op_cnt >= 1U );
+  fd_recomp_ir_eval_op( &ir, &ir.ops[0], &st_recomp, mem_load_val );
+
+  assert( st_recomp.fault == st_ref.fault );
+  if( st_ref.fault ) {
+    assert( st_recomp.fault_insns == st_ref.fault_insns );
+    assert( st_recomp.fault_pc    == st_ref.fault_pc );
+  } else {
+    uint8_t probe_r = nondet_u8();
+    __CPROVER_assume( probe_r < FD_RECOMP_REG_CNT );
+    assert( st_recomp.reg[probe_r] == st_ref.reg[probe_r] );
+    assert( st_recomp.mem_valid    == st_ref.mem_valid );
+    assert( st_recomp.mem_is_write == st_ref.mem_is_write );
+    assert( st_recomp.mem_sz       == st_ref.mem_sz );
+    if( st_ref.mem_valid ) {
+      assert( st_recomp.mem_vaddr == st_ref.mem_vaddr );
+      if( st_ref.mem_is_write ) assert( st_recomp.mem_val == st_ref.mem_val );
+      if( st_recomp.mem_stack_fast ) {
+        assert( allow_stack_fast );
+        int32_t off = ir.ops[0].off;
+        assert( off >= -4096 && off + (int32_t)st_recomp.mem_sz <= 0 );
+        assert( st_recomp.mem_vaddr == init_r10 + (uint64_t)(int64_t)off );
+      }
+    }
+    if( opc == 0x85U ) {
+      assert( ir.ops[0].opc == st_ref.term_opc );
+      if( v0_ctx.kind == 0 ) assert( ir.ops[0].imm == (uint64_t)imm32 );
+    }
+    if( opc == 0x8dU ) {
+      uint8_t creg = (uint8_t)(imm32 & 15U);
+      assert( ir.ops[0].opc == FD_RECOMP_OP_CALL_REG );
+      if( creg < FD_RECOMP_REG_CNT ) {
+        assert( ir.ops[0].src0  == creg );
+        assert( ir.ops[0].flags == 1U );
+      } else {
+        assert( ir.ops[0].src0  == 0U );
+        assert( ir.ops[0].flags == 2U );
+      }
+    }
+    if( fd_recomp_op_is_terminator( ir.ops[0].opc ) &&
+        ir.ops[0].opc != FD_RECOMP_OP_EXIT &&
+        ir.ops[0].opc != FD_RECOMP_OP_CALL_REG ) {
+      assert( st_recomp.next_pc == st_ref.next_pc );
+    }
+  }
+}
+
+void cbmc_verify_frontend_v0_mem_lddw( void ) { verify_frontend_v0_for_class( 0U, 3U, 0 ); }
+void cbmc_verify_frontend_v0_jmp_call( void ) { verify_frontend_v0_for_class( 5U, 6U, 0 ); }
+void cbmc_verify_frontend_v0_alu32_simple( void ) { verify_frontend_v0_for_class( 4U, 4U, 1 ); }
+void cbmc_verify_frontend_v0_alu32_muldiv( void ) { verify_frontend_v0_for_class( 4U, 4U, 2 ); }
+void cbmc_verify_frontend_v0_alu64_simple( void ) { verify_frontend_v0_for_class( 7U, 7U, 1 ); }
+void cbmc_verify_frontend_v0_alu64_muldiv( void ) { verify_frontend_v0_for_class( 7U, 7U, 2 ); }

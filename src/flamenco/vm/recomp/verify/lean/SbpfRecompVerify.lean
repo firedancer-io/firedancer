@@ -3,3 +3,12 @@ import SbpfRecompVerify.RecompIr
 import SbpfRecompVerify.FrontendProof
 import SbpfRecompVerify.OptProof
 import SbpfRecompVerify.X86Encoding
+import SbpfRecompVerify.FullSemantics
+import SbpfRecompVerify.FullFrontendProof
+import SbpfRecompVerify.FullOptProof
+import SbpfRecompVerify.X86Isa
+import SbpfRecompVerify.X86BackendProof
+import SbpfRecompVerify.CacheAndEndToEnd
+import SbpfRecompVerify.LlvmSsa
+import SbpfRecompVerify.LlvmIrExtracted
+import SbpfRecompVerify.LlvmBridgeProof
