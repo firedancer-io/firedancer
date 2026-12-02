@@ -4251,6 +4251,39 @@ test_rotor_fec_holds_at_epoch_boundary( fd_wksp_t * wksp ) {
   FD_LOG_NOTICE(( "pass: test_rotor_fec_holds_at_epoch_boundary" ));
 }
 
+/* A fast boot keeps two banks free while the snapshots load: the
+   loader holds two accdb forks that have no bank. */
+
+static void
+test_rotor_fec_keeps_banks_free_while_loading( fd_wksp_t * wksp ) {
+  static fd_replay_tile_t ctx[ 1 ];
+  setup_ctx( ctx, wksp );
+  fd_hash_t parent_bid = { .ul = { 0xBEEFUL } };
+  setup_ag_root( ctx, &parent_bid );
+  ctx->snapshots_loading = 1;
+  ctx->epoch_end_slot    = ULONG_MAX;
+
+  fd_bank_t * tip = fd_banks_root( ctx->banks );
+  while( fd_banks_pool_used_cnt( ctx->banks )+2UL<fd_banks_pool_max_cnt( ctx->banks ) ) {
+    tip = fd_banks_new_bank( ctx->banks, tip->idx, 0L, 0 );
+    FD_TEST( tip );
+  }
+
+  /* Two banks are free: a new block waits. */
+  ulong     ing0 = mock_sched_fec_ingest_cnt;
+  ulong     full = ctx->metrics.banks_full;
+  fd_hash_t B    = { .ul = { 0xB5UL } };
+  fd_hash_t mr5  = { .ul = { 501 } };
+  FD_TEST( deliver_rotor_fec_bid( ctx, 5UL, 0U, 0UL, &parent_bid, &B, &mr5, 1, 0 )==1 );
+  FD_TEST( mock_sched_fec_ingest_cnt==ing0 && ctx->metrics.banks_full==full+1UL );
+
+  /* The snapshots are done loading: it goes through. */
+  ctx->snapshots_loading = 0;
+  FD_TEST( deliver_rotor_fec_bid( ctx, 5UL, 0U, 0UL, &parent_bid, &B, &mr5, 1, 0 )==0 );
+  FD_TEST( mock_sched_fec_ingest_cnt==ing0+1UL );
+  FD_LOG_NOTICE(( "pass: test_rotor_fec_keeps_banks_free_while_loading" ));
+}
+
 /* test_dead_block_children_drop: what replay does around a block it
    ruled dead, as observed live with a block whose footer cert failed
    verification.  mark_bank_dead publishes SLOT_DEAD; the dead bank is
@@ -6003,6 +6036,7 @@ main( int     argc,
   test_rotor_fec_merged_copies( wksp );             fd_wksp_reset( wksp, 42U );
   test_rotor_fec_redelivered_final( wksp );         fd_wksp_reset( wksp, 42U );
   test_rotor_fec_holds_at_epoch_boundary( wksp );   fd_wksp_reset( wksp, 42U );
+  test_rotor_fec_keeps_banks_free_while_loading( wksp ); fd_wksp_reset( wksp, 42U );
   test_ag_set_identity_leader_slot( wksp, 1 );      fd_wksp_reset( wksp, 42U );
   test_ag_set_identity_leader_slot( wksp, 0 );      fd_wksp_reset( wksp, 42U );
   test_dead_block_children_drop( wksp );
