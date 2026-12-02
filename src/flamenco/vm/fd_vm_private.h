@@ -502,22 +502,12 @@ fd_vm_mem_haddr_slow( fd_vm_t *     vm,
                       uchar         write,           /* 1 if the access is a write, 0 if it is a read */
                       ulong         sentinel );
 
-/* Note: FD_VM_SLOW_CALL is not external ABI safe.  All translation
-   units calling or defining fd_vm_mem_haddr_{ld,st}_slow (fd_vm.c and
-   fd_vm_interp.c) are internal to fd_flamenco and must be compiled
-   with the same compiler. */
-#if defined(__clang__) && defined(__x86_64__)
-#define FD_VM_SLOW_CALL __attribute__((preserve_most))
-#else
-#define FD_VM_SLOW_CALL
-#endif
-
-FD_VM_SLOW_CALL ulong
+ulong
 fd_vm_mem_haddr_ld_slow( fd_vm_t * vm,
                          ulong     vaddr,
                          ulong     sz );
 
-FD_VM_SLOW_CALL ulong
+ulong
 fd_vm_mem_haddr_st_slow( fd_vm_t * vm,
                          ulong     vaddr,
                          ulong     sz );
