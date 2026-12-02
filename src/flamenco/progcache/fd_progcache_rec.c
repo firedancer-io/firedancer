@@ -33,6 +33,7 @@ rec_init_inflight( fd_progcache_join_t * join,
   rec->sbpf_version  = 0;
   rec->exists        = 1;
   rec->size_class    = c & 0x7UL; /* c<FD_PROGCACHE_CACHE_CLASS_CNT, checked by callers */
+  if( FD_UNLIKELY( !++rec->generation ) ) rec->generation = 1U;
 
   /* Attach value storage: the record's own arena slot */
   ulong slot_sz   = fd_progcache_cache_slot_sz[ c ];

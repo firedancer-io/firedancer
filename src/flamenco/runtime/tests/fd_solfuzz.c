@@ -151,6 +151,7 @@ fd_solfuzz_runner_new( fd_wksp_t *                         wksp,
   runner->runtime->accounts.executable_cnt = 0UL;
   runner->runtime->accounts.account_cnt    = 0UL;
   runner->runtime->sysvar_bank_seq         = 0UL;
+  runner->runtime->recomp                     = NULL;
   ulong  bpf_frames_local = 2UL;
   ulong  bpf_frames_cnt   = FD_BPF_FRAMES_HELD_CNT( bpf_frames_local );
   void * bpf_frames_shmem = fd_wksp_alloc_laddr( wksp, fd_bpf_frames_shmem_align(), fd_bpf_frames_shmem_footprint( bpf_frames_cnt, 1UL, bpf_frames_local ), wksp_tag );

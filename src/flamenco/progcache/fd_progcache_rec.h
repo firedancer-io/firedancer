@@ -66,7 +66,8 @@ struct __attribute__((aligned(64))) fd_progcache_rec {
   ushort      exists       : 1; /* 0 once released to the free list or as a closed spill frame */
   ushort      size_class   : 3; /* the class the record's slot belongs to, set at acquire */
 
-  uint free_next; /* next record in the class's free list; a stale popper may read it concurrently */
+  uint free_next;  /* next record in the class's free list; a stale popper may read it concurrently */
+  uint generation; /* monotonic non-zero incarnation counter (0 = ephemeral spill record); immutable while live */
 };
 
 FD_STATIC_ASSERT( sizeof(fd_progcache_rec_t)==128, layout );

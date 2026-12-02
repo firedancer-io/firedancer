@@ -14,6 +14,9 @@
 #include "fd_bpf_loader_serialization.h"
 #include "fd_builtin_programs.h"
 #include "fd_native_cpi.h"
+#if FD_HAS_X86 && FD_HAS_HOSTED
+#include "../../vm/recomp/fd_recomp.h"
+#endif
 
 /* https://github.com/anza-xyz/agave/blob/ced98f1ebe73f7e9691308afa757323003ff744f/sdk/program/src/program_error.rs#L290-L335 */
 static inline int
@@ -503,7 +506,22 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
 
   long const regime1 = fd_tickcount();
 
+#if FD_HAS_X86 && FD_HAS_HOSTED
+  int exec_err;
+  if( FD_LIKELY( !vm->trace && instr_ctx->runtime->recomp && cache_entry->generation ) ) {
+    ulong rec_idx = (ulong)( cache_entry - instr_ctx->runtime->progcache->join->rec.ele );
+    if( FD_LIKELY( rec_idx < (1UL << 30) ) ) {
+      ulong prog_rev = (rec_idx << 32) | (ulong)cache_entry->generation;
+      exec_err = fd_recomp_exec_rev( (fd_recomp_t *)instr_ctx->runtime->recomp, vm, prog_rev );
+    } else {
+      exec_err = fd_vm_exec( vm );
+    }
+  } else {
+    exec_err = fd_vm_exec( vm );
+  }
+#else
   int exec_err = fd_vm_exec( vm );
+#endif
   instr_ctx->txn_out->details.compute_budget.compute_meter = vm->cu;
 
   long const regime2 = fd_tickcount();

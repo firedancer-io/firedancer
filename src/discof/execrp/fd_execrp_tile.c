@@ -16,6 +16,9 @@
 #include "../../flamenco/log_collector/fd_log_collector_base.h"
 #include "../../disco/events/generated/fd_event_gen.h"
 #include "../../flamenco/events/fd_event_runtime.h"
+#if FD_HAS_X86 && FD_HAS_HOSTED
+#include "../../flamenco/vm/recomp/fd_recomp.h"
+#endif
 
 #include <time.h>
 #include <linux/futex.h>
@@ -65,6 +68,7 @@ struct fd_execrp_tile {
   fd_txncache_t * txncache;
   fd_progcache_t  progcache[1];
   fd_bpf_frames_t * bpf_frames;
+  void *            recomp;
 
   ulong txn_idx;
   ulong slot;
@@ -443,6 +447,12 @@ privileged_init( fd_topo_t const *      topo,
   FD_SCRATCH_ALLOC_INIT( l, scratch );
   fd_execrp_tile_t * ctx = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_execrp_tile_t), sizeof(fd_execrp_tile_t) );
   FD_TEST( fd_rng_secure( &ctx->ed25519_cache_seed, sizeof(ulong) ) );
+#if FD_HAS_X86 && FD_HAS_HOSTED
+  ctx->recomp = fd_recomp_new( 128UL << 20 );
+  fd_recomp_set_heat_threshold( (fd_recomp_t *)ctx->recomp, 100000UL );
+#else
+  ctx->recomp = NULL;
+#endif
 }
 
 static void
@@ -607,6 +617,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->runtime->sysvar_bank_seq          = 0UL;
   ctx->runtime->progcache                = ctx->progcache;
   ctx->runtime->bpf_frames               = ctx->bpf_frames;
+  ctx->runtime->recomp                      = ctx->recomp;
   ctx->runtime->status_cache             = ctx->txncache;
   memset( &ctx->runtime->log, 0, sizeof(ctx->runtime->log) );
   ctx->runtime->log.log_collector        = &ctx->log_collector;

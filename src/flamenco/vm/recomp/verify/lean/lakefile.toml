@@ -1,0 +1,6 @@
+name = "SbpfRecompVerify"
+version = "0.1.0"
+defaultTargets = ["SbpfRecompVerify"]
+
+[[lean_lib]]
+name = "SbpfRecompVerify"
