@@ -14068,12 +14068,16 @@ message MetricsSnapsv {
   uint64 http_rx_bytes = 28;
   // Bytes sent in responses from the snapshot service
   uint64 http_tx_bytes = 29;
+  // Bytes read from snapshot files to serve requests
+  uint64 disk_read_bytes = 30;
+  // Duration of one read from a snapshot file, from queueing the read until the tile sees it complete
+  MetricsSnapsvDiskReadDurationNanos disk_read_duration_nanos = 31;
   // Fast boot stream files currently available for download
-  uint64 fast_boot_stream_available = 30;
+  uint64 fast_boot_stream_available = 508853788;
   // HTTP requests for fast boot streams served
-  uint64 fast_boot_request_served = 31;
+  uint64 fast_boot_request_served = 488607948;
   // Bytes sent in fast boot stream responses
-  uint64 fast_boot_tx_bytes = 32;
+  uint64 fast_boot_tx_bytes = 453950772;
 }
 
 // Input link metrics of one consumer tile instance, one row per link per sweep

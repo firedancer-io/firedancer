@@ -607,9 +607,14 @@ void
 fd_accdb_snapshot_hide_parent( fd_accdb_t *       accdb,
                                fd_accdb_fork_id_t fork_id );
 
-/* fd_accdb_snapshot_write_batch processes up to 8 accounts at once,
-   using software prefetching to overlap hash chain memory latency with
-   useful work.  It is thread safe across distinct joins and locks each
+/* Maximum number of accounts passed to a single
+   fd_accdb_snapshot_write_batch call. */
+#define FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX (32UL)
+
+/* fd_accdb_snapshot_write_batch processes up to
+   FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX accounts at once, using software
+   prefetching to overlap hash chain memory latency with useful work.
+   It is thread safe across distinct joins and locks each
    pubkey's hash chain across lookup and commit.  Live writes and reads
    may run alongside, but no advance_root or purge may be requested or
    pending while snapshot writers are in flight.

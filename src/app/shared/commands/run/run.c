@@ -387,13 +387,10 @@ main_pid_namespace( void * _args ) {
   ulong store_obj_id = fd_pod_query_ulong( config->topo.props, "store", ULONG_MAX );
   int   has_store     = store_obj_id!=ULONG_MAX;
   ulong snap_max                = 0UL;
-  ulong snap_retained_max       = 0UL;
   ulong fast_boot_max           = 0UL;
   int   snapshot_upload_enabled = 0;
   int   snapshot_dio_enabled    = 0;
     snap_max                = initialize_snapshot_fds( config );
-    snap_retained_max       = (ulong)config->firedancer.snapshots.max_full_snapshots_to_keep +
-                              (ulong)config->firedancer.snapshots.max_incremental_snapshots_to_keep;
     fast_boot_max           = initialize_fast_boot_fds( config );
     snapshot_upload_enabled = fd_topo_find_tile( &config->topo, "snapsv", 0UL )!=ULONG_MAX;
     snapshot_dio_enabled    = fd_topo_find_tile( &config->topo, "snapzp", 0UL )!=ULONG_MAX;
