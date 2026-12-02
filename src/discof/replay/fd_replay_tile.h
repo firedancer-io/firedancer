@@ -118,9 +118,9 @@
 #define REPLAY_SIG_CONFIRM_PARENT (17)
 #define REPLAY_SIG_ABANDON_LEADER     (18)
 #define REPLAY_SIG_UPDATE_PARENT_BANK (19) /* see fd_replay_update_parent_bank_t */
-#define REPLAY_SIG_STREAM_STOP    (20)
-#define REPLAY_SIG_STREAM_TXN     (21)
-#define REPLAY_SIG_STREAM_FEC     (22)
+#define REPLAY_SIG_STREAM_TXN     (20)
+#define REPLAY_SIG_STREAM_FEC     (21)
+#define REPLAY_SIG_STREAM_STOP    (22)
 
 /* fd_replay_slot_completed promises that it will deliver at most 2
    frags for a given slot (at most 2 equivocating blocks).  The first
