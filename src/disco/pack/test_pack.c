@@ -1016,6 +1016,76 @@ void performance_end_block( void ) {
 #undef ITER_CNT
 }
 
+void performance_expire( void ) {
+  fd_wksp_t * wksp = fd_wksp_new_anonymous( FD_SHMEM_GIGANTIC_PAGE_SZ, 2UL, fd_log_cpu_id(), "test_pack", 0UL );
+
+  if( FD_UNLIKELY( !wksp ) ) {
+    FD_LOG_NOTICE(( "TEST EXPIRE PERFORMANCE skipped" ));
+    return;
+  }
+  FD_LOG_NOTICE(( "TEST EXPIRE PERFORMANCE" ));
+
+  fd_pack_limits_t limits[ 1 ] = { {
+    .max_cost_per_block          = 13UL*FD_PACK_TEST_MAX_COST_PER_BLOCK,
+      .max_write_cost_per_acct   = FD_PACK_TEST_MAX_WRITE_COST_PER_ACCT,
+      .max_data_bytes_per_block  = ULONG_MAX/2UL,
+      .max_txn_per_microblock    = MAX_TXN_PER_MICROBLOCK,
+      .max_microblocks_per_block = 16384UL,
+      .max_allocated_data_per_block = FD_PACK_MAX_ALLOCATED_DATA_PER_BLOCK,
+  } };
+  ulong const depth = 65524UL;
+  ulong footprint = fd_pack_footprint( depth, 0UL, 2UL, limits );
+  FD_TEST( footprint<=2UL*FD_SHMEM_GIGANTIC_PAGE_SZ );
+  void * _mem = fd_wksp_alloc_laddr( wksp, fd_pack_align(), footprint, 4UL );
+
+  fd_txn_p_t base_txn[1];
+  fd_memset( base_txn, 0, sizeof(base_txn) );
+  fd_txn_t * t = TXN( base_txn );
+  t->transaction_version = FD_TXN_V0;
+  t->signature_cnt = 1;
+  t->signature_off = 1;
+  t->message_off = FD_TXN_SIGNATURE_SZ+1UL;
+  t->readonly_signed_cnt = 0;
+  t->readonly_unsigned_cnt = 0;
+  t->acct_addr_cnt = 1;
+  t->acct_addr_off = FD_TXN_SIGNATURE_SZ+1UL;
+  t->addr_table_lookup_cnt = 1;
+  t->addr_table_adtl_writable_cnt = 63;
+  t->addr_table_adtl_cnt = 63;
+  t->instr_cnt = 0;
+
+  fd_memset( base_txn->payload, '\x01', 1UL+64UL+32UL );
+  base_txn->payload_sz = 1UL+64UL+32UL;
+
+  fd_pack_t * pack = fd_pack_join( fd_pack_new( _mem, depth, 0UL, 2UL, limits, NULL, 0UL, rng ) );
+  ulong k = 0UL;
+  long insert_time = -fd_log_wallclock();
+  for( ulong i=0UL; i<depth; i++ ) {
+    fd_txn_e_t * slot      = fd_pack_insert_txn_init( pack );
+    fd_txn_p_copy( slot->txnp, base_txn );
+    /* Change signature */
+    FD_STORE( ulong, slot->txnp->payload+1UL, k );    k += 6262324777788087467UL;
+    for( ulong j=0UL; j<63UL; j++ ) {
+      FD_STORE( ulong, slot->alt_accts[j].b+ 0UL, k ); k += 6262324777788087467UL;
+      FD_STORE( ulong, slot->alt_accts[j].b+ 8UL, k ); k += 6262324777788087467UL;
+      FD_STORE( ulong, slot->alt_accts[j].b+16UL, k ); k += 6262324777788087467UL;
+      FD_STORE( ulong, slot->alt_accts[j].b+24UL, k ); k += 6262324777788087467UL;
+    }
+    ulong _del[1] = { 0UL };
+    FD_TEST( FD_PACK_INSERT_ACCEPT_NONVOTE_ADD==fd_pack_insert_txn_fini( pack, slot, 10UL, _del ) );
+    FD_TEST( *_del==0UL );
+  }
+  insert_time += fd_log_wallclock();
+  FD_LOG_NOTICE(( "INSERT: %8li ns\t%2.3f ns/txn", insert_time, (double)insert_time/(double)depth ));
+  long expire_time = -fd_log_wallclock();
+  FD_TEST( depth==fd_pack_expire_before( pack, 11UL ) );
+  expire_time += fd_log_wallclock();
+  FD_LOG_NOTICE(( "EXPIRE: %8li ns\t%2.3f ns/txn", expire_time, (double)expire_time/(double)depth ));
+
+  fd_wksp_free_laddr( _mem );
+  fd_wksp_delete_anon( wksp );
+}
+
 
 void heap_overflow_test( void ) {
   FD_LOG_NOTICE(( "TEST HEAP OVERFLOW" ));
@@ -2307,6 +2377,7 @@ main( int     argc,
     performance_test( extra_benchmark );
     performance_test2();
     performance_end_block();
+    performance_expire();
   }
 
   fd_rng_delete( fd_rng_leave( rng ) );
