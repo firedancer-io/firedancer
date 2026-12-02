@@ -1,15 +1,15 @@
 #ifndef HEADER_fd_src_flamenco_alpenglow_fd_vote_queue_h
 #define HEADER_fd_src_flamenco_alpenglow_fd_vote_queue_h
 
-/* fd_vote_queue accumulates the lthash change of the footer vote
-   accounts a footer stores, hashing images FD_BLAKE3_XN_MAX per blake3
-   pass.  On a memo hit the prior image is not rehashed. */
+/* fd_vote_queue accumulates the LtHash change of the footer vote
+   accounts a footer stores, streaming data continuously through
+   fd_blake3_pipe_t. */
 
 #include "fd_footer_cache.h"
 #include "../accdb/fd_accdb.h"
 
-#define FD_VOTE_QUEUE_ALIGN     (64UL)
-#define FD_VOTE_QUEUE_FOOTPRINT (10560UL)
+#define FD_VOTE_QUEUE_ALIGN     (FD_BLAKE3_PIPE_ALIGN)
+#define FD_VOTE_QUEUE_FOOTPRINT (sizeof(fd_lthash_value_t) + FD_BLAKE3_PIPE_FOOTPRINT)
 
 struct fd_vote_queue;
 typedef struct fd_vote_queue fd_vote_queue_t;
@@ -23,8 +23,8 @@ fd_vote_queue_init( void * mem );
 
 /* fd_vote_queue_store records acc's change from its prior image to its
    new one.  memo (NULL for none) is the account's slot and takes the
-   new image.  Images in acc are hashed before return, so acc may be
-   released after. */
+   new image.  Any ephemeral pointers into acc are ingested before
+   return, so acc may be released immediately after. */
 
 void
 fd_vote_queue_store( fd_vote_queue_t *        q,

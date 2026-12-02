@@ -140,9 +140,7 @@ bench_lthash_seq( void ) {
   FD_LOG_NOTICE(( "Benchmarking lthash sequential API (128 byte input)" ));
   uchar out[ 2048 ] __attribute__((aligned(64)));
 
-  fd_blake3_t _sha[1];
-  fd_blake3_t * sha = fd_blake3_join( fd_blake3_new( _sha ) );
-  FD_TEST( sha );
+  fd_blake3_t sha[1];
 
   /* warmup */
   ulong iter_target = 1<<21UL;
@@ -160,8 +158,6 @@ bench_lthash_seq( void ) {
   FD_LOG_NOTICE(( "~%.2e hash/s; %f ns per hash",
                   (double)(((float)(iter))/((float)dt*1e-9f)),
                   (double)dt/(double)iter ));
-
-  fd_blake3_delete( fd_blake3_leave( sha ) );
 }
 
 int

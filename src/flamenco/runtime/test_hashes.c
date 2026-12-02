@@ -705,20 +705,21 @@ static void
 test_fd_hashes_account_lthash_xn( void ) {
   fd_rng_t _rng[1]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 1234U, 0UL ) );
 
-  static uchar             data[ FD_BLAKE3_XN_MAX ][ 10240 ];
-  static fd_lthash_value_t ref [ FD_BLAKE3_XN_MAX ];
-  static fd_lthash_value_t out [ FD_BLAKE3_XN_MAX ];
-  for( ulong iter=0UL; iter<2000UL; iter++ ) {
-    ulong               n = 1UL+fd_rng_ulong_roll( rng, FD_BLAKE3_XN_MAX );
-    uchar               pk[ FD_BLAKE3_XN_MAX ][ 32 ];
-    uchar               ow[ FD_BLAKE3_XN_MAX ][ 32 ];
-    ulong               la[ FD_BLAKE3_XN_MAX ];
-    int                 ex[ FD_BLAKE3_XN_MAX ];
-    ulong               dl[ FD_BLAKE3_XN_MAX ];
-    uchar const *       pkp[ FD_BLAKE3_XN_MAX ];
-    uchar const *       owp[ FD_BLAKE3_XN_MAX ];
-    uchar const *       dap[ FD_BLAKE3_XN_MAX ];
-    fd_lthash_value_t * o  [ FD_BLAKE3_XN_MAX ];
+  enum { XN_TEST_MAX = 32 };
+  static uchar             data[ XN_TEST_MAX ][ 10240 ];
+  static fd_lthash_value_t ref [ XN_TEST_MAX ];
+  static fd_lthash_value_t out [ XN_TEST_MAX ];
+  for( ulong iter=0UL; iter<500UL; iter++ ) {
+    ulong               n = 1UL+fd_rng_ulong_roll( rng, XN_TEST_MAX );
+    uchar               pk[ XN_TEST_MAX ][ 32 ];
+    uchar               ow[ XN_TEST_MAX ][ 32 ];
+    ulong               la[ XN_TEST_MAX ];
+    int                 ex[ XN_TEST_MAX ];
+    ulong               dl[ XN_TEST_MAX ];
+    uchar const *       pkp[ XN_TEST_MAX ];
+    uchar const *       owp[ XN_TEST_MAX ];
+    uchar const *       dap[ XN_TEST_MAX ];
+    fd_lthash_value_t * o  [ XN_TEST_MAX ];
     for( ulong i=0UL; i<n; i++ ) {
       rand_account( rng, pk[ i ], ow[ i ], la+i, ex+i, data[ i ], dl+i );
       if( i && fd_rng_uint_roll( rng, 2U ) ) memcpy( pk[ i ], pk[ i-1UL ], 32UL ); /* pre/post of one account */

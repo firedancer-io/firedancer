@@ -3,156 +3,51 @@
 
 #include "../fd_ballet_base.h"
 
-/* fd_blake3 provides APIs for BLAKE3 hashing of messages.
+/* fd_blake3 provides APIs for BLAKE3 hashing and 2048-byte XOF (LtHash)
+   expansion.
 
    The BLAKE3 specification is available here:
    https://github.com/BLAKE3-team/BLAKE3-specs/blob/master/blake3.pdf
 
    ### High-level overview
 
-   fd_blake3 provides the "hash" mode of BLAKE3 with variable size
-   output.  Keyed hashing and key derivation are not supported.  For
-   hashes with more than 1024 bytes of input data, uses SIMD parallelism
-   depending on hardware capabilities.  For smaller message sizes, use
-   the batch API to process multiple independent inputs in parallel.
+   fd_blake3 provides the "hash" mode of BLAKE3 with 32-byte digest or
+   2048-byte XOF (LtHash) output.  Keyed hashing and key derivation are
+   not supported.
 
-   ### Usage (simple)
+   Two APIs are provided over the same underlying SIMD compression and
+   XOF kernels:
 
-     fd_blake3_t hasher[1];
-     fd_blake3_init( hasher );
-     fd_blake3_append( hasher, data, sz );
-     uchar hash[ 32 ];
-     fd_blake3_fini( hasher, hash );
+   1. Single-message API:
+      - One-shot: fd_blake3_hash / fd_blake3_hash_2048
+      - Streaming: fd_blake3_{init,append,fini,fini_2048}
 
-   ### Usage (batched)
+   2. Pipelined multi-message API (fd_blake3_pipe_t):
+      Continuously weaves messages of arbitrary sizes (0 bytes to 2 TiB)
+      and their internal Merkle tree nodes in and out of all available
+      SIMD lanes (16 on AVX-512, 8 on AVX2, 4 on SVE2, 1 on SSE/ref).
+      Unlike an all-or-nothing batch API, when any lane finishes a short
+      chunk or 1-block parent node, a new chunk or parent node is
+      immediately woven into that lane while longer chunks continue
+      uninterrupted in the remaining lanes.
 
-     ... TODO ...
-
-   ### Hash Construction
-
-   The "core" of BLAKE3 is an add-rotate-xor compression function with
-   a 512-bit state size.  This state is created from the following
-   896-bit input:
-
-   - 256-bit chaining value (optionally used to create a hash chain)
-   - 512-bit input data
-   -  64-bit counter
-   -  32-bit input data size
-   -  32-bit flags
-
-   The BLAKE3 hash is constructed purely by repeated invocation of the
-   compression function while mixing in input data and metadata.
-
-   At a high-level, there exist two phases: Compress, and expand.
-   The data dependencies of the compression phase form a hash tree,
-   ending in a 896-bit root input.  In the expand phase, the compression
-   function is repeatedly applied on the root input with increasing
-   counter values (each call producing 512-bit of final output data).
-
-   The compress phase is further divided into the chunk phase and the
-   tree phase.  In the chunk phase, each 8192-bit input is hashed to
-   a 256-bit output via serial calls to the compression function.
-   (Note that each chunk can be computed independently)
-
-   In the tree phase, the chunks are joined pairwise into a hash tree.
-
-   Figure 1 illustrates a BLAKE3 hash tree with a 2170 byte input
-   (34 blocks in{X} in three chunks), one branch node (b{Y}), the root
-   state (RS), and a 192 byte hash output (h{Z}). */
-
-     /*** Figure 1: BLAKE3 Hash Tree ******************************
-     *                                                            *
-     *          ┌────┐    ┌────┐    ┌────┐     ─┐                 *
-     *          │ h0 │    │ h1 │    │ h2 │      │                 *
-     *          └──▲─┘    └─▲──┘    └─▲──┘      ├─ Expand         *
-     *             │        │         │         │                 *
-     *             └───────┐│┌────────┘        ─┘                 *
-     *                     │││                                    *
-     *                    ┌┴┴┴─┐               ─┐                 *
-     *            ┌──────►│ RS ├───────┐        │                 *
-     *            │       └────┘       │        │                 *
-     *            │                    │        ├─ Compress Tree  *
-     *          ┌─┴──┐                 │        │                 *
-     *      ┌──►│ b0 │◄──┐             │        │                 *
-     *      │   └────┘   │             │       ─┘                 *
-     *      │            │             │                          *
-     *   ┌──┴───┐     ┌──┴───┐      ┌──┴───┐   ─┐                 *
-     *   │ in15 │     │ in31 │      │ in33 │    │                 *
-     *   └──▲───┘     └──▲───┘      └──▲───┘    │                 *
-     *      │            │             │        │                 *
-     *     ...          ...         ┌──┴───┐    │                 *
-     *      ▲            ▲          │ in32 │    │                 *
-     *      │            │          └──────┘    ├─ Compress Chunk *
-     *   ┌──┴───┐     ┌──┴───┐                  │                 *
-     *   │ in1  │     │ in17 │                  │                 *
-     *   └──▲───┘     └──▲───┘                  │                 *
-     *      │            │                      │                 *
-     *   ┌──┴───┐     ┌──┴───┐                  │                 *
-     *   │ in0  │     │ in16 │                  │                 *
-     *   └──────┘     └──────┘                 ─┘                 *
-     *                                                            *
-     **************************************************************/
-
-/* ### Implementation
-
-   fd_blake3 consists of three major parts:
-
-     (1) Hash state machines, which track the progress of hash
-         calculations and prepare operations to advance them;
-     (2) Schedulers, which accumulate batches of operations from state
-         machines, then send them to hash backends;
-     (3) Hash backends (SSE, AVX2, AVX512, SVE2) which work off a static
-         size vector of independent hash operations.
-
-   The goal is to maximize throughput.  The fastest backend usually is
-   the widest, creating a scheduling problem.  The scheduler should be
-   able to flexibly schedule operations in parallel without taking up
-   valuable time that could be used for hashing.
-
-   The simplest opportunity to parallelize is during chunk compression.
-   The bulk of the work is done in the chunk phase, independently for
-   each 1024 bytes of input data.  This is effective for inputs of size
-   (width*FD_CHUNK_SZ), i.e. >=8192 bytes of input for AVX2.
-
-   To accelerate processing of smaller inputs, a batch API is offered.
-   Batching allows the scheduler to process operations over multiple
-   independent messages at once. This has a significantly higher
-   scheduling overhead though.
-
-   It is worth noting that compression operations require a variable
-   amount of compression function calls.  (Recall that each call
-   processes 64 bytes of input data, but a chunk can have up to 1024
-   bytes of data)  fd_blake3 therefore has an internal clock that ticks
-   each time a hash backend processes a vector of blocks.  When a state
-   machine schedules an op with a 1024 byte input, it knows that the op
-   completes 16 ticks into the future. */
-
+      Supports both 32-byte digests and 2048-byte XOF outputs (with
+      optional fused LtHash uint16 add/sub accumulation), contiguous or
+      3-segment scatter-gather inputs (e.g. Solana accounts), and both
+      borrowed (zero-copy) and copied (ephemeral) input lifetimes. */
 
 /* Protocol constants *************************************************/
 
-/* FD_BLAKE3_BLOCK_SZ is the byte size of the inputs to the internal
-   compression function.  This is a protocol constant. */
-
-#define FD_BLAKE3_BLOCK_LG_SZ (6)
-#define FD_BLAKE3_BLOCK_SZ    (64UL)
-
-/* FD_BLAKE3_OUTCHAIN_SZ is the byte size of an "output chaining
-   value".  This is a protocol constant. */
+#define FD_BLAKE3_BLOCK_LG_SZ    (6)
+#define FD_BLAKE3_BLOCK_SZ       (64UL)
 
 #define FD_BLAKE3_OUTCHAIN_LG_SZ (5)
 #define FD_BLAKE3_OUTCHAIN_SZ    (32UL)
 
-/* FD_BLAKE3_CHUNK_SZ is the max number of input bytes of a leaf node.
-   This is a protocol constant.
-   (1<<FD_BLAKE3_CHUNK_LG_SZ)==FD_BLAKE3_CHUNK_SZ */
+#define FD_BLAKE3_CHUNK_LG_SZ    (10)
+#define FD_BLAKE3_CHUNK_SZ       (1024UL)
 
-#define FD_BLAKE3_CHUNK_LG_SZ (10)
-#define FD_BLAKE3_CHUNK_SZ    (1024UL)
-
-/* FD_BLAKE3_KEY_SZ is the byte size of the optional key in expanded
-   form.  This is a protocol constant. */
-
-#define FD_BLAKE3_KEY_SZ (32UL)
+#define FD_BLAKE3_KEY_SZ         (32UL)
 
 /* Implementation constants *******************************************/
 
@@ -165,107 +60,6 @@
 
 #define FD_BLAKE3_INPUT_MAX_SZ ((1UL<<(FD_BLAKE3_ROW_CNT-1UL))<<FD_BLAKE3_CHUNK_LG_SZ)
 
-/* FD_BLAKE3_COL_CNT is the max number of adjacent tree nodes to be
-   buffered per hash state.  Used for parallel processing.
-   (1<<FD_BLAKE3_COL_LG_CNT) == FD_BLAKE3_COL_CNT */
-
-#if FD_HAS_AVX512
-#define FD_BLAKE3_COL_LG_CNT ( 5UL)
-#define FD_BLAKE3_COL_CNT    (32UL)
-#elif FD_HAS_SVE2
-#define FD_BLAKE3_COL_LG_CNT ( 3UL)
-#define FD_BLAKE3_COL_CNT    ( 8UL)
-#else
-#define FD_BLAKE3_COL_LG_CNT ( 4UL)
-#define FD_BLAKE3_COL_CNT    (16UL)
-#endif
-
-/* FD_BLAKE3_{ALIGN,FOOTPRINT} describe the alignment and footprint needed
-   for a memory region to hold a fd_blake3_t.  ALIGN is a positive
-   integer power of 2.  FOOTPRINT is a multiple of align.  ALIGN is
-   recommended to be at least double cache line to mitigate various
-   kinds of false sharing.  These are provided to facilitate compile
-   time declarations. */
-
-#define FD_BLAKE3_ALIGN (128UL)
-
-/* A fd_blake3_t should be treated as an opaque handle of a blake3
-   calculation state.  (It technically isn't here facilitate compile
-   time declarations of fd_blake3_t memory.) */
-
-#define FD_BLAKE3_MAGIC (0xF17EDA2CEB1A4E30) /* FIREDANCE BLAKE3 V0 */
-
-/* Hash state machine *************************************************/
-
-/* fd_blake3_pos_t is a hash state machine.  The user should consider
-   this struct implementation-defined.  It prepares inputs to all
-   compression function calls.  It also tracks dependencies between
-   those calls.  For every fd_blake3_pos_t, there is a fd_blake3_buf_t.
-   Depending on input size, it may be able to prepare multiple ops that
-   can be worked on in parallel. */
-
-struct __attribute__((aligned(FD_BLAKE3_ALIGN))) fd_blake3_pos {
-
-  /* The tail and head arrays track the hash progress of each tree
-     layer.  head.uc[n] is the number of nodes buffered for that layer.
-     tail.uc[n] is the number of nodes already hashed into the next
-     layer.  The 32-byte "output chaining value" for that node is stored
-     in fd_blake3_buf_t.   */
-
-  /* This point is 128-byte aligned */
-
-  /* 32-byte aligned so the implementation can use vector accesses */
-  union { uchar uc[ 32 ] __attribute__((aligned(32))); } tail;
-  union { uchar uc[ 32 ] __attribute__((aligned(32))); } head;
-
-  /* leaf_idx is the number of leaf chunks processed so far.  All but
-     the last leaf chunk are of size FD_CHUNK_SZs.  live_cnt is the
-     number of nodes for which an output chaining value is buffered and
-     awaiting further processing.  next_tick keeps track of relative
-     time to inform scheduling when a batch of operations will complete.
-     layer is the tree layer that the scheduler will work on next. */
-
-  /* This point is 64-byte aligned */
-
-  ulong leaf_idx;
-  ulong live_cnt;
-  ulong next_tick;
-  uint  layer;
-  uchar _pad[4];
-
-  /* [input,input+input_sz) is the user-provided memory region
-     containing the hash input.  May be unaligned.  */
-
-  /* This point is 32-byte aligned */
-
-  uchar const * input;
-  ulong         input_sz;
-
-  /* magic==FD_BLAKE3_MAGIC (useful for debugging and detecting memory
-     corruption) */
-
-  ulong magic;
-
-};
-
-typedef struct fd_blake3_pos fd_blake3_pos_t;
-
-/* fd_blake3_buf_t contains intermediate results of hash tree
-   construction.  Internally, it is a table of output chaining values.
-   Each row contains a contiguous window of output chaining values for
-   the nodes at a specific tree layer.  Row 0 is the leaf layer. */
-
-union __attribute__((aligned(FD_BLAKE3_ALIGN))) fd_blake3_buf {
-
-  uchar slots[ FD_BLAKE3_ROW_CNT ][ FD_BLAKE3_COL_CNT ][ FD_BLAKE3_OUTCHAIN_SZ ];
-  uchar rows [ FD_BLAKE3_ROW_CNT ][ FD_BLAKE3_COL_CNT *  FD_BLAKE3_OUTCHAIN_SZ ];
-
-};
-
-typedef union fd_blake3_buf fd_blake3_buf_t;
-
-/* Simple API *********************************************************/
-
 #if FD_HAS_AVX512
 #define FD_BLAKE3_PARA_LG_MAX (4UL)
 #elif FD_HAS_AVX
@@ -275,85 +69,144 @@ typedef union fd_blake3_buf fd_blake3_buf_t;
 #else
 #define FD_BLAKE3_PARA_LG_MAX (0UL)
 #endif
-#define FD_BLAKE3_PARA_MAX (1<<FD_BLAKE3_PARA_LG_MAX)
+#define FD_BLAKE3_PARA_MAX (1UL<<FD_BLAKE3_PARA_LG_MAX)
 
 #define FD_BLAKE3_PRIVATE_LG_BUF_MAX (FD_BLAKE3_PARA_LG_MAX+FD_BLAKE3_CHUNK_LG_SZ)
 #define FD_BLAKE3_PRIVATE_BUF_MAX    (1UL<<FD_BLAKE3_PRIVATE_LG_BUF_MAX)
 
-struct fd_blake3 {
-  fd_blake3_buf_t buf;
-  uchar           block[ FD_BLAKE3_PRIVATE_BUF_MAX ];
-  fd_blake3_pos_t pos;
-  ulong           block_sz;
+/* Single-message streaming state *************************************/
+
+struct __attribute__((aligned(64))) fd_blake3 {
+  uint  cv_stack[ FD_BLAKE3_ROW_CNT * 8 ] __attribute__((aligned(64))); /* BLAKE3 Merkle CV stack (32 x 8 words) */
+  uchar buf     [ FD_BLAKE3_PRIVATE_BUF_MAX ] __attribute__((aligned(64))); /* buffered input bytes */
+  ulong chunk_idx;                                                          /* full chunks already committed to cv_stack */
+  ulong buf_sz;                                                             /* valid bytes in buf [0, PRIVATE_BUF_MAX] */
+  uint  cv_stack_len;                                                       /* number of CVs currently on cv_stack */
 };
 
 typedef struct fd_blake3 fd_blake3_t;
 
-#define FD_BLAKE3_FOOTPRINT (sizeof(fd_blake3_t))
+/* Pipelined multi-lane engine state **********************************/
+
+/* fd_blake3_lanes_t holds the Structure-of-Arrays SIMD lane state for
+   FD_BLAKE3_PARA_MAX concurrent BLAKE3 compression lanes.  Each row of
+   cv[w] is 64-byte aligned on AVX-512 (32-byte aligned on AVX2) so all
+   lanes load/store as aligned SIMD vectors while weaving a single lane
+   in or out costs only 8 scalar word accesses. */
+
+struct __attribute__((aligned(64))) fd_blake3_lanes {
+  uint          cv       [ 8 ][ FD_BLAKE3_PARA_MAX ]; /* SoA chaining value words */
+  uint          ctr_lo   [ FD_BLAKE3_PARA_MAX ];      /* low 32 bits of chunk counter */
+  uint          ctr_hi   [ FD_BLAKE3_PARA_MAX ];      /* high 32 bits of chunk counter */
+  uint          flags    [ FD_BLAKE3_PARA_MAX ];      /* per-lane block flags (CHUNK_START cleared after step 0) */
+  uint          end_flags[ FD_BLAKE3_PARA_MAX ];      /* extra flags ORed on final block (CHUNK_END / ROOT) */
+  uint          last_len [ FD_BLAKE3_PARA_MAX ];      /* byte length of final block in [0,64] */
+  uchar const * ptr      [ FD_BLAKE3_PARA_MAX ];      /* current 64-byte block pointer (advanced per step) */
+  uchar const * tail_ptr [ FD_BLAKE3_PARA_MAX ];      /* padded 64-byte final block pointer */
+};
+
+typedef struct fd_blake3_lanes fd_blake3_lanes_t;
+
+/* FD_BLAKE3_PIPE_TREE_MAX is the max number of multi-chunk (>1024 B)
+   messages tracked concurrently in a fd_blake3_pipe_t.  Single-chunk
+   messages (<=1024 B) occupy only a lane and require no tree slot. */
+
+#define FD_BLAKE3_PIPE_TREE_MAX ((FD_BLAKE3_PARA_MAX>1UL) ? (FD_BLAKE3_PARA_MAX>>1) : 1UL)
+
+/* fd_blake3_pipe_lane_t holds per-lane completion metadata paired with
+   fd_blake3_lanes_t. */
+
+struct fd_blake3_pipe_lane {
+  uchar *  out;            /* destination digest/XOF buffer (or NULL) */
+  ushort * acc;            /* destination LtHash uint16 accumulator (or NULL) */
+  uchar    kind;           /* FD_BLAKE3_LANE_* job type */
+  uchar    tree_idx;       /* owning pipe->tree[] slot (tree lanes) */
+  uchar    node_idx;       /* heap index in tree->sub_cv[] (1..31) */
+  uchar    root_len;       /* root block length in [1,64] (SINGLE_XOF) */
+  uint     root_flags : 4; /* root block flags (SINGLE_XOF) */
+  uint     sub        : 1; /* 1 to subtract from acc, 0 to add */
+};
+
+typedef struct fd_blake3_pipe_lane fd_blake3_pipe_lane_t;
+
+/* fd_blake3_pipe_tree_t tracks one multi-chunk (>1024 B) message in
+   flight inside fd_blake3_pipe_t.  Chunks are compressed in 16-leaf
+   mini-trees stored in heap order in sub_cv[1..31] (leaves at 16..31,
+   parent of (2p, 2p+1) at p); completed subtree CVs are folded onto
+   stack_cv following the BLAKE3 binary Merkle stack. */
+
+struct __attribute__((aligned(64))) fd_blake3_pipe_tree {
+  uint          stack_cv[ FD_BLAKE3_ROW_CNT * 8 ]; /* BLAKE3 Merkle CV stack (32 x 8 words) */
+  uint          sub_cv  [ 32 * 8 ];                /* 16-leaf mini-tree CVs in heap order [1..31] */
+
+  uchar         hdr[ 64 ];                         /* copied header segment (hdr_sz <= 64) */
+  uchar         ftr[ 128 ];                        /* copied footer segment (ftr_sz <= 128) */
+  uchar const * body;                              /* body segment pointer (zero-copy if borrowed) */
+  ulong         hdr_sz;                            /* header byte length */
+  ulong         body_sz;                           /* body byte length */
+  ulong         ftr_sz;                            /* footer byte length */
+  ulong         total_sz;                          /* hdr_sz + body_sz + ftr_sz */
+
+  uchar *       out;                               /* destination digest/XOF buffer (or NULL) */
+  ushort *      acc;                               /* destination LtHash uint16 accumulator (or NULL) */
+
+  ulong         total_chunks;                      /* ceil(total_sz / 1024) */
+  ulong         sub_base_chunk;                    /* first chunk index of current mini-tree */
+  uint          sub_leaf_cnt;                      /* leaves in current mini-tree (0..16; 0 = done) */
+  uint          sub_dispatched;                    /* mini-tree leaves dispatched to lanes so far */
+  uint          sub_in_flight;                     /* mini-tree leaves + parents currently in lanes */
+  uint          sub_done_mask;                     /* bitmask of completed sub_cv[] node indices */
+  uint          valid_parents;                     /* bitmask of internal parent nodes to compute */
+  uint          ready_parents;                     /* bitmask of parents with both children ready */
+  uint          stack_len;                         /* number of CVs currently on stack_cv */
+  uint          stack_merge_rem;                   /* pending top-of-stack parent merges */
+
+  uint          is_xof         : 1;                /* 1 for 2048 B XOF output, 0 for 32 B digest */
+  uint          sub            : 1;                /* 1 to subtract from acc, 0 to add */
+  uint          borrowed       : 1;                /* 1 if body stays valid until pipe flush */
+  uint          stack_merging  : 1;                /* 1 while a stack-merge lane is in flight */
+  uint          root_in_flight : 1;                /* 1 while the 32 B root lane is in flight */
+};
+
+typedef struct fd_blake3_pipe_tree fd_blake3_pipe_tree_t;
+
+#define FD_BLAKE3_PIPE_ALIGN (64UL)
+
+struct __attribute__((aligned(FD_BLAKE3_PIPE_ALIGN))) fd_blake3_pipe {
+  fd_blake3_lanes_t     lanes;                                                                  /* SoA SIMD lane registers */
+  uchar                 lane_rem [ FD_BLAKE3_PARA_MAX ] __attribute__((aligned(16)));           /* remaining blocks per lane (0xff = parked) */
+  uint                  active_lanes;                                                           /* bitmask of occupied lane[] slots */
+  uint                  active_trees;                                                           /* bitmask of occupied tree[] slots */
+  fd_blake3_pipe_lane_t lane     [ FD_BLAKE3_PARA_MAX ];                                        /* per-lane completion metadata */
+  uchar                 tail_buf [ FD_BLAKE3_PARA_MAX ][ FD_BLAKE3_BLOCK_SZ ] __attribute__((aligned(64))); /* padded partial tail / XOF root block */
+#if FD_HAS_AVX
+  uint                  xof_cv   [ 8 ][ FD_BLAKE3_PARA_MAX ]                  __attribute__((aligned(64))); /* staged XOF root CVs (SoA) */
+  uint                  xof_len  [ FD_BLAKE3_PARA_MAX ]                       __attribute__((aligned(64))); /* staged XOF root block lengths */
+  uint                  xof_flags[ FD_BLAKE3_PARA_MAX ]                       __attribute__((aligned(64))); /* staged XOF root flags */
+  uchar                 xof_msg  [ FD_BLAKE3_PARA_MAX ][ FD_BLAKE3_BLOCK_SZ ] __attribute__((aligned(64))); /* staged XOF root blocks */
+  ushort *              xof_acc;                                                                /* common accumulator for staged XOFs */
+  uint                  xof_sub_mask;                                                           /* bitmask of staged XOFs to subtract */
+  uint                  xof_cnt;                                                                /* number of staged XOFs (0..PARA_MAX-1) */
+#endif
+  uchar                 chunk_buf[ FD_BLAKE3_PARA_MAX ][ FD_BLAKE3_CHUNK_SZ ] __attribute__((aligned(64))); /* copied chunk buffer (ephemeral/segmented) */
+  fd_blake3_pipe_tree_t tree     [ FD_BLAKE3_PIPE_TREE_MAX ];                                   /* active multi-chunk message trees */
+};
+
+typedef struct fd_blake3_pipe fd_blake3_pipe_t;
+
+#define FD_BLAKE3_PIPE_FOOTPRINT (sizeof(fd_blake3_pipe_t))
 
 FD_PROTOTYPES_BEGIN
 
-/* fd_blake3_{align,footprint,new,join,leave,delete} usage is identical to
-   that of their fd_sha512 counterparts.  See ../sha512/fd_sha512.h */
-
-FD_FN_CONST ulong
-fd_blake3_align( void );
-
-FD_FN_CONST ulong
-fd_blake3_footprint( void );
-
-void *
-fd_blake3_new( void * shmem );
-
-fd_blake3_t *
-fd_blake3_join( void * shsha );
-
-void *
-fd_blake3_leave( fd_blake3_t * sha );
-
-void *
-fd_blake3_delete( void * shsha );
-
-/* fd_blake3_init starts a blake3 calculation.  sha is assumed to be a
-   current local join to a blake3 calculation state with no other
-   concurrent operation that would modify the state while this is
-   executing.  Any preexisting state for an in-progress or recently
-   completed calculation will be discarded.  Returns sha (on return, sha
-   will have the state of a new in-progress calculation). */
+/* Single-message API *************************************************/
 
 fd_blake3_t *
 fd_blake3_init( fd_blake3_t * sha );
-
-/* fd_blake3_append adds sz bytes locally pointed to by data an
-   in-progress blake3 calculation.  sha, data and sz are assumed to be
-   valid (i.e. sha is a current local join to a blake3 calculation state
-   with no other concurrent operations that would modify the state while
-   this is executing, data points to the first of the sz bytes and will
-   be unmodified while this is running with no interest retained after
-   return ... data==NULL is fine if sz==0).  Returns sha (on return, sha
-   will have the updated state of the in-progress calculation).
-
-   It does not matter how the user group data bytes for a blake3
-   calculation; the final hash will be identical.  It is preferable for
-   performance to try to append as many bytes as possible as a time
-   though.  It is also preferable for performance if sz is a multiple of
-   64 for all but the last append (it is also preferable if sz is less
-   than 56 for the last append). */
 
 fd_blake3_t *
 fd_blake3_append( fd_blake3_t * sha,
                   void const *  data,
                   ulong         sz );
-
-/* fd_blake3_fini finishes a a blake3 calculation.  sha and hash are
-   assumed to be valid (i.e. sha is a local join to a blake3 calculation
-   state that has an in-progress calculation with no other concurrent
-   operations that would modify the state while this is executing and
-   hash points to the first byte of a 32-byte memory region where the
-   result of the calculation should be stored).  Returns hash (on
-   return, there will be no calculation in-progress on sha and 32-byte
-   buffer pointed to by hash will be populated with the calculation
-   result). */
 
 void *
 fd_blake3_fini( fd_blake3_t * sha,
@@ -363,56 +216,89 @@ void *
 fd_blake3_fini_2048( fd_blake3_t * sha,
                      void *        hash );
 
-/* fd_blake3_fini_2048_xn is equivalent to fd_blake3_fini_2048( sha[i],
-   hash[i] ) for i in [0,n),  n<=FD_BLAKE3_XN_MAX, the states must be
-   distinct and no hash[i] may overlap another or a state. */
-
-#define FD_BLAKE3_XN_MAX (4UL)
-
-void
-fd_blake3_fini_2048_xn( ulong          n,
-                        fd_blake3_t ** sha,
-                        void **        hash );
-
 void *
 fd_blake3_hash( void const * data,
                 ulong        sz,
                 void *       hash );
 
-/* fd_blake3_lthash_batch{n} calculate a batch of n independent BLAKE3
-   hash operations with 2048 byte XOF output, and up to 1024 byte input.
-   The outputs are reduced down to a single value using 'LtHash'
-   group-add arithmetic.
+void *
+fd_blake3_hash_2048( void const * data,
+                     ulong        sz,
+                     void *       hash );
 
-   batch_data[i] gives a pointer to the input message and does not have
-   to be aligned.  batch_sz[i] gives the input size (in [0,1024]).  On
-   return, 2048 bytes of output are written to out_lthash.  batch_data,
-   batch_sz, and out_lthash are assumed to be 32-byte aligned for batch8
-   and 64-byte aligned for batch16.
+/* Pipelined multi-message API ****************************************/
 
-   Execution time is bound by the largest batch_sz[i] input. */
+/* fd_blake3_pipe_init initializes a pipelined BLAKE3 engine.  Returns
+   pipe.  Only touches control state (does not zero data buffers). */
 
-#if FD_HAS_AVX
+fd_blake3_pipe_t *
+fd_blake3_pipe_init( fd_blake3_pipe_t * pipe );
 
-void
-fd_blake3_lthash_batch8(
-    void const * batch_data[8],  /* align=32 ele_align=1 */
-    uint const   batch_sz  [8],  /* align=32 */
-    void *       out_lthash      /* align=32 */
-);
-
-#endif
-
-#if FD_HAS_AVX512
+/* fd_blake3_pipe_push_hash submits a contiguous message [data,data+sz)
+   for 32-byte BLAKE3 hashing into out (32 bytes, arbitrary alignment).
+   If borrowed==0, the caller may overwrite or free data immediately
+   after return.  If borrowed!=0, data must remain valid and unmodified
+   until fd_blake3_pipe_flush returns.  out must remain valid until
+   flush returns. */
 
 void
-fd_blake3_lthash_batch16(
-    void const * batch_data[16],  /* align=64 ele_align=1 */
-    uint const   batch_sz  [16],  /* align=64 */
-    void *       out_lthash       /* align=64 */
-);
+fd_blake3_pipe_push_hash( fd_blake3_pipe_t * pipe,
+                          void const *       data,
+                          ulong              sz,
+                          void *             out,
+                          int                borrowed );
 
-#endif
+/* fd_blake3_pipe_push_xof2048_3 submits a 3-segment message
+   (hdr[0..hdr_sz) || body[0..body_sz) || ftr[0..ftr_sz)) for 2048-byte
+   BLAKE3 XOF (LtHash) expansion.  hdr_sz must be <=64 and ftr_sz must
+   be <=128.  hdr and ftr are always copied on push; body follows
+   borrowed semantics.
+
+   Output behavior (either or both may be non-NULL):
+   - out != NULL: writes 2048 bytes of XOF output to out (align>=1).
+   - acc != NULL: adds (sub==0) or subtracts (sub!=0) the 1024 uint16
+     elements into acc (64-byte aligned, 2048 bytes).
+   out and acc must remain valid until fd_blake3_pipe_flush returns. */
+
+void
+fd_blake3_pipe_push_xof2048_3( fd_blake3_pipe_t * pipe,
+                               void const *       hdr,
+                               ulong              hdr_sz,
+                               void const *       body,
+                               ulong              body_sz,
+                               void const *       ftr,
+                               ulong              ftr_sz,
+                               void *             out,
+                               ushort *           acc,
+                               int                sub,
+                               int                borrowed );
+
+/* fd_blake3_pipe_push_xof2048 submits a contiguous message for
+   2048-byte XOF / LtHash output and/or accumulation. */
+
+void
+fd_blake3_pipe_push_xof2048( fd_blake3_pipe_t * pipe,
+                             void const *       data,
+                             ulong              sz,
+                             void *             out,
+                             ushort *           acc,
+                             int                sub,
+                             int                borrowed );
+
+/* fd_blake3_pipe_has_out returns 1 if any in-flight job in pipe will
+   write to `out`, 0 otherwise.  Useful when a caller wants to reuse an
+   output/memo buffer without flushing unnecessarily. */
+
+FD_FN_PURE int
+fd_blake3_pipe_has_out( fd_blake3_pipe_t const * pipe,
+                        void const *             out );
+
+/* fd_blake3_pipe_flush completes all in-flight messages and tree nodes.
+   On return, all submitted outputs and accumulators are complete and
+   pipe is empty and ready for reuse. */
+
+void
+fd_blake3_pipe_flush( fd_blake3_pipe_t * pipe );
 
 FD_PROTOTYPES_END
 

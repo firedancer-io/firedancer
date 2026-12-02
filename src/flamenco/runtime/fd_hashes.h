@@ -48,8 +48,9 @@ fd_hashes_account_lthash_simple( uchar const         pubkey[ static FD_HASH_FOOT
                                  fd_lthash_value_t * lthash_out );
 
 /* fd_hashes_account_lthash_xn computes the lthashes of n accounts
-   as n fd_hashes_account_lthash_simple calls would.  Outputs must not
-   overlap each other or any input.  n must be at most 4. */
+   as n fd_hashes_account_lthash_simple calls would, pipelining all
+   accounts across SIMD lanes regardless of size or count.  Outputs
+   must not overlap each other or any input. */
 
 void
 fd_hashes_account_lthash_xn( ulong                 n,
