@@ -1352,11 +1352,9 @@ telemetry = true
         # version, with regressions being common.  Therefore we recommend
         # leaving this option set to "auto".
         #
-        # In some cases where there is a high risk of kernel panics with
-        # xdp_zero_copy enabled, Firedancer will not allow xdp_zero_copy
-        # to be set to "true" and will error.  To carry on anyway even with
-        # a high risk of kernel panics, set this option to "force".  Using
-        # "force" is strongly discouraged.
+        # On drivers with known XDP bugs, xdp_zero_copy = "true" will
+        # error on startup.  Use "force" to override this check, at risk
+        # of crashing your system.
         #
         # If "auto" is in use for xdp_mode or native_bond, do not manually set
         # xdp_zero_copy to "true", and instead leave as either "auto" or "false".
