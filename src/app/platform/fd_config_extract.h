@@ -2,8 +2,18 @@
 #define HEADER_fd_src_app_platform_fd_config_extract_h
 
 #include "../../util/fd_util.h"
-#include "../../util/fd_bool_auto.h"
 #include "../../util/pod/fd_pod.h"
+
+/* Values fdctl_cfg_get_boolau stores: true/false and "auto" */
+#define FD_BOOLAU_FALSE (0)
+#define FD_BOOLAU_TRUE  (1)
+#define FD_BOOLAU_AUTO  (2)
+
+/* Values fdctl_cfg_get_boolaf stores: true/false, "auto" and "force" */
+#define FD_BOOLAF_FALSE (0)
+#define FD_BOOLAF_TRUE  (1)
+#define FD_BOOLAF_AUTO  (2)
+#define FD_BOOLAF_FORCE (3)
 
 FD_PROTOTYPES_BEGIN
 

@@ -1,6 +1,6 @@
 #include "fd_config_private.h"
+#include "../platform/fd_config_extract.h"
 #include "../../ballet/toml/fd_toml.h"
-#include "../../util/fd_bool_auto.h"
 
 #include <sys/wait.h>
 #include <unistd.h>
