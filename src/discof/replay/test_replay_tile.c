@@ -120,6 +120,7 @@ int mock_sched_fec_ingest_fn( fd_sched_t * s, fd_sched_fec_t * f ) {
 }
 ulong mock_sched_can_ingest_fn  ( fd_sched_t * s FD_PARAM_UNUSED ) { return mock_sched_capacity; }
 int   mock_sched_is_drained_fn  ( fd_sched_t * s FD_PARAM_UNUSED ) { return mock_sched_drained; }
+int   mock_sched_owes_poll_fn   ( fd_sched_t * s FD_PARAM_UNUSED ) { return 0; }
 void  mock_sched_abandon_fn     ( fd_sched_t * s FD_PARAM_UNUSED, ulong i, int invalid FD_PARAM_UNUSED ) {
   mock_sched_abandon_cnt++;
   mock_sched_abandon_idx = i;
@@ -181,6 +182,7 @@ mock_sched_get_txn_info_fn( fd_sched_t * s FD_PARAM_UNUSED,
 #define fd_sched_fec_ingest        mock_sched_fec_ingest_fn
 #define fd_sched_can_ingest_cnt    mock_sched_can_ingest_fn
 #define fd_sched_is_drained        mock_sched_is_drained_fn
+#define fd_sched_owes_poll         mock_sched_owes_poll_fn
 #define fd_sched_block_abandon     mock_sched_abandon_fn
 #define fd_sched_cancel            mock_sched_cancel_fn
 #define fd_sched_block_is_discarded mock_sched_is_discarded_fn
@@ -278,6 +280,7 @@ mock_runtime_block_execute_prepare_fn( fd_banks_t *         banks FD_PARAM_UNUSE
 #define fd_txncache_attach_child             mock_txncache_attach_child_fn
 #define fd_progcache_attach_child            mock_progcache_attach_child_fn
 #define fd_accdb_attach_child                mock_accdb_attach_child_fn
+#define fd_accdb_requests_pending(a)         ( (a) ? (fd_accdb_requests_pending)(a) : 0 )
 #define fd_txncache_cancel_fork(tc,f)        ((void)(tc),(void)(f))
 #define fd_progcache_cancel_fork(c,f)        ((void)(c),(void)(f))
 #define fd_accdb_purge(a,f)                  ((void)(a),(void)(f))
@@ -4291,9 +4294,9 @@ test_ag_leader_fec_not_gated( fd_wksp_t * wksp ) {
   mock_sched_drained   = 0;
   mock_sched_lane_wait = 1; /* and every lane is taken */
 
-  /* Another block's FEC 0 waits. */
+  /* Another block's FEC 0 waits, blocked on sched capacity. */
   fd_hash_t mr9 = { .ul = { 9001UL } };
-  FD_TEST( deliver_rotor_fec( ctx, 9UL, 0U, 1UL, &id1, &mr9, 0, 0 )==1 );
+  FD_TEST( deliver_rotor_fec( ctx, 9UL, 0U, 1UL, &id1, &mr9, 0, 0 )==2 );
   mock_sched_capacity = ULONG_MAX;
   FD_TEST( deliver_rotor_fec( ctx, 9UL, 0U, 1UL, &id1, &mr9, 0, 0 )==1 );
   mock_sched_capacity = 0UL;

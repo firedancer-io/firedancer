@@ -554,6 +554,13 @@ ulong
 fd_rdisp_get_next_ready( fd_rdisp_t           * disp,
                          FD_RDISP_BLOCK_TAG_T   schedule_block );
 
+/* fd_rdisp_has_next_ready returns 1 if fd_rdisp_get_next_ready would
+   return a transaction or pseudo-transaction for schedule_block right
+   now, 0 otherwise.  It changes no state. */
+int
+fd_rdisp_has_next_ready( fd_rdisp_t const *     disp,
+                         FD_RDISP_BLOCK_TAG_T   schedule_block );
+
 /* fd_rdisp_complete_txn notifies the dispatcher that the specified
    transaction or pseudo-transaction (which must have been in the
    DISPATCHED state) has completed.  Logs warning and returns on error
