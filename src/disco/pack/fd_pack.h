@@ -671,6 +671,11 @@ void const * fd_pack_peek_bundle_meta( fd_pack_t const * pack );
    bundles.  pack must be a valid local join. */
 void fd_pack_set_initializer_bundles_ready( fd_pack_t * pack );
 
+/* fd_pack_initializer_bundle_pending returns 1 if the IB state machine
+   is [Pending], waiting on the rebate of a scheduled initializer
+   bundle, else 0.  pack must be a valid local join. */
+int fd_pack_initializer_bundle_pending( fd_pack_t const * pack );
+
 /* fd_pack_set_rotation_end_ns informs pack of the wallclock time when
    the current leader rotation ends, in ns.  Bundles that arrive later
    than this are treated as pre-rotation bundles for the subsequent
