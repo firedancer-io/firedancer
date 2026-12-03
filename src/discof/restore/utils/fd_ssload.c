@@ -297,7 +297,7 @@ blockhashes_recover( fd_blockhashes_t *                       blockhashes,
   fd_blockhash_sort_inplace( blockhashes->d.deque, age_cnt );
 
   for( ulong i=0UL; i<age_cnt; i++ ) {
-    fd_blockhash_map_idx_insert( blockhashes->map, i, blockhashes->d.deque );
+    fd_blockhash_map_idx_insert( blockhashes, i );
   }
 
   return 0;

@@ -151,13 +151,10 @@ test_sysvar_recent_hashes_holes( fd_wksp_t * wksp ) {
   FD_TEST( blockhashes );
   for( ulong i=0UL; i<span; i++ ) {
     if( IS_HOLE( i ) ) continue;
-    fd_blockhash_info_t * info = fd_blockhash_deq_push_tail_nocopy( blockhashes->d.deque );
-    fd_memset( info, 0, sizeof(fd_blockhash_info_t) );
-    info->hash.ul[0]             = 0x7EC5UL;
-    info->hash.ul[3]             = i;
+    fd_hash_t hash = { .ul = { 0x7EC5UL, 0UL, 0UL, i } };
+    fd_blockhash_info_t * info = fd_blockhashes_push_new( blockhashes, &hash );
     info->lamports_per_signature = 2000UL+i;
     info->hash_index             = i;
-    fd_blockhash_map_ele_insert( blockhashes->map, info, blockhashes->d.deque );
   }
 
   fd_sysvar_recent_hashes_init( env->bank, env->accdb, NULL );
