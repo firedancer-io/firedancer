@@ -1,0 +1,34 @@
+# EPYC 9554P, 64 cores / 128 CPUs (ci1, ci2, ci3).  Overrides bench.toml,
+# see toml_merge.py.  The 96 CPU layout (bench.epyc-9474f-96.toml) moved
+# CCD for CCD: this part has 8 CCDs of 8 cores (CPU 8k..8k+7, SMT +64)
+# where that one has 8 of 6, so every tile keeps its L3 neighbours.
+# pack, motor and the 8 execles share CCD 1 (8-13 + SMT 72-76), net:0
+# alone on CPU 122, shred:0 alone on core 4, benchg in SMT pairs.
+#
+# The map is positional and assumes this tile creation order (80 pinned
+# tiles, waker floats):
+#   netlnk:1 net:2 metric:1 diag:1 genesi:1 ipecho:1 gossvf:1 gossip:1
+#   shred:2 repair:1 replay:1 accdb:1 execrp:1 votor:1 quic:3 verify:42
+#   dedup:2 resolv:2 pack:1 execle:8 motor:1 sign:2 rpc:1 admin:1
+#   failov:1
+# and bench tiles bencho:1 benchg:10 benchs:8.  Check with
+#   firedancer-dev mem --config <merged toml> --json   (.tiles[].name)
+# If the order changes, tiles land on the wrong CPUs and tps falls ~10x.
+[layout]
+    quic_tile_count = 3
+    verify_tile_count = 42
+    resolv_tile_count = 2
+    dedup_tile_count = 2
+    affinity = "s0,122,s1,s0,s64,s1,s0,s64,s1,4,61,92,66,s0,69,2,3,67,53,27,28,29,32,33,34,35,36,37,40,41,42,43,44,45,48,49,50,51,93,96,97,98,99,100,101,104,105,106,107,108,109,112,113,114,115,56,57,117,120,121,65,16,60,123,91,8,9,73,10,74,11,75,12,76,13,5,s1,s0,s64,s64"
+[tiles]
+    [tiles.shred]
+        shred_cache_size_mib = 2048
+    [tiles.rserve]
+        enabled = false
+[development]
+    [development.bench]
+        benchg_tile_count = 10
+        benchs_tile_count = 8
+        affinity = "s1,20,84,21,85,24,88,25,89,52,116,17,81,18,82,19,83,26,90"
+        max_cost_per_block = 2000000000
+        max_shreds_per_block = 524288
