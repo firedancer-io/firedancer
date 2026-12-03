@@ -1,7 +1,7 @@
 #include "fd_auto_net.h"
+#include "../platform/fd_config_extract.h"
 #include "../platform/fd_sys_util.h"
 #include "commands/configure/fd_ethtool_ioctl.h"
-#include "../../util/fd_bool_auto.h"
 #include "../../disco/net/fd_linux_bond.h"
 #include "../../disco/net/fd_net_tile.h"
 #include "../../disco/net/iavf/fd_iavf.h"
