@@ -1728,6 +1728,7 @@ static void
 fork_list_append( fd_accdb_t *            accdb,
                   fd_accdb_fork_shmem_t * fork,
                   uint                    acc_idx ) {
+  fd_accdb_chunk_t * fresh = NULL;
   for(;;) {
     uint head = FD_VOLATILE_CONST( fork->chunk_head );
     if( FD_LIKELY( head!=UINT_MAX ) ) {
@@ -1735,22 +1736,24 @@ fork_list_append( fd_accdb_t *            accdb,
       uint slot = FD_ATOMIC_FETCH_AND_ADD( &chunk->cnt, 1U );
       if( FD_LIKELY( slot<FD_ACCDB_CHUNK_ACC_MAX ) ) {
         chunk->acc_idx[ FD_ACCDB_CHUNK_ACC_MAX-1UL-slot ] = acc_idx;
+        if( FD_UNLIKELY( fresh ) ) chunk_pool_release( accdb->chunk_pool, fresh );
         return;
       }
       if( FD_VOLATILE_CONST( fork->chunk_head )!=head ) continue;
     }
 
-    fd_accdb_chunk_t * fresh = chunk_pool_acquire( accdb->chunk_pool );
-    if( FD_UNLIKELY( !fresh ) ) FD_LOG_ERR(( "accounts database fork list chunk pool exhausted" ));
-    fresh->cnt  = 1U;
+    if( !fresh ) {
+      fresh = chunk_pool_acquire( accdb->chunk_pool );
+      if( FD_UNLIKELY( !fresh ) ) FD_LOG_ERR(( "accounts database fork list chunk pool exhausted" ));
+      fresh->cnt = 1U;
+      fresh->acc_idx[ FD_ACCDB_CHUNK_ACC_MAX-1UL ] = acc_idx;
+    }
     fresh->next = head;
-    fresh->acc_idx[ FD_ACCDB_CHUNK_ACC_MAX-1UL ] = acc_idx;
     uint fresh_idx = (uint)chunk_pool_idx( accdb->chunk_pool, fresh );
     if( FD_LIKELY( FD_ATOMIC_CAS( &fork->chunk_head, head, fresh_idx )==head ) ) {
       FD_ATOMIC_FETCH_AND_ADD( &accdb->shmem->shmetrics->chunks_used, 1UL );
       return;
     }
-    chunk_pool_release( accdb->chunk_pool, fresh );
   }
 }
 
