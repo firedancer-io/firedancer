@@ -3851,7 +3851,7 @@ message MetricsShredRegimeDurationNanos {
 }
 
 // Duration of one write to the account database file by compaction and writeback
-message MetricsAccdbAccountsDiskWriteDurationNanos {
+message MetricsAccdbDiskWriteDurationNanos {
   // [0, 1000) nanos
   uint64 b0 = 1;
   // [1000, 2683) nanos
@@ -3889,7 +3889,7 @@ message MetricsAccdbAccountsDiskWriteDurationNanos {
 }
 
 // Duration of one read from the account database file by compaction
-message MetricsAccdbAccountsDiskReadDurationNanos {
+message MetricsAccdbDiskReadDurationNanos {
   // [0, 1000) nanos
   uint64 b0 = 1;
   // [1000, 2683) nanos
@@ -11507,9 +11507,9 @@ message MetricsAccdb {
   // Fork list chunks the pool can hold
   uint64 chunk_capacity = 50;
   // Duration of one read from the account database file by compaction
-  MetricsAccdbAccountsDiskReadDurationNanos accounts_disk_read_duration_nanos = 51;
+  MetricsAccdbDiskReadDurationNanos disk_read_duration_nanos = 51;
   // Duration of one write to the account database file by compaction and writeback
-  MetricsAccdbAccountsDiskWriteDurationNanos accounts_disk_write_duration_nanos = 52;
+  MetricsAccdbDiskWriteDurationNanos disk_write_duration_nanos = 52;
 }
 
 // Metrics of one replay tile instance, one row per sweep

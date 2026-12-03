@@ -219,7 +219,7 @@
         },
         "chunk_used":                 { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Fork list chunks in use" },
         "chunk_capacity":             { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Fork list chunks the pool can hold" },
-        "accounts_disk_read_duration_nanos": {
+        "disk_read_duration_nanos": {
             "type": "Tuple",
             "description": "Duration of one read from the account database file by compaction",
             "fields": {
@@ -242,7 +242,7 @@
                 "sum": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Sum of samples (nanos)" }
             }
         },
-        "accounts_disk_write_duration_nanos": {
+        "disk_write_duration_nanos": {
             "type": "Tuple",
             "description": "Duration of one write to the account database file by compaction and writeback",
             "fields": {
