@@ -49,7 +49,26 @@ typedef struct {
   ulong bundle_id;   /* 0 if not part of a bundle */
   long  enq_tick;
   uchar sig_cnt;
+  uchar out_idx;
 } fd_verify_batch_txn_t;
+
+#define FD_VERIFY_OUT_MAX (8UL)
+
+static inline ulong
+fd_verify_dedup_route( uchar const * payload,
+                       ulong         payload_sz,
+                       ulong         seed,
+                       ulong         dedup_cnt ) {
+  if( FD_UNLIKELY( dedup_cnt<=1UL || payload_sz<17UL ) ) return 0UL;
+  ulong key = fd_ulong_hash( fd_ulong_load_8( payload+1UL ) ^ seed ) ^ fd_ulong_load_8( payload+payload_sz-8UL );
+  return fd_ulong_hash( key ) % dedup_cnt;
+}
+
+typedef struct {
+  ulong chunk0;
+  ulong wmark;
+  ulong chunk;
+} fd_verify_out_ctx_t;
 
 typedef struct {
   fd_ed25519_verifier_t * verifier;
@@ -87,11 +106,12 @@ typedef struct {
   fd_verify_in_ctx_t in[ 32 ];
 
   fd_wksp_t * out_mem;
-  ulong       out_chunk0;
-  ulong       out_wmark;
-  ulong       out_chunk;
+  ulong       out_cnt;
+  ulong       cur_out;
+  fd_verify_out_ctx_t out[ FD_VERIFY_OUT_MAX ];
 
   ulong       hashmap_seed;
+  ulong       dedup_route_seed;
 
   struct {
     ulong verify_tile_result[ FD_METRICS_ENUM_VERIFY_RESULT_CNT ];
