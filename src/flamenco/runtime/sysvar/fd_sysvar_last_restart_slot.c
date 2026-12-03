@@ -40,12 +40,15 @@ fd_sysvar_last_restart_slot_derive( fd_bank_t const * bank ) {
   ulong slot = bank->f.slot;
   ulong last_restart_slot = 0UL;
 
-  for( ulong i=0UL; i<bank->f.hard_fork_cnt; i++ ) {
-    ulong hard_fork_slot = bank->f.hard_forks[ i ].slot;
+  fd_banks_t * banks = fd_bank_get_banks( bank );
+  fd_rwlock_read( &banks->hard_fork_lock );
+  for( ulong i=0UL; i<banks->hard_fork_cnt; i++ ) {
+    ulong hard_fork_slot = banks->hard_forks[ i ].slot;
     if( hard_fork_slot<=slot && hard_fork_slot>last_restart_slot ) {
       last_restart_slot = hard_fork_slot;
     }
   }
+  fd_rwlock_unread( &banks->hard_fork_lock );
 
   return last_restart_slot;
 }

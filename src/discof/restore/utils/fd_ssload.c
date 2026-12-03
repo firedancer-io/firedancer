@@ -411,13 +411,12 @@ fd_ssload_recover_apply( fd_snapshot_manifest_t * manifest,
       bank->f.cluster_type = FD_CLUSTER_UNKNOWN;
   }
 
-  /* Restore the hard fork list. */
-  bank->f.hard_fork_cnt = manifest->hard_fork_cnt;
-  if( FD_LIKELY( manifest->hard_fork_cnt ) ) {
-    for( ulong i=0UL; i<manifest->hard_fork_cnt; i++ ) {
-      bank->f.hard_forks[ i ] = manifest->hard_forks[ i ];
-    }
-  }
+  /* Replace the shared hard fork list, even if the manifest is empty. */
+  fd_banks_t * banks = fd_bank_get_banks( bank );
+  fd_rwlock_write( &banks->hard_fork_lock );
+  banks->hard_fork_cnt = manifest->hard_fork_cnt;
+  fd_memcpy( banks->hard_forks, manifest->hard_forks, manifest->hard_fork_cnt*sizeof(fd_hard_fork_t) );
+  fd_rwlock_unwrite( &banks->hard_fork_lock );
 
   /* snapin populates the root stake delegation cache directly from the
      account stream.  The manifest's primary stake delegations are

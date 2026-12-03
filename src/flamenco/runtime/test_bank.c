@@ -8,6 +8,7 @@
 #include "../rewards/fd_stake_rewards.h"
 #include "../stakes/test_stake_delegations_util.h"
 #include "sysvar/fd_sysvar_epoch_schedule.h"
+#include "sysvar/fd_sysvar_last_restart_slot.h"
 
 #include <stdlib.h> // ARM64: aligned_alloc(3)
 #include <sys/mman.h>
@@ -885,6 +886,7 @@ test_bank_clear( void * mem ) {
   fd_banks_t * banks = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 16UL, TEST_BANK_CACHE_CNT, 2048UL, 32768UL, 2048UL, 0, 7777UL ) );
   FD_TEST( banks );
 
+  FD_TEST( banks->hard_fork_cnt==0UL );
   fd_bank_t * root = fd_banks_init_bank( banks );
   FD_TEST( root );
   root->f.slot           = 100UL;
@@ -902,6 +904,15 @@ test_bank_clear( void * mem ) {
   child_B->f.slot = 102UL;
   fd_banks_mark_bank_frozen( child_B );
 
+  /* Even banks cloned before the schedule was populated see the same
+     forks, but only up to their own slot. */
+  banks->hard_forks[0] = (fd_hard_fork_t){ .slot = 100UL, .cnt = 1UL };
+  banks->hard_forks[1] = (fd_hard_fork_t){ .slot = 102UL, .cnt = 1UL };
+  banks->hard_fork_cnt = 2UL;
+  FD_TEST( fd_sysvar_last_restart_slot_derive( root    )==100UL );
+  FD_TEST( fd_sysvar_last_restart_slot_derive( child_A )==100UL );
+  FD_TEST( fd_sysvar_last_restart_slot_derive( child_B )==102UL );
+
   FD_TEST( fd_banks_pool_used_cnt( banks ) == 3UL );
 
   fd_banks_clear( banks );
@@ -916,7 +927,7 @@ test_bank_clear( void * mem ) {
   FD_TEST( new_root->f.capitalization == 0UL );
   FD_TEST( new_root->bank_seq == 1UL );
   new_root->f.slot = 200UL;
-  FD_TEST( new_root->f.slot == 200UL );
+  FD_TEST( fd_sysvar_last_restart_slot_derive( new_root )==0UL );
 
   fd_bank_t * new_child = fd_banks_new_bank( banks, new_root->idx, 0L, 0 );
   ulong new_child_idx = new_child->idx;

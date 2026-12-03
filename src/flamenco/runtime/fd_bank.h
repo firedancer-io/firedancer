@@ -317,8 +317,6 @@ struct fd_bank {
     ulong                  tips;
     ulong                  signature_count;
     fd_hash_t              poh;
-    ulong                  hard_fork_cnt;
-    fd_hard_fork_t         hard_forks[ FD_HARD_FORKS_MAX ]; /* never changes at runtime, required for snapshot creation */
     fd_hash_t              bank_hash;
     fd_hash_t              prev_bank_hash;
     fd_epoch_schedule_t    epoch_schedule;
@@ -399,8 +397,19 @@ struct fd_banks {
 
   ulong stake_delegations_offset;
   ulong vote_stakes_offset;
+
+  /* All forks use the same schedule.  Snapshot restore replaces it;
+     only the dev force-mismatch command modifies it during replay. */
+  fd_rwlock_t    hard_fork_lock;
+  ulong          hard_fork_cnt;
+  fd_hard_fork_t hard_forks[ FD_HARD_FORKS_MAX ];
 };
 typedef struct fd_banks fd_banks_t;
+
+static inline fd_banks_t *
+fd_bank_get_banks( fd_bank_t const * bank ) {
+  return fd_type_pun( (uchar *)bank - bank->banks_data_offset );
+}
 
 /* fd_bank_report_runtime_diffs returns the banks-wide runtime-events
    flag (set once at replay tile init) for a bank.  Callers use it to
@@ -408,8 +417,7 @@ typedef struct fd_banks fd_banks_t;
 
 static inline int
 fd_bank_report_runtime_diffs( fd_bank_t const * bank ) {
-  fd_banks_t const * banks_data = fd_type_pun_const( (uchar const *)bank - bank->banks_data_offset );
-  return banks_data->report_runtime_diffs;
+  return fd_bank_get_banks( bank )->report_runtime_diffs;
 }
 
 /* fd_bank_lthash_record appends pubkey to bank->lthash_rec.  The bank

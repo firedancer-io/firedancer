@@ -11,13 +11,15 @@ test_sysvar_last_restart_slot_bounds( void ) {
 
 static void
 test_sysvar_last_restart_slot_derive( void ) {
-  fd_bank_t bank[1] = {0};
+  struct { fd_banks_t banks; fd_bank_t bank; } fixture = {0};
+  fd_bank_t * bank = &fixture.bank;
+  bank->banks_data_offset = (ulong)bank - (ulong)&fixture.banks;
 
   bank->f.slot = 120UL;
-  bank->f.hard_fork_cnt = 3UL;
-  bank->f.hard_forks[0] = (fd_hard_fork_t) { .slot =  25UL };
-  bank->f.hard_forks[1] = (fd_hard_fork_t) { .slot = 250UL };
-  bank->f.hard_forks[2] = (fd_hard_fork_t) { .slot =  80UL };
+  fixture.banks.hard_fork_cnt = 3UL;
+  fixture.banks.hard_forks[0] = (fd_hard_fork_t) { .slot =  25UL };
+  fixture.banks.hard_forks[1] = (fd_hard_fork_t) { .slot = 250UL };
+  fixture.banks.hard_forks[2] = (fd_hard_fork_t) { .slot =  80UL };
 
   FD_TEST( fd_sysvar_last_restart_slot_derive( bank )==80UL );
 
@@ -30,7 +32,7 @@ test_sysvar_last_restart_slot_derive( void ) {
   bank->f.slot = 251UL;
   FD_TEST( fd_sysvar_last_restart_slot_derive( bank )==250UL );
 
-  bank->f.hard_fork_cnt = 0UL;
+  fixture.banks.hard_fork_cnt = 0UL;
   FD_TEST( fd_sysvar_last_restart_slot_derive( bank )==0UL );
 }
 

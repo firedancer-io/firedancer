@@ -11,11 +11,9 @@
    mismatch path (backtest ledger comparison, Alpenglow footer check,
    tower hard fork detection) is exercised for real.
 
-   Hard forks are carried in bank->f and copied from parent to child
-   when a bank becomes replayable, so the fork is appended to every live
-   bank with slot<T.  Descendants inherit it from there.  The shred
-   version is computed from the replay tile's private copy of the
-   snapshot hard forks, so it is unaffected. */
+   All banks use one hard fork schedule, so the fork is appended once.
+   The shred version uses the replay tile's private copy of the snapshot
+   hard forks and is unaffected. */
 
 #include "../../shared/fd_config.h"
 #include "../../shared/fd_action.h"
@@ -67,30 +65,6 @@ reconstruct_topo( config_t *   config,
   if( !selected->topo ) FD_LOG_ERR(( "Cannot recover topology for --topo %s", topo_name ));
 
   selected->topo( config );
-}
-
-static int
-bank_has_fork( fd_bank_t const * bank,
-               ulong             slot ) {
-  ulong cnt = fd_ulong_min( FD_VOLATILE_CONST( bank->f.hard_fork_cnt ), FD_HARD_FORKS_MAX );
-  for( ulong i=0UL; i<cnt; i++ ) {
-    if( FD_VOLATILE_CONST( bank->f.hard_forks[ i ].slot )==slot ) return 1;
-  }
-  return 0;
-}
-
-/* bank_add_fork appends the hard fork before publishing the new count,
-   so a concurrent reader sees either the old or the new list. */
-
-static void
-bank_add_fork( fd_bank_t * bank,
-               ulong       slot ) {
-  ulong cnt = FD_VOLATILE_CONST( bank->f.hard_fork_cnt );
-  if( FD_UNLIKELY( cnt>=FD_HARD_FORKS_MAX ) ) FD_LOG_ERR(( "bank for slot %lu already has %lu hard forks", bank->f.slot, cnt ));
-  bank->f.hard_forks[ cnt ].slot = slot;
-  bank->f.hard_forks[ cnt ].cnt  = 1UL;
-  FD_COMPILER_MFENCE();
-  FD_VOLATILE( bank->f.hard_fork_cnt ) = cnt+1UL;
 }
 
 /* max_replayed_slot returns the highest slot among replayable and
@@ -180,23 +154,39 @@ force_mismatch_cmd_fn( args_t *   args,
   fd_bank_t * pool     = fd_type_pun( (uchar *)banks + banks->pool_offset );
   ulong       bank_max = banks->max_total_banks;
 
-  /* Wait for the snapshot to load so there is a replayed slot to count
-     from, and to refuse a target that has already been replayed. */
-  ulong replayed;
-  while( !(replayed=max_replayed_slot( pool, bank_max )) ) FD_SPIN_PAUSE();
+  /* Replay marks the boot bank completed after the final manifest (or
+     genesis), so snapshot restore can no longer replace the schedule. */
+  for(;;) {
+    ulong root_idx = FD_VOLATILE_CONST( banks->root_idx );
+    if( root_idx!=ULONG_MAX && FD_VOLATILE_CONST( pool[ root_idx ].block_completed_nanos ) ) break;
+    FD_SPIN_PAUSE();
+  }
 
-  ulong target = args->force_mismatch.at_slot;
+  /* Check the target while excluding readers: a new bank crossing the
+     target cannot derive LastRestartSlot or finalize its hash before
+     the fork is visible. */
+  fd_rwlock_write( &banks->hard_fork_lock );
+  ulong replayed = max_replayed_slot( pool, bank_max );
+  ulong target   = args->force_mismatch.at_slot;
   if( args->force_mismatch.after ) target = replayed + args->force_mismatch.after;
   if( FD_UNLIKELY( target<=replayed ) ) {
+    fd_rwlock_unwrite( &banks->hard_fork_lock );
     FD_LOG_ERR(( "--at-slot %lu has already been replayed (highest replayed slot %lu)", target, replayed ));
   }
-  FD_LOG_NOTICE(( "highest replayed slot %lu, injecting hard fork at slot %lu", replayed, target ));
 
-  /* Keep every bank below the target carrying the fork until a block
-     crossing the target is replayed.  Rescanning repairs banks that
-     were cloned from a parent before it was patched (or rewritten by
-     the snapshot loader). */
-  ulong patched = 0UL;
+  ulong idx = 0UL;
+  while( idx<banks->hard_fork_cnt && banks->hard_forks[ idx ].slot!=target ) idx++;
+  if( idx==banks->hard_fork_cnt ) {
+    if( FD_UNLIKELY( idx>=FD_HARD_FORKS_MAX ) ) {
+      fd_rwlock_unwrite( &banks->hard_fork_lock );
+      FD_LOG_ERR(( "hard fork schedule is full (%lu entries)", idx ));
+    }
+    banks->hard_forks[ idx ] = (fd_hard_fork_t){ .slot=target, .cnt=1UL };
+    banks->hard_fork_cnt++;
+  }
+  fd_rwlock_unwrite( &banks->hard_fork_lock );
+  FD_LOG_NOTICE(( "highest replayed slot %lu, hard fork scheduled at slot %lu", replayed, target ));
+
   for(;;) {
     for( ulong i=0UL; i<bank_max; i++ ) {
       fd_bank_t * bank  = &pool[ i ];
@@ -204,28 +194,14 @@ force_mismatch_cmd_fn( args_t *   args,
       if( state!=FD_BANK_STATE_REPLAYABLE && state!=FD_BANK_STATE_FROZEN ) continue;
 
       ulong slot = FD_VOLATILE_CONST( bank->f.slot );
-      if( slot<target ) {
-        if( !bank_has_fork( bank, target ) ) { bank_add_fork( bank, target ); patched++; }
-        continue;
-      }
+      if( slot<target ) continue;
 
       /* Banks past the first crossing are judged by their ancestor. */
       ulong parent_slot = FD_VOLATILE_CONST( bank->f.parent_slot );
       if( parent_slot>=target ) continue;
 
-      if( FD_UNLIKELY( !bank_has_fork( bank, target ) ) ) {
-        if( state==FD_BANK_STATE_FROZEN ) {
-          FD_LOG_ERR(( "slot %lu (parent %lu) froze before the hard fork could be injected", slot, parent_slot ));
-        }
-        /* Cloned from an unpatched parent but still executing.  The
-           bank hash still picks up the fork when the bank freezes. */
-        FD_LOG_WARNING(( "slot %lu (parent %lu) is already replaying, injecting late", slot, parent_slot ));
-        bank_add_fork( bank, target );
-        patched++;
-      }
-
       ulong bank_seq = FD_VOLATILE_CONST( bank->bank_seq );
-      FD_LOG_NOTICE(( "slot %lu (parent %lu) replays with the hard fork (%lu banks patched), waiting for it to complete", slot, parent_slot, patched ));
+      FD_LOG_NOTICE(( "slot %lu (parent %lu) replays with the hard fork, waiting for it to complete", slot, parent_slot ));
       while( FD_VOLATILE_CONST( bank->state )==FD_BANK_STATE_REPLAYABLE && FD_VOLATILE_CONST( bank->bank_seq )==bank_seq ) FD_SPIN_PAUSE();
       state = FD_VOLATILE_CONST( bank->state );
       if( FD_UNLIKELY( FD_VOLATILE_CONST( bank->bank_seq )!=bank_seq || (state!=FD_BANK_STATE_FROZEN && state!=FD_BANK_STATE_DEAD) ) ) {
