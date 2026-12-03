@@ -7,6 +7,8 @@
 #define REPAIR_SIG_FEC (0UL)
 #define REPAIR_SIG_BLK (1UL)
 
+#define FD_RSERVE_SIGN_MAX (128UL)
+
 struct fd_repair_out_fec {
    ulong     slot;
    uint      fec_set_idx;

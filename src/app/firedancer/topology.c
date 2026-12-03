@@ -531,9 +531,9 @@ fd_topo_initialize( config_t * config ) {
 
   if( FD_LIKELY( rserve_enabled ) ) {
     /**/               fd_topob_link( topo, "rserve_net",    "net_rserve",    config->net.ingress_buffer_size,          FD_NET_MTU,                    1UL );
-    /**/               fd_topob_link( topo, "rserve_sign",   "rserve_sign",   128UL,                                    32UL,                          1UL );
-    /**/               fd_topob_link( topo, "sign_rserve",   "sign_rserve",   128UL,                                    sizeof(fd_ed25519_sig_t),      1UL );
-    /**/               fd_topob_link( topo, "repair_rserve",  "repair_rserve", 2048UL,                                   sizeof(fd_repair_out_blk_t),   1UL );
+    /**/               fd_topob_link( topo, "rserve_sign",   "rserve_sign",   FD_RSERVE_SIGN_MAX,                       32UL,                          1UL );
+    /**/               fd_topob_link( topo, "sign_rserve",   "sign_rserve",   FD_RSERVE_SIGN_MAX,                       sizeof(fd_ed25519_sig_t),      1UL );
+    /**/               fd_topob_link( topo, "repair_rserve", "repair_rserve", 2048UL,                                   sizeof(fd_repair_out_blk_t),   1UL );
   }
 
   if( FD_LIKELY( snapshots_enabled ) ) {
@@ -987,9 +987,9 @@ fd_topo_initialize( config_t * config ) {
   FOR(sign_tile_cnt-1UL) fd_topob_tile_in ( topo, "repair",  0UL,          "metric_in", "sign_repair",  i,            FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED   ); /* This link is polled because the signing requests are asynchronous */
 
   if( rserve_enabled ) {
-    /**/                 fd_topob_tile_in (   topo, "sign",    0UL,          "metric_in", "rserve_sign",  0UL,          FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED   );
+    /**/                 fd_topob_tile_in (   topo, "sign",    0UL,          "metric_in", "rserve_sign",  0UL,          FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED   );
     /**/                 fd_topob_tile_out(   topo, "rserve",  0UL,                       "rserve_sign",  0UL                                                  );
-    /**/                 fd_topob_tile_in (   topo, "rserve",  0UL,          "metric_in", "sign_rserve",  0UL,          FD_TOPOB_UNRELIABLE, FD_TOPOB_UNPOLLED );
+    /**/                 fd_topob_tile_in (   topo, "rserve",  0UL,          "metric_in", "sign_rserve",  0UL,          FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED   );
     /**/                 fd_topob_tile_out(   topo, "sign",    0UL,                       "sign_rserve",  0UL                                                  );
   }
 
