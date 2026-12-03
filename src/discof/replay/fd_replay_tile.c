@@ -1561,6 +1561,14 @@ construct_footer_certs( fd_replay_tile_t const * ctx,
 }
 
 static void
+leader_user_agent_init( fd_replay_tile_t * ctx,
+                        int                bundle_enabled,
+                        char const *       schedule_strategy ) {
+  FD_TEST( fd_cstr_printf_check( ctx->leader_user_agent, sizeof(ctx->leader_user_agent), &ctx->leader_user_agent_len,
+                                 "firedancer/v%s (%sscheduler:%s)", fd_version_cstr, bundle_enabled ? "jito; " : "", schedule_strategy ) );
+}
+
+static void
 publish_leader_footer( fd_replay_tile_t *        ctx,
                        fd_stem_context_t *       stem,
                        ulong                     slot,
@@ -2377,6 +2385,8 @@ process_motor_done( fd_replay_tile_t *                 ctx,
   fd_block_footer_t * footer = ctx->leader_footer;
   fd_memset( footer, 0, sizeof(fd_block_footer_t) );
   footer->block_producer_time_nanos = enforce_nanosecond_clock_bounds( ctx, ctx->leader_bank, (ulong)fd_clock_tile_now( ctx->clock ) );
+  footer->user_agent_len = ctx->leader_user_agent_len;
+  fd_memcpy( footer->user_agent, ctx->leader_user_agent, ctx->leader_user_agent_len );
 
   ulong migration_slot = fd_alpenglow_migration_slot( ctx->leader_bank, ctx->accdb );
   construct_footer_certs( ctx, ctx->leader_bank->f.slot, migration_slot, footer );
@@ -4607,6 +4617,10 @@ unprivileged_init( fd_topo_t const *      topo,
       FD_LOG_ERR(( "failed to initialize bundle crank gen" ));
     }
   }
+
+  /* The bundle tile runs whenever it is configured, even when the
+     crank above is off for want of a vote account. */
+  leader_user_agent_init( ctx, tile->replay.bundle.enabled, tile->replay.schedule_strategy );
 
   FD_TEST( tile->replay.enable_features_cnt<=sizeof(ctx->enable_features)/sizeof(ctx->enable_features[0]) );
   ctx->enable_features_cnt = tile->replay.enable_features_cnt;
