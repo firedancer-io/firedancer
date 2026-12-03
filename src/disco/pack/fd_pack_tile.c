@@ -30,7 +30,10 @@
 #define IN_KIND_REPLAY       (4UL)
 
 /* Minimum time between microblocks per execle.  Zero disables pacing. */
-#define MICROBLOCK_DURATION_NS  (0L)
+#define MICROBLOCK_DURATION_NS  (2000L) /* skip the fseq read until an execle can plausibly be done */
+
+/* Most passes in a row that skip input polling to drain a backlog */
+#define PACK_DRAIN_MAX (8UL)
 
 /* There are 151 accepted blockhashes.  The execle tile does the final
    check, but making this as precise as possible limits spam.  When we
@@ -354,6 +357,7 @@ typedef struct {
   ulong    execle_idle_bitset; /* bit i is 1 if we've observed *execle_current[i]==execle_expect[i] */
   int      use_consumed_cus;
   long     skip_cnt;
+  ulong    drain_cnt; /* consecutive passes that skipped input polling */
   ulong *  execle_current[ FD_PACK_MAX_EXECLE_TILES ];
   ulong    execle_expect[ FD_PACK_MAX_EXECLE_TILES  ];
   /* execle_ready_at[x] means don't check execle x until tickcount is at
@@ -737,7 +741,7 @@ publish_microblock( fd_pack_ctx_t *     ctx,
 static inline void
 after_credit( fd_pack_ctx_t *     ctx,
               fd_stem_context_t * stem,
-              int *               opt_poll_in FD_PARAM_UNUSED,
+              int *               opt_poll_in,
               int *               charge_busy ) {
   if( FD_UNLIKELY( (ctx->skip_cnt--)>0L ) ) return; /* It would take ages for this to hit LONG_MIN */
 
@@ -1000,13 +1004,24 @@ after_credit( fd_pack_ctx_t *     ctx,
       any_scheduled = 1;
       int is_bundle = !!(microblock_dst->txnp->flags & FD_TXN_P_FLAGS_BUNDLE);
       publish_microblock( ctx, stem, i, microblock_dst, schedule_cnt, now, now2 );
-      /* The next bundle may need a crank first, and the slot may have
-         ended or the pacer slowed down */
+      /* The next bundle may need a crank first, and the slot or an
+         auction may have ended or the pacer slowed down */
       if( FD_UNLIKELY( is_bundle ) ) break;
+      if( FD_UNLIKELY( ctx->slot_microblock_cnt>=ctx->slot_max_microblocks ) ) break;
       if( FD_UNLIKELY( fd_clock_tile_tickcount_to_wallclock( ctx->clock, now2 )>=ctx->slot_end_ns ) ) break;
+      if( FD_UNLIKELY( ctx->strategy==FD_PACK_STRATEGY_AUCTION && now<ctx->auction_final_start_tick &&
+                       ( now2>=ctx->auction_next_tick || now2>=ctx->auction_final_start_tick ) ) ) break;
       pacing_execle_cnt = (int)fd_ulong_min( fd_pack_pacing_enabled_bank_cnt( ctx->pacer, now2 ), execle_cnt );
     } else break;
   }
+
+  /* Drain a backlog before taking in more, while it drains (something
+     was scheduled this pass), and unless an initializer bundle waits on
+     its rebate, which arrives on an in.  Poll at least every
+     PACK_DRAIN_MAX passes for replay control and rebates. */
+  int drain = any_scheduled && fd_pack_avail_txn_cnt( ctx->pack )>64UL && !fd_pack_initializer_bundle_pending( ctx->pack );
+  ctx->drain_cnt = fd_ulong_if( drain && ctx->drain_cnt<PACK_DRAIN_MAX, ctx->drain_cnt+1UL, 0UL );
+  if( FD_LIKELY( ctx->drain_cnt ) ) *opt_poll_in = 0;
 
   update_metric_state( ctx, now, FD_PACK_METRIC_STATE_EXECLES,     any_ready     );
   update_metric_state( ctx, now, FD_PACK_METRIC_STATE_MICROBLOCKS, any_scheduled );
@@ -1659,6 +1674,7 @@ unprivileged_init( fd_topo_t const *      topo,
 
   ctx->execle_cnt       = tile->pack.execle_tile_count;
   ctx->skip_cnt         = 0L;
+  ctx->drain_cnt        = 0UL;
   ctx->execle_idle_bitset = fd_ulong_mask_lsb( (int)tile->pack.execle_tile_count );
   for( ulong i=0UL; i<tile->pack.execle_tile_count; i++ ) {
     ulong busy_obj_id = fd_pod_queryf_ulong( topo->props, ULONG_MAX, "execle_busy.%lu", i );
@@ -1755,8 +1771,9 @@ populate_allowed_fds( fd_topo_t const *      topo,
 }
 
 #define STEM_BURST (2UL)
+#define STEM_STICKY_POLL_MAX (4UL)
 
-#define STEM_LAZY  (128L*3000L)
+#define STEM_LAZY  (32000L)
 
 #define STEM_CALLBACK_CONTEXT_TYPE  fd_pack_ctx_t
 #define STEM_CALLBACK_CONTEXT_ALIGN alignof(fd_pack_ctx_t)
