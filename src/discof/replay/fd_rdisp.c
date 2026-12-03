@@ -97,8 +97,8 @@ FD_STATIC_ASSERT( MAX_ACCT_PER_TXN<=128UL, max_acct_per_txn );
    the comments about the hidden edge outgoing from node 7 in the DAG at
    the top of this file for an example.
    Because the max depth is 2^23-1, and each transaction can reference
-   128 accounts, the max accounts that can be referenced fits in 30
-   bits.
+   FD_TXN_ACCT_ADDR_MAX accounts, the max accounts that can be
+   referenced fits in 30 bits.
    The proper type would be something like
    typedef union {
      struct {
@@ -660,7 +660,8 @@ struct fd_rdisp {
   /* pool: an fd_pool, indexed [0, depth+1), with 0 being a sentinel */
   fd_rdisp_txn_t       * pool;
   fd_rdisp_unstaged_t  * unstaged; /* parallel to pool with additional info */
-  /* ptxn_pool: an fd_pool, also indexed [0, depth*128+1), with 0 as a
+  /* ptxn_pool: an fd_pool, also indexed
+     [0, depth*FD_RDISP_MAX_ACCT_PER_TXN+acct_extra+1), with 0 as a
      sentinel. */
   fd_rdisp_ptxn_t      * ptxn_pool;
   fd_rdisp_mq_t        * mq;

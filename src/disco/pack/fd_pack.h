@@ -102,6 +102,14 @@ struct fd_pack_limits {
      and rarely comes close to being hit in production, so we use a
      conservative estimate when packing to ensure we never hit it. */
   ulong max_allocated_data_per_block; /* in [1, 100,000,000 ] */
+
+  /* max_v1_account_locks is a consensus-critical limit on the number
+     of accounts a V1 transaction may lock.  This is increased from 64
+     to 96 when increase_tx_v1_account_lock_limit_96 is activated.
+     Before the feature activation, pack must not pack transactions
+     with more than 64 accounts.  Legacy and v0 transactions are always
+     limited to MAX_TX_ACCOUNT_LOCKS_V0. */
+  ulong max_v1_account_locks;        /* in [MAX_TX_ACCOUNT_LOCKS_V0, MAX_TX_ACCOUNT_LOCKS] */
 };
 typedef struct fd_pack_limits fd_pack_limits_t;
 
@@ -244,7 +252,7 @@ fd_pack_t * fd_pack_join( void * mem );
 
 /* For performance reasons, implement this here.  The offset is STATIC_ASSERTed
    in fd_pack.c. */
-#define FD_PACK_PENDING_TXN_CNT_OFF 72
+#define FD_PACK_PENDING_TXN_CNT_OFF 80
 FD_FN_PURE static inline ulong
 fd_pack_avail_txn_cnt( fd_pack_t const * pack ) {
   return *((ulong const *)((uchar const *)pack + FD_PACK_PENDING_TXN_CNT_OFF));
@@ -382,8 +390,8 @@ void fd_pack_get_pending_smallest( fd_pack_t * pack, fd_pack_smallest_t * opt_pe
       fd_pack_expire_before.
     * TOO_LARGE: the transaction requested too many CUs and would never
       be scheduled if it had been accepted.
-    * ACCOUNT_CNT: the transaction tried to load more than 64 account
-      addresses.
+    * ACCOUNT_CNT: the transaction tried to load more account addresses
+      than its version's account lock limit.
     * DUPLICATE_ACCT: the transaction included an account address twice
       in its list of account addresses to load.
     * ESTIMATION_FAIL: estimation of the transaction's compute cost and

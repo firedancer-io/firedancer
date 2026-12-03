@@ -83,7 +83,7 @@ typedef struct fd_pack_builtin_prog_cost fd_pack_builtin_prog_cost_t;
    non-signers consume 32 bytes and use 300 CUs.  That's 10.6 CUs/byte
    and 9.4 CUs/byte, respectively, so in general, writable signers are
    more efficient and we want to add as many as we can, up to the
-   limits of 12 signatures and 64 accounts.
+   limits of 12 signatures and 96 accounts.
 
    Finally, with any bytes that remain, we can add them to one of the
    instruction datas for 0.25 CUs/byte.
@@ -100,19 +100,19 @@ typedef struct fd_pack_builtin_prog_cost fd_pack_builtin_prog_cost_t;
      Recent blockhash                32                        0
      instr cnt + acct addr cnt        2                        0
      12 signatures                  768                    8,640
-     64 writable pubkeys          2,048                   19,200
+     96 writable pubkeys          3,072                   28,800
      cu limit config value            4                1,400,000
      loaded data config value         4                   16,384
      secp256k1 precompile header      4                        0
      16 secp256k1 sigs              177                  107,040
-     remaining bytes              1,049                        0
-     instr data cost                  0                      306
+     remaining bytes                 25                        0
+     instr data cost                  0                       50
    + ---------------------------------------------------------------
-                                  4,096                1,551,570
+                                  4,096                1,560,914
 
    One of the main take-aways from this is that the cost of a
    transaction easily fits in a uint. */
-#define FD_PACK_MAX_TXN_COST (1551570UL)
+#define FD_PACK_MAX_TXN_COST (1560914UL)
 FD_STATIC_ASSERT( FD_PACK_MAX_TXN_COST < (ulong)UINT_MAX, fd_pack_max_cost );
 
 /* Every transaction has at least a fee payer, a writable signer. */

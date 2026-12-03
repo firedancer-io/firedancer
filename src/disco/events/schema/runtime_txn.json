@@ -142,7 +142,7 @@
         "account_diffs": {
             "type": "Array",
             "description": "Per-account diffs for writable accounts that were modified",
-            "max_len": 64,
+            "max_len": 96,
             "element": {
                 "type": "Tuple",
                 "description": "Per-account diff entry",
@@ -165,13 +165,13 @@
         "writable_accounts": {
             "type": "Array",
             "description": "Every account the transaction locked as writable",
-            "max_len": 64,
+            "max_len": 96,
             "element": { "type": "Pubkey", "description": "Writable-locked account pubkey" }
         },
         "readonly_accounts": {
             "type": "Array",
             "description": "Every account the transaction locked as readonly, in account-order",
-            "max_len": 64,
+            "max_len": 96,
             "element": { "type": "Pubkey", "description": "Readonly-locked account pubkey" }
         },
         "program_ids": {

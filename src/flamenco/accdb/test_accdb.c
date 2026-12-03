@@ -1013,11 +1013,10 @@ test_mainnet_footprint( void ) {
   /* Mainnet-scale parameters:
      max_accounts                = 1.2B   (current mainnet account count)
      max_live_slots              = 4096   (generous unrooted slot window)
-     max_account_writes_per_slot = 321280 (FD_RUNTIME_MAX_WRITABLE_ACCOUNTS_PER_SLOT
-                                           from fd_cost_tracker.h)
+     max_account_writes_per_slot = 321280 (FD_RUNTIME_MAX_TXN_ACC_WRITES_PER_SLOT)
 
-     Derivation: pack the block with txns each having max writable
-     accounts (64) at minimum cost per txn:
+     Derivation: pack a 100M CU block with txns each having 64 writable
+     accounts at minimum cost per txn:
        min_cost = FD_PACK_COST_PER_SIGNATURE + 64*FD_WRITE_LOCK_UNITS
                 = 720 + 64*300 = 19920
        max_txns = floor(100000000 / 19920) = 5020

@@ -69,11 +69,28 @@
    signatures to 12. */
 #define FD_TXN_SIG_MAX (12UL)
 
-/* FD_TXN_ACCT_ADDR_MAX: The (inclusive) maximum number of account addresses
-   that a transaction can have.
+/* FD_TXN_ACCT_ADDR_MAX: The (inclusive) maximum number of account
+   addresses that a transaction can have, across all versions.
 
-   The account lock limit currently limits this to 64. */
-#define FD_TXN_ACCT_ADDR_MAX (64UL)
+   FD_TXN_ACCT_ADDR_MAX_V0: The (inclusive) maximum number of account
+   addresses that a legacy or V0 transaction can have, including the
+   addresses loaded from address lookup tables.  Before
+   increase_tx_v1_account_lock_limit_96 is activated V1 transaction are
+   also limited to this. */
+#define FD_TXN_ACCT_ADDR_MAX    (96UL)
+#define FD_TXN_ACCT_ADDR_MAX_V0 (64UL)
+
+/* FD_TXN_ALT_ADDR_MAX: The (inclusive) maximum number of account
+   addresses a transaction can load from address lookup tables.
+
+   Because only v0 transactions have ALTs and the fee payer is always
+   a static address, and the parser enforces that
+   acct_addr_cnt+addr_table_adtl_cnt <= FD_TXN_ACCT_ADDR_MAX_V0, this
+   is one less than FD_TXN_ACCT_ADDR_MAX_V0.
+
+   We have this distinct bound so that we can more tightly size
+   buffers that only hold addresses loaded from ALTs. */
+#define FD_TXN_ALT_ADDR_MAX (FD_TXN_ACCT_ADDR_MAX_V0-1UL)
 
 /* FD_TXN_ADDR_TABLE_LOOKUP_MAX: The (inclusive) maximum number of address
    tables that this transaction references.  This is a conservative bound:
@@ -139,7 +156,10 @@
 /* BEGIN Agave limits */
 
 /* Maximum number of accounts that a transaction may lock. */
-#define MAX_TX_ACCOUNT_LOCKS         (64UL)
+#define MAX_TX_ACCOUNT_LOCKS         (96UL)
+/* Maximum number of accounts that a v0 or legacy transaction may
+   lock. */
+#define MAX_TX_ACCOUNT_LOCKS_V0      (64UL)
 
 /* In the FD runtime, we've sized things assuming up to
    MAX_TX_ACCOUNT_LOCKS accounts per transaction. We rely on the txn
@@ -147,6 +167,7 @@
    validate_account_locks(). If the txn parser bumps the account limit,
    then we might overflow in the runtime. */
 FD_STATIC_ASSERT( MAX_TX_ACCOUNT_LOCKS==FD_TXN_ACCT_ADDR_MAX, num_accounts_per_txn );
+FD_STATIC_ASSERT( MAX_TX_ACCOUNT_LOCKS_V0==FD_TXN_ACCT_ADDR_MAX_V0, num_accounts_per_v0_txn );
 
 /* END Agave limits */
 
@@ -308,8 +329,8 @@ struct fd_txn {
 
   /* addr_table_adtl_cnt: The total number of account addresses summed across
      all the address lookup tables. addr_table_adtl_cnt in
-     [0, FD_TXN_ACCT_ADDR_MAX - acct_addr_cnt]. Since acct_addr_cnt > 0,
-     addr_table_adtl_cnt < 64. */
+     [0, FD_TXN_ACCT_ADDR_MAX_V0 - acct_addr_cnt]. Since acct_addr_cnt > 0,
+     addr_table_adtl_cnt <= FD_TXN_ALT_ADDR_MAX. */
   uchar      addr_table_adtl_cnt;
 
   uchar      _padding_reserved_1; /* explicit padding the compiler would have

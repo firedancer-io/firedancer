@@ -463,9 +463,22 @@ void txn_v1_correctness( void ) {
     FD_TEST( 0UL == fd_txn_parse( v1_buf, sz, out_buf, &counters ) );
   }
 
-  /* num_addr exceeds FD_TXN_ACCT_ADDR_MAX (64) */
+  /* num_addr above the legacy/V0 limit is valid for V1 up to FD_TXN_ACCT_ADDR_MAX */
   {
-    ulong sz = build_v1( v1_buf, 1, 0, 1, 0u, 65, ix1, 1 );
+    ulong sz = build_v1( v1_buf, 1, 0, 1, 0u, (uchar)(FD_TXN_ACCT_ADDR_MAX_V0+1UL), ix1, 1 );
+    counters = (fd_txn_parse_counters_t){0};
+    FD_TEST( fd_txn_parse( v1_buf, sz, out_buf, &counters ) );
+    FD_TEST( ((fd_txn_t *)out_buf)->acct_addr_cnt==FD_TXN_ACCT_ADDR_MAX_V0+1UL );
+
+    sz = build_v1( v1_buf, 1, 0, 1, 0u, (uchar)FD_TXN_ACCT_ADDR_MAX, ix1, 1 );
+    counters = (fd_txn_parse_counters_t){0};
+    FD_TEST( fd_txn_parse( v1_buf, sz, out_buf, &counters ) );
+    FD_TEST( ((fd_txn_t *)out_buf)->acct_addr_cnt==FD_TXN_ACCT_ADDR_MAX );
+  }
+
+  /* num_addr exceeds FD_TXN_ACCT_ADDR_MAX */
+  {
+    ulong sz = build_v1( v1_buf, 1, 0, 1, 0u, (uchar)(FD_TXN_ACCT_ADDR_MAX+1UL), ix1, 1 );
     counters = (fd_txn_parse_counters_t){0};
     FD_TEST( 0UL == fd_txn_parse( v1_buf, sz, out_buf, &counters ) );
   }

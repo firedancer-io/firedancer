@@ -62,7 +62,7 @@ delete_sched( fd_sched_t * sched ) {
    by a cache line or two with the machine target through the duplicate
    account checker. */
 #define TEST_SCHED_PER_SLOT_FOOTPRINT   (9586UL)
-#define TEST_SCHED_DEPTH_STEP_FOOTPRINT (745799680UL)
+#define TEST_SCHED_DEPTH_STEP_FOOTPRINT (1014235136UL)
 
 static void
 test_sched_footprint( void ) {
@@ -5333,7 +5333,7 @@ main( int     argc,
   fd_boot( &argc, &argv );
 
   char const * _page_sz = fd_env_strip_cmdline_cstr ( &argc, &argv, "--page-sz",  NULL, "gigantic"               );
-  ulong        page_cnt = fd_env_strip_cmdline_ulong( &argc, &argv, "--page-cnt", NULL, 2UL                      );
+  ulong        page_cnt = fd_env_strip_cmdline_ulong( &argc, &argv, "--page-cnt", NULL, 3UL                      );
   ulong        numa_idx = fd_env_strip_cmdline_ulong( &argc, &argv, "--numa-idx", NULL, fd_shmem_numa_idx( 0UL ) );
   test_wksp = fd_wksp_new_anonymous( fd_cstr_to_shmem_page_sz( _page_sz ), page_cnt, fd_shmem_cpu_idx( numa_idx ), "wksp", 0UL );
   FD_TEST( test_wksp );

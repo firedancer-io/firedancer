@@ -229,8 +229,8 @@ typedef struct fd_execrp_task_done_msg fd_execrp_task_done_msg_t;
 
 struct fd_execrp_result {
   union {
-    fd_lthash_value_t lthash;                                   /* LTHASH_SUB, LTHASH_ADD, REWARDS. */
-    fd_pubkey_t       alt_writable[ FD_TXN_ACCT_ADDR_MAX-1UL ]; /* TXN_EXEC.  alt_writable_cnt of these are valid. */
+    fd_lthash_value_t lthash;                              /* LTHASH_SUB, LTHASH_ADD, REWARDS. */
+    fd_pubkey_t       alt_writable[ FD_TXN_ALT_ADDR_MAX ]; /* TXN_EXEC.  alt_writable_cnt of these are valid. */
   };
 };
 typedef struct fd_execrp_result fd_execrp_result_t;

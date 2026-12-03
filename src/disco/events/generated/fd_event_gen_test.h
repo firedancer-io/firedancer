@@ -147,8 +147,8 @@ fd_event_runtime_txn_fill_max( fd_event_runtime_txn_t * msg ) {
   msg->cost_programs_execution = UINT_MAX;
   msg->cost_loaded_accounts_data_size = UINT_MAX;
   msg->cost_allocated_accounts_data_size = ULONG_MAX;
-  msg->account_diffs_cnt = 64UL;
-  for( ulong k=0UL; k<64UL; k++ ) {
+  msg->account_diffs_cnt = 96UL;
+  for( ulong k=0UL; k<96UL; k++ ) {
     fd_memset( msg->account_diffs[ k ].pubkey, 0xFF, 32UL );
     fd_memset( msg->account_diffs[ k ].owner, 0xFF, 32UL );
     fd_memset( msg->account_diffs[ k ].prev_owner, 0xFF, 32UL );
@@ -162,12 +162,12 @@ fd_event_runtime_txn_fill_max( fd_event_runtime_txn_t * msg ) {
     msg->account_diffs[ k ].is_new_vote = 1;
     msg->account_diffs[ k ].is_rm_vote = 1;
   }
-  msg->writable_accounts_cnt = 64UL;
-  for( ulong k=0UL; k<64UL; k++ ) {
+  msg->writable_accounts_cnt = 96UL;
+  for( ulong k=0UL; k<96UL; k++ ) {
     fd_memset( msg->writable_accounts[ k ], 0xFF, 32UL );
   }
-  msg->readonly_accounts_cnt = 64UL;
-  for( ulong k=0UL; k<64UL; k++ ) {
+  msg->readonly_accounts_cnt = 96UL;
+  for( ulong k=0UL; k<96UL; k++ ) {
     fd_memset( msg->readonly_accounts[ k ], 0xFF, 32UL );
   }
   msg->program_ids_cnt = 64UL;

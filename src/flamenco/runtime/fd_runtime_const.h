@@ -59,15 +59,16 @@ FD_PROTOTYPES_BEGIN
    (FD_SLOT_PARAMS_200MS_MAX_BLOCK_UNITS).  Clusters with a larger block
    cost limit (slower slots or [development.bench]) are not supported.
    A transaction with w writable accounts costs at least 720+300*w CUs
-   and carries at most 64 writable accounts.  Thus W writables need at
-   least ceil(W/64) transactions:
+   and carries at most MAX_TX_ACCOUNT_LOCKS (96) writable accounts.  Thus
+   W writables need at least ceil(W/96) transactions:
 
-     300*W + 720*ceil(W/64) <= 50000000
+     300*W + 720*ceil(W/96) <= 50000000
 
-   The largest solution is 160640: 2510 full 64-account transactions
-   cost 49999200 CUs.  A 160641st writable would cost 50000220 CUs. */
+   The largest solution is 162601: 1693 full 96-account transactions
+   cost 49977360 CUs, and one more with 73 writables brings the total to
+   49999980 CUs.  A 162602nd writable would cost 50000280 CUs. */
 
-#define FD_RUNTIME_MAX_TXN_ACC_WRITES_PER_SLOT (160640UL)
+#define FD_RUNTIME_MAX_TXN_ACC_WRITES_PER_SLOT (162601UL)
 
 /* With 100M stake accounts, ceil(100M/4096)=24415 partitions.
    Assuming uniform hashing, one partition has
@@ -80,7 +81,7 @@ FD_PROTOTYPES_BEGIN
    on the number of unique accounts that can be written to in a single
    slot.  The worst case can be defined by:
    1. Worst case number of writable accounts in a slot from worst-case
-      transactions.  This bound comes from the cost tracker: 160640.
+      transactions.  This bound comes from the cost tracker: 162601.
    2. During partitioned epoch rewards.  A reasonable upper bound is
       8192 accounts per stake partition since the odds of this happening
       are very very low.
@@ -113,11 +114,6 @@ FD_PROTOTYPES_BEGIN
    static asserts in those headers. */
 
 #define FD_RUNTIME_ACC_DATA_GROWTH_MAX_PER_TXN (2UL*FD_RUNTIME_ACC_SZ_MAX) /* 20MiB */
-
-/* FD_RUNTIME_WRITABLE_ACCOUNTS_MAX is the protocol level hardcoded
-   limit of writable accounts per transaction. */
-
-#define FD_RUNTIME_WRITABLE_ACCOUNTS_MAX (64UL)
 
 /* Genesis creation times for major Solana clusters */
 
@@ -230,7 +226,7 @@ FD_PROTOTYPES_BEGIN
                                                                    FD_TXN_INSTR_ACCT_MAX*sizeof(ulong) /* direct_account_pointers_in_program_input */),   \
                                                                    FD_RUNTIME_EBPF_HOST_ALIGN ))
 
-#define BPF_LOADER_SERIALIZATION_FOOTPRINT (FD_BPF_LOADER_INPUT_REGION_FOOTPRINT(64UL))
+#define BPF_LOADER_SERIALIZATION_FOOTPRINT (FD_BPF_LOADER_INPUT_REGION_FOOTPRINT(MAX_TX_ACCOUNT_LOCKS))
 
 #define FD_HARD_FORKS_MAX (64UL)
 

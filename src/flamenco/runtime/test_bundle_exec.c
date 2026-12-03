@@ -1,5 +1,6 @@
 #include "tests/fd_svm_mini.h"
 #include "fd_runtime.h"
+#include "fd_executor.h"
 #include "fd_bank.h"
 #include "fd_system_ids.h"
 #include "fd_alut.h"
@@ -1581,6 +1582,52 @@ test_inactive_stake_update( fd_svm_mini_t * mini ) {
   FD_LOG_NOTICE(( "test inactive stake update... ok" ));
 }
 
+static void
+test_v1_account_lock_limit( fd_svm_mini_t * mini ) {
+  setup_env( env, mini );
+
+  static fd_txn_p_t txnp[1];
+  fd_memset( txnp, 0, sizeof(txnp) );
+  env->txn_in.txn = txnp;
+
+  fd_txn_out_t * txn_out = &env->txn_out[0];
+  for( ulong i=0UL; i<MAX_TX_ACCOUNT_LOCKS; i++ ) {
+    fd_memset( txn_out->accounts.keys[ i ].uc, 0, sizeof(fd_pubkey_t) );
+    FD_STORE( ulong, txn_out->accounts.keys[ i ].uc, i+1UL );
+  }
+
+  struct {
+    uchar version;
+    ulong feature;
+    ulong cnt;
+    int   err;
+  } const cases[] = {
+    { FD_TXN_V1,      FD_FEATURE_DISABLED, MAX_TX_ACCOUNT_LOCKS_V0,     FD_RUNTIME_EXECUTE_SUCCESS                },
+    { FD_TXN_V1,      FD_FEATURE_DISABLED, MAX_TX_ACCOUNT_LOCKS_V0+1UL, FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
+    { FD_TXN_V1,      0UL,                 MAX_TX_ACCOUNT_LOCKS_V0+1UL, FD_RUNTIME_EXECUTE_SUCCESS                },
+    { FD_TXN_V1,      0UL,                 MAX_TX_ACCOUNT_LOCKS,         FD_RUNTIME_EXECUTE_SUCCESS                },
+    { FD_TXN_V1,      0UL,                 MAX_TX_ACCOUNT_LOCKS+1UL,     FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
+    { FD_TXN_V1,      TEST_CHILD_SLOT+1UL, MAX_TX_ACCOUNT_LOCKS_V0+1UL, FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
+    { FD_TXN_V0,      0UL,                 MAX_TX_ACCOUNT_LOCKS_V0,     FD_RUNTIME_EXECUTE_SUCCESS                },
+    { FD_TXN_V0,      0UL,                 MAX_TX_ACCOUNT_LOCKS_V0+1UL, FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
+    { FD_TXN_VLEGACY, 0UL,                 MAX_TX_ACCOUNT_LOCKS_V0+1UL, FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
+  };
+
+  for( ulong c=0UL; c<sizeof(cases)/sizeof(cases[0]); c++ ) {
+    TXN( txnp )->transaction_version = cases[c].version;
+    env->bank->f.features.increase_tx_v1_account_lock_limit_96 = cases[c].feature;
+    txn_out->accounts.cnt = (uchar)cases[c].cnt;
+    FD_TEST( fd_executor_validate_account_locks( env->bank, &env->txn_in, txn_out )==cases[c].err );
+  }
+
+  /* Duplicates past the old limit are still caught */
+  TXN( txnp )->transaction_version = FD_TXN_V1;
+  env->bank->f.features.increase_tx_v1_account_lock_limit_96 = 0UL;
+  txn_out->accounts.cnt = (uchar)MAX_TX_ACCOUNT_LOCKS;
+  txn_out->accounts.keys[ MAX_TX_ACCOUNT_LOCKS-1UL ] = txn_out->accounts.keys[ 0 ];
+  FD_TEST( fd_executor_validate_account_locks( env->bank, &env->txn_in, txn_out )==FD_RUNTIME_TXN_ERR_ACCOUNT_LOADED_TWICE );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -1591,6 +1638,7 @@ main( int     argc,
   test_execute_bundles( mini );
   test_cancel_bundle( mini );
   test_inactive_stake_update( mini );
+  test_v1_account_lock_limit( mini );
 
   FD_LOG_NOTICE(( "pass" ));
   fd_svm_test_halt( mini );

@@ -62,12 +62,13 @@ init_all( ulong pack_depth,
           ulong max_txn_per_microblock,
           pack_outcome_t * outcome     ) {
   fd_pack_limits_t limits[1] = { {
-    .max_cost_per_block        = FD_PACK_TEST_MAX_COST_PER_BLOCK,
-    .max_write_cost_per_acct   = FD_PACK_TEST_MAX_WRITE_COST_PER_ACCT,
-    .max_data_bytes_per_block  = MAX_DATA_PER_BLOCK,
-    .max_txn_per_microblock    = max_txn_per_microblock,
-    .max_microblocks_per_block = MAX_TEST_TXNS,
+    .max_cost_per_block           = FD_PACK_TEST_MAX_COST_PER_BLOCK,
+    .max_write_cost_per_acct      = FD_PACK_TEST_MAX_WRITE_COST_PER_ACCT,
+    .max_data_bytes_per_block     = MAX_DATA_PER_BLOCK,
+    .max_txn_per_microblock       = max_txn_per_microblock,
+    .max_microblocks_per_block    = MAX_TEST_TXNS,
     .max_allocated_data_per_block = FD_PACK_MAX_ALLOCATED_DATA_PER_BLOCK,
+    .max_v1_account_locks         = MAX_TX_ACCOUNT_LOCKS_V0,
   } };
   ulong footprint = fd_pack_footprint( pack_depth, 1UL, bank_tile_cnt, limits );
 
@@ -691,12 +692,13 @@ performance_test2( void ) {
   FD_LOG_NOTICE(( "TEST INDEPENDENT PERFORMANCE" ));
 
   fd_pack_limits_t limits[ 1 ] = { {
-      .max_cost_per_block        = 1000000000,
-      .max_write_cost_per_acct   = FD_PACK_TEST_MAX_WRITE_COST_PER_ACCT,
-      .max_data_bytes_per_block  = ULONG_MAX/2UL,
-      .max_txn_per_microblock    = MAX_TXN_PER_MICROBLOCK,
-      .max_microblocks_per_block = 10000000UL,
+      .max_cost_per_block           = 1000000000,
+      .max_write_cost_per_acct      = FD_PACK_TEST_MAX_WRITE_COST_PER_ACCT,
+      .max_data_bytes_per_block     = ULONG_MAX/2UL,
+      .max_txn_per_microblock       = MAX_TXN_PER_MICROBLOCK,
+      .max_microblocks_per_block    = 10000000UL,
       .max_allocated_data_per_block = FD_PACK_MAX_ALLOCATED_DATA_PER_BLOCK,
+      .max_v1_account_locks         = MAX_TX_ACCOUNT_LOCKS_V0,
   } };
   /* Make 1024 transaction with different fee payers, no instructions,
      no other accounts. */
@@ -798,12 +800,13 @@ void performance_test( int extra_bench ) {
 #define WARMUP    2UL
   for( ulong heap_sz=16UL; heap_sz<=max_heap_sz; heap_sz = fd_ulong_min( heap_sz*2UL, heap_sz+linear_inc ) ) {
     fd_pack_limits_t limits[ 1 ] = { {
-        .max_cost_per_block        = FD_PACK_TEST_MAX_COST_PER_BLOCK,
-        .max_write_cost_per_acct   = FD_PACK_TEST_MAX_WRITE_COST_PER_ACCT,
-        .max_data_bytes_per_block  = ULONG_MAX/2UL,
-        .max_txn_per_microblock    = 3UL,
-        .max_microblocks_per_block = heap_sz,
+        .max_cost_per_block           = FD_PACK_TEST_MAX_COST_PER_BLOCK,
+        .max_write_cost_per_acct      = FD_PACK_TEST_MAX_WRITE_COST_PER_ACCT,
+        .max_data_bytes_per_block     = ULONG_MAX/2UL,
+        .max_txn_per_microblock       = 3UL,
+        .max_microblocks_per_block    = heap_sz,
         .max_allocated_data_per_block = FD_PACK_MAX_ALLOCATED_DATA_PER_BLOCK,
+        .max_v1_account_locks         = MAX_TX_ACCOUNT_LOCKS_V0,
     } };
 
     ulong footprint = fd_pack_footprint( heap_sz, 0UL, 1UL, limits );
@@ -964,12 +967,13 @@ void performance_end_block( void ) {
   FD_LOG_NOTICE(( "TEST END BLOCK PERFORMANCE" ));
 
   fd_pack_limits_t limits[ 1 ] = { {
-    .max_cost_per_block          = 13UL*FD_PACK_TEST_MAX_COST_PER_BLOCK,
-      .max_write_cost_per_acct   = FD_PACK_TEST_MAX_WRITE_COST_PER_ACCT,
-      .max_data_bytes_per_block  = ULONG_MAX/2UL,
-      .max_txn_per_microblock    = MAX_TXN_PER_MICROBLOCK,
-      .max_microblocks_per_block = 16384UL,
+    .max_cost_per_block             = 13UL*FD_PACK_TEST_MAX_COST_PER_BLOCK,
+      .max_write_cost_per_acct      = FD_PACK_TEST_MAX_WRITE_COST_PER_ACCT,
+      .max_data_bytes_per_block     = ULONG_MAX/2UL,
+      .max_txn_per_microblock       = MAX_TXN_PER_MICROBLOCK,
+      .max_microblocks_per_block    = 16384UL,
       .max_allocated_data_per_block = FD_PACK_MAX_ALLOCATED_DATA_PER_BLOCK,
+      .max_v1_account_locks         = MAX_TX_ACCOUNT_LOCKS_V0,
   } };
   ulong footprint = fd_pack_footprint( 4096UL, 0UL, 8UL, limits );
   void * _mem = fd_wksp_alloc_laddr( wksp, fd_pack_align(), footprint, 4UL );
@@ -1028,12 +1032,13 @@ void performance_expire( void ) {
   FD_LOG_NOTICE(( "TEST EXPIRE PERFORMANCE" ));
 
   fd_pack_limits_t limits[ 1 ] = { {
-    .max_cost_per_block          = 13UL*FD_PACK_TEST_MAX_COST_PER_BLOCK,
-      .max_write_cost_per_acct   = FD_PACK_TEST_MAX_WRITE_COST_PER_ACCT,
-      .max_data_bytes_per_block  = ULONG_MAX/2UL,
-      .max_txn_per_microblock    = MAX_TXN_PER_MICROBLOCK,
-      .max_microblocks_per_block = 16384UL,
+    .max_cost_per_block             = 13UL*FD_PACK_TEST_MAX_COST_PER_BLOCK,
+      .max_write_cost_per_acct      = FD_PACK_TEST_MAX_WRITE_COST_PER_ACCT,
+      .max_data_bytes_per_block     = ULONG_MAX/2UL,
+      .max_txn_per_microblock       = MAX_TXN_PER_MICROBLOCK,
+      .max_microblocks_per_block    = 16384UL,
       .max_allocated_data_per_block = FD_PACK_MAX_ALLOCATED_DATA_PER_BLOCK,
+      .max_v1_account_locks         = MAX_TX_ACCOUNT_LOCKS_V0,
   } };
   ulong const depth = 65524UL;
   ulong footprint = fd_pack_footprint( depth, 0UL, 2UL, limits );
@@ -1446,7 +1451,7 @@ check_slot( fd_txn_e_t const * out,
      implementation that rounds up to a whole cache line passes the
      comparisons above. */
   for( ulong b=payload_sz; b<fd_ulong_min( payload_sz+64UL, FD_TPU_MTU ); b++ ) FD_TEST( out->txnp->payload[ b ]==COPY_OUT_CANARY );
-  for( ulong a=alt_cnt; a<fd_ulong_min( alt_cnt+2UL, FD_TXN_ACCT_ADDR_MAX ); a++ )
+  for( ulong a=alt_cnt; a<fd_ulong_min( alt_cnt+2UL, FD_TXN_ALT_ADDR_MAX ); a++ )
     for( ulong b=0UL; b<sizeof(fd_acct_addr_t); b++ ) FD_TEST( out->alt_accts[ a ].b[ b ]==COPY_OUT_CANARY );
 }
 
@@ -1514,6 +1519,36 @@ test_reject( void ) {
   txn->addr_table_adtl_cnt          = 56;
   FD_TEST( insert( i, pack )==FD_PACK_INSERT_REJECT_ACCOUNT_CNT );
 
+  /* 62 listed + fee payer + 2 programs = 65 accounts, one over the
+     legacy/V0 limit and the pre-activation V1 limit. */
+  char const * sixty_two = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  FD_TEST( strlen( sixty_two )==62UL );
+  i++;
+  make_transaction( i, 1000001U, 500U, 11.0, sixty_two, "", NULL, NULL );
+  txn = TXN( &txnp_scratch[ i ] );
+  txn->transaction_version = FD_TXN_V1;
+  FD_TEST( insert( i, pack )==FD_PACK_INSERT_REJECT_ACCOUNT_CNT );
+
+  fd_pack_limits_t v1_limits[1];
+  fd_pack_get_block_limits( pack, NULL, v1_limits );
+  v1_limits->max_cost_per_block      = fd_ulong_max( v1_limits->max_cost_per_block,      FD_PACK_MAX_COST_PER_BLOCK_LOWER_BOUND      );
+  v1_limits->max_write_cost_per_acct = fd_ulong_max( v1_limits->max_write_cost_per_acct, FD_PACK_MAX_WRITE_COST_PER_ACCT_LOWER_BOUND );
+  v1_limits->max_v1_account_locks    = MAX_TX_ACCOUNT_LOCKS;
+  fd_pack_set_block_limits( pack, v1_limits );
+
+  i++;
+  make_transaction( i, 1000001U, 500U, 11.0, sixty_two, "", NULL, NULL );
+  txn = TXN( &txnp_scratch[ i ] );
+  txn->transaction_version = FD_TXN_V1;
+  FD_TEST( insert( i, pack )==FD_PACK_INSERT_ACCEPT_NONVOTE_ADD );
+
+  i++;
+  make_transaction( i, 1000001U, 500U, 11.0, sixty_two, "", NULL, NULL );
+  FD_TEST( insert( i, pack )==FD_PACK_INSERT_REJECT_ACCOUNT_CNT );
+
+  v1_limits->max_v1_account_locks = MAX_TX_ACCOUNT_LOCKS_V0;
+  fd_pack_set_block_limits( pack, v1_limits );
+
   i++;
   make_transaction( i, 1000001U, 500U, 11.0, "A", "B", NULL, NULL );
   txn = TXN( &txnp_scratch[ i ] );
@@ -1540,12 +1575,13 @@ test_reject_blocklist( void ) {
   FD_LOG_NOTICE(( "TEST REJECT BLOCKLIST" ));
 
   fd_pack_limits_t limits[1] = { {
-    .max_cost_per_block        = FD_PACK_TEST_MAX_COST_PER_BLOCK,
-    .max_write_cost_per_acct   = FD_PACK_TEST_MAX_WRITE_COST_PER_ACCT,
-    .max_data_bytes_per_block  = MAX_DATA_PER_BLOCK,
-    .max_txn_per_microblock    = 128UL,
-    .max_microblocks_per_block = MAX_TEST_TXNS,
+    .max_cost_per_block           = FD_PACK_TEST_MAX_COST_PER_BLOCK,
+    .max_write_cost_per_acct      = FD_PACK_TEST_MAX_WRITE_COST_PER_ACCT,
+    .max_data_bytes_per_block     = MAX_DATA_PER_BLOCK,
+    .max_txn_per_microblock       = 128UL,
+    .max_microblocks_per_block    = MAX_TEST_TXNS,
     .max_allocated_data_per_block = FD_PACK_MAX_ALLOCATED_DATA_PER_BLOCK,
+    .max_v1_account_locks         = MAX_TX_ACCOUNT_LOCKS_V0,
   } };
   fd_acct_addr_t blocklist[ FD_PACK_ACCT_BLOCKLIST_MAX+1UL ];
 
@@ -2287,7 +2323,7 @@ test_next_auction( void ) {
 }
 
 /* BUNDLE_N in fd_pack.c */
-#define BUNDLE_ORDINAL_LIMIT (313721UL)
+#define BUNDLE_ORDINAL_LIMIT (311843UL)
 
 /* Inserts a bundle of cnt transactions with ids starting at id, and
    returns the signature of the middle one. */

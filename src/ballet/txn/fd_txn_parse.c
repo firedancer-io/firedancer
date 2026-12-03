@@ -251,7 +251,7 @@ fd_txn_parse_core( uchar const             * payload,
 
   ushort acct_addr_cnt = (ushort)0;
   READ_CHECKED_COMPACT_U16( bytes_consumed,                acct_addr_cnt,            i );     i+=bytes_consumed;
-  CHECK( (signature_cnt<=acct_addr_cnt) & (acct_addr_cnt<=FD_TXN_ACCT_ADDR_MAX) );
+  CHECK( (signature_cnt<=acct_addr_cnt) & (acct_addr_cnt<=FD_TXN_ACCT_ADDR_MAX_V0) );
   CHECK( (ulong)signature_cnt+(ulong)ro_unsigned_cnt<=(ulong)acct_addr_cnt );
 
   CHECK_LEFT( FD_TXN_ACCT_ADDR_SZ*acct_addr_cnt );   ulong acct_addr_off  =          i  ;     i+=FD_TXN_ACCT_ADDR_SZ*acct_addr_cnt;
@@ -340,8 +340,8 @@ fd_txn_parse_core( uchar const             * payload,
       READ_CHECKED_COMPACT_U16( bytes_consumed,            readonly_cnt,             i );     i+=bytes_consumed;
       CHECK_LEFT( readonly_cnt                  );   ulong readonly_off   =          i  ;     i+=readonly_cnt;
 
-      CHECK( writable_cnt<=FD_TXN_ACCT_ADDR_MAX-acct_addr_cnt ); /* implies <256 ... */
-      CHECK( readonly_cnt<=FD_TXN_ACCT_ADDR_MAX-acct_addr_cnt );
+      CHECK( writable_cnt<=FD_TXN_ACCT_ADDR_MAX_V0-acct_addr_cnt ); /* implies <256 ... */
+      CHECK( readonly_cnt<=FD_TXN_ACCT_ADDR_MAX_V0-acct_addr_cnt );
       CHECK( (ushort)1   <=writable_cnt+readonly_cnt          ); /* ... so the sum can't overflow */
       address_tables[ j ].addr_off      = (ushort)addr_off;
       address_tables[ j ].writable_cnt  = (uchar )writable_cnt;
@@ -357,7 +357,7 @@ fd_txn_parse_core( uchar const             * payload,
   /* Check for leftover bytes if out_sz_opt not specified. */
   CHECK( (payload_sz_opt!=NULL) | (i==original_payload_sz) );
 
-  CHECK( acct_addr_cnt+addr_table_adtl_cnt<=FD_TXN_ACCT_ADDR_MAX ); /* implies addr_table_adtl_cnt<256 */
+  CHECK( acct_addr_cnt+addr_table_adtl_cnt<=FD_TXN_ACCT_ADDR_MAX_V0 ); /* implies addr_table_adtl_cnt<256 */
 
   /* Final validation that all the account address indices are in range */
   CHECK( max_acct < acct_addr_cnt + addr_table_adtl_cnt );
