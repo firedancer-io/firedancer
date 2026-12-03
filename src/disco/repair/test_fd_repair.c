@@ -2824,7 +2824,7 @@ test_orphan_map_slot_mismatch( void ) {
 
 static int
 has_up( fd_repair_fec_t const * fec ) {
-  return fec->update_parent.new_parent_slot!=ULONG_MAX;
+  return fec->is_update_parent;
 }
 
 static void
@@ -3445,6 +3445,17 @@ test_up_rules( void ) {
   FD_TEST( invalidated( repair, 4UL ) );
   fd_repair_fini( repair );
 
+  /* A new parent slot of ULONG_MAX, then a valid UpdateParent. */
+
+  repair = setup();
+  up_blk( repair, 4UL, 2UL, &p2, 1U, ULONG_MAX, &root, 0x40 );
+  FD_TEST( invalidated( repair, 4UL ) );
+  fd_mr32_t u41 = hash( 0x41 ), u42 = hash( 0x42 );
+  last_dc ( repair, 4UL, 2UL, 1U, 1, &u41 );
+  shred_up( repair, 4UL, 2UL, 2U, 1, 0UL, &root, &u42 );
+  FD_TEST( invalidated( repair, 4UL ) && !eager_of( repair, 4UL )->init_fec_cnt && fd_repair_deque_empty( repair->reasm_deque ) );
+  fd_repair_fini( repair );
+
   /* The header's own parent, shred 0 first. */
 
   repair = setup();
@@ -3482,7 +3493,152 @@ test_up_rules( void ) {
   shred->data.parent_off = 2;
   shred->data.size       = (ushort)( FD_SHRED_DATA_HEADER_SZ+off );
   fd_repair_shred_insert( repair, shred, &m40, 0L );
+  FD_TEST( !invalidated( repair, 4UL ) && !eager_of( repair, 4UL )->init_fec_cnt && eager_of( repair, 4UL )->parent==fd_repair_blk_pool_idx_null( repair->blk_pool ) ); /* a bad header, see test_up_bad_header */
+  fd_repair_fini( repair );
+}
+
+/* shred0_hdr inserts shred 0 of slot with parent offset naming
+   parent_slot, whose payload is a block header naming (hdr_slot,
+   hdr_mr), under FEC set 0's merkle root fec0_mr. */
+
+static void
+shred0_hdr( fd_repair_t *     repair,
+            ulong             slot,
+            ulong             parent_slot,
+            ulong             hdr_slot,
+            fd_mr32_t const * hdr_mr,
+            fd_mr32_t const * fec0_mr ) {
+  uchar             buf[ FD_SHRED_MIN_SZ ] __attribute__((aligned(8UL))); memset( buf, 0, sizeof(buf) );
+  uchar             ser[ FD_BLOCK_MARKER_SER_MAX ];
+  fd_block_marker_t marker[1]; memset( marker, 0, sizeof(fd_block_marker_t) );
+  marker->kind                   = FD_BLOCK_MARKER_KIND_HEADER;
+  marker->header.parent_slot     = hdr_slot;
+  marker->header.parent_block_id = FD_LOAD( fd_hash_t, hdr_mr->uc );
+  ulong sz = fd_block_marker_ser( marker, ser );
+  memcpy( buf+FD_SHRED_DATA_HEADER_SZ, ser, sz );
+
+  fd_shred_t * shred = (fd_shred_t *)buf;
+  shred->variant         = fd_shred_variant( FD_SHRED_TYPE_MERKLE_DATA_CHAINED, 6 );
+  shred->slot            = slot;
+  shred->data.parent_off = (ushort)( slot-parent_slot );
+  shred->data.size       = (ushort)( FD_SHRED_DATA_HEADER_SZ+sz );
+  fd_repair_shred_insert( repair, shred, fec0_mr, 0L );
+}
+
+/* In the first slot of a leader window, a shred 0 without a block header
+   is part of the prefix an UpdateParent overrides: the eager blk waits
+   unlinked and replays from the UpdateParent.  Elsewhere, or for a
+   header naming a parent slot other than the parent offset's, the slot
+   is invalidated, as Agave's blockstore marks it dead. */
+
+static void
+test_up_bad_header( void ) {
+  fd_mr32_t root = hash( 0xEE ), m20 = hash( 0x20 ), m40 = hash( 0x40 ), m41 = hash( 0x41 ), m50 = hash( 0x50 );
+
+  /* Shred 0 is an entry batch, then an UpdateParent. */
+
+  fd_repair_t * repair = setup();
+  shred_up( repair, 4UL, 2UL, 0U, 0, 0UL, &root, &m40 );
+  fd_repair_blk_t const * e4 = eager_req( repair, 4UL );
+  FD_TEST( !invalidated( repair, 4UL ) && e4->eager && queued( repair, e4 ) );
+  FD_TEST( e4->parent==fd_repair_blk_pool_idx_null( repair->blk_pool ) && !memcmp( &e4->parent_dmr, &hash_null, sizeof(fd_mr32_t) ) && orphan_cnt( repair )==0UL );
+  last_dc ( repair, 4UL, 2UL, 0U, 1, &m40 );
+  shred_up( repair, 4UL, 2UL, 1U, 1, 0UL, &root, &m41 );
+  FD_TEST( e4->init_fec_cnt==1U && e4->parent_slot==0UL && rooted( repair, e4 ) && orphan_cnt( repair )==0UL );
+  complete( repair, 4UL, 2UL, 0U, 0, &m40 );
+  complete( repair, 4UL, 2UL, 1U, 1, &m41 );
+  expect( repair, e4, 1U );
+  FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) && !invalidated( repair, 4UL ) );
+  fd_repair_fini( repair );
+
+  /* Shred 0 is an UpdateParent naming the parent offset's blk.  The
+     marker shares its bytes with a header's, the blk must not link on
+     them and deliver the prefix. */
+
+  repair = setup();
+  shred0  ( repair, 2UL, 0UL, &root, &m20 );
+  complete( repair, 2UL, 0UL, 0U, 1, &m20 );
+  fd_mr32_t d2 = eager_req( repair, 2UL )->dmr;
+  expect( repair, eager_req( repair, 2UL ), 0U );
+  shred_up( repair, 4UL, 2UL, 0U, 1, 2UL, &d2, &m40 );
+  e4 = eager_req( repair, 4UL );
+  complete( repair, 4UL, 2UL, 0U, 0, &m40 );
+  FD_TEST( !invalidated( repair, 4UL ) && e4->parent==fd_repair_blk_pool_idx_null( repair->blk_pool ) && fd_repair_deque_empty( repair->reasm_deque ) );
+  last_dc ( repair, 4UL, 2UL, 0U, 1, &m40 );
+  shred_up( repair, 4UL, 2UL, 1U, 1, 0UL, &root, &m41 );
+  complete( repair, 4UL, 2UL, 1U, 1, &m41 );
+  FD_TEST( e4->init_fec_cnt==1U && rooted( repair, e4 ) );
+  expect( repair, e4, 1U );
+  FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) );
+  fd_repair_fini( repair );
+
+  /* A header naming a parent slot other than the parent offset's, before
+     or after the UpdateParent. */
+
+  repair = setup();
+  shred0_hdr( repair, 4UL, 2UL, 1UL, &root, &m40 );
+  FD_TEST( invalidated( repair, 4UL ) && eager_req( repair, 4UL )->telemetry.cancelled_reason==FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_INVALID_BLOCK_HEADER );
+  fd_repair_fini( repair );
+
+  repair = setup();
+  last_dc   ( repair, 4UL, 2UL, 0U, 1, &m40 );
+  shred_up  ( repair, 4UL, 2UL, 1U, 1, 0UL, &root, &m41 );
+  FD_TEST( eager_req( repair, 4UL )->init_fec_cnt==1U && !invalidated( repair, 4UL ) );
+  shred0_hdr( repair, 4UL, 2UL, 1UL, &root, &m40 );
   FD_TEST( invalidated( repair, 4UL ) );
+  fd_repair_fini( repair );
+
+  /* A late shred 0 without a header, after the UpdateParent, is ignored. */
+
+  repair = setup();
+  last_dc ( repair, 4UL, 2UL, 0U, 1, &m40 );
+  shred_up( repair, 4UL, 2UL, 1U, 1, 0UL, &root, &m41 );
+  e4 = eager_req( repair, 4UL );
+  FD_TEST( e4->init_fec_cnt==1U && rooted( repair, e4 ) );
+  shred_up( repair, 4UL, 2UL, 0U, 0, 0UL, &root, &m40 );
+  FD_TEST( !invalidated( repair, 4UL ) && e4->init_fec_cnt==1U && rooted( repair, e4 ) );
+  fd_repair_fini( repair );
+
+  /* The same, with shred 0 an UpdateParent naming the UpdateParent's
+     parent.  It is no header naming the same parent. */
+
+  repair = setup();
+  last_dc ( repair, 4UL, 2UL, 0U, 1, &m40 );
+  shred_up( repair, 4UL, 2UL, 1U, 1, 0UL, &root, &m41 );
+  shred_up( repair, 4UL, 2UL, 0U, 1, 0UL, &root, &m40 );
+  e4 = eager_req( repair, 4UL );
+  FD_TEST( !invalidated( repair, 4UL ) && e4->init_fec_cnt==1U && rooted( repair, e4 ) );
+  fd_repair_fini( repair );
+
+  /* No header and no UpdateParent: the slot completes, nothing is
+     delivered. */
+
+  repair = setup();
+  shred_up( repair, 4UL, 2UL, 0U, 0, 0UL, &root, &m40 );
+  complete( repair, 4UL, 2UL, 0U, 0, &m40 );
+  complete( repair, 4UL, 2UL, 1U, 1, &m41 );
+  e4 = eager_req( repair, 4UL );
+  FD_TEST( !invalidated( repair, 4UL ) && e4->parent==fd_repair_blk_pool_idx_null( repair->blk_pool ) && fd_repair_deque_empty( repair->reasm_deque ) );
+  fd_repair_fini( repair );
+
+  /* No header and an UpdateParent naming a parent newer than the parent
+     offset's. */
+
+  repair = setup();
+  shred_up( repair, 4UL, 2UL, 0U, 0, 0UL, &root, &m40 );
+  last_dc ( repair, 4UL, 2UL, 0U, 1, &m40 );
+  shred_up( repair, 4UL, 2UL, 1U, 1, 3UL, &root, &m41 );
+  e4 = eager_req( repair, 4UL );
+  FD_TEST( invalidated( repair, 4UL ) && !e4->init_fec_cnt && e4->telemetry.cancelled_reason==FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_INVALID_UPDATE_PARENT );
+  fd_repair_fini( repair );
+
+  /* Not the first slot of its leader window, no UpdateParent can follow. */
+
+  repair = setup();
+  shred_up( repair, 5UL, 2UL, 0U, 0, 0UL, &root, &m50 );
+  fd_repair_blk_t const * e5 = eager_req( repair, 5UL );
+  FD_TEST( invalidated( repair, 5UL ) && !e5->eager && !queued( repair, e5 ) );
+  FD_TEST( e5->telemetry.cancelled_reason==FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_INVALID_BLOCK_HEADER );
   fd_repair_fini( repair );
 }
 
@@ -3972,6 +4128,7 @@ main( int     argc,
   test_up_multiple();
   test_up_duplicate_and_decoy();
   test_up_rules();
+  test_up_bad_header();
   test_up_below_root();
   test_up_waits_for_new_parent();
   test_up_skips_rest_of_prefix();
