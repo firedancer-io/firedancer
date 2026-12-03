@@ -13,7 +13,7 @@
    valid way to reserve memory for a txn_builder object:
 
      fd_txn_builder_t builder[1];
-     fd_txn_builder_new( builder );
+     fd_txn_builder_new( builder, seed );
      ... */
 
 struct fd_txn_b_acct {

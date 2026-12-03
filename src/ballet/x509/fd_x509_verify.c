@@ -291,7 +291,7 @@ fd_x509_check_name_constraints( int                         has_name_constraints
 
 /* fd_x509_check_path_name_constraints applies a CA's name constraints
    to every cert in certs[0,cnt).  Name constraints do not apply to
-   non-final self-issued certs (RFC 5280 Section 6.1.4 (a)). */
+   non-final self-issued certs (RFC 5280 Section 6.1.3 (b)-(c)). */
 
 static int
 fd_x509_check_path_name_constraints( int                         has_name_constraints,

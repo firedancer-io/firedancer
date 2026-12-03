@@ -117,8 +117,8 @@ fd_accdb_join( void * shaccdb );
    accordingly, the same way it does for in-shmem joiner_epochs[].
 
    Only fd_accdb_read_one_nocache, fd_accdb_read_one_meta, fd_accdb_exists,
-   fd_accdb_lamports, and fd_accdb_data_len are supported on a readonly
-   join; any other API is undefined behavior. */
+   fd_accdb_lamports, fd_accdb_data_len, and fd_accdb_metrics are supported
+   on a readonly join; any other API is undefined behavior. */
 
 fd_accdb_t *
 fd_accdb_join_readonly( void *             ljoin,
@@ -330,7 +330,8 @@ fd_accdb_purge( fd_accdb_t *       accdb,
        program's implicit programdata on the frozen parent fork.  This
        is safe because the parent is frozen, no writer ever commits to
        it so the read-only acquire cannot overlap any same-fork write,
-       and read-only acquires never mutate acc pool or fork state.
+       and read-only acquires do not change account contents or fork state
+       (they may bind a cache line in the account metadata).
 
    Violating this contract is undefined behavior: readers may see torn
    account state.  In practice, these constraints are naturally
@@ -693,9 +694,9 @@ fd_accdb_flush_metrics( fd_accdb_t * accdb );
 /* fd_accdb_cache_class_occupancy snapshots the current per-size-class
    cache occupancy and capacity into the caller-provided arrays, each
    of which must have FD_ACCDB_CACHE_CLASS_CNT entries.  used[c] is the
-   number of slots in class c that currently hold a cache acc (i.e.
-   slots that have been allocated lazily and are not sitting in the
-   free list).  max[c] is the total slot capacity of class c.
+   number of lazily allocated slots minus known free slots in class c,
+   an upper bound on the number holding cached accounts.  max[c] is the
+   total slot capacity of class c.
    reserved[c] is the slots reserved by in-flight acquires, ULONG_MAX
    when reservation tracking is disabled for the class.  Reads
    are done with relaxed (volatile) loads and may be momentarily
@@ -722,7 +723,7 @@ fd_accdb_cache_class_thresholds( fd_accdb_t * accdb,
 /* FD_ACCDB_METRICS_WRITE publishes the per-joiner accdb runtime metrics
    for tile prefix TILE.  TILE must be a tile that declares the
    AccdbAccountReadonlyAcquired/... counters in metrics.xml (e.g. EXECLE,
-   EXECRP, REPLAY, TOWER, ACCDB).  m must be a fd_accdb_metrics_t const *
+   EXECRP, REPLAY).  m must be a fd_accdb_metrics_t const *
    for the joiner whose counters should be published. */
 
 #define FD_ACCDB_METRICS_WRITE( TILE, m ) do {                                              \

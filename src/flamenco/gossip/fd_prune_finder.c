@@ -42,7 +42,7 @@ typedef struct pubkey_private pubkey_private_t;
 /* fd_prune_relayer stores the score for a single relayer within an
    origin entry.  The score counts how many times this relayer was
    among the first NUM_DUPS_THRESHOLD (2) to deliver a message from
-   this origin.  relayer_stake is cached at insertion time. */
+   this origin.  stake is refreshed on each fd_prune_finder_record call. */
 
 struct fd_prune_relayer {
   uchar pubkey[ 32UL ];

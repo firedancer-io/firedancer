@@ -56,15 +56,15 @@ fd_poseidon_init( fd_poseidon_t * pos,
 
 /* fd_poseidon_append adds sz bytes locally pointed to by data an
    in-progress Poseidon calculation.
-   out is assumed to be valid (i.e. is a current local join to a Poseidon
+   pos is assumed to be valid (i.e. is a current local join to a Poseidon
    calculation state with no other concurrent operations that would modify
-   the state while this is executing). out==NULL is ok to allow chaining:
+   the state while this is executing). pos==NULL is ok to allow chaining:
      fd_poseidon_append( fd_poseidon_append( ... ) )
    data points to the first of the sz bytes, and will be unmodified while
    this is running with no interest retained after return.
    data represents a bn254 scalar, i.e. a 256-bit bigint modulo a prime,
    and must be exactly 32 bytes long.
-   Returns out on success, NULL in case of error:
+   Returns pos on success, NULL in case of error:
    - if pos==NULL
    - if sz!=32
    - if data >= modulus

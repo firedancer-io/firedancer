@@ -195,7 +195,7 @@ struct fd_http_server_callbacks {
      serve many requests, so this is not a per-request completion
      notification: it is called back when the connection closes, which
      happens after a response completes for HTTP/1.0 clients, explicit
-     Connection: close, or pipelined requests, and otherwise when an
+     Connection: close, and otherwise when an
      error condition occurs, the connection is evicted, the client
      disconnects, or the caller force closes it by calling close.  If a
      connection is upgraded to a WebSocket connection, close is not

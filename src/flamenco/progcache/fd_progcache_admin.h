@@ -37,7 +37,7 @@ void
 fd_progcache_advance_root( fd_progcache_join_t *  cache,
                            fd_progcache_fork_id_t fork_id );
 
-/* fd_progcache_cancel_fork removes a fork graph node. */
+/* fd_progcache_cancel_fork removes a fork graph node and all its descendants. */
 
 void
 fd_progcache_cancel_fork( fd_progcache_join_t *  cache,

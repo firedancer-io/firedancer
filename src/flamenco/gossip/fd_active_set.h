@@ -25,9 +25,8 @@
         other originating (origin) nodes to them, because they already
         have a lot of paths from that node.  This is called a prune.
 
-   Complication (1) is handled by keeping a list of the top 12 peers
-   (sorted by stake) for each of 25 buckets of stakes.  These buckets
-   are all rotated together.
+   Complication (1) is handled by sampling up to 12 peers for each
+   of 25 stake buckets.  One bucket is rotated every 300 ms.
 
    And problem (2) is solved by keeping a bloom filter for each of the
    12 peers in each bucket.  The bloom filter is used to track which

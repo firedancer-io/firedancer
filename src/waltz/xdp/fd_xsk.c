@@ -250,9 +250,9 @@ fd_xsk_setup_poll( fd_xsk_t *              xsk,
   xsk->prefbusy_poll_enabled = 1U;
 }
 
-/* fd_xsk_init: Creates and configures an XSK socket object, and
-   attaches to a preinstalled XDP program.  The various steps are
-   implemented in fd_xsk_setup_{...}. */
+/* fd_xsk_init creates and configures an XSK socket object.
+   fd_xsk_activate attaches it to the XDP program.  The setup steps
+   are implemented in fd_xsk_setup_{...}. */
 
 fd_xsk_t *
 fd_xsk_init( fd_xsk_t *              xsk,

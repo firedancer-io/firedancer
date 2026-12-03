@@ -4177,12 +4177,6 @@ fd_quic_conn_free( fd_quic_t *      quic,
   fd_quic_conn_map_t * entry = fd_quic_conn_map_query( state->conn_map, conn->our_conn_id, NULL );
   if( FD_LIKELY( entry ) ) fd_quic_conn_map_remove( state->conn_map, entry );
 
-  /* no need to remove this connection from the events queue
-     free is called from two places:
-       fini    - service will never be called again. All events are destroyed
-       service - removes event before calling free. Event only allowed to be
-       enqueued once */
-
   /* free pkt_meta */
   for( uint j=0; j<=fd_quic_enc_level_appdata_id; ++j ) fd_quic_conn_free_pkt_meta( conn, j );
 
@@ -4384,7 +4378,6 @@ fd_quic_conn_create( fd_quic_t *               quic,
   /* initialize stream_id members */
   fd_quic_conn_stream_rx_t * srx = conn->srx;
   fd_quic_transport_params_t * our_tp = &state->transport_params;
-  srx->rx_hi_stream_id    = server ? FD_QUIC_STREAM_TYPE_UNI_CLIENT : FD_QUIC_STREAM_TYPE_UNI_SERVER;
   srx->rx_sup_stream_id   = server ? FD_QUIC_STREAM_TYPE_UNI_CLIENT : FD_QUIC_STREAM_TYPE_UNI_SERVER;
   conn->tx_sup_stream_id  = server ? FD_QUIC_STREAM_TYPE_UNI_SERVER : FD_QUIC_STREAM_TYPE_UNI_CLIENT;
 
@@ -4825,7 +4818,7 @@ fd_quic_handle_ack_frame( fd_quic_frame_ctx_t * context,
        Time-threshold is computed in calc_expiry, and typically differs from
        pkt_meta->expiry.
 
-     Let skip_ceil be the smallest pkt_num such that any unacked pkt_meta
+     Let skip_ceil be the largest pkt_num such that any unacked pkt_meta
      with pkt_num < skip_ceil is 'skipped' as defined above. We compute this
      before removing acked packets from the tracker.
 

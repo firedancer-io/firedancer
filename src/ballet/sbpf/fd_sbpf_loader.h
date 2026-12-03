@@ -5,9 +5,9 @@
    parsing and dynamic relocation.
 
    Due to historical reasons, this loader is neither a pure static
-   linker nor a real dynamic loader.  For instance, it will ignore the
-   program header table and instead load specific sections at predefined
-   addresses.  However, it will perform dynamic relocation. */
+   linker nor a real dynamic loader.  The lenient path loads sections
+   and performs dynamic relocation; the strict SBPF v3 path loads
+   read-only and text segments from the program header table. */
 
 #include "../../util/fd_util_base.h"
 #include "../elf/fd_elf64.h"
@@ -224,7 +224,7 @@ struct fd_sbpf_elf_info {
   ulong bin_sz;   /* size of ELF binary */
 
   ulong calldests_max;  /* Size of calldests set */
-  uint  text_off;       /* File offset of .text section (overlaps rodata segment) */
+  uint  text_off;       /* Offset of text within the assembled rodata image */
   uint  text_cnt;       /* Instruction count */
   ulong text_sz;        /* size of text segment. Guaranteed to be <= bin_sz. */
 
@@ -259,7 +259,7 @@ struct fd_sbpf_elf_info {
 
   /* Dynamic relocation table entries */
   uint dt_rel_off; /* File offset of dynamic relocation table */
-  uint dt_rel_sz;  /* Number of dynamic relocation table entries */
+  uint dt_rel_sz;  /* Byte size of dynamic relocation table */
 
   /* SBPF version, SIMD-0161 */
   ulong sbpf_version;

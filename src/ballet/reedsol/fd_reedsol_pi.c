@@ -424,7 +424,7 @@ gen_pi_noavx_generic( uchar const * is_erased,
      Let s = lg(sz).  Note that 2^8 == 256 == 1 (mod 255),
      so then (2^s) * (2^(8-s)) == 1    (mod 255).
      This implies that sz^-1 = 2^(8-s) (mod 255), and we can compute
-     2^(8-s) by 256/s with normal integer division. */
+     2^(8-s) by 256/sz with normal integer division. */
   long sz_inv = 256L/(long)sz;
   /* The % operator in C doesn't work like the mathematical mod
      operation for negative numbers, so we need to add in a shift to

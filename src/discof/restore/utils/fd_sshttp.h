@@ -66,7 +66,8 @@ void
 fd_sshttp_cancel( fd_sshttp_t * http );
 
 /* fd_sshttp_deadline returns the wallclock at which the current step
-   times out, or LONG_MAX when idle. */
+   times out, 0 for pending work, or LONG_MAX if no timer is armed
+   (including while downloading a body). */
 
 long
 fd_sshttp_deadline( fd_sshttp_t const * http );

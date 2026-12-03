@@ -86,12 +86,9 @@ struct fd_runtime {
     uchar               stack_sz;                                /* Current depth of the instruction execution stack. */
     fd_exec_instr_ctx_t stack[ FD_MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268 ]; /* Instruction execution stack. */
     /* The memory for all of the instructions in the transaction
-       (including CPI instructions) are preallocated.  However, the
-       order in which the instructions are executed does not match the
-       order in which they are allocated.  The instr_trace will instead
-       be used to track the order in which the instructions are
-       executed. We add a +1 to allow any instructions past the max
-       instr trace limit to be safely allocated, so that we can fail
+       (including CPI instructions) is preallocated.  trace[] records
+       instructions in invocation order.  We add a +1 to allow any
+       instructions past the max instr trace limit to be safely allocated, so that we can fail
        out like Agave does later at the stack push step within
        fd_execute_instr.
 
@@ -352,8 +349,7 @@ FD_PROTOTYPES_BEGIN
    and rewards updates if needed and updates sysvars.  It assumes that
    the bank and accounts database have been setup to execute against
    the bank: the bank has already been cloned from the parent bank and
-   that the database has a transaction that is linked to the parent
-   block's xid. */
+   that the bank's accdb fork is attached to the parent bank's fork. */
 
 void
 fd_runtime_block_execute_prepare( fd_banks_t *         banks,

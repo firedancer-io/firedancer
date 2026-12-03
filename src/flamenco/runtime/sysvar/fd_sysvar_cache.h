@@ -56,8 +56,7 @@ struct fd_sysvar_cache {
   uchar bin_stake_history     [ FD_SYSVAR_STAKE_HISTORY_BINCODE_SZ     ] __attribute__((aligned(FD_SYSVAR_ALIGN_MAX)));
 
   /* Note that three sysvars are (deliberately) missing:
-     - The 'fees' sysvar was deprecated/demoted.  It is not part of the
-       sysvar cache in Agave.
+     - The 'fees' sysvar is deprecated.
      - The 'instructions' sysvar is a virtual account, not a stored
        account.  It is never written to a database, therefore it does
        not make sense to cache it.
@@ -176,7 +175,8 @@ fd_sysvar_cache_data_query(
       & ( FD_SYSVAR_FLAG_VALID ) ) \
     == FD_SYSVAR_FLAG_VALID )
 
-/* Accessors for small POD sysvars.  These do a copy on read.
+/* Accessors for small POD sysvars.  Most copy on read;
+   fd_sysvar_cache_last_restart_slot_read returns a pointer into the cache.
 
    fd_sysvar_cache_clock_is_valid returns 1 if the cached sysvar is valid
    (read and read_nofail are then guaranteed to succeed).

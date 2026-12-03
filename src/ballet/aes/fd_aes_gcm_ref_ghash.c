@@ -1,4 +1,4 @@
-/* fd_aes_gcm_ref.c was imported from the OpenSSL project circa 2023-Aug.
+/* fd_aes_gcm_ref_ghash.c was imported from the OpenSSL project circa 2023-Aug.
    Original source file:  crypto/modes/gcm128.c */
 
 #include "fd_aes_gcm.h"

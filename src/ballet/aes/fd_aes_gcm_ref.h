@@ -14,8 +14,6 @@ union fd_gcm128 {
 typedef union fd_gcm128 fd_gcm128_t;
 
 struct __attribute__((aligned(64UL))) fd_aes_gcm_ref_state {
-  /* Offset of Yi, EKi, EK0, len, Xi, H, and Htable is hardcoded in
-     asm modules -- Do not change offsets */
 
   /* Following 6 names follow names in GCM specification */
   union {

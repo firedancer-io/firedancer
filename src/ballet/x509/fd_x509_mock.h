@@ -4,7 +4,7 @@
 /* fd_x509_mock.h generates mock X.509 certificates for QUIC
    peer-to-peer use.  These certificates are deliberately crafted to
    pass as valid when connecting to a rustls peer.  They are however
-   semantically invalid (e.g. hardcoded to subject 'localhost').  The
+   semantically invalid (e.g. hardcoded to the DNS name 'localhost').  The
    use of X.509 is a mistake in the first place, and should be fixed via
    RFC 7250 raw public keys.  As soon as raw public keys are implemented
    network wide, this code should be deleted. */

@@ -172,8 +172,8 @@ struct fd_txn_instr {
                                   insert anyways */
 
   /* acct_cnt: The number of accounts this instruction references.
-     N.B. It is possible to pass > 256 accounts to an instruction, but not more
-     than 256 unique accounts. */
+     N.B. The parser accepts at most 255 account indices per instruction;
+     indices may repeat. */
   ushort  acct_cnt;
 
   /* data_sz: The size (in bytes) of the data passed to this instruction. The
@@ -209,7 +209,7 @@ typedef struct fd_txn_instr fd_txn_instr_t;
    a list of instructions, but there are a few other major components:
    - a list of account addresses,
    - the hash of a recent block (used as a nonce and TTL), and
-   - potentially (if it's a V2 transaction) some address lookup tables. */
+   - potentially (if it's a V0 transaction) some address lookup tables. */
 struct fd_txn {
   /* transaction_version: The version number of this transaction. Currently
      must be one of { FD_TXN_VLEGACY, FD_TXN_V0, FD_TXN_V1 }. */

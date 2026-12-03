@@ -35,7 +35,7 @@
 
 #define FD_GOSSIP_VALUE_MAX_SZ (1188UL)
 
-/* Tightest bound for values[] in a Push / PullResponse given network
+/* Conservative bound for values[] in a Push / PullResponse given network
    constraints.
 
      IPv6 minimum MTU             = 1280

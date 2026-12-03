@@ -143,8 +143,10 @@ fd_pb_tlv_submsg( fd_pb_inbuf_t const * buf,
   return submsg;
 }
 
-/* fd_pb_tlv_skip skips the value of a TLV.  Returns the value that was
-   skipped on success.  On failure (corrupt Protobuf), returns NULL. */
+/* fd_pb_tlv_skip advances past a LEN payload and returns its start.
+   Other wire types were consumed by fd_pb_tlv_next, so this returns the
+   current cursor without advancing it.  Returns NULL if a LEN payload
+   extends past the input buffer. */
 
 static inline uchar const *
 fd_pb_tlv_skip( fd_pb_inbuf_t *     buf,

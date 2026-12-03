@@ -112,7 +112,7 @@
    The simplest opportunity to parallelize is during chunk compression.
    The bulk of the work is done in the chunk phase, independently for
    each 1024 bytes of input data.  This is effective for inputs of size
-   (width*FD_CHUNK_SZ), i.e. >=8192 bytes of input for AVX2.
+   (width*FD_BLAKE3_CHUNK_SZ), i.e. >=8192 bytes of input for AVX2.
 
    To accelerate processing of smaller inputs, a batch API is offered.
    Batching allows the scheduler to process operations over multiple
@@ -123,9 +123,8 @@
    amount of compression function calls.  (Recall that each call
    processes 64 bytes of input data, but a chunk can have up to 1024
    bytes of data)  fd_blake3 therefore has an internal clock that ticks
-   each time a hash backend processes a vector of blocks.  When a state
-   machine schedules an op with a 1024 byte input, it knows that the op
-   completes 16 ticks into the future. */
+   each time a hash backend processes a batch of operations.  Each op
+   completes one tick after it is scheduled. */
 
 
 /* Protocol constants *************************************************/
@@ -219,7 +218,7 @@ struct __attribute__((aligned(FD_BLAKE3_ALIGN))) fd_blake3_pos {
   union { uchar uc[ 32 ] __attribute__((aligned(32))); } head;
 
   /* leaf_idx is the number of leaf chunks processed so far.  All but
-     the last leaf chunk are of size FD_CHUNK_SZs.  live_cnt is the
+     the last leaf chunk are of size FD_BLAKE3_CHUNK_SZ.  live_cnt is the
      number of nodes for which an output chaining value is buffered and
      awaiting further processing.  next_tick keeps track of relative
      time to inform scheduling when a batch of operations will complete.
@@ -335,10 +334,7 @@ fd_blake3_init( fd_blake3_t * sha );
 
    It does not matter how the user group data bytes for a blake3
    calculation; the final hash will be identical.  It is preferable for
-   performance to try to append as many bytes as possible as a time
-   though.  It is also preferable for performance if sz is a multiple of
-   64 for all but the last append (it is also preferable if sz is less
-   than 56 for the last append). */
+   performance to try to append as many bytes as possible at a time. */
 
 fd_blake3_t *
 fd_blake3_append( fd_blake3_t * sha,

@@ -165,8 +165,8 @@ void                       fd_stake_ci_epoch_msg_fini( fd_stake_ci_t * info );
    set of dest_ APIs.
 
    fd_stake_ci_dest_update updates (or adds, if necessary) a shred dest
-   entry. ip4 is in net order, port is in host order and are both
-   assumed to be non-zero. */
+   entry. ip4 is in net order and port is in host order.  Either may
+   be zero when the destination has no shred address. */
 
 void fd_stake_ci_dest_update( fd_stake_ci_t * info, fd_pubkey_t const * pubkey, uint ip4, ushort port );
 void fd_stake_ci_dest_remove( fd_stake_ci_t * info, fd_pubkey_t const * pubkey );

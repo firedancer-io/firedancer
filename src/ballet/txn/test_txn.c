@@ -22,7 +22,7 @@ FD_STATIC_ASSERT( FD_TXN_MTU<=USHORT_MAX, fd_txn_mtu );
    which has solution (not hard to see by hand):
      x == FD_TXN_INSTR_MAX
      y == floor((1232 - ... )/35)==24,
-   giving an objective of 852.
+   giving an objective of 854.
 */
 #define MIN_PAYLOAD_SZ( instr_cnt, alt_cnt )                              \
                         ( 1 + FD_TXN_SIGNATURE_SZ                         \

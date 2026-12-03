@@ -143,8 +143,7 @@ fd_hpack_wr_auth_bearer( fd_h2_rbuf_t * rbuf_tx,
   return 1;
 }
 
-/* fd_hpack_wr_authority writes an ':authority: host[:port]' header.
-   Port is only specified if it is non-zero. */
+/* fd_hpack_wr_authority writes an ':authority: host:port' header. */
 
 static inline int
 fd_hpack_wr_authority( fd_h2_rbuf_t * rbuf_tx,

@@ -988,16 +988,7 @@ complete_fec_set( fd_shred_ctx_t *         ctx,
     }
 
     /* Replay requires the FEC payload before this notification.
-       Wire-shred persistence on rserve is asynchronous.
-
-       This message, the shred msg, and the FEC evict msg constitute
-       the max 3 possible messages to repair/replay per after_frag.
-       In reality, it is only possible to publish all 3 in the case
-       where we receive a coding shred first for a FEC set where
-       (N=1,K=18), which allows for the FEC set to be instantly
-       completed by the singular coding shred, and that also happens
-       to evict a FEC set from the curr_map.  When fix-32 arrives, the
-       link burst value can be lowered to 2. */
+       Wire-shred persistence on rserve is asynchronous. */
     ulong sig = again ? SHRED_SIG_FEC_COMPLETE_AGAIN : ( is_leader ? SHRED_SIG_FEC_COMPLETE_LEADER : SHRED_SIG_FEC_COMPLETE );
 
     fd_fec_complete_t * complete_msg = fd_chunk_to_laddr( ctx->shred_out_mem, ctx->shred_out_chunk );
@@ -1343,8 +1334,6 @@ unprivileged_init( fd_topo_t const *      topo,
     FD_TEST( fd_store_map_ljoin( ctx->store, ctx->map_join ) );
   }
 
-  /* If the default partial_depth is ever changed, correspondingly
-     change the size of the fd_fec_intra_pool in fd_fec_repair. */
   ulong fec_resolver_footprint = fd_fec_resolver_footprint( tile->shred.fec_resolver_depth, 1UL, fec_exposure+1UL,
                                                             128UL * tile->shred.fec_resolver_depth );
   ulong fec_set_cnt            = fd_shred_tile_fec_set_cnt( fec_exposure, tile->shred.fec_resolver_depth );

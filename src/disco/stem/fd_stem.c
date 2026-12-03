@@ -96,9 +96,9 @@
    has other metadata, for example the size or timestamps of the
    fragment.  Mainly this callback is useful for deciding whether to
    filter the fragment based on its signature.  If the return value is
-   non-zero, the frag will be skipped completely, no fragment data will
+   positive, the frag will be skipped completely, no fragment data will
    be read, and the in will be advanced so that we now wait for the next
-   fragment.  If the return value is -1, then the frag is returned back
+   fragment.  If the return value is negative, then the frag is returned back
    to the message queue and will be reprocessed.  The ctx is a
    user-provided context object from when the stem tile was initialized.
 

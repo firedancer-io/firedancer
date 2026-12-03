@@ -47,9 +47,8 @@ before_frag( fd_verify_ctx_t * ctx,
   return 0;
 }
 
-/* during_frag is called between pairs for sequence number checks, as
-   we are reading incoming frags.  We don't actually need to copy the
-   fragment here, see fd_dedup.c for why we do this.*/
+/* Copy the fragment before the stem checks for overruns on unreliable
+   inputs. */
 
 static inline void
 during_frag( fd_verify_ctx_t * ctx,

@@ -92,7 +92,7 @@ fd_crds_advance( fd_crds_t *         crds,
 
 /* fd_crds_len returns the number of entries in the CRDS table. This
    does not include purged entries, which have a separate queue tracking
-   them. See fd_crds_purged_* APIs below. */
+   them. See fd_gossip_purged.h. */
 
 ulong
 fd_crds_len( fd_crds_t const * crds );
@@ -105,12 +105,13 @@ fd_crds_len( fd_crds_t const * crds );
 
    On top of inserting the CRDS entry, this function also updates the
    sidetable of ContactInfo entries and the peer samplers if the entry
-   is a ContactInfo.  is_from_me indicates the CRDS entry originates
+   is a ContactInfo.  is_me indicates the CRDS entry originates
    from this node.  We exclude our own entries from peer samplers.
    origin_stake is used to weigh the peer in the samplers.  is_push is
-   set if the value arrived in a push message.
+   set if the value arrived in a push message.  origin_ping_tracked
+   indicates that the origin is tracked by the ping tracker.
 
-   stem is used to publish updates to {ContactInfo, Vote, DuplicateShred,
+   stem is used to publish updates to {ContactInfo, DuplicateShred,
    SnapshotHashes} entries.
 
    Returns 0L on successful upsert, -1L if the candidate was stale

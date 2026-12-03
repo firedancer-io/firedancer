@@ -81,8 +81,8 @@
    delivered starting mid-block. There is also at most one live delivery
    stream per logical block.  When the turbine version is being streamed
    in, the block_id is still unknown, but if a votor-driven version of
-   the block arrives before the turbine copy is complete, the turbine
-   copy is abandoned, and will never finish delivering to replay.
+   the block arrives before the turbine copy is complete, replay keeps
+   the turbine stream and abandons the votor-driven copy.
 
    Alpenglow simplifies eviction logic by removing the notion of reasm
    evictions.  Rotor is sized to protocol limits and will not have

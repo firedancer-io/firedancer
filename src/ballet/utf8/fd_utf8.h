@@ -15,7 +15,6 @@ FD_PROTOTYPES_BEGIN
 
      1. Each code point must be one to four bytes long.
      1.1. 1-byte code points must be in [U+0000,U+0080) (US-ASCII)
-          The zero byte is not considered a code point.
      1.2. 2-byte code points must be in [U+0080,U+0800)
      1.3. 3-byte code points must be in [U+0800,U+10000)
            excluding UTF-16 surrogates [U+D800,U+E000)

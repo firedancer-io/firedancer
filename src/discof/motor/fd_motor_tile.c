@@ -74,7 +74,7 @@ struct fd_motor_tile {
 
   fd_hash_t poh_hash;
 
-  uint expect_pack_idx; /* see long comment in fd_poh_tile */
+  uint expect_pack_idx;
 
   fd_leader_txn_timing_table_t * timing_tables; /* per-transaction leader timings for the GUI, read by replay */
   ulong                          timing_table_idx;

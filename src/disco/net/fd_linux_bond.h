@@ -9,8 +9,8 @@
 FD_PROTOTYPES_BEGIN
 
 /* fd_bonding_is_master returns 1 if the given network device is a bond
-   master.  Returns 0 if not.  Terminates with FD_LOG_ERR if device was
-   not found or another error occurred. */
+   master.  Returns 0 otherwise, including if the device is not found.
+   Terminates with FD_LOG_ERR on other errors. */
 
 int
 fd_bonding_is_master( char const * device );

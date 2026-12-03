@@ -87,7 +87,7 @@ fd_execute_instr( fd_runtime_t *      runtime,
 /*
   Execute the given transaction.
 
-  Makes changes to the accounts DB. */
+  Updates staged account state; fd_runtime_commit_txn persists it. */
 int
 fd_execute_txn( fd_runtime_t *      runtime,
                 fd_bank_t *         bank,

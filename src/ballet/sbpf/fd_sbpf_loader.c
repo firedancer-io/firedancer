@@ -356,11 +356,7 @@ fd_sbpf_register_function_hashed_legacy( fd_sbpf_loader_t *  loader,
     return FD_SBPF_ELF_ERR_SYMBOL_HASH_COLLISION;
   }
 
-  /* Insert the target PC into the calldests set if it's not the
-     entrypoint.  Due to the nature of our calldests, we also want to
-     make sure that target_pc <= calldests_max, the call destination is
-     guaranteed not a valid program counter (therefore does not need to
-     be registered). */
+  /* Register non-entrypoint targets that fit within the calldests set. */
   if( FD_LIKELY( !is_entrypoint &&
                  loader->calldests &&
                  fd_sbpf_calldests_valid_idx( loader->calldests, target_pc ) ) ) {

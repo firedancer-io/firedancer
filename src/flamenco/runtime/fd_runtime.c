@@ -342,9 +342,8 @@ fd_runtime_deposit_or_burn_fee( fd_bank_t *        bank,
   return validator_fee_to_burn + delegator_fee_to_burn;
 }
 
-/* fd_runtime_settle_fees settles transaction fees accumulated during a
-   slot.  A portion is burnt, another portion is credited to the fee
-   collector (typically leader). */
+/* fd_runtime_fee_split burns half the execution fees and assigns the
+   remainder, including all priority fees, to the reward. */
 
 void
 fd_runtime_fee_split( ulong   execution_fees,
@@ -2032,7 +2031,7 @@ fd_account_meta_checked_sub_lamports( fd_acc_t * acc,
   return FD_EXECUTOR_INSTR_SUCCESS;
 }
 
-/* fd_executor_reuse_bundle_executable scans the runtime's deduplicated
+/* reuse_bundle_executable scans the runtime's deduplicated
    account pools for a programdata account matching programdata_key that
    was already opened by an earlier transaction in the bundle (either as
    a regular transaction account or as a programdata account).  Returns

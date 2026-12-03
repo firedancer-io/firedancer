@@ -141,7 +141,7 @@ fd_alpenglow_cert_verify( fd_bank_t const *              bank,
     return -1;
   }
 
-  /* ~200 KiB, kept across calls: consecutive blocks' certs almost
+  /* Kept across calls: consecutive blocks' certs almost
      always share a ring epoch; a fork specific t-1 set is not reused */
   static FD_TL validator_set_t set[1];
 

@@ -39,7 +39,7 @@ fd_pubkey_derive_pda( fd_pubkey_t const *   program_id,
 
 /* fd_pubkey_find_program_address mirrors the vm syscall function
    fd_vm_syscall_sol_try_find_program_address and creates a valid
-   program derived address searching for a valid ed25519 curve point by
+   program derived address searching for a hash off the ed25519 curve by
    iterating through 255 possible bump seeds. If any of the possible addresses
    are on the curve then we know that it is not a valid PDA. This also returns
    the bump seed along with the program derived address.

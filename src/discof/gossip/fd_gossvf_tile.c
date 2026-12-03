@@ -638,7 +638,7 @@ static inline int
 is_ping_active( fd_gossvf_tile_ctx_t *  ctx,
                 fd_ip4_port_t           addr,
                 fd_pubkey_t const *     pubkey ) {
-  /* 1. If the node has more than FD_GOSSIP_STAKED_THRESHOLD lamports
+  /* 1. If the node has at least FD_GOSSIP_STAKED_THRESHOLD lamports
         staked, it is active */
   stake_t const * stake = stake_map_ele_query_const( ctx->stake.map, pubkey, NULL, ctx->stake.pool );
   if( FD_LIKELY( stake && stake->stake>=FD_GOSSIP_STAKED_THRESHOLD ) ) return 1;

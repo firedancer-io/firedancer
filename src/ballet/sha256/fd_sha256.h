@@ -53,7 +53,7 @@ struct __attribute__((aligned(FD_SHA256_ALIGN))) fd_sha256_private {
   /* This point is 32-byte aligned */
 
   ulong magic;    /* ==FD_SHA256_MAGIC */
-  ulong buf_used; /* Number of buffered bytes, in [0,FD_SHA256_BUF_MAX) */
+  ulong buf_used; /* Number of buffered bytes, in [0,FD_SHA256_PRIVATE_BUF_MAX) */
   ulong bit_cnt;  /* How many bits have been appended total */
 
   /* Padding to 128-byte here */

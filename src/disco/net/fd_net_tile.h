@@ -138,7 +138,7 @@ fd_topos_net_rx_link( fd_topo_t *  topo,
                       ulong        net_kind_id,
                       ulong        depth );
 
-/* fd_topob_tile_in_net registers a net TX link with all net tiles. */
+/* fd_topos_tile_in_net registers a net TX link with all net tiles. */
 
 void
 fd_topos_tile_in_net( fd_topo_t *  topo,
@@ -171,7 +171,7 @@ void
 sock_lo_set_affinity( fd_topo_t * topo );
 
 /* fd_net_tile_fib4_join returns a pointer to the fib4 object a remote
-   net tile's address space.  net_tile is an xdp ("net") or mlx5 tile.
+   net tile's address space.  net_tile is an xdp ("net"), mlx5, or iavf tile.
    Intended for diagnostics only. */
 
 fd_fib4_t *

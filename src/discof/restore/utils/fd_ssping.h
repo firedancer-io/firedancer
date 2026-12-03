@@ -114,7 +114,9 @@ fd_ssping_advance( fd_ssping_t *          ssping,
 
 /* fd_ssping_next_deadline returns the earliest wallclock at which
    advance has timer work: a ping times out, a valid peer is due a
-   refresh, or an invalid one a retry.  LONG_MAX if none. */
+   refresh, or an invalid one a retry.  Returns 0 if an unpinged peer is
+   queued and a ping FD is available.  Returns LONG_MAX if no deadline is
+   scheduled. */
 
 long
 fd_ssping_next_deadline( fd_ssping_t const * ssping );

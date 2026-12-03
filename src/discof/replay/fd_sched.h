@@ -403,7 +403,7 @@ fd_sched_new( void *     mem,
 fd_sched_t *
 fd_sched_join( void * mem );
 
-/* Add the data in the FEC set to the scheduler.  If is_last_fec is 1,
+/* Add the data in the FEC set to the scheduler.  If fec->is_last_in_block is 1,
    then this is the last FEC set in the block.  Transactions may span
    FEC set boundaries.  The scheduler is responsible for incrementally
    parsing transactions from concatenated FEC set data.  Assumes that
@@ -436,8 +436,8 @@ fd_sched_can_ingest_cnt( fd_sched_t * sched );
    parent_bank_idx of ULONG_MAX stands for a parent the caller has not
    resolved yet, in which case it will be assumed that a lane is needed.
    Any other parent_bank_idx must be a block tracked by the scheduler.
-   A caller that ingests a FEC set anyway against the advice will get
-   the block unstaged. */
+   A caller that ingests anyway may displace an idle block from its lane;
+   if no lane can be freed, the new block remains unstaged. */
 int
 fd_sched_fec_waits_for_lane( fd_sched_t * sched, ulong parent_bank_idx, int is_first_in_block );
 

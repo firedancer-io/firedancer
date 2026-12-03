@@ -27,7 +27,8 @@
    the exec tile is able to identify the correct bank and accounts
    database fork to execute the transaction against.  The exec tile then
    commits the results of the transaction to the accounts db and makes
-   any necessary updates to the bank. */
+   any necessary updates to the bank.  It also handles signature, PoH,
+   and certificate verification, reward slices, and LtHash batches. */
 
 typedef struct link_ctx {
   ulong       idx;

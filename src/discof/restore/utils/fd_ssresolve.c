@@ -201,11 +201,6 @@ fd_ssresolve_render_req( fd_ssresolve_t * ssresolve ) {
 
 /* Native TLS send/recv helpers */
 
-/* ssresolve_tls_tx_flush drains retained ciphertext.  Returns 1 if
-   the buffer is now empty, 0 if the socket could not take all of it,
-   and -1 on a hard send error. */
-
-
 static long
 ssresolve_send_tls( fd_ssresolve_t * ssresolve,
                     void *           buf,

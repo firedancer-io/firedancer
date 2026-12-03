@@ -77,7 +77,7 @@ fd_siphash13_fini( fd_siphash13_t * sip );
 /* fd_siphash13_hash is a streamlined implementation of:
 
      fd_siphash13_t sip[1];
-     return fd_siphash13_fini( fd_siphash13_append( fd_siphash13_init( sip ), data, sz ) );
+     return fd_siphash13_fini( fd_siphash13_append( fd_siphash13_init( sip, k0, k1 ), data, sz ) );
 
    This can be faster for small message sizes. */
 

@@ -111,7 +111,7 @@ fd_keyswitch_state_query( fd_keyswitch_t const * ks ) {
   return __atomic_load_n( &ks->state, __ATOMIC_ACQUIRE );
 }
 
-/* fd_keyswitch_state_query observes the current param posted to the
+/* fd_keyswitch_param_query observes the current param posted to the
    keyswitch. Assumes ks is a current local join.  This is a compiler
    fence. Returns the current param on the ks at some point in time
    between when this was called and this returned. */
@@ -121,10 +121,9 @@ fd_keyswitch_param_query( fd_keyswitch_t const * ks ) {
   return __atomic_load_n( &ks->param, __ATOMIC_ACQUIRE );
 }
 
-/* fd_keyswitch_state atomically attempts to transition the ks from
-   state before to state after.  Assumes ks is a current local join and
-   the caller is currently allowed to do a transition from before to
-   after.  Returns 0 if the transition succeeded, or 1 if it failed*/
+/* fd_keyswitch_state posts state to ks unconditionally.  Assumes ks
+   is a current local join and the caller is allowed to change its state.
+   This is a compiler fence. */
 
 static inline void
 fd_keyswitch_state( fd_keyswitch_t * ks,

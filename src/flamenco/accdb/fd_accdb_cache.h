@@ -120,9 +120,9 @@ static const ulong fd_accdb_cache_slot_sz[ FD_ACCDB_CACHE_CLASS_CNT ] = {
 
    The cache and staging pools are unified: class 7 slots serve double
    duty as both cache entries for large accounts and as 10 MiB staging
-   buffers for writable accounts.  On commit, data is copied from the
-   staging slot into a right-sized cache slot and the class 7 slot is
-   released.
+   buffers for writable accounts.  On commit, data is copied into a
+   smaller cache slot when it fits, releasing the staging slot; large
+   accounts retain the class 7 staging slot as their cache entry.
 
    cache_footprint is the total memory budget in bytes.
 

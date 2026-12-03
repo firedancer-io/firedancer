@@ -10,7 +10,7 @@
 #include "../../../util/net/fd_net_headers.h"
 #include "fd_sspeer.h"
 
-#define FD_SSPEER_SELECTOR_MAGIC (0xF17EDA2CE5593350) /* FIREDANCE SSPING V0 */
+#define FD_SSPEER_SELECTOR_MAGIC (0xF17EDA2CE5593350) /* FIREDANCE SSPEER V0 */
 
 /* Sentinel score returned by fd_sspeer_selector_best when no peer was
    found and by fd_sspeer_selector_add on failure. */

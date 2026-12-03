@@ -77,7 +77,7 @@ struct pending {
   uint        fec_idx;     /* FEC index */
   uint        fec_set_cnt; /* the blk's when sent */
   uint        tag;         /* FD_REPAIR_SERDE_TAG_* of the request */
-  uint        mask;        /* bit i set while shred i of the FEC set is unanswered, bit 0 for a HIGHEST or ORPHAN; the pending outlives its last answer */
+  uint        mask;        /* bit i set while shred i of the FEC set is unanswered, bit 0 for a HIGHEST or ORPHAN; released when all answers arrive */
   uint        answered;    /* shreds matched so far */
   uint        ip4;
   ushort      port;

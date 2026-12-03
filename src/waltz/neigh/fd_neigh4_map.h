@@ -105,11 +105,10 @@ FD_PROTOTYPES_BEGIN
 
 #if FD_HAS_HOSTED
 
-/* fd_neigh4_hmap_fprintf prints the routing table to the given FILE *
-   pointer (or target equivalent).  Order of routes is undefined but
+/* fd_neigh4_hmap_fprintf prints the non-free neighbor entries to the given FILE *
+   pointer (or target equivalent).  Order of entries is undefined but
    guaranteed to be stable between calls.  Outputs ASCII encoding with LF
-   newlines.  Returns errno on failure and 0 on success.  Only works on
-   ACTIVE tables. */
+   newlines.  Returns errno on failure and 0 on success. */
 
 int
 fd_neigh4_hmap_fprintf( fd_neigh4_hmap_t const * map,

@@ -7,12 +7,9 @@
 #include "fd_bundle_crank_constants.h"
 
 
-/* This header defines the crank transactions and some helper functions
-   for working with them.  There are two types of crank transactions:
-   one that creates the tip distribution account in addition to updating
-   it and one that only updates it.  The tip distribution account only
-   needs to be created once per epoch, but it needs to be updated pretty
-   much each time the leader changes. */
+/* This header defines the crank transactions and helpers.  Both cranks
+   update the tip-payment configuration for the new leader and block
+   builder.  One also creates the epoch's tip distribution account. */
 
 
 /* Forward declare this struct.  It's defined at the bottom of this

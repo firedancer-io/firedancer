@@ -46,8 +46,8 @@ struct fd_replay_out_link {
 typedef struct fd_replay_out_link fd_replay_out_link_t;
 
 struct fd_block_id_ele {
-  fd_hash_t     latest_mr;  /* merkle root of the latest observed FEC set.  This is NEVER the
-                               block id: on completion it holds the last FEC set's merkle root,
+  fd_hash_t     latest_mr;  /* merkle root of the latest observed FEC set (the boot bank uses
+                               its block id).  On completion it holds the last FEC set's merkle root,
                                which the next block's shreds chain off (the cmr). */
   fd_hash_t     dmr;        /* block id (double merkle root).  Only valid once block_id_seen is
                                set. */
@@ -100,9 +100,9 @@ typedef struct fd_replay_txn_timing_slot fd_replay_txn_timing_slot_t;
 #define POOL_NEXT pool.next
 #include "../../util/tmpl/fd_pool.c"
 
-/* fd_ag_block_id_map indexes the same fd_block_id_ele_t array by the
+/* fd_block_id_map indexes the same fd_block_id_ele_t array by the
    compound {slot, block_id} key.  A block that is still being received
-   through turbing is keyed by {slot, 0}: the DMR is only known once the
+   through turbine is keyed by {slot, 0}: the DMR is only known once the
    slot-complete FEC arrives. FECs of a block thus resolve their bank
    via {slot, 0} without any per-FEC re-keying; on slot complete the
    entry is re-keyed once to the real {slot, block_id}.
@@ -198,8 +198,8 @@ struct fd_replay_tile {
   int identity_vote_rooted;
 
   /* vote_account_staked is 1 if stake was delegated to our vote
-     account at boot.  vote_account_inadmissible is 1 while our staked
-     vote account fails the admission ticket filter, or passes it but
+     account in the current root epoch.  vote_account_inadmissible is 1
+     while our staked vote account fails the admission ticket filter, or passes it but
      has not yet been admitted at an epoch boundary. */
   int vote_account_staked;
   int vote_account_inadmissible;

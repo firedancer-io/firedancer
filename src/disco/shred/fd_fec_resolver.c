@@ -29,7 +29,7 @@ struct __attribute__((aligned(32UL))) set_ctx {
 
   union {
     /* When allocated, it's in a map_chain by the root and a treap
-       by (shred, FEC set idx).  When it's not allocated, it is either
+       by (slot, FEC set idx).  When it's not allocated, it is either
        in the free list or the completed list.  Both of those slists use
        free_next. */
     struct {

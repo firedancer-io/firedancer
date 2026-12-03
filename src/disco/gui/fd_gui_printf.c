@@ -3183,8 +3183,7 @@ fd_gui_peers_printf_gossip_stats( fd_gui_peers_ctx_t *  peers ) {
    [after_ns,before_ns] as columnar arrays: reference values then one
    array per column.  The events are decoded from the batches once into
    gui->shred_scratch and printed from there; a window with more events
-   than the scratch holds (only possible for a long query_shreds range,
-   never the 50 ms broadcast) is decoded once per column instead.  The
+   than the scratch holds is decoded once per column instead.  The
    two produce the same bytes: both read the same batches in the same
    order (see test_gui_printf). */
 

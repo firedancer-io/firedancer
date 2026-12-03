@@ -255,7 +255,7 @@ struct fd_bmtree_commit_private {
 
    In general, this binary search tree order is fairly friendly.  To
    find the layer of a node, you count the number of trailing 1 bits in
-   its index.  To get the left/right child, you add/subtract 1<<layer.
+   its index.  For layer>0, the left/right child is at index -/+ (1<<(layer-1)).
    This ordering makes sense for these trees, because they grow up and
    to the right, the same way the numbers increase, so a node's index
    never changes as more leaves are added to the tree.
@@ -337,7 +337,8 @@ FD_FN_PURE static inline ulong fd_bmtree_commit_leaf_cnt ( fd_bmtree_commit_t co
 
 /* fd_bmtree_depth and fd_bmtree_node_cnt respectively return the number
    of layers (counting leaf and root) and total number of nodes in a
-   binary Merkle tree with leaf_cnt leaves.  leaf_cnt in [0, ULONG_MAX].
+   binary Merkle tree with leaf_cnt leaves.  For fd_bmtree_depth, leaf_cnt
+   is in [0, ULONG_MAX]; fd_bmtree_node_cnt requires leaf_cnt <= 2^63.
    */
 FD_FN_CONST ulong fd_bmtree_depth(    ulong leaf_cnt );
 FD_FN_CONST ulong fd_bmtree_node_cnt( ulong leaf_cnt );
@@ -447,8 +448,8 @@ fd_bmtree_from_proof( fd_bmtree_node_t const * leaf,
 
    Note that a return value of 1 does not necessarily imply the leaf is
    correct, as there may not be enough information to determine it yet.
-   In that case, fd_bmtreep_fini or another call to fd_bmtreep_insert
-   will return 0. */
+   In that case, fd_bmtree_commitp_fini or another call to
+   fd_bmtree_commitp_insert_with_proof will return 0. */
 
 int
 fd_bmtree_commitp_insert_with_proof( fd_bmtree_commit_t *     state,

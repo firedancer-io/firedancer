@@ -16,8 +16,6 @@ struct fd_txn_return_data {
 };
 typedef struct fd_txn_return_data fd_txn_return_data_t;
 
-/* fd_exec_txn_ctx_t is the context needed to execute a transaction. */
-
 FD_PROTOTYPES_BEGIN
 
 /* Returns 0 on success, and non zero otherwise.  On failure, the out
@@ -57,7 +55,7 @@ fd_runtime_load_txn_address_lookup_tables( fd_txn_t const *         txn,
    transaction fee calculations but we still need to maintain the old
    logic for recent blockhashes sysvar (and nonce logic that relies on
    it). Thus, a separate bank field, `rbh_lamports_per_sig`, tracks the
-   updates to the fee rate governor derived lamports-per-second value.
+   updates to the fee rate governor derived lamports-per-signature value.
 
    Relevant links:
    - Deprecation issue tracker:
@@ -180,7 +178,7 @@ fd_runtime_account_check_exists( fd_txn_in_t const * txn_in,
 
 /* The fee payer is a valid modifiable account if it is passed in as writable
    in the message via a valid signature. We ignore if the account has been
-   demoted or not (see fd_exec_txn_ctx_account_is_writable_idx) for more details.
+   demoted or not (see fd_runtime_account_is_writable_idx) for more details.
    Agave and Firedancer will reject the fee payer if the transaction message
    doesn't have a writable signature. */
 

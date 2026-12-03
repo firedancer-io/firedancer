@@ -208,8 +208,8 @@ extern char const fd_tls13_srv_sign_prefix[ 98 ];
 
 #define FD_TLS_SERVER_CERT_MSG_SZ_MAX (FD_TLS_SERVER_CERT_SZ_MAX+13UL)
 
-/* FD_TLS_EXT_QUIC_PARAMS_SZ is the max permitted byte size of encoded
-   QUIC transport parameters */
+/* FD_TLS_EXT_QUIC_PARAMS_SZ_MAX bounds the encoded QUIC transport
+   parameters accepted in EncryptedExtensions. */
 
 # define FD_TLS_EXT_QUIC_PARAMS_SZ_MAX (510UL)
 

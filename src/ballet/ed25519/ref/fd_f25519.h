@@ -57,7 +57,7 @@ fd_f25519_add( fd_f25519_t * r,
   return r;
 }
 
-/* fd_f25519_add computes r = a - b, and returns r. */
+/* fd_f25519_sub computes r = a - b, and returns r. */
 FD_25519_INLINE fd_f25519_t *
 fd_f25519_sub( fd_f25519_t * r,
                fd_f25519_t const * a,
@@ -67,7 +67,7 @@ fd_f25519_sub( fd_f25519_t * r,
   return r;
 }
 
-/* fd_f25519_add computes r = a + b, and returns r.
+/* fd_f25519_add_nr computes r = a + b, and returns r.
    Note: this does NOT reduce the result mod p.
    It can be used before mul, sqr. */
 FD_25519_INLINE fd_f25519_t *
@@ -89,7 +89,7 @@ fd_f25519_sub_nr( fd_f25519_t * r,
   return r;
 }
 
-/* fd_f25519_add computes r = -a, and returns r. */
+/* fd_f25519_neg computes r = -a, and returns r. */
 FD_25519_INLINE fd_f25519_t *
 fd_f25519_neg( fd_f25519_t * r,
                fd_f25519_t const * a ) {
@@ -97,7 +97,7 @@ fd_f25519_neg( fd_f25519_t * r,
   return r;
 }
 
-/* fd_f25519_add computes r = a * k, k=121666, and returns r. */
+/* fd_f25519_mul_121666 computes r = a * k, k=121666, and returns r. */
 FD_25519_INLINE fd_f25519_t *
 fd_f25519_mul_121666( fd_f25519_t * r,
                       fd_f25519_t const * a ) {

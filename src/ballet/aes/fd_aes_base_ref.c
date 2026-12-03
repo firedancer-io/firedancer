@@ -1,4 +1,4 @@
-/* fd_aes_ref.c was imported from the OpenSSL project circa 2023-Aug.
+/* fd_aes_base_ref.c was imported from the OpenSSL project circa 2023-Aug.
    Original source file:  crypto/aes/aes_core.c */
 
 /*

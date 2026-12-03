@@ -7,7 +7,8 @@ fd_bn254_fp12_sqr_fast( fd_bn254_fp12_t * r,
                         fd_bn254_fp12_t const * a ) {
   /* Cyclotomic sqr, https://eprint.iacr.org/2009/565, Sec. 3.2.
      Variant of https://eprint.iacr.org/2010/354, Alg. 24.
-     This works when a^(p^6+1)=1, e.g. during pairing final exp. */
+     Requires a in the cyclotomic subgroup, a^(p^4-p^2+1)=1,
+     as after the easy part of pairing final exponentiation. */
   fd_bn254_fp2_t t[9];
 
   fd_bn254_fp2_sqr( &t[0], &a->el[1].el[1] );

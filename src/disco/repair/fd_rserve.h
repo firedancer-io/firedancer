@@ -18,7 +18,7 @@
 
 
 struct __attribute__((packed)) ping_cache_key {
-  fd_pubkey_t pubkey; /* pubkey of the node which sent the ping */
+  fd_pubkey_t pubkey; /* pubkey of the remote requester expected to return a pong */
   uint        ip4;    /* source ipv4 address of the pong */
   ushort      port;   /* source udp port of the pong */
 };

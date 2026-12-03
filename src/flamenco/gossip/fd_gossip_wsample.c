@@ -292,7 +292,7 @@ fd_gossip_wsample_join( void * shwsample ) {
 static inline int
 is_active( ulong stake,
            int   ping_tracked ) {
-  /* 1. If the node has more than FD_GOSSIP_STAKED_THRESHOLD lamports
+  /* 1. If the node has at least FD_GOSSIP_STAKED_THRESHOLD lamports
         staked, it is active */
   if( FD_UNLIKELY( stake>=FD_GOSSIP_STAKED_THRESHOLD ) ) return 1;
 

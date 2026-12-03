@@ -13,7 +13,7 @@ fd_x509_mock_tpl[ FD_X509_MOCK_CERT_SZ ] = {
         /* INTEGER  2 */
         0x02, 0x01, 0x02,
 
-      /* serialNumber CertificateSerialNumber INTEGER (62 bit) */
+      /* serialNumber CertificateSerialNumber INTEGER (57 bit) */
       0x02, 0x08,
       0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
 

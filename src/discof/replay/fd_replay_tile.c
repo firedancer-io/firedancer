@@ -196,8 +196,7 @@ query_next_leader_slot( fd_replay_tile_t * ctx,
   return ctx->next_leader_query_slot;
 }
 
-/* refresh_epoch_info republishes the epoch fields wait_info exposes.
-   Call wherever reset_slot moves. */
+/* refresh_epoch_info republishes the epoch fields wait_info exposes. */
 
 static void
 refresh_epoch_info( fd_replay_tile_t * ctx,
@@ -663,9 +662,7 @@ replay_block_start( fd_replay_tile_t * ctx,
   FD_CHECK_CRIT( parent_bank, "invariant violation: parent bank is NULL" );
   FD_CHECK_CRIT( parent_bank->state==FD_BANK_STATE_FROZEN || parent_bank->state==FD_BANK_STATE_PRUNABLE, "invariant violation: parent bank is not in correct state" );
 
-  /* Clone the bank from the parent.  We must special case the first
-     slot that is executed as the snapshot does not provide a parent
-     block id. */
+  /* Clone the bank from the parent. */
 
   bank = fd_banks_clone_from_parent( ctx->banks, bank_idx );
   if( FD_UNLIKELY( !bank ) ) {
@@ -1822,10 +1819,6 @@ replay_block_complete( fd_replay_tile_t *        ctx,
   fd_banks_mark_bank_frozen( bank );
   bank->block_completed_nanos = fd_clock_tile_now( ctx->clock );
 
-  /**********************************************************************/
-  /* Bank hash comparison, and halt if there's a mismatch after replay  */
-  /**********************************************************************/
-
   /* Must be last so we can measure completion time correctly, even
      though we could technically do this before the hash cmp. */
   publish_slot_completed( ctx, stem, bank, 0, 0 /* is_leader */, execution_fees_pre_settle, priority_fees_pre_settle, footer );
@@ -2247,12 +2240,8 @@ init_after_snapshot( fd_replay_tile_t *  ctx,
   fd_runtime_update_next_leaders( bank, ctx->runtime_stack );
   fd_runtime_update_leaders( bank, ctx->runtime_stack );
 
-  /* Typically, when we cross an epoch boundary during normal
-     operation, we publish the stake weights for the new epoch.  But
-     since we are starting from a snapshot, we need to publish two
-     epochs worth of stake weights: the previous epoch (which is
-     needed for voting on the current epoch), and the current epoch
-     (which is needed for voting on the next epoch). */
+  /* Publish the current and next epochs at boot.  Normal epoch
+     transitions publish the next epoch only. */
   publish_epoch_info( ctx, stem, bank, 0 );
   publish_epoch_info( ctx, stem, bank, 1 );
   fd_pubkey_t const * leader = fd_multi_epoch_leaders_get_leader_for_slot( ctx->mleaders, bank->f.slot );
@@ -2451,8 +2440,6 @@ boot_genesis( fd_replay_tile_t *        ctx,
   fd_hash_t const * block_hash = fd_blockhashes_peek_last_hash( &bank->f.block_hash_queue );
   fd_txncache_finalize_fork( ctx->txncache, bank->txncache_fork_id, 0UL, block_hash->uc );
 
-  /* We call this after fd_runtime_read_genesis, which sets up the
-     slot_bank needed in blockstore_init. */
   init_after_snapshot( ctx, stem );
 
   ctx->published_root_slot = 0UL;
@@ -2658,8 +2645,6 @@ on_snapshot_message( fd_replay_tile_t *  ctx,
     block_id_ele->block_info = fd_block_id( snapshot_slot, manifest_block_id.uc );
     FD_TEST( fd_block_id_map_ele_insert( ctx->block_id_map, block_id_ele, ctx->block_id_arr ) );
 
-    /* We call this after fd_runtime_read_genesis, which sets up the
-       slot_bank needed in blockstore_init. */
     init_after_snapshot( ctx, stem );
 
     long now = fd_log_wallclock();
@@ -2877,8 +2862,7 @@ mark_bank_dead( fd_replay_tile_t *        ctx,
      abandoned flavor.  Exactly one of the two reasons is set.
      A previously PRUNABLE (evicted) bank converted by this walk reports
      here like any other: eviction emits no row, and the sched-drain
-     emission is gated on the state still being PRUNABLE.  Blocks still
-     receiving FECs dedup the slot-completion report via dead_reported. */
+     emission is gated on the state still being PRUNABLE. */
   int abandoned = abandoned_reason!=FD_EVENT_BLOCK_COMPLETED_ABANDONED_REASON_NOT_ABANDONED;
   for( ulong i=0UL; i<dead_idxs_cnt; i++ ) {
     fd_block_id_ele_t * ele = &ctx->block_id_arr[ dead_idxs[ i ] ];
@@ -3147,7 +3131,7 @@ can_process_rotor_fec( fd_replay_tile_t       * ctx,
     int is_new_block = fec->fec_set_idx==fec->update_parent_fec_idx && !fec->is_leader;
     if( FD_UNLIKELY( is_new_block ) ) {
       ctx->metrics.banks_full++;
-      if( FD_UNLIKELY( fd_sched_is_drained( ctx->sched ) && !ctx->snapmk.active ) ) *evict_banks_out = 1; /* see can_process_fec */
+      if( FD_UNLIKELY( fd_sched_is_drained( ctx->sched ) && !ctx->snapmk.active ) ) *evict_banks_out = 1; /* see can_process_rotor_fec */
       return PROCESS_FEC_WAIT;
     }
   }
@@ -3711,8 +3695,7 @@ process_exec_task_done( fd_replay_tile_t *          ctx,
 
 }
 
-/* Essentially an inlined version of try_process_fec that reads off the
-   dcache directly, instead of the reasm out_queue.
+/* Processes a FEC set directly from the rotor dcache.
    All FECs processed by this function must be safe to be forever
    removed from the dcache. */
 static void
@@ -4976,7 +4959,7 @@ during_housekeeping( fd_replay_tile_t * ctx ) {
    input poll, except REPLAY_SIG_SLOT_STATES, which adds one to each. */
 #define STEM_BURST (fd_ulong_max( 5UL, FD_EXECRP_SIGVERIFY_SIG_PARA+2UL ))
 
-/* Housekeeping interval in ticks, tuned independently of output-link
+/* Housekeeping interval in nanoseconds, tuned independently of output-link
    depths. */
 #define STEM_LAZY ((long)36865)
 

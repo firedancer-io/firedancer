@@ -4,7 +4,7 @@
 /* Implementation of the BN254 scalar field, based on fiat-crypto.
 
    This covers 2 main use cases:
-   - scalar validation, used e.g. in BN254 point scalar mul
+   - scalar validation, used by Poseidon
    - scalar arithmetic, used e.g. to compute Poseidon hash
 
    The primary consumer is Firedancer VM (Solana syscalls).

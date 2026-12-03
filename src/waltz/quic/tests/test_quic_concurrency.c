@@ -133,7 +133,7 @@ main( int     argc,
 
     ulong sz = fd_quic_encode_stream_frame(
         frame_buf, frame_buf+sizeof(frame_buf),
-        /* stream_id */ conn->srx->rx_hi_stream_id,
+        /* stream_id */ FD_QUIC_STREAM_TYPE_UNI_CLIENT,
         /* off */ 0, /* len */ 0, /* fin */ 1 );
     FD_TEST( sz!=FD_QUIC_ENCODE_FAIL );
     sz += 64;

@@ -5,14 +5,14 @@
 #include "../../util/fd_hash32.h"
 
 /* fd_gossip_purged implements the "purged" side-table of the CRDS.
-   When a CRDS entry is overridden by a newer value, fails to insert
+   When a CRDS entry is replaced, expires, is evicted, fails to insert
    (stale), or is dropped because the origin has no known contact info,
    its hash is recorded here so it can appear in bloom filters and
    prevent peers from re-sending it.
 
    There are three mutually exclusive lists:
 
-     - replaced_dlist:        Entries replaced by a newer value.  Expire in 60s.
+     - replaced_dlist:        Replaced, expired, or evicted entries.  Expire in 60s.
      - failed_inserts_dlist:  Entries that failed to upsert.     Expire in 60s.
      - no_contact_info_dlist: Entries dropped for missing CI.    Expire in ~2 days.
 
@@ -123,7 +123,7 @@ fd_gossip_hset_t const *
 fd_gossip_purged_hset( fd_gossip_purged_t const * purged );
 
 /* fd_gossip_purged_insert_replaced records a hash that was purged
-   because a newer CRDS value replaced it. */
+   because it was replaced, expired, or evicted. */
 
 void
 fd_gossip_purged_insert_replaced( fd_gossip_purged_t * purged,

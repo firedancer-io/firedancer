@@ -41,8 +41,7 @@ fd_bundle_auther_t *
 fd_bundle_auther_init( fd_bundle_auther_t * auther );
 
 /* fd_bundle_auther_poll does request work.  Should be called as soon as
-   possible if auther->needs_poll is set.  Otherwise, should be called
-   at a low rate (once every ~100ms). */
+   possible if auther->needs_poll is set. */
 
 void
 fd_bundle_auther_poll( fd_bundle_auther_t *   auther,

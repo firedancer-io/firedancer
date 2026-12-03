@@ -71,7 +71,7 @@ typedef struct fd_aes_gcm_avx10_state fd_aes_gcm_avx10_t;
 #if FD_HAS_AVX512 && FD_HAS_GFNI && FD_HAS_AESNI
 #define FD_AES_GCM_IMPL 3 /* AVX10.1/512, VAES, VPCLMUL */
 #elif FD_HAS_AVX && FD_HAS_AESNI
-#define FD_AES_GCM_IMPL 2 /* AVX2, VAES */
+#define FD_AES_GCM_IMPL 2 /* AES-NI, AVX */
 #elif FD_HAS_AESNI
 #define FD_AES_GCM_IMPL 1 /* AESNI */
 #else
@@ -149,13 +149,13 @@ fd_aes_256_gcm_init( fd_aes_gcm_t * aes_gcm,
   fd_aes_gcm_init( aes_gcm, key, 32UL, iv );
 }
 
-/* fd_aes_gcm_aead_{encrypt,decrypt} implements the AES-GCM AEAD cipher
+/* fd_aes_gcm_{encrypt,decrypt} implements the AES-GCM AEAD cipher
    c points to the ciphertext buffer.  p points to the plaintext buffer.
    sz is the length of the p and c buffers.  p,c,sz do not have align-
-   ment requirements.  iv points to the 12 byte initialization vector.
+   ment requirements.  The IV is set during initialization or by set_iv.
    aad points to the 'associated data' buffer (with size aad_sz).  tag
-   points to the 16 byte authentication tag (written by both decrypt and
-   encrypt).
+   points to the 16 byte authentication tag (written by encrypt and read
+   by decrypt).
 
    (AAD serves to mix in arbitrary additional data into the auth tag,
    such that tampering with the AAD results in a decryption failure)

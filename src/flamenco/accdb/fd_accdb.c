@@ -1099,7 +1099,7 @@ write_iov( fd_accdb_t *   accdb,
 }
 
 /* read_full reads sz bytes at file offset off into buf.  preadv2, not
-   pread: tile seccomp policies allow only preadv2 on the accounts fd. */
+   pread: callers such as exec tiles allow only preadv2 on the accounts fd. */
 
 static void
 read_full( fd_accdb_t * accdb,
@@ -1788,8 +1788,8 @@ purge_inner( fd_accdb_t *       accdb,
 }
 
 /* root_level roots fork_id, the only child of the current root,
-   on the accdb tile.  Siblings were already detached and purged by
-   fd_accdb_advance_root. */
+   on the accdb tile.  Siblings were detached by fd_accdb_advance_root
+   and purged by background_requests. */
 
 static void
 root_level( fd_accdb_t *       accdb,

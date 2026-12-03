@@ -126,7 +126,7 @@ fd_bn254_fp_add( fd_bn254_fp_t * r,
                  fd_bn254_fp_t const * a,
                  fd_bn254_fp_t const * b ) {
 #if FD_HAS_X86 && defined(__ADX__)
-  /* t = a + b (a,b < p < 2^254 so no carry out of 254 bits)
+  /* t = a + b (a,b < p < 2^254 so no carry out of 256 bits)
      then r = min(t, t - p) via a branchless borrow-select.
      This ends up being a shorter dependency chain than fiat's wide-add
      + cmov strategy. */
@@ -520,7 +520,7 @@ fd_bn254_fp2_inv( fd_bn254_fp2_t * r,
    https://eprint.iacr.org/2012/685, Alg. 8.
 
    For bn254 the non-residue is i with i^2 = -1, so norm(c) = c0^2 + c1^2.
-   This method costs us 2 fp_sqrt + 1 fp_inv + a few fp_mul/sqr.
+   The general path costs up to 3 fp_sqrt + 1 fp_inv + a few fp_mul/sqr.
    The method described in Alg. 9 is 2 fp2_pow, which is more expensive. */
 static inline fd_bn254_fp2_t *
 fd_bn254_fp2_sqrt( fd_bn254_fp2_t * r,
@@ -765,7 +765,7 @@ fd_bn254_fp6_inv( fd_bn254_fp6_t * r,
   fd_bn254_fp2_mul( &t[4], &a->el[2], &t[2] );
   fd_bn254_fp2_mul_by_xi( &t[4], &t[4] );
   fd_bn254_fp2_add( &t[3], &t[3], &t[4] );
-  /* t3 := t6 = t6 + (xi * a2 * c1 =: t4) */
+  /* t3 := t6 = t6 + (xi * a1 * c2 =: t5) */
   fd_bn254_fp2_mul( &t[5], &a->el[1], &t[1] );
   fd_bn254_fp2_mul_by_xi( &t[5], &t[5] );
   fd_bn254_fp2_add( &t[3], &t[3], &t[5] );

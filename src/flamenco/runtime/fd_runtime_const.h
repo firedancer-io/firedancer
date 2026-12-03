@@ -22,7 +22,8 @@ FD_PROTOTYPES_BEGIN
 #define FD_RUNTIME_MAX_STAKE_ACCOUNTS (2150000UL)
 
 /* FD_RUNTIME_MAX_STAKE_DELEGATION_DISK_RECORDS is the maximum number
-   of records in each stake-delegation disk tier. */
+   of stake-delegation delta records on disk.  The disk root capacity
+   is FD_RUNTIME_MAX_STAKE_ACCOUNTS plus twice this limit. */
 
 #define FD_RUNTIME_MAX_STAKE_DELEGATION_DISK_RECORDS (100000000UL)
 
