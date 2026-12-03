@@ -141,7 +141,8 @@ fd_vote_stakes_snap_insert_t_2( fd_vote_stakes_t *              vote_stakes,
                                 fd_validator_location_t const * location );
 
 /* fd_vote_stakes_snap_insert_t_n inserts a new vote account into the
-   t-n set, n in 3..5, and marks that set resident.  This skips over
+   t-n set, n in 3..5, and marks that set resident.  Zero stake and
+   epochs earlier than n-2 are ignored.  This skips over
    any vote account validation and should only be used when loading in
    vote accounts from a snapshot. */
 
@@ -164,7 +165,8 @@ fd_vote_stakes_snap_insert_t_n( fd_vote_stakes_t *              vote_stakes,
    This can be called repeatedly after a boundary-crossing
    fd_vote_stakes_new_fork.  An account will only be inserted if it
    matches the semantics of the validator_admission_ticket feature.
-   The top 2000 vote accounts by stake are inserted into the t-1 set. */
+   At most the top 2000 vote accounts by stake are retained; all
+   accounts tied at the cutoff stake are excluded. */
 
 void
 fd_vote_stakes_insert( fd_vote_stakes_t *              vote_stakes,
@@ -191,8 +193,9 @@ fd_vote_stakes_finalize( fd_vote_stakes_t * vote_stakes,
                          ushort             fork_id,
                          int                iter_kind );
 
-/* fd_vote_stakes_purge_fork removes a t-1 set.  This should be called
-   when the banks are evicting a bank or during root advancement. */
+/* fd_vote_stakes_purge_fork releases a fork id and its reference to
+   the t-1 set.  The set is freed when its last reference is released.
+   This should be called when the banks are evicting a bank or during root advancement. */
 
 void
 fd_vote_stakes_purge_fork( fd_vote_stakes_t * vote_stakes,

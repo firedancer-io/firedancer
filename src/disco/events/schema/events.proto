@@ -5340,7 +5340,7 @@ message MetricsNetlnkNeighborProbeRequested {
   uint64 in_flight = 2;
   // Neighbor table had no room for a placeholder entry
   uint64 table_full = 3;
-  // Netlink send failed
+  // UDP neighbor probe send failed
   uint64 send_failed = 4;
   // Per-host probe rate limit hit
   uint64 host_rate_limited = 5;
@@ -7166,7 +7166,7 @@ message MetricsVotorClientConnUsed {
 message MetricsVotorCertRx {
   // Cert was handed to the pool and accepted
   uint64 success = 1;
-  // Cert was truncated or had trailing bytes
+  // Cert was truncated
   uint64 bad_size = 2;
   // Cert had an invalid version, tag, bitmap, or signature encoding
   uint64 bad_encoding = 3;
@@ -7192,7 +7192,7 @@ message MetricsVotorCertRx {
 message MetricsVotorVoteRx {
   // Vote was handed to the pool and accepted
   uint64 success = 1;
-  // Vote was truncated or had trailing bytes
+  // Vote was truncated
   uint64 bad_size = 2;
   // Vote had an invalid version, tag, or signature encoding
   uint64 bad_encoding = 3;

@@ -267,7 +267,7 @@ fd_rangeproofs_verify(
 
   /* https://github.com/solana-program/zk-elgamal-proof/blob/zk-sdk%40v5.0.1/zk-sdk/src/range_proof/mod.rs#L391-L411 */
 
-  // H: - ( eb + c t_xb )
+  // H: - ( eb + d t_xb )
   uchar const *eb = range_proof->e_blinding;
   uchar const *txb = range_proof->tx_blinding;
   fd_curve25519_scalar_muladd( &scalars[ 1*32 ], d, txb, eb );
@@ -302,7 +302,7 @@ fd_rangeproofs_verify(
   // s_i for generators_G, generators_H
   uchar *s = &scalars[ (idx+n)*32 ];
   fd_curve25519_scalar_mul( &s[ 0*32 ], allinv, y ); // allinv also contains 1/y
-  // s[i] = s[ i-k ] * u[ k+1 ]^2   (k the "next power of 2" wrt i)
+  // s[2^k+j] = s[j] * u[logn-1-k]^2, for j in [0,2^k)
   for( ulong k=0; k<logn; k++ ) {
     ulong powk = (1UL << k);
     for( ulong j=0; j<powk; j++ ) {

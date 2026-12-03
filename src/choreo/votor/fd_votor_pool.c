@@ -880,8 +880,6 @@ slot_state_null( slot_state_t *  self,
   self->sent_safe_to_skip          = 0;
 }
 
-/* Replaces our rank own_rank (USHORT_MAX if unstaked). */
-
 /* Definition 13. SlotState::add_cert */
 
 static void

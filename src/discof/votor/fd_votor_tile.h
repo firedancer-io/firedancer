@@ -34,7 +34,7 @@
 
 #define QUIC_DGRAM_BURST (9UL)
 
-#define FD_VOTOR_OUT_BURST (1UL+FD_VOTOR_SLOTS_PER_WINDOW+1UL+QUIC_DGRAM_BURST+1UL) /* 1 leader + 4 reward + 1 republished reward, then 2 certed or 1 quorum + 1 repair, or a catchup repair per datagram, + 1 parent ready */
+#define FD_VOTOR_OUT_BURST (1UL+FD_VOTOR_SLOTS_PER_WINDOW+1UL+QUIC_DGRAM_BURST+1UL)
 
 /* fd_votor_certed notifies that we have a valid cert for the block
    reaching a given state.  A final cert names only its slot, so it is
@@ -68,8 +68,8 @@ struct fd_votor_leader {
 };
 typedef struct fd_votor_leader fd_votor_leader_t;
 
-/* fd_votor_repair names a block the pool has certs or votes for but
-   replay has not completed, so repair fetches it.  A slot past the pool
+/* fd_votor_repair names a block the pool has certs or votes for,
+   so repair can fetch it if needed.  A slot past the pool
    window has a verified cert and a null block_id, so repair
    catches up toward it. */
 

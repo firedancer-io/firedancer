@@ -76,9 +76,9 @@
    block_id is known before delivery, and so replay can identify how to
    allocate banks in the equivocation case.
 
-   Replay can rely on the fact that any new version of the slot
-   (equivocations or not) is delivered from FEC 0 — blocks are never
-   delivered starting mid-block. There is also at most one live delivery
+   Each new slot version is delivered starting at its UpdateParent
+   FEC, which can have a nonzero index.  There is also at most one live
+   delivery
    stream per logical block.  When the turbine version is being streamed
    in, the block_id is still unknown, but if a votor-driven version of
    the block arrives before the turbine copy is complete, replay keeps

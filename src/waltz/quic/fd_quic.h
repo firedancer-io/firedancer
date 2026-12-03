@@ -632,10 +632,10 @@ fd_quic_conn_tx_stream( fd_quic_conn_t * conn,
 FD_QUIC_API long
 fd_quic_get_next_wakeup( fd_quic_t * quic );
 
-/* fd_quic_service services the next QUIC connection at each service
-   level, including ACK transmit, loss timeout, and idle timeout.
-   The user should call service at high frequency.  Returns the number
-   of connections serviced, where 0 means the call did no work. */
+/* fd_quic_service services the next due QUIC connection, including
+   ACK transmit, loss timeout, and idle timeout.  The user should call
+   service at high frequency.  Returns 1 if a connection was serviced,
+   or 0 if no connection was due. */
 
 FD_QUIC_API int
 fd_quic_service( fd_quic_t * quic,

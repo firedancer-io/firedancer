@@ -239,8 +239,9 @@ fd_vm_mem_cfg( fd_vm_t * vm ) {
    that simply returns either FD_VM_ERR_EBPF_ACCESS_VIOLATION or
    FD_VM_ERR_EBPF_STACK_ACCESS_VIOLATION. This has no consensus
    effects and is purely for logging purposes for fuzzing. Returns
-   FD_VM_ERR_EBPF_STACK_ACCESS_VIOLATION if the provided vaddr is in the
-   stack (0x200000000) and FD_VM_ERR_EBPF_ACCESS_VIOLATION otherwise.
+   FD_VM_ERR_EBPF_STACK_ACCESS_VIOLATION for the stack-frame range
+   [-1,64] in SBPF V0/V3, and FD_VM_ERR_EBPF_ACCESS_VIOLATION otherwise
+   (including all SBPF V1/V2 addresses).
 
    https://github.com/anza-xyz/sbpf/blob/v0.11.1/src/memory_region.rs#L834-L869 */
 static FD_FN_PURE inline int
@@ -256,29 +257,6 @@ fd_vm_generate_access_violation( ulong vaddr, ulong sbpf_version ) {
   }
   return FD_VM_ERR_EBPF_ACCESS_VIOLATION;
 }
-
-/* fd_vm_mem_haddr translates the vaddr range [vaddr,vaddr+sz) (in
-   infinite precision math) into the non-wrapping haddr range
-   [haddr,haddr+sz).  On success, returns haddr and every byte in the
-   haddr range is a valid address.  On failure, returns sentinel and
-   there was at least one byte in the virtual address range that did not
-   have a corresponding byte in the host address range.
-
-   IMPORTANT SAFETY TIP!  When sz==0, the return value currently is
-   arbitrary.  This is often fine as there should be no
-   actual accesses to a sz==0 region.  However, this also means that
-   testing return for sentinel is insufficient to tell if mapping
-   failed.  That is, assuming sentinel is a location that could never
-   happen on success:
-
-     sz!=0 and ret!=sentinel -> success
-     sz!=0 and ret==sentinel -> failure
-     sz==0 -> ignore ret, application specific handling
-
-   With ~O(2) extra fast branchless instructions, the below could be
-   tweaked in the sz==0 case to return NULL or return a non-NULL
-   sentinel value.  What is most optimal practically depends on how
-   empty ranges and NULL vaddr handling is defined in the application. */
 
 
 /* fd_vm_get_input_mem_region_idx returns the index into the input memory
@@ -511,6 +489,25 @@ ulong
 fd_vm_mem_haddr_st_slow( fd_vm_t * vm,
                          ulong     vaddr,
                          ulong     sz );
+
+/* fd_vm_mem_haddr translates the vaddr range [vaddr,vaddr+sz) (in
+   infinite precision math) into the non-wrapping haddr range
+   [haddr,haddr+sz).  On success, returns haddr and every byte in the
+   haddr range is a valid address.  On failure, returns sentinel and
+   the range was unmapped, out of bounds or not writable for a store.
+   Slow translation may grow stack/heap storage, update input-region
+   caches and mark writable accounts touched.
+
+   IMPORTANT SAFETY TIP!  When sz==0, the return value currently is
+   arbitrary.  This is often fine as there should be no
+   actual accesses to a sz==0 region.  However, this also means that
+   testing return for sentinel is insufficient to tell if mapping
+   failed.  That is, assuming sentinel is a location that could never
+   happen on success:
+
+     sz!=0 and ret!=sentinel -> success
+     sz!=0 and ret==sentinel -> failure
+     sz==0 -> ignore ret, application specific handling */
 
 static inline __attribute__((always_inline)) ulong
 fd_vm_mem_haddr( fd_vm_t *       vm,

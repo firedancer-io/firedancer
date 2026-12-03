@@ -4,9 +4,8 @@
 /* fd_quic_ack_tx.h provides APIs for generating ACK packets.
 
    fd_quic generates delayed ACKs fire-and-forget style.
-   Outgoing ACKs are artificially delayed by a pseudorandom delay.
-   The max delay is known to the peer via the max_ack_delay transport
-   parameter. */
+   ACK scheduling uses the configured delay and byte threshold; initial
+   and handshake ACK-eliciting packets trigger immediate service. */
 
 #include "fd_quic_common.h"
 
@@ -18,7 +17,7 @@
    Higher values decrease retransmission rates in case of excessive
    reordering.  Must be a power of 2.
 
-   Seq ack_queue_head-1 is always assumed to be valid. */
+   Seq head-1 is always assumed to be valid. */
 
 # define FD_QUIC_ACK_QUEUE_CNT (64)
 
@@ -44,19 +43,15 @@ typedef struct fd_quic_ack fd_quic_ack_t;
    is_elicited==1 if at least one ACK-eliciting frame was received.
    No ACK frames will be generated unless this is the case.
 
-   ack_instant==1 if an ACK for a packet must not be delayed.
-   This is currently the case for initial and handshake-level packets.
-   Note that is_elicited==1 takes priority.
-
-   The ack_queue ring caches the last generated ACK frames.  It uses
-   sequence numbers that wrap around in [0,2^32).  queue_tail is the seq
-   no of the oldest unsent ACK frame.  queue_head is the next unused
+   The queue ring caches the last generated ACK frames.  It uses
+   sequence numbers that wrap around in [0,2^32).  tail is the seq
+   no of the oldest unsent ACK frame.  head is the next unused
    seq.  Note that packet number ranges in this ring have no ordering
    requirements.
 
-   All fd_quic_ack_t in the ack_queue array are initialized, even when
+   All fd_quic_ack_t in the queue array are initialized, even when
    they are not present in the ring.  If the ring is empty (head==tail),
-   may peek the element at seq queue_head-1. */
+   may peek the element at seq head-1. */
 
 struct __attribute__((aligned(16))) fd_quic_ack_gen {
 
@@ -95,7 +90,7 @@ fd_quic_ack_pkt( fd_quic_ack_gen_t * gen,
 #define FD_QUIC_ACK_TX_CANCEL (4)
 #define FD_QUIC_ACK_TX_CNT    (5)
 
-/* fd_quic_ack_queue_ele returns the ack_queue element indexed by a
+/* fd_quic_ack_queue_ele returns the queue element indexed by a
    sequence number. */
 
 FD_FN_PURE static inline fd_quic_ack_t *

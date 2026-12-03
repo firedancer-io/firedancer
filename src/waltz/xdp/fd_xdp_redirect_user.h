@@ -24,8 +24,8 @@ fd_xsk_activate( fd_xsk_t * xsk,
 
 /* fd_xsk_deactivate uninstalls an XSK file descriptor from the XDP
    redirect program's XSKMAP.  XSK will cease to receive traffic.
-   Returns xsk on success or if no redirect program installation was
-   found.  On error, logs reason to warning log and returns NULL. */
+   Returns xsk on successful deletion.  On any map-delete error,
+   including ENOENT, logs a warning and returns NULL. */
 
 fd_xsk_t *
 fd_xsk_deactivate( fd_xsk_t * xsk,

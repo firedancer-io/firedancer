@@ -36,10 +36,10 @@
       accounts in the stake delegations struct.
    2. The stake delegations struct can have valid delegations for vote
       accounts which no longer exist.
-   3. There are no stake accounts which are valid delegations which
-      exist in the accounts database but not in fd_stake_delegations_t.
+   3. Valid delegations removed by inactive-stake pruning can remain
+      in the accounts database without a cache entry.
 
-   In practice, fd_stake_delegations_t are updated in 3 cases:
+   Common update paths include:
    1. During snapshot boot, snapin populates the root cache directly
       from the account stream.  The cache is refreshed after all
       accounts are loaded to resolve duplicate account versions, remove
@@ -54,7 +54,7 @@
       several hundred slots where their rewards are distributed. In this
       case, the cache is updated to reflect each stake account post
       reward distribution.
-   The stake accounts are read-only during the epoch boundary.
+   Epoch-boundary inactive-stake pruning also removes entries.
 
    The concurrency model is: every mutating operation takes the struct's
    write lock for its whole duration, so mutators are safe to call
@@ -386,11 +386,11 @@ fd_stake_delegations_prune_inactive_root( fd_stake_delegations_t *   stake_deleg
                                           fd_bank_t const *          emit_bank );
 
 /* fd_stake_delegations_refresh finalizes the root after a snapshot or
-   genesis load, before any slot executes.  Pure in-memory pass: drops
-   tombstones, drops delegations inactive in both epoch and epoch-1
-   when remove_inactive_stakes is set, sets the warmup rate and state
-   tag, accumulates the stake totals and refills the pool from disk
-   roots.  stake_history may be NULL. */
+   genesis load, before any slot executes.  Scans in-memory and disk
+   roots: drops tombstones and, when remove_inactive_stakes is set,
+   delegations inactive in both epoch and epoch-1.  Updates state tags
+   and stake totals, rewrites surviving disk records and refills the
+   pool from disk roots.  stake_history may be NULL. */
 
 void
 fd_stake_delegations_refresh( fd_stake_delegations_t *   stake_delegations,

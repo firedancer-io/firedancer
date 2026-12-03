@@ -111,7 +111,7 @@
                 "sent":                { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Neighbor solicit sent to the kernel" },
                 "in_flight":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Kernel already resolving this neighbor" },
                 "table_full":          { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Neighbor table had no room for a placeholder entry" },
-                "send_failed":         { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Netlink send failed" },
+                "send_failed":         { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "UDP neighbor probe send failed" },
                 "host_rate_limited":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Per-host probe rate limit hit" },
                 "global_rate_limited": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Global probe rate limit hit" }
             }

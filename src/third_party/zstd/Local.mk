@@ -22,7 +22,7 @@ ZSTD_OBJS:=\
   decompress/zstd_decompress_block
 
 ZSTD_DEFS:=-DZSTD_TRACE=0 -DDEBUGLEVEL=0 -DZSTD_LEGACY_SUPPORT=0 -DZSTD_ASAN_DONT_POISON_WORKSPACE=1 -DZSTD_MSAN_DONT_POISON_WORKSPACE=1
-# levels 4-15 (zstd_lazy.c) unused: callers use 1, 3, 19; an excluded level cascades to dfast
+# Excluded lazy-family strategies cascade to dfast; callers use levels 1, 3, 19
 ZSTD_DEFS+=-DZSTD_EXCLUDE_GREEDY_BLOCK_COMPRESSOR -DZSTD_EXCLUDE_LAZY_BLOCK_COMPRESSOR -DZSTD_EXCLUDE_LAZY2_BLOCK_COMPRESSOR -DZSTD_EXCLUDE_BTLAZY2_BLOCK_COMPRESSOR
 ZSTD_CFLAGS_NOWARN:=$(filter-out -W%,$(filter-out -Werror,$(CPPFLAGS) $(CFLAGS))) $(ZSTD_DEFS)
 # huf_decompress_amd64.S is the only asm; keep the C path for machines

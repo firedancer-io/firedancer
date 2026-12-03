@@ -477,8 +477,8 @@ struct fd_replay_tile {
      if we have received a block id from the FEC reassembler, and a
      message from PoH that the leader slot has ended.  After both of
      these conditions are met, then we are free to unbecome leader.
-     Exception: a slot aborted by a reset unbecomes leader on the PoH
-     slot-ended message alone; no block id will ever arrive for it. */
+     A root at or past the leader slot also ends leadership without
+     waiting for the block id. */
   uint        is_leader : 1;
   uint        supports_leader : 1;
   int         recv_poh;

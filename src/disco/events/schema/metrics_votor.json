@@ -108,7 +108,7 @@
             },
             "fields": {
                 "success":                  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Vote was handed to the pool and accepted" },
-                "bad_size":                 { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Vote was truncated or had trailing bytes" },
+                "bad_size":                 { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Vote was truncated" },
                 "bad_encoding":             { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Vote had an invalid version, tag, or signature encoding" },
                 "unknown_signer":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Sending connection had no authenticated identity" },
                 "not_peer":                 { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Sender was not in the peer set" },
@@ -130,7 +130,7 @@
             },
             "fields": {
                 "success":                  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Cert was handed to the pool and accepted" },
-                "bad_size":                 { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Cert was truncated or had trailing bytes" },
+                "bad_size":                 { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Cert was truncated" },
                 "bad_encoding":             { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Cert had an invalid version, tag, bitmap, or signature encoding" },
                 "shred_version_mismatched": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Cert was for a different shred version" },
                 "unknown_signer":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Sending connection had no authenticated identity" },

@@ -9,9 +9,9 @@
    budget instead. */
 #define FD_POH_ALPENGLOW_MAX_MICROBLOCKS_PER_SLOT (131072UL)
 
-/* Per-transaction lifecycle timing for a leader block, captured by poh
-   in mix order for telemetry purposes.  The records are stored in a
-   shared txn_timing[] array. */
+/* Per-transaction lifecycle timing for a leader block, captured by motor
+   in mix order for telemetry purposes.  The records are stored in the
+   rec[] arrays of the shared ldr_tt tables. */
 
 struct fd_leader_txn_timing_rec {
   long received_ns;

@@ -1,7 +1,8 @@
 /* Tests are run through `make run-test-vectors` and are available at:
    https://github.com/firedancer-io/test-vectors/tree/main/instr/fixtures/zk_sdk
 
-   This unit test just runs an instance of pubkey_validity. */
+   This unit test covers pubkey_validity and the grouped-ciphertext
+   identity-key regression. */
 #include "fd_zksdk_private.h"
 #include "../hex/fd_hex.h"
 #include "../ed25519/fd_curve25519_scalar.h"

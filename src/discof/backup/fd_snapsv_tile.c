@@ -942,8 +942,9 @@ static ulong
 rlimit_file_cnt( fd_topo_t const *      topo,
                  fd_topo_tile_t const * tile ) {
   (void)topo;
-  /* stderr, logfile, boot control pipe, io_uring, listen socket, one
-     spare for accept, the snapshot pool, and active connections */
+  /* Budget for stderr, logfile, boot control pipe, io_uring, listen
+     socket and the snapshot pool, with additional headroom.  Accepted
+     connections use io_uring direct descriptors. */
   return 6UL + tile->snapsv.snap_max + tile->snapsv.conn_max;
 }
 
@@ -1266,7 +1267,7 @@ build_err_hdr( char  out[ static RES_HDR_MAX ], /* not a cstr */
   return (ulong)( p - out );
 }
 
-/* serve_http_err dispatches a RES_WRITE_HDR job for a generic HTTP
+/* serve_http_err handles CONN_STATE_RES_WRITE_ERR for a generic HTTP
    error page. */
 
 static void
@@ -1427,7 +1428,7 @@ build_redirect_hdr( char        out[ static RES_HDR_MAX ], /* not a cstr */
   return (ulong)( p - out );
 }
 
-/* serve_redirect dispatches a RES_WRITE_HDR job for a /snapshot.tar.bz2
+/* serve_redirect handles CONN_STATE_RES_REDIRECT for a /snapshot.tar.bz2
    redirect. */
 
 static void
@@ -1614,8 +1615,8 @@ hdr_has_token( char const * value,
   return 0;
 }
 
-/* handle_peek handles newly received TCP data.  peek_len bytes of
-   unconsumed request head sit at conn->req_len in the iobuf. */
+/* handle_peek handles res newly peeked TCP bytes following the
+   conn->req.len bytes already buffered in the iobuf. */
 
 static void
 handle_peek( fd_snapsv_t *       ctx,

@@ -30,21 +30,17 @@ typedef struct fd_grpc_h2_stream fd_grpc_h2_stream_t;
 
 struct fd_grpc_client_metrics {
 
-  /* wakeup_cnt counts the number of times the gRPC client was polled
-     for I/O. */
+  /* Not populated. */
   ulong wakeup_cnt;
 
-  /* stream_err_cnt counts the number of survivable stream errors.
-     These include out-of-memory conditions and decode failures. */
+  /* Not populated. */
   ulong stream_err_cnt;
 
-  /* conn_err_cnt counts the number of connection errors that resulted
-     in connection termination.  These include protocol and I/O errors. */
+  /* Not populated. */
   ulong conn_err_cnt;
 
-  /* stream_chunks_tx_cnt increments whenever a DATA frame containing
-     request bytes is sent.  stream_chunks_tx_bytes counts the number of
-     stream bytes sent. */
+  /* stream_chunks_tx_cnt increments when a request finishes sending.
+     stream_chunks_tx_bytes counts HTTP/2 bytes sent to the transport. */
   ulong stream_chunks_tx_cnt;
   ulong stream_chunks_tx_bytes;
 
@@ -54,30 +50,16 @@ struct fd_grpc_client_metrics {
   ulong stream_chunks_rx_cnt;
   ulong stream_chunks_rx_bytes;
 
-  /* requests_sent increments whenever a gRPC request finished sending. */
+  /* requests_sent increments when a gRPC request is started. */
   ulong requests_sent;
 
   /* streams_active is the number of streams not in 'closed' state. */
   long streams_active;
 
-  /* rx_wait_ticks_cum is the cumulative time in ticks that incoming
-     gRPC messages were in a "waiting" state.  The waiting state begins
-     when the first byte of a HTTP/2 frame is received, and ends when
-     all gRPC message bytes are received.
-
-     This is a rough measure of server-to-client congestion.  On a
-     healthy connection, this value should be close to zero. */
+  /* Not populated. */
   long rx_wait_ticks_cum;
 
-  /* tx_wait_ticks_cum is the cumulative time in ticks that an outgoing
-     message was in a "waiting" state.  The waiting state begins when
-     a message is ready to be sent, and ends when all message bytes were
-     handed to the TCP layer.
-
-     This is a rough measure of client-to-server congestion, which can
-     be caused by the TCP server receive window, TCP client congestion
-     control, or HTTP/2 server flow control.  On a healthy connection,
-     this value should be close to zero. */
+  /* Not populated. */
   long tx_wait_ticks_cum;
 
 };
@@ -90,8 +72,7 @@ typedef struct fd_grpc_client_metrics fd_grpc_client_metrics_t;
 struct fd_grpc_client_callbacks {
 
   /* conn_established is called when the initial HTTP/2 SETTINGS
-     exchange concludes.  Technically, requests can be sent before this
-     point, though. */
+     exchange concludes.  Requests can be sent after this callback. */
 
   void
   (* conn_established)( void * app_ctx );

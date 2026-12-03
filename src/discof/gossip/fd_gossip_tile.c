@@ -290,8 +290,9 @@ after_credit( fd_gossip_tile_ctx_t * ctx,
   ctx->stem = stem;
 
   if( FD_UNLIKELY( ctx->is_pending_set_identity ) ) {
-    /* the identity key is swapped after the sign tile has been swapped
-       because the below function directly sends a sign request. */
+    /* Apply the pending identity after sign has switched.  Removing the
+       new identity from the ping tracker may publish to reliable
+       gossvf_out. */
     FD_BASE58_ENCODE_32_BYTES( ctx->keyswitch->bytes, _new_id_b58 );
     fd_gossip_set_identity( ctx->gossip,
                             ctx->keyswitch->bytes,
@@ -841,7 +842,9 @@ populate_allowed_fds( fd_topo_t const *      topo,
 
    gossvf_out (via gossip_ping_tracker_change_fn):
      tx_ping evictions + expiries            FD_PING_TRACKER_MAX
-     fd_ping_tracker_track from rx_values    2*FD_GOSSIP_MESSAGE_MAX_CRDS
+     fd_ping_tracker_track from rx_values    up to FD_PING_TRACKER_MAX
+     Evictions, expiries and tracking removals share the bounded tracker;
+     new entries add at most 2*FD_GOSSIP_MESSAGE_MAX_CRDS more publishes.
      Total: FD_PING_TRACKER_MAX + 2*FD_GOSSIP_MESSAGE_MAX_CRDS
 
    gossip_ciaddr and gossip_ciseen (via fd_gossip_tx_publish_chunk),

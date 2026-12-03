@@ -129,12 +129,9 @@ Future versions of Firedancer could relax this mechanism by only
 reloading programs if the program content actually changed.
 
 Selecting the correct revision on query is therefore non-trivial.
-Each record access considers the following slot numbers:
+Record lookup uses the following slot numbers:
 
-- **load_slot**: the current slot number at the time the cache is being
-  accessed
-- **deploy_slot**: the most recent slot in which the program was
-  deployed or retracted, as of load_slot
+- **deploy_slot**: the program deployment slot supplied by the caller
 - **feature_slot**: slot in which the feature set last changed (some
   features invalidate programs or change their behavior)
 

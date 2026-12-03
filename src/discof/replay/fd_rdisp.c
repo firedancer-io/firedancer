@@ -660,7 +660,7 @@ struct fd_rdisp {
   /* pool: an fd_pool, indexed [0, depth+1), with 0 being a sentinel */
   fd_rdisp_txn_t       * pool;
   fd_rdisp_unstaged_t  * unstaged; /* parallel to pool with additional info */
-  /* ptxn_pool: an fd_pool, also indexed [0, depth*128+1), with 0 as a
+  /* ptxn_pool: an fd_pool, indexed [0, depth*64+acct_extra+1), with 0 as a
      sentinel. */
   fd_rdisp_ptxn_t      * ptxn_pool;
   fd_rdisp_mq_t        * mq;

@@ -51,17 +51,17 @@ typedef struct fd_feature fd_feature_t;
      fd_features_t * features;
 
      // Direct API
-     ulong activation_slot = features->FEATURE_NAME;
+     ulong activation_slot = features->named.FEATURE_NAME;
 
      // Indirect API
      fd_feature_id_t const * id;
-     ulong activation_slot = fd_features_get( id );
-     ... id->index safe in [0,FD_FEATURE_CNT) ... */
+     ulong activation_slot = fd_features_get( features, id );
+     ... id->index safe in [0,FD_FEATURE_ID_CNT) ... */
 
 typedef union fd_features fd_features_t;
 
-/* fd_feature_id_t maps a feature ID (account address) to the byte
-   offset in fd_features_t. */
+/* fd_feature_id_t maps a feature ID (account address) to its index
+   in the fd_features_t activation-slot array. */
 
 struct fd_feature_id {
   ulong        index;                /* index of feature in fd_features_t */

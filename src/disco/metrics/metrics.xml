@@ -1544,7 +1544,7 @@ deliberate exception with lint-allow="<rule id>")
     <int value="0" name="Sent" label="Neighbor solicit sent to the kernel" />
     <int value="1" name="InFlight" label="Kernel already resolving this neighbor" />
     <int value="2" name="TableFull" label="Neighbor table had no room for a placeholder entry" />
-    <int value="3" name="SendFailed" label="Netlink send failed" />
+    <int value="3" name="SendFailed" label="UDP neighbor probe send failed" />
     <int value="4" name="HostRateLimited" label="Per-host probe rate limit hit" />
     <int value="5" name="GlobalRateLimited" label="Global probe rate limit hit" />
 </enum>
@@ -1936,7 +1936,7 @@ deliberate exception with lint-allow="<rule id>")
 
 <enum name="VoteRxResult">
     <int value="0" name="Success" label="Vote was handed to the pool and accepted" />
-    <int value="1" name="BadSize" label="Vote was truncated or had trailing bytes" />
+    <int value="1" name="BadSize" label="Vote was truncated" />
     <int value="2" name="BadEncoding" label="Vote had an invalid version, tag, or signature encoding" />
     <int value="3" name="UnknownSigner" label="Sending connection had no authenticated identity" />
     <int value="4" name="NotPeer" label="Sender was not in the peer set" />
@@ -1952,7 +1952,7 @@ deliberate exception with lint-allow="<rule id>")
 
 <enum name="CertRxResult">
     <int value="0" name="Success" label="Cert was handed to the pool and accepted" />
-    <int value="1" name="BadSize" label="Cert was truncated or had trailing bytes" />
+    <int value="1" name="BadSize" label="Cert was truncated" />
     <int value="2" name="BadEncoding" label="Cert had an invalid version, tag, bitmap, or signature encoding" />
     <int value="3" name="ShredVersionMismatched" label="Cert was for a different shred version" />
     <int value="4" name="UnknownSigner" label="Sending connection had no authenticated identity" />

@@ -257,7 +257,7 @@ typedef struct fd_fec_resolver_spilled fd_fec_resolver_spilled_t;
 
    If the shred has the same slot, shred index, and Merkle root as a
    shred that has already been successfully completed in a FEC by the
-   FEC resolver, or if the shred is for a slot older than slot_old,
+   FEC resolver, or if the shred or its parent is for a slot older than slot_old,
    returns SHRED_IGNORED and does not write to
    out_{fec_set,shred,merkle_root}.  Note that "successfully completed
    in a FEC by the FEC resolver" above includes shreds that are

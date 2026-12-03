@@ -77,14 +77,14 @@ struct fd_txncache_blockcache_shmem {
   ulong txnhash_offset;  /* To save memory, the Agave validator decided to truncate the hash of transactions stored in
                             this memory to 20 bytes rather than 32 bytes.  The bytes used are not the first 20 as you
                             might expect, but instead the first 20 starting at some random offset into the transaction
-                            hash (starting between 0 and len(hash)-20, a/k/a 44 for signatures, and 12 for hashes).
+                            hash (starting in [0,len(hash)-20), up to 43 for signatures and 11 for hashes).
 
                             In an unfortunate turn, the offset is also propagated to peers via. snapshot responses,
                             which only communicate the offset and the respective 20 bytes.  To make sure we are
                             deduplicating incoming transactions correctly, we must replicate this system even though
                             it would be easier to just always take the first 20 bytes.  For transactions that we
-                            insert into the cache ourselves, we do just always use a txnhash_offset of zero, so this is
-                            only nonzero when constructed from a peer snapshot. */
+                            insert into the cache ourselves, we use the containing blockcache's offset.
+                            Newly created blockcaches start with an offset of zero. */
 
   ulong pages_cnt;       /* The number of txnpages currently in use to store the transactions in this blockcache. */
   uint  page_head;       /* Newest logical page, or UINT_MAX.  Older pages follow page_meta[ page ].next. */

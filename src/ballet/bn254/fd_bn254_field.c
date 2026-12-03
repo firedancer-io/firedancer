@@ -28,7 +28,7 @@ const fd_bn254_fp_t fd_bn254_const_one_mont[1] = {{{
   0xd35d438dc58f0d9d, 0x0a78eb28f5c70b3d, 0x666ea36f7879462c, 0x0e0a77c19a07df2f
 }}};
 
-/* const x, used by fd_bn254_g2_frombytes_check(). scalar (NOT Montgomery)
+/* const x, used by fd_bn254_g2_frombytes_check_subgroup(). scalar (NOT Montgomery)
    0x44e992b44a6909f1 (64-bit) */
 const fd_bn254_scalar_t fd_bn254_const_x[1] = {{{
   0x44e992b44a6909f1, 0x0, 0x0, 0x0,

@@ -348,9 +348,9 @@ zip_work( fd_snapzp_t * ctx ) {
 }
 
 /* zip_flush ends the current Zstandard compression frame and does a
-   blocking direct I/O write.  Both uncompressed and compressed streams
-   are padded up to 512 byte alignment to meet TAR and direct I/O
-   requirements respectively. */
+   blocking direct I/O write.  The uncompressed stream is padded
+   to 512-byte TAR alignment and the compressed stream to 4096-byte
+   direct I/O alignment. */
 
 static void
 zip_flush( fd_snapzp_t * ctx ) {

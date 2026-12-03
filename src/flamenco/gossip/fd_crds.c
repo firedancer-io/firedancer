@@ -137,7 +137,7 @@ struct fd_crds_entry_private {
   } evict;
 
   /* Values in the table expire after a pre-determined amount of time,
-     so we also keep a linked list of values sorted by creation time.
+     so we also keep a linked list of values sorted by local receipt time.
      The time used here is our nodes wallclock when we received the
      CRDS, not the originators local wallclock, which they could skew
      to cause their values to live longer.
@@ -145,8 +145,8 @@ struct fd_crds_entry_private {
      There are actually two lists that reuse the same pointers here,
      and a value will be in exactly one of the lists.  One is for staked
      nodes, which values expire after 48 hours, and one is for unstaked
-     nodes, which expire after 15 seconds (or also 48hours if the node
-     is configured as unstaked). */
+     nodes, which expire after 15 seconds (or also 48 hours if no staked
+     node has been observed). */
   struct {
     long  wallclock_nanos;
     uint  prev;
@@ -206,10 +206,9 @@ FD_STATIC_ASSERT( sizeof(fd_crds_entry_t)==1384UL, crds_entry_footprint );
 
 #include "../../util/tmpl/fd_dlist.c"
 
-/* unstaked_expire_dlist tracks contact info crds entries from the last
-   432000L*SLOT_DURATION_NANOS nanoseconds (or from the last 15 seconds,
-   if this node is itself running as unstaked) with zero active stake
-   according to their epoch stake at the time they are inserted. */
+/* unstaked_expire_dlist tracks CRDS entries with zero active stake
+   at insertion.  They expire 15 seconds after receipt once a staked
+   node has been observed, or after 48 hours otherwise. */
 #define DLIST_NAME      unstaked_expire_dlist
 #define DLIST_ELE_T     fd_crds_entry_t
 #define DLIST_IDX_T     uint

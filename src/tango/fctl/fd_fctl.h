@@ -480,7 +480,7 @@ fd_fctl_cr_query( fd_fctl_t const * fctl,
          ...
          if( ... time for housekeeping ... ) {
            ...
-           cr_avail = fd_fctl_cr_update( fctl, cr_avail, tx_seq );
+           cr_avail = fd_fctl_tx_cr_update( fctl, cr_avail, tx_seq );
            ...
          }
          ...
@@ -531,7 +531,7 @@ fd_fctl_tx_cr_update( fd_fctl_t * fctl,
 
       /* We didn't get enough credits to resume and we are just entering
          the refilling state.  Attribute this event to the slowest
-         receiver (i.e. rx_idx_low is likely limiting system performance
+         receiver (i.e. rx_idx_slow is likely limiting system performance
          / potentially causing backpressure / etc).  We don't bother
          with a proper atomic increment as this is just diagnostic;
          exact precision is not required for correctness (also, if there

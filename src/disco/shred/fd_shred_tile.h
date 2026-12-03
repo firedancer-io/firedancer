@@ -30,7 +30,7 @@ typedef struct {
   /* ... rest of the structure members ... */
 } fd_shred_shared_ctx_t;
 
-/* shred_out has 3 possible message types, but 8 different message sigs
+/* shred_out has 4 possible message types and 10 different message sigs
    to differentiate between different data sources.  All individual
    shred messages
    SHRED_SIG_SRC_{TURBINE,LEADER,RECONSTRUCTED,REPAIR,BAD_REPAIR} have
@@ -44,6 +44,8 @@ typedef struct {
    both a shred message and a complete message will be published.  It
    is convenient for downstream consumers to have both messages
    available.
+
+   SHRED_SIG_FUTURE has no payload and reports a future slot hint.
 
    The last 32 LSB of sig is the data source of the message, and the
    first 32 MSB is the shred processing result. */

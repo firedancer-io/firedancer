@@ -1,7 +1,7 @@
 /* The mwaitx tile converts doorbell rings into futex wakes: it naps in
    hardware wake-on-store on the doorbell cache line (umonitor/umwait
    on Intel, monitorx/mwaitx on AMD, pause spin fallback), and is the
-   sole issuer of FUTEX_WAKE in the system (a tile parked in epoll on
+   issuer of FUTEX_WAKE for sleep-region words (a tile parked in epoll on
    its own fds is woken through its eventfd instead).  It also services
    parked tiles' deadlines and runs the verifying sweep (seq_mirror vs
    seq_snap).  Lost-doorbell latency includes producer mirror updates

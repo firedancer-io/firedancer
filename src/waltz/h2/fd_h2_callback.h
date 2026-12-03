@@ -6,8 +6,8 @@
 
 #include "fd_h2_base.h"
 
-/* fd_h2_callbacks_t is a virtual function table.  May not contain NULL
-   pointers. */
+/* fd_h2_callbacks_t is a virtual function table.  Callbacks must be
+   non-NULL except for initial_window_update. */
 
 struct fd_h2_callbacks {
 
@@ -44,8 +44,8 @@ struct fd_h2_callbacks {
 
   /* headers delivers a chunk of incoming HPACK-encoded header data.
      the low bits of flags are the frame flags (e.g. END_STREAM or
-     END_HEADERS).  If FD_H2_VFLAG_CONTINUATION is set, indicates that
-     the header block comes from a continuation frame. */
+     END_HEADERS).  HEADERS and CONTINUATION frames use the same
+     callback without a separate continuation flag. */
 
   void
   (* headers)( fd_h2_conn_t *   conn,

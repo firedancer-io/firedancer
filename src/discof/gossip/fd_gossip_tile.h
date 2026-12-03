@@ -68,9 +68,9 @@ struct fd_gossip_tile_ctx {
   fd_rng_t          rng[ 1 ];
 
 
-  /* The condition for complete = 1 is 80% of the cluster has joined
-     gossip. "joining gossip" is based on contact info CRDS values
-     with a wallclock timestamp in the last 15 seconds.
+  /* wfs_state becomes DONE once 80% of the cluster has joined gossip.
+     "Joining gossip" is based on contact info CRDS values received
+     locally in the last 15 seconds.
 
      We keep a copy of the resumed epoch's identity stake weights from
      the replay_epoch message in an array here for quick look up. */

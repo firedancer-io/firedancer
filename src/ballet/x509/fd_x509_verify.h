@@ -41,9 +41,9 @@
 
 #define FD_X509_VERIFY_OK                  (0)
 #define FD_X509_VERIFY_ERR_PARSE           (1)  /* certificate parse failed */
-#define FD_X509_VERIFY_ERR_CHAIN_BREAK     (2)  /* issuer/subject mismatch in chain */
+#define FD_X509_VERIFY_ERR_CHAIN_BREAK     (2)  /* empty/broken chain or verification budget exhausted */
 #define FD_X509_VERIFY_ERR_SIG             (3)  /* signature verification failed */
-#define FD_X509_VERIFY_ERR_CA_FLAG         (4)  /* intermediate missing CA flag */
+#define FD_X509_VERIFY_ERR_CA_FLAG         (4)  /* intermediate lacks critical basicConstraints with CA set */
 #define FD_X509_VERIFY_ERR_NO_TRUST_ANCHOR (5)  /* root not found in CA store */
 #define FD_X509_VERIFY_ERR_HOSTNAME        (6)  /* SAN doesn't match hostname */
 #define FD_X509_VERIFY_ERR_UNSUPPORTED     (7)  /* unsupported signature algorithm or leaf key type */

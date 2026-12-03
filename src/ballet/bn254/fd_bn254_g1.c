@@ -3,11 +3,11 @@
 
 /* G1 */
 
-/* GLV consts (fd_bn254_glv.h), shared with fd_bn254_g2.c; the lattice
+/* GLV consts (fd_bn254_glv.h), shared with fd_bn254_g2_check.c; the lattice
    constants are in fd_bn254_field.c. */
 
 /* beta in Montgomery form.
-   0x30644e72e131a0295e6dd9e7e0acccb0c28f069fbb966e3de4bd44e5607cfd48 */
+   Plain beta: 0x30644e72e131a0295e6dd9e7e0acccb0c28f069fbb966e3de4bd44e5607cfd48 */
 const fd_bn254_fp_t fd_bn254_const_beta_mont[1] = {{{
   0x3350c88e13e80b9cUL, 0x7dce557cdb5e56b9UL, 0x6001b4b8b615564aUL, 0x2682e617020217e0UL
 }}};

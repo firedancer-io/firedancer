@@ -277,6 +277,8 @@ FD_VM_SYSCALL_DECL( sol_log_compute_units );
      FD_VM_SYSCALL_ERR_COMPUTE_BUDGET_EXCEEDED: insufficient compute budget.
      vm->reg[0] unchanged. vm->cu==0.
 
+     FD_VM_SYSCALL_ERR_INVALID_LENGTH: slice array exceeds LONG_MAX bytes.
+
      FD_VM_SYSCALL_ERR_SEGFAULT: bad address range.  vm->reg[0] unchanged.  vm->cu
      decremented and vm->cu>=0.
 
@@ -467,11 +469,12 @@ FD_VM_SYSCALL_DECL( sol_multi3 );
    syscall(23a29a61) "sol_get_epoch_schedule_sysvar"
    syscall(bf7188f6) "sol_get_rent_sysvar"
    syscall(188a0031) "sol_get_last_restart_slot"
+   syscall "sol_get_epoch_rewards_sysvar"
    Get various sysvar values
 
    Inputs:
 
-     r1 - out, {clock,schedule,fees,rent,last_restart_slot} VM pointer
+     r1 - out, {clock,schedule,rent,last_restart_slot,epoch_rewards} VM pointer
      r2 - ignored
      r3 - ignored
      r4 - ignored
@@ -492,7 +495,13 @@ FD_VM_SYSCALL_DECL( sol_multi3 );
        schedule           |     8 | 40
        rent               |     8 | 24
        last restart slot  |     8 | 8
-     Strict alignment is only required when the VM has check_align set.
+       epoch rewards      |    16 | 96
+
+     FD_VM_SYSCALL_ERR_UNALIGNED_POINTER: deprecated VM or unaligned out.
+
+     FD_VM_SYSCALL_ERR_INVALID_POINTER: out is in the input region.
+
+     FD_VM_SYSCALL_ERR_INSTR_ERR: requested sysvar is unavailable.
 
      FD_VM_SUCCESS: success.  vm->reg[0]=0.  vm->cu decremented and vm->cu>=0.
      On return, *out will hold the value of the appropriate sysvar. */
@@ -1035,13 +1044,15 @@ FD_VM_SYSCALL_DECL( sol_curve_group_op );
 
    Return:
 
-     FD_VM_SYSCALL_ERR_INVALID_ATTRIBUTE: invalid curve_id/group_op.
+     FD_VM_SYSCALL_ERR_INVALID_ATTRIBUTE: invalid curve_id.
+
+     FD_VM_SYSCALL_ERR_INVALID_LENGTH: points_len exceeds 512.
 
      FD_VM_SYSCALL_ERR_COMPUTE_BUDGET_EXCEEDED: insufficient compute budget.
      vm->reg[0] unchanged. Compute budget decremented.
 
-     FD_VM_SYSCALL_ERR_SEGFAULT: bad address range for scalars_addr or
-     points_addr.
+     FD_VM_SYSCALL_ERR_SEGFAULT: bad address range for scalars_addr,
+     points_addr or result_point_addr.
      vm->reg[0] unchanged.  Compute budget decremented.
 
      FD_VM_SUCCESS: success.  vm->reg[0]=0 success, result written at result_point_addr.
@@ -1055,14 +1066,14 @@ FD_VM_SYSCALL_DECL( sol_curve_multiscalar_mul );
    Inputs:
 
      arg0 - curve_id
-     arg1 - point_addr, compressed BLS12-381 point selected by curve_id
-     arg2 - result_addr, uncompressed BLS12-381 point
+     arg1 - point_addr, compressed BLS12-381 or secp256r1 point selected by curve_id
+     arg2 - result_addr, uncompressed point
      arg3 - ignored
      arg4 - ignored
 
    Return:
 
-     FD_VM_SYSCALL_ERR_INVALID_ATTRIBUTE: invalid curve_id/group_op.
+     FD_VM_SYSCALL_ERR_INVALID_ATTRIBUTE: invalid curve_id.
 
      FD_VM_SYSCALL_ERR_COMPUTE_BUDGET_EXCEEDED: insufficient compute budget.
      vm->reg[0] unchanged. Compute budget decremented.
@@ -1089,7 +1100,7 @@ FD_VM_SYSCALL_DECL( sol_curve_decompress );
 
    Return:
 
-     FD_VM_SYSCALL_ERR_INVALID_ATTRIBUTE: invalid curve_id/group_op.
+     FD_VM_SYSCALL_ERR_INVALID_ATTRIBUTE: invalid curve_id.
 
      FD_VM_SYSCALL_ERR_COMPUTE_BUDGET_EXCEEDED: insufficient compute budget.
      vm->reg[0] unchanged. Compute budget decremented.

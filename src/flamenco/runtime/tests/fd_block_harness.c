@@ -313,8 +313,7 @@ fd_solfuzz_pb_block_ctx_create( fd_solfuzz_runner_t *                runner,
   ulong chain_cnt = fd_vote_rewards_map_chain_cnt_est( runtime_stack->max_vote_accounts );
   FD_TEST( fd_vote_rewards_map_join( fd_vote_rewards_map_new( runtime_stack->stakes.vote_map, chain_cnt, 999 ) ) );
 
-  /* Use epoch_credits from the proto if available (captured at epoch
-     boundary time), otherwise fall back to the vote account in accdb. */
+  /* Copy epoch_credits captured in the proto at the epoch boundary. */
   ulong epoch_credits_len = 0UL;
   fd_epoch_credits_view_t epoch_credits_view[1];
   FD_TEST( fd_epoch_credits_view_init( epoch_credits_view, fd_bank_epoch_credits( bank ), bank->epoch_credits_fork_id ) );

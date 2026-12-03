@@ -506,8 +506,7 @@ calculate_block_reward( fd_bank_t *                   bank,
 }
 
 /* Calculates epoch rewards for stake/vote accounts.
-   Returns vote rewards, stake rewards, and the sum of all stake rewards
-   in lamports.
+   Populates the bank's vote and stake reward state.
 
    In the future, the calculation will be cached in the snapshot, but
    for now we just re-calculate it (as Agave does).

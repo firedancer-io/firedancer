@@ -471,12 +471,8 @@ fd_apply_builtin_program_feature_transitions( fd_bank_t *          bank,
                                               fd_accdb_t *         accdb,
                                               fd_runtime_stack_t * runtime_stack,
                                               fd_capture_ctx_t *   capture_ctx ) {
-  /* TODO: Set the upgrade authority properly from the core bpf migration config. Right now it's set to None.
-
-     Migrate any necessary stateless builtins to core BPF. So far,
-     the only "stateless" builtin is the Feature program. Beginning
-     checks in the migrate_builtin_to_core_bpf function will fail if the
-     program has already been migrated to BPF. */
+  /* Migrate eligible stateless builtins to core BPF.  The migration
+     checks reject programs that have already been migrated. */
 
   fd_builtin_program_t const * builtins = fd_builtins();
   for( ulong i=0UL; i<fd_num_builtins(); i++ ) {

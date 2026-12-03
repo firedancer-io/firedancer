@@ -53,10 +53,10 @@
     N_C = 147946756881789319010696353538189108491  (~128 bits, 2 limbs)
 
    These are arranged differently depending on the group.
-   G1:
+   G1 (basis vectors are rows):
     | +N_A  +N_B |
     | -N_B  +N_C |
-   G2:
+   G2 (basis vectors are columns):
     | -N_C  -N_B |
     | +N_B  -N_A |
 
@@ -75,10 +75,10 @@
    For G2, both k1 and k2 may be negative. */
 
 /* beta (defined in fd_bn254_g1.c) in Montgomery form.
-   0x30644e72e131a0295e6dd9e7e0acccb0c28f069fbb966e3de4bd44e5607cfd48 */
+   Plain beta: 0x30644e72e131a0295e6dd9e7e0acccb0c28f069fbb966e3de4bd44e5607cfd48 */
 extern const fd_bn254_fp_t fd_bn254_const_beta_mont[1];
 
-/* Lattice constants, see glv.py. Defined in fd_bn254_field.c. */
+/* Lattice constants, defined in fd_bn254_field.c. */
 extern const ulong na[ 2 ];
 extern const ulong nb[ 1 ];
 extern const ulong nc[ 2 ];

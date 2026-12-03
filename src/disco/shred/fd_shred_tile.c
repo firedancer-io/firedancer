@@ -1592,7 +1592,6 @@ populate_allowed_fds( fd_topo_t const *      topo,
    most one per FEC set of a batch. */
 #define STEM_BURST FD_SHRED_STEM_BURST
 
-/* See explanation in fd_pack */
 #define STEM_LAZY  (128L*3000L)
 
 /* When leader, poh_shred carries a stream of one microblock per frag

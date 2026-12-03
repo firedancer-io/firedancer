@@ -148,11 +148,7 @@ fd_slot_params_slot_range_duration_ns( fd_bank_t const * bank,
                      ns        = fd_uint128_sat_add( ns, fd_uint128_sat_mul( (uint128)( seg_end-curr_slot ), (uint128)params.ns_per_slot ) );
                      curr_slot = seg_end;
   }
-  /* We saturate here because all the Agave callers do as well. In
-     practice, the callers all limit the inputs such that this range
-     will never overflow ULONG_MAX, but we saturate for defense in
-     depth.
-     https://github.com/anza-xyz/agave/blob/v4.2/runtime/src/bank.rs#L2985-L2987 */
+  /* Saturate durations that exceed ULONG_MAX nanoseconds. */
   return ns>(uint128)ULONG_MAX ? ULONG_MAX : (ulong)ns;
 }
 

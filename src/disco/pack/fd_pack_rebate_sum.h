@@ -54,8 +54,8 @@ struct fd_pack_rebate {
 };
 typedef struct fd_pack_rebate fd_pack_rebate_t;
 
-/* At most one bundle's worth of writable accounts can be added between
-   reports. */
+/* Capacity for accumulated writable-account rebates; add_txn reports
+   when the caller must drain pending entries before adding more. */
 #define FD_PACK_REBATE_MAX_ENTRIES (MAX_TXN_PER_MICROBLOCK*MAX_TX_ACCOUNT_LOCKS)
 
 #define FD_PACK_REBATE_MIN_SZ (sizeof(fd_pack_rebate_t)-sizeof(fd_pack_rebate_entry_t))
