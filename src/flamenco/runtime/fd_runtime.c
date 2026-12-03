@@ -139,6 +139,84 @@ fd_runtime_update_leaders( fd_bank_t *          bank,
   runtime_stack->epoch_weights.id_weights_cnt = staked_cnt;
 }
 
+FD_STATIC_ASSERT( FD_EPOCH_LEADERS_FOOTPRINT( MAX_STAKE_WEIGHTS, FD_RUNTIME_SLOTS_PER_EPOCH )<=sizeof(fd_runtime_stack_bpf_migration_t),
+                  next_leaders_scratch_footprint );
+
+void
+fd_runtime_populate_leader_info( fd_bank_t *          bank,
+                                 fd_runtime_stack_t * runtime_stack ) {
+  fd_leader_info_t * info = &bank->f.leader_info;
+  fd_memset( info, 0, sizeof(fd_leader_info_t) );
+  if( FD_UNLIKELY( !bank->banks_data_offset ) ) return;
+
+  ulong epoch = bank->f.epoch;
+  fd_epoch_leaders_t const * leaders = fd_bank_epoch_leaders_query( bank, epoch );
+  if( FD_LIKELY( leaders && leaders->epoch==epoch && leaders->slot_cnt>0UL ) ) {
+    fd_pubkey_t const * leader_identity = fd_epoch_leaders_get( leaders, bank->f.slot );
+    if( leader_identity ) info->leader_identity = *leader_identity;
+    fd_pubkey_t const * leader_vote = fd_epoch_leaders_get_vote( leaders, bank->f.slot );
+    if( leader_vote ) info->leader_vote = *leader_vote;
+  }
+
+  ulong next_slot  = fd_ulong_sat_add( bank->f.slot, 1UL );
+  ulong next_epoch = fd_slot_to_epoch( &bank->f.epoch_schedule, next_slot, NULL );
+  if( FD_LIKELY( next_epoch==epoch ) ) {
+    if( FD_LIKELY( leaders && leaders->epoch==epoch && leaders->slot_cnt>0UL ) ) {
+      fd_pubkey_t const * next_leader_identity = fd_epoch_leaders_get( leaders, next_slot );
+      if( next_leader_identity ) info->next_leader_identity = *next_leader_identity;
+      fd_pubkey_t const * next_leader_vote = fd_epoch_leaders_get_vote( leaders, next_slot );
+      if( next_leader_vote ) info->next_leader_vote = *next_leader_vote;
+    }
+  } else if( epoch!=ULONG_MAX && next_epoch==epoch+1UL ) {
+    /* On the last slot of an epoch, resolve slot + 1 from this bank's
+       t-1 vote stakes using scratch memory on runtime_stack rather than
+       fd_bank_epoch_leaders_query( bank, next_epoch ):
+       - If the consensus root is still in epoch-1, fd_banks_t's 2-slot
+         epoch_leaders buffer still holds epoch-1 for older unrooted
+         banks and has not built epoch+1 yet.
+       - Multiple unrooted forks in epoch can carry distinct t-1 stakes.
+       - Computing into runtime_stack scratch preserves epoch-1 in
+         fd_banks_t. */
+    if( FD_LIKELY( runtime_stack && bank->vote_stakes_fork_id!=USHORT_MAX ) ) {
+      fd_epoch_schedule_t const * epoch_schedule = &bank->f.epoch_schedule;
+      ulong slot0    = fd_epoch_slot0   ( epoch_schedule, next_epoch );
+      ulong slot_cnt = fd_epoch_slot_cnt( epoch_schedule, next_epoch );
+      if( FD_LIKELY( next_slot>=slot0 && slot_cnt>0UL && slot_cnt<=FD_RUNTIME_SLOTS_PER_EPOCH ) ) {
+        fd_vote_stakes_t *       vote_stakes      = fd_bank_vote_stakes( bank );
+        fd_vote_stake_weight_t * epoch_weights    = runtime_stack->stakes.stake_weights;
+        ulong                    stake_weight_cnt = fd_stake_weights_by_node( vote_stakes, bank->vote_stakes_fork_id, FD_VOTE_STAKES_ITER_T_1, epoch_weights );
+        FD_TEST( stake_weight_cnt<=MAX_STAKE_WEIGHTS );
+        if( FD_LIKELY( stake_weight_cnt>0UL ) ) {
+          int   geo_aware      = fd_epoch_leaders_use_geo_aware( &bank->f.features, epoch_schedule, next_epoch );
+          ulong build_slot_cnt = geo_aware ? slot_cnt : fd_ulong_min( slot_cnt, fd_ulong_sat_add( next_slot - slot0, 1UL ) );
+          if( FD_LIKELY( build_slot_cnt>0UL ) ) {
+            /* bpf_migration overlaps stakes.stake_accum and is free
+               scratch once fd_runtime_block_pre_execute_process_new_epoch
+               returns; it is >=128-byte aligned and sized for BPF
+               migration buffers (>>4 MiB). */
+            void * scratch = runtime_stack->bpf_migration;
+            FD_TEST( fd_ulong_is_aligned( (ulong)scratch, FD_EPOCH_LEADERS_ALIGN ) );
+            fd_epoch_leaders_t * next_leaders = fd_epoch_leaders_join( fd_epoch_leaders_new(
+                scratch,
+                next_epoch,
+                slot0,
+                build_slot_cnt,
+                stake_weight_cnt,
+                epoch_weights,
+                geo_aware ) );
+            FD_TEST( next_leaders );
+            fd_pubkey_t const * next_leader_identity = fd_epoch_leaders_get( next_leaders, next_slot );
+            if( next_leader_identity ) info->next_leader_identity = *next_leader_identity;
+            fd_pubkey_t const * next_leader_vote = fd_epoch_leaders_get_vote( next_leaders, next_slot );
+            if( next_leader_vote ) info->next_leader_vote = *next_leader_vote;
+            fd_epoch_leaders_delete( fd_epoch_leaders_leave( next_leaders ) );
+          }
+        }
+      }
+    }
+  }
+}
+
 /******************************************************************************/
 /* Various Private Runtime Helpers                                            */
 /******************************************************************************/
@@ -903,6 +981,11 @@ fd_runtime_block_execute_prepare( fd_banks_t *         banks,
   }
   fd_runtime_block_sysvar_update_pre_execute( bank, accdb, capture_ctx );
   FD_TEST( fd_sysvar_cache_validate( bank, accdb ) );
+
+  /* Cache the current and next slot leaders in the bank so executor
+     tiles can serve sol_get_leader without reading fd_epoch_leaders_t
+     across tile workspaces or racing with schedule regeneration. */
+  fd_runtime_populate_leader_info( bank, runtime_stack );
 }
 
 static void
@@ -1676,6 +1759,7 @@ fd_runtime_process_genesis_block( fd_bank_t *          bank,
   fd_runtime_genesis_init_program( bank, accdb, capture_ctx );
   fd_sysvar_slot_history_update( bank, accdb, capture_ctx );
   fd_runtime_update_leaders( bank, runtime_stack );
+  fd_runtime_populate_leader_info( bank, runtime_stack );
   fd_runtime_freeze_sysvars( bank, accdb, capture_ctx );
   fd_runtime_freeze_fees( bank, accdb, capture_ctx );
 
