@@ -1,6 +1,6 @@
 # Feature Gates
 
-The table below lists feature gates that the Firedancer `main` branch supports and that have been through internal audit. A feature is eligible for the Firedancer bounty program only if it is listed in the table and activated on Mainnet.
+The table below lists feature gates that the Firedancer `main` branch supports and that have been through internal audit.
 
 Note that for many of these we only support the activated path, to reduce code bloat. We do not support feature activations in an order that is different to the expected mainnet schedule.
 
