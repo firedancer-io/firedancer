@@ -1249,7 +1249,7 @@ write_rserve( config_t const * config,
   if( FD_LIKELY( !watch_full ) ) return 1U;
 
   PRINT( ROWC
-         K( "miss" ) "%s" U( "/s" )
+         K( "unans" ) "%s" U( "/s" )
          K( "sigvfy" ) "%s" U( "/s" )
          K( "stale" ) "%s" U( "/s" )
          K( "other" ) "%s" U( "/s" ) CLEARLN "\n",
