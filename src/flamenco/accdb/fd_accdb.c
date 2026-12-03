@@ -1711,16 +1711,22 @@ fork_slot_defer( fd_accdb_t *       accdb,
 }
 
 /* chunk_list_release returns the chunk list at head to the pool.  The
-   list links double as the pool's free list links. */
+   list links double as the pool's free list links.  If tail is NULL,
+   walk the list to find its tail and count its chunks. */
 
 static void
-chunk_list_release( fd_accdb_t * accdb,
-                    uint         head ) {
+chunk_list_release( fd_accdb_t *       accdb,
+                    uint               head,
+                    fd_accdb_chunk_t * tail,
+                    ulong              cnt ) {
   if( head==UINT_MAX ) return;
-  fd_accdb_chunk_t * tail = chunk_pool_ele( accdb->chunk_pool, (ulong)head );
-  ulong              cnt  = 1UL;
-  for( ; tail->next!=UINT_MAX; cnt++ ) tail = chunk_pool_ele( accdb->chunk_pool, (ulong)tail->next );
-  chunk_pool_release_chain( accdb->chunk_pool, chunk_pool_ele( accdb->chunk_pool, (ulong)head ), tail );
+  fd_accdb_chunk_t * first = chunk_pool_ele( accdb->chunk_pool, (ulong)head );
+  if( !tail ) {
+    tail = first;
+    cnt  = 1UL;
+    for( ; tail->next!=UINT_MAX; cnt++ ) tail = chunk_pool_ele( accdb->chunk_pool, (ulong)tail->next );
+  }
+  chunk_pool_release_chain( accdb->chunk_pool, first, tail );
   FD_ATOMIC_FETCH_AND_SUB( &accdb->shmem->shmetrics->chunks_used, cnt );
 }
 
@@ -1805,7 +1811,9 @@ purge_inner( fd_accdb_t *       accdb,
     child = next;
   }
 
-  uint chunk_idx = fork->shmem->chunk_head;
+  fd_accdb_chunk_t * tail      = NULL;
+  ulong              list_cnt  = 0UL;
+  uint               chunk_idx = fork->shmem->chunk_head;
   while( chunk_idx!=UINT_MAX ) {
     fd_accdb_chunk_t * chunk = chunk_pool_ele( accdb->chunk_pool, (ulong)chunk_idx );
     ulong        chunk_cnt;
@@ -1823,9 +1831,11 @@ purge_inner( fd_accdb_t *       accdb,
         deferred_acc_append( accdb, acc_idx );
       }
     }
+    list_cnt++;
+    tail      = chunk;
     chunk_idx = chunk->next;
   }
-  chunk_list_release( accdb, fork->shmem->chunk_head );
+  chunk_list_release( accdb, fork->shmem->chunk_head, tail, list_cnt );
   fork->shmem->chunk_head = UINT_MAX;
 
   fork_slot_defer( accdb, fork_id );
@@ -1847,7 +1857,9 @@ root_level( fd_accdb_t *       accdb,
   /* And for any accounts which were updated in the newly rooted slot,
      we will now never need to access any older version, so we can
      discard any slots earlier than the one we are rooting. */
-  uint chunk_idx = fork->shmem->chunk_head;
+  fd_accdb_chunk_t * tail      = NULL;
+  ulong              list_cnt  = 0UL;
+  uint               chunk_idx = fork->shmem->chunk_head;
   while( chunk_idx!=UINT_MAX ) {
     fd_accdb_chunk_t * chunk = chunk_pool_ele( accdb->chunk_pool, (ulong)chunk_idx );
     ulong        chunk_cnt;
@@ -1898,10 +1910,12 @@ root_level( fd_accdb_t *       accdb,
         }
       }
     }
+    list_cnt++;
+    tail      = chunk;
     chunk_idx = chunk->next;
   }
-  chunk_list_release( accdb, fork->shmem->chunk_head );
-  chunk_list_release( accdb, parent_fork->shmem->chunk_head );
+  chunk_list_release( accdb, fork->shmem->chunk_head, tail, list_cnt );
+  chunk_list_release( accdb, parent_fork->shmem->chunk_head, NULL, 0UL );
 
   fork->shmem->chunk_head        = UINT_MAX;
   parent_fork->shmem->chunk_head = UINT_MAX;
