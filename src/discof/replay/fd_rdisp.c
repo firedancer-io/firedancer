@@ -1703,6 +1703,21 @@ fd_rdisp_add_txn( fd_rdisp_t          *  disp,
   return idx;
 }
 
+int
+fd_rdisp_has_next_ready( fd_rdisp_t const *     disp,
+                         FD_RDISP_BLOCK_TAG_T   schedule_block ) {
+  fd_rdisp_blockinfo_t const * block = block_map_ele_query_const( disp->blockmap, &schedule_block, NULL, disp->block_pool );
+  if( FD_UNLIKELY( !block || !block->schedule_ready ) ) return 0;
+  if( FD_LIKELY( block->staged ) ) {
+    per_lane_info_t const * l = disp->lanes + block->staging_lane;
+    return pending_prq_cnt( l->pending ) &&
+           l->pending->linear_block_number==block->linear_block_number &&
+           l->pending->score<(float)(block->completed_cnt+1U);
+  }
+  return block->dispatched_cnt==block->completed_cnt &&
+         ( !unstaged_txn_ll_is_empty( block->ll, disp->pool ) || !ustlt_dlist_is_empty( block->ustlt_created, disp->ustlt_pool ) );
+}
+
 ulong
 fd_rdisp_get_next_ready( fd_rdisp_t           * disp,
                          FD_RDISP_BLOCK_TAG_T   schedule_block ) {

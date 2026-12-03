@@ -53,6 +53,8 @@ STEM_(STEM_RUN1_NAME)( ulong                        in_cnt,
   long   sleep_cap_ticks      = (long)((double)FD_SLEEP_PARK_CAP_NS*sleep_tick_per_ns);
   long   sleep_min_ticks      = (long)((double)FD_SLEEP_PARK_MIN_NS*sleep_tick_per_ns);
   ulong  sleep_idle_streak    = 0UL;
+  ulong  sleep_blocked_in     = ULONG_MAX;
+  ulong  sleep_blocked_seq    = 0UL;
 #endif
 
   if( FD_UNLIKELY( !scratch ) ) FD_LOG_ERR(( "NULL scratch" ));
@@ -168,6 +170,9 @@ STEM_(STEM_RUN1_NAME)( ulong                        in_cnt,
   FD_MGAUGE_SET( TILE, STATE, 1UL );
   long then = fd_tickcount();
   long now  = then;
+
+  long bp_refresh_ticks = (long)(async_min>>4);
+  long bp_refresh_due   = then;
 
 #if defined(STEM_CALLBACK_BEFORE_CREDIT) || defined(STEM_CALLBACK_AFTER_CREDIT) || defined(STEM_CALLBACK_AFTER_FRAG) || defined(STEM_CALLBACK_RETURNABLE_FRAG)
   fd_stem_context_t stem = {
@@ -335,25 +340,37 @@ STEM_(STEM_RUN1_NAME)( ulong                        in_cnt,
      from not backpressured to backpressured. */
 
     int is_backpressured = min_cr_avail<burst;
+    int bp_refreshed     = 0;
+    if( FD_UNLIKELY( is_backpressured && !metric_in_backp && cons_cnt>0UL ) ) {
+      /* Double-check backpressure status before possibly going to sleep */
+      STEM_(cons_reload)( ctx, cons_cnt, cons_fseq, cons_seq, cons_out, out_seq );
+      STEM_(cr_refresh)( out_cnt, out_depth, out_seq, cr_avail, &min_cr_avail, cr_max, cons_cnt, cons_out, cons_seq, cons_slow, 0UL );
+      is_backpressured = min_cr_avail<burst;
+      bp_refreshed     = 1;
+    }
 #ifdef STEM_CALLBACK_CHECK_CREDIT
     STEM_CALLBACK_CHECK_CREDIT( ctx, &stem, &charge_busy_before, &is_backpressured );
 #endif
-    if( FD_UNLIKELY( is_backpressured && !metric_in_backp && cons_cnt>0UL ) ) {
-      /* Double-check backpressure status before possibly going to sleep */
-      for( ulong cons_idx=0UL; cons_idx<cons_cnt; cons_idx++ ) {
-        ulong this_cons_seq = __atomic_load_n( cons_fseq[ cons_idx ], __ATOMIC_ACQUIRE );
-        cons_seq[ cons_idx ] = this_cons_seq;
-#ifdef STEM_CALLBACK_RECV_CREDIT
-        STEM_CALLBACK_RECV_CREDIT( ctx, cons_out[ cons_idx ], out_seq[ cons_out[ cons_idx ] ], this_cons_seq );
-#endif
-      }
-      STEM_(cr_refresh)( out_cnt, out_depth, out_seq, cr_avail, &min_cr_avail, cr_max, cons_cnt, cons_out, cons_seq, cons_slow, 0UL );
-      is_backpressured = min_cr_avail<burst;
-#ifdef STEM_CALLBACK_CHECK_CREDIT
-      STEM_CALLBACK_CHECK_CREDIT( ctx, &stem, &charge_busy_before, &is_backpressured );
-#endif
-    }
     if( FD_UNLIKELY( is_backpressured ) ) {
+      /* While backpressured, poll the consumers for credits more
+         frequently, and on entry when the double check above did not
+         run.  Don't park after a poll that found credits, the park
+         only wakes on new credits, and we already swallowed the update. */
+#if STEM_SLEEP_PARKS
+      int credited = 0;
+#endif
+      if( FD_UNLIKELY( !bp_refreshed && cons_cnt>0UL && ( !metric_in_backp || (now-bp_refresh_due)>=0L ) ) ) {
+#if STEM_SLEEP_PARKS
+        ulong min_cr_avail_prev = min_cr_avail;
+#endif
+        STEM_(cons_reload)( ctx, cons_cnt, cons_fseq, cons_seq, cons_out, out_seq );
+        STEM_(cr_refresh)( out_cnt, out_depth, out_seq, cr_avail, &min_cr_avail, cr_max, cons_cnt, cons_out, cons_seq, cons_slow, 0UL );
+#if STEM_SLEEP_PARKS
+        credited     = (min_cr_avail>min_cr_avail_prev) | !metric_in_backp;
+#endif
+        bp_refreshed = 1;
+      }
+      if( FD_UNLIKELY( bp_refreshed ) ) bp_refresh_due = now + bp_refresh_ticks;
       metric_backp_cnt += (ulong)!metric_in_backp;
       metric_in_backp   = 1UL;
       FD_SPIN_PAUSE();
@@ -363,12 +380,15 @@ STEM_(STEM_RUN1_NAME)( ulong                        in_cnt,
       now = next;
 #if STEM_SLEEP_PARKS
       sleep_idle_streak++;
-      if( FD_UNLIKELY( sleep_idle_streak>=in_cnt && (now-linger_start)>sleep_linger_ticks ) ) {
+      if( FD_UNLIKELY( !credited && sleep_idle_streak>=in_cnt && (now-linger_start)>sleep_linger_ticks ) ) {
         sleep_idle_streak = 0UL;
-        STEM_(park_attempt)( ctx, sleep, in, in_cnt, out_mcache, out_cnt, out_depth, out_seq, out_seq_pub, cr_avail, &min_cr_avail, cr_max,
+        STEM_(park_attempt)( ctx, sleep, in, in_cnt, &sleep_blocked_in, sleep_blocked_seq, out_mcache, out_cnt, out_depth, out_seq, out_seq_pub, cr_avail, &min_cr_avail, cr_max,
                              cons_cnt, cons_fseq, cons_seq, cons_out, cons_slow, event_cnt, event_map, &event_seq, async_min, hk_due,
                              sleep_cap_ticks, sleep_min_ticks, sleep_tick_per_ns, metric_regime_ticks, &now, &then,
-                             FD_METRICS_ENUM_TILE_REGIME_V_BACKPRESSURE_SLEEPING_IDX, 1, then );
+                             FD_METRICS_ENUM_TILE_REGIME_V_BACKPRESSURE_SLEEPING_IDX, 1,
+                             /* hk_due past or within the park minimum: park a housekeeping
+                                interval, a wake past hk_due runs housekeeping */
+                             (hk_due-now)>=sleep_min_ticks ? hk_due : now+hk_ticks );
       }
 #endif
       continue;
@@ -387,6 +407,7 @@ STEM_(STEM_RUN1_NAME)( ulong                        in_cnt,
 #if STEM_SLEEP_PARKS
       sleep_idle_streak = 0UL;
       linger_start = now;
+      sleep_blocked_in = ULONG_MAX;
 #endif
       continue;
     }
@@ -408,7 +429,7 @@ STEM_(STEM_RUN1_NAME)( ulong                        in_cnt,
       } else {
         if( FD_UNLIKELY( (now-linger_start)>sleep_linger_ticks ) ) {
           sleep_idle_streak = 0UL;
-          STEM_(park_attempt)( ctx, sleep, in, in_cnt, out_mcache, out_cnt, out_depth, out_seq, out_seq_pub, cr_avail, &min_cr_avail, cr_max,
+          STEM_(park_attempt)( ctx, sleep, in, in_cnt, &sleep_blocked_in, sleep_blocked_seq, out_mcache, out_cnt, out_depth, out_seq, out_seq_pub, cr_avail, &min_cr_avail, cr_max,
                                cons_cnt, cons_fseq, cons_seq, cons_out, cons_slow, event_cnt, event_map, &event_seq, async_min, hk_due,
                                sleep_cap_ticks, sleep_min_ticks, sleep_tick_per_ns, metric_regime_ticks, &now, &then,
                                FD_METRICS_ENUM_TILE_REGIME_V_CAUGHT_UP_SLEEPING_IDX, 0, LONG_MAX );
@@ -477,7 +498,12 @@ STEM_(STEM_RUN1_NAME)( ulong                        in_cnt,
     ulong sig       = FD_VOLATILE_CONST( this_in_mline->sig );
 #endif
     long diff = fd_seq_diff( this_in_seq, seq_found );
+#if STEM_SLEEP_PARKS
+    int blocked = STEM_(in_blocked)( this_in, sleep_blocked_in, sleep_blocked_seq ); /* a blocked head counts as caught up */
+    if( FD_UNLIKELY( diff || blocked ) ) { /* Caught up or overrun, optimize for new frag case */
+#else
     if( FD_UNLIKELY( diff ) ) { /* Caught up or overrun, optimize for new frag case */
+#endif
 #ifdef STEM_STICKY_POLL_MAX
       sticky_rem = 0UL;
 #endif
@@ -507,11 +533,12 @@ STEM_(STEM_RUN1_NAME)( ulong                        in_cnt,
       if( FD_UNLIKELY( (diff<0L) || (charge_busy_before+charge_busy_after)>0L ) ) {
         sleep_idle_streak  = 0UL;
         linger_start = now;
+        sleep_blocked_in = ULONG_MAX; /* busy, so retry the blocked frag */
       } else {
         sleep_idle_streak++;
         if( FD_UNLIKELY( sleep_idle_streak>=in_cnt && (now-linger_start)>sleep_linger_ticks ) ) {
           sleep_idle_streak = 0UL;
-          STEM_(park_attempt)( ctx, sleep, in, in_cnt, out_mcache, out_cnt, out_depth, out_seq, out_seq_pub, cr_avail, &min_cr_avail, cr_max,
+          STEM_(park_attempt)( ctx, sleep, in, in_cnt, &sleep_blocked_in, sleep_blocked_seq, out_mcache, out_cnt, out_depth, out_seq, out_seq_pub, cr_avail, &min_cr_avail, cr_max,
                                cons_cnt, cons_fseq, cons_seq, cons_out, cons_slow, event_cnt, event_map, &event_seq, async_min, hk_due,
                                sleep_cap_ticks, sleep_min_ticks, sleep_tick_per_ns, metric_regime_ticks, &now, &then,
                                FD_METRICS_ENUM_TILE_REGIME_V_CAUGHT_UP_SLEEPING_IDX, 0, LONG_MAX );
@@ -552,7 +579,7 @@ STEM_(STEM_RUN1_NAME)( ulong                        in_cnt,
       continue;
     } else if( FD_UNLIKELY( filter>0 ) ) {
 #if STEM_SLEEP_PARKS
-      sleep_idle_streak = 0UL;
+      linger_start = now;
 #endif
       this_in->accum[ FD_METRICS_COUNTER_LINK_FRAG_FILTERED_OFF ]++;
       this_in->accum[ FD_METRICS_COUNTER_LINK_FRAG_FILTERED_BYTES_OFF ] += (uint)this_in_mline->sz; /* TODO: This might be overrun ... ? Not loaded atomically */
@@ -573,6 +600,7 @@ STEM_(STEM_RUN1_NAME)( ulong                        in_cnt,
 #if STEM_SLEEP_PARKS
     sleep_idle_streak = 0UL;
     linger_start = now;
+    sleep_blocked_in = ULONG_MAX;
 #endif
 
     /* We have a new fragment to mux.  Try to load it.  This attempt
@@ -627,6 +655,12 @@ STEM_(STEM_RUN1_NAME)( ulong                        in_cnt,
 #ifdef STEM_CALLBACK_RETURNABLE_FRAG
     int return_frag = STEM_CALLBACK_RETURNABLE_FRAG( ctx, (ulong)this_in->idx, seq_found, sig, chunk, sz, ctl, tsorig, tspub, &stem );
     if( FD_UNLIKELY( return_frag ) ) {
+#if STEM_SLEEP_PARKS
+      if( FD_UNLIKELY( return_frag==2 ) ) {
+        sleep_blocked_in = this_in->idx;
+        sleep_blocked_seq = this_in_seq;
+      }
+#endif
       metric_regime_ticks[1] += housekeeping_ticks;
       metric_regime_ticks[4] += prefrag_ticks;
       long next = fd_tickcount();

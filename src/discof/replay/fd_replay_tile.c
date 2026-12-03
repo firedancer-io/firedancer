@@ -2952,6 +2952,7 @@ try_replay( fd_replay_tile_t *  ctx,
 #define PROCESS_FEC_OK   1  /* Process FEC set */
 #define PROCESS_FEC_DROP 2  /* Drop FEC set and notify rotor to start redelivery */
 #define PROCESS_FEC_SKIP 3  /* Good to skip this FEC set, drop from dcache */
+#define PROCESS_FEC_FULL 4  /* Wait on sched space or a staging lane, which only an execrp completion frees */
 
 /* live_block_id_ele returns ele if it is backed by a live bank (same
    bank_seq, not PRUNABLE), else NULL.  Map entries outlive their banks
@@ -2989,7 +2990,7 @@ can_process_rotor_fec( fd_replay_tile_t       * ctx,
 
   if( FD_UNLIKELY( !fec->is_leader && fd_sched_can_ingest_cnt( ctx->sched )==0UL ) ) {
     ctx->metrics.sched_full++;
-    return PROCESS_FEC_WAIT;
+    return PROCESS_FEC_FULL;
   }
 
   /* Recovery redelivery re-publishes the entire ancestry path from the
@@ -3152,7 +3153,7 @@ can_process_rotor_fec( fd_replay_tile_t       * ctx,
      lane. */
   if( FD_UNLIKELY( fec->fec_set_idx==0U && !fec->is_leader && fd_sched_fec_waits_for_lane( ctx->sched, parent_bank_idx, 1 ) ) ) {
     ctx->metrics.lane_wait++;
-    return PROCESS_FEC_WAIT;
+    return PROCESS_FEC_FULL;
   }
 
   /* Otherwise, banks may not be full, so we can always create a new
@@ -4319,7 +4320,7 @@ returnable_frag( fd_replay_tile_t *  ctx,
         if( FD_LIKELY( res==PROCESS_FEC_OK ) ) {
           ctx->drain_rotor_fecs = 0; /* chain re-established, resume */
         }
-        else if( res!=PROCESS_FEC_WAIT ) return 0; /* swallow DROPs/SKIPs, do evict_banks if needed */
+        else if( res!=PROCESS_FEC_WAIT && res!=PROCESS_FEC_FULL ) return 0; /* swallow DROPs/SKIPs, do evict_banks if needed */
       }
 
       switch( res ) {
@@ -4334,6 +4335,13 @@ returnable_frag( fd_replay_tile_t *  ctx,
           return 0;
         }
         case PROCESS_FEC_SKIP: { return 0; }
+        case PROCESS_FEC_FULL: {
+          /* The stem may park until an execrp completion frag frees
+             space.  Keep polling instead while an accdb request is
+             pending (it rings no one when done) or while sched owes
+             polls that free space without a completion. */
+          return ( fd_accdb_requests_pending( ctx->accdb ) || fd_sched_owes_poll( ctx->sched ) ) ? 1 : 2;
+        }
         case PROCESS_FEC_WAIT: {
           /* queue an eviction, then retry the frag. */
           if( FD_UNLIKELY( evict_banks ) ) {
@@ -4404,6 +4412,7 @@ returnable_frag( fd_replay_tile_t *  ctx,
 #undef PROCESS_FEC_DROP
 #undef PROCESS_FEC_WAIT
 #undef PROCESS_FEC_SKIP
+#undef PROCESS_FEC_FULL
 #undef PROCESS_FEC_OK
 
 static inline fd_replay_out_link_t
