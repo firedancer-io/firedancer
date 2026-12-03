@@ -5,8 +5,10 @@
 
 #include "../topo/fd_topo.h"
 #include "../metrics/fd_metrics.h"
+#include "../../util/pod/fd_pod.h"
 
 #include "../../discof/replay/fd_replay_tile.h"
+#include "../verify/fd_verify_tile.h"
 
 /* fd_dedup provides services to deduplicate multiple streams of input
    fragments and present them to a mix of reliable and unreliable
@@ -54,6 +56,9 @@ typedef struct {
   ulong       out_chunk;
 
   ulong       hashmap_seed;
+  ulong       route_seed;
+  ulong       route_cnt;
+  ulong       route_idx;
 
   struct {
     ulong dedup_tile_result[ FD_METRICS_ENUM_DEDUP_RESULT_CNT ];
@@ -126,6 +131,7 @@ during_frag( fd_dedup_ctx_t * ctx,
     if( FD_LIKELY( sig==REPLAY_SIG_TXN_EXECUTED ) ) {
       fd_replay_txn_executed_t * txn_executed = fd_type_pun( src );
       if( FD_UNLIKELY( !txn_executed->is_committable ) ) return;
+      if( FD_UNLIKELY( fd_verify_dedup_route( txn_executed->txn->payload, txn_executed->txn->payload_sz, ctx->route_seed, ctx->route_cnt )!=ctx->route_idx ) ) return;
       ulong ha_dedup_tag = fd_hash( ctx->hashmap_seed, fd_txn_get_signatures( TXN(txn_executed->txn), txn_executed->txn->payload ), FD_TXN_SIGNATURE_SZ );
       int _is_dup;
       FD_TCACHE_INSERT( _is_dup, *ctx->tcache_sync, ctx->tcache_ring, ctx->tcache_depth, ctx->tcache_map, ctx->tcache_map_cnt, ha_dedup_tag );
@@ -256,6 +262,10 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->bundle_idx    = 0UL;
 
   memset( &ctx->metrics, 0, sizeof( ctx->metrics ) );
+
+  ctx->route_seed = fd_pod_query_ulong( topo->props, "dedup_route_seed", 0UL );
+  ctx->route_cnt  = fd_topo_tile_name_cnt( topo, "dedup" );
+  ctx->route_idx  = tile->kind_id;
 
   ctx->tcache_depth   = fd_tcache_depth       ( tcache );
   ctx->tcache_map_cnt = fd_tcache_map_cnt     ( tcache );

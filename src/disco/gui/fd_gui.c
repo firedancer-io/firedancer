@@ -1297,13 +1297,13 @@ fd_gui_txn_waterfall_snap( fd_gui_t *               gui,
     cur->out.resolv_retained += fd_ulong_if( inserted_to_resolv>=removed_from_resolv, inserted_to_resolv-removed_from_resolv, 0UL );
   }
 
-  ulong dedup_tile_idx = fd_topo_find_tile( topo, "dedup", 0UL );
-  if( FD_UNLIKELY( dedup_tile_idx!=ULONG_MAX ) ) {
-    fd_topo_tile_t const * dedup = &topo->tiles[ dedup_tile_idx ];
+  cur->out.dedup_duplicate = 0UL;
+  for( ulong i=0UL; i<fd_topo_tile_name_cnt( topo, "dedup" ); i++ ) {
+    fd_topo_tile_t const * dedup = &topo->tiles[ fd_topo_find_tile( topo, "dedup", i ) ];
     volatile ulong const * dedup_metrics = fd_metrics_tile( dedup->metrics );
 
-    cur->out.dedup_duplicate = dedup_metrics[ MIDX( COUNTER, DEDUP, TXN_PROCESSED_DUPLICATE ) ]
-                             + dedup_metrics[ MIDX( COUNTER, DEDUP, TXN_PROCESSED_BUNDLE_PEER_FAILED ) ];
+    cur->out.dedup_duplicate += dedup_metrics[ MIDX( COUNTER, DEDUP, TXN_PROCESSED_DUPLICATE ) ]
+                              + dedup_metrics[ MIDX( COUNTER, DEDUP, TXN_PROCESSED_BUNDLE_PEER_FAILED ) ];
   }
 
   for( ulong i=0UL; i<gui->summary.verify_tile_cnt; i++ ) {

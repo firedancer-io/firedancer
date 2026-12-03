@@ -1064,6 +1064,12 @@ telemetry = true
     # transaction metadata like the age of the blockhash it references.
     resolv_tile_count = 1
 
+    # How many dedup tiles to run.  Should be set to 1.  This is
+    # designed to scale out for future network conditions.  There is no
+    # need to run more than 1 dedup tile given current `mainnet`
+    # conditions.
+    dedup_tile_count = 1
+
     # How many verify tiles to run.  Verify tiles perform signature
     # verification on incoming transactions, an expensive operation that
     # is often the bottleneck of the validator.

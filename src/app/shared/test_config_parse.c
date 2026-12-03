@@ -232,6 +232,7 @@ main( int     argc,
   memset( &config->firedancer, 0, sizeof(config->firedancer) );
   config->firedancer.layout.sign_tile_count          = 2U;
   config->firedancer.layout.resolv_tile_count        = 1U;
+  config->firedancer.layout.dedup_tile_count         = 1U;
   config->firedancer.layout.execle_tile_count        = 1U;
   config->firedancer.layout.snapdc_tile_count        = 1U;
   config->firedancer.layout.snapin_tile_count        = 4U;
