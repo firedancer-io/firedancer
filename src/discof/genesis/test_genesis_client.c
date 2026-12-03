@@ -19,7 +19,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#define PEER_MAX FD_TOPO_GOSSIP_ENTRYPOINTS_MAX
+#define PEER_MAX     FD_TOPO_GOSSIP_ENTRYPOINTS_MAX
+#define RESPONSE_MAX (10UL<<20)
 
 struct parse_state {
   char const * buf;
@@ -96,7 +97,7 @@ static fd_genesis_client_t * client;
 static void
 client_init( int * fds,
              ulong peer_cnt ) {
-  FD_TEST( client==fd_genesis_client_join( fd_genesis_client_new( client, PEER_MAX ) ) );
+  FD_TEST( client==fd_genesis_client_join( fd_genesis_client_new( client, PEER_MAX, RESPONSE_MAX ) ) );
 
   fd_memset( parse_state, 0, sizeof(parse_state) );
 
@@ -363,7 +364,7 @@ main( int     argc,
       char ** argv ) {
   fd_boot( &argc, &argv );
 
-  client = aligned_alloc( fd_genesis_client_align(), fd_genesis_client_footprint( PEER_MAX ) );
+  client = aligned_alloc( fd_genesis_client_align(), fd_genesis_client_footprint( PEER_MAX, RESPONSE_MAX ) );
   FD_TEST( client );
 
   static uchar response[ 64UL*1024UL ];
