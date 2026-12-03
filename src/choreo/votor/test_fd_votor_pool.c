@@ -54,7 +54,7 @@ test_agg_verify_subtract( fd_bls_agg_t *       agg,
 static slot_state_t  slot_state_mem;
 static slot_states_t g_states;
 
-static fd_bls_sig_t g_sig_pg[ SLOT_SIG_PG_MAX*SIG_PG_RANKS ];
+static uchar        g_sig_pg[ SLOT_SIG_PG_MAX*SIG_PG_SZ ];
 static uint         g_sig_pg_free[ SLOT_SIG_PG_MAX ];
 static int          g_disk; /* 0 all sig pages in RAM, 1 all in the spill file, 2 one RAM page then spill */
 static fd_bls_sec_t        g_state_sk  [ VAT_MAX ];
@@ -150,6 +150,29 @@ state_notar_agg( slot_state_t const *    state,
   return fd_bls_agg_construct( agg, g_states.curr_epoch_info->pubkeys, sigs, set );
 }
 
+/* Every inline running sig sum equals the sum of its votes' stored
+   sigs, bad ones subtracted. */
+
+static void
+check_sig_sums( slot_state_t const * ss ) {
+  for( int nf=0; nf<2; nf++ ) {
+    hash_stakes_t const * tbl = nf ? &ss->votes.notar_fallback_hash_stake : &ss->votes.notar_hash_stake;
+    for( uint m=tbl->used; m; m=fd_uint_pop_lsb( m ) ) {
+      ulong id = (ulong)fd_uint_find_lsb( m );
+      fd_bls_set_t set[ fd_bls_set_word_cnt ]; fd_bls_set_null( set );
+      for( ulong rank=0UL; rank<FD_VOTOR_VAT_MAX; rank++ ) {
+        if( !nf ) { if( fd_bls_set_test( ss->votes.notar_set, rank ) && ss->votes.notar_hash_stake_idx[ rank ]==id ) fd_bls_set_insert( set, rank ); continue; }
+        for( ulong j=0UL; j<ss->votes.notar_fallback_sig_cnt[ rank ]; j++ ) if( ss->votes.notar_fallback_hash_stake_idx[ rank ][ j ]==id ) fd_bls_set_insert( set, rank );
+      }
+      fd_bls_sig_t sigs[ FD_VOTOR_VAT_MAX ];
+      slot_state_sigs( ss, &g_states, nf ? FD_VOTE_KIND_NOTAR_FALLBACK : FD_VOTE_KIND_NOTAR, &tbl->ele[ id ].hash, set, sigs );
+      fd_bls_agg_t agg[1]; fd_bls_agg_null( agg );
+      fd_bls_agg_construct( agg, g_states.curr_epoch_info->pubkeys, sigs, set );
+      FD_TEST( fd_bls_sig_eq( &agg->sig, &tbl->sig_sum[ id ] ) );
+    }
+  }
+}
+
 /* Invariant behind the deferred subgroup check: a live vote whose G2
    bit is set has a stored sig in G2 (a notar fallback bit only for the
    rank's j-th vote).  Bits of removed votes are stale, rewritten on the
@@ -168,9 +191,9 @@ check_sig_ok( slot_state_t const * ss ) {
       default: live = ks-1UL<v->notar_fallback_sig_cnt[ r ];                                                       break;
       }
       if( !live ) continue;
-      fd_bls_sig_t sig;
-      sig_read( ss, &g_states, ks, r, 1UL, &sig );
-      FD_TEST( fd_bls_sig_validate( &sig ) );
+      uchar c[ FD_BLS_SIG_COMPRESSED_SZ ]; fd_bls_sig_t sig;
+      sig_read( ss, &g_states, ks, r, 1UL, c );
+      FD_TEST( !fd_bls_sig_de_compressed_unchecked( &sig, c ) && fd_bls_sig_validate( &sig ) );
     }
   }
 }
@@ -195,6 +218,7 @@ add_vote_helper( slot_state_t *       ss,
                  out_t *                 t ) {
   ulong stake = fd_epoch_info_validator( epoch_info, fd_vote_rank( vote ) )->stake;
   t->ok = slot_state_add_vote( ss, &g_states, vote, g_verified, stake, t->o.certs, &t->o.certs_cnt, t->o.safe_to_notar, &t->o.safe_to_notar_cnt, t->o.safe_to_skip, &t->o.safe_to_skip_cnt, t->o.block_to_repair, &t->o.block_to_repair_cnt, t->o.bad );
+  check_sig_sums( ss );
   check_sig_ok( ss );
   ulong ram = 0UL, disk = 0UL;
   for( ulong ks=0UL; ks<FD_VOTOR_VOTES_PER_SLOT_MAX; ks++ ) for( ulong w=0UL; w<fd_bls_set_word_cnt; w++ ) { uint pg = ss->sig_pg[ ks ][ w ]; ram += pg && pg!=SIG_PG_DISK; disk += pg==SIG_PG_DISK; }
@@ -1433,9 +1457,7 @@ test_hash_stake_spill( void ) {
   add_vote_helper( ss, &heavy, epoch_info, &t );
   int has_notar = 0; for( ulong i=0UL; i<t.o.certs_cnt; i++ ) has_notar |= t.o.certs[i].kind==FD_CERT_KIND_NOTAR && !memcmp( &t.o.certs[i].notar.block_hash, &hash[ 39 ], sizeof(fd_block_hash_t) ) && t.o.certs[i].notar.stake==201UL;
   FD_TEST( t.ok && fd_bls_set_is_null( t.o.bad ) && has_notar && ss->votes.top_notar_stake==201UL );
-  ulong top = hash_stake_query( ss, fd, 0, &ss->votes.top_notar_hash ); ulong top_cnt = 0UL;
-  for( ulong r = fd_bls_set_const_iter_init( ss->votes.notar_set ); !fd_bls_set_const_iter_done( r ); r = fd_bls_set_const_iter_next( ss->votes.notar_set, r ) ) top_cnt += ss->votes.notar_hash_stake_idx[ r ]==top;
-  FD_TEST( top_cnt==2UL );
+  fd_bls_agg_t reward[1]; hash_agg( ss, &g_states, 0, hash_stake_query( ss, fd, 0, &ss->votes.top_notar_hash ), reward ); FD_TEST( fd_bls_set_cnt( reward->set )==2UL );
 
   /* notar fallback: 12 ranks x 3 hashes */
   for( ulong rank=1UL; rank<13UL; rank++ ) {
@@ -4419,21 +4441,17 @@ test_deferred_rewards_top_change( void ) {
   ulong slot = 1UL;
   fd_block_hash_t a; random_hash( &a );
   fd_block_hash_t b; random_hash( &b );
-  /* A (3) and B (4, two outside G2): no tie after the removal, as
-     the top hash scan's tie break is the hash-stake list order */
-  add_notar_votes( pool, slot, &a, 0UL, 3UL );
-  for( ulong v=3UL; v<5UL; v++ ) {
-    fd_vote_t t = vp_vote( FD_VOTE_KIND_NOTAR, v, slot, &b ); test_bls_pure_torsion( &t.notar.sig );
-    FD_TEST( fd_votor_pool_add_vote( pool, &t, 0, bad, &quorum_reached )==FD_VOTOR_POOL_SUCCESS );
-  }
-  add_notar_votes( pool, slot, &b, 5UL, 7UL );
+  add_notar_votes( pool, slot, &a, 0UL, 2UL );
+  fd_vote_t v2 = vp_vote( FD_VOTE_KIND_NOTAR, 2UL, slot, &b ); test_bls_pure_torsion( &v2.notar.sig );
+  FD_TEST( fd_votor_pool_add_vote( pool, &v2, 0, bad, &quorum_reached )==FD_VOTOR_POOL_SUCCESS );
+  add_notar_votes( pool, slot, &b, 3UL, 5UL );
   fd_bls_agg_t notar, skip;
   fd_block_hash_t const * h = fd_votor_pool_agg_rewards( pool, slot, &notar, &skip, bad );
   FD_TEST( h && fd_memeq( h, &a, sizeof(fd_block_hash_t) ) );
-  FD_TEST( fd_bls_set_cnt( bad )==2UL && fd_bls_set_test( bad, 3UL ) && fd_bls_set_test( bad, 4UL ) );
-  FD_TEST( fd_bls_set_cnt( notar.set )==3UL && vp_agg_verifies( &notar, FD_VOTE_KIND_NOTAR, slot, &a ) );
+  FD_TEST( fd_bls_set_cnt( bad )==1UL && fd_bls_set_test( bad, 2UL ) );
+  FD_TEST( fd_bls_set_cnt( notar.set )==2UL && vp_agg_verifies( &notar, FD_VOTE_KIND_NOTAR, slot, &a ) );
   h = fd_votor_pool_agg_rewards( pool, slot, &notar, &skip, bad );
-  FD_TEST( h && fd_memeq( h, &a, sizeof(fd_block_hash_t) ) && fd_bls_set_is_null( bad ) && fd_bls_set_cnt( notar.set )==3UL );
+  FD_TEST( h && fd_memeq( h, &a, sizeof(fd_block_hash_t) ) && fd_bls_set_is_null( bad ) && fd_bls_set_cnt( notar.set )==2UL );
   teardown_pool( pool );
 
   /* C (4) -> B (3) -> A (2): two changes, the second over wrong
