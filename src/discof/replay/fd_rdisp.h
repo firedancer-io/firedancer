@@ -509,7 +509,7 @@ fd_rdisp_rekey_block( fd_rdisp_t *           disp,
 
    Returns 0 and does not add the transaction on failure.  Fails if
    there were no free transaction indices, if the block with tag
-   insert_block did not exist, or if it was not schedule-ready.
+   insert_block did not exist, or if it was not insert-ready.
 
    At the time this function returns, the returned transaction index
    will be in the PENDING or READY state, depending on whether it

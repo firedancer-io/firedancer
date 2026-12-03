@@ -102,15 +102,14 @@
 
    The input data is a vector of arbitrary-sized binary blobs.
    First, each blob is converted to a fixed-size leaf node by hashing
-   the blob in the `FD_BMTREE_PREFIX_LEAF` hash domain.
+   the blob with the caller-supplied leaf prefix.
 
    Then, the hash function is recursively applied over pairs of nodes
    until there is only one node left (the root).
 
-   `fd_bmtree_32` uses the full SHA-256 digest for each tree node
-   and is thus considered cryptographically secure.
-
-   `fd_bmtree_20` uses SHA-256 digests truncated to 160 bits.
+   The hash_sz parameter selects the node size: 32 uses the full
+   SHA-256 digest, while 20 truncates it to 160 bits.  The prefix_sz
+   parameter selects the domain-separation prefix size.
 
    **Inclusion Proofs**
 
@@ -432,9 +431,10 @@ fd_bmtree_from_proof( fd_bmtree_node_t const * leaf,
    leaf.  In particular, a proof_depth of 0 is fine, in which case
    proof==NULL is fine.
 
-   If this returns success and opt_root is not NULL, the highest node
-   (closest to the root) in the branch containing idx that is known will
-   be written to the memory pointed to by opt_root.  In the case that
+   If this returns success and opt_root is not NULL, the node reached
+   while ascending idx's branch is written to opt_root.  Ascent stops
+   at the first cached node or when the supplied proof is exhausted.
+   In the case that
    the inclusion proof is full (contains all the nodes except the root),
    the node that is stored is the root of the tree; however, in general
    the tree can grow beyond this, so it isn't possible to guarantee that

@@ -26,8 +26,8 @@
    written back on eviction.
 
    The txn cache is somewhat CPU and memory sensitive.  To store message
-   hashes requires 20 bytes (only the first 20 of the 32 bytes of the
-   hash are used, since this is sufficient to avoid collisions).
+   hashes requires 20 bytes (selected at the blockcache's txnhash_offset
+   within the 32-byte hash).
    For example, without any other overhead, 31 unrooted blocks with
    49,019 transactions each would require the txn cache to store
 
@@ -88,8 +88,7 @@
    Removal of a blockhash from this structure is simple because it does
    not need to be concurrent (it is once per slot).  We take a write
    lock, restore the pages in the blockhash to the pool, and then mark
-   the space in the hash_map as empty.  Page restoration is a simple
-   memcpy.
+   the space in the hash_map as empty.
 
    All of this would be complicated by nonce transactions, which can
    reference any blockhash, and so a transaction could appear in the

@@ -15,14 +15,7 @@ struct fd_entry_batch_meta {
      then the value should be 1). */
   ulong parent_offset;
 
-  /* Tick in the slot indexed from [0, ticks_per_slot].  For ticks,
-     which are sent ever 12,500 hashes, this will be 1 for the first
-     tick, then 2, ... up to and including tick 64 for the last one.
-
-     For microblocks, it will be 0 for microblocks that are sent before
-     the first tick, etc, up to and including 63.  The range of allowed
-     reference ticks is thus [0, 64], but can only be 0 for a microblock
-     and can only be 64 for the last tick (when block_complete is true). */
+  /* Reference tick within the slot.  Alpenglow emits 0. */
   ulong reference_tick;
 
   /* Whether this is the last microblock in the slot or not.  The last
@@ -51,16 +44,13 @@ struct fd_entry_batch_meta {
 typedef struct fd_entry_batch_meta fd_entry_batch_meta_t;
 
 struct fd_entry_batch_header {
-  /* Number of hashes since the last entry batch that was published,
-     in (0, hashes_per_tick].  Will be hashes_per_tick if and only
-     if there were no microblocks sent between two empty ticks of the
-     PoH. */
+  /* Number of hashes since the last entry batch.  Alpenglow emits 1. */
   ulong hashcnt_delta;
 
   /* The proof of history stamped hash of the entry batch. */
   uchar hash[32UL];
 
-   /* Number of hashes in the entry batch.  Will be 0 for a tick,
+   /* Number of transactions in the entry batch.  Will be 0 for a tick,
       and (0, MAX_TXN_PER_MICROBLOCK] for a microblock. */
   ulong txn_cnt;
 };

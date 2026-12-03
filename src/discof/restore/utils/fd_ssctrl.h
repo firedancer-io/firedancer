@@ -8,14 +8,14 @@
 /* The snapshot tiles have a somewhat involved state machine, which is
    controlled by snapct.  Imagine first the following sequence:
 
-    1. snapct is reading a full snapshot from the network and sends some
+    1. snapld is reading a full snapshot from the network and sends some
        data to snapdc to be decompressed.
-    2. snapct hits a network error, and resets the connection to a new
+    2. snapld hits a network error, and resets the connection to a new
        peer.
     3. The decompressor fails on data from the old peer, and sends a
        malformed message to snapct.
-    4. snapct receives the malformed message, and abandons the new
-       connection, even though it was not malformed.
+    4. snapct receives the malformed message and tells snapld to
+       abandon the new connection, even though it was not malformed.
 
    There are basically two ways to prevent this.  Option A is the tiles
    can pass not just control messages to one another, but also tag them
@@ -66,30 +66,31 @@
    of the feedback loop may support a subset of these:
      - Allowed state transitions on given control message:
         IDLE       to PROCESSING: on INIT_FULL / INIT_INCR ctrl msg.
-        PROCESSING to FINISHING : on FINI ctrl msg (*).
+        PROCESSING to FINISHING : on end-of-stream or FINI ctrl msg (*).
         FINISHING  to IDLE      : on NEXT / DONE ctrl msg.
         IDLE       to SHUTDOWN  : on SHUTDOWN ctrl msg.
      - Control messages that apply to all states (except SHUTDOWN):
         On ERROR msg, always transition to ERROR.
         On FAIL msg, always transition to IDLE.
      - START is sent only from snapct to snapld.  It is not forwarded
-       through the feedback loop and does not change snapld's state.
+       through the feedback loop.  A failed START puts snapld in ERROR.
      - When in SHUTDOWN state, no data or control message is allowed.
      - Error handling:
         A tile that enters ERROR state on its own must forward an
         ERROR control message and discard any incoming message.  When
         in ERROR state, data is discarded, and only a FAIL control
         message is processed and forwarded (all others are discarded).
-        As a result, only one ERROR message can propagate through the
-        pipeline at any given time.
+        Multiple tiles can fail independently, so more than one ERROR
+        message may be in flight.
      - Holding onto a control message:
         A tile may hold onto a control message and forward it later
         after performing some asynchronous routine.  The tile's state
         transition may also be deferred until that control message is
         forwarded.
-     - (*) A tile may self-transition from PROCESSING to FINISHING
-        early, if it can detect end-of-stream.  The FINI message is
-        used to synchronize the transition.
+     - (*) snapld must already be FINISHING on FINI.  snapin also
+        requires end-of-stream before FINI and treats FINI while
+        PROCESSING as malformed input.  Other tiles may transition
+        on FINI.  The message synchronizes completion of remaining work.
 
    Each non-ERROR control message is only generated once in snapct and
    will not be re-sent.  Except for START, the pipeline will be locked
@@ -107,7 +108,7 @@
 
 #define FD_SNAPSHOT_STATE_IDLE                 (0UL) /* Performing no work and should receive no data frags */
 #define FD_SNAPSHOT_STATE_PROCESSING           (1UL) /* Performing usual work, no errors / EoF condition encountered */
-#define FD_SNAPSHOT_STATE_FINISHING            (2UL) /* Tile has observed EoF, expects no additional data frags */
+#define FD_SNAPSHOT_STATE_FINISHING            (2UL) /* Tile has observed EoF; snapin may still consume empty frame-end frags */
 #define FD_SNAPSHOT_STATE_ERROR                (3UL) /* Some error occurred, will wait for a FAIL command to reset */
 #define FD_SNAPSHOT_STATE_SHUTDOWN             (4UL) /* All work finished, tile can perform final cleanup and exit */
 
@@ -152,8 +153,8 @@ fd_snapdc_sig_frame( ulong sig ) {
 typedef struct fd_ssctrl_init {
   int           file;
   int           zstd;
-  ulong         slot; /* slot advertised by the snapshot peer */
-  uchar         snapshot_hash[ FD_HASH_FOOTPRINT ]; /* advertised snapshot hash from snapshot file name */
+  ulong         slot; /* selected slot from the local file name or peer advertisement */
+  uchar         snapshot_hash[ FD_HASH_FOOTPRINT ]; /* selected hash from the local file name or peer advertisement */
   int           is_redirect; /* 1 if using well-known redirect path */
   ulong         file_sz;     /* file size in bytes (file loads only, 0 for HTTP) */
 } fd_ssctrl_init_t;
@@ -176,7 +177,8 @@ typedef union fd_ssctrl_msg {
   fd_ssctrl_start_t start;
 } fd_ssctrl_msg_t;
 
-/* Sent by snapld to tell snapct metadata about a downloaded snapshot. */
+/* Sent by snapld for file and HTTP loads.  snapct and snapin use the
+   resolved metadata to update the selected slot and hash. */
 typedef struct fd_ssctrl_meta {
   ulong total_sz;
   ulong resolved_slot;

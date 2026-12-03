@@ -487,8 +487,8 @@ privileged_init( fd_topo_t const *      topo,
           ctx->out_dir_fd = open( basename, O_RDONLY|O_CLOEXEC|O_DIRECTORY );
           if( FD_UNLIKELY( -1==ctx->out_dir_fd ) ) FD_LOG_ERR(( "open() failed for genesis dir `%s` (%i-%s)", basename, errno, fd_io_strerror( errno ) ));
 
-          /* Switch to non-root uid/gid for file creation.  Permissions checks
-            are still done as root. */
+          /* Switch to non-root uid/gid so file creation and permission
+             checks use the target user. */
           gid_t gid = getgid();
           uid_t uid = getuid();
           if( FD_LIKELY( !gid && -1==syscall( __NR_setresgid, -1, tile->genesi.target_gid, -1 ) ) ) FD_LOG_ERR(( "setresgid() failed (%i-%s)", errno, fd_io_strerror( errno ) ));

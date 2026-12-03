@@ -249,9 +249,8 @@ fd_capctx_buf_process_continuation( fd_solcap_tile_ctx_t * ctx,
    Message Fragmentation:
    ----------------------
    Solcap messages can be very large (up to 10MB for account data).  To
-   avoid cache thrashing and fit within the ~4MB link size, large
-   messages are split into smaller fragments of at most 128KB
-   (SOLCAP_WRITE_ACCOUNT_DATA_MTU).
+   avoid cache thrashing and fit within the link, large messages are
+   split into fragments of at most SOLCAP_WRITE_ACCOUNT_DATA_MTU bytes.
 
    SOM/EOM Control Flags:
    ----------------------
@@ -502,7 +501,6 @@ unprivileged_init( fd_topo_t const *      topo,
 #define STEM_NEVER_PARK 1
 #define STEM_BURST (1UL)
 
-/* See explanation in fd_pack */
 #define STEM_LAZY  (128L*3000L)
 
 #define STEM_CALLBACK_CONTEXT_TYPE  fd_solcap_tile_ctx_t

@@ -157,7 +157,7 @@ fd_runtime_get_key_of_account_at_index( fd_txn_out_t *       txn_out,
    passed in by the transaction message. However, the account's writable
    status will be demoted if either of the two conditions are met:
    1. If the account is in the set of reserved pubkeys
-   2. If the account is the program id AND the upgradeable loader account is in
+   2. If the account is the program id AND the upgradeable loader account is NOT in
       the set of transaction accounts. */
 /* https://github.com/anza-xyz/agave/blob/v2.1.1/sdk/program/src/message/versions/v0/loaded.rs#L137-L150 */
 

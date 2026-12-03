@@ -78,11 +78,11 @@ fd_executor_program_is_active( fd_bank_t *         bank,
          FD_FEATURE_ACTIVE_BANK_OFFSET( bank, feature_offset );
 }
 
-/* fd_executor_lookup_native_program returns the appropriate instruction
-   processor for the given native program ID.  Returns NULL if given ID
-   is not a recognized native program.
-
-   https://github.com/anza-xyz/agave/blob/v2.2.6/program-runtime/src/invoke_context.rs#L520-L544 */
+/* fd_executor_lookup_native_program sets native_prog_fn and
+   is_precompile for the program or its BPF loader.  Returns 0 on
+   success (native_prog_fn may be NULL if no processor is found), or
+   FD_EXECUTOR_INSTR_ERR_UNSUPPORTED_PROGRAM_ID for unsupported owners,
+   migrated native programs or inactive programs. */
 
 static int
 fd_executor_lookup_native_program( fd_acc_t const *     meta,
@@ -1201,22 +1201,17 @@ fd_execute_instr( fd_runtime_t *      runtime,
   return fd_execute_instr_end( ctx, instr, instr_exec_result );
 }
 
-/* fd_executor_setup_accounts_for_txn_bundle is the bundle counterpart of
-   fd_executor_setup_accounts_for_txn.  A bundle's accounts are acquired
-   once, up-front, for the whole bundle by
-   fd_runtime_prepare_bundle_accounts, so this never acquires and never
-   resets the shared pool (prepare owns it): it resolves the txn's keys
-   and binds every account (and programdata) to the pre-acquired pool.
-   Each bind must succeed; a miss means prepare did not acquire an
-   account this txn references, which is a bug. */
+/* fd_executor_setup_accounts_for_txn_bundle uses the keys and account
+   pointers prepared by fd_runtime_prepare_bundle_accounts.  It resets
+   zero-lamport accounts, records starting state and carries account
+   ownership and update flags forward from earlier bundle members. */
 
 void
 fd_executor_setup_accounts_for_txn_bundle( fd_runtime_t *      runtime,
                                            fd_txn_in_t const * txn_in,
                                            fd_txn_out_t *      txn_out ) {
-  /* The key list was resolved once up-front by
-     fd_runtime_prepare_bundle_accounts.  Bind every transaction account
-     to the shared pre-acquired pool. */
+  /* Keys and account pointers were prepared up-front by
+     fd_runtime_prepare_bundle_accounts. */
   for( ushort i=0; i<txn_out->accounts.cnt; i++ ) {
     txn_out->accounts.is_writable[ i ]      = (uchar)fd_runtime_account_is_writable_idx( txn_in, txn_out, i );
     txn_out->accounts.account_acquired[ i ] = 0U;
@@ -1416,7 +1411,7 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
        writable from acquire_a above violates the accdb acquire contract
        (a writable acquire must not overlap any other acquire of the
        same account on the same fork; see fd_accdb.h).  It is also
-       redundant: fd_runtime_get_executable_account() always prefers the
+       redundant: fd_runtime_get_executable_account() prefers a live
        declared account over runtime->accounts.executable[], so the
        read-only copy would never be read. */
     if( FD_UNLIKELY( fd_runtime_find_index_of_account( txn_out, programdata_key )!=ULONG_MAX ) ) continue;

@@ -31,8 +31,8 @@
 #define FD_COST_TRACKER_FOOTPRINT                                                                   \
   ( FD_LAYOUT_FINI( FD_LAYOUT_APPEND( FD_LAYOUT_APPEND( FD_LAYOUT_APPEND( FD_LAYOUT_APPEND(         \
     FD_LAYOUT_INIT,                                                                                 \
-      128UL /* alignof(fd_cost_tracker_t) */,  128UL /* sizeof(fd_cost_tracker_t) */          ),    \
-      128UL /* alignof(cost_tracker_out_t )*/, 128UL /* sizeof(cost_tracker_out_t ) */        ),    \
+      128UL /* alignof(cost_tracker_outer_t) */, 128UL /* fd_cost_tracker_t */          ),    \
+      128UL /* alignof(cost_tracker_outer_t) */, 128UL /* remaining outer fields */        ),    \
       8UL   /* alignof(account_cost_map_t) */, FD_COST_TRACKER_CHAIN_CNT_EST*4UL /*sizeof(uint)*/ +24UL /* sizeof(account_cost_map_t) */ ), \
       4UL   /* alignof(account_cost_t) */,     FD_RUNTIME_MAX_TXN_ACC_WRITES_PER_SLOT*40UL /*sizeof(account_cost_t)*/ ), \
       128UL ) )                                               \

@@ -37,8 +37,8 @@ typedef struct fd_vm_input_region fd_vm_input_region_t;
    region location. */
 
 struct __attribute((aligned(8UL))) fd_vm_acc_region_meta {
-   /* Metadata region index, or UINT_MAX without virtual address space
-      adjustments.  The data region follows at region_idx+1 if address
+   /* Metadata region index.  The data region follows at region_idx+1 if
+      address
       space is reserved for account data. */
    uint       region_idx;
    /* FIXME: We can get rid of this field once DM is activated.  This is
@@ -154,7 +154,7 @@ struct __attribute__((aligned(FD_VM_HOST_REGION_ALIGN))) fd_vm {
 
   /* The vm classifies the 64-bit vm address space into 6 regions:
 
-       0 - unmapped lo
+       0 - rodata for SBPF V3, unmapped otherwise
        1 - program  -> [FD_VM_MEM_MAP_PROGRAM_REGION_START,FD_VM_MEM_MAP_PROGRAM_REGION_START+4GiB)
        2 - stack    -> [FD_VM_MEM_MAP_STACK_REGION_START,  FD_VM_MEM_MAP_STACK_REGION_START  +4GiB)
        3 - heap     -> [FD_VM_MEM_MAP_HEAP_REGION_START,   FD_VM_MEM_MAP_HEAP_REGION_START   +4GiB)
@@ -171,11 +171,9 @@ struct __attribute__((aligned(FD_VM_HOST_REGION_ALIGN))) fd_vm {
      region_{ld,st}_sz[i]<2^32, and the mapped host range does not wrap
      around in host address space or overlap with any other usages.
 
-     region_{ld,st}_sz[0] and region_{ld,st}_sz[5] are zero such that
-     requests to access data from a positive sz range in these regions
-     will fail, making regions 0 and 5 unreadable and unwritable.  As
-     such, region_haddr[0] and region_haddr[5] are arbitrary; NULL is
-     used as the obvious default.
+     Region 5 is unmapped.  Region 0 is read-only rodata for SBPF V3
+     and unmapped for earlier versions.  Unmapped regions have zero
+     load/store sizes and default to a NULL host address.
 
      region_st_sz[1] is also zero such that requests to store data to
      any positive sz range in this region will fail, making region 1

@@ -106,21 +106,21 @@ FD_STATIC_ASSERT( ( FD_SHRED_BATCH_BLOCK_DATA_OHEAD ) < ( FD_FEC_BLK_MAX * FD_SH
    max_microblock_sz is the largest pack-produced entry: the 48-byte
    entry header plus (max txns per microblock)*FD_TPU_MTU.
 
-   We shred by filling a batch until the next microblock would not
+   The bound conservatively reserves first and last batches, then
+   counts full middle batches.  Shredding fills a batch until the
+   next microblock would not
    fit in two chained FEC sets (WMARK_CHAINED = 2*C-8 payload bytes),
    then padding out that batch:
-     - The first microblock of a slot is flushed immediately, using
-       ceil( (8+max_microblock_sz)/C ) FEC sets.
+     - Reserve ceil( (8+max_microblock_sz)/C ) FEC sets for a
+       first batch.
      - Each later closed batch holds at least
        WMARK_CHAINED-max_microblock_sz entry bytes and uses 2 FEC sets.
      - The last batch is the leftover (at most wmark) plus the
        completing microblock:
-       ceil( (wmark + 8 + max_microblock_sz) / C ).  Production
-       finishes on an empty tick; low-power can finish on a
-       max-size microblock.
+       ceil( (wmark + 8 + max_microblock_sz) / C ).
 
-   Tick entries are not included.  An Alpenglow block's only tick is
-   its closing alpentick, which the last batch's FEC sets cover.
+   Tick entries are not included.  The closing alpentick is emitted
+   separately and covered by the extra two reserved FEC sets.
    Returns 0 if the shred budget cannot cover the reserved FEC sets. */
 FD_FN_CONST static inline ulong
 fd_shred_batch_pack_data_max( ulong slot_max_data_shreds,

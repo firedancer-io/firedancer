@@ -36,7 +36,7 @@ void
 fd_apply_integer_inflation_initial_rate( fd_bank_t * bank );
 
 /* fd_begin_partitioned_rewards updates epoch bank stake and vote
-   account reward calculations.  Updates vote accounts with payouts and
+   account reward calculations.  Credits commission collectors and
    increases capitalization.  Called in the epoch boundary (start of
    first block of an epoch).
 
@@ -48,7 +48,7 @@ fd_apply_integer_inflation_initial_rate( fd_bank_t * bank );
            - calculate_alpenglow_points
          - calculate_stake_vote_rewards (calculates reward list)
            - for each delegation: redeem_rewards
-       - ... update all vote accounts ...
+       - ... credit commission collectors ...
      - ... update epoch rewards bank field ... */
 
 void

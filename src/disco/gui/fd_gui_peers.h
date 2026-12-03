@@ -34,7 +34,7 @@
 
 #include <math.h>
 
-/* Node in an IP geolocation binary trie.  The trie is built from a
+/* IP geolocation lookup table.  The table is built from a
    compressed binary file with the following format:
 
    GeoIp Binary layout

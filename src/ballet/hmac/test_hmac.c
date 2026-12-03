@@ -18,7 +18,7 @@ struct fd_hmac_test_vector {
 typedef struct fd_hmac_test_vector fd_hmac_test_vector_t;
 
 static fd_hmac_test_vector_t const fd_hmac_sha256_test_vector[] = {
-  /* RFC 2104 Test Vectors */
+  /* HMAC test vectors */
   {
     .key_sz =  16UL, .key = "\xb\xb\xb\xb\xb\xb\xb\xb\xb\xb\xb\xb\xb\xb\xb\xb",
     .msg_sz =   8UL, .msg = "Hi There",
@@ -38,7 +38,7 @@ static fd_hmac_test_vector_t const fd_hmac_sha256_test_vector[] = {
 };
 
 static fd_hmac_test_vector_t const fd_hmac_sha384_test_vector[] = {
-  /* RFC 2104 Test Vectors */
+  /* HMAC test vectors */
   {
     .key_sz =  16UL, .key = "\xb\xb\xb\xb\xb\xb\xb\xb\xb\xb\xb\xb\xb\xb\xb\xb",
     .msg_sz =   8UL, .msg = "Hi There",
@@ -58,7 +58,7 @@ static fd_hmac_test_vector_t const fd_hmac_sha384_test_vector[] = {
 };
 
 static fd_hmac_test_vector_t const fd_hmac_sha512_test_vector[] = {
-  /* RFC 2104 Test Vectors */
+  /* HMAC test vectors */
   {
     .key_sz =  16UL, .key = "\xb\xb\xb\xb\xb\xb\xb\xb\xb\xb\xb\xb\xb\xb\xb\xb",
     .msg_sz =   8UL, .msg = "Hi There",

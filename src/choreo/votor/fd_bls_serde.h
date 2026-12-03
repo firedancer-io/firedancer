@@ -4,7 +4,7 @@
 #include "../../ballet/bls/fd_bls.h"
 
 #define FD_BLS_DE_SUCCESS   ( 0)
-#define FD_BLS_DE_ERR_SZ    (-1) /* Io(ReadSizeLimit), TrailingBytes, PreallocationSizeLimit */
+#define FD_BLS_DE_ERR_SZ    (-1) /* Truncated envelope or bitmap exceeds the size limit */
 #define FD_BLS_DE_ERR_INVAL (-2) /* InvalidTagEncoding, InvalidValue                         */
 
 struct fd_bls_agg_serde {

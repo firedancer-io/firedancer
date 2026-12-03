@@ -615,7 +615,7 @@ fd_topo_initialize( config_t * config ) {
   /**/                 fd_topob_link( topo, "gossip_sign",   "gossip_sign",   128UL,                                    2048UL,                        1UL ); /* TODO: Where does 2048 come from? Depth probably doesn't need to be 128 */
   /**/                 fd_topob_link( topo, "sign_gossip",   "sign_gossip",   128UL,                                    sizeof(fd_ed25519_sig_t),      1UL ); /* TODO: Depth probably doesn't need to be 128 */
 
-  FOR(sign_tile_cnt-1) fd_topob_link( topo, "repair_sign",   "repair_sign",   256UL,                                    FD_REPAIR_SIG_SER_MAX,         1UL ); /* See repair_tile.c for explanation */
+  FOR(sign_tile_cnt-1) fd_topob_link( topo, "repair_sign",   "repair_sign",   256UL,                                    FD_REPAIR_SIG_SER_MAX,         1UL );
   FOR(sign_tile_cnt-1) fd_topob_link( topo, "sign_repair",   "sign_repair",   256UL,                                    sizeof(fd_ed25519_sig_t),      1UL );
 
   if( FD_LIKELY( failover_enabled ) ) {
@@ -951,9 +951,6 @@ fd_topo_initialize( config_t * config ) {
 
     if( config->tiles.gui.enabled ) { /* GUI is the only consumer of bundle_status */
       fd_topob_wksp( topo, "bundle_status" );
-      /* bundle_status must be kind of deep, to prevent exhausting
-         shared flow control credits when publishing many packets at
-         once. */
       fd_topob_link( topo, "bundle_status", "bundle_status", 128UL, sizeof(fd_bundle_block_engine_update_t), 1UL );
       fd_topob_tile_out( topo, "bundle", 0UL, "bundle_status", 0UL );
     }
@@ -963,8 +960,9 @@ fd_topo_initialize( config_t * config ) {
      small bounded number of requests in flight: one for the tiles that
      sign synchronously and read the response out of band in a spin
      loop (their response link is not polled by fd_stem), and up to
-     FD_SHRED_SIGN_PEND_MAX for shred, which takes its responses as
-     ordinary polled frags.
+     FD_SHRED_SIGN_PEND_MAX for shred.  Shred, gossip and repair use
+     asynchronous signing and consume responses as ordinary polled frags;
+     gossip and repair can also have multiple requests in flight.
 
      TODO: This can probably be fixed now to be reliable ... ? */
   /*                                        topo, tile_name, tile_kind_id, fseq_wksp,   link_name,      link_kind_id, reliable,            polled */
@@ -1032,8 +1030,8 @@ fd_topo_initialize( config_t * config ) {
   FD_TEST( fd_pod_insertf_ulong( topo->props, admin_ctl->id, "adminctl" ) );
   fd_topob_tile_uses( topo, admin_tile, admin_ctl, FD_SHMEM_JOIN_MODE_READ_WRITE );
 
-  /* There is a special fseq that sits between the pack, execle, and poh
-     tiles to indicate when the execle/poh tiles are done processing a
+  /* There is a special fseq shared by pack and each execle tile
+     to indicate when that execle is done processing a
      microblock.  Pack uses this to determine when to "unlock" accounts
      that it marked as locked because they were being used. */
 
@@ -1283,8 +1281,8 @@ fd_topo_initialize( config_t * config ) {
       known an epoch in advance, so an adversary can target the densest
       window in the epoch, which is somewhat worse.
 
-      Fixed 32-data-shred sets need 1024 FEC sets per slot; legacy
-      variable sets can contain one data shred and need up to 32768. */
+      With a 16384-data-shred limit, fixed 32-data-shred sets need 512
+      FEC sets per slot; legacy variable sets can need up to 16384. */
 
   ulong fec_sets_per_slot = fd_ulong_if( config->firedancer.development.fixed_fec_sets,
                                          config->limits.max_shreds_per_block/FD_FEC_SHRED_CNT, config->limits.max_shreds_per_block );

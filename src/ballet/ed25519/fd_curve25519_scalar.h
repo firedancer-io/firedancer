@@ -179,7 +179,7 @@ fd_curve25519_scalar_inv( uchar *       s,
 
 /* fd_curve25519_scalar_batch_inv computes the modular inverse of each
    scalar in a[] using Montgomery's batch inversion trick (one inversion
-   + 3(sz-1) multiplications).  s[] receives the individual inverses;
+   + 3*sz multiplications).  s[] receives the individual inverses;
    allinv receives the inverse of the product of all nonzero inputs.
    Zero inputs are skipped and their corresponding output set to zero.
    https://github.com/dalek-cryptography/curve25519-dalek/blob/curve25519-4.1.3/curve25519-dalek/src/scalar.rs#L788-L837 */

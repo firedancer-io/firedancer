@@ -12,13 +12,11 @@
       account along with corresponding lamports and credits observed are
       hashed into a rewards partition.  These rewards will be paid out
       later.
-   2. Iteration: A partition is paid out per slot.  All of the accounts
+   2. Iteration: A partition is paid out per block.  All of the accounts
       in the partition are iterated over and the rewards are distributed
       to the stake accounts involved.
 
-  The protocol level guarantees is just that there can be up to 43200
-  rewards slots.  There is no limit on the number of stake rewards paid
-  out per slot.
+  There is no limit on the number of stake rewards in a partition.
 
   Reward entries use cache_cnt+1 equivalent buffers: up to cache_cnt
   completed windows and one window under construction.  Entries are
@@ -29,11 +27,9 @@
   window, but keeps that fork's metadata.  If an evicted window is
   needed, the caller recalculates it.
 
-  As a note, the structure is also only partially fork-aware.  It safely
-  assumes that the epoch boundary of a second epoch will not happen
-  while the stake rewards are still being paid out of a first epoch.
-  The protocol guarantees this because stake rewards must be paid out
-  within the first 10% of an epoch.
+  The caller must ensure rewards finish paying out before the next
+  epoch boundary.  Partitions are paid per block, so a bound on the
+  number of partitions alone does not guarantee this.
 
   It is assumed that there will not be concurrent users of the stake
   rewards structure.  The caller is expected to manage synchronization

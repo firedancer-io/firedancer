@@ -120,16 +120,15 @@ void * fd_stake_ci_delete( void          * mem  );
    init multiple times without calling fini will not leak any resources.
 
    msg should be a pointer to the first byte of the dcache entry
-   containing the stakes update. msg will be accessed msg->weights[i]
-   for i in [0, msg->staked_cnt).  msg must contain at least one
-   staked pubkey, and the pubkeys must be sorted in the usual way (by
-   stake descending, ties broken by pubkey ascending).
+   containing the stakes update, including its vote and identity stake
+   arrays.  msg must contain at least one staked pubkey.  The arrays
+   must be sorted by stake descending, ties broken by pubkey descending.
 
    fd_stake_ci_dest_add_init behaves slightly differently and returns a
    pointer to the first element of an array of size MAX_SHRED_DESTS-1 to
-   be populated.  This allows the caller to add augment the information
-   in the message with additional information (i.e. mac
-   addresses).  The `cnt` argument to _dest_add_fini specifies the
+   be populated.  This allows the caller to augment the information
+   in the message with IP addresses and ports.  The `cnt` argument to
+   _dest_add_fini specifies the
    number of elements of the array returned by _init that were
    populated. 0<=cnt<MAX_SHRED_DESTS.  _fini will only read the first
    `cnt` elements of the array.  The stake_lamports field of the input

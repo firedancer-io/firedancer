@@ -82,9 +82,9 @@ fd_ed25519_sign( uchar         sig[ 64 ],
    (asserted).  Each signature is bit-identical to
    fd_ed25519_sign of the same (msg, key) pair, all signed with the
    single (public_key, private_key) identity.  For n>=2 the
-   signatures share batched SHA-512 computations and a single field
-   inversion for the point compressions, so per-signature cost is lower
-   than fd_ed25519_sign.
+   signatures share batched SHA-512 computations.  Point compression
+   uses a shared inversion on the reference backend and individual
+   inversions on the s2n backend.
 
    sig is assumed to point to the first byte of an n*64-byte memory
    region which will hold the n signatures on return (signature i at

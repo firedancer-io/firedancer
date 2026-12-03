@@ -30,7 +30,7 @@ fd_hpack_static_table[ 62 ];
 /* fd_hpack_rd_varint reads a varint with up to 8 bytes encoded length
    (not including prefix).  addend is (2^n)-1 where n is the varint
    prefix bit count.  prefix is the actual value of the varint prefix.
-   Returns a value in [0,2^56) on success.  Returns ULONG_MAX on decode
+   Returns a value in [0,2^56+126] on success.  Returns ULONG_MAX on decode
    failure. */
 
 static inline ulong

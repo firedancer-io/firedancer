@@ -59,19 +59,20 @@
    bundle of up to 5).  Per pubkey, per class, the acquire reservation
    can add up to:
      +1 for the existing account's own size class (cache read line)
-     +1 for the writable staging buffer (added to EVERY class)
+     +1 for the writable staging buffer (largest class only)
      +1 for the unknown-programdata placeholder (added to EVERY class,
         unconditionally per pubkey under MAYBE_PROGRAMDATA, regardless
         of writable/existence, refunded later by acquire_b)
-   = 3 slots in the worst-case-matching class for a writable account
+   = 3 slots in the largest class for a writable account
    that already exists there.
 
    So worst case (all 64 writable + existing in the same class) gives
    64 * (1+1+1) = 192 slots per class per transaction.
 
    A read-only pubkey contributes at most (1)+(3) = 2 in any class (no
-   writable +1 every class).  Unfortunately
-   - The bundle path acquires every deduped pubkey writable.
+   writable staging buffer).  Unfortunately
+   - The bundle path acquires a deduped pubkey writable if any
+     member transaction can write it.
    - We do NOT subtract for a read-only program.  A transaction is free
      to declare a program as writable.  The writability is demoted
      unless BPFUpgradeableLoader is present.  That said,

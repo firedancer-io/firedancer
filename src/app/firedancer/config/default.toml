@@ -166,9 +166,9 @@ telemetry = true
     #
     # The genesis file must be known so that the validator can verify
     # the genesis hash matches the expected genesis hash specified in
-    # the `[consensus]` section below, and also verify that the genesis
-    # hash matches the genesis hash contained in any full or incremental
-    # snapshot being loaded.  It is also served over RPC to other nodes.
+    # the `[consensus]` section below.  Snapshot manifests carry the
+    # genesis creation time, not its hash.  The genesis file is also
+    # served over RPC to other nodes.
     #
     # The validator will attempt to load this file on boot, or if the
     # file does not exist, it will attempt to download it from a gossip
@@ -534,12 +534,9 @@ telemetry = true
     # snapshots directory on disk will be used.  If there are no local
     # snapshots, the validator will exit with an error.
     #
-    # If multiple sources and peers are available, the one with the
-    # lowest latency and fastest download will be automatically
-    # selected.  Sometimes, if a slightly slower peer is serving a newer
-    # snapshot than a faster peer, the slower peer will be selected if
-    # it will enable full validator startup to complete earlier, due to
-    # reduced catchup time once the snapshot is loaded.
+    # Available peers are ranked by latency plus a penalty for older
+    # snapshots, balancing download latency against expected catchup
+    # time after loading.
     #
     # Snapshot download is hard to trust, as the protocol has no way to
     # fully verify the downloaded contents (snapshots are not signed nor
@@ -555,9 +552,7 @@ telemetry = true
     [snapshots.sources]
         # The local age parameters control whether or not we use locally
         # stored full / incremental snapshots, if they exist.  Slot age
-        # is measured against the highest slot we could currently arrive
-        # at by downloading new full and incremental snapshots from any
-        # of our trusted sources.
+        # is measured against the snapshot slot of the selected peer.
         #
         # The effective usable slot of the local full snapshot is
         # defined as the max slot of all trusted incremental snapshots
@@ -2189,8 +2184,8 @@ telemetry = true
 
     [development.genesis]
         # During normal operation, the genesi tile performs a validation
-        # check on the genesis hash which ensures it belongs to one of
-        # the three primary clusters (testnet, mainnet, devnet).  During
+        # check that a genesis declaring a primary cluster (testnet,
+        # mainnet, devnet) has that cluster's expected hash.  During
         # development, this option can be disabled, which allows joining
         # a local cluster in, for example, mainnet mode with a different
         # genesis hash.

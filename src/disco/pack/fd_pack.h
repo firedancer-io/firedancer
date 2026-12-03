@@ -523,9 +523,9 @@ void         fd_pack_insert_txn_cancel( fd_pack_t * pack, fd_txn_e_t * txn      
 
    Bundles containing durable nonce transactions are always treated as
    having a newer nonce than any non-bundle transaction with the same
-   (nonce account, authority) pair.  Within bundles, the older bundle is
-   always treated as having a newer nonce (slightly counter-intuitively,
-   but keeping in line with the bundle FIFO policy).
+   (nonce account, authority) pair.  Among bundles, an older holder
+   normally wins, but a fresh or higher-tip bundle can replace a
+   pre-rotation holder.
 
    If initializer_bundle is non-zero, this bundle will be inserted at
    the front of the bundle queue so that it is the next bundle

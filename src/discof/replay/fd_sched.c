@@ -3825,7 +3825,8 @@ fd_sched_lthash_delta( fd_sched_t * sched, ulong bank_idx ) {
   FD_TEST( bank_idx<sched->block_cnt_max );
   fd_sched_block_t * block = block_pool_ele( sched, bank_idx );
   /* The delta accumulates from the block's first LtHash task on and is
-     final once BLOCK_END is signaled.  Completing BLOCK_END zeroes it. */
+     final once BLOCK_END is signaled.  The out-of-band delta is zeroed
+     when the block is done, after all footer tasks complete. */
   FD_TEST( block->in_sched && !block->block_end_done );
   return block_lthash_delta( sched, block );
 }
@@ -4236,8 +4237,8 @@ verify_ticks_eager( fd_sched_block_t * block ) {
 
 /* https://github.com/anza-xyz/agave/blob/v3.0.6/ledger/src/blockstore_processor.rs#L1057
 
-   The only check we don't do here is TRAILING_ENTRY, which can be done
-   independently when we parse the final FEC set of a block.
+   Checks the final tick-count bounds.  Other checks, including
+   TRAILING_ENTRY, are performed separately while parsing and hashing.
 
    Returns FD_SCHED_DEAD_REASON_NONE (0) on success, else the
    FD_SCHED_DEAD_REASON_* the block should be ruled invalid for.  Does
@@ -4283,8 +4284,8 @@ fd_sched_block_verify_ticks( fd_sched_t * sched,
 
 /* Consume as much as possible from the buffer.  By the end of this
    function, there could be residual data left over in the buffer.  That
-   residual has to be either a partially received microblock header or a
-   transaction that straddles a FEC set boundary.  These bytes are kept
+   residual may be a partial batch count, microblock header, transaction
+   or block marker straddling a FEC set boundary.  These bytes are kept
    and will be concatenated with the next FEC set.  This residual is
    bounded.
 

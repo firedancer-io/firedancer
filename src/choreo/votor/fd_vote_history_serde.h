@@ -34,12 +34,12 @@
 FD_PROTOTYPES_BEGIN
 
 /* fd_vote_history_ser serializes an Agave-compatible vote history
-   file, with the end of the window of our highest notar or skip slot as
+   file, with the end of the window of our highest voted or led slot as
    the root.  There are two edge cases, both of which only matter when
    either Agave or Firedancer is in a bad state:
 
    1. Equivocation (safety): if the Agave failover node's blockstore
-      root is not on the same fork as our highest notar or skip slot, it
+      root is not on the same fork as our highest voted or led slot, it
       fails to boot.
    2. Standstill (liveness): Agave's set-identity ends a standstill
       detected below the root, delaying its re-broadcast.

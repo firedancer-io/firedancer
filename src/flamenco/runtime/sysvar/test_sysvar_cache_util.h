@@ -21,8 +21,7 @@ typedef struct test_sysvar_cache_env test_sysvar_cache_env_t;
 FD_PROTOTYPES_BEGIN
 
 /* test_sysvar_cache_env_create allocates a tiny accdb instance and a
-   bank from the given workspace, then attaches a single root fork.
-   Assumes there are no other wksp allocs with tag 99. */
+   bank from the given workspace, then attaches a single root fork. */
 
 test_sysvar_cache_env_t *
 test_sysvar_cache_env_create( test_sysvar_cache_env_t * env,

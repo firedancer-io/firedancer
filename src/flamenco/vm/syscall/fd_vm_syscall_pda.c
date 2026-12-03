@@ -13,7 +13,7 @@
    - an optional bump seed
    - out, the address in host address space where the PDA will be written to
 
-If the derived PDA was not a valid ed25519 point, then this function will return FD_VM_SYSCALL_ERR_INVALID_PDA.
+If the derived PDA is a valid ed25519 point, then this function will return FD_VM_SYSCALL_ERR_INVALID_PDA.
 
 The derivation can also fail because of an out-of-bounds memory access, or an invalid seed list.
  */
@@ -149,16 +149,14 @@ fd_vm_translate_and_check_program_address_inputs( fd_vm_t *             vm,
 /* fd_vm_syscall_sol_create_program_address is the entrypoint for the sol_create_program_address syscall:
 https://github.com/anza-xyz/agave/blob/v2.0.8/programs/bpf_loader/src/syscalls/mod.rs#L729
 
-The main semantic difference between Firedancer's implementation and Solana's is that Solana
-translates all the seed pointers before doing any computation, while Firedancer translates
-the seed pointers on-demand. This is to avoid an extra memory allocation.
+Seed pointers and the program ID are translated before the derivation.
 
 This syscall creates a valid program derived address without searching for a bump seed.
 It does this by hashing all the seeds, the program id, and the PDA marker, and then
 checking if the resulting hash is a valid ed25519 curve point.
 
 There is roughly a 50% chance of this syscall failing, due to the hash not being
-a valid curve point, for any given collection of seeds.
+an off-curve point, for any given collection of seeds.
 
 Parameters:
 - _vm: a pointer to the VM

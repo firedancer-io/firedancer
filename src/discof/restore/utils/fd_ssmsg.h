@@ -91,7 +91,7 @@ struct fd_snapshot_manifest_vote_stakes {
 
   /* The epoch credits array tracks the history of how many credits the
      provided vote account earned in each recorded epoch.  Entries are
-     ordered by strictly increasing epoch: epoch_credits[0] is the
+     ordered by nondecreasing epoch: epoch_credits[0] is the
      oldest and epoch_credits[epoch_credits_history_len-1] is the
      newest.  Epochs with no recorded credits can be absent.  When
      booting a new chain from genesis, or for new vote accounts, the
@@ -109,7 +109,7 @@ typedef struct fd_snapshot_manifest_vote_stakes fd_snapshot_manifest_vote_stakes
 struct fd_snapshot_manifest_epoch_stakes {
    /* The epoch for which these vote accounts and stakes are valid for */
   ulong                              epoch;
-  /* The total amount of active stake at the end of the given epoch.*/
+  /* Total active stake at the beginning of epoch-1. */
   ulong                              total_stake;
 
   /* The vote accounts and their stakes for a given epoch.
@@ -284,9 +284,7 @@ struct fd_snapshot_manifest {
   /* The bank hash of the parent slot. */
   uchar parent_bank_hash[ 32UL ];
 
-  /* The merkle-based hash of all account state on chain at the slot the
-     snapshot is created.  The accounts hash is calculated when producing
-     a snapshot. */
+  /* Legacy accounts hash.  The snapshot encoder writes zeros. */
   uchar accounts_hash[ 32UL ];
 
   /* The legacy Merkle-based hash of modified accounts in the snapshot
@@ -297,15 +295,7 @@ struct fd_snapshot_manifest {
   int   has_accounts_lthash;
   uchar accounts_lthash[ 2048UL ];
 
-  /* The hash of all accounts at this snapshot's epoch.
-     The epoch account hash is very expensive to calculate, so it is
-     only calculated once per epoch during the epoch account hash
-     calculation window, which is a range of slots in an epoch starting
-     at slot 108000 and ending at slot 324000, where each epoch has
-     432000 slots.
-
-     The epoch_account_hash may be empty if the snapshot was produced
-     before the epoch account hash calculation window. */
+  /* Legacy epoch accounts hash.  The snapshot encoder writes None. */
   int   has_epoch_account_hash;
   uchar epoch_account_hash[ 32UL ];
 

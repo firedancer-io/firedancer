@@ -43,13 +43,8 @@ int
 fd_gossip_txbuild_can_fit( fd_gossip_txbuild_t const * txbuild,
                            ulong                       crds_len );
 
-/* Appends the CRDS value to the builder->msg buffer. Assumes that
-   fd_gossip_crds_msg_builder_needs_flush was called and addressed
-   appropriately.
-
-   On return builder->msg is a valid Gossip push/pullresp message of
-   size builder->msg with N+1 CRDS values appended where N is the
-   number of existing CRDS values prior to insertion of crds_val. */
+/* Appends a CRDS value.  Requires fd_gossip_txbuild_can_fit to return
+   true for crds_len. */
 
 void
 fd_gossip_txbuild_append( fd_gossip_txbuild_t * txbuild,

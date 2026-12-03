@@ -14,9 +14,8 @@ specification, unless noted otherwise.
 
 This API is designed for ultra tight coupling with pools, treaps,
 heaps, maps, other tables, etc.  Likewise, a live table can be persisted
-beyond the lifetime of the creating process, used concurrently in
-many common operations, used inter-process, relocated in memory,
-naively serialized/deserialized, moved between hosts, supports index
+beyond the lifetime of the creating process, used inter-process,
+relocated in memory, naively serialized/deserialized, moved between hosts, supports index
 compression for cache and memory bandwidth efficiency, etc.
 
 Typical usage:
@@ -84,7 +83,7 @@ Typical usage:
 
      ulong       mytable_align    ( void                                     );
      ulong       mytable_footprint( ulong rows_max                           );
-     void      * mytable_new      ( void * shmem, ulong rows_max, ulong seed );
+     void      * mytable_new      ( void * shmem, ulong rows_max );
      mytable_t * mytable_join     ( void * shtable                           );
      void      * mytable_leave    ( mytable_t * join                         );
      void      * mytable_delete   ( void * shtable                           );
@@ -165,7 +164,7 @@ Typical usage:
      // in-order iterator from smallest to largest value.  Typical
      // usage:
      //
-     //  for( mytable_fwd_iter_t iter = mytable_fwd_iter_init( table, pool );
+     //  for( mytable_fwd_iter_t iter = mytable_fwd_iter_init( table, &sort_key, pool );
      //       !mytable_fwd_iter_done( iter );
      //       iter = mytable_fwd_iter_next( iter, pool ) ) {
      //     ulong i = mytable_fwd_iter_idx( iter );
@@ -176,9 +175,9 @@ Typical usage:
      //
      //     ... Do not remove the element the iterator is currently
      //     ... pointing to, and do not change the element's parent,
-     //     ... left, right, or prio here.  It is fine to run other
-     //     ... iterations concurrently.  Other fields are free to
-     //     ... modify (from the table's POV, the application manages
+     //     ... left, right, or prio here.  Do not interleave table
+     //     ... operations using a different sort key.  Other fields
+     //     ... are free to modify (from the table's POV, the application manages
      //     ... concurrency for other fields).
      //  }
      //
@@ -188,9 +187,9 @@ Typical usage:
      int                 mytable_fwd_iter_done     ( mytable_fwd_iter_t iter                                                                        );
      ulong               mytable_fwd_iter_idx      ( mytable_fwd_iter_t iter                                                                        );
      mytable_fwd_iter_t  mytable_fwd_iter_init     ( mytable_t * join, mytable_sort_key_t const * sort_key,                          myrow_t * pool );
-     mytable_fwd_iter_t  mytable_fwd_iter_next     ( mytable_t * join, mytable_sort_key_t const * sort_key, mytable_fwd_iter_t iter, myrow_t * pool );
-     myrow_t *           mytable_fwd_iter_ele      ( mytable_t * join, mytable_sort_key_t const * sort_key, mytable_fwd_iter_t iter, myrow_t * pool );
-     myrow_t const *     mytable_fwd_iter_ele_const( mytable_t * join, mytable_sort_key_t const * sort_key, mytable_fwd_iter_t iter, myrow_t * pool );
+     mytable_fwd_iter_t  mytable_fwd_iter_next     ( mytable_fwd_iter_t iter, myrow_t const * pool );
+     myrow_t *           mytable_fwd_iter_ele      ( mytable_fwd_iter_t iter, myrow_t * pool );
+     myrow_t const *     mytable_fwd_iter_ele_const( mytable_fwd_iter_t iter, myrow_t const * pool );
 */
 
 #ifndef LIVE_TABLE_NAME
@@ -282,9 +281,8 @@ typedef struct LIVE_TABLE_(sort_key) LIVE_TABLE_(sort_key_t);
    function reference changing global state.  Not ideal but the
    alternative is to change the implementation of the treap template.
 
-   This variable never needs to be shared across compile units.  All of
-   the functions in this template do not retain interest in this
-   variable after each call.  */
+   This variable is local to the compile unit.  Iterators depend on its
+   value until iteration completes. */
 static ulong LIVE_TABLE_(private_active_sort_key_idx) = ULONG_MAX;
 
 static int

@@ -41,13 +41,11 @@ struct fd_became_leader {
   ulong bank_seq;
 
   /* The maximum number of microblocks that pack is allowed to put
-     into the block. This allows PoH to accurately track and make sure
-     microblocks do not need to be dropped. */
+     into the block. */
   ulong max_microblocks_in_slot;
 
-  /* The number of ticks (effectively empty microblocks) that the PoH
-     tile will put in the block.  This is used to adjust some pack
-     limits. */
+  /* The number of tick entries reserved in the block.  This is used
+     to adjust some pack limits. */
   ulong ticks_per_slot;
 
   ulong tick_duration_ns;
@@ -70,9 +68,8 @@ struct fd_became_leader {
 
   /* Information from the accounts database as of the start of the slot
      determined by the bank above that is necessary to crank the bundle
-     tip programs properly.  If bundles are not enabled (determined
-     externally, but the relevant tiles should know), these fields are
-     set to 0. */
+     tip programs properly.  last_blockhash is populated even when
+     bundles are disabled. */
   struct {
     fd_bundle_crank_tip_payment_config_t config[1];
     uchar                                tip_receiver_owner[32];
@@ -164,8 +161,7 @@ struct fd_microblock_execle_trailer {
   ulong bank_seq;
 
   /* The sequentially increasing index of the microblock, across all
-     execles.  This is used by PoH to ensure microblocks get committed
-     in the same order they are executed. */
+     execles.  Consumers use this to restore pack order. */
   ulong microblock_idx;
   uint  pack_idx;
 

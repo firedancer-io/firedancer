@@ -38,8 +38,7 @@
    WARNING:  out_instr will be partially filled if there are unmatched account
    metas (i.e,. no corresponding entry in the transaction accounts list). This
    is not an error condition. fd_vm_prepare_instruction has to handle that case
-   in order to match Agave's behavior of checking presence in both transaction
-   accounts list and caller instruction accounts list in a single loop iteration.
+   when checking presence in the caller instruction accounts list.
 
 Parameters:
 - vm: handle to the vm

@@ -209,7 +209,7 @@ fd_shred_dest_compute_children( fd_shred_dest_t          * sdest,
    actual destination.  The lifetime of the returned pointer is the same
    as the lifetime of sdest.  idx==FD_SHRED_DEST_NO_DEST is fine, and
    this will return a pointer to a destination with all fields set to 0.
-   It's safe for the caller to update the IP, port, and mac fields of
+   It's safe for the caller to update the ip4 and port fields of
    the returned struct, although the caller must not modify the weight
    or pubkey fields.  The caller can use this to update contact info for
    a validator. */

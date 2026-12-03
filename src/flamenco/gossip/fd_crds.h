@@ -74,15 +74,15 @@ fd_crds_metrics( fd_crds_t const * crds );
    as a part of a gossip advance loop. The following operations are
    performed:
    - expire: removes stale entries from the replicated data store.
-     CRDS values from staked nodes expire roughly an epoch after they
-     are created, and values from non-staked nodes expire after 15
-     seconds. Removed contact info entries are also published as gossip
+     CRDS values from staked nodes expire 48 hours after local receipt,
+     and values from non-staked nodes expire after 15 seconds.
+     Removed contact info entries are also published as gossip
      updates via stem.
    - re-weigh: peers are downsampled in the peer sampler if they have
      not been refreshed in <60s.
 
    There is one exception, when the node is first bootstrapping, and
-   has not yet seen any staked nodes, values do not expire at all. */
+   has not yet seen any staked nodes, all values use the 48-hour expiry. */
 
 void
 fd_crds_advance( fd_crds_t *         crds,

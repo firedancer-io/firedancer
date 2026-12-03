@@ -387,8 +387,9 @@ fd_repair_blk_parented( fd_repair_t *     self,
 /* votor_out     FD_VOTOR_SIG_CERTED
    votor_out     FD_VOTOR_SIG_REPAIR
 
-   before the cert is handled.  seeds an empty eager blk for every slot
-   up to the cert as if turbine showed its first shred, assumes no
+   Called before handling certs, and for turbine, future-shred and root
+   catchup.  Seeds an empty eager blk for every slot up to slot as if
+   turbine showed its first shred, assumes no
    skips, skipped slots are pruned by finality later. */
 
 void

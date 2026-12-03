@@ -207,7 +207,7 @@ fd_tpu_reasm_req_data_sz( ulong depth,
 /* fd_tpu_reasm_new formats an unused memory region for use as a
    tpu_reasm.  shmem is a non-NULL pointer to this region in the local
    address space with the required footprint and alignment.  {depth,
-   reasm_max,mtu} as described above.  orig is the Tango origin ID of
+   reasm_max} as described above.  orig is the Tango origin ID of
    this tpu_reasm.  seed is the hash seed used by the reassembly map and
    should be randomly generated.  dcache is a local join to an fd_dcache
    that tpu_reasm will write frags to.  dcache should have at least
@@ -266,13 +266,12 @@ fd_tpu_reasm_acquire( fd_tpu_reasm_t * reasm,
 /* fd_tpu_reasm_frag appends a new stream frag to the reasm slot.
    [data,data+data_sz) is the memory region containing the stream data.
    data_off is the offset of this stream data.  Slot reassembly buffer
-   is appended with copy of [data,data+data_sz) on success.  On failure,
-   cancels the reassembly.
+   is appended with copy of [data,data+data_sz) on success.  ERR_SZ
+   cancels the reassembly; ERR_SKIP leaves it active.
 
    Return values one of:
 
      FD_TPU_REASM_SUCCESS:   success, fragment added to reassembly
-     FD_TPU_REASM_EAGAIN:    incomplete
      FD_TPU_REASM_ERR_SZ:    fail, data_off + data_sz  > mtu
      FD_TPU_REASM_ERR_SKIP:  fail, data_off - slot->sz > 0
 
@@ -289,9 +288,10 @@ fd_tpu_reasm_frag( fd_tpu_reasm_t *      reasm,
 /* fd_tpu_reasm_publish completes a stream reassembly and publishes the
    message to an mcache for downstream consumption.  base is the address
    of the chunk whose index is 0 (chunk0 param of fd_chunk_to_laddr).
-   {seq,sig,tspub} are mcache frag params.  If slot does not have active
-   reassembly or txn parsing failed, returns NULL.  If base is not valid
-   for tpu_reasm, aborts.  Final msg sz in [0,mtu+FD_CHUNK_SZ). */
+   {seq,tspub} are mcache frag params.  Returns FD_TPU_REASM_ERR_STATE
+   if the slot has no active reassembly, or FD_TPU_REASM_SUCCESS on
+   publication.
+   If base is not valid for tpu_reasm, aborts. */
 
 int
 fd_tpu_reasm_publish( fd_tpu_reasm_t *      reasm,

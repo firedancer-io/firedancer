@@ -15,8 +15,8 @@ fd_sbpf_syscall_t const fd_sbpf_syscall_tbl[ FD_SBPF_SYSCALL_SLOT_CNT ] = {
 /* ELF loader, part 1 **************************************************
 
    Start with a static piece of scratch memory and do basic validation
-   of the file content.  Walk the section table once and remember
-   sections of interest.
+   of the file content.  Walk the section table and remember sections
+   of interest.
 
    ### Terminology
 

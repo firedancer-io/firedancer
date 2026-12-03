@@ -267,7 +267,7 @@ struct fd_txn_out {
     fd_txn_return_data_t        return_data;               /* Data returned from `return_data` syscalls */
 
     fd_hash_t                   blake_txn_msg_hash;        /* Hash of raw transaction message used by the status cache */
-    fd_hash_t                   blockhash;                 /* Blockhash of the block that the transaction is being executed in */
+    fd_hash_t                   blockhash;                 /* Transaction recent blockhash used by the status cache */
 
     ulong                       execution_fee;             /* Execution fee paid by the fee payer in the transaction */
     ulong                       priority_fee;              /* Priority fee paid by the fee payer in the transaction */
@@ -310,9 +310,9 @@ struct fd_txn_out {
     ulong      executable_cur_len[ MAX_TX_ACCOUNT_LOCKS ];     /* current-fork committed data length, ULONG_MAX if none; for loaded-account-size accounting */
     ulong      executable_cur_lamports[ MAX_TX_ACCOUNT_LOCKS ];/* current-fork committed lamports; only meaningful when executable_cur_len!=ULONG_MAX. */
 
-    /* Programdata deployed this slot has no executable[] entry, but
-       Agave still counts its size toward loaded-accounts-data-size
-       before the invoke fails; recorded here at setup. */
+    /* Programdata omitted from executable[], including deployments this
+       slot and parent-live accounts for over-limit transactions.  Their
+       sizes still count toward loaded-accounts-data-size. */
     ushort      executable_skipped_cnt;
     fd_pubkey_t executable_skipped_key[ MAX_TX_ACCOUNT_LOCKS ];
     ulong       executable_skipped_len[ MAX_TX_ACCOUNT_LOCKS ];
@@ -469,8 +469,8 @@ fd_runtime_commit_txn( fd_runtime_t *      runtime,
    should only be canceled when the transaction is not committable.
    1. An invalid transaction that causes a block to be rejected/
       considered invalid/'bad'.
-   2. All transactions in a bundle with a failed transaction should be
-      canceled as they will not be included in the block. */
+   Bundle accounts are released by fd_runtime_fini_bundle instead;
+   cancellation does not release individual bundle members. */
 
 void
 fd_runtime_cancel_txn( fd_runtime_t *      runtime,

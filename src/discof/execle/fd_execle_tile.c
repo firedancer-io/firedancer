@@ -206,7 +206,6 @@ before_frag( fd_execle_tile_t * ctx,
 
   fd_startup_gate_busy( ctx->startup_gate );
 
-  /* Pack also outputs "leader slot done" which we can ignore. */
   if( FD_UNLIKELY( fd_disco_poh_sig_pkt_type( sig )!=POH_PKT_TYPE_MICROBLOCK ) ) return 1;
 
   ulong target_execle_kind_id = fd_disco_poh_sig_execle_tile( sig );
@@ -404,8 +403,9 @@ handle_microblock( fd_execle_tile_t *  ctx,
        completely reliable with nothing dropped.
 
        fd_runtime_commit_txn checks if the transaction fits into the
-       block with the cost tracker.  If it doesn't fit, flags is set to
-       zero.  A key invariant of the leader pipeline is that pack
+       block with the cost tracker.  If it doesn't fit, the transaction
+       is marked uncommittable.  A key invariant of the leader pipeline
+       is that pack
        ensures all transactions must fit already, so it is a fatal error
        if that happens.  We cannot reject the transaction here as there
        would be no way to undo the partially applied changes to the bank
@@ -918,7 +918,6 @@ populate_allowed_fds( fd_topo_t const *      topo,
 
 #define STEM_BURST (5UL)
 
-/* See explanation in fd_pack */
 #define STEM_LAZY  (128L*3000L)
 
 #define STEM_CALLBACK_CONTEXT_TYPE  fd_execle_tile_t

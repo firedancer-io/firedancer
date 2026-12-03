@@ -578,8 +578,8 @@ fd_txn_account_cnt( fd_txn_t const * txn,
 
    Example usage:
 
-   fd_txn_acct_addr_t const * acct = fd_txn_get_acct_addrs( txn, payload );
-   for( fd_txn_acct_iter_t i=fd_txn_acct_iter_init( txn, FD_TXN_ACCT_CAT_WRITABLE );
+   fd_acct_addr_t const * acct = fd_txn_get_acct_addrs( txn, payload );
+   for( fd_txn_acct_iter_t i=fd_txn_acct_iter_init( txn, FD_TXN_ACCT_CAT_WRITABLE_IMM );
          i!=fd_txn_acct_iter_end(); i=fd_txn_acct_iter_next( i ) ) {
      // Do something with acct[ fd_txn_acct_iter_idx( i ) ]
    }
@@ -592,18 +592,18 @@ fd_txn_account_cnt( fd_txn_t const * txn,
    criteria, or i==fd_txn_acct_iter_end() if there aren't any account
    addresses that meet the criteria.
 
-   For fd_acct_iter_next, cur should be the current value of the
+   For fd_txn_acct_iter_next, cur should be the current value of the
    iteration variable.  Advances the iteration variable such that
    fd_txn_acct_iter_idx( i ) is the index of the next account meeting
    the initially specified criteria, or i==fd_txn_acct_iter_end() if
    there aren't any more account addresses meeting the criteria.  It is
-   undefined behavior to call fd_acct_iter_next with a value of cur not
-   returned by a call to either fd_acct_iter_init or fd_acct_iter_next.
-   It's also U.B. to call fd_acct_iter_next after fd_acct_iter_end has
+   undefined behavior to call fd_txn_acct_iter_next with a value of cur not
+   returned by a call to either fd_txn_acct_iter_init or fd_txn_acct_iter_next.
+   It's also U.B. to call fd_txn_acct_iter_next after fd_txn_acct_iter_end has
    been returned.
 
    fd_txn_acct_iter_t should be treated as an opaque handle and not
-   modified other than by using fd_txn_acc_iter_next.  You can peek and
+   modified other than by using fd_txn_acct_iter_next.  You can peek and
    see that it's a ulong, so it fits in a register and doesn't need to
    be destroyed or cleaned up.  It's safe to save a fd_txn_acct_iter_t
    value to resume iteration later with the same transaction. */
