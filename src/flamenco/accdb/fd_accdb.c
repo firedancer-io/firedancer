@@ -111,7 +111,7 @@ struct __attribute__((aligned(FD_ACCDB_ALIGN))) fd_accdb_private {
   compaction_dlist_t * compaction_dlist[ FD_ACCDB_COMPACTION_LAYER_CNT ];
   deferred_free_dlist_t * deferred_free_dlist;
 
-  txn_pool_t txn_pool[1];
+  chunk_pool_t chunk_pool[1];
 
   /* Pointer into shmem->joiner_epochs[ my_slot ].val for writer
      joiners, or into a private per-tile fseq for read-only joiners.
@@ -305,11 +305,10 @@ fd_accdb_new( void *              ljoin,
 
   ulong max_live_slots = shmem->max_live_slots;
   ulong max_accounts = shmem->max_accounts;
-  ulong max_account_writes_per_slot = shmem->max_account_writes_per_slot;
+  ulong chunk_max = shmem->chunk_max;
   ulong partition_cnt = shmem->partition_cnt;
 
   ulong chain_cnt = fd_ulong_pow2_up( (max_accounts>>1) + (max_accounts&1UL) );
-  ulong txn_max = max_live_slots * max_account_writes_per_slot;
 
   FD_SCRATCH_ALLOC_INIT( l, shmem );
                              FD_SCRATCH_ALLOC_APPEND( l, FD_ACCDB_SHMEM_ALIGN,           sizeof(fd_accdb_shmem_t)                                );
@@ -317,7 +316,7 @@ fd_accdb_new( void *              ljoin,
   void * _descends_sets    = FD_SCRATCH_ALLOC_APPEND( l, descends_set_align(),           max_live_slots*descends_set_footprint( max_live_slots ) );
   void * _acc_map          = FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),                  chain_cnt*sizeof(uint)                                  );
   void * _acc_pool_ele     = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_accmeta_t),        max_accounts*sizeof(fd_accdb_accmeta_t)             );
-  void * _txn_pool_ele     = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_txn_t),        txn_max*sizeof(fd_accdb_txn_t)                          );
+  void * _chunk_pool_ele   = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_chunk_t),      chunk_max*sizeof(fd_accdb_chunk_t)                      );
   void * _partition_pool   = FD_SCRATCH_ALLOC_APPEND( l, partition_pool_align(),         partition_pool_footprint( partition_cnt )               );
   void * _compaction_dlists[ FD_ACCDB_COMPACTION_LAYER_CNT ];
   for( ulong k=0UL; k<FD_ACCDB_COMPACTION_LAYER_CNT; k++ ) {
@@ -339,7 +338,7 @@ fd_accdb_new( void *              ljoin,
   FD_TEST( acc_pool_join( accdb->acc_pool_join, shmem->acc_pool, _acc_pool_ele, max_accounts ) );
   accdb->acc_pool = accdb->acc_pool_join->ele;
   accdb->acc_map = _acc_map;
-  FD_TEST( txn_pool_join( accdb->txn_pool, shmem->txn_pool, _txn_pool_ele, txn_max ) );
+  FD_TEST( chunk_pool_join( accdb->chunk_pool, shmem->chunk_pool, _chunk_pool_ele, chunk_max ) );
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) accdb->cache[ c ] = (uchar *)shmem + shmem->cache_region_off[ c ];
   accdb->partition_pool = partition_pool_join( _partition_pool );
   FD_TEST( accdb->partition_pool );
@@ -403,7 +402,7 @@ static void delta_reset( fd_accdb_t * accdb );
 
 /* wait_idle waits until the accdb tile has applied every published
    root / purge request and released everything they retired.  The
-   accdb tile then does not touch the fork, acc or txn pools until the
+   accdb tile then does not touch the fork, acc or chunk pools until the
    next request. */
 
 static void
@@ -443,12 +442,12 @@ fd_accdb_reset( fd_accdb_t * accdb ) {
   }
 
   /* Reset pools through the joiner's existing pointers.  acc_pool and
-     txn_pool use POOL_LAZY=1 so reset is O(1).  fork_pool and
+     chunk_pool use POOL_LAZY=1 so reset is O(1).  fork_pool and
      partition_pool rebuild their free lists in O(max_live_slots) and
      O(partition_cnt), both small. */
   fd_spinlock_acquire( &shmem->grow_lock );
   acc_pool_reset( accdb->acc_pool_join );
-  txn_pool_reset( accdb->txn_pool );
+  chunk_pool_reset( accdb->chunk_pool );
   fork_pool_reset( accdb->fork_shmem_pool );
   partition_pool_reset( accdb->partition_pool );
 
@@ -501,8 +500,9 @@ fd_accdb_reset( fd_accdb_t * accdb ) {
   shmem->deferred_fork_tail   = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
 
   /* Shared metrics: zero gauges that reflect current state (now empty)
-     but preserve counters and accounts_capacity. */
+     but preserve counters and capacities. */
   shmem->shmetrics->accounts_total       = 0UL;
+  shmem->shmetrics->chunks_used          = 0UL;
   shmem->shmetrics->disk_allocated_bytes = 0UL;
   shmem->shmetrics->disk_current_bytes   = 0UL;
   shmem->shmetrics->disk_used_bytes      = 0UL;
@@ -534,6 +534,11 @@ change_partition( fd_accdb_t *           accdb,
 void
 fd_accdb_snapshot_load_end( fd_accdb_t * accdb ) {
   fd_accdb_flush_metrics( accdb );
+
+  /* Wait for any pending incremental root / purge request to finish so
+     its fork chunks and replaced accounts are released and its freed
+     partition bytes are visible to the compaction sweep below. */
+  wait_idle( accdb );
 
   /* Once the snapshot is done loading, the cold partition we were
      writing into is left open as the layer 2 head, and we switch the
@@ -612,12 +617,16 @@ fd_accdb_snapshot_recover_delta( fd_accdb_t *       accdb,
                   (uint)fork_id.val, fork_pool_ele_max( accdb->fork_shmem_pool ) ));
   }
 
-  uint txn_idx = accdb->fork_pool[ fork_id.val ].shmem->txn_head;
-  while( txn_idx!=UINT_MAX ) {
-    fd_accdb_txn_t const * txn = txn_pool_ele( accdb->txn_pool, (ulong)txn_idx );
-    fd_accdb_accmeta_t const * acc = &accdb->acc_pool[ txn->acc_pool_idx ];
-    if( FD_UNLIKELY( !delta_insert( accdb, acc->key.pubkey ) ) ) return -1;
-    txn_idx = txn->fork.next;
+  uint chunk_idx = accdb->fork_pool[ fork_id.val ].shmem->chunk_head;
+  while( chunk_idx!=UINT_MAX ) {
+    fd_accdb_chunk_t const * chunk = chunk_pool_ele( accdb->chunk_pool, (ulong)chunk_idx );
+    ulong        cnt;
+    uint const * accs = fd_accdb_chunk_accs( chunk, &cnt );
+    for( ulong i=0UL; i<cnt; i++ ) {
+      fd_accdb_accmeta_t const * acc = &accdb->acc_pool[ accs[ i ] ];
+      if( FD_UNLIKELY( !delta_insert( accdb, acc->key.pubkey ) ) ) return -1;
+    }
+    chunk_idx = chunk->next;
   }
   return 0;
 }
@@ -748,11 +757,10 @@ fd_accdb_join_readonly( void *             ljoin,
 
   ulong max_live_slots               = shmem->max_live_slots;
   ulong max_accounts                 = shmem->max_accounts;
-  ulong max_account_writes_per_slot  = shmem->max_account_writes_per_slot;
+  ulong chunk_max                    = shmem->chunk_max;
   ulong partition_cnt                = shmem->partition_cnt;
 
   ulong chain_cnt = fd_ulong_pow2_up( (max_accounts>>1) + (max_accounts&1UL) );
-  ulong txn_max   = max_live_slots * max_account_writes_per_slot;
 
   /* Recompute the same shmem scratch layout that fd_accdb_shmem_new
      used.  All FD_SCRATCH_ALLOC_APPEND calls here only compute pointer
@@ -763,7 +771,7 @@ fd_accdb_join_readonly( void *             ljoin,
   void * _descends_sets    = FD_SCRATCH_ALLOC_APPEND( l, descends_set_align(),           max_live_slots*descends_set_footprint( max_live_slots ) );
   void * _acc_map          = FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),                  chain_cnt*sizeof(uint)                                  );
   void * _acc_pool_ele     = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_accmeta_t),    max_accounts*sizeof(fd_accdb_accmeta_t)                 );
-                             FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_txn_t),        txn_max*sizeof(fd_accdb_txn_t)                          );
+                             FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_chunk_t),      chunk_max*sizeof(fd_accdb_chunk_t)                      );
                              FD_SCRATCH_ALLOC_APPEND( l, partition_pool_align(),         partition_pool_footprint( partition_cnt )               );
   for( ulong k=0UL; k<FD_ACCDB_COMPACTION_LAYER_CNT; k++ ) {
                              FD_SCRATCH_ALLOC_APPEND( l, compaction_dlist_align(),       compaction_dlist_footprint()                            );
@@ -855,7 +863,7 @@ fd_accdb_attach_child( fd_accdb_t *       accdb,
   fork->shmem->child_id   = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
   fork->shmem->sibling_id = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
   fork->shmem->generation = shmem->generation++;
-  fork->shmem->txn_head   = UINT_MAX;
+  fork->shmem->chunk_head = UINT_MAX;
 
   if( FD_UNLIKELY( parent_fork_id.val==USHORT_MAX ) ) {
     /* Published as both the applied and the requested root, so the
@@ -1702,29 +1710,74 @@ fork_slot_defer( fd_accdb_t *       accdb,
   shmem->deferred_fork_tail = fork_id;
 }
 
-/* chain_prewalk prefetches the hash chain walks of up to CHAIN_PREWALK_W
-   txn records from txn in lock-step, over the span the caller will walk.
-   Read only.  Fills txns[] and map_idxs[] and returns the count. */
+/* chunk_list_release returns the chunk list at head to the pool.  The
+   list links double as the pool's free list links.  If tail is NULL,
+   walk the list to find its tail and count its chunks. */
+
+static void
+chunk_list_release( fd_accdb_t *       accdb,
+                    uint               head,
+                    fd_accdb_chunk_t * tail,
+                    ulong              cnt ) {
+  if( head==UINT_MAX ) return;
+  fd_accdb_chunk_t * first = chunk_pool_ele( accdb->chunk_pool, (ulong)head );
+  if( !tail ) {
+    tail = first;
+    cnt  = 1UL;
+    for( ; tail->next!=UINT_MAX; cnt++ ) tail = chunk_pool_ele( accdb->chunk_pool, (ulong)tail->next );
+  }
+  chunk_pool_release_chain( accdb->chunk_pool, first, tail );
+  FD_ATOMIC_FETCH_AND_SUB( &accdb->shmem->shmetrics->chunks_used, cnt );
+}
+
+static void
+fork_list_append( fd_accdb_t *            accdb,
+                  fd_accdb_fork_shmem_t * fork,
+                  uint                    acc_idx ) {
+  fd_accdb_chunk_t * fresh = NULL;
+  for(;;) {
+    uint head = FD_VOLATILE_CONST( fork->chunk_head );
+    if( FD_LIKELY( head!=UINT_MAX ) ) {
+      fd_accdb_chunk_t * chunk = chunk_pool_ele( accdb->chunk_pool, (ulong)head );
+      uint slot = FD_ATOMIC_FETCH_AND_ADD( &chunk->cnt, 1U );
+      if( FD_LIKELY( slot<FD_ACCDB_CHUNK_ACC_MAX ) ) {
+        chunk->acc_idx[ FD_ACCDB_CHUNK_ACC_MAX-1UL-slot ] = acc_idx;
+        if( FD_UNLIKELY( fresh ) ) chunk_pool_release( accdb->chunk_pool, fresh );
+        return;
+      }
+      if( FD_VOLATILE_CONST( fork->chunk_head )!=head ) continue;
+    }
+
+    if( !fresh ) {
+      fresh = chunk_pool_acquire( accdb->chunk_pool );
+      if( FD_UNLIKELY( !fresh ) ) FD_LOG_ERR(( "accounts database fork list chunk pool exhausted" ));
+      fresh->cnt = 1U;
+      fresh->acc_idx[ FD_ACCDB_CHUNK_ACC_MAX-1UL ] = acc_idx;
+    }
+    fresh->next = head;
+    uint fresh_idx = (uint)chunk_pool_idx( accdb->chunk_pool, fresh );
+    if( FD_LIKELY( FD_ATOMIC_CAS( &fork->chunk_head, head, fresh_idx )==head ) ) {
+      FD_ATOMIC_FETCH_AND_ADD( &accdb->shmem->shmetrics->chunks_used, 1UL );
+      return;
+    }
+  }
+}
+
+/* chain_prewalk prefetches the hash chain walks of the cnt (at most
+   CHAIN_PREWALK_W) accs in acc_idx in lock-step, over the span the
+   caller will walk.  Read only.  Fills map_idxs[]. */
 
 #define CHAIN_PREWALK_W (16UL)
 
-static ulong
-chain_prewalk( fd_accdb_t *      accdb,
-               uint              txn,
-               int               purge,
-               fd_accdb_txn_t ** txns,
-               uint *            map_idxs ) {
-  uint acc_idx[ CHAIN_PREWALK_W ];
-  uint cur    [ CHAIN_PREWALK_W ];
+static void
+chain_prewalk( fd_accdb_t * accdb,
+               uint const * acc_idx,
+               ulong        cnt,
+               int          purge,
+               uint *       map_idxs ) {
+  uint cur[ CHAIN_PREWALK_W ];
 
-  ulong cnt = 0UL;
-  for( ; cnt<CHAIN_PREWALK_W && txn!=UINT_MAX; cnt++ ) {
-    fd_accdb_txn_t * txne = txn_pool_ele( accdb->txn_pool, (ulong)txn );
-    txns   [ cnt ] = txne;
-    acc_idx[ cnt ] = txne->acc_pool_idx;
-    __builtin_prefetch( &accdb->acc_pool[ txne->acc_pool_idx ], 0, 3 );
-    txn = txne->fork.next;
-  }
+  for( ulong i=0UL; i<cnt; i++ ) __builtin_prefetch( &accdb->acc_pool[ acc_idx[ i ] ], 0, 3 );
   for( ulong i=0UL; i<cnt; i++ ) {
     fd_accdb_accmeta_t const * acc = &accdb->acc_pool[ acc_idx[ i ] ];
     map_idxs[ i ] = (uint)(fd_hash32( acc->key.pubkey, accdb->shmem->seed ) & (accdb->shmem->chain_cnt-1UL));
@@ -1744,7 +1797,6 @@ chain_prewalk( fd_accdb_t *      accdb,
     }
     if( !live ) break;
   }
-  return cnt;
 }
 
 static void
@@ -1759,30 +1811,32 @@ purge_inner( fd_accdb_t *       accdb,
     child = next;
   }
 
-  uint txn = fork->shmem->txn_head;
-  if( txn!=UINT_MAX ) {
-    fd_accdb_txn_t * txn_head = txn_pool_ele( accdb->txn_pool, (ulong)txn );
-    fd_accdb_txn_t * txn_tail = NULL;
-    while( txn!=UINT_MAX ) {
-      fd_accdb_txn_t * txns    [ CHAIN_PREWALK_W ];
-      uint             map_idxs[ CHAIN_PREWALK_W ];
-      ulong cnt = chain_prewalk( accdb, txn, 1, txns, map_idxs );
+  fd_accdb_chunk_t * tail      = NULL;
+  ulong              list_cnt  = 0UL;
+  uint               chunk_idx = fork->shmem->chunk_head;
+  while( chunk_idx!=UINT_MAX ) {
+    fd_accdb_chunk_t * chunk = chunk_pool_ele( accdb->chunk_pool, (ulong)chunk_idx );
+    ulong        chunk_cnt;
+    uint const * accs = fd_accdb_chunk_accs( chunk, &chunk_cnt );
+    for( ulong off=0UL; off<chunk_cnt; off+=CHAIN_PREWALK_W ) {
+      ulong cnt = fd_ulong_min( CHAIN_PREWALK_W, chunk_cnt-off );
+      uint  map_idxs[ CHAIN_PREWALK_W ];
+      chain_prewalk( accdb, accs+off, cnt, 1, map_idxs );
       for( ulong w=0UL; w<cnt; w++ ) {
-        fd_accdb_txn_t * txne = txns[ w ];
-
-        uint acc_idx     = txne->acc_pool_idx;
+        uint acc_idx     = accs[ off+w ];
         uint acc_map_idx = map_idxs[ w ];
 
         fd_racesan_hook( "accdb_purge:pre_unlink" );
         acc_unlink( accdb, acc_map_idx, acc_idx );
         deferred_acc_append( accdb, acc_idx );
-
-        txn_tail = txne;
-        txn = txne->fork.next;
       }
     }
-    txn_pool_release_chain( accdb->txn_pool, txn_head, txn_tail );
+    list_cnt++;
+    tail      = chunk;
+    chunk_idx = chunk->next;
   }
+  chunk_list_release( accdb, fork->shmem->chunk_head, tail, list_cnt );
+  fork->shmem->chunk_head = UINT_MAX;
 
   fork_slot_defer( accdb, fork_id );
 }
@@ -1803,18 +1857,20 @@ root_level( fd_accdb_t *       accdb,
   /* And for any accounts which were updated in the newly rooted slot,
      we will now never need to access any older version, so we can
      discard any slots earlier than the one we are rooting. */
-  uint txn = fork->shmem->txn_head;
-  if( txn!=UINT_MAX ) {
-    fd_accdb_txn_t * txn_head = txn_pool_ele( accdb->txn_pool, (ulong)txn );
-    fd_accdb_txn_t * txn_tail = NULL;
-    while( txn!=UINT_MAX ) {
-      fd_accdb_txn_t * txns    [ CHAIN_PREWALK_W ];
-      uint             map_idxs[ CHAIN_PREWALK_W ];
-      ulong cnt = chain_prewalk( accdb, txn, 0, txns, map_idxs );
+  fd_accdb_chunk_t * tail      = NULL;
+  ulong              list_cnt  = 0UL;
+  uint               chunk_idx = fork->shmem->chunk_head;
+  while( chunk_idx!=UINT_MAX ) {
+    fd_accdb_chunk_t * chunk = chunk_pool_ele( accdb->chunk_pool, (ulong)chunk_idx );
+    ulong        chunk_cnt;
+    uint const * accs = fd_accdb_chunk_accs( chunk, &chunk_cnt );
+    for( ulong off=0UL; off<chunk_cnt; off+=CHAIN_PREWALK_W ) {
+      ulong cnt = fd_ulong_min( CHAIN_PREWALK_W, chunk_cnt-off );
+      uint  map_idxs[ CHAIN_PREWALK_W ];
+      chain_prewalk( accdb, accs+off, cnt, 0, map_idxs );
       for( ulong w=0UL; w<cnt; w++ ) {
-        fd_accdb_txn_t * txne = txns[ w ];
-
-        fd_accdb_accmeta_t const * new_acc = &accdb->acc_pool[ txne->acc_pool_idx ];
+        uint                       new_acc_idx = accs[ off+w ];
+        fd_accdb_accmeta_t const * new_acc     = &accdb->acc_pool[ new_acc_idx ];
         uint acc_map_idx = map_idxs[ w ];
 
         delta_insert( accdb, new_acc->key.pubkey );
@@ -1825,12 +1881,12 @@ root_level( fd_accdb_t *       accdb,
         FD_TEST( new_acc->key.generation==fork->shmem->generation && fd_accdb_acc_fork_id( new_acc )==fork_id.val );
 #if FD_TMPL_USE_HANDHOLDING
         uint chk = FD_VOLATILE_CONST( accdb->acc_map[ acc_map_idx ] );
-        while( chk!=UINT_MAX && chk!=txne->acc_pool_idx ) {
+        while( chk!=UINT_MAX && chk!=new_acc_idx ) {
           fd_accdb_accmeta_t const * ahead = &accdb->acc_pool[ chk ];
           FD_TEST( !( (ahead->key.generation<=parent_fork->shmem->generation || descends_set_test( fork->descends, fd_accdb_acc_fork_id(ahead) ) ) && !memcmp( new_acc->key.pubkey, ahead->key.pubkey, 32UL ) ) );
           chk = FD_VOLATILE_CONST( ahead->map.next );
         }
-        FD_TEST( chk==txne->acc_pool_idx );
+        FD_TEST( chk==new_acc_idx );
 #endif
         uint acc = FD_VOLATILE_CONST( new_acc->map.next );
         while( acc!=UINT_MAX ) {
@@ -1849,30 +1905,20 @@ root_level( fd_accdb_t *       accdb,
            reach it anymore, and keeping it around just wastes a hash
            slot and the disk bytes it occupies. */
         if( FD_UNLIKELY( new_acc->lamports==0UL ) ) {
-          acc_unlink( accdb, acc_map_idx, txne->acc_pool_idx );
-          deferred_acc_append( accdb, txne->acc_pool_idx );
+          acc_unlink( accdb, acc_map_idx, new_acc_idx );
+          deferred_acc_append( accdb, new_acc_idx );
         }
-
-        txn_tail = txne;
-        txn = txne->fork.next;
       }
     }
-    txn_pool_release_chain( accdb->txn_pool, txn_head, txn_tail );
+    list_cnt++;
+    tail      = chunk;
+    chunk_idx = chunk->next;
   }
+  chunk_list_release( accdb, fork->shmem->chunk_head, tail, list_cnt );
+  chunk_list_release( accdb, parent_fork->shmem->chunk_head, NULL, 0UL );
 
-  uint parent_txn = parent_fork->shmem->txn_head;
-  if( parent_txn!=UINT_MAX ) {
-    fd_accdb_txn_t * parent_head = txn_pool_ele( accdb->txn_pool, (ulong)parent_txn );
-    fd_accdb_txn_t * parent_tail = NULL;
-    while( parent_txn!=UINT_MAX ) {
-      fd_accdb_txn_t * t = txn_pool_ele( accdb->txn_pool, (ulong)parent_txn );
-      parent_tail = t;
-      parent_txn = t->fork.next;
-    }
-    txn_pool_release_chain( accdb->txn_pool, parent_head, parent_tail );
-  }
-
-  fork->shmem->txn_head = UINT_MAX;
+  fork->shmem->chunk_head        = UINT_MAX;
+  parent_fork->shmem->chunk_head = UINT_MAX;
 
   /* Retire the old root.  Its accounts stay visible through the
      generation <= root_generation fast path.  A reader that loaded the
@@ -2859,7 +2905,7 @@ release_inner( fd_accdb_t * accdb,
       line_publish( Ld );
     }
 
-    /* Prepend it to its chain and to the fork's txn list */
+    /* Prepend it to its chain and append to the fork's list */
     for(;;) {
       uint head = FD_VOLATILE_CONST( accdb->acc_map[ a->_acc_map_idx ] );
       m->map.next = head;
@@ -2868,15 +2914,7 @@ release_inner( fd_accdb_t * accdb,
       if( FD_LIKELY( FD_ATOMIC_CAS( &accdb->acc_map[ a->_acc_map_idx ], head, acc_idx )==head ) ) break;
     }
 
-    fd_accdb_txn_t * txn = txn_pool_acquire( accdb->txn_pool );
-    FD_TEST( txn ); /* sized so it always succeeds */
-    txn->acc_pool_idx = acc_idx;
-    uint txn_idx = (uint)txn_pool_idx( accdb->txn_pool, txn );
-    for(;;) {
-      uint head = FD_VOLATILE_CONST( accdb->fork_pool[ a->_fork_id ].shmem->txn_head );
-      txn->fork.next = head;
-      if( FD_LIKELY( FD_ATOMIC_CAS( &accdb->fork_pool[ a->_fork_id ].shmem->txn_head, head, txn_idx )==head ) ) break;
-    }
+    fork_list_append( accdb, accdb->fork_pool[ a->_fork_id ].shmem, acc_idx );
     FD_ATOMIC_FETCH_AND_ADD( &accdb->shmem->shmetrics->accounts_total, 1UL );
   }
 
@@ -3508,16 +3546,7 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
       new_head = acc_idx;
 
       if( FD_UNLIKELY( incremental ) ) {
-        fd_accdb_txn_t * txn = txn_pool_acquire( accdb->txn_pool );
-        if( FD_UNLIKELY( !txn ) ) FD_LOG_ERR(( "txn pool exhausted during incremental snapshot loading" ));
-        txn->acc_pool_idx = acc_idx;
-        uint txn_idx      = (uint)txn_pool_idx( accdb->txn_pool, txn );
-        for(;;) {
-          uint old_head  = FD_VOLATILE_CONST( fork->shmem->txn_head );
-          txn->fork.next = old_head;
-          if( FD_LIKELY( FD_ATOMIC_CAS( &fork->shmem->txn_head, old_head, txn_idx )==old_head ) ) break;
-          FD_SPIN_PAUSE();
-        }
+        fork_list_append( accdb, fork->shmem, acc_idx );
       }
 
       if( FD_UNLIKELY( cross_existing ) ) {

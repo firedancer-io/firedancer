@@ -80,9 +80,11 @@ fd_accdb_shmem_footprint( ulong max_accounts,
 
   if( FD_UNLIKELY( max_live_slots>=USHORT_MAX ) ) return 0UL;
 
-  ulong txn_max = max_live_slots * max_account_writes_per_slot;
-  if( FD_UNLIKELY( txn_max/max_account_writes_per_slot!=max_live_slots ) ) return 0UL;
-  if( FD_UNLIKELY( txn_max>=UINT_MAX                        ) ) return 0UL;
+  /* writes per live fork, capped at max_accounts, plus a partial chunk
+     per fork and per joiner. */
+  ulong writes    = fd_ulong_min( max_account_writes_per_slot, max_accounts );
+  ulong chunk_max = (fd_ulong_min( max_live_slots*writes, max_accounts ) + FD_ACCDB_CHUNK_ACC_MAX-1UL )/FD_ACCDB_CHUNK_ACC_MAX +
+                    max_live_slots + joiner_cnt;
 
   ulong descends_fp = descends_set_footprint( max_live_slots );
   if( FD_UNLIKELY( !descends_fp                          ) ) return 0UL;
@@ -106,7 +108,7 @@ fd_accdb_shmem_footprint( ulong max_accounts,
   l = FD_LAYOUT_APPEND( l, descends_set_align(),     max_live_slots*descends_set_footprint( max_live_slots ) );
   l = FD_LAYOUT_APPEND( l, alignof(uint),            chain_cnt*sizeof(uint)                                  );
   l = FD_LAYOUT_APPEND( l, alignof(fd_accdb_accmeta_t), max_accounts*sizeof(fd_accdb_accmeta_t)              );
-  l = FD_LAYOUT_APPEND( l, alignof(fd_accdb_txn_t),  txn_max*sizeof(fd_accdb_txn_t)                          );
+  l = FD_LAYOUT_APPEND( l, alignof(fd_accdb_chunk_t), chunk_max*sizeof(fd_accdb_chunk_t)                     );
   l = FD_LAYOUT_APPEND( l, partition_pool_align(),   partition_pool_footprint( partition_cnt )               );
   for( ulong k=0UL; k<FD_ACCDB_COMPACTION_LAYER_CNT; k++ ) {
     l = FD_LAYOUT_APPEND( l, compaction_dlist_align(), compaction_dlist_footprint()                          );
@@ -229,15 +231,11 @@ fd_accdb_shmem_new( void * shmem,
     return NULL;
   }
 
-  ulong txn_max = max_live_slots * max_account_writes_per_slot;
-  if( FD_UNLIKELY( txn_max/max_account_writes_per_slot!=max_live_slots ) ) {
-    FD_LOG_WARNING(( "max_live_slots*max_account_writes_per_slot overflows" ));
-    return NULL;
-  }
-  if( FD_UNLIKELY( txn_max>=UINT_MAX ) ) {
-    FD_LOG_WARNING(( "max_live_slots*max_account_writes_per_slot must be less than UINT_MAX" ));
-    return NULL;
-  }
+  /* writes per live fork, capped at max_accounts, plus a partial chunk
+     per fork and per joiner. */
+  ulong writes    = fd_ulong_min( max_account_writes_per_slot, max_accounts );
+  ulong chunk_max = (fd_ulong_min( max_live_slots*writes, max_accounts ) + FD_ACCDB_CHUNK_ACC_MAX-1UL )/FD_ACCDB_CHUNK_ACC_MAX +
+                    max_live_slots + joiner_cnt;
 
   ulong descends_fp = descends_set_footprint( max_live_slots );
   if( FD_UNLIKELY( !descends_fp || max_live_slots>ULONG_MAX/descends_fp ) ) {
@@ -286,7 +284,7 @@ fd_accdb_shmem_new( void * shmem,
   void * _descends_sets    = FD_SCRATCH_ALLOC_APPEND( l, descends_set_align(),     max_live_slots*descends_set_footprint( max_live_slots ) );
   void * _acc_map          = FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),            chain_cnt*sizeof(uint)                                  );
   void * _acc_pool_ele     = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_accmeta_t), max_accounts*sizeof(fd_accdb_accmeta_t)                     );
-  void * _txn_pool_ele     = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_txn_t),  txn_max*sizeof(fd_accdb_txn_t)                          );
+  void * _chunk_pool_ele   = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_chunk_t), chunk_max*sizeof(fd_accdb_chunk_t)                    );
   void * _partition_pool   = FD_SCRATCH_ALLOC_APPEND( l, partition_pool_align(),   partition_pool_footprint( partition_cnt )               );
   void * _compaction_dlists[ FD_ACCDB_COMPACTION_LAYER_CNT ];
   for( ulong k=0UL; k<FD_ACCDB_COMPACTION_LAYER_CNT; k++ ) {
@@ -320,11 +318,11 @@ fd_accdb_shmem_new( void * shmem,
     FD_TEST( descends_set );
   }
 
-  FD_TEST( txn_pool_new( accdb->txn_pool ) );
-  txn_pool_t _txn_pool_join[1];
-  FD_TEST( txn_pool_join( _txn_pool_join, accdb->txn_pool, _txn_pool_ele, txn_max ) );
-  txn_pool_reset( _txn_pool_join );
-  txn_pool_leave( _txn_pool_join );
+  FD_TEST( chunk_pool_new( accdb->chunk_pool ) );
+  chunk_pool_t _chunk_pool_join[1];
+  FD_TEST( chunk_pool_join( _chunk_pool_join, accdb->chunk_pool, _chunk_pool_ele, chunk_max ) );
+  chunk_pool_reset( _chunk_pool_join );
+  chunk_pool_leave( _chunk_pool_join );
 
   fd_accdb_partition_t * partition_pool = partition_pool_join( partition_pool_new( _partition_pool, partition_cnt ) );
   FD_TEST( partition_pool );
@@ -378,7 +376,7 @@ fd_accdb_shmem_new( void * shmem,
   accdb->chain_cnt        = chain_cnt;
   accdb->max_live_slots   = max_live_slots;
   accdb->max_accounts     = max_accounts;
-  accdb->max_account_writes_per_slot = max_account_writes_per_slot;
+  accdb->chunk_max        = chunk_max;
   accdb->joiner_cnt_max   = joiner_cnt;
   accdb->cache_min_reserved = cache_min_reserved;
   accdb->partition_cnt    = partition_cnt;
@@ -417,6 +415,7 @@ fd_accdb_shmem_new( void * shmem,
 
   memset( accdb->shmetrics, 0, sizeof( fd_accdb_shmem_metrics_t ) );
   accdb->shmetrics->accounts_capacity = max_accounts;
+  accdb->shmetrics->chunks_capacity   = chunk_max;
 
   accdb->req  = (fd_accdb_req_t ){ .root_gen = 0U, .purge_seq = 0U, .purge_fork = { .val = USHORT_MAX } };
   accdb->done = (fd_accdb_done_t){ .root_gen = 0U, .purge_seq = 0U, .retiring = 0U };
