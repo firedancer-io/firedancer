@@ -1,0 +1,3 @@
+# EPYC 9554P, 64 cores / 128 CPUs (ci1, ci2, ci3).  Overrides bench.toml,
+# see toml_merge.py.  Tuned for the most bench TPS; placeholder until
+# measured.
