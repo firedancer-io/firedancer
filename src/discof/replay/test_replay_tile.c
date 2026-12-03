@@ -4182,6 +4182,40 @@ test_ag_become_leader_publishes_parent( fd_wksp_t * wksp ) {
   FD_LOG_NOTICE(( "pass: test_ag_become_leader_publishes_parent" ));
 }
 
+/* The footer published for a block we produce carries the user agent. */
+
+static void
+test_ag_leader_footer_user_agent( fd_wksp_t *  wksp,
+                                  int          bundle_enabled,
+                                  char const * schedule_strategy,
+                                  char const * expected_comment ) {
+  static fd_replay_tile_t ctx[ 1 ];
+  fd_hash_t root_id = { .ul = { 0xBEEFUL } };
+  fd_hash_t id1     = { .ul = { 201UL } };
+  setup_ag_leader_ctx( ctx, wksp, &root_id, &id1 );
+  leader_user_agent_init( ctx, bundle_enabled, schedule_strategy );
+
+  char  expected[ FD_BLOCK_FOOTER_USER_AGENT_MAX+1UL ];
+  ulong expected_len;
+  FD_TEST( fd_version_cstr[ 0 ] ); /* set by fd_boot */
+  FD_TEST( fd_cstr_printf_check( expected, sizeof(expected), &expected_len, "firedancer/v%s %s", fd_version_cstr, expected_comment ) );
+
+  FD_TEST( try_become_leader( ctx, test_stem, FD_METRICS_SAMPLE_REASON_LEADER_START, 0UL ) );
+  ulong out_idx = ctx->replay_out->idx;
+  ulong seq0    = test_stem_seqs[ out_idx ];
+  end_leader_slot( ctx, 2UL );
+  FD_TEST( test_stem_seqs[ out_idx ]==seq0+1UL );
+
+  fd_frag_meta_t const * m = test_stem_mcaches[ out_idx ] + fd_mcache_line_idx( seq0, test_stem_depths[ out_idx ] );
+  FD_TEST( m->sig==REPLAY_SIG_LEADER_FOOTER && m->sz==sizeof(fd_replay_leader_footer_t) );
+  fd_replay_leader_footer_t const * msg = fd_chunk_to_laddr_const( ctx->replay_out->mem, m->chunk );
+  FD_TEST( msg->slot==2UL );
+  FD_TEST( msg->footer.user_agent_len==expected_len );
+  FD_TEST( !memcmp( msg->footer.user_agent, expected, expected_len ) );
+
+  FD_LOG_NOTICE(( "pass: test_ag_leader_footer_user_agent: %s", expected ));
+}
+
 static void
 test_ag_skip_timeout_cancels_replay( fd_wksp_t * wksp ) {
   static fd_replay_tile_t ctx[ 1 ];
@@ -4744,6 +4778,8 @@ main( int     argc,
   test_ag_leader_abandon_on_root_past_leader_slot( wksp ); fd_wksp_reset( wksp, 42U );
   test_ag_become_leader_refuses_settled_slot( wksp ); fd_wksp_reset( wksp, 42U );
   test_ag_become_leader_publishes_parent( wksp );   fd_wksp_reset( wksp, 42U );
+  test_ag_leader_footer_user_agent( wksp, 0, "balanced", "(scheduler:balanced)"   ); fd_wksp_reset( wksp, 42U );
+  test_ag_leader_footer_user_agent( wksp, 1, "perf",     "(jito; scheduler:perf)" ); fd_wksp_reset( wksp, 42U );
   test_ag_skip_timeout_cancels_replay( wksp );      fd_wksp_reset( wksp, 42U );
   test_ag_leader_fec_not_gated( wksp );
   fd_wksp_reset( wksp, 42U );
