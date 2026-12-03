@@ -56,13 +56,25 @@ struct fd_txn_m {
        the block engine, and the validator will crank the tip payment
        program with these values, if it is not using them already.
        These fields are provided on every transaction in a bundle;
-       pack uses the values from the first transaction. */
+       pack uses the values from the first transaction.
+
+       A block engine (Harmonic, BAM, or Gravity) sends ordered bundles and
+       standalone transactions.  slot is the leader slot the bundle is
+       for (or for BAM, where max_slot is 1, the last slot it may
+       execute in), and is 0 for bundle-engine (Jito) bundles.  atomic
+       is 1 if the bundle reverts on error (every Jito bundle, Harmonic
+       transactions sharing a nonzero bundle_id, and BAM batches with
+       revert_on_error), and 0 for standalone block-engine transactions
+       that land even if they fail. */
     ulong bundle_id;
     ulong bundle_txn_cnt;
+    ulong slot;
     uchar commission;
     uchar commission_pubkey[ 32 ];
+    uchar atomic;
+    uchar max_slot; /* 0 = exact slot (Harmonic/Gravity), 1 = upper bound (BAM) */
 
-    /* alignof is 8, so 7 bytes of padding here */
+    /* alignof is 8, so 5 bytes of padding here */
 
   } block_engine;
 

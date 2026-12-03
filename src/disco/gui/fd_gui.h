@@ -1638,7 +1638,8 @@ fd_gui_next_deadline( fd_gui_t const * gui );
 
 void
 fd_gui_handle_block_engine_update( fd_gui_t *                              gui,
-                                   fd_bundle_block_engine_update_t const * update );
+                                   fd_bundle_block_engine_update_t const * update,
+                                   int                                     status );
 
 void
 fd_gui_handle_shred( fd_gui_t * gui,

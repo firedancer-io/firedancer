@@ -99,6 +99,7 @@
 #define IN_KIND_IPECHO  ( 7UL)
 #define IN_KIND_GOSSIP  ( 8UL)
 #define IN_KIND_ROOTEDR (11UL) /* Alpenglow */
+#define IN_KIND_BUNDLE  (12UL)
 
 #define NET_OUT_IDX     1
 #define SIGN_OUT_IDX    2
@@ -180,8 +181,10 @@ typedef struct {
   int parse_failed; /* during_frag's parse failed and this tile owns the frag, counted in after_frag once not overrun */
   int fwd_meta;     /* during_frag copied a repair ping or metadata response this tile owns, forwarded in after_frag */
 
+  ulong                    adtl_dests_leader_cfg_cnt;
   ulong                    adtl_dests_leader_cnt;
   fd_shred_dest_weighted_t adtl_dests_leader    [ FD_TOPO_ADTL_DESTS_MAX ];
+  fd_bundle_shred_dests_t  bundle_shred_staged  [ 1 ];
   ulong                    adtl_dests_retransmit_cnt;
   fd_shred_dest_weighted_t adtl_dests_retransmit[ FD_TOPO_ADTL_DESTS_MAX ];
 
@@ -418,6 +421,8 @@ before_frag( fd_shred_ctx_t * ctx,
     return 1;
   }
 
+  if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_BUNDLE ) ) return 0;
+
   if( FD_UNLIKELY( !ctx->shredder->shred_version ) ) return -1;
 
   if( FD_LIKELY( ctx->in_kind[ in_idx ]==IN_KIND_POH ) ) {
@@ -453,6 +458,14 @@ during_frag( fd_shred_ctx_t * ctx,
   ctx->fwd_meta     = 0;
 
   ctx->tsorig = fd_frag_meta_ts_comp( fd_tickcount() );
+
+  if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_BUNDLE ) ) {
+    if( FD_UNLIKELY( chunk<ctx->in[ in_idx ].chunk0 || chunk>ctx->in[ in_idx ].wmark || sz!=sizeof(fd_bundle_shred_dests_t) ) )
+      FD_LOG_ERR(( "chunk %lu %lu corrupt, not in range [%lu,%lu]", chunk, sz,
+                   ctx->in[ in_idx ].chunk0, ctx->in[ in_idx ].wmark ));
+    *ctx->bundle_shred_staged = *(fd_bundle_shred_dests_t const *)fd_chunk_to_laddr_const( ctx->in[ in_idx ].mem, chunk );
+    return;
+  }
 
   if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_REPAIR ) ) {
     if( FD_UNLIKELY( chunk<ctx->in[ in_idx ].chunk0 || chunk>ctx->in[ in_idx ].wmark || sz>FD_NET_MTU ) )
@@ -1072,6 +1085,23 @@ after_frag( fd_shred_ctx_t *    ctx,
     return;
   }
 
+  if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_BUNDLE ) ) {
+    ulong cnt = ctx->adtl_dests_leader_cfg_cnt;
+    ulong dyn = fd_ulong_min( ctx->bundle_shred_staged->cnt, FD_BUNDLE_SHRED_DEST_MAX );
+    if( FD_UNLIKELY( cnt+dyn>FD_TOPO_ADTL_DESTS_MAX ) ) {
+      FD_LOG_WARNING(( "Too many leader shred destinations (%lu static + %lu dynamic > %lu), dropping %lu",
+                       cnt, dyn, FD_TOPO_ADTL_DESTS_MAX, cnt+dyn-FD_TOPO_ADTL_DESTS_MAX ));
+    }
+    for( ulong j=0UL; j<dyn && cnt<FD_TOPO_ADTL_DESTS_MAX; j++ ) {
+      ctx->adtl_dests_leader[ cnt++ ] = (fd_shred_dest_weighted_t){
+        .ip4  = ctx->bundle_shred_staged->ip4 [ j ],
+        .port = ctx->bundle_shred_staged->port[ j ],
+      };
+    }
+    ctx->adtl_dests_leader_cnt = cnt;
+    return;
+  }
+
   if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_SIGN ) ) {
     FD_TEST( ctx->sign_pend_cnt );
 
@@ -1263,7 +1293,8 @@ privileged_init( fd_topo_t const *      topo,
                                             tile->shred.adtl_dests_retransmit_cnt,
                                             "tiles.shred.additional_shred_destinations_retransmit",
                                             ctx->adtl_dests_retransmit );
-  ctx->adtl_dests_leader_cnt = tile->shred.adtl_dests_leader_cnt;
+  ctx->adtl_dests_leader_cfg_cnt = tile->shred.adtl_dests_leader_cnt;
+  ctx->adtl_dests_leader_cnt     = tile->shred.adtl_dests_leader_cnt;
   fd_shred_resolve_additional_destinations( tile->shred.adtl_dests_leader,
                                             tile->shred.adtl_dests_leader_cnt,
                                             "tiles.shred.additional_shred_destinations_leader",
@@ -1454,6 +1485,7 @@ unprivileged_init( fd_topo_t const *      topo,
     else if( FD_LIKELY( !strcmp( link->name, "ipecho_out"    ) ) ) ctx->in_kind[ i ] = IN_KIND_IPECHO;
     else if( FD_LIKELY( !strcmp( link->name, "replay_slot"   ) ) ) ctx->in_kind[ i ] = IN_KIND_ROOTEDR;
     else if( FD_LIKELY( !strcmp( link->name, "gossip_ciaddr" ) ) ) ctx->in_kind[ i ] = IN_KIND_GOSSIP;
+    else if( FD_LIKELY( !strcmp( link->name, "bundle_shred"  ) ) ) ctx->in_kind[ i ] = IN_KIND_BUNDLE;
 
     else FD_LOG_ERR(( "shred tile has unexpected input link %lu %s", i, link->name ));
 

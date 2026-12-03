@@ -391,6 +391,9 @@
 | <span class="metrics-name">bundle_&#8203;rtt_&#8203;deviation_&#8203;nanos</span> | gauge | Mean deviation of block engine HTTP/2 PING round trips (RFC 9002 rttvar), 0 if none since connect |
 | <span class="metrics-name">bundle_&#8203;message_&#8203;rx_&#8203;delay_&#8203;nanos</span> | histogram | Local wall clock minus server timestamp per block engine message; includes clock skew, negative clamped to 0 |
 | <span class="metrics-name">bundle_&#8203;txn_&#8203;buffer_&#8203;full_&#8203;dropped</span> | counter | Transactions from the block engine dropped because the verify tiles were too slow to keep up |
+| <span class="metrics-name">bundle_&#8203;result_&#8203;dropped</span><br/>{bundle_&#8203;result_&#8203;drop_&#8203;reason="<span class="metrics-enum">ring_&#8203;overwrite</span>"} | counter | Block builder execution results dropped before reporting, by cause (Execution feedback was still outstanding when the tracking entry was reused) |
+| <span class="metrics-name">bundle_&#8203;result_&#8203;dropped</span><br/>{bundle_&#8203;result_&#8203;drop_&#8203;reason="<span class="metrics-enum">queue_&#8203;full</span>"} | counter | Block builder execution results dropped before reporting, by cause (A completed BAM result arrived while the send queue was full) |
+| <span class="metrics-name">bundle_&#8203;result_&#8203;dropped</span><br/>{bundle_&#8203;result_&#8203;drop_&#8203;reason="<span class="metrics-enum">session_&#8203;reset</span>"} | counter | Block builder execution results dropped before reporting, by cause (The block builder session ended before the result was accepted for sending) |
 
 </div>
 

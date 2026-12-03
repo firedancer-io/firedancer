@@ -492,6 +492,12 @@ deliberate exception with lint-allow="<rule id>")
     <int value="2" name="NoFeeInfo" label="Bundle dropped due to missing fee info" />
 </enum>
 
+<enum name="BundleResultDropReason">
+    <int value="0" name="RingOverwrite" label="Execution feedback was still outstanding when the tracking entry was reused" />
+    <int value="1" name="QueueFull" label="A completed BAM result arrived while the send queue was full" />
+    <int value="2" name="SessionReset" label="The block builder session ended before the result was accepted for sending" />
+</enum>
+
 <enum name="BundleConnState">
     <int value="0" name="Disconnected" label="Disconnected" />
     <int value="1" name="Connecting" label="Connecting" />
@@ -517,6 +523,7 @@ deliberate exception with lint-allow="<rule id>")
     </histogram>
     <gauge name="TxnPending" deprecated="true" summary="Transactions buffered and waiting to be published" />
     <counter name="TxnBufferFullDropped" summary="Transactions from the block engine dropped because the verify tiles were too slow to keep up" />
+    <counter name="ResultDropped" enum="BundleResultDropReason" summary="Block builder execution results dropped before reporting, by cause" />
 </tile>
 
 <enum name="VerifyResult">

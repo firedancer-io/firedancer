@@ -1,5 +1,6 @@
 #define FD_TILE_TEST
 #include "fd_bundle_tile.c"
+#include "../../waltz/grpc/fd_grpc_client_private.h"
 #include <stdlib.h>
 
 long
@@ -22,12 +23,94 @@ mock_replay_wksp_new( void ) {
 static fd_bundle_tile_t test_ctx[1];
 
 static void
+test_result_footprint( void ) {
+  fd_topo_tile_t tile = {0};
+  tile.bundle.buf_sz = 32768UL;
+  ulong grpc_sz    = fd_grpc_client_footprint( tile.bundle.buf_sz );
+  ulong gravity_sz = FD_BUNDLE_GRAVITY_RX_BUF_SZ + FD_BUNDLE_GRAVITY_TX_BUF_SZ;
+  ulong results_sz = FD_BUNDLE_RESULT_MAX*sizeof(fd_bundle_result_t);
+  struct {
+    int   protocol; /* zero for Jito only */
+    ulong client_sz;
+    ulong transport_sz;
+    ulong results_sz;
+  } const cases[] = {
+    { 0,                           sizeof(fd_bundle_client_t),   grpc_sz,    0UL        },
+    { FD_BUNDLE_PROTOCOL_HARMONIC, sizeof(fd_harmonic_client_t), grpc_sz,    0UL        },
+    { FD_BUNDLE_PROTOCOL_BAM,      sizeof(fd_bam_client_t),      grpc_sz,    results_sz },
+    { FD_BUNDLE_PROTOCOL_GRAVITY,  sizeof(fd_gravity_client_t),  gravity_sz, results_sz },
+  };
+  for( ulong i=0UL; i<sizeof(cases)/sizeof(cases[0]); i++ ) {
+    tile.bundle.bundle_url_len        = !cases[ i ].protocol;
+    tile.bundle.block_engine_url_len  = !!cases[ i ].protocol;
+    tile.bundle.block_engine_protocol = cases[ i ].protocol;
+    ulong size = scratch_footprint( &tile );
+    ulong used = sizeof(fd_bundle_tile_t) + cases[ i ].client_sz + cases[ i ].transport_sz + cases[ i ].results_sz;
+    /* Apart from padding for the client, transport, result ring and end,
+       there must be no additional scratch. */
+    FD_TEST( size>=used && size-used<4UL*scratch_align() );
+  }
+}
+
+static void
+test_execle_feedback( void ) {
+  fd_bundle_tile_t * ctx = test_ctx;
+  memset( ctx, 0, sizeof(fd_bundle_tile_t) );
+  ctx->results = calloc( FD_BUNDLE_RESULT_MAX, sizeof(fd_bundle_result_t) );
+  FD_TEST( ctx->results );
+
+  struct {
+    fd_txn_p_t              txn;
+    fd_microblock_trailer_t trailer;
+  } frag = {0};
+  ulong sz = sizeof(fd_txn_p_t) + sizeof(fd_microblock_trailer_t);
+  ctx->in[0].kind = IN_KIND_EXECLE_POH;
+  ctx->in[0].mem  = fd_type_pun( &frag );
+
+  ulong old_id = 1UL;
+  ulong new_id = old_id + FD_BUNDLE_RESULT_MAX;
+  fd_bundle_result_t * res = fd_bundle_result_alloc( ctx, old_id, 2UL );
+  FD_TEST( res==fd_bundle_result_alloc( ctx, new_id, 2UL ) );
+  FD_TEST( ctx->metrics.result_dropped[ FD_METRICS_ENUM_BUNDLE_RESULT_DROP_REASON_V_RING_OVERWRITE_IDX ]==1UL );
+  frag.txn.flags                         = FD_TXN_P_FLAGS_EXECUTE_SUCCESS;
+  frag.txn.execle_cu.actual_consumed_cus = 50U;
+  frag.trailer.bundle_id                 = old_id;
+  frag.trailer.bundle_txn_idx            = 1U;
+  during_frag( ctx, 0UL, 0UL, 0UL, 0UL, sz, 0UL );
+  after_frag( ctx, 0UL, 0UL, 0UL, sz, 0UL, 0UL, NULL );
+  FD_TEST( res->bundle_id==new_id && !res->executed );
+
+  /* Overrun: the stem discards the first fragment without calling after_frag. */
+  frag.trailer.bundle_id = new_id;
+  during_frag( ctx, 0UL, 0UL, 0UL, 0UL, sz, 0UL );
+  FD_TEST( !res->executed );
+  during_frag( ctx, 0UL, 0UL, 0UL, 0UL, sz-1UL, 0UL );
+  after_frag( ctx, 0UL, 0UL, 0UL, sz-1UL, 0UL, 0UL, NULL );
+  FD_TEST( !res->executed );
+
+  during_frag( ctx, 0UL, 0UL, 0UL, 0UL, sz, 0UL );
+  frag.trailer.bundle_id = 0UL;
+  after_frag( ctx, 0UL, 0UL, 0UL, sz, 0UL, 0UL, NULL );
+  FD_TEST( res->executed==2U && res->landed==2U && res->cus[1]==50U );
+  frag.trailer.bundle_txn_idx = 0U;
+  during_frag( ctx, 0UL, 0UL, 0UL, 0UL, sz, 0UL );
+  after_frag( ctx, 0UL, 0UL, 0UL, sz, 0UL, 0UL, NULL );
+  FD_TEST( res->executed==2U );
+
+  fd_bundle_results_reset( ctx );
+  FD_TEST( !res->bundle_id );
+  FD_TEST( ctx->metrics.result_dropped[ FD_METRICS_ENUM_BUNDLE_RESULT_DROP_REASON_V_SESSION_RESET_IDX ]==1UL );
+  free( ctx->results );
+  ctx->results = NULL;
+}
+
+static void
 inject_replay_frag( fd_bundle_tile_t * ctx,
                     ulong              in_idx,
                     ulong              chunk,
                     ulong              slot,
                     ulong              next_leader_slot ) {
-  fd_replay_next_leader_t * next_leader = (fd_replay_next_leader_t *)fd_chunk_to_laddr( ctx->replay_in.mem, chunk );
+  fd_replay_next_leader_t * next_leader = (fd_replay_next_leader_t *)fd_chunk_to_laddr( ctx->in[ in_idx ].mem, chunk );
   next_leader->slot             = slot;
   next_leader->next_leader_slot = next_leader_slot;
 
@@ -47,10 +130,11 @@ test_replay_frag_ingest( void ) {
   void * wksp = mock_replay_wksp_new();
 
   ulong const in_idx = 0UL;
-  ctx->in_kind[ in_idx ]  = IN_KIND_REPLAY_OUT;
-  ctx->replay_in.mem    = wksp;
-  ctx->replay_in.chunk0 = 0UL;
-  ctx->replay_in.wmark  = 1UL; /* allow chunk 0 and 1 */
+  ctx->has_replay_in       = 1;
+  ctx->in[ in_idx ].kind   = IN_KIND_REPLAY_OUT;
+  ctx->in[ in_idx ].mem    = wksp;
+  ctx->in[ in_idx ].chunk0 = 0UL;
+  ctx->in[ in_idx ].wmark  = 1UL; /* allow chunk 0 and 1 */
 
   ctx->next_leader_slot = ULONG_MAX;
   ctx->reset_slot       = ULONG_MAX;
@@ -81,7 +165,7 @@ test_replay_frag_ingest( void ) {
   FD_TEST( ctx->reset_slot==prev_rst );
 
   /* A different in_idx (not replay) should be ignored */
-  ctx->in_kind[ 1 ] = 0;
+  ctx->in[ 1 ].kind = 0;
   during_frag( ctx, 1UL, 0UL, REPLAY_SIG_NEXT_LEADER, 0UL, sizeof(fd_replay_next_leader_t), 0UL );
   after_frag( ctx, 1UL, 0UL, REPLAY_SIG_NEXT_LEADER, sizeof(fd_replay_next_leader_t), 0UL, 0UL, NULL );
   FD_TEST( ctx->next_leader_slot==prev_next );
@@ -98,10 +182,10 @@ test_maybe_sleep_no_replay( void ) {
 
   fd_bundle_tile_t * ctx = test_ctx;
   memset( ctx, 0, sizeof(fd_bundle_tile_t) );
-  ctx->replay_in.mem = NULL;
+  ctx->has_replay_in = 0;
   ctx->sleep_mode    = 0;
 
-  /* Should be a no-op when replay_in.mem is NULL */
+  /* Should be a no-op when has_replay_in is 0 */
   fd_bundle_tile_maybe_sleep( ctx, 0 );
   FD_TEST( ctx->sleep_mode==0 );
 }
@@ -113,9 +197,8 @@ test_maybe_sleep_unknown_schedule( void ) {
   fd_bundle_tile_t * ctx = test_ctx;
   memset( ctx, 0, sizeof(fd_bundle_tile_t) );
 
-  void * wksp = mock_replay_wksp_new();
-  ctx->replay_in.mem = wksp;
-  ctx->sleep_mode    = 0;
+  ctx->has_replay_in  = 1;
+  ctx->sleep_mode     = 0;
   ctx->sleep_check_ns = 0;
 
   /* next_leader_slot unknown → should enter sleep */
@@ -139,8 +222,6 @@ test_maybe_sleep_unknown_schedule( void ) {
   ctx->reset_slot       = ULONG_MAX;
   fd_bundle_tile_maybe_sleep( ctx, 1 );
   FD_TEST( ctx->sleep_mode==1 );
-
-  free( wksp );
 }
 
 static void
@@ -150,8 +231,7 @@ test_maybe_sleep_far_leader( void ) {
   fd_bundle_tile_t * ctx = test_ctx;
   memset( ctx, 0, sizeof(fd_bundle_tile_t) );
 
-  void * wksp = mock_replay_wksp_new();
-  ctx->replay_in.mem    = wksp;
+  ctx->has_replay_in    = 1;
   ctx->sleep_mode       = 0;
   ctx->sleep_check_ns   = 0;
 
@@ -160,8 +240,6 @@ test_maybe_sleep_far_leader( void ) {
   ctx->next_leader_slot = 600UL;
   fd_bundle_tile_maybe_sleep( ctx, 1 );
   FD_TEST( ctx->sleep_mode==1 );
-
-  free( wksp );
 }
 
 static void
@@ -171,8 +249,7 @@ test_maybe_sleep_close_leader( void ) {
   fd_bundle_tile_t * ctx = test_ctx;
   memset( ctx, 0, sizeof(fd_bundle_tile_t) );
 
-  void * wksp = mock_replay_wksp_new();
-  ctx->replay_in.mem    = wksp;
+  ctx->has_replay_in    = 1;
   ctx->sleep_mode       = 0;
   ctx->sleep_check_ns   = 0;
 
@@ -181,8 +258,6 @@ test_maybe_sleep_close_leader( void ) {
   ctx->next_leader_slot = 400UL;
   fd_bundle_tile_maybe_sleep( ctx, 1 );
   FD_TEST( ctx->sleep_mode==0 );
-
-  free( wksp );
 }
 
 static void
@@ -192,8 +267,7 @@ test_maybe_sleep_hysteresis( void ) {
   fd_bundle_tile_t * ctx = test_ctx;
   memset( ctx, 0, sizeof(fd_bundle_tile_t) );
 
-  void * wksp = mock_replay_wksp_new();
-  ctx->replay_in.mem    = wksp;
+  ctx->has_replay_in    = 1;
   ctx->sleep_mode       = 0;
   ctx->sleep_check_ns   = 0;
 
@@ -234,8 +308,6 @@ test_maybe_sleep_hysteresis( void ) {
   ctx->next_leader_slot = 551UL;
   fd_bundle_tile_maybe_sleep( ctx, 6 );
   FD_TEST( ctx->sleep_mode==1 );
-
-  free( wksp );
 }
 
 static void
@@ -245,8 +317,7 @@ test_maybe_sleep_check_interval( void ) {
   fd_bundle_tile_t * ctx = test_ctx;
   memset( ctx, 0, sizeof(fd_bundle_tile_t) );
 
-  void * wksp = mock_replay_wksp_new();
-  ctx->replay_in.mem    = wksp;
+  ctx->has_replay_in    = 1;
   ctx->sleep_mode       = 0;
   ctx->sleep_check_ns   = 0;
 
@@ -268,8 +339,6 @@ test_maybe_sleep_check_interval( void ) {
   /* Advance past interval → check fires, leader close → wake */
   fd_bundle_tile_maybe_sleep( ctx, expected_next + 1 );
   FD_TEST( ctx->sleep_mode==0 );
-
-  free( wksp );
 }
 
 static void
@@ -282,10 +351,11 @@ test_replay_triggers_sleep_transition( void ) {
   void * wksp = mock_replay_wksp_new();
 
   ulong const in_idx = 0UL;
-  ctx->in_kind[ in_idx ] = IN_KIND_REPLAY_OUT;
-  ctx->replay_in.mem     = wksp;
-  ctx->replay_in.chunk0  = 0UL;
-  ctx->replay_in.wmark   = 1UL;
+  ctx->has_replay_in       = 1;
+  ctx->in[ in_idx ].kind   = IN_KIND_REPLAY_OUT;
+  ctx->in[ in_idx ].mem    = wksp;
+  ctx->in[ in_idx ].chunk0 = 0UL;
+  ctx->in[ in_idx ].wmark  = 1UL;
 
   /* Start asleep (mimicking has_replay_in initial state) */
   ctx->next_leader_slot  = ULONG_MAX;
@@ -330,8 +400,7 @@ test_boundary_thresholds( void ) {
   fd_bundle_tile_t * ctx = test_ctx;
   memset( ctx, 0, sizeof(fd_bundle_tile_t) );
 
-  void * wksp = mock_replay_wksp_new();
-  ctx->replay_in.mem = wksp;
+  ctx->has_replay_in = 1;
 
   /* Exactly at sleep threshold (450): awake should stay awake */
   ctx->sleep_mode       = 0;
@@ -361,8 +430,6 @@ test_boundary_thresholds( void ) {
   ctx->next_leader_slot = FD_BUNDLE_WAKE_THRESHOLD_SLOTS + 1;
   fd_bundle_tile_maybe_sleep( ctx, 4 );
   FD_TEST( ctx->sleep_mode==1 );
-
-  free( wksp );
 }
 
 static void
@@ -372,8 +439,7 @@ test_saturating_sub( void ) {
   fd_bundle_tile_t * ctx = test_ctx;
   memset( ctx, 0, sizeof(fd_bundle_tile_t) );
 
-  void * wksp = mock_replay_wksp_new();
-  ctx->replay_in.mem = wksp;
+  ctx->has_replay_in = 1;
 
   /* If reset_slot > next_leader_slot, slots_until_leader saturates
      to 0.  This should wake the tile since 0 <= 400. */
@@ -383,8 +449,90 @@ test_saturating_sub( void ) {
   ctx->next_leader_slot = 500UL;
   fd_bundle_tile_maybe_sleep( ctx, 1 );
   FD_TEST( ctx->sleep_mode==0 );
+}
 
-  free( wksp );
+static void
+test_block_engine_update( void ) {
+  FD_LOG_NOTICE(( "TEST named block engine status" ));
+
+  fd_bundle_tile_t * ctx = test_ctx;
+  memset( ctx, 0, sizeof(fd_bundle_tile_t) );
+
+  fd_gravity_client_t gravity = { .sock = { .server_fqdn     = "primary",
+                                            .server_fqdn_len = 7UL,
+                                            .server_tcp_port = 1234U,
+                                            .server_ip4_addr = FD_IP4_ADDR( 192, 0, 2, 1 ),
+                                            .connected       = 1 },
+                                  .state = FD_BUNDLE_GRAVITY_STATE_AWAIT_ACCEPT };
+  fd_grpc_client_t   grpc = { .h2_hs_done = 1 };
+  fd_bundle_client_t jito = { .grpc = { .ctx         = ctx,
+                                        .grpc_client = &grpc,
+                                        .is_ssl      = 1,
+                                        .sock        = { .server_fqdn     = "secondary",
+                                                         .server_fqdn_len = 9UL,
+                                                         .server_tcp_port = 443U,
+                                                         .server_ip4_addr = FD_IP4_ADDR( 192, 0, 2, 2 ) } },
+                              .auther.state             = FD_BUNDLE_AUTH_STATE_DONE_WAIT,
+                              .builder.avail            = 1,
+                              .packet_subscription_live = 1,
+                              .bundle_subscription_live = 1 };
+  ctx->gravity = &gravity;
+  ctx->jito    = &jito;
+
+  fd_bundle_block_engine_update_t update[1] __attribute__((aligned(FD_CHUNK_ALIGN)));
+  fd_frag_meta_t meta[1];
+  fd_stem_context_t stem = { .mcaches      = (fd_frag_meta_t *[]){ meta },
+                             .depths       = (ulong []){ 1UL },
+                             .seqs         = (ulong []){ 0UL },
+                             .out_reliable = (int   []){ 0   } };
+  ctx->plugin_out.mem       = fd_type_pun( update );
+  ctx->bundle_status_plugin = UCHAR_MAX;
+
+  /* The secondary is down throughout the primary's handshake. */
+  FD_TEST( fd_bundle_tile_status( ctx )==FD_BUNDLE_STATE_DISCONNECTED );
+  FD_TEST( fd_bundle_tile_publish_block_engine_update( ctx, &stem ) );
+  FD_TEST( meta->sz==sizeof(fd_bundle_block_engine_update_t) );
+  FD_TEST( meta->sig==FD_BUNDLE_STATE_CONNECTING );
+  FD_TEST( !strcmp( update->name,    "gravity"            ) );
+  FD_TEST( !strcmp( update->url,     "tcp://primary:1234" ) );
+  FD_TEST( !strcmp( update->ip_cstr, "192.0.2.1"          ) );
+  gravity.state = FD_BUNDLE_GRAVITY_STATE_READY;
+  FD_TEST( fd_bundle_tile_status( ctx )==FD_BUNDLE_STATE_DISCONNECTED );
+  FD_TEST( fd_bundle_tile_publish_block_engine_update( ctx, &stem ) );
+  FD_TEST( meta->sig==FD_BUNDLE_STATE_CONNECTED );
+
+  /* Bringing the secondary up must not produce a primary update. */
+  jito.grpc.sock.connected = 1;
+  FD_TEST( fd_bundle_tile_status( ctx )==FD_BUNDLE_STATE_CONNECTED );
+  FD_TEST( !fd_bundle_tile_publish_block_engine_update( ctx, &stem ) );
+  FD_TEST( stem.seqs[ 0 ]==2UL );
+  gravity.sock.connected = 0;
+  FD_TEST( fd_bundle_tile_publish_block_engine_update( ctx, &stem ) );
+  FD_TEST( meta->sig==FD_BUNDLE_STATE_DISCONNECTED );
+  FD_TEST( !strcmp( update->name, "gravity" ) );
+
+  ctx->sleep_mode = 1;
+  FD_TEST( fd_bundle_tile_publish_block_engine_update( ctx, &stem ) );
+  FD_TEST( meta->sig==FD_BUNDLE_STATE_SLEEPING );
+  ctx->sleep_mode = 0;
+  FD_TEST( fd_bundle_tile_publish_block_engine_update( ctx, &stem ) );
+  FD_TEST( meta->sig==FD_BUNDLE_STATE_DISCONNECTED );
+
+  /* A Jito-only tile names Jito and publishes its own endpoint. */
+  ctx->gravity              = NULL;
+  ctx->bundle_status_plugin = UCHAR_MAX;
+  FD_TEST( fd_bundle_tile_publish_block_engine_update( ctx, &stem ) );
+  FD_TEST( meta->sig==FD_BUNDLE_STATE_CONNECTED );
+  FD_TEST( !strcmp( update->name,    "jito"                  ) );
+  FD_TEST( !strcmp( update->url,     "https://secondary:443" ) );
+  FD_TEST( !strcmp( update->ip_cstr, "192.0.2.2"             ) );
+
+  /* A relayer alone is not a block engine. */
+  fd_relayer_client_t relayer = {0};
+  ctx->jito                 = NULL;
+  ctx->relayer              = &relayer;
+  ctx->bundle_status_plugin = UCHAR_MAX;
+  FD_TEST( !fd_bundle_tile_publish_block_engine_update( ctx, &stem ) );
 }
 
 static void
@@ -394,15 +542,18 @@ test_tls_keylog( void ) {
 
   int pipefd[2];
   FD_TEST( !pipe( pipefd ) );
+  fd_bundle_client_t jito[1]; fd_memset( jito, 0, sizeof(jito) );
   ctx->keylog_fd = pipefd[1];
+  ctx->jito      = jito;
+  ctx->jito->grpc.ctx = ctx;
 
   uchar client_random[32]; fd_memset( client_random, 0x11, sizeof(client_random) );
   uchar client_secret[32]; fd_memset( client_secret, 0x22, sizeof(client_secret) );
   uchar server_secret[32]; fd_memset( server_secret, 0x33, sizeof(server_secret) );
-  fd_memcpy( ctx->tls_conn->hs.base.client_random, client_random, sizeof(client_random) );
+  fd_memcpy( ctx->jito->grpc.tls_conn->hs.base.client_random, client_random, sizeof(client_random) );
 
-  fd_bundle_tls_keylog( &ctx->tls_conn->hs, server_secret, client_secret, FD_TLS_LEVEL_HANDSHAKE );
-  fd_bundle_tls_keylog( &ctx->tls_conn->hs, server_secret, client_secret, FD_TLS_LEVEL_APPLICATION );
+  fd_bundle_tls_keylog( &ctx->jito->grpc.tls_conn->hs, server_secret, client_secret, FD_TLS_LEVEL_HANDSHAKE );
+  fd_bundle_tls_keylog( &ctx->jito->grpc.tls_conn->hs, server_secret, client_secret, FD_TLS_LEVEL_APPLICATION );
   FD_TEST( !close( pipefd[1] ) );
 
   char random_hex[65];
@@ -435,10 +586,62 @@ test_tls_keylog( void ) {
   FD_TEST( !memcmp( actual, expected, actual_sz ) );
 }
 
+/* The tile keeps the latest pack leader state message whole.  The
+   sleep mode replay state is left alone. */
+
+static void
+inject_pack_leader_state( fd_bundle_tile_t *             ctx,
+                          ulong                          in_idx,
+                          fd_pack_leader_state_t const * state ) {
+  *(fd_pack_leader_state_t *)fd_chunk_to_laddr( ctx->in[ in_idx ].mem, 0UL ) = *state;
+  during_frag( ctx, in_idx, 0UL, state->slot, 0UL, sizeof(fd_pack_leader_state_t), 0UL );
+  after_frag( ctx, in_idx, 0UL, state->slot, sizeof(fd_pack_leader_state_t), 0UL, 0UL, NULL );
+}
+
+static void
+test_pack_leader_state( void ) {
+  FD_LOG_NOTICE(( "TEST pack leader state" ));
+
+  fd_bundle_tile_t * ctx = test_ctx;
+  memset( ctx, 0, sizeof(fd_bundle_tile_t) );
+
+  void * wksp = mock_replay_wksp_new();
+  ulong const in_idx = 0UL;
+  ctx->in[ in_idx ].kind   = IN_KIND_PACK_LEADER;
+  ctx->in[ in_idx ].mem    = wksp;
+  ctx->in[ in_idx ].chunk0 = 0UL;
+  ctx->in[ in_idx ].wmark  = 1UL;
+  ctx->next_leader_slot   = 500UL;
+  ctx->reset_slot         = 100UL;
+  ctx->leader_state->slot = ULONG_MAX;
+  ctx->next_step_deadline = LONG_MAX;
+
+  fd_pack_leader_state_t state = {
+    .slot          = 500UL,
+    .slot_start_ns = 1000L,
+    .slot_end_ns   = 2000L,
+    .tick          = 0UL,
+    .cus_remaining = 48000000UL
+  };
+
+  inject_pack_leader_state( ctx, in_idx, &state );
+  FD_TEST( !memcmp( ctx->leader_state, &state, sizeof(fd_pack_leader_state_t) ) );
+  FD_TEST( ctx->next_step_deadline==LONG_MAX );
+
+  /* Later updates replace the whole message */
+  state.tick          = 20UL;
+  state.cus_remaining = 1000000UL;
+  inject_pack_leader_state( ctx, in_idx, &state );
+  FD_TEST( !memcmp( ctx->leader_state, &state, sizeof(fd_pack_leader_state_t) ) );
+  FD_TEST( ctx->next_leader_slot==500UL );
+  FD_TEST( ctx->reset_slot==100UL );
+
+  free( wksp );
+}
+
 int
 main( int     argc,
       char ** argv ) {
-  (void)scratch_footprint;
   (void)next_deadline;
   (void)before_credit;
   (void)after_credit;
@@ -447,6 +650,8 @@ main( int     argc,
 
   fd_boot( &argc, &argv );
 
+  test_result_footprint();
+  test_execle_feedback();
   test_replay_frag_ingest();
   test_maybe_sleep_no_replay();
   test_maybe_sleep_unknown_schedule();
@@ -457,7 +662,9 @@ main( int     argc,
   test_replay_triggers_sleep_transition();
   test_boundary_thresholds();
   test_saturating_sub();
+  test_block_engine_update();
   test_tls_keylog();
+  test_pack_leader_state();
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();
