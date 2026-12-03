@@ -56,7 +56,7 @@ FD_PROTOTYPES_BEGIN
 
 /* Bound the number of distinct writable accounts that can enter the
    cost tracker in a 200ms block, a 50M CU block
-   (FD_SLOT_PARAMS_200MS_MAX_BLOCK_UNITS).  Clusters with a larger block
+   (FD_SLOT_MAX_BLOCK_UNITS).  Clusters with a larger block
    cost limit (slower slots or [development.bench]) are not supported.
    A transaction with w writable accounts costs at least 720+300*w CUs
    and carries at most 64 writable accounts.  Thus W writables need at

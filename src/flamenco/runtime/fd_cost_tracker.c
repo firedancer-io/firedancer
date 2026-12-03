@@ -11,12 +11,12 @@
 #include "../../util/fd_hash32.h"
 
 FD_STATIC_ASSERT( FD_WRITE_LOCK_UNITS*FD_RUNTIME_MAX_TXN_ACC_WRITES_PER_SLOT +
-                  FD_PACK_COST_PER_SIGNATURE*((FD_RUNTIME_MAX_TXN_ACC_WRITES_PER_SLOT+63UL)/64UL)<=FD_SLOT_PARAMS_200MS_MAX_BLOCK_UNITS,
+                  FD_PACK_COST_PER_SIGNATURE*((FD_RUNTIME_MAX_TXN_ACC_WRITES_PER_SLOT+63UL)/64UL)<=FD_SLOT_MAX_BLOCK_UNITS,
                   max_writable_accounts_per_slot_fits );
 FD_STATIC_ASSERT( FD_WRITE_LOCK_UNITS*(FD_RUNTIME_MAX_TXN_ACC_WRITES_PER_SLOT+1UL) +
-                  FD_PACK_COST_PER_SIGNATURE*((FD_RUNTIME_MAX_TXN_ACC_WRITES_PER_SLOT+64UL)/64UL)>FD_SLOT_PARAMS_200MS_MAX_BLOCK_UNITS,
+                  FD_PACK_COST_PER_SIGNATURE*((FD_RUNTIME_MAX_TXN_ACC_WRITES_PER_SLOT+64UL)/64UL)>FD_SLOT_MAX_BLOCK_UNITS,
                   max_writable_accounts_per_slot_is_tight );
-FD_STATIC_ASSERT( FD_PACK_MAX_COST_PER_BLOCK_UPPER_BOUND==FD_SLOT_PARAMS_200MS_MAX_BLOCK_UNITS, pack_upper_bound_is_200ms );
+FD_STATIC_ASSERT( FD_PACK_MAX_COST_PER_BLOCK_UPPER_BOUND==FD_SLOT_MAX_BLOCK_UNITS, pack_upper_bound_is_200ms );
 
 struct account_cost {
   fd_pubkey_t account;
@@ -129,12 +129,11 @@ fd_cost_tracker_join( void * shct ) {
 }
 
 void
-fd_cost_tracker_init( fd_cost_tracker_t *      cost_tracker,
-                      fd_slot_params_t const * slot_params ) {
+fd_cost_tracker_init( fd_cost_tracker_t * cost_tracker ) {
   /* https://github.com/anza-xyz/agave/blob/v4.2/runtime/src/bank.rs#L4809-L4816 */
-  cost_tracker->block_cost_limit   = fd_ulong_max( slot_params->max_block_units, cost_tracker->bench_max_cost_per_block );
-  cost_tracker->account_cost_limit = slot_params->max_writable_account_units;
-  cost_tracker->data_size_limit    = slot_params->max_block_accounts_data_size_delta;
+  cost_tracker->block_cost_limit   = fd_ulong_max( FD_SLOT_MAX_BLOCK_UNITS, cost_tracker->bench_max_cost_per_block );
+  cost_tracker->account_cost_limit = FD_SLOT_MAX_WRITABLE_ACCOUNT_UNITS;
+  cost_tracker->data_size_limit    = FD_SLOT_MAX_BLOCK_ACCOUNTS_DATA_SIZE_DELTA;
 
   cost_tracker->block_cost                   = 0UL;
   cost_tracker->allocated_accounts_data_size = 0UL;

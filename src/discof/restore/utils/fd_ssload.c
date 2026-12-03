@@ -356,10 +356,6 @@ fd_ssload_recover_apply( fd_snapshot_manifest_t * manifest,
   ulong epoch = fd_slot_to_epoch( epoch_schedule, manifest->slot, NULL );
   bank->f.epoch = epoch;
 
-  /* https://github.com/anza-xyz/agave/blob/v3.0.6/ledger/src/blockstore_processor.rs#L1118
-     None gets treated as 0 for hash verification. */
-  ulong restored_hashes_per_tick = manifest->has_hashes_per_tick ? manifest->hashes_per_tick : 0UL;
-
   fd_lthash_value_t * lthash = fd_bank_lthash_locking_modify( bank );
   if( FD_LIKELY( manifest->has_accounts_lthash ) ) {
     fd_memcpy( lthash, manifest->accounts_lthash, sizeof(fd_lthash_value_t) );
@@ -386,11 +382,10 @@ fd_ssload_recover_apply( fd_snapshot_manifest_t * manifest,
   bank->f.max_tick_height                  = manifest->max_tick_height;
   bank->f.ticks_per_slot                   = manifest->ticks_per_slot;
   bank->f.genesis_creation_time            = manifest->creation_time_seconds;
-  bank->f.slot_params                      = FD_SLOT_PARAMS_400MS;
-  bank->f.slot_params.ns_per_slot          = manifest->ns_per_slot;
-  bank->f.slot_params.ns_per_slot_adjusted = fd_ulong_sat_sub( bank->f.slot_params.ns_per_slot, FD_TARGET_SLOT_ADJUSTMENT_NS );
-  bank->f.slot_params.slots_per_year       = manifest->slots_per_year;
-  bank->f.slot_params.hashes_per_tick      = restored_hashes_per_tick;
+  bank->f.slot_params_default              = (fd_slot_params_t){
+    .ns_per_slot    = manifest->ns_per_slot,
+    .slots_per_year = manifest->slots_per_year,
+  };
   bank->f.block_height                     = manifest->block_height;
   bank->f.execution_fees                   = manifest->collector_fees;
   bank->f.priority_fees                    = 0UL;

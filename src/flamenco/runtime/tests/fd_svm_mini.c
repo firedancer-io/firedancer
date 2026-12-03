@@ -330,7 +330,7 @@ fd_svm_mini_init_mock_validators( fd_svm_mini_t *              mini,
   ulong const stake_min_bal = fd_rent_exempt_minimum_balance( &bank->f.rent, FD_STAKE_STATE_SZ );
   /* Pays VAT for 64 epoch boundaries */
   ulong const vote_bal      = fd_ulong_max( vote_min_bal, uniform_stake ) +
-                              64UL*fd_slot_params_at_slot( bank, bank->f.slot ).vat_to_burn_per_epoch;
+                              64UL*FD_SLOT_VAT_TO_BURN_PER_EPOCH;
 
   fd_vote_stakes_t * vote_stakes = fd_bank_vote_stakes( bank );
   ushort             fork_id     = bank->vote_stakes_fork_id;
@@ -550,11 +550,7 @@ fd_svm_mini_reset( fd_svm_mini_t *        mini,
     };
   }
 
-  /* Default slots_per_year matches Solana mainnet genesis defaults
-     (target_tick_duration=6250000ns, ticks_per_slot=64). */
-  bank->f.slot_params                = FD_SLOT_PARAMS_400MS;
-  bank->f.slot_params.slots_per_year = SECONDS_PER_YEAR * (1000000000.0 / 6250000.0) / 64.0;
-  bank->f.slot_params_default        = bank->f.slot_params;
+  bank->f.slot_params_default        = FD_SLOT_PARAMS_200MS;
 
   if( params->rent ) {
     bank->f.rent = *params->rent;

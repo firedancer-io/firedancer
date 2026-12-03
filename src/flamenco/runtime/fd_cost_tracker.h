@@ -107,8 +107,7 @@ fd_cost_tracker_t *
 fd_cost_tracker_join( void * shct );
 
 void
-fd_cost_tracker_init( fd_cost_tracker_t *      cost_tracker,
-                      fd_slot_params_t const * slot_params );
+fd_cost_tracker_init( fd_cost_tracker_t * cost_tracker );
 
 /* https://github.com/anza-xyz/agave/blob/v2.2.0/cost-model/src/cost_model.rs#L323-L328 */
 FD_FN_PURE uint

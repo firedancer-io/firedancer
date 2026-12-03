@@ -62,9 +62,10 @@ ENCODE_FN {
     PUSH_VAL( ulong,  bank->f.max_tick_height                                     );
     PUSH_VAL( uchar,  0 ); /* hashes_per_tick: None */
     PUSH_VAL( ulong,  bank->f.ticks_per_slot                                      );
-    PUSH_VAL( fd_w_u128_t, (fd_w_u128_t){ .ud = bank->f.slot_params.ns_per_slot } );
-    PUSH_VAL( ulong,  bank->f.genesis_creation_time                               );
-    PUSH_VAL( double, bank->f.slot_params.slots_per_year                          );
+    fd_slot_params_t slot_params = fd_slot_params_at_slot( bank, bank->f.slot );
+    PUSH_VAL( fd_w_u128_t, (fd_w_u128_t){ .ud = slot_params.ns_per_slot } );
+    PUSH_VAL( ulong,  bank->f.genesis_creation_time                       );
+    PUSH_VAL( double, slot_params.slots_per_year                          );
     PUSH_VAL( ulong,  0UL ); /* accounts_data_len, unused */
     PUSH_VAL( ulong,  bank->f.slot                                                );
     PUSH_VAL( ulong,  bank->f.epoch                                               );

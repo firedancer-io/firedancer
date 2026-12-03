@@ -95,11 +95,11 @@ test_rates_and_rewards( void ) {
 }
 
 static void
-reset_bank( ulong                    slots_per_epoch,
-            int                      warmup,
-            ulong                    first_normal_epoch,
-            ulong                    first_normal_slot,
-            fd_slot_params_t const * base ) {
+reset_bank( ulong            slots_per_epoch,
+            int              warmup,
+            ulong            first_normal_epoch,
+            ulong            first_normal_slot,
+            fd_slot_params_t base ) {
   memset( bank, 0, sizeof(fd_bank_t) );
   bank->f.epoch_schedule = (fd_epoch_schedule_t){
     .slots_per_epoch             = slots_per_epoch,
@@ -108,7 +108,7 @@ reset_bank( ulong                    slots_per_epoch,
     .first_normal_epoch          = first_normal_epoch,
     .first_normal_slot           = first_normal_slot,
   };
-  bank->f.slot_params_default = *base;
+  bank->f.slot_params_default = base;
   fd_features_disable_all( &bank->f.features );
   bank->f.features.remove_runtime_float_ops = 0UL;
 }
@@ -119,13 +119,16 @@ set_epoch( ulong epoch ) {
   bank->f.slot  = fd_epoch_slot0( &bank->f.epoch_schedule, epoch );
 }
 
+#define GENESIS_400MS { 400000000UL,  78892314.984 }
+#define GENESIS_250MS { 250000000UL, 126227703.974 }
+
 /* https://github.com/anza-xyz/agave/blob/9bcf93e368b5fb52c21677ed8c7f0360eb93b5b7/runtime/src/bank/tests.rs#L6982-L7025 */
 static void
 test_historical_slot_time_decay( void ) {
-  reset_bank( 32UL, 0, 0UL, 0UL, &FD_SLOT_PARAMS_400MS );
+  reset_bank( 32UL, 0, 0UL, 0UL, (fd_slot_params_t)GENESIS_400MS );
   bank->f.features.reduce_slot_time_to_200ms = 1UL;
 
-  FD_TEST( fd_slot_params_at_slot( bank, 31UL ).ns_per_slot==FD_SLOT_PARAMS_400MS.ns_per_slot );
+  FD_TEST( fd_slot_params_at_slot( bank, 31UL ).ns_per_slot==400000000UL );
   FD_TEST( fd_slot_params_at_slot( bank, 32UL ).ns_per_slot==FD_SLOT_PARAMS_200MS.ns_per_slot );
 
   ulong at_transition, expected, split, joined;
@@ -134,7 +137,7 @@ test_historical_slot_time_decay( void ) {
   FD_TEST( integer_inflation_rate_between( bank, FD_INTEGER_INFLATION_INITIAL_RATE, 0UL, 64UL, 15U )==expected );
   FD_TEST( integer_inflation_rate_between( bank, FD_INTEGER_INFLATION_INITIAL_RATE, 0UL, 0UL,  15U )==FD_INTEGER_INFLATION_INITIAL_RATE );
 
-  reset_bank( 32UL, 0, 0UL, 0UL, &FD_SLOT_PARAMS_400MS );
+  reset_bank( 32UL, 0, 0UL, 0UL, (fd_slot_params_t)GENESIS_400MS );
   FD_TEST( !decayed_rate( FD_INTEGER_INFLATION_INITIAL_RATE, 15U, 100U, 400000000UL, 64UL, &joined ) );
   FD_TEST( !decayed_rate( FD_INTEGER_INFLATION_INITIAL_RATE, 15U, 100U, 400000000UL, 32UL, &split  ) );
   FD_TEST( !decayed_rate( split,                             15U, 100U, 400000000UL, 32UL, &split  ) );
@@ -142,12 +145,12 @@ test_historical_slot_time_decay( void ) {
 }
 
 struct scenario {
-  ulong                    slots_per_epoch;
-  int                      warmup;
-  ulong                    first_normal_epoch;
-  ulong                    first_normal_slot;
-  fd_slot_params_t const * base;
-  ulong                    act_cnt;
+  ulong            slots_per_epoch;
+  int              warmup;
+  ulong            first_normal_epoch;
+  ulong            first_normal_slot;
+  fd_slot_params_t base;
+  ulong            act_cnt;
   struct { ulong off; ulong slot; } act[ 8 ];
 };
 typedef struct scenario scenario_t;
@@ -162,19 +165,19 @@ typedef struct scenario scenario_t;
 #define E( n ) ( (n)*432000UL )
 
 static scenario_t const scenarios[] = {
-  {     32UL, 0, 0UL,  0UL, &FD_SLOT_PARAMS_400MS, 0UL, {{0}} },
-  {     32UL, 0, 0UL,  0UL, &FD_SLOT_PARAMS_400MS, 4UL, { {F350,40UL}, {F300,70UL}, {F250,100UL}, {F200,130UL} } },
-  {     32UL, 0, 0UL,  0UL, &FD_SLOT_PARAMS_400MS, 5UL, { {F350,40UL}, {F300,70UL}, {F250,100UL}, {F200,130UL}, {FDD,131UL} } },
-  {     32UL, 0, 0UL,  0UL, &FD_SLOT_PARAMS_400MS, 5UL, { {F350,40UL}, {F300,70UL}, {F250,100UL}, {F200,130UL}, {FDD,64UL} } },
-  {     32UL, 0, 0UL,  0UL, &FD_SLOT_PARAMS_400MS, 4UL, { {F250,40UL}, {F300,70UL}, {F200,200UL}, {FDD,100UL} } },
-  {     32UL, 0, 0UL,  0UL, &FD_SLOT_PARAMS_400MS, 6UL, { {F350,40UL}, {F300,70UL}, {F250,100UL}, {F200,130UL}, {FDT,70UL}, {FDD,150UL} } },
-  {     32UL, 0, 0UL,  0UL, &FD_SLOT_PARAMS_400MS, 2UL, { {FDT,200UL}, {FDD,40UL} } },
-  {     32UL, 0, 0UL,  0UL, &FD_SLOT_PARAMS_250MS, 2UL, { {F250,10UL}, {F200,100UL} } },
-  {     32UL, 0, 0UL,  0UL, &FD_SLOT_PARAMS_250MS, 3UL, { {F350,10UL}, {F200,40UL}, {FDD,70UL} } },
-  {    128UL, 1, 2UL, 96UL, &FD_SLOT_PARAMS_400MS, 4UL, { {F350,40UL}, {F300,300UL}, {FDD,500UL}, {F200,700UL} } },
-  {     32UL, 0, 0UL,  0UL, &FD_SLOT_PARAMS_400MS, 2UL, { {FDD,0UL}, {F200,0UL} } },
-  { 432000UL, 0, 0UL,  0UL, &FD_SLOT_PARAMS_400MS, 1UL, { {FDT,E(150)+5UL} } },
-  { 432000UL, 0, 0UL,  0UL, &FD_SLOT_PARAMS_400MS, 6UL, { {FDT,E(150)+5UL}, {F350,E(900)}, {F300,E(910)+7UL}, {F250,E(920)}, {F200,E(940)+1UL}, {FDD,E(1070)+3UL} } },
+  {     32UL, 0, 0UL,  0UL, GENESIS_400MS, 0UL, {{0}} },
+  {     32UL, 0, 0UL,  0UL, GENESIS_400MS, 4UL, { {F350,40UL}, {F300,70UL}, {F250,100UL}, {F200,130UL} } },
+  {     32UL, 0, 0UL,  0UL, GENESIS_400MS, 5UL, { {F350,40UL}, {F300,70UL}, {F250,100UL}, {F200,130UL}, {FDD,131UL} } },
+  {     32UL, 0, 0UL,  0UL, GENESIS_400MS, 5UL, { {F350,40UL}, {F300,70UL}, {F250,100UL}, {F200,130UL}, {FDD,64UL} } },
+  {     32UL, 0, 0UL,  0UL, GENESIS_400MS, 4UL, { {F250,40UL}, {F300,70UL}, {F200,200UL}, {FDD,100UL} } },
+  {     32UL, 0, 0UL,  0UL, GENESIS_400MS, 6UL, { {F350,40UL}, {F300,70UL}, {F250,100UL}, {F200,130UL}, {FDT,70UL}, {FDD,150UL} } },
+  {     32UL, 0, 0UL,  0UL, GENESIS_400MS, 2UL, { {FDT,200UL}, {FDD,40UL} } },
+  {     32UL, 0, 0UL,  0UL, GENESIS_250MS, 2UL, { {F250,10UL}, {F200,100UL} } },
+  {     32UL, 0, 0UL,  0UL, GENESIS_250MS, 3UL, { {F350,10UL}, {F200,40UL}, {FDD,70UL} } },
+  {    128UL, 1, 2UL, 96UL, GENESIS_400MS, 4UL, { {F350,40UL}, {F300,300UL}, {FDD,500UL}, {F200,700UL} } },
+  {     32UL, 0, 0UL,  0UL, GENESIS_400MS, 2UL, { {FDD,0UL}, {F200,0UL} } },
+  { 432000UL, 0, 0UL,  0UL, GENESIS_400MS, 1UL, { {FDT,E(150)+5UL} } },
+  { 432000UL, 0, 0UL,  0UL, GENESIS_400MS, 6UL, { {FDT,E(150)+5UL}, {F350,E(900)}, {F300,E(910)+7UL}, {F250,E(920)}, {F200,E(940)+1UL}, {FDD,E(1070)+3UL} } },
 };
 
 struct scenario_vector {
@@ -411,7 +414,7 @@ test_feature_activation( void ) {
 
 static void
 test_float_path_unchanged( void ) {
-  reset_bank( 32UL, 0, 0UL, 0UL, &FD_SLOT_PARAMS_400MS );
+  reset_bank( 32UL, 0, 0UL, 0UL, (fd_slot_params_t)GENESIS_400MS );
   bank->f.features.remove_runtime_float_ops = FD_FEATURE_DISABLED;
   bank->f.inflation = (fd_inflation_t){ .initial = 0.08, .terminal = 0.015, .taper = 0.15 };
   set_epoch( 3UL );

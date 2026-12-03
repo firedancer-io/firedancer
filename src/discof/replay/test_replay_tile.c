@@ -453,8 +453,8 @@ setup_node_info( fd_replay_tile_t * ctx ) {
   FD_TEST( ctx->node_info );
 }
 
-/* setup_genesis gives ctx a parsed genesis with 400ms slots (64 ticks
-   of 6.25ms), as the snapshot boot path reads the genesis slot
+/* setup_genesis gives ctx a parsed genesis with 200ms slots (64 ticks
+   of 3.125ms), as the snapshot boot path reads the genesis slot
    params. */
 
 static void
@@ -464,7 +464,7 @@ setup_genesis( fd_replay_tile_t * ctx ) {
   ctx->genesis = fd_genesis_new( genesis_mem, 0UL );
   FD_TEST( ctx->genesis );
   ctx->genesis->poh.ticks_per_slot   = 64UL;
-  ctx->genesis->poh.tick_duration_ns = 6250000UL;
+  ctx->genesis->poh.tick_duration_ns = 3125000UL;
   ctx->genesis->poh.hashes_per_tick  = 4UL;
 }
 
@@ -485,7 +485,7 @@ setup_mleaders( fd_replay_tile_t * ctx ) {
     msg->staked_id_cnt   = 1UL;
     msg->start_slot      = epoch*128UL;
     msg->slot_cnt        = 128UL;
-    msg->ns_per_slot     = 400000000UL;
+    msg->ns_per_slot     = 200000000UL;
     fd_epoch_schedule_derive( &msg->epoch_schedule, 128UL, 128UL, 0 );
     fd_vote_stake_weight_t * vw = fd_epoch_info_msg_stake_weights( msg );
     memset( vw[ 0 ].vote_key.uc, 0x33, 32UL );
@@ -552,9 +552,7 @@ setup_ctx( fd_replay_tile_t * ctx,
   root_bank->f.slot                        = 0UL;
   root_bank->f.parent_slot                 = ULONG_MAX;
   root_bank->f.ticks_per_slot              = 64UL;
-  root_bank->f.slot_params                 = FD_SLOT_PARAMS_400MS;
-  root_bank->f.slot_params.hashes_per_tick = 4UL;
-  root_bank->f.slot_params_default         = FD_SLOT_PARAMS_400MS;
+  root_bank->f.slot_params_default         = FD_SLOT_PARAMS_200MS;
   root_bank->f.features.alpenglow          = FD_FEATURE_DISABLED;
   fd_epoch_schedule_derive( &root_bank->f.epoch_schedule, 128UL, 128UL, 0 );
   fd_hash_t genesis_hash = { .ul = { 1UL } };
@@ -1454,9 +1452,7 @@ test_consensus_root_notification_handoff( fd_wksp_t * wksp ) {
   root->f.slot                        = 0UL;
   root->f.parent_slot                 = 0UL;
   root->f.ticks_per_slot              = 64UL;
-  root->f.slot_params                 = FD_SLOT_PARAMS_400MS;
-  root->f.slot_params.hashes_per_tick = 4UL;
-  root->f.slot_params_default         = FD_SLOT_PARAMS_400MS;
+  root->f.slot_params_default         = FD_SLOT_PARAMS_200MS;
   root->f.features.alpenglow          = 0UL;
   fd_epoch_schedule_derive( &root->f.epoch_schedule, 128UL, 128UL, 0 );
 
@@ -4352,9 +4348,7 @@ setup_snapshot_test_ctx( fd_replay_tile_t *   ctx,
                                                              0xbf58476d1ce4e5b9UL,
                                                              0x94d049bb133111ebUL,
                                                              0x2545f4914f6cdd1dUL } };
-  root->f.slot_params                 = FD_SLOT_PARAMS_400MS;
-  root->f.slot_params.hashes_per_tick = 4UL;
-  root->f.slot_params_default         = FD_SLOT_PARAMS_400MS;
+  root->f.slot_params_default         = FD_SLOT_PARAMS_200MS;
   root->f.ticks_per_slot              = 64UL;
   fd_epoch_schedule_derive( &root->f.epoch_schedule, 128UL, 128UL, 0 );
   fd_hash_t root_id = { .ul = { 100UL + snapshot_slot } };

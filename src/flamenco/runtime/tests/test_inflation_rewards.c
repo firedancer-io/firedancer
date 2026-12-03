@@ -954,9 +954,8 @@ static ulong
 vote_lamports_net_vat( fd_svm_mini_t *     mini,
                        ulong               root_idx,
                        fd_pubkey_t const * vote_key ) {
-  fd_bank_t * root_bank = fd_svm_mini_bank( mini, root_idx );
   return read_lamports( mini, fd_svm_mini_fork_id( mini, root_idx ), vote_key ) -
-         fd_slot_params_at_slot( root_bank, TEST_EPOCH_BOUNDARY ).vat_to_burn_per_epoch;
+         FD_SLOT_VAT_TO_BURN_PER_EPOCH;
 }
 
 static ulong
@@ -985,8 +984,7 @@ test_alpenglow_reward_uses_vote_credits( fd_svm_mini_t * mini ) {
   mock_validator_keys( params->hash_seed, &identity_key, &vote_key, &stake_key );
   patch_vote_account( mini, root_idx, &vote_key, 0U, 1UL, 1000UL, 0UL );
 
-  fd_bank_t *        root_bank = fd_svm_mini_bank( mini, root_idx );
-  ulong              vat       = fd_slot_params_at_slot( root_bank, TEST_AG_EPOCH_BOUNDARY ).vat_to_burn_per_epoch;
+  ulong              vat       = FD_SLOT_VAT_TO_BURN_PER_EPOCH;
   fd_accdb_fork_id_t root_fk   = fd_svm_mini_fork_id( mini, root_idx );
   set_account_lamports( mini, root_idx, &vote_key, read_lamports( mini, root_fk, &vote_key )+vat );
   ulong vote_before  = read_lamports( mini, root_fk, &vote_key );
@@ -1070,8 +1068,7 @@ test_alpenglow_preserves_commission_remainder( fd_svm_mini_t * mini ) {
   mock_validator_keys( params->hash_seed, &identity_key, &vote_key, &stake_key );
   patch_vote_account( mini, root_idx, &vote_key, 50U, 1UL, 1UL, 0UL );
 
-  fd_bank_t *        root_bank = fd_svm_mini_bank( mini, root_idx );
-  ulong              vat       = fd_slot_params_at_slot( root_bank, TEST_AG_EPOCH_BOUNDARY ).vat_to_burn_per_epoch;
+  ulong              vat       = FD_SLOT_VAT_TO_BURN_PER_EPOCH;
   fd_accdb_fork_id_t root_fk   = fd_svm_mini_fork_id( mini, root_idx );
   set_account_lamports( mini, root_idx, &vote_key, read_lamports( mini, root_fk, &vote_key )+vat );
   ulong vote_before  = read_lamports( mini, root_fk, &vote_key );
@@ -3555,7 +3552,7 @@ setup_simd0123( fd_svm_mini_t * mini,
     activate_block_revenue_sharing( mini );
   }
 
-  ulong              vat           = fd_slot_params_at_slot( root_bank, TEST_AG_EPOCH_BOUNDARY ).vat_to_burn_per_epoch;
+  ulong              vat           = FD_SLOT_VAT_TO_BURN_PER_EPOCH;
   ulong              stake_min_bal = fd_rent_exempt_minimum_balance( &root_bank->f.rent, FD_STAKE_STATE_SZ );
   fd_accdb_fork_id_t root_fk       = fd_svm_mini_fork_id( mini, root_idx );
   for( ulong i=0UL; i<validator_cnt; i++ ) {
@@ -3635,8 +3632,7 @@ test_epoch_rewards_sysvar_block_lamports( fd_svm_mini_t * mini ) {
    delegation or capitalization. */
 static void
 test_simd0123_sweep_and_distribute( fd_svm_mini_t * mini ) {
-  ulong       root_idx  = setup_simd0123( mini, 1UL, 1 );
-  fd_bank_t * root_bank = fd_svm_mini_bank( mini, root_idx );
+  ulong root_idx = setup_simd0123( mini, 1UL, 1 );
 
   fd_pubkey_t identity_key, vote_key, stake_key;
   mock_validator_keys( simd0123_seed(), &identity_key, &vote_key, &stake_key );
@@ -3645,7 +3641,7 @@ test_simd0123_sweep_and_distribute( fd_svm_mini_t * mini ) {
   set_vote_pending( mini, root_idx, &vote_key, pending );
 
   fd_accdb_fork_id_t root_fk      = fd_svm_mini_fork_id( mini, root_idx );
-  ulong              vat          = fd_slot_params_at_slot( root_bank, TEST_AG_EPOCH_BOUNDARY ).vat_to_burn_per_epoch;
+  ulong              vat          = FD_SLOT_VAT_TO_BURN_PER_EPOCH;
   ulong              vote_before  = read_lamports( mini, root_fk, &vote_key );
   ulong              stake_before = read_lamports( mini, root_fk, &stake_key );
   fd_stake_t         s_before     = read_stake( mini, root_fk, &stake_key );
@@ -3703,8 +3699,7 @@ test_simd0123_sweep_and_distribute( fd_svm_mini_t * mini ) {
    the remainder is burned when the sysvar goes inactive. */
 static void
 test_simd0123_truncation_remainder_burned( fd_svm_mini_t * mini ) {
-  ulong       root_idx  = setup_simd0123( mini, 2UL, 1 );
-  fd_bank_t * root_bank = fd_svm_mini_bank( mini, root_idx );
+  ulong root_idx = setup_simd0123( mini, 2UL, 1 );
 
   fd_pubkey_t identity_0, vote_0, stake_0;
   fd_pubkey_t identity_1, vote_1, stake_1;
@@ -3716,7 +3711,7 @@ test_simd0123_truncation_remainder_burned( fd_svm_mini_t * mini ) {
   set_vote_pending( mini, root_idx, &vote_0, pending );
 
   fd_accdb_fork_id_t root_fk        = fd_svm_mini_fork_id( mini, root_idx );
-  ulong              vat            = fd_slot_params_at_slot( root_bank, TEST_AG_EPOCH_BOUNDARY ).vat_to_burn_per_epoch;
+  ulong              vat            = FD_SLOT_VAT_TO_BURN_PER_EPOCH;
   ulong              vote_0_before  = read_lamports( mini, root_fk, &vote_0 );
   ulong              stake_0_before = read_lamports( mini, root_fk, &stake_0 );
   ulong              stake_1_before = read_lamports( mini, root_fk, &stake_1 );
@@ -3768,7 +3763,7 @@ test_simd0123_unadmitted_vote_account_burns( fd_svm_mini_t * mini ) {
   mock_validator_keys_idx( simd0123_seed(), 1UL, &identity_1, &vote_1, &stake_1 );
 
   ulong const pending = 777777UL;
-  ulong       vat     = fd_slot_params_at_slot( root_bank, TEST_AG_EPOCH_BOUNDARY ).vat_to_burn_per_epoch;
+  ulong       vat     = FD_SLOT_VAT_TO_BURN_PER_EPOCH;
   ulong       min_bal = fd_rent_exempt_minimum_balance( &root_bank->f.rent, FD_VOTE_STATE_V4_SZ );
   set_vote_pending( mini, root_idx, &vote_1, pending );
   set_account_lamports( mini, root_idx, &vote_1, min_bal+vat+pending-1UL );
@@ -3811,8 +3806,7 @@ test_simd0123_unadmitted_vote_account_burns( fd_svm_mini_t * mini ) {
    epoch has its field reset but keeps the lamports. */
 static void
 test_simd0123_zero_reward_stake_keeps_lamports( fd_svm_mini_t * mini ) {
-  ulong       root_idx  = setup_simd0123( mini, 2UL, 1 );
-  fd_bank_t * root_bank = fd_svm_mini_bank( mini, root_idx );
+  ulong root_idx = setup_simd0123( mini, 2UL, 1 );
 
   fd_pubkey_t identity_0, vote_0, stake_0;
   mock_validator_keys_idx( simd0123_seed(), 0UL, &identity_0, &vote_0, &stake_0 );
@@ -3827,7 +3821,7 @@ test_simd0123_zero_reward_stake_keeps_lamports( fd_svm_mini_t * mini ) {
   set_vote_pending( mini, root_idx, &vote_0, pending );
 
   fd_accdb_fork_id_t root_fk       = fd_svm_mini_fork_id( mini, root_idx );
-  ulong              vat           = fd_slot_params_at_slot( root_bank, TEST_AG_EPOCH_BOUNDARY ).vat_to_burn_per_epoch;
+  ulong              vat           = FD_SLOT_VAT_TO_BURN_PER_EPOCH;
   ulong              vote_0_before = read_lamports( mini, root_fk, &vote_0 );
 
   ulong              epoch_idx  = fd_svm_mini_attach_child( mini, root_idx, TEST_AG_EPOCH_BOUNDARY );
@@ -3851,8 +3845,7 @@ test_simd0123_zero_reward_stake_keeps_lamports( fd_svm_mini_t * mini ) {
    and nothing reaches the sysvar. */
 static void
 test_simd0123_feature_inactive( fd_svm_mini_t * mini ) {
-  ulong       root_idx  = setup_simd0123( mini, 1UL, 0 );
-  fd_bank_t * root_bank = fd_svm_mini_bank( mini, root_idx );
+  ulong root_idx = setup_simd0123( mini, 1UL, 0 );
 
   fd_pubkey_t identity_key, vote_key, stake_key;
   mock_validator_keys( simd0123_seed(), &identity_key, &vote_key, &stake_key );
@@ -3861,7 +3854,7 @@ test_simd0123_feature_inactive( fd_svm_mini_t * mini ) {
   set_vote_pending( mini, root_idx, &vote_key, pending );
 
   fd_accdb_fork_id_t root_fk      = fd_svm_mini_fork_id( mini, root_idx );
-  ulong              vat          = fd_slot_params_at_slot( root_bank, TEST_AG_EPOCH_BOUNDARY ).vat_to_burn_per_epoch;
+  ulong              vat          = FD_SLOT_VAT_TO_BURN_PER_EPOCH;
   ulong              vote_before  = read_lamports( mini, root_fk, &vote_key );
   ulong              stake_before = read_lamports( mini, root_fk, &stake_key );
 

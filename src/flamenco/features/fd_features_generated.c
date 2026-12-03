@@ -2204,28 +2204,32 @@ fd_feature_id_t const ids[] = {
                                  /* iBRL5RuWhw4yqaAZu96RUULHckHTZAoe2b77qaV38JZ */
     .name                      = "reduce_slot_time_to_350ms",
     .implemented               = 1,
-    .cleaned_up                = 0 },
+    .cleaned_up                = 0,
+    .hardcode_for_fuzzing      = 1 },
 
   { .index                     = offsetof(fd_features_t, reduce_slot_time_to_300ms)>>3,
     .id                        = {"\x0a\x8c\x98\x36\x88\x99\x6a\x91\x79\x8d\x6b\xfb\x98\x23\x05\x98\x9b\x58\x21\x93\x36\xc0\x9d\x1c\xd4\x30\x18\xff\x7d\x39\x38\xfb"},
                                  /* iBRLL3k18HST852F1Mf3Lv83waTNQmmqvKDxvYGwQFL */
     .name                      = "reduce_slot_time_to_300ms",
     .implemented               = 1,
-    .cleaned_up                = 0 },
+    .cleaned_up                = 0,
+    .hardcode_for_fuzzing      = 1 },
 
   { .index                     = offsetof(fd_features_t, reduce_slot_time_to_250ms)>>3,
     .id                        = {"\x0a\x8c\x98\x37\x20\x1a\xa1\x50\x65\x89\xb6\x6b\xd4\x52\x0e\xa9\xbb\xff\xf2\x1c\xeb\x4d\x1a\x8f\x07\x53\xaa\x97\xae\x36\xc5\xe6"},
                                  /* iBRLMc81UjRa8fn8A6eE8bJTnRbgQoPTynM51akENCV */
     .name                      = "reduce_slot_time_to_250ms",
     .implemented               = 1,
-    .cleaned_up                = 0 },
+    .cleaned_up                = 0,
+    .hardcode_for_fuzzing      = 1 },
 
   { .index                     = offsetof(fd_features_t, reduce_slot_time_to_200ms)>>3,
     .id                        = {"\x0a\x8c\x98\x3f\x83\xc7\xc8\x2b\x9e\x34\xe0\xfa\x90\x4f\xc3\xd3\x31\x94\xe8\x34\x59\x8f\x0c\xe6\xb7\xf2\x29\x10\xb5\x0d\x71\xd7"},
                                  /* iBRLjhJnkmDZgNoZRDMW11d8ZV7HvsL3vAyRjZB5npW */
     .name                      = "reduce_slot_time_to_200ms",
     .implemented               = 1,
-    .cleaned_up                = 0 },
+    .cleaned_up                = 0,
+    .hardcode_for_fuzzing      = 1 },
 
   { .index                     = offsetof(fd_features_t, set_lamports_per_byte_to_6333)>>3,
     .id                        = {"\x35\x0d\x9f\xc4\x1f\x1f\xd7\xf2\xdd\xce\xca\xfa\x8f\x5f\xae\x76\xd4\x93\xdf\xa5\x5c\xf2\x66\x7d\x8b\x31\x01\x35\x9c\x8f\x83\x5b"},

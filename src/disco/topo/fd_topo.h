@@ -416,7 +416,6 @@ struct fd_topo_tile {
       char              identity_key_path[ PATH_MAX ];
       ushort            shred_listen_port;
       ulong             max_shreds_per_block;
-      ulong             bench_max_shreds_per_block; /* [development.bench], floors the chain's per-slot limit */
       ushort            expected_shred_version;
       ulong adtl_dests_retransmit_cnt;
       char  adtl_dests_retransmit[ FD_TOPO_ADTL_DESTS_MAX ][ FD_HOSTPORT_BUF_MAX ];

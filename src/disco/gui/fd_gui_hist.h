@@ -19,7 +19,6 @@
 #include "../../util/fd_util_base.h"
 #include "fd_gui_store.h"
 #include "../../flamenco/leaders/fd_leaders_base.h"   /* MAX_SLOTS_PER_EPOCH */
-#include "../../flamenco/runtime/fd_slot_params.h"    /* FD_SLOT_PARAMS_200MS */
 
 struct fd_gui;
 typedef struct fd_gui fd_gui_t;

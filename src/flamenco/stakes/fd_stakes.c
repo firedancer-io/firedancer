@@ -406,8 +406,7 @@ fd_stakes_vote_account_is_admissible( fd_bank_t const * bank,
                                       ulong             data_len ) {
   /* The VAT filter also checks lamports against the rent-exempt
      minimum for the account's size, plus one epoch's VAT burn. */
-  ulong vat_to_burn_per_epoch = fd_slot_params_at_slot( bank, bank->f.slot ).vat_to_burn_per_epoch;
-  ulong minimum_balance       = fd_rent_exempt_minimum_balance( &bank->f.rent, data_len ) + vat_to_burn_per_epoch;
+  ulong minimum_balance       = fd_rent_exempt_minimum_balance( &bank->f.rent, data_len ) + FD_SLOT_VAT_TO_BURN_PER_EPOCH;
   return lamports>=minimum_balance &&
          fd_vsv_is_correct_size_owner_and_init( owner, data, data_len ) &&
          fd_vote_account_has_bls_pubkey( data, data_len ) &&
@@ -632,7 +631,7 @@ fd_stakes_burn_vat( fd_bank_t *         bank,
                     fd_capture_ctx_t *  capture_ctx ) {
   fd_vote_stakes_t * vote_stakes    = fd_bank_vote_stakes( bank );
   ushort             fork_id        = bank->vote_stakes_fork_id;
-  ulong              burn_per_epoch = fd_slot_params_at_slot( bank, bank->f.slot ).vat_to_burn_per_epoch;
+  ulong              burn_per_epoch = FD_SLOT_VAT_TO_BURN_PER_EPOCH;
   ulong              total_vat      = 0UL;
 
   uchar __attribute__((aligned(FD_VOTE_STAKES_ITER_ALIGN))) iter_mem[ FD_VOTE_STAKES_ITER_FOOTPRINT ];

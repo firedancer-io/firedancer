@@ -861,7 +861,7 @@ calculate_validator_rewards( fd_bank_t *                    bank,
   uint              num_partitions        = get_reward_distribution_num_blocks( &bank->f.epoch_schedule,
                                                                                 bank->f.slot,
                                                                                 runtime_stack->stakes.stake_rewards_cnt,
-                                                                                bank->f.slot_params.stake_account_stores_per_block );
+                                                                                FD_SLOT_STAKE_ACCOUNT_STORES_PER_BLOCK );
 
   fd_stake_rewards_t * stake_rewards = fd_bank_stake_rewards_modify( bank );
   ushort               fork_idx      = fd_stake_rewards_init( stake_rewards,

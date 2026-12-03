@@ -13,7 +13,7 @@ unix_timestamp_from_genesis( fd_bank_t * bank ) {
   /* TODO: genesis_creation_time needs to be a long in the bank. */
   return fd_long_sat_add(
       (long)bank->f.genesis_creation_time,
-      (long)( fd_uint128_sat_mul( bank->f.slot, bank->f.slot_params.ns_per_slot ) / NS_IN_S ) );
+      (long)( fd_uint128_sat_mul( bank->f.slot, fd_slot_params_at_slot( bank, bank->f.slot ).ns_per_slot ) / NS_IN_S ) );
 }
 
 static void

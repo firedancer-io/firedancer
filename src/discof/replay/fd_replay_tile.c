@@ -206,7 +206,7 @@ refresh_epoch_info( fd_replay_tile_t * ctx,
   ulong ep = fd_slot_to_epoch( sched, slot, NULL );
   ctx->epoch_end_slot  = fd_epoch_slot0( sched, ep ) + fd_epoch_slot_cnt( sched, ep ) - 1UL;
   ctx->slots_per_epoch = sched->slots_per_epoch;
-  ctx->ns_per_slot     = bank->f.slot_params.ns_per_slot;
+  ctx->ns_per_slot     = fd_slot_params_at_slot( bank, slot ).ns_per_slot;
 }
 
 /* wait_info_publish writes the wait_info topology object so the wait
@@ -1717,8 +1717,9 @@ try_become_leader( fd_replay_tile_t *  ctx,
   /* Like Agave's block_timeout, the block ends relative to the window's
      ParentReady.  If that is already past, end at once rather than run
      into votor's skip timeout. */
+  ulong ns_per_slot = fd_slot_params_at_slot( bank, bank->f.slot ).ns_per_slot;
   long slot_end_ns = ctx->votor_leader->parent_ready_ns
-                   + (long)( ( ctx->next_leader_slot%FD_VOTOR_SLOTS_PER_WINDOW+1UL )*bank->f.slot_params.ns_per_slot )
+                   + (long)( ( ctx->next_leader_slot%FD_VOTOR_SLOTS_PER_WINDOW+1UL )*ns_per_slot )
                    - (long)FD_TARGET_SLOT_ADJUSTMENT_NS - FD_TIME_TO_COMPLETE_BROADCAST_NS;
 
   fd_became_leader_t * msg = fd_chunk_to_laddr( ctx->replay_out->mem, ctx->replay_out->chunk );
@@ -1733,7 +1734,7 @@ try_become_leader( fd_replay_tile_t *  ctx,
   msg->bank_idx            = bank->idx;
   msg->bank_seq            = bank->bank_seq;
   msg->ticks_per_slot      = bank->f.ticks_per_slot;
-  msg->tick_duration_ns    = bank->f.slot_params.ns_per_slot_adjusted/msg->ticks_per_slot;
+  msg->tick_duration_ns    = fd_ulong_sat_sub( ns_per_slot, FD_TARGET_SLOT_ADJUSTMENT_NS )/msg->ticks_per_slot;
   msg->bundle->config[0]   = config[0];
   memcpy( msg->bundle->last_blockhash,     bank->f.poh.hash,      sizeof(fd_hash_t)   );
   memcpy( msg->bundle->tip_receiver_owner, tip_receiver_owner.uc, sizeof(fd_pubkey_t) );
@@ -1747,7 +1748,7 @@ try_become_leader( fd_replay_tile_t *  ctx,
   msg->limits.slot_max_cost                     = cost_tracker->block_cost_limit;
   msg->limits.slot_max_write_cost_per_acct      = cost_tracker->account_cost_limit;
   msg->limits.slot_max_allocated_data_per_block = cost_tracker->data_size_limit;
-  msg->limits.slot_max_data_shreds              = bank->f.slot_params.max_shred_idx;
+  msg->limits.slot_max_data_shreds              = FD_SLOT_MAX_SHRED_IDX;
 
   publish_replay_out( ctx, stem, REPLAY_SIG_BECAME_LEADER, sizeof(fd_became_leader_t) );
   metrics_trigger( ctx, reason, reason==FD_METRICS_SAMPLE_REASON_LEADER_START ? msg->slot : end_slot );
@@ -2163,34 +2164,15 @@ publish_boot_slot( fd_replay_tile_t *  ctx,
   publish_root_advanced( ctx, stem, bank );
 }
 
-/* Determine the default slot params to use for slots where no
-   reduce_slot_time feature gate is in effect.  This is important for
-   the inflation calculations, which use the slot times for historical
-   slots as input.  Therefore we need the same semantics as Agave, even
-   after the reduce_slot_time feature gates are active.
-   https://github.com/anza-xyz/agave/blob/4f8937b9568f7672ce0edcf67501666a95df015b/runtime/src/bank.rs#L2919-L2942 */
 static fd_slot_params_t
 restore_default_slot_params( fd_bank_t const *    bank,
                              fd_genesis_t const * genesis ) {
   fd_slot_params_t genesis_params = fd_slot_params_from_genesis( genesis );
-
-  /* A reduction is effective if any reduce_slot_time gate with a slot
-     time no greater than the genesis slot time is effective.
-     https://github.com/anza-xyz/agave/blob/4f8937b9568f7672ce0edcf67501666a95df015b/runtime/src/slot_params.rs#L332-L349 */
   int reduction_effective = fd_slot_params_any_reduction_effective( &bank->f.features,
                                                                     &bank->f.epoch_schedule,
                                                                     bank->f.slot,
                                                                     genesis_params.ns_per_slot );
-
-  /* If a reduction is effective, the restored bank's slot params no
-     longer describe the pre-reduction slots, so use the genesis slot
-     params as the default. */
-  if( reduction_effective ) return genesis_params;
-
-  /* If a reduction is not effective, use the slot params from the
-     manifest.  These may differ from genesis for values changed by
-     older feature gates (e.g. hashes_per_tick). */
-  return bank->f.slot_params;
+  return reduction_effective ? genesis_params : bank->f.slot_params_default;
 }
 
 /* refresh_vote_account_staked recomputes vote_account_staked from the
@@ -2239,11 +2221,11 @@ init_after_snapshot( fd_replay_tile_t *  ctx,
      and assert that these are consistent with the values from the
      manifest. These assertions match Agave:
      https://github.com/anza-xyz/agave/blob/v4.2/runtime/src/bank.rs#L4839-L4869 */
-  fd_slot_params_t manifest_params = bank->f.slot_params;
+  fd_slot_params_t manifest_params = bank->f.slot_params_default;
   bank->f.slot_params_default      = restore_default_slot_params( bank, ctx->genesis );
-  bank->f.slot_params              = fd_slot_params_at_slot( bank, bank->f.slot );
-  FD_TEST( bank->f.slot_params.ns_per_slot    == manifest_params.ns_per_slot  );
-  FD_TEST( bank->f.slot_params.slots_per_year == manifest_params.slots_per_year );
+  fd_slot_params_t cur             = fd_slot_params_at_slot( bank, bank->f.slot );
+  FD_TEST( cur.ns_per_slot    == manifest_params.ns_per_slot    );
+  FD_TEST( cur.slots_per_year == manifest_params.slots_per_year );
 
   fd_runtime_update_next_leaders( bank, ctx->runtime_stack );
   fd_runtime_update_leaders( bank, ctx->runtime_stack );

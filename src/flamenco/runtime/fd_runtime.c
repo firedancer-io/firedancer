@@ -685,8 +685,6 @@ fd_runtime_process_new_epoch( fd_bank_t *          bank,
 
   fd_compute_and_apply_new_feature_activations( bank, accdb, runtime_stack, capture_ctx );
 
-  bank->f.slot_params = fd_slot_params_at_slot( bank, bank->f.slot );
-
   /* Update the cached warmup/cooldown rate epoch now that features may
      have changed (reduce_stake_warmup_cooldown may have just activated). */
   bank->f.warmup_cooldown_rate_epoch = fd_slot_to_epoch( &bank->f.epoch_schedule,
@@ -894,7 +892,7 @@ fd_runtime_block_execute_prepare( fd_banks_t *         banks,
   if( FD_LIKELY( bank->f.slot ) ) {
     fd_cost_tracker_store_t * cost_tracker_store = fd_bank_cost_tracker( bank );
     fd_cost_tracker_t *       cost_tracker       = fd_cost_tracker_store_pin( cost_tracker_store, bank->cost_tracker_fork_id );
-    fd_cost_tracker_init( cost_tracker, &bank->f.slot_params );
+    fd_cost_tracker_init( cost_tracker );
     fd_cost_tracker_store_unpin( cost_tracker_store, bank->cost_tracker_fork_id );
   }
 
@@ -1553,8 +1551,7 @@ fd_runtime_init_bank_from_genesis( fd_banks_t *         banks,
   fee_rate_governor->burn_percent                  = genesis->fee_rate_governor.burn_percent;
 
   bank->f.max_tick_height                  = genesis->poh.ticks_per_slot * (bank->f.slot + 1);
-  bank->f.slot_params                      = fd_slot_params_from_genesis( genesis );
-  bank->f.slot_params_default              = bank->f.slot_params;
+  bank->f.slot_params_default              = fd_slot_params_from_genesis( genesis );
 
   bank->f.ticks_per_slot = genesis->poh.ticks_per_slot;
   bank->f.genesis_creation_time = genesis->creation_time;
