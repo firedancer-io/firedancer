@@ -155,7 +155,6 @@ fd_sleep_wake_check( fd_sleep_t *            sleep,
 
 #define FD_SLEEP_UNPARK_RING     (0)
 #define FD_SLEEP_UNPARK_DEADLINE (1)
-#define FD_SLEEP_UNPARK_PENDING  (2)
 
 /* FD_SLEEP_WORD( cause ) is what a wake stores in the word: nonzero
    and distinct per cause */

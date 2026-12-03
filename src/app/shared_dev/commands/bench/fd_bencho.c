@@ -7,7 +7,6 @@
 
 #include <stdlib.h>
 
-#define FD_BENCHO_STATE_INIT  0UL
 #define FD_BENCHO_STATE_WAIT  1UL
 #define FD_BENCHO_STATE_READY 2UL
 #define FD_BENCHO_STATE_SENT  3UL
