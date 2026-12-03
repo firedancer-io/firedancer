@@ -542,6 +542,8 @@ struct fd_topo_tile {
       int   dump_block_to_pb;
       int   report_runtime_diffs;
 
+      char  schedule_strategy[ 16 ];
+
       struct {
         int   enabled;
         uchar tip_payment_program_addr[ 32 ];
