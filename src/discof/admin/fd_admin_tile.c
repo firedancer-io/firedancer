@@ -17,14 +17,23 @@ struct fd_admin_tile_ctx {
   ulong             sign_av_keyswitch_cnt;
   fd_sha512_t       sha512[ 1 ];
 
+  ulong replay_in_idx;            /* replay_admin stem in index */
   ulong replay_out_idx;           /* admin_replay stem out index */
   ulong snap_create_slot_idx;     /* adminctl slot of snapshot-create command */
   ulong snap_create_target_slot;  /* requested slot retained until Replay responds */
   ulong snap_create_start_time;   /* command start retained until Replay responds */
 
-  long poll_ticks;
-  long idle_poll_ticks;
-  long deadline_ticks; /* next adminctl poll */
+  ulong                    shred_out_idx;       /* admin_shred stem out index */
+  ulong                    shred_cnt;
+  ulong                    shred_dest_slot_idx; /* adminctl slot held until every shred tile replies */
+  ulong                    shred_dest_ack_cnt;
+  ulong                    shred_dest_result;
+  fd_event_admin_command_t shred_dest_event;    /* command as received, reported on the last acknowledgement */
+
+  ulong skip_cmd;       /* FD_ADMINCTL_CMD_IDLE to poll all commands */
+  long  poll_ticks;
+  long  idle_poll_ticks;
+  long  deadline_ticks; /* next adminctl poll */
 
   int   failover_enabled;      /* failover hands off the identity */
   int   failover_switch;       /* a failover identity switch is in progress */
@@ -134,8 +143,8 @@ unprivileged_init( fd_topo_t const *      topo,
                    fd_topo_tile_t const * tile ) {
   void *                scratch = fd_topo_obj_laddr( topo, tile->tile_obj_id );
   fd_admin_tile_ctx_t * ctx     = (fd_admin_tile_ctx_t *)scratch;
-  ctx->replay_out_idx       = ULONG_MAX;
   ctx->snap_create_slot_idx = ULONG_MAX;
+  ctx->skip_cmd             = FD_ADMINCTL_CMD_IDLE;
   ctx->poll_ticks           = (long)(1e6*fd_tempo_tick_per_ns( NULL )); /* 1ms */
   ctx->idle_poll_ticks      = (long)((double)FD_SLEEP_PARK_CAP_NS*fd_tempo_tick_per_ns( NULL ));
   ctx->deadline_ticks       = 0L;
@@ -149,7 +158,11 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->adminctl = fd_adminctl_join( fd_topo_obj_laddr( topo, adminctl_obj->id ) );
   FD_TEST( ctx->adminctl );
 
-  ctx->replay_out_idx = fd_topo_find_tile_out_link( topo, tile, "admin_replay", 0UL );
+  ctx->replay_in_idx       = fd_topo_find_tile_in_link ( topo, tile, "replay_admin", 0UL );
+  ctx->replay_out_idx      = fd_topo_find_tile_out_link( topo, tile, "admin_replay", 0UL );
+  ctx->shred_out_idx       = fd_topo_find_tile_out_link( topo, tile, "admin_shred",  0UL );
+  ctx->shred_cnt           = 0UL;
+  ctx->shred_dest_slot_idx = ULONG_MAX;
 
   /* The failover bus links exist only when the failover tile does. */
   ctx->failov_out_idx = fd_topo_find_tile_out_link( topo, tile, "admin_failov", 0UL );
@@ -173,15 +186,12 @@ unprivileged_init( fd_topo_t const *      topo,
 
   for( ulong i=0UL; i<tile->in_cnt; i++ ) {
     fd_topo_link_t const * link = &topo->links[ tile->in_link_id[ i ] ];
-    /* The stem numbers only the in links it polls, and we compare its
-       numbers with topology in link indexes, so with failover every in
-       link is polled. */
-    if( FD_UNLIKELY( ctx->failov_in_idx!=ULONG_MAX ) ) FD_TEST( tile->in_link_poll[ i ] );
-    if( FD_UNLIKELY( i==ctx->failov_in_idx ) ) continue;
-    if( FD_UNLIKELY( strcmp( link->name, "replay_admin" ) ) ) {
-      FD_LOG_ERR(( "unexpected input link name %s", link->name ));
-    }
+    FD_TEST( tile->in_link_poll[ i ] ); /* stem and topology input indices must match */
+    if( i==ctx->replay_in_idx || i==ctx->failov_in_idx ) continue;
+    if( FD_UNLIKELY( strcmp( link->name, "shred_admin" ) ) ) FD_LOG_ERR(( "unexpected input link name %s", link->name ));
+    ctx->shred_cnt++;
   }
+  FD_TEST( ctx->shred_cnt==(ctx->shred_out_idx==ULONG_MAX ? 0UL : fd_topo_tile_name_cnt( topo, "shred" )) );
 
   ulong voter_idx = fd_topo_find_tile( topo, "votor", 0UL );
   FD_TEST( voter_idx!=ULONG_MAX );
@@ -1339,6 +1349,59 @@ remove_all_authorized_voters( fd_admin_tile_ctx_t * ctx,
   fd_adminctl_complete( adminctl, slot_idx, FD_ADMINCTL_RESULT_SUCCESS );
 }
 
+static void
+add_shred_destination( fd_admin_tile_ctx_t * ctx,
+                       fd_stem_context_t *   stem,
+                       ulong                 slot_idx,
+                       void const *          data,
+                       ulong                 data_sz ) {
+  fd_adminctl_t * adminctl = ctx->adminctl;
+  fd_event_admin_command_t event = prepare_admin_command( FD_EVENT_ADMIN_COMMAND_TYPE_ADD_SHRED_DESTINATION, data, data_sz );
+
+  if( FD_UNLIKELY( data_sz<sizeof(ulong) ) ) {
+    FD_LOG_WARNING(( "adminctl add-shred-destination payload too small: %lu", data_sz ));
+    report_admin_command( &event, FD_EVENT_ADMIN_COMMAND_RESULT_ABI_SIZE_MISMATCH );
+    fd_adminctl_complete( adminctl, slot_idx, FD_ADMINCTL_RESULT_ABI_SIZE_MISMATCH );
+    return;
+  }
+
+  ulong version = FD_LOAD( ulong, data );
+  if( FD_UNLIKELY( version!=FD_ADMINCTL_ADD_SHRED_DEST_PAYLOAD_VERSION ) ) {
+    FD_LOG_WARNING(( "unsupported adminctl add-shred-destination payload version %lu", version ));
+    report_admin_command( &event, FD_EVENT_ADMIN_COMMAND_RESULT_ABI_VERSION_MISMATCH );
+    fd_adminctl_complete( adminctl, slot_idx, FD_ADMINCTL_RESULT_ABI_VERSION_MISMATCH );
+    return;
+  }
+
+  if( FD_UNLIKELY( data_sz!=sizeof(fd_adminctl_add_shred_dest_t) ) ) {
+    FD_LOG_WARNING(( "unexpected adminctl add-shred-destination payload_sz %lu", data_sz ));
+    report_admin_command( &event, FD_EVENT_ADMIN_COMMAND_RESULT_ABI_SIZE_MISMATCH );
+    fd_adminctl_complete( adminctl, slot_idx, FD_ADMINCTL_RESULT_ABI_SIZE_MISMATCH );
+    return;
+  }
+
+  fd_adminctl_add_shred_dest_t const * req = data;
+  FD_TEST( fd_cstr_printf_check( (char *)event.args_json, sizeof(event.args_json), &event.args_json_len,
+                                 "{\"destination\":\"" FD_IP4_ADDR_FMT ":%hu\",\"retransmit\":%s,\"leader\":%s}",
+                                 FD_IP4_ADDR_FMT_ARGS( req->ip4 ), req->port,
+                                 (req->type & FD_ADMINCTL_SHRED_DEST_TYPE_RETRANSMIT) ? "true" : "false",
+                                 (req->type & FD_ADMINCTL_SHRED_DEST_TYPE_LEADER)     ? "true" : "false" ) );
+
+  if( FD_UNLIKELY( !ctx->shred_cnt ) ) {
+    report_admin_command( &event, FD_EVENT_ADMIN_COMMAND_RESULT_UNSUPPORTED );
+    fd_adminctl_complete( adminctl, slot_idx, FD_ADMINCTL_RESULT_UNSUPPORTED );
+    return;
+  }
+
+  ulong sig = fd_adminctl_shred_dest_sig( req->ip4, req->port, req->type );
+  fd_stem_publish( stem, ctx->shred_out_idx, sig, 0UL, 0UL, 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
+  ctx->skip_cmd            = FD_ADMINCTL_CMD_ADD_SHRED_DEST; /* Shred replies have no request ID. */
+  ctx->shred_dest_slot_idx = slot_idx;
+  ctx->shred_dest_ack_cnt  = 0UL;
+  ctx->shred_dest_result   = FD_ADMINCTL_RESULT_SUCCESS;
+  ctx->shred_dest_event    = event;
+}
+
 static inline long
 next_deadline( fd_admin_tile_ctx_t const * ctx ) {
   return ctx->deadline_ticks;
@@ -1675,7 +1738,9 @@ after_credit( fd_admin_tile_ctx_t * ctx,
   ctx->deadline_ticks = stem->now + fd_long_if( ( ctx->snap_create_slot_idx!=ULONG_MAX || ctx->failover_slot_idx!=ULONG_MAX ), ctx->poll_ticks, ctx->idle_poll_ticks );
 
   ulong cmd_id = FD_ADMINCTL_CMD_IDLE;
-  for( ulong i=0UL; i<FD_ADMINCTL_SLOT_CNT && cmd_id==FD_ADMINCTL_CMD_IDLE; i++ ) cmd_id = fd_adminctl_poll( adminctl, &slot_idx, &payload, &payload_sz );
+  for( ulong i=0UL; i<FD_ADMINCTL_SLOT_CNT && cmd_id==FD_ADMINCTL_CMD_IDLE; i++ ) {
+    cmd_id = fd_adminctl_poll( adminctl, ctx->skip_cmd, &slot_idx, &payload, &payload_sz );
+  }
   switch( cmd_id ) {
     case FD_ADMINCTL_CMD_IDLE:
       break;
@@ -1707,6 +1772,11 @@ after_credit( fd_admin_tile_ctx_t * ctx,
       *charge_busy = 1;
       *opt_poll_in = 0;
       break;
+    case FD_ADMINCTL_CMD_ADD_SHRED_DEST:
+      add_shred_destination( ctx, stem, slot_idx, payload, payload_sz );
+      *charge_busy = 1;
+      *opt_poll_in = 0;
+      break;
     default:
       FD_LOG_WARNING(( "unexpected adminctl cmd %lu", cmd_id ));
       fd_adminctl_complete( adminctl, slot_idx, FD_ADMINCTL_RESULT_UNKNOWN_COMMAND );
@@ -1715,17 +1785,37 @@ after_credit( fd_admin_tile_ctx_t * ctx,
 
 static void
 during_frag( fd_admin_tile_ctx_t * ctx,
-             ulong                 in_idx FD_PARAM_UNUSED,
+             ulong                 in_idx,
              ulong                 seq FD_PARAM_UNUSED,
              ulong                 sig,
-             ulong                 chunk FD_PARAM_UNUSED,
-             ulong                 sz FD_PARAM_UNUSED,
+             ulong                 chunk,
+             ulong                 sz,
              ulong                 ctl ) {
   if( FD_UNLIKELY( in_idx==ctx->failov_in_idx ) ) {
     if( FD_UNLIKELY( chunk<ctx->failov_in_chunk0 || chunk>ctx->failov_in_wmark || sz!=sizeof(fd_failover_bus_msg_t) ) ) {
       FD_LOG_ERR(( "chunk %lu %lu corrupt, not in range [%lu,%lu]", chunk, sz, ctx->failov_in_chunk0, ctx->failov_in_wmark ));
     }
     fd_memcpy( &ctx->failov_in, fd_chunk_to_laddr_const( ctx->failov_in_mem, chunk ), sizeof(fd_failover_bus_msg_t) );
+    return;
+  }
+
+  if( in_idx!=ctx->replay_in_idx ) { /* shred_admin */
+    if( FD_UNLIKELY( ctx->shred_dest_slot_idx==ULONG_MAX ) ) {
+      FD_LOG_ERR(( "unexpected shred add-shred-destination response with no pending adminctl command" ));
+    }
+    if( FD_UNLIKELY( sig==FD_ADD_SHRED_DEST_RESULT_FULL ) ) ctx->shred_dest_result = FD_ADD_SHRED_DEST_RESULT_FULL;
+    ctx->shred_dest_ack_cnt++;
+    if( ctx->shred_dest_ack_cnt==ctx->shred_cnt ) {
+      if( FD_UNLIKELY( ctx->shred_dest_result==FD_ADD_SHRED_DEST_RESULT_FULL ) ) {
+        report_admin_command_custom_result( &ctx->shred_dest_event, "full" );
+      } else {
+        report_admin_command( &ctx->shred_dest_event, FD_EVENT_ADMIN_COMMAND_RESULT_SUCCESS );
+      }
+      fd_adminctl_complete( ctx->adminctl, ctx->shred_dest_slot_idx, ctx->shred_dest_result );
+      ctx->shred_dest_slot_idx = ULONG_MAX;
+      ctx->skip_cmd            = FD_ADMINCTL_CMD_IDLE;
+      ctx->deadline_ticks      = 0L; /* poll for the next command */
+    }
     return;
   }
 

@@ -1,0 +1,2 @@
+$ firedancer add-shred-destination 192.0.2.10:8003 --type both
+[32mNOTICE [0m Shred destination 192.0.2.10:8003 added

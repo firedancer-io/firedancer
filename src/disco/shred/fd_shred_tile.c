@@ -31,6 +31,7 @@
 #include "../../flamenco/gossip/fd_gossip_message.h"
 #include "../../flamenco/runtime/sysvar/fd_sysvar_epoch_schedule.h"
 #include "../../flamenco/runtime/fd_slot_params.h"
+#include "../../discof/admin/fd_adminctl.h"
 #include "../../discof/replay/fd_replay_tile.h"
 #include "../repair/fd_repair_serde.h"
 #if FD_HAS_AVX
@@ -99,10 +100,11 @@
 #define IN_KIND_IPECHO  ( 7UL)
 #define IN_KIND_GOSSIP  ( 8UL)
 #define IN_KIND_ROOTEDR (11UL) /* Alpenglow */
+#define IN_KIND_ADMIN   (12UL)
 
 #define NET_OUT_IDX     1
 #define SIGN_OUT_IDX    2
-#define IN_LINK_MAX     32UL
+#define IN_LINK_MAX     33UL
 
 FD_STATIC_ASSERT( sizeof(fd_entry_batch_meta_t)==56UL, poh_shred_mtu );
 
@@ -244,6 +246,8 @@ typedef struct {
   ulong       repair_out_chunk0;
   ulong       repair_out_wmark;
   ulong       repair_out_chunk;
+
+  ulong       admin_out_idx;
 
   /* Highest slot relayed on turbine, published for rpc
      (getMaxRetransmitSlot).  NULL if rpc is disabled. */
@@ -418,7 +422,7 @@ before_frag( fd_shred_ctx_t * ctx,
     return 1;
   }
 
-  if( FD_UNLIKELY( !ctx->shredder->shred_version ) ) return -1;
+  if( FD_UNLIKELY( !ctx->shredder->shred_version && ctx->in_kind[ in_idx ]!=IN_KIND_ADMIN ) ) return -1;
 
   if( FD_LIKELY( ctx->in_kind[ in_idx ]==IN_KIND_POH ) ) {
     if( FD_UNLIKELY( (fd_disco_poh_sig_pkt_type( sig )==POH_PKT_TYPE_MICROBLOCK) &
@@ -463,6 +467,8 @@ during_frag( fd_shred_ctx_t * ctx,
     fd_memcpy( ctx->shred_buffer, dcache_entry, sz );
     return;
   }
+
+  if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_ADMIN ) ) return;
 
   if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_GOSSIP ) ) {
     if( FD_UNLIKELY( chunk<ctx->in[ in_idx ].chunk0 || chunk>ctx->in[ in_idx ].wmark || sz>sizeof(fd_gossip_update_message_t) ) )
@@ -1013,6 +1019,16 @@ complete_fec_set( fd_shred_ctx_t *         ctx,
   if( FD_LIKELY( !is_leader && set->turbine_shred_rcvd ) ) fan_out( ctx, stem, set, is_leader, 0, tsorig );
 }
 
+static int
+has_shred_destination( fd_shred_dest_weighted_t const * dests,
+                       ulong                            dest_cnt,
+                       uint                             ip4,
+                       ushort                           port ) {
+  for( ulong i=0UL; i<dest_cnt; i++ )
+    if( dests[ i ].ip4==ip4 && dests[ i ].port==port ) return 1;
+  return 0;
+}
+
 static void
 after_frag( fd_shred_ctx_t *    ctx,
             ulong               in_idx,
@@ -1024,7 +1040,6 @@ after_frag( fd_shred_ctx_t *    ctx,
             fd_stem_context_t * stem ) {
   (void)seq;
   (void)sz;
-  (void)tsorig;
 
   if( FD_UNLIKELY( ctx->skip_frag ) ) {
     ctx->metrics->shred_processing_result[ FD_METRICS_ENUM_SHRED_PROCESS_RESULT_V_PARSE_FAILED_IDX ] += (ulong)ctx->parse_failed;
@@ -1033,6 +1048,27 @@ after_frag( fd_shred_ctx_t *    ctx,
       fd_stem_publish( stem, ctx->repair_out_idx, sig, ctx->repair_out_chunk, ctx->shred_buffer_sz, 0UL, 0UL, tspub );
       ctx->repair_out_chunk = fd_dcache_compact_next( ctx->repair_out_chunk, ctx->shred_buffer_sz, ctx->repair_out_chunk0, ctx->repair_out_wmark );
     }
+    return;
+  }
+
+  if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_ADMIN ) ) {
+    uint   ip4  = fd_adminctl_shred_dest_sig_ip4 ( sig );
+    ushort port = fd_adminctl_shred_dest_sig_port( sig );
+    ulong  type = fd_adminctl_shred_dest_sig_type( sig );
+    int add_leader     = (type & FD_ADMINCTL_SHRED_DEST_TYPE_LEADER) &&
+                         !has_shred_destination( ctx->adtl_dests_leader, ctx->adtl_dests_leader_cnt, ip4, port );
+    int add_retransmit = (type & FD_ADMINCTL_SHRED_DEST_TYPE_RETRANSMIT) &&
+                         !has_shred_destination( ctx->adtl_dests_retransmit, ctx->adtl_dests_retransmit_cnt, ip4, port );
+    ulong result = FD_ADMINCTL_RESULT_SUCCESS;
+    if( FD_UNLIKELY( (add_leader     && ctx->adtl_dests_leader_cnt    ==FD_TOPO_ADTL_DESTS_MAX) ||
+                     (add_retransmit && ctx->adtl_dests_retransmit_cnt==FD_TOPO_ADTL_DESTS_MAX) ) ) {
+      result = FD_ADD_SHRED_DEST_RESULT_FULL;
+    } else {
+      fd_shred_dest_weighted_t dest = { .ip4=ip4, .port=port };
+      if( add_leader     ) ctx->adtl_dests_leader    [ ctx->adtl_dests_leader_cnt++     ] = dest;
+      if( add_retransmit ) ctx->adtl_dests_retransmit[ ctx->adtl_dests_retransmit_cnt++ ] = dest;
+    }
+    fd_stem_publish( stem, ctx->admin_out_idx, result, 0UL, 0UL, 0UL, tsorig, fd_frag_meta_ts_comp( fd_tickcount() ) );
     return;
   }
 
@@ -1336,6 +1372,8 @@ unprivileged_init( fd_topo_t const *      topo,
     FD_TEST( ctx->rtx_fseq );
   }
 
+  ctx->admin_out_idx = fd_topo_find_tile_out_link( topo, tile, "shred_admin", ctx->round_robin_id );
+
   ctx->repair_out_idx = fd_topo_find_tile_out_link( topo, tile, "shred_repair", ctx->round_robin_id );
   if( FD_LIKELY( ctx->repair_out_idx!=ULONG_MAX ) ) {
     fd_topo_link_t const * repair_out = &topo->links[ tile->out_link_id[ ctx->repair_out_idx ] ];
@@ -1441,7 +1479,6 @@ unprivileged_init( fd_topo_t const *      topo,
 
   for( ulong i=0UL; i<tile->in_cnt; i++ ) {
     fd_topo_link_t const * link = &topo->links[ tile->in_link_id[ i ] ];
-    fd_topo_wksp_t const * link_wksp = &topo->workspaces[ topo->objs[ link->dcache_obj_id ].wksp_id ];
 
     if( FD_LIKELY(      !strcmp( link->name, "net_shred"    ) ) ) {
       ctx->in_kind[ i ] = IN_KIND_NET;
@@ -1454,11 +1491,14 @@ unprivileged_init( fd_topo_t const *      topo,
     else if( FD_LIKELY( !strcmp( link->name, "ipecho_out"    ) ) ) ctx->in_kind[ i ] = IN_KIND_IPECHO;
     else if( FD_LIKELY( !strcmp( link->name, "replay_slot"   ) ) ) ctx->in_kind[ i ] = IN_KIND_ROOTEDR;
     else if( FD_LIKELY( !strcmp( link->name, "gossip_ciaddr" ) ) ) ctx->in_kind[ i ] = IN_KIND_GOSSIP;
-
+    else if( FD_LIKELY( !strcmp( link->name, "admin_shred"   ) ) ) {
+      FD_TEST( ctx->admin_out_idx!=ULONG_MAX );
+      ctx->in_kind[ i ] = IN_KIND_ADMIN;
+    }
     else FD_LOG_ERR(( "shred tile has unexpected input link %lu %s", i, link->name ));
 
     if( FD_LIKELY( !!link->mtu ) ) {
-      ctx->in[ i ].mem    = link_wksp->wksp;
+      ctx->in[ i ].mem    = topo->workspaces[ topo->objs[ link->dcache_obj_id ].wksp_id ].wksp;
       ctx->in[ i ].chunk0 = fd_dcache_compact_chunk0( ctx->in[ i ].mem, link->dcache );
       ctx->in[ i ].wmark  = fd_dcache_compact_wmark ( ctx->in[ i ].mem, link->dcache, link->mtu );
     }
