@@ -488,6 +488,9 @@ struct fd_replay_tile {
   ulong       leader_tips;
   fd_block_footer_t leader_footer[ 1 ];
 
+  char        leader_user_agent[ FD_BLOCK_FOOTER_USER_AGENT_MAX+1UL ];
+  ulong       leader_user_agent_len;
+
   fd_votor_certed_t votor_final[ 1 ];                                                /* highest finalization, fast over slow at the same slot */
   fd_votor_leader_t votor_leader[ 1 ];                                               /* ParentReady trigger behind next_leader_slot     */
   ulong             votor_parent_ready_slot;                                         /* highest window start certs made ParentReady   */
