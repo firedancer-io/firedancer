@@ -17,7 +17,6 @@
 #define FD_SSPARSE_STATE_ACCOUNT_PADDING        (6)
 #define FD_SSPARSE_STATE_STATUS_CACHE           (7)
 #define FD_SSPARSE_STATE_SCROLL_ACCOUNT_GARBAGE (8)
-#define FD_SSPARSE_STATE_ACCOUNT_BATCH          (9)
 
 fd_ssparse_t *
 fd_ssparse_init( fd_ssparse_t * ssparse ) {

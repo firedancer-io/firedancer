@@ -165,18 +165,6 @@ FD_STATIC_ASSERT( FD_SHRED_BLK_MAX == 16384, check all usages before changing th
 /* 18,268,160 bytes per slot */
 #define FD_SHRED_DATA_PAYLOAD_MAX_PER_SLOT (FD_SHRED_DATA_PAYLOAD_MAX * FD_SHRED_BLK_MAX)
 
-/* Firedancer-specific internal error codes.
-
-   These are not part of the Solana protocol. */
-
-#define FD_SHRED_EBATCH  0x4000 /* End of batch reached (success)
-                                   no more shreds and found FD_SHRED_DATA_FLAG_DATA_COMPLETE */
-#define FD_SHRED_ESLOT   0x8000 /* End of slot reached (success)
-                                   no more shreds and found FD_SHRED_DATA_FLAG_SLOT_COMPLETE */
-#define FD_SHRED_ENOMEM      12 /* Error: Target buffer too small */
-#define FD_SHRED_EINVAL      22 /* Error: Invalid shred data */
-#define FD_SHRED_EPIPE       32 /* Error: Expected data in source buffer, got EOF */
-
 /* Primary shred data structure.
    Relies heavily on packed fields and unaligned memory accesses. */
 struct __attribute__((packed)) fd_shred {

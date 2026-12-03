@@ -273,7 +273,6 @@ iproute_dump_begin( fd_netlink_tile_ctx_t * ctx,
   return FD_FIB_NETLINK_SUCCESS;
 }
 
-#define FD_NETLINK_DUMP_NEXT_DONE     (0)
 #define FD_NETLINK_DUMP_NEXT_ROUTE    (1)
 #define FD_NETLINK_DUMP_NEXT_PROGRESS (2)
 

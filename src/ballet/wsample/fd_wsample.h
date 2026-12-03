@@ -20,9 +20,6 @@
 struct fd_wsample_private;
 typedef struct fd_wsample_private fd_wsample_t;
 
-#define FD_WSAMPLE_RNG_CHACHA20 (0U)
-#define FD_WSAMPLE_RNG_CHACHA8  (1U)
-
 #define FD_WSAMPLE_ALIGN (64UL)
 /* fd_leaders really wants a compile time-compatible footprint... The
    internal count is 1/8 * (9^ceil(log_9(ele_cnt)) - 1) */

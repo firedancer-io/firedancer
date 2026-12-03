@@ -27,7 +27,6 @@
 #define FD_VOTOR_POOL_EVENT_SAFE_TO_NOTAR (1) /* Definition 16, SafeToNotar. PoolEvent::SafeToNotar */
 #define FD_VOTOR_POOL_EVENT_SAFE_TO_SKIP  (2) /* Definition 16, SafeToSkip. PoolEvent::SafeToSkip   */
 #define FD_VOTOR_POOL_EVENT_CERT_CREATED  (3) /* Definition 13. PoolEvent::CertCreated */
-#define FD_VOTOR_POOL_EVENT_STANDSTILL    (4) /* Section 4.1.   PoolEvent::Standstill  */
 
 #define FD_VOTOR_POOL_EVENT_IMPLICITLY_SKIPPED   (5) /* Firedancer only: for other tiles, never routed to fd_votor_loop */
 #define FD_VOTOR_POOL_EVENT_IMPLICITLY_FINALIZED (6) /* Firedancer only: for other tiles, never routed to fd_votor_loop */
