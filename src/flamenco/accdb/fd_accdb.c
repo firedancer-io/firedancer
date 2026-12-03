@@ -2869,7 +2869,7 @@ release_inner( fd_accdb_t * accdb,
     }
 
     fd_accdb_txn_t * txn = txn_pool_acquire( accdb->txn_pool );
-    FD_TEST( txn ); /* sized so it always succeeds */
+    if( FD_UNLIKELY( !txn ) ) FD_LOG_ERR(( "txn pool exhausted, too many account writes across unrooted slots" ));
     txn->acc_pool_idx = acc_idx;
     uint txn_idx = (uint)txn_pool_idx( accdb->txn_pool, txn );
     for(;;) {

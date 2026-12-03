@@ -894,7 +894,7 @@ fd_runtime_block_execute_prepare( fd_banks_t *         banks,
   if( FD_LIKELY( bank->f.slot ) ) {
     fd_cost_tracker_store_t * cost_tracker_store = fd_bank_cost_tracker( bank );
     fd_cost_tracker_t *       cost_tracker       = fd_cost_tracker_store_pin( cost_tracker_store, bank->cost_tracker_fork_id );
-    fd_cost_tracker_init( cost_tracker, &bank->f.slot_params );
+    fd_cost_tracker_init( cost_tracker, &bank->f.features, &bank->f.slot_params, bank->f.slot );
     fd_cost_tracker_store_unpin( cost_tracker_store, bank->cost_tracker_fork_id );
   }
 
