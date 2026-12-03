@@ -287,7 +287,7 @@ during_frag( fd_resolv_ctx_t * ctx,
   }
 }
 
-/* peek_alut reads a single address lookup table from database cache. */
+/* peek_alut reads a single address lookup table from the accounts database. */
 
 static int
 peek_alut( fd_resolv_ctx_t *  ctx,
@@ -335,7 +335,7 @@ refresh_slot_hashes( fd_resolv_ctx_t * ctx ) {
   fd_memcpy( ctx->slot_hashes_data, ctx->alut_data, ctx->slot_hashes_sz );
 }
 
-/* peek_aluts reads address lookup tables from database cache.
+/* peek_aluts reads address lookup tables from the accounts database.
    Gracefully recovers from data races and missing accounts. */
 
 static int

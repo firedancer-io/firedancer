@@ -137,7 +137,7 @@ struct fd_snapmk {
 
   /* snapzp worker threads */
 
-  ulong          zp_cnt; /* [0,zp_cnt] out links are to zp */
+  ulong          zp_cnt; /* [0,zp_cnt) out links are to zp */
   ulong const *  zp_cons_fseq[ SNAPZP_TILE_MAX ];
   atomic_ulong * file_off_p;
   atomic_ulong * appendvec_slot_ticket_p;
@@ -833,7 +833,7 @@ snapmk_done_rename( fd_snapmk_t * ctx ) {
   ctx->state = SNAPMK_STATE_DONE;
 }
 
-/* snapshot_sync_advance requests replay to advance the snapshot sync
+/* snapshot_sync_transition requests accdb to advance the snapshot sync
    state machine. */
 
 static void
@@ -956,7 +956,7 @@ zp_rr_next( fd_snapmk_t * ctx ) {
   return ULONG_MAX;
 }
 
-/* zp_alloc allocates a message payload on snapzp_mk[ out_idx ]. */
+/* zp_alloc allocates a message payload on snapmk_zp[ out_idx ]. */
 
 static inline void *
 zp_alloc( fd_snapmk_t * ctx,

@@ -9,9 +9,9 @@
 
 FD_PROTOTYPES_BEGIN
 
-/* fd_prog_info derives executable info from a program data account.
-   progdata_ro is a handle to the program data account (ownership stays
-   with caller); the loader type is derived from its owner.
+/* fd_prog_info derives executable info from a program or programdata
+   account.  acc is a handle to that account (ownership stays with the
+   caller); the loader type is derived from its owner.
    Populates *out and returns out on success.
    On failure, logs warning and returns NULL. */
 

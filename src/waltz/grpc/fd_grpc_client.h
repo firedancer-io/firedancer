@@ -324,7 +324,7 @@ fd_grpc_client_rxtx_tls( fd_grpc_client_t * client,
    - Client has quota to open a new stream (MAX_CONCURRENT_STREAMS)
    - There is no other request still sending.
    - The message serialized size does not exceed buf_max (set in
-     fd_grpc_client_new())
+     fd_grpc_client_new()) minus the 5-byte gRPC header.
    - rbuf_tx is empty.  (HTTP/2 frames all flushed out to sockets) */
 
 fd_grpc_h2_stream_t *
@@ -351,7 +351,8 @@ fd_grpc_client_request_start(
    - The connection is alive
    - No other send operation is in progress
    - rbuf_tx is empty
-   - The message serialized size does not exceed buf_max */
+   - The message serialized size does not exceed buf_max minus the
+     5-byte gRPC header. */
 
 int
 fd_grpc_client_stream_send_msg(

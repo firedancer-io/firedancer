@@ -382,7 +382,7 @@ poll_rx_socket( fd_sock_tile_t *    ctx,
   if( FD_UNLIKELY( msg_cnt==0 ) ) return 0UL;
 
   /* Only frags published to rx_link may consume rx_link dcache space.
-     Packets that are dropped or redirected leave a hole, so subsequent
+     Packets that are dropped leave a hole, so subsequent
      packets are compacted down to chunk_pub. */
   ulong chunk_pub = link->chunk;
 

@@ -7,7 +7,7 @@
 #include "../../util/archive/fd_tar.h"
 
 /* tango frag type in fd_frag_meta_t::ctl::orig
-   Used by links snapmk_zp, snaprd_mk. */
+   Used by links snapmk_zp, snaprd_out. */
 #define FD_BACKUP_ORIG_START          1  /* mk->zp: start compressing */
 #define FD_BACKUP_ORIG_ACC_CACHE      2  /* mk->zp: pointers to cached account */
 #define FD_BACKUP_ORIG_ACC_DISK       3  /* mk->zp: disk offset to cold account */

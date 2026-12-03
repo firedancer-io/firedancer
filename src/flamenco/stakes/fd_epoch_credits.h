@@ -103,8 +103,7 @@ fd_epoch_credits_store_peek( fd_epoch_credits_store_t const * store,
                              ushort                           fork_id,
                              ulong *                          len );
 
-/* fd_epoch_credits_store_reset resets the epoch credits store.  This
-   is not meant for production use and is for testing only. */
+/* fd_epoch_credits_store_reset resets the epoch credits store. */
 
 void
 fd_epoch_credits_store_reset( fd_epoch_credits_store_t * store );

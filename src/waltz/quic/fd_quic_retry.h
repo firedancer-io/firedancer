@@ -40,9 +40,9 @@ FD_PROTOTYPES_BEGIN
    retry_pseudo_pkt and writes it into retry_integrity_tag.  It is
    infallible.
 
-   fd_quic_retry_integrity_tag_decrypt checks whether a Retry Integrity
+   fd_quic_retry_integrity_tag_verify checks whether a Retry Integrity
    Tag matches the byte range at retry_pseudo_pkt.  It returns
-   FD_QUIC_SUCCESS if the integrity tag is valid, and FD_QUIC_FAILURE
+   FD_QUIC_SUCCESS if the integrity tag is valid, and FD_QUIC_FAILED
    otherwise. */
 
 static inline void
@@ -98,7 +98,7 @@ struct __attribute__((packed)) fd_quic_retry_data {
   /* 0x20 */ ulong  expire_comp;   /* unix_nanos>>22 */
   /* 0x28 */ ulong  rscid;         /* Retry Source Connection ID */
   /* 0x30 */ uchar  odcid[20];     /* Original Destination Connection ID */
-  /* 0x44 */ uchar  odcid_sz;      /* in [1,20] */
+  /* 0x44 */ uchar  odcid_sz;      /* in [0,20] */
   /* 0x45 */
 };
 

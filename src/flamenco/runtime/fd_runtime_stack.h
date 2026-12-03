@@ -36,7 +36,7 @@ union fd_calculated_stake_result {
 };
 typedef union fd_calculated_stake_result fd_calculated_stake_result_t;
 
-/* fd_vote_ele and fd_vote_ele_map are used to temporarily cache
+/* fd_vote_rewards_t and fd_vote_rewards_map_t temporarily cache
    computed fields for vote accounts during epoch boundary stake
    and rewards calculations. */
 

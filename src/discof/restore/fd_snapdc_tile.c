@@ -18,7 +18,8 @@
 /* The snapdc tile is a state machine that decompresses the full and
    optionally incremental snapshot byte stream that it receives from the
    snapld tile.  In the event that the snapshot is already uncompressed,
-   this tile simply copies the stream to the next tile in the pipeline.
+   instance 0 copies the stream to the next tile in the pipeline;
+   the other instances discard it.
 
    Snapdc tiles claim which frames to decompress next using a shared
    counter. */
@@ -31,7 +32,7 @@ struct fd_snapdc_tile {
 
   ulong   tile_idx;
   ulong   frame_idx;         /* frame at the input cursor */
-  ulong   claimed_frame;     /* frame this tile decompresses next, ULONG_MAX until the first data frag of an attempt */
+  ulong   claimed_frame;     /* frame this tile is decompressing, ULONG_MAX when none is claimed */
   ulong * next_frame_ticket; /* shared counter of the next unclaimed frame */
 
   ZSTD_DCtx *     zstd;

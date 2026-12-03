@@ -529,7 +529,7 @@ bzip2/libbzip2 version 1.0.8 of 13 July 2019
 =======================================================================
 
 'src/third_party/blst' contains a subset of the blst library
-(tag v0.3.13).
+(tag v0.3.17).
 
 https://github.com/supranational/blst
 

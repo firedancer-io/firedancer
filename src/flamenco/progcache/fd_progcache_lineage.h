@@ -13,8 +13,8 @@ struct fd_progcache_lineage {
   ulong                  fork_depth;
   fd_progcache_fork_id_t root;
 
-  /* Cache of XIDs on fork */
-  ulong tip_txn_idx; /* ==ULONG_MAX if tip is root */
+  /* Pool index of the tip transaction */
+  ulong tip_txn_idx; /* ==ULONG_MAX if tip is root, cancelled, or unknown */
 };
 
 

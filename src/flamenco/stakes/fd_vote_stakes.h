@@ -226,8 +226,7 @@ fd_vote_stakes_refresh( fd_vote_stakes_t * vote_stakes,
 
 /* fd_vote_stakes_query_t_{1,2,3} look up pubkey in the fork's t-1,
    t-2 or t-3 set and, if ele_out_opt is non-NULL, copy the entry to
-   it.  Only query_t_2 sets the vote state fields.  Returns 1 if the
-   account is in the set, 0 otherwise. */
+   it.  Returns 1 if the account is in the set, 0 otherwise. */
 
 int
 fd_vote_stakes_query_t_1( fd_vote_stakes_t *     vote_stakes,

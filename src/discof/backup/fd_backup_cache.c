@@ -259,9 +259,7 @@ fd_backup_cache_read( fd_backup_cache_t * ctx,
   }
 
   /// STEP 1.
-  ///   Walk the hash chain at acc_map[hash(pubkey)] using the same
-  ///   visibility test as fd_accdb_acquire_inner.  See that function
-  ///   for the detailed safety argument under concurrent prepend.
+  ///   Walk acc_map[hash(pubkey)] to check that acc_idx is still linked.
   ulong chain_idx = fd_backup_accidx_chain( accidx, pubkey->uc );
   uint acc_idx2 = FD_VOLATILE_CONST( accidx->acc_map[ chain_idx ] );
   _Bool found = 0;

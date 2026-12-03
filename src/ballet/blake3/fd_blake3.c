@@ -534,7 +534,7 @@ fd_blake3_append( fd_blake3_t * sha,
     /* If the append isn't large enough to complete the current block,
        buffer these bytes too and return */
 
-    ulong buf_rem = FD_BLAKE3_PRIVATE_BUF_MAX - buf_used; /* In (0,FD_BLAKE3_PRIVATE_BUF_MAX) */
+    ulong buf_rem = FD_BLAKE3_PRIVATE_BUF_MAX - buf_used; /* In [0,FD_BLAKE3_PRIVATE_BUF_MAX) */
     if( FD_UNLIKELY( sz < buf_rem ) ) { /* optimize for large append */
       fd_memcpy( buf + buf_used, data, sz );
       sha->block_sz = buf_used + sz;

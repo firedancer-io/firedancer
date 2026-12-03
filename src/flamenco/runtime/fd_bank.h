@@ -472,8 +472,7 @@ void
 fd_bank_lthash_end_locking_modify( fd_bank_t * bank );
 
 /* fd_banks_stake_delegations_root_query() will return a pointer to the
-   full stake delegations for the current root. This function should
-   only be called on boot. */
+   full stake delegations for the current root. */
 
 fd_stake_delegations_t *
 fd_banks_stake_delegations_root_query( fd_banks_t * banks );
@@ -717,9 +716,9 @@ fd_banks_can_start_bank( fd_banks_t * banks );
    be used with banks that have no children and should only be used in
    testing and fuzzing.  WARNING: This should NOT be used in production.
 
-   This function will memset all non-CoW fields to 0.
-
-   For all CoW fields, we will reset the indices to its parent. */
+   Clears bank->f and restores its migration-slot sentinel.  Resets
+   LtHash and vote-stakes state, renews cost-tracker and epoch-credits
+   forks, and releases stake rewards.  Does not copy parent fields. */
 
 void
 fd_banks_clear_bank( fd_banks_t * banks,

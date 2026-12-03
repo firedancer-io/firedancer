@@ -708,8 +708,8 @@ struct fd_pack_private {
   fd_pack_addr_use_t   * acct_in_use;
 
   /* bitset_{w, rw}_in_use stores a subset of the information in
-     acct_in_use using the compressed set format explained at the top of
-     this file.  rw_in_use stores accounts in use for read or write
+     acct_in_use using the compressed set format explained in
+     fd_pack_bitset.h.  rw_in_use stores accounts in use for read or write
      while w_in_use stores only those in use for write. */
   FD_PACK_BITSET_DECLARE( bitset_rw_in_use );
   FD_PACK_BITSET_DECLARE( bitset_w_in_use  );
@@ -2350,10 +2350,10 @@ fd_pack_schedule_impl( fd_pack_t          * pack,
       continue;
     }
 
-    /* If skip>FD_PACK_MAX_SKIP but not compressed_slot_number, it means
+    /* If skip>FD_PACK_SKIP_CNT but not compressed_slot_number, it means
        it's the compressed slot number of a previous slot.  We don't
        care unless we're going to update the value though, so we don't
-       need to eagerly reset it to FD_PACK_MAX_SKIP.
+       need to eagerly reset it to FD_PACK_SKIP_CNT.
        compressed_slot_number is a ushort, so it's possible for it to
        roll over, but the transaction lifetime is much shorter than
        that, so it won't be a problem. */
@@ -2393,7 +2393,7 @@ fd_pack_schedule_impl( fd_pack_t          * pack,
            x in [2, psc]             x-1
            x where x>psc            psc-1
 
-         Set A=min(x, 5), B=min(A-2, compressed_slot_number-1), and
+         Set A=min(x, psc), B=min(A-2, compressed_slot_number-1), and
          note that compressed_slot_number is in [psc+1, USHORT_MAX].
          Then:
              x                A     A-2          B      B+1

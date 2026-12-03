@@ -67,7 +67,7 @@ fd_sha512_private_batch_avx512( ulong          batch_cnt,
          it is okay to clobber bytes 128:255 if tail_sz only 128, saving
          a nasty branch).  Then we copy any straggler data bytes into
          the tail, terminate the message, and finally record the size of
-         the message in bits at the end as a big endian ulong.  */
+         the message in bits at the end as a 128-bit big endian integer.  */
 
       wwv_st( (ulong *) tail_data,        zero );
       wwv_st( (ulong *)(tail_data+ 64UL), zero );

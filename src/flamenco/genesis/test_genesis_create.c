@@ -173,7 +173,7 @@ main( int     argc,
   FD_TEST( genesis->cluster_type == FD_GENESIS_TYPE_DEVELOPMENT );
 
   /* Verify account count: 4 primordial (faucet, identity, vote, stake)
-     + 16 funded + some builtins.  Just check minimums. */
+     + 16 funded + two Alpenglow accounts.  Just check minimums. */
   FD_TEST( genesis->account_cnt >= 20UL );
 
   /* Verify the vote account is present with correct size */

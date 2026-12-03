@@ -52,7 +52,7 @@ fd_bn254_g1_decompress( uchar       out[64],
 
   /* Point at infinity.
      If the point at infinity flag is set (bit 6), return the point at
-     infinity with no check on coords.
+     infinity after the field-element range check above.
      https://github.com/arkworks-rs/algebra/blob/v0.4.2/ec/src/models/short_weierstrass/mod.rs#L156-L160
   */
   if( is_inf ) {
@@ -128,7 +128,7 @@ fd_bn254_g2_decompress( uchar       out[128],
 
   /* Point at infinity.
      If the point at infinity flag is set (bit 6), return the point at
-     infinity with no check on coords.
+     infinity after the field-element range check above.
      https://github.com/arkworks-rs/algebra/blob/v0.4.2/ec/src/models/short_weierstrass/mod.rs#L156-L160 */
   if( is_inf ) {
     fd_memset( out, 0, 128UL );

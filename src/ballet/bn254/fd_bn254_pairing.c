@@ -57,7 +57,7 @@ fd_bn254_pairing_proj_dbl( fd_bn254_fp12_t *     r,
   fd_bn254_fp_add( x3, x3, x );
   fd_bn254_fp_mul( &r->el[1].el[0].el[0], &r->el[1].el[0].el[0], x3 );
   fd_bn254_fp_mul( &r->el[1].el[0].el[1], &r->el[1].el[0].el[1], x3 );
-  /* el[1][0] = (E−B) */
+  /* el[1][1] = (E−B) */
   fd_bn254_fp2_sub( &r->el[1].el[1], e, b );
   /* el[1][2] = 0 */
   fd_bn254_fp2_set_zero( &r->el[1].el[2] );

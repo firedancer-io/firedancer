@@ -777,7 +777,7 @@ telemetry = true
     # terms of this "max live slots" parameter, and it is set large
     # enough to make the chain impractical to attack.  For example, a
     # value of 2048 means the validator can go without rooting for
-    # around fifteen minutes without needing to start evicting data.
+    # about seven minutes at 200 ms per slot before evicting data.
     #
     # On hitting this limit, the validator will begin evicting less
     # important slots from memory, meaning their state will be lost and

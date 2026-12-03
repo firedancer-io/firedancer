@@ -25,7 +25,7 @@
          fd_pubkey_t const * pubkey  = &frag->pubkey [ i ];
          uint                acc_idx =  frag->acc_idx[ i ];
          if( acc_idx==UINT_MAX ) continue;
-         if( fd_backup_cache_read( ..., pubkey, acc_idx, ... ) ) {
+         if( !fd_backup_cache_read( ..., pubkey, acc_idx, ... ) ) {
            // ... process account ...
          }
        }

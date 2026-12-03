@@ -42,7 +42,7 @@ FD_PROTOTYPES_BEGIN
 
 /* ********    OBJECT LIFECYCLE FUNCTIONS    ******** */
 
-/* fd_epoch_leaders_{align,footprint} describe the required footprint
+/* fd_multi_epoch_leaders_{align,footprint} describe the required footprint
    and alignment of the leader schedule object. They have compile friendly
    versions for static allocation of underlying mem */
 

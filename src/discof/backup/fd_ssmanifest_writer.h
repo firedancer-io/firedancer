@@ -49,8 +49,9 @@ FD_PROTOTYPES_BEGIN
 
 /* fd_ssmanifest_writer_init creates a new snapshot manifest writer.
    leader is the slot leader of bank.  Reads the vote account of every
-   epoch stakes entry from accdb at accdb_fork_id to fill the epoch
-   maps.  acc_data is scratch of at least FD_RUNTIME_ACC_SZ_MAX bytes.
+   epoch stakes entry from t-3 onward at accdb_fork_id to fill the epoch
+   maps; older sets have empty maps.  acc_data is scratch of at least
+   FD_RUNTIME_ACC_SZ_MAX bytes.
    Sets writer->serialized_sz.  Guaranteed to succeed for a valid
    bank. */
 
@@ -72,9 +73,7 @@ fd_ssmanifest_writer_init( fd_ssmanifest_writer_t * writer,
        ulong sz = fd_snap_manifest_serialize( enc, out_buf, sizeof(out_buf) );
        if( !sz ) break;
        fd_io_write( ... ); // write out chunk
-     }
-
-   Produces 1 GiB-ish data for a mainnet snapshot. */
+     } */
 
 #define FD_SSMANIFEST_BUF_MIN (32UL<<20)
 ulong

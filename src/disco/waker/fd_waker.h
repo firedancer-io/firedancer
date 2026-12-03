@@ -18,13 +18,13 @@
 
      client:  if fd_fseq_query( word )==1:
                 fd_fseq_update( word, 0UL );   clear FIRST
-                while( service_fds() );        drain to empty
+                while( service_fds() );        drain available work
                 fd_waker_client_rearm( idx );  rearm LAST
               the rearm MOD re-polls, so readiness that raced the
               drain re-fires: no lost-wake window.
 
-   Inner entries must be level-triggered and drained to empty, or
-   data can strand with no outer readiness. */
+   Inner entries must be level-triggered.  A client may bound its drain;
+   rearming re-polls any readiness left over. */
 
 #include "../../util/fd_util_base.h"
 

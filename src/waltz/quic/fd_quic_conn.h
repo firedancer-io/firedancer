@@ -58,11 +58,9 @@ fd_quic_conn_reason_name( uint reason );
 
 
 struct fd_quic_conn_stream_rx {
-  ulong rx_hi_stream_id;    /* highest RX stream ID sent by peer + 4 */
   ulong rx_sup_stream_id;   /* highest allowed RX stream ID + 4 */
 
   ulong rx_max_data;        /* the limit on the number of bytes the peer is allowed to send to us */
-  ulong rx_tot_data;        /* total of all bytes received across all streams and including implied bytes */
   ulong rx_max_data_ackd;   /* max max_data acked by peer */
 
   ulong rx_max_streams_unidir_ackd; /* value of MAX_STREAMS acked for UNIDIR */

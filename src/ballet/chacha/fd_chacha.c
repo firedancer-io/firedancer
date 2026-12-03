@@ -53,7 +53,7 @@ fd_chacha_block( void *       _block,
   uint block_pre[ 16 ] __attribute__((aligned(32)));
   memcpy( block_pre, block, 64UL );
 
-  /* Run the ChaCha round function 20 times.
+  /* Run rnd2_cnt ChaCha double rounds.
      (Each iteration does a column round and a diagonal round.) */
 
   for( ulong i=0UL; i<rnd2_cnt; i++ ) {

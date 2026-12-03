@@ -28,7 +28,7 @@
 #define FD_PB_ENCODER_DEPTH_MAX (63UL)
 
 /* The pb_encoder class is used to serialize Protobuf messages.  The
-   user calls fd_pb_encode_* with each field, top down. */
+   user calls fd_pb_push_* with each field, top down. */
 
 struct fd_pb_encoder {
 
@@ -149,8 +149,7 @@ fd_pb_lp_open( fd_pb_encoder_t * encoder,
 }
 
 /* fd_pb_lp_close closes the current LEN field (opened with
-   fd_pb_lp_open)  Returns encoder on success and NULL on failure
-   (LEN field exceeds max size). */
+   fd_pb_lp_open).  The payload must fit in a uint.  Returns encoder. */
 
 static FD_FN_UNUSED fd_pb_encoder_t *
 fd_pb_lp_close( fd_pb_encoder_t * encoder ) {
@@ -183,9 +182,8 @@ fd_pb_submsg_open( fd_pb_encoder_t * encoder,
 }
 
 /* fd_pb_submsg_close finishes the encoder's current submessage.  Sets
-   the encoder's current message to the parent message.  Returns
-   encoder on success and NULL on failure (submessage exceeds max msg
-   size). */
+   the encoder's current message to the parent message.  The submessage
+   must fit in a uint.  Returns encoder. */
 
 static inline fd_pb_encoder_t *
 fd_pb_submsg_close( fd_pb_encoder_t * encoder ) {
@@ -214,9 +212,6 @@ fd_pb_submsg_close( fd_pb_encoder_t * encoder ) {
 
    fd_pb_push_{fixed32,fixed64} add an unsigned integer field
    (optimized for very large numbers).
-
-   fd_pb_push_{sfixed32,sfixed64} add a signed integer field
-   (optimized for very small or large numbers).
 
    fd_pb_push_{float,double} add a {32,64} bit precision floating-
    point field.

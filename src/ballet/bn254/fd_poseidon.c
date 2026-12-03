@@ -35,7 +35,7 @@ fd_poseidon_apply_mds( fd_bn254_scalar_t         state[],
                        ulong const               width,
                        fd_bn254_scalar_t const * mds ) {
   fd_bn254_scalar_t x[FD_POSEIDON_MAX_WIDTH+1] = { 0 };
-  /* Vector-matrix multiplication (state vector times mds matrix) */
+  /* Multiply MDS matrix by state vector */
   for( ulong i=0; i<width; i++ ) {
     for( ulong j=0; j<width; j++ ) {
       fd_bn254_scalar_t t[1];

@@ -114,8 +114,9 @@ fd_ssparse_init( fd_ssparse_t * ssparse );
    ssparse points to the parser.  data points to the snapshot stream.
    data_sz is the size of the snapshot stream chunk.  result points to
    fd_ssparse_advance_result_t object.  On success, the contents of the
-   result are populated according to the return result.  result is not
-   populated if the return result is ADVANCE_AGAIN or ADVANCE_ERROR. */
+   result are populated according to the return result.  ADVANCE_AGAIN
+   still sets bytes_consumed; other fields are not populated.  On
+   ADVANCE_ERROR, result is unspecified. */
 int
 fd_ssparse_advance( fd_ssparse_t *                ssparse,
                     uchar const *                 data,

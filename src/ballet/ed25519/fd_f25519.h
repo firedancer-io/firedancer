@@ -60,7 +60,7 @@ fd_f25519_add( fd_f25519_t *       r,
                fd_f25519_t const * a,
                fd_f25519_t const * b );
 
-/* fd_f25519_add computes r = a - b, and returns r. */
+/* fd_f25519_sub computes r = a - b, and returns r. */
 fd_f25519_t *
 fd_f25519_sub( fd_f25519_t *       r,
                fd_f25519_t const * a,
@@ -82,7 +82,7 @@ fd_f25519_sub_nr( fd_f25519_t * r,
                   fd_f25519_t const * a,
                   fd_f25519_t const * b );
 
-/* fd_f25519_add computes r = -a, and returns r. */
+/* fd_f25519_neg computes r = -a, and returns r. */
 fd_f25519_t *
 fd_f25519_neg( fd_f25519_t *       r,
                fd_f25519_t const * a );
@@ -169,7 +169,7 @@ fd_f25519_abs( fd_f25519_t *       r,
   return fd_f25519_if( r, fd_f25519_sgn(a), neg_a, a );
 }
 
-/* fd_f25519_abs sets r = -|a|. */
+/* fd_f25519_neg_abs sets r = -|a|. */
 FD_25519_INLINE fd_f25519_t *
 fd_f25519_neg_abs( fd_f25519_t *       r,
                    fd_f25519_t const * a ) {

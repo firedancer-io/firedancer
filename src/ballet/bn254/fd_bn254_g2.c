@@ -95,8 +95,8 @@ fd_bn254_g2_dbl( fd_bn254_g2_t *       r,
   fd_bn254_fp2_sub( &r->Y, d, &r->X );
   fd_bn254_fp2_mul( &r->Y, e, &r->Y );
   fd_bn254_fp2_add( c, c, c ); /* 2*c */
-  fd_bn254_fp2_add( c, c, c ); /* 4*y */
-  fd_bn254_fp2_add( c, c, c ); /* 8*y */
+  fd_bn254_fp2_add( c, c, c ); /* 4*c */
+  fd_bn254_fp2_add( c, c, c ); /* 8*c */
   fd_bn254_fp2_sub( &r->Y, &r->Y, c );
   return r;
 }
@@ -209,7 +209,7 @@ fd_bn254_g2_add( fd_bn254_g2_t *       r,
 
   /* H = U2-U1 */
   fd_bn254_fp2_sub( h, u2, u1 );
-  /* HH = (2*H)^2 */
+  /* I = (2*H)^2 */
   fd_bn254_fp2_add( i, h, h );
   fd_bn254_fp2_sqr( i, i );
   /* J = H*I */

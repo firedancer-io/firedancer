@@ -264,7 +264,8 @@ typedef struct fd_fec_resolver_spilled fd_fec_resolver_spilled_t;
    reconstructed when returning SHRED_COMPLETES, so for example, after
    returning SHRED_COMPLETES for a FEC set, adding any shred for that
    FEC set will return SHRED_IGNORED, even if that particular shred
-   hadn't been received.
+   hadn't been received.  The completed-set check is bypassed for
+   REPAIR-sourced data shreds, which can complete the set again.
 
    However, if the shred is part of an in progress FEC set but has
    already been received: if source is REPAIR, FEC resolver returns

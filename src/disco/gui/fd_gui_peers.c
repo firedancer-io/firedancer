@@ -1460,7 +1460,7 @@ fd_gui_peers_poll( fd_gui_peers_ctx_t * peers, long now ) {
   if( FD_UNLIKELY( evicted_cnt ) ) {
     fd_gui_peers_printf_wfs_remove( peers, peers->scratch.wfs_peers, evicted_cnt );
     fd_http_server_ws_broadcast( peers->http );
-    return 1; /* preserve STEM_BURST */
+    return 1;
   }
 
   /* update client viewports in a round-robin */
@@ -1504,7 +1504,7 @@ fd_gui_peers_poll( fd_gui_peers_ctx_t * peers, long now ) {
     fd_http_server_ws_broadcast( peers->http );
 
     peers->next_gossip_stats_update_nanos = now + (FD_GUI_PEERS_GOSSIP_STATS_UPDATE_INTERVAL_MILLIS * 1000000L);
-    return 1; /* preserve STEM_BURST */
+    return 1;
   }
 
   return did_work;

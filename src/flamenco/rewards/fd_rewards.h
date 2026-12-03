@@ -76,8 +76,8 @@ fd_rewards_recalculate_partitioned_rewards( fd_bank_t *          bank,
                                             fd_capture_ctx_t *   capture_ctx );
 
 /* fd_distribute_partitioned_epoch_rewards pays out rewards to stake
-   accounts.  Called at the beginning of a few slots per epoch or when
-   partitioned rewards need to be recalculated (rewards windowing).
+   accounts.  Called at the beginning of each non-genesis block; pays
+   the current partition during the distribution window.
 
    Call stack is as follows:
    - distribute_epoch_rewards_in_partition

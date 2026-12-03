@@ -13,8 +13,8 @@
    It wakes on network events, timeouts, file I/O completions, and
    futex wakes (new tango messages).
 
-   Scheduling is event-driven (lazy).  Apart from the initial accept op,
-   every other op is triggered by a completion. */
+   Scheduling is event-driven (lazy).  Completions drive most I/O;
+   the heartbeat also submits shutdowns for idle connections. */
 
 #define _GNU_SOURCE
 #include "fd_snapsv_tile.h"

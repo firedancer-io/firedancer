@@ -155,8 +155,8 @@ struct fd_tpu_reasm {
   uint   depth;       /* mcache depth */
   uint   burst;       /* max concurrent reassemblies */
 
-  uint   head;        /* least recent reassembly */
-  uint   tail;        /* most  recent reassembly */
+  uint   head;        /* most recent reassembly */
+  uint   tail;        /* least recent reassembly */
 
   uint   slot_cnt;
   ushort orig;        /* tango orig */

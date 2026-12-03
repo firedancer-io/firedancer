@@ -1,9 +1,9 @@
 #ifndef HEADER_fd_src_ballet_txn_fd_compact_u16_h
 #define HEADER_fd_src_ballet_txn_fd_compact_u16_h
 
-/* This file declares some utility methods for decoding compact-u16, a variable
-   length encoding format for unsigned 16 bit numbers that Solana transactions
-   use in the wireline format.
+/* This file declares utilities for encoding and decoding compact-u16, a
+   variable length encoding for unsigned 16 bit numbers used in Solana
+   transactions.
    The format is documented at
    https://docs.solana.com/developing/programming-model/transactions#compact-u16-format
    but briefly:
@@ -11,11 +11,7 @@
      [  0x00,    0x80)   (implies [h..p] = 0) ->  0gfedcba                      (1 byte )
      [  0x80,  0x4000)   (implies [o..p] = 0) ->  1gfedcba 0nmlkjih             (2 bytes)
      [0x4000, 0x10000)                        ->  1gfedcba 1nmlkjih 000000po    (3 bytes)
-   Numbers must be encoded with the minimal number of bytes possible.
-
-   This encoding format is filled with sadness, some of which this API
-   reflects.  To limit the sadness, this header is for internal use in fd_txn
-   and not exported more widely. */
+   Numbers must be encoded with the minimal number of bytes possible. */
 
 #include "../fd_ballet_base.h"
 
@@ -85,6 +81,9 @@ fd_cu16_dec( uchar const * buf,
   if( sz ) *result_out = fd_cu16_dec_fixed( buf, sz );
   return sz;
 }
+
+/* fd_cu16_enc writes val to out, which must have room for three bytes.
+   Returns the number of bytes written. */
 
 static inline uint
 fd_cu16_enc( ushort val, uchar * out ) {

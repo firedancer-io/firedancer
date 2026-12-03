@@ -729,7 +729,7 @@ msg_acc_disk( fd_snapzp_t * ctx,
   }
 }
 
-/* msg_acc_disk instructions snapzp to compress a batch of unfragmented
+/* msg_acc_disk_batch instructs snapzp to compress a batch of unfragmented
    accounts that were read from the accdb disk file.  (fast path)  */
 
 static void

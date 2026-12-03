@@ -34,7 +34,7 @@ typedef fd_r43x6_ge_decode_t fd_ed25519_point_decode_t;
 
 FD_PROTOTYPES_BEGIN
 
-/* fd_ed25519_point_set sets r = 0 (point at infinity). */
+/* fd_ed25519_point_set_zero sets r = 0 (point at infinity). */
 FD_25519_INLINE fd_ed25519_point_t *
 fd_ed25519_point_set_zero( fd_ed25519_point_t * r ) {
   FD_R43X6_GE_ZERO( r->P );
@@ -92,7 +92,7 @@ fd_ed25519_point_dbln( fd_ed25519_point_t *       r,
   return r;
 }
 
-/* fd_ed25519_point_sub sets r = -a. */
+/* fd_ed25519_point_neg sets r = -a. */
 FD_25519_INLINE fd_ed25519_point_t *
 fd_ed25519_point_neg( fd_ed25519_point_t *       r,
                       fd_ed25519_point_t const * a ) {
@@ -121,7 +121,7 @@ fd_ed25519_point_eq( fd_ed25519_point_t const * a,
   return FD_R43X6_GE_IS_EQ( a->P, b->P );
 }
 
-/* fd_ed25519_point_eq returns 1 if a == b, 0 otherwise.
+/* fd_ed25519_point_eq_z1 returns 1 if a == b, 0 otherwise.
    b is a point with Z==1, e.g. a decompressed point. */
 FD_25519_INLINE int
 fd_ed25519_point_eq_z1( fd_ed25519_point_t const * a,

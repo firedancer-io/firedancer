@@ -520,8 +520,8 @@ FD_VM_SYSCALL_DECL( sol_get_epoch_rewards_sysvar     );
      FD_VM_SYSCALL_ERR_COMPUTE_BUDGET_EXCEEDED: insufficient compute
      budget.  vm->reg[0] unchanged.  vm->cu==0.
 
-     FD_VM_SYSCALL_ERR_SEGFAULT: bad sysvar_id_vaddr, bad out_vaddr,
-     requested slice outside of sysvar data buffer.  vm->reg[0] unchanged.
+     FD_VM_SYSCALL_ERR_SEGFAULT: bad sysvar_id_vaddr or bad out_vaddr.
+     vm->reg[0] unchanged.
      vm->cu decremented and vm->cu>=0.
 
      FD_VM_SYSCALL_ERR_ABORT: offset+sz overflow.  vm->reg[0] unchanged.
@@ -558,13 +558,11 @@ FD_VM_SYSCALL_DECL( sol_get_sysvar );
 
    Return:
 
-     FD_VM_ERR_SIGCOST: insufficient compute budget.  vm->reg[0] unchanged.
-     vm->cu==0.
+     FD_VM_SYSCALL_ERR_COMPUTE_BUDGET_EXCEEDED: insufficient compute
+     budget.  vm->reg[0] unchanged.  vm->cu==0.
 
-     FD_VM_ERR_SIGSEGV: bad var_addr.  vm->reg[0] unchanged.  vm->cu
+     FD_VM_SYSCALL_ERR_SEGFAULT: bad var_addr.  vm->reg[0] unchanged.  vm->cu
      decremented and vm->cu>=0.
-
-     FD_VM_ERR_ABORT: offset+sz overflow.  vm->reg[0] unchanged.
 
      FD_VM_SUCCESS: success. vm->cu decremented and vm->cu>=0.
       If var_addr == 0, vm->reg[0] is the total active stake on the

@@ -300,7 +300,7 @@ fd_x509_unique_id_valid( uchar const * p,
    fd_x509_name_equal and fd_x509_name_prefix compare: a SEQUENCE of
    non-empty SETs of SEQUENCE { OID, value }, at most FD_X509_RDN_ATV_MAX
    attributes per SET, string values whole in their code unit and at
-   most FD_X509_DN_VALUE_MAX characters.  Parsing rejects any other Name
+   most FD_X509_DN_VALUE_MAX bytes.  Parsing rejects any other Name
    so that a comparison can only fail because two names differ, never
    because one could not be read: an excluded-subtree check that fails
    to compare would otherwise pass the name. */

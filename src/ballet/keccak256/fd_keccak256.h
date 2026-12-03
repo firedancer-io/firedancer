@@ -17,7 +17,7 @@
 
 /* FD_KECCAK256_HASH_SZ describe the size of a KECCAK256 hash in bytes. */
 
-#define FD_KECCAK256_HASH_SZ    (32UL) /* == 2^FD_KECCAK256_LG_HASH_SZ, explicit to workaround compiler limitations */
+#define FD_KECCAK256_HASH_SZ    (32UL)
 
 /* A fd_keccak256_t should be treated as an opaque handle of a keccak256
    calculation state.  (It technically isn't here facilitate compile

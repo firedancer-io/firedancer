@@ -551,7 +551,7 @@ fd_quic_conn_free( fd_quic_t *      quic,
    If called multiple times on the same connection, only the latest
    call will stay in effect. However, it may not take effect if we
    already skipped a keep-alive due to a previous call. 'Undoing' a
-   previous call can be done by passing ULONG_MAX.
+   previous call can be done by passing LONG_MAX.
 
    This function does NOT guarantee that the connection will be closed
    immediately after the given duration. Rather, it just disables keep-alive

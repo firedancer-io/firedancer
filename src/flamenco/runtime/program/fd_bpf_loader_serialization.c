@@ -31,7 +31,7 @@
 /* Add a new memory region to represent the input region. All of the memory
    regions here have sorted virtual addresses. These regions may or may not
    correspond to an account's data region. If it corresponds to metadata,
-   the pubkey for the region will be NULL. */
+   acc_region_meta_idx is ULONG_MAX. */
 static void
 new_input_mem_region( fd_vm_input_region_t * input_mem_regions,
                       uint *                 input_mem_regions_cnt,
@@ -116,8 +116,7 @@ fd_bpf_loader_input_serialize_for_abiv1( fd_exec_instr_ctx_t *     ctx,
                                          ulong *                   instr_data_offset,
                                          ulong *                   account_pointers_offset,
                                          ulong *                   serialized_bytes_written ) {
-  /* Transaction sanitisation limits the number of instruction accounts to
-     FD_TXN_ACCT_ADDR_MAX. */
+  /* Indexed by transaction account index, not instruction account index. */
   uchar  acc_idx_seen[ FD_TXN_ACCT_ADDR_MAX ] = {0};
   ushort dup_acc_idx[ FD_TXN_ACCT_ADDR_MAX ]  = {0};
 
@@ -382,8 +381,7 @@ fd_bpf_loader_input_serialize_for_abiv0( fd_exec_instr_ctx_t *     ctx,
                                          fd_vm_acc_region_meta_t * acc_region_metas,
                                          ulong *                   instr_data_offset,
                                          ulong *                   serialized_bytes_written ) {
-  /* Transaction sanitisation limits the number of instruction accounts to
-     FD_TXN_ACCT_ADDR_MAX. */
+  /* Indexed by transaction account index, not instruction account index. */
   uchar  acc_idx_seen[ FD_TXN_ACCT_ADDR_MAX ] = {0};
   ushort dup_acc_idx[ FD_TXN_ACCT_ADDR_MAX ]  = {0};
 

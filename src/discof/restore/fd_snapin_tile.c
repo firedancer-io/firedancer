@@ -607,7 +607,7 @@ verify_epoch_rewards( fd_snapin_tile_t const *  ctx,
                      rewards->distribution_starting_block_height, rewards->num_partitions ));
     return -1;
   }
-  /* read_stake_history in fd_rewards.c aborts without it */
+  /* recalculate_partitioned_rewards in fd_rewards.c aborts without it */
   if( FD_UNLIKELY( !fd_sysvar_cache_stake_history_is_valid( cache ) ) ) {
     FD_LOG_WARNING(( "EpochRewards sysvar is active but the StakeHistory sysvar account is not present" ));
     return -1;
@@ -1023,10 +1023,10 @@ populate_txncache( fd_snapin_tile_t *                     ctx,
       (b) The blockhash of the bank it referenced.
 
     (b) is trivial to retrieve, as it's in the actual slot_deltas entry
-    in the manifest served by Agave.  But (a) is mildly annoying.  Agave
+    in snapshots/status_cache.  But (a) is mildly annoying.  Agave
     serves slot_deltas based on slot, so we need an additional mapping
     from slot to position in our banks chain.  It turns out we have to
-    go to yet another structure in the manifest to retrieve this, the
+    go to the manifest to retrieve this from the
     ancestors array.  This is just an array of slot values,  so we need
     to sort it, and line it up against our banks chain like so (shown
     for the usual gapless case),

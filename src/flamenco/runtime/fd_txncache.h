@@ -246,6 +246,7 @@ fd_txncache_snapin_stage( fd_txncache_t * tc,
    transaction executed on this child fork is inserted.  The parent fork
    id must be a fork ID previously returned from attach child, which
    must be still valid (the current root bank or a child of it).
+   Pass USHORT_MAX to create the initial root.
 
    It is assumed that there are less than max_live_slots number of
    unrooted (or the active root) banks active prior to calling,

@@ -808,7 +808,7 @@ setup_stake_partitions( fd_bank_t *                    bank,
   fd_epoch_credits_view_fini( epoch_credits_view );
 }
 
-/* Calculate epoch reward and return vote and stake rewards.
+/* Calculate vote and stake rewards from total_rewards.
 
    https://github.com/anza-xyz/agave/blob/cbc8320d35358da14d79ebcada4dfb6756ffac79/runtime/src/bank/partitioned_epoch_rewards/calculation.rs#L273 */
 static void
@@ -1281,7 +1281,7 @@ distribute_epoch_reward_to_stake_acc( fd_bank_t *         bank,
 #define STAKE_REWARD_ACC_BATCH_SZ (32UL)
 
 /* Process reward credits for a partition of rewards.  Store the rewards
-   to AccountsDB, update reward history record and total capitalization
+   to AccountsDB and update total capitalization
    https://github.com/anza-xyz/agave/blob/cbc8320d35358da14d79ebcada4dfb6756ffac79/runtime/src/bank/partitioned_epoch_rewards/distribution.rs#L88 */
 static void
 distribute_epoch_rewards_in_partition( fd_stake_rewards_t *      stake_rewards,
@@ -1414,9 +1414,9 @@ fd_distribute_partitioned_epoch_rewards( fd_bank_t *          bank,
   }
 
   /* The logic in Agave for EpochRewardPhase::Calculation has no direct
-     equivalent in Firedancer, because reward calculation is done
-     eagerly at the epoch boundary, whereas for Agave it's done at the
-     first distribution block.
+     equivalent in Firedancer: we hash reward partitions at the epoch
+     boundary, whereas Agave defers partitioning until the first
+     distribution block.
      https://github.com/anza-xyz/agave/blob/v4.0.0-beta.6/runtime/src/bank/partitioned_epoch_rewards/distribution.rs#L60-L90 */
 
   fd_epoch_schedule_t const * epoch_schedule = &bank->f.epoch_schedule;
@@ -1491,7 +1491,7 @@ fd_begin_partitioned_rewards( fd_bank_t *                    bank,
   /* Once the rewards for vote accounts have been distributed and stake
      account rewards have been calculated, we can now set our epoch
      reward status to be active and we can initialize the epoch rewards
-     sysvar.  This sysvar is then deleted once all of the partitioned
+     sysvar.  This sysvar is marked inactive once all of the partitioned
      stake rewards have been distributed.
 
      The Agave client calculates the partitions for each stake reward
@@ -1521,7 +1521,7 @@ fd_begin_partitioned_rewards( fd_bank_t *                    bank,
 
 /*
     Re-calculates partitioned stake rewards.
-    This updates the slot context's epoch reward status with the recalculated partitioned rewards.
+    This replaces the bank's stake_rewards fork with the recalculated partitions.
 
     Everything the calculation needs survives in the epoch rewards
     sysvar and in the bank, so the partitions can be rebuilt at any

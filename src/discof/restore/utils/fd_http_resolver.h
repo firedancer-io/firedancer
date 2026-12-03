@@ -64,7 +64,8 @@ fd_http_resolver_advance( fd_http_resolver_t *   resolver,
 
 /* fd_http_resolver_next_deadline returns the earliest wallclock at
    which advance has timer work: a resolve times out, a valid peer is
-   due a refresh, or an invalid one a retry.  LONG_MAX if none. */
+   due a refresh, or an invalid one a retry.  Returns 0 if a peer awaits
+   connection, or LONG_MAX if no work is pending. */
 
 long
 fd_http_resolver_next_deadline( fd_http_resolver_t const * resolver );

@@ -191,10 +191,9 @@ FD_STATIC_ASSERT( FD_MAX_TXN_PER_SLOT_CU==(FD_PACK_MAX_COST_PER_BLOCK_UPPER_BOUN
    If opt_allocated_data is non-null, on success it will contain a value
    that depends on FD_PACK_COST_USE_TRUE_ALLOC_BOUND (see above),
    relating to the amount of data (in bytes) this transaction can
-   allocate.  This value is in [0, 20MB].
+   allocate.  This value is in [0, 20 MiB].
 
-   On failure, returns 0 and does not modify the value pointed to by
-   opt_execution_cost, opt_fee, or opt_precompile_sig_cnt. */
+   On failure, returns 0 and leaves all optional outputs untouched. */
 static inline ulong
 fd_pack_compute_cost( fd_txn_t const * txn,
                       uchar    const * payload,
@@ -282,7 +281,7 @@ fd_pack_compute_cost( fd_txn_t const * txn,
        overestimated at 10kB per account, which is fine.
 
        Note: This complexity here is pretty gross, but we need a better
-       bound for allocated_data than 20MB, and this seems to be the best
+       bound for allocated_data than 20 MiB, and this seems to be the best
        way. */
 #define MAX_ALLOC (20UL*1024UL*1024UL) /* mostly to prevent attacker-induced overflow */
 #define DEFAULT_ALLOC (10UL*1024UL)    /* == MAX_PERMITTED_DATA_INCREASE */
@@ -379,7 +378,7 @@ fd_pack_compute_cost( fd_txn_t const * txn,
   if( FD_UNLIKELY( precompile_sig_cnt>16UL ) ) return 0UL;
 
   /* E.g. a transaction can alloc a 10MB account, close it, and repeat
-     many times.  According to the spec, this would count as a 20MB
+     many times.  According to the spec, this would count as a 20 MiB
      allocation. See
      https://github.com/anza-xyz/agave/blob/2a61a3ecd417b0515c0b2f322d0128394f20626b/cost-model/src/cost_model.rs#L317-L318
    */

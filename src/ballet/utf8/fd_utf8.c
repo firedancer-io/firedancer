@@ -107,7 +107,7 @@ check_continuations( wwb_t cur,
 
   /* 2+ byte lead: byte >= C2 (C0,C1 are overlong, never valid)
      3+ byte lead: byte >= E0
-     4  byte lead: byte >= F0 (only F0..F4 valid, but DFA handles that) */
+     4  byte lead: byte >= F0 (only F0..F4 valid; check_special rejects the rest) */
   wwb_t is_2_3_4_lead = wwb_subs( p1, wwb_bcast( 0xC1 ) );
   wwb_t is_3_4_lead   = wwb_subs( p2, wwb_bcast( 0xDF ) );
   wwb_t is_4_lead     = wwb_subs( p3, wwb_bcast( 0xEF ) );

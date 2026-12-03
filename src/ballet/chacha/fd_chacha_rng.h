@@ -118,7 +118,7 @@ fd_chacha_rng_delete( void * shrng );
    return, rng will have the state of a new in-progress calculation).
 
    The param algo is expected to be FD_CHACHA_RNG_ALGO_CHACHA20 or
-   FD_CHACHA_RNG_ALGO_CHACH8. If invalid, it defaults to chacha20.
+   FD_CHACHA_RNG_ALGO_CHACHA8. If invalid, it defaults to chacha20.
 
    Compatible with Rust fn rand_chacha::ChaCha20Rng::from_seed
    https://docs.rs/rand_chacha/latest/rand_chacha/struct.ChaCha20Rng.html#method.from_seed
@@ -211,10 +211,8 @@ fd_chacha_rng_read32( fd_chacha_rng_t * rng,
    analogous to fd_rng_ulong_roll.  Rejection method based using
    fd_chacha_rng_ulong.
 
-   Compatible with Rust type
-   <rand_chacha::ChaCha20Rng as rand::Rng>::gen<rand::distributions::Uniform<u64>>()
-   as of version 0.7.0 of the crate
-   https://docs.rs/rand/latest/rand/distributions/struct.Uniform.html */
+   The cipher and range-mapping mode are selected at initialization;
+   see the rejection-sampling details below. */
 
 static inline ulong
 fd_chacha_rng_ulong_roll( fd_chacha_rng_t * rng,
@@ -289,4 +287,4 @@ fd_chacha_rng_ulong_roll_decreasing( fd_chacha_rng_t * rng,
 
 FD_PROTOTYPES_END
 
-#endif /* HEADER_fd_src_ballet_chacha20_fd_chacha20_rng_h */
+#endif /* HEADER_fd_src_ballet_chacha_fd_chacha_rng_h */

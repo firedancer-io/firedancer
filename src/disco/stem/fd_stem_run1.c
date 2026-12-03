@@ -58,8 +58,8 @@ STEM_(STEM_RUN1_NAME)( ulong                        in_cnt,
   if( FD_UNLIKELY( !scratch ) ) FD_LOG_ERR(( "NULL scratch" ));
   if( FD_UNLIKELY( !fd_ulong_is_aligned( (ulong)scratch, STEM_(scratch_align)() ) ) ) FD_LOG_ERR(( "misaligned scratch" ));
 
-  /* in_backp==1, backp_cnt==0 indicates waiting for initial credits,
-      cleared during first housekeeping if credits available */
+  /* Start in_backp==1, backp_cnt==0 while waiting for initial credits.
+     The flow-control update clears in_backp when credits are available. */
   metric_in_backp  = 1UL;
   metric_backp_cnt = 0UL;
   memset( metric_regime_ticks, 0, sizeof( metric_regime_ticks ) );

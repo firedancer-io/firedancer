@@ -1,40 +1,6 @@
-/* This file declares a family of functions for different widths of
-   binary Merkle trees based on the SHA-256 hash function.  It can be
-   included multiple times to get different widths.  Example:
-
-     #define BMTREE_NAME    bmt
-     #define BMTREE_HASH_SZ 20
-     #include "fd_bmtree_tmpl.c"
-
-   will declare in the current compile unit a header only library
-   with the following APIs:
-
-     // Public node API
-
-     struct __attribute__((aligned(32))) bmt_node {
-       uchar hash[ 32 ]; // Only first 20 bytes are meaningful
-     };
-
-     typedef struct bmt_node bmt_node_t;
-
-     bmt_node_t * bmtree_hash_leaf( bmt_node_t * node, void const * data, ulong data_sz );
-
-     // Public commit API
-
-     struct bmt_commit;
-     typedef struct bmt_commit bmt_commit_t;
-
-     ulong          bmt_commit_align    ( void );
-     ulong          bmt_commit_footprint( void );
-     bmt_commit_t * bmt_commit_init     ( void * mem );
-     ulong          bmt_commit_leaf_cnt ( bmt_commit_t const * bmt );
-     bmt_commit_t * bmt_commit_append   ( bmt_commit_t * bmt, bmt_node_t const * leaf, ulong leaf_cnt );
-     uchar *        bmt_commit_fini     ( bmt_commit_t * bmt );
-
-   See comments below for more details.
-
-   Widths 20 and 32 are used in the Solana protocol.  Specification:
-
+/* Binary Merkle trees using SHA-256, parameterized by hash and prefix
+   sizes.  See fd_bmtree.h for the API.  Solana uses 20- and 32-byte
+   hashes:
    https://github.com/solana-foundation/specs/blob/main/core/merkle-tree.md */
 #include "fd_bmtree.h"
 #include "../sha256/fd_sha256.h"

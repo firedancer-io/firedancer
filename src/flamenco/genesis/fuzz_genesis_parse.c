@@ -65,9 +65,8 @@ LLVMFuzzerTestOneInput( uchar const * data,
   assert( genesis );
   if( !fd_genesis_parse( genesis, data, size ) ) { free( mem ); return 0; }
 
-  /* In the genesis, the only two fields that are not fixed size are the
-     accounts and the built-in accounts.  The offsets and bounds of each
-     of the accounts are checked here. */
+  /* Check the offsets and bounds of the accounts and built-in accounts
+     in the variable-size genesis data. */
   genesis_accounts_check( genesis, data, size );
   free( mem );
   return 0;

@@ -44,8 +44,8 @@ FD_PROTOTYPES_BEGIN
    initializes *opt_err with error information (even if the return code
    was success).
 
-   Note that toml is not interpreted as a cstr -- No terminating zero is
-   fine and so are stray zeros in the middle of the file.
+   toml need not be NUL-terminated.  Raw NUL bytes within toml_sz are
+   rejected.
 
    fd_toml_parse is not hardened against untrusted input. fd_toml_parse
    is not optimized for performance.

@@ -31,7 +31,7 @@
 #define FD_VM_ERR_EMPTY (-6) /* nothing to do */
 #define FD_VM_ERR_IO    (-7) /* input-output error */
 
-/* VM exec error codes:  These are only produced by the VM itself. */
+/* VM execution and validation error codes. */
 
 #define FD_VM_ERR_SIGFPE      (-18) /* divide by zero */
 

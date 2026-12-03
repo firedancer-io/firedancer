@@ -8,7 +8,8 @@
 
    ### Layout
 
-   Each shred is 1228 bytes long.
+   Coding shreds are 1228 bytes long.  Merkle data shreds are 1203 bytes
+   long.  Legacy data shreds may be shorter.
 
       +------------------------+
       | Common Shred Header    | 83 bytes
@@ -27,7 +28,7 @@
       | (Chained merkle root)  | 32 bytes
       +------------------------+
       +------------------------+
-      | Merkle node #0 (root)  | 20 bytes
+      | Merkle proof node #0   | 20 bytes
       +------------------------+
       | Merkle node #1         | 20 bytes
       ..........................
@@ -192,7 +193,7 @@ struct __attribute__((packed)) fd_shred {
   /* Ed25519 signature over the shred
 
      For legacy type shreds, signs over content of the shred structure past this signature field.
-     For merkle type shreds, signs over the first node of the inclusion proof (merkle root). */
+     For merkle type shreds, signs over the derived 32-byte Merkle root, which is not stored in the proof. */
   /* 0x00 */ fd_ed25519_sig_t signature;
 
   /* Shred variant specifier
@@ -226,7 +227,7 @@ struct __attribute__((packed)) fd_shred {
   /* Hash of the genesis version and historical hard forks of the current chain */
   /* 0x4d */ ushort version;
 
-  /* Index into the vector of FEC sets for this slot. For data shreds, fec_set_idx<=idx. */
+  /* Index of the first data shred in this FEC set. For data shreds, fec_set_idx<=idx. */
   /* 0x4f */ uint   fec_set_idx;
 
   union {
@@ -270,7 +271,7 @@ typedef struct fd_shred fd_shred_t;
 FD_PROTOTYPES_BEGIN
 
 /* fd_shred_parse: Parses and validates an untrusted shred stored in
-   bytes buf[i] for i in [0, sz).  sz must be at least FD_SHRED_MIN_SZ bytes.
+   bytes buf[i] for i in [0, sz).
    Allows trailing data.  max_shred_idx is the exclusive upper bound for
    data/parity shred indices within a slot, similar to max_shred_idx in
    fd_fec_resolver.

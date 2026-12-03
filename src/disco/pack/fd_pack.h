@@ -133,8 +133,8 @@ typedef struct fd_pack_private_addr_use_record fd_pack_addr_use_t;
 
 /* The point of this array it to keep a simple heap of the top 5
    writable accounts by cus in a given slot. The top writers heap is
-   constructed and available at the end of a leader slot, after all CUs
-   have been rebated. */
+   constructed by fd_pack_end_block from the costs and rebates received
+   so far; microblocks may still be executing. */
 #define FD_PACK_TOP_WRITERS_CNT (5UL)
 #define FD_PACK_TOP_WRITERS_SORT_BEFORE(writer1,writer2) ( (memcmp( (writer1).key.b, &(uchar[32]){ 0 }, FD_TXN_ACCT_ADDR_SZ ) && (writer1).total_cost>(writer2).total_cost) || !memcmp( (writer2).key.b, &(uchar[32]){ 0 }, FD_TXN_ACCT_ADDR_SZ ))
 

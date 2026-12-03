@@ -37,11 +37,8 @@ struct stake {
 
 typedef struct stake stake_t;
 
-/* NOTE: Since the staked count is known at the time we populate
-   the map, we can treat the pool as an array instead. This means we
-   can bypass the acquire/release model and quickly iterate through the
-   pool when we repopulate the map on every fd_gossip_stakes_update
-   iteration. */
+/* The stake pool is reset and repopulated on each
+   fd_gossip_stakes_update. */
 #define POOL_NAME  stake_pool
 #define POOL_T     stake_t
 #define POOL_IDX_T ulong
@@ -99,7 +96,7 @@ struct fd_gossip_private {
      num_staked*1024 bytes, capped at 5x that amount.  Only
      pull responses are rate-limited; push messages are not. */
   struct {
-    ulong remaining;           /* bytes remaining in budget (signed) */
+    ulong remaining;           /* bytes remaining in budget */
     long last_replenish_nanos; /* last replenish timestamp in nanos  */
   } outbound_budget;
 
@@ -1181,7 +1178,7 @@ tx_ping( fd_gossip_t * gossip,
      form: compute num_keys from the pessimistic KEYS=8 overhead, then
      recompute the tight overhead with the true num_keys.  This always
      converges in one step because the optimal key count is
-     D*ln(2) ≈ 3.32 (where D = ln(p)/ln(1/2^ln2)), far from any
+     E*ln(2) ≈ 3.32 (where E = ln(p)/ln(1/2^ln2)), far from any
      rounding boundary.  For p=0.1 and KEYS=8, num_keys is always 3.
 
      NB: The has_bits(1) + bloom_vec_len(8) are only written when

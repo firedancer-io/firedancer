@@ -648,9 +648,8 @@ struct fd_sched {
   ulong                 footer_ready_bitset[ 1 ];
   ulong                 lthash_ready_bitset[ 1 ];
   ulong                 active_bank_idx; /* Index of the actively replayed block, or ULONG_MAX if no block is
-                                            actively replayed; has to have a transaction to dispatch; staged
-                                            blocks that have no transactions to dispatch are not eligible for
-                                            being active. */
+                                            actively replayed.  May have transactions to dispatch, in-flight
+                                            work, or speculative LtHash work. */
   ulong                 last_active_bank_idx;
   ulong                 staged_bitset;    /* Bit i set if staging lane i is occupied. */
   ulong                 staged_head_bank_idx[ FD_SCHED_MAX_STAGING_LANES ]; /* Head of the linear chain in each staging lane, ignored if bit i is

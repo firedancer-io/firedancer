@@ -50,7 +50,7 @@ fd_ed25519_point_sub( fd_ed25519_point_t *       r,
                       fd_ed25519_point_t const * a,
                       fd_ed25519_point_t const * b );
 
-/* fd_ed25519_point_set sets r = 0 (point at infinity). */
+/* fd_ed25519_point_set_zero sets r = 0 (point at infinity). */
 fd_ed25519_point_t *
 fd_ed25519_point_set_zero( fd_ed25519_point_t * r );
 
@@ -71,7 +71,7 @@ fd_ed25519_point_from( fd_ed25519_point_t * r,
                        fd_f25519_t const *  z,
                        fd_f25519_t const *  t );
 
-/* fd_ed25519_point_sub sets r = -a. */
+/* fd_ed25519_point_neg sets r = -a. */
 fd_ed25519_point_t *
 fd_ed25519_point_neg( fd_ed25519_point_t *       r,
                       fd_ed25519_point_t const * a );
@@ -122,7 +122,7 @@ int
 fd_ed25519_point_eq( fd_ed25519_point_t const * a,
                      fd_ed25519_point_t const * b );
 
-/* fd_ed25519_point_eq returns 1 if a == b, 0 otherwise.
+/* fd_ed25519_point_eq_z1 returns 1 if a == b, 0 otherwise.
    b is a point with Z==1, e.g. a decompressed point. */
 int
 fd_ed25519_point_eq_z1( fd_ed25519_point_t const * a,

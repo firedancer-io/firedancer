@@ -28,7 +28,7 @@ fd_shred_parse( uchar const * const buf,
      header, payload, zero-padding, Merkle root of previous erasure
      batch, Merkle proof, and retransmitter signature.
      Some of these may have 0 size in certain cases.  sz is the sum of
-     all 5, while for data shreds, shred->data.size == header+payload.
+     all six, while for data shreds, shred->data.size == header+payload.
      We'll call the last three section the trailer. */
   ulong header_sz       = fd_shred_header_sz( variant ); /* between 88 and 89 bytes */
   ulong trailer_sz      = fd_shred_merkle_sz( shred->variant )   /* between 0 and 300 bytes */

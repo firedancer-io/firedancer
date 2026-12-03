@@ -549,8 +549,8 @@ struct fd_accdb_shmem_private {
   /* generation is a monotonically increasing counter assigned to each
      fork on creation.  When the root advances past a fork, its pool
      slot (fork_id) is retired and may be recycled by a new fork, making
-     on-disk fork_id values useless for identifying entries from that
-     retired fork.  But generation persists in disk metadata and is never
+     fork_id alone insufficient to identify the retired fork.
+     Generation persists in disk metadata and is never
      recycled.
 
      Any rooted fork is by definition an ancestor of all live forks, so

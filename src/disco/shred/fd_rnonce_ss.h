@@ -51,7 +51,7 @@ fd_rnonce_ss_normal_repair( uint nonce ) { return (int)(nonce>>31); }
       shred_idx_v == shred_idx_c, AND
       rq_time <= rs_time < rq_time + 1.02 seconds.
    When any of these of these conditions is false, it should return 0
-   with high probability, approx (1 - 2^25).
+   with high probability, approx (1 - 2^-25).
 
    And
    1==ss_verify( ss_v, ss_compute( ss_c, 0, slot_c, shred_idx_c, rq_time ), slot_v, shred_idx_v, slot_complete, rs_time )
@@ -61,7 +61,7 @@ fd_rnonce_ss_normal_repair( uint nonce ) { return (int)(nonce>>31); }
       -1 <= floor(slot_v/128) - floor(slot_c/128) <= 0,  which is looser than slot_c - 128 <= slot_v <= slot_c, AND
       rq_time <= rs_time < rq_time + 1.02 seconds.
    When any of these of these conditions is false, it should return 0
-   with high probability, approx (1 - 2^25).
+   with high probability, approx (1 - 2^-25).
 */
 static inline uint
 fd_rnonce_ss_compute( fd_rnonce_ss_t const * ss,

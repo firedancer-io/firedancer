@@ -282,7 +282,7 @@ concurrent algorithms running on different threads.
 ### fd_progcache_verify
 
 Algorithm for verifying data structure integrity issues
-(leaked ref counts, index aliasing, linked list cycles, etc).
+(held write locks, index aliasing, linked list cycles, etc).
 
 ----------------
 

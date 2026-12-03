@@ -21,7 +21,9 @@ struct fd_accdb_svm_update {
 };
 typedef struct fd_accdb_svm_update fd_accdb_svm_update_t;
 
-/* fd_accdb_svm_open_rw starts a system account update. */
+/* fd_accdb_svm_open_rw starts a system account update.  If create is
+   zero and the account has no lamports, releases it before returning
+   and leaves update untouched; do not call close_rw in that case. */
 
 fd_acc_t
 fd_accdb_svm_open_rw( fd_bank_t *             bank,
@@ -30,8 +32,10 @@ fd_accdb_svm_open_rw( fd_bank_t *             bank,
                       fd_pubkey_t const *     pubkey,
                       int                     create );
 
-/* fd_accdb_svm_close_rw ends a system account update.  Updates the bank
-   LtHash and capitalization. */
+/* fd_accdb_svm_close_rw ends a system account update.  Updates bank
+   capitalization and, unless lthash_mode is OOB_SKIP, updates the LtHash
+   or records the account for out-of-band hashing.  The credit, write,
+   and remove helpers below follow the same hashing mode. */
 
 void
 fd_accdb_svm_close_rw( fd_bank_t *             bank,
@@ -41,7 +45,7 @@ fd_accdb_svm_close_rw( fd_bank_t *             bank,
                        fd_accdb_svm_update_t * update );
 
 /* fd_accdb_svm_credit credits an account with lamports.  Updates the
-   account itself, bank LtHash, and bank capitalization.  Creates the
+   account itself and bank capitalization, with hashing as above.  Creates the
    account if it does not exist.  Bypasses rent-exemption rules.
    is_vote_reward indicates the credit is an epoch vote reward (paid to
    the vote account or its inflation collector), which the runtime_reward
@@ -60,8 +64,8 @@ fd_accdb_svm_credit( fd_bank_t *         bank,
    account owner, data, and data_len (always sets data_len to sz, growing
    or shrinking as needed).  Creates the account if it does not exist.
    Mints lamports if account has less than lamports_min balance, otherwise
-   leaves lamports untouched.  Also updates the bank LtHash and bank
-   capitalization.  Bypasses rent-exemption rules.  skip_event_diff
+   leaves lamports untouched.  Also updates bank capitalization, with
+   hashing as above.  Bypasses rent-exemption rules.  skip_event_diff
    keeps the write out of the runtime_block account diffs. */
 
 void
@@ -77,7 +81,7 @@ fd_accdb_svm_write( fd_bank_t *         bank,
                     int                 skip_event_diff );
 
 /* fd_accdb_svm_remove destroys an account and burns all lamports.
-   Updates the account itself, bank LtHash, and bank capitalization.
+   Updates the account itself and bank capitalization, with hashing as above.
    No-op if account does not exist.  Returns the number of lamports
    burned. */
 

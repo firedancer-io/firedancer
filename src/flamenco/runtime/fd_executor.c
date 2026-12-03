@@ -1004,14 +1004,6 @@ fd_instr_stack_push( fd_runtime_t *      runtime,
                      fd_txn_in_t const * txn_in,
                      fd_txn_out_t *      txn_out,
                      fd_instr_info_t *   instr ) {
-  /* Agave keeps a vector of vectors called program_indices that stores the program_id index for each instruction within the transaction.
-     https://github.com/anza-xyz/agave/blob/v2.1.7/svm/src/account_loader.rs#L347-L402
-     If and only if the program_id is the native loader, then the vector for respective specific instruction (account_indices) is empty.
-     https://github.com/anza-xyz/agave/blob/v2.1.7/svm/src/account_loader.rs#L350-L358
-     While trying to push a new instruction onto the instruction stack, if the vector for the respective instruction is empty, Agave throws UnsupportedProgramId
-     https://github.com/anza-xyz/agave/blob/v2.1.7/program-runtime/src/invoke_context.rs#L253-L255
-     The only way for the vector to be empty is if the program_id is the native loader, so we can a program_id check here
-     */
 
   /* https://github.com/anza-xyz/agave/blob/v2.2.0/program-runtime/src/invoke_context.rs#L250-L252 */
   fd_pubkey_t const * program_id_pubkey = NULL;
@@ -1053,11 +1045,8 @@ fd_instr_stack_push( fd_runtime_t *      runtime,
   return fd_txn_ctx_push( runtime, txn_in, txn_out, instr, detect_overflow_early, stack_depth_max );
 }
 
-/* Pops an instruction from the instruction stack. Agave's implementation performs instruction balancing checks every time pop is called,
-   but error codes returned from `pop` are only used if the program's execution was successful. Therefore, we can optimize our code by only
-   checking for unbalanced instructions if the program execution was successful within fd_execute_instr.
-
-   https://github.com/anza-xyz/agave/blob/v2.0.0/program-runtime/src/invoke_context.rs#L293-L298 */
+/* Pops an instruction and checks instruction balance.  The caller only
+   reports a pop error if execution succeeded. */
 int
 fd_instr_stack_pop( fd_runtime_t *          runtime,
                     fd_txn_out_t *          txn_out,
