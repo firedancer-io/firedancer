@@ -2482,6 +2482,13 @@ fd_feature_id_t const ids[] = {
     .implemented               = 1,
     .cleaned_up                = 0 },
 
+  { .index                     = offsetof(fd_features_t, increase_tx_v1_account_lock_limit)>>3,
+    .id                        = {"\x70\x54\x75\xf5\x5d\xdf\x20\xad\x53\xf9\x83\xa6\x42\x58\x2d\xc9\xf7\x2f\x34\x7b\xbd\xaa\xd9\xbe\xf8\x91\x10\x1e\xa8\x1b\xb5\x7d"},
+                                 /* 8ZVMrzG6pPBREHMbHNyrErKJsXA7b1vg9e1iycSooCeY */
+    .name                      = "increase_tx_v1_account_lock_limit",
+    .implemented               = 1,
+    .cleaned_up                = 0 },
+
   { .index = ULONG_MAX }
 };
 
@@ -2815,6 +2822,7 @@ typedef struct fd_feature_id_lookup_entry fd_feature_id_lookup_entry_t;
 #define MAP_PERFECT_314 0x3a5381b36b7bfef7UL, .val = &ids[314]
 #define MAP_PERFECT_315 0xfe63230578b26cf7UL, .val = &ids[315]
 #define MAP_PERFECT_316 0xf9a901739d293e05UL, .val = &ids[316]
+#define MAP_PERFECT_317 0xad20df5df5755470UL, .val = &ids[317]
 
 #include "../../util/tmpl/fd_map_perfect.c"
 
@@ -3142,4 +3150,5 @@ FD_STATIC_ASSERT( offsetof( fd_features_t, pass_input_metadata_in_vm_r3_r5      
 FD_STATIC_ASSERT( offsetof( fd_features_t, single_program_runtime_environment                      )>>3==314UL, layout );
 FD_STATIC_ASSERT( offsetof( fd_features_t, early_instruction_trace_overflow_detection              )>>3==315UL, layout );
 FD_STATIC_ASSERT( offsetof( fd_features_t, enable_sol_multi3                                       )>>3==316UL, layout );
+FD_STATIC_ASSERT( offsetof( fd_features_t, increase_tx_v1_account_lock_limit                       )>>3==317UL, layout );
 FD_STATIC_ASSERT( sizeof( fd_features_t )>>3==FD_FEATURE_ID_CNT, layout );

@@ -567,6 +567,18 @@ def generate_c_header(schemas: List[Schema]) -> str:
             lines.append(f"  {ctype:<{tw}} {decl + ';':<{dw + 1}} /* {desc} */")
         lines += ["};", f"typedef struct fd_event_{s.name} fd_event_{s.name}_t;", ""]
 
+        # Capacity of each bounded fixed array, so producers can assert
+        # against the schema bound rather than a constant that might drift
+        # from it.  Dynamic arrays get theirs below.
+        bounded = [(n, f) for n, f in live(s.fields).items()
+                   if f.max_len is not None and not f.dynamic and not f.variants
+                   and f.chtype in (ClickHouseType.Array, ClickHouseType.Bytes, ClickHouseType.String)]
+        if bounded:
+            up = s.name.upper()
+            for n, f in bounded:
+                lines += [f"#define FD_EVENT_{up}_{n.upper()}_MAX ({f.max_len}UL)"]
+            lines += [""]
+
         # Dynamic-event support: the fixed prefix ends at the first dynamic
         # array member.  On the wire the event is the prefix followed by each
         # dynamic array's used entries (in declaration order), so the fixed

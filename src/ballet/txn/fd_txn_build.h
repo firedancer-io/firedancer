@@ -46,7 +46,7 @@ typedef struct fd_txn_b_instr fd_txn_b_instr_t;
 #define MAP_KEY_HASH(k,s) fd_hash32( (k)->b, (s) )
 #define MAP_NEXT  map_next
 #include "../../util/tmpl/fd_map_chain.c"
-#define FD_TXN_B_ADDR_CHAIN_CNT (2*FD_TXN_ACCT_ADDR_MAX)
+#define FD_TXN_B_ADDR_CHAIN_CNT (2*FD_TXN_ACCT_ADDR_MAX_V0)
 #define FD_TXN_B_ADDR_MAP_SZ    (sizeof(fd_txn_b_addr_map_t) + FD_TXN_B_ADDR_CHAIN_CNT)
 
 struct fd_txn_builder {
@@ -67,13 +67,13 @@ struct fd_txn_builder {
   uchar            instr_cnt;
 
   /* Transaction Accounts */
-  fd_txn_b_acct_t acct    [ FD_TXN_ACCT_ADDR_MAX ];
-  uchar           acct_map[ FD_TXN_ACCT_ADDR_MAX ];
-  uchar           acct_rev[ FD_TXN_ACCT_ADDR_MAX ];
+  fd_txn_b_acct_t acct    [ FD_TXN_ACCT_ADDR_MAX_V0 ];
+  uchar           acct_map[ FD_TXN_ACCT_ADDR_MAX_V0 ];
+  uchar           acct_rev[ FD_TXN_ACCT_ADDR_MAX_V0 ];
   uchar           acct_cnt;
 
   /* Instruction Account Pool */
-  uchar instr_acct[ FD_TXN_ACCT_ADDR_MAX ];
+  uchar instr_acct[ FD_TXN_ACCT_ADDR_MAX_V0 ];
   uchar instr_acct_cnt;
 
   /* Address Hash Map */

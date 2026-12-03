@@ -374,8 +374,13 @@ fd_executor_check_status_cache( fd_txncache_t *     status_cache,
 
 /* https://github.com/anza-xyz/agave/blob/v2.0.9/runtime/src/bank.rs#L3239-L3251 */
 static inline ulong
-get_transaction_account_lock_limit( void ) {
-  return 64UL;
+get_transaction_account_lock_limit( fd_bank_t *      bank,
+                                    fd_txn_t const * txn ) {
+  if( txn->transaction_version==FD_TXN_V1 &&
+      FD_FEATURE_ACTIVE_BANK( bank, increase_tx_v1_account_lock_limit ) ) {
+    return MAX_TX_ACCOUNT_LOCKS;
+  }
+  return MAX_TX_ACCOUNT_LOCKS_V0;
 }
 
 /* https://github.com/anza-xyz/agave/blob/v2.3.1/runtime/src/bank/check_transactions.rs#L61-L75 */
@@ -755,10 +760,12 @@ fd_executor_load_transaction_accounts( fd_bank_t *         bank,
 
 /* https://github.com/anza-xyz/agave/blob/838c1952595809a31520ff1603a13f2c9123aa51/accounts-db/src/account_locks.rs#L118 */
 int
-fd_executor_validate_account_locks( fd_txn_out_t const * txn_out ) {
+fd_executor_validate_account_locks( fd_bank_t *          bank,
+                                    fd_txn_in_t const *  txn_in,
+                                    fd_txn_out_t const * txn_out ) {
   /* Ensure the number of account keys does not exceed the transaction lock limit
      https://github.com/anza-xyz/agave/blob/v2.2.17/accounts-db/src/account_locks.rs#L121 */
-  ulong tx_account_lock_limit = get_transaction_account_lock_limit();
+  ulong tx_account_lock_limit = get_transaction_account_lock_limit( bank, TXN( txn_in->txn ) );
   if( FD_UNLIKELY( txn_out->accounts.cnt>tx_account_lock_limit ) ) {
     return FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS;
   }
@@ -1338,7 +1345,7 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
 
   /* Validate account locks before acquiring; the accdb acquire
      hard-asserts the lock count is within bounds. */
-  err = fd_executor_validate_account_locks( txn_out );
+  err = fd_executor_validate_account_locks( bank, txn_in, txn_out );
   if( FD_UNLIKELY( err!=FD_RUNTIME_EXECUTE_SUCCESS ) ) return err;
 
   /* If the transaction will fail, only acquire the fee payer and the

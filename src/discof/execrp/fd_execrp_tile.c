@@ -219,7 +219,7 @@ publish_txn_finalized_msg( fd_execrp_tile_t *  ctx,
     ulong acct_addr_cnt     = txn->acct_addr_cnt;
     ulong adtl_writable_cnt = txn->addr_table_adtl_writable_cnt;
     if( FD_LIKELY( ctx->txn_out.accounts.cnt>=acct_addr_cnt+adtl_writable_cnt ) ) {
-      FD_TEST( adtl_writable_cnt<=FD_TXN_ACCT_ADDR_MAX-1UL );
+      FD_TEST( adtl_writable_cnt<=FD_TXN_ALT_ADDR_MAX );
       fd_memcpy( ctx->result->alt_writable, &ctx->txn_out.accounts.keys[ acct_addr_cnt ], adtl_writable_cnt*sizeof(fd_pubkey_t) );
       alt_writable_cnt = adtl_writable_cnt;
     }

@@ -24,7 +24,7 @@ LLVMFuzzerInitialize( int  *   argc,
 int
 LLVMFuzzerTestOneInput( uchar const * data,
                         ulong         size ) {
-  if( FD_UNLIKELY( size>=1232UL ) ) return -1;
+  if( FD_UNLIKELY( size>FD_TXN_MTU ) ) return -1;
 
   uchar __attribute__((aligned((alignof(fd_txn_t))))) txn_buf[ FD_TXN_MAX_SZ ];
   fd_txn_parse_counters_t counters = {0};

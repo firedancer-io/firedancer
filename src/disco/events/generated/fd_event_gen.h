@@ -32,6 +32,9 @@ struct fd_event_signed_vote {
 };
 typedef struct fd_event_signed_vote fd_event_signed_vote_t;
 
+#define FD_EVENT_SIGNED_VOTE_SIGNED_TXN_MAX (1232UL)
+#define FD_EVENT_SIGNED_VOTE_TOWER_MAX (31UL)
+
 /* Worst-case encoded size of a signed_vote event (envelope + Event
    submsg + inner submsg + all fields, padded for encoder slack). */
 #define FD_EVENT_SIGNED_VOTE_BUF_MAX (2780UL)
@@ -273,20 +276,25 @@ struct fd_event_runtime_txn {
   uint                                 cost_programs_execution;           /* Cost-tracker programs-execution cost */
   uint                                 cost_loaded_accounts_data_size;    /* Cost-tracker loaded-accounts-data-size cost */
   ulong                                cost_allocated_accounts_data_size; /* Allocated accounts data size from the cost tracker */
-  fd_event_runtime_txn_account_diffs_t account_diffs[ 64UL ];             /* Per-account diffs for writable accounts that were modified */
-  ulong                                account_diffs_cnt;                 /* Number of account_diffs entries (<= 64) */
-  uchar                                writable_accounts[ 64UL ][ 32UL ]; /* Every account the transaction locked as writable */
-  ulong                                writable_accounts_cnt;             /* Number of writable_accounts entries (<= 64) */
-  uchar                                readonly_accounts[ 64UL ][ 32UL ]; /* Every account the transaction locked as readonly, in account-order */
-  ulong                                readonly_accounts_cnt;             /* Number of readonly_accounts entries (<= 64) */
+  fd_event_runtime_txn_account_diffs_t account_diffs[ 96UL ];             /* Per-account diffs for writable accounts that were modified */
+  ulong                                account_diffs_cnt;                 /* Number of account_diffs entries (<= 96) */
+  uchar                                writable_accounts[ 96UL ][ 32UL ]; /* Every account the transaction locked as writable */
+  ulong                                writable_accounts_cnt;             /* Number of writable_accounts entries (<= 96) */
+  uchar                                readonly_accounts[ 96UL ][ 32UL ]; /* Every account the transaction locked as readonly, in account-order */
+  ulong                                readonly_accounts_cnt;             /* Number of readonly_accounts entries (<= 96) */
   uchar                                program_ids[ 64UL ][ 32UL ];       /* Distinct program pubkeys invoked at the top level of this transaction */
   ulong                                program_ids_cnt;                   /* Number of program_ids entries (<= 64) */
 };
 typedef struct fd_event_runtime_txn fd_event_runtime_txn_t;
 
+#define FD_EVENT_RUNTIME_TXN_ACCOUNT_DIFFS_MAX (96UL)
+#define FD_EVENT_RUNTIME_TXN_WRITABLE_ACCOUNTS_MAX (96UL)
+#define FD_EVENT_RUNTIME_TXN_READONLY_ACCOUNTS_MAX (96UL)
+#define FD_EVENT_RUNTIME_TXN_PROGRAM_IDS_MAX (64UL)
+
 /* Worst-case encoded size of a runtime_txn event (envelope + Event
    submsg + inner submsg + all fields, padded for encoder slack). */
-#define FD_EVENT_RUNTIME_TXN_BUF_MAX (23243UL)
+#define FD_EVENT_RUNTIME_TXN_BUF_MAX (33163UL)
 
 /* Why the block was ruled invalid; not_dead otherwise. Blocks this validator produced are never dead: they do not go through replay's block checks. A block invalid for several independent reasons records the first one detected locally, which can differ across validators for the same block. */
 #define FD_EVENT_BLOCK_COMPLETED_DEAD_REASON_NOT_DEAD                    (1) /* Not ruled invalid. */
@@ -511,6 +519,9 @@ struct fd_event_snapshot_created {
 };
 typedef struct fd_event_snapshot_created fd_event_snapshot_created_t;
 
+#define FD_EVENT_SNAPSHOT_CREATED_FILENAME_MAX (128UL)
+#define FD_EVENT_SNAPSHOT_CREATED_BANK_ACCOUNTS_LTHASH_MAX (2048UL)
+
 /* Worst-case encoded size of a snapshot_created event (envelope + Event
    submsg + inner submsg + all fields, padded for encoder slack). */
 #define FD_EVENT_SNAPSHOT_CREATED_BUF_MAX (2799UL)
@@ -546,6 +557,9 @@ struct fd_event_admin_command {
   ulong args_json_len;         /* Length of args_json (<= 256) */
 };
 typedef struct fd_event_admin_command fd_event_admin_command_t;
+
+#define FD_EVENT_ADMIN_COMMAND_CUSTOM_RESULT_MAX (64UL)
+#define FD_EVENT_ADMIN_COMMAND_ARGS_JSON_MAX (256UL)
 
 /* Worst-case encoded size of a admin_command event (envelope + Event
    submsg + inner submsg + all fields, padded for encoder slack). */
@@ -640,6 +654,12 @@ struct fd_event_runtime_block {
   ulong                                              fec_merkle_roots_cnt;                /* Number of fec_merkle_roots entries (<= 512) */
 };
 typedef struct fd_event_runtime_block fd_event_runtime_block_t;
+
+#define FD_EVENT_RUNTIME_BLOCK_RECENT_BLOCKHASHES_MAX (151UL)
+#define FD_EVENT_RUNTIME_BLOCK_RECENT_BLOCKHASHES_SYSVAR_MAX (150UL)
+#define FD_EVENT_RUNTIME_BLOCK_SYSVAR_DIFFS_MAX (16UL)
+#define FD_EVENT_RUNTIME_BLOCK_OTHER_DIFFS_MAX (32UL)
+#define FD_EVENT_RUNTIME_BLOCK_FEC_MERKLE_ROOTS_MAX (512UL)
 
 /* Worst-case encoded size of a runtime_block event (envelope + Event
    submsg + inner submsg + all fields, padded for encoder slack). */
@@ -768,6 +788,8 @@ struct fd_event_runtime_epoch {
   ulong                                          vat_burn_per_vote_account;           /* Lamports burned from every admitted vote account at this boundary (SIMD-0357 VAT; alpenglow only, 0 otherwise). The burned set is exactly this boundary's runtime_vote_account rows, so the aggregate burned is this value times that row count. The debits are not emitted as account diffs, and the incinerator credit is not observable in runtime_block.other_diffs either: the incinerator is drained to zero later in the same block by fd_runtime_freeze, so its coalesced diff is 0 -> 0 */
 };
 typedef struct fd_event_runtime_epoch fd_event_runtime_epoch_t;
+
+#define FD_EVENT_RUNTIME_EPOCH_FEATURE_ACTIVATIONS_MAX (16UL)
 
 /* Worst-case encoded size of a runtime_epoch event (envelope + Event
    submsg + inner submsg + all fields, padded for encoder slack). */
@@ -928,6 +950,9 @@ struct fd_event_alpenglow_cert {
   fd_event_alpenglow_cert_broadcast_to_t broadcast_to[ 2000UL ];   /* Who we sent the cert to, indexed by rank like voters: identity and address at each rank, all zeros where we did not send (only if our_cert, empty otherwise). (dynamic: stored at end, shipped at used length) */
 };
 typedef struct fd_event_alpenglow_cert fd_event_alpenglow_cert_t;
+
+#define FD_EVENT_ALPENGLOW_CERT_VOTERS_MAX (250UL)
+#define FD_EVENT_ALPENGLOW_CERT_FALLBACK_VOTERS_MAX (250UL)
 
 #define FD_EVENT_ALPENGLOW_CERT_PREFIX_SZ (offsetof(fd_event_alpenglow_cert_t, broadcast_to))
 
