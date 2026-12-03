@@ -30,7 +30,7 @@
 #define IN_KIND_REPLAY       (4UL)
 
 /* Minimum time between microblocks per execle.  Zero disables pacing. */
-#define MICROBLOCK_DURATION_NS  (0L)
+#define MICROBLOCK_DURATION_NS  (2000L) /* skip the fseq read until an execle can plausibly be done */
 
 /* There are 151 accepted blockhashes.  The execle tile does the final
    check, but making this as precise as possible limits spam.  When we
@@ -737,7 +737,7 @@ publish_microblock( fd_pack_ctx_t *     ctx,
 static inline void
 after_credit( fd_pack_ctx_t *     ctx,
               fd_stem_context_t * stem,
-              int *               opt_poll_in FD_PARAM_UNUSED,
+              int *               opt_poll_in,
               int *               charge_busy ) {
   if( FD_UNLIKELY( (ctx->skip_cnt--)>0L ) ) return; /* It would take ages for this to hit LONG_MIN */
 
@@ -1006,6 +1006,12 @@ after_credit( fd_pack_ctx_t *     ctx,
       pacing_execle_cnt = (int)fd_ulong_min( fd_pack_pacing_enabled_bank_cnt( ctx->pacer, now2 ), execle_cnt );
     } else break;
   }
+
+  /* Drain a backlog before taking in more, while it drains (something
+     was scheduled or an execle is still busy), and unless an
+     initializer bundle waits on its rebate, which arrives on an in. */
+  int draining = any_scheduled || ctx->execle_idle_bitset!=fd_ulong_mask_lsb( (int)execle_cnt );
+  if( FD_LIKELY( draining && fd_pack_avail_txn_cnt( ctx->pack )>64UL && !fd_pack_initializer_bundle_pending( ctx->pack ) ) ) *opt_poll_in = 0;
 
   update_metric_state( ctx, now, FD_PACK_METRIC_STATE_EXECLES,     any_ready     );
   update_metric_state( ctx, now, FD_PACK_METRIC_STATE_MICROBLOCKS, any_scheduled );
@@ -1754,8 +1760,9 @@ populate_allowed_fds( fd_topo_t const *      topo,
 }
 
 #define STEM_BURST (2UL)
+#define STEM_STICKY_POLL_MAX (4UL)
 
-#define STEM_LAZY  (128L*3000L)
+#define STEM_LAZY  (32000L)
 
 #define STEM_CALLBACK_CONTEXT_TYPE  fd_pack_ctx_t
 #define STEM_CALLBACK_CONTEXT_ALIGN alignof(fd_pack_ctx_t)
