@@ -17,6 +17,10 @@ telemetry = false
         enabled = true
     [tiles.gui]
         enabled = false
+    [tiles.repair]
+        slot_max = 256
+[consensus]
+    max_unfinalized_slots = 256
 [runtime]
     max_live_slots = 256
     transaction_cache_size_mib = 3072
