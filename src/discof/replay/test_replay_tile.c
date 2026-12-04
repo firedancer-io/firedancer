@@ -283,19 +283,6 @@ mock_runtime_block_execute_prepare_fn( fd_banks_t *         banks FD_PARAM_UNUSE
 #define fd_accdb_attach_child                mock_accdb_attach_child_fn
 static int   mock_accdb_still_loading;
 #define fd_accdb_snapshot_still_loading(a)   ( (a) ? (fd_accdb_snapshot_still_loading)(a) : mock_accdb_still_loading )
-static int   mock_accdb_load_written;
-static int   mock_accdb_requests_pending;
-static ulong mock_accdb_root;                 /* the applied root */
-static ulong mock_accdb_root_cnt;
-static ulong mock_accdb_root_fork[ 2 ];       /* forks rooted, in order */
-static ulong mock_accdb_root_load_end_cnt[ 2 ]; /* load_end calls seen at each root */
-static ulong mock_accdb_load_end_cnt;
-#define fd_accdb_snapshot_load_written(a)    ( (a) ? (fd_accdb_snapshot_load_written)(a) : mock_accdb_load_written )
-#define fd_accdb_requests_pending(a)         ( (a) ? (fd_accdb_requests_pending)(a) : mock_accdb_requests_pending )
-#define fd_accdb_fork_parent(a,f)            ( (a) ? (fd_accdb_fork_parent)(a,f) : (fd_accdb_fork_id_t){ .val=(ushort)( (f).val-1 ) } )
-#define fd_accdb_root_fork_id(a)             ( (a) ? (fd_accdb_root_fork_id)(a) : (fd_accdb_fork_id_t){ .val=(ushort)mock_accdb_root } )
-#define fd_accdb_advance_root(a,f)           do { if( (a) ) (fd_accdb_advance_root)(a,f); else { mock_accdb_root_fork[ mock_accdb_root_cnt&1UL ] = (f).val; mock_accdb_root_load_end_cnt[ mock_accdb_root_cnt&1UL ] = mock_accdb_load_end_cnt; mock_accdb_root_cnt++; } } while(0)
-#define fd_accdb_snapshot_load_end(a)        do { if( (a) ) (fd_accdb_snapshot_load_end)(a); else { mock_accdb_load_end_cnt++; mock_accdb_load_written = mock_accdb_still_loading = 0; } } while(0)
 #define fd_txncache_cancel_fork(tc,f)        ((void)(tc),(void)(f))
 #define fd_progcache_cancel_fork(c,f)        ((void)(c),(void)(f))
 #define fd_accdb_purge(a,f)                  ((void)(a),(void)(f))
@@ -315,9 +302,10 @@ static ulong mock_accdb_load_end_cnt;
 #define fd_multi_epoch_leaders_epoch_msg_init(m,msg) do { if( !mock_snapshot_boot ) (fd_multi_epoch_leaders_epoch_msg_init)(m,msg); } while(0)
 #define fd_multi_epoch_leaders_epoch_msg_fini(m)     do { if( !mock_snapshot_boot ) (fd_multi_epoch_leaders_epoch_msg_fini)(m); } while(0)
 #define fd_progcache_reset(cache)                    do { if( !mock_snapshot_boot ) (fd_progcache_reset)(cache); } while(0)
-#define fd_sysvar_stake_history_read(a,f,d,v) (mock_snapshot_boot ? NULL : (fd_sysvar_stake_history_read)(a,f,d,v))
+#define fd_sysvar_stake_history_read(a,f,d,v) ((mock_snapshot_boot||!(a)) ? NULL : (fd_sysvar_stake_history_read)(a,f,d,v))
+#define fd_stake_delegations_refresh(d,e,h,w,r)       do { if( !mock_snapshot_boot ) (fd_stake_delegations_refresh)(d,e,h,w,r); } while(0)
 #define fd_vote_stakes_refresh(v,f,a,i)              do { if( !mock_snapshot_boot ) (fd_vote_stakes_refresh)(v,f,a,i); } while(0)
-#define fd_rewards_recalculate_partitioned_rewards(k,a,s,c) do { if( !mock_snapshot_boot ) (fd_rewards_recalculate_partitioned_rewards)(k,a,s,c); } while(0)
+#define fd_rewards_recalculate_partitioned_rewards(k,a,s,c) do { if( !mock_snapshot_boot && (a) ) (fd_rewards_recalculate_partitioned_rewards)(k,a,s,c); } while(0)
 #define fd_accdb_lamports(a,i,p) (mock_snapshot_boot ? 0UL : (fd_accdb_lamports)(a,i,p))
 /* The epoch rewards sysvar says whether a payout is running. */
 static int mock_epoch_rewards_active;
@@ -1471,6 +1459,12 @@ test_snapshot_intervals_use_block_height( void ) {
   FD_TEST( !snapshot_due_for_root( ctx, 99998UL, 250000UL, 99999UL, 99999UL, &incremental, &height ) );
   FD_TEST( !incremental );
   FD_TEST( ctx->snapmk.next_full_block_height==100000UL );
+
+  /* No snapshot is made while the snapshots behind a fast boot stream
+     load. */
+  ctx->snapshots_loading = 1;
+  FD_TEST( !snapshot_due_for_root( ctx, 99999UL, 250001UL, 100000UL, 100000UL, &incremental, &height ) );
+  ctx->snapshots_loading = 0;
 
   FD_TEST( snapshot_due_for_root( ctx, 99999UL, 250001UL, 100000UL, 100000UL, &incremental, &height ) );
   FD_TEST( !incremental && height==100000UL );
@@ -2778,12 +2772,12 @@ test_root_from_footer( fd_wksp_t * wksp ) {
   FD_LOG_NOTICE(( "pass: test_root_from_footer" ));
 }
 
-/* The root does not advance while the snapshots behind a fast boot
-   stream are still loading.  Serving a stream returns right after the
-   identity vote check, before the accdb root moves. */
+/* Serving a stream returns right after the identity vote check, before
+   the accdb root moves.  The snapshots behind a fast boot stream do
+   not hold the root while they load. */
 
 static void
-test_root_waits_for_snapshots( fd_wksp_t * wksp ) {
+test_root_waits_for_stream( fd_wksp_t * wksp ) {
   static fd_replay_tile_t ctx[ 1 ];
   fd_hash_t root_id = { .ul = { 100UL } };
   fd_hash_t id1     = { .ul = { 201UL } };
@@ -2797,11 +2791,9 @@ test_root_waits_for_snapshots( fd_wksp_t * wksp ) {
   b1->f.identity_vote_idx   = ctx->identity_idx;
 
   ctx->snapshots_loading = 1;
-  FD_TEST( !try_advance_published_root( ctx, test_stem ) && !ctx->identity_vote_rooted );
-  ctx->snapshots_loading = 0;
   FD_TEST( !try_advance_published_root( ctx, test_stem ) && ctx->identity_vote_rooted );
 
-  FD_LOG_NOTICE(( "pass: test_root_waits_for_snapshots" ));
+  FD_LOG_NOTICE(( "pass: test_root_waits_for_stream" ));
 }
 
 /* When the next snapshot is due behind a stream, replay sends stop on
@@ -5579,7 +5571,8 @@ test_snapshot_boot_bank_migration_slot( fd_wksp_t * wksp ) {
 }
 
 /* Booting from a snapshot marks the snapshots as loading; the finish
-   step clears it and gives every live bank the stake totals. */
+   step clears it, refreshes the stake delegations and gives every
+   live bank the stake totals. */
 
 static void
 test_finish_snapshot_load( fd_wksp_t * wksp ) {
@@ -5594,79 +5587,18 @@ test_finish_snapshot_load( fd_wksp_t * wksp ) {
   fd_bank_t * root  = fd_banks_root( ctx->banks );
   fd_bank_t * child = fd_banks_new_bank( ctx->banks, root->idx, 0L, 0 );
   child = fd_banks_clone_from_parent( ctx->banks, child->idx );
+  /* Stale totals in the store, other values in the banks: both go.
+     No stake account is loaded here, so the refreshed totals are 0. */
   fd_stake_delegations_set_totals( fd_banks_stake_delegations_root_query( ctx->banks ), 7UL, 8UL, 9UL );
+  root->f.total_effective_stake  = root->f.total_activating_stake  = root->f.total_deactivating_stake  = 5UL;
+  child->f.total_effective_stake = child->f.total_activating_stake = child->f.total_deactivating_stake = 5UL;
 
   finish_snapshot_load( ctx );
   FD_TEST( !ctx->snapshots_loading );
-  FD_TEST( root->f.total_effective_stake ==7UL && root->f.total_activating_stake ==8UL && root->f.total_deactivating_stake ==9UL );
-  FD_TEST( child->f.total_effective_stake==7UL && child->f.total_activating_stake==8UL && child->f.total_deactivating_stake==9UL );
+  FD_TEST( !root->f.total_effective_stake  && !root->f.total_activating_stake  && !root->f.total_deactivating_stake  );
+  FD_TEST( !child->f.total_effective_stake && !child->f.total_activating_stake && !child->f.total_deactivating_stake );
 
   FD_LOG_NOTICE(( "pass: test_finish_snapshot_load" ));
-}
-
-/* Behind a fast boot the loader only marks the snapshots as written.
-   Replay roots the snapshot fork, waits until the accounts database
-   has applied that, ends the load, roots the stream fork and
-   finishes. */
-
-static void
-test_root_loaded_forks( fd_wksp_t * wksp ) {
-  static fd_replay_tile_t   ctx[1];
-  static fd_runtime_stack_t stack[1];
-
-  memset( ctx, 0, sizeof(*ctx) );
-  fd_bank_t * root = setup_snapshot_test_ctx( ctx, wksp, stack, 100UL );
-  root->accdb_fork_id.val = 7;
-
-  /* WFS pending keeps after_credit out of the replay loop, which the
-     minimal ctx cannot run. */
-  ctx->wfs_enabled                    = 1;
-  ctx->wfs_hash_is_zero               = 0;
-  ctx->expected_bank_hash             = root->f.bank_hash;
-  ctx->wait_for_supermajority_at_slot = 100UL;
-  ctx->expected_shred_version         = 1234;
-  snapshot_done( ctx );
-  FD_TEST( ctx->snapshots_loading && !ctx->wfs_complete );
-
-  int opt_poll_in = 1;
-  int charge_busy = 0;
-  mock_accdb_still_loading    = 1;
-  mock_accdb_load_written     = 0;
-  mock_accdb_requests_pending = 0;
-  mock_accdb_root             = 5UL;
-  mock_accdb_root_cnt         = 0UL;
-  mock_accdb_load_end_cnt     = 0UL;
-
-  /* the snapshots are still being written */
-  after_credit( ctx, test_stem, &opt_poll_in, &charge_busy );
-  FD_TEST( ctx->snapshots_loading && !mock_accdb_root_cnt );
-
-  /* written: the snapshot fork, the parent of the boot bank's, is
-     rooted once */
-  mock_accdb_load_written = 1;
-  after_credit( ctx, test_stem, &opt_poll_in, &charge_busy );
-  FD_TEST( mock_accdb_root_cnt==1UL && mock_accdb_root_fork[ 0 ]==6UL );
-  FD_TEST( ctx->snapshots_loading && !mock_accdb_load_end_cnt );
-
-  /* the accounts database has not applied the root yet */
-  mock_accdb_requests_pending = 1;
-  after_credit( ctx, test_stem, &opt_poll_in, &charge_busy );
-  FD_TEST( ctx->snapshots_loading && mock_accdb_root_cnt==1UL && !mock_accdb_load_end_cnt && !charge_busy );
-
-  /* applied: the load ends, then the boot bank's fork is rooted, and
-     replay finishes in the same pass */
-  mock_accdb_requests_pending = 0;
-  mock_accdb_root             = 6UL;
-  after_credit( ctx, test_stem, &opt_poll_in, &charge_busy );
-  FD_TEST( mock_accdb_root_cnt==2UL && mock_accdb_root_fork[ 1 ]==7UL && mock_accdb_load_end_cnt==1UL );
-  FD_TEST( !mock_accdb_root_load_end_cnt[ 0 ] && mock_accdb_root_load_end_cnt[ 1 ]==1UL );
-  FD_TEST( !ctx->snapshots_loading && charge_busy && !opt_poll_in );
-
-  /* nothing repeats */
-  after_credit( ctx, test_stem, &opt_poll_in, &charge_busy );
-  FD_TEST( mock_accdb_root_cnt==2UL && mock_accdb_load_end_cnt==1UL );
-
-  FD_LOG_NOTICE(( "pass: test_root_loaded_forks" ));
 }
 
 static void
@@ -5998,7 +5930,6 @@ main( int     argc,
   test_wait_info_produced_incr_cnt( wksp );         fd_wksp_reset( wksp, 42U );
   test_snapshot_boot_bank_migration_slot( wksp );   fd_wksp_reset( wksp, 42U );
   test_finish_snapshot_load( wksp );                fd_wksp_reset( wksp, 42U );
-  test_root_loaded_forks( wksp );                   fd_wksp_reset( wksp, 42U );
   test_wfs_error_aborts( wksp );                    fd_wksp_reset( wksp, 42U );
   test_wfs_bank_hash_mismatch( wksp );              fd_wksp_reset( wksp, 42U );
   test_wfs_done_idempotency( wksp );                fd_wksp_reset( wksp, 42U );
@@ -6017,7 +5948,7 @@ main( int     argc,
   test_root_lagging_replay( wksp );                 fd_wksp_reset( wksp, 42U );
   test_root_newer_first( wksp );                    fd_wksp_reset( wksp, 42U );
   test_root_from_footer( wksp );                    fd_wksp_reset( wksp, 42U );
-  test_root_waits_for_snapshots( wksp );            fd_wksp_reset( wksp, 42U );
+  test_root_waits_for_stream( wksp );               fd_wksp_reset( wksp, 42U );
   test_root_stop_settles_snapshot( wksp, 0 );       fd_wksp_reset( wksp, 42U );
   test_root_stop_settles_snapshot( wksp, 1 );       fd_wksp_reset( wksp, 42U );
   test_footer_cert_tasks( wksp );                   fd_wksp_reset( wksp, 42U );
