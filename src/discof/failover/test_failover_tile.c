@@ -313,6 +313,51 @@ test_no_final_state( void ) {
   controller_fini( ctx );
 }
 
+static void
+test_empty_vote_frame( void ) {
+  fd_failover_tile_ctx_t * ctx = controller_init( 1 );
+  pair( ctx, 77UL, 0, 1000L );
+  make_history( &ctx->current_history, 99UL );
+  static fd_votor_hist_msg_t hist;
+  fd_memset( &hist, 0, sizeof(hist) );
+  hist.replay_slot           = 100UL;
+  hist.root_slot             = 90UL;
+  hist.vote_slot             = FD_FAILOVER_SLOT_NULL;
+  hist.hist.last_leader_slot = FD_FAILOVER_SLOT_NULL;
+  hist.hist.vote_bound       = FD_FAILOVER_SLOT_NULL;
+  hist.has_vote              = 1;
+  fd_memcpy( hist.identity.uc, ctx->spare_pubkey, 32UL );
+  on_votor_hist_msg( ctx, &hist );
+  FD_TEST( ctx->current_history.valid );
+  fd_memcpy( hist.identity.uc, ctx->hello.staked_pubkey, 32UL );
+  hist.has_vote = 0;
+  on_votor_hist_msg( ctx, &hist );
+  FD_TEST( ctx->current_history.valid );
+  hist.has_vote = 1;
+  on_votor_hist_msg( ctx, &hist );
+  FD_TEST( !ctx->current_history.valid && ctx->last_vote_slot==99UL );
+  fd_failover_handoff_request_t req = { .handoff_id=45UL, .target_boot_id=OUR_BOOT_ID, .replay_slot=100UL };
+  deliver( ctx, FD_FAILOVER_MSG_HANDOFF_REQUEST, &req, sizeof(req) );
+  fd_failover_handoff_result_t result;
+  FD_TEST( ctx->tx.valid && ctx->tx.type==FD_FAILOVER_MSG_HANDOFF_RESULT );
+  FD_TEST( fd_failover_handoff_result_decode( &result, ctx->tx.payload, ctx->tx.sz ) );
+  FD_TEST( result.handoff_id==45UL && result.result==FD_FAILOVER_CONTROL_RESULT_NO_FINAL_HISTORY );
+  FD_TEST( holds_identity( ctx ) && ctx->action==FD_FAILOVER_ACTION_IDLE );
+  ctx->tx.valid                 = 0;
+  ctx->session.close_after_send = 0;
+  hist.hist.anchor         = 101UL;
+  hist.hist.rec_cnt        = 1UL;
+  hist.hist.rec[ 0 ].slot  = 101UL;
+  hist.hist.rec[ 0 ].flags = FD_VOTOR_HIST_FLAG_VOTED;
+  hist.vote_slot           = 101UL;
+  on_votor_hist_msg( ctx, &hist );
+  FD_TEST( ctx->current_history.valid && ctx->current_history.tip==101UL && ctx->last_vote_slot==101UL );
+  req.handoff_id = 46UL;
+  deliver( ctx, FD_FAILOVER_MSG_HANDOFF_REQUEST, &req, sizeof(req) );
+  FD_TEST( !ctx->tx.valid && ctx->action==FD_FAILOVER_ACTION_DEMOTE_SWITCH && ctx->handoff.id==46UL );
+  controller_fini( ctx );
+}
+
 /* test_request_replay_behind: a peer more than 64 slots behind our last
    vote gets REPLAY_BEHIND. */
 static void
@@ -1309,6 +1354,7 @@ main( int argc, char ** argv ) {
   FD_TEST( fd_failover_channel_footprint()<=sizeof(ch_mem) );
   test_handoff();
   test_no_final_state();
+  test_empty_vote_frame();
   test_request_replay_behind();
   test_demote_drain();
   test_operator_switch();

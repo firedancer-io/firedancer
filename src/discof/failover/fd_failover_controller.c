@@ -401,7 +401,11 @@ on_votor_hist_msg( fd_failover_tile_ctx_t *    ctx,
   if( FD_LIKELY( hist->replay_slot!=FD_FAILOVER_SLOT_NULL && ( ctx->replay_slot==FD_FAILOVER_SLOT_NULL || hist->replay_slot>ctx->replay_slot ) ) ) ctx->replay_slot = hist->replay_slot;
   if( FD_LIKELY( hist->root_slot!=FD_FAILOVER_SLOT_NULL ) ) ctx->root_slot = hist->root_slot;
   ctx->installed_ranked = hist->ranked;
-  if( FD_UNLIKELY( !fd_memeq( hist->identity.uc, ctx->hello.staked_pubkey, 32UL ) || hist->vote_slot==FD_FAILOVER_SLOT_NULL ) ) return;
+  if( FD_UNLIKELY( !fd_memeq( hist->identity.uc, ctx->hello.staked_pubkey, 32UL ) ) ) return;
+  if( FD_UNLIKELY( hist->vote_slot==FD_FAILOVER_SLOT_NULL ) ) {
+    if( FD_UNLIKELY( hist->has_vote ) ) ctx->current_history.valid = 0;
+    return;
+  }
   int producing = holds_identity( ctx ) || ctx->action==FD_FAILOVER_ACTION_PROMOTE_SWITCH || ctx->action==FD_FAILOVER_ACTION_DEMOTE_DRAIN;
   int voted     = hist->has_vote || ( producing && ctx->last_vote_slot==FD_FAILOVER_SLOT_NULL );
   int changed   = producing && ctx->current_history.valid && hist->vote_slot>=ctx->last_vote_slot;
