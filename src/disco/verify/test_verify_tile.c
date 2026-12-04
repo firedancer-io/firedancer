@@ -112,13 +112,15 @@ test_load_balance( void ) {
   FD_TEST( before_frag( ctx, IN_IDX_BUNDLE, 0UL, 1UL )==0 );
   FD_TEST( before_frag( ctx, IN_IDX_BUNDLE, 1UL, 1UL )==0 );
 
-  /* Tile 0 should load balance other traffic */
+  /* Tile 0 should load balance other bundle traffic */
   FD_TEST( before_frag( ctx, IN_IDX_BUNDLE, 0UL, 0UL )==0 );
   FD_TEST( before_frag( ctx, IN_IDX_BUNDLE, 1UL, 0UL )==1 );
   FD_TEST( before_frag( ctx, IN_IDX_BUNDLE, 2UL, 0UL )==1 );
+
+  /* QUIC publishes to a ring per verify tile, all of it is ours */
   FD_TEST( before_frag( ctx, IN_IDX_QUIC,   0UL, 0UL )==0 );
-  FD_TEST( before_frag( ctx, IN_IDX_QUIC,   1UL, 0UL )==1 );
-  FD_TEST( before_frag( ctx, IN_IDX_QUIC,   2UL, 0UL )==1 );
+  FD_TEST( before_frag( ctx, IN_IDX_QUIC,   1UL, 0UL )==0 );
+  FD_TEST( before_frag( ctx, IN_IDX_QUIC,   2UL, 0UL )==0 );
 }
 
 /* Batching tests: transactions go through the frag callbacks as the
@@ -353,33 +355,29 @@ test_filtered_not_ready( void ) {
   env->ctx->round_robin_idx = 1UL;
   uchar txn[ FD_TPU_MTU ];
   ulong txn_sz = txn_build( txn, 1UL, 0UL, ULONG_MAX );
-  env->in_seq[ IN_IDX_QUIC ] = test_stem_in[ IN_IDX_QUIC ].seq = 1UL; /* this tile's slot */
   feed( env, IN_IDX_QUIC, txn, txn_sz, 0UL );
   FD_TEST( !pub_cnt( env ) );
 
-  /* seq 2 is the other tile's; seq 3 is this tile's */
-  fd_topo_link_t * quic = env->in_link[ IN_IDX_QUIC ];
-  fd_mcache_publish( quic->mcache, quic->depth, 2UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL );
+  /* the bundle packet at seq 0 is the other tile's */
+  fd_topo_link_t * bundle = env->in_link[ IN_IDX_BUNDLE ];
+  fd_mcache_publish( bundle->mcache, bundle->depth, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL );
   int charge_busy = 0;
   after_credit( env->ctx, env->stem, NULL, &charge_busy );
   FD_TEST( pub_cnt( env )==1UL && charge_busy );
   check_frag( env, 0UL, txn, txn_sz );
 
-  env->in_seq[ IN_IDX_QUIC ] = test_stem_in[ IN_IDX_QUIC ].seq = 3UL;
-  feed( env, IN_IDX_QUIC, txn, txn_sz, 0UL ); /* a duplicate: rejected, nothing queued */
-  FD_TEST( result_cnt( env, RES_DUP )==1UL && !env->ctx->batch_txn_cnt );
+  /* every QUIC frag is this tile's */
   ulong txn2_sz = txn_build( txn, 1UL, 0UL, ULONG_MAX );
-  env->in_seq[ IN_IDX_QUIC ] = test_stem_in[ IN_IDX_QUIC ].seq = 5UL;
   feed( env, IN_IDX_QUIC, txn, txn2_sz, 0UL );
-  fd_mcache_publish( quic->mcache, quic->depth, 7UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL ); /* this tile's */
+  pend( env, IN_IDX_QUIC );
   charge_busy = 0;
   after_credit( env->ctx, env->stem, NULL, &charge_busy );
   FD_TEST( pub_cnt( env )==1UL && !charge_busy );
 
   /* a bundle, bound for tile 0, does not hold it */
-  test_stem_in[ IN_IDX_QUIC ].seq = 8UL;
-  fd_topo_link_t * bundle = env->in_link[ IN_IDX_BUNDLE ];
-  fd_mcache_publish( bundle->mcache, bundle->depth, 0UL, 1UL, 0UL, 0UL, 0UL, 0UL, 0UL );
+  test_stem_in[ IN_IDX_QUIC   ].seq++;
+  test_stem_in[ IN_IDX_BUNDLE ].seq = 1UL;
+  fd_mcache_publish( bundle->mcache, bundle->depth, 1UL, 1UL, 0UL, 0UL, 0UL, 0UL, 0UL );
   after_credit( env->ctx, env->stem, NULL, &charge_busy );
   FD_TEST( pub_cnt( env )==2UL && charge_busy );
   check_frag( env, 1UL, txn, txn2_sz );
@@ -903,21 +901,21 @@ test_in_slot_order( void ) {
   env->ctx->round_robin_idx = 1UL;
   uchar txn[ FD_TPU_MTU ];
   ulong txn_sz = txn_build( txn, 1UL, 0UL, ULONG_MAX );
-  env->in_seq[ IN_IDX_QUIC ] = test_stem_in[ IN_IDX_QUIC ].seq = 1UL; /* this tile's slot */
+  env->in_seq[ IN_IDX_QUIC ] = test_stem_in[ IN_IDX_QUIC ].seq = 1UL;
   feed( env, IN_IDX_QUIC, txn, txn_sz, 0UL );
   FD_TEST( env->ctx->batch_txn_cnt==1UL );
 
-  /* quic is now in slot 0; its next frag is the other tile's seq 2,
-     and this tile's seq 3 is published */
+  /* quic is now in slot 0, and its seq 2 is published: this tile's,
+     though a bundle packet at seq 2 would be the other tile's */
   fd_stem_tile_in_t tmp = test_stem_in[ 0 ]; test_stem_in[ 0 ] = test_stem_in[ 1 ]; test_stem_in[ 1 ] = tmp;
   FD_TEST( test_stem_in[ 0 ].idx==IN_IDX_QUIC && test_stem_in[ 0 ].seq==2UL );
   fd_topo_link_t * quic = env->in_link[ IN_IDX_QUIC ];
-  fd_mcache_publish( quic->mcache, quic->depth, 3UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL );
+  fd_mcache_publish( quic->mcache, quic->depth, 2UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL );
   int charge_busy = 0;
   after_credit( env->ctx, env->stem, NULL, &charge_busy );
   FD_TEST( env->ctx->batch_txn_cnt==1UL && !charge_busy );
 
-  test_stem_in[ 0 ].seq = 4UL;
+  test_stem_in[ 0 ].seq = 3UL;
   after_credit( env->ctx, env->stem, NULL, &charge_busy );
   FD_TEST( !env->ctx->batch_txn_cnt && charge_busy );
   check_frag( env, 0UL, txn, txn_sz );
