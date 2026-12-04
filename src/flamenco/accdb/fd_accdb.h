@@ -138,12 +138,9 @@ fd_accdb_snapshot_load_begin( fd_accdb_t * accdb );
 void
 fd_accdb_snapshot_load_end( fd_accdb_t * accdb );
 
-/* fd_accdb_snapshot_load_mark_written is for the loader behind a fast
-   boot stream (fd_accdb_snapshot_hide_parent).  The loader calls it
-   once all its writers have stopped.  The accdb tile then shows the
-   snapshot records and ends the load, with no
-   fd_accdb_snapshot_load_end from the caller:
-   fd_accdb_snapshot_still_loading returns 0 once it has. */
+/* fd_accdb_snapshot_load_mark_written is called once the writers of a
+   fast boot load have stopped.  The accdb tile then shows the snapshot
+   records and ends the load. */
 
 void
 fd_accdb_snapshot_load_mark_written( fd_accdb_t * accdb );
