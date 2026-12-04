@@ -138,17 +138,15 @@ fd_accdb_snapshot_load_begin( fd_accdb_t * accdb );
 void
 fd_accdb_snapshot_load_end( fd_accdb_t * accdb );
 
-/* fd_accdb_snapshot_load_mark_written is for a loader that leaves the
-   rooting of its forks and fd_accdb_snapshot_load_end to the thread
-   that owns the fork tree.  The loader calls it once all its writers
-   have stopped.  fd_accdb_snapshot_load_written returns 1 from then
-   until fd_accdb_snapshot_load_end. */
+/* fd_accdb_snapshot_load_mark_written is for the loader behind a fast
+   boot stream (fd_accdb_snapshot_hide_parent).  The loader calls it
+   once all its writers have stopped.  The accdb tile then shows the
+   snapshot records and ends the load, with no
+   fd_accdb_snapshot_load_end from the caller:
+   fd_accdb_snapshot_still_loading returns 0 once it has. */
 
 void
 fd_accdb_snapshot_load_mark_written( fd_accdb_t * accdb );
-
-int
-fd_accdb_snapshot_load_written( fd_accdb_t const * accdb );
 
 /* fd_accdb_snapshot_recover_delta appends into the accdb delta set the
    accounts modified at fork_id.
@@ -262,13 +260,6 @@ fd_accdb_attach_child( fd_accdb_t *       accdb,
 void
 fd_accdb_advance_root( fd_accdb_t *       accdb,
                        fd_accdb_fork_id_t fork_id );
-
-/* fd_accdb_fork_parent returns the fork that fork_id was attached to.
-   fork_id must be newer than the root. */
-
-fd_accdb_fork_id_t
-fd_accdb_fork_parent( fd_accdb_t const * accdb,
-                      fd_accdb_fork_id_t fork_id );
 
 /* fd_accdb_requests_pending returns 1 if the accdb tile has not yet
    applied every advance_root / purge request and released the
@@ -460,8 +451,8 @@ fd_accdb_exists( fd_accdb_t *       accdb,
                  fd_accdb_fork_id_t fork_id,
                  uchar const *      pubkey );
 
-/* fd_accdb_has_record is like fd_accdb_exists but also counts
-   tombstone records (loaded from a fast boot stream with 0 lamports). */
+/* fd_accdb_has_record is like fd_accdb_exists but also counts records
+   with zero lamports. */
 
 int
 fd_accdb_has_record( fd_accdb_t *       accdb,
@@ -596,12 +587,14 @@ fd_accdb_snapshot_reserve_write( fd_accdb_t * accdb,
                                  ulong        sz,
                                  ulong        dead_tail_sz );
 
-/* fd_accdb_snapshot_hide_parent is for the snapshot loader only.  It
-   makes reads on fork_id, and on the forks created under it
-   afterwards, skip the records of its parent until the parent's root
-   has been applied (fd_accdb_requests_pending): behind a fast boot
-   stream, account lookups must not reach past the stream fork into
-   the snapshots still loading under it. */
+/* fd_accdb_snapshot_hide_parent is for the snapshot loader only,
+   behind a fast boot stream.  fork_id is the stream's fork.  Its
+   parent must be the root fork, and the snapshots are written on that
+   parent.  fork_id is rooted right away, so the forks created under
+   it are rooted and purged as usual while the loaders write.  The
+   parent's records are hidden from every read until the accdb tile
+   ends the load (fd_accdb_snapshot_load_mark_written).  Both forks
+   keep their pool slot until then. */
 
 void
 fd_accdb_snapshot_hide_parent( fd_accdb_t *       accdb,
@@ -617,7 +610,8 @@ fd_accdb_snapshot_hide_parent( fd_accdb_t *       accdb,
    It is thread safe across distinct joins and locks each
    pubkey's hash chain across lookup and commit.  Live writes and reads
    may run alongside, but no advance_root or purge may be requested or
-   pending while snapshot writers are in flight.
+   pending while snapshot writers are in flight, except behind a fast
+   boot stream (fd_accdb_snapshot_hide_parent).
    Each pubkey[i] points to a 32-byte public key.
    *out_replaced_lamports is set to the sum of the lamports of all
    accounts replaced by this batch (i.e. the previous lamports value
@@ -657,8 +651,8 @@ fd_accdb_snapshot_hide_parent( fd_accdb_t *       accdb,
         version is replaced in place.
 
      FD_ACCDB_SNAPSHOT_MODE_STREAM
-        A fast boot stream.  Like INCREMENTAL, but a repeat of a version
-        already written is ignored whatever its slot, never a
+        A fast boot stream.  No txn entries are created.  A repeat of a
+        version already written is ignored whatever its slot, never a
         corrupt-snapshot error.  Each pubkeys[i] points at the account's
         whole record, the disk header then the data, and file_offsets
         is not used: the records are kept in the cache.  They reach the
@@ -668,6 +662,12 @@ fd_accdb_snapshot_hide_parent( fd_accdb_t *       accdb,
    A version written while the load runs on a newer fork is a live
    write.  The snapshot copy is linked behind it, so that fork keeps
    reading its own write.
+
+   Behind a fast boot stream (fd_accdb_snapshot_hide_parent) a stream
+   record replaces the snapshot copy of its account (REPLACED_CROSS if
+   that copy was funded) and is ignored once the account has a rooted
+   write or deletion.  A snapshot copy is ignored once the account has
+   any of these: the stream's record, a rooted write or deletion.
 
    replaced_slots[i] receives the slot of the account version that
    account i superseded, ULONG_MAX if there was none.  Not meaningful
@@ -738,11 +738,6 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
 void
 fd_accdb_background( fd_accdb_t * accdb,
                      int *        charge_busy );
-
-/* fd_accdb_root_fork_id returns the current root fork. */
-
-fd_accdb_fork_id_t
-fd_accdb_root_fork_id( fd_accdb_t * accdb );
 
 /* fd_accdb_shmetrics returns a pointer to the shared metrics counters
    for the given accdb instance.  The returned pointer remains valid

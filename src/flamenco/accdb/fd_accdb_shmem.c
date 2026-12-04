@@ -347,6 +347,9 @@ fd_accdb_shmem_new( void * shmem,
   fd_spinlock_new( &accdb->partition_lock );
   fd_spinlock_new( &accdb->grow_lock      );
   accdb->snapshot_loading = 0;
+  accdb->stream_gen       = 0U;
+  accdb->stream_fork_id   = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
+  accdb->unlinked_head    = UINT_MAX;
   accdb->bundle_enabled   = bundle_enabled;
 
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {

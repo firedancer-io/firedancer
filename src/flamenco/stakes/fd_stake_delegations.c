@@ -59,6 +59,9 @@ struct fd_stake_delegations {
   /* Epoch and target fork of the active frontier query. */
   ulong  frontier_query_epoch;
   ushort frontier_query_fork;
+
+  /* Set while the snapshots load. */
+  int snapshot_loading;
 };
 
 /* map/pool pair to represent in-memory state */
@@ -808,6 +811,7 @@ fd_stake_delegations_new( void * mem,
   stake_delegations->deactivating_stake   = 0UL;
   stake_delegations->frontier_query_epoch = ULONG_MAX;
   stake_delegations->frontier_query_fork  = USHORT_MAX;
+  stake_delegations->snapshot_loading     = 0;
   stake_delegations->pool_idx_wmk_        = 0UL;
 
   fd_rwlock_new( &stake_delegations->lock );
@@ -874,7 +878,15 @@ fd_stake_delegations_reset( fd_stake_delegations_t * stake_delegations ) {
   stake_delegations->deactivating_stake   = 0UL;
   stake_delegations->frontier_query_epoch = ULONG_MAX;
   stake_delegations->frontier_query_fork  = USHORT_MAX;
+  stake_delegations->snapshot_loading     = 0;
   stake_delegations->pool_idx_wmk_        = 0UL;
+  fd_rwlock_unwrite( &stake_delegations->lock );
+}
+
+void
+fd_stake_delegations_root_during_load( fd_stake_delegations_t * stake_delegations ) {
+  fd_rwlock_write( &stake_delegations->lock );
+  stake_delegations->snapshot_loading = 1;
   fd_rwlock_unwrite( &stake_delegations->lock );
 }
 
@@ -1110,6 +1122,7 @@ fd_stake_delegations_refresh( fd_stake_delegations_t *   stake_delegations,
                               int                        remove_inactive_stakes ) {
   fd_rwlock_write( &stake_delegations->lock );
 
+  stake_delegations->snapshot_loading   = 0;
   stake_delegations->effective_stake    = 0UL;
   stake_delegations->activating_stake   = 0UL;
   stake_delegations->deactivating_stake = 0UL;
@@ -1464,6 +1477,14 @@ apply_delta( ulong                           epoch,
       if( FD_LIKELY( found ) ) root_remove( stake_delegations, &query );
       return;
     }
+    fd_stake_delegation_t root_delegation = *delta;
+    root_upsert( stake_delegations, &query, &root_delegation );
+    return;
+  }
+
+  /* While the snapshots load, a removal is kept as a tombstone and the
+     totals are left to fd_stake_delegations_refresh. */
+  if( FD_UNLIKELY( stake_delegations->snapshot_loading ) ) {
     fd_stake_delegation_t root_delegation = *delta;
     root_upsert( stake_delegations, &query, &root_delegation );
     return;
