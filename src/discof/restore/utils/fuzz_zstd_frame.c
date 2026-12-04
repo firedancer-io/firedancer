@@ -24,8 +24,6 @@ zstd_accepts( uchar const * data,
               ulong         data_sz ) {
   FD_TEST( !ZSTD_isError( ZSTD_DCtx_reset( oracle_dctx, ZSTD_reset_session_only ) ) );
 
-  /* Feed the first byte alone.  Given a whole frame, zstd decodes it
-     in one pass and skips the block size checks. */
   ZSTD_inBuffer input = { .src=data, .size=1UL, .pos=0UL };
   for( ulong iter=0UL; iter<=data_sz+1UL; iter++ ) {
     ZSTD_outBuffer output = {
