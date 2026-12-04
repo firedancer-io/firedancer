@@ -281,6 +281,7 @@ mock_runtime_block_execute_prepare_fn( fd_banks_t *         banks FD_PARAM_UNUSE
 #define fd_txncache_attach_child             mock_txncache_attach_child_fn
 #define fd_progcache_attach_child            mock_progcache_attach_child_fn
 #define fd_accdb_attach_child                mock_accdb_attach_child_fn
+#define fd_accdb_requests_pending(a)         ( (a) ? (fd_accdb_requests_pending)(a) : 0 )
 static int   mock_accdb_still_loading;
 #define fd_accdb_snapshot_still_loading(a)   ( (a) ? (fd_accdb_snapshot_still_loading)(a) : mock_accdb_still_loading )
 #define fd_txncache_cancel_fork(tc,f)        ((void)(tc),(void)(f))
