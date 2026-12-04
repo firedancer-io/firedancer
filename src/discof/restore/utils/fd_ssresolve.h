@@ -39,6 +39,7 @@ fd_ssresolve_init( fd_ssresolve_t * ssresolve,
                    fd_ip4_port_t    addr,
                    int              sockfd,
                    int              full,
+                   int              stream,
                    char const *     hostname );
 
 void
@@ -46,6 +47,7 @@ fd_ssresolve_init_https( fd_ssresolve_t *           ssresolve,
                          fd_ip4_port_t              addr,
                          int                        sockfd,
                          int                        full,
+                         int                        stream,
                          char const *               hostname,
                          fd_tls_t const *           tls,
                          fd_x509_ca_store_t const * ca_store );

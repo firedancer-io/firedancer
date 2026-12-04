@@ -114,6 +114,9 @@
 #define REPLAY_SIG_MISSING_FEC    (13)
 #define REPLAY_SIG_NEXT_LEADER    (14)
 #define REPLAY_SIG_SLOT_STATES    (15)
+#define REPLAY_SIG_STREAM_TXN     (16)
+#define REPLAY_SIG_STREAM_FEC     (17)
+#define REPLAY_SIG_STREAM_STOP    (18)
 
 /* fd_replay_slot_completed promises that it will deliver at most 2
    frags for a given slot (at most 2 equivocating blocks).  The first
@@ -287,6 +290,26 @@ struct fd_replay_snap_start {
   fd_pubkey_t leader; /* leader of slot, written to the manifest for Agave */
 };
 typedef struct fd_replay_snap_start fd_replay_snap_start_t;
+
+/* The replay tile sends the stream maker every transaction it
+   dispatches (REPLAY_SIG_STREAM_TXN), so that the stream maker can
+   find the accounts it touches. */
+
+struct fd_strmk_txn_msg {
+  ulong              slot;           /* the transaction's block */
+  fd_accdb_fork_id_t parent_fork_id; /* the block's parent, where its lookup tables are read */
+  fd_txn_p_t         txn[ 1 ];
+};
+typedef struct fd_strmk_txn_msg fd_strmk_txn_msg_t;
+
+struct fd_strmk_fec_msg {
+  ulong              slot;
+  fd_accdb_fork_id_t parent_fork_id;
+  int                first;
+  int                eob;
+  uchar              data[ FD_SHREDDER_NORMAL_FEC_SET_PAYLOAD_SZ ];
+};
+typedef struct fd_strmk_fec_msg fd_strmk_fec_msg_t;
 
 /* fd_replay_final_cert carries the finalization cert parsed out of an
    Alpenglow block footer. */

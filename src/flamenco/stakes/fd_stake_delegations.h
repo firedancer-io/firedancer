@@ -174,7 +174,8 @@ struct fd_stake_delegation {
     uint      fork_next; /* Next in-memory delta in this fork */
   };
   uint        slot;   /* Snapshot loading only: slot of the account version this
-                         record came from, newest wins.  Runtime writes store 0. */
+                         record came from, newest wins.  Runtime writes store
+                         their block's slot. */
 };
 typedef struct fd_stake_delegation fd_stake_delegation_t;
 
@@ -311,6 +312,14 @@ fd_stake_delegations_join( void * mem,
 void
 fd_stake_delegations_reset( fd_stake_delegations_t * stake_delegations );
 
+/* fd_stake_delegations_root_during_load lets forks be rooted while a
+   loader still writes the root.  A rooted change then wins over the
+   loader's older versions, and the stake totals wait for the next
+   fd_stake_delegations_refresh. */
+
+void
+fd_stake_delegations_root_during_load( fd_stake_delegations_t * stake_delegations );
+
 /* Read the current aggregate stake totals.  During a frontier query,
    these include the marked deltas.  The returned epoch is zero; callers
    supply the epoch when constructing a stake-history entry.  The caller
@@ -422,7 +431,7 @@ fd_stake_delegations_new_fork( fd_stake_delegations_t * stake_delegations,
    fork's deltas, or into the root when fork_idx is USHORT_MAX.  slot is
    the slot of the account version being written: a write is dropped if
    the entry already holds a newer slot, so snapin tiles can apply
-   versions in any order.  Runtime callers pass 0. */
+   versions in any order.  Runtime callers pass their block's slot. */
 
 void
 fd_stake_delegations_fork_update( fd_stake_delegations_t * stake_delegations,
