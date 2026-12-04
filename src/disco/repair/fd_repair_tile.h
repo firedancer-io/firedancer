@@ -15,6 +15,7 @@ struct fd_repair_out_fec {
    ulong     parent_slot;
    fd_hash_t parent_block_id;
    uint      update_parent_fec_idx; /* the fec_set_idx of the detected parentUpdate in the slot, 0 if none or undetected. */
+   ushort    parent_off;            /* the shreds' parent_off, the same across the FEC set */
    uchar     slot_complete : 1;
    uchar     data_complete : 1;
    uchar     is_leader     : 1;

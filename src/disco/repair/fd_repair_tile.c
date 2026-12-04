@@ -1067,6 +1067,7 @@ after_credit( fd_repair_tile_t *  ctx,
     out_fec->update_parent_fec_idx = blk->init_fec_cnt*FD_FEC_SHRED_CNT;
     out_fec->slot_complete         = out.fec_idx+1U==blk->cmpl_fec_cnt;
     out_fec->data_complete         = fec->data_complete;
+    out_fec->parent_off            = fec->parent_off;
     out_fec->is_leader             = fec->is_leader;
     out_fec->is_known              = fd_repair_slot_meta( ctx->repair, blk->slot )->eager_blk_idx!=out.blk_idx;
     out_fec->block_id              = FD_LOAD( fd_hash_t, blk->dmr.uc );
