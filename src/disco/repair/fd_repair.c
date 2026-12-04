@@ -358,7 +358,7 @@ update_parent( fd_repair_t * self,
     fd_repair_fec_t const * prev_fec = fd_repair_fec_pool_ele_const( self->fec_pool, blk->fecs[ fec_idx-1U ] );
     fd_repair_fec_t const * next_fec = fd_repair_fec_pool_ele_const( self->fec_pool, blk->fecs[ fec_idx    ] );
 
-    if( FD_LIKELY( !prev_fec->data_complete || next_fec->update_parent.new_parent_slot==ULONG_MAX ) ) continue;
+    if( FD_LIKELY( !prev_fec->data_complete || !next_fec->is_update_parent ) ) continue;
     if( FD_UNLIKELY( blk->init_fec_cnt==fec_idx ) ) continue;
 
     fd_update_parent_t const * update = &next_fec->update_parent;
@@ -711,6 +711,7 @@ fd_repair_fec_complete( fd_repair_t *      self,
   fec->mr            = key;
   fec->fec_complete  = 1;
   fec->data_complete = !!( last_shred->data.flags & FD_SHRED_DATA_FLAG_DATA_COMPLETE );
+  fec->parent_off    = last_shred->data.parent_off;
   fec->is_leader    |= !!is_leader; /* a completion again from the network does not clear our own */
 
   ulong                   slot  = last_shred->slot; /* fd_shred_t is packed, the map query needs an aligned key */
@@ -794,25 +795,25 @@ fd_repair_fec_notarized( fd_repair_t *     self,
   if( FD_UNLIKELY( fec && ( fec->slot!=slot || fec->fec_idx!=fec_idx ) ) ) return NULL; /* a FEC set root commits to its slot and index, so this leaf names no FEC set a shred can fill */
   if( FD_UNLIKELY( !fec ) ) {
     FD_TEST( fd_repair_fec_pool_free( self->fec_pool ) );
-    fec                = fd_repair_fec_pool_ele_acquire( self->fec_pool );
-    fec->mr            = *fec_mr;
-    fec->fec_idx       = fec_idx;
-    fec->slot          = slot;
-    fec->fec_complete  = 0;
-    fec->data_complete = 0;
-    fec->first_ts      = 0L;
-    fec->cmpl_ts       = 0L;
-    fec->is_leader     = 0;
-    fec->data_rcvd     = 0U;
-    fec->parity_rcvd   = 0U;
-    fec->repair_rcvd   = 0U;
-    fec->update_parent.new_parent_slot = ULONG_MAX;
+    fec                   = fd_repair_fec_pool_ele_acquire( self->fec_pool );
+    fec->mr               = *fec_mr;
+    fec->fec_idx          = fec_idx;
+    fec->slot             = slot;
+    fec->fec_complete     = 0;
+    fec->data_complete    = 0;
+    fec->first_ts         = 0L;
+    fec->cmpl_ts          = 0L;
+    fec->is_leader        = 0;
+    fec->data_rcvd        = 0U;
+    fec->parity_rcvd      = 0U;
+    fec->repair_rcvd      = 0U;
+    fec->is_update_parent = 0;
     fd_repair_fec_map_ele_insert( self->fec_map, fec, self->fec_pool );
   }
   fec->is_notar        = 1;
   blk->fecs[ fec_idx ] = fd_repair_fec_pool_idx( self->fec_pool, fec );
 
-  if( FD_UNLIKELY( fec->update_parent.new_parent_slot!=ULONG_MAX ) ) update_parent( self, slot, fec_idx,    ts );
+  if( FD_UNLIKELY( fec->is_update_parent                        ) ) update_parent( self, slot, fec_idx,    ts );
   if( FD_UNLIKELY( fec->data_complete                            ) ) update_parent( self, slot, fec_idx+1U, ts );
 
   if( FD_LIKELY( !fec->fec_complete ) ) return fec;
@@ -901,8 +902,8 @@ fd_repair_shred_insert( fd_repair_t *      self,
   int parent_update = shred->idx%FD_FEC_SHRED_CNT==0U && shred->idx && !fd_block_marker_de( update, fd_shred_data_payload( shred ), fd_shred_payload_sz( shred ) ) && update->kind==FD_BLOCK_MARKER_KIND_UPDATE_PARENT;
   int data_complete = !!( shred->data.flags & FD_SHRED_DATA_FLAG_DATA_COMPLETE );
 
-  if( FD_UNLIKELY( parent_update && fec ) ) { fec->update_parent = update->update_parent; update_parent( self, shred->slot, fec_idx,    ts ); }
-  if( FD_UNLIKELY( data_complete && fec ) ) { fec->data_complete = 1;                     update_parent( self, shred->slot, fec_idx+1U, ts ); }
+  if( FD_UNLIKELY( parent_update && fec ) ) { fec->update_parent = update->update_parent; fec->is_update_parent = 1; update_parent( self, shred->slot, fec_idx,    ts ); }
+  if( FD_UNLIKELY( data_complete && fec ) ) { fec->data_complete = 1;                                                update_parent( self, shred->slot, fec_idx+1U, ts ); }
 
   /* Second, handle an Eager shred (from Turbine or Eager Repair). */
 
@@ -922,17 +923,18 @@ fd_repair_shred_insert( fd_repair_t *      self,
   /* Check for misbehavior that can invalidate the eager block. */
 
   fd_block_marker_t marker[1];
-  int               bad_header    = shred->idx==0U && ( fd_block_marker_de( marker, fd_shred_data_payload( shred ), fd_shred_payload_sz( shred ) ) || marker->kind!=FD_BLOCK_MARKER_KIND_HEADER || marker->header.parent_slot!=parent_slot );
-  fd_mr32_t const * parent_dmr = ( shred->idx==0U && !blk->init_fec_cnt ) ? fd_type_pun_const( &marker->header.parent_block_id ) : NULL;
+  int               no_header     = shred->idx==0U && ( fd_block_marker_de( marker, fd_shred_data_payload( shred ), fd_shred_payload_sz( shred ) ) || marker->kind!=FD_BLOCK_MARKER_KIND_HEADER );
+  int               bad_header    = no_header || ( shred->idx==0U && marker->header.parent_slot!=parent_slot );
+  fd_mr32_t const * parent_dmr = ( shred->idx==0U && !bad_header && !blk->init_fec_cnt ) ? fd_type_pun_const( &marker->header.parent_block_id ) : NULL;
 
   int slot_complete     = !!( shred->data.flags & FD_SHRED_DATA_FLAG_SLOT_COMPLETE );
   int eqvoc             = blk->fecs[ fec_idx ]!=fd_repair_fec_pool_idx_null( self->fec_pool ) && blk->fecs[ fec_idx ]!=fd_repair_fec_pool_idx( self->fec_pool, fec ); /* the leader signed two FEC sets at this index, eg. two shred 0s */
-  int parent_conflict   = bad_header || blk->init_parent_slot!=parent_slot;
+  int parent_conflict   = ( bad_header && !( no_header && fd_is_start_of_window( shred->slot ) ) ) || blk->init_parent_slot!=parent_slot; /* in the first slot of a leader window, an UpdateParent overrides a missing header, the blk waits unlinked for one */
   int complete_conflict = ( blk->cmpl_fec_cnt && fec_idx>=blk->cmpl_fec_cnt ) || ( slot_complete && fec_idx+1U<blk->rcvd_fec_cnt );
   if( FD_UNLIKELY( eqvoc ) )             { fd_repair_slot_invalidated( self, shred->slot, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_MERKLE_ROOT_MISMATCH, ts ); return; }
   if( FD_UNLIKELY( parent_conflict ) )   { fd_repair_slot_invalidated( self, shred->slot, bad_header ? FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_INVALID_BLOCK_HEADER : FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_PARENT_OFF_MISMATCH, ts ); return; }
   if( FD_UNLIKELY( complete_conflict ) ) { fd_repair_slot_invalidated( self, shred->slot, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_SLOT_COMPLETE_MISMATCH, ts ); return; }
-  if( FD_UNLIKELY( shred->idx==0U && blk->init_fec_cnt && marker->header.parent_slot==blk->parent_slot && !memcmp( &marker->header.parent_block_id, &blk->parent_dmr, sizeof(fd_mr32_t) ) ) ) {
+  if( FD_UNLIKELY( shred->idx==0U && !bad_header && blk->init_fec_cnt && marker->header.parent_slot==blk->parent_slot && !memcmp( &marker->header.parent_block_id, &blk->parent_dmr, sizeof(fd_mr32_t) ) ) ) {
     /* a late shred 0 header == UpdateParent's parent */
     fd_repair_slot_invalidated( self, shred->slot, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_INVALID_UPDATE_PARENT, ts );
     return;
@@ -955,28 +957,28 @@ fd_repair_shred_insert( fd_repair_t *      self,
 
   if( FD_UNLIKELY( !fec ) ) {
     FD_TEST( fd_repair_fec_pool_free( self->fec_pool ) );
-    fec                = fd_repair_fec_pool_ele_acquire( self->fec_pool );
-    fec->mr            = key;
-    fec->fec_idx       = fec_idx;
-    fec->slot          = shred->slot;
-    fec->fec_complete  = 0;
-    fec->data_complete = 0;
-    fec->first_ts      = ts;
-    fec->cmpl_ts       = 0L;
-    fec->is_leader     = 0;
-    fec->is_notar      = 0;
-    fec->data_rcvd     = 0U;
-    fec->parity_rcvd   = 0U;
-    fec->repair_rcvd   = 0U;
-    fec->update_parent.new_parent_slot = ULONG_MAX;
+    fec                   = fd_repair_fec_pool_ele_acquire( self->fec_pool );
+    fec->mr               = key;
+    fec->fec_idx          = fec_idx;
+    fec->slot             = shred->slot;
+    fec->fec_complete     = 0;
+    fec->data_complete    = 0;
+    fec->first_ts         = ts;
+    fec->cmpl_ts          = 0L;
+    fec->is_leader        = 0;
+    fec->is_notar         = 0;
+    fec->data_rcvd        = 0U;
+    fec->parity_rcvd      = 0U;
+    fec->repair_rcvd      = 0U;
+    fec->is_update_parent = 0;
     fd_repair_fec_map_ele_insert( self->fec_map, fec, self->fec_pool );
   }
   blk->fecs[ fec_idx ] = fd_repair_fec_pool_idx( self->fec_pool, fec );
   blk->rcvd_fec_cnt    = fd_uint_max( blk->rcvd_fec_cnt, fec_idx+1U );
   fec->data_rcvd       = fd_uint_if( fec->fec_complete, fec->data_rcvd, fd_uint_set_bit( fec->data_rcvd, (int)( shred->idx - fec_idx*FD_FEC_SHRED_CNT ) ) );
 
-  if( FD_UNLIKELY( parent_update ) ) { fec->update_parent = update->update_parent; update_parent( self, shred->slot, fec_idx,    ts ); }
-  if( FD_UNLIKELY( data_complete ) ) { fec->data_complete = 1;                     update_parent( self, shred->slot, fec_idx+1U, ts ); }
+  if( FD_UNLIKELY( parent_update ) ) { fec->update_parent = update->update_parent; fec->is_update_parent = 1; update_parent( self, shred->slot, fec_idx,    ts ); }
+  if( FD_UNLIKELY( data_complete ) ) { fec->data_complete = 1;                                                update_parent( self, shred->slot, fec_idx+1U, ts ); }
 }
 
 void
