@@ -61,7 +61,7 @@ test_sysvar_recent_hashes_update( fd_wksp_t * wksp ) {
   env->bank->f.rent = rent;
 
   /* The recent blockhashes sysvar is tied to the blockhash queue */
-  fd_blockhashes_t * blockhashes = fd_blockhashes_init( &env->bank->f.block_hash_queue, 0UL );
+  fd_blockhashes_t * blockhashes = fd_blockhashes_init( fd_blockhashes_store_root( fd_bank_blockhashes( env->bank ) ), 0UL );
   FD_TEST( blockhashes );
 
   /* Register a new blockhash (creating the sysvar) */
@@ -147,7 +147,7 @@ test_sysvar_recent_hashes_holes( fd_wksp_t * wksp ) {
   ulong const span = 200UL;
 # define IS_HOLE(i) ( (i)==99UL || (i)==197UL || (i)==198UL )
 
-  fd_blockhashes_t * blockhashes = fd_blockhashes_init( &env->bank->f.block_hash_queue, 0UL );
+  fd_blockhashes_t * blockhashes = fd_blockhashes_init( fd_blockhashes_store_root( fd_bank_blockhashes( env->bank ) ), 0UL );
   FD_TEST( blockhashes );
   for( ulong i=0UL; i<span; i++ ) {
     if( IS_HOLE( i ) ) continue;

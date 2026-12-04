@@ -19,11 +19,18 @@ fd_solfuzz_pb_restore_fee_rate_governor( fd_bank_t *                            
 }
 
 void
-fd_solfuzz_pb_restore_blockhash_queue( fd_bank_t *                                    bank,
-                                       fd_exec_test_blockhash_queue_entry_t const *   entries,
-                                       ulong                                          entries_cnt ) {
+fd_solfuzz_pb_restore_blockhash_queue( fd_bank_t *                                  bank,
+                                       fd_exec_test_blockhash_queue_entry_t const * entries,
+                                       ulong                                        entries_cnt ) {
+  /* Restore the fixture on the root, then fork the execution bank from
+     it so the queue can be reconstructed after cache eviction. */
+  fd_blockhashes_store_t * store = fd_bank_blockhashes( bank );
+  fd_bank_t *              root  = fd_banks_root( fd_bank_get_banks( bank ) );
+  FD_TEST( bank->parent_idx==root->idx );
+  fd_blockhashes_store_release( store, bank->blockhashes_fork_id );
+
   ulong blockhash_seed; FD_TEST( fd_rng_secure( &blockhash_seed, sizeof(ulong) ) );
-  fd_blockhashes_t * blockhashes = fd_blockhashes_init( &bank->f.block_hash_queue, blockhash_seed );
+  fd_blockhashes_t * blockhashes = fd_blockhashes_init( fd_blockhashes_store_root( store ), blockhash_seed );
   for( ulong i=0UL; i<entries_cnt; i++ ) {
     fd_hash_t hash                   = FD_LOAD( fd_hash_t, entries[i].blockhash );
     ulong     lamports_per_signature = entries[i].lamports_per_signature;
@@ -31,6 +38,7 @@ fd_solfuzz_pb_restore_blockhash_queue( fd_bank_t *                              
     fd_blockhash_info_t * blockhash = fd_blockhashes_push_new( blockhashes, &hash );
     blockhash->lamports_per_signature = lamports_per_signature;
   }
+  bank->blockhashes_fork_id = fd_blockhashes_store_new_fork( store, root->blockhashes_fork_id );
 }
 
 ulong

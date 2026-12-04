@@ -10,7 +10,7 @@ ENCODE_FN {
 
   switch( enc->state ) {
   case STATE_BLOCKHASH_QUEUE: {
-    fd_blockhashes_t const *    bhq   = &bank->f.block_hash_queue;
+    fd_blockhashes_t const *    bhq   = fd_blockhashes_store_peek( fd_bank_blockhashes( bank ), bank->blockhashes_fork_id );
     fd_blockhash_info_t const * deq   = bhq->d.deque;
     ulong                       total = fd_blockhash_deq_cnt( deq );
 

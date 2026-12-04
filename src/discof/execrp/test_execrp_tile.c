@@ -219,7 +219,7 @@ test_build_empty_txn( fd_txn_p_t * out,
 
   fd_pubkey_t account_keys[2] = { fee_payer, extra_acct };
   fd_memset( out, 0, sizeof(fd_txn_p_t) );
-  fd_hash_t const * recent_blockhash = fd_blockhashes_peek_last_hash( &bank->f.block_hash_queue );
+  fd_hash_t const * recent_blockhash = fd_blockhashes_store_peek_last_hash( fd_bank_blockhashes( bank ), bank->blockhashes_fork_id );
   FD_TEST( recent_blockhash );
   ulong sz = test_txn_serialize_empty( out->payload, &signature, 0UL, (ulong)!!extra_readonly,
                                        account_keys, 2UL, recent_blockhash );
@@ -280,7 +280,7 @@ test_build_two_alt_txn( fd_txn_p_t *        out,
   signature.ul[0] = signature_seed;
 
   fd_memset( out, 0, sizeof(fd_txn_p_t) );
-  fd_hash_t const * recent_blockhash = fd_blockhashes_peek_last_hash( &bank->f.block_hash_queue );
+  fd_hash_t const * recent_blockhash = fd_blockhashes_store_peek_last_hash( fd_bank_blockhashes( bank ), bank->blockhashes_fork_id );
   FD_TEST( recent_blockhash );
   ulong sz = test_txn_serialize_two_alts( out->payload, &signature, &fee_payer, recent_blockhash, alts );
   FD_TEST( sz!=ULONG_MAX );
@@ -304,7 +304,7 @@ test_build_system_transfer_txn( fd_txn_p_t * out,
   ulong instr_data_sz = 0UL;
   FD_TEST( !fd_system_program_instruction_encode( &instr, instr_data, sizeof(instr_data), &instr_data_sz ) );
 
-  fd_hash_t const * recent_blockhash = fd_blockhashes_peek_last_hash( &bank->f.block_hash_queue );
+  fd_hash_t const * recent_blockhash = fd_blockhashes_store_peek_last_hash( fd_bank_blockhashes( bank ), bank->blockhashes_fork_id );
   FD_TEST( recent_blockhash );
 
   fd_txn_builder_t builder[1];
@@ -328,7 +328,7 @@ test_build_missing_program_txn( fd_txn_p_t * out,
                                 fd_bank_t *   bank,
                                 fd_pubkey_t   fee_payer,
                                 fd_pubkey_t   missing_program ) {
-  fd_hash_t const * recent_blockhash = fd_blockhashes_peek_last_hash( &bank->f.block_hash_queue );
+  fd_hash_t const * recent_blockhash = fd_blockhashes_store_peek_last_hash( fd_bank_blockhashes( bank ), bank->blockhashes_fork_id );
   FD_TEST( recent_blockhash );
 
   fd_txn_builder_t builder[1];
@@ -367,7 +367,7 @@ test_build_alt_transfer_txn( fd_txn_p_t *        out,
   ulong instr_data_sz = 0UL;
   FD_TEST( !fd_system_program_instruction_encode( &instr, instr_data, sizeof(instr_data), &instr_data_sz ) );
 
-  fd_hash_t const * recent_blockhash = fd_blockhashes_peek_last_hash( &bank->f.block_hash_queue );
+  fd_hash_t const * recent_blockhash = fd_blockhashes_store_peek_last_hash( fd_bank_blockhashes( bank ), bank->blockhashes_fork_id );
   FD_TEST( recent_blockhash );
 
   fd_txn_builder_t builder[1];
@@ -994,7 +994,7 @@ FD_UNIT_TEST( execrp_simple_ok ) {
   ulong const transfer        = 1234567UL;
   ulong const fee             = 5000UL;
 
-  fd_blockhash_info_t * blockhash_info = (fd_blockhash_info_t *)fd_blockhashes_peek_last( &bank->f.block_hash_queue );
+  fd_blockhash_info_t * blockhash_info = (fd_blockhash_info_t *)fd_blockhashes_store_peek_last( fd_bank_blockhashes( bank ), bank->blockhashes_fork_id );
   FD_TEST( blockhash_info );
   blockhash_info->lamports_per_signature = fee;
 
@@ -1108,7 +1108,7 @@ FD_UNIT_TEST( execrp_simple_error ) {
   ulong const fee             = 5000UL;
   ulong const transfer        = payer_start;
 
-  fd_blockhash_info_t * blockhash_info = (fd_blockhash_info_t *)fd_blockhashes_peek_last( &bank->f.block_hash_queue );
+  fd_blockhash_info_t * blockhash_info = (fd_blockhash_info_t *)fd_blockhashes_store_peek_last( fd_bank_blockhashes( bank ), bank->blockhashes_fork_id );
   FD_TEST( blockhash_info );
   blockhash_info->lamports_per_signature = fee;
 
@@ -1140,7 +1140,7 @@ FD_UNIT_TEST( execrp_simple_fees_only ) {
   ulong const payer_start = 1000000UL;
   ulong const fee         = 5000UL;
 
-  fd_blockhash_info_t * blockhash_info = (fd_blockhash_info_t *)fd_blockhashes_peek_last( &bank->f.block_hash_queue );
+  fd_blockhash_info_t * blockhash_info = (fd_blockhash_info_t *)fd_blockhashes_store_peek_last( fd_bank_blockhashes( bank ), bank->blockhashes_fork_id );
   FD_TEST( blockhash_info );
   blockhash_info->lamports_per_signature = fee;
 

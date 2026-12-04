@@ -86,6 +86,11 @@ fd_banks_get_cost_tracker( fd_banks_t * banks_data ) {
   return fd_type_pun( (uchar *)banks_data + banks_data->cost_tracker_offset );
 }
 
+static fd_blockhashes_store_t *
+fd_banks_get_blockhashes( fd_banks_t * banks_data ) {
+  return fd_type_pun( (uchar *)banks_data + banks_data->blockhashes_offset );
+}
+
 static fd_epoch_credits_store_t *
 fd_banks_get_epoch_credits( fd_banks_t * banks_data ) {
   return fd_type_pun( (uchar *)banks_data + banks_data->epoch_credits_offset );
@@ -146,6 +151,12 @@ fd_cost_tracker_store_t *
 fd_bank_cost_tracker( fd_bank_t const * bank ) {
   fd_banks_t * banks_data = fd_bank_get_banks( bank );
   return fd_banks_get_cost_tracker( banks_data );
+}
+
+fd_blockhashes_store_t *
+fd_bank_blockhashes( fd_bank_t const * bank ) {
+  fd_banks_t * banks_data = fd_bank_get_banks( bank );
+  return fd_banks_get_blockhashes( banks_data );
 }
 
 fd_bank_t *
@@ -221,6 +232,7 @@ fd_banks_footprint( ulong max_total_banks,
   l = FD_LAYOUT_APPEND( l, fd_banks_pool_align(),          fd_banks_pool_footprint( max_total_banks ) );
   l = FD_LAYOUT_APPEND( l, fd_banks_dead_align(),          fd_banks_dead_footprint() );
   l = FD_LAYOUT_APPEND( l, fd_cost_tracker_store_align(),  fd_cost_tracker_store_footprint( max_total_banks, cache_cnt ) );
+  l = FD_LAYOUT_APPEND( l, fd_blockhashes_store_align(),   fd_blockhashes_store_footprint( max_total_banks, cache_cnt ) );
   l = FD_LAYOUT_APPEND( l, fd_stake_rewards_align(),       fd_stake_rewards_footprint( max_stake_accounts, max_total_banks, FD_BANKS_STAKE_REWARDS_CACHE_CNT ) );
   l = FD_LAYOUT_APPEND( l, fd_epoch_credits_store_align(), fd_epoch_credits_store_footprint( max_total_banks, cache_cnt ) );
   return FD_LAYOUT_FINI( l, fd_banks_align() );
@@ -265,6 +277,7 @@ fd_banks_new( void * shmem,
   void *       pool_mem                = FD_SCRATCH_ALLOC_APPEND( l, fd_banks_pool_align(),          fd_banks_pool_footprint( max_total_banks ) );
   void *       dead_banks_mem          = FD_SCRATCH_ALLOC_APPEND( l, fd_banks_dead_align(),          fd_banks_dead_footprint() );
   void *       cost_tracker_mem        = FD_SCRATCH_ALLOC_APPEND( l, fd_cost_tracker_store_align(),  fd_cost_tracker_store_footprint( max_total_banks, cache_cnt ) );
+  void *       blockhashes_mem         = FD_SCRATCH_ALLOC_APPEND( l, fd_blockhashes_store_align(),   fd_blockhashes_store_footprint( max_total_banks, cache_cnt ) );
   void *       stake_rewards_pool_mem  = FD_SCRATCH_ALLOC_APPEND( l, fd_stake_rewards_align(),       fd_stake_rewards_footprint( max_stake_accounts, max_total_banks, FD_BANKS_STAKE_REWARDS_CACHE_CNT ) );
   void *       epoch_credits_mem       = FD_SCRATCH_ALLOC_APPEND( l, fd_epoch_credits_store_align(), fd_epoch_credits_store_footprint( max_total_banks, cache_cnt ) );
 
@@ -323,6 +336,13 @@ fd_banks_new( void * shmem,
   }
   banks_data->cost_tracker_offset = (ulong)cost_tracker_store - (ulong)banks_data;
 
+  fd_blockhashes_store_t * blockhashes_store = fd_blockhashes_store_join( fd_blockhashes_store_new( blockhashes_mem, max_total_banks, cache_cnt, seed ) );
+  if( FD_UNLIKELY( !blockhashes_store ) ) {
+    FD_LOG_WARNING(( "Failed to create blockhashes store" ));
+    return NULL;
+  }
+  banks_data->blockhashes_offset = (ulong)blockhashes_store - (ulong)banks_data;
+
   fd_stake_rewards_t * stake_rewards = fd_stake_rewards_join( fd_stake_rewards_new( stake_rewards_pool_mem, max_stake_accounts, max_total_banks, FD_BANKS_STAKE_REWARDS_CACHE_CNT ) );
   if( FD_UNLIKELY( !stake_rewards ) ) {
     FD_LOG_WARNING(( "Failed to create stake rewards" ));
@@ -351,6 +371,7 @@ fd_banks_new( void * shmem,
     bank->banks_data_offset = (ulong)bank - (ulong)banks_data;
 
     bank->cost_tracker_fork_id = USHORT_MAX;
+    bank->blockhashes_fork_id  = USHORT_MAX;
     bank->vote_stakes_fork_id  = USHORT_MAX;
   }
 
@@ -400,6 +421,7 @@ fd_banks_join( void * banks_data_mem ) {
   void * pool_mem                = FD_SCRATCH_ALLOC_APPEND( l, fd_banks_pool_align(),          fd_banks_pool_footprint( banks_data->max_total_banks ) );
   void * dead_banks_mem          = FD_SCRATCH_ALLOC_APPEND( l, fd_banks_dead_align(),          fd_banks_dead_footprint() );
   void * cost_tracker_mem        = FD_SCRATCH_ALLOC_APPEND( l, fd_cost_tracker_store_align(),  fd_cost_tracker_store_footprint( banks_data->max_total_banks, banks_data->cache_cnt ) );
+  void * blockhashes_mem         = FD_SCRATCH_ALLOC_APPEND( l, fd_blockhashes_store_align(),   fd_blockhashes_store_footprint( banks_data->max_total_banks, banks_data->cache_cnt ) );
   void * stake_rewards_mem       = FD_SCRATCH_ALLOC_APPEND( l, fd_stake_rewards_align(),       fd_stake_rewards_footprint( banks_data->max_stake_accounts, banks_data->max_total_banks, FD_BANKS_STAKE_REWARDS_CACHE_CNT ) );
   void * epoch_credits_mem       = FD_SCRATCH_ALLOC_APPEND( l, fd_epoch_credits_store_align(), fd_epoch_credits_store_footprint( banks_data->max_total_banks, banks_data->cache_cnt ) );
 
@@ -445,6 +467,12 @@ fd_banks_join( void * banks_data_mem ) {
     return NULL;
   }
 
+  if( FD_UNLIKELY( blockhashes_mem!=(void *)fd_banks_get_blockhashes( banks_data ) ||
+                   !fd_blockhashes_store_join( blockhashes_mem ) ) ) {
+    FD_LOG_WARNING(( "Failed to join blockhashes store" ));
+    return NULL;
+  }
+
   if( FD_UNLIKELY( epoch_credits_mem!=(void *)fd_banks_get_epoch_credits( banks_data ) ||
                    !fd_epoch_credits_store_join( epoch_credits_mem, FD_EPOCH_CREDITS_FD ) ) ) {
     FD_LOG_WARNING(( "Failed to join epoch credits" ));
@@ -483,6 +511,7 @@ fd_banks_init_bank( fd_banks_t * banks ) {
   bank->stake_delegations_fork_id         = USHORT_MAX;
   bank->parent_accdb_fork_id.val          = USHORT_MAX;
   bank->cost_tracker_fork_id              = USHORT_MAX;
+  bank->blockhashes_fork_id               = fd_blockhashes_store_init_root( fd_banks_get_blockhashes( banks ) );
   bank->first_fec_set_received_nanos      = fd_log_wallclock();
   bank->preparation_begin_nanos           = 0L;
   bank->first_transaction_scheduled_nanos = 0L;
@@ -526,6 +555,7 @@ fd_banks_clone_from_parent( fd_banks_t * banks,
   FD_CHECK_CRIT( parent_bank->state==FD_BANK_STATE_FROZEN || parent_bank->state==FD_BANK_STATE_PRUNABLE, "invariant violation: parent bank is not frozen or prunable" );
 
   child_bank->cost_tracker_fork_id = fd_cost_tracker_store_new_fork( fd_banks_get_cost_tracker( banks ), USHORT_MAX );
+  child_bank->blockhashes_fork_id  = fd_blockhashes_store_new_fork( fd_banks_get_blockhashes( banks ), parent_bank->blockhashes_fork_id );
 
   child_bank->f                           = parent_bank->f;
   child_bank->vote_stakes_fork_id         = fd_vote_stakes_new_fork( fd_banks_get_vote_stakes( banks ), parent_bank->vote_stakes_fork_id, parent_bank->f.epoch );
@@ -628,6 +658,8 @@ fd_banks_advance_root( fd_banks_t *               banks,
   fd_stake_delegations_evict_fork( stake_delegations, new_root->stake_delegations_fork_id );
   new_root->stake_delegations_fork_id = USHORT_MAX;
 
+  fd_blockhashes_store_advance_root( fd_banks_get_blockhashes( banks ), new_root->blockhashes_fork_id );
+
   if( FD_UNLIKELY( banks->report_runtime_diffs ) ) {
     /* Epoch-boundary prunes are emitted as remove-kind rows, so fold
        them into the rooted removal count. */
@@ -674,6 +706,11 @@ fd_banks_advance_root( fd_banks_t *               banks,
       FD_LOG_DEBUG(( "releasing cost tracker pool element for bank at index %lu", head->idx ));
       fd_cost_tracker_store_release( fd_banks_get_cost_tracker( banks ), head->cost_tracker_fork_id );
       head->cost_tracker_fork_id = USHORT_MAX;
+    }
+
+    if( head->blockhashes_fork_id!=USHORT_MAX ) {
+      fd_blockhashes_store_release( fd_banks_get_blockhashes( banks ), head->blockhashes_fork_id );
+      head->blockhashes_fork_id = USHORT_MAX;
     }
 
     if( FD_LIKELY( head->stake_rewards_fork_id!=USHORT_MAX ) ) {
@@ -833,6 +870,7 @@ fd_banks_new_bank( fd_banks_t * banks,
   child_bank->epoch_credits_fork_id       = USHORT_MAX;
   child_bank->stake_delegations_fork_id   = USHORT_MAX;
   child_bank->vote_stakes_fork_id         = USHORT_MAX;
+  child_bank->blockhashes_fork_id         = USHORT_MAX;
   child_bank->parent_accdb_fork_id.val    = USHORT_MAX;
 
   /* Then make sure that the parent bank is valid.  PRUNABLE parents are
@@ -949,6 +987,11 @@ fd_banks_prune_one_leaf( fd_banks_t *                   banks,
   if( FD_UNLIKELY( bank->cost_tracker_fork_id!=USHORT_MAX ) ) {
     fd_cost_tracker_store_release( fd_banks_get_cost_tracker( banks ), bank->cost_tracker_fork_id );
     bank->cost_tracker_fork_id = USHORT_MAX;
+  }
+
+  if( FD_LIKELY( bank->blockhashes_fork_id!=USHORT_MAX ) ) {
+    fd_blockhashes_store_release( fd_banks_get_blockhashes( banks ), bank->blockhashes_fork_id );
+    bank->blockhashes_fork_id = USHORT_MAX;
   }
 
   fd_stake_delegations_t * stake_delegations = fd_banks_get_stake_delegations( banks );
@@ -1111,6 +1154,10 @@ fd_banks_clear_bank( fd_banks_t * banks,
   /* We need to acquire a cost tracker element. */
   bank->cost_tracker_fork_id = fd_cost_tracker_store_new_fork( fd_banks_get_cost_tracker( banks ), bank->cost_tracker_fork_id );
 
+  if( FD_LIKELY( bank->blockhashes_fork_id!=USHORT_MAX ) ) {
+    fd_blockhashes_store_clear_fork( fd_banks_get_blockhashes( banks ), bank->blockhashes_fork_id );
+  }
+
   if( FD_UNLIKELY( bank->stake_rewards_fork_id!=USHORT_MAX ) ) {
     fd_stake_rewards_release( fd_banks_get_stake_rewards( banks ), bank->stake_rewards_fork_id );
     bank->stake_rewards_fork_id = USHORT_MAX;
@@ -1127,13 +1174,15 @@ fd_banks_clear( fd_banks_t * banks ) {
   for( ulong i=0UL; i<banks->max_total_banks; i++ ) {
     fd_bank_t * bank = fd_banks_pool_ele( bank_pool, i );
     bank->state                 = FD_BANK_STATE_INACTIVE;
-    bank->cost_tracker_fork_id = USHORT_MAX;
+    bank->cost_tracker_fork_id  = USHORT_MAX;
+    bank->blockhashes_fork_id   = USHORT_MAX;
     bank->vote_stakes_fork_id   = USHORT_MAX;
     bank->epoch_credits_fork_id = USHORT_MAX;
   }
 
   fd_banks_pool_reset( bank_pool );
   fd_cost_tracker_store_reset( fd_banks_get_cost_tracker( banks ) );
+  fd_blockhashes_store_reset( fd_banks_get_blockhashes( banks ) );
   fd_banks_dead_remove_all( fd_banks_get_dead_banks( banks ), bank_pool );
   banks->evict_rr_idx = 0UL;
   banks->prunable_idx = fd_banks_pool_idx_null( bank_pool );

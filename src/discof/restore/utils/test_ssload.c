@@ -626,7 +626,7 @@ test_recover_blockhash_queue_gap( fd_wksp_t * wksp, fd_snapshot_manifest_t * man
   FD_TEST( VALIDATE_MANIFEST( manifest )==0 );
   FD_TEST( fd_ssload_recover_apply( manifest, bank, seed )==0 );
 
-  fd_blockhashes_t * bhq = &bank->f.block_hash_queue;
+  fd_blockhashes_t * bhq = fd_blockhashes_store_root( fd_bank_blockhashes( bank ) );
 
   /* Four entries; index 103 is skipped and takes no space. */
   FD_TEST( fd_blockhash_deq_cnt( bhq->d.deque )==4UL );

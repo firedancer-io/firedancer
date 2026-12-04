@@ -92,18 +92,18 @@ setup_env( test_env_t * env, fd_svm_mini_t * mini ) {
   fd_bank_t * root_bank = fd_svm_mini_bank( mini, root_idx );
   root_bank->f.epoch = 4UL;
 
+  /* The block_hash_queue is empty after reset; push a dummy on root. */
+  fd_blockhashes_t * bhq = fd_blockhashes_init( fd_blockhashes_store_root( fd_bank_blockhashes( root_bank ) ), 12345UL );
+  fd_hash_t dummy_hash = {0};
+  fd_memset( dummy_hash.uc, 0xAB, FD_HASH_FOOTPRINT );
+  fd_blockhash_info_t * info = fd_blockhashes_push_new( bhq, &dummy_hash );
+  info->lamports_per_signature = 0UL;
+
   ulong child_idx = fd_svm_mini_attach_child( mini, root_idx, TEST_CHILD_SLOT );
   env->bank    = fd_svm_mini_bank( mini, child_idx );
   env->fork_id = fd_svm_mini_fork_id( mini, child_idx );
 
   fd_features_enable_cleaned_up( &env->bank->f.features );
-
-  /* The block_hash_queue is empty after reset; push a dummy. */
-  fd_blockhashes_t * bhq = fd_blockhashes_init( &env->bank->f.block_hash_queue, 12345UL );
-  fd_hash_t dummy_hash = {0};
-  fd_memset( dummy_hash.uc, 0xAB, FD_HASH_FOOTPRINT );
-  fd_blockhash_info_t * info = fd_blockhashes_push_new( bhq, &dummy_hash );
-  info->lamports_per_signature = 0UL;
 }
 
 #define FD_CHECKED_ADD_TO_TXN_DATA( _begin, _cur_data, _to_add, _sz ) __extension__({ \

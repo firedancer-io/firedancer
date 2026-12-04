@@ -1050,7 +1050,8 @@ test_bank_blockhash_queue( void * mem ) {
   FD_TEST( banks );
   fd_bank_t * root = fd_banks_init_bank( banks );
   FD_TEST( root );
-  fd_blockhashes_t * parent = fd_blockhashes_init( &root->f.block_hash_queue, 1234UL );
+  fd_blockhashes_store_t * store  = fd_bank_blockhashes( root );
+  fd_blockhashes_t *       parent = fd_blockhashes_init( fd_blockhashes_store_root( store ), 1234UL );
 
   /* Clone a full, wrapped queue.  The children reuse the same physical
      slot for different hashes, without changing each other's chains. */
@@ -1061,12 +1062,15 @@ test_bank_blockhash_queue( void * mem ) {
   }
   fd_bank_t * a = fd_banks_new_bank( banks, root->idx, 0L, 0 );
   fd_bank_t * b = fd_banks_new_bank( banks, root->idx, 0L, 0 );
-  fd_blockhashes_t * qa = &fd_banks_clone_from_parent( banks, a->idx )->f.block_hash_queue;
-  fd_blockhashes_t * qb = &fd_banks_clone_from_parent( banks, b->idx )->f.block_hash_queue;
+  a = fd_banks_clone_from_parent( banks, a->idx );
+  b = fd_banks_clone_from_parent( banks, b->idx );
   fd_hash_t ha = { .ul = { cap+1UL } };
   fd_hash_t hb = { .ul = { cap+2UL } };
-  FD_TEST( fd_blockhashes_push_new( qa, &ha )->hash_index==cap+1UL );
-  FD_TEST( fd_blockhashes_push_new( qb, &hb )->hash_index==cap+1UL );
+  FD_TEST( fd_blockhashes_store_push_new( store, a->blockhashes_fork_id, &ha, 0UL )->hash_index==cap+1UL );
+  FD_TEST( fd_blockhashes_store_push_new( store, b->blockhashes_fork_id, &hb, 0UL )->hash_index==cap+1UL );
+
+  fd_blockhashes_t const * qa = fd_blockhashes_store_peek( store, a->blockhashes_fork_id );
+  fd_blockhashes_t const * qb = fd_blockhashes_store_peek( store, b->blockhashes_fork_id );
   FD_TEST( !fd_blockhashes_check_age( qa,     &hb, ULONG_MAX ) );
   FD_TEST( !fd_blockhashes_check_age( qb,     &ha, ULONG_MAX ) );
   FD_TEST( !fd_blockhashes_check_age( parent, &ha, ULONG_MAX ) );
@@ -1080,10 +1084,17 @@ test_bank_blockhash_queue( void * mem ) {
   }
   FD_TEST( fd_blockhashes_check_age( qa, &ha, 0UL ) );
   FD_TEST( fd_blockhashes_check_age( qb, &hb, 0UL ) );
-  fd_blockhashes_pop_new( qa );
-  FD_TEST( !fd_blockhashes_check_age( qa, &ha, ULONG_MAX ) );
-  FD_TEST( fd_blockhashes_push_new( qa, &ha )->hash_index==cap+1UL );
-  FD_TEST( fd_blockhashes_check_age( qa, &ha, 0UL ) );
+
+  /* Advance root to a: a's hash folds into root and b is pruned. */
+  fd_banks_mark_bank_frozen( a );
+  fd_banks_advance_root( banks, a->idx, NULL );
+  fd_blockhashes_t const * new_root_q = fd_blockhashes_store_peek( store, a->blockhashes_fork_id );
+  FD_TEST( fd_blockhashes_check_age( new_root_q, &ha, 0UL ) );
+  FD_TEST( !fd_blockhashes_check_age( new_root_q, &hb, ULONG_MAX ) );
+  fd_hash_t h1 = { .ul = { 1UL } };
+  fd_hash_t h2 = { .ul = { 2UL } };
+  FD_TEST( !fd_blockhashes_check_age( new_root_q, &h1, ULONG_MAX ) );
+  FD_TEST(  fd_blockhashes_check_age( new_root_q, &h2, cap-1UL   ) );
 }
 
 static void

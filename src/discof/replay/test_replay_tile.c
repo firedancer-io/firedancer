@@ -561,8 +561,8 @@ setup_ctx( fd_replay_tile_t * ctx,
   root_bank->f.features.alpenglow          = FD_FEATURE_DISABLED;
   fd_epoch_schedule_derive( &root_bank->f.epoch_schedule, 128UL, 128UL, 0 );
   fd_hash_t genesis_hash = { .ul = { 1UL } };
-  fd_blockhashes_init( &root_bank->f.block_hash_queue, 42UL );
-  fd_blockhash_info_t * bh_info = fd_blockhashes_push_new( &root_bank->f.block_hash_queue, &genesis_hash );
+  fd_blockhashes_t * root_bhq = fd_blockhashes_init( fd_blockhashes_store_root( fd_bank_blockhashes( root_bank ) ), 42UL );
+  fd_blockhash_info_t * bh_info = fd_blockhashes_push_new( root_bhq, &genesis_hash );
   FD_TEST( bh_info );
   bh_info->lamports_per_signature = 5000UL;
 
@@ -648,10 +648,11 @@ test_txn_completion_publish( fd_wksp_t * wksp ) {
   FD_TEST( bank->cost_tracker_fork_id==USHORT_MAX );
   bank->refcnt = 1UL;
 
-  /* Dispatch pins the bank's cost tracker until the task is done. */
+  /* Dispatch pins the bank's cost tracker and blockhash queue until the task is done. */
   fd_cost_tracker_store_t * cost_tracker_store = fd_bank_cost_tracker( bank );
   bank->cost_tracker_fork_id = fd_cost_tracker_store_new_fork( cost_tracker_store, USHORT_MAX );
   fd_cost_tracker_store_pin( cost_tracker_store, bank->cost_tracker_fork_id )->block_cost_limit = 48000000UL;
+  fd_blockhashes_store_pin( fd_bank_blockhashes( bank ), bank->blockhashes_fork_id );
 
   mock_sched_txn_idx = 37UL;
   fd_memset( &mock_sched_txn, 0x5a, sizeof(mock_sched_txn) );
@@ -1311,6 +1312,7 @@ test_wait_info_produced_incr_cnt( fd_wksp_t * wksp ) {
 
   root->refcnt++;
   FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
+  fd_blockhashes_store_pin( fd_bank_blockhashes( root ), root->blockhashes_fork_id );
   ctx->snapmk.active      = 1;
   ctx->snapmk.incremental = 1;
   snapmk_done( ctx, NULL, 1 );
@@ -1322,6 +1324,7 @@ test_wait_info_produced_incr_cnt( fd_wksp_t * wksp ) {
 
   root->refcnt++;
   FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
+  fd_blockhashes_store_pin( fd_bank_blockhashes( root ), root->blockhashes_fork_id );
   ctx->snapmk.active      = 1;
   ctx->snapmk.incremental = 0;
   snapmk_done( ctx, NULL, 1 );
@@ -1333,6 +1336,7 @@ test_wait_info_produced_incr_cnt( fd_wksp_t * wksp ) {
 
   root->refcnt++;
   FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
+  fd_blockhashes_store_pin( fd_bank_blockhashes( root ), root->blockhashes_fork_id );
   ctx->snapmk.active      = 1;
   ctx->snapmk.incremental = 1;
   snapmk_done( ctx, NULL, 0 );
@@ -1466,8 +1470,8 @@ test_consensus_root_notification_handoff( fd_wksp_t * wksp ) {
   fd_hash_t root_id  = { .ul = { 100UL } };
   fd_hash_t child_id = { .ul = { 200UL } };
   root->f.block_id   = root_id;
-  fd_blockhashes_init( &root->f.block_hash_queue, 42UL );
-  FD_TEST( fd_blockhashes_push_new( &root->f.block_hash_queue, &root_id ) );
+  fd_blockhashes_init( fd_blockhashes_store_root( fd_bank_blockhashes( root ) ), 42UL );
+  FD_TEST( fd_blockhashes_push_new( fd_blockhashes_store_root( fd_bank_blockhashes( root ) ), &root_id ) );
 
   ulong chain_cnt = fd_block_id_map_chain_cnt_est( bank_cnt );
   ctx->block_id_arr = fd_wksp_alloc_laddr( wksp, alignof(fd_block_id_ele_t), sizeof(fd_block_id_ele_t)*bank_cnt, 1UL );
@@ -2178,8 +2182,8 @@ test_root_from_footer( fd_wksp_t * wksp ) {
   fd_hash_t id2     = { .ul = { 202UL } };
   fd_hash_t id3     = { .ul = { 203UL } };
   fd_bank_t * root = setup_rooting_ctx( ctx, wksp, &root_id );
-  fd_blockhashes_init( &root->f.block_hash_queue, 42UL );
-  FD_TEST( fd_blockhashes_push_new( &root->f.block_hash_queue, &root_id ) );
+  fd_blockhashes_init( fd_blockhashes_store_root( fd_bank_blockhashes( root ) ), 42UL );
+  FD_TEST( fd_blockhashes_push_new( fd_blockhashes_store_root( fd_bank_blockhashes( root ) ), &root_id ) );
 
   ulong out_idx = ctx->replay_out->idx;
   ulong seq0    = test_stem_seqs[ out_idx ];
@@ -2280,8 +2284,8 @@ test_footer_cert_tasks( fd_wksp_t * wksp ) {
   static fd_replay_tile_t ctx[ 1 ];
   fd_hash_t root_id = { .ul = { 100UL } };
   fd_bank_t * root = setup_rooting_ctx( ctx, wksp, &root_id );
-  fd_blockhashes_init( &root->f.block_hash_queue, 42UL );
-  FD_TEST( fd_blockhashes_push_new( &root->f.block_hash_queue, &root_id ) );
+  fd_blockhashes_init( fd_blockhashes_store_root( fd_bank_blockhashes( root ) ), 42UL );
+  FD_TEST( fd_blockhashes_push_new( fd_blockhashes_store_root( fd_bank_blockhashes( root ) ), &root_id ) );
 
   fd_vote_stakes_t * vote_stakes = fd_bank_vote_stakes( root );
   ushort             fork_id     = root->vote_stakes_fork_id;
@@ -2498,8 +2502,8 @@ test_slot_completed_keeps_leader_sentinel( fd_wksp_t * wksp ) {
   fd_hash_t root_id = { .ul = { 100UL } };
   fd_hash_t id1     = { .ul = { 201UL } };
   fd_bank_t * root = setup_rooting_ctx( ctx, wksp, &root_id );
-  fd_blockhashes_init( &root->f.block_hash_queue, 42UL );
-  FD_TEST( fd_blockhashes_push_new( &root->f.block_hash_queue, &root_id ) );
+  fd_blockhashes_init( fd_blockhashes_store_root( fd_bank_blockhashes( root ) ), 42UL );
+  FD_TEST( fd_blockhashes_push_new( fd_blockhashes_store_root( fd_bank_blockhashes( root ) ), &root_id ) );
 
   mock_footer_finalize = 1;
   memset( mock_footer, 0, sizeof(fd_block_footer_t) );
@@ -4169,7 +4173,7 @@ test_ag_become_leader_publishes_parent( fd_wksp_t * wksp ) {
   fd_frag_meta_t const * m = test_stem_mcaches[ out_idx ] + fd_mcache_line_idx( seq0, test_stem_depths[ out_idx ] );
   FD_TEST( m->sig==REPLAY_SIG_BECAME_LEADER && m->sz==sizeof(fd_became_leader_t) );
   fd_became_leader_t const * msg = fd_chunk_to_laddr_const( ctx->replay_out->mem, m->chunk );
-  fd_hash_t const * last_hash = fd_blockhashes_peek_last_hash( &b1->f.block_hash_queue );
+  fd_hash_t const * last_hash = fd_blockhashes_store_peek_last_hash( fd_bank_blockhashes( b1 ), b1->blockhashes_fork_id );
   FD_TEST( last_hash );
   FD_TEST( msg->slot==2UL && msg->parent_slot==1UL );
   FD_TEST( msg->bank_idx==ctx->leader_bank->idx );
@@ -4362,8 +4366,8 @@ setup_snapshot_test_ctx( fd_replay_tile_t *   ctx,
   fd_epoch_schedule_derive( &root->f.epoch_schedule, 128UL, 128UL, 0 );
   fd_hash_t root_id = { .ul = { 100UL + snapshot_slot } };
   root->f.block_id  = root_id;
-  fd_blockhashes_init( &root->f.block_hash_queue, 42UL );
-  FD_TEST( fd_blockhashes_push_new( &root->f.block_hash_queue, &root_id ) );
+  fd_blockhashes_init( fd_blockhashes_store_root( fd_bank_blockhashes( root ) ), 42UL );
+  FD_TEST( fd_blockhashes_push_new( fd_blockhashes_store_root( fd_bank_blockhashes( root ) ), &root_id ) );
 
   ctx->block_id_arr = fd_wksp_alloc_laddr( wksp, alignof(fd_block_id_ele_t), sizeof(fd_block_id_ele_t)*bank_cnt, 1UL );
   FD_TEST( ctx->block_id_arr );

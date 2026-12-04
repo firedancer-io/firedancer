@@ -391,12 +391,11 @@ dump_fee_rate_governor( fd_bank_t *                        bank,
 }
 
 static void
-dump_blockhash_queue( fd_bank_t *                             bank,
+dump_blockhash_queue( fd_blockhashes_t const *                bhq,
                       fd_spad_t *                             spad,
                       fd_exec_test_blockhash_queue_entry_t ** entries_out,
-                      uint *                             count_out ) {
-  fd_blockhashes_t const * bhq   = &bank->f.block_hash_queue;
-  ulong                    total = fd_blockhash_deq_cnt( bhq->d.deque );
+                      uint *                                  count_out ) {
+  ulong total = fd_blockhash_deq_cnt( bhq->d.deque );
 
   /* Dump the entries with age at most FD_BLOCKHASHES_MAX-1, oldest
      first.  The deque is in ascending hash_index order, so they are a
@@ -432,7 +431,8 @@ dump_txn_bank( fd_bank_t *                  bank,
   fd_exec_test_txn_bank_t * txn_bank = &txn_context->bank;
 
   /* TxnBank -> blockhash_queue */
-  dump_blockhash_queue( bank, spad, &txn_bank->blockhash_queue, &txn_bank->blockhash_queue_count );
+  fd_blockhashes_t const * bhq = fd_blockhashes_store_peek( fd_bank_blockhashes( bank ), bank->blockhashes_fork_id );
+  dump_blockhash_queue( bhq, spad, &txn_bank->blockhash_queue, &txn_bank->blockhash_queue_count );
 
   /* TxnBank -> rbh_lamports_per_signature */
   txn_bank->rbh_lamports_per_signature = (uint)bank->f.rbh_lamports_per_sig;
@@ -784,7 +784,10 @@ create_block_context_protobuf_from_block( fd_block_dump_ctx_t * dump_ctx,
   fd_exec_test_block_bank_t * block_bank = &block_context->bank;
 
   /* BlockBank -> blockhash_queue */
-  dump_blockhash_queue( parent_bank, spad, &block_bank->blockhash_queue, &block_bank->blockhash_queue_count );
+  fd_blockhashes_store_t * bhq_store = fd_bank_blockhashes( parent_bank );
+  fd_blockhashes_t const * bhq       = fd_blockhashes_store_pin( bhq_store, parent_bank->blockhashes_fork_id );
+  dump_blockhash_queue( bhq, spad, &block_bank->blockhash_queue, &block_bank->blockhash_queue_count );
+  fd_blockhashes_store_unpin( bhq_store, parent_bank->blockhashes_fork_id );
 
   /* BlockBank -> rbh_lamports_per_signature */
   block_bank->rbh_lamports_per_signature = (uint)parent_bank->f.rbh_lamports_per_sig;

@@ -866,7 +866,7 @@ test_manifest_roundtrip_blockhash_holes( fd_svm_mini_t * mini,
   ulong const base = 2417612UL;
 # define IS_HOLE(i) ( (i)==2UL || (i)==3UL )
 
-  fd_blockhashes_t * bhq = fd_blockhashes_init( &bank->f.block_hash_queue, 99UL );
+  fd_blockhashes_t * bhq = fd_blockhashes_init( fd_blockhashes_store_root( fd_bank_blockhashes( bank ) ), 99UL );
   FD_TEST( bhq );
   for( ulong i=0UL; i<span; i++ ) {
     if( IS_HOLE( i ) ) continue;
@@ -952,7 +952,7 @@ test_manifest_roundtrip_blockhash_old_entry( fd_svm_mini_t * mini,
   idxs[ 0 ] = base;
   for( ulong i=1UL; i<10UL; i++ ) idxs[ i ] = base+399UL+i;
 
-  fd_blockhashes_t * bhq = fd_blockhashes_init( &bank->f.block_hash_queue, 77UL );
+  fd_blockhashes_t * bhq = fd_blockhashes_init( fd_blockhashes_store_root( fd_bank_blockhashes( bank ) ), 77UL );
   FD_TEST( bhq );
   for( ulong i=0UL; i<10UL; i++ ) {
     fd_hash_t hash;

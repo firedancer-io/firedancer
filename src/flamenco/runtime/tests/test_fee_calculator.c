@@ -227,7 +227,7 @@ test_advance_nonce_fee( fd_svm_mini_t * mini ) {
   struct test_env env = setup_two_fee_slots( mini );
 
   fd_blockhash_info_t const * last_bh =
-      fd_blockhashes_peek_last( &env.bank->f.block_hash_queue );
+      fd_blockhashes_store_peek_last( fd_bank_blockhashes( env.bank ), env.bank->blockhashes_fork_id );
   FD_TEST( last_bh );
   FD_TEST( last_bh->lamports_per_signature == FEE_A );
 
@@ -285,7 +285,7 @@ test_initialize_nonce_fee( fd_svm_mini_t * mini ) {
   create_nonce_account_uninitialized( mini, env.fork_id, &nonce_key );
 
   fd_blockhash_info_t const * last_bh =
-      fd_blockhashes_peek_last( &env.bank->f.block_hash_queue );
+      fd_blockhashes_store_peek_last( fd_bank_blockhashes( env.bank ), env.bank->blockhashes_fork_id );
   FD_TEST( last_bh );
 
   fd_pubkey_t tx_keys[5] = {
@@ -335,7 +335,7 @@ test_blockhash_registration_fee( fd_svm_mini_t * mini ) {
   fd_svm_mini_freeze( mini, slot2_idx );
 
   fd_blockhash_info_t const * last =
-      fd_blockhashes_peek_last( &slot2->f.block_hash_queue );
+      fd_blockhashes_store_peek_last( fd_bank_blockhashes( slot2 ), slot2->blockhashes_fork_id );
   FD_TEST( last );
   FD_TEST( last->lamports_per_signature == 12345UL );
 
@@ -391,7 +391,7 @@ test_advance_nonce_already_advanced( fd_svm_mini_t * mini ) {
   struct test_env env = setup_two_fee_slots( mini );
 
   fd_blockhash_info_t const * last_bh =
-      fd_blockhashes_peek_last( &env.bank->f.block_hash_queue );
+      fd_blockhashes_store_peek_last( fd_bank_blockhashes( env.bank ), env.bank->blockhashes_fork_id );
   FD_TEST( last_bh );
 
   fd_hash_t durable_nonce;

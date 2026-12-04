@@ -5,7 +5,8 @@
 static void
 encode_rbh_from_blockhash_queue( fd_bank_t * bank,
                                  uchar       out_mem[ static FD_SYSVAR_RECENT_HASHES_BINCODE_SZ ] ) {
-  fd_blockhashes_t const * bhq = &bank->f.block_hash_queue;
+  fd_blockhashes_store_t * bhq_store = fd_bank_blockhashes( bank );
+  fd_blockhashes_t const * bhq       = fd_blockhashes_store_pin( bhq_store, bank->blockhashes_fork_id );
 
   ulong queue_sz = fd_blockhash_deq_cnt( bhq->d.deque );
   ulong out_max  = fd_ulong_min( queue_sz, FD_SYSVAR_RECENT_HASHES_CAP );
@@ -25,6 +26,8 @@ encode_rbh_from_blockhash_queue( fd_bank_t * bank,
     FD_STORE( ulong, enc+32, n->lamports_per_signature );
     enc += 40;
   }
+
+  fd_blockhashes_store_unpin( bhq_store, bank->blockhashes_fork_id );
 }
 
 void
@@ -40,9 +43,7 @@ fd_sysvar_recent_hashes_init( fd_bank_t *        bank,
 static void
 register_blockhash( fd_bank_t *       bank,
                     fd_hash_t const * hash ) {
-  fd_blockhashes_t * bhq = &bank->f.block_hash_queue;
-  fd_blockhash_info_t * bh = fd_blockhashes_push_new( bhq, hash );
-  bh->lamports_per_signature = bank->f.rbh_lamports_per_sig;
+  fd_blockhashes_store_push_new( fd_bank_blockhashes( bank ), bank->blockhashes_fork_id, hash, bank->f.rbh_lamports_per_sig );
 }
 
 /* This implementation is more consistent with Agave's bank implementation for updating the block hashes sysvar:

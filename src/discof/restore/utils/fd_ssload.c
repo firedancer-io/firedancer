@@ -371,15 +371,14 @@ fd_ssload_recover_apply( fd_snapshot_manifest_t * manifest,
   }
   fd_bank_lthash_end_locking_modify( bank );
 
-  fd_blockhashes_t * blockhashes = &bank->f.block_hash_queue;
+  fd_blockhashes_t * blockhashes = fd_blockhashes_store_root( fd_bank_blockhashes( bank ) );
   if( FD_UNLIKELY( blockhashes_recover( blockhashes, manifest->blockhashes, manifest->blockhashes_len, blockhash_seed ) ) ) {
     FD_LOG_WARNING(( "blockhash queue recovery failed" ));
     return -1;
   }
 
   /* PoH */
-  fd_blockhashes_t const * bhq = &bank->f.block_hash_queue;
-  fd_hash_t const * last_hash = fd_blockhashes_peek_last_hash( bhq );
+  fd_hash_t const * last_hash = fd_blockhashes_peek_last_hash( blockhashes );
   if( FD_LIKELY( last_hash ) ) bank->f.poh = *last_hash;
 
   bank->f.capitalization                   = manifest->capitalization;
