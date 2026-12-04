@@ -1855,6 +1855,99 @@ test_read_one_meta( void ) {
   test_teardown( accdb, fd );
 }
 
+/* fd_accdb_read_batch_nocache returns, per account, what
+   fd_accdb_read_one_nocache returns: cold accounts from disk, cached
+   ones from their lines, tombstones and missing keys as lamports 0,
+   duplicates each, and an account over data_max with its length but no
+   data.  Data is packed into the buffer in account order, and the batch
+   stops at the first account whose data does not fit. */
+static void
+test_read_batch_nocache( void ) {
+  int fd;
+  fd_accdb_t * accdb = test_setup( &fd, 1024UL, 64UL, 8192UL, 64UL, 11UL<<20UL );
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, SENTINEL );
+  test_store_ctx_t store = { .fd=fd };
+
+  /* Three cold accounts from a snapshot, with known owners and data. */
+  uchar cold[ 3 ][ 32 ]; for( ulong i=0UL; i<3UL; i++ ) { memset( cold[ i ], 0, 32UL ); cold[ i ][ 0 ]=0xC0; cold[ i ][ 1 ]=(uchar)i; }
+  uchar const * cpk[ 3 ] = { cold[ 0 ], cold[ 1 ], cold[ 2 ] };
+  ulong         clen[ 3 ] = { 100UL, 3000UL, 40UL };
+  fd_accdb_snapshot_load_begin( accdb );
+  test_batch_result_t r = test_write_batch( accdb, SENTINEL, 3UL, cpk, (ulong[]){ 10UL, 10UL, 10UL },
+                                            (ulong[]){ 11UL, 12UL, 13UL }, clen, (int[]){ 0, 0, 0 }, &store );
+  FD_TEST( !r.err && r.loaded==3UL );
+  ulong off = store.ranges[ 0 ].off;
+  for( ulong i=0UL; i<3UL; i++ ) {
+    uchar owner_i[ 32 ]; memset( owner_i, (int)( 0x70+i ), 32UL );
+    FD_TEST( pwrite( fd, owner_i, 32UL, (long)( off+offsetof(fd_accdb_disk_meta_t,owner) ) )==32L );
+    uchar fill[ 3000 ]; memset( fill, (int)( 0x50+i ), clen[ i ] );
+    FD_TEST( pwrite( fd, fill, clen[ i ], (long)( off+sizeof(fd_accdb_disk_meta_t) ) )==(long)clen[ i ] );
+    off += sizeof(fd_accdb_disk_meta_t)+clen[ i ];
+  }
+  fd_accdb_snapshot_load_end( accdb );
+
+  /* A cached account, a tombstone (on a child fork) and a missing key. */
+  fd_accdb_fork_id_t child = fd_accdb_attach_child( accdb, root );
+  uchar hot[ 32 ]; memset( hot, 0xD0, 32UL );
+  uchar hot_data[ 64 ]; memset( hot_data, 0x5F, sizeof(hot_data) );
+  accdb_write( accdb, child, hot, 77UL, hot_data, sizeof(hot_data), owner3 );
+  accdb_write( accdb, child, cold[ 2 ], 0UL, NULL, 0UL, owner3 );   /* tombstone hides cold[2] on child */
+  uchar missing[ 32 ]; memset( missing, 0xE0, 32UL );
+
+  enum { N = 6 };
+  fd_pubkey_t pks[ N ];
+  fd_memcpy( pks[ 0 ].uc, cold[ 0 ], 32UL );
+  fd_memcpy( pks[ 1 ].uc, hot,       32UL );
+  fd_memcpy( pks[ 2 ].uc, cold[ 1 ], 32UL );
+  fd_memcpy( pks[ 3 ].uc, missing,   32UL );
+  fd_memcpy( pks[ 4 ].uc, cold[ 2 ], 32UL );
+  fd_memcpy( pks[ 5 ].uc, cold[ 0 ], 32UL );
+  static uchar buf[ 8192 ];
+  memset( buf, 0xEE, sizeof(buf) );
+  ulong lam[ N ], len[ N ], doff[ N ];
+  fd_pubkey_t own[ N ];
+
+  /* Everything fits: packed in account order, the tombstone and the
+     missing key take no space. */
+  ulong reads = fd_accdb_metrics( accdb )->bytes_read;
+  FD_TEST( fd_accdb_read_batch_nocache( accdb, child, N, pks, lam, len, own, doff, 4096UL, buf, sizeof(buf) )==N );
+  ulong const exp_lam[ N ] = { 11UL, 77UL, 12UL, 0UL, 0UL, 11UL };
+  for( ulong i=0UL; i<N; i++ ) FD_TEST( lam[ i ]==exp_lam[ i ] );
+  FD_TEST( doff[ 0 ]==0UL    && len[ 0 ]==100UL  && own[ 0 ].uc[ 0 ]==0x70 && buf[ 0 ]==0x50 && buf[ 99 ]==0x50 );
+  FD_TEST( doff[ 1 ]==100UL  && len[ 1 ]==64UL   && !memcmp( own[ 1 ].uc, owner3, 32UL ) && !memcmp( buf+100, hot_data, 64UL ) );
+  FD_TEST( doff[ 2 ]==164UL  && len[ 2 ]==3000UL && own[ 2 ].uc[ 0 ]==0x71 && buf[ 164 ]==0x51 && buf[ 3163 ]==0x51 );
+  FD_TEST( doff[ 3 ]==ULONG_MAX && doff[ 4 ]==ULONG_MAX );
+  FD_TEST( doff[ 5 ]==3164UL && len[ 5 ]==100UL  && own[ 5 ].uc[ 0 ]==0x70 && buf[ 3164 ]==0x50 && buf[ 3264 ]==0xEE );
+  /* Cold reads: owners of cold[0], cold[1], cold[0] plus their data;
+     the cached account needed no I/O. */
+  FD_TEST( fd_accdb_metrics( accdb )->bytes_read==reads+3UL*32UL+100UL+3000UL+100UL );
+
+  /* Over data_max: length and owner, no data, no space. */
+  FD_TEST( fd_accdb_read_batch_nocache( accdb, child, N, pks, lam, len, own, doff, 1000UL, buf, sizeof(buf) )==N );
+  FD_TEST( lam[ 2 ]==12UL && len[ 2 ]==3000UL && own[ 2 ].uc[ 0 ]==0x71 && doff[ 2 ]==ULONG_MAX );
+  FD_TEST( doff[ 5 ]==164UL );
+
+  /* A buffer too small for cold[1] ends the batch before it. */
+  FD_TEST( fd_accdb_read_batch_nocache( accdb, child, N, pks, lam, len, own, doff, 4096UL, buf, 2000UL )==2UL );
+  FD_TEST( doff[ 0 ]==0UL && doff[ 1 ]==100UL && lam[ 1 ]==77UL );
+
+  /* Same answers as one at a time, metadata only. */
+  FD_TEST( fd_accdb_read_batch_nocache( accdb, child, N, pks, lam, len, own, doff, 0UL, NULL, 0UL )==N );
+  for( ulong i=0UL; i<N; i++ ) {
+    ulong l1; int e1; uchar o1[ 32 ]; ulong n1;
+    fd_accdb_read_one_nocache( accdb, child, pks[ i ].uc, &l1, &e1, o1, NULL, &n1 );
+    FD_TEST( lam[ i ]==l1 && doff[ i ]==ULONG_MAX );
+    if( l1 ) FD_TEST( len[ i ]==n1 && !memcmp( own[ i ].uc, o1, 32UL ) );
+  }
+
+  /* On root, cold[2] is still visible (the tombstone is only on child). */
+  FD_TEST( fd_accdb_read_batch_nocache( accdb, root, 1UL, &pks[ 4 ], lam, len, own, doff, 4096UL, buf, sizeof(buf) )==1UL );
+  FD_TEST( lam[ 0 ]==13UL && len[ 0 ]==40UL && own[ 0 ].uc[ 0 ]==0x72 && doff[ 0 ]==0UL && buf[ 0 ]==0x52 );
+  FD_TEST( !fd_accdb_read_batch_nocache( accdb, root, 0UL, pks, lam, len, own, doff, 4096UL, buf, sizeof(buf) ) );
+
+  test_teardown( accdb, fd );
+}
+
 typedef struct {
   fd_accdb_t *       accdb;
   ulong              thread_idx;
@@ -3265,6 +3358,7 @@ main( int     argc,
 
   FD_LOG_NOTICE(( "test_read_one_meta ..." ));
   test_read_one_meta();
+  test_read_batch_nocache();
 
   FD_LOG_NOTICE(( "test_cache_line_seq_on_reuse ..." ));
   test_cache_line_seq_on_reuse();

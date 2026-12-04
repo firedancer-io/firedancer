@@ -919,6 +919,58 @@ test_multiple_alts( fd_wksp_t * wksp ) {
   fd_wksp_free_laddr( txn );
 }
 
+/* Batched loading: tables are acquired together.  A missing table after
+   a good one returns not found with the batch's acquire released (the
+   next load on the same join succeeds), and a table listed more than
+   once resolves each time from one acquired copy. */
+static void
+test_batched_alts( fd_wksp_t * wksp ) {
+  FD_LOG_NOTICE(( "Test: batched ALT loading (missing table, duplicate tables)" ));
+
+  test_ctx_t * ctx = test_setup( wksp );
+
+  fd_txn_t * txn               = alloc_txn( wksp, 0, 3 );
+  uchar      payload[4096];
+  ulong      writable_counts[] = { 1, 1, 1 };
+  ulong      readonly_counts[] = { 0, 0, 0 };
+  create_test_transaction( txn, payload, FD_TXN_V0, 3, writable_counts, readonly_counts );
+  fd_txn_acct_addr_lut_t * luts = fd_txn_get_address_tables( txn );
+
+  /* Tables 0 and 2 name the same account; table 1 is missing. */
+  fd_pubkey_t * alt0 = (fd_pubkey_t *)(payload + luts[0].addr_off);
+  fd_pubkey_t * alt1 = (fd_pubkey_t *)(payload + luts[1].addr_off);
+  fd_pubkey_t * alt2 = (fd_pubkey_t *)(payload + luts[2].addr_off);
+  fd_memcpy( alt2, alt0, sizeof(fd_pubkey_t) );
+  uchar alt_data[FD_LOOKUP_TABLE_META_SIZE + 4 * 32];
+  create_valid_alt_data( alt_data, 4 );
+  create_test_account( ctx, ctx->fork_id, alt0, &fd_solana_address_lookup_table_program_id,
+                       alt_data, sizeof(alt_data), 1000000, 0 );
+
+  fd_slot_hashes_t * hashes = create_slot_hashes_view( wksp, 10 );
+  fd_acct_addr_t     out_accts[256];
+
+  int result = fd_runtime_load_txn_address_lookup_tables(
+    txn, payload, ctx->accdb, ctx->fork_id, TEST_SLOT, hashes, out_accts );
+  FD_TEST( result == FD_RUNTIME_TXN_ERR_ADDRESS_LOOKUP_TABLE_NOT_FOUND );
+
+  /* Point table 1 at the same account too: all three resolve. */
+  fd_memcpy( alt1, alt0, sizeof(fd_pubkey_t) );
+  for( ulong i = 0; i < 256; i++ ) memset( out_accts[i].b, 0xFF, 32 );
+  result = fd_runtime_load_txn_address_lookup_tables(
+    txn, payload, ctx->accdb, ctx->fork_id, TEST_SLOT, hashes, out_accts );
+  FD_TEST( result == FD_RUNTIME_EXECUTE_SUCCESS );
+  for( ulong i = 0; i < 3; i++ ) {
+    FD_TEST( out_accts[i].b[0] == 0xA0 );
+    FD_TEST( out_accts[i].b[1] == 0xB0 );
+  }
+
+  FD_LOG_NOTICE(( "Test passed: batched ALT loading" ));
+
+  test_teardown( ctx );
+  destroy_slot_hashes_view( hashes );
+  fd_wksp_free_laddr( txn );
+}
+
 /* Test case 13: ALT with partial activation */
 static void
 test_partial_activation( fd_wksp_t * wksp ) {
@@ -2039,6 +2091,63 @@ test_max_transaction_alts( fd_wksp_t * wksp ) {
   fd_wksp_free_laddr( txn );
 }
 
+/* Tables whose data does not fit one batch: ten maximum-size tables
+   (256 addresses, 10 x 8,248 B > the loader's 64 KiB buffer) are read
+   in more than one batch, and every table still resolves in order.  A
+   missing table in the second batch still returns not found. */
+static void
+test_alts_span_batches( fd_wksp_t * wksp ) {
+  FD_LOG_NOTICE(( "Test: maximum-size ALTs spanning batches" ));
+
+  test_ctx_t * ctx = test_setup( wksp );
+
+  ulong const alt_cnt = 10UL;
+  fd_txn_t *  txn     = alloc_txn( wksp, 0, alt_cnt );
+  uchar       payload[8192];
+  ulong       writable_counts[10];
+  ulong       readonly_counts[10];
+  for( ulong i = 0; i < alt_cnt; i++ ) { writable_counts[i] = 1; readonly_counts[i] = 0; }
+  create_test_transaction( txn, payload, FD_TXN_V0, alt_cnt, writable_counts, readonly_counts );
+  fd_txn_acct_addr_lut_t * luts = fd_txn_get_address_tables( txn );
+
+  static uchar alt_data[FD_LOOKUP_TABLE_SZ_MAX];
+  for( ulong t = 0; t < alt_cnt; t++ ) {
+    create_valid_alt_data( alt_data, FD_LOOKUP_TABLE_MAX_ADDRESSES );
+    fd_acct_addr_t * addrs = (fd_acct_addr_t *)(alt_data + FD_LOOKUP_TABLE_META_SIZE);
+    addrs[0].b[0] = (uchar)(0x40 + t);  /* entry 0 tells the tables apart */
+    addrs[0].b[1] = 0x5A;
+    fd_pubkey_t * alt_addr = (fd_pubkey_t *)(payload + luts[t].addr_off);
+    create_test_account( ctx, ctx->fork_id, alt_addr, &fd_solana_address_lookup_table_program_id,
+                         alt_data, sizeof(alt_data), 1000000, 0 );
+  }
+
+  fd_slot_hashes_t * hashes = create_slot_hashes_view( wksp, 10 );
+  fd_acct_addr_t     out_accts[256];
+  for( ulong i = 0; i < 256; i++ ) memset( out_accts[i].b, 0xEE, 32 );
+
+  int result = fd_runtime_load_txn_address_lookup_tables(
+    txn, payload, ctx->accdb, ctx->fork_id, TEST_SLOT, hashes, out_accts );
+  FD_TEST( result == FD_RUNTIME_EXECUTE_SUCCESS );
+  for( ulong t = 0; t < alt_cnt; t++ ) {
+    FD_TEST( out_accts[t].b[0] == (uchar)(0x40 + t) );
+    FD_TEST( out_accts[t].b[1] == 0x5A );
+  }
+
+  /* Point the last table at a missing account: the error comes from a
+     later batch. */
+  fd_pubkey_t * last = (fd_pubkey_t *)(payload + luts[alt_cnt-1].addr_off);
+  last->ul[0] ^= 0xFFFFUL;
+  result = fd_runtime_load_txn_address_lookup_tables(
+    txn, payload, ctx->accdb, ctx->fork_id, TEST_SLOT, hashes, out_accts );
+  FD_TEST( result == FD_RUNTIME_TXN_ERR_ADDRESS_LOOKUP_TABLE_NOT_FOUND );
+
+  FD_LOG_NOTICE(( "Test passed: maximum-size ALTs spanning batches" ));
+
+  test_teardown( ctx );
+  destroy_slot_hashes_view( hashes );
+  fd_wksp_free_laddr( txn );
+}
+
 /* Test case 29: parent-fork resolution equivalence.
 
    fd_executor_setup_txn_alut_account_keys() resolves against the parent
@@ -2384,6 +2493,7 @@ main( int argc, char ** argv ) {
   test_invalid_readonly_index( wksp );
   test_valid_single_alt( wksp );
   test_multiple_alts( wksp );
+  test_batched_alts( wksp );
   test_partial_activation( wksp );
   test_deactivating_alt( wksp );
   test_bincode_decode_failure( wksp );
@@ -2400,6 +2510,7 @@ main( int argc, char ** argv ) {
   test_alt_deactivation_boundary( wksp );
   test_alt_duplicate_indices( wksp );
   test_max_transaction_alts( wksp );
+  test_alts_span_batches( wksp );
   test_alt_parent_fork_equivalence( wksp );
 
   fd_wksp_delete_anonymous( wksp );

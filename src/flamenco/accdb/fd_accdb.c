@@ -3082,6 +3082,149 @@ done:
   return result;
 }
 
+ulong
+fd_accdb_read_batch_nocache( fd_accdb_t *       accdb,
+                             fd_accdb_fork_id_t fork_id,
+                             ulong              cnt,
+                             fd_pubkey_t const * pubkeys,
+                             ulong *            out_lamports,
+                             ulong *            out_data_len,
+                             fd_pubkey_t *       out_owner,
+                             ulong *            out_data_off,
+                             ulong              data_max,
+                             uchar *            buf,
+                             ulong              buf_sz ) {
+  FD_TEST( cnt<=FD_ACCDB_MAX_TX_ACCOUNT_LOCKS );
+  if( FD_UNLIKELY( !cnt ) ) return 0UL;
+
+  /* The epoch keeps every accmeta and its record alive until the last
+     disk read below is done.  A record's partition is only reused once
+     every reader's epoch has passed its retirement, so the epoch must
+     stay held across the reads: releasing it first would let
+     compaction move an account and recycle the partition a queued
+     offset points into. */
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( *accdb->my_epoch_slot ) = FD_VOLATILE_CONST( accdb->shmem->epoch );
+  FD_HW_MFENCE();
+
+  uint              root_generation = accdb->fork_pool[ accdb->shmem->root_fork_id.val ].shmem->generation;
+  fd_accdb_fork_t * fork            = &accdb->fork_pool[ fork_id.val ];
+
+  // STAGE 1.
+  //   Find each account's visible version.  Chain heads, then the
+  //   accmetas they name, are prefetched for the whole batch, so the
+  //   misses overlap (as acquire does).
+
+  uint map_idx[ FD_ACCDB_MAX_TX_ACCOUNT_LOCKS ];
+  uint acc    [ FD_ACCDB_MAX_TX_ACCOUNT_LOCKS ];
+  for( ulong i=0UL; i<cnt; i++ ) {
+    map_idx[ i ] = (uint)( fd_hash32( pubkeys[ i ].uc, accdb->shmem->seed )&(accdb->shmem->chain_cnt-1UL) );
+    __builtin_prefetch( &accdb->acc_map[ map_idx[ i ] ], 0, 3 );
+  }
+  for( ulong i=0UL; i<cnt; i++ ) {
+    acc[ i ] = FD_VOLATILE_CONST( accdb->acc_map[ map_idx[ i ] ] );
+    if( FD_LIKELY( acc[ i ]!=UINT_MAX ) ) __builtin_prefetch( &accdb->acc_pool[ acc[ i ] ], 0, 3 );
+  }
+  for( ulong i=0UL; i<cnt; i++ ) {
+    uint a = acc[ i ];
+    while( a!=UINT_MAX ) {
+      fd_accdb_accmeta_t const * m = &accdb->acc_pool[ a ];
+      uint next = FD_VOLATILE_CONST( m->map.next );
+      if( FD_LIKELY( !memcmp( pubkeys[ i ].uc, m->key.pubkey, 32UL ) &&
+                     ( m->key.generation<=root_generation ||
+                       fd_accdb_acc_fork_id( m )==fork_id.val ||
+                       descends_set_test( fork->descends, fd_accdb_acc_fork_id( m ) ) ) ) ) break;
+      if( FD_UNLIKELY( fd_accdb_acc_unlinked( m ) ) ) { a = FD_VOLATILE_CONST( accdb->acc_map[ map_idx[ i ] ] ); continue; }
+      a = next;
+    }
+    acc[ i ] = a;
+  }
+
+  // STAGE 2.
+  //   Copy each cache hit out of its line without holding it, packing
+  //   data into buf in account order.  A miss whose record is on disk
+  //   (clean offset, checked against an unchanged data word, so the
+  //   offset is the record the word sizes) is queued.  A version with no
+  //   clean record is retried until its writer finishes
+  //   (fd_accdb_read_one_nocache).  The first account whose wanted data
+  //   does not fit in what is left of buf ends the batch.
+
+  ulong dq_off[ FD_ACCDB_MAX_TX_ACCOUNT_LOCKS ];   /* record's owner field offset */
+  ulong dq_len[ FD_ACCDB_MAX_TX_ACCOUNT_LOCKS ];   /* data bytes to read after the owner */
+  uint  dq_idx[ FD_ACCDB_MAX_TX_ACCOUNT_LOCKS ];
+  ulong dq_cnt  = 0UL;
+  ulong buf_off = 0UL;
+  ulong done    = 0UL;
+  for( ; done<cnt; done++ ) {
+    ulong i = done;
+    out_lamports[ i ] = 0UL;
+    out_data_off[ i ] = ULONG_MAX;
+    if( FD_UNLIKELY( acc[ i ]==UINT_MAX ) ) {
+      accdb->metrics->accounts_acquired_per_class[ 0 ]++;
+      continue;
+    }
+    fd_accdb_accmeta_t const * m    = &accdb->acc_pool[ acc[ i ] ];
+    int                        stop = 0;
+    for(;;) {
+      ulong lamports = FD_VOLATILE_CONST( m->lamports );
+      if( FD_UNLIKELY( !lamports ) ) break;                         /* tombstone */
+      ulong d        = FD_VOLATILE_CONST( m->data );
+      ulong data_len = FD_ACCDB_SIZE_DATA( FD_ACCDB_DATA_ES( d ) );
+      int   want     = buf && data_len<=data_max;
+      if( FD_UNLIKELY( want && data_len>buf_sz-buf_off ) ) { stop = 1; break; }   /* next batch */
+      ulong   read_len = want ? data_len : 0UL;
+      uchar * dst      = want ? buf+buf_off : NULL;
+      FD_COMPILER_MFENCE();  /* the word before the line */
+      if( FD_LIKELY( FD_ACCDB_SIZE_CACHE_VALID( FD_ACCDB_DATA_ES( d ) ) &&
+                     fd_accdb_line_read_unheld( line_at( accdb, FD_ACCDB_DATA_CIDX( d ) ), &m->data, d, out_owner[ i ].uc, dst, read_len ) ) ) {
+        accdb->metrics->accounts_acquired_per_class[ fd_accdb_cache_class( data_len ) ]++;
+        accdb->metrics->bytes_copied += read_len;
+      } else {
+        ulong off = fd_accdb_acc_offset( m );
+        if( FD_UNLIKELY( off==FD_ACCDB_OFF_DEAD ) ) break;            /* unlinked under us: missing */
+        if( FD_UNLIKELY( !FD_ACCDB_OFF_CLEAN( off ) ) ) {              /* DIRTY or UPDATING: no record yet */
+          fd_racesan_hook( "accdb_nocache_batch:dirty_wait" );
+          FD_SPIN_PAUSE();
+          continue;
+        }
+        FD_COMPILER_MFENCE();  /* the offset before the word recheck */
+        if( FD_UNLIKELY( FD_VOLATILE_CONST( m->data )!=d ) ) continue;  /* retired since: retry */
+        dq_off[ dq_cnt ] = off+offsetof( fd_accdb_disk_meta_t, owner );
+        dq_len[ dq_cnt ] = read_len;
+        dq_idx[ dq_cnt ] = (uint)i;
+        dq_cnt++;
+        accdb->metrics->accounts_acquired_per_class [ fd_accdb_cache_class( data_len ) ]++;
+        accdb->metrics->accounts_not_found_per_class[ fd_accdb_cache_class( data_len ) ]++;
+      }
+      out_lamports[ i ] = lamports;
+      out_data_len[ i ] = data_len;
+      if( want ) { out_data_off[ i ] = buf_off; buf_off += read_len; }
+      break;
+    }
+    if( FD_UNLIKELY( stop ) ) break;
+  }
+
+  // STAGE 3.
+  //   Read the queued records: owner, then the data if wanted.  With
+  //   more than one, readahead() starts every record's I/O first so the
+  //   device works on all of them while the preadv2s below run in
+  //   order; it is a hint (errors ignored).
+
+  if( FD_UNLIKELY( dq_cnt>1UL ) ) {
+    for( ulong q=0UL; q<dq_cnt; q++ ) (void)readahead( accdb->fd, (long)dq_off[ q ], 32UL+dq_len[ q ] );
+  }
+  for( ulong q=0UL; q<dq_cnt; q++ ) {
+    ulong i = dq_idx[ q ];
+    fd_racesan_hook( "accdb_nocache_batch:pre_preadv2" );
+    read_full( accdb, dq_off[ q ], out_owner[ i ].uc, 32UL );
+    if( dq_len[ q ] ) read_full( accdb, dq_off[ q ]+32UL, buf+out_data_off[ i ], dq_len[ q ] );
+  }
+
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
+  return done;
+}
+
 int
 fd_accdb_read_one_meta( fd_accdb_t *       accdb,
                         fd_accdb_fork_id_t fork_id,
@@ -3247,6 +3390,7 @@ fd_accdb_data_len( fd_accdb_t *       accdb,
   FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
   return result;
 }
+
 
 /* background_preevict (the accdb tile) refills a class's free lines up
    to its target, as hints in the joins' rings.  It runs when the class

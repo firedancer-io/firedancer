@@ -204,6 +204,17 @@ typedef struct {
   uchar alut_owner[ 32UL ];
   uchar alut_data[ FD_RUNTIME_ACC_SZ_MAX ];
 
+  /* Buffers for fd_accdb_read_batch_nocache: a batch reads up to
+     ALUT_BATCH_MAX tables, packing their data into batch_data until the
+     next table does not fit (it starts the next batch).  A valid table
+     is at most FD_LOOKUP_TABLE_SZ_MAX bytes; a larger one is rejected by
+     its length without reading its data. */
+# define ALUT_BATCH_MAX (64UL)
+# define ALUT_BUF_SZ    (64UL<<10)
+  fd_pubkey_t batch_key  [ ALUT_BATCH_MAX ];
+  fd_pubkey_t batch_owner[ ALUT_BATCH_MAX ];
+  uchar batch_data [ ALUT_BUF_SZ ] __attribute__((aligned(8)));
+
   /* SlotHashes sysvar of bank, refreshed when bank changes */
   ulong slot_hashes_sz;
   uchar slot_hashes_data[ FD_SYSVAR_SLOT_HASHES_BINCODE_SZ ] __attribute__((aligned(8)));
@@ -287,39 +298,52 @@ during_frag( fd_resolv_ctx_t * ctx,
   }
 }
 
-/* peek_alut reads a single address lookup table from the accounts database. */
+/* peek_alut_batch reads the tables of a transaction starting at base in
+   one batch (memory and disk latency overlapped across the tables),
+   resolves them in order, and stores in *next the table after the
+   last one the batch held (the next batch starts there).
+
+   https://github.com/anza-xyz/agave/blob/368ea563c423b0a85cc317891187e15c9a321521/accounts-db/src/accounts.rs#L90-L94
+
+   The resolv tile maps accdb read-only and so must use the nocache read
+   API; fd_accdb_read_one would mutate writer-only shmem. */
 
 static int
-peek_alut( fd_resolv_ctx_t *  ctx,
-           fd_txn_m_t *       txnm,
-           fd_alut_interp_t * interp,
-           ulong              alut_idx ) {
-  fd_txn_t const * txn         = fd_txn_m_txn_t_const  ( txnm );
-  uchar const *    txn_payload = fd_txn_m_payload_const( txnm );
-  fd_txn_acct_addr_lut_t const * addr_lut = &fd_txn_get_address_tables_const( txn )[ alut_idx ];
-  fd_pubkey_t addr_lut_acc = FD_LOAD( fd_pubkey_t, txn_payload+addr_lut->addr_off );
+peek_alut_batch( fd_resolv_ctx_t *  ctx,
+                 fd_txn_m_t *       txnm,
+                 fd_alut_interp_t * interp,
+                 ulong              base,
+                 ulong *            next ) {
+  fd_txn_t const *               txn         = fd_txn_m_txn_t_const  ( txnm );
+  uchar const *                  txn_payload = fd_txn_m_payload_const( txnm );
+  fd_txn_acct_addr_lut_t const * addr_luts   = fd_txn_get_address_tables_const( txn );
+  ulong                          cnt         = fd_ulong_min( ALUT_BATCH_MAX, (ulong)txn->addr_table_lookup_cnt-base );
 
-  /* Valid ALUTs cannot be bigger than FD_LOOKUP_TABLE_SZ_MAX.
+  ulong lamports[ ALUT_BATCH_MAX ];
+  ulong data_len[ ALUT_BATCH_MAX ];
+  ulong data_off[ ALUT_BATCH_MAX ];
+  for( ulong k=0UL; k<cnt; k++ ) ctx->batch_key[ k ] = FD_LOAD( fd_pubkey_t, txn_payload+addr_luts[ base+k ].addr_off );
+  ulong done = fd_accdb_read_batch_nocache( ctx->accdb, ctx->bank->accdb_fork_id, cnt, ctx->batch_key,
+                                            lamports, data_len, ctx->batch_owner, data_off,
+                                            FD_LOOKUP_TABLE_SZ_MAX, ctx->batch_data, sizeof(ctx->batch_data) );
+  FD_TEST( done );  /* the buffer holds any one table */
+  *next = base+done;
 
-     An account with wrong owner will return this error instead of
-     FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_OWNER.
-     This is not consensus relevant. */
-  if( FD_UNLIKELY( fd_accdb_data_len( ctx->accdb, ctx->bank->accdb_fork_id, addr_lut_acc.uc )>FD_LOOKUP_TABLE_SZ_MAX ) ) {
-    return FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_DATA;
+  for( ulong k=0UL; k<done; k++ ) {
+    if( FD_UNLIKELY( !lamports[ k ] ) ) return FD_RUNTIME_TXN_ERR_ADDRESS_LOOKUP_TABLE_NOT_FOUND;
+
+    /* Valid ALUTs cannot be bigger than FD_LOOKUP_TABLE_SZ_MAX (its data
+       was not read).
+
+       An oversized account with wrong owner returns this error instead
+       of FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_OWNER.  This is
+       not consensus relevant. */
+    if( FD_UNLIKELY( data_len[ k ]>FD_LOOKUP_TABLE_SZ_MAX ) ) return FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_DATA;
+
+    int err = fd_alut_interp_next( interp, ctx->batch_key[ k ].uc, ctx->batch_owner[ k ].uc, ctx->batch_data+data_off[ k ], data_len[ k ] );
+    if( FD_UNLIKELY( err ) ) return err;
   }
-
-  /* https://github.com/anza-xyz/agave/blob/368ea563c423b0a85cc317891187e15c9a321521/accounts-db/src/accounts.rs#L90-L94
-
-     The resolv tile maps accdb read-only and so must use the nocache
-     read API; fd_accdb_read_one would mutate writer-only shmem. */
-  ulong lamports;
-  int   executable;
-  ulong data_len;
-  fd_accdb_read_one_nocache( ctx->accdb, ctx->bank->accdb_fork_id, addr_lut_acc.uc,
-                             &lamports, &executable, ctx->alut_owner, ctx->alut_data, &data_len );
-  if( FD_UNLIKELY( !lamports ) ) return FD_RUNTIME_TXN_ERR_ADDRESS_LOOKUP_TABLE_NOT_FOUND;
-
-  return fd_alut_interp_next( interp, &addr_lut_acc, ctx->alut_owner, ctx->alut_data, data_len );
+  return FD_RUNTIME_EXECUTE_SUCCESS;
 }
 
 /* refresh_slot_hashes copies the SlotHashes sysvar of ctx->bank. */
@@ -358,8 +382,8 @@ peek_aluts( fd_resolv_ctx_t * ctx,
   int err = FD_RUNTIME_EXECUTE_SUCCESS;
   fd_alut_interp_t interp[1];
   fd_alut_interp_new( interp, indir_addrs, txn, txn_payload, slot_hashes_view, slot );
-  for( ulong i=0UL; i<alut_cnt; i++ ) {
-    err = peek_alut( ctx, txnm, interp, i );
+  for( ulong base=0UL; base<alut_cnt; ) {
+    err = peek_alut_batch( ctx, txnm, interp, base, &base );
     if( FD_UNLIKELY( err ) ) break;
   }
 

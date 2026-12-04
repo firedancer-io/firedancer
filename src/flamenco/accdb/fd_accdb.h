@@ -3,6 +3,7 @@
 
 #include "fd_accdb_base.h"
 #include "fd_accdb_shmem.h"
+#include "../fd_flamenco_base.h" /* fd_pubkey_t */
 
 /* The accdb is a fork aware database that can be queried to get the
    current state of any accounts as-of a given fork, and update them. */
@@ -511,6 +512,45 @@ fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
                            uchar *            out_owner,
                            uchar *            out_data,
                            ulong *            out_data_len );
+
+/* fd_accdb_read_batch_nocache is fd_accdb_read_one_nocache for cnt
+   accounts at once, overlapping their memory and disk latency: the
+   chain heads and accmetas are prefetched for the whole batch before
+   any chain is walked, cache hits are copied without holding their
+   lines, and the records of all misses are read ahead together before
+   they are read.  Like fd_accdb_read_one_nocache it never mutates
+   shared state, so read-only joiners can use it.
+
+   For account i (pubkeys[i]): out_lamports[i] is its lamports, zero if
+   it does not exist (missing, a tombstone, or unlinked during the read;
+   its other outputs are then undefined); out_data_len[i] its data
+   length; out_owner[i] its owner.
+
+   Data is packed into buf (buf_sz bytes), in account order: account
+   i's data is copied to buf+out_data_off[i] only if its length is at
+   most data_max and it still fits after the accounts before it, else
+   out_data_off[i] is ULONG_MAX and nothing is copied (out_data_len[i]
+   still reports the length, so the caller can reject an oversized
+   account without reading it, or read the rest in a later batch).
+   buf may be NULL (buf_sz 0) to read metadata only.
+
+   Returns the number of leading accounts whose data was copied or
+   whose data was not wanted (missing, or over data_max): accounts at or
+   after it did not fit in buf and should be read again in the next
+   batch.  cnt is at most FD_ACCDB_MAX_TX_ACCOUNT_LOCKS. */
+
+ulong
+fd_accdb_read_batch_nocache( fd_accdb_t *        accdb,
+                             fd_accdb_fork_id_t  fork_id,
+                             ulong               cnt,
+                             fd_pubkey_t const * pubkeys,
+                             ulong *             out_lamports,
+                             ulong *             out_data_len,
+                             fd_pubkey_t *       out_owner,
+                             ulong *             out_data_off,
+                             ulong               data_max,
+                             uchar *             buf,
+                             ulong               buf_sz );
 
 /* Reads owner (32 bytes) and data length without acquiring account data.
    Uses cache when available, otherwise reads only the owner from disk.

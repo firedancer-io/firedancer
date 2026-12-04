@@ -29,6 +29,12 @@ clock_nanosleep: (eq (arg 0) CLOCK_REALTIME)
 # arg 0 is the file descriptor to read from.
 preadv2: (eq (arg 0) accdb_ro_fd)
 
+# accounts database: start the reads of a batch of lookup table records
+# together (fd_accdb_read_batch_nocache)
+#
+# arg 0 is the file descriptor to read ahead.
+readahead: (eq (arg 0) accdb_ro_fd)
+
 # power saving: sleep when there is no work to do
 #
 # In the efficient scheduler mode, an idle tile parks on its sleep word
