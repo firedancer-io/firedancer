@@ -217,7 +217,7 @@ struct __attribute__((aligned(64))) fd_accdb_accmeta {
   fd_accdb_cache_key_t key;
 
   /* map.next links the accmeta into exactly one list at a time: its
-     acc_map hash chain while linked, the deferred free stack after
+     acc_map hash chain while linked, a free stack after
      acc_unlink (FD_ACCDB_SIZE_UNLINKED_BIT set first), and the acc_pool
      free list once released (acc_pool's POOL_NEXT).  Chain walkers load
      map.next, then check the unlinked bit (fd_accdb_acc_unlinked), then
@@ -305,9 +305,9 @@ FD_STATIC_ASSERT( offsetof(fd_accdb_accmeta_t, data)==offsetof(fd_accdb_accmeta_
        dead by construction because the generation no longer matches any
        live fork.  Carried explicitly by the two commit sites in
        fd_accdb_release and nowhere else.
-     - unlinked (bit 27): set once, by the accdb tile, after the accmeta
-       is spliced out of its hash chain and before map.next is reused to
-       link it into the deferred free stack.  A chain walker loads
+     - unlinked (bit 27): set by the accdb tile, or a fast boot loader,
+       after the accmeta is spliced out of its hash chain and before
+       map.next links it into a free stack.  A chain walker loads
        map.next, then executable_size; if it sees this bit, the next it
        loaded may already point into the stack, so it restarts from the
        chain head.  Cleared only when the accmeta is reinitialized from
@@ -532,7 +532,7 @@ typedef struct fd_accdb_ring fd_accdb_ring_t;
 
 #define FD_ACCDB_SNAPSHOT_LOAD_IDLE    (0) /* no snapshot is being loaded */
 #define FD_ACCDB_SNAPSHOT_LOAD_WRITING (1) /* loader: writing the snapshots */
-#define FD_ACCDB_SNAPSHOT_LOAD_WRITTEN (2) /* loader: all written, the loaded forks are not rooted yet */
+#define FD_ACCDB_SNAPSHOT_LOAD_WRITTEN (2) /* loader: all written, the load is not ended yet */
 
 struct fd_accdb_shmem_private {
   fd_spinlock_t partition_lock __attribute__((aligned(64)));
@@ -571,6 +571,15 @@ struct fd_accdb_shmem_private {
   struct __attribute__((aligned(64))) { ulong cnt; uint cidx[ FD_ACCDB_HAZARD_MAX+16UL ]; } cache_hazard[ FD_ACCDB_MAX_JOINERS ];
 
   fd_accdb_fork_id_t root_fork_id;
+
+  /* While the snapshots behind a fast boot stream load, stream_gen is
+     the generation of the stream's fork, else 0.  Records older than
+     that are the snapshots', and reads do not find them.  The slots of
+     the stream fork and of its parent are kept, and a loader takes
+     records up to rooted_gen as rooted. */
+  uint               stream_gen;
+  fd_accdb_fork_id_t stream_fork_id;
+  uint               rooted_gen;
 
   ulong seed;
 
@@ -723,7 +732,8 @@ struct fd_accdb_shmem_private {
      set while T2 holds a batch of retired accounts / fork slots it
      will release to the pools once concurrent readers drain.  When
      done matches req and retiring is clear, T2 does not touch the
-     fork, acc or chunk pools until the next request. */
+     fork, acc or txn pools until the next request, or until a fast
+     boot load is marked written. */
 
   fd_accdb_req_t  req  __attribute__((aligned(64)));
   fd_accdb_done_t done __attribute__((aligned(64)));
@@ -748,9 +758,13 @@ struct fd_accdb_shmem_private {
   fd_accdb_fork_id_t deferred_fork_head;
   fd_accdb_fork_id_t deferred_fork_tail;
 
-  acc_pool_shmem_t   acc_pool  [1];
-  fork_pool_shmem_t  fork_pool [1];
-  chunk_pool_shmem_t chunk_pool[1];
+  /* Accs the loaders of a fast boot unlinked, linked through map.next
+     (UINT_MAX when empty).  T2 moves them onto the stack above. */
+  uint unlinked_head;
+
+  acc_pool_shmem_t  acc_pool [1];
+  fork_pool_shmem_t fork_pool[1];
+  txn_pool_shmem_t  txn_pool [1];
 
   /* Track accounts modified since full snapshot.
 

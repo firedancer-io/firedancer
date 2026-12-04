@@ -19,7 +19,6 @@
 #include "../../flamenco/runtime/sysvar/fd_sysvar_cache.h"
 #include "../../flamenco/runtime/sysvar/fd_sysvar_epoch_schedule.h"
 #include "../../flamenco/runtime/sysvar/fd_sysvar_slot_history.h"
-#include "../../flamenco/runtime/sysvar/fd_sysvar_stake_history.h"
 #include "../../flamenco/rewards/fd_rewards_base.h"
 
 #include "../../flamenco/runtime/fd_bank.h"
@@ -223,9 +222,8 @@ struct fd_snapin_lead {
 
   /* Fast boot.  The stream itself is written on accdb_full_fork_id. */
   struct {
-    int                replay_started;    /* replay runs on the unrooted stream fork */
-    int                snapshot_finished; /* the snapshots behind the stream are finished loading */
-    fd_accdb_fork_id_t snapshot_fork_id;  /* the full and incremental snapshots behind the stream */
+    int replay_started;    /* replay runs on the stream fork */
+    int snapshot_finished; /* the snapshots behind the stream are finished loading */
   } fast_boot;
 
   ulong advertised_slot;
@@ -1417,14 +1415,13 @@ process_manifest( fd_snapin_tile_t *  ctx,
   manifest->accdb_fork_id    = fd_ushort_if( ctx->full, ctx->lead.accdb_full_fork_id.val, ctx->lead.accdb_incr_fork_id.val );
   manifest->txncache_fork_id = ctx->lead.txncache_root_fork_id.val;
 
-  /* Defer publication until genesis arrives so replay never observes
-     a manifest from a foreign cluster. */
-  if( FD_UNLIKELY( ctx->genesis_in_idx!=ULONG_MAX && !ctx->lead.has_genesis ) ) {
-    ctx->lead.flags.manifest_pending = 1;
-    return;
-  }
-
-  publish_manifest( ctx, stem );
+  /* Replay bases its incremental snapshots on the slot of a full
+     manifest.  A fast boot stream is not such a base. */
+  ulong sig = ( ctx->full && !ctx->fast_boot.stream ) ? fd_ssmsg_sig( FD_SSMSG_MANIFEST_FULL ) :
+                                                        fd_ssmsg_sig( FD_SSMSG_MANIFEST_INCREMENTAL );
+  /* sizeof(fd_snapshot_manifest_t) exceeds USHORT_MAX, so sz is 0 */
+  fd_stem_publish( stem, ctx->lead.manifest_out.idx, sig, ctx->lead.manifest_out.chunk, 0UL, 0UL, 0UL, 0UL );
+  ctx->lead.manifest_out.chunk = fd_dcache_compact_next( ctx->lead.manifest_out.chunk, sizeof(fd_snapshot_manifest_t), ctx->lead.manifest_out.chunk0, ctx->lead.manifest_out.wmark );
 }
 
 static void
@@ -1564,7 +1561,7 @@ writer_flush( fd_snapin_tile_t * ctx ) {
 
       int replacing_full_entry = results[ i ]==FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS || ( !ctx->full && replaced_slots[ i ]<=ctx->full_slot );
       if( FD_UNLIKELY( replacing_full_entry || results[ i ]==FD_ACCDB_SNAPSHOT_WRITE_REPLACED ) ) {
-        fd_stake_delegations_fork_remove( ctx->stake_delegations, stake_fork, slots[ i ], pubkey, replacing_full_entry );
+        fd_stake_delegations_fork_remove( ctx->stake_delegations, stake_fork, slots[ i ], pubkey, replacing_full_entry && !ctx->fast_boot.stream );
       }
     }
 
@@ -1600,6 +1597,9 @@ writer_append_account( fd_snapin_tile_t * ctx,
                        ulong              lamports,
                        ulong              data_len,
                        int                executable ) {
+  /* A stream record is the account as of the stream's slot. */
+  if( FD_UNLIKELY( ctx->fast_boot.stream ) ) slot = ctx->lead.bank_slot;
+
   FD_TEST( slot<=UINT_MAX );
   ulong account_sz = sizeof(fd_accdb_disk_meta_t)+data_len;
   FD_TEST( account_sz<=FD_SNAPIN_WRITE_BUF_MAX );
@@ -2004,9 +2004,9 @@ fold_account_counts( fd_snapin_tile_t * ctx ) {
   }
 }
 
-/* finish_load ends the load on the lead tile: refresh the stake
-   delegations, root the loaded forks and end snapshot loading.  Behind
-   a fast boot replay does the last two. */
+/* finish_load ends the load on the lead tile: root the loaded forks
+   and end snapshot loading.  Behind a fast boot the accounts database
+   does both. */
 
 static void
 finish_load( fd_snapin_tile_t * ctx ) {
@@ -2019,30 +2019,6 @@ finish_load( fd_snapin_tile_t * ctx ) {
     fd_stake_delegations_advance_root( 0UL, NULL, NULL, 1, ctx->stake_delegations, stake_fork, NULL );
     fd_stake_delegations_evict_fork( ctx->stake_delegations, stake_fork );
   }
-
-  fd_accdb_fork_id_t load_fork_id = { .val = (ushort)ctx->load_fork };
-
-  ulong lamports;
-  ulong data_len;
-  int   executable;
-  uchar owner[ 32UL ];
-  int   source = fd_accdb_read_one_nocache( ctx->accdb, load_fork_id, fd_sysvar_stake_history_id.uc,
-                                            &lamports, &executable, owner,
-                                            ctx->staged.data, &data_len );
-
-  fd_stake_history_t         stake_history_[1];
-  fd_stake_history_t const * stake_history = NULL;
-  if( FD_LIKELY( source!=FD_ACCDB_READ_ONE_NOCACHE_MISS ) ) {
-    stake_history = fd_sysvar_stake_history_view( stake_history_, ctx->staged.data, data_len );
-  }
-
-  fd_features_t const * features = &ctx->lead.bank->f.features;
-  ulong warmup_cooldown_rate_epoch = fd_slot_to_epoch( &ctx->lead.epoch_schedule, features->reduce_stake_warmup_cooldown, NULL );
-  fd_stake_delegations_refresh( ctx->stake_delegations,
-                                ctx->lead.epoch,
-                                stake_history, /* may be NULL */
-                                &warmup_cooldown_rate_epoch,
-                                FD_FEATURE_ACTIVE( ctx->lead.bank_slot, features, remove_inactive_stakes ) );
 
   if( FD_UNLIKELY( ctx->fast_boot.enabled ) ) {
     fd_accdb_snapshot_load_mark_written( ctx->accdb );
@@ -2134,20 +2110,13 @@ handle_control_frag( fd_snapin_tile_t *  ctx,
         fd_accdb_fork_id_t null_fork_id = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
         ctx->lead.accdb_root_fork_id = fd_accdb_attach_child( ctx->accdb, null_fork_id );
 
-        /* The full and incremental snapshots behind a fast boot are
-           written on a fork under the stream's.  Until the snapshot
-           loading is done, replay must solely rely on the stream's
-           fork id for account lookups. */
-        fd_accdb_fork_id_t parent = ctx->lead.accdb_root_fork_id;
-        if( FD_UNLIKELY( ctx->fast_boot.enabled ) ) {
-          ctx->lead.fast_boot.snapshot_fork_id = fd_accdb_attach_child( ctx->accdb, parent );
-          parent = ctx->lead.fast_boot.snapshot_fork_id;
-        }
-
         /* The full snapshot is written on its own fork and rooted when
            the load ends, so nothing outside that fork sees it until the
            whole load is complete. */
-        ctx->lead.accdb_full_fork_id = fd_accdb_attach_child( ctx->accdb, parent );
+        ctx->lead.accdb_full_fork_id = fd_accdb_attach_child( ctx->accdb, ctx->lead.accdb_root_fork_id );
+
+        /* Behind a fast boot that fork is the stream's.  The snapshots
+           load on the root fork, hidden until they are done. */
         if( FD_UNLIKELY( ctx->fast_boot.enabled ) ) fd_accdb_snapshot_hide_parent( ctx->accdb, ctx->lead.accdb_full_fork_id );
 
         fd_accdb_snapshot_load_begin( ctx->accdb );
@@ -2178,7 +2147,7 @@ handle_control_frag( fd_snapin_tile_t *  ctx,
       /* Publish before acknowledging INIT.  Behind a fast boot the
          workers write the snapshots, not the stream. */
       fd_accdb_fork_id_t workers_fork;
-      if(      FD_UNLIKELY( ctx->fast_boot.enabled ) ) workers_fork = ctx->lead.fast_boot.snapshot_fork_id;
+      if(      FD_UNLIKELY( ctx->fast_boot.enabled ) ) workers_fork = ctx->lead.accdb_root_fork_id;
       else if( ctx->full )                             workers_fork = ctx->lead.accdb_full_fork_id;
       else                                             workers_fork = ctx->lead.accdb_incr_fork_id;
       FD_VOLATILE( ctx->shmem->fork_id    ) = (ulong)workers_fork.val;
@@ -2318,9 +2287,9 @@ handle_control_frag( fd_snapin_tile_t *  ctx,
 
       if( !ctx->full ) fd_accdb_snapshot_recover_delta( ctx->accdb, ctx->lead.accdb_incr_fork_id );
 
-      fd_accdb_fork_id_t load_fork_id = { .val = (ushort)ctx->load_fork };
-      fd_features_restore_chunk( &ctx->lead.bank->f.features, ctx->accdb, load_fork_id, ctx->lead.bank_slot, &ctx->lead.epoch_schedule, 0UL, 1UL );
       finish_load( ctx );
+
+      fd_features_restore_chunk( &ctx->lead.bank->f.features, ctx->accdb, ctx->lead.accdb_root_fork_id, ctx->lead.bank_slot, &ctx->lead.epoch_schedule, 0UL, 1UL );
 
       /* Notify replay when snapshot is fully loaded and verified. */
       fd_stem_publish( stem, ctx->lead.manifest_out.idx, fd_ssmsg_sig( FD_SSMSG_REPLAY_READY ), 0UL, 0UL, 0UL, 0UL, 0UL );
@@ -2398,8 +2367,8 @@ all_controls_seen( fd_snapin_tile_t const * ctx ) {
 }
 
 /* For the streaming snapin tile only.  Check if snapshot loading has
-   finished.  If it has, mark the load written, for replay to root the
-   snapshot fork and the stream fork and end snapshot loading, and shut
+   finished.  If it has, mark the load written, for the accounts
+   database to show the snapshots and end snapshot loading, and shut
    the stream down as we now have all the accounts we need to run the
    validator normally. */
 static void
@@ -2723,7 +2692,6 @@ unprivileged_init( fd_topo_t const *      topo,
   fd_memset( &ctx->lead.recovery.accdb_metadata, 0, sizeof(ctx->lead.recovery.accdb_metadata) );
   fd_memset( &ctx->lead.flags, 0, sizeof(ctx->lead.flags) );
   fd_memset( &ctx->lead.fast_boot, 0, sizeof(ctx->lead.fast_boot) );
-  ctx->lead.fast_boot.snapshot_fork_id = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
   ctx->lead.boot_timestamp = fd_log_wallclock();
 
   ctx->wfs_slot          = tile->snapin.wait_for_supermajority_at_slot;

@@ -2532,22 +2532,12 @@ init_after_snapshot( fd_replay_tile_t *  ctx,
   bank->progcache_fork_id = fd_progcache_fork_id_initial();
 
   bank->f.warmup_cooldown_rate_epoch = fd_slot_to_epoch( &bank->f.epoch_schedule, bank->f.features.reduce_stake_warmup_cooldown, NULL );
-  fd_stake_history_entry_t totals = fd_stake_delegations_totals( fd_banks_stake_delegations_root_query( ctx->banks ) );
-  bank->f.total_effective_stake    = totals.effective;
-  bank->f.total_activating_stake   = totals.activating;
-  bank->f.total_deactivating_stake = totals.deactivating;
 
   fd_vote_stakes_refresh( fd_bank_vote_stakes( bank ), bank->vote_stakes_fork_id, ctx->accdb, bank->accdb_fork_id );
 
-  if( FD_UNLIKELY( fd_accdb_snapshot_still_loading( ctx->accdb ) ) ) ctx->snapmk.base_slot = ULONG_MAX;
-
   ctx->snapshots_loading = 1;
+  fd_stake_delegations_root_during_load( fd_banks_stake_delegations_root_query( ctx->banks ) );
   fd_sched_set_lthash_inband_only( ctx->sched, 1 );
-
-  /* After both snapshots have been loaded in, we can determine if we should
-     start distributing rewards. */
-
-  fd_rewards_recalculate_partitioned_rewards( bank, ctx->accdb, ctx->runtime_stack, ctx->capture_ctx );
 
   /* Signals fd_startup_gate */
   FD_MGAUGE_SET( REPLAY, IS_RUNTIME_LOADED, 1UL );
@@ -3487,13 +3477,13 @@ can_process_rotor_fec( fd_replay_tile_t       * ctx,
     return PROCESS_FEC_WAIT;
   }
 
-  /* snapin's root fork and snapshot fork have no bank, hence the 2. */
+  /* snapin holds its root fork and the stream fork, hence the 2. */
   int forks_full = ctx->snapshots_loading && fd_banks_pool_used_cnt( ctx->banks )+2UL>=fd_banks_pool_max_cnt( ctx->banks );
   if( FD_UNLIKELY( !fd_banks_can_start_bank( ctx->banks ) || forks_full ) ) {
     int is_new_block = fec->fec_set_idx==fec->update_parent_fec_idx;
     if( FD_UNLIKELY( is_new_block ) ) {
       ctx->metrics.banks_full++;
-      if( FD_UNLIKELY( fd_sched_is_drained( ctx->sched ) && !ctx->snapmk.active && !ctx->strmk.active && !ctx->snapshots_loading ) ) *evict_banks_out = 1; /* see can_process_fec */
+      if( FD_UNLIKELY( fd_sched_is_drained( ctx->sched ) && !ctx->snapmk.active && !ctx->strmk.active ) ) *evict_banks_out = 1; /* see can_process_fec */
       return PROCESS_FEC_WAIT;
     }
   }
@@ -3557,7 +3547,7 @@ snapshot_due_for_root( fd_replay_tile_t * ctx,
                        ulong *            out_block_height ) {
   *out_incremental  = 0;
   *out_block_height = ULONG_MAX;
-  if( FD_LIKELY( !ctx->snapmk.supported || ctx->snapmk.active ) ) return 0;
+  if( FD_LIKELY( !ctx->snapmk.supported || ctx->snapmk.active || ctx->snapshots_loading ) ) return 0;
 
   /* A stream closed for this snapshot, so its block height is settled:
      the root walks there, not to a later one. */
@@ -3618,10 +3608,8 @@ try_advance_published_root( fd_replay_tile_t *  ctx,
 
   if( FD_LIKELY( ctx->published_root_slot==ctx->consensus_root_slot ) ) return 0;
 
-  /* accdb does not root while producing a snapshot.  Loading a fast
-     boot stream holds the root at its start slot until the load has
-     ended. */
-  if( FD_UNLIKELY( ctx->snapmk.active || ctx->snapshots_loading ) ) return 0;
+  /* accdb does not root while producing a snapshot. */
+  if( FD_UNLIKELY( ctx->snapmk.active ) ) return 0;
 
   /* If the new root is not available because the bank is/has been
      evicted, we can't advance the root.  Try again later. */
@@ -3779,8 +3767,6 @@ try_prune_sched( fd_replay_tile_t * ctx ) {
 
 static int
 try_prune_bank( fd_replay_tile_t * ctx ) {
-  if( FD_UNLIKELY( ctx->snapshots_loading ) ) return 0;
-
   fd_banks_prune_cancel_info_t cancel_info[ 1 ];
 
   int pruned = fd_banks_prune_one_bank( ctx->banks, cancel_info );
@@ -3815,11 +3801,21 @@ try_prune_bank( fd_replay_tile_t * ctx ) {
 static void
 finish_snapshot_load( fd_replay_tile_t * ctx ) {
   fd_bank_t * bank = fd_banks_root( ctx->banks );
-  refresh_vote_account_staked( ctx, bank );
+
+  fd_stake_delegations_t * root_delegations = fd_banks_stake_delegations_root_query( ctx->banks );
+  uchar              stake_history_data[ FD_SYSVAR_STAKE_HISTORY_BINCODE_SZ ];
+  fd_stake_history_t stake_history_[1];
+  fd_stake_history_t const * stake_history = fd_sysvar_stake_history_read( ctx->accdb, bank->accdb_fork_id, stake_history_data, stake_history_ );
+  fd_stake_delegations_refresh(
+      root_delegations,
+      bank->f.epoch,
+      stake_history, /* may be NULL */
+      &bank->f.warmup_cooldown_rate_epoch,
+      FD_FEATURE_ACTIVE_BANK( bank, remove_inactive_stakes ) );
 
   /* A fast boot makes its banks before the snapshots are loaded.  Give
      them the stake totals now. */
-  fd_stake_history_entry_t totals = fd_stake_delegations_totals( fd_banks_stake_delegations_root_query( ctx->banks ) );
+  fd_stake_history_entry_t totals = fd_stake_delegations_totals( root_delegations );
   for( ulong b=0UL; b<ctx->max_live_slots; b++ ) {
     fd_bank_t * live = fd_banks_bank_query( ctx->banks, b );
     if( FD_UNLIKELY( !live ) ) continue;
@@ -3828,10 +3824,11 @@ finish_snapshot_load( fd_replay_tile_t * ctx ) {
     live->f.total_deactivating_stake = totals.deactivating;
   }
 
-  /* Report every stake delegation as it stands now that the load is
-     done. */
+  /* Emit the stake-delegations boot baseline from the finalized root
+     cache (snapshot accepted and refreshed, or genesis loaded), so the
+     rows match the post-reconciliation cache rather than the raw
+     account stream. */
   if( FD_UNLIKELY( ctx->report_runtime_diffs ) ) {
-    fd_stake_delegations_t * root_delegations = fd_banks_stake_delegations_root_query( ctx->banks );
     fd_stake_delegations_iter_t iter_[1];
     for( fd_stake_delegations_iter_t * iter = fd_stake_delegations_iter_init( iter_, root_delegations );
          !fd_stake_delegations_iter_done( iter );
@@ -3843,6 +3840,13 @@ finish_snapshot_load( fd_replay_tile_t * ctx ) {
                                                      d->vote_account.uc, d->stake, ae, de, d->credits_observed );
     }
   }
+
+  refresh_vote_account_staked( ctx, bank );
+
+  /* After both snapshots have been loaded in, we can determine if we should
+     start distributing rewards. */
+
+  fd_rewards_recalculate_partitioned_rewards( bank, ctx->accdb, ctx->runtime_stack, ctx->capture_ctx );
 
   ctx->snapshots_loading   = 0;
   ctx->epoch_boundary_hold = 0;
@@ -3862,21 +3866,6 @@ after_credit( fd_replay_tile_t *  ctx,
 
   if( FD_UNLIKELY( ctx->halt_replay && !ctx->is_leader ) ) return;
   if( FD_UNLIKELY( !ctx->is_booted ) ) return;
-
-  /* The snapshots behind a fast boot stream are all written.  Root
-     their fork, which is the parent of the stream's.  Their accounts
-     show once the accounts database has applied that root.  Then end
-     the load and root the stream's fork. */
-  if( FD_UNLIKELY( ctx->snapshots_loading && fd_accdb_snapshot_load_written( ctx->accdb ) && !fd_accdb_requests_pending( ctx->accdb ) ) ) {
-    fd_accdb_fork_id_t stream_fork = fd_banks_root( ctx->banks )->accdb_fork_id;
-    fd_accdb_fork_id_t snap_fork   = fd_accdb_fork_parent( ctx->accdb, stream_fork );
-    if( FD_UNLIKELY( fd_accdb_root_fork_id( ctx->accdb ).val!=snap_fork.val ) ) {
-      fd_accdb_advance_root( ctx->accdb, snap_fork );
-    } else {
-      fd_accdb_snapshot_load_end( ctx->accdb );
-      fd_accdb_advance_root( ctx->accdb, stream_fork );
-    }
-  }
 
   if( FD_UNLIKELY( ctx->snapshots_loading && !fd_accdb_snapshot_still_loading( ctx->accdb ) ) ) {
     finish_snapshot_load( ctx );

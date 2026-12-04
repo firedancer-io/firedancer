@@ -1321,7 +1321,7 @@ test_snapshot_write_one( fd_accdb_t *       accdb,
   uchar results[ 1 ];
   ulong replaced_slots[ 1 ];
   int mode = fork_id.val!=USHORT_MAX ? FD_ACCDB_SNAPSHOT_MODE_INCREMENTAL : FD_ACCDB_SNAPSHOT_MODE_FULL;
-  if( mode==FD_ACCDB_SNAPSHOT_MODE_FULL ) fork_id = fd_accdb_root_fork_id( accdb );
+  if( mode==FD_ACCDB_SNAPSHOT_MODE_FULL ) fork_id = test_shmem_mem->root_fork_id;
   int result = fd_accdb_snapshot_write_batch( accdb, fork_id, mode, 1UL, pubkeys, slots, lamports_arr,
                                                data_lens, executables, file_offsets, &ignored,
                                                &replaced, &loaded, out_replaced_lamports,
@@ -1848,7 +1848,7 @@ test_write_batch( fd_accdb_t *                         accdb,
                   int const                            executables[],
                   test_store_ctx_t *                   store ) {
   int mode = fork_id.val!=USHORT_MAX ? FD_ACCDB_SNAPSHOT_MODE_INCREMENTAL : FD_ACCDB_SNAPSHOT_MODE_FULL;
-  if( mode==FD_ACCDB_SNAPSHOT_MODE_FULL ) fork_id = fd_accdb_root_fork_id( accdb );
+  if( mode==FD_ACCDB_SNAPSHOT_MODE_FULL ) fork_id = test_shmem_mem->root_fork_id;
   return test_write_batch_on( accdb, fork_id, mode, cnt, pubkeys, slots, lamports, data_lens, executables, store );
 }
 
@@ -1910,127 +1910,392 @@ test_read_one_meta( void ) {
   test_teardown( accdb, fd );
 }
 
-/* test_fork_hide_parent: a fork reads past a hidden parent until
-   that parent is rooted, and its own records stay ahead of the
-   hidden ones whichever side writes first. */
+/* test_fork_hide_parent: the snapshots behind a fast boot stream.
+   They are written on the root fork and hidden while they load, the
+   root moves on meanwhile, and the end of the load shows them. */
 static void
 test_fork_hide_parent( void ) {
   int fd;
   fd_accdb_t * accdb = test_setup( &fd, 1024UL, 64UL, 8192UL, 8192UL, 1UL<<30UL );
   test_store_ctx_t store = { .fd=fd };
-  fd_accdb_fork_id_t root  = fd_accdb_attach_child( accdb, SENTINEL );
-  fd_accdb_fork_id_t snap  = fd_accdb_attach_child( accdb, root );
-  fd_accdb_fork_id_t seen  = fd_accdb_attach_child( accdb, snap );
-  fd_accdb_fork_id_t blind = fd_accdb_attach_child( accdb, snap );
-  fd_accdb_snapshot_hide_parent( accdb, blind );
-  fd_accdb_fork_id_t child = fd_accdb_attach_child( accdb, blind ); /* inherits the hiding */
+  fd_accdb_fork_id_t snap   = fd_accdb_attach_child( accdb, SENTINEL );
+  fd_accdb_fork_id_t stream = fd_accdb_attach_child( accdb, snap );
+  fd_accdb_snapshot_hide_parent( accdb, stream );
+  while( fd_accdb_requests_pending( accdb ) ) drain_background( accdb );
+  FD_TEST( test_shmem_mem->root_fork_id.val==stream.val );
+  fd_accdb_fork_id_t b1 = fd_accdb_attach_child( accdb, stream );
   fd_accdb_snapshot_load_begin( accdb );
 
-  /* pk1 only on snap; pk2 snap first, then blind; pk3 blind first. */
-  uchar pk1[ 32 ] = {9}; uchar pk2[ 32 ] = {8}; uchar pk3[ 32 ] = {7};
-  uchar const * k1[ 1 ] = { pk1 }; uchar const * k2[ 1 ] = { pk2 }; uchar const * k3[ 1 ] = { pk3 };
-  ulong snap_slot[ 1 ] = { 5UL };    ulong blind_slot[ 1 ] = { 7UL };
-  ulong snap_lamp[ 1 ] = { 100UL };  ulong blind_lamp[ 1 ] = { 200UL };
+  uchar pk1[ 32 ] = {9}; uchar pk2[ 32 ] = {8}; uchar pk3[ 32 ] = {7}; uchar pk4[ 32 ] = {6};
+  uchar pk5[ 32 ] = {5}; uchar pk6[ 32 ] = {4}; uchar pk7[ 32 ] = {3};
+  uchar const * k1[ 1 ] = { pk1 }; uchar const * k2[ 1 ] = { pk2 }; uchar const * k3[ 1 ] = { pk3 }; uchar const * k4[ 1 ] = { pk4 };
+  uchar const * k5[ 1 ] = { pk5 }; uchar const * k6[ 1 ] = { pk6 }; uchar const * k7[ 1 ] = { pk7 };
+  ulong full_slot[ 1 ] = { 5UL }; ulong incr_slot[ 1 ] = { 6UL }; ulong stream_slot[ 1 ] = { 7UL };
+  ulong l10[ 1 ] = { 10UL }; ulong l20[ 1 ] = { 20UL }; ulong l30[ 1 ] = { 30UL }; ulong l100[ 1 ] = { 100UL };
+  ulong l200[ 1 ] = { 200UL }; ulong l300[ 1 ] = { 300UL }; ulong l400[ 1 ] = { 400UL }; ulong zero[ 1 ] = { 0UL };
   ulong len[ 1 ] = { 0UL }; int exec[ 1 ] = { 0 };
-  test_write_batch_on( accdb, snap,  FD_ACCDB_SNAPSHOT_MODE_FULL, 1UL, k1, snap_slot,  snap_lamp,  len, exec, &store );
-  test_write_batch_on( accdb, snap,  FD_ACCDB_SNAPSHOT_MODE_FULL, 1UL, k2, snap_slot,  snap_lamp,  len, exec, &store );
-  test_write_batch_on( accdb, blind, FD_ACCDB_SNAPSHOT_MODE_STREAM, 1UL, k2, blind_slot, blind_lamp, len, exec, &store );
-  test_write_batch_on( accdb, blind, FD_ACCDB_SNAPSHOT_MODE_STREAM, 1UL, k3, blind_slot, blind_lamp, len, exec, &store );
-  test_write_batch_on( accdb, snap,  FD_ACCDB_SNAPSHOT_MODE_FULL, 1UL, k3, snap_slot,  snap_lamp,  len, exec, &store );
+  test_batch_result_t r;
 
-  /* A hidden record is not there yet to the hiding fork, an empty
-     streamed one is: that is how a fast boot peer tells a key not
-     streamed yet from one that does not exist. */
-  uchar pk4[ 32 ] = {6}; uchar const * k4[ 1 ] = { pk4 }; ulong zero[ 1 ] = { 0UL };
-  test_write_batch_on( accdb, blind, FD_ACCDB_SNAPSHOT_MODE_STREAM, 1UL, k4, blind_slot, zero, len, exec, &store );
-  FD_TEST(  fd_accdb_has_record( accdb, blind, pk4 ) && !fd_accdb_exists( accdb, blind, pk4 ) );
-  FD_TEST( !fd_accdb_has_record( accdb, blind, pk1 ) &&  fd_accdb_has_record( accdb, seen, pk1 ) );
-  FD_TEST(  fd_accdb_has_record( accdb, blind, pk2 ) );
+  /* pk1 only in the snapshot.  pk2 snapshot first, then the stream:
+     the stream's record supersedes the copy.  pk3 the stream first:
+     the snapshot copy is dropped.  pk4 does not exist, says the
+     stream.  pk7 twice in the snapshot.  pk8 deleted in the snapshot,
+     then in the stream: nothing funded is superseded. */
+  uchar pk8[ 32 ] = {2}; uchar const * k8[ 1 ] = { pk8 };
+  test_write_batch_on( accdb, snap,   FD_ACCDB_SNAPSHOT_MODE_FULL,   1UL, k1, full_slot,   l100, len, exec, &store );
+  test_write_batch_on( accdb, snap,   FD_ACCDB_SNAPSHOT_MODE_FULL,   1UL, k2, full_slot,   l100, len, exec, &store );
+  r = test_write_batch_on( accdb, stream, FD_ACCDB_SNAPSHOT_MODE_STREAM, 1UL, k2, stream_slot, l200, len, exec, &store );
+  FD_TEST( r.results[ 0 ]==FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS && r.replaced_slots[ 0 ]==5UL && r.replaced_lamports==100UL );
+  r = test_write_batch_on( accdb, stream, FD_ACCDB_SNAPSHOT_MODE_STREAM, 1UL, k3, stream_slot, l200, len, exec, &store );
+  FD_TEST( r.results[ 0 ]==FD_ACCDB_SNAPSHOT_WRITE_LOADED );
+  r = test_write_batch_on( accdb, snap, FD_ACCDB_SNAPSHOT_MODE_FULL, 1UL, k3, full_slot,   l100, len, exec, &store );
+  FD_TEST( r.results[ 0 ]==FD_ACCDB_SNAPSHOT_WRITE_IGNORED );
+  test_write_batch_on( accdb, stream, FD_ACCDB_SNAPSHOT_MODE_STREAM, 1UL, k4, stream_slot, zero, len, exec, &store );
+  test_write_batch_on( accdb, snap,   FD_ACCDB_SNAPSHOT_MODE_FULL,   1UL, k8, incr_slot,   zero, len, exec, &store );
+  r = test_write_batch_on( accdb, stream, FD_ACCDB_SNAPSHOT_MODE_STREAM, 1UL, k8, stream_slot, l200, len, exec, &store );
+  FD_TEST( r.results[ 0 ]==FD_ACCDB_SNAPSHOT_WRITE_LOADED && r.replaced_slots[ 0 ]==ULONG_MAX );
+  test_write_batch_on( accdb, snap,   FD_ACCDB_SNAPSHOT_MODE_FULL,   1UL, k7, full_slot,   l10,  len, exec, &store );
+  r = test_write_batch_on( accdb, snap, FD_ACCDB_SNAPSHOT_MODE_FULL, 1UL, k7, incr_slot,   l30,  len, exec, &store );
+  FD_TEST( r.results[ 0 ]==FD_ACCDB_SNAPSHOT_WRITE_REPLACED );
 
-  FD_TEST( fd_accdb_lamports( accdb, seen,  pk1 )==100UL );
-  FD_TEST( fd_accdb_lamports( accdb, seen,  pk2 )==100UL );
-  FD_TEST( fd_accdb_lamports( accdb, seen,  pk3 )==100UL );
-  FD_TEST( fd_accdb_lamports( accdb, blind, pk1 )==0UL   );
-  FD_TEST( fd_accdb_lamports( accdb, child, pk1 )==0UL   );
-  FD_TEST( fd_accdb_lamports( accdb, blind, pk2 )==200UL );
-  FD_TEST( fd_accdb_lamports( accdb, child, pk2 )==200UL );
-  FD_TEST( fd_accdb_lamports( accdb, blind, pk3 )==200UL );
-  FD_TEST( fd_accdb_lamports( accdb, child, pk3 )==200UL );
+  /* A hidden record is not there yet, an empty streamed one is: that
+     is how a fast boot peer tells a key not streamed yet from one
+     that does not exist. */
+  FD_TEST( !fd_accdb_has_record( accdb, b1, pk1 ) && !fd_accdb_has_record( accdb, b1, pk7 ) );
+  FD_TEST(  fd_accdb_has_record( accdb, b1, pk4 ) && !fd_accdb_exists( accdb, b1, pk4 ) );
+  FD_TEST( fd_accdb_lamports( accdb, b1, pk1 )==0UL   );
+  FD_TEST( fd_accdb_lamports( accdb, b1, pk2 )==200UL );
+  FD_TEST( fd_accdb_lamports( accdb, b1, pk3 )==200UL );
 
-  /* Rooting snap reveals pk1; blind's own records still win. */
-  fd_accdb_advance_root( accdb, snap );
-  drain_background( accdb );
-  FD_TEST( fd_accdb_lamports( accdb, blind, pk1 )==100UL );
-  FD_TEST( fd_accdb_lamports( accdb, child, pk1 )==100UL );
-  FD_TEST( fd_accdb_lamports( accdb, blind, pk2 )==200UL );
-  FD_TEST( fd_accdb_lamports( accdb, child, pk2 )==200UL );
-  FD_TEST( fd_accdb_lamports( accdb, blind, pk3 )==200UL );
-  FD_TEST( fd_accdb_lamports( accdb, child, pk3 )==200UL );
-  fd_accdb_advance_root( accdb, blind );
-  drain_background( accdb );
-  FD_TEST( fd_accdb_lamports( accdb, child, pk2 )==200UL );
-  FD_TEST( fd_accdb_lamports( accdb, child, pk3 )==200UL );
-  fd_accdb_snapshot_load_end( accdb );
-  FD_TEST(  fd_accdb_has_record( accdb, child, pk1 ) );
-  FD_TEST( !fd_accdb_has_record( accdb, child, pk4 ) ); /* rooting drops empty records */
-  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==3UL ); /* and the shadowed copies */
+  /* Every kind of read skips a hidden record (pk9 has data). */
+  uchar pk9[ 32 ] = {1}; uchar const * k9[ 1 ] = { pk9 }; ulong len8[ 1 ] = { 8UL };
+  ulong got; ulong got_len; ulong got_lamports; int got_exec; int got_pd; uchar got_owner[ 32 ]; uchar got_data[ 8 ];
+  test_write_batch_on( accdb, snap, FD_ACCDB_SNAPSHOT_MODE_FULL, 1UL, k9, full_slot, l100, len8, exec, &store );
+  FD_TEST( !accdb_read( accdb, b1, pk9, &got, NULL, NULL, NULL ) );
+  FD_TEST( fd_accdb_read_one_nocache( accdb, b1, pk9, &got_lamports, &got_exec, got_owner, got_data, &got_len )==FD_ACCDB_READ_ONE_NOCACHE_MISS );
+  FD_TEST( !fd_accdb_exists( accdb, b1, pk9 ) && !fd_accdb_lamports( accdb, b1, pk9 ) && !fd_accdb_data_len( accdb, b1, pk9 ) );
+  FD_TEST( !fd_accdb_probe_pd_this_fork( accdb, snap, pk9, &got_pd, &got_len, &got_lamports ) ); /* even on its own fork */
+
+  /* A block rewrites pk5 and closes pk6, and is rooted while the
+     snapshots still load. */
+  test_write_batch_on( accdb, stream, FD_ACCDB_SNAPSHOT_MODE_STREAM, 1UL, k5, stream_slot, l300, len, exec, &store );
+  test_write_batch_on( accdb, snap,   FD_ACCDB_SNAPSHOT_MODE_FULL,   1UL, k6, full_slot,   l10,  len, exec, &store );
+  test_write_batch_on( accdb, stream, FD_ACCDB_SNAPSHOT_MODE_STREAM, 1UL, k6, stream_slot, l400, len, exec, &store );
+  accdb_write( accdb, b1, pk5, 350UL, NULL, 0UL, owner2 );
+  accdb_write( accdb, b1, pk6, 0UL,   NULL, 0UL, owner2 );
+  fd_accdb_fork_id_t b2 = fd_accdb_attach_child( accdb, b1 );
+  fd_accdb_advance_root( accdb, b1 );
+  while( fd_accdb_requests_pending( accdb ) ) drain_background( accdb );
+  FD_TEST( test_shmem_mem->root_fork_id.val==b1.val && fd_accdb_snapshot_still_loading( accdb ) );
+  FD_TEST( fd_accdb_lamports( accdb, b2, pk5 )==350UL );
+  FD_TEST( fd_accdb_has_record( accdb, b2, pk6 ) && !fd_accdb_exists( accdb, b2, pk6 ) ); /* the deletion marker is kept */
+  FD_TEST( !fd_accdb_has_record( accdb, b2, pk1 ) );
+  fd_accdb_flush_metrics( accdb );
+  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==9UL ); /* a superseded copy is gone at once */
+
+  /* Snapshot copies that arrive after the root moved lose. */
+  r = test_write_batch_on( accdb, snap, FD_ACCDB_SNAPSHOT_MODE_FULL, 1UL, k5, full_slot, l100, len, exec, &store );
+  FD_TEST( r.results[ 0 ]==FD_ACCDB_SNAPSHOT_WRITE_IGNORED );
+  r = test_write_batch_on( accdb, snap, FD_ACCDB_SNAPSHOT_MODE_FULL, 1UL, k6, incr_slot, l20,  len, exec, &store );
+  FD_TEST( r.results[ 0 ]==FD_ACCDB_SNAPSHOT_WRITE_IGNORED );
+  FD_TEST( fd_accdb_lamports( accdb, b2, pk5 )==350UL && !fd_accdb_exists( accdb, b2, pk6 ) );
+
+  /* The loaders stop.  The accdb tile ends the load with no request. */
+  fd_accdb_snapshot_load_mark_written( accdb );
+  FD_TEST( fd_accdb_snapshot_still_loading( accdb ) );
+  FD_TEST( !fd_accdb_has_record( accdb, b2, pk1 ) );
+  while( fd_accdb_snapshot_still_loading( accdb ) || fd_accdb_requests_pending( accdb ) ) drain_background( accdb );
+  FD_TEST( fd_accdb_lamports( accdb, b2, pk1 )==100UL );
+  FD_TEST( fd_accdb_lamports( accdb, b2, pk2 )==200UL );
+  FD_TEST( fd_accdb_lamports( accdb, b2, pk3 )==200UL );
+  FD_TEST( fd_accdb_lamports( accdb, b2, pk5 )==350UL );
+  FD_TEST( fd_accdb_lamports( accdb, b2, pk7 )==30UL  );
+  FD_TEST( fd_accdb_lamports( accdb, b2, pk8 )==200UL );
+  FD_TEST( accdb_read( accdb, b2, pk9, &got, NULL, NULL, NULL ) && got==100UL );
+  FD_TEST( fd_accdb_read_one_nocache( accdb, b2, pk9, &got_lamports, &got_exec, got_owner, got_data, &got_len )!=FD_ACCDB_READ_ONE_NOCACHE_MISS );
+  FD_TEST( fd_accdb_exists( accdb, b2, pk9 ) && fd_accdb_data_len( accdb, b2, pk9 )==8UL );
+  FD_TEST( fd_accdb_has_record( accdb, b2, pk4 ) && !fd_accdb_exists( accdb, b2, pk4 ) ); /* the empty record stays */
+  FD_TEST( fd_accdb_has_record( accdb, b2, pk6 ) && !fd_accdb_exists( accdb, b2, pk6 ) ); /* and the deletion marker, with nothing behind it */
+  fd_accdb_flush_metrics( accdb );
+  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==9UL ); /* no shadowed copy is left */
+  FD_TEST( test_shmem_mem->unlinked_head==UINT_MAX && test_shmem_mem->deferred_acc_head==UINT_MAX ); /* and the copies are released */
   test_teardown( accdb, fd );
 }
 
-/* test_snapshot_load_written: the end of a fast boot load.  The loader
-   marks the load written.  The owner of the fork tree roots the hidden
-   fork, whose records show once that root is applied, ends the load
-   and roots the stream fork. */
+/* test_fork_hide_parent_retry: a fast boot load is abandoned midway
+   and started over.  Nothing of the first attempt is left, for reads
+   or for the accdb tile. */
 static void
-test_snapshot_load_written( void ) {
+test_fork_hide_parent_retry( void ) {
   int fd;
   fd_accdb_t * accdb = test_setup( &fd, 1024UL, 64UL, 8192UL, 8192UL, 1UL<<30UL );
   test_store_ctx_t store = { .fd=fd };
-  fd_accdb_fork_id_t root   = fd_accdb_attach_child( accdb, SENTINEL );
-  fd_accdb_fork_id_t snap   = fd_accdb_attach_child( accdb, root );
+  uchar pk1[ 32 ] = {9}; uchar pk2[ 32 ] = {8};
+  uchar const * k1[ 1 ] = { pk1 }; uchar const * k2[ 1 ] = { pk2 };
+  ulong full_slot[ 1 ] = { 5UL }; ulong stream_slot[ 1 ] = { 7UL };
+  ulong l100[ 1 ] = { 100UL }; ulong l200[ 1 ] = { 200UL }; ulong zero[ 1 ] = { 0UL };
+  ulong len[ 1 ] = { 0UL }; int exec[ 1 ] = { 0 };
+
+  for( ulong attempt=0UL; attempt<2UL; attempt++ ) {
+    fd_accdb_fork_id_t snap   = fd_accdb_attach_child( accdb, SENTINEL );
+    fd_accdb_fork_id_t stream = fd_accdb_attach_child( accdb, snap );
+    fd_accdb_snapshot_hide_parent( accdb, stream );
+    while( fd_accdb_requests_pending( accdb ) ) drain_background( accdb );
+    fd_accdb_fork_id_t b1 = fd_accdb_attach_child( accdb, stream );
+    fd_accdb_snapshot_load_begin( accdb );
+
+    /* Each attempt unlinks a snapshot copy, which waits for the accdb
+       tile. */
+    test_write_batch_on( accdb, snap,   FD_ACCDB_SNAPSHOT_MODE_FULL,   1UL, k1, full_slot,   zero, len, exec, &store );
+    test_write_batch_on( accdb, snap,   FD_ACCDB_SNAPSHOT_MODE_FULL,   1UL, k2, full_slot,   l100, len, exec, &store );
+    test_write_batch_on( accdb, stream, FD_ACCDB_SNAPSHOT_MODE_STREAM, 1UL, k2, stream_slot, l200, len, exec, &store );
+    FD_TEST( fd_accdb_lamports( accdb, b1, pk2 )==200UL );
+    FD_TEST( test_shmem_mem->unlinked_head!=UINT_MAX );
+
+    if( !attempt ) {
+      fd_accdb_reset( accdb );
+      FD_TEST( !fd_accdb_requests_pending( accdb ) && !fd_accdb_snapshot_still_loading( accdb ) );
+      FD_TEST( test_shmem_mem->unlinked_head==UINT_MAX );
+      drain_background( accdb );
+      fd_accdb_flush_metrics( accdb );
+      FD_TEST( !fd_accdb_shmetrics( accdb )->accounts_total );
+      continue;
+    }
+
+    fd_accdb_snapshot_load_mark_written( accdb );
+    while( fd_accdb_snapshot_still_loading( accdb ) || fd_accdb_requests_pending( accdb ) ) drain_background( accdb );
+    FD_TEST( fd_accdb_lamports( accdb, b1, pk2 )==200UL && fd_accdb_has_record( accdb, b1, pk1 ) && !fd_accdb_exists( accdb, b1, pk1 ) );
+    fd_accdb_flush_metrics( accdb );
+    FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==2UL );
+    FD_TEST( test_shmem_mem->unlinked_head==UINT_MAX && test_shmem_mem->deferred_acc_head==UINT_MAX );
+  }
+  test_teardown( accdb, fd );
+}
+
+/* test_snapshot_load_model runs a random mix of what a fast boot does
+   to the accounts database (snapshot copies, stream records, blocks
+   that write and close accounts, roots, dead forks, the end of the
+   load) and checks every read and the index against a plain table. */
+
+#define MODEL_KEYS (40UL)
+
+/* model_index_check walks the whole index.  A key has one rooted
+   record if base says so, hidden if base is 1, behind the live[ k ]
+   records of the blocks not rooted yet. */
+
+static void
+model_index_check( uchar         pk[ MODEL_KEYS ][ 32 ],
+                   int const *   base,
+                   ulong const * live ) {
+  fd_accdb_shmem_t * shmem = test_shmem_mem;
+
+  /* The index sits behind the fork pool, as in fd_accdb_shmem_new. */
+  FD_SCRATCH_ALLOC_INIT( l, shmem );
+  /*                                 */FD_SCRATCH_ALLOC_APPEND( l, FD_ACCDB_SHMEM_ALIGN,           sizeof(fd_accdb_shmem_t)                                              );
+  /*                                 */FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_fork_shmem_t), shmem->max_live_slots*sizeof(fd_accdb_fork_shmem_t)                   );
+  /*                                 */FD_SCRATCH_ALLOC_APPEND( l, descends_set_align(),           shmem->max_live_slots*descends_set_footprint( shmem->max_live_slots ) );
+  uint const *               acc_map  = FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),                  shmem->chain_cnt*sizeof(uint)                                         );
+  fd_accdb_accmeta_t const * acc_pool = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_accmeta_t),    shmem->max_accounts*sizeof(fd_accdb_accmeta_t)                        );
+
+  ulong rooted_seen[ MODEL_KEYS ] = {0};
+  ulong live_seen  [ MODEL_KEYS ] = {0};
+  for( ulong c=0UL; c<shmem->chain_cnt; c++ ) {
+    for( uint a=acc_map[ c ]; a!=UINT_MAX; a=acc_pool[ a ].map.next ) {
+      fd_accdb_accmeta_t const * m = &acc_pool[ a ];
+      ulong k = 0UL;
+      while( k<MODEL_KEYS && memcmp( m->key.pubkey, pk[ k ], 32UL ) ) k++;
+      FD_TEST( k<MODEL_KEYS );
+      if( m->key.generation>shmem->done.root_gen ) {
+        FD_TEST( !rooted_seen[ k ] );
+        live_seen[ k ]++;
+      } else {
+        FD_TEST( ( m->key.generation<shmem->stream_gen )==( base[ k ]==1 ) );
+        rooted_seen[ k ]++;
+      }
+    }
+  }
+  for( ulong k=0UL; k<MODEL_KEYS; k++ ) FD_TEST( rooted_seen[ k ]==(ulong)!!base[ k ] && live_seen[ k ]==live[ k ] );
+}
+
+static void
+test_snapshot_load_model( uint seed ) {
+  fd_rng_t rng_[ 1 ]; fd_rng_t * rng = fd_rng_join( fd_rng_new( rng_, seed, 0UL ) );
+  int fd;
+  fd_accdb_t * accdb = test_setup( &fd, 4096UL, 64UL, 8192UL, 8192UL, 1UL<<30UL );
+  test_store_ctx_t store = { .fd=fd };
+
+  fd_accdb_fork_id_t snap   = fd_accdb_attach_child( accdb, SENTINEL );
   fd_accdb_fork_id_t stream = fd_accdb_attach_child( accdb, snap );
   fd_accdb_snapshot_hide_parent( accdb, stream );
-  fd_accdb_fork_id_t block  = fd_accdb_attach_child( accdb, stream );
+  while( fd_accdb_requests_pending( accdb ) ) drain_background( accdb );
   fd_accdb_snapshot_load_begin( accdb );
-  FD_TEST( fd_accdb_snapshot_still_loading( accdb ) && !fd_accdb_snapshot_load_written( accdb ) );
-  FD_TEST( fd_accdb_fork_parent( accdb, stream ).val==snap.val && fd_accdb_fork_parent( accdb, block ).val==stream.val );
 
-  /* pk1 only on snap; pk2 on snap and on stream; pk3 empty on stream. */
-  uchar pk1[ 32 ] = {9}; uchar pk2[ 32 ] = {8}; uchar pk3[ 32 ] = {7};
-  uchar const * k1[ 1 ] = { pk1 }; uchar const * k2[ 1 ] = { pk2 }; uchar const * k3[ 1 ] = { pk3 };
-  ulong snap_slot[ 1 ] = { 5UL };   ulong stream_slot[ 1 ] = { 7UL };
-  ulong snap_lamp[ 1 ] = { 100UL }; ulong stream_lamp[ 1 ] = { 200UL }; ulong zero[ 1 ] = { 0UL };
-  ulong len[ 1 ] = { 0UL }; int exec[ 1 ] = { 0 };
-  test_write_batch_on( accdb, snap,   FD_ACCDB_SNAPSHOT_MODE_FULL,   1UL, k1, snap_slot,   snap_lamp,   len, exec, &store );
-  test_write_batch_on( accdb, snap,   FD_ACCDB_SNAPSHOT_MODE_FULL,   1UL, k2, snap_slot,   snap_lamp,   len, exec, &store );
-  test_write_batch_on( accdb, stream, FD_ACCDB_SNAPSHOT_MODE_STREAM, 1UL, k2, stream_slot, stream_lamp, len, exec, &store );
-  test_write_batch_on( accdb, stream, FD_ACCDB_SNAPSHOT_MODE_STREAM, 1UL, k3, stream_slot, zero,        len, exec, &store );
+  /* The snapshot holds a full copy and an incremental copy of a key.
+     Either may be missing, and the incremental may say it is gone. */
+  static uchar pk[ MODEL_KEYS ][ 32 ];
+  ulong full [ MODEL_KEYS ]; int has_full[ MODEL_KEYS ];
+  ulong incr [ MODEL_KEYS ]; int has_incr[ MODEL_KEYS ];
+  ulong snapv[ MODEL_KEYS ];    /* what the snapshot ends up saying */
+  int   known[ MODEL_KEYS ];    /* the stream brought it, or a block wrote it after the load */
+  ulong tipv [ MODEL_KEYS ];    /* its value at the tip, once known */
+  int   base  [ MODEL_KEYS ];   /* its rooted record: 0 none, 1 a hidden snapshot copy, 2 one that reads */
+  ulong order[ 2UL*MODEL_KEYS ]; ulong order_cnt = 0UL; ulong full_cnt = 0UL;
+  /* The keys share four hash chains, so records of other keys sit
+     between the records of a key. */
+  ulong seq = 0x1000UL;
+  for( ulong k=0UL; k<MODEL_KEYS; k++ ) {
+    do {
+      fd_memset( pk[ k ], 0, 32UL ); FD_STORE( ulong, pk[ k ], seq++ );
+    } while( ( fd_hash32( pk[ k ], test_shmem_mem->seed )&( test_shmem_mem->chain_cnt-1UL ) )>=4UL );
+    has_full[ k ] = !!( fd_rng_uint( rng )&3U );  full[ k ] = 1UL+fd_rng_ulong_roll( rng, 1000UL );
+    has_incr[ k ] = !!( fd_rng_uint( rng )&1U );  incr[ k ] = ( fd_rng_uint( rng )&3U ) ? 1UL+fd_rng_ulong_roll( rng, 1000UL ) : 0UL;
+    snapv[ k ] = has_incr[ k ] ? incr[ k ] : has_full[ k ] ? full[ k ] : 0UL;
+    known[ k ] = 0; tipv[ k ] = 0UL; base[ k ] = 0;
+    if( has_full[ k ] ) order[ order_cnt++ ] = k;
+  }
+  full_cnt = order_cnt;
+  for( ulong k=0UL; k<MODEL_KEYS; k++ ) if( has_incr[ k ] ) order[ order_cnt++ ] = k | (1UL<<32);
+  for( ulong i=full_cnt; i>1UL; i-- ) {
+    ulong j = fd_rng_ulong_roll( rng, i );
+    fd_swap( order[ i-1UL ], order[ j ] );
+  }
+  for( ulong i=order_cnt; i>full_cnt+1UL; i-- ) {
+    ulong j = full_cnt+fd_rng_ulong_roll( rng, i-full_cnt );
+    fd_swap( order[ i-1UL ], order[ j ] );
+  }
+  ulong next_copy = 0UL;
 
-  /* Written is still loading: readers keep probing. */
-  fd_accdb_snapshot_load_mark_written( accdb );
-  FD_TEST( fd_accdb_snapshot_still_loading( accdb ) && fd_accdb_snapshot_load_written( accdb ) );
-  FD_TEST( !fd_accdb_has_record( accdb, block, pk1 ) );
+  static fd_accdb_fork_id_t chain[ 1024UL ]; ulong chain_cnt = 0UL; ulong rooted_cnt = 0UL;
+  static ulong wkey[ 1024UL ][ 3 ]; static ulong wval[ 1024UL ][ 3 ]; static ulong wcnt[ 1024UL ]; /* what each block wrote */
+  fd_accdb_fork_id_t tip = stream;
+  int   loading = 1;
+  ulong len [ 1 ] = { 0UL }; int exec[ 1 ] = { 0 };
 
-  /* The hidden records stay hidden until the root is applied. */
-  fd_accdb_advance_root( accdb, fd_accdb_fork_parent( accdb, stream ) );
-  FD_TEST( fd_accdb_requests_pending( accdb ) );
-  FD_TEST( fd_accdb_root_fork_id( accdb ).val==root.val && !fd_accdb_has_record( accdb, block, pk1 ) );
-  while( fd_accdb_requests_pending( accdb ) ) drain_background( accdb );
-  FD_TEST( fd_accdb_root_fork_id( accdb ).val==snap.val );
-  FD_TEST( fd_accdb_lamports( accdb, block, pk1 )==100UL );
-  FD_TEST( fd_accdb_lamports( accdb, block, pk2 )==200UL );
-  /* The stream fork is not rooted yet, so its empty record is still
-     there for a reader that probes. */
-  FD_TEST( fd_accdb_has_record( accdb, block, pk3 ) );
+# define MODEL_STREAM( k ) do {                                                                                              \
+    uchar const * key_[ 1 ] = { pk[ (k) ] }; ulong slot_[ 1 ] = { 7UL }; ulong lamp_[ 1 ] = { snapv[ (k) ] };                    \
+    test_write_batch_on( accdb, stream, FD_ACCDB_SNAPSHOT_MODE_STREAM, 1UL, key_, slot_, lamp_, len, exec, &store );             \
+    if( !known[ (k) ] ) { known[ (k) ] = 1; tipv[ (k) ] = snapv[ (k) ]; }                                                        \
+    base[ (k) ] = 2;                                                                                                             \
+  } while(0)
+# define MODEL_KNOW( k ) do {                                                                                                \
+    if( !known[ (k) ] ) { if( loading ) MODEL_STREAM( k ); else { known[ (k) ] = 1; tipv[ (k) ] = snapv[ (k) ]; } }              \
+  } while(0)
+# define MODEL_COPY() do {                                                                                                   \
+    ulong e_ = order[ next_copy++ ]; ulong k_ = e_ & 0xffffffffUL; int inc_ = !!( e_>>32 );                                      \
+    uchar const * key_[ 1 ] = { pk[ k_ ] }; ulong slot_[ 1 ] = { inc_ ? 6UL : 5UL }; ulong lamp_[ 1 ] = { inc_ ? incr[ k_ ] : full[ k_ ] }; \
+    test_write_batch_on( accdb, snap, FD_ACCDB_SNAPSHOT_MODE_FULL, 1UL, key_, slot_, lamp_, len, exec, &store );                 \
+    if( base[ k_ ]!=2 ) base[ k_ ] = 1;                                                                                          \
+  } while(0)
+  /* A deletion rooted while the snapshots load is kept as a record. */
+# define MODEL_ROOT() do {                                                                                                   \
+    for( ulong i_=0UL; i_<wcnt[ rooted_cnt ]; i_++ ) base[ wkey[ rooted_cnt ][ i_ ] ] = ( wval[ rooted_cnt ][ i_ ] || loading ) ? 2 : 0; \
+    fd_accdb_advance_root( accdb, chain[ rooted_cnt++ ] );                                                                       \
+    while( fd_accdb_requests_pending( accdb ) ) drain_background( accdb );                                                       \
+  } while(0)
+  /* The index holds at most one rooted record per key, and one per
+     key a block not rooted yet wrote.  Nothing else is left. */
+# define MODEL_INDEX() do {                                                                                                  \
+    ulong expect_ = 0UL; ulong live_[ MODEL_KEYS ] = {0};                                                                        \
+    for( ulong k_=0UL; k_<MODEL_KEYS; k_++ ) expect_ += (ulong)!!base[ k_ ];                                                      \
+    for( ulong b_=rooted_cnt; b_<chain_cnt; b_++ ) {                                                                             \
+      for( ulong i_=0UL; i_<wcnt[ b_ ]; i_++ ) {                                                                                 \
+        ulong j_ = 0UL;                                                                                                          \
+        while( j_<i_ && wkey[ b_ ][ j_ ]!=wkey[ b_ ][ i_ ] ) j_++;                                                               \
+        if( j_==i_ ) { live_[ wkey[ b_ ][ i_ ] ]++; expect_++; }                                                                  \
+      }                                                                                                                          \
+    }                                                                                                                            \
+    fd_accdb_flush_metrics( accdb );                                                                                             \
+    FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==expect_ );                                                             \
+    model_index_check( pk, base, live_ );                                                                                        \
+  } while(0)
+# define MODEL_COUNT() do {                                                                                                  \
+    while( rooted_cnt<chain_cnt ) MODEL_ROOT();                                                                                  \
+    for( ulong k_=0UL; k_<MODEL_KEYS; k_++ ) {                                                                                   \
+      ulong v_ = known[ k_ ] ? tipv[ k_ ] : snapv[ k_ ];                                                                         \
+      FD_TEST( fd_accdb_lamports( accdb, tip, pk[ k_ ] )==v_ );                                                                  \
+    }                                                                                                                            \
+    MODEL_INDEX();                                                                                                               \
+  } while(0)
+# define MODEL_END() do {                                                                                                    \
+    fd_accdb_snapshot_load_mark_written( accdb );                                                                                \
+    while( fd_accdb_snapshot_still_loading( accdb ) || fd_accdb_requests_pending( accdb ) ) drain_background( accdb );           \
+    for( ulong k_=0UL; k_<MODEL_KEYS; k_++ ) if( base[ k_ ]==1 ) base[ k_ ] = 2;                                                  \
+    loading = 0;                                                                                                                 \
+    MODEL_COUNT();                                                                                                               \
+  } while(0)
 
-  fd_accdb_snapshot_load_end( accdb );
-  FD_TEST( !fd_accdb_snapshot_still_loading( accdb ) && !fd_accdb_snapshot_load_written( accdb ) );
-  fd_accdb_advance_root( accdb, stream );
-  while( fd_accdb_requests_pending( accdb ) ) drain_background( accdb );
-  FD_TEST( fd_accdb_root_fork_id( accdb ).val==stream.val );
-  FD_TEST( fd_accdb_lamports( accdb, block, pk1 )==100UL );
-  FD_TEST( fd_accdb_lamports( accdb, block, pk2 )==200UL );
-  FD_TEST( !fd_accdb_has_record( accdb, block, pk3 ) ); /* rooting drops empty records */
+  for( ulong step=0UL; step<700UL; step++ ) {
+    uint what = fd_rng_uint_roll( rng, 100U );
+    if( what<30U ) {
+      if( loading && next_copy<order_cnt ) MODEL_COPY();
+    } else if( what<42U ) {
+      /* Also for a key that is already there: the record is then
+         ignored, or lands behind a block's record. */
+      ulong k = fd_rng_ulong_roll( rng, MODEL_KEYS );
+      if( loading ) MODEL_STREAM( k );
+    } else if( what<72U ) {
+      fd_accdb_fork_id_t blk = fd_accdb_attach_child( accdb, tip );
+      ulong cnt = 1UL+fd_rng_ulong_roll( rng, 3UL );
+      for( ulong i=0UL; i<cnt; i++ ) {
+        /* Mostly the first half of the keys: the rest is streamed and
+           never written. */
+        ulong k = fd_rng_ulong_roll( rng, ( fd_rng_uint( rng )&7U ) ? MODEL_KEYS/2UL : MODEL_KEYS );
+        /* One write in eight does not wait for the stream. */
+        if( fd_rng_uint( rng )&7U ) MODEL_KNOW( k );
+        ulong v = ( tipv[ k ] && !( fd_rng_uint( rng )&3U ) ) ? 0UL : 1UL+fd_rng_ulong_roll( rng, 1000UL );
+        accdb_write( accdb, blk, pk[ k ], v, NULL, 0UL, owner2 );
+        known[ k ] = 1; tipv[ k ] = v;
+        wkey[ chain_cnt ][ i ] = k; wval[ chain_cnt ][ i ] = v;
+      }
+      wcnt[ chain_cnt ] = cnt;
+      chain[ chain_cnt++ ] = blk; tip = blk;
+    } else if( what<82U ) {
+      /* A block on a fork that loses: its writes must leave no trace. */
+      ulong sav_tipv [ MODEL_KEYS ]; fd_memcpy( sav_tipv,  tipv,  sizeof(tipv)  );
+      int   sav_known[ MODEL_KEYS ]; fd_memcpy( sav_known, known, sizeof(known) );
+      fd_accdb_fork_id_t dead = fd_accdb_attach_child( accdb, tip );
+      ulong cnt = 1UL+fd_rng_ulong_roll( rng, 3UL );
+      for( ulong i=0UL; i<cnt; i++ ) {
+        ulong k = fd_rng_ulong_roll( rng, MODEL_KEYS );
+        if( fd_rng_uint( rng )&3U ) {
+          MODEL_KNOW( k );
+          sav_tipv[ k ] = tipv[ k ]; sav_known[ k ] = 1; /* what the stream just brought stays */
+        }
+        accdb_write( accdb, dead, pk[ k ], ( tipv[ k ] && ( fd_rng_uint( rng )&1U ) ) ? 0UL : 5000UL+step, NULL, 0UL, owner2 );
+      }
+      fd_accdb_purge( accdb, dead );
+      while( fd_accdb_requests_pending( accdb ) ) drain_background( accdb );
+      fd_memcpy( tipv, sav_tipv, sizeof(tipv) ); fd_memcpy( known, sav_known, sizeof(known) );
+    } else if( what<96U ) {
+      if( rooted_cnt<chain_cnt ) MODEL_ROOT();
+    } else {
+      if( loading && next_copy==order_cnt ) MODEL_END();
+    }
+    while( chain_cnt-rooted_cnt>40UL ) MODEL_ROOT();
+
+    for( ulong k=0UL; k<MODEL_KEYS; k++ ) {
+      if( known[ k ] )    FD_TEST( fd_accdb_lamports( accdb, tip, pk[ k ] )==tipv[ k ] );
+      else if( loading )  FD_TEST( !fd_accdb_has_record( accdb, tip, pk[ k ] ) );
+      else                FD_TEST( fd_accdb_lamports( accdb, tip, pk[ k ] )==snapv[ k ] );
+    }
+    MODEL_INDEX();
+  }
+
+  /* Bring the rest of the snapshot, end the load, root every block:
+     each key reads right and nothing shadowed is left in the index. */
+  while( next_copy<order_cnt ) MODEL_COPY();
+  if( loading ) MODEL_END();
+  MODEL_COUNT();
+  FD_TEST( test_shmem_mem->unlinked_head==UINT_MAX && test_shmem_mem->deferred_acc_head==UINT_MAX );
+
+# undef MODEL_COUNT
+# undef MODEL_INDEX
+# undef MODEL_STREAM
+# undef MODEL_KNOW
+# undef MODEL_COPY
+# undef MODEL_ROOT
+# undef MODEL_END
+  fd_rng_delete( fd_rng_leave( rng ) );
   test_teardown( accdb, fd );
 }
 
@@ -2098,8 +2363,7 @@ static void
 test_snapshot_cached( void ) {
   int fd;
   fd_accdb_t * accdb = test_setup( &fd, 1UL<<18, 64UL, 8192UL, 8192UL, 1UL<<30UL );
-  fd_accdb_fork_id_t root  = fd_accdb_attach_child( accdb, SENTINEL );
-  fd_accdb_fork_id_t snap  = fd_accdb_attach_child( accdb, root );
+  fd_accdb_fork_id_t snap  = fd_accdb_attach_child( accdb, SENTINEL );
   fd_accdb_fork_id_t blind = fd_accdb_attach_child( accdb, snap );
   fd_accdb_snapshot_hide_parent( accdb, blind );
   fd_accdb_fork_id_t child = fd_accdb_attach_child( accdb, blind );
@@ -2222,19 +2486,16 @@ test_snapshot_cached( void ) {
     test_check_account( accdb, child, pkb, owner, 700UL, big, sizeof(big) );
   }
 
-  /* Rooting keeps them. */
-  fd_accdb_advance_root( accdb, snap );
-  drain_background( accdb );
-  fd_accdb_advance_root( accdb, blind );
-  drain_background( accdb );
+  /* The end of the load keeps them. */
+  fd_accdb_snapshot_load_mark_written( accdb );
+  while( fd_accdb_snapshot_still_loading( accdb ) || fd_accdb_requests_pending( accdb ) ) drain_background( accdb );
   test_check_account( accdb, child, pk1, owner, 500UL, data, sizeof(data) );
   for( ulong i=0UL; i<n; i+=97UL ) {
     uchar pk[ 32 ]; fd_memset( pk, 0, 32UL ); FD_STORE( ulong, pk, i+1000UL );
     test_check_account( accdb, child, pk, owner, i+1UL, NULL, 0UL );
   }
-  fd_accdb_snapshot_load_end( accdb );
   fd_accdb_flush_metrics( accdb );
-  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==8UL+n ); /* rooting dropped the empty record */
+  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==9UL+n ); /* the empty record stays */
   test_teardown( accdb, fd );
 }
 
@@ -4003,8 +4264,10 @@ main( int     argc,
   test_snapshot_write_head();
   FD_LOG_NOTICE(( "test_fork_hide_parent ..." ));
   test_fork_hide_parent();
-  FD_LOG_NOTICE(( "test_snapshot_load_written ..." ));
-  test_snapshot_load_written();
+  FD_LOG_NOTICE(( "test_fork_hide_parent_retry ..." ));
+  test_fork_hide_parent_retry();
+  FD_LOG_NOTICE(( "test_snapshot_load_model ..." ));
+  for( uint seed=0U; seed<200U; seed++ ) test_snapshot_load_model( seed );
   FD_LOG_NOTICE(( "test_snapshot_cached ..." ));
   test_snapshot_cached();
 
