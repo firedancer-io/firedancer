@@ -3243,6 +3243,37 @@ test_stream_mode( void ) {
   test_cluster_delete( cl );
 }
 
+/* A stream that catches up while its manifest still waits for genesis
+   must not start replay: replay takes the manifest first. */
+static void
+test_stream_late_genesis( void ) {
+  ulong const n = 2UL;
+  test_cluster_t * cl = test_cluster_new( n, 1UL );
+  test_counters_reset();
+  test_io_reset();
+  for( ulong t=0UL; t<n; t++ ) ((fd_ssctrl_init_t *)cl->ctx[ t ].in[ 0 ].wksp)->fast_boot_stream = 1;
+  cluster_barrier( cl, FD_SNAPSHOT_MSG_CTRL_INIT_FULL );
+
+  /* What process_manifest leaves behind when genesis is not known. */
+  fd_snapin_tile_t * ctx = &cl->ctx[ 0 ];
+  ctx->genesis_in_idx                = 1UL;
+  ctx->lead.has_genesis              = 0;
+  ctx->lead.flags.manifest_processed = 1;
+  ctx->lead.flags.manifest_pending   = 1;
+
+  int filter = before_frag( ctx, 0UL, 0UL, FD_SNAPSHOT_MSG_STREAM_CAUGHT_UP );
+  FD_LOG_NOTICE(( "late genesis: before_frag( STREAM_CAUGHT_UP ) returns %d (-1 holds the frag, 0 delivers it)", filter ));
+  if( !filter ) {
+    ulong pub0 = test_pub_cnt;
+    send_control( ctx, 0UL, FD_SNAPSHOT_MSG_STREAM_CAUGHT_UP );
+    FD_LOG_NOTICE(( "late genesis: delivered, %lu frag published with sig %lu (REPLAY_READY is %lu) while manifest_pending is %d",
+                    test_pub_cnt-pub0, test_pub_sig[ pub0 ], fd_ssmsg_sig( FD_SSMSG_REPLAY_READY ), ctx->lead.flags.manifest_pending ));
+  }
+  FD_TEST( filter==-1 );
+
+  test_cluster_delete( cl );
+}
+
 /* Behind a fast boot the full and incremental snapshots load on the
    root fork, hidden from the stream fork.  Workers write the full,
    then the incremental, on that fork.  Once they are in and replay
@@ -3982,6 +4013,7 @@ main( int     argc,
   test_verify_sysvars_epoch_rewards();
   test_verify_sysvars_gates_controls();
   test_stream_mode();
+  test_stream_late_genesis();
   test_background_snapshot();
   test_stream_cut();
   test_stream_claims();
