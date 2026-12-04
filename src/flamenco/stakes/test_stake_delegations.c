@@ -1919,6 +1919,18 @@ int main( int argc, char ** argv ) {
     FD_TEST( test_stake_delegations_base_cnt( stake_delegations )==2UL );
     FD_TEST( stake_delegations->effective_stake==3UL+4UL );
 
+    /* A block slot above 2^32-1 is held as 2^32-1.  Later writes of
+       the same block still replace earlier ones. */
+    live_fork = fd_stake_delegations_new_fork( stake_delegations, USHORT_MAX );
+    SNAP_UPD( live_fork, (1UL<<32)+5UL, &stake_account_2, &voter_pubkey_0, 8UL );
+    SNAP_UPD( live_fork, (1UL<<32)+5UL, &stake_account_2, &voter_pubkey_0, 9UL );
+    fd_stake_delegations_fork_remove( stake_delegations, live_fork, ULONG_MAX, &stake_account_5, 0 );
+    fd_stake_delegations_advance_root( snap_epoch, stake_history, &snap_warmup_epoch, 0, stake_delegations, live_fork, NULL );
+    fd_stake_delegations_evict_fork( stake_delegations, live_fork );
+    FD_TEST( test_stake_delegations_find_copy( stake_delegations, &stake_account_2, d ) && d->stake==9UL && d->slot==UINT_MAX );
+    FD_TEST( !test_stake_delegations_contains( stake_delegations, &stake_account_5 ) );
+    FD_TEST( stake_delegations->effective_stake==9UL );
+
     fd_stake_delegations_reset( stake_delegations );
 #   undef SNAP_UPD
   }

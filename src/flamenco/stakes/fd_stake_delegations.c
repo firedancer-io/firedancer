@@ -1377,7 +1377,7 @@ fd_stake_delegations_fork_update( fd_stake_delegations_t * stake_delegations,
                                   uint                     acc_dlen ) {
   FD_CHECK_ERR( (long)activation_epoch  <USHORT_MAX, "activation_epoch overflow"   );
   FD_CHECK_ERR( (long)deactivation_epoch<USHORT_MAX, "deactivation_epoch overflow" );
-  FD_CHECK_CRIT( slot<=UINT_MAX, "slot exceeds 2^32-1" );
+  slot = fd_ulong_min( slot, UINT_MAX );
   fd_stake_delegation_t delegation = {
     .stake_account      = *stake_account,
     .vote_account       = *vote_account,
@@ -1412,7 +1412,7 @@ fd_stake_delegations_fork_remove( fd_stake_delegations_t * stake_delegations,
                                   ulong                    slot,
                                   fd_pubkey_t const *      stake_account,
                                   int                      replacing_full_entry ) {
-  FD_CHECK_CRIT( slot<=UINT_MAX, "slot exceeds 2^32-1" );
+  slot = fd_ulong_min( slot, UINT_MAX );
   fd_stake_delegation_t tombstone = {
     .stake_account = *stake_account,
     .is_tombstone  = 1,
