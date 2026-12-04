@@ -102,7 +102,8 @@ int
 fd_gui_printf_timeline_query_votes( fd_gui_t * gui,
                                     long       start,
                                     long       end,
-                                    ulong      id );
+                                    ulong      id,
+                                    int        batch );
 
 int
 fd_gui_printf_timeline_query_slots( fd_gui_t * gui,
@@ -137,7 +138,8 @@ int
 fd_gui_printf_timeline_query_revenue( fd_gui_t * gui,
                                       long       start_ns,
                                       long       end_ns,
-                                      ulong      id );
+                                      ulong      id,
+                                      int        batch );
 
 /* fd_gui_printf_timeline_query_tile_states stages the execrp and replay
    tile states ending in [start_ns,end_ns).  Returns -1 for invalid
@@ -147,7 +149,8 @@ int
 fd_gui_printf_timeline_query_tile_states( fd_gui_t * gui,
                                           long       start_ns,
                                           long       end_ns,
-                                          ulong      id );
+                                          ulong      id,
+                                          int        batch );
 
 int
 fd_gui_printf_timeline_query_agg( fd_gui_t *   gui,

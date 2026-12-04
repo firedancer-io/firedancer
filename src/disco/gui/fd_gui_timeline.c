@@ -625,6 +625,160 @@ fd_gui_record_replay_txn( fd_gui_t *                        gui,
                                                                      rec->block_compute_unit_limit, txn_fee, prio_fee,
                                                                      tips, !rec->error_code, rec->insert_time_ns );
   fd_gui_hist_ts_append( gui, FD_GUI_HIST_REPLAY_TXN, rec );
+  fd_gui_txn_batch_add( gui, rec );
+}
+
+static void
+fd_gui_txn_batch_emit( fd_gui_t *                gui,
+                       fd_gui_txn_batch_open_t * b,
+                       long                      now ) {
+  ulong n = (ulong)b->r.exec_txn_cnt + (ulong)b->r.sigverify_txn_cnt;
+  if( FD_UNLIKELY( !n ) ) return;
+
+  b->r.insert_time_ns = now;
+  b->r.batch_idx      = gui->tile_state.txn_batch_seq++;
+
+  if( b->r.sigverify_txn_cnt ) {
+    b->r.sigverify_start_ns = b->r.sigverify_end_ns - (long)b->dur[ 0 ];
+    b->r.completion_time_ns = b->r.sigverify_end_ns;
+    b->r.error_code         = 0U;
+  } else {
+    ulong total = b->dur[ 0 ] + b->dur[ 1 ] + b->dur[ 2 ] + b->dur[ 3 ];
+    long  end   = b->r.commit_end_ns;
+    long  cur   = end - (long)total;
+    long * stage[ 4 ] = { &b->r.load_start_ns, &b->r.check_start_ns, &b->r.exec_start_ns, &b->r.commit_start_ns };
+    for( ulong j=0UL; j<4UL; j++ ) {
+      if( !(b->present & (1U<<j)) ) { *stage[ j ] = LONG_MAX; continue; }
+      *stage[ j ] = cur;
+      cur += (long)b->dur[ j ];
+    }
+    b->r.completion_time_ns = end;
+
+    uint best_code = b->codes[ 0 ];
+    ulong best_cnt = 0UL;
+    for( ulong i=0UL; i<n; i++ ) {
+      uint  c   = b->codes[ i ];
+      ulong cnt = 0UL;
+      for( ulong j=0UL; j<n; j++ ) cnt += (b->codes[ j ]==c);
+      if( cnt>best_cnt || (cnt==best_cnt && c<best_code) ) { best_cnt = cnt; best_code = c; }
+    }
+    b->r.error_code = best_code;
+  }
+
+  fd_gui_hist_ts_append( gui, FD_GUI_HIST_REPLAY_TXN_BATCH, &b->r );
+  b->r.exec_txn_cnt      = 0U;
+  b->r.sigverify_txn_cnt = 0U;
+}
+
+static void
+fd_gui_txn_batch_lane( fd_gui_t *                        gui,
+                       ulong                             lane,
+                       ulong                             tile,
+                       long                              lo,
+                       long                              hi,
+                       fd_gui_store_replay_txn_t const * rec ) {
+  if( FD_UNLIKELY( tile>=FD_GUI_TXN_BATCH_TILE_MAX || lo<0L || hi<lo || hi==LONG_MAX ) ) return;
+  fd_gui_txn_batch_open_t * b = &gui->tile_state.txn_open[ lane ][ tile ];
+  ulong n = (ulong)b->r.exec_txn_cnt + (ulong)b->r.sigverify_txn_cnt;
+
+  if( n ) {
+    long  prev_end  = lane==FD_GUI_TXN_BATCH_LANE_SIGVERIFY ? b->r.sigverify_end_ns : b->r.commit_end_ns;
+    ulong prev_dur  = lane==FD_GUI_TXN_BATCH_LANE_SIGVERIFY
+                    ? b->dur[ 0 ]
+                    : b->dur[ 0 ] + b->dur[ 1 ] + b->dur[ 2 ] + b->dur[ 3 ];
+    long  new_dur   = (long)prev_dur + (hi-lo);
+    int   joins     = n<FD_GUI_TXN_BATCH_MAX_TXN &&
+                      lo>=prev_end - FD_GUI_TXN_BATCH_GAP_NS &&
+                      lo<=prev_end + FD_GUI_TXN_BATCH_GAP_NS &&
+                      new_dur<=FD_GUI_TXN_BATCH_SPAN_MAX_NS;
+    if( !joins ) {
+      fd_gui_txn_batch_emit( gui, b, rec->insert_time_ns );
+      n = 0UL;
+    }
+  }
+
+  if( !n ) {
+    memset( b, 0, sizeof(*b) );
+    b->r.slot                   = rec->slot;
+    b->r.txn_idx                = rec->txn_idx;
+    b->r.txn_exec_idx           = lane==FD_GUI_TXN_BATCH_LANE_SIGVERIFY ? ULONG_MAX : tile;
+    b->r.txn_sigverify_exec_idx = lane==FD_GUI_TXN_BATCH_LANE_SIGVERIFY ? tile : ULONG_MAX;
+    b->r.sigverify_start_ns     = LONG_MAX;
+    b->r.sigverify_end_ns       = LONG_MAX;
+    b->r.load_start_ns          = LONG_MAX;
+    b->r.check_start_ns         = LONG_MAX;
+    b->r.exec_start_ns          = LONG_MAX;
+    b->r.commit_start_ns        = LONG_MAX;
+    b->r.commit_end_ns          = LONG_MAX;
+    b->r.is_leader              = (uchar)(lane==FD_GUI_TXN_BATCH_LANE_LEADER);
+    b->r.sigverify_txn_idx      = lane==FD_GUI_TXN_BATCH_LANE_SIGVERIFY ? rec->txn_idx : ULONG_MAX;
+  }
+
+  if( lane==FD_GUI_TXN_BATCH_LANE_SIGVERIFY ) {
+    if( b->r.sigverify_end_ns==LONG_MAX || hi>=b->r.sigverify_end_ns ) {
+      b->r.sigverify_end_ns = hi;
+      b->r.slot             = rec->slot;
+    }
+    b->dur[ 0 ] += (ulong)(hi-lo);
+    b->r.sigverify_txn_cnt++;
+  } else {
+    if( b->r.commit_end_ns==LONG_MAX || hi>=b->r.commit_end_ns ) {
+      b->r.commit_end_ns = hi;
+      b->r.slot          = rec->slot;
+    }
+    uchar st[ 4 ];
+    long  ts[ 5 ];
+    ulong m = fd_gui_txn_exec_states( rec->load_start_ns, rec->check_start_ns, rec->exec_start_ns, rec->commit_start_ns, rec->commit_end_ns, st, ts );
+    for( ulong i=0UL; i<m; i++ ) {
+      ulong j = (ulong)(st[ i ]-FD_GUI_TILE_STATE_LOADING);
+      b->present  |= 1U<<j;
+      b->dur[ j ] += (ulong)(ts[ i+1UL ]-ts[ i ]);
+    }
+    b->codes[ b->r.exec_txn_cnt ] = rec->error_code;
+    b->r.exec_txn_cnt++;
+    ulong tf, pf, tips;
+    fd_gui_store_replay_txn_revenue( rec, &tf, &pf, &tips );
+    b->r.txn_fees  += tf;
+    b->r.prio_fees += pf;
+    b->r.tips      += tips;
+  }
+
+  long due = rec->insert_time_ns + FD_GUI_TXN_BATCH_IDLE_NS;
+  if( gui->tile_state.txn_flush_ns>due ) gui->tile_state.txn_flush_ns = due;
+}
+
+void
+fd_gui_txn_batch_add( fd_gui_t *                        gui,
+                      fd_gui_store_replay_txn_t const * rec ) {
+  if( FD_UNLIKELY( !gui->db || !gui->hist ) ) return;
+  if( rec->txn_sigverify_exec_idx!=ULONG_MAX && rec->sigverify_start_ns!=LONG_MAX && rec->sigverify_end_ns!=LONG_MAX ) {
+    fd_gui_txn_batch_lane( gui, FD_GUI_TXN_BATCH_LANE_SIGVERIFY, rec->txn_sigverify_exec_idx,
+                           rec->sigverify_start_ns, rec->sigverify_end_ns, rec );
+  }
+  uchar st[ 4 ];
+  long  ts[ 5 ];
+  ulong m = fd_gui_txn_exec_states( rec->load_start_ns, rec->check_start_ns, rec->exec_start_ns, rec->commit_start_ns, rec->commit_end_ns, st, ts );
+  if( FD_LIKELY( m ) ) {
+    ulong lane = rec->txn_sigverify_exec_idx==ULONG_MAX ? FD_GUI_TXN_BATCH_LANE_LEADER : FD_GUI_TXN_BATCH_LANE_EXEC;
+    fd_gui_txn_batch_lane( gui, lane, rec->txn_exec_idx, ts[ 0 ], ts[ m ], rec );
+  }
+}
+
+void
+fd_gui_txn_batch_flush( fd_gui_t * gui,
+                        long       now ) {
+  if( FD_UNLIKELY( !gui->db || !gui->hist || now<gui->tile_state.txn_flush_ns ) ) return;
+  long next = LONG_MAX;
+  for( ulong l=0UL; l<FD_GUI_TXN_BATCH_LANE_CNT; l++ ) {
+    for( ulong t=0UL; t<FD_GUI_TXN_BATCH_TILE_MAX; t++ ) {
+      fd_gui_txn_batch_open_t * b = &gui->tile_state.txn_open[ l ][ t ];
+      if( !b->r.exec_txn_cnt && !b->r.sigverify_txn_cnt ) continue;
+      long end = l==FD_GUI_TXN_BATCH_LANE_SIGVERIFY ? b->r.sigverify_end_ns : b->r.commit_end_ns;
+      if( now-end>=FD_GUI_TXN_BATCH_IDLE_NS ) fd_gui_txn_batch_emit( gui, b, now );
+      else                                    next = fd_long_min( next, end+FD_GUI_TXN_BATCH_IDLE_NS );
+    }
+  }
+  gui->tile_state.txn_flush_ns = next;
 }
 
 void
@@ -735,6 +889,53 @@ fd_gui_lthash_record( fd_gui_t * gui,
   };
   fd_gui_hist_ts_append( gui, FD_GUI_HIST_REPLAY_LTHASH, &rec );
   fd_gui_tile_state_add( gui, exec_idx, FD_GUI_TILE_STATE_LTHASH, rec.start_ns, rec.end_ns, now );
+
+  fd_gui_store_replay_lthash_batch_t * b = &gui->tile_state.lthash_open[ exec_idx ];
+  if( b->task_cnt ) {
+    long  dur   = (b->end_ns-b->start_ns) + (end_ns-start_ns);
+    int   joins = b->task_cnt<FD_GUI_TXN_BATCH_MAX_TXN &&
+                  start_ns>=b->end_ns-FD_GUI_TXN_BATCH_GAP_NS &&
+                  start_ns<=b->end_ns+FD_GUI_TXN_BATCH_GAP_NS &&
+                  dur<=FD_GUI_TXN_BATCH_SPAN_MAX_NS;
+    if( !joins ) {
+      b->insert_time_ns = now;
+      fd_gui_hist_ts_append( gui, FD_GUI_HIST_REPLAY_LTHASH_BATCH, b );
+      b->task_cnt = 0U;
+    }
+  }
+  if( !b->task_cnt ) {
+    *b = (fd_gui_store_replay_lthash_batch_t){
+      .insert_time_ns = now,
+      .start_ns       = start_ns,
+      .end_ns         = end_ns,
+      .slot           = slot,
+      .acct_cnt       = (uint)cnt,
+      .exec_idx       = (ushort)exec_idx,
+      .task_cnt       = 1U
+    };
+  } else {
+    long dur = (b->end_ns-b->start_ns) + (end_ns-start_ns);
+    if( end_ns>=b->end_ns ) {
+      b->end_ns = end_ns;
+      b->slot   = slot;
+    }
+    b->start_ns  = b->end_ns - dur;
+    b->acct_cnt += (uint)cnt;
+    b->task_cnt++;
+  }
+}
+
+void
+fd_gui_lthash_batch_flush( fd_gui_t * gui,
+                           long       now ) {
+  if( FD_UNLIKELY( !gui->db || !gui->hist ) ) return;
+  for( ulong i=0UL; i<gui->tile_state.exec_cnt; i++ ) {
+    fd_gui_store_replay_lthash_batch_t * b = &gui->tile_state.lthash_open[ i ];
+    if( !b->task_cnt || now-b->end_ns<FD_GUI_LTHASH_BATCH_IDLE_NS ) continue;
+    b->insert_time_ns = now;
+    fd_gui_hist_ts_append( gui, FD_GUI_HIST_REPLAY_LTHASH_BATCH, b );
+    b->task_cnt = 0U;
+  }
 }
 
 /* Vote latency helpers (see FD_GUI_VOTE_LAT_*).  Window start comes
@@ -835,7 +1036,7 @@ fd_gui_handle_vote_event( fd_gui_t * gui,
                           long       ts_ns,
                           long       now ) {
   if( FD_UNLIKELY( !gui->db || !gui->hist ) ) return;
-  if( FD_UNLIKELY( event<FD_GUI_VOTE_EVENT_CERT || event>=FD_GUI_VOTE_EVENT_CNT || slot==ULONG_MAX || ts_ns<0L ) ) return;
+  if( FD_UNLIKELY( event<FD_GUI_VOTE_EVENT_CERT || event>=FD_GUI_VOTE_EVENT_BATCH || slot==ULONG_MAX || ts_ns<0L ) ) return;
   /* Only the first of each marker per slot is kept (votor can create
      and then accept the same cert, or retransmit). */
   __typeof__(gui->votes.slot[0]) * e = &gui->votes.slot[ slot%FD_GUI_VOTE_SLOT_CNT ];
@@ -928,29 +1129,229 @@ fd_gui_vote_stake_open( fd_gui_t const * gui,
                         ulong            i,
                         long *           ts_ns,
                         ulong            ppm[ 2 ] ) {
-  __typeof__(gui->votes.stake[0]) const * b = &gui->votes.stake[ i ];
+  __typeof__(gui->votes.batch[0]) const * b = &gui->votes.batch[ i ];
   if( FD_UNLIKELY( b->slot==ULONG_MAX || b->slot_ts<0L ) ) return 0;
   *ts_ns = b->slot_ts;
   return fd_gui_vote_stake_ppm( gui, b->slot, b->total_stake, ppm );
 }
 
-/* fd_gui_vote_stake_track adds vote r to its slot's running total and
-   returns the running total of the kind including r (see
-   fd_gui_vote_cum_add).  A slot's stake line sample is stored when a
-   newer slot takes over its entry. */
+static ulong
+fd_gui_vote_batch_rows( fd_gui_t *          gui,
+                        ulong               entry_idx,
+                        long                now,
+                        fd_gui_store_vote_t * out ) {
+  __typeof__(gui->votes.batch[0]) const * b = &gui->votes.batch[ entry_idx ];
+  if( FD_UNLIKELY( b->slot==ULONG_MAX || !b->pt_cnt ) ) return 0UL;
+
+  ulong buf_stake[ FD_GUI_VOTE_KIND_CNT ] = {0};
+  for( ulong i=0UL; i<b->pt_cnt; i++ ) buf_stake[ b->pt[ i ].kind ] = fd_ulong_sat_add( buf_stake[ b->pt[ i ].kind ], b->pt[ i ].stake );
+
+  ulong base_cum[ FD_GUI_VOTE_KIND_CNT ];
+  for( ulong k=0UL; k<FD_GUI_VOTE_KIND_CNT; k++ ) {
+    ulong c = fd_gui_vote_cum_get( gui, b->slot, k );
+    base_cum[ k ] = ( c==FD_GUI_VOTE_CUM_UNKNOWN || c<buf_stake[ k ] ) ? FD_GUI_VOTE_CUM_UNKNOWN : c - buf_stake[ k ];
+  }
+
+  double inv_ts    = 1.0 / (double)FD_GUI_VOTE_BATCH_EPS_TS_NS;
+  double eps_stake = (double)b->total_stake * (double)FD_GUI_VOTE_BATCH_EPS_STAKE_BPS / 10000.0;
+  double inv_stake = eps_stake>0.0 ? 1.0 / eps_stake : 0.0;
+
+  ulong * cum   = gui->votes.batch_cum;
+  ulong * stack = gui->votes.batch_stack;
+  uchar * keep  = gui->votes.batch_keep;
+  ulong   out_n = 0UL;
+
+  for( ulong k=0UL; k<FD_GUI_VOTE_KIND_CNT; k++ ) {
+    ulong m = 0UL;
+    ulong acc = 0UL;
+    for( ulong i=0UL; i<b->pt_cnt; i++ ) {
+      if( b->pt[ i ].kind!=k ) continue;
+      acc = fd_ulong_sat_add( acc, b->pt[ i ].stake );
+      cum[ m ]  = acc;
+      keep[ m ] = 0U;
+      stack[ m ] = i;
+      m++;
+    }
+    if( !m ) continue;
+
+    ulong * idx = stack + FD_GUI_VOTE_BATCH_PTS_MAX;
+    for( ulong j=0UL; j<m; j++ ) idx[ j ] = stack[ j ];
+
+    keep[ 0 ] = 1U;
+    keep[ m-1UL ] = 1U;
+    if( m>2UL ) {
+      ulong sp = 0UL;
+      stack[ sp++ ] = 0UL;
+      stack[ sp++ ] = m-1UL;
+      while( sp ) {
+        ulong hi = stack[ --sp ];
+        ulong lo = stack[ --sp ];
+        if( hi<=lo+1UL ) continue;
+        double x0 = (double)(b->pt[ idx[ lo ] ].ts_ns - b->ts_lo) * inv_ts;
+        double y0 = (double)cum[ lo ] * inv_stake;
+        double dx = (double)(b->pt[ idx[ hi ] ].ts_ns - b->pt[ idx[ lo ] ].ts_ns) * inv_ts;
+        double dy = (double)(cum[ hi ] - cum[ lo ]) * inv_stake;
+        double len2 = dx*dx + dy*dy;
+        double best_d2 = -1.0;
+        ulong  best_j  = lo;
+        for( ulong j=lo+1UL; j<hi; j++ ) {
+          double px = (double)(b->pt[ idx[ j ] ].ts_ns - b->ts_lo) * inv_ts - x0;
+          double py = (double)cum[ j ] * inv_stake - y0;
+          double d2;
+          if( len2>0.0 ) {
+            double cross = px*dy - py*dx;
+            d2 = (cross*cross) / len2;
+          } else {
+            d2 = px*px + py*py;
+          }
+          if( d2>best_d2 ) { best_d2 = d2; best_j = j; }
+        }
+        if( best_d2>1.0 ) {
+          keep[ best_j ] = 1U;
+          ulong l_lo = lo,     l_hi = best_j;
+          ulong r_lo = best_j, r_hi = hi;
+          if( l_hi-l_lo < r_hi-r_lo ) {
+            if( r_hi>r_lo+1UL ) { stack[ sp++ ] = r_lo; stack[ sp++ ] = r_hi; }
+            if( l_hi>l_lo+1UL ) { stack[ sp++ ] = l_lo; stack[ sp++ ] = l_hi; }
+          } else {
+            if( l_hi>l_lo+1UL ) { stack[ sp++ ] = l_lo; stack[ sp++ ] = l_hi; }
+            if( r_hi>r_lo+1UL ) { stack[ sp++ ] = r_lo; stack[ sp++ ] = r_hi; }
+          }
+        }
+      }
+    }
+
+    ulong prev_cum = 0UL;
+    for( ulong j=0UL; j<m; j++ ) {
+      if( !keep[ j ] ) continue;
+      ulong d_stake = cum[ j ] - prev_cum;
+      ulong row_cum = base_cum[ k ]==FD_GUI_VOTE_CUM_UNKNOWN ? FD_GUI_VOTE_CUM_UNKNOWN : fd_ulong_sat_add( base_cum[ k ], cum[ j ] );
+      out[ out_n++ ] = (fd_gui_store_vote_t){
+        .insert_time_ns = now,
+        .ts_ns          = b->pt[ idx[ j ] ].ts_ns,
+        .slot           = b->slot,
+        .stake          = d_stake,
+        .cum_stake      = row_cum,
+        .total_stake    = b->total_stake,
+        .event          = (uchar)(FD_GUI_VOTE_EVENT_BATCH+k)
+      };
+      prev_cum = cum[ j ];
+    }
+  }
+  return out_n;
+}
+
+static void
+fd_gui_vote_batch_flush_entry( fd_gui_t * gui,
+                               ulong      entry_idx,
+                               long       now ) {
+  __typeof__(gui->votes.batch[0]) * b = &gui->votes.batch[ entry_idx ];
+  if( FD_UNLIKELY( b->slot==ULONG_MAX || !b->pt_cnt ) ) return;
+  ulong n = fd_gui_vote_batch_rows( gui, entry_idx, now, gui->votes.batch_rows );
+  for( ulong i=0UL; i<n; i++ ) fd_gui_hist_ts_append( gui, FD_GUI_HIST_VOTE_BATCH, &gui->votes.batch_rows[ i ] );
+  b->pt_cnt   = 0UL;
+  b->first_ns = LONG_MAX;
+  b->last_ns  = LONG_MIN;
+  b->ts_lo    = LONG_MAX;
+  b->ts_hi    = LONG_MIN;
+}
+
+int
+fd_gui_vote_batch_collect_open( fd_gui_t *                   gui,
+                                fd_gui_store_vote_t const ** rows,
+                                ulong *                      n,
+                                ulong                        max,
+                                fd_gui_store_vote_t *        open,
+                                ulong *                      open_n,
+                                ulong                        open_max,
+                                long                         start,
+                                long                         end ) {
+  for( ulong i=0UL; i<FD_GUI_VOTE_SLOT_CNT; i++ ) {
+    __typeof__(gui->votes.batch[0]) const * b = &gui->votes.batch[ i ];
+    if( b->slot==ULONG_MAX || !b->pt_cnt ) continue;
+    if( b->ts_hi<start || b->ts_lo>=end ) continue;
+    ulong m = fd_gui_vote_batch_rows( gui, i, b->last_ns, gui->votes.batch_rows );
+    for( ulong j=0UL; j<m; j++ ) {
+      fd_gui_store_vote_t const * r = &gui->votes.batch_rows[ j ];
+      if( r->ts_ns<start || r->ts_ns>=end ) continue;
+      if( FD_UNLIKELY( *n>=max || *open_n>=open_max ) ) return -1;
+      open[ *open_n ] = *r;
+      rows[ (*n)++ ]  = &open[ (*open_n)++ ];
+    }
+  }
+  return 0;
+}
+
+void
+fd_gui_vote_batch_flush( fd_gui_t * gui,
+                         long       now,
+                         int        force ) {
+  if( FD_UNLIKELY( !gui->db || !gui->hist ) ) return;
+  if( !force && now<gui->votes.batch_flush_ns ) return;
+  long next = LONG_MAX;
+  for( ulong i=0UL; i<FD_GUI_VOTE_SLOT_CNT; i++ ) {
+    __typeof__(gui->votes.batch[0]) * b = &gui->votes.batch[ i ];
+    if( b->slot==ULONG_MAX || !b->pt_cnt ) continue;
+    long due = fd_long_min( b->last_ns+FD_GUI_VOTE_BATCH_IDLE_NS, b->first_ns+FD_GUI_VOTE_BATCH_AGE_NS );
+    if( force || now>=due ) fd_gui_vote_batch_flush_entry( gui, i, now );
+    else                    next = fd_long_min( next, due );
+  }
+  gui->votes.batch_flush_ns = next;
+}
 
 static ulong
-fd_gui_vote_stake_track( fd_gui_t *                 gui,
-                         fd_votor_gui_rec_t const * r,
-                         long                       now ) {
-  __typeof__(gui->votes.stake[0]) * b = &gui->votes.stake[ r->slot%FD_GUI_VOTE_SLOT_CNT ];
-  if( FD_UNLIKELY( b->slot!=r->slot && ( b->slot==ULONG_MAX || b->slot<r->slot ) ) ) {
-    if( FD_LIKELY( b->slot!=ULONG_MAX ) ) fd_gui_vote_stake_sample( gui, b->slot, b->slot_ts, b->total_stake, now );
-    b->slot    = r->slot;
-    b->slot_ts = r->ts_ns;
+fd_gui_vote_batch_add( fd_gui_t *                 gui,
+                       fd_votor_gui_rec_t const * r,
+                       long                       now ) {
+  ulong entry_idx = r->slot%FD_GUI_VOTE_SLOT_CNT;
+  __typeof__(gui->votes.batch[0]) * b = &gui->votes.batch[ entry_idx ];
+
+  if( FD_UNLIKELY( b->slot!=r->slot ) ) {
+    if( FD_UNLIKELY( b->slot!=ULONG_MAX && b->slot>r->slot ) ) {
+      ulong cum = fd_gui_vote_cum_add( gui, r->slot, r->sub, r->stake );
+      fd_gui_store_vote_t row = {
+        .insert_time_ns = now,
+        .ts_ns          = r->ts_ns,
+        .slot           = r->slot,
+        .stake          = r->stake,
+        .cum_stake      = cum,
+        .total_stake    = r->total_stake,
+        .event          = (uchar)(FD_GUI_VOTE_EVENT_BATCH+r->sub)
+      };
+      fd_gui_hist_ts_append( gui, FD_GUI_HIST_VOTE_BATCH, &row );
+      gui->votes.batch_late_cnt++;
+      return cum;
+    }
+    if( FD_LIKELY( b->slot!=ULONG_MAX ) ) {
+      fd_gui_vote_batch_flush_entry( gui, entry_idx, now );
+      fd_gui_vote_stake_sample( gui, b->slot, b->slot_ts, b->total_stake, now );
+    }
+    b->slot     = r->slot;
+    b->slot_ts  = r->ts_ns;
+    b->pt_cnt   = 0UL;
+    b->first_ns = LONG_MAX;
+    b->last_ns  = LONG_MIN;
+    b->ts_lo    = LONG_MAX;
+    b->ts_hi    = LONG_MIN;
+  } else if( FD_UNLIKELY( b->pt_cnt>=FD_GUI_VOTE_BATCH_PTS_MAX ) ) {
+    fd_gui_vote_batch_flush_entry( gui, entry_idx, now );
   }
-  if( FD_LIKELY( b->slot==r->slot ) ) b->total_stake = r->total_stake;
-  return fd_gui_vote_cum_add( gui, r->slot, r->sub, r->stake );
+
+  ulong cum = fd_gui_vote_cum_add( gui, r->slot, r->sub, r->stake );
+  b->total_stake = r->total_stake;
+  if( !b->pt_cnt ) {
+    b->first_ns = now;
+    b->ts_lo    = r->ts_ns;
+    b->ts_hi    = r->ts_ns;
+  } else {
+    b->ts_lo = fd_long_min( b->ts_lo, r->ts_ns );
+    b->ts_hi = fd_long_max( b->ts_hi, r->ts_ns );
+  }
+  b->last_ns = now;
+  b->pt[ b->pt_cnt++ ] = (fd_gui_vote_batch_pt_t){ .ts_ns = r->ts_ns, .stake = r->stake, .kind = r->sub };
+  long due = fd_long_min( b->last_ns+FD_GUI_VOTE_BATCH_IDLE_NS, b->first_ns+FD_GUI_VOTE_BATCH_AGE_NS );
+  if( gui->votes.batch_flush_ns>due ) gui->votes.batch_flush_ns = due;
+  return cum;
 }
 
 void
@@ -966,7 +1367,7 @@ fd_gui_handle_votor_gui( fd_gui_t *                 gui,
     if( r->kind==FD_VOTOR_GUI_REC_KIND_VOTE_ACK  ) { fd_gui_handle_vote_event( gui, r->slot, FD_GUI_VOTE_EVENT_ACK +r->sub, r->ts_ns, now ); continue; }
     /* Approximate: later BLS rejections are not subtracted, and
        notar-fallback votes across block hashes can double count. */
-    ulong cum = fd_gui_vote_stake_track( gui, r, now );
+    ulong cum = fd_gui_vote_batch_add( gui, r, now );
     fd_gui_store_vote_t row = {
       .insert_time_ns = now,
       .ts_ns          = r->ts_ns,

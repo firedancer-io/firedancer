@@ -94,13 +94,14 @@ string_eq( json_t       json,
 
 /* Response slices remain valid until the next HTTP staging write. */
 static json_t
-query( fd_gui_t *   gui,
-       char const * key,
-       long         start,
-       long         end ) {
+query_batch( fd_gui_t *   gui,
+             char const * key,
+             long         start,
+             long         end,
+             int          batch ) {
   int rc;
-  if(      !strcmp( key, "query_tile_states" ) ) rc = fd_gui_printf_timeline_query_tile_states( gui, start, end, 7UL );
-  else if( !strcmp( key, "query_revenue"     ) ) rc = fd_gui_printf_timeline_query_revenue( gui, start, end, 7UL );
+  if(      !strcmp( key, "query_tile_states" ) ) rc = fd_gui_printf_timeline_query_tile_states( gui, start, end, 7UL, batch );
+  else if( !strcmp( key, "query_revenue"     ) ) rc = fd_gui_printf_timeline_query_revenue( gui, start, end, 7UL, batch );
   else                                           rc = fd_gui_printf_timeline_query_txn_meta( gui, start, end, 7UL );
   FD_TEST( !rc );
   FD_TEST( !gui->http->stage_err );
@@ -112,6 +113,14 @@ query( fd_gui_t *   gui,
   FD_TEST( number( field( json, "id" ) )==7UL );
   fd_http_server_stage_trunc( gui->http, 0UL );
   return json;
+}
+
+static json_t
+query( fd_gui_t *   gui,
+       char const * key,
+       long         start,
+       long         end ) {
+  return query_batch( gui, key, start, end, 0 );
 }
 
 static void
@@ -138,9 +147,13 @@ test_requests( fd_gui_t * gui ) {
   }
   char const * valid[] = {
     "{\"id\":7,\"topic\":\"timeline\",\"key\":\"query_tile_states\",\"params\":{\"start_ns\":\"0\",\"end_ns\":\"1\",\"granularity\":\"txn\"}}",
+    "{\"id\":7,\"topic\":\"timeline\",\"key\":\"query_tile_states\",\"params\":{\"start_ns\":\"0\",\"end_ns\":\"1\",\"granularity\":\"txn_batch\"}}",
     "{\"id\":7,\"topic\":\"timeline\",\"key\":\"query_txn_meta\",\"params\":{\"start_ns\":\"0\",\"end_ns\":\"1\"}}",
     "{\"id\":7,\"topic\":\"timeline\",\"key\":\"query_slots\",\"params\":{\"start_ns\":\"0\",\"end_ns\":\"1\"}}",
-    "{\"id\":7,\"topic\":\"timeline\",\"key\":\"query_revenue\",\"params\":{\"start_ns\":\"0\",\"end_ns\":\"1\",\"granularity\":\"txn\"}}"
+    "{\"id\":7,\"topic\":\"timeline\",\"key\":\"query_revenue\",\"params\":{\"start_ns\":\"0\",\"end_ns\":\"1\",\"granularity\":\"txn\"}}",
+    "{\"id\":7,\"topic\":\"timeline\",\"key\":\"query_revenue\",\"params\":{\"start_ns\":\"0\",\"end_ns\":\"1\",\"granularity\":\"txn_batch\"}}",
+    "{\"id\":7,\"topic\":\"timeline\",\"key\":\"query_votes\",\"params\":{\"start_ns\":\"0\",\"end_ns\":\"1\",\"granularity\":\"vote\"}}",
+    "{\"id\":7,\"topic\":\"timeline\",\"key\":\"query_votes\",\"params\":{\"start_ns\":\"0\",\"end_ns\":\"1\",\"granularity\":\"vote_batch\"}}"
   };
   for( ulong i=0UL; i<sizeof(valid)/sizeof(valid[0]); i++ ) {
     FD_TEST( !fd_gui_ws_message( gui, 0UL, (uchar const *)valid[i], strlen(valid[i]) ) );
@@ -149,11 +162,10 @@ test_requests( fd_gui_t * gui ) {
   char const * bad[] = {
     "{\"id\":7,\"topic\":\"timeline\",\"key\":\"query_txn_meta\",\"params\":{\"start_ns\":\"2\",\"end_ns\":\"2\"}}",
     "{\"id\":7,\"topic\":\"timeline\",\"key\":\"query_slots\",\"params\":{\"start_ns\":\"0\",\"end_ns\":\"9223372036854775807\"}}",
-    /* query_revenue and query_tile_states require the txn granularity. */
+    /* query_revenue and query_tile_states require txn or txn_batch. */
     "{\"id\":7,\"topic\":\"timeline\",\"key\":\"query_revenue\",\"params\":{\"start_ns\":\"0\",\"end_ns\":\"1\"}}",
     "{\"id\":7,\"topic\":\"timeline\",\"key\":\"query_revenue\",\"params\":{\"start_ns\":\"0\",\"end_ns\":\"1\",\"granularity\":\"1s\"}}",
-    "{\"id\":7,\"topic\":\"timeline\",\"key\":\"query_revenue\",\"params\":{\"start_ns\":\"0\",\"end_ns\":\"1\",\"granularity\":\"txn_batch\"}}",
-    "{\"id\":7,\"topic\":\"timeline\",\"key\":\"query_tile_states\",\"params\":{\"start_ns\":\"0\",\"end_ns\":\"1\",\"granularity\":\"txn_batch\"}}"
+    "{\"id\":7,\"topic\":\"timeline\",\"key\":\"query_votes\",\"params\":{\"start_ns\":\"0\",\"end_ns\":\"1\",\"granularity\":\"1s\"}}"
   };
   for( ulong i=0UL; i<sizeof(bad)/sizeof(bad[0]); i++ ) {
     FD_TEST( fd_gui_ws_message( gui, 0UL, (uchar const *)bad[i], strlen(bad[i]) )==FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST );
@@ -354,6 +366,89 @@ test_lthash( fd_gui_t * gui ) {
   }
   fd_gui_hist_range_end( &it );
   FD_TEST( rows==1UL );
+  fd_gui_lthash_batch_flush( gui, now+FD_GUI_LTHASH_BATCH_IDLE_NS );
+
+  gui->tile_state.exec_cnt = 0UL;
+  gui->tile_state.pos_cnt  = 0UL;
+}
+
+static void
+test_lthash_batch( fd_gui_t * gui ) {
+  long const base = 70000000000L;
+  long const gap  = FD_GUI_TXN_BATCH_GAP_NS;
+  gui->tile_state.exec_cnt = 2UL;
+  gui->tile_state.pos_cnt  = 2UL;
+  long const now = base+3L*gap+51L;
+  fd_gui_lthash_record( gui, 0UL, FD_GUI_LTHASH_KIND_SUB, 500UL, 8UL,  base,            base+100L,        now );
+  fd_gui_lthash_record( gui, 0UL, FD_GUI_LTHASH_KIND_SUB, 500UL, 16UL, base+200L,       base+300L,        now );
+  fd_gui_lthash_record( gui, 0UL, FD_GUI_LTHASH_KIND_ADD, 500UL, 32UL, base+300L+gap,   base+400L+gap,    now );
+  fd_gui_lthash_record( gui, 0UL, FD_GUI_LTHASH_KIND_ADD, 500UL, 4UL,  base+3L*gap,     base+3L*gap+50L,  now );
+  fd_gui_lthash_record( gui, 1UL, FD_GUI_LTHASH_KIND_ADD, 500UL, 2UL,  base,            base+10L,         now );
+  fd_gui_lthash_record( gui, 1UL, FD_GUI_LTHASH_KIND_ADD, 501UL, 3UL,  base+20L,        base+30L,         now );
+  fd_gui_lthash_batch_flush( gui, now );
+  fd_gui_hist_iter_t it;
+  ulong cnt = 0UL;
+  FD_TEST( !fd_gui_hist_range_begin( gui, &it, FD_GUI_HIST_REPLAY_LTHASH_BATCH, base, LONG_MAX-1L, NULL, NULL ) );
+  while( fd_gui_hist_range_next( &it ) ) cnt++;
+  fd_gui_hist_range_end( &it );
+  FD_TEST( cnt==2UL );
+  long const flush = now+FD_GUI_LTHASH_BATCH_IDLE_NS;
+  fd_gui_lthash_batch_flush( gui, flush );
+  struct { long start, end; ulong slot; uint acct; ushort pos; uchar tasks; } const want[] = {
+    { base+100L+gap, base+400L+gap,   500UL, 56U, 0, 3 },
+    { base+10L,      base+30L,        501UL, 5U,  1, 2 },
+    { base+3L*gap,   base+3L*gap+50L, 500UL, 4U,  0, 1 },
+  };
+  cnt = 0UL;
+  FD_TEST( !fd_gui_hist_range_begin( gui, &it, FD_GUI_HIST_REPLAY_LTHASH_BATCH, base, LONG_MAX-1L, NULL, NULL ) );
+  while( fd_gui_hist_range_next( &it ) ) {
+    fd_gui_store_replay_lthash_batch_t const * b = it.rec;
+    FD_TEST( cnt<3UL );
+    FD_TEST( b->start_ns==want[ cnt ].start && b->end_ns==want[ cnt ].end && b->slot==want[ cnt ].slot );
+    FD_TEST( b->acct_cnt==want[ cnt ].acct && b->exec_idx==want[ cnt ].pos && b->task_cnt==want[ cnt ].tasks );
+    FD_TEST( b->insert_time_ns==( cnt<2UL ? now : flush ) );
+    cnt++;
+  }
+  fd_gui_hist_range_end( &it );
+  FD_TEST( cnt==3UL );
+  for( ulong i=0UL; i<2UL; i++ ) FD_TEST( !gui->tile_state.lthash_open[ i ].task_cnt );
+
+  json_t value = field( query_batch( gui, "query_tile_states", base, base+4L*gap, 1 ), "value" );
+  ulong const bstates[] = { FD_GUI_TILE_STATE_LTHASH_BATCH, FD_GUI_TILE_STATE_IDLE, FD_GUI_TILE_STATE_LTHASH_BATCH,
+                            FD_GUI_TILE_STATE_LTHASH_BATCH };
+  ulong const bdurs[]   = { 300UL, (ulong)(2L*gap-400L), 50UL, 20UL };
+  FD_TEST( count( field( value, "state" ) )==4UL );
+  for( ulong i=0UL; i<4UL; i++ ) {
+    FD_TEST( number( element( field( value, "state" ), i ) )==bstates[ i ] );
+    FD_TEST( number( element( field( value, "dur" ), i ) )==bdurs[ i ] );
+  }
+  FD_TEST( !count( field( value, "lthash_state_lo" ) ) );
+  value = field( query( gui, "query_tile_states", base, base+4L*gap ), "value" );
+  ulong lthash_states = 0UL;
+  for( ulong i=0UL; i<count( field( value, "state" ) ); i++ ) {
+    lthash_states += number( element( field( value, "state" ), i ) )==FD_GUI_TILE_STATE_LTHASH;
+  }
+  FD_TEST( lthash_states==6UL );
+  FD_TEST( count( field( value, "lthash_state_lo" ) )==6UL );
+
+  long const t0 = base+10L*gap;
+  long const now2 = t0+2000L;
+  for( ulong i=0UL; i<FD_GUI_TXN_BATCH_MAX_TXN+1UL; i++ ) {
+    long t = t0+(long)i*10L;
+    fd_gui_lthash_record( gui, 0UL, FD_GUI_LTHASH_KIND_ADD, 600UL, 1UL, t, t+5L, now2 );
+  }
+  fd_gui_lthash_batch_flush( gui, now2+FD_GUI_LTHASH_BATCH_IDLE_NS );
+  cnt = 0UL;
+  FD_TEST( !fd_gui_hist_range_begin( gui, &it, FD_GUI_HIST_REPLAY_LTHASH_BATCH, now2, LONG_MAX-1L, NULL, NULL ) );
+  ulong tasks[ 2 ] = { 0UL, 0UL };
+  while( fd_gui_hist_range_next( &it ) ) {
+    fd_gui_store_replay_lthash_batch_t const * b = it.rec;
+    if( b->slot!=600UL ) continue;
+    FD_TEST( cnt<2UL );
+    tasks[ cnt++ ] = b->task_cnt;
+  }
+  fd_gui_hist_range_end( &it );
+  FD_TEST( cnt==2UL && tasks[ 0 ]==FD_GUI_TXN_BATCH_MAX_TXN && tasks[ 1 ]==1UL );
 
   gui->tile_state.exec_cnt = 0UL;
   gui->tile_state.pos_cnt  = 0UL;
@@ -380,6 +475,7 @@ test_revenue( fd_gui_t * gui ) {
       .error_code=in[ i ].err, .is_committable=in[ i ].committable
     };
     FD_TEST( !fd_gui_hist_ts_append( gui, FD_GUI_HIST_REPLAY_TXN, &rec ) );
+    fd_gui_txn_batch_add( gui, &rec );
   }
   json_t value = field( query( gui, "query_revenue", ts, ts+3000L ), "value" );
   FD_TEST( string_eq( field( value, "granularity" ), "txn" ) );
@@ -410,6 +506,19 @@ test_revenue( fd_gui_t * gui ) {
   value = field( query( gui, "query_revenue", ts+101L, ts+1100L ), "value" );
   FD_TEST( !count( field( value, "slot_delta" ) ) && is_null( field( value, "reference_ts" ) ) );
 
+  fd_gui_txn_batch_flush( gui, ts+3000L+FD_GUI_TXN_BATCH_IDLE_NS );
+  value = field( query_batch( gui, "query_revenue", ts, ts+3000L, 1 ), "value" );
+  FD_TEST( string_eq( field( value, "granularity" ), "txn_batch" ) );
+  FD_TEST( count( field( value, "slot_delta" ) )==1UL );
+  FD_TEST( string_eq( field( value, "reference_ts" ), "80000001700" ) );
+  FD_TEST( string_eq( element( field( value, "start_ts_delta" ), 0UL ), "0" ) );
+  FD_TEST( string_eq( element( field( value, "end_ts_delta" ), 0UL ), "500" ) );
+  FD_TEST( string_eq( element( field( value, "txn_fees" ), 0UL ), "15000" ) );
+  FD_TEST( string_eq( element( field( value, "prio_fees" ), 0UL ), "400" ) );
+  FD_TEST( string_eq( element( field( value, "tips" ), 0UL ), "14" ) );
+  FD_TEST( number( element( field( value, "txn_cnt" ), 0UL ) )==6UL );
+  value = field( query_batch( gui, "query_revenue", ts, ts+2200L, 1 ), "value" );
+  FD_TEST( !count( field( value, "slot_delta" ) ) );
 }
 
 static void
@@ -453,6 +562,16 @@ main( int argc, char ** argv ) {
   fd_gui_t * gui = aligned_alloc( fd_gui_align(), fd_gui_footprint( 1UL, 1UL, 1UL ) );
   FD_TEST( gui );
   memset( gui, 0, fd_gui_footprint( 1UL, 1UL, 1UL ) );
+  for( ulong i=0UL; i<FD_GUI_TXN_BATCH_TILE_MAX; i++ ) gui->tile_state.lthash_open[ i ].slot = ULONG_MAX;
+  for( ulong l=0UL; l<2UL; l++ ) {
+    for( ulong i=0UL; i<FD_GUI_TXN_BATCH_TILE_MAX; i++ ) gui->tile_state.txn_open[ l ][ i ].r.slot = ULONG_MAX;
+  }
+  gui->tile_state.txn_flush_ns = LONG_MAX;
+  for( ulong i=0UL; i<FD_GUI_VOTE_SLOT_CNT; i++ ) {
+    gui->votes.slot[ i ].slot  = ULONG_MAX;
+    gui->votes.batch[ i ].slot = ULONG_MAX;
+  }
+  gui->votes.batch_flush_ns = LONG_MAX;
   char path[128];
   fd_cstr_printf_check( path, sizeof(path), NULL, "/tmp/fd_gui_timeline_txn.%i", (int)getpid() );
   ulong bytes = 10UL<<30;
@@ -476,6 +595,7 @@ main( int argc, char ** argv ) {
   test_timestamps( gui );
   test_limit( gui );
   test_lthash( gui ); /* after test_limit: time-series appends are in time order */
+  test_lthash_batch( gui );
   test_revenue( gui );
   fd_http_server_delete( fd_http_server_leave( gui->http ) );
   fd_gui_hist_delete( fd_gui_hist_leave( gui->hist ) );

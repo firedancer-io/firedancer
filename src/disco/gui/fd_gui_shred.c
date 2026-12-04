@@ -413,7 +413,7 @@ fd_gui_event_bounds( fd_gui_t * gui,
     have = first!=LONG_MAX;
     *lo = have ? fd_long_max( 0L, fd_long_sat_sub( first, FD_GUI_FEC_EVENT_LAG_MAX_NS ) ) : LONG_MAX;
     *hi = have ? fd_long_min( LONG_MAX-1L, fd_long_sat_add( last, FD_GUI_FEC_EVENT_LAG_MAX_NS+1L ) ) : LONG_MIN;
-  } else if( dbi==FD_GUI_HIST_VOTES || dbi==FD_GUI_HIST_VOTE_EVENTS ) {
+  } else if( dbi==FD_GUI_HIST_VOTES || dbi==FD_GUI_HIST_VOTE_EVENTS || dbi==FD_GUI_HIST_VOTE_BATCH ) {
     /* The vote and marker rings are ordered by insert time, and a row's
        votor timestamp is within FD_GUI_TIMELINE_SCAN_MARGIN_NS of it
        (see fd_gui_timeline_scan).  A ring that never evicted holds
@@ -425,7 +425,7 @@ fd_gui_event_bounds( fd_gui_t * gui,
     long first   = LONG_MAX;
     long last    = LONG_MIN;
     long evicted = LONG_MIN;
-    int  dbs[ 2 ] = { FD_GUI_HIST_VOTES, FD_GUI_HIST_VOTE_EVENTS };
+    int  dbs[ 2 ] = { dbi==FD_GUI_HIST_VOTE_BATCH ? FD_GUI_HIST_VOTE_BATCH : FD_GUI_HIST_VOTES, FD_GUI_HIST_VOTE_EVENTS };
     for( int i=0; i<2; i++ ) {
       long f, l;
       if( !gui->db || !fd_gui_store_ts_live_timestamp_bounds( gui->db, (ulong)dbs[ i ], &f, &l ) ) continue;

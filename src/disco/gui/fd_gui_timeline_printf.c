@@ -160,6 +160,11 @@ typedef fd_gui_store_replay_txn_t const * fd_gui_timeline_txn_ptr_t;
 #define SORT_KEY_T fd_gui_timeline_txn_ptr_t
 #define SORT_BEFORE(a,b) (((a)->slot<(b)->slot) || (((a)->slot==(b)->slot) && ((a)->txn_idx<(b)->txn_idx)))
 #include "../../util/tmpl/fd_sort.c"
+typedef fd_gui_store_replay_txn_batch_t const * fd_gui_timeline_txn_batch_ptr_t;
+#define SORT_NAME fd_gui_timeline_txn_batch_sort
+#define SORT_KEY_T fd_gui_timeline_txn_batch_ptr_t
+#define SORT_BEFORE(a,b) (((a)->slot<(b)->slot) || (((a)->slot==(b)->slot) && ((a)->batch_idx<(b)->batch_idx)))
+#include "../../util/tmpl/fd_sort.c"
 #define SORT_NAME fd_gui_timeline_state_sort
 #define SORT_KEY_T fd_gui_timeline_state_entry_t
 #define SORT_BEFORE(a,b) (((a).pos<(b).pos) || (((a).pos==(b).pos) && ((a).lo<(b).lo)))
@@ -176,7 +181,7 @@ fd_gui_timeline_scan( fd_gui_t *           gui,
      needs a margin.  shortcut: a row inserted more than
      FD_GUI_TIMELINE_SCAN_MARGIN_NS after the window ends is missed.
      Votes carry the votor's clock, so allow for skew below too. */
-  int  votor = dbi==FD_GUI_HIST_VOTES || dbi==FD_GUI_HIST_VOTE_EVENTS;
+  int  votor = dbi==FD_GUI_HIST_VOTES || dbi==FD_GUI_HIST_VOTE_EVENTS || dbi==FD_GUI_HIST_VOTE_BATCH;
   long lo    = votor ? fd_long_sat_sub( start, FD_GUI_TIMELINE_SCAN_MARGIN_NS ) : start;
   long hi    = fd_long_sat_add( end-1L, FD_GUI_TIMELINE_SCAN_MARGIN_NS );
   return fd_gui_hist_range_begin( gui, it, dbi, fd_long_max( LONG_MIN+1L, lo ), fd_long_min( LONG_MAX-1L, hi ), NULL, NULL );
@@ -265,31 +270,41 @@ fd_gui_printf_timeline_query_txn_meta( fd_gui_t * gui,
   return rc;
 }
 
-/* fd_gui_timeline_revenue_row reads the revenue row of transaction
-   record t.  Returns 0 if it paid nothing or has no positive span,
-   which query_revenue omits. */
-
 static int
-fd_gui_timeline_revenue_row( fd_gui_store_replay_txn_t const * t,
-                             ulong *                           slot,
-                             ulong *                           exec_idx,
-                             long *                            start,
-                             long *                            end,
-                             ulong                             fees[ 3 ] ) {
-  *slot = t->slot; *exec_idx = t->txn_exec_idx; *start = t->load_start_ns; *end = t->completion_time_ns;
-  fd_gui_store_replay_txn_revenue( t, &fees[ 0 ], &fees[ 1 ], &fees[ 2 ] );
-  return (fees[ 0 ] || fees[ 1 ] || fees[ 2 ]) && *end>*start;
+fd_gui_timeline_revenue_row( void const * r,
+                             int          batch,
+                             ulong *      slot,
+                             ulong *      exec_idx,
+                             long *       start,
+                             long *       end,
+                             ulong        fees[ 3 ],
+                             ulong *      cnt ) {
+  if( batch ) {
+    fd_gui_store_replay_txn_batch_t const * b = r;
+    if( !b->exec_txn_cnt ) return 0;
+    *slot = b->slot; *exec_idx = b->txn_exec_idx; *start = b->load_start_ns; *end = b->completion_time_ns;
+    fees[ 0 ] = b->txn_fees; fees[ 1 ] = b->prio_fees; fees[ 2 ] = b->tips;
+    *cnt = b->exec_txn_cnt;
+  } else {
+    fd_gui_store_replay_txn_t const * t = r;
+    *slot = t->slot; *exec_idx = t->txn_exec_idx; *start = t->load_start_ns; *end = t->completion_time_ns;
+    fd_gui_store_replay_txn_revenue( t, &fees[ 0 ], &fees[ 1 ], &fees[ 2 ] );
+    *cnt = 1UL;
+  }
+  return (fees[ 0 ] || fees[ 1 ] || fees[ 2 ]) && *start!=LONG_MAX && *end>*start;
 }
 
 int
 fd_gui_printf_timeline_query_revenue( fd_gui_t * gui,
                                       long       start,
                                       long       end,
-                                      ulong      id ) {
+                                      ulong      id,
+                                      int        batch ) {
   char const * key = "query_revenue";
   if( FD_UNLIKELY( start<0L || end<=start || end==LONG_MAX ) ) return -1;
-  fd_gui_timeline_txn_ptr_t *   txns    = gui->timeline_scratch.txns;
-  int           dbi     = FD_GUI_HIST_REPLAY_TXN;
+  fd_gui_timeline_txn_ptr_t *       txns    = gui->timeline_scratch.txns;
+  fd_gui_timeline_txn_batch_ptr_t * batches = gui->timeline_scratch.txn_batches;
+  int           dbi     = batch ? FD_GUI_HIST_REPLAY_TXN_BATCH : FD_GUI_HIST_REPLAY_TXN;
   ulong         n       = 0UL;
   ulong         refslot = ULONG_MAX;
   long          refts   = LONG_MAX;
@@ -300,9 +315,9 @@ fd_gui_printf_timeline_query_revenue( fd_gui_t * gui,
     rc = fd_gui_timeline_scan( gui, &it, dbi, start, end );
     if( FD_UNLIKELY( rc ) ) goto done;
     while( fd_gui_hist_range_next( &it ) ) {
-      ulong slot, exec_idx, fees[ 3 ];
+      ulong slot, exec_idx, fees[ 3 ], cnt;
       long  lo, hi;
-      if( !fd_gui_timeline_revenue_row( it.rec, &slot, &exec_idx, &lo, &hi, fees ) ) continue;
+      if( !fd_gui_timeline_revenue_row( it.rec, batch, &slot, &exec_idx, &lo, &hi, fees, &cnt ) ) continue;
       /* Each row belongs to the window holding its end, so adjacent
          windows never repeat a row. */
       if( hi<start || hi>=end ) continue;
@@ -310,7 +325,8 @@ fd_gui_printf_timeline_query_revenue( fd_gui_t * gui,
         limit = 1;
         break;
       }
-      txns[ n++ ] = it.rec;
+      if( batch ) batches[ n++ ] = it.rec;
+      else        txns   [ n++ ] = it.rec;
       refslot = fd_ulong_min( refslot, slot );
       refts   = fd_long_min( refts, lo );
     }
@@ -320,8 +336,9 @@ fd_gui_printf_timeline_query_revenue( fd_gui_t * gui,
     fd_gui_timeline_limit( gui, key, id );
     goto done;
   }
-  fd_gui_timeline_txn_sort_inplace( txns, n );
-  fd_gui_timeline_open( gui, key, id, "txn", dbi, start, end );
+  if( batch ) fd_gui_timeline_txn_batch_sort_inplace( batches, n );
+  else        fd_gui_timeline_txn_sort_inplace( txns, n );
+  fd_gui_timeline_open( gui, key, id, batch ? "txn_batch" : "txn", dbi, start, end );
   if( n ) {
     jsonp_ulong( gui->http, "reference_slot", refslot );
     jsonp_long_as_str( gui->http, "reference_ts", refts );
@@ -335,16 +352,17 @@ fd_gui_printf_timeline_query_revenue( fd_gui_t * gui,
   for( ulong out=0UL; out<8UL; out++ ) {
     jsonp_open_array( gui->http, names[ out ] );
     for( ulong i=0UL; i<n; i++ ) {
-      ulong slot, exec_idx, fees[ 3 ];
-      long  lo, hi;
-      fd_gui_timeline_revenue_row( txns[ i ], &slot, &exec_idx, &lo, &hi, fees );
+      ulong slot = 0UL, exec_idx = 0UL, fees[ 3 ] = { 0UL }, cnt = 0UL;
+      long  lo = 0L, hi = 0L;
+      void const * r = batch ? (void const *)batches[ i ] : (void const *)txns[ i ];
+      fd_gui_timeline_revenue_row( r, batch, &slot, &exec_idx, &lo, &hi, fees, &cnt );
       switch( out ) {
         case 0UL: jsonp_ulong( gui->http, NULL, slot-refslot ); break;
         case 1UL: jsonp_ulong( gui->http, NULL, exec_idx ); break;
         case 2UL: jsonp_long_as_str( gui->http, NULL, lo-refts ); break;
         case 3UL: jsonp_long_as_str( gui->http, NULL, hi-refts ); break;
         case 4UL: case 5UL: case 6UL: jsonp_ulong_as_str( gui->http, NULL, fees[ out-4UL ] ); break;
-        default:  jsonp_ulong( gui->http, NULL, 1UL ); break;
+        default:  jsonp_ulong( gui->http, NULL, cnt ); break;
       }
     }
     jsonp_close_array( gui->http );
@@ -382,6 +400,19 @@ fd_gui_printf_timeline_query_revenue( fd_gui_t * gui,
 #define FD_GUI_STATES_LANE_LTHASH    (3)
 #define FD_GUI_STATES_LANE_CNT       (4)
 
+static ulong
+fd_gui_tile_states_row_slot( void const * r,
+                             int          lane,
+                             int          batch ) {
+  switch( lane ) {
+    case FD_GUI_STATES_LANE_SLOT:   return ((fd_gui_store_replay_slot_state_t const *)r)->slot;
+    case FD_GUI_STATES_LANE_LTHASH: return batch ? ((fd_gui_store_replay_lthash_batch_t const *)r)->slot
+                                                 : ((fd_gui_store_replay_lthash_t const *)r)->slot;
+    default:                        return batch ? ((fd_gui_store_replay_txn_batch_t const *)r)->slot
+                                                 : ((fd_gui_store_replay_txn_t const *)r)->slot;
+  }
+}
+
 static void
 fd_gui_tile_states_flush( fd_gui_t * gui,
                           int        out,
@@ -389,9 +420,19 @@ fd_gui_tile_states_flush( fd_gui_t * gui,
                           int        lane,
                           ulong      lo,
                           ulong      cnt,
-                          ulong      refslot ) {
+                          ulong      refslot,
+                          int        batch ) {
   if( !cnt ) return;
   void const * r = gui->timeline_scratch.tile_states.rows[ row ];
+  if( batch ) {
+    switch( out ) {
+      case FD_GUI_STATES_OUT_SLOT_STATE_LO:  jsonp_ulong( gui->http, NULL, lo );                                               break;
+      case FD_GUI_STATES_OUT_SLOT_STATE_CNT: jsonp_ulong( gui->http, NULL, cnt );                                              break;
+      case FD_GUI_STATES_OUT_SLOT_DELTA:     jsonp_ulong( gui->http, NULL, fd_gui_tile_states_row_slot( r, lane, 1 )-refslot ); break;
+      default: break;
+    }
+    return;
+  }
   fd_gui_store_replay_txn_t const *        t = r;
   fd_gui_store_replay_slot_state_t const * s = r;
   fd_gui_store_replay_lthash_t const *     l = r;
@@ -439,7 +480,8 @@ fd_gui_tile_states_walk( fd_gui_t * gui,
                          long       end,
                          ulong      refslot,
                          int        out,
-                         ulong      seg_cnt_out[ FD_GUI_STATES_LANE_CNT ] ) {
+                         ulong      seg_cnt_out[ FD_GUI_STATES_LANE_CNT ],
+                         int        batch ) {
   fd_gui_timeline_state_entry_t const * e = gui->timeline_scratch.tile_states.entries;
   ulong k = 0UL; /* global state index */
   ulong j = 0UL;
@@ -467,12 +509,18 @@ fd_gui_tile_states_walk( fd_gui_t * gui,
         ulong state = idle ? FD_GUI_TILE_STATE_IDLE : e[ j ].state;
         long  dur   = idle ? lo-t : e[ j ].hi-lo;
         void const * const * rows = gui->timeline_scratch.tile_states.rows;
-        int same = lane==seg_lane && ( row==seg_row || ( lane==FD_GUI_STATES_LANE_SLOT &&
-                   ((fd_gui_store_replay_slot_state_t const *)rows[ row ])->slot==((fd_gui_store_replay_slot_state_t const *)rows[ seg_row ])->slot ) );
+        int same;
+        if( batch ) {
+          same = ( lane<0 )==( seg_lane<0 ) && ( lane<0 ||
+                 fd_gui_tile_states_row_slot( rows[ row ], lane, 1 )==fd_gui_tile_states_row_slot( rows[ seg_row ], seg_lane, 1 ) );
+        } else {
+          same = lane==seg_lane && ( row==seg_row || ( lane==FD_GUI_STATES_LANE_SLOT &&
+                 ((fd_gui_store_replay_slot_state_t const *)rows[ row ])->slot==((fd_gui_store_replay_slot_state_t const *)rows[ seg_row ])->slot ) );
+        }
         if( !same ) {
           if( seg_lane>=0 ) {
             seg_cnt_out[ seg_lane ]++;
-            fd_gui_tile_states_flush( gui, out, seg_row, seg_lane, seg_lo, seg_cnt, refslot );
+            fd_gui_tile_states_flush( gui, out, seg_row, seg_lane, seg_lo, seg_cnt, refslot, batch );
           }
           seg_lane = lane;
           seg_row  = row;
@@ -489,7 +537,7 @@ fd_gui_tile_states_walk( fd_gui_t * gui,
     }
     if( seg_lane>=0 ) {
       seg_cnt_out[ seg_lane ]++;
-      fd_gui_tile_states_flush( gui, out, seg_row, seg_lane, seg_lo, seg_cnt, refslot );
+      fd_gui_tile_states_flush( gui, out, seg_row, seg_lane, seg_lo, seg_cnt, refslot, batch );
     }
     if( out==FD_GUI_STATES_OUT_STATE_CNT ) jsonp_ulong( gui->http, NULL, pos_cnt );
   }
@@ -520,13 +568,14 @@ int
 fd_gui_printf_timeline_query_tile_states( fd_gui_t * gui,
                                           long       start,
                                           long       end,
-                                          ulong      id ) {
+                                          ulong      id,
+                                          int        batch ) {
   char const * key = "query_tile_states";
   if( FD_UNLIKELY( start<0L || end<=start || end==LONG_MAX ) ) return -1;
   void const **                   rows     = gui->timeline_scratch.tile_states.rows;
   fd_gui_timeline_state_entry_t * e        = gui->timeline_scratch.tile_states.entries;
   ulong                           exec_cnt = gui->tile_state.exec_cnt;
-  int                             dbi      = FD_GUI_HIST_REPLAY_TXN;
+  int                             dbi      = batch ? FD_GUI_HIST_REPLAY_TXN_BATCH : FD_GUI_HIST_REPLAY_TXN;
   ulong row_cnt  = 0UL;
   ulong n        = 0UL;
   ulong refslot  = ULONG_MAX;
@@ -539,44 +588,85 @@ fd_gui_printf_timeline_query_tile_states( fd_gui_t * gui,
     rc = fd_gui_timeline_scan( gui, &it, dbi, start, end );
     if( FD_UNLIKELY( rc ) ) goto done;
     while( fd_gui_hist_range_next( &it ) ) {
-      fd_gui_store_replay_txn_t const * t = it.rec;
-      if( t->txn_sigverify_exec_idx==ULONG_MAX || t->completion_time_ns<start ||
-          fd_long_min( t->sigverify_start_ns, t->load_start_ns )>=end ) continue;
+      ulong slot, sv_idx, ex_idx;
+      long  comp_ns, sv_lo, sv_hi, load_ns, check_ns, exec_ns, comm_lo, comm_hi;
+      if( batch ) {
+        fd_gui_store_replay_txn_batch_t const * b = it.rec;
+        if( b->is_leader ) continue;
+        slot     = b->slot;
+        sv_idx   = b->txn_sigverify_exec_idx;
+        ex_idx   = b->txn_exec_idx;
+        comp_ns  = b->completion_time_ns;
+        sv_lo    = b->sigverify_start_ns;
+        sv_hi    = b->sigverify_end_ns;
+        load_ns  = b->load_start_ns;
+        check_ns = b->check_start_ns;
+        exec_ns  = b->exec_start_ns;
+        comm_lo  = b->commit_start_ns;
+        comm_hi  = b->commit_end_ns;
+      } else {
+        fd_gui_store_replay_txn_t const * t = it.rec;
+        if( t->txn_sigverify_exec_idx==ULONG_MAX ) continue;
+        slot     = t->slot;
+        sv_idx   = t->txn_sigverify_exec_idx;
+        ex_idx   = t->txn_exec_idx;
+        comp_ns  = t->completion_time_ns;
+        sv_lo    = t->sigverify_start_ns;
+        sv_hi    = t->sigverify_end_ns;
+        load_ns  = t->load_start_ns;
+        check_ns = t->check_start_ns;
+        exec_ns  = t->exec_start_ns;
+        comm_lo  = t->commit_start_ns;
+        comm_hi  = t->commit_end_ns;
+      }
+      if( comp_ns<start || fd_long_min( sv_lo, load_ns )>=end ) continue;
       if( FD_UNLIKELY( row_cnt==FD_GUI_TIMELINE_QUERY_TXN_MAX ) ) { limit = 1; break; }
       ulong n0 = n;
-      if( t->txn_sigverify_exec_idx<exec_cnt ) {
-        n = fd_gui_tile_states_push( e, n, t->sigverify_start_ns, t->sigverify_end_ns, start, end, row_cnt, t->txn_sigverify_exec_idx,
-                                     FD_GUI_TILE_STATE_SIGVERIFY, FD_GUI_STATES_LANE_SIGVERIFY );
+      if( sv_idx<exec_cnt ) {
+        n = fd_gui_tile_states_push( e, n, sv_lo, sv_hi, start, end, row_cnt, sv_idx,
+                                     batch ? FD_GUI_TILE_STATE_SIGVERIFY_BATCH : FD_GUI_TILE_STATE_SIGVERIFY, FD_GUI_STATES_LANE_SIGVERIFY );
       }
-      if( t->txn_exec_idx<exec_cnt ) {
+      if( ex_idx<exec_cnt ) {
         uchar state[ 4 ];
         long  ts   [ 5 ];
-        ulong sn = fd_gui_txn_exec_states( t->load_start_ns, t->check_start_ns, t->exec_start_ns, t->commit_start_ns, t->commit_end_ns, state, ts );
+        ulong sn = fd_gui_txn_exec_states( load_ns, check_ns, exec_ns, comm_lo, comm_hi, state, ts );
         for( ulong i=0UL; i<sn; i++ ) {
-          n = fd_gui_tile_states_push( e, n, ts[ i ], ts[ i+1UL ], start, end, row_cnt, t->txn_exec_idx, state[ i ], FD_GUI_STATES_LANE_EXEC );
+          ulong st = batch ? (ulong)state[ i ]+FD_GUI_TILE_STATE_BATCH_OFF : (ulong)state[ i ];
+          n = fd_gui_tile_states_push( e, n, ts[ i ], ts[ i+1UL ], start, end, row_cnt, ex_idx, st, FD_GUI_STATES_LANE_EXEC );
         }
       }
       if( n==n0 ) continue; /* no state of this row ends in the window */
-      refslot = fd_ulong_min( refslot, t->slot );
-      rows[ row_cnt++ ] = t;
+      refslot = fd_ulong_min( refslot, slot );
+      rows[ row_cnt++ ] = it.rec;
     }
     fd_gui_hist_range_end( &it );
     if( FD_UNLIKELY( limit ) ) goto done;
 
     /* Lthash tasks run on execrp tiles between txns. */
     ulong lthash_cnt = 0UL;
-    rc = fd_gui_timeline_scan( gui, &it, FD_GUI_HIST_REPLAY_LTHASH, start, end );
+    rc = fd_gui_timeline_scan( gui, &it, batch ? FD_GUI_HIST_REPLAY_LTHASH_BATCH : FD_GUI_HIST_REPLAY_LTHASH, start, end );
     if( FD_UNLIKELY( rc ) ) goto done;
     while( fd_gui_hist_range_next( &it ) ) {
-      fd_gui_store_replay_lthash_t const * l = it.rec;
-      long  l_start = l->start_ns;
-      long  l_end   = l->end_ns;
-      ulong l_pos   = l->exec_idx;
+      long  l_start, l_end;
+      ulong l_pos, l_slot;
+      if( batch ) {
+        fd_gui_store_replay_lthash_batch_t const * b = it.rec;
+        l_start = b->start_ns;
+        l_end   = b->end_ns;
+        l_pos   = b->exec_idx;
+        l_slot  = b->slot;
+      } else {
+        fd_gui_store_replay_lthash_t const * l = it.rec;
+        l_start = l->start_ns;
+        l_end   = l->end_ns;
+        l_pos   = l->exec_idx;
+        l_slot  = l->slot;
+      }
       if( l_pos>=exec_cnt || l_start>=l_end || l_end<start || l_end>=end ) continue;
-      refslot = fd_ulong_min( refslot, l->slot );
+      refslot = fd_ulong_min( refslot, l_slot );
       if( FD_UNLIKELY( lthash_cnt==FD_GUI_TIMELINE_QUERY_LTHASH_MAX ) ) { limit = 1; break; }
       n = fd_gui_tile_states_push( e, n, l_start, l_end, start, end, row_cnt, l_pos,
-                                   FD_GUI_TILE_STATE_LTHASH, FD_GUI_STATES_LANE_LTHASH );
+                                   batch ? FD_GUI_TILE_STATE_LTHASH_BATCH : FD_GUI_TILE_STATE_LTHASH, FD_GUI_STATES_LANE_LTHASH );
       rows[ row_cnt++ ] = it.rec;
       lthash_cnt++;
     }
@@ -607,14 +697,14 @@ fd_gui_printf_timeline_query_tile_states( fd_gui_t * gui,
   /* Overlapping rows can split a row into several segments.  Bound the
      segments so the response fits (see tile_states_response_bound). */
   ulong seg_cnt[ FD_GUI_STATES_LANE_CNT ] = { 0UL };
-  fd_gui_tile_states_walk( gui, n, start, end, refslot, FD_GUI_STATES_OUT_COUNT, seg_cnt );
+  fd_gui_tile_states_walk( gui, n, start, end, refslot, FD_GUI_STATES_OUT_COUNT, seg_cnt, batch );
   if( FD_UNLIKELY( seg_cnt[ FD_GUI_STATES_LANE_EXEC ]+seg_cnt[ FD_GUI_STATES_LANE_SIGVERIFY ]>2UL*FD_GUI_TIMELINE_QUERY_TXN_MAX ||
                    seg_cnt[ FD_GUI_STATES_LANE_SLOT ]>FD_GUI_TIMELINE_QUERY_SLOT_STATE_MAX ||
                    seg_cnt[ FD_GUI_STATES_LANE_LTHASH ]>FD_GUI_TIMELINE_QUERY_LTHASH_MAX ) ) {
     fd_gui_timeline_limit( gui, key, id );
     return 0;
   }
-  fd_gui_timeline_open( gui, key, id, "txn", dbi, start, end );
+  fd_gui_timeline_open( gui, key, id, batch ? "txn_batch" : "txn", dbi, start, end );
   jsonp_long_as_str( gui->http, "start_ts", start );
   if( refslot!=ULONG_MAX ) jsonp_ulong( gui->http, "reference_slot", refslot );
   else jsonp_null( gui->http, "reference_slot" );
@@ -632,7 +722,7 @@ fd_gui_printf_timeline_query_tile_states( fd_gui_t * gui,
   };
   for( int out=FD_GUI_STATES_OUT_STATE_CNT; out<FD_GUI_STATES_OUT_CNT; out++ ) {
     jsonp_open_array( gui->http, names[ out ] );
-    fd_gui_tile_states_walk( gui, n, start, end, refslot, out, seg_cnt );
+    fd_gui_tile_states_walk( gui, n, start, end, refslot, out, seg_cnt, batch );
     jsonp_close_array( gui->http );
   }
   fd_gui_timeline_close( gui );
@@ -814,8 +904,8 @@ fd_gui_timeline_written_end( fd_gui_t *   gui,
     if( FD_LIKELY( first<last ) ) end = fd_long_min( end, last );
   } else if( !strcmp( key, "query_agg_votes" ) ) {
     for( ulong e=0UL; e<FD_GUI_VOTE_SLOT_CNT; e++ ) {
-      if( gui->votes.stake[ e ].slot!=ULONG_MAX && gui->votes.stake[ e ].slot_ts>=0L ) {
-        end = fd_long_min( end, gui->votes.stake[ e ].slot_ts );
+      if( gui->votes.batch[ e ].slot!=ULONG_MAX && gui->votes.batch[ e ].slot_ts>=0L ) {
+        end = fd_long_min( end, gui->votes.batch[ e ].slot_ts );
       }
     }
   }
@@ -944,18 +1034,26 @@ int
 fd_gui_printf_timeline_query_votes( fd_gui_t * gui,
                                     long       start,
                                     long       end,
-                                    ulong      id ) {
+                                    ulong      id,
+                                    int        batch ) {
   char const * key = "query_votes";
   if( FD_UNLIKELY( start<0L || end<=start || end==LONG_MAX ) ) return -1;
-  fd_gui_store_vote_t const ** rows = gui->timeline_scratch.votes;
+  fd_gui_store_vote_t const ** rows = gui->timeline_scratch.votes.rows;
+  fd_gui_store_vote_t *        open = gui->timeline_scratch.votes.open;
+  int   dbi   = batch ? FD_GUI_HIST_VOTE_BATCH : FD_GUI_HIST_VOTES;
   ulong n     = 0UL;
+  ulong open_n = 0UL;
   int   limit = 0;
   if( gui->db && gui->hist ) {
-    int dbs[ 2 ] = { FD_GUI_HIST_VOTE_EVENTS, FD_GUI_HIST_VOTES };
+    int dbs[ 2 ] = { FD_GUI_HIST_VOTE_EVENTS, dbi };
     for( int i=0; i<2 && !limit; i++ ) {
       fd_gui_hist_iter_t it;
       if( FD_UNLIKELY( fd_gui_timeline_scan( gui, &it, dbs[ i ], start, end ) ) ) return -1;
       limit = fd_gui_timeline_votes_collect( &it, rows, &n, start, end );
+    }
+    if( batch && !limit ) {
+      limit = fd_gui_vote_batch_collect_open( gui, rows, &n, FD_GUI_TIMELINE_QUERY_VOTE_MAX,
+                                              open, &open_n, FD_GUI_TIMELINE_QUERY_VOTE_OPEN_MAX, start, end )<0;
     }
   }
   if( FD_UNLIKELY( limit ) ) {
@@ -969,8 +1067,8 @@ fd_gui_printf_timeline_query_votes( fd_gui_t * gui,
   jsonp_open_envelope( gui->http, "timeline", key );
   jsonp_ulong( gui->http, "id", id );
   jsonp_open_object( gui->http, "value" );
-  jsonp_string( gui->http, "granularity", "vote" );
-  fd_gui_timeline_bounds( gui, FD_GUI_HIST_VOTES );
+  jsonp_string( gui->http, "granularity", batch ? "vote_batch" : "vote" );
+  fd_gui_timeline_bounds( gui, dbi );
   if( n ) {
     jsonp_ulong( gui->http, "reference_slot", refslot );
     jsonp_long_as_str( gui->http, "reference_ts", rows[ 0 ]->ts_ns );
@@ -1058,6 +1156,11 @@ fd_gui_printf_timeline_query_events( fd_gui_t * gui,
   jsonp_open_array( gui->http, "ts" );
   for( ulong i=0UL; i<n; i++ ) jsonp_long_as_str( gui->http, NULL, rows[ i ].ts );
   jsonp_close_array( gui->http );
+  static char const * const identity_cols[ 4 ] = { "identity_result", "identity_from", "identity_to", "identity_notes" };
+  for( ulong c=0UL; c<4UL; c++ ) {
+    jsonp_open_array( gui->http, identity_cols[ c ] );
+    jsonp_close_array( gui->http );
+  }
 
   jsonp_close_object( gui->http );
   jsonp_close_envelope( gui->http );

@@ -569,10 +569,16 @@ store_open( test_store_t * s, ulong map_bytes, int instance ) {
   s->gui->tile_cnt = TEST_TILE_CNT;
   s->gui->cpu_util.last_slot = ULONG_MAX;
   for( ulong i=0UL; i<FD_GUI_BOOT_PROGRESS_SNAPSHOT_CNT; i++ ) s->gui->summary.boot_progress.loading_snapshot[ i ].slot = ULONG_MAX; /* as fd_gui_new */
+  for( ulong i=0UL; i<FD_GUI_TXN_BATCH_TILE_MAX; i++ ) s->gui->tile_state.lthash_open[ i ].slot = ULONG_MAX;
+  for( ulong l=0UL; l<2UL; l++ ) {
+    for( ulong i=0UL; i<FD_GUI_TXN_BATCH_TILE_MAX; i++ ) s->gui->tile_state.txn_open[ l ][ i ].r.slot = ULONG_MAX;
+  }
+  s->gui->tile_state.txn_flush_ns = LONG_MAX;
   for( ulong i=0UL; i<FD_GUI_VOTE_SLOT_CNT; i++ ) {
     s->gui->votes.slot[ i ].slot  = ULONG_MAX;
-    s->gui->votes.stake[ i ].slot = ULONG_MAX;
+    s->gui->votes.batch[ i ].slot = ULONG_MAX;
   }
+  s->gui->votes.batch_flush_ns = LONG_MAX;
   for( ulong i=0UL; i<FD_GUI_VOTE_CUM_SLOT_CNT; i++ ) s->gui->votes.cum[ i ].slot = ULONG_MAX;
 
   s->db_mem = aligned_alloc( fd_gui_store_align(),
@@ -611,7 +617,19 @@ test_timeline_db( fd_gui_t * gui ) {
   FD_TEST( FD_GUI_HIST_VOTES==17 );
   FD_TEST( FD_GUI_HIST_VOTE_EVENTS==18 );
   FD_TEST( FD_GUI_HIST_REPLAY_LTHASH==19 );
-  FD_TEST( FD_GUI_HIST_CNT==20 );
+  FD_TEST( FD_GUI_HIST_REPLAY_TXN_BATCH==20 );
+  FD_TEST( FD_GUI_HIST_REPLAY_LTHASH_BATCH==21 );
+  FD_TEST( FD_GUI_HIST_VOTE_BATCH==22 );
+  FD_TEST( FD_GUI_HIST_CNT==23 );
+  FD_TEST( !strcmp( descs[ FD_GUI_HIST_REPLAY_TXN_BATCH ].name, "replay_txn_batch" ) );
+  FD_TEST( descs[ FD_GUI_HIST_REPLAY_TXN_BATCH ].kind==FD_GUI_STORE_KIND_TS );
+  FD_TEST( descs[ FD_GUI_HIST_REPLAY_TXN_BATCH ].ts_off==offsetof(fd_gui_store_replay_txn_batch_t,insert_time_ns) );
+  FD_TEST( !strcmp( descs[ FD_GUI_HIST_REPLAY_LTHASH_BATCH ].name, "replay_lthash_batch" ) );
+  FD_TEST( descs[ FD_GUI_HIST_REPLAY_LTHASH_BATCH ].kind==FD_GUI_STORE_KIND_TS );
+  FD_TEST( descs[ FD_GUI_HIST_REPLAY_LTHASH_BATCH ].ts_off==offsetof(fd_gui_store_replay_lthash_batch_t,insert_time_ns) );
+  FD_TEST( !strcmp( descs[ FD_GUI_HIST_VOTE_BATCH ].name, "vote_batch" ) );
+  FD_TEST( descs[ FD_GUI_HIST_VOTE_BATCH ].kind==FD_GUI_STORE_KIND_TS );
+  FD_TEST( descs[ FD_GUI_HIST_VOTE_BATCH ].ts_off==offsetof(fd_gui_store_vote_t,insert_time_ns) );
   FD_TEST( !strcmp( descs[ FD_GUI_HIST_REPLAY_LTHASH ].name, "replay_lthash" ) );
   FD_TEST( descs[ FD_GUI_HIST_REPLAY_LTHASH ].kind==FD_GUI_STORE_KIND_TS );
   FD_TEST( descs[ FD_GUI_HIST_REPLAY_LTHASH ].ts_off==offsetof(fd_gui_store_replay_lthash_t,insert_time_ns) );
@@ -1821,7 +1839,7 @@ test_timeline_limits( fd_gui_t * gui ) {
   }
   for( int kind=0; kind<2; kind++ ) {
     FD_TEST( !(kind==1 ? fd_gui_printf_timeline_query_txn_meta( gui, ts, ts+1L, 7UL )
-                       : fd_gui_printf_timeline_query_tile_states( gui, ts, ts+1L, 7UL )) );
+                       : fd_gui_printf_timeline_query_tile_states( gui, ts, ts+1L, 7UL, 0 )) );
     FD_TEST( fd_http_server_stage_len( gui->http )<(32UL<<20) );
     test_json_t json = timeline_response( gui );
     /* The identical txn rows overlap on one tile, so only the first
@@ -1838,7 +1856,7 @@ test_timeline_limits( fd_gui_t * gui ) {
   FD_TEST( !fd_gui_hist_ts_append( gui, FD_GUI_HIST_REPLAY_TXN, &txn ) );
   for( int kind=0; kind<2; kind++ ) {
     FD_TEST( !(kind==1 ? fd_gui_printf_timeline_query_txn_meta( gui, ts, ts+1L, 7UL )
-                       : fd_gui_printf_timeline_query_tile_states( gui, ts, ts+1L, 7UL )) );
+                       : fd_gui_printf_timeline_query_tile_states( gui, ts, ts+1L, 7UL, 0 )) );
     test_json_t json = timeline_response( gui );
     FD_TEST( test_json_string_eq( test_json_field( test_json_field( json, "error" ), "code" ), "result_limit_exceeded" ) );
 
@@ -2127,7 +2145,7 @@ test_timeline_leader_txns( fd_gui_t * gui ) {
      query_tile_states skips them. */
   gui->tile_state.exec_cnt = 4UL;
   gui->tile_state.pos_cnt  = 4UL;
-  FD_TEST( !fd_gui_printf_timeline_query_tile_states( gui, now-100L, now+1L, 7UL ) );
+  FD_TEST( !fd_gui_printf_timeline_query_tile_states( gui, now-100L, now+1L, 7UL, 0 ) );
   {
     test_json_t json = timeline_response( gui );
     FD_TEST( !test_json_count( timeline_value( json, "txn_idx" ) ) );
@@ -2370,7 +2388,7 @@ test_timeline_queries( fd_gui_t * gui ) {
      The window must include the sigverify end to own it. */
   gui->tile_state.exec_cnt = 3UL;
   gui->tile_state.pos_cnt  = 3UL;
-  FD_TEST( !fd_gui_printf_timeline_query_tile_states( gui, txn.sigverify_start_ns, txn.completion_time_ns+1L, 7UL ) );
+  FD_TEST( !fd_gui_printf_timeline_query_tile_states( gui, txn.sigverify_start_ns, txn.completion_time_ns+1L, 7UL, 0 ) );
   test_json_t json = timeline_response( gui );
   {
     FD_TEST( test_json_string_eq( timeline_value( json, "start_ts" ), "10000000000" ) );
@@ -2397,7 +2415,7 @@ test_timeline_queries( fd_gui_t * gui ) {
     FD_TEST( !test_json_count( timeline_value( json, "slot_state_lo" ) ) );
   }
   /* A window after the txn's last state ended has no states. */
-  FD_TEST( !fd_gui_printf_timeline_query_tile_states( gui, txn.completion_time_ns+1L, txn.completion_time_ns+2L, 7UL ) );
+  FD_TEST( !fd_gui_printf_timeline_query_tile_states( gui, txn.completion_time_ns+1L, txn.completion_time_ns+2L, 7UL, 0 ) );
   json = timeline_response( gui );
   FD_TEST( !test_json_count( timeline_value( json, "txn_idx" ) ) && !test_json_count( timeline_value( json, "state" ) ) );
   gui->tile_state.exec_cnt = 0UL;
@@ -3034,7 +3052,7 @@ test_timeline_cpu( fd_gui_t * gui ) {
     }
     FD_TEST( fd_gui_printf_timeline_query_agg_tile_states( gui, "100ms", 2UL, ref, 2UL, 7UL )==-1 ); /* 250ms minimum */
 
-    FD_TEST( !fd_gui_printf_timeline_query_tile_states( gui, ref, ref+sec_ns( 4UL ), 7UL ) );
+    FD_TEST( !fd_gui_printf_timeline_query_tile_states( gui, ref, ref+sec_ns( 4UL ), 7UL, 0 ) );
     json = timeline_response( gui );
     FD_TEST( test_json_ulong( timeline_value( json, "reference_slot" ) )==42UL );
     FD_TEST( test_json_count( timeline_value( json, "tile" ) )==2 );
@@ -3499,7 +3517,7 @@ test_timeline_lifecycle_events( fd_gui_t * gui ) {
   FD_TEST( !fd_gui_printf_timeline_query_events( gui, 0L, LONG_MAX-1L, 3UL ) );
   char want[ 256 ];
   FD_TEST( fd_cstr_printf_check( want, sizeof(want), NULL,
-           "\"event\":[6,7,5],\"slot\":[1020,1021,1024],\"ts\":[\"%ld\",\"%ld\",\"%ld\"]}}",
+           "\"event\":[6,7,5],\"slot\":[1020,1021,1024],\"ts\":[\"%ld\",\"%ld\",\"%ld\"],\"identity_result\":[],\"identity_from\":[],\"identity_to\":[],\"identity_notes\":[]}}",
            ts-sec_ns( 5UL ), ts, ts+300L ) );
   check_suffix( gui, want );
   /* The available range starts at process start, so it contains boot;
@@ -3734,7 +3752,7 @@ test_votes( fd_gui_t * gui ) {
 
   /* query_votes: votes and markers by time, stakes null for markers. */
   void * http_mem = timeline_http_open( gui );
-  FD_TEST( !fd_gui_printf_timeline_query_votes( gui, base, base+30L, 7UL ) );
+  FD_TEST( !fd_gui_printf_timeline_query_votes( gui, base, base+30L, 7UL, 0 ) );
   test_json_t json = timeline_response( gui );
   FD_TEST( test_json_ulong( timeline_value( json, "reference_slot" ) )==100UL );
   FD_TEST( test_json_string_eq( timeline_value( json, "reference_ts" ), "259200000000000" ) );
@@ -3762,19 +3780,19 @@ test_votes( fd_gui_t * gui ) {
      FD_GUI_TIMELINE_WRITTEN_LAG_NS before now, not the lookup reach. */
   char ns[ 32 ];
   gui->now = base + 1200000000L; /* rows were inserted at base+0.5 s, so the lookup reaches base+1.5 s */
-  FD_TEST( !fd_gui_printf_timeline_query_votes( gui, base, base+30L, 7UL ) );
+  FD_TEST( !fd_gui_printf_timeline_query_votes( gui, base, base+30L, 7UL, 0 ) );
   json = timeline_response( gui );
   FD_TEST( fd_cstr_printf_check( ns, sizeof(ns), NULL, "%ld", base+1200000000L-FD_GUI_TIMELINE_WRITTEN_LAG_NS ) );
   FD_TEST( test_json_string_eq( timeline_value( json, "available_end_ns" ), ns ) );
   gui->now = 0L;
 
   /* A window before anything happened, and bad arguments. */
-  FD_TEST( !fd_gui_printf_timeline_query_votes( gui, base-sec_ns( 2UL ), base-sec_ns( 1UL ), 7UL ) );
+  FD_TEST( !fd_gui_printf_timeline_query_votes( gui, base-sec_ns( 2UL ), base-sec_ns( 1UL ), 7UL, 0 ) );
   json = timeline_response( gui );
   FD_TEST( !test_json_count( timeline_value( json, "event" ) ) );
   FD_TEST( test_json_kind( timeline_value( json, "reference_slot" ) )==FD_JTOK_NULL );
   FD_TEST( test_json_kind( timeline_value( json, "total_stake" ) )==FD_JTOK_NULL );
-  FD_TEST( fd_gui_printf_timeline_query_votes( gui, base, base, 7UL )==-1 );
+  FD_TEST( fd_gui_printf_timeline_query_votes( gui, base, base, 7UL, 0 )==-1 );
 
   long mt = base+sec_ns( 20UL );
   FD_TEST( fd_epoch_schedule_derive( &gui->epoch.epoch_schedule, 1024UL, 1024UL, 0 ) );
@@ -3791,12 +3809,12 @@ test_votes( fd_gui_t * gui ) {
   recs[ n++ ] = vote_rec( FD_VOTOR_GUI_REC_KIND_VOTE, FD_VOTE_KIND_NOTAR, 1022UL, mt+102L, 10UL );
   recs[ 1 ].total_stake = 20000UL;
   fd_gui_handle_votor_gui( gui, recs, n, mt );
-  FD_TEST( !fd_gui_printf_timeline_query_votes( gui, mt+100L, mt+103L, 7UL ) );
+  FD_TEST( !fd_gui_printf_timeline_query_votes( gui, mt+100L, mt+103L, 7UL, 0 ) );
   json = timeline_response( gui );
   FD_TEST( test_json_string_eq( timeline_value( json, "total_stake" ), "10000" ) );
   FD_TEST( test_json_ulong( timeline_value( json, "next_epoch_start_slot" ) )==1024UL );
   FD_TEST( test_json_string_eq( timeline_value( json, "next_total_stake" ), "20000" ) );
-  FD_TEST( !fd_gui_printf_timeline_query_votes( gui, mt+101L, mt+102L, 7UL ) );
+  FD_TEST( !fd_gui_printf_timeline_query_votes( gui, mt+101L, mt+102L, 7UL, 0 ) );
   json = timeline_response( gui );
   FD_TEST( test_json_string_eq( timeline_value( json, "total_stake" ), "20000" ) );
   FD_TEST( test_json_kind( timeline_value( json, "next_total_stake" ) )==FD_JTOK_NULL );
@@ -3982,6 +4000,218 @@ test_vote_stake( fd_gui_t * gui ) {
   gui->http = NULL;
   free( http_mem );
   FD_LOG_NOTICE(( "test_vote_stake: ok" ));
+}
+
+static ulong
+batch_stake_sum( fd_gui_t * gui, ulong slot, uint event, ulong * cnt ) {
+  fd_gui_hist_iter_t it[ 1 ];
+  FD_TEST( !fd_gui_hist_range_begin( gui, it, FD_GUI_HIST_VOTE_BATCH, LONG_MIN+1, LONG_MAX-1L, NULL, NULL ) );
+  ulong sum = 0UL;
+  *cnt = 0UL;
+  while( fd_gui_hist_range_next( it ) ) {
+    fd_gui_store_vote_t const * v = (fd_gui_store_vote_t const *)it->rec;
+    if( v->slot!=slot || v->event!=event ) continue;
+    sum += v->stake;
+    (*cnt)++;
+  }
+  fd_gui_hist_range_end( it );
+  return sum;
+}
+
+static ulong
+batch_cum_max( fd_gui_t * gui, ulong slot, uint event ) {
+  fd_gui_hist_iter_t it[ 1 ];
+  FD_TEST( !fd_gui_hist_range_begin( gui, it, FD_GUI_HIST_VOTE_BATCH, LONG_MIN+1, LONG_MAX-1L, NULL, NULL ) );
+  ulong max = 0UL;
+  while( fd_gui_hist_range_next( it ) ) {
+    fd_gui_store_vote_t const * v = (fd_gui_store_vote_t const *)it->rec;
+    if( v->slot!=slot || v->event!=event ) continue;
+    FD_TEST( v->cum_stake!=FD_GUI_VOTE_CUM_UNKNOWN );
+    max = fd_ulong_max( max, v->cum_stake );
+  }
+  fd_gui_hist_range_end( it );
+  return max;
+}
+
+static ulong
+query_cum_max( fd_gui_t * gui,
+               long       start,
+               long       end,
+               int        batch,
+               ulong      slot,
+               ulong      event,
+               ulong      limit,
+               ulong *    stake_sum ) {
+  fd_http_server_stage_trunc( gui->http, 0UL );
+  FD_TEST( !fd_gui_printf_timeline_query_votes( gui, start, end, 7UL, batch ) );
+  test_json_t json  = timeline_response( gui );
+  test_json_t ev    = timeline_value( json, "event" );
+  test_json_t sd    = timeline_value( json, "slot_delta" );
+  test_json_t stake = timeline_value( json, "stake" );
+  test_json_t cum   = timeline_value( json, "cumulative_stake" );
+  int         cnt   = test_json_count( ev );
+  FD_TEST( test_json_count( cum )==cnt );
+  ulong ref = cnt ? test_json_ulong( timeline_value( json, "reference_slot" ) ) : 0UL;
+  ulong max = 0UL;
+  *stake_sum = 0UL;
+  for( int i=0; i<cnt; i++ ) {
+    ulong e = test_json_ulong( test_json_index( ev, i ) );
+    test_json_t cj = test_json_index( cum, i );
+    if( !fd_gui_vote_event_has_stake( (uchar)e ) ) { FD_TEST( test_json_kind( cj )==FD_JTOK_NULL ); continue; }
+    if( e!=event || ref+test_json_ulong( test_json_index( sd, i ) )!=slot ) continue;
+    test_json_t sj = test_json_index( stake, i );
+    FD_TEST( cj.sz>2UL && cj.ptr[ 0 ]=='"' && sj.sz>2UL && sj.ptr[ 0 ]=='"' );
+    ulong c = strtoul( cj.ptr+1, NULL, 10 );
+    ulong s = strtoul( sj.ptr+1, NULL, 10 );
+    FD_TEST( c<=limit && s<=c );
+    max = fd_ulong_max( max, c );
+    *stake_sum += s;
+  }
+  return max;
+}
+
+static void
+test_vote_batch( fd_gui_t * gui ) {
+  long  base = 5L*FD_GUI_TIMELINE_DAY_NS;
+  long  ms   = 1000L*1000L;
+  fd_votor_gui_rec_t recs[ 512 ];
+
+  ulong n = 0UL;
+  for( ulong i=0UL; i<400UL; i++ ) recs[ n++ ] = vote_rec( FD_VOTOR_GUI_REC_KIND_VOTE, FD_VOTE_KIND_NOTAR, 200UL, base+(long)i*ms, 10UL );
+  for( ulong i=0UL; i<100UL; i++ ) recs[ n++ ] = vote_rec( FD_VOTOR_GUI_REC_KIND_VOTE, FD_VOTE_KIND_SKIP, 200UL, base+(long)i*ms, i<50UL ? 40UL : 1UL );
+  fd_gui_handle_votor_gui( gui, recs, n, base );
+  FD_TEST( count_ts( gui, FD_GUI_HIST_VOTES, 200UL )==500UL );
+  FD_TEST( gui->votes.batch[ 200UL%FD_GUI_VOTE_SLOT_CNT ].pt_cnt==500UL );
+
+  void * http_mem = timeline_http_open( gui );
+  FD_TEST( !fd_gui_printf_timeline_query_votes( gui, base, base+sec_ns( 1UL ), 7UL, 1 ) );
+  test_json_t json = timeline_response( gui );
+  test_json_t ev    = timeline_value( json, "event" );
+  test_json_t stake = timeline_value( json, "stake" );
+  ulong notar_cnt = 0UL, notar_sum = 0UL, skip_cnt = 0UL, skip_sum = 0UL;
+  for( int i=0; i<test_json_count( ev ); i++ ) {
+    ulong e = test_json_ulong( test_json_index( ev, i ) );
+    test_json_t sj = test_json_index( stake, i );
+    FD_TEST( sj.sz>2UL && sj.ptr[ 0 ]=='"' );
+    ulong s = strtoul( sj.ptr+1, NULL, 10 );
+    if( e==FD_GUI_VOTE_EVENT_BATCH+FD_VOTE_KIND_NOTAR ) { notar_cnt++; notar_sum += s; }
+    else if( e==FD_GUI_VOTE_EVENT_BATCH+FD_VOTE_KIND_SKIP ) { skip_cnt++; skip_sum += s; }
+    else FD_TEST( 0 );
+  }
+  FD_TEST( notar_cnt==2UL && notar_sum==4000UL );
+  FD_TEST( skip_cnt>=3UL && skip_cnt<10UL && skip_sum==2050UL );
+  FD_TEST( test_json_string_eq( timeline_value( json, "total_stake" ), "10000" ) );
+  FD_TEST( test_json_string_eq( timeline_value( json, "granularity" ), "vote_batch" ) );
+  ulong c;
+  FD_TEST( !batch_stake_sum( gui, 200UL, FD_GUI_VOTE_EVENT_BATCH+FD_VOTE_KIND_NOTAR, &c ) && !c );
+
+  fd_gui_vote_batch_flush( gui, base+FD_GUI_VOTE_BATCH_IDLE_NS-1L, 0 );
+  FD_TEST( !count_ts( gui, FD_GUI_HIST_VOTE_BATCH, 200UL ) );
+  FD_TEST( gui->votes.batch_flush_ns==base+FD_GUI_VOTE_BATCH_IDLE_NS );
+  fd_gui_vote_batch_flush( gui, base+FD_GUI_VOTE_BATCH_IDLE_NS, 0 );
+  FD_TEST( batch_stake_sum( gui, 200UL, FD_GUI_VOTE_EVENT_BATCH+FD_VOTE_KIND_NOTAR, &c )==4000UL && c==2UL );
+  FD_TEST( batch_stake_sum( gui, 200UL, FD_GUI_VOTE_EVENT_BATCH+FD_VOTE_KIND_SKIP,  &c )==2050UL && c==skip_cnt );
+  FD_TEST( !gui->votes.batch[ 200UL%FD_GUI_VOTE_SLOT_CNT ].pt_cnt );
+
+  long t = base+sec_ns( 10UL );
+  long const step = FD_GUI_VOTE_BATCH_IDLE_NS/2L;
+  ulong votes = 0UL;
+  for( long k=0L; k*step<=FD_GUI_VOTE_BATCH_AGE_NS; k++ ) {
+    fd_votor_gui_rec_t r = vote_rec( FD_VOTOR_GUI_REC_KIND_VOTE, FD_VOTE_KIND_FINAL, 201UL, t+k*step, 1UL );
+    fd_gui_handle_votor_gui( gui, &r, 1UL, t+k*step );
+    fd_gui_vote_batch_flush( gui, t+k*step, 0 );
+    votes++;
+  }
+  FD_TEST( batch_stake_sum( gui, 201UL, FD_GUI_VOTE_EVENT_BATCH+FD_VOTE_KIND_FINAL, &c )==votes );
+
+  long t2 = base+sec_ns( 40UL );
+  fd_votor_gui_rec_t r = vote_rec( FD_VOTOR_GUI_REC_KIND_VOTE, FD_VOTE_KIND_NOTAR, 202UL, t2, 5UL );
+  fd_gui_handle_votor_gui( gui, &r, 1UL, t2 );
+  r = vote_rec( FD_VOTOR_GUI_REC_KIND_VOTE, FD_VOTE_KIND_NOTAR, 202UL+FD_GUI_VOTE_SLOT_CNT, t2+1L, 5UL );
+  fd_gui_handle_votor_gui( gui, &r, 1UL, t2+1L );
+  FD_TEST( batch_stake_sum( gui, 202UL, FD_GUI_VOTE_EVENT_BATCH+FD_VOTE_KIND_NOTAR, &c )==5UL && c==1UL );
+  FD_TEST( batch_cum_max( gui, 202UL, FD_GUI_VOTE_EVENT_BATCH+FD_VOTE_KIND_NOTAR )==5UL );
+  ulong late = gui->votes.batch_late_cnt;
+  r = vote_rec( FD_VOTOR_GUI_REC_KIND_VOTE, FD_VOTE_KIND_SKIP_FALLBACK, 202UL, t2+2L, 7UL );
+  fd_gui_handle_votor_gui( gui, &r, 1UL, t2+2L );
+  FD_TEST( gui->votes.batch_late_cnt==late+1UL );
+  FD_TEST( batch_stake_sum( gui, 202UL, FD_GUI_VOTE_EVENT_BATCH+FD_VOTE_KIND_SKIP_FALLBACK, &c )==7UL && c==1UL );
+  FD_TEST( batch_cum_max( gui, 202UL, FD_GUI_VOTE_EVENT_BATCH+FD_VOTE_KIND_SKIP_FALLBACK )==7UL );
+
+  long t3 = base+sec_ns( 60UL );
+  for( ulong done=0UL; done<FD_GUI_VOTE_BATCH_PTS_MAX+1UL; done+=n ) {
+    n = fd_ulong_min( 512UL, FD_GUI_VOTE_BATCH_PTS_MAX+1UL-done );
+    for( ulong i=0UL; i<n; i++ ) recs[ i ] = vote_rec( FD_VOTOR_GUI_REC_KIND_VOTE, FD_VOTE_KIND_NOTAR, 300UL, t3+(long)(done+i), 1UL );
+    fd_gui_handle_votor_gui( gui, recs, n, t3 );
+  }
+  FD_TEST( batch_stake_sum( gui, 300UL, FD_GUI_VOTE_EVENT_BATCH+FD_VOTE_KIND_NOTAR, &c )==FD_GUI_VOTE_BATCH_PTS_MAX );
+  FD_TEST( gui->votes.batch[ 300UL%FD_GUI_VOTE_SLOT_CNT ].pt_cnt==1UL );
+  fd_gui_vote_batch_flush( gui, t3, 1 );
+  FD_TEST( batch_stake_sum( gui, 300UL, FD_GUI_VOTE_EVENT_BATCH+FD_VOTE_KIND_NOTAR, &c )==FD_GUI_VOTE_BATCH_PTS_MAX+1UL );
+  FD_TEST( batch_cum_max( gui, 300UL, FD_GUI_VOTE_EVENT_BATCH+FD_VOTE_KIND_NOTAR )==FD_GUI_VOTE_BATCH_PTS_MAX+1UL );
+  FD_TEST( batch_cum_max( gui, 200UL, FD_GUI_VOTE_EVENT_BATCH+FD_VOTE_KIND_NOTAR )==4000UL );
+  FD_TEST( batch_cum_max( gui, 200UL, FD_GUI_VOTE_EVENT_BATCH+FD_VOTE_KIND_SKIP  )==2050UL );
+
+  long  t4 = base+sec_ns( 80UL );
+  ulong const sl = 400UL;
+  ulong const ek = FD_GUI_VOTE_EVENT_BATCH+FD_VOTE_KIND_NOTAR;
+  ulong const ev_vote = FD_GUI_VOTE_EVENT_VOTE+FD_VOTE_KIND_NOTAR;
+  for( ulong i=0UL; i<100UL; i++ ) recs[ i ] = vote_rec( FD_VOTOR_GUI_REC_KIND_VOTE, FD_VOTE_KIND_NOTAR, sl, t4+(long)i*ms, 100UL );
+  long  mid = t4+50L*ms;
+  long  end = t4+sec_ns( 1UL );
+  ulong s0, s1;
+  fd_gui_handle_votor_gui( gui, recs, 50UL, t4 );
+  ulong c0 = query_cum_max( gui, t4, mid, 1, sl, ek, 10000UL, &s0 );
+  FD_TEST( c0==5000UL && s0==5000UL );
+  fd_gui_handle_votor_gui( gui, recs+50UL, 50UL, t4 );
+  ulong c1 = query_cum_max( gui, mid, end, 1, sl, ek, 10000UL, &s1 );
+  FD_TEST( s0+s1==14900UL );
+  FD_TEST( fd_ulong_max( c0, c1 )==10000UL );
+  for( int flushed=0; flushed<2; flushed++ ) {
+    c0 = query_cum_max( gui, t4,  mid, 1, sl, ek, 10000UL, &s0 );
+    c1 = query_cum_max( gui, mid, end, 1, sl, ek, 10000UL, &s1 );
+    FD_TEST( fd_ulong_max( c0, c1 )==10000UL );
+    FD_TEST( query_cum_max( gui, t4, end, 1, sl, ek, 10000UL, &s0 )==10000UL && s0==10000UL );
+    FD_TEST( query_cum_max( gui, t4,  mid, 0, sl, ev_vote, 10000UL, &s0 )==5000UL && s0==5000UL );
+    FD_TEST( query_cum_max( gui, mid, end, 0, sl, ev_vote, 10000UL, &s1 )==10000UL && s1==5000UL );
+    fd_gui_vote_batch_flush( gui, t4, 1 );
+  }
+  FD_TEST( batch_cum_max( gui, sl, (uint)ek )==10000UL );
+
+  fd_gui_handle_vote_event( gui, 200UL, FD_GUI_VOTE_EVENT_CERT+FD_CERT_KIND_NOTAR, base+5L*ms, base+sec_ns( 1UL ) );
+  fd_http_server_stage_trunc( gui->http, 0UL );
+  FD_TEST( !fd_gui_printf_timeline_query_votes( gui, base, base+sec_ns( 1UL ), 7UL, 1 ) );
+  json = timeline_response( gui );
+  ev    = timeline_value( json, "event" );
+  stake = timeline_value( json, "stake" );
+  int saw_marker = 0;
+  for( int i=0; i<test_json_count( ev ); i++ ) {
+    ulong e = test_json_ulong( test_json_index( ev, i ) );
+    FD_TEST( e>=FD_GUI_VOTE_EVENT_CERT );
+    if( e<FD_GUI_VOTE_EVENT_BATCH ) { saw_marker = 1; FD_TEST( test_json_kind( test_json_index( stake, i ) )==FD_JTOK_NULL ); }
+  }
+  FD_TEST( saw_marker );
+  fd_http_server_stage_trunc( gui->http, 0UL );
+  FD_TEST( !fd_gui_printf_timeline_query_votes( gui, base, base+sec_ns( 1UL ), 7UL, 0 ) );
+  json = timeline_response( gui );
+  ev = timeline_value( json, "event" );
+  FD_TEST( test_json_count( ev )==501 );
+  for( int i=0; i<test_json_count( ev ); i++ ) FD_TEST( test_json_ulong( test_json_index( ev, i ) )<FD_GUI_VOTE_EVENT_BATCH );
+
+  char const * batch = "{\"id\":7,\"topic\":\"timeline\",\"key\":\"query_votes\",\"params\":"
+                       "{\"start_ns\":\"0\",\"end_ns\":\"1000000000\",\"granularity\":\"vote_batch\"}}";
+  char const * vote  = "{\"id\":7,\"topic\":\"timeline\",\"key\":\"query_votes\",\"params\":"
+                       "{\"start_ns\":\"0\",\"end_ns\":\"1000000000\",\"granularity\":\"vote\"}}";
+  char const * bad   = "{\"id\":7,\"topic\":\"timeline\",\"key\":\"query_votes\",\"params\":"
+                       "{\"start_ns\":\"0\",\"end_ns\":\"1000000000\",\"granularity\":\"1s\"}}";
+  FD_TEST( !fd_gui_ws_message( gui, 0UL, (uchar const *)batch, strlen( batch ) ) );
+  FD_TEST( !fd_gui_ws_message( gui, 0UL, (uchar const *)vote,  strlen( vote  ) ) );
+  FD_TEST( fd_gui_ws_message( gui, 0UL, (uchar const *)bad, strlen( bad ) )==FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST );
+
+  fd_http_server_delete( fd_http_server_leave( gui->http ) );
+  gui->http = NULL;
+  free( http_mem );
+  FD_LOG_NOTICE(( "test_vote_batch: ok" ));
 }
 
 /* test_votes_raw_grow covers the raw vote ring growing past its base
@@ -4261,6 +4491,9 @@ main( int     argc,
   store_close( sv );
   store_open( sv, TEST_STORE_BYTES, 42 );
   test_vote_bounds( sv->gui );
+  store_close( sv );
+  store_open( sv, TEST_STORE_BYTES, 43 );
+  test_vote_batch( sv->gui );
   store_close( sv );
 
   test_store_t sl[ 1 ];
