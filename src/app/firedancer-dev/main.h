@@ -240,6 +240,7 @@ extern action_t fd_action_monitor_gossip;
 extern action_t fd_action_watch;
 extern action_t fd_action_add_authorized_voter;
 extern action_t fd_action_remove_all_authorized_voters;
+extern action_t fd_action_add_shred_destination;
 extern action_t fd_action_snapshot_create;
 extern action_t fd_action_wait;
 
@@ -282,6 +283,7 @@ action_t * ACTIONS[] = {
   &fd_action_watch,
   &fd_action_add_authorized_voter,
   &fd_action_remove_all_authorized_voters,
+  &fd_action_add_shred_destination,
   &fd_action_snapshot_create,
   &fd_action_wait,
   NULL,

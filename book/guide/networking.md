@@ -1,5 +1,29 @@
 # Networking
 
+## Additional shred destinations
+
+To send an unstaked RPC node or an archive a copy of the shreds your
+validator produces and retransmits, run this on the validator host with
+the receiver's address and UDP port:
+
+```sh [bash]
+$ firedancer add-shred-destination 192.0.2.10:8003 --type both
+```
+
+To keep sending to this receiver after a restart, add it to both lists
+in your validator configuration:
+
+```toml
+[tiles.shred]
+    additional_shred_destinations_retransmit = ["192.0.2.10:8003"]
+    additional_shred_destinations_leader = ["192.0.2.10:8003"]
+```
+
+If the receiver needs only one stream, pass `--type retransmit` or
+`--type leader` to [`add-shred-destination`](/api/cli#add-shred-destination)
+and use only the matching configuration list. To stop forwarding to the
+receiver, remove it from any configured lists and restart the validator.
+
 ## `xdp` network provider
 
 Firedancer's default network provider is XDP, which is an advanced Linux

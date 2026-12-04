@@ -4,6 +4,8 @@ $(call add-objs,fd_stake_ci,fd_disco)
 ifdef FD_HAS_HOSTED
 $(call add-objs,fd_fec_resolver,fd_disco)
 $(call add-objs,fd_shred_dest_resolver fd_shred_tile,fd_disco)
+$(call make-unit-test,test_shred_tile,test_shred_tile,fd_disco fd_flamenco fd_waltz fd_tango fd_reedsol fd_ballet fd_util)
+$(call run-unit-test,test_shred_tile)
 $(call make-unit-test,test_fec_resolver,test_fec_resolver,fd_flamenco fd_disco fd_ballet fd_tango fd_reedsol fd_util_test fd_util)
 $(call run-unit-test,test_fec_resolver)
 $(call make-unit-test,test_shred_dest,test_shred_dest,fd_disco fd_flamenco fd_ballet fd_util)

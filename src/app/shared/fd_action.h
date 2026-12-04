@@ -2,6 +2,7 @@
 #define HEADER_fd_src_app_shared_fd_action_h
 
 #include "../platform/fd_cap_chk.h"
+#include "../../waltz/fd_fqdn.h"
 
 /* FD_APP_NAME and FD_BINARY_NAME identify the control binary at run time
    (e.g. "Firedancer"/"firedancer").  They are defined once per binary
@@ -56,6 +57,13 @@ union fdctl_args {
   struct {
     char name[ 64UL ];
   } remove_all_authorized_voters;
+
+  struct {
+    char name[ 64UL ];
+    char endpoint[ FD_HOSTPORT_BUF_MAX ];
+    int  retransmit;
+    int  leader;
+  } add_shred_destination;
 
   struct {
     char name[ 64UL ];
