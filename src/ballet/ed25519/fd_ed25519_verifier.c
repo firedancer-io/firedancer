@@ -11,10 +11,15 @@
    signature at a time.  BATCH_MIN is the group size from which the
    fd_ed25519_verify_batch8 of the build beats the one-at-a-time path;
    a fd_ed25519_verify_batch8 that itself verifies one signature at a
-   time never does, as a cache hit is always the cheaper path. */
+   time never does, as a cache hit is always the cheaper path.
+
+   On AVX-512 builds a lane group costs about the same at any count
+   (Zen 4: ~47 us), a verify ~14 us and a cached verify that hits
+   ~5.7 us, so three signatures are cheaper one at a time, with or
+   without a cache. */
 
 #if defined(FD_ED25519_CRC_IMPL_AVX512)
-#define BATCH_MIN (3UL)
+#define BATCH_MIN (4UL)
 #else
 #define BATCH_MIN (ULONG_MAX)
 #endif
