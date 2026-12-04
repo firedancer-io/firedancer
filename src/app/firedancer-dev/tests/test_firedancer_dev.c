@@ -12,6 +12,9 @@
 #include "../../shared_dev/commands/dev.h"
 #include "../../../discof/genesis/fd_genesi_tile.h"
 #include "../../../disco/topo/fd_cpu_topo.h"
+#include "../../../disco/topo/fd_topob.h"
+#include "../../../disco/net/fd_net_tile.h"
+#include "../../../util/pod/fd_pod.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -212,6 +215,109 @@ test_efficient_l3_layout( config_t const * config ) {
   FD_TEST( mwaitx_cpu!=replay_cpu && mwaitx_cpu!=execrp_cpu && replay_cpu!=execrp_cpu );
 }
 
+/* test_net_shred_links checks that every net producer tile has exactly
+   one net_shred link to each shred tile, i.e. each net_shred out link
+   has exactly one shred consumer and each shred tile is the consumer of
+   exactly one of the producer's net_shred links.  The links may appear
+   in any order among the producer's out links; fd_topo_net_shred_outs
+   derives the steering map from each link's consumer.  A net producer
+   is any tile with a net_shred out link, which covers every net
+   provider as well as the loopback sock tile. */
+
+static void
+test_net_shred_links( fd_topo_t const * topo ) {
+  ulong shred_cnt = fd_topo_tile_name_cnt( topo, "shred" );
+  FD_TEST( shred_cnt );
+  FD_TEST( shred_cnt<=64UL ); /* seen bitmask */
+
+  ulong producer_cnt = 0UL;
+  for( ulong t=0UL; t<topo->tile_cnt; t++ ) {
+    fd_topo_tile_t const * net = &topo->tiles[ t ];
+    ulong k    = 0UL; /* count of net_shred out links */
+    ulong seen = 0UL; /* bit s set if a net_shred link to shred:s was seen */
+    for( ulong o=0UL; o<net->out_cnt; o++ ) {
+      fd_topo_link_t const * link = &topo->links[ net->out_link_id[ o ] ];
+      if( strcmp( link->name, "net_shred" ) ) continue;
+
+      ulong consumer = ULONG_MAX;
+      for( ulong s=0UL; s<topo->tile_cnt; s++ ) {
+        fd_topo_tile_t const * shred = &topo->tiles[ s ];
+        if( strcmp( shred->name, "shred" ) ) continue;
+        for( ulong i=0UL; i<shred->in_cnt; i++ ) {
+          if( shred->in_link_id[ i ]!=link->id ) continue;
+          if( FD_UNLIKELY( consumer!=ULONG_MAX ) ) {
+            FD_LOG_ERR(( "net_shred:%lu consumed by multiple shred tiles", link->kind_id ));
+          }
+          consumer = shred->kind_id;
+        }
+      }
+      if( FD_UNLIKELY( consumer==ULONG_MAX ) ) {
+        FD_LOG_ERR(( "%s:%lu net_shred:%lu has no shred consumer", net->name, net->kind_id, link->kind_id ));
+      }
+      if( FD_UNLIKELY( consumer>=shred_cnt ) ) {
+        FD_LOG_ERR(( "%s:%lu net_shred:%lu consumed by shred:%lu, expected < %lu",
+                     net->name, net->kind_id, link->kind_id, consumer, shred_cnt ));
+      }
+      if( FD_UNLIKELY( seen & (1UL<<consumer) ) ) {
+        FD_LOG_ERR(( "%s:%lu has multiple net_shred links to shred:%lu", net->name, net->kind_id, consumer ));
+      }
+      seen |= 1UL<<consumer;
+      k++;
+    }
+    int is_net = !strcmp( net->name, "net"  ) ||
+            !strcmp( net->name, "mlx5" ) ||
+            !strcmp( net->name, "iavf" ) ||
+            !strcmp( net->name, "sock" );
+    /* Capture net tiles that have no links. */
+    if( !k && !is_net ) continue;
+    if( FD_UNLIKELY( k!=shred_cnt ) ) {
+      FD_LOG_ERR(( "%s:%lu has %lu net_shred links, expected %lu", net->name, net->kind_id, k, shred_cnt ));
+    }
+    producer_cnt++;
+  }
+  FD_TEST( producer_cnt );
+
+  for( ulong s=0UL; s<shred_cnt; s++ ) {
+    ulong shred_idx = fd_topo_find_tile( topo, "shred", s );
+    FD_TEST( shred_idx!=ULONG_MAX );
+    fd_topo_tile_t const * shred = &topo->tiles[ shred_idx ];
+    ulong n = 0UL;
+    for( ulong i=0UL; i<shred->in_cnt; i++ ) {
+      n += !strcmp( topo->links[ shred->in_link_id[ i ] ].name, "net_shred" );
+    }
+    if( FD_UNLIKELY( n!=producer_cnt ) ) {
+      FD_LOG_ERR(( "shred:%lu has %lu net_shred links, expected %lu", s, n, producer_cnt ));
+    }
+  }
+}
+
+/* test_net_shred_links_reordered creates net_shred links in reverse
+   shred order (sock:0->shred:1 before sock:0->shred:0) and checks both
+   that test_net_shred_links accepts it and that fd_topo_net_shred_outs
+   maps each shred tile to the out link it consumes. */
+
+static void
+test_net_shred_links_reordered( void ) {
+  static fd_topo_t topo[1];
+  FD_TEST( fd_topob_new( topo, "test_net_shred_reordered" ) );
+  fd_topob_wksp( topo, "net_umem" );
+  fd_pod_insert_cstr( topo->props, "net.provider", "socket" );
+
+  fd_topo_tile_t * sock = fd_topob_tile( topo, "sock",  "net_umem", "net_umem", 0UL, 0, 0, 0 );
+  fd_topob_tile( topo, "shred", "net_umem", "net_umem", 0UL, 0, 0, 0 );
+  fd_topob_tile( topo, "shred", "net_umem", "net_umem", 0UL, 0, 0, 0 );
+
+  fd_topos_net_shred_rx_link( topo, 0UL, 1UL, "net_umem", 128UL );
+  fd_topos_net_shred_rx_link( topo, 0UL, 0UL, "net_umem", 128UL );
+
+  test_net_shred_links( topo );
+
+  ulong out_idx[ FD_NET_SHRED_OUT_MAX ];
+  FD_TEST( fd_topo_net_shred_outs( topo, sock, out_idx )==2UL );
+  FD_TEST( out_idx[ 1 ]==0UL );
+  FD_TEST( out_idx[ 0 ]==1UL );
+}
+
 /* test_efficient_layout checks the efficient mode topology for the
    same config with the gui enabled. */
 
@@ -252,6 +358,8 @@ firedancer_dev_test_run( int     argc,
       config->has_user_config = 1;
 
       fd_topo_initialize( config );
+      test_net_shred_links( &config->topo );
+      test_net_shred_links_reordered();
       test_efficient_layout( config );
 
       ulong genesis_max_message_size = config->firedancer.development.genesis.max_file_size_mib<<20;
@@ -399,6 +507,8 @@ main( int     argc,
     static config_t config[ 1 ];
     fd_config_load( 1, (char const *)firedancer_default_config, firedancer_default_config_sz, NULL, NULL, 0UL, NULL, 0UL, NULL, config, 1 /* dev */ );
     fd_topo_initialize( config );
+    test_net_shred_links( &config->topo );
+    test_net_shred_links_reordered();
     test_efficient_layout( config );
     fd_halt();
     return 0;
