@@ -111,7 +111,9 @@ add_shred_destination_cmd_fn( args_t *   args,
 static void
 add_shred_destination_args_help( fd_action_help_t * help ) {
   fd_action_help_arg( help, "<host:port>", NULL,
-      "Shred destination address in host:port format (IPv4 or hostname)" );
+      "Receiver's IPv4 address or hostname and UDP port. The command\n"
+      "resolves the hostname once when it is run, selecting the first IP\n"
+      "address, and does not refresh it." );
   fd_action_help_arg( help, "--type",      "<retransmit|leader|both>",
       "`retransmit` for shreds relayed from other leaders, `leader` for\n"
       "shreds produced by this validator, or `both` (default)" );

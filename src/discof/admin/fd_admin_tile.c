@@ -8,6 +8,12 @@
 #include <linux/futex.h>
 #include "generated/fd_admin_tile_seccomp.h"
 
+struct pending_shred_dest {
+  ulong        slot_idx;
+  void const * payload;
+  ulong        payload_sz;
+};
+
 struct fd_admin_tile_ctx {
   fd_topo_t const * topo;
   fd_adminctl_t *   adminctl;
@@ -29,6 +35,11 @@ struct fd_admin_tile_ctx {
   ulong                    shred_dest_ack_cnt;
   ulong                    shred_dest_result;
   fd_event_admin_command_t shred_dest_event;    /* command as received, reported on the last acknowledgement */
+
+  /* Shred replies have no request ID.  Keep later adds in poll order;
+     their adminctl slots own the payloads until we complete them. */
+  struct pending_shred_dest shred_dest_pending[ FD_ADMINCTL_SLOT_CNT ];
+  ulong                     shred_dest_pending_cnt;
 
   long poll_ticks;
   long idle_poll_ticks;
@@ -1731,14 +1742,21 @@ after_credit( fd_admin_tile_ctx_t * ctx,
 
   failover_operator_notify( ctx, stem );
 
+  if( FD_UNLIKELY( ctx->shred_dest_pending_cnt && ctx->shred_dest_slot_idx==ULONG_MAX ) ) {
+    struct pending_shred_dest * pending = ctx->shred_dest_pending;
+    add_shred_destination( ctx, stem, pending->slot_idx, pending->payload, pending->payload_sz );
+    ctx->shred_dest_pending_cnt--;
+    memmove( pending, pending+1, ctx->shred_dest_pending_cnt*sizeof(*pending) );
+    *charge_busy = 1;
+    *opt_poll_in = 0;
+    return;
+  }
+
   if( FD_LIKELY( stem->now<ctx->deadline_ticks ) ) return;
   ctx->deadline_ticks = stem->now + fd_long_if( ( ctx->snap_create_slot_idx!=ULONG_MAX || ctx->failover_slot_idx!=ULONG_MAX ), ctx->poll_ticks, ctx->idle_poll_ticks );
 
-  /* Shred replies have no request ID.  Leave later adds in their slots
-     until all shred tiles have replied to the active add. */
-  ulong skip_cmd = ctx->shred_dest_slot_idx!=ULONG_MAX ? FD_ADMINCTL_CMD_ADD_SHRED_DEST : FD_ADMINCTL_CMD_IDLE;
-  ulong cmd_id   = FD_ADMINCTL_CMD_IDLE;
-  for( ulong i=0UL; i<FD_ADMINCTL_SLOT_CNT && cmd_id==FD_ADMINCTL_CMD_IDLE; i++ ) cmd_id = fd_adminctl_poll( adminctl, skip_cmd, &slot_idx, &payload, &payload_sz );
+  ulong cmd_id = FD_ADMINCTL_CMD_IDLE;
+  for( ulong i=0UL; i<FD_ADMINCTL_SLOT_CNT && cmd_id==FD_ADMINCTL_CMD_IDLE; i++ ) cmd_id = fd_adminctl_poll( adminctl, &slot_idx, &payload, &payload_sz );
   switch( cmd_id ) {
     case FD_ADMINCTL_CMD_IDLE:
       break;
@@ -1771,9 +1789,18 @@ after_credit( fd_admin_tile_ctx_t * ctx,
       *opt_poll_in = 0;
       break;
     case FD_ADMINCTL_CMD_ADD_SHRED_DEST:
-      add_shred_destination( ctx, stem, slot_idx, payload, payload_sz );
+      if( FD_UNLIKELY( ctx->shred_dest_slot_idx!=ULONG_MAX ) ) {
+        FD_TEST( ctx->shred_dest_pending_cnt<FD_ADMINCTL_SLOT_CNT );
+        struct pending_shred_dest * pending = &ctx->shred_dest_pending[ ctx->shred_dest_pending_cnt++ ];
+        pending->slot_idx   = slot_idx;
+        pending->payload    = payload;
+        pending->payload_sz = payload_sz;
+        ctx->deadline_ticks = 0L; /* keep polling for other commands */
+      } else {
+        add_shred_destination( ctx, stem, slot_idx, payload, payload_sz );
+        *opt_poll_in = 0;
+      }
       *charge_busy = 1;
-      *opt_poll_in = 0;
       break;
     default:
       FD_LOG_WARNING(( "unexpected adminctl cmd %lu", cmd_id ));

@@ -189,7 +189,7 @@ the command logs a notice to `stderr`:
 
 | Arguments | Description |
 |-----------|-------------|
-| `<host:port>` | Receiver's IPv4 address or hostname and UDP port. The command resolves a hostname once and uses the first IPv4 address. |
+| `<host:port>` | Receiver's IPv4 address or hostname and UDP port. The command resolves the hostname once when it is run, selecting the first IP address, and does not refresh it. |
 | `--type <type>` | `leader` for shreds produced locally, `retransmit` for shreds relayed from other leaders, or `both` (default). |
 | `--name <name>` | Select a validator by name if more than one is running on this host. |
 | `--config <path>` | Use the running validator's configuration file instead of discovering the instance automatically. |
@@ -198,7 +198,8 @@ The command succeeds once the validator is configured to forward the
 requested shreds to the specified address. You can add up to 32
 destinations for leader shreds and 32 for retransmitted shreds.
 
-This command does not edit the configuration file. To keep the receiver
+This command does not edit the configuration file, and the added shred
+destinations will be lost across restarts. To keep the receiver
 across restarts, add its address and port to `additional_shred_destinations_leader`,
 `additional_shred_destinations_retransmit`, or both. See
 [Additional shred destinations](/guide/networking#additional-shred-destinations)

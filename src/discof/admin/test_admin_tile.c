@@ -264,7 +264,7 @@ test_add_authorized_voter_failover_identity( void ) {
   ulong  polled_slot = ULONG_MAX;
   void * polled      = NULL;
   ulong  polled_sz   = 0UL;
-  for( ulong i=0UL; i<FD_ADMINCTL_SLOT_CNT && cmd_id==FD_ADMINCTL_CMD_IDLE; i++ ) cmd_id = fd_adminctl_poll( ctx.adminctl, FD_ADMINCTL_CMD_IDLE, &polled_slot, &polled, &polled_sz );
+  for( ulong i=0UL; i<FD_ADMINCTL_SLOT_CNT && cmd_id==FD_ADMINCTL_CMD_IDLE; i++ ) cmd_id = fd_adminctl_poll( ctx.adminctl, &polled_slot, &polled, &polled_sz );
   FD_TEST( cmd_id==FD_ADMINCTL_CMD_ADD_AUTH_VOTER && polled_slot==slot_idx && polled_sz==sizeof(req) );
   add_authorized_voter( &ctx, slot_idx, polled, polled_sz );
   FD_TEST( fd_adminctl_wait( ctx.adminctl, slot_idx )==FD_ADD_AUTHORIZED_VOTER_RESULT_FAILOVER_IDENTITY );
@@ -396,7 +396,7 @@ test_failover_identity( void ) {
   ulong  poll_idx;
   void * data;
   ulong  data_sz;
-  FD_TEST( fd_adminctl_poll( ctx.adminctl, FD_ADMINCTL_CMD_IDLE, &poll_idx, &data, &data_sz )==FD_ADMINCTL_CMD_FAILOVER_PROMOTE );
+  FD_TEST( fd_adminctl_poll( ctx.adminctl, &poll_idx, &data, &data_sz )==FD_ADMINCTL_CMD_FAILOVER_PROMOTE );
   failover_request( &ctx, bus_stem, poll_idx, FD_ADMINCTL_CMD_FAILOVER_PROMOTE, data, data_sz );
   FD_TEST( bus_seq==1UL );
   FD_TEST( fd_adminctl_wait( ctx.adminctl, slot_idx )==FD_FAILOVER_CONTROL_RESULT_BUSY );
@@ -522,13 +522,16 @@ test_add_shred_destination( void ) {
   fd_memcpy( payload, &id_req, sizeof(id_req) );
   fd_adminctl_publish( ctx.adminctl, id_slot, FD_ADMINCTL_CMD_GET_IDENTITY, sizeof(id_req) );
   FD_TEST( fd_adminctl_reserve( ctx.adminctl, &payload, &payload_max )==ULONG_MAX );
+  ctx.idle_poll_ticks = 10L;
+  poll_admin( 1, 1 );
+  poll_admin( 1, 1 );
+  FD_TEST( ctx.shred_dest_pending_cnt==2UL && bus_seq==1UL && !event_seq );
   poll_admin( 1, 1 );
   FD_TEST( event_seq==1UL && event.type==FD_EVENT_ADMIN_COMMAND_TYPE_GET_IDENTITY && bus_seq==1UL );
   FD_TEST( fd_adminctl_wait( ctx.adminctl, id_slot )==FD_ADMINCTL_RESULT_SUCCESS );
 
   /* One ack is not enough to dispatch another add. */
   during_frag( &ctx, 2UL, 0UL, FD_ADMINCTL_RESULT_SUCCESS, 0UL, 0UL, 0UL );
-  ctx.idle_poll_ticks = 10L;
   poll_admin( 0, 1 );
   FD_TEST( bus_seq==1UL && event_seq==1UL && ctx.shred_dest_slot_idx==slot_idx && ctx.shred_dest_ack_cnt==1UL );
   ulong last_ack = (ulong)fd_log_wallclock();
