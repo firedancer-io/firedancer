@@ -2651,6 +2651,10 @@ mock_store_marker( fd_block_marker_t const * marker ) {
   mock_store_fec.shred_sz[0] = 64U;
 }
 
+/* the shreds' parent_off deliver_rotor_fec_up_bid sends, slot 4's
+   optimistic parent slot 3 unless a test sets it */
+static ushort test_parent_off = 1;
+
 /* Like deliver_rotor_fec_up, for a notarized version: rotor knows its
    block id and replay keys the stream {slot, block_id}. */
 static int
@@ -2672,6 +2676,7 @@ deliver_rotor_fec_up_bid( fd_replay_tile_t * ctx,
   fec->parent_slot           = parent_slot;
   fec->parent_block_id       = *parent_block_id;
   fec->block_id              = *block_id;
+  fec->parent_off            = test_parent_off;
   fec->is_known              = 1;
   fec->data_complete         = 1;
   ctx->execrp_idle_cnt = 2UL*ctx->in_cnt + 4UL;
@@ -3117,9 +3122,21 @@ test_process_rotor_fec_optimistic_bank_notar( fd_wksp_t * wksp ) {
      6 shred 0 has no header: parked, restarts like 0
      7 a bad marker (variant 5's) at FEC set 1 then a good one at k:
        dead at FEC set 1, the good marker does not revive it
-   Variant 1 publishes SLOT_DEAD on completion.  A block dead at a
-   marker drops its later FEC sets and, like any by-id block that dies
-   before its block id is seen, publishes no SLOT_DEAD. */
+     8 the header slot is not shred 0's parent: dead at FEC set 0
+     9 FEC set 1 carries another parent_off: dead at FEC set 1
+    10 no header, the marker names a slot above the shreds' parent: dead
+       at k
+    11 variant 2 with another parent_off at FEC set 1: dead at FEC set
+       1, its sched block abandoned
+    12 the marker's FEC set carries another parent_off: dead at k
+    13 variant 9 with the marker's FEC set back on FEC set 0's
+       parent_off: still dead, a dead block never starts at a marker
+    14 variant 8 with the header naming the proven parent and rotor
+       flagging the marker: dead at FEC set 0, never in sched, the
+       flagged marker neither abandons nor revives it
+   Variant 1 publishes SLOT_DEAD on completion.  A block dead before
+   it completes drops its later FEC sets and, like any by-id block that
+   dies before its block id is seen, publishes no SLOT_DEAD. */
 static void
 test_process_rotor_fec_update_parent_unflagged( fd_wksp_t * wksp,
                                                 int         variant ) {
@@ -3153,64 +3170,76 @@ test_process_rotor_fec_update_parent_unflagged( fd_wksp_t * wksp,
   fd_hash_t     d4      = { .ul = { 0x4D4DUL } };
   uint          k       = 2U*FD_FEC_SHRED_CNT;
   fd_block_id_t bid_key = fd_block_id( slot, d4.uc );
-  ulong         pp_slot = variant==3 ? 3UL : 0UL;                       /* the proven parent */
-  fd_hash_t     pp_bid  = variant==3 ? bid3 : root_bid;
-  fd_bank_t *   pp_bank = variant==3 ? bank3 : root_bank;
-  ulong         hp_slot = variant==3 || variant==2 ? 0UL : 3UL;          /* the header parent */
-  fd_hash_t     hp_bid  = variant==3 || variant==2 ? root_bid : bid3;
-  int           parked  = variant!=2;
+  ulong         pp_slot = variant==3 || variant==10 ? 3UL : 0UL;          /* the proven parent */
+  fd_hash_t     pp_bid  = variant==3 || variant==10 ? bid3 : root_bid;
+  fd_bank_t *   pp_bank = variant==3 || variant==10 ? bank3 : root_bank;
+  int           hp_root = variant==3 || variant==2 || variant==10 || variant==11 || variant==14;
+  ulong         hp_slot = hp_root ? 0UL : 3UL;                            /* the header parent */
+  fd_hash_t     hp_bid  = hp_root ? root_bid : bid3;
+  int           parked  = variant!=2 && variant!=11 && variant!=14;
   int           restart = variant==0 || variant==6;
-  int           bad_update_parent  = variant>=3 && variant!=6;
+  ushort        off0    = (ushort)( slot-hp_slot+(ulong)( variant==8 || variant==14 ) );  /* the shreds' parent_off */
+  ushort        off1    = (ushort)( off0+( variant==9 || variant==13 ) -( variant==11 ) ); /* at FEC set 1 */
+  ushort        offk    = variant==13 ? off0 : (ushort)( off1+( variant==12 ) );         /* from FEC set k on */
+  uint          dead_at = variant==8 || variant==14                             ? 0U               : /* where the block dies before completing */
+                          variant==7 || variant==9 || variant==11 || variant==13 ? FD_FEC_SHRED_CNT :
+                          variant>=3 && variant!=6                              ? k                : UINT_MAX;
+  uint          dead_fec_idx = variant==8 || variant==7 || variant==14 ? 0U : FD_FEC_SHRED_CNT;  /* its latest_fec_idx once dead */
   ulong         out_idx = ctx->replay_out->idx;
   ulong         seq0    = test_stem_seqs[ out_idx ];
 
   mock_sched_capacity       = ULONG_MAX;
   mock_sched_fec_ingest_cnt = 0UL;
+  mock_sched_fec_last_first = 0U;
   mock_sched_abandon_cnt    = 0UL;
 
   fd_block_marker_t header = { .kind = FD_BLOCK_MARKER_KIND_HEADER, .header = { .parent_slot = hp_slot, .parent_block_id = hp_bid } };
   fd_block_marker_t good   = { .kind = FD_BLOCK_MARKER_KIND_UPDATE_PARENT, .update_parent = { .new_parent_slot = pp_slot, .new_parent_block_id = variant==5 ? bid9 : pp_bid } };
   fd_block_marker_t bad    = { .kind = FD_BLOCK_MARKER_KIND_UPDATE_PARENT, .update_parent = { .new_parent_slot = pp_slot, .new_parent_block_id = bid9 } };
 
-  mock_store_marker( variant==6 ? NULL : &header );
+  test_parent_off = off0;
+  mock_store_marker( variant==6 || variant==10 ? NULL : &header );
   fd_hash_t mr0 = { .ul = { 400 } };
   FD_TEST( !deliver_rotor_fec_up_bid( ctx, slot, 0U, 0U, pp_slot, &pp_bid, &d4, &mr0 ) );
   fd_block_id_ele_t * pre_ele = fd_block_id_map_ele_query( ctx->block_id_map, &bid_key, NULL, ctx->block_id_arr );
-  FD_TEST( pre_ele && pre_ele->bad_header==parked );
-  FD_TEST( pre_ele->header_parent.slot==( variant==6 ? ULONG_MAX : hp_slot ) );
-  ulong pre_idx = fd_block_id_ele_get_idx( ctx->block_id_arr, pre_ele );
+  FD_TEST( pre_ele && pre_ele->bad_header==parked && pre_ele->parent_off==off0 );
+  ulong       pre_idx  = fd_block_id_ele_get_idx( ctx->block_id_arr, pre_ele );
+  fd_bank_t * pre_bank = fd_banks_bank_query( ctx->banks, pre_idx );
+  FD_TEST( ( pre_bank->state==FD_BANK_STATE_DEAD )==( dead_at==0U ) );
 
+  test_parent_off = off1;
   mock_store_marker( variant==7 ? &bad : NULL );
   fd_hash_t mr1 = { .ul = { 401 } };
   FD_TEST( !deliver_rotor_fec_up_bid( ctx, slot, FD_FEC_SHRED_CNT, 0U, pp_slot, &pp_bid, &d4, &mr1 ) );
-  FD_TEST( mock_sched_fec_ingest_cnt==( parked ? 0UL : 2UL ) && !mock_sched_abandon_cnt );
+  FD_TEST( mock_sched_fec_ingest_cnt==( parked || variant==14 ? 0UL : variant==11 ? 1UL : 2UL ) && mock_sched_abandon_cnt==( variant==11 ? 1UL : 0UL ) );
   FD_TEST( fd_block_id_map_ele_query( ctx->block_id_map, &bid_key, NULL, ctx->block_id_arr )==pre_ele );
-  FD_TEST( ( fd_banks_bank_query( ctx->banks, pre_idx )->state==FD_BANK_STATE_DEAD )==( variant==7 ) && !slot_dead_cnt( ctx, seq0 ) );
+  FD_TEST( ( pre_bank->state==FD_BANK_STATE_DEAD )==( dead_at<=FD_FEC_SHRED_CNT ) && !slot_dead_cnt( ctx, seq0 ) );
   if( variant==1 ) pre_ele->data_complete = 0;
 
+  test_parent_off = offk;
   mock_store_marker( &good );
   fd_hash_t mrk = { .ul = { 499 } };
-  FD_TEST( !deliver_rotor_fec_up_bid( ctx, slot, k, 0U, pp_slot, &pp_bid, &d4, &mrk ) );
-  FD_TEST( !mock_sched_abandon_cnt );
+  FD_TEST( !deliver_rotor_fec_up_bid( ctx, slot, k, variant==14 ? k : 0U, pp_slot, &pp_bid, &d4, &mrk ) );
+  FD_TEST( mock_sched_abandon_cnt==( variant==11 ? 1UL : 0UL ) );
   FD_TEST( !slot_dead_cnt( ctx, seq0 ) );
 
   fd_block_id_ele_t * ele = fd_block_id_map_ele_query( ctx->block_id_map, &bid_key, NULL, ctx->block_id_arr );
   if( restart ) {
     FD_TEST( mock_sched_fec_ingest_cnt==1UL );
     FD_TEST( mock_sched_fec_last_first==1U && mock_sched_fec_last_up==1U && mock_sched_fec_last_parent==pp_bank->idx );
-    FD_TEST( ele && ele!=pre_ele && ele->latest_fec_idx==k && !ele->bad_header && ele->header_parent.slot==ULONG_MAX );
+    FD_TEST( ele && ele!=pre_ele && ele->latest_fec_idx==k && !ele->bad_header && ele->parent_off==offk );
     FD_TEST( fd_banks_bank_query( ctx->banks, fd_block_id_ele_get_idx( ctx->block_id_arr, ele ) )->parent_idx==pp_bank->idx );
-    fd_bank_t * pre_bank = fd_banks_bank_query( ctx->banks, pre_idx );
+    pre_bank = fd_banks_bank_query( ctx->banks, pre_idx );
     FD_TEST( !pre_bank || pre_bank->state==FD_BANK_STATE_DEAD || pre_bank->bank_seq!=pre_ele->bank_seq );
 
     /* FEC set k again, as rotor redelivers it: already held. */
     FD_TEST( !deliver_rotor_fec_up_bid( ctx, slot, k, 0U, pp_slot, &pp_bid, &d4, &mrk ) );
     FD_TEST( mock_sched_fec_ingest_cnt==1UL );
   } else {
-    FD_TEST( mock_sched_fec_ingest_cnt==( parked ? 0UL : 3UL ) );
-    FD_TEST( mock_sched_fec_last_first==0U );
-    FD_TEST( ele==pre_ele && ele->latest_fec_idx==( variant==7 ? 0U : bad_update_parent ? FD_FEC_SHRED_CNT : k ) && ele->bad_header==parked );
-    FD_TEST( ( fd_banks_bank_query( ctx->banks, pre_idx )->state==FD_BANK_STATE_DEAD )==bad_update_parent );
+    FD_TEST( mock_sched_fec_ingest_cnt==( parked || variant==14 ? 0UL : variant==11 ? 1UL : 3UL ) );
+    FD_TEST( mock_sched_fec_last_first==( variant==11 ? 1U : 0U ) );
+    FD_TEST( ele==pre_ele && ele->latest_fec_idx==( dead_at==UINT_MAX ? k : dead_fec_idx ) && ele->bad_header==parked );
+    FD_TEST( ( pre_bank->state==FD_BANK_STATE_DEAD )==( dead_at!=UINT_MAX ) );
   }
 
   /* The rest of the block, ending it. */
@@ -3225,22 +3254,27 @@ test_process_rotor_fec_update_parent_unflagged( fd_wksp_t * wksp,
   fec->parent_slot     = pp_slot;
   fec->parent_block_id = pp_bid;
   fec->block_id        = d4;
+  fec->parent_off      = offk;
   fec->is_known        = 1;
   fec->data_complete   = 1;
   fec->slot_complete   = 1;
   ctx->execrp_idle_cnt = 2UL*ctx->in_cnt + 4UL;
   FD_TEST( !returnable_frag( ctx, TEST_REPAIR_IN_IDX, 0UL, REPAIR_SIG_FEC, chunk, sizeof(fd_repair_out_fec_t), 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ), test_stem ) );
   FD_TEST( fd_block_id_map_ele_query( ctx->block_id_map, &bid_key, NULL, ctx->block_id_arr )==ele );
-  FD_TEST( bad_update_parent ? ele->latest_fec_idx==( variant==7 ? 0U : FD_FEC_SHRED_CNT ) && !ele->block_id_seen : ele->latest_fec_idx==k+FD_FEC_SHRED_CNT && ele->block_id_seen );
+  FD_TEST( dead_at!=UINT_MAX ? ele->latest_fec_idx==dead_fec_idx && !ele->block_id_seen : ele->latest_fec_idx==k+FD_FEC_SHRED_CNT && ele->block_id_seen );
   fd_bank_t * bank = fd_banks_bank_query( ctx->banks, fd_block_id_ele_get_idx( ctx->block_id_arr, ele ) );
-  if( parked && !restart ) {
+  if( dead_at!=UINT_MAX ) {
+    FD_TEST( mock_sched_fec_ingest_cnt==( variant==11 ? 1UL : 0UL ) );
+    FD_TEST( bank->state==FD_BANK_STATE_DEAD && !slot_dead_cnt( ctx, seq0 ) );
+  } else if( parked && !restart ) {
     FD_TEST( mock_sched_fec_ingest_cnt==0UL );
-    FD_TEST( bank->state==FD_BANK_STATE_DEAD && slot_dead_cnt( ctx, seq0 )==( bad_update_parent ? 0UL : 1UL ) );
+    FD_TEST( bank->state==FD_BANK_STATE_DEAD && slot_dead_cnt( ctx, seq0 )==1UL );
   } else {
     FD_TEST( mock_sched_fec_ingest_cnt==( restart ? 2UL : 4UL ) && mock_sched_fec_last_first==0U );
     FD_TEST( bank->state!=FD_BANK_STATE_DEAD && !slot_dead_cnt( ctx, seq0 ) );
   }
 
+  test_parent_off = 1;
   mock_store_fec.data_sz     = 0U;
   mock_store_fec.shred_sz[0] = 0U;
   FD_LOG_NOTICE(( "pass: test_process_rotor_fec_update_parent_unflagged variant=%d", variant ));
@@ -5071,7 +5105,7 @@ main( int     argc,
   test_process_rotor_fec_optimistic_bank( wksp, 1 ); fd_wksp_reset( wksp, 42U );
   test_process_rotor_fec_optimistic_bank_notar( wksp ); fd_wksp_reset( wksp, 42U );
   test_process_rotor_fec_dead_prefix( wksp );        fd_wksp_reset( wksp, 42U );
-  for( int v=0; v<=7; v++ ) { test_process_rotor_fec_update_parent_unflagged( wksp, v ); fd_wksp_reset( wksp, 42U ); }
+  for( int v=0; v<=14; v++ ) { test_process_rotor_fec_update_parent_unflagged( wksp, v ); fd_wksp_reset( wksp, 42U ); }
   test_evict_parked_bank( wksp );                    fd_wksp_reset( wksp, 42U );
   test_mark_bank_dead_init_prefix( wksp );           fd_wksp_reset( wksp, 42U );
   test_rotor_fec_turbine_keying( wksp );            fd_wksp_reset( wksp, 42U );

@@ -52,7 +52,7 @@ struct fd_block_id_ele {
   fd_hash_t     dmr;        /* block id (double merkle root).  Only valid once block_id_seen is
                                set. */
   fd_block_id_t block_info; /* key for the compound map */
-  fd_block_id_t header_parent; /* parent named by the header in shred 0, slot ULONG_MAX if none */
+  ushort        parent_off;    /* the shreds' parent_off, which every FEC set of a notarized block must repeat */
   uint          latest_fec_idx;
   ulong         slot;
   ulong         bank_seq;

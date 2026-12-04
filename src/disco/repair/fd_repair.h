@@ -90,6 +90,7 @@ struct fd_repair_fec {
   uchar     is_leader        : 1;
   uchar     is_notar         : 1;
   uchar     is_update_parent : 1;
+  ushort    parent_off;    /* the shreds' parent_off, the same across the FEC set, valid once it completes */
 
   /* block marker */
 

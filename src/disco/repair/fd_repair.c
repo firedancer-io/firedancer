@@ -711,6 +711,7 @@ fd_repair_fec_complete( fd_repair_t *      self,
   fec->mr            = key;
   fec->fec_complete  = 1;
   fec->data_complete = !!( last_shred->data.flags & FD_SHRED_DATA_FLAG_DATA_COMPLETE );
+  fec->parent_off    = last_shred->data.parent_off;
   fec->is_leader    |= !!is_leader; /* a completion again from the network does not clear our own */
 
   ulong                   slot  = last_shred->slot; /* fd_shred_t is packed, the map query needs an aligned key */

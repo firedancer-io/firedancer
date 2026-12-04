@@ -3023,6 +3023,8 @@ maybe_update_parent( fd_replay_tile_t *    ctx,
   fd_block_id_t       key    = fd_block_id( fec->slot, fec->block_id.uc );
   fd_block_id_ele_t * prefix = live_block_id_ele( ctx, fd_block_id_map_ele_query( ctx->block_id_map, &key, NULL, ctx->block_id_arr ) );
   if( FD_LIKELY( !prefix || !prefix->bad_header || !prefix->data_complete || prefix->latest_fec_idx+FD_FEC_SHRED_CNT!=fec->fec_set_idx ) ) return;
+  fd_bank_t * prefix_bank = fd_banks_bank_query( ctx->banks, fd_block_id_ele_get_idx( ctx->block_id_arr, prefix ) );
+  if( FD_UNLIKELY( prefix_bank->state==FD_BANK_STATE_DEAD ) ) return;
 
   fd_store_fec_data_view_t data_view[1];
   fd_rwlock_read( &ctx->store->fec_lock );
@@ -3036,16 +3038,13 @@ maybe_update_parent( fd_replay_tile_t *    ctx,
   fd_store_fec_data_view_release( ctx->store, data_view );
   if( FD_LIKELY( !is_update_parent ) ) return;
 
-  fd_bank_t *         prefix_bank   = fd_banks_bank_query( ctx->banks, fd_block_id_ele_get_idx( ctx->block_id_arr, prefix ) );
   fd_block_id_ele_t * parent        = &ctx->block_id_arr[ prefix_bank->parent_idx ];
   fd_block_id_t       update_parent = fd_block_id( marker->update_parent.new_parent_slot, marker->update_parent.new_parent_block_id.uc );
-  int                 has_header    = prefix->header_parent.slot!=ULONG_MAX;
-  int bad = fec->slot%FD_VOTOR_SLOTS_PER_WINDOW                                             /* UpdateParentNotFirstInLeaderWindow */
-            || update_parent.slot>=fec->slot                                                /* InvalidParentInfo */
-            || fd_hash_check_zero( &marker->update_parent.new_parent_block_id )             /* deferred forever */
-            || !fd_block_id_eq( &update_parent, &parent->block_info )                       /* not the block id's parent */
-            || ( has_header && fd_block_id_eq( &update_parent, &prefix->header_parent ) )   /* UpdateParentMatchesBlockHeader */
-            || ( has_header && update_parent.slot>prefix->header_parent.slot );             /* UpdateParentSlotGreaterThanBlockHeader */
+  int bad = fec->slot%FD_VOTOR_SLOTS_PER_WINDOW                                 /* UpdateParentNotFirstInLeaderWindow */
+            || fec->parent_off!=prefix->parent_off                              /* expected_shred_parent */
+            || update_parent.slot>fec->slot-fec->parent_off                     /* UpdateParentSlotGreaterThanShredParent */
+            || fd_hash_check_zero( &marker->update_parent.new_parent_block_id ) /* deferred forever */
+            || !fd_block_id_eq( &update_parent, &parent->block_info );          /* not the block id's parent */
   if( FD_UNLIKELY( bad ) ) {
     mark_bank_dead( ctx, stem, prefix_bank->idx, FD_EVENT_BLOCK_COMPLETED_DEAD_REASON_UPDATE_PARENT_MISMATCH, FD_EVENT_BLOCK_COMPLETED_ABANDONED_REASON_NOT_ABANDONED, NULL );
     return;
@@ -3863,12 +3862,20 @@ process_rotor_fec( fd_replay_tile_t       * ctx,
   long now = fd_log_wallclock();
   fd_block_id_ele_t * block_id_ele;
   fd_bank_t *         bank;
+  int                 bad_parent_off;
   if( FD_UNLIKELY( fec->fec_set_idx==fec->update_parent_fec_idx ) ) {
     /* Give up on the prefix bank if it exists: the block is not at
        fault, so its sched block is discarded, not invalid, and
        SLOT_DEAD is not published. */
     fd_block_id_t       prefix_key = fec->is_known ? fd_block_id( fec->slot, fec->block_id.uc ) : (fd_block_id_t){ .slot = fec->slot };
     fd_block_id_ele_t * prefix     = fec->update_parent_fec_idx && !fec->is_leader ? live_block_id_ele( ctx, fd_block_id_map_ele_query( ctx->block_id_map, &prefix_key, NULL, ctx->block_id_arr ) ) : NULL;
+    /* agave never inserts the shred that killed a notarized block, so
+       the block stays dead whatever UpdateParent follows. */
+    if( FD_UNLIKELY( prefix && fec->is_known && fd_banks_bank_query( ctx->banks, fd_block_id_ele_get_idx( ctx->block_id_arr, prefix ) )->state==FD_BANK_STATE_DEAD ) ) {
+      fd_store_fec_data_view_release( ctx->store, data_view );
+      FD_LOG_INFO(( "dropping UpdateParent FEC set (slot=%lu, fec_set_idx=%u) of a dead block", fec->slot, fec->fec_set_idx ));
+      return;
+    }
     if( FD_UNLIKELY( prefix ) ) {
       ulong opt_idx = fd_block_id_ele_get_idx( ctx->block_id_arr, prefix );
       FD_TEST( fd_block_id_map_ele_remove( ctx->block_id_map, &prefix->block_info, NULL, ctx->block_id_arr )==prefix );
@@ -3904,10 +3911,12 @@ process_rotor_fec( fd_replay_tile_t       * ctx,
     block_id_ele->block_info     = fec->is_known ? fd_block_id( fec->slot, fec->block_id.uc ) : (fd_block_id_t){ .slot = fec->slot };
 
     fd_block_marker_t header[1];
-    fd_block_id_t     proven     = fd_block_id( fec->parent_slot, fec->parent_block_id.uc );
-    int               has_header = !fec->update_parent_fec_idx && !fd_block_marker_de( header, data_view->data, store_fec->shred_sz[ 0 ] ) && header->kind==FD_BLOCK_MARKER_KIND_HEADER;
-    block_id_ele->header_parent  = has_header ? fd_block_id( header->header.parent_slot, header->header.parent_block_id.uc ) : (fd_block_id_t){ .slot = ULONG_MAX };
-    block_id_ele->bad_header     = fec->is_known && !fec->is_leader && !fec->update_parent_fec_idx && !fd_block_id_eq( &block_id_ele->header_parent, &proven );
+    fd_block_id_t     proven        = fd_block_id( fec->parent_slot, fec->parent_block_id.uc );
+    int               has_header    = !fec->update_parent_fec_idx && !fd_block_marker_de( header, data_view->data, store_fec->shred_sz[ 0 ] ) && header->kind==FD_BLOCK_MARKER_KIND_HEADER;
+    fd_block_id_t     header_parent = has_header ? fd_block_id( header->header.parent_slot, header->header.parent_block_id.uc ) : (fd_block_id_t){ .slot = ULONG_MAX };
+    block_id_ele->parent_off = fec->parent_off;
+    block_id_ele->bad_header = fec->is_known && !fec->is_leader && !fec->update_parent_fec_idx && !fd_block_id_eq( &header_parent, &proven );
+    bad_parent_off           = fec->is_known && !fec->is_leader && has_header && header_parent.slot!=fec->slot-fec->parent_off; /* BlockHeaderParentMismatch */
 
     /* If this fec 0 is rebuilding an evicted block (recovery redelivery),
        the evicted bank's stale map entry may still hold this key at a
@@ -3920,10 +3929,20 @@ process_rotor_fec( fd_replay_tile_t       * ctx,
     block_id_ele = &ctx->block_id_arr[ parent_bank_idx ];
     block_id_ele->latest_fec_idx = fec->fec_set_idx;
     bank = fd_banks_bank_query( ctx->banks, parent_bank_idx );
+    bad_parent_off = fec->is_known && !fec->is_leader && fec->parent_off!=block_id_ele->parent_off; /* expected_shred_parent */
   }
 
   block_id_ele->latest_mr     = fec->mr;
   block_id_ele->data_complete = !!fec->data_complete;
+
+  /* agave marks a notarized block dead, or never completes it, if its
+     shreds disagree on their parent or with its header. */
+  if( FD_UNLIKELY( bad_parent_off ) ) {
+    fd_store_fec_data_view_release( ctx->store, data_view );
+    mark_bank_dead( ctx, stem, bank->idx, FD_EVENT_BLOCK_COMPLETED_DEAD_REASON_UPDATE_PARENT_MISMATCH, FD_EVENT_BLOCK_COMPLETED_ABANDONED_REASON_NOT_ABANDONED, NULL );
+    if( FD_LIKELY( fec->fec_set_idx!=fec->update_parent_fec_idx && !block_id_ele->bad_header ) ) fd_sched_block_abandon( ctx->sched, bank->idx, FD_SCHED_ABANDON_INVALID );
+    return;
+  }
 
   if( FD_UNLIKELY( ctx->report_runtime_diffs && block_id_ele->fec_cnt<FD_FEC_BLK_MAX ) ) {
     ctx->fec_chain[ bank->idx*FD_FEC_BLK_MAX + block_id_ele->fec_cnt ] = fec->mr;
