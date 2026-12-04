@@ -587,14 +587,9 @@ fd_accdb_snapshot_reserve_write( fd_accdb_t * accdb,
                                  ulong        sz,
                                  ulong        dead_tail_sz );
 
-/* fd_accdb_snapshot_hide_parent is for the snapshot loader only,
-   behind a fast boot stream.  fork_id is the stream's fork.  Its
-   parent must be the root fork, and the snapshots are written on that
-   parent.  fork_id is rooted right away, so the forks created under
-   it are rooted and purged as usual while the loaders write.  The
-   parent's records are hidden from every read until the accdb tile
-   ends the load (fd_accdb_snapshot_load_mark_written).  Both forks
-   keep their pool slot until then. */
+/* fd_accdb_snapshot_hide_parent roots fork_id, the fork of a fast boot
+   stream.  Its parent must be the root fork.  The snapshots are
+   written there, and reads do not see them until the load ends. */
 
 void
 fd_accdb_snapshot_hide_parent( fd_accdb_t *       accdb,
