@@ -14,7 +14,7 @@
 
 static void
 set_gate( fd_bank_t * bank, int on ) {
-  bank->f.features.define_ltds_fee_only_semantics = on ? 0UL : FD_FEATURE_DISABLED;
+  bank->features_fork_id = fd_features_store_set( fd_bank_features( bank ), bank->features_fork_id, offsetof(fd_features_t, define_ltds_fee_only_semantics)>>3, on ? 0UL : FD_FEATURE_DISABLED );
 }
 
 static void

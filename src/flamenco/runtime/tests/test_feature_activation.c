@@ -62,7 +62,7 @@ create_feature_account_wrong_owner( fd_svm_mini_t *     mini,
 static ulong
 get_feature_slot( fd_bank_t *             bank,
                   fd_feature_id_t const * id ) {
-  return fd_features_get( &bank->f.features, id );
+  return fd_bank_feature_get( bank, id->index );
 }
 
 /* Advance the svm_mini environment from root through an epoch boundary.
@@ -106,7 +106,7 @@ test_normal_activation( fd_svm_mini_t * mini ) {
 
   /* Disable ALL features, then mark our test feature as disabled
      (pending activation).  This ensures it's not already active. */
-  fd_features_disable_all( &root_bank->f.features );
+  fd_features_disable_all( fd_features_store_root( fd_bank_features( root_bank ) ) );
 
   /* Create a proper 9-byte pending feature account (is_active=0). */
   fd_feature_t pending = { .is_active = 0, .activation_slot = 0UL };
@@ -139,7 +139,7 @@ test_too_small_account_skipped( fd_svm_mini_t * mini ) {
   ulong root_idx = fd_svm_mini_reset( mini, params );
 
   fd_bank_t * root_bank = fd_svm_mini_bank( mini, root_idx );
-  fd_features_disable_all( &root_bank->f.features );
+  fd_features_disable_all( fd_features_store_root( fd_bank_features( root_bank ) ) );
 
   /* Create a 1-byte feature account — too small for fd_feature_t (9 bytes).
      This simulates the edge case from gh#7791. */
@@ -172,7 +172,7 @@ test_already_active_recognized( fd_svm_mini_t * mini ) {
   ulong root_idx = fd_svm_mini_reset( mini, params );
 
   fd_bank_t * root_bank = fd_svm_mini_bank( mini, root_idx );
-  fd_features_disable_all( &root_bank->f.features );
+  fd_features_disable_all( fd_features_store_root( fd_bank_features( root_bank ) ) );
 
   /* Create a feature account that is already active (activated at slot 1). */
   fd_feature_t active = { .is_active = 1, .activation_slot = 1UL };
@@ -204,7 +204,7 @@ test_wrong_owner_skipped( fd_svm_mini_t * mini ) {
   ulong root_idx = fd_svm_mini_reset( mini, params );
 
   fd_bank_t * root_bank = fd_svm_mini_bank( mini, root_idx );
-  fd_features_disable_all( &root_bank->f.features );
+  fd_features_disable_all( fd_features_store_root( fd_bank_features( root_bank ) ) );
 
   /* Create a 9-byte pending feature account but with wrong owner. */
   fd_feature_t pending = { .is_active = 0, .activation_slot = 0UL };
@@ -235,17 +235,17 @@ test_restore_uses_final_account_state( fd_svm_mini_t * mini ) {
   ulong root_idx = fd_svm_mini_reset( mini, params );
 
   fd_bank_t * root_bank = fd_svm_mini_bank( mini, root_idx );
-  fd_features_disable_all( &root_bank->f.features );
+  fd_features_disable_all( fd_features_store_root( fd_bank_features( root_bank ) ) );
 
   fd_feature_t active = { .is_active = 1, .activation_slot = 1UL };
   create_feature_account( mini, &feat->id, &active, sizeof(fd_feature_t) );
 
-  fd_features_restore( &root_bank->f.features, mini->runtime->accdb, root_bank->accdb_fork_id, root_bank->f.slot, &root_bank->f.epoch_schedule );
+  fd_features_restore( fd_features_store_root( fd_bank_features( root_bank ) ), mini->runtime->accdb, root_bank->accdb_fork_id, root_bank->f.slot, &root_bank->f.epoch_schedule );
   FD_TEST( get_feature_slot( root_bank, feat )==1UL );
 
   create_feature_account_wrong_owner( mini, &feat->id, &active, sizeof(fd_feature_t) );
 
-  fd_features_restore( &root_bank->f.features, mini->runtime->accdb, root_bank->accdb_fork_id, root_bank->f.slot, &root_bank->f.epoch_schedule );
+  fd_features_restore( fd_features_store_root( fd_bank_features( root_bank ) ), mini->runtime->accdb, root_bank->accdb_fork_id, root_bank->f.slot, &root_bank->f.epoch_schedule );
   FD_TEST( get_feature_slot( root_bank, feat )==FD_FEATURE_DISABLED );
 
   FD_LOG_NOTICE(( "test_restore_uses_final_account_state: PASSED" ));

@@ -569,7 +569,8 @@ publish_epoch_info( fd_replay_tile_t *  ctx,
   fd_epoch_schedule_t const * schedule = &bank->f.epoch_schedule;
   ulong epoch = fd_slot_to_epoch( schedule, bank->f.slot, NULL ) + fd_ulong_if( next_epoch, 1UL, 0UL );
 
-  fd_features_t const * features = &bank->f.features;
+  fd_features_t         features_scratch[1];
+  fd_features_t const * features = fd_features_store_read( fd_bank_features( bank ), bank->features_fork_id, features_scratch );
 
   fd_runtime_stack_t * runtime_stack = ctx->runtime_stack;
 
@@ -1455,7 +1456,7 @@ prepare_leader_bank( fd_replay_tile_t * ctx,
     FD_LOG_CRIT(( "invariant violation: bank is NULL for slot %lu", slot ));
   }
 
-  /* pin the cost tracker and blockhash queue for the duration of the leader slot */
+  /* Pin the cost tracker and blockhash queue for the leader slot. */
   fd_cost_tracker_store_pin( fd_bank_cost_tracker( ctx->leader_bank ), ctx->leader_bank->cost_tracker_fork_id );
   fd_blockhashes_store_pin( fd_bank_blockhashes( ctx->leader_bank ), ctx->leader_bank->blockhashes_fork_id );
 
@@ -1486,6 +1487,8 @@ prepare_leader_bank( fd_replay_tile_t * ctx,
 
   int is_epoch_boundary = 0;
   fd_runtime_block_execute_prepare( ctx->banks, ctx->leader_bank, ctx->accdb, ctx->runtime_stack, ctx->capture_ctx, &is_epoch_boundary );
+  /* Preparation can replace the inherited feature set.  Pin the final one. */
+  fd_features_store_pin( fd_bank_features( ctx->leader_bank ), ctx->leader_bank->features_fork_id );
   FD_CHECK_CRIT( !is_epoch_boundary || FD_FEATURE_ACTIVE_BANK( ctx->leader_bank, alpenglow ), "alpenglow feature is not active" );
 
   ulong max_tick_height;
@@ -2177,7 +2180,9 @@ restore_default_slot_params( fd_bank_t const *    bank,
   /* A reduction is effective if any reduce_slot_time gate with a slot
      time no greater than the genesis slot time is effective.
      https://github.com/anza-xyz/agave/blob/4f8937b9568f7672ce0edcf67501666a95df015b/runtime/src/slot_params.rs#L332-L349 */
-  int reduction_effective = fd_slot_params_any_reduction_effective( &bank->f.features,
+  fd_features_t         features_scratch[1];
+  fd_features_t const * features = fd_features_store_read( fd_bank_features( bank ), bank->features_fork_id, features_scratch );
+  int reduction_effective = fd_slot_params_any_reduction_effective( features,
                                                                     &bank->f.epoch_schedule,
                                                                     bank->f.slot,
                                                                     genesis_params.ns_per_slot );
@@ -2231,7 +2236,7 @@ init_after_snapshot( fd_replay_tile_t *  ctx,
 
   char const * one_offs[ 16UL ];
   for( ulong i=0UL; i<ctx->enable_features_cnt; i++ ) one_offs[ i ] = ctx->enable_features[ i ];
-  fd_features_enable_one_offs( &bank->f.features, one_offs, (uint)ctx->enable_features_cnt, 0UL );
+  fd_features_enable_one_offs( fd_features_store_root( fd_bank_features( bank ) ), one_offs, (uint)ctx->enable_features_cnt, 0UL );
   FD_CHECK_CRIT( FD_FEATURE_ACTIVE_BANK( bank, alpenglow ), "alpenglow feature is not active" );
   bank->f.alpenglow_migration_slot = fd_alpenglow_migration_slot( bank, ctx->accdb );
 
@@ -2269,7 +2274,7 @@ init_after_snapshot( fd_replay_tile_t *  ctx,
   fd_progcache_reset( ctx->progcache );
   bank->progcache_fork_id = fd_progcache_fork_id_initial();
 
-  bank->f.warmup_cooldown_rate_epoch = fd_slot_to_epoch( &bank->f.epoch_schedule, bank->f.features.reduce_stake_warmup_cooldown, NULL );
+  bank->f.warmup_cooldown_rate_epoch = fd_slot_to_epoch( &bank->f.epoch_schedule, fd_bank_feature_get( bank, offsetof(fd_features_t, reduce_stake_warmup_cooldown)>>3 ), NULL );
   fd_stake_delegations_t * root_delegations = fd_banks_stake_delegations_root_query( ctx->banks );
   uchar              stake_history_data[ FD_SYSVAR_STAKE_HISTORY_BINCODE_SZ ];
   fd_stake_history_t stake_history_[1];
@@ -2351,6 +2356,7 @@ process_motor_done( fd_replay_tile_t *                 ctx,
   /* unpin when we know leader bank done executing txns */
   fd_cost_tracker_store_unpin( fd_bank_cost_tracker( ctx->leader_bank ), ctx->leader_bank->cost_tracker_fork_id );
   fd_blockhashes_store_unpin( fd_bank_blockhashes( ctx->leader_bank ), ctx->leader_bank->blockhashes_fork_id );
+  fd_features_store_unpin( fd_bank_features( ctx->leader_bank ), ctx->leader_bank->features_fork_id );
 
   if( FD_UNLIKELY( !slot_ended->completed ) ) {
     /* The leader slot was aborted by a reset mid-production.  The
@@ -2739,6 +2745,7 @@ dispatch_task( fd_replay_tile_t *  ctx,
 
       fd_cost_tracker_store_pin( fd_bank_cost_tracker( bank ), bank->cost_tracker_fork_id );
       fd_blockhashes_store_pin( fd_bank_blockhashes( bank ), bank->blockhashes_fork_id );
+      fd_features_store_pin( fd_bank_features( bank ), bank->features_fork_id );
 
       if( FD_UNLIKELY( !bank->first_transaction_scheduled_nanos ) ) bank->first_transaction_scheduled_nanos = fd_clock_tile_now( ctx->clock );
 
@@ -3531,6 +3538,7 @@ process_exec_task_done( fd_replay_tile_t *          ctx,
       ulong max_compute_units = fd_cost_tracker_store_peek( fd_bank_cost_tracker( bank ), bank->cost_tracker_fork_id )->block_cost_limit;
       fd_cost_tracker_store_unpin( fd_bank_cost_tracker( bank ), bank->cost_tracker_fork_id );
       fd_blockhashes_store_unpin( fd_bank_blockhashes( bank ), bank->blockhashes_fork_id );
+      fd_features_store_unpin( fd_bank_features( bank ), bank->features_fork_id );
 
       if( FD_UNLIKELY( !ctx->identity_vote_rooted ) ) {
         /* Query the txn signature against vote_tracker (never

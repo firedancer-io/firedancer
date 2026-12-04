@@ -2,7 +2,7 @@
 #define HEADER_fd_src_flamenco_runtime_fd_bank_h
 
 #include "../leaders/fd_leaders.h"
-#include "../features/fd_features.h"
+#include "../features/fd_features_store.h"
 #include "../stakes/fd_stake_delegations.h"
 #include "../stakes/fd_vote_stakes.h"
 #include "../stakes/fd_epoch_credits.h"
@@ -275,6 +275,7 @@ struct fd_bank {
   ushort                 epoch_credits_fork_id;
   ushort                 cost_tracker_fork_id;
   ushort                 blockhashes_fork_id;
+  ushort                 features_fork_id;
 
   ulong banks_data_offset; /* offset from this fd_bank_t back to fd_banks_t */
 
@@ -332,7 +333,6 @@ struct fd_bank {
     fd_hash_t              prev_bank_hash;
     fd_epoch_schedule_t    epoch_schedule;
     fd_rent_t              rent;
-    fd_features_t          features;
     ulong                  txn_count;
     ulong                  nonvote_txn_count;
     ulong                  failed_txn_count;
@@ -397,6 +397,8 @@ struct fd_banks {
   ulong cost_tracker_offset; /* offset of cost tracker pool from banks */
 
   ulong blockhashes_offset;
+
+  ulong features_offset;
 
   ulong stake_rewards_offset;
 
@@ -471,6 +473,15 @@ fd_bank_cost_tracker( fd_bank_t const * bank );
 
 fd_blockhashes_store_t *
 fd_bank_blockhashes( fd_bank_t const * bank );
+
+fd_features_store_t *
+fd_bank_features( fd_bank_t const * bank );
+
+FD_FN_PURE static inline ulong
+fd_bank_feature_get( fd_bank_t const * bank,
+                     ulong             feature_idx ) {
+  return fd_features_store_get( fd_bank_features( bank ), bank->features_fork_id, feature_idx );
+}
 
 fd_lthash_value_t const *
 fd_bank_lthash_locking_query( fd_bank_t * bank );

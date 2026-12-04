@@ -629,7 +629,7 @@ fd_vm_init(
   vm->sbpf_version                           = sbpf_version;
   vm->syscall_set                            = 0U;
   if( instr_ctx ) {
-    vm->syscall_set = instr_ctx->bank ? fd_vm_syscall_set( instr_ctx->bank->f.slot, &instr_ctx->bank->f.features, 0 )
+    vm->syscall_set = instr_ctx->bank ? fd_vm_syscall_set( instr_ctx->bank->f.slot, fd_features_store_peek( fd_bank_features( instr_ctx->bank ), instr_ctx->bank->features_fork_id ), 0 )
                                       : FD_SBPF_SYSCALL_ALL;
     if( !fd_sbpf_static_syscalls_enabled( sbpf_version ) ) {
       vm->syscall_set &= ~FD_SBPF_SYSCALL_MULTI3;

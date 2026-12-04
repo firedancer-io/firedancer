@@ -566,8 +566,9 @@ fd_svm_mini_reset( fd_svm_mini_t *        mini,
     };
   }
 
-  fd_features_disable_all( &bank->f.features );
-  fd_features_enable_cleaned_up( &bank->f.features );
+  fd_features_t * features = fd_features_store_root( fd_bank_features( bank ) );
+  fd_features_disable_all( features );
+  fd_features_enable_cleaned_up( features );
 
   if( params->init_builtins ) {
     fd_builtin_program_t const * builtins = fd_builtins();
@@ -606,7 +607,7 @@ fd_svm_mini_reset( fd_svm_mini_t *        mini,
     for( fd_feature_id_t const * id = fd_feature_iter_init();
          !fd_feature_iter_done( id );
          id = fd_feature_iter_next( id ) ) {
-      ulong activation_slot = fd_features_get( &bank->f.features, id );
+      ulong activation_slot = fd_features_get( features, id );
       if( activation_slot==FD_FEATURE_DISABLED ) continue;
 
       fd_feature_t feature = { .is_active = 1, .activation_slot = activation_slot };

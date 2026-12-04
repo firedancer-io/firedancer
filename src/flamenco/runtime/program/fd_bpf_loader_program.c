@@ -109,11 +109,12 @@ deploy_program( fd_exec_instr_ctx_t *     instr_ctx,
   int   single_env  = FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, single_program_runtime_environment );
   ulong deploy_env_slot = instr_ctx->bank->f.slot + (single_env ? 0UL : 1UL);
 
-  uint syscall_set = fd_vm_syscall_set( deploy_env_slot, &instr_ctx->bank->f.features, 1 );
+  fd_features_t const * features = fd_features_store_peek( fd_bank_features( instr_ctx->bank ), instr_ctx->bank->features_fork_id );
+  uint syscall_set = fd_vm_syscall_set( deploy_env_slot, features, 1 );
 
   /* Load executable */
   fd_sbpf_elf_info_t elf_info[ 1UL ];
-  fd_prog_versions_t versions = fd_prog_versions( &instr_ctx->bank->f.features, deploy_env_slot );
+  fd_prog_versions_t versions = fd_prog_versions( features, deploy_env_slot );
 
   /* SIMD-0500: when active, restrict program deployment to SBPF v3+.
      Older SBPF versions remain executable.

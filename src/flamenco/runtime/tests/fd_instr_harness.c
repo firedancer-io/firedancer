@@ -51,7 +51,7 @@ fd_solfuzz_pb_instr_ctx_create( fd_solfuzz_runner_t *                runner,
 
   /* Restore features */
   FD_TEST( test_ctx->has_features );
-  fd_features_t * features = &runner->bank->f.features;
+  fd_features_t * features = fd_features_store_root( fd_bank_features( runner->bank ) );
   fd_exec_test_feature_set_t const * feature_set = &test_ctx->features;
   FD_TEST( fd_solfuzz_pb_restore_features( features, feature_set ) );
 

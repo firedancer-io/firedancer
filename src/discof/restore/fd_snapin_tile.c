@@ -2173,7 +2173,7 @@ handle_control_frag( fd_snapin_tile_t *  ctx,
       fd_accdb_snapshot_load_end( ctx->accdb );
 
       /* TODO: Pass in tile_idx and tile_cnt when parallelizing snapin */
-      fd_features_restore_chunk( &ctx->lead.bank->f.features, ctx->accdb, ctx->lead.accdb_root_fork_id, ctx->lead.bank_slot, &ctx->lead.epoch_schedule, 0UL, 1UL );
+      fd_features_restore_chunk( fd_features_store_root( fd_bank_features( ctx->lead.bank ) ), ctx->accdb, ctx->lead.accdb_root_fork_id, ctx->lead.bank_slot, &ctx->lead.epoch_schedule, 0UL, 1UL );
 
       /* Notify replay when snapshot is fully loaded and verified. */
       fd_stem_publish( stem, ctx->lead.manifest_out.idx, fd_ssmsg_sig( FD_SSMSG_DONE ), 0UL, 0UL, 0UL, 0UL, 0UL );

@@ -314,29 +314,46 @@ test_sanitize_txn_v1_config_heap_size( fd_bank_t * bank ) {
   FD_LOG_NOTICE(( "test_sanitize_txn_v1_config_heap_size: PASSED" ));
 }
 
+struct test_cost_bank {
+  fd_banks_t banks;
+  uchar      feat_mem[ 8192UL ] __attribute__((aligned(FD_FEATURES_STORE_ALIGN)));
+  fd_bank_t  bank;
+};
+
+static fd_bank_t *
+init_test_cost_bank( struct test_cost_bank * mem ) {
+  fd_memset( mem, 0, sizeof(*mem) );
+  FD_TEST( fd_features_store_footprint( 2UL, 1UL )<=sizeof(mem->feat_mem) );
+  fd_features_store_t * feat_store = fd_features_store_join( fd_features_store_new( mem->feat_mem, 2UL, 1UL ) );
+  FD_TEST( feat_store );
+  mem->banks.features_offset = (ulong)feat_store - (ulong)&mem->banks;
+  mem->bank.banks_data_offset = (ulong)&mem->bank - (ulong)&mem->banks;
+  mem->bank.features_fork_id  = fd_features_store_init_root( feat_store );
+  mem->bank.f.slot            = 1UL;
+  fd_features_enable_all( fd_features_store_root( feat_store ) );
+  return &mem->bank;
+}
+
 static void
 test_v1_feature_gate( void ) {
-  static fd_bank_t bank_off;
-  fd_memset( &bank_off, 0, sizeof(bank_off) );
-  bank_off.f.slot = 1UL;
-  fd_features_enable_all( &bank_off.f.features );
-  bank_off.f.features.enable_tx_v1 = FD_FEATURE_DISABLED;
+  static struct test_cost_bank bank_off_mem __attribute__((aligned(FD_BANKS_ALIGN)));
+  fd_bank_t * bank_off = init_test_cost_bank( &bank_off_mem );
+  fd_features_store_root( fd_bank_features( bank_off ) )->enable_tx_v1 = FD_FEATURE_DISABLED;
 
-  FD_TEST( run_v1_heap_case( &bank_off, 0x10, 64U*1024U )==FD_RUNTIME_TXN_ERR_UNSUPPORTED_VERSION );
-  FD_TEST( run_v1_heap_case( &bank_off, 0x10, 16U*1024U )==FD_RUNTIME_TXN_ERR_UNSUPPORTED_VERSION );
+  FD_TEST( run_v1_heap_case( bank_off, 0x10, 64U*1024U )==FD_RUNTIME_TXN_ERR_UNSUPPORTED_VERSION );
+  FD_TEST( run_v1_heap_case( bank_off, 0x10, 16U*1024U )==FD_RUNTIME_TXN_ERR_UNSUPPORTED_VERSION );
   FD_LOG_NOTICE(( "test_v1_feature_gate: PASSED" ));
 }
 
 static void
 test_prepare_and_execute_resets_txn_cost( void ) {
-  static fd_bank_t    bank;
+  static struct test_cost_bank bank_mem __attribute__((aligned(FD_BANKS_ALIGN)));
+  fd_bank_t * bank = init_test_cost_bank( &bank_mem );
   static fd_runtime_t runtime;
   static fd_txn_p_t   txnp;
   static fd_txn_out_t txn_out;
 
-  bank.f.slot = 1UL;
-  fd_features_enable_all( &bank.f.features );
-  bank.f.features.enable_tx_v1 = FD_FEATURE_DISABLED;
+  fd_features_store_root( fd_bank_features( bank ) )->enable_tx_v1 = FD_FEATURE_DISABLED;
 
   fd_memset( &txnp, 0, sizeof(txnp) );
   fd_txn_t * txn = TXN( &txnp );
@@ -345,7 +362,7 @@ test_prepare_and_execute_resets_txn_cost( void ) {
   fd_txn_in_t txn_in = { .txn = &txnp };
   fd_memset( &txn_out.details.txn_cost, 0xa5, sizeof(txn_out.details.txn_cost) );
 
-  fd_runtime_prepare_and_execute_txn( &runtime, &bank, &txn_in, &txn_out );
+  fd_runtime_prepare_and_execute_txn( &runtime, bank, &txn_in, &txn_out );
 
   fd_transaction_cost_t zero_cost = {0};
   FD_TEST( txn_out.err.txn_err==FD_RUNTIME_TXN_ERR_UNSUPPORTED_VERSION );
@@ -383,18 +400,17 @@ main( int     argc,
       char ** argv ) {
   fd_boot( &argc, &argv );
 
-  static fd_bank_t bank = {0};
-  bank.f.slot = 1UL;
-  fd_features_enable_all( &bank.f.features );
+  static struct test_cost_bank bank_mem __attribute__((aligned(FD_BANKS_ALIGN)));
+  fd_bank_t * bank = init_test_cost_bank( &bank_mem );
 
-  test_calculate_allocated_accounts_data_size_no_allocation( &bank );
-  test_calculate_allocated_accounts_data_size_multiple_allocations( &bank );
-  test_calculate_allocated_accounts_data_size_max_limit( &bank );
-  test_calculate_allocated_accounts_data_size_overflow( &bank );
-  test_calculate_allocated_accounts_data_size_invalid_ix( &bank );
+  test_calculate_allocated_accounts_data_size_no_allocation( bank );
+  test_calculate_allocated_accounts_data_size_multiple_allocations( bank );
+  test_calculate_allocated_accounts_data_size_max_limit( bank );
+  test_calculate_allocated_accounts_data_size_overflow( bank );
+  test_calculate_allocated_accounts_data_size_invalid_ix( bank );
 
   test_sanitize_compute_unit_limits_heap_size();
-  test_sanitize_txn_v1_config_heap_size( &bank );
+  test_sanitize_txn_v1_config_heap_size( bank );
   test_v1_feature_gate();
   test_prepare_and_execute_resets_txn_cost();
   test_sysvar_instructions_overflow();

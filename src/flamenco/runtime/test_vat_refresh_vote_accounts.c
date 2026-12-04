@@ -438,9 +438,7 @@ test_env_create( test_env_t * env, fd_wksp_t * wksp ) {
     add_bank_stake_delegation_entry ( env, &s, &v, stake );
   }
 
-  fd_features_t features = {0};
-  fd_features_disable_all( &features );
-  env->bank->f.features = features;
+  fd_features_disable_all( fd_features_store_root( fd_bank_features( env->bank ) ) );
 
   enable_feature( env, offsetof( fd_features_t, delay_commission_updates ),        0UL );
   enable_feature( env, offsetof( fd_features_t, commission_rate_in_basis_points ), 0UL );
@@ -691,7 +689,7 @@ test_enforce_registration_activates_at_boundary( fd_wksp_t * wksp ) {
   advance_into_epoch( env, 2UL );
 
   FD_TEST( FD_FEATURE_ACTIVE_BANK( env->bank, enforce_validator_location_registration ) );
-  FD_TEST( env->bank->f.features.enforce_validator_location_registration==2UL*TEST_SLOTS_PER_EPOCH );
+  FD_TEST( fd_bank_feature_get( env->bank, offsetof(fd_features_t, enforce_validator_location_registration)>>3 )==2UL*TEST_SLOTS_PER_EPOCH );
   FD_TEST( vote_stakes_t1_cnt( env->bank )==1UL );
   FD_TEST(  fd_vote_stakes_query_t_1( fd_bank_vote_stakes( env->bank ), env->bank->vote_stakes_fork_id, &v0, NULL ) );
   FD_TEST( !fd_vote_stakes_query_t_1( fd_bank_vote_stakes( env->bank ), env->bank->vote_stakes_fork_id, &v1, NULL ) );
@@ -714,7 +712,7 @@ test_enforce_registration_v5_invalid_location( fd_wksp_t * wksp ) {
   fd_acc_t ro = fd_accdb_read_one( env->accdb, env->bank->accdb_fork_id, v0.uc );
   FD_TEST( FD_LOAD( uint, ro.data )==fd_vote_state_versioned_enum_v5 && FD_LOAD( int, ro.data+132 )==6000000 );
   FD_TEST(  fd_stakes_vote_account_is_admissible( env->bank, ro.lamports, ro.owner, ro.data, ro.data_len ) );
-  FD_FEATURE_SET_ACTIVE( &env->bank->f.features, enforce_validator_location_registration, 0UL );
+  env->bank->features_fork_id = fd_features_store_set( fd_bank_features( env->bank ), env->bank->features_fork_id, offsetof(fd_features_t, enforce_validator_location_registration)>>3, 0UL );
   FD_TEST( !fd_stakes_vote_account_is_admissible( env->bank, ro.lamports, ro.owner, ro.data, ro.data_len ) );
   fd_accdb_unread_one( env->accdb, &ro );
 
@@ -766,26 +764,27 @@ test_geo_leader_schedule_gate( fd_wksp_t * wksp ) {
   fd_bank_t * bank = env->bank;
   ulong const spe  = TEST_SLOTS_PER_EPOCH;
 
-  bank->f.features.geo_aware_leader_schedule = FD_FEATURE_DISABLED;
-  FD_TEST( !fd_epoch_leaders_use_geo_aware( &bank->f.features, &bank->f.epoch_schedule, 0UL   ) );
-  FD_TEST( !fd_epoch_leaders_use_geo_aware( &bank->f.features, &bank->f.epoch_schedule, 100UL ) );
+  fd_features_t * f = fd_features_store_root( fd_bank_features( bank ) );
+  f->geo_aware_leader_schedule = FD_FEATURE_DISABLED;
+  FD_TEST( !fd_epoch_leaders_use_geo_aware( f, &bank->f.epoch_schedule, 0UL   ) );
+  FD_TEST( !fd_epoch_leaders_use_geo_aware( f, &bank->f.epoch_schedule, 100UL ) );
 
-  bank->f.features.geo_aware_leader_schedule = 0UL;
-  FD_TEST( !fd_epoch_leaders_use_geo_aware( &bank->f.features, &bank->f.epoch_schedule, 0UL ) );
-  FD_TEST(  fd_epoch_leaders_use_geo_aware( &bank->f.features, &bank->f.epoch_schedule, 1UL ) );
+  f->geo_aware_leader_schedule = 0UL;
+  FD_TEST( !fd_epoch_leaders_use_geo_aware( f, &bank->f.epoch_schedule, 0UL ) );
+  FD_TEST(  fd_epoch_leaders_use_geo_aware( f, &bank->f.epoch_schedule, 1UL ) );
 
-  bank->f.features.geo_aware_leader_schedule = 3UL*spe+5UL;
-  FD_TEST( !fd_epoch_leaders_use_geo_aware( &bank->f.features, &bank->f.epoch_schedule, 3UL ) );
-  FD_TEST(  fd_epoch_leaders_use_geo_aware( &bank->f.features, &bank->f.epoch_schedule, 4UL ) );
-  FD_TEST(  fd_epoch_leaders_use_geo_aware( &bank->f.features, &bank->f.epoch_schedule, 9UL ) );
+  f->geo_aware_leader_schedule = 3UL*spe+5UL;
+  FD_TEST( !fd_epoch_leaders_use_geo_aware( f, &bank->f.epoch_schedule, 3UL ) );
+  FD_TEST(  fd_epoch_leaders_use_geo_aware( f, &bank->f.epoch_schedule, 4UL ) );
+  FD_TEST(  fd_epoch_leaders_use_geo_aware( f, &bank->f.epoch_schedule, 9UL ) );
 
-  bank->f.features.geo_aware_leader_schedule = 4UL*spe-1UL;
-  FD_TEST( !fd_epoch_leaders_use_geo_aware( &bank->f.features, &bank->f.epoch_schedule, 3UL ) );
-  FD_TEST(  fd_epoch_leaders_use_geo_aware( &bank->f.features, &bank->f.epoch_schedule, 4UL ) );
+  f->geo_aware_leader_schedule = 4UL*spe-1UL;
+  FD_TEST( !fd_epoch_leaders_use_geo_aware( f, &bank->f.epoch_schedule, 3UL ) );
+  FD_TEST(  fd_epoch_leaders_use_geo_aware( f, &bank->f.epoch_schedule, 4UL ) );
 
-  bank->f.features.geo_aware_leader_schedule = 3UL*spe;
-  FD_TEST( !fd_epoch_leaders_use_geo_aware( &bank->f.features, &bank->f.epoch_schedule, 3UL ) );
-  FD_TEST(  fd_epoch_leaders_use_geo_aware( &bank->f.features, &bank->f.epoch_schedule, 4UL ) );
+  f->geo_aware_leader_schedule = 3UL*spe;
+  FD_TEST( !fd_epoch_leaders_use_geo_aware( f, &bank->f.epoch_schedule, 3UL ) );
+  FD_TEST(  fd_epoch_leaders_use_geo_aware( f, &bank->f.epoch_schedule, 4UL ) );
 
   test_env_destroy( env );
 }
@@ -799,8 +798,9 @@ test_geo_schedule_enforced_set( fd_wksp_t * wksp ) {
   enable_feature_pending( env, offsetof( fd_features_t, geo_aware_leader_schedule ) );
   advance_into_epoch( env, 2UL );
 
-  FD_TEST( env->bank->f.features.geo_aware_leader_schedule==TEST_SLOTS_PER_EPOCH );
-  FD_TEST( fd_epoch_leaders_use_geo_aware( &env->bank->f.features, &env->bank->f.epoch_schedule, 2UL ) );
+  FD_TEST( fd_bank_feature_get( env->bank, offsetof(fd_features_t, geo_aware_leader_schedule)>>3 )==TEST_SLOTS_PER_EPOCH );
+  fd_features_t f_scratch[1];
+  FD_TEST( fd_epoch_leaders_use_geo_aware( fd_features_store_read( fd_bank_features( env->bank ), env->bank->features_fork_id, f_scratch ), &env->bank->f.epoch_schedule, 2UL ) );
   fd_epoch_leaders_t const * leaders = fd_bank_epoch_leaders_query( env->bank, 2UL );
   FD_TEST( leaders && leaders->pub_cnt==1UL );
   fd_pubkey_t v0 = vote_key( 0UL );

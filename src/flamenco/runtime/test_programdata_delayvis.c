@@ -99,6 +99,7 @@ setup_env( test_env_t * env, fd_svm_mini_t * mini ) {
   env->parent_bank = fd_svm_mini_bank( mini, root_idx );
   env->parent_fork = env->parent_bank->accdb_fork_id;
 
+  fd_features_enable_cleaned_up( fd_features_store_root( fd_bank_features( env->parent_bank ) ) );
   fd_blockhashes_t * bhq = fd_blockhashes_init( fd_blockhashes_store_root( fd_bank_blockhashes( env->parent_bank ) ), 12345UL );
   fd_hash_t dummy_hash = {0};
   fd_memset( dummy_hash.uc, 0xAB, FD_HASH_FOOTPRINT );
@@ -108,8 +109,6 @@ setup_env( test_env_t * env, fd_svm_mini_t * mini ) {
   ulong child_idx = fd_svm_mini_attach_child( mini, root_idx, TEST_CHILD_SLOT );
   env->bank    = fd_svm_mini_bank( mini, child_idx );
   env->fork_id = fd_svm_mini_fork_id( mini, child_idx );
-
-  fd_features_enable_cleaned_up( &env->bank->f.features );
 
   env->payer       = (fd_pubkey_t){ .ul = { 0xfee10001UL } };
   env->authority   = (fd_pubkey_t){ .ul = { 0xa07401UL } };
@@ -413,7 +412,7 @@ test_extend_then_invoke( fd_svm_mini_t * mini ) {
 static void
 test_extend_disabled( fd_svm_mini_t * mini ) {
   setup_env( env, mini );
-  FD_FEATURE_SET_ACTIVE( &env->bank->f.features, loader_v3_remove_extend_program, TEST_CHILD_SLOT );
+  env->bank->features_fork_id = fd_features_store_set( fd_bank_features( env->bank ), env->bank->features_fork_id, offsetof(fd_features_t, loader_v3_remove_extend_program)>>3, TEST_CHILD_SLOT );
 
   struct __attribute__((packed)) { uint discriminant; uint additional_bytes; } instr_data =
     { FD_BPF_INSTR_EXTEND_PROGRAM, (uint)MINIMUM_EXTEND_PROGRAM_BYTES };
@@ -1254,7 +1253,7 @@ test_builtin_migration_prefunded_pd( fd_svm_mini_t * mini ) {
   setup_env( env, mini );
   fd_accdb_t * accdb = env->runtime->accdb;
   /* SIMD-0444 is still pending, so enable_cleaned_up() leaves it off. */
-  env->bank->f.features.relax_programdata_account_check_migration = 0UL;
+  env->bank->features_fork_id = fd_features_store_set( fd_bank_features( env->bank ), env->bank->features_fork_id, offsetof(fd_features_t, relax_programdata_account_check_migration)>>3, 0UL );
   FD_TEST( FD_FEATURE_ACTIVE_BANK( env->bank, relax_programdata_account_check_migration ) );
 
   /* A builtin program account, native-loader owned, plus its canonical
@@ -1377,8 +1376,8 @@ test_deploy_prefunded_programdata( fd_svm_mini_t * mini ) {
   for( ulong i=0UL; i<sizeof(cases)/sizeof(cases[0]); i++ ) {
     setup_env_undeployed( env, mini );
     fd_accdb_t * accdb = env->runtime->accdb;
-    FD_FEATURE_SET_ACTIVE( &env->bank->f.features, loader_v3_allow_prefunded_programdata, cases[i].gate  ? TEST_CHILD_SLOT : FD_FEATURE_DISABLED );
-    FD_FEATURE_SET_ACTIVE( &env->bank->f.features, create_account_allow_prefund,          cases[i].allow ? TEST_CHILD_SLOT : FD_FEATURE_DISABLED );
+    env->bank->features_fork_id = fd_features_store_set( fd_bank_features( env->bank ), env->bank->features_fork_id, offsetof(fd_features_t, loader_v3_allow_prefunded_programdata)>>3, cases[i].gate  ? TEST_CHILD_SLOT : FD_FEATURE_DISABLED );
+    env->bank->features_fork_id = fd_features_store_set( fd_bank_features( env->bank ), env->bank->features_fork_id, offsetof(fd_features_t, create_account_allow_prefund)>>3,          cases[i].allow ? TEST_CHILD_SLOT : FD_FEATURE_DISABLED );
     put_account( accdb, env->parent_fork, &payer, funds, NULL, 0UL, &fd_solana_system_program_id, 0 );
     if( cases[i].prefund ) put_account( accdb, env->parent_fork, &env->programdata, cases[i].prefund, NULL, 0UL, &fd_solana_system_program_id, 0 );
 
@@ -1442,7 +1441,7 @@ put_feature( test_env_t * env,
     put_account( env->runtime->accdb, env->parent_fork, &id->id, 1UL,
                  (uchar const *)&feature, sizeof(fd_feature_t),
                  &fd_solana_feature_program_id, 0 );
-    if( is_active ) fd_features_set( &env->parent_bank->f.features, id, 0UL );
+    if( is_active ) fd_features_set( fd_features_store_root( fd_bank_features( env->parent_bank ) ), id, 0UL );
     return;
   }
   FD_LOG_ERR(( "unknown feature offset %lu", offset ));
@@ -1540,7 +1539,7 @@ test_deploy_single_runtime_env( fd_svm_mini_t * mini ) {
     ulong child_idx = enter_child( env, env->parent_bank->idx, cases[i].slot );
     FD_TEST( FD_FEATURE_ACTIVE_BANK( env->bank, single_program_runtime_environment )==( cases[i].gate==2 ) );
     FD_TEST( !FD_FEATURE_ACTIVE_BANK_OFFSET( env->bank, cases[i].pending ) );
-    FD_TEST( ( env->bank->f.features.f[ cases[i].pending>>3 ]==cases[i].slot+1UL )==( cases[i].slot==TEST_LAST_SLOT && cases[i].gate!=2 ) );
+    FD_TEST( ( fd_bank_feature_get( env->bank, cases[i].pending>>3 )==cases[i].slot+1UL )==( cases[i].slot==TEST_LAST_SLOT && cases[i].gate!=2 ) );
 
     uint const w  = FD_TXN_ACCT_CAT_WRITABLE;
     uint const ws = FD_TXN_ACCT_CAT_WRITABLE|FD_TXN_ACCT_CAT_SIGNER;

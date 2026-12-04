@@ -987,10 +987,10 @@ test_sol_multi3( fd_exec_instr_ctx_t * instr_ctx ) {
     .is_writable            = 1U,
   };
 
-  ulong const saved_feat = instr_ctx->bank->f.features.enable_sol_multi3;
+  ulong const saved_feat = fd_bank_feature_get( instr_ctx->bank, offsetof(fd_features_t, enable_sol_multi3)>>3 );
 
   /* 1. Feature enabled: verify all vectors on V3, trace & notrace */
-  instr_ctx->bank->f.features.enable_sol_multi3 = 0UL;
+  fd_features_store_root( fd_bank_features( instr_ctx->bank ) )->enable_sol_multi3 = 0UL;
 
   for( ulong i=0UL; i<sizeof(vectors)/sizeof(vectors[0]); i++ ) {
     ulong init_reg[ FD_VM_REG_CNT ] = {
@@ -1087,7 +1087,7 @@ test_sol_multi3( fd_exec_instr_ctx_t * instr_ctx ) {
   }
 
   /* 4. Feature disabled: sol_multi3 fails with UNSUPPORTED_INSTRUCTION */
-  instr_ctx->bank->f.features.enable_sol_multi3 = FD_FEATURE_DISABLED;
+  fd_features_store_root( fd_bank_features( instr_ctx->bank ) )->enable_sol_multi3 = FD_FEATURE_DISABLED;
   {
     FD_TEST( fd_vm_init( vm0, instr_ctx, FD_VM_HEAP_DEFAULT, 10UL,
                          (uchar *)prog, sizeof(prog), prog, 2UL, 0UL, sizeof(prog),
@@ -1095,7 +1095,7 @@ test_sol_multi3( fd_exec_instr_ctx_t * instr_ctx ) {
     FD_TEST( fd_vm_exec_notrace( vm0 )==FD_VM_ERR_EBPF_UNSUPPORTED_INSTRUCTION );
   }
 
-  instr_ctx->bank->f.features.enable_sol_multi3 = saved_feat;
+  fd_features_store_root( fd_bank_features( instr_ctx->bank ) )->enable_sol_multi3 = saved_feat;
   fd_vm_trace_delete( fd_vm_trace_leave( trace ) );
   free( trace_mem );
   fd_vm_delete( fd_vm_leave( vm1 ) );

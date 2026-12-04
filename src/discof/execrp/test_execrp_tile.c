@@ -1062,7 +1062,7 @@ FD_UNIT_TEST( execrp_simple_fee_payer_fail ) {
 FD_UNIT_TEST( execrp_simple_fee_payer_fail_relaxed ) {
   test_env_t * env = test_env_create();
   fd_bank_t * bank = fd_svm_mini_bank( env->mini, env->bank_idx );
-  FD_FEATURE_SET_ACTIVE( &bank->f.features, relax_fee_payer_constraint, 0UL );
+  bank->features_fork_id = fd_features_store_set( fd_bank_features( bank ), bank->features_fork_id, offsetof(fd_features_t, relax_fee_payer_constraint)>>3, 0UL );
 
   fd_pubkey_t missing_fee_payer = { .ul = { 0x3333UL } };
   fd_pubkey_t data_acct         = { .ul = { 0x4444UL } };

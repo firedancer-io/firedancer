@@ -1329,7 +1329,7 @@ test_bank_advance_root_prunes_inactive_stakes( void * mem ) {
     fd_bank_t * root = fd_banks_init_bank( banks );
     FD_TEST( root );
     root->f.epoch = 3UL;
-    root->f.features.remove_inactive_stakes =
+    fd_features_store_root( fd_bank_features( root ) )->remove_inactive_stakes =
         feature_active ? 0UL : FD_FEATURE_DISABLED;
 
     fd_pubkey_t stake_account = { .ul[0] = 0x494e455254UL };
@@ -1351,8 +1351,10 @@ test_bank_advance_root_prunes_inactive_stakes( void * mem ) {
     child = fd_banks_clone_from_parent( banks, child->idx );
     FD_TEST( child );
     child->f.epoch = 4UL;
-    child->f.features.remove_inactive_stakes =
-        feature_active ? 0UL : FD_FEATURE_DISABLED;
+    child->features_fork_id = fd_features_store_set(
+        fd_bank_features( child ), child->features_fork_id,
+        offsetof(fd_features_t, remove_inactive_stakes)>>3,
+        feature_active ? 0UL : FD_FEATURE_DISABLED );
     fd_banks_mark_bank_frozen( child );
 
     fd_bank_t * sibling = fd_banks_new_bank( banks, root->idx, 0L, 0 );

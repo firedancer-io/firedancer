@@ -74,6 +74,7 @@ setup_test( test_env_t * env, fd_svm_mini_t * mini ) {
 
   /* The block_hash_queue is empty after reset; push a dummy on root so
      descendant forks inherit it. */
+  fd_features_enable_cleaned_up( fd_features_store_root( fd_bank_features( root_bank ) ) );
   fd_blockhashes_t * bhq = fd_blockhashes_init( fd_blockhashes_store_root( fd_bank_blockhashes( root_bank ) ), 12345UL );
   fd_hash_t dummy_hash = {0};
   fd_memset( dummy_hash.uc, 0xAB, FD_HASH_FOOTPRINT );
@@ -96,8 +97,6 @@ setup_test( test_env_t * env, fd_svm_mini_t * mini ) {
   fd_banks_mark_bank_frozen( fd_svm_mini_bank( mini, inter_idx ) );
   ulong child_idx = fd_svm_mini_attach_child( mini, inter_idx, TEST_GRANDCHILD_SLOT );
   env->bank = fd_svm_mini_bank( mini, child_idx );
-
-  fd_features_enable_cleaned_up( &env->bank->f.features );
 }
 
 /* Features active on mainnet that are not yet in the cleaned-up set.
@@ -105,9 +104,9 @@ setup_test( test_env_t * env, fd_svm_mini_t * mini ) {
    combination matches the one the feature will activate under. */
 static void
 enable_mainnet_features( test_env_t * env ) {
-  FD_FEATURE_SET_ACTIVE( &env->bank->f.features, bls_pubkey_management_in_vote_account, 0UL );
-  FD_FEATURE_SET_ACTIVE( &env->bank->f.features, commission_rate_in_basis_points,       0UL );
-  FD_FEATURE_SET_ACTIVE( &env->bank->f.features, delay_commission_updates,              0UL );
+  env->bank->features_fork_id = fd_features_store_set( fd_bank_features( env->bank ), env->bank->features_fork_id, offsetof(fd_features_t, bls_pubkey_management_in_vote_account)>>3, 0UL );
+  env->bank->features_fork_id = fd_features_store_set( fd_bank_features( env->bank ), env->bank->features_fork_id, offsetof(fd_features_t, commission_rate_in_basis_points)>>3,       0UL );
+  env->bank->features_fork_id = fd_features_store_set( fd_bank_features( env->bank ), env->bank->features_fork_id, offsetof(fd_features_t, delay_commission_updates)>>3,              0UL );
 }
 
 /* Decodes, parses, executes and commits a hex-encoded transaction.
@@ -431,8 +430,8 @@ test_account_initialize_simd_0387( fd_svm_mini_t * mini ) {
   setup_test( env, mini );
   setup_account_initialize_txn( env );
 
-  FD_FEATURE_SET_ACTIVE( &env->bank->f.features, vote_state_v4, 0UL );
-  FD_FEATURE_SET_ACTIVE( &env->bank->f.features, bls_pubkey_management_in_vote_account, 0UL );
+  env->bank->features_fork_id = fd_features_store_set( fd_bank_features( env->bank ), env->bank->features_fork_id, offsetof(fd_features_t, vote_state_v4)>>3, 0UL );
+  env->bank->features_fork_id = fd_features_store_set( fd_bank_features( env->bank ), env->bank->features_fork_id, offsetof(fd_features_t, bls_pubkey_management_in_vote_account)>>3, 0UL );
 
   fd_runtime_prepare_and_execute_txn( env->mini->runtime, env->bank, env->txn_in, env->txn_out );
   FD_TEST( txn_succeeded( env ) );
@@ -451,8 +450,8 @@ test_account_initialize_v2_invalid_proof( fd_svm_mini_t * mini ) {
   ulong proof_off = env->txn_p->payload_sz - 32-2 - 32-2 - 32 - 96;
   env->txn_p->payload[ proof_off ] = 0xFF;
 
-  FD_FEATURE_SET_ACTIVE( &env->bank->f.features, vote_state_v4, 0UL );
-  FD_FEATURE_SET_ACTIVE( &env->bank->f.features, bls_pubkey_management_in_vote_account, 0UL );
+  env->bank->features_fork_id = fd_features_store_set( fd_bank_features( env->bank ), env->bank->features_fork_id, offsetof(fd_features_t, vote_state_v4)>>3, 0UL );
+  env->bank->features_fork_id = fd_features_store_set( fd_bank_features( env->bank ), env->bank->features_fork_id, offsetof(fd_features_t, bls_pubkey_management_in_vote_account)>>3, 0UL );
 
   fd_runtime_prepare_and_execute_txn( env->mini->runtime, env->bank, env->txn_in, env->txn_out );
   FD_TEST( !txn_succeeded( env ) );
@@ -501,7 +500,7 @@ test_update_validator_identity_collector_sync( fd_svm_mini_t * mini, int feature
   setup_test( env, mini );
   enable_mainnet_features( env );
   setup_account_initialize_txn( env );
-  if( feature_active ) FD_FEATURE_SET_ACTIVE( &env->bank->f.features, custom_commission_collector, 0UL );
+  if( feature_active ) env->bank->features_fork_id = fd_features_store_set( fd_bank_features( env->bank ), env->bank->features_fork_id, offsetof(fd_features_t, custom_commission_collector)>>3, 0UL );
 
   fd_runtime_prepare_and_execute_txn( env->mini->runtime, env->bank, env->txn_in, env->txn_out );
   FD_TEST( txn_succeeded( env ) );
@@ -571,7 +570,7 @@ test_update_commission_collector( fd_svm_mini_t * mini ) {
   enable_mainnet_features( env );
   setup_account_initialize_txn( env );
 
-  FD_FEATURE_SET_ACTIVE( &env->bank->f.features, custom_commission_collector, 0UL );
+  env->bank->features_fork_id = fd_features_store_set( fd_bank_features( env->bank ), env->bank->features_fork_id, offsetof(fd_features_t, custom_commission_collector)>>3, 0UL );
 
   fd_runtime_prepare_and_execute_txn( env->mini->runtime, env->bank, env->txn_in, env->txn_out );
   FD_TEST( txn_succeeded( env ) );
@@ -731,7 +730,7 @@ static void
 test_update_commission_collector_self_withdrawer( fd_svm_mini_t * mini ) {
   setup_test( env, mini );
   enable_mainnet_features( env );
-  FD_FEATURE_SET_ACTIVE( &env->bank->f.features, custom_commission_collector, 0UL );
+  env->bank->features_fork_id = fd_features_store_set( fd_bank_features( env->bank ), env->bank->features_fork_id, offsetof(fd_features_t, custom_commission_collector)>>3, 0UL );
   setup_account_initialize_txn( env );
 
   #define HEX_VOTE2 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -797,7 +796,7 @@ static void
 test_update_commission_collector_v3_state( fd_svm_mini_t * mini ) {
   setup_test( env, mini );
   enable_mainnet_features( env );
-  FD_FEATURE_SET_ACTIVE( &env->bank->f.features, custom_commission_collector, 0UL );
+  env->bank->features_fork_id = fd_features_store_set( fd_bank_features( env->bank ), env->bank->features_fork_id, offsetof(fd_features_t, custom_commission_collector)>>3, 0UL );
   setup_account_initialize_txn( env ); /* registers blockhash, creates payer */
 
   #define HEX_VOTE3 "3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a"
@@ -836,7 +835,7 @@ static void
 test_update_commission_collector_bls_state( fd_svm_mini_t * mini ) {
   setup_test( env, mini );
   enable_mainnet_features( env );
-  FD_FEATURE_SET_ACTIVE( &env->bank->f.features, custom_commission_collector, 0UL );
+  env->bank->features_fork_id = fd_features_store_set( fd_bank_features( env->bank ), env->bank->features_fork_id, offsetof(fd_features_t, custom_commission_collector)>>3, 0UL );
   setup_account_initialize_txn( env );
 
   #define HEX_VOTE4 "4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b"
@@ -878,7 +877,7 @@ test_update_commission_collector_v5_state( fd_svm_mini_t * mini ) {
   static test_env_t env[1];
   setup_test( env, mini );
   enable_mainnet_features( env );
-  FD_FEATURE_SET_ACTIVE( &env->bank->f.features, custom_commission_collector, 0UL );
+  env->bank->features_fork_id = fd_features_store_set( fd_bank_features( env->bank ), env->bank->features_fork_id, offsetof(fd_features_t, custom_commission_collector)>>3, 0UL );
   setup_account_initialize_txn( env );
 
   #define HEX_VOTE5 "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c"
@@ -1198,7 +1197,7 @@ test_update_location_success( fd_svm_mini_t * mini ) {
   static test_env_t env[1];
   setup_test( env, mini );
   setup_account_initialize_txn( env );
-  FD_FEATURE_SET_ACTIVE( &env->bank->f.features, validator_location_registration, 0UL );
+  env->bank->features_fork_id = fd_features_store_set( fd_bank_features( env->bank ), env->bank->features_fork_id, offsetof(fd_features_t, validator_location_registration)>>3, 0UL );
 
   fd_pubkey_t payer[1];     fd_hex_decode( payer,     HEX_PAYER,     32 );
   fd_pubkey_t collector[1]; fd_hex_decode( collector, HEX_COLLECTOR, 32 );
@@ -1288,7 +1287,7 @@ test_update_location_errors( fd_svm_mini_t * mini ) {
   read_account( env, v4_bls, after, &after_sz );
   FD_TEST( after_sz==before_sz && fd_memeq( before, after, before_sz ) );
 
-  FD_FEATURE_SET_ACTIVE( &env->bank->f.features, validator_location_registration, 0UL );
+  env->bank->features_fork_id = fd_features_store_set( fd_bank_features( env->bank ), env->bank->features_fork_id, offsetof(fd_features_t, validator_location_registration)>>3, 0UL );
 
   fd_validator_location_t const bad[] = {
     { 0, 0, 0 }, { 0, 0, 6378138 }, { 6378139, 0, 0 },
@@ -1350,7 +1349,7 @@ test_update_location_authority( fd_svm_mini_t * mini ) {
   static test_env_t env[1];
   setup_test( env, mini );
   setup_account_initialize_txn( env );
-  FD_FEATURE_SET_ACTIVE( &env->bank->f.features, validator_location_registration, 0UL );
+  env->bank->features_fork_id = fd_features_store_set( fd_bank_features( env->bank ), env->bank->features_fork_id, offsetof(fd_features_t, validator_location_registration)>>3, 0UL );
   set_clock_epoch( env, 5UL );
 
   fd_pubkey_t payer[1];     fd_hex_decode( payer,     HEX_PAYER,     32 );
@@ -1410,7 +1409,7 @@ static void
 test_update_commission_collector_bad_state( fd_svm_mini_t * mini ) {
   setup_test( env, mini );
   enable_mainnet_features( env );
-  FD_FEATURE_SET_ACTIVE( &env->bank->f.features, custom_commission_collector, 0UL );
+  env->bank->features_fork_id = fd_features_store_set( fd_bank_features( env->bank ), env->bank->features_fork_id, offsetof(fd_features_t, custom_commission_collector)>>3, 0UL );
   setup_account_initialize_txn( env );
 
   fd_pubkey_t collector[1]; fd_hex_decode( collector, HEX_COLLECTOR, 32 );
@@ -1473,7 +1472,7 @@ static void
 test_collectors_immutable( fd_svm_mini_t * mini ) {
   setup_test( env, mini );
   enable_mainnet_features( env );
-  FD_FEATURE_SET_ACTIVE( &env->bank->f.features, custom_commission_collector, 0UL );
+  env->bank->features_fork_id = fd_features_store_set( fd_bank_features( env->bank ), env->bank->features_fork_id, offsetof(fd_features_t, custom_commission_collector)>>3, 0UL );
   setup_account_initialize_txn( env );
 
   fd_runtime_prepare_and_execute_txn( env->mini->runtime, env->bank, env->txn_in, env->txn_out );

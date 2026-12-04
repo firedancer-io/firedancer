@@ -66,7 +66,7 @@ fd_solfuzz_pb_bundle_ctx_create( fd_solfuzz_runner_t *                 runner,
   runner->bank->f.total_epoch_stake = txn_bank->total_epoch_stake;
 
   FD_TEST( txn_bank->has_features );
-  FD_TEST( fd_solfuzz_pb_restore_features( &runner->bank->f.features, &txn_bank->features ) );
+  FD_TEST( fd_solfuzz_pb_restore_features( fd_features_store_root( fd_bank_features( runner->bank ) ), &txn_bank->features ) );
 
   for( ulong i=0UL; i<test_ctx->account_shared_data_count; i++ ) {
     fd_solfuzz_pb_load_account( runner->runtime, accdb, runner->bank->accdb_fork_id, &test_ctx->account_shared_data[i], i );
