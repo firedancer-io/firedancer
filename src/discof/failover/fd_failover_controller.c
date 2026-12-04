@@ -403,7 +403,11 @@ on_votor_hist_msg( fd_failover_tile_ctx_t *    ctx,
   ctx->installed_ranked = hist->ranked;
   if( FD_UNLIKELY( !fd_memeq( hist->identity.uc, ctx->hello.staked_pubkey, 32UL ) ) ) return;
   if( FD_UNLIKELY( hist->vote_slot==FD_FAILOVER_SLOT_NULL ) ) {
-    if( FD_UNLIKELY( hist->has_vote ) ) ctx->current_history.valid = 0;
+    if( FD_UNLIKELY( hist->has_vote ) ) {
+      if( FD_UNLIKELY( !ctx->hist_warned ) ) FD_LOG_WARNING(( "votor reported a vote with an empty vote history, discarding the final vote history" ));
+      ctx->hist_warned           = 1;
+      ctx->current_history.valid = 0;
+    }
     return;
   }
   int producing = holds_identity( ctx ) || ctx->action==FD_FAILOVER_ACTION_PROMOTE_SWITCH || ctx->action==FD_FAILOVER_ACTION_DEMOTE_DRAIN;
