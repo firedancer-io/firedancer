@@ -2344,6 +2344,75 @@ test_bundle_ordinal_limit( void ) {
   FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
 }
 
+/* Returns the signature of the bundle's last transaction */
+static fd_ed25519_sig_t const *
+insert_x_bundle( fd_pack_t * pack,
+                 ulong       id,
+                 ulong       cnt,
+                 uint        compute,
+                 int         initializer_bundle ) {
+  fd_txn_e_t * _bundle[ FD_PACK_MAX_TXN_PER_BUNDLE ];
+  fd_txn_e_t * const * bundle = fd_pack_insert_bundle_init( pack, _bundle, cnt );
+  for( ulong j=0UL; j<cnt; j++ ) make_transaction1( bundle[ j ]->txnp, id+j, compute, 32U, 5.0, compute>1000U ? "X" : "", "", NULL, NULL );
+  ulong deleted;
+  FD_TEST( fd_pack_insert_bundle_fini( pack, bundle, cnt, 1000UL, initializer_bundle, NULL, &deleted )>=0 );
+  return txnp_get_signatures( bundle[ cnt-1UL ]->txnp );
+}
+
+/* FD_PACK_SKIP_CNT in fd_pack.c */
+#define BUNDLE_SKIP_CNT (50UL)
+
+/* A bundle that keeps missing the write cost limit is deferred for the
+   rest of the block after BUNDLE_SKIP_CNT attempts.  The bundles behind
+   it schedule, including ones inserted while every pending bundle is
+   deferred, and deleting the bundle at the head one transaction at a
+   time moves past all of it.  An initializer bundle goes ahead of a
+   deferred bundle and can still be deleted or scheduled.  A pre-rotation
+   bundle that does not fit does not become the scan head.  Deferral ends
+   with the block. */
+static void
+test_bundle_deferral( void ) {
+  FD_LOG_NOTICE(( "TEST BUNDLE DEFERRAL" ));
+
+  fd_pack_t * pack = init_all( 1024UL, 1UL, 8UL, &outcome );
+  fd_pack_set_initializer_bundles_ready( pack );
+  for( ulong i=0UL; i<11UL; i++ ) {
+    make_transaction( i, 1000000U, 32U, 5.0, "X", "", NULL, NULL );
+    FD_TEST( insert( i, pack )>=0 );
+    FD_TEST( fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 0UL, FD_PACK_SCHEDULE_TXN, outcome.results )==1UL );
+    fd_pack_microblock_complete( pack, 0UL );
+  }
+  insert_x_bundle( pack, 100UL, 2UL, 1400000U, 0 );
+  insert_x_bundle( pack, 200UL, 1UL,    1000U, 0 );
+  for( ulong i=0UL; i<BUNDLE_SKIP_CNT; i++ ) FD_TEST( schedule_bundle_id( pack )==ULONG_MAX );
+  FD_TEST( schedule_bundle_id( pack )==200UL );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+  fd_ed25519_sig_t const * sig = insert_x_bundle( pack, 600UL, 2UL, 1000U, 0 );
+  insert_x_bundle( pack, 700UL, 1UL, 1000U, 0 );
+  FD_TEST( fd_pack_delete_transaction( pack, sig )==2UL );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+  FD_TEST( schedule_bundle_id( pack )==700UL );
+
+  FD_TEST( fd_pack_delete_transaction( pack, insert_x_bundle( pack, 400UL, 1UL, 1000U, 1 ) )==1UL );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+  insert_x_bundle( pack, 500UL, 1UL, 1000U, 1 );
+  FD_TEST( schedule_bundle_id( pack )==500UL );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+  fd_pack_set_initializer_bundles_ready( pack );
+
+  fd_pack_set_rotation_end_ns( pack, LONG_MIN );
+  insert_x_bundle( pack, 300UL, 1UL, 1400000U, 0 );
+  fd_pack_set_rotation_end_ns( pack, LONG_MAX );
+  FD_TEST( schedule_bundle_id( pack )==ULONG_MAX );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+
+  fd_pack_end_block( pack );
+  fd_pack_set_initializer_bundles_ready( pack );
+  FD_TEST( schedule_bundle_id( pack )==100UL );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -2374,6 +2443,7 @@ main( int     argc,
   test_pre_rotation_bundle_lifecycle();
   test_pre_rotation_bundle_size_limit();
   test_bundle_ordinal_limit();
+  test_bundle_deferral();
   test_next_auction();
   if( extra_benchmark ) {
     performance_test( extra_benchmark );
