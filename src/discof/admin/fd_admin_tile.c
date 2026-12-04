@@ -1390,12 +1390,6 @@ add_shred_destination( fd_admin_tile_ctx_t * ctx,
     fd_adminctl_complete( adminctl, slot_idx, FD_ADMINCTL_RESULT_UNSUPPORTED );
     return;
   }
-  if( FD_UNLIKELY( ctx->shred_dest_slot_idx!=ULONG_MAX ) ) {
-    FD_LOG_WARNING(( "`add-shred-destination` refused, the previous request is still waiting for shred tile acknowledgments" ));
-    report_admin_command_custom_result( &event, "busy" );
-    fd_adminctl_complete( adminctl, slot_idx, FD_ADD_SHRED_DEST_RESULT_BUSY );
-    return;
-  }
 
   ulong sig = fd_adminctl_shred_dest_sig( req->ip4, req->port, req->type );
   fd_stem_publish( stem, ctx->shred_out_idx, sig, 0UL, 0UL, 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
@@ -1740,8 +1734,11 @@ after_credit( fd_admin_tile_ctx_t * ctx,
   if( FD_LIKELY( stem->now<ctx->deadline_ticks ) ) return;
   ctx->deadline_ticks = stem->now + fd_long_if( ( ctx->snap_create_slot_idx!=ULONG_MAX || ctx->failover_slot_idx!=ULONG_MAX ), ctx->poll_ticks, ctx->idle_poll_ticks );
 
-  ulong cmd_id = FD_ADMINCTL_CMD_IDLE;
-  for( ulong i=0UL; i<FD_ADMINCTL_SLOT_CNT && cmd_id==FD_ADMINCTL_CMD_IDLE; i++ ) cmd_id = fd_adminctl_poll( adminctl, &slot_idx, &payload, &payload_sz );
+  /* Shred replies have no request ID.  Leave later adds in their slots
+     until all shred tiles have replied to the active add. */
+  ulong skip_cmd = ctx->shred_dest_slot_idx!=ULONG_MAX ? FD_ADMINCTL_CMD_ADD_SHRED_DEST : FD_ADMINCTL_CMD_IDLE;
+  ulong cmd_id   = FD_ADMINCTL_CMD_IDLE;
+  for( ulong i=0UL; i<FD_ADMINCTL_SLOT_CNT && cmd_id==FD_ADMINCTL_CMD_IDLE; i++ ) cmd_id = fd_adminctl_poll( adminctl, skip_cmd, &slot_idx, &payload, &payload_sz );
   switch( cmd_id ) {
     case FD_ADMINCTL_CMD_IDLE:
       break;
@@ -1816,6 +1813,7 @@ during_frag( fd_admin_tile_ctx_t * ctx,
       }
       fd_adminctl_complete( ctx->adminctl, ctx->shred_dest_slot_idx, ctx->shred_dest_result );
       ctx->shred_dest_slot_idx = ULONG_MAX;
+      ctx->deadline_ticks      = 0L; /* poll for the next add */
     }
     return;
   }

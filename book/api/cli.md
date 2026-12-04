@@ -179,31 +179,30 @@ $ firedancer shred-version
 ```
 
 ## `add-shred-destination`
-Adds a UDP receiver to a running validator without changing its normal
-Turbine forwarding. By default the receiver gets both the shreds this
-validator produces as leader and those it retransmits for other leaders.
-To send only shreds produced by this validator:
+Sends a copy of shreds to a UDP receiver without changing normal Turbine
+forwarding. Use `--type leader` for shreds this validator produces as
+leader, or `--type retransmit` for shreds it forwards for other leaders.
+By default (`--type both`), the validator sends both kinds. On success,
+the command logs a notice to `stderr`:
 
-```sh [bash]
-$ firedancer add-shred-destination 192.0.2.10:8003 --type leader
-```
+<<< @/snippets/commands/add-shred-destination.ansi [bash]
 
 | Arguments | Description |
 |-----------|-------------|
 | `<host:port>` | Receiver's IPv4 address or hostname and UDP port. The command resolves a hostname once and uses the first IPv4 address. |
-| `--type <type>` | `leader` for shreds produced locally, or `retransmit` for shreds relayed from other leaders. Omit to send both. |
+| `--type <type>` | `leader` for shreds produced locally, `retransmit` for shreds relayed from other leaders, or `both` (default). |
 | `--name <name>` | Select a validator by name if more than one is running on this host. |
 | `--config <path>` | Use the running validator's configuration file instead of discovering the instance automatically. |
 
-The command succeeds once every shred tile has the destination for the
-selected streams. Adding the same IP and port again does not create a
-duplicate. Each stream allows up to 32 additional destinations, including
-those set in the configuration file. If another add is in progress, wait
-for it to finish and retry.
+The command succeeds once the validator is configured to forward the
+requested shreds to the specified address. You can add up to 32
+destinations for leader shreds and 32 for retransmitted shreds.
 
-The command does not edit the configuration file. See
+This command does not edit the configuration file. To keep the receiver
+across restarts, add its address and port to `additional_shred_destinations_leader`,
+`additional_shred_destinations_retransmit`, or both. See
 [Additional shred destinations](/guide/networking#additional-shred-destinations)
-to keep a receiver across restarts.
+for a configuration example.
 
 ## `metrics`
 Prints the current validator metrics to stdout.  Metrics can typically

@@ -16,15 +16,15 @@ add_shred_destination_cmd_args( int *    pargc,
       FD_LOG_ERR(( "`--name` needs a value" ));
     }
     if( FD_UNLIKELY( !strcmp( (*pargv)[ i ], "--type" ) && ( i+1==*pargc || !strncmp( (*pargv)[ i+1 ], "--", 2UL ) ) ) ) {
-      FD_LOG_ERR(( "`--type` needs a value (`retransmit` or `leader`)" ));
+      FD_LOG_ERR(( "`--type` needs a value (`retransmit`, `leader`, or `both`)" ));
     }
   }
 
   char const * name = fd_env_strip_cmdline_cstr( pargc, pargv, "--name", NULL, NULL );
   if( FD_UNLIKELY( name ) ) fd_cstr_ncpy( args->add_shred_destination.name, name, sizeof(args->add_shred_destination.name) );
 
-  char const * type = fd_env_strip_cmdline_cstr( pargc, pargv, "--type", NULL, NULL );
-  if( !type ) {
+  char const * type = fd_env_strip_cmdline_cstr( pargc, pargv, "--type", NULL, "both" );
+  if( !strcmp( type, "both" ) ) {
     args->add_shred_destination.retransmit = 1;
     args->add_shred_destination.leader     = 1;
   } else if( !strcmp( type, "retransmit" ) ) {
@@ -34,11 +34,11 @@ add_shred_destination_cmd_args( int *    pargc,
     args->add_shred_destination.retransmit = 0;
     args->add_shred_destination.leader     = 1;
   } else {
-    FD_LOG_ERR(( "invalid `--type` value `%s`: expected `retransmit` or `leader`", type ));
+    FD_LOG_ERR(( "invalid `--type` value `%s`: expected `retransmit`, `leader`, or `both`", type ));
   }
 
   if( FD_UNLIKELY( *pargc<1 ) ) {
-    FD_LOG_ERR(( "Usage: %s add-shred-destination <host:port> [--type <retransmit|leader>] [--name <name>]", FD_BINARY_NAME ));
+    FD_LOG_ERR(( "Usage: %s add-shred-destination <host:port> [--type <retransmit|leader|both>] [--name <name>]", FD_BINARY_NAME ));
   }
 
   char const * dest = (*pargv)[ 0 ];
@@ -96,8 +96,6 @@ add_shred_destination_cmd_fn( args_t *   args,
                    "communicate with the running Firedancer process.  It is possible that you are "
                    "running the command from an older or newer version of Firedancer that is no "
                    "longer compatible." ));
-    case FD_ADD_SHRED_DEST_RESULT_BUSY:
-      FD_LOG_ERR(( "Another add-shred-destination command is pending.  Retry when it completes." ));
     case FD_ADD_SHRED_DEST_RESULT_FULL:
       FD_LOG_ERR(( "The running validator has reached its max amount of shred destinations." ));
     case FD_ADMINCTL_RESULT_UNSUPPORTED:
@@ -114,10 +112,9 @@ static void
 add_shred_destination_args_help( fd_action_help_t * help ) {
   fd_action_help_arg( help, "<host:port>", NULL,
       "Shred destination address in host:port format (IPv4 or hostname)" );
-  fd_action_help_arg( help, "--type",      "<retransmit|leader>",
-      "Which shred stream to forward to this destination: `retransmit` for\n"
-      "shreds relayed from other leaders, or `leader` for shreds produced\n"
-      "by this validator.  If omitted, forwards both" );
+  fd_action_help_arg( help, "--type",      "<retransmit|leader|both>",
+      "`retransmit` for shreds relayed from other leaders, `leader` for\n"
+      "shreds produced by this validator, or `both` (default)" );
   fd_action_help_arg( help, "--name",      "<name>",
       "Name of the validator instance to attach to, if more than one is\n"
       "running on this host" );
@@ -130,21 +127,19 @@ action_t fd_action_add_shred_destination = {
   .require_config = 0,
   .no_topo        = 1,
   .perm           = NULL,
-  .description    = "Add a shred destination to the running validator",
-  .detail         = "Sends a copy of the validator's outgoing and/or incoming shreds to a given\n"
-                    "UDP address.  This shred forwarding happens independently of the existing\n"
-                    "protocol-level shred forwarding which happens via the turbine protocol.  By\n"
-                    "default this includes both, but can be configured to just forward leader or\n"
-                    "retransmitted shreds from other validators via `--type`.\n"
+  .description    = "Add an additional shred destination to the running validator",
+  .detail         = "Sends a copy of shreds to a UDP receiver without changing normal Turbine\n"
+                    "forwarding.  Use `--type leader` for shreds this validator produces as\n"
+                    "leader, or `--type retransmit` for shreds it forwards for other leaders.\n"
+                    "By default (`--type both`), the validator sends both kinds.\n"
                     "\n"
-                    "The command reports success once every shred tile has added the destination\n"
-                    "or already has it for the selected streams.  The validator rejects the\n"
-                    "request if another `add-shred-destination` request is pending or if a\n"
-                    "selected shred stream has no room for a new destination.  Adding the same\n"
-                    "destination again does not create a duplicate.\n"
+                    "The command will succeed after the validator starts forwarding shreds to the\n"
+                    "specified address.  You can only add up to 32 destinations for leader shreds\n"
+                    "and for retransmitted shreds.\n"
                     "\n"
-                    "This command doesn't update the configuration file.  To keep the destination\n"
-                    "across restarts, add to additional_shred_destinations_{retransmit,leader}.\n",
-  .usage          = "add-shred-destination <host:port> [--type <retransmit|leader>] [--name <name>]",
+                    "This command does not edit the configuration file.  To keep the receiver\n"
+                    "across restarts, add its address and port to `additional_shred_destinations_leader`,\n"
+                    "`additional_shred_destinations_retransmit`, or both.\n",
+  .usage          = "add-shred-destination <host:port> [--type <retransmit|leader|both>] [--name <name>]",
   .args_help      = add_shred_destination_args_help,
 };

@@ -7,11 +7,11 @@ validator produces and retransmits, run this on the validator host with
 the receiver's address and UDP port:
 
 ```sh [bash]
-$ firedancer add-shred-destination 192.0.2.10:8003
+$ firedancer add-shred-destination 192.0.2.10:8003 --type both
 ```
 
-Forwarding starts without a restart. To keep sending to this receiver
-after a restart, add it to both lists in your validator configuration:
+To keep sending to this receiver after a restart, add it to both lists
+in your validator configuration:
 
 ```toml
 [tiles.shred]

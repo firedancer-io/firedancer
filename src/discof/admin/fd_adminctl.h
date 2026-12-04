@@ -90,7 +90,6 @@
 #define FD_FAILOVER_CONTROL_RESULT_ALREADY_HOLDS     (0x4011UL)
 #define FD_FAILOVER_CONTROL_RESULT_HANDED_OFF        (0x4012UL)
 
-#define FD_ADD_SHRED_DEST_RESULT_BUSY (0x5001UL)
 #define FD_ADD_SHRED_DEST_RESULT_FULL (0x5002UL)
 
 struct fd_adminctl_add_auth_voter_v1 {
@@ -284,16 +283,16 @@ fd_adminctl_wait_response( fd_adminctl_t * adminctl,
                            ulong           resp_max,
                            ulong *         resp_sz_out );
 
-/* fd_adminctl_poll checks a command slot at a time and returns the
-   command id and payload if a command is available.  The command is now
-   ready to be processed by the app process.  If no command is
-   available, the function returns FD_ADMINCTL_CMD_IDLE.  Under the
-   hood, it checks one slot at a time and advances the poll cursor.
-   This function should be called repeatedly by only the main app
-   process. */
+/* fd_adminctl_poll checks one slot and advances the poll cursor.  If
+   the slot holds a published command other than skip_cmd, it claims the
+   slot for processing and returns the command id and payload.  Otherwise
+   it leaves the slot unchanged and returns FD_ADMINCTL_CMD_IDLE.  Pass
+   FD_ADMINCTL_CMD_IDLE to skip nothing.  Only the main app process
+   should poll. */
 
 ulong
 fd_adminctl_poll( fd_adminctl_t * adminctl,
+                  ulong           skip_cmd,
                   ulong *         slot_id_out,
                   void **         payload_out,
                   ulong *         payload_sz_out );
