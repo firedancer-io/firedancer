@@ -42,6 +42,8 @@ typedef struct {
   ulong       net_out_chunk;
 
   fd_wksp_t * verify_out_mem;
+  ulong       verify_cnt;  /* quic_verify rings, one per verify tile */
+  ulong       verify_ring; /* ring the next txn is published to */
 
   long                     keylog_next_flush;
   int                      keylog_fd;

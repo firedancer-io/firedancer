@@ -1335,8 +1335,8 @@ fd_gui_txn_waterfall_snap( fd_gui_t *               gui,
     volatile ulong const * verify_metrics = fd_metrics_tile( verify->metrics );
 
     for( ulong j=0UL; j<gui->summary.quic_tile_cnt; j++ ) {
-      /* TODO: Not precise... even if 1 frag gets skipped, it could have been for this verify tile. */
-      cur->out.verify_overrun += fd_metrics_link_in( verify->metrics, j )[ FD_METRICS_COUNTER_LINK_FRAG_POLLING_OVERRUN_OFF ] / gui->summary.verify_tile_cnt;
+      /* Each QUIC tile has a ring per verify tile, so every frag skipped was for this one */
+      cur->out.verify_overrun += fd_metrics_link_in( verify->metrics, j )[ FD_METRICS_COUNTER_LINK_FRAG_POLLING_OVERRUN_OFF ];
       cur->out.verify_overrun += fd_metrics_link_in( verify->metrics, j )[ FD_METRICS_COUNTER_LINK_FRAG_READING_OVERRUN_OFF ];
     }
 

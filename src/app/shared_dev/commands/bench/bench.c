@@ -64,9 +64,14 @@ add_bench_topo( fd_topo_t  * topo,
                 ushort       rpc_port,
                 uint         rpc_ip_addr ) {
 
+  /* Each benchg has a link to each benchs (benchg i, benchs j is
+     i*benchs_cnt+j), together as deep as the one link it used to have */
+  if( FD_UNLIKELY( benchs_tile_cnt>FD_TOPO_MAX_TILE_OUT_LINKS ) ) FD_LOG_ERR(( "too many benchs tiles %lu", benchs_tile_cnt ));
+  ulong benchg_s_depth = 65536UL/fd_ulong_pow2_up( benchs_tile_cnt );
+
   fd_topob_wksp( topo, "bench" );
   fd_topob_link( topo, "bencho_out", "bench", 128UL, 64UL, 1UL );
-  for( ulong i=0UL; i<benchg_tile_cnt; i++ ) fd_topob_link( topo, "benchg_s", "bench", 65536UL, FD_TXN_MTU, 64UL ); /* benchg signs 64 at a time */
+  for( ulong i=0UL; i<benchg_tile_cnt*benchs_tile_cnt; i++ ) fd_topob_link( topo, "benchg_s", "bench", benchg_s_depth, FD_TXN_MTU, 64UL ); /* benchg signs 64 at a time */
 
   int is_bench_auto_affinity = !strcmp( affinity, "auto" );
 
@@ -122,11 +127,11 @@ add_bench_topo( fd_topo_t  * topo,
   }
   for( ulong i=0UL; i<benchg_tile_cnt; i++ ) {
     fd_topob_tile_in( topo, "benchg", i, "bench", "bencho_out", 0, 1, 1 );
-    fd_topob_tile_out( topo, "benchg", i, "benchg_s", i );
+    for( ulong j=0UL; j<benchs_tile_cnt; j++ ) fd_topob_tile_out( topo, "benchg", i, "benchg_s", i*benchs_tile_cnt+j );
   }
   for( ulong i=0UL; i<benchg_tile_cnt; i++ ) {
     for( ulong j=0UL; j<benchs_tile_cnt; j++ ) {
-      fd_topob_tile_in( topo, "benchs", j, "bench", "benchg_s", i, 1, 1 );
+      fd_topob_tile_in( topo, "benchs", j, "bench", "benchg_s", i*benchs_tile_cnt+j, 1, 1 );
     }
   }
 

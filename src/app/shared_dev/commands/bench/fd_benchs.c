@@ -34,9 +34,6 @@ quic_tx_aio_send( void *                    _ctx,
                   int                       flush );
 
 typedef struct {
-  ulong round_robin_cnt;
-  ulong round_robin_id;
-
   ulong packet_cnt;
 
   ulong         conn_cnt;
@@ -276,11 +273,12 @@ before_frag( fd_benchs_ctx_t * ctx,
              ulong             seq,
              ulong             sig ) {
   (void)in_idx;
+  (void)seq;
   (void)sig;
 
   ctx->now = fd_clock_tile_now( ctx->clock );
 
-  return (int)( (seq%ctx->round_robin_cnt)!=ctx->round_robin_id );
+  return 0; /* each benchg has a link to each benchs */
 }
 
 static inline void
@@ -443,9 +441,6 @@ unprivileged_init( fd_topo_t const *      topo,
   fd_benchs_ctx_t * ctx = FD_SCRATCH_ALLOC_APPEND( l, alignof( fd_benchs_ctx_t ), sizeof( fd_benchs_ctx_t ) );
 
   ctx->packet_cnt = 0UL;
-
-  ctx->round_robin_id = tile->kind_id;
-  ctx->round_robin_cnt = fd_topo_tile_name_cnt( topo, "benchs" );
 
   ctx->mem = topo->workspaces[ topo->objs[ topo->links[ tile->in_link_id[ 0UL ] ].dcache_obj_id ].wksp_id ].wksp;
 

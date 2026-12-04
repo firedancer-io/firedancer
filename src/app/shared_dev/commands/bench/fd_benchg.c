@@ -30,9 +30,13 @@ typedef struct {
   ulong benchg_idx;
 
   fd_wksp_t * mem;
-  ulong       out_chunk0;
-  ulong       out_wmark;
-  ulong       out_chunk;
+  ulong       out_cnt; /* one link per benchs tile */
+  ulong       out_idx; /* link of the next batch, round robin */
+  struct {
+    ulong chunk0;
+    ulong wmark;
+    ulong chunk;
+  } out[ FD_TOPO_MAX_TILE_OUT_LINKS ];
 
   fd_bench_sign8_t * sign8;
 } fd_benchg_ctx_t;
@@ -189,6 +193,8 @@ static void
 generate( fd_benchg_ctx_t * ctx,
           benchg_batch_t *  batch,
           ulong             b ) {
+  ulong out_idx = ctx->out_idx; /* the current batch's link */
+
   int is_contending = fd_rng_float_c( ctx->rng ) < ctx->contending_fraction;
   ulong sender_idx = fd_ulong_if( is_contending, 0UL, ctx->sender_idx );
 
@@ -196,7 +202,7 @@ generate( fd_benchg_ctx_t * ctx,
   if( FD_UNLIKELY( norm<0.0f ) ) norm = 0.0f;
   ulong cu_price_spread = (ulong)(ctx->cu_price_spread * norm);
 
-  void * _txn = fd_chunk_to_laddr( ctx->mem, ctx->out_chunk );
+  void * _txn = fd_chunk_to_laddr( ctx->mem, ctx->out[ out_idx ].chunk );
 
   ulong   transaction_size = 0UL;
   uchar * recent_blockhash = NULL;
@@ -312,9 +318,9 @@ generate( fd_benchg_ctx_t * ctx,
   batch->msg_sz[ b ] = transaction_size-65UL;
   batch->pub   [ b ] = ctx->acct_public_keys [ sender_idx ].uc;
   batch->priv  [ b ] = ctx->acct_private_keys[ sender_idx ].uc;
-  batch->chunk [ b ] = ctx->out_chunk;
+  batch->chunk [ b ] = ctx->out[ out_idx ].chunk;
   batch->sz    [ b ] = transaction_size;
-  ctx->out_chunk = fd_dcache_compact_next( ctx->out_chunk, transaction_size, ctx->out_chunk0, ctx->out_wmark );
+  ctx->out[ out_idx ].chunk = fd_dcache_compact_next( ctx->out[ out_idx ].chunk, transaction_size, ctx->out[ out_idx ].chunk0, ctx->out[ out_idx ].wmark );
 
   ctx->sender_idx = (ctx->sender_idx + 1UL) % ctx->acct_cnt;
   if( FD_UNLIKELY( !ctx->sender_idx ) ) {
@@ -341,10 +347,15 @@ after_credit( fd_benchg_ctx_t *   ctx,
 
   *charge_busy = 1;
 
+  /* Each batch goes on the next benchs tile's link, round robin */
+  ulong out_idx = ctx->out_idx;
+
   benchg_batch_t batch[1];
   for( ulong b=0UL; b<BENCHG_BATCH; b++ ) generate( ctx, batch, b );
   fd_bench_sign8_n_unsafe( ctx->sign8, FD_BENCH_SIGN8_N_MAX, batch->sig, batch->msg, batch->msg_sz, batch->pub, batch->priv );
-  for( ulong b=0UL; b<BENCHG_BATCH; b++ ) fd_stem_publish( stem, 0UL, 0UL, batch->chunk[ b ], batch->sz[ b ], 0UL, 0UL, 0UL );
+  for( ulong b=0UL; b<BENCHG_BATCH; b++ ) fd_stem_publish( stem, out_idx, 0UL, batch->chunk[ b ], batch->sz[ b ], 0UL, 0UL, 0UL );
+
+  ctx->out_idx = fd_ulong_if( out_idx+1UL==ctx->out_cnt, 0UL, out_idx+1UL );
 }
 
 static inline void
@@ -409,10 +420,15 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->benchg_cnt = fd_topo_tile_name_cnt( topo, "benchg" );
   ctx->benchg_idx = tile->kind_id;
 
-  ctx->mem        = topo->workspaces[ topo->objs[ topo->links[ tile->out_link_id[ 0 ] ].dcache_obj_id ].wksp_id ].wksp;
-  ctx->out_chunk0 = fd_dcache_compact_chunk0( ctx->mem, topo->links[ tile->out_link_id[ 0 ] ].dcache );
-  ctx->out_wmark  = fd_dcache_compact_wmark ( ctx->mem, topo->links[ tile->out_link_id[ 0 ] ].dcache, topo->links[ tile->out_link_id[ 0 ] ].mtu );
-  ctx->out_chunk  = ctx->out_chunk0;
+  ctx->mem     = topo->workspaces[ topo->objs[ topo->links[ tile->out_link_id[ 0 ] ].dcache_obj_id ].wksp_id ].wksp;
+  ctx->out_cnt = tile->out_cnt;
+  ctx->out_idx = 0UL;
+  for( ulong i=0UL; i<tile->out_cnt; i++ ) {
+    fd_topo_link_t const * link = &topo->links[ tile->out_link_id[ i ] ];
+    ctx->out[ i ].chunk0 = fd_dcache_compact_chunk0( ctx->mem, link->dcache );
+    ctx->out[ i ].wmark  = fd_dcache_compact_wmark ( ctx->mem, link->dcache, link->mtu );
+    ctx->out[ i ].chunk  = ctx->out[ i ].chunk0;
+  }
 
   ulong scratch_top = FD_SCRATCH_ALLOC_FINI( l, 1UL );
   if( FD_UNLIKELY( scratch_top > (ulong)scratch + scratch_footprint( tile ) ) )
