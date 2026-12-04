@@ -7,6 +7,7 @@
 #include "fd_replay_tile_private.h"
 #include "../../ballet/bls/fd_bls12_381.h"
 #include "fd_sched.h"
+#include "../../flamenco/alpenglow/fd_block_marker_serde.h"
 #include "fd_execrp.h"
 #include "generated/fd_replay_tile_seccomp.h"
 
@@ -1475,6 +1476,7 @@ prepare_leader_bank( fd_replay_tile_t * ctx,
   block_id_ele->bank_seq       = ctx->leader_bank->bank_seq;
   block_id_ele->latest_fec_idx = 0U;
   block_id_ele->fec_cnt        = 0U;
+  block_id_ele->bad_header     = 0;
   memset( &block_id_ele->latest_mr,  0, sizeof(fd_hash_t) );
   memset( &block_id_ele->dmr,        0, sizeof(fd_hash_t) );
 
@@ -2967,6 +2969,57 @@ live_block_id_ele( fd_replay_tile_t *  ctx,
   return ele;
 }
 
+/* maybe_update_parent flags fec as the start of its block when fec
+   opens with an UpdateParent repair did not flag.  This is a rare race
+   that only happens under a faulty leader: the slot was invalidated, so
+   repair dropped the UpdateParent shred before it had a record of its
+   FEC set.  The block is parked and starts at its first UpdateParent if
+   agave would accept it (blockstore.rs maybe_update_parent_info),
+   otherwise it is dead, as agave marks the slot dead. */
+
+static void
+maybe_update_parent( fd_replay_tile_t *    ctx,
+                     fd_stem_context_t *   stem,
+                     fd_repair_out_fec_t * fec ) {
+  if( FD_LIKELY( fec->fec_set_idx==fec->update_parent_fec_idx || !fec->is_known || fec->is_leader ) ) return;
+
+  fd_block_id_t       key    = fd_block_id( fec->slot, fec->block_id.uc );
+  fd_block_id_ele_t * prefix = live_block_id_ele( ctx, fd_block_id_map_ele_query( ctx->block_id_map, &key, NULL, ctx->block_id_arr ) );
+  if( FD_LIKELY( !prefix || !prefix->bad_header || !prefix->data_complete || prefix->latest_fec_idx+FD_FEC_SHRED_CNT!=fec->fec_set_idx ) ) return;
+
+  fd_store_fec_data_view_t data_view[1];
+  fd_rwlock_read( &ctx->store->fec_lock );
+  fd_store_fec_t * store_fec = fd_store_query( ctx->map_join, &fec->mr );
+  int view_err = store_fec ? fd_store_fec_data_view( ctx->store, ctx->store_disk_fd, store_fec, data_view ) : -1;
+  fd_rwlock_unread( &ctx->store->fec_lock );
+  if( FD_UNLIKELY( view_err ) ) return;
+
+  fd_block_marker_t marker[1];
+  int is_update_parent = !fd_block_marker_de( marker, data_view->data, store_fec->shred_sz[ 0 ] ) && marker->kind==FD_BLOCK_MARKER_KIND_UPDATE_PARENT;
+  fd_store_fec_data_view_release( ctx->store, data_view );
+  if( FD_LIKELY( !is_update_parent ) ) return;
+
+  fd_bank_t *         prefix_bank   = fd_banks_bank_query( ctx->banks, fd_block_id_ele_get_idx( ctx->block_id_arr, prefix ) );
+  fd_block_id_ele_t * parent        = &ctx->block_id_arr[ prefix_bank->parent_idx ];
+  fd_block_id_t       update_parent = fd_block_id( marker->update_parent.new_parent_slot, marker->update_parent.new_parent_block_id.uc );
+  int                 has_header    = prefix->header_parent.slot!=ULONG_MAX;
+  int bad = fec->slot%FD_VOTOR_SLOTS_PER_WINDOW                                             /* UpdateParentNotFirstInLeaderWindow */
+            || update_parent.slot>=fec->slot                                                /* InvalidParentInfo */
+            || fd_hash_check_zero( &marker->update_parent.new_parent_block_id )             /* deferred forever */
+            || !fd_block_id_eq( &update_parent, &parent->block_info )                       /* not the block id's parent */
+            || ( has_header && fd_block_id_eq( &update_parent, &prefix->header_parent ) )   /* UpdateParentMatchesBlockHeader */
+            || ( has_header && update_parent.slot>prefix->header_parent.slot );             /* UpdateParentSlotGreaterThanBlockHeader */
+  if( FD_UNLIKELY( bad ) ) {
+    mark_bank_dead( ctx, stem, prefix_bank->idx, FD_EVENT_BLOCK_COMPLETED_DEAD_REASON_UPDATE_PARENT_MISMATCH, FD_EVENT_BLOCK_COMPLETED_ABANDONED_REASON_NOT_ABANDONED, NULL );
+    return;
+  }
+
+  fec->update_parent_fec_idx = fec->fec_set_idx;
+  fec->parent_slot           = update_parent.slot;
+  fec->parent_block_id       = marker->update_parent.new_parent_block_id;
+  FD_LOG_INFO(( "slot %lu fec set idx %u opens with an UpdateParent rotor did not flag, replaying the slot from it", fec->slot, fec->fec_set_idx ));
+}
+
 static int
 can_process_rotor_fec( fd_replay_tile_t       * ctx,
                        fd_repair_out_fec_t    * fec,
@@ -3778,7 +3831,7 @@ process_rotor_fec( fd_replay_tile_t       * ctx,
     if( FD_UNLIKELY( prefix ) ) {
       ulong opt_idx = fd_block_id_ele_get_idx( ctx->block_id_arr, prefix );
       FD_TEST( fd_block_id_map_ele_remove( ctx->block_id_map, &prefix->block_info, NULL, ctx->block_id_arr )==prefix );
-      fd_sched_block_abandon( ctx->sched, opt_idx, FD_SCHED_ABANDON_DISCARDED );
+      if( FD_LIKELY( !prefix->bad_header ) ) fd_sched_block_abandon( ctx->sched, opt_idx, FD_SCHED_ABANDON_DISCARDED );
       ulong dead_idxs_cnt = 0UL;
       fd_banks_mark_bank_dead( ctx->banks, opt_idx, ctx->dead_idxs, &dead_idxs_cnt );
       for( ulong i=0UL; i<dead_idxs_cnt; i++ ) {
@@ -3809,6 +3862,12 @@ process_rotor_fec( fd_replay_tile_t       * ctx,
     block_id_ele->finalized      = 0;
     block_id_ele->block_info     = fec->is_known ? fd_block_id( fec->slot, fec->block_id.uc ) : (fd_block_id_t){ .slot = fec->slot };
 
+    fd_block_marker_t header[1];
+    fd_block_id_t     proven     = fd_block_id( fec->parent_slot, fec->parent_block_id.uc );
+    int               has_header = !fec->update_parent_fec_idx && !fd_block_marker_de( header, data_view->data, store_fec->shred_sz[ 0 ] ) && header->kind==FD_BLOCK_MARKER_KIND_HEADER;
+    block_id_ele->header_parent  = has_header ? fd_block_id( header->header.parent_slot, header->header.parent_block_id.uc ) : (fd_block_id_t){ .slot = ULONG_MAX };
+    block_id_ele->bad_header     = fec->is_known && !fec->is_leader && !fec->update_parent_fec_idx && !fd_block_id_eq( &block_id_ele->header_parent, &proven );
+
     /* If this fec 0 is rebuilding an evicted block (recovery redelivery),
        the evicted bank's stale map entry may still hold this key at a
        DIFFERENT idx. */
@@ -3822,7 +3881,8 @@ process_rotor_fec( fd_replay_tile_t       * ctx,
     bank = fd_banks_bank_query( ctx->banks, parent_bank_idx );
   }
 
-  block_id_ele->latest_mr = fec->mr;
+  block_id_ele->latest_mr     = fec->mr;
+  block_id_ele->data_complete = !!fec->data_complete;
 
   if( FD_UNLIKELY( ctx->report_runtime_diffs && block_id_ele->fec_cnt<FD_FEC_BLK_MAX ) ) {
     ctx->fec_chain[ bank->idx*FD_FEC_BLK_MAX + block_id_ele->fec_cnt ] = fec->mr;
@@ -3847,6 +3907,14 @@ process_rotor_fec( fd_replay_tile_t       * ctx,
     block_id_ele->block_info = key;
     fd_block_id_map_ele_remove( ctx->block_id_map, &key, NULL, ctx->block_id_arr ); // evicted / stale entry
     FD_TEST( fd_block_id_map_ele_insert( ctx->block_id_map, block_id_ele, ctx->block_id_arr ) );
+  }
+
+  /* A parked block runs nothing.  Completing without starting at an
+     UpdateParent, it is not the block its id names. */
+  if( FD_UNLIKELY( block_id_ele->bad_header ) ) {
+    fd_store_fec_data_view_release( ctx->store, data_view );
+    if( FD_UNLIKELY( fec->slot_complete ) ) mark_bank_dead( ctx, stem, bank->idx, FD_EVENT_BLOCK_COMPLETED_DEAD_REASON_UPDATE_PARENT_MISMATCH, FD_EVENT_BLOCK_COMPLETED_ABANDONED_REASON_NOT_ABANDONED, NULL );
+    return;
   }
 
   /* For leader FECs, don't insert the FEC into the scheduler. */
@@ -4288,8 +4356,10 @@ returnable_frag( fd_replay_tile_t *  ctx,
 
       /* process rotor incoming FECs. 1 to keep frag for retry, returning 0 consumes it. */
 
-      fd_repair_out_fec_t * fec = fd_chunk_to_laddr( ctx->in[ in_idx ].mem, chunk );
       if( FD_UNLIKELY( !( ctx->execrp_idle_cnt>=2UL*ctx->in_cnt || ctx->is_leader ) ) ) return 1; /* pace behind exec notifications, retry */
+      fd_repair_out_fec_t fec[1];
+      *fec = *(fd_repair_out_fec_t const *)fd_chunk_to_laddr_const( ctx->in[ in_idx ].mem, chunk );
+      maybe_update_parent( ctx, stem, fec );
 
       /* Rare case where we replayed a slot completely, but on re-delivery
          we discover the FEC is finalized. */
@@ -4364,8 +4434,12 @@ returnable_frag( fd_replay_tile_t *  ctx,
             /* Send a notification to other tiles to drop a reference to the
                evictable bank.  The RPC tile is the only tile which holds onto
                non-rooted banks, non-transiently. */
+            fd_block_id_ele_t * evicted = &ctx->block_id_arr[ evictable_bank_idx ];
+            if( FD_UNLIKELY( evicted->bad_header ) ) report_block_incomplete( ctx, evicted->slot, &evicted->latest_mr, fd_banks_bank_query( ctx->banks, evictable_bank_idx ),
+                                                                         FD_EVENT_BLOCK_COMPLETED_DEAD_REASON_NOT_DEAD, FD_EVENT_BLOCK_COMPLETED_ABANDONED_REASON_EVICTED ); /* no sched block, so no sched drain reports it */
+
             fd_replay_drop_bank_ref_t * msg = fd_chunk_to_laddr( ctx->replay_out->mem, ctx->replay_out->chunk );
-            fd_sched_block_abandon( ctx->sched, evictable_bank_idx, FD_SCHED_ABANDON_DISCARDED );
+            if( FD_LIKELY( !evicted->bad_header ) ) fd_sched_block_abandon( ctx->sched, evictable_bank_idx, FD_SCHED_ABANDON_DISCARDED );
             msg->bank_idx = evictable_bank_idx;
             publish_replay_out( ctx, stem, REPLAY_SIG_DROP_BANK_REF, sizeof(fd_replay_drop_bank_ref_t) );
           }

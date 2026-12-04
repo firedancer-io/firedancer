@@ -52,12 +52,15 @@ struct fd_block_id_ele {
   fd_hash_t     dmr;        /* block id (double merkle root).  Only valid once block_id_seen is
                                set. */
   fd_block_id_t block_info; /* key for the compound map */
+  fd_block_id_t header_parent; /* parent named by the header in shred 0, slot ULONG_MAX if none */
   uint          latest_fec_idx;
   ulong         slot;
   ulong         bank_seq;
   ulong         next;
   uint          fec_cnt;
   uint          block_id_seen : 1;
+  uint          data_complete : 1; /* the latest observed FEC set ended an entry batch */
+  uint          bad_header    : 1; /* a notarized block with an invalid BlockHeader but valid UpdateParent */
   uint          finalized     : 1; /* set only on slot_complete (block_id_seen) and finalized block.
                                       Is not consensus critical and does not affect replay order.
                                       It is only used to detect hard forks. */
