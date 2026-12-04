@@ -2129,6 +2129,9 @@ deliberate exception with lint-allow="<rule id>")
     <int value="18" name="Votes" label="votes" />
     <int value="19" name="VoteEvents" label="vote_events" />
     <int value="20" name="ReplayLthash" label="replay_lthash" />
+    <int value="21" name="ReplayTxnBatch" label="replay_txn_batch" />
+    <int value="22" name="ReplayLthashBatch" label="replay_lthash_batch" />
+    <int value="23" name="VoteBatch" label="vote_batch" />
 </enum>
 
 <enum name="EventConnState">

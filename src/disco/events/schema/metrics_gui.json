@@ -116,7 +116,10 @@
                 "timeline_tile_state_day": { "type": "UInt64", "compression": "T64, ZSTD", "description": "timeline_tile_state_day" },
                 "votes":                   { "type": "UInt64", "compression": "T64, ZSTD", "description": "votes" },
                 "vote_events":             { "type": "UInt64", "compression": "T64, ZSTD", "description": "vote_events" },
-                "replay_lthash":           { "type": "UInt64", "compression": "T64, ZSTD", "description": "replay_lthash" }
+                "replay_lthash":           { "type": "UInt64", "compression": "T64, ZSTD", "description": "replay_lthash" },
+                "replay_txn_batch":        { "type": "UInt64", "compression": "T64, ZSTD", "description": "replay_txn_batch" },
+                "replay_lthash_batch":     { "type": "UInt64", "compression": "T64, ZSTD", "description": "replay_lthash_batch" },
+                "vote_batch":              { "type": "UInt64", "compression": "T64, ZSTD", "description": "vote_batch" }
             }
         },
         "db_allocated_bytes": {
@@ -143,7 +146,10 @@
                 "timeline_tile_state_day": { "type": "UInt64", "compression": "T64, ZSTD", "description": "timeline_tile_state_day" },
                 "votes":                   { "type": "UInt64", "compression": "T64, ZSTD", "description": "votes" },
                 "vote_events":             { "type": "UInt64", "compression": "T64, ZSTD", "description": "vote_events" },
-                "replay_lthash":           { "type": "UInt64", "compression": "T64, ZSTD", "description": "replay_lthash" }
+                "replay_lthash":           { "type": "UInt64", "compression": "T64, ZSTD", "description": "replay_lthash" },
+                "replay_txn_batch":        { "type": "UInt64", "compression": "T64, ZSTD", "description": "replay_txn_batch" },
+                "replay_lthash_batch":     { "type": "UInt64", "compression": "T64, ZSTD", "description": "replay_lthash_batch" },
+                "vote_batch":              { "type": "UInt64", "compression": "T64, ZSTD", "description": "vote_batch" }
             }
         },
         "db_free_bytes":              { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Bytes of free regions not owned by any database ring" },
@@ -171,7 +177,10 @@
                 "timeline_tile_state_day": { "type": "UInt64", "compression": "T64, ZSTD", "description": "timeline_tile_state_day" },
                 "votes":                   { "type": "UInt64", "compression": "T64, ZSTD", "description": "votes" },
                 "vote_events":             { "type": "UInt64", "compression": "T64, ZSTD", "description": "vote_events" },
-                "replay_lthash":           { "type": "UInt64", "compression": "T64, ZSTD", "description": "replay_lthash" }
+                "replay_lthash":           { "type": "UInt64", "compression": "T64, ZSTD", "description": "replay_lthash" },
+                "replay_txn_batch":        { "type": "UInt64", "compression": "T64, ZSTD", "description": "replay_txn_batch" },
+                "replay_lthash_batch":     { "type": "UInt64", "compression": "T64, ZSTD", "description": "replay_lthash_batch" },
+                "vote_batch":              { "type": "UInt64", "compression": "T64, ZSTD", "description": "vote_batch" }
             }
         },
         "db_record_allocated": {
@@ -198,14 +207,17 @@
                 "timeline_tile_state_day": { "type": "UInt64", "compression": "T64, ZSTD", "description": "timeline_tile_state_day" },
                 "votes":                   { "type": "UInt64", "compression": "T64, ZSTD", "description": "votes" },
                 "vote_events":             { "type": "UInt64", "compression": "T64, ZSTD", "description": "vote_events" },
-                "replay_lthash":           { "type": "UInt64", "compression": "T64, ZSTD", "description": "replay_lthash" }
+                "replay_lthash":           { "type": "UInt64", "compression": "T64, ZSTD", "description": "replay_lthash" },
+                "replay_txn_batch":        { "type": "UInt64", "compression": "T64, ZSTD", "description": "replay_txn_batch" },
+                "replay_lthash_batch":     { "type": "UInt64", "compression": "T64, ZSTD", "description": "replay_lthash_batch" },
+                "vote_batch":              { "type": "UInt64", "compression": "T64, ZSTD", "description": "vote_batch" }
             }
         },
         "db_kv_queried": {
             "type": "Tuple",
             "description": "Key-value lookups (kv_get, kv_get_any, kv_iter_begin), by database",
             "aliases": {
-                "all": ["scheduler_counts", "tile_timers", "shred_events", "txn_start", "txn_end", "tower", "slot", "leader_slot", "epoch", "tile_stats", "txn_waterfall", "timeline_day", "replay_txn", "timeline_tile_day", "fec_events", "fec_event_archive", "replay_slot_state", "timeline_tile_state_day", "votes", "vote_events", "replay_lthash"]
+                "all": ["scheduler_counts", "tile_timers", "shred_events", "txn_start", "txn_end", "tower", "slot", "leader_slot", "epoch", "tile_stats", "txn_waterfall", "timeline_day", "replay_txn", "timeline_tile_day", "fec_events", "fec_event_archive", "replay_slot_state", "timeline_tile_state_day", "votes", "vote_events", "replay_lthash", "replay_txn_batch", "replay_lthash_batch", "vote_batch"]
             },
             "fields": {
                 "scheduler_counts":        { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "scheduler_counts" },
@@ -228,14 +240,17 @@
                 "timeline_tile_state_day": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "timeline_tile_state_day" },
                 "votes":                   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "votes" },
                 "vote_events":             { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "vote_events" },
-                "replay_lthash":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_lthash" }
+                "replay_lthash":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_lthash" },
+                "replay_txn_batch":        { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_txn_batch" },
+                "replay_lthash_batch":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_lthash_batch" },
+                "vote_batch":              { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "vote_batch" }
             }
         },
         "db_time_series_record_appended": {
             "type": "Tuple",
             "description": "Time-series records appended, by database",
             "aliases": {
-                "all": ["scheduler_counts", "tile_timers", "shred_events", "txn_start", "txn_end", "tower", "slot", "leader_slot", "epoch", "tile_stats", "txn_waterfall", "timeline_day", "replay_txn", "timeline_tile_day", "fec_events", "fec_event_archive", "replay_slot_state", "timeline_tile_state_day", "votes", "vote_events", "replay_lthash"]
+                "all": ["scheduler_counts", "tile_timers", "shred_events", "txn_start", "txn_end", "tower", "slot", "leader_slot", "epoch", "tile_stats", "txn_waterfall", "timeline_day", "replay_txn", "timeline_tile_day", "fec_events", "fec_event_archive", "replay_slot_state", "timeline_tile_state_day", "votes", "vote_events", "replay_lthash", "replay_txn_batch", "replay_lthash_batch", "vote_batch"]
             },
             "fields": {
                 "scheduler_counts":        { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "scheduler_counts" },
@@ -258,14 +273,17 @@
                 "timeline_tile_state_day": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "timeline_tile_state_day" },
                 "votes":                   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "votes" },
                 "vote_events":             { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "vote_events" },
-                "replay_lthash":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_lthash" }
+                "replay_lthash":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_lthash" },
+                "replay_txn_batch":        { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_txn_batch" },
+                "replay_lthash_batch":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_lthash_batch" },
+                "vote_batch":              { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "vote_batch" }
             }
         },
         "db_time_series_scanned": {
             "type": "Tuple",
             "description": "Time-series scans, by database",
             "aliases": {
-                "all": ["scheduler_counts", "tile_timers", "shred_events", "txn_start", "txn_end", "tower", "slot", "leader_slot", "epoch", "tile_stats", "txn_waterfall", "timeline_day", "replay_txn", "timeline_tile_day", "fec_events", "fec_event_archive", "replay_slot_state", "timeline_tile_state_day", "votes", "vote_events", "replay_lthash"]
+                "all": ["scheduler_counts", "tile_timers", "shred_events", "txn_start", "txn_end", "tower", "slot", "leader_slot", "epoch", "tile_stats", "txn_waterfall", "timeline_day", "replay_txn", "timeline_tile_day", "fec_events", "fec_event_archive", "replay_slot_state", "timeline_tile_state_day", "votes", "vote_events", "replay_lthash", "replay_txn_batch", "replay_lthash_batch", "vote_batch"]
             },
             "fields": {
                 "scheduler_counts":        { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "scheduler_counts" },
@@ -288,14 +306,17 @@
                 "timeline_tile_state_day": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "timeline_tile_state_day" },
                 "votes":                   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "votes" },
                 "vote_events":             { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "vote_events" },
-                "replay_lthash":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_lthash" }
+                "replay_lthash":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_lthash" },
+                "replay_txn_batch":        { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_txn_batch" },
+                "replay_lthash_batch":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_lthash_batch" },
+                "vote_batch":              { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "vote_batch" }
             }
         },
         "db_time_series_record_read": {
             "type": "Tuple",
             "description": "Time-series records returned by scans, by database",
             "aliases": {
-                "all": ["scheduler_counts", "tile_timers", "shred_events", "txn_start", "txn_end", "tower", "slot", "leader_slot", "epoch", "tile_stats", "txn_waterfall", "timeline_day", "replay_txn", "timeline_tile_day", "fec_events", "fec_event_archive", "replay_slot_state", "timeline_tile_state_day", "votes", "vote_events", "replay_lthash"]
+                "all": ["scheduler_counts", "tile_timers", "shred_events", "txn_start", "txn_end", "tower", "slot", "leader_slot", "epoch", "tile_stats", "txn_waterfall", "timeline_day", "replay_txn", "timeline_tile_day", "fec_events", "fec_event_archive", "replay_slot_state", "timeline_tile_state_day", "votes", "vote_events", "replay_lthash", "replay_txn_batch", "replay_lthash_batch", "vote_batch"]
             },
             "fields": {
                 "scheduler_counts":        { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "scheduler_counts" },
@@ -318,14 +339,17 @@
                 "timeline_tile_state_day": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "timeline_tile_state_day" },
                 "votes":                   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "votes" },
                 "vote_events":             { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "vote_events" },
-                "replay_lthash":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_lthash" }
+                "replay_lthash":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_lthash" },
+                "replay_txn_batch":        { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_txn_batch" },
+                "replay_lthash_batch":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_lthash_batch" },
+                "vote_batch":              { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "vote_batch" }
             }
         },
         "db_record_evicted": {
             "type": "Tuple",
             "description": "Records evicted from the database, by database",
             "aliases": {
-                "all": ["scheduler_counts", "tile_timers", "shred_events", "txn_start", "txn_end", "tower", "slot", "leader_slot", "epoch", "tile_stats", "txn_waterfall", "timeline_day", "replay_txn", "timeline_tile_day", "fec_events", "fec_event_archive", "replay_slot_state", "timeline_tile_state_day", "votes", "vote_events", "replay_lthash"]
+                "all": ["scheduler_counts", "tile_timers", "shred_events", "txn_start", "txn_end", "tower", "slot", "leader_slot", "epoch", "tile_stats", "txn_waterfall", "timeline_day", "replay_txn", "timeline_tile_day", "fec_events", "fec_event_archive", "replay_slot_state", "timeline_tile_state_day", "votes", "vote_events", "replay_lthash", "replay_txn_batch", "replay_lthash_batch", "vote_batch"]
             },
             "fields": {
                 "scheduler_counts":        { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "scheduler_counts" },
@@ -348,14 +372,17 @@
                 "timeline_tile_state_day": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "timeline_tile_state_day" },
                 "votes":                   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "votes" },
                 "vote_events":             { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "vote_events" },
-                "replay_lthash":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_lthash" }
+                "replay_lthash":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_lthash" },
+                "replay_txn_batch":        { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_txn_batch" },
+                "replay_lthash_batch":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_lthash_batch" },
+                "vote_batch":              { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "vote_batch" }
             }
         },
         "db_eviction_pass_completed": {
             "type": "Tuple",
             "description": "Eviction passes that removed at least one record, by database",
             "aliases": {
-                "all": ["scheduler_counts", "tile_timers", "shred_events", "txn_start", "txn_end", "tower", "slot", "leader_slot", "epoch", "tile_stats", "txn_waterfall", "timeline_day", "replay_txn", "timeline_tile_day", "fec_events", "fec_event_archive", "replay_slot_state", "timeline_tile_state_day", "votes", "vote_events", "replay_lthash"]
+                "all": ["scheduler_counts", "tile_timers", "shred_events", "txn_start", "txn_end", "tower", "slot", "leader_slot", "epoch", "tile_stats", "txn_waterfall", "timeline_day", "replay_txn", "timeline_tile_day", "fec_events", "fec_event_archive", "replay_slot_state", "timeline_tile_state_day", "votes", "vote_events", "replay_lthash", "replay_txn_batch", "replay_lthash_batch", "vote_batch"]
             },
             "fields": {
                 "scheduler_counts":        { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "scheduler_counts" },
@@ -378,14 +405,17 @@
                 "timeline_tile_state_day": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "timeline_tile_state_day" },
                 "votes":                   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "votes" },
                 "vote_events":             { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "vote_events" },
-                "replay_lthash":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_lthash" }
+                "replay_lthash":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_lthash" },
+                "replay_txn_batch":        { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_txn_batch" },
+                "replay_lthash_batch":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_lthash_batch" },
+                "vote_batch":              { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "vote_batch" }
             }
         },
         "db_region_claimed": {
             "type": "Tuple",
             "description": "Regions claimed from the free list, by database",
             "aliases": {
-                "all": ["scheduler_counts", "tile_timers", "shred_events", "txn_start", "txn_end", "tower", "slot", "leader_slot", "epoch", "tile_stats", "txn_waterfall", "timeline_day", "replay_txn", "timeline_tile_day", "fec_events", "fec_event_archive", "replay_slot_state", "timeline_tile_state_day", "votes", "vote_events", "replay_lthash"]
+                "all": ["scheduler_counts", "tile_timers", "shred_events", "txn_start", "txn_end", "tower", "slot", "leader_slot", "epoch", "tile_stats", "txn_waterfall", "timeline_day", "replay_txn", "timeline_tile_day", "fec_events", "fec_event_archive", "replay_slot_state", "timeline_tile_state_day", "votes", "vote_events", "replay_lthash", "replay_txn_batch", "replay_lthash_batch", "vote_batch"]
             },
             "fields": {
                 "scheduler_counts":        { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "scheduler_counts" },
@@ -408,14 +438,17 @@
                 "timeline_tile_state_day": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "timeline_tile_state_day" },
                 "votes":                   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "votes" },
                 "vote_events":             { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "vote_events" },
-                "replay_lthash":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_lthash" }
+                "replay_lthash":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_lthash" },
+                "replay_txn_batch":        { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_txn_batch" },
+                "replay_lthash_batch":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_lthash_batch" },
+                "vote_batch":              { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "vote_batch" }
             }
         },
         "db_region_released": {
             "type": "Tuple",
             "description": "Regions returned to the free list, by database",
             "aliases": {
-                "all": ["scheduler_counts", "tile_timers", "shred_events", "txn_start", "txn_end", "tower", "slot", "leader_slot", "epoch", "tile_stats", "txn_waterfall", "timeline_day", "replay_txn", "timeline_tile_day", "fec_events", "fec_event_archive", "replay_slot_state", "timeline_tile_state_day", "votes", "vote_events", "replay_lthash"]
+                "all": ["scheduler_counts", "tile_timers", "shred_events", "txn_start", "txn_end", "tower", "slot", "leader_slot", "epoch", "tile_stats", "txn_waterfall", "timeline_day", "replay_txn", "timeline_tile_day", "fec_events", "fec_event_archive", "replay_slot_state", "timeline_tile_state_day", "votes", "vote_events", "replay_lthash", "replay_txn_batch", "replay_lthash_batch", "vote_batch"]
             },
             "fields": {
                 "scheduler_counts":        { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "scheduler_counts" },
@@ -438,14 +471,17 @@
                 "timeline_tile_state_day": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "timeline_tile_state_day" },
                 "votes":                   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "votes" },
                 "vote_events":             { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "vote_events" },
-                "replay_lthash":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_lthash" }
+                "replay_lthash":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_lthash" },
+                "replay_txn_batch":        { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_txn_batch" },
+                "replay_lthash_batch":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_lthash_batch" },
+                "vote_batch":              { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "vote_batch" }
             }
         },
         "db_record_dropped": {
             "type": "Tuple",
             "description": "Records dropped because the database was full (MAP_FULL) or the KV index budget was exhausted (RING_FULL), by database",
             "aliases": {
-                "all": ["scheduler_counts", "tile_timers", "shred_events", "txn_start", "txn_end", "tower", "slot", "leader_slot", "epoch", "tile_stats", "txn_waterfall", "timeline_day", "replay_txn", "timeline_tile_day", "fec_events", "fec_event_archive", "replay_slot_state", "timeline_tile_state_day", "votes", "vote_events", "replay_lthash"]
+                "all": ["scheduler_counts", "tile_timers", "shred_events", "txn_start", "txn_end", "tower", "slot", "leader_slot", "epoch", "tile_stats", "txn_waterfall", "timeline_day", "replay_txn", "timeline_tile_day", "fec_events", "fec_event_archive", "replay_slot_state", "timeline_tile_state_day", "votes", "vote_events", "replay_lthash", "replay_txn_batch", "replay_lthash_batch", "vote_batch"]
             },
             "fields": {
                 "scheduler_counts":        { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "scheduler_counts" },
@@ -468,14 +504,17 @@
                 "timeline_tile_state_day": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "timeline_tile_state_day" },
                 "votes":                   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "votes" },
                 "vote_events":             { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "vote_events" },
-                "replay_lthash":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_lthash" }
+                "replay_lthash":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_lthash" },
+                "replay_txn_batch":        { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_txn_batch" },
+                "replay_lthash_batch":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_lthash_batch" },
+                "vote_batch":              { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "vote_batch" }
             }
         },
         "db_forced_evict_write_completed": {
             "type": "Tuple",
             "description": "Writes that evicted records before succeeding, by database",
             "aliases": {
-                "all": ["scheduler_counts", "tile_timers", "shred_events", "txn_start", "txn_end", "tower", "slot", "leader_slot", "epoch", "tile_stats", "txn_waterfall", "timeline_day", "replay_txn", "timeline_tile_day", "fec_events", "fec_event_archive", "replay_slot_state", "timeline_tile_state_day", "votes", "vote_events", "replay_lthash"]
+                "all": ["scheduler_counts", "tile_timers", "shred_events", "txn_start", "txn_end", "tower", "slot", "leader_slot", "epoch", "tile_stats", "txn_waterfall", "timeline_day", "replay_txn", "timeline_tile_day", "fec_events", "fec_event_archive", "replay_slot_state", "timeline_tile_state_day", "votes", "vote_events", "replay_lthash", "replay_txn_batch", "replay_lthash_batch", "vote_batch"]
             },
             "fields": {
                 "scheduler_counts":        { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "scheduler_counts" },
@@ -498,7 +537,10 @@
                 "timeline_tile_state_day": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "timeline_tile_state_day" },
                 "votes":                   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "votes" },
                 "vote_events":             { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "vote_events" },
-                "replay_lthash":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_lthash" }
+                "replay_lthash":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_lthash" },
+                "replay_txn_batch":        { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_txn_batch" },
+                "replay_lthash_batch":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_lthash_batch" },
+                "vote_batch":              { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "vote_batch" }
             }
         }
     }

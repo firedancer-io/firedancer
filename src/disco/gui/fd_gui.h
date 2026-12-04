@@ -171,6 +171,19 @@ typedef struct fd_gui_rate_entry fd_gui_rate_entry_t;
 #define FD_GUI_VOTE_STATE_VOTING     (1)
 #define FD_GUI_VOTE_STATE_DELINQUENT (2)
 
+/* Transaction/LtHash batching: merge per-tile intervals separated by
+   <= FD_GUI_TXN_BATCH_GAP_NS up to MAX_TXN / SPAN_MAX_NS; flush after
+   IDLE_NS. */
+#define FD_GUI_TXN_BATCH_MAX_TXN              (128UL)
+#define FD_GUI_TXN_BATCH_GAP_NS               (20000000L)
+#define FD_GUI_TXN_BATCH_IDLE_NS              (2L*FD_GUI_TXN_BATCH_GAP_NS)
+#define FD_GUI_TXN_BATCH_SPAN_MAX_NS          (100000000L)
+#define FD_GUI_TXN_BATCH_TILE_MAX             (64UL)
+#define FD_GUI_TXN_BATCH_LANE_EXEC            (0UL)
+#define FD_GUI_TXN_BATCH_LANE_SIGVERIFY       (1UL)
+#define FD_GUI_TXN_BATCH_LANE_LEADER          (2UL)
+#define FD_GUI_TXN_BATCH_LANE_CNT             (3UL)
+
 /* Timeline rows are inserted after their timestamps (votes up to this
    much before, for clock skew).  Queries find a row only if it was
    inserted within this long after its timestamp. */
@@ -189,6 +202,7 @@ typedef struct fd_gui_rate_entry fd_gui_rate_entry_t;
 #define FD_GUI_TIMELINE_QUERY_SLOT_MAX         (65536UL)
 #define FD_GUI_TIMELINE_QUERY_EVENT_MAX        (65536UL)
 #define FD_GUI_TIMELINE_QUERY_VOTE_MAX         (262144UL)
+#define FD_GUI_TIMELINE_QUERY_VOTE_OPEN_MAX    (131072UL)
 /* query_tile_states: slot state and lthash rows, and intervals (up to
    four stages and a sigverify per txn, one per slot state or lthash
    task). */
@@ -457,6 +471,18 @@ fd_gui_timeline_vote_lat_add( fd_gui_timeline_day_t * day,
 #define FD_GUI_TILE_STATE_SLOT_FINISH          (9UL)
 #define FD_GUI_TILE_STATE_LTHASH               (10UL)
 #define FD_GUI_TILE_STATE_CNT                  (11UL)
+#define FD_GUI_TILE_STATE_SIGVERIFY_BATCH      (11UL)
+#define FD_GUI_TILE_STATE_LOAD_BATCH           (12UL)
+#define FD_GUI_TILE_STATE_VALID_BATCH          (13UL)
+#define FD_GUI_TILE_STATE_EXEC_BATCH           (14UL)
+#define FD_GUI_TILE_STATE_POST_EXEC_BATCH      (15UL)
+#define FD_GUI_TILE_STATE_LTHASH_BATCH         (16UL)
+#define FD_GUI_TILE_STATE_BATCH_OFF            (10UL) /* batch state - txn state */
+
+FD_STATIC_ASSERT( FD_GUI_TILE_STATE_SIGVERIFY_BATCH==FD_GUI_TILE_STATE_SIGVERIFY   +FD_GUI_TILE_STATE_BATCH_OFF, batch_state_map );
+FD_STATIC_ASSERT( FD_GUI_TILE_STATE_LOAD_BATCH     ==FD_GUI_TILE_STATE_LOADING     +FD_GUI_TILE_STATE_BATCH_OFF, batch_state_map );
+FD_STATIC_ASSERT( FD_GUI_TILE_STATE_POST_EXEC_BATCH==FD_GUI_TILE_STATE_POST_EXECUTE+FD_GUI_TILE_STATE_BATCH_OFF, batch_state_map );
+FD_STATIC_ASSERT( FD_GUI_TILE_STATE_LTHASH_BATCH<=UCHAR_MAX, batch_state_fits );
 /* Tile state positions: execrp tiles by kind id, then the replay tile. */
 #define FD_GUI_TILE_STATE_POS_CNT (FD_SCHED_MAX_EXEC_TILE_CNT+1UL)
 
@@ -496,6 +522,20 @@ struct fd_gui_store_replay_lthash {
 };
 typedef struct fd_gui_store_replay_lthash fd_gui_store_replay_lthash_t;
 
+#define FD_GUI_LTHASH_BATCH_IDLE_NS (2L*FD_GUI_TXN_BATCH_GAP_NS)
+
+struct fd_gui_store_replay_lthash_batch {
+  long   insert_time_ns;
+  long   start_ns;
+  long   end_ns;
+  ulong  slot;
+  uint   acct_cnt;
+  ushort exec_idx;
+  uchar  task_cnt;
+  uchar  _pad;
+};
+typedef struct fd_gui_store_replay_lthash_batch fd_gui_store_replay_lthash_batch_t;
+
 
 /* Shared row for FD_GUI_HIST_VOTES (votes) and FD_GUI_HIST_VOTE_EVENTS
    (per-slot markers: certs, own casts/acks, ParentReady).  stake,
@@ -524,15 +564,31 @@ typedef struct fd_gui_store_replay_lthash fd_gui_store_replay_lthash_t;
 #define FD_GUI_VOTE_EVENT_CAST         (10U)
 #define FD_GUI_VOTE_EVENT_ACK          (15U)
 #define FD_GUI_VOTE_EVENT_PARENT_READY (20U)
-#define FD_GUI_VOTE_EVENT_CNT          (21U)
-
-/* fd_gui_vote_event_has_stake returns whether rows of event carry
-   stake (votes, not markers). */
+#define FD_GUI_VOTE_EVENT_BATCH        (21U) /* +FD_VOTE_KIND_* */
+#define FD_GUI_VOTE_EVENT_CNT          (26U)
 
 static inline int
 fd_gui_vote_event_has_stake( uint event ) {
-  return event<FD_GUI_VOTE_EVENT_CERT;
+  return event<FD_GUI_VOTE_EVENT_CERT || ( event>=FD_GUI_VOTE_EVENT_BATCH && event<FD_GUI_VOTE_EVENT_CNT );
 }
+
+/* Vote batching: simplify per-(slot, kind) cumulative stake curves via
+   Douglas-Peucker within (EPS_TS_NS, EPS_STAKE_BPS); flush on eviction,
+   full buffer, IDLE_NS idle, or AGE_NS age. */
+
+#define FD_GUI_VOTE_BATCH_PTS_MAX         (4096UL)
+#define FD_GUI_VOTE_BATCH_IDLE_NS         (200L*1000L*1000L)
+#define FD_GUI_VOTE_BATCH_AGE_NS          (800L*1000L*1000L)
+#define FD_GUI_VOTE_BATCH_SCAN_MARGIN_NS  (FD_GUI_TIMELINE_SCAN_MARGIN_NS+FD_GUI_VOTE_BATCH_AGE_NS+FD_GUI_VOTE_BATCH_IDLE_NS)
+#define FD_GUI_VOTE_BATCH_EPS_TS_NS       (20L*1000L*1000L)
+#define FD_GUI_VOTE_BATCH_EPS_STAKE_BPS   (100UL)
+
+struct fd_gui_vote_batch_pt {
+  long  ts_ns;
+  ulong stake;
+  ulong kind; /* FD_VOTE_KIND_* */
+};
+typedef struct fd_gui_vote_batch_pt fd_gui_vote_batch_pt_t;
 
 struct fd_gui_store_vote {
   long  insert_time_ns;
@@ -1168,6 +1224,33 @@ fd_gui_store_replay_txn_revenue( fd_gui_store_replay_txn_t const * rec,
   *tips     = tips_paid ? rec->tips            : 0UL;
 }
 
+struct fd_gui_store_replay_txn_batch {
+  long  insert_time_ns;
+  long  completion_time_ns;
+  ulong slot;
+  ulong batch_idx;
+  ulong txn_idx;
+  ulong txn_exec_idx;
+  ulong txn_sigverify_exec_idx;
+  long  sigverify_start_ns;
+  long  sigverify_end_ns;
+  long  load_start_ns;
+  long  check_start_ns;
+  long  exec_start_ns;
+  long  commit_start_ns;
+  long  commit_end_ns;
+  uint  error_code; /* mode of exec members; ties pick smallest */
+  uchar exec_txn_cnt;
+  uchar sigverify_txn_cnt;
+  uchar is_leader;
+  ulong sigverify_txn_idx;
+  ulong txn_fees;
+  ulong prio_fees;
+  ulong tips;
+};
+typedef struct fd_gui_store_replay_txn_batch fd_gui_store_replay_txn_batch_t;
+FD_STATIC_ASSERT( FD_GUI_TXN_BATCH_MAX_TXN<=UCHAR_MAX, txn_batch_cnt_fits );
+
 
 struct fd_gui_slot_txn_join {
   fd_gui_store_txn_start_t const * start;
@@ -1638,17 +1721,37 @@ struct fd_gui_timeline_state_entry {
 };
 typedef struct fd_gui_timeline_state_entry fd_gui_timeline_state_entry_t;
 
+struct fd_gui_txn_batch_open {
+  fd_gui_store_replay_txn_batch_t r;
+  long                            first_lo;
+  uint                            present;
+  ulong                           dur[ 4 ];
+  union {
+    uint codes[ FD_GUI_TXN_BATCH_MAX_TXN ];
+    struct {
+      ulong cnt;
+      long  lo[ FD_GUI_TXN_BATCH_MAX_TXN ];
+      long  hi[ FD_GUI_TXN_BATCH_MAX_TXN ];
+    } sv;
+  };
+};
+typedef struct fd_gui_txn_batch_open fd_gui_txn_batch_open_t;
+
 /* Workspace for timeline queries.  The GUI tile is single threaded and
    each user runs to completion, so the members alias. */
 
 union fd_gui_timeline_scratch {
   fd_gui_shred_event_t                    events     [ FD_GUI_TIMELINE_QUERY_SHRED_MAX ];
   fd_gui_store_replay_txn_t const *       txns       [ FD_GUI_TIMELINE_QUERY_TXN_MAX ];
+  fd_gui_store_replay_txn_batch_t const * txn_batches[ FD_GUI_TIMELINE_QUERY_TXN_MAX ];
   fd_gui_timeline_query_slot_t            slots      [ FD_GUI_TIMELINE_QUERY_SLOT_MAX ];
   fd_gui_timeline_query_event_t           slot_events[ FD_GUI_TIMELINE_QUERY_EVENT_MAX ];
   fd_gui_timeline_query_bucket_t          buckets    [ FD_GUI_TIMELINE_QUERY_MAX_BUCKETS ];
   struct { uint sum; uint cnt; }          cpu        [ FD_GUI_TIMELINE_QUERY_MAX_BUCKETS ];
-  fd_gui_store_vote_t const *             votes      [ FD_GUI_TIMELINE_QUERY_VOTE_MAX ];
+  struct {
+    fd_gui_store_vote_t const * rows[ FD_GUI_TIMELINE_QUERY_VOTE_MAX ];
+    fd_gui_store_vote_t         open[ FD_GUI_TIMELINE_QUERY_VOTE_OPEN_MAX ];
+  } votes;
   struct { ulong ns[ FD_GUI_TILE_STATE_CNT ]; int have; } agg_tile_states[ FD_GUI_TIMELINE_QUERY_MAX_BUCKETS ];
   struct {
     void const *                  rows[ FD_GUI_TIMELINE_QUERY_TXN_MAX+FD_GUI_TIMELINE_QUERY_SLOT_STATE_MAX+FD_GUI_TIMELINE_QUERY_LTHASH_MAX ];
@@ -1694,6 +1797,11 @@ struct fd_gui {
     ulong exec_cnt;
     ulong pos_cnt;
     ulong topo_idx[ FD_GUI_TILE_STATE_POS_CNT ];
+    fd_gui_store_replay_lthash_batch_t lthash_open[ FD_SCHED_MAX_EXEC_TILE_CNT ];
+    long                               lthash_first_lo[ FD_SCHED_MAX_EXEC_TILE_CNT ];
+    fd_gui_txn_batch_open_t txn_open[ FD_GUI_TXN_BATCH_LANE_CNT ][ FD_GUI_TXN_BATCH_TILE_MAX ];
+    ulong                   txn_batch_seq;
+    long                    txn_flush_ns;
   } tile_state;
 
   /* Markers already recorded for recent slots, indexed by
@@ -1712,19 +1820,27 @@ struct fd_gui {
       long  ts_ns;
     } parent_ready[ FD_GUI_VOTE_SLOT_CNT ];
     ulong lat_missing_cnt; /* certs not sampled: no ParentReady or slot duration for the window, or arrival before the slot start */
-    /* Stake line entry per recent slot, indexed by
-       slot%FD_GUI_VOTE_SLOT_CNT (see FD_GUI_VOTE_STAKE_NOTAR). */
     struct {
-      ulong slot;        /* ULONG_MAX if unused */
-      long  slot_ts;     /* vote timestamp of the slot's first vote (stake line bucket) */
-      ulong total_stake; /* of the latest vote */
-    } stake[ FD_GUI_VOTE_SLOT_CNT ];
-    /* Running stake total per kind of the votes counted for a recent
-       slot, indexed by slot%FD_GUI_VOTE_CUM_SLOT_CNT. */
+      ulong                  slot;
+      ulong                  total_stake;
+      long                   first_ns;
+      long                   last_ns;
+      long                   slot_ts;
+      long                   ts_lo;
+      long                   ts_hi;
+      ulong                  pt_cnt;
+      fd_gui_vote_batch_pt_t pt[ FD_GUI_VOTE_BATCH_PTS_MAX ];
+    } batch[ FD_GUI_VOTE_SLOT_CNT ];
+    long batch_flush_ns;
     struct {
-      ulong slot; /* ULONG_MAX if unused */
+      ulong slot;
       ulong stake[ FD_GUI_VOTE_KIND_CNT ];
     } cum[ FD_GUI_VOTE_CUM_SLOT_CNT ];
+    ulong batch_late_cnt;
+    ulong batch_cum  [ FD_GUI_VOTE_BATCH_PTS_MAX ];
+    ulong batch_stack[ 2UL*FD_GUI_VOTE_BATCH_PTS_MAX ];
+    uchar batch_keep [ FD_GUI_VOTE_BATCH_PTS_MAX ];
+    fd_gui_store_vote_t batch_rows[ FD_GUI_VOTE_BATCH_PTS_MAX ];
   } votes;
 
   ulong leader_begin_slot;
@@ -1934,6 +2050,18 @@ fd_gui_lthash_record( fd_gui_t * gui,
                       long       end_ns,
                       long       now );
 
+void
+fd_gui_lthash_batch_flush( fd_gui_t * gui,
+                           long       now );
+
+void
+fd_gui_txn_batch_add( fd_gui_t *                        gui,
+                      fd_gui_store_replay_txn_t const * rec );
+
+void
+fd_gui_txn_batch_flush( fd_gui_t * gui,
+                        long       now );
+
 /* fd_gui_handle_votor_gui records a votor_gui frag of rec_cnt records
    for the Votes track (see fd_gui_store_vote_t).  fd_gui_handle_vote_event
    records marker event (FD_GUI_VOTE_EVENT_*) of slot at votor time
@@ -1960,6 +2088,22 @@ fd_gui_handle_vote_event( fd_gui_t * gui,
                           uint       event,
                           long       ts_ns,
                           long       now );
+
+int
+fd_gui_vote_batch_collect_open( fd_gui_t *                   gui,
+                                fd_gui_store_vote_t const ** rows,
+                                ulong *                      n,
+                                ulong                        max,
+                                fd_gui_store_vote_t *        open,
+                                ulong *                      open_n,
+                                ulong                        open_max,
+                                long                         start,
+                                long                         end );
+
+void
+fd_gui_vote_batch_flush( fd_gui_t * gui,
+                         long       now,
+                         int        force );
 
 /* fd_gui_timeline_handle_fec adds the shred counts of one completed FEC
    set to the calendar-day aggregates.  It ignores invalid input. */

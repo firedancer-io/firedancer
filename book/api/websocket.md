@@ -2985,11 +2985,16 @@ timestamps are ordered. Whether a slot was skipped comes from
 |-------------|----------|-------------|
 | start_ns    | `string` | Inclusive lower bound, using the timestamp rules above |
 | end_ns      | `string` | Exclusive upper bound |
-| granularity | `string` | `txn`. Required |
+| granularity | `string` | Either `txn` or `txn_batch`. Required |
 
 Returns the states of each replay tile that end in `[start_ns, end_ns)`.
 Each state is returned whole, so a tile's first state may start before
 `start_ns`. Time between a tile's returned states is `Idle`.
+
+At `txn_batch` granularity, adjacent transactions and LtHash tasks on
+the same tile are merged into batch states (`11` - `16`), and every
+non-idle segment is reported via `slot_state_*` (`txn_*` and `lthash_*`
+are empty).
 
 | state | name               |
 |-------|--------------------|
@@ -3004,6 +3009,12 @@ Each state is returned whole, so a tile's first state may start before
 | 8     | BlockedOnNetwork   |
 | 9     | SlotFinish         |
 | 10    | Lthash             |
+| 11    | SigverifyBatch     |
+| 12    | LoadingBatch       |
+| 13    | ValidateBatch      |
+| 14    | ExecuteBatch       |
+| 15    | PostExecuteBatch   |
+| 16    | LthashBatch        |
 
 The response is chunked (see [Chunked responses](#chunked-responses));
 each chunk holds the fields below other than `granularity` and
@@ -3012,7 +3023,7 @@ each chunk holds the fields below other than `granularity` and
 **`TimelineTileStates`**
 | field              | type               | description |
 |--------------------|--------------------|-------------|
-| granularity        | `string`           | Echoes `txn` |
+| granularity        | `string`           | Echoes `txn` or `txn_batch` |
 | available_start_ns | `string\|null`     | Inclusive start of retained transaction history |
 | available_end_ns   | `string\|null`     | Exclusive completeness edge for the selected transaction history |
 | start_ts           | `string`           | Equals the chunk's start; reference for `tile_start_ts_delta` |
@@ -3164,7 +3175,7 @@ have gaps.
 |-------------|----------|-------------|
 | start_ns    | `string` | Inclusive lower bound, using the timestamp rules above |
 | end_ns      | `string` | Exclusive upper bound |
-| granularity | `string` | `txn`. Required |
+| granularity | `string` | Either `txn` or `txn_batch`. Required |
 
 Returns what each transaction that completed in the window paid,
 selected like `query_txn_meta`. Rows that paid nothing are omitted.
@@ -3180,7 +3191,7 @@ each chunk holds the fields below other than `granularity` and
 **`TimelineRevenue`**
 | field              | type           | description |
 |--------------------|----------------|-------------|
-| granularity        | `string`       | Echoes `txn` |
+| granularity        | `string`       | Echoes `txn` or `txn_batch` |
 | available_start_ns | `string\|null` | Inclusive start of retained history |
 | available_end_ns   | `string\|null` | Exclusive completeness edge for the selected history |
 | reference_slot     | `number\|null` | Smallest slot in the response |
@@ -3192,7 +3203,7 @@ each chunk holds the fields below other than `granularity` and
 | txn_fees           | `string[]`     | Per row, base transaction fees paid, in lamports |
 | prio_fees          | `string[]`     | Per row, priority fees paid, in lamports |
 | tips               | `string[]`     | Per row, tips paid, in lamports |
-| txn_cnt            | `number[]`     | Per row, the number of transactions (always 1) |
+| txn_cnt            | `number[]`     | Per row, the number of transactions (1 for `txn`, batch size for `txn_batch`) |
 
 ::: details Example
 
@@ -3318,18 +3329,21 @@ request window, ordered by slot.
 |-------------|----------|-------------|
 | start_ns    | `string` | Inclusive lower bound, using the timestamp rules above |
 | end_ns      | `string` | Exclusive upper bound |
-| granularity | `string` | `vote`. Required |
+| granularity | `string` | Either `vote` or `vote_batch`. Required |
 
 Returns Alpenglow vote activity in the window, one row per event,
-ordered by timestamp:
+ordered by timestamp. At `vote_batch` granularity, each `(slot, kind)`
+cumulative stake curve is simplified into breakpoints (events `21` - `25`)
+and returned alongside markers (`5` - `20`):
 
 | event   | meaning |
 |---------|---------|
-| 0 - 4   | Votes of kind `event` (0 notar, 1 finalize, 2 skip, 3 notar fallback, 4 skip fallback) counted by this validator's votor, including its own; the only rows with `stake` |
+| 0 - 4   | Votes of kind `event` (0 notar, 1 finalize, 2 skip, 3 notar fallback, 4 skip fallback) counted by this validator's votor, including its own (`vote` granularity) |
 | 5 - 9   | A certificate of kind `event - 5` (0 finalize, 1 fast finalize, 2 notar, 3 notar fallback, 4 skip) was created or accepted |
 | 10 - 14 | This validator broadcast its vote of kind `event - 10` |
 | 15 - 19 | The reward leader acknowledged this validator's reward vote of kind `event - 15` (notar and skip only) |
 | 20      | The leader window starting at the slot became ParentReady |
+| 21 - 25 | Simplified vote-batch breakpoint of kind `event - 21` (`vote_batch` granularity) |
 
 Rows 5 - 20 are markers, at most one of each per slot.
 
@@ -3346,7 +3360,7 @@ have empty arrays and `null` reference fields.
 **`TimelineVotes`**
 | field              | type                | description |
 |--------------------|---------------------|-------------|
-| granularity        | `string`            | Echoes `vote` |
+| granularity        | `string`            | Echoes `vote` or `vote_batch` |
 | available_start_ns | `string\|null`      | Inclusive beginning of retained votes |
 | available_end_ns   | `string\|null`      | Exclusive completeness edge for retained votes |
 | reference_slot     | `number\|null`      | Lowest slot in the response |
@@ -3432,6 +3446,10 @@ Event kinds 1 to 4 are reserved.
 | event              | `number[]`     | Per row, event kind from the table above |
 | slot               | `number[]`     | Per row, effective slot number |
 | ts                 | `string[]`     | Per row, UNIX nanosecond event timestamp |
+| identity_result    | `string[]`     | Per identity event (1 - 4), outcome text (currently always empty) |
+| identity_from      | `string[]`     | Per identity event (1 - 4), previous identity pubkey (currently always empty) |
+| identity_to        | `string[]`     | Per identity event (1 - 4), new identity pubkey (currently always empty) |
+| identity_notes     | `string[]`     | Per identity event (1 - 4), notes text (currently always empty) |
 
 ::: details Example
 
@@ -3457,7 +3475,11 @@ Event kinds 1 to 4 are reserved.
         "available_end_ns": "1739660000000000000",
         "event": [0, 5, 0],
         "slot": [289245044, 289245100, 289245448],
-        "ts": ["1739657041588242791", "1739657064120000000", "1739657203188242791"]
+        "ts": ["1739657041588242791", "1739657064120000000", "1739657203188242791"],
+        "identity_result": [],
+        "identity_from": [],
+        "identity_to": [],
+        "identity_notes": []
     }
 }
 ```
