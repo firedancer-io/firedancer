@@ -112,13 +112,15 @@ test_load_balance( void ) {
   FD_TEST( before_frag( ctx, IN_IDX_BUNDLE, 0UL, 1UL )==0 );
   FD_TEST( before_frag( ctx, IN_IDX_BUNDLE, 1UL, 1UL )==0 );
 
-  /* Tile 0 should load balance other traffic */
+  /* Tile 0 should load balance other bundle traffic */
   FD_TEST( before_frag( ctx, IN_IDX_BUNDLE, 0UL, 0UL )==0 );
   FD_TEST( before_frag( ctx, IN_IDX_BUNDLE, 1UL, 0UL )==1 );
   FD_TEST( before_frag( ctx, IN_IDX_BUNDLE, 2UL, 0UL )==1 );
+
+  /* QUIC publishes to a ring per verify tile, all of it is ours */
   FD_TEST( before_frag( ctx, IN_IDX_QUIC,   0UL, 0UL )==0 );
-  FD_TEST( before_frag( ctx, IN_IDX_QUIC,   1UL, 0UL )==1 );
-  FD_TEST( before_frag( ctx, IN_IDX_QUIC,   2UL, 0UL )==1 );
+  FD_TEST( before_frag( ctx, IN_IDX_QUIC,   1UL, 0UL )==0 );
+  FD_TEST( before_frag( ctx, IN_IDX_QUIC,   2UL, 0UL )==0 );
 }
 
 /* Batching tests: transactions go through the frag callbacks as the

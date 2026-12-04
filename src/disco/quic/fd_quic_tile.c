@@ -13,8 +13,8 @@
 #include <fcntl.h>
 #include <sys/random.h>
 
-#define OUT_IDX_VERIFY 0
-#define OUT_IDX_NET    1
+#define OUT_IDX_NET    0
+#define OUT_IDX_VERIFY 1 /* first of verify_cnt quic_verify rings */
 
 #define FD_QUIC_KEYLOG_FLUSH_INTERVAL_NS ((long)100e6)
 
@@ -28,6 +28,10 @@
    defragment multi-packet TPU streams coming in from QUIC, such that
    each frag_meta refers to a complete txn.  This requires the dcache
    mtu to be at least that of the largest allowed serialized txn size.
+
+   Each QUIC tile has one quic_verify ring (mcache) per verify tile, all
+   on the one tpu_reasm dcache, and publishes each txn to the next ring
+   round robin.  A verify tile reads only its own rings.
 
    QUIC tiles don't service network devices directly, but rely on net
    tiles to send and receive packets.  An arbitrary number of QUIC tiles
@@ -59,15 +63,25 @@ scratch_align( void ) {
 
 static inline ulong
 scratch_footprint( fd_topo_tile_t const * tile ) {
-  ulong out_depth = tile->quic.out_depth;
-  ulong reasm_max = tile->quic.reasm_cnt;
+  ulong out_depth  = tile->quic.out_depth;
+  ulong verify_cnt = tile->out_cnt-OUT_IDX_VERIFY;
+  ulong reasm_max  = tile->quic.reasm_cnt;
 
   fd_quic_limits_t limits = quic_limits( tile ); /* May FD_LOG_ERR */
   ulong            l      = FD_LAYOUT_INIT;
-  l = FD_LAYOUT_APPEND( l, alignof( fd_quic_ctx_t ), sizeof( fd_quic_ctx_t )                        );
-  l = FD_LAYOUT_APPEND( l, fd_quic_align(),          fd_quic_footprint( &limits )                   );
-  l = FD_LAYOUT_APPEND( l, fd_tpu_reasm_align(),     fd_tpu_reasm_footprint( out_depth, reasm_max ) );
+  l = FD_LAYOUT_APPEND( l, alignof( fd_quic_ctx_t ), sizeof( fd_quic_ctx_t )                                    );
+  l = FD_LAYOUT_APPEND( l, fd_quic_align(),          fd_quic_footprint( &limits )                               );
+  l = FD_LAYOUT_APPEND( l, fd_tpu_reasm_align(),     fd_tpu_reasm_footprint( out_depth, verify_cnt, reasm_max ) );
   return FD_LAYOUT_FINI( l, scratch_align() );
+}
+
+/* verify_advance completes a publish to the current verify ring and
+   moves on to the next one. */
+
+static inline void
+verify_advance( fd_quic_ctx_t * ctx ) {
+  fd_stem_advance( ctx->stem, OUT_IDX_VERIFY+ctx->verify_ring );
+  ctx->verify_ring = fd_ulong_if( ctx->verify_ring+1UL==ctx->verify_cnt, 0UL, ctx->verify_ring+1UL );
 }
 
 /* reasm_evict_tail updates metrics for the reassembly about to be
@@ -110,14 +124,15 @@ legacy_stream_notify( fd_quic_ctx_t * ctx,
   long                tspub    = ctx->now;
   fd_tpu_reasm_t *    reasm    = ctx->reasm;
   fd_stem_context_t * stem     = ctx->stem;
-  fd_frag_meta_t *    mcache   = stem->mcaches[0];
+  ulong               ring     = ctx->verify_ring;
+  fd_frag_meta_t *    mcache   = stem->mcaches[ OUT_IDX_VERIFY+ring ];
   void *              base     = ctx->verify_out_mem;
-  ulong               seq      = stem->seqs[0];
+  ulong               seq      = stem->seqs[ OUT_IDX_VERIFY+ring ];
 
   reasm_evict_tail( ctx );
-  int err = fd_tpu_reasm_publish_fast( reasm, packet, packet_sz, mcache, base, seq, tspub, ipv4, FD_TXN_M_TPU_SOURCE_UDP );
+  int err = fd_tpu_reasm_publish_fast( reasm, packet, packet_sz, ring, mcache, base, seq, tspub, ipv4, FD_TXN_M_TPU_SOURCE_UDP );
   if( FD_LIKELY( err==FD_TPU_REASM_SUCCESS ) ) {
-    fd_stem_advance( stem, 0UL );
+    verify_advance( ctx );
     ctx->metrics.txns_received_udp++;
   }
 }
@@ -321,9 +336,10 @@ quic_stream_rx( fd_quic_conn_t * conn,
   fd_tpu_reasm_t *    reasm    = ctx->reasm;
   ulong               conn_uid = fd_quic_conn_uid( conn );
   fd_stem_context_t * stem     = ctx->stem;
-  fd_frag_meta_t *    mcache   = stem->mcaches[0];
+  ulong               ring     = ctx->verify_ring;
+  fd_frag_meta_t *    mcache   = stem->mcaches[ OUT_IDX_VERIFY+ring ];
   void *              base     = ctx->verify_out_mem;
-  ulong               seq      = stem->seqs[0];
+  ulong               seq      = stem->seqs[ OUT_IDX_VERIFY+ring ];
 
   int oversz = offset+data_sz > FD_TPU_MTU;
 
@@ -338,9 +354,9 @@ quic_stream_rx( fd_quic_conn_t * conn,
       return FD_QUIC_SUCCESS; /* drop */
     }
     reasm_evict_tail( ctx );
-    int err = fd_tpu_reasm_publish_fast( reasm, data, data_sz, mcache, base, seq, tspub, conn->peer->ip_addr, FD_TXN_M_TPU_SOURCE_QUIC );
+    int err = fd_tpu_reasm_publish_fast( reasm, data, data_sz, ring, mcache, base, seq, tspub, conn->peer->ip_addr, FD_TXN_M_TPU_SOURCE_QUIC );
     if( FD_LIKELY( err==FD_TPU_REASM_SUCCESS ) ) {
-      fd_stem_advance( stem, 0UL );
+      verify_advance( ctx );
       ctx->metrics.txns_received_quic_fast++;
     }
     return FD_QUIC_SUCCESS;
@@ -392,14 +408,14 @@ quic_stream_rx( fd_quic_conn_t * conn,
       conn->srx->rx_streams_active--;
       return FD_QUIC_SUCCESS; /* ignore */
     }
-    int pub_err = fd_tpu_reasm_publish( reasm, slot, mcache, base, seq, tspub, conn->peer->ip_addr, FD_TXN_M_TPU_SOURCE_QUIC );
+    int pub_err = fd_tpu_reasm_publish( reasm, slot, ring, mcache, base, seq, tspub, conn->peer->ip_addr, FD_TXN_M_TPU_SOURCE_QUIC );
     if( FD_UNLIKELY( pub_err!=FD_TPU_REASM_SUCCESS ) ) return FD_QUIC_SUCCESS; /* unreachable */
     ulong * rcv_cnt = (offset==0UL && fin) ? &ctx->metrics.txns_received_quic_fast : &ctx->metrics.txns_received_quic_frag;
     (*rcv_cnt)++;
     ctx->metrics.reasm_active--;
     conn->srx->rx_streams_active--;
 
-    fd_stem_advance( stem, 0UL );
+    verify_advance( ctx );
   }
 
   return FD_QUIC_SUCCESS;
@@ -541,18 +557,24 @@ unprivileged_init( fd_topo_t const *      topo,
     FD_LOG_ERR(( "quic tile has no input links" ));
   }
 
-  if( FD_UNLIKELY( tile->out_cnt!=2UL ||
-                   strcmp( topo->links[ tile->out_link_id[ OUT_IDX_VERIFY ] ].name, "quic_verify" ) ||
-                   strcmp( topo->links[ tile->out_link_id[ OUT_IDX_NET    ] ].name, "quic_net" ) ) )
-    FD_LOG_ERR(( "quic tile has none or unexpected output links %lu %s %s",
-                 tile->out_cnt, topo->links[ tile->out_link_id[ 0 ] ].name, topo->links[ tile->out_link_id[ 1 ] ].name ));
+  if( FD_UNLIKELY( tile->out_cnt<=OUT_IDX_VERIFY ||
+                   strcmp( topo->links[ tile->out_link_id[ OUT_IDX_NET ] ].name, "quic_net" ) ) )
+    FD_LOG_ERR(( "quic tile has none or unexpected output links %lu %s",
+                 tile->out_cnt, topo->links[ tile->out_link_id[ 0 ] ].name ));
 
-  ulong out_depth = topo->links[ tile->out_link_id[ 0 ] ].depth;
-  if( FD_UNLIKELY( tile->quic.out_depth != out_depth ) )
-    FD_LOG_ERR(( "tile->quic.out_depth (%u) does not match quic_verify link depth (%lu)",
-                 tile->quic.out_depth, out_depth ));
+  /* The verify rings all expose slots of one tpu_reasm dcache */
+  ulong                  out_depth  = tile->quic.out_depth;
+  ulong                  verify_cnt = tile->out_cnt-OUT_IDX_VERIFY;
+  fd_topo_link_t const * verify_out = &topo->links[ tile->out_link_id[ OUT_IDX_VERIFY ] ];
+  for( ulong i=OUT_IDX_VERIFY; i<tile->out_cnt; i++ ) {
+    fd_topo_link_t const * link = &topo->links[ tile->out_link_id[ i ] ];
+    if( FD_UNLIKELY( strcmp( link->name, "quic_verify" ) ) ) FD_LOG_ERR(( "unexpected output link %s", link->name ));
+    if( FD_UNLIKELY( link->depth!=out_depth ) )
+      FD_LOG_ERR(( "tile->quic.out_depth (%lu) does not match quic_verify link depth (%lu)", out_depth, link->depth ));
+    if( FD_UNLIKELY( link->dcache_obj_id!=verify_out->dcache_obj_id ) ) FD_LOG_ERR(( "quic_verify links do not share a dcache" ));
+  }
 
-  void * txn_dcache = topo->links[ tile->out_link_id[ 0UL ] ].dcache;
+  void * txn_dcache = verify_out->dcache;
   if( FD_UNLIKELY( !txn_dcache ) ) FD_LOG_ERR(( "Missing output dcache" ));
 
   FD_SCRATCH_ALLOC_INIT( l, scratch );
@@ -587,8 +609,8 @@ unprivileged_init( fd_topo_t const *      topo,
 
   ulong  orig      = 0UL; /* fd_tango origin ID */
   ulong  reasm_max = tile->quic.reasm_cnt;
-  void * reasm_mem = FD_SCRATCH_ALLOC_APPEND( l, fd_tpu_reasm_align(), fd_tpu_reasm_footprint( out_depth, reasm_max ) );
-  ctx->reasm       = fd_tpu_reasm_join( fd_tpu_reasm_new( reasm_mem, out_depth, reasm_max, ctx->reasm_seed, orig, txn_dcache ) );
+  void * reasm_mem = FD_SCRATCH_ALLOC_APPEND( l, fd_tpu_reasm_align(), fd_tpu_reasm_footprint( out_depth, verify_cnt, reasm_max ) );
+  ctx->reasm       = fd_tpu_reasm_join( fd_tpu_reasm_new( reasm_mem, out_depth, verify_cnt, reasm_max, ctx->reasm_seed, orig, txn_dcache ) );
   if( FD_UNLIKELY( !ctx->reasm ) ) FD_LOG_ERR(( "fd_tpu_reasm_new failed" ));
 
   if( FD_UNLIKELY( tile->quic.ack_delay_millis == 0 ) ) {
@@ -619,16 +641,16 @@ unprivileged_init( fd_topo_t const *      topo,
   fd_quic_set_aio_net_tx( quic, quic_tx_aio );
   if( FD_UNLIKELY( !fd_quic_init( quic ) ) ) FD_LOG_ERR(( "fd_quic_init failed" ));
 
-  fd_topo_link_t const * net_out = &topo->links[ tile->out_link_id[ 1 ] ];
+  fd_topo_link_t const * net_out = &topo->links[ tile->out_link_id[ OUT_IDX_NET ] ];
 
   ctx->net_out_mem    = topo->workspaces[ topo->objs[ net_out->dcache_obj_id ].wksp_id ].wksp;
   ctx->net_out_chunk0 = fd_dcache_compact_chunk0( ctx->net_out_mem, net_out->dcache );
   ctx->net_out_wmark  = fd_dcache_compact_wmark ( ctx->net_out_mem, net_out->dcache, net_out->mtu );
   ctx->net_out_chunk  = ctx->net_out_chunk0;
 
-  fd_topo_link_t const * verify_out = &topo->links[ tile->out_link_id[ 0 ] ];
-
   ctx->verify_out_mem = topo->workspaces[ topo->objs[ verify_out->dcache_obj_id ].wksp_id ].wksp;
+  ctx->verify_cnt     = verify_cnt;
+  ctx->verify_ring    = 0UL;
 
   ctx->quic = quic;
 

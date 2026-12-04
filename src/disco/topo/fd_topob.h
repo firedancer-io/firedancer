@@ -90,6 +90,19 @@ fd_topob_link( fd_topo_t *  topo,
                ulong        mtu,
                ulong        burst );
 
+/* fd_topob_link_shared adds a link like fd_topob_link, but with no
+   dcache of its own: it shares the dcache (and mtu and burst) of the
+   existing link dcache_link, so one producer can publish into one
+   buffer from several mcaches.  The caller sizes the shared dcache for
+   all the links on it (e.g. with an obj.<id>.data_sz prop). */
+
+fd_topo_link_t *
+fd_topob_link_shared( fd_topo_t *            topo,
+                      char const *           link_name,
+                      char const *           wksp_name,
+                      ulong                  depth,
+                      fd_topo_link_t const * dcache_link );
+
 /* Add a tile to the topology.  This creates various objects needed for
    a standard tile, including tile scratch memory, metrics memory and so
    on.  These objects will be created and linked to the respective
