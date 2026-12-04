@@ -30,7 +30,6 @@ ZSTD_CFLAGS_NOWARN:=$(filter-out -W%,$(filter-out -Werror,$(CPPFLAGS) $(CFLAGS))
 ifndef FD_HAS_X86
 ZSTD_CFLAGS_NOWARN+=-DZSTD_DISABLE_ASM
 endif
-# MSan cannot see what assembly writes.
 ifdef FD_HAS_MSAN
 ZSTD_CFLAGS_NOWARN+=-DZSTD_DISABLE_ASM
 endif
