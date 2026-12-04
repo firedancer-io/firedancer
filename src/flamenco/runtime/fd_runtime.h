@@ -172,18 +172,6 @@ struct fd_runtime {
       fd_vote_state_versioned_t vote_state;
     } init_account;
 
-    struct {
-      fd_vote_state_versioned_t vote_state;
-      uchar                     tower_sync_landed_votes_mem[ FD_VOTE_INSTR_LANDED_VOTES_FOOTPRINT ] __attribute__((aligned(FD_VOTE_INSTR_LANDED_VOTES_ALIGN)));
-    } tower_sync;
-
-    struct {
-      /* Deprecated instructions */
-      fd_vote_state_versioned_t vote_state;
-      uchar                     compact_vs_lockout_mem    [ FD_VOTE_INSTR_LOCKOUTS_FOOTPRINT     ] __attribute__((aligned(FD_VOTE_INSTR_LOCKOUTS_ALIGN)));
-      uchar                     vs_update_landed_votes_mem[ FD_VOTE_INSTR_LANDED_VOTES_FOOTPRINT ] __attribute__((aligned(FD_VOTE_INSTR_LANDED_VOTES_ALIGN)));
-    } process_vote;
-
   } vote_program;
 
   struct {
