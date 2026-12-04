@@ -1,6 +1,7 @@
 #define FD_TILE_TEST 1
 #include "fd_votor_tile.c"
 #include "../../choreo/votor/fd_votor_pool.c" /* the pool's private slot state */
+#include "../../choreo/votor/test_fd_cert_builder.h"
 
 #include <stdlib.h>
 
@@ -1113,6 +1114,7 @@ test_id_keyswitch( void ) {
   fd_votor_loop_arm_skip_timeouts( ctx.votor, 0L );
   fd_votor_loop_advance_epoch    ( ctx.votor, 400000000L, 0UL, 0UL, bls_keys[0] );
   ctx.init = 1; /* hand-inited above, so the pool event queue drains */
+  ctx.shred_version = 1;
   ctx.pool = test_pool( epoch_info, 0UL );
   fd_block_id_t root = { .slot = 0UL };
   fd_block_id_t b1   = { .slot = 1UL }; memset( &b1.hash, 1, sizeof(fd_block_hash_t) );
@@ -1408,6 +1410,57 @@ test_id_keyswitch( void ) {
   handle_epoch( &ctx, epoch_msg );
   FD_TEST( ctx.next_epoch_slot==64UL && fd_multi_epoch_leaders_get_next_slot( ctx.mleaders, 64UL, &new_id )==64UL );
   FD_TEST( ctx.next_leader_slot==72UL );
+
+  /* Promote an identity that already led window 196..199. Its
+     schedule arrives two epochs later. */
+  ctx.failover_enabled = 1;
+  fd_votor_hist_t hist = { .anchor=0UL, .last_leader_slot=196UL, .vote_bound=ULONG_MAX, .rec_cnt=1UL,
+                           .rec={{ .slot=4UL, .flags=FD_VOTOR_HIST_FLAG_VOTED }} };
+  uchar state[ FD_VOTOR_HIST_SER_MAX ];
+  ulong state_sz;
+  FD_TEST( !fd_votor_hist_ser( &hist, state, sizeof(state), &state_sz ) );
+  FD_TEST( failover_adopt_hist( &ctx, &old_id, state, state_sz ).result==FD_VOTOR_ADOPT_SUCCESS );
+  memcpy( ctx.id_keyswitch->bytes, old_id.uc, sizeof(fd_pubkey_t) );
+  FD_STORE( ulong, ctx.id_keyswitch->bytes+32UL, 0UL );
+  ctx.id_keyswitch->failover = 1UL;
+  fd_keyswitch_state( ctx.id_keyswitch, FD_KEYSWITCH_STATE_SWITCH_PENDING );
+  during_housekeeping( &ctx );
+  FD_TEST( ctx.id_keyswitch->state==FD_KEYSWITCH_STATE_COMPLETED && ctx.vote_authority && ctx.next_leader_slot==ULONG_MAX );
+  FD_TEST( ctx.vote_history_slot==72UL );
+
+  epoch_weight->vote_key = epoch_weight->id_key = old_id;
+  memcpy( epoch_weight->bls_key, bls_keys[0], FD_BLS_PUB_COMPRESSED_SZ );
+  epoch_msg->epoch = 2UL;
+  epoch_msg->start_slot = 128UL;
+  handle_epoch( &ctx, epoch_msg );
+  FD_TEST( fd_multi_epoch_leaders_get_next_slot( ctx.mleaders, 128UL, &old_id )==128UL );
+  FD_TEST( ctx.next_leader_slot==ULONG_MAX );
+  epoch_msg->epoch = 3UL;
+  epoch_msg->start_slot = 192UL;
+  handle_epoch( &ctx, epoch_msg );
+  FD_TEST( ctx.next_leader_slot==200UL );
+
+  /* Switch while window 256..259 is in progress and its schedule is
+     still unknown.  The late schedule assigns that window to us. */
+  ctx.highest_parent_ready_slot = 256UL;
+  memcpy( ctx.id_keyswitch->bytes, new_id.uc, sizeof(fd_pubkey_t) );
+  ctx.id_keyswitch->failover = 0UL;
+  fd_keyswitch_state( ctx.id_keyswitch, FD_KEYSWITCH_STATE_SWITCH_PENDING );
+  during_housekeeping( &ctx );
+  FD_TEST( ctx.id_keyswitch->state==FD_KEYSWITCH_STATE_COMPLETED && ctx.next_leader_slot==ULONG_MAX );
+  FD_TEST( ctx.vote_history_slot==200UL );
+
+  epoch_weight->vote_key = epoch_weight->id_key = new_id;
+  memcpy( epoch_weight->bls_key, bls_keys[1], FD_BLS_PUB_COMPRESSED_SZ );
+  epoch_msg->epoch = 4UL;
+  epoch_msg->start_slot = 256UL;
+  handle_epoch( &ctx, epoch_msg );
+  FD_TEST( fd_multi_epoch_leaders_get_next_slot( ctx.mleaders, 256UL, &new_id )==256UL );
+  FD_TEST( ctx.next_leader_slot==260UL );
+
+  /* A window that becomes ready after the switch stays eligible. */
+  ctx.highest_parent_ready_slot = 260UL;
+  FD_TEST( find_next_leader_slot( &ctx, 256UL )==260UL );
 
   fd_votor_pool_delete( fd_votor_pool_leave( ctx.pool ) );
   fd_votor_loop_delete( fd_votor_loop_leave( ctx.votor ) );
@@ -3230,6 +3283,76 @@ test_export_leaves_consensus_alone( void ) {
   FD_LOG_NOTICE(( "pass: test_export_leaves_consensus_alone" ));
 }
 
+static void
+test_catchup_publishes_history( void ) {
+  static fd_votor_tile_t ctx;
+  fd_epoch_info_t * epoch_info = hist_setup( &ctx );
+  ctx.peers           = epoch_ctx.peers;
+  ctx.shred_version   = 1;
+  ctx.vote_authority  = 1;
+  ctx.next_epoch_slot = ctx.epoch_slot_cnt = 64UL;
+  ctx.catchup_slot    = 56UL; /* already saw a non-final cert here; only the vote bound will change */
+  ctx.in_kind[ 0 ]    = IN_KIND_NET;
+  fd_clock_tile_init( ctx.clock );
+
+  fd_vote_final_t votes[ 3 ];
+  for( ushort rank=0; rank<3; rank++ ) {
+    fd_bls_sec_t sec;
+    voter_sec( &sec, 2UL-rank );
+    votes[rank] = fd_vote_construct_final( sec_sign_fn, &sec, epoch_info->validators[rank].bls_key, 56UL, rank, ctx.shred_version ).final;
+  }
+  fd_cert_t cert = cert_build_final( votes, 3UL, epoch_info );
+  uchar cert_buf[ FD_CERT_SER_MAX ];
+  ulong cert_sz = fd_cert_ser( &cert, cert_buf );
+
+  /* Loop the certificate through the tile's normal packet receive path. */
+  fd_aio_t aio;
+  ctx.quic_server = test_quic( quic_server_scratch, sizeof(quic_server_scratch), FD_QUIC_ROLE_SERVER, &ctx, fd_aio_join( fd_aio_new( &aio, NULL, drop_aio_send ) ) );
+  ctx.quic_server->config.max_datagram_frame_size = 1280UL;
+  ctx.quic_server->cb.datagram_rx = quic_server_datagram_rx;
+  ctx.quic_server->cb.quic_ctx    = &ctx;
+  fd_quic_get_state( ctx.quic_server )->now = fd_clock_tile_now( ctx.clock );
+  ulong conn_id = 1UL;
+  fd_quic_conn_id_t cid = fd_quic_conn_id_new( &conn_id, sizeof(conn_id) );
+  uint ip = FD_IP4_ADDR( 127, 0, 0, 1 );
+  fd_quic_conn_t * conn = fd_quic_conn_create( ctx.quic_server, conn_id, &cid, ip, (ushort)9000, ip, (ushort)9001, 1 );
+  FD_TEST( conn );
+  conn->state                    = FD_QUIC_CONN_STATE_ACTIVE;
+  conn->handshake_complete       = 1;
+  conn->established              = 1;
+  conn->keys_avail               = 1U<<fd_quic_enc_level_appdata_id;
+  conn->tx_max_datagram_sz       = 1280U;
+  conn->tx_max_datagram_frame_sz = 1280UL;
+  fd_quic_conn_set_context( conn, epoch_info->validators[1].id_key );
+
+  static fd_votor_hist_msg_t hist __attribute__((aligned(FD_CHUNK_SZ)));
+  static fd_frag_meta_t mcache[ 8 ];
+  fd_frag_meta_t * mcaches[] = { mcache };
+  ulong seq = 0UL, depth = 8UL, cr = 1UL, min_cr = 1UL;
+  int reliable = 1;
+  fd_stem_context_t stem = { .mcaches=mcaches, .seqs=&seq, .depths=&depth, .cr_avail=&cr, .min_cr_avail=&min_cr, .cr_decrement_amount=1UL, .out_reliable=&reliable };
+  ctx.hist_out_mem = &hist;
+  ctx.hist_out_idx = 0UL;
+  ulong sig = fd_disco_netmux_sig( 0U, (ushort)0, 0U, DST_PROTO_VOTOR_SERVER, FD_NETMUX_SIG_MIN_HDR_SZ );
+  fd_ip4_udp_hdrs_t * hdr = fd_type_pun( ctx.net_buf );
+  for( ulong i=0UL; i<2UL; i++ ) {
+    ulong pkt_sz = fd_quic_conn_tx_dgram( conn, ctx.net_buf+sizeof(*hdr), sizeof(ctx.net_buf)-sizeof(*hdr), cert_buf, cert_sz, NULL );
+    FD_TEST( pkt_sz );
+    fd_ip4_udp_hdr_init( hdr, pkt_sz, ip, (ushort)9000 );
+    hdr->ip4->daddr     = ip;
+    hdr->udp->net_dport = fd_ushort_bswap( (ushort)9001 );
+    after_frag( &ctx, 0UL, i, sig, sizeof(*hdr)+pkt_sz, 0UL, 0UL, &stem );
+    FD_TEST( ctx.metrics.datagram_rx[ FD_METRICS_ENUM_DATAGRAM_RX_RESULT_V_CERT_IDX ]==i+1UL );
+    FD_TEST( ctx.catchup_vote_slot==49UL );
+    FD_TEST( seq==1UL && !hist.has_vote && hist.hist.vote_bound==51UL );
+  }
+  ctx.id_keyswitch->failover = 1;
+  failover_switched( &ctx );
+  FD_TEST( !ctx.vote_authority && ctx.id_keyswitch->result==seq );
+  fd_quic_delete( fd_quic_leave( fd_quic_fini( ctx.quic_server ) ) );
+  hist_teardown( &ctx );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -3281,6 +3404,7 @@ main( int     argc,
   test_operator_switch_votes();
   test_adopt_refused_while_voting();
   test_export_leaves_consensus_alone();
+  test_catchup_publishes_history();
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

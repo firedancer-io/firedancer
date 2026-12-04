@@ -7,10 +7,7 @@ rec_sz( uchar flags ) {
   return FD_VOTOR_HIST_REC_MIN_SZ + fd_ulong_if( flags & FD_VOTOR_HIST_FLAG_VOTED_NOTAR, sizeof(fd_block_hash_t), 0UL );
 }
 
-/* hist_ok checks the rules both fd_votor_hist_ser and fd_votor_hist_de
-   enforce. */
-
-static int
+FD_FN_PURE int
 hist_ok( fd_votor_hist_t const * self ) {
   if( FD_UNLIKELY( self->rec_cnt>FD_VOTOR_HIST_MAX ) ) return 0;
   if( FD_UNLIKELY( self->anchor==ULONG_MAX         ) ) return 0;
