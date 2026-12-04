@@ -30,9 +30,9 @@ static inline uint
 slot_get_idx( fd_tpu_reasm_t const *      reasm,
               fd_tpu_reasm_slot_t const * slot ) {
   ulong slot_idx = (ulong)( slot - fd_tpu_reasm_slots_laddr_const( reasm ) );
-  if( FD_UNLIKELY( slot_idx >= (reasm->depth + reasm->burst) ) ) {
-    FD_LOG_CRIT(( "invalid slot pointer! slot_idx=%lu, depth+burst=%u\n",
-                  slot_idx, reasm->depth + reasm->burst ));
+  if( FD_UNLIKELY( slot_idx >= reasm->slot_cnt ) ) {
+    FD_LOG_CRIT(( "invalid slot pointer! slot_idx=%lu, slot_cnt=%u\n",
+                  slot_idx, reasm->slot_cnt ));
   }
   return (uint)slot_idx;
 }

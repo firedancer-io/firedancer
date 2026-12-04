@@ -56,6 +56,18 @@
 extern fd_topo_obj_callbacks_t * CALLBACKS[];
 extern fd_topo_run_tile_t *      TILES[];
 
+/* Each QUIC tile has one quic_verify ring per verify tile, so a verify
+   tile only polls its own frags.  The rings of a QUIC tile share its
+   reassembly dcache and together expose about receive_buffer_size
+   frags, as many as one link to every verify tile used to; a ring is
+   at least each verify tile's share. */
+
+static ulong
+quic_verify_depth( fd_config_t const * config ) {
+  ulong verify_cnt = config->layout.verify_tile_count;
+  return fd_ulong_pow2_up( (config->tiles.verify.receive_buffer_size+verify_cnt-1UL)/verify_cnt );
+}
+
 static ulong
 tile_max_event_sz( fd_topo_tile_t const * tile ) {
   for( fd_topo_run_tile_t ** t=TILES; *t; t++ ) {
@@ -582,7 +594,15 @@ fd_topo_initialize( config_t * config ) {
   }
   /**/                 fd_topob_link( topo, "gossip_misc",   "gossip_misc",   65536UL*2UL,                              sizeof(fd_gossip_update_message_t), 1UL );
 
-  FOR(quic_tile_cnt)   fd_topob_link( topo, "quic_verify",   "quic_verify",   config->tiles.verify.receive_buffer_size, sizeof(fd_tpu_msg_t),          config->tiles.quic.txn_reassembly_count );
+  if( FD_UNLIKELY( quic_tile_cnt && verify_tile_cnt+1UL>FD_TOPO_MAX_TILE_OUT_LINKS ) )
+    FD_LOG_ERR(( "[layout.verify_tile_count] is %lu but a QUIC tile can publish to at most %lu verify tiles", verify_tile_cnt, FD_TOPO_MAX_TILE_OUT_LINKS-1UL ));
+  FOR(quic_tile_cnt) { /* quic i, verify v is i*verify_cnt+v */
+    ulong            depth = quic_verify_depth( config );
+    ulong            reasm = config->tiles.quic.txn_reassembly_count;
+    fd_topo_link_t * ring0 = fd_topob_link( topo, "quic_verify", "quic_verify", depth, sizeof(fd_tpu_msg_t), reasm );
+    FD_TEST( fd_pod_insertf_ulong( topo->props, fd_dcache_req_data_sz( sizeof(fd_tpu_msg_t), depth*verify_tile_cnt, reasm, 1 ), "obj.%lu.data_sz", ring0->dcache_obj_id ) );
+    for( ulong v=1UL; v<verify_tile_cnt; v++ ) fd_topob_link_shared( topo, "quic_verify", "quic_verify", depth, ring0 );
+  }
   FOR(verify_tile_cnt*dedup_tile_cnt)
                        fd_topob_link( topo, "verify_dedup", "verify_dedup",   1024UL,                                   FD_TPU_PARSED_MTU,             FD_VERIFY_BATCH_TXN_MAX ); /* shallow enough to stay in cache */
   /**/                 fd_topob_link( topo, "replay_epoch",  "replay_epoch",  32UL,                                     FD_EPOCH_OUT_MTU,              1UL ); /* replay publishes two epochs at boot and must keep replay's STEM_BURST credits after */
@@ -876,11 +896,12 @@ fd_topo_initialize( config_t * config ) {
   FOR(execrp_tile_cnt) fd_topob_tile_out(   topo, "execrp",  i,                         "execrp_replay", i                                                  );
 
   if( leader_enabled ) {
-    FOR(quic_tile_cnt)   fd_topob_tile_out( topo, "quic",    i,                         "quic_verify",   i                                                  );
     FOR(quic_tile_cnt)   fd_topob_tile_out( topo, "quic",    i,                         "quic_net",      i                                                  );
-    /* All verify tiles read from all QUIC tiles, packets are round robin. */
+    FOR(quic_tile_cnt)   for( ulong v=0UL; v<verify_tile_cnt; v++ ) fd_topob_tile_out( topo, "quic", i, "quic_verify", i*verify_tile_cnt+v );
+    /* Each verify tile reads its own ring of every QUIC tile, QUIC
+       publishes round robin over the rings. */
     FOR(verify_tile_cnt) for( ulong j=0UL; j<quic_tile_cnt; j++ )
-                         fd_topob_tile_in(  topo, "verify",  i,            "metric_in", "quic_verify",   j,            FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED ); /* No reliable consumers, verify tiles may be overrun */
+                         fd_topob_tile_in(  topo, "verify",  i,            "metric_in", "quic_verify",   j*verify_tile_cnt+i, FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED ); /* No reliable consumers, verify tiles may be overrun */
     FOR(verify_tile_cnt) for( ulong d=0UL; d<dedup_tile_cnt; d++ ) fd_topob_tile_out( topo, "verify", i, "verify_dedup", i*dedup_tile_cnt+d );
     FOR(dedup_tile_cnt)  for( ulong v=0UL; v<verify_tile_cnt; v++ ) fd_topob_tile_in( topo, "dedup", i, "metric_in", "verify_dedup", v*dedup_tile_cnt+i, FD_TOPOB_RELIABLE, FD_TOPOB_POLLED );
     FOR(dedup_tile_cnt)  fd_topob_tile_in(  topo, "dedup",   i,            "metric_in", "replay_out",    0UL,          FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED );
@@ -1889,7 +1910,7 @@ fd_topo_configure_tile( fd_topo_tile_t * tile,
   } else if( FD_UNLIKELY( !strcmp( tile->name, "quic" ) ) ) {
 
     tile->quic.reasm_cnt                      = config->tiles.quic.txn_reassembly_count;
-    tile->quic.out_depth                      = config->tiles.verify.receive_buffer_size;
+    tile->quic.out_depth                      = (uint)quic_verify_depth( config );
     tile->quic.max_concurrent_connections     = config->tiles.quic.max_concurrent_connections;
     tile->quic.max_concurrent_handshakes      = config->tiles.quic.max_concurrent_handshakes;
     tile->quic.quic_transaction_listen_port   = config->tiles.quic.quic_transaction_listen_port;

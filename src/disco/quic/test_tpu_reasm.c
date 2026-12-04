@@ -9,8 +9,8 @@ FD_IMPORT_BINARY( transaction4, "src/ballet/txn/fixtures/transaction4.bin" );
 /* verify_state checks various data structure invariants */
 
 static uint
-verify_state( fd_tpu_reasm_t * reasm,
-              fd_frag_meta_t * mcache ) {
+verify_state( fd_tpu_reasm_t *   reasm,
+              fd_frag_meta_t * * mcache ) {
 
   FD_TEST( reasm->slots_off  );
 
@@ -18,18 +18,20 @@ verify_state( fd_tpu_reasm_t * reasm,
   uint *                pub_slots = fd_tpu_reasm_pub_slots_laddr( reasm );
 
   uint depth    = reasm->depth;
+  uint pub_cnt  = depth*reasm->ring_cnt;
   uint burst    = reasm->burst;
   uint slot_cnt = reasm->slot_cnt;
   uint free_cnt = 0U;
 
-  FD_TEST( depth+burst==slot_cnt );
+  FD_TEST( pub_cnt+burst==slot_cnt );
   FD_TEST( reasm->head <slot_cnt );
   FD_TEST( reasm->tail <slot_cnt );
 
-  /* Check for invalid state and duplicates in mcache */
+  /* Check for invalid state and duplicates in the mcaches, also across
+     rings */
 
-  for( ulong i = 0UL; i < depth; i++ ) {
-    fd_frag_meta_t * frag = mcache + i;
+  for( ulong i = 0UL; i < pub_cnt; i++ ) {
+    fd_frag_meta_t * frag = mcache[ i/depth ] + i%depth;
     uint slot_idx = pub_slots[ i ];
 
     FD_TEST( frag->sz < sizeof(fd_tpu_msg_t) );
@@ -41,7 +43,7 @@ verify_state( fd_tpu_reasm_t * reasm,
 
     slot->k.state = 3;  /* mark as visited */
   }
-  for( ulong i = 0UL; i < depth; i++ ) {
+  for( ulong i = 0UL; i < pub_cnt; i++ ) {
     slots[ pub_slots[ i ] ].k.state = FD_TPU_REASM_STATE_PUB;  /* undo */
   }
 
@@ -94,41 +96,48 @@ main( int     argc,
 
   /* Test invalid params */
 
-  FD_TEST( fd_tpu_reasm_footprint( 0UL, 0UL )==0UL );
-  FD_TEST( fd_tpu_reasm_footprint( 3UL, 4UL )==0UL );  /* depth not power of 2 */
-  FD_TEST( fd_tpu_reasm_footprint( 4UL, 0UL )==0UL );  /* burst too small */
-  FD_TEST( fd_tpu_reasm_footprint( 4UL, 1UL )==0UL );  /* burst too small */
-  FD_TEST( fd_tpu_reasm_footprint( 0x80000000UL, 0x80000000UL )==0UL );  /* oversz depth, burst */
+  FD_TEST( fd_tpu_reasm_footprint( 0UL, 1UL, 0UL )==0UL );
+  FD_TEST( fd_tpu_reasm_footprint( 3UL, 1UL, 4UL )==0UL );  /* depth not power of 2 */
+  FD_TEST( fd_tpu_reasm_footprint( 4UL, 0UL, 4UL )==0UL );  /* no rings */
+  FD_TEST( fd_tpu_reasm_footprint( 4UL, 1UL, 0UL )==0UL );  /* burst too small */
+  FD_TEST( fd_tpu_reasm_footprint( 4UL, 1UL, 1UL )==0UL );  /* burst too small */
+  FD_TEST( fd_tpu_reasm_footprint( 0x80000000UL, 1UL, 0x80000000UL )==0UL );  /* oversz depth, burst */
+  FD_TEST( fd_tpu_reasm_footprint( 0x40000000UL, 2UL, 4UL )==0UL );  /* oversz depth*ring_cnt */
 
-  /* Create test objects */
+  /* Create test objects.  Frags go to one of two rings. */
 
 # define depth    (128UL)
+# define ring_cnt (2UL)
 # define burst    (128UL)
-# define slot_cnt (depth+burst)
+# define slot_cnt (depth*ring_cnt+burst)
   ulong seed = 0x0123456789abcdefUL;
   ulong orig = 48UL;
 
-  FD_LOG_DEBUG(( "fd_tpu_reasm_footprint(%lu,%lu)==%lu", depth, burst, fd_tpu_reasm_footprint( depth, burst ) ));
+  FD_LOG_DEBUG(( "fd_tpu_reasm_footprint(%lu,%lu,%lu)==%lu", depth, ring_cnt, burst, fd_tpu_reasm_footprint( depth, ring_cnt, burst ) ));
 
   static uchar __attribute__((aligned(FD_MCACHE_ALIGN)))
-  mcache_mem[ FD_MCACHE_FOOTPRINT( depth, 0UL ) ] = {0};
+  mcache_mem[ ring_cnt ][ FD_MCACHE_FOOTPRINT( depth, 0UL ) ] = {0};
 
   static uchar __attribute__((aligned(FD_DCACHE_ALIGN)))
-  dcache_mem[ FD_DCACHE_FOOTPRINT( FD_DCACHE_REQ_DATA_SZ( sizeof(fd_tpu_msg_t), depth, burst, 0 ), 0UL ) ] = {0};
+  dcache_mem[ FD_DCACHE_FOOTPRINT( FD_DCACHE_REQ_DATA_SZ( sizeof(fd_tpu_msg_t), depth*ring_cnt, burst, 0 ), 0UL ) ] = {0};
 
-  fd_frag_meta_t * mcache = fd_mcache_join( fd_mcache_new( mcache_mem, depth, 0UL, 1UL ) );
-  FD_TEST( mcache );
-  ulong seq = fd_mcache_seq0( mcache );
+  fd_frag_meta_t * mcache[ ring_cnt ];
+  ulong            seq   [ ring_cnt ];
+  for( ulong r=0UL; r<ring_cnt; r++ ) {
+    mcache[ r ] = fd_mcache_join( fd_mcache_new( mcache_mem[ r ], depth, 0UL, 1UL ) );
+    FD_TEST( mcache[ r ] );
+    seq[ r ] = fd_mcache_seq0( mcache[ r ] );
+  }
 
-  ulong  dcache_sz = fd_tpu_reasm_req_data_sz( depth, burst );
+  ulong  dcache_sz = fd_tpu_reasm_req_data_sz( depth, ring_cnt, burst );
   void * dcache    = fd_dcache_join( fd_dcache_new( dcache_mem, dcache_sz, 0UL ) );
   FD_TEST( dcache );
 
-  static uchar __attribute__((aligned(alignof(fd_tpu_reasm_t)))) tpu_reasm_mem[ 9304 ];
-  FD_LOG_INFO(( "fd_tpu_reasm_footprint(%lu,%lu)==%lu", depth, burst, fd_tpu_reasm_footprint( depth, burst ) ));
-  FD_TEST( sizeof(tpu_reasm_mem)==fd_tpu_reasm_footprint( depth, burst ) );
+  static uchar __attribute__((aligned(alignof(fd_tpu_reasm_t)))) tpu_reasm_mem[ 14440 ];
+  FD_LOG_INFO(( "fd_tpu_reasm_footprint(%lu,%lu,%lu)==%lu", depth, ring_cnt, burst, fd_tpu_reasm_footprint( depth, ring_cnt, burst ) ));
+  FD_TEST( sizeof(tpu_reasm_mem)==fd_tpu_reasm_footprint( depth, ring_cnt, burst ) );
 
-  fd_tpu_reasm_t * reasm = fd_tpu_reasm_join( fd_tpu_reasm_new( tpu_reasm_mem, depth, burst, seed, orig, dcache ) );
+  fd_tpu_reasm_t * reasm = fd_tpu_reasm_join( fd_tpu_reasm_new( tpu_reasm_mem, depth, ring_cnt, burst, seed, orig, dcache ) );
   FD_TEST( reasm );
   FD_TEST( fd_tpu_reasm_map_seed( fd_tpu_reasm_map_laddr( reasm ) )==seed );
 
@@ -144,7 +153,7 @@ main( int     argc,
   /* Confirm that memory regions are within bounds */
 
   FD_TEST( reasm->slots_off     + (slot_cnt * sizeof(fd_tpu_reasm_slot_t)) <= sizeof(tpu_reasm_mem) );
-  FD_TEST( reasm->pub_slots_off + (depth    * sizeof(uint))                <= sizeof(tpu_reasm_mem) );
+  FD_TEST( reasm->pub_slots_off + (depth*ring_cnt * sizeof(uint))         <= sizeof(tpu_reasm_mem) );
 
   void * base = (void *)( (ulong)dcache - (4UL<<FD_CHUNK_LG_SZ) );
   do {
@@ -192,29 +201,51 @@ main( int     argc,
 
   FD_LOG_INFO(( "Test basic publishing" ));
 
-  reasm = fd_tpu_reasm_join( fd_tpu_reasm_new( tpu_reasm_mem, depth, burst, seed, orig, dcache ) );
-  do {
-    fd_tpu_reasm_slot_t * slot = fd_tpu_reasm_acquire( reasm, 0UL, 0UL, 0UL );
+  reasm = fd_tpu_reasm_join( fd_tpu_reasm_new( tpu_reasm_mem, depth, ring_cnt, burst, seed, orig, dcache ) );
+  for( ulong r=0UL; r<ring_cnt; r++ ) {
+    fd_tpu_reasm_slot_t * slot = fd_tpu_reasm_acquire( reasm, 0UL, r, 0UL );
     FD_TEST( slot->k.state == FD_TPU_REASM_STATE_BUSY );
     FD_TEST( fd_tpu_reasm_frag( reasm, slot, transaction4, transaction4_sz, 0UL )
              == FD_TPU_REASM_SUCCESS );
-    FD_TEST( fd_tpu_reasm_publish( reasm, slot, mcache, base, seq, 0UL, 0U, FD_TXN_M_TPU_SOURCE_QUIC )
+    FD_TEST( fd_tpu_reasm_publish( reasm, slot, r, mcache[ r ], base, seq[ r ], 0UL, 0U, FD_TXN_M_TPU_SOURCE_QUIC )
              == FD_TPU_REASM_SUCCESS );
     FD_TEST( slot->k.state == FD_TPU_REASM_STATE_PUB );
     verify_state( reasm, mcache );
 
-    ulong            line_idx = fd_mcache_line_idx( seq, depth );
-    fd_frag_meta_t * mline    = mcache + line_idx;
+    ulong            line_idx = fd_mcache_line_idx( seq[ r ], depth );
+    fd_frag_meta_t * mline    = mcache[ r ] + line_idx;
 
-    FD_TEST( mline->seq == seq );
+    FD_TEST( mline->seq == seq[ r ] );
     FD_TEST( mline->sz == transaction4_sz+sizeof(fd_txn_m_t) );
-    FD_TEST( (ulong)(slot - slots) == pub_slots[ line_idx ] );
+    FD_TEST( (ulong)(slot - slots) == pub_slots[ r*depth + line_idx ] );
 
     fd_txn_m_t * data = (fd_txn_m_t *)fd_chunk_to_laddr_const( base, mline->chunk );
     FD_TEST( data->payload_sz == transaction4_sz );
     FD_TEST( 0==memcmp( fd_txn_m_payload( data ), transaction4, transaction4_sz ) );
 
-    seq = fd_seq_inc( seq, 1UL );
+    seq[ r ] = fd_seq_inc( seq[ r ], 1UL );
+  }
+
+  /* A ring's slot is freed only once that ring overwrites the line
+     exposing it, however much the other ring publishes */
+  do {
+    fd_frag_meta_t const * mline = mcache[ 0 ] + fd_mcache_line_idx( seq[ 0 ]-1UL, depth );
+    fd_tpu_msg_t const *   msg   = fd_chunk_to_laddr_const( base, mline->chunk );
+    fd_tpu_reasm_slot_t *  slot  = slots + (msg - reasm->dcache);
+    for( ulong j=0UL; j<4UL*depth; j++ ) {
+      FD_TEST( fd_tpu_reasm_publish_fast( reasm, transaction4, transaction4_sz, 1UL, mcache[ 1 ], base, seq[ 1 ], 0L, 0U, FD_TXN_M_TPU_SOURCE_UDP )
+               == FD_TPU_REASM_SUCCESS );
+      seq[ 1 ] = fd_seq_inc( seq[ 1 ], 1UL );
+      FD_TEST( slot->k.state==FD_TPU_REASM_STATE_PUB );
+    }
+    for( ulong j=0UL; j<depth; j++ ) {
+      FD_TEST( slot->k.state==FD_TPU_REASM_STATE_PUB );
+      FD_TEST( fd_tpu_reasm_publish_fast( reasm, transaction4, transaction4_sz, 0UL, mcache[ 0 ], base, seq[ 0 ], 0L, 0U, FD_TXN_M_TPU_SOURCE_UDP )
+               == FD_TPU_REASM_SUCCESS );
+      seq[ 0 ] = fd_seq_inc( seq[ 0 ], 1UL );
+    }
+    FD_TEST( slot->k.state==FD_TPU_REASM_STATE_FREE );
+    verify_state( reasm, mcache );
   } while(0);
 
   FD_LOG_INFO(( "Test fd_tpu_reasm_prepare" ));
@@ -237,7 +268,7 @@ main( int     argc,
 
   ulong iter=100000UL;
   for( ulong j=0UL; j<iter; j++ ) {
-    uint slot_idx = fd_rng_uint( rng ) & (slot_cnt-1U);
+    uint slot_idx = fd_rng_uint( rng ) % (uint)slot_cnt;
     FD_TEST( slot_idx<slot_cnt );
     fd_tpu_reasm_slot_t * slot = slots + slot_idx;
 
@@ -256,9 +287,10 @@ main( int     argc,
       } else {
         FD_TEST( fd_tpu_reasm_frag( reasm, slot, transaction4, transaction4_sz, 0UL )
                  == FD_TPU_REASM_SUCCESS );
-        FD_TEST( fd_tpu_reasm_publish( reasm, slot, mcache, base, seq, fd_rng_long( rng ), 0U, FD_TXN_M_TPU_SOURCE_QUIC )
+        ulong r = fd_rng_uint( rng ) & 1U;
+        FD_TEST( fd_tpu_reasm_publish( reasm, slot, r, mcache[ r ], base, seq[ r ], fd_rng_long( rng ), 0U, FD_TXN_M_TPU_SOURCE_QUIC )
                  == FD_TPU_REASM_SUCCESS );
-        seq = fd_seq_inc( seq, 1UL );
+        seq[ r ] = fd_seq_inc( seq[ r ], 1UL );
         check_free_diff( verify_state( reasm, mcache ), +1L );
       }
       break;
@@ -273,8 +305,9 @@ main( int     argc,
   /* Clean up */
 
   fd_tpu_reasm_delete( fd_tpu_reasm_leave( reasm  ) );
-  fd_mcache_delete   ( fd_mcache_leave   ( mcache ) );
+  for( ulong r=0UL; r<ring_cnt; r++ ) fd_mcache_delete( fd_mcache_leave( mcache[ r ] ) );
 # undef depth
+# undef ring_cnt
 # undef burst
 # undef slot_cnt
   fd_rng_delete( fd_rng_leave( rng ) );
