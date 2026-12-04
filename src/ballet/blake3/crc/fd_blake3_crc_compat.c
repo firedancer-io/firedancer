@@ -27,10 +27,10 @@ fd_blake3_crc_push( fd_blake3_crc_ops_t ops[ static 1 ], uchar const * msg, ucha
    them; nothing in the API above does) ---- */
 
 /* one node with fd's per-block flags: cv_in or the IV, ROOT kept on the last block, CHUNK_END on
-   the last block and CHUNK_START on the first (when start) of a leaf; out the chaining value
-   (out_sz 32) or the full output of the last block (out_sz 64) */
+   the last block (when end) and CHUNK_START on the first (when start) of a leaf; out the chaining
+   value (out_sz 32) or the full output of the last block (out_sz 64) */
 FD_BLAKE3_CRC_FN static void
-fd_blake3_crc_compat_node( uchar * out, uchar const * msg, uint sz, ulong ctr, uint flags, uchar const * cv_in, uint out_sz, int start ) {
+fd_blake3_crc_compat_node( uchar * out, uchar const * msg, uint sz, ulong ctr, uint flags, uchar const * cv_in, uint out_sz, int start, int end ) {
   uint cv[ 8 ] = { 0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU, 0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U };
   if( cv_in ) memcpy( cv, cv_in, 32UL );
   uint nb = fd_blake3_crc_nb( sz );
@@ -41,7 +41,7 @@ fd_blake3_crc_compat_node( uchar * out, uchar const * msg, uint sz, ulong ctr, u
     if( blen ) memcpy( block, msg+64UL*j, blen );
     int  last = j+1U==nb;
     uint fl   = last ? flags : ( flags & 4294967287U );
-    if( !( flags & 4U ) ) fl |= ( last ? 2U : 0U ) | ( ( start && j==0U ) ? 1U : 0U );
+    if( !( flags & 4U ) ) fl |= ( ( end && last ) ? 2U : 0U ) | ( ( start && j==0U ) ? 1U : 0U );
     fd_blake3_crc_w1_compress( cv, block, ctr, blen, fl, o );
     memcpy( cv, o, 32UL );
   }
@@ -58,7 +58,7 @@ fd_blake3_crc_compat_compress1( uchar * out, uchar const * msg, uint msg_sz, ulo
     uint  cv[ 8 ] = { 0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU, 0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U };
     if( in_chain ) memcpy( cv, in_chain, 32UL );
     if( nb>1U ) fd_blake3_crc_compat_node( (uchar *)cv, msg, 64U*( nb-1U ), counter, flags & 4294967285U, in_chain, 32U,
-                                           !in_chain || ( flags & 1U ) );
+                                           !in_chain || ( flags & 1U ), 0 );
     uchar block[ 64 ] = {0};
     ulong last = msg_sz-64UL*( nb-1U );
     if( last ) memcpy( block, msg+64UL*( nb-1U ), last );
@@ -66,7 +66,7 @@ fd_blake3_crc_compat_compress1( uchar * out, uchar const * msg, uint msg_sz, ulo
     memcpy( out_chain, cv, 32UL );
     return;
   }
-  fd_blake3_crc_compat_node( out, msg, msg_sz, counter, flags, in_chain, in_chain ? 64U : 32U, !in_chain || ( flags & 1U ) );
+  fd_blake3_crc_compat_node( out, msg, msg_sz, counter, flags, in_chain, in_chain ? 64U : 32U, !in_chain || ( flags & 1U ), 1 );
 }
 
 FD_BLAKE3_CRC_FN void
@@ -109,7 +109,7 @@ fd_blake3_crc_compat_compress_n( ulong n, ulong batch_cnt, void const * _batch_d
   uchar const * const * cv = (uchar const * const *)batch_cv;
   for( ulong i=0UL; i<batch_cnt; i++ ) {
     fd_blake3_crc_compat_node( (uchar *)batch_hash[ i ], (uchar const *)batch_data[ i ], batch_sz[ i ], ctr_vec[ i ], batch_flags[ i ],
-                               cv ? cv[ i ] : NULL, out_sz, out_sz==32U );
+                               cv ? cv[ i ] : NULL, out_sz, out_sz==32U, 1 );
   }
 }
 

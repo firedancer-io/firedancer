@@ -461,8 +461,8 @@ fd_blake3_fini_2048_xn( ulong          n,
 }
 
 /* fd_blake3_hash writes the 32-byte BLAKE3 hash of the sz bytes at data to hash and returns hash:
-   what init, one append of the input and fini give, without a state (sz==0 fine, data==NULL fine
-   then). */
+   what init, one append of the input and fini give, without a state (sz==0 fine; data non-NULL
+   even then). */
 FD_BLAKE3_CRC_FN void *
 fd_blake3_hash( void const * _data,
                 ulong        sz,

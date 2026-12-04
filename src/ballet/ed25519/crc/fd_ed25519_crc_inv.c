@@ -17,8 +17,8 @@ void fd_ed25519_crc_inv_p25519( ulong z[ 4 ], ulong const x[ 4 ] );
 #include <immintrin.h>
 #endif
 
-/* gcc on x86-64: the kernel in general registers only (no word moved through a vector register) */
-#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
+/* gcc 11+ on x86-64: the kernel in general registers only (no word moved through a vector register) */
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__) && __GNUC__>=11
 #pragma GCC target("general-regs-only")
 #endif
 

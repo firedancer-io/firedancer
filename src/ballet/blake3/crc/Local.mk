@@ -2,6 +2,10 @@
 # FD_BLAKE3_CRC=1 (default) builds the fd_blake3.h API from crc/fd_blake3_crc.c in place of ../fd_blake3*.c
 # (the tree's Local.mk builds those under FD_BLAKE3_CRC=0 alone). The implementation is FD_BLAKE3_CRC_IMPL
 # (avx512, avx2 or ref) when set, else avx512 on FD_HAS_AVX512 builds, else avx2 on FD_HAS_AVX builds, else ref.
+# SVE2 builds keep the tree's blake3 (its SVE2 backend) unless FD_BLAKE3_CRC=1 is given.
+ifdef FD_HAS_SVE2
+FD_BLAKE3_CRC?=0
+endif
 FD_BLAKE3_CRC?=1
 ifneq ($(FD_BLAKE3_CRC),0)
 ifndef FD_BLAKE3_CRC_IMPL

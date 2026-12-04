@@ -1,6 +1,10 @@
 $(call add-hdrs,fd_blake3.h)
 # FD_BLAKE3_CRC=1 (crc/Local.mk; the default) takes the fd_blake3.h API from the generated
 # crc/fd_blake3_crc.c; FD_BLAKE3_CRC=0 builds the objects below.
+# SVE2 builds keep the tree's blake3 (its SVE2 backend) unless FD_BLAKE3_CRC=1 is given.
+ifdef FD_HAS_SVE2
+FD_BLAKE3_CRC?=0
+endif
 FD_BLAKE3_CRC?=1
 ifeq ($(FD_BLAKE3_CRC),0)
 $(call add-objs,fd_blake3,fd_ballet)

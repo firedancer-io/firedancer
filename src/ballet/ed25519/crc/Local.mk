@@ -12,6 +12,11 @@ FD_ED25519_CRC_IMPL:=ref
 endif
 ifneq ($(FD_ED25519_CRC),0)
 $(call add-objs,fd_ed25519_sign fd_ed25519_sign_batch fd_ed25519_verify fd_ed25519_cache fd_ed25519_crc_inv,fd_ballet)
+$(call add-objs,fd_ed25519_sign_wipe,fd_ballet)
+# the sign units' signers as fd_ed25519_crc_* (fd_ed25519_sign_wipe.c defines the fd_ed25519.h ones over them),
+# rebuilt when this file changes (the flags of one object are not in $(OBJDIR)/.flags)
+$(OBJDIR)/obj/ballet/ed25519/crc/fd_ed25519_sign.o $(OBJDIR)/obj/ballet/ed25519/crc/fd_ed25519_sign_batch.o: CPPFLAGS+=-Dfd_ed25519_public_from_private=fd_ed25519_crc_public_from_private -Dfd_ed25519_sign=fd_ed25519_crc_sign -Dfd_ed25519_sign_batch8=fd_ed25519_crc_sign_batch8
+$(OBJDIR)/obj/ballet/ed25519/crc/fd_ed25519_sign.o $(OBJDIR)/obj/ballet/ed25519/crc/fd_ed25519_sign_batch.o: $(MKPATH)Local.mk
 ifeq ($(FD_ED25519_CRC_IMPL),avx512)
 CPPFLAGS+=-DFD_ED25519_CRC_IMPL_AVX512=1
 $(call add-hdrs,avx512/fd_ed25519_avx512_f25519.h avx512/fd_ed25519_avx512_curve25519.h avx512/batch8/fd_ed25519_avx512_batch8_f25519.h avx512/batch8/fd_ed25519_avx512_batch8_curve25519.h avx512/serial/fd_ed25519_avx512_serial_f25519.h avx512/serial/fd_ed25519_avx512_serial_curve25519.h avx512/fd_ed25519_avx512_impl.h)
@@ -22,6 +27,7 @@ CPPFLAGS+=-DFD_ED25519_CRC_IMPL_ADX=1
 $(call add-hdrs,adx/fd_ed25519_adx_f25519.h adx/fd_ed25519_adx_curve25519.h adx/fd_ed25519_adx_impl.h)
 $(call add-objs,adx/fd_ed25519_adx_curve25519,fd_ballet)
 CPPFLAGS+=-Wa,-I$(MKPATH)adx/asm
+$(OBJDIR)/obj/ballet/ed25519/crc/adx/fd_ed25519_adx_curve25519.o: $(MKPATH)adx/asm/fd_ed25519_adx_fe64_add.inc $(MKPATH)adx/asm/fd_ed25519_adx_fe64_mul.inc $(MKPATH)adx/asm/fd_ed25519_adx_fe64_mul_p25519.inc $(MKPATH)adx/asm/fd_ed25519_adx_fe64_neg.inc $(MKPATH)adx/asm/fd_ed25519_adx_fe64_sqr.inc $(MKPATH)adx/asm/fd_ed25519_adx_fe64_sub.inc $(MKPATH)adx/asm/fd_ed25519_adx_ge_add.inc $(MKPATH)adx/asm/fd_ed25519_adx_ge_add_affine.inc $(MKPATH)adx/asm/fd_ed25519_adx_ge_add_table.inc $(MKPATH)adx/asm/fd_ed25519_adx_ge_comb.inc $(MKPATH)adx/asm/fd_ed25519_adx_ge_dbl.inc $(MKPATH)adx/asm/fd_ed25519_adx_ge_to_table.inc
 endif
 ifeq ($(FD_ED25519_CRC_IMPL),ref)
 CPPFLAGS+=-DFD_ED25519_CRC_IMPL_REF=1
