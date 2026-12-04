@@ -84,6 +84,10 @@ fd_ssmanifest_writer_init( fd_ssmanifest_writer_t * enc,
   enc->vote_idx    = 0;
   enc->total_stake = 0UL;
 
+  fd_banks_t const * banks = fd_bank_get_banks( bank );
+  enc->hard_fork_cnt = __atomic_load_n( &banks->hard_fork_cnt, __ATOMIC_ACQUIRE );
+  fd_memcpy( enc->hard_forks, banks->hard_forks, enc->hard_fork_cnt*sizeof(fd_hard_fork_t) );
+
   fd_vote_stakes_t * vote_stakes = fd_bank_vote_stakes( bank );
   ushort             fork_id     = bank->vote_stakes_fork_id;
   ulong              epoch_cnt   = fd_ulong_min( bank->f.epoch, 3UL ) + 2UL;

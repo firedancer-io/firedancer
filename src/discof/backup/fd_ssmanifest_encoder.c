@@ -46,10 +46,10 @@ ENCODE_FN {
     break;
   }
   case STATE_HARD_FORKS: {
-    PUSH_VAL( ulong, bank->f.hard_fork_cnt );
-    for( ulong i=0UL; i<bank->f.hard_fork_cnt; i++ ) {
-      PUSH_VAL( ulong, bank->f.hard_forks[ i ].slot );
-      PUSH_VAL( ulong, bank->f.hard_forks[ i ].cnt  );
+    PUSH_VAL( ulong, enc->hard_fork_cnt );
+    for( ulong i=0UL; i<enc->hard_fork_cnt; i++ ) {
+      PUSH_VAL( ulong, enc->hard_forks[ i ].slot );
+      PUSH_VAL( ulong, enc->hard_forks[ i ].cnt  );
     }
     enc->state = STATE_COUNTERS;
     break;

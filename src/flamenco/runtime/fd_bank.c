@@ -98,25 +98,25 @@ fd_banks_get_stake_rewards( fd_banks_t * banks_data ) {
 
 fd_epoch_credits_store_t *
 fd_bank_epoch_credits( fd_bank_t const * bank ) {
-  fd_banks_t * banks_data = fd_type_pun( (uchar *)bank - bank->banks_data_offset );
+  fd_banks_t * banks_data = fd_bank_get_banks( bank );
   return fd_banks_get_epoch_credits( banks_data );
 }
 
 fd_stake_delegations_t *
 fd_bank_stake_delegations_modify( fd_bank_t * bank ) {
-  fd_banks_t * banks_data = fd_type_pun( (uchar *)bank - bank->banks_data_offset );
+  fd_banks_t * banks_data = fd_bank_get_banks( bank );
   return fd_banks_get_stake_delegations( banks_data );
 }
 
 fd_stake_rewards_t const *
 fd_bank_stake_rewards_query( fd_bank_t * bank ) {
-  fd_banks_t * banks_data = fd_type_pun( (uchar *)bank - bank->banks_data_offset );
+  fd_banks_t * banks_data = fd_bank_get_banks( bank );
   return fd_type_pun_const( fd_banks_get_stake_rewards( banks_data ) );
 }
 
 fd_stake_rewards_t *
 fd_bank_stake_rewards_modify( fd_bank_t * bank ) {
-  fd_banks_t * banks_data = fd_type_pun( (uchar *)bank - bank->banks_data_offset );
+  fd_banks_t * banks_data = fd_bank_get_banks( bank );
   return fd_banks_get_stake_rewards( banks_data );
 }
 
@@ -124,7 +124,7 @@ fd_epoch_leaders_t const *
 fd_bank_epoch_leaders_query( fd_bank_t const * bank,
                              ulong             epoch ) {
   FD_TEST( bank->f.epoch==epoch || bank->f.epoch==epoch-1UL );
-  fd_banks_t * banks_data = fd_type_pun( (uchar *)bank - bank->banks_data_offset );
+  fd_banks_t * banks_data = fd_bank_get_banks( bank );
   return (fd_epoch_leaders_t const *)fd_type_pun( (uchar *)fd_banks_get_epoch_leaders( banks_data ) + (epoch % 2UL) * banks_data->epoch_leaders_footprint );
 }
 
@@ -132,19 +132,19 @@ fd_epoch_leaders_t *
 fd_bank_epoch_leaders_modify( fd_bank_t * bank,
                               ulong       epoch ) {
   FD_TEST( bank->f.epoch==epoch || bank->f.epoch==epoch-1UL );
-  fd_banks_t * banks_data = fd_type_pun( (uchar *)bank - bank->banks_data_offset );
+  fd_banks_t * banks_data = fd_bank_get_banks( bank );
   return (fd_epoch_leaders_t *)fd_type_pun( (uchar *)fd_banks_get_epoch_leaders( banks_data ) + (epoch % 2UL) * banks_data->epoch_leaders_footprint );
 }
 
 fd_vote_stakes_t *
 fd_bank_vote_stakes( fd_bank_t const * bank ) {
-  fd_banks_t * banks_data = fd_type_pun( (uchar *)bank - bank->banks_data_offset );
+  fd_banks_t * banks_data = fd_bank_get_banks( bank );
   return fd_banks_get_vote_stakes( banks_data );
 }
 
 fd_cost_tracker_store_t *
 fd_bank_cost_tracker( fd_bank_t const * bank ) {
-  fd_banks_t * banks_data = fd_type_pun( (uchar *)bank - bank->banks_data_offset );
+  fd_banks_t * banks_data = fd_bank_get_banks( bank );
   return fd_banks_get_cost_tracker( banks_data );
 }
 
@@ -354,16 +354,17 @@ fd_banks_new( void * shmem,
     bank->vote_stakes_fork_id  = USHORT_MAX;
   }
 
+  banks_data->hard_fork_cnt        = 0UL;
   banks_data->report_runtime_diffs = 0;
-  banks_data->max_total_banks    = max_total_banks;
-  banks_data->cache_cnt          = cache_cnt;
-  banks_data->max_stake_accounts = max_stake_accounts;
-  banks_data->max_vote_accounts  = max_vote_accounts;
-  banks_data->root_idx           = ULONG_MAX;
-  banks_data->evict_rr_idx       = seed;
-  banks_data->prunable_idx       = ULONG_MAX;
-  banks_data->curr_fork_width    = 0UL;
-  banks_data->bank_seq           = 1UL;
+  banks_data->max_total_banks      = max_total_banks;
+  banks_data->cache_cnt            = cache_cnt;
+  banks_data->max_stake_accounts   = max_stake_accounts;
+  banks_data->max_vote_accounts    = max_vote_accounts;
+  banks_data->root_idx             = ULONG_MAX;
+  banks_data->evict_rr_idx         = seed;
+  banks_data->prunable_idx         = ULONG_MAX;
+  banks_data->curr_fork_width      = 0UL;
+  banks_data->bank_seq             = 1UL;
 
   FD_COMPILER_MFENCE();
   FD_VOLATILE( banks_data->magic ) = FD_BANKS_MAGIC;
@@ -1014,7 +1015,7 @@ fd_banks_prune_one_bank( fd_banks_t *                   banks,
 
 void
 fd_banks_mark_bank_frozen( fd_bank_t * bank ) {
-  fd_banks_t * banks = fd_type_pun( (uchar *)bank - bank->banks_data_offset );
+  fd_banks_t * banks = fd_bank_get_banks( bank );
 
   FD_CHECK_CRIT( bank->state==FD_BANK_STATE_REPLAYABLE, "invariant violation: bank is not replayable" );
   bank->state = FD_BANK_STATE_FROZEN;
@@ -1144,6 +1145,7 @@ fd_banks_clear( fd_banks_t * banks ) {
 
   fd_epoch_credits_store_reset( fd_banks_get_epoch_credits( banks ) );
 
+  banks->hard_fork_cnt   = 0UL;
   banks->root_idx        = ULONG_MAX;
   banks->curr_fork_width = 0UL;
   banks->bank_seq        = 1UL; /* start at 1 so 0 is reserved as an invalid bank_seq sentinel */

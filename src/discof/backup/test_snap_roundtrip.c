@@ -384,7 +384,19 @@ test_manifest_roundtrip( fd_svm_mini_t * mini,
 
   fd_ssmanifest_writer_t * writer   = test_alloc( wksp, alignof(fd_ssmanifest_writer_t), sizeof(fd_ssmanifest_writer_t) );
   uchar *                  acc_data = test_alloc( wksp, 1UL, FD_RUNTIME_ACC_SZ_MAX );
+  fd_banks_t *             banks    = fd_bank_get_banks( bank );
+  banks->hard_forks[0] = (fd_hard_fork_t){ .slot = ROOT_SLOT-1UL, .cnt = 1UL };
+  banks->hard_forks[1] = (fd_hard_fork_t){ .slot = ROOT_SLOT+1UL, .cnt = 2UL };
+  banks->hard_forks[2] = (fd_hard_fork_t){ .slot = ROOT_SLOT+2UL, .cnt = 1UL };
+  __atomic_store_n( &banks->hard_fork_cnt, 2UL, __ATOMIC_RELEASE );
+
   fd_ssmanifest_writer_init( writer, bank, &identities[0], mini->runtime->accdb, bank->accdb_fork_id, acc_data );
+
+  /* Registrations after sizing must not change the stream's length or
+     the counts in entries the writer has already captured. */
+  banks->hard_forks[1].cnt++;
+  __atomic_store_n( &banks->hard_fork_cnt, 3UL, __ATOMIC_RELEASE );
+
   ulong manifest_sz = writer->serialized_sz;
   FD_TEST( manifest_sz>0UL );
   FD_LOG_NOTICE(( "manifest serialized size: %lu", manifest_sz ));
@@ -521,6 +533,9 @@ test_manifest_roundtrip( fd_svm_mini_t * mini,
   FD_TEST( fd_ssmanifest_parser_fini( parser )==FD_SSMANIFEST_PARSER_ADVANCE_DONE );
   fd_wksp_free_laddr( parser_mem );
 
+  FD_TEST( manifest->hard_fork_cnt==2UL );
+  FD_TEST( manifest->hard_forks[0].slot==ROOT_SLOT-1UL && manifest->hard_forks[0].cnt==1UL );
+  FD_TEST( manifest->hard_forks[1].slot==ROOT_SLOT+1UL && manifest->hard_forks[1].cnt==2UL );
   FD_TEST( manifest->slot==bank->f.slot );
   FD_TEST( manifest->block_height==bank->f.block_height );
   FD_TEST( !memcmp( manifest->leader_id, &identities[0], 32UL ) );
