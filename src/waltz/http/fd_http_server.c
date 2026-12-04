@@ -944,6 +944,10 @@ read_conn_http( fd_http_server_t * http,
 }
 
 static void
+write_conn_ws( fd_http_server_t * http,
+               ulong              conn_idx );
+
+static void
 read_conn_ws( fd_http_server_t * http,
               ulong              conn_idx ) {
   struct fd_http_server_ws_connection * conn = &http->ws_conns[ conn_idx-http->max_conns ];
@@ -1098,6 +1102,12 @@ again:
 
   conn->recv_started_msg  = 0;
   conn->recv_bytes_parsed = 0UL;
+  /* Start sending this message's response before handling the next
+     one, so pipelined requests don't wait behind each other.  The
+     write is non-blocking; whatever is left is sent once the socket is
+     writable, as usual. */
+  write_conn_ws( http, conn_idx );
+  if( FD_UNLIKELY( -1==http->pollfds[ conn_idx ].fd ) ) return; /* Connection was closed by the write */
   if( FD_UNLIKELY( trailing_data_len ) ) {
     memmove( conn->recv_bytes, trailing_data, trailing_data_len );
     goto again; /* Might be another message in the buffer to process */

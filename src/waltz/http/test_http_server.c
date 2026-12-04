@@ -879,6 +879,77 @@ test_ws_send_after_staging_eviction( void ) {
   ws_test_server_delete( http, scratch, client_fd );
 }
 
+/* recv_exact reads exactly sz bytes from fd. */
+
+static void
+recv_exact( int     fd,
+            uchar * buf,
+            ulong   sz ) {
+  ulong got = 0UL;
+  while( got<sz ) {
+    long n = recv( fd, buf+got, sz-got, 0 );
+    if( FD_UNLIKELY( n<0L && errno==EINTR ) ) continue;
+    FD_TEST( n>0L );
+    got += (ulong)n;
+  }
+}
+
+/* test_ws_pipelined_reply checks that the response to a websocket
+   message is written before the next message buffered on the same
+   connection is handled. */
+
+static fd_http_server_t * pipelined_http;
+static ulong              pipelined_written[ 2 ];
+static ulong              pipelined_cnt;
+
+static void
+ws_message_reply( ulong         ws_conn_id,
+                  uchar const * data,
+                  ulong         data_len,
+                  void *        ctx ) {
+  (void)ctx;
+  FD_TEST( pipelined_cnt<2UL );
+  pipelined_written[ pipelined_cnt++ ] = pipelined_http->metrics.frames_written;
+  fd_http_server_memcpy( pipelined_http, data, data_len );
+  FD_TEST( !fd_http_server_ws_send( pipelined_http, ws_conn_id ) );
+}
+
+static void
+test_ws_pipelined_reply( void ) {
+  FD_LOG_NOTICE(( "Testing WebSocket replies to pipelined messages" ));
+
+  ws_msg_state_t state = {0};
+  uchar * scratch;
+  int client_fd;
+  fd_http_server_t * http = ws_test_server_new( &scratch, &state, &client_fd );
+  ws_connect( http, client_fd, &state );
+  http->callbacks.ws_message = ws_message_reply;
+  pipelined_http = http;
+  pipelined_cnt  = 0UL;
+
+  /* Both messages arrive in one segment, so one read sees both. */
+  uchar buf[ 64 ];
+  ulong off = 0UL;
+  ws_frame( buf, &off, 0x1, 1, (uchar const *)"first",  5UL );
+  ws_frame( buf, &off, 0x1, 1, (uchar const *)"second", 6UL );
+  send_all( client_fd, (char const *)buf, off );
+  for( ulong i=0UL; i<200UL && pipelined_cnt<2UL; i++ ) poll_1ms( http );
+  FD_TEST( pipelined_cnt==2UL );
+  FD_TEST( pipelined_written[ 1 ]==pipelined_written[ 0 ]+1UL ); /* first reply out before the second message */
+
+  char const * want[ 2 ] = { "first", "second" };
+  for( ulong i=0UL; i<2UL; i++ ) {
+    uchar hdr[ 2 ];
+    recv_exact( client_fd, hdr, 2UL );
+    FD_TEST( hdr[ 0 ]==0x81 && hdr[ 1 ]==strlen( want[ i ] ) );
+    uchar got[ 8 ];
+    recv_exact( client_fd, got, hdr[ 1 ] );
+    FD_TEST( !memcmp( got, want[ i ], hdr[ 1 ] ) );
+  }
+
+  ws_test_server_delete( http, scratch, client_fd );
+}
+
 /* test_ws_fragmented_coalesced sends a multi-fragment WebSocket message
    in a single write. */
 
@@ -1705,6 +1776,7 @@ main( int     argc,
   test_treap_seed();
   test_poll_interest();
   test_ws_send_after_staging_eviction();
+  test_ws_pipelined_reply();
   test_location_raw_path();
   test_keep_alive();
   test_zero_length_status_body();

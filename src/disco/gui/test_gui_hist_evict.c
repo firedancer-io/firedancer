@@ -10,6 +10,8 @@
 #include "../metrics/fd_metrics.h"
 #include "../../ballet/json/fd_jtok.h"
 #include "../../waltz/http/fd_http_server_private.h"
+#include "../pack/fd_pack_cost.h"
+#include "../../choreo/votor/fd_vote.h"
 #include "../../flamenco/runtime/fd_system_ids.h"
 
 #include <stdlib.h>
@@ -28,7 +30,7 @@
 #define C_END_SLOT   (C_START_SLOT+SLOT_CNT-1UL) /* 1029 */
 #define BANK_SEQ     (0UL)
 
-#define TEST_STORE_BYTES (4UL<<30) /* the [tiles.gui.db_size_gib] minimum */
+#define TEST_STORE_BYTES (10UL<<30) /* the [tiles.gui.db_size_gib] minimum */
 #define TEST_TILE_CNT    (44UL)
 
 /* test_descs returns the DB descriptors for a TEST_STORE_BYTES store. */
@@ -36,7 +38,7 @@
 static fd_gui_store_desc_t const *
 test_descs( void ) {
   static fd_gui_store_desc_t descs[ FD_GUI_HIST_CNT ];
-  return fd_gui_hist_db_descs( descs, TEST_STORE_BYTES );
+  return fd_gui_hist_db_descs( descs, TEST_STORE_BYTES, TEST_TILE_CNT );
 }
 
 /* test_http_open joins gui to a fresh single-connection HTTP server
@@ -59,6 +61,11 @@ test_http_open( fd_gui_t * gui,
   gui->http = fd_http_server_join( fd_http_server_new( mem, params, (fd_http_server_callbacks_t){0}, NULL ) );
   FD_TEST( gui->http );
   return mem;
+}
+
+static void *
+timeline_http_open( fd_gui_t * gui ) {
+  return test_http_open( gui, FD_GUI_HTTP_MIN_SEND_BUFFER_SZ );
 }
 
 static void
@@ -101,6 +108,22 @@ rm_tmpdir( char const * path ) {
 
 /* ---- write helpers ---------------------------------------------------- */
 
+/* epoch_reblk rebuilds epoch's block hulls from its slot intervals, for
+   tests that write the intervals directly. */
+
+static void
+epoch_reblk( fd_gui_epoch_t * epoch ) {
+  fd_gui_epoch_timeline_blk_init( epoch );
+  for( ulong i=0UL; i<fd_ulong_min( epoch->slot_cnt, MAX_SLOTS_PER_EPOCH ); i++ ) {
+    long rs = epoch->timeline_slot_start_ns[ i ];
+    long re = epoch->timeline_slot_end_ns[ i ];
+    if( rs<0L || re<=rs ) continue;
+    ulong blk = i/FD_GUI_TIMELINE_SLOT_BLK_SZ;
+    epoch->timeline_blk_min_start_ns[ blk ] = fd_long_min( epoch->timeline_blk_min_start_ns[ blk ], rs );
+    epoch->timeline_blk_max_end_ns  [ blk ] = fd_long_max( epoch->timeline_blk_max_end_ns  [ blk ], re );
+  }
+}
+
 static void
 put_epoch( fd_gui_t * gui, ulong epoch, ulong start_slot, ulong slot_cnt ) {
   fd_gui_hist_epoch_key_t key[ 1 ];
@@ -116,6 +139,7 @@ put_epoch( fd_gui_t * gui, ulong epoch, ulong start_slot, ulong slot_cnt ) {
   rec->timeline_slot_max_end_ns   = LONG_MIN;
   rec->timeline_slot_lo_idx       = ULONG_MAX;
   rec->timeline_slot_hi_idx       = ULONG_MAX;
+  fd_gui_epoch_timeline_blk_init( rec );
   memset( rec->vote_count, 0xFF, sizeof(rec->vote_count) );
   memset( rec->timeline_slot_shred_cnt, 0xFF, sizeof(rec->timeline_slot_shred_cnt) );
 
@@ -192,7 +216,7 @@ put_timeline_day( fd_gui_t * gui,
                   ulong      day ) {
   fd_gui_timeline_day_t * rec = aligned_alloc( alignof(fd_gui_timeline_day_t), sizeof(fd_gui_timeline_day_t) );
   FD_TEST( rec );
-  memset( rec, 0xFF, sizeof(*rec) );
+  memset( rec, 0, sizeof(fd_gui_timeline_day_t) );
   rec->end_time_ns    = timeline_day_end_ns( day );
   rec->insert_time_ns = rec->end_time_ns+sec_ns( 100UL );
   FD_TEST( !fd_gui_hist_ts_append( gui, FD_GUI_HIST_TIMELINE_DAY, rec ) );
@@ -384,7 +408,7 @@ static void
 test_timeline_rollover( fd_gui_t * gui ) {
   fd_gui_timeline_day_t * rec = aligned_alloc( alignof(fd_gui_timeline_day_t), sizeof(fd_gui_timeline_day_t) );
   FD_TEST( rec );
-  memset( rec, 0xFF, sizeof(*rec) );
+  memset( rec, 0, sizeof(fd_gui_timeline_day_t) );
   ulong day_cnt = 0UL;
   ulong cap = FD_GUI_STORE_REGION_SZ / sizeof(fd_gui_timeline_day_t);
   ulong capacity = (fd_gui_store_shared_free_region_cnt( gui->db )+test_descs()[ FD_GUI_HIST_TIMELINE_DAY ].base_regions)*cap;
@@ -402,7 +426,7 @@ test_timeline_rollover( fd_gui_t * gui ) {
   fd_gui_hist_metrics_t hist_before = *fd_gui_hist_metrics( gui );
   fd_gui_timeline_day_t * regression = aligned_alloc( alignof(fd_gui_timeline_day_t), sizeof(fd_gui_timeline_day_t) );
   FD_TEST( regression );
-  memset( regression, 0, sizeof(*regression) );
+  memset( regression, 0, sizeof(fd_gui_timeline_day_t) );
   regression->insert_time_ns = sec_ns( day_cnt+1UL );
   regression->end_time_ns = timeline_day_end_ns( day_cnt-1UL )-1L;
   FD_TEST( fd_gui_hist_ts_append( gui, FD_GUI_HIST_TIMELINE_DAY, regression )==-1 );
@@ -451,7 +475,7 @@ test_resident_meta_mutation_survives_evict( fd_gui_t * gui ) {
   put_slot( gui, RM_NEW_START, slot_complete_ns( 2000UL ) );
   put_slot( gui, RM_NEW2_START, slot_complete_ns( 3000UL ) );
 
-  /* Resolve the newest (resident) epoch's record pointer and mutate the
+  /* Resolve the newer (resident) epoch's record pointer and mutate the
      per-epoch bookkeeping fields in place. */
   ulong cap = FD_GUI_STORE_REGION_SZ / fd_ulong_align_up( sizeof(fd_gui_epoch_t), 8UL );
   ulong max_cnt = test_descs()[ FD_GUI_HIST_EPOCH ].max_records;
@@ -544,12 +568,17 @@ store_open( test_store_t * s, ulong map_bytes, int instance ) {
   s->gui->max_consecutive_skips = 1024UL;
   s->gui->tile_cnt = TEST_TILE_CNT;
   s->gui->cpu_util.last_slot = ULONG_MAX;
-  s->gui->cpu_util.cur_day   = ULONG_MAX;
+  for( ulong i=0UL; i<FD_GUI_BOOT_PROGRESS_SNAPSHOT_CNT; i++ ) s->gui->summary.boot_progress.loading_snapshot[ i ].slot = ULONG_MAX; /* as fd_gui_new */
+  for( ulong i=0UL; i<FD_GUI_VOTE_SLOT_CNT; i++ ) {
+    s->gui->votes.slot[ i ].slot  = ULONG_MAX;
+    s->gui->votes.stake[ i ].slot = ULONG_MAX;
+  }
+  for( ulong i=0UL; i<FD_GUI_VOTE_CUM_SLOT_CNT; i++ ) s->gui->votes.cum[ i ].slot = ULONG_MAX;
 
   s->db_mem = aligned_alloc( fd_gui_store_align(),
-                             fd_ulong_align_up( fd_gui_hist_store_footprint( map_bytes ), fd_gui_store_align() ) );
+                             fd_ulong_align_up( fd_gui_hist_store_footprint( map_bytes, TEST_TILE_CNT ), fd_gui_store_align() ) );
   FD_TEST( s->db_mem );
-  s->gui->db = fd_gui_store_join( fd_gui_hist_store_new( s->db_mem, s->path, map_bytes, 0x0123456789abcdefUL ) );
+  s->gui->db = fd_gui_store_join( fd_gui_hist_store_new( s->db_mem, s->path, map_bytes, TEST_TILE_CNT, 0x0123456789abcdefUL ) );
   FD_TEST( s->gui->db );
 
   s->hist_mem = aligned_alloc( fd_gui_hist_align(),
@@ -577,13 +606,32 @@ test_timeline_db( fd_gui_t * gui ) {
   FD_TEST( FD_GUI_HIST_TIMELINE_TILE_DAY==12 );
   FD_TEST( FD_GUI_HIST_FEC_EVENTS==13 );
   FD_TEST( FD_GUI_HIST_FEC_EVENT_ARCHIVE==14 );
-  FD_TEST( FD_GUI_HIST_CNT==15 );
+  FD_TEST( FD_GUI_HIST_REPLAY_SLOT_STATE==15 );
+  FD_TEST( FD_GUI_HIST_TIMELINE_TILE_STATE_DAY==16 );
+  FD_TEST( FD_GUI_HIST_VOTES==17 );
+  FD_TEST( FD_GUI_HIST_VOTE_EVENTS==18 );
+  FD_TEST( FD_GUI_HIST_REPLAY_LTHASH==19 );
+  FD_TEST( FD_GUI_HIST_CNT==20 );
+  FD_TEST( !strcmp( descs[ FD_GUI_HIST_REPLAY_LTHASH ].name, "replay_lthash" ) );
+  FD_TEST( descs[ FD_GUI_HIST_REPLAY_LTHASH ].kind==FD_GUI_STORE_KIND_TS );
+  FD_TEST( descs[ FD_GUI_HIST_REPLAY_LTHASH ].ts_off==offsetof(fd_gui_store_replay_lthash_t,insert_time_ns) );
+  FD_TEST( !strcmp( descs[ FD_GUI_HIST_REPLAY_SLOT_STATE ].name, "replay_slot_state" ) );
+  FD_TEST( descs[ FD_GUI_HIST_REPLAY_SLOT_STATE ].kind==FD_GUI_STORE_KIND_TS );
+  FD_TEST( descs[ FD_GUI_HIST_REPLAY_SLOT_STATE ].ts_off==offsetof(fd_gui_store_replay_slot_state_t,insert_time_ns) );
+  FD_TEST( !strcmp( descs[ FD_GUI_HIST_TIMELINE_TILE_STATE_DAY ].name, "timeline_tile_state_day" ) );
+  FD_TEST( descs[ FD_GUI_HIST_TIMELINE_TILE_STATE_DAY ].kind==FD_GUI_STORE_KIND_KV );
+  FD_TEST( descs[ FD_GUI_HIST_TIMELINE_TILE_STATE_DAY ].key_sz==sizeof(fd_gui_hist_tile_day_key_t) );
+  /* Yesterday, today and tomorrow (prepared ahead) for every tile
+     state position. */
+  FD_TEST( (descs[ FD_GUI_HIST_TIMELINE_TILE_STATE_DAY ].base_regions-1UL)*(FD_GUI_STORE_REGION_SZ/fd_ulong_align_up( sizeof(fd_gui_timeline_tile_state_day_t), 8UL ))>=
+           FD_GUI_HIST_DAY_RECORDS*fd_ulong_min( TEST_TILE_CNT, FD_GUI_TILE_STATE_POS_CNT ) );
   FD_TEST( !strcmp( descs[ FD_GUI_HIST_FEC_EVENTS        ].name, "fec_events"        ) );
   FD_TEST( !strcmp( descs[ FD_GUI_HIST_FEC_EVENT_ARCHIVE ].name, "fec_event_archive" ) );
   FD_TEST( descs[ FD_GUI_HIST_FEC_EVENTS ].kind==FD_GUI_STORE_KIND_KV );
   FD_TEST( descs[ FD_GUI_HIST_FEC_EVENTS ].key_sz==sizeof(fd_gui_fec_event_key_t) );
   FD_TEST( descs[ FD_GUI_HIST_FEC_EVENTS ].val_sz==sizeof(fd_gui_fec_event_t) );
   FD_TEST( descs[ FD_GUI_HIST_FEC_EVENTS ].max_records==FD_GUI_FEC_RECORD_MAX );
+  FD_TEST( fd_ulong_align_up( descs[ FD_GUI_HIST_FEC_EVENTS ].val_sz, descs[ FD_GUI_HIST_FEC_EVENTS ].val_align )<=32UL );
   FD_TEST( descs[ FD_GUI_HIST_FEC_EVENT_ARCHIVE ].kind==FD_GUI_STORE_KIND_TS );
   FD_TEST( descs[ FD_GUI_HIST_FEC_EVENT_ARCHIVE ].val_sz==sizeof(fd_gui_fec_event_batch_t) );
   FD_TEST( descs[ FD_GUI_HIST_FEC_EVENT_ARCHIVE ].ts_off==offsetof(fd_gui_fec_event_batch_t,insert_time_ns) );
@@ -591,18 +639,21 @@ test_timeline_db( fd_gui_t * gui ) {
   FD_TEST( !strcmp( descs[ FD_GUI_HIST_REPLAY_TXN       ].name, "replay_txn"       ) );
   FD_TEST( descs[ FD_GUI_HIST_SHRED_EVENTS     ].val_sz==sizeof(fd_gui_shred_batch_t) );
   FD_TEST( descs[ FD_GUI_HIST_TIMELINE_DAY     ].val_sz==sizeof(fd_gui_timeline_day_t) );
+  FD_TEST( sizeof(fd_gui_timeline_day_t)<=FD_GUI_STORE_MAX_REC_SZ );
   FD_TEST( !strcmp( descs[ FD_GUI_HIST_TIMELINE_TILE_DAY ].name, "timeline_tile_day" ) );
   FD_TEST( descs[ FD_GUI_HIST_TIMELINE_TILE_DAY ].val_sz==sizeof(fd_gui_timeline_tile_day_t) );
   FD_TEST( descs[ FD_GUI_HIST_TIMELINE_TILE_DAY ].kind==FD_GUI_STORE_KIND_KV );
   FD_TEST( descs[ FD_GUI_HIST_TIMELINE_TILE_DAY ].key_sz==sizeof(fd_gui_hist_tile_day_key_t) );
-  /* Retention floors: today and yesterday for every tile, and
+  /* Retention floors: yesterday, today and tomorrow for every tile, and
      FD_GUI_HIST_MIN_EPOCHS epochs of slot/leader/epoch records, survive
      with a full head region. */
-  FD_TEST( (descs[ FD_GUI_HIST_TIMELINE_TILE_DAY ].base_regions-1UL)*(FD_GUI_STORE_REGION_SZ/sizeof(fd_gui_timeline_tile_day_t))>=2UL*FD_TOPO_MAX_TILES );
+  FD_TEST( (descs[ FD_GUI_HIST_TIMELINE_TILE_DAY ].base_regions-1UL)*(FD_GUI_STORE_REGION_SZ/sizeof(fd_gui_timeline_tile_day_t))>=FD_GUI_HIST_DAY_RECORDS*TEST_TILE_CNT );
   FD_TEST( (descs[ FD_GUI_HIST_SLOT        ].base_regions-1UL)*(FD_GUI_STORE_REGION_SZ/fd_ulong_align_up( descs[ FD_GUI_HIST_SLOT        ].val_sz, 8UL ))>=FD_GUI_HIST_MIN_EPOCHS*MAX_SLOTS_PER_EPOCH );
   FD_TEST( (descs[ FD_GUI_HIST_LEADER_SLOT ].base_regions-1UL)*(FD_GUI_STORE_REGION_SZ/fd_ulong_align_up( descs[ FD_GUI_HIST_LEADER_SLOT ].val_sz, 8UL ))>=FD_GUI_HIST_MIN_EPOCHS*FD_GUI_HIST_MAX_LEADER_SLOTS_PER_EPOCH );
   FD_TEST( (descs[ FD_GUI_HIST_EPOCH       ].base_regions-1UL)*(FD_GUI_STORE_REGION_SZ/fd_ulong_align_up( descs[ FD_GUI_HIST_EPOCH       ].val_sz, 8UL ))>=FD_GUI_HIST_MIN_EPOCHS );
-  FD_TEST( descs[ FD_GUI_HIST_TIMELINE_DAY ].base_regions>=2UL );
+  FD_TEST( descs[ FD_GUI_HIST_TIMELINE_DAY ].base_regions>=FD_GUI_HIST_DAY_RECORDS );
+  FD_TEST( offsetof(fd_gui_timeline_tile_day_t,day_idx )==offsetof(fd_gui_hist_tile_day_key_t,day_idx ) );
+  FD_TEST( offsetof(fd_gui_timeline_tile_day_t,tile_idx)==offsetof(fd_gui_hist_tile_day_key_t,tile_idx) );
   FD_TEST( descs[ FD_GUI_HIST_TIMELINE_DAY ].kind==FD_GUI_STORE_KIND_TS );
   FD_TEST( descs[ FD_GUI_HIST_TIMELINE_DAY     ].ts_off==offsetof(fd_gui_timeline_day_t,end_time_ns) );
   FD_TEST( descs[ FD_GUI_HIST_SHRED_EVENTS     ].ts_off==offsetof(fd_gui_shred_batch_t,insert_time_ns) );
@@ -616,7 +667,7 @@ test_timeline_db( fd_gui_t * gui ) {
 
   fd_gui_timeline_day_t * day = aligned_alloc( alignof(fd_gui_timeline_day_t), sizeof(fd_gui_timeline_day_t) );
   FD_TEST( day );
-  memset( day, 0xFF, sizeof(*day) );
+  memset( day, 0, sizeof(*day) );
   FD_TEST( fd_gui_timeline_field_get( day, FD_GUI_TIMELINE_GRANULARITY_250MS, FD_GUI_TIMELINE_FIELD_SKIPPED, 0UL )==ULONG_MAX );
   fd_gui_timeline_field_set( day, FD_GUI_TIMELINE_GRANULARITY_250MS, FD_GUI_TIMELINE_FIELD_SKIPPED, 0UL, (ulong)USHORT_MAX );
   FD_TEST( fd_gui_timeline_field_get( day, FD_GUI_TIMELINE_GRANULARITY_250MS, FD_GUI_TIMELINE_FIELD_SKIPPED, 0UL )==(ulong)USHORT_MAX-1UL );
@@ -684,6 +735,9 @@ test_range_live_timestamp_bounds( fd_gui_t * gui ) {
 
   fd_gui_shred_event_iter_t shred_it[ 1 ];
   fd_gui_shred_event_iter_begin( gui, shred_it, 0L, 0L );
+  FD_TEST( fd_gui_shred_event_iter_next( shred_it ) );
+  fd_gui_shred_event_iter_end( shred_it );
+  fd_gui_shred_event_iter_begin( gui, shred_it, -sec_ns( 2UL ), 0L );
   FD_TEST( fd_gui_shred_event_iter_next( shred_it ) );
   fd_gui_shred_event_t const * shred = &shred_it->event;
   FD_TEST( shred->event_time_ns==-sec_ns( 2UL ) && shred->insert_time_ns==0L && shred->slot==1UL );
@@ -949,6 +1003,167 @@ test_shred_encoding( fd_gui_t * gui ) {
 }
 
 static void
+test_shred_event_batches( fd_gui_t * gui ) {
+  long split_base = sec_ns( 30UL );
+  fd_gui_shred_event_iter_t it[ 1 ];
+  ulong dropped_event_cnt = gui->shreds.dropped_event_cnt;
+  fd_gui_shred_event_append( gui, (ulong)UINT_MAX+1UL, 0UL, FD_GUI_SLOT_SHRED_SHRED_RECEIVED_TURBINE, split_base, split_base );
+  fd_gui_shred_event_append( gui, 704UL, USHORT_MAX, FD_GUI_SLOT_SHRED_SHRED_RECEIVED_TURBINE, split_base, split_base );
+  FD_TEST( gui->shreds.dropped_event_cnt==dropped_event_cnt+2UL );
+
+  fd_gui_shred_event_append( gui, 705UL, 0UL, FD_GUI_SLOT_SHRED_SHRED_RECEIVED_TURBINE, sec_ns( 30UL )-1L, split_base );
+  fd_gui_shred_event_slot_complete( gui, 705UL, sec_ns( 30UL )+1L, sec_ns( 30UL )+500000000L );
+  fd_gui_shred_event_hist_iter_begin( gui, it, sec_ns( 30UL )-1L, sec_ns( 30UL ) );
+  FD_TEST( fd_gui_shred_event_iter_next( it ) );
+  FD_TEST( it->event.event_time_ns==sec_ns( 30UL )-1L );
+  FD_TEST( !fd_gui_shred_event_iter_next( it ) );
+  fd_gui_shred_event_iter_end( it );
+  fd_gui_shred_event_hist_iter_begin( gui, it, sec_ns( 30UL )+1L, sec_ns( 30UL )+2L );
+  FD_TEST( fd_gui_shred_event_iter_next( it ) );
+  FD_TEST( it->event.event_time_ns==sec_ns( 30UL )+1L );
+  FD_TEST( !fd_gui_shred_event_iter_next( it ) );
+  fd_gui_shred_event_iter_end( it );
+
+  fd_gui_shred_event_append( gui, 706UL, 0UL, FD_GUI_SLOT_SHRED_SHRED_RECEIVED_TURBINE, sec_ns( 32UL ), sec_ns( 31UL )+999999999L );
+  fd_gui_shred_event_slot_complete( gui, 706UL, sec_ns( 32UL )+1L, sec_ns( 31UL )+999999999L );
+  fd_gui_shred_event_hist_iter_begin( gui, it, sec_ns( 32UL ), sec_ns( 32UL )+1L );
+  FD_TEST( fd_gui_shred_event_iter_next( it ) );
+  FD_TEST( it->event.slot==706UL && it->event.event_time_ns==sec_ns( 32UL ) );
+  FD_TEST( !fd_gui_shred_event_iter_next( it ) );
+  fd_gui_shred_event_iter_end( it );
+
+  fd_gui_shred_event_append( gui, 704UL, 1UL, FD_GUI_SLOT_SHRED_SHRED_RECEIVED_TURBINE, 0L, sec_ns( 40UL ) );
+  fd_gui_shred_event_slot_complete( gui, 704UL, 0L, sec_ns( 40UL ) );
+  fd_gui_shred_event_iter_begin( gui, it, 0L, 0L );
+  FD_TEST( !fd_gui_shred_event_iter_next( it ) );
+  fd_gui_shred_event_iter_end( it );
+  fd_gui_shred_event_iter_begin( gui, it, 0L, sec_ns( 40UL ) );
+  ulong found_704 = 0UL;
+  while( fd_gui_shred_event_iter_next( it ) ) {
+    if( it->event.slot!=704UL ) continue;
+    FD_TEST( it->event.event_time_ns==0L );
+    FD_TEST( it->event.idx==fd_ushort_if( found_704==0UL, 1U, USHORT_MAX ) );
+    found_704++;
+  }
+  FD_TEST( found_704==2UL );
+  fd_gui_shred_event_iter_end( it );
+
+  fd_gui_hist_iter_t range_it[ 1 ];
+  fd_gui_shred_flush( gui, sec_ns( 41UL ) );
+  FD_TEST( !fd_gui_hist_range_begin( gui, range_it, FD_GUI_HIST_SHRED_EVENTS, sec_ns( 40UL ), sec_ns( 40UL ), NULL, NULL ) );
+  FD_TEST( fd_gui_hist_range_next( range_it ) );
+  fd_gui_shred_batch_t const * batch = range_it->rec;
+  FD_TEST( batch->insert_time_ns==sec_ns( 40UL ) && batch->event_cnt==2U );
+  FD_TEST( !fd_gui_hist_range_next( range_it ) );
+  fd_gui_hist_range_end( range_it );
+
+  fd_gui_shred_event_iter_begin( gui, it, LONG_MIN+1L, LONG_MIN+1L );
+  FD_TEST( !fd_gui_shred_event_iter_next( it ) );
+  fd_gui_shred_event_iter_end( it );
+  fd_gui_shred_event_iter_begin( gui, it, LONG_MAX-1L, LONG_MAX-1L );
+  FD_TEST( !fd_gui_shred_event_iter_next( it ) );
+  fd_gui_shred_event_iter_end( it );
+  fd_gui_shred_event_iter_begin( gui, it, LONG_MIN+1L, LONG_MAX-1L );
+  FD_TEST( fd_gui_shred_event_iter_next( it ) );
+  fd_gui_shred_event_iter_end( it );
+
+  long const extreme_timestamps[] = { LONG_MIN, 0L, LONG_MIN+1L, LONG_MAX };
+  for( ulong i=0UL; i<4UL; i++ ) {
+    fd_gui_shred_event_append( gui, 707UL, i, FD_GUI_SLOT_SHRED_SHRED_RECEIVED_TURBINE, extreme_timestamps[ i ], sec_ns( 41UL ) );
+  }
+  fd_gui_shred_event_slot_complete( gui, 707UL, LONG_MAX, sec_ns( 41UL ) );
+  fd_gui_shred_flush( gui, sec_ns( 42UL ) );
+  FD_TEST( !fd_gui_hist_range_begin( gui, range_it, FD_GUI_HIST_SHRED_EVENTS, sec_ns( 41UL ), sec_ns( 41UL ), NULL, NULL ) );
+  FD_TEST( fd_gui_hist_range_next( range_it ) );
+  batch = range_it->rec;
+  FD_TEST( batch->insert_time_ns==sec_ns( 41UL ) && batch->event_cnt==2U );
+  FD_TEST( !fd_gui_hist_range_next( range_it ) );
+  fd_gui_hist_range_end( range_it );
+  fd_gui_shred_event_iter_begin( gui, it, LONG_MIN, LONG_MAX );
+  ulong extreme_cnt = 0UL;
+  while( fd_gui_shred_event_iter_next( it ) ) {
+    if( it->event.slot!=707UL ) continue;
+    FD_TEST( extreme_cnt<2UL );
+    FD_TEST( it->event.event_time_ns==(extreme_cnt ? LONG_MAX : 0L) );
+    extreme_cnt++;
+  }
+  FD_TEST( extreme_cnt==2UL );
+  fd_gui_shred_event_iter_end( it );
+
+  FD_LOG_NOTICE(( "test_shred_event_batches: ok" ));
+}
+
+static void
+test_shred_event_root_reclaim( fd_gui_t * gui ) {
+  void * http_mem = timeline_http_open( gui );
+  gui->summary.slot_rooted = ULONG_MAX;
+
+  fd_gui_shred_event_append( gui, 899UL, 1UL, FD_GUI_SLOT_SHRED_SHRED_RECEIVED_TURBINE, 1L, 1L );
+  fd_gui_shred_event_append( gui, 900UL, 2UL, FD_GUI_SLOT_SHRED_SHRED_RECEIVED_REPAIR,  2L, 2L );
+  fd_gui_shred_event_append( gui, 901UL, 3UL, FD_GUI_SLOT_SHRED_SHRED_PUBLISHED,        3L, 3L );
+  fd_gui_shred_event_append( gui, 898UL, 4UL, FD_GUI_SLOT_SHRED_SHRED_REPLAY_EXEC_DONE, 4L, 4L );
+  fd_gui_shred_event_append( gui, 902UL, 5UL, FD_GUI_SLOT_SHRED_REPAIR_REQUEST,          5L, 5L );
+
+  /* Rooting a slot closes the slots below its parent. */
+  put_slot( gui, 901UL, 6L );
+  fd_gui_slot_get( gui, 901UL, BANK_SEQ )->parent_slot = ULONG_MAX;
+  fd_gui_handle_root_advanced( gui, 901UL, BANK_SEQ, 6L );
+
+  FD_TEST( gui->shreds.closed_slot_wmark==900UL );
+  FD_TEST( gui->shreds.builder.batch.event_cnt==5UL );
+  FD_TEST( count_ts( gui, FD_GUI_HIST_SHRED_EVENTS, 898UL )==1UL );
+  FD_TEST( count_ts( gui, FD_GUI_HIST_SHRED_EVENTS, 899UL )==1UL );
+
+  fd_gui_shred_event_append( gui, 899UL, 6UL, FD_GUI_SLOT_SHRED_SHRED_RECEIVED_TURBINE, 7L, 7L );
+  FD_TEST( gui->shreds.dropped_event_cnt==1UL );
+  FD_TEST( gui->shreds.builder.batch.event_cnt==5UL );
+
+  put_slot( gui, 900UL, 8L );
+  fd_gui_slot_get( gui, 900UL, BANK_SEQ )->parent_slot = ULONG_MAX;
+  fd_gui_handle_root_advanced( gui, 901UL, BANK_SEQ, 8L );
+  FD_TEST( gui->shreds.closed_slot_wmark==900UL );
+  fd_gui_handle_root_advanced( gui, 900UL, BANK_SEQ, 8L );
+  FD_TEST( gui->shreds.closed_slot_wmark==900UL );
+
+  put_slot( gui, 902UL, 9L );
+  fd_gui_slot_get( gui, 902UL, BANK_SEQ )->parent_slot = ULONG_MAX;
+  fd_gui_handle_root_advanced( gui, 902UL, BANK_SEQ, 9L );
+
+  FD_TEST( gui->shreds.closed_slot_wmark==901UL );
+  FD_TEST( gui->shreds.builder.batch.event_cnt==5UL );
+  FD_TEST( count_ts( gui, FD_GUI_HIST_SHRED_EVENTS, 899UL )==1UL );
+  FD_TEST( count_ts( gui, FD_GUI_HIST_SHRED_EVENTS, 900UL )==1UL );
+  fd_gui_shred_event_iter_t it;
+  fd_gui_shred_event_iter_begin( gui, &it, 0L, 9L );
+  ulong flushed = 0UL;
+  while( fd_gui_shred_event_iter_next( &it ) ) {
+    FD_TEST( it.event.event!=FD_GUI_SLOT_SHRED_SHRED_SLOT_COMPLETE );
+    flushed += it.event.slot<901UL;
+  }
+  fd_gui_shred_event_iter_end( &it );
+  FD_TEST( flushed==3UL );
+
+  /* Completion alone closes nothing; only the root cutoff does. */
+  fd_gui_shred_event_slot_complete( gui, 901UL, 10L, 10L );
+  FD_TEST( (901UL>=fd_gui_event_closed_slot_wmark( gui )) );
+  FD_TEST( count_ts( gui, FD_GUI_HIST_SHRED_EVENTS, 901UL )==2UL );
+  fd_gui_shred_event_append( gui, 901UL, 7UL, FD_GUI_SLOT_SHRED_SHRED_RECEIVED_TURBINE, 11L, 11L );
+  FD_TEST( gui->shreds.dropped_event_cnt==1UL );
+  FD_TEST( count_ts( gui, FD_GUI_HIST_SHRED_EVENTS, 901UL )==3UL );
+
+  put_slot( gui, 903UL, 12L );
+  fd_gui_slot_get( gui, 903UL, BANK_SEQ )->parent_slot = ULONG_MAX;
+  fd_gui_handle_root_advanced( gui, 903UL, BANK_SEQ, 12L );
+  FD_TEST( (901UL<fd_gui_event_closed_slot_wmark( gui )) );
+  FD_TEST( (902UL>=fd_gui_event_closed_slot_wmark( gui )) );
+  FD_TEST( gui->shreds.builder.batch.event_cnt==7UL );
+
+  test_http_close( gui, http_mem );
+
+  FD_LOG_NOTICE(( "test_shred_event_root_reclaim: ok" ));
+}
+
+static void
 test_shred_storage( fd_gui_t * gui ) {
   ulong const cnt = 70000UL;
   long const base = sec_ns( 200UL );
@@ -1082,6 +1297,1189 @@ test_shred_epoch_retention( fd_gui_t * gui,
 
 /* ---- timeline queries ---------------------------------------------- */
 
+
+/* Response slices borrow the HTTP staging buffer until the next write. */
+typedef struct {
+  char const * ptr;
+  ulong        sz;
+} test_json_t;
+
+static test_json_t
+test_json_field( test_json_t  json,
+                 char const * field ) {
+  fd_jtok_t j[ 1 ];
+  fd_jtok_init( j, json.ptr, json.sz );
+  fd_jtok_str_t key;
+  test_json_t result = {0};
+  fd_jtok_obj_enter( j );
+  while( fd_jtok_obj_next( j, &key ) ) {
+    if( fd_jtok_str_eq( &key, field ) ) fd_jtok_raw( j, &result.ptr, &result.sz );
+  }
+  FD_TEST( !fd_jtok_fini( j ) );
+  return result;
+}
+
+static test_json_t
+test_json_index( test_json_t json,
+                 int         index ) {
+  fd_jtok_t j[ 1 ];
+  fd_jtok_init( j, json.ptr, json.sz );
+  test_json_t result = {0};
+  int i = 0;
+  fd_jtok_arr_enter( j );
+  while( fd_jtok_arr_next( j ) ) {
+    if( i++==index ) fd_jtok_raw( j, &result.ptr, &result.sz );
+    if( result.ptr ) return result;
+  }
+  FD_TEST( !fd_jtok_fini( j ) && result.ptr );
+  return result;
+}
+
+static int
+test_json_count( test_json_t json ) {
+  fd_jtok_t j[ 1 ];
+  fd_jtok_init( j, json.ptr, json.sz );
+  int count = 0;
+  fd_jtok_arr_enter( j );
+  while( fd_jtok_arr_next( j ) ) count++;
+  FD_TEST( !fd_jtok_fini( j ) );
+  return count;
+}
+
+static int
+test_json_kind( test_json_t json ) {
+  fd_jtok_t j[ 1 ];
+  fd_jtok_init( j, json.ptr, json.sz );
+  return fd_jtok_peek( j );
+}
+
+static ulong
+test_json_ulong( test_json_t json ) {
+  fd_jtok_t j[ 1 ];
+  fd_jtok_init( j, json.ptr, json.sz );
+  ulong value = 0UL;
+  fd_jtok_ulong( j, &value );
+  FD_TEST( !fd_jtok_fini( j ) );
+  return value;
+}
+
+static double
+test_json_double( test_json_t json ) {
+  char buf[ 64 ];
+  FD_TEST( json.sz && json.sz<sizeof(buf) );
+  memcpy( buf, json.ptr, json.sz );
+  buf[ json.sz ] = '\0';
+  char * end;
+  double value = strtod( buf, &end );
+  FD_TEST( end!=buf );
+  return value;
+}
+
+static int
+test_json_string_eq( test_json_t  json,
+                     char const * expected ) {
+  fd_jtok_t j[ 1 ];
+  fd_jtok_init( j, json.ptr, json.sz );
+  fd_jtok_str_t value;
+  fd_jtok_str( j, &value );
+  FD_TEST( !fd_jtok_fini( j ) );
+  return fd_jtok_str_eq( &value, expected );
+}
+
+static test_json_t
+timeline_response( fd_gui_t * gui ) {
+  FD_TEST( !gui->http->stage_err );
+  ulong len = fd_http_server_stage_len( gui->http );
+  FD_TEST( len && gui->http->stage_off%gui->http->oring_sz+len<=gui->http->oring_sz );
+  test_json_t json = { (char const *)gui->http->oring+gui->http->stage_off%gui->http->oring_sz, len };
+  fd_jtok_t j[ 1 ];
+  fd_jtok_init( j, json.ptr, json.sz );
+  FD_TEST( !fd_jtok_fini( j ) );
+  fd_http_server_stage_trunc( gui->http, 0UL );
+  return json;
+}
+
+/* timeline_value returns a field of a response's value, or of its only
+   chunk for raw row queries. */
+
+static test_json_t
+timeline_value( test_json_t  json,
+                char const * field ) {
+  test_json_t value  = test_json_field( json, "value" );
+  test_json_t result = test_json_field( value, field );
+  test_json_t chunks = test_json_field( value, "chunks" );
+  if( !result.ptr && chunks.ptr ) result = test_json_field( test_json_index( chunks, 0 ), field );
+  return result;
+}
+
+static void
+test_fec_event_index( fd_gui_t * gui ) {
+  long const ts = sec_ns( 10UL );
+  ulong const cnt = FD_GUI_FEC_RECORD_MAX;
+  /* The earliest event time a record admitted at ts+30 can hold.  Late
+     dedup updates before it are skewed and rejected
+     (FD_GUI_FEC_EVENT_LAG_MAX_NS). */
+  long const early = ts+30L-FD_GUI_FEC_EVENT_LAG_MAX_NS;
+  ulong const clamped0 = gui->shreds.clamped_fec_event_cnt;
+  for( ulong i=0UL; i<cnt; i++ ) {
+    fd_gui_fec_event_append( gui, 100UL+i/65535UL, i%65535UL, FD_GUI_SLOT_SHRED_REPAIR_REQUEST, ts+20L, ts+30L );
+  }
+  FD_TEST( !gui->shreds.dropped_fec_event_cnt );
+  fd_gui_store_kv_scan_t scan;
+  fd_gui_store_kv_scan_begin( gui->db, &scan, FD_GUI_HIST_FEC_EVENTS );
+  FD_TEST( scan.end-scan.cur==cnt );
+  fd_gui_fec_event_key_t key = { .slot=100U, .idx=0U, .event=FD_GUI_SLOT_SHRED_REPAIR_REQUEST };
+  fd_gui_fec_event_t * first = fd_gui_hist_kv_get( gui, FD_GUI_HIST_FEC_EVENTS, &key );
+  FD_TEST( first && first->insert_time_ns==ts+30L );
+  fd_gui_fec_event_append( gui, 100UL, 0UL, key.event, early-1L, ts+sec_ns( 5UL ) );
+  FD_TEST( first->event_time_ns==ts+20L );
+  fd_gui_fec_event_append( gui, 100UL, 0UL, key.event, early, ts+sec_ns( 5UL ) );
+  fd_gui_fec_event_append( gui, 100UL, 0UL, key.event, ts+40L, ts+sec_ns( 6UL ) );
+  FD_TEST( first->event_time_ns==early && first->insert_time_ns==ts+30L );
+  FD_TEST( gui->shreds.clamped_fec_event_cnt==clamped0+1UL );
+  /* A full open event head drops new admissions. */
+  fd_gui_event_closed_slot_wmark_advance( gui, 51UL );
+  fd_gui_fec_event_append( gui, 999UL, 0UL, key.event, ts, ts );
+  FD_TEST( gui->shreds.dropped_fec_event_cnt==1UL );
+  FD_TEST( !fd_gui_hist_evict_step( gui ) );
+  fd_gui_shred_event_iter_t it;
+  fd_gui_fec_event_iter_begin( gui, &it, early, early+1L );
+  FD_TEST( fd_gui_shred_event_iter_next( &it ) && it.event.event_time_ns==early && it.event.slot==100U );
+  FD_TEST( !fd_gui_shred_event_iter_next( &it ) );
+  fd_gui_shred_event_iter_end( &it );
+
+  fd_gui_fec_event_iter_begin( gui, &it, 0L, LONG_MAX );
+  for( ulong i=0UL; i<cnt; i++ ) {
+    FD_TEST( fd_gui_shred_event_iter_next( &it ) );
+    FD_TEST( it.event.slot==100UL+i/65535UL && it.event.idx==i%65535UL );
+    FD_TEST( it.event.event_time_ns==(i ? ts+20L : early) );
+  }
+  FD_TEST( !fd_gui_shred_event_iter_next( &it ) );
+  fd_gui_shred_event_iter_end( &it );
+  void * http_mem = timeline_http_open( gui );
+  FD_TEST( !fd_gui_printf_timeline_query_fec_events( gui, early, early+1L, 7UL ) );
+  FD_TEST( test_json_count( timeline_value( timeline_response( gui ), "idx" ) )==1 );
+  test_http_close( gui, http_mem );
+
+  fd_gui_event_closed_slot_wmark_advance( gui, 101UL );
+  for( ulong i=0UL; i<65535UL; i++ ) {
+    fd_gui_fec_event_append( gui, 1000UL, i, key.event, ts+50L, ts+50L );
+  }
+  FD_TEST( gui->shreds.dropped_fec_event_cnt==1UL );
+  FD_TEST( !fd_gui_hist_kv_get( gui, FD_GUI_HIST_FEC_EVENTS, &key ) );
+  fd_gui_fec_event_append( gui, 100UL, 0UL, key.event, 0L, ts+60L );
+  FD_TEST( gui->shreds.dropped_fec_event_cnt==2UL );
+  fd_gui_store_kv_scan_begin( gui->db, &scan, FD_GUI_HIST_FEC_EVENTS );
+  FD_TEST( scan.end-scan.cur<=cnt );
+  FD_TEST( fd_gui_store_kv_scan_next( &scan ) );
+  FD_TEST( ((fd_gui_fec_event_t const *)scan.rec)->key.slot==101U );
+  FD_TEST( !fd_gui_hist_evict_step( gui ) );
+  key.slot = 101U;
+  fd_gui_fec_event_append( gui, key.slot, key.idx, key.event, early+1L, ts+70L );
+  FD_TEST( ((fd_gui_fec_event_t *)fd_gui_hist_kv_get( gui, FD_GUI_HIST_FEC_EVENTS, &key ))->event_time_ns==early+1L );
+  FD_TEST( gui->shreds.dropped_fec_event_cnt==2UL );
+
+  fd_gui_event_closed_slot_wmark_advance( gui, 1001UL );
+  FD_TEST( !fd_gui_hist_evict_step( gui ) ); /* closed base retained until owner writes */
+  for( ulong i=0UL; i<cnt; i++ ) {
+    fd_gui_fec_event_append( gui, 1100UL+i/65535UL, i%65535UL, key.event, ts+90L, ts+90L );
+  }
+  ulong used, cap, free_bytes, used_slots, cap_slots, free_slots;
+  fd_gui_store_ring_stats( gui->db, FD_GUI_HIST_FEC_EVENTS, &used, &cap, &free_bytes, &used_slots, &cap_slots, &free_slots );
+  FD_TEST( used_slots<=cnt && used_slots>cnt-512UL && cap<=2UL*FD_GUI_STORE_REGION_SZ );
+  FD_TEST( cap_slots==cap/32UL );
+  /* Cycling staging must not destroy history.  This exceeds the old hard
+     retention ceiling and includes the timestamp updated into the past. */
+  FD_TEST( count_ts( gui, FD_GUI_HIST_FEC_EVENTS, ULONG_MAX )==2UL*cnt+65535UL );
+  fd_gui_fec_event_iter_begin( gui, &it, early, early+1L );
+  FD_TEST( fd_gui_shred_event_iter_next( &it ) && it.event.slot==100U );
+  FD_TEST( !fd_gui_shred_event_iter_next( &it ) );
+  fd_gui_shred_event_iter_end( &it );
+  FD_LOG_NOTICE(( "test_fec_event_index: quota %lu, stride %lu, regions %lu; ok", cnt, used/used_slots, cap/FD_GUI_STORE_REGION_SZ ));
+}
+
+/* Explicit owner deletion for closure/query fixtures.  Production quota
+   pressure and the pinned-head retry are exercised by test_fec_event_index. */
+static int
+closed_fec( ulong dbi, void const * rec, void * gui ) {
+  (void)dbi;
+  return ((fd_gui_fec_event_t const *)rec)->key.slot<fd_gui_event_closed_slot_wmark( gui );
+}
+
+static ulong
+reclaim_closed_fec( fd_gui_t * gui ) {
+  return fd_gui_store_reclaim( gui->db, FD_GUI_HIST_FEC_EVENTS, ULONG_MAX, closed_fec, gui );
+}
+
+static void
+test_fec_prefix_guards( fd_gui_t * gui ) {
+  long ts = sec_ns( 10UL );
+  fd_gui_fec_event_append( gui, 100UL, 0UL, FD_GUI_SLOT_SHRED_REPAIR_REQUEST, ts, ts );
+  fd_gui_fec_event_append( gui, 101UL, 0UL, FD_GUI_SLOT_SHRED_REPAIR_REQUEST, ts, ts );
+  /* Replay completion and a completed slot record do not close a slot,
+     so its records are neither reclaimed nor locked out. */
+  fd_gui_shred_event_slot_complete( gui, 101UL, ts, ts );
+  fd_gui_shred_flush( gui, ts+sec_ns( 1UL ) );
+  FD_TEST( !fd_gui_hist_evict_step( gui ) );
+  FD_TEST( !reclaim_closed_fec( gui ) );
+  FD_TEST( count_ts( gui, FD_GUI_HIST_FEC_EVENTS, ULONG_MAX )==3UL );
+  put_slot( gui, 100UL, ts );
+  FD_TEST( (100UL>=fd_gui_event_closed_slot_wmark( gui )) );
+  fd_gui_shred_event_append( gui, 100UL, 1UL, FD_GUI_SLOT_SHRED_REPAIR_REQUEST, ts, ts );
+  FD_TEST( !gui->shreds.dropped_event_cnt );
+  FD_TEST( gui->shreds.builder.batch.event_cnt==1UL );
+  FD_TEST( !reclaim_closed_fec( gui ) );
+  fd_gui_event_closed_slot_wmark_advance( gui, 102UL );
+  FD_TEST( (100UL<fd_gui_event_closed_slot_wmark( gui )) && (101UL<fd_gui_event_closed_slot_wmark( gui )) );
+  FD_TEST( reclaim_closed_fec( gui ) );
+  FD_TEST( !count_ts( gui, FD_GUI_HIST_FEC_EVENTS, ULONG_MAX ) );
+  fd_gui_fec_event_append( gui, 100UL, 0UL, FD_GUI_SLOT_SHRED_REPAIR_REQUEST, 1L, ts );
+  FD_TEST( gui->shreds.dropped_fec_event_cnt==1UL );
+  FD_LOG_NOTICE(( "test_fec_prefix_guards: no selective eviction, permanent vs transient closure: ok" ));
+}
+
+static void
+test_timeline_live_events( test_store_t * s ) {
+  fd_gui_t * gui = s->gui;
+  long const ts = sec_ns( 10UL );
+  void * http_mem = timeline_http_open( gui );
+
+  fd_gui_fec_event_append( gui, 100UL, 1UL, FD_GUI_SLOT_SHRED_REPAIR_REQUEST, ts+20L, ts );
+  fd_gui_fec_event_append( gui, 101UL, 2UL, FD_GUI_SLOT_SHRED_SHRED_RECEIVED_TURBINE, ts+30L, ts );
+  fd_gui_fec_event_append( gui, 100UL, 1UL, FD_GUI_SLOT_SHRED_REPAIR_REQUEST, ts+10L, ts );
+  FD_TEST( !gui->shreds.dropped_fec_event_cnt );
+  fd_gui_shred_event_append( gui, 100UL, 32UL, FD_GUI_SLOT_SHRED_REPAIR_REQUEST, ts+10L, ts+10L );
+  FD_TEST( gui->shreds.builder.batch.event_cnt==1UL );
+
+  FD_TEST( !fd_gui_printf_timeline_query_fec_events( gui, ts+10L, ts+30L, 7UL ) );
+  test_json_t json = timeline_response( gui );
+  FD_TEST( test_json_count( timeline_value( json, "idx" ) )==1 );
+  /* FEC bounds are admission times (all ts here) widened by the lag
+     clamp, so they are conservative. */
+  FD_TEST( test_json_string_eq( timeline_value( json, "available_start_ns" ), "9000000000" ) ); /* ts-FD_GUI_FEC_EVENT_LAG_MAX_NS */
+  FD_TEST( test_json_string_eq( timeline_value( json, "available_end_ns" ), "11000000001" ) );
+  FD_TEST( !test_json_field( test_json_field( json, "value" ), "shred_idx" ).ptr );
+
+  FD_TEST( !fd_gui_printf_timeline_query_fec_events( gui, ts+11L, ts+30L, 7UL ) );
+  json = timeline_response( gui );
+  FD_TEST( !test_json_count( timeline_value( json, "idx" ) ) );
+
+
+  FD_TEST( !fd_gui_printf_timeline_query_shreds( gui, ts, ts+30L, 7UL ) );
+  json = timeline_response( gui );
+  FD_TEST( test_json_count( timeline_value( json, "idx" ) )==1 );
+  FD_TEST( test_json_kind( timeline_value( json, "available_start_ns" ) )==FD_JTOK_STR );
+  FD_TEST( test_json_string_eq( timeline_value( json, "available_end_ns" ), "12000000000" ) );
+  FD_TEST( !fd_gui_shred_window_is_empty( gui, ts, ts+30L ) );
+  fd_gui_printf_shred_updates( gui, ts, ts+9L );
+  json = timeline_response( gui );
+  FD_TEST( !test_json_count( timeline_value( json, "shred_idx" ) ) );
+  fd_gui_printf_shred_updates( gui, ts, ts+10L );
+  json = timeline_response( gui );
+  FD_TEST( test_json_string_eq( test_json_field( json, "key" ), "live_shreds" ) );
+  FD_TEST( test_json_count( timeline_value( json, "shred_idx" ) )==1 );
+  FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "shred_idx" ), 0 ) )==32UL );
+  FD_TEST( test_json_string_eq( timeline_value( json, "reference_ts" ), "10000000010" ) );
+  FD_TEST( test_json_string_eq( test_json_index( timeline_value( json, "event_ts_delta" ), 0 ), "0" ) );
+  fd_gui_printf_shred_updates( gui, ts+11L, ts+30L );
+  json = timeline_response( gui );
+  FD_TEST( !test_json_count( timeline_value( json, "shred_idx" ) ) );
+
+  fd_gui_timeline_handle_fec( gui, 100UL, 1, ts+10L, 32UL, 16UL, 16UL, ts+40L );
+  fd_gui_timeline_handle_fec( gui, 100UL, 1, ts+10L, 32UL, 16UL, 16UL, ts+40L );
+  fd_gui_timeline_handle_fec( gui, 100UL, 1, ts+11L, 32UL, 16UL, 16UL, ts+40L );
+  fd_gui_timeline_day_t const * day = fd_gui_timeline_day_get( gui, 0UL );
+  FD_TEST( day );
+  FD_TEST( fd_gui_timeline_field_get( day, FD_GUI_TIMELINE_GRANULARITY_250MS, FD_GUI_TIMELINE_FIELD_PUBLISHED, 40UL )==192UL );
+  FD_TEST( fd_gui_timeline_field_get( day, FD_GUI_TIMELINE_GRANULARITY_250MS, FD_GUI_TIMELINE_FIELD_TURBINE, 40UL )==96UL );
+
+  FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_shreds", "250ms", 3UL, ts, 1UL, 7UL ) );
+  json = timeline_response( gui );
+  FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "published" ), 0 ) )==192UL );
+  FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "repair" ), 0 ) )==48UL );
+  FD_TEST( test_json_string_eq( timeline_value( json, "available_start_ns" ), "0" ) );
+  FD_TEST( test_json_string_eq( timeline_value( json, "available_end_ns" ), "86400000000000" ) );
+  /* With a clock, it ends FD_GUI_TIMELINE_WRITTEN_LAG_NS before now:
+     aggregates are complete before it, not to the end of the day. */
+  gui->now = ts + sec_ns( 1UL );
+  FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_shreds", "250ms", 3UL, ts, 1UL, 7UL ) );
+  json = timeline_response( gui );
+  FD_TEST( test_json_string_eq( timeline_value( json, "available_end_ns" ), "10800000000" ) );
+  gui->now = 0L;
+
+  /* Slot aggregates come from the same day record as the shreds. */
+  FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_slots", "250ms", 3UL, ts, 1UL, 7UL ) );
+  json = timeline_response( gui );
+  FD_TEST( test_json_string_eq( timeline_value( json, "available_start_ns" ), "0" ) );
+  FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "start_slot" ), 0 ) )==100UL );
+  FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "end_slot" ), 0 ) )==100UL );
+
+  fd_gui_event_closed_slot_wmark_advance( gui, 101UL );
+  /* One event is archived; queries now merge archive + open KV. */
+  FD_TEST( fd_gui_fec_archive( gui, 512UL )==1UL );
+  FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_shreds", "250ms", 3UL, ts, 1UL, 7UL ) );
+  json = timeline_response( gui );
+  FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "published" ), 0 ) )==192UL );
+  FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "repair" ), 0 ) )==48UL );
+  FD_TEST( test_json_kind( timeline_value( json, "available_start_ns" ) )==FD_JTOK_STR );
+
+  FD_TEST( !fd_gui_printf_timeline_query_shreds( gui, ts, ts+30L, 7UL ) );
+  json = timeline_response( gui );
+  FD_TEST( test_json_count( timeline_value( json, "idx" ) )==1 );
+  fd_gui_printf_shred_rebroadcast( gui, ts, ts+10L );
+  json = timeline_response( gui );
+  FD_TEST( test_json_count( timeline_value( json, "shred_idx" ) )==1 );
+  FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "shred_idx" ), 0 ) )==32UL );
+  FD_TEST( test_json_string_eq( timeline_value( json, "reference_ts" ), "10000000010" ) );
+  fd_gui_printf_shred_updates( gui, ts+11L, ts+50L );
+  json = timeline_response( gui );
+  FD_TEST( !test_json_count( timeline_value( json, "shred_idx" ) ) );
+  FD_TEST( !fd_gui_printf_timeline_query_fec_events( gui, ts, ts+100L, 7UL ) );
+  json = timeline_response( gui );
+  FD_TEST( test_json_count( timeline_value( json, "idx" ) )==2 );
+  FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "idx" ), 0 ) )==1UL );
+  FD_TEST( test_json_string_eq( timeline_value( json, "reference_ts" ), "10000000010" ) );
+
+  /* Slot aggregates are served from the day record whatever the
+     detailed transaction history holds. */
+  append_replay_txn( gui, sec_ns( 1UL ), sec_ns( 1UL ), 99UL );
+  FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_slots", "250ms", 3UL, ts, 1UL, 7UL ) );
+  json = timeline_response( gui );
+  FD_TEST( (test_json_kind( timeline_value( json, "available_start_ns" ) )==FD_JTOK_STR) );
+  FD_TEST( (test_json_kind( timeline_value( json, "available_end_ns" ) )==FD_JTOK_STR) );
+  FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "start_slot" ), 0 ) )==100UL );
+
+
+  fd_gui_event_closed_slot_wmark_advance( gui, 101UL );
+  FD_TEST( gui->shreds.builder.batch.event_cnt==1UL );
+  FD_TEST( count_ts( gui, FD_GUI_HIST_FEC_EVENTS, ULONG_MAX )==2UL );
+  fd_gui_shred_event_iter_t ei;
+  fd_gui_fec_event_iter_begin( gui, &ei, ts, ts+100L );
+  FD_TEST( fd_gui_shred_event_iter_next( &ei ) && ei.event.slot==100UL && ei.event.idx==1U );
+  FD_TEST( fd_gui_shred_event_iter_next( &ei ) && ei.event.slot==101UL && ei.event.idx==2U );
+  FD_TEST( !fd_gui_shred_event_iter_next( &ei ) );
+  fd_gui_shred_event_iter_end( &ei );
+  fd_gui_event_closed_slot_wmark_advance( gui, 99UL );
+  fd_gui_shred_event_append( gui, 100UL, 33UL, FD_GUI_SLOT_SHRED_REPAIR_REQUEST, ts+60L, ts+60L );
+  FD_TEST( gui->shreds.closed_slot_wmark==101UL && gui->shreds.dropped_event_cnt==1UL );
+
+  fd_gui_shred_event_slot_complete( gui, 101UL, ts+70L, ts+70L );
+  fd_gui_shred_event_slot_complete( gui, 101UL, ts+80L, ts+80L );
+  fd_gui_fec_event_iter_begin( gui, &ei, ts+70L, ts+81L );
+  for( ulong i=0UL; i<2UL; i++ ) {
+    FD_TEST( fd_gui_shred_event_iter_next( &ei ) );
+    FD_TEST( ei.event.idx==USHORT_MAX && ei.event.event==FD_GUI_SLOT_SHRED_SHRED_SLOT_COMPLETE );
+    FD_TEST( ei.event.event_time_ns==ts+70L+10L*(long)i );
+  }
+  FD_TEST( !fd_gui_shred_event_iter_next( &ei ) );
+  fd_gui_shred_event_iter_end( &ei );
+  for( int earlier=0; earlier<2; earlier++ ) {
+    if( earlier ) fd_gui_shred_event_slot_complete( gui, 101UL, ts+60L, ts+90L );
+    FD_TEST( !fd_gui_printf_timeline_query_fec_events( gui, ts+60L, ts+81L, 7UL ) );
+    json = timeline_response( gui );
+    FD_TEST( test_json_count( timeline_value( json, "idx" ) )==2+earlier );
+    FD_TEST( (test_json_kind( test_json_index( timeline_value( json, "idx" ), 0 ) )==FD_JTOK_NULL) );
+    FD_TEST( test_json_string_eq( timeline_value( json, "reference_ts" ), earlier ? "10000000060" : "10000000070" ) );
+
+    FD_TEST( !fd_gui_printf_timeline_query_fec_events( gui, ts+71L, ts+81L, 7UL ) );
+    json = timeline_response( gui );
+    FD_TEST( test_json_count( timeline_value( json, "idx" ) )==1 );
+
+    FD_TEST( !fd_gui_printf_timeline_query_shreds( gui, ts+60L, ts+81L, 7UL ) );
+    json = timeline_response( gui );
+    FD_TEST( test_json_count( timeline_value( json, "idx" ) )==2+earlier );
+
+  }
+  /* A completed but unconfirmed slot still admits late events. */
+  put_slot( gui, 101UL, ts+80L );
+  fd_gui_fec_event_append( gui, 101UL, 3UL, FD_GUI_SLOT_SHRED_REPAIR_REQUEST, ts+90L, ts );
+  FD_TEST( !gui->shreds.dropped_fec_event_cnt );
+  FD_TEST( count_ts( gui, FD_GUI_HIST_FEC_EVENTS, ULONG_MAX )==6UL );
+  fd_gui_event_closed_slot_wmark_advance( gui, 102UL );
+  fd_gui_fec_event_append( gui, 101UL, 4UL, FD_GUI_SLOT_SHRED_REPAIR_REQUEST, ts+90L, ts );
+  FD_TEST( gui->shreds.dropped_fec_event_cnt==1UL );
+  FD_TEST( count_ts( gui, FD_GUI_HIST_FEC_EVENTS, ULONG_MAX )==6UL );
+  day = fd_gui_timeline_day_get( gui, 0UL );
+  FD_TEST( day && fd_gui_timeline_field_get( day, FD_GUI_TIMELINE_GRANULARITY_250MS, FD_GUI_TIMELINE_FIELD_PUBLISHED, 40UL )==192UL );
+
+  test_http_close( gui, http_mem );
+  FD_LOG_NOTICE(( "test_timeline_live_events: ok" ));
+}
+
+static void
+test_timeline_closure_cutoff( fd_gui_t * gui ) {
+  long ts = sec_ns( 10UL );
+  /* Any number of replay completions closes nothing. */
+  for( ulong slot=1UL; slot<=70000UL; slot++ ) fd_gui_shred_event_slot_complete( gui, slot, ts, ts );
+  ulong invalid[] = { (ulong)UINT_MAX+1UL, (ulong)LONG_MAX, ULONG_MAX };
+  ulong appends = fd_gui_store_metrics( gui->db )->ts_appends[ FD_GUI_HIST_SHRED_EVENTS ];
+  for( ulong i=0UL; i<3UL; i++ ) fd_gui_shred_event_slot_complete( gui, invalid[ i ], ts, ts );
+  FD_TEST( fd_gui_store_metrics( gui->db )->ts_appends[ FD_GUI_HIST_SHRED_EVENTS ]==appends );
+  FD_TEST( !gui->shreds.closed_slot_wmark );
+  ulong dropped = gui->shreds.dropped_event_cnt;
+  fd_gui_shred_event_append( gui, 1UL, 32UL, FD_GUI_SLOT_SHRED_REPAIR_REQUEST, ts, ts );
+  FD_TEST( gui->shreds.dropped_event_cnt==dropped );
+
+  /* The cutoff only moves forward and ignores ULONG_MAX. */
+  ulong cutoffs[] = { 70001UL, 60000UL, ULONG_MAX, 70002UL };
+  ulong expect[]  = { 70001UL, 70001UL, 70001UL, 70002UL };
+  for( ulong i=0UL; i<4UL; i++ ) {
+    fd_gui_event_closed_slot_wmark_advance( gui, cutoffs[ i ] );
+    FD_TEST( gui->shreds.closed_slot_wmark==expect[ i ] );
+  }
+  FD_TEST( (70001UL<fd_gui_event_closed_slot_wmark( gui )) );
+  FD_TEST( (70002UL>=fd_gui_event_closed_slot_wmark( gui )) );
+  ulong slots[] = { 1UL, 70001UL, 70002UL };
+  ulong fec_dropped = gui->shreds.dropped_fec_event_cnt;
+  for( ulong j=0UL; j<3UL; j++ ) {
+    fd_gui_shred_event_append( gui, slots[ j ], 32UL, FD_GUI_SLOT_SHRED_REPAIR_REQUEST, ts, ts );
+    fd_gui_fec_event_append( gui, slots[ j ], 1UL, FD_GUI_SLOT_SHRED_REPAIR_REQUEST, ts, ts );
+  }
+  FD_TEST( gui->shreds.dropped_event_cnt==dropped+2UL );
+  FD_TEST( gui->shreds.dropped_fec_event_cnt==fec_dropped+2UL );
+  FD_LOG_NOTICE(( "test_timeline_closure_cutoff: replay completions do not close, monotone cutoff: ok" ));
+}
+
+/* The replayed (non-leader) completion path counts a locally produced
+   slot once however often it completes. */
+static void
+test_timeline_replay_batches( fd_gui_t * gui ) {
+  void * http_mem = timeline_http_open( gui );
+  long const  ts   = sec_ns( 10UL );
+  ulong const slot = 600UL;
+  gui->slot_txn_scratch.max                   = 8UL;
+  gui->summary.slot_caught_up                = ULONG_MAX;
+  for( ulong i=0UL; i<FD_GUI_TURBINE_SLOT_HISTORY_SZ; i++ ) gui->summary.slots_max_turbine[ i ].slot = ULONG_MAX;
+  fd_replay_slot_completed_t completed = { .slot=slot, .bank_seq=3UL, .parent_slot=ULONG_MAX, .parent_bank_seq=ULONG_MAX,
+    .first_transaction_scheduled_nanos=ts+50L, .completion_time_nanos=ts+300L,
+    .nonvote_success=3UL, .identity_balance=ULONG_MAX };
+  fd_gui_handle_replay_update( gui, &completed, ts+300L );
+  fd_http_server_stage_trunc( gui->http, 0UL );
+
+  /* A locally produced slot adds to MINE once, even when it completes
+     again. */
+  fd_gui_slot_t * meta = fd_gui_slot_get( gui, slot, 3UL );
+  FD_TEST( meta && !meta->timeline_mine_accounted );
+  ulong idx = (ulong)(ts+300L)/fd_gui_timeline_stored_granularity_ns[ FD_GUI_TIMELINE_GRANULARITY_250MS ];
+  ulong slot2 = slot+1UL;
+  completed.slot = slot2;
+  completed.first_transaction_scheduled_nanos = 0L;
+  fd_gui_slot_t * mine = fd_gui_slot_get_or_create( gui, slot2, ULONG_MAX, 3UL, ULONG_MAX );
+  FD_TEST( mine );
+  mine->mine = 1;
+  for( ulong i=0UL; i<2UL; i++ ) {
+    fd_gui_handle_replay_update( gui, &completed, ts+300L );
+    fd_http_server_stage_trunc( gui->http, 0UL );
+  }
+  FD_TEST( fd_gui_slot_get( gui, slot2, 3UL )->timeline_mine_accounted );
+  fd_gui_timeline_day_t const * day = fd_gui_timeline_day_get( gui, 0UL );
+  FD_TEST( day && fd_gui_timeline_field_get( day, FD_GUI_TIMELINE_GRANULARITY_250MS, FD_GUI_TIMELINE_FIELD_MINE, idx )==1UL );
+
+  test_http_close( gui, http_mem );
+  FD_LOG_NOTICE(( "test_timeline_replay_batches: mine counted once: ok" ));
+}
+
+static void
+test_timeline_limits( fd_gui_t * gui ) {
+  void * http_mem = timeline_http_open( gui );
+  long const ts = sec_ns( 10UL );
+  for( ulong i=0UL; i<FD_GUI_TIMELINE_QUERY_SHRED_MAX; i++ ) {
+    ulong slot = 100UL + i/65535UL;
+    fd_gui_shred_event_append( gui, slot, i%65535UL, FD_GUI_SLOT_SHRED_REPAIR_REQUEST, ts, ts );
+    fd_gui_fec_event_append( gui, slot, i%65535UL, FD_GUI_SLOT_SHRED_REPAIR_REQUEST, ts, ts );
+    if( i%65535UL==65534UL ) fd_gui_event_closed_slot_wmark_advance( gui, slot+1UL );
+  }
+  fd_gui_event_closed_slot_wmark_advance( gui, 109UL );
+  FD_TEST( !gui->shreds.dropped_event_cnt && !gui->shreds.dropped_fec_event_cnt );
+  for( int fec=0; fec<2; fec++ ) {
+    FD_TEST( !(fec ? fd_gui_printf_timeline_query_fec_events( gui, ts, ts+1L, 7UL )
+                  : fd_gui_printf_timeline_query_shreds( gui, ts, ts+1L, 7UL )) );
+    FD_TEST( fd_http_server_stage_len( gui->http )<(32UL<<20) );
+    test_json_t json = timeline_response( gui );
+    FD_TEST( test_json_count( timeline_value( json, "idx" ) )==(int)FD_GUI_TIMELINE_QUERY_SHRED_MAX );
+
+  }
+  fd_gui_shred_event_append( gui, 109UL, 0UL, FD_GUI_SLOT_SHRED_REPAIR_REQUEST, ts, ts );
+  fd_gui_fec_event_append( gui, 109UL, 0UL, FD_GUI_SLOT_SHRED_REPAIR_REQUEST, ts, ts );
+  fd_gui_event_closed_slot_wmark_advance( gui, 110UL );
+  for( int fec=0; fec<2; fec++ ) {
+    FD_TEST( !(fec ? fd_gui_printf_timeline_query_fec_events( gui, ts, ts+1L, 7UL )
+                  : fd_gui_printf_timeline_query_shreds( gui, ts, ts+1L, 7UL )) );
+    test_json_t json = timeline_response( gui );
+    FD_TEST( test_json_string_eq( test_json_field( test_json_field( json, "error" ), "code" ), "result_limit_exceeded" ) );
+
+  }
+
+  fd_gui_store_replay_txn_t txn = { .insert_time_ns=ts, .completion_time_ns=ts, .slot=100UL, .block_compute_unit_limit=ULONG_MAX,
+    .txn_start_shred_idx=UINT_MAX-1U, .txn_end_shred_idx=UINT_MAX-1U,
+    .load_start_ns=ts-1L, .check_start_ns=ts-1L, .exec_start_ns=ts-1L, .commit_start_ns=ts-1L, .commit_end_ns=ts };
+  gui->tile_state.exec_cnt = 1UL;
+  gui->tile_state.pos_cnt  = 1UL;
+  for( ulong i=0UL; i<FD_GUI_TIMELINE_QUERY_TXN_MAX; i++ ) {
+    txn.txn_idx = i;
+    FD_TEST( !fd_gui_hist_ts_append( gui, FD_GUI_HIST_REPLAY_TXN, &txn ) );
+  }
+  for( int kind=0; kind<2; kind++ ) {
+    FD_TEST( !(kind==1 ? fd_gui_printf_timeline_query_txn_meta( gui, ts, ts+1L, 7UL )
+                       : fd_gui_printf_timeline_query_tile_states( gui, ts, ts+1L, 7UL )) );
+    FD_TEST( fd_http_server_stage_len( gui->http )<(32UL<<20) );
+    test_json_t json = timeline_response( gui );
+    /* The identical txn rows overlap on one tile, so only the first
+       is laid out. */
+    FD_TEST( test_json_count( timeline_value( json, "txn_idx" ) )==(kind==1 ? (int)FD_GUI_TIMELINE_QUERY_TXN_MAX : kind==0) );
+    if( kind==1 ) {
+      FD_TEST( test_json_count( timeline_value( json, "txn_start_shred_idx" ) )==(int)FD_GUI_TIMELINE_QUERY_TXN_MAX );
+      FD_TEST( test_json_count( timeline_value( json, "txn_end_shred_idx" ) )==(int)FD_GUI_TIMELINE_QUERY_TXN_MAX );
+    } else {
+      FD_TEST( !timeline_value( json, "txn_start_shred_idx" ).ptr && !timeline_value( json, "txn_end_shred_idx" ).ptr );
+    }
+
+  }
+  FD_TEST( !fd_gui_hist_ts_append( gui, FD_GUI_HIST_REPLAY_TXN, &txn ) );
+  for( int kind=0; kind<2; kind++ ) {
+    FD_TEST( !(kind==1 ? fd_gui_printf_timeline_query_txn_meta( gui, ts, ts+1L, 7UL )
+                       : fd_gui_printf_timeline_query_tile_states( gui, ts, ts+1L, 7UL )) );
+    test_json_t json = timeline_response( gui );
+    FD_TEST( test_json_string_eq( test_json_field( test_json_field( json, "error" ), "code" ), "result_limit_exceeded" ) );
+
+  }
+  gui->tile_state.exec_cnt = 0UL;
+  gui->tile_state.pos_cnt  = 0UL;
+  put_epoch( gui, 0UL, 0UL, FD_GUI_TIMELINE_QUERY_SLOT_MAX+1UL );
+  gui->epoch.current_epoch = 0UL;
+  fd_gui_epoch_t * epoch = fd_gui_epoch( gui, 0UL );
+  epoch->timeline_slot_lo_idx = 0UL;
+  epoch->timeline_slot_hi_idx = FD_GUI_TIMELINE_QUERY_SLOT_MAX-1UL;
+  for( ulong i=0UL; i<=FD_GUI_TIMELINE_QUERY_SLOT_MAX; i++ ) {
+    epoch->timeline_slot_start_ns[ i ] = ts;
+    epoch->timeline_slot_end_ns[ i ]   = ts + 1L;
+    epoch->timeline_slot_state[ i ]    = FD_GUI_TIMELINE_SLOT_STATE_VALID;
+  }
+  epoch->timeline_slot_min_start_ns = ts;
+  epoch->timeline_slot_max_end_ns   = ts + 1L;
+  epoch_reblk( epoch );
+  FD_TEST( !fd_gui_printf_timeline_query_slots( gui, ts, ts+1L, 7UL ) );
+  test_json_t json = timeline_response( gui );
+  FD_TEST( test_json_count( timeline_value( json, "slot_delta" ) )==(int)FD_GUI_TIMELINE_QUERY_SLOT_MAX );
+
+  epoch->timeline_slot_hi_idx++;
+  FD_TEST( !fd_gui_printf_timeline_query_slots( gui, ts, ts+1L, 7UL ) );
+  json = timeline_response( gui );
+  FD_TEST( test_json_string_eq( test_json_field( test_json_field( json, "error" ), "code" ), "result_limit_exceeded" ) );
+
+  FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_compute", "100ms", 2UL, ts, FD_GUI_TIMELINE_QUERY_MAX_BUCKETS, 7UL ) );
+  json = timeline_response( gui );
+  FD_TEST( test_json_count( timeline_value( json, "compute_units" ) )==(int)FD_GUI_TIMELINE_QUERY_MAX_BUCKETS );
+
+  /* Slot order need not match timestamp order.  The reference timestamp
+     must come from the earliest returned interval, not the first row. */
+  epoch->timeline_slot_lo_idx         = 10UL;
+  epoch->timeline_slot_hi_idx         = 12UL;
+  epoch->timeline_slot_start_ns[ 10 ] = 30L;
+  epoch->timeline_slot_end_ns[ 10 ]   = 40L;
+  epoch->timeline_slot_start_ns[ 11 ] = 10L;
+  epoch->timeline_slot_end_ns[ 11 ]   = 20L;
+  epoch->timeline_slot_start_ns[ 12 ] = 20L;
+  epoch->timeline_slot_end_ns[ 12 ]   = 30L;
+  epoch->timeline_slot_min_start_ns   = 10L;
+  epoch->timeline_slot_max_end_ns     = 40L;
+  epoch_reblk( epoch );
+  FD_TEST( !fd_gui_printf_timeline_query_slots( gui, 0L, 50L, 7UL ) );
+  json = timeline_response( gui );
+  FD_TEST( test_json_ulong( timeline_value( json, "reference_slot" ) )==10UL );
+  FD_TEST( test_json_string_eq( timeline_value( json, "reference_ts" ), "10" ) );
+  FD_TEST( test_json_string_eq( timeline_value( json, "available_start_ns" ), "10" ) );
+  FD_TEST( test_json_string_eq( timeline_value( json, "available_end_ns" ), "40" ) );
+  char const * starts[] = { "20", "0", "10" };
+  char const * ends[]   = { "30", "10", "20" };
+  for( int i=0; i<3; i++ ) {
+    FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "slot_delta" ), i ) )==(ulong)i );
+    FD_TEST( test_json_string_eq( test_json_index( timeline_value( json, "start_ts_delta" ), i ), starts[ i ] ) );
+    FD_TEST( test_json_string_eq( test_json_index( timeline_value( json, "end_ts_delta" ), i ), ends[ i ] ) );
+  }
+  /* Revenue columns come from the canonical block record: null without
+     one, and for skipped slots even with one. */
+  for( int i=0; i<3; i++ ) {
+    FD_TEST( test_json_kind( test_json_index( timeline_value( json, "txn_fees" ), i ) )==FD_JTOK_NULL );
+    FD_TEST( test_json_kind( test_json_index( timeline_value( json, "tips" ), i ) )==FD_JTOK_NULL );
+  }
+  ulong const rooted = gui->summary.slot_rooted;
+  gui->summary.slot_rooted = 100UL;
+  for( ulong s=10UL; s<=12UL; s++ ) {
+    put_slot( gui, s, 0L );
+    fd_gui_slot_t * rec = fd_gui_slot_get( gui, s, BANK_SEQ );
+    rec->skip            = FD_GUI_SKIP_STATUS_NOT_SKIPPED;
+    rec->transaction_fee = 5000UL*s;
+    rec->priority_fee    = s==11UL ? ULONG_MAX : 100UL*s;
+    rec->tips            = s;
+  }
+  epoch->timeline_slot_state[ 12 ] |= FD_GUI_TIMELINE_SLOT_STATE_SKIPPED;
+  FD_TEST( !fd_gui_printf_timeline_query_slots( gui, 0L, 50L, 7UL ) );
+  json = timeline_response( gui );
+  FD_TEST( test_json_string_eq( test_json_index( timeline_value( json, "txn_fees" ), 0 ), "50000" ) );
+  FD_TEST( test_json_string_eq( test_json_index( timeline_value( json, "prio_fees" ), 0 ), "1000" ) );
+  FD_TEST( test_json_string_eq( test_json_index( timeline_value( json, "tips" ), 0 ), "10" ) );
+  FD_TEST( test_json_string_eq( test_json_index( timeline_value( json, "txn_fees" ), 1 ), "55000" ) );
+  FD_TEST( test_json_kind( test_json_index( timeline_value( json, "prio_fees" ), 1 ) )==FD_JTOK_NULL );
+  FD_TEST( test_json_kind( test_json_index( timeline_value( json, "txn_fees" ), 2 ) )==FD_JTOK_NULL );
+  FD_TEST( test_json_kind( test_json_index( timeline_value( json, "tips" ), 2 ) )==FD_JTOK_NULL );
+  epoch->timeline_slot_state[ 12 ] &= (uchar)~FD_GUI_TIMELINE_SLOT_STATE_SKIPPED;
+  gui->summary.slot_rooted = rooted;
+  FD_TEST( !fd_gui_printf_timeline_query_slots( gui, 20L, 40L, 7UL ) );
+  json = timeline_response( gui );
+  FD_TEST( test_json_string_eq( timeline_value( json, "reference_ts" ), "20" ) );
+  FD_TEST( !fd_gui_printf_timeline_query_slots( gui, 40L, 50L, 7UL ) );
+  json = timeline_response( gui );
+  FD_TEST( test_json_kind( timeline_value( json, "reference_slot" ) )==FD_JTOK_NULL );
+  FD_TEST( test_json_kind( timeline_value( json, "reference_ts" ) )==FD_JTOK_NULL );
+  /* Epochs whose interval hull misses the window are not scanned, and
+     the availability bounds come from the hull alone. */
+  ulong rows = 0UL;
+  FD_TEST( !fd_gui_timeline_slots_collect( gui, 0L, 50L, gui->timeline_scratch.slots, 3UL, &rows ) && rows==3UL );
+  /* Blocks whose hull misses the window are skipped whole: slot 200
+     (block 3) is found alone, and the others still without it. */
+  epoch->timeline_slot_start_ns[ 200 ] = 41L;
+  epoch->timeline_slot_end_ns[ 200 ]   = 45L;
+  epoch->timeline_slot_state[ 200 ]    = FD_GUI_TIMELINE_SLOT_STATE_VALID;
+  epoch->timeline_slot_hi_idx          = 200UL;
+  epoch->timeline_slot_max_end_ns      = 45L;
+  epoch_reblk( epoch );
+  FD_TEST( epoch->timeline_blk_min_start_ns[ 3 ]==41L );
+  FD_TEST( !fd_gui_timeline_slots_collect( gui, 40L, 50L, gui->timeline_scratch.slots, 3UL, &rows ) && rows==1UL &&
+           gui->timeline_scratch.slots[ 0 ].slot==200UL );
+  FD_TEST( !fd_gui_timeline_slots_collect( gui, 0L, 40L, gui->timeline_scratch.slots, 3UL, &rows ) && rows==3UL );
+  epoch->timeline_slot_state[ 200 ] = 0;
+  epoch->timeline_slot_hi_idx       = 12UL;
+  epoch->timeline_slot_max_end_ns   = 40L;
+  epoch->timeline_slot_min_start_ns = 100L;
+  epoch->timeline_slot_max_end_ns   = 200L;
+  FD_TEST( !fd_gui_timeline_slots_collect( gui, 0L, 50L, gui->timeline_scratch.slots, 3UL, &rows ) && !rows );
+  FD_TEST( !fd_gui_printf_timeline_query_slots( gui, 0L, 50L, 7UL ) );
+  json = timeline_response( gui );
+  FD_TEST( test_json_string_eq( timeline_value( json, "available_start_ns" ), "100" ) );
+  FD_TEST( test_json_string_eq( timeline_value( json, "available_end_ns" ), "200" ) );
+
+  /* query_events reads the event ring: events whose timestamp is in
+     the window, by slot then time.  Half-open on the timestamp. */
+  gui->summary.startup_time_nanos = 0L;
+  memset( &gui->events, 0, sizeof(gui->events) );
+  fd_gui_timeline_event_record( gui, FD_GUI_TIMELINE_EVENT_LEADER_SKIP, 2UL, 25L );
+  fd_gui_timeline_event_record( gui, FD_GUI_TIMELINE_EVENT_LEADER_SKIP, 0UL,  5L );
+  fd_gui_timeline_event_record( gui, FD_GUI_TIMELINE_EVENT_LEADER_SKIP, 1UL, -1L ); /* dropped */
+  FD_TEST( gui->events.cnt==2UL );
+  FD_TEST( !fd_gui_printf_timeline_query_events( gui, 0L, 100L, 7UL ) );
+  json = timeline_response( gui );
+  /* From process start to the end of the newest rooted slot (200). */
+  FD_TEST( test_json_string_eq( timeline_value( json, "available_start_ns" ), "0" ) );
+  FD_TEST( test_json_string_eq( timeline_value( json, "available_end_ns" ), "200" ) );
+  FD_TEST( test_json_count( timeline_value( json, "event" ) )==2 );
+  FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "event" ), 0 ) )==FD_GUI_TIMELINE_EVENT_LEADER_SKIP );
+  FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "slot" ), 0 ) )==0UL );
+  FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "slot" ), 1 ) )==2UL );
+  FD_TEST( test_json_string_eq( test_json_index( timeline_value( json, "ts" ), 0 ), "5" ) );
+  FD_TEST( test_json_string_eq( test_json_index( timeline_value( json, "ts" ), 1 ), "25" ) );
+  FD_TEST( !fd_gui_printf_timeline_query_events( gui, 5L, 25L, 7UL ) );
+  json = timeline_response( gui );
+  FD_TEST( test_json_count( timeline_value( json, "slot" ) )==1 );
+  FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "slot" ), 0 ) )==0UL );
+  FD_TEST( !fd_gui_printf_timeline_query_events( gui, 6L, 25L, 7UL ) );
+  json = timeline_response( gui );
+  FD_TEST( test_json_count( timeline_value( json, "event" ) )==0 );
+  FD_TEST( test_json_count( timeline_value( json, "ts" ) )==0 );
+  /* An event newer than the newest rooted slot does not extend the
+     completeness edge, and gui->now caps it by written lag. */
+  fd_gui_timeline_event_record( gui, FD_GUI_TIMELINE_EVENT_EPOCH_START, 3UL, 300L );
+  FD_TEST( !fd_gui_printf_timeline_query_events( gui, 0L, 100L, 7UL ) );
+  json = timeline_response( gui );
+  FD_TEST( test_json_string_eq( timeline_value( json, "available_end_ns" ), "200" ) );
+  long saved_now = gui->now;
+  gui->now = FD_GUI_TIMELINE_WRITTEN_LAG_NS + 150L;
+  FD_TEST( !fd_gui_printf_timeline_query_events( gui, 0L, 100L, 7UL ) );
+  json = timeline_response( gui );
+  FD_TEST( test_json_string_eq( timeline_value( json, "available_end_ns" ), "150" ) );
+  gui->now = saved_now;
+
+  /* The ring keeps the last FD_GUI_TIMELINE_EVENT_MAX events, so a
+     query never exceeds the row limit; once it wraps the range starts
+     after the newest overwritten timestamp. */
+  epoch->timeline_slot_max_end_ns = ts + (long)FD_GUI_TIMELINE_EVENT_MAX;
+  for( ulong i=0UL; i<FD_GUI_TIMELINE_EVENT_MAX; i++ ) {
+    fd_gui_timeline_event_record( gui, FD_GUI_TIMELINE_EVENT_LEADER_SKIP, 10UL+i, ts+(long)i );
+  }
+  FD_TEST( gui->events.evicted && gui->events.evicted_ts==300L );
+  FD_TEST( !fd_gui_printf_timeline_query_events( gui, 0L, LONG_MAX-1L, 7UL ) );
+  json = timeline_response( gui );
+  FD_TEST( test_json_count( timeline_value( json, "slot" ) )==(int)FD_GUI_TIMELINE_EVENT_MAX );
+  FD_TEST( test_json_string_eq( timeline_value( json, "available_start_ns" ), "301" ) );
+  fd_gui_timeline_event_record( gui, FD_GUI_TIMELINE_EVENT_LEADER_SKIP, 9UL, ts-1L );
+  FD_TEST( gui->events.evicted_ts==ts );
+  fd_gui_timeline_query_event_t few[ 4 ];
+  ulong few_cnt;
+  FD_TEST( fd_gui_timeline_events_collect( gui, 0L, LONG_MAX-1L, few, 4UL, &few_cnt )==1 );
+  memset( &gui->events, 0, sizeof(gui->events) );
+
+  test_http_close( gui, http_mem );
+  FD_LOG_NOTICE(( "test_timeline_limits: ok" ));
+}
+
+static void
+test_live_shred_receive_time( fd_gui_t * gui ) {
+  void * http_mem = timeline_http_open( gui );
+  long watermark = sec_ns( 10UL );
+  long now       = watermark + 100L;
+  fd_gui_shred_event_t event = { .insert_time_ns=now-1L, .event_time_ns=watermark-1000L,
+    .slot=100U, .idx=7U, .event=FD_GUI_SLOT_SHRED_REPAIR_REQUEST };
+  fd_gui_handle_repair_request( gui, event.slot, event.idx, event.event_time_ns, event.insert_time_ns );
+  FD_TEST( gui->shreds.builder.batch.event_cnt==1U );
+  FD_TEST( !fd_gui_store_metrics( gui->db )->ts_appends[ FD_GUI_HIST_SHRED_EVENTS ] );
+  for( int sealed=0; sealed<2; sealed++ ) {
+    assert_shreds( gui, &event, 1UL, watermark, now-1L );
+    FD_TEST( fd_gui_shred_window_is_empty( gui, watermark, now-2L ) );
+    FD_TEST( fd_gui_shred_window_is_empty( gui, now, now+1L ) );
+    fd_gui_printf_shred_updates( gui, watermark, now-1L );
+    test_json_t json = timeline_response( gui );
+    FD_TEST( test_json_count( timeline_value( json, "shred_idx" ) )==1 );
+    FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "shred_idx" ), 0 ) )==7UL );
+    FD_TEST( test_json_string_eq( timeline_value( json, "reference_ts" ), "9999999000" ) );
+    FD_TEST( !fd_gui_printf_timeline_query_shreds( gui, event.event_time_ns, event.event_time_ns+1L, 7UL ) );
+    json = timeline_response( gui );
+    FD_TEST( test_json_count( timeline_value( json, "idx" ) )==1 );
+    FD_TEST( !fd_gui_printf_timeline_query_shreds( gui, event.event_time_ns-1L, event.event_time_ns, 7UL ) );
+    json = timeline_response( gui );
+    FD_TEST( !test_json_count( timeline_value( json, "idx" ) ) );
+    fd_gui_shred_flush( gui, watermark+sec_ns( 1UL ) );
+  }
+  test_http_close( gui, http_mem );
+  FD_LOG_NOTICE(( "test_live_shred_receive_time: late producer timestamps, inclusive receive bounds, active history: ok" ));
+}
+
+static void
+test_timeline_leader_txns( fd_gui_t * gui ) {
+  void * http_mem = timeline_http_open( gui );
+  long const  ts       = sec_ns( 10UL );
+  long const  now      = ts + 500000000L;
+  ulong const slot     = 500UL;
+  ulong const bank_seq = 7UL;
+  /* Make the local tick sample difference sub-nanosecond so absolute
+     timestamps are deterministic, independently of test execution speed. */
+  gui->tick_per_ns                           = 1e30;
+  gui->slot_txn_scratch.max                   = 8UL;
+  gui->summary.slot_caught_up                = ULONG_MAX;
+  for( ulong i=0UL; i<FD_GUI_TURBINE_SLOT_HISTORY_SZ; i++ ) gui->summary.slots_max_turbine[ i ].slot = ULONG_MAX;
+  fd_gui_became_leader( gui, slot, ts, ts+sec_ns( 1UL ), 60000000UL, 8UL, bank_seq );
+  FD_TEST( fd_gui_slot_leader_get( gui, slot, bank_seq )->max_compute_units==60000000UL );
+  FD_TEST( fd_gui_slot_leader_get_or_create( gui, slot+1UL, bank_seq )->max_compute_units==ULONG_MAX );
+
+  /* A parsed packet with a CU limit, a CU price and two precompile
+     signatures.  Execution results below are supplied by the mock trailer. */
+  fd_txn_p_t txn = {0};
+  txn.payload[ 0 ]  = 1U;
+  txn.payload[ 65 ] = 1U;
+  txn.payload[ 67 ] = 2U;
+  txn.payload[ 68 ] = 3U;
+  fd_memcpy( txn.payload+101UL, &fd_solana_compute_budget_program_id, 32UL );
+  fd_memcpy( txn.payload+133UL, &fd_solana_ed25519_sig_verify_program_id, 32UL );
+  txn.payload[ 197 ] = 3U;
+  uchar instrs[] = { 1U,0U,5U,2U,0xE8U,3U,0U,0U, /* CU limit 1000 */
+                   1U,0U,9U,3U,0x40U,0x42U,0x0FU,0U,0U,0U,0U,0U, /* price 1e6 */
+                   2U,0U,30U,2U,0U };
+  fd_memcpy( txn.payload+198UL, instrs, sizeof(instrs) );
+  txn.payload_sz = (ushort)(198UL+sizeof(instrs)+28UL);
+  FD_TEST( fd_txn_parse( txn.payload, txn.payload_sz, TXN( &txn ), NULL ) );
+  ulong priority   = 0UL;
+  ulong precompile = 0UL;
+  ulong requested  = fd_pack_compute_cost( TXN( &txn ), txn.payload, NULL, &priority, &precompile, NULL, NULL );
+  FD_TEST( requested && priority==1000UL && precompile==2UL );
+  fd_txn_ns_dt_t dt = { .load_start=10.4f, .check_start=20.6f, .exec_start=30.4f, .commit_start=60.6f, .commit_end=100.4f };
+  txn.pack_alloc = 0x12345678U; /* Not shred indices, despite sharing their union. */
+  for( ulong i=0UL; i<2UL; i++ ) {
+    txn.flags = FD_TXN_P_FLAGS_EXECUTE_SUCCESS;
+    if( i ) txn.flags |= FD_TXN_P_FLAGS_FEES_ONLY | (200U<<24);
+    txn.execle_cu.actual_consumed_cus = 42U;
+    memset( txn.payload+1UL, (int)(i+1UL), FD_TXN_SIGNATURE_SZ );
+    fd_gui_microblock_execution_end( gui, now+1000L, 3UL, slot, 1UL, &txn, 17UL+i*3UL, dt, fd_tickcount(), 7UL, bank_seq, now );
+  }
+  /* Neither a non-landed transaction nor a missing commit tick produces a row. */
+  txn.flags = 0U;
+  fd_gui_microblock_execution_end( gui, now, 3UL, slot, 1UL, &txn, 21UL, dt, fd_tickcount(), 7UL, bank_seq, now );
+  txn.flags = FD_TXN_P_FLAGS_EXECUTE_SUCCESS;
+  fd_gui_microblock_execution_end( gui, now, 3UL, slot, 1UL, &txn, 22UL, dt, LONG_MAX, 7UL, bank_seq, now );
+  FD_TEST( count_ts( gui, FD_GUI_HIST_REPLAY_TXN, ULONG_MAX )==2UL );
+  fd_gui_hist_iter_t it;
+  FD_TEST( !fd_gui_hist_range_begin( gui, &it, FD_GUI_HIST_REPLAY_TXN, now, now, NULL, NULL ) );
+  for( ulong i=0UL; i<2UL; i++ ) {
+    FD_TEST( fd_gui_hist_range_next( &it ) );
+    fd_gui_store_replay_txn_t const * rec = it.rec;
+    FD_TEST( rec->slot==slot && rec->txn_idx==17UL+i*3UL && rec->txn_exec_idx==3UL );
+    FD_TEST( rec->txn_sigverify_exec_idx==ULONG_MAX && rec->sigverify_start_ns==LONG_MAX && rec->sigverify_end_ns==LONG_MAX );
+    FD_TEST( rec->txn_start_shred_idx==UINT_MAX && rec->txn_end_shred_idx==UINT_MAX );
+    FD_TEST( rec->insert_time_ns==now && rec->completion_time_ns==now && rec->commit_end_ns==now );
+    FD_TEST( rec->load_start_ns==now-90L && rec->check_start_ns==now-79L && rec->exec_start_ns==now-70L && rec->commit_start_ns==now-39L );
+    FD_TEST( rec->block_compute_unit_limit==60000000UL && rec->compute_units_requested==requested && rec->compute_units_consumed==42U );
+    FD_TEST( rec->transaction_fee==15000UL && rec->priority_fee==1000UL && rec->tips==7UL );
+    FD_TEST( rec->is_committable && rec->is_fees_only==i && rec->error_code==i*200UL );
+    for( ulong j=0UL; j<FD_TXN_SIGNATURE_SZ; j++ ) FD_TEST( rec->signature[ j ]==i+1UL );
+  }
+  FD_TEST( !fd_gui_hist_range_next( &it ) );
+  fd_gui_hist_range_end( &it );
+
+  /* Leader rows index execle tiles and have no sigverify lane, so
+     query_tile_states skips them. */
+  gui->tile_state.exec_cnt = 4UL;
+  gui->tile_state.pos_cnt  = 4UL;
+  FD_TEST( !fd_gui_printf_timeline_query_tile_states( gui, now-100L, now+1L, 7UL ) );
+  {
+    test_json_t json = timeline_response( gui );
+    FD_TEST( !test_json_count( timeline_value( json, "txn_idx" ) ) );
+    FD_TEST( !test_json_count( timeline_value( json, "state" ) ) ); /* tiles without states are empty */
+  }
+  for( int meta=1; meta<2; meta++ ) {
+    FD_TEST( !fd_gui_printf_timeline_query_txn_meta( gui, now, now+1L, 7UL ) );
+    test_json_t json = timeline_response( gui );
+    FD_TEST( test_json_count( timeline_value( json, "txn_idx" ) )==2 );
+    if( meta ) {
+      FD_TEST( test_json_count( timeline_value( json, "txn_start_shred_idx" ) )==2 );
+      FD_TEST( test_json_count( timeline_value( json, "txn_end_shred_idx" ) )==2 );
+    } else {
+      FD_TEST( !timeline_value( json, "txn_start_shred_idx" ).ptr && !timeline_value( json, "txn_end_shred_idx" ).ptr );
+    }
+    FD_TEST( test_json_string_eq( timeline_value( json, "reference_ts" ), "10499999910" ) );
+    for( int i=0; i<2; i++ ) {
+      FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "txn_idx" ), i ) )==17UL+3UL*(ulong)i );
+      FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "txn_exec_idx" ), i ) )==3UL );
+      FD_TEST( test_json_kind( test_json_index( timeline_value( json, "txn_sigverify_exec_idx" ), i ) )==FD_JTOK_NULL );
+      if( !meta ) {
+        FD_TEST( test_json_kind( test_json_index( timeline_value( json, "txn_sigverify_start_ts_delta" ), i ) )==FD_JTOK_NULL );
+        FD_TEST( test_json_kind( test_json_index( timeline_value( json, "txn_sigverify_end_ts_delta" ), i ) )==FD_JTOK_NULL );
+        FD_TEST( test_json_string_eq( test_json_index( timeline_value( json, "txn_commit_end_ts_delta" ), i ), "90" ) );
+      } else {
+        FD_TEST( test_json_string_eq( test_json_index( timeline_value( json, "txn_transaction_fee" ), i ), "15000" ) );
+        FD_TEST( test_json_string_eq( test_json_index( timeline_value( json, "txn_priority_fee" ), i ), "1000" ) );
+        FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "txn_compute_units_requested" ), i ) )==requested );
+        FD_TEST( test_json_kind( test_json_index( timeline_value( json, "txn_start_shred_idx" ), i ) )==FD_JTOK_NULL );
+        FD_TEST( test_json_kind( test_json_index( timeline_value( json, "txn_end_shred_idx" ), i ) )==FD_JTOK_NULL );
+      }
+    }
+  }
+  /* Exercise the actual completion path with no replay scheduling times. */
+  fd_replay_slot_completed_t completed = { .slot=slot, .bank_seq=bank_seq, .parent_slot=ULONG_MAX, .parent_bank_seq=ULONG_MAX,
+    .completion_time_nanos=now+1L, .is_leader=1, .nonvote_success=1UL, .vote_failed=1UL, .identity_balance=ULONG_MAX };
+  fd_gui_handle_replay_update( gui, &completed, now+1L );
+  fd_http_server_stage_trunc( gui->http, 0UL );
+  gui->tile_state.exec_cnt = 0UL;
+  gui->tile_state.pos_cnt  = 0UL;
+
+  test_json_t json;
+  for( ulong g=0UL; g<FD_GUI_TIMELINE_GRANULARITY_CNT; g++ ) {
+    ulong ns = fd_gui_timeline_granularity_ns( g );
+    long ref = (long)((ulong)now/ns*ns);
+    char const * gran = fd_gui_timeline_granularities[ g ].name;
+    int stored; ulong merge_cnt;
+    if( fd_gui_timeline_tier( "query_agg_txn", g, &stored, &merge_cnt ) ) {
+      /* Below the minimum; compute and revenue also serve 100ms. */
+      FD_TEST( fd_gui_printf_timeline_query_agg( gui, "query_agg_txn", gran, g, ref, 1UL, 7UL )==-1 );
+      if( fd_gui_timeline_tier( "query_agg_revenue", g, &stored, &merge_cnt ) ) {
+        FD_TEST( fd_gui_printf_timeline_query_agg( gui, "query_agg_revenue", gran, g, ref, 1UL, 7UL )==-1 );
+        FD_TEST( fd_gui_printf_timeline_query_agg( gui, "query_agg_compute", gran, g, ref, 1UL, 7UL )==-1 );
+        continue;
+      }
+    } else {
+      FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_txn", gran, g, ref, 1UL, 7UL ) );
+      json = timeline_response( gui );
+      FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "success_nonvote_transactions" ), 0 ) )==1UL );
+      FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "failed_nonvote_transactions" ), 0 ) )==1UL );
+      FD_TEST( !test_json_ulong( test_json_index( timeline_value( json, "failed_vote_transactions" ), 0 ) ) );
+    }
+    FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_revenue", gran, g, ref, 1UL, 7UL ) );
+    json = timeline_response( gui );
+    FD_TEST( test_json_string_eq( test_json_index( timeline_value( json, "txn_fees" ), 0 ), "30000" ) );
+    FD_TEST( test_json_string_eq( test_json_index( timeline_value( json, "prio_fees" ), 0 ), "2000" ) );
+    /* Only the successful transaction pays its tip (7); the error-200
+       failure still pays fees but no tip.  The 100ms tier must agree
+       with the other stored day tiers. */
+    FD_TEST( test_json_string_eq( test_json_index( timeline_value( json, "tips" ), 0 ), "7" ) );
+    FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_compute", gran, g, ref, 1UL, 7UL ) );
+    json = timeline_response( gui );
+    FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "compute_units" ), 0 ) )==84UL );
+    FD_TEST( test_json_ulong( timeline_value( json, "max_compute_units" ) )==60000000UL );
+  }
+  /* Also exercise a nonzero tick-to-nanosecond offset and a leader whose
+     becoming-leader notification (and block CU limit) was not received. */
+  gui->tick_per_ns = 1.0;
+  long later       = sec_ns( 20UL );
+  long tick_before = fd_tickcount();
+  long commit_tick = tick_before - 1000000L;
+  fd_gui_microblock_execution_end( gui, later, 4UL, slot+1UL, 1UL, &txn, 30UL, dt, commit_tick, 0UL, bank_seq, later );
+  long tick_after = fd_tickcount();
+  FD_TEST( !fd_gui_hist_range_begin( gui, &it, FD_GUI_HIST_REPLAY_TXN, later, later, NULL, NULL ) );
+  FD_TEST( fd_gui_hist_range_next( &it ) );
+  fd_gui_store_replay_txn_t const * rec = it.rec;
+  FD_TEST( rec->slot==slot+1UL && rec->txn_exec_idx==4UL && rec->block_compute_unit_limit==ULONG_MAX );
+  FD_TEST( rec->commit_end_ns>=later+commit_tick-tick_after && rec->commit_end_ns<=later+commit_tick-tick_before );
+  FD_TEST( rec->completion_time_ns==rec->commit_end_ns && rec->load_start_ns==rec->commit_end_ns-90L );
+  FD_TEST( !fd_gui_hist_range_next( &it ) );
+  fd_gui_hist_range_end( &it );
+  test_http_close( gui, http_mem );
+  FD_LOG_NOTICE(( "test_timeline_leader_txns: rows, nullable sigverify and shred indices, all aggregate resolutions: ok" ));
+}
+
+static void
+test_timeline_queries( fd_gui_t * gui ) {
+  void * http_mem = timeline_http_open( gui );
+  void * db = gui->db;
+  void * hist = gui->hist;
+  gui->db = NULL;
+  gui->hist = NULL;
+  char const * keys[] = { "query_agg_slots", "query_agg_shreds", "query_agg_compute", "query_agg_revenue", "query_agg_txn" };
+  for( ulong i=0UL; i<5UL; i++ ) {
+    FD_TEST( !fd_gui_printf_timeline_query_agg( gui, keys[ i ], "250ms", 3UL, 0L, 1UL, 7UL ) );
+    test_json_t json = timeline_response( gui );
+    FD_TEST( (test_json_kind( timeline_value( json, "available_start_ns" ) )==FD_JTOK_NULL) );
+  }
+  gui->db = db;
+  gui->hist = hist;
+  char const * invalid[] = {
+    "{\"start_ns\":\"01\",\"end_ns\":\"2\",\"granularity\":\"shred\"}",
+    "{\"start_ns\":\"0\",\"end_ns\":\"9223372036854775807\",\"granularity\":\"shred\"}",
+    "{\"start_ns\":\"0\",\"end_ns\":\"9223372036854775808\",\"granularity\":\"shred\"}",
+    "{\"start_ns\":\"-1\",\"end_ns\":\"2\",\"granularity\":\"shred\"}",
+    "{\"start_ns\":0,\"end_ns\":\"2\",\"granularity\":\"shred\"}",
+    "{\"start_ns\":\"2\",\"end_ns\":\"2\",\"granularity\":\"shred\"}",
+    "{\"start_ns\":\"0\",\"end_ns\":\"2\"}",
+    "{\"start_ns\":\"0\",\"end_ns\":\"2\",\"granularity\":\"txn\"}"
+  };
+  for( ulong i=0UL; i<sizeof(invalid)/sizeof(invalid[ 0 ]); i++ ) {
+    char request[ 512 ];
+    fd_cstr_printf_check( request, sizeof(request), NULL, "{\"id\":7,\"topic\":\"timeline\",\"key\":\"query_shreds\",\"params\":%s}", invalid[ i ] );
+    FD_TEST( fd_gui_ws_message( gui, 0UL, (uchar const *)request, strlen(request) )==FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST );
+  }
+  char const * valid = "{\"id\":7,\"topic\":\"timeline\",\"key\":\"query_shreds\","
+                      "\"params\":{\"start_ns\":\"0\",\"end_ns\":\"1\",\"granularity\":\"fec\"}}";
+  FD_TEST( !fd_gui_ws_message( gui, 0UL, (uchar const *)valid, strlen(valid) ) );
+  char const * events_ok  = "{\"id\":7,\"topic\":\"timeline\",\"key\":\"query_events\",\"params\":{\"start_ns\":\"0\",\"end_ns\":\"1\"}}";
+  char const * events_bad = "{\"id\":7,\"topic\":\"timeline\",\"key\":\"query_events\",\"params\":{\"start_ns\":\"1\",\"end_ns\":\"1\"}}";
+  FD_TEST( !fd_gui_ws_message( gui, 0UL, (uchar const *)events_ok, strlen(events_ok) ) );
+  FD_TEST( fd_gui_ws_message( gui, 0UL, (uchar const *)events_bad, strlen(events_bad) )==FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST );
+  FD_TEST( fd_gui_printf_timeline_query_agg( gui, "query_agg_compute", "100ms", 2UL, 0L, FD_GUI_TIMELINE_QUERY_MAX_BUCKETS+1UL, 7UL )==-1 );
+  FD_TEST( fd_gui_printf_timeline_query_agg( gui, "query_agg_compute", "100ms", 2UL, LONG_MAX-1L, 1UL, 7UL )==-1 );
+
+  /* Granularities below each method's minimum, and names no longer
+     supported, are rejected on the request path. */
+  {
+    struct { char const * key; char const * gran; int ok; } const cases[] = {
+      { "query_agg_compute", "50ms",  0 }, { "query_agg_compute", "100ms", 1 },
+      { "query_agg_revenue", "50ms",  0 }, { "query_agg_revenue", "100ms", 1 },
+      { "query_agg_shreds",  "100ms", 0 }, { "query_agg_shreds",  "250ms", 1 },
+      { "query_agg_slots",   "100ms", 0 }, { "query_agg_slots",   "250ms", 1 },
+      { "query_agg_txn",     "100ms", 0 }, { "query_agg_txn",     "250ms", 1 },
+      { "query_agg_shreds",  "1ms",   0 }, { "query_agg_compute", "1ms",   0 },
+      { "query_agg_txn",     "10ms",  0 }, { "query_agg_cpu",     "1ms",   0 },
+      { "query_agg_tile_states", "100ms", 0 }
+    }; /* accepted CPU queries need reported tiles, see test_timeline_cpu */
+    for( ulong i=0UL; i<sizeof(cases)/sizeof(cases[ 0 ]); i++ ) {
+      char request[ 512 ];
+      fd_cstr_printf_check( request, sizeof(request), NULL,
+        "{\"id\":7,\"topic\":\"timeline\",\"key\":\"%s\",\"params\":{\"start_ns\":\"0\",\"end_ns\":\"1000000000\","
+        "\"granularity\":\"%s\",\"tiles\":[0]}}", cases[ i ].key, cases[ i ].gran );
+      int rc = fd_gui_ws_message( gui, 0UL, (uchar const *)request, strlen(request) );
+      if( FD_UNLIKELY( rc!=(cases[ i ].ok ? 0 : FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST) ) ) {
+        FD_LOG_ERR(( "FAIL: %s %s returned %d", cases[ i ].key, cases[ i ].gran, rc ));
+      }
+      fd_http_server_stage_trunc( gui->http, 0UL );
+    }
+    int stored; ulong merge_cnt;
+    FD_TEST( fd_gui_timeline_tier( "query_agg_compute", 1UL, &stored, &merge_cnt )==-1 ); /* 50ms */
+    FD_TEST( !fd_gui_timeline_tier( "query_agg_compute", 2UL, &stored, &merge_cnt ) && stored==FD_GUI_TIMELINE_GRANULARITY_100MS && merge_cnt==1UL );
+    FD_TEST( !fd_gui_timeline_tier( "query_agg_compute", 4UL, &stored, &merge_cnt ) && stored==FD_GUI_TIMELINE_GRANULARITY_250MS && merge_cnt==2UL );
+    FD_TEST( !fd_gui_timeline_tier( "query_agg_compute", 5UL, &stored, &merge_cnt ) && stored==FD_GUI_TIMELINE_GRANULARITY_250MS && merge_cnt==4UL );
+    FD_TEST( fd_gui_timeline_tier( "query_agg_txn", 2UL, &stored, &merge_cnt )==-1 ); /* 100ms */
+    FD_TEST( !fd_gui_timeline_tier( "query_agg_cpu", 1UL, &stored, &merge_cnt ) && stored==FD_GUI_TIMELINE_GRANULARITY_25MS && merge_cnt==2UL );
+    FD_TEST( !fd_gui_timeline_tier( "query_agg_cpu", 5UL, &stored, &merge_cnt ) && stored==FD_GUI_TIMELINE_GRANULARITY_250MS && merge_cnt==4UL );
+    FD_TEST( !fd_gui_timeline_tier( "query_agg_cpu", 7UL, &stored, &merge_cnt ) && stored==FD_GUI_TIMELINE_GRANULARITY_2S && merge_cnt==2UL );
+    FD_TEST( !fd_gui_timeline_tier( "query_agg_txn", 22UL, &stored, &merge_cnt ) && stored==FD_GUI_TIMELINE_GRANULARITY_12H && merge_cnt==2UL );
+    FD_TEST( fd_gui_timeline_tier( "query_agg_tile_states", 2UL, &stored, &merge_cnt )==-1 ); /* 100ms */
+    FD_TEST( !fd_gui_timeline_tier( "query_agg_tile_states", 5UL, &stored, &merge_cnt ) && stored==FD_GUI_TIMELINE_GRANULARITY_250MS && merge_cnt==4UL );
+    FD_TEST( !fd_gui_timeline_tier( "query_agg_tile_states", 7UL, &stored, &merge_cnt ) && stored==FD_GUI_TIMELINE_GRANULARITY_2S && merge_cnt==2UL );
+    FD_TEST( fd_gui_timeline_tier( "query_bogus", 22UL, &stored, &merge_cnt )==-1 );
+    FD_TEST( fd_gui_timeline_tier( "query_agg_txn", FD_GUI_TIMELINE_GRANULARITY_CNT, &stored, &merge_cnt )==-1 );
+  }
+
+  fd_gui_store_replay_txn_t txn = {
+    .insert_time_ns=sec_ns( 10UL ), .completion_time_ns=sec_ns( 10UL )+20L,
+    .slot=100UL, .txn_idx=3UL, .txn_exec_idx=1UL, .txn_sigverify_exec_idx=2UL,
+    .txn_start_shred_idx=UINT_MAX, .txn_end_shred_idx=UINT_MAX,
+    .sigverify_start_ns=sec_ns( 10UL ), .sigverify_end_ns=sec_ns( 10UL )+20L,
+    .load_start_ns=sec_ns( 10UL )+1L, .check_start_ns=LONG_MAX, .exec_start_ns=LONG_MAX,
+    .commit_start_ns=LONG_MAX, .commit_end_ns=sec_ns( 10UL )+10L,
+    .compute_units_requested=123U, .compute_units_consumed=42U, .block_compute_unit_limit=60000000UL,
+    .transaction_fee=5000UL, .priority_fee=1UL, .tips=2UL, .is_committable=1U
+  };
+  FD_TEST( !fd_gui_hist_ts_append( gui, FD_GUI_HIST_REPLAY_TXN, &txn ) );
+  fd_gui_timeline_handle_txn( gui, txn.slot, txn.commit_end_ns, txn.compute_units_consumed, txn.block_compute_unit_limit,
+    txn.transaction_fee, txn.priority_fee, txn.tips, 1, txn.insert_time_ns );
+  for( ulong g=0UL; g<FD_GUI_TIMELINE_GRANULARITY_CNT; g++ ) {
+    ulong ns = fd_gui_timeline_granularity_ns( g );
+    long ref = (long)((ulong)txn.commit_end_ns/ns*ns);
+    if( ns<100000000UL ) {
+      FD_TEST( fd_gui_printf_timeline_query_agg( gui, "query_agg_compute", fd_gui_timeline_granularities[ g ].name, g, ref, 1UL, 7UL )==-1 );
+      continue;
+    }
+    FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_compute", fd_gui_timeline_granularities[ g ].name, g, ref, 1UL, 7UL ) );
+    test_json_t json = timeline_response( gui );
+    FD_TEST( test_json_ulong( timeline_value( json, "max_compute_units" ) )==60000000UL );
+    FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "compute_units" ), 0 ) )==42UL );
+  }
+
+  /* 100ms compute and revenue come from the 100ms tier: neighboring
+     100ms buckets of the same 250ms bucket stay separate. */
+  {
+    long base = sec_ns( 15UL );
+    fd_gui_timeline_handle_txn( gui, txn.slot, base+50000000L,  10U, 60000000UL, 100UL, 10UL, 1UL, 1, base+sec_ns( 1UL ) );
+    fd_gui_timeline_handle_txn( gui, txn.slot, base+150000000L, 20U, 50000000UL, 200UL, 20UL, 2UL, 1, base+sec_ns( 1UL ) );
+    fd_gui_timeline_day_t const * day = fd_gui_timeline_day_get( gui, 0UL );
+    FD_TEST( day );
+    ulong idx = (ulong)base/100000000UL;
+    FD_TEST( fd_gui_timeline_field_get( day, FD_GUI_TIMELINE_GRANULARITY_100MS, FD_GUI_TIMELINE_FIELD_COMPUTE_UNITS, idx     )==10UL );
+    FD_TEST( fd_gui_timeline_field_get( day, FD_GUI_TIMELINE_GRANULARITY_100MS, FD_GUI_TIMELINE_FIELD_COMPUTE_UNITS, idx+1UL )==20UL );
+    FD_TEST( fd_gui_timeline_field_get( day, FD_GUI_TIMELINE_GRANULARITY_100MS, FD_GUI_TIMELINE_FIELD_COMPUTE_UNITS, idx+2UL )==ULONG_MAX );
+    FD_TEST( fd_gui_timeline_tier_has_field( FD_GUI_TIMELINE_GRANULARITY_100MS, FD_GUI_TIMELINE_FIELD_TIPS ) );
+    FD_TEST( !fd_gui_timeline_tier_has_field( FD_GUI_TIMELINE_GRANULARITY_100MS, FD_GUI_TIMELINE_FIELD_TURBINE ) );
+    FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_compute", "100ms", 2UL, base, 3UL, 7UL ) );
+    test_json_t cj = timeline_response( gui );
+    test_json_t cu = timeline_value( cj, "compute_units" );
+    FD_TEST( test_json_count( cu )==3 );
+    FD_TEST( test_json_ulong( test_json_index( cu, 0 ) )==10UL );
+    FD_TEST( test_json_ulong( test_json_index( cu, 1 ) )==20UL );
+    FD_TEST( test_json_kind( test_json_index( cu, 2 ) )==FD_JTOK_NULL );
+    FD_TEST( test_json_ulong( timeline_value( cj, "max_compute_units" ) )==60000000UL );
+    FD_TEST( test_json_string_eq( timeline_value( cj, "available_start_ns" ), "0" ) );
+    FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_revenue", "100ms", 2UL, base, 3UL, 7UL ) );
+    cj = timeline_response( gui );
+    FD_TEST( test_json_string_eq( test_json_index( timeline_value( cj, "txn_fees" ), 0 ), "100" ) );
+    FD_TEST( test_json_string_eq( test_json_index( timeline_value( cj, "txn_fees" ), 1 ), "200" ) );
+    FD_TEST( test_json_string_eq( test_json_index( timeline_value( cj, "prio_fees" ), 1 ), "20" ) );
+    FD_TEST( test_json_string_eq( test_json_index( timeline_value( cj, "tips" ), 0 ), "1" ) );
+    FD_TEST( test_json_kind( test_json_index( timeline_value( cj, "tips" ), 2 ) )==FD_JTOK_NULL );
+    /* The 250ms tier holds both. */
+    FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_compute", "250ms", 3UL, base, 1UL, 7UL ) );
+    cj = timeline_response( gui );
+    FD_TEST( test_json_ulong( test_json_index( timeline_value( cj, "compute_units" ), 0 ) )==30UL );
+  }
+  /* Three execrp tiles: txn 3 loads on tile 1 over [1,10) and
+     sigverifies on tile 2 over [0,20), relative to the window start.
+     The window must include the sigverify end to own it. */
+  gui->tile_state.exec_cnt = 3UL;
+  gui->tile_state.pos_cnt  = 3UL;
+  FD_TEST( !fd_gui_printf_timeline_query_tile_states( gui, txn.sigverify_start_ns, txn.completion_time_ns+1L, 7UL ) );
+  test_json_t json = timeline_response( gui );
+  {
+    FD_TEST( test_json_string_eq( timeline_value( json, "start_ts" ), "10000000000" ) );
+    FD_TEST( test_json_ulong( timeline_value( json, "reference_slot" ) )==100UL );
+    ulong const state_cnt[] = { 0UL, 1UL, 1UL };
+    ulong const state[]     = { FD_GUI_TILE_STATE_LOADING, FD_GUI_TILE_STATE_SIGVERIFY };
+    ulong const dur[]       = { 9UL, 20UL };
+    FD_TEST( test_json_count( timeline_value( json, "state_cnt" ) )==3 && test_json_count( timeline_value( json, "state" ) )==2 );
+    FD_TEST( test_json_string_eq( test_json_index( timeline_value( json, "tile_start_ts_delta" ), 1 ), "1" ) );
+    for( int i=0; i<3; i++ ) FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "state_cnt" ), i ) )==state_cnt[ i ] );
+    for( int i=0; i<2; i++ ) {
+      FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "state" ), i ) )==state[ i ] );
+      FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "dur" ),   i ) )==dur[ i ] );
+    }
+    /* One exec and one sigverify segment for the same txn. */
+    FD_TEST( test_json_count( timeline_value( json, "txn_idx" ) )==2 );
+    FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "txn_state_lo" ), 0 ) )==0UL );
+    FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "txn_state_lo" ), 1 ) )==1UL );
+    FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "txn_state_cnt" ), 0 ) )==1UL );
+    FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "txn_idx" ), 1 ) )==3UL );
+    FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "txn_slot_delta" ), 0 ) )==0UL );
+    FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "txn_error_code" ), 0 ) )==0UL );
+    FD_TEST( test_json_kind( test_json_index( timeline_value( json, "txn_error_code" ), 1 ) )==FD_JTOK_NULL );
+    FD_TEST( !test_json_count( timeline_value( json, "slot_state_lo" ) ) );
+  }
+  /* A window after the txn's last state ended has no states. */
+  FD_TEST( !fd_gui_printf_timeline_query_tile_states( gui, txn.completion_time_ns+1L, txn.completion_time_ns+2L, 7UL ) );
+  json = timeline_response( gui );
+  FD_TEST( !test_json_count( timeline_value( json, "txn_idx" ) ) && !test_json_count( timeline_value( json, "state" ) ) );
+  gui->tile_state.exec_cnt = 0UL;
+  gui->tile_state.pos_cnt  = 0UL;
+
+  FD_TEST( !fd_gui_printf_timeline_query_txn_meta( gui, txn.completion_time_ns, txn.completion_time_ns+1L, 7UL ) );
+  json = timeline_response( gui );
+  FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "txn_compute_units_requested" ), 0 ) )==123UL );
+  FD_TEST( (test_json_kind( test_json_index( timeline_value( json, "txn_transaction_fee" ), 0 ) )==FD_JTOK_STR) );
+
+  /* Commit belongs to the preceding bucket even when sigverify completes
+     exactly at the next boundary.  Check each granularity up to one
+     second, with separate query windows. */
+  txn.insert_time_ns     = sec_ns( 20UL );
+  txn.completion_time_ns = sec_ns( 20UL );
+  txn.sigverify_start_ns = sec_ns( 20UL ) - 2L;
+  txn.sigverify_end_ns   = sec_ns( 20UL );
+  txn.load_start_ns      = sec_ns( 20UL ) - 2L;
+  txn.commit_end_ns      = sec_ns( 20UL ) - 1L;
+  FD_TEST( !fd_gui_hist_ts_append( gui, FD_GUI_HIST_REPLAY_TXN, &txn ) );
+  fd_gui_timeline_handle_txn( gui, txn.slot, txn.commit_end_ns, txn.compute_units_consumed, txn.block_compute_unit_limit,
+    txn.transaction_fee, txn.priority_fee, txn.tips, 1, txn.insert_time_ns );
+  for( ulong g=0UL; g<FD_GUI_TIMELINE_GRANULARITY_CNT; g++ ) {
+    ulong ns = fd_gui_timeline_granularity_ns( g );
+    if( ns>(ulong)FD_GUI_HIST_RES_1S_NS ) break;
+    if( ns<100000000UL ) continue; /* below the compute minimum */
+    long ref = (long)((ulong)txn.commit_end_ns/ns*ns);
+    FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_compute", fd_gui_timeline_granularities[ g ].name, g, ref, 1UL, 7UL ) );
+    json = timeline_response( gui );
+    FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "compute_units" ), 0 ) )==42UL );
+    FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_compute", fd_gui_timeline_granularities[ g ].name, g, ref+(long)ns, 1UL, 7UL ) );
+    json = timeline_response( gui );
+    FD_TEST( test_json_kind( test_json_index( timeline_value( json, "compute_units" ), 0 ) )==FD_JTOK_NULL );
+  }
+
+  /* Replay's message carries the scheduler's shred indices verbatim,
+     including a saturated USHORT_MAX end rather than an unknown sentinel. */
+  long const replay_now = sec_ns( 30UL );
+  long const tick       = fd_tickcount();
+  gui->tick_per_ns = 1e30; /* Deterministic timestamps, as in the leader test. */
+  fd_replay_txn_executed_t executed = {
+    .slot=101UL, .exec_tile_idx=3UL, .sigverify_exec_tile_idx=4UL,
+    .tick_sigverify_disp=tick, .tick_sigverify_done=tick, .tick_load_start=tick,
+    .tick_check_start=LONG_MAX, .tick_exec_start=LONG_MAX, .tick_commit_start=LONG_MAX, .tick_commit_end=tick,
+    .is_committable=1, .max_compute_units=60000000UL
+  };
+  /* Minimal parsed legacy transaction: one signature, one account, no instructions. */
+  executed.txn->payload[ 0 ]  = 1U;
+  executed.txn->payload[ 65 ] = 1U;
+  executed.txn->payload[ 68 ] = 1U;
+  executed.txn->payload_sz    = 134U;
+  FD_TEST( fd_txn_parse( executed.txn->payload, executed.txn->payload_sz, TXN( executed.txn ), NULL ) );
+  ushort const starts[ 2 ] = { 0U, USHORT_MAX-1U };
+  ushort const ends[ 2 ]   = { 42U, USHORT_MAX };
+  for( ulong i=0UL; i<2UL; i++ ) {
+    executed.index_in_slot       = 5UL+i;
+    executed.txn->start_shred_idx = starts[ i ];
+    executed.txn->end_shred_idx   = ends[ i ];
+    fd_gui_handle_replay_txn( gui, &executed, replay_now );
+  }
+  {
+    FD_TEST( !fd_gui_printf_timeline_query_txn_meta( gui, replay_now, replay_now+1L, 7UL ) );
+    json = timeline_response( gui );
+    test_json_t start_indices = timeline_value( json, "txn_start_shred_idx" );
+    test_json_t end_indices   = timeline_value( json, "txn_end_shred_idx" );
+    FD_TEST( test_json_count( timeline_value( json, "txn_idx" ) )==2 );
+    FD_TEST( test_json_count( start_indices )==2 && test_json_count( end_indices )==2 );
+    FD_TEST( timeline_value( json, "txn_sigverify_exec_idx" ).ptr<start_indices.ptr && start_indices.ptr<end_indices.ptr );
+    for( int i=0; i<2; i++ ) {
+      FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "txn_idx" ), i ) )==5UL+(ulong)i );
+      FD_TEST( test_json_kind( test_json_index( start_indices, i ) )==FD_JTOK_INT );
+      FD_TEST( test_json_kind( test_json_index( end_indices, i ) )==FD_JTOK_INT );
+      FD_TEST( test_json_ulong( test_json_index( start_indices, i ) )==starts[ i ] );
+      FD_TEST( test_json_ulong( test_json_index( end_indices, i ) )==ends[ i ] );
+    }
+  }
+
+  test_http_close( gui, http_mem );
+  FD_LOG_NOTICE(( "test_timeline_queries: ok" ));
+}
+
+
 /* check_response compares the staged websocket response to expected
    exactly, and discards it. */
 
@@ -1134,21 +2532,10 @@ static void
 test_timeline_shreds( fd_gui_t * gui ) {
   void * http_mem = test_http_open( gui, FD_GUI_HTTP_MIN_SEND_BUFFER_SZ );
 
-  /* Canonical lineage 100 -> 102 -> 110 -> 112 proves 101 was skipped,
-     even though no slot record exists for it. */
-  ulong const slots[] = { 100UL, 102UL, 110UL, 112UL };
-  for( ulong i=0UL; i<sizeof(slots)/sizeof(slots[ 0 ]); i++ ) {
-    put_slot( gui, slots[ i ], sec_ns( 100UL ) );
-    fd_gui_slot_t * slot = fd_gui_slot_get( gui, slots[ i ], BANK_SEQ );
-    slot->parent_slot     = i ? slots[ i-1UL ] : ULONG_MAX;
-    slot->parent_bank_seq = BANK_SEQ;
-    slot->skip            = FD_GUI_SKIP_STATUS_NOT_SKIPPED;
-  }
-  gui->summary.slot_tower          = 112UL;
-  gui->summary.slot_tower_bank_seq = BANK_SEQ;
-
   /* Positive event-time skew within one second must fit the advertised
-     bounds, including insertion at the last nanosecond of a batch. */
+     bounds, including insertion at the last nanosecond of a batch.
+     Events are appended before the slots complete, since shred events
+     for completed slots are dropped. */
   long const now = sec_ns( 101UL )-1L;
   long const event_ns = now+sec_ns( 1UL );
   ulong const event_slots[] = { 101UL, 102UL, 113UL, 101UL };
@@ -1159,26 +2546,17 @@ test_timeline_shreds( fd_gui_t * gui ) {
     long lo, hi;
     FD_TEST( fd_gui_event_bounds( gui, FD_GUI_HIST_SHRED_EVENTS, &lo, &hi ) );
     FD_TEST( lo<=event_ns && event_ns<hi );
-    /* 101 is only marked once the root advances past it; the landed
-       slot 102 and unresolved slot 113 must not be marked. */
-    ulong        const roots  [] = { 100UL, 110UL };
-    char const * const skipped[] = { "[]", "[0]" };
-    for( ulong i=0UL; i<sizeof(roots)/sizeof(roots[ 0 ]); i++ ) {
-      gui->summary.slot_rooted = roots[ i ];
-      FD_TEST( !fd_gui_printf_timeline_query_shreds( gui, lo, hi, 7UL ) );
-      char expected[ 512 ];
-      fd_cstr_printf_check( expected, sizeof(expected), NULL,
-                            "{\"topic\":\"timeline\",\"key\":\"query_shreds\",\"id\":7,\"value\":{\"granularity\":\"shred\","
-                            "\"available_start_ns\":\"99000000000\",\"available_end_ns\":\"102000000000\","
-                            "\"reference_slot\":101,\"reference_ts\":\"101999999999\",\"slot_delta\":[0,1,12,0],\"idx\":[0,0,0,0],"
-                            "\"event\":[0,0,0,0],\"event_ts_delta\":[\"0\",\"0\",\"0\",\"0\"],\"skipped\":%s}}", skipped[ i ] );
-      check_response( gui, expected );
-    }
+    FD_TEST( !fd_gui_printf_timeline_query_shreds( gui, lo, hi, 7UL ) );
+    check_response( gui, "{\"topic\":\"timeline\",\"key\":\"query_shreds\",\"id\":7,\"value\":{\"granularity\":\"shred\","
+                         "\"available_start_ns\":\"99000000000\",\"available_end_ns\":\"102000000000\","
+                         "\"chunks\":[{\"chunk_ts\":\"99000000000\",\"chunk_dur\":\"3000000000\","
+                         "\"reference_slot\":101,\"reference_ts\":\"101999999999\",\"slot_delta\":[0,1,12,0],\"idx\":[0,0,0,0],"
+                         "\"event\":[0,0,0,0],\"event_ts_delta\":[\"0\",\"0\",\"0\",\"0\"]}]}}" );
     if( !flushed ) FD_TEST( fd_gui_shred_flush( gui, sec_ns( 101UL ) ) );
   }
 
   test_http_close( gui, http_mem );
-  FD_LOG_NOTICE(( "test_timeline_shreds: availability bounds and historical skips: ok" ));
+  FD_LOG_NOTICE(( "test_timeline_shreds: availability bounds: ok" ));
 }
 
 static void
@@ -1196,10 +2574,6 @@ test_timeline_agg( fd_gui_t * gui ) {
   check_response( gui, "{\"topic\":\"timeline\",\"key\":\"query_agg_txn\",\"id\":7,\"value\":{\"granularity\":\"250ms\",\"reference_ts_ns\":\"0\","
                        "\"available_start_ns\": null,\"available_end_ns\": null,\"success_nonvote_transactions\":[null,null],\"failed_nonvote_transactions\":[null,null],"
                        "\"success_vote_transactions\":[null,null],\"failed_vote_transactions\":[null,null]}}" );
-  FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_shreds", "250ms", 3UL, 0L, 2UL, 7UL ) );
-  check_response( gui, "{\"topic\":\"timeline\",\"key\":\"query_agg_shreds\",\"id\":7,\"value\":{\"granularity\":\"250ms\",\"reference_ts_ns\":\"0\","
-                       "\"available_start_ns\": null,\"available_end_ns\": null,\"turbine\":[null,null],\"repair\":[null,null],"
-                       "\"reconstructed\":[null,null],\"published\":[null,null],\"slot_duration\":[null,null]}}" );
 
   /* Malformed requests: missing or unknown granularity, empty range, too many buckets. */
   char const * invalid[] = {
@@ -1208,7 +2582,7 @@ test_timeline_agg( fd_gui_t * gui ) {
     "{\"start_ns\":\"2\",\"end_ns\":\"2\",\"granularity\":\"250ms\"}",
     "{\"start_ns\":\"0\",\"end_ns\":\"1024000000001\",\"granularity\":\"250ms\"}"
   };
-  char const * keys[] = { "query_agg_compute", "query_agg_revenue", "query_agg_txn", "query_agg_shreds" };
+  char const * keys[] = { "query_agg_compute", "query_agg_revenue", "query_agg_txn" };
   for( ulong k=0UL; k<sizeof(keys)/sizeof(keys[ 0 ]); k++ ) {
     for( ulong i=0UL; i<sizeof(invalid)/sizeof(invalid[ 0 ]); i++ ) {
       char request[ 512 ];
@@ -1221,40 +2595,6 @@ test_timeline_agg( fd_gui_t * gui ) {
                           "\"params\":{\"start_ns\":\"0\",\"end_ns\":\"1024000000000\",\"granularity\":\"250ms\"}}", keys[ k ] );
     FD_TEST( !fd_gui_ws_message( gui, 0UL, (uchar const *)valid, strlen( valid ) ) );
     fd_http_server_stage_trunc( gui->http, 0UL );
-  }
-
-  /* Granularities below each method's minimum, and names no longer
-     supported, are rejected on the request path. */
-  {
-    struct { char const * key; char const * gran; int ok; } const cases[] = {
-      { "query_agg_compute", "100ms", 0 }, { "query_agg_compute", "250ms", 1 },
-      { "query_agg_revenue", "100ms", 0 }, { "query_agg_revenue", "250ms", 1 },
-      { "query_agg_txn",     "100ms", 0 }, { "query_agg_txn",     "250ms", 1 },
-      { "query_agg_shreds",  "100ms", 0 }, { "query_agg_shreds",  "250ms", 1 },
-      { "query_agg_compute", "1ms",   0 }, { "query_agg_txn",     "10ms",  0 },
-      { "query_agg_cpu",     "1ms",   0 }
-    }; /* accepted CPU queries need reported tiles, see test_timeline_cpu */
-    for( ulong i=0UL; i<sizeof(cases)/sizeof(cases[ 0 ]); i++ ) {
-      char request[ 512 ];
-      fd_cstr_printf_check( request, sizeof(request), NULL,
-        "{\"id\":7,\"topic\":\"timeline\",\"key\":\"%s\",\"params\":{\"start_ns\":\"0\",\"end_ns\":\"1000000000\","
-        "\"granularity\":\"%s\",\"tiles\":[0]}}", cases[ i ].key, cases[ i ].gran );
-      int rc = fd_gui_ws_message( gui, 0UL, (uchar const *)request, strlen(request) );
-      if( FD_UNLIKELY( rc!=(cases[ i ].ok ? 0 : FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST) ) ) {
-        FD_LOG_ERR(( "FAIL: %s %s returned %d", cases[ i ].key, cases[ i ].gran, rc ));
-      }
-      fd_http_server_stage_trunc( gui->http, 0UL );
-    }
-    int stored; ulong merge_cnt;
-    FD_TEST( fd_gui_timeline_tier( "query_agg_compute", 2UL, &stored, &merge_cnt )==-1 ); /* 100ms */
-    FD_TEST( !fd_gui_timeline_tier( "query_agg_compute", 4UL, &stored, &merge_cnt ) && stored==FD_GUI_TIMELINE_GRANULARITY_250MS && merge_cnt==2UL );
-    FD_TEST( !fd_gui_timeline_tier( "query_agg_compute", 5UL, &stored, &merge_cnt ) && stored==FD_GUI_TIMELINE_GRANULARITY_250MS && merge_cnt==4UL );
-    FD_TEST( !fd_gui_timeline_tier( "query_agg_cpu", 1UL, &stored, &merge_cnt ) && stored==FD_GUI_TIMELINE_GRANULARITY_25MS && merge_cnt==2UL );
-    FD_TEST( !fd_gui_timeline_tier( "query_agg_cpu", 5UL, &stored, &merge_cnt ) && stored==FD_GUI_TIMELINE_GRANULARITY_250MS && merge_cnt==4UL );
-    FD_TEST( !fd_gui_timeline_tier( "query_agg_cpu", 7UL, &stored, &merge_cnt ) && stored==FD_GUI_TIMELINE_GRANULARITY_2S && merge_cnt==2UL );
-    FD_TEST( !fd_gui_timeline_tier( "query_agg_txn", 22UL, &stored, &merge_cnt ) && stored==FD_GUI_TIMELINE_GRANULARITY_12H && merge_cnt==2UL );
-    FD_TEST( fd_gui_timeline_tier( "query_bogus", 22UL, &stored, &merge_cnt )==-1 );
-    FD_TEST( fd_gui_timeline_tier( "query_agg_txn", FD_GUI_TIMELINE_GRANULARITY_CNT, &stored, &merge_cnt )==-1 );
   }
 
   /* Replay producer: fees and tips are recorded at commit time. */
@@ -1372,24 +2712,32 @@ test_timeline_agg( fd_gui_t * gui ) {
   FD_LOG_NOTICE(( "test_timeline_agg: requests, replay and leader producers, granularities: ok" ));
 }
 
-/* test_min_footprint checks the store's minimum size: the per-DB base
-   regions, sized for the largest topology, fit the documented 4 GiB
-   floor of [tiles.gui.db_size_gib] (src/app/shared/fd_config.c). */
+/* test_min_footprint checks the store's minimum size for both a typical
+   topology (TEST_TILE_CNT, which fits the 10 GiB static floor of
+   [tiles.gui.db_size_gib]) and a maximal topology (FD_TOPO_MAX_TILES,
+   which requires more and is validated in gui tile scratch_footprint). */
 
 static void
 test_min_footprint( void ) {
   fd_gui_store_desc_t const * descs = test_descs();
   ulong min_size = fd_gui_store_min_size( FD_GUI_HIST_CNT, descs );
-  FD_LOG_NOTICE(( "GUI DB minimum: %lu MiB", min_size>>20 ));
-  FD_TEST( min_size<=(4UL<<30) );
+  FD_LOG_NOTICE(( "GUI DB minimum (%lu tiles): %lu MiB", TEST_TILE_CNT, min_size>>20 ));
+  FD_TEST( min_size<=TEST_STORE_BYTES );
   FD_TEST( !fd_gui_store_footprint( min_size-1UL, FD_GUI_HIST_CNT, descs ) );
   FD_TEST( fd_gui_store_footprint( min_size, FD_GUI_HIST_CNT, descs ) );
-  FD_TEST( fd_gui_hist_store_footprint( TEST_STORE_BYTES )==fd_gui_store_footprint( TEST_STORE_BYTES, FD_GUI_HIST_CNT, descs ) );
-  FD_TEST( !fd_gui_hist_store_footprint( min_size-1UL ) );
+  FD_TEST( fd_gui_hist_store_footprint( TEST_STORE_BYTES, TEST_TILE_CNT )==fd_gui_store_footprint( TEST_STORE_BYTES, FD_GUI_HIST_CNT, descs ) );
+  FD_TEST( !fd_gui_hist_store_footprint( min_size-1UL, TEST_TILE_CNT ) );
+
+  fd_gui_store_desc_t max_descs[ FD_GUI_HIST_CNT ];
+  ulong max_min = fd_gui_store_min_size( FD_GUI_HIST_CNT, fd_gui_hist_db_descs( max_descs, 0UL, FD_TOPO_MAX_TILES ) );
+  FD_LOG_NOTICE(( "GUI DB minimum (%lu tiles): %lu MiB", FD_TOPO_MAX_TILES, max_min>>20 ));
+  FD_TEST( max_min>TEST_STORE_BYTES );
+  FD_TEST( !fd_gui_hist_store_footprint( max_min-1UL, FD_TOPO_MAX_TILES ) );
+  FD_TEST( fd_gui_hist_store_footprint( max_min, FD_TOPO_MAX_TILES ) );
 }
 
 /* In a minimum-size store with every other DB's base full, day rollover
-   for FD_TOPO_MAX_TILES tiles only evicts records of earlier days:
+   for gui->tile_cnt tiles (the base is sized from it) only evicts records of earlier days:
    today's and yesterday's records for every tile always survive. */
 static void
 test_tile_day_minimum_store( fd_gui_t * gui ) {
@@ -1397,13 +2745,13 @@ test_tile_day_minimum_store( fd_gui_t * gui ) {
   while( fd_gui_store_ts_append( gui->db, FD_GUI_HIST_SCHEDULER_COUNTS, &counts )==FD_GUI_STORE_SUCCESS ) {}
   FD_TEST( !fd_gui_store_shared_free_region_cnt( gui->db ) );
   for( ulong day=0UL; day<5UL; day++ ) {
-    for( ulong t=0UL; t<FD_TOPO_MAX_TILES; t++ ) {
+    for( ulong t=0UL; t<gui->tile_cnt; t++ ) {
       fd_gui_hist_tile_day_key_t key = { .day_idx=day, .tile_idx=t };
       fd_gui_timeline_tile_day_t * rec = fd_gui_hist_kv_get_or_create( gui, FD_GUI_HIST_TIMELINE_TILE_DAY, &key );
       FD_TEST( rec );
       rec->insert_time_ns = (long)day;
       for( ulong d=day ? day-1UL : 0UL; d<=day; d++ )
-        for( ulong u=0UL; u<(d==day ? t+1UL : FD_TOPO_MAX_TILES); u++ )
+        for( ulong u=0UL; u<(d==day ? t+1UL : gui->tile_cnt); u++ )
           FD_TEST( fd_gui_timeline_tile_day_get( gui, d, u ) );
     }
   }
@@ -1417,6 +2765,71 @@ test_tile_day_minimum_store( fd_gui_t * gui ) {
    missing tile record and the availability bounds.  Tile 0 is fully
    busy for two seconds then idle for two; tile 1 is fully busy for two
    seconds then stops publishing; tile 2 has no metrics. */
+
+/* Day records are created zeroed on first use, where zero reads as no
+   data, and only for yesterday through tomorrow. */
+
+static void
+test_day_records( fd_gui_t * gui ) {
+  fd_topo_t * topo = calloc( 1UL, sizeof(fd_topo_t) );
+  FD_TEST( topo );
+  topo->tile_cnt = TEST_TILE_CNT;
+  static ulong metrics[ 2 ][ 1UL+FD_METRICS_TOTAL_SZ/sizeof(ulong) ];
+  memset( metrics, 0, sizeof(metrics) );
+  topo->tiles[ 0 ].metrics = metrics[ 0 ];
+  topo->tiles[ 1 ].metrics = metrics[ 1 ];
+  gui->topo = topo;
+
+  long const day = FD_GUI_TIMELINE_DAY_NS;
+  long       now = 5L*day + sec_ns( 10UL );
+  volatile ulong * busy0 = fd_metrics_tile( metrics[ 0 ] ) + MIDX( COUNTER, TILE, REGIME_DURATION_NANOS ) + FD_METRICS_ENUM_TILE_REGIME_V_PROCESSING_PREFRAG_IDX;
+
+  /* A CPU sample creates its tile's record, empty except the sample. */
+  FD_TEST( !fd_gui_timeline_tile_day_get( gui, 5UL, 0UL ) );
+  *busy0 = 1UL;
+  fd_gui_cpu_util_snap( gui, now );
+  *busy0 += 25000000UL;
+  fd_gui_cpu_util_snap( gui, now+FD_GUI_CPU_UTIL_SAMPLE_NS );
+  fd_gui_timeline_tile_day_t const * c = fd_gui_timeline_tile_day_get( gui, 5UL, 0UL );
+  ulong i0 = (ulong)(now%day)/(ulong)FD_GUI_CPU_UTIL_SAMPLE_NS;
+  FD_TEST( c && c->insert_time_ns==now+FD_GUI_CPU_UTIL_SAMPLE_NS );
+  FD_TEST( c->util_25ms[ i0 ]==FD_GUI_CPU_UTIL_MAX+1U && c->util_25ms[ i0+1UL ]==FD_GUI_CPU_UTIL_UNKNOWN );
+  FD_TEST( !fd_gui_timeline_tile_day_get( gui, 5UL, 2UL ) ); /* no metrics */
+
+  /* A timeline day reads as unknown, vote lines as empty. */
+  FD_TEST( !fd_gui_timeline_day_get( gui, 5UL ) );
+  fd_gui_timeline_handle_fec( gui, 100UL, 0, now, 1UL, 0UL, 0UL, now );
+  fd_gui_timeline_day_t const * d5 = fd_gui_timeline_day_get( gui, 5UL );
+  FD_TEST( d5 && d5->end_time_ns==6L*day );
+  FD_TEST( fd_gui_timeline_field_get( d5, FD_GUI_TIMELINE_GRANULARITY_12H, FD_GUI_TIMELINE_FIELD_SKIPPED, 0UL )==ULONG_MAX );
+  ulong sum, cnt;
+  fd_gui_timeline_vote_lat_get( d5, FD_GUI_VOTE_LAT_NOTAR, FD_GUI_TIMELINE_GRANULARITY_250MS, 0UL, &sum, &cnt );
+  FD_TEST( !sum && !cnt );
+
+  /* Records are only created from yesterday through tomorrow. */
+  FD_TEST( !fd_gui_timeline_day_get( gui, 3UL ) );
+  gui->tile_state.exec_cnt    = 1UL;
+  gui->tile_state.pos_cnt     = 1UL;
+  gui->tile_state.topo_idx[0] = 0UL;
+  fd_gui_lthash_record( gui, 0UL, FD_GUI_LTHASH_KIND_ADD, 100UL, 1UL, 3L*day+1000L, 3L*day+2000L, now );
+  FD_TEST( !fd_gui_timeline_tile_state_day_get( gui, 3UL, 0UL ) );
+  fd_gui_lthash_record( gui, 0UL, FD_GUI_LTHASH_KIND_ADD, 100UL, 1UL, 6L*day+1000L, 6L*day+2000L, now );
+  fd_gui_timeline_tile_state_day_t const * ts = fd_gui_timeline_tile_state_day_get( gui, 6UL, 0UL );
+  FD_TEST( ts && ts->first_ns==6L*day+1000L && ts->last_ns==6L*day+2000L );
+  fd_gui_lthash_record( gui, 0UL, FD_GUI_LTHASH_KIND_ADD, 100UL, 1UL, 7L*day+1000L, 7L*day+2000L, now );
+  FD_TEST( !fd_gui_timeline_tile_state_day_get( gui, 7UL, 0UL ) );
+
+  /* Recycled store space reads as zero. */
+  fd_gui_timeline_tile_state_day_t * empty = fd_gui_timeline_tile_state_day_get( gui, 6UL, 0UL );
+  memset( empty->dur_12H, 0xFF, sizeof(empty->dur_12H) );
+  fd_gui_store_zero( gui->db, empty->dur_12H, sizeof(empty->dur_12H) );
+  for( ulong k=0UL; k<sizeof(empty->dur_12H); k++ ) FD_TEST( !((uchar const *)empty->dur_12H)[ k ] );
+
+  gui->topo = NULL;
+  gui->tile_state.pos_cnt = 0UL;
+  free( topo );
+  FD_LOG_NOTICE(( "test_day_records: ok" ));
+}
 
 static void
 test_timeline_cpu( fd_gui_t * gui ) {
@@ -1458,10 +2871,10 @@ test_timeline_cpu( fd_gui_t * gui ) {
   FD_TEST( rec0->day_idx==0UL && rec0->tile_idx==0UL && rec1->tile_idx==1UL );
   ulong i0 = (ulong)t0/(ulong)FD_GUI_CPU_UTIL_SAMPLE_NS;
   FD_TEST( rec0->util_25ms[ i0-1UL ]==FD_GUI_CPU_UTIL_UNKNOWN );
-  FD_TEST( rec0->util_25ms[ i0     ]==FD_GUI_CPU_UTIL_MAX );
-  FD_TEST( rec0->util_25ms[ i0+80UL ]==0 );
+  FD_TEST( rec0->util_25ms[ i0     ]==FD_GUI_CPU_UTIL_MAX+1U );
+  FD_TEST( rec0->util_25ms[ i0+80UL ]==1U );
   FD_TEST( rec0->util_25ms[ i0+160UL ]==FD_GUI_CPU_UTIL_UNKNOWN );
-  FD_TEST( rec1->util_25ms[ i0+79UL ]==FD_GUI_CPU_UTIL_MAX );
+  FD_TEST( rec1->util_25ms[ i0+79UL ]==FD_GUI_CPU_UTIL_MAX+1U );
   FD_TEST( rec1->util_25ms[ i0+80UL ]==FD_GUI_CPU_UTIL_UNKNOWN );
   ulong lo_day, hi_day;
   FD_TEST( fd_gui_timeline_tile_day_bounds( gui, &lo_day, &hi_day ) && !lo_day && !hi_day );
@@ -1502,8 +2915,8 @@ test_timeline_cpu( fd_gui_t * gui ) {
   check_response( gui, CPU_RESPONSE( "8s", "8000000000", "[[125],[250]]" ) );
 #undef CPU_RESPONSE
 
-  /* Only tile 0 publishes into day 1, so tile 1 has no record there:
-     its day 1 buckets are null while tile 0's are not. */
+  /* Only tile 0 publishes into day 1, so only it has a record there and
+     tile 1's buckets read as null. */
   *busy0 += 1000UL;
   *idle0 += 1000UL;
   fd_gui_cpu_util_snap( gui, FD_GUI_TIMELINE_DAY_NS + sec_ns( 1UL ) + 1L );
@@ -1515,23 +2928,6 @@ test_timeline_cpu( fd_gui_t * gui ) {
   FD_TEST( !fd_gui_printf_timeline_query_agg_cpu( gui, "1d", 22UL, 0L, 2UL, tiles, 2UL, 7UL ) );
   check_response( gui, "{\"topic\":\"timeline\",\"key\":\"query_agg_cpu\",\"id\":7,\"value\":{\"granularity\":\"1d\",\"reference_ts_ns\":\"0\","
                        "\"available_start_ns\":\"0\",\"available_end_ns\":\"172800000000000\",\"utilization\":[[125,125],[250,null]]}}" );
-
-  /* Day rollover creates at most FD_GUI_CPU_UTIL_CREATE_MAX records per
-     tick.  The deferred tile keeps its reference, so its first sample
-     of the day covers both ticks. */
-  FD_TEST( FD_GUI_CPU_UTIL_CREATE_MAX==1UL );
-  long const d2 = 2L*FD_GUI_TIMELINE_DAY_NS + sec_ns( 1UL );
-  *busy0 += 25000000UL; *busy1 += 25000000UL;
-  fd_gui_cpu_util_snap( gui, d2 + 1L );
-  FD_TEST( fd_gui_timeline_tile_day_get( gui, 2UL, 0UL ) && !fd_gui_timeline_tile_day_get( gui, 2UL, 1UL ) );
-  *busy0 += 25000000UL; *busy1 += 25000000UL;
-  fd_gui_cpu_util_snap( gui, d2 + FD_GUI_CPU_UTIL_SAMPLE_NS + 1L );
-  fd_gui_timeline_tile_day_t const * rec1d2 = fd_gui_timeline_tile_day_get( gui, 2UL, 1UL );
-  FD_TEST( rec1d2 && rec1d2->insert_time_ns==d2 + FD_GUI_CPU_UTIL_SAMPLE_NS + 1L );
-  ulong i2 = (ulong)sec_ns( 1UL )/(ulong)FD_GUI_CPU_UTIL_SAMPLE_NS;
-  FD_TEST( rec1d2->util_25ms[ i2-1UL ]==FD_GUI_CPU_UTIL_UNKNOWN );
-  FD_TEST( rec1d2->util_25ms[ i2     ]==FD_GUI_CPU_UTIL_MAX );
-  FD_TEST( rec1d2->sum_2S[ 0 ]==FD_GUI_CPU_UTIL_MAX && rec1d2->cnt_2S[ 0 ]==1 && !rec1d2->cnt_2S[ 1 ] && !rec1d2->cnt_12H[ 1 ] );
 
   ulong bad[ 1 ] = { TEST_TILE_CNT };
   FD_TEST( fd_gui_printf_timeline_query_agg_cpu( gui, "1s", 5UL, t0, 1UL, bad, 1UL, 7UL )==-1 );
@@ -1576,6 +2972,89 @@ test_timeline_cpu( fd_gui_t * gui ) {
   fd_cstr_printf_check( big+off, 8192UL-off, NULL, "]}}" );
   FD_TEST( fd_gui_ws_message( gui, 0UL, (uchar const *)big, strlen( big ) )==FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST );
   free( big );
+
+  /* Replay slot states land on the replay tile (topo tile 1, after
+     the single execrp tile 0): stored as rows for query_tile_states and
+     aggregated for query_agg_tile_states.  Ticks are converted against
+     the current tickcount, so allow a little slack. */
+  {
+    double tick_per_ns = gui->tick_per_ns;
+    gui->tick_per_ns = 1.0;
+    gui->tile_state.exec_cnt    = 1UL;
+    gui->tile_state.pos_cnt     = 2UL;
+    gui->tile_state.topo_idx[0] = 0UL;
+    gui->tile_state.topo_idx[1] = 1UL;
+    long now = 3L*FD_GUI_TIMELINE_DAY_NS + sec_ns( 10UL );
+    fd_replay_slot_states_t msg = { .cnt = 1UL };
+    long tick = fd_tickcount();
+    msg.states[ 0 ] = (fd_sched_slot_state_t){ .slot=42UL, .start_tick=tick-3000000000L, .end_tick=tick-1000000000L, .state=FD_SCHED_SLOT_STATE_BLOCKED_NETWORK };
+    fd_gui_handle_replay_slot_states( gui, &msg, now );
+    long slack = 10000000L; /* 10ms */
+
+    long  ref = 3L*FD_GUI_TIMELINE_DAY_NS + sec_ns( 6UL );
+    FD_TEST( !fd_gui_printf_timeline_query_agg_tile_states( gui, "2s", 6UL, ref, 2UL, 7UL ) );
+    test_json_t json = timeline_response( gui );
+    test_json_t ts   = timeline_value( json, "tile_states" );
+    FD_TEST( test_json_count( timeline_value( json, "tiles" ) )==2 );
+    FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "tiles" ), 0 ) )==0UL );
+    FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "tiles" ), 1 ) )==1UL );
+    FD_TEST( test_json_count( ts )==2 );
+    FD_TEST( test_json_kind( test_json_index( test_json_index( test_json_index( ts, 0 ), 0 ), 0 ) )==FD_JTOK_NULL ); /* no execrp record */
+    test_json_t replay = test_json_index( ts, 1 );
+    FD_TEST( test_json_count( replay )==(int)FD_GUI_TILE_STATE_CNT );
+    for( int b=0; b<2; b++ ) {
+      ulong net  = test_json_ulong( test_json_index( test_json_index( replay, FD_GUI_TILE_STATE_BLOCKED_ON_NETWORK ), b ) );
+      ulong idle = test_json_ulong( test_json_index( test_json_index( replay, FD_GUI_TILE_STATE_IDLE ), b ) );
+      ulong tile = test_json_ulong( test_json_index( test_json_index( replay, FD_GUI_TILE_STATE_BLOCKED_ON_TILES ), b ) );
+      FD_TEST( net+(ulong)(slack/1000L)>=1000000UL && net<=1000000UL+(ulong)(slack/1000L) ); /* 1s of each 2s bucket, in us */
+      FD_TEST( !tile && idle<=(ulong)(slack/1000L) ); /* outside the recorded span is unknown, not Idle */
+    }
+    /* The 250ms tier is exact ns too: the network state covers
+       [ref+1s,ref+3s), so of the 250ms buckets from ref+0.25s the first
+       three are empty and the next eight full, and 1s buckets sum them. */
+    FD_TEST( !fd_gui_printf_timeline_query_agg_tile_states( gui, "250ms", 3UL, ref+250000000L, 12UL, 7UL ) );
+    json   = timeline_response( gui );
+    replay = test_json_index( timeline_value( json, "tile_states" ), 1 );
+    for( int b=0; b<12; b++ ) {
+      test_json_t v    = test_json_index( test_json_index( replay, FD_GUI_TILE_STATE_BLOCKED_ON_NETWORK ), b );
+      ulong       want = ( b>=3 && b<11 ) ? 250000UL : 0UL;
+      if( test_json_kind( v )==FD_JTOK_NULL ) { FD_TEST( !want ); continue; } /* outside the recorded span */
+      ulong       net  = test_json_ulong( v );
+      FD_TEST( net+(ulong)(slack/1000L)>=want && net<=want+(ulong)(slack/1000L) );
+    }
+    FD_TEST( !fd_gui_printf_timeline_query_agg_tile_states( gui, "1s", 5UL, ref, 4UL, 7UL ) );
+    json   = timeline_response( gui );
+    replay = test_json_index( timeline_value( json, "tile_states" ), 1 );
+    for( int b=0; b<4; b++ ) {
+      test_json_t v    = test_json_index( test_json_index( replay, FD_GUI_TILE_STATE_BLOCKED_ON_NETWORK ), b );
+      ulong       want = ( b==1 || b==2 ) ? 1000000UL : 0UL;
+      if( test_json_kind( v )==FD_JTOK_NULL ) { FD_TEST( !want ); continue; }
+      ulong       net  = test_json_ulong( v );
+      FD_TEST( net+(ulong)(slack/1000L)>=want && net<=want+(ulong)(slack/1000L) );
+    }
+    FD_TEST( fd_gui_printf_timeline_query_agg_tile_states( gui, "100ms", 2UL, ref, 2UL, 7UL )==-1 ); /* 250ms minimum */
+
+    FD_TEST( !fd_gui_printf_timeline_query_tile_states( gui, ref, ref+sec_ns( 4UL ), 7UL ) );
+    json = timeline_response( gui );
+    FD_TEST( test_json_ulong( timeline_value( json, "reference_slot" ) )==42UL );
+    FD_TEST( test_json_count( timeline_value( json, "tile" ) )==2 );
+    FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "tile" ), 1 ) )==1UL );
+    FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "state_cnt" ), 0 ) )==0UL );
+    FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "state_cnt" ), 1 ) )==1UL ); /* network only, no Idle padding */
+    FD_TEST( test_json_kind( test_json_index( timeline_value( json, "tile_start_ts_delta" ), 0 ) )==FD_JTOK_NULL );
+    FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "state" ), 0 ) )==FD_GUI_TILE_STATE_BLOCKED_ON_NETWORK );
+    long dur = (long)test_json_ulong( test_json_index( timeline_value( json, "dur" ), 0 ) );
+    FD_TEST( dur>=sec_ns( 2UL )-slack && dur<=sec_ns( 2UL )+slack );
+    FD_TEST( test_json_count( timeline_value( json, "slot_state_lo" ) )==1 );
+    FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "slot_state_lo" ), 0 ) )==0UL );
+    FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "slot_state_cnt" ), 0 ) )==1UL );
+    FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "slot_delta" ), 0 ) )==0UL );
+    FD_TEST( !test_json_count( timeline_value( json, "txn_idx" ) ) );
+
+    gui->tile_state.exec_cnt = 0UL;
+    gui->tile_state.pos_cnt  = 0UL;
+    gui->tick_per_ns = tick_per_ns;
+  }
 
   gui->topo = NULL;
   free( topo );
@@ -1672,7 +3151,7 @@ test_fec_events( fd_gui_t * gui ) {
   fd_gui_fec_event_append( gui, 102UL, 0UL, ev, t,             t           );
   fd_gui_fec_event_append( gui, 102UL, 1UL, ev, t+span+lag,    t+span      );
   fd_gui_fec_event_append( gui, 102UL, 2UL, ev, t+span+1L,     t+span+1L   );
-  fd_gui_fec_event_append( gui, 102UL, 3UL, ev, t+sec_ns( 9UL ), t+(long)UINT_MAX+span );
+  fd_gui_fec_event_append( gui, 102UL, 3UL, ev, t+(long)UINT_MAX+span, t+(long)UINT_MAX+span );
   /* One staged event remains queryable before archival. */
   fd_gui_fec_event_append( gui, 103UL, 0UL, ev, t+sec_ns( 30UL ), t+sec_ns( 30UL ) );
   FD_TEST( gui->shreds.clamped_fec_event_cnt==3UL );
@@ -1687,7 +3166,7 @@ test_fec_events( fd_gui_t * gui ) {
     { ts,          ts+9L,       3UL }, /* 101/0 and both markers */
     { t+span+lag,  t+span+lag,  1UL }, /* latest time at a batch end */
     { t,           t+span+1L,   2UL },
-    { t+sec_ns( 9UL ), t+sec_ns( 9UL ), 1UL }, /* admitted after a gap */
+    { t+(long)UINT_MAX+span, t+(long)UINT_MAX+span, 1UL }, /* admitted after a gap */
     { t+sec_ns( 30UL ), t+sec_ns( 30UL ), 1UL }, /* still staged */
     { 0L,          LONG_MAX-1L, 10UL },
   };
@@ -1713,8 +3192,9 @@ test_fec_events( fd_gui_t * gui ) {
   fd_cstr_printf_check( expected, sizeof(expected), NULL,
                         "{\"topic\":\"timeline\",\"key\":\"query_shreds\",\"id\":7,\"value\":{\"granularity\":\"fec\","
                         "\"available_start_ns\":\"%ld\",\"available_end_ns\":\"%ld\","
+                        "\"chunks\":[{\"chunk_ts\":\"%ld\",\"chunk_dur\":\"10\","
                         "\"reference_slot\":100,\"reference_ts\":\"%ld\",\"slot_delta\":[1,0,0],\"idx\":[0,null,null],"
-                        "\"event\":[0,4,4],\"event_ts_delta\":[\"0\",\"9\",\"9\"],\"skipped\":[]}}", lo, hi, ts );
+                        "\"event\":[0,4,4],\"event_ts_delta\":[\"0\",\"9\",\"9\"]}]}}", lo, hi, ts, ts );
   check_response( gui, expected );
   test_http_close( gui, http_mem );
   FD_LOG_NOTICE(( "test_fec_events: staging, skew, archival and event-time lookup: ok" ));
@@ -1931,7 +3411,11 @@ test_timeline_agg_shreds( fd_gui_t * gui ) {
   FD_LOG_NOTICE(( "test_timeline_agg_shreds: ok" ));
 }
 
-/* ---- timeline queries ---------------------------------------------- */
+/* test_votes covers the Votes track: votes reach the raw ring, our
+   casts / acks and votor_out certs / ParentReady become markers (first
+   per slot), malformed and stale records are counted, query_votes
+   merges both by time, and a newly missed vote lands in
+   query_agg_votes. */
 
 static void
 timeline_setup( fd_gui_t * gui,
@@ -1959,6 +3443,80 @@ put_block( fd_gui_t * gui,
   c->parent_bank_seq       = parent==ULONG_MAX ? ULONG_MAX : BANK_SEQ;
   c->parent_completed_time = parent_completed;
   return c;
+}
+
+/* Boot, catch-up and epoch-start events. */
+
+static void
+test_timeline_lifecycle_events( fd_gui_t * gui ) {
+  void * http_mem = test_http_open( gui, FD_GUI_HTTP_MIN_SEND_BUFFER_SZ );
+  long const ts = sec_ns( 10UL );
+  timeline_setup( gui, 2UL ); /* epochs 0 [0,1024) and 1 [1024,2048) */
+  gui->summary.startup_time_nanos = ts-sec_ns( 5UL );
+  fd_gui_timeline_query_event_t events[ 8 ];
+  ulong cnt;
+
+  /* Nothing before a snapshot is known or anything is rooted. */
+  memset( &gui->events, 0, sizeof(gui->events) );
+  for( ulong i=0UL; i<FD_GUI_BOOT_PROGRESS_SNAPSHOT_CNT; i++ ) gui->summary.boot_progress.loading_snapshot[ i ].slot = ULONG_MAX;
+  fd_gui_timeline_record_boot( gui );
+  FD_TEST( !fd_gui_timeline_events_collect( gui, 0L, LONG_MAX-1L, events, 8UL, &cnt ) && !cnt );
+
+  /* Boot is at the snapshot slot, at process start, as soon as the
+     snapshot is known; the incremental, loaded later, updates it. */
+  gui->summary.boot_progress.loading_snapshot[ FD_GUI_BOOT_PROGRESS_FULL_SNAPSHOT_IDX ].slot = 900UL;
+  fd_gui_timeline_record_boot( gui );
+  FD_TEST( !fd_gui_timeline_events_collect( gui, 0L, LONG_MAX-1L, events, 8UL, &cnt ) && cnt==1UL );
+  FD_TEST( events[ 0 ].event==FD_GUI_TIMELINE_EVENT_BOOT && events[ 0 ].slot==900UL && events[ 0 ].ts==ts-sec_ns( 5UL ) );
+  gui->summary.boot_progress.loading_snapshot[ FD_GUI_BOOT_PROGRESS_INCREMENTAL_SNAPSHOT_IDX ].slot = 1020UL;
+  fd_gui_timeline_record_boot( gui );
+  FD_TEST( !fd_gui_timeline_events_collect( gui, 0L, LONG_MAX-1L, events, 8UL, &cnt ) && cnt==1UL && events[ 0 ].slot==1020UL );
+  FD_TEST( gui->events.cnt==1UL );
+
+  /* Root 1020 -> 1023 -> 1026.  1021 and 1022 are skipped and split the
+     1020 -> 1023 gap, so catch-up (1021) is at the gap start.  1024,
+     the first slot of epoch 1, gets the first third of 1023 -> 1026.
+     Events are written at root. */
+  put_block( gui, 1020UL, ULONG_MAX, ts );
+  put_block( gui, 1023UL, 1020UL, ts+300L );
+  fd_gui_handle_root_advanced( gui, 1023UL, BANK_SEQ, ts+300L );
+  FD_TEST( !fd_gui_timeline_events_collect( gui, 0L, LONG_MAX-1L, events, 8UL, &cnt ) && cnt==2UL );
+  FD_TEST( events[ 0 ].event==FD_GUI_TIMELINE_EVENT_BOOT );
+  FD_TEST( events[ 1 ].event==FD_GUI_TIMELINE_EVENT_CATCH_UP && events[ 1 ].slot==1021UL && events[ 1 ].ts==ts );
+  put_block( gui, 1026UL, 1023UL, ts+600L );
+  fd_gui_handle_root_advanced( gui, 1026UL, BANK_SEQ, ts+600L );
+  FD_TEST( !fd_gui_timeline_events_collect( gui, 0L, LONG_MAX-1L, events, 8UL, &cnt ) && cnt==3UL );
+  FD_TEST( events[ 2 ].event==FD_GUI_TIMELINE_EVENT_EPOCH_START && events[ 2 ].slot==1024UL && events[ 2 ].ts==ts+300L );
+  /* Epoch 0 started before the snapshot, so it has no event; catch-up
+     is written once. */
+  FD_TEST( gui->events.cnt==3UL );
+
+  /* Events are owned by the window containing their timestamp. */
+  FD_TEST( !fd_gui_timeline_events_collect( gui, ts, ts+300L, events, 8UL, &cnt ) && cnt==1UL && events[ 0 ].event==FD_GUI_TIMELINE_EVENT_CATCH_UP );
+  FD_TEST( !fd_gui_timeline_events_collect( gui, ts+300L, ts+301L, events, 8UL, &cnt ) && cnt==1UL && events[ 0 ].event==FD_GUI_TIMELINE_EVENT_EPOCH_START );
+  FD_TEST( fd_gui_timeline_events_collect( gui, 0L, LONG_MAX-1L, events, 2UL, &cnt )==1 );
+
+  FD_TEST( !fd_gui_printf_timeline_query_events( gui, 0L, LONG_MAX-1L, 3UL ) );
+  char want[ 256 ];
+  FD_TEST( fd_cstr_printf_check( want, sizeof(want), NULL,
+           "\"event\":[6,7,5],\"slot\":[1020,1021,1024],\"ts\":[\"%ld\",\"%ld\",\"%ld\"]}}",
+           ts-sec_ns( 5UL ), ts, ts+300L ) );
+  check_suffix( gui, want );
+  /* The available range starts at process start, so it contains boot;
+     query_slots keeps the slot hull. */
+  char ns[ 32 ];
+  FD_TEST( !fd_gui_printf_timeline_query_events( gui, 0L, LONG_MAX-1L, 3UL ) );
+  test_json_t json = timeline_response( gui );
+  FD_TEST( fd_cstr_printf_check( ns, sizeof(ns), NULL, "%ld", ts-sec_ns( 5UL ) ) );
+  FD_TEST( test_json_string_eq( timeline_value( json, "available_start_ns" ), ns ) );
+  FD_TEST( !fd_gui_printf_timeline_query_slots( gui, 0L, LONG_MAX-1L, 3UL ) );
+  json = timeline_response( gui );
+  FD_TEST( fd_cstr_printf_check( ns, sizeof(ns), NULL, "%ld", ts ) );
+  FD_TEST( test_json_string_eq( timeline_value( json, "available_start_ns" ), ns ) );
+  memset( &gui->events, 0, sizeof(gui->events) );
+
+  test_http_close( gui, http_mem );
+  FD_LOG_NOTICE(( "test_timeline_lifecycle_events: boot, catch-up and epoch-start events: ok" ));
 }
 
 static void
@@ -2050,7 +3608,8 @@ test_timeline_slot_intervals( fd_gui_t * gui ) {
   FD_TEST( !fd_gui_printf_timeline_query_slots( gui, ts+100L, ts+150L, 7UL ) );
   check_suffix( gui, "{\"available_start_ns\":\"10000000020\",\"available_end_ns\":\"10000000800\",\"reference_slot\":1022,"
                      "\"reference_ts\":\"10000000020\",\"slot_delta\":[0,1],\"start_ts_delta\":[\"30\",\"0\"],"
-                     "\"end_ts_delta\":[\"180\",\"280\"],\"shred_cnt\":[64,96],\"skipped\":[],\"mine\":[]}}" );
+                     "\"end_ts_delta\":[\"180\",\"280\"],\"shred_cnt\":[64,96],\"skipped\":[],\"mine\":[],"
+                     "\"txn_fees\":[\"0\",\"0\"],\"prio_fees\":[\"0\",\"0\"],\"tips\":[\"0\",\"0\"]}}" );
 
   fd_gui_timeline_query_slot_t rows[ 8 ];
   ulong cnt;
@@ -2091,6 +3650,10 @@ test_timeline_replayed_skips( fd_gui_t * gui ) {
   fd_gui_handle_shred( gui, 105UL, 0UL, 0UL, 1, ts+500L, now );
   put_block( gui, 100UL, ULONG_MAX, ts+100L );
   put_block( gui, 105UL, 100UL, ts+600L )->shred_cnt = 128U;
+  /* Booted from an incremental snapshot at 104, so rooting 105 also
+     writes the catch-up event. */
+  memset( &gui->events, 0, sizeof(gui->events) );
+  gui->summary.boot_progress.loading_snapshot[ FD_GUI_BOOT_PROGRESS_INCREMENTAL_SNAPSHOT_IDX ].slot = 104UL;
   fd_gui_handle_root_advanced( gui, 105UL, BANK_SEQ, now );
 
   /* 101 uses its earliest fork completion and that fork's shred count.
@@ -2110,9 +3673,15 @@ test_timeline_replayed_skips( fd_gui_t * gui ) {
   fd_gui_timeline_day_t const * day = fd_gui_timeline_day_get( gui, 0UL );
   FD_TEST( fd_gui_timeline_field_get( day, FD_GUI_TIMELINE_GRANULARITY_250MS, FD_GUI_TIMELINE_FIELD_MINE_SKIPPED, 40UL )==1UL );
   fd_gui_timeline_query_event_t events[ 8 ];
-  FD_TEST( !fd_gui_timeline_events_collect( gui, ts, now, events, 8UL, &cnt ) && cnt==4UL );
+  FD_TEST( !fd_gui_timeline_events_collect( gui, ts, now, events, 8UL, &cnt ) && cnt==5UL );
   FD_TEST( events[ 0 ].slot==101UL && events[ 0 ].ts==ts+275L && events[ 0 ].event==FD_GUI_TIMELINE_EVENT_LEADER_SKIP );
+  FD_TEST( events[ 4 ].slot==105UL && events[ 4 ].ts==ts+500L && events[ 4 ].event==FD_GUI_TIMELINE_EVENT_CATCH_UP );
   FD_TEST( fd_gui_timeline_events_collect( gui, ts, now, events, 3UL, &cnt )==1 );
+  /* Leader skips keep the identity they were scheduled to: changing
+     identity afterwards does not rewrite them. */
+  memset( gui->summary.identity_key->uc, 0x5A, 32UL );
+  FD_TEST( !fd_gui_timeline_events_collect( gui, ts, now, events, 8UL, &cnt ) && cnt==5UL );
+  memset( gui->summary.identity_key->uc, 0x00, 32UL );
 
   /* Rooted slots are final: a completion after rooting changes nothing. */
   put_slot( gui, 103UL, ts+50L );
@@ -2120,6 +3689,348 @@ test_timeline_replayed_skips( fd_gui_t * gui ) {
 
   test_http_close( gui, http_mem );
   FD_LOG_NOTICE(( "test_timeline_replayed_skips: ok" ));
+}
+
+static fd_votor_gui_rec_t
+vote_rec( uchar kind, uchar sub, ulong slot, long ts, ulong stake ) {
+  return (fd_votor_gui_rec_t){ .slot=slot, .ts_ns=ts, .stake=stake, .total_stake=10000UL, .rank=7, .kind=kind, .sub=sub };
+}
+
+static void
+test_votes( fd_gui_t * gui ) {
+  long base = 3L*FD_GUI_TIMELINE_DAY_NS;
+  long now  = base + 500000000L; /* within FD_GUI_TIMELINE_SCAN_MARGIN_NS of the votes */
+  fd_votor_gui_rec_t recs[ 16 ];
+  ulong n = 0UL;
+  /* slot 100: three notar votes (the third arriving out of order), a
+     skip vote, our cast (twice) and ack.  Malformed records are
+     dropped. */
+  recs[ n++ ] = vote_rec( FD_VOTOR_GUI_REC_KIND_VOTE, FD_VOTE_KIND_NOTAR, 100UL, base+1L, 10UL );
+  recs[ n++ ] = vote_rec( FD_VOTOR_GUI_REC_KIND_VOTE, FD_VOTE_KIND_NOTAR, 100UL, base+20L, 30UL );
+  recs[ n++ ] = vote_rec( FD_VOTOR_GUI_REC_KIND_VOTE, FD_VOTE_KIND_NOTAR, 100UL, base, 30UL );
+  recs[ n++ ] = vote_rec( FD_VOTOR_GUI_REC_KIND_VOTE, FD_VOTE_KIND_SKIP,  100UL, base+10L, 20UL );
+  recs[ n++ ] = vote_rec( FD_VOTOR_GUI_REC_KIND_VOTE_CAST, FD_VOTE_KIND_NOTAR, 100UL, base+6L, 100UL );
+  recs[ n++ ] = vote_rec( FD_VOTOR_GUI_REC_KIND_VOTE_CAST, FD_VOTE_KIND_NOTAR, 100UL, base+7L, 100UL );
+  recs[ n++ ] = vote_rec( FD_VOTOR_GUI_REC_KIND_VOTE_ACK,  FD_VOTE_KIND_NOTAR, 100UL, base+8L, 100UL );
+  recs[ n++ ] = vote_rec( 3, 0, 100UL, base+1L, 0UL );
+  recs[ n++ ] = vote_rec( FD_VOTOR_GUI_REC_KIND_VOTE, 5, 100UL, base+1L, 0UL );
+  recs[ n++ ] = vote_rec( FD_VOTOR_GUI_REC_KIND_VOTE, FD_VOTE_KIND_NOTAR, 100UL, -1L, 0UL );
+  fd_gui_handle_votor_gui( gui, recs, n, now );
+  /* votor_out markers: notar cert (created then accepted), finalize
+     cert, ParentReady for 104, a malformed one. */
+  fd_gui_handle_vote_event( gui, 100UL, FD_GUI_VOTE_EVENT_CERT+FD_CERT_KIND_NOTAR, base+7L, now );
+  fd_gui_handle_vote_event( gui, 100UL, FD_GUI_VOTE_EVENT_CERT+FD_CERT_KIND_NOTAR, base+9L, now );
+  fd_gui_handle_vote_event( gui, 100UL, FD_GUI_VOTE_EVENT_CERT+FD_CERT_KIND_FINAL, base+30L, now );
+  fd_gui_handle_vote_event( gui, 104UL, FD_GUI_VOTE_EVENT_PARENT_READY, base+9L, now );
+  fd_gui_handle_vote_event( gui, 100UL, FD_GUI_VOTE_EVENT_CNT, base+9L, now );
+  FD_TEST( count_ts( gui, FD_GUI_HIST_VOTES,       ULONG_MAX )==4UL );
+  FD_TEST( count_ts( gui, FD_GUI_HIST_VOTE_EVENTS, ULONG_MAX )==5UL ); /* cast, ack, 2 certs, parent ready */
+
+  /* Markers for a slot older than the one tracked in its entry are
+     dropped; a newer slot takes the entry over. */
+  fd_gui_handle_vote_event( gui, 100UL+FD_GUI_VOTE_SLOT_CNT, FD_GUI_VOTE_EVENT_CERT+FD_CERT_KIND_SKIP, base+40L, now );
+  fd_gui_handle_vote_event( gui, 100UL, FD_GUI_VOTE_EVENT_CERT+FD_CERT_KIND_SKIP, base+40L, now );
+  FD_TEST( count_ts( gui, FD_GUI_HIST_VOTE_EVENTS, ULONG_MAX )==6UL );
+
+  /* query_votes: votes and markers by time, stakes null for markers. */
+  void * http_mem = timeline_http_open( gui );
+  FD_TEST( !fd_gui_printf_timeline_query_votes( gui, base, base+30L, 7UL ) );
+  test_json_t json = timeline_response( gui );
+  FD_TEST( test_json_ulong( timeline_value( json, "reference_slot" ) )==100UL );
+  FD_TEST( test_json_string_eq( timeline_value( json, "reference_ts" ), "259200000000000" ) );
+  test_json_t ev    = timeline_value( json, "event" );
+  test_json_t stake = timeline_value( json, "stake" );
+  ulong const expect_ev[ 8 ] = {
+    FD_GUI_VOTE_EVENT_VOTE+FD_VOTE_KIND_NOTAR, FD_GUI_VOTE_EVENT_VOTE+FD_VOTE_KIND_NOTAR,
+    FD_GUI_VOTE_EVENT_CAST+FD_VOTE_KIND_NOTAR, FD_GUI_VOTE_EVENT_CERT+FD_CERT_KIND_NOTAR,
+    FD_GUI_VOTE_EVENT_ACK +FD_VOTE_KIND_NOTAR, FD_GUI_VOTE_EVENT_PARENT_READY,
+    FD_GUI_VOTE_EVENT_VOTE+FD_VOTE_KIND_SKIP,  FD_GUI_VOTE_EVENT_VOTE+FD_VOTE_KIND_NOTAR };
+  FD_TEST( test_json_count( ev )==8 ); /* finalize cert at base+30 is outside [base, base+30) */
+  for( int i=0; i<8; i++ ) FD_TEST( test_json_ulong( test_json_index( ev, i ) )==expect_ev[ i ] );
+  FD_TEST( test_json_string_eq( test_json_index( stake, 0 ), "30" ) );
+  FD_TEST( test_json_string_eq( test_json_index( stake, 1 ), "10" ) );
+  FD_TEST( test_json_kind( test_json_index( stake, 2 ) )==FD_JTOK_NULL );
+  FD_TEST( test_json_string_eq( timeline_value( json, "total_stake" ), "10000" ) );
+  FD_TEST( test_json_kind( timeline_value( json, "next_epoch_start_slot" ) )==FD_JTOK_NULL );
+  FD_TEST( test_json_kind( timeline_value( json, "next_total_stake" ) )==FD_JTOK_NULL );
+  FD_TEST( test_json_ulong( test_json_index( timeline_value( json, "slot_delta" ), 5 ) )==4UL );
+  FD_TEST( test_json_string_eq( test_json_index( timeline_value( json, "event_ts_delta" ), 2 ), "6" ) );
+  FD_TEST( test_json_kind( timeline_value( json, "available_start_ns" ) )!=FD_JTOK_NULL );
+  FD_TEST( test_json_string_eq( timeline_value( json, "granularity" ), "vote" ) );
+
+  /* available_end_ns is where the votes are complete: no later than
+     FD_GUI_TIMELINE_WRITTEN_LAG_NS before now, not the lookup reach. */
+  char ns[ 32 ];
+  gui->now = base + 1200000000L; /* rows were inserted at base+0.5 s, so the lookup reaches base+1.5 s */
+  FD_TEST( !fd_gui_printf_timeline_query_votes( gui, base, base+30L, 7UL ) );
+  json = timeline_response( gui );
+  FD_TEST( fd_cstr_printf_check( ns, sizeof(ns), NULL, "%ld", base+1200000000L-FD_GUI_TIMELINE_WRITTEN_LAG_NS ) );
+  FD_TEST( test_json_string_eq( timeline_value( json, "available_end_ns" ), ns ) );
+  gui->now = 0L;
+
+  /* A window before anything happened, and bad arguments. */
+  FD_TEST( !fd_gui_printf_timeline_query_votes( gui, base-sec_ns( 2UL ), base-sec_ns( 1UL ), 7UL ) );
+  json = timeline_response( gui );
+  FD_TEST( !test_json_count( timeline_value( json, "event" ) ) );
+  FD_TEST( test_json_kind( timeline_value( json, "reference_slot" ) )==FD_JTOK_NULL );
+  FD_TEST( test_json_kind( timeline_value( json, "total_stake" ) )==FD_JTOK_NULL );
+  FD_TEST( fd_gui_printf_timeline_query_votes( gui, base, base, 7UL )==-1 );
+
+  long mt = base+sec_ns( 20UL );
+  FD_TEST( fd_epoch_schedule_derive( &gui->epoch.epoch_schedule, 1024UL, 1024UL, 0 ) );
+  gui->epoch.has_epoch_schedule = 1;
+  gui->epoch.current_epoch      = 0UL;
+  put_epoch( gui, 0UL, 0UL, 1024UL );
+
+  /* A window crossing an epoch boundary (1024-slot epochs above)
+     reports the next epoch's total stake from its start slot on; old
+     epoch votes arriving late still use total_stake. */
+  n = 0UL;
+  recs[ n++ ] = vote_rec( FD_VOTOR_GUI_REC_KIND_VOTE, FD_VOTE_KIND_NOTAR, 1023UL, mt+100L, 10UL );
+  recs[ n++ ] = vote_rec( FD_VOTOR_GUI_REC_KIND_VOTE, FD_VOTE_KIND_NOTAR, 1024UL, mt+101L, 10UL );
+  recs[ n++ ] = vote_rec( FD_VOTOR_GUI_REC_KIND_VOTE, FD_VOTE_KIND_NOTAR, 1022UL, mt+102L, 10UL );
+  recs[ 1 ].total_stake = 20000UL;
+  fd_gui_handle_votor_gui( gui, recs, n, mt );
+  FD_TEST( !fd_gui_printf_timeline_query_votes( gui, mt+100L, mt+103L, 7UL ) );
+  json = timeline_response( gui );
+  FD_TEST( test_json_string_eq( timeline_value( json, "total_stake" ), "10000" ) );
+  FD_TEST( test_json_ulong( timeline_value( json, "next_epoch_start_slot" ) )==1024UL );
+  FD_TEST( test_json_string_eq( timeline_value( json, "next_total_stake" ), "20000" ) );
+  FD_TEST( !fd_gui_printf_timeline_query_votes( gui, mt+101L, mt+102L, 7UL ) );
+  json = timeline_response( gui );
+  FD_TEST( test_json_string_eq( timeline_value( json, "total_stake" ), "20000" ) );
+  FD_TEST( test_json_kind( timeline_value( json, "next_total_stake" ) )==FD_JTOK_NULL );
+
+  /* Websocket dispatch */
+  char const * ok  = "{\"id\":7,\"topic\":\"timeline\",\"key\":\"query_votes\",\"params\":"
+                     "{\"start_ns\":\"0\",\"end_ns\":\"1000000000\",\"granularity\":\"vote\"}}";
+  char const * nog = "{\"id\":7,\"topic\":\"timeline\",\"key\":\"query_votes\",\"params\":"
+                     "{\"start_ns\":\"0\",\"end_ns\":\"1000000000\"}}";
+  char const * agg = "{\"id\":7,\"topic\":\"timeline\",\"key\":\"query_agg_votes\",\"params\":"
+                     "{\"start_ns\":\"0\",\"end_ns\":\"1000000000\",\"granularity\":\"1s\"}}";
+  FD_TEST( !fd_gui_ws_message( gui, 0UL, (uchar const *)ok,  strlen( ok  ) ) );
+  FD_TEST( fd_gui_ws_message( gui, 0UL, (uchar const *)nog, strlen( nog ) )==FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST );
+  FD_TEST( !fd_gui_ws_message( gui, 0UL, (uchar const *)agg, strlen( agg ) ) );
+
+  fd_http_server_delete( fd_http_server_leave( gui->http ) );
+  gui->http = NULL;
+  free( http_mem );
+  FD_LOG_NOTICE(( "test_votes: ok" ));
+}
+
+/* test_vote_latency covers the query_agg_votes latency lines: slot
+   starts anchored at the window's ParentReady plus the slot's offset
+   times the target slot duration, independent lines, Final before
+   Notar, dedup, missing anchors, null gaps, tier rollup and sum
+   saturation. */
+
+static void
+vote_latency_values( test_json_t json,
+                     char const * name,
+                     ulong        n,
+                     ulong const * expect ) { /* ULONG_MAX for null */
+  test_json_t arr = timeline_value( json, name );
+  FD_TEST( test_json_count( arr )==(int)n );
+  for( ulong i=0UL; i<n; i++ ) {
+    test_json_t v = test_json_index( arr, (int)i );
+    if( expect[ i ]==ULONG_MAX ) FD_TEST( test_json_kind( v )==FD_JTOK_NULL );
+    else                         FD_TEST( test_json_ulong( v )==expect[ i ] );
+  }
+}
+
+static void
+test_vote_latency( fd_gui_t * gui ) {
+  long base = 5L*FD_GUI_TIMELINE_DAY_NS;
+  long ms   = 1000000L;
+  long t0   = base + sec_ns( 1UL ); /* ParentReady of window 200..203 */
+  FD_TEST( fd_epoch_schedule_derive( &gui->epoch.epoch_schedule, 1024UL, 1024UL, 0 ) );
+  gui->epoch.has_epoch_schedule = 1;
+  gui->epoch.current_epoch      = 0UL;
+  put_epoch( gui, 0UL, 0UL, 1024UL );
+  fd_gui_epoch( gui, 0UL )->target_slot_duration_ns = 400L*ms;
+
+  long now = t0;
+  fd_gui_handle_vote_event( gui, 200UL, FD_GUI_VOTE_EVENT_PARENT_READY, t0, now );
+  fd_gui_handle_vote_event( gui, 204UL, FD_GUI_VOTE_EVENT_PARENT_READY, t0+2000L*ms, now );
+  /* slot 200 (starts t0): notar 300ms, fast final 350ms, slow final
+     500ms (both finalization lines are recorded). */
+  fd_gui_handle_vote_event( gui, 200UL, FD_GUI_VOTE_EVENT_CERT+FD_CERT_KIND_NOTAR,      t0+300L*ms, now );
+  fd_gui_handle_vote_event( gui, 200UL, FD_GUI_VOTE_EVENT_CERT+FD_CERT_KIND_FAST_FINAL, t0+350L*ms, now );
+  fd_gui_handle_vote_event( gui, 200UL, FD_GUI_VOTE_EVENT_CERT+FD_CERT_KIND_FINAL,      t0+500L*ms, now );
+  fd_gui_handle_vote_event( gui, 200UL, FD_GUI_VOTE_EVENT_CERT+FD_CERT_KIND_FINAL,      t0+600L*ms, now ); /* duplicate */
+  /* slot 201 (starts t0+400ms): Final before Notar, so the slow line
+     waits for the notarization at 800ms (latency 400ms). */
+  fd_gui_handle_vote_event( gui, 201UL, FD_GUI_VOTE_EVENT_CERT+FD_CERT_KIND_FINAL,      t0+700L*ms, now );
+  fd_gui_handle_vote_event( gui, 201UL, FD_GUI_VOTE_EVENT_CERT+FD_CERT_KIND_NOTAR,      t0+800L*ms, now );
+  /* slot 203 (starts t0+1200ms): fast final notarizes too, 50ms. */
+  fd_gui_handle_vote_event( gui, 203UL, FD_GUI_VOTE_EVENT_CERT+FD_CERT_KIND_FAST_FINAL, t0+1250L*ms, now );
+  fd_gui_handle_vote_event( gui, 203UL, FD_GUI_VOTE_EVENT_CERT+FD_CERT_KIND_NOTAR,      t0+1260L*ms, now ); /* already notarized */
+  /* Not sampled: no ParentReady for window 300..303, and slot 207
+     (starts t0+3200ms) certified before its start. */
+  FD_TEST( gui->votes.lat_missing_cnt==0UL );
+  fd_gui_handle_vote_event( gui, 300UL, FD_GUI_VOTE_EVENT_CERT+FD_CERT_KIND_NOTAR,      t0+1300L*ms, now );
+  fd_gui_handle_vote_event( gui, 207UL, FD_GUI_VOTE_EVENT_CERT+FD_CERT_KIND_NOTAR,      t0+2500L*ms, now );
+  FD_TEST( gui->votes.lat_missing_cnt==2UL );
+
+  void * http_mem = timeline_http_open( gui );
+  /* 1s buckets from t0: [t0,t0+1s) [t0+1s,t0+2s) [t0+2s,t0+3s) */
+  FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_votes", "1s", 5UL, t0, 3UL, 7UL ) );
+  test_json_t json = timeline_response( gui );
+  ulong const U = ULONG_MAX;
+  vote_latency_values( json, "notarized_latency_ns",      3UL, (ulong[]){ 350000000UL, 50000000UL, U } );
+  vote_latency_values( json, "finalized_fast_latency_ns", 3UL, (ulong[]){ 350000000UL, 50000000UL, U } );
+  vote_latency_values( json, "finalized_slow_latency_ns", 3UL, (ulong[]){ 450000000UL, U, U } );
+
+  /* The 2m tier rolls the same samples up: notarized (300+400+50)/3. */
+  FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_votes", "2m", 12UL, base, 1UL, 7UL ) );
+  json = timeline_response( gui );
+  vote_latency_values( json, "notarized_latency_ns", 1UL, (ulong[]){ 250000000UL } );
+
+  /* Buckets before the first day record are null too. */
+  FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_votes", "1s", 5UL, base-sec_ns( 2UL ), 1UL, 7UL ) );
+  json = timeline_response( gui );
+  vote_latency_values( json, "notarized_latency_ns", 1UL, (ulong[]){ U } );
+  fd_http_server_delete( fd_http_server_leave( gui->http ) );
+  gui->http = NULL;
+  free( http_mem );
+
+  /* Sums saturate rather than wrap. */
+  fd_gui_timeline_day_t * day = aligned_alloc( alignof(fd_gui_timeline_day_t), sizeof(fd_gui_timeline_day_t) );
+  FD_TEST( day );
+  memset( day->vote_lat, 0, sizeof(day->vote_lat) );
+  ulong sum, cnt;
+  fd_gui_timeline_vote_lat_add( day, FD_GUI_VOTE_LAT_SLOW_FINAL, 0UL, 4000000000UL );
+  fd_gui_timeline_vote_lat_add( day, FD_GUI_VOTE_LAT_SLOW_FINAL, 0UL, 4000000000UL );
+  fd_gui_timeline_vote_lat_get( day, FD_GUI_VOTE_LAT_SLOW_FINAL, FD_GUI_TIMELINE_GRANULARITY_250MS, 0UL, &sum, &cnt );
+  FD_TEST( sum==UINT_MAX && cnt==2UL );
+  fd_gui_timeline_vote_lat_get( day, FD_GUI_VOTE_LAT_SLOW_FINAL, FD_GUI_TIMELINE_GRANULARITY_15S, 0UL, &sum, &cnt );
+  FD_TEST( sum==8000000000UL && cnt==2UL );
+  free( day );
+  FD_LOG_NOTICE(( "test_vote_latency: ok" ));
+}
+
+/* test_vote_stake covers the query_agg_votes stake lines: a slot is
+   sampled once, when its stake line entry is taken over, at its first
+   vote, with late votes included and null buckets without slots. */
+
+static void
+test_vote_stake( fd_gui_t * gui ) {
+  long base = 6L*FD_GUI_TIMELINE_DAY_NS;
+  long t0   = base + sec_ns( 1UL );
+  long now  = t0;
+  fd_votor_gui_rec_t r[ 8 ];
+  ulong n = 0UL;
+  /* slot 300 (first vote t0): notar 40%+20%, final 30% (late, after
+     the slot's other votes). slot 301 (t0+1.5s): notar 100%, final 0. */
+  r[ n++ ] = vote_rec( FD_VOTOR_GUI_REC_KIND_VOTE, FD_VOTE_KIND_NOTAR, 300UL, t0,                      4000UL );
+  r[ n++ ] = vote_rec( FD_VOTOR_GUI_REC_KIND_VOTE, FD_VOTE_KIND_NOTAR, 300UL, t0+100000000L,          2000UL );
+  r[ n++ ] = vote_rec( FD_VOTOR_GUI_REC_KIND_VOTE, FD_VOTE_KIND_NOTAR, 301UL, t0+1500000000L,        10000UL );
+  r[ n++ ] = vote_rec( FD_VOTOR_GUI_REC_KIND_VOTE, FD_VOTE_KIND_FINAL, 300UL, t0+1600000000L,         3000UL );
+  fd_gui_handle_votor_gui( gui, r, n, now );
+
+  void * http_mem = timeline_http_open( gui );
+  /* Still tracked: day 6 is not stored yet, while queries add them from
+     the running totals.  available_end_ns stops at day 5's end (base). */
+  long saved_now = gui->now;
+  gui->now = t0 + sec_ns( 10UL );
+  FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_votes", "1s", 5UL, t0, 2UL, 7UL ) );
+  test_json_t json = timeline_response( gui );
+  FD_TEST( fd_double_abs( test_json_double( test_json_index( timeline_value( json, "notar_stake" ), 0 ) )-0.6 )<1e-9 );
+  FD_TEST( fd_double_abs( test_json_double( test_json_index( timeline_value( json, "finalized_stake" ), 0 ) )-0.3 )<1e-9 );
+  FD_TEST( fd_double_abs( test_json_double( test_json_index( timeline_value( json, "notar_stake" ), 1 ) )-1.0 )<1e-9 );
+  char end_str[ 32 ];
+  FD_TEST( fd_cstr_printf_check( end_str, sizeof(end_str), NULL, "%ld", base ) );
+  FD_TEST( test_json_string_eq( timeline_value( json, "available_end_ns" ), end_str ) );
+  FD_TEST( !fd_gui_timeline_day_get( gui, (ulong)base/(ulong)FD_GUI_TIMELINE_DAY_NS ) ); /* nothing stored yet */
+
+  /* Newer slots in the same entries sample 300 and 301.  Day 6 now
+     exists, and available_end_ns stops at the new tracked slots' first
+     vote (t0+5s) rather than gui->now - 200ms (t0+9.8s). */
+  n = 0UL;
+  r[ n++ ] = vote_rec( FD_VOTOR_GUI_REC_KIND_VOTE, FD_VOTE_KIND_NOTAR, 300UL+FD_GUI_VOTE_SLOT_CNT, t0+5000000000L, 1UL );
+  r[ n++ ] = vote_rec( FD_VOTOR_GUI_REC_KIND_VOTE, FD_VOTE_KIND_NOTAR, 301UL+FD_GUI_VOTE_SLOT_CNT, t0+5000000000L, 1UL );
+  fd_gui_handle_votor_gui( gui, r, n, now );
+  FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_votes", "1s", 5UL, t0, 3UL, 7UL ) );
+  json = timeline_response( gui );
+  FD_TEST( fd_cstr_printf_check( end_str, sizeof(end_str), NULL, "%ld", t0+5000000000L ) );
+  FD_TEST( test_json_string_eq( timeline_value( json, "available_end_ns" ), end_str ) );
+  gui->now = saved_now;
+  test_json_t ns = timeline_value( json, "notar_stake" );
+  test_json_t fs = timeline_value( json, "finalized_stake" );
+  FD_TEST( test_json_count( ns )==3 && test_json_count( fs )==3 );
+  FD_TEST( fd_double_abs( test_json_double( test_json_index( ns, 0 ) )-0.6 )<1e-9 );
+  FD_TEST( fd_double_abs( test_json_double( test_json_index( fs, 0 ) )-0.3 )<1e-9 );
+  FD_TEST( fd_double_abs( test_json_double( test_json_index( ns, 1 ) )-1.0 )<1e-9 );
+  FD_TEST( fd_double_abs( test_json_double( test_json_index( fs, 1 ) )-0.0 )<1e-9 );
+  FD_TEST( test_json_kind( test_json_index( ns, 2 ) )==FD_JTOK_NULL );
+  FD_TEST( test_json_kind( test_json_index( fs, 2 ) )==FD_JTOK_NULL );
+
+  fd_gui_timeline_day_t const * day = fd_gui_timeline_day_get( gui, (ulong)base/(ulong)FD_GUI_TIMELINE_DAY_NS );
+  FD_TEST( day );
+  ulong sum, cnt;
+  fd_gui_timeline_vote_lat_get( day, FD_GUI_VOTE_STAKE_NOTAR, FD_GUI_TIMELINE_GRANULARITY_12H, 0UL, &sum, &cnt );
+  FD_TEST( sum==1600000UL && cnt==2UL ); /* 300 and 301 stored once each */
+
+  /* The 2m tier averages the two stored slots with the two tracked
+     ones (1 of 10000 notar stake each, no finalize):
+     (0.6+1.0+0.0001+0.0001)/4 and (0.3+0+0+0)/4, printed to 4 decimals. */
+  FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_votes", "2m", 12UL, base, 1UL, 7UL ) );
+  json = timeline_response( gui );
+  FD_TEST( fd_double_abs( test_json_double( test_json_index( timeline_value( json, "notar_stake" ), 0 ) )-0.40005 )<1e-4 );
+  FD_TEST( fd_double_abs( test_json_double( test_json_index( timeline_value( json, "finalized_stake" ), 0 ) )-0.075 )<1e-9 );
+  fd_http_server_delete( fd_http_server_leave( gui->http ) );
+  gui->http = NULL;
+  free( http_mem );
+  FD_LOG_NOTICE(( "test_vote_stake: ok" ));
+}
+
+/* test_votes_raw_grow covers the raw vote ring growing past its base
+   regions into shared space rather than being capped. */
+
+static void
+test_votes_raw_grow( fd_gui_t * gui ) {
+  ulong per_region = FD_GUI_STORE_REGION_SZ/sizeof(fd_gui_store_vote_t);
+  long  base       = 4L*FD_GUI_TIMELINE_DAY_NS; /* after test_votes */
+  fd_votor_gui_rec_t recs[ FD_VOTOR_GUI_REC_MAX ];
+  for( ulong i=0UL; i<FD_VOTOR_GUI_REC_MAX; i++ ) recs[ i ] = vote_rec( FD_VOTOR_GUI_REC_KIND_VOTE, FD_VOTE_KIND_NOTAR, 7UL, base, 1UL );
+  ulong total = 0UL;
+  for( ulong done=0UL; done<3UL*per_region; done+=FD_VOTOR_GUI_REC_MAX ) {
+    fd_gui_handle_votor_gui( gui, recs, FD_VOTOR_GUI_REC_MAX, base+(long)done );
+    total += FD_VOTOR_GUI_REC_MAX;
+  }
+  ulong used_bytes, cap_bytes, free_bytes, used_slots, cap_slots, free_slots;
+  fd_gui_store_ring_stats( gui->db, FD_GUI_HIST_VOTES, &used_bytes, &cap_bytes, &free_bytes, &used_slots, &cap_slots, &free_slots );
+  FD_TEST( cap_bytes>=3UL*FD_GUI_STORE_REGION_SZ );
+  FD_TEST( used_slots>=total ); /* nothing evicted: the store has room */
+  FD_LOG_NOTICE(( "test_votes_raw_grow: ok" ));
+}
+
+/* The vote window starts at the earliest row while neither ring has
+   evicted, and past the newest per-ring eviction boundary after. */
+static void
+test_vote_bounds( fd_gui_t * gui ) {
+  long sec    = 1000000000L;
+  long margin = FD_GUI_TIMELINE_SCAN_MARGIN_NS;
+  gui->now    = 100L*sec;
+  fd_gui_store_vote_t v = { .slot = 1UL, .event = FD_GUI_VOTE_EVENT_PARENT_READY };
+  long lo, hi;
+  v.insert_time_ns = 10L*sec; v.ts_ns = 10L*sec;
+  FD_TEST( !fd_gui_hist_ts_append( gui, FD_GUI_HIST_VOTES, &v ) );
+  v.insert_time_ns = 12L*sec; v.ts_ns = 12L*sec;
+  FD_TEST( !fd_gui_hist_ts_append( gui, FD_GUI_HIST_VOTES, &v ) );
+  v.insert_time_ns = 15L*sec; v.ts_ns = 15L*sec;
+  FD_TEST( !fd_gui_hist_ts_append( gui, FD_GUI_HIST_VOTE_EVENTS, &v ) );
+  FD_TEST( fd_gui_event_bounds( gui, FD_GUI_HIST_VOTES, &lo, &hi ) );
+  FD_TEST( lo==10L*sec-margin ); /* earliest vote, not the first marker */
+  FD_TEST( hi==fd_long_min( 15L*sec+margin+1L, gui->now-FD_GUI_TIMELINE_WRITTEN_LAG_NS ) );
+
+  /* Evict the first vote: votes up to its successor's insert time plus
+     the skew margin may be lost. */
+  ulong budget = 1UL; int drained;
+  FD_TEST( fd_gui_store_ts_evict( gui->db, FD_GUI_HIST_VOTES, ULONG_MAX, &budget, &drained )==FD_GUI_STORE_SUCCESS );
+  FD_TEST( fd_gui_event_bounds( gui, FD_GUI_HIST_VOTES, &lo, &hi ) );
+  FD_TEST( lo==12L*sec+margin+1L );
+  FD_LOG_NOTICE(( "test_vote_bounds: ok" ));
 }
 
 int
@@ -2150,6 +4061,16 @@ main( int     argc,
   ulong min_bytes = fd_gui_store_min_size( FD_GUI_HIST_CNT, test_descs() );
   test_store_t s4_[ 1 ];
   test_min_footprint();
+  test_store_t fec[ 1 ];
+  store_open( fec, TEST_STORE_BYTES, 28 );
+  test_live_shred_receive_time( fec->gui );
+  store_close( fec );
+  store_open( fec, TEST_STORE_BYTES, 28 );
+  test_timeline_leader_txns( fec->gui );
+  store_close( fec );
+  store_open( fec, TEST_STORE_BYTES, 30 );
+  test_fec_prefix_guards( fec->gui );
+  store_close( fec );
 
   if( run_all ) {
     test_store_t s0[ 1 ];
@@ -2225,6 +4146,10 @@ main( int     argc,
   test_timeline_cpu( rv->gui );
   store_close( rv );
 
+  store_open( rv, TEST_STORE_BYTES, 32 );
+  test_day_records( rv->gui );
+  store_close( rv );
+
   store_open( rv, TEST_STORE_BYTES, 34 );
   test_fec_events( rv->gui );
   store_close( rv );
@@ -2276,6 +4201,26 @@ main( int     argc,
     test_shred_flush_full( s10->gui, 2 );
     store_close( s10 );
   }
+  store_open( s7, TEST_STORE_BYTES, 10 );
+  test_shred_event_batches( s7->gui );
+  store_close( s7 );
+
+  store_open( s9, TEST_STORE_BYTES, 12 );
+  test_shred_event_root_reclaim( s9->gui );
+  store_close( s9 );
+
+  store_open( s10, TEST_STORE_BYTES, 15 );
+  test_fec_event_index( s10->gui );
+  store_close( s10 );
+
+  store_open( s10, TEST_STORE_BYTES, 15 );
+  test_timeline_live_events( s10 );
+  store_close( s10 );
+
+  test_store_t s11[ 1 ];
+  store_open( s11, TEST_STORE_BYTES, 16 );
+  test_timeline_queries( s11->gui );
+  store_close( s11 );
 
   test_store_t s12[ 1 ];
   store_open( s12, TEST_STORE_BYTES, 17 );
@@ -2290,7 +4235,41 @@ main( int     argc,
   test_timeline_root( s12->gui );
   store_close( s12 );
 
-  if( !run_all ) FD_LOG_NOTICE(( "skipped 7 expensive tests; pass --run-all to run them" ));
+  store_open( s12, TEST_STORE_BYTES, 17 );
+  test_timeline_lifecycle_events( s12->gui );
+  store_close( s12 );
+
+  test_store_t s13[ 1 ];
+  store_open( s13, TEST_STORE_BYTES, 18 );
+  test_timeline_replay_batches( s13->gui );
+  store_close( s13 );
+
+  test_store_t s14[ 1 ];
+  store_open( s14, TEST_STORE_BYTES, 19 );
+  test_timeline_limits( s14->gui );
+  store_close( s14 );
+
+  test_store_t s18[ 1 ];
+  store_open( s18, TEST_STORE_BYTES, 23 );
+  test_timeline_closure_cutoff( s18->gui );
+  store_close( s18 );
+
+  test_store_t sv[ 1 ];
+  store_open( sv, TEST_STORE_BYTES, 40 );
+  test_votes( sv->gui );
+  test_votes_raw_grow( sv->gui );
+  store_close( sv );
+  store_open( sv, TEST_STORE_BYTES, 42 );
+  test_vote_bounds( sv->gui );
+  store_close( sv );
+
+  test_store_t sl[ 1 ];
+  store_open( sl, TEST_STORE_BYTES, 41 );
+  test_vote_latency( sl->gui );
+  test_vote_stake( sl->gui );
+  store_close( sl );
+
+  if( !run_all ) FD_LOG_NOTICE(( "skipped 8 expensive tests; pass --run-all to run them" ));
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();
   return 0;

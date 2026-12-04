@@ -1990,11 +1990,11 @@ telemetry = true
         send_buffer_size_mb = 512
 
         # The maximum size of the on disk event database.  This is an
-        # upper bound on the disk space used.  The GUI tile will start
-        # with an empty database and grow the storage file on disk up to
-        # the limit as needed.  When the database is full, the oldest
-        # values are evicted to make space for new data.  Must be at
-        # least 4 GiB.
+        # upper bound on the disk space used.  The GUI tile allocates
+        # the whole file at startup and refuses to start if the disk
+        # can't hold it.  When the database is full, the oldest values
+        # are evicted to make space for new data.  Must be at least
+        # 10 GiB (larger topologies may require more).
         db_size_gib = 100
 
     [tiles.rpc]

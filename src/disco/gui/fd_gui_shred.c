@@ -209,7 +209,7 @@ fd_gui_shred_event_iter_next( fd_gui_shred_event_iter_t * iter ) {
     }
   }
 
-  /* Staged FEC events, only set up by fd_gui_fec_event_iter_begin. */
+  /* Only fd_gui_fec_event_iter_begin activates this alternate backend. */
   while( fd_gui_store_kv_scan_next( &iter->_fec_iter ) ) {
     fd_gui_fec_event_t const * src = iter->_fec_iter.rec;
     if( src->insert_time_ns>=iter->_fec_insert_hi ) {
@@ -391,6 +391,7 @@ fd_gui_event_bounds( fd_gui_t * gui,
                      int        dbi,
                      long *     lo,
                      long *     hi ) {
+  int have;
   if( dbi==FD_GUI_HIST_FEC_EVENTS ) {
     /* Bound by admission time, widened by the lag bound and batch span
        rather than scanning event times. */
@@ -409,25 +410,54 @@ fd_gui_event_bounds( fd_gui_t * gui,
         last  = fd_long_max( last, gui->shreds.fec_insert_time_ns );
       }
     }
-    int have = first!=LONG_MAX;
+    have = first!=LONG_MAX;
     *lo = have ? fd_long_max( 0L, fd_long_sat_sub( first, FD_GUI_FEC_EVENT_LAG_MAX_NS ) ) : LONG_MAX;
     *hi = have ? fd_long_min( LONG_MAX-1L, fd_long_sat_add( last, FD_GUI_FEC_EVENT_LAG_MAX_NS+1L ) ) : LONG_MIN;
-    return have;
-  }
-  long first;
-  long last;
-  int have = gui->db && fd_gui_store_ts_live_timestamp_bounds( gui->db, (ulong)dbi, &first, &last );
-  if( dbi==FD_GUI_HIST_SHRED_EVENTS && gui->shreds.builder.batch.event_cnt ) {
-    long active = gui->shreds.builder.batch.insert_time_ns;
-    first = have ? fd_long_min( first, active ) : active;
-    last  = have ? fd_long_max( last, active ) : active;
-    have  = 1;
-  }
+  } else if( dbi==FD_GUI_HIST_VOTES || dbi==FD_GUI_HIST_VOTE_EVENTS ) {
+    /* The vote and marker rings are ordered by insert time, and a row's
+       votor timestamp is within FD_GUI_TIMELINE_SCAN_MARGIN_NS of it
+       (see fd_gui_timeline_scan).  A ring that never evicted holds
+       every row since boot.  Once a ring evicts, its lost rows were
+       inserted no later than its first live row, so their timestamps
+       are at most that insert time plus the margin.  The rings evict
+       independently: the window starts past the newest such boundary,
+       or at the earliest retained row if neither ring evicted. */
+    long first   = LONG_MAX;
+    long last    = LONG_MIN;
+    long evicted = LONG_MIN;
+    int  dbs[ 2 ] = { FD_GUI_HIST_VOTES, FD_GUI_HIST_VOTE_EVENTS };
+    for( int i=0; i<2; i++ ) {
+      long f, l;
+      if( !gui->db || !fd_gui_store_ts_live_timestamp_bounds( gui->db, (ulong)dbs[ i ], &f, &l ) ) continue;
+      first = fd_long_min( first, f );
+      last  = fd_long_max( last,  l );
+      if( fd_gui_store_ts_has_evicted( gui->db, (ulong)dbs[ i ] ) ) {
+        evicted = fd_long_max( evicted, fd_long_sat_add( f, FD_GUI_TIMELINE_SCAN_MARGIN_NS+1L ) );
+      }
+    }
+    have = first!=LONG_MAX;
+    long lo_ts = evicted!=LONG_MIN ? evicted : fd_long_sat_sub( first, FD_GUI_TIMELINE_SCAN_MARGIN_NS );
+    *lo = have ? fd_long_max( 0L, lo_ts ) : LONG_MAX;
+    *hi = have ? fd_long_min( LONG_MAX-1L, fd_long_sat_add( last, FD_GUI_TIMELINE_SCAN_MARGIN_NS+1L ) ) : LONG_MIN;
+  } else {
+    long first;
+    long last;
+    have = gui->db && fd_gui_store_ts_live_timestamp_bounds( gui->db, (ulong)dbi, &first, &last );
+    if( dbi==FD_GUI_HIST_SHRED_EVENTS && gui->shreds.builder.batch.event_cnt ) {
+      long active = gui->shreds.builder.batch.insert_time_ns;
+      first = have ? fd_long_min( first, active ) : active;
+      last  = have ? fd_long_max( last, active ) : active;
+      have  = 1;
+    }
 
-  if( have && dbi==FD_GUI_HIST_SHRED_EVENTS ) last = fd_long_sat_add( last, FD_GUI_HIST_RES_1S_NS-1L );
-  *lo = have ? fd_long_max( 0L, fd_long_sat_sub( first, FD_GUI_HIST_RES_1S_NS ) ) : LONG_MAX;
-  *hi = have ? fd_long_min( LONG_MAX-1L, fd_long_sat_add( last, FD_GUI_HIST_RES_1S_NS+1L ) ) : LONG_MIN;
-  return have;
+    if( have && dbi==FD_GUI_HIST_SHRED_EVENTS ) last = fd_long_sat_add( last, FD_GUI_HIST_RES_1S_NS-1L );
+    *lo = have ? fd_long_max( 0L, fd_long_sat_sub( first, FD_GUI_HIST_RES_1S_NS ) ) : LONG_MAX;
+    *hi = have ? fd_long_min( LONG_MAX-1L, fd_long_sat_add( last, FD_GUI_HIST_RES_1S_NS+1L ) ) : LONG_MIN;
+  }
+  /* The end is the completeness edge, not the scan reach: rows are
+     written within FD_GUI_TIMELINE_WRITTEN_LAG_NS of their timestamp. */
+  if( FD_LIKELY( have && gui->now>0L ) ) *hi = fd_long_min( *hi, fd_long_sat_sub( gui->now, FD_GUI_TIMELINE_WRITTEN_LAG_NS ) );
+  return have && *lo<*hi;
 }
 
 int
