@@ -1734,11 +1734,11 @@ after_credit( fd_admin_tile_ctx_t * ctx,
   if( FD_LIKELY( stem->now<ctx->deadline_ticks ) ) return;
   ctx->deadline_ticks = stem->now + fd_long_if( ( ctx->snap_create_slot_idx!=ULONG_MAX || ctx->failover_slot_idx!=ULONG_MAX ), ctx->poll_ticks, ctx->idle_poll_ticks );
 
-  /* Leave commands in their slots until every shred tile acknowledges the active add. */
-  if( FD_UNLIKELY( ctx->shred_dest_slot_idx!=ULONG_MAX ) ) return;
-
-  ulong cmd_id = FD_ADMINCTL_CMD_IDLE;
-  for( ulong i=0UL; i<FD_ADMINCTL_SLOT_CNT && cmd_id==FD_ADMINCTL_CMD_IDLE; i++ ) cmd_id = fd_adminctl_poll( adminctl, &slot_idx, &payload, &payload_sz );
+  /* Shred replies have no request ID.  Leave later adds in their slots
+     until all shred tiles have replied to the active add. */
+  ulong skip_cmd = ctx->shred_dest_slot_idx!=ULONG_MAX ? FD_ADMINCTL_CMD_ADD_SHRED_DEST : FD_ADMINCTL_CMD_IDLE;
+  ulong cmd_id   = FD_ADMINCTL_CMD_IDLE;
+  for( ulong i=0UL; i<FD_ADMINCTL_SLOT_CNT && cmd_id==FD_ADMINCTL_CMD_IDLE; i++ ) cmd_id = fd_adminctl_poll( adminctl, skip_cmd, &slot_idx, &payload, &payload_sz );
   switch( cmd_id ) {
     case FD_ADMINCTL_CMD_IDLE:
       break;

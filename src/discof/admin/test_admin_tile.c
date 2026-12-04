@@ -265,7 +265,7 @@ test_add_authorized_voter_failover_identity( void ) {
   ulong  polled_slot = ULONG_MAX;
   void * polled      = NULL;
   ulong  polled_sz   = 0UL;
-  for( ulong i=0UL; i<FD_ADMINCTL_SLOT_CNT && cmd_id==FD_ADMINCTL_CMD_IDLE; i++ ) cmd_id = fd_adminctl_poll( ctx.adminctl, &polled_slot, &polled, &polled_sz );
+  for( ulong i=0UL; i<FD_ADMINCTL_SLOT_CNT && cmd_id==FD_ADMINCTL_CMD_IDLE; i++ ) cmd_id = fd_adminctl_poll( ctx.adminctl, FD_ADMINCTL_CMD_IDLE, &polled_slot, &polled, &polled_sz );
   FD_TEST( cmd_id==FD_ADMINCTL_CMD_ADD_AUTH_VOTER && polled_slot==slot_idx && polled_sz==sizeof(req) );
   add_authorized_voter( &ctx, slot_idx, polled, polled_sz );
   FD_TEST( fd_adminctl_wait( ctx.adminctl, slot_idx )==FD_ADD_AUTHORIZED_VOTER_RESULT_FAILOVER_IDENTITY );
@@ -397,7 +397,7 @@ test_failover_identity( void ) {
   ulong  poll_idx;
   void * data;
   ulong  data_sz;
-  FD_TEST( fd_adminctl_poll( ctx.adminctl, &poll_idx, &data, &data_sz )==FD_ADMINCTL_CMD_FAILOVER_PROMOTE );
+  FD_TEST( fd_adminctl_poll( ctx.adminctl, FD_ADMINCTL_CMD_IDLE, &poll_idx, &data, &data_sz )==FD_ADMINCTL_CMD_FAILOVER_PROMOTE );
   failover_request( &ctx, bus_stem, poll_idx, FD_ADMINCTL_CMD_FAILOVER_PROMOTE, data, data_sz );
   FD_TEST( bus_seq==1UL );
   FD_TEST( fd_adminctl_wait( ctx.adminctl, slot_idx )==FD_FAILOVER_CONTROL_RESULT_BUSY );
@@ -506,7 +506,14 @@ test_add_shred_destination( void ) {
   FD_TEST( !event_seq && bus_seq==1UL && ctx.shred_dest_slot_idx==slot_idx && ctx.shred_dest_ack_cnt==0UL );
   FD_TEST( bus_mcache[ 0 ].sig==fd_adminctl_shred_dest_sig( req.ip4, req.port, req.type ) && !bus_mcache[ 0 ].chunk && !bus_mcache[ 0 ].sz );
 
-  /* get-identity is next to poll, followed by two more adds. */
+  fd_adminctl_add_shred_dest_t other = req;
+  other.port = 9000;
+  other.type = FD_ADMINCTL_SHRED_DEST_TYPE_LEADER;
+  ulong other_slot = submit_shred_destination( &other, sizeof(other) );
+  req.type = FD_ADMINCTL_SHRED_DEST_TYPE_RETRANSMIT;
+  ulong third_slot = submit_shred_destination( &req, sizeof(req) );
+
+  /* The two queued adds do not block get-identity in the last slot. */
   void * payload;
   ulong  payload_max;
   ulong  id_slot = fd_adminctl_reserve( ctx.adminctl, &payload, &payload_max );
@@ -514,38 +521,26 @@ test_add_shred_destination( void ) {
   FD_TEST( id_slot!=ULONG_MAX && payload_max>=sizeof(id_req) );
   fd_memcpy( payload, &id_req, sizeof(id_req) );
   fd_adminctl_publish( ctx.adminctl, id_slot, FD_ADMINCTL_CMD_GET_IDENTITY, sizeof(id_req) );
-
-  fd_adminctl_add_shred_dest_t other = req;
-  other.port = 9000;
-  other.type = FD_ADMINCTL_SHRED_DEST_TYPE_LEADER;
-  ulong other_slot = submit_shred_destination( &other, sizeof(other) );
-  req.type = FD_ADMINCTL_SHRED_DEST_TYPE_RETRANSMIT;
-  ulong third_slot = submit_shred_destination( &req, sizeof(req) );
   FD_TEST( fd_adminctl_reserve( ctx.adminctl, &payload, &payload_max )==ULONG_MAX );
+  poll_admin( 1, 1 );
+  FD_TEST( event_seq==1UL && event.type==FD_EVENT_ADMIN_COMMAND_TYPE_GET_IDENTITY && bus_seq==1UL );
+  FD_TEST( fd_adminctl_wait( ctx.adminctl, id_slot )==FD_ADMINCTL_RESULT_SUCCESS );
 
-  /* No command is polled before both shred tiles reply. */
+  /* One ack is not enough to dispatch another add. */
+  during_frag( &ctx, 2UL, 0UL, FD_ADMINCTL_RESULT_SUCCESS, 0UL, 0UL, 0UL );
   ctx.idle_poll_ticks = 10L;
   poll_admin( 0, 1 );
-  FD_TEST( bus_seq==1UL && !event_seq );
-  bus_stem->now = ctx.deadline_ticks;
-  during_frag( &ctx, 2UL, 0UL, FD_ADMINCTL_RESULT_SUCCESS, 0UL, 0UL, 0UL );
-  poll_admin( 0, 1 );
-  FD_TEST( bus_seq==1UL && !event_seq && ctx.shred_dest_slot_idx==slot_idx && ctx.shred_dest_ack_cnt==1UL );
+  FD_TEST( bus_seq==1UL && event_seq==1UL && ctx.shred_dest_slot_idx==slot_idx && ctx.shred_dest_ack_cnt==1UL );
   ulong last_ack = (ulong)fd_log_wallclock();
   during_frag( &ctx, 1UL, 0UL, FD_ADMINCTL_RESULT_SUCCESS, 0UL, 0UL, 0UL );
   FD_TEST( ctx.shred_dest_slot_idx==ULONG_MAX );
   FD_TEST( fd_adminctl_wait( ctx.adminctl, slot_idx )==FD_ADMINCTL_RESULT_SUCCESS );
-  FD_TEST( event_seq==1UL && event.start_time<=submitted && event.end_time>=last_ack );
+  FD_TEST( event_seq==2UL && event.start_time<=submitted && event.end_time>=last_ack );
   FD_TEST( event.payload_size==sizeof(req) && event.has_payload_version && event.payload_version==req.version );
   check_shred_dest_event( &event, FD_EVENT_ADMIN_COMMAND_RESULT_SUCCESS, "", "{\"destination\":\"127.0.0.1:8000\",\"retransmit\":true,\"leader\":true}" );
 
-  /* The last ack wakes polling without waiting for the idle deadline. */
-  poll_admin( 1, 1 );
-  FD_TEST( event_seq==2UL && event.type==FD_EVENT_ADMIN_COMMAND_TYPE_GET_IDENTITY && bus_seq==1UL );
-  FD_TEST( fd_adminctl_wait( ctx.adminctl, id_slot )==FD_ADMINCTL_RESULT_SUCCESS );
-
-  /* A full result from one tile belongs to this caller only. */
-  bus_stem->now = ctx.deadline_ticks;
+  /* Dispatch the queued add without waiting for the idle poll deadline.
+     A full result from one tile belongs to this caller only. */
   poll_admin( 1, 0 );
   FD_TEST( bus_seq==2UL && bus_mcache[ 1 ].sig==fd_adminctl_shred_dest_sig( other.ip4, other.port, other.type ) && !bus_mcache[ 1 ].chunk && !bus_mcache[ 1 ].sz );
   during_frag( &ctx, 2UL, 1UL, FD_ADD_SHRED_DEST_RESULT_FULL, 0UL, 0UL, 0UL );

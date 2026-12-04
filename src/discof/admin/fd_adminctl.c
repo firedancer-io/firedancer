@@ -257,6 +257,7 @@ fd_adminctl_publish( fd_adminctl_t * adminctl,
 
 ulong
 fd_adminctl_poll( fd_adminctl_t * adminctl,
+                  ulong           skip_cmd,
                   ulong *         slot_id_out,
                   void **         payload_out,
                   ulong *         payload_sz_out ) {
@@ -269,7 +270,9 @@ fd_adminctl_poll( fd_adminctl_t * adminctl,
 
   if( FD_UNLIKELY( fd_adminctl_state( state_pid_seq )!=FD_ADMINCTL_STATE_PUBLISHED ) ) return FD_ADMINCTL_CMD_IDLE;
 
-  ulong cmd_id     = slot->cmd;
+  ulong cmd_id = slot->cmd;
+  if( FD_UNLIKELY( cmd_id==skip_cmd ) ) return FD_ADMINCTL_CMD_IDLE;
+
   ulong payload_sz = slot->payload_sz;
 
   ulong processing_state_pid_seq = fd_adminctl_state_update( state_pid_seq, FD_ADMINCTL_STATE_PROCESSING );
