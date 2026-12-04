@@ -24,6 +24,8 @@ setup_valid_manifest_base( fd_snapshot_manifest_t * manifest ) {
   manifest->ticks_per_slot = 64UL;
   manifest->blockhashes_len = 1UL;
   manifest->blockhashes[0].hash_index = 0UL;
+  /* Some tests extend the queue; give each entry a distinct hash. */
+  for( ulong i=0UL; i<FD_BLOCKHASHES_MAX; i++ ) FD_STORE( ulong, manifest->blockhashes[i].hash, i );
   manifest->epoch_schedule_params.slots_per_epoch             = 432000UL;
   manifest->epoch_schedule_params.leader_schedule_slot_offset = 432000UL;
 }
@@ -248,6 +250,10 @@ test_blockhash_queue( fd_snapshot_manifest_t * manifest ) {
   manifest->blockhashes[1].hash_index = 0UL;
   manifest->blockhashes[2].hash_index = 1UL;
   FD_TEST( VALIDATE_MANIFEST( manifest )==0 );
+
+  /* The same hash at two distinct indices is invalid. */
+  fd_memcpy( manifest->blockhashes[2].hash, manifest->blockhashes[0].hash, sizeof(manifest->blockhashes[2].hash) );
+  FD_TEST( VALIDATE_MANIFEST( manifest )==-1 );
 
   /* Empty blockhashes. */
   fd_memset( manifest, 0, sizeof(*manifest) );

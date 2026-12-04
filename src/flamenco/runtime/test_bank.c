@@ -1045,6 +1045,48 @@ test_stake_rewards_wide_fork_ids( void ) {
 }
 
 static void
+test_bank_blockhash_queue( void * mem ) {
+  fd_banks_t * banks = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 16UL, TEST_BANK_CACHE_CNT, 2048UL, 32768UL, 2048UL, 0, 7777UL ) );
+  FD_TEST( banks );
+  fd_bank_t * root = fd_banks_init_bank( banks );
+  FD_TEST( root );
+  fd_blockhashes_t * parent = fd_blockhashes_init( &root->f.block_hash_queue, 1234UL );
+
+  /* Clone a full, wrapped queue.  The children reuse the same physical
+     slot for different hashes, without changing each other's chains. */
+  ulong const cap = FD_BLOCKHASHES_DEQ_MAX;
+  for( ulong i=0UL; i<cap+1UL; i++ ) {
+    fd_hash_t hash = { .ul = { i } };
+    FD_TEST( fd_blockhashes_push_new( parent, &hash )->hash_index==i );
+  }
+  fd_bank_t * a = fd_banks_new_bank( banks, root->idx, 0L, 0 );
+  fd_bank_t * b = fd_banks_new_bank( banks, root->idx, 0L, 0 );
+  fd_blockhashes_t * qa = &fd_banks_clone_from_parent( banks, a->idx )->f.block_hash_queue;
+  fd_blockhashes_t * qb = &fd_banks_clone_from_parent( banks, b->idx )->f.block_hash_queue;
+  fd_hash_t ha = { .ul = { cap+1UL } };
+  fd_hash_t hb = { .ul = { cap+2UL } };
+  FD_TEST( fd_blockhashes_push_new( qa, &ha )->hash_index==cap+1UL );
+  FD_TEST( fd_blockhashes_push_new( qb, &hb )->hash_index==cap+1UL );
+  FD_TEST( !fd_blockhashes_check_age( qa,     &hb, ULONG_MAX ) );
+  FD_TEST( !fd_blockhashes_check_age( qb,     &ha, ULONG_MAX ) );
+  FD_TEST( !fd_blockhashes_check_age( parent, &ha, ULONG_MAX ) );
+  FD_TEST( !fd_blockhashes_check_age( parent, &hb, ULONG_MAX ) );
+
+  for( ulong i=0UL; i<=cap; i++ ) {
+    fd_hash_t hash = { .ul = { i } };
+    FD_TEST( fd_blockhashes_check_age( parent, &hash, cap-i     )==(i>=1UL) );
+    FD_TEST( fd_blockhashes_check_age( qa,     &hash, cap-i+1UL )==(i>=2UL) );
+    FD_TEST( fd_blockhashes_check_age( qb,     &hash, cap-i+1UL )==(i>=2UL) );
+  }
+  FD_TEST( fd_blockhashes_check_age( qa, &ha, 0UL ) );
+  FD_TEST( fd_blockhashes_check_age( qb, &hb, 0UL ) );
+  fd_blockhashes_pop_new( qa );
+  FD_TEST( !fd_blockhashes_check_age( qa, &ha, ULONG_MAX ) );
+  FD_TEST( fd_blockhashes_push_new( qa, &ha )->hash_index==cap+1UL );
+  FD_TEST( fd_blockhashes_check_age( qa, &ha, 0UL ) );
+}
+
+static void
 test_bank_clear( void * mem ) {
   fd_banks_t * banks = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 16UL, TEST_BANK_CACHE_CNT, 2048UL, 32768UL, 2048UL, 0, 7777UL ) );
   FD_TEST( banks );
@@ -1741,6 +1783,7 @@ main( int argc, char ** argv ) {
   test_stake_rewards_wide_fork_ids();
   test_bank_advance_root_prunes_inactive_stakes( mem );
 
+  test_bank_blockhash_queue( mem );
   test_bank_clear( mem );
   test_bank_epoch_credits_singleton( mem );
   test_bank_epoch_credits_init_bank_set( mem );

@@ -82,10 +82,9 @@ fd_ssload_manifest_validate( fd_snapshot_manifest_t const * manifest,
     return -1;
   }
 
-  /* hash_index values may skip (see fd_blockhashes.h), so the only
-     structural requirements are that no two entries share a hash_index
-     and that the newest index leaves room for the runtime to register
-     the next one. */
+  /* hash_index values may skip (see fd_blockhashes.h), but both hashes
+     and indices must be unique, and the newest index must leave room
+     for the runtime to register the next one. */
 
   for( ulong i=0UL; i<age_cnt; i++ ) {
     if( FD_UNLIKELY( ages[ i ].hash_index==ULONG_MAX ) ) {
@@ -95,6 +94,10 @@ fd_ssload_manifest_validate( fd_snapshot_manifest_t const * manifest,
     for( ulong j=0UL; j<i; j++ ) {
       if( FD_UNLIKELY( ages[ i ].hash_index==ages[ j ].hash_index ) ) {
         FD_LOG_WARNING(( "corrupt snapshot: duplicate blockhash queue hash_index=%lu", ages[ i ].hash_index ));
+        return -1;
+      }
+      if( FD_UNLIKELY( fd_memeq( ages[ i ].hash, ages[ j ].hash, sizeof(ages[ i ].hash) ) ) ) {
+        FD_LOG_WARNING(( "corrupt snapshot: duplicate blockhash at hash_index=%lu and %lu", ages[ i ].hash_index, ages[ j ].hash_index ));
         return -1;
       }
     }
@@ -297,7 +300,7 @@ blockhashes_recover( fd_blockhashes_t *                       blockhashes,
   fd_blockhash_sort_inplace( blockhashes->d.deque, age_cnt );
 
   for( ulong i=0UL; i<age_cnt; i++ ) {
-    fd_blockhash_map_idx_insert( blockhashes->map, i, blockhashes->d.deque );
+    fd_blockhash_map_idx_insert( blockhashes, i );
   }
 
   return 0;
