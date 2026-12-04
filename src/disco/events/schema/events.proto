@@ -7376,6 +7376,12 @@ message MetricsGuiDbForcedEvictWriteCompleted {
   uint64 vote_events = 20;
   // replay_lthash
   uint64 replay_lthash = 21;
+  // replay_txn_batch
+  uint64 replay_txn_batch = 22;
+  // replay_lthash_batch
+  uint64 replay_lthash_batch = 23;
+  // vote_batch
+  uint64 vote_batch = 24;
 }
 
 // Records dropped because the database was full (MAP_FULL) or the KV index budget was exhausted (RING_FULL), by database
@@ -7422,6 +7428,12 @@ message MetricsGuiDbRecordDropped {
   uint64 vote_events = 20;
   // replay_lthash
   uint64 replay_lthash = 21;
+  // replay_txn_batch
+  uint64 replay_txn_batch = 22;
+  // replay_lthash_batch
+  uint64 replay_lthash_batch = 23;
+  // vote_batch
+  uint64 vote_batch = 24;
 }
 
 // Regions returned to the free list, by database
@@ -7468,6 +7480,12 @@ message MetricsGuiDbRegionReleased {
   uint64 vote_events = 20;
   // replay_lthash
   uint64 replay_lthash = 21;
+  // replay_txn_batch
+  uint64 replay_txn_batch = 22;
+  // replay_lthash_batch
+  uint64 replay_lthash_batch = 23;
+  // vote_batch
+  uint64 vote_batch = 24;
 }
 
 // Regions claimed from the free list, by database
@@ -7514,6 +7532,12 @@ message MetricsGuiDbRegionClaimed {
   uint64 vote_events = 20;
   // replay_lthash
   uint64 replay_lthash = 21;
+  // replay_txn_batch
+  uint64 replay_txn_batch = 22;
+  // replay_lthash_batch
+  uint64 replay_lthash_batch = 23;
+  // vote_batch
+  uint64 vote_batch = 24;
 }
 
 // Eviction passes that removed at least one record, by database
@@ -7560,6 +7584,12 @@ message MetricsGuiDbEvictionPassCompleted {
   uint64 vote_events = 20;
   // replay_lthash
   uint64 replay_lthash = 21;
+  // replay_txn_batch
+  uint64 replay_txn_batch = 22;
+  // replay_lthash_batch
+  uint64 replay_lthash_batch = 23;
+  // vote_batch
+  uint64 vote_batch = 24;
 }
 
 // Records evicted from the database, by database
@@ -7606,6 +7636,12 @@ message MetricsGuiDbRecordEvicted {
   uint64 vote_events = 20;
   // replay_lthash
   uint64 replay_lthash = 21;
+  // replay_txn_batch
+  uint64 replay_txn_batch = 22;
+  // replay_lthash_batch
+  uint64 replay_lthash_batch = 23;
+  // vote_batch
+  uint64 vote_batch = 24;
 }
 
 // Time-series records returned by scans, by database
@@ -7652,6 +7688,12 @@ message MetricsGuiDbTimeSeriesRecordRead {
   uint64 vote_events = 20;
   // replay_lthash
   uint64 replay_lthash = 21;
+  // replay_txn_batch
+  uint64 replay_txn_batch = 22;
+  // replay_lthash_batch
+  uint64 replay_lthash_batch = 23;
+  // vote_batch
+  uint64 vote_batch = 24;
 }
 
 // Time-series scans, by database
@@ -7698,6 +7740,12 @@ message MetricsGuiDbTimeSeriesScanned {
   uint64 vote_events = 20;
   // replay_lthash
   uint64 replay_lthash = 21;
+  // replay_txn_batch
+  uint64 replay_txn_batch = 22;
+  // replay_lthash_batch
+  uint64 replay_lthash_batch = 23;
+  // vote_batch
+  uint64 vote_batch = 24;
 }
 
 // Time-series records appended, by database
@@ -7744,6 +7792,12 @@ message MetricsGuiDbTimeSeriesRecordAppended {
   uint64 vote_events = 20;
   // replay_lthash
   uint64 replay_lthash = 21;
+  // replay_txn_batch
+  uint64 replay_txn_batch = 22;
+  // replay_lthash_batch
+  uint64 replay_lthash_batch = 23;
+  // vote_batch
+  uint64 vote_batch = 24;
 }
 
 // Key-value lookups (kv_get, kv_get_any, kv_iter_begin), by database
@@ -7790,6 +7844,12 @@ message MetricsGuiDbKvQueried {
   uint64 vote_events = 20;
   // replay_lthash
   uint64 replay_lthash = 21;
+  // replay_txn_batch
+  uint64 replay_txn_batch = 22;
+  // replay_lthash_batch
+  uint64 replay_lthash_batch = 23;
+  // vote_batch
+  uint64 vote_batch = 24;
 }
 
 // Record capacity of regions owned by each database ring; grows on demand
@@ -7836,6 +7896,12 @@ message MetricsGuiDbRecordAllocated {
   uint64 vote_events = 20;
   // replay_lthash
   uint64 replay_lthash = 21;
+  // replay_txn_batch
+  uint64 replay_txn_batch = 22;
+  // replay_lthash_batch
+  uint64 replay_lthash_batch = 23;
+  // vote_batch
+  uint64 vote_batch = 24;
 }
 
 // Records present in the store ring
@@ -7882,6 +7948,12 @@ message MetricsGuiDbRecordUsed {
   uint64 vote_events = 20;
   // replay_lthash
   uint64 replay_lthash = 21;
+  // replay_txn_batch
+  uint64 replay_txn_batch = 22;
+  // replay_lthash_batch
+  uint64 replay_lthash_batch = 23;
+  // vote_batch
+  uint64 vote_batch = 24;
 }
 
 // Bytes of regions owned by each database ring; grows on demand
@@ -7928,6 +8000,12 @@ message MetricsGuiDbAllocatedBytes {
   uint64 vote_events = 20;
   // replay_lthash
   uint64 replay_lthash = 21;
+  // replay_txn_batch
+  uint64 replay_txn_batch = 22;
+  // replay_lthash_batch
+  uint64 replay_lthash_batch = 23;
+  // vote_batch
+  uint64 vote_batch = 24;
 }
 
 // Bytes occupied by records present in the store ring
@@ -7974,6 +8052,12 @@ message MetricsGuiDbUsedBytes {
   uint64 vote_events = 20;
   // replay_lthash
   uint64 replay_lthash = 21;
+  // replay_txn_batch
+  uint64 replay_txn_batch = 22;
+  // replay_lthash_batch
+  uint64 replay_lthash_batch = 23;
+  // vote_batch
+  uint64 vote_batch = 24;
 }
 
 // Times the tile tried to park while idle (efficient mode), by result

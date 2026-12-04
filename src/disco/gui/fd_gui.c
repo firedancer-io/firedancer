@@ -291,14 +291,26 @@ fd_gui_new( void *                   shmem,
   for( ulong i=0UL; i<FD_GUI_VOTE_SLOT_CNT; i++ ) {
     gui->votes.slot[ i ].slot         = ULONG_MAX;
     gui->votes.parent_ready[ i ].slot = ULONG_MAX;
+    gui->votes.batch[ i ].slot        = ULONG_MAX;
+    gui->votes.batch[ i ].pt_cnt      = 0UL;
+    gui->votes.batch[ i ].first_ns    = LONG_MAX;
+    gui->votes.batch[ i ].last_ns     = LONG_MIN;
+    gui->votes.batch[ i ].slot_ts     = LONG_MIN;
+    gui->votes.batch[ i ].ts_lo       = LONG_MAX;
+    gui->votes.batch[ i ].ts_hi       = LONG_MIN;
   }
-  for( ulong i=0UL; i<FD_GUI_VOTE_SLOT_CNT; i++ ) gui->votes.stake[ i ].slot = ULONG_MAX;
   for( ulong i=0UL; i<FD_GUI_VOTE_CUM_SLOT_CNT; i++ ) gui->votes.cum[ i ].slot = ULONG_MAX;
+  gui->votes.batch_flush_ns  = LONG_MAX;
+  gui->votes.batch_late_cnt  = 0UL;
   gui->votes.lat_missing_cnt = 0UL;
 
   gui->tile_state.exec_cnt = fd_ulong_min( gui->summary.execrp_tile_cnt, FD_SCHED_MAX_EXEC_TILE_CNT );
   gui->tile_state.pos_cnt  = gui->tile_state.exec_cnt;
   for( ulong i=0UL; i<gui->tile_state.exec_cnt; i++ ) gui->tile_state.topo_idx[ i ] = fd_topo_find_tile( gui->topo, "execrp", i );
+  memset( gui->tile_state.lthash_open, 0, sizeof(gui->tile_state.lthash_open) );
+  memset( gui->tile_state.txn_open,    0, sizeof(gui->tile_state.txn_open)    );
+  gui->tile_state.txn_batch_seq = 0UL;
+  gui->tile_state.txn_flush_ns  = LONG_MAX;
   ulong replay_idx = fd_topo_find_tile( gui->topo, "replay", 0UL );
   if( FD_LIKELY( replay_idx!=ULONG_MAX ) ) {
     gui->tile_state.topo_idx[ gui->tile_state.exec_cnt ] = replay_idx;
@@ -1959,6 +1971,9 @@ fd_gui_poll( fd_gui_t * gui, long now ) {
 
   if( FD_LIKELY( now>gui->next_sample_25millis ) ) {
     fd_gui_cpu_util_snap( gui, now );
+    fd_gui_lthash_batch_flush( gui, now );
+    fd_gui_txn_batch_flush( gui, now );
+    fd_gui_vote_batch_flush( gui, now, 0 );
     gui->next_sample_25millis += 25L*1000L*1000L;
     return 1;
   }
@@ -2239,8 +2254,9 @@ fd_gui_request_timeline( fd_gui_t *   gui,
   if( !strcmp( key, "query_slots" ) ) {
     err = fd_gui_printf_timeline_query_slots( gui, start_ns, end_ns, id );
   } else if( !strcmp( key, "query_votes" ) ) {
-    if( strcmp( name, "vote" ) ) return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
-    err = fd_gui_printf_timeline_query_votes( gui, start_ns, end_ns, id );
+    int batch = !strcmp( name, "vote_batch" );
+    if( !batch && strcmp( name, "vote" ) ) return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
+    err = fd_gui_printf_timeline_query_votes( gui, start_ns, end_ns, id, batch );
   } else if( !strcmp( key, "query_events" ) ) {
     err = fd_gui_printf_timeline_query_events( gui, start_ns, end_ns, id );
   } else if( !strcmp( key, "query_txn_meta" ) ) {
@@ -2250,11 +2266,13 @@ fd_gui_request_timeline( fd_gui_t *   gui,
     else if( !strcmp( name, "fec"   ) ) err = fd_gui_printf_timeline_query_fec_events( gui, start_ns, end_ns, id );
     else return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
   } else if( !strcmp( key, "query_revenue" ) ) {
-    if( strcmp( name, "txn" ) ) return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
-    err = fd_gui_printf_timeline_query_revenue( gui, start_ns, end_ns, id );
+    int batch = !strcmp( name, "txn_batch" );
+    if( !batch && strcmp( name, "txn" ) ) return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
+    err = fd_gui_printf_timeline_query_revenue( gui, start_ns, end_ns, id, batch );
   } else if( !strcmp( key, "query_tile_states" ) ) {
-    if( strcmp( name, "txn" ) ) return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
-    err = fd_gui_printf_timeline_query_tile_states( gui, start_ns, end_ns, id );
+    int batch = !strcmp( name, "txn_batch" );
+    if( !batch && strcmp( name, "txn" ) ) return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
+    err = fd_gui_printf_timeline_query_tile_states( gui, start_ns, end_ns, id, batch );
   } else {
     ulong g = 0UL;
     while( g<FD_GUI_TIMELINE_GRANULARITY_CNT && strcmp( name, fd_gui_timeline_granularities[ g ].name ) ) g++;

@@ -413,7 +413,7 @@ fd_gui_event_bounds( fd_gui_t * gui,
     have = first!=LONG_MAX;
     *lo = have ? fd_long_max( 0L, fd_long_sat_sub( first, FD_GUI_FEC_EVENT_LAG_MAX_NS ) ) : LONG_MAX;
     *hi = have ? fd_long_min( LONG_MAX-1L, fd_long_sat_add( last, FD_GUI_FEC_EVENT_LAG_MAX_NS+1L ) ) : LONG_MIN;
-  } else if( dbi==FD_GUI_HIST_VOTES || dbi==FD_GUI_HIST_VOTE_EVENTS ) {
+  } else if( dbi==FD_GUI_HIST_VOTES || dbi==FD_GUI_HIST_VOTE_EVENTS || dbi==FD_GUI_HIST_VOTE_BATCH ) {
     /* The vote and marker rings are ordered by insert time, and a row's
        votor timestamp is within FD_GUI_TIMELINE_SCAN_MARGIN_NS of it
        (see fd_gui_timeline_scan).  A ring that never evicted holds
@@ -425,20 +425,40 @@ fd_gui_event_bounds( fd_gui_t * gui,
     long first   = LONG_MAX;
     long last    = LONG_MIN;
     long evicted = LONG_MIN;
-    int  dbs[ 2 ] = { FD_GUI_HIST_VOTES, FD_GUI_HIST_VOTE_EVENTS };
+    int  dbs[ 2 ] = { dbi==FD_GUI_HIST_VOTE_BATCH ? FD_GUI_HIST_VOTE_BATCH : FD_GUI_HIST_VOTES, FD_GUI_HIST_VOTE_EVENTS };
+    long margin   = dbi==FD_GUI_HIST_VOTE_BATCH ? FD_GUI_VOTE_BATCH_SCAN_MARGIN_NS : FD_GUI_TIMELINE_SCAN_MARGIN_NS;
     for( int i=0; i<2; i++ ) {
+      long f, l;
+      if( !gui->db || !fd_gui_store_ts_live_timestamp_bounds( gui->db, (ulong)dbs[ i ], &f, &l ) ) continue;
+      long m = dbs[ i ]==FD_GUI_HIST_VOTE_BATCH ? FD_GUI_VOTE_BATCH_SCAN_MARGIN_NS : FD_GUI_TIMELINE_SCAN_MARGIN_NS;
+      first = fd_long_min( first, f );
+      last  = fd_long_max( last,  l );
+      if( fd_gui_store_ts_has_evicted( gui->db, (ulong)dbs[ i ] ) ) {
+        evicted = fd_long_max( evicted, fd_long_sat_add( f, m+1L ) );
+      }
+    }
+    have = first!=LONG_MAX;
+    long lo_ts = evicted!=LONG_MIN ? evicted : fd_long_sat_sub( first, margin );
+    *lo = have ? fd_long_max( 0L, lo_ts ) : LONG_MAX;
+    *hi = have ? fd_long_min( LONG_MAX-1L, fd_long_sat_add( last, margin+1L ) ) : LONG_MIN;
+  } else if( dbi==FD_GUI_HIST_REPLAY_TXN_BATCH ) {
+    long first   = LONG_MAX;
+    long last    = LONG_MIN;
+    long evicted = LONG_MIN;
+    int  dbs[ 3 ] = { FD_GUI_HIST_REPLAY_TXN_BATCH, FD_GUI_HIST_REPLAY_LTHASH_BATCH, FD_GUI_HIST_REPLAY_SLOT_STATE };
+    for( int i=0; i<3; i++ ) {
       long f, l;
       if( !gui->db || !fd_gui_store_ts_live_timestamp_bounds( gui->db, (ulong)dbs[ i ], &f, &l ) ) continue;
       first = fd_long_min( first, f );
       last  = fd_long_max( last,  l );
       if( fd_gui_store_ts_has_evicted( gui->db, (ulong)dbs[ i ] ) ) {
-        evicted = fd_long_max( evicted, fd_long_sat_add( f, FD_GUI_TIMELINE_SCAN_MARGIN_NS+1L ) );
+        evicted = fd_long_max( evicted, fd_long_sat_add( f, FD_GUI_HIST_RES_1S_NS+1L ) );
       }
     }
     have = first!=LONG_MAX;
-    long lo_ts = evicted!=LONG_MIN ? evicted : fd_long_sat_sub( first, FD_GUI_TIMELINE_SCAN_MARGIN_NS );
+    long lo_ts = evicted!=LONG_MIN ? evicted : fd_long_sat_sub( first, FD_GUI_HIST_RES_1S_NS );
     *lo = have ? fd_long_max( 0L, lo_ts ) : LONG_MAX;
-    *hi = have ? fd_long_min( LONG_MAX-1L, fd_long_sat_add( last, FD_GUI_TIMELINE_SCAN_MARGIN_NS+1L ) ) : LONG_MIN;
+    *hi = have ? fd_long_min( LONG_MAX-1L, fd_long_sat_add( last, FD_GUI_HIST_RES_1S_NS+1L ) ) : LONG_MIN;
   } else {
     long first;
     long last;
@@ -456,7 +476,8 @@ fd_gui_event_bounds( fd_gui_t * gui,
   }
   /* The end is the completeness edge, not the scan reach: rows are
      written within FD_GUI_TIMELINE_WRITTEN_LAG_NS of their timestamp. */
-  if( FD_LIKELY( have && gui->now>0L ) ) *hi = fd_long_min( *hi, fd_long_sat_sub( gui->now, FD_GUI_TIMELINE_WRITTEN_LAG_NS ) );
+  long lag = dbi==FD_GUI_HIST_VOTE_BATCH ? FD_GUI_TIMELINE_WRITTEN_LAG_NS+FD_GUI_VOTE_BATCH_AGE_NS : FD_GUI_TIMELINE_WRITTEN_LAG_NS;
+  if( FD_LIKELY( have && gui->now>0L ) ) *hi = fd_long_min( *hi, fd_long_sat_sub( gui->now, lag ) );
   return have && *lo<*hi;
 }
 
