@@ -307,7 +307,7 @@ struct fd_failover_tile_ctx {
   ulong root_slot;      /* latest root */
   ulong last_vote_slot; /* our latest vote */
 
-  fd_failover_history_t current_history; /* history of our latest vote */
+  fd_votor_hist_t current_history; /* history of our latest vote, rec_cnt is zero until usable */
 
   uchar rx[ FD_FAILOVER_PAYLOAD_MAX ]; /* the control message being decoded */
 };

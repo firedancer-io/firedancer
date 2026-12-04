@@ -46,6 +46,12 @@ fd_votor_hist_first_slot( ulong anchor ) {
   return fd_first_slot_in_window( fd_ulong_sat_sub( anchor, FD_VOTOR_REWARD_SLOT_DELTA ) );
 }
 
+/* fd_votor_hist_ok checks the rules both fd_votor_hist_ser and
+   fd_votor_hist_de enforce. */
+
+FD_FN_PURE int
+fd_votor_hist_ok( fd_votor_hist_t const * self );
+
 /* fd_votor_hist_ser serializes self into buf.  Returns 0 on success, -1
    if self is invalid or buf_max is too small. */
 

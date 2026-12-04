@@ -129,14 +129,10 @@ unpair_session( fd_failover_tile_ctx_t * ctx ) {
 }
 
 static void
-make_history( fd_failover_history_t * history,
-            ulong                 tip ) {
-  fd_votor_hist_t hist = { .anchor=tip, .last_leader_slot=FD_FAILOVER_SLOT_NULL, .vote_bound=FD_FAILOVER_SLOT_NULL, .rec_cnt=1UL };
-  hist.rec[ 0 ].slot  = tip;
-  hist.rec[ 0 ].flags = FD_VOTOR_HIST_FLAG_VOTED;
-  FD_TEST( !fd_votor_hist_ser( &hist, history->state, sizeof(history->state), &history->sz ) );
-  history->valid = 1;
-  history->tip   = tip;
+make_history( fd_votor_hist_t * hist,
+              ulong             tip ) {
+  *hist = (fd_votor_hist_t){ .anchor=tip, .last_leader_slot=FD_FAILOVER_SLOT_NULL, .vote_bound=FD_FAILOVER_SLOT_NULL,
+                             .rec_cnt=1UL, .rec={{ .slot=tip, .flags=FD_VOTOR_HIST_FLAG_VOTED }} };
 }
 
 /* A serialized history of rec_cnt notar votes ending at tip, as the
@@ -297,7 +293,7 @@ test_no_final_state( void ) {
   hist.hist.last_leader_slot  = FD_FAILOVER_SLOT_NULL;
   hist.hist.vote_bound        = FD_FAILOVER_SLOT_NULL;
   on_votor_hist_msg( ctx, &hist );
-  FD_TEST( ctx->last_vote_slot==FD_FAILOVER_SLOT_NULL && !ctx->current_history.valid );
+  FD_TEST( ctx->last_vote_slot==FD_FAILOVER_SLOT_NULL && !ctx->current_history.rec_cnt );
   /* The first frame with a vote in it comes from a completed slot, not
      a vote, and still becomes our final history. */
   hist.hist.anchor         = 99UL;
@@ -306,7 +302,7 @@ test_no_final_state( void ) {
   hist.hist.rec[ 0 ].flags = FD_VOTOR_HIST_FLAG_VOTED;
   hist.vote_slot           = 99UL;
   on_votor_hist_msg( ctx, &hist );
-  FD_TEST( ctx->last_vote_slot==99UL && ctx->own_floor==99UL && ctx->current_history.valid && ctx->current_history.tip==99UL );
+  FD_TEST( ctx->last_vote_slot==99UL && ctx->own_floor==99UL && fd_votor_hist_tip( &ctx->current_history )==99UL );
   req.handoff_id = 44UL;
   deliver( ctx, FD_FAILOVER_MSG_HANDOFF_REQUEST, &req, sizeof(req) );
   FD_TEST( !ctx->tx.valid && ctx->action==FD_FAILOVER_ACTION_DEMOTE_SWITCH && ctx->handoff.id==44UL );
@@ -326,16 +322,20 @@ test_empty_vote_frame( void ) {
   hist.hist.last_leader_slot = FD_FAILOVER_SLOT_NULL;
   hist.hist.vote_bound       = FD_FAILOVER_SLOT_NULL;
   hist.has_vote              = 1;
+  fd_adminctl_failover_req_t pre = { .version=FD_ADMINCTL_FAILOVER_PAYLOAD_VERSION, .cmd=FD_ADMINCTL_FAILOVER_CMD_PREFLIGHT };
+  fd_memcpy( pre.target, ctx->spare_pubkey, 32UL );
   fd_memcpy( hist.identity.uc, ctx->spare_pubkey, 32UL );
   on_votor_hist_msg( ctx, &hist );
-  FD_TEST( ctx->current_history.valid );
+  FD_TEST( ctx->current_history.rec_cnt );
   fd_memcpy( hist.identity.uc, ctx->hello.staked_pubkey, 32UL );
   hist.has_vote = 0;
   on_votor_hist_msg( ctx, &hist );
-  FD_TEST( ctx->current_history.valid );
+  FD_TEST( ctx->current_history.rec_cnt );
+  FD_TEST( apply_control( ctx, &pre, 1000L )==FD_ADMINCTL_RESULT_SUCCESS );
   hist.has_vote = 1;
   on_votor_hist_msg( ctx, &hist );
-  FD_TEST( !ctx->current_history.valid && ctx->last_vote_slot==99UL );
+  FD_TEST( !ctx->current_history.rec_cnt && ctx->last_vote_slot==99UL );
+  FD_TEST( apply_control( ctx, &pre, 1000L )==FD_FAILOVER_CONTROL_RESULT_HOLDS_OTHER );
   fd_failover_handoff_request_t req = { .handoff_id=45UL, .target_boot_id=OUR_BOOT_ID, .replay_slot=100UL };
   deliver( ctx, FD_FAILOVER_MSG_HANDOFF_REQUEST, &req, sizeof(req) );
   fd_failover_handoff_result_t result;
@@ -351,10 +351,103 @@ test_empty_vote_frame( void ) {
   hist.hist.rec[ 0 ].flags = FD_VOTOR_HIST_FLAG_VOTED;
   hist.vote_slot           = 101UL;
   on_votor_hist_msg( ctx, &hist );
-  FD_TEST( ctx->current_history.valid && ctx->current_history.tip==101UL && ctx->last_vote_slot==101UL );
+  FD_TEST( fd_votor_hist_tip( &ctx->current_history )==101UL && ctx->last_vote_slot==101UL );
   req.handoff_id = 46UL;
   deliver( ctx, FD_FAILOVER_MSG_HANDOFF_REQUEST, &req, sizeof(req) );
   FD_TEST( !ctx->tx.valid && ctx->action==FD_FAILOVER_ACTION_DEMOTE_SWITCH && ctx->handoff.id==46UL );
+  controller_fini( ctx );
+}
+
+static void
+test_rejected_same_tip_history( void ) {
+  fd_failover_tile_ctx_t * ctx = controller_init( 1 );
+  fd_votor_hist_msg_t hist = { .replay_slot=100UL, .root_slot=90UL, .vote_slot=99UL, .has_vote=1,
+    .hist={ .anchor=99UL, .last_leader_slot=FD_FAILOVER_SLOT_NULL, .vote_bound=FD_FAILOVER_SLOT_NULL, .rec_cnt=1UL } };
+  fd_memcpy( hist.identity.uc, ctx->hello.staked_pubkey, 32UL );
+  make_history( &ctx->current_history, 99UL );
+  FD_TEST( check_handoff( ctx, 100UL )==FD_ADMINCTL_RESULT_SUCCESS );
+
+  hist.hist.rec[ 0 ].slot  = 98UL; /* advertised tip is still 99 */
+  hist.hist.rec[ 0 ].flags = FD_VOTOR_HIST_FLAG_VOTED;
+  on_votor_hist_msg( ctx, &hist );
+  on_votor_hist_msg( ctx, &hist ); /* same failure, one warning */
+  FD_TEST( ctx->hist_warned );
+  FD_TEST( check_handoff( ctx, 100UL )==FD_FAILOVER_CONTROL_RESULT_NO_FINAL_HISTORY );
+  hist.hist.rec[ 0 ].slot = 99UL;
+  on_votor_hist_msg( ctx, &hist );
+  FD_TEST( !ctx->hist_warned );
+  FD_TEST( check_handoff( ctx, 100UL )==FD_ADMINCTL_RESULT_SUCCESS );
+
+  hist.hist.rec[ 0 ].flags = 0U; /* a record that cannot be encoded */
+  on_votor_hist_msg( ctx, &hist );
+  FD_TEST( check_handoff( ctx, 100UL )==FD_FAILOVER_CONTROL_RESULT_NO_FINAL_HISTORY );
+  hist.hist.rec[ 0 ].flags = FD_VOTOR_HIST_FLAG_VOTED;
+  on_votor_hist_msg( ctx, &hist );
+  FD_TEST( check_handoff( ctx, 100UL )==FD_ADMINCTL_RESULT_SUCCESS );
+  controller_fini( ctx );
+}
+
+static void
+test_empty_frame_raises_bounds( void ) {
+  fd_failover_tile_ctx_t * ctx = controller_init( 1 );
+  pair( ctx, 77UL, 0, 1000L );
+  static fd_votor_hist_msg_t hist;
+  fd_memset( &hist, 0, sizeof(hist) );
+  hist.replay_slot           = 100UL;
+  hist.root_slot             = 90UL;
+  fd_memcpy( hist.identity.uc, ctx->hello.staked_pubkey, 32UL );
+  hist.vote_slot             = 99UL;
+  hist.has_vote              = 1;
+  hist.hist.anchor           = 99UL;
+  hist.hist.last_leader_slot = FD_FAILOVER_SLOT_NULL;
+  hist.hist.vote_bound       = FD_FAILOVER_SLOT_NULL;
+  hist.hist.rec_cnt          = 1UL;
+  hist.hist.rec[ 0 ].slot    = 99UL;
+  hist.hist.rec[ 0 ].flags   = FD_VOTOR_HIST_FLAG_VOTED;
+  on_votor_hist_msg( ctx, &hist );
+  FD_TEST( fd_votor_hist_tip( &ctx->current_history )==99UL && ctx->last_vote_slot==99UL );
+
+  fd_votor_hist_t const * saved = &ctx->current_history;
+  hist.vote_slot             = FD_FAILOVER_SLOT_NULL;
+  hist.has_vote              = 0;
+  hist.hist.last_leader_slot = 50UL;
+  hist.hist.vote_bound       = 60UL;
+  on_votor_hist_msg( ctx, &hist );
+  FD_TEST( fd_votor_hist_tip( &ctx->current_history )==99UL );
+  FD_TEST( saved->last_leader_slot==50UL && saved->vote_bound==60UL && fd_votor_hist_tip( saved )==99UL );
+
+  hist.hist.last_leader_slot = 40UL;
+  hist.hist.vote_bound       = 55UL;
+  on_votor_hist_msg( ctx, &hist );
+  FD_TEST( saved->last_leader_slot==50UL && saved->vote_bound==60UL );
+
+  hist.hist.last_leader_slot = FD_FAILOVER_SLOT_NULL;
+  hist.hist.vote_bound       = 70UL;
+  on_votor_hist_msg( ctx, &hist );
+  FD_TEST( saved->last_leader_slot==50UL && saved->vote_bound==70UL );
+
+  fd_failover_handoff_request_t req = { .handoff_id=47UL, .target_boot_id=OUR_BOOT_ID, .replay_slot=100UL };
+  deliver( ctx, FD_FAILOVER_MSG_HANDOFF_REQUEST, &req, sizeof(req) );
+  FD_TEST( ctx->action==FD_FAILOVER_ACTION_DEMOTE_SWITCH && ctx->handoff.id==47UL );
+  controller_fini( ctx );
+
+  ctx = controller_init( 1 );
+  pair( ctx, 77UL, 0, 1000L );
+  fd_memset( &hist, 0, sizeof(hist) );
+  hist.replay_slot           = 100UL;
+  hist.root_slot             = 90UL;
+  fd_memcpy( hist.identity.uc, ctx->hello.staked_pubkey, 32UL );
+  hist.vote_slot             = FD_FAILOVER_SLOT_NULL;
+  hist.has_vote              = 0;
+  hist.hist.last_leader_slot = 50UL;
+  hist.hist.vote_bound       = 60UL;
+  on_votor_hist_msg( ctx, &hist );
+  FD_TEST( !ctx->current_history.rec_cnt && !ctx->hist_warned );
+  make_history( &ctx->current_history, 99UL );
+  ctx->current_history.rec[ 0 ].flags = 0U; /* invalid cached record */
+  on_votor_hist_msg( ctx, &hist );
+  FD_TEST( check_handoff( ctx, 100UL )==FD_FAILOVER_CONTROL_RESULT_NO_FINAL_HISTORY );
+  FD_TEST( ctx->hist_warned && !ctx->current_history.rec_cnt );
   controller_fini( ctx );
 }
 
@@ -402,9 +495,25 @@ test_demote_drain( void ) {
   deliver_ack( ctx, 44UL );
   deliver( ctx, FD_FAILOVER_MSG_HANDOFF_REQUEST, &req, sizeof(req) );
   FD_TEST( ctx->action==FD_FAILOVER_ACTION_DEMOTE_DRAIN && ctx->handoff.result!=FD_FAILOVER_HANDOFF_TAKEN && !ctx->tx.valid );
+  /* The last staked-key frames reach the drain after their votes were pruned. */
+  fd_votor_hist_msg_t hist = { .replay_slot=112UL, .root_slot=112UL, .vote_slot=FD_FAILOVER_SLOT_NULL,
+                               .hist={ .anchor=112UL, .last_leader_slot=116UL, .vote_bound=FD_FAILOVER_SLOT_NULL } };
+  fd_memcpy( hist.identity.uc, ctx->hello.staked_pubkey, 32UL );
+  on_votor_hist_msg( ctx, &hist );
+  hist.hist.last_leader_slot = FD_FAILOVER_SLOT_NULL;
+  hist.hist.vote_bound       = 119UL;
+  on_votor_hist_msg( ctx, &hist );
+  /* A later frame with lower bounds must preserve both saved values. */
+  hist.hist.last_leader_slot = 112UL;
+  hist.hist.vote_bound       = 115UL;
+  on_votor_hist_msg( ctx, &hist );
   ctx->hist_seen_seq = 799UL;
   step_controller( ctx, stem );
-  FD_TEST( pending_demoted( ctx ).handoff_id==44UL );
+  fd_failover_demoted_t demoted = pending_demoted( ctx );
+  FD_TEST( demoted.handoff_id==44UL && demoted.last_vote_slot==99UL );
+  fd_votor_hist_t sent;
+  FD_TEST( !fd_votor_hist_de( ctx->tx.payload+sizeof(demoted), demoted.state_len, &sent ) );
+  FD_TEST( fd_votor_hist_tip( &sent )==99UL && sent.last_leader_slot==116UL && sent.vote_bound==119UL );
   controller_fini( ctx );
 }
 
@@ -450,7 +559,7 @@ test_operator_switch( void ) {
   FD_TEST( !ctx->hello.holds && fd_memeq( ctx->installed, ctx->spare_pubkey, 32UL ) );
   FD_TEST( ctx->action==FD_FAILOVER_ACTION_IDLE && !ctx->stuck && !ctx->tx.valid && !ctx->handoff.id && !ctx->request.id );
   FD_TEST( ctx->hello.boot_id!=OUR_BOOT_ID && ctx->channel->self_hello.boot_id==ctx->hello.boot_id );
-  FD_TEST( !ctx->current_history.valid && ctx->own_floor==99UL );
+  FD_TEST( !ctx->current_history.rec_cnt && ctx->own_floor==99UL );
   FD_TEST( ctx->id_switch.epoch==1UL && ctx->id_switch.discard && ctx->id_switch.pending_key==FD_FAILOVER_SWITCH_KEY_JUNK );
   FD_TEST( fd_failover_channel_state( ctx->channel )!=FD_FAILOVER_SESSION_PAIRED );
 
@@ -733,7 +842,7 @@ test_demote_wait_ack_deadline( void ) {
       poll_peer( ctx, 1000L, &busy );
       FD_TEST( ctx->request.peer.boot_id==79UL );
       static uchar payload[ FD_FAILOVER_DEMOTED_PAYLOAD_MAX ];
-      fd_failover_history_t history; make_history( &history, 99UL );
+      fd_failover_history_t history; make_peer_history( &history, 99UL, 99UL, 1UL );
       ulong sz = fd_failover_demoted_encode( payload, ctx->request.id, OUR_BOOT_ID, 99UL, history.state, history.sz );
       FD_TEST( sz );
       deliver( ctx, FD_FAILOVER_MSG_DEMOTED, payload, sz );
@@ -1111,9 +1220,14 @@ test_promote_flags( void ) {
 static void
 test_adopt_capacity_retry( void ) {
   fd_failover_tile_ctx_t * ctx = controller_init( 0 );
+  ctx->own_floor = 99UL;
   make_peer_history( &ctx->peer_history, 90UL, 99UL, 6UL );
   fd_failover_peer_t peer = { .boot_id = 77UL };
   start_promotion( ctx, FD_FAILOVER_SOURCE_PEER, &peer, 42UL, 0 );
+  uchar encoded[ FD_VOTOR_HIST_SER_MAX ];
+  ulong encoded_sz;
+  FD_TEST( !fd_votor_hist_ser( &ctx->current_history, encoded, sizeof(encoded), &encoded_sz ) );
+  FD_TEST( encoded_sz==ctx->peer_history.sz && fd_memeq( encoded, ctx->peer_history.state, encoded_sz ) );
   step_promote_wait_replay( ctx, stem );
   ulong id = ctx->promotion.adopt_id;
   fd_failover_history_t saved = ctx->promotion.adopt;
@@ -1132,10 +1246,54 @@ test_adopt_capacity_retry( void ) {
   step_promote_wait_adopt( ctx, stem );
   FD_TEST( !ctx->promotion.retry && ctx->promotion.adopt_id!=id );
   FD_TEST( fd_memeq( bus_mem, ctx->hello.staked_pubkey, FD_VOTOR_ADOPT_REQ_HDR_SZ ) && fd_memeq( bus_mem+FD_VOTOR_ADOPT_REQ_HDR_SZ, saved.state, saved.sz ) );
-  ctx->adopt_result = (fd_votor_adopt_result_t){ .result=FD_VOTOR_ADOPT_SUCCESS, .root=90UL, .vote_slot=99UL, .vote_bound=ULONG_MAX };
+  ctx->adopt_result = (fd_votor_adopt_result_t){ .result=FD_VOTOR_ADOPT_SUCCESS, .root=90UL, .vote_slot=99UL, .vote_bound=103UL };
   after_frag( ctx, 0UL, 1UL, ctx->promotion.adopt_id, sizeof(ctx->adopt_result), 0UL, 0UL, stem );
   step_promote_wait_adopt( ctx, stem );
   FD_TEST( ctx->action==FD_FAILOVER_ACTION_PROMOTE_SWITCH );
+  FD_TEST( ctx->current_history.vote_bound==103UL );
+  controller_fini( ctx );
+}
+
+static void
+test_reject_peer_history( ulong advertised_tip, ulong rec_cnt, ulong trim, uchar reason ) {
+  fd_failover_tile_ctx_t * ctx = controller_init( 0 );
+  open_request( ctx, FD_FAILOVER_ACTION_HANDOFF_WAIT_PEER );
+  pair( ctx, 77UL, 1, 1000L );
+  ctx->peer_floor = 100UL;
+  ctx->cmd_nonce  = 1UL;
+  make_history( &ctx->current_history, 100UL );
+  ctx->last_vote_slot = 100UL;
+
+  fd_failover_history_t history;
+  make_peer_history( &history, 90UL, 99UL, rec_cnt );
+  uchar payload[ FD_FAILOVER_DEMOTED_PAYLOAD_MAX ];
+  ulong sz = fd_failover_demoted_encode( payload, ctx->request.id, OUR_BOOT_ID, advertised_tip, history.state, history.sz-trim );
+  FD_TEST( sz );
+  deliver( ctx, FD_FAILOVER_MSG_DEMOTED, payload, sz );
+  FD_TEST( !ctx->adopt_request_id && !stem->seqs[ ctx->adopt_out_idx ] );
+  ulong expected_floor = fd_ulong_max( 100UL, advertised_tip );
+  FD_TEST( ctx->peer_floor==expected_floor );
+  FD_TEST( ctx->last_vote_slot==100UL && fd_votor_hist_tip( &ctx->current_history )==100UL );
+  FD_TEST( ctx->cmd_done && ctx->cmd_result==FD_FAILOVER_CONTROL_RESULT_ADOPTION_FAILED );
+  FD_TEST( ctx->action==FD_FAILOVER_ACTION_HANDOFF_WAIT_RESULT && !holds_identity( ctx ) && !is_switch_pending( ctx ) );
+  FD_TEST( ctx->tx.valid && ctx->tx.type==FD_FAILOVER_MSG_PROMOTE_REJECTED );
+  fd_failover_promote_rejected_t reply;
+  FD_TEST( fd_failover_promote_rejected_decode( &reply, ctx->tx.payload, ctx->tx.sz ) );
+  FD_TEST( reply.handoff_id==ctx->request.id && reply.reason==reason );
+
+  /* The peer can resend DEMOTED before it confirms our rejection. */
+  ctx->tx.valid = 0;
+  deliver( ctx, FD_FAILOVER_MSG_DEMOTED, payload, sz );
+  FD_TEST( ctx->action==FD_FAILOVER_ACTION_HANDOFF_WAIT_RESULT && ctx->tx.valid && ctx->tx.type==FD_FAILOVER_MSG_PROMOTE_REJECTED );
+  fd_failover_handoff_result_t result = { .handoff_id=reply.handoff_id, .result=FD_FAILOVER_CONTROL_RESULT_HANDOFF_ABORTED };
+  deliver( ctx, FD_FAILOVER_MSG_HANDOFF_RESULT, &result, sizeof(result) );
+  FD_TEST( ctx->action==FD_FAILOVER_ACTION_IDLE && !ctx->request.id && !holds_identity( ctx ) );
+  FD_TEST( ctx->cmd_result==FD_FAILOVER_CONTROL_RESULT_ADOPTION_FAILED );
+
+  /* A later empty-history takeover must still cover the peer's reported votes. */
+  publish_cmd_answer( ctx, stem );
+  FD_TEST( operator_promote( ctx, FD_ADMINCTL_FAILOVER_FLAG_TAKEOVER|FD_ADMINCTL_FAILOVER_FLAG_FORCE, 1000L )==FD_FAILOVER_CMD_PENDING );
+  FD_TEST( is_replay_ready( ctx ) && FD_LOAD( ulong, ctx->promotion.adopt.state )==expected_floor );
   controller_fini( ctx );
 }
 
@@ -1222,7 +1380,7 @@ test_demoter_is_a_sighting( void ) {
   FD_TEST( ctx->holder_seen_at==1000L );
   /* Its DEMOTED: a history whose adoption we refuse (replay stalls). */
   static uchar payload[ FD_FAILOVER_DEMOTED_PAYLOAD_MAX ];
-  fd_failover_history_t history; make_history( &history, 300UL );
+  fd_failover_history_t history; make_peer_history( &history, 300UL, 300UL, 1UL );
   ulong sz = fd_failover_demoted_encode( payload, 900UL, OUR_BOOT_ID, 300UL, history.state, history.sz );
   FD_TEST( sz );
   ctx->replay_slot = 100UL;
@@ -1355,6 +1513,8 @@ main( int argc, char ** argv ) {
   test_handoff();
   test_no_final_state();
   test_empty_vote_frame();
+  test_rejected_same_tip_history();
+  test_empty_frame_raises_bounds();
   test_request_replay_behind();
   test_demote_drain();
   test_operator_switch();
@@ -1374,6 +1534,10 @@ main( int argc, char ** argv ) {
   test_promote_flags();
   test_ranked_installed_refuses();
   test_adopt_capacity_retry();
+  test_reject_peer_history(  99UL, 6UL, 0UL, FD_FAILOVER_REJECT_ADOPTION_FAILED   ); /* below floor */
+  test_reject_peer_history( 101UL, 6UL, 1UL, FD_FAILOVER_REJECT_ADOPTION_FAILED   ); /* truncated */
+  test_reject_peer_history( 101UL, 0UL, 0UL, FD_FAILOVER_REJECT_ADOPTION_FAILED   ); /* empty */
+  test_reject_peer_history( 151UL, 6UL, 0UL, FD_FAILOVER_REJECT_ADOPTION_MISMATCH ); /* tip mismatch */
   test_session_wait();
   test_demoter_is_a_sighting();
   test_restarted_holder_heard();
