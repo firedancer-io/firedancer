@@ -130,6 +130,19 @@ fd_topob_link( fd_topo_t *  topo,
   return link;
 }
 
+fd_topo_link_t *
+fd_topob_link_shared( fd_topo_t *            topo,
+                      char const *           link_name,
+                      char const *           wksp_name,
+                      ulong                  depth,
+                      fd_topo_link_t const * dcache_link ) {
+  if( FD_UNLIKELY( !dcache_link || !dcache_link->mtu ) ) FD_LOG_ERR(( "link %s shares a link without a dcache", link_name ));
+  fd_topo_link_t * link = fd_topob_link( topo, link_name, wksp_name, depth, 0UL, dcache_link->burst );
+  link->mtu           = dcache_link->mtu;
+  link->dcache_obj_id = dcache_link->dcache_obj_id;
+  return link;
+}
+
 void
 fd_topob_tile_uses( fd_topo_t *           topo,
                     fd_topo_tile_t *      tile,

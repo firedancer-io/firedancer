@@ -10,20 +10,24 @@ fd_tpu_reasm_align( void ) {
 
 FD_FN_CONST ulong
 fd_tpu_reasm_footprint( ulong depth,
+                        ulong ring_cnt,
                         ulong burst ) {
 
   if( FD_UNLIKELY(
-      ( fd_ulong_popcnt( depth )!=1 ) |
-      ( depth>0x7fffffffUL          ) |
-      ( burst<2                     ) |
-      ( burst>0x7fffffffUL          ) ) )
+      ( fd_ulong_popcnt( depth )!=1                         ) |
+      ( depth>0x7fffffffUL                                  ) |
+      ( !ring_cnt                                           ) |
+      ( ring_cnt>0x7fffffffUL/fd_ulong_max( depth, 1UL )    ) |
+      ( burst<2                                             ) |
+      ( burst>0x7fffffffUL                                  ) ) )
     return 0UL;
 
-  ulong slot_cnt  = depth+burst;
+  ulong pub_cnt   = depth*ring_cnt;
+  ulong slot_cnt  = pub_cnt+burst;
   ulong chain_cnt = fd_tpu_reasm_map_chain_cnt_est( slot_cnt );
   return FD_LAYOUT_FINI( FD_LAYOUT_APPEND( FD_LAYOUT_APPEND( FD_LAYOUT_APPEND( FD_LAYOUT_APPEND( FD_LAYOUT_INIT,
       fd_tpu_reasm_align(),         sizeof(fd_tpu_reasm_t)                  ), /* hdr       */
-      alignof(uint),                depth   *sizeof(uint)                   ), /* pub_slots */
+      alignof(uint),                pub_cnt *sizeof(uint)                   ), /* pub_slots */
       alignof(fd_tpu_reasm_slot_t), slot_cnt*sizeof(fd_tpu_reasm_slot_t)    ), /* slots     */
       fd_tpu_reasm_map_align(),     fd_tpu_reasm_map_footprint( chain_cnt ) ), /* map       */
       fd_tpu_reasm_align() );
@@ -33,6 +37,7 @@ fd_tpu_reasm_footprint( ulong depth,
 void *
 fd_tpu_reasm_new( void * shmem,
                   ulong  depth,
+                  ulong  ring_cnt,
                   ulong  burst,
                   ulong  seed,
                   ulong  orig,
@@ -40,10 +45,10 @@ fd_tpu_reasm_new( void * shmem,
 
   if( FD_UNLIKELY( !shmem ) ) return NULL;
   if( FD_UNLIKELY( !fd_ulong_is_aligned( (ulong)shmem, alignof(fd_tpu_reasm_t) ) ) ) return NULL;
-  if( FD_UNLIKELY( !fd_tpu_reasm_footprint( depth, burst ) ) ) return NULL;
+  if( FD_UNLIKELY( !fd_tpu_reasm_footprint( depth, ring_cnt, burst ) ) ) return NULL;
   if( FD_UNLIKELY( orig > FD_FRAG_META_ORIG_MAX ) ) return NULL;
 
-  ulong req_data_sz = fd_tpu_reasm_req_data_sz( depth, burst );
+  ulong req_data_sz = fd_tpu_reasm_req_data_sz( depth, ring_cnt, burst );
   if( FD_UNLIKELY( fd_dcache_data_sz( dcache )<req_data_sz ) ) {
     FD_LOG_WARNING(( "dcache data_sz is too small (need %lu, have %lu)", req_data_sz, fd_dcache_data_sz( dcache ) ));
     return NULL;
@@ -51,13 +56,14 @@ fd_tpu_reasm_new( void * shmem,
 
   /* Memory layout */
 
-  ulong slot_cnt = depth+burst;
+  ulong pub_cnt  = depth*ring_cnt;
+  ulong slot_cnt = pub_cnt+burst;
   if( FD_UNLIKELY( !slot_cnt ) ) return NULL;
   ulong chain_cnt = fd_tpu_reasm_map_chain_cnt_est( slot_cnt );
 
   FD_SCRATCH_ALLOC_INIT( l, shmem );
   fd_tpu_reasm_t *      reasm     = FD_SCRATCH_ALLOC_APPEND( l, fd_tpu_reasm_align(),         sizeof(fd_tpu_reasm_t)                  );
-  uint *                pub_slots = FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),                depth*sizeof(uint)                      );
+  uint *                pub_slots = FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),                pub_cnt*sizeof(uint)                    );
   fd_tpu_reasm_slot_t * slots     = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_tpu_reasm_slot_t), slot_cnt*sizeof(fd_tpu_reasm_slot_t)    );
   void *                map_mem   = FD_SCRATCH_ALLOC_APPEND( l, fd_tpu_reasm_map_align(),     fd_tpu_reasm_map_footprint( chain_cnt ) );
   FD_SCRATCH_ALLOC_FINI( l, fd_tpu_reasm_align() );
@@ -79,16 +85,17 @@ fd_tpu_reasm_new( void * shmem,
   reasm->dcache        = dcache;
 
   reasm->depth    = (uint)depth;
+  reasm->ring_cnt = (uint)ring_cnt;
   reasm->burst    = (uint)burst;
   reasm->head     = (uint)slot_cnt-1U;
-  reasm->tail     = (uint)depth;
+  reasm->tail     = (uint)pub_cnt;
   reasm->slot_cnt = (uint)slot_cnt;
   reasm->orig     = (ushort)orig;
 
-  /* The initial state moves the first 'depth' slots to the mcache (PUB)
-     and leaves the rest as FREE. */
+  /* The initial state moves the first 'depth' slots of each ring to
+     its mcache (PUB) and leaves the rest as FREE. */
 
-  for( uint j=0U; j<depth; j++ ) {
+  for( uint j=0U; j<pub_cnt; j++ ) {
     fd_tpu_reasm_slot_t * slot = slots + j;
     slot->k.state     = FD_TPU_REASM_STATE_PUB;
     slot->k.conn_uid  = ULONG_MAX;
@@ -97,14 +104,14 @@ fd_tpu_reasm_new( void * shmem,
     slot->chain_next = UINT_MAX;
     pub_slots[ j ]   = j;
   }
-  for( uint j=(uint)depth; j<slot_cnt; j++ ) {
+  for( uint j=(uint)pub_cnt; j<slot_cnt; j++ ) {
     fd_tpu_reasm_slot_t * slot = slots + j;
     slot->k.state     = FD_TPU_REASM_STATE_FREE;
     slot->k.conn_uid  = ULONG_MAX;
     slot->k.stream_id = 0xffffffffffff;
     slot->k.sz        = 0;
     slot->lru_prev    = fd_uint_if( j<slot_cnt-1U, j+1U, UINT_MAX );
-    slot->lru_next    = fd_uint_if( j>depth,       j-1U, UINT_MAX );
+    slot->lru_next    = fd_uint_if( j>pub_cnt,     j-1U, UINT_MAX );
     slot->chain_next  = UINT_MAX;
   }
 
@@ -209,6 +216,7 @@ fd_tpu_reasm_frag( fd_tpu_reasm_t *      reasm,
 int
 fd_tpu_reasm_publish( fd_tpu_reasm_t *      reasm,
                       fd_tpu_reasm_slot_t * slot,
+                      ulong                 ring,
                       fd_frag_meta_t *      mcache,
                       void *                base,  /* Assumed aligned FD_CHUNK_ALIGN */
                       ulong                 seq,
@@ -231,10 +239,10 @@ fd_tpu_reasm_publish( fd_tpu_reasm_t *      reasm,
                   base, (void *)slot, (void *)reasm ));
   }
 
-  /* Find least recently published slot.  This is our "freed slot".
-     (Every time a new slot is published, another slot is simultaneously
-     freed) */
-  uint * pub_slot       = fd_tpu_reasm_pub_slots_laddr( reasm ) + fd_mcache_line_idx( seq, depth );
+  /* Find the ring's least recently published slot.  This is our "freed
+     slot".  (Every time a new slot is published, another slot of the
+     same ring is simultaneously freed) */
+  uint * pub_slot       = fd_tpu_reasm_pub_slots_laddr( reasm ) + ring*depth + fd_mcache_line_idx( seq, depth );
   uint   freed_slot_idx = *pub_slot;
   FD_CHECK_CRIT( freed_slot_idx < reasm->slot_cnt, "corruption detected" );
 
@@ -290,6 +298,7 @@ int
 fd_tpu_reasm_publish_fast( fd_tpu_reasm_t * reasm,
                            uchar const *    data,
                            ulong            sz,
+                           ulong            ring,
                            fd_frag_meta_t * mcache,
                            void *           base,  /* Assumed aligned FD_CHUNK_ALIGN */
                            ulong            seq,
@@ -315,10 +324,10 @@ fd_tpu_reasm_publish_fast( fd_tpu_reasm_t * reasm,
                  base, (void *)buf, chunk ));
   }
 
-  /* Find least recently published slot.  This is our "freed slot".
-     (Every time a new slot is published, another slot is simultaneously
-     freed) */
-  uint * pub_slot       = fd_tpu_reasm_pub_slots_laddr( reasm ) + fd_mcache_line_idx( seq, depth );
+  /* Find the ring's least recently published slot.  This is our "freed
+     slot".  (Every time a new slot is published, another slot of the
+     same ring is simultaneously freed) */
+  uint * pub_slot       = fd_tpu_reasm_pub_slots_laddr( reasm ) + ring*depth + fd_mcache_line_idx( seq, depth );
   uint   freed_slot_idx = *pub_slot;
   FD_CHECK_CRIT( freed_slot_idx < reasm->slot_cnt, "corruption detected" );
 

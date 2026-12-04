@@ -39,12 +39,13 @@ before_frag( fd_verify_ctx_t * ctx,
      prevent interleaving of bundle streams. */
   int is_bundle_packet = (ctx->in_kind[ in_idx ]==IN_KIND_BUNDLE && !sig);
 
-  if( FD_LIKELY( is_bundle_packet || ctx->in_kind[ in_idx ]==IN_KIND_QUIC ) ) {
+  if( FD_LIKELY( is_bundle_packet ) ) {
     return (seq % ctx->round_robin_cnt) != ctx->round_robin_idx;
   } else if( FD_LIKELY( ctx->in_kind[ in_idx ]==IN_KIND_BUNDLE ) ) {
     return ctx->round_robin_idx!=0UL;
   }
 
+  /* QUIC publishes to a ring per verify tile, all of it is ours */
   return 0;
 }
 
@@ -198,11 +199,10 @@ batch_enqueue( fd_verify_ctx_t *   ctx,
   if( FD_LIKELY( ctx->batch_sig_cnt>=ctx->batch_sig_max ) ) batch_flush( ctx, stem, 0UL );
 }
 
-/* Is a fragment this tile will take published on some input?  On the
-   round robin links that is the next sequence number in this tile's
-   slot.  A fragment counts only if before_frag keeps it, and not if the
-   input has overrun this tile.  The sig is read without an atomic pair
-   with the seq: a misread only moves one flush decision. */
+/* Is a fragment this tile will take published on some input?  A
+   fragment counts only if before_frag keeps it, and not if the input
+   has overrun this tile.  The sig is read without an atomic pair with
+   the seq: a misread only moves one flush decision. */
 static inline int
 frag_ready( fd_verify_ctx_t *         ctx,
             fd_stem_context_t const * stem ) {
@@ -211,9 +211,6 @@ frag_ready( fd_verify_ctx_t *         ctx,
     ulong in_idx = (ulong)in->idx;
     ulong seq    = in->seq;
     if( FD_LIKELY( fd_seq_lt( seq, ctx->in_ready_seq[ in_idx ] ) ) ) return 1;
-    if( FD_LIKELY( ctx->in_kind[ in_idx ]==IN_KIND_QUIC ) ) {
-      seq += (ctx->round_robin_idx + ctx->round_robin_cnt - seq%ctx->round_robin_cnt) % ctx->round_robin_cnt;
-    }
     fd_frag_meta_t const * mline = in->mcache + fd_mcache_line_idx( seq, in->depth );
     ulong seq_found = fd_frag_meta_seq_query( mline );
     if( FD_LIKELY( fd_seq_ne( seq_found, seq ) ) ) continue;
