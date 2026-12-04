@@ -117,7 +117,7 @@ fd_accdb_join( void * shaccdb );
    accordingly, the same way it does for in-shmem joiner_epochs[].
 
    Only fd_accdb_read_one_nocache, fd_accdb_read_one_meta, fd_accdb_exists,
-   fd_accdb_lamports, fd_accdb_data_len, and
+   fd_accdb_lamports, fd_accdb_data_len, fd_accdb_metrics, and
    fd_accdb_snapshot_still_loading are supported on a readonly join; any
    other API is undefined behavior. */
 
@@ -129,7 +129,8 @@ fd_accdb_join_readonly( void *             ljoin,
 
 /* fd_accdb_snapshot_load_{begin,end} suspend compaction while snapshot
    writers build the index.  The writers fill Cold partitions through
-   the cold write head, which compaction takes over after.  Call begin
+   the cold write head, which compaction takes over after.  load_end
+   waits for any pending root / purge requests to complete.  Call begin
    before any writer starts and end after all writers stop. */
 
 void
@@ -632,24 +633,24 @@ fd_accdb_snapshot_hide_parent( fd_accdb_t *       accdb,
      FD_ACCDB_SNAPSHOT_MODE_FULL
         A full snapshot, or both snapshots behind a fast boot stream,
         which share one fork.  A same-pubkey version on fork_id is
-        replaced in place.  No txn entries are created, so the load
-        can only be undone by fd_accdb_reset.
+        replaced in place.  No fork list entries are created, so the
+        load can only be undone by fd_accdb_reset.
 
      FD_ACCDB_SNAPSHOT_MODE_INCREMENTAL
         An incremental on top of a full that lives on the parent fork.
         A version from another fork is shadowed by a new acc_pool entry
-        with a txn record on fork_id, so fd_accdb_purge can revert the
-        load and rooting fork_id drops the older copies.  A same-fork
+        added to fork_id's list, so fd_accdb_purge can revert the load
+        and rooting fork_id drops the older copies.  A same-fork
         version is replaced in place.
 
      FD_ACCDB_SNAPSHOT_MODE_STREAM
-        A fast boot stream.  No txn entries are created.  A repeat of a
-        version already written is ignored whatever its slot, never a
-        corrupt-snapshot error.  Each pubkeys[i] points at the account's
-        whole record, the disk header then the data, and file_offsets
-        is not used: the records are kept in the cache.  They reach the
-        disk when the cache evicts them, or at once when the cache has
-        no line for them.
+        A fast boot stream.  No fork list entries are created.  A
+        repeat of a version already written is ignored whatever its
+        slot, never a corrupt-snapshot error.  Each pubkeys[i] points at
+        the account's whole record, the disk header then the data, and
+        file_offsets is not used: the records are kept in the cache.
+        They reach the disk when the cache evicts them, or at once when
+        the cache has no line for them.
 
    A version written while the load runs on a newer fork is a live
    write.  The snapshot copy is linked behind it, so that fork keeps

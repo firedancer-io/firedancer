@@ -405,7 +405,7 @@ static void delta_reset( fd_accdb_t * accdb );
 
 /* wait_idle waits until the accdb tile has applied every published
    root / purge request and released everything they retired.  The
-   accdb tile then does not touch the fork, acc or txn pools until the
+   accdb tile then does not touch the fork, acc or chunk pools until the
    next request, or until a fast boot load is marked written. */
 
 static void
@@ -553,6 +553,10 @@ change_partition( fd_accdb_t *           accdb,
 void
 fd_accdb_snapshot_load_end( fd_accdb_t * accdb ) {
   fd_accdb_flush_metrics( accdb );
+
+  /* Wait for pending root / purge requests.  The accdb tile ends a
+     fast boot load itself and does not wait. */
+  if( FD_LIKELY( FD_VOLATILE_CONST( accdb->shmem->snapshot_loading )!=FD_ACCDB_SNAPSHOT_LOAD_WRITTEN ) ) wait_idle( accdb );
 
   fd_spinlock_acquire( &accdb->shmem->partition_lock );
 
@@ -1854,14 +1858,17 @@ purge_inner( fd_accdb_t *       accdb,
 
   int hiding = !!FD_VOLATILE_CONST( accdb->shmem->stream_gen );
 
-  uint txn = fork->shmem->txn_head;
-  if( txn!=UINT_MAX ) {
-    fd_accdb_txn_t * txn_head = txn_pool_ele( accdb->txn_pool, (ulong)txn );
-    fd_accdb_txn_t * txn_tail = NULL;
-    while( txn!=UINT_MAX ) {
-      fd_accdb_txn_t * txns    [ CHAIN_PREWALK_W ];
-      uint             map_idxs[ CHAIN_PREWALK_W ];
-      ulong cnt = chain_prewalk( accdb, txn, 1, txns, map_idxs );
+  fd_accdb_chunk_t * tail      = NULL;
+  ulong              list_cnt  = 0UL;
+  uint               chunk_idx = fork->shmem->chunk_head;
+  while( chunk_idx!=UINT_MAX ) {
+    fd_accdb_chunk_t * chunk = chunk_pool_ele( accdb->chunk_pool, (ulong)chunk_idx );
+    ulong        chunk_cnt;
+    uint const * accs = fd_accdb_chunk_accs( chunk, &chunk_cnt );
+    for( ulong off=0UL; off<chunk_cnt; off+=CHAIN_PREWALK_W ) {
+      ulong cnt = fd_ulong_min( CHAIN_PREWALK_W, chunk_cnt-off );
+      uint  map_idxs[ CHAIN_PREWALK_W ];
+      chain_prewalk( accdb, accs+off, cnt, 1, map_idxs );
       for( ulong w=0UL; w<cnt; w++ ) {
         uint acc_idx     = accs[ off+w ];
         uint acc_map_idx = map_idxs[ w ];
@@ -1935,7 +1942,7 @@ root_level( fd_accdb_t *       accdb,
         FD_TEST( new_acc->key.generation==fork->shmem->generation && fd_accdb_acc_fork_id( new_acc )==fork_id.val );
 #if FD_TMPL_USE_HANDHOLDING
         uint chk = FD_VOLATILE_CONST( *headp );
-        while( chk!=UINT_MAX && chk!=txne->acc_pool_idx ) {
+        while( chk!=UINT_MAX && chk!=new_acc_idx ) {
           fd_accdb_accmeta_t const * ahead = &accdb->acc_pool[ chk ];
           FD_TEST( !( (ahead->key.generation<=parent_fork->shmem->generation || descends_set_test( fork->descends, fd_accdb_acc_fork_id(ahead) ) ) && !memcmp( new_acc->key.pubkey, ahead->key.pubkey, 32UL ) ) );
           chk = FD_VOLATILE_CONST( ahead->map.next );
@@ -1961,16 +1968,13 @@ root_level( fd_accdb_t *       accdb,
            behind a fast boot stream load it is kept: a snapshot copy
            of the account may still arrive, and loses to it. */
         if( FD_UNLIKELY( new_acc->lamports==0UL && !hiding ) ) {
-          acc_unlink( accdb, headp, txne->acc_pool_idx );
-          deferred_acc_append( accdb, txne->acc_pool_idx );
+          acc_unlink( accdb, headp, new_acc_idx );
+          deferred_acc_append( accdb, new_acc_idx );
         }
         if( FD_UNLIKELY( hiding ) ) {
           FD_COMPILER_MFENCE();
           FD_VOLATILE( *chain ) = head;
         }
-
-        txn_tail = txne;
-        txn = txne->fork.next;
       }
     }
     list_cnt++;
@@ -3735,16 +3739,7 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
       }
 
       if( FD_UNLIKELY( incremental ) ) {
-        fd_accdb_txn_t * txn = txn_pool_acquire( accdb->txn_pool );
-        if( FD_UNLIKELY( !txn ) ) FD_LOG_ERR(( "txn pool exhausted during incremental snapshot loading" ));
-        txn->acc_pool_idx = acc_idx;
-        uint txn_idx      = (uint)txn_pool_idx( accdb->txn_pool, txn );
-        for(;;) {
-          uint old_head  = FD_VOLATILE_CONST( fork->shmem->txn_head );
-          txn->fork.next = old_head;
-          if( FD_LIKELY( FD_ATOMIC_CAS( &fork->shmem->txn_head, old_head, txn_idx )==old_head ) ) break;
-          FD_SPIN_PAUSE();
-        }
+        fork_list_append( accdb, fork->shmem, acc_idx );
       }
 
       if( FD_UNLIKELY( cross_existing ) ) {

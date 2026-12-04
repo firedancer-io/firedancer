@@ -552,6 +552,13 @@ ulong
 fd_rdisp_get_next_ready( fd_rdisp_t           * disp,
                          FD_RDISP_BLOCK_TAG_T   schedule_block );
 
+/* fd_rdisp_has_next_ready returns 1 if fd_rdisp_get_next_ready would
+   return a transaction or pseudo-transaction for schedule_block right
+   now, 0 otherwise.  It changes no state. */
+int
+fd_rdisp_has_next_ready( fd_rdisp_t const *     disp,
+                         FD_RDISP_BLOCK_TAG_T   schedule_block );
+
 /* fd_rdisp_undispatch_txn puts txn_idx, a DISPATCHED transaction of
    the staged block schedule_block, back to READY, as if
    fd_rdisp_get_next_ready had not returned it. */

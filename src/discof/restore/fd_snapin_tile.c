@@ -1256,8 +1256,10 @@ publish_manifest( fd_snapin_tile_t *  ctx,
     return;
   }
 
-  ulong sig = ctx->full ? fd_ssmsg_sig( FD_SSMSG_MANIFEST_FULL ) :
-                          fd_ssmsg_sig( FD_SSMSG_MANIFEST_INCREMENTAL );
+  /* Replay bases its incremental snapshots on the slot of a full
+     manifest.  A fast boot stream is not such a base. */
+  ulong sig = ( ctx->full && !ctx->fast_boot.stream ) ? fd_ssmsg_sig( FD_SSMSG_MANIFEST_FULL ) :
+                                                        fd_ssmsg_sig( FD_SSMSG_MANIFEST_INCREMENTAL );
   /* sizeof(fd_snapshot_manifest_t) exceeds USHORT_MAX, so sz is 0 */
   fd_stem_publish( stem, ctx->lead.manifest_out.idx, sig, ctx->lead.manifest_out.chunk, 0UL, 0UL, 0UL, 0UL );
   ctx->lead.manifest_out.chunk = fd_dcache_compact_next( ctx->lead.manifest_out.chunk, sizeof(fd_snapshot_manifest_t), ctx->lead.manifest_out.chunk0, ctx->lead.manifest_out.wmark );
@@ -1415,13 +1417,14 @@ process_manifest( fd_snapin_tile_t *  ctx,
   manifest->accdb_fork_id    = fd_ushort_if( ctx->full, ctx->lead.accdb_full_fork_id.val, ctx->lead.accdb_incr_fork_id.val );
   manifest->txncache_fork_id = ctx->lead.txncache_root_fork_id.val;
 
-  /* Replay bases its incremental snapshots on the slot of a full
-     manifest.  A fast boot stream is not such a base. */
-  ulong sig = ( ctx->full && !ctx->fast_boot.stream ) ? fd_ssmsg_sig( FD_SSMSG_MANIFEST_FULL ) :
-                                                        fd_ssmsg_sig( FD_SSMSG_MANIFEST_INCREMENTAL );
-  /* sizeof(fd_snapshot_manifest_t) exceeds USHORT_MAX, so sz is 0 */
-  fd_stem_publish( stem, ctx->lead.manifest_out.idx, sig, ctx->lead.manifest_out.chunk, 0UL, 0UL, 0UL, 0UL );
-  ctx->lead.manifest_out.chunk = fd_dcache_compact_next( ctx->lead.manifest_out.chunk, sizeof(fd_snapshot_manifest_t), ctx->lead.manifest_out.chunk0, ctx->lead.manifest_out.wmark );
+  /* Defer publication until genesis arrives so replay never observes
+     a manifest from a foreign cluster. */
+  if( FD_UNLIKELY( ctx->genesis_in_idx!=ULONG_MAX && !ctx->lead.has_genesis ) ) {
+    ctx->lead.flags.manifest_pending = 1;
+    return;
+  }
+
+  publish_manifest( ctx, stem );
 }
 
 static void
@@ -1484,6 +1487,9 @@ writer_flush( fd_snapin_tile_t * ctx ) {
   fd_accdb_disk_meta_t * dummy_record = (fd_accdb_disk_meta_t *)( ctx->writer.buf+used );
   dummy_record->size = (uint)( padded-used-sizeof(fd_accdb_disk_meta_t) );
 
+  ulong * flush_ticks   = ctx->metrics.flush_ticks;
+  long    reserve_start = fd_tickcount();
+
   /* The offset is aligned because partition sizes are multiples of
      FD_SNAPIN_DIRECT_ALIGN (whole GiB), the snapin tiles are the only
      cold head writers during the load, and every reservation they make
@@ -1491,7 +1497,15 @@ writer_flush( fd_snapin_tile_t * ctx ) {
      into the accounts db cache instead. */
   ulong base_off = ctx->fast_boot.stream ? 0UL : fd_accdb_snapshot_reserve_write( ctx->accdb, padded, padded-used );
   FD_TEST( fd_ulong_is_aligned( base_off, FD_SNAPIN_DIRECT_ALIGN ) );
-  if( FD_LIKELY( !ctx->fast_boot.stream ) ) writer_pwrite( ctx, ctx->writer.buf, padded, base_off );
+  long write_start = fd_tickcount();
+  flush_ticks[ FD_METRICS_ENUM_SNAPIN_FLUSH_REGIME_V_DISK_RESERVE_IDX ] += (ulong)(write_start-reserve_start);
+  long insert_start = write_start;
+  if( FD_LIKELY( !ctx->fast_boot.stream ) ) {
+    writer_pwrite( ctx, ctx->writer.buf, padded, base_off );
+    insert_start = fd_tickcount();
+    flush_ticks[ FD_METRICS_ENUM_SNAPIN_FLUSH_REGIME_V_DISK_WRITE_IDX ] += (ulong)(insert_start-write_start);
+    fd_histf_sample( ctx->metrics.disk_write_duration, (ulong)(insert_start-write_start) );
+  }
 
   fd_accdb_fork_id_t          fork_id    = { .val = (ushort)ctx->load_fork };
   ushort                      stake_fork = FD_VOLATILE_CONST( ctx->shmem->stake_fork );
@@ -1504,7 +1518,8 @@ writer_flush( fd_snapin_tile_t * ctx ) {
   ulong file_offsets   [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
   uchar results        [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
   ulong replaced_slots [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
-  ulong buf_off = 0UL;
+  ulong buf_off     = 0UL;
+  long  stake_ticks = 0L;
 
   /* In fast boot, incrementals and full snapshots share the same fork. */
   int mode =   ctx->fast_boot.stream                 ? FD_ACCDB_SNAPSHOT_MODE_STREAM :
@@ -1535,6 +1550,9 @@ writer_flush( fd_snapin_tile_t * ctx ) {
                                                     data_lens, batch->executables+batch_off,
                                                     file_offsets, &accounts_ignored, &accounts_replaced,
                                                     &accounts_loaded, &replaced_lamports, &ignored_lamports, replaced_slots, results ) ) ) {
+      long flush_end = fd_tickcount();
+      flush_ticks[ FD_METRICS_ENUM_SNAPIN_FLUSH_REGIME_V_INDEX_INSERT_IDX     ] += (ulong)(flush_end-insert_start-stake_ticks);
+      flush_ticks[ FD_METRICS_ENUM_SNAPIN_FLUSH_REGIME_V_STAKE_DELEGATION_IDX ] += (ulong)stake_ticks;
       return 1;
     }
 
@@ -1561,7 +1579,9 @@ writer_flush( fd_snapin_tile_t * ctx ) {
 
       int replacing_full_entry = results[ i ]==FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS || ( !ctx->full && replaced_slots[ i ]<=ctx->full_slot );
       if( FD_UNLIKELY( replacing_full_entry || results[ i ]==FD_ACCDB_SNAPSHOT_WRITE_REPLACED ) ) {
+        stake_ticks -= fd_tickcount();
         fd_stake_delegations_fork_remove( ctx->stake_delegations, stake_fork, slots[ i ], pubkey, replacing_full_entry && !ctx->fast_boot.stream );
+        stake_ticks += fd_tickcount();
       }
     }
 
@@ -2390,6 +2410,8 @@ before_frag( fd_snapin_tile_t * ctx,
              ulong              in_idx,
              ulong              seq    FD_PARAM_UNUSED,
              ulong              sig ) {
+  if( FD_UNLIKELY( in_idx==ctx->genesis_in_idx ) ) return 0;
+
   /* A finished fast boot stream only waits for its SHUTDOWN. */
   if( FD_UNLIKELY( ctx->fast_boot.enabled && is_lead( ctx ) && ctx->lead.fast_boot.snapshot_finished &&
                    sig!=FD_SNAPSHOT_MSG_CTRL_SHUTDOWN ) ) return 1;
@@ -2401,8 +2423,9 @@ before_frag( fd_snapin_tile_t * ctx,
   }
 
   /* Hold NEXT and DONE until genesis is known so a pending manifest
-     can be verified and published (or rejected) before advancing. */
-  if( FD_UNLIKELY( ( sig==FD_SNAPSHOT_MSG_CTRL_NEXT || sig==FD_SNAPSHOT_MSG_CTRL_DONE ) &&
+     can be verified and published (or rejected) before advancing.  A
+     fast boot stream's CAUGHT_UP starts replay, so it is held too. */
+  if( FD_UNLIKELY( ( sig==FD_SNAPSHOT_MSG_CTRL_NEXT || sig==FD_SNAPSHOT_MSG_CTRL_DONE || sig==FD_SNAPSHOT_MSG_STREAM_CAUGHT_UP ) &&
                    ctx->genesis_in_idx!=ULONG_MAX && !ctx->lead.has_genesis ) ) return -1;
 
   if( FD_UNLIKELY( sig==FD_SNAPSHOT_MSG_CTRL_ERROR ) ) {
@@ -2631,7 +2654,7 @@ unprivileged_init( fd_topo_t const *      topo,
 
   for( ulong i=0UL; i<tile->in_cnt; i++ ) {
     fd_topo_link_t const * in_link = &topo->links[ tile->in_link_id[ i ] ];
-    FD_TEST( 0==strcmp( in_link->name, "snapdc_in" ) );
+    if( i<ctx->lane_cnt ) FD_TEST( 0==strcmp( in_link->name, "snapdc_in" ) );
     fd_topo_wksp_t const * in_wksp = &topo->workspaces[ topo->objs[ in_link->dcache_obj_id ].wksp_id ];
     ctx->in[ i ].wksp   = in_wksp->wksp;
     ctx->in[ i ].chunk0 = fd_dcache_compact_chunk0( ctx->in[ i ].wksp, in_link->dcache );

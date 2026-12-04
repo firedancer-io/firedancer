@@ -732,7 +732,7 @@ struct fd_accdb_shmem_private {
      set while T2 holds a batch of retired accounts / fork slots it
      will release to the pools once concurrent readers drain.  When
      done matches req and retiring is clear, T2 does not touch the
-     fork, acc or txn pools until the next request, or until a fast
+     fork, acc or chunk pools until the next request, or until a fast
      boot load is marked written. */
 
   fd_accdb_req_t  req  __attribute__((aligned(64)));
@@ -762,9 +762,9 @@ struct fd_accdb_shmem_private {
      (UINT_MAX when empty).  T2 moves them onto the stack above. */
   uint unlinked_head;
 
-  acc_pool_shmem_t  acc_pool [1];
-  fork_pool_shmem_t fork_pool[1];
-  txn_pool_shmem_t  txn_pool [1];
+  acc_pool_shmem_t   acc_pool  [1];
+  fork_pool_shmem_t  fork_pool [1];
+  chunk_pool_shmem_t chunk_pool[1];
 
   /* Track accounts modified since full snapshot.
 
