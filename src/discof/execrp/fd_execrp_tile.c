@@ -667,6 +667,7 @@ populate_allowed_fds( fd_topo_t const *      topo FD_PARAM_UNUSED,
 /* replay_execrp credits are returned per frag, so housekeeping only
    needs to keep up with the execrp_replay out link. */
 #define STEM_LAZY  (1000000UL)
+#define FD_SLEEP_LINGER_NS (25000L)
 
 #define STEM_CALLBACK_CONTEXT_TYPE  fd_execrp_tile_t
 #define STEM_CALLBACK_CONTEXT_ALIGN alignof(fd_execrp_tile_t)
