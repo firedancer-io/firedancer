@@ -2118,26 +2118,32 @@ test_stake_rewards_two_buffer_cache( void ) {
     parent_blockhash[i].ul[0] = i;
     fork_idx[i] = fd_stake_rewards_init(
         sr, &parent_blockhash[i], 100UL+i, 1U, 0U, 1UL );
+    if( i==2U ) {
+      /* Buffer acquisition is lazy, so both cached windows stay resident
+         until the first stored insert claims one. */
+      FD_TEST( fd_stake_rewards_window_lo( sr, fork_idx[0] )==0U );
+      FD_TEST( fd_stake_rewards_window_lo( sr, fork_idx[1] )==0U );
+    }
     fd_pubkey_t pubkey = { .ul={ i } };
     fd_stake_rewards_insert( sr, fork_idx[i], &pubkey, 10UL+i, 20UL+i, 0UL );
 
-    /* A construction buffer must coexist with a full resident cache. */
+    /* First stored insert evicts the oldest window and leaves the newer
+       cached window intact. */
     if( i==2U ) {
-      for( ushort j=0U; j<2U; j++ ) {
-        FD_TEST( fd_stake_rewards_window_lo( sr, fork_idx[j] )==0U );
-        fd_stake_rewards_iter_init( sr, fork_idx[j], 0U );
-        FD_TEST( !fd_stake_rewards_iter_done( sr ) );
-        fd_pubkey_t observed_pubkey;
-        ulong       observed_lamports;
-        ulong       observed_credits;
-        fd_stake_rewards_iter_ele( sr, fork_idx[j], &observed_pubkey,
-                                   &observed_lamports, &observed_credits, NULL );
-        FD_TEST( observed_pubkey.ul[0]==j );
-        FD_TEST( observed_lamports==10UL+j );
-        FD_TEST( observed_credits==20UL+j );
-        fd_stake_rewards_iter_next( sr, fork_idx[j] );
-        FD_TEST( fd_stake_rewards_iter_done( sr ) );
-      }
+      FD_TEST( fd_stake_rewards_window_lo( sr, fork_idx[0] )==UINT_MAX );
+      FD_TEST( fd_stake_rewards_window_lo( sr, fork_idx[1] )==0U );
+      fd_stake_rewards_iter_init( sr, fork_idx[1], 0U );
+      FD_TEST( !fd_stake_rewards_iter_done( sr ) );
+      fd_pubkey_t observed_pubkey;
+      ulong       observed_lamports;
+      ulong       observed_credits;
+      fd_stake_rewards_iter_ele( sr, fork_idx[1], &observed_pubkey,
+                                 &observed_lamports, &observed_credits, NULL );
+      FD_TEST( observed_pubkey.ul[0]==1UL );
+      FD_TEST( observed_lamports==11UL );
+      FD_TEST( observed_credits==21UL );
+      fd_stake_rewards_iter_next( sr, fork_idx[1] );
+      FD_TEST( fd_stake_rewards_iter_done( sr ) );
     }
 
     fd_stake_rewards_fini( sr, fork_idx[i] );
