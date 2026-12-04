@@ -644,6 +644,11 @@ struct fd_pack_private {
      transactions that come from bundles separately. */
   treap_t pending[1];
   treap_t pending_bundles[1];
+  /* bundle_scan_head is the first element of pending_bundles that is
+     not deferred for the current slot (see skip), so scheduling skips
+     the deferred prefix without walking it.  Members of a bundle share
+     skip, so it is the first member of a bundle or done. */
+  treap_rev_iter_t bundle_scan_head;
 
   /* Bundles that arrived before our leader rotation has started are
      stored in pre_rotation_bundles, one bundle per treap.
@@ -806,6 +811,19 @@ struct fd_pack_private {
 };
 
 typedef struct fd_pack_private fd_pack_t;
+
+/* fd_pack_bundle_skip_deferred returns an iterator to the first element
+   of pending_bundles at or after start, in reverse iteration order,
+   that is not deferred for the current slot.  If there is none,
+   treap_rev_iter_done returns non-zero for the returned iterator. */
+static inline treap_rev_iter_t
+fd_pack_bundle_skip_deferred( fd_pack_t const * pack,
+                              treap_rev_iter_t  start ) {
+  while( !treap_rev_iter_done( start ) && treap_rev_iter_ele_const( start, pack->pool )->skip==pack->compressed_slot_number ) {
+    start = treap_rev_iter_next( start, pack->pool );
+  }
+  return start;
+}
 
 FD_STATIC_ASSERT( offsetof(fd_pack_t, pending_txn_cnt)==FD_PACK_PENDING_TXN_CNT_OFF, txn_cnt_off );
 
@@ -1010,6 +1028,7 @@ fd_pack_new( void                   * mem,
                                                FD_MHIST_MAX( PACK, COST_PER_BLOCK_PCT       ) );
 
   pack->compressed_slot_number = (ushort)(FD_PACK_SKIP_CNT+1);
+  pack->bundle_scan_head       = treap_idx_null();
 
   pack->bitset_avail[ 0 ] = FD_PACK_BITSET_SLOWPATH;
   for( ulong i=0UL; i<FD_PACK_BITSET_MAX; i++ ) pack->bitset_avail[ i+1UL ] = (ushort)i;
@@ -2091,6 +2110,10 @@ insert_bundle_impl( fd_pack_t           * pack,
     expq_insert( pack->expiration_q, temp );
   }
 
+  /* A new bundle is not deferred.  Only an initializer bundle (ordinal
+     0) goes ahead of pending bundles, so otherwise it is the head only
+     if every pending bundle is deferred. */
+  if( FD_UNLIKELY( treap_rev_iter_done( pack->bundle_scan_head ) | !bundle_idx ) ) pack->bundle_scan_head = (treap_rev_iter_t)(bundle[ 0 ] - pack->pool);
 }
 
 /* insert_pre_rotation_bundle_impl is like insert_bundle_impl, but puts
@@ -2674,20 +2697,14 @@ fd_pack_try_schedule_bundle( fd_pack_t  * pack,
   if( FD_UNLIKELY( (state==FD_PACK_IB_STATE_PENDING) | (state==FD_PACK_IB_STATE_FAILED ) ) ) return TRY_BUNDLE_NO_READY_BUNDLES;
 
   fd_pack_ord_txn_t * pool    = pack->pool;
-  treap_t           * bundles = pack->pending_bundles;
 
   int require_ib;
   if( FD_UNLIKELY( state==FD_PACK_IB_STATE_NOT_INITIALIZED ) ) { require_ib = 1; }
   if( FD_LIKELY  ( state==FD_PACK_IB_STATE_READY           ) ) { require_ib = 0; }
 
-  treap_rev_iter_t _cur  = treap_rev_iter_init( bundles, pool );
-  ulong bundle_idx = ULONG_MAX;
-
   /* Skip any that we've marked as won't fit in this block */
-  while( FD_UNLIKELY( !treap_rev_iter_done( _cur ) && treap_rev_iter_ele( _cur, pool )->skip==pack->compressed_slot_number ) ) {
-    _cur = treap_rev_iter_next( _cur, pool );
-    pack->sched_results[ FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_WRITE_COST_DEFERRED_IDX ]++;
-  }
+  treap_rev_iter_t _cur  = pack->bundle_scan_head;
+  ulong bundle_idx = ULONG_MAX;
 
   /* If there are no normal bundles to run, then fall back to the
      pre-rotation treap. This is because fresh bundles usually don't
@@ -2882,6 +2899,7 @@ fd_pack_try_schedule_bundle( fd_pack_t  * pack,
         cur->skip = (ushort)(1+fd_ushort_min( (ushort)(pack->compressed_slot_number-1),
               (ushort)(fd_ushort_min( cur->skip, FD_PACK_SKIP_CNT )-2) ) );
       }
+      if( FD_LIKELY( pack->bundle_scan_head==_txn0 ) ) pack->bundle_scan_head = fd_pack_bundle_skip_deferred( pack, _txn0 );
     }
     return retval;
   }
@@ -2941,6 +2959,7 @@ fd_pack_try_schedule_bundle( fd_pack_t  * pack,
     trp_pool_idx_release( pack->pool, _cur );
     pack->pending_txn_cnt--;
   }
+  if( FD_LIKELY( pack->bundle_scan_head==_txn0 ) ) pack->bundle_scan_head = fd_pack_bundle_skip_deferred( pack, _end ); /* _txn0 was released */
 
 
   for( ulong i=0UL; i<bundle_temp_inserted_cnt; i++ ) {
@@ -3243,6 +3262,7 @@ fd_pack_end_block( fd_pack_t * pack ) {
   /* compressed_slot_number is > FD_PACK_SKIP_CNT, which means +1 is the
      max unless it overflows. */
   pack->compressed_slot_number = fd_ushort_max( (ushort)(pack->compressed_slot_number+1), (ushort)(FD_PACK_SKIP_CNT+1) );
+  pack->bundle_scan_head       = fd_pack_bundle_skip_deferred( pack, treap_rev_iter_init( pack->pending_bundles, pack->pool ) );
 
   FD_PACK_BITSET_CLEAR( pack->bitset_rw_in_use );
   FD_PACK_BITSET_CLEAR( pack->bitset_w_in_use  );
@@ -3317,6 +3337,7 @@ fd_pack_clear_all( fd_pack_t * pack ) {
   }
 
   pack->compressed_slot_number = (ushort)(FD_PACK_SKIP_CNT+1);
+  pack->bundle_scan_head       = treap_rev_iter_init( pack->pending_bundles, pack->pool );
 
   expq_remove_all( pack->expiration_q );
 
@@ -3489,6 +3510,8 @@ delete_transaction( fd_pack_t         * pack,
     noncemap_ele_remove_fast( pack->noncemap, containing, pack->pool );
   }
   expq_remove( pack->expiration_q, containing->expq_idx );
+  treap_rev_iter_t idx = (treap_rev_iter_t)(containing-pack->pool);
+  if( FD_UNLIKELY( pack->bundle_scan_head==idx ) ) pack->bundle_scan_head = fd_pack_bundle_skip_deferred( pack, treap_rev_iter_next( idx, pack->pool ) );
   if( FD_UNLIKELY( pre_rotation_bundle ) ) pre_rotation_bundle_remove( pack, pre_rotation_bundle, (ulong)(containing-pack->pool) );
   else                                     treap_ele_remove( root, containing, pack->pool );
   containing->root = FD_ORD_TXN_ROOT_FREE;
@@ -3728,6 +3751,7 @@ fd_pack_verify( fd_pack_t * pack,
   VERIFY_TEST( txn_cnt==pack->pending_txn_cnt, "txn_cnt" );
 
   VERIFY_TEST( total_references==0UL, "extra references in bitset mapping" );
+  VERIFY_TEST( pack->bundle_scan_head==fd_pack_bundle_skip_deferred( pack, treap_rev_iter_init( pack->pending_bundles, pool ) ), "bundle_scan_head" );
   ulong sig2txn_key_cnt = 0UL;
   for( sig2txn_iter_t iter = sig2txn_iter_init( pack->signature_map, pool );
       !sig2txn_iter_done( iter, pack->signature_map, pool );
