@@ -81,10 +81,12 @@
 #define FD_TXN_ACCT_ADDR_MAX_V0 (64UL)
 
 /* FD_TXN_ALT_ADDR_MAX: The (inclusive) maximum number of account
-   addresses a transaction can load from address lookup tables.  Only
-   V0 transactions have lookup tables, the fee payer is always a static
-   address, and the parser enforces acct_addr_cnt+addr_table_adtl_cnt
-   <= FD_TXN_ACCT_ADDR_MAX_V0, so this is one less than the V0 limit. */
+   addresses a transaction can load from address lookup tables.
+
+   Because only v0 transactions have ALTs and the fee payer is always
+   a static address, and the parser enforces that
+   acct_addr_cnt+addr_table_adtl_cnt <= FD_TXN_ACCT_ADDR_MAX_V0, this
+   is one less than FD_TXN_ACCT_ADDR_MAX_V0. */
 #define FD_TXN_ALT_ADDR_MAX (FD_TXN_ACCT_ADDR_MAX_V0-1UL)
 
 /* FD_TXN_ADDR_TABLE_LOOKUP_MAX: The (inclusive) maximum number of address
@@ -151,8 +153,10 @@
 /* BEGIN Agave limits */
 
 /* Maximum number of accounts that a transaction may lock. */
-#define MAX_TX_ACCOUNT_LOCKS_V0      (64UL)
 #define MAX_TX_ACCOUNT_LOCKS         (96UL)
+/* Maximum number of accounts that a v0 or legacy transaction may
+   lock. */
+#define MAX_TX_ACCOUNT_LOCKS_V0      (64UL)
 
 /* In the FD runtime, we've sized things assuming up to
    MAX_TX_ACCOUNT_LOCKS accounts per transaction. We rely on the txn
