@@ -244,6 +244,7 @@ fd_rsa_public_op( fd_rsa_pubkey_t const * key,
     }
   }
   bignum_demont( k, tmp, acc, key->n );
+  fd_msan_unpoison( tmp, k*sizeof(ulong) );
   fd_rsa_limbs_to_be( em, key->n_sz, tmp );
   return 1;
 }

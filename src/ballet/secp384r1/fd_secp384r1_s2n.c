@@ -55,6 +55,7 @@ fd_secp384r1_scalar_mul( fd_secp384r1_scalar_t *       r,
   ulong t[ 12 ];
   bignum_mul_6_12( t, (ulong *)a->limbs, (ulong *)b->limbs );
   bignum_mod_n384( r->limbs, 12, t );
+  fd_msan_unpoison( r->limbs, 48UL );
   return r;
 }
 
@@ -63,6 +64,7 @@ fd_secp384r1_scalar_inv( fd_secp384r1_scalar_t       * r,
                          fd_secp384r1_scalar_t const * a ) {
   ulong t[ 18 ];
   bignum_modinv( 6, r->limbs, (ulong *)a->limbs, (ulong *)fd_secp384r1_const_n[0].limbs, t );
+  fd_msan_unpoison( r->limbs, 48UL );
   return r;
 }
 
@@ -194,6 +196,8 @@ fd_secp384r1_fp_sqrt( fd_secp384r1_fp_t *       r,
 
   /* Verify: t0^2 == a */
   bignum_montsqr_p384( t1, t0 );
+  fd_msan_unpoison( t0, 48UL );
+  fd_msan_unpoison( t1, 48UL );
   if( FD_UNLIKELY( !fd_uint384_eq( (fd_uint384_t const *)t1, a ) ) )
     return NULL;
 
@@ -219,6 +223,8 @@ fd_secp384r1_point_validate_uncompressed( uchar const in[ 97 ] ) {
   bignum_add_p384    ( rhs->limbs, rhs->limbs, (ulong *)fd_secp384r1_const_a_mont[0].limbs );
   bignum_montmul_p384( rhs->limbs, rhs->limbs, x->limbs );
   bignum_add_p384    ( rhs->limbs, rhs->limbs, (ulong *)fd_secp384r1_const_b_mont[0].limbs );
+  fd_msan_unpoison( lhs->limbs, 48UL );
+  fd_msan_unpoison( rhs->limbs, 48UL );
   return fd_uint384_eq( lhs, rhs );
 }
 
@@ -241,11 +247,13 @@ fd_secp384r1_point_frombytes( fd_secp384r1_point_t * r,
   bignum_add_p384    ( y2->limbs, y2->limbs, (ulong *)fd_secp384r1_const_a_mont[0].limbs );
   bignum_montmul_p384( y2->limbs, y2->limbs, r->x->limbs );
   bignum_add_p384    ( y2->limbs, y2->limbs, (ulong *)fd_secp384r1_const_b_mont[0].limbs );
+  fd_msan_unpoison( y2->limbs, 48UL );
 
   if( FD_UNLIKELY( !fd_secp384r1_fp_sqrt( r->y, y2 ) ) )
     return NULL;
 
   bignum_demont_p384( demont_y->limbs, r->y->limbs );
+  fd_msan_unpoison( demont_y->limbs, 48UL );
   ulong cond = (demont_y->limbs[0] % 2) != (sgn == 3U);
   bignum_optneg_p384( r->y->limbs, cond, r->y->limbs );
 
@@ -266,6 +274,7 @@ fd_secp384r1_point_eq_x( fd_secp384r1_point_t const *  p,
   bignum_montmul_p384( affine_x->limbs, affine_x->limbs, (ulong *)p->x->limbs );
   bignum_demont_p384( affine_x->limbs, affine_x->limbs );
   bignum_mod_n384_6 ( affine_x->limbs, affine_x->limbs );
+  fd_msan_unpoison( affine_x->limbs, 48UL );
 
   if( FD_LIKELY( fd_uint384_eq( r, (fd_uint384_t const *)affine_x ) ) )
     return FD_SECP384R1_SUCCESS;
@@ -290,6 +299,8 @@ fd_secp384r1_point_eq( fd_secp384r1_point_t const * a,
   /* Compare X1*Z2^2 and X2*Z1^2. */
   bignum_montmul_p384( lhs->limbs, a->x->limbs, z2z2->limbs );
   bignum_montmul_p384( rhs->limbs, b,           z1z1->limbs );
+  fd_msan_unpoison( lhs->limbs, 48UL );
+  fd_msan_unpoison( rhs->limbs, 48UL );
   if( FD_LIKELY( !fd_uint384_eq( lhs, rhs ) ) ) return 0;
 
   /* Compare Y1*Z2^3 and Y2*Z1^3. */
@@ -308,9 +319,11 @@ fd_secp384r1_double_scalar_mul_base( fd_secp384r1_point_t        * r,
   /* u1*G */
   ulong u1G[18];
   p384_montjscalarmul( u1G, (ulong *)u1->limbs, fd_secp384r1_const_g_mont );
+  fd_msan_unpoison( u1G, 144UL );
 
   /* u2*A */
   p384_montjscalarmul( (ulong *)r, (ulong *)u2->limbs, (ulong const *)a );
+  fd_msan_unpoison( r, sizeof(fd_secp384r1_point_t) );
 
   /* u1*G + u2*A */
   if( FD_UNLIKELY( fd_secp384r1_point_eq( r, u1G ) ) ) {
