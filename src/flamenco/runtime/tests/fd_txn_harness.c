@@ -79,8 +79,7 @@ fd_solfuzz_pb_txn_ctx_create( fd_solfuzz_runner_t *              runner,
   /* Features */
   FD_TEST( txn_bank->has_features );
   fd_exec_test_feature_set_t const * feature_set = &txn_bank->features;
-  fd_features_t * features_bm = fd_features_store_root( fd_bank_features( runner->bank ) );
-  FD_TEST( fd_solfuzz_pb_restore_features( features_bm, feature_set ) );
+  FD_TEST( fd_solfuzz_pb_restore_bank_features( runner->bank, feature_set ) );
 
   /* Load account states into accdb (note this is different from the account keys):
     Account state = accounts to populate Funk

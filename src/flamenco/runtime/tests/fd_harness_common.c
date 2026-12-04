@@ -108,6 +108,18 @@ fd_solfuzz_pb_restore_features( fd_features_t *                    features,
   return 1;
 }
 
+int
+fd_solfuzz_pb_restore_bank_features( fd_bank_t *                        bank,
+                                     fd_exec_test_feature_set_t const * feature_set ) {
+  fd_features_store_t * store = fd_bank_features( bank );
+  fd_bank_t *           root  = fd_banks_root( fd_bank_get_banks( bank ) );
+  FD_TEST( bank->parent_idx==root->idx );
+  fd_features_store_release( store, bank->features_fork_id );
+  bank->features_fork_id = root->features_fork_id;
+  fd_features_store_acquire( store, bank->features_fork_id );
+  return fd_solfuzz_pb_restore_features( fd_features_store_root( store ), feature_set );
+}
+
 void
 fd_solfuzz_handle_cu_exhaustion( ulong                       cu_avail,
                                  int                         has_err,

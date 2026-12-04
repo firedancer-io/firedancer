@@ -70,6 +70,13 @@ int
 fd_solfuzz_pb_restore_features( fd_features_t *                    features,
                                 fd_exec_test_feature_set_t const * feature_set );
 
+/* Restores the fixture's feature set on the root and shares it with
+   its sole child, the execution bank.  Fails if a passed-in feature is
+   unknown / not supported. */
+int
+fd_solfuzz_pb_restore_bank_features( fd_bank_t *                        bank,
+                                     fd_exec_test_feature_set_t const * feature_set );
+
 /* Due to how Firedancer's VM CU accounting works, when execution
    fails with the CU meter exhausted, we cannot compare the data
    region of the accounts with Agave. This function clears the

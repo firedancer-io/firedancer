@@ -61,6 +61,15 @@ fork_query( fd_blockhashes_store_t const * store,
   return pool + fork_idx;
 }
 
+static inline void
+cache_drop( fd_blockhashes_store_t * store,
+            fork_t *                 f ) {
+  cache_ent_t * ent = cache( store ) + f->cache_idx;
+  ent->fork_idx = ULONG_MAX;
+  ent->lru      = 0UL;
+  f->cache_idx  = USHORT_MAX;
+}
+
 /* cache_evict frees the least recently used unpinned cache entry and
    assigns it to fork_idx.  Nothing is written out on eviction because
    any fork's queue can be reconstructed from the rooted queue and
@@ -133,17 +142,6 @@ cache_materialize( fd_blockhashes_store_t const * store,
     info->lamports_per_signature = f->entry.lamports_per_signature;
     info->hash_index             = f->entry.hash_index;
   }
-}
-
-static cache_ent_t *
-cache_get( fd_blockhashes_store_t * store,
-           ulong                    fork_idx ) {
-  fork_t * f = fork_query( store, fork_idx );
-  if( f->cache_idx!=USHORT_MAX ) return cache( store ) + f->cache_idx;
-
-  cache_ent_t * ent = cache_evict( store, fork_idx );
-  cache_materialize( store, fork_idx, ent->bhq );
-  return ent;
 }
 
 ulong
@@ -296,7 +294,9 @@ fd_blockhashes_store_new_fork( fd_blockhashes_store_t * store,
 void
 fd_blockhashes_store_advance_root( fd_blockhashes_store_t * store,
                                    ushort                   new_root_fork_id ) {
-  FD_CHECK_CRIT( !store->root_pin_cnt, "invariant violation: advancing root while root blockhashes is pinned" );
+  FD_CHECK_CRIT( !store->root_pin_cnt &&
+                 fork_query( store, (ulong)store->root_fork_id )->cache_idx==USHORT_MAX,
+                 "invariant violation: advancing root while root blockhashes is pinned" );
   fork_t * new_root = fork_query( store, (ulong)new_root_fork_id );
   FD_CHECK_CRIT( new_root->parent==store->root_fork_id, "invariant violation: advancing root to non-child blockhashes fork" );
 
@@ -313,13 +313,8 @@ fd_blockhashes_store_advance_root( fd_blockhashes_store_t * store,
   /* If the new root occupies an unpinned cache slot, drop the duplicate
      copy now that store->root holds the identical queue.  If it is
      pinned (e.g. by snapmk), keep the cache slot alive until unpin. */
-  if( new_root->cache_idx!=USHORT_MAX ) {
-    cache_ent_t * ent = cache( store ) + new_root->cache_idx;
-    if( !ent->pin_cnt ) {
-      ent->fork_idx       = ULONG_MAX;
-      ent->lru            = 0UL;
-      new_root->cache_idx = USHORT_MAX;
-    }
+  if( new_root->cache_idx!=USHORT_MAX && !cache( store )[ new_root->cache_idx ].pin_cnt ) {
+    cache_drop( store, new_root );
   }
 }
 
@@ -329,11 +324,9 @@ fd_blockhashes_store_release( fd_blockhashes_store_t * store,
   FD_CHECK_CRIT( fork_id!=store->root_fork_id, "invariant violation: releasing root blockhashes fork" );
   fork_t * f = fork_query( store, (ulong)fork_id );
   if( f->cache_idx!=USHORT_MAX ) {
-    cache_ent_t * ent = cache( store ) + f->cache_idx;
-    FD_CHECK_CRIT( !ent->pin_cnt, "invariant violation: releasing a pinned blockhashes queue" );
-    ent->fork_idx = ULONG_MAX;
-    ent->lru      = 0UL;
-    f->cache_idx  = USHORT_MAX;
+    FD_CHECK_CRIT( !cache( store )[ f->cache_idx ].pin_cnt,
+                   "invariant violation: releasing a pinned blockhashes queue" );
+    cache_drop( store, f );
   }
   f->parent    = USHORT_MAX;
   f->has_entry = 0;
@@ -357,6 +350,11 @@ fd_blockhashes_store_push_new( fd_blockhashes_store_t * store,
   fork_t * f = fork_query( store, (ulong)fork_id );
 
   if( FD_UNLIKELY( fork_id==store->root_fork_id ) ) {
+    FD_CHECK_CRIT( !store->root_pin_cnt, "invariant violation: pushing to pinned root blockhashes" );
+    if( FD_UNLIKELY( f->cache_idx!=USHORT_MAX ) ) {
+      FD_CHECK_CRIT( !cache( store )[ f->cache_idx ].pin_cnt,
+                     "invariant violation: pushing to pinned blockhashes queue" );
+    }
     fd_blockhash_info_t * info = fd_blockhashes_push_new( store->root, hash );
     info->lamports_per_signature = lamports_per_signature;
     if( FD_UNLIKELY( f->cache_idx!=USHORT_MAX ) ) {
@@ -369,8 +367,9 @@ fd_blockhashes_store_push_new( fd_blockhashes_store_t * store,
 
   FD_CHECK_CRIT( !f->has_entry, "invariant violation: blockhash already registered for fork" );
   if( FD_LIKELY( f->cache_idx!=USHORT_MAX ) ) {
-    fd_blockhashes_t *    bhq  = cache( store )[ f->cache_idx ].bhq;
-    fd_blockhash_info_t * info = fd_blockhashes_push_new( bhq, hash );
+    cache_ent_t * ent = cache( store ) + f->cache_idx;
+    FD_CHECK_CRIT( !ent->pin_cnt, "invariant violation: pushing to pinned blockhashes queue" );
+    fd_blockhash_info_t * info = fd_blockhashes_push_new( ent->bhq, hash );
     info->lamports_per_signature = lamports_per_signature;
     f->entry     = *info;
     f->has_entry = 1;
@@ -392,18 +391,17 @@ fd_blockhashes_store_push_new( fd_blockhashes_store_t * store,
 fd_blockhashes_t const *
 fd_blockhashes_store_pin( fd_blockhashes_store_t * store,
                           ushort                   fork_id ) {
-  fork_t * f = fork_query( store, (ulong)fork_id );
+  fork_t *      f = fork_query( store, (ulong)fork_id );
+  cache_ent_t * ent;
   if( f->cache_idx!=USHORT_MAX ) {
-    cache_ent_t * ent = cache( store ) + f->cache_idx;
-    ent->pin_cnt++;
-    ent->lru = ++store->lru;
-    return ent->bhq;
-  }
-  if( fork_id==store->root_fork_id ) {
+    ent = cache( store ) + f->cache_idx;
+  } else if( fork_id==store->root_fork_id ) {
     store->root_pin_cnt++;
     return store->root;
+  } else {
+    ent = cache_evict( store, (ulong)fork_id );
+    cache_materialize( store, (ulong)fork_id, ent->bhq );
   }
-  cache_ent_t * ent = cache_get( store, (ulong)fork_id );
   ent->pin_cnt++;
   ent->lru = ++store->lru;
   return ent->bhq;
@@ -418,9 +416,7 @@ fd_blockhashes_store_unpin( fd_blockhashes_store_t * store,
     FD_CHECK_CRIT( ent->pin_cnt, "invariant violation: unpinning an unpinned blockhashes queue" );
     ent->pin_cnt--;
     if( FD_UNLIKELY( fork_id==store->root_fork_id && !ent->pin_cnt ) ) {
-      ent->fork_idx = ULONG_MAX;
-      ent->lru      = 0UL;
-      f->cache_idx  = USHORT_MAX;
+      cache_drop( store, f );
     }
     return;
   }
@@ -460,11 +456,9 @@ fd_blockhashes_store_clear_fork( fd_blockhashes_store_t * store,
   if( fork_id==store->root_fork_id ) {
     FD_CHECK_CRIT( !store->root_pin_cnt, "invariant violation: clearing pinned root blockhashes" );
     if( f->cache_idx!=USHORT_MAX ) {
-      cache_ent_t * ent = cache( store ) + f->cache_idx;
-      FD_CHECK_CRIT( !ent->pin_cnt, "invariant violation: clearing pinned blockhashes queue" );
-      ent->fork_idx = ULONG_MAX;
-      ent->lru      = 0UL;
-      f->cache_idx  = USHORT_MAX;
+      FD_CHECK_CRIT( !cache( store )[ f->cache_idx ].pin_cnt,
+                     "invariant violation: clearing pinned blockhashes queue" );
+      cache_drop( store, f );
     }
     fd_blockhashes_init( store->root, store->seed );
     return;
@@ -472,14 +466,13 @@ fd_blockhashes_store_clear_fork( fd_blockhashes_store_t * store,
 
   f->parent    = USHORT_MAX;
   f->has_entry = 0;
+  cache_ent_t * ent;
   if( f->cache_idx!=USHORT_MAX ) {
-    cache_ent_t * ent = cache( store ) + f->cache_idx;
+    ent = cache( store ) + f->cache_idx;
     FD_CHECK_CRIT( !ent->pin_cnt, "invariant violation: clearing pinned blockhashes queue" );
-    fd_blockhashes_init( ent->bhq, store->seed );
-    ent->lru = ++store->lru;
   } else {
-    cache_ent_t * ent = cache_evict( store, (ulong)fork_id );
-    fd_blockhashes_init( ent->bhq, store->seed );
-    ent->lru = ++store->lru;
+    ent = cache_evict( store, (ulong)fork_id );
   }
+  fd_blockhashes_init( ent->bhq, store->root->seed );
+  ent->lru = ++store->lru;
 }

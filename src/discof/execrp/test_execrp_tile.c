@@ -94,6 +94,8 @@ test_env_create( void ) {
   fd_svm_mini_params_t params[1];
   fd_svm_mini_params_default( params );
   ulong root_idx = fd_svm_mini_reset( env->mini, params );
+  fd_bank_t * root_bank = fd_svm_mini_bank( env->mini, root_idx );
+  fd_blockhash_deq_peek_tail( fd_blockhashes_store_root( fd_bank_blockhashes( root_bank ) )->d.deque )->lamports_per_signature = 5000UL;
   env->bank_idx = fd_svm_mini_attach_child( env->mini, root_idx, 2UL );
 
   fd_topob_new( topo, "execrp" );
@@ -994,10 +996,6 @@ FD_UNIT_TEST( execrp_simple_ok ) {
   ulong const transfer        = 1234567UL;
   ulong const fee             = 5000UL;
 
-  fd_blockhash_info_t * blockhash_info = (fd_blockhash_info_t *)fd_blockhashes_store_peek_last( fd_bank_blockhashes( bank ), bank->blockhashes_fork_id );
-  FD_TEST( blockhash_info );
-  blockhash_info->lamports_per_signature = fee;
-
   test_fund_account( env, &fee_payer, payer_start );
   test_fund_account( env, &recipient, recipient_start );
 
@@ -1108,10 +1106,6 @@ FD_UNIT_TEST( execrp_simple_error ) {
   ulong const fee             = 5000UL;
   ulong const transfer        = payer_start;
 
-  fd_blockhash_info_t * blockhash_info = (fd_blockhash_info_t *)fd_blockhashes_store_peek_last( fd_bank_blockhashes( bank ), bank->blockhashes_fork_id );
-  FD_TEST( blockhash_info );
-  blockhash_info->lamports_per_signature = fee;
-
   test_fund_account( env, &fee_payer, payer_start );
   test_fund_account( env, &recipient, recipient_start );
 
@@ -1139,10 +1133,6 @@ FD_UNIT_TEST( execrp_simple_fees_only ) {
   fd_pubkey_t missing_program = { .ul = { 0x7272UL } };
   ulong const payer_start = 1000000UL;
   ulong const fee         = 5000UL;
-
-  fd_blockhash_info_t * blockhash_info = (fd_blockhash_info_t *)fd_blockhashes_store_peek_last( fd_bank_blockhashes( bank ), bank->blockhashes_fork_id );
-  FD_TEST( blockhash_info );
-  blockhash_info->lamports_per_signature = fee;
 
   test_fund_account( env, &fee_payer, payer_start );
 

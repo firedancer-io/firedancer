@@ -382,7 +382,7 @@ struct fd_banks {
   ulong magic;                       /* ==FD_BANKS_MAGIC */
   int   report_runtime_diffs;        /* telemetry: emit the runtime events; report_runtime_diffs flag */
   ulong max_total_banks;             /* Maximum number of banks */
-  ulong cache_cnt;                   /* In-memory entries of each disk backed per-fork store */
+  ulong cache_cnt;                   /* In-memory cache entries per cached per-fork store */
   ulong max_stake_accounts;          /* Maximum number of stake accounts */
   ulong max_vote_accounts;           /* Maximum number of vote accounts */
   ulong root_idx;                    /* root idx */
@@ -741,8 +741,9 @@ fd_banks_can_start_bank( fd_banks_t * banks );
    testing and fuzzing.  WARNING: This should NOT be used in production.
 
    Clears bank->f and restores its migration-slot sentinel.  Resets
-   LtHash and vote-stakes state, renews cost-tracker and epoch-credits
-   forks, and releases stake rewards.  Does not copy parent fields. */
+   LtHash, vote-stakes, blockhashes, and features state, renews
+   cost-tracker and epoch-credits forks, and releases stake rewards.
+   Does not copy parent fields. */
 
 void
 fd_banks_clear_bank( fd_banks_t * banks,

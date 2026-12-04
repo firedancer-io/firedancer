@@ -19,7 +19,7 @@ fd_solfuzz_pb_cost_run( fd_solfuzz_runner_t * runner,
 
   fd_banks_clear_bank( runner->banks, runner->bank );
   runner->bank->f.slot = 1UL;
-  FD_TEST( fd_solfuzz_pb_restore_features( fd_features_store_root( fd_bank_features( runner->bank ) ), &input->features ) );
+  FD_TEST( fd_solfuzz_pb_restore_bank_features( runner->bank, &input->features ) );
 
   fd_txn_p_t * txn_p = fd_spad_alloc( runner->spad, alignof(fd_txn_p_t), sizeof(fd_txn_p_t) );
   ulong txn_sz = fd_solfuzz_pb_txn_serialize( txn_p->payload, &input->tx );

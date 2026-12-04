@@ -201,6 +201,52 @@ test_clear_and_toggle( void ) {
   free( mem );
 }
 
+/* Repeated clears on a minimal 2-bank pool reuse the unshared child
+   fork in place, toggling back to FD_FEATURE_DISABLED on a detached
+   fork updates in place, and a no-op apply on an uncached fork does
+   not evict when all cache slots are pinned. */
+
+static void
+test_clear_inplace_and_noop_apply( void ) {
+  void * mem;
+  fd_features_store_t * store = store_create( &mem, 2UL, 1UL );
+
+  ushort root = fd_features_store_init_root( store );
+  fd_features_store_root( store )->f[ 0 ] = 10UL;
+
+  fd_features_store_acquire( store, root );
+  ushort child = fd_features_store_clear_fork( store, root );
+  FD_TEST( child!=root );
+  FD_TEST( fd_features_store_get( store, child, 0UL )==FD_FEATURE_DISABLED );
+
+  /* Set and toggle back to disabled in place on detached fork. */
+  FD_TEST( fd_features_store_set( store, child, 3UL, 0UL                 )==child );
+  FD_TEST( fd_features_store_set( store, child, 3UL, FD_FEATURE_DISABLED )==child );
+  FD_TEST( fd_features_store_get( store, child, 3UL )==FD_FEATURE_DISABLED );
+
+  /* Clearing the unshared child repeatedly must reuse child in place. */
+  for( ulong i=0UL; i<4UL; i++ ) {
+    FD_TEST( fd_features_store_clear_fork( store, child )==child );
+  }
+
+  /* No-op apply on an uncached fork must not evict when all cache
+     slots are pinned. */
+  fd_features_store_acquire( store, root );
+  ushort other = fd_features_store_set( store, root, 1UL, 50UL );
+  fd_features_t expected[1];
+  fd_features_t const * other_ptr = fd_features_store_read( store, other, expected );
+  if( other_ptr!=expected ) fd_memcpy( expected, other_ptr, sizeof(fd_features_t) );
+
+  fd_features_t const * pinned_child = fd_features_store_pin( store, child );
+  FD_TEST( fd_features_store_apply( store, other, expected )==other );
+  FD_TEST( fd_features_store_peek( store, child )==pinned_child );
+  fd_features_store_unpin( store, child );
+
+  fd_features_store_release( store, other );
+  fd_features_store_release( store, child );
+  free( mem );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -210,6 +256,7 @@ main( int     argc,
   test_share_diverge_and_evict();
   test_advance_root_and_multi_slot_apply();
   test_clear_and_toggle();
+  test_clear_inplace_and_noop_apply();
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

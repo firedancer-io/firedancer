@@ -70,6 +70,15 @@ mask_is_zero( ulong const mask[ FD_FEATURES_MASK_WORDS ] ) {
   return !acc;
 }
 
+static inline void
+cache_drop( fd_features_store_t * store,
+            fork_t *              f ) {
+  cache_ent_t * ent = cache( store ) + f->cache_idx;
+  ent->fork_idx = ULONG_MAX;
+  ent->lru      = 0UL;
+  f->cache_idx  = USHORT_MAX;
+}
+
 /* cache_evict frees the least recently used unpinned cache entry and
    assigns it to fork_idx. */
 
@@ -100,6 +109,7 @@ static void
 fill_remaining( fd_features_t *       dst,
                 fd_features_t const * src,
                 ulong const           seen[ FD_FEATURES_MASK_WORDS ] ) {
+  if( dst==src ) return;
   if( FD_LIKELY( mask_is_zero( seen ) ) ) {
     if( src ) fd_memcpy( dst, src, sizeof(fd_features_t) );
     else      fd_features_disable_all( dst );
@@ -158,17 +168,6 @@ cache_materialize( fd_features_store_t const * store,
   }
 }
 
-static cache_ent_t *
-cache_get( fd_features_store_t * store,
-           ulong                 fork_idx ) {
-  fork_t * f = fork_query( store, fork_idx );
-  if( f->cache_idx!=USHORT_MAX ) return cache( store ) + f->cache_idx;
-
-  cache_ent_t * ent = cache_evict( store, fork_idx );
-  cache_materialize( store, fork_idx, ent->features );
-  return ent;
-}
-
 static ushort
 fork_alloc_child( fd_features_store_t * store,
                   ushort                parent_fork_id,
@@ -201,11 +200,12 @@ ulong
 fd_features_store_footprint( ulong max_live_slots,
                              ulong cache_cnt ) {
   if( FD_UNLIKELY( !max_live_slots || max_live_slots>=USHORT_MAX || !cache_cnt ) ) return 0UL;
-  cache_cnt = fd_ulong_min( cache_cnt, max_live_slots );
+  ulong fork_max = fd_ulong_max( max_live_slots, 4UL );
+  cache_cnt      = fd_ulong_min( cache_cnt, max_live_slots );
 
   ulong l = FD_LAYOUT_INIT;
   l = FD_LAYOUT_APPEND( l, FD_FEATURES_STORE_ALIGN, sizeof(fd_features_store_t)       );
-  l = FD_LAYOUT_APPEND( l, fork_pool_align(),       fork_pool_footprint( max_live_slots ) );
+  l = FD_LAYOUT_APPEND( l, fork_pool_align(),       fork_pool_footprint( fork_max )   );
   l = FD_LAYOUT_APPEND( l, alignof(cache_ent_t),    sizeof(cache_ent_t)*cache_cnt     );
   return FD_LAYOUT_FINI( l, FD_FEATURES_STORE_ALIGN );
 }
@@ -229,15 +229,16 @@ fd_features_store_new( void * shmem,
     return NULL;
   }
 
-  cache_cnt = fd_ulong_min( cache_cnt, max_live_slots );
+  ulong fork_max = fd_ulong_max( max_live_slots, 4UL );
+  cache_cnt      = fd_ulong_min( cache_cnt, max_live_slots );
 
   FD_SCRATCH_ALLOC_INIT( l, shmem );
   fd_features_store_t * store     = FD_SCRATCH_ALLOC_APPEND( l, FD_FEATURES_STORE_ALIGN, sizeof(fd_features_store_t)       );
-  void *                fork_mem  = FD_SCRATCH_ALLOC_APPEND( l, fork_pool_align(),       fork_pool_footprint( max_live_slots ) );
+  void *                fork_mem  = FD_SCRATCH_ALLOC_APPEND( l, fork_pool_align(),       fork_pool_footprint( fork_max )   );
   cache_ent_t *         cache_mem = FD_SCRATCH_ALLOC_APPEND( l, alignof(cache_ent_t),    sizeof(cache_ent_t)*cache_cnt     );
   FD_SCRATCH_ALLOC_FINI( l, FD_FEATURES_STORE_ALIGN );
 
-  fork_t * pool = fork_pool_join( fork_pool_new( fork_mem, max_live_slots ) );
+  fork_t * pool = fork_pool_join( fork_pool_new( fork_mem, fork_max ) );
   if( FD_UNLIKELY( !pool ) ) {
     FD_LOG_WARNING(( "failed to create features fork pool" ));
     return NULL;
@@ -328,14 +329,14 @@ fd_features_store_advance_root( fd_features_store_t * store,
                                 ushort                new_root_fork_id ) {
   if( FD_LIKELY( new_root_fork_id==store->root_fork_id ) ) return;
 
-  FD_CHECK_CRIT( !store->root_pin_cnt, "invariant violation: advancing root while root features is pinned" );
+  FD_CHECK_CRIT( !store->root_pin_cnt &&
+                 fork_query( store, (ulong)store->root_fork_id )->cache_idx==USHORT_MAX,
+                 "invariant violation: advancing root while root features is pinned" );
 
   /* Materialize new_root directly into store->root (handling both a
      single-hop child and any multi-hop chain created by multiple
      feature updates on the same bank). */
-  fd_features_t next_root[1];
-  cache_materialize( store, (ulong)new_root_fork_id, next_root );
-  fd_memcpy( store->root, next_root, sizeof(fd_features_t) );
+  cache_materialize( store, (ulong)new_root_fork_id, store->root );
 
   fork_t * new_root   = fork_query( store, (ulong)new_root_fork_id );
   ushort   old_parent = new_root->parent;
@@ -344,13 +345,8 @@ fd_features_store_advance_root( fd_features_store_t * store,
   fd_memset( new_root->set_mask, 0, sizeof(new_root->set_mask) );
   store->root_fork_id = new_root_fork_id;
 
-  if( new_root->cache_idx!=USHORT_MAX ) {
-    cache_ent_t * ent = cache( store ) + new_root->cache_idx;
-    if( !ent->pin_cnt ) {
-      ent->fork_idx       = ULONG_MAX;
-      ent->lru            = 0UL;
-      new_root->cache_idx = USHORT_MAX;
-    }
+  if( new_root->cache_idx!=USHORT_MAX && !cache( store )[ new_root->cache_idx ].pin_cnt ) {
+    cache_drop( store, new_root );
   }
 
   if( old_parent!=USHORT_MAX ) fd_features_store_release( store, old_parent );
@@ -368,11 +364,9 @@ fd_features_store_release( fd_features_store_t * store,
 
     FD_CHECK_CRIT( cur!=(ulong)store->root_fork_id, "invariant violation: releasing root features fork" );
     if( f->cache_idx!=USHORT_MAX ) {
-      cache_ent_t * ent = cache( store ) + f->cache_idx;
-      FD_CHECK_CRIT( !ent->pin_cnt, "invariant violation: releasing a pinned features cache entry" );
-      ent->fork_idx = ULONG_MAX;
-      ent->lru      = 0UL;
-      f->cache_idx  = USHORT_MAX;
+      FD_CHECK_CRIT( !cache( store )[ f->cache_idx ].pin_cnt,
+                     "invariant violation: releasing a pinned features cache entry" );
+      cache_drop( store, f );
     }
     ushort parent = f->parent;
     f->parent     = USHORT_MAX;
@@ -396,11 +390,8 @@ fd_features_store_apply( fd_features_store_t * store,
                          ushort                fork_id,
                          fd_features_t const * next ) {
   fd_features_t cur[1];
-  fd_features_t const * cur_ptr = fd_features_store_pin( store, fork_id );
-  fd_memcpy( cur, cur_ptr, sizeof(fd_features_t) );
-  fd_features_store_unpin( store, fork_id );
-
-  if( FD_LIKELY( !memcmp( cur, next, sizeof(fd_features_t) ) ) ) return fork_id;
+  fd_features_t const * cur_ptr = fd_features_store_read( store, fork_id, cur );
+  if( FD_LIKELY( !memcmp( cur_ptr, next, sizeof(fd_features_t) ) ) ) return fork_id;
 
   fork_t * f = fork_query( store, (ulong)fork_id );
 
@@ -410,6 +401,8 @@ fd_features_store_apply( fd_features_store_t * store,
     fd_memcpy( store->root, next, sizeof(fd_features_t) );
     return fork_id;
   }
+
+  if( cur_ptr!=cur ) fd_memcpy( cur, cur_ptr, sizeof(fd_features_t) );
 
   /* Group changed feature indices by their new activation_slot.  In
      production all changes on a single bank share one slot (either
@@ -478,10 +471,12 @@ fd_features_store_set( fd_features_store_t * store,
      or is resetting a bit back to its parent's value, update in place. */
   if( fork_id!=store->root_fork_id && f->refcnt==1U &&
       (f->cache_idx==USHORT_MAX || !cache( store )[ f->cache_idx ].pin_cnt) ) {
-    ulong w   = feature_idx >> 6;
-    ulong bit = 1UL << (feature_idx & 63UL);
-    if( (f->set_mask[ w ] & bit) && f->parent!=USHORT_MAX &&
-        fd_features_store_get( store, f->parent, feature_idx )==activation_slot ) {
+    ulong w          = feature_idx >> 6;
+    ulong bit        = 1UL << (feature_idx & 63UL);
+    ulong parent_val = (f->parent!=USHORT_MAX)
+                     ? fd_features_store_get( store, f->parent, feature_idx )
+                     : FD_FEATURE_DISABLED;
+    if( (f->set_mask[ w ] & bit) && parent_val==activation_slot ) {
       f->set_mask[ w ] &= ~bit;
       if( f->cache_idx!=USHORT_MAX ) {
         cache( store )[ f->cache_idx ].features->f[ feature_idx ] = activation_slot;
@@ -512,18 +507,17 @@ fd_features_store_set( fd_features_store_t * store,
 fd_features_t const *
 fd_features_store_pin( fd_features_store_t * store,
                        ushort                fork_id ) {
-  fork_t * f = fork_query( store, (ulong)fork_id );
+  fork_t *      f = fork_query( store, (ulong)fork_id );
+  cache_ent_t * ent;
   if( f->cache_idx!=USHORT_MAX ) {
-    cache_ent_t * ent = cache( store ) + f->cache_idx;
-    ent->pin_cnt++;
-    ent->lru = ++store->lru;
-    return ent->features;
-  }
-  if( fork_id==store->root_fork_id ) {
+    ent = cache( store ) + f->cache_idx;
+  } else if( fork_id==store->root_fork_id ) {
     store->root_pin_cnt++;
     return store->root;
+  } else {
+    ent = cache_evict( store, (ulong)fork_id );
+    cache_materialize( store, (ulong)fork_id, ent->features );
   }
-  cache_ent_t * ent = cache_get( store, (ulong)fork_id );
   ent->pin_cnt++;
   ent->lru = ++store->lru;
   return ent->features;
@@ -538,9 +532,7 @@ fd_features_store_unpin( fd_features_store_t * store,
     FD_CHECK_CRIT( ent->pin_cnt, "invariant violation: unpinning an unpinned features set" );
     ent->pin_cnt--;
     if( FD_UNLIKELY( fork_id==store->root_fork_id && !ent->pin_cnt ) ) {
-      ent->fork_idx = ULONG_MAX;
-      ent->lru      = 0UL;
-      f->cache_idx  = USHORT_MAX;
+      cache_drop( store, f );
     }
     return;
   }
@@ -598,13 +590,31 @@ fd_features_store_clear_fork( fd_features_store_t * store,
   if( fork_id==store->root_fork_id && f->refcnt==1U ) {
     FD_CHECK_CRIT( !store->root_pin_cnt, "invariant violation: clearing pinned root features" );
     if( f->cache_idx!=USHORT_MAX ) {
-      cache_ent_t * ent = cache( store ) + f->cache_idx;
-      FD_CHECK_CRIT( !ent->pin_cnt, "invariant violation: clearing pinned features cache entry" );
-      ent->fork_idx = ULONG_MAX;
-      ent->lru      = 0UL;
-      f->cache_idx  = USHORT_MAX;
+      FD_CHECK_CRIT( !cache( store )[ f->cache_idx ].pin_cnt,
+                     "invariant violation: clearing pinned features cache entry" );
+      cache_drop( store, f );
     }
     fd_features_disable_all( store->root );
+    return fork_id;
+  }
+
+  /* If this non-root fork is unshared, clear it in place so repeated
+     clears never need an extra pool slot. */
+  if( fork_id!=store->root_fork_id && f->refcnt==1U ) {
+    cache_ent_t * ent;
+    if( f->cache_idx!=USHORT_MAX ) {
+      ent = cache( store ) + f->cache_idx;
+      FD_CHECK_CRIT( !ent->pin_cnt, "invariant violation: clearing pinned features cache entry" );
+    } else {
+      ent = cache_evict( store, (ulong)fork_id );
+    }
+    ushort old_parent = f->parent;
+    f->parent         = USHORT_MAX;
+    f->slot           = 0UL;
+    fd_memset( f->set_mask, 0, sizeof(f->set_mask) );
+    if( old_parent!=USHORT_MAX ) fd_features_store_release( store, old_parent );
+    fd_features_disable_all( ent->features );
+    ent->lru = ++store->lru;
     return fork_id;
   }
 

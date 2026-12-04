@@ -1456,10 +1456,6 @@ prepare_leader_bank( fd_replay_tile_t * ctx,
     FD_LOG_CRIT(( "invariant violation: bank is NULL for slot %lu", slot ));
   }
 
-  /* Pin the cost tracker and blockhash queue for the leader slot. */
-  fd_cost_tracker_store_pin( fd_bank_cost_tracker( ctx->leader_bank ), ctx->leader_bank->cost_tracker_fork_id );
-  fd_blockhashes_store_pin( fd_bank_blockhashes( ctx->leader_bank ), ctx->leader_bank->blockhashes_fork_id );
-
   ctx->leader_bank->preparation_begin_nanos = now;
 
   ctx->leader_bank->f.slot = slot;
@@ -1487,9 +1483,13 @@ prepare_leader_bank( fd_replay_tile_t * ctx,
 
   int is_epoch_boundary = 0;
   fd_runtime_block_execute_prepare( ctx->banks, ctx->leader_bank, ctx->accdb, ctx->runtime_stack, ctx->capture_ctx, &is_epoch_boundary );
-  /* Preparation can replace the inherited feature set.  Pin the final one. */
-  fd_features_store_pin( fd_bank_features( ctx->leader_bank ), ctx->leader_bank->features_fork_id );
   FD_CHECK_CRIT( !is_epoch_boundary || FD_FEATURE_ACTIVE_BANK( ctx->leader_bank, alpenglow ), "alpenglow feature is not active" );
+
+  /* Pin the cost tracker, blockhash queue, and final feature set for
+     the duration of the leader slot. */
+  fd_cost_tracker_store_pin( fd_bank_cost_tracker( ctx->leader_bank ), ctx->leader_bank->cost_tracker_fork_id );
+  fd_blockhashes_store_pin( fd_bank_blockhashes( ctx->leader_bank ), ctx->leader_bank->blockhashes_fork_id );
+  fd_features_store_pin( fd_bank_features( ctx->leader_bank ), ctx->leader_bank->features_fork_id );
 
   ulong max_tick_height;
   if( FD_UNLIKELY( FD_RUNTIME_EXECUTE_SUCCESS!=fd_runtime_compute_max_tick_height( parent_bank->f.ticks_per_slot, slot, &max_tick_height ) ) ) {
