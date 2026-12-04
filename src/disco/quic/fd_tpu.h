@@ -63,7 +63,11 @@ typedef struct fd_tpu_msg fd_tpu_msg_t;
    concurrent stream count and transaction rate to appropriate levels.
    (Via QUIC connection quotas)
 
-   The tpu_reasm MUST be the only writer to the mcache.
+   tpu_reasm can feed several mcaches ("rings", e.g. one per verify
+   tile) from its one dcache.  Each published frag goes to one ring of
+   the caller's choosing.
+
+   The tpu_reasm MUST be the only writer to the mcaches.
 
    ### Eviction Policy
 
@@ -104,17 +108,21 @@ typedef struct fd_tpu_msg fd_tpu_msg_t;
             This moves a slot from the reassembly fifo to the mcache.
 
    The transition from PUB to FREE also occurs at the same time (for a
-   different slot).  This moves the least recently published slot from
-   the mcache into the reassembly fifo.  This keeps the number of slots
-   owned by the mcache at _exactly_ depth at all times and exactly
-   mirroring the set of packets exposed downstream (notwithstanding a
-   startup transient of up to depth packets).  This also guarantees that
-   the number of slots in the FREE and BUSY states is kept at _exactly_
-   reasm_max at all times.
+   different slot).  Publishing at seq on a ring overwrites that ring's
+   mcache line seq % depth, and frees the slot the line exposed until
+   then: the least recently published slot of that ring.  This keeps
+   the number of slots owned by each ring at _exactly_ depth at all
+   times, exactly mirroring the set of packets it exposes downstream
+   (notwithstanding a startup transient of up to depth packets).  A
+   slot is thus only reused once the line exposing it is overwritten,
+   which a consumer of that ring detects by the usual speculative
+   receive check, whichever rings the other frags went to.  This also
+   guarantees that the number of slots in the FREE and BUSY states is
+   kept at _exactly_ reasm_max at all times.
 
    In order to support the above, the 'pub_slots' lookup table tracks
-   which published mcache lines (indexed by `seq % depth`) correspond to
-   which slot indexes. */
+   which published mcache lines (indexed by `ring*depth + seq % depth`)
+   correspond to which slot indexes. */
 
 
 /* fd_tpu_reasm_slot_t holds a message reassembly buffer.
@@ -152,7 +160,8 @@ struct fd_tpu_reasm {
 
   fd_tpu_msg_t * dcache;
 
-  uint   depth;       /* mcache depth */
+  uint   depth;       /* mcache depth of each ring */
+  uint   ring_cnt;    /* number of mcaches published to */
   uint   burst;       /* max concurrent reassemblies */
 
   uint   head;        /* most recent reassembly */
@@ -188,26 +197,28 @@ fd_tpu_reasm_pub_slots_laddr( fd_tpu_reasm_t * reasm ) {
 /* fd_tpu_reasm_{align,footprint} return the required alignment and
    footprint of a memory region suitable for use as a tpu_reasm that
    can reassemble up to 'reasm_max' txns concurrently.  'depth' is the
-   entry count of the target mcache.  mtu is the max sz of a serialized
-   txn (usually FD_TXN_MTU). */
+   entry count of each of the 'ring_cnt' target mcaches.  mtu is the max
+   sz of a serialized txn (usually FD_TXN_MTU). */
 
 FD_FN_CONST ulong
 fd_tpu_reasm_align( void );
 
 FD_FN_CONST ulong
 fd_tpu_reasm_footprint( ulong depth,       /* Assumed in {2^0,2^1,2^2,...,2^31} */
+                        ulong ring_cnt,    /* Assumed in [1,2^31/depth] */
                         ulong reasm_max ); /* Assumed in [1,2^31) */
 
 FD_FN_CONST static inline ulong
 fd_tpu_reasm_req_data_sz( ulong depth,
+                          ulong ring_cnt,
                           ulong reasm_max ) { /* Assumed in [1,2^31) */
-  return (depth+reasm_max) * sizeof(fd_tpu_msg_t);
+  return (depth*ring_cnt+reasm_max) * sizeof(fd_tpu_msg_t);
 }
 
 /* fd_tpu_reasm_new formats an unused memory region for use as a
    tpu_reasm.  shmem is a non-NULL pointer to this region in the local
    address space with the required footprint and alignment.  {depth,
-   reasm_max,mtu} as described above.  orig is the Tango origin ID of
+   ring_cnt,reasm_max,mtu} as described above.  orig is the Tango origin ID of
    this tpu_reasm.  seed is the hash seed used by the reassembly map and
    should be randomly generated.  dcache is a local join to an fd_dcache
    that tpu_reasm will write frags to.  dcache should have at least
@@ -217,6 +228,7 @@ fd_tpu_reasm_req_data_sz( ulong depth,
 void *
 fd_tpu_reasm_new( void * shmem,
                   ulong  depth,     /* Assumed in {2^0,2^1,2^2,...,2^32} */
+                  ulong  ring_cnt,  /* Assumed in [1,2^31/depth] */
                   ulong  reasm_max, /* Assumed in [1,2^32) */
                   ulong  seed,
                   ulong  orig,      /* Assumed in [0,FD_FRAG_META_ORIG_MAX) */
@@ -287,15 +299,17 @@ fd_tpu_reasm_frag( fd_tpu_reasm_t *      reasm,
                    ulong                 off );
 
 /* fd_tpu_reasm_publish completes a stream reassembly and publishes the
-   message to an mcache for downstream consumption.  base is the address
-   of the chunk whose index is 0 (chunk0 param of fd_chunk_to_laddr).
-   {seq,sig,tspub} are mcache frag params.  If slot does not have active
+   message to ring 'ring' in [0,ring_cnt), whose mcache is 'mcache', for
+   downstream consumption.  base is the address of the chunk whose index
+   is 0 (chunk0 param of fd_chunk_to_laddr).  {seq,sig,tspub} are mcache
+   frag params; seq is the ring's next sequence number.  If slot does not have active
    reassembly or txn parsing failed, returns NULL.  If base is not valid
    for tpu_reasm, aborts.  Final msg sz in [0,mtu+FD_CHUNK_SZ). */
 
 int
 fd_tpu_reasm_publish( fd_tpu_reasm_t *      reasm,
                       fd_tpu_reasm_slot_t * slot,
+                      ulong                 ring,
                       fd_frag_meta_t *      mcache,
                       void *                base,  /* Assumed aligned FD_CHUNK_ALIGN */
                       ulong                 seq,
@@ -310,6 +324,7 @@ int
 fd_tpu_reasm_publish_fast( fd_tpu_reasm_t * reasm,
                            uchar const *    data,
                            ulong            sz,
+                           ulong            ring,
                            fd_frag_meta_t * mcache,
                            void *           base,  /* Assumed aligned FD_CHUNK_ALIGN */
                            ulong            seq,
