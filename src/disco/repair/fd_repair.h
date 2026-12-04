@@ -85,10 +85,11 @@ struct fd_repair_fec {
   uint      data_rcvd;     /* bit j set if repair holds data shred j, until it completes.  then the shred tile masks: bit j set if the data shred with in-type index j was received (vs recovered) */
   uint      parity_rcvd;   /* ... if the parity shred with in-type index j was received */
   uint      repair_rcvd;   /* ... if the data shred with in-type index j arrived by repair */
-  uchar     fec_complete  : 1;
-  uchar     data_complete : 1;
-  uchar     is_leader     : 1;
-  uchar     is_notar      : 1;
+  uchar     fec_complete     : 1;
+  uchar     data_complete    : 1;
+  uchar     is_leader        : 1;
+  uchar     is_notar         : 1;
+  uchar     is_update_parent : 1;
 
   /* block marker */
 
