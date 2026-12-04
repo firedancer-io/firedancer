@@ -8,6 +8,7 @@
 #include "../rewards/fd_stake_rewards.h"
 #include "../stakes/test_stake_delegations_util.h"
 #include "sysvar/fd_sysvar_epoch_schedule.h"
+#include "sysvar/fd_sysvar_last_restart_slot.h"
 
 #include <stdlib.h> // ARM64: aligned_alloc(3)
 #include <sys/mman.h>
@@ -640,169 +641,6 @@ test_bank_dead_remark( void * mem ) {
 }
 
 static void
-test_bank_evictable( void * mem ) {
-  fd_banks_t * banks = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 16UL, TEST_BANK_CACHE_CNT, 2048UL, 32768UL, 2048UL, 0, 8888UL ) );
-  banks->evict_rr_idx = 0UL; /* This test verifies a specific RR order. */
-
-  /*     A
-        / \
-       B   C
-      /|\
-     D E F
-     |\  |
-     I J G
-     ^  / \
- leader H L(leader)
-   */
-
-  fd_bank_t * bank_A = fd_banks_init_bank( banks );
-  FD_TEST( bank_A );
-  bank_A->f.epoch_schedule = (fd_epoch_schedule_t) {
-    .slots_per_epoch             = 32UL,
-    .leader_schedule_slot_offset = 32UL,
-    .warmup                      = 0,
-    .first_normal_epoch          = 0UL,
-    .first_normal_slot           = 0UL
-  };
-
-  fd_bank_t * bank_B = fd_banks_new_bank( banks, bank_A->idx, 0L, 0 );
-  bank_B = fd_banks_clone_from_parent( banks, bank_B->idx );
-  FD_TEST( bank_B );
-  fd_banks_mark_bank_frozen( bank_B );
-
-  fd_bank_t * bank_C = fd_banks_new_bank( banks, bank_A->idx, 0L, 0 );
-  bank_C = fd_banks_clone_from_parent( banks, bank_C->idx );
-  FD_TEST( bank_C );
-
-  fd_bank_t * bank_D = fd_banks_new_bank( banks, bank_B->idx, 0L, 0 );
-  bank_D = fd_banks_clone_from_parent( banks, bank_D->idx );
-  FD_TEST( bank_D );
-  fd_banks_mark_bank_frozen( bank_D );
-
-  fd_bank_t * bank_E = fd_banks_new_bank( banks, bank_B->idx, 0L, 0 );
-  bank_E = fd_banks_clone_from_parent( banks, bank_E->idx );
-  FD_TEST( bank_E );
-
-  fd_bank_t * bank_F = fd_banks_new_bank( banks, bank_B->idx, 0L, 0 );
-  bank_F = fd_banks_clone_from_parent( banks, bank_F->idx );
-  FD_TEST( bank_F );
-  fd_banks_mark_bank_frozen( bank_F );
-
-  fd_bank_t * bank_G = fd_banks_new_bank( banks, bank_F->idx, 0L, 0 );
-  bank_G = fd_banks_clone_from_parent( banks, bank_G->idx );
-  FD_TEST( bank_G );
-  fd_banks_mark_bank_frozen( bank_G );
-
-  fd_bank_t * bank_H = fd_banks_new_bank( banks, bank_G->idx, 0L, 0 );
-  bank_H = fd_banks_clone_from_parent( banks, bank_H->idx );
-  FD_TEST( bank_H );
-
-  fd_bank_t * bank_L = fd_banks_new_bank( banks, bank_G->idx, 0L, 1 );
-  bank_L = fd_banks_clone_from_parent( banks, bank_L->idx );
-  FD_TEST( bank_L );
-  fd_banks_mark_bank_frozen( bank_L );
-
-  fd_bank_t * bank_I = fd_banks_new_bank( banks, bank_D->idx, 0L, 1 );
-  bank_I = fd_banks_clone_from_parent( banks, bank_I->idx );
-  FD_TEST( bank_I );
-  fd_banks_mark_bank_frozen( bank_I );
-
-  fd_bank_t * bank_J = fd_banks_new_bank( banks, bank_D->idx, 0L, 0 );
-  bank_J = fd_banks_clone_from_parent( banks, bank_J->idx );
-  FD_TEST( bank_J );
-  fd_banks_mark_bank_frozen( bank_J );
-
-  ulong evictable_bank_idx = fd_banks_get_evictable_bank( banks, NULL );
-  FD_TEST( evictable_bank_idx==bank_J->idx );
-  FD_TEST( banks->prunable_idx==bank_J->idx );
-
-  FD_TEST( bank_J->state==FD_BANK_STATE_PRUNABLE );
-  FD_TEST( bank_A->state!=FD_BANK_STATE_PRUNABLE );
-  FD_TEST( bank_B->state!=FD_BANK_STATE_PRUNABLE );
-  FD_TEST( bank_C->state!=FD_BANK_STATE_PRUNABLE );
-  FD_TEST( bank_D->state!=FD_BANK_STATE_PRUNABLE );
-  FD_TEST( bank_E->state!=FD_BANK_STATE_PRUNABLE );
-  FD_TEST( bank_F->state!=FD_BANK_STATE_PRUNABLE );
-  FD_TEST( bank_G->state!=FD_BANK_STATE_PRUNABLE );
-  FD_TEST( bank_H->state!=FD_BANK_STATE_PRUNABLE );
-  FD_TEST( bank_I->state!=FD_BANK_STATE_PRUNABLE );
-  FD_TEST( bank_L->state!=FD_BANK_STATE_PRUNABLE );
-
-  FD_TEST( fd_banks_get_evictable_bank( banks, NULL )==ULONG_MAX );
-  FD_TEST( fd_banks_prune_one_bank( banks, NULL ) );
-  FD_TEST( banks->prunable_idx==ULONG_MAX );
-
-  evictable_bank_idx = fd_banks_get_evictable_bank( banks, NULL );
-  FD_TEST( evictable_bank_idx==bank_H->idx );
-  FD_TEST( banks->prunable_idx==bank_H->idx );
-  FD_TEST( bank_H->state==FD_BANK_STATE_PRUNABLE );
-  FD_TEST( bank_C->state!=FD_BANK_STATE_PRUNABLE );
-  FD_TEST( bank_D->state!=FD_BANK_STATE_PRUNABLE );
-  FD_TEST( bank_E->state!=FD_BANK_STATE_PRUNABLE );
-
-  FD_TEST( fd_banks_get_evictable_bank( banks, NULL )==ULONG_MAX );
-  FD_TEST( fd_banks_prune_one_bank( banks, NULL ) );
-  FD_TEST( banks->prunable_idx==ULONG_MAX );
-
-  evictable_bank_idx = fd_banks_get_evictable_bank( banks, NULL );
-  FD_TEST( evictable_bank_idx==bank_E->idx );
-  FD_TEST( banks->prunable_idx==bank_E->idx );
-  FD_TEST( bank_E->state==FD_BANK_STATE_PRUNABLE );
-
-  FD_TEST( fd_banks_get_evictable_bank( banks, NULL )==ULONG_MAX );
-  FD_TEST( fd_banks_prune_one_bank( banks, NULL ) );
-  FD_TEST( banks->prunable_idx==ULONG_MAX );
-
-  evictable_bank_idx = fd_banks_get_evictable_bank( banks, NULL );
-  FD_TEST( evictable_bank_idx==bank_C->idx );
-  FD_TEST( banks->prunable_idx==bank_C->idx );
-  FD_TEST( bank_C->state==FD_BANK_STATE_PRUNABLE );
-
-  FD_TEST( fd_banks_get_evictable_bank( banks, NULL )==ULONG_MAX );
-  FD_TEST( fd_banks_prune_one_bank( banks, NULL ) );
-  FD_TEST( banks->prunable_idx==ULONG_MAX );
-}
-
-static void
-test_bank_evictable_protected( void * mem ) {
-  fd_banks_t * banks = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 4UL, TEST_BANK_CACHE_CNT, 8UL, 128UL, 8UL, 0, 8889UL ) );
-  FD_TEST( banks );
-
-  fd_bank_t * root = fd_banks_init_bank( banks );
-  FD_TEST( root );
-  root->f.epoch_schedule = (fd_epoch_schedule_t) {
-    .slots_per_epoch             = 32UL,
-    .leader_schedule_slot_offset = 32UL,
-    .warmup                      = 0,
-    .first_normal_epoch          = 0UL,
-    .first_normal_slot           = 0UL
-  };
-
-  fd_bank_t * protected = fd_banks_new_bank( banks, root->idx, 0L, 0 );
-  protected = fd_banks_clone_from_parent( banks, protected->idx );
-  FD_TEST( protected );
-  protected->f.slot = 1UL;
-  fd_banks_mark_bank_frozen( protected );
-
-  fd_bank_t * sibling = fd_banks_new_bank( banks, root->idx, 0L, 0 );
-  ulong sibling_idx = sibling->idx;
-  sibling = fd_banks_clone_from_parent( banks, sibling_idx );
-  FD_TEST( sibling );
-  sibling->f.slot = 2UL;
-  fd_banks_mark_bank_frozen( sibling );
-
-  FD_TEST( fd_banks_get_evictable_bank( banks, protected )==sibling_idx );
-  FD_TEST( protected->state!=FD_BANK_STATE_PRUNABLE );
-  FD_TEST( fd_banks_prune_one_bank( banks, NULL ) );
-
-  FD_TEST( fd_banks_get_evictable_bank( banks, protected )==ULONG_MAX );
-
-  FD_TEST( fd_banks_get_evictable_bank( banks, NULL )==protected->idx );
-  FD_TEST( fd_banks_prune_one_bank( banks, NULL ) );
-  fd_banks_clear( banks );
-}
-
-static void
 test_bank_stake_delegations_dynamic_sizing( void * mem ) {
   ulong const max_total_banks       = 16UL;
   ulong const max_vote_accounts     = 2048UL;
@@ -1044,10 +882,53 @@ test_stake_rewards_wide_fork_ids( void ) {
 }
 
 static void
+test_bank_blockhash_queue( void * mem ) {
+  fd_banks_t * banks = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 16UL, TEST_BANK_CACHE_CNT, 2048UL, 32768UL, 2048UL, 0, 7777UL ) );
+  FD_TEST( banks );
+  fd_bank_t * root = fd_banks_init_bank( banks );
+  FD_TEST( root );
+  fd_blockhashes_t * parent = fd_blockhashes_init( &root->f.block_hash_queue, 1234UL );
+
+  /* Clone a full, wrapped queue.  The children reuse the same physical
+     slot for different hashes, without changing each other's chains. */
+  ulong const cap = FD_BLOCKHASHES_DEQ_MAX;
+  for( ulong i=0UL; i<cap+1UL; i++ ) {
+    fd_hash_t hash = { .ul = { i } };
+    FD_TEST( fd_blockhashes_push_new( parent, &hash )->hash_index==i );
+  }
+  fd_bank_t * a = fd_banks_new_bank( banks, root->idx, 0L, 0 );
+  fd_bank_t * b = fd_banks_new_bank( banks, root->idx, 0L, 0 );
+  fd_blockhashes_t * qa = &fd_banks_clone_from_parent( banks, a->idx )->f.block_hash_queue;
+  fd_blockhashes_t * qb = &fd_banks_clone_from_parent( banks, b->idx )->f.block_hash_queue;
+  fd_hash_t ha = { .ul = { cap+1UL } };
+  fd_hash_t hb = { .ul = { cap+2UL } };
+  FD_TEST( fd_blockhashes_push_new( qa, &ha )->hash_index==cap+1UL );
+  FD_TEST( fd_blockhashes_push_new( qb, &hb )->hash_index==cap+1UL );
+  FD_TEST( !fd_blockhashes_check_age( qa,     &hb, ULONG_MAX ) );
+  FD_TEST( !fd_blockhashes_check_age( qb,     &ha, ULONG_MAX ) );
+  FD_TEST( !fd_blockhashes_check_age( parent, &ha, ULONG_MAX ) );
+  FD_TEST( !fd_blockhashes_check_age( parent, &hb, ULONG_MAX ) );
+
+  for( ulong i=0UL; i<=cap; i++ ) {
+    fd_hash_t hash = { .ul = { i } };
+    FD_TEST( fd_blockhashes_check_age( parent, &hash, cap-i     )==(i>=1UL) );
+    FD_TEST( fd_blockhashes_check_age( qa,     &hash, cap-i+1UL )==(i>=2UL) );
+    FD_TEST( fd_blockhashes_check_age( qb,     &hash, cap-i+1UL )==(i>=2UL) );
+  }
+  FD_TEST( fd_blockhashes_check_age( qa, &ha, 0UL ) );
+  FD_TEST( fd_blockhashes_check_age( qb, &hb, 0UL ) );
+  fd_blockhashes_pop_new( qa );
+  FD_TEST( !fd_blockhashes_check_age( qa, &ha, ULONG_MAX ) );
+  FD_TEST( fd_blockhashes_push_new( qa, &ha )->hash_index==cap+1UL );
+  FD_TEST( fd_blockhashes_check_age( qa, &ha, 0UL ) );
+}
+
+static void
 test_bank_clear( void * mem ) {
   fd_banks_t * banks = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 16UL, TEST_BANK_CACHE_CNT, 2048UL, 32768UL, 2048UL, 0, 7777UL ) );
   FD_TEST( banks );
 
+  FD_TEST( banks->hard_fork_cnt==0UL );
   fd_bank_t * root = fd_banks_init_bank( banks );
   FD_TEST( root );
   root->f.slot           = 100UL;
@@ -1065,6 +946,15 @@ test_bank_clear( void * mem ) {
   child_B->f.slot = 102UL;
   fd_banks_mark_bank_frozen( child_B );
 
+  /* Even banks cloned before the schedule was populated see the same
+     forks, but only up to their own slot. */
+  banks->hard_forks[0] = (fd_hard_fork_t){ .slot = 100UL, .cnt = 1UL };
+  banks->hard_forks[1] = (fd_hard_fork_t){ .slot = 102UL, .cnt = 1UL };
+  banks->hard_fork_cnt = 2UL;
+  FD_TEST( fd_sysvar_last_restart_slot_derive( root    )==100UL );
+  FD_TEST( fd_sysvar_last_restart_slot_derive( child_A )==100UL );
+  FD_TEST( fd_sysvar_last_restart_slot_derive( child_B )==102UL );
+
   FD_TEST( fd_banks_pool_used_cnt( banks ) == 3UL );
 
   fd_banks_clear( banks );
@@ -1079,7 +969,7 @@ test_bank_clear( void * mem ) {
   FD_TEST( new_root->f.capitalization == 0UL );
   FD_TEST( new_root->bank_seq == 1UL );
   new_root->f.slot = 200UL;
-  FD_TEST( new_root->f.slot == 200UL );
+  FD_TEST( fd_sysvar_last_restart_slot_derive( new_root )==0UL );
 
   fd_bank_t * new_child = fd_banks_new_bank( banks, new_root->idx, 0L, 0 );
   ulong new_child_idx = new_child->idx;
@@ -1718,10 +1608,6 @@ main( int argc, char ** argv ) {
 
   test_bank_dead_remark( mem );
 
-  test_bank_evictable( mem );
-
-  test_bank_evictable_protected( mem );
-
   test_bank_stake_delegations_dynamic_sizing( mem );
 
   test_bank_advance_root_preserves_inherited_stake_rewards( mem );
@@ -1730,6 +1616,7 @@ main( int argc, char ** argv ) {
   test_stake_rewards_wide_fork_ids();
   test_bank_advance_root_prunes_inactive_stakes( mem );
 
+  test_bank_blockhash_queue( mem );
   test_bank_clear( mem );
   test_bank_epoch_credits_singleton( mem );
   test_bank_epoch_credits_init_bank_set( mem );

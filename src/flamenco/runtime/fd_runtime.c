@@ -918,12 +918,15 @@ fd_runtime_update_bank_hash( fd_bank_t *        bank,
       bank->f.signature_count,
       new_bank_hash );
 
+  fd_banks_t * banks = fd_bank_get_banks( bank );
+  fd_rwlock_read( &banks->hard_fork_lock );
   fd_hashes_apply_hard_forks(
     new_bank_hash,
     bank->f.slot,
     bank->f.parent_slot,
-    bank->f.hard_forks,
-    bank->f.hard_fork_cnt );
+    banks->hard_forks,
+    banks->hard_fork_cnt );
+  fd_rwlock_unread( &banks->hard_fork_lock );
 
   /* Update the bank hash */
   bank->f.bank_hash = *new_bank_hash;

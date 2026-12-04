@@ -810,6 +810,9 @@ test_recover_preserves_snapin_stake_delegations( fd_wksp_t * wksp, fd_snapshot_m
   setup_valid_manifest_base( manifest );
   manifest->accdb_fork_id    = 37U;
   manifest->txncache_fork_id = 38U;
+  manifest->hard_fork_cnt    = 2UL;
+  manifest->hard_forks[0]    = (fd_hard_fork_t){ .slot = 5UL, .cnt = 2UL };
+  manifest->hard_forks[1]    = (fd_hard_fork_t){ .slot = 9UL, .cnt = 1UL };
 
   uchar pubkey_x[32]; fd_memset( pubkey_x, 0xBB, 32 );
   uchar ident_x[32];  fd_memset( ident_x,  0xB1, 32 );
@@ -841,6 +844,11 @@ test_recover_preserves_snapin_stake_delegations( fd_wksp_t * wksp, fd_snapshot_m
   FD_TEST( bank->accdb_fork_id.val==37U );
   FD_TEST( bank->parent_accdb_fork_id.val==37U );
   FD_TEST( bank->txncache_fork_id.val==38U );
+  fd_rwlock_read( &banks->hard_fork_lock );
+  FD_TEST( banks->hard_fork_cnt==2UL );
+  FD_TEST( banks->hard_forks[0].slot==5UL && banks->hard_forks[0].cnt==2UL );
+  FD_TEST( banks->hard_forks[1].slot==9UL && banks->hard_forks[1].cnt==1UL );
+  fd_rwlock_unread( &banks->hard_fork_lock );
 
   /* ssload must leave the cache populated by snapin untouched. */
   FD_TEST( test_stake_delegations_contains( sd, (fd_pubkey_t *)pubkey_s ) );
@@ -861,6 +869,8 @@ test_recover_preserves_snapin_stake_delegations( fd_wksp_t * wksp, fd_snapshot_m
   setup_valid_manifest_base( manifest );
   manifest->accdb_fork_id    = 39U;
   manifest->txncache_fork_id = 40U;
+  manifest->hard_fork_cnt    = 1UL;
+  manifest->hard_forks[0]    = (fd_hard_fork_t){ .slot = 11UL, .cnt = 3UL };
 
   uchar pubkey_y[32]; fd_memset( pubkey_y, 0xDD, 32 );
   uchar ident_y[32];  fd_memset( ident_y,  0xD1, 32 );
@@ -879,6 +889,10 @@ test_recover_preserves_snapin_stake_delegations( fd_wksp_t * wksp, fd_snapshot_m
   FD_TEST( bank->accdb_fork_id.val==39U );
   FD_TEST( bank->parent_accdb_fork_id.val==39U );
   FD_TEST( bank->txncache_fork_id.val==40U );
+  fd_rwlock_read( &banks->hard_fork_lock );
+  FD_TEST( banks->hard_fork_cnt==1UL );
+  FD_TEST( banks->hard_forks[0].slot==11UL && banks->hard_forks[0].cnt==3UL );
+  fd_rwlock_unread( &banks->hard_fork_lock );
 
   /* snapin's delegation remains present. */
   FD_TEST( test_stake_delegations_contains( sd, (fd_pubkey_t *)pubkey_s ) );
@@ -942,6 +956,9 @@ test_recover_preserves_snapin_stake_delegations( fd_wksp_t * wksp, fd_snapshot_m
 
   FD_TEST( VALIDATE_MANIFEST( manifest )==0 );
   FD_TEST( fd_ssload_recover_apply( manifest, bank, seed )==0 );
+  fd_rwlock_read( &banks->hard_fork_lock );
+  FD_TEST( !banks->hard_fork_cnt );
+  fd_rwlock_unread( &banks->hard_fork_lock );
   FD_TEST( fd_vote_stakes_query_t_1( vote_stakes, bank->vote_stakes_fork_id, (fd_pubkey_t *)pubkey_x, q ) );
   FD_TEST( q->block_revenue_commission_bps==1111U && q->pending_delegator_rewards==11UL );
   FD_TEST( fd_vote_stakes_query_t_2( vote_stakes, bank->vote_stakes_fork_id, (fd_pubkey_t *)pubkey_w, q ) );
