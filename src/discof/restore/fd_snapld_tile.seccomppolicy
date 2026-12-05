@@ -7,7 +7,7 @@
 #                 can poll all file descriptors across all tiles at once.
 #                 This tile needs access to the outer file descriptor to
 #                 rearm the inner set after a drain.
-uint logfile_fd, uint in_full_fd, uint in_incr_fd, uint sockfd, uint epoll_inner_fd, uint epoll_outer_fd
+uint logfile_fd, uint in_full_fd, uint in_incr_fd, uint epoll_inner_fd, uint epoll_outer_fd
 
 # logging: all log messages are written to a file and/or pipe
 #
@@ -24,16 +24,16 @@ write: (or (eq (arg 0) 2)
 # arg 0 is the file descriptor to fsync.
 fsync: (eq (arg 0) logfile_fd)
 
-# snapshot: need to be able to read from an open file for snapshot
-# loading and from the socket file descriptor.
-#
-# arg 0 is the file descriptor that we want to read from
-read: (or (eq (arg 0) in_full_fd)
-          (eq (arg 0) in_incr_fd)
-          (eq (arg 0) sockfd))
-readv: (or (eq (arg 0) in_full_fd)
-           (eq (arg 0) in_incr_fd)
-           (eq (arg 0) sockfd))
+# snapshot: read from local snapshot files and HTTP download sockets.
+# Exclude stderr, the log file, and the waker epoll descriptors.
+read: (not (or (eq (arg 0) 2)
+               (eq (arg 0) logfile_fd)
+               (eq (arg 0) epoll_inner_fd)
+               (eq (arg 0) epoll_outer_fd)))
+readv: (not (or (eq (arg 0) 2)
+                (eq (arg 0) logfile_fd)
+                (eq (arg 0) epoll_inner_fd)
+                (eq (arg 0) epoll_outer_fd)))
 
 # snapshot: Uses lseek to reset position in input file
 lseek: (and (or (eq (arg 0) in_full_fd)
@@ -61,39 +61,47 @@ setsockopt: (and (eq (arg 1) SOL_SOCKET)
 connect: (not (or (eq (arg 0) 2)
                   (eq (arg 0) logfile_fd)
                   (eq (arg 0) in_full_fd)
-                  (eq (arg 0) in_incr_fd)))
+                  (eq (arg 0) in_incr_fd)
+                  (eq (arg 0) epoll_inner_fd)
+                  (eq (arg 0) epoll_outer_fd)))
 
 # snapshot: need to close sockets that were opened when calls to connect
 # fail.
 #
 # arg 0 is the file descriptor that we would like to close.  We will
 # restrict this being called on any of the snapshot file descriptors,
-# STDERR or the logfile.
+# STDERR, the logfile, or the waker epoll descriptors.
 close: (not (or (eq (arg 0) 2)
                 (eq (arg 0) logfile_fd)
                 (eq (arg 0) in_full_fd)
-                (eq (arg 0) in_incr_fd)))
+                (eq (arg 0) in_incr_fd)
+                (eq (arg 0) epoll_inner_fd)
+                (eq (arg 0) epoll_outer_fd)))
 
 # snapshot: send HTTP requests to endpoints for snapshot downloading.
 #
 # arg 0 is the file descriptor that we would like to send a request to.
 # We will restrict this being called on any of the snapshot file
-# descriptors, STDERR or the logfile.
+# descriptors, STDERR, the logfile, or the waker epoll descriptors.
 sendto: (not (or (eq (arg 0) 2)
                  (eq (arg 0) logfile_fd)
                  (eq (arg 0) in_full_fd)
-                 (eq (arg 0) in_incr_fd)))
+                 (eq (arg 0) in_incr_fd)
+                 (eq (arg 0) epoll_inner_fd)
+                 (eq (arg 0) epoll_outer_fd)))
 
 # snapshot: we need to be able to receive responses for any requests
 # that were sent out for snapshot download or slot resolution.
 #
-# arg 0 is the file descriptor that we would like to send a request to.
+# arg 0 is the file descriptor that we would like to receive from.
 # We will restrict this being called on any of the snapshot file
-# descriptors, STDERR or the logfile.
+# descriptors, STDERR, the logfile, or the waker epoll descriptors.
 recvfrom: (not (or (eq (arg 0) 2)
                    (eq (arg 0) logfile_fd)
                    (eq (arg 0) in_full_fd)
-                   (eq (arg 0) in_incr_fd)))
+                   (eq (arg 0) in_incr_fd)
+                   (eq (arg 0) epoll_inner_fd)
+                   (eq (arg 0) epoll_outer_fd)))
 
 # snapshot: if we are bottlenecked by the network, spinning on
 # non-blocking recv() calls will waste power and may have lower

@@ -18,6 +18,7 @@
 #define FD_SSHTTP_STATE_DL            (4) /* downloading response body */
 #define FD_SSHTTP_STATE_REDIRECT      (5) /* following a redirect */
 #define FD_SSHTTP_STATE_DONE          (6) /* done */
+#define FD_SSHTTP_STATE_KEEPALIVE     (7) /* idle keep-alive socket between ranges */
 
 #define FD_SSHTTP_DEADLINE_NANOS (10L*1000L*1000L*1000L) /* 10 seconds */
 
@@ -35,6 +36,8 @@ struct fd_sshttp_private {
 
   fd_ip4_port_t addr;
   char          hostname[ FD_FQDN_BUF_MAX ];
+  char          path[ PATH_MAX ];
+  ulong         path_len;
   int           is_https;
   int           sockfd;
 
@@ -60,10 +63,17 @@ struct fd_sshttp_private {
 
   ulong content_len;
   ulong content_read;
+  ulong total_sz;      /* total object size from Content-Range, or content_len on 200 */
 
+  int   range_enabled;  /* 1 if request carries Range: bytes=... */
+  ulong range_start;    /* inclusive byte start */
+  ulong range_end;      /* inclusive byte end, or ULONG_MAX for open-ended */
+  int   is_range_resp;  /* 1 if server responded with 206 Partial Content */
+  int   accepts_ranges; /* 1 if server advertised Accept-Ranges: bytes */
+  int   keep_alive;     /* 1 if socket may be reused for the next range */
+  int   reused;         /* 1 if current request is on a reused keep-alive socket */
   ulong rx_lowat;  /* SO_RCVLOWAT set on a plaintext body socket, 0 until set */
   int   rx_parked; /* last plaintext body read found the socket empty */
-
   ulong magic;
 };
 

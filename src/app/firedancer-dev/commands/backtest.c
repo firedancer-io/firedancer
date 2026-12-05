@@ -448,10 +448,13 @@ backtest_topo( config_t * config ) {
     fd_topo_tile_t * tile = &topo->tiles[ i ];
     fd_topo_configure_tile( tile, config );
 
+    if( FD_UNLIKELY( !strcmp( tile->name, "snapld" ) ) ) {
+      tile->snapld.parallel_downloads = 0;
+    }
+
     if( FD_UNLIKELY( !strcmp( tile->name, "gui" ) ) ) {
       tile->gui.tile_cnt = topo->tile_cnt;
     }
-
     if( !strcmp( tile->name, "replay" ) ) {
       tile->replay.enable_features_cnt = config->tiles.replay.enable_features_cnt;
       for( ulong i = 0; i < tile->replay.enable_features_cnt; i++ ) {
