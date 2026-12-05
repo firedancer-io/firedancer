@@ -8,6 +8,7 @@
 #include "../rewards/fd_stake_rewards.h"
 #include "../stakes/test_stake_delegations_util.h"
 #include "sysvar/fd_sysvar_epoch_schedule.h"
+#include "sysvar/fd_sysvar_last_restart_slot.h"
 
 #include <stdlib.h> // ARM64: aligned_alloc(3)
 #include <sys/mman.h>
@@ -1044,10 +1045,64 @@ test_stake_rewards_wide_fork_ids( void ) {
 }
 
 static void
+test_bank_blockhash_queue( void * mem ) {
+  fd_banks_t * banks = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 16UL, TEST_BANK_CACHE_CNT, 2048UL, 32768UL, 2048UL, 0, 7777UL ) );
+  FD_TEST( banks );
+  fd_bank_t * root = fd_banks_init_bank( banks );
+  FD_TEST( root );
+  fd_blockhashes_store_t * store  = fd_bank_blockhashes( root );
+  fd_blockhashes_t *       parent = fd_blockhashes_init( fd_blockhashes_store_root( store ), 1234UL );
+
+  /* Clone a full, wrapped queue.  The children reuse the same physical
+     slot for different hashes, without changing each other's chains. */
+  ulong const cap = FD_BLOCKHASHES_DEQ_MAX;
+  for( ulong i=0UL; i<cap+1UL; i++ ) {
+    fd_hash_t hash = { .ul = { i } };
+    FD_TEST( fd_blockhashes_push_new( parent, &hash )->hash_index==i );
+  }
+  fd_bank_t * a = fd_banks_new_bank( banks, root->idx, 0L, 0 );
+  fd_bank_t * b = fd_banks_new_bank( banks, root->idx, 0L, 0 );
+  a = fd_banks_clone_from_parent( banks, a->idx );
+  b = fd_banks_clone_from_parent( banks, b->idx );
+  fd_hash_t ha = { .ul = { cap+1UL } };
+  fd_hash_t hb = { .ul = { cap+2UL } };
+  FD_TEST( fd_blockhashes_store_push_new( store, a->blockhashes_fork_id, &ha, 0UL )->hash_index==cap+1UL );
+  FD_TEST( fd_blockhashes_store_push_new( store, b->blockhashes_fork_id, &hb, 0UL )->hash_index==cap+1UL );
+
+  fd_blockhashes_t const * qa = fd_blockhashes_store_peek( store, a->blockhashes_fork_id );
+  fd_blockhashes_t const * qb = fd_blockhashes_store_peek( store, b->blockhashes_fork_id );
+  FD_TEST( !fd_blockhashes_check_age( qa,     &hb, ULONG_MAX ) );
+  FD_TEST( !fd_blockhashes_check_age( qb,     &ha, ULONG_MAX ) );
+  FD_TEST( !fd_blockhashes_check_age( parent, &ha, ULONG_MAX ) );
+  FD_TEST( !fd_blockhashes_check_age( parent, &hb, ULONG_MAX ) );
+
+  for( ulong i=0UL; i<=cap; i++ ) {
+    fd_hash_t hash = { .ul = { i } };
+    FD_TEST( fd_blockhashes_check_age( parent, &hash, cap-i     )==(i>=1UL) );
+    FD_TEST( fd_blockhashes_check_age( qa,     &hash, cap-i+1UL )==(i>=2UL) );
+    FD_TEST( fd_blockhashes_check_age( qb,     &hash, cap-i+1UL )==(i>=2UL) );
+  }
+  FD_TEST( fd_blockhashes_check_age( qa, &ha, 0UL ) );
+  FD_TEST( fd_blockhashes_check_age( qb, &hb, 0UL ) );
+
+  /* Advance root to a: a's hash folds into root and b is pruned. */
+  fd_banks_mark_bank_frozen( a );
+  fd_banks_advance_root( banks, a->idx, NULL );
+  fd_blockhashes_t const * new_root_q = fd_blockhashes_store_peek( store, a->blockhashes_fork_id );
+  FD_TEST( fd_blockhashes_check_age( new_root_q, &ha, 0UL ) );
+  FD_TEST( !fd_blockhashes_check_age( new_root_q, &hb, ULONG_MAX ) );
+  fd_hash_t h1 = { .ul = { 1UL } };
+  fd_hash_t h2 = { .ul = { 2UL } };
+  FD_TEST( !fd_blockhashes_check_age( new_root_q, &h1, ULONG_MAX ) );
+  FD_TEST(  fd_blockhashes_check_age( new_root_q, &h2, cap-1UL   ) );
+}
+
+static void
 test_bank_clear( void * mem ) {
   fd_banks_t * banks = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 16UL, TEST_BANK_CACHE_CNT, 2048UL, 32768UL, 2048UL, 0, 7777UL ) );
   FD_TEST( banks );
 
+  FD_TEST( banks->hard_fork_cnt==0UL );
   fd_bank_t * root = fd_banks_init_bank( banks );
   FD_TEST( root );
   root->f.slot           = 100UL;
@@ -1065,6 +1120,15 @@ test_bank_clear( void * mem ) {
   child_B->f.slot = 102UL;
   fd_banks_mark_bank_frozen( child_B );
 
+  /* Even banks cloned before the schedule was populated see the same
+     forks, but only up to their own slot. */
+  banks->hard_forks[0] = (fd_hard_fork_t){ .slot = 100UL, .cnt = 1UL };
+  banks->hard_forks[1] = (fd_hard_fork_t){ .slot = 102UL, .cnt = 1UL };
+  banks->hard_fork_cnt = 2UL;
+  FD_TEST( fd_sysvar_last_restart_slot_derive( root    )==100UL );
+  FD_TEST( fd_sysvar_last_restart_slot_derive( child_A )==100UL );
+  FD_TEST( fd_sysvar_last_restart_slot_derive( child_B )==102UL );
+
   FD_TEST( fd_banks_pool_used_cnt( banks ) == 3UL );
 
   fd_banks_clear( banks );
@@ -1079,7 +1143,7 @@ test_bank_clear( void * mem ) {
   FD_TEST( new_root->f.capitalization == 0UL );
   FD_TEST( new_root->bank_seq == 1UL );
   new_root->f.slot = 200UL;
-  FD_TEST( new_root->f.slot == 200UL );
+  FD_TEST( fd_sysvar_last_restart_slot_derive( new_root )==0UL );
 
   fd_bank_t * new_child = fd_banks_new_bank( banks, new_root->idx, 0L, 0 );
   ulong new_child_idx = new_child->idx;
@@ -1265,7 +1329,7 @@ test_bank_advance_root_prunes_inactive_stakes( void * mem ) {
     fd_bank_t * root = fd_banks_init_bank( banks );
     FD_TEST( root );
     root->f.epoch = 3UL;
-    root->f.features.remove_inactive_stakes =
+    fd_features_store_root( fd_bank_features( root ) )->remove_inactive_stakes =
         feature_active ? 0UL : FD_FEATURE_DISABLED;
 
     fd_pubkey_t stake_account = { .ul[0] = 0x494e455254UL };
@@ -1287,8 +1351,10 @@ test_bank_advance_root_prunes_inactive_stakes( void * mem ) {
     child = fd_banks_clone_from_parent( banks, child->idx );
     FD_TEST( child );
     child->f.epoch = 4UL;
-    child->f.features.remove_inactive_stakes =
-        feature_active ? 0UL : FD_FEATURE_DISABLED;
+    child->features_fork_id = fd_features_store_set(
+        fd_bank_features( child ), child->features_fork_id,
+        offsetof(fd_features_t, remove_inactive_stakes)>>3,
+        feature_active ? 0UL : FD_FEATURE_DISABLED );
     fd_banks_mark_bank_frozen( child );
 
     fd_bank_t * sibling = fd_banks_new_bank( banks, root->idx, 0L, 0 );
@@ -1730,6 +1796,7 @@ main( int argc, char ** argv ) {
   test_stake_rewards_wide_fork_ids();
   test_bank_advance_root_prunes_inactive_stakes( mem );
 
+  test_bank_blockhash_queue( mem );
   test_bank_clear( mem );
   test_bank_epoch_credits_singleton( mem );
   test_bank_epoch_credits_init_bank_set( mem );

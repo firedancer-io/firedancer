@@ -48,7 +48,28 @@ params_eq( fd_slot_params_t const * a, fd_slot_params_t const * b ) {
 /* fd_slot_params_slot_range_duration_{ns,years} take a bank.  These
    wrappers stuff hand-built params/features/schedule into a scratch
    bank so the range logic can be tested without bank infrastructure. */
-static fd_bank_t range_bank[1];
+static struct {
+  fd_banks_t banks;
+  uchar      feat_mem[ 8192UL ] __attribute__((aligned(FD_FEATURES_STORE_ALIGN)));
+  fd_bank_t  bank;
+} range_bank_mem __attribute__((aligned(FD_BANKS_ALIGN)));
+
+static fd_bank_t *
+init_range_bank( fd_slot_params_t const *    d,
+                 fd_features_t const *       f,
+                 fd_epoch_schedule_t const * es ) {
+  FD_TEST( fd_features_store_footprint( 2UL, 1UL )<=sizeof(range_bank_mem.feat_mem) );
+  fd_features_store_t * feat_store = fd_features_store_join( fd_features_store_new( range_bank_mem.feat_mem, 2UL, 1UL ) );
+  FD_TEST( feat_store );
+  range_bank_mem.banks.features_offset = (ulong)feat_store           - (ulong)&range_bank_mem.banks;
+  fd_bank_t * bank                     = &range_bank_mem.bank;
+  bank->banks_data_offset              = (ulong)bank                 - (ulong)&range_bank_mem.banks;
+  bank->features_fork_id               = fd_features_store_init_root( feat_store );
+  *fd_features_store_root( feat_store ) = *f;
+  bank->f.slot_params_default          = *d;
+  bank->f.epoch_schedule               = *es;
+  return bank;
+}
 
 static ulong
 range_ns( fd_slot_params_t const *    d,
@@ -56,10 +77,7 @@ range_ns( fd_slot_params_t const *    d,
           fd_epoch_schedule_t const * es,
           ulong                       start_slot,
           ulong                       end_slot ) {
-  range_bank->f.slot_params_default = *d;
-  range_bank->f.features            = *f;
-  range_bank->f.epoch_schedule      = *es;
-  return fd_slot_params_slot_range_duration_ns( range_bank, start_slot, end_slot );
+  return fd_slot_params_slot_range_duration_ns( init_range_bank( d, f, es ), start_slot, end_slot );
 }
 
 static double
@@ -68,10 +86,7 @@ range_years( fd_slot_params_t const *    d,
              fd_epoch_schedule_t const * es,
              ulong                       start_slot,
              ulong                       end_slot ) {
-  range_bank->f.slot_params_default = *d;
-  range_bank->f.features            = *f;
-  range_bank->f.epoch_schedule      = *es;
-  return fd_slot_params_slot_range_duration_years( range_bank, start_slot, end_slot );
+  return fd_slot_params_slot_range_duration_years( init_range_bank( d, f, es ), start_slot, end_slot );
 }
 
 /* Assert the regime effective at `slot` equals `exp`. */

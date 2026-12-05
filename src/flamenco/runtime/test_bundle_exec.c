@@ -92,18 +92,17 @@ setup_env( test_env_t * env, fd_svm_mini_t * mini ) {
   fd_bank_t * root_bank = fd_svm_mini_bank( mini, root_idx );
   root_bank->f.epoch = 4UL;
 
-  ulong child_idx = fd_svm_mini_attach_child( mini, root_idx, TEST_CHILD_SLOT );
-  env->bank    = fd_svm_mini_bank( mini, child_idx );
-  env->fork_id = fd_svm_mini_fork_id( mini, child_idx );
-
-  fd_features_enable_cleaned_up( &env->bank->f.features );
-
-  /* The block_hash_queue is empty after reset; push a dummy. */
-  fd_blockhashes_t * bhq = fd_blockhashes_init( &env->bank->f.block_hash_queue, 12345UL );
+  /* The block_hash_queue is empty after reset; push a dummy on root. */
+  fd_features_enable_cleaned_up( fd_features_store_root( fd_bank_features( root_bank ) ) );
+  fd_blockhashes_t * bhq = fd_blockhashes_init( fd_blockhashes_store_root( fd_bank_blockhashes( root_bank ) ), 12345UL );
   fd_hash_t dummy_hash = {0};
   fd_memset( dummy_hash.uc, 0xAB, FD_HASH_FOOTPRINT );
   fd_blockhash_info_t * info = fd_blockhashes_push_new( bhq, &dummy_hash );
   info->lamports_per_signature = 0UL;
+
+  ulong child_idx = fd_svm_mini_attach_child( mini, root_idx, TEST_CHILD_SLOT );
+  env->bank    = fd_svm_mini_bank( mini, child_idx );
+  env->fork_id = fd_svm_mini_fork_id( mini, child_idx );
 }
 
 #define FD_CHECKED_ADD_TO_TXN_DATA( _begin, _cur_data, _to_add, _sz ) __extension__({ \
@@ -1524,8 +1523,10 @@ test_inactive_stake_update( fd_svm_mini_t * mini ) {
 
   for( ulong i=0UL; i<sizeof(cases)/sizeof(cases[0]); i++ ) {
     setup_env( env, mini );
-    env->bank->f.features.remove_inactive_stakes =
-        cases[i].feature_active ? 0UL : FD_FEATURE_DISABLED;
+    env->bank->features_fork_id = fd_features_store_set(
+        fd_bank_features( env->bank ), env->bank->features_fork_id,
+        offsetof(fd_features_t, remove_inactive_stakes)>>3,
+        cases[i].feature_active ? 0UL : FD_FEATURE_DISABLED );
 
     fd_pubkey_t stake_acct = { .ul[0] = 0x494e455254000000UL+i };
     fd_pubkey_t vote_acct  = { .ul[0] = 0x564f5445494e4552UL };

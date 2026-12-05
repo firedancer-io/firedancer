@@ -70,14 +70,15 @@ setup_test( test_env_t * env, fd_svm_mini_t * mini, int enable_feature ) {
   params->slots_per_epoch = TEST_SLOTS_PER_EPOCH;
   ulong root_idx = fd_svm_mini_reset( mini, params );
 
+  fd_bank_t * root_bank = fd_svm_mini_bank( mini, root_idx );
+  fd_features_enable_cleaned_up( fd_features_store_root( fd_bank_features( root_bank ) ) );
+  if( enable_feature ) {
+    FD_FEATURE_SET_ACTIVE( fd_features_store_root( fd_bank_features( root_bank ) ), create_account_allow_prefund, 0UL );
+  }
+
   ulong child_idx = fd_svm_mini_attach_child( mini, root_idx, TEST_SLOT );
   env->bank = fd_svm_mini_bank( mini, child_idx );
   env->fork_id = fd_svm_mini_fork_id( mini, child_idx );
-
-  fd_features_enable_cleaned_up( &env->bank->f.features );
-  if( enable_feature ) {
-    FD_FEATURE_SET_ACTIVE( &env->bank->f.features, create_account_allow_prefund, 0UL );
-  }
 }
 
 /* Build a legacy transaction containing a single CreateAccountAllowPrefund

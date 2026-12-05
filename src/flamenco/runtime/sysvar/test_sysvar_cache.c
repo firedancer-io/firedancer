@@ -63,11 +63,37 @@ test_sysvar_cache_env_create( test_sysvar_cache_env_t * env,
   fd_accdb_t * accdb = fd_accdb_join( fd_accdb_new( join_mem, shmem, accdb_fd, 0UL, NULL, NULL, 0UL, 0 ) );
   FD_TEST( accdb );
 
-  /* Allocate a single bank in the test wksp. */
+  /* Allocate a minimal banks header, blockhashes/features stores, and
+     single bank in one workspace block so fd_bank_{blockhashes,features}
+     work. */
 
-  fd_bank_t * bank = fd_wksp_alloc_laddr( wksp, alignof(fd_bank_t), sizeof(fd_bank_t), wksp_tag );
-  FD_TEST( bank );
-  memset( bank, 0, sizeof(fd_bank_t) );
+  ulong l = FD_LAYOUT_INIT;
+  l = FD_LAYOUT_APPEND( l, fd_banks_align(),             sizeof(fd_banks_t)                        );
+  l = FD_LAYOUT_APPEND( l, fd_blockhashes_store_align(), fd_blockhashes_store_footprint( 2UL, 1UL ) );
+  l = FD_LAYOUT_APPEND( l, fd_features_store_align(),    fd_features_store_footprint( 2UL, 1UL )    );
+  l = FD_LAYOUT_APPEND( l, alignof(fd_bank_t),           sizeof(fd_bank_t)                         );
+  ulong bank_block_sz = FD_LAYOUT_FINI( l, fd_banks_align() );
+
+  void * bank_block = fd_wksp_alloc_laddr( wksp, fd_banks_align(), bank_block_sz, wksp_tag );
+  FD_TEST( bank_block );
+  memset( bank_block, 0, bank_block_sz );
+
+  FD_SCRATCH_ALLOC_INIT( alloc, bank_block );
+  fd_banks_t * banks    = FD_SCRATCH_ALLOC_APPEND( alloc, fd_banks_align(),             sizeof(fd_banks_t)                        );
+  void *       bhq_mem  = FD_SCRATCH_ALLOC_APPEND( alloc, fd_blockhashes_store_align(), fd_blockhashes_store_footprint( 2UL, 1UL ) );
+  void *       feat_mem = FD_SCRATCH_ALLOC_APPEND( alloc, fd_features_store_align(),    fd_features_store_footprint( 2UL, 1UL )    );
+  fd_bank_t *  bank     = FD_SCRATCH_ALLOC_APPEND( alloc, alignof(fd_bank_t),           sizeof(fd_bank_t)                         );
+  FD_SCRATCH_ALLOC_FINI( alloc, fd_banks_align() );
+
+  fd_blockhashes_store_t * bhq_store  = fd_blockhashes_store_join( fd_blockhashes_store_new( bhq_mem, 2UL, 1UL, 0UL ) );
+  FD_TEST( bhq_store );
+  fd_features_store_t *    feat_store = fd_features_store_join( fd_features_store_new( feat_mem, 2UL, 1UL ) );
+  FD_TEST( feat_store );
+  banks->blockhashes_offset = (ulong)bhq_store  - (ulong)banks;
+  banks->features_offset    = (ulong)feat_store - (ulong)banks;
+  bank->banks_data_offset   = (ulong)bank       - (ulong)banks;
+  bank->blockhashes_fork_id = fd_blockhashes_store_init_root( bhq_store );
+  bank->features_fork_id    = fd_features_store_init_root( feat_store );
   fd_rwlock_new( &bank->lthash_lock );
 
   /* Attach a single root fork.  All sysvar reads/writes will use this
@@ -91,7 +117,7 @@ void
 test_sysvar_cache_env_destroy( test_sysvar_cache_env_t * env ) {
   FD_TEST( env );
   fd_wksp_free_laddr( fd_sysvar_cache_delete( fd_sysvar_cache_leave( env->sysvar_cache ) ) );
-  fd_wksp_free_laddr( env->bank );
+  fd_wksp_free_laddr( fd_bank_get_banks( env->bank ) );
   /* The accdb has no leave/delete API; rely on process exit to reclaim
      the shmem and join allocations.  Match the cleanup pattern used by
      test_accdb.c. */

@@ -132,7 +132,7 @@ verify_feature_activated( fd_svm_mini_t *                 mini,
 
   fd_bank_t * bank = fd_svm_mini_bank( mini, bank_idx );
   FD_TEST( bank );
-  FD_TEST( fd_features_get( &bank->f.features, id )==expected_slot );
+  FD_TEST( fd_bank_feature_get( bank, id->index )==expected_slot );
 }
 
 static ulong

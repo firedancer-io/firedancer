@@ -75,6 +75,8 @@ fd_runtime_update_next_leaders( fd_bank_t *          bank,
   ulong                    stake_weight_cnt = fd_stake_weights_by_node( vote_stakes, bank->vote_stakes_fork_id, FD_VOTE_STAKES_ITER_T_1, epoch_weights );
   FD_TEST( stake_weight_cnt<=MAX_STAKE_WEIGHTS );
 
+  fd_features_t         features_scratch[1];
+  fd_features_t const * features = fd_features_store_read( fd_bank_features( bank ), bank->features_fork_id, features_scratch );
   void * epoch_leaders_mem = fd_bank_epoch_leaders_modify( bank, epoch );
   fd_epoch_leaders_t * leaders = fd_epoch_leaders_join( fd_epoch_leaders_new(
       epoch_leaders_mem,
@@ -83,7 +85,7 @@ fd_runtime_update_next_leaders( fd_bank_t *          bank,
       slot_cnt,
       stake_weight_cnt,
       epoch_weights,
-      fd_epoch_leaders_use_geo_aware( &bank->f.features, &bank->f.epoch_schedule, epoch ) ) );
+      fd_epoch_leaders_use_geo_aware( features, &bank->f.epoch_schedule, epoch ) ) );
   if( FD_UNLIKELY( !leaders ) ) {
     FD_LOG_ERR(( "Unable to init and join fd_epoch_leaders" ));
   }
@@ -117,6 +119,8 @@ fd_runtime_update_leaders( fd_bank_t *          bank,
 
   /* TODO: Can optimize by avoiding recomputing if another fork has
      already computed them for this epoch. */
+  fd_features_t         features_scratch[1];
+  fd_features_t const * features = fd_features_store_read( fd_bank_features( bank ), bank->features_fork_id, features_scratch );
   void * epoch_leaders_mem = fd_bank_epoch_leaders_modify( bank, epoch );
   fd_epoch_leaders_t * leaders = fd_epoch_leaders_join( fd_epoch_leaders_new(
       epoch_leaders_mem,
@@ -125,7 +129,7 @@ fd_runtime_update_leaders( fd_bank_t *          bank,
       slot_cnt,
       stake_weight_cnt,
       epoch_weights,
-      fd_epoch_leaders_use_geo_aware( &bank->f.features, &bank->f.epoch_schedule, epoch ) ) );
+      fd_epoch_leaders_use_geo_aware( features, &bank->f.epoch_schedule, epoch ) ) );
   if( FD_UNLIKELY( !leaders ) ) {
     FD_LOG_ERR(( "Unable to init and join fd_epoch_leaders" ));
   }
@@ -481,7 +485,7 @@ fd_apply_builtin_program_feature_transitions( fd_bank_t *          bank,
   fd_builtin_program_t const * builtins = fd_builtins();
   for( ulong i=0UL; i<fd_num_builtins(); i++ ) {
     /* https://github.com/anza-xyz/agave/blob/v2.1.0/runtime/src/bank.rs#L6732-L6751 */
-    if( builtins[i].core_bpf_migration_config && FD_FEATURE_ACTIVE_OFFSET( bank->f.slot, &bank->f.features, builtins[i].core_bpf_migration_config->enable_feature_offset ) ) {
+    if( builtins[i].core_bpf_migration_config && FD_FEATURE_ACTIVE_BANK_OFFSET( bank, builtins[i].core_bpf_migration_config->enable_feature_offset ) ) {
       FD_BASE58_ENCODE_32_BYTES( builtins[i].pubkey->key, pubkey_b58 );
       FD_LOG_DEBUG(( "Migrating builtin program %s to core BPF", pubkey_b58 ));
       fd_migrate_builtin_to_core_bpf( bank, accdb, runtime_stack, builtins[i].core_bpf_migration_config, capture_ctx );
@@ -497,7 +501,7 @@ fd_apply_builtin_program_feature_transitions( fd_bank_t *          bank,
   /* https://github.com/anza-xyz/agave/blob/v2.1.0/runtime/src/bank.rs#L6776-L6793 */
   fd_stateless_builtin_program_t const * stateless_builtins = fd_stateless_builtins();
   for( ulong i=0UL; i<fd_num_stateless_builtins(); i++ ) {
-    if( stateless_builtins[i].core_bpf_migration_config && FD_FEATURE_ACTIVE_OFFSET( bank->f.slot, &bank->f.features, stateless_builtins[i].core_bpf_migration_config->enable_feature_offset ) ) {
+    if( stateless_builtins[i].core_bpf_migration_config && FD_FEATURE_ACTIVE_BANK_OFFSET( bank, stateless_builtins[i].core_bpf_migration_config->enable_feature_offset ) ) {
       FD_BASE58_ENCODE_32_BYTES( stateless_builtins[i].pubkey->key, pubkey_b58 );
       FD_LOG_DEBUG(( "Migrating stateless builtin program %s to core BPF", pubkey_b58 ));
       fd_migrate_builtin_to_core_bpf( bank, accdb, runtime_stack, stateless_builtins[i].core_bpf_migration_config, capture_ctx );
@@ -519,8 +523,6 @@ fd_feature_activate( fd_bank_t *             bank,
                      fd_capture_ctx_t *      capture_ctx,
                      fd_feature_id_t const * id,
                      fd_pubkey_t const *     addr ) {
-  fd_features_set( &bank->f.features, id, FD_FEATURE_DISABLED );
-
   if( FD_UNLIKELY( id->reverted==1 ) ) return;
 
   fd_acc_t acc = fd_accdb_read_one( accdb, bank->accdb_fork_id, addr->uc );
@@ -542,7 +544,6 @@ fd_feature_activate( fd_bank_t *             bank,
   FD_BASE58_ENCODE_32_BYTES( addr->uc, addr_b58 );
   if( FD_UNLIKELY( feature.is_active ) ) {
     FD_LOG_DEBUG(( "feature %s already activated at slot %lu", addr_b58, feature.activation_slot ));
-    fd_features_set( &bank->f.features, id, feature.activation_slot);
   } else {
     FD_LOG_DEBUG(( "feature %s not activated at slot %lu, activating", addr_b58, bank->f.slot ));
     fd_accdb_svm_update_t update[1];
@@ -606,7 +607,9 @@ fd_compute_and_apply_new_feature_activations( fd_bank_t *          bank,
   /* Activate new features
       https://github.com/anza-xyz/agave/blob/v3.1.4/runtime/src/bank.rs#L5296-L5391 */
   fd_features_activate( bank, accdb, capture_ctx );
-  fd_features_restore( &bank->f.features, accdb, bank->accdb_fork_id, bank->f.slot, &bank->f.epoch_schedule );
+  fd_features_t next_features[1];
+  fd_features_restore( next_features, accdb, bank->accdb_fork_id, bank->f.slot, &bank->f.epoch_schedule );
+  bank->features_fork_id = fd_features_store_apply( fd_bank_features( bank ), bank->features_fork_id, next_features );
 
   /* SIMD-0194: deprecate_rent_exemption_threshold
       https://github.com/anza-xyz/agave/blob/v3.1.4/runtime/src/bank.rs#L5322-L5329 */
@@ -690,7 +693,7 @@ fd_runtime_process_new_epoch( fd_bank_t *          bank,
   /* Update the cached warmup/cooldown rate epoch now that features may
      have changed (reduce_stake_warmup_cooldown may have just activated). */
   bank->f.warmup_cooldown_rate_epoch = fd_slot_to_epoch( &bank->f.epoch_schedule,
-                                                         bank->f.features.reduce_stake_warmup_cooldown,
+                                                         fd_bank_feature_get( bank, offsetof(fd_features_t, reduce_stake_warmup_cooldown)>>3 ),
                                                          NULL );
 
   /* Updates stake history sysvar accumulated values and recomputes
@@ -716,7 +719,7 @@ fd_runtime_process_new_epoch( fd_bank_t *          bank,
   /* Distribute rewards.  This involves calculating the rewards for
      every vote and stake account. */
 
-  fd_hash_t const * parent_blockhash = fd_blockhashes_peek_last_hash( &bank->f.block_hash_queue );
+  fd_hash_t const * parent_blockhash = fd_blockhashes_store_peek_last_hash( fd_bank_blockhashes( bank ), bank->blockhashes_fork_id );
   fd_begin_partitioned_rewards( bank,
                                 accdb,
                                 runtime_stack,
@@ -864,7 +867,9 @@ fd_features_prepopulate_upcoming( fd_bank_t *  bank,
   ulong next_epoch = fd_slot_to_epoch( epoch_schedule, slot+1UL, NULL );
   if( FD_LIKELY( curr_epoch==next_epoch ) ) return;
 
-  fd_features_restore( &bank->f.features, accdb, bank->accdb_fork_id, slot, epoch_schedule );
+  fd_features_t next_features[1];
+  fd_features_restore( next_features, accdb, bank->accdb_fork_id, slot, epoch_schedule );
+  bank->features_fork_id = fd_features_store_apply( fd_bank_features( bank ), bank->features_fork_id, next_features );
 }
 
 void
@@ -918,12 +923,13 @@ fd_runtime_update_bank_hash( fd_bank_t *        bank,
       bank->f.signature_count,
       new_bank_hash );
 
+  fd_banks_t const * banks = fd_bank_get_banks( bank );
   fd_hashes_apply_hard_forks(
     new_bank_hash,
     bank->f.slot,
     bank->f.parent_slot,
-    bank->f.hard_forks,
-    bank->f.hard_fork_cnt );
+    banks->hard_forks,
+    __atomic_load_n( &banks->hard_fork_cnt, __ATOMIC_ACQUIRE ) );
 
   /* Update the bank hash */
   bank->f.bank_hash = *new_bank_hash;
@@ -1540,7 +1546,7 @@ fd_runtime_init_bank_from_genesis( fd_banks_t *         banks,
     /* FIXME Why is there a previous blockhash at genesis?  Why is the
              last_hash field an option type in Agave, if even the first
              real block has a previous blockhash? */
-    fd_blockhashes_t *    bhq  = fd_blockhashes_init( &bank->f.block_hash_queue, 0UL );
+    fd_blockhashes_t *    bhq  = fd_blockhashes_init( fd_blockhashes_store_root( fd_bank_blockhashes( bank ) ), 0UL );
     fd_blockhash_info_t * info = fd_blockhashes_push_new( bhq, genesis_hash );
     info->lamports_per_signature = 0UL;
   }
@@ -1597,7 +1603,7 @@ fd_runtime_init_bank_from_genesis( fd_banks_t *         banks,
     }
   }
 
-  fd_features_restore( &bank->f.features, accdb, bank->accdb_fork_id, bank->f.slot, &bank->f.epoch_schedule );
+  fd_features_restore( fd_features_store_root( fd_bank_features( bank ) ), accdb, bank->accdb_fork_id, bank->f.slot, &bank->f.epoch_schedule );
 
   /* https://github.com/anza-xyz/agave/blob/9bcf93e368b5fb52c21677ed8c7f0360eb93b5b7/runtime/src/bank.rs#L6237-L6242 */
   if( FD_UNLIKELY( FD_FEATURE_ACTIVE_BANK( bank, remove_runtime_float_ops ) ) ) {

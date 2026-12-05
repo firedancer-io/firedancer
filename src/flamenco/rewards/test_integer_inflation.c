@@ -100,7 +100,15 @@ reset_bank( ulong                    slots_per_epoch,
             ulong                    first_normal_epoch,
             ulong                    first_normal_slot,
             fd_slot_params_t const * base ) {
+  static fd_banks_t banks_stub[1] __attribute__((aligned(FD_BANKS_ALIGN)));
+  static uchar      feat_mem[ 8192UL ] __attribute__((aligned(FD_FEATURES_STORE_ALIGN)));
   memset( bank, 0, sizeof(fd_bank_t) );
+  FD_TEST( fd_features_store_footprint( 2UL, 1UL )<=sizeof(feat_mem) );
+  fd_features_store_t * feat_store = fd_features_store_join( fd_features_store_new( feat_mem, 2UL, 1UL ) );
+  FD_TEST( feat_store );
+  banks_stub->features_offset = (ulong)feat_store - (ulong)banks_stub;
+  bank->banks_data_offset     = (ulong)bank       - (ulong)banks_stub;
+  bank->features_fork_id      = fd_features_store_init_root( feat_store );
   bank->f.epoch_schedule = (fd_epoch_schedule_t){
     .slots_per_epoch             = slots_per_epoch,
     .leader_schedule_slot_offset = slots_per_epoch,
@@ -109,8 +117,9 @@ reset_bank( ulong                    slots_per_epoch,
     .first_normal_slot           = first_normal_slot,
   };
   bank->f.slot_params_default = *base;
-  fd_features_disable_all( &bank->f.features );
-  bank->f.features.remove_runtime_float_ops = 0UL;
+  fd_features_t * f = fd_features_store_root( feat_store );
+  fd_features_disable_all( f );
+  f->remove_runtime_float_ops = 0UL;
 }
 
 static void
@@ -123,7 +132,7 @@ set_epoch( ulong epoch ) {
 static void
 test_historical_slot_time_decay( void ) {
   reset_bank( 32UL, 0, 0UL, 0UL, &FD_SLOT_PARAMS_400MS );
-  bank->f.features.reduce_slot_time_to_200ms = 1UL;
+  fd_features_store_root( fd_bank_features( bank ) )->reduce_slot_time_to_200ms = 1UL;
 
   FD_TEST( fd_slot_params_at_slot( bank, 31UL ).ns_per_slot==FD_SLOT_PARAMS_400MS.ns_per_slot );
   FD_TEST( fd_slot_params_at_slot( bank, 32UL ).ns_per_slot==FD_SLOT_PARAMS_200MS.ns_per_slot );
@@ -353,7 +362,7 @@ static scenario_vector_t const scenario_vectors[] = {
 static void
 setup_scenario( scenario_t const * s ) {
   reset_bank( s->slots_per_epoch, s->warmup, s->first_normal_epoch, s->first_normal_slot, s->base );
-  for( ulong i=0UL; i<s->act_cnt; i++ ) bank->f.features.f[ s->act[i].off>>3 ] = s->act[i].slot;
+  for( ulong i=0UL; i<s->act_cnt; i++ ) fd_features_store_root( fd_bank_features( bank ) )->f[ s->act[i].off>>3 ] = s->act[i].slot;
 }
 
 static void
@@ -412,7 +421,7 @@ test_feature_activation( void ) {
 static void
 test_float_path_unchanged( void ) {
   reset_bank( 32UL, 0, 0UL, 0UL, &FD_SLOT_PARAMS_400MS );
-  bank->f.features.remove_runtime_float_ops = FD_FEATURE_DISABLED;
+  fd_features_store_root( fd_bank_features( bank ) )->remove_runtime_float_ops = FD_FEATURE_DISABLED;
   bank->f.inflation = (fd_inflation_t){ .initial = 0.08, .terminal = 0.015, .taper = 0.15 };
   set_epoch( 3UL );
   double year     = slot_in_year_for_inflation( bank );

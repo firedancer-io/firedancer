@@ -569,7 +569,8 @@ publish_epoch_info( fd_replay_tile_t *  ctx,
   fd_epoch_schedule_t const * schedule = &bank->f.epoch_schedule;
   ulong epoch = fd_slot_to_epoch( schedule, bank->f.slot, NULL ) + fd_ulong_if( next_epoch, 1UL, 0UL );
 
-  fd_features_t const * features = &bank->f.features;
+  fd_features_t         features_scratch[1];
+  fd_features_t const * features = fd_features_store_read( fd_bank_features( bank ), bank->features_fork_id, features_scratch );
 
   fd_runtime_stack_t * runtime_stack = ctx->runtime_stack;
 
@@ -1146,7 +1147,7 @@ publish_slot_completed( fd_replay_tile_t *        ctx,
   }
 
   fd_hash_t const * bank_hash  = &bank->f.bank_hash;
-  fd_hash_t const * block_hash = fd_blockhashes_peek_last_hash( &bank->f.block_hash_queue );
+  fd_hash_t const * block_hash = fd_blockhashes_store_peek_last_hash( fd_bank_blockhashes( bank ), bank->blockhashes_fork_id );
   FD_TEST( block_hash );
 
   if( FD_LIKELY( !is_initial ) ) fd_txncache_finalize_fork( ctx->txncache, bank->txncache_fork_id, 0UL, block_hash->uc );
@@ -1455,9 +1456,6 @@ prepare_leader_bank( fd_replay_tile_t * ctx,
     FD_LOG_CRIT(( "invariant violation: bank is NULL for slot %lu", slot ));
   }
 
-  /* pin the cost tracker for the duration of the leader slot */
-  fd_cost_tracker_store_pin( fd_bank_cost_tracker( ctx->leader_bank ), ctx->leader_bank->cost_tracker_fork_id );
-
   ctx->leader_bank->preparation_begin_nanos = now;
 
   ctx->leader_bank->f.slot = slot;
@@ -1486,6 +1484,12 @@ prepare_leader_bank( fd_replay_tile_t * ctx,
   int is_epoch_boundary = 0;
   fd_runtime_block_execute_prepare( ctx->banks, ctx->leader_bank, ctx->accdb, ctx->runtime_stack, ctx->capture_ctx, &is_epoch_boundary );
   FD_CHECK_CRIT( !is_epoch_boundary || FD_FEATURE_ACTIVE_BANK( ctx->leader_bank, alpenglow ), "alpenglow feature is not active" );
+
+  /* Pin the cost tracker, blockhash queue, and final feature set for
+     the duration of the leader slot. */
+  fd_cost_tracker_store_pin( fd_bank_cost_tracker( ctx->leader_bank ), ctx->leader_bank->cost_tracker_fork_id );
+  fd_blockhashes_store_pin( fd_bank_blockhashes( ctx->leader_bank ), ctx->leader_bank->blockhashes_fork_id );
+  fd_features_store_pin( fd_bank_features( ctx->leader_bank ), ctx->leader_bank->features_fork_id );
 
   ulong max_tick_height;
   if( FD_UNLIKELY( FD_RUNTIME_EXECUTE_SUCCESS!=fd_runtime_compute_max_tick_height( parent_bank->f.ticks_per_slot, slot, &max_tick_height ) ) ) {
@@ -1660,8 +1664,7 @@ try_become_leader( fd_replay_tile_t *  ctx,
   fd_hash_t parent_cmr = block_id_ele->latest_mr;
   fd_hash_t parent_dmr = *parent_block_id;
 
-  fd_blockhashes_t const * block_hash_queue = &reset_bank->f.block_hash_queue;
-  fd_hash_t const * last_hash = fd_blockhashes_peek_last_hash( block_hash_queue );
+  fd_hash_t const * last_hash = fd_blockhashes_store_peek_last_hash( fd_bank_blockhashes( reset_bank ), reset_bank->blockhashes_fork_id );
   FD_TEST( last_hash );
   fd_hash_t parent_blockhash = *last_hash;
 
@@ -2177,7 +2180,9 @@ restore_default_slot_params( fd_bank_t const *    bank,
   /* A reduction is effective if any reduce_slot_time gate with a slot
      time no greater than the genesis slot time is effective.
      https://github.com/anza-xyz/agave/blob/4f8937b9568f7672ce0edcf67501666a95df015b/runtime/src/slot_params.rs#L332-L349 */
-  int reduction_effective = fd_slot_params_any_reduction_effective( &bank->f.features,
+  fd_features_t         features_scratch[1];
+  fd_features_t const * features = fd_features_store_read( fd_bank_features( bank ), bank->features_fork_id, features_scratch );
+  int reduction_effective = fd_slot_params_any_reduction_effective( features,
                                                                     &bank->f.epoch_schedule,
                                                                     bank->f.slot,
                                                                     genesis_params.ns_per_slot );
@@ -2231,7 +2236,7 @@ init_after_snapshot( fd_replay_tile_t *  ctx,
 
   char const * one_offs[ 16UL ];
   for( ulong i=0UL; i<ctx->enable_features_cnt; i++ ) one_offs[ i ] = ctx->enable_features[ i ];
-  fd_features_enable_one_offs( &bank->f.features, one_offs, (uint)ctx->enable_features_cnt, 0UL );
+  fd_features_enable_one_offs( fd_features_store_root( fd_bank_features( bank ) ), one_offs, (uint)ctx->enable_features_cnt, 0UL );
   FD_CHECK_CRIT( FD_FEATURE_ACTIVE_BANK( bank, alpenglow ), "alpenglow feature is not active" );
   bank->f.alpenglow_migration_slot = fd_alpenglow_migration_slot( bank, ctx->accdb );
 
@@ -2269,7 +2274,7 @@ init_after_snapshot( fd_replay_tile_t *  ctx,
   fd_progcache_reset( ctx->progcache );
   bank->progcache_fork_id = fd_progcache_fork_id_initial();
 
-  bank->f.warmup_cooldown_rate_epoch = fd_slot_to_epoch( &bank->f.epoch_schedule, bank->f.features.reduce_stake_warmup_cooldown, NULL );
+  bank->f.warmup_cooldown_rate_epoch = fd_slot_to_epoch( &bank->f.epoch_schedule, fd_bank_feature_get( bank, offsetof(fd_features_t, reduce_stake_warmup_cooldown)>>3 ), NULL );
   fd_stake_delegations_t * root_delegations = fd_banks_stake_delegations_root_query( ctx->banks );
   uchar              stake_history_data[ FD_SYSVAR_STAKE_HISTORY_BINCODE_SZ ];
   fd_stake_history_t stake_history_[1];
@@ -2350,6 +2355,8 @@ process_motor_done( fd_replay_tile_t *                 ctx,
 
   /* unpin when we know leader bank done executing txns */
   fd_cost_tracker_store_unpin( fd_bank_cost_tracker( ctx->leader_bank ), ctx->leader_bank->cost_tracker_fork_id );
+  fd_blockhashes_store_unpin( fd_bank_blockhashes( ctx->leader_bank ), ctx->leader_bank->blockhashes_fork_id );
+  fd_features_store_unpin( fd_bank_features( ctx->leader_bank ), ctx->leader_bank->features_fork_id );
 
   if( FD_UNLIKELY( !slot_ended->completed ) ) {
     /* The leader slot was aborted by a reset mid-production.  The
@@ -2447,7 +2454,7 @@ boot_genesis( fd_replay_tile_t *        ctx,
   fd_txncache_reset( ctx->txncache );
   bank->txncache_fork_id  = fd_txncache_attach_child ( ctx->txncache, (fd_txncache_fork_id_t){USHORT_MAX} );
 
-  fd_hash_t const * block_hash = fd_blockhashes_peek_last_hash( &bank->f.block_hash_queue );
+  fd_hash_t const * block_hash = fd_blockhashes_store_peek_last_hash( fd_bank_blockhashes( bank ), bank->blockhashes_fork_id );
   fd_txncache_finalize_fork( ctx->txncache, bank->txncache_fork_id, 0UL, block_hash->uc );
 
   init_after_snapshot( ctx, stem );
@@ -2737,6 +2744,8 @@ dispatch_task( fd_replay_tile_t *  ctx,
       bank->refcnt++;
 
       fd_cost_tracker_store_pin( fd_bank_cost_tracker( bank ), bank->cost_tracker_fork_id );
+      fd_blockhashes_store_pin( fd_bank_blockhashes( bank ), bank->blockhashes_fork_id );
+      fd_features_store_pin( fd_bank_features( bank ), bank->features_fork_id );
 
       if( FD_UNLIKELY( !bank->first_transaction_scheduled_nanos ) ) bank->first_transaction_scheduled_nanos = fd_clock_tile_now( ctx->clock );
 
@@ -3528,6 +3537,8 @@ process_exec_task_done( fd_replay_tile_t *          ctx,
       ulong txn_idx           = msg->txn_exec->txn_idx;
       ulong max_compute_units = fd_cost_tracker_store_peek( fd_bank_cost_tracker( bank ), bank->cost_tracker_fork_id )->block_cost_limit;
       fd_cost_tracker_store_unpin( fd_bank_cost_tracker( bank ), bank->cost_tracker_fork_id );
+      fd_blockhashes_store_unpin( fd_bank_blockhashes( bank ), bank->blockhashes_fork_id );
+      fd_features_store_unpin( fd_bank_features( bank ), bank->features_fork_id );
 
       if( FD_UNLIKELY( !ctx->identity_vote_rooted ) ) {
         /* Query the txn signature against vote_tracker (never
@@ -3970,9 +3981,10 @@ snapmk_start( fd_replay_tile_t *  ctx,
   ctx->snapmk.bank_idx    = bank->idx;
   ctx->snapmk.incremental = !!incremental;
 
-  /* Snapmk reads the bank's epoch credits in place, so they stay
-     pinned in memory until snapmk_done. */
+  /* Snapmk reads the bank's epoch credits and blockhash queue in place,
+     so they stay pinned in memory until snapmk_done. */
   FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( bank ), bank->epoch_credits_fork_id ) );
+  fd_blockhashes_store_pin( fd_bank_blockhashes( bank ), bank->blockhashes_fork_id );
 
   /* Send SNAP_START message to snapmk. */
   fd_replay_snap_start_t * msg = fd_chunk_to_laddr( ctx->snapmk_out->mem, ctx->snapmk_out->chunk );
@@ -4033,6 +4045,7 @@ snapmk_done( fd_replay_tile_t *  ctx,
   }
 
   fd_epoch_credits_view_fini( ctx->snapmk.epoch_credits_view );
+  fd_blockhashes_store_unpin( fd_bank_blockhashes( bank ), bank->blockhashes_fork_id );
   bank->refcnt--;
   ctx->snapmk.active = 0;
 }

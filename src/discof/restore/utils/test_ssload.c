@@ -24,6 +24,8 @@ setup_valid_manifest_base( fd_snapshot_manifest_t * manifest ) {
   manifest->ticks_per_slot = 64UL;
   manifest->blockhashes_len = 1UL;
   manifest->blockhashes[0].hash_index = 0UL;
+  /* Some tests extend the queue; give each entry a distinct hash. */
+  for( ulong i=0UL; i<FD_BLOCKHASHES_MAX; i++ ) FD_STORE( ulong, manifest->blockhashes[i].hash, i );
   manifest->epoch_schedule_params.slots_per_epoch             = 432000UL;
   manifest->epoch_schedule_params.leader_schedule_slot_offset = 432000UL;
 }
@@ -248,6 +250,10 @@ test_blockhash_queue( fd_snapshot_manifest_t * manifest ) {
   manifest->blockhashes[1].hash_index = 0UL;
   manifest->blockhashes[2].hash_index = 1UL;
   FD_TEST( VALIDATE_MANIFEST( manifest )==0 );
+
+  /* The same hash at two distinct indices is invalid. */
+  fd_memcpy( manifest->blockhashes[2].hash, manifest->blockhashes[0].hash, sizeof(manifest->blockhashes[2].hash) );
+  FD_TEST( VALIDATE_MANIFEST( manifest )==-1 );
 
   /* Empty blockhashes. */
   fd_memset( manifest, 0, sizeof(*manifest) );
@@ -620,7 +626,7 @@ test_recover_blockhash_queue_gap( fd_wksp_t * wksp, fd_snapshot_manifest_t * man
   FD_TEST( VALIDATE_MANIFEST( manifest )==0 );
   FD_TEST( fd_ssload_recover_apply( manifest, bank, seed )==0 );
 
-  fd_blockhashes_t * bhq = &bank->f.block_hash_queue;
+  fd_blockhashes_t * bhq = fd_blockhashes_store_root( fd_bank_blockhashes( bank ) );
 
   /* Four entries; index 103 is skipped and takes no space. */
   FD_TEST( fd_blockhash_deq_cnt( bhq->d.deque )==4UL );
@@ -810,6 +816,9 @@ test_recover_preserves_snapin_stake_delegations( fd_wksp_t * wksp, fd_snapshot_m
   setup_valid_manifest_base( manifest );
   manifest->accdb_fork_id    = 37U;
   manifest->txncache_fork_id = 38U;
+  manifest->hard_fork_cnt    = 2UL;
+  manifest->hard_forks[0]    = (fd_hard_fork_t){ .slot = 5UL, .cnt = 2UL };
+  manifest->hard_forks[1]    = (fd_hard_fork_t){ .slot = 9UL, .cnt = 1UL };
 
   uchar pubkey_x[32]; fd_memset( pubkey_x, 0xBB, 32 );
   uchar ident_x[32];  fd_memset( ident_x,  0xB1, 32 );
@@ -841,6 +850,9 @@ test_recover_preserves_snapin_stake_delegations( fd_wksp_t * wksp, fd_snapshot_m
   FD_TEST( bank->accdb_fork_id.val==37U );
   FD_TEST( bank->parent_accdb_fork_id.val==37U );
   FD_TEST( bank->txncache_fork_id.val==38U );
+  FD_TEST( banks->hard_fork_cnt==2UL );
+  FD_TEST( banks->hard_forks[0].slot==5UL && banks->hard_forks[0].cnt==2UL );
+  FD_TEST( banks->hard_forks[1].slot==9UL && banks->hard_forks[1].cnt==1UL );
 
   /* ssload must leave the cache populated by snapin untouched. */
   FD_TEST( test_stake_delegations_contains( sd, (fd_pubkey_t *)pubkey_s ) );
@@ -861,6 +873,8 @@ test_recover_preserves_snapin_stake_delegations( fd_wksp_t * wksp, fd_snapshot_m
   setup_valid_manifest_base( manifest );
   manifest->accdb_fork_id    = 39U;
   manifest->txncache_fork_id = 40U;
+  manifest->hard_fork_cnt    = 1UL;
+  manifest->hard_forks[0]    = (fd_hard_fork_t){ .slot = 11UL, .cnt = 3UL };
 
   uchar pubkey_y[32]; fd_memset( pubkey_y, 0xDD, 32 );
   uchar ident_y[32];  fd_memset( ident_y,  0xD1, 32 );
@@ -879,6 +893,8 @@ test_recover_preserves_snapin_stake_delegations( fd_wksp_t * wksp, fd_snapshot_m
   FD_TEST( bank->accdb_fork_id.val==39U );
   FD_TEST( bank->parent_accdb_fork_id.val==39U );
   FD_TEST( bank->txncache_fork_id.val==40U );
+  FD_TEST( banks->hard_fork_cnt==1UL );
+  FD_TEST( banks->hard_forks[0].slot==11UL && banks->hard_forks[0].cnt==3UL );
 
   /* snapin's delegation remains present. */
   FD_TEST( test_stake_delegations_contains( sd, (fd_pubkey_t *)pubkey_s ) );
@@ -942,6 +958,7 @@ test_recover_preserves_snapin_stake_delegations( fd_wksp_t * wksp, fd_snapshot_m
 
   FD_TEST( VALIDATE_MANIFEST( manifest )==0 );
   FD_TEST( fd_ssload_recover_apply( manifest, bank, seed )==0 );
+  FD_TEST( !banks->hard_fork_cnt );
   FD_TEST( fd_vote_stakes_query_t_1( vote_stakes, bank->vote_stakes_fork_id, (fd_pubkey_t *)pubkey_x, q ) );
   FD_TEST( q->block_revenue_commission_bps==1111U && q->pending_delegator_rewards==11UL );
   FD_TEST( fd_vote_stakes_query_t_2( vote_stakes, bank->vote_stakes_fork_id, (fd_pubkey_t *)pubkey_w, q ) );

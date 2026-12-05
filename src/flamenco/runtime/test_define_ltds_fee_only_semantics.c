@@ -14,7 +14,7 @@
 
 static void
 set_gate( fd_bank_t * bank, int on ) {
-  bank->f.features.define_ltds_fee_only_semantics = on ? 0UL : FD_FEATURE_DISABLED;
+  bank->features_fork_id = fd_features_store_set( fd_bank_features( bank ), bank->features_fork_id, offsetof(fd_features_t, define_ltds_fee_only_semantics)>>3, on ? 0UL : FD_FEATURE_DISABLED );
 }
 
 static void
@@ -135,7 +135,7 @@ build_minimal_fees_only_txn( fd_bank_t const *   bank,
   txn->recent_blockhash_off = 0;
   txn->acct_addr_off        = 32;
 
-  fd_memcpy( txn_p->payload,      fd_blockhashes_peek_last_hash( &bank->f.block_hash_queue ), sizeof(fd_hash_t)   );
+  fd_memcpy( txn_p->payload,      fd_blockhashes_store_peek_last_hash( fd_bank_blockhashes( bank ), bank->blockhashes_fork_id ), sizeof(fd_hash_t)   );
   fd_memcpy( txn_p->payload + 32, fee_payer,   sizeof(fd_pubkey_t) );
   fd_memcpy( txn_p->payload + 64, bad_program, sizeof(fd_pubkey_t) );
 
@@ -169,7 +169,7 @@ build_limit_exceeded_txn( fd_bank_t const *   bank,
   txn->recent_blockhash_off = 0;
   txn->acct_addr_off        = 32;
 
-  fd_memcpy( txn_p->payload,       fd_blockhashes_peek_last_hash( &bank->f.block_hash_queue ), sizeof(fd_hash_t)   );
+  fd_memcpy( txn_p->payload,       fd_blockhashes_store_peek_last_hash( fd_bank_blockhashes( bank ), bank->blockhashes_fork_id ), sizeof(fd_hash_t)   );
   fd_memcpy( txn_p->payload +  32, fee_payer,                            sizeof(fd_pubkey_t) );
   fd_memcpy( txn_p->payload +  64, large_acct,                           sizeof(fd_pubkey_t) );
   fd_memcpy( txn_p->payload +  96, &fd_solana_compute_budget_program_id, sizeof(fd_pubkey_t) );

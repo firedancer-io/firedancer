@@ -222,8 +222,9 @@ env_build( fd_svm_mini_t *        mini,
   ulong root_bank_idx = fd_svm_mini_reset( mini, params );
   fd_bank_t * bank = fd_svm_mini_bank( mini, root_bank_idx );
 
-  fd_features_disable_all( &bank->f.features );
-  bank->f.features.loosen_cpi_size_restriction = 0UL;
+  fd_features_t * f = fd_features_store_root( fd_bank_features( bank ) );
+  fd_features_disable_all( f );
+  f->loosen_cpi_size_restriction = 0UL;
 
   /* Build txn_out: index 0 is the program; indices 1.. are the cfg accounts */
   static fd_txn_out_t txn_out[1];
@@ -2039,7 +2040,7 @@ test_stack_depth_limit( fd_svm_mini_t * mini ) {
           cfg->is_deprecated=dep;
           env_build( mini, cfg );
           fd_vm_t * vm = mini->vm;
-          vm->instr_ctx->bank->f.features.raise_cpi_nesting_limit_to_8 = simd_0268 ? 0UL : FD_FEATURE_DISABLED;
+          vm->instr_ctx->bank->features_fork_id = fd_features_store_set( fd_bank_features( vm->instr_ctx->bank ), vm->instr_ctx->bank->features_fork_id, offsetof(fd_features_t, raise_cpi_nesting_limit_to_8)>>3, simd_0268 ? 0UL : FD_FEATURE_DISABLED );
 
           ulong instr_va, infos_va, n_infos;
           if( abi==0 ) rust_cpi_build( vm, cfg, &instr_va, &infos_va, &n_infos );
@@ -2098,7 +2099,7 @@ run_trace_cpi( fd_svm_mini_t * mini,
   txn_in->txn             = txn_p;
   rt->instr.stack[0].txn_in = txn_in;
 
-  vm->instr_ctx->bank->f.features.early_instruction_trace_overflow_detection = early ? 0UL : FD_FEATURE_DISABLED;
+  vm->instr_ctx->bank->features_fork_id = fd_features_store_set( fd_bank_features( vm->instr_ctx->bank ), vm->instr_ctx->bank->features_fork_id, offsetof(fd_features_t, early_instruction_trace_overflow_detection)>>3, early ? 0UL : FD_FEATURE_DISABLED );
 
   rt->instr.trace_length = 1UL + cpi_cnt;
 

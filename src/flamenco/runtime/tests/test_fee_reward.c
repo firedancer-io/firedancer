@@ -300,7 +300,7 @@ setup_simd0232_fee_block( fd_svm_mini_t *     mini,
   *root_idx_out  = root_idx;
 
   fd_bank_t * root_bank = fd_svm_mini_bank( mini, root_idx );
-  FD_FEATURE_SET_ACTIVE( &root_bank->f.features, custom_commission_collector, 0UL );
+  FD_FEATURE_SET_ACTIVE( fd_features_store_root( fd_bank_features( root_bank ) ), custom_commission_collector, 0UL );
 
   ulong child_idx = fd_svm_mini_attach_child( mini, root_idx, 2UL );
   fd_bank_t * bank = fd_svm_mini_bank( mini, child_idx );
@@ -403,7 +403,7 @@ test_simd0232_fee_vote_account_collector( fd_svm_mini_t * mini ) {
   params->mock_block_collector_self = 1;
   ulong root_idx = fd_svm_mini_reset( mini, params );
   fd_bank_t * root_bank = fd_svm_mini_bank( mini, root_idx );
-  FD_FEATURE_SET_ACTIVE( &root_bank->f.features, custom_commission_collector, 0UL );
+  FD_FEATURE_SET_ACTIVE( fd_features_store_root( fd_bank_features( root_bank ) ), custom_commission_collector, 0UL );
 
   ulong child_idx = fd_svm_mini_attach_child( mini, root_idx, 2UL );
   fd_bank_t *        bank    = fd_svm_mini_bank   ( mini, child_idx );
@@ -441,7 +441,7 @@ test_simd0232_fee_stake_account_collector_cache( fd_svm_mini_t * mini ) {
   params->mock_block_collector_self = 1;
   ulong root_idx = fd_svm_mini_reset( mini, params );
   fd_bank_t * root_bank = fd_svm_mini_bank( mini, root_idx );
-  FD_FEATURE_SET_ACTIVE( &root_bank->f.features, custom_commission_collector, 0UL );
+  FD_FEATURE_SET_ACTIVE( fd_features_store_root( fd_bank_features( root_bank ) ), custom_commission_collector, 0UL );
 
   ulong child_idx = fd_svm_mini_attach_child( mini, root_idx, 2UL );
   fd_bank_t *        bank    = fd_svm_mini_bank   ( mini, child_idx );
@@ -604,7 +604,7 @@ test_simd0232_fee_capture_chain( fd_svm_mini_t * mini ) {
   ulong root_idx = fd_svm_mini_reset( mini, params );
 
   fd_bank_t * root_bank = fd_svm_mini_bank( mini, root_idx );
-  FD_FEATURE_SET_ACTIVE( &root_bank->f.features, custom_commission_collector, 0UL );
+  FD_FEATURE_SET_ACTIVE( fd_features_store_root( fd_bank_features( root_bank ) ), custom_commission_collector, 0UL );
 
   /* Feature account so the activation survives fd_features_restore at
      the boundaries. */
@@ -737,7 +737,7 @@ test_fee_relax_matrix( fd_svm_mini_t * mini ) {
       ulong root_idx = fd_svm_mini_reset( mini, params );
 
       fd_bank_t * root_bank = fd_svm_mini_bank( mini, root_idx );
-      if( relax ) FD_FEATURE_SET_ACTIVE( &root_bank->f.features, relax_post_exec_min_balance_check, 0UL );
+      if( relax ) FD_FEATURE_SET_ACTIVE( fd_features_store_root( fd_bank_features( root_bank ) ), relax_post_exec_min_balance_check, 0UL );
 
       ulong child_idx = fd_svm_mini_attach_child( mini, root_idx, 2UL );
       fd_bank_t *        bank    = fd_svm_mini_bank   ( mini, child_idx );
@@ -848,8 +848,8 @@ test_simd0232_fee_relax_deposit( fd_svm_mini_t * mini ) {
     ulong root_idx = fd_svm_mini_reset( mini, params );
 
     fd_bank_t * root_bank = fd_svm_mini_bank( mini, root_idx );
-    FD_FEATURE_SET_ACTIVE( &root_bank->f.features, custom_commission_collector, 0UL );
-    if( relax ) FD_FEATURE_SET_ACTIVE( &root_bank->f.features, relax_post_exec_min_balance_check, 0UL );
+    FD_FEATURE_SET_ACTIVE( fd_features_store_root( fd_bank_features( root_bank ) ), custom_commission_collector, 0UL );
+    if( relax ) FD_FEATURE_SET_ACTIVE( fd_features_store_root( fd_bank_features( root_bank ) ), relax_post_exec_min_balance_check, 0UL );
 
     ulong child_idx = fd_svm_mini_attach_child( mini, root_idx, 2UL );
     fd_bank_t *        bank    = fd_svm_mini_bank   ( mini, child_idx );
@@ -1004,8 +1004,8 @@ setup_simd0123_fee_block( fd_svm_mini_t *     mini,
   *root_idx_out  = root_idx;
 
   fd_bank_t * root_bank = fd_svm_mini_bank( mini, root_idx );
-  FD_FEATURE_SET_ACTIVE( &root_bank->f.features, custom_commission_collector, 0UL );
-  FD_FEATURE_SET_ACTIVE( &root_bank->f.features, block_revenue_sharing, block_revenue_sharing ? 0UL : FD_FEATURE_DISABLED );
+  FD_FEATURE_SET_ACTIVE( fd_features_store_root( fd_bank_features( root_bank ) ), custom_commission_collector, 0UL );
+  FD_FEATURE_SET_ACTIVE( fd_features_store_root( fd_bank_features( root_bank ) ), block_revenue_sharing, block_revenue_sharing ? 0UL : FD_FEATURE_DISABLED );
 
   ulong child_idx = fd_svm_mini_attach_child( mini, root_idx, 2UL );
   fd_bank_t * bank = fd_svm_mini_bank( mini, child_idx );
@@ -1292,8 +1292,8 @@ test_simd0123_fee_vote_account_collector( fd_svm_mini_t * mini ) {
   params->mock_block_collector_self         = 1;
   ulong root_idx = fd_svm_mini_reset( mini, params );
   fd_bank_t * root_bank = fd_svm_mini_bank( mini, root_idx );
-  FD_FEATURE_SET_ACTIVE( &root_bank->f.features, custom_commission_collector, 0UL );
-  FD_FEATURE_SET_ACTIVE( &root_bank->f.features, block_revenue_sharing,       0UL );
+  FD_FEATURE_SET_ACTIVE( fd_features_store_root( fd_bank_features( root_bank ) ), custom_commission_collector, 0UL );
+  FD_FEATURE_SET_ACTIVE( fd_features_store_root( fd_bank_features( root_bank ) ), block_revenue_sharing,       0UL );
 
   ulong child_idx = fd_svm_mini_attach_child( mini, root_idx, 2UL );
   fd_bank_t *        bank    = fd_svm_mini_bank   ( mini, child_idx );

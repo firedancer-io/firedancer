@@ -262,6 +262,8 @@ mock_runtime_block_execute_prepare_fn( fd_banks_t *         banks FD_PARAM_UNUSE
 
   *is_epoch_boundary = 1;
   bank->f.epoch = fd_slot_to_epoch( &bank->f.epoch_schedule, bank->f.slot, NULL );
+  bank->features_fork_id = fd_features_store_set( fd_bank_features( bank ), bank->features_fork_id,
+                                                  offsetof(fd_features_t, alpenglow)>>3, bank->f.slot );
 
   fd_stake_rewards_t * stake_rewards = fd_bank_stake_rewards_modify( bank );
   bank->stake_rewards_fork_id = fd_stake_rewards_init( stake_rewards,
@@ -558,11 +560,11 @@ setup_ctx( fd_replay_tile_t * ctx,
   root_bank->f.slot_params                 = FD_SLOT_PARAMS_400MS;
   root_bank->f.slot_params.hashes_per_tick = 4UL;
   root_bank->f.slot_params_default         = FD_SLOT_PARAMS_400MS;
-  root_bank->f.features.alpenglow          = FD_FEATURE_DISABLED;
+  fd_features_store_root( fd_bank_features( root_bank ) )->alpenglow = FD_FEATURE_DISABLED;
   fd_epoch_schedule_derive( &root_bank->f.epoch_schedule, 128UL, 128UL, 0 );
   fd_hash_t genesis_hash = { .ul = { 1UL } };
-  fd_blockhashes_init( &root_bank->f.block_hash_queue, 42UL );
-  fd_blockhash_info_t * bh_info = fd_blockhashes_push_new( &root_bank->f.block_hash_queue, &genesis_hash );
+  fd_blockhashes_t * root_bhq = fd_blockhashes_init( fd_blockhashes_store_root( fd_bank_blockhashes( root_bank ) ), 42UL );
+  fd_blockhash_info_t * bh_info = fd_blockhashes_push_new( root_bhq, &genesis_hash );
   FD_TEST( bh_info );
   bh_info->lamports_per_signature = 5000UL;
 
@@ -648,10 +650,12 @@ test_txn_completion_publish( fd_wksp_t * wksp ) {
   FD_TEST( bank->cost_tracker_fork_id==USHORT_MAX );
   bank->refcnt = 1UL;
 
-  /* Dispatch pins the bank's cost tracker until the task is done. */
+  /* Dispatch pins the bank's cost tracker and blockhash queue until the task is done. */
   fd_cost_tracker_store_t * cost_tracker_store = fd_bank_cost_tracker( bank );
   bank->cost_tracker_fork_id = fd_cost_tracker_store_new_fork( cost_tracker_store, USHORT_MAX );
   fd_cost_tracker_store_pin( cost_tracker_store, bank->cost_tracker_fork_id )->block_cost_limit = 48000000UL;
+  fd_blockhashes_store_pin( fd_bank_blockhashes( bank ), bank->blockhashes_fork_id );
+  fd_features_store_pin( fd_bank_features( bank ), bank->features_fork_id );
 
   mock_sched_txn_idx = 37UL;
   fd_memset( &mock_sched_txn, 0x5a, sizeof(mock_sched_txn) );
@@ -1311,6 +1315,7 @@ test_wait_info_produced_incr_cnt( fd_wksp_t * wksp ) {
 
   root->refcnt++;
   FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
+  fd_blockhashes_store_pin( fd_bank_blockhashes( root ), root->blockhashes_fork_id );
   ctx->snapmk.active      = 1;
   ctx->snapmk.incremental = 1;
   snapmk_done( ctx, NULL, 1 );
@@ -1322,6 +1327,7 @@ test_wait_info_produced_incr_cnt( fd_wksp_t * wksp ) {
 
   root->refcnt++;
   FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
+  fd_blockhashes_store_pin( fd_bank_blockhashes( root ), root->blockhashes_fork_id );
   ctx->snapmk.active      = 1;
   ctx->snapmk.incremental = 0;
   snapmk_done( ctx, NULL, 1 );
@@ -1333,6 +1339,7 @@ test_wait_info_produced_incr_cnt( fd_wksp_t * wksp ) {
 
   root->refcnt++;
   FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
+  fd_blockhashes_store_pin( fd_bank_blockhashes( root ), root->blockhashes_fork_id );
   ctx->snapmk.active      = 1;
   ctx->snapmk.incremental = 1;
   snapmk_done( ctx, NULL, 0 );
@@ -1460,14 +1467,14 @@ test_consensus_root_notification_handoff( fd_wksp_t * wksp ) {
   root->f.slot_params                 = FD_SLOT_PARAMS_400MS;
   root->f.slot_params.hashes_per_tick = 4UL;
   root->f.slot_params_default         = FD_SLOT_PARAMS_400MS;
-  root->f.features.alpenglow          = 0UL;
+  fd_features_store_root( fd_bank_features( root ) )->alpenglow = 0UL;
   fd_epoch_schedule_derive( &root->f.epoch_schedule, 128UL, 128UL, 0 );
 
   fd_hash_t root_id  = { .ul = { 100UL } };
   fd_hash_t child_id = { .ul = { 200UL } };
   root->f.block_id   = root_id;
-  fd_blockhashes_init( &root->f.block_hash_queue, 42UL );
-  FD_TEST( fd_blockhashes_push_new( &root->f.block_hash_queue, &root_id ) );
+  fd_blockhashes_init( fd_blockhashes_store_root( fd_bank_blockhashes( root ) ), 42UL );
+  FD_TEST( fd_blockhashes_push_new( fd_blockhashes_store_root( fd_bank_blockhashes( root ) ), &root_id ) );
 
   ulong chain_cnt = fd_block_id_map_chain_cnt_est( bank_cnt );
   ctx->block_id_arr = fd_wksp_alloc_laddr( wksp, alignof(fd_block_id_ele_t), sizeof(fd_block_id_ele_t)*bank_cnt, 1UL );
@@ -2178,8 +2185,8 @@ test_root_from_footer( fd_wksp_t * wksp ) {
   fd_hash_t id2     = { .ul = { 202UL } };
   fd_hash_t id3     = { .ul = { 203UL } };
   fd_bank_t * root = setup_rooting_ctx( ctx, wksp, &root_id );
-  fd_blockhashes_init( &root->f.block_hash_queue, 42UL );
-  FD_TEST( fd_blockhashes_push_new( &root->f.block_hash_queue, &root_id ) );
+  fd_blockhashes_init( fd_blockhashes_store_root( fd_bank_blockhashes( root ) ), 42UL );
+  FD_TEST( fd_blockhashes_push_new( fd_blockhashes_store_root( fd_bank_blockhashes( root ) ), &root_id ) );
 
   ulong out_idx = ctx->replay_out->idx;
   ulong seq0    = test_stem_seqs[ out_idx ];
@@ -2280,8 +2287,8 @@ test_footer_cert_tasks( fd_wksp_t * wksp ) {
   static fd_replay_tile_t ctx[ 1 ];
   fd_hash_t root_id = { .ul = { 100UL } };
   fd_bank_t * root = setup_rooting_ctx( ctx, wksp, &root_id );
-  fd_blockhashes_init( &root->f.block_hash_queue, 42UL );
-  FD_TEST( fd_blockhashes_push_new( &root->f.block_hash_queue, &root_id ) );
+  fd_blockhashes_init( fd_blockhashes_store_root( fd_bank_blockhashes( root ) ), 42UL );
+  FD_TEST( fd_blockhashes_push_new( fd_blockhashes_store_root( fd_bank_blockhashes( root ) ), &root_id ) );
 
   fd_vote_stakes_t * vote_stakes = fd_bank_vote_stakes( root );
   ushort             fork_id     = root->vote_stakes_fork_id;
@@ -2498,8 +2505,8 @@ test_slot_completed_keeps_leader_sentinel( fd_wksp_t * wksp ) {
   fd_hash_t root_id = { .ul = { 100UL } };
   fd_hash_t id1     = { .ul = { 201UL } };
   fd_bank_t * root = setup_rooting_ctx( ctx, wksp, &root_id );
-  fd_blockhashes_init( &root->f.block_hash_queue, 42UL );
-  FD_TEST( fd_blockhashes_push_new( &root->f.block_hash_queue, &root_id ) );
+  fd_blockhashes_init( fd_blockhashes_store_root( fd_bank_blockhashes( root ) ), 42UL );
+  FD_TEST( fd_blockhashes_push_new( fd_blockhashes_store_root( fd_bank_blockhashes( root ) ), &root_id ) );
 
   mock_footer_finalize = 1;
   memset( mock_footer, 0, sizeof(fd_block_footer_t) );
@@ -2877,9 +2884,11 @@ test_process_rotor_fec_dead_prefix( fd_wksp_t * wksp ) {
 
   /* It dies, as on a malformed microblock where the leader cut it off,
      after BLOCK_START cloned it. */
-  pre_bank->state                                   = FD_BANK_STATE_REPLAYABLE;
-  pre_bank->f.slot                                  = 4UL;
-  pre_bank->f.features.alpenglow_fast_leader_handover = 0UL;
+  pre_bank->state            = FD_BANK_STATE_REPLAYABLE;
+  pre_bank->f.slot           = 4UL;
+  pre_bank->features_fork_id = root_bank->features_fork_id;
+  fd_features_store_acquire( fd_bank_features( pre_bank ), pre_bank->features_fork_id );
+  pre_bank->features_fork_id = fd_features_store_set( fd_bank_features( pre_bank ), pre_bank->features_fork_id, offsetof(fd_features_t, alpenglow_fast_leader_handover)>>3, 0UL );
   ulong seq_dead = test_stem_seqs[ out_idx ];
   mark_bank_dead( ctx, test_stem, pre_idx, FD_EVENT_BLOCK_COMPLETED_DEAD_REASON_BAD_FOOTER, FD_EVENT_BLOCK_COMPLETED_ABANDONED_REASON_NOT_ABANDONED, NULL );
   FD_TEST( pre_bank->state==FD_BANK_STATE_DEAD );
@@ -2927,8 +2936,8 @@ init_prefix_dead_latest( fd_wksp_t * wksp,
   fd_hash_t mr_root = { .ul = { 100 } };
   init_root( ctx, &mr_root );
   fd_bank_t * root_bank = fd_banks_root( ctx->banks );
-  root_bank->state                                     = FD_BANK_STATE_FROZEN;
-  root_bank->f.features.alpenglow_fast_leader_handover = flh_slot;
+  root_bank->state = FD_BANK_STATE_FROZEN;
+  fd_features_store_root( fd_bank_features( root_bank ) )->alpenglow_fast_leader_handover = flh_slot;
   fd_hash_t root_bid = { .ul = { 0xBEEFUL } };
   fd_block_id_ele_t * root_ele = &ctx->block_id_arr[ root_bank->idx ];
   root_ele->block_info    = fd_block_id( 0UL, root_bid.uc );
@@ -2946,12 +2955,13 @@ init_prefix_dead_latest( fd_wksp_t * wksp,
   fd_bank_t * pre_bank = fd_banks_bank_query( ctx->banks, pre_idx );
   FD_TEST( pre_bank->state==FD_BANK_STATE_INIT );
   if( cloned ) {
-    pre_bank->state                                     = FD_BANK_STATE_REPLAYABLE;
-    pre_bank->f.slot                                    = slot;
-    pre_bank->f.features.alpenglow_fast_leader_handover = flh_slot;
+    pre_bank->state            = FD_BANK_STATE_REPLAYABLE;
+    pre_bank->f.slot           = slot;
+    pre_bank->features_fork_id = root_bank->features_fork_id;
+    fd_features_store_acquire( fd_bank_features( pre_bank ), pre_bank->features_fork_id );
+    pre_bank->features_fork_id = fd_features_store_set( fd_bank_features( pre_bank ), pre_bank->features_fork_id, offsetof(fd_features_t, alpenglow_fast_leader_handover)>>3, flh_slot );
   } else {
-    pre_bank->f.slot                                    = 0UL;                 /* never cloned: stale features */
-    pre_bank->f.features.alpenglow_fast_leader_handover = FD_FEATURE_DISABLED;
+    pre_bank->f.slot = 0UL; /* never cloned: features_fork_id is USHORT_MAX */
   }
 
   ulong out_idx  = ctx->replay_out->idx;
@@ -3625,7 +3635,9 @@ test_dead_block_children_drop( fd_wksp_t * wksp ) {
   ulong       idx5  = fd_block_id_ele_get_idx( ctx->block_id_arr, ele5 );
   fd_bank_t * bank5 = fd_banks_bank_query( ctx->banks, idx5 );
   FD_TEST( bank5 );
-  bank5->state = FD_BANK_STATE_REPLAYABLE;                          /* as at finalize */
+  bank5->state            = FD_BANK_STATE_REPLAYABLE;               /* as at finalize */
+  bank5->features_fork_id = fd_banks_root( ctx->banks )->features_fork_id;
+  fd_features_store_acquire( fd_bank_features( bank5 ), bank5->features_fork_id );
 
   /* Rule it dead, as replay_block_finalize does on a bad footer. */
   ulong seq_dead = test_stem_seqs[ out_idx ];
@@ -3716,7 +3728,9 @@ test_stale_id_key_does_not_shadow_rebuild( fd_wksp_t * wksp ) {
     fd_block_id_ele_t * ele = fd_block_id_map_ele_query( ctx->block_id_map, &key, NULL, ctx->block_id_arr );
     ulong               idx = fd_block_id_ele_get_idx( ctx->block_id_arr, ele );
     fd_bank_t *         b   = fd_banks_bank_query( ctx->banks, idx );
-    b->state = FD_BANK_STATE_REPLAYABLE;
+    b->state            = FD_BANK_STATE_REPLAYABLE;
+    b->features_fork_id = fd_banks_root( ctx->banks )->features_fork_id;
+    fd_features_store_acquire( fd_bank_features( b ), b->features_fork_id );
     mark_bank_dead( ctx, test_stem, idx, FD_EVENT_BLOCK_COMPLETED_DEAD_REASON_BAD_FOOTER, FD_EVENT_BLOCK_COMPLETED_ABANDONED_REASON_NOT_ABANDONED, NULL );
     b->refcnt = 0UL;
     fd_banks_prune_cancel_info_t cancel[ 1 ];
@@ -3954,6 +3968,25 @@ end_leader_slot( fd_replay_tile_t * ctx,
   FD_TEST( ctx->recv_poh );
 }
 
+/* Leader completion must release the feature set selected during prepare,
+   not the one inherited from the parent. */
+
+static void
+test_leader_feature_activation( fd_wksp_t * wksp ) {
+  static fd_replay_tile_t ctx[ 1 ];
+  fd_hash_t root_id = { .ul = { 0xBEEFUL } };
+  fd_hash_t id1     = { .ul = { 201UL } };
+  fd_bank_t * parent = setup_ag_leader_ctx( ctx, wksp, &root_id, &id1 );
+  mock_epoch_boundary_enabled = 1;
+
+  FD_TEST( try_become_leader( ctx, test_stem, FD_METRICS_SAMPLE_REASON_LEADER_START, 0UL ) );
+  FD_TEST( ctx->leader_bank->features_fork_id!=parent->features_fork_id );
+  FD_TEST( FD_FEATURE_JUST_ACTIVATED_BANK( ctx->leader_bank, alpenglow ) );
+  end_leader_slot( ctx, 2UL );
+
+  FD_LOG_NOTICE(( "pass: test_leader_feature_activation" ));
+}
+
 /* Our block id never comes back (rotor dropped our own shreds) while
    the cluster finalizes a sibling chain.  Once replay roots past the
    leader slot, the leader slot is abandoned instead of wedging
@@ -4169,7 +4202,7 @@ test_ag_become_leader_publishes_parent( fd_wksp_t * wksp ) {
   fd_frag_meta_t const * m = test_stem_mcaches[ out_idx ] + fd_mcache_line_idx( seq0, test_stem_depths[ out_idx ] );
   FD_TEST( m->sig==REPLAY_SIG_BECAME_LEADER && m->sz==sizeof(fd_became_leader_t) );
   fd_became_leader_t const * msg = fd_chunk_to_laddr_const( ctx->replay_out->mem, m->chunk );
-  fd_hash_t const * last_hash = fd_blockhashes_peek_last_hash( &b1->f.block_hash_queue );
+  fd_hash_t const * last_hash = fd_blockhashes_store_peek_last_hash( fd_bank_blockhashes( b1 ), b1->blockhashes_fork_id );
   FD_TEST( last_hash );
   FD_TEST( msg->slot==2UL && msg->parent_slot==1UL );
   FD_TEST( msg->bank_idx==ctx->leader_bank->idx );
@@ -4345,8 +4378,8 @@ setup_snapshot_test_ctx( fd_replay_tile_t *   ctx,
 
   fd_bank_t * root = fd_banks_init_bank( ctx->banks );
   FD_TEST( root );
-  fd_features_disable_all( &root->f.features );
-  root->f.features.alpenglow          = 0UL;
+  fd_features_disable_all( fd_features_store_root( fd_bank_features( root ) ) );
+  fd_features_store_root( fd_bank_features( root ) )->alpenglow = 0UL;
   root->f.slot                        = snapshot_slot;
   root->f.parent_slot                 = snapshot_slot ? (snapshot_slot - 1UL) : 0UL;
   /* Nonzero, else the WFS bank hash memcmp compares zero against zero
@@ -4362,8 +4395,8 @@ setup_snapshot_test_ctx( fd_replay_tile_t *   ctx,
   fd_epoch_schedule_derive( &root->f.epoch_schedule, 128UL, 128UL, 0 );
   fd_hash_t root_id = { .ul = { 100UL + snapshot_slot } };
   root->f.block_id  = root_id;
-  fd_blockhashes_init( &root->f.block_hash_queue, 42UL );
-  FD_TEST( fd_blockhashes_push_new( &root->f.block_hash_queue, &root_id ) );
+  fd_blockhashes_init( fd_blockhashes_store_root( fd_bank_blockhashes( root ) ), 42UL );
+  FD_TEST( fd_blockhashes_push_new( fd_blockhashes_store_root( fd_bank_blockhashes( root ) ), &root_id ) );
 
   ctx->block_id_arr = fd_wksp_alloc_laddr( wksp, alignof(fd_block_id_ele_t), sizeof(fd_block_id_ele_t)*bank_cnt, 1UL );
   FD_TEST( ctx->block_id_arr );
@@ -4778,6 +4811,7 @@ main( int     argc,
   test_dead_block_children_drop( wksp );
   test_stale_id_key_does_not_shadow_rebuild( wksp ); fd_wksp_reset( wksp, 42U );
   test_identity_switch_quiesces_replay( wksp );     fd_wksp_reset( wksp, 42U );
+  test_leader_feature_activation( wksp );           fd_wksp_reset( wksp, 42U );
   test_ag_leader_abandon_on_root_past_leader_slot( wksp ); fd_wksp_reset( wksp, 42U );
   test_ag_become_leader_refuses_settled_slot( wksp ); fd_wksp_reset( wksp, 42U );
   test_ag_become_leader_publishes_parent( wksp );   fd_wksp_reset( wksp, 42U );

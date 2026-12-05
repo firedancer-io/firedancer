@@ -50,12 +50,12 @@ void
 fd_solfuzz_pb_restore_fee_rate_governor( fd_bank_t *                              bank,
                                          fd_exec_test_fee_rate_governor_t const * fee_rate_governor );
 
-/* Initializes the blockhash queue in the bank from the given protobuf
-   blockhash queue entries. */
+/* Restores the fixture's blockhash queue on the root and its sole
+   child, the execution bank. */
 void
-fd_solfuzz_pb_restore_blockhash_queue( fd_bank_t *                                    bank,
-                                       fd_exec_test_blockhash_queue_entry_t const *   entries,
-                                       ulong                                          entries_cnt );
+fd_solfuzz_pb_restore_blockhash_queue( fd_bank_t *                                  bank,
+                                       fd_exec_test_blockhash_queue_entry_t const * entries,
+                                       ulong                                        entries_cnt );
 
 /* Retrieves the slot number from the clock sysvar account within the
    given account states list.  Throws FD_LOG_ERR if the clock sysvar
@@ -69,6 +69,13 @@ fd_solfuzz_pb_get_slot( fd_exec_test_acct_state_t const * acct_states,
 int
 fd_solfuzz_pb_restore_features( fd_features_t *                    features,
                                 fd_exec_test_feature_set_t const * feature_set );
+
+/* Restores the fixture's feature set on the root and shares it with
+   its sole child, the execution bank.  Fails if a passed-in feature is
+   unknown / not supported. */
+int
+fd_solfuzz_pb_restore_bank_features( fd_bank_t *                        bank,
+                                     fd_exec_test_feature_set_t const * feature_set );
 
 /* Due to how Firedancer's VM CU accounting works, when execution
    fails with the CU meter exhausted, we cannot compare the data
