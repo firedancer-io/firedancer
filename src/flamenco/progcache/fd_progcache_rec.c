@@ -2,6 +2,7 @@
 #include "fd_progcache_clock.h"
 #include "../../util/racesan/fd_racesan_target.h"
 #include "../vm/fd_vm.h" /* fd_vm_syscall_set, fd_vm_validate */
+#include "../vm/fd_vm_private.h"
 
 /* A free record is always write-locked: fd_progcache_rec_release leaves it so
    and rec_init_inflight hands it to the acquirer read-locked, so a stale
@@ -262,6 +263,38 @@ fd_progcache_rec_load( fd_progcache_rec_t *            rec,
   if( FD_UNLIKELY( !vm ) ) FD_LOG_CRIT(( "fd_vm_init failed" ));
 
   if( FD_UNLIKELY( fd_vm_validate( vm )!=FD_VM_SUCCESS ) ) return NULL;
+
+  /* sBPFv3 does not map bytecode to VM memory, allowing us to rewrite
+     it into a more interpreter-friendly form. */
+  if( FD_VM_SBPF_STATIC_SYSCALLS( elf_info->sbpf_version ) &&
+      FD_VM_SBPF_ENABLE_STRICTER_ELF_HEADERS( elf_info->sbpf_version ) ) {
+    int     has_lddw = !FD_VM_SBPF_DISABLE_LDDW( elf_info->sbpf_version );
+    uchar * text_b   = (uchar *)prog->text;
+    for( ulong i=0UL; i<prog->info.text_cnt; i++ ) {
+      ulong ins = FD_LOAD( ulong, text_b + i*8UL );
+      ulong opc = ins & 0xffUL;
+      if( FD_UNLIKELY( has_lddw && opc==0x18UL ) ) { i++; continue; }
+      if( opc==0x85UL ) {
+        ulong src = fd_vm_instr_src( ins );
+        uint  imm = fd_vm_instr_imm( ins );
+        if( src==1UL ) {
+          /* virtual BPF call instruction */
+          long target_pc_l = fd_long_sat_add( (long)i, fd_long_sat_add( (long)(int)imm, 1L ) );
+          if( target_pc_l>=0L && (ulong)target_pc_l<prog->info.text_cnt ) {
+            ulong new_ins = (ins & 0x00000000ffffff00UL) | 0x88UL | ((ulong)(uint)target_pc_l << 32);
+            FD_STORE( ulong, text_b + i*8UL, new_ins );
+          }
+        } else if( src==0UL ) {
+          /* virtual syscall instruction */
+          if( fd_vm_syscall_query( imm, syscall_set ) ) {
+            uint  slot    = FD_SBPF_SYSCALL_SLOT( imm );
+            ulong new_ins = (ins & 0x00000000ffffff00UL) | 0x89UL | ((ulong)slot << 32);
+            FD_STORE( ulong, text_b + i*8UL, new_ins );
+          }
+        }
+      }
+    }
+  }
 
   return rec;
 }
