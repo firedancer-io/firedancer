@@ -13,10 +13,33 @@
 #define FD_BLS_DST               "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_"
 #define FD_BLS_DST_SZ            (sizeof(FD_BLS_DST)-1UL)
 
+#if FD_HAS_AVX512
+
+#include "../../util/simd/fd_avx512.h"
+
+#define FD_BLS_ALIGNED __attribute__((aligned(64)))
+
+typedef struct FD_BLS_ALIGNED {
+   wwv_t m1;
+   wwv_t m2;
+} fd_bls_fp_t;
+
+typedef struct { fd_bls_fp_t c[2]; } fd_bls_fp2_t;
+
+typedef blst_scalar fd_bls_sec_t;
+/* Complete homogeneous projective points. */
+typedef struct FD_BLS_ALIGNED { fd_bls_fp_t  x, y, z; } fd_bls_pub_t;
+typedef struct FD_BLS_ALIGNED { fd_bls_fp2_t x, y, z; } fd_bls_sig_t;
+typedef struct FD_BLS_ALIGNED { fd_bls_fp2_t x, y;    } fd_bls_hash_t;
+
+#else
+
 typedef blst_scalar    fd_bls_sec_t;
 typedef blst_p1        fd_bls_pub_t;
 typedef blst_p2        fd_bls_sig_t;
 typedef blst_p2_affine fd_bls_hash_t;
+
+#endif
 
 #define SET_NAME fd_bls_set
 #define SET_MAX  FD_BLS_SET_MAX
@@ -38,16 +61,14 @@ void fd_bls_sec_sign( fd_bls_sec_t const * sec, uchar const * msg, ulong msg_sz,
 
 /* Public Keys (G1).  fd_bls_pub_de accepts compressed or uncompressed
    encodings and rejects infinity and points outside G1. */
-int  fd_bls_pub_de          ( fd_bls_pub_t * pub, uchar const * buf, ulong buf_sz );
-/* fd_bls_pub_de_unchecked checks that the encoding is a curve point,
-   but skips the infinity and G1 subgroup checks.  It is only for keys
-   that have already passed those checks. */
-int  fd_bls_pub_de_unchecked( fd_bls_pub_t * pub, uchar const buf[ static FD_BLS_PUB_SZ ] );
+int fd_bls_pub_de( fd_bls_pub_t * pub, uchar const * buf, ulong buf_sz );
+int fd_bls_pub_de_unchecked( fd_bls_pub_t * pub, uchar const buf[ static FD_BLS_PUB_SZ ] );
 void fd_bls_pub_compress( fd_bls_pub_t const * pub, uchar buf[ static FD_BLS_PUB_COMPRESSED_SZ ] );
-void fd_bls_pub_add     ( fd_bls_pub_t * out, fd_bls_pub_t const * a, fd_bls_pub_t const * b );
-void fd_bls_pub_neg     ( fd_bls_pub_t * out, fd_bls_pub_t const * a );
-int  fd_bls_pub_is_inf  ( fd_bls_pub_t const * pub );
+void fd_bls_pub_add( fd_bls_pub_t * out, fd_bls_pub_t const * a, fd_bls_pub_t const * b );
+void fd_bls_pub_neg( fd_bls_pub_t * out, fd_bls_pub_t const * a );
+int fd_bls_pub_is_inf( fd_bls_pub_t const * pub );
 int  fd_bls_pub_eq      ( fd_bls_pub_t const * a, fd_bls_pub_t const * b );
+
 /* Overwrites out with the sum of the set-selected public keys.  The
    cached variant may use full (the sum of pubs[0..pub_cnt)) to subtract
    the complement when set is dense.  full may be NULL. */
@@ -55,8 +76,7 @@ void fd_bls_pub_sum       ( fd_bls_pub_t * out, fd_bls_pub_t const * pubs,      
 void fd_bls_pub_sum_cached( fd_bls_pub_t * out, fd_bls_pub_t const * pubs, ulong pub_cnt, fd_bls_set_t const * set, fd_bls_pub_t const * full );
 
 /* Signatures (G2).  fd_bls_sig_de and _de_compressed subgroup-check their
-   input.  _de_unchecked only checks that an uncompressed encoding is a curve
-   point.*/
+   input.  _de_unchecked performs no subgroup check. */
 void fd_bls_sig_ser          ( fd_bls_sig_t const * sig, uchar buf[ static FD_BLS_SIG_SZ ] );
 void fd_bls_sig_compress     ( fd_bls_sig_t const * sig, uchar buf[ static FD_BLS_SIG_COMPRESSED_SZ ] );
 int  fd_bls_sig_de           ( fd_bls_sig_t * sig, uchar const buf[ static FD_BLS_SIG_SZ ] );
