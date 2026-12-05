@@ -798,6 +798,19 @@ fd_runtime_block_sysvar_update_pre_execute( fd_bank_t *        bank,
   fd_sysvar_last_restart_slot_update( bank, accdb, capture_ctx );
 }
 
+/* ALUT_BATCH_MAX bounds the lookup tables read by one batch, and
+   ALUT_BUF_SZ the table data a batch holds: whole tables are packed
+   into it until the next one does not fit, which then starts the next
+   batch.  A transaction's tables (typically one to three, each a few
+   KiB) take one batch; the worst case (127 maximum-size tables) about
+   sixteen. */
+
+#define ALUT_BATCH_MAX (64UL)
+#define ALUT_BUF_SZ    (64UL<<10)
+
+FD_STATIC_ASSERT( ALUT_BATCH_MAX<=FD_ACCDB_MAX_TX_ACCOUNT_LOCKS, alut_batch );
+FD_STATIC_ASSERT( ALUT_BUF_SZ>=FD_LOOKUP_TABLE_SZ_MAX,         alut_buf   );
+
 int
 fd_runtime_load_txn_address_lookup_tables( fd_txn_t const *         txn,
                                            uchar const *            payload,
@@ -812,33 +825,39 @@ fd_runtime_load_txn_address_lookup_tables( fd_txn_t const *         txn,
   fd_alut_interp_t interp[1];
   fd_alut_interp_new( interp, out_accts_alt, txn, payload, hashes, slot );
 
+  /* Read the tables in batches with fd_accdb_read_batch_nocache, so a
+     transaction's tables share their index lookups and disk reads
+     instead of each paying a metadata probe and its own acquire.
+     Errors keep their precedence: tables are checked in order, each for
+     not found, then owner, then size, then contents.  A table over the
+     size limit is never read, only its owner and length. */
   fd_txn_acct_addr_lut_t const * addr_luts = fd_txn_get_address_tables_const( txn );
-  for( ulong i=0UL; i<txn->addr_table_lookup_cnt; i++ ) {
-    fd_txn_acct_addr_lut_t const * addr_lut = &addr_luts[i];
-    fd_pubkey_t addr_lut_acc = FD_LOAD( fd_pubkey_t, payload+addr_lut->addr_off );
+  ulong                          lut_cnt   = txn->addr_table_lookup_cnt;
 
-    /* Preserve not-found and owner error precedence without acquiring
-       or reading an oversized account's data. */
-    uchar owner[32];
-    ulong data_len;
-    if( FD_UNLIKELY( !fd_accdb_read_one_meta( accdb, fork_id, addr_lut_acc.uc, owner, &data_len ) ) ) {
-      return FD_RUNTIME_TXN_ERR_ADDRESS_LOOKUP_TABLE_NOT_FOUND;
-    }
-    if( FD_UNLIKELY( !fd_memeq( owner, fd_solana_address_lookup_table_program_id.key, sizeof(fd_pubkey_t) ) ) ) {
-      return FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_OWNER;
-    }
-    if( FD_UNLIKELY( data_len>FD_LOOKUP_TABLE_SZ_MAX ) ) {
-      return FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_DATA;
-    }
+  fd_pubkey_t key  [ ALUT_BATCH_MAX ];
+  fd_pubkey_t owner[ ALUT_BATCH_MAX ];
+  ulong lamports[ ALUT_BATCH_MAX ];
+  ulong data_len[ ALUT_BATCH_MAX ];
+  ulong data_off[ ALUT_BATCH_MAX ];
+  uchar buf     [ ALUT_BUF_SZ ] __attribute__((aligned(8)));
 
-    fd_acc_t acc = fd_accdb_read_one( accdb, fork_id, addr_lut_acc.uc );
-    if( FD_UNLIKELY( !acc.lamports ) ) {
-      fd_accdb_unread_one( accdb, &acc );
-      return FD_RUNTIME_TXN_ERR_ADDRESS_LOOKUP_TABLE_NOT_FOUND;
+  for( ulong base=0UL; base<lut_cnt; ) {
+    ulong cnt = fd_ulong_min( ALUT_BATCH_MAX, lut_cnt-base );
+    for( ulong k=0UL; k<cnt; k++ ) key[ k ] = FD_LOAD( fd_pubkey_t, payload+addr_luts[ base+k ].addr_off );
+    ulong done = fd_accdb_read_batch_nocache( accdb, fork_id, cnt, key, lamports, data_len, owner, data_off,
+                                              FD_LOOKUP_TABLE_SZ_MAX, buf, sizeof(buf) );
+    FD_TEST( done );  /* the buffer holds any one table */
+
+    for( ulong k=0UL; k<done; k++ ) {
+      if( FD_UNLIKELY( !lamports[ k ] ) ) return FD_RUNTIME_TXN_ERR_ADDRESS_LOOKUP_TABLE_NOT_FOUND;
+      if( FD_UNLIKELY( !fd_memeq( owner[ k ].uc, fd_solana_address_lookup_table_program_id.key, sizeof(fd_pubkey_t) ) ) ) {
+        return FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_OWNER;
+      }
+      if( FD_UNLIKELY( data_len[ k ]>FD_LOOKUP_TABLE_SZ_MAX ) ) return FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_DATA;
+      int err = fd_alut_interp_next( interp, key[ k ].uc, owner[ k ].uc, buf+data_off[ k ], data_len[ k ] );
+      if( FD_UNLIKELY( err ) ) return err;
     }
-    int err = fd_alut_interp_next( interp, &addr_lut_acc, acc.owner, acc.data, acc.data_len );
-    fd_accdb_unread_one( accdb, &acc );
-    if( FD_UNLIKELY( err ) ) return err;
+    base += done;
   }
 
   return FD_RUNTIME_EXECUTE_SUCCESS;
