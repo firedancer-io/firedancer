@@ -2,6 +2,7 @@
 #define HEADER_fd_src_flamenco_accdb_fd_accdb_cache_h
 
 #include "../../util/fd_util_base.h"
+#include "../../ballet/txn/fd_txn.h"
 
 /* fd_accdb_cache.h provides a static algorithm for determining, given a
    fixed size cache_footprint specified by an operator, how to allocate
@@ -47,7 +48,7 @@
    account-lock limit.  FD_ACCDB_MAX_TXN_PER_ACQUIRE mirrors
    FD_PACK_MAX_TXN_PER_BUNDLE, a bundle coalesces up to that many
    transactions into one acquire. */
-#define FD_ACCDB_MAX_TX_ACCOUNT_LOCKS (64UL)
+#define FD_ACCDB_MAX_TX_ACCOUNT_LOCKS (MAX_TX_ACCOUNT_LOCKS)
 #define FD_ACCDB_MAX_TXN_PER_ACQUIRE  (5UL)
 #define FD_ACCDB_MAX_ACQUIRE_CNT      (FD_ACCDB_MAX_TXN_PER_ACQUIRE*FD_ACCDB_MAX_TX_ACCOUNT_LOCKS)
 
@@ -66,8 +67,8 @@
    = 3 slots in the worst-case-matching class for a writable account
    that already exists there.
 
-   So worst case (all 64 writable + existing in the same class) gives
-   64 * (1+1+1) = 192 slots per class per transaction.
+   So worst case (all 96 writable + existing in the same class) gives
+   96 * (1+1+1) = 288 slots per class per transaction.
 
    A read-only pubkey contributes at most (1)+(3) = 2 in any class (no
    writable +1 every class).  Unfortunately
@@ -90,11 +91,11 @@
 
    To summarize:
 
-   Bundles disabled: 3 *  64 = 192 slots/class (worst case single transaction)
-   Bundles enabled:  5 * 192 = 960 slots/class (worst case 5-transaction bundle)
+   Bundles disabled: 3 *  96 =  288 slots/class (worst case single transaction)
+   Bundles enabled:  5 * 288 = 1440 slots/class (worst case 5-transaction bundle)
 
-   The above works out to ~2.10 GiB minimum cache budget for bundles
-   disabled, and ~10.47 GiB minimum cache budget for bundles enabled. */
+   The above works out to ~3.14 GiB minimum cache budget for bundles
+   disabled, and ~15.70 GiB minimum cache budget for bundles enabled. */
 
 #define FD_ACCDB_CACHE_MIN_RESERVED_TXN (3UL*FD_ACCDB_MAX_TX_ACCOUNT_LOCKS)
 #define FD_ACCDB_CACHE_MIN_RESERVED_BUNDLE (3UL*FD_ACCDB_MAX_ACQUIRE_CNT)

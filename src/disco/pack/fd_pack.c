@@ -1397,8 +1397,9 @@ validate_transaction( fd_pack_t               * pack,
   if( FD_UNLIKELY( !fd_pack_can_fee_payer_afford( accts, ord->rewards    ) ) ) return FD_PACK_INSERT_REJECT_UNAFFORDABLE;
   /*           ... that are so big they'll never run */
   if( FD_UNLIKELY( ord->compute_est >= pack->lim->max_cost_per_block       ) ) return FD_PACK_INSERT_REJECT_TOO_LARGE;
-  /*           ... that load too many accounts (ignoring 9LZdXeKGeBV6hRLdxS1rHbHoEUsKqesCC2ZAPTPKJAbK) */
-  if( FD_UNLIKELY( fd_txn_account_cnt( txn, FD_TXN_ACCT_CAT_ALL )>64UL     ) ) return FD_PACK_INSERT_REJECT_ACCOUNT_CNT;
+  /*           ... that load too many accounts */
+  ulong acct_lock_limit = fd_ulong_if( txn->transaction_version==FD_TXN_V1, pack->lim->max_v1_account_locks, MAX_TX_ACCOUNT_LOCKS_V0 );
+  if( FD_UNLIKELY( fd_txn_account_cnt( txn, FD_TXN_ACCT_CAT_ALL )>acct_lock_limit ) ) return FD_PACK_INSERT_REJECT_ACCOUNT_CNT;
   /*           ... that duplicate an account address */
   if( FD_UNLIKELY( fd_chkdup_check( chkdup, accts, imm_cnt, alt, alt_cnt ) ) ) return FD_PACK_INSERT_REJECT_DUPLICATE_ACCT;
   /*           ... that try to write to a sysvar */
@@ -1528,7 +1529,7 @@ insert_txn( fd_pack_t         * pack,
   /* Since the pool uses ushorts, the size of the pool is < USHORT_MAX.
      Each transaction can reference an account at most once, which means
      that the total number of references for an account is < USHORT_MAX.
-     If these were ulongs, the array would be 512B, which is kind of a
+     If these were ulongs, the array would be 768B, which is kind of a
      lot to zero out.*/
   ushort penalties[ FD_TXN_ACCT_ADDR_MAX ] = {0};
   uchar  penalty_idx[ FD_TXN_ACCT_ADDR_MAX ];
@@ -1538,7 +1539,7 @@ insert_txn( fd_pack_t         * pack,
 
   if( FD_UNLIKELY( cumulative_penalty ) ) { /* Optimize for high parallelism case */
     /* Compute a weighted random choice */
-    ulong roll = (ulong)fd_rng_uint_roll( pack->rng, (uint)cumulative_penalty ); /* cumulative_penalty < USHORT_MAX*64 < UINT_MAX */
+    ulong roll = (ulong)fd_rng_uint_roll( pack->rng, (uint)cumulative_penalty ); /* cumulative_penalty < USHORT_MAX*FD_TXN_ACCT_ADDR_MAX < UINT_MAX */
     ulong i = 0UL;
     /* Find the right one.  This can be done in O(log N), but I imagine
        N is normally so small that doesn't matter. */
@@ -1669,7 +1670,7 @@ fd_pack_insert_bundle_cancel( fd_pack_t          * pack,
 
 /* Explained below */
 #define BUNDLE_L_PRIME 37896771UL
-#define BUNDLE_N       313721UL
+#define BUNDLE_N       311843UL
 #define RC_TO_REL_BUNDLE_IDX( r, c ) (BUNDLE_N - ((ulong)(r) * 1UL<<32)/((ulong)(c) * BUNDLE_L_PRIME))
 
 /* bundle_txn_declared_tip returns the tip that this transaction sends
@@ -1938,7 +1939,7 @@ fd_pack_insert_bundle_fini( fd_pack_t          * pack,
      are both uints, and the comparison is done by cross-multiplication
      as ulongs.  We actually use the c_i value for testing if
      transactions fit, etc.  so let's assume that's fixed, and we know
-     it's in the range [1020, 1,551,570].
+     it's in the range [1020, 1,560,914].
 
      This means, if c_0, c_1, ... c_4 are the CU costs of the
      transactions in the first bundle, we require r_0/c_0 > r_1/c_1 >
@@ -2007,10 +2008,10 @@ fd_pack_insert_bundle_fini( fd_pack_t          * pack,
 
      Thus, we'd like to make N as big as possible, avoiding overflow.
      r_0, ..., r_4 are all uints, and taking the bounds from above,
-     given that for any i, i' c_i/c_{i'} <= 1551570/1020 < 1522, we have
-               r_i < 1 + 1551570 * Lj + 8*1522.
+     given that for any i, i' c_i/c_{i'} <= 1560914/1020 < 1531, we have
+               r_i < 1 + 1560914 * Lj + 8*1531.
      To avoid overflow, we assert the right-hand side is < 2^32, which
-     implies N <= 313721.
+     implies N <= 311843.
 
      We want to use a fixed point representation for L so that the
      entire computation can be done with integer arithmetic.  We can do
@@ -2018,16 +2019,16 @@ fd_pack_insert_bundle_fini( fd_pack_t          * pack,
      we compute ceil( c_4*Lj ) as floor( (c_4 * L' * j + 2^s - 1)/2^s ),
      so c_4 * L' * j + 2^s should fit in a ulong.  With j<=N, this gives
      s<=32, so we set s=32, which means L' = 37896771 >= 9/1020 * 2^32.
-     Note that 1 + 1551570 * L' * N + 8*1522 + 2^32 is approximately
+     Note that 1 + 1560914 * L' * N + 8*1531 + 2^32 is approximately
      2^63.999992.
 
      Note that this is all checked by a proof of the code translated
      into Z3.  Unfortunately CBMC was too slow to prove this code
      directly. */
      FD_STATIC_ASSERT( FD_PACK_MIN_TXN_COST==   1020UL, adjust_constants );
-     FD_STATIC_ASSERT( FD_PACK_MAX_TXN_COST==1551570UL, adjust_constants );
+     FD_STATIC_ASSERT( FD_PACK_MAX_TXN_COST==1560914UL, adjust_constants );
 #define BUNDLE_L_PRIME 37896771UL
-#define BUNDLE_N       313721UL
+#define BUNDLE_N       311843UL
 
   if( FD_UNLIKELY( pack->relative_bundle_idx>BUNDLE_N ) ) {
     /* Walk worst to best, which is last to first within each bundle.
@@ -3106,12 +3107,15 @@ void
 fd_pack_set_block_limits( fd_pack_t * pack, fd_pack_limits_t const * limits ) {
   FD_TEST( limits->max_cost_per_block      >= FD_PACK_MAX_COST_PER_BLOCK_LOWER_BOUND      );
   FD_TEST( limits->max_write_cost_per_acct >= FD_PACK_MAX_WRITE_COST_PER_ACCT_LOWER_BOUND );
+  FD_TEST( limits->max_v1_account_locks    >= MAX_TX_ACCOUNT_LOCKS_V0                     );
+  FD_TEST( limits->max_v1_account_locks    <= MAX_TX_ACCOUNT_LOCKS                         );
 
   pack->lim->max_microblocks_per_block    = limits->max_microblocks_per_block;
   pack->lim->max_data_bytes_per_block     = limits->max_data_bytes_per_block;
   pack->lim->max_cost_per_block           = limits->max_cost_per_block;
   pack->lim->max_write_cost_per_acct      = limits->max_write_cost_per_acct;
   pack->lim->max_allocated_data_per_block = limits->max_allocated_data_per_block;
+  pack->lim->max_v1_account_locks         = limits->max_v1_account_locks;
 }
 
 void

@@ -357,7 +357,7 @@ FD_UNIT_TEST( transaction_account_count_is_bounded ) {
   FD_TEST( fd_txn_builder_fee_payer_set( builder, &fee ) );
   fd_txn_builder_blockhash_set( builder, &bhash );
   FD_TEST( fd_txn_builder_instr_open( builder, &program, NULL, 0UL ) );
-  for( ulong i=0UL; i<FD_TXN_ACCT_ADDR_MAX-2UL; i++ ) {
+  for( ulong i=0UL; i<FD_TXN_ACCT_ADDR_MAX_V0-2UL; i++ ) {
     fd_acct_addr_t acct_i = addr( (uchar)( 0x80UL + i ) );
     FD_TEST( fd_txn_builder_instr_account_push( builder, &acct_i, FD_TXN_ACCT_CAT_NONE ) );
   }

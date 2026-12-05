@@ -17,14 +17,14 @@
 
 FD_STATIC_ASSERT( MAX_TXN_PER_MICROBLOCK*FD_TXN_ACCT_ADDR_MAX<4096UL, map_size );
 
-#define FD_PACK_REBATE_SUM_CAPACITY (5UL*1024UL)
+#define FD_PACK_REBATE_SUM_CAPACITY (8UL*1024UL)
 
 typedef struct {
   fd_acct_addr_t key; /* account address */
   ulong rebate_cus;
 } fd_pack_rebate_entry_t;
 
-#define FD_PACK_REBATE_SUM_MAP_FOOTPRINT (4UL*sizeof(ulong) + 8192UL*sizeof(fd_pack_rebate_entry_t))
+#define FD_PACK_REBATE_SUM_MAP_FOOTPRINT (4UL*sizeof(ulong) + 16384UL*sizeof(fd_pack_rebate_entry_t))
 #define FD_PACK_REBATE_SUM_MAP_ALIGN     (8UL)
 
 struct fd_pack_rebate_sum_private {

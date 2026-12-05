@@ -1748,6 +1748,7 @@ try_become_leader( fd_replay_tile_t *  ctx,
   msg->limits.slot_max_write_cost_per_acct      = cost_tracker->account_cost_limit;
   msg->limits.slot_max_allocated_data_per_block = cost_tracker->data_size_limit;
   msg->limits.slot_max_data_shreds              = bank->f.slot_params.max_shred_idx;
+  msg->limits.slot_max_v1_account_locks         = FD_FEATURE_ACTIVE_BANK( bank, increase_tx_v1_account_lock_limit ) ? MAX_TX_ACCOUNT_LOCKS : MAX_TX_ACCOUNT_LOCKS_V0;
 
   publish_replay_out( ctx, stem, REPLAY_SIG_BECAME_LEADER, sizeof(fd_became_leader_t) );
   metrics_trigger( ctx, reason, reason==FD_METRICS_SAMPLE_REASON_LEADER_START ? msg->slot : end_slot );
