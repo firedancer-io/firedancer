@@ -393,11 +393,11 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
     fd_shred_set_first_t const * set = &sets[ set_of[ n ] ];
     if( set->slot<=input->root_slot || set->slot>=input->root_slot+slot_max ) continue;
 
-    /* Whether repair had given up on the slot's block, and whether the
-       block had all its FEC sets, before this shred. */
+    /* Whether repair had given up on the slot's block, and whether it
+       had delivered all of the block, before this shred. */
     fd_repair_slot_meta_t * meta        = fd_repair_slot_meta( repair, set->slot );
     fd_repair_blk_t const * eager       = fd_repair_blk_pool_ele_const( repair->blk_pool, meta->eager_blk_idx );
-    int                     whole       = eager && eager->cmpl_fec_cnt && eager->buff_fec_cnt==eager->cmpl_fec_cnt;
+    int                     delivered   = eager && eager->cmpl_fec_cnt && eager->cons_fec_cnt==eager->cmpl_fec_cnt;
     int                     invalidated = meta->invalidated;
 
     /* Step 3: fd_repair_slot_invalidated() or fd_repair_shred_insert(),
@@ -432,9 +432,9 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
                    ( fd_block_marker_de( marker, fd_shred_data_payload( shred0 ), fd_shred_payload_sz( shred0 ) ) || marker->kind!=FD_BLOCK_MARKER_KIND_HEADER || marker->header.parent_slot!=shred0->slot-shred0->data.parent_off );
     }
 
-    /* Repair gave up on the block before it had all its FEC sets, and
+    /* Repair gave up on the block before delivering all of it, and
        never delivers the rest. */
-    if( ( !invalidated && meta->invalidated && !whole ) || bad_header ) {
+    if( ( !invalidated && meta->invalidated && !delivered ) || bad_header ) {
       effects->block_parse_result = FD_EXEC_TEST_BLOCK_PARSE_RESULT_REJECTED_INVALID_HEADER;
     }
 
