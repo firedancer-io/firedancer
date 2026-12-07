@@ -76,7 +76,6 @@ typedef struct {
 static void
 capture_completed_fec( fd_spad_t *                spad,
                        fd_fec_set_t const *       set,
-                       fd_bmtree_node_t const *   mr,
                        fd_shred_completed_fec_t * out ) {
   fd_memset( out, 0, sizeof(fd_shred_completed_fec_t) );
 
@@ -107,7 +106,11 @@ capture_completed_fec( fd_spad_t *                spad,
   fd_shred_t const * last = fd_shred_parse( set->data_shreds[ data_cnt-1U ].b, FD_SHRED_MIN_SZ, FD_SHRED_PROTOCOL_BLK_MAX );
   FD_TEST( last );
 
-  memcpy( out->mr.hash, mr->hash, sizeof(out->mr.hash) );
+  /* Derive the FEC set's merkle root from a shred's inclusion proof. */
+  uchar bmtree_mem[ FD_BMTREE_COMMIT_FOOTPRINT( FD_SHRED_MERKLE_LAYER_CNT ) ] __attribute__((aligned(FD_BMTREE_COMMIT_ALIGN)));
+  fd_bmtree_node_t root[1];
+  FD_TEST( fd_shred_merkle_root( base_data, bmtree_mem, root ) );
+  memcpy( out->mr.hash, root->hash, sizeof(out->mr.hash) );
   out->slot              = base_data->slot;
   out->fec_set_idx       = base_data->fec_set_idx;
   out->parent_off        = base_data->data.parent_off;
@@ -299,9 +302,10 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
        on completion count, so overflow here is a harness sizing bug. */
     FD_TEST( completed_cnt<max_fec_results );
 
-    /* Construct the completed FEC set record. */
+    /* Construct the completed FEC set record.  The merkle root is derived
+       from the shred's inclusion proof inside capture_completed_fec. */
     fd_shred_completed_fec_t * rec = &completed[ completed_cnt ];
-    capture_completed_fec( runner->spad, out_fec_set, out_merkle_root, rec );
+    capture_completed_fec( runner->spad, out_fec_set, rec );
     rec->shred_idx = i;
 
     /* Buffer the completion; repair runs after the shred loop. */
