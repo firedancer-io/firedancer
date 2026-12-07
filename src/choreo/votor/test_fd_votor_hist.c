@@ -19,6 +19,10 @@ main( int argc, char ** argv ) {
   fd_votor_hist_t saved = out;
   FD_TEST( fd_votor_hist_de( buf, sz-1UL, &out )==-1 );
   FD_TEST( fd_memeq( &out, &saved, sizeof(out) ) );
+  hist.rec[0].slot = ULONG_MAX;
+  FD_TEST( !fd_votor_hist_ok( &hist ) && fd_votor_hist_ser( &hist, buf, sizeof(buf), &sz )==-1 );
+  FD_STORE( ulong, buf+FD_VOTOR_HIST_HDR_SZ, ULONG_MAX );
+  FD_TEST( fd_votor_hist_de( buf, FD_VOTOR_HIST_HDR_SZ+FD_VOTOR_HIST_REC_MAX_SZ, &out )==-1 );
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();
   return 0;

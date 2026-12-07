@@ -54,6 +54,8 @@ controller_init( int holds ) {
   ctx->id_switch.pending_key = FD_FAILOVER_SWITCH_KEY_CNT;
   ctx->deadline_slot         = FD_FAILOVER_SLOT_NULL;
   ctx->peer_floor            = FD_FAILOVER_SLOT_NULL;
+  ctx->peer_leader_slot      = FD_FAILOVER_SLOT_NULL;
+  ctx->peer_vote_bound       = FD_FAILOVER_SLOT_NULL;
   ctx->own_floor             = FD_FAILOVER_SLOT_NULL;
   ctx->adopt_anchor          = FD_FAILOVER_SLOT_NULL;
   ctx->empty_vote_after      = FD_FAILOVER_SLOT_NULL;
@@ -611,18 +613,26 @@ test_operator_switch( void ) {
 static void
 test_operator_failover_identity( void ) {
   fd_failover_tile_ctx_t * ctx = controller_init( 0 );
-  ctx->staked_addr    = FD_IP4_ADDR(10,0,0,2);
-  ctx->staked_seen_at = 900L;
+  ctx->staked_addr      = FD_IP4_ADDR(10,0,0,2);
+  ctx->staked_seen_at   = 900L;
+  ctx->peer_floor       = 100UL;
+  ctx->peer_leader_slot = 116UL;
+  ctx->peer_vote_bound  = 119UL;
   operator_frame( ctx, 1UL, 0x77, 0x77 );
   uchar third[ 32 ]; fd_memset( third, 0x77, 32UL );
   FD_TEST( ctx->hello.holds==1 && fd_memeq( ctx->installed, third, 32UL ) );
   FD_TEST( fd_memeq( ctx->hello.staked_pubkey, third, 32UL ) && fd_memeq( ctx->channel->self_hello.staked_pubkey, third, 32UL ) );
   FD_TEST( !ctx->staked_addr && !ctx->staked_seen_at );
+  FD_TEST( ctx->peer_floor==FD_FAILOVER_SLOT_NULL && ctx->peer_leader_slot==FD_FAILOVER_SLOT_NULL && ctx->peer_vote_bound==FD_FAILOVER_SLOT_NULL );
 
   /* The admin tile reports what failover hands off, the configured key
      does not come back on its own. */
+  ctx->peer_floor       = 100UL;
+  ctx->peer_leader_slot = 116UL;
+  ctx->peer_vote_bound  = 119UL;
   operator_frame( ctx, 2UL, 0x11, 0x77 );
   FD_TEST( !ctx->hello.holds && fd_memeq( ctx->hello.staked_pubkey, third, 32UL ) );
+  FD_TEST( ctx->peer_floor==100UL && ctx->peer_leader_slot==116UL && ctx->peer_vote_bound==119UL );
 
   /* Another installed key, as after failover promote <keypair> prepared
      the identity, means we do not run it. */
@@ -1298,11 +1308,11 @@ test_reject_peer_history( ulong advertised_tip, ulong rec_cnt, ulong trim, uchar
 }
 
 static void
-test_rejected_history_bounds( ulong tip, ulong last_leader_slot, ulong vote_bound, ulong expected ) {
+test_rejected_history_bounds( ulong initial_floor, ulong advertised_tip, ulong tip, ulong last_leader_slot, ulong vote_bound, uchar reason, ulong expected_floor, ulong expected ) {
   fd_failover_tile_ctx_t * ctx = controller_init( 0 );
   open_request( ctx, FD_FAILOVER_ACTION_HANDOFF_WAIT_PEER );
   pair( ctx, 77UL, 1, 1000L );
-  ctx->peer_floor = 100UL;
+  ctx->peer_floor = initial_floor;
   ctx->cmd_nonce  = 1UL;
   static fd_votor_hist_t hist;
   fd_memset( &hist, 0, sizeof(hist) );
@@ -1315,14 +1325,57 @@ test_rejected_history_bounds( ulong tip, ulong last_leader_slot, ulong vote_boun
   fd_failover_history_t history;
   FD_TEST( !fd_votor_hist_ser( &hist, history.state, sizeof(history.state), &history.sz ) );
   uchar payload[ FD_FAILOVER_DEMOTED_PAYLOAD_MAX ];
-  ulong sz = fd_failover_demoted_encode( payload, ctx->request.id, OUR_BOOT_ID, tip, history.state, history.sz );
+  ulong sz = fd_failover_demoted_encode( payload, ctx->request.id, OUR_BOOT_ID, advertised_tip, history.state, history.sz );
   FD_TEST( sz );
   deliver( ctx, FD_FAILOVER_MSG_DEMOTED, payload, sz );
   FD_TEST( ctx->cmd_done && ctx->cmd_result==FD_FAILOVER_CONTROL_RESULT_ADOPTION_FAILED && !ctx->adopt_request_id );
+  FD_TEST( ctx->peer_floor==expected_floor );
+  fd_failover_promote_rejected_t reply;
+  FD_TEST( ctx->tx.valid && ctx->tx.type==FD_FAILOVER_MSG_PROMOTE_REJECTED && fd_failover_promote_rejected_decode( &reply, ctx->tx.payload, ctx->tx.sz ) );
+  FD_TEST( reply.handoff_id==ctx->request.id && reply.reason==reason );
   fd_failover_handoff_result_t result = { .handoff_id=ctx->request.id, .result=FD_FAILOVER_CONTROL_RESULT_HANDOFF_ABORTED };
   deliver( ctx, FD_FAILOVER_MSG_HANDOFF_RESULT, &result, sizeof(result) );
   FD_TEST( ctx->action==FD_FAILOVER_ACTION_IDLE );
+  if( expected_floor>120UL ) {
+    open_request( ctx, FD_FAILOVER_ACTION_HANDOFF_WAIT_PEER );
+    ctx->request.id = 901UL;
+    pair( ctx, 77UL, 1, 1000L );
+    make_history( &hist, 120UL );
+    hist.anchor = 90UL;
+    FD_TEST( !fd_votor_hist_ser( &hist, history.state, sizeof(history.state), &history.sz ) );
+    sz = fd_failover_demoted_encode( payload, ctx->request.id, OUR_BOOT_ID, 120UL, history.state, history.sz );
+    FD_TEST( sz );
+    deliver( ctx, FD_FAILOVER_MSG_DEMOTED, payload, sz );
+    FD_TEST( !ctx->adopt_request_id && ctx->tx.valid && ctx->tx.type==FD_FAILOVER_MSG_PROMOTE_REJECTED );
+    FD_TEST( fd_failover_promote_rejected_decode( &reply, ctx->tx.payload, ctx->tx.sz ) && reply.reason==FD_FAILOVER_REJECT_ADOPTION_FAILED );
+    result = (fd_failover_handoff_result_t){ .handoff_id=ctx->request.id, .result=FD_FAILOVER_CONTROL_RESULT_HANDOFF_ABORTED };
+    deliver( ctx, FD_FAILOVER_MSG_HANDOFF_RESULT, &result, sizeof(result) );
+    FD_TEST( ctx->action==FD_FAILOVER_ACTION_IDLE );
+  }
   publish_cmd_answer( ctx, stem );
+  if( last_leader_slot!=FD_FAILOVER_SLOT_NULL || vote_bound!=FD_FAILOVER_SLOT_NULL ) {
+    open_request( ctx, FD_FAILOVER_ACTION_HANDOFF_WAIT_PEER );
+    ctx->request.id = 902UL;
+    pair( ctx, 77UL, 1, 1000L );
+    make_history( &hist, 105UL );
+    hist.anchor = 90UL;
+    FD_TEST( !fd_votor_hist_ser( &hist, history.state, sizeof(history.state), &history.sz ) );
+    sz = fd_failover_demoted_encode( payload, ctx->request.id, OUR_BOOT_ID, 105UL, history.state, history.sz );
+    FD_TEST( sz );
+    deliver( ctx, FD_FAILOVER_MSG_DEMOTED, payload, sz );
+    FD_TEST( ctx->action==FD_FAILOVER_ACTION_PROMOTE_WAIT_REPLAY );
+    step_promote_wait_replay( ctx, stem );
+    FD_TEST( ctx->action==FD_FAILOVER_ACTION_PROMOTE_WAIT_ADOPT );
+    fd_votor_hist_t adopted;
+    FD_TEST( !fd_votor_hist_de( bus_mem+FD_VOTOR_ADOPT_REQ_HDR_SZ, ctx->promotion.adopt.sz, &adopted ) );
+    FD_TEST( fd_votor_hist_tip( &adopted )==105UL && adopted.last_leader_slot==last_leader_slot && adopted.vote_bound==vote_bound );
+    FD_TEST( ctx->current_history.last_leader_slot==last_leader_slot && ctx->current_history.vote_bound==vote_bound );
+    reject_promotion( ctx, FD_FAILOVER_REJECT_ADOPTION_FAILED, 0 );
+    result = (fd_failover_handoff_result_t){ .handoff_id=ctx->request.id, .result=FD_FAILOVER_CONTROL_RESULT_HANDOFF_ABORTED };
+    deliver( ctx, FD_FAILOVER_MSG_HANDOFF_RESULT, &result, sizeof(result) );
+    FD_TEST( ctx->action==FD_FAILOVER_ACTION_IDLE );
+    publish_cmd_answer( ctx, stem );
+  }
   FD_TEST( operator_promote( ctx, FD_ADMINCTL_FAILOVER_FLAG_TAKEOVER|FD_ADMINCTL_FAILOVER_FLAG_FORCE, 1000L )==FD_FAILOVER_CMD_PENDING );
   FD_TEST( is_replay_ready( ctx ) && FD_LOAD( ulong, ctx->promotion.adopt.state )==expected );
   controller_fini( ctx );
@@ -1569,9 +1622,11 @@ main( int argc, char ** argv ) {
   test_reject_peer_history( 101UL, 6UL, 1UL, FD_FAILOVER_REJECT_ADOPTION_FAILED   ); /* truncated */
   test_reject_peer_history( 101UL, 0UL, 0UL, FD_FAILOVER_REJECT_ADOPTION_FAILED   ); /* empty */
   test_reject_peer_history( 151UL, 6UL, 0UL, FD_FAILOVER_REJECT_ADOPTION_MISMATCH ); /* tip mismatch */
-  test_rejected_history_bounds( 99UL, 116UL, 119UL, 119UL );
-  test_rejected_history_bounds( 99UL, 116UL, FD_FAILOVER_SLOT_NULL, 116UL );
-  test_rejected_history_bounds( 99UL, FD_FAILOVER_SLOT_NULL, FD_FAILOVER_SLOT_NULL, 100UL );
+  test_rejected_history_bounds( 100UL,                 99UL,  99UL, 116UL,                 119UL,                 FD_FAILOVER_REJECT_ADOPTION_FAILED,   100UL, 119UL );
+  test_rejected_history_bounds( 100UL,                 99UL,  99UL, 116UL,                 FD_FAILOVER_SLOT_NULL, FD_FAILOVER_REJECT_ADOPTION_FAILED,   100UL, 116UL );
+  test_rejected_history_bounds( 100UL,                 99UL,  99UL, FD_FAILOVER_SLOT_NULL, FD_FAILOVER_SLOT_NULL, FD_FAILOVER_REJECT_ADOPTION_FAILED,   100UL, 100UL );
+  test_rejected_history_bounds( FD_FAILOVER_SLOT_NULL, 99UL, 151UL, FD_FAILOVER_SLOT_NULL, FD_FAILOVER_SLOT_NULL, FD_FAILOVER_REJECT_ADOPTION_MISMATCH, 151UL, 151UL );
+  test_rejected_history_bounds( 100UL,                 99UL, 151UL, FD_FAILOVER_SLOT_NULL, FD_FAILOVER_SLOT_NULL, FD_FAILOVER_REJECT_ADOPTION_MISMATCH, 151UL, 151UL );
   test_session_wait();
   test_demoter_is_a_sighting();
   test_restarted_holder_heard();

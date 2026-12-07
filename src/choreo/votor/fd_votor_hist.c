@@ -15,6 +15,7 @@ fd_votor_hist_ok( fd_votor_hist_t const * self ) {
   ulong prev  = ULONG_MAX;
   for( ulong i=0UL; i<self->rec_cnt; i++ ) {
     fd_votor_hist_rec_t const * rec = &self->rec[ i ];
+    if( FD_UNLIKELY( rec->slot==ULONG_MAX                       ) ) return 0;
     if( FD_UNLIKELY( rec->slot<first                            ) ) return 0;
     if( FD_UNLIKELY( i && rec->slot<=prev                       ) ) return 0;
     if( FD_UNLIKELY( rec->flags & ~FD_VOTOR_HIST_FLAG_MASK      ) ) return 0;

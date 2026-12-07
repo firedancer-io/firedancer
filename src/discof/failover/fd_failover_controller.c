@@ -486,9 +486,10 @@ on_admin_operator_action_msg( fd_failover_tile_ctx_t *       ctx,
     ctx->staked_addr    = 0U;
     ctx->staked_seen_at = 0L;
     ctx->holder_seen_at = 0L;
-    ctx->peer_floor     = FD_FAILOVER_SLOT_NULL;
-    ctx->peer_bound     = FD_FAILOVER_SLOT_NULL;
-    ctx->own_floor      = FD_FAILOVER_SLOT_NULL;
+    ctx->peer_floor       = FD_FAILOVER_SLOT_NULL;
+    ctx->peer_leader_slot = FD_FAILOVER_SLOT_NULL;
+    ctx->peer_vote_bound  = FD_FAILOVER_SLOT_NULL;
+    ctx->own_floor        = FD_FAILOVER_SLOT_NULL;
     ctx->own_voted      = 0;
     ctx->target_since   = fd_failover_clock();
   }
@@ -805,15 +806,18 @@ start_promotion( fd_failover_tile_ctx_t *   ctx,
       reject_promotion( ctx, FD_FAILOVER_REJECT_ADOPTION_FAILED, 1 );
       return;
     }
-    /* A later empty takeover keeps these bounds even if this history is rejected. */
-    ctx->peer_bound = max_slot( ctx->peer_bound, max_slot( hist.vote_bound, hist.last_leader_slot ) );
+    /* Keep the peer's votes and bounds even if this history is rejected. */
+    ulong tip = fd_votor_hist_tip( &hist );
+    ctx->peer_floor       = max_slot( ctx->peer_floor,       tip                   );
+    ctx->peer_leader_slot = max_slot( ctx->peer_leader_slot, hist.last_leader_slot );
+    ctx->peer_vote_bound  = max_slot( ctx->peer_vote_bound,  hist.vote_bound       );
     if( FD_UNLIKELY( !hist.rec_cnt ) ) {
       LOG_CMD_STEP( ctx, "%s: the peer's vote history has no votes in it", ctx->promotion.label );
       reject_promotion( ctx, FD_FAILOVER_REJECT_ADOPTION_FAILED, 1 );
       return;
     }
-    if( FD_UNLIKELY( fd_votor_hist_tip( &hist )!=received->tip ) ) {
-      LOG_CMD_STEP( ctx, "%s: the peer's vote history ends at slot %lu, but the peer reported its last vote at slot %lu", ctx->promotion.label, fd_votor_hist_tip( &hist ), received->tip );
+    if( FD_UNLIKELY( tip!=received->tip ) ) {
+      LOG_CMD_STEP( ctx, "%s: the peer's vote history ends at slot %lu, but the peer reported its last vote at slot %lu", ctx->promotion.label, tip, received->tip );
       reject_promotion( ctx, FD_FAILOVER_REJECT_ADOPTION_MISMATCH, 1 );
       return;
     }
@@ -822,11 +826,18 @@ start_promotion( fd_failover_tile_ctx_t *   ctx,
       reject_promotion( ctx, FD_FAILOVER_REJECT_ADOPTION_FAILED, 0 );
       return;
     }
-    ctx->promotion.adopt = *received;
+    hist.last_leader_slot = ctx->peer_leader_slot;
+    hist.vote_bound       = ctx->peer_vote_bound;
+    ctx->promotion.adopt  = *received;
+    if( FD_UNLIKELY( fd_votor_hist_ser( &hist, ctx->promotion.adopt.state, sizeof(ctx->promotion.adopt.state), &ctx->promotion.adopt.sz ) ) ) {
+      LOG_CMD_STEP( ctx, "%s: the peer's vote history does not encode", ctx->promotion.label );
+      reject_promotion( ctx, FD_FAILOVER_REJECT_ADOPTION_FAILED, 1 );
+      return;
+    }
     ctx->current_history = hist;
     ctx->adopt_anchor    = hist.anchor;
   } else {
-    ctx->promotion.floor         = max_slot( ctx->promotion.floor, ctx->peer_bound );
+    ctx->promotion.floor         = max_slot( ctx->promotion.floor, max_slot( ctx->peer_leader_slot, ctx->peer_vote_bound ) );
     ctx->promotion.adopt.tip     = FD_FAILOVER_SLOT_NULL;
     ctx->current_history.rec_cnt = 0UL;
     ctx->adopt_anchor            = FD_FAILOVER_SLOT_NULL;
