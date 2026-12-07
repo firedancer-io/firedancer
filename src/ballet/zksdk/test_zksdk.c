@@ -1,5 +1,5 @@
 /* Tests are run through `make run-test-vectors` and are available at:
-   https://github.com/firedancer-io/test-vectors/tree/main/instr/fixtures/zk_sdk
+   https://github.com/firedancer-io/test-vectors/tree/main/stable/instr/fixtures/zk_sdk
 
    This unit test just runs an instance of pubkey_validity. */
 #include "fd_zksdk_private.h"

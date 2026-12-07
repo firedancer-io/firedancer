@@ -25,7 +25,7 @@ fi
 # If WORK_DIR is provided, use it directly and skip the whole
 # git clone/fetch/checkout/cache/rsync dance. The provided directory
 # is expected to already contain the fixtures laid out as
-# <WORK_DIR>/{block,syscall,txn,elf_loader,instr,shred}/fixtures
+# <WORK_DIR>/stable/{block,syscall,txn,elf_loader,instr,shred}/fixtures
 if [ -n "${WORK_DIR:-}" ]; then
   echo "Using provided WORK_DIR: $WORK_DIR"
 else
@@ -74,14 +74,14 @@ SOL_COMPAT=( "$OBJDIR/unit-test/test_sol_compat" --tile-cpus "f,0-$(( NUM_PROCES
 
 export FD_LOG_PATH="$LOG_PATH/solfuzz.log"
 "${SOL_COMPAT[@]}" \
-  "$WORK_DIR/block/fixtures" \
-  "$WORK_DIR/syscall/fixtures" \
-  "$WORK_DIR/txn/fixtures" \
-  "$WORK_DIR/elf_loader/fixtures" \
-  "$WORK_DIR/instr/fixtures" \
-  "$WORK_DIR/shred/fixtures" \
-  "$WORK_DIR/cost/fixtures" \
-  "$WORK_DIR/vm_serialization/fixtures" \
-  "$WORK_DIR/gossip/fixtures"
+  "$WORK_DIR/stable/block/fixtures" \
+  "$WORK_DIR/stable/syscall/fixtures" \
+  "$WORK_DIR/stable/txn/fixtures" \
+  "$WORK_DIR/stable/elf_loader/fixtures" \
+  "$WORK_DIR/stable/instr/fixtures" \
+  "$WORK_DIR/stable/shred/fixtures" \
+  "$WORK_DIR/stable/cost/fixtures" \
+  "$WORK_DIR/stable/vm_serialization/fixtures" \
+  "$WORK_DIR/stable/gossip/fixtures"
 
 echo "Test vectors success"
