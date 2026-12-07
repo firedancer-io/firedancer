@@ -1056,7 +1056,7 @@ struct fd_gui_epoch {
   long  start_time;                      /* epoch start wallclock ns (LONG_MAX if unknown) */
   long  end_time;                        /* epoch end wallclock ns   (LONG_MAX if unknown) */
   long  target_slot_duration_ns;         /* protocol target slot duration */
-  ulong my_total_slots;                  /* our leader slots seen this epoch */
+  ulong my_total_slots;                  /* slots scheduled to us in this epoch that have elapsed since boot */
   ulong my_skipped_slots;                /* our skipped leader slots this epoch */
   ulong rankings_slot;                   /* one more than the largest slot processed into rankings */
   fd_gui_slot_rankings_t rankings   [ 1 ]; /* global slot rankings */
@@ -1526,6 +1526,7 @@ struct fd_gui_summary {
     ulong skipped;
     ulong total;
   } skip_rate[ 2 ];
+  ulong skip_rate_counted_through; /* highest replay slot seen, initialized with boot slot */
 
   fd_gui_ephemeral_slot_t slots_max_turbine[ FD_GUI_TURBINE_SLOT_HISTORY_SZ+1UL ];
   fd_gui_ephemeral_slot_t slots_max_repair [ FD_GUI_REPAIR_SLOT_HISTORY_SZ +1UL ];
@@ -2621,10 +2622,7 @@ fd_gui_slot_get_or_create( fd_gui_t * gui,
   fd_gui_slot_t * rec = fd_gui_slot_get( gui, _slot, bank_seq );
   if( FD_LIKELY( rec ) ) return rec;
 
-  fd_gui_epoch_t * epoch = fd_gui_get_epoch_by_slot( gui, _slot );
-  fd_pubkey_t const * slot_leader = fd_gui_get_slot_leader( epoch, _slot );
-  int mine = !!slot_leader && !memcmp( slot_leader->uc, gui->summary.identity_key->uc, 32UL );
-
+  int mine = fd_gui_slot_is_mine( gui, _slot );
   fd_gui_hist_slot_key_t key;
   key.slot = _slot; key.bank_seq = bank_seq;
   fd_gui_slot_t * meta = fd_gui_hist_kv_get_or_create( gui, FD_GUI_HIST_SLOT, &key );
@@ -2638,7 +2636,7 @@ fd_gui_slot_get_or_create( fd_gui_t * gui,
   meta->max_compute_units = UINT_MAX;
   meta->completed_time    = LONG_MAX;
   meta->parent_completed_time = LONG_MAX;
-  meta->mine              = (uchar)(mine & 1);
+  meta->mine              = (uchar)mine;
   meta->timeline_mine_accounted = 0U;
   meta->is_voter          = FD_GUI_IS_VOTER_UNKNOWN;
   meta->skip              = FD_GUI_SKIP_STATUS_UNKNOWN;
@@ -2657,8 +2655,6 @@ fd_gui_slot_get_or_create( fd_gui_t * gui,
   meta->tips              = ULONG_MAX;
   meta->shred_cnt         = UINT_MAX;
   memset( meta->block_hash.uc, 0, sizeof(fd_hash_t) );
-
-  if( FD_UNLIKELY( mine && epoch ) ) epoch->my_total_slots++;
 
   return meta;
 }

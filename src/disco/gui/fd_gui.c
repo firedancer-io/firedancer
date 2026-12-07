@@ -308,6 +308,7 @@ fd_gui_new( void *                   shmem,
   memset( gui->summary.skip_rate, 0, sizeof(gui->summary.skip_rate) );
   gui->summary.skip_rate[ 0 ].epoch = ULONG_MAX;
   gui->summary.skip_rate[ 1 ].epoch = ULONG_MAX;
+  gui->summary.skip_rate_counted_through = ULONG_MAX;
 
   for( ulong i=0UL; i < (FD_GUI_REPAIR_SLOT_HISTORY_SZ+1UL); i++ )  gui->summary.slots_max_repair[ i ].slot  = ULONG_MAX;
   for( ulong i=0UL; i < (FD_GUI_TURBINE_SLOT_HISTORY_SZ+1UL); i++ ) gui->summary.slots_max_turbine[ i ].slot = ULONG_MAX;
@@ -2462,6 +2463,20 @@ fd_gui_update_boot_epoch_duration( fd_gui_t * gui ) {
   }
 }
 
+static void
+fd_gui_broadcast_skip_rate( fd_gui_t * gui, ulong epoch );
+
+static void
+fd_gui_count_leader_slots( fd_gui_t * gui, ulong first, ulong last, int backfill_skips ) {
+  for( ulong slot=first; slot<=last; slot++ ) {
+    fd_gui_epoch_t * epoch = fd_gui_get_epoch_by_slot( gui, slot );
+    fd_pubkey_t const * leader = fd_gui_get_slot_leader( epoch, slot );
+    if( FD_LIKELY( !leader || memcmp( leader->uc, gui->summary.identity_key->uc, 32UL ) ) ) continue;
+    epoch->my_total_slots++;
+    if( FD_UNLIKELY( backfill_skips ) && slot_get_skip_status( gui, slot )==FD_GUI_SKIP_STATUS_FINALIZED ) epoch->my_skipped_slots++;
+  }
+}
+
 void
 fd_gui_handle_epoch_info( fd_gui_t *                  gui,
                           fd_epoch_info_msg_t const * epoch_info,
@@ -2519,6 +2534,13 @@ fd_gui_handle_epoch_info( fd_gui_t *                  gui,
     fd_memcpy( epoch->pub,    lsched->pub,   epoch->pub_cnt*sizeof(fd_pubkey_t) );
     fd_memcpy( epoch->sched,  lsched->sched, fd_ulong_min( lsched->sched_cnt, FD_GUI_EPOCH_SCHED_CNT )*sizeof(uint) );
     fd_memcpy( epoch->stakes, gui->epoch.stakes_scratch, epoch->stakes_cnt*sizeof(fd_vote_stake_weight_t) );
+
+    /* Replay can advance before this epoch's schedule arrives. */
+    if( FD_UNLIKELY( gui->summary.skip_rate_counted_through!=ULONG_MAX ) ) {
+      ulong first = fd_ulong_max( epoch->start_slot, gui->summary.boot_progress.catching_up_first_replay_slot+1UL );
+      ulong last  = fd_ulong_min( epoch->start_slot+epoch->slot_cnt-1UL, gui->summary.skip_rate_counted_through );
+      fd_gui_count_leader_slots( gui, first, last, 1 );
+    }
   }
 
   epoch->target_slot_duration_ns = (long)epoch_info->ns_per_slot;
@@ -2544,6 +2566,7 @@ fd_gui_handle_epoch_info( fd_gui_t *                  gui,
 
   fd_gui_printf_epoch( gui, epoch_info->epoch );
   fd_http_server_ws_broadcast( gui->http );
+  if( FD_UNLIKELY( created && epoch->my_total_slots ) ) fd_gui_broadcast_skip_rate( gui, epoch_info->epoch );
 }
 
 void
@@ -3096,6 +3119,12 @@ handle_tower_slot( fd_gui_t * gui, ulong reset_slot, ulong reset_bank_seq, long 
   gui->summary.slot_tower          = reset_slot;
   gui->summary.slot_tower_bank_seq = reset_bank_seq;
 
+  if( FD_UNLIKELY( prev_reset_slot==ULONG_MAX ) ) gui->summary.skip_rate_counted_through = reset_slot;
+  else if( reset_slot>gui->summary.skip_rate_counted_through ) {
+    fd_gui_count_leader_slots( gui, gui->summary.skip_rate_counted_through+1UL, reset_slot, 0 );
+    gui->summary.skip_rate_counted_through = reset_slot;
+  }
+
   fd_gui_printf_completed_slot( gui );
   fd_http_server_ws_broadcast( gui->http );
 
@@ -3219,9 +3248,6 @@ fd_gui_handle_replay_update( fd_gui_t *                         gui,
   if( FD_UNLIKELY( slot->mine ) ) {
     fd_gui_leader_slot_t * lmeta = fd_gui_slot_leader_get_or_create( gui, slot_completed->slot, slot_completed->bank_seq );
     if( FD_LIKELY( lmeta ) ) lmeta->block_hash = slot_completed->block_hash;
-
-    fd_gui_epoch_t const * epoch = fd_gui_get_epoch_by_slot( gui, slot_completed->slot );
-    if( FD_LIKELY( epoch ) ) fd_gui_broadcast_skip_rate( gui, epoch->epoch );
   }
 
   slot = fd_gui_slot_get( gui, slot_completed->slot, slot_completed->bank_seq );
