@@ -537,6 +537,11 @@ fd_config_validatef( fd_configf_t const * config ) {
   if( FD_UNLIKELY( config->runtime.transaction_cache_size_mib>(ULONG_MAX>>20) ) ) {
     FD_LOG_ERR(( "runtime.transaction_cache_size_mib is too large: %lu", config->runtime.transaction_cache_size_mib ));
   }
+
+  CFG_HAS_POW2( consensus.max_unfinalized_slots );
+  if( FD_UNLIKELY( config->consensus.max_unfinalized_slots<32UL ) ) {
+    FD_LOG_ERR(( "`consensus.max_unfinalized_slots` must be at least 32" ));
+  }
 }
 
 static void

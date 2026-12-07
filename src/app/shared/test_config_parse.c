@@ -249,6 +249,7 @@ main( int     argc,
   config->firedancer.runtime.bpf_shared_frames                 = 20UL;
   config->firedancer.runtime.bpf_local_frames                  = 2UL;
   config->firedancer.development.genesis.max_file_size_mib     = 33UL;
+  config->firedancer.consensus.max_unfinalized_slots           = 32UL;
   strcpy( config->firedancer.layout.mode, "performance" );
 
   pod = fd_pod_join( fd_pod_new( pod_mem, sizeof(pod_mem) ) );
@@ -268,6 +269,12 @@ main( int     argc,
   FD_TEST(  ulong_config_is_valid( config, &config->development.accdb.partition_size_gib, 1UL<<17 ) );
   FD_TEST( !ulong_config_is_valid( config, &config->development.accdb.partition_size_gib, (1UL<<17)+1UL ) );
   FD_TEST( !ulong_config_is_valid( config, &config->development.accdb.partition_size_gib, 1UL<<34 ) );
+
+  FD_TEST( !ulong_config_is_valid( config, &config->firedancer.consensus.max_unfinalized_slots, 16UL ) );
+  FD_TEST( !ulong_config_is_valid( config, &config->firedancer.consensus.max_unfinalized_slots, 31UL ) );
+  FD_TEST(  ulong_config_is_valid( config, &config->firedancer.consensus.max_unfinalized_slots, 32UL ) );
+  FD_TEST( !ulong_config_is_valid( config, &config->firedancer.consensus.max_unfinalized_slots, 48UL ) );
+  FD_TEST(  ulong_config_is_valid( config, &config->firedancer.consensus.max_unfinalized_slots, 64UL ) );
 
   FD_TEST(  failover_is_valid( config, 1, 0, "0.0.0.0",   8010, "vote.json" ) );
   FD_TEST(  failover_is_valid( config, 1, 0, "10.0.0.1",  8010, "vote.json" ) );

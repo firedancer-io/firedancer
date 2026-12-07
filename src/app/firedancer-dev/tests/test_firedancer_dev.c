@@ -10,6 +10,7 @@
 #include "../../shared_dev/boot/fd_dev_boot.h"
 #include "../../shared_dev/commands/wksp.h"
 #include "../../shared_dev/commands/dev.h"
+#include "../../../choreo/votor/fd_votor_pool.h"
 #include "../../../discof/genesis/fd_genesi_tile.h"
 #include "../../../disco/topo/fd_cpu_topo.h"
 #include "../../../disco/topo/fd_topob.h"
@@ -18,6 +19,7 @@
 
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include <poll.h>
 #include <fcntl.h>
@@ -318,17 +320,83 @@ test_net_shred_links_reordered( void ) {
   FD_TEST( out_idx[ 0 ]==1UL );
 }
 
-/* test_efficient_layout checks the efficient mode topology for the
-   same config with the gui enabled. */
+/* Check the efficient layout with the GUI enabled and a runtime window
+   sized independently of the consensus and repair windows. */
 
 static void
 test_efficient_layout( config_t const * config ) {
   static config_t eff_config[1];
   *eff_config = *config;
   strcpy( eff_config->firedancer.layout.mode, "efficient" );
-  eff_config->tiles.gui.enabled = 1;
+  eff_config->tiles.gui.enabled                          = 1;
+  eff_config->firedancer.runtime.max_live_slots          = 256UL;
+  eff_config->firedancer.consensus.max_unfinalized_slots = 1024UL;
   fd_topo_initialize( eff_config );
   test_efficient_l3_layout( eff_config );
+
+  ulong votor_idx = fd_topo_find_tile( &eff_config->topo, "votor", 0UL );
+  ulong gui_idx   = fd_topo_find_tile( &eff_config->topo, "gui",   0UL );
+  FD_TEST( votor_idx!=ULONG_MAX && gui_idx!=ULONG_MAX );
+  fd_topo_tile_t * votor = &eff_config->topo.tiles[ votor_idx ];
+  fd_topo_tile_t * gui   = &eff_config->topo.tiles[ gui_idx ];
+  FD_TEST( votor->votor.slot_max==1024UL+FD_VOTOR_REWARD_SLOT_DELTA );
+  FD_TEST( gui->gui.max_live_slots==1024UL+FD_VOTOR_REWARD_SLOT_DELTA );
+
+  eff_config->firedancer.consensus.max_unfinalized_slots = 512UL;
+  fd_topo_configure_tile( gui, eff_config );
+  FD_TEST( gui->gui.max_live_slots==512UL+FD_VOTOR_REWARD_SLOT_DELTA );
+
+  eff_config->firedancer.runtime.max_live_slots = 1024UL;
+  fd_topo_configure_tile( votor, eff_config );
+  fd_topo_configure_tile( gui,   eff_config );
+  FD_TEST( votor->votor.slot_max==512UL+FD_VOTOR_REWARD_SLOT_DELTA );
+  FD_TEST( gui->gui.max_live_slots==1024UL );
+
+  /* The minimum window includes the root and ends at the last slot of
+     a leader window.  Finality can still advance after skipped slots. */
+  ulong const min_unfinalized = 32UL;
+  eff_config->firedancer.consensus.max_unfinalized_slots = min_unfinalized;
+  fd_topo_configure_tile( votor, eff_config );
+  FD_TEST( votor->votor.slot_max==min_unfinalized+FD_VOTOR_REWARD_SLOT_DELTA );
+
+  ulong pool_fp = fd_votor_pool_footprint( votor->votor.slot_max, 16UL );
+  FD_TEST( pool_fp );
+  void * pool_mem = aligned_alloc( fd_votor_pool_align(), fd_ulong_align_up( pool_fp, fd_votor_pool_align() ) );
+  FD_TEST( pool_mem );
+  fd_votor_pool_t * pool = fd_votor_pool_join( fd_votor_pool_new( pool_mem, votor->votor.slot_max, 16UL, 42UL ) );
+  FD_TEST( pool );
+
+  static fd_epoch_info_t epoch_info[1];
+  memset( epoch_info, 0, sizeof(epoch_info) );
+  epoch_info->validator_cnt = 1UL;
+  epoch_info->total_stake   = 1UL;
+
+  fd_block_id_t root = { .slot = 0UL };
+  fd_votor_pool_from_genesis ( pool, &root );
+  fd_votor_pool_advance_epoch( pool, epoch_info, USHORT_MAX, 0UL );
+
+  fd_bls_set_t bad[ fd_bls_set_word_cnt ];
+  fd_block_id_t at_edge = { .slot = min_unfinalized-1UL, .hash = { .uc = { 31 } } };
+  fd_cert_t edge_cert = { .kind = FD_CERT_KIND_NOTAR, .notar = { .slot = at_edge.slot, .shred_version = 1, .block_hash = at_edge.hash } };
+  FD_TEST( fd_votor_pool_add_block( pool, &at_edge, &root, bad )==FD_VOTOR_POOL_SUCCESS );
+  FD_TEST( fd_votor_pool_add_cert ( pool, &edge_cert, 1,   bad )==FD_VOTOR_POOL_SUCCESS );
+
+  fd_block_id_t past_edge = { .slot = min_unfinalized, .hash = { .uc = { 32 } } };
+  fd_cert_t past_cert = { .kind = FD_CERT_KIND_NOTAR, .notar = { .slot = past_edge.slot, .shred_version = 1, .block_hash = past_edge.hash } };
+  FD_TEST( fd_votor_pool_add_block( pool, &past_edge, &at_edge, bad )==FD_VOTOR_POOL_ERR_SLOT_TOO_NEW );
+  FD_TEST( fd_votor_pool_add_cert ( pool, &past_cert, 1,        bad )==FD_VOTOR_POOL_ERR_SLOT_TOO_NEW );
+
+  for( ulong s=1UL; s<FD_VOTOR_SLOTS_PER_WINDOW; s++ ) {
+    fd_cert_t skip = { .kind = FD_CERT_KIND_SKIP, .skip = { .slot = s, .shred_version = 1 } };
+    FD_TEST( fd_votor_pool_add_cert( pool, &skip, 1, bad )==FD_VOTOR_POOL_SUCCESS );
+  }
+  fd_block_id_t next_win = { .slot = FD_VOTOR_SLOTS_PER_WINDOW, .hash = { .uc = { 4 } } };
+  fd_cert_t next_ff = { .kind = FD_CERT_KIND_FAST_FINAL, .fast_final = { .slot = FD_VOTOR_SLOTS_PER_WINDOW, .shred_version = 1, .block_hash = next_win.hash } };
+  FD_TEST( fd_votor_pool_add_block( pool, &next_win, &root, bad )==FD_VOTOR_POOL_SUCCESS );
+  FD_TEST( fd_votor_pool_add_cert ( pool, &next_ff,  1,     bad )==FD_VOTOR_POOL_SUCCESS );
+  FD_TEST( fd_votor_pool_finalized_slot( pool )==FD_VOTOR_SLOTS_PER_WINDOW );
+
+  free( fd_votor_pool_delete( fd_votor_pool_leave( pool ) ) );
 }
 
 int
@@ -351,11 +419,12 @@ firedancer_dev_test_run( int     argc,
 
       FD_TEST( config->firedancer.development.genesis.max_file_size_mib==16UL );
 
-      config->firedancer.accounts.max_accounts  = 30000000UL;
-      config->firedancer.runtime.max_live_slots = 512UL;
-      config->development.hugetlbfs.min_size = 0;
-      config->telemetry = 0;
-      config->has_user_config = 1;
+      config->firedancer.accounts.max_accounts           = 30000000UL;
+      config->firedancer.runtime.max_live_slots          = 512UL;
+      config->firedancer.consensus.max_unfinalized_slots = 512UL;
+      config->development.hugetlbfs.min_size             = 0;
+      config->telemetry                                  = 0;
+      config->has_user_config                            = 1;
 
       fd_topo_initialize( config );
       test_net_shred_links( &config->topo );

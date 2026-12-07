@@ -713,6 +713,14 @@ telemetry = true
     wait_for_supermajority_at_slot = 0
     wait_for_supermajority_with_bank_hash = ""
 
+    # Number of unfinalized slots tracked in the vote, certificate,
+    # and repair windows, including the root.  Must be a power of 2
+    # and at least 32.
+    #
+    # It is not recommended to change this value, except in development
+    # or test environments to decrease memory usage or test edge cases.
+    max_unfinalized_slots = 2048
+
 # The primary state a validator is required to maintain is the accounts
 # database, a current listing of all "public key" identifiers on the
 # chain, and their associated balance (lamports), owner, and data.

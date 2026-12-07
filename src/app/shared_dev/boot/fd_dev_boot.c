@@ -70,7 +70,6 @@ fd_global_options_help( fd_action_help_t * help ) {
   fd_action_help_arg( help, "--log-level-stderr", "<level>", "Minimum log level to print to stderr" );
   fd_action_help_arg( help, "--no-sandbox",       NULL,      "Disable the security sandbox (development only)" );
   fd_action_help_arg( help, "--no-clone",         NULL,      "Run all tiles in a single process instead of one per tile (development only)" );
-  fd_action_help_arg( help, "--max-live-slots",   "<count>", "Override the [runtime.max_live_slots] configuration (development only)" );
   fd_action_help_arg( help, "--efficient",        NULL,      "Override the layout mode to \"efficient\" so tiles sleep when idle" );
   fd_action_help_arg( help, "--standby",          NULL,      "Boot as a failover standby under a junk identity, like [failover.boot_to_standby]" );
   fd_action_help_arg( help, "--version",          NULL,      "Show the current software version" );
@@ -100,8 +99,6 @@ fd_dev_main( int                        argc,
   int no_sandbox = fd_env_strip_cmdline_contains( &argc, &argv, "--no-sandbox" );
   int no_clone   = fd_env_strip_cmdline_contains( &argc, &argv, "--no-clone" );
   int efficient  = fd_env_strip_cmdline_contains( &argc, &argv, "--efficient" );
-
-  ulong max_live_slots = fd_env_strip_cmdline_ulong( &argc, &argv, "--max-live-slots", NULL, 0UL );
 
   const char * opt_user_config_path = fd_env_strip_cmdline_cstr(
     &argc,
@@ -157,8 +154,7 @@ fd_dev_main( int                        argc,
 
   config.development.no_clone = config.development.no_clone || no_clone;
   config.development.sandbox = config.development.sandbox && !no_sandbox && !config.development.no_clone;
-  if( FD_UNLIKELY( max_live_slots ) ) config.firedancer.runtime.max_live_slots = max_live_slots;
-  if( FD_UNLIKELY( efficient      ) ) fd_cstr_ncpy( config.firedancer.layout.mode, "efficient", sizeof(config.firedancer.layout.mode) );
+  if( FD_UNLIKELY( efficient ) ) fd_cstr_ncpy( config.firedancer.layout.mode, "efficient", sizeof(config.firedancer.layout.mode) );
 
   args_t args = {0};
   if( FD_LIKELY( action->args ) ) action->args( &argc, &argv, &args );

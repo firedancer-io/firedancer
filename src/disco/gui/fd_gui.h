@@ -983,8 +983,8 @@ fd_gui_slot_set_voter_state( fd_gui_slot_t * slot,
 /* Alpenglow certificates name a block by (slot, block_id), while slot
    records are keyed by (slot, bank_seq).  Certificates are buffered as
    they arrive before replay completes their block. They are then
-   eagerly joined by their block_id.  The buffer covers max_live_slots
-   so replay can consume any block retained by the execution pipeline. */
+   eagerly joined by their block_id.  The buffer covers the larger of
+   the runtime and consensus windows. */
 
 struct fd_gui_ag_slot {
   ulong     slot;              /* ULONG_MAX when this entry is empty */
@@ -1748,9 +1748,8 @@ struct fd_gui {
     fd_gui_ag_slot_t * slot; /* [slot_cnt] */
   } ag;
 
-  /* max_consecutive_skips is the longest run of skipped slots the gui
-     expects, based on slot_far_in_future in
-     choreo/votor/fd_votor_pool.c. */
+  /* Longest run of skipped slots the GUI tracks: the slot window less
+     the reward lookback. */
   ulong max_consecutive_skips;
 
   /* used for estimating slot duration */
