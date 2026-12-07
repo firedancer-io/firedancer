@@ -464,17 +464,23 @@ before_frag( fd_iavf_tile_t * ctx,
 
   if( !fd_net_tx_select( &ctx->net, sig ) ) return 1;
 
-  ulong const hash = fd_disco_netmux_sig_hash( sig );
-  fd_net_tx_route_t const * route = &ctx->net.tx_route;
-  ctx->tx_vf_idx = route->use_loopback ? 0UL : fd_iavf_tile_select_tx_vf( ctx, hash );
-  if( FD_UNLIKELY( ctx->tx_vf_idx==ULONG_MAX ) ) {
-    ctx->metrics.tx_no_link_cnt++;
-    return 1;
-  }
-  fd_iavf_queue_t const * tx_queue = &ctx->vfs[ ctx->tx_vf_idx ].tx_queue;
-  if( FD_UNLIKELY( !route->use_loopback && tx_queue->prod-tx_queue->cons>=tx_queue->depth-1UL ) ) {
-    ctx->metrics.tx_no_buffer_cnt++;
-    return 1;
+  fd_net_tx_route_t * route = &ctx->net.tx_route;
+  /* Use the first VF's next TX buffer for loopback and socket fallback,
+     even when its link is down. */
+  ctx->tx_vf_idx = 0UL;
+  if( !route->use_loopback && !route->routing_failure ) {
+    ulong vf_idx = fd_iavf_tile_select_tx_vf( ctx, fd_disco_netmux_sig_hash( sig ) );
+    if( FD_UNLIKELY( vf_idx==ULONG_MAX ) ) {
+      ctx->net.metrics.tx_slow_path_reason_cnt[ FD_METRICS_ENUM_PKT_TX_SLOW_PATH_REASON_V_NO_USABLE_TX_MEMBER_IDX ]++;
+      route->routing_failure = 1;
+    } else {
+      fd_iavf_queue_t const * tx_queue = &ctx->vfs[ vf_idx ].tx_queue;
+      if( FD_UNLIKELY( tx_queue->prod-tx_queue->cons>=tx_queue->depth-1UL ) ) {
+        ctx->metrics.tx_no_buffer_cnt++;
+        return 1;
+      }
+      ctx->tx_vf_idx = vf_idx;
+    }
   }
 
   fd_net_tx_route_result_increment( &ctx->net );
@@ -551,8 +557,8 @@ after_frag( fd_iavf_tile_t *    ctx,
 
   if( FD_UNLIKELY( !fd_net_tx_pkt_prep( &ctx->net, frame, &frame_sz, in_idx ) ) ) return;
 
-  /* Packets that failed userland routing are sent on net.sock starting
-     at the IPv4 header, and the kernel builds the L2 header.  The send
+  /* Socket fallback sends on net.sock starting at the IPv4 header,
+     and the kernel builds the L2 header.  The send
      is synchronous, so no descriptor is posted and the chunk is reused. */
   if( FD_UNLIKELY( ctx->net.tx_route.routing_failure ) ) {
     if( FD_LIKELY( fd_net_tx_sock_send( &ctx->net, frame, frame_sz ) ) ) {

@@ -388,7 +388,7 @@ test_active_backup_tx( ulong sig ) {
   fd_ip4_hdr_t * ip = (fd_ip4_hdr_t *)(eth+1);
   ip->verihl = FD_IP4_VERIHL( 4, 5 );
   ulong sz = sizeof(*eth)+sizeof(*ip);
-  FD_TEST( before_frag( &test_tile, 0UL, 0UL, sig ) );
+  FD_TEST( !before_frag( &test_tile, 0UL, 0UL, sig ) && test_tile.net.tx_route.routing_failure );
   ushort const updates[] = { 1U, 2U, 1U, 0U, 0U, 2U };
   for( ulong i=0UL; i<sizeof(updates)/sizeof(updates[0]); i++ ) {
     ulong msg = fd_netlink_bond_sig( updates[i] );
@@ -396,7 +396,7 @@ test_active_backup_tx( ulong sig ) {
     during_frag( &test_tile, 1UL, i, msg, 0UL, 0UL, 0UL );
     after_frag( &test_tile, 1UL, i, msg, 0UL, 0UL, 0UL, NULL );
     if( !updates[i] ) {
-      FD_TEST( before_frag( &test_tile, 0UL, 0UL, sig ) );
+      FD_TEST( !before_frag( &test_tile, 0UL, 0UL, sig ) && test_tile.net.tx_route.routing_failure );
       continue;
     }
     ulong idx = updates[i]==2U;
@@ -407,10 +407,11 @@ test_active_backup_tx( ulong sig ) {
     FD_TEST( !memcmp( ((fd_eth_hdr_t *)frames[1UL+idx])->src, test_tile.vfs[idx].vf_info.mac_addr, 6UL ) );
   }
   test_tile.vfs[1].vf_info.link_usable = 0;
-  FD_TEST( before_frag( &test_tile, 0UL, 0UL, sig ) );
+  FD_TEST( !before_frag( &test_tile, 0UL, 0UL, sig ) && test_tile.net.tx_route.routing_failure );
   test_tile.vfs[1].vf_info.link_usable = 1;
   FD_TEST( !before_frag( &test_tile, 0UL, 0UL, sig ) && test_tile.tx_vf_idx==1UL );
-  FD_TEST( test_tile.metrics.tx_no_link_cnt==7UL );
+  FD_TEST( test_tile.metrics.tx_no_link_cnt==3UL );
+  FD_TEST( test_tile.net.metrics.tx_slow_path_reason_cnt[ FD_METRICS_ENUM_PKT_TX_SLOW_PATH_REASON_V_NO_USABLE_TX_MEMBER_IDX ]==4UL );
 }
 
 static void
@@ -471,18 +472,16 @@ test_bond_route( int active_backup ) {
   FD_TEST( !before_frag( &test_tile, 0UL, 0UL, sig ) && test_tile.tx_vf_idx==1UL-chosen );
   test_tile.vfs[1UL-chosen].vf_info.link_usable = 0;
   ulong const fast_no_link_before = result_cnt[ FD_METRICS_ENUM_PKT_TX_ROUTE_RESULT_V_FAST_PATH_IDX ];
-  FD_TEST( before_frag( &test_tile, 0UL, 0UL, sig ) );
-  FD_TEST( test_tile.metrics.tx_no_link_cnt==1UL );
-  /* before_frag rejected the job, so it has no route result */
+  FD_TEST( !before_frag( &test_tile, 0UL, 0UL, sig ) && test_tile.net.tx_route.routing_failure );
+  FD_TEST( result_cnt[ FD_METRICS_ENUM_PKT_TX_ROUTE_RESULT_V_SLOW_PATH_IDX ]==slow_before+1UL );
   FD_TEST( result_cnt[ FD_METRICS_ENUM_PKT_TX_ROUTE_RESULT_V_FAST_PATH_IDX ]==fast_no_link_before );
-  /* A routing failure falls back to the kernel socket, but still needs a
-     usable VF to stage the packet, so with no link it is dropped there. */
+  /* A route through another interface can use the socket with both VFs down. */
   hop.if_idx = 7U;
   FD_TEST( fd_fib4_insert( test_tile.net.router.fib_main, dst, 32, 0U, &hop ) );
-  FD_TEST( before_frag( &test_tile, 0UL, 0UL, sig ) );
+  FD_TEST( !before_frag( &test_tile, 0UL, 0UL, sig ) );
   FD_TEST( test_tile.net.tx_route.routing_failure );
   FD_TEST( test_tile.net.metrics.tx_slow_path_reason_cnt[ FD_METRICS_ENUM_PKT_TX_SLOW_PATH_REASON_V_UNSUPPORTED_INTERFACE_IDX ]==1UL );
-  FD_TEST( test_tile.metrics.tx_no_link_cnt==2UL );
+  FD_TEST( test_tile.net.metrics.tx_slow_path_reason_cnt[ FD_METRICS_ENUM_PKT_TX_SLOW_PATH_REASON_V_NO_USABLE_TX_MEMBER_IDX ]==1UL );
 
   /* One failed job must count once even when tile 0 probes for loopback. */
   fd_fib4_clear( test_tile.net.router.fib_main );
@@ -493,7 +492,7 @@ test_bond_route( int active_backup ) {
   }
   for( ulong tile_idx=0UL; tile_idx<2UL; tile_idx++ ) {
     test_tile.net.kind_id = tile_idx;
-    FD_TEST( before_frag( &test_tile, 0UL, 0UL, sig ) );
+    FD_TEST( before_frag( &test_tile, 0UL, 0UL, sig )==(int)(tile_idx!=1UL) );
   }
   FD_TEST( test_tile.net.metrics.tx_slow_path_reason_cnt[ FD_METRICS_ENUM_PKT_TX_SLOW_PATH_REASON_V_NO_ROUTE_IDX ]==1UL );
 
@@ -503,7 +502,7 @@ test_bond_route( int active_backup ) {
   FD_TEST( fd_fib4_insert( test_tile.net.router.fib_main, dst, 32, 0U, &hop ) );
   for( ulong tile_idx=0UL; tile_idx<2UL; tile_idx++ ) {
     test_tile.net.kind_id = tile_idx;
-    FD_TEST( before_frag( &test_tile, 0UL, 0UL, sig ) );
+    FD_TEST( before_frag( &test_tile, 0UL, 0UL, sig )==(int)(tile_idx!=1UL) );
     FD_TEST( test_tile.net.metrics.tx_slow_path_reason_cnt[ FD_METRICS_ENUM_PKT_TX_SLOW_PATH_REASON_V_NO_ROUTE_IDX ]==1UL+tile_idx );
   }
   FD_TEST( test_tile.net.metrics.tx_drop_cnt[ FD_METRICS_ENUM_PKT_TX_DROP_REASON_V_GRE_NO_ROUTE_IDX ]==0UL );
@@ -576,7 +575,7 @@ static uchar fb_pkt_mem[ FB_PKT_MEM_SZ+(FB_TX_DEPTH+1UL)*FD_NET_MTU ] __attribut
 static uint  fb_tx_chunks[ FB_TX_DEPTH ];
 
 /* send_fallback_pkt sends one UDP packet to dst_ip through before_frag,
-   during_frag and after_frag.  dst_ip must fail userland routing.  If
+   during_frag and after_frag.  The packet must take the socket fallback.  If
    send_fail is non-zero, the mock sendto reports a short write.
    Asserts the behavior common to a successful and a failed send: one
    sendto from the IPv4 header in the TX descriptor buffer to dst_ip
@@ -756,16 +755,28 @@ test_tx_sock_fallback( void ) {
     FD_TEST( test_tile.net.metrics.tx_route_result_cnt[ FD_METRICS_ENUM_PKT_TX_ROUTE_RESULT_V_SLOW_PATH_IDX ]==slow_before+1UL );
   }
 
-  /* Fallback packets share the TX queue buffer accounting, so they are
-     dropped when no TX descriptor is available. */
+  /* Socket fallback can borrow the last slot even with both links down
+     and all usable TX descriptors posted. */
   {
-    ulong const fb_no_buffer_before = test_tile.metrics.tx_no_buffer_cnt;
-    ulong const fb_prod             = vf->tx_queue.prod;
+    test_tile.vf_cnt = 2UL;
+    test_tile.active_backup = 1;
+    test_tile.tx_eligible_vfs = 0U;
+    test_tile.vfs[0].vf_info.link_usable = 0;
+    test_tile.vfs[1].vf_info.link_usable = 0;
     vf->tx_queue.prod = vf->tx_queue.cons+vf->tx_queue.depth-1UL;
-    FD_TEST( 1==before_frag( &test_tile, 0UL, 0UL,
-             fd_disco_netmux_sig( 0U, 9000U, no_route_ip4_addr, DST_PROTO_OUTGOING, 0UL ) ) );
-    vf->tx_queue.prod = fb_prod;
-    FD_TEST( test_tile.metrics.tx_no_buffer_cnt==fb_no_buffer_before+1UL );
+    vf->tx_queue.posted = vf->tx_queue.prod;
+    send_fallback_pkt( path2_ip4_addr, gre_inner_src_ip, 0 );
+    fd_neigh4_entry_t * entry = fd_neigh4_hmap_upsert( test_tile.net.router.neigh4, &neigh1_ip4_addr );
+    FD_TEST( entry );
+    fd_neigh4_entry_t neighbor = { .ip4_addr=neigh1_ip4_addr, .state=FD_NEIGH4_STATE_ACTIVE, .mac_addr={ 2,7,6,5,4,3 } };
+    fd_neigh4_entry_atomic_st( entry, &neighbor );
+    /* The route and neighbor resolve in both cases. */
+    test_tile.tx_eligible_vfs = 3U;
+    send_fallback_pkt( neigh1_ip4_addr, site_ip4_addr, 0 );
+    test_tile.tx_eligible_vfs = 0U;
+    test_tile.vfs[0].vf_info.link_usable = test_tile.vfs[1].vf_info.link_usable = 1;
+    send_fallback_pkt( neigh1_ip4_addr, site_ip4_addr, 0 );
+    FD_TEST( !test_tile.metrics.tx_no_link_cnt && !test_tile.metrics.tx_no_buffer_cnt );
   }
 
   /* Only the hash-target tile accepts a fallback packet. */
@@ -880,7 +891,8 @@ test_tx_sock_fallback( void ) {
            test_tile.net.metrics.tx_route_result_cnt[ FD_METRICS_ENUM_PKT_TX_ROUTE_RESULT_V_SLOW_PATH_IDX ] );
   FD_TEST( fd_metrics_tl[ FD_METRICS_COUNTER_IAVF_PKT_TX_ROUTED_FAST_PATH_OFF ]==
            test_tile.net.metrics.tx_route_result_cnt[ FD_METRICS_ENUM_PKT_TX_ROUTE_RESULT_V_FAST_PATH_IDX ] );
-  FD_TEST( test_tile.net.metrics.tx_slow_path_submit_cnt==7UL );
+  FD_TEST( test_tile.net.metrics.tx_slow_path_submit_cnt==10UL );
+  FD_TEST( fd_metrics_tl[ FD_METRICS_COUNTER_IAVF_PKT_TX_SLOW_PATH_ROUTED_NO_USABLE_TX_MEMBER_OFF ]==2UL );
   FD_TEST( fd_metrics_tl[ FD_METRICS_COUNTER_IAVF_PKT_TX_DROPPED_SOCKET_SEND_FAILURE_OFF ]==
            test_tile.net.metrics.tx_drop_cnt[ FD_METRICS_ENUM_PKT_TX_DROP_REASON_V_SOCKET_SEND_FAILURE_IDX ] );
 
