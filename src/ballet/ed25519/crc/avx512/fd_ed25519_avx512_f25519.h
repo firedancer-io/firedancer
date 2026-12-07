@@ -795,7 +795,7 @@ fd_r52x5_quad_inv( wl_t * _z0, wl_t * _z1, wl_t * _z2, wl_t * _z3, wl_t * _z4, w
 /* A proposal for 1/a from the divstep inversion fd_ed25519_crc_inv_p25519, canonical limbs in and out. The caller
    confirms a r = 1 with a generated multiplication and falls back to the exponentiation chain
    otherwise, so only the confirmation is relied on. */
-void fd_ed25519_crc_inv_p25519( ulong z[ 4 ], ulong const x[ 4 ] );
+void FD_FN_SENSITIVE fd_ed25519_crc_inv_p25519( ulong z[ 4 ], ulong const x[ 4 ] );
 FD_25519_INLINE void
 fd_r52x5_inv_propose( ulong r[ 5 ], ulong const a[ 5 ] ) {
   ulong w[4] = { a[0] | (a[1] << 51), (a[1] >> 13) | (a[2] << 38), (a[2] >> 26) | (a[3] << 25), (a[3] >> 39) | (a[4] << 12) };

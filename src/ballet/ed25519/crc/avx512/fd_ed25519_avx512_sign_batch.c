@@ -98,6 +98,7 @@ fd_r52x5_lane_point_add_affine_comb( fd_ed25519_lane_fe_t * r_X, fd_ed25519_lane
   *r_Z = t19;
   fd_ed25519_lane_fe_t t20; fd_ed25519_lane_mul( &t20, &t12, &t18 );
   *r_T = t20;
+  fd_memzero_explicit( idx, sizeof(idx) ); fd_memzero_explicit( em, sizeof(em) );  /* secret digits */
 }
 
 /* the entry of every lane's digit d[l] from table j, as the first addition needs it */
@@ -141,6 +142,7 @@ fd_r52x5_lane_comb_select( fd_ed25519_lane_sel_t * nxt, int j, int const d[ 8 ] 
   for( int i=0; i<5; i++ ) { nxt->YpX.limb[i] = wwl_if( ms, ym_s.limb[i], yp_s.limb[i] ); nxt->YmX.limb[i] = wwl_if( ms, yp_s.limb[i], ym_s.limb[i] ); }
   fd_ed25519_lane_fe_t nk_s; fd_ed25519_lane_neg( &nk_s, &k_s );
   for( int i=0; i<5; i++ ) nxt->T2d.limb[i] = wwl_if( ms, nk_s.limb[i], k_s.limb[i] );
+  fd_memzero_explicit( idx, sizeof(idx) ); fd_memzero_explicit( em, sizeof(em) );  /* secret digits */
 }
 
 /* r = [s_l]B in lane l, constant time: the lane form of fd_r52x5_scalar_mul_base_ct */

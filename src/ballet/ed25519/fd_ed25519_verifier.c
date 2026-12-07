@@ -13,7 +13,7 @@
    a fd_ed25519_verify_batch8 that itself verifies one signature at a
    time never does, as a cache hit is always the cheaper path. */
 
-#if FD_ED25519_CRC && defined(FD_ED25519_CRC_IMPL_AVX512)
+#if defined(FD_ED25519_CRC_IMPL_AVX512)
 #define BATCH_MIN (3UL)
 #else
 #define BATCH_MIN (ULONG_MAX)
