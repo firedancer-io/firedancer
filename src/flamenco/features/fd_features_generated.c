@@ -1607,7 +1607,8 @@ fd_feature_id_t const ids[] = {
                                  /* depVvnQ2UysGrhwdiwU42tCadZL8GcBb1i2GYhMopQv */
     .name                      = "deprecate_legacy_vote_ixs",
     .implemented               = 1,
-    .cleaned_up                = 0 },
+    .cleaned_up                = 0,
+    .reverted                  = 1 },
 
   { .index                     = offsetof(fd_features_t, partitioned_epoch_rewards_superfeature)>>3,
     .id                        = {"\x05\xb1\xf6\xd0\xa0\xbf\xfc\x81\xbc\x95\xde\xeb\x35\x7a\x88\x3e\xa6\x5e\x44\xce\xb5\x15\x5a\xd2\xb0\xb5\x57\xbf\x87\xf9\x4b\x53"},

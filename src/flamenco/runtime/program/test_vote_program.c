@@ -1031,15 +1031,7 @@ check_v5_tower_vote_rejected( test_env_t *        env,
   fd_accdb_unread_one( env->mini->runtime->accdb, &acc );
 
   build_vote_ix_hex( hex, (char)(sig_byte+1), payer, vote4, instr_accts, instr_accts_cnt, data, data_sz );
-  ulong txn_sz = strlen( hex ) / 2;
-  env->txn_p->payload_sz = (ushort)txn_sz;
-  fd_hex_decode( env->txn_p->payload, hex, txn_sz );
-  FD_TEST( fd_txn_parse( env->txn_p->payload, txn_sz, TXN(env->txn_p), NULL )>0 );
-  env->txn_in->txn              = env->txn_p;
-  env->txn_in->bundle.is_bundle = 0;
-  fd_runtime_prepare_and_execute_txn( env->mini->runtime, env->bank, env->txn_in, env->txn_out );
-  FD_TEST( txn_succeeded( env ) || env->txn_out->err.exec_err!=FD_EXECUTOR_INSTR_ERR_INVALID_INSTR_DATA );
-  fd_runtime_commit_txn( env->mini->runtime, env->bank, NULL, env->txn_out );
+  exec_txn_hex( env, hex, 0, FD_EXECUTOR_INSTR_ERR_INVALID_INSTR_DATA );
 }
 
 static void
