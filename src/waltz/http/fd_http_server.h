@@ -481,6 +481,30 @@ int
 fd_http_server_ws_send( fd_http_server_t * http,
                         ulong              ws_conn_id ); /* In [0, max_ws_connection_cnt) */
 
+/* Like fd_http_server_ws_send for an already zstd-compressed staged
+   stream.  Returns -1 if ws_conn_id did not negotiate compress-zstd. */
+int
+fd_http_server_ws_send_compressed( fd_http_server_t * http,
+                                   ulong              ws_conn_id );
+
+int
+fd_http_server_ws_compressed( fd_http_server_t const * http,
+                              ulong                    ws_conn_id );
+
+/* Compresses src into a single zstd frame at dst; returns 0 on error. */
+ulong
+fd_http_server_compress( fd_http_server_t * http,
+                         uchar *            dst,
+                         ulong              dst_max,
+                         uchar const *      src,
+                         ulong              src_sz );
+
+/* Compresses the staged message into dst and clears staging. */
+ulong
+fd_http_server_stage_compress( fd_http_server_t * http,
+                               uchar *            dst,
+                               ulong              dst_max );
+
 /* Broadcast the contents of the staging buffer as a WebSocket message
    to all connected clients.  The staging buffer is then cleared.
    Returns -1 on failure if the ring buffer is an error state, and then

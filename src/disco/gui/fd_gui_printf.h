@@ -152,6 +152,17 @@ fd_gui_printf_timeline_query_tile_states( fd_gui_t * gui,
                                           ulong      id,
                                           int        batch );
 
+/* Returns 1 if staged as pre-compressed zstd (send with
+   ws_send_compressed), 0 if plaintext (ws_send), -1 on invalid args. */
+
+int
+fd_gui_printf_timeline_query_chunked( fd_gui_t * gui,
+                                      int        compressed,
+                                      int        kind,
+                                      long       start_ns,
+                                      long       end_ns,
+                                      ulong      id );
+
 int
 fd_gui_printf_timeline_query_agg( fd_gui_t *   gui,
                                   char const * key,

@@ -4135,7 +4135,7 @@ static fd_metrics_sample_field_t const fields_votor[ 353 ] = {
   { FD_METRICS_GAUGE_VOTOR_WAIT_TO_VOTE_SLOT_OFF, 41U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
 };
 
-static fd_metrics_sample_field_t const fields_gui[ 410 ] = {
+static fd_metrics_sample_field_t const fields_gui[ 415 ] = {
   { FD_METRICS_GAUGE_TILE_PID_OFF, 8U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_GAUGE_TILE_TID_OFF, 9U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_GAUGE_TILE_LAST_CPU_INDEX_OFF, 10U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
@@ -4546,6 +4546,11 @@ static fd_metrics_sample_field_t const fields_gui[ 410 ] = {
   { FD_METRICS_COUNTER_GUI_DB_FORCED_EVICT_WRITE_COMPLETED_REPLAY_LTHASH_BATCH_OFF, 316700139U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_GUI_DB_FORCED_EVICT_WRITE_COMPLETED_VOTE_BATCH_OFF, 281829997U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { 0, 0U, FD_METRICS_SAMPLE_CLOSE, NULL, 0UL },
+  { FD_METRICS_COUNTER_GUI_VOTE_LATE_RECORDED_OFF, 269679291U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
+  { FD_METRICS_COUNTER_GUI_TIMELINE_CHUNK_HIT_OFF, 283824574U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
+  { FD_METRICS_COUNTER_GUI_TIMELINE_CHUNK_MISS_OFF, 439231069U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
+  { FD_METRICS_COUNTER_GUI_TIMELINE_CHUNK_LATE_RECORDED_OFF, 284782763U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
+  { FD_METRICS_COUNTER_GUI_TIMELINE_CHUNK_FALLBACK_SENT_OFF, 307157353U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
 };
 
 static fd_metrics_sample_field_t const fields_event[ 54 ] = {
@@ -4981,7 +4986,7 @@ fd_metrics_sample_schema_t const fd_metrics_sample_tiles[] = {
   { "ipecho", 52U, fields_ipecho, 55UL, 674UL },
   { "execrp", 53U, fields_execrp, 244UL, 2575UL },
   { "votor", 54U, fields_votor, 353UL, 3671UL },
-  { "gui", 55U, fields_gui, 410UL, 4654UL },
+  { "gui", 55U, fields_gui, 415UL, 4729UL },
   { "event", 56U, fields_event, 54UL, 699UL },
   { "snapmk", 57U, fields_snapmk, 85UL, 963UL },
   { "snapzp", 58U, fields_snapzp, 63UL, 780UL },

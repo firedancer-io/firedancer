@@ -12,6 +12,8 @@
 #include "../../waltz/http/fd_http_server_private.h"
 #include "../pack/fd_pack_cost.h"
 #include "../../choreo/votor/fd_vote.h"
+#include "../../discof/admin/fd_adminctl.h"
+#include "../../discof/failover/fd_failover_bus.h"
 #include "../../flamenco/runtime/fd_system_ids.h"
 
 #include <stdlib.h>
@@ -1981,9 +1983,9 @@ test_timeline_limits( fd_gui_t * gui ) {
      the window, by slot then time.  Half-open on the timestamp. */
   gui->summary.startup_time_nanos = 0L;
   memset( &gui->events, 0, sizeof(gui->events) );
-  fd_gui_timeline_event_record( gui, FD_GUI_TIMELINE_EVENT_LEADER_SKIP, 2UL, 25L );
-  fd_gui_timeline_event_record( gui, FD_GUI_TIMELINE_EVENT_LEADER_SKIP, 0UL,  5L );
-  fd_gui_timeline_event_record( gui, FD_GUI_TIMELINE_EVENT_LEADER_SKIP, 1UL, -1L ); /* dropped */
+  fd_gui_timeline_event_record( gui, FD_GUI_TIMELINE_EVENT_LEADER_SKIP, 2UL, 25L, ULONG_MAX );
+  fd_gui_timeline_event_record( gui, FD_GUI_TIMELINE_EVENT_LEADER_SKIP, 0UL,  5L, ULONG_MAX );
+  fd_gui_timeline_event_record( gui, FD_GUI_TIMELINE_EVENT_LEADER_SKIP, 1UL, -1L, ULONG_MAX ); /* dropped */
   FD_TEST( gui->events.cnt==2UL );
   FD_TEST( !fd_gui_printf_timeline_query_events( gui, 0L, 100L, 7UL ) );
   json = timeline_response( gui );
@@ -2006,7 +2008,7 @@ test_timeline_limits( fd_gui_t * gui ) {
   FD_TEST( test_json_count( timeline_value( json, "ts" ) )==0 );
   /* An event newer than the newest rooted slot does not extend the
      completeness edge, and gui->now caps it by written lag. */
-  fd_gui_timeline_event_record( gui, FD_GUI_TIMELINE_EVENT_EPOCH_START, 3UL, 300L );
+  fd_gui_timeline_event_record( gui, FD_GUI_TIMELINE_EVENT_EPOCH_START, 3UL, 300L, ULONG_MAX );
   FD_TEST( !fd_gui_printf_timeline_query_events( gui, 0L, 100L, 7UL ) );
   json = timeline_response( gui );
   FD_TEST( test_json_string_eq( timeline_value( json, "available_end_ns" ), "200" ) );
@@ -2022,14 +2024,14 @@ test_timeline_limits( fd_gui_t * gui ) {
      after the newest overwritten timestamp. */
   epoch->timeline_slot_max_end_ns = ts + (long)FD_GUI_TIMELINE_EVENT_MAX;
   for( ulong i=0UL; i<FD_GUI_TIMELINE_EVENT_MAX; i++ ) {
-    fd_gui_timeline_event_record( gui, FD_GUI_TIMELINE_EVENT_LEADER_SKIP, 10UL+i, ts+(long)i );
+    fd_gui_timeline_event_record( gui, FD_GUI_TIMELINE_EVENT_LEADER_SKIP, 10UL+i, ts+(long)i, ULONG_MAX );
   }
   FD_TEST( gui->events.evicted && gui->events.evicted_ts==300L );
   FD_TEST( !fd_gui_printf_timeline_query_events( gui, 0L, LONG_MAX-1L, 7UL ) );
   json = timeline_response( gui );
   FD_TEST( test_json_count( timeline_value( json, "slot" ) )==(int)FD_GUI_TIMELINE_EVENT_MAX );
   FD_TEST( test_json_string_eq( timeline_value( json, "available_start_ns" ), "301" ) );
-  fd_gui_timeline_event_record( gui, FD_GUI_TIMELINE_EVENT_LEADER_SKIP, 9UL, ts-1L );
+  fd_gui_timeline_event_record( gui, FD_GUI_TIMELINE_EVENT_LEADER_SKIP, 9UL, ts-1L, ULONG_MAX );
   FD_TEST( gui->events.evicted_ts==ts );
   fd_gui_timeline_query_event_t few[ 4 ];
   ulong few_cnt;
@@ -3704,6 +3706,115 @@ test_timeline_replayed_skips( fd_gui_t * gui ) {
   /* Rooted slots are final: a completion after rooting changes nothing. */
   put_slot( gui, 103UL, ts+50L );
   FD_TEST( !fd_gui_timeline_slots_collect( gui, ts, now, rows, 8UL, &cnt ) && cnt==5UL && rows[ 2 ].end_ns==ts+400L );
+
+  /* Identity commands are events too, by slot then time among the
+     skips, at the replay frontier.  One before the first replayed slot
+     is at the first slot after the snapshot. */
+  fd_admin_gui_event_t ev = { .kind=FD_ADMIN_GUI_EVENT_FAILOVER_CMD, .cmd=FD_ADMINCTL_FAILOVER_CMD_HANDOFF,
+                              .flags=FD_ADMINCTL_FAILOVER_FLAG_TAKEOVER, .result=FD_FAILOVER_CONTROL_RESULT_HOLDER_LIVE };
+  fd_memset( ev.from, 0x01, 32UL );
+  fd_memset( ev.to,   0x02, 32UL );
+  ev.ts_ns = ts+700L;
+  gui->summary.slot_estimated = 102UL;
+  fd_gui_handle_identity_event( gui, &ev );
+  fd_admin_gui_event_t ev2 = { .kind=FD_ADMIN_GUI_EVENT_SET_IDENTITY, .ts_ns=ts+800L, .result=FD_ADMINCTL_RESULT_SUCCESS }; /* a plain success: just the stake change */
+  fd_memset( ev2.to, 0x03, 32UL );
+  fd_gui_epoch_t * stake_epoch = fd_gui_current_epoch( gui );
+  FD_TEST( stake_epoch );
+  ulong stakes_cnt0 = stake_epoch->stakes_cnt;
+  stake_epoch->stakes_cnt = 2UL;
+  fd_memset( stake_epoch->stakes[ 0 ].id_key.uc, 0x00, 32UL ); stake_epoch->stakes[ 0 ].stake = 1000000000000000UL;
+  fd_memset( stake_epoch->stakes[ 1 ].id_key.uc, 0x00, 32UL ); stake_epoch->stakes[ 1 ].stake =  300000000000000UL;
+  gui->summary.slot_estimated = ULONG_MAX;
+  fd_gui_handle_identity_event( gui, &ev2 );
+  FD_TEST( !strcmp( gui->identity_events.event[ 1 ].notes, "1.3M Sol Stake -> 0 Sol Stake" ) );
+  /* A forced success keeps its notes, followed by the stake change.
+     A failure keeps its notes unchanged (event 0). */
+  {
+    ulong ev_cnt0 = gui->events.cnt;
+    fd_admin_gui_event_t fe = { .kind=FD_ADMIN_GUI_EVENT_FAILOVER_CMD, .ts_ns=ts+800L, .cmd=FD_ADMINCTL_FAILOVER_CMD_PROMOTE,
+                                .flags=FD_ADMINCTL_FAILOVER_FLAG_TAKEOVER|FD_ADMINCTL_FAILOVER_FLAG_FORCE,
+                                .bypassed=FD_FAILOVER_BYPASS_HOLDER_LIVE|FD_FAILOVER_BYPASS_HOLDER_SEEN|FD_FAILOVER_BYPASS_HISTORY_INCOMPLETE };
+    fd_memset( fe.to, 0x03, 32UL );
+    fd_gui_handle_identity_event( gui, &fe );
+    FD_TEST( gui->identity_events.event[ 2 ].kind==FD_GUI_TIMELINE_EVENT_IDENTITY_TAKEOVER );
+    FD_TEST( !strcmp( gui->identity_events.event[ 2 ].notes,
+                      "This was the second attempt of a takeover: the promoted node took the staked identity without help from the demoted node. "
+                      "It went ahead only because of --force: the demoted node still looked alive and was seen running the staked identity. "
+                      "The promoted node started voting without the demoted node's record of past votes. 1.3M Sol Stake -> 0 Sol Stake" ) );
+    /* The other notes, from the admin tile's raw facts. */
+    struct { fd_admin_gui_event_t ev; char const * result; char const * notes; } const cases[] = {
+      { { .kind=FD_ADMIN_GUI_EVENT_FAILOVER_CMD, .cmd=FD_ADMINCTL_FAILOVER_CMD_HANDOFF, .result=FD_ADMINCTL_RESULT_SUCCESS }, "success", "1.3M Sol Stake -> 0 Sol Stake" },
+      { { .kind=FD_ADMIN_GUI_EVENT_FAILOVER_CMD, .cmd=FD_ADMINCTL_FAILOVER_CMD_PROMOTE, .flags=FD_ADMINCTL_FAILOVER_FLAG_TAKEOVER|FD_ADMINCTL_FAILOVER_FLAG_FORCE,
+          .result=FD_FAILOVER_CONTROL_RESULT_ADOPTION_FAILED, .retargeted=1 }, "adoption_failed",
+        "This was the second attempt of a takeover: the promoted node took the staked identity without help from the demoted node. It was run with --force. "
+        "The failover target changed while the command was running." },
+      { { .kind=FD_ADMIN_GUI_EVENT_FAILOVER_CMD, .cmd=FD_ADMINCTL_FAILOVER_CMD_PREFLIGHT, .flags=FD_ADMINCTL_FAILOVER_FLAG_TAKEOVER,
+          .result=FD_FAILOVER_CONTROL_RESULT_NO_PEER }, "no_peer", "This was the check a failover command runs first, and it refused before anything changed." },
+      { { .kind=FD_ADMIN_GUI_EVENT_FAILOVER_CMD, .cmd=FD_ADMINCTL_FAILOVER_CMD_HANDOFF, .flags=FD_ADMINCTL_FAILOVER_FLAG_FORCE,
+          .result=FD_ADMINCTL_RESULT_UNKNOWN_COMMAND }, "unknown_command", "The command was refused because --force can only be used with failover takeover." },
+      { { .kind=FD_ADMIN_GUI_EVENT_FAILOVER_CMD, .reason=FD_ADMIN_GUI_REASON_UNREADABLE, .result=FD_ADMINCTL_RESULT_ABI_SIZE_MISMATCH }, "abi_size_mismatch",
+        "The command could not be read, likely because the command line tool and the validator are different versions." },
+      { { .kind=FD_ADMIN_GUI_EVENT_SET_IDENTITY, .result=FD_SET_IDENTITY_RESULT_KEYPAIR_MISMATCH }, "keypair_mismatch",
+        "The public key in the key file does not match its private key." },
+      { { .kind=FD_ADMIN_GUI_EVENT_FAILOVER_DEMOTE, .reason=FD_ADMIN_GUI_REASON_STALE }, "stale",
+        "The failover request was dropped because set-identity changed this node's identity after the request was made." },
+      { { .kind=FD_ADMIN_GUI_EVENT_FAILOVER_DEMOTE, .result=FD_ADMINCTL_RESULT_SUCCESS }, "success", "1.3M Sol Stake -> 0 Sol Stake" },
+    };
+    for( ulong i=0UL; i<sizeof(cases)/sizeof(cases[0]); i++ ) {
+      fd_admin_gui_event_t c = cases[ i ].ev;
+      c.ts_ns = ts+800L;
+      fd_memset( c.to, 0x03, 32UL );
+      fd_gui_handle_identity_event( gui, &c );
+      fd_gui_identity_event_t const * got = &gui->identity_events.event[ 3UL+i ];
+      if( FD_UNLIKELY( strcmp( got->result, cases[ i ].result ) || strcmp( got->notes, cases[ i ].notes ) ) )
+        FD_LOG_ERR(( "case %lu: got %s / %s", i, got->result, got->notes ));
+    }
+    char b58[ FD_BASE58_ENCODED_32_SZ ];
+    fd_base58_encode_32( gui->identity_events.event[ 7 ].to, NULL, b58 );
+    FD_TEST( !strcmp( b58, "Unknown111111111111111111111111111111111111" ) ); /* unreadable */
+    FD_TEST( gui->identity_events.event[ 9 ].kind==FD_GUI_TIMELINE_EVENT_IDENTITY_HANDOFF );
+    gui->identity_events.cnt = 2UL;
+    gui->events.cnt          = ev_cnt0; /* forget these events */
+  }
+  stake_epoch->stakes_cnt = stakes_cnt0;
+  FD_TEST( !strcmp( gui->identity_events.event[ 0 ].notes, "This was the first attempt of a takeover: the promoted node asked the demoted node to hand over the staked identity." ) );
+  fd_admin_gui_event_t bad = { .kind=FD_GUI_TIMELINE_EVENT_CNT, .ts_ns=ts+900L };
+  fd_gui_handle_identity_event( gui, &bad );
+  FD_TEST( gui->identity_events.cnt==2UL );
+  gui->summary.boot_progress.loading_snapshot[ FD_GUI_BOOT_PROGRESS_FULL_SNAPSHOT_IDX        ].slot = ULONG_MAX;
+  gui->summary.boot_progress.loading_snapshot[ FD_GUI_BOOT_PROGRESS_INCREMENTAL_SNAPSHOT_IDX ].slot = ULONG_MAX;
+  FD_TEST( !fd_gui_timeline_events_collect( gui, ts, now, events, 8UL, &cnt ) && cnt==7UL );
+  FD_TEST( events[ 0 ].slot==0UL && events[ 0 ].event==FD_GUI_TIMELINE_EVENT_IDENTITY_SET ); /* no snapshot known yet */
+  gui->summary.boot_progress.loading_snapshot[ FD_GUI_BOOT_PROGRESS_FULL_SNAPSHOT_IDX        ].slot = 90UL;
+  FD_TEST( !fd_gui_timeline_events_collect( gui, ts, now, events, 8UL, &cnt ) && cnt==7UL );
+  FD_TEST( events[ 0 ].slot==91UL && events[ 0 ].event==FD_GUI_TIMELINE_EVENT_IDENTITY_SET ); /* after the full snapshot */
+  /* After the incremental snapshot at 104, the identity command before
+     the first replayed slot is at 105, next to the catch-up event. */
+  gui->summary.boot_progress.loading_snapshot[ FD_GUI_BOOT_PROGRESS_INCREMENTAL_SNAPSHOT_IDX ].slot = 104UL;
+  FD_TEST( !fd_gui_timeline_events_collect( gui, ts, now, events, 8UL, &cnt ) && cnt==7UL );
+  FD_TEST( events[ 1 ].slot==102UL && events[ 1 ].event==FD_GUI_TIMELINE_EVENT_LEADER_SKIP );
+  FD_TEST( events[ 2 ].slot==102UL && events[ 2 ].ts==ts+700L && events[ 2 ].event==FD_GUI_TIMELINE_EVENT_IDENTITY_TAKEOVER && events[ 2 ].identity==0UL );
+  FD_TEST( events[ 5 ].slot==105UL && events[ 5 ].ts==ts+500L && events[ 5 ].event==FD_GUI_TIMELINE_EVENT_CATCH_UP );
+  FD_TEST( events[ 6 ].slot==105UL && events[ 6 ].event==FD_GUI_TIMELINE_EVENT_IDENTITY_SET );
+  FD_TEST( fd_gui_timeline_events_collect( gui, ts, now, events, 5UL, &cnt )==1 );
+  FD_TEST( !fd_gui_timeline_events_collect( gui, ts+750L, now, events, 8UL, &cnt ) && cnt==1UL && events[ 0 ].event==FD_GUI_TIMELINE_EVENT_IDENTITY_SET );
+
+  FD_TEST( !fd_gui_printf_timeline_query_events( gui, ts+650L, now, 3UL ) );
+  char from[ FD_BASE58_ENCODED_32_SZ ]; fd_base58_encode_32( ev.from, NULL, from );
+  char to  [ FD_BASE58_ENCODED_32_SZ ]; fd_base58_encode_32( ev.to,   NULL, to   );
+  char to2 [ FD_BASE58_ENCODED_32_SZ ]; fd_base58_encode_32( ev2.to,  NULL, to2  );
+  char want[ 512 ];
+  FD_TEST( fd_cstr_printf_check( want, sizeof(want), NULL,
+           "\"event\":[3,1],\"slot\":[102,105],\"ts\":[\"%ld\",\"%ld\"],"
+           "\"identity_result\":[\"holder_live\",\"success\"],\"identity_from\":[\"%s\",\"%s\"],\"identity_to\":[\"%s\",\"%s\"],"
+           "\"identity_notes\":[\"This was the first attempt of a takeover: the promoted node asked the demoted node to hand over the staked identity.\",\"1.3M Sol Stake -> 0 Sol Stake\"]}}",
+           ts+700L, ts+800L, from, "11111111111111111111111111111111", to, to2 ) );
+  ulong len = fd_http_server_stage_len( gui->http );
+  char const * got = (char const *)gui->http->oring+gui->http->stage_off%gui->http->oring_sz;
+  ulong want_len = strlen( want );
+  if( FD_UNLIKELY( len<want_len || memcmp( got+len-want_len, want, want_len ) ) ) FD_LOG_ERR(( "got: %.*s", (int)len, got ));
+  fd_http_server_stage_trunc( gui->http, 0UL );
 
   test_http_close( gui, http_mem );
   FD_LOG_NOTICE(( "test_timeline_replayed_skips: ok" ));

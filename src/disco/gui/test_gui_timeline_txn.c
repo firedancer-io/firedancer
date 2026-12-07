@@ -4,6 +4,7 @@
 #include "../../waltz/http/fd_http_server_private.h"
 #include <stdlib.h>
 #include <unistd.h>
+#include <zstd.h>
 
 /* Exercise the public producer and query paths against a real history
    store and HTTP staging buffer, without starting validator tiles. */
@@ -521,6 +522,280 @@ test_revenue( fd_gui_t * gui ) {
   FD_TEST( !count( field( value, "slot_delta" ) ) );
 }
 
+static json_t
+chunked( fd_gui_t * gui,
+         int        compressed,
+         int        kind,
+         long       start,
+         long       end,
+         int *      rc ) {
+  static char out[ 1UL<<20 ];
+  *rc = fd_gui_printf_timeline_query_chunked( gui, compressed, kind, start, end, 9UL );
+  FD_TEST( *rc>=0 && !gui->http->stage_err );
+  ulong len = fd_http_server_stage_len( gui->http );
+  uchar const * staged = gui->http->oring+gui->http->stage_off%gui->http->oring_sz;
+  ulong sz = len;
+  if( *rc ) {
+    sz = ZSTD_decompress( out, sizeof(out), staged, len );
+    FD_TEST( !ZSTD_isError( sz ) );
+  } else {
+    FD_TEST( len<=sizeof(out) );
+    fd_memcpy( out, staged, len );
+  }
+  fd_http_server_stage_trunc( gui->http, 0UL );
+  json_t json = { out, sz };
+  FD_TEST( string_eq( field( json, "topic" ), "timeline" ) );
+  FD_TEST( number( field( json, "id" ) )==9UL );
+  return json;
+}
+
+static int
+json_eq( json_t a,
+         json_t b ) {
+  return a.ptr && b.ptr && a.sz==b.sz && !memcmp( a.ptr, b.ptr, a.sz );
+}
+
+static void
+test_chunks( fd_gui_t * gui ) {
+  long const ts = 80000000000L;
+  void * mem = aligned_alloc( 64UL, FD_GUI_CHUNK_CACHE_SZ );
+  FD_TEST( mem );
+  fd_gui_chunk_t * c = &gui->chunk;
+  fd_gui_chunk_init( c, mem );
+
+  c->now = ts+FD_GUI_CHUNK_NS+FD_GUI_CHUNK_FINAL_NS-1L;
+  int rc;
+  json_t value = field( chunked( gui, 1, FD_GUI_CHUNK_KIND_REVENUE_TXN, ts, ts+3000L, &rc ), "value" );
+  FD_TEST( rc==1 );
+  FD_TEST( string_eq( field( value, "granularity" ), "txn" ) );
+  FD_TEST( !count( field( value, "chunks" ) ) );
+  FD_TEST( !c->hit_cnt && !c->miss_cnt );
+
+  c->now = ts+FD_GUI_CHUNK_NS+FD_GUI_CHUNK_FINAL_NS;
+  json_t json = chunked( gui, 1, FD_GUI_CHUNK_KIND_REVENUE_TXN, ts, ts+3000L, &rc );
+  FD_TEST( string_eq( field( json, "key" ), "query_revenue" ) );
+  value = field( json, "value" );
+  FD_TEST( string_eq( field( value, "available_end_ns" ), "80100000000" ) );
+  FD_TEST( count( field( value, "chunks" ) )==1UL );
+  json_t chunk = element( field( value, "chunks" ), 0UL );
+  FD_TEST( string_eq( field( chunk, "chunk_ts" ), "80000000000" ) );
+  FD_TEST( string_eq( field( chunk, "chunk_dur" ), "100000000" ) );
+  FD_TEST( !field( chunk, "available_start_ns" ).ptr && !field( chunk, "granularity" ).ptr );
+  FD_TEST( c->miss_cnt==1UL && !c->hit_cnt );
+
+  static char first[ 1UL<<16 ];
+  FD_TEST( json.sz<=sizeof(first) );
+  fd_memcpy( first, json.ptr, json.sz );
+  json_t first_json = { first, json.sz };
+  json_t first_chunk = element( field( field( first_json, "value" ), "chunks" ), 0UL );
+
+  json_t plain = element( field( field( query( gui, "query_revenue", ts, ts+FD_GUI_CHUNK_NS ), "value" ), "chunks" ), 0UL );
+  char const * names[ 9 ] = { "reference_slot", "reference_ts", "slot_delta", "exec_idx", "start_ts_delta",
+                              "end_ts_delta", "txn_fees", "prio_fees", "tips" };
+  for( ulong i=0UL; i<9UL; i++ ) FD_TEST( json_eq( field( first_chunk, names[ i ] ), field( plain, names[ i ] ) ) );
+
+  json = chunked( gui, 1, FD_GUI_CHUNK_KIND_REVENUE_TXN, ts+50L, ts+60L, &rc );
+  FD_TEST( c->hit_cnt==1UL && c->miss_cnt==1UL );
+  FD_TEST( json.sz==first_json.sz && !memcmp( json.ptr, first, json.sz ) );
+
+  c->now = ts+10L*FD_GUI_CHUNK_NS;
+  value = field( chunked( gui, 1, FD_GUI_CHUNK_KIND_REVENUE_TXN, ts, ts+3L*FD_GUI_CHUNK_NS, &rc ), "value" );
+  FD_TEST( count( field( value, "chunks" ) )==3UL );
+  FD_TEST( c->hit_cnt==2UL && c->miss_cnt==3UL );
+  chunk = element( field( value, "chunks" ), 2UL );
+  FD_TEST( string_eq( field( chunk, "chunk_ts" ), "80200000000" ) );
+  FD_TEST( !count( field( chunk, "slot_delta" ) ) );
+
+  fd_gui_chunk_note( c, FD_GUI_CHUNK_MASK( FD_GUI_CHUNK_KIND_REVENUE_TXN ), ts+10L, ts+10L );
+  FD_TEST( c->late_cnt==1UL );
+  FD_TEST(  fd_gui_chunk_get( c, FD_GUI_CHUNK_KIND_REVENUE_TXN, 800UL ) );
+  FD_TEST(  fd_gui_chunk_get( c, FD_GUI_CHUNK_KIND_REVENUE_TXN, 801UL ) );
+  fd_gui_chunk_note( c, FD_GUI_CHUNK_MASK( FD_GUI_CHUNK_KIND_REVENUE_TXN ), c->now, c->now );
+  FD_TEST( c->late_cnt==1UL );
+
+  for( int k=0; k<FD_GUI_CHUNK_KIND_CNT; k++ ) {
+    FD_TEST( fd_gui_chunk_final_ns( c, k )==FD_GUI_CHUNK_FINAL_NS );
+    FD_TEST( fd_gui_chunk_edge( c, k )==(ulong)( ( c->now-FD_GUI_CHUNK_FINAL_NS )/FD_GUI_CHUNK_NS ) );
+  }
+
+  json = chunked( gui, 1, FD_GUI_CHUNK_KIND_TILE_STATES_TXN, ts, ts+FD_GUI_CHUNK_NS, &rc );
+  FD_TEST( string_eq( field( json, "key" ), "query_tile_states" ) );
+  chunk = element( field( field( json, "value" ), "chunks" ), 0UL );
+  FD_TEST( string_eq( field( chunk, "start_ts" ), "80000000000" ) );
+  json = chunked( gui, 1, FD_GUI_CHUNK_KIND_TXN_META, ts, ts+FD_GUI_CHUNK_NS, &rc );
+  FD_TEST( string_eq( field( json, "key" ), "query_txn_meta" ) );
+  FD_TEST( !field( field( json, "value" ), "granularity" ).ptr );
+
+  ulong miss = c->miss_cnt;
+  json = chunked( gui, 0, FD_GUI_CHUNK_KIND_REVENUE_TXN, ts, ts+3000L, &rc );
+  FD_TEST( !rc && c->fallback_cnt==1UL && c->miss_cnt==miss );
+  value = field( json, "value" );
+  FD_TEST( count( field( value, "chunks" ) )==1UL );
+  chunk = element( field( value, "chunks" ), 0UL );
+  FD_TEST( string_eq( field( chunk, "chunk_dur" ), "3000" ) );
+  plain = element( field( field( query( gui, "query_revenue", ts, ts+3000L ), "value" ), "chunks" ), 0UL );
+  for( ulong i=0UL; i<9UL; i++ ) FD_TEST( json_eq( field( chunk, names[ i ] ), field( plain, names[ i ] ) ) );
+
+  {
+    long  b0   = ts+1000000000L;
+    long  save = c->now;
+    c->now = b0+10000000000L;
+    ulong miss0 = c->miss_cnt;
+    value = field( chunked( gui, 1, FD_GUI_CHUNK_KIND_REVENUE_TXN, b0, b0+50L*FD_GUI_CHUNK_NS, &rc ), "value" );
+    FD_TEST( count( field( value, "chunks" ) )==50UL && c->miss_cnt==miss0+50UL );
+    char want[ 32 ]; fd_cstr_printf_check( want, sizeof(want), NULL, "%ld", b0+49L*FD_GUI_CHUNK_NS );
+    FD_TEST( string_eq( field( element( field( value, "chunks" ), 49UL ), "chunk_ts" ), want ) );
+    c->now = save;
+  }
+
+  FD_TEST( fd_gui_printf_timeline_query_chunked( gui, 1, FD_GUI_CHUNK_KIND_REVENUE_TXN, ts, ts, 9UL )==-1 );
+  FD_TEST( !fd_http_server_stage_len( gui->http ) );
+
+  fd_gui_chunk_entry_t const * e = fd_gui_chunk_get( c, FD_GUI_CHUNK_KIND_REVENUE_TXN, 801UL );
+  FD_TEST( e );
+  ulong pos = e->pos;
+  for(;;) {
+    ulong hi = c->hi;
+    c->wr += FD_GUI_CHUNK_SZ_MAX/3UL;
+    fd_gui_chunk_prepare( c );
+    FD_TEST( c->wr%FD_GUI_CHUNK_CACHE_SZ+FD_GUI_CHUNK_SZ_MAX<=FD_GUI_CHUNK_CACHE_SZ );
+    if( !fd_gui_chunk_get( c, FD_GUI_CHUNK_KIND_REVENUE_TXN, 801UL ) ) {
+      FD_TEST( hi<=pos+FD_GUI_CHUNK_CACHE_SZ && c->hi>pos+FD_GUI_CHUNK_CACHE_SZ );
+      break;
+    }
+  }
+
+  fd_gui_chunk_init( c, NULL );
+  json = chunked( gui, 1, FD_GUI_CHUNK_KIND_REVENUE_TXN, ts, ts+3000L, &rc );
+  FD_TEST( !rc );
+  free( mem );
+}
+
+typedef struct { long ins; int db; ulong i; } run_row_t;
+
+static void
+test_chunk_runs( fd_gui_t * gui ) {
+  long const base = 100000000000L;
+  ulong const n   = 400UL;
+  gui->tile_state.exec_cnt = 2UL;
+  gui->tile_state.pos_cnt  = 3UL;
+
+  static run_row_t rows[ 4UL*400UL ];
+  ulong rn = 0UL;
+  for( ulong i=0UL; i<n; i++ ) {
+    long t    = base+(long)i*10000000L;
+    long late = (long)(i%9UL)*200000000L;
+    rows[ rn++ ] = (run_row_t){ t+5000000L+late, 0, i };
+    if( !(i%4UL) ) rows[ rn++ ] = (run_row_t){ t+5000000L+late, 1, i };
+    rows[ rn++ ] = (run_row_t){ t+3000000L+late, 2, i };
+    if( !(i%10UL) ) rows[ rn++ ] = (run_row_t){ t+late, 3, i };
+  }
+  for( ulong a=1UL; a<rn; a++ ) {
+    run_row_t r = rows[ a ]; ulong b = a;
+    while( b && rows[ b-1UL ].ins>r.ins ) { rows[ b ] = rows[ b-1UL ]; b--; }
+    rows[ b ] = r;
+  }
+  for( ulong j=0UL; j<rn; j++ ) {
+    ulong i = rows[ j ].i;
+    long  t = base+(long)i*10000000L;
+    long  ins = rows[ j ].ins;
+    switch( rows[ j ].db ) {
+    case 0: {
+      fd_gui_store_replay_txn_t txn = {
+        .insert_time_ns=ins, .completion_time_ns=t+5000000L, .slot=300UL+i/40UL, .txn_idx=i,
+        .txn_exec_idx=i%2UL, .txn_sigverify_exec_idx=(i%11UL) ? (i+1UL)%2UL : ULONG_MAX,
+        .sigverify_start_ns=t-80000000L, .sigverify_end_ns=t-60000000L, .load_start_ns=t-50000000L,
+        .check_start_ns=t-40000000L, .exec_start_ns=t-30000000L, .commit_start_ns=t-10000000L, .commit_end_ns=t+5000000L,
+        .transaction_fee=5000UL+i, .priority_fee=i, .tips=(i%3UL) ? 0UL : 7UL, .is_committable=1, .error_code=(uint)(i%5UL==0UL)
+      };
+      FD_TEST( !fd_gui_hist_ts_append( gui, FD_GUI_HIST_REPLAY_TXN, &txn ) );
+      fd_gui_store_replay_txn_batch_t b = {
+        .insert_time_ns=ins, .completion_time_ns=t+5000000L, .slot=300UL+i/40UL, .batch_idx=i, .txn_idx=i,
+        .txn_exec_idx=(i%3UL) ? i%2UL : ULONG_MAX, .txn_sigverify_exec_idx=(i%3UL) ? ULONG_MAX : i%2UL,
+        .sigverify_start_ns=(i%3UL) ? LONG_MAX : t-150000000L, .sigverify_end_ns=(i%3UL) ? LONG_MAX : t+5000000L,
+        .load_start_ns=(i%3UL) ? t-150000000L : LONG_MAX, .check_start_ns=(i%3UL) ? t-90000000L : LONG_MAX,
+        .exec_start_ns=(i%3UL) ? t-60000000L : LONG_MAX, .commit_start_ns=(i%3UL) ? t-20000000L : LONG_MAX,
+        .commit_end_ns=(i%3UL) ? t+5000000L : LONG_MAX, .exec_txn_cnt=(uchar)((i%3UL) ? 4 : 0),
+        .sigverify_txn_cnt=(uchar)((i%3UL) ? 0 : 4), .is_leader=(uchar)(i%13UL==0UL),
+        .sigverify_txn_idx=(i%3UL) ? ULONG_MAX : i, .txn_fees=(i%3UL) ? 20000UL+i : 0UL, .prio_fees=i, .tips=1UL
+      };
+      FD_TEST( !fd_gui_hist_ts_append( gui, FD_GUI_HIST_REPLAY_TXN_BATCH, &b ) );
+      break;
+    }
+    case 1: {
+      fd_gui_store_replay_lthash_batch_t lb = { .insert_time_ns=ins, .start_ns=t-30000000L, .end_ns=t+5000000L,
+                                                .slot=300UL+i/40UL, .acct_cnt=(uint)(10UL+i), .exec_idx=(ushort)(i%2UL), .task_cnt=3 };
+      FD_TEST( !fd_gui_hist_ts_append( gui, FD_GUI_HIST_REPLAY_LTHASH_BATCH, &lb ) );
+      break;
+    }
+    case 2: {
+      fd_gui_store_replay_lthash_t l = { .insert_time_ns=ins, .start_ns=t-20000000L, .end_ns=t+3000000L, .slot=300UL+i/40UL,
+                                         .exec_idx=(ushort)(i%2UL), .kind=(uchar)(i%2UL ? FD_GUI_LTHASH_KIND_ADD : FD_GUI_LTHASH_KIND_SUB), .cnt=(uchar)(i%50UL) };
+      FD_TEST( !fd_gui_hist_ts_append( gui, FD_GUI_HIST_REPLAY_LTHASH, &l ) );
+      break;
+    }
+    case 3: {
+      fd_gui_store_replay_slot_state_t st = { .insert_time_ns=ins, .start_ns=t-150000000L, .end_ns=t,
+                                              .slot=300UL+i/40UL, .state=FD_GUI_TILE_STATE_BLOCKED_ON_TILES+(i/10UL)%4UL };
+      FD_TEST( !fd_gui_hist_ts_append( gui, FD_GUI_HIST_REPLAY_SLOT_STATE, &st ) );
+      break;
+    }
+    }
+  }
+  /* Shred and FEC events, timestamps up to 0.9 s before admission. */
+  for( ulong i=0UL; i<n; i++ ) {
+    long now = base+(long)i*10000000L+900000000L;
+    long t   = now-(long)(i%10UL)*90000000L;
+    fd_gui_shred_event_append( gui, 300UL+i/40UL, i, FD_GUI_SLOT_SHRED_SHRED_RECEIVED_TURBINE, t, now );
+    fd_gui_fec_event_append( gui, 300UL+i/40UL, i, FD_GUI_SLOT_SHRED_SHRED_RECEIVED_TURBINE, t, now );
+  }
+  fd_gui_shred_flush( gui, base+20000000000L );
+
+  void * mem = aligned_alloc( 64UL, FD_GUI_CHUNK_CACHE_SZ );
+  FD_TEST( mem );
+  fd_gui_chunk_t * c = &gui->chunk;
+  static char want[ 1UL<<20 ];
+  ulong const k0 = (ulong)(base/FD_GUI_CHUNK_NS);
+  long  const s0 = base-200000000L;
+  long  const e0 = base+(long)n*10000000L+300000000L;
+  ulong const kend = (ulong)(e0/FD_GUI_CHUNK_NS);
+  for( int kind=0; kind<FD_GUI_CHUNK_KIND_CNT; kind++ ) {
+    for( int pre=0; pre<2; pre++ ) {
+      fd_gui_chunk_init( c, mem );
+      c->now = base+60000000000L;
+      gui->chunk_run.size[ kind ] = 1UL;
+      int rc;
+      json_t json = chunked( gui, 1, kind, s0, e0, &rc );
+      FD_TEST( rc==1 && json.sz<=sizeof(want) );
+      FD_TEST( count( field( field( json, "value" ), "chunks" ) )==kend-(k0-2UL) );
+      fd_memcpy( want, json.ptr, json.sz );
+      ulong want_sz = json.sz;
+
+      fd_gui_chunk_init( c, mem );
+      c->now = base+60000000000L;
+      gui->chunk_run.size[ kind ] = 0UL;
+      if( pre ) {
+        chunked( gui, 1, kind, base+500000000L, base+700000000L, &rc );
+        FD_TEST( rc==1 );
+      }
+      json = chunked( gui, 1, kind, s0, e0, &rc );
+      FD_TEST( rc==1 );
+      FD_TEST( gui->chunk_run.k1>k0 );
+      FD_TEST( !gui->chunk_run.active );
+      FD_TEST( json.sz==want_sz && !memcmp( json.ptr, want, want_sz ) );
+    }
+  }
+  json_t value = field( chunked( gui, 1, FD_GUI_CHUNK_KIND_TXN_META, base, base+FD_GUI_CHUNK_NS, &(int){0} ), "value" );
+  FD_TEST( count( field( element( field( value, "chunks" ), 0UL ), "txn_idx" ) )==10UL );
+  value = field( chunked( gui, 1, FD_GUI_CHUNK_KIND_FEC, base+2L*FD_GUI_CHUNK_NS, base+3L*FD_GUI_CHUNK_NS, &(int){0} ), "value" );
+  FD_TEST( count( field( element( field( value, "chunks" ), 0UL ), "event" ) ) );
+
+  fd_gui_chunk_init( c, NULL );
+  free( mem );
+  gui->tile_state.exec_cnt = 0UL;
+  gui->tile_state.pos_cnt  = 0UL;
+}
+
 static void
 test_limit( fd_gui_t * gui ) {
   long const ts = 40000000000L;
@@ -597,6 +872,8 @@ main( int argc, char ** argv ) {
   test_lthash( gui ); /* after test_limit: time-series appends are in time order */
   test_lthash_batch( gui );
   test_revenue( gui );
+  test_chunks( gui );
+  test_chunk_runs( gui );
   fd_http_server_delete( fd_http_server_leave( gui->http ) );
   fd_gui_hist_delete( fd_gui_hist_leave( gui->hist ) );
   fd_gui_store_delete( fd_gui_store_leave( gui->db ) );

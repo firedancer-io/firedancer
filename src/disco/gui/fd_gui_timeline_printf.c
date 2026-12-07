@@ -5,6 +5,10 @@ static void
 fd_gui_timeline_limit( fd_gui_t *   gui,
                        char const * key,
                        ulong        id ) {
+  if( FD_UNLIKELY( gui->chunk.mode ) ) {
+    gui->chunk.limit = 1;
+    return;
+  }
   jsonp_open_envelope( gui->http, "timeline", key );
   jsonp_ulong( gui->http, "id", id );
   jsonp_open_object( gui->http, "error" );
@@ -14,11 +18,13 @@ fd_gui_timeline_limit( fd_gui_t *   gui,
 }
 
 static int
-fd_gui_timeline_bounds( fd_gui_t * gui,
-                        int        dbi ) {
+fd_gui_timeline_bounds_max( fd_gui_t * gui,
+                            int        dbi,
+                            long       hi_max ) {
   long lo;
   long hi;
   int have = fd_gui_event_bounds( gui, dbi, &lo, &hi );
+  if( have ) hi = fd_long_min( hi, hi_max );
   if( have && hi>lo ) {
     jsonp_long_as_str( gui->http, "available_start_ns", lo );
     jsonp_long_as_str( gui->http, "available_end_ns", hi );
@@ -29,10 +35,11 @@ fd_gui_timeline_bounds( fd_gui_t * gui,
   return have && hi>lo;
 }
 
-/* fd_gui_timeline_open / fd_gui_timeline_close stage the start and
-   end of a raw timeline query response.  The rows for [start,end) are
-   the only element of its "chunks" array:
-   {...,"chunks":[{"chunk_ts":…,"chunk_dur":…,<fields>}]}. */
+static int
+fd_gui_timeline_bounds( fd_gui_t * gui,
+                        int        dbi ) {
+  return fd_gui_timeline_bounds_max( gui, dbi, LONG_MAX );
+}
 
 static void
 fd_gui_timeline_open( fd_gui_t *   gui,
@@ -42,6 +49,12 @@ fd_gui_timeline_open( fd_gui_t *   gui,
                       int          dbi,
                       long         start,
                       long         end ) {
+  if( gui->chunk.mode ) {
+    jsonp_open_object( gui->http, NULL );
+    jsonp_long_as_str( gui->http, "chunk_ts", start );
+    jsonp_long_as_str( gui->http, "chunk_dur", end-start );
+    return;
+  }
   jsonp_open_envelope( gui->http, "timeline", key );
   jsonp_ulong( gui->http, "id", id );
   jsonp_open_object( gui->http, "value" );
@@ -56,6 +69,10 @@ fd_gui_timeline_open( fd_gui_t *   gui,
 static void
 fd_gui_timeline_close( fd_gui_t * gui ) {
   jsonp_close_object( gui->http );
+  if( gui->chunk.mode ) {
+    jsonp_strip_trailing_comma( gui->http );
+    return;
+  }
   jsonp_close_array( gui->http );
   jsonp_close_object( gui->http );
   jsonp_close_envelope( gui->http );
@@ -90,19 +107,31 @@ fd_gui_timeline_query_events( fd_gui_t * gui,
   ulong reference_slot = ULONG_MAX;
   long  reference_ts   = LONG_MAX;
   int   limit          = 0;
-  fd_gui_shred_event_iter_t it;
-  if( fec ) fd_gui_fec_event_iter_begin( gui, &it, start, end );
-  else      fd_gui_shred_event_hist_iter_begin( gui, &it, start, end );
-  /* Rare duplicate slot-complete markers are acceptable for
-     monitoring; return each recorded event in the requested window. */
-  while( fd_gui_shred_event_iter_next( &it ) ) {
-    if( FD_UNLIKELY( n==FD_GUI_TIMELINE_QUERY_SHRED_MAX ) ) {
+  fd_gui_chunk_run_t const * run = &gui->chunk_run;
+  if( run->active && end-start==FD_GUI_CHUNK_NS && !(start%FD_GUI_CHUNK_NS) &&
+      (ulong)(start/FD_GUI_CHUNK_NS)>=run->k0 && (ulong)(start/FD_GUI_CHUNK_NS)<run->k1 ) {
+    ulong i = (ulong)(start/FD_GUI_CHUNK_NS)-run->k0;
+    n = run->ev_off[ i+1UL ]-run->ev_off[ i ];
+    if( FD_UNLIKELY( n>FD_GUI_TIMELINE_QUERY_SHRED_MAX ) ) {
       limit = 1;
-      break;
+    } else if( n ) {
+      fd_memcpy( events, run->ev+run->ev_off[ i ], n*sizeof(fd_gui_shred_event_t) );
     }
-    events[ n++ ] = it.event;
+  } else {
+    fd_gui_shred_event_iter_t it;
+    if( fec ) fd_gui_fec_event_iter_begin( gui, &it, start, end );
+    else      fd_gui_shred_event_hist_iter_begin( gui, &it, start, end );
+    /* Rare duplicate slot-complete markers are acceptable for
+       monitoring; return each recorded event in the requested window. */
+    while( fd_gui_shred_event_iter_next( &it ) ) {
+      if( FD_UNLIKELY( n==FD_GUI_TIMELINE_QUERY_SHRED_MAX ) ) {
+        limit = 1;
+        break;
+      }
+      events[ n++ ] = it.event;
+    }
+    fd_gui_shred_event_iter_end( &it );
   }
-  fd_gui_shred_event_iter_end( &it );
   if( FD_UNLIKELY( limit ) ) {
     fd_gui_timeline_limit( gui, "query_shreds", id );
     goto done;
@@ -187,6 +216,58 @@ fd_gui_timeline_scan( fd_gui_t *           gui,
   return fd_gui_hist_range_begin( gui, it, dbi, fd_long_max( LONG_MIN+1L, lo ), fd_long_min( LONG_MAX-1L, hi ), NULL, NULL );
 }
 
+struct fd_gui_timeline_rows {
+  void const *         rec;
+  void const * const * run;
+  ulong                run_i;
+  ulong                run_n;
+  fd_gui_hist_iter_t   it;
+};
+typedef struct fd_gui_timeline_rows fd_gui_timeline_rows_t;
+
+static int
+fd_gui_timeline_rows_begin( fd_gui_t *               gui,
+                            fd_gui_timeline_rows_t * r,
+                            int                      dbi,
+                            long                     start,
+                            long                     end ) {
+  r->rec   = NULL;
+  r->run   = NULL;
+  r->run_i = 0UL;
+  r->run_n = 0UL;
+  fd_gui_chunk_run_t const * run = &gui->chunk_run;
+  if( run->active && end-start==FD_GUI_CHUNK_NS && !(start%FD_GUI_CHUNK_NS) ) {
+    ulong k = (ulong)(start/FD_GUI_CHUNK_NS);
+    if( k>=run->k0 && k<run->k1 ) {
+      for( ulong s=0UL; s<FD_GUI_CHUNK_RUN_SETS; s++ ) {
+        if( run->dbi[ s ]!=dbi ) continue;
+        ulong const * off = run->off[ s ];
+        r->run   = run->rows + off[ k-run->k0 ];
+        r->run_n = off[ k-run->k0+1UL ] - off[ k-run->k0 ];
+        return 0;
+      }
+    }
+  }
+  return fd_gui_timeline_scan( gui, &r->it, dbi, start, end );
+}
+
+static int
+fd_gui_timeline_rows_next( fd_gui_timeline_rows_t * r ) {
+  if( r->run ) {
+    if( r->run_i==r->run_n ) return 0;
+    r->rec = r->run[ r->run_i++ ];
+    return 1;
+  }
+  if( !fd_gui_hist_range_next( &r->it ) ) return 0;
+  r->rec = r->it.rec;
+  return 1;
+}
+
+static void
+fd_gui_timeline_rows_end( fd_gui_timeline_rows_t * r ) {
+  if( !r->run ) fd_gui_hist_range_end( &r->it );
+}
+
 int
 fd_gui_printf_timeline_query_txn_meta( fd_gui_t * gui,
                                        long       start,
@@ -201,10 +282,10 @@ fd_gui_printf_timeline_query_txn_meta( fd_gui_t * gui,
   int   rc      = 0;
   int   limit   = 0;
   if( gui->db && gui->hist ) {
-    fd_gui_hist_iter_t it;
-    rc = fd_gui_timeline_scan( gui, &it, FD_GUI_HIST_REPLAY_TXN, start, end );
+    fd_gui_timeline_rows_t it;
+    rc = fd_gui_timeline_rows_begin( gui, &it, FD_GUI_HIST_REPLAY_TXN, start, end );
     if( FD_UNLIKELY( rc ) ) goto done;
-    while( fd_gui_hist_range_next( &it ) ) {
+    while( fd_gui_timeline_rows_next( &it ) ) {
       fd_gui_store_replay_txn_t const * t = it.rec;
       if( t->completion_time_ns<start || t->completion_time_ns>=end ) continue;
       if( FD_UNLIKELY( n==FD_GUI_TIMELINE_QUERY_TXN_MAX ) ) {
@@ -217,7 +298,7 @@ fd_gui_printf_timeline_query_txn_meta( fd_gui_t * gui,
                                 t->exec_start_ns, t->commit_start_ns, t->commit_end_ns };
       for( ulong i=0UL; i<7UL; i++ ) if( stage[ i ]!=LONG_MAX ) refts = fd_long_min( refts, stage[ i ] );
     }
-    fd_gui_hist_range_end( &it );
+    fd_gui_timeline_rows_end( &it );
   }
   if( FD_UNLIKELY( limit ) ) {
     fd_gui_timeline_limit( gui, key, id );
@@ -311,10 +392,10 @@ fd_gui_printf_timeline_query_revenue( fd_gui_t * gui,
   int           rc      = 0;
   int           limit   = 0;
   if( gui->db && gui->hist ) {
-    fd_gui_hist_iter_t it;
-    rc = fd_gui_timeline_scan( gui, &it, dbi, start, end );
+    fd_gui_timeline_rows_t it;
+    rc = fd_gui_timeline_rows_begin( gui, &it, dbi, start, end );
     if( FD_UNLIKELY( rc ) ) goto done;
-    while( fd_gui_hist_range_next( &it ) ) {
+    while( fd_gui_timeline_rows_next( &it ) ) {
       ulong slot, exec_idx, fees[ 3 ], cnt;
       long  lo, hi;
       if( !fd_gui_timeline_revenue_row( it.rec, batch, &slot, &exec_idx, &lo, &hi, fees, &cnt ) ) continue;
@@ -330,7 +411,7 @@ fd_gui_printf_timeline_query_revenue( fd_gui_t * gui,
       refslot = fd_ulong_min( refslot, slot );
       refts   = fd_long_min( refts, lo );
     }
-    fd_gui_hist_range_end( &it );
+    fd_gui_timeline_rows_end( &it );
   }
   if( FD_UNLIKELY( limit ) ) {
     fd_gui_timeline_limit( gui, key, id );
@@ -584,10 +665,10 @@ fd_gui_printf_timeline_query_tile_states( fd_gui_t * gui,
   if( gui->db && gui->hist ) {
     /* Only replay rows: leader rows have no sigverify lane and index
        execle tiles. */
-    fd_gui_hist_iter_t it;
-    rc = fd_gui_timeline_scan( gui, &it, dbi, start, end );
+    fd_gui_timeline_rows_t it;
+    rc = fd_gui_timeline_rows_begin( gui, &it, dbi, start, end );
     if( FD_UNLIKELY( rc ) ) goto done;
-    while( fd_gui_hist_range_next( &it ) ) {
+    while( fd_gui_timeline_rows_next( &it ) ) {
       ulong slot, sv_idx, ex_idx;
       long  comp_ns, sv_lo, sv_hi, load_ns, check_ns, exec_ns, comm_lo, comm_hi;
       if( batch ) {
@@ -639,14 +720,14 @@ fd_gui_printf_timeline_query_tile_states( fd_gui_t * gui,
       refslot = fd_ulong_min( refslot, slot );
       rows[ row_cnt++ ] = it.rec;
     }
-    fd_gui_hist_range_end( &it );
+    fd_gui_timeline_rows_end( &it );
     if( FD_UNLIKELY( limit ) ) goto done;
 
     /* Lthash tasks run on execrp tiles between txns. */
     ulong lthash_cnt = 0UL;
-    rc = fd_gui_timeline_scan( gui, &it, batch ? FD_GUI_HIST_REPLAY_LTHASH_BATCH : FD_GUI_HIST_REPLAY_LTHASH, start, end );
+    rc = fd_gui_timeline_rows_begin( gui, &it, batch ? FD_GUI_HIST_REPLAY_LTHASH_BATCH : FD_GUI_HIST_REPLAY_LTHASH, start, end );
     if( FD_UNLIKELY( rc ) ) goto done;
-    while( fd_gui_hist_range_next( &it ) ) {
+    while( fd_gui_timeline_rows_next( &it ) ) {
       long  l_start, l_end;
       ulong l_pos, l_slot;
       if( batch ) {
@@ -670,14 +751,14 @@ fd_gui_printf_timeline_query_tile_states( fd_gui_t * gui,
       rows[ row_cnt++ ] = it.rec;
       lthash_cnt++;
     }
-    fd_gui_hist_range_end( &it );
+    fd_gui_timeline_rows_end( &it );
     if( FD_UNLIKELY( limit ) ) goto done;
 
     if( gui->tile_state.pos_cnt>exec_cnt ) {
       ulong slot_cnt = 0UL;
-      rc = fd_gui_timeline_scan( gui, &it, FD_GUI_HIST_REPLAY_SLOT_STATE, start, end );
+      rc = fd_gui_timeline_rows_begin( gui, &it, FD_GUI_HIST_REPLAY_SLOT_STATE, start, end );
       if( FD_UNLIKELY( rc ) ) goto done;
-      while( fd_gui_hist_range_next( &it ) ) {
+      while( fd_gui_timeline_rows_next( &it ) ) {
         fd_gui_store_replay_slot_state_t const * s = it.rec;
         if( s->start_ns>=s->end_ns || s->end_ns<start || s->end_ns>=end ) continue;
         if( FD_UNLIKELY( slot_cnt==FD_GUI_TIMELINE_QUERY_SLOT_STATE_MAX ) ) { limit = 1; break; }
@@ -686,7 +767,7 @@ fd_gui_printf_timeline_query_tile_states( fd_gui_t * gui,
         rows[ row_cnt++ ] = s;
         slot_cnt++;
       }
-      fd_gui_hist_range_end( &it );
+      fd_gui_timeline_rows_end( &it );
     }
   }
  done:
@@ -727,6 +808,321 @@ fd_gui_printf_timeline_query_tile_states( fd_gui_t * gui,
   }
   fd_gui_timeline_close( gui );
   return 0;
+}
+
+static char const *
+fd_gui_chunk_key( int kind ) {
+  switch( kind ) {
+    case FD_GUI_CHUNK_KIND_TILE_STATES_TXN:
+    case FD_GUI_CHUNK_KIND_TILE_STATES_BATCH: return "query_tile_states";
+    case FD_GUI_CHUNK_KIND_TXN_META:          return "query_txn_meta";
+    case FD_GUI_CHUNK_KIND_REVENUE_TXN:
+    case FD_GUI_CHUNK_KIND_REVENUE_BATCH:     return "query_revenue";
+    default:                                  return "query_shreds";
+  }
+}
+
+static char const *
+fd_gui_chunk_granularity( int kind ) {
+  switch( kind ) {
+    case FD_GUI_CHUNK_KIND_TILE_STATES_TXN:
+    case FD_GUI_CHUNK_KIND_REVENUE_TXN:       return "txn";
+    case FD_GUI_CHUNK_KIND_TILE_STATES_BATCH:
+    case FD_GUI_CHUNK_KIND_REVENUE_BATCH:     return "txn_batch";
+    case FD_GUI_CHUNK_KIND_TXN_META:          return NULL;
+    case FD_GUI_CHUNK_KIND_SHREDS:            return "shred";
+    default:                                  return "fec";
+  }
+}
+
+static int
+fd_gui_chunk_dbi( int kind ) {
+  switch( kind ) {
+    case FD_GUI_CHUNK_KIND_TILE_STATES_BATCH:
+    case FD_GUI_CHUNK_KIND_REVENUE_BATCH:     return FD_GUI_HIST_REPLAY_TXN_BATCH;
+    case FD_GUI_CHUNK_KIND_SHREDS:            return FD_GUI_HIST_SHRED_EVENTS;
+    case FD_GUI_CHUNK_KIND_FEC:               return FD_GUI_HIST_FEC_EVENTS;
+    default:                                  return FD_GUI_HIST_REPLAY_TXN;
+  }
+}
+
+static int
+fd_gui_chunk_print( fd_gui_t * gui,
+                    int        kind,
+                    long       start,
+                    long       end ) {
+  gui->chunk.limit = 0;
+  switch( kind ) {
+    case FD_GUI_CHUNK_KIND_TILE_STATES_TXN:   fd_gui_printf_timeline_query_tile_states( gui, start, end, 0UL, 0 ); break;
+    case FD_GUI_CHUNK_KIND_TILE_STATES_BATCH: fd_gui_printf_timeline_query_tile_states( gui, start, end, 0UL, 1 ); break;
+    case FD_GUI_CHUNK_KIND_TXN_META:          fd_gui_printf_timeline_query_txn_meta   ( gui, start, end, 0UL    ); break;
+    case FD_GUI_CHUNK_KIND_REVENUE_TXN:       fd_gui_printf_timeline_query_revenue    ( gui, start, end, 0UL, 0 ); break;
+    case FD_GUI_CHUNK_KIND_REVENUE_BATCH:     fd_gui_printf_timeline_query_revenue    ( gui, start, end, 0UL, 1 ); break;
+    case FD_GUI_CHUNK_KIND_SHREDS:            fd_gui_timeline_query_events            ( gui, start, end, 0UL, 0 ); break;
+    default:                                  fd_gui_timeline_query_events            ( gui, start, end, 0UL, 1 ); break;
+  }
+  return gui->chunk.limit || gui->http->stage_err;
+}
+
+static void
+fd_gui_chunk_header( fd_gui_t * gui,
+                     int        kind,
+                     ulong      id,
+                     long       hi_max ) {
+  char const * granularity = fd_gui_chunk_granularity( kind );
+  jsonp_open_envelope( gui->http, "timeline", fd_gui_chunk_key( kind ) );
+  jsonp_ulong( gui->http, "id", id );
+  jsonp_open_object( gui->http, "value" );
+  if( granularity ) jsonp_string( gui->http, "granularity", granularity );
+  fd_gui_timeline_bounds_max( gui, fd_gui_chunk_dbi( kind ), hi_max );
+  jsonp_open_array( gui->http, "chunks" );
+}
+
+static int
+fd_gui_chunk_stage_plain( fd_gui_t * gui,
+                          int        kind,
+                          long       start,
+                          long       end,
+                          ulong      id ) {
+  gui->chunk.fallback_cnt++;
+  fd_http_server_unstage( gui->http );
+  fd_gui_chunk_header( gui, kind, id, LONG_MAX );
+  gui->chunk.mode = 1;
+  int err = fd_gui_chunk_print( gui, kind, start, end );
+  gui->chunk.mode = 0;
+  if( FD_UNLIKELY( err ) ) {
+    int limit = gui->chunk.limit;
+    fd_http_server_unstage( gui->http );
+    if( limit ) fd_gui_timeline_limit( gui, fd_gui_chunk_key( kind ), id );
+  } else {
+    fd_http_server_memcpy( gui->http, (uchar const *)"]}}", 3UL );
+  }
+  return 0;
+}
+
+static int
+fd_gui_chunk_run_span( int          kind,
+                       ulong        s,
+                       void const * rec,
+                       ulong *      ka,
+                       ulong *      kb ) {
+  long lo, hi;
+  if( s==0UL ) {
+    switch( kind ) {
+      case FD_GUI_CHUNK_KIND_TXN_META: {
+        fd_gui_store_replay_txn_t const * t = rec;
+        lo = hi = t->completion_time_ns;
+        break;
+      }
+      case FD_GUI_CHUNK_KIND_REVENUE_TXN:
+      case FD_GUI_CHUNK_KIND_REVENUE_BATCH: {
+        ulong slot, exec_idx, fees[ 3 ], txn_cnt;
+        if( !fd_gui_timeline_revenue_row( rec, kind==FD_GUI_CHUNK_KIND_REVENUE_BATCH, &slot, &exec_idx, &lo, &hi, fees, &txn_cnt ) ) return 0;
+        lo = hi;
+        break;
+      }
+      case FD_GUI_CHUNK_KIND_TILE_STATES_TXN: {
+        fd_gui_store_replay_txn_t const * t = rec;
+        if( t->txn_sigverify_exec_idx==ULONG_MAX ) return 0;
+        lo = fd_long_min( t->sigverify_start_ns, t->load_start_ns ); hi = t->completion_time_ns;
+        break;
+      }
+      default: { /* FD_GUI_CHUNK_KIND_TILE_STATES_BATCH */
+        fd_gui_store_replay_txn_batch_t const * b = rec;
+        if( b->is_leader ) return 0;
+        lo = fd_long_min( b->sigverify_start_ns, b->load_start_ns ); hi = b->completion_time_ns;
+        break;
+      }
+    }
+  } else {
+    fd_gui_store_replay_slot_state_t const * st = rec;
+    FD_STATIC_ASSERT( offsetof( fd_gui_store_replay_slot_state_t,   end_ns )==offsetof( fd_gui_store_replay_lthash_t, end_ns ), layout );
+    FD_STATIC_ASSERT( offsetof( fd_gui_store_replay_lthash_batch_t, end_ns )==offsetof( fd_gui_store_replay_lthash_t, end_ns ), layout );
+    lo = hi = st->end_ns;
+  }
+  if( hi<0L || hi<lo ) return 0;
+  lo = fd_long_max( lo, 0L );
+  *ka = (ulong)(lo/FD_GUI_CHUNK_NS);
+  *kb = (ulong)(hi/FD_GUI_CHUNK_NS);
+  long ins_w = *(long const *)rec / FD_GUI_HIST_RES_1S_NS;
+  while( *ka<=*kb && fd_long_sat_add( (long)(*ka+1UL)*FD_GUI_CHUNK_NS-1L, FD_GUI_TIMELINE_SCAN_MARGIN_NS )/FD_GUI_HIST_RES_1S_NS<ins_w ) (*ka)++;
+  return *ka<=*kb;
+}
+
+static int
+fd_gui_chunk_run_collect( fd_gui_t * gui,
+                          int        kind,
+                          ulong      k0,
+                          ulong      k1 ) {
+  fd_gui_chunk_run_t * run = &gui->chunk_run;
+  ulong cnt = k1-k0;
+  long  start = (long)k0*FD_GUI_CHUNK_NS;
+  long  end   = (long)k1*FD_GUI_CHUNK_NS;
+  run->k0 = k0;
+  run->k1 = k1;
+
+  if( kind==FD_GUI_CHUNK_KIND_SHREDS || kind==FD_GUI_CHUNK_KIND_FEC ) {
+    for( ulong s=0UL; s<FD_GUI_CHUNK_RUN_SETS; s++ ) run->dbi[ s ] = -1;
+    ulong n = 0UL;
+    int   full = 0;
+    fd_gui_shred_event_iter_t it;
+    if( kind==FD_GUI_CHUNK_KIND_FEC ) fd_gui_fec_event_iter_begin( gui, &it, start, end );
+    else                              fd_gui_shred_event_hist_iter_begin( gui, &it, start, end );
+    while( fd_gui_shred_event_iter_next( &it ) ) {
+      if( FD_UNLIKELY( n==FD_GUI_CHUNK_RUN_ROW_MAX ) ) { full = 1; break; }
+      run->ev_tmp[ n++ ] = it.event;
+    }
+    fd_gui_shred_event_iter_end( &it );
+    if( FD_UNLIKELY( full ) ) return -1;
+    ulong * off = run->ev_off;
+    for( ulong i=0UL; i<=cnt; i++ ) off[ i ] = 0UL;
+    for( ulong i=0UL; i<n; i++ ) off[ (ulong)(run->ev_tmp[ i ].event_time_ns/FD_GUI_CHUNK_NS)-k0+1UL ]++;
+    for( ulong i=0UL; i<cnt; i++ ) off[ i+1UL ] += off[ i ];
+    ulong pos[ FD_GUI_CHUNK_RUN_MAX ];
+    for( ulong i=0UL; i<cnt; i++ ) pos[ i ] = off[ i ];
+    for( ulong i=0UL; i<n; i++ ) run->ev[ pos[ (ulong)(run->ev_tmp[ i ].event_time_ns/FD_GUI_CHUNK_NS)-k0 ]++ ] = run->ev_tmp[ i ];
+    return 0;
+  }
+
+  int dbi[ FD_GUI_CHUNK_RUN_SETS ] = { -1, -1, -1 };
+  switch( kind ) {
+    case FD_GUI_CHUNK_KIND_TILE_STATES_TXN:
+      dbi[ 0 ] = FD_GUI_HIST_REPLAY_TXN;
+      dbi[ 1 ] = FD_GUI_HIST_REPLAY_LTHASH;
+      if( gui->tile_state.pos_cnt>gui->tile_state.exec_cnt ) dbi[ 2 ] = FD_GUI_HIST_REPLAY_SLOT_STATE;
+      break;
+    case FD_GUI_CHUNK_KIND_TILE_STATES_BATCH:
+      dbi[ 0 ] = FD_GUI_HIST_REPLAY_TXN_BATCH;
+      dbi[ 1 ] = FD_GUI_HIST_REPLAY_LTHASH_BATCH;
+      if( gui->tile_state.pos_cnt>gui->tile_state.exec_cnt ) dbi[ 2 ] = FD_GUI_HIST_REPLAY_SLOT_STATE;
+      break;
+    case FD_GUI_CHUNK_KIND_TXN_META:      dbi[ 0 ] = FD_GUI_HIST_REPLAY_TXN;       break;
+    case FD_GUI_CHUNK_KIND_REVENUE_TXN:   dbi[ 0 ] = FD_GUI_HIST_REPLAY_TXN;       break;
+    case FD_GUI_CHUNK_KIND_REVENUE_BATCH: dbi[ 0 ] = FD_GUI_HIST_REPLAY_TXN_BATCH; break;
+    default: return -1;
+  }
+
+  ulong n = 0UL;
+  for( ulong s=0UL; s<FD_GUI_CHUNK_RUN_SETS; s++ ) {
+    run->dbi[ s ] = dbi[ s ];
+    if( dbi[ s ]<0 ) continue;
+    ulong n0 = n;
+    fd_gui_hist_iter_t it;
+    if( FD_UNLIKELY( fd_gui_timeline_scan( gui, &it, dbi[ s ], start, end ) ) ) return -1;
+    int full = 0;
+    while( fd_gui_hist_range_next( &it ) ) {
+      ulong ka, kb;
+      if( !fd_gui_chunk_run_span( kind, s, it.rec, &ka, &kb ) ) continue;
+      if( kb<k0 || ka>=k1 ) continue;
+      ka = fd_ulong_max( ka, k0 );
+      kb = fd_ulong_min( kb, k1-1UL );
+      if( ka>kb ) continue;
+      if( FD_UNLIKELY( n+(kb-ka+1UL)>FD_GUI_CHUNK_RUN_ROW_MAX ) ) { full = 1; break; }
+      run->tmp[ n++ ] = (__typeof__(run->tmp[0])){ .rec=it.rec, .ka=(uint)(ka-k0), .kb=(uint)(kb-k0) };
+      n += kb-ka;
+    }
+    fd_gui_hist_range_end( &it );
+    if( FD_UNLIKELY( full ) ) return -1;
+    ulong * off = run->off[ s ];
+    for( ulong i=0UL; i<=cnt; i++ ) off[ i ] = 0UL;
+    for( ulong i=n0; i<n; ) {
+      for( ulong j=run->tmp[ i ].ka; j<=run->tmp[ i ].kb; j++ ) off[ j+1UL ]++;
+      i += 1UL+run->tmp[ i ].kb-run->tmp[ i ].ka;
+    }
+    off[ 0 ] = n0;
+    for( ulong i=0UL; i<cnt; i++ ) off[ i+1UL ] += off[ i ];
+    ulong pos[ FD_GUI_CHUNK_RUN_MAX ];
+    for( ulong i=0UL; i<cnt; i++ ) pos[ i ] = off[ i ];
+    for( ulong i=n0; i<n; ) {
+      for( ulong j=run->tmp[ i ].ka; j<=run->tmp[ i ].kb; j++ ) run->rows[ pos[ j ]++ ] = run->tmp[ i ].rec;
+      i += 1UL+run->tmp[ i ].kb-run->tmp[ i ].ka;
+    }
+  }
+  return 0;
+}
+
+int
+fd_gui_printf_timeline_query_chunked( fd_gui_t * gui,
+                                      int        compressed,
+                                      int        kind,
+                                      long       start,
+                                      long       end,
+                                      ulong      id ) {
+  if( FD_UNLIKELY( start<0L || end<=start || end==LONG_MAX ) ) return -1;
+
+  fd_gui_chunk_t * c = &gui->chunk;
+  if( FD_UNLIKELY( !c->data || !compressed ) ) return fd_gui_chunk_stage_plain( gui, kind, start, end, id );
+
+  if( FD_UNLIKELY( !c->sep_sz ) ) {
+    c->sep_sz   = fd_http_server_compress( gui->http, c->sep,   sizeof(c->sep),   (uchar const *)",",   1UL );
+    c->close_sz = fd_http_server_compress( gui->http, c->close, sizeof(c->close), (uchar const *)"]}}", 3UL );
+    if( FD_UNLIKELY( !c->sep_sz || !c->close_sz ) ) FD_LOG_ERR(( "failed to compress chunk separators" ));
+  }
+
+  ulong k0 = (ulong)(start/FD_GUI_CHUNK_NS);
+  ulong k1 = fd_ulong_min( (ulong)((end-1L)/FD_GUI_CHUNK_NS)+1UL, fd_gui_chunk_edge( c, kind ) );
+  k1 = fd_ulong_max( k0, fd_ulong_min( k1, k0+FD_GUI_CHUNK_QUERY_MAX ) );
+
+  fd_gui_chunk_run_t * run = &gui->chunk_run;
+  ulong sz = 0UL;
+  ulong k  = k0;
+  for( ; k<k1; k++ ) {
+    fd_gui_chunk_entry_t const * e = fd_gui_chunk_get( c, kind, k );
+    if( FD_LIKELY( e ) ) {
+      c->hit_cnt++;
+    } else {
+      c->miss_cnt++;
+      if( !run->active || k>=run->k1 ) {
+        run->active = 0;
+        ulong size = run->size[ kind ] ? run->size[ kind ] : FD_GUI_CHUNK_RUN_MAX;
+        for(;;) {
+          ulong kr = k+1UL;
+          while( kr<k1 && kr<k+size && !fd_gui_chunk_get( c, kind, kr ) ) kr++;
+          if( kr==k+1UL ) break;
+          if( FD_LIKELY( !fd_gui_chunk_run_collect( gui, kind, k, kr ) ) ) {
+            run->active = 1;
+            size = fd_ulong_min( 2UL*size, FD_GUI_CHUNK_RUN_MAX );
+            break;
+          }
+          size = fd_ulong_max( 1UL, (kr-k)/2UL );
+        }
+        run->size[ kind ] = size;
+      }
+      c->mode = 1;
+      int err = fd_gui_chunk_print( gui, kind, (long)k*FD_GUI_CHUNK_NS, (long)(k+1UL)*FD_GUI_CHUNK_NS );
+      c->mode = 0;
+      ulong len = 0UL;
+      if( FD_LIKELY( !err ) ) len = fd_http_server_stage_compress( gui->http, fd_gui_chunk_prepare( c ), FD_GUI_CHUNK_SZ_MAX );
+      else                    fd_http_server_unstage( gui->http );
+      if( FD_UNLIKELY( !len ) ) {
+        run->active = 0;
+        return fd_gui_chunk_stage_plain( gui, kind, start, end, id );
+      }
+      fd_gui_chunk_publish( c, kind, k, len );
+      e = fd_gui_chunk_get( c, kind, k );
+    }
+    if( FD_UNLIKELY( k>k0 && sz+e->len+c->sep_sz>FD_GUI_CHUNK_RESPONSE_MAX ) ) break;
+    sz += e->len+c->sep_sz;
+  }
+  run->active = 0;
+  k1 = k;
+
+  for( k=k0; k<k1; k++ ) if( FD_UNLIKELY( !fd_gui_chunk_get( c, kind, k ) ) ) break;
+  k1 = k;
+
+  uchar hdr[ 1024 ];
+  fd_gui_chunk_header( gui, kind, id, (long)k1*FD_GUI_CHUNK_NS );
+  ulong hdr_sz = fd_http_server_stage_compress( gui->http, hdr, sizeof(hdr) );
+  if( FD_UNLIKELY( !hdr_sz ) ) FD_LOG_ERR(( "failed to compress chunk header" ));
+
+  fd_http_server_memcpy( gui->http, hdr, hdr_sz );
+  for( k=k0; k<k1; k++ ) {
+    fd_gui_chunk_entry_t const * e = fd_gui_chunk_get( c, kind, k );
+    if( k>k0 ) fd_http_server_memcpy( gui->http, c->sep, c->sep_sz );
+    fd_http_server_memcpy( gui->http, fd_gui_chunk_bytes( c, e ), e->len );
+  }
+  fd_http_server_memcpy( gui->http, c->close, c->close_sz );
+  return 1;
 }
 
 /* fd_gui_timeline_epoch_in_window returns epoch e if its record is
@@ -814,16 +1210,25 @@ fd_gui_timeline_events_collect( fd_gui_t *                      gui,
   *cnt = 0UL;
   if( !gui->db ) return 0;
 
+  ulong first = fd_gui_first_replay_slot( gui );
+  if( FD_UNLIKELY( first==ULONG_MAX ) ) first = 0UL;
   ulong ev_cnt = gui->events.cnt;
   ulong ev_lo  = ev_cnt>FD_GUI_TIMELINE_EVENT_MAX ? ev_cnt-FD_GUI_TIMELINE_EVENT_MAX : 0UL;
   for( ulong i=ev_lo; i<ev_cnt; i++ ) {
     fd_gui_timeline_event_t const * ev = &gui->events.ring[ i%FD_GUI_TIMELINE_EVENT_MAX ];
     if( ev->ts<start || ev->ts>=end ) continue;
+    ulong identity = ULONG_MAX;
+    if( ev->identity!=ULONG_MAX ) {
+      if( FD_UNLIKELY( ev->identity>=gui->identity_events.cnt ||
+                       ev->identity+FD_GUI_IDENTITY_EVENT_MAX<gui->identity_events.cnt ) ) continue;
+      identity = ev->identity%FD_GUI_IDENTITY_EVENT_MAX;
+    }
     if( FD_UNLIKELY( *cnt==max ) ) return 1;
     rows[ (*cnt)++ ] = (fd_gui_timeline_query_event_t){
-      .slot  = ev->slot,
-      .ts    = ev->ts,
-      .event = ev->kind
+      .slot     = fd_ulong_if( ev->slot==ULONG_MAX, first, ev->slot ),
+      .ts       = ev->ts,
+      .event    = ev->kind,
+      .identity = identity
     };
   }
   fd_gui_timeline_query_event_sort_inplace( rows, *cnt );
@@ -1159,6 +1564,21 @@ fd_gui_printf_timeline_query_events( fd_gui_t * gui,
   static char const * const identity_cols[ 4 ] = { "identity_result", "identity_from", "identity_to", "identity_notes" };
   for( ulong c=0UL; c<4UL; c++ ) {
     jsonp_open_array( gui->http, identity_cols[ c ] );
+    for( ulong i=0UL; i<n; i++ ) {
+      if( FD_LIKELY( rows[ i ].identity==ULONG_MAX ) ) continue;
+      fd_gui_identity_event_t const * ev = &gui->identity_events.event[ rows[ i ].identity ];
+      switch( c ) {
+        case 0UL: jsonp_string( gui->http, NULL, ev->result ); break;
+        case 3UL: jsonp_string( gui->http, NULL, ev->notes  ); break;
+        default: {
+          uchar const * key = c==1UL ? ev->from : ev->to;
+          char b58[ FD_BASE58_ENCODED_32_SZ ];
+          fd_base58_encode_32( key, NULL, b58 );
+          jsonp_string( gui->http, NULL, b58 );
+          break;
+        }
+      }
+    }
     jsonp_close_array( gui->http );
   }
 

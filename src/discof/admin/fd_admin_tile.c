@@ -4,6 +4,7 @@
 #include "../../disco/keyguard/fd_keyload.h"
 
 #include "fd_adminctl.h"
+#include "fd_admin_tile.h"
 #include "../failover/fd_failover_bus.h"
 #include <linux/futex.h>
 #include "generated/fd_admin_tile_seccomp.h"
@@ -54,6 +55,18 @@ struct fd_admin_tile_ctx {
   ulong                 failover_args_json_len;
   char                  failover_cmd_cstr[ 48 ];  /* the parked command and its flags for the log */
   int                   failover_retargeted;      /* the parked command changed the failover target before it was forwarded */
+  ulong                 failover_slot_flags;      /* FD_ADMINCTL_FAILOVER_FLAG_* of the parked command */
+  uchar                 failover_slot_from[ 32 ]; /* identity when the parked command was forwarded */
+  uchar                 failover_slot_to  [ 32 ]; /* identity the parked command is switching to */
+
+  /* Identity commands are reported to the GUI, when there is one. */
+  ulong                 gui_out_idx;              /* admin_gui stem out index, or ULONG_MAX */
+  fd_wksp_t *           gui_out_mem;
+  ulong                 gui_out_chunk0;
+  ulong                 gui_out_wmark;
+  ulong                 gui_out_chunk;
+  int                   gui_pending;              /* gui_event is staged, the stem callback publishes it */
+  fd_admin_gui_event_t  gui_event;
 };
 
 typedef struct fd_admin_tile_ctx fd_admin_tile_ctx_t;
@@ -95,6 +108,48 @@ report_admin_command_custom_result( fd_event_admin_command_t * event,
                                  "%s",
                                  custom_result ) );
   report_admin_command( event, FD_EVENT_ADMIN_COMMAND_RESULT_CUSTOM );
+}
+
+static fd_admin_gui_event_t *
+gui_report( fd_admin_tile_ctx_t * ctx,
+            uint                  kind,
+            uint                  reason,
+            uchar const *         from,
+            uchar const *         to,
+            ulong                 result ) {
+  fd_admin_gui_event_t * ev = &ctx->gui_event;
+  fd_memset( ev, 0, sizeof(*ev) );
+  ev->ts_ns  = fd_log_wallclock();
+  ev->kind   = kind;
+  ev->reason = reason;
+  ev->result = result;
+  if( from ) fd_memcpy( ev->from, from, 32UL );
+  if( to   ) fd_memcpy( ev->to,   to,   32UL );
+  ctx->gui_pending = ctx->gui_out_idx!=ULONG_MAX;
+  return ev;
+}
+
+static void
+gui_publish( fd_admin_tile_ctx_t * ctx,
+             fd_stem_context_t *   stem ) {
+  if( FD_LIKELY( !ctx->gui_pending ) ) return;
+  ulong tspub = fd_frag_meta_ts_comp( fd_tickcount() );
+  fd_memcpy( fd_chunk_to_laddr( ctx->gui_out_mem, ctx->gui_out_chunk ), &ctx->gui_event, sizeof(fd_admin_gui_event_t) );
+  fd_stem_publish( stem, ctx->gui_out_idx, 0UL, ctx->gui_out_chunk, sizeof(fd_admin_gui_event_t), 0UL, tspub, tspub );
+  ctx->gui_out_chunk = fd_dcache_compact_next( ctx->gui_out_chunk, sizeof(fd_admin_gui_event_t), ctx->gui_out_chunk0, ctx->gui_out_wmark );
+  ctx->gui_pending   = 0;
+}
+
+/* A failover command refused here, before the failover tile ran it. */
+
+static void
+gui_failover_report( fd_admin_tile_ctx_t *              ctx,
+                     fd_adminctl_failover_req_t const * req,
+                     uchar const *                      to,
+                     ulong                              result ) {
+  fd_admin_gui_event_t * ev = gui_report( ctx, FD_ADMIN_GUI_EVENT_FAILOVER_CMD, 0U, ctx->identity_pubkey, to, result );
+  ev->cmd   = req->cmd;
+  ev->flags = req->flags;
 }
 
 FD_FN_CONST static inline ulong
@@ -142,6 +197,15 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->failover_enabled     = fd_topo_find_tile( topo, "failov", 0UL )!=ULONG_MAX;
   ctx->failover_slot_idx    = ULONG_MAX;
   ctx->topo                 = topo;
+
+  ctx->gui_out_idx = fd_topo_find_tile_out_link( topo, tile, "admin_gui", 0UL );
+  if( FD_LIKELY( ctx->gui_out_idx!=ULONG_MAX ) ) {
+    fd_topo_link_t const * gui_link = &topo->links[ tile->out_link_id[ ctx->gui_out_idx ] ];
+    ctx->gui_out_mem    = topo->workspaces[ topo->objs[ gui_link->dcache_obj_id ].wksp_id ].wksp;
+    ctx->gui_out_chunk0 = fd_dcache_compact_chunk0( ctx->gui_out_mem, gui_link->dcache );
+    ctx->gui_out_wmark  = fd_dcache_compact_wmark ( ctx->gui_out_mem, gui_link->dcache, gui_link->mtu );
+    ctx->gui_out_chunk  = ctx->gui_out_chunk0;
+  }
 
   fd_topo_obj_t const * adminctl_obj = fd_topo_find_tile_obj( topo, tile, "adminctl" );
   FD_TEST( adminctl_obj );
@@ -745,6 +809,7 @@ set_identity( fd_admin_tile_ctx_t * ctx,
 
   if( FD_UNLIKELY( data_sz<sizeof(ulong) ) ) {
     FD_LOG_WARNING(( "adminctl set-identity payload too small: %lu", data_sz ));
+    gui_report( ctx, FD_ADMIN_GUI_EVENT_SET_IDENTITY, FD_ADMIN_GUI_REASON_UNREADABLE, ctx->identity_pubkey, NULL, FD_ADMINCTL_RESULT_ABI_SIZE_MISMATCH );
     report_admin_command( &event, FD_EVENT_ADMIN_COMMAND_RESULT_ABI_SIZE_MISMATCH );
     fd_adminctl_complete( adminctl, slot_idx, FD_ADMINCTL_RESULT_ABI_SIZE_MISMATCH );
     return;
@@ -753,6 +818,7 @@ set_identity( fd_admin_tile_ctx_t * ctx,
   ulong version = FD_LOAD( ulong, data );
   if( FD_UNLIKELY( version!=FD_ADMINCTL_SET_IDENTITY_PAYLOAD_VERSION ) ) {
     FD_LOG_WARNING(( "unsupported adminctl set-identity payload version %lu", version ));
+    gui_report( ctx, FD_ADMIN_GUI_EVENT_SET_IDENTITY, FD_ADMIN_GUI_REASON_UNREADABLE, ctx->identity_pubkey, NULL, FD_ADMINCTL_RESULT_ABI_VERSION_MISMATCH );
     report_admin_command( &event, FD_EVENT_ADMIN_COMMAND_RESULT_ABI_VERSION_MISMATCH );
     fd_adminctl_complete( adminctl, slot_idx, FD_ADMINCTL_RESULT_ABI_VERSION_MISMATCH );
     return;
@@ -760,6 +826,7 @@ set_identity( fd_admin_tile_ctx_t * ctx,
 
   if( FD_UNLIKELY( data_sz!=sizeof(fd_adminctl_set_identity_t) ) ) {
     FD_LOG_WARNING(( "unexpected adminctl set-identity payload_sz %lu", data_sz ));
+    gui_report( ctx, FD_ADMIN_GUI_EVENT_SET_IDENTITY, FD_ADMIN_GUI_REASON_UNREADABLE, ctx->identity_pubkey, NULL, FD_ADMINCTL_RESULT_ABI_SIZE_MISMATCH );
     report_admin_command( &event, FD_EVENT_ADMIN_COMMAND_RESULT_ABI_SIZE_MISMATCH );
     fd_adminctl_complete( adminctl, slot_idx, FD_ADMINCTL_RESULT_ABI_SIZE_MISMATCH );
     return;
@@ -771,6 +838,7 @@ set_identity( fd_admin_tile_ctx_t * ctx,
   fd_ed25519_public_from_private( public_key.uc, req->keypair, ctx->sha512 );
   if( FD_UNLIKELY( memcmp( public_key.uc, req->keypair+32UL, 32UL ) ) ) {
     FD_LOG_WARNING(( "set-identity failed: public key in key file does not match private key" ));
+    gui_report( ctx, FD_ADMIN_GUI_EVENT_SET_IDENTITY, 0U, ctx->identity_pubkey, req->keypair+32UL, FD_SET_IDENTITY_RESULT_KEYPAIR_MISMATCH );
     report_admin_command_custom_result( &event, "keypair_mismatch" );
     fd_adminctl_complete( adminctl, slot_idx, FD_SET_IDENTITY_RESULT_KEYPAIR_MISMATCH );
     return;
@@ -778,6 +846,7 @@ set_identity( fd_admin_tile_ctx_t * ctx,
 
   if( FD_UNLIKELY( !memcmp( public_key.uc, ctx->identity_pubkey, 32UL ) ) ) {
     FD_LOG_WARNING(( "set-identity failed: the validator is already running as the identity" ));
+    gui_report( ctx, FD_ADMIN_GUI_EVENT_SET_IDENTITY, 0U, ctx->identity_pubkey, public_key.uc, FD_SET_IDENTITY_RESULT_SAME_IDENTITY );
     report_admin_command_custom_result( &event, "same_identity" );
     fd_adminctl_complete( adminctl, slot_idx, FD_SET_IDENTITY_RESULT_SAME_IDENTITY );
     return;
@@ -791,9 +860,12 @@ set_identity( fd_admin_tile_ctx_t * ctx,
     if( FD_UNLIKELY( poll_set_identity( ctx, &state, identity_outset, req->keypair, req->vote_history_slot ) ) ) break;
   }
 
-  memcpy( ctx->identity_pubkey, req->keypair+32UL, 32UL );
+  uchar old_pubkey[ 32 ];
+  memcpy( old_pubkey,           ctx->identity_pubkey, 32UL );
+  memcpy( ctx->identity_pubkey, req->keypair+32UL,    32UL );
   if( FD_UNLIKELY( ctx->failover_enabled ) ) failover_operator_notify( ctx, stem );
 
+  gui_report( ctx, FD_ADMIN_GUI_EVENT_SET_IDENTITY, 0U, old_pubkey, ctx->identity_pubkey, FD_ADMINCTL_RESULT_SUCCESS );
   report_admin_command( &event, FD_EVENT_ADMIN_COMMAND_RESULT_SUCCESS );
   fd_adminctl_complete( adminctl, slot_idx, FD_ADMINCTL_RESULT_SUCCESS );
 }
@@ -1362,8 +1434,19 @@ failover_event_args( fd_admin_tile_ctx_t const * ctx,
 static void
 failover_complete( fd_admin_tile_ctx_t * ctx,
                    ulong                 result,
-                   ulong                 slot ) {
+                   ulong                 slot,
+                   ulong                 bypassed ) {
   int preflight = ctx->failover_slot_cmd==FD_ADMINCTL_FAILOVER_CMD_PREFLIGHT;
+  /* A preflight is reported only when it refused. */
+  if( FD_LIKELY( !preflight || result!=FD_ADMINCTL_RESULT_SUCCESS ) ) {
+    int ok = result==FD_ADMINCTL_RESULT_SUCCESS || result==FD_FAILOVER_CONTROL_RESULT_ALREADY_HOLDS;
+    fd_admin_gui_event_t * ev = gui_report( ctx, FD_ADMIN_GUI_EVENT_FAILOVER_CMD, 0U, ctx->failover_slot_from,
+                                            ok ? ctx->identity_pubkey : ctx->failover_slot_to, result );
+    ev->cmd        = ctx->failover_slot_cmd;
+    ev->flags      = ctx->failover_slot_flags;
+    ev->bypassed   = bypassed;
+    ev->retargeted = ctx->failover_retargeted;
+  }
   if( FD_LIKELY( !preflight ) ) {
     fd_event_admin_command_t event = {
       .type                = FD_EVENT_ADMIN_COMMAND_TYPE_FAILOVER_PROMOTE,
@@ -1404,6 +1487,7 @@ failover_complete( fd_admin_tile_ctx_t * ctx,
     FD_LOG_WARNING(( "`%s` failed (result %#lx), this machine runs `%s`", ctx->failover_cmd_cstr, result, identity ));
   }
   ctx->failover_retargeted    = 0;
+  ctx->failover_slot_flags    = 0UL;
   ctx->failover_slot_idx      = ULONG_MAX;
   ctx->failover_start_time    = 0UL;
   ctx->failover_args_json_len = 0UL;
@@ -1453,6 +1537,7 @@ failover_request( fd_admin_tile_ctx_t * ctx,
 
   if( FD_UNLIKELY( data_sz<sizeof(ulong) ) ) {
     FD_LOG_WARNING(( "adminctl failover payload too small: %lu", data_sz ));
+    gui_report( ctx, FD_ADMIN_GUI_EVENT_FAILOVER_CMD, FD_ADMIN_GUI_REASON_UNREADABLE, ctx->identity_pubkey, NULL, FD_ADMINCTL_RESULT_ABI_SIZE_MISMATCH );
     report_admin_command( &event, FD_EVENT_ADMIN_COMMAND_RESULT_ABI_SIZE_MISMATCH );
     fd_adminctl_complete( adminctl, slot_idx, FD_ADMINCTL_RESULT_ABI_SIZE_MISMATCH );
     return;
@@ -1461,6 +1546,7 @@ failover_request( fd_admin_tile_ctx_t * ctx,
   ulong version = FD_LOAD( ulong, data );
   if( FD_UNLIKELY( version!=FD_ADMINCTL_FAILOVER_PAYLOAD_VERSION ) ) {
     FD_LOG_WARNING(( "unsupported adminctl failover payload version %lu", version ));
+    gui_report( ctx, FD_ADMIN_GUI_EVENT_FAILOVER_CMD, FD_ADMIN_GUI_REASON_UNREADABLE, ctx->identity_pubkey, NULL, FD_ADMINCTL_RESULT_ABI_VERSION_MISMATCH );
     report_admin_command( &event, FD_EVENT_ADMIN_COMMAND_RESULT_ABI_VERSION_MISMATCH );
     fd_adminctl_complete( adminctl, slot_idx, FD_ADMINCTL_RESULT_ABI_VERSION_MISMATCH );
     return;
@@ -1469,6 +1555,7 @@ failover_request( fd_admin_tile_ctx_t * ctx,
   int prepare = data_sz==sizeof(fd_adminctl_failover_prepare_t);
   if( FD_UNLIKELY( data_sz!=sizeof(fd_adminctl_failover_req_t) && !prepare ) ) {
     FD_LOG_WARNING(( "unexpected adminctl failover payload_sz %lu", data_sz ));
+    gui_report( ctx, FD_ADMIN_GUI_EVENT_FAILOVER_CMD, FD_ADMIN_GUI_REASON_UNREADABLE, ctx->identity_pubkey, NULL, FD_ADMINCTL_RESULT_ABI_SIZE_MISMATCH );
     report_admin_command( &event, FD_EVENT_ADMIN_COMMAND_RESULT_ABI_SIZE_MISMATCH );
     fd_adminctl_complete( adminctl, slot_idx, FD_ADMINCTL_RESULT_ABI_SIZE_MISMATCH );
     return;
@@ -1479,6 +1566,13 @@ failover_request( fd_admin_tile_ctx_t * ctx,
   int force     = !!(req.flags & FD_ADMINCTL_FAILOVER_FLAG_FORCE);
   int takeover  = !!(req.flags & FD_ADMINCTL_FAILOVER_FLAG_TAKEOVER);
   int preflight = req.cmd==FD_ADMINCTL_FAILOVER_CMD_PREFLIGHT;
+  /* The identity the command would switch to, as far as it is known
+     here.  A preflight names it, one with a key file names the file's
+     key, the others go to the failover target. */
+  uchar gui_to[ 32 ];
+  if(      preflight ) fd_memcpy( gui_to, req.target,                                                   32UL );
+  else if( prepare   ) fd_memcpy( gui_to, ((fd_adminctl_failover_prepare_t const *)data)->keypair+32UL, 32UL ); /* the key the file claims */
+  else                 fd_memcpy( gui_to, ctx->failover_pubkey,                                         32UL );
   char const * invalid = NULL;
   if(      req.cmd>=FD_ADMINCTL_FAILOVER_CMD_CNT )                                           invalid = "unknown command";
   else if( req.flags & ~(FD_ADMINCTL_FAILOVER_FLAG_YES|FD_ADMINCTL_FAILOVER_FLAG_FORCE|FD_ADMINCTL_FAILOVER_FLAG_TAKEOVER) ) invalid = "unknown flags";
@@ -1488,6 +1582,7 @@ failover_request( fd_admin_tile_ctx_t * ctx,
   else if( preflight && prepare )                                                            invalid = "a preflight carries no keypair";
   if( FD_UNLIKELY( invalid ) ) {
     FD_LOG_WARNING(( "refusing adminctl failover cmd %lu flags %lu, %s", req.cmd, req.flags, invalid ));
+    gui_failover_report( ctx, &req, gui_to, FD_ADMINCTL_RESULT_UNKNOWN_COMMAND );
     report_admin_command( &event, FD_EVENT_ADMIN_COMMAND_RESULT_UNKNOWN_COMMAND );
     fd_adminctl_complete( adminctl, slot_idx, FD_ADMINCTL_RESULT_UNKNOWN_COMMAND );
     return;
@@ -1503,6 +1598,7 @@ failover_request( fd_admin_tile_ctx_t * ctx,
 
   if( FD_UNLIKELY( ctx->failov_out_idx==ULONG_MAX ) ) {
     FD_LOG_WARNING(( "`%s` refused, the admin tile has no failover bus link", cmd_cstr ));
+    gui_failover_report( ctx, &req, gui_to, FD_ADMINCTL_RESULT_UNSUPPORTED );
     report_admin_command( &event, FD_EVENT_ADMIN_COMMAND_RESULT_UNSUPPORTED );
     fd_adminctl_complete( adminctl, slot_idx, FD_ADMINCTL_RESULT_UNSUPPORTED );
     return;
@@ -1511,6 +1607,7 @@ failover_request( fd_admin_tile_ctx_t * ctx,
   /* Keep one command outstanding until the failover tile responds. */
   if( FD_UNLIKELY( ctx->failover_answered!=ctx->failover_nonce || ctx->failover_pending ) ) {
     FD_LOG_WARNING(( "`%s` refused, another failover command is still running on the failover tile", cmd_cstr ));
+    gui_failover_report( ctx, &req, gui_to, FD_FAILOVER_CONTROL_RESULT_BUSY );
     report_admin_command_custom_result( &event, "busy" );
     fd_adminctl_complete( adminctl, slot_idx, FD_FAILOVER_CONTROL_RESULT_BUSY );
     return;
@@ -1523,6 +1620,7 @@ failover_request( fd_admin_tile_ctx_t * ctx,
       char custom[ 24 ];
       FD_TEST( fd_cstr_printf_check( custom, sizeof(custom), NULL, "%#lx", result ) );
       FD_LOG_WARNING(( "`%s` refused before it reached the failover tile (result %s), nothing was done", cmd_cstr, custom ));
+      gui_failover_report( ctx, &req, gui_to, result );
       report_admin_command_custom_result( &event, custom );
       fd_adminctl_complete( adminctl, slot_idx, result );
       return;
@@ -1531,6 +1629,7 @@ failover_request( fd_admin_tile_ctx_t * ctx,
 
   if( prepare ) {
     if( FD_UNLIKELY( stem->cr_avail[ ctx->failov_out_idx ]<4UL ) ) {
+      gui_failover_report( ctx, &req, gui_to, FD_FAILOVER_CONTROL_RESULT_BUSY );
       report_admin_command_custom_result( &event, "busy" );
       fd_adminctl_complete( adminctl, slot_idx, FD_FAILOVER_CONTROL_RESULT_BUSY );
       return;
@@ -1541,6 +1640,7 @@ failover_request( fd_admin_tile_ctx_t * ctx,
     fd_memzero_explicit( payload->keypair, sizeof(payload->keypair) );
     if( FD_UNLIKELY( result!=FD_ADMINCTL_RESULT_SUCCESS ) ) {
       FD_LOG_WARNING(( "`%s` refused before it reached the failover tile (result %#lx), nothing was done", cmd_cstr, result ));
+      gui_failover_report( ctx, &req, gui_to, result );
       report_admin_command_custom_result( &event, "target_refused" );
       fd_adminctl_complete( adminctl, slot_idx, result );
       return;
@@ -1568,7 +1668,10 @@ failover_request( fd_admin_tile_ctx_t * ctx,
 
   ctx->failover_slot_idx   = slot_idx;
   ctx->failover_slot_cmd   = req.cmd;
+  ctx->failover_slot_flags = req.flags;
   ctx->failover_start_time = event.start_time;
+  fd_memcpy( ctx->failover_slot_from, ctx->identity_pubkey, 32UL );
+  fd_memcpy( ctx->failover_slot_to,   gui_to,               32UL );
 }
 
 static void
@@ -1588,7 +1691,9 @@ failover_response( fd_admin_tile_ctx_t * ctx ) {
     FD_LOG_WARNING(( "dropping a stale failover command response" ));
     return;
   }
-  failover_complete( ctx, msg->result, FD_LOAD( ulong, msg->payload ) );
+  fd_failover_cmd_resp_t resp;
+  fd_memcpy( &resp, msg->payload, sizeof(resp) );
+  failover_complete( ctx, msg->result, resp.last_vote_slot, resp.bypassed );
 }
 
 /* The failover tile asked for an identity switch.  We only pass the
@@ -1604,11 +1709,21 @@ failover_switch_request( fd_admin_tile_ctx_t * ctx,
   fd_failover_switch_req_t req;
   fd_memcpy( &req, ctx->failov_in.payload, sizeof(req) );
 
+  /* Switches for a command parked here are reported with the command.
+     Otherwise the peer's failover drives the switch: to the failover
+     identity a promotion it handed us, to anything else (the junk key)
+     a handoff giving the identity up. */
+  int  gui_own  = ctx->failover_slot_idx!=ULONG_MAX;
+  uint gui_kind = memcmp( req.identity, ctx->failover_pubkey, 32UL ) ? FD_ADMIN_GUI_EVENT_FAILOVER_DEMOTE : FD_ADMIN_GUI_EVENT_FAILOVER_PROMOTE;
+  uchar gui_from[ 32 ];
+  fd_memcpy( gui_from, ctx->identity_pubkey, 32UL );
+
   fd_failover_switch_resp_t response;
   fd_memset( &response, 0, sizeof(response) );
   response.result = FD_FAILOVER_SWITCH_ERR_DISABLED;
   if( FD_UNLIKELY( ctx->failover_enabled && req.epoch!=ctx->failover_epoch ) ) {
     FD_LOG_WARNING(( "refusing the failover tile's identity switch, set-identity ran since it asked" ));
+    if( !gui_own ) gui_report( ctx, gui_kind, FD_ADMIN_GUI_REASON_STALE, gui_from, req.identity, 0UL );
     response.result         = FD_FAILOVER_SWITCH_ERR_STALE;
     response.operator.epoch = ctx->failover_epoch;
     fd_memcpy( response.operator.identity,          ctx->identity_pubkey, 32UL );
@@ -1616,6 +1731,7 @@ failover_switch_request( fd_admin_tile_ctx_t * ctx,
   } else if( FD_UNLIKELY( ctx->failover_enabled && failover_identity_check( ctx, req.identity )!=FD_ADMINCTL_RESULT_SUCCESS ) ) {
     FD_BASE58_ENCODE_32_BYTES( req.identity, target );
     FD_LOG_WARNING(( "refusing the failover tile's identity switch to `%s`, it is one of the authorized voters, remove it with remove-all-authorized-voters first", target ));
+    if( !gui_own ) gui_report( ctx, gui_kind, 0U, gui_from, req.identity, FD_SET_IDENTITY_RESULT_AUTHORIZED_VOTER );
     response.result = FD_FAILOVER_SWITCH_ERR_AUTHORIZED_VOTER;
   } else if( FD_LIKELY( ctx->failover_enabled ) ) {
     fd_event_admin_command_t event = prepare_admin_command( FD_EVENT_ADMIN_COMMAND_TYPE_SET_IDENTITY, NULL, 0UL );
@@ -1644,6 +1760,7 @@ failover_switch_request( fd_admin_tile_ctx_t * ctx,
     response.result            = FD_FAILOVER_SWITCH_OK;
     response.history_watermark = find_identity_keyswitch( ctx, "votor" )->result;
     report_admin_command( &event, FD_EVENT_ADMIN_COMMAND_RESULT_SUCCESS );
+    if( !gui_own ) gui_report( ctx, gui_kind, 0U, gui_from, req.identity, FD_ADMINCTL_RESULT_SUCCESS );
     FD_LOG_NOTICE(( "failover: every tile switched to `%s`, votor halted signing at sequence %lu", new_identity, response.history_watermark ));
   } else {
     FD_LOG_WARNING(( "the failover tile asked for an identity switch but failover is off, refusing" ));
@@ -1711,6 +1828,8 @@ after_credit( fd_admin_tile_ctx_t * ctx,
       FD_LOG_WARNING(( "unexpected adminctl cmd %lu", cmd_id ));
       fd_adminctl_complete( adminctl, slot_idx, FD_ADMINCTL_RESULT_UNKNOWN_COMMAND );
   }
+
+  gui_publish( ctx, stem );
 }
 
 static void
@@ -1760,6 +1879,8 @@ after_frag( fd_admin_tile_ctx_t * ctx,
       FD_LOG_WARNING(( "unexpected failover bus frame %lu", sig ));
       break;
   }
+
+  gui_publish( ctx, stem );
 }
 
 static ulong
@@ -1787,7 +1908,7 @@ populate_allowed_fds( fd_topo_t const *      topo FD_PARAM_UNUSED,
   return out_cnt;
 }
 
-#define STEM_BURST (2UL)
+#define STEM_BURST (3UL) /* two failover bus frames and a GUI event */
 #define STEM_LAZY  ((long)1e6) /* 1ms */
 #define STEM_ALWAYS_PARK 1
 

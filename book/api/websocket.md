@@ -2841,17 +2841,18 @@ evicted approximately oldest-first.
 
 ##### Chunked responses
 `query_shreds`, `query_tile_states`, `query_txn_meta` and
-`query_revenue` put their rows in a `chunks` array instead of directly
-in `value`. Currently the array always holds one chunk covering the
-whole request.
+`query_revenue` answer with a list of chunks instead of a single set of
+fields. Chunk `k` covers the absolute window
+`[k * 100ms, (k + 1) * 100ms)` and holds what a query for that
+window returns.
 
 **`TimelineChunked`**
 | field              | type           | description |
 |--------------------|----------------|-------------|
 | granularity        | `string`       | Echoes the request, if the method has one |
 | available_start_ns | `string\|null` | As for the method |
-| available_end_ns   | `string\|null` | As for the method |
-| chunks             | `TimelineChunk[]` | Chunks covering the request, see below |
+| available_end_ns   | `string\|null` | As for the method, but at most the end of the last returned chunk |
+| chunks             | `TimelineChunk[]` | Chunks overlapping the request, see below |
 
 **`TimelineChunk`**
 | field     | type     | description |
@@ -2860,12 +2861,16 @@ whole request.
 | chunk_dur | `string` | Length of the chunk window in nanoseconds |
 | ...       |          | The method's fields for the chunk window |
 
+Chunks never change once returned. A response returns at most 300
+chunks (30 seconds), fewer if they exceed 16 MiB compressed. Compressed
+responses are several zstd frames that decode to one JSON message.
+
 | query                  | maximum result | outcome if exceeded |
 |------------------------|----------------|---------------------|
-| `query_shreds`         | 262,144 rows   | error message       |
-| `query_tile_states`    | 65,536 rows of each kind | error message |
-| `query_txn_meta`       | 65,536 rows    | error message       |
-| `query_revenue`        | 65,536 rows    | error message       |
+| `query_shreds`         | 262,144 rows per chunk | error message |
+| `query_tile_states`    | 65,536 rows of each kind per chunk | error message |
+| `query_txn_meta`       | 65,536 rows per chunk | error message |
+| `query_revenue`        | 65,536 rows per chunk | error message |
 | `query_slots`          | 65,536 rows    | error message       |
 | `query_events`         | 65,536 rows    | error message       |
 | `query_votes`          | 262,144 rows   | error message       |
@@ -3432,11 +3437,13 @@ roots. Empty results have empty arrays.
 | event | name                | meaning |
 |-------|---------------------|---------|
 | 0     | `leader_skip`       | A slot this validator's identity was leader for was skipped. `ts` is the middle of the slot |
+| 1     | `identity_set`      | `set-identity` command was run on this validator |
+| 2     | `identity_promote`  | This validator was promoted to the staked identity by a failover command |
+| 3     | `identity_handoff`  | This validator handed off the staked identity during a failover |
+| 4     | `identity_takeover` | A failover takeover command was run on this validator |
 | 5     | `epoch_start`       | The first slot of an epoch. `ts` is the start of the slot |
 | 6     | `boot`              | This validator started. `slot` is the snapshot slot and `ts` the process start |
 | 7     | `catch_up`          | Replay began after the snapshot. `slot` is the first slot replayed and `ts` its start |
-
-Event kinds 1 to 4 are reserved.
 
 **`TimelineEvents`**
 | field              | type           | description |
@@ -3446,10 +3453,10 @@ Event kinds 1 to 4 are reserved.
 | event              | `number[]`     | Per row, event kind from the table above |
 | slot               | `number[]`     | Per row, effective slot number |
 | ts                 | `string[]`     | Per row, UNIX nanosecond event timestamp |
-| identity_result    | `string[]`     | Per identity event (1 - 4), outcome text (currently always empty) |
-| identity_from      | `string[]`     | Per identity event (1 - 4), previous identity pubkey (currently always empty) |
-| identity_to        | `string[]`     | Per identity event (1 - 4), new identity pubkey (currently always empty) |
-| identity_notes     | `string[]`     | Per identity event (1 - 4), notes text (currently always empty) |
+| identity_result    | `string[]`     | Per event 1 to 4, `"success"` or the failure name the command line prints (e.g. `"busy"`, `"timeout"`, `"holder_live"`), or a hex code |
+| identity_from      | `string[]`     | Per event 1 to 4, base58 key before the command |
+| identity_to        | `string[]`     | Per event 1 to 4, base58 key switched to, or that would have been. `Unknown111111111111111111111111111111111111` if the command could not be read |
+| identity_notes     | `string[]`     | Per event 1 to 4, human-readable explanation, possibly empty; on success it ends with the stake change, e.g. `"1.3M Sol Stake -> 0 Sol Stake"`. Up to 1023 bytes |
 
 ::: details Example
 

@@ -4,20 +4,182 @@
 #include "../metrics/fd_metrics.h"
 #include "../../choreo/votor/fd_vote.h"
 #include "../../disco/pack/fd_pack_cost.h"
+#include "../../discof/admin/fd_adminctl.h"
+#include "../../discof/failover/fd_failover_bus.h"
 
 void
 fd_gui_timeline_event_record( fd_gui_t * gui,
                               uint       kind,
                               ulong      slot,
-                              long       ts ) {
+                              long       ts,
+                              ulong      identity ) {
   if( FD_UNLIKELY( ts<0L || ts==LONG_MAX ) ) return;
   fd_gui_timeline_event_t * e = &gui->events.ring[ gui->events.cnt%FD_GUI_TIMELINE_EVENT_MAX ];
   if( FD_UNLIKELY( gui->events.cnt>=FD_GUI_TIMELINE_EVENT_MAX ) ) {
     gui->events.evicted    = 1;
     gui->events.evicted_ts = fd_long_max( gui->events.evicted_ts, e->ts );
   }
-  *e = (fd_gui_timeline_event_t){ .ts=ts, .slot=slot, .kind=kind };
+  *e = (fd_gui_timeline_event_t){ .ts=ts, .slot=slot, .identity=identity, .kind=kind };
   gui->events.cnt++;
+}
+
+static void
+fd_gui_identity_stake_cstr( fd_gui_t *    gui,
+                            uchar const * identity,
+                            char *        buf,
+                            ulong         buf_sz ) {
+  fd_gui_epoch_t const * epoch = fd_gui_current_epoch( gui );
+  if( FD_UNLIKELY( !epoch ) ) { fd_cstr_printf( buf, buf_sz, NULL, "Unknown Stake" ); return; }
+  ulong lamports = 0UL;
+  for( ulong i=0UL; i<epoch->stakes_cnt; i++ ) {
+    if( !memcmp( epoch->stakes[ i ].id_key.uc, identity, 32UL ) ) lamports = fd_ulong_sat_add( lamports, epoch->stakes[ i ].stake );
+  }
+  double sol = (double)lamports/1e9;
+  if(      sol>=1e9 ) fd_cstr_printf( buf, buf_sz, NULL, "%.1fB Sol Stake", sol/1e9 );
+  else if( sol>=1e6 ) fd_cstr_printf( buf, buf_sz, NULL, "%.1fM Sol Stake", sol/1e6 );
+  else if( sol>=1e3 ) fd_cstr_printf( buf, buf_sz, NULL, "%.1fK Sol Stake", sol/1e3 );
+  else                fd_cstr_printf( buf, buf_sz, NULL, "%.0f Sol Stake",  sol     );
+}
+
+FD_FN_CONST static char const *
+fd_gui_identity_result_name( ulong result ) {
+  switch( result ) {
+  case FD_ADMINCTL_RESULT_SUCCESS:                     return "success";
+  case FD_ADMINCTL_RESULT_UNKNOWN_COMMAND:             return "unknown_command";
+  case FD_ADMINCTL_RESULT_ABI_VERSION_MISMATCH:        return "abi_version_mismatch";
+  case FD_ADMINCTL_RESULT_ABI_SIZE_MISMATCH:           return "abi_size_mismatch";
+  case FD_ADMINCTL_RESULT_UNSUPPORTED:                 return "unsupported";
+  case FD_SET_IDENTITY_RESULT_KEYPAIR_MISMATCH:        return "keypair_mismatch";
+  case FD_SET_IDENTITY_RESULT_INVALID_VOTE_HISTORY:    return "invalid_vote_history";
+  case FD_SET_IDENTITY_RESULT_SAME_IDENTITY:           return "same_identity";
+  case FD_SET_IDENTITY_RESULT_AUTHORIZED_VOTER:        return "authorized_voter";
+  case FD_FAILOVER_CONTROL_RESULT_BUSY:                return "busy";
+  case FD_FAILOVER_CONTROL_RESULT_NOT_HOLDER:          return "not_holder";
+  case FD_FAILOVER_CONTROL_RESULT_IN_PROGRESS:         return "in_progress";
+  case FD_FAILOVER_CONTROL_RESULT_HANDOFF_ABORTED:     return "handoff_aborted";
+  case FD_FAILOVER_CONTROL_RESULT_PEER_HOLDS:          return "peer_holds";
+  case FD_FAILOVER_CONTROL_RESULT_NO_FINAL_HISTORY:    return "no_final_history";
+  case FD_FAILOVER_CONTROL_RESULT_NO_HOLDER_ADDRESS:   return "no_holder_address";
+  case FD_FAILOVER_CONTROL_RESULT_REPLAY_BEHIND:       return "replay_behind";
+  case FD_FAILOVER_CONTROL_RESULT_TIMEOUT:             return "timeout";
+  case FD_FAILOVER_CONTROL_RESULT_PEER_RESTARTED:      return "peer_restarted";
+  case FD_FAILOVER_CONTROL_RESULT_ADOPTION_FAILED:     return "adoption_failed";
+  case FD_FAILOVER_CONTROL_RESULT_SWITCH_FAILED:       return "switch_failed";
+  case FD_FAILOVER_CONTROL_RESULT_HOLDS_OTHER:         return "holds_other";
+  case FD_FAILOVER_CONTROL_RESULT_IDENTITY_CHANGED:    return "identity_changed";
+  case FD_FAILOVER_CONTROL_RESULT_HOLDER_LIVE:         return "holder_live";
+  case FD_FAILOVER_CONTROL_RESULT_NO_PEER:             return "no_peer";
+  case FD_FAILOVER_CONTROL_RESULT_ALREADY_HOLDS:       return "already_holds";
+  case FD_FAILOVER_CONTROL_RESULT_HANDED_OFF:          return "handed_off";
+  default:                                             return NULL;
+  }
+}
+
+static uint
+fd_gui_identity_kind( fd_admin_gui_event_t const * ev ) {
+  switch( ev->kind ) {
+  case FD_ADMIN_GUI_EVENT_SET_IDENTITY:     return FD_GUI_TIMELINE_EVENT_IDENTITY_SET;
+  case FD_ADMIN_GUI_EVENT_FAILOVER_PROMOTE: return FD_GUI_TIMELINE_EVENT_IDENTITY_PROMOTE;
+  case FD_ADMIN_GUI_EVENT_FAILOVER_DEMOTE:  return FD_GUI_TIMELINE_EVENT_IDENTITY_HANDOFF;
+  case FD_ADMIN_GUI_EVENT_FAILOVER_CMD:
+    if( ev->reason==FD_ADMIN_GUI_REASON_UNREADABLE ) return FD_GUI_TIMELINE_EVENT_IDENTITY_PROMOTE;
+    if( ev->cmd==FD_ADMINCTL_FAILOVER_CMD_PROMOTE || (ev->flags & FD_ADMINCTL_FAILOVER_FLAG_TAKEOVER) ) return FD_GUI_TIMELINE_EVENT_IDENTITY_TAKEOVER;
+    return FD_GUI_TIMELINE_EVENT_IDENTITY_PROMOTE;
+  default: return 0U;
+  }
+}
+
+static void
+fd_gui_identity_notes( fd_admin_gui_event_t const * ev,
+                       char *                       notes ) {
+  ulong len = 0UL;
+  char * p  = fd_cstr_init( notes );
+# define NOTE( s ) do { char const * _s = (s); ulong _l = strlen( _s ); \
+                        if( len && len+1UL<FD_GUI_IDENTITY_NOTES_MAX ) { p = fd_cstr_append_char( p, ' ' ); len += 1UL; } \
+                        _l = fd_ulong_min( _l, FD_GUI_IDENTITY_NOTES_MAX-1UL-len ); \
+                        p = fd_cstr_append_text( p, _s, _l ); len += _l; } while(0)
+  int cmd  = ev->kind==FD_ADMIN_GUI_EVENT_FAILOVER_CMD;
+  int peer = ev->kind==FD_ADMIN_GUI_EVENT_FAILOVER_PROMOTE || ev->kind==FD_ADMIN_GUI_EVENT_FAILOVER_DEMOTE;
+  int ok   = ev->result==FD_ADMINCTL_RESULT_SUCCESS || ev->result==FD_FAILOVER_CONTROL_RESULT_ALREADY_HOLDS;
+  if( ev->reason==FD_ADMIN_GUI_REASON_UNREADABLE ) {
+    if( cmd ) NOTE( "The command could not be read, likely because the command line tool and the validator are different versions." );
+  } else if( ev->reason==FD_ADMIN_GUI_REASON_STALE ) {
+    NOTE( "The failover request was dropped because set-identity changed this node's identity after the request was made." );
+  } else if( ev->kind==FD_ADMIN_GUI_EVENT_SET_IDENTITY ) {
+    if( ev->result==FD_SET_IDENTITY_RESULT_KEYPAIR_MISMATCH ) NOTE( "The public key in the key file does not match its private key." );
+  } else if( peer ) {
+    if( !ok ) NOTE( ev->kind==FD_ADMIN_GUI_EVENT_FAILOVER_PROMOTE ?
+                    "The demoted node handed over the staked identity after a failover command was run on it." :
+                    "A failover command on the promoted node asked this node, the demoted node, to hand over the staked identity and switch to a dummy key." );
+  } else if( ev->result==FD_ADMINCTL_RESULT_UNKNOWN_COMMAND ) {
+    ulong known = FD_ADMINCTL_FAILOVER_FLAG_YES|FD_ADMINCTL_FAILOVER_FLAG_FORCE|FD_ADMINCTL_FAILOVER_FLAG_TAKEOVER;
+    int   force = !!(ev->flags & FD_ADMINCTL_FAILOVER_FLAG_FORCE), takeover = !!(ev->flags & FD_ADMINCTL_FAILOVER_FLAG_TAKEOVER);
+    if(      ev->cmd>=FD_ADMINCTL_FAILOVER_CMD_CNT )                   NOTE( "The command was refused because this validator does not know it." );
+    else if( ev->flags & ~known )                                     NOTE( "The command was refused because it had options this validator does not know." );
+    else if( force && !takeover )                                     NOTE( "The command was refused because --force can only be used with failover takeover." );
+    else if( ev->cmd==FD_ADMINCTL_FAILOVER_CMD_PROMOTE && !takeover ) NOTE( "The command was refused because it asked to take the identity without being a takeover." );
+    else                                                              NOTE( "The command was refused because it was malformed." );
+  } else if( ev->result==FD_ADMINCTL_RESULT_UNSUPPORTED ) {
+    NOTE( "Failover is not enabled on this validator." );
+  } else if( cmd ) {
+    int force = !!(ev->flags & FD_ADMINCTL_FAILOVER_FLAG_FORCE);
+    if(      ev->cmd==FD_ADMINCTL_FAILOVER_CMD_PREFLIGHT ) NOTE( "This was the check a failover command runs first, and it refused before anything changed." );
+    else if( ev->cmd==FD_ADMINCTL_FAILOVER_CMD_PROMOTE   ) NOTE( "This was the second attempt of a takeover: the promoted node took the staked identity without help from the demoted node." );
+    else if( ev->flags & FD_ADMINCTL_FAILOVER_FLAG_TAKEOVER ) NOTE( "This was the first attempt of a takeover: the promoted node asked the demoted node to hand over the staked identity." );
+    if( force ) {
+      int live = !!(ev->bypassed & FD_FAILOVER_BYPASS_HOLDER_LIVE);
+      int seen = !!(ev->bypassed & FD_FAILOVER_BYPASS_HOLDER_SEEN);
+      if(      live && seen ) NOTE( "It went ahead only because of --force: the demoted node still looked alive and was seen running the staked identity." );
+      else if( live         ) NOTE( "It went ahead only because of --force: the demoted node still looked alive." );
+      else if( seen         ) NOTE( "It went ahead only because of --force: the demoted node was seen running the staked identity." );
+      else if( ok && ev->cmd!=FD_ADMINCTL_FAILOVER_CMD_PREFLIGHT ) NOTE( "It was run with --force, but would have worked without it because the demoted node already looked down." );
+      else                    NOTE( "It was run with --force." );
+    }
+    if( ev->bypassed & FD_FAILOVER_BYPASS_HISTORY_INCOMPLETE ) NOTE( "The promoted node started voting without the demoted node's record of past votes." );
+    if( ev->retargeted && !ok ) NOTE( "The failover target changed while the command was running." );
+  }
+# undef NOTE
+  fd_cstr_fini( p );
+}
+
+static uchar const fd_gui_identity_unknown_key[ 32 ] = { /* base58 Unknown111111111111111111111111111111111111 */
+  0x07, 0x1e, 0x6a, 0xcc, 0xa1, 0x12, 0x9d, 0xcf,
+  0x2f, 0x10, 0xd7, 0xb1, 0xee, 0xcb, 0x94, 0x50,
+  0xad, 0x22, 0x6f, 0xf0, 0xdb, 0x0e, 0xc1, 0x22,
+  0x20, 0xd5, 0xc4, 0x90, 0x00, 0x00, 0x00, 0x00 };
+
+void
+fd_gui_handle_identity_event( fd_gui_t *                   gui,
+                              fd_admin_gui_event_t const * event ) {
+  uint kind = fd_gui_identity_kind( event );
+  if( FD_UNLIKELY( !kind ) ) return;
+  ulong idx = gui->identity_events.cnt%FD_GUI_IDENTITY_EVENT_MAX;
+  fd_gui_identity_event_t * dst = &gui->identity_events.event[ idx ];
+  dst->ts_ns = event->ts_ns;
+  dst->kind  = kind;
+  fd_memcpy( dst->from, event->from, 32UL );
+  fd_memcpy( dst->to, event->reason==FD_ADMIN_GUI_REASON_UNREADABLE ? fd_gui_identity_unknown_key : event->to, 32UL );
+  char const * name = event->reason==FD_ADMIN_GUI_REASON_STALE ? "stale" : fd_gui_identity_result_name( event->result );
+  if( name ) fd_cstr_ncpy( dst->result, name, sizeof(dst->result) );
+  else       fd_cstr_printf( dst->result, sizeof(dst->result), NULL, "%#lx", event->result );
+  fd_gui_identity_notes( event, dst->notes );
+  if( event->result==FD_ADMINCTL_RESULT_SUCCESS && event->reason!=FD_ADMIN_GUI_REASON_STALE ) {
+    char from[ 64 ]; char to[ 64 ]; char line[ 160 ];
+    fd_gui_identity_stake_cstr( gui, dst->from, from, sizeof(from) );
+    fd_gui_identity_stake_cstr( gui, dst->to,   to,   sizeof(to)   );
+    ulong line_len;
+    fd_cstr_printf( line, sizeof(line), &line_len, "%s -> %s", from, to );
+    ulong len = strlen( dst->notes );
+    ulong max = FD_GUI_IDENTITY_NOTES_MAX-1UL-line_len;
+    if( len ) {
+      len = fd_ulong_min( len, max-1UL );
+      dst->notes[ len++ ] = ' ';
+    }
+    fd_memcpy( dst->notes+len, line, line_len+1UL );
+  }
+  gui->identity_events.slot[ idx ] = gui->summary.slot_estimated;
+  fd_gui_timeline_event_record( gui, kind, gui->summary.slot_estimated, dst->ts_ns, gui->identity_events.cnt );
+  gui->identity_events.cnt++;
 }
 
 void
@@ -25,7 +187,7 @@ fd_gui_timeline_record_boot( fd_gui_t * gui ) {
   ulong slot = fd_gui_boot_snapshot_slot( gui );
   if( FD_UNLIKELY( slot==ULONG_MAX ) ) return;
   if( !gui->events.boot ) {
-    fd_gui_timeline_event_record( gui, FD_GUI_TIMELINE_EVENT_BOOT, slot, gui->summary.startup_time_nanos );
+    fd_gui_timeline_event_record( gui, FD_GUI_TIMELINE_EVENT_BOOT, slot, gui->summary.startup_time_nanos, ULONG_MAX );
     if( gui->events.cnt && gui->events.ring[ (gui->events.cnt-1UL)%FD_GUI_TIMELINE_EVENT_MAX ].kind==FD_GUI_TIMELINE_EVENT_BOOT ) gui->events.boot = gui->events.cnt;
     return;
   }
@@ -227,17 +389,17 @@ fd_gui_timeline_record_rooted( fd_gui_t *             gui,
        produced must still count, so check the schedule. */
     fd_pubkey_t const * leader = fd_gui_get_slot_leader( epoch, s );
     if( leader && !memcmp( leader->uc, gui->summary.identity_key->uc, 32UL ) ) {
-      fd_gui_timeline_event_record( gui, FD_GUI_TIMELINE_EVENT_LEADER_SKIP, s, rs+(re-rs)/2L );
+      fd_gui_timeline_event_record( gui, FD_GUI_TIMELINE_EVENT_LEADER_SKIP, s, rs+(re-rs)/2L, ULONG_MAX );
     }
   }
   if( start==LONG_MAX ) return;
-  if( s==epoch->start_slot ) fd_gui_timeline_event_record( gui, FD_GUI_TIMELINE_EVENT_EPOCH_START, s, start );
+  if( s==epoch->start_slot ) fd_gui_timeline_event_record( gui, FD_GUI_TIMELINE_EVENT_EPOCH_START, s, start, ULONG_MAX );
   ulong first = fd_gui_first_replay_slot( gui );
   if( !gui->events.catch_up && first!=ULONG_MAX && s>=first ) {
     /* A rooted slot right after the snapshot can lack an interval
        (skipped with nothing replayed before it to bound its start):
        the next rooted slot with one stands in. */
-    fd_gui_timeline_event_record( gui, FD_GUI_TIMELINE_EVENT_CATCH_UP, first, start );
+    fd_gui_timeline_event_record( gui, FD_GUI_TIMELINE_EVENT_CATCH_UP, first, start, ULONG_MAX );
     gui->events.catch_up = 1;
   }
 }
@@ -626,6 +788,11 @@ fd_gui_record_replay_txn( fd_gui_t *                        gui,
                                                                      tips, !rec->error_code, rec->insert_time_ns );
   fd_gui_hist_ts_append( gui, FD_GUI_HIST_REPLAY_TXN, rec );
   fd_gui_txn_batch_add( gui, rec );
+  fd_gui_chunk_note( &gui->chunk, FD_GUI_CHUNK_MASK( FD_GUI_CHUNK_KIND_TXN_META )|FD_GUI_CHUNK_MASK( FD_GUI_CHUNK_KIND_REVENUE_TXN ),
+                     rec->completion_time_ns, rec->completion_time_ns );
+  fd_gui_chunk_note( &gui->chunk, FD_GUI_CHUNK_MASK( FD_GUI_CHUNK_KIND_TILE_STATES_TXN ),
+                     fd_gui_chunk_lo( rec->sigverify_end_ns, fd_gui_chunk_lo( rec->check_start_ns, fd_gui_chunk_lo( rec->exec_start_ns, fd_gui_chunk_lo( rec->commit_start_ns, rec->commit_end_ns ) ) ) ),
+                     rec->completion_time_ns );
 }
 
 static void
@@ -666,6 +833,10 @@ fd_gui_txn_batch_emit( fd_gui_t *                gui,
   }
 
   fd_gui_hist_ts_append( gui, FD_GUI_HIST_REPLAY_TXN_BATCH, &b->r );
+  fd_gui_chunk_note( &gui->chunk, FD_GUI_CHUNK_MASK( FD_GUI_CHUNK_KIND_REVENUE_BATCH ), b->r.completion_time_ns, b->r.completion_time_ns );
+  fd_gui_chunk_note( &gui->chunk, FD_GUI_CHUNK_MASK( FD_GUI_CHUNK_KIND_TILE_STATES_BATCH ),
+                     fd_gui_chunk_lo( b->r.sigverify_end_ns, fd_gui_chunk_lo( b->r.check_start_ns, fd_gui_chunk_lo( b->r.exec_start_ns, fd_gui_chunk_lo( b->r.commit_start_ns, b->r.commit_end_ns ) ) ) ),
+                     b->r.completion_time_ns );
   b->r.exec_txn_cnt      = 0U;
   b->r.sigverify_txn_cnt = 0U;
 }
@@ -848,6 +1019,7 @@ fd_gui_handle_replay_slot_states( fd_gui_t *                      gui,
     };
     if( FD_UNLIKELY( rec.end_ns<rec.start_ns ) ) continue;
     fd_gui_hist_ts_append( gui, FD_GUI_HIST_REPLAY_SLOT_STATE, &rec );
+    fd_gui_chunk_note( &gui->chunk, FD_GUI_CHUNK_MASK( FD_GUI_CHUNK_KIND_TILE_STATES_TXN )|FD_GUI_CHUNK_MASK( FD_GUI_CHUNK_KIND_TILE_STATES_BATCH ), rec.end_ns, rec.end_ns );
     fd_gui_tile_state_add( gui, gui->tile_state.exec_cnt, rec.state, rec.start_ns, rec.end_ns, now );
   }
 }
@@ -888,6 +1060,7 @@ fd_gui_lthash_record( fd_gui_t * gui,
     .cnt            = (uchar)cnt
   };
   fd_gui_hist_ts_append( gui, FD_GUI_HIST_REPLAY_LTHASH, &rec );
+  fd_gui_chunk_note( &gui->chunk, FD_GUI_CHUNK_MASK( FD_GUI_CHUNK_KIND_TILE_STATES_TXN ), rec.end_ns, rec.end_ns );
   fd_gui_tile_state_add( gui, exec_idx, FD_GUI_TILE_STATE_LTHASH, rec.start_ns, rec.end_ns, now );
 
   fd_gui_store_replay_lthash_batch_t * b = &gui->tile_state.lthash_open[ exec_idx ];
@@ -900,6 +1073,7 @@ fd_gui_lthash_record( fd_gui_t * gui,
     if( !joins ) {
       b->insert_time_ns = now;
       fd_gui_hist_ts_append( gui, FD_GUI_HIST_REPLAY_LTHASH_BATCH, b );
+      fd_gui_chunk_note( &gui->chunk, FD_GUI_CHUNK_MASK( FD_GUI_CHUNK_KIND_TILE_STATES_BATCH ), b->end_ns, b->end_ns );
       b->task_cnt = 0U;
     }
   }
@@ -934,6 +1108,7 @@ fd_gui_lthash_batch_flush( fd_gui_t * gui,
     if( !b->task_cnt || now-b->end_ns<FD_GUI_LTHASH_BATCH_IDLE_NS ) continue;
     b->insert_time_ns = now;
     fd_gui_hist_ts_append( gui, FD_GUI_HIST_REPLAY_LTHASH_BATCH, b );
+    fd_gui_chunk_note( &gui->chunk, FD_GUI_CHUNK_MASK( FD_GUI_CHUNK_KIND_TILE_STATES_BATCH ), b->end_ns, b->end_ns );
     b->task_cnt = 0U;
   }
 }

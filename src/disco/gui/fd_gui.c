@@ -44,6 +44,7 @@ fd_gui_footprint( ulong tile_cnt,
   l = FD_LAYOUT_APPEND( l, alignof(fd_gui_slot_txn_join_t),   max_txn_per_slot*sizeof(fd_gui_slot_txn_join_t)   );
   l = FD_LAYOUT_APPEND( l, alignof(fd_gui_shred_scratch_t),   FD_GUI_SHRED_SCRATCH_MAX*sizeof(fd_gui_shred_scratch_t) );
   l = FD_LAYOUT_APPEND( l, alignof(long),                     FD_GUI_EXEC_DONE_SLOT_CNT*FD_SHRED_BLK_MAX*sizeof(long) );
+  l = FD_LAYOUT_APPEND( l, FD_GUI_CHUNK_CACHE_ALIGN,          FD_GUI_CHUNK_CACHE_SZ ); /* chunk cache */
   return FD_LAYOUT_FINI( l, fd_gui_align() );
 }
 
@@ -127,6 +128,7 @@ fd_gui_new( void *                   shmem,
   void *     txn_joined_mem   = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_gui_slot_txn_join_t),   max_txn_per_slot*sizeof(fd_gui_slot_txn_join_t)   );
   void *     shred_sc_mem     = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_gui_shred_scratch_t),   FD_GUI_SHRED_SCRATCH_MAX*sizeof(fd_gui_shred_scratch_t) );
   void *     exec_done_mem    = FD_SCRATCH_ALLOC_APPEND( l, alignof(long),                     FD_GUI_EXEC_DONE_SLOT_CNT*FD_SHRED_BLK_MAX*sizeof(long) );
+  void *     chunk_mem        = FD_SCRATCH_ALLOC_APPEND( l, FD_GUI_CHUNK_CACHE_ALIGN,          FD_GUI_CHUNK_CACHE_SZ );
 
   gui->shreds.closed_slot_wmark            = 0UL;
   gui->shreds.dropped_fec_event_cnt        = 0UL;
@@ -142,6 +144,8 @@ fd_gui_new( void *                   shmem,
   gui->shred_scratch.max       = FD_GUI_SHRED_SCRATCH_MAX;
   gui->exec_done.ts            = exec_done_mem;
   gui->now                     = now;
+  fd_gui_chunk_init( &gui->chunk, chunk_mem );
+  gui->chunk.now               = now;
   for( ulong i=0UL; i<FD_GUI_EXEC_DONE_SLOT_CNT; i++ ) gui->exec_done.slot[ i ] = ULONG_MAX;
 
   gui->http        = http;
@@ -1832,7 +1836,8 @@ fd_gui_next_deadline( fd_gui_t const * gui ) {
 
 int
 fd_gui_poll( fd_gui_t * gui, long now ) {
-  gui->now = fd_long_max( gui->now, now );
+  gui->now       = fd_long_max( gui->now,       now );
+  gui->chunk.now = fd_long_max( gui->chunk.now, now );
 
   if( FD_LIKELY( now>gui->next_sample_1sec ) ) {
     for( ulong i=0UL; i<gui->tile_cnt; i++ ) {
@@ -2250,7 +2255,8 @@ fd_gui_request_timeline( fd_gui_t *   gui,
   if( FD_UNLIKELY( fd_jtok_fini( j ) || !has_start || !has_end || end_ns<=start_ns ) ) {
     return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
   }
-  int err = 0;
+  int err  = 0;
+  int kind = -1;
   if( !strcmp( key, "query_slots" ) ) {
     err = fd_gui_printf_timeline_query_slots( gui, start_ns, end_ns, id );
   } else if( !strcmp( key, "query_votes" ) ) {
@@ -2260,19 +2266,19 @@ fd_gui_request_timeline( fd_gui_t *   gui,
   } else if( !strcmp( key, "query_events" ) ) {
     err = fd_gui_printf_timeline_query_events( gui, start_ns, end_ns, id );
   } else if( !strcmp( key, "query_txn_meta" ) ) {
-    err = fd_gui_printf_timeline_query_txn_meta( gui, start_ns, end_ns, id );
+    kind = FD_GUI_CHUNK_KIND_TXN_META;
   } else if( !strcmp( key, "query_shreds" ) ) {
-    if(      !strcmp( name, "shred" ) ) err = fd_gui_printf_timeline_query_shreds( gui, start_ns, end_ns, id );
-    else if( !strcmp( name, "fec"   ) ) err = fd_gui_printf_timeline_query_fec_events( gui, start_ns, end_ns, id );
+    if(      !strcmp( name, "shred" ) ) kind = FD_GUI_CHUNK_KIND_SHREDS;
+    else if( !strcmp( name, "fec"   ) ) kind = FD_GUI_CHUNK_KIND_FEC;
     else return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
   } else if( !strcmp( key, "query_revenue" ) ) {
-    int batch = !strcmp( name, "txn_batch" );
-    if( !batch && strcmp( name, "txn" ) ) return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
-    err = fd_gui_printf_timeline_query_revenue( gui, start_ns, end_ns, id, batch );
+    if(      !strcmp( name, "txn"       ) ) kind = FD_GUI_CHUNK_KIND_REVENUE_TXN;
+    else if( !strcmp( name, "txn_batch" ) ) kind = FD_GUI_CHUNK_KIND_REVENUE_BATCH;
+    else return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
   } else if( !strcmp( key, "query_tile_states" ) ) {
-    int batch = !strcmp( name, "txn_batch" );
-    if( !batch && strcmp( name, "txn" ) ) return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
-    err = fd_gui_printf_timeline_query_tile_states( gui, start_ns, end_ns, id, batch );
+    if(      !strcmp( name, "txn"       ) ) kind = FD_GUI_CHUNK_KIND_TILE_STATES_TXN;
+    else if( !strcmp( name, "txn_batch" ) ) kind = FD_GUI_CHUNK_KIND_TILE_STATES_BATCH;
+    else return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
   } else {
     ulong g = 0UL;
     while( g<FD_GUI_TIMELINE_GRANULARITY_CNT && strcmp( name, fd_gui_timeline_granularities[ g ].name ) ) g++;
@@ -2288,6 +2294,14 @@ fd_gui_request_timeline( fd_gui_t *   gui,
     if(      !strcmp( key, "query_agg_cpu"         ) ) err = fd_gui_printf_timeline_query_agg_cpu( gui, name, g, (long)reference, count, tiles, tile_cnt, id );
     else if( !strcmp( key, "query_agg_tile_states" ) ) err = fd_gui_printf_timeline_query_agg_tile_states( gui, name, g, (long)reference, count, id );
     else                                             err = fd_gui_printf_timeline_query_agg( gui, key, name, g, (long)reference, count, id );
+  }
+  if( kind>=0 ) {
+    /* Raw row queries answer in chunks, possibly pre-compressed. */
+    int rc = fd_gui_printf_timeline_query_chunked( gui, fd_http_server_ws_compressed( gui->http, ws_conn_id ), kind, start_ns, end_ns, id );
+    if( FD_UNLIKELY( rc<0 ) ) return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
+    if( rc ) FD_TEST( !fd_http_server_ws_send_compressed( gui->http, ws_conn_id ) );
+    else     FD_TEST( !fd_http_server_ws_send( gui->http, ws_conn_id ) );
+    return 0;
   }
   if( FD_UNLIKELY( err ) ) return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
   FD_TEST( !fd_http_server_ws_send( gui->http, ws_conn_id ) );

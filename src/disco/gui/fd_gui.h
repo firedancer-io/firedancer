@@ -4,6 +4,7 @@
 #include "fd_gui_peers.h"
 #include "fd_gui_shred.h"
 #include "fd_gui_ema.h"
+#include "fd_gui_chunk.h"
 
 #include "../topo/fd_topo.h"
 #include "../diag/fd_diag_tile.h"
@@ -12,6 +13,7 @@
 #include "../../disco/tiles.h"
 #include "../../disco/fd_txn_p.h"
 #include "../../disco/bundle/fd_bundle_tile.h"
+#include "../../discof/admin/fd_admin_tile.h"
 #include "../../discof/backup/fd_snapsv_tile.h"
 #include "../../discof/restore/fd_snapct_tile.h"
 #include "../../discof/restore/utils/fd_ssmsg.h"
@@ -212,7 +214,10 @@ typedef struct fd_gui_rate_entry fd_gui_rate_entry_t;
 
 /* Event kinds returned by timeline.query_events. */
 #define FD_GUI_TIMELINE_EVENT_LEADER_SKIP       (0U)
-/* 1-4 are reserved for identity command events. */
+#define FD_GUI_TIMELINE_EVENT_IDENTITY_SET      (1U) /* set-identity */
+#define FD_GUI_TIMELINE_EVENT_IDENTITY_PROMOTE  (2U) /* failover promote, or a promotion the peer's handoff started */
+#define FD_GUI_TIMELINE_EVENT_IDENTITY_TAKEOVER (3U) /* failover takeover, both its handoff and its promote request */
+#define FD_GUI_TIMELINE_EVENT_IDENTITY_HANDOFF  (4U) /* this machine gave the identity up to a peer */
 #define FD_GUI_TIMELINE_EVENT_EPOCH_START       (5U) /* first slot of an epoch, at its start */
 #define FD_GUI_TIMELINE_EVENT_BOOT              (6U) /* snapshot slot, at process start */
 #define FD_GUI_TIMELINE_EVENT_CATCH_UP          (7U) /* first slot after the snapshot, at its start */
@@ -222,6 +227,20 @@ typedef struct fd_gui_rate_entry fd_gui_rate_entry_t;
    when the event becomes known: the last FD_GUI_TIMELINE_EVENT_MAX of
    them. */
 #define FD_GUI_TIMELINE_EVENT_MAX               (FD_GUI_TIMELINE_QUERY_EVENT_MAX)
+
+#define FD_GUI_IDENTITY_EVENT_MAX               (1024UL)
+#define FD_GUI_IDENTITY_RESULT_MAX              (24UL)
+#define FD_GUI_IDENTITY_NOTES_MAX               (1024UL)
+
+struct fd_gui_identity_event {
+  long  ts_ns;
+  uint  kind;                                   /* FD_GUI_TIMELINE_EVENT_IDENTITY_* */
+  uchar from[ 32 ];
+  uchar to  [ 32 ];
+  char  result[ FD_GUI_IDENTITY_RESULT_MAX ];
+  char  notes [ FD_GUI_IDENTITY_NOTES_MAX  ];
+};
+typedef struct fd_gui_identity_event fd_gui_identity_event_t;
 
 /* At least one bucket per pixel on a 4K display. */
 #define FD_GUI_TIMELINE_QUERY_MAX_BUCKETS      (4096UL)
@@ -1684,6 +1703,7 @@ struct fd_gui_timeline_query_event {
   ulong slot;
   long  ts;
   uint  event;    /* one of FD_GUI_TIMELINE_EVENT_* */
+  ulong identity; /* identity events, the index into gui->identity_events, else ULONG_MAX */
 };
 typedef struct fd_gui_timeline_query_event fd_gui_timeline_query_event_t;
 
@@ -1691,7 +1711,8 @@ typedef struct fd_gui_timeline_query_event fd_gui_timeline_query_event_t;
 
 struct fd_gui_timeline_event {
   long  ts;
-  ulong slot;
+  ulong slot;     /* ULONG_MAX: identity event before the first replayed slot */
+  ulong identity; /* identity events, the sequence number in gui->identity_events, else ULONG_MAX */
   uint  kind;     /* one of FD_GUI_TIMELINE_EVENT_* */
 };
 typedef struct fd_gui_timeline_event fd_gui_timeline_event_t;
@@ -1937,6 +1958,12 @@ struct fd_gui {
     fd_gui_snapsv_pending_t pending[ FD_GUI_SNAPSV_PENDING_MAX ];
   } snapsv;
 
+  struct {
+    ulong                   cnt;
+    ulong                   slot [ FD_GUI_IDENTITY_EVENT_MAX ]; /* replay frontier when it arrived, ULONG_MAX if none yet */
+    fd_gui_identity_event_t event[ FD_GUI_IDENTITY_EVENT_MAX ];
+  } identity_events;
+
   /* Ring of query_events events, written in the order they become
      known (not timestamp order).  Zero initialized is empty. */
   struct {
@@ -1949,6 +1976,10 @@ struct fd_gui {
   } events;
 
   long now; /* latest time passed to fd_gui_poll */
+
+  fd_gui_chunk_t chunk; /* compressed timeline response cache */
+
+  fd_gui_chunk_run_t chunk_run; /* rows of the chunks being built, see fd_gui_chunk_run_t */
 };
 
 typedef struct fd_gui fd_gui_t;
@@ -2256,13 +2287,16 @@ fd_gui_handle_diag_snapshot( fd_gui_t *    gui,
                              void const *  data,
                              ulong         data_sz );
 
-/* fd_gui_timeline_event_record appends an event to the event ring. */
+void
+fd_gui_handle_identity_event( fd_gui_t *                   gui,
+                              fd_admin_gui_event_t const * event );
 
 void
 fd_gui_timeline_event_record( fd_gui_t * gui,
                               uint       kind,
                               ulong      slot,
-                              long       ts );
+                              long       ts,
+                              ulong      identity );
 
 /* fd_gui_timeline_record_boot writes the boot event once a snapshot slot
    is known, at process start, or updates its slot if a later snapshot

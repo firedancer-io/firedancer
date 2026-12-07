@@ -4,20 +4,20 @@
     "description": "Metrics of one gui tile instance, one row per sweep",
     "local": true,
     "fields": {
-        "sample_id":                  { "type": "UInt64",                                                         "description": "Identifier shared by every row of one sweep" },
-        "sample_reason":              { "type": "ref:MetricsSampleReason",                                        "description": "Why the sweep was taken" },
-        "sample_slot":                { "type": "UInt64",                                                         "description": "Slot that triggered the sweep, 0 for periodic sweeps" },
-        "sample_snapct_state":        { "type": "ref:MetricsSnapctLoadState",                                     "description": "Snapshot load state entered, for snapct_state sweeps; unknown otherwise" },
-        "sample_caught_up":           { "type": "Bool",                                                           "description": "Whether replay had caught up to the cluster tip when the sweep was taken (replay IsCaughtUp); set once per run, never cleared" },
-        "sample_tile_cnt":            { "type": "UInt64",                                                         "description": "Tile instances in the sweep, to detect partial sweeps" },
-        "kind_id":                    { "type": "UInt64",                                                         "description": "Index of this tile instance among tiles of its kind" },
-        "pid":                        { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Process ID of the tile" },
-        "tid":                        { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Thread ID of the tile. Same as Pid in production, but might differ in development" },
-        "last_cpu_index":             { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "CPU the tile last ran on" },
-        "context_switch_involuntary": { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Involuntary context switches" },
-        "context_switch_voluntary":   { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Voluntary context switches" },
-        "page_fault_major":           { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Major page faults" },
-        "page_fault_minor":           { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Minor page faults" },
+        "sample_id":                    { "type": "UInt64",                                                         "description": "Identifier shared by every row of one sweep" },
+        "sample_reason":                { "type": "ref:MetricsSampleReason",                                        "description": "Why the sweep was taken" },
+        "sample_slot":                  { "type": "UInt64",                                                         "description": "Slot that triggered the sweep, 0 for periodic sweeps" },
+        "sample_snapct_state":          { "type": "ref:MetricsSnapctLoadState",                                     "description": "Snapshot load state entered, for snapct_state sweeps; unknown otherwise" },
+        "sample_caught_up":             { "type": "Bool",                                                           "description": "Whether replay had caught up to the cluster tip when the sweep was taken (replay IsCaughtUp); set once per run, never cleared" },
+        "sample_tile_cnt":              { "type": "UInt64",                                                         "description": "Tile instances in the sweep, to detect partial sweeps" },
+        "kind_id":                      { "type": "UInt64",                                                         "description": "Index of this tile instance among tiles of its kind" },
+        "pid":                          { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Process ID of the tile" },
+        "tid":                          { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Thread ID of the tile. Same as Pid in production, but might differ in development" },
+        "last_cpu_index":               { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "CPU the tile last ran on" },
+        "context_switch_involuntary":   { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Involuntary context switches" },
+        "context_switch_voluntary":     { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Voluntary context switches" },
+        "page_fault_major":             { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Major page faults" },
+        "page_fault_minor":             { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Minor page faults" },
         "state": {
             "type": "LowCardinality(String)",
             "description": "Tile lifecycle state: 0=booting, 1=running, 2=shutdown",
@@ -27,9 +27,9 @@
                 "shutdown": { "description": "Shutdown" }
             }
         },
-        "heartbeat_time":             { "type": "DateTime64(9)",              "compression": "Delta, ZSTD",       "description": "Last wall-clock time the tile heartbeated" },
-        "is_backpressured":           { "type": "Bool",                                                           "description": "Whether the tile is currently backpressured" },
-        "backpressure":               { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Times the tile waited for one or more consumers to catch up to resume publishing" },
+        "heartbeat_time":               { "type": "DateTime64(9)",              "compression": "Delta, ZSTD",       "description": "Last wall-clock time the tile heartbeated" },
+        "is_backpressured":             { "type": "Bool",                                                           "description": "Whether the tile is currently backpressured" },
+        "backpressure":                 { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Times the tile waited for one or more consumers to catch up to resume publishing" },
         "regime_duration_nanos": {
             "type": "Tuple",
             "description": "Tile wall time, by regime; regimes are exhaustive and groups Busy, Idle, Backpressure and Housekeeping partition it",
@@ -82,16 +82,16 @@
                 "pending":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Pre-park recheck found work, did not park" }
             }
         },
-        "device_irq":                 { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Device IRQs on the tile's dedicated CPU, 0 unless it is the only live tile pinned there" },
-        "tlb_shootdown":              { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. TLB shootdowns on the tile's dedicated CPU, 0 unless it is the only live tile pinned there" },
-        "timer_irq":                  { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Local timer interrupts (LOC) on the tile's dedicated CPU, 0 unless it is the only live tile pinned there" },
-        "conn_open":                  { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Open HTTP connections to the GUI service, excluding connections upgraded to WebSocket" },
-        "websocket_conn_open":        { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Open WebSocket connections to the GUI service" },
-        "websocket_frame_tx":         { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "WebSocket frames sent to all connections to the GUI service" },
-        "websocket_frame_rx":         { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "WebSocket frames received from all connections to the GUI service" },
-        "conn_tx_bytes":              { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Bytes sent on all connections to the GUI service" },
-        "conn_rx_bytes":              { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Bytes received on all connections to the GUI service" },
-        "disk_allocated_bytes":       { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Logical bytes allocated by the GUI database backing file" },
+        "device_irq":                   { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Device IRQs on the tile's dedicated CPU, 0 unless it is the only live tile pinned there" },
+        "tlb_shootdown":                { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. TLB shootdowns on the tile's dedicated CPU, 0 unless it is the only live tile pinned there" },
+        "timer_irq":                    { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Local timer interrupts (LOC) on the tile's dedicated CPU, 0 unless it is the only live tile pinned there" },
+        "conn_open":                    { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Open HTTP connections to the GUI service, excluding connections upgraded to WebSocket" },
+        "websocket_conn_open":          { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Open WebSocket connections to the GUI service" },
+        "websocket_frame_tx":           { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "WebSocket frames sent to all connections to the GUI service" },
+        "websocket_frame_rx":           { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "WebSocket frames received from all connections to the GUI service" },
+        "conn_tx_bytes":                { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Bytes sent on all connections to the GUI service" },
+        "conn_rx_bytes":                { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Bytes received on all connections to the GUI service" },
+        "disk_allocated_bytes":         { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Logical bytes allocated by the GUI database backing file" },
         "db_used_bytes": {
             "type": "Tuple",
             "description": "Bytes occupied by records present in the store ring",
@@ -152,7 +152,7 @@
                 "vote_batch":              { "type": "UInt64", "compression": "T64, ZSTD", "description": "vote_batch", "field_number": 508237481 }
             }
         },
-        "db_free_bytes":              { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Bytes of free regions not owned by any database ring" },
+        "db_free_bytes":                { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Bytes of free regions not owned by any database ring" },
         "db_record_used": {
             "type": "Tuple",
             "description": "Records present in the store ring",
@@ -542,6 +542,11 @@
                 "replay_lthash_batch":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "replay_lthash_batch", "field_number": 316700139 },
                 "vote_batch":              { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "vote_batch", "field_number": 281829997 }
             }
-        }
+        },
+        "vote_late_recorded":           { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Votes for a slot older than the recently tracked slots, recorded as a vote batch of their own", "field_number": 269679291 },
+        "timeline_chunk_hit":           { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Timeline response chunks served from the chunk cache", "field_number": 283824574 },
+        "timeline_chunk_miss":          { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Timeline response chunks built, compressed and added to the chunk cache", "field_number": 439231069 },
+        "timeline_chunk_late_recorded": { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Timeline rows recorded after their chunk was cached, so missing from the frozen cached chunk", "field_number": 284782763 },
+        "timeline_chunk_fallback_sent": { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Raw timeline queries answered without the chunk cache (uncompressed connection, row limit, or oversized chunk)", "field_number": 307157353 }
     }
 }

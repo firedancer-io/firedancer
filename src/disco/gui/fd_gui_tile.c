@@ -91,7 +91,8 @@ static ulong const gui_db_type_idx[ FD_GUI_HIST_CNT ] = {
 #define IN_KIND_SNAPSV_OUT    (19UL) /* firedancer only */
 #define IN_KIND_DIAG          (20UL) /* firedancer only */
 #define IN_KIND_VOTOR_OUT     (21UL) /* firedancer only */
-#define IN_KIND_VOTOR_GUI     (22UL) /* firedancer only */
+#define IN_KIND_ADMIN_GUI     (22UL) /* firedancer only */
+#define IN_KIND_VOTOR_GUI     (23UL) /* firedancer only */
 
 FD_IMPORT_BINARY( firedancer_svg, "book/public/fire.svg" );
 
@@ -302,6 +303,11 @@ metrics_write( fd_gui_ctx_t * ctx ) {
   FD_MCNT_SET( GUI, CONN_RX_BYTES, ctx->gui_server->metrics.bytes_read    );
 
   FD_MGAUGE_SET( GUI, DISK_ALLOCATED_BYTES, fd_gui_store_file_sz( ctx->db ) );
+  FD_MCNT_SET( GUI, VOTE_LATE_RECORDED, ctx->gui->votes.batch_late_cnt );
+  FD_MCNT_SET( GUI, TIMELINE_CHUNK_HIT,           ctx->gui->chunk.hit_cnt      );
+  FD_MCNT_SET( GUI, TIMELINE_CHUNK_MISS,          ctx->gui->chunk.miss_cnt     );
+  FD_MCNT_SET( GUI, TIMELINE_CHUNK_LATE_RECORDED, ctx->gui->chunk.late_cnt     );
+  FD_MCNT_SET( GUI, TIMELINE_CHUNK_FALLBACK_SENT, ctx->gui->chunk.fallback_cnt );
 
   ulong db_cnt = fd_gui_store_cnt( ctx->db );
 
@@ -717,6 +723,7 @@ after_frag( fd_gui_ctx_t *      ctx,
       fd_gui_handle_diag_snapshot( ctx->gui, src, sig );
       break;
     }
+    case IN_KIND_ADMIN_GUI: break; /* handled in returnable_frag */
     default: FD_LOG_ERR(( "unexpected in_kind %lu", ctx->in_kind[ in_idx ] ));
   }
 }
@@ -726,13 +733,17 @@ returnable_frag( fd_gui_ctx_t *      ctx,
                  ulong               in_idx,
                  ulong               seq    FD_PARAM_UNUSED,
                  ulong               sig    FD_PARAM_UNUSED,
-                 ulong               chunk  FD_PARAM_UNUSED,
-                 ulong               sz     FD_PARAM_UNUSED,
+                 ulong               chunk,
+                 ulong               sz,
                  ulong               ctl    FD_PARAM_UNUSED,
                  ulong               tsorig FD_PARAM_UNUSED,
                  ulong               tspub  FD_PARAM_UNUSED,
                  fd_stem_context_t * stem   FD_PARAM_UNUSED ) {
   if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_REPLAY_OUT && !ctx->gui->epoch.has_epoch_schedule ) ) return 1; /* epoch info not received yet: defer polling */
+
+  if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_ADMIN_GUI && sz==sizeof(fd_admin_gui_event_t) ) ) {
+    fd_gui_handle_identity_event( ctx->gui, fd_chunk_to_laddr_const( ctx->in[ in_idx ].mem, chunk ) );
+  }
   return 0;
 }
 
@@ -1117,6 +1128,7 @@ unprivileged_init( fd_topo_t const *      topo,
     else if( FD_LIKELY( !strcmp( link->name, "bundle_status"  ) ) ) ctx->in_kind[ i ] = IN_KIND_BUNDLE;
     else if( FD_LIKELY( !strcmp( link->name, "diag_gui"       ) ) ) ctx->in_kind[ i ] = IN_KIND_DIAG;
     else if( FD_LIKELY( !strcmp( link->name, "votor_out"      ) ) ) ctx->in_kind[ i ] = IN_KIND_VOTOR_OUT;
+    else if( FD_LIKELY( !strcmp( link->name, "admin_gui"      ) ) ) ctx->in_kind[ i ] = IN_KIND_ADMIN_GUI;
     else if( FD_LIKELY( !strcmp( link->name, "votor_gui"      ) ) ) ctx->in_kind[ i ] = IN_KIND_VOTOR_GUI;
     else FD_LOG_ERR(( "gui tile has unexpected input link %lu %s", i, link->name ));
 
