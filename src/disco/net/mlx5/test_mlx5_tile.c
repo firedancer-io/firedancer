@@ -1212,6 +1212,7 @@ main( int     argc,
   fd_topo_wksp_t * topo_wksp = fd_topob_wksp( topo, "wksp" );
   topo_wksp->wksp = wksp;
   fd_topo_tile_t * topo_tile = fd_topob_tile( topo, "mlx5", "wksp", "wksp", cpu_idx, 0, 0, 0 );
+  topo_tile->mlx5.members[0].if_idx = IF_IDX_ETH0;
   topo_tile->mlx5.member_cnt    = 1UL;
   topo_tile->mlx5.rx_queue_size = (uint)rxq_depth;
   topo_tile->mlx5.tx_queue_size = (uint)txq_depth;
@@ -1248,7 +1249,7 @@ main( int     argc,
   fd_topo_obj_t * dcache_obj = fd_topob_obj( topo, "dcache", "wksp" );
   topo->objs[ dcache_obj->id ].offset = (ulong)rx_dcache_mem - (ulong)wksp;
   topo_tile->net.umem_dcache_obj_id = dcache_obj->id;
-  tile->net.pkt_buf_wksp_base = (uchar *)rx_dcache_mem;
+  tile->net.pkt_buf_wksp_base = (uchar *)wksp;
   tile->net.pkt_buf_chunk0    = fd_laddr_to_chunk( wksp, rx_dcache );
   tile->net.pkt_buf_wmark     = fd_dcache_compact_wmark( wksp, rx_dcache, FD_NET_MTU );
 
@@ -1301,7 +1302,7 @@ main( int     argc,
   fd_netdev_tbl_join_t netdev_tbl[1];
   FD_TEST( fd_netdev_tbl_join( netdev_tbl, netdev_tbl_mem ) );
   add_netdev( netdev_tbl, (fd_netdev_t) { .if_idx=IF_IDX_LO,   .dev_type=ARPHRD_LOOPBACK } );
-  add_netdev( netdev_tbl, (fd_netdev_t) { .if_idx=IF_IDX_ETH0, .dev_type=ARPHRD_ETHER    } );
+  add_netdev( netdev_tbl, (fd_netdev_t) { .if_idx=IF_IDX_ETH0, .dev_type=ARPHRD_ETHER, .oper_status=FD_OPER_STATUS_UP } );
   add_netdev( netdev_tbl, (fd_netdev_t) { .if_idx=IF_IDX_ETH1, .dev_type=ARPHRD_ETHER    } );
 
   /* Network configuration */
@@ -1367,9 +1368,15 @@ main( int     argc,
   FD_TEST( eth0_local->mtu==1U );
   fd_seqlock_write_lock( &netdev_tbl->hdr->seqlock );
   eth0_share->mtu = 1500U;
+  eth0_share->oper_status = FD_OPER_STATUS_DOWN;
   fd_seqlock_write_unlock( &netdev_tbl->hdr->seqlock );
   during_housekeeping( tile );
-  FD_TEST( eth0_local->mtu==1500U );
+  FD_TEST( eth0_local->mtu==1500U && !tile->tx_up_cnt );
+  fd_seqlock_write_lock( &netdev_tbl->hdr->seqlock );
+  eth0_share->oper_status = FD_OPER_STATUS_UP;
+  fd_seqlock_write_unlock( &netdev_tbl->hdr->seqlock );
+  during_housekeeping( tile );
+  FD_TEST( tile->tx_up_cnt==1UL && tile->tx_up_ifs[0]==0UL );
   eth0_share->mtu = 0U; eth0_local->mtu = 0U;
   FD_TEST( !close( hk_async_fd[0] ) && !close( hk_async_fd[1] ) );
   tile->net.router.if_virt         = IF_IDX_ETH0;
@@ -1891,6 +1898,50 @@ main( int     argc,
     },
     .data = { 0x11, 0x22 }
   };
+
+  tile->if_cnt = 2UL;
+  tile->mlx5_ifs[1].if_idx = IF_IDX_ETH1;
+  fd_mlx5_sq_wqe_t      wqe1;
+  fd_mlx5_qp_control_t  control1 = {0};
+  ulong doorbell1 = 0UL;
+  uint  frame_sz1 = 0U;
+  uint  chunk1    = (uint)tile->net.pkt_buf_wmark;
+  tile->mlx5_ifs[1].lkey = MR_LKEY+1U;
+  tile->mlx5_ifs[1].tx_qp = (fd_mlx5_tx_qp_t) {
+    .depth=1U, .sq=&wqe1, .control=&control1, .sq_doorbell=(volatile uchar *)&doorbell1,
+    .sq_wqe_buf_chunk=&chunk1, .sq_wqe_frame_sz=&frame_sz1
+  };
+  eth1->oper_status = FD_OPER_STATUS_UP;
+  fd_mlx5_tile_refresh_tx_ifs( tile );
+  uint selected = 0U;
+  for( ushort port=1; port<=32; port++ ) {
+    ulong sig = fd_disco_netmux_sig( 0U, port, neigh2_ip4_addr, DST_PROTO_OUTGOING, 0UL );
+    FD_TEST( !before_frag( tile, 0UL, tx_seq, sig ) && tile->tx_if_idx<2UL );
+    selected |= 1U<<tile->tx_if_idx;
+  }
+  FD_TEST( selected==3U );
+  eth0_local->oper_status = FD_OPER_STATUS_DOWN;
+  fd_mlx5_tile_refresh_tx_ifs( tile );
+  FD_TEST( !before_frag( tile, 0UL, tx_seq, tx_sig ) && tile->tx_if_idx==1UL );
+  fd_memcpy( tx_packet, &tx_pkt_templ, sizeof(tx_pkt_templ) );
+  during_frag( tile, 0UL, tx_seq, tx_sig, tx_chunk, sizeof(tx_pkt_templ), 1UL );
+  FD_TEST( !memcmp( fd_chunk_to_laddr( wksp, chunk1 ), tx_packet, sizeof(tx_pkt_templ) ) );
+  after_frag( tile, 0UL, tx_seq, tx_sig, sizeof(tx_pkt_templ), 0UL, 0UL, stem );
+  FD_TEST( tile->mlx5_ifs[1].tx_qp.sq_posted==1U && tile->mlx5_ifs[0].tx_qp.sq_prod==full_sq_prod );
+  FD_TEST( fd_uint_bswap( FD_LOAD( uint, wqe1.bytes+36 ) )==tile->mlx5_ifs[1].lkey );
+  FD_TEST( fd_ulong_bswap( FD_LOAD( ulong, wqe1.bytes+40 ) )==((ulong)chunk1<<FD_CHUNK_LG_SZ) );
+  eth1->oper_status = FD_OPER_STATUS_DOWN;
+  fd_mlx5_tile_refresh_tx_ifs( tile );
+  ulong no_link_before = tile->metrics.tx_no_link_cnt;
+  FD_TEST( before_frag( tile, 0UL, tx_seq, tx_sig ) && tile->metrics.tx_no_link_cnt==no_link_before+1UL );
+  FD_TEST( !before_frag( tile, 0UL, tx_seq, fd_disco_netmux_sig( 0U, 0, no_route_ip4_addr, DST_PROTO_OUTGOING, 0UL ) ) );
+  FD_TEST( tile->net.tx_route.routing_failure && tile->tx_if_idx==0UL );
+  FD_TEST( !before_frag( tile, 0UL, tx_seq, fd_disco_netmux_sig( 0U, 0, FD_IP4_ADDR( 127,0,0,1 ), DST_PROTO_OUTGOING, 0UL ) ) );
+  FD_TEST( tile->net.tx_route.use_loopback && tile->tx_if_idx==0UL );
+  tile->if_cnt = 1UL;
+  eth0_local->oper_status = FD_OPER_STATUS_UP;
+  fd_mlx5_tile_refresh_tx_ifs( tile );
+  FD_TEST( !before_frag( tile, 0UL, tx_seq, tx_sig ) );
 
   ulong const tx_invalid_before = tile->net.metrics.tx_drop_cnt[ FD_METRICS_ENUM_PKT_TX_DROP_REASON_V_INVALID_IDX ];
 

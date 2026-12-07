@@ -46,6 +46,10 @@ main( int     argc,
   fd_auto_net_apply( config, &info1 );
   FD_TEST( 0==strcmp( config->net.provider, "mlx5" ) );
 
+  reset_provider_auto( (uint)FD_MLX5_TILE_MAX+1U );
+  fd_auto_net_apply( config, &info1 );
+  FD_TEST( 0==strcmp( config->net.provider, "xdp" ) );
+
   reset_provider_auto( 1U );
   fd_auto_info_t info_old_mlx5 = { .linux_major=5, .linux_minor=13, .driver="mlx5_core" };
   fd_auto_net_apply( config, &info_old_mlx5 );

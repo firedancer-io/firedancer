@@ -154,6 +154,7 @@
                 "no_neighbor":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Next-hop neighbor unresolved or inactive" }
             }
         },
-        "pkt_tx_slow_path_submitted": { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Packets submitted to a kernel socket on the slow path" }
+        "pkt_tx_slow_path_submitted": { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Packets submitted to a kernel socket on the slow path" },
+        "pkt_tx_no_link_dropped":     { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Transmit jobs dropped because no configured interface is operationally up", "field_number": 527233383 }
     }
 }

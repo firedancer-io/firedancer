@@ -133,8 +133,15 @@ setup_mlx5_tile( fd_topo_t *             topo,
   FD_STATIC_ASSERT( sizeof(tile->mlx5.if_name)==IF_NAMESIZE, str_bounds );
   fd_cstr_ncpy( tile->mlx5.if_name, net_cfg->interface, IF_NAMESIZE );
 
-  tile->mlx5.member_cnt = 1UL;
-  fd_cstr_ncpy( tile->mlx5.members[0], net_cfg->interface, IF_NAMESIZE );
+  if( tile_kind_id ) {
+    ulong first_tile_id = fd_topo_find_tile( topo, "mlx5", 0UL );
+    FD_TEST( first_tile_id!=ULONG_MAX );
+    fd_topo_tile_t const * first_tile = &topo->tiles[first_tile_id];
+    tile->mlx5.member_cnt = first_tile->mlx5.member_cnt;
+    fd_memcpy( tile->mlx5.members, first_tile->mlx5.members, tile->mlx5.member_cnt*sizeof(fd_mlx5_member_t) );
+  } else if( FD_UNLIKELY( -1==fd_mlx5_members_find( net_cfg->interface, tile->mlx5.members, &tile->mlx5.member_cnt ) ) ) {
+    FD_LOG_ERR(( "Could not map interface `%s` to mlx5 RDMA ports (%i-%s)", net_cfg->interface, errno, fd_io_strerror( errno ) ));
+  }
 
   tile->mlx5.net.bind_address = net_cfg->bind_address_parsed;
   tile->mlx5.rx_queue_size    = net_cfg->mlx5.rx_queue_size;

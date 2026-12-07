@@ -626,6 +626,10 @@ fd_config_validate( fd_config_t const * config ) {
                    config->net.xdp.rss_queue_mode ));
     }
   } else if( 0==strcmp( config->net.provider, "mlx5" ) ) {
+    if( FD_UNLIKELY( config->layout.net_tile_count>FD_MLX5_TILE_MAX ) ) {
+      FD_LOG_ERR(( "mlx5 supports at most %lu net tiles. Reduce layout.net_tile_count from %u.",
+                   FD_MLX5_TILE_MAX, config->layout.net_tile_count ));
+    }
     CFG_HAS_POW2( net.mlx5.rx_queue_size );
     CFG_HAS_POW2( net.mlx5.tx_queue_size );
     if( FD_UNLIKELY( config->net.mlx5.rx_queue_size<=FD_MLX5_BATCH_SIZE ||

@@ -285,6 +285,7 @@ static int
 mlx5_check( fd_config_t    const * config,
             fd_auto_info_t const * info ) {
   if( strcmp( config->net.provider, "auto" ) ) return 0;
+  if( config->layout.net_tile_count>FD_MLX5_TILE_MAX ) return 0;
   if( !info->has_mlx5_rdma_port ) return 0;
   if( !info->has_uverbs && !info->has_uverbs_module ) return 0;
   return 1;
@@ -495,9 +496,9 @@ scrape_networking( fd_auto_info_t * info,
   fd_net_get_driver( info->driver, sizeof(info->driver), if_name );
 
   if( !strcmp( info->driver, "mlx5_core" ) ) {
-    char rdma_name[ FD_MLX5_RDMA_NAME_MAX ];
-    uint rdma_port;
-    info->has_mlx5_rdma_port = fd_mlx5_rdma_dev_find( rdma_name, &rdma_port, if_name );
+    fd_mlx5_member_t members[ FD_MLX5_MEMBER_MAX ];
+    ulong member_cnt;
+    info->has_mlx5_rdma_port = !fd_mlx5_members_find( if_name, members, &member_cnt );
     info->has_uverbs         = fd_mlx5_uverbs_avail();
   }
 }
