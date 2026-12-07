@@ -8,6 +8,7 @@
 #include "../../waltz/xdp/fd_xdp1.h"
 #include "../../waltz/ip/fd_fib4.h"
 #include "iavf/fd_iavf.h"
+#include "mlx5/fd_mlx5.h"
 
 #include <stddef.h>
 
@@ -256,20 +257,20 @@ fd_iavf_tile_fib4_join( fd_fib4_t *                 out,
 
 #define FD_MLX5_TILE_MAX (8UL)
 
-/* fd_mlx5_fds identifies the shared uverbs descriptors inherited by mlx5 tiles
-   from the supervisor.  rx_comp_channel_fd[ i ] is inherited only by mlx5:i,
-   and is present only in efficient mode (rx_comp_channel_fd_cnt is 0 otherwise). */
+/* fd_mlx5_fds carries the uverbs descriptors from the supervisor to mlx5
+   tiles. Each tile inherits the command and async fds for all members and
+   its own RX completion channels in efficient mode. */
 struct fd_mlx5_fds {
-  int   cmd_fd;
-  int   async_fd;
-  ulong rx_comp_channel_fd_cnt;
-  int   rx_comp_channel_fd[ FD_MLX5_TILE_MAX ];
+  ulong member_cnt;
+  ulong tile_cnt;
+  int   cmd_fd[ FD_MLX5_MEMBER_MAX ];
+  int   async_fd[ FD_MLX5_MEMBER_MAX ];
+  int   rx_comp_channel_fd[ FD_MLX5_MEMBER_MAX ][ FD_MLX5_TILE_MAX ];
 };
 typedef struct fd_mlx5_fds fd_mlx5_fds_t;
 
-/* fd_topo_install_mlx5 creates the shared mlx5 context, protection domain,
-   receive indirection table, RSS QP, flow rules, and each tile's queues before
-   the tiles are launched. */
+/* fd_topo_install_mlx5 creates each member's uverbs context, RX flow rules
+   and queues for all mlx5 tiles before launch. */
 void
 fd_topo_install_mlx5( fd_topo_t *     topo,
                       fd_mlx5_fds_t * fds );

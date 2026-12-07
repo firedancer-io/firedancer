@@ -1,6 +1,8 @@
 #ifndef HEADER_fd_src_disco_net_mlx5_fd_mlx5_h
 #define HEADER_fd_src_disco_net_mlx5_fd_mlx5_h
 
+#define FD_MLX5_MEMBER_MAX (16UL)
+
 #if defined(__linux__)
 
 #include "../../../util/bits/fd_bits.h"

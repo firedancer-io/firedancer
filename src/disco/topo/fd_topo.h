@@ -2,6 +2,7 @@
 #define HEADER_fd_src_disco_topo_fd_topo_h
 
 #include "../stem/fd_stem.h"
+#include "../net/mlx5/fd_mlx5.h"
 #include "../../tango/fd_tango.h"
 #include "../../waltz/xdp/fd_xdp1.h"
 #include "../../waltz/http/fd_url.h"
@@ -211,6 +212,8 @@ struct fd_topo_tile {
       fd_topo_net_tile_t net;
 
       char  if_name[ 16 ];
+      char  members[ FD_MLX5_MEMBER_MAX ][ 16 ];
+      ulong member_cnt;
       uint  rx_queue_size;
       uint  tx_queue_size;
       uint  batch_size;

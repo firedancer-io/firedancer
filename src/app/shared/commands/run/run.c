@@ -358,7 +358,7 @@ main_pid_namespace( void * _args ) {
   }
 
   int need_mlx5 = 0==strcmp( config->net.provider, "mlx5" );
-  fd_mlx5_fds_t mlx5_fds = { .cmd_fd=-1, .async_fd=-1 };
+  fd_mlx5_fds_t mlx5_fds = {0};
   if( need_mlx5 ) {
     fd_topo_install_mlx5( (fd_topo_t *)&config->topo, &mlx5_fds );
   }
@@ -433,17 +433,16 @@ main_pid_namespace( void * _args ) {
 
       if( need_mlx5 ) {
         int const fd_flags = strcmp( tile->name, "mlx5" ) ? FD_CLOEXEC : 0;
-        if( FD_UNLIKELY( -1==fcntl( mlx5_fds.cmd_fd, F_SETFD, fd_flags ) ) ) {
-          FD_LOG_ERR(( "fcntl(F_SETFD) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
-        }
-        if( FD_UNLIKELY( -1==fcntl( mlx5_fds.async_fd, F_SETFD, fd_flags ) ) ) {
-          FD_LOG_ERR(( "fcntl(F_SETFD) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
-        }
-        for( ulong i=0UL; i<mlx5_fds.rx_comp_channel_fd_cnt; i++ ) {
-          int const rx_comp_channel_fd_flags = fd_flags || i!=tile->kind_id ? FD_CLOEXEC : 0;
-          if( FD_UNLIKELY( -1==fcntl( mlx5_fds.rx_comp_channel_fd[ i ],
-                                     F_SETFD, rx_comp_channel_fd_flags ) ) ) {
+        for( ulong m=0UL; m<mlx5_fds.member_cnt; m++ ) {
+          if( FD_UNLIKELY( -1==fcntl( mlx5_fds.cmd_fd[m],   F_SETFD, fd_flags ) ||
+                           -1==fcntl( mlx5_fds.async_fd[m], F_SETFD, fd_flags ) ) ) {
             FD_LOG_ERR(( "fcntl(F_SETFD) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+          }
+          for( ulong t=0UL; t<mlx5_fds.tile_cnt; t++ ) {
+            int fd = mlx5_fds.rx_comp_channel_fd[m][t];
+            if( fd<0 ) continue;
+            int flags = fd_flags || t!=tile->kind_id ? FD_CLOEXEC : 0;
+            if( FD_UNLIKELY( -1==fcntl( fd, F_SETFD, flags ) ) ) FD_LOG_ERR(( "fcntl(F_SETFD) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
           }
         }
       }
@@ -629,11 +628,12 @@ main_pid_namespace( void * _args ) {
     }
   }
   if( need_mlx5 ) {
-    if( FD_UNLIKELY( -1==close( mlx5_fds.cmd_fd ) ) ) FD_LOG_ERR(( "close() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
-    if( FD_UNLIKELY( -1==close( mlx5_fds.async_fd ) ) ) FD_LOG_ERR(( "close() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
-    for( ulong i=0UL; i<mlx5_fds.rx_comp_channel_fd_cnt; i++ ) {
-      if( FD_UNLIKELY( -1==close( mlx5_fds.rx_comp_channel_fd[ i ] ) ) )
-        FD_LOG_ERR(( "close() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+    for( ulong m=0UL; m<mlx5_fds.member_cnt; m++ ) {
+      if( FD_UNLIKELY( -1==close( mlx5_fds.cmd_fd[m] ) || -1==close( mlx5_fds.async_fd[m] ) ) ) FD_LOG_ERR(( "close() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+      for( ulong t=0UL; t<mlx5_fds.tile_cnt; t++ ) {
+        int fd = mlx5_fds.rx_comp_channel_fd[m][t];
+        if( fd>=0 && FD_UNLIKELY( -1==close( fd ) ) ) FD_LOG_ERR(( "close() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+      }
     }
   }
 

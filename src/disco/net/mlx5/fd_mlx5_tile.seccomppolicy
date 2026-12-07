@@ -1,9 +1,7 @@
 # logfile_fd: It can be disabled by configuration, but typically tiles
 #             will open a log file on boot and write all messages there.
 #
-# async_fd: This is the file descriptor for the asynchronous uverbs
-# event descriptor. Used to check for async events from uverbs during
-# housekeeping (mostly queue errors and device errors).
+# event_fds: The async event fd and optional RX completion channel for each member.
 #
 # lo_tx_fd: Send-only raw IPv4 socket bound to lo, owned by mlx5:0.
 #
@@ -12,10 +10,8 @@
 #              IPv4 header and the kernel routes it and builds the L2
 #              header.
 #
-# rx_comp_channel_fd: Uverbs completion channel for this tile's RX CQ.
-#
 # epoll_fd: This tile's private epoll fd, present only in efficient mode.
-uint logfile_fd, uint async_fd, uint lo_tx_fd, uint net_sock_fd, uint rx_comp_channel_fd, uint epoll_fd
+uint logfile_fd, uint lo_tx_fd, uint net_sock_fd, uint event_fds[32], uint epoll_fd
 
 # mlx5: send loopback packets through the raw IPv4 socket
 sendmmsg: (and (eq (arg 0) lo_tx_fd)
@@ -50,8 +46,22 @@ fsync: (eq (arg 0) logfile_fd)
 # mlx5: drain uverbs async events and RX completion events
 #
 # arg 0 is the nonblocking async event fd or RX completion channel fd.
-read: (or (eq (arg 0) async_fd)
-          (eq (arg 0) rx_comp_channel_fd))
+read: (or (eq (arg 0) event_fds[0]) (eq (arg 0) event_fds[1])
+          (eq (arg 0) event_fds[2]) (eq (arg 0) event_fds[3])
+          (eq (arg 0) event_fds[4]) (eq (arg 0) event_fds[5])
+          (eq (arg 0) event_fds[6]) (eq (arg 0) event_fds[7])
+          (eq (arg 0) event_fds[8]) (eq (arg 0) event_fds[9])
+          (eq (arg 0) event_fds[10]) (eq (arg 0) event_fds[11])
+          (eq (arg 0) event_fds[12]) (eq (arg 0) event_fds[13])
+          (eq (arg 0) event_fds[14]) (eq (arg 0) event_fds[15])
+          (eq (arg 0) event_fds[16]) (eq (arg 0) event_fds[17])
+          (eq (arg 0) event_fds[18]) (eq (arg 0) event_fds[19])
+          (eq (arg 0) event_fds[20]) (eq (arg 0) event_fds[21])
+          (eq (arg 0) event_fds[22]) (eq (arg 0) event_fds[23])
+          (eq (arg 0) event_fds[24]) (eq (arg 0) event_fds[25])
+          (eq (arg 0) event_fds[26]) (eq (arg 0) event_fds[27])
+          (eq (arg 0) event_fds[28]) (eq (arg 0) event_fds[29])
+          (eq (arg 0) event_fds[30]) (eq (arg 0) event_fds[31]))
 
 # power saving: park until RX work, an async event, a ring, or the
 # next deadline
