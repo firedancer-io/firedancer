@@ -507,6 +507,7 @@ configure_args( void ) {
   ulong stage_idx = 0UL;
   args.configure.stages[ stage_idx++ ] = &fd_cfg_stage_hugetlbfs;
   if( FD_LIKELY( !shared_host ) ) {
+    args.configure.stages[ stage_idx++ ] = &fd_cfg_stage_irq_balance;
     args.configure.stages[ stage_idx++ ] = &fd_cfg_stage_irq_affinity;
     args.configure.stages[ stage_idx++ ] = &fd_cfg_stage_kworkers;
   }
