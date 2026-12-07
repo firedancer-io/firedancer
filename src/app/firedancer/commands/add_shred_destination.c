@@ -60,6 +60,9 @@ add_shred_destination_cmd_fn( args_t *   args,
                                             1UL,
                                             "add-shred-destination",
                                             &resolved );
+  if( FD_UNLIKELY( !resolved.ip4 ) ) {
+    FD_LOG_ERR(( "invalid [add-shred-destination] entry \"%s\": destination address cannot be 0.0.0.0", args->add_shred_destination.endpoint ));
+  }
 
   fd_adminctl_t * adminctl = adminctl_client_attach( config, args->add_shred_destination.name );
 
@@ -137,7 +140,8 @@ action_t fd_action_add_shred_destination = {
                     "\n"
                     "The command will succeed after the validator starts forwarding shreds to the\n"
                     "specified address.  You can only add up to 32 destinations for leader shreds\n"
-                    "and for retransmitted shreds.\n"
+                    "and for retransmitted shreds.  This limit applies to shred destinations\n"
+                    "added via the configuration file and via this command.\n"
                     "\n"
                     "This command does not edit the configuration file.  To keep the receiver\n"
                     "across restarts, add its address and port to `additional_shred_destinations_leader`,\n"

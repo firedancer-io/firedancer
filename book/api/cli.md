@@ -195,8 +195,10 @@ the command logs a notice to `stderr`:
 | `--config <path>` | Use the running validator's configuration file instead of discovering the instance automatically. |
 
 The command succeeds once the validator is configured to forward the
-requested shreds to the specified address. You can add up to 32
-destinations for leader shreds and 32 for retransmitted shreds.
+requested shreds to the specified address. The validator can support up
+to 32 destinations for leader shreds and 32 for retransmitted shreds;
+this includes destinations from the configuration file and ones added
+via this command.
 
 This command does not edit the configuration file, and the added shred
 destinations will be lost across restarts. To keep the receiver
