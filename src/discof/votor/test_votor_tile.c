@@ -3495,10 +3495,18 @@ test_pruned_vote_not_sent( int failover ) {
   fd_cert_t final = { .kind = FD_CERT_KIND_FINAL, .final = { .slot = 12UL, .shred_version = 1 } };
   FD_TEST( fd_votor_pool_add_cert( ctx.pool, &final, 1, bad )==FD_VOTOR_POOL_SUCCESS );
 
+  ctx.gui.out.mem = net_mem;
+  int cast_pruned_vote = 0;
   for( ulong i=0UL; i<64UL && ( fd_votor_loop_metrics( ctx.votor ).vote_events_cnt || fd_votor_pool_metrics( ctx.pool ).pool_events_cnt ); i++ ) {
     int poll_in = 1, busy = 0;
     after_credit( &ctx, stem, &poll_in, &busy );
+    for( ulong j=0UL; j<ctx.gui.rec_cnt; j++ ) {
+      fd_votor_gui_rec_t const * rec = &ctx.gui.rec[ j ];
+      if( rec->kind==FD_VOTOR_GUI_REC_KIND_VOTE_CAST && rec->slot==1UL ) cast_pruned_vote = 1;
+    }
+    ctx.gui.rec_cnt = 0UL; /* Consume before the next call can flush. */
   }
+  FD_TEST( cast_pruned_vote==!failover );
   FD_TEST( !fd_votor_loop_metrics( ctx.votor ).vote_events_cnt );
   FD_TEST( fd_votor_loop_metrics( ctx.votor ).highest_final_slot==12UL );
   FD_TEST( 1UL<fd_votor_hist_first_slot( 12UL ) );
