@@ -123,6 +123,7 @@ main( int     argc,
   FD_TEST( !strstr( json, config->paths.base ) );
   FD_TEST(  strstr( json, "\"tick_per_ns_mu\"" ) );
   FD_TEST(  strstr( json, "\"max_live_slots\"" ) );
+  FD_TEST(  strstr( json, "\"max_unfinalized_slots\":2048" ) );
   FD_TEST(  strstr( json, "\"shred_listen_port\"" ) );
   FD_TEST(  strstr( json, "\"vf_index\":0" ) );
   config->net.iavf.vf_index = 2U;
