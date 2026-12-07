@@ -1436,6 +1436,36 @@ run_deferred_txn_case( void ) {
   delete_sched( sched );
 }
 
+/* A transaction handed back when nothing else of its block is left to
+   run leaves nothing in flight.  Only a poll retries it, so the
+   scheduler owes one until it goes out again. */
+static void
+run_deferred_owes_poll_case( void ) {
+  fd_sched_t * sched = new_deferred_sched();
+  fd_sched_task_t task[ 1 ];
+  dispatch_first_txn( sched, task, 2UL );
+  ulong txn_idx  = task->txn_exec->txn_idx;
+  ulong exec_idx = task->txn_exec->exec_idx;
+  FD_TEST( run_until_idle( sched )==ULONG_MAX );
+  FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_TXN_DEFERRED, txn_idx, exec_idx, NULL ) );
+  for( ulong step=0UL; ; step++ ) {
+    FD_TEST( step<20000UL );
+    if( fd_sched_task_next_ready( sched, task ) ) {
+      if( task->task_type==FD_SCHED_TT_TXN_EXEC ) break;
+      complete_task( sched, task );
+      continue;
+    }
+    FD_TEST( fd_sched_owes_poll( sched ) );
+    if( step>=8UL ) fd_log_sleep( 1000000L );
+  }
+  FD_TEST( task->txn_exec->bank_idx==2UL && task->txn_exec->txn_idx==txn_idx );
+  fd_sched_block_abandon( sched, 2UL, FD_SCHED_ABANDON_DISCARDED );
+  FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_TXN_DEFERRED, task->txn_exec->txn_idx, task->txn_exec->exec_idx, NULL ) );
+  FD_TEST( fd_sched_pruned_block_next( sched )==2UL );
+  FD_TEST( fd_sched_is_drained( sched ) );
+  delete_sched( sched );
+}
+
 /* A block abandoned around a hand back is released cleanly.  With
    in_flight the abandon comes first and the hand back after, replay's
    order on a dead fork; otherwise the transaction is already back in
@@ -5804,6 +5834,7 @@ main( int     argc,
   run_runtime_limit_case();
   run_zero_hashcnt_mblk_case();
   run_deferred_txn_case();
+  run_deferred_owes_poll_case();
   run_deferred_abandon_case( 0 );
   run_deferred_abandon_case( 1 );
   run_deferred_hold_fork_case();

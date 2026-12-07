@@ -2493,6 +2493,7 @@ fd_sched_is_drained( fd_sched_t * sched ) {
 int
 fd_sched_owes_poll( fd_sched_t * sched ) {
   if( FD_UNLIKELY( sched->lthash_draining_cnt ) ) return 1;
+  if( FD_UNLIKELY( lane_head_txn_requeued( sched, 1 ) ) ) return 1;
   if( FD_UNLIKELY( sched->active_bank_idx==ULONG_MAX ) ) return 0;
 
   ulong exec_fully_ready_bitset = sched->sigverify_ready_bitset[ 0 ] & sched->poh_ready_bitset[ 0 ] & sched->footer_ready_bitset[ 0 ] &
