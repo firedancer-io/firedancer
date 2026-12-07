@@ -351,14 +351,6 @@ fd_topo_initialize( config_t * config ) {
   int efficient_mode      = !strcmp( config->firedancer.layout.mode, "efficient" );
   int failover_enabled    = 1;
 
-  if( FD_UNLIKELY( snapmk_enabled ) ) {
-    FD_CHECK_ERR( config->firedancer.snapshots.max_full_snapshots_to_keep,
-                  "[snapshots.max_full_snapshots_to_keep] must be nonzero when [layout.snapzp_tile_count] is nonzero" );
-    FD_CHECK_ERR( !config->firedancer.snapshots.incremental_snapshot_interval_blocks ||
-                  config->firedancer.snapshots.max_incremental_snapshots_to_keep,
-                  "[snapshots.max_incremental_snapshots_to_keep] must be nonzero when incremental snapshot production is enabled" );
-  }
-
   fd_topo_t * topo = fd_topob_new( &config->topo, config->name );
 
   topo->max_page_size = fd_cstr_to_shmem_page_sz( config->hugetlbfs.max_page_size );
