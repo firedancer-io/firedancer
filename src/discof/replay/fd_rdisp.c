@@ -97,8 +97,8 @@ FD_STATIC_ASSERT( MAX_ACCT_PER_TXN<=128UL, max_acct_per_txn );
    the comments about the hidden edge outgoing from node 7 in the DAG at
    the top of this file for an example.
    Because the max depth is 2^23-1, and each transaction can reference
-   FD_TXN_ACCT_ADDR_MAX accounts, the max accounts that can be
-   referenced fits in 30 bits.
+   128 accounts, the max accounts that can be referenced fits in 30
+   bits.
    The proper type would be something like
    typedef union {
      struct {
