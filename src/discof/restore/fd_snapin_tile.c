@@ -2359,6 +2359,7 @@ handle_control_frag( fd_snapin_tile_t *  ctx,
     }
 
     case FD_SNAPSHOT_MSG_CTRL_SHUTDOWN: {
+      FD_TEST( ctx->state==FD_SNAPSHOT_STATE_IDLE || ctx->fast_boot.stream );
       ctx->state = FD_SNAPSHOT_STATE_SHUTDOWN;
       break;
     }

@@ -481,8 +481,9 @@ int
 fd_sched_is_drained( fd_sched_t * sched );
 
 /* Returns 1 if another poll makes progress without a completion: an
-   LtHash drain is in progress on any lane, or the active block has a
-   created addition ready to surface to an idle exec tile.
+   LtHash drain is in progress on any lane, a handed back transaction
+   waits to go out again, or the active block has a created addition
+   ready to surface to an idle exec tile.
    fd_sched_task_next_ready returns no task for these, so the caller
    must keep polling rather than wait on a completion.  An addition
    waiting on an in-flight transaction, or on a busy exec tile, does

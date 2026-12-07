@@ -61,6 +61,7 @@ backtest_topo( config_t * config ) {
   config->development.no_clone = 1;
 
   config->firedancer.layout.resolv_tile_count = 0;
+  config->firedancer.snapshots.fast_boot.enabled = 0;
 
   ulong execrp_tile_cnt = config->firedancer.layout.execrp_tile_count;
   ulong snapdc_tile_cnt = config->firedancer.layout.snapdc_tile_count;
