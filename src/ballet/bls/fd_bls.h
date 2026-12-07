@@ -24,13 +24,20 @@ typedef struct FD_BLS_ALIGNED {
    wwv_t m2;
 } fd_bls_fp_t;
 
-typedef struct { fd_bls_fp_t c[2]; } fd_bls_fp2_t;
+typedef struct FD_BLS_ALIGNED { wwv_t m2; } fd_bls_fpr_t;
+
+typedef struct { fd_bls_fp_t  c[2]; } fd_bls_fp2_t;
+typedef struct { fd_bls_fpr_t c[2]; } fd_bls_fpr2_t;
+
+typedef struct FD_BLS_ALIGNED { fd_bls_fp_t  x, y, z; } fd_bls_fp_pub_t;
+typedef struct FD_BLS_ALIGNED { fd_bls_fp2_t x, y, z; } fd_bls_fp_sig_t;
+typedef struct FD_BLS_ALIGNED { fd_bls_fp2_t x, y;    } fd_bls_fp_hash_t;
 
 typedef blst_scalar fd_bls_sec_t;
 /* Complete homogeneous projective points. */
-typedef struct FD_BLS_ALIGNED { fd_bls_fp_t  x, y, z; } fd_bls_pub_t;
-typedef struct FD_BLS_ALIGNED { fd_bls_fp2_t x, y, z; } fd_bls_sig_t;
-typedef struct FD_BLS_ALIGNED { fd_bls_fp2_t x, y;    } fd_bls_hash_t;
+typedef struct FD_BLS_ALIGNED { fd_bls_fpr_t  x, y, z; } fd_bls_pub_t;
+typedef struct FD_BLS_ALIGNED { fd_bls_fpr2_t x, y, z; } fd_bls_sig_t;
+typedef struct FD_BLS_ALIGNED { fd_bls_fpr2_t x, y;    } fd_bls_hash_t;
 
 #else
 
