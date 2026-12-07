@@ -1,0 +1,63 @@
+# bench.toml for EPYC 9474F, 48 cores / 96 CPUs (ci4, ci8, ci9).  More
+# tiles, larger blocks and an explicit CPU map: pack, motor and the 8
+# execles share one L3 (CCD 6-11 + SMT 54-59), pack and motor with an
+# idle sibling, net:0 alone on CPU 92, shred:0 alone on core 4, sign:0
+# off shred's core, benchg in SMT pairs.  2 GiB shred cache: at 32 MiB
+# shred spills every leader FEC set to shredb with a synchronous pwrite
+# and is the wall (98% busy, -7% tps).  rserve stays off (bench.toml
+# enables it; on, it is the wall at 95% busy and the bench drops to
+# 1.7M).
+#
+# The map is positional and assumes this tile creation order (80 pinned
+# tiles, waker floats):
+#   netlnk:1 net:2 metric:1 diag:1 genesi:1 ipecho:1 gossvf:1 gossip:1
+#   shred:2 repair:1 replay:1 accdb:1 execrp:1 votor:1 quic:3 verify:42
+#   dedup:2 resolv:2 pack:1 execle:8 motor:1 sign:2 rpc:1 admin:1
+#   failov:1
+# and bench tiles bencho:1 benchg:10 benchs:8.  Check with
+#   firedancer-dev mem --config <merged toml> --json   (.tiles[].name)
+# If the order changes, tiles land on the wrong CPUs and tps falls ~10x.
+# Unpinned CPUs: 0 1 48 (shared tiles, s0/s1/s48), 44 45 52 54 59
+# 60 94 95.
+telemetry = false
+[hugetlbfs]
+    gigantic_page_threshold_mib = 64
+[net]
+    provider = "xdp"
+[layout]
+    quic_tile_count = 3
+    verify_tile_count = 42
+    execle_tile_count = 8
+    execrp_tile_count = 1
+    resolv_tile_count = 2
+    dedup_tile_count = 2
+    affinity = "s0,92,s1,s0,s48,s1,s0,s48,s1,4,47,70,50,s0,53,2,3,51,41,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,42,43,89,90,91,49,12,46,93,69,6,7,55,8,56,9,57,10,58,11,5,s1,s0,s48,s48"
+[tiles]
+    [tiles.shred]
+        shred_cache_size_mib = 2048
+    [tiles.pack]
+        # A full 65k pool slows pack, and whether it fills before the
+        # first slot is a race
+        max_pending_transactions = 16384
+    [tiles.rpc]
+        enabled = true
+    [tiles.rserve]
+        enabled = false
+    [tiles.gui]
+        enabled = false
+[runtime]
+    max_live_slots = 256
+    transaction_cache_size_mib = 3072
+[accounts]
+    max_accounts = 4000000
+    cache_size_gib = 3
+[snapshots]
+    max_full_snapshots_to_keep = 1
+    max_incremental_snapshots_to_keep = 1
+[development]
+    [development.bench]
+        benchg_tile_count = 10
+        benchs_tile_count = 8
+        max_cost_per_block = 2000000000
+        max_shreds_per_block = 524288
+        affinity = "s1,16,64,17,65,18,66,19,67,40,88,13,61,14,62,15,63,20,68"

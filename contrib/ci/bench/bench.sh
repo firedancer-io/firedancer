@@ -36,6 +36,17 @@ inplace() { # binary into the one tmpfs file, rewritten in place: tmpfs keeps ea
   chmod 755 $BINDIR/bin/firedancer-dev
 }
 
+shape() { # runner shape, e.g. epyc-9554p-128: CPU model and online CPU count, picks bench.<shape>.toml over bench.toml
+  local model
+  model=$(LC_ALL=C lscpu | sed -n 's/^Model name: *//p' | head -1 | grep -o -i -E '(epyc|xeon)[^ ]* *[0-9a-z]+' | tr 'A-Z ' 'a-z-') || true
+  echo "${model:-unknown}-$(getconf _NPROCESSORS_ONLN)"
+}
+
+metrics() { # snapshot the validator's prometheus endpoint to $1, retried while it boots
+  for _ in $(seq 20); do curl -sf --max-time 2 http://127.0.0.1:7999/metrics > "$1" && return; sleep 0.5; done
+  rm -f "$1"; return 1
+}
+
 backtest() { # ledger, then run_ledger_backtest.sh args; COLD=1 reads the ledger from disk rather than page cache
   local ledger=$DUMP_DIR/$1
   if [[ -n ${COLD:-} ]]; then quiesce; else quiesce "$ledger"/shreds.pcapng.zst "$ledger"/snapshot-*.tar.zst "$ledger"/genesis.bin; fi
@@ -56,7 +67,10 @@ case $what in
     { time taskset -c "$cpuset" make -j"$cpus" firedancer > "$out.log" 2>&1 ; } 2> "$out.time"
     make -j"$(nproc)" firedancer-dev >> "$out.log" 2>&1
     cp "$(make --silent objdir)"/bin/{firedancer,firedancer-dev} "$bin/"
-    cp contrib/ci/bench/bench.toml "$BENCH_DIR/$side/"  # each side runs the config its checkout knows
+    # each side runs the config its checkout knows: bench.<shape>.toml if this runner shape has one
+    cfg=contrib/ci/bench/bench.$(shape).toml
+    [[ -f $cfg ]] || cfg=contrib/ci/bench/bench.toml
+    cp "$cfg" "$BENCH_DIR/$side/bench.toml"
     size -A -d "$bin/firedancer" > "$out.size"
     "$bin/firedancer-dev" mem --mainnet --json > "$out.mem.mainnet.json"
     "$bin/firedancer-dev" mem --testnet --json > "$out.mem.testnet.json"
@@ -82,11 +96,23 @@ case $what in
   epoch)    backtest "${BENCH_EPOCH_LEDGER:-mainnet-epoch-boundary-461376000}" -m 2000000 ;;  # whole ledger: crosses one epoch boundary
   bench)
     { cat "$BENCH_DIR/$side/bench.toml"; printf '[paths]\n    accounts = "%s"\n    shredb = "%s"\n' "$DUMP_DIR/accounts.db" "$SHREDB"; } > "$out.toml"
+    shape > "$out.shape"
     quiesce
     inplace
-    rm -f "$out.log"
+    rm -f "$out.log" "$out.m0" "$out.m1"
     sudo $BINDIR/bin/firedancer-dev bench --no-watch --duration 10 --config "$out.toml" \
-         --log-path "$out.log" > /dev/null 2>&1
+         --log-path "$out.log" > /dev/null 2>&1 &
+    pid=$!
+    # per-tile regimes over the steady part of the run: from the 4th bench slot, for 6 s
+    for _ in $(seq 300); do  # /proc, not kill -0: the bench runs as root
+      [[ -e /proc/$pid ]] || break
+      n=$(grep -c 'bench slot=' "$out.log" 2>/dev/null) || true
+      (( ${n:-0} >= 4 )) && break
+      sleep 0.2
+    done
+    if [[ -e /proc/$pid ]]; then metrics "$out.m0" && sleep 6 && metrics "$out.m1" || true; fi
+    wait $pid
+    python3 contrib/ci/bench/bench_tiles.py "$out.m0" "$out.m1" > "$out.tiles" 2>/dev/null || true
     ;;
   *) echo "bench.sh: unknown measurement $what" >&2; exit 1 ;;
 esac
