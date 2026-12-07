@@ -317,6 +317,7 @@ struct fd_snapin_tile {
   int   state;
   uint  full : 1;  /* loading a full snapshot? */
   ulong full_slot; /* slot of the full snapshot */
+  ulong load_slot; /* slot in the INIT message */
 
   /* Fast boot: tile 0 loads the stream, the other tiles load the full
      and incremental snapshots behind it. */
@@ -646,7 +647,7 @@ verify_epoch_rewards( fd_snapin_tile_t const *  ctx,
   return 0;
 }
 
-/* read_sysvar reads a sysvar account into ctx->staged.data.  Returns 1
+/* read_sysvar reads a sysvar account into ctx->writer.buf.  Returns 1
    if present, 0 if absent and optional, -1 if absent and required or
    not owned by the sysvar program. */
 
@@ -660,7 +661,7 @@ read_sysvar( fd_snapin_tile_t *      ctx,
   uchar owner[ 32UL ];
   int   source = fd_accdb_read_one_nocache( ctx->accdb, fork_id, sysvar->id->uc,
                                             lamports, &executable, owner,
-                                            ctx->staged.data, data_len );
+                                            ctx->writer.buf, data_len );
   if( source==FD_ACCDB_READ_ONE_NOCACHE_MISS ) {
     if( FD_UNLIKELY( sysvar->required ) ) {
       FD_LOG_WARNING(( "%s sysvar account was not present in the accounts database", sysvar->name ));
@@ -679,11 +680,13 @@ read_sysvar( fd_snapin_tile_t *      ctx,
 
 /* verify_sysvars reads the sysvar accounts back from the accounts
    database and checks they decode and satisfy the invariants replay
-   asserts at boot.  Call after all FINI acks.  Returns 0 on success,
-   -1 on failure. */
+   asserts at boot.  Call after all FINI acks, or for a stream once it
+   has caught up, with the writer flushed.  Returns 0 on success, -1 on
+   failure. */
 
 static int
 verify_sysvars( fd_snapin_tile_t * ctx ) {
+  FD_TEST( !ctx->writer.buf_used );
   fd_accdb_fork_id_t fork_id = ctx->full ? ctx->lead.accdb_full_fork_id
                                          : ctx->lead.accdb_incr_fork_id;
   fd_sysvar_cache_t * cache = fd_sysvar_cache_join( fd_sysvar_cache_new( ctx->lead.sysvar_cache ) );
@@ -700,7 +703,7 @@ verify_sysvars( fd_snapin_tile_t * ctx ) {
     if( !found ) continue;
 
     /* Same decode as fd_sysvar_cache_restore at boot */
-    fd_sysvar_cache_restore_one( cache, sysvar->id, lamports, ctx->staged.data, data_len );
+    fd_sysvar_cache_restore_one( cache, sysvar->id, lamports, ctx->writer.buf, data_len );
     ulong cached_sz;
     if( FD_UNLIKELY( !fd_sysvar_cache_data_query( cache, sysvar->id->uc, &cached_sz ) ) ) {
       FD_LOG_WARNING(( "%s sysvar account data is corrupt (data_len=%lu)", sysvar->name, data_len ));
@@ -718,7 +721,7 @@ verify_sysvars( fd_snapin_tile_t * ctx ) {
   ulong lamports;
   ulong data_len;
   if( FD_UNLIKELY( read_sysvar( ctx, fork_id, &slot_history, &lamports, &data_len )<0 ) ) return -1;
-  return verify_slot_deltas_with_slot_history( ctx, ctx->staged.data, data_len );
+  return verify_slot_deltas_with_slot_history( ctx, ctx->writer.buf, data_len );
 }
 
 /* verification of epoch stakes from manifest
@@ -1779,6 +1782,15 @@ handle_data_frag( fd_snapin_tile_t *  ctx,
       }
       case FD_SSPARSE_ADVANCE_MANIFEST:
       case FD_SSPARSE_ADVANCE_MANIFEST_DONE: {
+        /* No tile reads the manifests of the snapshots behind a fast
+           boot stream.  Check the slot in the manifest's path. */
+        if( FD_UNLIKELY( ctx->fast_boot.enabled && !ctx->fast_boot.stream &&
+                         result->manifest.slot!=ctx->load_slot ) ) {
+          FD_LOG_WARNING(( "snapshot manifest is for slot %lu, expected slot %lu", result->manifest.slot, ctx->load_slot ));
+          transition_malformed( ctx, stem );
+          return 0;
+        }
+
          /* Tile 0 only. */
         if( FD_LIKELY( !is_lead( ctx ) ) ) break;
 
@@ -2080,6 +2092,7 @@ handle_control_frag( fd_snapin_tile_t *  ctx,
       ctx->fast_boot.stream = !!msg->fast_boot_stream;
 
       if( sig==FD_SNAPSHOT_MSG_CTRL_INIT_FULL ) ctx->full_slot = msg->slot;
+      ctx->load_slot = msg->slot;
 
       reset_attempt_state( ctx );
 
@@ -2206,7 +2219,7 @@ handle_control_frag( fd_snapin_tile_t *  ctx,
         transition_malformed( ctx, stem );
         break;
       }
-      if( FD_UNLIKELY( writer_flush( ctx ) ) ) {
+      if( FD_UNLIKELY( writer_flush( ctx ) || verify_sysvars( ctx ) ) ) {
         transition_malformed( ctx, stem );
         break;
       }
@@ -2399,6 +2412,12 @@ after_credit( fd_snapin_tile_t *  ctx,
               int *               charge_busy ) {
   if( FD_LIKELY( !ctx->fast_boot.stream || ctx->lead.fast_boot.snapshot_finished || ctx->state!=FD_SNAPSHOT_STATE_PROCESSING ) ) return;
   if( FD_LIKELY( !ctx->lead.fast_boot.replay_started || !FD_VOLATILE_CONST( ctx->shmem->fast_boot.snapshots_done ) ) ) return;
+
+  if( FD_UNLIKELY( validate_capitalization( ctx ) ) ) {
+    FD_LOG_WARNING(( "the snapshots behind the fast boot stream do not match it" ));
+    transition_malformed( ctx, stem );
+    return;
+  }
 
   finish_load( ctx );
   ctx->lead.fast_boot.snapshot_finished = 1;

@@ -165,6 +165,9 @@ advance_tar( fd_ssparse_t *                ssparse,
   } else if( FD_LIKELY( !strncmp( hdr->name, "snapshots/status_cache", 22UL ) ) ) desired_state = FD_SSPARSE_STATE_STATUS_CACHE;
   else if( FD_LIKELY( !strncmp( hdr->name, "snapshots/", 10UL ) ) ) {
     desired_state = FD_SSPARSE_STATE_MANIFEST;
+    char name[ FD_TAR_NAME_SZ+1UL ];
+    fd_cstr_ncpy( name, hdr->name, sizeof(name) );
+    ssparse->slot = strtoul( name+10UL, NULL, 10 );
   } else {
     FD_LOG_WARNING(( "unexpected tar header name `%." FD_EXPAND_THEN_STRINGIFY(FD_TAR_NAME_SZ) "s`", hdr->name ));
     return FD_SSPARSE_ADVANCE_ERROR;
@@ -296,6 +299,7 @@ advance_manifest( fd_ssparse_t *                ssparse,
   result->bytes_consumed           = consume;
   result->manifest.data            = data;
   result->manifest.data_sz         = consume;
+  result->manifest.slot            = ssparse->slot;
 
   if( FD_LIKELY( ssparse->tar.file_bytes_consumed<ssparse->tar.file_bytes ) ) return FD_SSPARSE_ADVANCE_MANIFEST;
 
