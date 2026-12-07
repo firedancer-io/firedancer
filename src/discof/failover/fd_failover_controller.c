@@ -800,11 +800,23 @@ start_promotion( fd_failover_tile_ctx_t *   ctx,
   if( source==FD_FAILOVER_SOURCE_PEER ) {
     fd_failover_history_t const * received = &ctx->peer_history;
     fd_votor_hist_t hist;
-    if( FD_UNLIKELY( fd_votor_hist_de( received->state, received->sz, &hist ) ) ) { reject_promotion( ctx, FD_FAILOVER_REJECT_ADOPTION_FAILED, 1 ); return; }
+    if( FD_UNLIKELY( fd_votor_hist_de( received->state, received->sz, &hist ) ) ) {
+      LOG_CMD_STEP( ctx, "%s: the peer's vote history of %lu bytes does not decode", ctx->promotion.label, received->sz );
+      reject_promotion( ctx, FD_FAILOVER_REJECT_ADOPTION_FAILED, 1 );
+      return;
+    }
     /* A later empty takeover keeps these bounds even if this history is rejected. */
     ctx->peer_bound = max_slot( ctx->peer_bound, max_slot( hist.vote_bound, hist.last_leader_slot ) );
-    if( FD_UNLIKELY( !hist.rec_cnt ) ) { reject_promotion( ctx, FD_FAILOVER_REJECT_ADOPTION_FAILED, 1 ); return; }
-    if( FD_UNLIKELY( fd_votor_hist_tip( &hist )!=received->tip ) ) { reject_promotion( ctx, FD_FAILOVER_REJECT_ADOPTION_MISMATCH, 1 ); return; }
+    if( FD_UNLIKELY( !hist.rec_cnt ) ) {
+      LOG_CMD_STEP( ctx, "%s: the peer's vote history has no votes in it", ctx->promotion.label );
+      reject_promotion( ctx, FD_FAILOVER_REJECT_ADOPTION_FAILED, 1 );
+      return;
+    }
+    if( FD_UNLIKELY( fd_votor_hist_tip( &hist )!=received->tip ) ) {
+      LOG_CMD_STEP( ctx, "%s: the peer's vote history ends at slot %lu, but the peer reported its last vote at slot %lu", ctx->promotion.label, fd_votor_hist_tip( &hist ), received->tip );
+      reject_promotion( ctx, FD_FAILOVER_REJECT_ADOPTION_MISMATCH, 1 );
+      return;
+    }
     if( FD_UNLIKELY( !ctx->promotion.force && ctx->promotion.floor!=FD_FAILOVER_SLOT_NULL && received->tip<ctx->promotion.floor ) ) {
       LOG_CMD_STEP( ctx, "%s requires vote history through slot %lu, the peer's history ends at slot %lu", ctx->promotion.label, ctx->promotion.floor, received->tip );
       reject_promotion( ctx, FD_FAILOVER_REJECT_ADOPTION_FAILED, 0 );
