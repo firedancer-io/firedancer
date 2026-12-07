@@ -13,6 +13,7 @@
    in the gui_http_request callback. */
 
 #include <sys/socket.h> /* SOCK_CLOEXEC, SOCK_NONBLOCK needed for seccomp filter */
+#include <linux/falloc.h> /* FALLOC_FL_ZERO_RANGE, FALLOC_FL_KEEP_SIZE needed for seccomp filter */
 
 #include <linux/futex.h>
 #include "generated/fd_gui_tile_seccomp.h"
@@ -59,8 +60,13 @@ static ulong const gui_db_type_idx[ FD_GUI_HIST_CNT ] = {
   [ FD_GUI_HIST_TIMELINE_DAY     ] = FD_METRICS_ENUM_GUI_DB_TYPE_V_TIMELINE_DAY_IDX,
   [ FD_GUI_HIST_REPLAY_TXN       ] = FD_METRICS_ENUM_GUI_DB_TYPE_V_REPLAY_TXN_IDX,
   [ FD_GUI_HIST_TIMELINE_TILE_DAY ] = FD_METRICS_ENUM_GUI_DB_TYPE_V_TIMELINE_TILE_DAY_IDX,
-  [ FD_GUI_HIST_FEC_EVENTS ]        = FD_METRICS_ENUM_GUI_DB_TYPE_V_FEC_EVENTS_IDX,
+  [ FD_GUI_HIST_FEC_EVENTS       ] = FD_METRICS_ENUM_GUI_DB_TYPE_V_FEC_EVENTS_IDX,
   [ FD_GUI_HIST_FEC_EVENT_ARCHIVE ] = FD_METRICS_ENUM_GUI_DB_TYPE_V_FEC_EVENT_ARCHIVE_IDX,
+  [ FD_GUI_HIST_REPLAY_SLOT_STATE ] = FD_METRICS_ENUM_GUI_DB_TYPE_V_REPLAY_SLOT_STATE_IDX,
+  [ FD_GUI_HIST_TIMELINE_TILE_STATE_DAY ] = FD_METRICS_ENUM_GUI_DB_TYPE_V_TIMELINE_TILE_STATE_DAY_IDX,
+  [ FD_GUI_HIST_VOTES                   ] = FD_METRICS_ENUM_GUI_DB_TYPE_V_VOTES_IDX,
+  [ FD_GUI_HIST_VOTE_EVENTS             ] = FD_METRICS_ENUM_GUI_DB_TYPE_V_VOTE_EVENTS_IDX,
+  [ FD_GUI_HIST_REPLAY_LTHASH           ] = FD_METRICS_ENUM_GUI_DB_TYPE_V_REPLAY_LTHASH_IDX,
 };
 
 #define IN_KIND_PACK_EXECLE   ( 2UL)
@@ -82,6 +88,7 @@ static ulong const gui_db_type_idx[ FD_GUI_HIST_CNT ] = {
 #define IN_KIND_SNAPSV_OUT    (19UL) /* firedancer only */
 #define IN_KIND_DIAG          (20UL) /* firedancer only */
 #define IN_KIND_VOTOR_OUT     (21UL) /* firedancer only */
+#define IN_KIND_VOTOR_GUI     (22UL) /* firedancer only */
 
 FD_IMPORT_BINARY( firedancer_svg, "book/public/fire.svg" );
 
@@ -92,17 +99,35 @@ FD_IMPORT_BINARY( firedancer_svg, "book/public/fire.svg" );
 /* Minimum time between accepted websocket upgrades */
 #define FD_GUI_WS_UPGRADE_INTERVAL_NANOS (250L*1000L*1000L)
 
-#define FD_GUI_TIMELINE_RAW_RESPONSE_MAX (32UL<<20)
+#define FD_GUI_TIMELINE_RAW_RESPONSE_MAX (40UL<<20)
+/* Per-row JSON bounds incl. commas: Meta 355 B, Revenue 176 B. */
+FD_STATIC_ASSERT( FD_GUI_TIMELINE_QUERY_TXN_MAX*480UL+4096UL<=FD_GUI_TIMELINE_RAW_RESPONSE_MAX, txn_response_bound );
+/* query_tile_states: <=24 B/state (with Idle) + per-lane segment bytes
+   (txn 76 B, slot 44 B, lthash 48 B). */
+FD_STATIC_ASSERT( (2UL*FD_GUI_TIMELINE_QUERY_STATE_ENTRY_MAX+FD_GUI_TILE_STATE_POS_CNT)*24UL +
+                  2UL*FD_GUI_TIMELINE_QUERY_TXN_MAX*76UL + FD_GUI_TIMELINE_QUERY_SLOT_STATE_MAX*44UL +
+                  FD_GUI_TIMELINE_QUERY_LTHASH_MAX*48UL +
+                  4096UL<=FD_GUI_TIMELINE_RAW_RESPONSE_MAX, tile_states_response_bound );
 FD_STATIC_ASSERT( FD_GUI_TIMELINE_QUERY_SHRED_MAX*56UL+4096UL<=FD_GUI_TIMELINE_RAW_RESPONSE_MAX, shred_response_bound );
+/* query_slots: slot_delta 21, two ts delta strings 22, shred_cnt 11,
+   skipped and mine 21 each, three fee strings 23 = 187 bytes. */
+FD_STATIC_ASSERT( FD_GUI_TIMELINE_QUERY_SLOT_MAX*192UL+4096UL<=FD_GUI_TIMELINE_RAW_RESPONSE_MAX, slot_response_bound );
+/* query_votes: per row slot_delta 21, event 3, event_ts_delta string 22,
+   stake and cumulative_stake strings 23 each, bytes including commas. */
+FD_STATIC_ASSERT( FD_GUI_TIMELINE_QUERY_VOTE_MAX*92UL+4096UL<=FD_GUI_TIMELINE_RAW_RESPONSE_MAX, vote_response_bound );
 /* Agg shreds has five numeric arrays: four counts and slot_duration.
    Agg txn has four numeric arrays.  Agg revenue has three ulong-string
    arrays.  With commas, these use at most 5*21=105, 4*21=84 and
-   3*23=69 bytes for each bucket.  All are in the shared 512-byte
-   budget. */
+   3*23=69 bytes for each bucket.  Agg votes has three latency lines
+   of an ns average and two stake fractions of at most 7 bytes, at most
+   3*21+2*7=77 bytes for each bucket.  All are in the shared 512-byte
+   budget.  Agg cpu and tile states are per tile: cpu at most 256 tiles
+   of 4 bytes per bucket, tile states 11 us values of at most 12 bytes
+   (a 12h bucket is 11 digits) per cell, plus brackets. */
 FD_STATIC_ASSERT( FD_GUI_TIMELINE_QUERY_MAX_BUCKETS*512UL+4096UL<=FD_GUI_TIMELINE_RAW_RESPONSE_MAX, agg_response_bound );
-/* Agg cpu is per tile: at most FD_TOPO_MAX_TILES arrays of 5 bytes
-   ("null," or "250,") per bucket, plus brackets. */
-FD_STATIC_ASSERT( FD_TOPO_MAX_TILES*(FD_GUI_TIMELINE_QUERY_MAX_BUCKETS*5UL+4UL)+4096UL<=FD_GUI_TIMELINE_RAW_RESPONSE_MAX, agg_cpu_response_bound );
+FD_STATIC_ASSERT( FD_GUI_TILE_STATE_POS_CNT*FD_GUI_TIMELINE_QUERY_MAX_BUCKETS*(FD_GUI_TILE_STATE_CNT*12UL+3UL)+FD_GUI_TILE_STATE_POS_CNT*64UL+4096UL<=
+                  FD_GUI_TIMELINE_RAW_RESPONSE_MAX, agg_tile_states_response_bound );
+FD_STATIC_ASSERT( FD_EXECRP_LTHASH_BATCH_MAX<=UCHAR_MAX, lthash_cnt_fits );
 FD_STATIC_ASSERT( 2UL*FD_GUI_TIMELINE_RAW_RESPONSE_MAX+(FD_GUI_TIMELINE_RAW_RESPONSE_MAX>>8)<FD_GUI_HTTP_MIN_SEND_BUFFER_SZ,
                   compressed_response_bound );
 
@@ -223,12 +248,23 @@ scratch_footprint( fd_topo_tile_t const * tile ) {
   ulong http_fp = fd_http_server_footprint( http_param );
   if( FD_UNLIKELY( !http_fp ) ) FD_LOG_ERR(( "Invalid [tiles.gui] config parameters" ));
 
+  ulong store_bytes = tile->gui.db_size_gib<=(ULONG_MAX>>30) ? (tile->gui.db_size_gib<<30) : 0UL;
+  ulong store_fp    = fd_gui_hist_store_footprint( store_bytes, tile->gui.tile_cnt );
+  if( FD_UNLIKELY( !store_fp ) ) {
+    fd_gui_store_desc_t descs[ FD_GUI_HIST_CNT ];
+    ulong min_bytes = fd_gui_store_min_size( FD_GUI_HIST_CNT, fd_gui_hist_db_descs( descs, 0UL, tile->gui.tile_cnt ) );
+    ulong min_gib   = (min_bytes + (1UL<<30) - 1UL) >> 30;
+    ulong min_mib   = (min_bytes + (1UL<<20) - 1UL) >> 20;
+    FD_LOG_ERR(( "invalid [tiles.gui.db_size_gib]: %lu GiB is too small for %lu tiles (minimum is %lu GiB / %lu MiB)",
+                 tile->gui.db_size_gib, tile->gui.tile_cnt, min_gib, min_mib ));
+  }
+
   ulong l = FD_LAYOUT_INIT;
   l = FD_LAYOUT_APPEND( l, alignof( fd_gui_ctx_t ), sizeof( fd_gui_ctx_t ) );
   l = FD_LAYOUT_APPEND( l, fd_http_server_align(),  http_fp );
   l = FD_LAYOUT_APPEND( l, fd_gui_peers_align(),    fd_gui_peers_footprint( http_param.max_ws_connection_cnt ) );
   l = FD_LAYOUT_APPEND( l, fd_gui_align(),          fd_gui_footprint( tile->gui.tile_cnt, tile->gui.max_live_slots, tile->gui.max_txn_per_slot ) );
-  l = FD_LAYOUT_APPEND( l, fd_gui_store_align(),    fd_gui_hist_store_footprint( tile->gui.db_size_gib<<30 ) );
+  l = FD_LAYOUT_APPEND( l, fd_gui_store_align(),    store_fp );
   l = FD_LAYOUT_APPEND( l, alignof( int ),          http_param.max_ws_connection_cnt*sizeof( int ) );
   return FD_LAYOUT_FINI( l, scratch_align() );
 }
@@ -374,7 +410,8 @@ before_frag( fd_gui_ctx_t * ctx,
              ulong          sig ) {
   (void)seq;
 
-  if( FD_LIKELY( ctx->in_kind[ in_idx ]==IN_KIND_EXECRP_REPLAY && sig>>32!=FD_EXECRP_TT_TXN_EXEC ) ) return 1;
+  if( FD_LIKELY( ctx->in_kind[ in_idx ]==IN_KIND_EXECRP_REPLAY && sig>>32!=FD_EXECRP_TT_TXN_EXEC &&
+                 sig>>32!=FD_EXECRP_TT_LTHASH_SUB && sig>>32!=FD_EXECRP_TT_LTHASH_ADD ) ) return 1;
 
   if( FD_LIKELY( ctx->in_kind[ in_idx ]==IN_KIND_GOSSIP_OUT &&
                  (sig==FD_GOSSIP_UPDATE_TAG_WFS_DONE || sig==FD_GOSSIP_UPDATE_TAG_PEER_SATURATED) ) ) return 1;
@@ -410,7 +447,8 @@ during_frag( fd_gui_ctx_t * ctx,
     if( FD_LIKELY( sig!=REPLAY_SIG_SLOT_COMPLETED &&
                    sig!=REPLAY_SIG_BECAME_LEADER  &&
                    sig!=REPLAY_SIG_ROOT_ADVANCED  &&
-                   sig!=REPLAY_SIG_TXN_EXECUTED ) ) return;
+                   sig!=REPLAY_SIG_TXN_EXECUTED &&
+                   sig!=REPLAY_SIG_SLOT_STATES ) ) return;
   }
 
   if( FD_UNLIKELY( (sz>0UL && (chunk<ctx->in[ in_idx ].chunk0 || chunk>ctx->in[ in_idx ].wmark)) || sz>ctx->in[ in_idx ].mtu ) )
@@ -481,6 +519,11 @@ after_frag( fd_gui_ctx_t *      ctx,
         long tsorig_ns = fd_clock_tile_tickcomp_to_wallclock( ctx->clock, tsorig );
         long tspub_ns  = fd_clock_tile_tickcomp_to_wallclock( ctx->clock, tspub  );
         fd_gui_handle_exec_txn_done( ctx->gui, msg->txn_exec->slot, msg->txn_exec->start_shred_idx, msg->txn_exec->end_shred_idx, tsorig_ns, tspub_ns, fd_clock_tile_now( ctx->clock ) );
+      } else {
+        fd_execrp_task_done_msg_t const * msg = (fd_execrp_task_done_msg_t const *)src;
+        int kind = sig>>32==FD_EXECRP_TT_LTHASH_SUB ? FD_GUI_LTHASH_KIND_SUB : FD_GUI_LTHASH_KIND_ADD;
+        fd_gui_handle_lthash_done( ctx->gui, sig&0xFFFFFFFFUL, kind, msg->lthash->slot, msg->lthash->cnt,
+                                   msg->lthash->tick_start, msg->lthash->tick_end, fd_clock_tile_now( ctx->clock ) );
       }
 
       break;
@@ -490,9 +533,12 @@ after_frag( fd_gui_ctx_t *      ctx,
 
       fd_votor_msg_t const * msg = &ctx->parsed.votor_out;
 
+      long now      = fd_clock_tile_now( ctx->clock );
+      long tspub_ns = fd_clock_tile_tickcomp_to_wallclock( ctx->clock, tspub );
       switch( sig ) {
         case FD_VOTOR_SIG_CERTED: {
           fd_votor_certed_t const * certed = &msg->certed;
+          if( FD_LIKELY( certed->kind<=FD_CERT_KIND_SKIP ) ) fd_gui_handle_vote_event( ctx->gui, certed->slot, FD_GUI_VOTE_EVENT_CERT+(uint)certed->kind, tspub_ns, now );
           switch( certed->kind ) {
             case FD_CERT_KIND_FINAL:          fd_gui_handle_ag_finalized( ctx->gui, certed->slot, &certed->block_id, FD_GUI_AG_FINAL_SLOW     ); break;
             case FD_CERT_KIND_FAST_FINAL:     fd_gui_handle_ag_finalized( ctx->gui, certed->slot, &certed->block_id, FD_GUI_AG_FINAL_FAST     ); break;
@@ -503,9 +549,15 @@ after_frag( fd_gui_ctx_t *      ctx,
           }
           break;
         }
-        case FD_VOTOR_SIG_LEADER: fd_gui_handle_ag_leader( ctx->gui, msg->leader.parent_slot ); break;
-        default:                  break;
+        case FD_VOTOR_SIG_LEADER:       fd_gui_handle_ag_leader( ctx->gui, msg->leader.parent_slot ); break;
+        case FD_VOTOR_SIG_PARENT_READY: fd_gui_handle_vote_event( ctx->gui, msg->parent_ready.slot, FD_GUI_VOTE_EVENT_PARENT_READY, tspub_ns, now ); break;
+        default:                        break;
       }
+      break;
+    }
+    case IN_KIND_VOTOR_GUI: {
+      if( FD_UNLIKELY( !sz || sz>FD_VOTOR_GUI_MTU || sz%sizeof(fd_votor_gui_rec_t) ) ) FD_LOG_ERR(( "invalid votor_gui message size %lu", sz ));
+      fd_gui_handle_votor_gui( ctx->gui, (fd_votor_gui_rec_t const *)src, sz/sizeof(fd_votor_gui_rec_t), fd_clock_tile_now( ctx->clock ) );
       break;
     }
     case IN_KIND_REPLAY_OUT: {
@@ -523,6 +575,9 @@ after_frag( fd_gui_ctx_t *      ctx,
       } else if( FD_LIKELY( sig==REPLAY_SIG_TXN_EXECUTED ) ) {
         if( FD_UNLIKELY( sz!=sizeof(fd_replay_txn_executed_t) ) ) FD_LOG_ERR(( "invalid replay transaction message size %lu", sz ));
         fd_gui_handle_replay_txn( ctx->gui, (fd_replay_txn_executed_t const *)src, fd_clock_tile_now( ctx->clock ) );
+      } else if( FD_LIKELY( sig==REPLAY_SIG_SLOT_STATES ) ) {
+        if( FD_UNLIKELY( sz!=sizeof(fd_replay_slot_states_t) ) ) FD_LOG_ERR(( "invalid replay slot states message size %lu", sz ));
+        fd_gui_handle_replay_slot_states( ctx->gui, (fd_replay_slot_states_t const *)src, fd_clock_tile_now( ctx->clock ) );
       } else {
         return;
       }
@@ -720,11 +775,13 @@ gui_http_request( fd_http_server_request_t const * request ) {
                      !strcmp( request->path, "/leaderSchedule" ) ||
                      !strcmp( request->path, "/gossip") ||
                      !strcmp( request->path, "/accounts") ||
+                     !strcmp( request->path, "/replay") ||
                      !strncmp( request->path, "/?", strlen("/?") ) ||
                      !strncmp( request->path, "/slotDetails?", strlen("/slotDetails?") ) ||
                      !strncmp( request->path, "/leaderSchedule?", strlen("/leaderSchedule?") ) ||
                      !strncmp( request->path, "/gossip?", strlen("/gossip?") ) ||
-                     !strncmp( request->path, "/accounts?", strlen("/accounts?") );
+                     !strncmp( request->path, "/accounts?", strlen("/accounts?") ) ||
+                     !strncmp( request->path, "/replay?", strlen("/replay?") );
 
   for( fd_http_static_file_t const * f = STATIC_FILES; f->name; f++ ) {
     if( !strcmp( request->path, f->name ) ||
@@ -867,7 +924,7 @@ privileged_init( fd_topo_t const *      topo,
   fd_http_server_t * _gui = FD_SCRATCH_ALLOC_APPEND( l, fd_http_server_align(), fd_http_server_footprint( http_param ) );
                      FD_SCRATCH_ALLOC_APPEND( l, fd_gui_peers_align(),    fd_gui_peers_footprint( http_param.max_ws_connection_cnt ) );
                      FD_SCRATCH_ALLOC_APPEND( l, fd_gui_align(),          fd_gui_footprint( tile->gui.tile_cnt, tile->gui.max_live_slots, tile->gui.max_txn_per_slot ) );
-  void * _db       = FD_SCRATCH_ALLOC_APPEND( l, fd_gui_store_align(),       fd_gui_hist_store_footprint( tile->gui.db_size_gib<<30 ) );
+  void * _db       = FD_SCRATCH_ALLOC_APPEND( l, fd_gui_store_align(),       fd_gui_hist_store_footprint( tile->gui.db_size_gib<<30, tile->gui.tile_cnt ) );
 
   fd_http_server_callbacks_t gui_callbacks = {
     .request    = gui_http_request,
@@ -883,7 +940,7 @@ privileged_init( fd_topo_t const *      topo,
 
   FD_LOG_NOTICE(( "gui server listening at %shttp://" FD_IP4_ADDR_FMT ":%u%s", fd_log_style_bold(), FD_IP4_ADDR_FMT_ARGS( tile->gui.listen_addr ), tile->gui.listen_port, fd_log_style_normal() ));
 
-  ctx->db = fd_gui_store_join( fd_gui_hist_store_new( _db, tile->gui.gui_database_path, tile->gui.db_size_gib<<30, ctx->seed ) );
+  ctx->db = fd_gui_store_join( fd_gui_hist_store_new( _db, tile->gui.gui_database_path, tile->gui.db_size_gib<<30, tile->gui.tile_cnt, ctx->seed ) );
   if( FD_UNLIKELY( !ctx->db ) ) FD_LOG_ERR(( "fd_gui_hist_store_new(%s) failed; gui tile cannot start", tile->gui.gui_database_path ));
 
   if( FD_UNLIKELY( !strcmp( tile->gui.identity_key_path, "" ) ) )
@@ -948,7 +1005,7 @@ unprivileged_init( fd_topo_t const *      topo,
                        FD_SCRATCH_ALLOC_APPEND( l, fd_http_server_align(),  fd_http_server_footprint( http_param )                    );
   void * _peers      = FD_SCRATCH_ALLOC_APPEND( l, fd_gui_peers_align(),    fd_gui_peers_footprint( http_param.max_ws_connection_cnt) );
   void * _gui        = FD_SCRATCH_ALLOC_APPEND( l, fd_gui_align(),          fd_gui_footprint( tile->gui.tile_cnt, tile->gui.max_live_slots, tile->gui.max_txn_per_slot ) );
-                       FD_SCRATCH_ALLOC_APPEND( l, fd_gui_store_align(),       fd_gui_hist_store_footprint( tile->gui.db_size_gib<<30 ) );
+                       FD_SCRATCH_ALLOC_APPEND( l, fd_gui_store_align(),       fd_gui_hist_store_footprint( tile->gui.db_size_gib<<30, tile->gui.tile_cnt ) );
   int * _epoch_pending = FD_SCRATCH_ALLOC_APPEND( l, alignof( int ),          http_param.max_ws_connection_cnt*sizeof( int ) );
 
   fd_http_static_file_t const * index_html = index_html_etag_init( ctx );
@@ -1057,6 +1114,7 @@ unprivileged_init( fd_topo_t const *      topo,
     else if( FD_LIKELY( !strcmp( link->name, "bundle_status"  ) ) ) ctx->in_kind[ i ] = IN_KIND_BUNDLE;
     else if( FD_LIKELY( !strcmp( link->name, "diag_gui"       ) ) ) ctx->in_kind[ i ] = IN_KIND_DIAG;
     else if( FD_LIKELY( !strcmp( link->name, "votor_out"      ) ) ) ctx->in_kind[ i ] = IN_KIND_VOTOR_OUT;
+    else if( FD_LIKELY( !strcmp( link->name, "votor_gui"      ) ) ) ctx->in_kind[ i ] = IN_KIND_VOTOR_GUI;
     else FD_LOG_ERR(( "gui tile has unexpected input link %lu %s", i, link->name ));
 
     if( FD_LIKELY( !strcmp( link->name, "execle_poh" ) ) ) {

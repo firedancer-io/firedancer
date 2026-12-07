@@ -49,6 +49,10 @@
 #include <sys/socket.h>
 #include <netdb.h>
 
+/* Minimum depth of each net_shred link after scaling
+   net.ingress_buffer_size by 1/shred_tile_cnt. */
+#define FD_NET_SHRED_DEPTH_MIN (4096UL)
+
 extern fd_topo_obj_callbacks_t * CALLBACKS[];
 extern fd_topo_run_tile_t *      TILES[];
 
@@ -400,6 +404,7 @@ fd_topo_initialize( config_t * config ) {
   fd_topob_wksp( topo, "metric_in"    );
   if( FD_LIKELY( config->tiles.gui.enabled ) ) fd_topob_wksp( topo, "diag_gui" );
   if( FD_LIKELY( config->tiles.gui.enabled ) ) fd_topob_wksp( topo, "gossip_gui" );
+  if( FD_LIKELY( config->tiles.gui.enabled ) ) fd_topob_wksp( topo, "votor_gui"  );
 
   fd_topob_wksp( topo, "net_gossip"   );
   fd_topob_wksp( topo, "net_shred"    );
@@ -666,7 +671,6 @@ fd_topo_initialize( config_t * config ) {
   fd_topos_net_tiles( topo, net_tile_cnt, &config->net, config->tiles.netlink.max_routes, config->tiles.netlink.max_peer_routes, config->tiles.netlink.max_neighbors, tile_to_cpu );
 
   FOR(net_tile_cnt) fd_topos_net_rx_link( topo, "net_gossvf", i, config->net.ingress_buffer_size );
-  FOR(net_tile_cnt) fd_topos_net_rx_link( topo, "net_shred",  i, config->net.ingress_buffer_size );
   if( rserve_enabled ) FOR(net_tile_cnt) fd_topos_net_rx_link( topo, "net_rserve", i, config->net.ingress_buffer_size );
   if( leader_enabled ) FOR(net_tile_cnt) fd_topos_net_rx_link( topo, "net_quic",   i, config->net.ingress_buffer_size );
 
@@ -733,11 +737,20 @@ fd_topo_initialize( config_t * config ) {
 
   fd_topo_tile_t * admin_tile = fd_topob_tile( topo, "admin", "admin", "metric_in", tile_to_cpu[ topo->tile_cnt ], 0, 0, 0 );
 
+  /* Each net tile has one net_shred link per shred tile. the
+     frags will be uniformly distributed across the shred tiles
+     so we e can safely scale the depth of the net_shred link by
+     1/shred_tile_cnt. */
+  ulong ingress_depth   = config->net.ingress_buffer_size;
+  ulong net_shred_depth = fd_ulong_pow2_up( (ingress_depth+shred_tile_cnt-1UL)/shred_tile_cnt );
+  net_shred_depth       = fd_ulong_max( net_shred_depth, FD_NET_SHRED_DEPTH_MIN );
+  net_shred_depth       = fd_ulong_min( net_shred_depth, ingress_depth );
+  FOR(net_tile_cnt) for( ulong k=0UL; k<shred_tile_cnt; k++ )
+                      fd_topos_net_shred_rx_link( topo, i, k, "metric_in", net_shred_depth );
+
   /*                                        topo, tile_name, tile_kind_id, fseq_wksp,   link_name,       link_kind_id, reliable,            polled */
   FOR(gossvf_tile_cnt) for( ulong j=0UL; j<net_tile_cnt; j++ )
                       fd_topob_tile_in(     topo, "gossvf",  i,            "metric_in", "net_gossvf",    j,            FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED ); /* No reliable consumers of networking fragments, may be dropped or overrun */
-  FOR(shred_tile_cnt) for( ulong j=0UL; j<net_tile_cnt; j++ )
-                      fd_topob_tile_in (    topo, "shred",   i,            "metric_in", "net_shred",     j,            FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED ); /* No reliable consumers of networking fragments, may be dropped or overrun */
   FOR(shred_tile_cnt) fd_topob_tile_in(     topo, "repair",  0UL,          "metric_in", "shred_repair",  i,            FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED ); /* Repair pings and metadata responses are retried, may be dropped or overrun */
   /**/                fd_topob_tile_out(    topo, "repair",  0UL,                       "repair_net",    0UL                                                );
   FOR(quic_tile_cnt) for( ulong j=0UL; j<net_tile_cnt; j++ )
@@ -911,7 +924,7 @@ fd_topo_initialize( config_t * config ) {
       /* TODO: This needs to be reliable, else we could miss shreds that
          are required to replay the chain, but we can't change it yet as
          the XDP tile does not support reliable consumers. */
-      FOR(net_tile_cnt) fd_topob_tile_in(  topo, "event", 0UL, "metric_in", "net_shred", i, FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED );
+      FOR(net_tile_cnt*shred_tile_cnt) fd_topob_tile_in(  topo, "event", 0UL, "metric_in", "net_shred", i, FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED );
     }
 
     if( FD_UNLIKELY( config->development.event.report_transactions && leader_enabled ) ) {
@@ -1228,7 +1241,10 @@ fd_topo_initialize( config_t * config ) {
   /**/               fd_topob_tile_in (   topo, "repair", 0UL,          "metric_in", "votor_out",     0UL,          FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED   ); /* certified blocks to repair */
   /**/               fd_topob_tile_in (   topo, "replay", 0UL,          "metric_in", "votor_out",     0UL,          FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED   );
   if( config->tiles.gui.enabled ) {
+    /**/             fd_topob_link(       topo, "votor_gui",     "votor_gui",     1024UL,                                   FD_VOTOR_GUI_MTU,                              1UL );
+    /**/             fd_topob_tile_out(   topo, "votor",  0UL,                       "votor_gui",     0UL                                                  );
     /**/             fd_topob_tile_in (   topo, "gui",    0UL,          "metric_in", "votor_out",     0UL,          FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED   );
+    /**/             fd_topob_tile_in (   topo, "gui",    0UL,          "metric_in", "votor_gui",     0UL,          FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED   ); /* vote activity for the Votes track */
   }
   if( rpc_enabled ) {
     /**/             fd_topob_tile_in (   topo, "rpc",    0UL,          "metric_in", "votor_out",     0UL,          FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED   );

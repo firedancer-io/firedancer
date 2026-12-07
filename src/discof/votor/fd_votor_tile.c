@@ -249,6 +249,29 @@ typedef struct known_key known_key_t;
 #define SORT_BEFORE(a,b) ((a).stake>(b).stake||((a).stake==(b).stake&&memcmp((a).bls,(b).bls,FD_BLS_PUB_COMPRESSED_SZ)<0))
 #include "../../util/tmpl/fd_sort.c"
 
+struct fd_votor_out_ctx {
+  ulong  idx;
+  void * mem;
+  ulong  chunk0;
+  ulong  wmark;
+  ulong  chunk;
+};
+typedef struct fd_votor_out_ctx fd_votor_out_ctx_t;
+
+static fd_votor_out_ctx_t
+votor_out_link( fd_topo_t const *      topo,
+                fd_topo_tile_t const * tile,
+                ulong                  out_idx ) {
+  fd_topo_link_t const * link = &topo->links[ tile->out_link_id[ out_idx ] ];
+  fd_votor_out_ctx_t out = {0};
+  out.idx    = out_idx;
+  out.mem    = topo->workspaces[ topo->objs[ link->dcache_obj_id ].wksp_id ].wksp;
+  out.chunk0 = fd_dcache_compact_chunk0( out.mem, link->dcache );
+  out.wmark  = fd_dcache_compact_wmark ( out.mem, link->dcache, link->mtu );
+  out.chunk  = out.chunk0;
+  return out;
+}
+
 struct fd_votor_tile {
 
   /* Signing */
@@ -360,6 +383,16 @@ struct fd_votor_tile {
 
   fd_stem_context_t * stem; /* for publishing from the quic callbacks */
 
+  /* votor_gui, optional (NULL gui.out.mem when the GUI is disabled).
+     Records are batched in gui.rec and published by gui_publish. */
+
+  struct {
+    fd_votor_out_ctx_t out;
+    ulong              rec_cnt;
+    long               rec_ts;  /* fd_clock_tile_now when rec[0] was buffered */
+    fd_votor_gui_rec_t rec[ FD_VOTOR_GUI_REC_MAX ];
+  } gui;
+
   /* Scratch */
 
   struct {
@@ -426,6 +459,44 @@ struct fd_votor_tile {
   ulong  adopt_req_sz;
 };
 typedef struct fd_votor_tile fd_votor_tile_t;
+
+#define GUI_MSG_MAX (QUIC_DGRAM_BURST+REWARD_VOTE_MAX+4UL)
+FD_STATIC_ASSERT( 2UL*GUI_MSG_MAX<=FD_VOTOR_GUI_REC_MAX, gui_rec_max );
+
+static void
+gui_msg( fd_votor_tile_t * ctx,
+         uchar             kind,
+         uchar             sub,
+         ulong             slot,
+         ushort            rank,
+         long              ts_ns ) {
+  if( FD_LIKELY( !ctx->gui.out.mem ) ) return;
+  if( FD_UNLIKELY( ctx->gui.rec_cnt==FD_VOTOR_GUI_REC_MAX ) ) return;
+  fd_epoch_info_t const * epoch_info = fd_ptr_if( slot>=ctx->next_epoch_slot, ctx->next_epoch_info, fd_ptr_if( slot>=ctx->curr_epoch_slot, ctx->curr_epoch_info, ctx->prev_epoch_info ) );
+  if( FD_UNLIKELY( !ctx->gui.rec_cnt ) ) ctx->gui.rec_ts = ts_ns;
+  ctx->gui.rec[ ctx->gui.rec_cnt++ ] = (fd_votor_gui_rec_t){
+    .slot        = slot,
+    .ts_ns       = ts_ns,
+    .stake       = epoch_info && rank<epoch_info->validator_cnt ? epoch_info->validators[ rank ].stake : 0UL,
+    .total_stake = epoch_info ? epoch_info->total_stake : 0UL,
+    .rank        = rank,
+    .kind        = kind,
+    .sub         = sub
+  };
+}
+
+static void
+gui_publish( fd_votor_tile_t *   ctx,
+             fd_stem_context_t * stem,
+             long                now ) {
+  if( FD_LIKELY( !ctx->gui.rec_cnt ) ) return;
+  if( FD_LIKELY( ctx->gui.rec_cnt<FD_VOTOR_GUI_REC_MAX/2UL && now<ctx->gui.rec_ts+FD_VOTOR_GUI_FLUSH_NS ) ) return;
+  ulong sz = ctx->gui.rec_cnt*sizeof(fd_votor_gui_rec_t);
+  fd_memcpy( fd_chunk_to_laddr( ctx->gui.out.mem, ctx->gui.out.chunk ), ctx->gui.rec, sz );
+  fd_stem_publish( stem, ctx->gui.out.idx, 0UL, ctx->gui.out.chunk, sz, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ), fd_frag_meta_ts_comp( fd_tickcount() ) );
+  ctx->gui.out.chunk = fd_dcache_compact_next( ctx->gui.out.chunk, sz, ctx->gui.out.chunk0, ctx->gui.out.wmark );
+  ctx->gui.rec_cnt   = 0UL;
+}
 
 static void
 report_alpenglow_vote( fd_votor_tile_t * ctx,
@@ -811,6 +882,7 @@ quic_client_ack_range( fd_quic_conn_t * conn,
       if( FD_LIKELY(    rv->pkt_num[ j ]<pkt_num_lo
                      || rv->pkt_num[ j ]>pkt_num_hi ) ) continue;
       report_alpenglow_vote( ctx, NULL, &rv->vote, (uchar)( FD_VOTE_SERDE_TAG_NOTAR+rv->vote.kind ), FD_EVENT_ALPENGLOW_VOTE_PROCESSING_RESULT_ACCEPTED, 0, FD_EVENT_ALPENGLOW_VOTE_REASON_REWARD_ACKED, 0L, 0L, NULL );
+      gui_msg( ctx, FD_VOTOR_GUI_REC_KIND_VOTE_ACK, (uchar)rv->vote.kind, rv->slot, fd_vote_rank( &rv->vote ), fd_clock_tile_now( ctx->clock ) );
       rv->slot = ULONG_MAX;
       break;
     }
@@ -933,6 +1005,7 @@ quic_server_datagram_rx( fd_quic_conn_t * conn,
       FD_LOG_CRIT(( "unhandled kind" ));
     }
     report_alpenglow_vote( ctx, conn, vote, kind, result, quorum_reached, FD_EVENT_ALPENGLOW_VOTE_REASON_NOT_OUR_VOTE, aggregation_start_time, 0L, NULL );
+    if( FD_LIKELY( err==FD_VOTOR_POOL_SUCCESS && !fd_bls_set_test( ctx->scratch.bad, rank ) ) ) gui_msg( ctx, FD_VOTOR_GUI_REC_KIND_VOTE, (uchar)ctx->scratch.vote.kind, vote_slot, rank, aggregation_start_time );
     if( FD_UNLIKELY( !fd_bls_set_is_null( ctx->scratch.bad ) ) ) ban_bad_ranks( ctx, ctx->scratch.bad, vote_slot );
     reward_cert_t * rc = &ctx->reward_certs[ vote_slot%FD_VOTOR_SLOTS_PER_WINDOW ];
     if( FD_UNLIKELY( err==FD_VOTOR_POOL_SUCCESS && rc->slot==vote_slot && ( vote->kind==FD_VOTE_KIND_NOTAR || vote->kind==FD_VOTE_KIND_SKIP ) ) ) rc->dirty = 1;
@@ -2226,6 +2299,7 @@ next_deadline( fd_votor_tile_t * ctx ) {
       if( FD_LIKELY( rc->dirty ) ) next = fd_long_min( next, rc->publish_ts+REWARD_REPUBLISH_NS );
     }
   }
+  if( FD_UNLIKELY( ctx->gui.rec_cnt ) ) next = fd_long_min( next, ctx->gui.rec_ts+FD_VOTOR_GUI_FLUSH_NS );
   return next==LONG_MAX ? LONG_MAX : fd_clock_tile_wallclock_to_tickcount( ctx->clock, next );
 }
 
@@ -2379,6 +2453,9 @@ after_credit( fd_votor_tile_t *   ctx,
   *charge_busy = fd_quic_service( ctx->quic_client, now ) | fd_quic_service( ctx->quic_server, now );
   for( ulong i=0UL; i<ctx->net_tx_cnt; i++ ) fd_stem_publish( stem, OUT_IDX_NET, ctx->net_tx[ i ].sig, ctx->net_tx[ i ].chunk, ctx->net_tx[ i ].sz, fd_frag_meta_ctl( 0UL, 1, 1, 0 ), 0L, 0L );
   ctx->net_tx_cnt = 0UL;
+
+  /* Publish batched votor_gui records */
+  gui_publish( ctx, stem, now );
 
   /* Not initialized. */
 
@@ -2654,6 +2731,8 @@ after_credit( fd_votor_tile_t *   ctx,
         FD_LOG_CRIT(( "unhandled kind" ));
       }
       report_alpenglow_vote( ctx, NULL, &ctx->scratch.vote, ctx->scratch.ser[ 1 ], result, quorum_reached, FD_EVENT_ALPENGLOW_VOTE_REASON_BLOCK_REPLAYED+reason, aggregation_start_time, broadcast_start_time, leader );
+      /**/                                    gui_msg( ctx, FD_VOTOR_GUI_REC_KIND_VOTE_CAST, (uchar)kind, vote_slot, (ushort)rank, broadcast_start_time   );
+      if( FD_LIKELY( err==FD_VOTOR_POOL_SUCCESS ) ) gui_msg( ctx, FD_VOTOR_GUI_REC_KIND_VOTE,      (uchar)kind, vote_slot, (ushort)rank, aggregation_start_time );
       if( FD_UNLIKELY( leader && ( !leader->tx_conn || leader->tx_conn->state!=FD_QUIC_CONN_STATE_ACTIVE ) ) ) report_alpenglow_vote( ctx, NULL, &ctx->scratch.vote, ctx->scratch.ser[ 1 ], result, 0, FD_EVENT_ALPENGLOW_VOTE_REASON_REWARD_NO_CONNECTION, 0L, 0L, leader );
     }
     if( FD_UNLIKELY( ctx->failover_enabled ) ) failover_after_vote( ctx, stem, vote_slot, sent );
@@ -3043,6 +3122,15 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->votor_out_wmark  = fd_dcache_compact_wmark ( ctx->votor_out_mem, votor_out->dcache, votor_out->mtu );
   ctx->votor_out_chunk  = ctx->votor_out_chunk0;
 
+  ulong gui_out_idx = fd_topo_find_tile_out_link( topo, tile, "votor_gui", tile->kind_id );
+  ctx->gui.out      = (fd_votor_out_ctx_t){ .idx = ULONG_MAX };
+  ctx->gui.rec_cnt  = 0UL;
+  ctx->gui.rec_ts   = 0L;
+  if( FD_LIKELY( gui_out_idx!=ULONG_MAX ) ) {
+    FD_TEST( topo->links[ tile->out_link_id[ gui_out_idx ] ].mtu>=FD_VOTOR_GUI_MTU );
+    ctx->gui.out = votor_out_link( topo, tile, gui_out_idx );
+  }
+
   fd_topo_link_t const * net_out = &topo->links[ tile->out_link_id[ OUT_IDX_NET ] ];
   FD_TEST( !strcmp( net_out->name, "votor_net" ) );
   FD_TEST( net_out->burst>=FD_VOTOR_NET_BURST );
@@ -3183,7 +3271,7 @@ populate_allowed_fds( fd_topo_t const *      topo,
   return out_cnt;
 }
 
-#define STEM_BURST FD_VOTOR_OUT_BURST /* votor_out only; EXCLUDES VOTOR_NET (has no reliable consumers) */
+#define STEM_BURST FD_VOTOR_OUT_BURST /* votor_out; covers votor_gui (1 frag per loop, see gui_publish); EXCLUDES VOTOR_NET (has no reliable consumers) */
 #define STEM_LAZY  (128L*3000L)
 
 #define STEM_CALLBACK_CONTEXT_TYPE  fd_votor_tile_t

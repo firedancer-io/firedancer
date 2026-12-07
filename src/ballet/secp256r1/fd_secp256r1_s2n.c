@@ -69,6 +69,7 @@ fd_secp256r1_scalar_mul( fd_secp256r1_scalar_t *       r,
   ulong t[ 8 ];
   bignum_mul_4_8( t, (ulong *)a->limbs, (ulong *)b->limbs );
   bignum_mod_n256( r->limbs, 8, t );
+  fd_msan_unpoison( r->limbs, 32UL );
   return r;
 }
 
@@ -77,6 +78,7 @@ fd_secp256r1_scalar_inv( fd_secp256r1_scalar_t       * r,
                          fd_secp256r1_scalar_t const * a ) {
   ulong t[ 12 ];
   bignum_modinv( 4, r->limbs, (ulong *)a->limbs, (ulong *)fd_secp256r1_const_n[0].limbs, t );
+  fd_msan_unpoison( r->limbs, 32UL );
   return r;
 }
 
@@ -97,6 +99,7 @@ static inline fd_secp256r1_fp_t *
 fd_secp256r1_fp_neg( fd_secp256r1_fp_t *       r,
                      fd_secp256r1_fp_t const * a ) {
   bignum_optneg_p256( r->limbs, 1UL, (ulong *)a->limbs );
+  fd_msan_unpoison( r->limbs, 32UL );
   return r;
 }
 
@@ -105,6 +108,7 @@ fd_secp256r1_fp_mul( fd_secp256r1_fp_t *       r,
                      fd_secp256r1_fp_t const * a,
                      fd_secp256r1_fp_t const * b ) {
   bignum_montmul_p256( r->limbs, a->limbs, b->limbs );
+  fd_msan_unpoison( r->limbs, 32UL );
   return r;
 }
 
@@ -112,6 +116,7 @@ static inline fd_secp256r1_fp_t *
 fd_secp256r1_fp_sqr( fd_secp256r1_fp_t *       r,
                      fd_secp256r1_fp_t const * a ) {
   bignum_montsqr_p256( r->limbs, a->limbs );
+  fd_msan_unpoison( r->limbs, 32UL );
   return r;
 }
 
@@ -120,6 +125,7 @@ static inline fd_secp256r1_fp_t *
 fd_secp256r1_fp_inv( fd_secp256r1_fp_t *       r,
                      fd_secp256r1_fp_t const * a ) {
   bignum_montinv_p256( r->limbs, a->limbs );
+  fd_msan_unpoison( r->limbs, 32UL );
   return r;
 }
 
@@ -127,6 +133,7 @@ static inline fd_secp256r1_fp_t *
 fd_secp256r1_fp_tomont( fd_secp256r1_fp_t *       r,
                         fd_secp256r1_fp_t const * a ) {
   bignum_tomont_p256( r->limbs, a->limbs );
+  fd_msan_unpoison( r->limbs, 32UL );
   return r;
 }
 
@@ -134,6 +141,7 @@ static inline fd_secp256r1_fp_t *
 fd_secp256r1_fp_demont( fd_secp256r1_fp_t *       r,
                         fd_secp256r1_fp_t const * a ) {
   bignum_demont_p256( r->limbs, a->limbs );
+  fd_msan_unpoison( r->limbs, 32UL );
   return r;
 }
 
@@ -174,6 +182,8 @@ fd_secp256r1_fp_sqrt( fd_secp256r1_fp_t *       r,
 	for( int i=0; i<94; i++ ) bignum_montsqr_p256( t0, t0 );
 
   bignum_montsqr_p256( t1, t0 );
+  fd_msan_unpoison( t0, 32UL );
+  fd_msan_unpoison( t1, 32UL );
   if( FD_UNLIKELY( !fd_uint256_eq( _t1, a ) ) ) {
     return NULL;
   }
@@ -205,6 +215,8 @@ fd_secp256r1_point_on_curve( fd_secp256r1_fp_t const * x,
   bignum_add_p256    ( rhs->limbs, rhs->limbs, fd_secp256r1_const_a_mont[0].limbs );
   bignum_montmul_p256( rhs->limbs, rhs->limbs, x->limbs );
   bignum_add_p256    ( rhs->limbs, rhs->limbs, fd_secp256r1_const_b_mont[0].limbs );
+  fd_msan_unpoison( lhs->limbs, 32UL );
+  fd_msan_unpoison( rhs->limbs, 32UL );
   return fd_uint256_eq( lhs, rhs );
 }
 
@@ -242,6 +254,7 @@ fd_secp256r1_point_frombytes( fd_secp256r1_point_t * r,
   bignum_add_p256    ( y2->limbs, y2->limbs, (ulong *)fd_secp256r1_const_a_mont[0].limbs );
   bignum_montmul_p256( y2->limbs, y2->limbs, r->x->limbs );
   bignum_add_p256    ( y2->limbs, y2->limbs, (ulong *)fd_secp256r1_const_b_mont[0].limbs );
+  fd_msan_unpoison( y2->limbs, 32UL );
 
   /* y = sqrt(y^2) */
   if( FD_UNLIKELY( !fd_secp256r1_fp_sqrt( r->y, y2 ) ) ) {
@@ -250,6 +263,7 @@ fd_secp256r1_point_frombytes( fd_secp256r1_point_t * r,
 
   /* choose y or -y */
   bignum_demont_p256( demont_y->limbs, r->y->limbs );
+  fd_msan_unpoison( demont_y->limbs, 32UL );
   ulong cond = (demont_y->limbs[0] % 2) != (sgn == 3U);
   bignum_optneg_p256( r->y->limbs, cond, r->y->limbs );
 
@@ -274,6 +288,7 @@ fd_secp256r1_point_eq_x( fd_secp256r1_point_t const *  p,
   bignum_montmul_p256( affine_x->limbs, affine_x->limbs, (ulong *)p->x->limbs );
   bignum_demont_p256( affine_x_mod_n->limbs, affine_x->limbs );
   bignum_mod_n256_4 ( affine_x_mod_n->limbs, affine_x_mod_n->limbs );
+  fd_msan_unpoison( affine_x_mod_n->limbs, 32UL );
 
   if( FD_LIKELY( fd_uint256_eq( r, affine_x_mod_n ) ) ) {
     return FD_SECP256R1_SUCCESS;
@@ -306,6 +321,7 @@ fd_secp256r1_point_eq_mixed( fd_secp256r1_point_t const * a,
 
   fd_secp256r1_fp_t temp[1];
   bignum_montmul_p256( temp->limbs, (ulong *)x->limbs, z1z1->limbs );
+  fd_msan_unpoison( temp->limbs, 32UL );
 
   if( FD_UNLIKELY( fd_uint256_eq( a->x, temp ) ) ) {
     bignum_montmul_p256( temp->limbs, z1z1->limbs,  (ulong *)a->z->limbs );
@@ -338,6 +354,7 @@ fd_secp256r1_point_add_mixed( fd_secp256r1_point_t *       r,
     /* Also handles a == 0 and a == -b */
     p256_montjmixadd( (ulong *)r, (ulong *)a, b );
   }
+  fd_msan_unpoison( r, sizeof(fd_secp256r1_point_t) );
 }
 
 static inline void
@@ -350,9 +367,11 @@ fd_secp256r1_double_scalar_mul_base( fd_secp256r1_point_t *        r,
   p256_scalarmulbase( rtmp, (ulong *)u1->limbs, 6, (ulong *)fd_secp256r1_base_point_table );
   bignum_tomont_p256( rtmp, rtmp );
   bignum_tomont_p256( rtmp+4, rtmp+4 );
+  fd_msan_unpoison( rtmp, 64UL );
 
   /* u2*A */
   p256_montjscalarmul( (ulong *)r, (ulong *)u2->limbs, (ulong *)a );
+  fd_msan_unpoison( r, sizeof(fd_secp256r1_point_t) );
 
   /* u1*G + u2*A */
   fd_secp256r1_point_add_mixed( r, r, rtmp );
@@ -363,6 +382,7 @@ static inline void
 fd_secp256r1_point_double( fd_secp256r1_point_t *       r,
                            fd_secp256r1_point_t const * a ) {
   p256_montjdouble( (ulong *)r, (ulong const *)a );
+  fd_msan_unpoison( r, sizeof(fd_secp256r1_point_t) );
 }
 
 /* r = s*a. s is a plain LE integer of 4 limbs, reduced mod n internally. */
@@ -371,6 +391,7 @@ fd_secp256r1_point_scalarmul( fd_secp256r1_point_t *       r,
                               ulong const                  s[ 4 ],
                               fd_secp256r1_point_t const * a ) {
   p256_montjscalarmul( (ulong *)r, s, (ulong const *)a );
+  fd_msan_unpoison( r, sizeof(fd_secp256r1_point_t) );
 }
 
 /* Converts the Jacobian point a to affine-Montgomery (x, y) laid out
@@ -388,6 +409,7 @@ fd_secp256r1_point_toaffine_mont( ulong                        r[ 8 ],
   bignum_montmul_p256( r,   a->x->limbs, zinv2 );
   bignum_montmul_p256( r+4, zinv2, zinv );
   bignum_montmul_p256( r+4, r+4, a->y->limbs );
+  fd_msan_unpoison( r, 64UL );
 }
 
 /* r = a + b, Jacobian points. r may alias a. */

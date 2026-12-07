@@ -10,6 +10,7 @@
 #include "../../ballet/base58/fd_base58.h"
 #include "../../ballet/json/fd_jtok.h"
 #include "../../ballet/shred/fd_shred.h"
+#include "../../choreo/votor/fd_vote.h"
 #include "../../disco/genesis/fd_genesis_cluster.h"
 #include "../../disco/pack/fd_pack.h"
 #include "../../disco/pack/fd_pack_cost.h"
@@ -127,6 +128,12 @@ fd_gui_new( void *                   shmem,
   void *     shred_sc_mem     = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_gui_shred_scratch_t),   FD_GUI_SHRED_SCRATCH_MAX*sizeof(fd_gui_shred_scratch_t) );
   void *     exec_done_mem    = FD_SCRATCH_ALLOC_APPEND( l, alignof(long),                     FD_GUI_EXEC_DONE_SLOT_CNT*FD_SHRED_BLK_MAX*sizeof(long) );
 
+  gui->shreds.closed_slot_wmark            = 0UL;
+  gui->shreds.dropped_fec_event_cnt        = 0UL;
+  gui->shreds.fec_marker_sequence          = 0UL;
+  gui->shreds.fec_insert_time_ns           = 0L;
+  gui->shreds.clamped_fec_event_cnt        = 0UL;
+
   gui->slot_txn_scratch.max    = max_txn_per_slot;
   gui->slot_txn_scratch.starts = txn_starts_mem;
   gui->slot_txn_scratch.ends   = txn_ends_mem;
@@ -134,6 +141,7 @@ fd_gui_new( void *                   shmem,
   gui->shred_scratch.ev        = shred_sc_mem;
   gui->shred_scratch.max       = FD_GUI_SHRED_SCRATCH_MAX;
   gui->exec_done.ts            = exec_done_mem;
+  gui->now                     = now;
   for( ulong i=0UL; i<FD_GUI_EXEC_DONE_SLOT_CNT; i++ ) gui->exec_done.slot[ i ] = ULONG_MAX;
 
   gui->http        = http;
@@ -258,6 +266,11 @@ fd_gui_new( void *                   shmem,
   gui->summary.slot_repair                   = ULONG_MAX;
   gui->summary.slot_turbine                  = ULONG_MAX;
   gui->summary.slot_reset                    = ULONG_MAX;
+  gui->events.cnt                            = 0UL;
+  gui->events.boot                           = 0UL;
+  gui->events.catch_up                       = 0;
+  gui->events.evicted                        = 0;
+  gui->events.evicted_ts                     = LONG_MIN;
   gui->summary.slot_storage                  = ULONG_MAX;
   gui->summary.slot_voted                    = ULONG_MAX;
   gui->summary.active_fork_cnt               = 1UL;
@@ -274,7 +287,23 @@ fd_gui_new( void *                   shmem,
   memset( gui->cpu_util.total, 0, sizeof(gui->cpu_util.total) );
   memset( gui->cpu_util.idle,  0, sizeof(gui->cpu_util.idle)  );
   gui->cpu_util.last_slot = ULONG_MAX;
-  gui->cpu_util.cur_day   = ULONG_MAX;
+
+  for( ulong i=0UL; i<FD_GUI_VOTE_SLOT_CNT; i++ ) {
+    gui->votes.slot[ i ].slot         = ULONG_MAX;
+    gui->votes.parent_ready[ i ].slot = ULONG_MAX;
+  }
+  for( ulong i=0UL; i<FD_GUI_VOTE_SLOT_CNT; i++ ) gui->votes.stake[ i ].slot = ULONG_MAX;
+  for( ulong i=0UL; i<FD_GUI_VOTE_CUM_SLOT_CNT; i++ ) gui->votes.cum[ i ].slot = ULONG_MAX;
+  gui->votes.lat_missing_cnt = 0UL;
+
+  gui->tile_state.exec_cnt = fd_ulong_min( gui->summary.execrp_tile_cnt, FD_SCHED_MAX_EXEC_TILE_CNT );
+  gui->tile_state.pos_cnt  = gui->tile_state.exec_cnt;
+  for( ulong i=0UL; i<gui->tile_state.exec_cnt; i++ ) gui->tile_state.topo_idx[ i ] = fd_topo_find_tile( gui->topo, "execrp", i );
+  ulong replay_idx = fd_topo_find_tile( gui->topo, "replay", 0UL );
+  if( FD_LIKELY( replay_idx!=ULONG_MAX ) ) {
+    gui->tile_state.topo_idx[ gui->tile_state.exec_cnt ] = replay_idx;
+    gui->tile_state.pos_cnt = gui->tile_state.exec_cnt+1UL;
+  }
 
   memset( gui->summary.skip_rate, 0, sizeof(gui->summary.skip_rate) );
   gui->summary.skip_rate[ 0 ].epoch = ULONG_MAX;
@@ -421,11 +450,6 @@ fd_gui_new( void *                   shmem,
   gui->shreds.leader_shred_slot       = ULONG_MAX;
   gui->shreds.dropped_event_cnt       = 0UL;
   fd_memset( &gui->shreds.builder, 0, sizeof(gui->shreds.builder) );
-  gui->shreds.closed_slot_wmark       = 0UL;
-  gui->shreds.fec_marker_sequence     = 0UL;
-  gui->shreds.fec_insert_time_ns      = 0L;
-  gui->shreds.dropped_fec_event_cnt   = 0UL;
-  gui->shreds.clamped_fec_event_cnt   = 0UL;
   gui->shreds.broadcast_watermark_ns  = now;
   gui->summary.catch_up_repair_sz     = 0UL;
   gui->summary.catch_up_turbine_sz    = 0UL;
@@ -1796,6 +1820,8 @@ fd_gui_next_deadline( fd_gui_t const * gui ) {
 
 int
 fd_gui_poll( fd_gui_t * gui, long now ) {
+  gui->now = fd_long_max( gui->now, now );
+
   if( FD_LIKELY( now>gui->next_sample_1sec ) ) {
     for( ulong i=0UL; i<gui->tile_cnt; i++ ) {
       fd_gui_hist_ts_append( gui, FD_GUI_HIST_TILE_TIMERS, &gui->summary.tile_timers_packed[ i ] );
@@ -1947,7 +1973,7 @@ fd_gui_poll( fd_gui_t * gui, long now ) {
     long evict_end = fd_tickcount() + (long)( 1e6*gui->tick_per_ns );
     for(;;) {
       ulong archived = fd_gui_fec_archive( gui, 512UL );
-      int   evicted  = fd_gui_hist_evict_step( gui );
+      int evicted = fd_gui_hist_evict_step( gui );
       if( (!archived && !evicted) || fd_tickcount()>=evict_end ) break;
     }
 
@@ -2209,15 +2235,26 @@ fd_gui_request_timeline( fd_gui_t *   gui,
   if( FD_UNLIKELY( fd_jtok_fini( j ) || !has_start || !has_end || end_ns<=start_ns ) ) {
     return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
   }
-  int err;
+  int err = 0;
   if( !strcmp( key, "query_slots" ) ) {
     err = fd_gui_printf_timeline_query_slots( gui, start_ns, end_ns, id );
+  } else if( !strcmp( key, "query_votes" ) ) {
+    if( strcmp( name, "vote" ) ) return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
+    err = fd_gui_printf_timeline_query_votes( gui, start_ns, end_ns, id );
   } else if( !strcmp( key, "query_events" ) ) {
     err = fd_gui_printf_timeline_query_events( gui, start_ns, end_ns, id );
+  } else if( !strcmp( key, "query_txn_meta" ) ) {
+    err = fd_gui_printf_timeline_query_txn_meta( gui, start_ns, end_ns, id );
   } else if( !strcmp( key, "query_shreds" ) ) {
     if(      !strcmp( name, "shred" ) ) err = fd_gui_printf_timeline_query_shreds( gui, start_ns, end_ns, id );
     else if( !strcmp( name, "fec"   ) ) err = fd_gui_printf_timeline_query_fec_events( gui, start_ns, end_ns, id );
     else return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
+  } else if( !strcmp( key, "query_revenue" ) ) {
+    if( strcmp( name, "txn" ) ) return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
+    err = fd_gui_printf_timeline_query_revenue( gui, start_ns, end_ns, id );
+  } else if( !strcmp( key, "query_tile_states" ) ) {
+    if( strcmp( name, "txn" ) ) return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
+    err = fd_gui_printf_timeline_query_tile_states( gui, start_ns, end_ns, id );
   } else {
     ulong g = 0UL;
     while( g<FD_GUI_TIMELINE_GRANULARITY_CNT && strcmp( name, fd_gui_timeline_granularities[ g ].name ) ) g++;
@@ -2230,8 +2267,9 @@ fd_gui_request_timeline( fd_gui_t *   gui,
     ulong reference = first*ns;
     ulong count     = ((ulong)end_ns-1UL)/ns - first + 1UL;
     if( FD_UNLIKELY( count>FD_GUI_TIMELINE_QUERY_MAX_BUCKETS || count*ns>=(ulong)LONG_MAX-reference ) ) return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
-    if( !strcmp( key, "query_agg_cpu" ) ) err = fd_gui_printf_timeline_query_agg_cpu( gui, name, g, (long)reference, count, tiles, tile_cnt, id );
-    else                                  err = fd_gui_printf_timeline_query_agg( gui, key, name, g, (long)reference, count, id );
+    if(      !strcmp( key, "query_agg_cpu"         ) ) err = fd_gui_printf_timeline_query_agg_cpu( gui, name, g, (long)reference, count, tiles, tile_cnt, id );
+    else if( !strcmp( key, "query_agg_tile_states" ) ) err = fd_gui_printf_timeline_query_agg_tile_states( gui, name, g, (long)reference, count, id );
+    else                                             err = fd_gui_printf_timeline_query_agg( gui, key, name, g, (long)reference, count, id );
   }
   if( FD_UNLIKELY( err ) ) return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
   FD_TEST( !fd_http_server_ws_send( gui->http, ws_conn_id ) );
@@ -2292,13 +2330,19 @@ fd_gui_ws_message( fd_gui_t *    gui,
   } else if( FD_LIKELY( fd_jtok_str_eq( &topic, "timeline" ) &&
       (fd_jtok_str_eq( &key, "query_shreds" ) ||
        fd_jtok_str_eq( &key, "query_slots" ) ||
+       fd_jtok_str_eq( &key, "query_votes" ) ||
+       fd_jtok_str_eq( &key, "query_agg_votes" ) ||
        fd_jtok_str_eq( &key, "query_events" ) ||
+       fd_jtok_str_eq( &key, "query_tile_states" ) ||
+       fd_jtok_str_eq( &key, "query_txn_meta" ) ||
+       fd_jtok_str_eq( &key, "query_revenue" ) ||
        fd_jtok_str_eq( &key, "query_agg_slots" ) ||
        fd_jtok_str_eq( &key, "query_agg_shreds" ) ||
        fd_jtok_str_eq( &key, "query_agg_compute" ) ||
        fd_jtok_str_eq( &key, "query_agg_revenue" ) ||
        fd_jtok_str_eq( &key, "query_agg_txn" ) ||
-       fd_jtok_str_eq( &key, "query_agg_cpu" )) ) ) {
+       fd_jtok_str_eq( &key, "query_agg_cpu" ) ||
+       fd_jtok_str_eq( &key, "query_agg_tile_states" )) ) ) {
     if( FD_UNLIKELY( !params ) ) return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
     char name[ 32UL ];
     if( FD_UNLIKELY( fd_jtok_str_decode( &key, name, sizeof(name) )<0L ) ) return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
@@ -2460,6 +2504,7 @@ fd_gui_handle_epoch_info( fd_gui_t *                  gui,
     epoch->timeline_slot_hi_idx = ULONG_MAX;
     epoch->timeline_slot_min_start_ns = LONG_MAX;
     epoch->timeline_slot_max_end_ns   = LONG_MIN;
+    fd_gui_epoch_timeline_blk_init( epoch );
     memset( epoch->timeline_slot_state, 0, sizeof(epoch->timeline_slot_state) );
     memset( epoch->timeline_slot_shred_cnt, 0xFF, sizeof(epoch->timeline_slot_shred_cnt) );
     memset( epoch->rankings,    (int)(UINT_MAX), sizeof(epoch->rankings)    );
@@ -2617,12 +2662,6 @@ fd_gui_handle_exec_txn_done( fd_gui_t * gui,
     }
   }
 }
-
-static void
-fd_gui_timeline_root_block( fd_gui_t *            gui,
-                            fd_gui_slot_t const * c,
-                            ulong                 prev_rooted,
-                            long                  now );
 
 static void
 fd_gui_persist_slot_skip( fd_gui_t * gui,
@@ -2915,508 +2954,6 @@ fd_gui_handle_ag_reward( fd_gui_t * gui,
   fd_http_server_ws_broadcast( gui->http );
 }
 
-fd_gui_timeline_granularity_t const fd_gui_timeline_granularities[ FD_GUI_TIMELINE_GRANULARITY_CNT ] = {
-  { "25ms",  25000000UL       },
-  { "50ms",  50000000UL       },
-  { "100ms", 100000000UL      },
-  { "250ms", 250000000UL      },
-  { "500ms", 500000000UL      },
-  { "1s",    1000000000UL     },
-  { "2s",    2000000000UL     },
-  { "4s",    4000000000UL     },
-  { "8s",    8000000000UL     },
-  { "15s",   15000000000UL    },
-  { "30s",   30000000000UL    },
-  { "1m",    60000000000UL    },
-  { "2m",    120000000000UL   },
-  { "4m",    240000000000UL   },
-  { "8m",    480000000000UL   },
-  { "15m",   900000000000UL   },
-  { "30m",   1800000000000UL  },
-  { "1h",    3600000000000UL  },
-  { "2h",    7200000000000UL  },
-  { "4h",    14400000000000UL },
-  { "8h",    28800000000000UL },
-  { "12h",   43200000000000UL },
-  { "1d",    86400000000000UL }
-};
-
-ulong const fd_gui_timeline_stored_granularity_ns[ FD_GUI_TIMELINE_STORED_GRANULARITY_CNT ] = {
-  [ FD_GUI_TIMELINE_GRANULARITY_25MS  ] = 25000000UL,
-  [ FD_GUI_TIMELINE_GRANULARITY_250MS ] = 250000000UL,
-  [ FD_GUI_TIMELINE_GRANULARITY_2S    ] = 2000000000UL,
-  [ FD_GUI_TIMELINE_GRANULARITY_15S   ] = 15000000000UL,
-  [ FD_GUI_TIMELINE_GRANULARITY_2M    ] = 120000000000UL,
-  [ FD_GUI_TIMELINE_GRANULARITY_15M   ] = 900000000000UL,
-  [ FD_GUI_TIMELINE_GRANULARITY_2H    ] = 7200000000000UL,
-  [ FD_GUI_TIMELINE_GRANULARITY_12H   ] = 43200000000000UL
-};
-
-/* Stored tiers available to each aggregate query.  The shortest tier
-   is the query's minimum granularity.  FD_GUI_TIMELINE_TIERS_DAY are
-   the tiers held by the day record. */
-
-#define FD_GUI_TIMELINE_TIERS_DAY ( (1UL<<FD_GUI_TIMELINE_GRANULARITY_250MS) | (1UL<<FD_GUI_TIMELINE_GRANULARITY_2S)  | \
-                                   (1UL<<FD_GUI_TIMELINE_GRANULARITY_15S)   | (1UL<<FD_GUI_TIMELINE_GRANULARITY_2M)  | \
-                                   (1UL<<FD_GUI_TIMELINE_GRANULARITY_15M)   | (1UL<<FD_GUI_TIMELINE_GRANULARITY_2H)  | \
-                                   (1UL<<FD_GUI_TIMELINE_GRANULARITY_12H) )
-
-static ulong
-fd_gui_timeline_tiers( char const * key ) {
-  if( !strcmp( key, "query_agg_cpu" ) ) return FD_GUI_TIMELINE_TIERS_DAY | (1UL<<FD_GUI_TIMELINE_GRANULARITY_25MS);
-  if( !strcmp( key, "query_agg_compute" ) ||
-      !strcmp( key, "query_agg_revenue" ) ||
-      !strcmp( key, "query_agg_txn"     ) ||
-      !strcmp( key, "query_agg_shreds"  ) ||
-      !strcmp( key, "query_agg_slots"   ) ) return FD_GUI_TIMELINE_TIERS_DAY;
-  return 0UL;
-}
-
-int
-fd_gui_timeline_tier( char const * key,
-                      ulong        g,
-                      int *        stored,
-                      ulong *      merge_cnt ) {
-  if( FD_UNLIKELY( g>=FD_GUI_TIMELINE_GRANULARITY_CNT ) ) return -1;
-  ulong tiers = fd_gui_timeline_tiers( key );
-  if( FD_UNLIKELY( !tiers ) ) return -1;
-  ulong ns = fd_gui_timeline_granularity_ns( g );
-  if( FD_UNLIKELY( ns<fd_gui_timeline_stored_granularity_ns[ fd_ulong_find_lsb( tiers ) ] ) ) return -1;
-  for( int t=(int)FD_GUI_TIMELINE_STORED_GRANULARITY_CNT-1; t>=0; t-- ) {
-    if( !(tiers & (1UL<<t)) ) continue;
-    ulong tier_ns = fd_gui_timeline_stored_granularity_ns[ t ];
-    if( tier_ns>ns || ns%tier_ns ) continue;
-    *stored    = t;
-    *merge_cnt = ns/tier_ns;
-    return 0;
-  }
-  return -1;
-}
-
-/* fd_gui_timeline_day_end_ns returns the end timestamp of the calendar
-   day day_idx. */
-
-static inline long
-fd_gui_timeline_day_end_ns( ulong day_idx ) {
-  if( FD_UNLIKELY( day_idx>=(ulong)LONG_MAX/(ulong)FD_GUI_TIMELINE_DAY_NS ) ) return LONG_MAX;
-  return (long)((day_idx+1UL)*(ulong)FD_GUI_TIMELINE_DAY_NS);
-}
-
-fd_gui_timeline_day_t *
-fd_gui_timeline_day_get( fd_gui_t * gui,
-                         ulong      day_idx ) {
-  long end_time_ns = fd_gui_timeline_day_end_ns( day_idx );
-  if( FD_UNLIKELY( !gui->db || !gui->hist || end_time_ns==LONG_MAX ) ) return NULL;
-
-  fd_gui_hist_iter_t it;
-  if( FD_UNLIKELY( fd_gui_hist_range_begin( gui, &it, FD_GUI_HIST_TIMELINE_DAY, end_time_ns, end_time_ns, NULL, NULL ) ) ) return NULL;
-  fd_gui_timeline_day_t * day = fd_gui_hist_range_next( &it ) ? (fd_gui_timeline_day_t *)it.rec : NULL;
-  fd_gui_hist_range_end( &it );
-  return day;
-}
-
-/* fd_gui_timeline_cur_day returns the index of the newest day record
-   in the store, or ULONG_MAX if there is none. */
-
-static ulong
-fd_gui_timeline_cur_day( fd_gui_t * gui ) {
-  long first, last;
-  if( FD_UNLIKELY( !fd_gui_store_ts_live_timestamp_bounds( gui->db, FD_GUI_HIST_TIMELINE_DAY, &first, &last ) ) ) return ULONG_MAX;
-  return (ulong)last/(ulong)FD_GUI_TIMELINE_DAY_NS-1UL;
-}
-
-/* fd_gui_timeline_day_create_ok returns 1 if a new day record may be
-   created for day_idx, 0 otherwise. */
-
-static inline int
-fd_gui_timeline_day_create_ok( ulong day_idx,
-                               ulong cur_day,
-                               long  now ) {
-  if( FD_UNLIKELY( fd_gui_timeline_day_end_ns( day_idx )==LONG_MAX ) ) return 0;
-  if( FD_UNLIKELY( now<0L || day_idx>(ulong)now/(ulong)FD_GUI_TIMELINE_DAY_NS+1UL ) ) return 0;
-  return cur_day==ULONG_MAX || day_idx>cur_day;
-}
-
-/* fd_gui_timeline_day_create returns the record for day_idx, creating
-   an empty one if it does not exist yet. Returns NULL if the
-   day cannot be created. */
-
-static fd_gui_timeline_day_t *
-fd_gui_timeline_day_create( fd_gui_t * gui,
-                            ulong      day_idx,
-                            long       now ) {
-  long end_time_ns = fd_gui_timeline_day_end_ns( day_idx );
-  if( FD_UNLIKELY( !gui->db || !gui->hist || end_time_ns==LONG_MAX ) ) return NULL;
-  if( FD_UNLIKELY( !fd_gui_timeline_day_create_ok( day_idx, ULONG_MAX, now ) ) ) return NULL;
-
-  fd_gui_timeline_day_t * day = fd_gui_timeline_day_get( gui, day_idx );
-  if( day ) return day;
-  if( FD_UNLIKELY( !fd_gui_timeline_day_create_ok( day_idx, fd_gui_timeline_cur_day( gui ), now ) ) ) return NULL;
-
-  fd_gui_timeline_day_t * seed = fd_gui_hist_ts_emplace( gui, FD_GUI_HIST_TIMELINE_DAY, end_time_ns );
-  if( FD_UNLIKELY( !seed ) ) return NULL;
-  memset( seed, 0xFF, sizeof(fd_gui_timeline_day_t) );
-
-  seed->insert_time_ns  = now;
-  seed->end_time_ns     = end_time_ns;
-  return fd_gui_timeline_day_get( gui, day_idx );
-}
-
-/* fd_gui_timeline_day_for_event returns the record for the day an event
-   belongs to, creating it if needed. Returns NULL if the day is unavailable. */
-
-static fd_gui_timeline_day_t *
-fd_gui_timeline_day_for_event( fd_gui_t * gui,
-                               ulong      day_idx,
-                               long       now ) {
-  fd_gui_timeline_day_t * day = fd_gui_timeline_day_get( gui, day_idx );
-  if( FD_LIKELY( day ) ) return day;
-  if( FD_UNLIKELY( !gui->db || !gui->hist ) ) return NULL;
-  ulong cur_day = fd_gui_timeline_cur_day( gui );
-  if( FD_UNLIKELY( day_idx && (cur_day==ULONG_MAX || day_idx>cur_day+1UL) ) ) {
-    fd_gui_timeline_day_create( gui, day_idx-1UL, now );
-  }
-  return fd_gui_timeline_day_create( gui, day_idx, now );
-}
-
-/* fd_gui_timeline_count_add adds 1 to field in the bucket containing
-   ts_ns, at every stored granularity of day. */
-
-static void
-fd_gui_timeline_count_add( fd_gui_timeline_day_t * day,
-                           int                     field,
-                           long                    ts_ns ) {
-  ulong day_ns = (ulong)ts_ns % (ulong)FD_GUI_TIMELINE_DAY_NS;
-  for( int g=FD_GUI_TIMELINE_GRANULARITY_250MS; g<(int)FD_GUI_TIMELINE_STORED_GRANULARITY_CNT; g++ ) {
-    fd_gui_timeline_field_accum( day, g, field, day_ns/fd_gui_timeline_stored_granularity_ns[ g ], 1UL );
-  }
-}
-
-/* fd_gui_timeline_root_block records the timeline interval of newly
-   rooted block c and of the skipped slots between c and its parent.
-   Skipped slots at or below prev_rooted were recorded by an earlier
-   root.  c must be a copy: creating day records can evict slot
-   records. */
-
-static void
-fd_gui_timeline_root_block( fd_gui_t *            gui,
-                            fd_gui_slot_t const * c,
-                            ulong                 prev_rooted,
-                            long                  now ) {
-  long ct = c->completed_time;
-  long pt = c->parent_completed_time;
-  if( FD_UNLIKELY( ct<0L || ct==LONG_MAX || c->parent_slot>=c->slot ) ) return;
-  int   have_pt = pt>=0L && pt<=ct;
-  ulong count   = c->slot - c->parent_slot;       /* slots advanced: count-1 skipped, then c */
-  ulong dur     = fd_ulong_if( have_pt, (ulong)(ct-pt), 0UL );
-
-  for( ulong k=1UL; k<=count; k++ ) {
-    ulong s = c->parent_slot + k;
-    if( prev_rooted!=ULONG_MAX && s<=prev_rooted ) continue;
-    fd_gui_epoch_t * epoch = fd_gui_get_epoch_by_slot( gui, s );
-    if( FD_UNLIKELY( !epoch || s<epoch->start_slot || s-epoch->start_slot>=fd_ulong_min( epoch->slot_cnt, MAX_SLOTS_PER_EPOCH ) ) ) continue;
-    ulong idx   = s - epoch->start_slot;
-    uchar state = epoch->timeline_slot_state[ idx ];
-    uchar flags = (uchar)(FD_GUI_TIMELINE_SLOT_STATE_VALID | (state & FD_GUI_TIMELINE_SLOT_STATE_STARTED));
-    long  first = (state & FD_GUI_TIMELINE_SLOT_STATE_STARTED) ? epoch->timeline_slot_first_shred_ns[ idx ] : LONG_MAX;
-
-    if( k==count ) {
-      /* c landed: first shred arrival to replay completion. */
-      epoch->timeline_slot_start_ns[ idx ]  = first;
-      epoch->timeline_slot_end_ns[ idx ]    = ct;
-      epoch->timeline_slot_shred_cnt[ idx ] = c->shred_cnt;
-      epoch->timeline_slot_state[ idx ]     = (uchar)(flags | (c->mine ? FD_GUI_TIMELINE_SLOT_STATE_MINE : 0U));
-      fd_gui_epoch_timeline_slot_note( epoch, idx );
-      continue;
-    }
-
-    /* s was skipped.  If a fork of it replayed, use the earliest
-       completion; otherwise give it an even share of the parent -> c
-       gap. */
-    long end_ns    = LONG_MAX;
-    uint shred_cnt = UINT_MAX;
-    fd_gui_hist_kv_slot_iter_t it[ 1 ];
-    for( fd_gui_hist_kv_iter_begin( gui, it, FD_GUI_HIST_SLOT, s ); it->rec; fd_gui_hist_kv_iter_next( it ) ) {
-      fd_gui_slot_t const * fork = (fd_gui_slot_t const *)it->rec;
-      if( fork->completed_time>=0L && fork->completed_time<end_ns ) { end_ns = fork->completed_time; shred_cnt = fork->shred_cnt; }
-    }
-    int  replayed = end_ns!=LONG_MAX;
-    long lo       = pt + (long)(((uint128)(k-1UL)*dur)/count);
-    long hi       = pt + (long)(((uint128)k*dur)/count);
-    epoch->timeline_slot_start_ns[ idx ]  = replayed ? first     : (have_pt ? lo : LONG_MAX);
-    epoch->timeline_slot_end_ns[ idx ]    = replayed ? end_ns    : (have_pt ? hi : LONG_MAX);
-    epoch->timeline_slot_shred_cnt[ idx ] = replayed ? shred_cnt : UINT_MAX;
-    /* Our block for s replayed but did not land.  Uses the current
-       identity, like query_events. */
-    int mine = replayed && fd_gui_slot_is_mine( gui, s );
-    epoch->timeline_slot_state[ idx ] = (uchar)(flags | FD_GUI_TIMELINE_SLOT_STATE_SKIPPED | (mine ? FD_GUI_TIMELINE_SLOT_STATE_MINE : 0U));
-    fd_gui_epoch_timeline_slot_note( epoch, idx );
-
-    /* Day aggregates last, since creating a day can evict records.  A
-       skip with no parent time has no midpoint and is not counted. */
-    if( have_pt ) {
-      long mid = lo+(hi-lo)/2L;
-      fd_gui_timeline_day_t * day = fd_gui_timeline_day_for_event( gui, (ulong)mid/(ulong)FD_GUI_TIMELINE_DAY_NS, now );
-      if( day ) fd_gui_timeline_count_add( day, FD_GUI_TIMELINE_FIELD_SKIPPED, mid );
-    }
-    if( mine ) {
-      fd_gui_timeline_day_t * day = fd_gui_timeline_day_for_event( gui, (ulong)end_ns/(ulong)FD_GUI_TIMELINE_DAY_NS, now );
-      if( day ) fd_gui_timeline_count_add( day, FD_GUI_TIMELINE_FIELD_MINE_SKIPPED, end_ns );
-    }
-  }
-}
-
-
-void
-fd_gui_timeline_handle_fec( fd_gui_t * gui,
-                            ulong      slot,
-                            int        published,
-                            long       timestamp_ns,
-                            ulong      turbine,
-                            ulong      repair,
-                            ulong      reconstructed,
-                            long       now ) {
-  if( FD_UNLIKELY( slot==ULONG_MAX || timestamp_ns<0L || timestamp_ns==LONG_MAX ||
-                   turbine>2UL*FD_FEC_SHRED_CNT || repair>2UL*FD_FEC_SHRED_CNT ||
-                   reconstructed>2UL*FD_FEC_SHRED_CNT ) ) return;
-  fd_gui_timeline_day_t * day = fd_gui_timeline_day_for_event( gui, (ulong)timestamp_ns/(ulong)FD_GUI_TIMELINE_DAY_NS, now );
-  if( FD_UNLIKELY( !day ) ) return;
-  ulong day_ns = (ulong)timestamp_ns % (ulong)FD_GUI_TIMELINE_DAY_NS;
-  for( int g=FD_GUI_TIMELINE_GRANULARITY_250MS; g<(int)FD_GUI_TIMELINE_STORED_GRANULARITY_CNT; g++ ) {
-    ulong idx = day_ns / fd_gui_timeline_stored_granularity_ns[ g ];
-    fd_gui_timeline_field_accum( day, g, FD_GUI_TIMELINE_FIELD_START_SLOT,    idx, slot );
-    fd_gui_timeline_field_accum( day, g, FD_GUI_TIMELINE_FIELD_END_SLOT,      idx, slot );
-    fd_gui_timeline_field_accum( day, g, FD_GUI_TIMELINE_FIELD_TURBINE,       idx, turbine );
-    fd_gui_timeline_field_accum( day, g, FD_GUI_TIMELINE_FIELD_REPAIR,        idx, repair );
-    fd_gui_timeline_field_accum( day, g, FD_GUI_TIMELINE_FIELD_RECONSTRUCTED, idx, reconstructed );
-    fd_gui_timeline_field_accum( day, g, FD_GUI_TIMELINE_FIELD_PUBLISHED,     idx, published ? 2UL*FD_FEC_SHRED_CNT : 0UL );
-  }
-}
-
-/* fd_gui_timeline_duration_credit credits one block interval to the
-   buckets of one calendar day.  The block interval is [parent,parent+gap)
-   and advances slot_units/FD_GUI_TIMELINE_SLOT_UNIT slots.  [lo,hi) is the
-   part of the interval in this day. */
-
-static void
-fd_gui_timeline_duration_credit( fd_gui_timeline_day_t * day,
-                                 ulong                   day_start,
-                                 ulong                   lo,
-                                 ulong                   hi,
-                                 ulong                   parent,
-                                 ulong                   gap,
-                                 ulong                   slot_units ) {
-  /* If gap*slot_units does not fit into ulong, the function shifts the
-     time offsets and gap right by the same amount. */
-  int sh = 0;
-  while( FD_UNLIKELY( (gap>>sh)>ULONG_MAX/slot_units ) ) sh++;
-#define SLOTS_AT(t) ( (((t)-parent)>>sh)*slot_units / (gap>>sh) )
-  for( int g=FD_GUI_TIMELINE_GRANULARITY_250MS; g<(int)FD_GUI_TIMELINE_STORED_GRANULARITY_CNT; g++ ) {
-    ulong w = fd_gui_timeline_stored_granularity_ns[ g ];
-    for( ulong idx=(lo-day_start)/w; day_start+idx*w<hi; idx++ ) {
-      ulong b0 = fd_ulong_max( lo, day_start+idx*w );
-      ulong b1 = fd_ulong_min( hi, day_start+(idx+1UL)*w );
-      fd_gui_timeline_field_accum( day, g, FD_GUI_TIMELINE_FIELD_DURATION_WALL,  idx, b1-b0 );
-      fd_gui_timeline_field_accum( day, g, FD_GUI_TIMELINE_FIELD_DURATION_SLOTS, idx, SLOTS_AT( b1 )-SLOTS_AT( b0 ) );
-    }
-  }
-#undef SLOTS_AT
-}
-
-/* fd_gui_timeline_slot_duration spreads the slot progress of a replayed
-   block over the wall time since the completion of its parent.  If the
-   day of the block completion does not exist, the function creates it.
-   It credits earlier days in the interval only if the store keeps them.
-   If a block advances more than gui->max_consecutive_skips slots, the
-   function credits only gui->max_consecutive_skips slots.  The buckets
-   then show a slot duration that is too long, but the value is
-   finite. */
-
-static void
-fd_gui_timeline_slot_duration( fd_gui_t *            gui,
-                               fd_gui_slot_t const * slot,
-                               long                  now ) {
-  if( FD_UNLIKELY( slot->slot==ULONG_MAX || slot->parent_slot>=slot->slot ||
-                  slot->parent_completed_time<0L || slot->parent_completed_time==LONG_MAX ||
-                  slot->completed_time==LONG_MAX || slot->completed_time<=slot->parent_completed_time ) ) return;
-  if( FD_UNLIKELY( !gui->db || !gui->hist ) ) return;
-  /* Store operations can evict slot.  After this point, use only local
-     copies. */
-  ulong parent    = (ulong)slot->parent_completed_time;
-  ulong completed = (ulong)slot->completed_time;
-  ulong slot_units = fd_ulong_min( slot->slot-slot->parent_slot, gui->max_consecutive_skips )*FD_GUI_TIMELINE_SLOT_UNIT;
-  ulong last_day  = (completed-1UL)/(ulong)FD_GUI_TIMELINE_DAY_NS;
-  if( FD_UNLIKELY( !fd_gui_timeline_day_for_event( gui, last_day, now ) ) ) return;
-
-  /* Do not look up days that are older than the oldest retained day. */
-  long first, last;
-  if( FD_UNLIKELY( !fd_gui_store_ts_live_timestamp_bounds( gui->db, FD_GUI_HIST_TIMELINE_DAY, &first, &last ) ) ) return;
-  ulong first_day = fd_ulong_max( parent/(ulong)FD_GUI_TIMELINE_DAY_NS, (ulong)first/(ulong)FD_GUI_TIMELINE_DAY_NS-1UL );
-  for( ulong d=first_day; d<=last_day; d++ ) {
-    fd_gui_timeline_day_t * day = fd_gui_timeline_day_get( gui, d );
-    if( FD_UNLIKELY( !day ) ) continue;
-    ulong day_start = d*(ulong)FD_GUI_TIMELINE_DAY_NS;
-    ulong lo        = fd_ulong_max( parent,    day_start );
-    ulong hi        = fd_ulong_min( completed, day_start+(ulong)FD_GUI_TIMELINE_DAY_NS );
-    fd_gui_timeline_duration_credit( day, day_start, lo, hi, parent, completed-parent, slot_units );
-  }
-}
-
-static void
-fd_gui_timeline_handle_txn( fd_gui_t * gui,
-                            ulong      slot,
-                            long       timestamp_ns,
-                            ulong      compute_units,
-                            ulong      max_compute_units,
-                            ulong      transaction_fee,
-                            ulong      priority_fee,
-                            ulong      tips,
-                            int        txn_succeeded,
-                            long       now ) {
-  if( FD_UNLIKELY( slot==ULONG_MAX || timestamp_ns<0L || timestamp_ns==LONG_MAX ) ) return;
-  fd_gui_timeline_day_t * day = fd_gui_timeline_day_for_event( gui, (ulong)timestamp_ns/(ulong)FD_GUI_TIMELINE_DAY_NS, now );
-  if( FD_UNLIKELY( !day ) ) return;
-  ulong day_ns = (ulong)timestamp_ns % (ulong)FD_GUI_TIMELINE_DAY_NS;
-  for( int g=FD_GUI_TIMELINE_GRANULARITY_250MS; g<(int)FD_GUI_TIMELINE_STORED_GRANULARITY_CNT; g++ ) {
-    ulong idx = day_ns / fd_gui_timeline_stored_granularity_ns[ g ];
-    fd_gui_timeline_field_accum( day, g, FD_GUI_TIMELINE_FIELD_START_SLOT,       idx, slot );
-    fd_gui_timeline_field_accum( day, g, FD_GUI_TIMELINE_FIELD_END_SLOT,         idx, slot );
-    fd_gui_timeline_field_accum( day, g, FD_GUI_TIMELINE_FIELD_COMPUTE_UNITS,    idx, compute_units );
-    fd_gui_timeline_field_accum( day, g, FD_GUI_TIMELINE_FIELD_MAX_COMPUTE,      idx, max_compute_units );
-    fd_gui_timeline_field_accum( day, g, FD_GUI_TIMELINE_FIELD_TXN_FEES,         idx, transaction_fee );
-    fd_gui_timeline_field_accum( day, g, FD_GUI_TIMELINE_FIELD_PRIO_FEES,        idx, priority_fee );
-    fd_gui_timeline_field_accum( day, g, FD_GUI_TIMELINE_FIELD_TIPS,             idx, tips );
-    fd_gui_timeline_field_accum( day, g, FD_GUI_TIMELINE_FIELD_NONVOTE_SUCCESS,  idx, !!txn_succeeded );
-    fd_gui_timeline_field_accum( day, g, FD_GUI_TIMELINE_FIELD_NONVOTE_FAILED,   idx, !txn_succeeded );
-    fd_gui_timeline_field_accum( day, g, FD_GUI_TIMELINE_FIELD_VOTE_SUCCESS,     idx, 0UL );
-    fd_gui_timeline_field_accum( day, g, FD_GUI_TIMELINE_FIELD_VOTE_FAILED,      idx, 0UL );
-  }
-}
-
-static int
-fd_gui_timeline_mine_add( fd_gui_t * gui,
-                          long       timestamp_ns,
-                          long       now ) {
-  if( FD_UNLIKELY( timestamp_ns<0L || timestamp_ns==LONG_MAX ) ) return 0;
-  fd_gui_timeline_day_t * day = fd_gui_timeline_day_for_event( gui, (ulong)timestamp_ns/(ulong)FD_GUI_TIMELINE_DAY_NS, now );
-  if( FD_UNLIKELY( !day ) ) return 0;
-  fd_gui_timeline_count_add( day, FD_GUI_TIMELINE_FIELD_MINE, timestamp_ns );
-  return 1;
-}
-
-fd_gui_timeline_tile_day_t *
-fd_gui_timeline_tile_day_get( fd_gui_t * gui,
-                              ulong      day_idx,
-                              ulong      tile_idx ) {
-  if( FD_UNLIKELY( !gui->db || !gui->hist ) ) return NULL;
-  fd_gui_hist_tile_day_key_t key = { .day_idx=day_idx, .tile_idx=tile_idx };
-  return fd_gui_hist_kv_get( gui, FD_GUI_HIST_TIMELINE_TILE_DAY, &key );
-}
-
-int
-fd_gui_timeline_tile_day_bounds( fd_gui_t * gui,
-                                 ulong *    lo_day,
-                                 ulong *    hi_day ) {
-  if( FD_UNLIKELY( !gui->db || !gui->hist ) ) return 0;
-  ulong lo = ULONG_MAX;
-  ulong hi = 0UL;
-  fd_gui_store_kv_scan_t it;
-  fd_gui_store_kv_scan_begin( gui->db, &it, FD_GUI_HIST_TIMELINE_TILE_DAY );
-  while( fd_gui_store_kv_scan_next( &it ) ) {
-    fd_gui_hist_tile_day_key_t const * key = it.rec; /* records start with their key */
-    lo = fd_ulong_min( lo, key->day_idx );
-    hi = fd_ulong_max( hi, key->day_idx );
-  }
-  if( lo==ULONG_MAX ) return 0;
-  *lo_day = lo;
-  *hi_day = hi;
-  return 1;
-}
-
-/* fd_gui_timeline_tile_day_create creates the empty CPU record of
-   tile_idx for day_idx, which must not exist yet, under the same day
-   rules as the timeline day records.  Returns NULL if the day is
-   unavailable.  The ring's base regions hold today's and yesterday's
-   record for every tile, so today's records are never evicted (see
-   fd_gui_hist_base_regions). */
-
-static fd_gui_timeline_tile_day_t *
-fd_gui_timeline_tile_day_create( fd_gui_t * gui,
-                                 ulong      day_idx,
-                                 ulong      tile_idx,
-                                 long       now ) {
-  if( FD_UNLIKELY( !gui->db || !gui->hist ) ) return NULL;
-  ulong * cur_day = &gui->cpu_util.cur_day;
-  if( FD_UNLIKELY( *cur_day==ULONG_MAX ) ) {
-    ulong lo;
-    if( !fd_gui_timeline_tile_day_bounds( gui, &lo, cur_day ) ) *cur_day = ULONG_MAX;
-  }
-  /* Other tiles may still join the newest day; earlier days are closed. */
-  ulong closed_day = *cur_day==ULONG_MAX || !*cur_day ? ULONG_MAX : *cur_day-1UL;
-  if( FD_UNLIKELY( !fd_gui_timeline_day_create_ok( day_idx, closed_day, now ) ) ) return NULL;
-
-  fd_gui_hist_tile_day_key_t key = { .day_idx=day_idx, .tile_idx=tile_idx };
-  fd_gui_timeline_tile_day_t * rec = fd_gui_hist_kv_get_or_create( gui, FD_GUI_HIST_TIMELINE_TILE_DAY, &key );
-  if( FD_UNLIKELY( !rec ) ) return NULL;
-  /* Creation can evict records, but never the newly reserved one.  The
-     store sets the key; every other byte is written once. */
-  rec->insert_time_ns = now;
-  memset( rec->util_25ms, FD_GUI_CPU_UTIL_UNKNOWN, sizeof(rec->util_25ms) );
-  memset( rec->sum_250MS, 0, sizeof(fd_gui_timeline_tile_day_t)-offsetof( fd_gui_timeline_tile_day_t, sum_250MS ) );
-  *cur_day = fd_ulong_max( *cur_day==ULONG_MAX ? 0UL : *cur_day, day_idx );
-  return rec;
-}
-
-void
-fd_gui_cpu_util_snap( fd_gui_t * gui, long now ) {
-  if( FD_UNLIKELY( now<FD_GUI_CPU_UTIL_SAMPLE_NS ) ) return;
-  ulong slot = (ulong)now/(ulong)FD_GUI_CPU_UTIL_SAMPLE_NS - 1UL;
-  if( FD_UNLIKELY( gui->cpu_util.last_slot!=ULONG_MAX && slot<=gui->cpu_util.last_slot ) ) return;
-  gui->cpu_util.last_slot = slot;
-
-  ulong start_ns = slot*(ulong)FD_GUI_CPU_UTIL_SAMPLE_NS;
-  ulong day_idx  = start_ns/(ulong)FD_GUI_TIMELINE_DAY_NS;
-  ulong day_ns   = start_ns%(ulong)FD_GUI_TIMELINE_DAY_NS;
-  ulong create_cnt = 0UL;
-  for( ulong i=0UL; i<gui->tile_cnt; i++ ) {
-    fd_topo_tile_t const * tile = &gui->topo->tiles[ i ];
-    if( FD_UNLIKELY( !tile->metrics ) ) continue;
-    volatile ulong const * live = fd_metrics_tile( tile->metrics ) + MIDX( COUNTER, TILE, REGIME_DURATION_NANOS );
-    ulong timers[ FD_METRICS_ENUM_TILE_REGIME_CNT ];
-    for( ulong j=0UL; j<FD_METRICS_ENUM_TILE_REGIME_CNT; j++ ) timers[ j ] = live[ j ];
-    ulong total = fd_metrics_enum_group_sum( timers, (1UL<<FD_METRICS_ENUM_TILE_REGIME_CNT)-1UL );
-    ulong idle  = fd_metrics_enum_group_sum( timers, FD_METRICS_ENUM_TILE_REGIME_G_IDLE_MASK | FD_METRICS_ENUM_TILE_REGIME_G_BACKPRESSURE_MASK );
-    ulong dt    = total - gui->cpu_util.total[ i ];
-    ulong di    = idle  - gui->cpu_util.idle [ i ];
-    /* A tile that has not published since the last sample keeps its
-       reference, so its next sample covers the whole gap. */
-    if( FD_UNLIKELY( !dt ) ) continue;
-    if( FD_UNLIKELY( !gui->cpu_util.total[ i ] ) ) {
-      gui->cpu_util.total[ i ] = total;
-      gui->cpu_util.idle [ i ] = idle;
-      continue;
-    }
-
-    /* Creating a record writes several MiB, so a day rollover is
-       spread over ticks. */
-    fd_gui_timeline_tile_day_t * rec = fd_gui_timeline_tile_day_get( gui, day_idx, i );
-    if( FD_UNLIKELY( !rec ) ) {
-      if( FD_UNLIKELY( create_cnt>=FD_GUI_CPU_UTIL_CREATE_MAX ) ) continue;
-      create_cnt++;
-      rec = fd_gui_timeline_tile_day_create( gui, day_idx, i, now );
-    }
-    gui->cpu_util.total[ i ] = total;
-    gui->cpu_util.idle [ i ] = idle;
-    if( FD_UNLIKELY( !rec ) ) continue;
-    ulong busy = dt - fd_ulong_min( di, dt );
-    uchar util = (uchar)( ( busy*FD_GUI_CPU_UTIL_MAX + dt/2UL )/dt );
-    ulong idx = day_ns/(ulong)FD_GUI_CPU_UTIL_SAMPLE_NS;
-    if( FD_UNLIKELY( rec->util_25ms[ idx ]!=FD_GUI_CPU_UTIL_UNKNOWN ) ) continue; /* already sampled */
-    rec->util_25ms[ idx ] = util;
-    fd_gui_timeline_cpu_add( rec, day_ns, util );
-  }
-}
-
 void
 fd_gui_handle_genesis_hash( fd_gui_t *        gui,
                             fd_hash_t const * msg ) {
@@ -3483,6 +3020,7 @@ fd_gui_handle_snapshot_update( fd_gui_t *                 gui,
   }
 
   if( prev_slot!=fd_gui_boot_snapshot_slot( gui ) ) gui->summary.boot_progress.boot_target_slot_duration_nanos = ULONG_MAX;
+  fd_gui_timeline_record_boot( gui );
 
   fd_cstr_printf_check( gui->summary.boot_progress.loading_snapshot[ snapshot_idx ].read_path, sizeof(gui->summary.boot_progress.loading_snapshot[ snapshot_idx ].read_path), NULL, "%s", msg->read_path );
   fd_gui_update_boot_epoch_duration( gui );
@@ -3610,68 +3148,6 @@ set_vote_state( fd_gui_t * gui,
     fd_gui_printf_vote_state( gui );
     fd_http_server_ws_broadcast( gui->http );
   }
-}
-
-static long
-fd_gui_tick_to_nanos( fd_gui_t const * gui,
-                      long             now,
-                      long             tick_now,
-                      long             tick ) {
-  if( tick==LONG_MAX ) return LONG_MAX;
-  return fd_long_sat_add( now, (long)((double)fd_long_sat_sub( tick, tick_now )/gui->tick_per_ns) );
-}
-
-static void
-fd_gui_record_replay_txn( fd_gui_t *                        gui,
-                          fd_gui_store_replay_txn_t const * rec ) {
-  int   landed     = !!rec->is_committable;
-  int   fees_paid  = landed && rec->error_code!=5U && rec->error_code!=6U;
-  int   tips_paid  = landed && !rec->error_code;
-  ulong txn_fee    = fees_paid ? rec->transaction_fee : 0UL;
-  ulong prio_fee   = fees_paid ? rec->priority_fee    : 0UL;
-  ulong tips       = tips_paid ? rec->tips            : 0UL;
-
-  if( FD_LIKELY( landed ) ) fd_gui_timeline_handle_txn( gui, rec->slot, rec->commit_end_ns, rec->compute_units_consumed,
-                                                        rec->block_compute_unit_limit, txn_fee, prio_fee,
-                                                        tips, !rec->error_code, rec->insert_time_ns );
-  fd_gui_hist_ts_append( gui, FD_GUI_HIST_REPLAY_TXN, rec );
-}
-
-void
-fd_gui_handle_replay_txn( fd_gui_t *                       gui,
-                          fd_replay_txn_executed_t const * txn,
-                          long                             now ) {
-  if( FD_UNLIKELY( !gui->db || !gui->hist || txn->tick_sigverify_done==LONG_MAX || txn->tick_commit_end==LONG_MAX ) ) return;
-  long  tick_now   = fd_tickcount();
-  ulong requested  = fd_pack_compute_cost( TXN( txn->txn ), txn->txn->payload, NULL, NULL, NULL, NULL, NULL );
-  fd_gui_store_replay_txn_t rec = {
-    .insert_time_ns           = now,
-    .completion_time_ns       = fd_gui_tick_to_nanos( gui, now, tick_now, fd_long_max( txn->tick_sigverify_done, txn->tick_commit_end ) ),
-    .block_compute_unit_limit = txn->max_compute_units,
-    .slot                     = txn->slot,
-    .txn_idx                  = txn->index_in_slot,
-    .txn_exec_idx             = txn->exec_tile_idx,
-    .txn_sigverify_exec_idx   = txn->sigverify_exec_tile_idx,
-    .txn_start_shred_idx      = txn->txn->start_shred_idx,
-    .txn_end_shred_idx        = txn->txn->end_shred_idx,
-    .sigverify_start_ns       = fd_gui_tick_to_nanos( gui, now, tick_now, txn->tick_sigverify_disp ),
-    .sigverify_end_ns         = fd_gui_tick_to_nanos( gui, now, tick_now, txn->tick_sigverify_done ),
-    .load_start_ns            = fd_gui_tick_to_nanos( gui, now, tick_now, txn->tick_load_start ),
-    .check_start_ns           = fd_gui_tick_to_nanos( gui, now, tick_now, txn->tick_check_start ),
-    .exec_start_ns            = fd_gui_tick_to_nanos( gui, now, tick_now, txn->tick_exec_start ),
-    .commit_start_ns          = fd_gui_tick_to_nanos( gui, now, tick_now, txn->tick_commit_start ),
-    .commit_end_ns            = fd_gui_tick_to_nanos( gui, now, tick_now, txn->tick_commit_end ),
-    .transaction_fee          = txn->transaction_fee,
-    .priority_fee             = txn->priority_fee,
-    .tips                     = txn->tips,
-    .compute_units_requested  = (uint)requested,
-    .compute_units_consumed   = txn->compute_units_consumed,
-    .error_code               = (uint)(-(long)txn->txn_err),
-    .is_committable           = (uchar)!!txn->is_committable,
-    .is_fees_only             = (uchar)!!txn->is_fees_only,
-  };
-  fd_memcpy( rec.signature, txn->txn->payload+TXN( txn->txn )->signature_off, FD_TXN_SIGNATURE_SZ );
-  fd_gui_record_replay_txn( gui, &rec );
 }
 
 void
@@ -3965,6 +3441,7 @@ fd_gui_record_leader_txn( fd_gui_t *     gui,
                           ulong          txn_idx,
                           ulong          bank_idx,
                           ulong          slot,
+                          ulong          bank_seq,
                           ulong          block_compute_unit_limit,
                           fd_txn_ns_dt_t txn_ns_dt,
                           long           exec_end_ticks,
@@ -3982,6 +3459,7 @@ fd_gui_record_leader_txn( fd_gui_t *     gui,
     .completion_time_ns       = commit_end_ns,
     .block_compute_unit_limit = block_compute_unit_limit,
     .slot                     = slot,
+    .bank_seq                 = bank_seq,
     .txn_idx                  = txn_idx, /* pack index, not position in the produced block */
     .txn_exec_idx             = bank_idx,
     .txn_sigverify_exec_idx   = ULONG_MAX,
@@ -4059,7 +3537,7 @@ fd_gui_microblock_execution_end( fd_gui_t *     gui,
     }
 
     if( FD_LIKELY( gui->db && gui->hist && (txn_p->flags & FD_TXN_P_FLAGS_EXECUTE_SUCCESS) && exec_end_ticks!=LONG_MAX ) ) {
-      fd_gui_record_leader_txn( gui, txn_p, txn_idx, bank_idx, _slot, block_compute_unit_limit, txn_ns_dt, exec_end_ticks, tips, error_code, now );
+      fd_gui_record_leader_txn( gui, txn_p, txn_idx, bank_idx, _slot, bank_seq, block_compute_unit_limit, txn_ns_dt, exec_end_ticks, tips, error_code, now );
     }
   }
 

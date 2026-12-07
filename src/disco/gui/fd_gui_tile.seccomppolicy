@@ -5,8 +5,8 @@
 #                and does not use our XDP program.  It uses regular
 #                kernel sockets, so this is the socket file descriptor.
 #
-# db_fd: The gui database file is grown lazily as regions are claimed at
-#        runtime with fallocate(2).
+# db_fd: The gui database file is preallocated in privileged_init and
+#        large day records are zeroed at runtime with fallocate(2).
 #
 # epoll_inner_fd: Kernel file descriptors are waited by a separate tile
 #                 (the waker) for scheduling reasons, so file
@@ -94,17 +94,18 @@ close: (not (or (eq (arg 0) 2)
 
 
 
-# storage: growing the gui database requires resizing its backing file
+# storage: zeroing large gui database records uses fallocate(2)
 #
-# The gui database is a single file mapped into the gui tile's address
-# space in privileged_init.  db_fd is kept open (registered in
-# populate_allowed_fds) and can be used to allocate and extend the mapped
-# file at runtime with fallocate(2).
+# The gui database is a single file preallocated and mapped into the gui
+# tile's address space in privileged_init.  db_fd is kept open
+# (registered in populate_allowed_fds) so large day records can be zeroed
+# at runtime without faulting every page.
 #
-# arg 0 is the file descriptor to resize and arg 1 must be mode zero so
-# ranges cannot be punched, collapsed, or otherwise modified.
+# arg 0 is the file descriptor and arg 1 must be
+# FALLOC_FL_ZERO_RANGE|FALLOC_FL_KEEP_SIZE so ranges can only be zeroed
+# in place without changing the file size or punching/collapsing blocks.
 fallocate: (and (eq (arg 0) db_fd)
-                (eq (arg 1) 0))
+                (eq (arg 1) "FALLOC_FL_ZERO_RANGE|FALLOC_FL_KEEP_SIZE"))
 
 # waker: discover ready connections in the tile's inner epoll set
 #

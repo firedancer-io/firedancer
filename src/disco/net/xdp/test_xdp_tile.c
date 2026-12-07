@@ -519,6 +519,305 @@ send_fallback_pkt( fd_net_ctx_t * ctx,
   return pkt_sz;
 }
 
+/* Multi-shred RX steering test.  A net tile with three shred tiles
+   whose net_shred out links are created out of kind_id order, behind a
+   non-shred out link, so that no shred tile's out index equals its
+   kind_id.  Every output has a tiny mcache so that the per-output seqs
+   diverge and wrap quickly. */
+
+#define REPAIR_PORT ((ushort)4243)
+#define GOSSIP_PORT ((ushort)4244)
+
+#define STEER_SHRED_CNT (3UL)
+#define STEER_OUT_CNT   (4UL)  /* net_gossvf + 3 net_shred */
+#define STEER_DEPTH     (4UL)  /* per-output mcache depth */
+#define STEER_RING      (8U)   /* XDP RX and fill ring depth */
+#define STEER_FRAME_CNT (STEER_OUT_CNT*STEER_DEPTH+STEER_RING)
+
+/* STEER_DGRAM_MIN is the smallest shred datagram steered by its FEC
+   set rather than to shred:0 */
+#define STEER_DGRAM_MIN (offsetof( fd_shred_t, fec_set_idx )+sizeof(uint))
+
+/* steer_out_of_owner[k] is the out index of the net_shred link
+   consumed by shred:k */
+static ulong const steer_out_of_owner[ STEER_SHRED_CNT ] = { 2UL, 3UL, 1UL };
+
+static uchar steer_umem[ (STEER_FRAME_CNT+1UL)*FD_NET_MTU ] __attribute__((aligned(FD_NET_MTU)));
+static uchar steer_mcache_mem[ STEER_OUT_CNT ][ FD_MCACHE_FOOTPRINT( STEER_DEPTH, 0UL ) ] __attribute__((aligned(FD_MCACHE_ALIGN)));
+
+static struct {
+  fd_net_ctx_t      ctx;
+  fd_frag_meta_t *  mcache    [ STEER_OUT_CNT ];
+  ulong             seqs      [ STEER_OUT_CNT ];
+  ulong             depths    [ STEER_OUT_CNT ];
+  ulong             cr_avail  [ STEER_OUT_CNT ];
+  int               reliable  [ STEER_OUT_CNT ];
+  ulong             line_chunk[ STEER_OUT_CNT ][ STEER_DEPTH ]; /* expected mcache line chunks */
+  fd_stem_context_t stem;
+  struct xdp_desc   rx_ring[ STEER_RING ];
+  ulong             fr_ring[ STEER_RING ];
+  uint              rx_prod, rx_cons, fr_prod, fr_cons; /* kernel side */
+  ulong             pkt_cnt;
+} steer;
+
+/* steer_write_pkt writes an Eth/IPv4/UDP frame to dport carrying a
+   dgram_sz byte datagram.  If the datagram is large enough, it carries
+   a shred header with slot, shred_idx and fec_set_idx.  Returns the
+   frame size. */
+
+static ulong
+steer_write_pkt( uchar * frame,
+                 ushort  dport,
+                 ulong   slot,
+                 uint    fec_set_idx,
+                 uint    shred_idx,
+                 ulong   dgram_sz ) {
+  struct __attribute__((packed)) {
+    fd_eth_hdr_t eth;
+    fd_ip4_hdr_t ip4;
+    fd_udp_hdr_t udp;
+  } const hdr = {
+    .eth = { .net_type = fd_ushort_bswap( FD_ETH_HDR_TYPE_IP ) },
+    .ip4 = {
+      .verihl      = FD_IP4_VERIHL( 4, 5 ),
+      .protocol    = FD_IP4_HDR_PROTOCOL_UDP,
+      .net_tot_len = fd_ushort_bswap( (ushort)(sizeof(fd_ip4_hdr_t)+sizeof(fd_udp_hdr_t)+dgram_sz) ),
+      .saddr       = FD_IP4_ADDR( 198,51,100,1 )
+    },
+    .udp = {
+      .net_len   = fd_ushort_bswap( (ushort)(sizeof(fd_udp_hdr_t)+dgram_sz) ),
+      .net_sport = fd_ushort_bswap( 8001 ),
+      .net_dport = fd_ushort_bswap( dport )
+    }
+  };
+  fd_memcpy( frame, &hdr, sizeof(hdr) );
+  uchar * dgram = frame+sizeof(hdr);
+  for( ulong i=0UL; i<dgram_sz; i++ ) dgram[ i ] = (uchar)(shred_idx+i);
+  if( dgram_sz>=STEER_DGRAM_MIN ) {
+    FD_STORE( ulong, dgram+offsetof( fd_shred_t, slot        ), slot        );
+    FD_STORE( uint,  dgram+offsetof( fd_shred_t, idx         ), shred_idx   );
+    FD_STORE( uint,  dgram+offsetof( fd_shred_t, fec_set_idx ), fec_set_idx );
+  }
+  return sizeof(hdr)+dgram_sz;
+}
+
+/* steer_find_fec returns the next FEC set index at or after *cursor in
+   slot that is owned by shred:owner, and advances *cursor past it. */
+
+static uint
+steer_find_fec( ulong  slot,
+                uint * cursor,
+                ulong  owner ) {
+  uchar dgram[ STEER_DGRAM_MIN ] = {0};
+  FD_STORE( ulong, dgram+offsetof( fd_shred_t, slot ), slot );
+  for( ulong i=0UL; i<1024UL; i++ ) {
+    uint const fec = *cursor;
+    *cursor += 32U;
+    FD_STORE( uint, dgram+offsetof( fd_shred_t, fec_set_idx ), fec );
+    if( fd_net_shred_steer( dgram, sizeof(dgram), STEER_SHRED_CNT )==owner ) return fec;
+  }
+  FD_LOG_ERR(( "no FEC set in slot %lu owned by shred:%lu", slot, owner ));
+}
+
+/* steer_rx receives one packet (see steer_write_pkt) through the XDP
+   RX ring and net_rx_event.  Asserts it was published only to out link
+   exp_out, and that the frame returned to the fill ring is the one the
+   publish displaced from exp_out's mcache line. */
+
+static void
+steer_rx( ushort dport,
+          ulong  slot,
+          uint   fec_set_idx,
+          uint   shred_idx,
+          ulong  dgram_sz,
+          ulong  exp_out ) {
+  fd_net_ctx_t * ctx          = &steer.ctx;
+  fd_xsk_t *     xsk          = &ctx->xsk[ XSK_IDX_MAIN ];
+  ulong const    chunk0       = ctx->net.pkt_buf_chunk0;
+  ulong const    frame_chunks = FD_NET_MTU>>FD_CHUNK_LG_SZ;
+  ulong const    exp_proto    = dport==SHRED_PORT ? DST_PROTO_SHRED : dport==REPAIR_PORT ? DST_PROTO_REPAIR : DST_PROTO_GOSSIP;
+
+  /* Kernel moves a frame from FILL to RX.  Exercise packets starting
+     partway into the frame. */
+  FD_TEST( steer.fr_cons!=xsk->ring_fr.cached_prod );
+  ulong const pkt_off = xsk->ring_fr.frame_ring[ steer.fr_cons & (STEER_RING-1U) ] + (steer.pkt_cnt%3UL)*37UL;
+  steer.fr_cons++;
+  ulong const pkt_sz = steer_write_pkt( (uchar *)fd_chunk_to_laddr( ctx->net.pkt_buf_wksp_base, chunk0 )+pkt_off,
+                                        dport, slot, fec_set_idx, shred_idx, dgram_sz );
+  uint const rx_seq = xsk->ring_rx.cached_cons;
+  xsk->ring_rx.packet_ring[ rx_seq & (STEER_RING-1U) ] = (struct xdp_desc){ .addr=pkt_off, .len=(uint)pkt_sz };
+  steer.rx_prod = rx_seq+1U;
+
+  ulong seqs_before[ STEER_OUT_CNT ];
+  fd_memcpy( seqs_before, steer.seqs, sizeof(seqs_before) );
+  ulong const seq       = steer.seqs[ exp_out ];
+  ulong const line      = fd_mcache_line_idx( seq, STEER_DEPTH );
+  ulong const exp_free  = steer.line_chunk[ exp_out ][ line ];
+  uint  const fill_prod = xsk->ring_fr.cached_prod;
+
+  net_rx_event( ctx, &steer.stem, xsk, rx_seq );
+  FD_TEST( xsk->ring_rx.cached_cons==rx_seq+1U );
+
+  /* Published to exp_out only */
+  for( ulong o=0UL; o<STEER_OUT_CNT; o++ ) {
+    FD_TEST( steer.seqs[ o ]==fd_seq_inc( seqs_before[ o ], (ulong)(o==exp_out) ) );
+  }
+  ulong const pkt_chunk = chunk0+(pkt_off>>FD_CHUNK_LG_SZ);
+  fd_frag_meta_t const * mline = steer.mcache[ exp_out ]+line;
+  FD_TEST( fd_frag_meta_seq_query( mline )==seq );
+  FD_TEST( mline->chunk==pkt_chunk );
+  FD_TEST( mline->ctl==(pkt_off & (FD_CHUNK_SZ-1UL)) );
+  FD_TEST( mline->sz==pkt_sz );
+  FD_TEST( fd_disco_netmux_sig_proto( mline->sig )==exp_proto );
+  FD_TEST( fd_disco_netmux_sig_hdr_sz( mline->sig )==sizeof(fd_eth_hdr_t)+sizeof(fd_ip4_hdr_t)+sizeof(fd_udp_hdr_t) );
+
+  /* The frame displaced from exp_out's mcache line was recycled */
+  FD_TEST( xsk->ring_fr.cached_prod==fill_prod+1U );
+  FD_TEST( xsk->ring_fr.frame_ring[ fill_prod & (STEER_RING-1U) ]==
+           fd_ulong_align_dn( exp_free-chunk0, frame_chunks )<<FD_CHUNK_LG_SZ );
+  steer.line_chunk[ exp_out ][ line ] = pkt_chunk;
+  steer.pkt_cnt++;
+}
+
+static void
+test_rx_shred_steer( void ) {
+  memset( &steer, 0, sizeof(steer) );
+  fd_net_ctx_t * ctx          = &steer.ctx;
+  ulong const    frame_chunks = FD_NET_MTU>>FD_CHUNK_LG_SZ;
+  ulong const    chunk0       = frame_chunks; /* frame 0 is unused so no chunk is 0 */
+
+  /* Topology */
+  static fd_topo_t topo[1];
+  FD_TEST( fd_topob_new( topo, "test_shred_steer" ) );
+  fd_topob_wksp( topo, "wksp" );
+  fd_topo_tile_t * topo_tile = fd_topob_tile( topo, "net", "wksp", "wksp", 0UL, 0, 0, 0 );
+  topo_tile->net.shred_listen_port         = SHRED_PORT;
+  topo_tile->net.repair_client_listen_port = REPAIR_PORT;
+  topo_tile->net.gossip_listen_port        = GOSSIP_PORT;
+  for( ulong k=0UL; k<STEER_SHRED_CNT; k++ ) fd_topob_tile( topo, "shred", "wksp", "wksp", 0UL, 0, 0, 0 );
+  fd_topob_link( topo, "net_gossvf", "wksp", STEER_DEPTH, 0UL, 1UL );
+  fd_topob_tile_out( topo, "net", 0UL, "net_gossvf", 0UL );
+  ulong const link_consumer[ STEER_SHRED_CNT ] = { 2UL, 0UL, 1UL };
+  for( ulong k=0UL; k<STEER_SHRED_CNT; k++ ) {
+    fd_topob_link( topo, "net_shred", "wksp", STEER_DEPTH, 0UL, 1UL );
+    fd_topob_tile_out( topo, "net", 0UL, "net_shred", k );
+    fd_topob_tile_in( topo, "shred", link_consumer[ k ], "wksp", "net_shred", k, FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED );
+  }
+
+  fd_net_rx_protos_init( &ctx->net, topo, topo_tile );
+  FD_TEST( ctx->net.shred_out_cnt==STEER_SHRED_CNT );
+  for( ulong k=0UL; k<STEER_SHRED_CNT; k++ ) FD_TEST( ctx->net.shred_out_idx[ k ]==steer_out_of_owner[ k ] );
+  ulong out_idx, proto_id;
+  FD_TEST( fd_net_rx_proto_lookup( &ctx->net, SHRED_PORT,  &out_idx, &proto_id ) && proto_id==DST_PROTO_SHRED  );
+  FD_TEST( fd_net_rx_proto_lookup( &ctx->net, REPAIR_PORT, &out_idx, &proto_id ) && proto_id==DST_PROTO_REPAIR );
+  FD_TEST( fd_net_rx_proto_lookup( &ctx->net, GOSSIP_PORT, &out_idx, &proto_id ) && proto_id==DST_PROTO_GOSSIP && out_idx==0UL );
+
+  /* UMEM: frames [0,STEER_OUT_CNT*STEER_DEPTH) back the mcache lines,
+     the rest start in the fill ring */
+  ctx->net.pkt_buf_wksp_base = steer_umem;
+  ctx->net.pkt_buf_chunk0    = chunk0;
+  ctx->net.pkt_buf_wmark     = chunk0+(STEER_FRAME_CNT-1UL)*frame_chunks;
+  ulong frame = 0UL;
+  for( ulong o=0UL; o<STEER_OUT_CNT; o++ ) {
+    steer.mcache[ o ] = fd_mcache_join( fd_mcache_new( steer_mcache_mem[ o ], STEER_DEPTH, 0UL, 0UL ) );
+    FD_TEST( steer.mcache[ o ] );
+    steer.depths  [ o ] = STEER_DEPTH;
+    steer.cr_avail[ o ] = ULONG_MAX;
+    for( ulong j=0UL; j<STEER_DEPTH; j++ ) {
+      steer.line_chunk[ o ][ j ] = chunk0+(frame++)*frame_chunks;
+      steer.mcache[ o ][ j ].chunk = (uint)steer.line_chunk[ o ][ j ];
+    }
+  }
+  steer.stem = (fd_stem_context_t) {
+    .mcaches      = steer.mcache,
+    .seqs         = steer.seqs,
+    .depths       = steer.depths,
+    .cr_avail     = steer.cr_avail,
+    .out_reliable = steer.reliable
+  };
+
+  ctx->xsk_cnt = 1U;
+  fd_xsk_t * xsk = &ctx->xsk[ XSK_IDX_MAIN ];
+  xsk->ring_rx.packet_ring = steer.rx_ring;
+  xsk->ring_rx.depth       = STEER_RING;
+  xsk->ring_rx.prod        = &steer.rx_prod;
+  xsk->ring_rx.cons        = &steer.rx_cons;
+  xsk->ring_fr.frame_ring  = steer.fr_ring;
+  xsk->ring_fr.depth       = STEER_RING;
+  xsk->ring_fr.prod        = &steer.fr_prod;
+  xsk->ring_fr.cons        = &steer.fr_cons;
+  for( uint i=0U; i<STEER_RING; i++ ) steer.fr_ring[ i ] = (frame++)*FD_NET_MTU;
+  xsk->ring_fr.cached_prod = STEER_RING;
+  FD_TEST( frame==STEER_FRAME_CNT );
+
+  ulong const slot = 1000UL;
+  ulong const sz   = 128UL;
+  uint cursor = 0U;
+  uint fec[ STEER_SHRED_CNT ];
+  for( ulong k=0UL; k<STEER_SHRED_CNT; k++ ) fec[ k ] = steer_find_fec( slot, &cursor, k );
+
+  /* Turbine and repair shreds reach every owner, including the
+     nonzero ones, via the owner's out link.  The FEC sets share a slot
+     but have different owners. */
+  for( ulong k=0UL; k<STEER_SHRED_CNT; k++ ) {
+    steer_rx( SHRED_PORT,  slot, fec[ k ], fec[ k ],    sz, steer_out_of_owner[ k ] );
+    steer_rx( REPAIR_PORT, slot, fec[ k ], fec[ k ]+1U, sz, steer_out_of_owner[ k ] );
+  }
+
+  /* Every shred of a FEC set reaches the same owner, whether it
+     arrives over turbine or repair. */
+  for( uint i=0U; i<6U; i++ ) {
+    steer_rx( (i&1U) ? REPAIR_PORT : SHRED_PORT, slot, fec[ 1 ], fec[ 1 ]+i, sz+i, steer_out_of_owner[ 1 ] );
+  }
+
+  /* Datagrams too short for a FEC set index go to shred:0, and one
+     that just fits it is steered by FEC set. */
+  steer_rx( SHRED_PORT,  slot, fec[ 2 ], 0U, 0UL,                 steer_out_of_owner[ 0 ] );
+  steer_rx( SHRED_PORT,  slot, fec[ 2 ], 0U, STEER_DGRAM_MIN-1UL, steer_out_of_owner[ 0 ] );
+  steer_rx( REPAIR_PORT, slot, fec[ 1 ], 0U, STEER_DGRAM_MIN-1UL, steer_out_of_owner[ 0 ] );
+  steer_rx( SHRED_PORT,  slot, fec[ 2 ], 0U, STEER_DGRAM_MIN,     steer_out_of_owner[ 2 ] );
+  steer_rx( REPAIR_PORT, slot, fec[ 1 ], 0U, STEER_DGRAM_MIN,     steer_out_of_owner[ 1 ] );
+
+  /* Other protocols are not steered */
+  steer_rx( GOSSIP_PORT, slot, fec[ 2 ], 0U, sz, 0UL );
+
+  /* Uneven traffic makes the per-output seqs diverge while every
+     mcache wraps at least twice, so recycling from the wrong output's
+     mcache or seq is detected. */
+  static uchar const pattern[] = { 0,1,1,2,1,0,1,1,2,1 };
+  ulong pub_cnt[ STEER_SHRED_CNT ] = {0};
+  for( ulong i=0UL; pub_cnt[0]<=2UL*STEER_DEPTH || pub_cnt[1]<=2UL*STEER_DEPTH || pub_cnt[2]<=2UL*STEER_DEPTH; i++ ) {
+    FD_TEST( i<1000UL );
+    ulong const owner = pattern[ i%sizeof(pattern) ];
+    ulong const s     = slot+1UL+i/7UL;
+    steer_rx( (i&1UL) ? REPAIR_PORT : SHRED_PORT, s, steer_find_fec( s, &cursor, owner ), (uint)i, sz, steer_out_of_owner[ owner ] );
+    pub_cnt[ owner ]++;
+  }
+  FD_TEST( steer.seqs[ steer_out_of_owner[ 0 ] ]!=steer.seqs[ steer_out_of_owner[ 1 ] ] );
+
+  /* Every frame is in exactly one place: an mcache line or the fill
+     ring. */
+  uchar seen[ STEER_FRAME_CNT ] = {0};
+  for( ulong o=0UL; o<STEER_OUT_CNT; o++ ) {
+    for( ulong j=0UL; j<STEER_DEPTH; j++ ) {
+      FD_TEST( steer.mcache[ o ][ j ].chunk==steer.line_chunk[ o ][ j ] );
+      ulong const f = (steer.line_chunk[ o ][ j ]-chunk0)/frame_chunks;
+      FD_TEST( f<STEER_FRAME_CNT && !seen[ f ] );
+      seen[ f ] = 1;
+    }
+  }
+  FD_TEST( xsk->ring_fr.cached_prod-steer.fr_cons==STEER_RING );
+  for( uint i=steer.fr_cons; i!=xsk->ring_fr.cached_prod; i++ ) {
+    ulong const off = steer.fr_ring[ i & (STEER_RING-1U) ];
+    FD_TEST( fd_ulong_is_aligned( off, FD_NET_MTU ) );
+    ulong const f = off/FD_NET_MTU;
+    FD_TEST( f<STEER_FRAME_CNT && !seen[ f ] );
+    seen[ f ] = 1;
+  }
+  FD_TEST( ctx->net.metrics.rx_pkt_cnt==steer.pkt_cnt );
+
+  FD_LOG_NOTICE(( "test_rx_shred_steer: pass" ));
+}
 
 int
 main( int     argc,
@@ -526,6 +825,7 @@ main( int     argc,
   fd_boot( &argc, &argv );
 
   test_net_tx_ready();
+  test_rx_shred_steer();
 
   ulong cpu_idx = fd_tile_cpu_id( fd_tile_idx() );
   if( cpu_idx>fd_shmem_cpu_cnt() ) cpu_idx = 0UL;
@@ -621,8 +921,13 @@ main( int     argc,
   topo->objs[ topo_netdev_tbl_obj->id ].offset = (ulong)netdev_tbl_mem - (ulong)wksp;
   topo_tile->xdp.netdev_tbl_obj_id = topo_netdev_tbl_obj->id;
 
+  /* Dummy shred tile consuming net_shred (fd_topo_net_shred_outs
+     requires every net_shred link to have a shred consumer) */
+  fd_topob_tile( topo, "shred", "wksp", "wksp", cpu_idx, 0, 0, 0 );
+
   /* Attach links to tile */
   fd_topob_tile_out( topo, "net", 0UL, "net_shred", 0UL );
+  fd_topob_tile_in( topo, "shred", 0UL, "wksp", "net_shred", 0UL, FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED );
   fd_topob_tile_in( topo, "net", 0UL, "wksp", "shred_net", 0UL, 0, 1 );
 
   /* Manual "privileged_init/unprivileged init" */

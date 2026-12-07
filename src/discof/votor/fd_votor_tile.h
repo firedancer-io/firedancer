@@ -177,6 +177,36 @@ struct fd_votor_adopt_result {
 };
 typedef struct fd_votor_adopt_result fd_votor_adopt_result_t;
 
+/* Each votor_gui frag is a packed array of 1 to FD_VOTOR_GUI_REC_MAX
+   fd_votor_gui_rec_t (sz is a multiple of sizeof(fd_votor_gui_rec_t),
+   sig is unused), flushed once full or FD_VOTOR_GUI_FLUSH_NS after the
+   oldest record.
+
+   VOTE      vote accepted into the pool (first per voter per kind, or
+             per block hash for notar-fallback; later BLS rejections
+             are not subtracted)
+   VOTE_CAST own vote broadcast
+   VOTE_ACK  reward leader ACK for own vote */
+
+#define FD_VOTOR_GUI_REC_KIND_VOTE      (0)
+#define FD_VOTOR_GUI_REC_KIND_VOTE_CAST (1)
+#define FD_VOTOR_GUI_REC_KIND_VOTE_ACK  (2)
+
+struct fd_votor_gui_rec {
+  ulong  slot;
+  long   ts_ns;       /* fd_log_wallclock domain */
+  ulong  stake;       /* voter's stake (ours for CAST/ACK) */
+  ulong  total_stake; /* of the slot's epoch */
+  ushort rank;        /* voter's rank (ours for CAST/ACK) */
+  uchar  kind;        /* FD_VOTOR_GUI_REC_KIND_* */
+  uchar  sub;         /* FD_VOTE_KIND_* */
+};
+typedef struct fd_votor_gui_rec fd_votor_gui_rec_t;
+
+#define FD_VOTOR_GUI_REC_MAX  (102UL)
+#define FD_VOTOR_GUI_MTU      (FD_VOTOR_GUI_REC_MAX*sizeof(fd_votor_gui_rec_t))
+#define FD_VOTOR_GUI_FLUSH_NS (10L*1000L*1000L)
+
 extern fd_topo_run_tile_t fd_tile_votor;
 
 #endif /* HEADER_fd_src_discof_votor_fd_votor_tile_h */
