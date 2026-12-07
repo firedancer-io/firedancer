@@ -212,7 +212,7 @@ struct fd_topo_tile {
       fd_topo_net_tile_t net;
 
       char  if_name[ 16 ];
-      char  members[ FD_MLX5_MEMBER_MAX ][ 16 ];
+      fd_mlx5_member_t members[ FD_MLX5_MEMBER_MAX ];
       ulong member_cnt;
       uint  rx_queue_size;
       uint  tx_queue_size;

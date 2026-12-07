@@ -135,6 +135,7 @@ struct fd_mlx5_tile_if {
   int             rx_comp_channel_fd; /* completion channel of rx_cq, -1 if not efficient mode */
   fd_mlx5_tx_qp_t tx_qp;
 
+  uint            if_idx;
   uint            lkey;
   fd_uverbs_ctx_t uverbs;
 };
@@ -151,6 +152,8 @@ struct __attribute__((aligned(64UL))) fd_mlx5_tile {
   fd_mlx5_tile_if_t mlx5_ifs[ FD_MLX5_MEMBER_MAX ];
   ulong             if_cnt;
   ulong             tx_if_idx;
+  ulong             tx_up_cnt;
+  ulong             tx_up_ifs[ FD_MLX5_MEMBER_MAX ];
 
   /* Efficient mode only */
   uint has_out_credit;
@@ -169,6 +172,7 @@ struct __attribute__((aligned(64UL))) fd_mlx5_tile {
   /* Metric tracking */
   struct {
     ulong tx_no_buffer_cnt;
+    ulong tx_no_link_cnt;
   } metrics;
 };
 typedef struct fd_mlx5_tile fd_mlx5_tile_t;
@@ -779,6 +783,23 @@ park_wait( fd_mlx5_tile_t * ctx,
   return cause;
 }
 
+static void
+fd_mlx5_tile_refresh_tx_ifs( fd_mlx5_tile_t * ctx ) {
+  ctx->tx_up_cnt = 0UL;
+  for( ulong m=0UL; m<ctx->if_cnt; m++ ) {
+    fd_netdev_t const * dev = fd_netdev_tbl_query( &ctx->net.router.netdev_tbl, ctx->mlx5_ifs[m].if_idx );
+    if( dev && dev->oper_status==FD_OPER_STATUS_UP ) ctx->tx_up_ifs[ ctx->tx_up_cnt++ ] = m;
+  }
+}
+
+static inline ulong
+fd_mlx5_tile_select_tx_if( fd_mlx5_tile_t const * ctx,
+                           ulong                  hash ) {
+  if( FD_LIKELY( ctx->tx_up_cnt==1UL ) ) return ctx->tx_up_ifs[0];
+  /* Tile selection already uses the low bits of the flow hash. */
+  return ctx->tx_up_cnt ? ctx->tx_up_ifs[ fd_uint_hash( (uint)hash )%ctx->tx_up_cnt ] : ULONG_MAX;
+}
+
 /* before_frag resolves the TX route and checks SQ capacity */
 static inline int
 before_frag( fd_mlx5_tile_t * ctx,
@@ -791,7 +812,12 @@ before_frag( fd_mlx5_tile_t * ctx,
 
   if( !fd_net_tx_select( &ctx->net, sig ) ) return 1;
 
-  ctx->tx_if_idx = 0UL;
+  fd_net_tx_route_t const * route = &ctx->net.tx_route;
+  ctx->tx_if_idx = route->use_loopback || route->routing_failure ? 0UL : fd_mlx5_tile_select_tx_if( ctx, fd_disco_netmux_sig_hash( sig ) );
+  if( FD_UNLIKELY( ctx->tx_if_idx==ULONG_MAX ) ) {
+    ctx->metrics.tx_no_link_cnt++;
+    return 1;
+  }
 
   /* Drop the packet if no SQ WQE is available. */
   fd_mlx5_tx_qp_t const * tx_qp       = &ctx->mlx5_ifs[ ctx->tx_if_idx ].tx_qp;
@@ -959,6 +985,7 @@ metrics_write( fd_mlx5_tile_t * ctx ) {
   FD_MCNT_SET(   MLX5, PKT_TX_COMPLETED,       ctx->net.metrics.tx_pkt_cnt            );
   FD_MCNT_SET(   MLX5, PKT_TX_COMPLETED_BYTES, ctx->net.metrics.tx_bytes_total        );
   ctx->net.metrics.tx_drop_cnt[ FD_METRICS_ENUM_PKT_TX_DROP_REASON_V_RING_FULL_IDX ] = ctx->metrics.tx_no_buffer_cnt;
+  FD_MCNT_SET(   MLX5, PKT_TX_NO_LINK_DROPPED, ctx->metrics.tx_no_link_cnt                );
   FD_MCNT_ENUM_COPY( MLX5, PKT_TX_DROPPED,          ctx->net.metrics.tx_drop_cnt             );
   FD_MCNT_ENUM_COPY( MLX5, PKT_TX_ROUTED,           ctx->net.metrics.tx_route_result_cnt     );
   FD_MCNT_ENUM_COPY( MLX5, PKT_TX_SLOW_PATH_ROUTED, ctx->net.metrics.tx_slow_path_reason_cnt );
@@ -974,6 +1001,7 @@ during_housekeeping( fd_mlx5_tile_t * ctx ) {
 
   if( FD_UNLIKELY( fd_netdev_tbl_refresh( &ctx->net.router.netdev_tbl, &ctx->net.router.netdev_shared, &ctx->netdev_seq ) ) ) {
     fd_net_gre_tunnels_refresh( &ctx->net, &ctx->net.router.netdev_tbl );
+    fd_mlx5_tile_refresh_tx_ifs( ctx );
   }
 }
 
@@ -1159,19 +1187,14 @@ fd_topo_install_mlx5( fd_topo_t *     topo,
   }
   for( ulong m=0UL; m<first->if_cnt; m++ ) {
     fd_mlx5_tile_if_t * first_if = &first->mlx5_ifs[m];
-    char const * if_name = first_tile->mlx5.members[m];
-    char rdma_device_name[ FD_MLX5_RDMA_NAME_MAX ];
-    uint rdma_port_num;
-    if( FD_UNLIKELY( !fd_mlx5_rdma_dev_find( rdma_device_name, &rdma_port_num, if_name ) ) ) {
-      FD_LOG_ERR(( "finding RDMA device port for interface `%s` failed (%i-%s)", if_name, errno, fd_io_strerror( errno ) ));
-    }
+    fd_mlx5_member_t const * member = &first_tile->mlx5.members[m];
     FD_LOG_INFO(( "Opening direct mlx5 device `%s` port %u for %lu tiles",
-                  rdma_device_name, rdma_port_num, tile_cnt ));
+                  member->rdma_name, member->rdma_port, tile_cnt ));
     fd_mlx5_rss_qp_t outer_rss_qp;
     fd_mlx5_rss_qp_t gre_rss_qp;
     if( FD_UNLIKELY( !fd_uverbs_init( &first_if->uverbs, queues[m], tile_cnt,
                                       &outer_rss_qp, &gre_rss_qp,
-                                      rdma_device_name, rdma_port_num ) ) ) {
+                                      member->rdma_name, member->rdma_port ) ) ) {
       FD_LOG_ERR(( "direct mlx5 setup failed (%i-%s)", errno, fd_io_strerror( errno ) ));
     }
 
@@ -1293,6 +1316,7 @@ unprivileged_init( fd_topo_t const *      topo,
   FD_TEST( ctx->if_cnt && ctx->if_cnt==tile->mlx5.member_cnt && ctx->if_cnt<=FD_MLX5_MEMBER_MAX );
   ctx->tx_if_idx = 0UL;
   for( ulong m=0UL; m<ctx->if_cnt; m++ ) {
+    ctx->mlx5_ifs[m].if_idx = tile->mlx5.members[m].if_idx;
     ctx->mlx5_ifs[m].tx_qp.sq_wqe_buf_chunk = FD_SCRATCH_ALLOC_APPEND( scratch, alignof(uint), tile->mlx5.tx_queue_size*sizeof(uint) );
   }
 
@@ -1373,6 +1397,7 @@ unprivileged_init( fd_topo_t const *      topo,
 
   ctx->netdev_seq = fd_netdev_tbl_copy( &ctx->net.router.netdev_tbl, &ctx->net.router.netdev_shared );
   fd_net_gre_tunnels_refresh( &ctx->net, &ctx->net.router.netdev_tbl );
+  fd_mlx5_tile_refresh_tx_ifs( ctx );
   ctx->net.bind_address = tile->mlx5.net.bind_address;
 
   ulong neigh4_obj_id = tile->mlx5.neigh4_obj_id;

@@ -154,7 +154,7 @@ static fd_metrics_sample_field_t const fields_net[ 89 ] = {
   { FD_METRICS_COUNTER_NET_VLAN_PKT_RX_OFF, 48U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
 };
 
-static fd_metrics_sample_field_t const fields_mlx5[ 75 ] = {
+static fd_metrics_sample_field_t const fields_mlx5[ 76 ] = {
   { FD_METRICS_GAUGE_TILE_PID_OFF, 8U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_GAUGE_TILE_TID_OFF, 9U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_GAUGE_TILE_LAST_CPU_INDEX_OFF, 10U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
@@ -215,6 +215,7 @@ static fd_metrics_sample_field_t const fields_mlx5[ 75 ] = {
   { FD_METRICS_COUNTER_MLX5_PKT_TX_DROPPED_GRE_NO_ROUTE_OFF, 9U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_MLX5_PKT_TX_DROPPED_SOCKET_SEND_FAILURE_OFF, 10U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { 0, 0U, FD_METRICS_SAMPLE_CLOSE, NULL, 0UL },
+  { FD_METRICS_COUNTER_MLX5_PKT_TX_NO_LINK_DROPPED_OFF, 41U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_MLX5_PKT_TX_ROUTED_OFF, 38U, FD_METRICS_SAMPLE_OPEN, NULL, 0UL },
   { FD_METRICS_COUNTER_MLX5_PKT_TX_ROUTED_FAST_PATH_OFF, 1U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_MLX5_PKT_TX_ROUTED_SLOW_PATH_OFF, 2U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
@@ -4961,7 +4962,7 @@ static fd_metrics_sample_field_t const fields_link[ 9 ] = {
 
 fd_metrics_sample_schema_t const fd_metrics_sample_tiles[] = {
   { "net", 22U, fields_net, 89UL, 1020UL },
-  { "mlx5", 23U, fields_mlx5, 75UL, 871UL },
+  { "mlx5", 23U, fields_mlx5, 76UL, 883UL },
   { "iavf", 64U, fields_iavf, 79UL, 919UL },
   { "sock", 24U, fields_sock, 52UL, 657UL },
   { "quic", 25U, fields_quic, 129UL, 1440UL },

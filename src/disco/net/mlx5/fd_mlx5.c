@@ -187,37 +187,13 @@ fd_mlx5_rdma_port_contains_if( char const * rdma_name,
   return result;
 }
 
+/* fd_mlx5_port_find searches the RDMA class or one PCI function's RDMA devices. */
 static int
-fd_mlx5_rdma_port_matches_if( char const * rdma_name,
-                              uint         port,
-                              char const * interface_name ) {
-  int match = fd_mlx5_rdma_port_contains_if( rdma_name, port, interface_name );
-  if( FD_UNLIKELY( match<0 ) ) return -1;
-  if( match ) return 1;
-  if( !fd_bonding_is_master( interface_name ) ) return 0;
-
-  fd_bonding_slave_iter_t   iter_mem[1];
-  fd_bonding_slave_iter_t * iter = fd_bonding_slave_iter_init( iter_mem, interface_name );
-  while( !fd_bonding_slave_iter_done( iter ) ) {
-    char const * slave_interface_name = fd_bonding_slave_iter_ele( iter );
-    match = fd_mlx5_rdma_port_contains_if( rdma_name, port, slave_interface_name );
-    if( FD_UNLIKELY( match<0 ) ) return -1;
-    if( match ) return 1;
-    fd_bonding_slave_iter_next( iter );
-  }
-
-  return 0;
-}
-
-int
-fd_mlx5_rdma_dev_find( char         rdma_name[ FD_MLX5_RDMA_NAME_MAX ],
-                       uint *       rdma_port,
-                       char const * interface_name ) {
-  rdma_name[0] = '\0';
-  *rdma_port   = 0U;
-
-  DIR * infiniband_dir = opendir( "/sys/class/infiniband" );
-  if( FD_UNLIKELY( !infiniband_dir ) ) return 0;
+fd_mlx5_port_find( char const *       devices_path,
+                   char const *       gid_if_name,
+                   fd_mlx5_member_t * member ) {
+  DIR * infiniband_dir = opendir( devices_path );
+  if( FD_UNLIKELY( !infiniband_dir ) ) return -1;
 
   ulong match_cnt = 0UL;
   int err = 0;
@@ -232,7 +208,7 @@ fd_mlx5_rdma_dev_find( char         rdma_name[ FD_MLX5_RDMA_NAME_MAX ],
 
     char device_ports_path[ PATH_MAX ];
     int const device_ports_path_sz = snprintf( device_ports_path, sizeof(device_ports_path),
-                                               "/sys/class/infiniband/%s/ports", device_entry->d_name );
+                                               "%s/%s/ports", devices_path, device_entry->d_name );
     if( FD_UNLIKELY( device_ports_path_sz<=0 || (ulong)device_ports_path_sz>=sizeof(device_ports_path) ) ) {
       err = ENAMETOOLONG;
       break;
@@ -255,7 +231,7 @@ fd_mlx5_rdma_dev_find( char         rdma_name[ FD_MLX5_RDMA_NAME_MAX ],
       char * port_end;
       ulong const port_num = strtoul( port_entry->d_name, &port_end, 10 );
       if( !port_num || *port_end || port_num>(ulong)UCHAR_MAX ) continue;
-      int const match = fd_mlx5_rdma_port_matches_if( device_entry->d_name, (uint)port_num, interface_name );
+      int const match = gid_if_name ? fd_mlx5_rdma_port_contains_if( device_entry->d_name, (uint)port_num, gid_if_name ) : 1;
       if( FD_UNLIKELY( match<0 ) ) {
         err = errno;
         break;
@@ -264,8 +240,12 @@ fd_mlx5_rdma_dev_find( char         rdma_name[ FD_MLX5_RDMA_NAME_MAX ],
 
       match_cnt++;
       if( match_cnt==1UL ) {
-        fd_cstr_ncpy( rdma_name, device_entry->d_name, FD_MLX5_RDMA_NAME_MAX );
-        *rdma_port = (uint)port_num;
+        if( FD_UNLIKELY( strlen( device_entry->d_name )>=sizeof(member->rdma_name) ) ) {
+          err = ENAMETOOLONG;
+          break;
+        }
+        fd_cstr_ncpy( member->rdma_name, device_entry->d_name, sizeof(member->rdma_name) );
+        member->rdma_port = (uint)port_num;
       }
     }
     if( FD_UNLIKELY( closedir( ports_dir ) && !err ) ) err = errno;
@@ -273,19 +253,132 @@ fd_mlx5_rdma_dev_find( char         rdma_name[ FD_MLX5_RDMA_NAME_MAX ],
   }
 
   if( FD_UNLIKELY( closedir( infiniband_dir ) && !err ) ) err = errno;
+  if( !err && match_cnt!=1UL ) err = match_cnt ? EEXIST : ENOENT;
   if( FD_UNLIKELY( err ) ) {
-    rdma_name[0] = '\0';
-    *rdma_port   = 0U;
-    errno        = err;
+    errno = err;
+    return -1;
+  }
+  return 0;
+}
+
+static int
+fd_mlx5_member_find( char const *       if_name,
+                     fd_mlx5_member_t * member ) {
+  member->if_idx = if_nametoindex( if_name );
+  if( FD_UNLIKELY( !member->if_idx ) ) return -1;
+  if( !fd_mlx5_port_find( "/sys/class/infiniband", if_name, member ) ) return 0;
+  if( errno!=ENOENT ) return -1;
+
+  /* A bond member may have no GID under its own interface name.  A
+     single RDMA port on its PCI function still identifies it uniquely. */
+  char path[ PATH_MAX ];
+  FD_TEST( fd_cstr_printf_check( path, sizeof(path), NULL, "/sys/class/net/%s/device/infiniband", if_name ) );
+  return fd_mlx5_port_find( path, NULL, member );
+}
+
+static int
+fd_mlx5_same_port( fd_mlx5_member_t const * a,
+                   fd_mlx5_member_t const * b ) {
+  return a->rdma_port==b->rdma_port && !strcmp( a->rdma_name, b->rdma_name );
+}
+
+/* fd_mlx5_card_id identifies the adapter behind a bond member.  mlx5
+   exposes its system image GUID through phys_switch_id on e-switch
+   managers.  Other PFs on the same PCI device share its slot address. */
+static int
+fd_mlx5_card_id( char const * if_name,
+                 char         id[ 66 ] ) {
+  char path[ PATH_MAX ];
+  FD_TEST( fd_cstr_printf_check( path, sizeof(path), NULL, "/sys/class/net/%s/phys_switch_id", if_name ) );
+  FILE * file = fopen( path, "r" );
+  int err = errno;
+  if( file ) {
+    err = 0;
+    if( !fgets( id, 66, file ) ) err = ferror( file ) ? errno : ENODATA;
+    else if( id[0]=='\n' )      err = ENODATA;
+    else if( !strchr( id, '\n' ) ) err = EOVERFLOW;
+    if( fclose( file ) && !err ) err = errno;
+    if( !err ) return 0;
+  }
+  if( err!=EOPNOTSUPP && err!=ENOENT && err!=ENODATA ) { errno = err; return -1; }
+
+  FD_TEST( fd_cstr_printf_check( path, sizeof(path), NULL, "/sys/class/net/%s/device", if_name ) );
+  char device[ PATH_MAX ];
+  if( !realpath( path, device ) ) return -1;
+  char const * pci = strrchr( device, '/' );
+  uint domain, bus, slot, function;
+  int len = 0;
+  if( !pci || sscanf( pci+1, "%x:%x:%x.%x%n", &domain, &bus, &slot, &function, &len )!=4 || pci[1+len] ) {
+    errno = ENODEV;
+    return -1;
+  }
+  FD_TEST( fd_cstr_printf_check( id, 66, NULL, "%x:%x:%x", domain, bus, slot ) );
+  return 0;
+}
+
+int
+fd_mlx5_members_find( char const *     if_name,
+                      fd_mlx5_member_t members[ FD_MLX5_MEMBER_MAX ],
+                      ulong *          member_cnt ) {
+  *member_cnt = 0UL;
+  if( !fd_bonding_is_master( if_name ) ) {
+    members[0].if_idx = if_nametoindex( if_name );
+    if( !members[0].if_idx || fd_mlx5_port_find( "/sys/class/infiniband", if_name, members ) ) return -1;
+    *member_cnt = 1UL;
     return 0;
   }
-  if( FD_UNLIKELY( match_cnt!=1UL ) ) {
-    errno = match_cnt ? EEXIST : ENOENT;
-    rdma_name[0] = '\0';
-    *rdma_port   = 0U;
-    return 0;
+
+  fd_bonding_slave_iter_t iter[1];
+  char const * names[ FD_MLX5_MEMBER_MAX ];
+  ulong slave_cnt = 0UL;
+  ulong port_cnt  = 0UL;
+  int missing = 0;
+  int shared  = 0;
+  for( fd_bonding_slave_iter_init( iter, if_name ); !fd_bonding_slave_iter_done( iter ); fd_bonding_slave_iter_next( iter ) ) {
+    if( FD_UNLIKELY( slave_cnt==FD_MLX5_MEMBER_MAX ) ) { errno = E2BIG; return -1; }
+    char const * slave = fd_bonding_slave_iter_ele( iter );
+    names[slave_cnt++] = slave;
+    fd_mlx5_member_t member;
+    if( fd_mlx5_member_find( slave, &member ) ) {
+      if( errno!=ENOENT ) return -1;
+      missing = 1;
+      continue;
+    }
+    ulong m = 0UL;
+    while( m<port_cnt && !fd_mlx5_same_port( members+m, &member ) ) m++;
+    if( m==port_cnt ) members[port_cnt++] = member;
+    else              shared = 1;
   }
-  return 1;
+  if( FD_UNLIKELY( !slave_cnt ) ) { errno = ENODEV; return -1; }
+
+  if( missing ) {
+    /* mlx5 RoCE LAG can expose just one RDMA port for the whole bond.
+       Verify that a member without its own port belongs to the same
+       adapter before using the bond's GID for it. */
+    if( port_cnt>1UL ) { errno = ENOENT; return -1; }
+    fd_mlx5_member_t bond = {0};
+    if( fd_mlx5_port_find( "/sys/class/infiniband", if_name, &bond ) ) return -1;
+    if( port_cnt && !fd_mlx5_same_port( members, &bond ) ) { errno = EEXIST; return -1; }
+    char first_id[66];
+    if( fd_mlx5_card_id( names[0], first_id ) ) return -1;
+    for( ulong i=1UL; i<slave_cnt; i++ ) {
+      char id[66];
+      if( fd_mlx5_card_id( names[i], id ) ) return -1;
+      if( strcmp( first_id, id ) ) { errno = ENODEV; return -1; }
+    }
+    members[0] = bond;
+    port_cnt   = 1UL;
+  }
+
+  if( port_cnt==1UL && (missing || shared) ) {
+    members[0].if_idx = if_nametoindex( if_name );
+    if( FD_UNLIKELY( !members[0].if_idx ) ) return -1;
+  } else if( shared || (port_cnt>1UL && !fd_bonding_is_lacp( if_name )) ) {
+    errno = EOPNOTSUPP;
+    return -1;
+  }
+  *member_cnt = port_cnt;
+  return 0;
 }
 
 int

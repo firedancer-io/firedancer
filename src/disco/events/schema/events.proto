@@ -10798,6 +10798,8 @@ message MetricsMlx5 {
   MetricsMlx5PktTxSlowPathRouted pkt_tx_slow_path_routed = 39;
   // Packets submitted to a kernel socket on the slow path
   uint64 pkt_tx_slow_path_submitted = 40;
+  // Transmit jobs dropped because no configured interface is operationally up
+  uint64 pkt_tx_no_link_dropped = 41;
 }
 
 // Metrics of one sock tile instance, one row per sweep
