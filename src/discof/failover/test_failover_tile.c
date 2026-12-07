@@ -1297,6 +1297,37 @@ test_reject_peer_history( ulong advertised_tip, ulong rec_cnt, ulong trim, uchar
   controller_fini( ctx );
 }
 
+static void
+test_rejected_history_bounds( ulong tip, ulong last_leader_slot, ulong vote_bound, ulong expected ) {
+  fd_failover_tile_ctx_t * ctx = controller_init( 0 );
+  open_request( ctx, FD_FAILOVER_ACTION_HANDOFF_WAIT_PEER );
+  pair( ctx, 77UL, 1, 1000L );
+  ctx->peer_floor = 100UL;
+  ctx->cmd_nonce  = 1UL;
+  static fd_votor_hist_t hist;
+  fd_memset( &hist, 0, sizeof(hist) );
+  hist.anchor           = 90UL;
+  hist.last_leader_slot = last_leader_slot;
+  hist.vote_bound       = vote_bound;
+  hist.rec_cnt          = 1UL;
+  hist.rec[ 0 ].slot    = tip;
+  hist.rec[ 0 ].flags   = FD_VOTOR_HIST_FLAG_VOTED;
+  fd_failover_history_t history;
+  FD_TEST( !fd_votor_hist_ser( &hist, history.state, sizeof(history.state), &history.sz ) );
+  uchar payload[ FD_FAILOVER_DEMOTED_PAYLOAD_MAX ];
+  ulong sz = fd_failover_demoted_encode( payload, ctx->request.id, OUR_BOOT_ID, tip, history.state, history.sz );
+  FD_TEST( sz );
+  deliver( ctx, FD_FAILOVER_MSG_DEMOTED, payload, sz );
+  FD_TEST( ctx->cmd_done && ctx->cmd_result==FD_FAILOVER_CONTROL_RESULT_ADOPTION_FAILED && !ctx->adopt_request_id );
+  fd_failover_handoff_result_t result = { .handoff_id=ctx->request.id, .result=FD_FAILOVER_CONTROL_RESULT_HANDOFF_ABORTED };
+  deliver( ctx, FD_FAILOVER_MSG_HANDOFF_RESULT, &result, sizeof(result) );
+  FD_TEST( ctx->action==FD_FAILOVER_ACTION_IDLE );
+  publish_cmd_answer( ctx, stem );
+  FD_TEST( operator_promote( ctx, FD_ADMINCTL_FAILOVER_FLAG_TAKEOVER|FD_ADMINCTL_FAILOVER_FLAG_FORCE, 1000L )==FD_FAILOVER_CMD_PENDING );
+  FD_TEST( is_replay_ready( ctx ) && FD_LOAD( ulong, ctx->promotion.adopt.state )==expected );
+  controller_fini( ctx );
+}
+
 /* A full pool refuses new candidates. */
 static void
 fill( fd_failover_channel_t * ch,
@@ -1538,6 +1569,9 @@ main( int argc, char ** argv ) {
   test_reject_peer_history( 101UL, 6UL, 1UL, FD_FAILOVER_REJECT_ADOPTION_FAILED   ); /* truncated */
   test_reject_peer_history( 101UL, 0UL, 0UL, FD_FAILOVER_REJECT_ADOPTION_FAILED   ); /* empty */
   test_reject_peer_history( 151UL, 6UL, 0UL, FD_FAILOVER_REJECT_ADOPTION_MISMATCH ); /* tip mismatch */
+  test_rejected_history_bounds( 99UL, 116UL, 119UL, 119UL );
+  test_rejected_history_bounds( 99UL, 116UL, FD_FAILOVER_SLOT_NULL, 116UL );
+  test_rejected_history_bounds( 99UL, FD_FAILOVER_SLOT_NULL, FD_FAILOVER_SLOT_NULL, 100UL );
   test_session_wait();
   test_demoter_is_a_sighting();
   test_restarted_holder_heard();

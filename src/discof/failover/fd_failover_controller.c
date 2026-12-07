@@ -487,6 +487,7 @@ on_admin_operator_action_msg( fd_failover_tile_ctx_t *       ctx,
     ctx->staked_seen_at = 0L;
     ctx->holder_seen_at = 0L;
     ctx->peer_floor     = FD_FAILOVER_SLOT_NULL;
+    ctx->peer_bound     = FD_FAILOVER_SLOT_NULL;
     ctx->own_floor      = FD_FAILOVER_SLOT_NULL;
     ctx->own_voted      = 0;
     ctx->target_since   = fd_failover_clock();
@@ -799,7 +800,10 @@ start_promotion( fd_failover_tile_ctx_t *   ctx,
   if( source==FD_FAILOVER_SOURCE_PEER ) {
     fd_failover_history_t const * received = &ctx->peer_history;
     fd_votor_hist_t hist;
-    if( FD_UNLIKELY( fd_votor_hist_de( received->state, received->sz, &hist ) || !hist.rec_cnt ) ) { reject_promotion( ctx, FD_FAILOVER_REJECT_ADOPTION_FAILED, 1 ); return; }
+    if( FD_UNLIKELY( fd_votor_hist_de( received->state, received->sz, &hist ) ) ) { reject_promotion( ctx, FD_FAILOVER_REJECT_ADOPTION_FAILED, 1 ); return; }
+    /* A later empty takeover keeps these bounds even if this history is rejected. */
+    ctx->peer_bound = max_slot( ctx->peer_bound, max_slot( hist.vote_bound, hist.last_leader_slot ) );
+    if( FD_UNLIKELY( !hist.rec_cnt ) ) { reject_promotion( ctx, FD_FAILOVER_REJECT_ADOPTION_FAILED, 1 ); return; }
     if( FD_UNLIKELY( fd_votor_hist_tip( &hist )!=received->tip ) ) { reject_promotion( ctx, FD_FAILOVER_REJECT_ADOPTION_MISMATCH, 1 ); return; }
     if( FD_UNLIKELY( !ctx->promotion.force && ctx->promotion.floor!=FD_FAILOVER_SLOT_NULL && received->tip<ctx->promotion.floor ) ) {
       LOG_CMD_STEP( ctx, "%s requires vote history through slot %lu, the peer's history ends at slot %lu", ctx->promotion.label, ctx->promotion.floor, received->tip );
@@ -810,6 +814,7 @@ start_promotion( fd_failover_tile_ctx_t *   ctx,
     ctx->current_history = hist;
     ctx->adopt_anchor    = hist.anchor;
   } else {
+    ctx->promotion.floor         = max_slot( ctx->promotion.floor, ctx->peer_bound );
     ctx->promotion.adopt.tip     = FD_FAILOVER_SLOT_NULL;
     ctx->current_history.rec_cnt = 0UL;
     ctx->adopt_anchor            = FD_FAILOVER_SLOT_NULL;
