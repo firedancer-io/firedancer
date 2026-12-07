@@ -45,8 +45,10 @@
    continues its usual path to the Linux networking stack, where it will
    be allocated in sk_buff, and eventually flow through ip_rcv(), tc,
    and netfilter before reaching downstream sockets.
-   If the `XDP_REDIRECT` action is taken however, the packet is copied
-   to the UMEM of an XSK, and a RX queue entry is allocated.
+   If the `XDP_REDIRECT` action is taken however, the packet is handed
+   to an XSK, and a RX queue entry is allocated.  In copy mode, the
+   kernel copies the packet into a UMEM frame.  In zero copy mode, the
+   NIC already wrote the packet into a UMEM frame via DMA.
    The more generic `XDP_FLAGS_SKB_MODE` XDP mode falls back to sk_buff-
    based memory mgmt (still skipping the rest of the generic path), but
    is more widely available.
@@ -270,7 +272,8 @@ FD_PROTOTYPES_BEGIN
    on software-copied out to skbs again.  This further implies that
    enabling AF_XDP can slow down the regular kernel receive path.
 
-   Requires CAP_SYS_ADMIN. May issue the following syscalls:
+   Requires CAP_NET_RAW to create the socket, and CAP_NET_ADMIN to
+   enable preferred busy polling.  May issue the following syscalls:
 
    - socket( AF_XDP, SOCK_RAW, 0 ) = fd
    - setsockopt( fd, SOL_XDP or SOL_SOCKET, ... )
