@@ -102,7 +102,10 @@ FD_PROTOTYPES_BEGIN
       cert and the finalization cert are in two different epochs.
    5. An arbitrary amount of padding (4096 accounts) to account for
       the fact that there are a small number of accesses with no
-      protocol bound, for example feature gate activations. */
+      protocol bound, for example feature gate activations.
+      Note that feature gate activations are limited to the pubkeys in
+      Firedancer's feature map, so these are not unbounded, but there
+      is not a strict protocol bound. 4096 gives us a lot of headroom. */
 #define FD_RUNTIME_MAX_ACC_WRITES_PER_SLOT (FD_RUNTIME_MAX_TXN_ACC_WRITES_PER_SLOT + \
                                             FD_RUNTIME_MAX_EPOCH_REWARD_ACC_WRITES_PER_SLOT + \
                                             9UL + \
