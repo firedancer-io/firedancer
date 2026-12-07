@@ -99,11 +99,15 @@ FD_PROTOTYPES_BEGIN
       - Leader Vote Account (Alpenglow)
    4. Alpenglow rewards can touch the full VAT vote set up to 2 times.
       This happens in the case near the epoch boundary where the reward
-      cert and the finalization cert are in two different epochs. */
+      cert and the finalization cert are in two different epochs.
+   5. An arbitrary amount of padding (4096 accounts) to account for
+      the fact that there are a small number of accesses with no
+      protocol bound, for example feature gate activations. */
 #define FD_RUNTIME_MAX_ACC_WRITES_PER_SLOT (FD_RUNTIME_MAX_TXN_ACC_WRITES_PER_SLOT + \
                                             FD_RUNTIME_MAX_EPOCH_REWARD_ACC_WRITES_PER_SLOT + \
                                             9UL + \
-                                            (2UL * FD_RUNTIME_MAX_VAT_VOTE_ACCOUNTS))
+                                            (2UL * FD_RUNTIME_MAX_VAT_VOTE_ACCOUNTS) + \
+                                            4096UL)
 
 /* FD_RUNTIME_ACC_DATA_GROWTH_MAX_PER_TXN is the protocol level hardcoded
    limit on the total account data growth (sum of resize deltas) across a

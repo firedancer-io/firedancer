@@ -83,10 +83,8 @@ typedef struct fd_sched fd_sched_t;
    binomial with a mean of at most the target, and exceeding 8k is a
    super high deviation event.  Only a warmup epoch, which pays every
    stake account in a single partition, could potentially escape that
-   bound.
-
-   FIXME These should scale with CU and block time. */
-#define FD_SCHED_LTHASH_TXN_WRITERS_MAX  (203250UL)
+   bound. */
+#define FD_SCHED_LTHASH_TXN_WRITERS_MAX  (FD_RUNTIME_MAX_TXN_ACC_WRITES_PER_SLOT)
 #define FD_SCHED_LTHASH_START_WRITES_MAX (FD_RDISP_MAX_WRITERS_PER_BLOCK-FD_SCHED_LTHASH_TXN_WRITERS_MAX)
 
 struct fd_sched_alut_ctx {
