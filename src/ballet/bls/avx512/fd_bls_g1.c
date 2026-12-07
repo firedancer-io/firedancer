@@ -152,40 +152,52 @@ fd_bls_g1_sum_batch( fd_bls_pub_t *             out,
     return;
   }
 
+  fd_bls_fp_pub_t w[2];
   int affine = 1;
   fd_bls_fp_t one; fd_bls_fp_one( &one );
   for( ulong i=0UL; i<cnt; i++ ) {
-    affine &= fd_bls_fp_equal( &pubs[i]->z, &one ) | fd_bls_pub_is_inf( pubs[i] );
+    fd_bls_fpr_pub_ld( &w[0], pubs[i] );
+    affine &= fd_bls_fp_equal( &w[0].z, &one ) | fd_bls_pub_is_inf( pubs[i] );
   }
   if( FD_UNLIKELY( !affine ) ) {
-    fd_bls_pub_t acc = *pubs[0];
+    fd_bls_fp_pub_t acc;
+    fd_bls_fpr_pub_ld( &acc, pubs[0] );
     for( ulong i=1UL; i<cnt; i++ ) {
-      if( !fd_bls_pub_is_inf( pubs[i] ) ) fd_bls_g1_add( &acc.x, &pubs[i]->x );
+      if( !fd_bls_pub_is_inf( pubs[i] ) ) {
+        fd_bls_fpr_pub_ld( &w[0], pubs[i] );
+        fd_bls_g1_add( &acc.x, &w[0].x );
+      }
     }
-    *out = acc;
+    fd_bls_fpr_pub_st( out, &acc );
     return;
   }
 
-  fd_bls_fp_t a[3] = { pubs[0]->x, pubs[0]->y, pubs[0]->z };
+  fd_bls_fp_pub_t a, b;
+  fd_bls_fpr_pub_ld( &a, pubs[0] );
   ulong i = 1UL;
   while( i<cnt && fd_bls_pub_is_inf( pubs[i] ) ) i++;
   if( FD_UNLIKELY( i==cnt ) ) {
-    out->x=a[0]; out->y=a[1]; out->z=a[2];
+    fd_bls_fpr_pub_st( out, &a );
     return;
   }
-  fd_bls_fp_t b[3] = { pubs[i]->x, pubs[i]->y, pubs[i]->z };
-  i++;
+  fd_bls_fpr_pub_ld( &b, pubs[i++] );
   for(;;) {
     while( i<cnt && fd_bls_pub_is_inf( pubs[i] ) ) i++;
     if( i==cnt ) break;
     fd_bls_pub_t const * q0 = pubs[i++];
     while( i<cnt && fd_bls_pub_is_inf( pubs[i] ) ) i++;
-    if( i==cnt ) { g1_madd( a, &q0->x ); break; }
+    if( i==cnt ) {
+      fd_bls_fpr_pub_ld( &w[0], q0 );
+      g1_madd( &a.x, &w[0].x );
+      break;
+    }
     fd_bls_pub_t const * q1 = pubs[i++];
-    g1_madd2( a, &q0->x, b, &q1->x );
+    fd_bls_fpr_pub_ld( &w[0], q0 );
+    fd_bls_fpr_pub_ld( &w[1], q1 );
+    g1_madd2( &a.x, &w[0].x, &b.x, &w[1].x );
   }
-  fd_bls_g1_add( a, b );
-  out->x=a[0]; out->y=a[1]; out->z=a[2];
+  fd_bls_g1_add( &a.x, &b.x );
+  fd_bls_fpr_pub_st( out, &a );
 }
 
 /* Complete projective doubling.

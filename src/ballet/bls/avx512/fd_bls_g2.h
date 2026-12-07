@@ -3,7 +3,7 @@
 
 #include "fd_bls_field.h"
 
-typedef struct { fd_bls_fp2_t x, y, z; } fd_bls_p2_projective_t;
+typedef fd_bls_fp_sig_t fd_bls_p2_projective_t;
 
 extern uint const fd_bls_miller_iterations[5];
 

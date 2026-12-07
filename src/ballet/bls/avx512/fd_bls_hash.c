@@ -614,8 +614,9 @@ ladder_minus_z_proj( fd_bls_p2_projective_t const * q ) {
 /* Clears the cofactor of the Jacobian point pj and writes an affine RNS
    point. */
 static void
-clear_cofactor_rns( fd_bls_hash_t *                out,
-                    fd_bls_p2_projective_t const * pj ) {
+clear_cofactor_rns( fd_bls_fp2_t *                out_x,
+                    fd_bls_fp2_t *                 out_y,
+                    fd_bls_p2_projective_t const *  pj ) {
   fd_bls_p2_projective_t Ph;
   fd_bls_fp2_t z2;
   fd_bls_fp2_sqr( &z2, &pj->z );
@@ -656,12 +657,10 @@ clear_cofactor_rns( fd_bls_hash_t *                out,
   fd_bls_g2_add_projective( &r, &r, &t1proj );
 
   /* Affinize r and emit the affine (x, y). */
-  fd_bls_fp2_t fzinv, fx, fy;
+  fd_bls_fp2_t fzinv;
   fd_bls_fp2_inverse( &fzinv, &r.z );
-  fd_bls_fp2_mul( &fx, &r.x, &fzinv );
-  fd_bls_fp2_mul( &fy, &r.y, &fzinv );
-  out->x = fx;
-  out->y = fy;
+  fd_bls_fp2_mul( out_x, &r.x, &fzinv );
+  fd_bls_fp2_mul( out_y, &r.y, &fzinv );
 }
 
 void
@@ -673,8 +672,10 @@ fd_bls_hash_to_g2_from_field( fd_bls_hash_t *    h,
   ec_dadd_eprime_rns( &pq[0], &pq[1] );
   isogeny_map_rns( &pre, &pq[0] );
 
-  /* Clear cofactors. */
-  clear_cofactor_rns( h, &pre );
+  /* Clear cofactors, then store. */
+  fd_bls_fp_hash_t w;
+  clear_cofactor_rns( &w.x, &w.y, &pre );
+  fd_bls_fpr_hash_st( h, &w );
 }
 
 void

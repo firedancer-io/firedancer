@@ -206,4 +206,77 @@ fd_bls_fp_zero( fd_bls_fp_t * out ) {
   out->m2 = wwv_zero();
 }
 
+FD_BLS_INLINE void
+fd_bls_fpr_ld( fd_bls_fp_t *      w,
+               fd_bls_fpr_t const * s ) {
+  w->m2 = s->m2;
+  w->m1 = fd_bls_rns_expand_m2_to_m1( s->m2 );
+}
+
+FD_BLS_INLINE void
+fd_bls_fpr_st( fd_bls_fpr_t *    s,
+               fd_bls_fp_t const * w ) {
+  s->m2 = w->m2;
+}
+
+FD_BLS_INLINE void
+fd_bls_fpr2_ld( fd_bls_fp2_t *      w,
+                fd_bls_fpr2_t const * s ) {
+  fd_bls_fpr_ld( &w->c[0], &s->c[0] );
+  fd_bls_fpr_ld( &w->c[1], &s->c[1] );
+}
+
+FD_BLS_INLINE void
+fd_bls_fpr2_st( fd_bls_fpr2_t *       s,
+                fd_bls_fp2_t const * w ) {
+  fd_bls_fpr_st( &s->c[0], &w->c[0] );
+  fd_bls_fpr_st( &s->c[1], &w->c[1] );
+}
+
+FD_BLS_INLINE void
+fd_bls_fpr_pub_ld( fd_bls_fp_pub_t *     w,
+                   fd_bls_pub_t const *   s ) {
+  fd_bls_fpr_ld( &w->x, &s->x );
+  fd_bls_fpr_ld( &w->y, &s->y );
+  fd_bls_fpr_ld( &w->z, &s->z );
+}
+
+FD_BLS_INLINE void
+fd_bls_fpr_pub_st( fd_bls_pub_t *         s,
+                   fd_bls_fp_pub_t const * w ) {
+  fd_bls_fpr_st( &s->x, &w->x );
+  fd_bls_fpr_st( &s->y, &w->y );
+  fd_bls_fpr_st( &s->z, &w->z );
+}
+
+FD_BLS_INLINE void
+fd_bls_fpr_sig_ld( fd_bls_fp_sig_t *     w,
+                   fd_bls_sig_t const *   s ) {
+  fd_bls_fpr2_ld( &w->x, &s->x );
+  fd_bls_fpr2_ld( &w->y, &s->y );
+  fd_bls_fpr2_ld( &w->z, &s->z );
+}
+
+FD_BLS_INLINE void
+fd_bls_fpr_sig_st( fd_bls_sig_t *         s,
+                   fd_bls_fp_sig_t const * w ) {
+  fd_bls_fpr2_st( &s->x, &w->x );
+  fd_bls_fpr2_st( &s->y, &w->y );
+  fd_bls_fpr2_st( &s->z, &w->z );
+}
+
+FD_BLS_INLINE void
+fd_bls_fpr_hash_ld( fd_bls_fp_hash_t *     w,
+                    fd_bls_hash_t const *   s ) {
+  fd_bls_fpr2_ld( &w->x, &s->x );
+  fd_bls_fpr2_ld( &w->y, &s->y );
+}
+
+FD_BLS_INLINE void
+fd_bls_fpr_hash_st( fd_bls_hash_t *         s,
+                    fd_bls_fp_hash_t const * w ) {
+  fd_bls_fpr2_st( &s->x, &w->x );
+  fd_bls_fpr2_st( &s->y, &w->y );
+}
+
 #endif

@@ -34,8 +34,10 @@ pub_from_affine( fd_bls_pub_t         * out,
     fd_memset( out, 0, sizeof(*out) );
     return;
   }
-  fd_bls_fp_from_mont_batch( &out->x, (ulong const *)in, 2 ); /* x and y */
-  fd_bls_fp_one( &out->z );
+  fd_bls_fp_pub_t w;
+  fd_bls_fp_from_mont_batch( &w.x, (ulong const *)in, 2 ); /* x and y */
+  fd_bls_fp_one( &w.z );
+  fd_bls_fpr_pub_st( out, &w );
 }
 
 /* Projective -> affine RNS (x/z, y/z), skipping the inversion if z==1.
@@ -43,10 +45,12 @@ pub_from_affine( fd_bls_pub_t         * out,
 static void
 pub_to_rns_affine( fd_bls_g1_rns_affine_t * out,
                    fd_bls_pub_t const *     in ) {
-  out->x=in->x; out->y=in->y;
-  if( FD_UNLIKELY( !fp_is_one( &in->z ) ) ) {
+  fd_bls_fp_pub_t w;
+  fd_bls_fpr_pub_ld( &w, in );
+  out->x=w.x; out->y=w.y;
+  if( FD_UNLIKELY( !fp_is_one( &w.z ) ) ) {
     ulong u[6], ui[6];
-    fd_bls_fp_to_uint64( u, &in->z );
+    fd_bls_fp_to_uint64( u, &w.z );
     fd_bls_fp_inv_canon( ui, u );
     fd_bls_fp_t zi; fd_bls_fp_from_uint64( &zi, ui );
     fd_bls_fp_mul( &out->x, &out->x, &zi );
@@ -58,10 +62,12 @@ pub_to_rns_affine( fd_bls_g1_rns_affine_t * out,
 static void
 sig_to_rns_affine( fd_bls_g2_rns_affine_t * out,
                    fd_bls_sig_t const *     in ) {
-  out->x=in->x; out->y=in->y;
+  fd_bls_fp_sig_t w;
+  fd_bls_fpr_sig_ld( &w, in );
+  out->x=w.x; out->y=w.y;
   fd_bls_fp2_t one; fd_bls_fp2_one( &one );
-  if( FD_UNLIKELY( !fd_bls_fp2_equal( &in->z, &one ) ) ) {
-    fd_bls_fp2_t zi; fd_bls_fp2_inverse( &zi, &in->z );
+  if( FD_UNLIKELY( !fd_bls_fp2_equal( &w.z, &one ) ) ) {
+    fd_bls_fp2_t zi; fd_bls_fp2_inverse( &zi, &w.z );
     fd_bls_fp2_mul( &out->x, &out->x, &zi );
     fd_bls_fp2_mul( &out->y, &out->y, &zi );
   }
@@ -70,8 +76,10 @@ sig_to_rns_affine( fd_bls_g2_rns_affine_t * out,
 static void
 hash_to_affine( blst_p2_affine *      out,
                 fd_bls_hash_t const * in ) {
-  fp_to_blst( &out->x.fp[0], &in->x.c[0] ); fp_to_blst( &out->x.fp[1], &in->x.c[1] );
-  fp_to_blst( &out->y.fp[0], &in->y.c[0] ); fp_to_blst( &out->y.fp[1], &in->y.c[1] );
+  fd_bls_fp_hash_t w;
+  fd_bls_fpr_hash_ld( &w, in );
+  fp_to_blst( &out->x.fp[0], &w.x.c[0] ); fp_to_blst( &out->x.fp[1], &w.x.c[1] );
+  fp_to_blst( &out->y.fp[0], &w.y.c[0] ); fp_to_blst( &out->y.fp[1], &w.y.c[1] );
 }
 
 /* As pub_from_affine, over Fp2. */
@@ -82,8 +90,10 @@ sig_from_affine( fd_bls_sig_t *         out,
     fd_memset( out, 0, sizeof(*out) );
     return;
   }
-  fd_bls_fp_from_mont_batch( &out->x.c[0], (ulong const *)in, 4 );
-  fd_bls_fp2_one( &out->z );
+  fd_bls_fp_sig_t w;
+  fd_bls_fp_from_mont_batch( &w.x.c[0], (ulong const *)in, 4 );
+  fd_bls_fp2_one( &w.z );
+  fd_bls_fpr_sig_st( out, &w );
 }
 
 static void
@@ -113,11 +123,13 @@ static int
 pub_affine_canon( ulong                x[6],
                   ulong                y[6],
                   fd_bls_pub_t const * in ) {
-  if( FD_UNLIKELY( fp_is_zero( &in->z ) ) ) return 0;
-  fd_bls_fp_t ax = in->x, ay = in->y;
-  if( FD_UNLIKELY( !fp_is_one( &in->z ) ) ) {
+  fd_bls_fp_pub_t w;
+  fd_bls_fpr_pub_ld( &w, in );
+  if( FD_UNLIKELY( fp_is_zero( &w.z ) ) ) return 0;
+  fd_bls_fp_t ax = w.x, ay = w.y;
+  if( FD_UNLIKELY( !fp_is_one( &w.z ) ) ) {
     ulong u[6], ui[6]; fd_bls_fp_t zinv;
-    fd_bls_fp_to_uint64( u, &in->z );
+    fd_bls_fp_to_uint64( u, &w.z );
     fd_bls_fp_inv_canon( ui, u );
     fd_bls_fp_from_uint64( &zinv, ui );
     fd_bls_fp_mul( &ax, &ax, &zinv );
@@ -133,11 +145,13 @@ pub_affine_canon( ulong                x[6],
 static int
 sig_affine_canon( ulong                l[4][6],
                   fd_bls_sig_t const * in ) {
-  if( FD_UNLIKELY( fp_is_zero( &in->z.c[0] ) && fp_is_zero( &in->z.c[1] ) ) ) return 0;
-  fd_bls_fp2_t ax = in->x, ay = in->y;
+  fd_bls_fp_sig_t w;
+  fd_bls_fpr_sig_ld( &w, in );
+  if( FD_UNLIKELY( fp_is_zero( &w.z.c[0] ) && fp_is_zero( &w.z.c[1] ) ) ) return 0;
+  fd_bls_fp2_t ax = w.x, ay = w.y;
   fd_bls_fp2_t one; fd_bls_fp2_one( &one );
-  if( FD_UNLIKELY( !fd_bls_fp2_equal( &in->z, &one ) ) ) {
-    fd_bls_fp2_t zinv; fd_bls_fp2_inverse( &zinv, &in->z );
+  if( FD_UNLIKELY( !fd_bls_fp2_equal( &w.z, &one ) ) ) {
+    fd_bls_fp2_t zinv; fd_bls_fp2_inverse( &zinv, &w.z );
     fd_bls_fp2_mul( &ax, &ax, &zinv );
     fd_bls_fp2_mul( &ay, &ay, &zinv );
   }
@@ -212,21 +226,27 @@ fd_bls_pub_add( fd_bls_pub_t *       out,
                 fd_bls_pub_t const * b ) {
   if( FD_UNLIKELY( fd_bls_pub_is_inf( a ) ) ) { *out = *b; return; }
   if( FD_UNLIKELY( fd_bls_pub_is_inf( b ) ) ) { *out = *a; return; }
-  fd_bls_pub_t q = *b;
-  *out = *a;
-  fd_bls_g1_add( &out->x, &q.x );
+  fd_bls_fp_pub_t wa, wb;
+  fd_bls_fpr_pub_ld( &wa, a );
+  fd_bls_fpr_pub_ld( &wb, b );
+  fd_bls_g1_add( &wa.x, &wb.x );
+  fd_bls_fpr_pub_st( out, &wa );
 }
 
 void
 fd_bls_pub_neg( fd_bls_pub_t *       out,
                 fd_bls_pub_t const * a ) {
-  *out = *a;
-  fd_bls_fp_neg( &out->y, &out->y );
+  fd_bls_fp_pub_t w;
+  fd_bls_fpr_pub_ld( &w, a );
+  fd_bls_fp_neg( &w.y, &w.y );
+  fd_bls_fpr_pub_st( out, &w );
 }
 
 int
 fd_bls_pub_is_inf( fd_bls_pub_t const * pub ) {
-  return fp_is_zero( &pub->z );
+  fd_bls_fp_t z;
+  fd_bls_fpr_ld( &z, &pub->z );
+  return fp_is_zero( &z );
 }
 
 /* Projective equality: X1*Z2 == X2*Z1 and Y1*Z2 == Y2*Z1. */
@@ -234,11 +254,14 @@ int
 fd_bls_pub_eq( fd_bls_pub_t const * a,
                fd_bls_pub_t const * b ) {
   if( fd_bls_pub_is_inf( a ) | fd_bls_pub_is_inf( b ) ) return fd_bls_pub_is_inf( a ) & fd_bls_pub_is_inf( b );
+  fd_bls_fp_pub_t wa, wb;
+  fd_bls_fpr_pub_ld( &wa, a );
+  fd_bls_fpr_pub_ld( &wb, b );
   fd_bls_fp_t ax, bx, ay, by;
-  fd_bls_fp_mul( &ax, &a->x, &b->z );
-  fd_bls_fp_mul( &bx, &b->x, &a->z );
-  fd_bls_fp_mul( &ay, &a->y, &b->z );
-  fd_bls_fp_mul( &by, &b->y, &a->z );
+  fd_bls_fp_mul( &ax, &wa.x, &wb.z );
+  fd_bls_fp_mul( &bx, &wb.x, &wa.z );
+  fd_bls_fp_mul( &ay, &wa.y, &wb.z );
+  fd_bls_fp_mul( &by, &wb.y, &wa.z );
   return fd_bls_fp_equal( &ax, &bx ) & fd_bls_fp_equal( &ay, &by );
 }
 
@@ -364,8 +387,10 @@ sig_decode_compressed( fd_bls_sig_t * sig,
   ulong x_im[6], x_re[6];
   if( FD_UNLIKELY( !fp_from_be48( x_im, in,    1 ) ) ) return SIG_DECODE_FAIL;
   if( FD_UNLIKELY( !fp_from_be48( x_re, in+48, 0 ) ) ) return SIG_DECODE_FAIL;
-  if( FD_UNLIKELY( fd_bls_g2_decompress_rns( &sig->x, &sig->y, x_re, x_im, (in0>>5)&1 ) ) ) return SIG_DECODE_FAIL;
-  fd_bls_fp2_one( &sig->z );
+  fd_bls_fp_sig_t w;
+  if( FD_UNLIKELY( fd_bls_g2_decompress_rns( &w.x, &w.y, x_re, x_im, (in0>>5)&1 ) ) ) return SIG_DECODE_FAIL;
+  fd_bls_fp2_one( &w.z );
+  fd_bls_fpr_sig_st( sig, &w );
   return SIG_DECODE_OK;
 }
 
@@ -385,23 +410,25 @@ sig_decode( fd_bls_sig_t * sig,
     if( FD_UNLIKELY( !fp_from_be48( l[1], in+48,  0 ) ) ) return SIG_DECODE_FAIL; /* x.re */
     if( FD_UNLIKELY( !fp_from_be48( l[2], in+96,  0 ) ) ) return SIG_DECODE_FAIL; /* y.im */
     if( FD_UNLIKELY( !fp_from_be48( l[3], in+144, 0 ) ) ) return SIG_DECODE_FAIL; /* y.re */
-    fd_bls_fp_from_uint64( &sig->x.c[1], l[0] );
-    fd_bls_fp_from_uint64( &sig->x.c[0], l[1] );
-    fd_bls_fp_from_uint64( &sig->y.c[1], l[2] );
-    fd_bls_fp_from_uint64( &sig->y.c[0], l[3] );
+    fd_bls_fp_sig_t w;
+    fd_bls_fp_from_uint64( &w.x.c[1], l[0] );
+    fd_bls_fp_from_uint64( &w.x.c[0], l[1] );
+    fd_bls_fp_from_uint64( &w.y.c[1], l[2] );
+    fd_bls_fp_from_uint64( &w.y.c[0], l[3] );
 
     fd_bls_fp2_t xxx, yy, t; /* y^2 == x^3 + 4(1+u) ? */
-    fd_bls_fp2_sqr( &t, &sig->x );
-    fd_bls_fp2_mul( &xxx, &t, &sig->x );
+    fd_bls_fp2_sqr( &t, &w.x );
+    fd_bls_fp2_mul( &xxx, &t, &w.x );
 
     fd_bls_fp_t four;
     fd_bls_fp_mul_small( &four, &fd_bls_one, 4U );
     fd_bls_fp_add( &xxx.c[0], &xxx.c[0], &four );
     fd_bls_fp_add( &xxx.c[1], &xxx.c[1], &four );
-    fd_bls_fp2_sqr( &yy, &sig->y );
+    fd_bls_fp2_sqr( &yy, &w.y );
 
     if( FD_UNLIKELY( !fd_bls_fp2_equal( &xxx, &yy ) ) ) return SIG_DECODE_FAIL;
-    fd_bls_fp2_one( &sig->z );
+    fd_bls_fp2_one( &w.z );
+    fd_bls_fpr_sig_st( sig, &w );
     return SIG_DECODE_OK;
   }
   if( (in0 & 0x40) && !(in0 & 0x3f) && bytes_are_zero( in+1, 191UL ) ) return SIG_DECODE_INF;
@@ -419,8 +446,10 @@ sig_decode_finish( fd_bls_sig_t * sig,
     fd_memset( sig, 0, sizeof(*sig) );
     return 0;
   }
-  if( check && FD_UNLIKELY( !fd_bls_g2_validate_affine( &sig->x, &sig->y ) ) ) {
-    return -1;
+  if( check ) {
+    fd_bls_fp_sig_t w;
+    fd_bls_fpr_sig_ld( &w, sig );
+    if( FD_UNLIKELY( !fd_bls_g2_validate_affine( &w.x, &w.y ) ) ) return -1;
   }
   return 0;
 }
@@ -429,10 +458,10 @@ sig_decode_finish( fd_bls_sig_t * sig,
    recovers y with the requested sign bit.
    0 on success, -1 if not on the curve. */
 static int
-pub_decode_xy( fd_bls_pub_t * pub,
-               ulong const    xl[6],
-               ulong const *  yl,
-               int            sign_bit ) {
+pub_decode_xy( fd_bls_fp_pub_t * pub,
+               ulong const         xl[6],
+               ulong const *       yl,
+               int                 sign_bit ) {
   fd_bls_fp_from_uint64( &pub->x, xl );
   fd_bls_fp_t rhs, t;
   fd_bls_fp_mul( &t, &pub->x, &pub->x );
@@ -473,7 +502,7 @@ pub_decode_xy( fd_bls_pub_t * pub,
 int
 fd_bls_pub_de_unchecked( fd_bls_pub_t * pub,
                          uchar const    buf[ static FD_BLS_PUB_SZ ] ) {
-  fd_bls_pub_t p[1];
+  fd_bls_fp_pub_t p[1];
   ulong xl[6], yl[6];
   uchar in0 = buf[0];
   int rc;
@@ -501,7 +530,7 @@ fd_bls_pub_de_unchecked( fd_bls_pub_t * pub,
 
   /* Match blst's (0,+-2) rejection. */
   if( FD_UNLIKELY( rc || fp_is_zero( &p->x ) ) ) return -1;
-  *pub = *p;
+  fd_bls_fpr_pub_st( pub, p );
   return 0;
 }
 
@@ -509,7 +538,7 @@ int
 fd_bls_pub_de( fd_bls_pub_t * pub,
                uchar const *  buf,
                ulong          buf_sz ) {
-  fd_bls_pub_t p[1];
+  fd_bls_fp_pub_t p[1];
   ulong xl[6], yl[6];
   int rc;
   switch( buf_sz ) {
@@ -530,7 +559,7 @@ fd_bls_pub_de( fd_bls_pub_t * pub,
   if( FD_UNLIKELY( rc ) ) return -1;
   if( FD_UNLIKELY( fp_is_zero( &p->x ) ) ) return -1; /* (0,+-2) is not in G1. */
   if( FD_UNLIKELY( !fd_bls_g1_in_g1_affine( &p->x, &p->y ) ) ) return -1;
-  *pub = *p;
+  fd_bls_fpr_pub_st( pub, p );
   return 0;
 }
 
@@ -568,18 +597,20 @@ fd_bls_sig_add( fd_bls_sig_t *       out,
   if( FD_UNLIKELY( fd_bls_sig_is_inf( a ) ) ) { *out = *b; return; }
   if( FD_UNLIKELY( fd_bls_sig_is_inf( b ) ) ) { *out = *a; return; }
 
-  fd_bls_p2_projective_t ta, tb, t;
-  fd_memcpy( &ta, a, sizeof(ta) );
-  fd_memcpy( &tb, b, sizeof(tb) );
-  fd_bls_g2_add_projective( &t, &ta, &tb );
-  fd_memcpy( out, &t, sizeof(t) );
+  fd_bls_fp_sig_t wa, wb, wo;
+  fd_bls_fpr_sig_ld( &wa, a );
+  fd_bls_fpr_sig_ld( &wb, b );
+  fd_bls_g2_add_projective( &wo, &wa, &wb );
+  fd_bls_fpr_sig_st( out, &wo );
 }
 
 void
 fd_bls_sig_neg( fd_bls_sig_t *       out,
                 fd_bls_sig_t const * a ) {
-  *out = *a;
-  fd_bls_fp2_neg( &out->y, &out->y );
+  fd_bls_fp_sig_t w;
+  fd_bls_fpr_sig_ld( &w, a );
+  fd_bls_fp2_neg( &w.y, &w.y );
+  fd_bls_fpr_sig_st( out, &w );
 }
 
 int
@@ -592,18 +623,24 @@ fd_bls_sig_validate( fd_bls_sig_t const * sig ) {
 
 int
 fd_bls_sig_is_inf( fd_bls_sig_t const * sig ) {
-  return fp_is_zero( &sig->z.c[0] ) & fp_is_zero( &sig->z.c[1] );
+  fd_bls_fp_t z0, z1;
+  fd_bls_fpr_ld( &z0, &sig->z.c[0] );
+  fd_bls_fpr_ld( &z1, &sig->z.c[1] );
+  return fp_is_zero( &z0 ) & fp_is_zero( &z1 );
 }
 
 int
 fd_bls_sig_eq( fd_bls_sig_t const * a,
                fd_bls_sig_t const * b ) {
   if( fd_bls_sig_is_inf( a ) | fd_bls_sig_is_inf( b ) ) return fd_bls_sig_is_inf( a ) & fd_bls_sig_is_inf( b );
+  fd_bls_fp_sig_t wa, wb;
+  fd_bls_fpr_sig_ld( &wa, a );
+  fd_bls_fpr_sig_ld( &wb, b );
   fd_bls_fp2_t ax, bx, ay, by;
-  fd_bls_fp2_mul( &ax, &a->x, &b->z );
-  fd_bls_fp2_mul( &bx, &b->x, &a->z );
-  fd_bls_fp2_mul( &ay, &a->y, &b->z );
-  fd_bls_fp2_mul( &by, &b->y, &a->z );
+  fd_bls_fp2_mul( &ax, &wa.x, &wb.z );
+  fd_bls_fp2_mul( &bx, &wb.x, &wa.z );
+  fd_bls_fp2_mul( &ay, &wa.y, &wb.z );
+  fd_bls_fp2_mul( &by, &wb.y, &wa.z );
   return fd_bls_fp2_equal( &ax, &bx ) & fd_bls_fp2_equal( &ay, &by );
 }
 
@@ -621,9 +658,11 @@ fd_bls_sig_add_many( fd_bls_sig_t *               out,
   }
 
   fd_bls_fp2_t one; fd_bls_fp2_one( &one );
+  fd_bls_fp_sig_t w; /* one loaded signature at a time */
   int affine = 1;
   for( ulong i=0UL; i<sig_cnt; i++ ) {
-    affine &= fd_bls_sig_is_inf( sigs[i] ) | fd_bls_fp2_equal( &sigs[i]->z, &one );
+    fd_bls_fpr_sig_ld( &w, sigs[i] );
+    affine &= fd_bls_sig_is_inf( sigs[i] ) | fd_bls_fp2_equal( &w.z, &one );
   }
   if( FD_UNLIKELY( !affine ) ) {
     fd_bls_sig_t acc = *sigs[0];
@@ -632,20 +671,21 @@ fd_bls_sig_add_many( fd_bls_sig_t *               out,
     return;
   }
 
-  fd_bls_p2_projective_t acc[2];
-  fd_memcpy( &acc[0], sigs[0], sizeof(acc[0]) );
+  fd_bls_fp_sig_t acc[2];
+  fd_bls_fpr_sig_ld( &acc[0], sigs[0] );
   ulong i = 1UL;
   while( i<sig_cnt && fd_bls_sig_is_inf( sigs[i] ) ) i++;
-  if( FD_UNLIKELY( i==sig_cnt ) ) { fd_memcpy( out, &acc[0], sizeof(*out) ); return; }
-  fd_memcpy( &acc[1], sigs[i++], sizeof(acc[1]) );
+  if( FD_UNLIKELY( i==sig_cnt ) ) { fd_bls_fpr_sig_st( out, &acc[0] ); return; }
+  fd_bls_fpr_sig_ld( &acc[1], sigs[i++] );
   int lane = 0;
   for( ; i<sig_cnt; i++ ) {
     if( FD_UNLIKELY( fd_bls_sig_is_inf( sigs[i] ) ) ) continue;
-    fd_bls_g2_add_affine( &acc[lane], &acc[lane], &sigs[i]->x, &sigs[i]->y );
+    fd_bls_fpr_sig_ld( &w, sigs[i] );
+    fd_bls_g2_add_affine( &acc[lane], &acc[lane], &w.x, &w.y );
     lane ^= 1;
   }
   fd_bls_g2_add_projective( &acc[0], &acc[0], &acc[1] );
-  fd_memcpy( out, &acc[0], sizeof(*out) );
+  fd_bls_fpr_sig_st( out, &acc[0] );
 }
 
 /* Hash-to-curve */
@@ -660,14 +700,19 @@ fd_bls_hash_msg( uchar const *   msg,
 int
 fd_bls_hash_eq( fd_bls_hash_t const * a,
                 fd_bls_hash_t const * b ) {
-  return fd_bls_fp2_equal( &a->x, &b->x ) & fd_bls_fp2_equal( &a->y, &b->y );
+  fd_bls_fp_hash_t wa, wb;
+  fd_bls_fpr_hash_ld( &wa, a );
+  fd_bls_fpr_hash_ld( &wb, b );
+  return fd_bls_fp2_equal( &wa.x, &wb.x ) & fd_bls_fp2_equal( &wa.y, &wb.y );
 }
 
 /* An affine hash is the identity iff it is all zero. */
 static int
 fd_bls_hash_is_inf( fd_bls_hash_t const * hash ) {
-  return fp_is_zero( &hash->x.c[0] ) & fp_is_zero( &hash->x.c[1] ) &
-         fp_is_zero( &hash->y.c[0] ) & fp_is_zero( &hash->y.c[1] );
+  fd_bls_fp_hash_t w;
+  fd_bls_fpr_hash_ld( &w, hash );
+  return fp_is_zero( &w.x.c[0] ) & fp_is_zero( &w.x.c[1] ) &
+         fp_is_zero( &w.y.c[0] ) & fp_is_zero( &w.y.c[1] );
 }
 
 /* Aggregation and verification */
@@ -701,6 +746,15 @@ fd_bls_agg_construct( fd_bls_agg_t *       agg,
   return agg;
 }
 
+static void
+hash_to_rns_affine( fd_bls_g2_rns_affine_t * out,
+                    fd_bls_hash_t const *    in ) {
+  fd_bls_fp_hash_t w;
+  fd_bls_fpr_hash_ld( &w, in );
+  out->x = w.x;
+  out->y = w.y;
+}
+
 /* Checks e(pub,h)*[e(pub_fallback,h_fallback)]*e(-g1,sig)==1, with
    the fallback pair present iff pub_fallback is non-NULL.
    Any identity input fails. */
@@ -719,10 +773,10 @@ fd_bls_verify_hash_pair( fd_bls_hash_t const * h,
   pub_to_rns_affine( p, pub );
 
   fd_bls_g2_rns_affine_t q[3];
-  fd_memcpy( &q[0], h, sizeof(q[0]) );
+  hash_to_rns_affine( &q[0], h );
   if( pub_fallback ) {
     pub_to_rns_affine( p+1, pub_fallback );
-    fd_memcpy( &q[1], h_fallback, sizeof(q[1]) );
+    hash_to_rns_affine( &q[1], h_fallback );
   }
   p[pair_cnt]=(fd_bls_g1_rns_affine_t){ fd_bls_neg_g1_x, fd_bls_neg_g1_y };
   sig_to_rns_affine( q+pair_cnt, sig );
@@ -771,7 +825,7 @@ fd_bls_agg_gt( fd_bls_fp12_t *       gt,
   fd_bls_g1_rns_affine_t p[2]; fd_bls_g2_rns_affine_t q[2]; ulong cnt = 0UL;
   if( FD_LIKELY( !fd_bls_pub_is_inf( pub ) ) ) {
     pub_to_rns_affine( p+cnt, pub );
-    fd_memcpy( &q[cnt], h, sizeof(q[cnt]) );
+    hash_to_rns_affine( &q[cnt], h );
     cnt++;
   }
   if( FD_LIKELY( !fd_bls_sig_is_inf( sig ) ) ) {
