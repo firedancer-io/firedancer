@@ -365,8 +365,14 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
     if( ok ) fd_repair_fec_complete( repair, shred, fd_type_pun_const( &rec->mr ), 0, 0U, 0U, 0U, 0U, 0U, 0U, 0L );
 
     /* Repair invalidates a slot for a bad block header, conflicting
-       parents or an equivocating FEC set, and never delivers it. */
-    if( fd_repair_slot_meta( repair, rec->slot )->invalidated ) {
+       parents or an equivocating FEC set, and never delivers it.  In
+       the first slot of a leader window, a bad block header instead
+       leaves the blk unlinked until an UpdateParent overrides it. */
+    fd_shred_t const * shred0 = (fd_shred_t const *)rec->data_shreds;
+    fd_block_marker_t  marker[1];
+    int                bad_header = !rec->fec_set_idx && shred0->data.parent_off && shred0->data.parent_off<=shred0->slot-input->root_slot &&
+                                    ( fd_block_marker_de( marker, fd_shred_data_payload( shred0 ), fd_shred_payload_sz( shred0 ) ) || marker->kind!=FD_BLOCK_MARKER_KIND_HEADER || marker->header.parent_slot!=shred0->slot-shred0->data.parent_off );
+    if( fd_repair_slot_meta( repair, rec->slot )->invalidated || bad_header ) {
       effects->block_parse_result = FD_EXEC_TEST_BLOCK_PARSE_RESULT_REJECTED_INVALID_HEADER;
     }
 
