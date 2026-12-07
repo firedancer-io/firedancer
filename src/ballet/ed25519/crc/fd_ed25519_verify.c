@@ -152,8 +152,9 @@ fd_ed25519_crc_verify_batch( uchar const * const msgs[], ulong const msg_szs[], 
 /* fd_ed25519_verify_batch8 verifies n independent items, n in [1,8] (asserted, FD_TEST):
    results[i] is exactly what fd_ed25519_verify returns for (msgs[i], msg_szs[i], sigs[i],
    public_keys[i], shas[i]), error precedence included; nothing is aggregated across items. On
-   AVX-512 builds the items run as one eight-lane group with their hashes batched (below three
-   items, one at a time); other builds call fd_ed25519_verify per item. shas[i] is scratch; its
+   AVX-512 builds three or more items run as one eight-lane group; otherwise one item calls
+   fd_ed25519_verify and two or more share one batch (hashes batched, one inversion for all the
+   encodings), with the same results as per-item verification. shas[i] is scratch; its
    state on return is unspecified. Grouping more items into calls of at most eight and deriving
    a transaction verdict from the codes are the caller's. */
 void

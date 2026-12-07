@@ -167,8 +167,12 @@ fd_ge_ref_comb( fd_ge_ref_t * r, ulong const table[64][8][12], uchar const scala
       ent[j] = p[j] ^ sw; ent[4+j] = m[j] ^ sw; ent[8+j] = k[j] ^ ((k[j] ^ n[j]) & ms);
     }
     fd_ge_ref_add_affine_pipe( acc, acc+4, acc+8, acc+12, acc, acc+4, acc+8, acc+12, ent+4, ent, ent+8 );
+    fd_ref_memzero( ent, sizeof(ent) ); fd_ref_memzero( p, sizeof(p) );  /* secret digit's entry */
+    fd_ref_memzero( m,   sizeof(m)   ); fd_ref_memzero( k, sizeof(k) );
+    fd_ref_memzero( n,   sizeof(n)   );
   }
   for( int i=0; i<16; i++ ) ((ulong *)r)[i] = acc[i];
+  fd_ref_memzero( acc, sizeof(acc) );
 }
 
 /* ---- decoding, canonical encoding, negation, odd-multiple tables ---- */

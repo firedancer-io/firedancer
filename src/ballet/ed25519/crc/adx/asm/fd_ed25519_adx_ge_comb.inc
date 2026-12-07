@@ -996,6 +996,12 @@ fd_ge_adx_comb_asm:
         mov     [rdi+112], rax
         mov     rax, [rsp+248]
         mov     [rdi+120], rax
+        /* zero the frame: it holds the entry of the last secret digit */
+        xor     eax, eax
+        mov     ecx, 76
+0:      mov     [rsp+rcx*8-8], rax
+        dec     ecx
+        jnz     0b
         add     rsp, 608
         pop     r15
         pop     r14

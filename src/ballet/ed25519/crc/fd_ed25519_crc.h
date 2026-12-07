@@ -2,9 +2,8 @@
 #ifndef HEADER_fd_src_ballet_ed25519_crc_fd_ed25519_crc_h
 #define HEADER_fd_src_ballet_ed25519_crc_fd_ed25519_crc_h
 
-/* The Ed25519 API of the generated code (crc). FD_ED25519_CRC (make FD_ED25519_CRC=0, default 1)
-   selects the mode: 0 is the tree's own Ed25519 entirely, nothing of crc built; 1 is the whole
-   API from the units fd_ed25519_{sign,verify,cache}.c over one implementation
+/* The Ed25519 API of the generated code (crc): the whole API from the units
+   fd_ed25519_{sign,verify,cache}.c over one implementation
    (avx512/, adx/ or ref/, one per build, chosen by fd_ed25519_crc_impl.h), including the functions
    below that fd_ed25519.h does not declare.
 
@@ -25,8 +24,6 @@
 */
 
 #include "../fd_ed25519.h"
-
-#if FD_ED25519_CRC
 
 /* the per-key table of the cache; the layout belongs to the implementation */
 struct fd_ed25519_cache_ent;
@@ -63,8 +60,9 @@ FD_PROTOTYPES_BEGIN
    fd_ed25519_verify_batch8 verifies n independent items, n in [1,8] (asserted, FD_TEST):
    results[i] is exactly what fd_ed25519_verify returns for (msgs[i], msg_szs[i], sigs[i],
    public_keys[i], shas[i]), error precedence included; nothing is aggregated across items. On
-   AVX-512 builds the items run as one eight-lane group with their hashes batched (below three
-   items, one at a time); other builds call fd_ed25519_verify per item. shas[i] is scratch; its
+   AVX-512 builds three or more items run as one eight-lane group; otherwise one item calls
+   fd_ed25519_verify and two or more share one batch (hashes batched, one inversion for all the
+   encodings), with the same results as per-item verification. shas[i] is scratch; its
    state on return is unspecified. Grouping more items into calls of at most eight and deriving
    a transaction verdict from the codes are the caller's.
 
@@ -102,7 +100,5 @@ fd_ed25519_cache_admit( fd_ed25519_cache_t * cache,
                         ulong h );
 
 FD_PROTOTYPES_END
-
-#endif /* FD_ED25519_CRC */
 
 #endif /* HEADER_fd_src_ballet_ed25519_crc_fd_ed25519_crc_h */

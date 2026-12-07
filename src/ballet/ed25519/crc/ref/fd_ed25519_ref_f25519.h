@@ -705,7 +705,7 @@ static inline void fd_fe64_inv_chain( ulong r[4], const ulong a[4] ) {
 /* 1/a as a checked result: fd_ed25519_crc_inv_p25519 proposes r (canonical words), the generated multiply and
    canonical form confirm a r = 1; the exponentiation chain answers when they do not (a = 0, or a
    proposal that is wrong). The confirmation is the only step the result depends on. */
-void fd_ed25519_crc_inv_p25519( ulong z[4], const ulong x[4] );
+void FD_FN_SENSITIVE fd_ed25519_crc_inv_p25519( ulong z[4], const ulong x[4] );
 static inline void fd_fe64_inv( ulong r[4], const ulong a[4] ) {
   ulong ac[4], t[4], c[4];
   fd_fe64_canon( ac, a );
