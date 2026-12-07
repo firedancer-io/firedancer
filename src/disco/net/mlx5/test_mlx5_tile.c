@@ -164,6 +164,7 @@ test_rx_routes( void ) {
   fd_pod_insert_cstr( topo->props, "net.provider", "mlx5" );
   fd_pod_insertf_ulong( topo->props, umem_obj->id, "net.%lu.umem", 0UL );
   topo_tile->mlx5.batch_size = 8U;
+  topo_tile->mlx5.member_cnt = 1UL;
   topo_tile->mlx5.net.shred_listen_port         = 8000U;
   topo_tile->mlx5.net.gossip_listen_port        = 8001U;
   topo_tile->mlx5.net.repair_client_listen_port = 8002U;
@@ -173,6 +174,7 @@ test_rx_routes( void ) {
   fd_topo_obj_t *  umem_obj1  = fd_topob_obj( topo, "dcache", "net_umem" );
   fd_pod_insertf_ulong( topo->props, umem_obj1->id, "net.%lu.umem", 1UL );
   topo_tile1->mlx5.batch_size = 8U;
+  topo_tile1->mlx5.member_cnt = 2UL;
   topo_tile1->mlx5.net.legacy_transaction_listen_port = 9000U;
   topo_tile1->mlx5.net.repair_client_listen_port      = 9001U;
 
@@ -192,7 +194,7 @@ test_rx_routes( void ) {
   for( ulong i=0UL; i<topo_tile1->out_cnt; i++ ) {
     fd_topo_link_t const * link = &topo->links[ topo_tile1->out_link_id[ i ] ];
     FD_TEST( link->dcache_obj_id==umem_obj1->id );
-    FD_TEST( link->burst==8UL );
+    FD_TEST( link->burst==16UL );
   }
 
   fd_mlx5_tile_t tile[1];
@@ -708,11 +710,11 @@ test_rx_comp_channel_wake( void ) {
 
   /* An async event wakes the park and is drained, so a fatal event is
      seen while parked, not at the next housekeeping. */
-  tile->if_cnt = 1UL;
   int async_fd[2];
   FD_TEST( !pipe2( async_fd, O_NONBLOCK ) );
-  tile->mlx5_ifs[ 0 ].uverbs.async_fd = async_fd[0];
-  ev = (struct epoll_event){ .events = EPOLLIN, .data.u64 = FD_MLX5_EPOLL_ASYNC };
+  tile->mlx5_ifs[ 0 ].uverbs.async_fd = -1; /* Draining this member would fail. */
+  tile->mlx5_ifs[ 1 ].uverbs.async_fd = async_fd[0];
+  ev = (struct epoll_event){ .events = EPOLLIN, .data.u64 = (ulong)async_fd[0] };
   FD_TEST( !epoll_ctl( tile->epoll_fd, EPOLL_CTL_ADD, async_fd[0], &ev ) );
   struct ib_uverbs_async_event_desc async_event = { .event_type = 18U /* IB_EVENT_GID_CHANGE, not fatal */ };
   FD_TEST( write( async_fd[1], &async_event, sizeof(async_event) )==(long)sizeof(async_event) );
@@ -1210,6 +1212,7 @@ main( int     argc,
   fd_topo_wksp_t * topo_wksp = fd_topob_wksp( topo, "wksp" );
   topo_wksp->wksp = wksp;
   fd_topo_tile_t * topo_tile = fd_topob_tile( topo, "mlx5", "wksp", "wksp", cpu_idx, 0, 0, 0 );
+  topo_tile->mlx5.member_cnt    = 1UL;
   topo_tile->mlx5.rx_queue_size = (uint)rxq_depth;
   topo_tile->mlx5.tx_queue_size = (uint)txq_depth;
   topo_tile->mlx5.batch_size    = batch_size;

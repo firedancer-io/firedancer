@@ -39,19 +39,12 @@
 #define FD_SOCKADDR_IN_SZ sizeof(struct sockaddr_in)
 #include "generated/fd_mlx5_tile_seccomp.h"
 
-
-#define FD_MLX5_TILE_IF_MAX (16UL)
-
 #define FD_MLX5_TX_FLUSH_TIMEOUT_NS (20000L)  /* 20us */
 #define FD_MLX5_LO_TX_TIMEOUT_NS    (500000L) /* 500us */
 
 /* Linux names these UAR offsets MLX5_CQ_DOORBELL and MLX5_BF_OFFSET. */
 #define FD_MLX5_UAR_CQ_DB_OFFSET (0x20UL)
 #define FD_MLX5_UAR_SQ_DB_OFFSET (0x800UL)
-
-/* epoll data of the async fd in the park set (the completion channel
-   is tagged with its fd, the doorbell with FD_SLEEP_EPOLL_DOORBELL). */
-#define FD_MLX5_EPOLL_ASYNC (ULONG_MAX-1UL)
 
 /* mlx5 CQ arm doorbells use the event sequence in bits 28 and 29. */
 #define FD_MLX5_CQ_ARM_SN_MASK  ( 3U)
@@ -155,7 +148,7 @@ struct __attribute__((aligned(64UL))) fd_mlx5_tile {
   uint          prepared;
   long          sq_flush_timeout_ticks;
 
-  fd_mlx5_tile_if_t mlx5_ifs[ FD_MLX5_TILE_IF_MAX ];
+  fd_mlx5_tile_if_t mlx5_ifs[ FD_MLX5_MEMBER_MAX ];
   ulong             if_cnt;
   ulong             tx_if_idx;
 
@@ -776,10 +769,11 @@ park_wait( fd_mlx5_tile_t * ctx,
   int ev_cnt;
   int cause = fd_sleep_park_wait_epoll( ctx->epoll_fd, word, evs, 3, &ev_cnt, deadline, tick_per_ns );
   for( int i=0; i<ev_cnt; i++ ) {
+    if( evs[ i ].data.u64==FD_SLEEP_EPOLL_DOORBELL ) continue;
     for( ulong if_idx=0UL; if_idx<ctx->if_cnt; if_idx++ ) {
       fd_mlx5_tile_if_t * mlx5_if = &ctx->mlx5_ifs[ if_idx ];
       if(      evs[ i ].data.u64==(ulong)mlx5_if->rx_comp_channel_fd ) fd_mlx5_tile_drain_rx_comp_channel( mlx5_if );
-      else if( evs[ i ].data.u64==FD_MLX5_EPOLL_ASYNC               ) fd_mlx5_tile_async_drain( mlx5_if );
+      else if( evs[ i ].data.u64==(ulong)mlx5_if->uverbs.async_fd    ) fd_mlx5_tile_async_drain( mlx5_if );
     }
   }
   return cause;
@@ -1033,11 +1027,11 @@ scratch_footprint( fd_topo_tile_t const * tile ) {
   ulong layout = FD_LAYOUT_INIT;
   ulong const queue_footprint = fd_mlx5_queue_footprint( tile->mlx5.rx_queue_size,
                                                          tile->mlx5.tx_queue_size );
-  if( FD_UNLIKELY( !queue_footprint ) ) return 0UL;
+  if( FD_UNLIKELY( !queue_footprint || !tile->mlx5.member_cnt || tile->mlx5.member_cnt>FD_MLX5_MEMBER_MAX ) ) return 0UL;
 
   layout = FD_LAYOUT_APPEND( layout, alignof(fd_mlx5_tile_t), sizeof(fd_mlx5_tile_t)                                               );
-  layout = FD_LAYOUT_APPEND( layout, FD_MLX5_PAGE_SZ,         queue_footprint                                                      );
-  layout = FD_LAYOUT_APPEND( layout, alignof(uint),           tile->mlx5.tx_queue_size*sizeof(uint)                                );
+  layout = FD_LAYOUT_APPEND( layout, FD_MLX5_PAGE_SZ,         tile->mlx5.member_cnt*queue_footprint                                );
+  layout = FD_LAYOUT_APPEND( layout, alignof(uint),           tile->mlx5.member_cnt*tile->mlx5.tx_queue_size*sizeof(uint)          );
   layout = FD_LAYOUT_APPEND( layout, fd_netdev_tbl_align(),   fd_netdev_tbl_footprint( NETDEV_MAX, BOND_MASTER_MAX )               );
   layout = FD_LAYOUT_APPEND( layout, fd_fib4_align(),         fd_fib4_footprint( tile->mlx5.route_max, tile->mlx5.route_peer_max ) );
   layout = FD_LAYOUT_APPEND( layout, fd_fib4_align(),         fd_fib4_footprint( tile->mlx5.route_max, tile->mlx5.route_peer_max ) );
@@ -1052,8 +1046,8 @@ fd_mlx5_tile_fib4_join( fd_fib4_t *            out,
                         int                    main_table ) {
   FD_SCRATCH_ALLOC_INIT( scratch, fd_topo_obj_laddr( topo, tile->tile_obj_id ) );
   (void)FD_SCRATCH_ALLOC_APPEND( scratch, alignof(fd_mlx5_tile_t), sizeof(fd_mlx5_tile_t) );
-  (void)FD_SCRATCH_ALLOC_APPEND( scratch, FD_MLX5_PAGE_SZ,         fd_mlx5_queue_footprint( tile->mlx5.rx_queue_size, tile->mlx5.tx_queue_size ) );
-  (void)FD_SCRATCH_ALLOC_APPEND( scratch, alignof(uint),           tile->mlx5.tx_queue_size*sizeof(uint) );
+  (void)FD_SCRATCH_ALLOC_APPEND( scratch, FD_MLX5_PAGE_SZ,         tile->mlx5.member_cnt*fd_mlx5_queue_footprint( tile->mlx5.rx_queue_size, tile->mlx5.tx_queue_size ) );
+  (void)FD_SCRATCH_ALLOC_APPEND( scratch, alignof(uint),           tile->mlx5.member_cnt*tile->mlx5.tx_queue_size*sizeof(uint) );
   (void)FD_SCRATCH_ALLOC_APPEND( scratch, fd_netdev_tbl_align(),   fd_netdev_tbl_footprint( NETDEV_MAX, BOND_MASTER_MAX ) );
   void * local_mem = FD_SCRATCH_ALLOC_APPEND( scratch, fd_fib4_align(), fd_fib4_footprint( tile->mlx5.route_max, tile->mlx5.route_peer_max ) );
   void * main_mem  = FD_SCRATCH_ALLOC_APPEND( scratch, fd_fib4_align(), fd_fib4_footprint( tile->mlx5.route_max, tile->mlx5.route_peer_max ) );
@@ -1109,10 +1103,8 @@ fd_topo_install_mlx5( fd_topo_t *     topo,
   }
 
   fd_mlx5_tile_t *       ctxs  [ FD_MLX5_TILE_MAX ];
-  fd_mlx5_uverbs_tile_t  queues[ FD_MLX5_TILE_MAX ];
+  fd_mlx5_uverbs_tile_t  queues[ FD_MLX5_MEMBER_MAX ][ FD_MLX5_TILE_MAX ];
   fd_topo_tile_t const * first_tile = NULL;
-  char                   rdma_device_name[ FD_MLX5_RDMA_NAME_MAX ];
-  uint                   rdma_port_num = 0U;
 
   for( ulong i=0UL; i<tile_cnt; i++ ) {
     ulong const tile_id = fd_topo_find_tile( topo, "mlx5", i );
@@ -1124,101 +1116,104 @@ fd_topo_install_mlx5( fd_topo_t *     topo,
     FD_SCRATCH_ALLOC_INIT( scratch, fd_topo_obj_laddr( topo, tile->tile_obj_id ) );
     fd_mlx5_tile_t * ctx = FD_SCRATCH_ALLOC_APPEND( scratch, alignof(fd_mlx5_tile_t), sizeof(fd_mlx5_tile_t) );
     ulong const queue_memory_sz = fd_mlx5_queue_footprint( tile->mlx5.rx_queue_size, tile->mlx5.tx_queue_size );
-    void * queue_memory = FD_SCRATCH_ALLOC_APPEND( scratch, FD_MLX5_PAGE_SZ, queue_memory_sz );
+    FD_TEST( tile->mlx5.member_cnt && tile->mlx5.member_cnt<=FD_MLX5_MEMBER_MAX );
+    if( !i ) first_tile = tile;
+    FD_TEST( tile->mlx5.member_cnt==first_tile->mlx5.member_cnt );
+    uchar * queue_memory = FD_SCRATCH_ALLOC_APPEND( scratch, FD_MLX5_PAGE_SZ, tile->mlx5.member_cnt*queue_memory_sz );
     ctxs[ i ] = ctx;
     fd_memset( ctx, 0, sizeof(*ctx) );
-    ctx->if_cnt   = 1UL;
+    ctx->if_cnt   = tile->mlx5.member_cnt;
     ctx->epoll_fd = -1;
-    fd_mlx5_tile_if_t * mlx5_if = &ctx->mlx5_ifs[ 0 ];
-    mlx5_if->rx_comp_channel_fd = -1;
-    FD_TEST( fd_mlx5_hw_init_queues( mlx5_if, queue_memory,
-                                     tile->mlx5.rx_queue_size,
-                                     tile->mlx5.tx_queue_size ) );
 
     void * packet_memory;
     ulong  packet_memory_sz;
     ulong  packet_iova;
     fd_mlx5_tile_packet_memory( topo, tile, ctx, &packet_memory, &packet_memory_sz, &packet_iova );
-    queues[ i ] = (fd_mlx5_uverbs_tile_t) {
-      .rwq                = &mlx5_if->rwq,
-      .tx_qp              = &mlx5_if->tx_qp,
-      .lkey               = &mlx5_if->lkey,
-      .rx_comp_channel_fd = tile->sleep_eventfd ? &mlx5_if->rx_comp_channel_fd : NULL,
-      .packet_memory      = packet_memory,
-      .packet_memory_sz   = packet_memory_sz,
-      .packet_iova        = packet_iova,
-    };
-    fd_net_rx_protos_init( &ctx->net, topo, tile );
-
-    if( !i ) {
-      first_tile = tile;
-      if( FD_UNLIKELY( !fd_mlx5_rdma_dev_find( rdma_device_name, &rdma_port_num, tile->mlx5.if_name ) ) ) {
-        if( errno==EEXIST ) FD_LOG_ERR(( "multiple RDMA ports match interface `%s`", tile->mlx5.if_name ));
-        if( errno==ENOENT ) FD_LOG_ERR(( "RDMA device port for interface `%s` not found", tile->mlx5.if_name ));
-        FD_LOG_ERR(( "finding RDMA device port for interface `%s` failed (%i-%s)",
-                     tile->mlx5.if_name, errno, fd_io_strerror( errno ) ));
-      }
+    for( ulong m=0UL; m<ctx->if_cnt; m++ ) {
+      fd_mlx5_tile_if_t * mlx5_if = &ctx->mlx5_ifs[m];
+      mlx5_if->rx_comp_channel_fd = -1;
+      FD_TEST( fd_mlx5_hw_init_queues( mlx5_if, queue_memory+m*queue_memory_sz,
+                                       tile->mlx5.rx_queue_size, tile->mlx5.tx_queue_size ) );
+      queues[m][i] = (fd_mlx5_uverbs_tile_t) {
+        .rwq                = &mlx5_if->rwq,
+        .tx_qp              = &mlx5_if->tx_qp,
+        .lkey               = &mlx5_if->lkey,
+        .rx_comp_channel_fd = tile->sleep_eventfd ? &mlx5_if->rx_comp_channel_fd : NULL,
+        .packet_memory      = packet_memory,
+        .packet_memory_sz   = packet_memory_sz,
+        .packet_iova        = packet_iova,
+      };
     }
+    fd_net_rx_protos_init( &ctx->net, topo, tile );
   }
 
-  fd_mlx5_tile_t *    first    = ctxs[ 0 ];
-  fd_mlx5_tile_if_t * first_if = &first->mlx5_ifs[ 0 ];
+  fd_mlx5_tile_t * first = ctxs[0];
   if( FD_UNLIKELY( !fd_mlx5_uverbs_avail() ) ) {
     FD_LOG_ERR(( "failed to run mlx5 tile: uverbs interface unavailable. "
                  "Run `sudo modprobe ib_uverbs` and retry. "
                  "If it still fails, please set [net.provider] to `xdp`" ));
   }
-  FD_LOG_INFO(( "Opening direct mlx5 device `%s` port %u for %lu tiles",
-                rdma_device_name, rdma_port_num, tile_cnt ));
-  fd_mlx5_rss_qp_t outer_rss_qp;
-  fd_mlx5_rss_qp_t gre_rss_qp;
-  if( FD_UNLIKELY( !fd_uverbs_init( &first_if->uverbs, queues, tile_cnt,
-                                    &outer_rss_qp, &gre_rss_qp,
-                                    rdma_device_name, rdma_port_num ) ) ) {
-    FD_LOG_ERR(( "direct mlx5 setup failed (%i-%s)", errno, fd_io_strerror( errno ) ));
-  }
-
-  int const async_event_fd    = first_if->uverbs.async_fd;
-  int const async_event_flags = fcntl( async_event_fd, F_GETFL );
-  if( FD_UNLIKELY( async_event_flags<0 ||
-                   fcntl( async_event_fd, F_SETFL, async_event_flags|O_NONBLOCK )<0 ) ) {
-    FD_LOG_ERR(( "making mlx5 async fd non-blocking failed (%i-%s)", errno, fd_io_strerror( errno ) ));
-  }
-
-  for( ulong i=0UL; i<tile_cnt; i++ ) {
-    ctxs[ i ]->mlx5_ifs[ 0 ].uverbs = first_if->uverbs;
-    ctxs[ i ]->prepared             = 1U;
-
-    int const rx_comp_channel_fd = ctxs[ i ]->mlx5_ifs[ 0 ].rx_comp_channel_fd;
-    if( rx_comp_channel_fd<0 ) continue;
-    int const rx_comp_channel_fd_flags = fcntl( rx_comp_channel_fd, F_GETFL );
-    if( FD_UNLIKELY( rx_comp_channel_fd_flags<0 ||
-                     fcntl( rx_comp_channel_fd, F_SETFL, rx_comp_channel_fd_flags|O_NONBLOCK )<0 ) ) {
-      FD_LOG_ERR(( "making mlx5 RX completion channel non-blocking failed (%i-%s)", errno, fd_io_strerror( errno ) ));
-    }
-  }
-
-  for( ulong flow_idx=0UL; flow_idx<first->net.rx_proto_cnt; flow_idx++ ) {
-    if( FD_UNLIKELY( fd_uverbs_create_udp_flow( &first_if->uverbs, &outer_rss_qp,
-                                                first_tile->mlx5.net.bind_address,
-                                                first->net.rx_listen_ports[ flow_idx ] ) ) ) {
-      FD_LOG_ERR(( "fd_uverbs_create_udp_flow failed (%i-%s)", errno, fd_io_strerror( errno ) ));
-    }
-    if( FD_UNLIKELY( fd_uverbs_create_gre_udp_flow( &first_if->uverbs, &gre_rss_qp,
-                                                    first_tile->mlx5.net.bind_address,
-                                                    first->net.rx_listen_ports[ flow_idx ] ) ) ) {
-      FD_LOG_ERR(( "fd_uverbs_create_gre_udp_flow failed (%i-%s)", errno, fd_io_strerror( errno ) ));
-    }
-  }
-  FD_LOG_INFO(( "Installed %lu direct mlx5 flow rules", 2UL*first->net.rx_proto_cnt ));
-
   if( fds ) {
-    fds->cmd_fd                 = first_if->uverbs.cmd_fd;
-    fds->async_fd               = first_if->uverbs.async_fd;
-    fds->rx_comp_channel_fd_cnt = first_if->rx_comp_channel_fd>=0 ? tile_cnt : 0UL;
-    for( ulong i=0UL; i<fds->rx_comp_channel_fd_cnt; i++ )
-      fds->rx_comp_channel_fd[ i ] = ctxs[ i ]->mlx5_ifs[ 0 ].rx_comp_channel_fd;
+    fds->member_cnt = first->if_cnt;
+    fds->tile_cnt   = tile_cnt;
   }
+  for( ulong m=0UL; m<first->if_cnt; m++ ) {
+    fd_mlx5_tile_if_t * first_if = &first->mlx5_ifs[m];
+    char const * if_name = first_tile->mlx5.members[m];
+    char rdma_device_name[ FD_MLX5_RDMA_NAME_MAX ];
+    uint rdma_port_num;
+    if( FD_UNLIKELY( !fd_mlx5_rdma_dev_find( rdma_device_name, &rdma_port_num, if_name ) ) ) {
+      FD_LOG_ERR(( "finding RDMA device port for interface `%s` failed (%i-%s)", if_name, errno, fd_io_strerror( errno ) ));
+    }
+    FD_LOG_INFO(( "Opening direct mlx5 device `%s` port %u for %lu tiles",
+                  rdma_device_name, rdma_port_num, tile_cnt ));
+    fd_mlx5_rss_qp_t outer_rss_qp;
+    fd_mlx5_rss_qp_t gre_rss_qp;
+    if( FD_UNLIKELY( !fd_uverbs_init( &first_if->uverbs, queues[m], tile_cnt,
+                                      &outer_rss_qp, &gre_rss_qp,
+                                      rdma_device_name, rdma_port_num ) ) ) {
+      FD_LOG_ERR(( "direct mlx5 setup failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+    }
+
+    int const async_event_fd    = first_if->uverbs.async_fd;
+    int const async_event_flags = fcntl( async_event_fd, F_GETFL );
+    if( FD_UNLIKELY( async_event_flags<0 ||
+                     fcntl( async_event_fd, F_SETFL, async_event_flags|O_NONBLOCK )<0 ) ) {
+      FD_LOG_ERR(( "making mlx5 async fd non-blocking failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+    }
+
+    for( ulong i=0UL; i<tile_cnt; i++ ) {
+      ctxs[ i ]->mlx5_ifs[m].uverbs = first_if->uverbs;
+
+      int const rx_comp_channel_fd = ctxs[ i ]->mlx5_ifs[m].rx_comp_channel_fd;
+      if( fds ) fds->rx_comp_channel_fd[m][i] = rx_comp_channel_fd;
+      if( rx_comp_channel_fd<0 ) continue;
+      int const rx_comp_channel_fd_flags = fcntl( rx_comp_channel_fd, F_GETFL );
+      if( FD_UNLIKELY( rx_comp_channel_fd_flags<0 ||
+                       fcntl( rx_comp_channel_fd, F_SETFL, rx_comp_channel_fd_flags|O_NONBLOCK )<0 ) ) {
+        FD_LOG_ERR(( "making mlx5 RX completion channel non-blocking failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+      }
+    }
+
+    for( ulong flow_idx=0UL; flow_idx<first->net.rx_proto_cnt; flow_idx++ ) {
+      if( FD_UNLIKELY( fd_uverbs_create_udp_flow( &first_if->uverbs, &outer_rss_qp,
+                                                  first_tile->mlx5.net.bind_address,
+                                                  first->net.rx_listen_ports[ flow_idx ] ) ) ) {
+        FD_LOG_ERR(( "fd_uverbs_create_udp_flow failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+      }
+      if( FD_UNLIKELY( fd_uverbs_create_gre_udp_flow( &first_if->uverbs, &gre_rss_qp,
+                                                      first_tile->mlx5.net.bind_address,
+                                                      first->net.rx_listen_ports[ flow_idx ] ) ) ) {
+        FD_LOG_ERR(( "fd_uverbs_create_gre_udp_flow failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+      }
+    }
+    FD_LOG_INFO(( "Installed %lu direct mlx5 flow rules", 2UL*first->net.rx_proto_cnt ));
+    if( fds ) {
+      fds->cmd_fd[m]   = first_if->uverbs.cmd_fd;
+      fds->async_fd[m] = first_if->uverbs.async_fd;
+    }
+  }
+  for( ulong i=0UL; i<tile_cnt; i++ ) ctxs[i]->prepared = 1U;
 }
 #endif
 
@@ -1228,27 +1223,26 @@ privileged_init( fd_topo_t const *      topo,
   FD_SCRATCH_ALLOC_INIT( scratch, fd_topo_obj_laddr( topo, tile->tile_obj_id ) );
   fd_mlx5_tile_t * ctx = FD_SCRATCH_ALLOC_APPEND( scratch, alignof(fd_mlx5_tile_t), sizeof(fd_mlx5_tile_t) );
   ulong const queue_memory_sz = fd_mlx5_queue_footprint( tile->mlx5.rx_queue_size, tile->mlx5.tx_queue_size );
-  void * queue_memory = FD_SCRATCH_ALLOC_APPEND( scratch, FD_MLX5_PAGE_SZ, queue_memory_sz );
+  uchar * queue_memory = FD_SCRATCH_ALLOC_APPEND( scratch, FD_MLX5_PAGE_SZ, tile->mlx5.member_cnt*queue_memory_sz );
   if( FD_UNLIKELY( !ctx->prepared ) ) {
     if( FD_UNLIKELY( fd_topo_tile_name_cnt( topo, "mlx5" )!=1UL ) ) {
       FD_LOG_ERR(( "multi-tile mlx5 setup must run before tile launch" ));
     }
     fd_topo_install_mlx5( (fd_topo_t *)topo, NULL );
   }
-  FD_TEST( ctx->if_cnt==1UL );
-  fd_mlx5_tile_if_t * mlx5_if = &ctx->mlx5_ifs[ 0 ];
-  FD_TEST( fd_mlx5_hw_join_queues( mlx5_if, queue_memory,
-                                   tile->mlx5.rx_queue_size,
-                                   tile->mlx5.tx_queue_size ) );
-  volatile uchar * uar = fd_uverbs_map_uar( &mlx5_if->uverbs, mlx5_if->tx_qp.uar_mmap_offset );
-  if( FD_UNLIKELY( !uar ) ) {
-    FD_LOG_ERR(( "mapping mlx5 UAR failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+  FD_TEST( ctx->if_cnt && ctx->if_cnt==tile->mlx5.member_cnt && ctx->if_cnt<=FD_MLX5_MEMBER_MAX );
+  for( ulong m=0UL; m<ctx->if_cnt; m++ ) {
+    fd_mlx5_tile_if_t * mlx5_if = &ctx->mlx5_ifs[m];
+    FD_TEST( fd_mlx5_hw_join_queues( mlx5_if, queue_memory+m*queue_memory_sz,
+                                     tile->mlx5.rx_queue_size,
+                                     tile->mlx5.tx_queue_size ) );
+    volatile uchar * uar = fd_uverbs_map_uar( &mlx5_if->uverbs, mlx5_if->tx_qp.uar_mmap_offset );
+    if( FD_UNLIKELY( !uar ) ) {
+      FD_LOG_ERR(( "mapping mlx5 UAR failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+    }
+    mlx5_if->tx_qp.sq_doorbell                       = uar+FD_MLX5_UAR_SQ_DB_OFFSET;
+    mlx5_if->rwq.rx_cq.request_notification_doorbell = uar+FD_MLX5_UAR_CQ_DB_OFFSET;
   }
-  mlx5_if->tx_qp.sq_doorbell                       = uar+FD_MLX5_UAR_SQ_DB_OFFSET;
-  mlx5_if->rwq.rx_cq.request_notification_doorbell = uar+FD_MLX5_UAR_CQ_DB_OFFSET;
-
-  ctx->batch_size                 = tile->mlx5.batch_size;
-  mlx5_if->tx_qp.sq_wqe_buf_chunk = FD_SCRATCH_ALLOC_APPEND( scratch, alignof(uint), tile->mlx5.tx_queue_size*sizeof(uint) );
 
   fd_mlx5_tile_packet_memory( topo, tile, ctx, NULL, NULL, NULL );
 
@@ -1266,9 +1260,6 @@ privileged_init( fd_topo_t const *      topo,
   }
 
   if( FD_UNLIKELY( tile->sleep_eventfd ) ) {
-    if( FD_UNLIKELY( mlx5_if->rx_comp_channel_fd<0 ) ) {
-      FD_LOG_ERR(( "mlx5:%lu has no RX completion channel", tile->kind_id ));
-    }
     ctx->epoll_fd = epoll_create1( EPOLL_CLOEXEC );
     if( FD_UNLIKELY( ctx->epoll_fd<0 ) ) {
       FD_LOG_ERR(( "epoll_create1() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
@@ -1277,13 +1268,16 @@ privileged_init( fd_topo_t const *      topo,
     if( FD_UNLIKELY( -1==epoll_ctl( ctx->epoll_fd, EPOLL_CTL_ADD, FD_SLEEP_EVENTFD( tile->id ), &doorbell_ev ) ) ) {
       FD_LOG_ERR(( "epoll_ctl(ADD,sleep_eventfd) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
     }
-    struct epoll_event comp_ev = { .events = EPOLLIN, .data.u64 = (ulong)mlx5_if->rx_comp_channel_fd };
-    if( FD_UNLIKELY( -1==epoll_ctl( ctx->epoll_fd, EPOLL_CTL_ADD, mlx5_if->rx_comp_channel_fd, &comp_ev ) ) ) {
-      FD_LOG_ERR(( "epoll_ctl(ADD,rx_comp_channel_fd) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
-    }
-    struct epoll_event async_ev = { .events = EPOLLIN, .data.u64 = FD_MLX5_EPOLL_ASYNC };
-    if( FD_UNLIKELY( -1==epoll_ctl( ctx->epoll_fd, EPOLL_CTL_ADD, mlx5_if->uverbs.async_fd, &async_ev ) ) ) {
-      FD_LOG_ERR(( "epoll_ctl(ADD,async_fd) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+    for( ulong m=0UL; m<ctx->if_cnt; m++ ) {
+      fd_mlx5_tile_if_t * mlx5_if = &ctx->mlx5_ifs[m];
+      struct epoll_event comp_ev = { .events = EPOLLIN, .data.u64 = (ulong)mlx5_if->rx_comp_channel_fd };
+      if( FD_UNLIKELY( -1==epoll_ctl( ctx->epoll_fd, EPOLL_CTL_ADD, mlx5_if->rx_comp_channel_fd, &comp_ev ) ) ) {
+        FD_LOG_ERR(( "epoll_ctl(ADD,rx_comp_channel_fd) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+      }
+      struct epoll_event async_ev = { .events = EPOLLIN, .data.u64 = (ulong)mlx5_if->uverbs.async_fd };
+      if( FD_UNLIKELY( -1==epoll_ctl( ctx->epoll_fd, EPOLL_CTL_ADD, mlx5_if->uverbs.async_fd, &async_ev ) ) ) {
+        FD_LOG_ERR(( "epoll_ctl(ADD,async_fd) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+      }
     }
   }
 }
@@ -1294,13 +1288,13 @@ unprivileged_init( fd_topo_t const *      topo,
   FD_SCRATCH_ALLOC_INIT( scratch, fd_topo_obj_laddr( topo, tile->tile_obj_id ) );
   fd_mlx5_tile_t * ctx  = FD_SCRATCH_ALLOC_APPEND( scratch, alignof(fd_mlx5_tile_t), sizeof(fd_mlx5_tile_t) );
   ulong queue_footprint = fd_mlx5_queue_footprint( tile->mlx5.rx_queue_size, tile->mlx5.tx_queue_size );
-  (void)FD_SCRATCH_ALLOC_APPEND( scratch, FD_MLX5_PAGE_SZ, queue_footprint );
+  (void)FD_SCRATCH_ALLOC_APPEND( scratch, FD_MLX5_PAGE_SZ, tile->mlx5.member_cnt*queue_footprint );
 
-  FD_TEST( ctx->if_cnt==1UL );
-  fd_mlx5_tile_if_t * mlx5_if = &ctx->mlx5_ifs[ 0 ];
+  FD_TEST( ctx->if_cnt && ctx->if_cnt==tile->mlx5.member_cnt && ctx->if_cnt<=FD_MLX5_MEMBER_MAX );
   ctx->tx_if_idx = 0UL;
-
-  mlx5_if->tx_qp.sq_wqe_buf_chunk = FD_SCRATCH_ALLOC_APPEND( scratch, alignof(uint), tile->mlx5.tx_queue_size*sizeof(uint) );
+  for( ulong m=0UL; m<ctx->if_cnt; m++ ) {
+    ctx->mlx5_ifs[m].tx_qp.sq_wqe_buf_chunk = FD_SCRATCH_ALLOC_APPEND( scratch, alignof(uint), tile->mlx5.tx_queue_size*sizeof(uint) );
+  }
 
   ctx->batch_size             = tile->mlx5.batch_size;
   ctx->sq_flush_timeout_ticks = (long)( FD_MLX5_TX_FLUSH_TIMEOUT_NS*fd_tempo_tick_per_ns( NULL ) );
@@ -1318,8 +1312,6 @@ unprivileged_init( fd_topo_t const *      topo,
      do not use that value. */
   FD_TEST( ctx->net.pkt_buf_chunk0>0UL );
 
-  mlx5_if->rwq.rq_pending_cnt = 0U;
-
   /* Post RQ WQEs */
   ulong frame_chunks = FD_NET_MTU>>FD_CHUNK_LG_SZ;
   ulong next_chunk   = ctx->net.pkt_buf_chunk0;
@@ -1327,9 +1319,13 @@ unprivileged_init( fd_topo_t const *      topo,
   FD_TEST( tile->mlx5.rx_queue_size>ctx->batch_size );
 
   ulong const rx_fill_cnt = tile->mlx5.rx_queue_size-ctx->batch_size;
-  for( ulong i=0UL; i<rx_fill_cnt; i++ ) {
-    fd_mlx5_tile_rx_recycle( ctx, mlx5_if, next_chunk );
-    next_chunk += frame_chunks;
+  for( ulong m=0UL; m<ctx->if_cnt; m++ ) {
+    fd_mlx5_tile_if_t * mlx5_if = &ctx->mlx5_ifs[m];
+    mlx5_if->rwq.rq_pending_cnt = 0U;
+    for( ulong i=0UL; i<rx_fill_cnt; i++ ) {
+      fd_mlx5_tile_rx_recycle( ctx, mlx5_if, next_chunk );
+      next_chunk += frame_chunks;
+    }
   }
 
   /* Assign chunks to RX mcaches */
@@ -1343,9 +1339,12 @@ unprivileged_init( fd_topo_t const *      topo,
     }
   }
   /* Assign one TX buffer to each SQ WQE */
-  for( ulong i=0UL; i<tile->mlx5.tx_queue_size; i++ ) {
-    mlx5_if->tx_qp.sq_wqe_buf_chunk[ i ] = (uint)next_chunk;
-    next_chunk += frame_chunks;
+  for( ulong m=0UL; m<ctx->if_cnt; m++ ) {
+    fd_mlx5_tile_if_t * mlx5_if = &ctx->mlx5_ifs[m];
+    for( ulong i=0UL; i<tile->mlx5.tx_queue_size; i++ ) {
+      mlx5_if->tx_qp.sq_wqe_buf_chunk[ i ] = (uint)next_chunk;
+      next_chunk += frame_chunks;
+    }
   }
   /* Init TX */
   if( FD_UNLIKELY( tile->in_cnt>FD_NET_IN_MAX ) ) {
@@ -1408,10 +1407,15 @@ populate_allowed_seccomp( fd_topo_t const *      topo,
                           ulong                  out_cnt,
                           struct sock_filter *   out ) {
   fd_mlx5_tile_t * ctx = fd_topo_obj_laddr( topo, tile->tile_obj_id );
+  FD_STATIC_ASSERT( FD_MLX5_MEMBER_MAX==16UL, seccomp_member_count );
+  uint event_fds[ 2UL*FD_MLX5_MEMBER_MAX ];
+  fd_memset( event_fds, 0xff, sizeof(event_fds) );
+  for( ulong m=0UL; m<ctx->if_cnt; m++ ) {
+    event_fds[2UL*m]     = (uint)ctx->mlx5_ifs[m].uverbs.async_fd;
+    event_fds[2UL*m+1UL] = (uint)ctx->mlx5_ifs[m].rx_comp_channel_fd;
+  }
   populate_sock_filter_policy_fd_mlx5_tile( out_cnt, out, (uint)fd_log_private_logfile_fd(),
-                                            (uint)ctx->mlx5_ifs[ 0 ].uverbs.async_fd, (uint)ctx->lo_tx_sock,
-                                            (uint)ctx->net.sock.sock, (uint)ctx->mlx5_ifs[ 0 ].rx_comp_channel_fd,
-                                            (uint)ctx->epoll_fd );
+                                            (uint)ctx->lo_tx_sock, (uint)ctx->net.sock.sock, event_fds, (uint)ctx->epoll_fd );
   return sock_filter_policy_fd_mlx5_tile_instr_cnt;
 }
 
@@ -1421,16 +1425,19 @@ populate_allowed_fds( fd_topo_t const *      topo,
                       ulong                  out_fds_cnt,
                       int *                  out_fds ) {
   fd_mlx5_tile_t * ctx = fd_topo_obj_laddr( topo, tile->tile_obj_id );
-  if( FD_UNLIKELY( out_fds_cnt<9UL ) ) FD_LOG_ERR(( "out_fds_cnt %lu", out_fds_cnt ));
+  if( FD_UNLIKELY( out_fds_cnt<6UL+3UL*ctx->if_cnt ) ) FD_LOG_ERR(( "out_fds_cnt %lu", out_fds_cnt ));
   ulong out_cnt = 0UL;
   out_fds[ out_cnt++ ] = 2;
   if( FD_LIKELY( fd_log_private_logfile_fd()!=-1 ) ) out_fds[ out_cnt++ ] = fd_log_private_logfile_fd();
-  out_fds[ out_cnt++ ] = ctx->mlx5_ifs[ 0 ].uverbs.cmd_fd;
-  out_fds[ out_cnt++ ] = ctx->mlx5_ifs[ 0 ].uverbs.async_fd;
+  for( ulong m=0UL; m<ctx->if_cnt; m++ ) {
+    fd_mlx5_tile_if_t const * mlx5_if = &ctx->mlx5_ifs[m];
+    out_fds[ out_cnt++ ] = mlx5_if->uverbs.cmd_fd;
+    out_fds[ out_cnt++ ] = mlx5_if->uverbs.async_fd;
+    if( mlx5_if->rx_comp_channel_fd>=0 ) out_fds[ out_cnt++ ] = mlx5_if->rx_comp_channel_fd;
+  }
   out_fds[ out_cnt++ ] = ctx->net.sock.sock; /* routing fallback socket */
   if( ctx->lo_tx_sock>=0 ) out_fds[ out_cnt++ ] = ctx->lo_tx_sock;
   if( FD_UNLIKELY( tile->sleep_eventfd ) ) {
-    out_fds[ out_cnt++ ] = ctx->mlx5_ifs[ 0 ].rx_comp_channel_fd;
     out_fds[ out_cnt++ ] = ctx->epoll_fd;
     out_fds[ out_cnt++ ] = FD_SLEEP_EVENTFD( tile->id );
   }
@@ -1448,7 +1455,7 @@ populate_allowed_fds( fd_topo_t const *      topo,
 #define STEM_CALLBACK_DURING_HOUSEKEEPING during_housekeeping
 #define STEM_CALLBACK_PREVENT_PARK        prevent_park
 #define STEM_CALLBACK_PARK_WAIT           park_wait
-#define STEM_BURST                        (FD_MLX5_BATCH_SIZE+1) /* +1 accounts for possible LB TX packet */
+#define STEM_BURST                        (tile->mlx5.member_cnt*tile->mlx5.batch_size+1UL) /* includes one direct loopback packet */
 #define STEM_LAZY                         270000UL /* 270us */
 #include "../../stem/fd_stem.c"
 

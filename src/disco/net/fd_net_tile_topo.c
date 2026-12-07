@@ -133,6 +133,9 @@ setup_mlx5_tile( fd_topo_t *             topo,
   FD_STATIC_ASSERT( sizeof(tile->mlx5.if_name)==IF_NAMESIZE, str_bounds );
   fd_cstr_ncpy( tile->mlx5.if_name, net_cfg->interface, IF_NAMESIZE );
 
+  tile->mlx5.member_cnt = 1UL;
+  fd_cstr_ncpy( tile->mlx5.members[0], net_cfg->interface, IF_NAMESIZE );
+
   tile->mlx5.net.bind_address = net_cfg->bind_address_parsed;
   tile->mlx5.rx_queue_size    = net_cfg->mlx5.rx_queue_size;
   tile->mlx5.tx_queue_size    = net_cfg->mlx5.tx_queue_size;
@@ -454,7 +457,7 @@ net_rx_link( fd_topo_t *  topo,
   } else if( 0==strcmp( provider, "mlx5" ) ) {
     ulong tile_id = fd_topo_find_tile( topo, "mlx5", net_kind_id );
     if( FD_UNLIKELY( tile_id==ULONG_MAX ) ) FD_LOG_ERR(( "tile mlx5:%lu not found", net_kind_id ));
-    fd_topo_link_t * link = add_umem_rx_link( topo, link_name, net_kind_id, depth, topo->tiles[ tile_id ].mlx5.batch_size );
+    fd_topo_link_t * link = add_umem_rx_link( topo, link_name, net_kind_id, depth, topo->tiles[ tile_id ].mlx5.member_cnt*topo->tiles[ tile_id ].mlx5.batch_size );
     fd_topob_tile_out( topo, "mlx5", net_kind_id, link_name, link->kind_id );
     return link;
   } else if( 0==strcmp( provider, "iavf" ) ) {
@@ -761,7 +764,7 @@ fd_topos_mlx5_setup_mem( fd_topo_t *      topo,
 
   ulong const rx_depth = mlx5_tile->mlx5.rx_queue_size;
   ulong const tx_depth = mlx5_tile->mlx5.tx_queue_size;
-  cum_frame_cnt += rx_depth + tx_depth;
+  cum_frame_cnt += mlx5_tile->mlx5.member_cnt*(rx_depth + tx_depth);
 
   /* Count up the depth of all RX mcaches */
 
