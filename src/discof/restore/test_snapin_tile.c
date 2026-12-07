@@ -80,6 +80,7 @@ static ulong test_accdb_reset_cnt;
 static ulong test_accdb_attach_cnt;
 static ulong test_accdb_purge_cnt;
 static int   test_parser_script;
+static ulong test_parser_manifest_slot;
 static ulong test_parser_call_cnt;
 static ulong test_accdb_advance_root_cnt;
 static ushort test_accdb_advance_root_ids[ 8UL ]; /* forks rooted, in order */
@@ -544,6 +545,7 @@ test_ssparse_advance( fd_ssparse_t *                parser,
     FD_TEST( !test_parser_call_cnt );
     fd_memset( result, 0, sizeof(*result) );
     result->bytes_consumed = data_sz;
+    result->manifest.slot  = test_parser_manifest_slot;
     test_parser_call_cnt++;
     return FD_SSPARSE_ADVANCE_MANIFEST_DONE;
   }
@@ -689,6 +691,7 @@ test_counters_reset( void ) {
   test_appendvec_parse_cnt      = 0UL;
   test_parser_script            = 0;
   test_parser_call_cnt          = 0UL;
+  test_parser_manifest_slot     = 0UL;
   for( ulong t=0UL; t<TEST_TILE_MAX; t++ ) test_stream_pos[ t ] = 0UL;
 }
 
@@ -3201,8 +3204,19 @@ test_stream_mode( void ) {
   test_write_mode = -1;
   FD_TEST( !writer_append_account( &cl->ctx[ 0 ], pubkey, owner, NULL, 100UL, 5UL, 0UL, 0 ) );
 
-  /* Caught up: tile 0 flushes and tells replay to start, without
-     reading the sysvars back.  The stream keeps loading. */
+  /* Half an account is in when the stream catches up. */
+  fd_ssparse_advance_result_t half[1] = {0};
+  half->account_header.data_len = 2UL;
+  half->account_header.pubkey   = pubkey;
+  half->account_header.owner    = owner;
+  FD_TEST( !process_account_header( &cl->ctx[ 0 ], half ) );
+  half->account_data.data    = (uchar const *)"\xA1\xB2";
+  half->account_data.data_sz = 1UL;
+  FD_TEST( !process_account_data( &cl->ctx[ 0 ], half ) );
+
+  /* Caught up: tile 0 flushes, reads the stream's sysvars back and
+     tells replay to start.  The stream keeps loading. */
+  test_stamp_sysvars( cl, TEST_SYSVAR_BANK_SLOT );
   cl->ctx[ 0 ].lead.flags.manifest_processed = 1;
   ulong pub0 = test_pub_cnt;
   cluster_barrier( cl, FD_SNAPSHOT_MSG_STREAM_CAUGHT_UP );
@@ -3210,7 +3224,10 @@ test_stream_mode( void ) {
   FD_TEST( test_pub_cnt==pub0+1UL && test_pub_sig[ pub0 ]==fd_ssmsg_sig( FD_SSMSG_REPLAY_READY ) && test_pub_out_idx[ pub0 ]==0UL );
   FD_TEST( test_write_mode==FD_ACCDB_SNAPSHOT_MODE_STREAM );
   FD_TEST( !test_accdb_advance_root_cnt && test_feature_restore_cnt==1UL && !test_accdb_load_end_cnt ); /* snapin roots nothing here */
-  FD_TEST( !test_accdb_read_one_cnt );
+  FD_TEST( test_accdb_read_one_cnt==FD_SYSVAR_CACHE_ENTRY_CNT+1UL && test_accdb_read_one_fork.val==cl->ctx[ 0 ].lead.accdb_full_fork_id.val );
+  FD_TEST( cl->ctx[ 0 ].staged.data[ 0 ]==0xA1 ); /* the half account is intact */
+  half->account_data.data = (uchar const *)"\xB2";
+  FD_TEST( !process_account_data( &cl->ctx[ 0 ], half ) );
   FD_TEST( !test_pwrite_call_cnt ); /* a stream's records stay in the accounts db cache */
 
   /* The end of the archive: the records are flushed, the parser is
@@ -3239,6 +3256,23 @@ test_stream_mode( void ) {
   test_stream_pos[ 0 ] = 0UL;
   FD_TEST( tile_step( &cl->ctx[ 0 ] )==0UL && test_appendvec_parse_cnt==1UL );
   FD_TEST( cl->ctx[ 0 ].state==FD_SNAPSHOT_STATE_PROCESSING );
+
+  test_cluster_delete( cl );
+}
+
+/* A stream with bad sysvars is malformed: replay does not start. */
+static void
+test_stream_bad_sysvars( void ) {
+  test_cluster_t * cl = test_sysvar_cluster_new();
+  ((fd_ssctrl_init_t *)cl->ctx[ 0 ].in[ 0 ].wksp)->fast_boot_stream = 1;
+  cluster_barrier( cl, FD_SNAPSHOT_MSG_CTRL_INIT_FULL );
+
+  test_sysvars[ FD_SYSVAR_rent_IDX ].lamports = 0UL;
+  cl->ctx[ 0 ].lead.flags.manifest_processed = 1;
+  ulong pub0 = test_pub_cnt;
+  cluster_barrier( cl, FD_SNAPSHOT_MSG_STREAM_CAUGHT_UP );
+  FD_TEST( cl->ctx[ 0 ].state==FD_SNAPSHOT_STATE_ERROR && !cl->ctx[ 0 ].lead.fast_boot.replay_started );
+  FD_TEST( test_pub_cnt==pub0+1UL && test_pub_sig[ pub0 ]==FD_SNAPSHOT_MSG_CTRL_ERROR && !test_feature_restore_cnt );
 
   test_cluster_delete( cl );
 }
@@ -3278,10 +3312,11 @@ test_stream_late_genesis( void ) {
    root fork, hidden from the stream fork.  Workers write the full,
    then the incremental, on that fork.  Once they are in and replay
    runs on the stream, tile 0 marks the load written, for the accounts
-   database to show them, and has the stream pipeline stopped. */
+   database to show them, and has the stream pipeline stopped.  A wrong
+   lamport total fails the load instead. */
 static void
 test_background_snapshot( void ) {
-  for( int order=0; order<2; order++ ) { /* 0 caught up before the snapshots are in, 1 after */
+  for( int order=0; order<3; order++ ) { /* 0 caught up before the snapshots are in, 1 after, 2 after with a wrong lamport total */
     ulong const n = 3UL;
     test_cluster_t * cl = test_cluster_new( n, 1UL );
     test_counters_reset();
@@ -3303,6 +3338,10 @@ test_background_snapshot( void ) {
     FD_TEST( test_accdb_hide_cnt==1UL && test_accdb_hide_fork==21U );
     start_processing_attempt( &cl->ctx[ 0 ] );
     FD_TEST( cl->ctx[ 0 ].load_fork==21UL && !cl->ctx[ 0 ].shmem->next_appendvec_ticket );
+
+    test_stamp_sysvars( cl, TEST_SYSVAR_BANK_SLOT );
+    /* The workers load 20 lamports in all. */
+    cl->ctx[ 0 ].lead.manifest_capitalization = order==2 ? 21UL : 20UL;
 
     if( !order ) {
       cl->ctx[ 0 ].lead.flags.manifest_processed = 1;
@@ -3358,10 +3397,16 @@ test_background_snapshot( void ) {
        ends load mode. */
     ulong pub0 = test_pub_cnt;
     after_credit( &cl->ctx[ 0 ], (fd_stem_context_t *)1UL, NULL, &busy );
+    if( order==2 ) {
+      FD_TEST( cl->ctx[ 0 ].state==FD_SNAPSHOT_STATE_ERROR && !cl->ctx[ 0 ].lead.fast_boot.snapshot_finished );
+      FD_TEST( !test_accdb_load_written_cnt && test_pub_cnt==pub0+1UL && test_pub_sig[ pub0 ]==FD_SNAPSHOT_MSG_CTRL_ERROR );
+      test_cluster_delete( cl );
+      continue;
+    }
     FD_TEST( busy && cl->ctx[ 0 ].lead.fast_boot.snapshot_finished && cl->ctx[ 0 ].state==FD_SNAPSHOT_STATE_PROCESSING );
     FD_TEST( test_feature_restore_cnt==1UL && test_feature_restore_fork.val==21U );
     FD_TEST( !test_accdb_advance_root_cnt && !test_accdb_load_end_cnt );
-    FD_TEST( test_accdb_load_written_cnt==1UL && !test_accdb_read_one_cnt );
+    FD_TEST( test_accdb_load_written_cnt==1UL && test_accdb_read_one_cnt==FD_SYSVAR_CACHE_ENTRY_CNT+1UL ); /* the sysvars, at caught up only */
     FD_TEST( test_pub_cnt==pub0+1UL );
     FD_TEST( test_pub_sig[ test_pub_cnt-1UL ]==FD_SNAPSHOT_MSG_STREAM_STOP && test_pub_out_idx[ test_pub_cnt-1UL ]==cl->ctx[ 0 ].ct_out.idx );
 
@@ -3377,6 +3422,29 @@ test_background_snapshot( void ) {
 
     test_cluster_delete( cl );
   }
+}
+
+/* A fast boot worker checks the slot in the manifest's path. */
+static void
+test_background_snapshot_slot( void ) {
+  test_cluster_t * cl = test_cluster_new( 2UL, 1UL );
+  test_counters_reset();
+  cl->ctx[ 1 ].fast_boot.enabled = 1;
+  cl->shmem->fork_id             = 20UL;
+  ((fd_ssctrl_init_t *)cl->ctx[ 1 ].in[ 0 ].wksp)->slot = 7UL;
+  send_control( &cl->ctx[ 1 ], 0UL, FD_SNAPSHOT_MSG_CTRL_INIT_INCR );
+
+  test_parser_script        = 5;
+  test_parser_manifest_slot = 7UL;
+  FD_TEST( !tile_send_data( &cl->ctx[ 1 ], 0UL, TEST_FRAG_SZ ) );
+  FD_TEST( cl->ctx[ 1 ].state==FD_SNAPSHOT_STATE_PROCESSING );
+
+  test_parser_call_cnt      = 0UL;
+  test_parser_manifest_slot = 8UL;
+  FD_TEST( !tile_send_data( &cl->ctx[ 1 ], 0UL, TEST_FRAG_SZ ) );
+  FD_TEST( cl->ctx[ 1 ].state==FD_SNAPSHOT_STATE_ERROR && test_pub_sig[ test_pub_cnt-1UL ]==FD_SNAPSHOT_MSG_CTRL_ERROR );
+
+  test_cluster_delete( cl );
 }
 
 /* Tile 0 loads every appendvec of a stream. */
@@ -4013,8 +4081,10 @@ main( int     argc,
   test_verify_sysvars_epoch_rewards();
   test_verify_sysvars_gates_controls();
   test_stream_mode();
+  test_stream_bad_sysvars();
   test_stream_late_genesis();
   test_background_snapshot();
+  test_background_snapshot_slot();
   test_stream_cut();
   test_stream_claims();
 

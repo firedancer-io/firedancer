@@ -501,6 +501,10 @@ test_stream_replaces_delegation( void ) {
   FD_TEST( !writer_flush( snap ) );
   FD_TEST( snap->metrics.accounts_ignored==3UL );
 
+  /* The lamports loaded add up to the two stream records. */
+  stream->lead.manifest_capitalization = 10UL;
+  FD_TEST( !validate_capitalization( stream ) );
+
   ulong warmup_cooldown_rate_epoch = 0UL;
   fd_stake_delegations_refresh( sd, 2UL, NULL, &warmup_cooldown_rate_epoch, 0 );
   FD_TEST( !test_stake_delegations_contains( sd, &late  ) );

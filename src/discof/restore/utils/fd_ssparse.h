@@ -61,6 +61,7 @@ struct fd_ssparse_advance_result {
     struct {
       uchar const *   data;
       ulong           data_sz;
+      ulong           slot; /* from the manifest's path */
     } manifest;
 
     struct {
