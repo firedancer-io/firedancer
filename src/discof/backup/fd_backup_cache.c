@@ -81,6 +81,17 @@ filter_batch( fd_backup_cache_t * backup,
   fd_backup_accidx_t const * idx      = &backup->idx;
   fd_accdb_accmeta_t const * acc_pool = idx->acc_pool;
 
+  /* filter out non-rooted accounts and tombstones */
+  static fd_accdb_accmeta_t const dead_meta = { .key = { .generation = UINT_MAX } };
+  for( ulong i=0UL; i<FD_BACKUP_CACHE_PARA; i++ ) {
+    uint acc_idx = frag->acc_idx[ i ];
+    fd_accdb_accmeta_t const * m = acc_idx!=UINT_MAX ? &acc_pool[ acc_idx ] : &dead_meta;
+    int keep = fd_backup_accidx_rooted( idx,
+                                        FD_VOLATILE_CONST( m->key.generation ),
+                                        FD_VOLATILE_CONST( m->lamports       ) );
+    fd_uint_store_if( !keep, &frag->acc_idx[ i ], UINT_MAX );
+  }
+
   /* filter out invisible accounts */
   found_set_t found[ found_set_word_cnt ];
   found_set_new( found );
@@ -135,15 +146,14 @@ filter_batch( fd_backup_cache_t * backup,
 
   }
 
-  /* filter out dead elements, non-rooted accounts and tombstones */
-  static fd_accdb_accmeta_t const dead_meta = { .key = { .generation = UINT_MAX } };
+  /* filter out dead elements */
   for( ulong i=0UL; i<FD_BACKUP_CACHE_PARA; i++ ) {
     uint acc_idx = frag->acc_idx[ i ];
     fd_accdb_accmeta_t const * m = acc_idx!=UINT_MAX ? &acc_pool[ acc_idx ] : &dead_meta;
-    int keep = fd_backup_accidx_rooted( idx,
-                                        FD_VOLATILE_CONST( m->key.generation ),
-                                        FD_VOLATILE_CONST( m->lamports       ) );
-    if( FD_UNLIKELY( !found_set_test( found, i ) || !keep ) ) {
+    int rooted = fd_backup_accidx_rooted( idx,
+                                          FD_VOLATILE_CONST( m->key.generation ),
+                                          FD_VOLATILE_CONST( m->lamports       ) );
+    if( FD_UNLIKELY( !found_set_test( found, i ) || !rooted ) ) {
       frag->acc_idx[ i ] = UINT_MAX;
       memset( frag->pubkey[ i ].uc, 0, sizeof(fd_pubkey_t) );
     }
