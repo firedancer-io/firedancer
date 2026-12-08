@@ -158,6 +158,8 @@ main( int     argc,
       char ** argv ) {
   fd_boot( &argc, &argv );
 
+  FD_TEST( sizeof(lines)==LINE_CNT*fd_accdb_cache_slot_sz[ 0 ] );
+
   static ulong epoch      = 42UL;
   static ulong epoch_slot = ULONG_MAX;
 

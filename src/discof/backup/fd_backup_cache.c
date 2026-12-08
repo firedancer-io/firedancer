@@ -81,12 +81,11 @@ filter_batch( fd_backup_cache_t * backup,
   fd_backup_accidx_t const * idx      = &backup->idx;
   fd_accdb_accmeta_t const * acc_pool = idx->acc_pool;
 
-  fd_racesan_hook( "backup_cache:pre_walk" );
-
   /* filter out invisible accounts */
   found_set_t found[ found_set_word_cnt ];
   found_set_new( found );
 
+  fd_racesan_hook( "backup_cache:pre_walk" );
   uint head[ FD_BACKUP_CACHE_PARA ];
   for( ulong i=0UL; i<FD_BACKUP_CACHE_PARA; i++ ) {
     head[ i ] = frag->acc_idx[ i ]!=UINT_MAX ? idx->acc_map[ backup->chain_idx[ i ] ] : UINT_MAX;
