@@ -62,7 +62,7 @@ most_recent_block_hash( fd_exec_instr_ctx_t * ctx,
   /* The environment config blockhash comes from `bank.last_blockhash_and_lamports_per_signature()`,
      which takes the top element from the blockhash queue.
      https://github.com/anza-xyz/agave/blob/v2.1.6/programs/system/src/system_instruction.rs#L47 */
-  fd_blockhashes_t const *    blockhashes     = &ctx->bank->f.block_hash_queue;
+  fd_blockhashes_t const *    blockhashes     = fd_blockhashes_store_peek( fd_bank_blockhashes( ctx->bank ), ctx->bank->blockhashes_fork_id );
   fd_blockhash_info_t const * last_bhash_info = fd_blockhashes_peek_last( blockhashes );
   if( FD_UNLIKELY( last_bhash_info==NULL ) ) {
     // Agave panics if this blockhash was never set at the start of the txn batch
@@ -778,7 +778,7 @@ fd_check_transaction_age( fd_bank_t *         bank,
                           fd_txn_in_t const * txn_in,
                           fd_txn_out_t *      txn_out ) {
 
-  fd_blockhashes_t const * block_hash_queue = &bank->f.block_hash_queue;
+  fd_blockhashes_t const * block_hash_queue = fd_blockhashes_store_peek( fd_bank_blockhashes( bank ), bank->blockhashes_fork_id );
   fd_hash_t const *        last_blockhash   = fd_blockhashes_peek_last_hash( block_hash_queue );
   if( FD_UNLIKELY( !last_blockhash ) ) {
     FD_LOG_CRIT(( "blockhash queue is empty" ));
@@ -898,7 +898,7 @@ fd_check_transaction_age( fd_bank_t *         bank,
 
         txn_out->accounts.nonce_idx_in_txn = instr_accts[ 0 ];
 
-        fd_blockhashes_t const *    blockhashes     = &bank->f.block_hash_queue;
+        fd_blockhashes_t const *    blockhashes     = fd_blockhashes_store_peek( fd_bank_blockhashes( bank ), bank->blockhashes_fork_id );
         fd_blockhash_info_t const * last_bhash_info = fd_blockhashes_peek_last( blockhashes );
         FD_TEST( last_bhash_info ); /* Agave panics here if the blockhash queue is empty */
 

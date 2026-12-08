@@ -10,7 +10,7 @@ ENCODE_FN {
 
   switch( enc->state ) {
   case STATE_BLOCKHASH_QUEUE: {
-    fd_blockhashes_t const *    bhq   = &bank->f.block_hash_queue;
+    fd_blockhashes_t const *    bhq   = fd_blockhashes_store_peek( fd_bank_blockhashes( bank ), bank->blockhashes_fork_id );
     fd_blockhash_info_t const * deq   = bhq->d.deque;
     ulong                       total = fd_blockhash_deq_cnt( deq );
 
@@ -46,10 +46,10 @@ ENCODE_FN {
     break;
   }
   case STATE_HARD_FORKS: {
-    PUSH_VAL( ulong, bank->f.hard_fork_cnt );
-    for( ulong i=0UL; i<bank->f.hard_fork_cnt; i++ ) {
-      PUSH_VAL( ulong, bank->f.hard_forks[ i ].slot );
-      PUSH_VAL( ulong, bank->f.hard_forks[ i ].cnt  );
+    PUSH_VAL( ulong, enc->hard_fork_cnt );
+    for( ulong i=0UL; i<enc->hard_fork_cnt; i++ ) {
+      PUSH_VAL( ulong, enc->hard_forks[ i ].slot );
+      PUSH_VAL( ulong, enc->hard_forks[ i ].cnt  );
     }
     enc->state = STATE_COUNTERS;
     break;

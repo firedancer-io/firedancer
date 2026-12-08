@@ -174,7 +174,8 @@ integer_inflation_rate_between( fd_bank_t const * bank,
     FD_LOG_ERR(( "inflation rate calculation failed (start_slot=%lu end_slot=%lu)", start_slot, end_slot ));
   }
 
-  fd_features_t const *       features       = &bank->f.features;
+  fd_features_t               features_scratch[1];
+  fd_features_t const *       features       = fd_features_store_read( fd_bank_features( bank ), bank->features_fork_id, features_scratch );
   fd_epoch_schedule_t const * epoch_schedule = &bank->f.epoch_schedule;
 
   ulong rate   = anchor_rate;
@@ -200,7 +201,7 @@ integer_inflation_rate( fd_bank_t const * bank,
 
   ulong rate;
   if( FD_FEATURE_ACTIVE_BANK( bank, double_disinflation_rate ) ) {
-    ulong anchor_slot = fd_ulong_min( bank->f.features.double_disinflation_rate, end_slot );
+    ulong anchor_slot = fd_ulong_min( fd_bank_feature_get( bank, offsetof(fd_features_t, double_disinflation_rate)>>3 ), end_slot );
     ulong anchor_rate = integer_inflation_rate_between( bank, FD_INTEGER_INFLATION_INITIAL_RATE, inflation_start_slot, anchor_slot, FD_INTEGER_INFLATION_TAPER_NUM );
     anchor_rate       = fd_ulong_max( anchor_rate, FD_INTEGER_INFLATION_TERMINAL_RATE );
     rate              = integer_inflation_rate_between( bank, anchor_rate, anchor_slot, end_slot, FD_INTEGER_INFLATION_DOUBLE_DISINFLATION_TAPER_NUM );

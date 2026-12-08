@@ -2,12 +2,12 @@
 #define HEADER_fd_src_flamenco_runtime_fd_bank_h
 
 #include "../leaders/fd_leaders.h"
-#include "../features/fd_features.h"
+#include "../features/fd_features_store.h"
 #include "../stakes/fd_stake_delegations.h"
 #include "../stakes/fd_vote_stakes.h"
 #include "../stakes/fd_epoch_credits.h"
 #include "../fd_rwlock.h"
-#include "fd_blockhashes.h"
+#include "fd_blockhashes_store.h"
 #include "fd_cost_tracker_store.h"
 #include "fd_slot_params.h"
 #include "sysvar/fd_sysvar_cache.h"
@@ -274,6 +274,8 @@ struct fd_bank {
   ushort                 stake_delegations_fork_id;
   ushort                 epoch_credits_fork_id;
   ushort                 cost_tracker_fork_id;
+  ushort                 blockhashes_fork_id;
+  ushort                 features_fork_id;
 
   ulong banks_data_offset; /* offset from this fd_bank_t back to fd_banks_t */
 
@@ -303,7 +305,6 @@ struct fd_bank {
 
   struct {
     fd_lthash_value_t      lthash;
-    fd_blockhashes_t       block_hash_queue;
     fd_fee_rate_governor_t fee_rate_governor;
     ulong                  rbh_lamports_per_sig;
     ulong                  slot;
@@ -328,13 +329,10 @@ struct fd_bank {
     ulong                  tips;
     ulong                  signature_count;
     fd_hash_t              poh;
-    ulong                  hard_fork_cnt;
-    fd_hard_fork_t         hard_forks[ FD_HARD_FORKS_MAX ]; /* never changes at runtime, required for snapshot creation */
     fd_hash_t              bank_hash;
     fd_hash_t              prev_bank_hash;
     fd_epoch_schedule_t    epoch_schedule;
     fd_rent_t              rent;
-    fd_features_t          features;
     ulong                  txn_count;
     ulong                  nonvote_txn_count;
     ulong                  failed_txn_count;
@@ -383,7 +381,7 @@ struct fd_banks {
   ulong magic;                       /* ==FD_BANKS_MAGIC */
   int   report_runtime_diffs;        /* telemetry: emit the runtime events; report_runtime_diffs flag */
   ulong max_total_banks;             /* Maximum number of banks */
-  ulong cache_cnt;                   /* In-memory entries of each disk backed per-fork store */
+  ulong cache_cnt;                   /* In-memory cache entries per cached per-fork store */
   ulong max_stake_accounts;          /* Maximum number of stake accounts */
   ulong max_vote_accounts;           /* Maximum number of vote accounts */
   ulong root_idx;                    /* root idx */
@@ -396,6 +394,10 @@ struct fd_banks {
   ulong pool_offset; /* offset of pool from banks */
 
   ulong cost_tracker_offset; /* offset of cost tracker pool from banks */
+
+  ulong blockhashes_offset;
+
+  ulong features_offset;
 
   ulong stake_rewards_offset;
 
@@ -411,8 +413,19 @@ struct fd_banks {
 
   ulong stake_delegations_offset;
   ulong vote_stakes_offset;
+
+  /* Restore replaces the schedule before replay starts.  After that,
+     force-mismatch only appends: it publishes the count with release
+     ordering, and readers acquire it once to read the immutable prefix. */
+  ulong          hard_fork_cnt;
+  fd_hard_fork_t hard_forks[ FD_HARD_FORKS_MAX ];
 };
 typedef struct fd_banks fd_banks_t;
+
+static inline fd_banks_t *
+fd_bank_get_banks( fd_bank_t const * bank ) {
+  return fd_type_pun( (uchar *)bank - bank->banks_data_offset );
+}
 
 /* fd_bank_report_runtime_diffs returns the banks-wide runtime-events
    flag (set once at replay tile init) for a bank.  Callers use it to
@@ -420,8 +433,7 @@ typedef struct fd_banks fd_banks_t;
 
 static inline int
 fd_bank_report_runtime_diffs( fd_bank_t const * bank ) {
-  fd_banks_t const * banks_data = fd_type_pun_const( (uchar const *)bank - bank->banks_data_offset );
-  return banks_data->report_runtime_diffs;
+  return fd_bank_get_banks( bank )->report_runtime_diffs;
 }
 
 /* fd_bank_lthash_record appends pubkey to bank->lthash_rec.  The bank
@@ -457,6 +469,18 @@ fd_bank_vote_stakes( fd_bank_t const * bank );
 
 fd_cost_tracker_store_t *
 fd_bank_cost_tracker( fd_bank_t const * bank );
+
+fd_blockhashes_store_t *
+fd_bank_blockhashes( fd_bank_t const * bank );
+
+fd_features_store_t *
+fd_bank_features( fd_bank_t const * bank );
+
+FD_FN_PURE static inline ulong
+fd_bank_feature_get( fd_bank_t const * bank,
+                     ulong             feature_idx ) {
+  return fd_features_store_get( fd_bank_features( bank ), bank->features_fork_id, feature_idx );
+}
 
 fd_lthash_value_t const *
 fd_bank_lthash_locking_query( fd_bank_t * bank );
@@ -716,8 +740,9 @@ fd_banks_can_start_bank( fd_banks_t * banks );
    testing and fuzzing.  WARNING: This should NOT be used in production.
 
    Clears bank->f and restores its migration-slot sentinel.  Resets
-   LtHash and vote-stakes state, renews cost-tracker and epoch-credits
-   forks, and releases stake rewards.  Does not copy parent fields. */
+   LtHash, vote-stakes, blockhashes, and features state, renews
+   cost-tracker and epoch-credits forks, and releases stake rewards.
+   Does not copy parent fields. */
 
 void
 fd_banks_clear_bank( fd_banks_t * banks,

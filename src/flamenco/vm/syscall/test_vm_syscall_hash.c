@@ -183,7 +183,7 @@ main( int     argc,
   test_vm_minimal_exec_instr_ctx( instr_ctx, runtime, bank, txn_out );
 
   /* Activate feature-gated syscalls */
-  FD_FEATURE_SET_ACTIVE( &bank->f.features, enable_sha512_syscall,  0UL );
+  FD_FEATURE_SET_ACTIVE( fd_features_store_root( fd_bank_features( bank ) ), enable_sha512_syscall,  0UL );
 
   int vm_ok = !!fd_vm_init(
       vm, instr_ctx, FD_VM_HEAP_DEFAULT, FD_VM_COMPUTE_UNIT_LIMIT,

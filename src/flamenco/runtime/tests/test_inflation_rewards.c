@@ -386,7 +386,7 @@ test_footer_uses_vote_stakes_rank( fd_svm_mini_t * mini,
   ulong reward_slot = use_t_3 ? 10UL : 2UL;
   ulong bank_idx    = fd_svm_mini_attach_child( mini, root_idx, reward_slot+8UL );
   fd_bank_t * bank  = fd_svm_mini_bank( mini, bank_idx );
-  FD_FEATURE_SET_ACTIVE( &bank->f.features, alpenglow, 0UL );
+  bank->features_fork_id = fd_features_store_set( fd_bank_features( bank ), bank->features_fork_id, offsetof(fd_features_t, alpenglow)>>3, 0UL );
 
   uchar valid_bls[2][ FD_BLS_PUBKEY_COMPRESSED_SZ ];
   fd_hex_decode( valid_bls[0], "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb", sizeof(valid_bls[0]) );
@@ -580,7 +580,7 @@ test_footer_fused_matches_sequential( fd_svm_mini_t * mini ) {
     fd_vote_stakes_finalize( vote_stakes, vs_fork, FD_VOTE_STAKES_ITER_T_2 );
     fd_vote_stakes_finalize( vote_stakes, vs_fork, FD_VOTE_STAKES_ITER_T_3 );
     for( ulong b=0UL; b<4UL; b++ ) {
-      FD_FEATURE_SET_ACTIVE( &bank[b]->f.features, alpenglow, 0UL );
+      bank[b]->features_fork_id = fd_features_store_set( fd_bank_features( bank[b] ), bank[b]->features_fork_id, offsetof(fd_features_t, alpenglow)>>3, 0UL );
       bank[b]->vote_stakes_fork_id = vs_fork;
     }
 
@@ -767,7 +767,7 @@ test_footer_vote_account_acquire( fd_svm_mini_t * mini ) {
   ushort vs_fork = fd_vote_stakes_init( vote_stakes, 1UL );
   for( ulong i=0UL; i<ACQ_KEY_CNT; i++ ) fd_vote_stakes_snap_insert_t_2( vote_stakes, vs_fork, vote+i, identity+i, 1000UL*(i+1UL), 0U, bls[i], FD_VOTE_DEFAULT_BLOCK_REVENUE_COMMISSION_BPS, 0UL, NULL, NULL, &no_loc );
   fd_vote_stakes_finalize( vote_stakes, vs_fork, FD_VOTE_STAKES_ITER_T_2 );
-  FD_FEATURE_SET_ACTIVE( &bank->f.features, alpenglow, 0UL );
+  bank->features_fork_id = fd_features_store_set( fd_bank_features( bank ), bank->features_fork_id, offsetof(fd_features_t, alpenglow)>>3, 0UL );
   bank->vote_stakes_fork_id = vs_fork;
 
   fd_lthash_value_t pre[ ACQ_KEY_CNT ], bank_pre;
@@ -869,7 +869,7 @@ test_finalize_verifies_footer( fd_svm_mini_t * mini ) {
   for( ulong r=0UL; r<2UL; r++ ) fd_bls_set_insert( footer->fast_final_cert.signer_set, r );
 
   for( ulong b=0UL; b<2UL; b++ ) {
-    FD_FEATURE_SET_ACTIVE( &bank[ b ]->f.features, alpenglow, 0UL );
+    bank[ b ]->features_fork_id = fd_features_store_set( fd_bank_features( bank[ b ] ), bank[ b ]->features_fork_id, offsetof(fd_features_t, alpenglow)>>3, 0UL );
     bank[ b ]->vote_stakes_fork_id = vs_fork;
     fd_sha256_hash( &b, sizeof(ulong), bank[ b ]->f.poh.hash ); /* distinct blockhash per sibling */
   }
@@ -1028,14 +1028,14 @@ test_alpenglow_reward_uses_vote_credits( fd_svm_mini_t * mini ) {
   fd_vote_stakes_snap_insert_t_2( vote_stakes, epoch_bank->vote_stakes_fork_id, &vote_key, &identity_key, 1000000000UL,    0U, no_bls, FD_VOTE_DEFAULT_BLOCK_REVENUE_COMMISSION_BPS, 0UL, NULL, NULL, &no_loc );
   fd_vote_stakes_snap_insert_t_n( vote_stakes, epoch_bank->vote_stakes_fork_id, 3UL, &vote_key, &identity_key, 1000000000UL, 1234U, no_bls, FD_VOTE_DEFAULT_BLOCK_REVENUE_COMMISSION_BPS, 0UL, NULL, NULL, &no_loc );
 
-  FD_FEATURE_SET_ACTIVE( &epoch_bank->f.features, delay_commission_updates, 0UL );
+  epoch_bank->features_fork_id = fd_features_store_set( fd_bank_features( epoch_bank ), epoch_bank->features_fork_id, offsetof(fd_features_t, delay_commission_updates)>>3, 0UL );
   fd_stake_rewards_clear( fd_bank_stake_rewards_modify( epoch_bank ) );
   epoch_bank->stake_rewards_fork_id = USHORT_MAX;
   fd_rewards_recalculate_partitioned_rewards( epoch_bank, mini->runtime->accdb, mini->runtime_stack, NULL );
   FD_TEST( fd_stake_rewards_total_rewards( fd_bank_stake_rewards_modify( epoch_bank ),
                                            epoch_bank->stake_rewards_fork_id )==876UL );
 
-  epoch_bank->f.features.delay_commission_updates = FD_FEATURE_DISABLED;
+  epoch_bank->features_fork_id = fd_features_store_set( fd_bank_features( epoch_bank ), epoch_bank->features_fork_id, offsetof(fd_features_t, delay_commission_updates)>>3, FD_FEATURE_DISABLED );
   fd_stake_rewards_clear( fd_bank_stake_rewards_modify( epoch_bank ) );
   epoch_bank->stake_rewards_fork_id = USHORT_MAX;
   fd_rewards_recalculate_partitioned_rewards( epoch_bank, mini->runtime->accdb, mini->runtime_stack, NULL );
@@ -1401,7 +1401,7 @@ test_inert_delegation_not_partitioned( fd_svm_mini_t * mini ) {
     .foundation_term = 7.0,
   };
   init_epoch_inflation_account( mini, 0UL );
-  FD_FEATURE_SET_ACTIVE( &root_bank->f.features, remove_inactive_stakes, 0UL );
+  FD_FEATURE_SET_ACTIVE( fd_features_store_root( fd_bank_features( root_bank ) ), remove_inactive_stakes, 0UL );
   fd_pubkey_t feature_id[1];
   FD_TEST( fd_base58_decode_32(
       "RMsTKfD6hZnBhhNvgGBeKNrqCNkeoP3DYYxNtcuWtRg", feature_id->uc ) );
@@ -2118,26 +2118,32 @@ test_stake_rewards_two_buffer_cache( void ) {
     parent_blockhash[i].ul[0] = i;
     fork_idx[i] = fd_stake_rewards_init(
         sr, &parent_blockhash[i], 100UL+i, 1U, 0U, 1UL );
+    if( i==2U ) {
+      /* Buffer acquisition is lazy, so both cached windows stay resident
+         until the first stored insert claims one. */
+      FD_TEST( fd_stake_rewards_window_lo( sr, fork_idx[0] )==0U );
+      FD_TEST( fd_stake_rewards_window_lo( sr, fork_idx[1] )==0U );
+    }
     fd_pubkey_t pubkey = { .ul={ i } };
     fd_stake_rewards_insert( sr, fork_idx[i], &pubkey, 10UL+i, 20UL+i, 0UL );
 
-    /* A construction buffer must coexist with a full resident cache. */
+    /* First stored insert evicts the oldest window and leaves the newer
+       cached window intact. */
     if( i==2U ) {
-      for( ushort j=0U; j<2U; j++ ) {
-        FD_TEST( fd_stake_rewards_window_lo( sr, fork_idx[j] )==0U );
-        fd_stake_rewards_iter_init( sr, fork_idx[j], 0U );
-        FD_TEST( !fd_stake_rewards_iter_done( sr ) );
-        fd_pubkey_t observed_pubkey;
-        ulong       observed_lamports;
-        ulong       observed_credits;
-        fd_stake_rewards_iter_ele( sr, fork_idx[j], &observed_pubkey,
-                                   &observed_lamports, &observed_credits, NULL );
-        FD_TEST( observed_pubkey.ul[0]==j );
-        FD_TEST( observed_lamports==10UL+j );
-        FD_TEST( observed_credits==20UL+j );
-        fd_stake_rewards_iter_next( sr, fork_idx[j] );
-        FD_TEST( fd_stake_rewards_iter_done( sr ) );
-      }
+      FD_TEST( fd_stake_rewards_window_lo( sr, fork_idx[0] )==UINT_MAX );
+      FD_TEST( fd_stake_rewards_window_lo( sr, fork_idx[1] )==0U );
+      fd_stake_rewards_iter_init( sr, fork_idx[1], 0U );
+      FD_TEST( !fd_stake_rewards_iter_done( sr ) );
+      fd_pubkey_t observed_pubkey;
+      ulong       observed_lamports;
+      ulong       observed_credits;
+      fd_stake_rewards_iter_ele( sr, fork_idx[1], &observed_pubkey,
+                                 &observed_lamports, &observed_credits, NULL );
+      FD_TEST( observed_pubkey.ul[0]==1UL );
+      FD_TEST( observed_lamports==11UL );
+      FD_TEST( observed_credits==21UL );
+      fd_stake_rewards_iter_next( sr, fork_idx[1] );
+      FD_TEST( fd_stake_rewards_iter_done( sr ) );
     }
 
     fd_stake_rewards_fini( sr, fork_idx[i] );
@@ -2935,7 +2941,7 @@ setup_simd0232_single( fd_svm_mini_t * mini,
     .foundation_term = 7.0,
   };
   init_epoch_inflation_account( mini, 0UL );
-  FD_FEATURE_SET_ACTIVE( &root_bank->f.features, custom_commission_collector, 0UL );
+  FD_FEATURE_SET_ACTIVE( fd_features_store_root( fd_bank_features( root_bank ) ), custom_commission_collector, 0UL );
   activate_custom_commission_collector( mini );
 
   fd_pubkey_t identity_key, vote_key, stake_key;
@@ -3063,7 +3069,7 @@ test_simd0232_repeated_collector( fd_svm_mini_t * mini ) {
     .foundation_term = 7.0,
   };
   init_epoch_inflation_account( mini, 0UL );
-  FD_FEATURE_SET_ACTIVE( &root_bank->f.features, custom_commission_collector, 0UL );
+  FD_FEATURE_SET_ACTIVE( fd_features_store_root( fd_bank_features( root_bank ) ), custom_commission_collector, 0UL );
   activate_custom_commission_collector( mini );
 
   fd_pubkey_t collector; memset( collector.uc, 0xC5, 32UL );
@@ -3120,7 +3126,7 @@ test_simd0232_vote_account_collector_burns_external( fd_svm_mini_t * mini ) {
     .foundation_term = 7.0,
   };
   init_epoch_inflation_account( mini, 0UL );
-  FD_FEATURE_SET_ACTIVE( &root_bank->f.features, custom_commission_collector, 0UL );
+  FD_FEATURE_SET_ACTIVE( fd_features_store_root( fd_bank_features( root_bank ) ), custom_commission_collector, 0UL );
   activate_custom_commission_collector( mini );
 
   fd_rng_t rng[1];
@@ -3178,7 +3184,7 @@ test_simd0232_zero_commission_vote_collector_burns( fd_svm_mini_t * mini ) {
     .foundation_term = 7.0,
   };
   init_epoch_inflation_account( mini, 0UL );
-  FD_FEATURE_SET_ACTIVE( &root_bank->f.features, custom_commission_collector, 0UL );
+  FD_FEATURE_SET_ACTIVE( fd_features_store_root( fd_bank_features( root_bank ) ), custom_commission_collector, 0UL );
   activate_custom_commission_collector( mini );
 
   fd_rng_t rng[1];
@@ -3326,7 +3332,7 @@ test_simd0232_relax_deposit( fd_svm_mini_t * mini,
   setup_simd0232_single( mini, &vote_key, &collector, &root_idx );
 
   fd_bank_t * root_bank = fd_svm_mini_bank( mini, root_idx );
-  FD_FEATURE_SET_ACTIVE( &root_bank->f.features, relax_post_exec_min_balance_check, 0UL );
+  FD_FEATURE_SET_ACTIVE( fd_features_store_root( fd_bank_features( root_bank ) ), relax_post_exec_min_balance_check, 0UL );
   fd_pubkey_t relax_id[1];
   FD_TEST( fd_base58_decode_32( "BY4JhHLahVzS9ynfDz4exzGPbVXhFmJvEyMWsXbDBqME", relax_id->uc ) );
   activate_feature_account_( mini, relax_id );
@@ -3413,7 +3419,7 @@ test_simd0232_self_collector( fd_svm_mini_t * mini ) {
     .foundation_term = 7.0,
   };
   init_epoch_inflation_account( mini, 0UL );
-  FD_FEATURE_SET_ACTIVE( &root_bank->f.features, custom_commission_collector, 0UL );
+  FD_FEATURE_SET_ACTIVE( fd_features_store_root( fd_bank_features( root_bank ) ), custom_commission_collector, 0UL );
   activate_custom_commission_collector( mini );
 
   fd_pubkey_t identity_key, vote_key, stake_key;
@@ -3548,10 +3554,10 @@ setup_simd0123( fd_svm_mini_t * mini,
   init_epoch_inflation_account( mini, 1UL );
 
   fd_bank_t * root_bank = fd_svm_mini_bank( mini, root_idx );
-  FD_FEATURE_SET_ACTIVE( &root_bank->f.features, custom_commission_collector, 0UL );
+  FD_FEATURE_SET_ACTIVE( fd_features_store_root( fd_bank_features( root_bank ) ), custom_commission_collector, 0UL );
   activate_custom_commission_collector( mini );
   if( block_revenue_sharing ) {
-    FD_FEATURE_SET_ACTIVE( &root_bank->f.features, block_revenue_sharing, 0UL );
+    FD_FEATURE_SET_ACTIVE( fd_features_store_root( fd_bank_features( root_bank ) ), block_revenue_sharing, 0UL );
     activate_block_revenue_sharing( mini );
   }
 
@@ -3611,7 +3617,7 @@ test_epoch_rewards_sysvar_block_lamports( fd_svm_mini_t * mini ) {
   FD_TEST( read_lamports( mini, child_fk, &fd_sysvar_epoch_rewards_id )==min_bal+4000UL );
 
   /* Without the feature the balance is kept ... */
-  bank->f.features.block_revenue_sharing = FD_FEATURE_DISABLED;
+  bank->features_fork_id = fd_features_store_set( fd_bank_features( bank ), bank->features_fork_id, offsetof(fd_features_t, block_revenue_sharing)>>3, FD_FEATURE_DISABLED );
   fd_sysvar_epoch_rewards_set_inactive( bank, accdb, NULL );
   FD_TEST( fd_sysvar_epoch_rewards_read( accdb, child_fk, er ) );
   FD_TEST( !er->active );
@@ -3619,7 +3625,7 @@ test_epoch_rewards_sysvar_block_lamports( fd_svm_mini_t * mini ) {
   FD_TEST( bank->f.capitalization==cap+4000UL );
 
   /* ... with it the surplus is burned. */
-  FD_FEATURE_SET_ACTIVE( &bank->f.features, block_revenue_sharing, 0UL );
+  bank->features_fork_id = fd_features_store_set( fd_bank_features( bank ), bank->features_fork_id, offsetof(fd_features_t, block_revenue_sharing)>>3, 0UL );
   fd_sysvar_epoch_rewards_set_inactive( bank, accdb, NULL );
   FD_TEST( fd_sysvar_epoch_rewards_read( accdb, child_fk, er ) );
   FD_TEST( !er->active );
@@ -3905,7 +3911,7 @@ test_simd0232_recalc_ignores_commission( fd_svm_mini_t * mini ) {
     .foundation_term = 7.0,
   };
   init_epoch_inflation_account( mini, 0UL );
-  FD_FEATURE_SET_ACTIVE( &root_bank->f.features, custom_commission_collector, 0UL );
+  FD_FEATURE_SET_ACTIVE( fd_features_store_root( fd_bank_features( root_bank ) ), custom_commission_collector, 0UL );
   activate_custom_commission_collector( mini );
 
   ulong min_bal = fd_rent_exempt_minimum_balance( &root_bank->f.rent, 0UL );

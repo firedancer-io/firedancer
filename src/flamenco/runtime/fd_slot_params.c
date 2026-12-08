@@ -69,8 +69,10 @@ fd_slot_params_any_reduction_effective( fd_features_t const *       features,
 fd_slot_params_t
 fd_slot_params_at_slot( fd_bank_t const * bank,
                         ulong             slot ) {
+  fd_features_t         features_scratch[1];
+  fd_features_t const * features = fd_features_store_read( fd_bank_features( bank ), bank->features_fork_id, features_scratch );
   return fd_slot_params_lookup( &bank->f.slot_params_default,
-                                &bank->f.features,
+                                features,
                                 &bank->f.epoch_schedule,
                                 slot );
 }
@@ -137,7 +139,8 @@ fd_slot_params_slot_range_duration_ns( fd_bank_t const * bank,
                                        ulong             start_slot,
                                        ulong             end_slot ) {
   fd_slot_params_t const *    default_params = &bank->f.slot_params_default;
-  fd_features_t const *       features       = &bank->f.features;
+  fd_features_t               features_scratch[1];
+  fd_features_t const *       features       = fd_features_store_read( fd_bank_features( bank ), bank->features_fork_id, features_scratch );
   fd_epoch_schedule_t const * epoch_schedule = &bank->f.epoch_schedule;
   ulong   curr_slot = start_slot;
   uint128 ns        = 0;
@@ -161,7 +164,8 @@ fd_slot_params_slot_range_duration_years( fd_bank_t const * bank,
                                           ulong             start_slot,
                                           ulong             end_slot ) {
   fd_slot_params_t const *    default_params = &bank->f.slot_params_default;
-  fd_features_t const *       features       = &bank->f.features;
+  fd_features_t               features_scratch[1];
+  fd_features_t const *       features       = fd_features_store_read( fd_bank_features( bank ), bank->features_fork_id, features_scratch );
   fd_epoch_schedule_t const * epoch_schedule = &bank->f.epoch_schedule;
   ulong  curr_slot = start_slot;
   double years     = 0.0;

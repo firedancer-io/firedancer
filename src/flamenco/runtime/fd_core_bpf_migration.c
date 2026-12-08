@@ -355,7 +355,8 @@ fd_directly_invoke_loader_v3_deploy_checks( fd_bank_t const *    bank,
                                             fd_runtime_stack_t * runtime_stack,
                                             uchar const *        elf,
                                             ulong                elf_sz ) {
-  fd_features_t const * features = &bank->f.features;
+  fd_features_t         features_scratch[1];
+  fd_features_t const * features = fd_features_store_read( fd_bank_features( bank ), bank->features_fork_id, features_scratch );
   ulong                 slot     = bank->f.slot;
 
   /* ELF verification with deploy checks enabled */

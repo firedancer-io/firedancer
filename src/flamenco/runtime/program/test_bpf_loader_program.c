@@ -150,7 +150,7 @@ deploy_env_init( deploy_env_t * env,
   /* Enable all features so syscall registration is permissive, then
      disable the version-related features the deploy gate cares about
      so the version envelope is fully under test control. */
-  fd_features_t * f = &env->bank->f.features;
+  fd_features_t * f = fd_features_store_root( fd_bank_features( env->bank ) );
   fd_features_enable_all( f );
   FD_FEATURE_SET_ACTIVE( f, disable_sbpf_v0_execution,        FD_FEATURE_DISABLED );
   FD_FEATURE_SET_ACTIVE( f, reenable_sbpf_v0_execution,       FD_FEATURE_DISABLED );

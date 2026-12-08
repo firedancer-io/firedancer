@@ -398,11 +398,23 @@ FD_UNIT_TEST( feature_slot_key ) {
   /* No feature-set key in this build, and the fixture has no epoch schedule. */
   FD_LOG_NOTICE(( "skipped: FD_PROGCACHE_EB_ALWAYS_INVALIDATE" ));
 #else
-  fd_bank_t * bank = fd_wksp_alloc_laddr( wksp, FD_BANKS_ALIGN, sizeof(fd_bank_t), 1UL );
-  FD_TEST( bank );
-  for( ulong i=0UL; i<FD_FEATURE_ID_CNT; i++ ) bank->f.features.f[ i ] = FD_FEATURE_DISABLED;
-  bank->f.features.f[ 0 ] = 200UL;
-  bank->f.features.f[ 1 ] = 500UL;
+  struct {
+    fd_banks_t banks;
+    uchar      feat_mem[ 8192UL ] __attribute__((aligned(FD_FEATURES_STORE_ALIGN)));
+    fd_bank_t  bank;
+  } * mem = fd_wksp_alloc_laddr( wksp, FD_BANKS_ALIGN, sizeof(*mem), 1UL );
+  FD_TEST( mem );
+  memset( mem, 0, sizeof(*mem) );
+  FD_TEST( fd_features_store_footprint( 2UL, 1UL )<=sizeof(mem->feat_mem) );
+  fd_features_store_t * feat_store = fd_features_store_join( fd_features_store_new( mem->feat_mem, 2UL, 1UL ) );
+  FD_TEST( feat_store );
+  mem->banks.features_offset  = (ulong)feat_store - (ulong)&mem->banks;
+  fd_bank_t * bank            = &mem->bank;
+  bank->banks_data_offset     = (ulong)bank       - (ulong)&mem->banks;
+  bank->features_fork_id      = fd_features_store_init_root( feat_store );
+  fd_features_t * f           = fd_features_store_root( feat_store );
+  f->f[ 0 ] = 200UL;
+  f->f[ 1 ] = 500UL;
 
   static struct { ulong epoch_slot0; ulong feature_slot; int rebuild; } const cases[] = {
     { 100UL,   0UL, 0 },
@@ -423,7 +435,7 @@ FD_UNIT_TEST( feature_slot_key ) {
     prev_key = env.feature_slot;
   }
 
-  fd_wksp_free_laddr( bank );
+  fd_wksp_free_laddr( mem );
 #endif
 }
 

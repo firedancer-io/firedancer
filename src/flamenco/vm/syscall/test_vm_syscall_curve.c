@@ -135,7 +135,7 @@ main( int     argc,
   static fd_txn_out_t        txn_out[1];
   test_vm_minimal_exec_instr_ctx( instr_ctx, runtime, bank, txn_out );
 
-  fd_features_enable_all( &bank->f.features );
+  fd_features_enable_all( fd_features_store_root( fd_bank_features( bank ) ) );
 
   int vm_ok = !!fd_vm_init(
       /* vm                                     */ vm,
@@ -771,7 +771,7 @@ main( int     argc,
         0UL, FD_VM_SUCCESS, expected ) );
 
       /* feature disabled */
-      bank->f.features.secp256r1_syscall_enabled = FD_FEATURE_DISABLED;
+      fd_features_store_root( fd_bank_features( bank ) )->secp256r1_syscall_enabled = FD_FEATURE_DISABLED;
       FD_TEST( fd_vm_syscall_sol_curve_validate_point( vm, curve_id, 0UL, 0UL, 0UL, 0UL )==FD_VM_SYSCALL_ERR_INVALID_ATTRIBUTE );
       test_vm_clear_txn_ctx_err( vm->instr_ctx->txn_out );
       FD_TEST( fd_vm_syscall_sol_curve_decompress( vm, curve_id, 0UL, 0UL, 0UL, 0UL )==FD_VM_SYSCALL_ERR_INVALID_ATTRIBUTE );
@@ -780,7 +780,7 @@ main( int     argc,
       test_vm_clear_txn_ctx_err( vm->instr_ctx->txn_out );
       FD_TEST( fd_vm_syscall_sol_curve_multiscalar_mul( vm, curve_id, 0UL, 0UL, 1UL, 0UL )==FD_VM_SYSCALL_ERR_INVALID_ATTRIBUTE );
       test_vm_clear_txn_ctx_err( vm->instr_ctx->txn_out );
-      bank->f.features.secp256r1_syscall_enabled = 0UL;
+      fd_features_store_root( fd_bank_features( bank ) )->secp256r1_syscall_enabled = 0UL;
       FD_LOG_NOTICE(( "Passed test program (secp256r1 %s, feature disabled)", name ));
     }
   }

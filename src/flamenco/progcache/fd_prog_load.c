@@ -74,7 +74,7 @@ fd_prog_versions( fd_features_t const * features,
 fd_prog_load_env_t *
 fd_prog_load_env_from_bank( fd_prog_load_env_t * env,
                             fd_bank_t const *    bank ) {
-  fd_features_t const * features = &bank->f.features;
+  fd_features_t const * features = fd_features_store_peek( fd_bank_features( bank ), bank->features_fork_id );
 
   /* Max activation slot <= bank_slot.  Signed so DISABLED (ULONG_MAX) compares
      as -1 and never wins the max. */

@@ -40,6 +40,8 @@ struct fd_ssmanifest_writer {
   ulong       total_stake;
   ulong       serialized_sz;
   uchar       vote_stakes_iter_mem[ FD_VOTE_STAKES_ITER_FOOTPRINT ] __attribute__((aligned(FD_VOTE_STAKES_ITER_ALIGN)));
+  ulong                     hard_fork_cnt;
+  fd_hard_fork_t            hard_forks[ FD_HARD_FORKS_MAX ];
   fd_ssmanifest_epoch_map_t epoch_map[ FD_RUNTIME_MANIFEST_EPOCH_STAKES_LEN ];
 };
 
@@ -52,6 +54,7 @@ FD_PROTOTYPES_BEGIN
    epoch stakes entry from t-3 onward at accdb_fork_id to fill the epoch
    maps; older sets have empty maps.  acc_data is scratch of at least
    FD_RUNTIME_ACC_SZ_MAX bytes.
+   Captures the shared hard fork list for sizing and serialization.
    Sets writer->serialized_sz.  Guaranteed to succeed for a valid
    bank. */
 

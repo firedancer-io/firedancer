@@ -787,8 +787,9 @@ main( int argc, char ** argv ) {
   fd_svm_mini_params_default( params );
   ulong root_idx = fd_svm_mini_reset( mini, params );
   fd_bank_t * bank = fd_svm_mini_bank( mini, root_idx );
-  fd_features_disable_all( &bank->f.features );
-  FD_FEATURE_SET_ACTIVE( &bank->f.features, remove_accounts_executable_flag_checks, 0UL );
+  fd_features_t * f = fd_features_store_root( fd_bank_features( bank ) );
+  fd_features_disable_all( f );
+  FD_FEATURE_SET_ACTIVE( f, remove_accounts_executable_flag_checks, 0UL );
 
   /* Stand up a private wksp and fd_alloc for fixture data — the
      multi-MB JSON file plus per-fixture buffers don't fit in the svm_mini
