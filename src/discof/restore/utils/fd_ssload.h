@@ -37,12 +37,10 @@ fd_ssload_recover_validate( fd_snapshot_manifest_t const * manifest,
    fd_ssload_recover_validate).  All resettable data structures are
    unconditionally reset before repopulation.  Returns 0 on success,
    -1 on failure.  On failure, bank and associated structures may be
-   left partially mutated; caller must treat this as unrecoverable.
-   blockhash_seed seeds the internal blockhash hash map. */
+   left partially mutated; caller must treat this as unrecoverable. */
 int
 fd_ssload_recover_apply( fd_snapshot_manifest_t * manifest,
-                         fd_bank_t *              bank,
-                         ulong                    blockhash_seed );
+                         fd_bank_t *              bank );
 
 /* fd_ssload_recover validates the manifest and applies it to bank.
    Equivalent to fd_ssload_recover_validate followed by
@@ -51,12 +49,11 @@ fd_ssload_recover_apply( fd_snapshot_manifest_t * manifest,
    left unmodified.  If failure occurs after mutation begins, bank and
    associated structures may be left partially mutated.  Caller must
    treat such failures as unrecoverable (e.g. abort or discard the
-   bank).  blockhash_seed seeds the internal blockhash hash map. */
+   bank). */
 int
 fd_ssload_recover( fd_snapshot_manifest_t * manifest,
                    fd_banks_t *             banks,
-                   fd_bank_t *              bank,
-                   ulong                    blockhash_seed );
+                   fd_bank_t *              bank );
 
 FD_PROTOTYPES_END
 

@@ -6,6 +6,13 @@ $(call add-objs,fd_accdb_svm,fd_flamenco)
 $(call add-hdrs,fd_blockhashes.h)
 $(call add-objs,fd_blockhashes,fd_flamenco)
 
+$(call add-hdrs,fd_blockhash_queues.h)
+$(call add-objs,fd_blockhash_queues,fd_flamenco)
+ifdef FD_HAS_HOSTED
+$(call make-unit-test,test_blockhash_queues,test_blockhash_queues,fd_flamenco fd_ballet fd_util)
+$(call run-unit-test,test_blockhash_queues)
+endif
+
 $(call add-objs,fd_core_bpf_migration,fd_flamenco)
 
 $(call add-hdrs,fd_bpf_frames.h)

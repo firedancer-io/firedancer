@@ -668,7 +668,9 @@ fd_event_runtime_block_emit( fd_bank_t const *             bank,
      past age 150 when indices skip. */
   ulong bh_cnt     = 0UL;
   ulong sysvar_cnt = 0UL;
-  fd_blockhashes_t const *    queue = &bank->f.block_hash_queue;
+  fd_blockhash_queues_t *     bhqs  = fd_bank_blockhash_queues( bank );
+  fd_blockhashes_t const *    queue = fd_blockhash_queues_query( bhqs, bank->blockhash_queues_fork_id );
+  FD_TEST( queue );
   fd_blockhash_info_t const * bhq   = queue->d.deque;
   for( fd_blockhash_deq_iter_t iter = fd_blockhash_deq_iter_init_rev( bhq );
        !fd_blockhash_deq_iter_done_rev( bhq, iter );
@@ -683,6 +685,7 @@ fd_event_runtime_block_emit( fd_bank_t const *             bank,
     }
     if( FD_LIKELY( in_window ) ) fd_memcpy( ev.recent_blockhashes[ bh_cnt++ ], info->hash.uc, 32UL );
   }
+  fd_blockhash_queues_query_fini( bhqs );
   ev.recent_blockhashes_cnt        = bh_cnt;
   ev.recent_blockhashes_sysvar_cnt = sysvar_cnt;
 

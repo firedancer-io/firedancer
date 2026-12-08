@@ -222,14 +222,19 @@ static fd_txn_out_t txn_out[1];
 /* AdvanceNonceAccount: nonce fee_calculator comes from the blockhash
    queue entry, not bank->rbh_lamports_per_sig. */
 
+static fd_blockhash_info_t
+bank_peek_last( fd_bank_t * bank ) {
+  fd_blockhash_info_t out[1];
+  FD_TEST( fd_blockhash_queues_peek_last( fd_bank_blockhash_queues( bank ), bank->blockhash_queues_fork_id, out ) );
+  return *out;
+}
+
 static void
 test_advance_nonce_fee( fd_svm_mini_t * mini ) {
   struct test_env env = setup_two_fee_slots( mini );
 
-  fd_blockhash_info_t const * last_bh =
-      fd_blockhashes_peek_last( &env.bank->f.block_hash_queue );
-  FD_TEST( last_bh );
-  FD_TEST( last_bh->lamports_per_signature == FEE_A );
+  fd_blockhash_info_t last_bh = bank_peek_last( env.bank );
+  FD_TEST( last_bh.lamports_per_signature == FEE_A );
 
   fd_hash_t durable_nonce;
   durable_nonce_from_blockhash( &durable_nonce, &env.genesis_hash );
@@ -284,9 +289,7 @@ test_initialize_nonce_fee( fd_svm_mini_t * mini ) {
   fd_svm_mini_add_lamports( mini, env.fork_id, &fee_payer_key, 10000000000UL );
   create_nonce_account_uninitialized( mini, env.fork_id, &nonce_key );
 
-  fd_blockhash_info_t const * last_bh =
-      fd_blockhashes_peek_last( &env.bank->f.block_hash_queue );
-  FD_TEST( last_bh );
+  fd_blockhash_info_t last_bh = bank_peek_last( env.bank );
 
   fd_pubkey_t tx_keys[5] = {
     fee_payer_key, nonce_key,
@@ -304,7 +307,7 @@ test_initialize_nonce_fee( fd_svm_mini_t * mini ) {
   }};
 
   static fd_txn_p_t txn_p; fd_memset( &txn_p, 0, sizeof(txn_p) );
-  fd_hash_t blockhash = last_bh->hash;
+  fd_hash_t blockhash = last_bh.hash;
   txn_serialize( &txn_p, 1UL, 3UL, 5UL, tx_keys, &blockhash, instrs, 1 );
   FD_TEST( fd_txn_parse( txn_p.payload, txn_p.payload_sz, TXN( &txn_p ), NULL ) );
 
@@ -334,10 +337,8 @@ test_blockhash_registration_fee( fd_svm_mini_t * mini ) {
   slot2->f.rbh_lamports_per_sig = 12345UL;
   fd_svm_mini_freeze( mini, slot2_idx );
 
-  fd_blockhash_info_t const * last =
-      fd_blockhashes_peek_last( &slot2->f.block_hash_queue );
-  FD_TEST( last );
-  FD_TEST( last->lamports_per_signature == 12345UL );
+  fd_blockhash_info_t last = bank_peek_last( slot2 );
+  FD_TEST( last.lamports_per_signature == 12345UL );
 
   FD_LOG_NOTICE(( "test_blockhash_registration_fee: PASSED" ));
 }
@@ -390,12 +391,10 @@ static void
 test_advance_nonce_already_advanced( fd_svm_mini_t * mini ) {
   struct test_env env = setup_two_fee_slots( mini );
 
-  fd_blockhash_info_t const * last_bh =
-      fd_blockhashes_peek_last( &env.bank->f.block_hash_queue );
-  FD_TEST( last_bh );
+  fd_blockhash_info_t last_bh = bank_peek_last( env.bank );
 
   fd_hash_t durable_nonce;
-  durable_nonce_from_blockhash( &durable_nonce, &last_bh->hash );
+  durable_nonce_from_blockhash( &durable_nonce, &last_bh.hash );
 
   fd_pubkey_t fee_payer_key = { .ul[0] = 0xFEE3UL };
   fd_pubkey_t nonce_key     = { .ul[0] = 0xCCCCUL };

@@ -7,7 +7,7 @@
 #include "../stakes/fd_vote_stakes.h"
 #include "../stakes/fd_epoch_credits.h"
 #include "../fd_rwlock.h"
-#include "fd_blockhashes.h"
+#include "fd_blockhash_queues.h"
 #include "fd_cost_tracker_store.h"
 #include "fd_slot_params.h"
 #include "sysvar/fd_sysvar_cache.h"
@@ -274,6 +274,7 @@ struct fd_bank {
   ushort                 stake_delegations_fork_id;
   ushort                 epoch_credits_fork_id;
   ushort                 cost_tracker_fork_id;
+  uint                   blockhash_queues_fork_id;
 
   ulong banks_data_offset; /* offset from this fd_bank_t back to fd_banks_t */
 
@@ -303,7 +304,6 @@ struct fd_bank {
 
   struct {
     fd_lthash_value_t      lthash;
-    fd_blockhashes_t       block_hash_queue;
     fd_fee_rate_governor_t fee_rate_governor;
     ulong                  rbh_lamports_per_sig;
     ulong                  slot;
@@ -411,6 +411,7 @@ struct fd_banks {
 
   ulong stake_delegations_offset;
   ulong vote_stakes_offset;
+  ulong blockhash_queues_offset;
 };
 typedef struct fd_banks fd_banks_t;
 
@@ -457,6 +458,9 @@ fd_bank_vote_stakes( fd_bank_t const * bank );
 
 fd_cost_tracker_store_t *
 fd_bank_cost_tracker( fd_bank_t const * bank );
+
+fd_blockhash_queues_t *
+fd_bank_blockhash_queues( fd_bank_t const * bank );
 
 fd_lthash_value_t const *
 fd_bank_lthash_locking_query( fd_bank_t * bank );

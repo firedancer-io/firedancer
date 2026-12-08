@@ -105,12 +105,6 @@ setup_env( test_env_t * env, fd_svm_mini_t * mini ) {
 
   fd_features_enable_cleaned_up( &env->bank->f.features );
 
-  fd_blockhashes_t * bhq = fd_blockhashes_init( &env->bank->f.block_hash_queue, 12345UL );
-  fd_hash_t dummy_hash = {0};
-  fd_memset( dummy_hash.uc, 0xAB, FD_HASH_FOOTPRINT );
-  fd_blockhash_info_t * info = fd_blockhashes_push_new( bhq, &dummy_hash );
-  info->lamports_per_signature = 0UL;
-
   env->payer       = (fd_pubkey_t){ .ul = { 0xfee10001UL } };
   env->authority   = (fd_pubkey_t){ .ul = { 0xa07401UL } };
   env->program     = (fd_pubkey_t){ .ul = { 0x50524f4752414dUL } };
@@ -160,7 +154,7 @@ setup_env( test_env_t * env, fd_svm_mini_t * mini ) {
 
 static void
 build_invoke_txn( test_env_t * env, fd_txn_p_t * out ) {
-  fd_hash_t const * rbh = fd_blockhashes_peek_last_hash( &env->bank->f.block_hash_queue );
+  fd_hash_t const * rbh = fd_blockhash_queues_peek_last_hash( fd_bank_blockhash_queues( env->bank ), env->bank->blockhash_queues_fork_id );
   FD_TEST( rbh );
   fd_txn_builder_t b[1];
   FD_TEST( fd_txn_builder_new( b, 4UL ) );
@@ -183,7 +177,7 @@ build_loader_txn( test_env_t *  env,
                   fd_pubkey_t const * const * accts,
                   uint const *  cats,
                   ulong         acct_cnt ) {
-  fd_hash_t const * rbh = fd_blockhashes_peek_last_hash( &env->bank->f.block_hash_queue );
+  fd_hash_t const * rbh = fd_blockhash_queues_peek_last_hash( fd_bank_blockhash_queues( env->bank ), env->bank->blockhash_queues_fork_id );
   FD_TEST( rbh );
   fd_txn_builder_t b[1];
   FD_TEST( fd_txn_builder_new( b, 4UL ) );
@@ -201,7 +195,7 @@ build_loader_txn( test_env_t *  env,
 
 static void
 build_transfer_txn( test_env_t * env, fd_txn_p_t * out, fd_pubkey_t const * to, ulong lamports ) {
-  fd_hash_t const * rbh = fd_blockhashes_peek_last_hash( &env->bank->f.block_hash_queue );
+  fd_hash_t const * rbh = fd_blockhash_queues_peek_last_hash( fd_bank_blockhash_queues( env->bank ), env->bank->blockhash_queues_fork_id );
   FD_TEST( rbh );
   struct __attribute__((packed)) { uint discriminant; ulong lamports; } data = { 2U, lamports };
   fd_txn_builder_t b[1];
@@ -527,7 +521,7 @@ test_listed_programdata_slot_check( fd_svm_mini_t * mini ) {
   fd_accdb_unwrite_one( accdb, &acc );
 
   /* Invoke listing D read-only -> current-fork copy -> slot check. */
-  fd_hash_t const * rbh = fd_blockhashes_peek_last_hash( &env->bank->f.block_hash_queue );
+  fd_hash_t const * rbh = fd_blockhash_queues_peek_last_hash( fd_bank_blockhash_queues( env->bank ), env->bank->blockhash_queues_fork_id );
   fd_txn_builder_t b[1];
   FD_TEST( fd_txn_builder_new( b, 4UL ) );
   FD_TEST( fd_txn_builder_fee_payer_set( b, &env->payer ) );
@@ -1215,7 +1209,7 @@ test_migration_upgrade_gates_invoke( fd_svm_mini_t * mini ) {
 
   /* An invoke that does not declare D must be rejected for the rest of
      the slot, matching Agave's DelayVisibility tombstone. */
-  fd_hash_t const * rbh = fd_blockhashes_peek_last_hash( &env->bank->f.block_hash_queue );
+  fd_hash_t const * rbh = fd_blockhash_queues_peek_last_hash( fd_bank_blockhash_queues( env->bank ), env->bank->blockhash_queues_fork_id );
   FD_TEST( rbh );
   fd_txn_builder_t b[1];
   FD_TEST( fd_txn_builder_new( b, 4UL ) );
@@ -1310,7 +1304,7 @@ test_builtin_migration_prefunded_pd( fd_svm_mini_t * mini ) {
   FD_TEST( pd );
 
   /* End-to-end outcome (backstop-driven, see the note above). */
-  fd_hash_t const * rbh = fd_blockhashes_peek_last_hash( &env->bank->f.block_hash_queue );
+  fd_hash_t const * rbh = fd_blockhash_queues_peek_last_hash( fd_bank_blockhash_queues( env->bank ), env->bank->blockhash_queues_fork_id );
   FD_TEST( rbh );
   fd_txn_builder_t b[1];
   FD_TEST( fd_txn_builder_new( b, 4UL ) );
@@ -1480,10 +1474,6 @@ enter_child( test_env_t * env,
   ulong child_idx = fd_svm_mini_attach_child( env->mini, parent_idx, slot );
   env->bank    = fd_svm_mini_bank( env->mini, child_idx );
   env->fork_id = fd_svm_mini_fork_id( env->mini, child_idx );
-  fd_blockhashes_t * bhq = fd_blockhashes_init( &env->bank->f.block_hash_queue, 12345UL );
-  fd_hash_t dummy_hash = {0};
-  fd_memset( dummy_hash.uc, 0xAB, FD_HASH_FOOTPRINT );
-  fd_blockhashes_push_new( bhq, &dummy_hash )->lamports_per_signature = 0UL;
   return child_idx;
 }
 

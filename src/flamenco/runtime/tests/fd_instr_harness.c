@@ -55,13 +55,6 @@ fd_solfuzz_pb_instr_ctx_create( fd_solfuzz_runner_t *                runner,
   fd_exec_test_feature_set_t const * feature_set = &test_ctx->features;
   FD_TEST( fd_solfuzz_pb_restore_features( features, feature_set ) );
 
-  /* Blockhash queue init */
-  ulong blockhash_seed; FD_TEST( fd_rng_secure( &blockhash_seed, sizeof(ulong) ) );
-  fd_blockhashes_t * blockhashes = fd_blockhashes_init( &runner->bank->f.block_hash_queue, blockhash_seed );
-  fd_blockhash_info_t * placeholder = fd_blockhash_deq_push_tail_nocopy( blockhashes->d.deque );
-  fd_memset( placeholder, 0, sizeof(fd_hash_t) );
-  placeholder->hash_index = 0UL;
-
   /* Set up instruction context */
   fd_instr_info_t * info = fd_instr_info_new( &runtime->instr.trace[ 0UL ] );
   info->stack_height = 1;
@@ -309,6 +302,7 @@ fd_solfuzz_pb_instr_ctx_create( fd_solfuzz_runner_t *                runner,
   runner->bank->f.rent = *rent;
   runner->bank->f.alpenglow_migration_slot = fd_alpenglow_migration_slot( runner->bank, runner->accdb );
 
+  fd_exec_test_blockhash_queue_entry_t recent_hash = {0};
   if( !fd_sysvar_cache_recent_hashes_is_empty( sysvar_cache ) ) {
     uchar const * rbh_data  = sysvar_cache->bin_recent_hashes;
     ulong         rbh_len   = FD_LOAD( ulong, rbh_data );
@@ -316,13 +310,11 @@ fd_solfuzz_pb_instr_ctx_create( fd_solfuzz_runner_t *                runner,
     uchar const * entry     = rbh_data + entry_off;
     FD_TEST( entry_off+40UL <= sysvar_cache->desc[ FD_SYSVAR_recent_hashes_IDX ].data_sz );
 
-    fd_blockhashes_t * blockhashes = &runner->bank->f.block_hash_queue;
-    fd_blockhashes_pop_new( blockhashes );
-    fd_hash_t hash = FD_LOAD( fd_hash_t, entry );
-    fd_blockhash_info_t * info = fd_blockhashes_push_new( blockhashes, &hash );
-    info->lamports_per_signature = runner->bank->f.rbh_lamports_per_sig =
-        FD_LOAD( ulong, entry+32UL );
+    fd_memcpy( recent_hash.blockhash, entry, sizeof(fd_hash_t) );
+    recent_hash.lamports_per_signature = FD_LOAD( ulong, entry+32UL );
   }
+  runner->bank->f.rbh_lamports_per_sig = recent_hash.lamports_per_signature;
+  fd_solfuzz_pb_restore_blockhash_queue( runner, &recent_hash, 1UL );
 
   /* Agave compiles the instruction into a message, OR-ing duplicate
      accounts' writable/signer flags. */

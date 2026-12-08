@@ -209,7 +209,6 @@ struct fd_replay_tile {
   fd_hash_t expected_bank_hash;
   int       wfs_hash_is_zero;
 
-  ulong            blockhash_seed;
   fd_reception_stats_t * reception_stats;
   ulong                  reception_stats_cnt;
 

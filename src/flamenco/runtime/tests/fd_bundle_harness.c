@@ -56,7 +56,7 @@ fd_solfuzz_pb_bundle_ctx_create( fd_solfuzz_runner_t *                 runner,
   fd_stake_delegations_t * stake_delegations = fd_banks_stake_delegations_root_query( runner->banks );
   runner->bank->stake_delegations_fork_id = fd_stake_delegations_new_fork( stake_delegations, USHORT_MAX );
 
-  fd_solfuzz_pb_restore_blockhash_queue( runner->bank, txn_bank->blockhash_queue, txn_bank->blockhash_queue_count );
+  fd_solfuzz_pb_restore_blockhash_queue( runner, txn_bank->blockhash_queue, txn_bank->blockhash_queue_count );
   runner->bank->f.rbh_lamports_per_sig = txn_bank->rbh_lamports_per_signature;
 
   FD_TEST( txn_bank->has_fee_rate_governor );

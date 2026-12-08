@@ -1146,7 +1146,7 @@ publish_slot_completed( fd_replay_tile_t *        ctx,
   }
 
   fd_hash_t const * bank_hash  = &bank->f.bank_hash;
-  fd_hash_t const * block_hash = fd_blockhashes_peek_last_hash( &bank->f.block_hash_queue );
+  fd_hash_t const * block_hash = fd_blockhash_queues_peek_last_hash( fd_bank_blockhash_queues( bank ), bank->blockhash_queues_fork_id );
   FD_TEST( block_hash );
 
   if( FD_LIKELY( !is_initial ) ) fd_txncache_finalize_fork( ctx->txncache, bank->txncache_fork_id, 0UL, block_hash->uc );
@@ -1452,8 +1452,9 @@ prepare_leader_bank( fd_replay_tile_t *        ctx,
   /* Make sure that we are not already leader. */
   FD_TEST( ctx->leader_bank==NULL );
 
-  fd_hash_t const * parent_blockhash = fd_blockhashes_peek_last_hash( &parent_bank->f.block_hash_queue );
-  FD_TEST( parent_blockhash );
+  fd_hash_t const * last_hash = fd_blockhash_queues_peek_last_hash( fd_bank_blockhash_queues( parent_bank ), parent_bank->blockhash_queues_fork_id );
+  FD_TEST( last_hash );
+  fd_hash_t parent_blockhash = *last_hash;
 
   ctx->leader_bank = fd_banks_new_bank( ctx->banks, parent_bank->idx, now, 1 );
   if( FD_UNLIKELY( !ctx->leader_bank ) ) {
@@ -1543,7 +1544,7 @@ prepare_leader_bank( fd_replay_tile_t *        ctx,
   msg->parent_slot         = parent_bank->f.slot;
   msg->parent_cmr          = parent_ele->latest_mr;
   msg->parent_dmr          = parent_ele->dmr;
-  msg->parent_blockhash    = *parent_blockhash;
+  msg->parent_blockhash    = parent_blockhash;
   msg->block_height        = bank->f.block_height;
   msg->slot_start_ns       = now;
   long slot_end_ns = parent_ready_ns
@@ -2598,7 +2599,8 @@ boot_genesis( fd_replay_tile_t *        ctx,
   fd_txncache_reset( ctx->txncache );
   bank->txncache_fork_id  = fd_txncache_attach_child ( ctx->txncache, (fd_txncache_fork_id_t){USHORT_MAX} );
 
-  fd_hash_t const * block_hash = fd_blockhashes_peek_last_hash( &bank->f.block_hash_queue );
+  fd_hash_t const * block_hash = fd_blockhash_queues_peek_last_hash( fd_bank_blockhash_queues( bank ), bank->blockhash_queues_fork_id );
+  FD_TEST( block_hash );
   fd_txncache_finalize_fork( ctx->txncache, bank->txncache_fork_id, 0UL, block_hash->uc );
 
   init_after_snapshot( ctx, stem );
@@ -2833,8 +2835,7 @@ on_snapshot_message( fd_replay_tile_t *  ctx,
          bank is partially mutated, and we must abort. */
       if( FD_UNLIKELY( fd_ssload_recover( fd_chunk_to_laddr( ctx->in[ in_idx ].mem, chunk ),
                                           ctx->banks,
-                                          fd_banks_bank_query( ctx->banks, FD_REPLAY_BOOT_BANK_IDX ),
-                                          ctx->blockhash_seed ) ) ) {
+                                          fd_banks_bank_query( ctx->banks, FD_REPLAY_BOOT_BANK_IDX ) ) ) ) {
         FD_LOG_ERR(( "Snapshot manifest recovery failed, aborting." ));
       }
 
@@ -4664,7 +4665,6 @@ privileged_init( fd_topo_t const *      topo,
   }
 
   FD_TEST( fd_rng_secure( &ctx->rng_seed,             sizeof(ctx->rng_seed) ) );
-  FD_TEST( fd_rng_secure( &ctx->blockhash_seed,       sizeof(ulong) )         );
   FD_TEST( fd_rng_secure( &ctx->block_id_map_seed,    sizeof(ulong) )         );
   FD_TEST( fd_rng_secure( &ctx->bhm_map_seed,         sizeof(ulong) )         );
   FD_TEST( fd_rng_secure( &ctx->initial_block_id,     sizeof(fd_hash_t) )     );

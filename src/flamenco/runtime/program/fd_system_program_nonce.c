@@ -62,15 +62,12 @@ most_recent_block_hash( fd_exec_instr_ctx_t * ctx,
   /* The environment config blockhash comes from `bank.last_blockhash_and_lamports_per_signature()`,
      which takes the top element from the blockhash queue.
      https://github.com/anza-xyz/agave/blob/v4.5.0/programs/system/src/system_instruction.rs#L51 */
-  fd_blockhashes_t const *    blockhashes     = &ctx->bank->f.block_hash_queue;
-  fd_blockhash_info_t const * last_bhash_info = fd_blockhashes_peek_last( blockhashes );
-  if( FD_UNLIKELY( last_bhash_info==NULL ) ) {
+  if( FD_UNLIKELY( !fd_blockhash_queues_peek_last( fd_bank_blockhash_queues( ctx->bank ), ctx->bank->blockhash_queues_fork_id, out ) ) ) {
     // Agave panics if this blockhash was never set at the start of the txn batch
     ctx->txn_out->err.custom_err = FD_SYSTEM_PROGRAM_ERR_NONCE_NO_RECENT_BLOCKHASHES;
     return FD_EXECUTOR_INSTR_ERR_CUSTOM_ERR;
   }
 
-  *out = *last_bhash_info;
   return FD_EXECUTOR_INSTR_SUCCESS;
 }
 
@@ -778,15 +775,18 @@ fd_check_transaction_age( fd_bank_t *         bank,
                           fd_txn_in_t const * txn_in,
                           fd_txn_out_t *      txn_out ) {
 
-  fd_blockhashes_t const * block_hash_queue = &bank->f.block_hash_queue;
-  fd_hash_t const *        last_blockhash   = fd_blockhashes_peek_last_hash( block_hash_queue );
-  if( FD_UNLIKELY( !last_blockhash ) ) {
-    FD_LOG_CRIT(( "blockhash queue is empty" ));
+  fd_blockhash_queues_t *     bhqs             = fd_bank_blockhash_queues( bank );
+  fd_blockhashes_t const *    block_hash_queue = fd_blockhash_queues_query( bhqs, bank->blockhash_queues_fork_id );
+  fd_blockhash_info_t const * last_bhash_info  = block_hash_queue ? fd_blockhashes_peek_last( block_hash_queue ) : NULL;
+  if( FD_UNLIKELY( !last_bhash_info ) ) {
+    FD_LOG_CRIT(( "blockhash queue is %s", block_hash_queue ? "empty" : "unavailable" ));
   }
+  fd_hash_t last_blockhash        = last_bhash_info->hash;
+  ulong     last_lamports_per_sig = last_bhash_info->lamports_per_signature;
 
   /* check_transaction_age */
   fd_hash_t   next_durable_nonce   = {0};
-  fd_durable_nonce_from_blockhash( &next_durable_nonce, last_blockhash );
+  fd_durable_nonce_from_blockhash( &next_durable_nonce, &last_blockhash );
   ushort      recent_blockhash_off = TXN( txn_in->txn )->recent_blockhash_off;
   fd_hash_t * recent_blockhash     = (fd_hash_t *)((uchar *)txn_in->txn->payload + recent_blockhash_off);
 
@@ -794,7 +794,9 @@ fd_check_transaction_age( fd_bank_t *         bank,
   /* get_hash_info_if_valid. Check 151 hashes from the block hash queue and its
      age to see if it is valid. */
 
-  if( fd_blockhashes_check_age( block_hash_queue, recent_blockhash, FD_SYSVAR_RECENT_HASHES_CAP ) ) {
+  int age_valid = fd_blockhashes_check_age( block_hash_queue, recent_blockhash, FD_SYSVAR_RECENT_HASHES_CAP );
+  fd_blockhash_queues_query_fini( bhqs );
+  if( age_valid ) {
     return FD_RUNTIME_EXECUTE_SUCCESS;
   }
 
@@ -898,10 +900,6 @@ fd_check_transaction_age( fd_bank_t *         bank,
 
         txn_out->accounts.nonce_idx_in_txn = instr_accts[ 0 ];
 
-        fd_blockhashes_t const *    blockhashes     = &bank->f.block_hash_queue;
-        fd_blockhash_info_t const * last_bhash_info = fd_blockhashes_peek_last( blockhashes );
-        FD_TEST( last_bhash_info ); /* Agave panics here if the blockhash queue is empty */
-
         /* https://github.com/anza-xyz/agave/blob/v4.5.0/svm/src/transaction_processor.rs#L946-L950*/
         fd_nonce_state_versions_t new_state = {
           .version                = FD_NONCE_VERSION_CURRENT,
@@ -909,7 +907,7 @@ fd_check_transaction_age( fd_bank_t *         bank,
           .authority              = state->authority,
           .durable_nonce          = next_durable_nonce,
           /* https://github.com/anza-xyz/agave/blob/v4.5.0/runtime/src/bank.rs#L4318-L4319 */
-          .lamports_per_signature = last_bhash_info->lamports_per_signature
+          .lamports_per_signature = last_lamports_per_sig
         };
 
         FD_TEST( fd_nonce_state_versions_size( &new_state )<=FD_SYSTEM_PROGRAM_NONCE_DLEN );

@@ -395,7 +395,9 @@ dump_blockhash_queue( fd_bank_t *                             bank,
                       fd_spad_t *                             spad,
                       fd_exec_test_blockhash_queue_entry_t ** entries_out,
                       uint *                             count_out ) {
-  fd_blockhashes_t const * bhq   = &bank->f.block_hash_queue;
+  fd_blockhash_queues_t *  bhqs  = fd_bank_blockhash_queues( bank );
+  fd_blockhashes_t const * bhq   = fd_blockhash_queues_query( bhqs, bank->blockhash_queues_fork_id );
+  FD_TEST( bhq );
   ulong                    total = fd_blockhash_deq_cnt( bhq->d.deque );
 
   /* Dump the entries with age at most FD_BLOCKHASHES_MAX-1, oldest
@@ -419,6 +421,8 @@ dump_blockhash_queue( fd_bank_t *                             bank,
     fd_memcpy( entry->blockhash, ele->hash.uc, sizeof(fd_hash_t) );
     entry->lamports_per_signature = ele->lamports_per_signature;
   }
+
+  fd_blockhash_queues_query_fini( bhqs );
 
   *entries_out = entries;
   *count_out   = (uint)live;

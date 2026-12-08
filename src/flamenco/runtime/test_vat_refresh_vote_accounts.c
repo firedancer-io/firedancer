@@ -130,11 +130,12 @@ init_epoch_inflation_account( test_env_t * env ) {
 
 static void
 init_blockhash_queue( test_env_t * env ) {
-  fd_blockhashes_t * bhq = fd_blockhashes_init( &env->bank->f.block_hash_queue, 12345UL );
+  fd_blockhash_queues_t * bhqs = fd_bank_blockhash_queues( env->bank );
+  fd_blockhash_queues_reset( bhqs );
+  env->bank->blockhash_queues_fork_id = fd_blockhash_queues_init( bhqs );
   fd_hash_t dummy_hash = {0};
   fd_memset( dummy_hash.uc, 0xAB, FD_HASH_FOOTPRINT );
-  fd_blockhash_info_t * info = fd_blockhashes_push_new( bhq, &dummy_hash );
-  info->lamports_per_signature = 0UL;
+  fd_blockhash_queues_insert( bhqs, env->bank->blockhash_queues_fork_id, &dummy_hash, 0UL );
 }
 
 /* ---------------------------------------------------------------- */
