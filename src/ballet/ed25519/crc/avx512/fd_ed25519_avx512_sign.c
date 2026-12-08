@@ -15,7 +15,7 @@
 #include "../table/fd_ed25519_r52x5_comb_table.c"  /* fd_ed25519_r52x5_comb_table */
 
 /* the identity in raw table form (Y-X, Y+X, 2dT, 0) */
-static const long fd_r52x5_q_tid[5][4] = {
+static const long fd_r52x5_q_tid[5][4] __attribute__((aligned(32))) = {
   { 1L, 1L, 0L, 0L },
   { 0L, 0L, 0L, 0L },
   { 0L, 0L, 0L, 0L },

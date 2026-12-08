@@ -348,7 +348,7 @@ typedef struct fd_r52x5_tbl fd_r52x5_tbl_t;
 #define FD_R52X5_QUAD_CONST( Q, c ) do { Q##0 = wl_ld( c[0] ); Q##1 = wl_ld( c[1] ); Q##2 = wl_ld( c[2] ); Q##3 = wl_ld( c[3] ); Q##4 = wl_ld( c[4] ); } while(0)
 
 /* 1 in every lane */
-static const long fd_r52x5_q_one[5][4] = {
+static const long fd_r52x5_q_one[5][4] __attribute__((aligned(32))) = {
   { 1L, 1L, 1L, 1L },
   { 0L, 0L, 0L, 0L },
   { 0L, 0L, 0L, 0L },
@@ -356,7 +356,7 @@ static const long fd_r52x5_q_one[5][4] = {
   { 0L, 0L, 0L, 0L }
 };
 /* d in every lane */
-static const long fd_r52x5_q_d[5][4] = {
+static const long fd_r52x5_q_d[5][4] __attribute__((aligned(32))) = {
   { 929955233495203L, 929955233495203L, 929955233495203L, 929955233495203L },
   { 466365720129213L, 466365720129213L, 466365720129213L, 466365720129213L },
   { 1662059464998953L, 1662059464998953L, 1662059464998953L, 1662059464998953L },
@@ -364,7 +364,7 @@ static const long fd_r52x5_q_d[5][4] = {
   { 1442794654840575L, 1442794654840575L, 1442794654840575L, 1442794654840575L }
 };
 /* sqrt(-1) in every lane */
-static const long fd_r52x5_q_sqrtm1[5][4] = {
+static const long fd_r52x5_q_sqrtm1[5][4] __attribute__((aligned(32))) = {
   { 1718705420411056L, 1718705420411056L, 1718705420411056L, 1718705420411056L },
   { 234908883556509L, 234908883556509L, 234908883556509L, 234908883556509L },
   { 2233514472574048L, 2233514472574048L, 2233514472574048L, 2233514472574048L },
@@ -372,7 +372,7 @@ static const long fd_r52x5_q_sqrtm1[5][4] = {
   { 765476049583133L, 765476049583133L, 765476049583133L, 765476049583133L }
 };
 /* the identity (0, 1, 1, 0) */
-static const long fd_r52x5_q_identity[5][4] = {
+static const long fd_r52x5_q_identity[5][4] __attribute__((aligned(32))) = {
   { 0L, 1L, 1L, 0L },
   { 0L, 0L, 0L, 0L },
   { 0L, 0L, 0L, 0L },
