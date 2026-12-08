@@ -107,15 +107,14 @@ metrics_write( fd_accdb_tile_ctx_t * ctx ) {
 
 static inline void
 before_credit( fd_accdb_tile_ctx_t * ctx,
-               fd_stem_context_t *   stem FD_FN_UNUSED,
+               fd_stem_context_t *   stem,
                int *                 charge_busy ) {
   /* Requests are serviced even before replay starts.  A request posted
      during the startup gate's idle sleep waits until the next pass. */
   fd_accdb_background( ctx->accdb, charge_busy );
   if( FD_LIKELY( ctx->progcache_enabled ) ) *charge_busy |= !!fd_progcache_housekeeping( ctx->progcache, ctx->progcache_metrics );
   ctx->busy = *charge_busy;
-  if( FD_LIKELY( *charge_busy ) ) fd_startup_gate_busy( ctx->startup_gate );
-  else                            fd_startup_gate_idle( ctx->startup_gate );
+  if( FD_LIKELY( !*charge_busy ) ) fd_startup_gate_idle( ctx->startup_gate, stem->caught_up );
 }
 
 static inline int
@@ -187,7 +186,7 @@ unprivileged_init( fd_topo_t const *      topo,
   if( FD_LIKELY( ctx->progcache_enabled ) ) FD_TEST( fd_progcache_shmem_join( ctx->progcache, fd_topo_obj_laddr( topo, progcache_obj_id ) ) );
   memset( ctx->progcache_metrics, 0, sizeof(ctx->progcache_metrics) );
 
-  fd_startup_gate_init( ctx->startup_gate, topo, tile->in_cnt );
+  fd_startup_gate_init( ctx->startup_gate, topo );
 
   ulong scratch_top = FD_SCRATCH_ALLOC_FINI( l, 1UL );
   if( FD_UNLIKELY( scratch_top > (ulong)scratch + scratch_footprint( tile ) ) )

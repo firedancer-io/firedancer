@@ -169,7 +169,7 @@ after_credit( fd_execle_tile_t *  ctx,
               fd_stem_context_t * stem,
               int *               opt_poll_in,
               int *               charge_busy ) {
-  fd_startup_gate_idle( ctx->startup_gate );
+  fd_startup_gate_idle( ctx->startup_gate, stem->caught_up );
 
   if( FD_UNLIKELY( !ctx->enable_rebates || !ctx->rebate_microblock_cnt ) ) return;
 
@@ -203,8 +203,6 @@ before_frag( fd_execle_tile_t * ctx,
              ulong              seq,
              ulong              sig ) {
   (void)in_idx; (void)seq;
-
-  fd_startup_gate_busy( ctx->startup_gate );
 
   /* Pack also outputs "leader slot done" which we can ignore. */
   if( FD_UNLIKELY( fd_disco_poh_sig_pkt_type( sig )!=POH_PKT_TYPE_MICROBLOCK ) ) return 1;
@@ -872,7 +870,7 @@ unprivileged_init( fd_topo_t const *      topo,
 
   ctx->ns_per_tick = 1.f / (float)fd_tempo_tick_per_ns( NULL );
 
-  fd_startup_gate_init( ctx->startup_gate, topo, tile->in_cnt );
+  fd_startup_gate_init( ctx->startup_gate, topo );
 
   ulong scratch_top = FD_SCRATCH_ALLOC_FINI( l, scratch_align() );
   if( FD_UNLIKELY( scratch_top > (ulong)scratch + scratch_footprint( tile ) ) )

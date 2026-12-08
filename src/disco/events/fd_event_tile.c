@@ -107,8 +107,6 @@ struct fd_event_tile {
 
   fd_keyswitch_t * keyswitch;
 
-  ulong idle_cnt;
-
   ulong   waker_client_idx;
   ulong * waker_fseq;
   long    next_poll_deadline;
@@ -154,7 +152,6 @@ struct fd_event_tile {
 
   double ns_per_tick;
 
-  ulong in_cnt;
   int in_kind[ FD_TOPO_MAX_TILE_IN_LINKS ];
   fd_event_tile_in_t in[ FD_TOPO_MAX_TILE_IN_LINKS ];
 };
@@ -304,11 +301,7 @@ static void
 before_credit( fd_event_tile_t *   ctx,
                fd_stem_context_t * stem,
                int *               charge_busy ) {
-  (void)stem;
-
-  ctx->idle_cnt++;
-  if( FD_LIKELY( ctx->idle_cnt<2UL*ctx->in_cnt ) ) return;
-  ctx->idle_cnt = 0UL;
+  if( FD_LIKELY( !stem->caught_up ) ) return;
 
   int  fired = fd_fseq_query( ctx->waker_fseq )==1UL;
   long now   = fd_clock_tile_now( ctx->clock );
@@ -679,8 +672,6 @@ unprivileged_init( fd_topo_t const *      topo,
     if( FD_UNLIKELY( !skip ) ) FD_LOG_WARNING(( "tile %s has no metrics schema, only its in-links are reported", topo->tiles[ i ].name ));
   }
 
-  ctx->idle_cnt = 0UL;
-
   FD_TEST( tile->in_cnt<=sizeof(ctx->in_kind)/sizeof(ctx->in_kind[0]) );
   int have_genesi = 0;
   int have_ipecho = 0;
@@ -717,7 +708,6 @@ unprivileged_init( fd_topo_t const *      topo,
     }
     polled_in_idx++;
   }
-  ctx->in_cnt = polled_in_idx;
 
   fd_boot_report_publish( ctx->boot_report, topo, ctx->circq, ctx->client );
 

@@ -9,9 +9,8 @@
    The tile enters its run loop immediately, so producers see credits
    returned and in links drain, and calls fd_startup_gate_idle once
    per iteration from a credit callback: while replay has not started
-   it sleeps 1ms per call once every in link has been observed empty,
-   keeping cores shared with snapshot loading tiles quiet.  Frag
-   callbacks call fd_startup_gate_busy so bursts drain at full speed.
+   it sleeps 1ms per call while the stem is caught up, keeping cores
+   shared with snapshot loading tiles quiet.
 
    Requires read access to the metric_in workspace.
    Dispatches syscall clock_nanosleep( CLOCK_REALTIME, 0, ???, NULL ). */
@@ -19,25 +18,18 @@
 struct fd_startup_gate {
   ulong volatile const * status; /* replay:0 RUNTIME_STATUS gauge */
   int                    started;
-  ulong                  idle_cnt;
-  ulong                  idle_max;
 };
 
 typedef struct fd_startup_gate fd_startup_gate_t;
 
 void
 fd_startup_gate_init( fd_startup_gate_t * gate,
-                      fd_topo_t const *   topo,
-                      ulong               in_cnt );
+                      fd_topo_t const *   topo );
 
 /* Returns 1 if replay started, else 0 (and possibly slept). */
 
 int
-fd_startup_gate_idle( fd_startup_gate_t * gate );
-
-static inline void
-fd_startup_gate_busy( fd_startup_gate_t * gate ) {
-  gate->idle_cnt = 0UL;
-}
+fd_startup_gate_idle( fd_startup_gate_t * gate,
+                      int                 caught_up );
 
 #endif /* HEADER_fd_src_discof_fd_startup_h */
