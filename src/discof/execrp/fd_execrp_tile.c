@@ -243,8 +243,8 @@ after_credit( fd_execrp_tile_t *  ctx,
               fd_stem_context_t * stem,
               int *               opt_poll_in,
               int *               charge_busy ) {
-  (void)stem; (void)opt_poll_in; (void)charge_busy;
-  fd_startup_gate_idle( ctx->startup_gate );
+  (void)opt_poll_in; (void)charge_busy;
+  fd_startup_gate_idle( ctx->startup_gate, stem->caught_up );
 }
 
 static inline int
@@ -258,8 +258,6 @@ returnable_frag( fd_execrp_tile_t *  ctx,
                  ulong               tsorig FD_PARAM_UNUSED,
                  ulong               tspub,
                  fd_stem_context_t * stem ) {
-  fd_startup_gate_busy( ctx->startup_gate );
-
   FD_TEST( (sig&0xFFFFFFFFUL)==ctx->tile_idx );
 
   FD_MGAUGE_SET( EXECRP, IS_PROCESSING, 1UL );
@@ -633,7 +631,7 @@ unprivileged_init( fd_topo_t const *      topo,
   if( FD_UNLIKELY( scratch_top > (ulong)scratch + scratch_footprint( tile ) ) )
     FD_LOG_ERR(( "scratch overflow %lu %lu %lu", scratch_top - (ulong)scratch - scratch_footprint( tile ), scratch_top, (ulong)scratch + scratch_footprint( tile ) ));
 
-  fd_startup_gate_init( ctx->startup_gate, topo, tile->in_cnt );
+  fd_startup_gate_init( ctx->startup_gate, topo );
 }
 
 static ulong

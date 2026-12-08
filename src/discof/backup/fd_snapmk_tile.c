@@ -398,7 +398,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->replay_in_seq_cons = ULONG_MAX;
   ctx->idle_iter          = 0UL;
 
-  fd_startup_gate_init( ctx->startup_gate, topo, tile->in_cnt );
+  fd_startup_gate_init( ctx->startup_gate, topo );
   ctx->startup_pool_idx = 0UL;
 
   ctx->incremental = 0;
@@ -1600,7 +1600,7 @@ after_credit( fd_snapmk_t *       ctx,
     break;
   }
   case SNAPMK_STATE_STARTUP: /* wait for startup */
-    if( FD_UNLIKELY( fd_startup_gate_idle( ctx->startup_gate ) ) ) {
+    if( FD_UNLIKELY( fd_startup_gate_idle( ctx->startup_gate, stem->caught_up ) ) ) {
       ctx->state = SNAPMK_STATE_STARTUP_BURST;
       fd_snap_pool_recover( ctx->snap_dir_fd, ctx->snap_dir, ctx->pool, ctx->snap_max );
     }
@@ -2027,7 +2027,6 @@ returnable_frag( fd_snapmk_t *       ctx,
                  ulong               tspub,
                  fd_stem_context_t * stem ) {
   (void)sz; (void)tsorig;
-  fd_startup_gate_busy( ctx->startup_gate );
   switch( ctx->in_kind[ in_idx ] ) {
   case IN_KIND_REPLAY:
     switch( sig ) {
