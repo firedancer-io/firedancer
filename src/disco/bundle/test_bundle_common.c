@@ -107,9 +107,9 @@ test_bundle_env_create( test_bundle_env_t * env,
   state->jito                = jito;
   jito->grpc.ctx             = state;
   jito->grpc.sock.fd         = -1;
-  jito->grpc.grpc_client_mem = fd_wksp_alloc_laddr( wksp, fd_grpc_client_align(), fd_grpc_client_footprint( state->grpc_buf_max ), 1UL );
+  jito->grpc.grpc_client_mem = fd_wksp_alloc_laddr( wksp, fd_grpc_client_align(), fd_grpc_client_footprint( state->grpc_buf_max, state->grpc_buf_max ), 1UL );
   FD_TEST( jito->grpc.grpc_client_mem );
-  jito->grpc.grpc_client     = fd_grpc_client_new( jito->grpc.grpc_client_mem, &fd_bundle_client_grpc_callbacks, jito->grpc.grpc_metrics, jito, state->grpc_buf_max, 1UL );
+  jito->grpc.grpc_client     = fd_grpc_client_new( jito->grpc.grpc_client_mem, &fd_bundle_client_grpc_callbacks, jito->grpc.grpc_metrics, jito, state->grpc_buf_max, state->grpc_buf_max, 1UL );
   fd_h2_conn_t * h2_conn = fd_grpc_client_h2_conn( jito->grpc.grpc_client );
   h2_conn->flags = 0;
   /* Clamp max_frame_size to buffer capacity so oversized frames are

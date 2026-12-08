@@ -17,6 +17,18 @@
 
 #define FD_BUNDLE_CLIENT_MAX_TXN_PER_BUNDLE (5UL)
 
+/* FD_BUNDLE_CLIENT_MSG_SZ_MAX is the largest gRPC message the bundle
+   client sends or accepts, in bytes.  It also sizes the socket receive
+   buffer.  4 MiB is the most the Jito-Solana client accepts from the
+   block engine.  A block engine that sent more would break Jito-Solana
+   too.
+
+   https://github.com/jito-foundation/jito-solana/blob/171db456b70f0c11f64e83df4986ba4e68e0e7b5/core/src/proxy/block_engine_stage.rs#L363-L366
+   https://github.com/jito-foundation/grpc-rust/blob/a545ddc4cde802ad40c6b1b5db716f650b9f4b54/tonic/src/codec/decode.rs#L213-L221
+   https://github.com/jito-foundation/grpc-rust/blob/a545ddc4cde802ad40c6b1b5db716f650b9f4b54/tonic/src/codec/mod.rs#L124-L125 */
+
+#define FD_BUNDLE_CLIENT_MSG_SZ_MAX (4UL<<20)
+
 #include "../../waltz/tlsrec/fd_tlsrec.h"
 #include "../../ballet/pb/fd_pb_tokenize.h"
 #include "../../ballet/x509/fd_x509_ca_store.h"

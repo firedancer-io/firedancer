@@ -45,11 +45,11 @@ scratch_align( void ) {
 }
 
 FD_FN_CONST static ulong
-scratch_footprint( fd_topo_tile_t const * tile ) {
+scratch_footprint( fd_topo_tile_t const * tile FD_PARAM_UNUSED ) {
   ulong l = FD_LAYOUT_INIT;
   l = FD_LAYOUT_APPEND( l, alignof(fd_bundle_tile_t),   sizeof(fd_bundle_tile_t)                        );
   l = FD_LAYOUT_APPEND( l, alignof(fd_bundle_client_t), sizeof(fd_bundle_client_t)                      );
-  l = FD_LAYOUT_APPEND( l, fd_grpc_client_align(),      fd_grpc_client_footprint( tile->bundle.buf_sz ) );
+  l = FD_LAYOUT_APPEND( l, fd_grpc_client_align(),      fd_grpc_client_footprint( FD_BUNDLE_CLIENT_MSG_SZ_MAX, FD_BUNDLE_CLIENT_MSG_SZ_MAX ) );
   l = FD_LAYOUT_APPEND( l, fd_adns_align(),             fd_adns_footprint( FD_BUNDLE_DNS_REQ_MAX )      );
   return FD_LAYOUT_FINI( l, scratch_align() );
 }
@@ -513,7 +513,7 @@ privileged_init( fd_topo_t const *      topo,
   FD_SCRATCH_ALLOC_INIT( l, scratch );
   fd_bundle_tile_t *   ctx      = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_bundle_tile_t),   sizeof(fd_bundle_tile_t)                        );
   fd_bundle_client_t * jito     = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_bundle_client_t), sizeof(fd_bundle_client_t)                      );
-  void *               grpc_mem = FD_SCRATCH_ALLOC_APPEND( l, fd_grpc_client_align(),      fd_grpc_client_footprint( tile->bundle.buf_sz ) );
+  void *               grpc_mem = FD_SCRATCH_ALLOC_APPEND( l, fd_grpc_client_align(),      fd_grpc_client_footprint( FD_BUNDLE_CLIENT_MSG_SZ_MAX, FD_BUNDLE_CLIENT_MSG_SZ_MAX ) );
   void *               adns_mem = FD_SCRATCH_ALLOC_APPEND( l, fd_adns_align(),             fd_adns_footprint( FD_BUNDLE_DNS_REQ_MAX )      );
 
   ulong scratch_top = FD_SCRATCH_ALLOC_FINI( l, scratch_align() );
@@ -524,7 +524,7 @@ privileged_init( fd_topo_t const *      topo,
   memset( jito, 0, sizeof(fd_bundle_client_t) );
   ctx->jito             = jito;
   ctx->adns_mem         = adns_mem;
-  ctx->grpc_buf_max     = tile->bundle.buf_sz;
+  ctx->grpc_buf_max     = FD_BUNDLE_CLIENT_MSG_SZ_MAX;
   ctx->waker_client_idx = tile->waker_client_idx;
 
   uchar const * public_key = fd_keyload_load( tile->bundle.identity_key_path, 1 /* public key only */ );
@@ -642,10 +642,7 @@ unprivileged_init( fd_topo_t const *      topo,
   }
 
   /* Set socket receive buffer size */
-  ulong so_rcvbuf = tile->bundle.buf_sz;
-  if( FD_UNLIKELY( so_rcvbuf < 2048UL  ) ) FD_LOG_ERR(( "Invalid [development.bundle.buffer_size_kib]: too small" ));
-  if( FD_UNLIKELY( so_rcvbuf > INT_MAX ) ) FD_LOG_ERR(( "Invalid [development.bundle.buffer_size_kib]: too large" ));
-  ctx->so_rcvbuf = (int)so_rcvbuf;
+  ctx->so_rcvbuf = (int)FD_BUNDLE_CLIENT_MSG_SZ_MAX;
 
   /* Set idle ping timer */
   ctx->keepalive_interval = (long)tile->bundle.keepalive_interval_nanos;
@@ -681,7 +678,7 @@ unprivileged_init( fd_topo_t const *      topo,
 
   fd_bundle_grpc_t * jito_grpc = &ctx->jito->grpc;
   jito_grpc->grpc_client = fd_grpc_client_new( jito_grpc->grpc_client_mem, &fd_bundle_client_grpc_callbacks,
-                                               jito_grpc->grpc_metrics, ctx->jito, ctx->grpc_buf_max, ctx->map_seed );
+                                               jito_grpc->grpc_metrics, ctx->jito, ctx->grpc_buf_max, ctx->grpc_buf_max, ctx->map_seed );
   if( FD_UNLIKELY( !jito_grpc->grpc_client ) ) {
     FD_LOG_CRIT(( "fd_grpc_client_new failed" )); /* unreachable */
   }
