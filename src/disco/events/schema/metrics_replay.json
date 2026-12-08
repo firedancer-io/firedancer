@@ -516,11 +516,11 @@
                 "sum": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Sum of samples (nanos)" }
             }
         },
-        "sched_txn_returned":                        { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Transactions an exec tile returned unexecuted because an account the fast boot stream had not delivered yet; each is dispatched again", "field_number": 291633491 },
-        "sched_txn_deferred":                        { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Distinct transactions returned at least once", "field_number": 525489020 },
-        "sched_txn_deferred_executed":               { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Returned transactions that have since executed", "field_number": 404875305 },
-        "sched_txn_deferred_abandoned":              { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Returned transactions whose block was abandoned before they executed", "field_number": 485657293 },
-        "sched_txn_deferred_duration_nanos":         { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Time from the first return of a transaction to its execution, summed over SchedTxnDeferredExecuted", "field_number": 437901728 },
-        "sched_highest_txn_deferred_duration_nanos": { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Longest time from the first return of a transaction to its execution", "field_number": 524640799 }
+        "sched_txn_returned":                        { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Transactions an exec tile returned unexecuted because an account the fast boot stream had not delivered yet; each is dispatched again" },
+        "sched_txn_deferred":                        { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Distinct transactions returned at least once" },
+        "sched_txn_deferred_executed":               { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Returned transactions that have since executed" },
+        "sched_txn_deferred_abandoned":              { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Returned transactions whose block was abandoned before they executed" },
+        "sched_txn_deferred_duration_nanos":         { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Time from the first return of a transaction to its execution, summed over SchedTxnDeferredExecuted" },
+        "sched_highest_txn_deferred_duration_nanos": { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Longest time from the first return of a transaction to its execution" }
     }
 }
