@@ -160,15 +160,23 @@ FD_PROTOTYPES_BEGIN
 ulong
 fd_grpc_client_align( void );
 
+/* tx_max and rx_max are the largest messages the client can send and
+   receive, in bytes of serialized Protobuf.  The client adds the room
+   that gRPC and HTTP/2 framing take on top of them, so neither has a
+   minimum.  A message of more than tx_max bytes is refused when sent.
+   A response message of more than rx_max bytes fails its request. */
+
 ulong
-fd_grpc_client_footprint( ulong buf_max );
+fd_grpc_client_footprint( ulong tx_max,
+                          ulong rx_max );
 
 fd_grpc_client_t *
 fd_grpc_client_new( void *                             mem,
                     fd_grpc_client_callbacks_t const * callbacks,
                     fd_grpc_client_metrics_t *         metrics,
                     void *                             app_ctx,
-                    ulong                              buf_max,
+                    ulong                              tx_max,
+                    ulong                              rx_max,
                     ulong                              rng_seed );
 
 void *
@@ -323,9 +331,15 @@ fd_grpc_client_rxtx_tls( fd_grpc_client_t * client,
    - The connection is not dead and the HTTP/2 handshake is complete.
    - Client has quota to open a new stream (MAX_CONCURRENT_STREAMS)
    - There is no other request still sending.
-   - The message serialized size does not exceed buf_max (set in
-     fd_grpc_client_new()) minus the 5-byte gRPC header.
-   - rbuf_tx is empty.  (HTTP/2 frames all flushed out to sockets) */
+   - The message serialized size does not exceed tx_max (set in
+     fd_grpc_client_new()).
+   - The request headers fit one HTTP/2 frame (16384 bytes).
+   - rbuf_tx is empty.  (HTTP/2 frames all flushed out to sockets)
+
+   Returns the request's stream.  Returns NULL, with nothing sent, if a
+   condition does not hold.  fd_grpc_client_request_is_blocked() checks
+   all of them but the two sizes, so a request that fails while not
+   blocked violates sizing constraints. */
 
 fd_grpc_h2_stream_t *
 fd_grpc_client_request_start(
@@ -351,8 +365,7 @@ fd_grpc_client_request_start(
    - The connection is alive
    - No other send operation is in progress
    - rbuf_tx is empty
-   - The message serialized size does not exceed buf_max minus the
-     5-byte gRPC header. */
+   - The message serialized size does not exceed tx_max. */
 
 int
 fd_grpc_client_stream_send_msg(

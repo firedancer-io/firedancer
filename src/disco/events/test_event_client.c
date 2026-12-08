@@ -272,6 +272,7 @@ test_connected_client_rate( fd_circq_t * circq,
       "0000000000000000000000000000000000000000", "test", 1UL, 2UL, 3UL, buf_max, 0, NULL, tx_rate_mbps ) );
   FD_TEST( client );
   fd_grpc_client_t * grpc = client->grpc_client;
+  FD_TEST( grpc->pb_tx_max-sizeof(fd_grpc_hdr_t)==buf_max ); /* FD_EVENT_CLIENT_FITS counts on a message of buf_max bytes */
   client->state       = FD_EVENT_CLIENT_STATE_CONNECTED;
   client->has_genesis_hash  = 1;
   client->has_shred_version = 1;

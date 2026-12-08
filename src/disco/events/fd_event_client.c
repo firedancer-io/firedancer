@@ -51,6 +51,12 @@
 #define FD_EVENT_CLIENT_STREAM_BODY_CAP     (100UL*1000UL*1000UL)
 #define FD_EVENT_CLIENT_STREAM_BODY_MARGIN  (64UL<<10)
 
+/* The server only answers with an auth challenge and acknowledgements,
+   a few hundred bytes at most.  So the receive side of the gRPC client
+   gets small buffers, and only the send side takes the caller's
+   buf_max. */
+#define FD_EVENT_CLIENT_RX_BUF_MAX (1UL<<20)
+
 /* Sent in Authenticate; servers send newer response fields only to
    clients that advertise them.  1: max_stream_body */
 #define FD_EVENT_CLIENT_PROTOCOL_VERSION (1UL)
@@ -225,7 +231,7 @@ fd_event_client_footprint( ulong buf_max ) {
   ulong l;
   l = FD_LAYOUT_INIT;
   l = FD_LAYOUT_APPEND( l, alignof(fd_event_client_t), sizeof(fd_event_client_t)           );
-  l = FD_LAYOUT_APPEND( l, fd_grpc_client_align(),     fd_grpc_client_footprint( buf_max ) );
+  l = FD_LAYOUT_APPEND( l, fd_grpc_client_align(),     fd_grpc_client_footprint( buf_max, FD_EVENT_CLIENT_RX_BUF_MAX ) );
   l = FD_LAYOUT_APPEND( l, 64UL,                       zstd_footprint()                    );
   return FD_LAYOUT_FINI( l, alignof(fd_event_client_t) );
 }
@@ -261,7 +267,7 @@ fd_event_client_new( void *                     shmem,
 
   FD_SCRATCH_ALLOC_INIT( l, shmem );
   fd_event_client_t * client = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_event_client_t), sizeof(fd_event_client_t)           );
-  void * grpc_client_mem     = FD_SCRATCH_ALLOC_APPEND( l, fd_grpc_client_align(),     fd_grpc_client_footprint( buf_max ) );
+  void * grpc_client_mem     = FD_SCRATCH_ALLOC_APPEND( l, fd_grpc_client_align(),     fd_grpc_client_footprint( buf_max, FD_EVENT_CLIENT_RX_BUF_MAX ) );
   void * zst_mem             = FD_SCRATCH_ALLOC_APPEND( l, 64UL,                       zstd_footprint()                    );
 
   fd_url_t url[1];
@@ -337,7 +343,7 @@ fd_event_client_new( void *                     shmem,
   client->keyguard_client = keyguard_client;
 
   extern fd_grpc_client_callbacks_t fd_event_client_grpc_callbacks;
-  client->grpc_client = fd_grpc_client_new( grpc_client_mem, &fd_event_client_grpc_callbacks, client->grpc_metrics, client, buf_max, fd_rng_ulong( rng ) );
+  client->grpc_client = fd_grpc_client_new( grpc_client_mem, &fd_event_client_grpc_callbacks, client->grpc_metrics, client, buf_max, FD_EVENT_CLIENT_RX_BUF_MAX, fd_rng_ulong( rng ) );
   FD_TEST( client->grpc_client );
 
   memset( &client->metrics, 0, sizeof(client->metrics) );
@@ -594,7 +600,7 @@ fd_event_client_try_send_authenticate( fd_event_client_t * client,
       NULL, 0UL,
       0 /* not streaming */ );
 
-  if( FD_UNLIKELY( !stream ) ) return 0;
+  FD_TEST_CRIT( stream );
 
   fd_grpc_client_deadline_set( stream, FD_GRPC_DEADLINE_HEADER, now+(long)2e9 );
   fd_grpc_client_deadline_set( stream, FD_GRPC_DEADLINE_RX_END, now+(long)2e9 );
@@ -1035,7 +1041,7 @@ tx( fd_event_client_t * client,
         NULL, 0UL, /* headers only; first message sent later */
         client->auth_bearer, client->auth_bearer_len,
         1 /* streaming */ );
-    if( FD_UNLIKELY( !client->event_stream ) ) return; /* transient; retry next poll */
+    FD_TEST_CRIT( client->event_stream );
     client->stream_gen++;
     client->stream_tx_sz    = 0UL;
     client->auth_bearer_len = 0UL;

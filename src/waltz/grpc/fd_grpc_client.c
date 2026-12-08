@@ -14,16 +14,42 @@ fd_grpc_client_align( void ) {
   return fd_ulong_max( alignof(fd_grpc_client_t), fd_grpc_h2_stream_pool_align() );
 }
 
+/* FD_GRPC_CLIENT_FRAME_BUF_MIN is the smallest size an HTTP/2 frame
+   buffer or the frame scratch gets, in bytes.  A buffer of this size
+   holds one frame of the largest size a peer may send by default, which
+   is 16384 bytes of payload behind a 9-byte header.  The peer may send
+   such a frame however small rx_max is, and the header fields of a
+   request go into the TX frame buffer as one frame. */
+
+#define FD_GRPC_CLIENT_FRAME_BUF_MIN (16384UL+sizeof(fd_h2_frame_hdr_t))
+
+/* A message buffer holds one message of up to msg_max bytes behind its
+   gRPC header.  The HTTP/2 frame buffers and the frame scratch are as
+   large as the message buffer on their side.  We could size them down
+   to just one frame, but the memory savings from sizing them down is
+   marginal, and a smaller buffer takes more steps to move a message. */
+
+static inline ulong
+msg_buf_sz( ulong msg_max ) {
+  return sizeof(fd_grpc_hdr_t)+msg_max;
+}
+
+static inline ulong
+frame_buf_sz( ulong msg_max ) {
+  return fd_ulong_max( msg_buf_sz( msg_max ), FD_GRPC_CLIENT_FRAME_BUF_MIN );
+}
+
 ulong
-fd_grpc_client_footprint( ulong buf_max ) {
+fd_grpc_client_footprint( ulong tx_max,
+                          ulong rx_max ) {
   ulong l = FD_LAYOUT_INIT;
   l = FD_LAYOUT_APPEND( l, alignof(fd_grpc_client_t), sizeof(fd_grpc_client_t) );
-  l = FD_LAYOUT_APPEND( l, 1UL, buf_max ); /* pb_tx */
-  l = FD_LAYOUT_APPEND( l, 1UL, buf_max ); /* frame_scratch */
-  l = FD_LAYOUT_APPEND( l, 1UL, buf_max ); /* frame_rx_buf */
-  l = FD_LAYOUT_APPEND( l, 1UL, buf_max ); /* frame_tx_buf */
+  l = FD_LAYOUT_APPEND( l, 1UL, msg_buf_sz  ( tx_max ) ); /* pb_tx */
+  l = FD_LAYOUT_APPEND( l, 1UL, frame_buf_sz( rx_max ) ); /* frame_scratch */
+  l = FD_LAYOUT_APPEND( l, 1UL, frame_buf_sz( rx_max ) ); /* frame_rx_buf */
+  l = FD_LAYOUT_APPEND( l, 1UL, frame_buf_sz( tx_max ) ); /* frame_tx_buf */
   l = FD_LAYOUT_APPEND( l, fd_grpc_h2_stream_pool_align(), fd_grpc_h2_stream_pool_footprint( FD_GRPC_CLIENT_MAX_STREAMS ) );
-  l = FD_LAYOUT_APPEND( l, 1UL, buf_max*FD_GRPC_CLIENT_MAX_STREAMS );
+  l = FD_LAYOUT_APPEND( l, 1UL, msg_buf_sz( rx_max )*FD_GRPC_CLIENT_MAX_STREAMS );
   return FD_LAYOUT_FINI( l, fd_grpc_client_align() );
 }
 
@@ -47,14 +73,11 @@ fd_grpc_client_new( void *                             mem,
                     fd_grpc_client_callbacks_t const * callbacks,
                     fd_grpc_client_metrics_t *         metrics,
                     void *                             app_ctx,
-                    ulong                              buf_max,
+                    ulong                              tx_max,
+                    ulong                              rx_max,
                     ulong                              rng_seed ) {
   if( FD_UNLIKELY( !mem ) ) {
     FD_LOG_WARNING(( "NULL mem" ));
-    return NULL;
-  }
-  if( FD_UNLIKELY( buf_max<4096UL ) ) {
-    FD_LOG_WARNING(( "undersz buf_max" ));
     return NULL;
   }
   if( FD_UNLIKELY( !fd_ulong_is_aligned( (ulong)mem, fd_grpc_client_align() ) ) ) {
@@ -64,14 +87,14 @@ fd_grpc_client_new( void *                             mem,
 
   FD_SCRATCH_ALLOC_INIT( l, mem );
   void * client_mem      = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_grpc_client_t), sizeof(fd_grpc_client_t) );
-  void * pb_tx       = FD_SCRATCH_ALLOC_APPEND( l, 1UL, buf_max ); /* pb_tx */
-  void * frame_scratch   = FD_SCRATCH_ALLOC_APPEND( l, 1UL, buf_max ); /* frame_scratch */
-  void * frame_rx_buf    = FD_SCRATCH_ALLOC_APPEND( l, 1UL, buf_max ); /* frame_rx_buf */
-  void * frame_tx_buf    = FD_SCRATCH_ALLOC_APPEND( l, 1UL, buf_max ); /* frame_tx_buf */
+  void * pb_tx           = FD_SCRATCH_ALLOC_APPEND( l, 1UL, msg_buf_sz  ( tx_max ) ); /* pb_tx */
+  void * frame_scratch   = FD_SCRATCH_ALLOC_APPEND( l, 1UL, frame_buf_sz( rx_max ) ); /* frame_scratch */
+  void * frame_rx_buf    = FD_SCRATCH_ALLOC_APPEND( l, 1UL, frame_buf_sz( rx_max ) ); /* frame_rx_buf */
+  void * frame_tx_buf    = FD_SCRATCH_ALLOC_APPEND( l, 1UL, frame_buf_sz( tx_max ) ); /* frame_tx_buf */
   void * stream_pool_mem = FD_SCRATCH_ALLOC_APPEND( l, fd_grpc_h2_stream_pool_align(), fd_grpc_h2_stream_pool_footprint( FD_GRPC_CLIENT_MAX_STREAMS ) );
-  void * stream_buf_mem  = FD_SCRATCH_ALLOC_APPEND( l, 1UL, buf_max*FD_GRPC_CLIENT_MAX_STREAMS );
+  void * stream_buf_mem  = FD_SCRATCH_ALLOC_APPEND( l, 1UL, msg_buf_sz( rx_max )*FD_GRPC_CLIENT_MAX_STREAMS );
   ulong end = FD_SCRATCH_ALLOC_FINI( l, fd_grpc_client_align() );
-  FD_TEST( end-(ulong)mem == fd_grpc_client_footprint( buf_max ) );
+  FD_TEST( end-(ulong)mem == fd_grpc_client_footprint( tx_max, rx_max ) );
 
   fd_grpc_client_t * client = client_mem;
 
@@ -84,14 +107,14 @@ fd_grpc_client_new( void *                             mem,
     .ctx               = app_ctx,
     .stream_pool       = stream_pool,
     .stream_bufs       = stream_buf_mem,
-    .pb_tx         = pb_tx,
-    .pb_tx_max     = buf_max,
+    .pb_tx             = pb_tx,
+    .pb_tx_max         = msg_buf_sz  ( tx_max ),
     .frame_scratch     = frame_scratch,
-    .frame_scratch_max = buf_max,
+    .frame_scratch_max = frame_buf_sz( rx_max ),
     .frame_rx_buf      = frame_rx_buf,
-    .frame_rx_buf_max  = buf_max,
+    .frame_rx_buf_max  = frame_buf_sz( rx_max ),
     .frame_tx_buf      = frame_tx_buf,
-    .frame_tx_buf_max  = buf_max,
+    .frame_tx_buf_max  = frame_buf_sz( tx_max ),
     .https             = 1,
     .metrics           = metrics
   };
@@ -106,8 +129,8 @@ fd_grpc_client_new( void *                             mem,
 
   for( ulong i=0UL; i<FD_GRPC_CLIENT_MAX_STREAMS; i++ ) {
     fd_grpc_h2_stream_t * stream = &client->stream_pool[ i ];
-    stream->msg_buf     = (uchar *)stream_buf_mem + (i*buf_max);
-    stream->msg_buf_max = buf_max;
+    stream->msg_buf     = (uchar *)stream_buf_mem + (i*msg_buf_sz( rx_max ));
+    stream->msg_buf_max = msg_buf_sz( rx_max );
     FD_TEST( (ulong)( stream->msg_buf + stream->msg_buf_max )<=end );
   }
   fd_grpc_client_reset( client );
@@ -588,7 +611,7 @@ fd_grpc_client_request_start(
   }
 
   /* Validate protobuf size */
-  FD_TEST( client->pb_tx_max > sizeof(fd_grpc_hdr_t) );
+  FD_TEST( client->pb_tx_max >= sizeof(fd_grpc_hdr_t) );
   ulong const max_proto_sz = client->pb_tx_max - sizeof(fd_grpc_hdr_t);
   if( FD_UNLIKELY( protobuf_sz > max_proto_sz ) ) {
     FD_LOG_WARNING(( "Protobuf message too large (%lu bytes) for path (%.*s). Max size is %lu bytes", protobuf_sz, (int)path_len, path, max_proto_sz ));
@@ -609,12 +632,12 @@ fd_grpc_client_request_start(
   }
   ulong const payload_sz = protobuf_sz + sizeof(fd_grpc_hdr_t);
 
-  /* Allocate stream descriptor */
-  fd_grpc_h2_stream_t * stream    = fd_grpc_client_stream_acquire( client, request_ctx );
-  uint const            stream_id = stream->s.stream_id;
-
-  /* Write HTTP/2 request headers */
-  fd_h2_tx_prepare( client->conn, client->frame_tx, FD_H2_FRAME_TYPE_HEADERS, FD_H2_FLAG_END_HEADERS, stream_id );
+  /* Generate the HTTP/2 request headers off to the side, so that a
+     request whose headers do not fit one HEADERS frame is refused
+     before anything touches the connection. */
+  uchar        hdrs_buf[ FD_GRPC_CLIENT_FRAME_BUF_MIN-sizeof(fd_h2_frame_hdr_t) ];
+  fd_h2_rbuf_t hdrs[1];
+  fd_h2_rbuf_init( hdrs, hdrs_buf, sizeof(hdrs_buf) );
   fd_grpc_req_hdrs_t req_meta = {
     .host     = client->host,
     .host_len = client->host_len,
@@ -628,15 +651,20 @@ fd_grpc_client_request_start(
   };
   if( FD_UNLIKELY( !fd_grpc_h2_gen_request_hdrs(
       &req_meta,
-      client->frame_tx,
+      hdrs,
       client->version,
       client->version_len
   ) ) ) {
-    FD_LOG_WARNING(( "Failed to generate gRPC request headers (%.*s). This is a bug", (int)path_len, path ));
-    fd_grpc_client_stream_release( client, stream );
+    FD_LOG_WARNING(( "gRPC request headers do not fit one HTTP/2 frame (path %.*s, auth token %lu bytes). This is a bug", (int)path_len, path, auth_token_sz ));
     return NULL;
   }
-  fd_h2_tx_commit( client->conn, client->frame_tx );
+
+  /* Allocate stream descriptor */
+  fd_grpc_h2_stream_t * stream    = fd_grpc_client_stream_acquire( client, request_ctx );
+  uint const            stream_id = stream->s.stream_id;
+
+  /* Write HTTP/2 request headers */
+  fd_h2_tx( client->frame_tx, hdrs_buf, fd_h2_rbuf_used_sz( hdrs ), FD_H2_FRAME_TYPE_HEADERS, FD_H2_FLAG_END_HEADERS, stream_id );
 
   if( FD_UNLIKELY( headers_only ) ) {
     client->request_stream = NULL;
@@ -673,7 +701,7 @@ fd_grpc_client_stream_send_msg(
                    stream->s.state!=FD_H2_STREAM_STATE_CLOSING_RX ) ) return 0;
 
   /* Validate protobuf size */
-  FD_TEST( client->pb_tx_max > sizeof(fd_grpc_hdr_t) );
+  FD_TEST( client->pb_tx_max >= sizeof(fd_grpc_hdr_t) );
   ulong const max_proto_sz = client->pb_tx_max - sizeof(fd_grpc_hdr_t);
   if( FD_UNLIKELY( protobuf_sz > max_proto_sz ) ) {
     FD_LOG_WARNING(( "Protobuf message too large (%lu bytes) for stream_id=%u. Max size is %lu bytes", protobuf_sz, stream->s.stream_id, max_proto_sz ));

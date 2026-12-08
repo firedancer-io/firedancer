@@ -14,12 +14,10 @@
 #define FD_EVENT_CLIENT_ZSTD_OUT_MAX( raw_sz ) ( ZSTD_COMPRESSBOUND( (raw_sz) ) + 64UL )
 
 /* FD_EVENT_CLIENT_FITS is whether an event of event_sz bytes always
-   fits a client with gRPC buffer buf_max: its worst case compressed
-   chunk with the 5 byte gRPC message prefix and a 9 byte HTTP/2 DATA
-   frame header per 16 KiB frame. */
+   fits a client that sends gRPC messages of up to buf_max bytes.  An
+   event's message is its worst case compressed chunk. */
 #define FD_EVENT_CLIENT_FITS( event_sz, buf_max ) \
-  ( FD_EVENT_CLIENT_ZSTD_OUT_MAX( 10UL+(event_sz) )+5UL+ \
-    9UL*( ( FD_EVENT_CLIENT_ZSTD_OUT_MAX( 10UL+(event_sz) )+5UL+16383UL )/16384UL )<=(buf_max) )
+  ( FD_EVENT_CLIENT_ZSTD_OUT_MAX( 10UL+(event_sz) )<=(buf_max) )
 
 #define FD_EVENT_CLIENT_STATE_DISCONNECTED    (0)
 #define FD_EVENT_CLIENT_STATE_CONNECTING      (1)
