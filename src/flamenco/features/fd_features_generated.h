@@ -8,10 +8,10 @@
 #endif
 
 /* FEATURE_ID_CNT is the number of features in ids */
-#define FD_FEATURE_ID_CNT (310UL)
+#define FD_FEATURE_ID_CNT (309UL)
 
 /* Feature set ID calculated from all feature names */
-#define FD_FEATURE_SET_ID (651708893U)
+#define FD_FEATURE_SET_ID (1990184613U)
 
 union fd_features {
   ulong f[ FD_FEATURE_ID_CNT ];
@@ -31,7 +31,7 @@ union fd_features {
     /* 0x30ab53221abfd626 */ ulong check_init_vote_data;
     /* 0x4ab8b2b10003ad50 */ ulong secp256k1_recover_syscall_enabled;
     /* 0xe8f97382b03240a1 */ ulong system_transfer_zero_check;
-    /* 0xe994a4b8eeea84f4 */ ulong blake3_syscall_enabled;
+    /* 0xb70571e63638394d */ ulong blake3_syscall_enabled;
     /* 0x10a1e092dd7f1573 */ ulong dedupe_config_program_signers;
     /* 0xc6eb259e772475c8 */ ulong verify_tx_signatures_len;
     /* 0xfba69c4970d7ad9d */ ulong vote_stake_checked_instructions;
@@ -42,10 +42,10 @@ union fd_features {
     /* 0xd5830390d36ee60e */ ulong merge_nonce_error_into_system_error;
     /* 0xff00aac3cfaafcfe */ ulong disable_fees_sysvar;
     /* 0x6d22c4ce75df6f0b */ ulong stake_merge_with_unmatched_credits_observed;
-    /* 0xd544636252beca0e */ ulong zk_token_sdk_enabled;
+    /* 0x6aeefa417e597b27 */ ulong zk_token_sdk_enabled;
     /* 0x4b1e586fc635dc65 */ ulong curve25519_syscall_enabled;
     /* 0x7ca46573f5a27822 */ ulong versioned_tx_message_enabled;
-    /* 0x1a6958db2ff09870 */ ulong libsecp256k1_fail_on_bad_count;
+    /* 0x17c3bf03ba90e43b */ ulong libsecp256k1_fail_on_bad_count;
     /* 0x15766ba9a908483c */ ulong libsecp256k1_fail_on_bad_count2;
     /* 0x4b5c55d9eaf96eee */ ulong instructions_sysvar_owned_by_sysvar;
     /* 0xf162e5606a687206 */ ulong stake_program_advance_activating_credits_observed;
@@ -154,7 +154,7 @@ union fd_features {
     /* 0x71eba1d288ba2bfc */ ulong keep_merkle_shreds;
     /* 0x823d14dd6235f859 */ ulong move_serialized_len_ptr_in_cpi;
     /* 0xb3f6cd09abba192b */ ulong update_hashes_per_tick;
-    /* 0x50b81707bc99b909 */ ulong enable_big_mod_exp_syscall;
+    /* 0xb1c53a6bb132cf8d */ ulong enable_big_mod_exp_syscall;
     /* 0x500aab8a23ff8b33 */ ulong disable_builtin_loader_ownership_chains;
     /* 0xffe35ea7abb29bbb */ ulong cap_transaction_accounts_data_size;
     /* 0x8a22c4e80489c387 */ ulong remove_congestion_multiplier_from_fee_calculation;
@@ -180,7 +180,7 @@ union fd_features {
     /* 0x81b8fd99bea25f9b */ ulong revise_turbine_epoch_stakes;
     /* 0x3cbf822ccb2eebd4 */ ulong enable_poseidon_syscall;
     /* 0xe9d32123513c4d0d */ ulong timely_vote_credits;
-    /* 0x64205286d7935342 */ ulong remaining_compute_units_syscall_enabled;
+    /* 0x839964c2f6077e4c */ ulong remaining_compute_units_syscall_enabled;
     /* 0x22f4515111b41205 */ ulong enable_loader_v4;
     /* 0x4b241cb4c6f3b3b2 */ ulong require_rent_exempt_split_destination;
     /* 0x21746beaa849f9d9 */ ulong better_error_codes_for_tx_lamport_check;
@@ -211,13 +211,13 @@ union fd_features {
     /* 0xf1f206f6027db529 */ ulong reward_full_priority_fee;
     /* 0x1d15c9469c7c0ca8 */ ulong disable_rent_fees_collection;
     /* 0xb6edac8134dff06e */ ulong add_new_reserved_account_keys;
-    /* 0x7e4172e5ba362509 */ ulong chained_merkle_conflict_duplicate_proofs;
+    /* 0x899b8fa63fb4f376 */ ulong chained_merkle_conflict_duplicate_proofs;
     /* 0x8ba9e9038d9fdcff */ ulong simplify_alt_bn128_syscall_error_codes;
     /* 0xafe148ad652172dd */ ulong abort_on_invalid_curve;
     /* 0x91a7af96555ea309 */ ulong ed25519_precompile_verify_strict;
     /* 0x8e1411a93085cb0e */ ulong zk_elgamal_proof_program_enabled;
     /* 0x0b9047b5bb9ef961 */ ulong move_stake_and_move_lamports_ixs;
-    /* 0xa5a66405d0ab6309 */ ulong deprecate_legacy_vote_ixs;
+    /* 0xc3922fa769a2e83c */ ulong deprecate_legacy_vote_ixs;
     /* 0x81fcbfa0d0f6b105 */ ulong partitioned_epoch_rewards_superfeature;
     /* 0xa3a6f94db269070d */ ulong enable_secp256r1_precompile;
     /* 0x829062f252ef5ba8 */ ulong get_sysvar_syscall_enabled;
@@ -247,9 +247,9 @@ union fd_features {
     /* 0x4d86ca23d81d6d11 */ ulong disable_partitioned_rent_collection;
     /* 0x68b66c984ac5e709 */ ulong vote_only_full_fec_sets;
     /* 0x28f6b335e2fb2040 */ ulong drop_unchained_merkle_shreds;
-    /* 0x39f1515bc8a08e3b */ ulong verify_retransmitter_signature;
+    /* 0x3dcc912fc59968a8 */ ulong verify_retransmitter_signature;
     /* 0x78efccd879624c0d */ ulong enable_turbine_extended_fanout_experiments;
-    /* 0x494f963ae12b5106 */ ulong vote_only_retransmitter_signed_fec_sets;
+    /* 0x7affdaae80acdea0 */ ulong vote_only_retransmitter_signed_fec_sets;
     /* 0x210aba8db8103506 */ ulong mask_out_rent_epoch_in_vm_serialization;
     /* 0xec3a4c069e71cb0e */ ulong disable_zk_elgamal_proof_program;
     /* 0x2e9fa2046b77cb0e */ ulong reenable_zk_elgamal_proof_program;
@@ -257,7 +257,6 @@ union fd_features {
     /* 0x5425f53cee4679cf */ ulong enable_extend_program_checked;
     /* 0xa9e3bfbaf8d67260 */ ulong require_static_nonce_account;
     /* 0x3711b30f40730240 */ ulong enable_vote_address_leader_schedule;
-    /* 0xc1309d1b0ae3e80c */ ulong enshrine_slashing_program;
     /* 0x5c64cc1a9be3790a */ ulong raise_account_cu_limit;
     /* 0x14bfb27001414cc4 */ ulong syscall_parameter_address_restrictions;
     /* 0xce2f9f1c3aeba901 */ ulong virtual_address_space_adjustments;
@@ -300,31 +299,31 @@ union fd_features {
     /* 0xf2d71f1fc49f0d35 */ ulong set_lamports_per_byte_to_6333;
     /* 0x805cef511fbe564a */ ulong set_lamports_per_byte_to_5080;
     /* 0x2c05ce7fe856c10c */ ulong set_lamports_per_byte_to_2575;
-    /* 0xdbc6433ff156c10c */ ulong set_lamports_per_byte_to_1322;
-    /* 0x0c7d6b2d3358c10c */ ulong set_lamports_per_byte_to_696;
-    /* 0x542d5add8c56c10c */ ulong set_lamports_per_byte_to_6960;
+    /* 0x650bbc5f28953b30 */ ulong set_lamports_per_byte_to_1322;
+    /* 0xb897ee67cafae939 */ ulong set_lamports_per_byte_to_696;
+    /* 0xe139441eed44b3d4 */ ulong set_lamports_per_byte_to_6960;
     /* 0x4153c63f859c899c */ ulong relax_post_exec_min_balance_check;
     /* 0xe8f8dc2ca192d30c */ ulong upgrade_bpf_stake_program_to_v5_1;
     /* 0x1dd8741ccebef821 */ ulong custom_commission_collector;
     /* 0x9c92e629e8d74f0d */ ulong enable_tx_v1;
-    /* 0xf52c7720e86c6209 */ ulong double_disinflation_rate;
+    /* 0xc83e513ea1b7a128 */ ulong double_disinflation_rate;
     /* 0x3d030a2e7e893d06 */ ulong remove_inactive_stakes;
     /* 0xb2513619e40fef85 */ ulong alpenglow;
-    /* 0x1e7f253e967667d3 */ ulong relax_fee_payer_constraint;
-    /* 0x77d57539c0a4f4d4 */ ulong alpenglow_fast_leader_handover;
+    /* 0x39ff54f20ee0791a */ ulong relax_fee_payer_constraint;
+    /* 0x687770f5d46797d3 */ ulong alpenglow_fast_leader_handover;
     /* 0x76648e7186624c0d */ ulong enforce_correct_proof_size;
-    /* 0x5b36f5cc4a5925b0 */ ulong block_revenue_sharing;
+    /* 0x4adfa8e90824109b */ ulong block_revenue_sharing;
     /* 0x351933dc20486107 */ ulong vote_account_initialize_v2;
-    /* 0x7b717607817b2451 */ ulong raise_cpi_nesting_limit_to_8;
+    /* 0x56ad272220bfd146 */ ulong raise_cpi_nesting_limit_to_8;
     /* 0x0aa7b29de47f96cb */ ulong loader_v3_set_program_data_to_elf_length;
-    /* 0xdbf2487401975107 */ ulong validator_location_registration;
-    /* 0xee06a6ef50308803 */ ulong enforce_validator_location_registration;
-    /* 0x363f3e34c2720204 */ ulong geo_aware_leader_schedule;
-    /* 0x663c696babd69106 */ ulong secp256r1_syscall_enabled;
-    /* 0xcb2d7ae31276d40c */ ulong stricter_shred_validation;
-    /* 0x30641c596cbeb55b */ ulong remove_runtime_float_ops;
-    /* 0x6b23805438010ed3 */ ulong core_bpf_hash_validation;
-    /* 0x539f8a37da9d300c */ ulong replace_ata_with_p_ata;
+    /* 0x6b30c2bdf49f4bfd */ ulong validator_location_registration;
+    /* 0x10885926cba0fc61 */ ulong enforce_validator_location_registration;
+    /* 0x80a3801b377d080f */ ulong geo_aware_leader_schedule;
+    /* 0xca6992e519a78985 */ ulong secp256r1_syscall_enabled;
+    /* 0xb9c6e34566289509 */ ulong stricter_shred_validation;
+    /* 0x5c39ef0e36c30ba8 */ ulong remove_runtime_float_ops;
+    /* 0x202ee386e65ae0b3 */ ulong core_bpf_hash_validation;
+    /* 0x1ff810a925eece65 */ ulong replace_ata_with_p_ata;
     /* 0xb0e642812b3e0576 */ ulong loaderv3_programdata_size_floor;
   };
 };
