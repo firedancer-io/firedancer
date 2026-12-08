@@ -15,6 +15,39 @@ hash( uchar b ) {
   return h;
 }
 
+/* block_markers holds the block marker of each FEC set's first data
+   shred inserted by shred0, shred0_hdr or shred_up, so complete_as
+   reports it on completion the way the shred tile does.  The newest
+   entry for a FEC set wins. */
+
+static struct {
+  ulong              slot;
+  uint               fec_idx;
+  fd_mr32_t          mr;
+  int                is_block_header;
+  int                is_update_parent;
+  fd_block_header_t  block_header;
+  fd_update_parent_t update_parent;
+} block_markers[ 4096 ];
+static ulong block_marker_cnt;
+
+static void
+block_marker_add( ulong                      slot,
+                  uint                       fec_idx,
+                  fd_mr32_t const *          mr,
+                  fd_block_header_t const *  block_header,
+                  fd_update_parent_t const * update_parent ) {
+  FD_TEST( block_marker_cnt<sizeof(block_markers)/sizeof(block_markers[0]) );
+  block_markers[ block_marker_cnt ].slot             = slot;
+  block_markers[ block_marker_cnt ].fec_idx          = fec_idx;
+  block_markers[ block_marker_cnt ].mr               = *mr;
+  block_markers[ block_marker_cnt ].is_block_header  = !!block_header;
+  block_markers[ block_marker_cnt ].is_update_parent = !!update_parent;
+  if( block_header  ) block_markers[ block_marker_cnt ].block_header  = *block_header;
+  if( update_parent ) block_markers[ block_marker_cnt ].update_parent = *update_parent;
+  block_marker_cnt++;
+}
+
 /* complete reports FEC set fec_idx of (slot, parent_slot) as complete
    under merkle root mr, the way the shred tile does, as our own leader
    FEC set if is_leader. */
@@ -32,7 +65,32 @@ complete_as( fd_repair_t *     repair,
   shred->idx             = fec_idx*FD_FEC_SHRED_CNT + FD_FEC_SHRED_CNT - 1U;
   shred->data.parent_off = (ushort)( slot-parent_slot );
   shred->data.flags      = last ? FD_SHRED_DATA_FLAG_SLOT_COMPLETE : 0;
-  return fd_repair_fec_complete( repair, shred, mr, is_leader, 0U, 0U, 0U, 0U, 0U, 0U, 0L );
+  fd_block_header_t const *  block_header  = NULL;
+  fd_update_parent_t const * update_parent = NULL;
+  int                        registered    = 0;
+  for( ulong i=block_marker_cnt; i && !registered; i-- ) {
+    if( block_markers[ i-1UL ].slot!=slot || block_markers[ i-1UL ].fec_idx!=fec_idx || memcmp( &block_markers[ i-1UL ].mr, mr, sizeof(fd_mr32_t) ) ) continue;
+    block_header  = block_markers[ i-1UL ].is_block_header  ? &block_markers[ i-1UL ].block_header  : NULL;
+    update_parent = block_markers[ i-1UL ].is_update_parent ? &block_markers[ i-1UL ].update_parent : NULL;
+    registered    = 1;
+  }
+
+  /* Unless a test registered one, FEC set 0 opens with the header an
+     honest leader writes, naming the proven parent of the notar blk
+     holding it. */
+
+  fd_block_header_t honest_header[1];
+  fd_repair_fec_t const * fec = fd_repair_fec_map_ele_query_const( repair->fec_map, &(fd_mr_t){ .mr32 = *mr }, NULL, repair->fec_pool );
+  for( fd_repair_blk_t const * blk = fd_repair_blk_map_ele_query_const( repair->blk_map, &slot, NULL, repair->blk_pool );
+                               blk && fec && !registered && !fec_idx;
+                               blk = fd_repair_blk_map_ele_next_const( blk, NULL, repair->blk_pool ) ) {
+    if( blk->fecs[ 0 ]!=fd_repair_fec_pool_idx( repair->fec_pool, fec ) || blk->parent_slot==ULONG_MAX || repair->slot_meta[ slot % repair->slot_max ].eager_blk_idx==fd_repair_blk_pool_idx( repair->blk_pool, blk ) ) continue;
+    honest_header->parent_slot     = blk->parent_slot;
+    honest_header->parent_block_id = FD_LOAD( fd_hash_t, blk->parent_dmr.uc );
+    block_header                   = honest_header;
+    registered                     = 1;
+  }
+  return fd_repair_fec_complete( repair, shred, mr, block_header, update_parent, is_leader, 0U, 0U, 0U, 0U, 0U, 0U, 0L );
 }
 
 static fd_repair_fec_t *
@@ -69,6 +127,21 @@ fecs( fd_repair_t * repair,
     fd_mr_t key = { .mr32 = mr };
     FD_TEST( fd_repair_fec_notarized( repair, slot, &id, k*FD_FEC_SHRED_CNT, &key, 0L ) );
   }
+}
+
+/* header registers the block header an honest leader puts in shred 0 of
+   the notar blk (slot, dmr), naming (parent_slot, parent_dmr), for its
+   FEC set 0 laid out by fecs, unless one is registered already. */
+
+static void
+header( ulong slot,
+        uchar dmr,
+        ulong parent_slot,
+        uchar parent_dmr ) {
+  fd_mr32_t fec0_mr = hash( (uchar)( dmr+1U ) ), pid = hash( parent_dmr );
+  for( ulong i=0UL; i<block_marker_cnt; i++ ) if( block_markers[ i ].slot==slot && !block_markers[ i ].fec_idx && !memcmp( &block_markers[ i ].mr, &fec0_mr, sizeof(fd_mr32_t) ) ) return;
+  fd_block_header_t block_header = { .parent_slot = parent_slot, .parent_block_id = FD_LOAD( fd_hash_t, pid.uc ) };
+  block_marker_add( slot, 0U, &fec0_mr, &block_header, NULL );
 }
 
 static void
@@ -116,6 +189,7 @@ shred0( fd_repair_t *     repair,
   shred->idx              = 0U;
   shred->data.parent_off  = (ushort)( slot-parent_slot );
   shred->data.size        = (ushort)( FD_SHRED_DATA_HEADER_SZ+sz );
+  block_marker_add( slot, 0U, fec0_mr, &marker->header, NULL );
   fd_repair_shred_insert( repair, shred, fec0_mr, 0L );
 }
 
@@ -156,6 +230,9 @@ shred_up( fd_repair_t *     repair,
   shred->fec_set_idx      = fec_idx*FD_FEC_SHRED_CNT;
   shred->data.parent_off  = (ushort)( slot-parent_slot );
   shred->data.size        = (ushort)( FD_SHRED_DATA_HEADER_SZ+off );
+  fd_update_parent_t update_parent = { .new_parent_slot = up_slot };
+  if( up ) update_parent.new_parent_block_id = FD_LOAD( fd_hash_t, up_mr->uc );
+  block_marker_add( slot, fec_idx, mr, NULL, up ? &update_parent : NULL );
   fd_repair_shred_insert( repair, shred, mr, 0L );
 }
 
@@ -176,6 +253,7 @@ setup_in( uchar * buf ) {
 
 static fd_repair_t *
 setup( void ) {
+  block_marker_cnt = 0UL;
   return setup_in( mem );
 }
 
@@ -264,6 +342,7 @@ test_link_late( void ) {
   fd_repair_t *     repair = setup();
   fd_repair_blk_t * a      = notar( repair, 1UL, 0x10 );
   fecs( repair, 1UL, 0x10, 1U );
+  header( 1UL, 0x10, 0UL, 0xEE );
   fd_mr32_t mr = hash( 0x11 ); complete( repair, 1UL, 0UL, 0U, 1, &mr );
   FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) );
 
@@ -446,13 +525,13 @@ test_telemetry( void ) {
   e1->telemetry.first_req_ts   = 6L;
 
   shred->idx = 2U*FD_FEC_SHRED_CNT-1U; shred->data.flags = FD_SHRED_DATA_FLAG_SLOT_COMPLETE;
-  fd_repair_fec_t const * f11 = fd_repair_fec_complete( repair, shred, &m11, 0, 10U, 2U, 4U, 0x0fffffffU, 0x3U, 0x0000000cU, 20L );
+  fd_repair_fec_t const * f11 = fd_repair_fec_complete( repair, shred, &m11, NULL, NULL, 0, 10U, 2U, 4U, 0x0fffffffU, 0x3U, 0x0000000cU, 20L );
   FD_TEST( f11 && f11->cmpl_ts==20L && f11->data_rcvd==0x0fffffffU && f11->parity_rcvd==0x3U && f11->repair_rcvd==0x0000000cU );
   FD_TEST( e1->telemetry.last_cmpl_fec_idx==FD_FEC_SHRED_CNT && !e1->telemetry.last_shred_ts ); /* FEC set 0 is missing */
-  FD_TEST( fd_repair_fec_complete( repair, shred, &m11, 0, 99U, 99U, 99U, 99U, 99U, 99U, 25L )->cmpl_ts==20L && f11->data_rcvd==0x0fffffffU ); /* again, not counted */
+  FD_TEST( fd_repair_fec_complete( repair, shred, &m11, NULL, NULL, 0, 99U, 99U, 99U, 99U, 99U, 99U, 25L )->cmpl_ts==20L && f11->data_rcvd==0x0fffffffU ); /* again, not counted */
 
   shred->idx = FD_FEC_SHRED_CNT-1U; shred->data.flags = 0;
-  FD_TEST( fd_repair_fec_complete( repair, shred, &m10, 0, 30U, 1U, 0U, 0U, 0U, 0U, 40L )->cmpl_ts==40L );
+  FD_TEST( fd_repair_fec_complete( repair, shred, &m10, NULL, NULL, 0, 30U, 1U, 0U, 0U, 0U, 0U, 40L )->cmpl_ts==40L );
   FD_TEST( is_eager( repair, e1 ) && !fd_repair_blk_map_ele_next_const( e1, NULL, repair->blk_pool ) ); /* the notar blk was merged */
   FD_TEST( e1->telemetry.turbine_shred_cnt==40U && e1->telemetry.repair_shred_cnt==3U && e1->telemetry.recovered_shred_cnt==4U );
   FD_TEST( !e1->telemetry.cancelled_reason && !e1->telemetry.cancelled_ts );
@@ -943,7 +1022,7 @@ test_blk_dead_minority_fork( void ) {
 
   fd_repair_blk_dead( repair, 1UL, fd_type_pun_const( &hash_null ), 0U ); /* the incomplete turbine copy */
   FD_TEST( repair->slot_meta[ one % repair->slot_max ].invalidated && !t->eager && !queued( repair, t ) );
-  FD_TEST( !fd_repair_fec_complete( repair, &(fd_shred_t){ .slot = 1UL, .idx = 2U*FD_FEC_SHRED_CNT-1U, .data = { .parent_off = 1, .flags = FD_SHRED_DATA_FLAG_SLOT_COMPLETE } }, &m11, 0, 0U, 0U, 0U, 0U, 0U, 0U, 0L ) );
+  FD_TEST( !fd_repair_fec_complete( repair, &(fd_shred_t){ .slot = 1UL, .idx = 2U*FD_FEC_SHRED_CNT-1U, .data = { .parent_off = 1, .flags = FD_SHRED_DATA_FLAG_SLOT_COMPLETE } }, &m11, NULL, NULL, 0, 0U, 0U, 0U, 0U, 0U, 0U, 0L ) );
 
   shred0  ( repair, 2UL, 1UL, &X, &m20 ); /* the leader builds C on B's real id */
   complete( repair, 2UL, 1UL, 0U, 1, &m20 );
@@ -1503,7 +1582,7 @@ test_complete_again(  void ) {
   shred->idx             = FD_FEC_SHRED_CNT - 1U;
   shred->data.parent_off = 1;
   shred->data.flags      = FD_SHRED_DATA_FLAG_SLOT_COMPLETE;
-  FD_TEST( fd_repair_fec_complete( repair, shred, &m10, 1, 0U, 0U, 0U, 0U, 0U, 0U, 0L )->is_leader );
+  FD_TEST( fd_repair_fec_complete( repair, shred, &m10, NULL, NULL, 1, 0U, 0U, 0U, 0U, 0U, 0U, 0L )->is_leader );
   FD_TEST( complete( repair, 1UL, 0UL, 0U, 1, &m10 )->is_leader );
   ulong one = 1UL;
   expect( repair, fd_repair_blk_map_ele_query( repair->blk_map, &one, NULL, repair->blk_pool ), 0U );
@@ -1536,6 +1615,7 @@ test_notar_out_of_order( void ) {
   n      = notar( repair, 1UL, 0x10 );
   fd_repair_slot_invalidated( repair, 1UL, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_MERKLE_ROOT_MISMATCH, 0L );
   fecs( repair, 1UL, 0x10, 2U );
+  header( 1UL, 0x10, 0UL, 0xEE );
   mr = hash( 0x12 ); complete( repair, 1UL, 0UL, 1U, 1, &mr );
   mr = hash( 0x11 ); complete( repair, 1UL, 0UL, 0U, 0, &mr );
   FD_TEST( n->buff_fec_cnt==2U && fd_repair_deque_empty( repair->reasm_deque ) );
@@ -1547,6 +1627,7 @@ test_notar_out_of_order( void ) {
   n      = notar( repair, 1UL, 0x10 );
   fd_repair_slot_invalidated( repair, 1UL, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_MERKLE_ROOT_MISMATCH, 0L );
   fecs( repair, 1UL, 0x10, 3U );
+  header( 1UL, 0x10, 0UL, 0xEE );
   mr = hash( 0x11 ); complete( repair, 1UL, 0UL, 0U, 0, &mr );
   FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) );
   parented( repair, 1UL, 0x10, 0UL, 0xEE, 3U );
@@ -2197,6 +2278,9 @@ test_perm_notar_chain( void ) {
     fecs( repair, 1UL, 0x10, 2U );
     fecs( repair, 2UL, 0x20, 1U );
     fecs( repair, 3UL, 0x30, 1U );
+    header( 1UL, 0x10, 0UL, 0xEE );
+    header( 2UL, 0x20, 1UL, 0x10 );
+    header( 3UL, 0x30, 2UL, 0x20 );
     for( ulong i=0UL; i<7UL; i++ ) {
       fd_mr32_t mr;
       switch( p[ i ] ) {
@@ -3015,7 +3099,7 @@ test_update_parent_eager_chain( void ) {
 
   FD_TEST( e4->parent==fd_repair_blk_pool_idx( repair->blk_pool, e1 ) );
   FD_TEST( e4->parent_slot==1UL && !memcmp( &e4->parent_dmr, &e1->dmr, sizeof(fd_mr32_t) ) );
-  FD_TEST( e4->init_fec_cnt==2U && e4->init_parent_slot==2UL );
+  FD_TEST( e4->init_fec_cnt==2U && e4->parent_off==2 );
   FD_TEST( children( repair, e2, e4, &found )==0UL && !found );
   FD_TEST( children( repair, e1, e4, &found )==2UL &&  found ); /* e2 and e4 */
   FD_TEST( rooted( repair, e4 ) && orphan_cnt( repair )==0UL );
@@ -3522,6 +3606,7 @@ shred0_hdr( fd_repair_t *     repair,
   shred->slot            = slot;
   shred->data.parent_off = (ushort)( slot-parent_slot );
   shred->data.size       = (ushort)( FD_SHRED_DATA_HEADER_SZ+sz );
+  block_marker_add( slot, 0U, fec0_mr, &marker->header, NULL );
   fd_repair_shred_insert( repair, shred, fec0_mr, 0L );
 }
 
@@ -3656,6 +3741,229 @@ test_up_below_root( void ) {
   up_blk( repair, 4UL, 3UL, &p3, 2U, 0UL, &root, 0x40 );
   FD_TEST( invalidated( repair, 4UL ) );
   fd_repair_fini( repair );
+}
+
+/* A notar blk whose block markers Agave rejects is invalidated: it is
+   no longer repaired, nothing more of it is consumed and a later
+   UpdateParent does not revive it.  bad_notar checks it. */
+
+static void
+notar_fecs( fd_repair_t * repair,
+            ulong         slot,
+            uchar         dmr,
+            uint          lo,
+            uint          hi,
+            uchar         b ) {
+  fd_mr32_t id = hash( dmr );
+  for( uint j=lo; j<=hi; j++ ) {
+    fd_mr_t key = { .mr32 = hash( (uchar)( b+j ) ) };
+    FD_TEST( fd_repair_fec_notarized( repair, slot, &id, j*FD_FEC_SHRED_CNT, &key, 0L ) );
+  }
+}
+
+static void
+up_shreds( fd_repair_t *     repair,
+           ulong             slot,
+           ulong             hdr_slot,
+           uint              k,
+           ulong             up_slot,
+           fd_mr32_t const * up_mr,
+           uchar             b ) {
+  fd_mr32_t mk1 = hash( (uchar)( b+k-1U ) ), mk = hash( (uchar)( b+k ) );
+  last_dc ( repair, slot, hdr_slot, k-1U, 1, &mk1 );
+  shred_up( repair, slot, hdr_slot, k, 1, up_slot, up_mr, &mk );
+}
+
+static void
+bad_notar( fd_repair_t *           repair,
+           fd_repair_blk_t const * blk ) {
+  FD_TEST( blk->hard_dead && !queued( repair, blk ) );
+}
+
+static void
+test_up_notar_invalid( void ) {
+  fd_mr32_t root = hash( 0xEE ), m10 = hash( 0x11 );
+
+  /* An UpdateParent other than the proven parent, then a good one. */
+
+  fd_repair_t * repair = setup();
+  fd_repair_slot_invalidated( repair, 4UL, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_MERKLE_ROOT_MISMATCH, 0L );
+  fd_repair_blk_t * n4 = notar( repair, 4UL, 0x4D );
+  parented( repair, 4UL, 0x4D, 0UL, 0xEE, 5U );
+  notar_up( repair, 4UL, 0x4D, 2UL, 2U, 1UL, &m10, 0x40 );
+  bad_notar( repair, n4 );
+  notar_fecs( repair, 4UL, 0x4D, 3U, 4U, 0x40 );
+  up_shreds ( repair, 4UL, 2UL, 4U, 0UL, &root, 0x40 );
+  FD_TEST( !n4->init_fec_cnt );
+  bad_notar( repair, n4 );
+  FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) );
+  fd_repair_fini( repair );
+
+  /* An UpdateParent newer than the parent slot based on parent_off. */
+
+  repair = setup();
+  fd_repair_slot_invalidated( repair, 4UL, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_MERKLE_ROOT_MISMATCH, 0L );
+  n4 = notar( repair, 4UL, 0x4D );
+  notar_up( repair, 4UL, 0x4D, 2UL, 2U, 3UL, &m10, 0x40 );
+  bad_notar( repair, n4 );
+  fd_repair_fini( repair );
+
+  /* Two UpdateParents, in either order. */
+
+  for( int later_first=0; later_first<2; later_first++ ) {
+    repair = setup();
+    fd_repair_slot_invalidated( repair, 4UL, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_MERKLE_ROOT_MISMATCH, 0L );
+    n4 = notar( repair, 4UL, 0x4D );
+    notar_fecs( repair, 4UL, 0x4D, 0U, 4U, 0x40 );
+    up_shreds ( repair, 4UL, 2UL, later_first ? 4U : 2U, 0UL, &root, 0x40 );
+    FD_TEST( n4->init_fec_cnt==( later_first ? 4U : 2U ) && !n4->hard_dead );
+    up_shreds ( repair, 4UL, 2UL, later_first ? 2U : 4U, 0UL, &root, 0x40 );
+    bad_notar( repair, n4 );
+    fd_repair_fini( repair );
+  }
+
+  /* FEC sets whose shreds name different parents. */
+
+  repair = setup();
+  fd_repair_slot_invalidated( repair, 4UL, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_MERKLE_ROOT_MISMATCH, 0L );
+  n4 = notar( repair, 4UL, 0x4D );
+  fecs( repair, 4UL, 0x4D, 2U );
+  { fd_mr32_t m0 = hash( 0x4E ), m1 = hash( 0x4F ); complete( repair, 4UL, 2UL, 0U, 0, &m0 ); FD_TEST( !n4->hard_dead ); complete( repair, 4UL, 3UL, 1U, 1, &m1 ); }
+  bad_notar( repair, n4 );
+  fd_repair_fini( repair );
+}
+
+/* fec_marker completes FEC set fec_idx of the notar blk (slot, dmr),
+   merkle root hash( b+fec_idx ), its shreds naming parent_slot, the
+   way the shred tile reports it: the last shred's header with flags,
+   and the first shred's block marker, a header naming (m_slot, m_mr)
+   for FEC set 0, an UpdateParent naming them after, or none if !m_mr.
+   Repair never sees the first shred itself. */
+
+static void
+fec_marker( fd_repair_t *     repair,
+            ulong             slot,
+            ulong             parent_slot,
+            uint              fec_idx,
+            uchar             flags,
+            ulong             m_slot,
+            fd_mr32_t const * m_mr,
+            uchar             b ) {
+  fd_block_header_t  header        = { .parent_slot     = m_slot };
+  fd_update_parent_t update_parent = { .new_parent_slot = m_slot };
+  if( m_mr ) header.parent_block_id            = FD_LOAD( fd_hash_t, m_mr->uc );
+  if( m_mr ) update_parent.new_parent_block_id = FD_LOAD( fd_hash_t, m_mr->uc );
+
+  fd_mr32_t  mr = hash( (uchar)( b+fec_idx ) );
+  fd_shred_t shred[1]; memset( shred, 0, sizeof(fd_shred_t) );
+  shred->slot            = slot;
+  shred->idx             = fec_idx*FD_FEC_SHRED_CNT + FD_FEC_SHRED_CNT - 1U;
+  shred->fec_set_idx     = fec_idx*FD_FEC_SHRED_CNT;
+  shred->data.parent_off = (ushort)( slot-parent_slot );
+  shred->data.flags      = flags;
+  fd_repair_fec_complete( repair, shred, &mr, m_mr && !fec_idx ? &header : NULL, m_mr && fec_idx ? &update_parent : NULL, 0, 0U, 0U, 0U, 0U, 0U, 0U, 0L );
+}
+
+/* The shred tile reports each FEC set's block marker on completion, so
+   repair checks the markers of a notar blk before consuming any of it,
+   though it never saw those shreds: slot 4 was invalidated before they
+   arrived, so repair dropped them without a FEC set to hold them. */
+
+static void
+test_up_notar_fec_marker( void ) {
+  fd_mr32_t root = hash( 0xEE ), m20 = hash( 0x20 ), m30 = hash( 0x30 );
+  uchar     dc   = FD_SHRED_DATA_FLAG_DATA_COMPLETE;
+  uchar     sc   = FD_SHRED_DATA_FLAG_DATA_COMPLETE | FD_SHRED_DATA_FLAG_SLOT_COMPLETE;
+
+  /* The header names the proven parent: consumed from FEC set 0. */
+
+  fd_repair_t * repair = setup();
+  fd_repair_slot_invalidated( repair, 4UL, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_MERKLE_ROOT_MISMATCH, 0L );
+  fd_repair_blk_t * n4 = notar( repair, 4UL, 0x4D );
+  parented( repair, 4UL, 0x4D, 0UL, 0xEE, 2U );
+  notar_fecs( repair, 4UL, 0x4D, 0U, 1U, 0x40 );
+  fd_repair_deque_remove_all( repair->reasm_deque );
+  fec_marker( repair, 4UL, 0UL, 0U, 0,  0UL, &root, 0x40 );
+  fec_marker( repair, 4UL, 0UL, 1U, sc, 0UL, NULL,  0x40 );
+  expect( repair, n4, 0U );
+  expect( repair, n4, 1U );
+  FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) && !n4->hard_dead );
+  fd_repair_fini( repair );
+
+  /* The header names slot 3, not the proven parent, and an UpdateParent
+     to the proven parent opens FEC set 2: the prefix is held back until
+     the UpdateParent is known, then skipped. */
+
+  for( int up_first=0; up_first<2; up_first++ ) {
+    repair = setup();
+    fd_repair_slot_invalidated( repair, 4UL, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_MERKLE_ROOT_MISMATCH, 0L );
+    n4 = notar( repair, 4UL, 0x4D );
+    parented( repair, 4UL, 0x4D, 0UL, 0xEE, 3U );
+    notar_fecs( repair, 4UL, 0x4D, 0U, 2U, 0x40 );
+    fd_repair_deque_remove_all( repair->reasm_deque );
+    if( up_first ) fec_marker( repair, 4UL, 3UL, 2U, sc, 0UL, &root, 0x40 );
+    fec_marker( repair, 4UL, 3UL, 0U, 0,  3UL, &m30, 0x40 );
+    fec_marker( repair, 4UL, 3UL, 1U, dc, 0UL, NULL, 0x40 );
+    if( !up_first ) {
+      FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) ); /* held */
+      fec_marker( repair, 4UL, 3UL, 2U, sc, 0UL, &root, 0x40 );
+    }
+    FD_TEST( n4->init_fec_cnt==2U && !n4->hard_dead );
+    expect( repair, n4, 2U );
+    FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) );
+    fd_repair_fini( repair );
+  }
+
+  /* The same without the UpdateParent: never consumed. */
+
+  repair = setup();
+  fd_repair_slot_invalidated( repair, 4UL, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_MERKLE_ROOT_MISMATCH, 0L );
+  n4 = notar( repair, 4UL, 0x4D );
+  parented( repair, 4UL, 0x4D, 0UL, 0xEE, 2U );
+  notar_fecs( repair, 4UL, 0x4D, 0U, 1U, 0x40 );
+  fd_repair_deque_remove_all( repair->reasm_deque );
+  fec_marker( repair, 4UL, 3UL, 0U, 0,  3UL, &m30, 0x40 );
+  fec_marker( repair, 4UL, 3UL, 1U, sc, 0UL, NULL, 0x40 );
+  FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) && !n4->init_fec_cnt );
+  fd_repair_fini( repair );
+
+  /* Shred 0 holds no whole header, eg. the leader split it across shreds
+     0 and 1: held like a header naming another parent, delivered only
+     from an UpdateParent. */
+
+  for( int up=0; up<2; up++ ) {
+    repair = setup();
+    fd_repair_slot_invalidated( repair, 4UL, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_MERKLE_ROOT_MISMATCH, 0L );
+    n4 = notar( repair, 4UL, 0x4D );
+    parented( repair, 4UL, 0x4D, 0UL, 0xEE, 3U );
+    notar_fecs( repair, 4UL, 0x4D, 0U, 2U, 0x40 );
+    fd_repair_deque_remove_all( repair->reasm_deque );
+    fec_marker( repair, 4UL, 0UL, 0U, 0,  0UL, NULL, 0x40 );
+    fec_marker( repair, 4UL, 0UL, 1U, dc, 0UL, NULL, 0x40 );
+    fec_marker( repair, 4UL, 0UL, 2U, sc, 0UL, up ? &root : NULL, 0x40 );
+    FD_TEST( !n4->hard_dead && n4->init_fec_cnt==( up ? 2U : 0U ) );
+    if( up ) expect( repair, n4, 2U );
+    FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) );
+    fd_repair_fini( repair );
+  }
+
+  /* Header rules on markers repair only learns on completion: the header
+     names a slot other than the parent slot based on parent_off, or the
+     UpdateParent names the header's parent, the header first or last. */
+
+  for( int v=0; v<4; v++ ) {
+    repair = setup();
+    fd_repair_slot_invalidated( repair, 4UL, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_MERKLE_ROOT_MISMATCH, 0L );
+    n4 = notar( repair, 4UL, 0x4D );
+    parented( repair, 4UL, 0x4D, 2UL, 0x20, 3U );
+    notar_fecs( repair, 4UL, 0x4D, 0U, 2U, 0x40 );
+    if( !(v&2) ) fec_marker( repair, 4UL, 2UL, 0U, 0,  v&1 ? 2UL : 1UL, &m20, 0x40 );
+    fec_marker( repair, 4UL, 2UL, 1U, dc, 0UL, NULL, 0x40 );
+    fec_marker( repair, 4UL, 2UL, 2U, sc, 2UL, &m20, 0x40 );
+    if(  (v&2) ) fec_marker( repair, 4UL, 2UL, 0U, 0,  v&1 ? 2UL : 1UL, &m20, 0x40 ); /* the header last */
+    FD_TEST( n4->hard_dead && !queued( repair, n4 ) );
+    fd_repair_fini( repair );
+  }
 }
 
 /* drain pops the reasm deque into out, returns the count. */
@@ -3919,7 +4227,7 @@ test_up_never_sends_marker_fec_early( void ) {
         shred->idx             = 2U*FD_FEC_SHRED_CNT - 1U;
         shred->data.parent_off = 1;
         shred->data.flags      = FD_SHRED_DATA_FLAG_DATA_COMPLETE;
-        fd_repair_fec_complete( repair, shred, &m41, 0, 0U, 0U, 0U, 0U, 0U, 0U, 0L );
+        fd_repair_fec_complete( repair, shred, &m41, NULL, NULL, 0, 0U, 0U, 0U, 0U, 0U, 0U, 0L );
         break;
       }
       case 3: complete( repair, 4UL, 3UL, 2U, 1, &m42 );           break;
@@ -4124,6 +4432,8 @@ main( int     argc,
   test_up_notar_parented_late();
   test_up_notar_proofs_after_shreds( 1 );
   test_up_notar_proofs_after_shreds( 0 );
+  test_up_notar_invalid();
+  test_up_notar_fec_marker();
   test_up_consume_merge_equivocation();
   test_up_multiple();
   test_up_duplicate_and_decoy();

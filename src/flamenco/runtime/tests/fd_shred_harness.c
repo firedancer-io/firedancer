@@ -431,7 +431,7 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
         ok    = shred->data.parent_off && shred->data.parent_off<=shred->slot-input->root_slot;
         if( ok ) fd_repair_shred_insert( repair, shred, fd_type_pun_const( &rec->mr ), 0L );
       }
-      if( ok ) fd_repair_fec_complete( repair, shred, fd_type_pun_const( &rec->mr ), 0, 0U, 0U, 0U, 0U, 0U, 0U, 0L );
+      if( ok ) fd_repair_fec_complete( repair, shred, fd_type_pun_const( &rec->mr ), NULL, NULL, 0, 0U, 0U, 0U, 0U, 0U, 0U, 0L );
 
       /* In the first slot of a leader window, a bad block header
          leaves the blk unlinked until an UpdateParent overrides it. */
