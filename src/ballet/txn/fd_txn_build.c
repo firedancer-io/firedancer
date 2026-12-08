@@ -40,7 +40,7 @@ fd_txn_b_acct_acquire( fd_txn_builder_t *     builder,
   ulong idx = fd_txn_b_addr_map_idx_query( &builder->map, acct_addr, ULONG_MAX, builder->acct );
   if( idx!=ULONG_MAX ) return idx;
 
-  if( FD_UNLIKELY( builder->acct_cnt >= FD_TXN_ACCT_ADDR_MAX ) ) return ULONG_MAX;
+  if( FD_UNLIKELY( builder->acct_cnt >= FD_TXN_ACCT_ADDR_MAX_V0 ) ) return ULONG_MAX;
   idx = builder->acct_cnt;
   fd_txn_b_acct_t * acct = &builder->acct[ idx ];
   acct->key = *acct_addr;
@@ -138,8 +138,8 @@ fd_txn_builder_instr_account_push(
 
   /* Instruction Account */
 
-  if( FD_UNLIKELY( instr->instr_acct_cnt   >= FD_TXN_ACCT_ADDR_MAX ) ) return NULL;
-  if( FD_UNLIKELY( builder->instr_acct_cnt >= FD_TXN_ACCT_ADDR_MAX ) ) return NULL;
+  if( FD_UNLIKELY( instr->instr_acct_cnt   >= FD_TXN_ACCT_ADDR_MAX_V0 ) ) return NULL;
+  if( FD_UNLIKELY( builder->instr_acct_cnt >= FD_TXN_ACCT_ADDR_MAX_V0 ) ) return NULL;
   ulong instr_acct_idx =  builder->instr_acct_cnt++;
   ulong exp_instr_acct_idx = (ulong)instr->instr_acct0 + (instr->instr_acct_cnt++);
   FD_TEST( instr_acct_idx==exp_instr_acct_idx );
@@ -262,7 +262,7 @@ fd_txn_b_bake( fd_txn_builder_t * builder,
   off[ 0 ] = 0UL;
   for( ulong i=1UL; i<FD_TXN_B_ACCT_PRIO_CNT; i++ ) off[ i ] = off[ i-1UL ] + cnt[ i-1UL ];
 
-  uchar scratch[ FD_TXN_ACCT_ADDR_MAX ];
+  uchar scratch[ FD_TXN_ACCT_ADDR_MAX_V0 ];
   for( ulong i=0UL; i<acct_cnt; i++ ) {
     uchar const acct_i = builder->acct_map[ i ];
     scratch[ off[ fd_txn_b_acct_prio( &builder->acct[ acct_i ] ) ]++ ] = acct_i;

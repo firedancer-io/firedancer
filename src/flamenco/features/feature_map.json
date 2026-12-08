@@ -314,5 +314,6 @@
   {"name":"pass_input_metadata_in_vm_r3_r5","implemented":1,"pubkey":"3CUTmmop2yyFh4EEib8VPtefzjxmaytx1ZBgG8cNHyYw"},
   {"name":"single_program_runtime_environment","implemented":1,"pubkey":"5wHPF2JdpG8rW9JLJmahXRDWs3sf1xu1ckotLMWnWEQ1"},
   {"name":"early_instruction_trace_overflow_detection","implemented":1,"pubkey":"4nQLW3YLbGYpB4q5FHsG7q7HWin2JBJWkPcFdny8woc6"},
-  {"name":"enable_sol_multi3","implemented":1,"pubkey":"428WzPNSSfRYGddLsBPPTHhGKa8Ryq3TeAVDorSUgZQ6"}
+  {"name":"enable_sol_multi3","implemented":1,"pubkey":"428WzPNSSfRYGddLsBPPTHhGKa8Ryq3TeAVDorSUgZQ6"},
+  {"name":"increase_tx_v1_account_lock_limit_96","implemented":1,"pubkey":"28mfE1G1NQXsPZCEFSUe2YdX35v3ZVSKvqZBKQfq7HFp"}
 ]

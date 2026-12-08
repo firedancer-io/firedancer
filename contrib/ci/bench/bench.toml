@@ -22,7 +22,7 @@ telemetry = false
     transaction_cache_size_mib = 3072
 [accounts]
     max_accounts = 4000000
-    cache_size_gib = 3
+    cache_size_gib = 4
 [snapshots]
     max_full_snapshots_to_keep = 1
     max_incremental_snapshots_to_keep = 1

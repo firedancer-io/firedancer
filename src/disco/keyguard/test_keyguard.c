@@ -4,7 +4,7 @@
 #include "../../disco/repair/fd_repair_serde.h"
 #include "../../waltz/tls/fd_tls.h"
 
-static uchar v1_buf [ FD_TXN_MTU    ];
+static uchar v1_buf [ 2UL*FD_TXN_MTU ];
 static uchar v1_txn [ FD_TXN_MAX_SZ ];
 
 static ulong

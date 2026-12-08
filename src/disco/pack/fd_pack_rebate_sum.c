@@ -9,7 +9,7 @@ static const fd_acct_addr_t null_addr = { 0 };
 
 #define MAP_NAME        rmap
 #define MAP_T           fd_pack_rebate_entry_t
-#define MAP_LG_SLOT_CNT 13
+#define MAP_LG_SLOT_CNT 14
 #define MAP_KEY_T       fd_acct_addr_t
 #define MAP_KEY_NULL    null_addr
 #if FD_HAS_AVX
@@ -25,7 +25,7 @@ static const fd_acct_addr_t null_addr = { 0 };
 
 #include "../../util/tmpl/fd_map_dynamic.c"
 
-FD_STATIC_ASSERT( (1UL<<MAP_LG_SLOT_CNT)==8192UL, map_slot_cnt );
+FD_STATIC_ASSERT( (1UL<<MAP_LG_SLOT_CNT)==16384UL, map_slot_cnt );
 
 void *
 fd_pack_rebate_sum_new( void * mem,

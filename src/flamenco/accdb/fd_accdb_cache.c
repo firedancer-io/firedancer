@@ -102,13 +102,13 @@ fd_accdb_cache_class_cnt( ulong   cache_footprint,
   }
 
   /* Phase 1: Reserve min_reserved of each class off the top.  This
-     guarantees the worst-case batch (64 accounts per transaction,
-     doubled to cover programdata, multiplied by max simultaneous
-     transactions) can execute fully in memory.  Each referenced account
-     reserves one slot in its own class plus one slot for its
-     programdata account, which may land in any class.  Worst case all
-     referenced accounts and all programdata accounts land in the same
-     class. */
+     guarantees the worst-case batch (96 accounts per transaction,
+     tripled to cover staging and programdata, multiplied by max
+     simultaneous transactions) can execute fully in memory.  Each
+     referenced account reserves one slot in its own class, one
+     staging slot, and one slot for its programdata account, which may
+     land in any class.  Worst case all referenced accounts, staging
+     slots and programdata accounts land in the same class. */
 
   ulong remaining = cache_footprint;
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {

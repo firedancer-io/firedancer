@@ -851,7 +851,7 @@ main( int     argc,
   FD_LOG_NOTICE(( "Using --random-iterations %lu", rand_iters ));
 
   FD_LOG_NOTICE(( "%lu", fd_rdisp_footprint( 65536UL, 2048UL, 0UL ) ));
-  FD_TEST( fd_rdisp_footprint( 65536UL, 2048UL, 0UL )==1119192064UL );
+  FD_TEST( fd_rdisp_footprint( 65536UL, 2048UL, 0UL )==1688388224UL );
 
   test_mainnet( block_file, exec_tiles, 20UL, 0UL, 1 );
 
@@ -1094,19 +1094,19 @@ main( int     argc,
 
   ulong txn_idxs[100];
 
-  /* Test transactions with the maximum 64 accounts */
+  /* Test transactions with the maximum FD_RDISP_MAX_ACCT_PER_TXN accounts */
   FD_TEST( 0==fd_rdisp_add_block( disp, tag( 0UL ), 1UL ) );
   FD_TEST( 0==fd_rdisp_add_block( disp, tag( 1UL ), FD_RDISP_UNSTAGED ) );
   FD_TEST( 0==fd_rdisp_add_block( disp, tag( 2UL ), FD_RDISP_UNSTAGED ) );
   for( ulong block_tag=0UL; block_tag<=2UL; block_tag++ ) {
     for( ulong i=0UL; i<depth; i++ ) {
-      ushort accts[64];
+      ushort accts[FD_RDISP_MAX_ACCT_PER_TXN];
       ushort acct_idx = 0;
-      for( ulong j=0UL; j<63UL; j++ ) {
+      for( ulong j=0UL; j<FD_RDISP_MAX_ACCT_PER_TXN-1UL; j++ ) {
         acct_idx += (ushort)(fd_rng_ushort_roll( rng, 5 ) + 1); /* no duplicate accounts possible */
         accts[j] = (ushort)((ulong)acct_idx | (((i|j)&1UL)<<15));
       }
-      add_txn2( disp, rng, tag( block_tag ), accts, 63UL ); /* fee payer added */
+      add_txn2( disp, rng, tag( block_tag ), accts, FD_RDISP_MAX_ACCT_PER_TXN-1UL ); /* fee payer added */
     }
     fd_rdisp_verify( disp, verify_scratch );
 

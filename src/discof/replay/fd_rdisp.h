@@ -2,6 +2,7 @@
 #define HEADER_fd_src_discof_replay_fd_rdisp_h
 
 #include "../../disco/fd_disco_base.h"
+#include "../../flamenco/runtime/fd_runtime_const.h"
 
 /* fd_rdisp defines methods for building a DAG (directed acyclic graph)
    of transactions, executing them in the appropriate order with the
@@ -181,11 +182,8 @@
 #define FD_RDISP_UNSTAGED         ULONG_MAX
 #define FD_RDISP_MAX_ACCT_PER_TXN FD_TXN_ACCT_ADDR_MAX
 
-/* 62,500,000 CUs gets 3137 transactions with 64 writers and one with 34
-   writers for a total of 200,802.  Then we add 8k for inflation
-   rewards, 10 for sysvars, 4000 for vote accounts, and a bit of
-   padding. */
-#define FD_RDISP_MAX_WRITERS_PER_BLOCK 217354UL
+/* The distinct writable accounts a block can touch. */
+#define FD_RDISP_MAX_WRITERS_PER_BLOCK (FD_RUNTIME_MAX_ACC_WRITES_PER_SLOT)
 
 #define FD_RDISP_LTHASH_PSEUDO_TXN 0x80000000UL
 
