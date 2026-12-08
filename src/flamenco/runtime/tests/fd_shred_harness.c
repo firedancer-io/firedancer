@@ -414,7 +414,7 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
        shreds (some may be rebuilt) and its completion. */
     fd_shred_completed_fec_t * rec        = rec_of[ n ]==ULONG_MAX ? NULL : &completed[ rec_of[ n ] ];
     int                        bad_header = 0;
-    if( rec && rec->chained && (ulong)rec->fec_set_idx+rec->num_data_shreds<=fec_blk_max*FD_FEC_SHRED_CNT ) {
+    if( rec && (ulong)rec->fec_set_idx+rec->num_data_shreds<=fec_blk_max*FD_FEC_SHRED_CNT ) {
       fd_shred_t const * shred = NULL;
       int                ok    = 0;
       for( ulong i=0UL; i<rec->num_data_shreds; i++ ) {
