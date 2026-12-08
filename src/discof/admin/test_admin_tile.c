@@ -10,6 +10,7 @@ static fd_keyswitch_t      sign  [ TEST_SIGN_CNT ];
 static void
 setup( void ) {
   memset( &ctx, 0, sizeof(ctx) );
+  ctx.shred_dest_slot_idx = ULONG_MAX;
   ctx.voter_av_keyswitch  = fd_keyswitch_join( fd_keyswitch_new( voter,  FD_KEYSWITCH_STATE_UNLOCKED ) );
   FD_TEST( ctx.voter_av_keyswitch );
   for( ulong i=0UL; i<TEST_SIGN_CNT; i++ ) {
@@ -264,7 +265,7 @@ test_add_authorized_voter_failover_identity( void ) {
   ulong  polled_slot = ULONG_MAX;
   void * polled      = NULL;
   ulong  polled_sz   = 0UL;
-  for( ulong i=0UL; i<FD_ADMINCTL_SLOT_CNT && cmd_id==FD_ADMINCTL_CMD_IDLE; i++ ) cmd_id = fd_adminctl_poll( ctx.adminctl, &polled_slot, &polled, &polled_sz );
+  for( ulong i=0UL; i<FD_ADMINCTL_SLOT_CNT && cmd_id==FD_ADMINCTL_CMD_IDLE; i++ ) cmd_id = fd_adminctl_poll( ctx.adminctl, FD_ADMINCTL_CMD_IDLE, &polled_slot, &polled, &polled_sz );
   FD_TEST( cmd_id==FD_ADMINCTL_CMD_ADD_AUTH_VOTER && polled_slot==slot_idx && polled_sz==sizeof(req) );
   add_authorized_voter( &ctx, slot_idx, polled, polled_sz );
   FD_TEST( fd_adminctl_wait( ctx.adminctl, slot_idx )==FD_ADD_AUTHORIZED_VOTER_RESULT_FAILOVER_IDENTITY );
@@ -396,7 +397,7 @@ test_failover_identity( void ) {
   ulong  poll_idx;
   void * data;
   ulong  data_sz;
-  FD_TEST( fd_adminctl_poll( ctx.adminctl, &poll_idx, &data, &data_sz )==FD_ADMINCTL_CMD_FAILOVER_PROMOTE );
+  FD_TEST( fd_adminctl_poll( ctx.adminctl, FD_ADMINCTL_CMD_IDLE, &poll_idx, &data, &data_sz )==FD_ADMINCTL_CMD_FAILOVER_PROMOTE );
   failover_request( &ctx, bus_stem, poll_idx, FD_ADMINCTL_CMD_FAILOVER_PROMOTE, data, data_sz );
   FD_TEST( bus_seq==1UL );
   FD_TEST( fd_adminctl_wait( ctx.adminctl, slot_idx )==FD_FAILOVER_CONTROL_RESULT_BUSY );
@@ -443,6 +444,147 @@ test_failover_identity( void ) {
   ctx.topo = NULL;
 }
 
+static ulong
+submit_shred_destination( fd_adminctl_add_shred_dest_t const * req,
+                          ulong                                sz ) {
+  void * payload;
+  ulong  payload_max;
+  ulong  slot_idx = fd_adminctl_reserve( ctx.adminctl, &payload, &payload_max );
+  FD_TEST( slot_idx!=ULONG_MAX && sz<=payload_max );
+  fd_memcpy( payload, req, sz );
+  fd_adminctl_publish( ctx.adminctl, slot_idx, FD_ADMINCTL_CMD_ADD_SHRED_DEST, sz );
+  return slot_idx;
+}
+
+static void
+poll_admin( int expect_busy,
+            int expect_poll_in ) {
+  int poll_in = 1;
+  int busy    = 0;
+  after_credit( &ctx, bus_stem, &poll_in, &busy );
+  FD_TEST( busy==expect_busy && poll_in==expect_poll_in );
+}
+
+static void
+check_shred_dest_event( fd_event_admin_command_t const * event,
+                        int                              result,
+                        char const *                     custom_result,
+                        char const *                     args_json ) {
+  FD_TEST( event->type==FD_EVENT_ADMIN_COMMAND_TYPE_ADD_SHRED_DESTINATION && event->result==result );
+  FD_TEST( event->custom_result_len==strlen( custom_result ) && !memcmp( event->custom_result, custom_result, event->custom_result_len ) );
+  FD_TEST( event->args_json_len==strlen( args_json ) && !memcmp( event->args_json, args_json, event->args_json_len ) );
+  FD_TEST( event->start_time && event->start_time<=event->end_time );
+}
+
+static void
+test_add_shred_destination( void ) {
+  setup();
+  bus_setup( 8UL );
+  ctx.adminctl             = fd_adminctl_join( fd_adminctl_new( adminctl_mem ) );
+  ctx.failov_in_idx        = ULONG_MAX;
+  ctx.failover_slot_idx    = ULONG_MAX;
+  ctx.snap_create_slot_idx = ULONG_MAX;
+  ctx.shred_cnt            = 2UL;
+  FD_TEST( ctx.adminctl );
+
+  static fd_frag_meta_t           event_mcache[ 128 ] __attribute__((aligned(128)));
+  static fd_event_admin_command_t event               __attribute__((aligned(128)));
+  ulong               event_seq = 0UL;
+  fd_event_reporter_t reporter  = { .mcache=event_mcache, .depth=128UL, .seq_store=&event_seq,
+                                    .mem=fd_type_pun( &event ), .mtu=sizeof(event) };
+  fd_event_tl = &reporter;
+
+  fd_adminctl_add_shred_dest_t req = {
+    .version = FD_ADMINCTL_ADD_SHRED_DEST_PAYLOAD_VERSION,
+    .ip4     = 0x0100007fU,
+    .port    = 8000,
+    .type    = FD_ADMINCTL_SHRED_DEST_TYPE_RETRANSMIT | FD_ADMINCTL_SHRED_DEST_TYPE_LEADER,
+  };
+  ulong slot_idx = submit_shred_destination( &req, sizeof(req) );
+  poll_admin( 1, 0 );
+  ulong submitted = (ulong)fd_log_wallclock();
+  FD_TEST( !event_seq && bus_seq==1UL && ctx.shred_dest_slot_idx==slot_idx && ctx.shred_dest_ack_cnt==0UL );
+  FD_TEST( bus_mcache[ 0 ].sig==fd_adminctl_shred_dest_sig( req.ip4, req.port, req.type ) && !bus_mcache[ 0 ].chunk && !bus_mcache[ 0 ].sz );
+
+  fd_adminctl_add_shred_dest_t other = req;
+  other.port = 9000;
+  other.type = FD_ADMINCTL_SHRED_DEST_TYPE_LEADER;
+  ulong other_slot = submit_shred_destination( &other, sizeof(other) );
+  req.type = FD_ADMINCTL_SHRED_DEST_TYPE_RETRANSMIT;
+  ulong third_slot = submit_shred_destination( &req, sizeof(req) );
+
+  /* The two queued adds do not block get-identity in the last slot. */
+  void * payload;
+  ulong  payload_max;
+  ulong  id_slot = fd_adminctl_reserve( ctx.adminctl, &payload, &payload_max );
+  fd_adminctl_get_identity_req_t id_req = { .version=FD_ADMINCTL_GET_IDENTITY_PAYLOAD_VERSION };
+  FD_TEST( id_slot!=ULONG_MAX && payload_max>=sizeof(id_req) );
+  fd_memcpy( payload, &id_req, sizeof(id_req) );
+  fd_adminctl_publish( ctx.adminctl, id_slot, FD_ADMINCTL_CMD_GET_IDENTITY, sizeof(id_req) );
+  FD_TEST( fd_adminctl_reserve( ctx.adminctl, &payload, &payload_max )==ULONG_MAX );
+  poll_admin( 1, 1 );
+  FD_TEST( event_seq==1UL && event.type==FD_EVENT_ADMIN_COMMAND_TYPE_GET_IDENTITY && bus_seq==1UL );
+  FD_TEST( fd_adminctl_wait( ctx.adminctl, id_slot )==FD_ADMINCTL_RESULT_SUCCESS );
+
+  /* One ack is not enough to dispatch another add. */
+  during_frag( &ctx, 2UL, 0UL, FD_ADMINCTL_RESULT_SUCCESS, 0UL, 0UL, 0UL );
+  ctx.idle_poll_ticks = 10L;
+  poll_admin( 0, 1 );
+  FD_TEST( bus_seq==1UL && event_seq==1UL && ctx.shred_dest_slot_idx==slot_idx && ctx.shred_dest_ack_cnt==1UL );
+  ulong last_ack = (ulong)fd_log_wallclock();
+  during_frag( &ctx, 1UL, 0UL, FD_ADMINCTL_RESULT_SUCCESS, 0UL, 0UL, 0UL );
+  FD_TEST( ctx.shred_dest_slot_idx==ULONG_MAX );
+  FD_TEST( fd_adminctl_wait( ctx.adminctl, slot_idx )==FD_ADMINCTL_RESULT_SUCCESS );
+  FD_TEST( event_seq==2UL && event.start_time<=submitted && event.end_time>=last_ack );
+  FD_TEST( event.payload_size==sizeof(req) && event.has_payload_version && event.payload_version==req.version );
+  check_shred_dest_event( &event, FD_EVENT_ADMIN_COMMAND_RESULT_SUCCESS, "", "{\"destination\":\"127.0.0.1:8000\",\"retransmit\":true,\"leader\":true}" );
+
+  /* Dispatch the queued add without waiting for the idle poll deadline.
+     A full result from one tile belongs to this caller only. */
+  poll_admin( 1, 0 );
+  FD_TEST( bus_seq==2UL && bus_mcache[ 1 ].sig==fd_adminctl_shred_dest_sig( other.ip4, other.port, other.type ) && !bus_mcache[ 1 ].chunk && !bus_mcache[ 1 ].sz );
+  during_frag( &ctx, 2UL, 1UL, FD_ADD_SHRED_DEST_RESULT_FULL, 0UL, 0UL, 0UL );
+  FD_TEST( event_seq==2UL && ctx.shred_dest_slot_idx==other_slot && ctx.shred_dest_ack_cnt==1UL );
+  during_frag( &ctx, 1UL, 1UL, FD_ADMINCTL_RESULT_SUCCESS, 0UL, 0UL, 0UL );
+  FD_TEST( fd_adminctl_wait( ctx.adminctl, other_slot )==FD_ADD_SHRED_DEST_RESULT_FULL );
+  FD_TEST( event_seq==3UL );
+  check_shred_dest_event( &event, FD_EVENT_ADMIN_COMMAND_RESULT_CUSTOM, "full", "{\"destination\":\"127.0.0.1:9000\",\"retransmit\":false,\"leader\":true}" );
+
+  poll_admin( 1, 0 );
+  FD_TEST( bus_seq==3UL && bus_mcache[ 2 ].sig==fd_adminctl_shred_dest_sig( req.ip4, req.port, req.type ) && ctx.shred_dest_slot_idx==third_slot );
+  during_frag( &ctx, 1UL, 2UL, FD_ADMINCTL_RESULT_SUCCESS, 0UL, 0UL, 0UL );
+  during_frag( &ctx, 2UL, 2UL, FD_ADMINCTL_RESULT_SUCCESS, 0UL, 0UL, 0UL );
+  FD_TEST( event_seq==4UL && fd_adminctl_wait( ctx.adminctl, third_slot )==FD_ADMINCTL_RESULT_SUCCESS );
+  check_shred_dest_event( &event, FD_EVENT_ADMIN_COMMAND_RESULT_SUCCESS, "", "{\"destination\":\"127.0.0.1:8000\",\"retransmit\":true,\"leader\":false}" );
+
+  ctx.idle_poll_ticks = 0L;
+  ulong seq = event_seq;
+  slot_idx = submit_shred_destination( &req, 4UL );
+  poll_admin( 1, 0 );
+  FD_TEST( fd_adminctl_wait( ctx.adminctl, slot_idx )==FD_ADMINCTL_RESULT_ABI_SIZE_MISMATCH );
+  FD_TEST( event_seq==seq+1UL && event.payload_size==4UL && !event.has_payload_version );
+  check_shred_dest_event( &event, FD_EVENT_ADMIN_COMMAND_RESULT_ABI_SIZE_MISMATCH, "", "{}" );
+  slot_idx = submit_shred_destination( &req, sizeof(ulong) );
+  poll_admin( 1, 0 );
+  FD_TEST( fd_adminctl_wait( ctx.adminctl, slot_idx )==FD_ADMINCTL_RESULT_ABI_SIZE_MISMATCH );
+  FD_TEST( event_seq==seq+2UL && event.payload_size==sizeof(ulong) && event.has_payload_version && event.payload_version==req.version );
+  check_shred_dest_event( &event, FD_EVENT_ADMIN_COMMAND_RESULT_ABI_SIZE_MISMATCH, "", "{}" );
+  req.version++;
+  slot_idx = submit_shred_destination( &req, sizeof(req) );
+  poll_admin( 1, 0 );
+  FD_TEST( fd_adminctl_wait( ctx.adminctl, slot_idx )==FD_ADMINCTL_RESULT_ABI_VERSION_MISMATCH );
+  FD_TEST( event_seq==seq+3UL && event.payload_size==sizeof(req) && event.has_payload_version && event.payload_version==req.version );
+  check_shred_dest_event( &event, FD_EVENT_ADMIN_COMMAND_RESULT_ABI_VERSION_MISMATCH, "", "{}" );
+  req.version   = FD_ADMINCTL_ADD_SHRED_DEST_PAYLOAD_VERSION;
+  ctx.shred_cnt = 0UL;
+  slot_idx = submit_shred_destination( &req, sizeof(req) );
+  poll_admin( 1, 0 );
+  FD_TEST( fd_adminctl_wait( ctx.adminctl, slot_idx )==FD_ADMINCTL_RESULT_UNSUPPORTED );
+  FD_TEST( bus_seq==3UL && event_seq==seq+4UL );
+  check_shred_dest_event( &event, FD_EVENT_ADMIN_COMMAND_RESULT_UNSUPPORTED, "", "{\"destination\":\"127.0.0.1:8000\",\"retransmit\":true,\"leader\":false}" );
+  fd_event_tl = NULL;
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -452,6 +594,7 @@ main( int     argc,
   test_add_authorized_voter_failover_identity();
   test_remove_all_authorized_voters();
   test_set_identity();
+  test_add_shred_destination();
   test_failover_command( FD_ADMINCTL_CMD_FAILOVER_PROMOTE, FD_ADMINCTL_FAILOVER_CMD_HANDOFF, 0UL, FD_EVENT_ADMIN_COMMAND_TYPE_FAILOVER_PROMOTE );
   test_failover_command( FD_ADMINCTL_CMD_FAILOVER_PROMOTE, FD_ADMINCTL_FAILOVER_CMD_PROMOTE,
                          FD_ADMINCTL_FAILOVER_FLAG_YES|FD_ADMINCTL_FAILOVER_FLAG_TAKEOVER|FD_ADMINCTL_FAILOVER_FLAG_FORCE, FD_EVENT_ADMIN_COMMAND_TYPE_FAILOVER_PROMOTE );

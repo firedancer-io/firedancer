@@ -178,6 +178,35 @@ $ firedancer shred-version
 50093
 ```
 
+## `add-shred-destination`
+Sends a copy of shreds to a UDP receiver without changing normal Turbine
+forwarding. Use `--type leader` for shreds this validator produces as
+leader, or `--type retransmit` for shreds it forwards for other leaders.
+By default (`--type both`), the validator sends both kinds. On success,
+the command logs a notice to `stderr`:
+
+<<< @/snippets/commands/add-shred-destination.ansi [bash]
+
+| Arguments | Description |
+|-----------|-------------|
+| `<host:port>` | Receiver's IPv4 address or hostname and UDP port. The command resolves the hostname once when it is run, selecting the first IP address, and does not refresh it. |
+| `--type <type>` | `leader` for shreds produced locally, `retransmit` for shreds relayed from other leaders, or `both` (default). |
+| `--name <name>` | Select a validator by name if more than one is running on this host. |
+| `--config <path>` | Use the running validator's configuration file instead of discovering the instance automatically. |
+
+The command succeeds once the validator is configured to forward the
+requested shreds to the specified address. The validator can support up
+to 32 destinations for leader shreds and 32 for retransmitted shreds;
+this includes destinations from the configuration file and ones added
+via this command.
+
+This command does not edit the configuration file, and the added shred
+destinations will be lost across restarts. To keep the receiver
+across restarts, add its address and port to `additional_shred_destinations_leader`,
+`additional_shred_destinations_retransmit`, or both. See
+[Additional shred destinations](/guide/networking#additional-shred-destinations)
+for a configuration example.
+
 ## `metrics`
 Prints the current validator metrics to stdout.  Metrics can typically
 be accessed via HTTP when the `metric` tile is enabled, but the

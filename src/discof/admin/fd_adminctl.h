@@ -38,6 +38,7 @@
 #define FD_ADMINCTL_CMD_REMOVE_ALL_AUTH_VOTERS (4UL)
 #define FD_ADMINCTL_CMD_SNAP_CREATE            (5UL)
 #define FD_ADMINCTL_CMD_FAILOVER_PROMOTE       (6UL)
+#define FD_ADMINCTL_CMD_ADD_SHRED_DEST         (7UL)
 
 #define FD_ADMINCTL_ALIGN       (8UL)
 #define FD_ADMINCTL_PAYLOAD_MAX (32768UL)
@@ -89,6 +90,8 @@
 #define FD_FAILOVER_CONTROL_RESULT_ALREADY_HOLDS     (0x4011UL)
 #define FD_FAILOVER_CONTROL_RESULT_HANDED_OFF        (0x4012UL)
 
+#define FD_ADD_SHRED_DEST_RESULT_FULL (0x5002UL)
+
 struct fd_adminctl_add_auth_voter_v1 {
   ulong version; /* ==FD_ADMINCTL_ADD_AUTH_VOTER_PAYLOAD_VERSION */
   uchar keypair[ 64UL ];
@@ -131,6 +134,30 @@ struct fd_adminctl_remove_all_auth_voters_v1 {
 };
 typedef struct fd_adminctl_remove_all_auth_voters_v1 fd_adminctl_remove_all_auth_voters_t;
 #define FD_ADMINCTL_REMOVE_ALL_AUTH_VOTERS_PAYLOAD_VERSION (1UL)
+
+#define FD_ADMINCTL_SHRED_DEST_TYPE_RETRANSMIT (1UL)
+#define FD_ADMINCTL_SHRED_DEST_TYPE_LEADER     (2UL)
+
+FD_FN_CONST static inline ulong
+fd_adminctl_shred_dest_sig( uint   ip4,
+                            ushort port,
+                            ulong  type ) {
+  return ((ulong)ip4) | ((ulong)port << 32) | ((type & 0xFFFFUL) << 48);
+}
+
+FD_FN_CONST static inline uint   fd_adminctl_shred_dest_sig_ip4 ( ulong sig ) { return (uint)  (sig & 0xFFFFFFFFUL); }
+FD_FN_CONST static inline ushort fd_adminctl_shred_dest_sig_port( ulong sig ) { return (ushort)((sig >> 32) & 0xFFFFUL); }
+FD_FN_CONST static inline ulong  fd_adminctl_shred_dest_sig_type( ulong sig ) { return (sig >> 48); }
+
+struct fd_adminctl_add_shred_dest_v1 {
+  ulong  version; /* ==FD_ADMINCTL_ADD_SHRED_DEST_PAYLOAD_VERSION */
+  uint   ip4;     /* network byte order */
+  ushort port;    /* host byte order */
+  ulong  type;    /* bitmask of FD_ADMINCTL_SHRED_DEST_TYPE_* */
+};
+typedef struct fd_adminctl_add_shred_dest_v1 fd_adminctl_add_shred_dest_t;
+#define FD_ADMINCTL_ADD_SHRED_DEST_PAYLOAD_VERSION (1UL)
+FD_STATIC_ASSERT( sizeof(fd_adminctl_add_shred_dest_t)==24UL, add_shred_dest_v1_layout );
 
 /* Failover commands, forwarded to the failover tile. */
 #define FD_ADMINCTL_FAILOVER_CMD_HANDOFF   (0UL)
@@ -256,16 +283,15 @@ fd_adminctl_wait_response( fd_adminctl_t * adminctl,
                            ulong           resp_max,
                            ulong *         resp_sz_out );
 
-/* fd_adminctl_poll checks a command slot at a time and returns the
-   command id and payload if a command is available.  The command is now
-   ready to be processed by the app process.  If no command is
-   available, the function returns FD_ADMINCTL_CMD_IDLE.  Under the
-   hood, it checks one slot at a time and advances the poll cursor.
-   This function should be called repeatedly by only the main app
-   process. */
+/* fd_adminctl_poll checks one slot and advances the poll cursor.  If a
+   pending command is found in the polled slot, it is claimed for
+   processing and its ID is returned to the caller.  The caller can
+   set skip_cmd to a specific command ID to leave matching commands
+   pending for a later poll.  Only the main app process should poll. */
 
 ulong
 fd_adminctl_poll( fd_adminctl_t * adminctl,
+                  ulong           skip_cmd,
                   ulong *         slot_id_out,
                   void **         payload_out,
                   ulong *         payload_sz_out );
