@@ -151,7 +151,6 @@ scratch_footprint( fd_topo_tile_t const * tile ) {
   l = FD_LAYOUT_APPEND( l, alignof(fd_reception_stats_t),       sizeof(fd_reception_stats_t)*tile->replay.max_live_slots );
   l = FD_LAYOUT_APPEND( l, fd_sched_align(),                    fd_sched_footprint( tile->replay.sched_depth, tile->replay.max_live_slots, tile->replay.max_shreds_per_block, tile->replay.max_txn_per_slot ) );
   l = FD_LAYOUT_APPEND( l, alignof(fd_pubkey_t),                FD_SCHED_LTHASH_START_WRITES_MAX*sizeof(fd_pubkey_t) );
-  l = FD_LAYOUT_APPEND( l, fd_vote_tracker_align(),             fd_vote_tracker_footprint() );
   l = FD_LAYOUT_APPEND( l, fd_capture_ctx_align(),              fd_capture_ctx_footprint() );
   l = FD_LAYOUT_APPEND( l, alignof(fd_dump_proto_ctx_t),        sizeof(fd_dump_proto_ctx_t) );
   l = FD_LAYOUT_APPEND( l, alignof(fd_event_block_completed_t), sizeof(fd_event_block_completed_t) );
@@ -1521,10 +1520,6 @@ maybe_switch_identity( fd_replay_tile_t * ctx ) {
 
   ctx->next_leader_query_start = ULONG_MAX;
 
-  ctx->identity_vote_rooted = 0;
-  ctx->identity_idx++;
-  fd_vote_tracker_reset( ctx->vote_tracker );
-
   /* Save the current sequence so the voter knows what sequence to
      consume up to. */
   ctx->keyswitch->result = fd_mcache_seq_query( ctx->slot_out_seq );
@@ -2418,10 +2413,6 @@ boot_genesis( fd_replay_tile_t *        ctx,
      genesis certificate certifies slot 0 with a zero block id. */
   fd_memset( &ctx->initial_block_id, 0, sizeof(fd_hash_t) );
 
-  /* Bootstrapping: no vote can root before we lead, so treat it as
-     rooted. */
-  ctx->identity_vote_rooted = 1;
-
   ctx->caught_up = 1;
   FD_MGAUGE_SET( REPLAY, IS_CAUGHT_UP, 1UL );
   metrics_trigger( ctx, FD_METRICS_SAMPLE_REASON_CAUGHT_UP, 0UL );
@@ -3280,11 +3271,6 @@ try_advance_published_root( fd_replay_tile_t *  ctx,
   ulong published_root_block_height = published_root_bank->f.block_height;
   ulong consensus_root_block_height = target_bank->f.block_height;
 
-  /* Track whether the identity vote landed on a bank being rooted. */
-  if( FD_UNLIKELY( !ctx->identity_vote_rooted ) ) {
-    if( target_bank->f.identity_vote_idx==ctx->identity_idx ) ctx->identity_vote_rooted = 1;
-  }
-
   ulong advanceable_root_idx = ULONG_MAX;
   if( FD_UNLIKELY( !fd_banks_advance_root_prepare( ctx->banks, target_bank->idx, &advanceable_root_idx ) ) ) {
     ctx->metrics.storage_root_behind++;
@@ -3529,18 +3515,6 @@ process_exec_task_done( fd_replay_tile_t *          ctx,
       ulong max_compute_units = fd_cost_tracker_store_peek( fd_bank_cost_tracker( bank ), bank->cost_tracker_fork_id )->block_cost_limit;
       fd_cost_tracker_store_unpin( fd_bank_cost_tracker( bank ), bank->cost_tracker_fork_id );
 
-      if( FD_UNLIKELY( !ctx->identity_vote_rooted ) ) {
-        /* Query the txn signature against vote_tracker (never
-           populated, see identity_vote_rooted).  On a hit, mark our own
-           vote as landed in the bank. */
-        fd_txn_p_t * txn_p = fd_sched_get_txn( ctx->sched, txn_idx );
-
-        fd_signature_t sig = FD_LOAD( fd_signature_t, txn_p->payload+TXN( txn_p )->signature_off );
-        fd_pubkey_t * identity_pubkey_out = NULL;
-        if( fd_vote_tracker_query_sig( ctx->vote_tracker, &sig, &identity_pubkey_out ) && fd_pubkey_eq( identity_pubkey_out, ctx->identity_pubkey ) ) {
-          bank->f.identity_vote_idx = ctx->identity_idx;
-        }
-      }
       if( FD_UNLIKELY( !msg->txn_exec->is_committable && bank->state!=FD_BANK_STATE_DEAD) ) {
         /* Every transaction in a valid block has to execute.
            Otherwise, we should mark the block as dead.  Non-committable
@@ -4449,7 +4423,6 @@ privileged_init( fd_topo_t const *      topo,
   if( FD_UNLIKELY( !strcmp( tile->replay.identity_key_path, "" ) ) ) FD_LOG_ERR(( "identity_key_path not set" ));
 
   ctx->identity_pubkey[ 0 ] = *(fd_pubkey_t const *)fd_type_pun_const( fd_keyload_load( tile->replay.identity_key_path, /* pubkey only: */ 1 ) );
-  ctx->identity_idx         = 0UL;
   ctx->voter_rank_cached    = 0;
   ctx->identity_dirty       = 0;
 
@@ -4480,7 +4453,6 @@ privileged_init( fd_topo_t const *      topo,
 
   FD_TEST( fd_rng_secure( &ctx->rng_seed,             sizeof(ctx->rng_seed) ) );
   FD_TEST( fd_rng_secure( &ctx->blockhash_seed,       sizeof(ulong) )         );
-  FD_TEST( fd_rng_secure( &ctx->vote_tracker_seed,    sizeof(ulong) )         );
   FD_TEST( fd_rng_secure( &ctx->block_id_map_seed,    sizeof(ulong) )         );
   FD_TEST( fd_rng_secure( &ctx->bhm_map_seed,         sizeof(ulong) )         );
   FD_TEST( fd_rng_secure( &ctx->initial_block_id,     sizeof(fd_hash_t) )     );
@@ -4526,7 +4498,6 @@ unprivileged_init( fd_topo_t const *      topo,
   void * recp_stats_mem     = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_reception_stats_t),       sizeof(fd_reception_stats_t)*tile->replay.max_live_slots );
   void * sched_mem          = FD_SCRATCH_ALLOC_APPEND( l, fd_sched_align(),                    fd_sched_footprint( tile->replay.sched_depth, tile->replay.max_live_slots, tile->replay.max_shreds_per_block, tile->replay.max_txn_per_slot ) );
   void * lthash_rec_keys    = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_pubkey_t),                FD_SCHED_LTHASH_START_WRITES_MAX*sizeof(fd_pubkey_t) );
-  void * vote_tracker_mem   = FD_SCRATCH_ALLOC_APPEND( l, fd_vote_tracker_align(),             fd_vote_tracker_footprint() );
   void * _capture_ctx       = FD_SCRATCH_ALLOC_APPEND( l, fd_capture_ctx_align(),              fd_capture_ctx_footprint() );
   void * dump_proto_ctx_mem = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_dump_proto_ctx_t),        sizeof(fd_dump_proto_ctx_t) );
   void * block_completed_ev = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_event_block_completed_t), sizeof(fd_event_block_completed_t) );
@@ -4714,11 +4685,6 @@ unprivileged_init( fd_topo_t const *      topo,
 
   ctx->footer_end            = footer_end_mem;
   ctx->rewards_in_flight_cnt = 0UL;
-
-  ctx->vote_tracker = fd_vote_tracker_join( fd_vote_tracker_new( vote_tracker_mem, ctx->vote_tracker_seed ) );
-  FD_TEST( ctx->vote_tracker );
-
-  ctx->identity_vote_rooted = 0;
 
   ctx->wfs_hash_is_zero = !memcmp( tile->replay.wait_for_supermajority_with_bank_hash.uc, ((fd_hash_t){0}).uc, sizeof(fd_hash_t) );
   ctx->wfs_enabled = fd_wfs_configured( tile->replay.wait_for_supermajority_at_slot,

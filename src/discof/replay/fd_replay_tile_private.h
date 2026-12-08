@@ -1,7 +1,6 @@
 #ifndef HEADER_fd_src_discof_replay_fd_replay_tile_private_h
 #define HEADER_fd_src_discof_replay_fd_replay_tile_private_h
 
-#include "fd_vote_tracker.h"
 #include "../../disco/fd_clock_tile.h"
 #include "../../disco/store/fd_store.h"
 #include "../../disco/bundle/fd_bundle_crank.h"
@@ -190,13 +189,6 @@ struct fd_replay_tile {
   int             store_disk_fd;
   fd_banks_t *    banks;
 
-  /* This flag is 1 If we have seen a vote signature that our node has
-     sent out get rooted at least one time.  The value is 0 otherwise.
-     Nothing gates on it and vote_tracker is never populated, so it
-     only becomes 1 on genesis boot.  Remnant of the TowerBFT
-     'has_new_vote_been_rooted' gate. */
-  int identity_vote_rooted;
-
   /* vote_account_staked is 1 if stake was delegated to our vote
      account in the current root epoch.  vote_account_inadmissible is 1
      while our staked vote account fails the admission ticket filter, or passes it but
@@ -241,9 +233,6 @@ struct fd_replay_tile {
 
   fd_replay_footer_end_t * footer_end;            /* Indexed by bank idx. */
   ulong                    rewards_in_flight_cnt; /* Reward slices out on exec tiles, over every bank. */
-
-  ulong                vote_tracker_seed;
-  fd_vote_tracker_t *  vote_tracker;
 
   uint has_genesis_hash:1;
   uint has_cluster_type:1;
@@ -536,7 +525,6 @@ struct fd_replay_tile {
   } leader_stats;
 
   fd_pubkey_t      identity_pubkey[1];
-  ulong            identity_idx;
   int              identity_dirty;
 
   int              has_vote_account;

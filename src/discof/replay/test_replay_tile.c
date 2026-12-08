@@ -570,7 +570,6 @@ setup_ctx( fd_replay_tile_t * ctx,
   ctx->wfs_complete = 1;
   ctx->is_leader    = 0;
   ctx->supports_leader = 1;
-  ctx->identity_vote_rooted = 1;
   ctx->highwater_leader_slot = ULONG_MAX;
   ctx->next_leader_slot      = ULONG_MAX;
   ctx->reset_slot            = 0UL;
@@ -3769,10 +3768,6 @@ test_identity_switch_quiesces_replay( fd_wksp_t * wksp ) {
   setup_ctx( ctx, wksp );
   memset( keyswitch, 0, sizeof(keyswitch) );
   FD_TEST( fd_node_info_box_join( fd_node_info_box_new( node_info ) ) );
-  void * vote_tracker_mem = fd_wksp_alloc_laddr( wksp, fd_vote_tracker_align(), fd_vote_tracker_footprint(), 1UL );
-  FD_TEST( vote_tracker_mem );
-  ctx->vote_tracker = fd_vote_tracker_join( fd_vote_tracker_new( vote_tracker_mem, 0UL ) );
-  FD_TEST( ctx->vote_tracker );
 
   fd_pubkey_t old_identity = { .ul = { 0x11UL } };
   fd_pubkey_t new_identity = { .ul = { 0x22UL } };
@@ -3842,10 +3837,6 @@ test_ag_set_identity_leader_slot( fd_wksp_t * wksp,
   static fd_keyswitch_t keyswitch[ 1 ];
   ctx->keyswitch = fd_keyswitch_join( fd_keyswitch_new( keyswitch, FD_KEYSWITCH_STATE_UNLOCKED ) );
   FD_TEST( ctx->keyswitch );
-  void * vote_tracker_mem = fd_wksp_alloc_laddr( wksp, fd_vote_tracker_align(), fd_vote_tracker_footprint(), 1UL );
-  FD_TEST( vote_tracker_mem );
-  ctx->vote_tracker = fd_vote_tracker_join( fd_vote_tracker_new( vote_tracker_mem, 42UL ) );
-  FD_TEST( ctx->vote_tracker );
   ctx->slot_out_seq   = fd_mcache_seq_laddr_const( test_stem_mcaches[ ctx->slot_out->idx   ] );
   fd_mcache_seq_update( fd_mcache_seq_laddr( test_stem_mcaches[ ctx->replay_out->idx ] ), 40UL );
   fd_mcache_seq_update( fd_mcache_seq_laddr( test_stem_mcaches[ ctx->slot_out->idx   ] ),  7UL );
@@ -3972,10 +3963,6 @@ test_ag_leader_abandon_on_root_past_leader_slot( fd_wksp_t * wksp ) {
   static fd_keyswitch_t keyswitch[ 1 ];
   ctx->keyswitch = fd_keyswitch_join( fd_keyswitch_new( keyswitch, FD_KEYSWITCH_STATE_UNLOCKED ) );
   FD_TEST( ctx->keyswitch );
-  void * vote_tracker_mem = fd_wksp_alloc_laddr( wksp, fd_vote_tracker_align(), fd_vote_tracker_footprint(), 1UL );
-  FD_TEST( vote_tracker_mem );
-  ctx->vote_tracker = fd_vote_tracker_join( fd_vote_tracker_new( vote_tracker_mem, 42UL ) );
-  FD_TEST( ctx->vote_tracker );
   ctx->slot_out_seq   = fd_mcache_seq_laddr_const( test_stem_mcaches[ ctx->slot_out->idx   ] );
 
   FD_TEST( try_become_leader( ctx, test_stem, FD_METRICS_SAMPLE_REASON_LEADER_START, 0UL ) );
