@@ -662,8 +662,8 @@ fd_accdb_snapshot_hide_parent( fd_accdb_t *       accdb,
    write or deletion.  A snapshot copy is ignored once the account has
    any of these: the stream's record, a rooted write or deletion.
 
-   replaced_slots[i] receives the slot of the account version that
-   account i superseded, ULONG_MAX if there was none.  Not meaningful
+   replaced_sizes[i] receives the data size of the account version
+   that account i superseded, 0 if there was none.  Not meaningful
    when -1 is returned. */
 
 #define FD_ACCDB_SNAPSHOT_WRITE_IGNORED        (0) /* a newer version existed, write dropped */
@@ -691,7 +691,7 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
                                ulong *             accounts_loaded,
                                ulong *             out_replaced_lamports,
                                ulong *             out_ignored_lamports,
-                               ulong *             replaced_slots,
+                               uint *              replaced_sizes,
                                uchar *             results );
 
 /* fd_accdb_background performs one unit of background work.

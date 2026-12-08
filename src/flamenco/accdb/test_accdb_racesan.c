@@ -458,11 +458,11 @@ fiber_snapshot_write_exec( void * _ctx ) {
   ulong replaced_lamports;
   ulong ignored_lamports;
   uchar results[1];
-  ulong replaced_slots[1];
+  uint  replaced_sizes[1];
   int err = fd_accdb_snapshot_write_batch( f->accdb, f->snapshot_write.fork_id, mode, 1UL, pks, slots, lamports,
                                            data_lens, executables, file_offsets,
                                            &ignored, &replaced, &loaded,
-                                           &replaced_lamports, &ignored_lamports, replaced_slots, results );
+                                           &replaced_lamports, &ignored_lamports, replaced_sizes, results );
   FD_TEST( !err );
 }
 

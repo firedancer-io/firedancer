@@ -3538,7 +3538,7 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
                                ulong *             accounts_loaded,
                                ulong *             out_replaced_lamports,
                                ulong *             out_ignored_lamports,
-                               ulong *             replaced_slots,
+                               uint *              replaced_sizes,
                                uchar *             results ) {
   FD_TEST( cnt>0UL && cnt<=FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX );
 
@@ -3698,7 +3698,7 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
 
     if( FD_UNLIKELY( skip ) ) {
       results[ i ] = FD_ACCDB_SNAPSHOT_WRITE_IGNORED;
-      replaced_slots[ i ] = ULONG_MAX;
+      replaced_sizes[ i ] = 0U;
       FD_COMPILER_MFENCE();
       FD_VOLATILE( accdb->acc_map[ hashes[ i ] ] ) = chain_head;
       if( FD_LIKELY( cidx==FD_ACCDB_ACC_CIDX_INVAL ) ) fd_accdb_shmem_bytes_freed( accdb->shmem, offset, entry_sz );
@@ -3715,7 +3715,7 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
     if( !prev || !prev->lamports ) results[ i ] = FD_ACCDB_SNAPSHOT_WRITE_LOADED;
     else if( cross_existing )      results[ i ] = FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS;
     else                           results[ i ] = FD_ACCDB_SNAPSHOT_WRITE_REPLACED;
-    replaced_slots[ i ] = prev && prev->lamports ? (ulong)prev->cache_idx : ULONG_MAX;
+    replaced_sizes[ i ] = prev ? FD_ACCDB_SIZE_DATA( prev->executable_size ) : 0U;
 
     if( FD_UNLIKELY( existing ) ) {
       accmeta = existing;
