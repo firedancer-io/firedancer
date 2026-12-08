@@ -1519,7 +1519,7 @@ writer_flush( fd_snapin_tile_t * ctx ) {
   ulong data_lens      [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
   ulong file_offsets   [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
   uchar results        [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
-  ulong replaced_slots [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
+  uint  replaced_sizes [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
   ulong buf_off     = 0UL;
   long  stake_ticks = 0L;
 
@@ -1551,7 +1551,7 @@ writer_flush( fd_snapin_tile_t * ctx ) {
                                                     slots, batch->lamports+batch_off,
                                                     data_lens, batch->executables+batch_off,
                                                     file_offsets, &accounts_ignored, &accounts_replaced,
-                                                    &accounts_loaded, &replaced_lamports, &ignored_lamports, replaced_slots, results ) ) ) {
+                                                    &accounts_loaded, &replaced_lamports, &ignored_lamports, replaced_sizes, results ) ) ) {
       long flush_end = fd_tickcount();
       flush_ticks[ FD_METRICS_ENUM_SNAPIN_FLUSH_REGIME_V_INDEX_INSERT_IDX     ] += (ulong)(flush_end-insert_start-stake_ticks);
       flush_ticks[ FD_METRICS_ENUM_SNAPIN_FLUSH_REGIME_V_STAKE_DELEGATION_IDX ] += (ulong)stake_ticks;
@@ -1580,7 +1580,7 @@ writer_flush( fd_snapin_tile_t * ctx ) {
       }
 
       int replacing_full_entry = results[ i ]==FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS;
-      if( FD_UNLIKELY( replacing_full_entry || results[ i ]==FD_ACCDB_SNAPSHOT_WRITE_REPLACED ) ) {
+      if( FD_UNLIKELY( ( replacing_full_entry || results[ i ]==FD_ACCDB_SNAPSHOT_WRITE_REPLACED ) && replaced_sizes[ i ]>=197U ) ) {
         stake_ticks -= fd_tickcount();
         fd_stake_delegations_fork_remove( ctx->stake_delegations, stake_fork, slots[ i ], pubkey, replacing_full_entry && !ctx->fast_boot.stream );
         stake_ticks += fd_tickcount();

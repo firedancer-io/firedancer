@@ -254,7 +254,7 @@ static test_sysvar_t test_slot_history;
 
 /* Outcome mock_accdb_snapshot_write_batch reports for every account. */
 static uchar test_write_result = FD_ACCDB_SNAPSHOT_WRITE_LOADED;
-static ulong test_write_replaced_slot = 1UL; /* reported for a REPLACED or REPLACED_CROSS result */
+static uint  test_write_replaced_size = 200U; /* reported for a REPLACED or REPLACED_CROSS result */
 static int   test_write_mode;
 
 /* The mocks above hide these prototypes; tests reach the real ones. */
@@ -403,7 +403,7 @@ mock_accdb_snapshot_write_batch( fd_accdb_t *                         accdb,
                                  ulong *                              accounts_loaded,
                                  ulong *                              out_replaced_lamports,
                                  ulong *                              out_ignored_lamports,
-                                 ulong *                              replaced_slots,
+                                 uint *                               replaced_sizes,
                                  uchar *                              results ) {
   (void)accdb;
   (void)fork_id;
@@ -415,7 +415,7 @@ mock_accdb_snapshot_write_batch( fd_accdb_t *                         accdb,
   (void)executables;
   (void)file_offsets;
   int replaced = test_write_result==FD_ACCDB_SNAPSHOT_WRITE_REPLACED || test_write_result==FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS;
-  for( ulong i=0UL; i<cnt; i++ ) replaced_slots[ i ] = replaced ? test_write_replaced_slot : ULONG_MAX;
+  for( ulong i=0UL; i<cnt; i++ ) replaced_sizes[ i ] = replaced ? test_write_replaced_size : 0U;
   *accounts_ignored      = 0UL;
   *accounts_replaced     = 0UL;
   *accounts_loaded       = cnt;
@@ -1760,13 +1760,18 @@ test_snoop_outcomes( fd_wksp_t * wksp ) {
   write_one( ctx, &acc_b, &fd_solana_system_program_id, 0UL, NULL, 0UL, 30UL, FD_ACCDB_SNAPSHOT_WRITE_LOADED );
   FD_TEST( !test_stake_delegations_contains( stake_delegations, &acc_b ) );
 
-  /* A slot 0 version replaced during the full is still a same-load
-     replacement: tombstoned. */
+  /* A replaced copy too small to hold a delegation: nothing.  From
+     197 bytes up, a legacy 4008 included: tombstoned. */
   fd_pubkey_t acc_e = { .ul = { 105UL } };
-  test_write_replaced_slot = 0UL;
+  test_write_replaced_size = 196U;
   write_one( ctx, &acc_e, &fd_solana_system_program_id, 0UL, NULL, 0UL, 31UL, FD_ACCDB_SNAPSHOT_WRITE_REPLACED );
-  FD_TEST( test_stake_delegations_find_copy( stake_delegations, &acc_e, d ) && !d->lamports && d->slot==31U );
-  test_write_replaced_slot = 1UL;
+  FD_TEST( !test_stake_delegations_contains( stake_delegations, &acc_e ) );
+  test_write_replaced_size = 197U;
+  write_one( ctx, &acc_e, &fd_solana_system_program_id, 0UL, NULL, 0UL, 32UL, FD_ACCDB_SNAPSHOT_WRITE_REPLACED );
+  FD_TEST( test_stake_delegations_find_copy( stake_delegations, &acc_e, d ) && !d->lamports && d->slot==32U );
+  test_write_replaced_size = 4008U;
+  write_one( ctx, &acc_e, &fd_solana_system_program_id, 0UL, NULL, 0UL, 33UL, FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS );
+  FD_TEST( test_stake_delegations_find_copy( stake_delegations, &acc_e, d ) && !d->lamports && d->slot==33U );
 
   /* The stream's record supersedes a snapshot copy that a snapshot
      tile may still hold: tombstoned whether present or not, at the
@@ -1775,6 +1780,10 @@ test_snoop_outcomes( fd_wksp_t * wksp ) {
   ctx->fast_boot.enabled = 1;
   ctx->fast_boot.stream  = 1;
   ctx->lead.bank_slot    = 45UL;
+  test_write_replaced_size = 165U; /* too small: nothing */
+  write_one( ctx, &acc_f, &fd_solana_system_program_id, 0UL, NULL, 0UL, 50UL, FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS );
+  FD_TEST( !test_stake_delegations_contains( stake_delegations, &acc_f ) );
+  test_write_replaced_size = 200U;
   write_one( ctx, &acc_f, &fd_solana_system_program_id, 0UL, NULL, 0UL, 50UL, FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS );
   FD_TEST( test_stake_delegations_find_copy( stake_delegations, &acc_f, d ) && !d->lamports && d->slot==45U );
   ctx->lead.bank_slot    = 0UL;
