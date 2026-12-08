@@ -4713,6 +4713,11 @@ main( int     argc,
   fd_wksp_t * wksp      = fd_wksp_new_anonymous( fd_cstr_to_shmem_page_sz( _page_sz ), page_cnt, fd_shmem_cpu_idx( numa_idx ), "wksp", 0UL );
   FD_TEST( wksp );
 
+  /* A forked child does not always see its parent's data in private
+     gigantic pages.  The tests that fork set up in normal pages. */
+  fd_wksp_t * fork_wksp = fd_wksp_new_anonymous( FD_SHMEM_NORMAL_PAGE_SZ, 1UL<<16, fd_shmem_cpu_idx( numa_idx ), "fork_wksp", 0UL );
+  FD_TEST( fork_wksp );
+
   static uchar metrics_scratch[ FD_METRICS_FOOTPRINT( 0UL ) ] __attribute__((aligned(FD_METRICS_ALIGN)));
   fd_metrics_register( (ulong *)fd_metrics_new( metrics_scratch, 0UL ) ); /* leader paths run metrics_write */
 
@@ -4727,8 +4732,8 @@ main( int     argc,
   test_wait_info_snapshot_intervals();
   test_wait_info_produced_incr_cnt( wksp );         fd_wksp_reset( wksp, 42U );
   test_snapshot_boot_bank_migration_slot( wksp );   fd_wksp_reset( wksp, 42U );
-  test_wfs_error_aborts( wksp );                    fd_wksp_reset( wksp, 42U );
-  test_wfs_bank_hash_mismatch( wksp );              fd_wksp_reset( wksp, 42U );
+  test_wfs_error_aborts( fork_wksp );               fd_wksp_reset( fork_wksp, 42U );
+  test_wfs_bank_hash_mismatch( fork_wksp );         fd_wksp_reset( fork_wksp, 42U );
   test_wfs_done_idempotency( wksp );                fd_wksp_reset( wksp, 42U );
   test_wfs_match_done_raced( wksp );                fd_wksp_reset( wksp, 42U );
   test_wfs_boot_publish_order( wksp );              fd_wksp_reset( wksp, 42U );
