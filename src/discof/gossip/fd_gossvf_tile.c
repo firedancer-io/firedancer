@@ -30,6 +30,58 @@
 
 #define ED25519_CACHE_ENT_CNT (4096UL)
 
+/* Messages are queued so their signatures are verified
+   FD_ED25519_VERIFIER_GROUP at a time from a ring of lanes, so a
+   message's signatures may span several groups.  Messages settle in
+   arrival order.  Only a flush verifies a partial group: when idle,
+   after BATCH_MAX_AGE_NS, or when the queue is full.  LANE_CNT is a
+   multiple of the group so a group never wraps. */
+
+#define BATCH_MAX_AGE_NS (1000000L)
+
+#define FD_GOSSVF_BATCH_LANE_CNT  FD_ULONG_ALIGN_UP( 2UL*FD_GOSSIP_MESSAGE_MAX_CRDS+FD_ED25519_VERIFIER_GROUP-2UL, FD_ED25519_VERIFIER_GROUP )
+#define FD_GOSSVF_BATCH_MSG_MAX   (16UL)
+#define FD_GOSSVF_BATCH_LANE_NULL (UCHAR_MAX) /* no lane */
+
+FD_STATIC_ASSERT( FD_GOSSVF_BATCH_LANE_CNT<FD_GOSSVF_BATCH_LANE_NULL, gossvf_batch_lane_null );
+
+struct fd_gossvf_batch_msg {
+  fd_gossip_message_t message[1];
+  uchar               frame    [ FD_NET_MTU ];
+  uchar               sign_data[ FD_NET_MTU ]; /* prune */
+  ulong               frame_sz;
+
+  uchar const *       payload;    /* in frame */
+  ulong               payload_sz;
+  ulong               tsorig;
+  fd_ip4_port_t       peer;
+  uchar               lane     [ FD_GOSSIP_MESSAGE_MAX_CRDS ]; /* per value, else [0] (prune: [0] and [1]) */
+  uchar               failed   [ FD_GOSSIP_MESSAGE_MAX_CRDS ];
+
+  ulong               lane_end;   /* one past its last lane */
+  long                enq_tick;
+};
+
+typedef struct fd_gossvf_batch_msg fd_gossvf_batch_msg_t;
+
+struct fd_gossvf_batch {
+  ulong head;          /* oldest queued slot */
+  ulong cnt;           /* queued messages */
+  ulong lane_head;     /* oldest live lane */
+  ulong lane_done;     /* first unverified lane */
+  ulong lane_tail;     /* next lane */
+
+  uchar const * lane_msg   [ FD_GOSSVF_BATCH_LANE_CNT ];
+  ulong         lane_msg_sz[ FD_GOSSVF_BATCH_LANE_CNT ];
+  uchar const * lane_sig   [ FD_GOSSVF_BATCH_LANE_CNT ];
+  uchar const * lane_pubkey[ FD_GOSSVF_BATCH_LANE_CNT ];
+  int           lane_result[ FD_GOSSVF_BATCH_LANE_CNT ];
+
+  fd_gossvf_batch_msg_t msg[ FD_GOSSVF_BATCH_MSG_MAX ]; /* ring */
+};
+
+typedef struct fd_gossvf_batch fd_gossvf_batch_t;
+
 struct peer {
   fd_pubkey_t pubkey;
 
@@ -168,12 +220,11 @@ struct fd_gossvf_tile_ctx {
     uchar         msg_buf[ FD_EPOCH_INFO_MAX_MSG_SZ ];
   } stake;
 
-  uchar payload[ FD_NET_MTU ];
-  fd_ip4_port_t peer;
-
   fd_gossip_ping_update_t _ping_update[1];
   fd_gossip_update_message_t _gossip_update[1];
-  fd_gossip_message_t _message[1];
+
+  fd_gossvf_batch_t batch[1];
+  long              batch_max_age_ticks;
 
   fd_clock_tile_t clock[1];
 
@@ -258,12 +309,6 @@ during_housekeeping( fd_gossvf_tile_ctx_t * ctx ) {
   if( FD_UNLIKELY( fd_clock_tile_recal_due( ctx->clock ) ) ) {
     fd_clock_tile_recal( ctx->clock );
   }
-
-  if( FD_UNLIKELY( fd_keyswitch_state_query( ctx->keyswitch )==FD_KEYSWITCH_STATE_SWITCH_PENDING ) ) {
-    memcpy( ctx->identity_pubkey->uc, ctx->keyswitch->bytes, 32UL );
-    ctx->instance_creation_wallclock_nanos = (long)ctx->keyswitch->param;
-    fd_keyswitch_state( ctx->keyswitch, FD_KEYSWITCH_STATE_COMPLETED );
-  }
 }
 
 static void
@@ -279,16 +324,6 @@ gui_bw_flush( fd_gossvf_tile_ctx_t * ctx,
 static inline long
 next_deadline( fd_gossvf_tile_ctx_t const * ctx ) {
   return fd_gui_gossip_bw_next_deadline( ctx->gui_bw );
-}
-
-static inline void
-before_credit( fd_gossvf_tile_ctx_t * ctx,
-               fd_stem_context_t *    stem,
-               int *                  charge_busy ) {
-  if( FD_UNLIKELY( fd_gui_gossip_bw_due( ctx->gui_bw, stem->now ) ) ) {
-    gui_bw_flush( ctx, stem );
-    *charge_busy = 1;
-  }
 }
 
 static inline void
@@ -317,6 +352,27 @@ before_frag( fd_gossvf_tile_ctx_t * ctx,
   }
 }
 
+static inline fd_gossvf_batch_msg_t *
+batch_next( fd_gossvf_batch_t * batch ) {
+  return batch->msg + (batch->head+batch->cnt)%FD_GOSSVF_BATCH_MSG_MAX;
+}
+
+static inline uchar
+batch_add_lane( fd_gossvf_batch_t * batch,
+                uchar const *       msg,
+                ulong               msg_sz,
+                uchar const *       sig,
+                uchar const *       pubkey ) {
+  FD_CHECK_CRIT( batch->lane_tail-batch->lane_head<FD_GOSSVF_BATCH_LANE_CNT, "gossvf batch lane overflow" );
+
+  ulong lane = (batch->lane_tail++)%FD_GOSSVF_BATCH_LANE_CNT;
+  batch->lane_msg   [ lane ] = msg;
+  batch->lane_msg_sz[ lane ] = msg_sz;
+  batch->lane_sig   [ lane ] = sig;
+  batch->lane_pubkey[ lane ] = pubkey;
+  return (uchar)lane;
+}
+
 static inline void
 during_frag( fd_gossvf_tile_ctx_t * ctx,
              ulong                  in_idx,
@@ -336,7 +392,7 @@ during_frag( fd_gossvf_tile_ctx_t * ctx,
     }
     case IN_KIND_NET: {
       uchar const * src = fd_net_rx_translate_frag( &ctx->net_in_bounds[ in_idx ], chunk, ctl, sz );
-      fd_memcpy( ctx->payload, src, sz );
+      fd_memcpy( batch_next( ctx->batch )->frame, src, sz );
       break;
     }
     case IN_KIND_EPOCH: {
@@ -380,10 +436,9 @@ handle_epoch( fd_gossvf_tile_ctx_t *      ctx,
   ctx->stake.count = stake_pool_used( ctx->stake.pool );
 }
 
-static int
-verify_prune( fd_gossip_prune_t const * view,
-              fd_ed25519_verifier_t *   verifier ) {
-  uchar sign_data[ FD_NET_MTU ];
+static ulong
+prune_sign_data( fd_gossip_prune_t const * view,
+                 uchar *                   sign_data ) {
   /* Agave serializes the prefix as a bincode length-prefixed &[u8]:
      8-byte LE u64 length (=18) followed by the 18 raw prefix bytes,
      totaling 26 bytes for the prefix portion. */
@@ -394,122 +449,73 @@ verify_prune( fd_gossip_prune_t const * view,
   fd_memcpy(       sign_data+66UL,                        view->prunes,                  view->prunes_len*32UL );
   fd_memcpy(       sign_data+66UL+view->prunes_len*32UL,  view->destination, 32UL );
   FD_STORE( ulong, sign_data+98UL+view->prunes_len*32UL,  view->wallclock );
-
-  ulong sign_data_len = 106UL+view->prunes_len*32UL;
-  int err = fd_ed25519_verifier_verify( verifier, sign_data, sign_data_len, view->signature, view->pubkey );
-  if( FD_UNLIKELY( err!=FD_ED25519_SUCCESS ) )
-    err = fd_ed25519_verifier_verify( verifier, sign_data+26UL, sign_data_len-26UL, view->signature, view->pubkey );
-
-  if( FD_LIKELY( err==FD_ED25519_SUCCESS ) ) return 0;
-  else                                       return FD_METRICS_ENUM_GOSSVF_MESSAGE_RESULT_V_DROPPED_PRUNE_SIGNATURE_IDX;
+  return 106UL+view->prunes_len*32UL;
 }
 
 static int
-verify_crds_value( fd_gossip_value_t const * value,
-                   uchar const *             value_bytes,
-                   ulong                     value_bytes_len,
-                   fd_ed25519_verifier_t *   verifier ) {
-  return fd_ed25519_verifier_verify( verifier,
-                                     value_bytes+64UL,     /* signable data begins after signature */
-                                     value_bytes_len-64UL, /* signable data length */
-                                     value->signature,
-                                     value->origin );
+verify_crds( fd_gossvf_tile_ctx_t *  ctx,
+             fd_gossvf_batch_msg_t * slot,
+             fd_gossip_value_t *     values,
+             ulong *                 _values_len,
+             ulong                   sig_idx,
+             int                     drop_idx ) {
+  uchar * failed     = slot->failed;
+  ulong   values_len = *_values_len;
+  ulong   i          = 0UL;
+  while( i<values_len ) {
+    ulong dedup_tag = fd_siphash13_hash( slot->payload+values[ i ].offset, values[ i ].length, ctx->dedup_key[ 0 ], ctx->dedup_key[ 1 ] );
+    dedup_tag = fd_ulong_if( dedup_tag==FD_TCACHE_TAG_NULL, 1UL, dedup_tag );
+    int ha_dup = 0;
+    FD_FN_UNUSED ulong tcache_map_idx = 0; /* ignored */
+    FD_TCACHE_QUERY( ha_dup, tcache_map_idx, ctx->tcache.map, ctx->tcache.map_cnt, dedup_tag );
+    if( ha_dup || slot->lane[ i ]==FD_GOSSVF_BATCH_LANE_NULL ) { /* no lane: a duplicate when queued */
+      if( FD_LIKELY( !failed[ i ] ) ) failed[ i ] = FD_GOSSIP_FAILED_DUPLICATE;
+      i++;
+      continue;
+    }
+
+    if( FD_UNLIKELY( ctx->batch->lane_result[ slot->lane[ i ] ]!=FD_ED25519_SUCCESS ) ) {
+      if( FD_LIKELY( !failed[ i ] ) ) {
+        ctx->metrics.crds_rx[ sig_idx ]++;
+        ctx->metrics.crds_rx_bytes[ sig_idx ] += values[ i ].length;
+      }
+      values_len--;
+      values[ i ]     = values[ values_len ];
+      failed[ i ]     = failed[ values_len ];
+      slot->lane[ i ] = slot->lane[ values_len ];
+      continue;
+    }
+
+    i++;
+  }
+  *_values_len = values_len;
+  return values_len ? 0 : drop_idx;
 }
 
 static int
-verify_signatures( fd_gossvf_tile_ctx_t * ctx,
-                   fd_gossip_message_t *  view,
-                   uchar const *          payload,
-                   uchar *                failed ) {
+verify_signatures( fd_gossvf_tile_ctx_t *  ctx,
+                   fd_gossvf_batch_msg_t * slot ) {
+  fd_gossip_message_t * view = slot->message;
+  int drop_idx;
   switch( view->tag ) {
-    case FD_GOSSIP_MESSAGE_PULL_REQUEST: {
-      if( FD_UNLIKELY( FD_ED25519_SUCCESS!=verify_crds_value( view->pull_request->contact_info, payload+view->pull_request->contact_info->offset, view->pull_request->contact_info->length, ctx->verifier ) ) ) {
-        return FD_METRICS_ENUM_GOSSVF_MESSAGE_RESULT_V_DROPPED_PULL_REQUEST_SIGNATURE_IDX;
-      } else {
-        return 0;
-      }
-    }
-    case FD_GOSSIP_MESSAGE_PULL_RESPONSE: {
-      ulong i = 0UL;
-      while( i<view->pull_response->values_len ) {
-        ulong dedup_tag = fd_siphash13_hash( payload+view->pull_response->values[ i ].offset, view->pull_response->values[ i ].length, ctx->dedup_key[ 0 ], ctx->dedup_key[ 1 ] );
-        dedup_tag = fd_ulong_if( dedup_tag==FD_TCACHE_TAG_NULL, 1UL, dedup_tag );
-        int ha_dup = 0;
-        FD_FN_UNUSED ulong tcache_map_idx = 0; /* ignored */
-        FD_TCACHE_QUERY( ha_dup, tcache_map_idx, ctx->tcache.map, ctx->tcache.map_cnt, dedup_tag );
-        if( FD_UNLIKELY( ha_dup ) ) {
-          if( FD_LIKELY( !failed[ i ] ) ) failed[ i ] = FD_GOSSIP_FAILED_DUPLICATE;
-          i++;
-          continue;
-        }
-
-        int err = verify_crds_value( &view->pull_response->values[ i ], payload+view->pull_response->values[ i ].offset, view->pull_response->values[ i ].length, ctx->verifier );
-        if( FD_UNLIKELY( err!=FD_ED25519_SUCCESS ) ) {
-          if( FD_LIKELY( !failed[ i ] ) ) {
-            ctx->metrics.crds_rx[ FD_METRICS_ENUM_GOSSVF_CRDS_RESULT_V_DROPPED_PULL_RESPONSE_SIGNATURE_IDX ]++;
-            ctx->metrics.crds_rx_bytes[ FD_METRICS_ENUM_GOSSVF_CRDS_RESULT_V_DROPPED_PULL_RESPONSE_SIGNATURE_IDX ] += view->pull_response->values[ i ].length;
-          }
-          view->pull_response->values_len--;
-          view->pull_response->values[ i ] = view->pull_response->values[ view->pull_response->values_len ];
-          failed[ i ] = failed[ view->pull_response->values_len ];
-          continue;
-        }
-
-        i++;
-      }
-
-      if( FD_UNLIKELY( !view->pull_response->values_len ) ) return FD_METRICS_ENUM_GOSSVF_MESSAGE_RESULT_V_DROPPED_PULL_RESPONSE_NO_VALID_CRDS_IDX;
-      return 0;
-    }
-    case FD_GOSSIP_MESSAGE_PUSH: {
-      ulong i = 0UL;
-      while( i<view->push->values_len ) {
-        ulong dedup_tag = fd_siphash13_hash( payload+view->push->values[ i ].offset, view->push->values[ i ].length, ctx->dedup_key[ 0 ], ctx->dedup_key[ 1 ] );
-        dedup_tag = fd_ulong_if( dedup_tag==FD_TCACHE_TAG_NULL, 1UL, dedup_tag );
-        int ha_dup = 0;
-        FD_FN_UNUSED ulong tcache_map_idx = 0;
-        FD_TCACHE_QUERY( ha_dup, tcache_map_idx, ctx->tcache.map, ctx->tcache.map_cnt, dedup_tag );
-        if( FD_LIKELY( ha_dup ) ) {
-          if( FD_LIKELY( !failed[ i ] ) ) failed[ i ] = FD_GOSSIP_FAILED_DUPLICATE;
-          i++;
-          continue;
-        }
-
-        int err = verify_crds_value( &view->push->values[ i ], payload+view->push->values[ i ].offset, view->push->values[ i ].length, ctx->verifier );
-        if( FD_UNLIKELY( err!=FD_ED25519_SUCCESS ) ) {
-          if( FD_LIKELY( !failed[ i ] ) ) {
-            ctx->metrics.crds_rx[ FD_METRICS_ENUM_GOSSVF_CRDS_RESULT_V_DROPPED_PUSH_SIGNATURE_IDX ]++;
-            ctx->metrics.crds_rx_bytes[ FD_METRICS_ENUM_GOSSVF_CRDS_RESULT_V_DROPPED_PUSH_SIGNATURE_IDX ] += view->push->values[ i ].length;
-          }
-          view->push->values_len--;
-          view->push->values[ i ] = view->push->values[ view->push->values_len ];
-          failed[ i ] = failed[ view->push->values_len ];
-          continue;
-        }
-
-        i++;
-      }
-
-      if( FD_UNLIKELY( !view->push->values_len ) ) return FD_METRICS_ENUM_GOSSVF_MESSAGE_RESULT_V_DROPPED_PUSH_NO_VALID_CRDS_IDX;
-      return 0;
-    }
-    case FD_GOSSIP_MESSAGE_PRUNE: return verify_prune( view->prune, ctx->verifier );
-    case FD_GOSSIP_MESSAGE_PING: {
-      if( FD_UNLIKELY( FD_ED25519_SUCCESS!=fd_ed25519_verifier_verify( ctx->verifier, view->ping->token, 32UL, view->ping->signature, view->ping->from ) ) ) {
-        return FD_METRICS_ENUM_GOSSVF_MESSAGE_RESULT_V_DROPPED_PING_SIGNATURE_IDX;
-      } else {
-        return 0;
-      }
-    }
-    case FD_GOSSIP_MESSAGE_PONG: {
-      if( FD_UNLIKELY( FD_ED25519_SUCCESS!=fd_ed25519_verifier_verify( ctx->verifier, view->pong->hash, 32UL, view->pong->signature, view->pong->from ) ) ) {
-        return FD_METRICS_ENUM_GOSSVF_MESSAGE_RESULT_V_DROPPED_PONG_SIGNATURE_IDX;
-      } else {
-        return 0;
-      }
-    }
+    case FD_GOSSIP_MESSAGE_PULL_RESPONSE: return verify_crds( ctx, slot, view->pull_response->values, &view->pull_response->values_len,
+                                                              FD_METRICS_ENUM_GOSSVF_CRDS_RESULT_V_DROPPED_PULL_RESPONSE_SIGNATURE_IDX,
+                                                              FD_METRICS_ENUM_GOSSVF_MESSAGE_RESULT_V_DROPPED_PULL_RESPONSE_NO_VALID_CRDS_IDX );
+    case FD_GOSSIP_MESSAGE_PUSH:          return verify_crds( ctx, slot, view->push->values, &view->push->values_len,
+                                                              FD_METRICS_ENUM_GOSSVF_CRDS_RESULT_V_DROPPED_PUSH_SIGNATURE_IDX,
+                                                              FD_METRICS_ENUM_GOSSVF_MESSAGE_RESULT_V_DROPPED_PUSH_NO_VALID_CRDS_IDX );
+    case FD_GOSSIP_MESSAGE_PULL_REQUEST: drop_idx = FD_METRICS_ENUM_GOSSVF_MESSAGE_RESULT_V_DROPPED_PULL_REQUEST_SIGNATURE_IDX; break;
+    case FD_GOSSIP_MESSAGE_PRUNE:        drop_idx = FD_METRICS_ENUM_GOSSVF_MESSAGE_RESULT_V_DROPPED_PRUNE_SIGNATURE_IDX;        break;
+    case FD_GOSSIP_MESSAGE_PING:         drop_idx = FD_METRICS_ENUM_GOSSVF_MESSAGE_RESULT_V_DROPPED_PING_SIGNATURE_IDX;         break;
+    case FD_GOSSIP_MESSAGE_PONG:         drop_idx = FD_METRICS_ENUM_GOSSVF_MESSAGE_RESULT_V_DROPPED_PONG_SIGNATURE_IDX;         break;
     default: FD_LOG_CRIT(( "unexpected message tag %u", view->tag ));
-  };
+  }
+
+  /* A prune is signed with or without the 26 byte prefix */
+  int const * res = ctx->batch->lane_result;
+  if( FD_UNLIKELY( res[ slot->lane[ 0 ] ]!=FD_ED25519_SUCCESS &&
+                   ( view->tag!=FD_GOSSIP_MESSAGE_PRUNE || res[ slot->lane[ 1 ] ]!=FD_ED25519_SUCCESS ) ) ) return drop_idx;
+  return 0;
 }
 
 static void
@@ -680,11 +686,12 @@ check_addr( fd_ip4_port_t addr,
 static int
 verify_addresses( fd_gossvf_tile_ctx_t * ctx,
                   fd_gossip_message_t *  view,
+                  fd_ip4_port_t          peer,
                   uchar *                failed,
                   fd_stem_context_t *    stem ) {
-  int is_loopback_peer = (ctx->peer.addr==ctx->src_addr.addr && ctx->peer.port==ctx->src_addr.port) ||
-                         (ctx->peer.addr==ctx->gossip_addr.addr && ctx->peer.port==ctx->gossip_addr.port) ||
-                         (fd_ip4_addr_is_loopback( ctx->peer.addr ) && ctx->peer.port==ctx->src_addr.port);
+  int is_loopback_peer = (peer.addr==ctx->src_addr.addr && peer.port==ctx->src_addr.port) ||
+                         (peer.addr==ctx->gossip_addr.addr && peer.port==ctx->gossip_addr.port) ||
+                         (fd_ip4_addr_is_loopback( peer.addr ) && peer.port==ctx->src_addr.port);
 
   ulong values_len;
   fd_gossip_value_t * values;
@@ -694,9 +701,9 @@ verify_addresses( fd_gossvf_tile_ctx_t * ctx,
     case FD_GOSSIP_MESSAGE_PRUNE:
       return 0;
     case FD_GOSSIP_MESSAGE_PULL_REQUEST:
-      if( FD_UNLIKELY( !check_addr( ctx->peer, ctx->allow_private_address ) ) ) return FD_METRICS_ENUM_GOSSVF_MESSAGE_RESULT_V_DROPPED_PULL_REQUEST_INACTIVE_IDX;
+      if( FD_UNLIKELY( !check_addr( peer, ctx->allow_private_address ) ) ) return FD_METRICS_ENUM_GOSSVF_MESSAGE_RESULT_V_DROPPED_PULL_REQUEST_INACTIVE_IDX;
       if( FD_UNLIKELY( is_loopback_peer ) ) return FD_METRICS_ENUM_GOSSVF_MESSAGE_RESULT_V_DROPPED_PULL_REQUEST_LOOPBACK_IDX;
-      if( FD_UNLIKELY( ping_if_unponged( ctx, ctx->peer, view->pull_request->contact_info->origin, stem ) ) ) return FD_METRICS_ENUM_GOSSVF_MESSAGE_RESULT_V_DROPPED_PULL_REQUEST_INACTIVE_IDX;
+      if( FD_UNLIKELY( ping_if_unponged( ctx, peer, view->pull_request->contact_info->origin, stem ) ) ) return FD_METRICS_ENUM_GOSSVF_MESSAGE_RESULT_V_DROPPED_PULL_REQUEST_INACTIVE_IDX;
       return 0;
     case FD_GOSSIP_MESSAGE_PUSH:
       if( FD_UNLIKELY( is_loopback_peer ) ) return FD_METRICS_ENUM_GOSSVF_MESSAGE_RESULT_V_DROPPED_PUSH_LOOPBACK_IDX;
@@ -848,21 +855,23 @@ handle_net( fd_gossvf_tile_ctx_t * ctx,
             ulong                  sz,
             ulong                  tsorig,
             fd_stem_context_t *    stem ) {
+  fd_gossvf_batch_msg_t * slot = batch_next( ctx->batch );
+
   uchar * payload;
   ulong payload_sz;
   fd_ip4_hdr_t * ip4_hdr;
   fd_udp_hdr_t * udp_hdr;
-  FD_TEST( fd_ip4_udp_hdr_strip( ctx->payload, sz, &payload, &payload_sz, NULL, &ip4_hdr, &udp_hdr ) );
-  ctx->peer.addr = ip4_hdr->saddr;
-  ctx->peer.port = udp_hdr->net_sport;
+  FD_TEST( fd_ip4_udp_hdr_strip( slot->frame, sz, &payload, &payload_sz, NULL, &ip4_hdr, &udp_hdr ) );
+  slot->peer.addr = ip4_hdr->saddr;
+  slot->peer.port = udp_hdr->net_sport;
 
   if( FD_LIKELY( ctx->has_gui ) ) {
-    if( FD_UNLIKELY( fd_gui_gossip_bw_add( ctx->gui_bw, ctx->peer.addr, ctx->peer.port, payload, payload_sz, stem->now ) ) ) gui_bw_flush( ctx, stem );
+    if( FD_UNLIKELY( fd_gui_gossip_bw_add( ctx->gui_bw, slot->peer.addr, slot->peer.port, payload, payload_sz, stem->now ) ) ) gui_bw_flush( ctx, stem );
   }
 
   long now = fd_clock_tile_now( ctx->clock );
 
-  fd_gossip_message_t * message = ctx->_message;
+  fd_gossip_message_t * message = slot->message;
   int decoded = fd_gossip_message_deserialize( message, payload, payload_sz );
   if( FD_UNLIKELY( !decoded ) ) return FD_METRICS_ENUM_GOSSVF_MESSAGE_RESULT_V_DROPPED_UNPARSEABLE_IDX;
 
@@ -910,7 +919,8 @@ handle_net( fd_gossvf_tile_ctx_t * ctx,
     if( FD_UNLIKELY( !message->push->values_len ) ) return FD_METRICS_ENUM_GOSSVF_MESSAGE_RESULT_V_DROPPED_PUSH_NO_VALID_CRDS_IDX;
   }
 
-  uchar failed[ FD_GOSSIP_MESSAGE_MAX_CRDS ] = {0};
+  uchar * failed = slot->failed;
+  memset( failed, 0, FD_GOSSIP_MESSAGE_MAX_CRDS );
 
   if( FD_UNLIKELY( message->tag==FD_GOSSIP_MESSAGE_PULL_RESPONSE ) ) {
     int has_staked_node = ctx->stake.count>0UL;
@@ -946,12 +956,26 @@ handle_net( fd_gossvf_tile_ctx_t * ctx,
   int result = filter_shred_version( ctx, message, failed );
   if( FD_UNLIKELY( result ) ) return result;
 
-  result = verify_signatures( ctx, message, payload, failed );
+  slot->payload    = payload;
+  slot->payload_sz = payload_sz;
+  slot->frame_sz   = sz;
+  slot->tsorig     = tsorig;
+  return -1;
+}
+
+static int
+settle_message( fd_gossvf_tile_ctx_t *  ctx,
+                fd_gossvf_batch_msg_t * slot,
+                fd_stem_context_t *     stem ) {
+  fd_gossip_message_t * message = slot->message;
+  uchar *               failed  = slot->failed;
+
+  int result = verify_signatures( ctx, slot );
   if( FD_UNLIKELY( result ) ) return result;
 
   /* verify_addresses includes validation checks against origin pubkey,
      so it must come after verify_signatures. */
-  result = verify_addresses( ctx, message, failed, stem );
+  result = verify_addresses( ctx, message, slot->peer, failed, stem );
   if( FD_UNLIKELY( result ) ) return result;
 
   check_duplicate_instance( ctx, message );
@@ -960,7 +984,7 @@ handle_net( fd_gossvf_tile_ctx_t * ctx,
     case FD_GOSSIP_MESSAGE_PULL_RESPONSE: {
       for( ulong i=0UL; i<message->pull_response->values_len; i++ ) {
         if( FD_UNLIKELY( failed[ i ] ) ) continue; /* NCI: re-receive after learning contact info; duplicate: already in the tcache */
-        ulong dedup_tag = fd_siphash13_hash( payload+message->pull_response->values[ i ].offset, message->pull_response->values[ i ].length, ctx->dedup_key[ 0 ], ctx->dedup_key[ 1 ] );
+        ulong dedup_tag = fd_siphash13_hash( slot->payload+message->pull_response->values[ i ].offset, message->pull_response->values[ i ].length, ctx->dedup_key[ 0 ], ctx->dedup_key[ 1 ] );
         dedup_tag = fd_ulong_if( dedup_tag==FD_TCACHE_TAG_NULL, 1UL, dedup_tag );
         int ha_dup = 0;
         FD_TCACHE_INSERT( ha_dup, *ctx->tcache.sync, ctx->tcache.ring, ctx->tcache.depth, ctx->tcache.map, ctx->tcache.map_cnt, dedup_tag );
@@ -971,7 +995,7 @@ handle_net( fd_gossvf_tile_ctx_t * ctx,
     case FD_GOSSIP_MESSAGE_PUSH: {
       for( ulong i=0UL; i<message->push->values_len; i++ ) {
         if( FD_UNLIKELY( failed[ i ] ) ) continue; /* NCI: re-receive after learning contact info; duplicate: already in the tcache */
-        ulong dedup_tag = fd_siphash13_hash( payload+message->push->values[ i ].offset, message->push->values[ i ].length, ctx->dedup_key[ 0 ], ctx->dedup_key[ 1 ] );
+        ulong dedup_tag = fd_siphash13_hash( slot->payload+message->push->values[ i ].offset, message->push->values[ i ].length, ctx->dedup_key[ 0 ], ctx->dedup_key[ 1 ] );
         dedup_tag = fd_ulong_if( dedup_tag==FD_TCACHE_TAG_NULL, 1UL, dedup_tag );
         int ha_dup = 0;
         FD_TCACHE_INSERT( ha_dup, *ctx->tcache.sync, ctx->tcache.ring, ctx->tcache.depth, ctx->tcache.map, ctx->tcache.map_cnt, dedup_tag );
@@ -1021,14 +1045,152 @@ handle_net( fd_gossvf_tile_ctx_t * ctx,
   ulong copy_sz = fd_gossip_message_used_sz( message );
   fd_memcpy( dst, message, copy_sz );
   fd_memcpy( dst+copy_sz, failed, FD_GOSSIP_MESSAGE_MAX_CRDS );
-  fd_memcpy( dst+copy_sz+FD_GOSSIP_MESSAGE_MAX_CRDS, payload, payload_sz );
+  fd_memcpy( dst+copy_sz+FD_GOSSIP_MESSAGE_MAX_CRDS, slot->payload, slot->payload_sz );
 
   ulong tspub = (ulong)fd_frag_meta_ts_comp( fd_tickcount() );
-  ulong out_sz = copy_sz+FD_GOSSIP_MESSAGE_MAX_CRDS+payload_sz;
-  fd_stem_publish( stem, 0UL, fd_gossvf_sig( ctx->peer.addr, ctx->peer.port, 0 ), ctx->out->chunk, out_sz, 0UL, tsorig, tspub );
+  ulong out_sz = copy_sz+FD_GOSSIP_MESSAGE_MAX_CRDS+slot->payload_sz;
+  fd_stem_publish( stem, 0UL, fd_gossvf_sig( slot->peer.addr, slot->peer.port, 0 ), ctx->out->chunk, out_sz, 0UL, slot->tsorig, tspub );
   ctx->out->chunk = fd_dcache_compact_next( ctx->out->chunk, out_sz, ctx->out->chunk0, ctx->out->wmark );
 
   return result;
+}
+
+static void
+batch_settle( fd_gossvf_tile_ctx_t * ctx,
+              fd_stem_context_t *    stem ) {
+  fd_gossvf_batch_t * batch = ctx->batch;
+  while( batch->cnt ) {
+    fd_gossvf_batch_msg_t * slot = batch->msg + batch->head;
+    if( FD_UNLIKELY( slot->lane_end>batch->lane_done ) ) break;
+
+    int result = settle_message( ctx, slot, stem );
+    ctx->metrics.message_rx[ result ]++;
+    ctx->metrics.message_rx_bytes[ result ] += slot->frame_sz;
+
+    batch->lane_head = slot->lane_end;
+    batch->head      = (batch->head+1UL)%FD_GOSSVF_BATCH_MSG_MAX;
+    batch->cnt--;
+    if( FD_UNLIKELY( !batch->cnt ) ) {
+      /* Empty: realign groups */
+      batch->lane_head = 0UL;
+      batch->lane_done = 0UL;
+      batch->lane_tail = 0UL;
+    }
+  }
+}
+
+/* Verify the full groups of queued signatures, and the partial one if
+   partial, then settle */
+static void
+batch_flush( fd_gossvf_tile_ctx_t * ctx,
+             fd_stem_context_t *    stem,
+             int                    partial ) {
+  fd_gossvf_batch_t * batch = ctx->batch;
+  for(;;) {
+    ulong cnt = fd_ulong_min( batch->lane_tail-batch->lane_done, FD_ED25519_VERIFIER_GROUP );
+    if( FD_UNLIKELY( !cnt || ( cnt<FD_ED25519_VERIFIER_GROUP && !partial ) ) ) break;
+
+    ulong j = batch->lane_done%FD_GOSSVF_BATCH_LANE_CNT;
+    fd_ed25519_verifier_verify_sigs( ctx->verifier, batch->lane_msg+j, batch->lane_msg_sz+j, batch->lane_sig+j, batch->lane_pubkey+j, batch->lane_result+j, cnt );
+    batch->lane_done += cnt;
+  }
+  batch_settle( ctx, stem );
+}
+
+static inline void
+before_credit( fd_gossvf_tile_ctx_t * ctx,
+               fd_stem_context_t *    stem,
+               int *                  charge_busy ) {
+  if( FD_UNLIKELY( fd_gui_gossip_bw_due( ctx->gui_bw, stem->now ) ) ) {
+    gui_bw_flush( ctx, stem );
+    *charge_busy = 1;
+  }
+
+  /* Messages queued under the old identity settle before the switch */
+  if( FD_UNLIKELY( fd_keyswitch_state_query( ctx->keyswitch )==FD_KEYSWITCH_STATE_SWITCH_PENDING ) ) {
+    batch_flush( ctx, stem, 1 );
+    memcpy( ctx->identity_pubkey->uc, ctx->keyswitch->bytes, 32UL );
+    ctx->instance_creation_wallclock_nanos = (long)ctx->keyswitch->param;
+    fd_keyswitch_state( ctx->keyswitch, FD_KEYSWITCH_STATE_COMPLETED );
+    *charge_busy = 1;
+  }
+}
+
+static void
+net_frag( fd_gossvf_tile_ctx_t * ctx,
+          ulong                  sz,
+          ulong                  tsorig,
+          fd_stem_context_t *    stem ) {
+  int result = handle_net( ctx, sz, tsorig, stem );
+  if( FD_UNLIKELY( result>=0 ) ) {
+    ctx->metrics.message_rx[ result ]++;
+    ctx->metrics.message_rx_bytes[ result ] += sz;
+    return;
+  }
+
+  fd_gossvf_batch_t *     batch   = ctx->batch;
+  fd_gossvf_batch_msg_t * slot    = batch_next( batch );
+  fd_gossip_message_t *   view    = slot->message;
+  uchar const *           payload = slot->payload;
+
+  fd_gossip_value_t const * values     = NULL;
+  ulong                     values_len = 0UL;
+  switch( view->tag ) {
+    case FD_GOSSIP_MESSAGE_PULL_REQUEST: {
+      fd_gossip_value_t const * value = view->pull_request->contact_info;
+      slot->lane[ 0 ] = batch_add_lane( batch, payload+value->offset+64UL, value->length-64UL, value->signature, value->origin );
+      break;
+    }
+    case FD_GOSSIP_MESSAGE_PULL_RESPONSE:
+      values     = view->pull_response->values;
+      values_len = view->pull_response->values_len;
+      break;
+    case FD_GOSSIP_MESSAGE_PUSH:
+      values     = view->push->values;
+      values_len = view->push->values_len;
+      break;
+    case FD_GOSSIP_MESSAGE_PRUNE: {
+      ulong sign_data_sz = prune_sign_data( view->prune, slot->sign_data );
+      slot->lane[ 0 ] = batch_add_lane( batch, slot->sign_data,      sign_data_sz,      view->prune->signature, view->prune->pubkey );
+      slot->lane[ 1 ] = batch_add_lane( batch, slot->sign_data+26UL, sign_data_sz-26UL, view->prune->signature, view->prune->pubkey );
+      break;
+    }
+    case FD_GOSSIP_MESSAGE_PING:
+      slot->lane[ 0 ] = batch_add_lane( batch, view->ping->token, 32UL, view->ping->signature, view->ping->from );
+      break;
+    case FD_GOSSIP_MESSAGE_PONG:
+      slot->lane[ 0 ] = batch_add_lane( batch, view->pong->hash, 32UL, view->pong->signature, view->pong->from );
+      break;
+    default: FD_LOG_CRIT(( "unexpected message tag %u", view->tag ));
+  }
+
+  for( ulong i=0UL; i<values_len; i++ ) {
+    ulong dedup_tag = fd_siphash13_hash( payload+values[ i ].offset, values[ i ].length, ctx->dedup_key[ 0 ], ctx->dedup_key[ 1 ] );
+    dedup_tag = fd_ulong_if( dedup_tag==FD_TCACHE_TAG_NULL, 1UL, dedup_tag );
+    int ha_dup = 0;
+    FD_FN_UNUSED ulong tcache_map_idx = 0; /* ignored */
+    FD_TCACHE_QUERY( ha_dup, tcache_map_idx, ctx->tcache.map, ctx->tcache.map_cnt, dedup_tag );
+    slot->lane[ i ] = ha_dup ? FD_GOSSVF_BATCH_LANE_NULL :
+                      batch_add_lane( batch, payload+values[ i ].offset+64UL, values[ i ].length-64UL, values[ i ].signature, values[ i ].origin );
+  }
+
+  slot->lane_end = batch->lane_tail;
+  slot->enq_tick = stem->now;
+  batch->cnt++;
+  batch_flush( ctx, stem, 0 );
+  if( FD_UNLIKELY( batch->cnt>=FD_GOSSVF_BATCH_MSG_MAX ) ) batch_flush( ctx, stem, 1 );
+}
+
+static inline void
+after_credit( fd_gossvf_tile_ctx_t * ctx,
+              fd_stem_context_t *    stem,
+              int *                  opt_poll_in FD_PARAM_UNUSED,
+              int *                  charge_busy ) {
+  if( FD_LIKELY( !ctx->batch->cnt ) ) return;
+  if( FD_LIKELY( stem->now-ctx->batch->msg[ ctx->batch->head ].enq_tick<ctx->batch_max_age_ticks && !stem->caught_up ) ) return;
+
+  batch_flush( ctx, stem, 1 );
+  *charge_busy = 1;
 }
 
 static inline void
@@ -1046,15 +1208,10 @@ after_frag( fd_gossvf_tile_ctx_t * ctx,
 
   switch( ctx->in[ in_idx ].kind ) {
     case IN_KIND_SHRED_VERSION: break;
-    case IN_KIND_PINGS:  handle_ping_update( ctx, ctx->_ping_update ); break;
+    case IN_KIND_PINGS:  batch_flush( ctx, stem, 1 ); handle_ping_update( ctx, ctx->_ping_update ); break;
     case IN_KIND_GOSSIP: handle_peer_update( ctx, ctx->_gossip_update ); break;
-    case IN_KIND_EPOCH: handle_epoch( ctx, (fd_epoch_info_msg_t const *) ctx->stake.msg_buf ); break;
-    case IN_KIND_NET: {
-      int result = handle_net( ctx, sz, tsorig, stem );
-      ctx->metrics.message_rx[ result ]++;
-      ctx->metrics.message_rx_bytes[ result ] += sz;
-      break;
-    }
+    case IN_KIND_EPOCH:  batch_flush( ctx, stem, 1 ); handle_epoch( ctx, (fd_epoch_info_msg_t const *) ctx->stake.msg_buf ); break;
+    case IN_KIND_NET:    net_frag( ctx, sz, tsorig, stem ); break;
     default: FD_LOG_ERR(( "unexpected in_kind %d", ctx->in[ in_idx ].kind ));
   }
 }
@@ -1136,6 +1293,8 @@ unprivileged_init( fd_topo_t const *      topo,
 
   ctx->verifier = fd_ed25519_verifier_join( fd_ed25519_verifier_new( _verifier, ED25519_CACHE_ENT_CNT, ctx->seed ) );
   FD_TEST( ctx->verifier );
+  ctx->batch->head = ctx->batch->cnt = ctx->batch->lane_head = ctx->batch->lane_done = ctx->batch->lane_tail = 0UL;
+  ctx->batch_max_age_ticks = (long)( fd_tempo_tick_per_ns( NULL )*(double)BATCH_MAX_AGE_NS );
 
   fd_tcache_t * tcache = fd_tcache_join( fd_tcache_new( _tcache, tile->gossvf.tcache_depth, 0UL ) );
   FD_TEST( tcache );
@@ -1244,7 +1403,8 @@ populate_allowed_fds( fd_topo_t const *      topo,
   return out_cnt;
 }
 
-#define STEM_BURST (FD_GOSSIP_MESSAGE_MAX_CRDS+1UL)
+/* A stem iteration settles at most FD_GOSSVF_BATCH_MSG_MAX messages */
+#define STEM_BURST (FD_GOSSVF_BATCH_MSG_MAX*(FD_GOSSIP_MESSAGE_MAX_CRDS+1UL))
 
 #define STEM_LAZY  (128L*3000L)
 
@@ -1254,6 +1414,7 @@ populate_allowed_fds( fd_topo_t const *      topo,
 #define STEM_CALLBACK_DURING_HOUSEKEEPING during_housekeeping
 #define STEM_CALLBACK_METRICS_WRITE       metrics_write
 #define STEM_CALLBACK_BEFORE_CREDIT       before_credit
+#define STEM_CALLBACK_AFTER_CREDIT        after_credit
 #define STEM_CALLBACK_NEXT_DEADLINE       next_deadline
 #define STEM_CALLBACK_BEFORE_FRAG         before_frag
 #define STEM_CALLBACK_DURING_FRAG         during_frag

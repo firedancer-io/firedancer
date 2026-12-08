@@ -771,13 +771,13 @@ pair_deliver_payload( pair_node_t *  dst,
   hdrs->ip4->check      = fd_ip4_hdr_check_fast( hdrs->ip4 );
 
   ulong packet_sz = sizeof(fd_ip4_udp_hdrs_t) + payload_sz;
-  fd_memcpy( dst->vf->payload, hdrs, sizeof(fd_ip4_udp_hdrs_t) );
-  fd_memcpy( dst->vf->payload + sizeof(fd_ip4_udp_hdrs_t), payload, payload_sz );
+  uchar * frame = batch_next( dst->vf->batch )->frame;
+  fd_memcpy( frame, hdrs, sizeof(fd_ip4_udp_hdrs_t) );
+  fd_memcpy( frame + sizeof(fd_ip4_udp_hdrs_t), payload, payload_sz );
 
   fd_clock_tile_set( dst->vf->clock, now );
-  int result = handle_net( dst->vf, packet_sz, (ulong)now, dst->vf_stem );
-  dst->vf->metrics.message_rx[ result ]++;
-  dst->vf->metrics.message_rx_bytes[ result ] += packet_sz;
+  net_frag( dst->vf, packet_sz, (ulong)now, dst->vf_stem );
+  batch_flush( dst->vf, dst->vf_stem, 1 ); /* as when idle */
   pair_drain_vf_output( dst, now );
 }
 
