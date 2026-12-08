@@ -33,7 +33,7 @@ static ulong const SCHED_EXEC_CNT       = 4UL;
 
 /* Tick window passed to fd_sched_block_verify_ticks.  Alpenglow blocks
    carry one tick, so a slot starts at tick_height max_tick_height-1
-   (ticks_per_slot=64 to match solfuzz-agave's reference bank). */
+   (ticks_per_slot=64 to match the Agave harness's reference bank). */
 static ulong const SLOT_MAX_TICK_HEIGHT = 64UL;
 
 typedef struct {
