@@ -106,6 +106,11 @@ test_aes_gcm_key_expansion( ulong         key_sz,
   FD_TEST( gcm->key.key_sz==(uint)key_sz );
   FD_TEST( 0==memcmp( gcm->key.key_enc, expected_enc, expected_enc_sz ) );
 
+  fd_aes_key_ref_t expanded_enc[1];
+  fd_aes_set_encrypt_key( key, key_sz<<3, expanded_enc );
+  FD_TEST( 0==memcmp( expanded_enc->rd_key, expected_enc, expected_enc_sz ) );
+  FD_TEST( expanded_enc->rounds==(int)(nr-1UL) );
+
   fd_aes_key_ref_t expected_dec[1];
   fd_aes_set_decrypt_key( key, key_sz<<3, expected_dec );
   FD_TEST( 0==memcmp( gcm->key.key_dec, expected_dec->rd_key, expected_enc_sz ) );
