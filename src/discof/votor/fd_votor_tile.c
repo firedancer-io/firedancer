@@ -321,6 +321,7 @@ struct fd_votor_tile {
   ulong                      next_epoch_slot;
   fd_multi_epoch_leaders_t * mleaders;
   ulong                      next_leader_slot;
+  ulong                      keyswitch_leader_slot;     /* first slot after the window in progress at the last identity switch, 0 at boot */
   ulong                      highest_vote_or_lead_slot; /* voting can be out of order, so track a hi-watermark of every vote votor decided and window it led */
   ulong                      highest_parent_ready_slot;
   ulong                      highest_certed_final_slot; /* highest slot whose final cert was published paired with its notar cert */
@@ -1364,6 +1365,20 @@ failover_leader_floor( fd_votor_tile_t const * ctx ) {
   return fd_ulong_max( ctx->last_leader_slot, ctx->adopted_last_leader_slot );
 }
 
+/* The vote-history file gives the first eligible slot.  An adopted
+   leader floor excludes its entire window. */
+static ulong
+find_next_leader_slot( fd_votor_tile_t const * ctx,
+                       ulong                   start_slot ) {
+  start_slot = fd_ulong_max( start_slot, ctx->keyswitch_leader_slot );
+  start_slot = fd_ulong_max( start_slot, ctx->vote_history_slot );
+  if( FD_UNLIKELY( ctx->failover_enabled && ctx->adopted_last_leader_slot!=ULONG_MAX ) ) {
+    ulong window = fd_first_slot_in_window( failover_leader_floor( ctx ) );
+    start_slot = fd_ulong_max( start_slot, fd_ulong_sat_add( window, FD_VOTOR_SLOTS_PER_WINDOW ) );
+  }
+  return fd_multi_epoch_leaders_get_next_slot( ctx->mleaders, start_slot, &ctx->id_key );
+}
+
 /* The end of the highest window in which our slot states may record a
    vote that did not go out: under the restart floor, under the catch-up
    floor, or dropped by this tile.  ULONG_MAX when there is none. */
@@ -1512,15 +1527,7 @@ failover_adopt_hist( fd_votor_tile_t *   ctx,
    Runs when the identity key actually changes and updates state. */
 static void
 failover_switched( fd_votor_tile_t * ctx ) {
-  /* Skip leader windows this identity has already led. */
   ulong floor = failover_leader_floor( ctx );
-  if( FD_UNLIKELY( ctx->adopted_last_leader_slot!=ULONG_MAX ) ) {
-    ulong next_window  = fd_first_slot_in_window( ctx->highest_parent_ready_slot )+FD_VOTOR_SLOTS_PER_WINDOW;
-    ulong floor_window = fd_first_slot_in_window( floor )+FD_VOTOR_SLOTS_PER_WINDOW;
-    if( FD_UNLIKELY( floor_window>next_window ) ) {
-      ctx->next_leader_slot = fd_multi_epoch_leaders_get_next_slot( ctx->mleaders, fd_ulong_max( fd_ulong_max( ctx->curr_epoch_slot, floor_window ), ctx->vote_history_slot ), &ctx->id_key );
-    }
-  }
   int operator = !FD_VOLATILE_CONST( ctx->id_keyswitch->failover );
   ctx->vote_authority        = ( operator || ctx->failover_hist_adopted );
   ctx->installed_by_failover = !operator;
@@ -1901,7 +1908,7 @@ handle_epoch( fd_votor_tile_t *           ctx,
   /* Slot 0 is genesis.  Slot 1 is ParentReady on genesis (see
      fd_parent_ready_tracker_mark_root) even though it does not start a
      window. */
-  if( FD_UNLIKELY( ctx->next_leader_slot==ULONG_MAX ) ) ctx->next_leader_slot = fd_multi_epoch_leaders_get_next_slot( ctx->mleaders, fd_ulong_max( fd_ulong_max( msg->start_slot, 1UL ), ctx->vote_history_slot ), &ctx->id_key );
+  if( FD_UNLIKELY( ctx->next_leader_slot==ULONG_MAX ) ) ctx->next_leader_slot = find_next_leader_slot( ctx, fd_ulong_max( msg->start_slot, 1UL ) );
 
   ctx->init = !!ctx->next_epoch_info && fd_votor_pool_finalized_slot( ctx->pool )!=ULONG_MAX && !!ctx->shred_version && wfs_is_ready( ctx );
 }
@@ -1983,6 +1990,7 @@ handle_replay( fd_votor_tile_t *           ctx,
         FD_LOG_WARNING(( "cluster restart at slot %lu, discarding the vote history floor %lu", block_id.slot, ctx->vote_history_slot ));
         ctx->vote_history_slot         = 0UL;
         ctx->highest_vote_or_lead_slot = 0UL;
+        ctx->keyswitch_leader_slot     = 0UL;
         ctx->next_leader_slot          = fd_multi_epoch_leaders_get_next_slot( ctx->mleaders, fd_ulong_max( ctx->curr_epoch_slot, 1UL ), &ctx->id_key );
       }
 
@@ -2243,8 +2251,8 @@ during_housekeeping( fd_votor_tile_t * ctx ) {
          those below the floor, which the identity may have voted or led
          in here or on another machine. */
 
-      ulong next_window = fd_first_slot_in_window( ctx->highest_parent_ready_slot )+FD_VOTOR_SLOTS_PER_WINDOW;
-      ctx->next_leader_slot = fd_multi_epoch_leaders_get_next_slot( ctx->mleaders, fd_ulong_max( fd_ulong_max( ctx->curr_epoch_slot, next_window ), ctx->vote_history_slot ), &ctx->id_key );
+      ctx->keyswitch_leader_slot = fd_ulong_sat_add( fd_first_slot_in_window( ctx->highest_parent_ready_slot ), FD_VOTOR_SLOTS_PER_WINDOW );
+      ctx->next_leader_slot      = find_next_leader_slot( ctx, ctx->curr_epoch_slot );
       if( FD_UNLIKELY( ctx->failover_enabled ) ) failover_switched( ctx );
       ctx->keyswitch_state  = FD_KEYSWITCH_STATE_COMPLETED;
       fd_keyswitch_state( ctx->id_keyswitch, FD_KEYSWITCH_STATE_COMPLETED );
@@ -2667,6 +2675,10 @@ after_credit( fd_votor_tile_t *   ctx,
     ulong                   rank       = fd_vote_rank( &ctx->scratch.vote );
     ctx->highest_vote_or_lead_slot = fd_ulong_max( ctx->highest_vote_or_lead_slot, vote_slot );
     int sent = epoch_info && rank<epoch_info->validator_cnt && vote_slot>=ctx->vote_history_slot && vote_slot>=ctx->catchup_vote_slot && !fd_bls_sig_is_inf( fd_vote_sig( &ctx->scratch.vote ) );
+    /* Finality can prune a queued vote before broadcast.  A failover
+       handoff must be able to account for every vote we release. */
+    if( FD_UNLIKELY( sent && ctx->failover_enabled ) )
+      sent = vote_slot>=fd_votor_hist_first_slot( fd_votor_loop_metrics( ctx->votor ).highest_final_slot );
     if( FD_LIKELY( sent ) ) {
       if( FD_LIKELY( ctx->vote_history_fd_dir!=-1 ) ) write_vote_history( ctx );
       ulong ser_sz               = fd_vote_ser( &ctx->scratch.vote, ctx->scratch.ser );
@@ -2871,8 +2883,11 @@ after_frag( fd_votor_tile_t *   ctx,
   case IN_KIND_NET: {
     if( FD_UNLIKELY( sz<sizeof(fd_eth_hdr_t)+sizeof(fd_ip4_hdr_t)+sizeof(fd_udp_hdr_t) ) ) break;
     fd_quic_t * quic = fd_ptr_if( fd_disco_netmux_sig_proto( sig )==DST_PROTO_VOTOR_CLIENT, ctx->quic_client, ctx->quic_server );
+    ulong prev_catchup_vote_slot = ctx->catchup_vote_slot;
     ctx->stem = stem;
     fd_quic_process_packet( quic, ctx->net_buf+sizeof(fd_eth_hdr_t), sz-sizeof(fd_eth_hdr_t), fd_clock_tile_now( ctx->clock ) );
+    /* A handoff can start before the next vote or replay slot publishes the new bound. */
+    if( FD_UNLIKELY( ctx->failover_enabled && ctx->catchup_vote_slot>prev_catchup_vote_slot ) ) failover_publish_hist( ctx, stem, 0 );
     for( ulong i=0UL; i<ctx->net_tx_cnt; i++ ) fd_stem_publish( stem, OUT_IDX_NET, ctx->net_tx[ i ].sig, ctx->net_tx[ i ].chunk, ctx->net_tx[ i ].sz, fd_frag_meta_ctl( 0UL, 1, 1, 0 ), 0L, 0L );
     ctx->net_tx_cnt = 0UL;
     break;
@@ -3067,6 +3082,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->wfs_signalled             = 0;
   ctx->net_tx_cnt                = 0UL;
   ctx->next_leader_slot          = ULONG_MAX;
+  ctx->keyswitch_leader_slot     = 0UL;
   ctx->ns_per_slot               = 400000000L; /* until epoch info */
   ctx->epoch_slot_cnt            = 0UL;
   ctx->highest_parent_ready_slot = 0UL;

@@ -213,6 +213,8 @@ struct fd_failover_tile_ctx {
   fd_failover_request_t request;               /* our handoff request */
 
   ulong peer_floor;
+  ulong peer_leader_slot;      /* highest leader slot in a bound peer's history */
+  ulong peer_vote_bound;       /* highest vote bound in a bound peer's history */
   ulong own_floor;
   int   own_voted;
   int   installed_ranked;
@@ -307,7 +309,7 @@ struct fd_failover_tile_ctx {
   ulong root_slot;      /* latest root */
   ulong last_vote_slot; /* our latest vote */
 
-  fd_failover_history_t current_history; /* history of our latest vote */
+  fd_votor_hist_t current_history; /* history of our latest vote, rec_cnt is zero until usable */
 
   uchar rx[ FD_FAILOVER_PAYLOAD_MAX ]; /* the control message being decoded */
 };
@@ -364,6 +366,8 @@ privileged_init( fd_topo_t const *      topo,
   ctx->id_switch.pending_key = FD_FAILOVER_SWITCH_KEY_CNT;
   ctx->deadline_slot         = FD_FAILOVER_SLOT_NULL;
   ctx->peer_floor            = FD_FAILOVER_SLOT_NULL;
+  ctx->peer_leader_slot      = FD_FAILOVER_SLOT_NULL;
+  ctx->peer_vote_bound       = FD_FAILOVER_SLOT_NULL;
   ctx->own_floor             = FD_FAILOVER_SLOT_NULL;
   ctx->replay_slot           = FD_FAILOVER_SLOT_NULL;
   ctx->root_slot             = FD_FAILOVER_SLOT_NULL;

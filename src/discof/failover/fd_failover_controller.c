@@ -105,7 +105,7 @@ reset_controller( fd_failover_tile_ctx_t * ctx ) {
   ctx->adopt_result_fresh       = 0;
   ctx->session.close_after_send = 0;
   ctx->peer_history.valid       = 0;
-  ctx->current_history.valid    = 0;
+  ctx->current_history.rec_cnt  = 0UL;
   ctx->last_vote_slot           = FD_FAILOVER_SLOT_NULL;
   ctx->stuck                    = 0;
 
@@ -378,21 +378,34 @@ mark_switch_overdue( fd_failover_tile_ctx_t * ctx ) {
 
 /* Inputs: the vote history, gossip and the operator */
 
+static inline ulong
+max_slot( ulong a, ulong b ) {
+  if( a==FD_FAILOVER_SLOT_NULL ) return b;
+  if( b==FD_FAILOVER_SLOT_NULL ) return a;
+  return fd_ulong_max( a, b );
+}
+
+static void
+invalidate_history( fd_failover_tile_ctx_t * ctx,
+                    char const *             reason ) {
+  if( FD_UNLIKELY( !ctx->hist_warned ) ) FD_LOG_WARNING(( "%s, discarding the final vote history", reason ));
+  ctx->hist_warned             = 1;
+  ctx->current_history.rec_cnt = 0UL;
+}
+
 static void
 prepare_history( fd_failover_tile_ctx_t *    ctx,
                  fd_votor_hist_msg_t const * hist ) {
-  uchar state[ FD_FAILOVER_ALPENGLOW_STATE_MAX ];
-  ulong state_sz = 0UL;
-  if( FD_UNLIKELY( fd_votor_hist_ser( &hist->hist, state, FD_FAILOVER_ALPENGLOW_STATE_MAX, &state_sz ) || fd_votor_hist_tip( &hist->hist )!=hist->vote_slot ) ) {
-    if( FD_UNLIKELY( !ctx->hist_warned ) ) FD_LOG_WARNING(( "votor produced a vote history that does not match its slot metadata" ));
-    ctx->hist_warned = 1;
+  if( FD_UNLIKELY( !fd_votor_hist_ok( &hist->hist ) ) ) {
+    invalidate_history( ctx, "votor reported an invalid vote history" );
+    return;
+  }
+  if( FD_UNLIKELY( fd_votor_hist_tip( &hist->hist )!=hist->vote_slot ) ) {
+    invalidate_history( ctx, "votor reported a vote slot that differs from its history tip" );
     return;
   }
   ctx->hist_warned = 0;
-  fd_memcpy( ctx->current_history.state, state, state_sz );
-  ctx->current_history.valid = 1;
-  ctx->current_history.tip   = hist->vote_slot;
-  ctx->current_history.sz    = state_sz;
+  fd_memcpy( &ctx->current_history, &hist->hist, offsetof(fd_votor_hist_t, rec) + hist->hist.rec_cnt*sizeof(fd_votor_hist_rec_t) );
 }
 
 static void
@@ -401,14 +414,25 @@ on_votor_hist_msg( fd_failover_tile_ctx_t *    ctx,
   if( FD_LIKELY( hist->replay_slot!=FD_FAILOVER_SLOT_NULL && ( ctx->replay_slot==FD_FAILOVER_SLOT_NULL || hist->replay_slot>ctx->replay_slot ) ) ) ctx->replay_slot = hist->replay_slot;
   if( FD_LIKELY( hist->root_slot!=FD_FAILOVER_SLOT_NULL ) ) ctx->root_slot = hist->root_slot;
   ctx->installed_ranked = hist->ranked;
-  if( FD_UNLIKELY( !fd_memeq( hist->identity.uc, ctx->hello.staked_pubkey, 32UL ) || hist->vote_slot==FD_FAILOVER_SLOT_NULL ) ) return;
+  if( FD_UNLIKELY( !fd_memeq( hist->identity.uc, ctx->hello.staked_pubkey, 32UL ) ) ) return;
+  if( hist->has_vote ) ctx->own_voted = 1;
+  if( FD_UNLIKELY( hist->vote_slot==FD_FAILOVER_SLOT_NULL ) ) {
+    if( FD_UNLIKELY( hist->has_vote ) ) {
+      invalidate_history( ctx, "votor reported a vote with an empty vote history" );
+    } else if( ctx->current_history.rec_cnt ) {
+      /* A LEADER or a higher vote bound can arrive after votor pruned the last vote. */
+      fd_votor_hist_t * saved = &ctx->current_history;
+      saved->last_leader_slot = max_slot( saved->last_leader_slot, hist->hist.last_leader_slot );
+      saved->vote_bound       = max_slot( saved->vote_bound,       hist->hist.vote_bound       );
+    }
+    return;
+  }
   int producing = holds_identity( ctx ) || ctx->action==FD_FAILOVER_ACTION_PROMOTE_SWITCH || ctx->action==FD_FAILOVER_ACTION_DEMOTE_DRAIN;
   int voted     = hist->has_vote || ( producing && ctx->last_vote_slot==FD_FAILOVER_SLOT_NULL );
-  int changed   = producing && ctx->current_history.valid && hist->vote_slot>=ctx->last_vote_slot;
+  int changed   = producing && ctx->current_history.rec_cnt && hist->vote_slot>=ctx->last_vote_slot;
   if( FD_LIKELY( !voted && !changed ) ) return;
   ctx->last_vote_slot = hist->vote_slot;
   if( voted && ( ctx->own_floor==FD_FAILOVER_SLOT_NULL || hist->vote_slot>ctx->own_floor ) ) ctx->own_floor = hist->vote_slot;
-  if( hist->has_vote ) ctx->own_voted = 1;
   prepare_history( ctx, hist );
 }
 
@@ -462,8 +486,10 @@ on_admin_operator_action_msg( fd_failover_tile_ctx_t *       ctx,
     ctx->staked_addr    = 0U;
     ctx->staked_seen_at = 0L;
     ctx->holder_seen_at = 0L;
-    ctx->peer_floor     = FD_FAILOVER_SLOT_NULL;
-    ctx->own_floor      = FD_FAILOVER_SLOT_NULL;
+    ctx->peer_floor       = FD_FAILOVER_SLOT_NULL;
+    ctx->peer_leader_slot = FD_FAILOVER_SLOT_NULL;
+    ctx->peer_vote_bound  = FD_FAILOVER_SLOT_NULL;
+    ctx->own_floor        = FD_FAILOVER_SLOT_NULL;
     ctx->own_voted      = 0;
     ctx->target_since   = fd_failover_clock();
   }
@@ -510,20 +536,23 @@ abort_demotion( fd_failover_tile_ctx_t * ctx,
 
 /* The final history has to be the history of our last vote. */
 static int
-is_final_history_ok( fd_failover_tile_ctx_t const * ctx ) {
-  return ctx->current_history.valid && ctx->current_history.sz && ctx->last_vote_slot!=FD_FAILOVER_SLOT_NULL && ctx->current_history.tip==ctx->last_vote_slot;
+is_final_history_ok( fd_failover_tile_ctx_t * ctx ) {
+  if( FD_UNLIKELY( !ctx->current_history.rec_cnt || ctx->last_vote_slot==FD_FAILOVER_SLOT_NULL ) ) return 0;
+  if( FD_UNLIKELY( !fd_votor_hist_ok( &ctx->current_history ) ) ) {
+    invalidate_history( ctx, "cached vote history is invalid at handoff" );
+    return 0;
+  }
+  return fd_votor_hist_tip( &ctx->current_history )==ctx->last_vote_slot;
 }
 
 /* Whether we can hand off now to a machine whose replay is at
    replay_slot.
    Returns FD_ADMINCTL_RESULT_SUCCESS or an error code. */
 static ulong
-check_handoff( fd_failover_tile_ctx_t const * ctx,
-               ulong                          replay_slot ) {
+check_handoff( fd_failover_tile_ctx_t * ctx,
+               ulong                    replay_slot ) {
   if( FD_UNLIKELY( !is_final_history_ok( ctx ) ) ) return FD_FAILOVER_CONTROL_RESULT_NO_FINAL_HISTORY;
-  fd_votor_hist_t hist[1];
-  ulong           anchor = fd_votor_hist_de( ctx->current_history.state, ctx->current_history.sz, hist ) ? ctx->last_vote_slot : hist->anchor;
-  if( FD_UNLIKELY( replay_slot==FD_FAILOVER_SLOT_NULL || fd_ulong_sat_add( replay_slot, FD_FAILOVER_DEADLINE_SLOTS )<anchor ) ) return FD_FAILOVER_CONTROL_RESULT_REPLAY_BEHIND;
+  if( FD_UNLIKELY( replay_slot==FD_FAILOVER_SLOT_NULL || fd_ulong_sat_add( replay_slot, FD_FAILOVER_DEADLINE_SLOTS )<ctx->current_history.anchor ) ) return FD_FAILOVER_CONTROL_RESULT_REPLAY_BEHIND;
   return FD_ADMINCTL_RESULT_SUCCESS;
 }
 
@@ -549,7 +578,10 @@ step_demote_drain( fd_failover_tile_ctx_t * ctx ) {
     return;
   }
   if( FD_UNLIKELY( !is_final_history_ok( ctx ) ) ) { abort_demotion( ctx, "no final vote history for the last vote, sending nothing" ); return; }
-  ctx->handoff.payload_sz = fd_failover_demoted_encode( ctx->handoff.payload, ctx->handoff.id, ctx->handoff.target.boot_id, ctx->last_vote_slot, ctx->current_history.state, ctx->current_history.sz );
+  uchar state[ FD_VOTOR_HIST_SER_MAX ];
+  ulong state_sz;
+  if( FD_UNLIKELY( fd_votor_hist_ser( &ctx->current_history, state, sizeof(state), &state_sz ) ) ) { abort_demotion( ctx, "the final vote history does not encode, sending nothing" ); return; }
+  ctx->handoff.payload_sz = fd_failover_demoted_encode( ctx->handoff.payload, ctx->handoff.id, ctx->handoff.target.boot_id, ctx->last_vote_slot, state, state_sz );
   if( FD_UNLIKELY( !ctx->handoff.payload_sz ) ) { abort_demotion( ctx, "the final vote history does not encode, sending nothing" ); return; }
   ctx->handoff.result = FD_FAILOVER_HANDOFF_PENDING;
   FD_LOG_NOTICE(( "handoff %lu: this machine runs its junk key now, sending the final vote history ending at slot %lu", ctx->handoff.id, ctx->last_vote_slot ));
@@ -655,9 +687,7 @@ await_request_result( fd_failover_tile_ctx_t * ctx ) {
    our highest signed vote. */
 static ulong
 get_coverage_floor( fd_failover_tile_ctx_t const * ctx ) {
-  if( FD_UNLIKELY( ctx->peer_floor==FD_FAILOVER_SLOT_NULL ) ) return ctx->own_floor;
-  if( FD_UNLIKELY( ctx->own_floor ==FD_FAILOVER_SLOT_NULL ) ) return ctx->peer_floor;
-  return fd_ulong_max( ctx->peer_floor, ctx->own_floor );
+  return max_slot( ctx->peer_floor, ctx->own_floor );
 }
 
 /* Checks whether a forced promotion may go ahead now.  Returns
@@ -671,21 +701,11 @@ check_promotion( fd_failover_tile_ctx_t const * ctx ) {
   return FD_ADMINCTL_RESULT_SUCCESS;
 }
 
-/* Sets the finality anchor of the vote history that will be adopted via promotion. */
-static void
-set_adopt_anchor( fd_failover_tile_ctx_t * ctx ) {
-  ctx->adopt_anchor     = FD_FAILOVER_SLOT_NULL;
-  ctx->empty_vote_after = FD_FAILOVER_SLOT_NULL;
-  if( FD_UNLIKELY( ctx->promotion.source==FD_FAILOVER_SOURCE_EMPTY ) ) return;
-  fd_votor_hist_t hist[1];
-  if( FD_LIKELY( !fd_votor_hist_de( ctx->promotion.adopt.state, ctx->promotion.adopt.sz, hist ) ) ) ctx->adopt_anchor = hist->anchor;
-}
-
 /* Whether replay reached the saved history's finality anchor. */
 static int
 is_replay_ready( fd_failover_tile_ctx_t * ctx ) {
   if( FD_LIKELY( ctx->promotion.source!=FD_FAILOVER_SOURCE_EMPTY ) ) {
-    return ctx->adopt_anchor==FD_FAILOVER_SLOT_NULL || ctx->replay_slot>=ctx->adopt_anchor;
+    return ctx->replay_slot>=ctx->adopt_anchor;
   }
   ulong floor = ctx->promotion.floor;
   ctx->empty_vote_after = floor==FD_FAILOVER_SLOT_NULL ? ctx->replay_slot : fd_ulong_max( ctx->replay_slot, floor );
@@ -766,8 +786,6 @@ start_promotion( fd_failover_tile_ctx_t *   ctx,
     resolve_handoff( ctx, FD_FAILOVER_HANDOFF_CANCELLED );
   }
   fd_memset( &ctx->promotion, 0, sizeof(ctx->promotion) );
-  if( source==FD_FAILOVER_SOURCE_PEER ) ctx->promotion.adopt = ctx->peer_history;
-  else                                  ctx->promotion.adopt.tip = FD_FAILOVER_SLOT_NULL;
   if( peer ) {
     ctx->promotion.peer       = *peer;
     ctx->promotion.handoff_id = handoff_id;
@@ -780,10 +798,53 @@ start_promotion( fd_failover_tile_ctx_t *   ctx,
   ctx->promotion.force  = !!( flags & FD_ADMINCTL_FAILOVER_FLAG_TAKEOVER );
   ctx->promotion.soft   = ctx->promotion.force && !( flags & FD_ADMINCTL_FAILOVER_FLAG_FORCE );
   ctx->promotion.floor  = get_coverage_floor( ctx );
-  ctx->current_history = ctx->promotion.adopt;
-  ctx->last_vote_slot  = ctx->promotion.adopt.tip;
-  ctx->stuck           = 0;
-  set_adopt_anchor( ctx );
+  if( source==FD_FAILOVER_SOURCE_PEER ) {
+    fd_failover_history_t const * received = &ctx->peer_history;
+    fd_votor_hist_t hist;
+    if( FD_UNLIKELY( fd_votor_hist_de( received->state, received->sz, &hist ) ) ) {
+      LOG_CMD_STEP( ctx, "%s: the peer's vote history of %lu bytes does not decode", ctx->promotion.label, received->sz );
+      reject_promotion( ctx, FD_FAILOVER_REJECT_ADOPTION_FAILED, 1 );
+      return;
+    }
+    /* Keep the peer's votes and bounds even if this history is rejected. */
+    ulong tip = fd_votor_hist_tip( &hist );
+    ctx->peer_floor       = max_slot( ctx->peer_floor,       tip                   );
+    ctx->peer_leader_slot = max_slot( ctx->peer_leader_slot, hist.last_leader_slot );
+    ctx->peer_vote_bound  = max_slot( ctx->peer_vote_bound,  hist.vote_bound       );
+    if( FD_UNLIKELY( !hist.rec_cnt ) ) {
+      LOG_CMD_STEP( ctx, "%s: the peer's vote history has no votes in it", ctx->promotion.label );
+      reject_promotion( ctx, FD_FAILOVER_REJECT_ADOPTION_FAILED, 1 );
+      return;
+    }
+    if( FD_UNLIKELY( tip!=received->tip ) ) {
+      LOG_CMD_STEP( ctx, "%s: the peer's vote history ends at slot %lu, but the peer reported its last vote at slot %lu", ctx->promotion.label, tip, received->tip );
+      reject_promotion( ctx, FD_FAILOVER_REJECT_ADOPTION_MISMATCH, 1 );
+      return;
+    }
+    if( FD_UNLIKELY( !ctx->promotion.force && ctx->promotion.floor!=FD_FAILOVER_SLOT_NULL && received->tip<ctx->promotion.floor ) ) {
+      LOG_CMD_STEP( ctx, "%s requires vote history through slot %lu, the peer's history ends at slot %lu", ctx->promotion.label, ctx->promotion.floor, received->tip );
+      reject_promotion( ctx, FD_FAILOVER_REJECT_ADOPTION_FAILED, 0 );
+      return;
+    }
+    hist.last_leader_slot = ctx->peer_leader_slot;
+    hist.vote_bound       = ctx->peer_vote_bound;
+    ctx->promotion.adopt  = *received;
+    if( FD_UNLIKELY( fd_votor_hist_ser( &hist, ctx->promotion.adopt.state, sizeof(ctx->promotion.adopt.state), &ctx->promotion.adopt.sz ) ) ) {
+      LOG_CMD_STEP( ctx, "%s: the peer's vote history does not encode", ctx->promotion.label );
+      reject_promotion( ctx, FD_FAILOVER_REJECT_ADOPTION_FAILED, 1 );
+      return;
+    }
+    ctx->current_history = hist;
+    ctx->adopt_anchor    = hist.anchor;
+  } else {
+    ctx->promotion.floor         = max_slot( ctx->promotion.floor, max_slot( ctx->peer_leader_slot, ctx->peer_vote_bound ) );
+    ctx->promotion.adopt.tip     = FD_FAILOVER_SLOT_NULL;
+    ctx->current_history.rec_cnt = 0UL;
+    ctx->adopt_anchor            = FD_FAILOVER_SLOT_NULL;
+  }
+  ctx->last_vote_slot   = ctx->promotion.adopt.tip;
+  ctx->empty_vote_after = FD_FAILOVER_SLOT_NULL;
+  ctx->stuck            = 0;
   LOG_CMD_STEP( ctx, "%s: adopting %s%s", ctx->promotion.label, get_source_name( source ),
                 ( flags & FD_ADMINCTL_FAILOVER_FLAG_FORCE )    ? ", --force skips the checks on the other machine" :
                 ( flags & FD_ADMINCTL_FAILOVER_FLAG_TAKEOVER ) ? ", the other machine showed no signs of life" : "" );
@@ -852,21 +913,14 @@ step_promote_wait_adopt( fd_failover_tile_ctx_t * ctx,
     return;
   }
 
-  /* check tip and coverage floor */
+  /* Votor must confirm the peer tip checked at the start of promotion. */
   ulong tip = ctx->promotion.adopt.tip;
   if( FD_UNLIKELY( tip!=FD_FAILOVER_SLOT_NULL && ctx->adopt_result.vote_slot!=tip ) ) { reject_promotion( ctx, FD_FAILOVER_REJECT_ADOPTION_MISMATCH, 1 ); return; }
-  ulong floor   = ctx->promotion.floor;
-  ulong reached = ctx->promotion.source==FD_FAILOVER_SOURCE_EMPTY ? ctx->adopt_result.vote_bound : ctx->adopt_result.vote_slot;
-  int   covered = floor==FD_FAILOVER_SLOT_NULL || ( reached!=FD_FAILOVER_SLOT_NULL && reached>=floor );
   if( ctx->adopt_result.vote_slot==FD_FAILOVER_SLOT_NULL ) LOG_CMD_STEP( ctx, "%s: the votor adopted %s, no last vote, no vote at or below slot %lu", ctx->promotion.label, get_source_name( ctx->promotion.source ), ctx->adopt_result.vote_bound );
   else LOG_CMD_STEP( ctx, "%s: the votor adopted %s, last vote at slot %lu, no vote at or below slot %lu", ctx->promotion.label, get_source_name( ctx->promotion.source ), ctx->adopt_result.vote_slot, ctx->adopt_result.vote_bound );
-  if( FD_UNLIKELY( !covered && !ctx->promotion.force ) ) {
-    ctx->promotion.retry      = 1;
-    ctx->promotion.retry_slot = FD_FAILOVER_SLOT_NULL;
-    return;
-  }
   if( FD_UNLIKELY( ctx->promotion.holder_seen && ( !ctx->promotion.force || ctx->promotion.soft ) ) ) { reject_promotion( ctx, FD_FAILOVER_REJECT_HOLDS_IDENTITY, 0 ); return; }
   if( FD_UNLIKELY( tip==FD_FAILOVER_SLOT_NULL ) ) ctx->last_vote_slot = ctx->adopt_result.vote_slot;
+  else ctx->current_history.vote_bound = max_slot( ctx->current_history.vote_bound, ctx->adopt_result.vote_bound );
   if( FD_UNLIKELY( request_switch( ctx, stem, FD_FAILOVER_SWITCH_KEY_STAKED )==ULONG_MAX ) ) { reject_promotion( ctx, FD_FAILOVER_REJECT_ADOPTION_FAILED, 0 ); return; }
   LOG_CMD_STEP( ctx, "%s: asked the admin tile to install the identity", ctx->promotion.label );
 
@@ -998,7 +1052,8 @@ on_demoted_msg( fd_failover_tile_ctx_t * ctx,
   }
   fd_failover_history_t history = { .valid=1, .tip=demoted.last_vote_slot, .sz=(ulong)demoted.state_len };
   fd_memcpy( history.state, ctx->rx+sizeof(fd_failover_demoted_t), history.sz );
-  if( ctx->peer_floor==FD_FAILOVER_SLOT_NULL || history.tip>ctx->peer_floor ) ctx->peer_floor = history.tip;
+  /* The bound peer may have voted this far even if we cannot adopt its history. */
+  ctx->peer_floor   = max_slot( ctx->peer_floor, demoted.last_vote_slot );
   ctx->peer_history = history;
   start_promotion( ctx, FD_FAILOVER_SOURCE_PEER, &ctx->request.peer, demoted.handoff_id, 0 );
   return 1;

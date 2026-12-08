@@ -7,17 +7,15 @@ rec_sz( uchar flags ) {
   return FD_VOTOR_HIST_REC_MIN_SZ + fd_ulong_if( flags & FD_VOTOR_HIST_FLAG_VOTED_NOTAR, sizeof(fd_block_hash_t), 0UL );
 }
 
-/* hist_ok checks the rules both fd_votor_hist_ser and fd_votor_hist_de
-   enforce. */
-
-static int
-hist_ok( fd_votor_hist_t const * self ) {
+FD_FN_PURE int
+fd_votor_hist_ok( fd_votor_hist_t const * self ) {
   if( FD_UNLIKELY( self->rec_cnt>FD_VOTOR_HIST_MAX ) ) return 0;
   if( FD_UNLIKELY( self->anchor==ULONG_MAX         ) ) return 0;
   ulong first = fd_votor_hist_first_slot( self->anchor );
   ulong prev  = ULONG_MAX;
   for( ulong i=0UL; i<self->rec_cnt; i++ ) {
     fd_votor_hist_rec_t const * rec = &self->rec[ i ];
+    if( FD_UNLIKELY( rec->slot==ULONG_MAX                       ) ) return 0;
     if( FD_UNLIKELY( rec->slot<first                            ) ) return 0;
     if( FD_UNLIKELY( i && rec->slot<=prev                       ) ) return 0;
     if( FD_UNLIKELY( rec->flags & ~FD_VOTOR_HIST_FLAG_MASK      ) ) return 0;
@@ -32,7 +30,7 @@ fd_votor_hist_ser( fd_votor_hist_t const * self,
                    uchar *                 buf,
                    ulong                   buf_max,
                    ulong *                 out_sz ) {
-  if( FD_UNLIKELY( !hist_ok( self ) ) ) return -1;
+  if( FD_UNLIKELY( !fd_votor_hist_ok( self ) ) ) return -1;
 
   ulong sz = FD_VOTOR_HIST_HDR_SZ;
   for( ulong i=0UL; i<self->rec_cnt; i++ ) sz += rec_sz( self->rec[ i ].flags );
@@ -81,7 +79,7 @@ fd_votor_hist_de( uchar const *     buf,
     }
   }
   if( FD_UNLIKELY( off!=buf_sz      ) ) return -1; /* trailing bytes */
-  if( FD_UNLIKELY( !hist_ok( hist ) ) ) return -1;
+  if( FD_UNLIKELY( !fd_votor_hist_ok( hist ) ) ) return -1;
 
   *out = *hist;
   return 0;
