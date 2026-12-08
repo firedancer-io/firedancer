@@ -316,7 +316,6 @@ typedef struct fd_snapin_shmem fd_snapin_shmem_t;
 struct fd_snapin_tile {
   int   state;
   uint  full : 1;  /* loading a full snapshot? */
-  ulong full_slot; /* slot of the full snapshot */
   ulong load_slot; /* slot in the INIT message */
 
   /* Fast boot: tile 0 loads the stream, the other tiles load the full
@@ -1580,7 +1579,7 @@ writer_flush( fd_snapin_tile_t * ctx ) {
         }
       }
 
-      int replacing_full_entry = results[ i ]==FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS || ( !ctx->full && replaced_slots[ i ]<=ctx->full_slot );
+      int replacing_full_entry = results[ i ]==FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS;
       if( FD_UNLIKELY( replacing_full_entry || results[ i ]==FD_ACCDB_SNAPSHOT_WRITE_REPLACED ) ) {
         stake_ticks -= fd_tickcount();
         fd_stake_delegations_fork_remove( ctx->stake_delegations, stake_fork, slots[ i ], pubkey, replacing_full_entry && !ctx->fast_boot.stream );
@@ -2091,13 +2090,13 @@ handle_control_frag( fd_snapin_tile_t *  ctx,
       fd_ssctrl_init_t const * msg = fd_chunk_to_laddr_const( ctx->in[ in_idx ].wksp, chunk );
       ctx->fast_boot.stream = !!msg->fast_boot_stream;
 
-      if( sig==FD_SNAPSHOT_MSG_CTRL_INIT_FULL ) ctx->full_slot = msg->slot;
       ctx->load_slot = msg->slot;
 
       reset_attempt_state( ctx );
 
       /* Rewind metric counters (no-op unless recovering from a fail) */
-      if( sig==FD_SNAPSHOT_MSG_CTRL_INIT_FULL ) {
+      if( FD_UNLIKELY( ctx->fast_boot.enabled ) ) {
+      } else if( sig==FD_SNAPSHOT_MSG_CTRL_INIT_FULL ) {
         ctx->metrics.accounts_loaded   = ctx->metrics.full_accounts_loaded   = 0;
         ctx->metrics.accounts_replaced = ctx->metrics.full_accounts_replaced = 0;
         ctx->metrics.accounts_ignored  = ctx->metrics.full_accounts_ignored  = 0;
@@ -2193,8 +2192,6 @@ handle_control_frag( fd_snapin_tile_t *  ctx,
       forward_msg = 0; /* snapct already receives META directly from snapld */
       FD_TEST( sz==sizeof(fd_ssctrl_meta_t) );
       fd_ssctrl_meta_t const * meta = fd_chunk_to_laddr_const( ctx->in[ in_idx ].wksp, chunk );
-
-      if( ctx->full && meta->resolved_slot!=ULONG_MAX ) ctx->full_slot = meta->resolved_slot;
 
       if( FD_LIKELY( !is_lead( ctx ) ) ) break;
 

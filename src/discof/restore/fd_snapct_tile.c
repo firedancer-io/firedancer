@@ -455,7 +455,7 @@ best_incremental_peer( fd_snapct_tile_t * ctx ) {
 
 static int
 full_only( fd_snapct_tile_t * ctx ) {
-  if( !ctx->load_incremental || ctx->gossip_enabled || ctx->config.fast_boot ) return 0;
+  if( !ctx->load_incremental || ctx->gossip_enabled ) return 0;
   if( wfs_short_of_target( ctx, ctx->predicted_incremental.full_slot ) ) return 0;
   if( ctx->local_in.full_snapshot_slot==ctx->predicted_incremental.full_slot &&
       ctx->local_in.incremental_snapshot_slot!=ULONG_MAX ) return 0;
@@ -1195,6 +1195,13 @@ after_credit( fd_snapct_tile_t *  ctx,
       if( FD_UNLIKELY( ctx->config.fast_boot ) ) {
         if( FD_UNLIKELY( !ctx->peer.addr.l ) ) break;
 
+        /* The incremental goes first, before the server recycles it. */
+        if( FD_LIKELY( ctx->load_incremental ) ) {
+          set_state( ctx, FD_SNAPCT_STATE_READING_INCREMENTAL_HTTP );
+          init_load( ctx, stem, 0, 0 );
+          break;
+        }
+
         /* The snapct behind the stream reads the full from disk when
            it is the one the stream is on. */
         if( FD_UNLIKELY( ctx->peer.full_slot==ctx->local_in.full_snapshot_slot &&
@@ -1568,7 +1575,7 @@ after_credit( fd_snapct_tile_t *  ctx,
       if( ctx->flush_ack < ctx->flush_ack_cnt ) break;
 
       set_state( ctx, FD_SNAPCT_STATE_FLUSHING_INCREMENTAL_HTTP_DONE );
-      fd_stem_publish( stem, ctx->out_ld.idx, FD_SNAPSHOT_MSG_CTRL_DONE, 0UL, 0UL, 0UL, 0UL, 0UL );
+      fd_stem_publish( stem, ctx->out_ld.idx, ctx->config.fast_boot ? FD_SNAPSHOT_MSG_CTRL_NEXT : FD_SNAPSHOT_MSG_CTRL_DONE, 0UL, 0UL, 0UL, 0UL, 0UL );
       ctx->flush_ack = 0;
       break;
 
@@ -1590,6 +1597,16 @@ after_credit( fd_snapct_tile_t *  ctx,
       if( ctx->flush_ack < ctx->flush_ack_cnt ) break;
 
       log_completion( ctx, 0/*incr*/ );
+
+      /* A fast boot loads the full next. */
+      if( FD_UNLIKELY( ctx->config.fast_boot ) ) {
+        rename_incr_snapshot( ctx );
+        fd_cstr_fini( ctx->http_incr_snapshot_name );
+        ctx->load_incremental = 0;
+        set_state( ctx, FD_SNAPCT_STATE_INIT );
+        break;
+      }
+
       set_state( ctx, FD_SNAPCT_STATE_SHUTDOWN );
       rename_incr_snapshot( ctx );
       fd_stem_publish( stem, ctx->out_ld.idx, FD_SNAPSHOT_MSG_CTRL_SHUTDOWN, 0UL, 0UL, 0UL, 0UL, 0UL );
@@ -1637,12 +1654,6 @@ after_credit( fd_snapct_tile_t *  ctx,
       if( FD_LIKELY( !ctx->load_incremental ) ) {
         set_state( ctx, FD_SNAPCT_STATE_SHUTDOWN );
         fd_stem_publish( stem, ctx->out_ld.idx, FD_SNAPSHOT_MSG_CTRL_SHUTDOWN, 0UL, 0UL, 0UL, 0UL, 0UL );
-        break;
-      }
-
-      if( FD_UNLIKELY( ctx->config.fast_boot ) ) {
-        set_state( ctx, FD_SNAPCT_STATE_READING_INCREMENTAL_HTTP );
-        init_load( ctx, stem, 0, 0 );
         break;
       }
 
@@ -1727,7 +1738,7 @@ after_credit( fd_snapct_tile_t *  ctx,
       }
 
       /* Get the best incremental peer to download from */
-      fd_sspeer_t best = ctx->config.fast_boot ? ctx->peer : best_incremental_peer( ctx );
+      fd_sspeer_t best = best_incremental_peer( ctx );
       if( FD_UNLIKELY( !best.addr.l ) ) {
         ctx->deadline_nanos = now;
         set_state( ctx, FD_SNAPCT_STATE_COLLECTING_PEERS_INCREMENTAL );
@@ -2172,7 +2183,8 @@ process_ctrl_ack( fd_snapct_tile_t * ctx,
 
     case FD_SNAPSHOT_MSG_CTRL_NEXT:
       if( FD_LIKELY( ctx->state==FD_SNAPCT_STATE_FLUSHING_FULL_HTTP_DONE ||
-                     ctx->state==FD_SNAPCT_STATE_FLUSHING_FULL_FILE_DONE ) ) {
+                     ctx->state==FD_SNAPCT_STATE_FLUSHING_FULL_FILE_DONE ||
+                     ( ctx->config.fast_boot && ctx->state==FD_SNAPCT_STATE_FLUSHING_INCREMENTAL_HTTP_DONE ) ) ) {
         ctx->flush_ack++;
         FD_TEST( ctx->flush_ack <= ctx->flush_ack_cnt );
       } else if( FD_UNLIKELY( ctx->state==FD_SNAPCT_STATE_FLUSHING_FULL_HTTP_RESET ||
