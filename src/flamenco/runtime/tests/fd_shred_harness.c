@@ -62,6 +62,7 @@ typedef struct {
   uint      fec_set_idx;
   uchar     sig[ FD_SHRED_SIGNATURE_SZ ];
   fd_hash_t mr;
+  int       spilled; /* the resolver evicted the set unfinished */
 } fd_shred_set_first_t;
 
 #define SORT_NAME                sort_completed_fec
@@ -258,7 +259,7 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
        root, which it does not check here.  The fuzzer signs each
        version differently, so compare the signature. */
     ulong s = 0UL;
-    while( s<set_cnt && ( sets[ s ].slot!=shred->slot || sets[ s ].fec_set_idx!=shred->fec_set_idx ) ) s++;
+    while( s<set_cnt && ( sets[ s ].spilled || sets[ s ].slot!=shred->slot || sets[ s ].fec_set_idx!=shred->fec_set_idx ) ) s++;
     set_of[ i ] = (uint)s;
     if( s<set_cnt && memcmp( sets[ s ].sig, shred->signature, FD_SHRED_SIGNATURE_SZ ) ) {
       to_repair[ i ] = 2;
@@ -269,6 +270,7 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
     fd_fec_set_t const * out_fec_set = NULL;
     fd_shred_t const *   out_shred   = NULL;
     fd_bmtree_node_t     out_merkle_root[1];
+    fd_fec_resolver_spilled_t spilled = {0};
     int rc = fd_fec_resolver_add_shred(
       resolver,
       shred,
@@ -279,15 +281,22 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
       &out_fec_set,
       &out_shred,
       out_merkle_root,
-      NULL
+      &spilled
     );
     (void)out_shred;
+
+    /* The resolver forgot an unfinished FEC set.  A later shred for it
+       starts a new set. */
+    for( ulong j=0UL; spilled.slot && j<set_cnt; j++ ) {
+      if( sets[ j ].slot==spilled.slot && sets[ j ].fec_set_idx==spilled.fec_set_idx ) sets[ j ].spilled = 1;
+    }
 
     if( s==set_cnt && ( rc==FD_FEC_RESOLVER_SHRED_OKAY || rc==FD_FEC_RESOLVER_SHRED_COMPLETES ) ) {
       sets[ s ].slot        = shred->slot;
       sets[ s ].fec_set_idx = shred->fec_set_idx;
       memcpy( sets[ s ].sig,     shred->signature,      FD_SHRED_SIGNATURE_SZ );
       memcpy( sets[ s ].mr.hash, out_merkle_root->hash, sizeof(fd_hash_t)     );
+      sets[ s ].spilled     = 0;
       set_cnt++;
     }
     to_repair[ i ] = s<set_cnt && ( rc==FD_FEC_RESOLVER_SHRED_OKAY || rc==FD_FEC_RESOLVER_SHRED_COMPLETES || rc==FD_FEC_RESOLVER_SHRED_DUPLICATE );
