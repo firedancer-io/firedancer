@@ -3391,7 +3391,8 @@ snapshot_due_for_root( fd_replay_tile_t * ctx,
      exists to serve as its base. */
   ulong incremental_target = ULONG_MAX;
   ulong incr_interval      = ctx->snapmk.incremental_interval_blocks;
-  if( FD_UNLIKELY( incr_interval && caught_up && ctx->snapmk.base_slot!=ULONG_MAX ) ) {
+  if( FD_UNLIKELY( incr_interval && caught_up && ctx->snapmk.base_slot!=ULONG_MAX &&
+                   advanceable_root_slot>=ctx->snapmk.base_slot+incr_interval ) ) {
     if( FD_UNLIKELY( ctx->snapmk.next_incremental_block_height==ULONG_MAX ) ) {
       ctx->snapmk.next_incremental_block_height = ((published_root_block_height/incr_interval)+1UL)*incr_interval;
     }

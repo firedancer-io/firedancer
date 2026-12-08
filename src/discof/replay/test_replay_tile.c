@@ -1017,6 +1017,14 @@ test_snapshot_intervals_use_block_height( void ) {
   FD_TEST( snapshot_due_for_root( ctx, 199999UL, 400UL, 200000UL, 200000UL, &incremental ) );
   FD_TEST( !incremental );
 
+  ctx->snapmk.next_incremental_block_height = 400UL;
+  ctx->snapmk.base_slot                     = 250000UL;
+  FD_TEST( !snapshot_due_for_root( ctx, 399UL, 250199UL, 400UL, 400UL, &incremental ) );
+  FD_TEST( !incremental );
+
+  FD_TEST( snapshot_due_for_root( ctx, 399UL, 250200UL, 400UL, 400UL, &incremental ) );
+  FD_TEST( incremental );
+
   FD_LOG_NOTICE(( "pass: test_snapshot_intervals_use_block_height" ));
 }
 
