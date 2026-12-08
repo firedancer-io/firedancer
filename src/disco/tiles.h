@@ -79,6 +79,12 @@ struct fd_became_leader {
     uchar                                tip_receiver_owner[32];
     uchar                                last_blockhash[32];
   } bundle[1];
+
+  /* Fast leader handover: the slot is built on an optimistic parent
+     that ParentReady has not confirmed yet.  Pack holds done_packing
+     until replay sends REPLAY_SIG_CONFIRM_PARENT,
+     REPLAY_SIG_UPDATE_PARENT or REPLAY_SIG_ABANDON_LEADER. */
+  int parent_unconfirmed;
 };
 typedef struct fd_became_leader fd_became_leader_t;
 
@@ -130,9 +136,35 @@ typedef struct fd_microblock_trailer fd_microblock_trailer_t;
    done_packing messages use fd_disco_execle_sig( slot, pack_idx ). */
 #define FD_PACK_MSG_DONE_DRAINING   (ULONG_MAX)
 
+/* fd_pack_update_parent is sent once every execle is idle after an
+   UPDATE_PARENT, so no microblock on the slot's old bank follows
+   it.  Its signal is fd_disco_execle_sig( slot, pack_idx ). On this
+   signal, Motor sends the UpdateParent marker naming the new parent,
+   and passes the old bank on to replay, which releases it. */
+
+struct fd_pack_update_parent {
+  ulong slot;
+  ulong parent_slot;      /* the new parent */
+  uchar parent_dmr[ 32 ]; /* its block id */
+  ulong bank_idx;         /* the old bank */
+  ulong bank_seq;
+};
+typedef struct fd_pack_update_parent fd_pack_update_parent_t;
+
+/* fd_pack_resume is sent after update_parent, when our slot
+   resumes on its new bank, before any of the new bank's microblocks.
+   Motor continues the hash chain from the new parent's last blockhash
+   (its alpentick). */
+struct fd_pack_resume {
+  ulong slot;
+  uchar parent_blockhash[ 32 ];
+};
+typedef struct fd_pack_resume fd_pack_resume_t;
+
 #define FD_PACK_END_SLOT_REASON_TIME       (1)
 #define FD_PACK_END_SLOT_REASON_MICROBLOCK (2)
 #define FD_PACK_END_SLOT_REASON_ABANDONED  (3)
+#define FD_PACK_END_SLOT_REASON_REPARENTED (4)
 
 struct fd_done_packing {
   ulong microblocks_in_slot;
@@ -150,6 +182,8 @@ struct fd_done_packing {
   long  pack_start_ns;
   long  pack_end_ns;
   ulong bundle_txn_count;
+
+  ulong bank_seq; /* The bank seq the slot ended on */
 };
 typedef struct fd_done_packing fd_done_packing_t;
 

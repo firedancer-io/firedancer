@@ -3332,7 +3332,8 @@ fd_gui_became_leader( fd_gui_t * gui,
   fd_gui_leader_slot_t * lslot = fd_gui_slot_leader_get_or_create( gui, _slot, bank_seq );
   if( FD_UNLIKELY( !lslot ) ) return;
 
-  lslot->leader_start_time = fd_long_if( lslot->leader_start_time==LONG_MAX, start_time_nanos, lslot->leader_start_time );
+  /* A microblock may have created the record first with a later start. */
+  lslot->leader_start_time = fd_long_min( lslot->leader_start_time, start_time_nanos );
   lslot->leader_end_time   = end_time_nanos;
   lslot->max_microblocks   = max_microblocks;
   lslot->max_compute_units = max_compute_units;
@@ -3345,7 +3346,10 @@ fd_gui_unbecame_leader( fd_gui_t *                gui,
                         fd_done_packing_t const * done_packing ) {
   gui->leader_end_slot = fd_ulong_max( gui->leader_end_slot, _slot ); /* may arrive before its became_leader */
 
-  fd_gui_leader_slot_t * lslot = fd_gui_slot_leader_get_any( gui, _slot );
+  /* The bank pack ended the slot on, second bank if it switched parent.
+     Done packing can beat that bank's notice from replay (another link),
+     so the record may not exist yet. */
+  fd_gui_leader_slot_t * lslot = fd_gui_slot_leader_get_or_create( gui, _slot, done_packing->bank_seq );
   if( FD_UNLIKELY( !lslot ) ) return;
   lslot->microblocks_upper_bound = (uint)done_packing->microblocks_in_slot;
   fd_memcpy( lslot->scheduler_stats, done_packing, sizeof(fd_done_packing_t) );
