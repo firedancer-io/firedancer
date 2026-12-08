@@ -171,11 +171,9 @@ set_timeouts( fd_votor_loop_t * self,
   for( ulong s=slot; s<slot+FD_VOTOR_SLOTS_PER_WINDOW; s++ ) {
     deadline += fd_long_if( fd_is_start_of_window( s ), 0L, ns_per_slot );
 
-    /* A slot's deadline is now plus an offset fixed by its position in the
-       window, so each position's list fills in deadline order and its head
-       is its earliest timer.  The walk back from the tail only runs if the
-       slot length changed (block duration feature activation), or the clock
-       stepped back. */
+    /* Each position's list is sorted by deadline.  Normally new deadlines
+       append at the tail; changes to slot length, standstill scaling or
+       the clock can require walking back from it. */
 
     slot_state_ele_t * ele  = state_mut( self, s );
     timeout_dlist_t *  list = self->timeout_dlist[ s%FD_VOTOR_SLOTS_PER_WINDOW ];

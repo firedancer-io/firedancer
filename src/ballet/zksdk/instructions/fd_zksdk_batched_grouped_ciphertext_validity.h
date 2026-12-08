@@ -7,7 +7,6 @@
  * Proof
  */
 
-/* https://github.com/anza-xyz/agave/blob/master/zk-sdk/src/sigma_proofs/grouped_ciphertext_validity/handles_2.rs */
 struct __attribute__((packed)) fd_zksdk_grp_ciph_2h_val_proof {
   uchar y0[ 32 ]; // point
   uchar y1[ 32 ]; // point
@@ -18,7 +17,6 @@ struct __attribute__((packed)) fd_zksdk_grp_ciph_2h_val_proof {
 typedef struct fd_zksdk_grp_ciph_2h_val_proof fd_zksdk_grp_ciph_2h_val_proof_t;
 #define fd_zksdk_batched_grp_ciph_2h_val_proof_t fd_zksdk_grp_ciph_2h_val_proof_t
 
-/* https://github.com/anza-xyz/agave/blob/master/zk-sdk/src/sigma_proofs/grouped_ciphertext_validity/handles_3.rs#L46 */
 struct __attribute__((packed)) fd_zksdk_grp_ciph_3h_val_proof {
   uchar y0[ 32 ]; // point
   uchar y1[ 32 ]; // point

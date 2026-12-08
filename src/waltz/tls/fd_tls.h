@@ -234,7 +234,7 @@ struct fd_tls {
      done (QUIC peer-to-peer mode, or verification disabled). */
   fd_x509_ca_store_t const * ca_store;
 
-  /* key_{private,public}_key is an X25519 key pair.  During the TLS
+  /* kex_{private,public}_key is an X25519 key pair.  During the TLS
      handshake, it is used to establish symmetric encryption keys.
      kex_private_key is an arbitrary 32 byte vector.  It is recommended
      to generate a new X25519 key on startup from cryptographically

@@ -43,9 +43,11 @@ fd_bn254_pairing_is_one_syscall( uchar       out[32],
                                  int         big_endian );
 
 /* fd_bn254_g1_compress compresses a point in G1.
-   Input in is a 64-byte big endian buffer representing the point (x, y),
+   Coordinates use big endian if big_endian is nonzero, little endian
+   otherwise.  The same selection applies to the routines below.
+   Input in is a 64-byte buffer representing the point (x, y),
    with additional flags.
-   Output out will contain x, serialized as 32-byte big endian buffer,
+   Output out will contain x, serialized as 32-byte buffer,
    with proper flags set.
    Returns out on success, NULL on failure.
    Note: this function does NOT check that (x, y) is in G1. */
@@ -55,9 +57,9 @@ fd_bn254_g1_compress( uchar       out[32],
                       int         big_endian );
 
 /* fd_bn254_g1_decompress decompresses a point in G1.
-   Input in is a 32-byte big endian buffer representing the x coord of a point,
+   Input in is a 32-byte buffer representing the x coord of a point,
    with additional flags.
-   Output out will contain (x, y), serialized as 64-byte big endian buffer,
+   Output out will contain (x, y), serialized as 64-byte buffer,
    with no flags set.
    Returns out on success, NULL on failure.
    (Success implies that (x, y) is in G1.) */
@@ -68,9 +70,9 @@ fd_bn254_g1_decompress( uchar       out[64],
 
 /* fd_bn254_g2_compress compresses a point in G2.
    Same as fd_bn254_g1_compress, but x, y are in Fp2, so twice as long.
-   Input in is a 128-byte big endian buffer representing the point (x, y),
+   Input in is a 128-byte buffer representing the point (x, y),
    with additional flags.
-   Output out will contain x, serialized as 64-byte big endian buffer,
+   Output out will contain x, serialized as 64-byte buffer,
    with proper flags set.
    Returns out on success, NULL on failure.
    Note: this function does NOT check that (x, y) is in G2. */
@@ -81,9 +83,9 @@ fd_bn254_g2_compress( uchar       out[64],
 
 /* fd_bn254_g2_decompress decompresses a point in G2.
    Same as fd_bn254_g1_decompress, but x, y are in Fp2, so twice as long.
-   Input in is a 64-byte big endian buffer representing the x coord of a point,
+   Input in is a 64-byte buffer representing the x coord of a point,
    with additional flags.
-   Output out will contain (x, y), serialized as 128-byte big endian buffer,
+   Output out will contain (x, y), serialized as 128-byte buffer,
    with no flags set.
    Returns out on success, NULL on failure.
    Note: this function does NOT check that (x, y) is in G2 (success does NOT

@@ -516,9 +516,9 @@ packed_partition_file_offset( accdb_offset_t const * offset,
 #define FD_ACCDB_HAZARD_MAX (2UL*FD_ACCDB_MAX_ACQUIRE_CNT)
 
 /* fd_accdb_ring_t is one join's ring of free line hints for one class
-   (fd_accdb.c "Free lines").  An empty slot reads INVAL: the accdb tile
-   fills slots that read INVAL and the join resets each slot it takes,
-   so neither side reads the other's position.  The p line is the accdb
+   (fd_accdb.c "Free lines").  The accdb tile reads c.cons to find room
+   before advancing p.prod.  The join consumes hints and resets their
+   slots to INVAL.  The p line is the accdb
    tile's; the join sets hungry there when it runs out, and the tile
    clears it once it has given lines.  The c line is the join's. */
 

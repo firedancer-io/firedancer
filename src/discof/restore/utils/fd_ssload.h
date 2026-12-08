@@ -6,11 +6,8 @@
 FD_PROTOTYPES_BEGIN
 
 /* fd_ssload_manifest_validate checks the snapshot manifest for
-   structural issues that the parser does not catch: epoch schedule
-   consistency, blockhash queue bounds (entry count, duplicate
-   hash_index, wraparound), array bounds (hard forks, epoch stakes),
-   epoch credits downcasting safety (epoch fits ushort), and epoch
-   stakes index bounds.
+   structural and consistency issues, including epoch schedules,
+   blockhash queues, array bounds and epoch credits.
    max_vote_accounts must equal FD_RUNTIME_MAX_VAT_VOTE_ACCOUNTS and
    max_stake_accounts must be nonzero; mismatches are rejected as a
    configuration error.

@@ -65,7 +65,7 @@
 #define QUIC_CLIENT_CONN_MAX            (FD_VOTOR_VAT_MAX * (3 + 1)) /* one conn to every validator of the prev, curr and next epochs, plus an epoch of evicted conns still closing */
 
 #define QUIC_SERVER_CONN_PER_PEER_MAX (2UL)                                              /* allow up to 2 per peer, in case of failures (zombies, network partition, etc.) */
-#define QUIC_SERVER_CONN_MAX          (FD_VOTOR_VAT_MAX * QUIC_SERVER_CONN_PER_PEER_MAX) /* at most FD_VOTOR_VAT_MAX connections */
+#define QUIC_SERVER_CONN_MAX          (FD_VOTOR_VAT_MAX * QUIC_SERVER_CONN_PER_PEER_MAX) /* up to QUIC_SERVER_CONN_PER_PEER_MAX per peer */
 
 #define REWARD_VOTE_MAX        (FD_VOTOR_REWARD_SLOT_DELTA+FD_VOTOR_SLOTS_PER_WINDOW) /* voting slot+REWARD_VOTE_MAX needs ParentReady past slot+8's window, deciding slot's reward */
 #define REWARD_VOTE_RTT_MIN_NS (10000000L)                                            /* retry a reward vote no sooner than 10ms */
@@ -96,7 +96,7 @@ static fd_quic_limits_t quic_server_limits = {
   .min_inflight_frame_cnt_conn = 32UL,
 };
 
-#define CONTACT_INFOS_LG_SLOT_CNT (16) /* FD_CONTACT_INFO_TABLE_SIZE keys, fill ratio 0.5 */
+#define CONTACT_INFOS_LG_SLOT_CNT (16)
 FD_STATIC_ASSERT( (1UL<<CONTACT_INFOS_LG_SLOT_CNT)==2UL*FD_CONTACT_INFO_TABLE_SIZE, contact_infos );
 
 struct contact_info {
@@ -1244,7 +1244,8 @@ sign_vote( void *         signer_ctx,
 }
 
 /* write_vote_history writes out an Agave-compatible vote history file.
-   Firedancer only writes out a single slot, the wait-to-vote slot.
+   Firedancer writes the last slot of the highest voted or led window
+   as the root.
 
    Examples:
 
@@ -1294,7 +1295,7 @@ write_vote_history( fd_votor_tile_t * ctx ) {
   ctx->metrics.vote_history_write++;
 }
 
-/* read_vote_history returns the wait-to-vote slot of an Agave-compatible
+/* read_vote_history returns the root slot of an Agave-compatible
    vote history file, 0 if it is missing or empty. */
 
 static ulong
@@ -2072,7 +2073,7 @@ static void
 during_housekeeping( fd_votor_tile_t * ctx ) {
   if( FD_UNLIKELY( fd_clock_tile_recal_due( ctx->clock ) ) ) fd_clock_tile_recal( ctx->clock );
 
-  /* Spread handshakes to newly ranked peers across 10 seconds. */
+  /* Spread handshakes to newly ranked peers across 5 seconds. */
 
   if( FD_UNLIKELY( ctx->conn_ahead_slot!=ctx->next_epoch_slot ) ) {
     peer_t const * self = peers_query( ctx->peers, ctx->id_key, NULL );
@@ -2402,8 +2403,7 @@ metrics_write( fd_votor_tile_t * ctx ) {
   FD_MHIST_COPY      ( VOTOR, SERVER_PKT_RX_DURATION_NANOS,        ctx->quic_server->metrics.receive_duration        );
 }
 
-/* after_credit is the tile's event loop.  Each step handles at most
-   one item per pass, at most 9 votor_out frags in all:
+/* after_credit is the tile's event loop:
 
    1. notify if we can become leader
    2. retry un-acked reward votes

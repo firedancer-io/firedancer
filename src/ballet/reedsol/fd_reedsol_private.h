@@ -186,7 +186,8 @@ fd_reedsol_private_recover_var_256( ulong           shred_sz,
    the same time, this function computes them both.
 
    is_erased and output must point to the first element of arrays
-   indexed [0, N).  They must be aligned to 32 bytes.
+   indexed [0, N).  Alignment must satisfy the selected backend
+   (32 bytes for AVX, 16 for NEON, no extra alignment for scalar).
 
    Upon return, output[i] stores Pi(i) if is_erased[i]==0 and 1/Pi'(i)
    if is_erased[i]==1.  It's undefined behavior for is_erased to contain

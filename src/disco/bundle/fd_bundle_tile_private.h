@@ -116,7 +116,7 @@ struct fd_bundle_tile {
   long  builder_info_valid_until;
 
   /* Bundle subscriptions */
-  uchar packet_subscription_live : 1;  /* Want to subscribe to a stream? */
+  uchar packet_subscription_live : 1;  /* Packet subscription is established. */
   uchar packet_subscription_wait : 1;  /* Request already in-flight? */
   uchar bundle_subscription_live : 1;
   uchar bundle_subscription_wait : 1;

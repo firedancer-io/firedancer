@@ -165,7 +165,7 @@ fd_hpack_rd_next_raw( fd_hpack_rd_t * rd,
   }
 
   if( FD_UNLIKELY( (b0&0xc0)==0xc0 ) ) {
-    /* name indexed, value indexed, index >=128 */
+    /* name indexed, value indexed, index >=64 */
     ulong idx = fd_hpack_rd_varint( rd, b0, 0x7f ); /* may fail */
     return fd_hpack_rd_indexed( hdr, idx );
   }

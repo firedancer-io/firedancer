@@ -158,6 +158,7 @@ fd_reedsol_encode_abort( fd_reedsol_t * rs ) {
 }
 
 /* fd_reedsol_encode_fini finishes the in-progress encoding operation.
+   At least one data shred must have been added.
    Upon return, the parity shreds will be filled with the correct
    Reed-Solomon encoded parity data.  Upon return, this will no longer
    have any read or write interest in any of the provided shreds.

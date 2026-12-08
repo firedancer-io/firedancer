@@ -17,8 +17,8 @@
                turns rung bits into FUTEX_WAKEs, and runs the verifying
                sweep (seq_mirror vs seq_snap).  Lost-doorbell latency
                includes producer mirror updates (STEM_LAZY for stem
-               producers), bounded by the park cap.  The only
-               FUTEX_WAKE issuer.
+               producers), bounded by the park cap.  Issues wakes
+               for tiles parked on sleep-region words.
 
    word 0 = parked, nonzero = running (the value says why).  The
    doorbell is a hint: truth is level triggered (seqs, deadline) and

@@ -81,7 +81,7 @@
 
    To implement this, the hash value is chosen specially.  The first two
    keys, the mainnet and testnet tip payment programs, respectively map
-   to keys 1 and 0.  This means we can do a quick check: lookup each
+   to keys 0 and 1.  This means we can do a quick check: lookup each
    pubkey in the map.  If it comes from a bundle add the additional
    check that the index is <= 1 before throwing the transaction out. */
 #define MAP_PERFECT_0  ( _T1pyyaTNZsKv2WcRAB8oVnk93mLJw2XzjtVYqCsaHqt  ),

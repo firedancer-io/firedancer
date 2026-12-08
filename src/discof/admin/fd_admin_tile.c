@@ -242,8 +242,8 @@ unprivileged_init( fd_topo_t const *      topo,
 #define FD_SET_IDENTITY_STATE_REPLAY_HALT_REQUESTED    (2UL)
 
 /* State 3: REPLAY_HALTED
-     Replay has paused and the validator is no longer leader.  No more
-     slots will complete until Replay is unhalted.  Replay has switched
+     Replay has paused and the validator is no longer leader.  Pending
+     footer replies can still complete slots.  Replay has switched
      its own identity key and reported the voter's replay link sequence.
 
      At this point, we also have the guarantee that there are no more
@@ -268,7 +268,7 @@ unprivileged_init( fd_topo_t const *      topo,
      Repair, Gossip, Bundle, and Rserve will stop sending requests
      downstream to the sign tile.  This is done to avoid any mismatches
      with the identity key.  Their identity keys will be switched during
-     this step, except for Gossip, which switches during
+     this step, except for Gossip and Rserve, which switch during
      SIGNERS_UNHALT_REQUESTED.
 
      These tiles use the identity key to populate messages signed by the
@@ -313,24 +313,22 @@ unprivileged_init( fd_topo_t const *      topo,
        (c) Gossvf.  The gossvf tile uses the identity key to detect
            duplicate running instances of the same validator node as
            well as other message handling.
-       (d) Shred.  The shred tile uses the identity key to determine the
-           position of the validator in the Turbine tree and to sign
-           outgoing shreds.
-       (e) Event.  Outgoing events to the event server are signed with
+       (d) Event.  Outgoing events to the event server are signed with
            the identity key to authenticate the sender. */
 #define FD_SET_IDENTITY_STATE_ALL_SWITCH_REQUESTED     (8UL)
 
 /* State 9: ALL_SWITCHED
      All remaining tiles that use the identity key have confirmed that
-     they have switched to the new key.  Gossip has not yet updated its
-     identity key.  Repair, Gossip, Bundle, and Rserve remain halted. */
+     they have switched to the new key.  Gossip and Rserve have not yet
+     updated their identity keys.  Repair, Gossip, Bundle, and Rserve
+     remain halted. */
 #define FD_SET_IDENTITY_STATE_ALL_SWITCHED             (9UL)
 
 /* State 10: SIGNERS_UNHALT_REQUESTED
      Now that the sign tile is using the switched identity key, the
-     halted signers can be unhalted.  Gossip switches its identity key
-     during this step.  These are the same tiles from
-     SIGNERS_HALT_REQUESTED. */
+     halted signers can be unhalted.  Gossip and Rserve switch their keys
+     during this step.  Votor, Repair, Gossip, Bundle, and Rserve are
+     unhalted here. */
 #define FD_SET_IDENTITY_STATE_SIGNERS_UNHALT_REQUESTED (10UL)
 
 /* State 11: SIGNERS_UNHALTED

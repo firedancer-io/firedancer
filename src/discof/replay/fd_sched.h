@@ -159,8 +159,8 @@ struct fd_sched_txn_info {
 };
 typedef struct fd_sched_txn_info fd_sched_txn_info_t;
 
-/* The scheduler may return one of the following types of tasks for the
-   replay tile.
+/* Scheduler task types.  REWARDS is dispatched by replay after
+   claiming footer tiles; task_next_ready does not return it.
 
    e - passed down to exec tiles.
    i - replay completes the task immediately.
@@ -494,10 +494,9 @@ fd_sched_task_next_ready( fd_sched_t * sched, fd_sched_task_t * out );
    ruled the block invalid.
 
    If a block has been abandoned or marked dead for any reason, it'll be
-   pruned the moment in-flight task count hits 0 due to the last task
-   completing.  Then, in the immediate ensuing stem run loop,
-   fd_sched_pruned_block_next() will return the index for the corresponding bank
-   so the refcnt can be decremented for sched.
+   queued for release when its in-flight task count reaches 0.
+   fd_sched_pruned_block_next() returns its bank index so replay can
+   drop the scheduler reference; bank pruning follows separately.
 
    A sigverify task retires every transaction dispatched to exec_idx;
    txn_idx and data are ignored for it.

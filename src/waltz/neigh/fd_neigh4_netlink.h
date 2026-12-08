@@ -11,8 +11,6 @@
 
 struct nlmsghdr; /* forward declaration */
 
-/* FD_NEIGH_NETLINK_* gives error codes for netlink import operations. */
-
 FD_PROTOTYPES_BEGIN
 
 /* fd_neigh4_netlink_request_dump requests a dump of the IPv4 neighbor

@@ -256,7 +256,7 @@ fd_progcache_rec_push_tail( fd_progcache_rec_t * rec_pool,
   *rec_tail_idx = rec_idx;
 }
 
-/* Publishes rec (complete, read-locked) under the txn.  Returns the record now
+/* Publishes rec (LOADING, read-locked) under the txn.  Returns the record now
    serving this key: rec, or the winner's read-locked record if another tile won
    the race, or NULL if a mapped record has this key with different
    feature/deploy slots. */

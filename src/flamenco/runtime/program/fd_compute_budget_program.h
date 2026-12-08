@@ -95,10 +95,8 @@ fd_compute_budget_instr_decode( uchar const *               data,
 
 FD_PROTOTYPES_BEGIN
 
-/* Validates the requested compute budget limits. Returns an error if
-   the requested heap size is invalid, or if the loaded accounts data
-   size limit is 0. Also bounds the compute unit and loaded
-   accounts data size limits to a specified min / max value.
+/* Validates the requested heap size and caps the compute unit and
+   loaded accounts data size limits at their maximum values.
 
    https://github.com/anza-xyz/agave/blob/v2.3.1/compute-budget-instruction/src/compute_budget_instruction_details.rs#L101-L153 */
 int

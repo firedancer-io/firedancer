@@ -5,7 +5,7 @@
 #include "../runtime/sysvar/fd_sysvar_base.h"
 #include "../features/fd_features.h"
 
-#define MAX_SHRED_DESTS     40200UL /* 200 * 201 - 1 (exclude self) */
+#define MAX_SHRED_DESTS     40200UL /* 200 * 201, including self */
 #define MAX_SLOTS_PER_EPOCH 432000UL
 #define MAX_STAKE_WEIGHTS   2000UL  /* validator_admission_ticket limit */
 

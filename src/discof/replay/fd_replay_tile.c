@@ -88,11 +88,9 @@
      forcing completion but the long-term solution is to add support for
      fec_repairing coding shreds via Repair.
 
-  - FEC sets are delivered in partial-order to the Replay tile by the
-    Repair tile.  Currently Replay only supports replaying entry batches
-    so FEC sets need to reassembled into an entry batch before they can
-    be replayed.  The new Dispatcher will change this by taking a FEC
-    set as input instead. */
+  - Rotor delivers FEC sets in replayable order.  Replay passes each
+    FEC set directly to the scheduler, which parses the entry stream
+    across FEC boundaries. */
 
 /* Agave defines TIME_TO_COMPLETE_BLOCK_BROADCAST to adjust their slot
    end.  Our own telemetry data of finishing pack => shredding last
@@ -461,7 +459,7 @@ fd_update_delinquent( fd_replay_tile_t *   ctx,
      over the first slots of a new one. */
   fd_delinquent_epoch_roll( ctx, ctx->ag_last_settled, fork_epoch );
 
-  /* Only T-2 exposes stake and is_valid. */
+  /* Only T-2 exposes is_valid. */
   if( FD_UNLIKELY( reward_epoch!=fork_epoch ) ) return;
 
   /* Ranks are epoch-scoped, and forks can complete an epoch-E block
@@ -3111,9 +3109,8 @@ can_process_rotor_fec( fd_replay_tile_t       * ctx,
      - Without reasm there is no backfill: if the parent bank was
        evicted or its bank idx was reused, this FEC can't be
        processed, so drop it and notify rotor to redeliver.
-     - Rotor equivocating slots are guaranteed to be delivered starting
-       from FEC 0, so even equivocations mid-slot are delivered from
-       fec 0 */
+     - Rotor starts each slot version at its UpdateParent FEC, which
+       can have a nonzero index */
 
   int invalid_parent = !parent_fec_bank || parent_fec_bank->bank_seq!=parent->bank_seq;
   if( FD_UNLIKELY( invalid_parent ) ) {
@@ -3593,8 +3590,7 @@ process_exec_task_done( fd_replay_tile_t *          ctx,
       }
       if( FD_UNLIKELY( err && bank->state!=FD_BANK_STATE_DEAD ) ) {
         /* Every transaction in a valid block has to sigverify.
-           Otherwise, we should mark the block as dead.  Also freeze the
-           bank if possible. */
+           Otherwise, mark the block as dead and abandon its scheduler work. */
         mark_bank_dead( ctx, stem, bank->idx, FD_EVENT_BLOCK_COMPLETED_DEAD_REASON_SIGVERIFY_FAILED, FD_EVENT_BLOCK_COMPLETED_ABANDONED_REASON_NOT_ABANDONED, NULL );
         fd_sched_block_abandon( ctx->sched, bank->idx, FD_SCHED_ABANDON_INVALID );
       }
@@ -4939,9 +4935,10 @@ during_housekeeping( fd_replay_tile_t * ctx ) {
 
 /* Credits are checked against the out link with the fewest, so the
    burst is the most frags one stem iteration publishes to any one out
-   link.  after_credit publishes at most 3, from boot (slot completed,
-   next leader, root advanced) or try_fini_leader chaining into the
-   next leader slot (slot completed, next leader, became leader).
+   link.  Boot publishes from returnable_frag (slot completed, next
+   leader, root advanced).  after_credit publishes at most 3 when
+   try_fini_leader chains into the next leader slot (slot completed,
+   next leader, became leader).
    returnable_frag publishes the most on a completed sigverify task:
    slot dead plus one txn_executed per transaction.  Every
    after_credit path that publishes returns nonzero, which skips the

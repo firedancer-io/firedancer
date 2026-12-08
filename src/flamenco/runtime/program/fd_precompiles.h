@@ -3,12 +3,7 @@
 
 /* fd_precompiles.h provides APIs for "precompiled"-type builtin
    programs.  These programs undergo special treatment during cost
-   tracking and transaction execution.
-
-   The current set of precompiles requires s2n-bignum (vendored in
-   src/third_party/s2n-bignum), which some machine configs don't build.
-   To avoid link errors in such a situation, precompiles are resolved at
-   runtime (as opposed to compile-time). */
+   tracking and transaction execution. */
 
 #include "../fd_executor.h"
 
@@ -18,7 +13,8 @@
    the order they decided to write their code.
    These are all fatal errors, so the specific errors don't matter for
    consensus.
-   To simplify our fuzzers, we return the same error code for all errors. */
+   Precompile failures return a custom instruction error, with the
+   specific precompile error stored in txn_out->err.custom_err. */
 #define FD_EXECUTOR_PRECOMPILE_ERR_PUBLIC_KEY                    ( 0 )
 #define FD_EXECUTOR_PRECOMPILE_ERR_RECOVERY_ID                   ( 1 )
 #define FD_EXECUTOR_PRECOMPILE_ERR_SIGNATURE                     ( 2 )
@@ -44,11 +40,7 @@ typedef struct fd_native_prog_info fd_native_prog_info_t;
 
 FD_PROTOTYPES_BEGIN
 
-/* High-level precompile API
-
-   These symbols are always available.  If precompiles are requested but
-   the user has not installed them / does not have necessary deps,
-   terminates with FD_LOG_ERR. */
+/* High-level precompile API */
 
 fd_precompile_program_t const *
 fd_precompiles( void );
@@ -56,10 +48,7 @@ fd_precompiles( void );
 fd_exec_instr_fn_t
 fd_executor_lookup_native_precompile_program( fd_pubkey_t const * pubkey );
 
-/* Raw precompile symbols
-
-   These might not be linked into the binary depending on build
-   configuration. */
+/* Raw precompile symbols */
 
 /* fd_precompile_ed25519_verify is the instruction processing entrypoint
    for the Ed25519 precompile. */

@@ -388,8 +388,7 @@ FD_UNIT_TEST( test_account_data ) {
   ulong off;
   uchar acc[512];
 
-  /* Complete snapshot with one account (acc_vec_bytes < tar file_bytes,
-     producing garbage region). */
+  /* Complete snapshot with one account and a trailing partial header. */
   fd_ssparse_init( p );
   ulong data_len   = 16UL;
   ulong acc_vec_sz = 136UL + data_len;

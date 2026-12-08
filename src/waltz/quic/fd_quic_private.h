@@ -342,9 +342,9 @@ fd_quic_handle_v1_one_rtt( fd_quic_t *      quic,
    Memory region [frame_ptr,frame_ptr+frame_sz) contains the serialized
    QUIC frame (may contain arbitrary zero padding at the beginning).
 
-   Returns value in (0,buf_sz) if the frame was successfully processed.
+   Returns value in (0,frame_sz] if the frame was successfully processed.
    Returns FD_QUIC_PARSE_FAIL if the frame was inherently malformed.
-   Returns 0 or value in [buf_sz,ULONG_MAX) in case of a protocol
+   Returns 0 or a value greater than frame_sz in case of a protocol
    violation. */
 
 ulong
@@ -358,9 +358,9 @@ fd_quic_handle_v1_frame( fd_quic_t *       quic,
 /* fd_quic_lazy_ack_pkt enqueues future acknowledgement for the given
    packet.  The ACK will be sent out at a fd_quic_service call.  The
    delay is determined by the fd_quic_config_t ack_threshold and
-   ack_delay settings.   Respects pkt->ack_flag (ACK_FLAG_RQD schedules
-   an ACK instantly, ACK_FLAG_CANCEL suppresses the ACK by making this
-   function behave like a no-op)  */
+   ack_delay settings.   Respects pkt->ack_flag (ACK_FLAG_RQD marks
+   the packet ACK-eliciting, ACK_FLAG_CANCEL suppresses the ACK by
+   making this function behave like a no-op)  */
 
 int
 fd_quic_lazy_ack_pkt( fd_quic_t *           quic,

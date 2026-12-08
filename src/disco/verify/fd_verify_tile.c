@@ -287,8 +287,7 @@ after_frag( fd_verify_ctx_t *   ctx,
      and via the normal path (without a tip).  Regardless of which
      arrives first, we want to pack the one with the tip.  Thus, we
      exempt bundles from the normal HA dedup checks.  The dedup tile
-     will still do a full-bundle dedup check to make sure to drop any
-     identical bundles. */
+     still checks for duplicate signatures within each bundle. */
   ulong dedup_tag = 0UL;
   if( FD_LIKELY( !bundle_id ) ) {
     dedup_tag = fd_hash( ctx->hashmap_seed, fd_txn_m_payload( txnm )+txnt->signature_off, 64UL );

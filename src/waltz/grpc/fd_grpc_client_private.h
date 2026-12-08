@@ -92,8 +92,8 @@ fd_grpc_h2_stream_upcast( fd_h2_stream_t * stream ) {
 
    Irregular state transitions:
 
-   - CLOSE_TX->IDLE: Server aborts stream before request is fully sent.
-   - OPEN->IDLE: Server aborts stream before response is received. */
+   - OPEN->IDLE: Server aborts stream before request is fully sent.
+   - CLOSE_TX->IDLE: Server aborts stream before response is received. */
 
 struct fd_grpc_client_private {
   fd_grpc_client_callbacks_t const * callbacks;

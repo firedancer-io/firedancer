@@ -84,14 +84,12 @@ fd_ssarchive_parse_filename( char const * _name,
   return 0;
 }
 
-/* Given a directory on the filesystem, determine the most recent (full,
-   incremental) slot pair, whether each snapshot is zstd compressed, the
-   associated full and incremental hashes, and the snapshot paths.  The
-   incremental slot is set to ULONG_MAX if the highest pair is just a
-   full snapshot alone, or if incremental_snapshot is 0 (only full
-   snapshots are considered).  In this case, incremental_path is left
-   empty, *incremental_is_zstd is set to 0, and incremental_hash is
-   zeroed.
+/* Given a directory, select the full/incremental pair with the highest
+   incremental slot.  If no pair exists, or incremental_snapshot is 0,
+   select the newest full snapshot alone.  A pair takes precedence over
+   a newer full snapshot.  Returns slots, compression flags, hashes and
+   paths.  Without an incremental, its slot is ULONG_MAX, path is empty,
+   compression flag is 0, and hash is zeroed.
 
    Returns -1 on failure, and 0 on success. */
 

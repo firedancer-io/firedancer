@@ -29,7 +29,7 @@
 
 /* FD_MCACHE_{LG_BLOCK,LG_INTERLEAVE,BLOCK} specifies how recent
    fragment meta data should be packed into mcaches.  LG_BLOCK should be
-   in [1,64).  LG_INTERLEAVE should be in [0,FD_MCACHE_BLOCK).  BLOCK ==
+   in [0,64).  LG_INTERLEAVE should be in [0,LG_BLOCK].  BLOCK ==
    2^LG_BLOCK.  See below for more details. */
 
 #define FD_MCACHE_LG_BLOCK      (0)
@@ -216,7 +216,7 @@ fd_mcache_seq_update( ulong * _seq,
    publishing a new sequence number atomically unpublishes the oldest
    sequence number implicitly).
 
-   FD_MCACHE_LG_INTERLEAVE is in [0,FD_MCACHE_LG_BLOCK) and controls the
+   FD_MCACHE_LG_INTERLEAVE is in [0,FD_MCACHE_LG_BLOCK] and controls the
    details of this mapping.  LG_INTERLEAVE 0 indicates no interleaving.
    Values from 1 to LG_BLOCK space out sequential frag meta data in
    memory to avoid false sharing between producers and fast consumers to

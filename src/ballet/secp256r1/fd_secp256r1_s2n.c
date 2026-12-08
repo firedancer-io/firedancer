@@ -296,9 +296,9 @@ fd_secp256r1_point_eq_x( fd_secp256r1_point_t const *  p,
   return FD_SECP256R1_FAILURE;
 }
 
-/* Given the projective point `r` and the affine point `p`,
+/* Given the projective point `a` and the affine point `b`,
    returns 1 if they are equal and 0 otherwise.
-   Assumes that `p` X and Y coordinates are in Montgomery domain. */
+   Assumes that `b` X and Y coordinates are in Montgomery domain. */
 static inline int
 fd_secp256r1_point_eq_mixed( fd_secp256r1_point_t const * a,
                              ulong                const   b[ 8 ] ) {

@@ -37,7 +37,7 @@ pwritev2: (eq (arg 0) accounts_fd)
 # accounts database: allocate more space from the disk
 #
 # The accounts database allocates more space from the underlying storage
-# device in 1GiB chunks, as it runs out.
+# device one partition at a time, as it runs out.
 fallocate: (and (eq (arg 0) accounts_fd)
                 (eq (arg 1) 0))
 

@@ -27,7 +27,7 @@ struct __attribute__((packed)) fd_tls_ext_hdr {
 typedef struct fd_tls_ext_hdr fd_tls_ext_hdr_t;
 
 /* Supported TLS versions (RFC 8446)
-   Type: FD_TLS_EXT_TYPE_SUPPORTED_VERSIONS */
+   Type: FD_TLS_EXT_SUPPORTED_VERSIONS */
 
 struct fd_tls_ext_supported_versions {
   uchar tls13 : 1;
@@ -36,7 +36,7 @@ struct fd_tls_ext_supported_versions {
 typedef struct fd_tls_ext_supported_versions fd_tls_ext_supported_versions_t;
 
 /* Server name indication (RFC 6066)
-   Type: FD_TLS_EXT_TYPE_SERVER_NAME (0) */
+   Type: FD_TLS_EXT_SERVER_NAME (0) */
 
 struct fd_tls_ext_server_name {
   ushort host_name_len;    /* Length of name cstr (excluding NUL) */
@@ -46,7 +46,7 @@ struct fd_tls_ext_server_name {
 typedef struct fd_tls_ext_server_name fd_tls_ext_server_name_t;
 
 /* Supported ECDHE groups (RFC 8422, 7919)
-   Type: FD_TLS_EXT_TYPE_SUPPORTED_GROUPS */
+   Type: FD_TLS_EXT_SUPPORTED_GROUPS */
 
 struct fd_tls_ext_supported_groups {
   uchar x25519 : 1;
@@ -55,7 +55,7 @@ struct fd_tls_ext_supported_groups {
 typedef struct fd_tls_ext_supported_groups fd_tls_ext_supported_groups_t;
 
 /* Supported signature schemes (RFC 8446)
-   Type: FD_TLS_EXT_TYPE_SIGNATURE_ALGORITHMS */
+   Type: FD_TLS_EXT_SIGNATURE_ALGORITHMS */
 
 struct fd_tls_ext_signature_algorithms {
   uchar ed25519                : 1;

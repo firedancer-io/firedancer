@@ -128,9 +128,11 @@ FD_STATIC_ASSERT( FD_TXNCACHE_MAX_SLOT_DELTAS<=FD_SLOT_DELTA_MAX_ENTRIES, txncac
 /* A blockhash group is one (slot, blockhash) pair in the status cache,
    holding the txnhash offset for that blockhash and the entries of the
    transactions executed in that slot which referenced the blockhash.
-   Agave inserts every processed transaction into the status cache twice
-   (once with message hash and once with signature), both times under
-   the same blockhash and slot.  Groups can reference any blockhash,
+   Agave can insert message-hash and signature entries under the same
+   blockhash and slot.  Nonce transactions omit the message-hash entry,
+   and signature entries depend on
+   store_transaction_signatures_in_status_cache.  Groups can reference
+   any blockhash,
    including durable nonces that are not in the recent blockhash queue.
    So an honest slot has at most txncache_max_groups_per_slot groups
    (config->limits.max_txn_per_slot).  Snapshots exceeding this are
@@ -1104,8 +1106,8 @@ populate_txncache( fd_snapin_tile_t *                     ctx,
   ulong chain_len = recent_cnt;
 
   /* Chain position of the block that registered each hash_index, by
-     slot delta rank r (hash_index seq_max-r): the newest link whose
-     hash_index is at most seq_max-r.  For a present index that is its
+     slot delta rank r (hash_index seq_max-r): the oldest link whose
+     hash_index is at least seq_max-r.  For a present index that is its
      own link; for a skipped one it is the nearest newer link, since the
      block that registered it shares that link's blockhash.  Ranks past
      the oldest entry cannot reference a recent blockhash; they map past

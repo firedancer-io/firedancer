@@ -651,7 +651,7 @@ zip_end_frame( fd_snapmk_t * ctx ) {
   if( ctx->zstd_frame_open || ctx->raw_buf.size ) zip_flush( ctx, ZSTD_e_end );
 }
 
-/* zip_align aligns the Zstandard compressed stream by 512 bytes using
+/* zip_align aligns the Zstandard compressed stream to 4096 bytes using
    skippable frames. */
 
 static void

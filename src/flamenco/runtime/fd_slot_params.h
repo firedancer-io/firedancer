@@ -206,7 +206,8 @@ fd_slot_params_next_transition( fd_features_t const *       features,
    taking into account any reduce_slot_time feature gate activations
    between the two slots.
 
-   This is equivalent to Agave's slot_range_duration_nanos
+   Agave's slot_range_duration_nanos uses an inclusive end slot;
+   callers must adjust the bounds when comparing with
    https://github.com/anza-xyz/agave/blob/v4.2/runtime/src/slot_params.rs#L295-L320 */
 
 FD_FN_PURE ulong
@@ -219,7 +220,7 @@ fd_slot_params_slot_range_duration_ns( fd_bank_t const * bank,
    account any reduce_slot_time feature gate activations between the
    two slots.
 
-   This is equivalent to Agave's slot_range_duration_in_years:
+   Agave's slot_range_duration_in_years uses an inclusive end slot:
    https://github.com/anza-xyz/agave/blob/v4.2/runtime/src/bank.rs#L2850-L2874 */
 
 FD_FN_PURE double

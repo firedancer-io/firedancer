@@ -187,7 +187,7 @@ fd_bn254_fp_pow( fd_bn254_fp_t * restrict r,
                  fd_bn254_fp_t const *    a,
                  fd_uint256_t  const *    b );
 
-/* Extern fns, defined in fd_bn254_field_ext.c */
+/* Extern fns */
 
 fd_bn254_fp2_t *
 fd_bn254_fp2_pow( fd_bn254_fp2_t * restrict r,
@@ -212,7 +212,7 @@ fd_bn254_fp12_t *
 fd_bn254_fp12_sqr( fd_bn254_fp12_t * r,
                    fd_bn254_fp12_t const * a );
 
-/* Extern fns, defined in fd_bn254_g1.c */
+/* Extern fns */
 
 uchar *
 fd_bn254_g1_tobytes( uchar                 out[64],
@@ -294,7 +294,7 @@ fd_bn254_g2_frombytes_check_subgroup( fd_bn254_g2_t * p,
                                       uchar const     in[128],
                                       int             big_endian );
 
-/* Extern fns, defined in fd_bn254_pairing.c */
+/* Extern fns */
 
 fd_bn254_fp12_t *
 fd_bn254_fp12_pow_x( fd_bn254_fp12_t * restrict r,

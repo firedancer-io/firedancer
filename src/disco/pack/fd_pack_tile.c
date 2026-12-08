@@ -222,11 +222,12 @@ typedef struct {
 
   /* The number of microblocks we have packed for the current leader
      slot.  Will always be <= slot_max_microblocks.  We must track
-     this so that when we are done we can tell the PoH tile how many
-     microblocks to expect in the slot. */
+     this so that done_packing reports how many microblocks to expect
+     in the slot. */
   ulong slot_microblock_cnt;
 
-  /* Counter which increments when we've finished packing for a slot */
+  /* Increments per published microblock (per transaction for bundles)
+     and when packing for a slot finishes. */
   uint pack_idx;
 
   ulong pack_txn_cnt; /* total num transactions packed since startup */
@@ -235,7 +236,7 @@ typedef struct {
   ulong slot_bundle_txn_cnt; /* bundled txns scheduled into leader_slot */
 
   /* The maximum number of microblocks that can be packed in this slot.
-     Provided by the PoH tile when we become leader.*/
+     Provided by replay when we become leader.*/
   ulong slot_max_microblocks;
 
   /* Cap (in bytes) of the amount of transaction data we produce in each
@@ -351,8 +352,8 @@ typedef struct {
      outcome. */
   fd_pack_sched_results_snap_t last_sched_metrics[ 1 ];
 
-    /* last_sched_metrics is a snapshot of the schedule outcome counters
-       at the last start-of-leader-block event. */
+  /* start_block_sched_metrics is a snapshot of the schedule outcome
+     counters at the last start-of-leader-block event. */
   fd_pack_sched_results_snap_t start_block_sched_metrics[ 1 ];
 
   struct {

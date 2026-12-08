@@ -183,7 +183,7 @@ fd_vm_prepare_instruction( fd_instr_info_t *        callee_instr,
     ulong duplicate_index = duplicate_indices[i];
 
     /* Failing this condition is technically impossible, but it is probably safest to keep this in
-       so that we throw InstructionError::NotEnoughAccountKeys at the same point at Solana does,
+       so that we throw InstructionError::MissingAccount at the same point at Solana does,
        in the event any surrounding code is changed.
        https://github.com/anza-xyz/agave/blob/v4.0.0-beta.7/program-runtime/src/invoke_context.rs#L345-L366 */
     if ( FD_LIKELY( duplicate_index < deduplicated_instruction_accounts_cnt ) ) {

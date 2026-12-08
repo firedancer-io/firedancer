@@ -1423,8 +1423,6 @@ fd_quic_handle_v1_initial( fd_quic_t *               quic,
         fd_quic_crypto_decrypt_hdr( cur_ptr, tot_sz,
                                     pn_offset,
                                     rx_keys ) != FD_QUIC_SUCCESS ) ) {
-    /* As this is an INITIAL packet, change the status to DEAD, and allow
-        it to be reaped */
     FD_DEBUG( FD_LOG_DEBUG(( "fd_quic_crypto_decrypt_hdr failed" )) );
     quic->metrics.pkt_decrypt_fail_cnt[ fd_quic_enc_level_initial_id ]++;
     return FD_QUIC_PARSE_FAIL;
@@ -1766,7 +1764,6 @@ fd_quic_handle_v1_handshake(
                                 pn_offset,
                                 pkt_number,
                                 &conn->keys[2][0] ) != FD_QUIC_SUCCESS ) ) {
-    /* remove connection from map, and insert into free list */
     FD_DEBUG( FD_LOG_DEBUG(( "fd_quic_crypto_decrypt failed" )) );
     FD_DTRACE_PROBE_3( quic_err_decrypt_handshake_pkt, pkt->ip4, conn->our_conn_id, pkt->pkt_number );
     quic->metrics.pkt_decrypt_fail_cnt[ fd_quic_enc_level_handshake_id ]++;
@@ -2086,7 +2083,6 @@ fd_quic_handle_v1_one_rtt( fd_quic_t *      quic,
                                 pn_offset,
                                 pkt_number,
                                 keys ) != FD_QUIC_SUCCESS ) ) {
-    /* remove connection from map, and insert into free list */
     FD_DTRACE_PROBE_3( quic_err_decrypt_1rtt_pkt, pkt->ip4, conn->our_conn_id, pkt->pkt_number );
     quic->metrics.pkt_decrypt_fail_cnt[ fd_quic_enc_level_appdata_id ]++;
     return FD_QUIC_PARSE_FAIL;

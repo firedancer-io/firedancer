@@ -276,10 +276,6 @@ fd_pack_compute_cost( fd_txn_t const * txn,
        possibly allocate more than 10kB per account are below.
        Additionally, none of the above programs allocate at all.
 
-       The vote program may allocate FD_VOTE_STATE_V3_SZ or V4, which
-       are both 3762 bytes.  It is caught by the general case and
-       overestimated at 10kB per account, which is fine.
-
        Note: This complexity here is pretty gross, but we need a better
        bound for allocated_data than 20 MiB, and this seems to be the best
        way. */
@@ -440,7 +436,7 @@ fd_pack_compute_cost( fd_txn_t const * txn,
   signature_cstr, signature_cost, writable_cost, instr_data_cost, non_builtin_cnt, *loaded_account_data_cost, precompile_sig_cnt, *fee));
 #endif
 
-  /* <= FD_PACK_MAX_COST, so no overflow concerns */
+  /* <= FD_PACK_MAX_TXN_COST, so no overflow concerns */
   ulong total_cost = signature_cost + writable_cost + (ulong)(*execution_cost) + instr_data_cost + *loaded_account_data_cost;
 
   return total_cost;

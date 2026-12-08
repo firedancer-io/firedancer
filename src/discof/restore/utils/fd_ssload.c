@@ -490,7 +490,7 @@ fd_ssload_recover_apply( fd_snapshot_manifest_t * manifest,
       ec->prev_credits_delta[ cnt ] = elem->epoch_credits[ j ].prev_credits - ec->base_credits;
       cnt++;
     }
-    /* Manifest validation already rejects non-increasing epochs (except
+    /* Manifest validation already rejects decreasing epochs (except
        Alpenglow marker). */
     ec->cnt = (uchar)cnt;
     epoch_credits_len++;
