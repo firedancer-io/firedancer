@@ -494,8 +494,7 @@ test_stream_replaces_delegation( void ) {
   FD_TEST( !writer_append_account( stream, late.uc, plain_owner, plain_data, 300UL, 5UL, 0UL, 0 ) );
   FD_TEST( !writer_flush( stream ) );
 
-  snap->full      = 0;
-  snap->full_slot = 100UL;
+  snap->full = 0;
   FD_TEST( !writer_append_account( snap, late.uc,  plain_owner, plain_data, 200UL, 5UL, 0UL, 0 ) );
   FD_TEST( !writer_append_account( snap, early.uc, plain_owner, plain_data, 200UL, 5UL, 0UL, 0 ) );
   FD_TEST( !writer_flush( snap ) );
@@ -513,6 +512,63 @@ test_stream_replaces_delegation( void ) {
   test_env_free( env );
 }
 
+/* Behind a fast boot the full and the incremental go on one fork and
+   the newer slot wins, so the incremental can load first.  Both
+   orders leave the same lamports and the same stake delegations. */
+
+static void
+test_incremental_before_full( void ) {
+  for( int incr_first=0; incr_first<2; incr_first++ ) {
+    test_env_t env[ 1 ];
+    test_env_init( env, 9UL );
+    fd_snapin_tile_t *       snap = &env->worker[ 1 ];
+    fd_stake_delegations_t * sd   = snap->stake_delegations;
+
+    fd_accdb_snapshot_hide_parent( snap->accdb, fd_accdb_attach_child( snap->accdb, env->root ) );
+    snap->fast_boot.enabled = 1;
+
+    /* Both are delegations in the full.  In the incremental moved
+       still is, with more stake, and closed has no lamports. */
+    fd_pubkey_t      moved  = { .ul = { 0x61UL } };
+    fd_pubkey_t      closed = { .ul = { 0x62UL } };
+    uchar            plain_owner[ 32UL ] = { 0x42U };
+    uchar            plain_data [ 1UL  ] = {0};
+    uchar const *    stake_owner = fd_solana_stake_program_id.uc;
+    fd_stake_state_t stake[ 1 ];
+    fd_memset( stake, 0, sizeof(stake) );
+    stake->stake_type                                = FD_STAKE_STATE_STAKE;
+    stake->stake.stake.delegation.activation_epoch   = 1UL;
+    stake->stake.stake.delegation.deactivation_epoch = ULONG_MAX;
+
+    for( int pass=0; pass<2; pass++ ) {
+      snap->full = pass==incr_first;
+      if( snap->full ) {
+        stake->stake.stake.delegation.stake = 7UL;
+        FD_TEST( !writer_append_account( snap, moved.uc,  stake_owner, (uchar const *)stake, 100UL, 1000UL, sizeof(fd_stake_state_t), 0 ) );
+        FD_TEST( !writer_append_account( snap, closed.uc, stake_owner, (uchar const *)stake, 100UL, 1000UL, sizeof(fd_stake_state_t), 0 ) );
+      } else {
+        stake->stake.stake.delegation.stake = 9UL;
+        FD_TEST( !writer_append_account( snap, moved.uc,  stake_owner, (uchar const *)stake, 200UL, 2000UL, sizeof(fd_stake_state_t), 0 ) );
+        FD_TEST( !writer_append_account( snap, closed.uc, plain_owner, plain_data,           200UL, 0UL,    0UL,                      0 ) );
+      }
+      FD_TEST( !writer_flush( snap ) );
+    }
+
+    /* Loaded second, the full's two older records are ignored. */
+    FD_TEST( snap->metrics.accounts_ignored==( incr_first ? 2UL : 0UL ) );
+    snap->lead.manifest_capitalization = 2000UL;
+    FD_TEST( !validate_capitalization( snap ) );
+
+    ulong warmup_cooldown_rate_epoch = 0UL;
+    fd_stake_delegations_refresh( sd, 2UL, NULL, &warmup_cooldown_rate_epoch, 0 );
+    fd_stake_delegation_t d[ 1 ];
+    FD_TEST(  test_stake_delegations_find_copy( sd, &moved, d ) && d->stake==9UL );
+    FD_TEST( !test_stake_delegations_contains( sd, &closed ) );
+
+    test_env_free( env );
+  }
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -523,6 +579,7 @@ main( int     argc,
   test_capitalization_versions_past_2_64();
   test_capitalization_crafted_mismatch();
   test_stream_replaces_delegation();
+  test_incremental_before_full();
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

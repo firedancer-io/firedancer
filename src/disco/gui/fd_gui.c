@@ -3029,7 +3029,7 @@ fd_gui_handle_snapshot_update( fd_gui_t *                 gui,
   FD_TEST( msg && fd_cstr_nlen( msg->read_path, 1 ) );
 
   ulong prev_slot = fd_gui_boot_snapshot_slot( gui );
-  if( msg->type==FD_SNAPCT_SNAPSHOT_TYPE_FULL ) {
+  if( msg->type==FD_SNAPCT_SNAPSHOT_TYPE_FULL && !gui->summary.boot_progress.fast_boot_stream_tile_cnt ) {
     gui->summary.boot_progress.loading_snapshot[ FD_GUI_BOOT_PROGRESS_INCREMENTAL_SNAPSHOT_IDX ].slot = ULONG_MAX;
     gui->summary.boot_progress.loading_snapshot[ FD_GUI_BOOT_PROGRESS_INCREMENTAL_SNAPSHOT_IDX ].read_path[ 0 ] = '\0';
   }

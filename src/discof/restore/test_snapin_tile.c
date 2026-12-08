@@ -1768,33 +1768,18 @@ test_snoop_outcomes( fd_wksp_t * wksp ) {
   FD_TEST( test_stake_delegations_find_copy( stake_delegations, &acc_e, d ) && !d->lamports && d->slot==31U );
   test_write_replaced_slot = 1UL;
 
-  /* Behind a fast boot stream the incremental shares the full's fork,
-     so a replaced version at or below the full's slot came from the
-     full: tombstoned only if present.  Above it: tombstoned. */
-  ctx->fast_boot.enabled = 1;
-  ctx->full              = 0;
-  ctx->full_slot         = 20UL;
-  test_write_replaced_slot = 20UL;
-  write_one( ctx, &acc_b, &fd_solana_system_program_id, 0UL, NULL, 0UL, 40UL, FD_ACCDB_SNAPSHOT_WRITE_REPLACED );
-  FD_TEST( !test_stake_delegations_contains( stake_delegations, &acc_b ) );
-  test_write_replaced_slot = 21UL;
-  write_one( ctx, &acc_b, &fd_solana_system_program_id, 0UL, NULL, 0UL, 41UL, FD_ACCDB_SNAPSHOT_WRITE_REPLACED );
-  FD_TEST( test_stake_delegations_find_copy( stake_delegations, &acc_b, d ) && !d->lamports && d->slot==41U );
-
   /* The stream's record supersedes a snapshot copy that a snapshot
      tile may still hold: tombstoned whether present or not, at the
      stream's slot. */
   fd_pubkey_t acc_f = { .ul = { 106UL } };
-  ctx->fast_boot.stream = 1;
-  ctx->lead.bank_slot   = 45UL;
+  ctx->fast_boot.enabled = 1;
+  ctx->fast_boot.stream  = 1;
+  ctx->lead.bank_slot    = 45UL;
   write_one( ctx, &acc_f, &fd_solana_system_program_id, 0UL, NULL, 0UL, 50UL, FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS );
   FD_TEST( test_stake_delegations_find_copy( stake_delegations, &acc_f, d ) && !d->lamports && d->slot==45U );
   ctx->lead.bank_slot    = 0UL;
   ctx->fast_boot.stream  = 0;
   ctx->fast_boot.enabled = 0;
-  ctx->full              = 1;
-  ctx->full_slot         = 0UL;
-  test_write_replaced_slot = 1UL;
 }
 
 /* A stream record is written at the stream's slot, whatever slot the
@@ -3309,8 +3294,8 @@ test_stream_late_genesis( void ) {
 }
 
 /* Behind a fast boot the full and incremental snapshots load on the
-   root fork, hidden from the stream fork.  Workers write the full,
-   then the incremental, on that fork.  Once they are in and replay
+   root fork, hidden from the stream fork.  Workers write the
+   incremental, then the full, there.  Once they are in and replay
    runs on the stream, tile 0 marks the load written, for the accounts
    database to show them, and has the stream pipeline stopped.  A wrong
    lamport total fails the load instead. */
@@ -3352,21 +3337,9 @@ test_background_snapshot( void ) {
     after_credit( &cl->ctx[ 0 ], (fd_stem_context_t *)1UL, NULL, &busy );
     FD_TEST( !busy && !cl->ctx[ 0 ].lead.fast_boot.snapshot_finished && !test_accdb_advance_root_cnt );
 
-    /* The full, then the incremental, both on the snapshot fork, each
+    /* The incremental, then the full, both on the snapshot fork, each
        claimed from a fresh ticket, both written without incremental
        bookkeeping. */
-    for( ulong t=1UL; t<n; t++ ) send_control( &cl->ctx[ t ], 0UL, FD_SNAPSHOT_MSG_CTRL_INIT_FULL );
-    for( ulong t=1UL; t<n; t++ ) {
-      start_processing_attempt( &cl->ctx[ t ] );
-      FD_TEST( cl->ctx[ t ].full && cl->ctx[ t ].load_fork==20UL && cl->ctx[ t ].claimed_appendvec==t-1UL );
-      ulong pw = test_pwrite_call_cnt;
-      test_write_mode = -1;
-      FD_TEST( !writer_append_account( &cl->ctx[ t ], pubkey, owner, NULL, 100UL, 5UL, 0UL, 0 ) );
-      FD_TEST( !writer_flush( &cl->ctx[ t ] ) );
-      FD_TEST( test_write_mode==FD_ACCDB_SNAPSHOT_MODE_FULL && test_pwrite_call_cnt==pw+1UL );
-      cl->ctx[ t ].state = FD_SNAPSHOT_STATE_FINISHING;
-      send_control( &cl->ctx[ t ], 0UL, FD_SNAPSHOT_MSG_CTRL_NEXT );
-    }
     for( ulong t=1UL; t<n; t++ ) send_control( &cl->ctx[ t ], 0UL, FD_SNAPSHOT_MSG_CTRL_INIT_INCR );
     for( ulong t=1UL; t<n; t++ ) {
       start_processing_attempt( &cl->ctx[ t ] );
@@ -3376,6 +3349,20 @@ test_background_snapshot( void ) {
       FD_TEST( !writer_append_account( &cl->ctx[ t ], pubkey, owner, NULL, 101UL, 5UL, 0UL, 0 ) );
       FD_TEST( !writer_flush( &cl->ctx[ t ] ) );
       FD_TEST( test_write_mode==FD_ACCDB_SNAPSHOT_MODE_FULL && test_pwrite_call_cnt==pw+1UL );
+      cl->ctx[ t ].state = FD_SNAPSHOT_STATE_FINISHING;
+      send_control( &cl->ctx[ t ], 0UL, FD_SNAPSHOT_MSG_CTRL_NEXT );
+    }
+    for( ulong t=1UL; t<n; t++ ) send_control( &cl->ctx[ t ], 0UL, FD_SNAPSHOT_MSG_CTRL_INIT_FULL );
+    for( ulong t=1UL; t<n; t++ ) {
+      start_processing_attempt( &cl->ctx[ t ] );
+      FD_TEST( cl->ctx[ t ].full && cl->ctx[ t ].load_fork==20UL && cl->ctx[ t ].claimed_appendvec==t-1UL );
+      ulong pw = test_pwrite_call_cnt;
+      test_write_mode = -1;
+      FD_TEST( !writer_append_account( &cl->ctx[ t ], pubkey, owner, NULL, 100UL, 5UL, 0UL, 0 ) );
+      FD_TEST( !writer_flush( &cl->ctx[ t ] ) );
+      FD_TEST( test_write_mode==FD_ACCDB_SNAPSHOT_MODE_FULL && test_pwrite_call_cnt==pw+1UL );
+      /* The full's start keeps the incremental's count. */
+      FD_TEST( cl->ctx[ t ].metrics.accounts_loaded==2UL );
       cl->ctx[ t ].state = FD_SNAPSHOT_STATE_FINISHING;
     }
     FD_TEST( !cl->ctx[ 0 ].shmem->fast_boot.snapshots_done && !test_accdb_advance_root_cnt );

@@ -378,8 +378,8 @@ test_stream_signals( void ) {
   FD_TEST( ctx->state==FD_SNAPCT_STATE_SHUTDOWN && test_publish_cnt==1UL && test_publish_sig==FD_SNAPSHOT_MSG_CTRL_SHUTDOWN );
 }
 
-/* The snapct behind a fast boot loads the full the stream is on, then
-   the incremental made at the stream's start, both by their exact
+/* The snapct behind a fast boot loads the incremental made at the
+   stream's start, then the full the stream is on, both by their exact
    names. */
 static void
 test_background_snapshot_instance( void ) {
@@ -440,18 +440,46 @@ test_background_snapshot_instance( void ) {
   FD_TEST( ctx->predicted_incremental.full_slot==100UL && ctx->predicted_incremental.slot==150UL && ctx->predicted_incremental.committed );
   FD_TEST( ctx->load_incremental );
 
-  /* The stream is named once, before its full. */
+  /* The stream is named once, before its snapshots. */
   pid_t pid; int status;
   pid = fork(); FD_TEST( pid>=0 );
   if( !pid ) { returnable_frag( ctx, 0UL, 0UL, FD_SNAPSHOT_MSG_STREAM_INIT, 0UL, sizeof(*stream), 0UL, 0UL, 0UL, NULL ); _exit( 0 ); }
   FD_TEST( waitpid( pid, &status, 0 )==pid );
   FD_TEST( WIFEXITED( status ) && WEXITSTATUS( status )==1 );
 
-  /* The full is asked for by its exact name, no redirect, with its
-     slot and hash. */
+  /* The incremental goes first, by its exact name: the full, the
+     stream's slot, the stream's hash.  No redirect. */
+  after_credit( ctx, NULL, NULL, &busy );
+  FD_TEST( ctx->state==FD_SNAPCT_STATE_READING_INCREMENTAL_HTTP );
+  fd_ssctrl_init_t const * init = fd_chunk_to_laddr_const( output, test_publish_chunk );
+  FD_TEST( test_publish_sig==FD_SNAPSHOT_MSG_CTRL_INIT_INCR && init->slot==150UL && init->snapshot_hash[ 0 ]==0x11 && !init->fast_boot_stream && !init->is_redirect );
+  after_credit( ctx, NULL, NULL, &busy );
+  FD_TEST( test_publish_sig==FD_SNAPSHOT_MSG_CTRL_START && !strcmp( test_start.path, "/incremental-snapshot-100-150-29d2S7vB453rNYFdR5Ycwt7y9haRT5fwVwL9zTmBhfV2.tar.zst" ) );
+  FD_TEST( !strcmp( ctx->http_incr_snapshot_name, "incremental-snapshot-100-150-29d2S7vB453rNYFdR5Ycwt7y9haRT5fwVwL9zTmBhfV2.tar.zst" ) );
+  FD_TEST( test_start.addr.l==test_addr( 0x0A000001U, 8899 ).l && !strcmp( test_start.hostname, "server" ) && test_start.is_https );
+
+  /* The incremental is in: NEXT, not DONE, and its file gets its
+     name. */
+  ctx->state         = FD_SNAPCT_STATE_FLUSHING_INCREMENTAL_HTTP_FINI;
+  ctx->flush_ack_cnt = 1;
+  ctx->flush_ack     = 1;
+  after_credit( ctx, NULL, NULL, &busy );
+  FD_TEST( ctx->state==FD_SNAPCT_STATE_FLUSHING_INCREMENTAL_HTTP_DONE && test_publish_sig==FD_SNAPSHOT_MSG_CTRL_NEXT );
+  ctx->config.fast_boot = 0; /* a normal boot gets no NEXT here */
+  FD_TEST( process_ctrl_ack( ctx, FD_SNAPSHOT_MSG_CTRL_NEXT )==-1 );
+  ctx->config.fast_boot = 1;
+  FD_TEST( !process_ctrl_ack( ctx, FD_SNAPSHOT_MSG_CTRL_NEXT ) );
+  after_credit( ctx, NULL, NULL, &busy );
+  FD_TEST( ctx->state==FD_SNAPCT_STATE_INIT && !ctx->load_incremental && !ctx->http_incr_snapshot_name[ 0 ] );
+  struct stat st;
+  FD_TEST( !fstatat( ctx->local_out.dir_fd, "incremental-snapshot-100-150-29d2S7vB453rNYFdR5Ycwt7y9haRT5fwVwL9zTmBhfV2.tar.zst", &st, 0 ) );
+  ctx->flush_ack_cnt = 0;
+
+  /* Then the full is asked for by its exact name, no redirect, with
+     its slot and hash. */
   after_credit( ctx, NULL, NULL, &busy );
   FD_TEST( ctx->state==FD_SNAPCT_STATE_READING_FULL_HTTP );
-  fd_ssctrl_init_t const * init = fd_chunk_to_laddr_const( output, test_publish_chunk );
+  init = fd_chunk_to_laddr_const( output, test_publish_chunk );
   FD_TEST( test_publish_sig==FD_SNAPSHOT_MSG_CTRL_INIT_FULL && init->slot==100UL && init->snapshot_hash[ 0 ]==0x22 && !init->fast_boot_stream && !init->is_redirect );
   after_credit( ctx, NULL, NULL, &busy );
   FD_TEST( test_publish_sig==FD_SNAPSHOT_MSG_CTRL_START && !strcmp( test_start.path, "/snapshot-100-3JF3sEqM796hk5WFqA6EtmEwJQ9quALszsfJyvXNQKy3.tar.zst" ) );
@@ -466,23 +494,14 @@ test_background_snapshot_instance( void ) {
   snapld_frag( ctx, FD_SNAPSHOT_MSG_META, sizeof(*meta), 0UL, NULL );
   FD_TEST( !strcmp( ctx->http_full_snapshot_name, "snapshot-100-3JF3sEqM796hk5WFqA6EtmEwJQ9quALszsfJyvXNQKy3.tar.zst" ) );
 
-  /* Then the incremental is asked for by its exact name: the full,
-     the stream's slot, the stream's hash.  No redirect. */
-  ctx->state     = FD_SNAPCT_STATE_FLUSHING_FULL_HTTP_DONE;
+  /* The full is in: DONE, then the load is over. */
+  ctx->state     = FD_SNAPCT_STATE_FLUSHING_FULL_HTTP_FINI;
   ctx->flush_ack = ctx->flush_ack_cnt;
   after_credit( ctx, NULL, NULL, &busy );
-  FD_TEST( ctx->state==FD_SNAPCT_STATE_READING_INCREMENTAL_HTTP );
-  init = fd_chunk_to_laddr_const( output, test_publish_chunk );
-  FD_TEST( test_publish_sig==FD_SNAPSHOT_MSG_CTRL_INIT_INCR && init->slot==150UL && init->snapshot_hash[ 0 ]==0x11 && !init->fast_boot_stream && !init->is_redirect );
+  FD_TEST( ctx->state==FD_SNAPCT_STATE_FLUSHING_FULL_HTTP_DONE && test_publish_sig==FD_SNAPSHOT_MSG_CTRL_DONE );
+  ctx->flush_ack = ctx->flush_ack_cnt;
   after_credit( ctx, NULL, NULL, &busy );
-  FD_TEST( test_publish_sig==FD_SNAPSHOT_MSG_CTRL_START && !strcmp( test_start.path, "/incremental-snapshot-100-150-29d2S7vB453rNYFdR5Ycwt7y9haRT5fwVwL9zTmBhfV2.tar.zst" ) );
-  FD_TEST( !strcmp( ctx->http_incr_snapshot_name, "incremental-snapshot-100-150-29d2S7vB453rNYFdR5Ycwt7y9haRT5fwVwL9zTmBhfV2.tar.zst" ) );
-
-  /* Its META carries no resolved name; the request name is kept. */
-  meta->resolved_slot = ULONG_MAX;
-  meta->resolved_name[ 0 ] = '\0';
-  snapld_frag( ctx, FD_SNAPSHOT_MSG_META, sizeof(*meta), 0UL, NULL );
-  FD_TEST( !strcmp( ctx->http_incr_snapshot_name, "incremental-snapshot-100-150-29d2S7vB453rNYFdR5Ycwt7y9haRT5fwVwL9zTmBhfV2.tar.zst" ) );
+  FD_TEST( ctx->state==FD_SNAPCT_STATE_SHUTDOWN && test_publish_sig==FD_SNAPSHOT_MSG_CTRL_SHUTDOWN );
 
   /* A stream starting at its full: the full alone, by name, then
      done without an incremental. */
@@ -527,9 +546,9 @@ test_background_snapshot_instance( void ) {
 
 
 /* The full behind a stream that is already on disk is read from
-   there: the stream's META names the full it is on, and the file load
-   starts with the file's slot.  A stream starting at its full has no
-   incremental behind it. */
+   there, after the incremental: the stream's META names the full it
+   is on, and the file load starts with the file's slot.  A stream
+   starting at its full has no incremental behind it. */
 static void
 test_background_snapshot_full_on_disk( void ) {
   struct rlimit nofile; FD_TEST( !getrlimit( RLIMIT_NOFILE, &nofile ) );
@@ -581,7 +600,7 @@ test_background_snapshot_full_on_disk( void ) {
   fd_ssctrl_stream_init_t * stream = (fd_ssctrl_stream_init_t *)input;
   ctx->in_kind[ 0 ]  = IN_KIND_STREAM;
   ctx->stream_in_mem = input;
-  test_server( &stream->server, 90UL, 0x22, 150UL, 0x11 );
+  test_server( &stream->server, 90UL, 0x22, FD_SSPEER_SLOT_UNKNOWN, 0x00 );
   FD_TEST( !returnable_frag( ctx, 0UL, 0UL, FD_SNAPSHOT_MSG_STREAM_INIT, 0UL, sizeof(*stream), 0UL, 0UL, 0UL, NULL ) );
   after_credit( ctx, NULL, NULL, &busy );
   FD_TEST( ctx->state==FD_SNAPCT_STATE_READING_FULL_HTTP && test_publish_sig==FD_SNAPSHOT_MSG_CTRL_INIT_FULL );
@@ -591,28 +610,28 @@ test_background_snapshot_full_on_disk( void ) {
   /* The same slot with another hash: download. */
   ctx->state       = FD_SNAPCT_STATE_INIT;
   ctx->peer.addr.l = 0UL;
-  test_server( &stream->server, 100UL, 0x33, 150UL, 0x11 );
+  test_server( &stream->server, 100UL, 0x33, FD_SSPEER_SLOT_UNKNOWN, 0x00 );
   FD_TEST( !returnable_frag( ctx, 0UL, 0UL, FD_SNAPSHOT_MSG_STREAM_INIT, 0UL, sizeof(*stream), 0UL, 0UL, 0UL, NULL ) );
   after_credit( ctx, NULL, NULL, &busy );
   FD_TEST( ctx->state==FD_SNAPCT_STATE_READING_FULL_HTTP );
 
-  /* The same full: read it from disk, with its slot. */
+  /* The same full: the incremental first. */
   ctx->state       = FD_SNAPCT_STATE_INIT;
   ctx->peer.addr.l = 0UL;
   test_server( &stream->server, 100UL, 0x22, 150UL, 0x11 );
   FD_TEST( !returnable_frag( ctx, 0UL, 0UL, FD_SNAPSHOT_MSG_STREAM_INIT, 0UL, sizeof(*stream), 0UL, 0UL, 0UL, NULL ) );
   after_credit( ctx, NULL, NULL, &busy );
+  FD_TEST( ctx->state==FD_SNAPCT_STATE_READING_INCREMENTAL_HTTP );
+
+  /* Then the full is read from disk, with its slot. */
+  ctx->state     = FD_SNAPCT_STATE_FLUSHING_INCREMENTAL_HTTP_DONE;
+  ctx->flush_ack = ctx->flush_ack_cnt;
+  after_credit( ctx, NULL, NULL, &busy );
+  FD_TEST( ctx->state==FD_SNAPCT_STATE_INIT );
+  after_credit( ctx, NULL, NULL, &busy );
   FD_TEST( ctx->state==FD_SNAPCT_STATE_READING_FULL_FILE );
   fd_ssctrl_init_t const * init = fd_chunk_to_laddr_const( output, test_publish_chunk );
   FD_TEST( test_publish_sig==FD_SNAPSHOT_MSG_CTRL_INIT_FULL && init->file && init->slot==100UL && init->file_sz==1000UL && init->zstd );
-
-  /* Done with the file: the incremental by name. */
-  ctx->state     = FD_SNAPCT_STATE_FLUSHING_FULL_FILE_DONE;
-  ctx->flush_ack = ctx->flush_ack_cnt;
-  after_credit( ctx, NULL, NULL, &busy );
-  FD_TEST( ctx->state==FD_SNAPCT_STATE_READING_INCREMENTAL_HTTP );
-  after_credit( ctx, NULL, NULL, &busy );
-  FD_TEST( test_publish_sig==FD_SNAPSHOT_MSG_CTRL_START && !strcmp( test_start.path, "/incremental-snapshot-100-150-29d2S7vB453rNYFdR5Ycwt7y9haRT5fwVwL9zTmBhfV2.tar.zst" ) );
 
   /* A stream starting at the full on disk: the full alone, then
      done. */
@@ -1774,18 +1793,15 @@ test_full_fini_full_only( void ) {
     int          gossip;
     ulong        wfs_slot;    /* 0: no target */
     ulong        local_incr;  /* incremental on disk, ULONG_MAX: none */
-    int          fast_boot;   /* the stream names the incremental */
     int          expect_load_incremental;
   } const cases[] = {
-    { "http, nobody offers one",      1, 0, 0, 0, 0UL,   ULONG_MAX, 0, 0 },
-    { "file, nobody offers one",      0, 0, 0, 0, 0UL,   ULONG_MAX, 0, 0 },
-    { "http, live server",            1, 1, 0, 0, 0UL,   ULONG_MAX, 0, 1 },
-    { "http, remembered server",      1, 0, 1, 0, 0UL,   ULONG_MAX, 0, 1 },
-    { "http, gossip may still bring", 1, 0, 0, 1, 0UL,   ULONG_MAX, 0, 1 },
-    { "http, full short of WFS",      1, 0, 0, 0, 300UL, ULONG_MAX, 0, 1 },
-    { "file, incremental on disk",    0, 0, 0, 0, 0UL,   120UL,     0, 1 },
-    { "http, fast boot, nobody offers one", 1, 0, 0, 0, 0UL, ULONG_MAX, 1, 1 },
-    { "file, fast boot, nobody offers one", 0, 0, 0, 0, 0UL, ULONG_MAX, 1, 1 },
+    { "http, nobody offers one",      1, 0, 0, 0, 0UL,   ULONG_MAX, 0 },
+    { "file, nobody offers one",      0, 0, 0, 0, 0UL,   ULONG_MAX, 0 },
+    { "http, live server",            1, 1, 0, 0, 0UL,   ULONG_MAX, 1 },
+    { "http, remembered server",      1, 0, 1, 0, 0UL,   ULONG_MAX, 1 },
+    { "http, gossip may still bring", 1, 0, 0, 1, 0UL,   ULONG_MAX, 1 },
+    { "http, full short of WFS",      1, 0, 0, 0, 300UL, ULONG_MAX, 1 },
+    { "file, incremental on disk",    0, 0, 0, 0, 0UL,   120UL,     1 },
   };
 
   void * scratch = aligned_alloc( scratch_align(), scratch_footprint( NULL ) ); FD_TEST( scratch );
@@ -1816,8 +1832,7 @@ test_full_fini_full_only( void ) {
     ctx->load_incremental  = 1;
     ctx->wfs_is_configured = cases[ i ].wfs_slot!=0UL;
     ctx->config.wfs_slot   = cases[ i ].wfs_slot;
-    ctx->config.fast_boot  = cases[ i ].fast_boot;
-    ctx->predicted_incremental.full_slot    = cases[ i ].fast_boot ? FD_SSPEER_SLOT_UNKNOWN : 100UL;
+    ctx->predicted_incremental.full_slot    = 100UL;
     ctx->predicted_incremental.slot         = FD_SSPEER_SLOT_UNKNOWN;
     ctx->local_in.full_snapshot_slot        = cases[ i ].http ? ULONG_MAX : 100UL;
     ctx->local_in.incremental_snapshot_slot = cases[ i ].local_incr;
