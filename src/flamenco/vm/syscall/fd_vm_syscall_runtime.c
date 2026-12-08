@@ -406,6 +406,50 @@ fd_vm_syscall_sol_get_epoch_stake( /**/            void *  _vm,
 }
 
 int
+fd_vm_syscall_sol_get_leader( /**/            void *  _vm,
+                              /**/            ulong   out_vaddr,
+                              FD_PARAM_UNUSED ulong   r2,
+                              FD_PARAM_UNUSED ulong   r3,
+                              FD_PARAM_UNUSED ulong   r4,
+                              FD_PARAM_UNUSED ulong   r5 ) {
+  fd_vm_t * vm = _vm;
+  fd_exec_instr_ctx_t const * instr_ctx = vm->instr_ctx;
+  if( FD_UNLIKELY( !instr_ctx ) ) return FD_VM_SYSCALL_ERR_OUTSIDE_RUNTIME;
+
+  ulong leader_info_cost = sizeof(fd_leader_info_t) / FD_VM_CPI_BYTES_PER_UNIT;
+  FD_VM_CU_UPDATE( vm, fd_ulong_sat_add( FD_VM_SYSVAR_BASE_COST, fd_ulong_max( leader_info_cost, FD_VM_MEM_OP_BASE_COST ) ) );
+
+  if( FD_UNLIKELY( vm->is_deprecated ) ) {
+    FD_VM_ERR_FOR_LOG_SYSCALL( vm, FD_VM_SYSCALL_ERR_UNALIGNED_POINTER );
+    return FD_VM_SYSCALL_ERR_UNALIGNED_POINTER;
+  }
+
+  if( FD_UNLIKELY( out_vaddr>=FD_VM_MEM_MAP_INPUT_REGION_START ) ) {
+    FD_VM_ERR_FOR_LOG_SYSCALL( vm, FD_VM_SYSCALL_ERR_INVALID_POINTER );
+    return FD_VM_SYSCALL_ERR_INVALID_POINTER;
+  }
+
+  fd_vm_haddr_query_t var_query = {
+    .vaddr    = out_vaddr,
+    .align    = FD_VM_ALIGN_RUST_PUBKEY,
+    .sz       = sizeof(fd_leader_info_t),
+    .is_slice = 0,
+  };
+
+  fd_vm_haddr_query_t * queries[] = { &var_query };
+  FD_VM_TRANSLATE_MUT( vm, queries );
+
+  fd_bank_t const * bank = instr_ctx->bank;
+  if( FD_LIKELY( bank ) ) {
+    fd_memcpy( var_query.haddr, &bank->f.leader_info, sizeof(fd_leader_info_t) );
+  } else {
+    fd_memset( var_query.haddr, 0, sizeof(fd_leader_info_t) );
+  }
+  vm->reg[0] = 0UL;
+  return FD_VM_SUCCESS;
+}
+
+int
 fd_vm_syscall_sol_get_stack_height( /**/            void *  _vm,
                                     FD_PARAM_UNUSED ulong   r1,
                                     FD_PARAM_UNUSED ulong   r2,

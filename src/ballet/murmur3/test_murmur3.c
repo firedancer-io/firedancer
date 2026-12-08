@@ -22,11 +22,16 @@ static fd_murmur3_32_test_vector_t const fd_murmur3_32_test_vector[] = {
   { 0x11f49d86U, "sol_sha256",                            10UL, 0 },
   { 0xd7793abbU, "sol_keccak256",                         13UL, 0 },
   { 0x17e40350U, "sol_secp256k1_recover",                 21UL, 0 },
+  { 0x174c5122U, "sol_blake3",                            10UL, 0 },
   { 0xaa2607caU, "sol_curve_validate_point",              24UL, 0 },
   { 0xdd1c41a6U, "sol_curve_group_op",                    18UL, 0 },
+  { 0x60a40880U, "sol_curve_multiscalar_mul",             25UL, 0 },
   { 0xd56b5fe9U, "sol_get_clock_sysvar",                  20UL, 0 },
   { 0x23a29a61U, "sol_get_epoch_schedule_sysvar",         29UL, 0 },
+  { 0x3b97b73cU, "sol_get_fees_sysvar",                   19UL, 0 },
   { 0xbf7188f6U, "sol_get_rent_sysvar",                   19UL, 0 },
+  { 0x188a0031U, "sol_get_last_restart_slot",             25UL, 0 },
+  { 0xfdba2b3bU, "sol_get_epoch_rewards_sysvar",          28UL, 0 },
   { 0x717cc4a3U, "sol_memcpy_",                           11UL, 0 },
   { 0x434371f8U, "sol_memmove_",                          12UL, 0 },
   { 0x5fdcde31U, "sol_memcmp_",                           11UL, 0 },
@@ -38,6 +43,18 @@ static fd_murmur3_32_test_vector_t const fd_murmur3_32_test_vector[] = {
   { 0x5d2245e4U, "sol_get_return_data",                   19UL, 0 },
   { 0x7317b434U, "sol_log_data",                          12UL, 0 },
   { 0xadb8efc8U, "sol_get_processed_sibling_instruction", 37UL, 0 },
+  { 0x85532d94U, "sol_get_stack_height",                  20UL, 0 },
+  { 0x5ac11466U, "sol_get_leader",                        14UL, 0 },
+  { 0x13c1b505U, "sol_get_sysvar",                        14UL, 0 },
+  { 0x5be92f4aU, "sol_get_epoch_stake",                   19UL, 0 },
+  { 0xae0c318bU, "sol_alt_bn128_group_op",                22UL, 0 },
+  { 0x334fd5edU, "sol_alt_bn128_compression",             25UL, 0 },
+  { 0x780e4c15U, "sol_big_mod_exp",                       15UL, 0 },
+  { 0xc4947c21U, "sol_poseidon",                          12UL, 0 },
+  { 0xedef5aeeU, "sol_remaining_compute_units",           27UL, 0 },
+  { 0x080c98b0U, "sol_curve_decompress",                  20UL, 0 },
+  { 0xf111a47eU, "sol_curve_pairing_map",                 21UL, 0 },
+  { 0x9229cdccU, "sol_sha512",                            10UL, 0 },
   { 0xdb0f6d13U, "sol_multi3",                            10UL, 0 },
   {0}
 };
@@ -61,6 +78,10 @@ main( int     argc,
                    "\n\tGot      %08x"
                    "\n\tExpected %08x"
                    "\n\t\t", sz, hash, expected ));
+
+    /* Check that no pchash in the valid program counter range [0, 10<<17)
+       collides with this syscall */
+    FD_TEST( fd_pchash_inverse( expected )>=(10U<<17) );
   }
 
   for( uint i=0U; i<10U<<17; i++ ) {

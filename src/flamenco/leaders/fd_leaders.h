@@ -104,6 +104,22 @@ struct fd_epoch_leaders {
 };
 typedef struct fd_epoch_leaders fd_epoch_leaders_t;
 
+/* fd_leader_info_t is the SIMD-0558 struct returned by sol_get_leader */
+
+struct fd_leader_info {
+  fd_pubkey_t leader_identity;
+  fd_pubkey_t leader_vote;
+  fd_pubkey_t next_leader_identity;
+  fd_pubkey_t next_leader_vote;
+};
+typedef struct fd_leader_info fd_leader_info_t;
+
+FD_STATIC_ASSERT( sizeof(fd_leader_info_t)==128UL,                          "leader info size mismatch" );
+FD_STATIC_ASSERT( offsetof( fd_leader_info_t, leader_identity      )== 0UL, "leader info layout mismatch" );
+FD_STATIC_ASSERT( offsetof( fd_leader_info_t, leader_vote          )==32UL, "leader info layout mismatch" );
+FD_STATIC_ASSERT( offsetof( fd_leader_info_t, next_leader_identity )==64UL, "leader info layout mismatch" );
+FD_STATIC_ASSERT( offsetof( fd_leader_info_t, next_leader_vote     )==96UL, "leader info layout mismatch" );
+
 FD_PROTOTYPES_BEGIN
 
 /* fd_epoch_leaders_{align,footprint} describe the required footprint
