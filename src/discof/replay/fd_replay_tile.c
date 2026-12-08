@@ -3630,11 +3630,6 @@ try_advance_published_root( fd_replay_tile_t *  ctx,
   ulong published_root_block_height = published_root_bank->f.block_height;
   ulong consensus_root_block_height = target_bank->f.block_height;
 
-  /* Track whether the identity vote landed on a bank being rooted. */
-  if( FD_UNLIKELY( !ctx->identity_vote_rooted ) ) {
-    if( target_bank->f.identity_vote_idx==ctx->identity_idx ) ctx->identity_vote_rooted = 1;
-  }
-
   /* Serving a fast boot stream holds the root at its start slot until
      the next snapshot and stream are due.  Once the next snapshot is
      due, have strmk end its current stream and start a new one. */

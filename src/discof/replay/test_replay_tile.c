@@ -2773,9 +2773,9 @@ test_root_from_footer( fd_wksp_t * wksp ) {
   FD_LOG_NOTICE(( "pass: test_root_from_footer" ));
 }
 
-/* Serving a stream returns right after the identity vote check, before
-   the accdb root moves.  The snapshots behind a fast boot stream do
-   not hold the root while they load. */
+/* Serving a stream returns before the accdb root moves.  The
+   snapshots behind a fast boot stream do not hold the root while they
+   load. */
 
 static void
 test_root_waits_for_stream( fd_wksp_t * wksp ) {
@@ -2783,16 +2783,14 @@ test_root_waits_for_stream( fd_wksp_t * wksp ) {
   fd_hash_t root_id = { .ul = { 100UL } };
   fd_hash_t id1     = { .ul = { 201UL } };
   fd_bank_t * root = setup_rooting_ctx( ctx, wksp, &root_id );
-  fd_bank_t * b1   = add_block( ctx, root, 1UL, &id1 );
+  add_block( ctx, root, 1UL, &id1 );
   ctx->consensus_root      = id1;
   ctx->consensus_root_slot = 1UL;
   ctx->strmk.active        = 1;
   ctx->strmk.stopping      = 1;
-  ctx->identity_vote_rooted = 0;
-  b1->f.identity_vote_idx   = ctx->identity_idx;
 
   ctx->snapshots_loading = 1;
-  FD_TEST( !try_advance_published_root( ctx, test_stem ) && ctx->identity_vote_rooted );
+  FD_TEST( !try_advance_published_root( ctx, test_stem ) );
 
   FD_LOG_NOTICE(( "pass: test_root_waits_for_stream" ));
 }
