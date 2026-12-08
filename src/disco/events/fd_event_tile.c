@@ -52,6 +52,9 @@ FD_STATIC_ASSERT( FD_EVENT_CLIENT_FITS( FD_EVENT_BOOT_BUF_MAX, GRPC_BUF_MAX ), b
 
 #define METRICS_SAMPLE_INTERVAL_SECS (10L)
 
+/* While inputs are busy, the client is still polled this often */
+#define EVENT_POLL_INTERVAL_NS (1000000L)
+
 /* The worst-case size of a Txn event:
    - Fixed overhead:
      - nonce                                    15
@@ -107,11 +110,10 @@ struct fd_event_tile {
 
   fd_keyswitch_t * keyswitch;
 
-  ulong idle_cnt;
-
   ulong   waker_client_idx;
   ulong * waker_fseq;
   long    next_poll_deadline;
+  long    next_poll_min;
 
   ulong boot_id;
   ulong machine_id;
@@ -154,7 +156,6 @@ struct fd_event_tile {
 
   double ns_per_tick;
 
-  ulong in_cnt;
   int in_kind[ FD_TOPO_MAX_TILE_IN_LINKS ];
   fd_event_tile_in_t in[ FD_TOPO_MAX_TILE_IN_LINKS ];
 };
@@ -295,7 +296,7 @@ metrics_sample_sweep( fd_event_tile_t * ctx,
 
 static long
 next_deadline( fd_event_tile_t * ctx ) {
-  long due = fd_long_min( ctx->next_poll_deadline, ctx->metrics_sample_next_nanos );
+  long due = fd_long_min( fd_long_max( ctx->next_poll_deadline, ctx->next_poll_min ), ctx->metrics_sample_next_nanos );
   if( FD_UNLIKELY( due==LONG_MAX ) ) return LONG_MAX;
   return fd_clock_tile_wallclock_to_tickcount( ctx->clock, due );
 }
@@ -304,19 +305,17 @@ static void
 before_credit( fd_event_tile_t *   ctx,
                fd_stem_context_t * stem,
                int *               charge_busy ) {
-  (void)stem;
-
-  ctx->idle_cnt++;
-  if( FD_LIKELY( ctx->idle_cnt<2UL*ctx->in_cnt ) ) return;
-  ctx->idle_cnt = 0UL;
-
-  int  fired = fd_fseq_query( ctx->waker_fseq )==1UL;
-  long now   = fd_clock_tile_now( ctx->clock );
+  long now = fd_clock_tile_tickcount_to_wallclock( ctx->clock, stem->now );
 
   if( FD_UNLIKELY( now>=ctx->metrics_sample_next_nanos ) ) {
     ctx->metrics_sample_next_nanos = now + METRICS_SAMPLE_INTERVAL_SECS*(long)1e9;
     metrics_sample_sweep( ctx, FD_METRICS_SAMPLE_REASON_PERIODIC, 0UL, ULONG_MAX );
   }
+
+  if( FD_LIKELY( !stem->caught_up && now<ctx->next_poll_min ) ) return;
+  ctx->next_poll_min = now + EVENT_POLL_INTERVAL_NS;
+
+  int fired = fd_fseq_query( ctx->waker_fseq )==1UL;
 
   if( FD_UNLIKELY( fired | ( now>=ctx->next_poll_deadline ) ) ) {
     if( FD_LIKELY( fired ) ) fd_fseq_update( ctx->waker_fseq, 0UL );
@@ -658,6 +657,7 @@ unprivileged_init( fd_topo_t const *      topo,
                                                            tile->event.tx_rate_mbps ) );
   FD_TEST( ctx->client );
   ctx->next_poll_deadline = 0L;
+  ctx->next_poll_min      = 0L;
 
   ctx->topo = topo;
   fd_memset( ctx->tile_shutdown_rendered, 0, sizeof(ctx->tile_shutdown_rendered) );
@@ -678,8 +678,6 @@ unprivileged_init( fd_topo_t const *      topo,
     for( char const * const * t=fd_metrics_sample_skip; *t; t++ ) skip |= !strcmp( *t, topo->tiles[ i ].name );
     if( FD_UNLIKELY( !skip ) ) FD_LOG_WARNING(( "tile %s has no metrics schema, only its in-links are reported", topo->tiles[ i ].name ));
   }
-
-  ctx->idle_cnt = 0UL;
 
   FD_TEST( tile->in_cnt<=sizeof(ctx->in_kind)/sizeof(ctx->in_kind[0]) );
   int have_genesi = 0;
@@ -717,7 +715,6 @@ unprivileged_init( fd_topo_t const *      topo,
     }
     polled_in_idx++;
   }
-  ctx->in_cnt = polled_in_idx;
 
   fd_boot_report_publish( ctx->boot_report, topo, ctx->circq, ctx->client );
 

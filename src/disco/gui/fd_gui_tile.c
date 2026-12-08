@@ -92,6 +92,9 @@ static ulong const gui_db_type_idx[ FD_GUI_HIST_CNT ] = {
 
 FD_IMPORT_BINARY( firedancer_svg, "book/public/fire.svg" );
 
+/* While inputs are busy, sockets are still served this often */
+#define FD_GUI_SERVE_INTERVAL_NS (1000000L)
+
 #define FD_HTTP_SERVER_GUI_MAX_REQUEST_LEN       65536
 #define FD_HTTP_SERVER_GUI_MAX_WS_RECV_FRAME_LEN 65536
 #define FD_HTTP_SERVER_GUI_MAX_WS_SEND_FRAME_CNT 8192
@@ -177,9 +180,6 @@ typedef struct {
   fd_gui_store_t * db;
   fd_gui_peers_ctx_t * peers;
 
-  ulong in_cnt;
-  ulong idle_cnt;
-
   long last_ws_upgrade_nanos;
 
   /* epoch_pending[ conn_id ] is 1 while that client still needs epoch
@@ -189,6 +189,8 @@ typedef struct {
   ulong epoch_pending_cnt;
 
   long deadline_ticks;
+  long serve_ticks;
+  long serve_due_ticks;
 
   fd_clock_tile_t clock[1];
 
@@ -228,7 +230,6 @@ typedef struct {
   fd_pubkey_t const vote_key[ 1UL ];
 
   ulong           in_kind[ FD_TOPO_MAX_TILE_IN_LINKS ];
-  int             in_reliable[ FD_TOPO_MAX_TILE_IN_LINKS ];
   ulong           in_bank_idx[ FD_TOPO_MAX_TILE_IN_LINKS ];
   fd_gui_in_ctx_t in[ FD_TOPO_MAX_TILE_IN_LINKS ];
 } fd_gui_ctx_t;
@@ -358,11 +359,10 @@ static void
 before_credit( fd_gui_ctx_t *      ctx,
                fd_stem_context_t * stem,
                int *               charge_busy ) {
-  ctx->idle_cnt++;
-  int idle = ctx->idle_cnt>=2UL*ctx->in_cnt;
+  int idle = stem->caught_up || stem->now>=ctx->serve_due_ticks;
   int due  = stem->now>=ctx->deadline_ticks;
   if( FD_LIKELY( !idle && !due ) ) return;
-  if( FD_LIKELY( idle ) ) ctx->idle_cnt = 0UL;
+  if( FD_LIKELY( idle ) ) ctx->serve_due_ticks = stem->now + ctx->serve_ticks;
 
   int charge_busy_server = 0;
   long now = fd_clock_tile_now( ctx->clock );
@@ -506,8 +506,6 @@ after_frag( fd_gui_ctx_t *      ctx,
             ulong               tspub,
             fd_stem_context_t * stem ) {
   (void)stem;
-
-  if( FD_LIKELY( ctx->in_reliable[ in_idx ] ) ) ctx->idle_cnt = 0UL;
 
   uchar * src = (uchar *)fd_chunk_to_laddr( ctx->in[ in_idx ].mem, ctx->chunk );
 
@@ -1081,15 +1079,15 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->waker_fseq = fd_fseq_join( fd_topo_obj_laddr( topo, tile->waker_fseq_obj_id ) );
   FD_TEST( ctx->waker_fseq );
 
-  ctx->idle_cnt       = 0UL;
   ctx->last_ws_upgrade_nanos = LONG_MIN/2L;
   ctx->max_ws_conn_cnt   = http_param.max_ws_connection_cnt;
   ctx->epoch_pending     = _epoch_pending;
   ctx->epoch_pending_cnt = 0UL;
+  ctx->serve_ticks       = (long)( fd_tempo_tick_per_ns( NULL )*(double)FD_GUI_SERVE_INTERVAL_NS );
+  ctx->serve_due_ticks   = 0L;
   memset( ctx->epoch_pending, 0, ctx->max_ws_conn_cnt*sizeof( int ) );
   deadline_update( ctx, fd_clock_tile_now( ctx->clock ) );
   FD_TEST( tile->in_cnt<=sizeof(ctx->in)/sizeof(ctx->in[0]) );
-  ctx->in_cnt = tile->in_cnt;
 
   for( ulong i=0UL; i<tile->in_cnt; i++ ) {
     fd_topo_link_t const * link = &topo->links[ tile->in_link_id[ i ] ];
@@ -1122,7 +1120,6 @@ unprivileged_init( fd_topo_t const *      topo,
       ctx->in_bank_idx[ i ] = topo->tiles[ producer ].kind_id;
     }
 
-    ctx->in_reliable[ i ] = tile->in_link_reliable[ i ];
     ctx->in[ i ].mem    = link_wksp->wksp;
     ctx->in[ i ].mtu    = link->mtu;
     ctx->in[ i ].chunk0 = fd_dcache_compact_chunk0( ctx->in[ i ].mem, link->dcache );

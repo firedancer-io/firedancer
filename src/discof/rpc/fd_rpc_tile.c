@@ -428,7 +428,6 @@ struct fd_rpc_tile {
 
   fd_clock_tile_t clock[1];
   ulong in_cnt;
-  ulong idle_cnt;
 
   ulong   waker_client_idx;
   ulong * waker_fseq;
@@ -682,11 +681,7 @@ static void
 before_credit( fd_rpc_tile_t *     ctx,
                fd_stem_context_t * stem,
                int *               charge_busy ) {
-  (void)stem;
-
-  ctx->idle_cnt++;
-  if( FD_LIKELY( ctx->idle_cnt<2UL*ctx->in_cnt ) ) return;
-  ctx->idle_cnt = 0UL;
+  if( FD_LIKELY( !stem->caught_up ) ) return;
 
   int replay_ready = ctx->confirmed_idx!=ULONG_MAX && ctx->processed_idx!=ULONG_MAX && ctx->finalized_idx!=ULONG_MAX;
   if( FD_UNLIKELY( ctx->delay_startup && !replay_ready ) ) {
@@ -778,8 +773,6 @@ returnable_frag( fd_rpc_tile_t *     ctx,
                  ulong               tsorig FD_PARAM_UNUSED,
                  ulong               tspub FD_PARAM_UNUSED,
                  fd_stem_context_t * stem ) {
-
-  ctx->idle_cnt = 0UL;
 
   if( ctx->in_kind[ in_idx ]==IN_KIND_REPLAY ) {
     switch( sig ) {
@@ -3068,7 +3061,6 @@ unprivileged_init( fd_topo_t const *      topo,
 
   fd_clock_tile_init( ctx->clock );
   ctx->in_cnt          = tile->in_cnt;
-  ctx->idle_cnt        = 0UL;
 
   FD_TEST( ctx->waker_client_idx!=ULONG_MAX );
   ctx->waker_fseq = fd_fseq_join( fd_topo_obj_laddr( topo, tile->waker_fseq_obj_id ) );
