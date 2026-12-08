@@ -994,6 +994,15 @@ complete_fec_set( fd_shred_ctx_t *         ctx,
     complete_msg->last_shred_hdr = *last;
     memcpy( &complete_msg->merkle_root, merkle_root->hash, sizeof(fd_hash_t) );
     complete_msg->chained_merkle_root = *(fd_hash_t *)fd_type_pun((uchar *)last + fd_shred_chain_off( last->variant ));
+    fd_shred_t const * shred0     = set->data_shreds[ 0 ].s;
+    uchar const *      payload    = fd_shred_data_payload( shred0 );
+    ulong              payload_sz = fd_shred_payload_sz( shred0 );
+    fd_block_marker_t  block_marker[1];
+    int ok = !fd_block_marker_de( block_marker, payload, payload_sz ); /* fails on an entry batch, its entry_cnt is nonzero */
+    complete_msg->is_block_header  = ok && block_marker->kind==FD_BLOCK_MARKER_KIND_HEADER;
+    complete_msg->is_update_parent = ok && block_marker->kind==FD_BLOCK_MARKER_KIND_UPDATE_PARENT;
+    if( FD_UNLIKELY( complete_msg->is_block_header  ) ) complete_msg->block_marker.block_header  = block_marker->header;
+    if( FD_UNLIKELY( complete_msg->is_update_parent ) ) complete_msg->block_marker.update_parent = block_marker->update_parent;
     if( FD_LIKELY( sig==SHRED_SIG_FEC_COMPLETE ) ) {
       complete_msg->turbine_shred_cnt       = (ulong)fd_ulong_popcnt( set->turbine_shred_rcvd );
       complete_msg->repair_shred_cnt        = (ulong)fd_ulong_popcnt( set->repair_shred_rcvd );

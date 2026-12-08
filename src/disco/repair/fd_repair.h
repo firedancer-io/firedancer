@@ -90,10 +90,15 @@ struct fd_repair_fec {
   uchar     is_leader        : 1;
   uchar     is_notar         : 1;
   uchar     is_update_parent : 1;
+  uchar     is_block_header  : 1;
+  ushort    parent_off;    /* the same across the FEC set, valid once it completes or its UpdateParent shred arrives */
 
   /* block marker */
 
-  fd_update_parent_t update_parent;
+  union {
+    fd_block_header_t  block_header;
+    fd_update_parent_t update_parent;
+  };
 
   /* metrics */
 
@@ -156,7 +161,7 @@ struct fd_repair_blk {
 
   ulong     parent_slot;      /* the parent slot, potentially changed during the block by UpdateParent */
   fd_mr32_t parent_dmr;       /* the parent dmr */
-  ulong     init_parent_slot; /* the initial parent slot before any UpdateParent. */
+  ushort    parent_off;       /* parent_off of its data shreds, 0 until one is seen, every FEC set must repeat it */
 
   /* repair, the treap is the blk's role in its slot_meta */
 
@@ -164,6 +169,7 @@ struct fd_repair_blk {
   uchar meta_req     : 1; /* tile: a META req was made */
   uchar highest_req  : 1; /* tile: a HIGHEST req was made */
   uchar orphan_req   : 1; /* tile: an ORPHAN req was made */
+  uchar hard_dead    : 1; /* a notar blk agave rejects, eg. for a bad UpdateParent, never repaired or consumed, unlike an invalidated slot nothing revives it */
 
   ulong * fecs; /* fec_pool idx of each FEC set, null if none, fec_blk_max of them */
 
@@ -406,20 +412,26 @@ fd_repair_slot_catchup( fd_repair_t * self,
    are the FEC set's shred counts from the shred tile, added to the
    telemetry of each blk holding the FEC set on its first completion.
    {data,parity,repair}_rcvd are its received-shred masks from the
-   shred tile, kept on the FEC set from its first completion. */
+   shred tile, kept on the FEC set from its first completion.
+   block_header and _update_parent are the FEC set's block marker, a
+   header or an UpdateParent, NULL if none, so it is known before any of
+   the FEC set is consumed, even if repair never saw the shred holding
+   it. */
 
 fd_repair_fec_t *
-fd_repair_fec_complete( fd_repair_t *      self,
-                        fd_shred_t const * last_shred,
-                        fd_mr32_t const *  fec_mr,
-                        int                is_leader,
-                        uint               turbine_cnt,
-                        uint               repair_cnt,
-                        uint               recovered_cnt,
-                        uint               data_rcvd,
-                        uint               parity_rcvd,
-                        uint               repair_rcvd,
-                        long               ts );
+fd_repair_fec_complete( fd_repair_t *              self,
+                        fd_shred_t const *         last_shred,
+                        fd_mr32_t const *          fec_mr,
+                        fd_block_header_t const *  block_header,
+                        fd_update_parent_t const * _update_parent,
+                        int                        is_leader,
+                        uint                       turbine_cnt,
+                        uint                       repair_cnt,
+                        uint                       recovered_cnt,
+                        uint                       data_rcvd,
+                        uint                       parity_rcvd,
+                        uint                       repair_rcvd,
+                        long                       ts );
 
 /* shred_out     SHRED_SIG_FEC_EVICTED
 

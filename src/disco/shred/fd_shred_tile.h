@@ -4,6 +4,7 @@
 #include "../tiles.h"
 #include "fd_fec_resolver.h"
 #include "fd_shred_batch.h"
+#include "../../flamenco/alpenglow/fd_block_marker_serde.h"
 
 #define FD_SHRED_STEM_BURST ( FD_SHRED_BATCH_FEC_SETS_MAX*(FD_FEC_SHRED_CNT+1UL) )
 #define FD_SHRED_FIREDANCER_FEC_EXPOSURE ( FD_SHRED_BATCH_FEC_SETS_MAX )
@@ -120,6 +121,16 @@ struct fd_fec_complete {
   uint data_shred_rcvd;
   uint parity_shred_rcvd;
   uint repair_data_rcvd;
+
+  /* Technically a block marker is an entry batch level concept, not FEC
+     level concept, but the only two markers we care about (block header
+     and update parent) fit easily within shred0 of the FEC set. */
+  uchar is_block_header  : 1; /* whether shred0 opens with a block header, in block_marker.block_header */
+  uchar is_update_parent : 1; /* whether shred0 opens with an update parent, in block_marker.update_parent */
+  union {
+    fd_block_header_t  block_header;
+    fd_update_parent_t update_parent;
+  } block_marker;
 };
 typedef struct fd_fec_complete fd_fec_complete_t;
 
