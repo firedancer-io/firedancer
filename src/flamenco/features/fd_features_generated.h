@@ -310,7 +310,7 @@ union fd_features {
     /* 0x3d030a2e7e893d06 */ ulong remove_inactive_stakes;
     /* 0xb2513619e40fef85 */ ulong alpenglow;
     /* 0x39ff54f20ee0791a */ ulong relax_fee_payer_constraint;
-    /* 0x687770f5d46797d3 */ ulong alpenglow_fast_leader_handover;
+    /* 0x3df7c356d751b1d8 */ ulong alpenglow_fast_leader_handover;
     /* 0x76648e7186624c0d */ ulong enforce_correct_proof_size;
     /* 0x4adfa8e90824109b */ ulong block_revenue_sharing;
     /* 0x351933dc20486107 */ ulong vote_account_initialize_v2;

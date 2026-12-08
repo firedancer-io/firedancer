@@ -2323,8 +2323,8 @@ fd_feature_id_t const ids[] = {
     .cleaned_up                = 0 },
 
   { .index                     = offsetof(fd_features_t, alpenglow_fast_leader_handover)>>3,
-    .id                        = {"\xd3\x97\x67\xd4\xf5\x70\x77\x68\x84\x02\x32\xde\x03\x9d\xd5\xa5\xff\x8a\x0c\x0f\xdf\x34\x11\x3d\xe2\x2a\xa9\x4e\x2b\x10\x06\x89"},
-                                 /* FExvq8oXh3wk3n4vDzLQUFhYWzbyiyhrKSQDmNfucoBN */
+    .id                        = {"\xd8\xb1\x51\xd7\x56\xc3\xf7\x3d\x46\x76\xad\x5f\x54\xc5\x01\x25\x53\x75\xa7\x49\x49\x0a\xb1\x96\x64\xd6\xf8\xe1\xbc\x00\x00\x00"},
+                                 /* FastLeaderHandover11111111111111111111111111 */
     .name                      = "alpenglow_fast_leader_handover",
     .implemented               = 0,
     .cleaned_up                = 0 },
@@ -2495,7 +2495,7 @@ typedef struct fd_feature_id_lookup_entry fd_feature_id_lookup_entry_t;
 #define MAP_PERFECT_NAME      fd_feature_id_lookup
 #define MAP_PERFECT_LG_TBL_SZ 13
 #define MAP_PERFECT_T         fd_feature_id_lookup_entry_t
-#define MAP_PERFECT_HASH_C    408U
+#define MAP_PERFECT_HASH_C    353U
 #define MAP_PERFECT_KEY_T     ulong
 #define MAP_PERFECT_ZERO_KEY  0UL
 
@@ -2793,7 +2793,7 @@ typedef struct fd_feature_id_lookup_entry fd_feature_id_lookup_entry_t;
 #define MAP_PERFECT_291 0x3d030a2e7e893d06UL, .val = &ids[291]
 #define MAP_PERFECT_292 0xb2513619e40fef85UL, .val = &ids[292]
 #define MAP_PERFECT_293 0x39ff54f20ee0791aUL, .val = &ids[293]
-#define MAP_PERFECT_294 0x687770f5d46797d3UL, .val = &ids[294]
+#define MAP_PERFECT_294 0x3df7c356d751b1d8UL, .val = &ids[294]
 #define MAP_PERFECT_295 0x76648e7186624c0dUL, .val = &ids[295]
 #define MAP_PERFECT_296 0x4adfa8e90824109bUL, .val = &ids[296]
 #define MAP_PERFECT_297 0x351933dc20486107UL, .val = &ids[297]
