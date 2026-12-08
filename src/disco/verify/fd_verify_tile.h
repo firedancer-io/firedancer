@@ -25,20 +25,17 @@ typedef struct {
   ulong       wmark;
 } fd_verify_in_ctx_t;
 
-/* Transactions are queued and their signatures verified in one batch.
-   A transaction joins the batch while the signatures fit in
-   batch_sig_max (FD_ED25519_VERIFIER_GROUP, what the verifier wants
-   per call; tests may lower or raise it within
-   FD_VERIFY_BATCH_SIG_MAX); one that would overflow it flushes the
-   batch first, and one with more signatures than a batch goes alone
-   (so a batch holds at most FD_VERIFY_BATCH_LANE_MAX lanes).  A batch
-   is also flushed when it is full, when no input has a fragment ready
-   for this tile, or when its oldest transaction has waited
-   FD_VERIFY_BATCH_MAX_AGE_NS. */
+/* Transactions are queued and their signatures verified batch.sig_max
+   (FD_ED25519_VERIFIER_GROUP) at a time from a ring of lanes, so a
+   transaction's signatures may span several groups.  Transactions
+   settle in arrival order.  Only a flush verifies a partial group:
+   when idle, when the oldest transaction is getting old, or for an
+   unparsed bundle transaction.  LANE_CNT is a multiple of the group so
+   a group never wraps. */
 
 #define FD_VERIFY_BATCH_TXN_MAX    (FD_ED25519_VERIFIER_BATCH)
 #define FD_VERIFY_BATCH_SIG_MAX    (FD_ED25519_VERIFIER_BATCH)
-#define FD_VERIFY_BATCH_LANE_MAX   (FD_TXN_SIG_MAX)
+#define FD_VERIFY_BATCH_LANE_CNT   FD_ULONG_ALIGN_UP( 2UL*FD_TXN_SIG_MAX+FD_VERIFY_BATCH_SIG_MAX-2UL, FD_VERIFY_BATCH_SIG_MAX )
 #define FD_VERIFY_BATCH_MAX_AGE_NS (1000000L)
 
 typedef struct {
@@ -48,6 +45,7 @@ typedef struct {
   ulong dedup_tag;   /* unused for a bundle transaction */
   ulong bundle_id;   /* 0 if not part of a bundle */
   long  enq_tick;
+  ulong lane0;       /* its first lane */
   uchar sig_cnt;
   uchar out_idx;
 } fd_verify_batch_txn_t;
@@ -77,21 +75,21 @@ typedef struct {
   int   bundle_failed;
   ulong bundle_id;
 
-  fd_verify_batch_txn_t batch_txn[ FD_VERIFY_BATCH_TXN_MAX ];
-  ulong                 batch_txn_cnt;
-  ulong                 batch_sig_cnt;
-  ulong                 batch_sig_max;
-  long                  batch_max_age_ticks;
+  struct {
+    fd_verify_batch_txn_t txn[ FD_VERIFY_BATCH_TXN_MAX ];
+    ulong                 txn_head;
+    ulong                 txn_cnt;
+    ulong                 lane_done; /* first unverified lane */
+    ulong                 lane_tail; /* next lane */
+    ulong                 sig_max;
+    long                  max_age_ticks;
 
-  /* Per input, a sequence number seen published for this tile */
-  ulong in_cnt;
-  ulong in_ready_seq[ 32 ];
-
-  uchar const * batch_msg   [ FD_VERIFY_BATCH_LANE_MAX ];
-  ulong         batch_msg_sz[ FD_VERIFY_BATCH_LANE_MAX ];
-  uchar const * batch_sig   [ FD_VERIFY_BATCH_LANE_MAX ];
-  uchar const * batch_pubkey[ FD_VERIFY_BATCH_LANE_MAX ];
-  int           batch_result[ FD_VERIFY_BATCH_LANE_MAX ];
+    uchar const *         msg   [ FD_VERIFY_BATCH_LANE_CNT ];
+    ulong                 msg_sz[ FD_VERIFY_BATCH_LANE_CNT ];
+    uchar const *         sig   [ FD_VERIFY_BATCH_LANE_CNT ];
+    uchar const *         pubkey[ FD_VERIFY_BATCH_LANE_CNT ];
+    int                   result[ FD_VERIFY_BATCH_LANE_CNT ];
+  } batch;
 
   ulong round_robin_idx;
   ulong round_robin_cnt;

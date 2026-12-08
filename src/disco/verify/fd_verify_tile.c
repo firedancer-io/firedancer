@@ -93,36 +93,37 @@ bundle_peer_failed( fd_verify_ctx_t * ctx,
   return ctx->bundle_failed;
 }
 
-/* Verify the pending batch and publish the passing transactions in
+/* Publish the queued transactions whose signatures are verified, in
    arrival order, compacting them over the rejected ones in each out
-   link's dcache.  A fragment of staged_sz bytes at the current out's
-   chunk is moved along with them; its new address is returned. */
-static fd_txn_m_t *
-batch_flush( fd_verify_ctx_t *   ctx,
-             fd_stem_context_t * stem,
-             ulong               staged_sz ) {
-  if( FD_LIKELY( !ctx->batch_txn_cnt ) ) return fd_chunk_to_laddr( ctx->out_mem, ctx->out[ ctx->cur_out ].chunk );
-
-  fd_ed25519_verifier_verify_sigs( ctx->verifier, ctx->batch_msg, ctx->batch_msg_sz, ctx->batch_sig, ctx->batch_pubkey,
-                                   ctx->batch_result, ctx->batch_sig_cnt );
+   link's dcache.  The pending ones are moved down behind them. */
+static void
+batch_settle( fd_verify_ctx_t *   ctx,
+              fd_stem_context_t * stem ) {
+  if( FD_LIKELY( !ctx->batch.txn_cnt ) ) return;
 
   ulong chunk[ FD_VERIFY_OUT_MAX ];
   for( ulong o=0UL; o<ctx->out_cnt; o++ ) chunk[ o ] = ctx->out[ o ].chunk;
-  for( ulong i=ctx->batch_txn_cnt; i; i-- ) chunk[ ctx->batch_txn[ i-1UL ].out_idx ] = ctx->batch_txn[ i-1UL ].chunk;
+  for( ulong i=ctx->batch.txn_cnt; i; i-- ) {
+    fd_verify_batch_txn_t const * t = ctx->batch.txn+(ctx->batch.txn_head+i-1UL)%FD_VERIFY_BATCH_TXN_MAX;
+    chunk[ t->out_idx ] = t->chunk;
+  }
 
-  ulong lane  = 0UL;
-  for( ulong i=0UL; i<ctx->batch_txn_cnt; i++ ) {
-    fd_verify_batch_txn_t * t = ctx->batch_txn+i;
-    ulong                   o = t->out_idx;
-    int ok = 1;
-    for( ulong j=0UL; j<t->sig_cnt; j++ ) ok &= (ctx->batch_result[ lane++ ]==FD_ED25519_SUCCESS);
+  while( ctx->batch.txn_cnt ) {
+    fd_verify_batch_txn_t * t = ctx->batch.txn+ctx->batch.txn_head;
+    if( FD_UNLIKELY( t->lane0+t->sig_cnt>ctx->batch.lane_done ) ) break;
+
+    ctx->batch.txn_head = (ctx->batch.txn_head+1UL)%FD_VERIFY_BATCH_TXN_MAX;
+    ctx->batch.txn_cnt--;
+
+    int failed = 0;
+    for( ulong j=0UL; j<t->sig_cnt; j++ ) failed |= ctx->batch.result[ (t->lane0+j)%FD_VERIFY_BATCH_LANE_CNT ]!=FD_ED25519_SUCCESS;
 
     int is_bundle = !!t->bundle_id;
     if( FD_UNLIKELY( is_bundle && bundle_peer_failed( ctx, t->bundle_id ) ) ) {
       ctx->metrics.verify_tile_result[ FD_METRICS_ENUM_VERIFY_RESULT_V_BUNDLE_PEER_FAILED_IDX ]++;
       continue;
     }
-    if( FD_UNLIKELY( !ok ) ) {
+    if( FD_UNLIKELY( failed ) ) {
       if( FD_UNLIKELY( is_bundle ) ) ctx->bundle_failed = 1;
       ctx->metrics.verify_tile_result[ FD_METRICS_ENUM_VERIFY_RESULT_V_SIGNATURE_FAILED_IDX ]++;
       continue;
@@ -138,6 +139,7 @@ batch_flush( fd_verify_ctx_t *   ctx,
       }
     }
 
+    ulong o = t->out_idx;
     if( FD_UNLIKELY( t->chunk!=chunk[ o ] ) ) {
       memmove( fd_chunk_to_laddr( ctx->out_mem, chunk[ o ] ), fd_chunk_to_laddr( ctx->out_mem, t->chunk ), t->realized_sz );
     }
@@ -147,19 +149,51 @@ batch_flush( fd_verify_ctx_t *   ctx,
     ctx->metrics.verify_tile_result[ FD_METRICS_ENUM_VERIFY_RESULT_V_SUCCESS_IDX ]++;
   }
 
-  ulong cur = ctx->cur_out;
-  if( FD_UNLIKELY( staged_sz && chunk[ cur ]!=ctx->out[ cur ].chunk ) ) {
-    memmove( fd_chunk_to_laddr( ctx->out_mem, chunk[ cur ] ), fd_chunk_to_laddr( ctx->out_mem, ctx->out[ cur ].chunk ), staged_sz );
+  for( ulong i=0UL; i<ctx->batch.txn_cnt; i++ ) {
+    fd_verify_batch_txn_t * t = ctx->batch.txn+(ctx->batch.txn_head+i)%FD_VERIFY_BATCH_TXN_MAX;
+    ulong                   o = t->out_idx;
+    if( FD_UNLIKELY( t->chunk!=chunk[ o ] ) ) {
+      uchar *       dst = fd_chunk_to_laddr( ctx->out_mem, chunk[ o ] );
+      uchar const * src = fd_chunk_to_laddr( ctx->out_mem, t->chunk );
+      memmove( dst, src, t->realized_sz );
+      for( ulong j=0UL; j<t->sig_cnt; j++ ) {
+        ulong lane = (t->lane0+j)%FD_VERIFY_BATCH_LANE_CNT;
+        ctx->batch.msg   [ lane ] = dst+(ctx->batch.msg   [ lane ]-src);
+        ctx->batch.sig   [ lane ] = dst+(ctx->batch.sig   [ lane ]-src);
+        ctx->batch.pubkey[ lane ] = dst+(ctx->batch.pubkey[ lane ]-src);
+      }
+      t->chunk = chunk[ o ];
+    }
+    chunk[ o ] = fd_dcache_compact_next( chunk[ o ], t->realized_sz, ctx->out[ o ].chunk0, ctx->out[ o ].wmark );
   }
+
   for( ulong o=0UL; o<ctx->out_cnt; o++ ) ctx->out[ o ].chunk = chunk[ o ];
-  ctx->batch_txn_cnt = 0UL;
-  ctx->batch_sig_cnt = 0UL;
-  return fd_chunk_to_laddr( ctx->out_mem, chunk[ cur ] );
+  if( FD_LIKELY( !ctx->batch.txn_cnt ) ) {
+    /* Empty: realign groups */
+    ctx->batch.lane_done = 0UL;
+    ctx->batch.lane_tail = 0UL;
+  }
 }
 
-/* Queue the transaction staged at the out chunk; batch_flush publishes
-   it.  A transaction whose signatures don't fit the pending batch
-   flushes it first and starts the next one. */
+static void
+batch_flush( fd_verify_ctx_t *   ctx,
+             fd_stem_context_t * stem,
+             int                 partial ) {
+  for(;;) {
+    ulong cnt = fd_ulong_min( ctx->batch.lane_tail-ctx->batch.lane_done, ctx->batch.sig_max );
+    if( FD_UNLIKELY( !cnt || ( cnt<ctx->batch.sig_max && !partial ) ) ) break;
+
+    ulong j = ctx->batch.lane_done%FD_VERIFY_BATCH_LANE_CNT;
+    fd_ed25519_verifier_verify_sigs( ctx->verifier, ctx->batch.msg+j, ctx->batch.msg_sz+j, ctx->batch.sig+j, ctx->batch.pubkey+j, ctx->batch.result+j, cnt );
+    ctx->batch.lane_done += cnt;
+  }
+  batch_settle( ctx, stem );
+}
+
+/* Queue the transaction staged at the current out's chunk.  Settled,
+   the oldest queued transaction has fewer than FD_TXN_SIG_MAX lanes
+   before lane_done and fewer than a group after, so with this one the
+   lanes fit FD_VERIFY_BATCH_LANE_CNT. */
 static inline void
 batch_enqueue( fd_verify_ctx_t *   ctx,
                fd_stem_context_t * stem,
@@ -169,57 +203,32 @@ batch_enqueue( fd_verify_ctx_t *   ctx,
                ulong               bundle_id ) {
   ulong realized_sz = fd_txn_m_realized_footprint( txnm, 1, 0 );
 
-  fd_txn_t const * txn = fd_txn_m_txn_t( txnm );
-  if( FD_UNLIKELY( ctx->batch_sig_cnt+txn->signature_cnt>ctx->batch_sig_max ) ) {
-    txnm = batch_flush( ctx, stem, realized_sz );
-    txn  = fd_txn_m_txn_t( txnm );
-  }
-  uchar const * payload = fd_txn_m_payload( txnm );
-  ulong         msg_sz  = fd_txn_msg_sz( txn, (ulong)txnm->payload_sz );
+  fd_txn_t const * txn     = fd_txn_m_txn_t( txnm );
+  ulong            lane0   = ctx->batch.lane_tail;
+  uchar const *    payload = fd_txn_m_payload( txnm );
+  ulong            msg_sz  = fd_txn_msg_sz( txn, (ulong)txnm->payload_sz );
   for( ulong j=0UL; j<txn->signature_cnt; j++ ) {
-    ulong lane = ctx->batch_sig_cnt++;
-    ctx->batch_msg   [ lane ] = payload + txn->message_off;
-    ctx->batch_msg_sz[ lane ] = msg_sz;
-    ctx->batch_sig   [ lane ] = payload + txn->signature_off + 64UL*j;
-    ctx->batch_pubkey[ lane ] = payload + txn->acct_addr_off + 32UL*j;
+    ulong lane = (ctx->batch.lane_tail++)%FD_VERIFY_BATCH_LANE_CNT;
+    ctx->batch.msg   [ lane ] = payload + txn->message_off;
+    ctx->batch.msg_sz[ lane ] = msg_sz;
+    ctx->batch.sig   [ lane ] = payload + txn->signature_off + 64UL*j;
+    ctx->batch.pubkey[ lane ] = payload + txn->acct_addr_off + 32UL*j;
   }
 
   fd_verify_out_ctx_t * out = ctx->out + ctx->cur_out;
-  fd_verify_batch_txn_t * t = ctx->batch_txn + ctx->batch_txn_cnt++;
+  fd_verify_batch_txn_t * t = ctx->batch.txn + (ctx->batch.txn_head+ctx->batch.txn_cnt++)%FD_VERIFY_BATCH_TXN_MAX;
   t->chunk       = out->chunk;
   t->realized_sz = realized_sz;
   t->tsorig      = tsorig;
   t->dedup_tag   = dedup_tag;
   t->bundle_id   = bundle_id;
-  t->enq_tick    = fd_tickcount();
+  t->enq_tick    = stem->now;
+  t->lane0       = lane0;
   t->sig_cnt     = txn->signature_cnt;
   t->out_idx     = (uchar)ctx->cur_out;
   out->chunk = fd_dcache_compact_next( out->chunk, realized_sz, out->chunk0, out->wmark );
 
-  if( FD_LIKELY( ctx->batch_sig_cnt>=ctx->batch_sig_max ) ) batch_flush( ctx, stem, 0UL );
-}
-
-/* Is a fragment this tile will take published on some input?  A
-   fragment counts only if before_frag keeps it, and not if the input
-   has overrun this tile.  The sig is read without an atomic pair with
-   the seq: a misread only moves one flush decision. */
-static inline int
-frag_ready( fd_verify_ctx_t *         ctx,
-            fd_stem_context_t const * stem ) {
-  for( ulong i=0UL; i<ctx->in_cnt; i++ ) {
-    fd_stem_tile_in_t const * in = stem->in + i;
-    ulong in_idx = (ulong)in->idx;
-    ulong seq    = in->seq;
-    if( FD_LIKELY( fd_seq_lt( seq, ctx->in_ready_seq[ in_idx ] ) ) ) return 1;
-    fd_frag_meta_t const * mline = in->mcache + fd_mcache_line_idx( seq, in->depth );
-    ulong seq_found = fd_frag_meta_seq_query( mline );
-    if( FD_LIKELY( fd_seq_ne( seq_found, seq ) ) ) continue;
-    ulong sig = FD_VOLATILE_CONST( mline->sig );
-    if( FD_UNLIKELY( before_frag( ctx, in_idx, seq, sig ) ) ) continue;
-    ctx->in_ready_seq[ in_idx ] = seq+1UL;
-    return 1;
-  }
-  return 0;
+  batch_flush( ctx, stem, 0 );
 }
 
 static inline void
@@ -227,9 +236,10 @@ after_credit( fd_verify_ctx_t *   ctx,
               fd_stem_context_t * stem,
               int *               opt_poll_in FD_PARAM_UNUSED,
               int *               charge_busy ) {
-  if( FD_LIKELY( !ctx->batch_txn_cnt ) ) return;
-  if( FD_LIKELY( fd_tickcount()-ctx->batch_txn[ 0 ].enq_tick<ctx->batch_max_age_ticks && frag_ready( ctx, stem ) ) ) return;
-  batch_flush( ctx, stem, 0UL );
+  if( FD_LIKELY( !ctx->batch.txn_cnt ) ) return;
+  if( FD_LIKELY( stem->now-ctx->batch.txn[ ctx->batch.txn_head ].enq_tick<ctx->batch.max_age_ticks && !stem->caught_up ) ) return;
+
+  batch_flush( ctx, stem, 1 );
   *charge_busy = 1;
 }
 
@@ -269,7 +279,7 @@ after_frag( fd_verify_ctx_t *   ctx,
   if( FD_UNLIKELY( !txnm->txn_t_sz ) ) {
     /* Members queued ahead go out before the bundle is marked failed */
     if( FD_UNLIKELY( bundle_id ) ) {
-      batch_flush( ctx, stem, 0UL );
+      batch_flush( ctx, stem, 1 );
       if( FD_UNLIKELY( bundle_peer_failed( ctx, bundle_id ) ) ) {
         ctx->metrics.verify_tile_result[ FD_METRICS_ENUM_VERIFY_RESULT_V_BUNDLE_PEER_FAILED_IDX ]++;
         return;
@@ -328,12 +338,12 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->dedup_route_seed = fd_pod_query_ulong( topo->props, "dedup_route_seed", 0UL );
   if( FD_UNLIKELY( !ctx->verifier ) ) FD_LOG_ERR(( "fd_ed25519_verifier_join failed" ));
 
-  ctx->batch_txn_cnt       = 0UL;
-  ctx->batch_sig_cnt       = 0UL;
-  ctx->batch_sig_max       = FD_ED25519_VERIFIER_GROUP;
-  ctx->batch_max_age_ticks = (long)( fd_tempo_tick_per_ns( NULL ) * (double)FD_VERIFY_BATCH_MAX_AGE_NS );
-  ctx->in_cnt              = tile->in_cnt;
-  for( ulong i=0UL; i<tile->in_cnt; i++ ) ctx->in_ready_seq[ i ] = 0UL;
+  ctx->batch.txn_head      = 0UL;
+  ctx->batch.txn_cnt       = 0UL;
+  ctx->batch.lane_done     = 0UL;
+  ctx->batch.lane_tail     = 0UL;
+  ctx->batch.sig_max       = FD_ED25519_VERIFIER_GROUP;
+  ctx->batch.max_age_ticks = (long)( fd_tempo_tick_per_ns( NULL ) * (double)FD_VERIFY_BATCH_MAX_AGE_NS );
 
   ctx->bundle_failed = 0;
   ctx->bundle_id     = 0UL;
@@ -407,7 +417,7 @@ populate_allowed_fds( fd_topo_t const *      topo,
   return out_cnt;
 }
 
-/* A flush publishes every queued transaction */
+/* Fewer than FD_VERIFY_BATCH_TXN_MAX are queued between fragments */
 #define STEM_BURST (FD_VERIFY_BATCH_TXN_MAX)
 
 #define STEM_CALLBACK_CONTEXT_TYPE  fd_verify_ctx_t
