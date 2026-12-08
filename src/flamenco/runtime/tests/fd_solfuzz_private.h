@@ -83,7 +83,7 @@ fd_solfuzz_handle_cu_exhaustion( ulong                       cu_avail,
 /* Create feature accounts for all active features in the given feature
    set, with an activation slot of 0.  Skip any feature whose pubkey
    already appears in acct_states so the caller-supplied state wins
-   (matches solfuzz-agave's accounts_to_store filter). */
+   (matches the Agave harness's accounts_to_store filter). */
 void
 fd_solfuzz_pb_create_feature_accounts( fd_accdb_t *                       accdb,
                                        fd_accdb_fork_id_t                 fork_id,

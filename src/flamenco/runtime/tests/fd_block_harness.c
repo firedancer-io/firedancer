@@ -35,7 +35,7 @@ typedef struct {
 #define SORT_BEFORE(a,b) (memcmp((a).stake_account, (b).stake_account, sizeof(fd_pubkey_t))<0)
 #include "../../../util/tmpl/fd_sort.c"
 
-/* Fixed leader schedule hash seed (consistent with solfuzz-agave) */
+/* Fixed leader schedule hash seed (same as the Agave harness) */
 #define LEADER_SCHEDULE_HASH_SEED 0xDEADFACEUL
 
 /* fd_solfuzz_epoch_credit_is_alpenglow_marker returns 1 if ec is the
