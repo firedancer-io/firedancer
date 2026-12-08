@@ -235,18 +235,19 @@ test_blockhash_queue( fd_snapshot_manifest_t * manifest ) {
   fd_memset( manifest, 0, sizeof(*manifest) );
   setup_valid_manifest_base( manifest );
   manifest->blockhashes_len = 3UL;
-  manifest->blockhashes[0].hash_index = 0UL;
-  manifest->blockhashes[1].hash_index = 1UL;
-  manifest->blockhashes[2].hash_index = 2UL;
+  for( ulong i=0UL; i<3UL; i++ ) {
+    manifest->blockhashes[i].hash_index = i;
+    FD_STORE( ulong, manifest->blockhashes[i].hash, i+1UL );
+  }
   FD_TEST( VALIDATE_MANIFEST( manifest )==0 );
 
   /* Valid unsorted blockhashes. */
   fd_memset( manifest, 0, sizeof(*manifest) );
   setup_valid_manifest_base( manifest );
   manifest->blockhashes_len = 3UL;
-  manifest->blockhashes[0].hash_index = 2UL;
-  manifest->blockhashes[1].hash_index = 0UL;
-  manifest->blockhashes[2].hash_index = 1UL;
+  manifest->blockhashes[0].hash_index = 2UL; FD_STORE( ulong, manifest->blockhashes[0].hash, 3UL );
+  manifest->blockhashes[1].hash_index = 0UL; FD_STORE( ulong, manifest->blockhashes[1].hash, 1UL );
+  manifest->blockhashes[2].hash_index = 1UL; FD_STORE( ulong, manifest->blockhashes[2].hash, 2UL );
   FD_TEST( VALIDATE_MANIFEST( manifest )==0 );
 
   /* Empty blockhashes. */
@@ -267,6 +268,7 @@ test_blockhash_queue( fd_snapshot_manifest_t * manifest ) {
   manifest->blockhashes_len = FD_BLOCKHASHES_MAX;
   for( ulong i=0UL; i<FD_BLOCKHASHES_MAX; i++ ) {
     manifest->blockhashes[i].hash_index = i;
+    FD_STORE( ulong, manifest->blockhashes[i].hash, i+1UL );
   }
   FD_TEST( VALIDATE_MANIFEST( manifest )==0 );
 
@@ -275,9 +277,9 @@ test_blockhash_queue( fd_snapshot_manifest_t * manifest ) {
   fd_memset( manifest, 0, sizeof(*manifest) );
   setup_valid_manifest_base( manifest );
   manifest->blockhashes_len = 3UL;
-  manifest->blockhashes[0].hash_index = 0UL;
-  manifest->blockhashes[1].hash_index = 1UL;
-  manifest->blockhashes[2].hash_index = 3UL; /* gap at 2 */
+  manifest->blockhashes[0].hash_index = 0UL; FD_STORE( ulong, manifest->blockhashes[0].hash, 1UL );
+  manifest->blockhashes[1].hash_index = 1UL; FD_STORE( ulong, manifest->blockhashes[1].hash, 2UL );
+  manifest->blockhashes[2].hash_index = 3UL; FD_STORE( ulong, manifest->blockhashes[2].hash, 3UL ); /* gap at 2 */
   FD_TEST( VALIDATE_MANIFEST( manifest )==0 );
 
   /* Span past 301 is valid: Agave's purge is lazy, so with holes the
@@ -286,7 +288,10 @@ test_blockhash_queue( fd_snapshot_manifest_t * manifest ) {
   fd_memset( manifest, 0, sizeof(*manifest) );
   setup_valid_manifest_base( manifest );
   manifest->blockhashes_len = 300UL;
-  for( ulong i=0UL; i<300UL; i++ ) manifest->blockhashes[i].hash_index = i<299UL ? i : 301UL;
+  for( ulong i=0UL; i<300UL; i++ ) {
+    manifest->blockhashes[i].hash_index = i<299UL ? i : 301UL;
+    FD_STORE( ulong, manifest->blockhashes[i].hash, i+1UL );
+  }
   FD_TEST( VALIDATE_MANIFEST( manifest )==0 );
 
   /* Entries store their own hash_index, so the index range is not
@@ -294,17 +299,26 @@ test_blockhash_queue( fd_snapshot_manifest_t * manifest ) {
   fd_memset( manifest, 0, sizeof(*manifest) );
   setup_valid_manifest_base( manifest );
   manifest->blockhashes_len = 2UL;
-  manifest->blockhashes[0].hash_index = 0UL;
-  manifest->blockhashes[1].hash_index = 1000000UL;
+  manifest->blockhashes[0].hash_index = 0UL;       FD_STORE( ulong, manifest->blockhashes[0].hash, 1UL );
+  manifest->blockhashes[1].hash_index = 1000000UL; FD_STORE( ulong, manifest->blockhashes[1].hash, 2UL );
   FD_TEST( VALIDATE_MANIFEST( manifest )==0 );
 
   /* Duplicate index. */
   fd_memset( manifest, 0, sizeof(*manifest) );
   setup_valid_manifest_base( manifest );
   manifest->blockhashes_len = 3UL;
-  manifest->blockhashes[0].hash_index = 0UL;
-  manifest->blockhashes[1].hash_index = 1UL;
-  manifest->blockhashes[2].hash_index = 1UL; /* duplicate */
+  manifest->blockhashes[0].hash_index = 0UL; FD_STORE( ulong, manifest->blockhashes[0].hash, 1UL );
+  manifest->blockhashes[1].hash_index = 1UL; FD_STORE( ulong, manifest->blockhashes[1].hash, 2UL );
+  manifest->blockhashes[2].hash_index = 1UL; FD_STORE( ulong, manifest->blockhashes[2].hash, 3UL ); /* duplicate index */
+  FD_TEST( VALIDATE_MANIFEST( manifest )==-1 );
+
+  /* Duplicate hash with distinct indices. */
+  fd_memset( manifest, 0, sizeof(*manifest) );
+  setup_valid_manifest_base( manifest );
+  manifest->blockhashes_len = 3UL;
+  manifest->blockhashes[0].hash_index = 0UL; FD_STORE( ulong, manifest->blockhashes[0].hash, 1UL );
+  manifest->blockhashes[1].hash_index = 1UL; FD_STORE( ulong, manifest->blockhashes[1].hash, 2UL );
+  manifest->blockhashes[2].hash_index = 2UL; FD_STORE( ulong, manifest->blockhashes[2].hash, 1UL ); /* duplicate hash */
   FD_TEST( VALIDATE_MANIFEST( manifest )==-1 );
 
   /* Sequence wraparound (hash_index reaches ULONG_MAX). */
@@ -315,12 +329,14 @@ test_blockhash_queue( fd_snapshot_manifest_t * manifest ) {
   manifest->blockhashes[1].hash_index = ULONG_MAX;
   FD_TEST( VALIDATE_MANIFEST( manifest )==-1 );
 
-  /* Single blockhash with near-max index (valid). */
+  /* Leave room for one insertion after restore. */
   fd_memset( manifest, 0, sizeof(*manifest) );
   setup_valid_manifest_base( manifest );
   manifest->blockhashes_len = 1UL;
-  manifest->blockhashes[0].hash_index = ULONG_MAX - 1UL;
+  manifest->blockhashes[0].hash_index = ULONG_MAX - 2UL;
   FD_TEST( VALIDATE_MANIFEST( manifest )==0 );
+  manifest->blockhashes[0].hash_index = ULONG_MAX - 1UL;
+  FD_TEST( VALIDATE_MANIFEST( manifest )==-1 );
 
   /* Single blockhash with hash_index=ULONG_MAX (wraparound). */
   fd_memset( manifest, 0, sizeof(*manifest) );
@@ -618,9 +634,11 @@ test_recover_blockhash_queue_gap( fd_wksp_t * wksp, fd_snapshot_manifest_t * man
     fd_memset( manifest->blockhashes[i].hash, (int)(0x10+idxs[i]), 32 );
   }
   FD_TEST( VALIDATE_MANIFEST( manifest )==0 );
-  FD_TEST( fd_ssload_recover_apply( manifest, bank, seed )==0 );
+  FD_TEST( fd_ssload_recover_apply( manifest, bank )==0 );
 
-  fd_blockhashes_t * bhq = &bank->f.block_hash_queue;
+  fd_blockhash_queues_t * bhqs = fd_bank_blockhash_queues( bank );
+  fd_blockhashes_t const * bhq = fd_blockhash_queues_query( bhqs, bank->blockhash_queues_fork_id );
+  FD_TEST( bhq );
 
   /* Four entries; index 103 is skipped and takes no space. */
   FD_TEST( fd_blockhash_deq_cnt( bhq->d.deque )==4UL );
@@ -643,35 +661,41 @@ test_recover_blockhash_queue_gap( fd_wksp_t * wksp, fd_snapshot_manifest_t * man
 
   /* A hash that was never registered is not found. */
   fd_memset( h.uc, 0x10+103, 32 ); FD_TEST( fd_blockhashes_check_age( bhq, &h, 300UL )==0 );
+  fd_blockhash_queues_query_fini( bhqs );
 
   /* The runtime continues from the newest index, like Agave's
      last_hash_index+1, so later ages line up with Agave's. */
   fd_hash_t nh; fd_memset( nh.uc, 0x77, 32 );
-  fd_blockhash_info_t * pushed = fd_blockhashes_push_new( bhq, &nh );
-  FD_TEST( pushed->hash_index==105UL );
+  fd_blockhash_queues_insert( bhqs, bank->blockhash_queues_fork_id, &nh, 0UL );
+  bhq = fd_blockhash_queues_query( bhqs, bank->blockhash_queues_fork_id );
+  FD_TEST( bhq && fd_blockhashes_peek_last( bhq )->hash_index==105UL );
   fd_memset( h.uc, 0x10+100, 32 ); FD_TEST( fd_blockhashes_check_age( bhq, &h, 4UL )==0 );
   FD_TEST( fd_blockhashes_check_age( bhq, &h, 5UL )==1 );
+  ulong cur_cnt = fd_blockhash_deq_cnt( bhq->d.deque );
+  fd_blockhash_queues_query_fini( bhqs );
 
-  /* Push unique hashes until the deque is full, then three more so the
-     head evicts the entries at 100, 101 and 102.  Eviction is by entry
-     count, and every survivor keeps its age. */
+  /* Push unique hashes until FD_BLOCKHASHES_MAX entries are present,
+     then three more so the head evicts the entries at 100, 101 and 102.
+     Eviction is by entry count, and every survivor keeps its age. */
   ulong pushes = 0UL;
-  while( !fd_blockhash_deq_full( bhq->d.deque ) ) {
+  while( cur_cnt+pushes<FD_BLOCKHASHES_MAX ) {
     fd_hash_t u; fd_memset( u.uc, 0, 32 ); u.ul[0] = 0xF000UL+pushes;
-    fd_blockhashes_push_new( bhq, &u );
+    fd_blockhash_queues_insert( bhqs, bank->blockhash_queues_fork_id, &u, 0UL );
     pushes++;
   }
   for( ulong i=0UL; i<3UL; i++ ) {
     fd_hash_t u; fd_memset( u.uc, 0, 32 ); u.ul[0] = 0xF000UL+pushes+i;
-    fd_blockhashes_push_new( bhq, &u );
+    fd_blockhash_queues_insert( bhqs, bank->blockhash_queues_fork_id, &u, 0UL );
   }
-  FD_TEST( fd_blockhash_deq_full( bhq->d.deque ) );
+  bhq = fd_blockhash_queues_query( bhqs, bank->blockhash_queues_fork_id );
+  FD_TEST( bhq && fd_blockhash_deq_cnt( bhq->d.deque )==FD_BLOCKHASHES_MAX );
   fd_memset( h.uc, 0x10+104, 32 );
   ulong age_104 = fd_blockhash_deq_peek_tail_const( bhq->d.deque )->hash_index - 104UL;
   FD_TEST( fd_blockhashes_check_age( bhq, &h, age_104     )==1 ); /* the oldest entry, at its exact age */
   FD_TEST( fd_blockhashes_check_age( bhq, &h, age_104-1UL )==0 );
   fd_memset( h.uc, 0x10+102, 32 );
   FD_TEST( fd_blockhashes_check_age( bhq, &h, ULONG_MAX )==0 ); /* genuinely evicted */
+  fd_blockhash_queues_query_fini( bhqs );
 
   /* pop_new: with indices skipped right below the newest entry (201
      and 202 missing), popping the newest leaves 200 as the tail, and
@@ -685,20 +709,23 @@ test_recover_blockhash_queue_gap( fd_wksp_t * wksp, fd_snapshot_manifest_t * man
     fd_memset( manifest->blockhashes[i].hash, (int)(0x20+i), 32 );
   }
   FD_TEST( VALIDATE_MANIFEST( manifest )==0 );
-  FD_TEST( fd_ssload_recover_apply( manifest, bank, seed )==0 );
-  FD_TEST( fd_blockhash_deq_cnt( bhq->d.deque )==2UL );
+  FD_TEST( fd_ssload_recover_apply( manifest, bank )==0 );
+  bhq = fd_blockhash_queues_query( bhqs, bank->blockhash_queues_fork_id );
+  FD_TEST( bhq && fd_blockhash_deq_cnt( bhq->d.deque )==2UL );
+  fd_blockhashes_t local_bhq = *bhq;
+  fd_blockhash_queues_query_fini( bhqs );
 
-  fd_blockhashes_pop_new( bhq );
-  FD_TEST( fd_blockhash_deq_cnt( bhq->d.deque )==1UL );
-  fd_hash_t const * tail = fd_blockhashes_peek_last_hash( bhq );
+  fd_blockhashes_pop_new( &local_bhq );
+  FD_TEST( fd_blockhash_deq_cnt( local_bhq.d.deque )==1UL );
+  fd_hash_t const * tail = fd_blockhashes_peek_last_hash( &local_bhq );
   FD_TEST( tail && tail->uc[0]==(uchar)0x20 );
-  fd_memset( h.uc, 0x20, 32 ); FD_TEST( fd_blockhashes_check_age( bhq, &h, 0UL )==1 );
-  fd_memset( h.uc, 0x21, 32 ); FD_TEST( fd_blockhashes_check_age( bhq, &h, ULONG_MAX )==0 );
+  fd_memset( h.uc, 0x20, 32 ); FD_TEST( fd_blockhashes_check_age( &local_bhq, &h, 0UL )==1 );
+  fd_memset( h.uc, 0x21, 32 ); FD_TEST( fd_blockhashes_check_age( &local_bhq, &h, ULONG_MAX )==0 );
 
   /* Popping the last entry empties the queue. */
-  fd_blockhashes_pop_new( bhq );
-  FD_TEST( fd_blockhash_deq_empty( bhq->d.deque ) );
-  FD_TEST( !fd_blockhashes_peek_last_hash( bhq ) );
+  fd_blockhashes_pop_new( &local_bhq );
+  FD_TEST( fd_blockhash_deq_empty( local_bhq.d.deque ) );
+  FD_TEST( !fd_blockhashes_peek_last_hash( &local_bhq ) );
 
   /* The shape of the alpen-net restart snapshot at slot 2580606: 299
      entries over hash_index 2417617..2417917 with 2417915 and 2417916
@@ -719,8 +746,9 @@ test_recover_blockhash_queue_gap( fd_wksp_t * wksp, fd_snapshot_manifest_t * man
   }
   FD_TEST( manifest->blockhashes_len==299UL );
   FD_TEST( VALIDATE_MANIFEST( manifest )==0 );
-  FD_TEST( fd_ssload_recover_apply( manifest, bank, seed )==0 );
-  FD_TEST( fd_blockhash_deq_cnt( bhq->d.deque )==299UL );
+  FD_TEST( fd_ssload_recover_apply( manifest, bank )==0 );
+  bhq = fd_blockhash_queues_query( bhqs, bank->blockhash_queues_fork_id );
+  FD_TEST( bhq && fd_blockhash_deq_cnt( bhq->d.deque )==299UL );
   for( ulong i=1UL; i<299UL; i++ ) { /* ascending, and each entry's hash still matches its index */
     fd_blockhash_info_t const * prev = fd_blockhash_deq_peek_index_const( bhq->d.deque, i-1UL );
     fd_blockhash_info_t const * cur  = fd_blockhash_deq_peek_index_const( bhq->d.deque, i     );
@@ -733,8 +761,12 @@ test_recover_blockhash_queue_gap( fd_wksp_t * wksp, fd_snapshot_manifest_t * man
   FD_TEST( fd_blockhashes_check_age( bhq, &h, 2UL )==0 );
   fd_memset( h.uc, 0, 32 ); FD_STORE( ulong, h.uc, 2417617UL );
   FD_TEST( fd_blockhashes_check_age( bhq, &h, 300UL )==1 ); /* oldest entry, at age 300 */
+  fd_blockhash_queues_query_fini( bhqs );
   fd_hash_t next; fd_memset( next.uc, 0xEE, 32 );
-  FD_TEST( fd_blockhashes_push_new( bhq, &next )->hash_index==2417918UL );
+  fd_blockhash_queues_insert( bhqs, bank->blockhash_queues_fork_id, &next, 0UL );
+  bhq = fd_blockhash_queues_query( bhqs, bank->blockhash_queues_fork_id );
+  FD_TEST( bhq && fd_blockhashes_peek_last( bhq )->hash_index==2417918UL );
+  fd_blockhash_queues_query_fini( bhqs );
 
   /* A wide index range is loaded without regard to capacity. */
   fd_memset( manifest, 0, sizeof(*manifest) );
@@ -745,11 +777,13 @@ test_recover_blockhash_queue_gap( fd_wksp_t * wksp, fd_snapshot_manifest_t * man
   fd_memset( manifest->blockhashes[0].hash, 0x41, 32 );
   fd_memset( manifest->blockhashes[1].hash, 0x42, 32 );
   FD_TEST( VALIDATE_MANIFEST( manifest )==0 );
-  FD_TEST( fd_ssload_recover_apply( manifest, bank, seed )==0 );
-  FD_TEST( fd_blockhash_deq_cnt( bhq->d.deque )==2UL );
+  FD_TEST( fd_ssload_recover_apply( manifest, bank )==0 );
+  bhq = fd_blockhash_queues_query( bhqs, bank->blockhash_queues_fork_id );
+  FD_TEST( bhq && fd_blockhash_deq_cnt( bhq->d.deque )==2UL );
   fd_memset( h.uc, 0x41, 32 );
   FD_TEST( fd_blockhashes_check_age( bhq, &h, 100000UL     )==1 );
   FD_TEST( fd_blockhashes_check_age( bhq, &h, 100000UL-1UL )==0 );
+  fd_blockhash_queues_query_fini( bhqs );
 
   fd_wksp_free_laddr( banks_mem );
 
@@ -837,7 +871,7 @@ test_recover_preserves_snapin_stake_delegations( fd_wksp_t * wksp, fd_snapshot_m
 
   /* First apply: simulate initial full snapshot load. */
   FD_TEST( VALIDATE_MANIFEST( manifest )==0 );
-  FD_TEST( fd_ssload_recover_apply( manifest, bank, seed )==0 );
+  FD_TEST( fd_ssload_recover_apply( manifest, bank )==0 );
   FD_TEST( bank->accdb_fork_id.val==37U );
   FD_TEST( bank->parent_accdb_fork_id.val==37U );
   FD_TEST( bank->txncache_fork_id.val==38U );
@@ -875,7 +909,7 @@ test_recover_preserves_snapin_stake_delegations( fd_wksp_t * wksp, fd_snapshot_m
 
   /* A second manifest apply must also leave snapin's cache untouched. */
   FD_TEST( VALIDATE_MANIFEST( manifest )==0 );
-  FD_TEST( fd_ssload_recover_apply( manifest, bank, seed )==0 );
+  FD_TEST( fd_ssload_recover_apply( manifest, bank )==0 );
   FD_TEST( bank->accdb_fork_id.val==39U );
   FD_TEST( bank->parent_accdb_fork_id.val==39U );
   FD_TEST( bank->txncache_fork_id.val==40U );
@@ -941,7 +975,7 @@ test_recover_preserves_snapin_stake_delegations( fd_wksp_t * wksp, fd_snapshot_m
   manifest->epoch_stakes[1].total_stake                     = 3000UL;
 
   FD_TEST( VALIDATE_MANIFEST( manifest )==0 );
-  FD_TEST( fd_ssload_recover_apply( manifest, bank, seed )==0 );
+  FD_TEST( fd_ssload_recover_apply( manifest, bank )==0 );
   FD_TEST( fd_vote_stakes_query_t_1( vote_stakes, bank->vote_stakes_fork_id, (fd_pubkey_t *)pubkey_x, q ) );
   FD_TEST( q->block_revenue_commission_bps==1111U && q->pending_delegator_rewards==11UL );
   FD_TEST( fd_vote_stakes_query_t_2( vote_stakes, bank->vote_stakes_fork_id, (fd_pubkey_t *)pubkey_w, q ) );
@@ -1027,7 +1061,7 @@ test_recover_preserves_snapin_stake_delegations( fd_wksp_t * wksp, fd_snapshot_m
   manifest->epoch_stakes[0].total_stake                     = 1000UL;
 
   FD_TEST( VALIDATE_MANIFEST( manifest )==0 );
-  FD_TEST( fd_ssload_recover_apply( manifest, bank, seed )==0 );
+  FD_TEST( fd_ssload_recover_apply( manifest, bank )==0 );
 
   FD_TEST( fd_vote_stakes_total_stake( vote_stakes, 4UL )==4000UL );
   FD_TEST( fd_vote_stakes_total_stake( vote_stakes, 3UL )==3000UL );
@@ -1092,7 +1126,7 @@ test_recover_preserves_snapin_stake_delegations( fd_wksp_t * wksp, fd_snapshot_m
   manifest->epoch_stakes[0].total_stake                     = 2000UL;
 
   FD_TEST( VALIDATE_MANIFEST( manifest )==0 );
-  FD_TEST( fd_ssload_recover_apply( manifest, bank, seed )==0 );
+  FD_TEST( fd_ssload_recover_apply( manifest, bank )==0 );
 
   FD_TEST( bank->f.epoch==1UL && bank->f.total_epoch_stake==5000UL );
   FD_TEST(  fd_vote_stakes_query_t_2( vote_stakes, bank->vote_stakes_fork_id, (fd_pubkey_t *)pubkey_z, q ) );

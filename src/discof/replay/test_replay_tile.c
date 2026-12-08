@@ -561,10 +561,7 @@ setup_ctx( fd_replay_tile_t * ctx,
   root_bank->f.features.alpenglow          = FD_FEATURE_DISABLED;
   fd_epoch_schedule_derive( &root_bank->f.epoch_schedule, 128UL, 128UL, 0 );
   fd_hash_t genesis_hash = { .ul = { 1UL } };
-  fd_blockhashes_init( &root_bank->f.block_hash_queue, 42UL );
-  fd_blockhash_info_t * bh_info = fd_blockhashes_push_new( &root_bank->f.block_hash_queue, &genesis_hash );
-  FD_TEST( bh_info );
-  bh_info->lamports_per_signature = 5000UL;
+  fd_blockhash_queues_insert( fd_bank_blockhash_queues( root_bank ), root_bank->blockhash_queues_fork_id, &genesis_hash, 5000UL );
 
   ctx->is_booted    = 1;
   ctx->wfs_complete = 1;
@@ -1465,8 +1462,7 @@ test_consensus_root_notification_handoff( fd_wksp_t * wksp ) {
   fd_hash_t root_id  = { .ul = { 100UL } };
   fd_hash_t child_id = { .ul = { 200UL } };
   root->f.block_id   = root_id;
-  fd_blockhashes_init( &root->f.block_hash_queue, 42UL );
-  FD_TEST( fd_blockhashes_push_new( &root->f.block_hash_queue, &root_id ) );
+  fd_blockhash_queues_insert( fd_bank_blockhash_queues( root ), root->blockhash_queues_fork_id, &root_id, 0UL );
 
   ulong chain_cnt = fd_block_id_map_chain_cnt_est( bank_cnt );
   ctx->block_id_arr = fd_wksp_alloc_laddr( wksp, alignof(fd_block_id_ele_t), sizeof(fd_block_id_ele_t)*bank_cnt, 1UL );
@@ -2177,8 +2173,7 @@ test_root_from_footer( fd_wksp_t * wksp ) {
   fd_hash_t id2     = { .ul = { 202UL } };
   fd_hash_t id3     = { .ul = { 203UL } };
   fd_bank_t * root = setup_rooting_ctx( ctx, wksp, &root_id );
-  fd_blockhashes_init( &root->f.block_hash_queue, 42UL );
-  FD_TEST( fd_blockhashes_push_new( &root->f.block_hash_queue, &root_id ) );
+  fd_blockhash_queues_insert( fd_bank_blockhash_queues( root ), root->blockhash_queues_fork_id, &root_id, 0UL );
 
   ulong out_idx = ctx->replay_out->idx;
   ulong seq0    = test_stem_seqs[ out_idx ];
@@ -2279,8 +2274,7 @@ test_footer_cert_tasks( fd_wksp_t * wksp ) {
   static fd_replay_tile_t ctx[ 1 ];
   fd_hash_t root_id = { .ul = { 100UL } };
   fd_bank_t * root = setup_rooting_ctx( ctx, wksp, &root_id );
-  fd_blockhashes_init( &root->f.block_hash_queue, 42UL );
-  FD_TEST( fd_blockhashes_push_new( &root->f.block_hash_queue, &root_id ) );
+  fd_blockhash_queues_insert( fd_bank_blockhash_queues( root ), root->blockhash_queues_fork_id, &root_id, 0UL );
 
   fd_vote_stakes_t * vote_stakes = fd_bank_vote_stakes( root );
   ushort             fork_id     = root->vote_stakes_fork_id;
@@ -2497,8 +2491,7 @@ test_slot_completed_keeps_leader_sentinel( fd_wksp_t * wksp ) {
   fd_hash_t root_id = { .ul = { 100UL } };
   fd_hash_t id1     = { .ul = { 201UL } };
   fd_bank_t * root = setup_rooting_ctx( ctx, wksp, &root_id );
-  fd_blockhashes_init( &root->f.block_hash_queue, 42UL );
-  FD_TEST( fd_blockhashes_push_new( &root->f.block_hash_queue, &root_id ) );
+  fd_blockhash_queues_insert( fd_bank_blockhash_queues( root ), root->blockhash_queues_fork_id, &root_id, 0UL );
 
   mock_footer_finalize = 1;
   memset( mock_footer, 0, sizeof(fd_block_footer_t) );
@@ -4157,7 +4150,7 @@ test_ag_become_leader_publishes_parent( fd_wksp_t * wksp ) {
   fd_frag_meta_t const * m = test_stem_mcaches[ out_idx ] + fd_mcache_line_idx( seq0, test_stem_depths[ out_idx ] );
   FD_TEST( m->sig==REPLAY_SIG_BECAME_LEADER && m->sz==sizeof(fd_became_leader_t) );
   fd_became_leader_t const * msg = fd_chunk_to_laddr_const( ctx->replay_out->mem, m->chunk );
-  fd_hash_t const * last_hash = fd_blockhashes_peek_last_hash( &b1->f.block_hash_queue );
+  fd_hash_t const * last_hash = fd_blockhash_queues_peek_last_hash( fd_bank_blockhash_queues( b1 ), b1->blockhash_queues_fork_id );
   FD_TEST( last_hash );
   FD_TEST( msg->slot==2UL && msg->parent_slot==1UL );
   FD_TEST( msg->bank_idx==ctx->leader_bank->idx );
@@ -4544,7 +4537,7 @@ test_flh_update_parent_bank( fd_wksp_t * wksp,
   fd_bank_t * b2 = add_block( ctx, b1, 2UL, &id2 );
   ctx->block_id_arr[ b2->idx ].latest_mr = mr2;
   fd_hash_t alpentick2 = { .ul = { 0xA2UL } };
-  FD_TEST( fd_blockhashes_push_new( &b2->f.block_hash_queue, &alpentick2 ) );
+  fd_blockhash_queues_insert( fd_bank_blockhash_queues( b2 ), b2->blockhash_queues_fork_id, &alpentick2, 0UL );
 
   ulong seq0 = test_stem_seqs[ ctx->replay_out->idx ];
   FD_TEST( try_update_parent_bank( ctx, test_stem ) );
@@ -4606,7 +4599,7 @@ test_flh_leader_during_switch( fd_wksp_t * wksp ) {
   FD_TEST( !try_update_parent_bank( ctx, test_stem ) );
   fd_bank_t * b2 = add_block( ctx, b1, 2UL, &id2 );
   fd_hash_t alpentick2 = { .ul = { 0xA2UL } };
-  FD_TEST( fd_blockhashes_push_new( &b2->f.block_hash_queue, &alpentick2 ) );
+  fd_blockhash_queues_insert( fd_bank_blockhash_queues( b2 ), b2->blockhash_queues_fork_id, &alpentick2, 0UL );
   ulong seq0 = test_stem_seqs[ ctx->replay_out->idx ];
   FD_TEST( try_update_parent_bank( ctx, test_stem ) );
   fd_replay_update_parent_bank_t const * bank = last_sig( ctx, seq0, REPLAY_SIG_UPDATE_PARENT_BANK );
@@ -4648,7 +4641,7 @@ test_flh_switch_superseded_parent_frozen( fd_wksp_t * wksp ) {
      replay's next poll. */
   fd_bank_t * b2 = add_block( ctx, b1, 2UL, &id2 );
   fd_hash_t alpentick2 = { .ul = { 0xA2UL } };
-  FD_TEST( fd_blockhashes_push_new( &b2->f.block_hash_queue, &alpentick2 ) );
+  fd_blockhash_queues_insert( fd_bank_blockhash_queues( b2 ), b2->blockhash_queues_fork_id, &alpentick2, 0UL );
   ctx->votor_parent_ready_slot = 8UL;
 
   ulong seq0 = test_stem_seqs[ ctx->replay_out->idx ];
@@ -4699,7 +4692,7 @@ test_flh_switch_superseded( fd_wksp_t * wksp ) {
   /* The new parent freezes now: no bank for the slot given up. */
   fd_bank_t * b2 = add_block( ctx, b1, 2UL, &id2 );
   fd_hash_t alpentick2 = { .ul = { 0xA2UL } };
-  FD_TEST( fd_blockhashes_push_new( &b2->f.block_hash_queue, &alpentick2 ) );
+  fd_blockhash_queues_insert( fd_bank_blockhash_queues( b2 ), b2->blockhash_queues_fork_id, &alpentick2, 0UL );
   FD_TEST( !try_update_parent_bank( ctx, test_stem ) );
   FD_TEST( !count_sig( ctx, seq0, REPLAY_SIG_UPDATE_PARENT_BANK ) );
 
@@ -4816,8 +4809,7 @@ setup_snapshot_test_ctx( fd_replay_tile_t *   ctx,
   fd_epoch_schedule_derive( &root->f.epoch_schedule, 128UL, 128UL, 0 );
   fd_hash_t root_id = { .ul = { 100UL + snapshot_slot } };
   root->f.block_id  = root_id;
-  fd_blockhashes_init( &root->f.block_hash_queue, 42UL );
-  FD_TEST( fd_blockhashes_push_new( &root->f.block_hash_queue, &root_id ) );
+  fd_blockhash_queues_insert( fd_bank_blockhash_queues( root ), root->blockhash_queues_fork_id, &root_id, 0UL );
 
   ctx->block_id_arr = fd_wksp_alloc_laddr( wksp, alignof(fd_block_id_ele_t), sizeof(fd_block_id_ele_t)*bank_cnt, 1UL );
   FD_TEST( ctx->block_id_arr );

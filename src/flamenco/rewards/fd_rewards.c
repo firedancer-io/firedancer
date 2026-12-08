@@ -856,7 +856,7 @@ calculate_validator_rewards( fd_bank_t *                    bank,
       runtime_stack,
       0 );
 
-  fd_hash_t const * parent_blockhash      = fd_blockhashes_peek_last_hash( &bank->f.block_hash_queue );
+  fd_hash_t const * parent_blockhash      = fd_blockhash_queues_peek_last_hash( fd_bank_blockhash_queues( bank ), bank->blockhash_queues_fork_id );
   ulong             starting_block_height = bank->f.block_height + REWARD_CALCULATION_NUM_BLOCKS;
   uint              num_partitions        = get_reward_distribution_num_blocks( &bank->f.epoch_schedule,
                                                                                 bank->f.slot,

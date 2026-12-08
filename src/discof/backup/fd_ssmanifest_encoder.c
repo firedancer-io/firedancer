@@ -10,7 +10,9 @@ ENCODE_FN {
 
   switch( enc->state ) {
   case STATE_BLOCKHASH_QUEUE: {
-    fd_blockhashes_t const *    bhq   = &bank->f.block_hash_queue;
+    fd_blockhash_queues_t *     bhqs  = fd_bank_blockhash_queues( bank );
+    fd_blockhashes_t const *    bhq   = fd_blockhash_queues_query( bhqs, bank->blockhash_queues_fork_id );
+    FD_TEST( bhq );
     fd_blockhash_info_t const * deq   = bhq->d.deque;
     ulong                       total = fd_blockhash_deq_cnt( deq );
 
@@ -33,6 +35,7 @@ ENCODE_FN {
       PUSH_VAL( ulong,     ele->hash_index );
       PUSH_VAL( ulong,     0UL ); /* timestamp, ignored */
     }
+    fd_blockhash_queues_query_fini( bhqs );
     PUSH_VAL( ulong, FD_BLOCKHASHES_MAX-1UL ); /* max_age */
     enc->state = STATE_HASHES;
     break;

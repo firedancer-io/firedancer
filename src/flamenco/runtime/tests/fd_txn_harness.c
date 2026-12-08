@@ -60,7 +60,7 @@ fd_solfuzz_pb_txn_ctx_create( fd_solfuzz_runner_t *              runner,
   fd_exec_test_txn_bank_t const * txn_bank = &test_ctx->bank;
 
   /* Blockhash queue */
-  fd_solfuzz_pb_restore_blockhash_queue( runner->bank, txn_bank->blockhash_queue, txn_bank->blockhash_queue_count );
+  fd_solfuzz_pb_restore_blockhash_queue( runner, txn_bank->blockhash_queue, txn_bank->blockhash_queue_count );
 
   /* RBH lamports per signature. In the Agave harness this is set inside
      the fee rate governor itself. */

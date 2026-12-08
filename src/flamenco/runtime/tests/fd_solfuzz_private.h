@@ -50,12 +50,12 @@ void
 fd_solfuzz_pb_restore_fee_rate_governor( fd_bank_t *                              bank,
                                          fd_exec_test_fee_rate_governor_t const * fee_rate_governor );
 
-/* Initializes the blockhash queue in the bank from the given protobuf
-   blockhash queue entries. */
+/* Restores the fixture's blockhash history on the root bank, then
+   forks the execution bank's queue from it. */
 void
-fd_solfuzz_pb_restore_blockhash_queue( fd_bank_t *                                    bank,
-                                       fd_exec_test_blockhash_queue_entry_t const *   entries,
-                                       ulong                                          entries_cnt );
+fd_solfuzz_pb_restore_blockhash_queue( fd_solfuzz_runner_t *                        runner,
+                                       fd_exec_test_blockhash_queue_entry_t const * entries,
+                                       ulong                                        entries_cnt );
 
 /* Retrieves the slot number from the clock sysvar account within the
    given account states list.  Throws FD_LOG_ERR if the clock sysvar

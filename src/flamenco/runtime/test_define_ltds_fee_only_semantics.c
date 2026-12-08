@@ -135,7 +135,7 @@ build_minimal_fees_only_txn( fd_bank_t const *   bank,
   txn->recent_blockhash_off = 0;
   txn->acct_addr_off        = 32;
 
-  fd_memcpy( txn_p->payload,      fd_blockhashes_peek_last_hash( &bank->f.block_hash_queue ), sizeof(fd_hash_t)   );
+  fd_memcpy( txn_p->payload,      fd_blockhash_queues_peek_last_hash( fd_bank_blockhash_queues( bank ), bank->blockhash_queues_fork_id ), sizeof(fd_hash_t)   );
   fd_memcpy( txn_p->payload + 32, fee_payer,   sizeof(fd_pubkey_t) );
   fd_memcpy( txn_p->payload + 64, bad_program, sizeof(fd_pubkey_t) );
 
@@ -169,7 +169,7 @@ build_limit_exceeded_txn( fd_bank_t const *   bank,
   txn->recent_blockhash_off = 0;
   txn->acct_addr_off        = 32;
 
-  fd_memcpy( txn_p->payload,       fd_blockhashes_peek_last_hash( &bank->f.block_hash_queue ), sizeof(fd_hash_t)   );
+  fd_memcpy( txn_p->payload,       fd_blockhash_queues_peek_last_hash( fd_bank_blockhash_queues( bank ), bank->blockhash_queues_fork_id ), sizeof(fd_hash_t)   );
   fd_memcpy( txn_p->payload +  32, fee_payer,                            sizeof(fd_pubkey_t) );
   fd_memcpy( txn_p->payload +  64, large_acct,                           sizeof(fd_pubkey_t) );
   fd_memcpy( txn_p->payload +  96, &fd_solana_compute_budget_program_id, sizeof(fd_pubkey_t) );

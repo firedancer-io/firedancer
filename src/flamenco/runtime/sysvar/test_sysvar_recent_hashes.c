@@ -61,8 +61,9 @@ test_sysvar_recent_hashes_update( fd_wksp_t * wksp ) {
   env->bank->f.rent = rent;
 
   /* The recent blockhashes sysvar is tied to the blockhash queue */
-  fd_blockhashes_t * blockhashes = fd_blockhashes_init( &env->bank->f.block_hash_queue, 0UL );
-  FD_TEST( blockhashes );
+  fd_blockhash_queues_t * bhqs = fd_bank_blockhash_queues( env->bank );
+  fd_blockhash_queues_reset( bhqs );
+  env->bank->blockhash_queues_fork_id = fd_blockhash_queues_init( bhqs );
 
   /* Register a new blockhash (creating the sysvar) */
   FD_TEST( fd_sysvar_cache_recent_hashes_is_valid( env->sysvar_cache )==0 );
@@ -101,6 +102,8 @@ test_sysvar_recent_hashes_update( fd_wksp_t * wksp ) {
     ulong sz = 0UL;
     uchar const * data = fd_sysvar_cache_data_query( env->sysvar_cache, &fd_sysvar_recent_block_hashes_id, &sz );
     FD_TEST( data && sz==FD_SYSVAR_RECENT_HASHES_BINCODE_SZ );
+    fd_blockhashes_t const * blockhashes = fd_blockhash_queues_query( bhqs, env->bank->blockhash_queues_fork_id );
+    FD_TEST( blockhashes );
     FD_TEST( FD_LOAD( ulong, data )==150 ); /* count */
     for( ulong i=0UL; i<150UL; i++ ) {
       uchar const *   entry = data+8 + i*40;
@@ -110,11 +113,12 @@ test_sysvar_recent_hashes_update( fd_wksp_t * wksp ) {
       FD_TEST( hash.ul[3]==idx        );
       FD_TEST( lps       ==1000UL+idx );
 
-      fd_blockhash_info_t * info = fd_blockhash_deq_peek_index( blockhashes->d.deque, idx );
+      fd_blockhash_info_t const * info = fd_blockhash_deq_peek_index_const( blockhashes->d.deque, idx );
       FD_TEST( lps==info->lamports_per_signature );
       FD_TEST( fd_hash_eq1( hash, info->hash ) );
       FD_TEST( fd_blockhashes_check_age( blockhashes, &hash, i )==1 );
     }
+    fd_blockhash_queues_query_fini( bhqs );
   }
 
   test_sysvar_cache_env_destroy( env );
@@ -147,17 +151,15 @@ test_sysvar_recent_hashes_holes( fd_wksp_t * wksp ) {
   ulong const span = 200UL;
 # define IS_HOLE(i) ( (i)==99UL || (i)==197UL || (i)==198UL )
 
-  fd_blockhashes_t * blockhashes = fd_blockhashes_init( &env->bank->f.block_hash_queue, 0UL );
-  FD_TEST( blockhashes );
+  fd_blockhash_queues_t * bhqs = fd_bank_blockhash_queues( env->bank );
+  fd_blockhash_queues_reset( bhqs );
+  env->bank->blockhash_queues_fork_id = fd_blockhash_queues_init( bhqs );
   for( ulong i=0UL; i<span; i++ ) {
     if( IS_HOLE( i ) ) continue;
-    fd_blockhash_info_t * info = fd_blockhash_deq_push_tail_nocopy( blockhashes->d.deque );
-    fd_memset( info, 0, sizeof(fd_blockhash_info_t) );
-    info->hash.ul[0]             = 0x7EC5UL;
-    info->hash.ul[3]             = i;
-    info->lamports_per_signature = 2000UL+i;
-    info->hash_index             = i;
-    fd_blockhash_map_ele_insert( blockhashes->map, info, blockhashes->d.deque );
+    fd_hash_t hash = {0};
+    hash.ul[0] = 0x7EC5UL;
+    hash.ul[3] = i;
+    fd_blockhash_queues_snap_insert( bhqs, env->bank->blockhash_queues_fork_id, &hash, i, 2000UL+i );
   }
 
   fd_sysvar_recent_hashes_init( env->bank, env->accdb, NULL );
@@ -185,7 +187,10 @@ test_sysvar_recent_hashes_holes( fd_wksp_t * wksp ) {
 
   /* The next entry, index 46, is in the queue but not encoded. */
   fd_hash_t past = { .ul = { 0x7EC5UL, 0UL, 0UL, 46UL } };
+  fd_blockhashes_t const * blockhashes = fd_blockhash_queues_query( bhqs, env->bank->blockhash_queues_fork_id );
+  FD_TEST( blockhashes );
   FD_TEST( fd_blockhashes_check_age( blockhashes, &past, ULONG_MAX )==1 );
+  fd_blockhash_queues_query_fini( bhqs );
   FD_TEST( fd_mem_iszero8( data+8UL+150UL*40UL, FD_SYSVAR_RECENT_HASHES_BINCODE_SZ-8UL-150UL*40UL ) );
 
 # undef IS_HOLE

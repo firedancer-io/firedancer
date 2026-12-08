@@ -851,16 +851,14 @@ test_manifest_roundtrip_blockhash_holes( fd_svm_mini_t * mini,
   ulong const base = 2417612UL;
 # define IS_HOLE(i) ( (i)==2UL || (i)==3UL )
 
-  fd_blockhashes_t * bhq = fd_blockhashes_init( &bank->f.block_hash_queue, 99UL );
-  FD_TEST( bhq );
+  fd_blockhash_queues_t * bhqs = fd_bank_blockhash_queues( bank );
+  fd_blockhash_queues_reset( bhqs );
+  bank->blockhash_queues_fork_id = fd_blockhash_queues_init( bhqs );
   for( ulong i=0UL; i<span; i++ ) {
     if( IS_HOLE( i ) ) continue;
-    fd_blockhash_info_t * info = fd_blockhash_deq_push_tail_nocopy( bhq->d.deque );
-    fd_memset( info, 0, sizeof(fd_blockhash_info_t) );
-    fd_memset( info->hash.uc, (int)(0x30+i), 32UL );
-    info->lamports_per_signature = 7000UL+i;
-    info->hash_index             = base+i;
-    fd_blockhash_map_ele_insert( bhq->map, info, bhq->d.deque );
+    fd_hash_t hash;
+    fd_memset( hash.uc, (int)(0x30+i), 32UL );
+    fd_blockhash_queues_snap_insert( bhqs, bank->blockhash_queues_fork_id, &hash, base+i, 7000UL+i );
   }
 
   fd_epoch_credits_view_t epoch_credits_view[1];
@@ -938,17 +936,18 @@ test_manifest_roundtrip_blockhash_old_entry( fd_svm_mini_t * mini,
   idxs[ 0 ] = base;
   for( ulong i=1UL; i<10UL; i++ ) idxs[ i ] = base+399UL+i;
 
-  fd_blockhashes_t * bhq = fd_blockhashes_init( &bank->f.block_hash_queue, 77UL );
-  FD_TEST( bhq );
+  fd_blockhash_queues_t * bhqs = fd_bank_blockhash_queues( bank );
+  fd_blockhash_queues_reset( bhqs );
+  bank->blockhash_queues_fork_id = fd_blockhash_queues_init( bhqs );
   for( ulong i=0UL; i<10UL; i++ ) {
-    fd_blockhash_info_t * info = fd_blockhash_deq_push_tail_nocopy( bhq->d.deque );
-    fd_memset( info, 0, sizeof(fd_blockhash_info_t) );
-    fd_memset( info->hash.uc, (int)(0x50+i), 32UL );
-    info->lamports_per_signature = 9000UL+i;
-    info->hash_index             = idxs[ i ];
-    fd_blockhash_map_ele_insert( bhq->map, info, bhq->d.deque );
+    fd_hash_t hash;
+    fd_memset( hash.uc, (int)(0x50+i), 32UL );
+    fd_blockhash_queues_snap_insert( bhqs, bank->blockhash_queues_fork_id, &hash, idxs[ i ], 9000UL+i );
   }
+  fd_blockhashes_t const * bhq = fd_blockhash_queues_query( bhqs, bank->blockhash_queues_fork_id );
+  FD_TEST( bhq );
   FD_TEST( fd_blockhashes_age( bhq, fd_blockhash_deq_peek_head_const( bhq->d.deque ) )==408UL );
+  fd_blockhash_queues_query_fini( bhqs );
 
   fd_epoch_credits_view_t epoch_credits_view[1];
   FD_TEST( fd_epoch_credits_view_init( epoch_credits_view, fd_bank_epoch_credits( bank ), bank->epoch_credits_fork_id ) );

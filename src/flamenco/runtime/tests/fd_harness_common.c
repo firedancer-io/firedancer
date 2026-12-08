@@ -19,18 +19,19 @@ fd_solfuzz_pb_restore_fee_rate_governor( fd_bank_t *                            
 }
 
 void
-fd_solfuzz_pb_restore_blockhash_queue( fd_bank_t *                                    bank,
-                                       fd_exec_test_blockhash_queue_entry_t const *   entries,
-                                       ulong                                          entries_cnt ) {
-  ulong blockhash_seed; FD_TEST( fd_rng_secure( &blockhash_seed, sizeof(ulong) ) );
-  fd_blockhashes_t * blockhashes = fd_blockhashes_init( &bank->f.block_hash_queue, blockhash_seed );
+fd_solfuzz_pb_restore_blockhash_queue( fd_solfuzz_runner_t *                        runner,
+                                       fd_exec_test_blockhash_queue_entry_t const * entries,
+                                       ulong                                        entries_cnt ) {
+  fd_bank_t *             root = fd_banks_root( runner->banks );
+  fd_blockhash_queues_t * bhqs = fd_bank_blockhash_queues( root );
+  fd_blockhash_queues_reset( bhqs );
+  root->blockhash_queues_fork_id = fd_blockhash_queues_init( bhqs );
   for( ulong i=0UL; i<entries_cnt; i++ ) {
     fd_hash_t hash                   = FD_LOAD( fd_hash_t, entries[i].blockhash );
     ulong     lamports_per_signature = entries[i].lamports_per_signature;
-
-    fd_blockhash_info_t * blockhash = fd_blockhashes_push_new( blockhashes, &hash );
-    blockhash->lamports_per_signature = lamports_per_signature;
+    fd_blockhash_queues_insert( bhqs, root->blockhash_queues_fork_id, &hash, lamports_per_signature );
   }
+  runner->bank->blockhash_queues_fork_id = fd_blockhash_queues_new_fork( bhqs, root->blockhash_queues_fork_id );
 }
 
 ulong

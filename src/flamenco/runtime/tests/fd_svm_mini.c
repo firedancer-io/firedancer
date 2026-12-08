@@ -624,11 +624,9 @@ fd_svm_mini_reset( fd_svm_mini_t *        mini,
   if( params->init_sysvars ) {
 
     /* Blockhash queue -- must be initialized before recent_hashes sysvar */
-    fd_blockhashes_t * bhq = fd_blockhashes_init( &bank->f.block_hash_queue, params->hash_seed );
     fd_hash_t genesis_hash = {0};
     fd_memset( genesis_hash.uc, 0xAB, FD_HASH_FOOTPRINT );
-    fd_blockhash_info_t * bh_info = fd_blockhashes_push_new( bhq, &genesis_hash );
-    bh_info->lamports_per_signature = 0UL;
+    fd_blockhash_queues_insert( fd_bank_blockhash_queues( bank ), bank->blockhash_queues_fork_id, &genesis_hash, 0UL );
     bank->f.poh = genesis_hash;
 
     /* Clock */
@@ -714,7 +712,7 @@ fd_svm_mini_reset( fd_svm_mini_t *        mini,
     fd_svm_mini_init_mock_validators( mini, bank, params );
   }
 
-  fd_hash_t const * root_block_hash = fd_blockhashes_peek_last_hash( &bank->f.block_hash_queue );
+  fd_hash_t const * root_block_hash = fd_blockhash_queues_peek_last_hash( fd_bank_blockhash_queues( bank ), bank->blockhash_queues_fork_id );
   if( FD_LIKELY( root_block_hash ) ) {
     fd_txncache_finalize_fork( mini->txncache, bank->txncache_fork_id, 0UL, root_block_hash->uc );
   }
@@ -761,7 +759,7 @@ fd_svm_mini_freeze( fd_svm_mini_t * mini,
      blockhash.  (Real POH is computed by the PoH tile.) */
   fd_sha256_hash( bank->f.poh.hash, 32UL, bank->f.poh.hash );
   fd_runtime_block_execute_finalize( bank, mini->runtime->accdb, NULL, NULL, (ushort)0, NULL );
-  fd_hash_t const * block_hash = fd_blockhashes_peek_last_hash( &bank->f.block_hash_queue );
+  fd_hash_t const * block_hash = fd_blockhash_queues_peek_last_hash( fd_bank_blockhash_queues( bank ), bank->blockhash_queues_fork_id );
   FD_TEST( block_hash );
   fd_txncache_finalize_fork( mini->txncache, bank->txncache_fork_id, 0UL, block_hash->uc );
   fd_banks_mark_bank_frozen( bank );
