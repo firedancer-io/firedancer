@@ -17,8 +17,9 @@ packets:
   kernel's networking and routing code, avoids expensive context
   switches, and with zero copy I/O lets the NIC write packets directly
   into memory shared with Firedancer.
-- `socket`: Regular UDP sockets and system calls.  Slower, and provided
-  as a fallback for hosts that do not support XDP.
+- `socket`: UDP sockets for RX and a raw IPv4 socket for TX, using
+  regular system calls.  Slower, and provided as a fallback for hosts
+  that do not support XDP.
 - `mlx5`: A userspace data path for Mellanox ConnectX-4 and newer NICs.
   Linux creates the NIC queues, but the net tile posts work requests
   and polls completions through the mapped queues directly.
@@ -33,9 +34,9 @@ batches of TX (see `fd_net_flusher_t` in
 kernel requests an RX wakeup.  If preferred busy polling is enabled,
 `sendto()` drives both RX and TX processing in the kernel.
 
-In the experimental "efficient" `[layout.mode]`, the `xdp` net tile
-may sleep in `epoll` on its XDP sockets while it has no work, unless
-preferred busy polling is enabled.
+In the experimental "efficient" `[layout.mode]`, an idle `xdp` net tile
+may park instead of busy polling, unless preferred busy polling is
+enabled.
 
 ## Terminology
 
@@ -102,31 +103,44 @@ Linux has some undocumented problems with ethtool offloads like GRO and
 UDP segmentation.  Those speed up regular sockets I/O, so are often
 enabled by default, but cause packet corruption in XDP sockets.
 
-One XDP socket is required per NIC channel, and multiple XDP sockets per
-net tile do not scale well.  So, each net tile binds one XDP socket to
-one NIC queue: net tile `i` uses queue `i` of its network device.  The
-`ethtool-channels` stage steers incoming traffic to those queues
-according to `[net.xdp.rss_queue_mode]`:
+Each NIC queue that Firedancer receives on needs its own XDP socket, and
+multiple XDP sockets per net tile do not scale well.  So, each net tile
+binds one XDP socket to one NIC queue.
 
-- "simple": The channel count is set to the number of net tiles (per
-  bond member with `[net.xdp.native_bond]`), so all incoming traffic,
+Queues are numbered per network device.  Let N be the number of net
+tiles per device.  Without native bonding, all net tiles share one
+device, so N is `[layout.net_tile_count]`, and net tile `i` uses queue
+`i`.  With `[net.xdp.native_bond]`, the net tiles are split evenly
+across the bond members, so N is `[layout.net_tile_count]` divided by
+the number of members, and queue numbering restarts at 0 for each
+member.  For example, with 4 net tiles and 2 bond members, `net:0` and
+`net:1` use queues 0 and 1 of the first member, and `net:2` and `net:3`
+use queues 0 and 1 of the second member.
+
+The `ethtool-channels` stage steers incoming traffic to those queues
+according to `[net.xdp.rss_queue_mode]`.  For a bond interface, it
+configures each bond member separately:
+
+- "simple": The channel count is set to N, so all incoming traffic,
   including traffic not meant for Firedancer, lands on net tile
   queues.  The stage resets the RSS indirection table to its default,
   includes UDP ports in the UDP/IPv4 RSS hash, and removes all ntuple
   rules.  The XDP program passes packets not meant for Firedancer on to
   the kernel.
 - "dedicated": The channel count is set to the maximum.  The RSS
-  indirection table excludes the first N queues (one per net tile), so
-  regular traffic spreads over the remaining queues.  ntuple rules then
-  steer Firedancer's UDP destination ports to the first N queues.  With
-  multiple net tiles, the rules are split into a power of two number of
-  groups by the lowest bits of the IPv4 source address, and the groups
-  are assigned to the queues round-robin.  If GRE listening is enabled,
-  all GRE packets go to queue 0.
+  indirection table excludes queues `[0,N)`, so regular traffic spreads
+  over the remaining queues, which have no XDP sockets.  ntuple rules
+  then steer Firedancer's UDP destination ports to queues `[0,N)`.
+  With N>1, the rules are split into a power of two number of groups by
+  the lowest bits of the IPv4 source address, and the groups are
+  assigned to the queues round-robin.  If GRE listening is enabled, all
+  GRE packets go to queue 0.
 - "auto" (default): Tries "dedicated", and falls back to "simple" if
-  the NIC does not accept the configuration.
-
-For a bond interface, the stage configures each bond member.
+  the NIC does not accept the configuration.  Exception: if GRE
+  listening is enabled and the NIC driver is not `mlx5_core`,
+  Firedancer selects "simple" before the configure stage runs, so
+  "dedicated" is never attempted (see `xdp_rss_queue_mode_check` in
+  `src/app/shared/fd_auto_net.c`).
 
 In the future, the net tile may also reconfigure /sys/class/net params
 such as `gro_flush_timeout` and `napi_defer_hard_irqs`.  Those change
@@ -444,10 +458,13 @@ All net tiles listen for new outgoing packets on all TX mcaches, taking
 turns according to the packet's load balancing hash (see
 `fd_net_tx_select`).  Packets routed via loopback are always sent by
 `net:0`, because only `net:0` has an XDP socket on the loopback device.
-Packets that userland routing cannot handle (e.g. no route, an
-unsupported route type, or a route out of a non-XDP interface) are sent
-through a regular socket and routed by the kernel (the TX "slow path",
-see the `PktTxSlowPath*` metrics).
+Most packets that userland routing cannot handle (e.g. no route, an
+unsupported route type, a route out of a non-XDP interface, or an
+unresolved neighbor) are sent through a regular socket and routed by
+the kernel (the TX "slow path", see the `PktTxSlowPath*` metrics).
+GRE routes are an exception: packets are dropped if the GRE interface
+lacks a source or endpoint address, or if the outer route goes through
+GRE or loopback (see the `PktTxDropped` metric, reason `GreNoRoute`).
 
 The frag_meta of these rings is interpreted as follows:
 
@@ -472,8 +489,10 @@ The sig field consists of the following subfields.
 | `[40,44)` | `u4`  | Compressed offset of UDP payload      |
 | `[44,64)` | `u20` | Load balancing hash                   |
 
-The load balancing hash is derived from the destination IP address and
-port.
+The load balancing hash is computed from hash inputs supplied by the
+producer, usually the destination IP address and port.  Some producers
+pass other values: QUIC passes port 0, and pktgen passes 0 for both the
+IP address and the port.
 
 ### FREE, TX rings
 
@@ -567,8 +586,12 @@ net tile.  This list is likely to become out of date.
   (in addition to loopback).  An 802.3ad bond counts as one interface:
   with `[net.xdp.native_bond]`, XDP is installed on each bond member.
 - Firedancer cannot share a network interface with other AF_XDP apps
-- The net tile only routes packets itself for simple route tables, see
-  [Netlink](./netlink.md).  Other packets take the TX slow path.
+- The net tile only supports simple route tables, see
+  [Netlink](./netlink.md).  Route lookups only consult the `local` and
+  `main` tables.  Policy routing (`ip rule`) and additional route tables
+  are not supported: a route in `main` (e.g. the default route) may be
+  used even where the kernel's policy rules would choose a different
+  route.
 - Running Firedancer is believed to cause a performance detriment to
   apps using Linux networking on the shared interfaces
 - The number of RX mcaches is `O(n*m)` where n is the number of net
