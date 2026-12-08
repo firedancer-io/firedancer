@@ -52,6 +52,9 @@
 #define FD_RPC_ID_MAX_SZ                         (256UL)
 #define FD_HTTP_SERVER_RPC_MAX_WS_SEND_FRAME_CNT  128UL
 
+/* While inputs are busy, sockets are still served this often */
+#define FD_RPC_SERVE_INTERVAL_NS (1000000L)
+
 #define IN_KIND_REPLAY      (0)
 #define IN_KIND_GENESI      (1)
 #define IN_KIND_GOSSIP_OUT  (2)
@@ -374,8 +377,10 @@ fd_rpc_mleaders_get_leader_for_slot( fd_multi_epoch_leaders_t const * mleaders,
 }
 
 struct fd_rpc_tile {
-  int delay_startup;
-  int waker_rearm_pending;
+  int  delay_startup;
+  int  waker_rearm_pending;
+  long serve_ticks;
+  long serve_due_ticks;
 
   fd_http_server_t * http;
 
@@ -428,7 +433,6 @@ struct fd_rpc_tile {
 
   fd_clock_tile_t clock[1];
   ulong in_cnt;
-  ulong idle_cnt;
 
   ulong   waker_client_idx;
   ulong * waker_fseq;
@@ -682,11 +686,8 @@ static void
 before_credit( fd_rpc_tile_t *     ctx,
                fd_stem_context_t * stem,
                int *               charge_busy ) {
-  (void)stem;
-
-  ctx->idle_cnt++;
-  if( FD_LIKELY( ctx->idle_cnt<2UL*ctx->in_cnt ) ) return;
-  ctx->idle_cnt = 0UL;
+  if( FD_LIKELY( !stem->caught_up && stem->now<ctx->serve_due_ticks ) ) return;
+  ctx->serve_due_ticks = stem->now + ctx->serve_ticks;
 
   int replay_ready = ctx->confirmed_idx!=ULONG_MAX && ctx->processed_idx!=ULONG_MAX && ctx->finalized_idx!=ULONG_MAX;
   if( FD_UNLIKELY( ctx->delay_startup && !replay_ready ) ) {
@@ -778,8 +779,6 @@ returnable_frag( fd_rpc_tile_t *     ctx,
                  ulong               tsorig FD_PARAM_UNUSED,
                  ulong               tspub FD_PARAM_UNUSED,
                  fd_stem_context_t * stem ) {
-
-  ctx->idle_cnt = 0UL;
 
   if( ctx->in_kind[ in_idx ]==IN_KIND_REPLAY ) {
     switch( sig ) {
@@ -3049,6 +3048,8 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->delay_startup       = tile->rpc.delay_startup;
   fd_alpenglow_pda( "carlgration", ctx->fd_genesis_cert_addr );
   ctx->waker_rearm_pending = 0;
+  ctx->serve_ticks         = (long)( fd_tempo_tick_per_ns( NULL )*(double)FD_RPC_SERVE_INTERVAL_NS );
+  ctx->serve_due_ticks     = 0L;
   ctx->ws_subscribers_vote = _ws_sub_vote;
   ctx->ws_subscribers_vote_cnt = 0UL;
   ctx->ws_subscribers_slot = _ws_sub_slot;
@@ -3068,7 +3069,6 @@ unprivileged_init( fd_topo_t const *      topo,
 
   fd_clock_tile_init( ctx->clock );
   ctx->in_cnt          = tile->in_cnt;
-  ctx->idle_cnt        = 0UL;
 
   FD_TEST( ctx->waker_client_idx!=ULONG_MAX );
   ctx->waker_fseq = fd_fseq_join( fd_topo_obj_laddr( topo, tile->waker_fseq_obj_id ) );

@@ -40,16 +40,14 @@ replay_status_laddr( fd_topo_t const * topo ) {
 
 void
 fd_startup_gate_init( fd_startup_gate_t * gate,
-                      fd_topo_t const *   topo,
-                      ulong               in_cnt ) {
-  gate->status   = fd_startup_skip_checks ? NULL : replay_status_laddr( topo );
-  gate->started  = !gate->status;
-  gate->idle_cnt = 0UL;
-  gate->idle_max = 2UL*in_cnt+1UL;
+                      fd_topo_t const *   topo ) {
+  gate->status  = fd_startup_skip_checks ? NULL : replay_status_laddr( topo );
+  gate->started = !gate->status;
 }
 
 int
-fd_startup_gate_idle( fd_startup_gate_t * gate ) {
+fd_startup_gate_idle( fd_startup_gate_t * gate,
+                      int                 caught_up ) {
   if( FD_LIKELY( gate->started ) ) return 1;
 
   if( FD_UNLIKELY( FD_VOLATILE_CONST( *gate->status ) ) ) {
@@ -57,9 +55,7 @@ fd_startup_gate_idle( fd_startup_gate_t * gate ) {
     return 1;
   }
 
-  gate->idle_cnt++;
-  if( FD_LIKELY( gate->idle_cnt>=gate->idle_max ) ) {
-    gate->idle_cnt = 0UL;
+  if( FD_LIKELY( caught_up ) ) {
     struct timespec ts = { .tv_sec=0, .tv_nsec=(int)1e6 }; /* 1ms */
     (void)clock_nanosleep( CLOCK_REALTIME, 0, &ts, NULL );
   }

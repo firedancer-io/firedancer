@@ -325,11 +325,10 @@ after_credit( fd_motor_tile_t *   ctx,
               fd_stem_context_t * stem,
               int *               opt_poll_in,
               int *               charge_busy ) {
-  (void)stem;
   (void)opt_poll_in;
   (void)charge_busy;
 
-  fd_startup_gate_idle( ctx->startup_gate );
+  fd_startup_gate_idle( ctx->startup_gate, stem->caught_up );
 }
 
 static int
@@ -367,8 +366,6 @@ returnable_frag( fd_motor_tile_t *   ctx,
   (void)ctl;
   (void)tsorig;
   (void)tspub;
-
-  fd_startup_gate_busy( ctx->startup_gate );
 
   if( FD_UNLIKELY( chunk<ctx->in[ in_idx ].chunk0 || chunk>ctx->in[ in_idx ].wmark || sz>ctx->in[ in_idx ].mtu ) )
     FD_LOG_ERR(( "chunk %lu %lu corrupt, not in range [%lu,%lu]", chunk, sz, ctx->in[ in_idx ].chunk0, ctx->in[ in_idx ].wmark ));
@@ -473,7 +470,7 @@ unprivileged_init( fd_topo_t const *      topo,
   if( FD_UNLIKELY( scratch_top > (ulong)scratch + scratch_footprint( tile ) ) )
     FD_LOG_ERR(( "scratch overflow %lu %lu %lu", scratch_top - (ulong)scratch - scratch_footprint( tile ), scratch_top, (ulong)scratch + scratch_footprint( tile ) ));
 
-  fd_startup_gate_init( ctx->startup_gate, topo, tile->in_cnt );
+  fd_startup_gate_init( ctx->startup_gate, topo );
 }
 
 static ulong

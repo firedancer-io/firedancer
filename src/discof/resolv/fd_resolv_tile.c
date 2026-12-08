@@ -243,8 +243,6 @@ before_frag( fd_resolv_ctx_t * ctx,
              ulong             in_idx,
              ulong             seq,
              ulong             sig ) {
-  fd_startup_gate_busy( ctx->startup_gate );
-
   if( FD_UNLIKELY( ctx->in[in_idx].kind==IN_KIND_REPLAY ) )
     return sig!=REPLAY_SIG_SLOT_COMPLETED && sig!=REPLAY_SIG_ROOT_ADVANCED;
 
@@ -409,7 +407,7 @@ after_credit( fd_resolv_ctx_t *   ctx,
               fd_stem_context_t * stem,
               int *               opt_poll_in,
               int *               charge_busy ) {
-  if( FD_UNLIKELY( !fd_startup_gate_idle( ctx->startup_gate ) ) ) return;
+  if( FD_UNLIKELY( !fd_startup_gate_idle( ctx->startup_gate, stem->caught_up ) ) ) return;
 
   if( FD_LIKELY( ctx->flush_pool_idx==ULONG_MAX ) ) return;
 
@@ -718,7 +716,7 @@ unprivileged_init( fd_topo_t const *      topo,
   if( FD_UNLIKELY( scratch_top > (ulong)scratch + scratch_footprint( tile ) ) )
     FD_LOG_ERR(( "scratch overflow %lu %lu %lu", scratch_top - (ulong)scratch - scratch_footprint( tile ), scratch_top, (ulong)scratch + scratch_footprint( tile ) ));
 
-  fd_startup_gate_init( ctx->startup_gate, topo, tile->in_cnt );
+  fd_startup_gate_init( ctx->startup_gate, topo );
 }
 
 static ulong
