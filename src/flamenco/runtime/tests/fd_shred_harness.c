@@ -76,6 +76,7 @@ typedef struct {
 static void
 capture_completed_fec( fd_spad_t *                spad,
                        fd_fec_set_t const *       set,
+                       fd_bmtree_node_t const *   mr,
                        fd_shred_completed_fec_t * out ) {
   fd_memset( out, 0, sizeof(fd_shred_completed_fec_t) );
 
@@ -106,11 +107,7 @@ capture_completed_fec( fd_spad_t *                spad,
   fd_shred_t const * last = fd_shred_parse( set->data_shreds[ data_cnt-1U ].b, FD_SHRED_MIN_SZ, FD_SHRED_PROTOCOL_BLK_MAX );
   FD_TEST( last );
 
-  /* Derive the FEC set's merkle root from a shred's inclusion proof. */
-  uchar bmtree_mem[ FD_BMTREE_COMMIT_FOOTPRINT( FD_SHRED_MERKLE_LAYER_CNT ) ] __attribute__((aligned(FD_BMTREE_COMMIT_ALIGN)));
-  fd_bmtree_node_t root[1];
-  FD_TEST( fd_shred_merkle_root( base_data, bmtree_mem, root ) );
-  memcpy( out->mr.hash, root->hash, sizeof(out->mr.hash) );
+  memcpy( out->mr.hash, mr->hash, sizeof(out->mr.hash) );
   out->slot              = base_data->slot;
   out->fec_set_idx       = base_data->fec_set_idx;
   out->parent_off        = base_data->data.parent_off;
@@ -302,10 +299,9 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
        on completion count, so overflow here is a harness sizing bug. */
     FD_TEST( completed_cnt<max_fec_results );
 
-    /* Construct the completed FEC set record.  The merkle root is derived
-       from the shred's inclusion proof inside capture_completed_fec. */
+    /* Construct the completed FEC set record. */
     fd_shred_completed_fec_t * rec = &completed[ completed_cnt ];
-    capture_completed_fec( runner->spad, out_fec_set, rec );
+    capture_completed_fec( runner->spad, out_fec_set, out_merkle_root, rec );
     rec->shred_idx = i;
 
     /* Buffer the completion; repair runs after the shred loop. */
@@ -397,11 +393,11 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
     fd_shred_set_first_t const * set = &sets[ set_of[ n ] ];
     if( set->slot<=input->root_slot || set->slot>=input->root_slot+slot_max ) continue;
 
-    /* Whether repair had given up on the slot's block, and whether it
-       had delivered all of the block, before this shred. */
+    /* Whether repair had given up on the slot's block, and whether the
+       block had all its FEC sets, before this shred. */
     fd_repair_slot_meta_t * meta        = fd_repair_slot_meta( repair, set->slot );
     fd_repair_blk_t const * eager       = fd_repair_blk_pool_ele_const( repair->blk_pool, meta->eager_blk_idx );
-    int                     delivered   = eager && eager->cmpl_fec_cnt && eager->cons_fec_cnt==eager->cmpl_fec_cnt;
+    int                     whole       = eager && eager->cmpl_fec_cnt && eager->buff_fec_cnt==eager->cmpl_fec_cnt;
     int                     invalidated = meta->invalidated;
 
     /* Step 3: fd_repair_slot_invalidated() or fd_repair_shred_insert(),
@@ -436,9 +432,9 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
                    ( fd_block_marker_de( marker, fd_shred_data_payload( shred0 ), fd_shred_payload_sz( shred0 ) ) || marker->kind!=FD_BLOCK_MARKER_KIND_HEADER || marker->header.parent_slot!=shred0->slot-shred0->data.parent_off );
     }
 
-    /* Repair gave up on the block before delivering all of it, and
+    /* Repair gave up on the block before it had all its FEC sets, and
        never delivers the rest. */
-    if( ( !invalidated && meta->invalidated && !delivered ) || bad_header ) {
+    if( ( !invalidated && meta->invalidated && !whole ) || bad_header ) {
       effects->block_parse_result = FD_EXEC_TEST_BLOCK_PARSE_RESULT_REJECTED_INVALID_HEADER;
     }
 
