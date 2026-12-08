@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #if FD_HAS_RACESAN
 #include "../../util/racesan/fd_racesan.h"
+#include <pthread.h>
 #endif
 
 FD_STATIC_ASSERT( FD_TXNCACHE_ALIGN==128UL, unit_test );
@@ -254,6 +255,120 @@ test_fetch_unlocked( void ) {
   } FD_RACESAN_INJECT_END;
   FD_TEST( inject.cnt==1UL );
   fd_racesan_delete( racesan );
+  FD_TEST( !close( fd ) );
+  FD_TEST( !munmap( mem, sz ) );
+}
+
+struct fetch_race {
+  fd_txncache_t *       tc;
+  fd_txncache_fork_id_t fork;
+  uint                  page;
+  int                   parked;
+  int                   inserted;
+};
+
+/* The first fetch waits in its i/o until the second query misses. */
+
+static void
+race_first_fetch_io( void * ctx,
+                     ulong  name_hash ) {
+  (void)name_hash;
+  struct fetch_race * race = ctx;
+  ulong miss_cnt = FD_VOLATILE_CONST( race->tc->shmem->page_miss_cnt );
+  FD_VOLATILE( race->parked ) = 1;
+  while( FD_VOLATILE_CONST( race->tc->shmem->page_miss_cnt )==miss_cnt ) FD_SPIN_PAUSE();
+}
+
+/* The second fetch waits between its checks until the first fetch has
+   published. */
+
+static void
+race_second_fetch_check( void * ctx,
+                         ulong  name_hash ) {
+  (void)name_hash;
+  struct fetch_race * race = ctx;
+  while( FD_VOLATILE_CONST( race->tc->page_meta[ race->page ].io ) ) FD_SPIN_PAUSE();
+}
+
+/* A second fetch that loads the page again waits for the insert. */
+
+static void
+race_second_fetch_io( void * ctx,
+                      ulong  name_hash ) {
+  (void)name_hash;
+  struct fetch_race * race = ctx;
+  while( !FD_VOLATILE_CONST( race->inserted ) ) FD_SPIN_PAUSE();
+}
+
+static void *
+race_first_thread( void * ctx ) {
+  struct fetch_race * race = ctx;
+  fd_racesan_t racesan[ 1 ];
+  FD_TEST( fd_racesan_new( racesan, race ) );
+  fd_racesan_inject( racesan, "txncache:fetch_io", race_first_fetch_io );
+  FD_RACESAN_INJECT_BEGIN( racesan ) {
+    FD_TEST( fd_txncache_query( race->tc, race->fork, BLOCKHASH(1UL), TXNHASH(1UL) ) );
+  } FD_RACESAN_INJECT_END;
+  fd_racesan_delete( racesan );
+  fd_txncache_insert( race->tc, race->fork, BLOCKHASH(1UL), TXNHASH(2UL) );
+  FD_VOLATILE( race->inserted ) = 1;
+  return NULL;
+}
+
+/* Two fetches of one page leave it in one frame and keep its inserts. */
+
+static void
+test_fetch_same_page( void ) {
+  ulong shsz = fd_txncache_shmem_footprint( 4UL, 256UL, 2UL*sizeof(fd_txncache_txnpage_t) );
+  ulong lsz  = fd_txncache_footprint( 4UL );
+  ulong sz   = shsz+2UL*lsz;
+  uchar * mem = mmap( NULL, sz, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0 );
+  FD_TEST( mem!=MAP_FAILED );
+  fd_txncache_shmem_t * sh = fd_txncache_shmem_join( fd_txncache_shmem_new( mem, 4UL, 256UL, 2UL*sizeof(fd_txncache_txnpage_t), 0UL ) );
+  char path[] = "/tmp/fd-txncache-race-XXXXXX";
+  int fd = mkstemp( path );
+  FD_TEST( fd>=0 );
+  FD_TEST( !fcntl( fd, F_SETFL, O_DIRECT ) );
+  FD_TEST( !unlink( path ) );
+  fd_txncache_t * tc  = fd_txncache_join( fd_txncache_new( mem+shsz,     sh, fd ) );
+  fd_txncache_t * tc2 = fd_txncache_join( fd_txncache_new( mem+shsz+lsz, sh, fd ) );
+
+  fd_txncache_fork_id_t root = fd_txncache_attach_child( tc, NULL_FORK );
+  fd_txncache_finalize_fork( tc, root, 0UL, BLOCKHASH(1UL) );
+  fd_txncache_fork_id_t tip = fd_txncache_attach_child( tc, root );
+  fd_txncache_insert( tc, tip, BLOCKHASH(1UL), TXNHASH(1UL) );
+  uint page = tc->blockcache_pool[ root.val ].shmem->page_head;
+
+  /* Two pages of another fork push the page out to disk.  Cancelling
+     that fork frees both frames. */
+  fd_txncache_fork_id_t side = fd_txncache_attach_child( tc, root );
+  fd_txncache_finalize_fork( tc, side, 0UL, BLOCKHASH(2UL) );
+  fd_txncache_fork_id_t side_tip = fd_txncache_attach_child( tc, side );
+  for( ulong i=0UL; i<FD_TXNCACHE_TXNS_PER_PAGE+1UL; i++ ) fd_txncache_insert( tc, side_tip, BLOCKHASH(2UL), TXNHASH(100UL+i) );
+  fd_txncache_cancel_fork( tc, side );
+  FD_TEST( tc->page_meta[ page ].frame==UINT_MAX );
+  FD_TEST( sh->frames_free_cnt==2UL );
+
+  struct fetch_race race = { .tc = tc2, .fork = tip, .page = page };
+  pthread_t thread;
+  FD_TEST( !pthread_create( &thread, NULL, race_first_thread, &race ) );
+  while( !FD_VOLATILE_CONST( race.parked ) ) FD_SPIN_PAUSE();
+
+  fd_racesan_t racesan[ 1 ];
+  FD_TEST( fd_racesan_new( racesan, &race ) );
+  fd_racesan_inject( racesan, "txncache:fetch_check", race_second_fetch_check );
+  fd_racesan_inject( racesan, "txncache:fetch_io",    race_second_fetch_io    );
+  FD_RACESAN_INJECT_BEGIN( racesan ) {
+    FD_TEST( fd_txncache_query( tc, tip, BLOCKHASH(1UL), TXNHASH(1UL) ) );
+  } FD_RACESAN_INJECT_END;
+  fd_racesan_delete( racesan );
+  FD_TEST( !pthread_join( thread, NULL ) );
+
+  ulong frame_cnt = 0UL;
+  for( ulong i=0UL; i<sh->frames_max; i++ ) frame_cnt += tc->frame_page[ i ]==page;
+  FD_TEST( frame_cnt==1UL );
+  FD_TEST( fd_txncache_query( tc, tip, BLOCKHASH(1UL), TXNHASH(1UL) ) );
+  FD_TEST( fd_txncache_query( tc, tip, BLOCKHASH(1UL), TXNHASH(2UL) ) );
   FD_TEST( !close( fd ) );
   FD_TEST( !munmap( mem, sz ) );
 }
@@ -961,6 +1076,7 @@ main( int     argc,
   test_spill();
 # if FD_HAS_RACESAN
   test_fetch_unlocked();
+  test_fetch_same_page();
 # endif
   test_join_metrics();
   test_bucket_cnt();
