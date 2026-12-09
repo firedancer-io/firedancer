@@ -46,11 +46,12 @@
 
 /* FD_SNAPMK_MSG_* give message types */
 
-#define FD_SNAPMK_MSG_FOUND   1 /* fd_snapmk_msg_found_t */
-#define FD_SNAPMK_MSG_CREATED 2 /* fd_snapmk_msg_created_t */
-#define FD_SNAPMK_MSG_DELETED 3 /* fd_snapmk_msg_deleted_t */
-#define FD_SNAPMK_MSG_STARTED 4 /* fd_snapmk_msg_started_t */
-#define FD_SNAPMK_MSG_FAILED  5 /* fd_snapmk_msg_failed_t */
+#define FD_SNAPMK_MSG_FOUND        1 /* fd_snapmk_msg_found_t */
+#define FD_SNAPMK_MSG_CREATED      2 /* fd_snapmk_msg_created_t */
+#define FD_SNAPMK_MSG_DELETED      3 /* fd_snapmk_msg_deleted_t */
+#define FD_SNAPMK_MSG_STARTED      4 /* fd_snapmk_msg_started_t */
+#define FD_SNAPMK_MSG_FAILED       5 /* fd_snapmk_msg_failed_t */
+#define FD_SNAPMK_MSG_ROOT_RELEASE 6 /* fd_snapmk_msg_root_release_t */
 
 /* fd_snapmk_msg_found_t signals that a pre-existing snapshot was found
    on the file system.  That snapshot comes from a previous run or was
@@ -121,15 +122,29 @@ struct fd_snapmk_msg_failed {
 
 typedef struct fd_snapmk_msg_failed fd_snapmk_msg_failed_t;
 
+/* fd_snapmk_msg_root_release_t signals that snapmk has finished
+   serializing the metadata prologue (manifest and status cache) and
+   no longer references the bank, epoch credits view, or txncache
+   entries at the snapshot slot.  Replay may immediately release its
+   bank pin and resume advancing root while accounts/ export runs. */
+
+struct fd_snapmk_msg_root_release {
+  ulong slot;
+  ulong base_slot; /* ULONG_MAX if full snapshot */
+};
+
+typedef struct fd_snapmk_msg_root_release fd_snapmk_msg_root_release_t;
+
 /* fd_snapmk_msg_t is the data payload behind the fd_frag_meta_t::chunk
    compressed offset. */
 
 union fd_snapmk_msg {
-  fd_snapmk_msg_found_t   found;
-  fd_snapmk_msg_created_t created;
-  fd_snapmk_msg_deleted_t deleted;
-  fd_snapmk_msg_started_t started;
-  fd_snapmk_msg_failed_t  failed;
+  fd_snapmk_msg_found_t        found;
+  fd_snapmk_msg_created_t      created;
+  fd_snapmk_msg_deleted_t      deleted;
+  fd_snapmk_msg_started_t      started;
+  fd_snapmk_msg_failed_t       failed;
+  fd_snapmk_msg_root_release_t root_release;
 };
 
 typedef union fd_snapmk_msg fd_snapmk_msg_t;

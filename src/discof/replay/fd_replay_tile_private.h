@@ -595,8 +595,10 @@ struct fd_replay_tile {
   struct {
     uint  supported:1;
     uint  active:1;
+    uint  root_held:1;
     uint  incremental:1;
     ulong bank_idx;
+    ulong slot;
     ulong scheduled_at_slot;
     ulong full_interval_blocks;
     ulong next_full_block_height;

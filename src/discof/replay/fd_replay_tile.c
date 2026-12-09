@@ -3306,7 +3306,7 @@ can_process_rotor_fec( fd_replay_tile_t       * ctx,
     int is_new_block = fec->fec_set_idx==fec->update_parent_fec_idx;
     if( FD_UNLIKELY( is_new_block ) ) {
       ctx->metrics.banks_full++;
-      if( FD_UNLIKELY( fd_sched_is_drained( ctx->sched ) && !ctx->snapmk.active ) ) *evict_banks_out = 1; /* see can_process_rotor_fec */
+      if( FD_UNLIKELY( fd_sched_is_drained( ctx->sched ) && !ctx->snapmk.root_held ) ) *evict_banks_out = 1; /* see can_process_rotor_fec */
       return PROCESS_FEC_WAIT;
     }
   }
@@ -3420,8 +3420,9 @@ try_advance_published_root( fd_replay_tile_t *  ctx,
 
   if( FD_LIKELY( ctx->published_root_slot==ctx->consensus_root_slot ) ) return 0;
 
-  /* accdb does not root while producing a snapshot. */
-  if( FD_UNLIKELY( ctx->snapmk.active ) ) return 0;
+  /* Hold published root only while snapmk serializes the metadata
+     prologue (manifest and status cache) before FD_SNAPMK_MSG_ROOT_RELEASE. */
+  if( FD_UNLIKELY( ctx->snapmk.root_held ) ) return 0;
 
   /* If the new root is not available because the bank is/has been
      evicted, we can't advance the root.  Try again later. */
@@ -4129,10 +4130,13 @@ snapmk_start( fd_replay_tile_t *  ctx,
 
   bank->refcnt++;
   ctx->snapmk.bank_idx    = bank->idx;
+  ctx->snapmk.slot        = bank->f.slot;
   ctx->snapmk.incremental = !!incremental;
+  ctx->snapmk.root_held   = 1;
 
   /* Snapmk reads the bank's epoch credits in place, so they stay
-     pinned in memory until snapmk_done. */
+     pinned in memory until FD_SNAPMK_MSG_ROOT_RELEASE (or snapmk_done
+     on early failure). */
   FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( bank ), bank->epoch_credits_fork_id ) );
 
   /* Send SNAP_START message to snapmk. */
@@ -4164,6 +4168,23 @@ snapmk_start( fd_replay_tile_t *  ctx,
   ctx->snapmk.active = 1;
 }
 
+/* snapmk_release_root drops the bank reference and epoch credits view
+   pinned for snapmk's metadata prologue.  Idempotent: called on
+   FD_SNAPMK_MSG_ROOT_RELEASE and again in snapmk_done (to handle early
+   FD_SNAPMK_MSG_FAILED before the prologue finishes). */
+
+static void
+snapmk_release_root( fd_replay_tile_t * ctx ) {
+  if( FD_LIKELY( ctx->snapmk.root_held ) ) {
+    fd_bank_t * bank = fd_banks_bank_query( ctx->banks, ctx->snapmk.bank_idx );
+    FD_CHECK_CRIT( bank, "invalid snapmk.bank_idx" );
+    FD_CHECK_CRIT( bank->refcnt > 0UL, "invalid snapmk.bank_idx refcnt" );
+    fd_epoch_credits_view_fini( ctx->snapmk.epoch_credits_view );
+    bank->refcnt--;
+    ctx->snapmk.root_held = 0;
+  }
+}
+
 /* snapmk_done reacts to the snapmk tile reporting completion. */
 
 static void
@@ -4174,27 +4195,23 @@ snapmk_done( fd_replay_tile_t *  ctx,
 
   FD_CHECK_CRIT( ctx->snapmk.active, "spurious snap complete msg (not creating snapshot)" );
 
-  /* release bank */
-  fd_bank_t * bank = fd_banks_bank_query( ctx->banks, ctx->snapmk.bank_idx );
-  FD_CHECK_CRIT( bank, "invalid snapmk.bank_idx" );
-  FD_CHECK_CRIT( bank->refcnt > 0UL, "invalid snapmk.bank_idx refcnt" );
+  /* Release bank if still held (e.g., early failure before ROOT_RELEASE). */
+  snapmk_release_root( ctx );
 
   /* A completed full snapshot becomes the base of later incrementals. */
   if( FD_LIKELY( success && !ctx->snapmk.incremental ) ) {
-    ctx->snapmk.base_slot = bank->f.slot;
+    ctx->snapmk.base_slot = ctx->snapmk.slot;
   }
 
   if( FD_LIKELY( success ) ) {
     if( FD_UNLIKELY( ctx->snapmk.incremental ) ) {
-      ctx->snapmk.snap_finished_incr = bank->f.slot;
+      ctx->snapmk.snap_finished_incr = ctx->snapmk.slot;
       ctx->snapmk.snap_produced_incr_cnt++;
     } else {
-      ctx->snapmk.snap_finished_full = bank->f.slot;
+      ctx->snapmk.snap_finished_full = ctx->snapmk.slot;
     }
   }
 
-  fd_epoch_credits_view_fini( ctx->snapmk.epoch_credits_view );
-  bank->refcnt--;
   ctx->snapmk.active = 0;
 }
 
@@ -4225,6 +4242,10 @@ msg_snapmk( fd_replay_tile_t *  ctx,
     }
     break;
   }
+  case FD_SNAPMK_MSG_ROOT_RELEASE:
+    FD_CHECK_CRIT( ctx->snapmk.active, "spurious snap root release msg (not creating snapshot)" );
+    snapmk_release_root( ctx );
+    break;
   case FD_SNAPMK_MSG_CREATED:
     snapmk_done( ctx, stem, 1 );
     break;
@@ -4914,6 +4935,8 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->drain_rotor_fecs      = 0;
   ctx->supports_leader       = fd_topo_find_tile( topo, "pack", 0UL )!=ULONG_MAX;
   ctx->snapmk.active                        = 0;
+  ctx->snapmk.root_held                     = 0;
+  ctx->snapmk.slot                          = 0UL;
   ctx->snapmk.supported                     = fd_topo_find_tile( topo, "snapmk", 0UL )!=ULONG_MAX;
   ctx->snapmk.scheduled_at_slot             = ULONG_MAX;
   ctx->snapmk.full_interval_blocks          = tile->replay.full_snapshot_interval_blocks;
