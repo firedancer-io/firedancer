@@ -1068,7 +1068,8 @@ fd_feature_id_t const ids[] = {
                                  /* turbnbNRp22nwZCmgVVXFSshz7H7V23zMzQgA46YpmQ */
     .name                      = "disable_turbine_fanout_experiments",
     .implemented               = 1,
-    .cleaned_up                = 1 },
+    .cleaned_up                = 1,
+    .hardcode_for_fuzzing      = 1 },
 
   { .index                     = offsetof(fd_features_t, drop_merkle_shreds)>>3,
     .id                        = {"\x69\x08\x18\x1d\x4f\xdb\x4a\x78\x97\x2f\x1b\x4f\x94\xdf\x81\x2b\x60\x4d\x43\xf8\x92\x98\xa4\xdd\x93\xba\x48\xb5\xac\xb8\x3b\xe0"},
@@ -1107,8 +1108,7 @@ fd_feature_id_t const ids[] = {
                                  /* AYZjUfsbjAnFmSAypngzFpYkHr6DbNU5WrJC6RXr6uDx */
     .name                      = "enable_big_mod_exp_syscall",
     .implemented               = 1,
-    .cleaned_up                = 0,
-    .hardcode_for_fuzzing      = 1 },
+    .cleaned_up                = 0 },
 
   { .index                     = offsetof(fd_features_t, disable_builtin_loader_ownership_chains)>>3,
     .id                        = {"\x33\x8b\xff\x23\x8a\xab\x0a\x50\xe8\xa3\x35\x8b\x09\x2b\x90\xff\x20\x0b\xde\xe6\x3a\x66\x92\xd7\x6d\x4f\x19\x3d\x10\x52\x93\x31"},
@@ -1829,14 +1829,16 @@ fd_feature_id_t const ids[] = {
                                  /* ffecLRhhakKSGhMuc6Fz2Lnfq4uT9q3iu9ZsNaPLxPc */
     .name                      = "vote_only_full_fec_sets",
     .implemented               = 1,
-    .cleaned_up                = 1 },
+    .cleaned_up                = 1,
+    .hardcode_for_fuzzing      = 1 },
 
   { .index                     = offsetof(fd_features_t, drop_unchained_merkle_shreds)>>3,
     .id                        = {"\x40\x20\xfb\xe2\x35\xb3\xf6\x28\x09\x7d\x56\x40\x5b\xea\xc3\x7a\xba\x14\x9f\xee\xf5\xc5\x5a\x83\xf5\x67\xbb\xa9\xee\x8c\xd3\xdd"},
                                  /* 5KLGJSASDVxKPjLCDWNtnABLpZjsQSrYZ8HKwcEdAMC8 */
     .name                      = "drop_unchained_merkle_shreds",
     .implemented               = 1,
-    .cleaned_up                = 1 },
+    .cleaned_up                = 1,
+    .hardcode_for_fuzzing      = 1 },
 
   { .index                     = offsetof(fd_features_t, verify_retransmitter_signature)>>3,
     .id                        = {"\xa8\x68\x99\xc5\x2f\x91\xcc\x3d\x2a\xf8\x97\x8d\x9c\xc4\x50\x90\xbe\x87\xcd\xf1\x2f\xb0\xae\xf0\xb0\xbb\x41\x5f\x9f\x5d\xc7\xf2"},
@@ -2268,7 +2270,8 @@ fd_feature_id_t const ids[] = {
                                  /* BY4JhHLahVzS9ynfDz4exzGPbVXhFmJvEyMWsXbDBqME */
     .name                      = "relax_post_exec_min_balance_check",
     .implemented               = 1,
-    .cleaned_up                = 0 },
+    .cleaned_up                = 0,
+    .hardcode_for_fuzzing      = 1 },
 
   { .index                     = offsetof(fd_features_t, upgrade_bpf_stake_program_to_v5_1)>>3,
     .id                        = {"\x0c\xd3\x92\xa1\x2c\xdc\xf8\xe8\x25\x59\xf2\x43\xe3\x56\xbd\xed\xb3\x1f\xcd\x3d\x89\x09\x4b\xaa\x8b\x4a\x5d\x64\xd1\x85\x32\x81"},
@@ -2283,7 +2286,8 @@ fd_feature_id_t const ids[] = {
                                  /* 3HcSrCTGXTUnrTueHi4DAwNuMxZSsm5xui2Ax3mgxHqf */
     .name                      = "custom_commission_collector",
     .implemented               = 1,
-    .cleaned_up                = 0 },
+    .cleaned_up                = 0,
+    .hardcode_for_fuzzing      = 1 },
 
   { .index                     = offsetof(fd_features_t, enable_tx_v1)>>3,
     .id                        = {"\x0d\x4f\xd7\xe8\x29\xe6\x92\x9c\x56\xb8\xe2\x3f\xa7\xe8\x00\x6b\xcd\xc2\x52\xd9\x6c\x9b\x8b\xd8\xc3\x89\x6a\x0d\x2e\xcc\x35\xd5"},
@@ -2425,7 +2429,8 @@ fd_feature_id_t const ids[] = {
                                  /* 8whkDenELnfwYLirBc4Wb4H2Z1z5K7tiykpdxJS7cWg1 */
     .name                      = "loaderv3_programdata_size_floor",
     .implemented               = 1,
-    .cleaned_up                = 0 },
+    .cleaned_up                = 0,
+    .hardcode_for_fuzzing      = 1 },
 
   { .index                     = offsetof(fd_features_t, loader_v3_remove_extend_program)>>3,
     .id                        = {"\x4b\x15\x69\x37\x29\xbb\xd9\xc2\x74\x80\xa4\xe4\x76\x33\xd2\xcf\xd5\xae\x68\x03\xeb\xb8\x42\x1b\x99\x89\x80\xb8\xff\xa3\x1b\xa3"},
