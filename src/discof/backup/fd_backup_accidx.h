@@ -15,7 +15,7 @@ struct fd_backup_accidx {
   uint const *               acc_map;      /* map chains */
   fd_accdb_accmeta_t const * acc_pool;     /* map ele pool */
   ulong                      max_accounts; /* map ele pool max */
-  ulong                      seed;         /* map hash function */
+  fd_hash32_seed_t            seed32;       /* prepared map seed */
   uint                       chain_mask;   /* map chain count - 1 */
 
   ulong *       epoch_slot; /* epoch announced by this reader */
@@ -34,7 +34,7 @@ FD_PROTOTYPES_BEGIN
 FD_FN_PURE static inline ulong
 fd_backup_accidx_chain( fd_backup_accidx_t const * idx,
                         uchar const                pubkey[ static 32 ] ) {
-  return fd_hash32( pubkey, idx->seed ) & idx->chain_mask;
+  return fd_hash32( pubkey, &idx->seed32 ) & idx->chain_mask;
 }
 
 /* fd_backup_accidx_valid returns 1 if ele addresses an acc_pool element,

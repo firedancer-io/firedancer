@@ -535,11 +535,11 @@ fd_solfuzz_block_hash_epoch_leaders( fd_solfuzz_runner_t *      runner,
   }
 
   /* Hash sorted unique pubkeys */
-  ulong h1 = fd_hash( seed, uniq, uniq_cnt * sizeof(fd_pubkey_t) );
+  ulong h1 = fd_hash_legacy( seed, uniq, uniq_cnt * sizeof(fd_pubkey_t) );
   fd_memcpy( out, &h1, sizeof(ulong) );
 
   /* Hash mapped indices */
-  ulong h2 = fd_hash( seed, sched_mapped, leaders->sched_cnt * sizeof(uint) );
+  ulong h2 = fd_hash_legacy( seed, sched_mapped, leaders->sched_cnt * sizeof(uint) );
   fd_memcpy( out + sizeof(ulong), &h2, sizeof(ulong) );
 
   return uniq_cnt;

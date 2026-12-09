@@ -389,7 +389,7 @@ fd_solfuzz_pb_vm_serialize_run( fd_solfuzz_runner_t * runner,
   }
 
   /* Hash the serialized memory buffer. */
-  effects->serialized_memory_hash = fd_hash( 0UL, serialized_buf, input_sz );
+  effects->serialized_memory_hash = fd_hash_legacy( 0UL, serialized_buf, input_sz );
 
   /* Populate vm_input_memory_regions */
   effects->vm_input_memory_regions_count = (uint)input_mem_regions_cnt;

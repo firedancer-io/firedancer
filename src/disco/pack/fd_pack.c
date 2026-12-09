@@ -369,10 +369,11 @@ noncemap_key_eq_internal( fd_txn_e_t const * k0,
 /* unrolled xxHash3 */
 
 static inline ulong
-noncemap_key_hash_internal( ulong              seed,
+noncemap_key_hash_internal( void const *       hash_seed,
                             fd_txn_e_t const * k ) {
   noncemap_extract_t e[1];
   noncemap_extract( k, e );
+  ulong seed = FD_LOAD( ulong, hash_seed );
 
   ulong k0 = FD_LOAD( ulong, e->nonce_acct->b   + 0 );
   ulong k1 = FD_LOAD( ulong, e->nonce_acct->b   + 8 );
@@ -397,8 +398,8 @@ noncemap_key_hash_internal( ulong              seed,
 #else
 
 static inline ulong
-noncemap_key_hash_internal( ulong              seed,
-                            fd_txn_e_t const * k ) {
+noncemap_key_hash_internal( fd_hash_seed_t const * seed,
+                            fd_txn_e_t const *     k ) {
   noncemap_extract_t e[1];
   noncemap_extract( k, e );
 
@@ -1437,7 +1438,7 @@ populate_bitsets( fd_pack_t         * pack,
   /* Scheduling this transaction looks every account up in acct_in_use,
      whose slot for a fresh account is a cold line; warm them now. */
   {
-    ulong uses_seed = acct_uses_seed( pack->acct_in_use );
+    fd_hash32_seed_t const * uses_seed = acct_uses_seed32( pack->acct_in_use );
     ulong uses_mask = acct_uses_slot_cnt( pack->acct_in_use )-1UL;
     for( fd_txn_acct_iter_t iter=fd_txn_acct_iter_init( txn, FD_TXN_ACCT_CAT_WRITABLE|FD_TXN_ACCT_CAT_READONLY );
         iter!=fd_txn_acct_iter_end(); iter=fd_txn_acct_iter_next( iter ) ) {
@@ -1834,7 +1835,7 @@ fd_pack_insert_bundle_fini( fd_pack_t          * pack,
 
     if( FD_UNLIKELY( is_durable_nonce ) ) {
       ord->nonce_expires_at = expires_at;
-      nonce_hash63[ i ] = noncemap_key_hash( ord->txn_e, pack->noncemap->seed ) & 0x7FFFFFFFFFFFFFFFUL;
+      nonce_hash63[ i ] = noncemap_key_hash_internal( noncemap_hash_seed( pack->noncemap ), ord->txn_e ) & 0x7FFFFFFFFFFFFFFFUL;
       fd_pack_ord_txn_t * same_nonce = noncemap_ele_query( pack->noncemap, ord->txn_e, NULL, pack->pool );
       if( FD_LIKELY( same_nonce ) ) {
         /* bundles take priority over non-bundles, and bundles that run
@@ -3428,7 +3429,7 @@ delete_transaction( fd_pack_t         * pack,
   if( FD_LIKELY( root!=pack->next_auction ) ) {
 
     /* Prefetch all the bitset_map entries */
-    ulong bm_seed = bitset_map_seed    ( pack->acct_to_bitset );
+    fd_hash32_seed_t const * bm_seed = bitset_map_seed32( pack->acct_to_bitset );
     ulong bm_mask = bitset_map_slot_cnt( pack->acct_to_bitset ) - 1UL;
     for( fd_txn_acct_iter_t iter=fd_txn_acct_iter_init( txn, FD_TXN_ACCT_CAT_ALL );
         iter!=fd_txn_acct_iter_end(); iter=fd_txn_acct_iter_next( iter ) ) {

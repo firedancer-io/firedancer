@@ -1239,24 +1239,35 @@ fd_mem_iszero( uchar const * s,
   return 1;
 }
 
-/* fd_hash(seed,buf,sz), fd_hash_memcpy(seed,d,s,sz):  High quality
-   (full avalanche) high speed variable length buffer -> 64-bit hash
-   function (memcpy_hash is often as fast as plain memcpy).  Based on
-   the xxhash-r39 (open source BSD licensed) implementation.  In-place
-   and out-of-place variants provided (out-of-place variant assumes dst
-   and src do not overlap).  Caller promises valid input arguments,
-   cannot fail given valid input arguments.  sz==0 is fine. */
+/* Variable-length keyed hashing.  Include fd_hash.h to own/initialize
+   a context, then borrow it by address.  AES/VAES is used when enabled;
+   the non-AES fallback is XXH3.  These mappings are not external formats.
+   No allocation or entropy acquisition occurs while hashing.  AES
+   masks are prepared only at initialization.  sz==0 permits NULL input
+   (and NULL output for memcpy).
+   Nonempty memcpy input/output must not overlap. */
+struct fd_hash_seed;
+typedef struct fd_hash_seed fd_hash_seed_t;
 
-FD_FN_PURE ulong
-fd_hash( ulong        seed,
-         void const * buf,
-         ulong        sz );
+extern fd_hash_seed_t const fd_hash_seed_zero; /* Public, not secret */
 
-ulong
-fd_hash_memcpy( ulong                    seed,
+FD_FN_PURE __attribute__((nonnull(1))) ulong
+fd_hash( fd_hash_seed_t const * seed,
+         void const *           buf,
+         ulong                  sz );
+
+__attribute__((nonnull(1))) ulong
+fd_hash_memcpy( fd_hash_seed_t const * seed,
                 void       * FD_RESTRICT d,
                 void const * FD_RESTRICT s,
                 ulong                    sz );
+
+/* Original xxhash-r39 mapping, only for stable fingerprints/goldens. */
+FD_FN_PURE ulong
+fd_hash_legacy( ulong seed, void const * buf, ulong sz );
+ulong
+fd_hash_memcpy_legacy( ulong seed, void * FD_RESTRICT d,
+                       void const * FD_RESTRICT s, ulong sz );
 
 #ifndef FD_TICKCOUNT_STYLE
 #if FD_HAS_X86 /* Use RDTSC */

@@ -8,12 +8,46 @@ static inline ulong split_lo( uint128 x ) { return (ulong) x;      }
 
 static inline uint128 join( ulong xh, ulong xl ) { return (((uint128)xh)<<64) | ((uint128)xl); }
 
+/* Exercise constant operands separately from the runtime multiply below. */
+#define MUL_CONST(name,x,y)                                     \
+  static __attribute__((noinline)) uint128                  \
+  name( ulong v ) {                                            \
+    (void)v;                                                   \
+    ulong hi, lo; fd_uwide_mul( &hi, &lo, (x), (y) );            \
+    return join( hi, lo );                                     \
+  }
+MUL_CONST( mul_zero_l, 0UL,      v        )
+MUL_CONST( mul_zero_r, v,        0UL      )
+MUL_CONST( mul_one_l,  1UL,      v        )
+MUL_CONST( mul_one_r,  v,        1UL      )
+MUL_CONST( mul_pow2_l, 1UL<<63,  v        )
+MUL_CONST( mul_pow2_r, v,        1UL<<63  )
+MUL_CONST( mul_both,   ULONG_MAX, ULONG_MAX )
+#undef MUL_CONST
+
+static void
+check_mul_const( ulong x ) {
+  FD_TEST( mul_zero_l( x )==0 );
+  FD_TEST( mul_zero_r( x )==0 );
+  FD_TEST( mul_one_l ( x )==(uint128)x );
+  FD_TEST( mul_one_r ( x )==(uint128)x );
+  FD_TEST( mul_pow2_l( x )==((uint128)x<<63) );
+  FD_TEST( mul_pow2_r( x )==((uint128)x<<63) );
+  FD_TEST( mul_both  ( x )==(uint128)ULONG_MAX*(uint128)ULONG_MAX );
+}
+
 int
 main( int     argc,
       char ** argv ) {
   fd_boot( &argc, &argv );
 
   fd_rng_t _rng[1]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 0U, 0UL ) );
+
+  check_mul_const( 0UL );
+  check_mul_const( 1UL );
+  check_mul_const( ULONG_MAX );
+  check_mul_const( 1UL<<63 );
+  for( ulong i=0UL; i<10000UL; i++ ) check_mul_const( fd_ulong_hash( i ) );
 
   int ctr = 0;
   for( int i=0; i<50000000; i++ ) {

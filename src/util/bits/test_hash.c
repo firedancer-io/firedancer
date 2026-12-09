@@ -1,5 +1,8 @@
 #include "../fd_util.h"
 
+/* Retain the original r39 golden and copy tests.  test_hash_general
+   covers the prepared-state fd_hash implementation. */
+
 int
 main( int     argc,
       char ** argv ) {
@@ -58,8 +61,8 @@ main( int     argc,
   do {
     char const * buf = "The quick brown fox jumps over the lazy dog.";
     ulong        sz  = strlen(buf)+1UL;
-    FD_TEST( fd_hash( 0UL, buf, sz )==0xf3f632730b075fa5UL );
-    FD_TEST( fd_hash( 1UL, buf, sz )==0x9d33e5e77b3544ceUL );
+    FD_TEST( fd_hash_legacy( 0UL, buf, sz )==0xf3f632730b075fa5UL );
+    FD_TEST( fd_hash_legacy( 1UL, buf, sz )==0x9d33e5e77b3544ceUL );
   } while(0);
 
   do {
@@ -76,30 +79,30 @@ main( int     argc,
       ulong d0 = (ulong)fd_rng_uint_roll( rng, (uint)(2049UL-sz) );
       ulong d1 = d0 + sz;
 
-      ulong hs0 = fd_hash( 0UL, src, s0 ); ulong hs1 = fd_hash( 0UL, src+s1, 2048UL-s1 );
-      ulong hd0 = fd_hash( 0UL, dst, d0 ); ulong hd1 = fd_hash( 0UL, dst+d1, 2048UL-d1 );
+      ulong hs0 = fd_hash_legacy( 0UL, src, s0 ); ulong hs1 = fd_hash_legacy( 0UL, src+s1, 2048UL-s1 );
+      ulong hd0 = fd_hash_legacy( 0UL, dst, d0 ); ulong hd1 = fd_hash_legacy( 0UL, dst+d1, 2048UL-d1 );
 
       int c = (int)fd_rng_uchar( rng );
       memset( src+s0, c, sz );
       FD_TEST( fd_memset( dst+d0, c, sz )==(dst+d0) );
       FD_TEST( !memcmp ( dst+d0, src+s0, sz ) );
       FD_TEST( fd_memeq( dst+d0, src+s0, sz ) );
-      FD_TEST( fd_hash( 0UL, src, s0 )==hs0 ); FD_TEST( fd_hash( 0UL, src+s1, 2048UL-s1 )==hs1 );
-      FD_TEST( fd_hash( 0UL, dst, d0 )==hd0 ); FD_TEST( fd_hash( 0UL, dst+d1, 2048UL-d1 )==hd1 );
+      FD_TEST( fd_hash_legacy( 0UL, src, s0 )==hs0 ); FD_TEST( fd_hash_legacy( 0UL, src+s1, 2048UL-s1 )==hs1 );
+      FD_TEST( fd_hash_legacy( 0UL, dst, d0 )==hd0 ); FD_TEST( fd_hash_legacy( 0UL, dst+d1, 2048UL-d1 )==hd1 );
 
       for( ulong b=s0; b<s1; b++ ) src[b] = fd_rng_uchar( rng );
 
       FD_TEST( fd_memcpy( dst+d0, src+s0, sz )==(dst+d0) );
       FD_TEST( !memcmp ( dst+d0, src+s0, sz ) );
       FD_TEST( fd_memeq( dst+d0, src+s0, sz ) );
-      FD_TEST( fd_hash( 0UL, src, s0 )==hs0 ); FD_TEST( fd_hash( 0UL, src+s1, 2048UL-s1 )==hs1 );
-      FD_TEST( fd_hash( 0UL, dst, d0 )==hd0 ); FD_TEST( fd_hash( 0UL, dst+d1, 2048UL-d1 )==hd1 );
+      FD_TEST( fd_hash_legacy( 0UL, src, s0 )==hs0 ); FD_TEST( fd_hash_legacy( 0UL, src+s1, 2048UL-s1 )==hs1 );
+      FD_TEST( fd_hash_legacy( 0UL, dst, d0 )==hd0 ); FD_TEST( fd_hash_legacy( 0UL, dst+d1, 2048UL-d1 )==hd1 );
 
       for( ulong b=s0; b<s1; b++ ) src[b] = fd_rng_uchar( rng );
 
       ulong seed = fd_rng_ulong( rng );
-      ulong hash = fd_hash( seed, src+s0, sz );
-      FD_TEST( fd_hash_memcpy( seed, dst+d0, src+s0, sz )==hash );
+      ulong hash = fd_hash_legacy( seed, src+s0, sz );
+      FD_TEST( fd_hash_memcpy_legacy( seed, dst+d0, src+s0, sz )==hash );
       FD_TEST( !memcmp ( dst+d0, src+s0, sz ) );
       FD_TEST( fd_memeq( dst+d0, src+s0, sz ) );
 
@@ -230,18 +233,18 @@ main( int     argc,
       ulong sz = sizes[j];
       ulong hash = 0UL;
       for( ulong i=0UL; i<warmup; i++ ) {
-        hash = fd_hash( hash, buf, sz );
+        hash = fd_hash_legacy( hash, buf, sz );
       }
       FD_HW_MFENCE();
       long dt = -fd_log_wallclock();
       for( ulong i = 0UL; i<workload_iter; i++ ) {
-        hash = fd_hash( hash, buf, sz );
+        hash = fd_hash_legacy( hash, buf, sz );
       }
       dt += fd_log_wallclock();
       FD_COMPILER_UNPREDICTABLE( hash );
       double ns_byte = (double)dt / ((double)workload_iter * (double)sz);
       double gbps    = 8.0 / ns_byte;
-      FD_LOG_NOTICE(( "fd_hash: %.3f ns/byte, %.3f Gbps (sz %lu)", ns_byte, gbps, sz ));
+      FD_LOG_NOTICE(( "fd_hash_legacy: %.3f ns/byte, %.3f Gbps (sz %lu)", ns_byte, gbps, sz ));
     }
   }
 

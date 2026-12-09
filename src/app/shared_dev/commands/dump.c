@@ -303,7 +303,7 @@ dump_cmd_fn( args_t      * args,
         FD_LOG_ERR(( "link %s:%lu mcache is null", link->name, link->kind_id ));
       ctx.links[ ctx.link_cnt ].topo        = link;
       ctx.links[ ctx.link_cnt ].dcache_base = link->mtu ? fd_topo_obj_wksp_base( topo, link->dcache_obj_id ) : NULL;
-      ctx.links[ ctx.link_cnt ].link_hash   = (uint)((fd_hash( 17UL, link->name, strlen( link->name ) ) << 8) | link->kind_id);
+      ctx.links[ ctx.link_cnt ].link_hash   = (uint)((fd_hash_legacy( 17UL, link->name, strlen( link->name ) ) << 8) | link->kind_id);
 
       int flags = fd_int_if( !link->mtu, FD_DUMP_FLAGS_NO_DATA, 0 );
       if( FD_UNLIKELY( strstr( link->name, "net_" ) ) ) {

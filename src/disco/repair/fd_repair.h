@@ -119,7 +119,7 @@ FD_STATIC_ASSERT( sizeof(fd_repair_fec_t)==128UL, fd_repair_fec );
 #define MAP_KEY_T              fd_mr_t
 #define MAP_KEY                mr
 #define MAP_KEY_EQ(k0,k1)      (!memcmp((k0)->mr20.uc,(k1)->mr20.uc,sizeof(fd_mr20_t)))
-#define MAP_KEY_HASH(key,seed) fd_ulong_hash((seed)^FD_LOAD(ulong,(key)->mr20.uc))
+#define MAP_KEY_HASH(key,seed) fd_ulong_hash(FD_LOAD(ulong,(seed))^FD_LOAD(ulong,(key)->mr20.uc))
 #define MAP_OPTIMIZE_RANDOM_ACCESS_REMOVAL 1
 #include "../../util/tmpl/fd_map_chain.c"
 
@@ -230,7 +230,7 @@ typedef struct fd_repair_blk fd_repair_blk_t;
 #define MAP_NEXT               orphan_next
 #define MAP_PREV               orphan_prev
 #define MAP_KEY_EQ(k0,k1)      (!memcmp((k0),(k1),sizeof(fd_mr32_t)))
-#define MAP_KEY_HASH(key,seed) fd_ulong_hash((seed)^FD_LOAD(ulong,(key)->uc))
+#define MAP_KEY_HASH(key,seed) fd_ulong_hash(FD_LOAD(ulong,(seed))^FD_LOAD(ulong,(key)->uc))
 #define MAP_MULTI              1
 #define MAP_OPTIMIZE_RANDOM_ACCESS_REMOVAL 1
 #include "../../util/tmpl/fd_map_chain.c"

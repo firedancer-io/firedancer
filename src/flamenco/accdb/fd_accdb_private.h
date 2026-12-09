@@ -567,7 +567,7 @@ struct fd_accdb_shmem_private {
 
   fd_accdb_fork_id_t root_fork_id;
 
-  ulong seed;
+  fd_hash32_seed_t seed32;
 
   /* generation is a monotonically increasing counter assigned to each
      fork on creation.  When the root advances past a fork, its pool
@@ -760,7 +760,7 @@ struct fd_accdb_shmem_private {
      accdb deltas track this missing information. */
 
   struct {
-    ulong seed;
+    fd_hash32_seed_t seed32;
     ulong chain_off;
     uint  chain_cnt;  /* power of 2 */
     uint  chain_mask; /* chain_cnt-1, contiguous runs of one bits */

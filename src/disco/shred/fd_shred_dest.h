@@ -5,6 +5,7 @@
 #include "../../ballet/sha256/fd_sha256.h"
 #include "../../ballet/wsample/fd_wsample.h"
 #include "../../flamenco/leaders/fd_leaders.h"
+#include "../../util/fd_hash32.h"
 
 /* This header defines a collection of methods for using stake weights
    to compute the destination of a specific shred for the leader and
@@ -66,7 +67,7 @@ struct __attribute__((aligned(FD_SHRED_DEST_ALIGN))) fd_shred_dest_private {
 
   uint * pubkey_map;      /* maps pubkey -> [0, staked_cnt+unstaked_cnt), UINT_MAX if empty */
   ulong  pubkey_map_mask;
-  ulong  pubkey_map_seed;
+  fd_hash32_seed_t pubkey_map_seed32;
 
   ulong source_validator_orig_idx; /* in [0, staked_cnt+unstaked_cnt) */
   /* Struct followed by:

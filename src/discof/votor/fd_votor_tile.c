@@ -206,7 +206,7 @@ typedef struct auth_vtr auth_vtr_t;
 #define MAP_KEY_EQUAL(k0,k1)  (!memcmp(&(k0),&(k1),sizeof(auth_vtr_key_t)))
 #define MAP_KEY_INVAL(k)      (MAP_KEY_EQUAL((k),MAP_KEY_NULL))
 #define MAP_KEY_EQUAL_IS_SLOW 1
-#define MAP_KEY_HASH(key)     ((uint)fd_hash(0UL,&(key),sizeof(auth_vtr_key_t)))
+#define MAP_KEY_HASH(key)     ((uint)fd_hash(&fd_hash_seed_zero,&(key),sizeof(auth_vtr_key_t)))
 #define MAP_MEMOIZE           0
 #include "../../util/tmpl/fd_map.c"
 

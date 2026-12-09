@@ -98,10 +98,16 @@
 
      // mymap_{chain_cnt,seed} return the values used to construct the
      // map.  They assume join is a current local join.  The values will
-     // be constant for the map lifetime.
+     // be constant for the map lifetime.  mymap_seed is the scalar
+     // constructor seed; it is not a valid argument to mymap_key_hash.
+     // mymap_hash_seed returns the prepared hash state derived from it
+     // (pass this to mymap_key_hash) and mymap_seed32 its fixed-32
+     // member (for direct fd_hash32 use).
 
-     ulong mymap_chain_cnt( mymap_t const * join );
-     ulong mymap_seed     ( mymap_t const * join );
+     ulong                    mymap_chain_cnt( mymap_t const * join );
+     ulong                    mymap_seed     ( mymap_t const * join );
+     fd_hash_seed_t const *   mymap_hash_seed( mymap_t const * join );
+     fd_hash32_seed_t const * mymap_seed32   ( mymap_t const * join );
 
      // mymap_ele_cnt returns the current number of elements in the map.
      // Requires MAP_COUNT.
@@ -116,14 +122,13 @@
      //
      // mymap_key_eq returns 1 if *k0 and *k1 are equal and 0 otherwise.
      //
-     // mymap_key_hash returns the hash of *key using the hash function
-     // seed.  Should ideally be a random mapping from MAP_KEY_T to
-     // ulong but this depends on what the user actually passed in for
-     // MAP_KEY_HASH.  The seed used by a particular instance of a map
-     // can be obtained above.
+     // mymap_key_hash hashes *key using borrowed prepared state from
+     // mymap_hash_seed( map ).  It never expands a scalar seed.  Should
+     // ideally be a random mapping from MAP_KEY_T to ulong, depending
+     // on what the user actually passed in for MAP_KEY_HASH.
 
      int   mymap_key_eq  ( ulong * k0,  ulong * k1 );
-     ulong mymap_key_hash( ulong * key, ulong seed );
+     ulong mymap_key_hash( ulong * key, void const * seed );
 
      // mymap_idx_insert inserts an element into the map.  The caller
      // promises the element is not currently in the map and that
@@ -331,17 +336,24 @@
 #define MAP_KEY_EQ(k0,k1) ((*(k0))==(*(k1)))
 #endif
 
+/* Hash macros borrow prepared state cached at construction.  Scalar
+   hashes may load its first word with FD_LOAD( ulong, seed ).  Public
+   constructors and seed() retain scalar seeds; key_hash() borrows
+   prepared state, e.g. from hash_seed(). */
+#include "../fd_hash.h"
+#define MAP_HASH_SEED(m) ((void const *)&(m)->hash_seed)
+
 /* MAP_KEY_HASH maps *key into ulong uniform pseudo randomly. */
 
 #ifndef MAP_KEY_HASH
-#define MAP_KEY_HASH(key,seed) fd_ulong_hash( (*(key)) ^ (seed) )
+#define MAP_KEY_HASH(key,seed) fd_ulong_hash( (*(key)) ^ FD_LOAD( ulong, (seed) ) )
 #endif
 
 /* MAP_MAGIC is the magic number to use for the structure to aid in
    persistent and or IPC usage. */
 
 #ifndef MAP_MAGIC
-#define MAP_MAGIC (0xf17eda2c37c3a900UL) /* firedancer cmap version 0 */
+#define MAP_MAGIC (0xf17eda2c37c3ab00UL ^ (FD_HASH32_HAS_AES<<8)) /* firedancer cmap version 2 */
 #endif
 
 /* 0 - local use only
@@ -402,11 +414,12 @@ struct MAP_(private) {
      chains?  We could do a faster remove by index then. */
 
   ulong magic;     /* == MAP_MAGIC */
-  ulong seed;      /* Hash seed, arbitrary */
+  ulong seed;      /* Scalar constructor seed */
   ulong chain_cnt; /* Number of chains, positive integer power-of-two */
 # if MAP_COUNT
   ulong ele_cnt;   /* Number of elements */
 # endif
+  fd_hash_seed_t hash_seed; /* Keep hot scalar metadata beside the fixed-32 cache. */
 
   /* MAP_IDX_T chain[ chain_cnt ] here */
 
@@ -450,7 +463,7 @@ MAP_(private_chain_const)( MAP_(private_t) const * map ) {
 
 FD_FN_PURE static inline ulong
 MAP_(private_chain_idx)( MAP_KEY_T const * key,
-                         ulong             seed,
+                         void const *      seed,
                          ulong             chain_cnt ) {
   return (MAP_KEY_HASH( (key), (seed) )) & (chain_cnt-1UL);
 }
@@ -498,6 +511,8 @@ MAP_(chain_cnt_est)( ulong ele_max_est ) {
 
 FD_FN_PURE static inline ulong MAP_(chain_cnt)( MAP_(t) const * join ) { return MAP_(private_const)( join )->chain_cnt; }
 FD_FN_PURE static inline ulong MAP_(seed)     ( MAP_(t) const * join ) { return MAP_(private_const)( join )->seed;      }
+FD_FN_PURE static inline fd_hash32_seed_t const * MAP_(seed32)( MAP_(t) const * join ) { return &MAP_(private_const)( join )->hash_seed.seed32; }
+FD_FN_PURE static inline fd_hash_seed_t const * MAP_(hash_seed)( MAP_(t) const * join ) { return &MAP_(private_const)( join )->hash_seed; }
 #if MAP_COUNT
 FD_FN_PURE static inline ulong MAP_(ele_cnt)  ( MAP_(t) const * join ) { return MAP_(private_const)( join )->ele_cnt;   }
 #endif
@@ -510,7 +525,8 @@ MAP_(key_eq)( MAP_KEY_T const * k0,
 
 FD_FN_PURE static inline ulong
 MAP_(key_hash)( MAP_KEY_T const * key,
-                ulong             seed ) {
+                void const *      seed ) {
+  (void)seed;
   return (MAP_KEY_HASH( (key), (seed) ));
 }
 
@@ -728,6 +744,7 @@ MAP_(new)( void * shmap,
   MAP_(private_t) * map = (MAP_(private_t) *)shmap;
 
   map->seed      = seed;
+  fd_hash_seed_init( &map->hash_seed, seed );
   map->chain_cnt = chain_cnt;
 # if MAP_COUNT
   map->ele_cnt   = 0UL;
@@ -825,7 +842,7 @@ MAP_(idx_query)( MAP_(t) *         join,
 
   /* Find the key */
 
-  MAP_IDX_T * head = MAP_(private_chain)( map ) + MAP_(private_chain_idx)( key, map->seed, map->chain_cnt );
+  MAP_IDX_T * head = MAP_(private_chain)( map ) + MAP_(private_chain_idx)( key, MAP_HASH_SEED(map), map->chain_cnt );
   MAP_IDX_T * cur  = head;
   for(;;) {
     ulong ele_idx = MAP_(private_unbox)( *cur );
@@ -863,7 +880,7 @@ MAP_(idx_insert)( MAP_(t) *   join,
 # endif
   MAP_(private_t) * map = MAP_(private)( join );
 
-  MAP_IDX_T * head = MAP_(private_chain)( map ) + MAP_(private_chain_idx)( &pool[ ele_idx ].MAP_KEY, map->seed, map->chain_cnt );
+  MAP_IDX_T * head = MAP_(private_chain)( map ) + MAP_(private_chain_idx)( &pool[ ele_idx ].MAP_KEY, MAP_HASH_SEED(map), map->chain_cnt );
 
 # if MAP_OPTIMIZE_RANDOM_ACCESS_REMOVAL
   if( FD_UNLIKELY( !MAP_(private_idx_is_null)( *head ) ) ) pool[ *head ].MAP_PREV = MAP_(private_box)( ele_idx );
@@ -890,7 +907,7 @@ MAP_(idx_remove)( MAP_(t) *         join,
 
   /* Find the key */
 
-  MAP_IDX_T * cur = MAP_(private_chain)( map ) + MAP_(private_chain_idx)( key, map->seed, map->chain_cnt );
+  MAP_IDX_T * cur = MAP_(private_chain)( map ) + MAP_(private_chain_idx)( key, MAP_HASH_SEED(map), map->chain_cnt );
   for(;;) {
     ulong ele_idx = MAP_(private_unbox)( *cur );
     if( FD_UNLIKELY( MAP_(private_idx_is_null)( ele_idx ) ) ) break; /* optimize for found (it is remove after all) */
@@ -924,7 +941,7 @@ MAP_(idx_remove_fast)( MAP_(t) *   join,
   if( FD_UNLIKELY( !MAP_(private_idx_is_null)( ele->MAP_NEXT ) ) )          pool[ ele->MAP_NEXT ].MAP_PREV = ele->MAP_PREV;
 
   if( FD_UNLIKELY( !MAP_(private_idx_is_null)( ele->MAP_PREV ) ) )          pool[ ele->MAP_PREV ].MAP_NEXT = ele->MAP_NEXT;
-  else { MAP_(private_chain)( map )[ MAP_(private_chain_idx)( &ele->MAP_KEY, map->seed, map->chain_cnt ) ] = ele->MAP_NEXT; }
+  else { MAP_(private_chain)( map )[ MAP_(private_chain_idx)( &ele->MAP_KEY, MAP_HASH_SEED(map), map->chain_cnt ) ] = ele->MAP_NEXT; }
 
 #if MAP_COUNT
   map->ele_cnt--;
@@ -949,7 +966,7 @@ MAP_(idx_query_const)( MAP_(t) const *   join,
 
   /* Find the key */
 
-  MAP_IDX_T const * cur = MAP_(private_chain_const)( map ) + MAP_(private_chain_idx)( key, map->seed, map->chain_cnt );
+  MAP_IDX_T const * cur = MAP_(private_chain_const)( map ) + MAP_(private_chain_idx)( key, MAP_HASH_SEED(map), map->chain_cnt );
   for(;;) {
     ulong ele_idx = MAP_(private_unbox)( *cur );
     if( FD_UNLIKELY( MAP_(private_idx_is_null)( ele_idx ) ) ) break; /* optimize for found */
@@ -1007,7 +1024,7 @@ MAP_(verify)( MAP_(t) const *   join,
 
   MAP_TEST( map->magic==MAP_MAGIC );
 
-  ulong seed = map->seed;
+  void const * seed = MAP_HASH_SEED(map);
   /* seed is arbitrary */
 
   ulong chain_cnt = map->chain_cnt;
@@ -1133,6 +1150,7 @@ FD_PROTOTYPES_END
 #undef MAP_IMPL_STYLE
 #undef MAP_MAGIC
 #undef MAP_KEY_HASH
+#undef MAP_HASH_SEED
 #undef MAP_KEY_EQ
 #undef MAP_NEXT
 #undef MAP_PREV

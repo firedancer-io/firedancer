@@ -3,8 +3,9 @@
 
 #include "../runtime/sysvar/fd_sysvar_base.h"
 #include "../accdb/fd_accdb.h"
+#include "../../util/fd_hash.h"
 
-#define FD_STAKE_DELEGATIONS_MAGIC (0xF17EDA2CE757A3E1) /* FIREDANCER STAKE V1 */
+#define FD_STAKE_DELEGATIONS_MAGIC (0xF17EDA2CE757A3E5UL ^ (FD_HASH32_HAS_AES<<8)) /* V5 */
 
 /* fd_stake_delegations_t is a cache of stake accounts mapping the
    pubkey of the stake account to various information including

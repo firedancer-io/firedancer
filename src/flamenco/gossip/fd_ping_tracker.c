@@ -1,5 +1,5 @@
 #include "fd_ping_tracker.h"
-#include "../../util/fd_hash32.h"
+#include "../../util/fd_hash.h"
 
 #include "../../ballet/sha256/fd_sha256.h"
 #include "../../ballet/chacha/fd_chacha_rng.h"
@@ -107,7 +107,7 @@ typedef struct fd_ping_peer fd_ping_peer_t;
 #define MAP_IDX_T ulong
 #define MAP_NEXT  map_next
 #define MAP_PREV  map_prev
-#define MAP_KEY_HASH(k,s) fd_hash32( (k)->pubkey.b, (s)^(ulong)(k)->address.l )
+#define MAP_KEY_HASH(k,s) fd_hash_tagged( (s), (k)->pubkey.b, (ulong)(k)->address.l )
 #define MAP_KEY_EQ(k0,k1) (!memcmp((k0)->pubkey.b, (k1)->pubkey.b, 32UL) && (k0)->address.l==(k1)->address.l)
 #define MAP_OPTIMIZE_RANDOM_ACCESS_REMOVAL 1
 #include "../../util/tmpl/fd_map_chain.c"

@@ -280,7 +280,7 @@ test_shared_forks( ulong max_stake_accounts ) {
       for( ulong k=1UL; k<4UL; k++ ) {
         do {
           keys[ f ][ k ] = (fd_pubkey_t){ .ul = { 42UL, 17UL, 99UL, candidate++ } };
-        } while( fd_hash32( keys[ f ][ k ].uc, 9UL^(ulong)forks[ f ] ) & (bucket_cnt-1UL) );
+        } while( fd_hash_tagged( delta_map_hash_seed( get_delta_map( stake_delegations ) ), keys[ f ][ k ].uc, (ulong)forks[ f ] ) & (bucket_cnt-1UL) );
       }
       for( ulong pass=0UL; pass<3UL; pass++ ) {
         for( ulong k=0UL; k<4UL; k++ ) {
@@ -329,7 +329,7 @@ test_shared_forks( ulong max_stake_accounts ) {
         if( k ) {
           do {
             keys[ f ][ k ] = (fd_pubkey_t){ .ul = { 42UL, 17UL, 99UL, candidate++ } };
-          } while( fd_hash32( keys[ f ][ k ].uc, 9UL^(ulong)forks[ f ] ) & (bucket_cnt-1UL) );
+          } while( fd_hash_tagged( delta_map_hash_seed( get_delta_map( stake_delegations ) ), keys[ f ][ k ].uc, (ulong)forks[ f ] ) & (bucket_cnt-1UL) );
         }
         fd_stake_delegations_fork_update( stake_delegations, forks[ f ], 0UL, &keys[ f ][ k ], &vote_key, stakes[ f ]+k, ULONG_MAX, ULONG_MAX, stakes[ f ]+k, TEST_STAKE_DELEGATION_LAMPORTS, TEST_STAKE_DELEGATION_ACC_DLEN );
       }
@@ -495,7 +495,7 @@ test_disk_delta_links( void ) {
       for( ulong f=0UL; f<3UL; f++ ) {
         do {
           keys[ f ][ j ] = (fd_pubkey_t){ .ul = { candidate++, 37UL } };
-        } while( (fd_hash32( keys[ f ][ j ].uc, 19UL^(ulong)forks[ f ] ) & (stake_delegations->disk_bucket_cnt_-1UL))!=stake_delegations->disk_bucket_cnt_-1UL );
+        } while( (fd_hash_tagged( delta_map_hash_seed( get_delta_map( stake_delegations ) ), keys[ f ][ j ].uc, (ulong)forks[ f ] ) & (stake_delegations->disk_bucket_cnt_-1UL))!=stake_delegations->disk_bucket_cnt_-1UL );
         stakes[ f ][ j ] = 100UL+10UL*f+j;
         fd_stake_delegations_fork_update( stake_delegations, forks[ f ], 0UL, &keys[ f ][ j ], &vote_key, stakes[ f ][ j ], ULONG_MAX, ULONG_MAX, j, TEST_STAKE_DELEGATION_LAMPORTS, TEST_STAKE_DELEGATION_ACC_DLEN );
       }

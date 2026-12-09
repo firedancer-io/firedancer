@@ -297,7 +297,7 @@ after_frag( fd_verify_ctx_t *   ctx,
      identical bundles. */
   ulong dedup_tag = 0UL;
   if( FD_LIKELY( !bundle_id ) ) {
-    dedup_tag = fd_hash( ctx->hashmap_seed, fd_txn_m_payload( txnm )+txnt->signature_off, 64UL );
+    dedup_tag = fd_hash( &ctx->hash_seed, fd_txn_m_payload( txnm )+txnt->signature_off, 64UL );
     int ha_dup;
     FD_FN_UNUSED ulong tcache_map_idx = 0;
     FD_TCACHE_QUERY( ha_dup, tcache_map_idx, ctx->tcache_map, ctx->tcache_map_cnt, dedup_tag );
@@ -317,6 +317,7 @@ privileged_init( fd_topo_t const *      topo,
   FD_SCRATCH_ALLOC_INIT( l, scratch );
   fd_verify_ctx_t * ctx = FD_SCRATCH_ALLOC_APPEND( l, alignof( fd_verify_ctx_t ), sizeof( fd_verify_ctx_t ) );
   FD_TEST( fd_rng_secure( &ctx->hashmap_seed, 8U ) );
+  fd_hash_seed_init( &ctx->hash_seed, ctx->hashmap_seed );
 }
 
 static void

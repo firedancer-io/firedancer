@@ -2,11 +2,12 @@
 #define HEADER_fd_src_flamenco_accdb_fd_accdb_shmem_h
 
 #include "fd_accdb_cache.h"
+#include "../../util/fd_hash32.h"
 #include <stddef.h> /* offsetof */
 
 #define FD_ACCDB_SHMEM_ALIGN (128UL)
 
-#define FD_ACCDB_SHMEM_MAGIC (0xF17EDA2CE7ACCDB0UL) /* FIREDANCE ACCDB V0 */
+#define FD_ACCDB_SHMEM_MAGIC (0xF17EDA2CE7ACCDB1UL ^ (FD_HASH32_HAS_AES<<8)) /* V1 */
 
 /* Accounts are written to a tiered partition layout.  Layer 0 is the
    hot write head used by acquire/release (execution).  Layers 1..N-1

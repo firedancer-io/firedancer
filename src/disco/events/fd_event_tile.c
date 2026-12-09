@@ -546,7 +546,7 @@ privileged_init( fd_topo_t const *      topo,
   if( FD_UNLIKELY( 36UL!=read( boot_id_fd, _boot_id, 36UL ) ) ) FD_LOG_ERR(( "read(/proc/sys/kernel/random/boot_id) failed (%d-%s)", errno, fd_io_strerror( errno ) ));
   if( FD_UNLIKELY( -1==close( boot_id_fd ) ) ) FD_LOG_ERR(( "close(/proc/sys/kernel/random/boot_id) failed (%d-%s)", errno, fd_io_strerror( errno ) ));
 
-  ctx->boot_id = fd_hash( FD_EVENT_ID_SEED, _boot_id, 36UL );
+  ctx->boot_id = fd_hash_legacy( FD_EVENT_ID_SEED, _boot_id, 36UL );
 
   char _machine_id[ 32 ];
   int machine_id_fd = open( "/etc/machine-id", O_RDONLY );
@@ -554,7 +554,7 @@ privileged_init( fd_topo_t const *      topo,
   if( FD_UNLIKELY( 32UL!=read( machine_id_fd, _machine_id, 32UL ) ) ) FD_LOG_ERR(( "read(/etc/machine-id) failed (%d-%s)", errno, fd_io_strerror( errno ) ));
   if( FD_UNLIKELY( -1==close( machine_id_fd ) ) ) FD_LOG_ERR(( "close(/etc/machine-id) failed (%d-%s)", errno, fd_io_strerror( errno ) ));
 
-  ctx->machine_id = fd_hash( FD_EVENT_ID_SEED, _machine_id, 32UL );
+  ctx->machine_id = fd_hash_legacy( FD_EVENT_ID_SEED, _machine_id, 32UL );
 
   if( FD_UNLIKELY( !fd_netdb_open_fds( ctx->netdb_fds ) ) ) {
     FD_LOG_ERR(( "fd_netdb_open_fds failed" ));

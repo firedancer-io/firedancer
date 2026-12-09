@@ -31,11 +31,12 @@
 
 #include "fd_gossip_message.h"
 #include "../../util/net/fd_net_headers.h"
+#include "../../util/fd_hash.h"
 #include "../../disco/metrics/generated/fd_metrics_enums.h"
 
 #define FD_PING_TRACKER_ALIGN (128UL)
 
-#define FD_PING_TRACKER_MAGIC (0xF17EDA2CE0113100) /* FIREDANCE PINGT V0 */
+#define FD_PING_TRACKER_MAGIC (0xF17EDA2CE0113101UL ^ (FD_HASH32_HAS_AES<<8)) /* V1 */
 
 #define FD_PING_TRACKER_MAX (65536UL)
 

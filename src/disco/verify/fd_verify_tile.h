@@ -6,6 +6,7 @@
    invalid signatures are filtered out of the frag stream. */
 
 #include "../topo/fd_topo.h"
+#include "../../util/fd_hash.h"
 #include "../../ballet/txn/fd_txn.h"
 #include "../../ballet/ed25519/fd_ed25519_verifier.h"
 #include "../metrics/generated/fd_metrics_enums.h"
@@ -109,6 +110,7 @@ typedef struct {
   fd_verify_out_ctx_t out[ FD_VERIFY_OUT_MAX ];
 
   ulong       hashmap_seed;
+  fd_hash_seed_t hash_seed;
   ulong       dedup_route_seed;
 
   struct {

@@ -77,7 +77,7 @@ fd_solfuzz_pb_elf_loader_run( fd_solfuzz_runner_t * runner,
   /**** Capture effects ****/
 
   effects->err_code    = FD_SBPF_ELF_SUCCESS;
-  effects->rodata_hash = fd_hash( 0UL, prog->rodata, prog->rodata_sz );
+  effects->rodata_hash = fd_hash_legacy( 0UL, prog->rodata, prog->rodata_sz );
   effects->text_cnt    = prog->info.text_cnt;
   effects->text_off    = fd_sbpf_enable_stricter_elf_headers_enabled( prog->info.sbpf_version ) ? 0UL : prog->info.text_off;
   effects->entry_pc    = prog->entry_pc;
@@ -107,7 +107,7 @@ fd_solfuzz_pb_elf_loader_run( fd_solfuzz_runner_t * runner,
   sort_ulong_inplace( tmp_out_calldests, out_calldests_cnt );
 
   /* Compute calldests hash */
-  effects->calldests_hash = fd_hash( 0UL, tmp_out_calldests, sizeof(ulong) * out_calldests_cnt );
+  effects->calldests_hash = fd_hash_legacy( 0UL, tmp_out_calldests, sizeof(ulong) * out_calldests_cnt );
 
   *output = effects;
   return FD_SCRATCH_ALLOC_FINI( l, 1UL ) - (ulong)output_buf;

@@ -34,7 +34,7 @@ typedef struct fd_dump_account_key fd_dump_account_t;
 #define MAP_KEY_EQUAL(k0,k1)  fd_pubkey_eq( &(k0), &(k1) )
 #define MAP_KEY_EQUAL_IS_SLOW (0)
 #define MAP_MEMOIZE           (0)
-#define MAP_KEY_HASH(key)     ((uint)fd_hash32( (key).uc, 0UL ))
+#define MAP_KEY_HASH(key)     ((uint)fd_hash32_legacy( (key).uc, 0UL ))
 #include "../../../util/tmpl/fd_map.c"
 
 struct fd_dump_account_key_set {

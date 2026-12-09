@@ -43,7 +43,7 @@ FD_STATIC_ASSERT( FD_SHMEM_JOIN_MAX < FD_SHMEM_PRIVATE_MAP_SLOT_CNT, increase_lg
 #define MAP_KEY_INVAL(k)      (!((k).cstr[0]))
 #define MAP_KEY_EQUAL(k0,k1)  (!memcmp( (k0).cstr, (k1).cstr, FD_SHMEM_NAME_MAX ))
 #define MAP_KEY_EQUAL_IS_SLOW (1)
-#define MAP_KEY_HASH(k)       ((uint)fd_hash( 0UL, (k).cstr, FD_SHMEM_NAME_MAX ))
+#define MAP_KEY_HASH(k)       ((uint)fd_hash_legacy( 0UL, (k).cstr, FD_SHMEM_NAME_MAX ))
 #include "../tmpl/fd_map.c"
 
 /* fd_shmem_private_map_query_by_{join,addr} are some extra

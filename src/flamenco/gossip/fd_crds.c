@@ -3,7 +3,7 @@
 #include "fd_active_set.h"
 #include "fd_gossip_hset.h"
 #include "../../ballet/sha256/fd_sha256.h"
-#include "../../util/fd_hash32.h" /* for fd_hash32, which we use for CRDS eviction */
+#include "../../util/fd_hash.h" /* CRDS lookup and eviction hashes */
 
 #include <string.h>
 
@@ -274,7 +274,7 @@ FD_STATIC_ASSERT( sizeof(fd_crds_entry_t)==1384UL, crds_entry_footprint );
 
 static inline ulong
 lookup_hash( fd_crds_key_t const * key,
-             ulong                 seed ) {
+             fd_hash_seed_t const * seed ) {
   ulong hash_fn = ((ulong)key->tag)<<16;
   switch( key->tag ) {
   case FD_GOSSIP_VALUE_VOTE:
@@ -289,7 +289,7 @@ lookup_hash( fd_crds_key_t const * key,
   default:
     break;
   }
-  return fd_hash32( key->pubkey, seed^hash_fn );
+  return fd_hash_tagged( seed, key->pubkey, hash_fn );
 }
 
 static inline int

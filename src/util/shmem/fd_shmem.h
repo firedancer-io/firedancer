@@ -78,7 +78,7 @@ struct fd_shmem_join_info {
   ulong  page_cnt; /* Number of pages in the region.  Will be non-zero, page_sz*page_cnt will not overflow */
   int    mode;     /* Will be in FD_SHMEM_JOIN_MODE_{READ_ONLY,READ_WRITE}.  Attempting to execute and (if read-only) write in the
                       shmem region will fault the thread group. */
-  uint   hash;     /* Will be (uint)fd_hash( 0UL, name, FD_SHMEM_NAME_MAX ) */
+  uint   hash;     /* (uint)fd_hash_legacy( 0UL, name, FD_SHMEM_NAME_MAX ) */
   union {
     char                   name[ FD_SHMEM_NAME_MAX ]; /* cstr with the region name at join time (guaranteed '\0' terminated) */
     fd_shmem_private_key_t key;                       /* For easy interoperability tmpl/fd_map.h */

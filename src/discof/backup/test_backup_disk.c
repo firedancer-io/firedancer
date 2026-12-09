@@ -499,12 +499,12 @@ main( int     argc,
     .acc_map         = acc_map,
     .acc_pool        = acc_pool,
     .max_accounts    = MAX_ACCOUNTS,
-    .seed            = 0x1234abcdUL,
     .chain_mask      = (uint)( CHAIN_CNT-1UL ),
     .epoch_slot      = &epoch_slot,
     .epoch           = &epoch,
     .root_generation = ROOT_GEN
   };
+  fd_hash32_seed_init( &parse->idx.seed32, 0x1234abcdUL );
 
   test_single_hop();
   test_multi_hop();

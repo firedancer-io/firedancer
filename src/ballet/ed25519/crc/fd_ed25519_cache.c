@@ -3,6 +3,10 @@
 #include "fd_ed25519_crc.h"
 #include "fd_ed25519_crc_impl.h"
 #include "fd_ed25519_crc_r_canon.h"
+#include "../../../util/fd_hash32.h"
+
+/* Include the prepared hash-state layout and backend in the cache cookie. */
+#define FD_ED25519_HASH_CACHE_MAGIC (FD_ED25519_CRC_CACHE_MAGIC ^ 0x6861736833320001UL ^ (FD_HASH32_HAS_AES<<8))
 
 /* The cache of split tables of -A per public key: 4-way set associative, least recently used
    replacement, keyed by the 32-byte encoding. A key is inserted when a signature by it verifies
@@ -20,7 +24,7 @@ struct __attribute__((aligned(FD_ED25519_CACHE_ALIGN))) fd_ed25519_cache {
   ulong magic;
   ulong set_cnt;    /* power of 2 */
   ulong filter_cnt; /* power of 2 */
-  ulong seed;
+  fd_hash32_seed_t seed32;
   ulong tick;       /* incremented on every lookup and insert */
   ulong credit;     /* table builds are paid for with credits */
   ulong hit_cnt;
@@ -69,11 +73,12 @@ fd_ed25519_cache_new( void * mem,
   void *               tbl   = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_ed25519_crc_tbl_t), ent_cnt*FD_ED25519_CRC_TBL_CNT*sizeof(fd_ed25519_crc_tbl_t) );
   memset( set, 0, set_cnt*sizeof(fd_ed25519_cache_set_t) );
   memset( filt, 0, filter_cnt*sizeof(ulong) );
-  cache->set_cnt = set_cnt; cache->filter_cnt = filter_cnt; cache->seed = seed; cache->tick = 0UL; cache->credit = FD_ED25519_CRC_CACHE_CREDIT_MAX;
+  cache->set_cnt = set_cnt; cache->filter_cnt = filter_cnt; cache->tick = 0UL; cache->credit = FD_ED25519_CRC_CACHE_CREDIT_MAX;
+  fd_hash32_seed_init( &cache->seed32, seed );
   cache->hit_cnt = 0UL; cache->miss_cnt = 0UL; cache->insert_cnt = 0UL;
   cache->set = (fd_ed25519_cache_set_t *)set; cache->filter = filt; cache->tbl = (fd_ed25519_crc_tbl_t *)tbl;
   FD_COMPILER_MFENCE();
-  cache->magic = FD_ED25519_CRC_CACHE_MAGIC;
+  cache->magic = FD_ED25519_HASH_CACHE_MAGIC;
   FD_COMPILER_MFENCE();
   return mem;
 }
@@ -82,7 +87,7 @@ fd_ed25519_cache_t *
 fd_ed25519_cache_join( void * shcache ) {
   fd_ed25519_cache_t * cache = (fd_ed25519_cache_t *)shcache;
   if( FD_UNLIKELY( !cache ) ) { FD_LOG_WARNING(( "NULL shcache" )); return NULL; }
-  if( FD_UNLIKELY( cache->magic!=FD_ED25519_CRC_CACHE_MAGIC ) ) { FD_LOG_WARNING(( "bad magic" )); return NULL; }
+  if( FD_UNLIKELY( cache->magic!=FD_ED25519_HASH_CACHE_MAGIC ) ) { FD_LOG_WARNING(( "bad magic" )); return NULL; }
   return cache;
 }
 
@@ -95,7 +100,7 @@ void *
 fd_ed25519_cache_delete( void * shcache ) {
   fd_ed25519_cache_t * cache = (fd_ed25519_cache_t *)shcache;
   if( FD_UNLIKELY( !cache ) ) { FD_LOG_WARNING(( "NULL shcache" )); return NULL; }
-  if( FD_UNLIKELY( cache->magic!=FD_ED25519_CRC_CACHE_MAGIC ) ) { FD_LOG_WARNING(( "bad magic" )); return NULL; }
+  if( FD_UNLIKELY( cache->magic!=FD_ED25519_HASH_CACHE_MAGIC ) ) { FD_LOG_WARNING(( "bad magic" )); return NULL; }
   FD_COMPILER_MFENCE();
   cache->magic = 0UL;
   FD_COMPILER_MFENCE();
@@ -125,7 +130,7 @@ fd_ed25519_cache_ent_t const *
 fd_ed25519_cache_query( fd_ed25519_cache_t * cache,
                         uchar const public_key[ 32 ],
                         ulong * _h ) {
-  ulong h = fd_hash( cache->seed, public_key, 32UL );
+  ulong h = fd_hash32( public_key, &cache->seed32 );
   ulong idx = h & (cache->set_cnt-1UL);
   *_h = h;
   fd_ed25519_cache_set_t * set = cache->set + idx;

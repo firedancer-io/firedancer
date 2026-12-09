@@ -616,10 +616,10 @@ fd_topob_finish( fd_topo_t *                topo,
   ulong layout_hash = 0UL;
   for( ulong i=0UL; i<topo->obj_cnt; i++ ) {
     fd_topo_obj_t const * obj = &topo->objs[ i ];
-    layout_hash = fd_hash( layout_hash, obj->name, strlen( obj->name ) );
-    layout_hash = fd_hash( layout_hash, topo->workspaces[ obj->wksp_id ].name, strlen( topo->workspaces[ obj->wksp_id ].name ) );
-    layout_hash = fd_hash( layout_hash, &obj->offset, sizeof(obj->offset) );
-    layout_hash = fd_hash( layout_hash, &obj->footprint, sizeof(obj->footprint) );
+    layout_hash = fd_hash_legacy( layout_hash, obj->name, strlen( obj->name ) );
+    layout_hash = fd_hash_legacy( layout_hash, topo->workspaces[ obj->wksp_id ].name, strlen( topo->workspaces[ obj->wksp_id ].name ) );
+    layout_hash = fd_hash_legacy( layout_hash, &obj->offset, sizeof(obj->offset) );
+    layout_hash = fd_hash_legacy( layout_hash, &obj->footprint, sizeof(obj->footprint) );
   }
   topo->layout_hash = layout_hash;
 

@@ -4,12 +4,24 @@ $(call make-lib,fd_util_extra)
 # util only the ctl tools and tests link
 $(call make-lib,fd_util_test)
 $(call add-hdrs,fd_util_base.h fd_util.h)
-$(call add-hdrs,fd_hash32.h)
-$(call add-objs,fd_hash fd_util,fd_util)
+$(call add-hdrs,fd_hash.h fd_hash32.h)
+$(call add-objs,fd_hash fd_hash32 fd_hash_legacy fd_util,fd_util)
 $(call add-hdrs,fd_version.h)
 $(call add-objs,fd_version,fd_util)
 $(call make-unit-test,test_util,test_util,fd_util)
 $(call run-unit-test,test_util)
+
+ifdef FD_HAS_HOSTED
+$(call make-unit-test,test_hash32,test_hash32,fd_util)
+$(call run-unit-test,test_hash32)
+$(call make-unit-test,test_hash_general,test_hash_general,fd_util)
+$(call run-unit-test,test_hash_general)
+$(call make-unit-test,bench_hash_general,bench_hash_general,fd_util)
+$(call make-unit-test,bench_hash_memcpy,bench_hash_memcpy,fd_util)
+$(call make-fuzz-test,fuzz_hash,fuzz_hash,fd_util)
+$(call make-unit-test,bench_hash32,bench_hash32,fd_util)
+$(call make-fuzz-test,fuzz_hash32,fuzz_hash32,fd_util)
+endif
 
 ifndef FD_HAS_UBSAN
 # The point of test_util_base is to diagnose compatibility of the build
@@ -19,9 +31,6 @@ ifndef FD_HAS_UBSAN
 # don't bother building it if FD_HAS_UBSAN is defined.
 $(call make-unit-test,test_util_base,test_util_base,fd_util)
 $(call run-unit-test,test_util_base)
-ifdef FD_HAS_HOSTED
-$(call make-fuzz-test,fuzz_hash,fuzz_hash,fd_util)
-endif
 endif
 
 include src/app/firedancer/version.mk

@@ -340,7 +340,7 @@ fd_accdb_shmem_new( void * shmem,
 
   fd_memset( _delta_map, 0xFF, delta_chain_cnt*sizeof(uint) );
 
-  accdb->seed = seed;
+  fd_hash32_seed_init( &accdb->seed32, seed );
   accdb->root_fork_id = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
   accdb->generation = 0U;
 
@@ -405,7 +405,7 @@ fd_accdb_shmem_new( void * shmem,
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) accdb->cache_region_off[ c ] = (ulong)_cache_regions[ c ] - (ulong)shmem;
   fd_accdb_shmem_cache_alloc_reset( accdb );
 
-  accdb->delta.seed       = seed+1UL;
+  fd_hash32_seed_init( &accdb->delta.seed32, seed+1UL );
   accdb->delta.chain_off  = (ulong)_delta_map - (ulong)shmem;
   accdb->delta.chain_cnt  = (uint)delta_chain_cnt;
   accdb->delta.chain_mask = (uint)delta_chain_cnt - 1U;

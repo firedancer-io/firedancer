@@ -29,7 +29,7 @@
 /* fd_progcache_shmem_t is the top-level shared memory data structure
    of the progcache. */
 
-#define FD_PROGCACHE_SHMEM_MAGIC (0xf17eda2ce7fc2c04UL)
+#define FD_PROGCACHE_SHMEM_MAGIC (0xf17eda2ce7fc2c06UL ^ (FD_HASH32_HAS_AES<<8))
 
 /* spill.lock serializes spilling, so the spad holds at most one CPI stack:
    FD_MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268 frames of
@@ -103,10 +103,10 @@ FD_STATIC_ASSERT( FD_PROGCACHE_SPAD_MAX<=UINT_MAX, "layout" );
 #define MAP_KEY_T             fd_progcache_rec_key_t
 #define MAP_KEY               pair
 #define MAP_KEY_EQ(k0,k1)     fd_progcache_rec_key_eq((k0),(k1))
-#define MAP_KEY_HASH(k0,seed) fd_progcache_rec_key_hash( &(k0)->prog, (seed) )
+#define MAP_KEY_HASH(k0,seed) fd_progcache_rec_key_hash( &(k0)->prog, FD_LOAD( ulong, (seed) ) )
 #define MAP_IDX_T             uint
 #define MAP_NEXT              map_next
-#define MAP_MAGIC             (0xf173da2ce77ecdb8UL)
+#define MAP_MAGIC             (0xf173da2ce77ecdd8UL ^ (FD_HASH32_HAS_AES<<8))
 #define MAP_IMPL_STYLE        1
 #include "../../util/tmpl/fd_map_chain_para.c"
 
@@ -161,7 +161,7 @@ struct __attribute__((aligned(64))) fd_progcache_txn {
 #define  MAP_KEY               xid
 #define  MAP_IDX_T             uint
 #define  MAP_NEXT              map_next
-#define  MAP_MAGIC             (0xf173da2ce77ecdb9UL)
+#define  MAP_MAGIC             (0xf173da2ce77ecdd9UL ^ (FD_HASH32_HAS_AES<<8))
 #define  MAP_IMPL_STYLE        1
 #include "../../util/tmpl/fd_map_chain.c"
 

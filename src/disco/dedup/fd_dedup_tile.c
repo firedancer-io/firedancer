@@ -1,5 +1,6 @@
 
 #include "../fd_txn_m.h"
+#include "../../util/fd_hash.h"
 #include <linux/futex.h>
 #include "generated/fd_dedup_tile_seccomp.h"
 
@@ -55,7 +56,7 @@ typedef struct {
   ulong       out_wmark;
   ulong       out_chunk;
 
-  ulong       hashmap_seed;
+  fd_hash_seed_t hash_seed;
   ulong       route_seed;
   ulong       route_cnt;
   ulong       route_idx;
@@ -132,7 +133,7 @@ during_frag( fd_dedup_ctx_t * ctx,
       fd_replay_txn_executed_t * txn_executed = fd_type_pun( src );
       if( FD_UNLIKELY( !txn_executed->is_committable ) ) return;
       if( FD_UNLIKELY( fd_verify_dedup_route( txn_executed->txn->payload, txn_executed->txn->payload_sz, ctx->route_seed, ctx->route_cnt )!=ctx->route_idx ) ) return;
-      ulong ha_dedup_tag = fd_hash( ctx->hashmap_seed, fd_txn_get_signatures( TXN(txn_executed->txn), txn_executed->txn->payload ), FD_TXN_SIGNATURE_SZ );
+      ulong ha_dedup_tag = fd_hash( &ctx->hash_seed, fd_txn_get_signatures( TXN(txn_executed->txn), txn_executed->txn->payload ), FD_TXN_SIGNATURE_SZ );
       int _is_dup;
       FD_TCACHE_INSERT( _is_dup, *ctx->tcache_sync, ctx->tcache_ring, ctx->tcache_depth, ctx->tcache_map, ctx->tcache_map_cnt, ha_dedup_tag );
       (void)_is_dup;
@@ -146,7 +147,7 @@ during_frag( fd_dedup_ctx_t * ctx,
       fd_txn_t const * txn = fd_txn_m_txn_t_const( txnm );
       if( FD_LIKELY( (ulong)((uchar const *)txn-src)+sizeof(fd_txn_t)<=sz &&
                      (ulong)txn->signature_off+FD_TXN_SIGNATURE_SZ<=txnm->payload_sz ) ) {
-        ctx->tag       = fd_hash( ctx->hashmap_seed, fd_txn_m_payload_const( txnm )+txn->signature_off, FD_TXN_SIGNATURE_SZ );
+        ctx->tag       = fd_hash( &ctx->hash_seed, fd_txn_m_payload_const( txnm )+txn->signature_off, FD_TXN_SIGNATURE_SZ );
         ctx->tag_ready = 1;
         __builtin_prefetch( ctx->tcache_map + fd_tcache_map_start( ctx->tag, ctx->tcache_map_cnt ), 1, 3 );
       }
@@ -195,7 +196,7 @@ after_frag( fd_dedup_ctx_t *    ctx,
   int is_dup = 0;
   if( FD_LIKELY( !txnm->block_engine.bundle_id ) ) {
     /* Compute fd_hash(signature) for dedup. */
-    ulong ha_dedup_tag = ctx->tag_ready ? ctx->tag : fd_hash( ctx->hashmap_seed, fd_txn_m_payload( txnm )+txn->signature_off, 64UL );
+    ulong ha_dedup_tag = ctx->tag_ready ? ctx->tag : fd_hash( &ctx->hash_seed, fd_txn_m_payload( txnm )+txn->signature_off, 64UL );
 
     FD_TCACHE_INSERT( is_dup, *ctx->tcache_sync, ctx->tcache_ring, ctx->tcache_depth, ctx->tcache_map, ctx->tcache_map_cnt, ha_dedup_tag );
 
@@ -243,7 +244,9 @@ privileged_init( fd_topo_t const *      topo,
 
   FD_SCRATCH_ALLOC_INIT( l, scratch );
   fd_dedup_ctx_t * ctx = FD_SCRATCH_ALLOC_APPEND( l, alignof( fd_dedup_ctx_t ), sizeof( fd_dedup_ctx_t ) );
-  FD_TEST( fd_rng_secure( &ctx->hashmap_seed, 8U ) );
+  ulong hashmap_seed;
+  FD_TEST( fd_rng_secure( &hashmap_seed, sizeof(hashmap_seed) ) );
+  fd_hash_seed_init( &ctx->hash_seed, hashmap_seed );
 }
 
 static void

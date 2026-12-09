@@ -47,7 +47,7 @@ fd_backup_cache_join( fd_backup_cache_t * backup,
     .acc_map      = _acc_map,
     .acc_pool     = _acc_pool_ele,
     .max_accounts = max_accounts,
-    .seed         = accdb->seed,
+    .seed32       = accdb->seed32,
     .chain_mask   = (uint)( chain_cnt-1UL ),
     .epoch_slot   = epoch_fseq,
     .epoch        = &accdb->epoch

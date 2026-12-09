@@ -1712,6 +1712,11 @@ add_replayable_block( fd_replay_tile_t * ctx,
   bank->lthash_mode   = FD_BANK_LTHASH_MODE_OOB_SKIP; /* as block start leaves it */
 
   fd_block_id_ele_t * ele = &ctx->block_id_arr[ bank->idx ];
+  /* A pruned bank slot can still be indexed under its previous key.
+     Unlink it before reuse, just as the real block-start path does. */
+  if( fd_block_id_map_ele_query( ctx->block_id_map, &ele->block_info, NULL, ctx->block_id_arr )==ele ) {
+    FD_TEST( fd_block_id_map_ele_remove( ctx->block_id_map, &ele->block_info, NULL, ctx->block_id_arr )==ele );
+  }
   ele->dmr           = *block_id;
   ele->block_info    = fd_block_id( slot, block_id->uc );
   ele->slot          = slot;

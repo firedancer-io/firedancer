@@ -65,6 +65,8 @@ static void
 test_fixed_seed_collisions_are_distributed( fd_pack_rebate_sum_t * sum ) {
 # define COLLISION_CNT (64UL)
   fd_acct_addr_t accts[ COLLISION_CNT ];
+  fd_hash32_seed_t seed32[1];
+  fd_hash32_seed_init( seed32, 132132UL );
 
   ulong acct_cnt = 0UL;
   for( ulong nonce=1UL; acct_cnt<COLLISION_CNT; nonce++ ) {
@@ -73,7 +75,7 @@ test_fixed_seed_collisions_are_distributed( fd_pack_rebate_sum_t * sum ) {
       ulong word = fd_ulong_hash( nonce+128UL*j );
       fd_memcpy( candidate.b+8UL*j, &word, sizeof(word) );
     }
-    if( FD_UNLIKELY( !(fd_hash32( candidate.b, 132132UL ) & 8191U) ) )
+    if( FD_UNLIKELY( !(fd_hash32( candidate.b, seed32 ) & 8191U) ) )
       accts[ acct_cnt++ ] = candidate;
   }
 

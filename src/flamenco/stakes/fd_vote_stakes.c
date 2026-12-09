@@ -12,7 +12,7 @@
 #include <errno.h>
 #include <unistd.h>
 
-#define FD_VOTE_STAKES_MAGIC           (0xF17EDA2CE7601E70UL) /* FIREDANCER VOTE STAKES V0 */
+#define FD_VOTE_STAKES_MAGIC           (0xF17EDA2CE7601E72UL ^ (FD_HASH32_HAS_AES<<8)) /* V2 */
 #define FD_VOTE_STAKES_EPOCH_CACHE_CNT (5UL) /* t-2..t-5 sets plus one so crossing into t+1 evicts t-6 */
 
 struct vacc {

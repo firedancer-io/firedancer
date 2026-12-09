@@ -3,14 +3,13 @@
 #include "fd_stakes.h"
 #include "../runtime/sysvar/fd_sysvar_stake_history.h"
 #include "../events/fd_event_runtime.h"
-#include "../../util/fd_hash32.h"
+#include "../../util/fd_hash.h"
 
 #include <errno.h>
 #include <unistd.h>
 
 struct fd_stake_delegations {
   ulong magic;
-  ulong seed_;
   ulong max_stake_accounts_;
 
   /* Root map + pool */
@@ -92,7 +91,7 @@ struct fd_stake_delegations {
 #define MAP_ELE_T              fd_stake_delegation_t
 #define MAP_KEY                key
 #define MAP_KEY_EQ(k0,k1)      ((k0)->fork_idx==(k1)->fork_idx && fd_pubkey_eq( &(k0)->stake_account, &(k1)->stake_account ))
-#define MAP_KEY_HASH(key,seed) (fd_hash32( (key)->stake_account.uc, (seed) ^ (ulong)(key)->fork_idx ))
+#define MAP_KEY_HASH(key,seed) (fd_hash_tagged( (seed), (key)->stake_account.uc, (ulong)(key)->fork_idx ))
 #define MAP_NEXT               next_
 #define MAP_IDX_T              uint
 #include "../../util/tmpl/fd_map_chain.c"
@@ -345,7 +344,7 @@ disk_root_find( fd_stake_delegations_t const * stake_delegations,
   ulong bucket_cnt = stake_delegations->disk_bucket_cnt_;
 
   /* Hash the stake account to its initial bucket. */
-  ulong bucket_idx = (ulong)fd_hash32( stake_account->uc, stake_delegations->seed_ ) & (bucket_cnt-1UL);
+  ulong bucket_idx = (ulong)root_map_key_hash( stake_account, root_map_hash_seed( get_root_map( stake_delegations ) ) ) & (bucket_cnt-1UL);
   ulong base       = 0UL;
   for( ulong probe=0UL; probe<bucket_cnt; probe++ ) {
     disk_bucket_t bucket;
@@ -397,8 +396,7 @@ disk_delta_find( fd_stake_delegations_t const * stake_delegations,
   query->bucket_idx   = ULONG_MAX;
   query->is_tombstone = 0;
   ulong bucket_cnt = stake_delegations->disk_bucket_cnt_;
-  ulong seed       = stake_delegations->seed_ ^ (ulong)fork_idx;
-  ulong bucket_idx = (ulong)fd_hash32( stake_account->uc, seed ) & (bucket_cnt-1UL);
+  ulong bucket_idx = fd_hash_tagged( delta_map_hash_seed( get_delta_map( stake_delegations ) ), stake_account->uc, (ulong)fork_idx ) & (bucket_cnt-1UL);
   ulong base       = disk_delta_bucket_off( stake_delegations );
   for( ulong probe=0UL; probe<bucket_cnt; probe++ ) {
     disk_bucket_t bucket;
@@ -780,7 +778,6 @@ fd_stake_delegations_new( void * mem,
     return NULL;
   }
 
-  stake_delegations->seed_                     = seed;
   stake_delegations->max_stake_accounts_       = max_stake_accounts;
   stake_delegations->pool_offset_              = (ulong)root_pool - (ulong)mem;
   stake_delegations->map_offset_               = (ulong)root_map - (ulong)mem;
