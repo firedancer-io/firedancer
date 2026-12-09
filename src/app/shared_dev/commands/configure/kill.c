@@ -28,15 +28,17 @@ cmdline( char * buf,
   FD_TEST( fd_cstr_printf_check( path, PATH_MAX, NULL, "/proc/%lu/cmdline", pid ) );
 
   FILE * fp = fopen( path, "r" );
-  if( FD_UNLIKELY( !fp && errno==ENOENT ) ) {
+  if( FD_UNLIKELY( !fp && (errno==ENOENT || errno==ESRCH) ) ) {
     buf[ 0 ] = '\0';
     return;
   }
   if( FD_UNLIKELY( !fp ) ) FD_LOG_ERR(( "error opening `/proc/%lu/cmdline` (%i-%s)", pid, errno, fd_io_strerror( errno ) ));
 
   ulong read = fread( buf, 1, len - 1, fp );
-  if( FD_UNLIKELY( ferror( fp ) ) ) FD_LOG_ERR(( "error reading `/proc/%lu/cmdline` (%i-%s)", pid, errno, fd_io_strerror( errno ) ));
+  int read_errno = ferror( fp ) ? errno : 0;
   if( FD_UNLIKELY( fclose( fp ) ) ) FD_LOG_ERR(( "error closing `/proc/%lu/cmdline` (%i-%s)", pid, errno, fd_io_strerror( errno ) ));
+  if( FD_UNLIKELY( read_errno==ESRCH ) ) read = 0UL;
+  else if( FD_UNLIKELY( read_errno ) ) FD_LOG_ERR(( "error reading `/proc/%lu/cmdline` (%i-%s)", pid, read_errno, fd_io_strerror( read_errno ) ));
 
   buf[ read ] = '\0';
 }
@@ -54,7 +56,7 @@ hugetlb_kib( ulong pid ) {
   FD_TEST( fd_cstr_printf_check( path, PATH_MAX, NULL, "/proc/%lu/status", pid ) );
 
   int fd = open( path, O_RDONLY|O_CLOEXEC );
-  if( FD_UNLIKELY( -1==fd && errno==ENOENT ) ) return 0UL;
+  if( FD_UNLIKELY( -1==fd && (errno==ENOENT || errno==ESRCH) ) ) return 0UL;
   if( FD_UNLIKELY( -1==fd ) ) FD_LOG_ERR(( "error opening `%s` (%i-%s)", path, errno, fd_io_strerror( errno ) ));
 
   /* status is small (~1.5 KiB); one read gets it all */
@@ -63,8 +65,10 @@ hugetlb_kib( ulong pid ) {
   do {
     sz = read( fd, buf, sizeof(buf)-1UL );
   }while( FD_UNLIKELY( -1L==sz && errno==EINTR ) );
-  if( FD_UNLIKELY( sz<0L ) ) FD_LOG_ERR(( "error reading `%s` (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+  int read_errno = errno;
   if( FD_UNLIKELY( -1==close( fd ) ) ) FD_LOG_ERR(( "error closing `%s` (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+  if( FD_UNLIKELY( sz<0L && read_errno==ESRCH ) ) return 0UL; /* exited since the open */
+  if( FD_UNLIKELY( sz<0L ) ) FD_LOG_ERR(( "error reading `%s` (%i-%s)", path, read_errno, fd_io_strerror( read_errno ) ));
   buf[ sz ] = '\0';
 
   char const * line = strstr( buf, "\nHugetlbPages:" );
@@ -169,7 +173,7 @@ check_hugepages( config_t const * config,
   char path[ PATH_MAX ];
   FD_TEST( fd_cstr_printf_check( path, PATH_MAX, NULL, "/proc/%lu/maps", pid ) );
   FILE * fp = fopen( path, "r" );
-  if( FD_UNLIKELY( !fp && errno==ENOENT ) ) return KILL_NO;
+  if( FD_UNLIKELY( !fp && (errno==ENOENT || errno==ESRCH) ) ) return KILL_NO;
   else if( FD_UNLIKELY( !fp && errno==EACCES ) ) return KILL_CANT_INSPECT; /* unprivileged check; hugetlb user needs root inspection */
   else if( FD_UNLIKELY( !fp ) ) FD_LOG_ERR(( "error opening `%s` (%i-%s)", path, errno, fd_io_strerror( errno ) ));
 
@@ -185,10 +189,11 @@ check_hugepages( config_t const * config,
 
     if( FD_UNLIKELY( strstr( line, "anon_hugepage" ) || strstr( line, "memfd:" ) ) ) maybe_huge = 1;
   }
-  if( FD_UNLIKELY( ferror( fp ) ) )
-    FD_LOG_ERR(( "error reading `%s` (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+  int read_errno = ferror( fp ) ? errno : 0;
   if( FD_LIKELY( fclose( fp ) ) )
     FD_LOG_ERR(( "error closing `%s` (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+  if( FD_UNLIKELY( read_errno==ESRCH ) ) return KILL_NO;
+  if( FD_UNLIKELY( read_errno ) ) FD_LOG_ERR(( "error reading `%s` (%i-%s)", path, read_errno, fd_io_strerror( read_errno ) ));
 
   if( FD_UNLIKELY( result ) ) return result;
 
@@ -198,7 +203,7 @@ check_hugepages( config_t const * config,
 
   FD_TEST( fd_cstr_printf_check( path, PATH_MAX, NULL, "/proc/%lu/numa_maps", pid ) );
   fp = fopen( path, "r" );
-  if( FD_UNLIKELY( !fp && errno==ENOENT ) ) return KILL_NO;
+  if( FD_UNLIKELY( !fp && (errno==ENOENT || errno==ESRCH) ) ) return KILL_NO;
   else if( FD_UNLIKELY( !fp ) ) FD_LOG_ERR(( "error opening `%s` (%i-%s)", path, errno, fd_io_strerror( errno ) ));
 
   while( FD_LIKELY( fgets( line, 4096, fp ) ) ) {
@@ -208,10 +213,12 @@ check_hugepages( config_t const * config,
       break;
     }
   }
-  if( FD_UNLIKELY( ferror( fp ) ) )
-    FD_LOG_ERR(( "error reading `%s` (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+  read_errno = ferror( fp ) ? errno : 0;
   if( FD_LIKELY( fclose( fp ) ) )
     FD_LOG_ERR(( "error closing `%s` (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+  if( FD_UNLIKELY( read_errno==ESRCH ) ) return KILL_NO; /* exited mid-read */
+  if( FD_UNLIKELY( read_errno ) )
+    FD_LOG_ERR(( "error reading `%s` (%i-%s)", path, read_errno, fd_io_strerror( read_errno ) ));
 
   return result;
 }
