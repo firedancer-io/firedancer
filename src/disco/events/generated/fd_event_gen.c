@@ -514,6 +514,7 @@ fd_event_snapshot_created_serialize( fd_circq_t *                        circq,
   if( msg->start_time ) ok &= !!fd_pb_push_uint64( encoder, 28U, (ulong)msg->start_time );
   if( msg->accounts_start_time ) ok &= !!fd_pb_push_uint64( encoder, 29U, (ulong)msg->accounts_start_time );
   if( msg->end_time ) ok &= !!fd_pb_push_uint64( encoder, 30U, (ulong)msg->end_time );
+  if( msg->duration_sort_nanos ) ok &= !!fd_pb_push_uint64( encoder, 31U, (ulong)msg->duration_sort_nanos );
   ok &= !!fd_pb_submsg_close( encoder );
   ok &= !!fd_pb_submsg_close( encoder );
   FD_TEST( ok );

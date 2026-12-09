@@ -113,6 +113,7 @@
                 "b15": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "[10000000000, inf) nanos" },
                 "sum": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Sum of samples (nanos)" }
             }
-        }
+        },
+        "sort_duration_nanos":        { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Cumulative time spent sorting accounts before compression" }
     }
 }

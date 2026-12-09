@@ -4693,7 +4693,7 @@ static fd_metrics_sample_field_t const fields_snapmk[ 85 ] = {
   { FD_METRICS_GAUGE_SNAPMK_DISK_ALLOCATED_BYTES_OFF, 40U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
 };
 
-static fd_metrics_sample_field_t const fields_snapzp[ 63 ] = {
+static fd_metrics_sample_field_t const fields_snapzp[ 64 ] = {
   { FD_METRICS_GAUGE_TILE_PID_OFF, 8U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_GAUGE_TILE_TID_OFF, 9U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_GAUGE_TILE_LAST_CPU_INDEX_OFF, 10U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
@@ -4757,6 +4757,7 @@ static fd_metrics_sample_field_t const fields_snapzp[ 63 ] = {
   { 0, 0U, FD_METRICS_SAMPLE_CLOSE, NULL, 0UL },
   { FD_METRICS_COUNTER_SNAPZP_COMPRESS_DURATION_NANOS_OFF, 29U, FD_METRICS_SAMPLE_NS, NULL, 0UL },
   { FD_METRICS_COUNTER_SNAPZP_CACHE_READ_TORN_OFF, 30U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
+  { FD_METRICS_COUNTER_SNAPZP_SORT_DURATION_NANOS_OFF, 32U, FD_METRICS_SAMPLE_NS, NULL, 0UL },
 };
 
 static fd_metrics_sample_field_t const fields_snaprd[ 61 ] = {
@@ -4984,7 +4985,7 @@ fd_metrics_sample_schema_t const fd_metrics_sample_tiles[] = {
   { "gui", 55U, fields_gui, 410UL, 4528UL },
   { "event", 56U, fields_event, 54UL, 699UL },
   { "snapmk", 57U, fields_snapmk, 85UL, 963UL },
-  { "snapzp", 58U, fields_snapzp, 63UL, 780UL },
+  { "snapzp", 58U, fields_snapzp, 64UL, 792UL },
   { "snaprd", 59U, fields_snaprd, 61UL, 756UL },
   { "snapsv", 60U, fields_snapsv, 66UL, 797UL },
   { "motor", 62U, fields_motor, 38UL, 512UL },

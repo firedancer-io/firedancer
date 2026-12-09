@@ -2245,6 +2245,7 @@
 | <span class="metrics-name">snapzp_&#8203;disk_&#8203;write_&#8203;duration_&#8203;nanos</span> | histogram | Duration of one write to the snapshot file |
 | <span class="metrics-name">snapzp_&#8203;compress_&#8203;duration_&#8203;nanos</span> | counter | Cumulative time spent compressing accounts |
 | <span class="metrics-name">snapzp_&#8203;cache_&#8203;read_&#8203;torn</span> | counter | Cached account reads torn by eviction, handed back to snapmk to un-claim |
+| <span class="metrics-name">snapzp_&#8203;sort_&#8203;duration_&#8203;nanos</span> | counter | Cumulative time spent sorting accounts before compression |
 
 </div>
 

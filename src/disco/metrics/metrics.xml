@@ -2224,6 +2224,7 @@ deliberate exception with lint-allow="<rule id>")
     </histogram>
     <counter name="CompressDurationNanos" source="ticks" summary="Cumulative time spent compressing accounts" />
     <counter name="CacheReadTorn" summary="Cached account reads torn by eviction, handed back to snapmk to un-claim" />
+    <counter name="SortDurationNanos" source="ticks" summary="Cumulative time spent sorting accounts before compression" />
 </tile>
 
 <tile name="snaprd">

@@ -65,6 +65,7 @@ struct fd_snapzp {
   ulong snapshot_zstd_padding_sz;
   ulong snapshot_uncompressed_sz;
   ulong snapshot_compress_ticks0;
+  ulong snapshot_sort_ticks0;
   ulong snapshot_io_blocked_ticks0;
 
   /* input link */
@@ -104,6 +105,7 @@ struct fd_snapzp {
     ulong      bytes_written;
     ulong      io_blocked_ticks;
     ulong      compress_ticks;
+    ulong      sort_ticks;
     fd_histf_t disk_write_hist[1];
   } metrics;
 
@@ -312,6 +314,7 @@ msg_start( fd_snapzp_t *                 ctx,
   ctx->snapshot_zstd_padding_sz = 0UL;
   ctx->snapshot_uncompressed_sz = 0UL;
   ctx->snapshot_compress_ticks0 = ctx->metrics.compress_ticks;
+  ctx->snapshot_sort_ticks0     = ctx->metrics.sort_ticks;
   ctx->snapshot_io_blocked_ticks0 = ctx->metrics.io_blocked_ticks;
   fd_backup_worker_stats_t * stats = &ctx->stats->worker[ ctx->kind_id ];
   __atomic_store_n( &stats->account_cnt,         0UL, __ATOMIC_RELAXED );
@@ -322,6 +325,7 @@ msg_start( fd_snapzp_t *                 ctx,
   __atomic_store_n( &stats->zstd_data_frame_cnt, 0UL, __ATOMIC_RELAXED );
   __atomic_store_n( &stats->zstd_padding_sz,     0UL, __ATOMIC_RELAXED );
   __atomic_store_n( &stats->compress_ticks,      0UL, __ATOMIC_RELAXED );
+  __atomic_store_n( &stats->sort_ticks,          0UL, __ATOMIC_RELAXED );
   __atomic_store_n( &stats->io_blocked_ticks,    0UL, __ATOMIC_RELAXED );
   __atomic_store_n( &stats->uncompressed_sz,     0UL, __ATOMIC_RELEASE );
   memset( &ctx->disk, 0, sizeof(ctx->disk) );
@@ -403,6 +407,7 @@ zip_flush( fd_snapzp_t * ctx ) {
   ZSTD_inBuffer  in_buf;
   ZSTD_outBuffer out_buf;
   if( FD_LIKELY( ctx->sort_cnt > 1U ) ) {
+    long st0 = fd_tickcount();
     sort_recs( ctx );
     ulong written = 0UL;
     uint  n       = ctx->sort_cnt;
@@ -425,6 +430,7 @@ zip_flush( fd_snapzp_t * ctx ) {
     if( content_asz > content_usz ) {
       fd_memset( ctx->comp_buf1 + content_usz, 0, content_asz - content_usz );
     }
+    ctx->metrics.sort_ticks += (ulong)( fd_tickcount()-st0 );
     in_buf  = (ZSTD_inBuffer ){ .src = ctx->comp_buf1,          .size = content_asz,           .pos = 0UL };
     out_buf = (ZSTD_outBuffer){ .dst = ctx->raw_buf1+COMP_HEAD, .size = COMP_BUF_SZ-COMP_HEAD, .pos = 0UL };
   } else {
@@ -939,6 +945,7 @@ returnable_frag( fd_snapzp_t *       ctx,
     __atomic_store_n( &stats->zstd_data_frame_cnt, 2UL*ctx->frame_cnt,                __ATOMIC_RELAXED );
     __atomic_store_n( &stats->zstd_padding_sz,     ctx->snapshot_zstd_padding_sz,    __ATOMIC_RELAXED );
     __atomic_store_n( &stats->compress_ticks,      ctx->metrics.compress_ticks-ctx->snapshot_compress_ticks0,     __ATOMIC_RELAXED );
+    __atomic_store_n( &stats->sort_ticks,          ctx->metrics.sort_ticks-ctx->snapshot_sort_ticks0,             __ATOMIC_RELAXED );
     __atomic_store_n( &stats->io_blocked_ticks,    ctx->metrics.io_blocked_ticks-ctx->snapshot_io_blocked_ticks0, __ATOMIC_RELAXED );
     __atomic_store_n( &stats->uncompressed_sz,     ctx->snapshot_uncompressed_sz,    __ATOMIC_RELEASE );
     break;
@@ -960,6 +967,7 @@ metrics_write( fd_snapzp_t * ctx ) {
   FD_MCNT_SET  ( SNAPZP, IO_BLOCKED_DURATION_NANOS, ctx->metrics.io_blocked_ticks    );
   FD_MHIST_COPY( SNAPZP, DISK_WRITE_DURATION_NANOS, ctx->metrics.disk_write_hist     );
   FD_MCNT_SET  ( SNAPZP, COMPRESS_DURATION_NANOS,   ctx->metrics.compress_ticks      );
+  FD_MCNT_SET  ( SNAPZP, SORT_DURATION_NANOS,       ctx->metrics.sort_ticks          );
   FD_MCNT_SET  ( SNAPZP, CACHE_READ_TORN,           ctx->metrics.cache_read_torn     );
 }
 
