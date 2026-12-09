@@ -60,18 +60,19 @@
    bundle of up to 5).  Per pubkey, per class, the acquire reservation
    can add up to:
      +1 for the existing account's own size class (cache read line)
-     +1 for the writable staging buffer (added to EVERY class)
+     +1 for the writable staging buffer (added to the largest class)
      +1 for the unknown-programdata placeholder (added to EVERY class,
         unconditionally per pubkey under MAYBE_PROGRAMDATA, regardless
         of writable/existence, refunded later by acquire_b)
-   = 3 slots in the worst-case-matching class for a writable account
-   that already exists there.
+   = 3 slots in the largest class for a writable account that already
+   exists there, and 2 slots in any other class.
 
    So worst case (all 96 writable + existing in the same class) gives
-   96 * (1+1+1) = 288 slots per class per transaction.
+   96 * (1+1+1) = 288 slots in the largest class and 96 * (1+1) = 192
+   slots in any other class per transaction.
 
    A read-only pubkey contributes at most (1)+(3) = 2 in any class (no
-   writable +1 every class).  Unfortunately
+   writable +1 in the largest class).  Unfortunately
    - The bundle path acquires every deduped pubkey writable.
    - We do NOT subtract for a read-only program.  A transaction is free
      to declare a program as writable.  The writability is demoted
@@ -91,14 +92,14 @@
 
    To summarize:
 
-   Bundles disabled: 3 *  96 =  288 slots/class (worst case single transaction)
-   Bundles enabled:  5 * 288 = 1440 slots/class (worst case 5-transaction bundle)
+   Bundles disabled: 2 *  96 =  192 slots/class,  288 in the largest (worst case single transaction)
+   Bundles enabled:  5 * 192 =  960 slots/class, 1440 in the largest (worst case 5-transaction bundle)
 
-   The above works out to ~3.14 GiB minimum cache budget for bundles
-   disabled, and ~15.70 GiB minimum cache budget for bundles enabled. */
+   The above works out to ~3.03 GiB minimum cache budget for bundles
+   disabled, and ~15.16 GiB minimum cache budget for bundles enabled. */
 
-#define FD_ACCDB_CACHE_MIN_RESERVED_TXN (3UL*FD_ACCDB_MAX_TX_ACCOUNT_LOCKS)
-#define FD_ACCDB_CACHE_MIN_RESERVED_BUNDLE (3UL*FD_ACCDB_MAX_ACQUIRE_CNT)
+#define FD_ACCDB_CACHE_MIN_RESERVED_TXN (2UL*FD_ACCDB_MAX_TX_ACCOUNT_LOCKS)
+#define FD_ACCDB_CACHE_MIN_RESERVED_BUNDLE (2UL*FD_ACCDB_MAX_ACQUIRE_CNT)
 
 FD_FN_CONST static inline ulong
 fd_accdb_cache_min_reserved( int bundle_enabled ) {
@@ -116,6 +117,19 @@ static const ulong fd_accdb_cache_slot_sz[ FD_ACCDB_CACHE_CLASS_CNT ] = {
   10485760UL+FD_ACCDB_CACHE_META_SZ, /* class 7: 1M-10 MiB   */
 };
 
+/* fd_accdb_cache_class_min_reserved returns the minimum number of
+   slots reserved for class c, given min_reserved. All classes apart
+   from the largest class need to have at least min_reserved.
+   The largest class also needs a staging slot per account, so we add
+   on half as many slots again. */
+
+FD_FN_CONST static inline ulong
+fd_accdb_cache_class_min_reserved( ulong min_reserved,
+                                   ulong c ) {
+  ulong staging_slots = fd_ulong_if( c==FD_ACCDB_CACHE_CLASS_CNT-1UL, (min_reserved+1UL)/2UL, 0UL );
+  return min_reserved + staging_slots;
+}
+
 /* fd_accdb_cache_class_cnt computes the number of slots to allocate for
    each of the 8 size classes, given a total cache memory budget.
 
@@ -130,15 +144,15 @@ static const ulong fd_accdb_cache_slot_sz[ FD_ACCDB_CACHE_CLASS_CNT ] = {
    class_cnt is populated with the slot count for each class on return.
    The sum of class_cnt[c]*slot_sz[c] will not exceed cache_footprint.
 
-   Every class gets at least min_reserved entries, guaranteeing a
-   worst-case batch can execute fully in memory regardless of account
-   size mix.  See the min_reserved comment block above for the
-   derivation (currently 288 per concurrently-live transaction).
+   Every class gets at least fd_accdb_cache_class_min_reserved
+   entries, guaranteeing a worst-case batch can execute fully in memory
+   regardless of account size mix.  See the min_reserved comment
+   block above for the derivation.
    Returns 0 if the budget is too small for these minimums, or 1 on
    success.
 
    The algorithm:
-   1) Reserves min_reserved of each class off the top.
+   1) Reserves each class's minimum off the top.
    2) Tops up classes toward working-set targets, subject to the
       remaining budget and estimated population maximums.
    3) Iteratively allocates remaining budget proportional to access

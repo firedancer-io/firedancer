@@ -82,7 +82,7 @@ setup_accdb( void ) {
   ulong max_account_writes_per_slot = 64UL;
   ulong partition_cnt               = 4UL;
   ulong partition_sz                = 16UL<<20; /* 16 MiB; must fit worst-case account write */
-  ulong cache_footprint             = 100UL<<20; /* 100 MiB */
+  ulong cache_footprint             = 160UL<<20; /* 160 MiB */
   ulong cache_min_reserved          = 8UL;
   ulong joiner_cnt                  = 1UL;
 

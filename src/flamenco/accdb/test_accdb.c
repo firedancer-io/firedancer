@@ -31,7 +31,7 @@ static uchar owner3[ 32UL ] = { 3, 0 };
    (vs. the production-scale ~7 GiB a 640-slot reservation would need)
    and avoids OOMing CI / dev machines. */
 #define TEST_CACHE_MIN_RESERVED (2UL)
-#define TEST_CACHE_FOOTPRINT    (32UL<<20UL)
+#define TEST_CACHE_FOOTPRINT    (42UL<<20UL)
 
 static fd_accdb_shmem_t * test_shmem_mem;
 
@@ -343,7 +343,7 @@ test_find_line( ulong         cls,
 void
 test_cache_line_seq_on_reuse( void ) {
   ulong cache_fp = 0UL;
-  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) cache_fp += 2UL*fd_accdb_cache_slot_sz[ c ];
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) cache_fp += fd_accdb_cache_class_min_reserved( 2UL, c )*fd_accdb_cache_slot_sz[ c ];
 
   int fd;
   fd_accdb_t * accdb = test_setup_ex( &fd, 1024UL, 64UL, 8192UL, 8192UL, 1UL<<30UL, cache_fp, 2UL, 1UL, 0UL );
@@ -1171,7 +1171,7 @@ test_mainnet_footprint( void ) {
    Phase-1 minimum keeps the larger class maxes pinned at the
    cache_min_reserved floor (=2); joiner_cnt=2 (threshold 4) makes class
    3 — where pd_big lands — tracked, while leaving 2 slots, enough for
-   the two-candidate over-reservation.  The whole cache is ~32 MiB. */
+   the two-candidate over-reservation.  The whole cache is ~42 MiB. */
 static void
 test_acquire_b_refund_accounting( void ) {
   int fd;
@@ -2895,7 +2895,7 @@ test_footprint_live_slot_cap( void ) {
 static void
 test_release_alloc( void ) {
   int fd;
-  ulong cache_fp = 24UL<<20;
+  ulong cache_fp = 34UL<<20;
   /* 1024 partitions of 64 MiB: room for the churn's write-back (no
      compaction thread runs here; drain_background compacts). */
   fd_accdb_t * accdb = test_setup_ex( &fd, 1024UL, 8UL, 1024UL, 1024UL, 64UL<<20UL, cache_fp, TEST_CACHE_MIN_RESERVED, 1UL, 0UL );
@@ -2976,7 +2976,7 @@ static void
 test_free_lists( void ) {
   int fd;
   ulong joiners = 2UL;
-  fd_accdb_t * a = test_setup_ex( &fd, 1024UL, 8UL, 1024UL, 64UL, 11UL<<20UL, 64UL<<20, TEST_CACHE_MIN_RESERVED, joiners, 0UL );
+  fd_accdb_t * a = test_setup_ex( &fd, 1024UL, 8UL, 1024UL, 64UL, 11UL<<20UL, 74UL<<20, TEST_CACHE_MIN_RESERVED, joiners, 0UL );
   fd_accdb_t * b = test_join_writer( fd );
   fd_accdb_shmem_t * sh = test_shmem_mem;
   fd_accdb_fork_id_t root = fd_accdb_attach_child( a, SENTINEL );
@@ -3023,12 +3023,12 @@ static void
 test_free_lists_evict( void ) {
   int fd;
   ulong joiners = 2UL;
-  fd_accdb_t * a = test_setup_ex( &fd, 4096UL, 8UL, 4096UL, 256UL, 11UL<<20UL, 48UL<<20, TEST_CACHE_MIN_RESERVED, joiners, 0UL );
+  fd_accdb_t * a = test_setup_ex( &fd, 4096UL, 8UL, 4096UL, 256UL, 11UL<<20UL, 58UL<<20, TEST_CACHE_MIN_RESERVED, joiners, 0UL );
   fd_accdb_t * b = test_join_writer( fd );
   fd_accdb_t * j[ 2 ] = { a, b };
   fd_accdb_fork_id_t root = fd_accdb_attach_child( a, SENTINEL );
   fd_accdb_fork_id_t f    = fd_accdb_attach_child( a, root );
-  /* Class 3 (4000 B accounts) gets a few hundred lines in a 48 MiB
+  /* Class 3 (4000 B accounts) gets a few hundred lines in a 58 MiB
      cache (the small classes are capped near their mainnet population,
      so they would hold the whole working set).  The working set is
      ~3x the class, else writes reuse their lines and nothing is
@@ -3085,7 +3085,7 @@ static void
 test_preevict_handoff( void ) {
   int fd;
   ulong joiners = 2UL;
-  fd_accdb_t * a = test_setup_ex( &fd, 16384UL, 8UL, 16384UL, 256UL, 11UL<<20UL, 48UL<<20, TEST_CACHE_MIN_RESERVED, joiners, 0UL );
+  fd_accdb_t * a = test_setup_ex( &fd, 16384UL, 8UL, 16384UL, 256UL, 11UL<<20UL, 58UL<<20, TEST_CACHE_MIN_RESERVED, joiners, 0UL );
   fd_accdb_t * b = test_join_writer( fd );
   fd_accdb_set_preevict_interval( a, LONG_MAX ); /* b's writes run unrefilled */
   fd_accdb_shmem_t * sh = test_shmem_mem;
@@ -3142,7 +3142,7 @@ static void
 test_preevict_hungry_kept( void ) {
   int fd;
   ulong joiners = 2UL;
-  fd_accdb_t * a = test_setup_ex( &fd, 16384UL, 8UL, 16384UL, 256UL, 11UL<<20UL, 48UL<<20, TEST_CACHE_MIN_RESERVED, joiners, 0UL );
+  fd_accdb_t * a = test_setup_ex( &fd, 16384UL, 8UL, 16384UL, 256UL, 11UL<<20UL, 58UL<<20, TEST_CACHE_MIN_RESERVED, joiners, 0UL );
   fd_accdb_t * b = test_join_writer( fd );
   fd_accdb_set_preevict_interval( a, LONG_MAX );
   fd_accdb_shmem_t * sh = test_shmem_mem;
@@ -3196,9 +3196,9 @@ static void
 test_reservation_credits( void ) {
   int fd;
   ulong joiners = 2UL;
-  /* min_reserved 32: the large classes get ~32 lines, tracked (32 <
-     32*joiners), with room for credits. */
-  fd_accdb_t * a = test_setup_ex( &fd, 1024UL, 8UL, 1024UL, 64UL, 11UL<<20UL, 400UL<<20, 32UL, joiners, 0UL );
+  /* min_reserved 32: the large classes get ~32 lines (48 in class 7),
+     tracked (32 < 32*joiners), with room for credits. */
+  fd_accdb_t * a = test_setup_ex( &fd, 1024UL, 8UL, 1024UL, 64UL, 11UL<<20UL, 560UL<<20, 32UL, joiners, 0UL );
   fd_accdb_t * b = test_join_writer( fd );
   fd_accdb_shmem_t * sh = test_shmem_mem;
   fd_accdb_fork_id_t root = fd_accdb_attach_child( a, SENTINEL );
@@ -3319,6 +3319,73 @@ test_read_batch_meta( void ) {
   FD_TEST( ro_epoch==ULONG_MAX );
   free( ro_mem );
   free( big_data );
+
+  test_teardown( accdb, fd );
+}
+
+/* test_reservation_class_minimums: a cache of exactly the class
+   minimums fits the worst-case acquire.  RCM_ACCT_CNT writable accounts
+   of the largest class take a read line, a staging line and a
+   programdata placeholder each there, which is every line of the class,
+   and acquire_b then uses every placeholder.  With one joiner no class
+   tracks reservations, and with two every class does. */
+
+#define RCM_ACCT_CNT (8UL)
+
+static void
+test_reservation_class_minimums( ulong joiners ) {
+  ulong largest = FD_ACCDB_CACHE_CLASS_CNT-1UL;
+  ulong cache_fp = 0UL;
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) cache_fp += fd_accdb_cache_class_min_reserved( 2UL*RCM_ACCT_CNT, c )*fd_accdb_cache_slot_sz[ c ];
+
+  int fd;
+  fd_accdb_t * accdb = test_setup_ex( &fd, 1024UL, 8UL, 1024UL, 64UL, 11UL<<20UL, cache_fp, 2UL*RCM_ACCT_CNT, joiners, 0UL );
+  fd_accdb_shmem_t * sh = test_shmem_mem;
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, SENTINEL );
+  fd_accdb_fork_id_t f    = fd_accdb_attach_child( accdb, root );
+
+  int tracked = joiners>1UL;
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
+    FD_TEST( sh->cache_class_max[ c ]==fd_accdb_cache_class_min_reserved( 2UL*RCM_ACCT_CNT, c ) );
+    FD_TEST( (sh->cache_class_used[ c ].val!=ULONG_MAX)==tracked );
+  }
+  FD_TEST( sh->cache_class_max[ largest ]==3UL*RCM_ACCT_CNT );
+
+  static uchar    big[ (1UL<<20)+1UL ];
+  static uchar    pks   [ RCM_ACCT_CNT ][ 32 ];
+  static uchar    pd_pks[ RCM_ACCT_CNT ][ 32 ];
+  uchar const *   pkp   [ RCM_ACCT_CNT ];
+  uchar const *   pd_pkp[ RCM_ACCT_CNT ];
+  int             wr    [ RCM_ACCT_CNT ];
+  static fd_acc_t accs  [ RCM_ACCT_CNT ];
+  static fd_acc_t pd_acc[ RCM_ACCT_CNT ];
+  for( ulong i=0UL; i<RCM_ACCT_CNT; i++ ) {
+    fd_memset( pks   [ i ], 0, 32UL ); pks   [ i ][ 0 ] = 0x7A; pks   [ i ][ 1 ] = (uchar)i; pkp   [ i ] = pks   [ i ];
+    fd_memset( pd_pks[ i ], 0, 32UL ); pd_pks[ i ][ 0 ] = 0x7B; pd_pks[ i ][ 1 ] = (uchar)i; pd_pkp[ i ] = pd_pks[ i ];
+    accdb_write( accdb, f, pks   [ i ], 1UL, big, sizeof(big), owner2 );
+    accdb_write( accdb, f, pd_pks[ i ], 1UL, big, sizeof(big), owner2 );
+    wr[ i ] = 1;
+  }
+
+  ulong used[ FD_ACCDB_CACHE_CLASS_CNT ], max[ FD_ACCDB_CACHE_CLASS_CNT ], res[ FD_ACCDB_CACHE_CLASS_CNT ];
+  for( ulong rep=0UL; rep<2UL; rep++ ) {
+    memset( accs, 0, sizeof(accs) );
+    fd_accdb_acquire_a( accdb, f, RCM_ACCT_CNT, pkp, wr, accs );
+    fd_accdb_cache_class_occupancy( accdb, used, max, res );
+    for( ulong c=0UL; c<largest; c++ ) FD_TEST( res[ c ]==( tracked ? RCM_ACCT_CNT : ULONG_MAX ) );
+    FD_TEST( res[ largest ]==( tracked ? 3UL*RCM_ACCT_CNT : ULONG_MAX ) );
+
+    memset( pd_acc, 0, sizeof(pd_acc) );
+    fd_accdb_acquire_b( accdb, f, RCM_ACCT_CNT, RCM_ACCT_CNT, pd_pkp, pd_acc );
+    fd_accdb_cache_class_occupancy( accdb, used, max, res );
+    for( ulong c=0UL; c<largest; c++ ) FD_TEST( res[ c ]==( tracked ? 0UL : ULONG_MAX ) );
+    FD_TEST( res[ largest ]==( tracked ? 3UL*RCM_ACCT_CNT : ULONG_MAX ) );
+    for( ulong i=0UL; i<RCM_ACCT_CNT; i++ ) FD_TEST( accs[ i ].data_len==sizeof(big) && pd_acc[ i ].data_len==sizeof(big) );
+
+    fd_accdb_release_ab( accdb, RCM_ACCT_CNT, accs, RCM_ACCT_CNT, pd_acc );
+    fd_accdb_cache_class_occupancy( accdb, used, max, res );
+    for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) FD_TEST( res[ c ]==( tracked ? 0UL : ULONG_MAX ) );
+  }
 
   test_teardown( accdb, fd );
 }
@@ -3477,6 +3544,10 @@ main( int     argc,
   test_preevict_hungry_kept();
   FD_LOG_NOTICE(( "test_reservation_credits ..." ));
   test_reservation_credits();
+
+  FD_LOG_NOTICE(( "test_reservation_class_minimums ..." ));
+  test_reservation_class_minimums( 1UL );
+  test_reservation_class_minimums( 2UL );
 
   FD_LOG_NOTICE(( "test_release_alloc ..." ));
   test_release_alloc();
