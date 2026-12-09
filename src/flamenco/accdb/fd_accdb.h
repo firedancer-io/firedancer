@@ -512,6 +512,23 @@ fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
                            uchar *            out_data,
                            ulong *            out_data_len );
 
+/* fd_accdb_read_one_at_gen reads the newest version of pubkey whose
+   key.generation <= max_gen into caller-provided buffers, without
+   consulting fork_id or descends_set.  Intended for incremental
+   snapshot production at snapshot generation G_S while replay
+   concurrently advances root past S.  Works on read-only joins.
+   Returns FD_ACCDB_READ_ONE_NOCACHE_{MISS,CACHE,DISK}. */
+
+int
+fd_accdb_read_one_at_gen( fd_accdb_t *  accdb,
+                          uint          max_gen,
+                          uchar const * pubkey,
+                          ulong *       out_lamports,
+                          int *         out_executable,
+                          uchar *       out_owner,
+                          uchar *       out_data,
+                          ulong *       out_data_len );
+
 /* Reads owner (32 bytes) and data length without acquiring account data.
    Uses cache when available, otherwise reads only the owner from disk.
    Returns FD_ACCDB_READ_ONE_NOCACHE_*; outputs are undefined on MISS. */

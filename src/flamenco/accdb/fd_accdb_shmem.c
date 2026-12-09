@@ -101,6 +101,8 @@ fd_accdb_shmem_footprint( ulong max_accounts,
   if( FD_UNLIKELY( max_incremental_accounts>UINT_MAX ) ) return 0UL;
   ulong delta_chain_cnt = fd_ulong_pow2_up( (max_incremental_accounts>>1) + (max_incremental_accounts&1UL) );
 
+  ulong snap_retire_word_cnt = (max_accounts+63UL) / 64UL;
+
   ulong l;
   l = FD_LAYOUT_INIT;
   l = FD_LAYOUT_APPEND( l, FD_ACCDB_SHMEM_ALIGN,     sizeof(fd_accdb_shmem_t)                                );
@@ -119,6 +121,7 @@ fd_accdb_shmem_footprint( ulong max_accounts,
   }
   l = FD_LAYOUT_APPEND( l, alignof(uint),            delta_chain_cnt*sizeof(uint)                            );
   l = FD_LAYOUT_APPEND( l, alignof(fd_accdb_delta_t),max_incremental_accounts*sizeof(fd_accdb_delta_t)       );
+  l = FD_LAYOUT_APPEND( l, alignof(ulong),           snap_retire_word_cnt*sizeof(ulong)                      );
   return FD_LAYOUT_FINI( l, FD_ACCDB_SHMEM_ALIGN );
 }
 
@@ -278,6 +281,8 @@ fd_accdb_shmem_new( void * shmem,
     return NULL;
   }
 
+  ulong snap_retire_word_cnt = (max_accounts+63UL) / 64UL;
+
   FD_SCRATCH_ALLOC_INIT( l, shmem );
   fd_accdb_shmem_t * accdb = FD_SCRATCH_ALLOC_APPEND( l, FD_ACCDB_SHMEM_ALIGN,     sizeof(fd_accdb_shmem_t)                                );
   void * _fork_pool_ele    = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_fork_shmem_t), max_live_slots*sizeof(fd_accdb_fork_shmem_t)      );
@@ -297,6 +302,7 @@ fd_accdb_shmem_new( void * shmem,
   }
   void * _delta_map  = FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),             delta_chain_cnt*sizeof(uint)                      );
   void * _delta_pool = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_delta_t), max_incremental_accounts*sizeof(fd_accdb_delta_t) );
+  void * _snap_retire = FD_SCRATCH_ALLOC_APPEND( l, alignof(ulong),           snap_retire_word_cnt*sizeof(ulong)                );
 
   fd_memset( _acc_map, 0xFF, chain_cnt*sizeof(uint) );
 
@@ -338,7 +344,8 @@ fd_accdb_shmem_new( void * shmem,
   deferred_free_dlist_t * deferred_free = deferred_free_dlist_join( deferred_free_dlist_new( _deferred_free_dlist ) );
   FD_TEST( deferred_free );
 
-  fd_memset( _delta_map, 0xFF, delta_chain_cnt*sizeof(uint) );
+  fd_memset( _delta_map,   0xFF, delta_chain_cnt*sizeof(uint) );
+  fd_memset( _snap_retire, 0,    snap_retire_word_cnt*sizeof(ulong) );
 
   accdb->seed = seed;
   accdb->root_fork_id = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
@@ -396,8 +403,14 @@ fd_accdb_shmem_new( void * shmem,
   accdb->deferred_fork_head   = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
   accdb->deferred_fork_tail   = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
 
-  accdb->epoch          = 1UL;
-  accdb->snapshot_sync  = FD_ACCDB_SNAPSHOT_SYNC_IDLE;
+  accdb->epoch                = 1UL;
+  accdb->snapshot_sync        = FD_ACCDB_SNAPSHOT_SYNC_IDLE;
+  accdb->snap_active          = 0;
+  accdb->snap_gen             = 0U;
+  accdb->snap_retire_off      = (ulong)_snap_retire - (ulong)shmem;
+  accdb->snap_retire_word_cnt = snap_retire_word_cnt;
+  accdb->snap_retire_cnt      = 0UL;
+  accdb->snap_retire_cursor   = 0UL;
   accdb->joiner_cnt     = 0UL;
   for( ulong i=0UL; i<FD_ACCDB_MAX_JOINERS; i++ ) accdb->joiner_epochs[ i ].val = ULONG_MAX;
 

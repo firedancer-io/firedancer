@@ -3849,6 +3849,161 @@ test_walk_vs_deferred_stack( void ) {
   test_shmem_delete();
 }
 
+/* ------------------------------------------------------------------ */
+/* Snapshot production concurrency tests                              */
+/* ------------------------------------------------------------------ */
+
+static void
+snap_sync_drive( fd_accdb_t * jb,
+                 ulong        req,
+                 ulong        expect ) {
+  fd_accdb_snapshot_sync_advance( &g_shmem->snapshot_sync, req );
+  for( ulong iter=0UL; iter<1000UL; iter++ ) {
+    drain_background( jb );
+    if( fd_accdb_snapshot_sync_state( &g_shmem->snapshot_sync )==expect ) return;
+  }
+  FD_LOG_ERR(( "snap_sync_drive timed out waiting for %lu", expect ));
+}
+
+/* Fiber that acquires a closed account writable (then cancels) or
+   read-only and asserts lamports==0 (never sees resurrected V_S). */
+
+static void
+fiber_expect_missing_fn( void * ctx ) {
+  fiber_t * f = ctx;
+  uchar const * pks[1] = { f->acquire.pubkey };
+  int wr[1] = { (int)f->acquire.expect_lamports }; /* repurpose: 0=RO, 1=RW */
+  fd_acc_t acc[1];
+  memset( acc, 0, sizeof(acc) );
+  fd_accdb_acquire( f->accdb, f->acquire.fork_id, 1UL, pks, wr, acc );
+  FD_TEST( acc[0].lamports==0UL );
+  acc[0].commit = 0;
+  fd_accdb_release( f->accdb, 1UL, acc );
+}
+
+static fd_racesan_async_t *
+fiber_expect_missing( fiber_t *          f,
+                      fd_accdb_t *       accdb,
+                      fd_accdb_fork_id_t fork_id,
+                      uchar const *      pubkey,
+                      int                writable ) {
+  f->accdb = accdb;
+  f->acquire.fork_id = fork_id;
+  memcpy( f->acquire.pubkey, pubkey, 32UL );
+  f->acquire.expect_lamports = (ulong)!!writable;
+  fd_racesan_async_new( f->async, f->stack, FIBER_STACK_MAX, fiber_expect_missing_fn, f );
+  return f->async;
+}
+
+static void
+fiber_nocache_missing_fn( void * ctx ) {
+  fiber_t * f = ctx;
+  ulong lamports = 999UL; int exec = 1; uchar owner[32]; ulong data_len = 999UL;
+  int rc = fd_accdb_read_one_nocache( f->accdb, f->nocache.fork_id, f->nocache.pubkey,
+                                      &lamports, &exec, owner, NULL, &data_len );
+  FD_TEST( rc==FD_ACCDB_READ_ONE_NOCACHE_MISS );
+  FD_TEST( lamports==0UL );
+}
+
+static fd_racesan_async_t *
+fiber_nocache_missing( fiber_t *          f,
+                       fd_accdb_t *       accdb,
+                       fd_accdb_fork_id_t fork_id,
+                       uchar const *      pubkey ) {
+  f->accdb = accdb;
+  f->nocache.fork_id = fork_id;
+  memcpy( f->nocache.pubkey, pubkey, 32UL );
+  fd_racesan_async_new( f->async, f->stack, FIBER_STACK_MAX, fiber_nocache_missing_fn, f );
+  return f->async;
+}
+
+/* test_snap_retire_shadow_tombstone_vs_readers verifies that when
+   snap_retire_drain unlinks V_S(K) FIRST and its rooted shadowing
+   tombstone V_R(K) SECOND, concurrent RO acquire, RW acquire, and
+   read_one_nocache on live forks NEVER observe the old V_S(K)
+   (always observe missing / lamports==0). */
+
+static void
+test_snap_retire_shadow_tombstone_vs_readers( void ) {
+  test_shmem_new();
+  fd_accdb_t * ctl = join_new();
+  fd_accdb_t * jb  = join_new();
+  fd_accdb_t * jr0 = join_new();
+  fd_accdb_t * jr1 = join_new();
+  fd_accdb_t * jr2 = join_new();
+
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( ctl, SENTINEL );
+  uchar owner[ 32 ] = { TAG_A };
+
+  for( ulong iter=0UL; iter<64UL; iter++ ) {
+    uchar K[ 32 ]; mk_key( 91000UL+iter, K );
+    seq_write( ctl, root, K, LAMP_A, owner );
+
+    snap_sync_drive( jb, FD_ACCDB_SNAPSHOT_SYNC_START_FULL, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+
+    /* Close K on r1 and root r1: retains V_S(K) and shadowing tombstone V_R(K). */
+    fd_accdb_fork_id_t r1     = fd_accdb_attach_child( ctl, root );
+    fd_accdb_fork_id_t f_live = fd_accdb_attach_child( ctl, r1 );
+    seq_write( ctl, r1, K, 0UL, owner );
+    fd_accdb_advance_root( ctl, r1 );
+    catch_up( jb );
+    FD_TEST( g_shmem->snap_retire_cnt==1UL );
+
+    /* Transition DONE -> IDLE via advance (do NOT run drain yet). */
+    fd_accdb_snapshot_sync_advance( &g_shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_DONE );
+
+    if( iter==0UL ) {
+      /* Deterministic parked stop right between unlinking V_S and V_R. */
+      fd_racesan_async_t * bg = fiber_background( &g_fiber[0], jb );
+      FD_TEST( fd_racesan_async_step_until( bg, "accdb_snap_retire:between_unlinks", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+
+      /* All live readers must observe missing at the between_unlinks stop! */
+      ulong lam = 999UL; uchar o0 = 0xFF;
+      seq_read_check( jr0, f_live, K, &lam, &o0 );
+      FD_TEST( lam==0UL );
+
+      uchar const * pks[1] = { K }; int wr[1] = { 1 }; fd_acc_t acc[1]; memset( acc, 0, sizeof(acc) );
+      fd_accdb_acquire( jr1, f_live, 1UL, pks, wr, acc );
+      FD_TEST( acc[0].lamports==0UL );
+      acc[0].commit = 0;
+      fd_accdb_release( jr1, 1UL, acc );
+
+      int exec = 1; uchar own[32]; ulong dlen = 999UL;
+      FD_TEST( fd_accdb_read_one_nocache( jr2, f_live, K, &lam, &exec, own, NULL, &dlen )==FD_ACCDB_READ_ONE_NOCACHE_MISS );
+
+      async_finish( bg );
+      fiber_done( &g_fiber[0] );
+    } else {
+      /* Randomized weave: snap_retire_drain vs RO acquire, RW acquire, and read_one_nocache. */
+      fd_racesan_weave_t w[1];
+      fd_racesan_weave_new( w );
+      fd_racesan_weave_add( w, fiber_background     ( &g_fiber[0], jb  ) );
+      fd_racesan_weave_add( w, fiber_expect_missing ( &g_fiber[1], jr0, f_live, K, 0 ) );
+      fd_racesan_weave_add( w, fiber_expect_missing ( &g_fiber[2], jr1, f_live, K, 1 ) );
+      fd_racesan_weave_add( w, fiber_nocache_missing( &g_fiber[3], jr2, f_live, K ) );
+      fd_racesan_weave_exec_rand( w, fd_ulong_hash( iter ^ g_seed_base ), STEP_MAX );
+      FD_TEST( !w->rem_cnt );
+      fd_racesan_weave_delete( w );
+      for( ulong k=0UL; k<4UL; k++ ) fiber_done( &g_fiber[ k ] );
+    }
+
+    catch_up( jb );
+    FD_TEST( g_shmem->snap_retire_cnt==0UL );
+    FD_TEST( fd_accdb_snapshot_sync_state( &g_shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_IDLE );
+
+    fd_accdb_advance_root( ctl, f_live );
+    catch_up( jb );
+    root = f_live;
+  }
+
+  join_delete( ctl );
+  join_delete( jb );
+  join_delete( jr0 );
+  join_delete( jr1 );
+  join_delete( jr2 );
+  test_shmem_delete();
+}
+
 struct test_case { char const * name; void (*fn)( void ); };
 
 int
@@ -3906,6 +4061,7 @@ main( int     argc,
     TEST( test_initial_root_vs_pass ),
     TEST( test_slot_reuse_descends ),
     TEST( test_reset_vs_pass ),
+    TEST( test_snap_retire_shadow_tombstone_vs_readers ),
     {0}
   };
 # undef TEST

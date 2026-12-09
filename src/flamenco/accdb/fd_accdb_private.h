@@ -673,9 +673,22 @@ struct fd_accdb_shmem_private {
      and never decremented. */
   ulong epoch __attribute__((aligned(64)));
 
-  /* Synchronization with snapshot producer to inhibit compaction
+  /* Synchronization with snapshot producer.
      Holds one of FD_ACCDB_SNAPSHOT_SYNC_* */
   ulong snapshot_sync __attribute__((aligned(64)));
+
+  /* Snapshot production watermark & deferred retirement state (T2-only).
+     While snap_active is set, root_level retains versions with
+     generation <= snap_gen and records superseded versions in the
+     T2-private snap_retire_set bitset (at snap_retire_off,
+     snap_retire_word_cnt ulongs).  snap_retire_cnt is the exact number
+     of set bits in snap_retire_set. */
+  int   snap_active;
+  uint  snap_gen;
+  ulong snap_retire_off;
+  ulong snap_retire_word_cnt;
+  ulong snap_retire_cnt;
+  ulong snap_retire_cursor;
 
   /* Each joiner epoch is padded to a full cache line to prevent
      false sharing between joiners writing to adjacent slots. */
