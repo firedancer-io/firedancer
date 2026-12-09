@@ -181,6 +181,7 @@ struct fd_snapmk {
   fd_ssmanifest_writer_t manifest_writer[1];
   fd_txncache_writer_t   txncache_writer[1];
 
+  uint              snap_gen;
   int               fail_event_result;
 
   ulong manifest_pad;
@@ -208,10 +209,6 @@ struct fd_snapmk {
 
   struct {
     fd_accdb_delta_t const * pool;
-    uint const *             chain;
-    ulong                    chain_cnt;
-    ulong                    chain_idx;
-    uint                     ele_idx;
     ulong                    ele_cnt;
     ulong                    ele_total;
   } delta;
@@ -448,11 +445,7 @@ unprivileged_init( fd_topo_t const *      topo,
   }
   ctx->accdb_root_fork = &accdb_shmem_ro->root_fork_id;
 
-  ctx->delta.chain     = (uint const *)( (uchar const *)accdb_shmem_ro + accdb_shmem_ro->delta.chain_off );
   ctx->delta.pool      = (fd_accdb_delta_t const *)( (uchar const *)accdb_shmem_ro + accdb_shmem_ro->delta.ele_off );
-  ctx->delta.chain_cnt = accdb_shmem_ro->delta.chain_cnt;
-  ctx->delta.chain_idx = 0UL;
-  ctx->delta.ele_idx   = UINT_MAX;
   ctx->delta.ele_cnt   = 0UL;
   ctx->delta.ele_total = 0UL;
 
@@ -1252,19 +1245,12 @@ snapmk_accdb_delta( fd_snapmk_t *       ctx,
   ulong out_idx = zp_rr_next( ctx );
 
   fd_backup_delta_msg_t batch = {0};
-  while( batch.cnt<FD_BACKUP_CACHE_PARA ) {
-    if( FD_UNLIKELY( ctx->delta.ele_idx==UINT_MAX ) ) {
-      if( FD_UNLIKELY( ctx->delta.chain_idx>=ctx->delta.chain_cnt ) ) break;
-      ctx->delta.ele_idx = __atomic_load_n( &ctx->delta.chain[ ctx->delta.chain_idx++ ], __ATOMIC_ACQUIRE );
-      continue;
-    }
-    fd_accdb_delta_t const * cur = &ctx->delta.pool[ ctx->delta.ele_idx ];
-    ctx->delta.ele_idx = __atomic_load_n( &cur->next, __ATOMIC_RELAXED );
+  while( batch.cnt<FD_BACKUP_CACHE_PARA && ctx->delta.ele_cnt<ctx->delta.ele_total ) {
+    fd_accdb_delta_t const * cur = &ctx->delta.pool[ ctx->delta.ele_cnt++ ];
     fd_memcpy( &batch.pubkey[ batch.cnt ], cur->pubkey, sizeof(fd_pubkey_t) );
     batch.cnt++;
   }
   if( FD_UNLIKELY( !batch.cnt ) ) return 0;
-  ctx->delta.ele_cnt += batch.cnt;
 
   ulong chunk;
   void * payload = zp_alloc( ctx, out_idx, sizeof(fd_backup_delta_msg_t), &chunk );
@@ -1417,7 +1403,7 @@ after_credit( fd_snapmk_t *       ctx,
       frag->slot     = ctx->bank->f.slot;
       frag->slot_lo  = ctx->incremental ? ctx->base_slot+1UL : 0UL;
       frag->snap_idx = ctx->snap_idx;
-      frag->fork_id  = ctx->bank->accdb_fork_id.val;
+      frag->snap_gen = ctx->snap_gen;
       ulong ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_START, 0, 0, 0 );
       zp_publish( ctx, stem, i, 0UL, chunk, sizeof(fd_backup_start_msg_t), ctl, 0UL, 0UL );
       ctx->zp_flush_pending &= ~fd_ulong_mask_bit( (int)i );
@@ -1806,6 +1792,7 @@ snap_start( fd_snapmk_t *                  ctx,
     return 0; /* not ready */
   }
   ulong root_generation = __atomic_load_n( &ctx->accdb_shfork[ root_fork_id.val ].generation, __ATOMIC_ACQUIRE );
+  ctx->snap_gen = (uint)root_generation;
 
   /* Check incremental delta capacity before evicting an old snapshot
      file (replay holds root_held here, so delta.head cannot grow). */
@@ -1908,10 +1895,8 @@ snap_start( fd_snapmk_t *                  ctx,
     .visited_set = ctx->visited_set
   };
 
-  ctx->delta.chain_idx = 0UL;
-  ctx->delta.ele_idx   = UINT_MAX;
   ctx->delta.ele_cnt   = 0UL;
-  ctx->delta.ele_total = incremental ? __atomic_load_n( &ctx->accdb_shmem->delta.head, __ATOMIC_RELAXED ) : 0UL;
+  ctx->delta.ele_total = incremental ? __atomic_load_n( &ctx->accdb_shmem->delta.head, __ATOMIC_ACQUIRE ) : 0UL;
 
   visited_set_null( ctx->visited_set );
 

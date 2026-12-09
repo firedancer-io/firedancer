@@ -69,7 +69,7 @@ struct fd_backup_start_msg {
   ulong  slot;      /* slot number */
   ulong  slot_lo;   /* lowest appendvec slot this archive may use */
   uint   snap_idx;  /* identifies file descriptor */
-  ushort fork_id;   /* accdb fork ID */
+  uint   snap_gen;  /* accdb generation of snapshot root S */
 };
 typedef struct fd_backup_start_msg fd_backup_start_msg_t;
 
