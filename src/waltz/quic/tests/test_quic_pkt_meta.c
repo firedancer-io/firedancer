@@ -21,7 +21,9 @@ init_tracker( ulong max_inflight ) {
   fd_quic_pkt_meta_t * pkt_meta = NULL;
   for( ulong i = 0; i < max_inflight; i++ ) {
     pkt_meta = fd_quic_pkt_meta_pool_ele_acquire( pool );
+    ulong prio = pkt_meta->prio;
     memset( pkt_meta, 0, sizeof(fd_quic_pkt_meta_t) );
+    pkt_meta->prio = prio;
     FD_QUIC_PKT_META_SET_PKT_NUM( pkt_meta, i );
     fd_quic_pkt_meta_insert( &conn.pkt_meta_tracker.sent_pkt_metas[fd_quic_enc_level_appdata_id],
                             pkt_meta, pool );
