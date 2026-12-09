@@ -29,6 +29,7 @@
 
 /* Reference backend internals ****************************************/
 
+#include "fd_aes_base.h"
 #include "fd_aes_gcm_ref.h"
 
 /* AES-NI backend internals *******************************************/
@@ -37,20 +38,14 @@
    Large enough to satisfy alignment requirements on all architectures. */
 #define FD_AES_GCM_ALIGN (64UL)
 
-struct fd_aes_gcm_aesni_key {
-  uchar key_enc[ 240 ];
-  uchar key_dec[ 240 ];
-  uint  key_sz; /* 16, 24, or 32 */
-};
-typedef struct fd_aes_gcm_aesni_key fd_aes_gcm_aesni_key_t;
-
 /* Do not change. These offsets are hardcoded in fd_aes_gcm_aesni.S. */
 struct __attribute__((aligned(FD_AES_GCM_ALIGN))) fd_aes_gcm_aesni_state {
-  fd_aes_gcm_aesni_key_t key;
-  uchar pad1[  12 ];
-  uchar gcm [ 208 ];
-  uchar iv  [  12 ];
-  uchar pad2[  52 ];
+  fd_aes_key_t key;                        /*   0..243 */
+  uchar        iv            [ 12 ];       /* 244..255 */
+  uchar        h_powers      [  8 ][ 16 ]; /* 256..383: H^8 .. H^1 */
+  uchar        h_powers_xored[  8 ][  8 ]; /* 384..447: Karatsuba halves */
+  uchar        h_times_x64   [ 16 ];       /* 448..463: H^1 * x^64 */
+  uchar        pad           [ 48 ];       /* 464..511 */
 };
 typedef struct fd_aes_gcm_aesni_state fd_aes_gcm_aesni_t;
 
@@ -58,11 +53,11 @@ typedef struct fd_aes_gcm_aesni_state fd_aes_gcm_aesni_t;
 
 /* Do not change. These offsets are hardcoded in fd_aes_gcm_avx10.S. */
 struct __attribute__((aligned(FD_AES_GCM_ALIGN))) fd_aes_gcm_avx10_state {
-  fd_aes_gcm_aesni_key_t key;
-  uchar pad1[  28 ];
-  uchar gcm [ 320 ];
-  uchar iv  [  12 ];
-  uchar pad2[  52 ];
+  fd_aes_key_t key;                        /*   0..243 */
+  uchar        iv            [ 12 ];       /* 244..255 */
+  uchar        h_powers      [ 16 ][ 16 ]; /* 256..511: H^16 .. H^1 */
+  uchar        h_powers_pad  [  3 ][ 16 ]; /* 512..559: zero padding */
+  uchar        pad           [ 16 ];       /* 560..575 */
 };
 typedef struct fd_aes_gcm_avx10_state fd_aes_gcm_avx10_t;
 

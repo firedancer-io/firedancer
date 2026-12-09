@@ -40,7 +40,7 @@ fd_aes_gcm_init_ref( fd_aes_gcm_ref_t * gcm,
                      uchar const        iv[ 12 ] ) {
   memset( gcm, 0, sizeof(fd_aes_gcm_ref_t) );
 
-  fd_aes_key_ref_t * ks = &gcm->key;
+  fd_aes_key_t * ks = &gcm->key;
   fd_aes_set_encrypt_key( key, key_sz<<3UL, ks );
 
   fd_aes_encrypt( gcm->H.c, gcm->H.c, ks );

@@ -73,12 +73,8 @@ $ ldd build/firedancer
 
 Firedancer does not aim to be ABI-stable, with a few exceptions.
 This means that symbols may change or disappear arbitrarily between
-different versions of the source code.
-
-The parts of the project written in C try to achieve cross-compiler
-stability.  It should be fine to link together units compiled with
-different versions of GCC, or even a mix of GCC and Clang (as long
-as all originate from the same revision of Firedancer).
+different versions of the source code.  Some symbols use compiler-
+specific ABIs (e.g. GCC strub function attribute).
 
 Some small parts of Firedancer explicitly offer a stable ABI for use
 as a shared library.  The shared library includes the cross-client

@@ -27,7 +27,7 @@ struct __attribute__((aligned(64UL))) fd_aes_gcm_ref_state {
   uint    mres, ares;
   uchar   Xn[48];
 
-  fd_aes_key_ref_t key;
+  fd_aes_key_t key;
 };
 typedef struct fd_aes_gcm_ref_state fd_aes_gcm_ref_t;
 

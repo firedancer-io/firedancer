@@ -159,11 +159,11 @@
 	.octa	0xffffffffffffffffffffffffffffffff
 	.octa	0
 
-// Offsets in struct aes_gcm_key_aesni
-#define OFFSETOF_AESKEYLEN	480
-#define OFFSETOF_H_POWERS	496
-#define OFFSETOF_H_POWERS_XORED	624
-#define OFFSETOF_H_TIMES_X64	688
+// Offsets in struct fd_aes_gcm_aesni_state
+#define OFFSETOF_AESKEYLEN	240
+#define OFFSETOF_H_POWERS	256
+#define OFFSETOF_H_POWERS_XORED	384
+#define OFFSETOF_H_TIMES_X64	448
 
 .text
 
