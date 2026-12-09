@@ -62,6 +62,15 @@ int
 fd_numa_mlock( void const * addr,
                ulong        len );
 
+/* fd_numa_mlock_onfault reserves and validates the lock for
+   [addr,addr+len) without faulting pages yet.  Wraps the Linux
+   `mlock2(2)` syscall with `MLOCK_ONFAULT`.  Returns 0 on success and
+   -1 on failure (errno set, e.g. ENOSYS/EINVAL when unsupported, or
+   ENOMEM/EPERM when the caller lacks lock budget or privilege). */
+
+int
+fd_numa_mlock_onfault( void const * addr,
+                       ulong        len );
 /* fd_numa_mlock unlocks the memory region.  Wraps the `munlock(2)`
    Linux syscall.  See:
 
@@ -157,6 +166,43 @@ fd_shmem_private_map_rand( ulong  size,
 ulong
 fd_numa_private_cpu_cnt( char const * path );
 
+/* fd_shmem_private_mlock locks the page_sz aligned region [mem,mem+sz)
+   like fd_numa_mlock.  Locking a region faults in its pages and the
+   kernel zeroes each page on the faulting thread, at roughly 20 GiB/s
+   per thread.  Regions of at least 2*slice_min bytes are therefore
+   first reserved with fd_numa_mlock_onfault (so insufficient
+   RLIMIT_MEMLOCK or privilege fails without faulting pages), then
+   faulted in as page aligned slices from up to 16 threads (capped by
+   the caller's CPU affinity) with MADV_POPULATE_WRITE, which only
+   takes the mmap lock for reading (concurrent mlock calls serialize on
+   it).  Each thread binds its allocations to the nodes in nodemask, as
+   the caller's mempolicy only applies to the caller's thread.  The
+   region is then locked as before; mlock clears MLOCK_ONFAULT and
+   remains the check that every page is backed, and serves as the
+   fallback when MLOCK_ONFAULT is unavailable.  Returns 0 on success
+   and -1 on failure (errno set). */
+
+int
+fd_shmem_private_mlock( void *        mem,
+                        ulong         sz,
+                        ulong         page_sz,
+                        ulong const * nodemask,
+                        ulong         slice_min );
+
+/* fd_shmem_private_mlock_threads is the worker-count-explicit helper
+   behind fd_shmem_private_mlock.  Uses up to thread_cnt threads
+   (clamped to [1, min(sz/page_sz, 16)]) without applying the caller's
+   CPU affinity cap.  When out_worker_cnt is non-NULL, stores the
+   number of parallel slice workers that executed (0 if parallel
+   population was skipped). */
+
+int
+fd_shmem_private_mlock_threads( void *        mem,
+                                ulong         sz,
+                                ulong         page_sz,
+                                ulong const * nodemask,
+                                ulong         thread_cnt,
+                                ulong *       out_worker_cnt );
 FD_PROTOTYPES_END
 
 #endif /* HEADER_fd_src_util_shmem_fd_shmem_private_h */

@@ -72,6 +72,8 @@ fd_shmem_page_sz_to_cstr( ulong page_sz ) {
 #include <linux/mman.h>
 
 #if FD_HAS_THREADS
+#include <sched.h>
+
 pthread_mutex_t fd_shmem_private_lock[1];
 #endif
 
@@ -162,6 +164,129 @@ fd_shmem_numa_validate( void const * mem,
   }
 
   return 0;
+}
+
+#define FD_SHMEM_PRIVATE_POPULATE_SLICE_MIN  (1UL<<30)
+
+FD_STATIC_ASSERT( FD_SHMEM_PRIVATE_POPULATE_SLICE_MIN>=FD_SHMEM_GIGANTIC_PAGE_SZ, populate_slice_min );
+
+#if FD_HAS_THREADS
+
+#define FD_SHMEM_PRIVATE_POPULATE_THREAD_MAX (16UL)
+
+#ifndef MADV_POPULATE_WRITE
+#define MADV_POPULATE_WRITE (23)
+#endif
+
+struct fd_shmem_private_populate_args {
+  void *        mem;
+  ulong         sz;
+  ulong const * nodemask;
+  int const *   go;       /* nonzero once every thread has been created */
+  int           ran;      /* set to 1 by the executing worker */
+};
+
+typedef struct fd_shmem_private_populate_args fd_shmem_private_populate_args_t;
+
+static void *
+fd_shmem_private_populate_slice( void * _args ) {
+  fd_shmem_private_populate_args_t * args = (fd_shmem_private_populate_args_t *)_args;
+  /* Creating a thread maps its stack, which waits for the mmap lock
+     that a running populate holds for reading.  Starting before every
+     thread exists would run the slices one after another. */
+  while( !FD_VOLATILE_CONST( *args->go ) ) FD_SPIN_PAUSE();
+  args->ran = 1;
+  if( FD_LIKELY( !fd_numa_set_mempolicy( MPOL_BIND | MPOL_F_STATIC_NODES, args->nodemask, FD_SHMEM_NUMA_MAX ) ) ) {
+    (void)madvise( args->mem, args->sz, MADV_POPULATE_WRITE );
+  }
+  return NULL;
+}
+
+#endif /* FD_HAS_THREADS */
+
+int
+fd_shmem_private_mlock_threads( void *        mem,
+                                ulong         sz,
+                                ulong         page_sz,
+                                ulong const * nodemask,
+                                ulong         thread_cnt,
+                                ulong *       out_worker_cnt ) {
+  ulong worker_cnt = 0UL;
+# if FD_HAS_THREADS
+  ulong page_cnt = sz / page_sz;
+  thread_cnt = fd_ulong_min( fd_ulong_min( thread_cnt, page_cnt ), FD_SHMEM_PRIVATE_POPULATE_THREAD_MAX );
+
+  if( FD_UNLIKELY( thread_cnt>1UL ) ) {
+    /* Validate and reserve the caller's MEMLOCK budget before faulting
+       pages so an unprivileged caller or insufficient RLIMIT_MEMLOCK
+       fails without allocating the mapping.  Fall back to plain
+       fd_numa_mlock if mlock2(MLOCK_ONFAULT) is unsupported. */
+    int onfault_err = fd_numa_mlock_onfault( mem, sz );
+    if( FD_UNLIKELY( onfault_err ) ) {
+      if( FD_LIKELY( errno!=ENOSYS && errno!=EINVAL ) ) {
+        if( out_worker_cnt ) *out_worker_cnt = 0UL;
+        return -1;
+      }
+    } else {
+      fd_shmem_private_populate_args_t args   [ FD_SHMEM_PRIVATE_POPULATE_THREAD_MAX ];
+      pthread_t                        thread [ FD_SHMEM_PRIVATE_POPULATE_THREAD_MAX ];
+      int                              spawned[ FD_SHMEM_PRIVATE_POPULATE_THREAD_MAX ];
+      int                              go = 0;
+
+      for( ulong thread_idx=0UL; thread_idx<thread_cnt; thread_idx++ ) {
+        ulong page_lo = (page_cnt* thread_idx     ) / thread_cnt;
+        ulong page_hi = (page_cnt*(thread_idx+1UL)) / thread_cnt;
+        args[ thread_idx ] = (fd_shmem_private_populate_args_t){
+          .mem      = (uchar *)mem + page_lo*page_sz,
+          .sz       = (page_hi-page_lo)*page_sz,
+          .nodemask = nodemask,
+          .go       = &go,
+          .ran      = 0
+        };
+        /* Slice 0 runs on this thread, as does any slice whose thread
+           could not be created. */
+        spawned[ thread_idx ] = thread_idx &&
+                                !pthread_create( &thread[ thread_idx ], NULL, fd_shmem_private_populate_slice, &args[ thread_idx ] );
+      }
+
+      FD_COMPILER_MFENCE();
+      FD_VOLATILE( go ) = 1;
+      FD_COMPILER_MFENCE();
+
+      for( ulong thread_idx=0UL; thread_idx<thread_cnt; thread_idx++ ) {
+        if( !spawned[ thread_idx ] ) fd_shmem_private_populate_slice( &args[ thread_idx ] );
+      }
+
+      for( ulong thread_idx=0UL; thread_idx<thread_cnt; thread_idx++ ) {
+        if( spawned[ thread_idx ] && FD_UNLIKELY( pthread_join( thread[ thread_idx ], NULL ) ) ) {
+          FD_LOG_ERR(( "pthread_join failed" ));
+        }
+        if( (!thread_idx || spawned[ thread_idx ]) && args[ thread_idx ].ran ) worker_cnt++;
+      }
+    }
+  }
+# else
+  (void)page_sz; (void)nodemask; (void)thread_cnt;
+# endif /* FD_HAS_THREADS */
+
+  if( out_worker_cnt ) *out_worker_cnt = worker_cnt;
+  return fd_numa_mlock( mem, sz );
+}
+
+int
+fd_shmem_private_mlock( void *        mem,
+                        ulong         sz,
+                        ulong         page_sz,
+                        ulong const * nodemask,
+                        ulong         slice_min ) {
+  ulong thread_cnt = slice_min ? sz / slice_min : 1UL;
+# if FD_HAS_THREADS
+  cpu_set_t cpu_set[1];
+  if( FD_LIKELY( !sched_getaffinity( 0, sizeof(cpu_set_t), cpu_set ) ) ) {
+    thread_cnt = fd_ulong_min( thread_cnt, (ulong)CPU_COUNT( cpu_set ) );
+  }
+# endif /* FD_HAS_THREADS */
+  return fd_shmem_private_mlock_threads( mem, sz, page_sz, nodemask, thread_cnt, NULL );
 }
 
 /* SHMEM REGION CREATION AND DESTRUCTION ******************************/
@@ -324,9 +449,10 @@ fd_shmem_create_multi_flags( char const *  name,
        been fully backed by pages and these pages will remain resident
        in DRAM at least until the mapping is closed.  We can then
        proceed as usual without the risk of meeting SIGBUS or its
-       friends. */
+       friends.  Large subregions are locked from several threads at
+       once to spread the kernel's page zeroing. */
 
-    if( FD_UNLIKELY( fd_numa_mlock( sub_shmem, sub_sz ) ) ) {
+    if( FD_UNLIKELY( fd_shmem_private_mlock( sub_shmem, sub_sz, page_sz, nodemask, FD_SHMEM_PRIVATE_POPULATE_SLICE_MIN ) ) ) {
       FD_LOG_WARNING(( "sub[%lu]: fd_numa_mlock(\"%s\",%lu KiB) failed (%i-%s)",
                        sub_idx, path, sub_sz>>10, errno, fd_io_strerror( errno ) ));
       ERROR( unmap );
@@ -580,7 +706,7 @@ fd_shmem_acquire_multi( ulong         page_sz,
       ERROR( unmap );
     }
 
-    if( FD_UNLIKELY( fd_numa_mlock( sub_mem, sub_sz ) ) ) {
+    if( FD_UNLIKELY( fd_shmem_private_mlock( sub_mem, sub_sz, page_sz, nodemask, FD_SHMEM_PRIVATE_POPULATE_SLICE_MIN ) ) ) {
       FD_LOG_WARNING(( "sub[%lu]: fd_numa_mlock(anon,%lu KiB) failed (%i-%s)",
                        sub_idx, sub_sz>>10, errno, fd_io_strerror( errno ) ));
       ERROR( unmap );
