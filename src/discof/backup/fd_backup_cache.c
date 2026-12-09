@@ -96,6 +96,7 @@ filter_batch( fd_backup_cache_t * backup,
   found_set_t found[ found_set_word_cnt ];
   found_set_new( found );
 
+  fd_racesan_hook( "backup_cache:pre_walk" );
   uint head[ FD_BACKUP_CACHE_PARA ];
   for( ulong i=0UL; i<FD_BACKUP_CACHE_PARA; i++ ) {
     head[ i ] = frag->acc_idx[ i ]!=UINT_MAX ? idx->acc_map[ backup->chain_idx[ i ] ] : UINT_MAX;
@@ -147,7 +148,12 @@ filter_batch( fd_backup_cache_t * backup,
 
   /* filter out dead elements */
   for( ulong i=0UL; i<FD_BACKUP_CACHE_PARA; i++ ) {
-    if( FD_UNLIKELY( !found_set_test( found, i ) ) ) {
+    uint acc_idx = frag->acc_idx[ i ];
+    fd_accdb_accmeta_t const * m = acc_idx!=UINT_MAX ? &acc_pool[ acc_idx ] : &dead_meta;
+    int rooted = fd_backup_accidx_rooted( idx,
+                                          FD_VOLATILE_CONST( m->key.generation ),
+                                          FD_VOLATILE_CONST( m->lamports       ) );
+    if( FD_UNLIKELY( !found_set_test( found, i ) || !rooted ) ) {
       frag->acc_idx[ i ] = UINT_MAX;
       memset( frag->pubkey[ i ].uc, 0, sizeof(fd_pubkey_t) );
     }
