@@ -13,8 +13,9 @@
    slot.  The snapsv tile serves the files over HTTP.
 
    The files are a small pool opened by run.c before the tiles start,
-   like the snapshot pool.  A peer still downloading a file that is
-   ended is cut off, like a peer downloading a snapshot that is
+   like the snapshot pool.  A closed stream is served to its end,
+   until the stream before it in the pool closes: a peer still reading
+   it then is cut off, like a peer downloading a snapshot that is
    recycled. */
 
 #define _GNU_SOURCE
@@ -37,7 +38,6 @@
 #include "../../flamenco/accdb/fd_accdb.h"
 #include "../../flamenco/runtime/fd_alut.h"
 #include "../../flamenco/runtime/fd_bank.h"
-#include "../../flamenco/runtime/fd_executor_err.h"
 #include "../../flamenco/runtime/fd_system_ids.h"
 #include "../../flamenco/runtime/program/fd_bpf_loader_program.h"
 #include "../../flamenco/runtime/sysvar/fd_sysvar_epoch_schedule.h"
@@ -89,10 +89,11 @@ typedef struct strmk_key strmk_key_t;
 /* One fast boot stream: a growing archive file. */
 
 struct strmk_stream {
+  uint  idx;        /* its pool file */
+  int   fd;
   ulong start_slot; /* the slot the stream starts at */
   ulong end_slot;   /* the last slot of its epoch */
   uchar hash[ 32 ];
-  int   fd;
   ulong file_sz;
 
   fd_accdb_fork_id_t fork_id; /* where a new key is read */
@@ -101,29 +102,23 @@ struct strmk_stream {
 typedef struct strmk_stream strmk_stream_t;
 
 struct fd_strmk {
-  uint  cur;        /* the stream being written, UINT_MAX if none */
+  int   open;       /* a stream is being written */
   uint  next;       /* the pool file the next stream goes in */
   uint  stream_max; /* pool files */
 
-  strmk_stream_t stream[ FD_STRMK_POOL_MAX ];
+  strmk_stream_t stream[1];
 
-  /* in links, and the frag the stem callbacks hand to each other */
-  fd_wksp_t * in_mem   [ FD_TOPO_MAX_TILE_IN_LINKS ];
-  ulong       in_chunk0[ FD_TOPO_MAX_TILE_IN_LINKS ];
-  ulong       in_wmark [ FD_TOPO_MAX_TILE_IN_LINKS ];
-  ulong       in_mtu   [ FD_TOPO_MAX_TILE_IN_LINKS ];
-  union {
-    fd_replay_snap_start_t start;
-    fd_strmk_txn_msg_t     txn;
-    fd_strmk_fec_msg_t     fec;
-  } frag;
+  /* the link from replay */
+  fd_wksp_t * in_mem;
+  ulong       in_chunk0;
+  ulong       in_wmark;
 
   struct {
     int   sob;
     ulong mblks_rem;
     ulong txns_rem;
     ulong buf_sz;
-    uchar buf[ FD_TXN_MTU+FD_SHREDDER_NORMAL_FEC_SET_PAYLOAD_SZ ];
+    uchar buf[ FD_TXN_MTU+FD_STRMK_FEC_DATA_MAX ];
   } leader;
 
   /* keys the blocks touched */
@@ -200,12 +195,13 @@ scratch_footprint( fd_topo_tile_t const * tile ) {
 /* Archive writing                                                    */
 /**********************************************************************/
 
+static uchar const strmk_zero[ 2UL*FD_TAR_BLOCK_SZ ] = {0};
+
 /* zip_push compresses sz bytes into the stream file.  Every tar entry
    is one Zstandard frame, so the last call for an entry ends it. */
 
 static void
 zip_push( fd_strmk_t *      ctx,
-          strmk_stream_t *  stream,
           void const *      data,
           ulong             sz,
           ZSTD_EndDirective directive ) {
@@ -218,14 +214,10 @@ zip_push( fd_strmk_t *      ctx,
       FD_LOG_ERR(( "ZSTD_compressStream2 failed: %s", ZSTD_getErrorName( ret ) ));
     }
     ulong wrote;
-    int   err = fd_io_write( stream->fd, ctx->comp, out.pos, out.pos, &wrote );
+    int   err = fd_io_write( ctx->stream->fd, ctx->comp, out.pos, out.pos, &wrote );
     if( FD_UNLIKELY( err ) ) FD_LOG_ERR(( "fd_io_write failed (%i-%s)", err, fd_io_strerror( err ) ));
-    stream->file_sz += wrote;
-    if( FD_LIKELY( directive==ZSTD_e_end ) ) {
-      if( FD_LIKELY( !ret ) ) break;
-    } else if( FD_LIKELY( in.pos==in.size ) ) {
-      break;
-    }
+    ctx->stream->file_sz += wrote;
+    if( directive==ZSTD_e_end ? !ret : in.pos==in.size ) break;
   }
 }
 
@@ -233,21 +225,9 @@ zip_push( fd_strmk_t *      ctx,
    out to a tar block. */
 
 static void
-zip_pad( fd_strmk_t *     ctx,
-         strmk_stream_t * stream,
-         ulong            content_sz ) {
-  static uchar const zero[ FD_TAR_BLOCK_SZ ] = {0};
-  zip_push( ctx, stream, zero, fd_ulong_align_up( content_sz, FD_TAR_BLOCK_SZ )-content_sz, ZSTD_e_end );
-}
-
-/* strmk_preamble writes the version file and the two directory
-   entries, which carry no content of their own. */
-
-static void
-strmk_preamble( fd_strmk_t *     ctx,
-                strmk_stream_t * stream ) {
-  ulong sz = fd_backup_tar_preamble( ctx->raw, stream->start_slot );
-  zip_push( ctx, stream, ctx->raw, sz, ZSTD_e_end );
+zip_pad( fd_strmk_t * ctx,
+         ulong        content_sz ) {
+  zip_push( ctx, strmk_zero, fd_ulong_align_up( content_sz, FD_TAR_BLOCK_SZ )-content_sz, ZSTD_e_end );
 }
 
 /* strmk_manifest writes the snapshot manifest of the stream's start
@@ -259,33 +239,31 @@ strmk_preamble( fd_strmk_t *     ctx,
    today it takes tens of milliseconds. */
 
 static void
-strmk_manifest( fd_strmk_t *     ctx,
-                strmk_stream_t * stream ) {
+strmk_manifest( fd_strmk_t * ctx ) {
   ulong manifest_sz = ctx->manifest_writer->serialized_sz;
   char  name[ FD_TAR_NAME_SZ ];
-  fd_backup_manifest_name( name, stream->start_slot );
+  fd_backup_manifest_name( name, ctx->stream->start_slot );
 
   fd_tar_meta_t meta;
-  zip_push( ctx, stream, fd_backup_tar_named_hdr( &meta, name, manifest_sz ), sizeof(fd_tar_meta_t), ZSTD_e_continue );
+  zip_push( ctx, fd_backup_tar_named_hdr( &meta, name, manifest_sz ), sizeof(fd_tar_meta_t), ZSTD_e_continue );
 
   ulong wrote = 0UL;
   for(;;) {
     ulong chunk_sz = fd_snap_manifest_serialize( ctx->manifest_writer, ctx->raw, FD_SSMANIFEST_BUF_MIN );
     if( FD_UNLIKELY( !chunk_sz ) ) break;
-    zip_push( ctx, stream, ctx->raw, chunk_sz, ZSTD_e_continue );
+    zip_push( ctx, ctx->raw, chunk_sz, ZSTD_e_continue );
     wrote += chunk_sz;
   }
   FD_CHECK_CRIT( wrote==manifest_sz, "fast boot stream manifest does not match the size the writer measured" );
-  zip_pad( ctx, stream, manifest_sz );
+  zip_pad( ctx, manifest_sz );
 }
 
 /* strmk_status_cache writes the status cache of the stream's start
    slot, as a snapshot has it. */
 
 static void
-strmk_status_cache( fd_strmk_t *     ctx,
-                    strmk_stream_t * stream,
-                    fd_bank_t *      bank ) {
+strmk_status_cache( fd_strmk_t * ctx,
+                    fd_bank_t *  bank ) {
   ulong slot_history_lamports;
   int   slot_history_exec;
   uchar slot_history_owner[ 32UL ];
@@ -298,16 +276,16 @@ strmk_status_cache( fd_strmk_t *     ctx,
   ulong status_cache_sz = fd_txncache_writer_serialized_sz( ctx->txncache_writer );
 
   fd_tar_meta_t meta;
-  zip_push( ctx, stream, fd_backup_tar_named_hdr( &meta, "snapshots/status_cache", status_cache_sz ), sizeof(fd_tar_meta_t), ZSTD_e_continue );
+  zip_push( ctx, fd_backup_tar_named_hdr( &meta, "snapshots/status_cache", status_cache_sz ), sizeof(fd_tar_meta_t), ZSTD_e_continue );
   ulong written = 0UL;
   for(;;) {
     ulong chunk_sz = fd_txncache_writer_serialize( ctx->txncache_writer, ctx->raw, FD_SSMANIFEST_BUF_MIN );
     if( !chunk_sz ) break;
-    zip_push( ctx, stream, ctx->raw, chunk_sz, ZSTD_e_continue );
+    zip_push( ctx, ctx->raw, chunk_sz, ZSTD_e_continue );
     written += chunk_sz;
   }
   FD_CHECK_CRIT( written==status_cache_sz, "status cache size does not match its tar header" );
-  zip_pad( ctx, stream, status_cache_sz );
+  zip_pad( ctx, status_cache_sz );
 }
 
 /**********************************************************************/
@@ -315,19 +293,17 @@ strmk_status_cache( fd_strmk_t *     ctx,
 /**********************************************************************/
 
 /* strmk_announce tells the file server a stream file is ready to serve
-   (FD_STRMK_MSG_OPEN) or is no longer served (FD_STRMK_MSG_CLOSE), the
+   (FD_STRMK_MSG_OPEN) or has stopped growing (FD_STRMK_MSG_CLOSE), the
    way the snapshot maker announces its files. */
 
 static void
 strmk_announce( fd_strmk_t *        ctx,
                 fd_stem_context_t * stem,
-                uint                idx,
                 ulong               msg_type ) {
-  strmk_stream_t * stream = &ctx->stream[ idx ];
-  fd_strmk_msg_t * msg    = fd_chunk_to_laddr( ctx->out.mem, ctx->out.chunk );
-  msg->slot = stream->start_slot;
-  msg->idx  = idx;
-  memcpy( msg->hash, stream->hash, 32UL );
+  fd_strmk_msg_t * msg = fd_chunk_to_laddr( ctx->out.mem, ctx->out.chunk );
+  msg->slot = ctx->stream->start_slot;
+  msg->idx  = ctx->stream->idx;
+  memcpy( msg->hash, ctx->stream->hash, 32UL );
   ulong tspub = fd_frag_meta_ts_comp( fd_tickcount() );
   fd_stem_publish( stem, ctx->out.out_idx, msg_type, ctx->out.chunk, sizeof(fd_strmk_msg_t), 0UL, 0UL, tspub );
   ctx->out.chunk     = fd_dcache_compact_next( ctx->out.chunk, sizeof(fd_strmk_msg_t), ctx->out.chunk0, ctx->out.wmark );
@@ -339,36 +315,27 @@ strmk_announce( fd_strmk_t *        ctx,
   }
 }
 
-/* strmk_done tells replay the tile is finished reading the snapshot
-   bank, so the published root can move on. */
-
-static void
-strmk_done( fd_strmk_t *        ctx,
-            fd_stem_context_t * stem ) {
-  fd_stem_publish( stem, ctx->replay_out_idx, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL );
-}
-
-/* strmk_stream_close ends the stream being written.  A peer still
-   downloading it is cut off when the file server sees the close. */
+/* strmk_stream_close ends the stream being written.  The file server
+   serves it to its end and drops the older stream in the next pool
+   file. */
 
 static void
 strmk_stream_close( fd_strmk_t *        ctx,
                     fd_stem_context_t * stem ) {
-  if( FD_UNLIKELY( ctx->cur==UINT_MAX ) ) return;
-  strmk_stream_t * stream = &ctx->stream[ ctx->cur ];
-  static uchar const end[ 2UL*FD_TAR_BLOCK_SZ ] = {0};
-  zip_push( ctx, stream, end, sizeof(end), ZSTD_e_end );
-  FD_LOG_INFO(( "closing the fast boot stream at slot %lu (%lu bytes)", stream->start_slot, stream->file_sz ));
+  if( FD_UNLIKELY( !ctx->open ) ) return;
+  zip_push( ctx, strmk_zero, sizeof(strmk_zero), ZSTD_e_end );
+  FD_LOG_INFO(( "closing the fast boot stream at slot %lu (%lu bytes)", ctx->stream->start_slot, ctx->stream->file_sz ));
 
-  strmk_announce( ctx, stem, ctx->cur, FD_STRMK_MSG_CLOSE );
-  ctx->cur = UINT_MAX;
+  strmk_announce( ctx, stem, FD_STRMK_MSG_CLOSE );
+  ctx->open = 0;
 }
 
 /**********************************************************************/
 /* Account keys                                                       */
 /**********************************************************************/
 
-/* strmk_key_prune frees the keys last touched at or below slot. */
+/* strmk_key_prune frees the keys last touched at or below slot and
+   remembers the slot. */
 
 static void
 strmk_key_prune( fd_strmk_t * ctx,
@@ -380,6 +347,7 @@ strmk_key_prune( fd_strmk_t * ctx,
     key->slot = ULONG_MAX;
     strmk_key_pool_ele_release( ctx->key_pool, key );
   }
+  ctx->pruned_slot = fd_ulong_max( ctx->pruned_slot, slot );
 }
 
 /**********************************************************************/
@@ -390,14 +358,13 @@ strmk_key_prune( fd_strmk_t * ctx,
    entry. */
 
 static void
-strmk_appendvec_flush( fd_strmk_t *     ctx,
-                       strmk_stream_t * stream ) {
+strmk_appendvec_flush( fd_strmk_t * ctx ) {
   char name[ FD_TAR_NAME_SZ ];
   FD_TEST( fd_cstr_printf_check( name, sizeof(name), NULL, "accounts/%lu.0", ctx->current_slot ) );
   fd_tar_meta_t meta;
-  zip_push( ctx, stream, fd_backup_tar_named_hdr( &meta, name, ctx->raw_sz ), sizeof(fd_tar_meta_t), ZSTD_e_continue );
-  zip_push( ctx, stream, ctx->raw, ctx->raw_sz, ZSTD_e_continue );
-  zip_pad ( ctx, stream, ctx->raw_sz );
+  zip_push( ctx, fd_backup_tar_named_hdr( &meta, name, ctx->raw_sz ), sizeof(fd_tar_meta_t), ZSTD_e_continue );
+  zip_push( ctx, ctx->raw, ctx->raw_sz, ZSTD_e_continue );
+  zip_pad ( ctx, ctx->raw_sz );
   ctx->raw_sz = 0UL;
   ctx->metrics.appendvec_cnt++;
 }
@@ -414,9 +381,8 @@ strmk_send_key( fd_strmk_t *        ctx,
 
 static void
 strmk_appendvec_add( fd_strmk_t *        ctx,
-                     strmk_stream_t *    stream,
                      fd_pubkey_t const * key ) {
-  if( FD_UNLIKELY( ctx->raw_sz+sizeof(snap_acc_hdr_t)+FD_RUNTIME_ACC_SZ_MAX>FD_SSMANIFEST_BUF_MIN ) ) strmk_appendvec_flush( ctx, stream );
+  if( FD_UNLIKELY( ctx->raw_sz+sizeof(snap_acc_hdr_t)+FD_RUNTIME_ACC_SZ_MAX>FD_SSMANIFEST_BUF_MIN ) ) strmk_appendvec_flush( ctx );
 
   snap_acc_hdr_t * hdr = (snap_acc_hdr_t *)( ctx->raw+ctx->raw_sz );
   memset( hdr, 0, sizeof(snap_acc_hdr_t) );
@@ -425,7 +391,7 @@ strmk_appendvec_add( fd_strmk_t *        ctx,
   ulong lamports   = 0UL;
   ulong data_len   = 0UL;
   int   executable = 0;
-  int   source = fd_accdb_read_one_nocache( ctx->accdb, stream->fork_id, key->uc, &lamports, &executable, hdr->owner.uc, (uchar *)( hdr+1 ), &data_len );
+  int   source = fd_accdb_read_one_nocache( ctx->accdb, ctx->stream->fork_id, key->uc, &lamports, &executable, hdr->owner.uc, (uchar *)( hdr+1 ), &data_len );
   FD_CHECK_CRIT( data_len<=FD_RUNTIME_ACC_SZ_MAX, "accdb returned an oversized account" );
   hdr->lamports   = lamports;
   hdr->executable = (uchar)!!executable;
@@ -440,9 +406,8 @@ strmk_appendvec_add( fd_strmk_t *        ctx,
 
   if( FD_UNLIKELY( source!=FD_ACCDB_READ_ONE_NOCACHE_MISS && !memcmp( hdr->owner.uc, fd_solana_bpf_loader_upgradeable_program_id.key, 32UL ) ) ) {
     fd_bpf_state_t state[1];
-    if( FD_LIKELY( fd_bpf_loader_program_get_state2( (uchar const *)( hdr+1 ), data_len, state )==FD_EXECUTOR_INSTR_SUCCESS &&
-                   state->discriminant==FD_BPF_STATE_PROGRAM ) ) {
-      strmk_send_key( ctx, &state->inner.program.programdata_address, stream->start_slot );
+    if( FD_LIKELY( !fd_bpf_state_decode( state, (uchar const *)( hdr+1 ), data_len ) && state->discriminant==FD_BPF_STATE_PROGRAM ) ) {
+      strmk_send_key( ctx, &state->inner.program.programdata_address, ctx->stream->start_slot );
     }
   }
 }
@@ -454,25 +419,20 @@ static void
 strmk_send_key( fd_strmk_t *        ctx,
                 fd_pubkey_t const * key,
                 ulong               slot ) {
-  strmk_stream_t * stream = ctx->cur!=UINT_MAX ? &ctx->stream[ ctx->cur ] : NULL;
-  strmk_key_t *    ele    = strmk_key_map_ele_query( ctx->key_map, key, NULL, ctx->key_pool );
-
   /* Keys of blocks past the stream's epoch are stored, not sent. */
-  if( FD_UNLIKELY( stream && slot>stream->end_slot ) ) stream = NULL;
+  int           send = ctx->open && slot<=ctx->stream->end_slot;
+  strmk_key_t * ele  = strmk_key_map_ele_query( ctx->key_map, key, NULL, ctx->key_pool );
 
   if( FD_LIKELY( ele ) ) {
     ele->slot = fd_ulong_max( ele->slot, slot );
-    ctx->metrics.key_skipped_cnt += !!stream;
+    ctx->metrics.key_skipped_cnt += (ulong)send;
     return;
   }
 
   /* Evict older entries in the very rare case that the pool fills up. */
   if( FD_UNLIKELY( !strmk_key_pool_free( ctx->key_pool ) ) ) {
     ulong old = fd_ulong_sat_sub( ctx->current_slot, STRMK_WINDOW );
-    if( old>ctx->pruned_slot ) {
-      strmk_key_prune( ctx, old );
-      ctx->pruned_slot = old;
-    }
+    if( old>ctx->pruned_slot ) strmk_key_prune( ctx, old );
   }
 
   if( FD_LIKELY( strmk_key_pool_free( ctx->key_pool ) ) ) {
@@ -486,33 +446,31 @@ strmk_send_key( fd_strmk_t *        ctx,
     ctx->dropped_slot = fd_ulong_max( ctx->dropped_slot, slot );
   }
 
-  if( stream ) strmk_appendvec_add( ctx, stream, key );
+  if( send ) strmk_appendvec_add( ctx, key );
 }
 
 /* strmk_catch_up sends the keys touched above the stream start:
    blocks that ran before the stream opened touched them. */
 
 static void
-strmk_catch_up( fd_strmk_t *     ctx,
-                strmk_stream_t * stream ) {
+strmk_catch_up( fd_strmk_t * ctx ) {
   for( ulong i=0UL; i<STRMK_KEY_MAX; i++ ) {
     strmk_key_t * key = strmk_key_pool_ele( ctx->key_pool, i );
-    if( key->slot!=ULONG_MAX && key->slot>stream->start_slot ) {
-      strmk_appendvec_add( ctx, stream, &key->key );
+    if( key->slot!=ULONG_MAX && key->slot>ctx->stream->start_slot ) {
+      strmk_appendvec_add( ctx, &key->key );
     }
   }
 
-  if( ctx->raw_sz ) strmk_appendvec_flush( ctx, stream );
+  if( ctx->raw_sz ) strmk_appendvec_flush( ctx );
 }
 
 /* strmk_runtime_keys sends runtime-wide accounts (e.g. sysvars,
    feature gates, vote accounts, fee collectors). */
 
 static void
-strmk_runtime_keys( fd_strmk_t *     ctx,
-                    strmk_stream_t * stream,
-                    fd_bank_t *      bank ) {
-  ulong slot = stream->start_slot;
+strmk_runtime_keys( fd_strmk_t * ctx,
+                    fd_bank_t *  bank ) {
+  ulong slot = ctx->stream->start_slot;
 
   fd_pubkey_t const * sysvar[] = {
     &fd_sysvar_recent_block_hashes_id, &fd_sysvar_clock_id,          &fd_sysvar_slot_history_id,
@@ -549,7 +507,7 @@ strmk_runtime_keys( fd_strmk_t *     ctx,
     }
   }
 
-  if( ctx->raw_sz ) strmk_appendvec_flush( ctx, stream );
+  if( ctx->raw_sz ) strmk_appendvec_flush( ctx );
 }
 
 /* strmk_store_keys records the keys of one transaction and sends the
@@ -563,13 +521,11 @@ strmk_store_keys( fd_strmk_t *        ctx,
   ctx->metrics.key_cnt += key_cnt;
   ctx->current_slot = fd_ulong_max( ctx->current_slot, slot );
 
-  strmk_stream_t * stream = ctx->cur!=UINT_MAX ? &ctx->stream[ ctx->cur ] : NULL;
-
   for( ulong i=0UL; i<key_cnt; i++ ) {
     strmk_send_key( ctx, &keys[ i ], slot );
   }
 
-  if( ctx->raw_sz ) strmk_appendvec_flush( ctx, stream );
+  if( ctx->raw_sz ) strmk_appendvec_flush( ctx );
 }
 
 /* strmk_alut_keys writes the addresses a transaction picks from one
@@ -616,10 +572,9 @@ strmk_store_txn( fd_strmk_t *               ctx,
     ctx->dropped_slot = fd_ulong_max( ctx->dropped_slot, msg->slot );
   }
 
-  if( ctx->cur!=UINT_MAX ) {
-    strmk_stream_t * stream = &ctx->stream[ ctx->cur ];
-    if( msg->slot<=stream->start_slot ) return;
-    stream->fork_id = msg->parent_fork_id;
+  if( ctx->open ) {
+    if( msg->slot<=ctx->stream->start_slot ) return;
+    ctx->stream->fork_id = msg->parent_fork_id;
   }
 
   fd_txn_t const * txn     = TXN( msg->txn );
@@ -709,19 +664,20 @@ strmk_stream_start( fd_strmk_t *                   ctx,
     return;
   }
 
-  /* the next file: the file server dropped the closed stream in it
-     when it saw the last CLOSE */
-  uint idx = ctx->next;
-  ctx->next = ( idx+1U )%ctx->stream_max;
-
   fd_bank_t * bank = fd_banks_bank_query( ctx->banks, msg->bank_idx );
   FD_CHECK_CRIT( bank && bank->f.slot==msg->slot, "snapshot bank is not the one replay named" );
 
   long now = fd_log_wallclock();
-  strmk_stream_t * stream = &ctx->stream[ idx ];
+
+  /* the next file: the file server dropped the closed stream in it
+     when it saw the last CLOSE */
+  strmk_stream_t * stream = ctx->stream;
+  stream->idx        = ctx->next;
+  stream->fd         = FD_STRMK_FD( stream->idx );
   stream->start_slot = msg->slot;
   stream->end_slot   = fd_epoch_slot0( &bank->f.epoch_schedule, bank->f.epoch+1UL )-1UL;
   stream->file_sz    = 0UL;
+  stream->fork_id    = bank->accdb_fork_id;
   fd_blake3_hash( bank->f.lthash.bytes, FD_LTHASH_LEN_BYTES, stream->hash );
 
   if( FD_UNLIKELY( -1==ftruncate( stream->fd, 0L ) ) ) {
@@ -730,83 +686,70 @@ strmk_stream_start( fd_strmk_t *                   ctx,
   if( FD_UNLIKELY( -1==lseek( stream->fd, 0L, SEEK_SET ) ) ) {
     FD_LOG_ERR(( "lseek(fast boot stream) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
   }
-  ulong zst_err = ZSTD_CCtx_reset( ctx->zstd, ZSTD_reset_session_only );
-  if( FD_UNLIKELY( ZSTD_isError( zst_err ) ) ) {
-    FD_LOG_ERR(( "ZSTD_CCtx_reset failed: %s", ZSTD_getErrorName( zst_err ) ));
-  }
 
   fd_ssmanifest_writer_init( ctx->manifest_writer, bank, &msg->leader, ctx->accdb, bank->accdb_fork_id, ctx->raw );
-  strmk_preamble( ctx, stream );
-  strmk_manifest( ctx, stream );
-  strmk_status_cache( ctx, stream, bank );
-  ctx->cur = idx;
+  ulong preamble_sz = fd_backup_tar_preamble( ctx->raw, stream->start_slot );
+  zip_push( ctx, ctx->raw, preamble_sz, ZSTD_e_end );
+  strmk_manifest( ctx );
+  strmk_status_cache( ctx, bank );
+  ctx->open = 1;
 
-  stream->fork_id = bank->accdb_fork_id;
   /* the snapshot has the keys at or below its slot */
   strmk_key_prune( ctx, stream->start_slot );
-  ctx->pruned_slot = fd_ulong_max( ctx->pruned_slot, stream->start_slot );
-  strmk_runtime_keys( ctx, stream, bank );
-  strmk_catch_up( ctx, stream );
+  strmk_runtime_keys( ctx, bank );
+  strmk_catch_up( ctx );
 
   /* A full pool that freed keys while the stream opened lost them
      for it too. */
   if( FD_UNLIKELY( ctx->pruned_slot>stream->start_slot ) ) {
     FD_LOG_WARNING(( "no fast boot stream at slot %lu: keys up to slot %lu were lost", stream->start_slot, ctx->pruned_slot ));
-    ctx->cur  = UINT_MAX;
-    ctx->next = idx;
+    ctx->open = 0;
     return;
   }
 
   FD_LOG_NOTICE(( "fast boot stream at slot %lu opened in %ld millis (%lu bytes)",
                   stream->start_slot, ( fd_log_wallclock()-now )/(1000L*1000L), stream->file_sz ));
 
-  strmk_announce( ctx, stem, idx, FD_STRMK_MSG_OPEN );
+  ctx->next = ( stream->idx+1U )%ctx->stream_max;
+  strmk_announce( ctx, stem, FD_STRMK_MSG_OPEN );
 }
 
-static void
-during_frag( fd_strmk_t * ctx,
-             ulong        in_idx,
-             ulong        seq,
-             ulong        sig,
-             ulong        chunk,
-             ulong        sz,
-             ulong        ctl ) {
-  (void)seq; (void)sig; (void)ctl;
-  FD_CHECK_CRIT( chunk>=ctx->in_chunk0[ in_idx ] &&
-                 chunk<=ctx->in_wmark [ in_idx ] &&
-                 sz   <=ctx->in_mtu   [ in_idx ], "input frag is out-of-bounds" );
-  fd_memcpy( &ctx->frag, fd_chunk_to_laddr_const( ctx->in_mem[ in_idx ], chunk ), sz );
-}
-
-static void
-after_frag( fd_strmk_t *        ctx,
-            ulong               in_idx,
-            ulong               seq,
-            ulong               sig,
-            ulong               sz,
-            ulong               tsorig,
-            ulong               tspub,
-            fd_stem_context_t * stem ) {
-  (void)in_idx; (void)seq; (void)tsorig; (void)tspub;
+static int
+returnable_frag( fd_strmk_t *        ctx,
+                 ulong               in_idx,
+                 ulong               seq,
+                 ulong               sig,
+                 ulong               chunk,
+                 ulong               sz,
+                 ulong               ctl,
+                 ulong               tsorig,
+                 ulong               tspub,
+                 fd_stem_context_t * stem ) {
+  (void)in_idx; (void)seq; (void)ctl; (void)tsorig; (void)tspub;
+  FD_CHECK_CRIT( chunk>=ctx->in_chunk0 && chunk<=ctx->in_wmark, "input frag is out-of-bounds" );
+  void const * msg = fd_chunk_to_laddr_const( ctx->in_mem, chunk );
 
   switch( sig ) {
   case REPLAY_SIG_STREAM_TXN:
     FD_CHECK_CRIT( sz==sizeof(fd_strmk_txn_msg_t), "bad transaction message" );
-    strmk_store_txn( ctx, &ctx->frag.txn );
+    strmk_store_txn( ctx, msg );
     break;
   case REPLAY_SIG_STREAM_STOP:
     strmk_stream_close( ctx, stem );
     break;
   case REPLAY_SIG_SNAP_START:
+    FD_CHECK_CRIT( sz==sizeof(fd_replay_snap_start_t), "bad snapshot start message" );
     strmk_stream_close( ctx, stem );
-    strmk_stream_start( ctx, stem, &ctx->frag.start );
-    strmk_done( ctx, stem );
+    strmk_stream_start( ctx, stem, msg );
+    /* replay holds the snapshot bank until this answer */
+    fd_stem_publish( stem, ctx->replay_out_idx, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL );
     break;
   case REPLAY_SIG_STREAM_FEC:
-    FD_CHECK_CRIT( sz-offsetof( fd_strmk_fec_msg_t, data )<=sizeof(ctx->frag.fec.data), "bad FEC set message" );
-    strmk_leader_fec( ctx, &ctx->frag.fec, sz-offsetof( fd_strmk_fec_msg_t, data ) );
+    FD_CHECK_CRIT( sz-offsetof( fd_strmk_fec_msg_t, data )<=FD_STRMK_FEC_DATA_MAX, "bad FEC set message" );
+    strmk_leader_fec( ctx, msg, sz-offsetof( fd_strmk_fec_msg_t, data ) );
     break;
   }
+  return 0;
 }
 
 static void
@@ -887,9 +830,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ulong end = FD_SCRATCH_ALLOC_FINI( l, scratch_align() );
   FD_CHECK_CRIT( end==(ulong)scratch + scratch_footprint( tile ), "bug when calculating tile memory layout" );
 
-  ctx->cur       = UINT_MAX;
-  ctx->next      = 0U;
-  ctx->raw       = _raw;
+  ctx->raw = _raw;
 
   ctx->zstd = ZSTD_initStaticCStream( _zst, zst_sz );
   FD_TEST( ctx->zstd );
@@ -899,11 +840,7 @@ unprivileged_init( fd_topo_t const *      topo,
   }
 
   ctx->stream_max = (uint)tile->strmk.stream_max;
-  for( uint i=0U; i<ctx->stream_max; i++ ) ctx->stream[ i ].fd = FD_STRMK_FD( i );
 
-  ctx->current_slot = 0UL;
-  ctx->pruned_slot  = 0UL;
-  ctx->dropped_slot = 0UL;
   ctx->key_map  = strmk_key_map_join( strmk_key_map_new( _map, strmk_key_map_chain_cnt_est( STRMK_KEY_MAX ), ctx->key_seed ) );
   ctx->key_pool = strmk_key_pool_join( strmk_key_pool_new( _pool, STRMK_KEY_MAX ) );
   FD_TEST( ctx->key_map && ctx->key_pool );
@@ -929,28 +866,22 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->accdb = fd_accdb_join_readonly( _accdb, accdb_shmem, epoch_fseq, FD_ACCDB_FD_RO );
   FD_TEST( ctx->accdb );
 
-  FD_CHECK_ERR( fd_topo_find_tile_in_link( topo, tile, "replay_strmk", 0UL )!=ULONG_MAX, "missing replay_strmk link" );
-  for( ulong i=0UL; i<tile->in_cnt; i++ ) {
-    fd_topo_link_t const * link = &topo->links[ tile->in_link_id[ i ] ];
-    if( FD_UNLIKELY( strcmp( link->name, "replay_strmk" ) ) ) FD_LOG_ERR(( "unexpected input link \"%s\"", link->name ));
-    FD_TEST( link->dcache );
-    ctx->in_mem   [ i ] = fd_wksp_containing( link->dcache );
-    FD_TEST( ctx->in_mem[ i ] );
-    ctx->in_chunk0[ i ] = fd_dcache_compact_chunk0( ctx->in_mem[ i ], link->dcache );
-    ctx->in_wmark [ i ] = fd_dcache_compact_wmark ( ctx->in_mem[ i ], link->dcache, link->mtu );
-    ctx->in_mtu   [ i ] = link->mtu;
-    FD_CHECK_ERR( link->mtu<=sizeof(ctx->frag), "input link MTU too large" );
-  }
+  FD_CHECK_ERR( tile->in_cnt==1UL, "strmk takes one input link" );
+  fd_topo_link_t const * in_link = &topo->links[ tile->in_link_id[ 0 ] ];
+  FD_CHECK_ERR( !strcmp( in_link->name, "replay_strmk" ) && tile->in_link_reliable[ 0 ], "missing reliable replay_strmk link" );
+  ctx->in_mem    = fd_wksp_containing( in_link->dcache );
+  FD_TEST( ctx->in_mem );
+  ctx->in_chunk0 = fd_dcache_compact_chunk0( ctx->in_mem, in_link->dcache );
+  ctx->in_wmark  = fd_dcache_compact_wmark ( ctx->in_mem, in_link->dcache, in_link->mtu );
 
   /* The tile gives banks back to replay on strmk_replay and tells the
      file server about stream files on strmk_out. */
   ctx->replay_out_idx = fd_topo_find_tile_out_link( topo, tile, "strmk_replay", 0UL );
   FD_CHECK_ERR( ctx->replay_out_idx!=ULONG_MAX, "missing strmk_replay link" );
-  ulong out_idx = fd_topo_find_tile_out_link( topo, tile, "strmk_out", 0UL );
-  FD_CHECK_ERR( out_idx!=ULONG_MAX, "missing strmk_out link" );
-  fd_topo_link_t const * out_link = &topo->links[ tile->out_link_id[ out_idx ] ];
+  ctx->out.out_idx = fd_topo_find_tile_out_link( topo, tile, "strmk_out", 0UL );
+  FD_CHECK_ERR( ctx->out.out_idx!=ULONG_MAX, "missing strmk_out link" );
+  fd_topo_link_t const * out_link = &topo->links[ tile->out_link_id[ ctx->out.out_idx ] ];
   FD_CHECK_ERR( out_link->mtu>=sizeof(fd_strmk_msg_t), "strmk_out link MTU too small" );
-  ctx->out.out_idx  = out_idx;
   ctx->out.mem      = fd_wksp_containing( out_link->dcache );
   ctx->out.chunk0   = fd_dcache_compact_chunk0( ctx->out.mem, out_link->dcache );
   ctx->out.wmark    = fd_dcache_compact_wmark ( ctx->out.mem, out_link->dcache, out_link->mtu );
@@ -963,11 +894,10 @@ unprivileged_init( fd_topo_t const *      topo,
 
 #define STEM_BURST (4UL)
 
-#define STEM_CALLBACK_CONTEXT_TYPE  fd_strmk_t
-#define STEM_CALLBACK_CONTEXT_ALIGN alignof(fd_strmk_t)
-#define STEM_CALLBACK_DURING_FRAG   during_frag
-#define STEM_CALLBACK_AFTER_FRAG    after_frag
-#define STEM_CALLBACK_METRICS_WRITE metrics_write
+#define STEM_CALLBACK_CONTEXT_TYPE    fd_strmk_t
+#define STEM_CALLBACK_CONTEXT_ALIGN   alignof(fd_strmk_t)
+#define STEM_CALLBACK_RETURNABLE_FRAG returnable_frag
+#define STEM_CALLBACK_METRICS_WRITE   metrics_write
 
 #include "../../disco/stem/fd_stem.c"
 
