@@ -63,8 +63,10 @@ hugetlb_kib( ulong pid ) {
   do {
     sz = read( fd, buf, sizeof(buf)-1UL );
   }while( FD_UNLIKELY( -1L==sz && errno==EINTR ) );
-  if( FD_UNLIKELY( sz<0L ) ) FD_LOG_ERR(( "error reading `%s` (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+  int read_errno = errno;
   if( FD_UNLIKELY( -1==close( fd ) ) ) FD_LOG_ERR(( "error closing `%s` (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+  if( FD_UNLIKELY( sz<0L && read_errno==ESRCH ) ) return 0UL; /* exited since the open */
+  if( FD_UNLIKELY( sz<0L ) ) FD_LOG_ERR(( "error reading `%s` (%i-%s)", path, read_errno, fd_io_strerror( read_errno ) ));
   buf[ sz ] = '\0';
 
   char const * line = strstr( buf, "\nHugetlbPages:" );
@@ -185,10 +187,11 @@ check_hugepages( config_t const * config,
 
     if( FD_UNLIKELY( strstr( line, "anon_hugepage" ) || strstr( line, "memfd:" ) ) ) maybe_huge = 1;
   }
-  if( FD_UNLIKELY( ferror( fp ) ) )
-    FD_LOG_ERR(( "error reading `%s` (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+  int read_errno = ferror( fp ) ? errno : 0;
   if( FD_LIKELY( fclose( fp ) ) )
     FD_LOG_ERR(( "error closing `%s` (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+  if( FD_UNLIKELY( read_errno==ESRCH ) ) return KILL_NO;
+  if( FD_UNLIKELY( read_errno ) ) FD_LOG_ERR(( "error reading `%s` (%i-%s)", path, read_errno, fd_io_strerror( read_errno ) ));
 
   if( FD_UNLIKELY( result ) ) return result;
 
@@ -208,10 +211,12 @@ check_hugepages( config_t const * config,
       break;
     }
   }
-  if( FD_UNLIKELY( ferror( fp ) ) )
-    FD_LOG_ERR(( "error reading `%s` (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+  read_errno = ferror( fp ) ? errno : 0;
   if( FD_LIKELY( fclose( fp ) ) )
     FD_LOG_ERR(( "error closing `%s` (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+  if( FD_UNLIKELY( read_errno==ESRCH ) ) return KILL_NO; /* exited mid-read */
+  if( FD_UNLIKELY( read_errno ) )
+    FD_LOG_ERR(( "error reading `%s` (%i-%s)", path, read_errno, fd_io_strerror( read_errno ) ));
 
   return result;
 }
