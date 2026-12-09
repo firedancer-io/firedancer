@@ -617,9 +617,9 @@ KeyExpansion( uchar const * key,
  * Expand the cipher key into the encryption key schedule.
  */
 int
-fd_aes_ref_set_encrypt_key( uchar const *      userKey,
-                            ulong const        bits,
-                            fd_aes_key_ref_t * key ) {
+fd_aes_ref_set_encrypt_key( uchar const *  userKey,
+                            ulong const    bits,
+                            fd_aes_key_t * key ) {
   ulong *rk;
 
   if (!userKey || !key)
@@ -628,15 +628,10 @@ fd_aes_ref_set_encrypt_key( uchar const *      userKey,
       return -2;
 
   rk = (ulong *)fd_type_pun( key->rd_key );  /* strict aliasing violation */
+  key->key_sz = (uint)(bits >> 3);
 
-  if (bits == 128)
-      key->rounds = 10;
-  else if (bits == 192)
-      key->rounds = 12;
-  else
-      key->rounds = 14;
-
-  KeyExpansion(userKey, rk, key->rounds, (int)(bits/32UL) );
+  int rounds = (int)(bits >> 5) + 6;
+  KeyExpansion(userKey, rk, rounds, (int)(bits/32UL) );
   return 0;
 }
 
@@ -644,9 +639,9 @@ fd_aes_ref_set_encrypt_key( uchar const *      userKey,
  * Expand the cipher key into the decryption key schedule.
  */
 int
-fd_aes_ref_set_decrypt_key( uchar const *      userKey,
-                            ulong const        bits,
-                            fd_aes_key_ref_t * key ) {
+fd_aes_ref_set_decrypt_key( uchar const *  userKey,
+                            ulong const    bits,
+                            fd_aes_key_t * key ) {
   return fd_aes_ref_set_encrypt_key(userKey, bits, key);
 }
 
@@ -655,14 +650,14 @@ fd_aes_ref_set_decrypt_key( uchar const *      userKey,
  * in and out can overlap
  */
 void
-fd_aes_ref_encrypt_core( uchar const *            in,
-                         uchar *                  out,
-                         fd_aes_key_ref_t const * key ) {
+fd_aes_ref_encrypt_core( uchar const *        in,
+                         uchar *              out,
+                         fd_aes_key_t const * key ) {
 
   FD_DCHECK_CRIT( in && out && key, "invalid params" );
   ulong const * rk = (ulong *)fd_type_pun_const( key->rd_key );
 
-  Cipher(in, out, rk, key->rounds);
+  Cipher(in, out, rk, (int)(key->key_sz >> 2) + 6);
 }
 
 /*
@@ -670,12 +665,12 @@ fd_aes_ref_encrypt_core( uchar const *            in,
  * in and out can overlap
  */
 void
-fd_aes_ref_decrypt_core( uchar const *            in,
-                         uchar *                  out,
-                         fd_aes_key_ref_t const * key ) {
+fd_aes_ref_decrypt_core( uchar const *        in,
+                         uchar *              out,
+                         fd_aes_key_t const * key ) {
 
   FD_DCHECK_CRIT( in && out && key, "invalid params" );
   ulong const * rk = (ulong const *)fd_type_pun_const( key->rd_key );
 
-  InvCipher(in, out, rk, key->rounds );
+  InvCipher(in, out, rk, (int)(key->key_sz >> 2) + 6);
 }

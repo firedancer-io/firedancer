@@ -29,7 +29,22 @@ fixture_key_expansion_128_zeros[ 176 ] = {
 
 #if FD_HAS_AESNI
 
-/* FIPS 197, Appendix A.2 and A.3. */
+/* FIPS 197, Appendix C.1, C.2, and C.3. */
+
+static uchar const __attribute__((aligned(16UL)))
+fixture_key_expansion_128[ 176 ] = {
+  0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,
+  0xd6,0xaa,0x74,0xfd,0xd2,0xaf,0x72,0xfa,0xda,0xa6,0x78,0xf1,0xd6,0xab,0x76,0xfe,
+  0xb6,0x92,0xcf,0x0b,0x64,0x3d,0xbd,0xf1,0xbe,0x9b,0xc5,0x00,0x68,0x30,0xb3,0xfe,
+  0xb6,0xff,0x74,0x4e,0xd2,0xc2,0xc9,0xbf,0x6c,0x59,0x0c,0xbf,0x04,0x69,0xbf,0x41,
+  0x47,0xf7,0xf7,0xbc,0x95,0x35,0x3e,0x03,0xf9,0x6c,0x32,0xbc,0xfd,0x05,0x8d,0xfd,
+  0x3c,0xaa,0xa3,0xe8,0xa9,0x9f,0x9d,0xeb,0x50,0xf3,0xaf,0x57,0xad,0xf6,0x22,0xaa,
+  0x5e,0x39,0x0f,0x7d,0xf7,0xa6,0x92,0x96,0xa7,0x55,0x3d,0xc1,0x0a,0xa3,0x1f,0x6b,
+  0x14,0xf9,0x70,0x1a,0xe3,0x5f,0xe2,0x8c,0x44,0x0a,0xdf,0x4d,0x4e,0xa9,0xc0,0x26,
+  0x47,0x43,0x87,0x35,0xa4,0x1c,0x65,0xb9,0xe0,0x16,0xba,0xf4,0xae,0xbf,0x7a,0xd2,
+  0x54,0x99,0x32,0xd1,0xf0,0x85,0x57,0x68,0x10,0x93,0xed,0x9c,0xbe,0x2c,0x97,0x4e,
+  0x13,0x11,0x1d,0x7f,0xe3,0x94,0x4a,0x17,0xf3,0x07,0xa7,0x8b,0x4d,0x2b,0x30,0xc5
+};
 
 static uchar const __attribute__((aligned(16UL)))
 fixture_key_expansion_192[ 208 ] = {
@@ -71,8 +86,7 @@ fixture_key_expansion_256[ 240 ] = {
 
 void
 test_key_expansion_zeros( ulong         bit_cnt,
-                          uchar const * expected,
-                          int           expected_round_cnt ) {
+                          uchar const * expected ) {
 
   ulong expanded_key_sz = 176UL + ( (bit_cnt-128UL)>>1UL );
 
@@ -82,8 +96,8 @@ test_key_expansion_zeros( ulong         bit_cnt,
 
   fd_memset( expanded, 0, sizeof(fd_aes_key_t) );
   fd_aes_ref_set_encrypt_key( key, bit_cnt, expanded );
-  FD_TEST( 0==memcmp( expanded, expected, expanded_key_sz ) );
-  FD_TEST( expanded->rounds == expected_round_cnt );
+  FD_TEST( 0==memcmp( expanded->rd_key, expected, expanded_key_sz ) );
+  FD_TEST( expanded->key_sz == (uint)(bit_cnt>>3) );
   FD_LOG_INFO(( "OK: AES-%lu encrypt key expansion (ref)", bit_cnt ));
 
 }
@@ -94,8 +108,10 @@ static void
 test_aes_gcm_key_expansion( ulong         key_sz,
                             uchar const * expected_enc,
                             ulong         expected_enc_sz ) {
-  uchar key[ 32 ];
-  for( ulong i=0UL; i<sizeof(key); i++ ) key[i] = (uchar)i;
+  /* Use an intentionally unaligned key buffer (+1) to verify unaligned loads */
+  uchar key_buf[ 33 ];
+  uchar * key = key_buf + 1;
+  for( ulong i=0UL; i<32UL; i++ ) key[i] = (uchar)i;
 
   uchar const iv[ 12 ] = {0};
   fd_aes_gcm_t gcm[1] __attribute__((aligned(FD_AES_GCM_ALIGN)));
@@ -104,18 +120,42 @@ test_aes_gcm_key_expansion( ulong         key_sz,
   ulong nr = (key_sz>>2) + 6UL;
   FD_TEST( expected_enc_sz==(nr+1UL)*16UL );
   FD_TEST( gcm->key.key_sz==(uint)key_sz );
-  FD_TEST( 0==memcmp( gcm->key.key_enc, expected_enc, expected_enc_sz ) );
+  FD_TEST( 0==memcmp( gcm->key.rd_key, expected_enc, expected_enc_sz ) );
 
-  fd_aes_key_ref_t expanded_enc[1];
-  fd_aes_set_encrypt_key( key, key_sz<<3, expanded_enc );
-  FD_TEST( 0==memcmp( expanded_enc->rd_key, expected_enc, expected_enc_sz ) );
-  FD_TEST( expanded_enc->rounds==(int)(nr-1UL) );
+  /* Also verify unaligned fd_aes_key_t (4-byte aligned, not 16-byte) */
+  struct {
+    uint         pad;
+    fd_aes_key_t key;
+  } unaligned_enc, unaligned_dec;
 
-  fd_aes_key_ref_t expected_dec[1];
-  fd_aes_set_decrypt_key( key, key_sz<<3, expected_dec );
-  FD_TEST( 0==memcmp( gcm->key.key_dec, expected_dec->rd_key, expected_enc_sz ) );
+  fd_aes_set_encrypt_key( key, key_sz<<3, &unaligned_enc.key );
+  FD_TEST( 0==memcmp( unaligned_enc.key.rd_key, expected_enc, expected_enc_sz ) );
+  FD_TEST( unaligned_enc.key.key_sz==(uint)key_sz );
 
-  FD_LOG_INFO(( "OK: AES-%lu GCM key expansion (AES-NI)", key_sz<<3 ));
+  fd_aes_set_decrypt_key( key, key_sz<<3, &unaligned_dec.key );
+  FD_TEST( unaligned_dec.key.key_sz==(uint)key_sz );
+
+  /* Cross-check single-block AES-ECB encrypt/decrypt against reference backend */
+  uchar const pt[ 16 ] = { 0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,
+                           0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff };
+  uchar ct_ni[ 16 ], pt_ni[ 16 ], ct_ref[ 16 ], pt_ref[ 16 ];
+  fd_aes_key_t ref_key[1];
+
+  fd_aes_encrypt( pt, ct_ni, &unaligned_enc.key );
+  fd_aes_decrypt( ct_ni, pt_ni, &unaligned_dec.key );
+  FD_TEST( 0==memcmp( pt_ni, pt, 16UL ) );
+
+  FD_TEST( 0==fd_aes_ref_set_encrypt_key( key, key_sz<<3, ref_key ) );
+  FD_TEST( 0==memcmp( ref_key->rd_key, expected_enc, expected_enc_sz ) );
+  FD_TEST( ref_key->key_sz==(uint)key_sz );
+  fd_aes_ref_encrypt_core( pt, ct_ref, ref_key );
+  FD_TEST( 0==memcmp( ct_ni, ct_ref, 16UL ) );
+
+  FD_TEST( 0==fd_aes_ref_set_decrypt_key( key, key_sz<<3, ref_key ) );
+  fd_aes_ref_decrypt_core( ct_ni, pt_ref, ref_key );
+  FD_TEST( 0==memcmp( pt_ref, pt, 16UL ) );
+
+  FD_LOG_INFO(( "OK: AES-%lu GCM/ECB key expansion (AES-NI)", key_sz<<3 ));
 }
 
 #endif /* FD_HAS_AESNI */
@@ -677,8 +717,9 @@ main( int     argc,
   FD_LOG_NOTICE(( "Using AES-GCM AVX512 VAES VPCLMUL backend" ));
 # endif
 
-  test_key_expansion_zeros( 128, fixture_key_expansion_128_zeros, 10 );
+  test_key_expansion_zeros( 128, fixture_key_expansion_128_zeros );
 # if FD_HAS_AESNI
+  test_aes_gcm_key_expansion( 16UL, fixture_key_expansion_128, sizeof(fixture_key_expansion_128) );
   test_aes_gcm_key_expansion( 24UL, fixture_key_expansion_192, sizeof(fixture_key_expansion_192) );
   test_aes_gcm_key_expansion( 32UL, fixture_key_expansion_256, sizeof(fixture_key_expansion_256) );
 # endif
