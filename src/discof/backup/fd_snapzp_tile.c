@@ -402,7 +402,6 @@ zip_flush( fd_snapzp_t * ctx ) {
   /* Sort accounts into comp_buf1 and compress back into raw_buf1. */
   ZSTD_inBuffer  in_buf;
   ZSTD_outBuffer out_buf;
-  long t0 = fd_tickcount();
   if( FD_LIKELY( ctx->sort_cnt > 1U ) ) {
     sort_recs( ctx );
     ulong written = 0UL;
@@ -437,6 +436,7 @@ zip_flush( fd_snapzp_t * ctx ) {
   }
   ctx->sort_cnt = 0U;
 
+  long  t0  = fd_tickcount();
   ulong ret = ZSTD_compressStream2( ctx->zst, &out_buf, &in_buf, ZSTD_e_end );
   long  t1  = fd_tickcount();
   if( FD_UNLIKELY( ZSTD_isError( ret ) ) ) {
