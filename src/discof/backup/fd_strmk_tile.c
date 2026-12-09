@@ -7,9 +7,10 @@
    its own snapshot has loaded.  Replay sends this tile every
    transaction it dispatches, tells it about every snapshot that opens
    a stream, the same message the snapshot maker gets, and holds the
-   published root at the snapshot's slot until the tile is done with
-   it: for a stream, until replay ends the stream for the next
-   snapshot.  The snapsv tile serves the files over HTTP.
+   published root at the snapshot's slot until the tile has opened the
+   stream.  After that an account is read where the parent of the first
+   block to touch it had it: nothing changed it since the snapshot's
+   slot.  The snapsv tile serves the files over HTTP.
 
    The files are a small pool opened by run.c before the tiles start,
    like the snapshot pool.  A peer still downloading a file that is
@@ -39,6 +40,7 @@
 #include "../../flamenco/runtime/fd_executor_err.h"
 #include "../../flamenco/runtime/fd_system_ids.h"
 #include "../../flamenco/runtime/program/fd_bpf_loader_program.h"
+#include "../../flamenco/runtime/sysvar/fd_sysvar_epoch_schedule.h"
 #include "../../flamenco/features/fd_features.h"
 #include "../../flamenco/alpenglow/fd_alpenglow.h"
 #include "../../tango/fseq/fd_fseq.h"
@@ -59,7 +61,8 @@
 #define STRMK_TXN_KEYS_MAX (FD_TXN_ACCT_ADDR_MAX+FD_TXN_ADDR_TABLE_LOOKUP_MAX)
 
 /* One account key a block touched.  While a stream is open, being in
-   the set means the stream sent the key. */
+   the set means the stream sent the key, unless only blocks past the
+   stream's epoch touched it. */
 
 struct strmk_key {
   fd_pubkey_t key;
@@ -87,11 +90,12 @@ typedef struct strmk_key strmk_key_t;
 
 struct strmk_stream {
   ulong start_slot; /* the slot the stream starts at */
+  ulong end_slot;   /* the last slot of its epoch */
   uchar hash[ 32 ];
   int   fd;
   ulong file_sz;
 
-  fd_accdb_fork_id_t fork_id;
+  fd_accdb_fork_id_t fork_id; /* where a new key is read */
 };
 
 typedef struct strmk_stream strmk_stream_t;
@@ -108,8 +112,6 @@ struct fd_strmk {
   ulong       in_chunk0[ FD_TOPO_MAX_TILE_IN_LINKS ];
   ulong       in_wmark [ FD_TOPO_MAX_TILE_IN_LINKS ];
   ulong       in_mtu   [ FD_TOPO_MAX_TILE_IN_LINKS ];
-  ulong       in_cnt;
-  ulong       stop_cnt;
   union {
     fd_replay_snap_start_t start;
     fd_strmk_txn_msg_t     txn;
@@ -130,6 +132,7 @@ struct fd_strmk {
   strmk_key_t *     key_pool;
   ulong             current_slot;
   ulong             pruned_slot;
+  ulong             dropped_slot;
 
   struct {
     ulong key_cnt;
@@ -252,9 +255,8 @@ strmk_preamble( fd_strmk_t *     ctx,
    at a time.
 
    This is the one long call in the tile.  Block keys from replay
-   queue up behind it, and a block's accounts can only be read until
-   the root passes its parent, about 30 slots, so this must stay well
-   under that; today it takes tens of milliseconds. */
+   queue up behind it and replay does not root until they are read;
+   today it takes tens of milliseconds. */
 
 static void
 strmk_manifest( fd_strmk_t *     ctx,
@@ -405,11 +407,10 @@ strmk_send_key( fd_strmk_t *        ctx,
                 fd_pubkey_t const * key,
                 ulong               slot );
 
-/* strmk_appendvec_add reads a key at the start slot and stages its
-   record, flushing first if the biggest account would not fit.  A key
-   that does not exist is a record with no lamports.  An upgradeable
-   program is loaded with its program data account, so that key is
-   sent too. */
+/* strmk_appendvec_add reads a key and stages its record, flushing
+   first if the biggest account would not fit.  A key that does not
+   exist is a record with no lamports.  An upgradeable program is
+   loaded with its program data account, so that key is sent too. */
 
 static void
 strmk_appendvec_add( fd_strmk_t *        ctx,
@@ -441,7 +442,7 @@ strmk_appendvec_add( fd_strmk_t *        ctx,
     fd_bpf_state_t state[1];
     if( FD_LIKELY( fd_bpf_loader_program_get_state2( (uchar const *)( hdr+1 ), data_len, state )==FD_EXECUTOR_INSTR_SUCCESS &&
                    state->discriminant==FD_BPF_STATE_PROGRAM ) ) {
-      strmk_send_key( ctx, &state->inner.program.programdata_address, ctx->current_slot );
+      strmk_send_key( ctx, &state->inner.program.programdata_address, stream->start_slot );
     }
   }
 }
@@ -455,6 +456,10 @@ strmk_send_key( fd_strmk_t *        ctx,
                 ulong               slot ) {
   strmk_stream_t * stream = ctx->cur!=UINT_MAX ? &ctx->stream[ ctx->cur ] : NULL;
   strmk_key_t *    ele    = strmk_key_map_ele_query( ctx->key_map, key, NULL, ctx->key_pool );
+
+  /* Keys of blocks past the stream's epoch are stored, not sent. */
+  if( FD_UNLIKELY( stream && slot>stream->end_slot ) ) stream = NULL;
+
   if( FD_LIKELY( ele ) ) {
     ele->slot = fd_ulong_max( ele->slot, slot );
     ctx->metrics.key_skipped_cnt += !!stream;
@@ -478,6 +483,7 @@ strmk_send_key( fd_strmk_t *        ctx,
     ctx->metrics.key_stored_cnt++;
   } else {
     ctx->metrics.key_dropped_cnt++;
+    ctx->dropped_slot = fd_ulong_max( ctx->dropped_slot, slot );
   }
 
   if( stream ) strmk_appendvec_add( ctx, stream, key );
@@ -530,7 +536,7 @@ strmk_runtime_keys( fd_strmk_t *     ctx,
   fd_vote_stakes_t * vote_stakes = fd_bank_vote_stakes( bank );
   ushort             fork_id     = bank->vote_stakes_fork_id;
   uchar __attribute__((aligned(FD_VOTE_STAKES_ITER_ALIGN))) iter_mem[ FD_VOTE_STAKES_ITER_FOOTPRINT ];
-  for( int kind=FD_VOTE_STAKES_ITER_T_1; kind<=FD_VOTE_STAKES_ITER_T_3; kind++ ) {
+  for( int kind=FD_VOTE_STAKES_ITER_T_1; kind<=FD_VOTE_STAKES_ITER_T_5; kind++ ) {
     for( fd_vote_stakes_iter_t * iter = fd_vote_stakes_iter_init( vote_stakes, fork_id, kind, iter_mem );
          !fd_vote_stakes_iter_done( vote_stakes, fork_id, kind, iter );
          fd_vote_stakes_iter_next( vote_stakes, fork_id, kind, iter ) ) {
@@ -597,14 +603,24 @@ strmk_alut_keys( fd_strmk_t *                   ctx,
 
 /* strmk_store_txn records the accounts one transaction touches: its
    account keys, its lookup tables and the addresses it picks from
-   them.  The tables are read as the block's parent had them.  Keys of
-   blocks at or below the stream start are in the snapshot, so those
-   are skipped. */
+   them.  The tables and the new keys are read as the block's parent
+   had them.  Keys of blocks at or below the stream start are in the
+   snapshot, so those are skipped. */
 
 static void
 strmk_store_txn( fd_strmk_t *               ctx,
                  fd_strmk_txn_msg_t const * msg ) {
-  if( ctx->cur!=UINT_MAX && msg->slot<=ctx->stream[ ctx->cur ].start_slot ) return;
+  /* While this node's own snapshots load, a lookup table may not be
+     there yet and the keys picked from it are missed. */
+  if( FD_UNLIKELY( fd_accdb_snapshot_still_loading( ctx->accdb ) ) ) {
+    ctx->dropped_slot = fd_ulong_max( ctx->dropped_slot, msg->slot );
+  }
+
+  if( ctx->cur!=UINT_MAX ) {
+    strmk_stream_t * stream = &ctx->stream[ ctx->cur ];
+    if( msg->slot<=stream->start_slot ) return;
+    stream->fork_id = msg->parent_fork_id;
+  }
 
   fd_txn_t const * txn     = TXN( msg->txn );
   uchar const *    payload = msg->txn->payload;
@@ -678,13 +694,21 @@ strmk_leader_fec( fd_strmk_t *               ctx,
    snapshot start message: a snapshot starts a stream in the next pool
    file, with the version entry, the manifest and the keys of the
    blocks above the snapshot slot.  Replay keeps the published root at
-   that slot until the stream ends, and says which snapshots start a
+   that slot until this is done, and says which snapshots start a
    stream. */
 
 static void
 strmk_stream_start( fd_strmk_t *                   ctx,
                     fd_stem_context_t *            stem,
                     fd_replay_snap_start_t const * msg ) {
+  /* A key the store lost above the snapshot slot would be read at a
+     later block, with a later value.  This snapshot gets no stream. */
+  ulong lost_slot = fd_ulong_max( ctx->pruned_slot, ctx->dropped_slot );
+  if( FD_UNLIKELY( lost_slot>msg->slot ) ) {
+    FD_LOG_WARNING(( "no fast boot stream at slot %lu: keys up to slot %lu were lost", msg->slot, lost_slot ));
+    return;
+  }
+
   /* the next file: the file server dropped the closed stream in it
      when it saw the last CLOSE */
   uint idx = ctx->next;
@@ -696,6 +720,7 @@ strmk_stream_start( fd_strmk_t *                   ctx,
   long now = fd_log_wallclock();
   strmk_stream_t * stream = &ctx->stream[ idx ];
   stream->start_slot = msg->slot;
+  stream->end_slot   = fd_epoch_slot0( &bank->f.epoch_schedule, bank->f.epoch+1UL )-1UL;
   stream->file_sz    = 0UL;
   fd_blake3_hash( bank->f.lthash.bytes, FD_LTHASH_LEN_BYTES, stream->hash );
 
@@ -722,6 +747,15 @@ strmk_stream_start( fd_strmk_t *                   ctx,
   ctx->pruned_slot = fd_ulong_max( ctx->pruned_slot, stream->start_slot );
   strmk_runtime_keys( ctx, stream, bank );
   strmk_catch_up( ctx, stream );
+
+  /* A full pool that freed keys while the stream opened lost them
+     for it too. */
+  if( FD_UNLIKELY( ctx->pruned_slot>stream->start_slot ) ) {
+    FD_LOG_WARNING(( "no fast boot stream at slot %lu: keys up to slot %lu were lost", stream->start_slot, ctx->pruned_slot ));
+    ctx->cur  = UINT_MAX;
+    ctx->next = idx;
+    return;
+  }
 
   FD_LOG_NOTICE(( "fast boot stream at slot %lu opened in %ld millis (%lu bytes)",
                   stream->start_slot, ( fd_log_wallclock()-now )/(1000L*1000L), stream->file_sz ));
@@ -755,25 +789,21 @@ after_frag( fd_strmk_t *        ctx,
             fd_stem_context_t * stem ) {
   (void)in_idx; (void)seq; (void)tsorig; (void)tspub;
 
-  /* each queue from replay is read in order, so what replay sent
-     before the stop is read before it.  The stream ends when the stop
-     has come on every queue. */
   switch( sig ) {
   case REPLAY_SIG_STREAM_TXN:
     FD_CHECK_CRIT( sz==sizeof(fd_strmk_txn_msg_t), "bad transaction message" );
     strmk_store_txn( ctx, &ctx->frag.txn );
     break;
   case REPLAY_SIG_STREAM_STOP:
-    if( ++ctx->stop_cnt<ctx->in_cnt ) break;
-    ctx->stop_cnt = 0UL;
     strmk_stream_close( ctx, stem );
-    strmk_done( ctx, stem );
     break;
   case REPLAY_SIG_SNAP_START:
+    strmk_stream_close( ctx, stem );
     strmk_stream_start( ctx, stem, &ctx->frag.start );
+    strmk_done( ctx, stem );
     break;
   case REPLAY_SIG_STREAM_FEC:
-    FD_CHECK_CRIT( sz-offsetof( fd_strmk_fec_msg_t, data )<=FD_SHREDDER_NORMAL_FEC_SET_PAYLOAD_SZ, "bad FEC set message" );
+    FD_CHECK_CRIT( sz-offsetof( fd_strmk_fec_msg_t, data )<=sizeof(ctx->frag.fec.data), "bad FEC set message" );
     strmk_leader_fec( ctx, &ctx->frag.fec, sz-offsetof( fd_strmk_fec_msg_t, data ) );
     break;
   }
@@ -873,6 +903,7 @@ unprivileged_init( fd_topo_t const *      topo,
 
   ctx->current_slot = 0UL;
   ctx->pruned_slot  = 0UL;
+  ctx->dropped_slot = 0UL;
   ctx->key_map  = strmk_key_map_join( strmk_key_map_new( _map, strmk_key_map_chain_cnt_est( STRMK_KEY_MAX ), ctx->key_seed ) );
   ctx->key_pool = strmk_key_pool_join( strmk_key_pool_new( _pool, STRMK_KEY_MAX ) );
   FD_TEST( ctx->key_map && ctx->key_pool );
@@ -899,11 +930,9 @@ unprivileged_init( fd_topo_t const *      topo,
   FD_TEST( ctx->accdb );
 
   FD_CHECK_ERR( fd_topo_find_tile_in_link( topo, tile, "replay_strmk", 0UL )!=ULONG_MAX, "missing replay_strmk link" );
-  ctx->in_cnt   = tile->in_cnt;
-  ctx->stop_cnt = 0UL;
   for( ulong i=0UL; i<tile->in_cnt; i++ ) {
     fd_topo_link_t const * link = &topo->links[ tile->in_link_id[ i ] ];
-    if( FD_UNLIKELY( strcmp( link->name, "replay_strmk" ) && strcmp( link->name, "replay_fec" ) ) ) FD_LOG_ERR(( "unexpected input link \"%s\"", link->name ));
+    if( FD_UNLIKELY( strcmp( link->name, "replay_strmk" ) ) ) FD_LOG_ERR(( "unexpected input link \"%s\"", link->name ));
     FD_TEST( link->dcache );
     ctx->in_mem   [ i ] = fd_wksp_containing( link->dcache );
     FD_TEST( ctx->in_mem[ i ] );
@@ -929,8 +958,8 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->out.seq_prod = fd_mcache_seq_laddr( out_link->mcache );
 }
 
-/* One frag can close a stream and give the bank back, or open the
-   next stream. */
+/* One frag can close a stream, open the next and give the bank
+   back. */
 
 #define STEM_BURST (4UL)
 

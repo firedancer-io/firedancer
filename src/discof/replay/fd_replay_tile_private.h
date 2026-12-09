@@ -646,7 +646,6 @@ struct fd_replay_tile {
   ulong const *        slot_out_seq;
   fd_replay_out_link_t snapmk_out[1];
   fd_replay_out_link_t strmk_out[1];
-  fd_replay_out_link_t fec_out[1];
   ulong admin_out_idx;
 
   fd_replay_out_link_t epoch_out[1];
@@ -687,11 +686,9 @@ struct fd_replay_tile {
 
   /* fast boot stream maker */
   struct {
-    uint  active:1;
-    uint  stopping:1;         /* the stream is closing for the snapshot below */
-    uint  snap_incremental:1;
-    ulong snap_block_height;
-    ulong bank_idx;
+    uint    active:1; /* it is opening a stream */
+    ulong   bank_idx;
+    ulong * fseq;     /* how far it has read its link */
     fd_epoch_credits_view_t epoch_credits_view[1];
   } strmk;
 
