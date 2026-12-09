@@ -122,8 +122,8 @@ test_tiny_cache_footprint( void ) {
   ulong const data[ FD_ACCDB_CACHE_CLASS_CNT ] =
     { 128UL, 512UL, 2048UL, 8192UL, 32768UL, 131072UL, 1048576UL, 10485760UL };
   ulong sum = 0UL;
-  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) sum += data[ c ] + FD_ACCDB_CACHE_META_SZ;
-  return TEST_TINY_CACHE_MIN_RESERVED * sum;
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) sum += fd_accdb_cache_class_min_reserved( TEST_TINY_CACHE_MIN_RESERVED, c )*( data[ c ] + FD_ACCDB_CACHE_META_SZ );
+  return sum;
 }
 
 static fd_accdb_shmem_t *
@@ -2706,7 +2706,7 @@ test_fallback_vs_reserve( void ) {
   fd_accdb_fork_id_t root = fd_accdb_attach_child( ctl, SENTINEL );
 
   ulong const n = TEST_TINY_CACHE_MIN_RESERVED;
-  FD_TEST( g_shmem->cache_class_max[ 0 ]==n && g_shmem->cache_class_max[ 7 ]==n );
+  FD_TEST( g_shmem->cache_class_max[ 0 ]==n && g_shmem->cache_class_max[ 7 ]==fd_accdb_cache_class_min_reserved( n, 7UL ) );
 
   uchar big[ 32UL ]; mk_key( 700000UL, big );
   uchar big_owner[ 32UL ] = { 0xBA };

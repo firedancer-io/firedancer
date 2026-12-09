@@ -32,7 +32,7 @@ main( int     argc,
        requested above. */
 
     for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
-      FD_TEST( class_cnt[c]>=fd_accdb_cache_min_reserved( 1 ) );
+      FD_TEST( class_cnt[c]>=fd_accdb_cache_class_min_reserved( fd_accdb_cache_min_reserved( 1 ), c ) );
     }
 
     /* Verify total memory does not exceed budget. */
@@ -86,6 +86,32 @@ main( int     argc,
     FD_TEST( class_cnt[c]==0UL );
   }
   FD_LOG_NOTICE(( "1 MiB edge case: correctly returned failure" ));
+
+  /* The class minimums, written out.  A transaction acquires up to 96
+     accounts and a bundle up to 480. */
+
+  for( int bundle=0; bundle<2; bundle++ ) {
+    ulong min_reserved = fd_accdb_cache_min_reserved( bundle );
+    ulong small        = bundle ?  960UL : 192UL;
+    ulong large        = bundle ? 1440UL : 288UL;
+
+    ulong minimum = 0UL;
+    for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
+      ulong expected = c==FD_ACCDB_CACHE_CLASS_CNT-1UL ? large : small;
+      FD_TEST( fd_accdb_cache_class_min_reserved( min_reserved, c )==expected );
+      minimum += expected*fd_accdb_cache_slot_sz[c];
+    }
+
+    /* A budget of exactly the minimums gives each class its minimum.
+       One byte less is rejected. */
+
+    FD_TEST( fd_accdb_cache_class_cnt( minimum, min_reserved, class_cnt ) );
+    for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
+      FD_TEST( class_cnt[c]==( c==FD_ACCDB_CACHE_CLASS_CNT-1UL ? large : small ) );
+    }
+    FD_TEST( !fd_accdb_cache_class_cnt( minimum-1UL, min_reserved, class_cnt ) );
+  }
+  FD_LOG_NOTICE(( "class minimums: ok" ));
 
   /* Compute the all-caps threshold: the cache size at which all
      classes would exactly hit their pop_max. */

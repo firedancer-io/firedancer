@@ -65,7 +65,7 @@ static uchar dummy_owner[ 32 ] = { 0xEE };
 #define BENCH_MAX_LIVE_SLOTS    (64UL)
 #define BENCH_PARTITION_CNT     (8192UL)
 #define BENCH_PARTITION_SZ      (1UL<<30UL)
-#define BENCH_MIN_RESERVED      (192UL)
+#define BENCH_MIN_RESERVED      (2UL*BENCH_MAX_ACCTS_PER_TXN)
 
 /* Transaction archetype: ro_cnt read-only and rw_cnt writable
    accounts, picked with frequency weight (parts per 10000), reverted
