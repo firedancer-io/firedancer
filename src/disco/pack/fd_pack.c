@@ -2729,7 +2729,7 @@ fd_pack_try_schedule_bundle( fd_pack_t  * pack,
   ulong cu_limit         = pack->lim->max_cost_per_block           - pack->cumulative_block_cost;
   ulong byte_limit       = pack->lim->max_data_bytes_per_block     - pack->data_bytes_consumed;
   ulong microblock_limit = pack->lim->max_microblocks_per_block    - pack->microblock_cnt;
-  ulong alloc_limit      = pack->lim->max_allocated_data_per_block - pack->alloc_consumed;
+  ulong alloc_limit      =(pack->lim->max_allocated_data_per_block - pack->alloc_consumed)/2UL; /* see above */
 
   FD_PACK_BITSET_DECLARE( bitset_rw_in_use );
   FD_PACK_BITSET_DECLARE( bitset_w_in_use  );
@@ -3024,7 +3024,10 @@ fd_pack_schedule_next_microblock( fd_pack_t *  pack,
   ulong txn_limit   = pack->lim->max_txn_per_microblock;
   ulong scheduled   = 0UL;
   ulong byte_limit  = pack->lim->max_data_bytes_per_block - pack->data_bytes_consumed - MICROBLOCK_DATA_OVERHEAD;
-  ulong alloc_limit = pack->lim->max_allocated_data_per_block - pack->alloc_consumed;
+  /* The alloc limit is not paced and is small compared to the max a
+     transaction can use, so bias it down.  This is still enough for a
+     max allocation. */
+  ulong alloc_limit = (pack->lim->max_allocated_data_per_block - pack->alloc_consumed)/2UL;
 
   sched_return_t status = {0};
 

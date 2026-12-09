@@ -1334,16 +1334,20 @@ test_limits( void ) {
     for( ulong i=0UL; i<80UL; i++ ) {
       make_system_transaction( i, 10.0, datas[ i%4UL ], writable[ i%4UL ], "" );   insert( i, pack );
     }
-    for( ulong i=0UL; i<18UL; i++ ) {
+    /* The limit is set to 100 MB, but each microblock can only use up
+       to half of the remaining. */
+    for( ulong i=0UL; i<17UL; i++ ) {
       schedule_validate_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 4UL, 0UL, 0UL, &outcome );
     }
-    FD_TEST( fd_pack_avail_txn_cnt( pack )==80UL-18UL*4UL );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==80UL-17UL*4UL );
 
-    /* 3 of the 4 fit */
-    for( ulong i=0UL; i<2UL; i++ ) {
+    /* 8,022,911 bytes of allocation remaining, which means about 4M
+       actually available in the microblock.  Everything except the
+       largest alloc fits easily. */
+    for( ulong i=0UL; i<3UL; i++ ) {
       schedule_validate_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 3UL, 0UL, 0UL, &outcome );
     }
-    FD_TEST( fd_pack_avail_txn_cnt( pack )==2UL );
+    FD_TEST( fd_pack_avail_txn_cnt( pack )==3UL );
   }
 }
 
