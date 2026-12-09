@@ -517,6 +517,7 @@ struct fd_event_snapshot_created {
   ulong start_time;                     /* Wall-clock time at which snapshot production began, in nanoseconds since the Unix epoch. */
   ulong accounts_start_time;            /* Wall-clock time at which writing snapshot account records began, in nanoseconds since the Unix epoch. */
   ulong end_time;                       /* Wall-clock time at which snapshot production ended, in nanoseconds since the Unix epoch. */
+  ulong duration_sort_nanos;            /* Aggregate CPU time spent sorting buffered accounts before compression across snapshot producer threads, in nanoseconds. */
 };
 typedef struct fd_event_snapshot_created fd_event_snapshot_created_t;
 
@@ -525,7 +526,7 @@ typedef struct fd_event_snapshot_created fd_event_snapshot_created_t;
 
 /* Worst-case encoded size of a snapshot_created event (envelope + Event
    submsg + inner submsg + all fields, padded for encoder slack). */
-#define FD_EVENT_SNAPSHOT_CREATED_BUF_MAX (2799UL)
+#define FD_EVENT_SNAPSHOT_CREATED_BUF_MAX (2814UL)
 
 /* The admin command that was processed. */
 #define FD_EVENT_ADMIN_COMMAND_TYPE_SET_IDENTITY                 (1) /* Change the running validator identity. */

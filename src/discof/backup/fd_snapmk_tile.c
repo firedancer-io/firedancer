@@ -1546,6 +1546,7 @@ after_credit( fd_snapmk_t *       ctx,
       ulong zstd_padding_size = ctx->zstd_padding_sz;
       ulong uncompressed_size = ctx->uncompressed_sz;
       ulong compress_ticks = ctx->metrics.compress_ticks - ctx->snapshot_compress_ticks0;
+      ulong sort_ticks = 0UL;
       ulong io_blocked_ticks = ctx->metrics.io_blocked_ticks - ctx->snapshot_io_blocked_ticks0;
       for( ulong i=0UL; i<ctx->zp_cnt; i++ ) {
         fd_backup_worker_stats_t const * stats = &ctx->stats->worker[ i ];
@@ -1558,6 +1559,7 @@ after_credit( fd_snapmk_t *       ctx,
         zstd_data_frame_count += __atomic_load_n( &stats->zstd_data_frame_cnt, __ATOMIC_RELAXED );
         zstd_padding_size     += __atomic_load_n( &stats->zstd_padding_sz,     __ATOMIC_RELAXED );
         compress_ticks        += __atomic_load_n( &stats->compress_ticks,      __ATOMIC_RELAXED );
+        sort_ticks            += __atomic_load_n( &stats->sort_ticks,          __ATOMIC_RELAXED );
         io_blocked_ticks      += __atomic_load_n( &stats->io_blocked_ticks,    __ATOMIC_RELAXED );
       }
       FD_TEST( account_count==tombstone_count+cached_accounts_count+disk_accounts_count );
@@ -1575,6 +1577,7 @@ after_credit( fd_snapmk_t *       ctx,
       ev->zstd_data_frame_count = zstd_data_frame_count;
       ev->zstd_padding_size     = zstd_padding_size;
       ev->duration_compress_nanos   = fd_metrics_convert_ticks_to_nanoseconds( compress_ticks   );
+      ev->duration_sort_nanos       = fd_metrics_convert_ticks_to_nanoseconds( sort_ticks       );
       ev->duration_io_blocked_nanos = fd_metrics_convert_ticks_to_nanoseconds( io_blocked_ticks );
 
       snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_CREATED );

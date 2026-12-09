@@ -92,8 +92,9 @@ struct __attribute__((aligned(128))) fd_backup_worker_stats {
   ulong zstd_padding_sz;
   ulong uncompressed_sz;
   ulong compress_ticks;
+  ulong sort_ticks;
   ulong io_blocked_ticks;
-  ulong reserved[ 6 ];
+  ulong reserved[ 5 ];
 };
 
 typedef struct fd_backup_worker_stats fd_backup_worker_stats_t;

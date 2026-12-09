@@ -309,6 +309,7 @@ fd_event_snapshot_created_fill_max( fd_event_snapshot_created_t * msg ) {
   msg->start_time = ULONG_MAX;
   msg->accounts_start_time = ULONG_MAX;
   msg->end_time = ULONG_MAX;
+  msg->duration_sort_nanos = ULONG_MAX;
 }
 
 static void
