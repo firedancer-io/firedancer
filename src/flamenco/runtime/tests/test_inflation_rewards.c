@@ -1750,7 +1750,7 @@ test_zero_commission_vote_entry( fd_svm_mini_t * mini ) {
   fd_vote_rewards_t const * ele = vote_reward_ele( mini, &vote_key );
   FD_TEST( ele );
   FD_TEST( ele->vote_rewards==0UL );
-  FD_TEST( ele->has_commission_entry );
+  FD_TEST( ele->has_commission_entry_telemetry );
 
   FD_LOG_NOTICE(( "test_zero_commission_vote_entry: PASSED" ));
 }
@@ -3287,7 +3287,7 @@ test_simd0232_zero_commission_vote_collector_burns( fd_svm_mini_t * mini ) {
   fd_vote_rewards_t const * ele1 = vote_reward_ele( mini, &votes[1] );
   FD_TEST( ele1 );
   FD_TEST( ele1->vote_rewards==0UL );
-  FD_TEST( ele1->has_commission_entry );
+  FD_TEST( ele1->has_commission_entry_telemetry );
 
   FD_LOG_NOTICE(( "test_simd0232_zero_commission_vote_collector_burns: PASSED" ));
 }
@@ -3327,7 +3327,7 @@ test_simd0232_zero_commission_system_collector( fd_svm_mini_t * mini ) {
     fd_vote_rewards_t const * ele = vote_reward_ele( mini, &vote_key );
     FD_TEST( ele );
     FD_TEST( ele->vote_rewards==0UL );
-    FD_TEST( ele->has_commission_entry );
+    FD_TEST( ele->has_commission_entry_telemetry );
   }
 
   FD_LOG_NOTICE(( "test_simd0232_zero_commission_system_collector: PASSED" ));

@@ -1531,8 +1531,6 @@ test_execute_bundles( fd_svm_mini_t * mini ) {
                                         &stake_acct, &vote_acct, 5UL, 0UL, ULONG_MAX, 0UL,
                                         2000000000UL, (uint)FD_STAKE_STATE_SZ );
 
-      if( !follower ) bundle_acquire_repr( ev_keys, 4UL, 3UL );
-
       fd_txn_p_t  ev_txn[3]; memset( ev_txn, 0, sizeof(ev_txn) );
       fd_txn_in_t ev_in [3]; memset( ev_in,  0, sizeof(ev_in)  );
       for( ulong i=0UL; i<3UL; i++ ) {
@@ -1543,12 +1541,19 @@ test_execute_bundles( fd_svm_mini_t * mini ) {
         ev_in[i].bundle.prev_txn_cnt  = follower ? 0UL : i;
         ev_in[i].bundle.event_capture = follower ? NULL : capture;
         for( ulong j=0UL; j<i; j++ ) ev_in[i].bundle.prev_txn_outs[j] = &env->txn_out[j];
+      }
 
+      /* The leader prepares the bundle from its real member txns, as in
+         production, so each txn_out binds the accounts of its own txn. */
+      if( !follower ) FD_TEST( fd_runtime_prepare_bundle_accounts( env->runtime, env->bank, ev_in, env->txn_out, 3UL )==FD_RUNTIME_EXECUTE_SUCCESS );
+
+      for( ulong i=0UL; i<3UL; i++ ) {
         fd_txn_out_t * out = &env->txn_out[i];
         if( !follower ) fd_event_runtime_bundle_txn_prepare( &ev_in[i], out );
         fd_runtime_prepare_and_execute_txn( env->runtime, env->bank, &ev_in[i], out );
         FD_TEST( out->err.is_committable );
         FD_TEST( out->err.txn_err==FD_RUNTIME_EXECUTE_SUCCESS );
+        FD_TEST( out->accounts.cnt==TXN( &ev_txn[i] )->acct_addr_cnt );
 
         fd_acc_t * x = out->accounts.account[1];
         if( i==0UL ) {
@@ -1643,7 +1648,9 @@ test_execute_bundles( fd_svm_mini_t * mini ) {
      does on commit. */
   {
     static fd_event_runtime_bundle_t    capture[1];
+    static fd_event_runtime_txn_t       txn_ev[2][2];
     fd_event_runtime_stake_delegation_t stake_ev[2][2];
+    ulong                               txn_ev_cnt[2]   = {0};
     ulong                               stake_ev_cnt[2] = {0};
 
     fd_pubkey_t stake_acct = { .ul[0] = 0x4556454E54534B32UL };
@@ -1670,8 +1677,6 @@ test_execute_bundles( fd_svm_mini_t * mini ) {
                                         &stake_acct, &vote_acct, 5UL, 0UL, ULONG_MAX, 0UL,
                                         2000000000UL, (uint)FD_STAKE_STATE_SZ );
 
-      if( !follower ) bundle_acquire_repr( ev_keys, 2UL, 2UL );
-
       fd_txn_p_t  ev_txn[2]; memset( ev_txn, 0, sizeof(ev_txn) );
       fd_txn_in_t ev_in [2]; memset( ev_in,  0, sizeof(ev_in)  );
       for( ulong i=0UL; i<2UL; i++ ) {
@@ -1682,18 +1687,24 @@ test_execute_bundles( fd_svm_mini_t * mini ) {
         ev_in[i].bundle.prev_txn_cnt  = follower ? 0UL : i;
         ev_in[i].bundle.event_capture = follower ? NULL : capture;
         for( ulong j=0UL; j<i; j++ ) ev_in[i].bundle.prev_txn_outs[j] = &env->txn_out[j];
+      }
 
+      /* The leader prepares the bundle from its real member txns, as in
+         production, so each txn_out binds the accounts of its own txn. */
+      if( !follower ) FD_TEST( fd_runtime_prepare_bundle_accounts( env->runtime, env->bank, ev_in, env->txn_out, 2UL )==FD_RUNTIME_EXECUTE_SUCCESS );
+
+      for( ulong i=0UL; i<2UL; i++ ) {
         fd_txn_out_t * out = &env->txn_out[i];
         if( !follower ) fd_event_runtime_bundle_txn_prepare( &ev_in[i], out );
         fd_runtime_prepare_and_execute_txn( env->runtime, env->bank, &ev_in[i], out );
-        FD_TEST( out->err.is_committable );
+        FD_TEST( out->err.is_committable && !out->err.txn_err );
+        FD_TEST( out->accounts.cnt==TXN( &ev_txn[i] )->acct_addr_cnt );
 
         fd_acc_t * sa = out->accounts.account[1];
         out->accounts.touched[1] = 1;
         if( i==1UL ) {
           sa->lamports = 0UL;
           sa->data_len = 0UL;
-          fd_memset( sa->owner, 0, 32UL );
         }
 
         if( follower ) fd_runtime_commit_txn( env->runtime, env->bank, &ev_in[i], out );
@@ -1713,12 +1724,33 @@ test_execute_bundles( fd_svm_mini_t * mini ) {
 
       void const * data;
       for( ulong sz; (sz=test_event_next( &rd_seq, &data )); ) {
-        if( sz!=sizeof(fd_event_runtime_stake_delegation_t) ) continue;
-        FD_TEST( stake_ev_cnt[follower]<2UL );
-        fd_memcpy( &stake_ev[follower][stake_ev_cnt[follower]++], data, sz );
+        if( sz==sizeof(fd_event_runtime_txn_t) ) {
+          FD_TEST( txn_ev_cnt[follower]<2UL );
+          fd_memcpy( &txn_ev[follower][txn_ev_cnt[follower]++], data, sz );
+        } else {
+          FD_TEST( sz==sizeof(fd_event_runtime_stake_delegation_t) );
+          FD_TEST( stake_ev_cnt[follower]<2UL );
+          fd_memcpy( &stake_ev[follower][stake_ev_cnt[follower]++], data, sz );
+        }
       }
     }
 
+    FD_TEST( txn_ev_cnt[0]==2UL && txn_ev_cnt[1]==2UL );
+    for( ulong i=0UL; i<2UL; i++ ) {
+      fd_event_runtime_txn_t const * l = &txn_ev[0][i];
+      fd_event_runtime_txn_t const * f = &txn_ev[1][i];
+      FD_TEST( l->account_diffs_cnt==f->account_diffs_cnt );
+      for( ulong j=0UL; j<l->account_diffs_cnt; j++ ) {
+        fd_event_runtime_txn_account_diffs_t const * a = &l->account_diffs[j];
+        fd_event_runtime_txn_account_diffs_t const * b = &f->account_diffs[j];
+        FD_TEST( !memcmp( a->pubkey,     b->pubkey,     32UL ) );
+        FD_TEST( !memcmp( a->owner,      b->owner,      32UL ) );
+        FD_TEST( !memcmp( a->prev_owner, b->prev_owner, 32UL ) );
+        FD_TEST( a->lamports==b->lamports && a->prev_lamports==b->prev_lamports );
+        FD_TEST( a->data_sz==b->data_sz   && a->prev_data_sz==b->prev_data_sz   );
+        FD_TEST( a->is_stake_update==b->is_stake_update );
+      }
+    }
     FD_TEST( stake_ev_cnt[0]==1UL && stake_ev_cnt[1]==1UL );
     for( ulong k=0UL; k<2UL; k++ ) {
       fd_event_runtime_stake_delegation_t const * e = &stake_ev[k][0];
