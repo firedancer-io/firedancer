@@ -6,30 +6,16 @@
 
 #include "fd_backup.h"
 
-/* The fast boot stream files are a pool like the snapshot pool, with
-   as many files as incremental snapshots are kept.  One stream is
-   written at a time; at each snapshot, full or incremental, the
-   current file is ended and the next one is started in the next file.
-   A file is only rewritten once every other file has been used, so
-   the file server has long stopped serving it by then. */
+/* The fast boot stream files are a pool like the snapshot files.  Each
+   snapshot ends the current stream and starts one in the next file. */
 
 #define FD_STRMK_POOL_MAX FD_SSARCHIVE_MAX_ENTRIES
-
-/* Well known fast boot stream file descriptors
-
-   run.c opens the pool before the tiles start, like the snapshot pool:
-   FD_STRMK_FD( i ) is the read-write handle the stream maker writes
-   through and FD_STRMK_RO_FD( i ) the read-only handle the file server
-   serves from. */
 
 #define FD_STRMK_FD_BASE (210000)
 #define FD_STRMK_FD(    i ) (FD_STRMK_FD_BASE                   +(int)(i))
 #define FD_STRMK_RO_FD( i ) (FD_STRMK_FD_BASE+(int)FD_STRMK_POOL_MAX+(int)(i))
 
-/* Messages from the stream maker to the file server: a fast boot stream
-   file is ready to serve, or is no longer served.  idx is the pool
-   file, slot the slot the stream starts at, and hash the hash of the
-   bank at that slot, which names the stream to a peer. */
+/* The stream maker tells the file server a stream opened or closed. */
 
 #define FD_STRMK_MSG_OPEN  (1UL)
 #define FD_STRMK_MSG_CLOSE (2UL)

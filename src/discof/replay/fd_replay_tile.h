@@ -316,17 +316,19 @@ typedef struct fd_strmk_txn_msg fd_strmk_txn_msg_t;
    on the same link (REPLAY_SIG_STREAM_FEC), in up to 7 pieces that
    are no bigger than a transaction message. */
 
+#define FD_STRMK_FEC_DATA_MAX (sizeof(fd_strmk_txn_msg_t)-24UL)
+
 struct fd_strmk_fec_msg {
   ulong              slot;
   fd_accdb_fork_id_t parent_fork_id;
   int                first;
   int                eob;
-  uchar              data[ sizeof(fd_strmk_txn_msg_t)-24UL ];
+  uchar              data[ FD_STRMK_FEC_DATA_MAX ];
 };
 typedef struct fd_strmk_fec_msg fd_strmk_fec_msg_t;
 
-FD_STATIC_ASSERT( sizeof(fd_strmk_fec_msg_t)<=sizeof(fd_strmk_txn_msg_t), strmk_fec_msg );
-FD_STATIC_ASSERT( 7UL*sizeof(((fd_strmk_fec_msg_t *)0)->data)>=FD_SHREDDER_NORMAL_FEC_SET_PAYLOAD_SZ, strmk_fec_msg );
+FD_STATIC_ASSERT( sizeof(fd_strmk_fec_msg_t)<=sizeof(fd_strmk_txn_msg_t),           strmk_fec_msg );
+FD_STATIC_ASSERT( 7UL*FD_STRMK_FEC_DATA_MAX>=FD_SHREDDER_NORMAL_FEC_SET_PAYLOAD_SZ, strmk_fec_msg );
 
 /* fd_replay_final_cert carries the finalization cert parsed out of an
    Alpenglow block footer. */

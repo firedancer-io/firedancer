@@ -6,25 +6,22 @@
 #include "../../disco/stem/fd_stem.h"
 #include "../../flamenco/accdb/fd_accdb.h"
 
-/* What the tile published last on the file server link. */
+/* What the tile published last. */
 
-static ulong          test_publish_cnt;
-static ulong          test_publish_sig;
-static fd_strmk_msg_t test_publish_msg;
-static void *         test_publish_mem;
+static ulong test_publish_cnt;
+static ulong test_publish_sig;
 
 static ulong
 test_stem_publish( fd_stem_context_t * stem    FD_PARAM_UNUSED,
                    ulong               out_idx FD_PARAM_UNUSED,
                    ulong               sig,
-                   ulong               chunk,
-                   ulong               sz,
+                   ulong               chunk   FD_PARAM_UNUSED,
+                   ulong               sz      FD_PARAM_UNUSED,
                    ulong               ctl     FD_PARAM_UNUSED,
                    ulong               tsorig  FD_PARAM_UNUSED,
                    ulong               tspub   FD_PARAM_UNUSED ) {
   test_publish_cnt++;
   test_publish_sig = sig;
-  if( sz==sizeof(fd_strmk_msg_t) ) test_publish_msg = *(fd_strmk_msg_t const *)fd_chunk_to_laddr_const( test_publish_mem, chunk );
   return 0UL;
 }
 
@@ -118,7 +115,6 @@ keys_env_create( keys_env_t * env ) {
   env->ctx->key_pool = strmk_key_pool_join( strmk_key_pool_new( env->pool_mem, STRMK_KEY_MAX ) );
   FD_TEST( env->ctx->key_map && env->ctx->key_pool );
   for( ulong i=0UL; i<STRMK_KEY_MAX; i++ ) strmk_key_pool_ele( env->ctx->key_pool, i )->slot = ULONG_MAX;
-  env->ctx->cur = UINT_MAX;
   return env;
 }
 
@@ -145,6 +141,17 @@ keys_fill( keys_env_t * env,
     for( ulong j=0UL; j<n; j++ ) keys[ j ].ul[0] = first_key+i+j;
     strmk_store_keys( env->ctx, slot, keys, n );
   }
+}
+
+/* frag hands the tile one message from replay. */
+
+static void
+frag( fd_strmk_t * ctx,
+      ulong        sig,
+      void const * msg,
+      ulong        sz ) {
+  ctx->in_mem = (fd_wksp_t *)msg;
+  returnable_frag( ctx, 0UL, 0UL, sig, 0UL, sz, 0UL, 0UL, 0UL, NULL );
 }
 
 static int
@@ -181,10 +188,7 @@ FD_UNIT_TEST( keys_prune ) {
   keys_fill( env, 102UL, 1UL, 1UL );
   strmk_key_prune( env->ctx, 101UL );
   FD_TEST( strmk_key_pool_used( env->ctx->key_pool )==1UL );
-  fd_pubkey_t key = { .ul = { 1UL } };
-  FD_TEST( strmk_key_map_ele_query( env->ctx->key_map, &key, NULL, env->ctx->key_pool ) );
-  key.ul[0] = 3UL;
-  FD_TEST( !strmk_key_map_ele_query( env->ctx->key_map, &key, NULL, env->ctx->key_pool ) );
+  FD_TEST( key_stored( env, 1UL ) && !key_stored( env, 3UL ) );
   keys_env_destroy( env );
 }
 
@@ -195,23 +199,22 @@ FD_UNIT_TEST( keys_prune ) {
 FD_UNIT_TEST( keys_full ) {
   keys_env_t env[1];
   keys_env_create( env );
-  fd_stem_context_t stem[ 1 ] = { { 0 } };
+  fd_replay_snap_start_t start[ 1 ] = { { .slot = 100UL } };
   keys_fill( env, 100UL, STRMK_KEY_MAX, 1UL );
   FD_TEST( strmk_key_pool_used( env->ctx->key_pool )==STRMK_KEY_MAX );
   keys_fill( env, 101UL, 1UL, STRMK_KEY_MAX+1UL );
   FD_TEST( env->ctx->metrics.key_dropped_cnt==1UL );
-  env->ctx->frag.start.slot = 100UL;
   test_publish_cnt = 0UL;
-  after_frag( env->ctx, 0UL, 0UL, REPLAY_SIG_SNAP_START, 0UL, 0UL, 0UL, stem );
-  FD_TEST( test_publish_cnt==1UL && test_publish_sig==0UL && env->ctx->cur==UINT_MAX );
+  frag( env->ctx, REPLAY_SIG_SNAP_START, start, sizeof(start) );
+  FD_TEST( test_publish_cnt==1UL && test_publish_sig==0UL && !env->ctx->open );
 
   env->ctx->dropped_slot = 0UL;
   keys_fill( env, 100UL+STRMK_WINDOW, 1UL, STRMK_KEY_MAX+1UL );
   FD_TEST( env->ctx->metrics.key_dropped_cnt==1UL );
   FD_TEST( strmk_key_pool_used( env->ctx->key_pool )==1UL );
-  env->ctx->frag.start.slot = 99UL;
-  after_frag( env->ctx, 0UL, 1UL, REPLAY_SIG_SNAP_START, 0UL, 0UL, 0UL, stem );
-  FD_TEST( test_publish_cnt==2UL && env->ctx->cur==UINT_MAX );
+  start->slot = 99UL;
+  frag( env->ctx, REPLAY_SIG_SNAP_START, start, sizeof(start) );
+  FD_TEST( test_publish_cnt==2UL && !env->ctx->open );
   keys_env_destroy( env );
 }
 
@@ -235,8 +238,6 @@ FD_UNIT_TEST( txn_keys ) {
   ((fd_pubkey_t *)payload)[ 2 ].ul[0] = 10UL;
   payload[ 96 ] = 2; payload[ 97 ] = 0; payload[ 98 ] = 7;
   txn->acct_addr_cnt         = 2;
-  txn->acct_addr_off         = 0;
-  txn->instr_cnt             = 0;
   txn->addr_table_lookup_cnt = 1;
   fd_txn_acct_addr_lut_t * lut = fd_txn_get_address_tables( txn );
   lut->addr_off     = 64;
@@ -309,9 +310,9 @@ test_txn( uchar * out,
 FD_UNIT_TEST( leader_fec_keys ) {
   keys_env_t env[1];
   keys_env_create( env );
-  fd_strmk_t *         ctx    = env->ctx;
-  fd_strmk_fec_msg_t * msg    = &ctx->frag.fec;
-  ulong                hdr_sz = offsetof( fd_strmk_fec_msg_t, data );
+  fd_strmk_t *       ctx      = env->ctx;
+  fd_strmk_fec_msg_t msg[ 1 ] = { { 0 } };
+  ulong              hdr_sz   = offsetof( fd_strmk_fec_msg_t, data );
 
   /* a batch: transactions (1,2) and (3,4), a tick, 3 trailing bytes */
   static uchar        batch[ 1024 ];
@@ -332,20 +333,20 @@ FD_UNIT_TEST( leader_fec_keys ) {
   msg->slot  = 7UL;
   msg->first = 1;
   memcpy( msg->data, batch, cut0 );
-  after_frag( ctx, 1UL, 0UL, REPLAY_SIG_STREAM_FEC, hdr_sz+cut0, 0UL, 0UL, NULL );
+  frag( ctx, REPLAY_SIG_STREAM_FEC, msg, hdr_sz+cut0 );
   FD_TEST( ctx->metrics.key_cnt==0UL );
   msg->first = 0;
   memcpy( msg->data, batch+cut0, cut-cut0 );
-  after_frag( ctx, 1UL, 1UL, REPLAY_SIG_STREAM_FEC, hdr_sz+cut-cut0, 0UL, 0UL, NULL );
+  frag( ctx, REPLAY_SIG_STREAM_FEC, msg, hdr_sz+cut-cut0 );
   FD_TEST( key_stored( env, 1UL ) && key_stored( env, 2UL ) && !key_stored( env, 3UL ) );
   msg->eob = 1;
   memcpy( msg->data, batch+cut, batch_sz-cut );
-  after_frag( ctx, 1UL, 2UL, REPLAY_SIG_STREAM_FEC, hdr_sz+batch_sz-cut, 0UL, 0UL, NULL );
+  frag( ctx, REPLAY_SIG_STREAM_FEC, msg, hdr_sz+batch_sz-cut );
   FD_TEST( key_stored( env, 3UL ) && key_stored( env, 4UL ) && ctx->metrics.key_cnt==4UL );
 
   /* a block marker */
   memset( msg->data, 0, 64UL );
-  after_frag( ctx, 1UL, 3UL, REPLAY_SIG_STREAM_FEC, hdr_sz+64UL, 0UL, 0UL, NULL );
+  frag( ctx, REPLAY_SIG_STREAM_FEC, msg, hdr_sz+64UL );
   FD_TEST( ctx->metrics.key_cnt==4UL );
 
   /* a block that stops inside its second transaction */
@@ -353,7 +354,7 @@ FD_UNIT_TEST( leader_fec_keys ) {
   msg->first = 1;
   msg->eob   = 0;
   memcpy( msg->data, batch, cut );
-  after_frag( ctx, 1UL, 4UL, REPLAY_SIG_STREAM_FEC, hdr_sz+cut, 0UL, 0UL, NULL );
+  frag( ctx, REPLAY_SIG_STREAM_FEC, msg, hdr_sz+cut );
   FD_TEST( ctx->metrics.key_cnt==6UL );
 
   /* a block whose transaction does not parse */
@@ -361,9 +362,9 @@ FD_UNIT_TEST( leader_fec_keys ) {
   msg->slot = 9UL;
   memset( msg->data, 0xFF, bad_sz );
   memcpy( msg->data, batch, sizeof(ulong)+sizeof(mblk) );
-  after_frag( ctx, 1UL, 5UL, REPLAY_SIG_STREAM_FEC, hdr_sz+bad_sz, 0UL, 0UL, NULL );
+  frag( ctx, REPLAY_SIG_STREAM_FEC, msg, hdr_sz+bad_sz );
   msg->first = 0;
-  after_frag( ctx, 1UL, 6UL, REPLAY_SIG_STREAM_FEC, hdr_sz+bad_sz, 0UL, 0UL, NULL );
+  frag( ctx, REPLAY_SIG_STREAM_FEC, msg, hdr_sz+bad_sz );
   FD_TEST( ctx->metrics.key_cnt==6UL );
 
   /* the next block */
@@ -371,7 +372,7 @@ FD_UNIT_TEST( leader_fec_keys ) {
   msg->first = 1;
   msg->eob   = 1;
   memcpy( msg->data, batch, batch_sz );
-  after_frag( ctx, 1UL, 7UL, REPLAY_SIG_STREAM_FEC, hdr_sz+batch_sz, 0UL, 0UL, NULL );
+  frag( ctx, REPLAY_SIG_STREAM_FEC, msg, hdr_sz+batch_sz );
   FD_TEST( ctx->metrics.key_cnt==10UL );
   keys_env_destroy( env );
 }
@@ -383,7 +384,7 @@ FD_UNIT_TEST( programdata_key ) {
   keys_env_t env[1];
   keys_env_create( env );
   fd_strmk_t * ctx = env->ctx;
-  ctx->cur = 0U;
+  ctx->open = 1;
 
   /* program 20 points at program data 21 */
   test_acc_cnt = 1UL;
@@ -393,7 +394,7 @@ FD_UNIT_TEST( programdata_key ) {
   FD_TEST( !fd_bpf_state_encode( &state, test_acc_data[ 0 ], sizeof(test_acc_data[ 0 ]), &test_acc_len[ 0 ] ) );
 
   fd_pubkey_t program = { .ul = { 20UL } };
-  strmk_appendvec_add( ctx, &ctx->stream[ 0 ], &program );
+  strmk_appendvec_add( ctx, &program );
   FD_TEST( key_stored( env, 21UL ) && !key_stored( env, 20UL ) ); /* the caller stores the program's key */
   FD_TEST( ctx->metrics.account_cnt==1UL && ctx->metrics.tombstone_cnt==1UL ); /* program data missing at the start slot */
   FD_TEST( ctx->raw_sz==2UL*sizeof(snap_acc_hdr_t)+40UL );
@@ -410,7 +411,7 @@ FD_UNIT_TEST( read_at_parent ) {
   fd_strmk_t * ctx = env->ctx;
   ctx->zstd = ZSTD_createCStream();
   FD_TEST( ctx->zstd );
-  ctx->cur = 0U;
+  ctx->open = 1;
   ctx->stream[ 0 ].fd          = open( "/dev/null", O_WRONLY );
   ctx->stream[ 0 ].start_slot  = 5UL;
   ctx->stream[ 0 ].end_slot    = 9UL;
@@ -442,14 +443,43 @@ FD_UNIT_TEST( read_at_parent ) {
   keys_env_destroy( env );
 }
 
+/* Closing a stream tells the file server which pool file it is in. */
+
+FD_UNIT_TEST( stream_close ) {
+  keys_env_t env[1];
+  keys_env_create( env );
+  fd_strmk_t * ctx = env->ctx;
+  ctx->zstd = ZSTD_createCStream();
+  FD_TEST( ctx->zstd );
+  fd_strmk_msg_t    out [ 1 ];
+  ulong             seqs[ 1 ] = { 0UL };
+  ulong             seq_prod  = 0UL;
+  fd_stem_context_t stem[ 1 ] = { { .seqs = seqs } };
+  ctx->out.mem      = out;
+  ctx->out.seq_prod = &seq_prod;
+  ctx->open                   = 1;
+  ctx->stream[ 0 ].idx        = 3U;
+  ctx->stream[ 0 ].start_slot = 77UL;
+  ctx->stream[ 0 ].fd         = open( "/dev/null", O_WRONLY );
+  FD_TEST( ctx->stream[ 0 ].fd>=0 );
+
+  test_publish_cnt = 0UL;
+  strmk_stream_close( ctx, stem );
+  FD_TEST( test_publish_cnt==1UL && test_publish_sig==FD_STRMK_MSG_CLOSE && out->idx==3U && out->slot==77UL && !ctx->open );
+
+  close( ctx->stream[ 0 ].fd );
+  ZSTD_freeCStream( ctx->zstd );
+  keys_env_destroy( env );
+}
+
 /* The stop message closes the stream, if any.  Replay gets no answer. */
 
 FD_UNIT_TEST( stop ) {
   keys_env_t env[1];
   keys_env_create( env );
   test_publish_cnt = 0UL;
-  after_frag( env->ctx, 0UL, 0UL, REPLAY_SIG_STREAM_STOP, 0UL, 0UL, 0UL, NULL );
-  FD_TEST( !test_publish_cnt && env->ctx->cur==UINT_MAX );
+  frag( env->ctx, REPLAY_SIG_STREAM_STOP, NULL, 0UL );
+  FD_TEST( !test_publish_cnt && !env->ctx->open );
   keys_env_destroy( env );
 }
 
