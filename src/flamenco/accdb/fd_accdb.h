@@ -571,7 +571,8 @@ fd_accdb_data_len( fd_accdb_t *       accdb,
    For account i (pubkeys[i]), out_lamports[i] is its lamports and
    out_data_len[i] its data length, both zero if it does not exist
    (missing or a tombstone).  Reads only in-memory index metadata, never
-   account data or disk.  Note that lamports and data_len are not read
+   account data or disk (with a location table, an account rooted and
+   not cached reads its record header).  Note that lamports and data_len are not read
    atomically together if a concurrent writer is overwriting the same
    fork.  Supported on readonly joins. */
 

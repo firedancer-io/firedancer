@@ -51,12 +51,12 @@ test_setup_ex( int * out_fd,
   if( FD_UNLIKELY( fd<0 ) ) FD_LOG_ERR(( "memfd_create failed" ));
   *out_fd = fd;
 
-  ulong shmem_fp = fd_accdb_shmem_footprint( max_accounts, max_live_slots, max_account_writes_per_slot, partition_cnt, cache_fp, acquire_acct_max, joiner_cnt, max_incremental_accounts );
+  ulong shmem_fp = fd_accdb_shmem_footprint( max_accounts, 0UL, max_live_slots, max_account_writes_per_slot, partition_cnt, cache_fp, acquire_acct_max, joiner_cnt, max_incremental_accounts );
   FD_TEST( shmem_fp );
   void * shmem_mem = aligned_alloc( fd_accdb_shmem_align(), shmem_fp );
   FD_TEST( shmem_mem );
   fd_accdb_shmem_t * shmem = fd_accdb_shmem_join(
-      fd_accdb_shmem_new( shmem_mem, max_accounts, max_live_slots,
+      fd_accdb_shmem_new( shmem_mem, max_accounts, 0UL, max_live_slots,
                           max_account_writes_per_slot, partition_cnt,
                           partition_sz, cache_fp, acquire_acct_max, test_bundle_enabled, 42UL, joiner_cnt, max_incremental_accounts ) );
   FD_TEST( shmem );
@@ -1034,7 +1034,7 @@ test_mainnet_footprint( void ) {
 
   FD_TEST( max_account_writes_per_slot==325152UL );
 
-  ulong shmem_fp = fd_accdb_shmem_footprint( max_accounts, max_live_slots, max_account_writes_per_slot, partition_cnt, cache_footprint, 320UL, 1UL, 0UL );
+  ulong shmem_fp = fd_accdb_shmem_footprint( max_accounts, 0UL, max_live_slots, max_account_writes_per_slot, partition_cnt, cache_footprint, 320UL, 1UL, 0UL );
   FD_TEST( shmem_fp );
 
   ulong accdb_fp = fd_accdb_footprint( max_live_slots, 1 );
@@ -2573,7 +2573,7 @@ test_sentinel_index_wrap( void ) {
   /* (3) The constructor accepts the maximum partition_cnt==8192 (the
      default), so the wrap above is a reachable configuration, not a
      rejected one. */
-  ulong fp = fd_accdb_shmem_footprint( 1024UL, 64UL, 8192UL, max_cnt,
+  ulong fp = fd_accdb_shmem_footprint( 1024UL, 0UL, 64UL, 8192UL, max_cnt,
                                        TEST_CACHE_FOOTPRINT, TEST_ACQUIRE_ACCT_MAX, 1UL, 0UL );
   FD_TEST( fp ); /* 0 would mean partition_cnt==8192 was rejected */
 }
@@ -2858,9 +2858,9 @@ static void
 test_footprint_live_write_cost( void ) {
   /* max_accounts exceeds max_live_slots*writes, so writes bound the
      fork lists. */
-  ulong fp_lo = fd_accdb_shmem_footprint( 8000000UL, 1024UL, 3100UL, 64UL,
+  ulong fp_lo = fd_accdb_shmem_footprint( 8000000UL, 0UL, 1024UL, 3100UL, 64UL,
                                           TEST_CACHE_FOOTPRINT, TEST_ACQUIRE_ACCT_MAX, 1UL, 0UL );
-  ulong fp_hi = fd_accdb_shmem_footprint( 8000000UL, 1024UL, 6200UL, 64UL,
+  ulong fp_hi = fd_accdb_shmem_footprint( 8000000UL, 0UL, 1024UL, 6200UL, 64UL,
                                           TEST_CACHE_FOOTPRINT, TEST_ACQUIRE_ACCT_MAX, 1UL, 0UL );
   FD_TEST( fp_lo );
   FD_TEST( fp_hi );
@@ -2872,9 +2872,9 @@ static void
 test_footprint_live_slot_cap( void ) {
   /* Past max_accounts/writes live slots, max_accounts bounds the fork
      lists. */
-  ulong fp_lo = fd_accdb_shmem_footprint( 1000000UL, 16384UL, 172841UL, 64UL,
+  ulong fp_lo = fd_accdb_shmem_footprint( 1000000UL, 0UL, 16384UL, 172841UL, 64UL,
                                           TEST_CACHE_FOOTPRINT, TEST_ACQUIRE_ACCT_MAX, 1UL, 0UL );
-  ulong fp_hi = fd_accdb_shmem_footprint( 1000000UL, 32768UL, 172841UL, 64UL,
+  ulong fp_hi = fd_accdb_shmem_footprint( 1000000UL, 0UL, 32768UL, 172841UL, 64UL,
                                           TEST_CACHE_FOOTPRINT, TEST_ACQUIRE_ACCT_MAX, 1UL, 0UL );
   FD_TEST( fp_lo );
   FD_TEST( fp_hi );

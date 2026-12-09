@@ -145,7 +145,7 @@ fd_svm_mini_wksp_data_max( fd_svm_mini_limits_t const * limits ) {
   ulong banks_sz          = fd_banks_footprint( txn_max, 8UL, limits->max_stake_accounts, limits->max_vote_accounts );
   ulong runtime_stack_sz  = fd_runtime_stack_footprint( limits->max_vote_accounts, limits->max_vote_accounts, limits->max_stake_accounts );
 
-  ulong accdb_shmem_sz = fd_accdb_shmem_footprint( limits->max_accounts, limits->max_live_slots,
+  ulong accdb_shmem_sz = fd_accdb_shmem_footprint( limits->max_accounts, 0UL, limits->max_live_slots,
                                                     TEST_WRITES_PER_SLOT, TEST_PARTITION_CNT,
                                                     TEST_CACHE_FOOTPRINT, acct_max, joiner_cnt, 0UL );
   ulong accdb_join_sz  = fd_accdb_footprint( limits->max_live_slots, 1 );
@@ -187,7 +187,7 @@ fd_svm_mini_create( fd_wksp_t *                  wksp,
   ulong banks_sz          = fd_banks_footprint( txn_max, 8UL, limits->max_stake_accounts, limits->max_vote_accounts );
   ulong runtime_stack_sz  = fd_runtime_stack_footprint( limits->max_vote_accounts, limits->max_vote_accounts, limits->max_stake_accounts );
 
-  ulong accdb_shmem_sz = fd_accdb_shmem_footprint( limits->max_accounts, limits->max_live_slots,
+  ulong accdb_shmem_sz = fd_accdb_shmem_footprint( limits->max_accounts, 0UL, limits->max_live_slots,
                                                     TEST_WRITES_PER_SLOT, TEST_PARTITION_CNT,
                                                     TEST_CACHE_FOOTPRINT, acct_max, joiner_cnt, 0UL );
   ulong accdb_join_sz  = fd_accdb_footprint( limits->max_live_slots, 1 );
@@ -221,7 +221,7 @@ fd_svm_mini_create( fd_wksp_t *                  wksp,
   if( FD_UNLIKELY( accdb_fd<0 ) ) FD_LOG_ERR(( "memfd_create failed (%i-%s)", errno, fd_io_strerror( errno ) ));
 
   fd_accdb_shmem_t * shmem = fd_accdb_shmem_join(
-      fd_accdb_shmem_new( accdb_shmem, limits->max_accounts, limits->max_live_slots,
+      fd_accdb_shmem_new( accdb_shmem, limits->max_accounts, 0UL, limits->max_live_slots,
                           TEST_WRITES_PER_SLOT, TEST_PARTITION_CNT,
                           TEST_PARTITION_SZ, TEST_CACHE_FOOTPRINT, acct_max, 0, 42UL, joiner_cnt, 0UL ) );
   FD_TEST( shmem );
@@ -501,7 +501,7 @@ fd_svm_mini_reset( fd_svm_mini_t *        mini,
 
   /* Re-initialize shmem in place */
   fd_accdb_shmem_t * shmem = fd_accdb_shmem_join(
-      fd_accdb_shmem_new( mini->accdb_shmem_mem, mini->accdb_max_accounts, mini->accdb_max_live_slots,
+      fd_accdb_shmem_new( mini->accdb_shmem_mem, mini->accdb_max_accounts, 0UL, mini->accdb_max_live_slots,
                           TEST_WRITES_PER_SLOT, TEST_PARTITION_CNT,
                           TEST_PARTITION_SZ, TEST_CACHE_FOOTPRINT, mini->accdb_acquire_acct_max, 0, 42UL, mini->accdb_joiner_cnt, 0UL ) );
   FD_TEST( shmem );

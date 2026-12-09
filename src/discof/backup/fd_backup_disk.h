@@ -162,7 +162,7 @@ fd_snapmk_accparse_lookup( fd_snapmk_accparse_t * parse,
 
 static inline int
 fd_snapmk_accparse_keep( fd_snapmk_accparse_t * parse ) {
-  if( FD_UNLIKELY( parse->meta.generation>parse->idx.root_generation ) ) {
+  if( FD_UNLIKELY( fd_accdb_disk_gen( parse->meta.generation )>parse->idx.root_generation ) ) {
     parse->acc_idx = UINT_MAX;
     return 0;
   }
@@ -323,7 +323,7 @@ fd_snapmk_accparse_prestage( fd_snapmk_accparse_t * parse ) {
     ulong rec      = meta_sz + data_len;
     if( parse->data_sz < rec ) break;     /* account data straddles frag end */
 
-    if( FD_LIKELY( dm->generation <= idx->root_generation ) ) {
+    if( FD_LIKELY( fd_accdb_disk_gen( dm->generation ) <= idx->root_generation ) ) {
       chain_idx[ n ] = fd_backup_accidx_chain( idx, dm->pubkey );
       __builtin_prefetch( &acc_map[ chain_idx[ n ] ], 0, 3 );
       parse->ps_frag_off[ n ] = (uint)( parse->src_gaddr - parse->frag_base_gaddr );
