@@ -218,8 +218,11 @@ inject_fetch_io( void * ctx,
                  ulong  name_hash ) {
   (void)name_hash;
   struct fetch_io_inject * inject = ctx;
-  FD_TEST( fd_rwlock_trywrite( inject->tc->shmem->lock ) );
-  fd_rwlock_unwrite( inject->tc->shmem->lock );
+  FD_TEST( fd_rwlock_trywrite( inject->tc->shmem->struct_lock ) );
+  fd_rwlock_unwrite( inject->tc->shmem->struct_lock );
+  FD_TEST( fd_rwlock_trywrite( inject->tc->shmem->frame_lock ) );
+  fd_rwlock_unwrite( inject->tc->shmem->frame_lock );
+  FD_TEST( atomic_load_explicit( &inject->tc->reader->epoch, memory_order_acquire )==FD_TXNCACHE_QSBR_IDLE );
   inject->cnt++;
 }
 
@@ -274,9 +277,9 @@ race_first_fetch_io( void * ctx,
                      ulong  name_hash ) {
   (void)name_hash;
   struct fetch_race * race = ctx;
-  ulong miss_cnt = FD_VOLATILE_CONST( race->tc->shmem->page_miss_cnt );
+  ulong miss_cnt = atomic_load_explicit( &race->tc->shmem->page_miss_cnt, memory_order_relaxed );
   FD_VOLATILE( race->parked ) = 1;
-  while( FD_VOLATILE_CONST( race->tc->shmem->page_miss_cnt )==miss_cnt ) FD_SPIN_PAUSE();
+  while( atomic_load_explicit( &race->tc->shmem->page_miss_cnt, memory_order_relaxed )==miss_cnt ) FD_SPIN_PAUSE();
 }
 
 /* The second fetch waits between its checks until the first fetch has
@@ -287,7 +290,7 @@ race_second_fetch_check( void * ctx,
                          ulong  name_hash ) {
   (void)name_hash;
   struct fetch_race * race = ctx;
-  while( FD_VOLATILE_CONST( race->tc->page_meta[ race->page ].io ) ) FD_SPIN_PAUSE();
+  while( atomic_load_explicit( &race->tc->page_meta[ race->page ].io, memory_order_acquire ) ) FD_SPIN_PAUSE();
 }
 
 /* A second fetch that loads the page again waits for the insert. */
@@ -339,12 +342,12 @@ test_fetch_same_page( void ) {
   fd_txncache_insert( tc, tip, BLOCKHASH(1UL), TXNHASH(1UL) );
   uint page = tc->blockcache_pool[ root.val ].shmem->page_head;
 
-  /* Two pages of another fork push the page out to disk.  Cancelling
-     that fork frees both frames. */
+  /* Three pages of another fork push the page out to disk regardless of
+     CLOCK hand position.  Cancelling that fork frees both frames. */
   fd_txncache_fork_id_t side = fd_txncache_attach_child( tc, root );
   fd_txncache_finalize_fork( tc, side, 0UL, BLOCKHASH(2UL) );
   fd_txncache_fork_id_t side_tip = fd_txncache_attach_child( tc, side );
-  for( ulong i=0UL; i<FD_TXNCACHE_TXNS_PER_PAGE+1UL; i++ ) fd_txncache_insert( tc, side_tip, BLOCKHASH(2UL), TXNHASH(100UL+i) );
+  for( ulong i=0UL; i<2UL*FD_TXNCACHE_TXNS_PER_PAGE+1UL; i++ ) fd_txncache_insert( tc, side_tip, BLOCKHASH(2UL), TXNHASH(100UL+i) );
   fd_txncache_cancel_fork( tc, side );
   FD_TEST( tc->page_meta[ page ].frame==UINT_MAX );
   FD_TEST( sh->frames_free_cnt==2UL );
@@ -431,7 +434,8 @@ test_bucket_cnt( void ) {
   FD_TEST( fd_txncache_bucket_cnt( 1UL )==1UL );
   FD_TEST( fd_txncache_bucket_cnt( 8UL )==1UL );
   FD_TEST( fd_txncache_bucket_cnt( 9UL )==2UL );
-  FD_TEST( fd_txncache_bucket_cnt( FD_PACK_MAX_TXNCACHE_TXN_PER_SLOT )==12255UL );
+  FD_TEST( fd_txncache_bucket_cnt( 17UL )==4UL );
+  FD_TEST( fd_txncache_bucket_cnt( FD_PACK_MAX_TXNCACHE_TXN_PER_SLOT )==16384UL );
 }
 
 static void
@@ -441,7 +445,8 @@ test_page_sizing( void ) {
 
   FD_TEST( fd_txncache_max_txnpages              ( max_active_slots, max_txn_per_slot )==17158UL );
   FD_TEST( fd_txncache_max_txnpages_per_blockhash( max_active_slots, max_txn_per_slot )==17158UL );
-  FD_TEST( fd_txncache_shmem_footprint( 2048UL, max_txn_per_slot, ULONG_MAX )==4396961792UL ); /* production */
+  ulong prod_fp = fd_txncache_shmem_footprint( 2048UL, max_txn_per_slot, ULONG_MAX );
+  FD_TEST( prod_fp==4714459136UL ); /* production */
 
   /* development.bench.max_cost_per_block = 540M: 2*529,411 txns per
      slot. */
@@ -449,7 +454,8 @@ test_page_sizing( void ) {
   FD_TEST( fd_txncache_max_txnpages              ( max_active_slots, bench_txn_per_slot )==163762UL );
   FD_TEST( fd_txncache_max_txnpages_per_blockhash( max_active_slots, bench_txn_per_slot )==163762UL );
   FD_TEST( 163762UL<=FD_TXNCACHE_MAX_TXNPAGES );
-  FD_TEST( fd_txncache_shmem_footprint( 2048UL, bench_txn_per_slot, ULONG_MAX )==42088992768UL );
+  ulong bench_fp = fd_txncache_shmem_footprint( 2048UL, bench_txn_per_slot, ULONG_MAX );
+  FD_TEST( bench_fp==45914275840UL );
 }
 
 static void

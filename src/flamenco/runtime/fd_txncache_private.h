@@ -4,6 +4,7 @@
 #include "fd_txncache.h"
 #include "../fd_flamenco_base.h"
 #include "../fd_rwlock.h"
+#include <stdatomic.h>
 
 /* The number of transactions in each page.  This needs to be high
    enough to amortize the cost of caller code reserving pages from,
@@ -12,6 +13,18 @@
 
 #define FD_TXNCACHE_TXNS_PER_PAGE (8192UL)
 #define FD_TXNCACHE_TXNPAGE_ALIGN (4096UL)
+
+/* Per-tile QSBR reader table parameters. */
+
+#define FD_TXNCACHE_MAX_READERS (128UL)
+#define FD_TXNCACHE_QSBR_IDLE   (ULONG_MAX)
+
+struct __attribute__((aligned(128UL))) fd_txncache_reader {
+  atomic_ulong epoch;
+};
+typedef struct fd_txncache_reader fd_txncache_reader_t;
+
+FD_STATIC_ASSERT( sizeof(fd_txncache_reader_t)==128UL, fd_txncache_reader );
 
 /* The maximum distance a transaction blockhash reference can be
    (inclusive).  For example, if no slots were skipped, and the value is
@@ -28,35 +41,42 @@
 
 #define FD_TXNCACHE_MAX_TXNPAGES (UINT_MAX/FD_TXNCACHE_TXNS_PER_PAGE)
 
-struct __attribute__((packed)) fd_txncache_single_txn {
-  uint  blockcache_next; /* Global txn index of the next element in this blockcache hash chain, or UINT_MAX. */
-  uint  generation;      /* The generation of the fork when this transaction was inserted.  Used to
-                            determine if the transaction is still valid for a fork that might have
-                            advanced since insertion. */
-
-  fd_txncache_fork_id_t fork_id; /* Fork that the transaction was executed on.  A transaction might be in the cache
-                                    multiple times if it was executed on multiple forks. */
-  uchar txnhash[ 20UL ]; /* The transaction message hash, truncated to 20 bytes.  The hash is not always the first 20
-                            bytes, but is 20 bytes starting at some arbitrary offset given by the txnhash_offset value
-                            of the containing blockcache entry. */
+struct fd_txncache_single_txn {
+  uint                  blockcache_next; /* Global txn index of the next element in this blockcache hash chain, or UINT_MAX. */
+  uint                  generation;      /* The generation of the fork when this transaction was inserted.  Used to
+                                            determine if the transaction is still valid for a fork that might have
+                                            advanced since insertion. */
+  fd_txncache_fork_id_t fork_id;         /* Fork that the transaction was executed on.  A transaction might be in the cache
+                                            multiple times if it was executed on multiple forks. */
+  uchar                 _pad[ 2 ];
+  uchar                 txnhash[ 20UL ]; /* The transaction message hash, truncated to 20 bytes.  The hash is not always the first 20
+                                            bytes, but is 20 bytes starting at some arbitrary offset given by the txnhash_offset value
+                                            of the containing blockcache entry. */
 };
 typedef struct fd_txncache_single_txn fd_txncache_single_txn_t;
 
-FD_STATIC_ASSERT( sizeof(fd_txncache_single_txn_t)==30UL, fd_txncache_single_txn );
+FD_STATIC_ASSERT( sizeof(fd_txncache_single_txn_t)==32UL, fd_txncache_single_txn );
 
 struct __attribute__((aligned(FD_TXNCACHE_TXNPAGE_ALIGN))) fd_txncache_txnpage {
-  ushort                   free; /* The number of free txn entries in this page. */
-  fd_txncache_single_txn_t txns[ FD_TXNCACHE_TXNS_PER_PAGE][ 1 ]; /* The transactions in the page. */
+  struct __attribute__((aligned(64UL))) {
+    atomic_uint used; /* Number of allocated txn slots in this page (may overshoot TXNS_PER_PAGE slightly under contention). */
+  };
+  struct __attribute__((aligned(64UL))) {
+    fd_txncache_single_txn_t txns[ FD_TXNCACHE_TXNS_PER_PAGE ][ 1 ]; /* The transactions in the page. */
+  };
 };
 typedef struct fd_txncache_txnpage fd_txncache_txnpage_t;
 
+FD_STATIC_ASSERT( offsetof(fd_txncache_txnpage_t, txns)==64UL, fd_txncache_txnpage_used_isolated );
+FD_STATIC_ASSERT( sizeof(atomic_uint)==sizeof(uint) && alignof(atomic_uint)==alignof(uint), atomic_uint_compat );
+
 struct fd_txncache_page_meta {
-  uint frame;      /* UINT_MAX if not resident. */
-  uint dirty;      /* Resident contents changed since the last writeback. */
-  int  disk_valid; /* A complete page has been written to its disk slot. */
-  uint next;       /* Next older txnpage of the owning blockcache, or UINT_MAX. */
-  uint ref;        /* Resident and accessed since the eviction sweep last passed its frame. */
-  uint io;         /* A fetch is loading or writing back the page without the lock. */
+  atomic_uint frame;      /* UINT_MAX if not resident. */
+  atomic_uint dirty;      /* Resident contents changed since the last writeback. */
+  int         disk_valid; /* A complete page has been written to its disk slot. */
+  uint        next;       /* Next older txnpage of the owning blockcache, or UINT_MAX. */
+  atomic_uint ref;        /* Resident and accessed since the eviction sweep last passed its frame. */
+  atomic_uint io;         /* A fetch is loading or writing back the page without frame_lock. */
 };
 typedef struct fd_txncache_page_meta fd_txncache_page_meta_t;
 
@@ -65,13 +85,13 @@ struct fd_txncache_blockcache_shmem {
   fd_txncache_fork_id_t child_id;
   fd_txncache_fork_id_t sibling_id;
 
-  int frozen;            /* This is used to enforce invariants on the caller of the txncache.
+  atomic_int  frozen;    /* This is used to enforce invariants on the caller of the txncache.
                             -1: invalid
                              0: active
                              1: semi frozen, only happens during snapshot load
                              2: frozen, should not be modified */
 
-  uint generation;
+  atomic_uint generation;
 
   fd_hash_t blockhash;   /* The blockhash that this entry is for. */
   ulong txnhash_offset;  /* To save memory, the Agave validator decided to truncate the hash of transactions stored in
@@ -86,8 +106,9 @@ struct fd_txncache_blockcache_shmem {
                             insert into the cache ourselves, we do just always use a txnhash_offset of zero, so this is
                             only nonzero when constructed from a peer snapshot. */
 
-  ulong pages_cnt;       /* The number of txnpages currently in use to store the transactions in this blockcache. */
-  uint  page_head;       /* Newest logical page, or UINT_MAX.  Older pages follow page_meta[ page ].next. */
+  atomic_ulong pages_cnt; /* The number of txnpages currently in use to store the transactions in this blockcache. */
+  atomic_uint  page_head; /* Newest logical page, or UINT_MAX.  Older pages follow page_meta[ page ].next. */
+  uchar        heads_inited; /* 1 once blockcache->heads has been initialized to 0xFF. */
 
   struct {
     ulong next;
@@ -136,58 +157,75 @@ typedef struct fd_txncache_blockcache_shmem fd_txncache_blockcache_shmem_t;
 #include "../../util/tmpl/fd_set_dynamic.c"
 
 struct __attribute__((aligned(FD_TXNCACHE_SHMEM_ALIGN))) fd_txncache_shmem_private {
-  /* The txncache is a concurrent structure and will be accessed by
-     multiple threads concurrently.  Resident queries and inserts take
-     a read lock.  Structural operations take a write lock.  A cache
-     miss takes the write lock only to reserve a frame and does its
-     spill I/O without the lock, marking the pages it moves busy (see
-     page_meta io) until it publishes them.  If fetched pages are
-     evicted before use, it loads under the write lock instead.  The
-     lock prevents eviction while a reader uses a frame.
+  /* The txncache is a concurrent structure accessed by multiple tiles
+     concurrently.  Resident queries and inserts run lock-free using
+     per-tile QSBR and a seqlock on blockhash_map (zero global lock on
+     the per-transaction hot path).
 
-     The lock needs to be aligned to 128 bytes to avoid false sharing
-     with other data that might be on the same cache line. */
-  fd_rwlock_t lock[ 1 ] __attribute__((aligned(128UL)));
+     Strict lock hierarchy (deadlock-free by construction):
+       struct_lock -> frame_lock -> qsbr_sync.
+     No lock may ever be acquired while inside qsbr_enter. */
 
-  ulong txn_per_slot_max;
-  ulong active_slots_max;
-  ulong bucket_cnt; /* Hash buckets per blockcache, txn_per_slot_max/8 (load factor 4, as live forks hold at most txn_per_slot_max/2). */
-  ulong txnpages_per_blockhash_max;
-  ulong txnpages_max;
-  ulong frames_max;
+  /* Read-mostly QSBR line. */
+  struct __attribute__((aligned(128UL))) {
+    atomic_ulong qsbr_epoch;
+    atomic_uint  compacting;
+    atomic_ulong reader_cnt;
+  };
 
-  uint  blockcache_generation; /* Incremented for every blockcache. */
-  ulong txnpages_free_cnt;     /* Number of unallocated logical pages. */
-  ulong frames_free_cnt;       /* Free in-memory resident frames. */
-  ulong evict_next;            /* CLOCK hand: next frame the eviction sweep checks. */
-  ulong release_seq;           /* Incremented whenever a logical page is released, under the write lock. */
-  fd_rwlock_t alloc_lock[ 1 ]; /* Lock for allocating new logical page + frame. */
+  /* Read-mostly seqlock line protecting blockhash_map & root_ll. */
+  struct __attribute__((aligned(128UL))) {
+    atomic_ulong struct_seq;
+  };
 
-  /* Metrics.  page_miss_cnt, lock_read_wait_ticks and the spill
-     counters are updated atomically, the rest under the write lock. */
-  ulong page_miss_cnt;         /* Read-locked lookups that found their page not resident. */
-  ulong page_spilled_cnt;      /* Dirty pages written to the spill file. */
-  ulong page_spill_read_cnt;   /* Pages read back from the spill file. */
-  ulong frame_evicted_cnt;     /* Frames evicted to load another page. */
-  ulong spill_ticks;           /* Ticks spent in spill file I/O. */
-  ulong lock_read_wait_ticks;  /* Ticks spent waiting to take the read lock. */
-  ulong lock_write_wait_ticks; /* Ticks spent waiting to take the write lock. */
+  /* Structural lock line (fork graph, blockhash_map, compaction). */
+  struct __attribute__((aligned(128UL))) {
+    fd_rwlock_t  struct_lock[ 1 ];
+    uint         blockcache_generation; /* Incremented for every blockcache. */
+    ulong        root_cnt;
+    root_slist_t root_ll[ 1 ]; /* Singly linked list of rooted forks (head=oldest, tail=newest). */
+  };
 
-  ulong root_cnt;
-  root_slist_t root_ll[1]; /* A singly linked list of the forks that are roots of fork chains.  The tail is the
-                              most recently added root, the head is the oldest root.  This is used to identify
-                              which forks can be pruned when a new root is added. */
+  /* Frame and logical page pool lock line. */
+  struct __attribute__((aligned(128UL))) {
+    fd_rwlock_t  frame_lock[ 1 ];
+    ulong        txnpages_free_cnt; /* Number of unallocated logical pages. */
+    ulong        frames_free_cnt;   /* Free in-memory resident frames. */
+    ulong        evict_next;        /* CLOCK hand: next frame the eviction sweep checks. */
+    atomic_ulong release_seq;       /* Incremented whenever a logical page is released. */
+  };
 
-  ulong seed;
-  ulong magic; /* ==FD_TXNCACHE_SHMEM_MAGIC */
+  /* Metrics line. */
+  struct __attribute__((aligned(128UL))) {
+    atomic_ulong page_miss_cnt;         /* Resident lookups that found their page not resident. */
+    atomic_ulong page_spilled_cnt;      /* Dirty pages written to the spill file. */
+    atomic_ulong page_spill_read_cnt;   /* Pages read back from the spill file. */
+    atomic_ulong frame_evicted_cnt;     /* Frames evicted to load another page. */
+    atomic_ulong spill_ticks;           /* Ticks spent in spill file I/O. */
+    atomic_ulong lock_read_wait_ticks;  /* Ticks spent waiting to take struct_lock shared. */
+    atomic_ulong lock_write_wait_ticks; /* Ticks spent waiting to take struct_lock exclusive. */
+  };
+
+  /* Read-only config line. */
+  struct __attribute__((aligned(128UL))) {
+    ulong txn_per_slot_max;
+    ulong active_slots_max;
+    ulong bucket_cnt;                /* Power-of-2 hash buckets per blockcache. */
+    ulong bucket_mask;               /* == bucket_cnt - 1UL */
+    ulong txnpages_per_blockhash_max;
+    ulong txnpages_max;
+    ulong frames_max;
+    ulong seed;
+    ulong magic; /* ==FD_TXNCACHE_SHMEM_MAGIC */
+  };
 };
 
 struct blockcache {
   fd_txncache_blockcache_shmem_t * shmem;
 
-  uint * heads;          /* The hash table for the blockhash.  Each entry is the global txn index of the head of a linked list of
-                            transactions that reference this blockhash.  As we add transactions to the bucket, the head
-                            pointer is updated to the new item, and the new item is pointed to the previous head. */
+  atomic_uint * heads; /* The hash table for the blockhash.  Each entry is the global txn index of the head of a linked list of
+                          transactions that reference this blockhash.  As we add transactions to the bucket, the head
+                          pointer is updated to the new item, and the new item is pointed to the previous head. */
 
   descends_set_t * descends; /* Each fork can descend from other forks in the txncache, and this bit vector contains one
                                 value for each fork in the txncache.  If this fork descends from some other fork F, then
@@ -198,6 +236,21 @@ typedef struct blockcache blockcache_t;
 
 struct fd_txncache_private {
   fd_txncache_shmem_t * shmem;
+
+  /* Tile-local copies of read-only shmem config so hot paths never
+     touch shmem config lines. */
+  ulong seed;
+  ulong bucket_cnt;
+  ulong bucket_mask;
+  ulong active_slots_max;
+  ulong txnpages_per_blockhash_max;
+  ulong txnpages_max;
+  ulong frames_max;
+
+  /* Per-tile QSBR state. */
+  ulong                  reader_idx;
+  fd_txncache_reader_t * reader;
+  fd_txncache_reader_t * readers;
 
   fd_txncache_blockcache_shmem_t * blockcache_shmem_pool;
   blockcache_t *                   blockcache_pool;
@@ -235,12 +288,12 @@ FD_FN_CONST ulong
 fd_txncache_max_txnpages( ulong max_active_slots,
                           ulong max_txn_per_slot );
 
-/* Load factor 4.  Every execle query walks a bucket chain; at load
-   factor 16 (/32) a query takes 475 ns vs 215 ns. */
+/* Power-of-2 bucket count (target load factor <= 4) so bucket lookup
+   uses a bitmask instead of integer division. */
 
 FD_FN_CONST static inline ulong
 fd_txncache_bucket_cnt( ulong max_txn_per_slot ) {
-  return fd_ulong_max( 1UL, (max_txn_per_slot+7UL)/8UL );
+  return fd_ulong_pow2_up( fd_ulong_max( 1UL, (max_txn_per_slot+7UL)/8UL ) );
 }
 
 /* Snapshot support.  These let the snapshot writer read the rooted part
@@ -265,17 +318,16 @@ fd_txncache_snapshot_roots( fd_txncache_t *      tc,
                             fd_txncache_root_t * out );
 
 /* fd_txncache_blockcache_iter_t iterates the transactions of a
-   blockcache.  It visits one hash chain at a time and holds the
-   txncache lock for that chain, so the chain cannot be compacted,
-   freed, or evicted underneath it.  Concurrent inserts only prepend to
-   a chain, so the entries reachable from the head loaded when the chain
-   is opened do not change while it is held.  The lock is released
-   between chains.
-
-   For each chain, the iterator holds the read lock once every page of
-   the chain is resident, fetching missing pages without the lock.
-   After min(pages, frames) fetches it holds the write lock instead,
-   under which it loads pages on demand.
+   blockcache.  It visits one hash chain at a time under per-tile QSBR
+   (skipping empty buckets lock-free without acquiring any lock) once
+   every page of the chain is resident, caching the resident frame
+   indices for the bucket so concurrent evictions wait on QSBR.
+   Concurrent inserts only prepend to a chain, so entries reachable from
+   the head loaded when the chain is opened do not change while QSBR is
+   held.  After min(pages, frames) misses (or if a chain spans more than
+   FD_TXNCACHE_ITER_PAGE_CACHE_MAX distinct pages) it falls back to
+   holding struct_lock shared + frame_lock exclusive to load pages on
+   demand.
 
    fd_txncache_blockcache_iter_init locks tc and positions iter at the
    first transaction of blockcache blockcache_idx.  Returns iter.  init
@@ -297,12 +349,17 @@ fd_txncache_snapshot_roots( fd_txncache_t *      tc,
      }
      fd_txncache_blockcache_iter_fini( iter ); */
 
+#define FD_TXNCACHE_ITER_PAGE_CACHE_MAX (16UL)
+
 struct fd_txncache_blockcache_iter {
   fd_txncache_t *                  tc;
   fd_txncache_single_txn_t const * txn; /* NULL once done */
   ulong                            blockcache_idx;
   ulong                            bucket;
   int                              write_lock;
+  int                              in_qsbr;
+  ulong                            page_cache_cnt;
+  struct { uint page, frame; }     page_cache[ FD_TXNCACHE_ITER_PAGE_CACHE_MAX ];
 };
 
 typedef struct fd_txncache_blockcache_iter fd_txncache_blockcache_iter_t;

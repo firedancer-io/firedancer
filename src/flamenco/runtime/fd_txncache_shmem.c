@@ -116,6 +116,7 @@ fd_txncache_shmem_footprint( ulong max_live_slots,
   l = FD_LAYOUT_APPEND( l, alignof(uint),                    bucket_cnt*sizeof(uint)                                      ); /* scratchpad heads for purge stale */
   l = FD_LAYOUT_APPEND( l, alignof(fd_txncache_txnpage_t),   sizeof(fd_txncache_txnpage_t)                                ); /* scratchpad txnpage for purge stale */
   l = FD_LAYOUT_APPEND( l, alignof(fd_txncache_txnpage_t),   sizeof(fd_txncache_txnpage_t)                                ); /* compaction input */
+  l = FD_LAYOUT_APPEND( l, alignof(fd_txncache_reader_t),    FD_TXNCACHE_MAX_READERS*sizeof(fd_txncache_reader_t)         ); /* per-tile QSBR readers */
   return FD_LAYOUT_FINI( l, FD_TXNCACHE_SHMEM_ALIGN );
 }
 
@@ -167,12 +168,20 @@ fd_txncache_shmem_new( void * shmem,
                                 FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),                    bucket_cnt*sizeof(uint)                                      );
                                 FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_txncache_txnpage_t),   sizeof(fd_txncache_txnpage_t)                                );
                                 FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_txncache_txnpage_t),   sizeof(fd_txncache_txnpage_t)                                );
+  fd_txncache_reader_t * readers = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_txncache_reader_t), FD_TXNCACHE_MAX_READERS*sizeof(fd_txncache_reader_t)         );
+
   tc->frames_max = frames_max;
   fd_txncache_page_meta_t * page_meta = _page_meta;
 
   fd_txncache_blockcache_shmem_t * blockcache_pool = blockcache_pool_join( blockcache_pool_new( _blockcache_pool, max_active_slots ) );
   FD_TEST( blockcache_pool );
-  for( ulong i=0UL; i<max_active_slots; i++ ) blockcache_pool[ i ].frozen = -1;
+  for( ulong i=0UL; i<max_active_slots; i++ ) {
+    atomic_init( &blockcache_pool[ i ].frozen,     -1       );
+    atomic_init( &blockcache_pool[ i ].generation, 0U       );
+    atomic_init( &blockcache_pool[ i ].pages_cnt,  0UL      );
+    atomic_init( &blockcache_pool[ i ].page_head,  UINT_MAX );
+    blockcache_pool[ i ].heads_inited = 0;
+  }
 
   blockhash_map_t * blockhash_map = blockhash_map_join( blockhash_map_new( _blockhash_map, blockhash_map_chains, 0UL /* seed not used */ ) );
   FD_TEST( blockhash_map );
@@ -182,15 +191,21 @@ fd_txncache_shmem_new( void * shmem,
     FD_TEST( descends_set );
   }
 
+  atomic_init( &tc->qsbr_epoch, 0UL );
+  atomic_init( &tc->compacting, 0U  );
+  atomic_init( &tc->reader_cnt, 0UL );
+  atomic_init( &tc->struct_seq, 0UL );
+
   tc->root_cnt = 0UL;
   FD_TEST( root_slist_join( root_slist_new( tc->root_ll ) ) );
 
-  tc->lock->value = 0;
-  fd_rwlock_new( tc->alloc_lock );
+  fd_rwlock_new( tc->struct_lock );
+  fd_rwlock_new( tc->frame_lock  );
 
   tc->txn_per_slot_max           = max_txn_per_slot;
   tc->active_slots_max           = max_active_slots;
   tc->bucket_cnt                 = bucket_cnt;
+  tc->bucket_mask                = bucket_cnt - 1UL;
   tc->txnpages_per_blockhash_max = _txnpages_per_blockhash_max;
   tc->txnpages_max               = _txnpages_max;
 
@@ -198,27 +213,31 @@ fd_txncache_shmem_new( void * shmem,
   tc->txnpages_free_cnt     = _txnpages_max;
   tc->frames_free_cnt       = frames_max;
   tc->evict_next            = 0UL;
-  tc->release_seq           = 0UL;
+  atomic_init( &tc->release_seq, 0UL );
 
-  tc->page_miss_cnt         = 0UL;
-  tc->page_spilled_cnt      = 0UL;
-  tc->page_spill_read_cnt   = 0UL;
-  tc->frame_evicted_cnt     = 0UL;
-  tc->spill_ticks           = 0UL;
-  tc->lock_read_wait_ticks  = 0UL;
-  tc->lock_write_wait_ticks = 0UL;
+  atomic_init( &tc->page_miss_cnt,         0UL );
+  atomic_init( &tc->page_spilled_cnt,      0UL );
+  atomic_init( &tc->page_spill_read_cnt,   0UL );
+  atomic_init( &tc->frame_evicted_cnt,     0UL );
+  atomic_init( &tc->spill_ticks,           0UL );
+  atomic_init( &tc->lock_read_wait_ticks,  0UL );
+  atomic_init( &tc->lock_write_wait_ticks, 0UL );
+
   for( ulong i=0UL; i<_txnpages_max; i++ ) {
     txnpages_free[ i ] = (uint)i;
-    page_meta[ i ].frame      = UINT_MAX;
-    page_meta[ i ].dirty      = 0U;
+    atomic_init( &page_meta[ i ].frame, UINT_MAX );
+    atomic_init( &page_meta[ i ].dirty, 0U       );
     page_meta[ i ].disk_valid = 0;
     page_meta[ i ].next       = UINT_MAX;
-    page_meta[ i ].ref        = 0U;
-    page_meta[ i ].io         = 0U;
+    atomic_init( &page_meta[ i ].ref,   0U       );
+    atomic_init( &page_meta[ i ].io,    0U       );
   }
   for( ulong i=0UL; i<frames_max; i++ ) {
     frame_page[ i ]  = UINT_MAX;
     frames_free[ i ] = (uint)i;
+  }
+  for( ulong i=0UL; i<FD_TXNCACHE_MAX_READERS; i++ ) {
+    atomic_init( &readers[ i ].epoch, FD_TXNCACHE_QSBR_IDLE );
   }
 
   tc->seed = seed;
