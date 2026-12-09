@@ -2444,6 +2444,7 @@ fd_gui_slot_get_canon_safe( fd_gui_t * gui, ulong _slot ) {
       .skip             = slot_get_skip_status( gui, _slot ),
       .level            = level,
       .compute_units    = UINT_MAX,
+      .allocated_accounts_data_size = UINT_MAX,
       .transaction_fee  = ULONG_MAX,
       .priority_fee     = ULONG_MAX,
       .tips             = ULONG_MAX,
@@ -3226,8 +3227,9 @@ fd_gui_handle_replay_update( fd_gui_t *                         gui,
   slot->transaction_fee   = slot_completed->transaction_fee;
   slot->priority_fee      = slot_completed->priority_fee;
   slot->tips              = slot_completed->tips;
-  slot->compute_units     = fd_uint_if( slot_completed->cost_tracker.block_cost==ULONG_MAX, slot->compute_units, (uint)slot_completed->cost_tracker.block_cost );
-  slot->shred_cnt         = fd_uint_if( slot_completed->shred_cnt==ULONG_MAX, slot->shred_cnt, (uint)slot_completed->shred_cnt );
+  slot->compute_units                = fd_uint_if( slot_completed->cost_tracker.block_cost==ULONG_MAX, slot->compute_units, (uint)slot_completed->cost_tracker.block_cost );
+  slot->allocated_accounts_data_size = fd_uint_if( slot_completed->cost_tracker.allocated_accounts_data_size==ULONG_MAX, slot->allocated_accounts_data_size, (uint)slot_completed->cost_tracker.allocated_accounts_data_size );
+  slot->shred_cnt                    = fd_uint_if( slot_completed->shred_cnt==ULONG_MAX, slot->shred_cnt, (uint)slot_completed->shred_cnt );
   slot->vote_slot         = vote_slot;
   slot->block_hash        = slot_completed->block_hash;
 

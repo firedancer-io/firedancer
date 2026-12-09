@@ -1012,6 +1012,7 @@ struct __attribute__((packed)) fd_gui_slot {
   uint      nonvote_failed;   /* failed nonvote txn count      (UINT_MAX if unknown) */
   uint      max_compute_units;/* block compute unit limit      (UINT_MAX if unknown) */
   uint      compute_units;    /* block compute units consumed  (UINT_MAX if unknown) */
+  uint      allocated_accounts_data_size; /* block allocated account data bytes (UINT_MAX if unknown) */
   ulong     transaction_fee;  /* total transaction fee         (ULONG_MAX if unknown) */
   ulong     priority_fee;     /* total priority fee            (ULONG_MAX if unknown) */
   ulong     tips;             /* total tips                    (ULONG_MAX if unknown) */
@@ -2795,6 +2796,7 @@ fd_gui_slot_get_or_create( fd_gui_t * gui,
   meta->nonvote_success   = UINT_MAX;
   meta->nonvote_failed    = UINT_MAX;
   meta->compute_units     = UINT_MAX;
+  meta->allocated_accounts_data_size = UINT_MAX;
   meta->transaction_fee   = ULONG_MAX;
   meta->priority_fee      = ULONG_MAX;
   meta->tips              = ULONG_MAX;

@@ -4526,11 +4526,15 @@ explicitly mentioned, skipped slots are not included.
             "used_account_write_costs": 1000000,
             "used_total_bytes": 123456,
             "used_total_microblocks": 12345,
+            "used_total_allocated_bytes": 524288,
+            "used_total_data_shreds": 1536,
             "max_total_block_cost": 100000000,
             "max_total_vote_cost": 0,
             "max_account_write_cost": 40000000,
             "max_total_bytes": 987654321,
-            "max_total_microblocks": 32768
+            "max_total_microblocks": 32768,
+            "max_total_allocated_bytes": 100000000,
+            "max_total_data_shreds": 32768
         },
         "scheduler_stats": {
             "end_slot_reason": "timeout",
@@ -4666,11 +4670,15 @@ explicitly mentioned, skipped slots are not included.
 | used_account_write_costs     | `WriteAcctCost[]` | The top 5 writeable account costs for this block |
 | used_total_bytes             | `number`          | The number of bytes from transaction payloads and microblock headers consumed in total for this block |
 | used_total_microblocks       | `number`          | The total number of microblocks included in this block |
+| used_total_allocated_bytes   | `number\|null`    | The total account data bytes charged to the block's allocation limit by the runtime cost tracker for committed System Program instructions, or `null` if unavailable (slot skipped) |
+| used_total_data_shreds       | `number\|null`    | The total number of data shreds produced for this block, or `null` if unavailable (slot skipped) |
 | max_total_block_cost         | `number`          | The maximum possible value for `used_total_block_cost` |
 | max_total_vote_cost          | `number`          | This fixed-shape field is deprecated and always `0` since Firedancer v26.11. |
 | max_account_write_cost       | `number`          | The maximum possible value for `used_account_write_cost` |
 | max_total_bytes              | `number`          | The maximum possible value for `used_total_bytes` |
 | max_total_microblocks        | `number`          | The maximum possible value for `used_total_microblocks` |
+| max_total_allocated_bytes    | `number`          | The maximum possible value for `used_total_allocated_bytes` |
+| max_total_data_shreds        | `number`          | The maximum possible value for `used_total_data_shreds` |
 
 **`SlotScheduleStats`**
 | Field                        | Type              | Description |

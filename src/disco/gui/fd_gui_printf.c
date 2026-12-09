@@ -2053,6 +2053,10 @@ fd_gui_printf_slot_transactions_request( fd_gui_t *            gui,
           jsonp_ulong( gui->http, "used_total_vote_cost",         0UL ); /* deprecated */
           jsonp_ulong( gui->http, "used_total_bytes",             scheduler_stats->limits_usage->block_data_bytes    );
           jsonp_ulong( gui->http, "used_total_microblocks",       scheduler_stats->limits_usage->microblocks         );
+          if( FD_UNLIKELY( slot->allocated_accounts_data_size==UINT_MAX ) ) jsonp_null ( gui->http, "used_total_allocated_bytes" );
+          else                                                              jsonp_ulong( gui->http, "used_total_allocated_bytes", slot->allocated_accounts_data_size );
+          if( FD_UNLIKELY( slot->shred_cnt==UINT_MAX ) ) jsonp_null ( gui->http, "used_total_data_shreds" );
+          else                                           jsonp_ulong( gui->http, "used_total_data_shreds", slot->shred_cnt );
           jsonp_open_array( gui->http, "used_account_write_costs" );
             for( ulong i = 0; i<FD_PACK_TOP_WRITERS_CNT; i++ ) {
               if( FD_UNLIKELY( !memcmp( scheduler_stats->limits_usage->top_writers[ i ].key.b, ((fd_pubkey_t){ 0 }).uc, sizeof(fd_pubkey_t) ) ) ) break;
@@ -2066,11 +2070,13 @@ fd_gui_printf_slot_transactions_request( fd_gui_t *            gui,
             }
           jsonp_close_array( gui->http );
 
-          jsonp_ulong( gui->http, "max_total_block_cost",        scheduler_stats->limits->max_cost_per_block        );
-          jsonp_ulong( gui->http, "max_total_vote_cost",         0UL ); /* deprecated */
-          jsonp_ulong( gui->http, "max_account_write_cost",      scheduler_stats->limits->max_write_cost_per_acct   );
-          jsonp_ulong( gui->http, "max_total_bytes",             scheduler_stats->limits->max_data_bytes_per_block  );
-          jsonp_ulong( gui->http, "max_total_microblocks",       lmeta->max_microblocks                                    );
+          jsonp_ulong( gui->http, "max_total_block_cost",         scheduler_stats->limits->max_cost_per_block           );
+          jsonp_ulong( gui->http, "max_total_vote_cost",          0UL ); /* deprecated */
+          jsonp_ulong( gui->http, "max_account_write_cost",       scheduler_stats->limits->max_write_cost_per_acct      );
+          jsonp_ulong( gui->http, "max_total_bytes",              scheduler_stats->limits->max_data_bytes_per_block     );
+          jsonp_ulong( gui->http, "max_total_microblocks",        lmeta->max_microblocks                                );
+          jsonp_ulong( gui->http, "max_total_allocated_bytes",    scheduler_stats->limits->max_allocated_data_per_block );
+          jsonp_ulong( gui->http, "max_total_data_shreds",        scheduler_stats->max_data_shreds                      );
         jsonp_close_object( gui->http );
 
         jsonp_open_object( gui->http, "scheduler_stats" );
