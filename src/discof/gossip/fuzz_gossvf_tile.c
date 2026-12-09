@@ -556,14 +556,14 @@ send_udp_payload( fuzz_env_t * env,
   fd_ip4_udp_hdrs_t hdrs[1];
   fd_ip4_udp_hdr_init( hdrs, payload_sz, src_addr, src_port );
   ulong packet_sz = sizeof(fd_ip4_udp_hdrs_t) + payload_sz;
-  memcpy( env->ctx->payload, hdrs, sizeof(fd_ip4_udp_hdrs_t) );
-  memcpy( env->ctx->payload + sizeof(fd_ip4_udp_hdrs_t), payload, payload_sz );
+  uchar * frame = batch_next( env->ctx->batch )->frame;
+  memcpy( frame, hdrs, sizeof(fd_ip4_udp_hdrs_t) );
+  memcpy( frame + sizeof(fd_ip4_udp_hdrs_t), payload, payload_sz );
 
   ulong old_chunk = env->ctx->out->chunk;
   ulong old_seq   = env->stem_seq[0];
-  int result = handle_net( env->ctx, packet_sz, 0UL, env->stem );
-  env->ctx->metrics.message_rx[ result ]++;
-  env->ctx->metrics.message_rx_bytes[ result ] += packet_sz;
+  net_frag( env->ctx, packet_sz, 0UL, env->stem );
+  batch_flush( env->ctx, env->stem, 1 ); /* as when idle */
 
   if( FD_UNLIKELY( env->ctx->out->chunk==old_chunk ) ) return;
 

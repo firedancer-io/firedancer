@@ -198,8 +198,8 @@ test_env_init( test_env_t * env ) {
 
   /* The batching tests below collect full batches whatever group the
      verifier of this build wants */
-  FD_TEST( ctx->batch_sig_max==FD_ED25519_VERIFIER_GROUP );
-  ctx->batch_sig_max = FD_VERIFY_BATCH_SIG_MAX;
+  FD_TEST( ctx->batch.sig_max==FD_ED25519_VERIFIER_GROUP );
+  ctx->batch.sig_max = FD_VERIFY_BATCH_SIG_MAX;
 
   /* Out chunks are counted from the out dcache so they fit a frag */
   fd_topo_link_t * out = &topo->links[ tile->out_link_id[ 0 ] ];
@@ -231,7 +231,8 @@ test_env_init( test_env_t * env ) {
     .depths              = test_out_depths,
     .cr_avail            = test_cr_avail,
     .min_cr_avail        = &test_min_cr_avail,
-    .cr_decrement_amount = 1UL,
+    .cr_decrement_amount = 1U,
+    .caught_up           = 1,
     .out_reliable        = test_out_reliable,
     .in                  = test_stem_in,
   };
@@ -264,15 +265,6 @@ feed( test_env_t *  env,
   during_frag( ctx, in_idx, seq, sig, chunk, sz, 0UL );
   after_frag( ctx, in_idx, seq, sig, sz, 0UL, 0UL, env->stem );
   test_stem_in[ in_idx ].seq = env->in_seq[ in_idx ];
-}
-
-/* Publishes the next fragment of input in_idx for this tile on its
-   mcache without feeding it */
-static void
-pend( test_env_t * env,
-      ulong        in_idx ) {
-  fd_topo_link_t * link = env->in_link[ in_idx ];
-  fd_mcache_publish( link->mcache, link->depth, test_stem_in[ in_idx ].seq, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL );
 }
 
 /* The out frag of sequence number seq carries the parsed payload */
@@ -317,25 +309,25 @@ test_batch_full( void ) {
   }
   for( ulong i=0UL; i<FD_VERIFY_BATCH_TXN_MAX; i++ ) check_frag( env, i, txn[ i ], txn_sz[ i ] );
   FD_TEST( result_cnt( env, RES_SUCCESS )==FD_VERIFY_BATCH_TXN_MAX );
-  FD_TEST( !env->ctx->batch_txn_cnt );
+  FD_TEST( !env->ctx->batch.txn_cnt );
 }
 
-/* A partial batch is flushed by after_credit once no input has a frag
-   for this tile, and held while one does */
+/* A partial batch is flushed by after_credit once the stem is caught
+   up, and held while it is not */
 static void
 test_idle_flush( void ) {
   test_env_t env[1]; test_env_init( env );
+  env->stem->caught_up = 0;
   uchar txn[ FD_TPU_MTU ];
   ulong txn_sz = txn_build( txn, 1UL, 0UL, ULONG_MAX );
   feed( env, IN_IDX_QUIC, txn, txn_sz, 0UL );
   FD_TEST( !pub_cnt( env ) );
 
-  pend( env, IN_IDX_QUIC );
   int charge_busy = 0;
   after_credit( env->ctx, env->stem, NULL, &charge_busy );
   FD_TEST( !pub_cnt( env ) && !charge_busy );
 
-  test_stem_in[ IN_IDX_QUIC ].seq++;
+  env->stem->caught_up = 1;
   after_credit( env->ctx, env->stem, NULL, &charge_busy );
   FD_TEST( pub_cnt( env )==1UL && charge_busy );
   check_frag( env, 0UL, txn, txn_sz );
@@ -343,79 +335,21 @@ test_idle_flush( void ) {
   charge_busy = 0;
   after_credit( env->ctx, env->stem, NULL, &charge_busy );
   FD_TEST( pub_cnt( env )==1UL && !charge_busy );
-}
-
-/* A pending fragment holds the batch only if before_frag keeps it */
-static void
-test_filtered_not_ready( void ) {
-  test_env_t env[1]; test_env_init( env );
-  env->ctx->round_robin_cnt = 2UL;
-  env->ctx->round_robin_idx = 1UL;
-  uchar txn[ FD_TPU_MTU ];
-  ulong txn_sz = txn_build( txn, 1UL, 0UL, ULONG_MAX );
-  env->in_seq[ IN_IDX_QUIC ] = test_stem_in[ IN_IDX_QUIC ].seq = 1UL; /* this tile's slot */
-  feed( env, IN_IDX_QUIC, txn, txn_sz, 0UL );
-  FD_TEST( !pub_cnt( env ) );
-
-  /* seq 2 is the other tile's; seq 3 is this tile's */
-  fd_topo_link_t * quic = env->in_link[ IN_IDX_QUIC ];
-  fd_mcache_publish( quic->mcache, quic->depth, 2UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL );
-  int charge_busy = 0;
-  after_credit( env->ctx, env->stem, NULL, &charge_busy );
-  FD_TEST( pub_cnt( env )==1UL && charge_busy );
-  check_frag( env, 0UL, txn, txn_sz );
-
-  env->in_seq[ IN_IDX_QUIC ] = test_stem_in[ IN_IDX_QUIC ].seq = 3UL;
-  feed( env, IN_IDX_QUIC, txn, txn_sz, 0UL ); /* a duplicate: rejected, nothing queued */
-  FD_TEST( result_cnt( env, RES_DUP )==1UL && !env->ctx->batch_txn_cnt );
-  ulong txn2_sz = txn_build( txn, 1UL, 0UL, ULONG_MAX );
-  env->in_seq[ IN_IDX_QUIC ] = test_stem_in[ IN_IDX_QUIC ].seq = 5UL;
-  feed( env, IN_IDX_QUIC, txn, txn2_sz, 0UL );
-  fd_mcache_publish( quic->mcache, quic->depth, 7UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL ); /* this tile's */
-  charge_busy = 0;
-  after_credit( env->ctx, env->stem, NULL, &charge_busy );
-  FD_TEST( pub_cnt( env )==1UL && !charge_busy );
-
-  /* a bundle, bound for tile 0, does not hold it */
-  test_stem_in[ IN_IDX_QUIC ].seq = 8UL;
-  fd_topo_link_t * bundle = env->in_link[ IN_IDX_BUNDLE ];
-  fd_mcache_publish( bundle->mcache, bundle->depth, 0UL, 1UL, 0UL, 0UL, 0UL, 0UL, 0UL );
-  after_credit( env->ctx, env->stem, NULL, &charge_busy );
-  FD_TEST( pub_cnt( env )==2UL && charge_busy );
-  check_frag( env, 1UL, txn, txn2_sz );
-}
-
-/* An input that overran this tile has no fragment ready for it */
-static void
-test_overrun_not_ready( void ) {
-  test_env_t env[1]; test_env_init( env );
-  uchar txn[ FD_TPU_MTU ];
-  ulong txn_sz = txn_build( txn, 1UL, 0UL, ULONG_MAX );
-  feed( env, IN_IDX_QUIC, txn, txn_sz, 0UL );
-  FD_TEST( !pub_cnt( env ) );
-
-  fd_topo_link_t * quic = env->in_link[ IN_IDX_QUIC ];
-  fd_mcache_publish( quic->mcache, quic->depth, test_stem_in[ IN_IDX_QUIC ].seq+LINK_DEPTH, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL );
-  int charge_busy = 0;
-  after_credit( env->ctx, env->stem, NULL, &charge_busy );
-  FD_TEST( pub_cnt( env )==1UL && charge_busy );
-  check_frag( env, 0UL, txn, txn_sz );
 }
 
 /* A pending fragment holds the batch only up to the age bound */
 static void
 test_age_flush( void ) {
   test_env_t env[1]; test_env_init( env );
+  env->stem->caught_up = 0;
   uchar txn[ FD_TPU_MTU ];
   ulong txn_sz = txn_build( txn, 1UL, 0UL, ULONG_MAX );
   feed( env, IN_IDX_QUIC, txn, txn_sz, 0UL );
-  pend( env, IN_IDX_QUIC );
   int charge_busy = 0;
   after_credit( env->ctx, env->stem, NULL, &charge_busy );
   FD_TEST( !pub_cnt( env ) && !charge_busy );
 
-  long deadline = env->ctx->batch_txn[ 0 ].enq_tick+env->ctx->batch_max_age_ticks;
-  while( fd_tickcount()<deadline ) FD_SPIN_PAUSE();
+  env->stem->now = env->ctx->batch.txn[ 0 ].enq_tick+env->ctx->batch.max_age_ticks;
   after_credit( env->ctx, env->stem, NULL, &charge_busy );
   FD_TEST( pub_cnt( env )==1UL && charge_busy );
   check_frag( env, 0UL, txn, txn_sz );
@@ -437,15 +371,15 @@ test_rejected_frag_hold( void ) {
 
   feed( env, IN_IDX_QUIC, b, b_sz, 0UL );
   feed( env, IN_IDX_QUIC, bad, sizeof(bad), 0UL );
-  FD_TEST( pub_cnt( env )==1UL && env->ctx->batch_txn_cnt==1UL );
+  FD_TEST( pub_cnt( env )==1UL && env->ctx->batch.txn_cnt==1UL );
   FD_TEST( result_cnt( env, RES_PARSEFAIL )==1UL );
   feed( env, IN_IDX_QUIC, a, a_sz, 0UL );
-  FD_TEST( pub_cnt( env )==1UL && env->ctx->batch_txn_cnt==1UL );
+  FD_TEST( pub_cnt( env )==1UL && env->ctx->batch.txn_cnt==1UL );
   FD_TEST( result_cnt( env, RES_DUP )==1UL );
 
   charge_busy = 0;
   after_credit( env->ctx, env->stem, NULL, &charge_busy );
-  FD_TEST( pub_cnt( env )==2UL && !env->ctx->batch_txn_cnt && charge_busy );
+  FD_TEST( pub_cnt( env )==2UL && !env->ctx->batch.txn_cnt && charge_busy );
   check_frag( env, 0UL, a, a_sz );
   check_frag( env, 1UL, b, b_sz );
   FD_TEST( result_cnt( env, RES_SUCCESS )==2UL );
@@ -480,11 +414,11 @@ test_batch_mixed( void ) {
 
   /* a published transaction is a duplicate before it is queued */
   feed( env, IN_IDX_QUIC, a, a_sz, 0UL );
-  FD_TEST( result_cnt( env, RES_DUP )==2UL && !env->ctx->batch_txn_cnt );
+  FD_TEST( result_cnt( env, RES_DUP )==2UL && !env->ctx->batch.txn_cnt );
 }
 
-/* A transaction whose signatures don't fit the pending batch flushes it
-   first; one with more than FD_VERIFY_BATCH_SIG_MAX goes alone */
+/* A transaction's signatures may span two verify calls */
+#define PENDING( env ) ((env)->ctx->batch.lane_tail-(env)->ctx->batch.lane_done)
 static void
 test_multisig( void ) {
   test_env_t env[1]; test_env_init( env );
@@ -497,31 +431,34 @@ test_multisig( void ) {
   ulong f_sz = txn_build( f, 1UL, 0UL, ULONG_MAX );
   ulong g_sz = txn_build( g, 2UL, 0UL, ULONG_MAX );
 
-  /* 7 lanes wait; 12 don't fit: the 7 are flushed, the 12 go alone */
+  /* 7 wait; a 12 fills two calls: 3 of the 12 wait */
   feed( env, IN_IDX_QUIC, a, a_sz, 0UL );
-  FD_TEST( !pub_cnt( env ) && env->ctx->batch_sig_cnt==7UL );
+  FD_TEST( !pub_cnt( env ) && PENDING( env )==7UL );
   feed( env, IN_IDX_QUIC, b, b_sz, 0UL );
-  FD_TEST( pub_cnt( env )==2UL && !env->ctx->batch_txn_cnt );
+  FD_TEST( pub_cnt( env )==1UL && env->ctx->batch.txn_cnt==1UL && PENDING( env )==3UL );
   check_frag( env, 0UL, a, a_sz );
-  check_frag( env, 1UL, b, b_sz );
 
-  /* 2 lanes wait; 7 don't fit and start the next batch; 1 fills it */
+  /* 3+2 wait; a 7 finishes the 12 and the 2; a 1 waits behind it */
   feed( env, IN_IDX_QUIC, c, c_sz, 0UL );
-  FD_TEST( pub_cnt( env )==2UL && env->ctx->batch_sig_cnt==2UL );
+  FD_TEST( pub_cnt( env )==1UL && PENDING( env )==5UL );
   feed( env, IN_IDX_QUIC, e, e_sz, 0UL );
-  FD_TEST( pub_cnt( env )==3UL && env->ctx->batch_sig_cnt==7UL );
+  FD_TEST( pub_cnt( env )==3UL && env->ctx->batch.txn_cnt==1UL && PENDING( env )==4UL );
   feed( env, IN_IDX_QUIC, f, f_sz, 0UL );
-  FD_TEST( pub_cnt( env )==5UL && !env->ctx->batch_txn_cnt );
+  FD_TEST( pub_cnt( env )==3UL && env->ctx->batch.txn_cnt==2UL && PENDING( env )==5UL );
+  check_frag( env, 1UL, b, b_sz );
   check_frag( env, 2UL, c, c_sz );
+
+  /* a failing 12 waits on its last 3 until a flush drops it */
+  feed( env, IN_IDX_QUIC, g, g_sz, 0UL );
+  FD_TEST( pub_cnt( env )==3UL && PENDING( env )==7UL );
+  feed( env, IN_IDX_QUIC, d, d_sz, 0UL );
+  FD_TEST( pub_cnt( env )==6UL && env->ctx->batch.txn_cnt==1UL && PENDING( env )==3UL );
   check_frag( env, 3UL, e, e_sz );
   check_frag( env, 4UL, f, f_sz );
-
-  /* 2 lanes wait; a failing 12 flushes them, goes alone and is dropped */
-  feed( env, IN_IDX_QUIC, g, g_sz, 0UL );
-  FD_TEST( pub_cnt( env )==5UL && env->ctx->batch_sig_cnt==2UL );
-  feed( env, IN_IDX_QUIC, d, d_sz, 0UL );
-  FD_TEST( pub_cnt( env )==6UL && !env->ctx->batch_txn_cnt );
   check_frag( env, 5UL, g, g_sz );
+  int charge_busy = 0;
+  after_credit( env->ctx, env->stem, NULL, &charge_busy );
+  FD_TEST( pub_cnt( env )==6UL && !env->ctx->batch.txn_cnt && charge_busy );
   FD_TEST( result_cnt( env, RES_SUCCESS )==6UL && result_cnt( env, RES_SIGFAIL )==1UL );
 }
 
@@ -540,7 +477,7 @@ test_bundle_order( void ) {
   feed( env, IN_IDX_BUNDLE, v2, v2_sz, 0UL );
   feed( env, IN_IDX_BUNDLE, bd, bd_sz, 7UL );
   feed( env, IN_IDX_BUNDLE, bd, bd_sz, 7UL ); /* not a duplicate */
-  FD_TEST( !pub_cnt( env ) && env->ctx->batch_txn_cnt==5UL );
+  FD_TEST( !pub_cnt( env ) && env->ctx->batch.txn_cnt==5UL );
   int charge_busy = 0;
   after_credit( env->ctx, env->stem, NULL, &charge_busy );
   FD_TEST( pub_cnt( env )==4UL && !env->ctx->bundle_failed && env->ctx->bundle_id==7UL );
@@ -566,7 +503,7 @@ test_bundle_order( void ) {
   FD_TEST( result_cnt( env, RES_SIGFAIL )==2UL && result_cnt( env, RES_PEERFAIL )==1UL );
   /* a later member of the failed bundle is dropped without queueing */
   feed( env, IN_IDX_BUNDLE, bd2, bd2_sz, 8UL );
-  FD_TEST( !env->ctx->batch_txn_cnt && result_cnt( env, RES_PEERFAIL )==2UL );
+  FD_TEST( !env->ctx->batch.txn_cnt && result_cnt( env, RES_PEERFAIL )==2UL );
   after_credit( env->ctx, env->stem, NULL, &charge_busy );
   FD_TEST( pub_cnt( env )==5UL && result_cnt( env, RES_PEERFAIL )==2UL );
 
@@ -852,7 +789,7 @@ static void
 flush( test_env_t * env ) {
   int charge_busy = 0;
   after_credit( env->ctx, env->stem, NULL, &charge_busy );
-  FD_TEST( !env->ctx->batch_txn_cnt );
+  FD_TEST( !env->ctx->batch.txn_cnt );
 }
 
 /* A bad signature in each position of a full batch drops only its
@@ -870,7 +807,7 @@ test_batch_positions( void ) {
       txn_sz[ i ] = txn_build( txn[ i ], 1UL, 8UL*i, i==bad ? 0UL : ULONG_MAX );
       feed( env, IN_IDX_QUIC, txn[ i ], txn_sz[ i ], 0UL );
     }
-    FD_TEST( !env->ctx->batch_txn_cnt );
+    FD_TEST( !env->ctx->batch.txn_cnt );
     for( ulong i=0UL; i<FD_VERIFY_BATCH_TXN_MAX; i++ ) if( i!=bad ) check_frag( env, seq++, txn[ i ], txn_sz[ i ] );
     FD_TEST( pub_cnt( env )==seq );
     res_check( env, FD_VERIFY_BATCH_TXN_MAX-1UL, 0UL, 0UL, 0UL, 1UL );
@@ -881,55 +818,22 @@ test_batch_positions( void ) {
       txn_sz[ i ] = txn_build( txn[ i ], 1UL, 0UL, ULONG_MAX );
       feed( env, IN_IDX_QUIC, txn[ i ], txn_sz[ i ], 0UL );
     }
-    pend( env, IN_IDX_QUIC );
+    env->stem->caught_up = 0;
     int charge_busy = 0;
     after_credit( env->ctx, env->stem, NULL, &charge_busy );
-    FD_TEST( env->ctx->batch_txn_cnt==n && !charge_busy && pub_cnt( env )==seq );
-    env->in_seq[ IN_IDX_QUIC ] = ++test_stem_in[ IN_IDX_QUIC ].seq; /* consumed */
+    FD_TEST( env->ctx->batch.txn_cnt==n && !charge_busy && pub_cnt( env )==seq );
+    env->stem->caught_up = 1;
     after_credit( env->ctx, env->stem, NULL, &charge_busy );
-    FD_TEST( !env->ctx->batch_txn_cnt && charge_busy );
+    FD_TEST( !env->ctx->batch.txn_cnt && charge_busy );
     for( ulong i=0UL; i<n; i++ ) check_frag( env, seq++, txn[ i ], txn_sz[ i ] );
     FD_TEST( pub_cnt( env )==seq );
     res_check( env, n, 0UL, 0UL, 0UL, 0UL );
   }
 }
 
-/* The stem reorders its in slots: readiness follows the in an entry
-   belongs to (in->idx), not the slot it is in */
-static void
-test_in_slot_order( void ) {
-  test_env_t env[1]; test_env_init( env ); res_reset();
-  env->ctx->round_robin_cnt = 2UL;
-  env->ctx->round_robin_idx = 1UL;
-  uchar txn[ FD_TPU_MTU ];
-  ulong txn_sz = txn_build( txn, 1UL, 0UL, ULONG_MAX );
-  env->in_seq[ IN_IDX_QUIC ] = test_stem_in[ IN_IDX_QUIC ].seq = 1UL; /* this tile's slot */
-  feed( env, IN_IDX_QUIC, txn, txn_sz, 0UL );
-  FD_TEST( env->ctx->batch_txn_cnt==1UL );
-
-  /* quic is now in slot 0; its next frag is the other tile's seq 2,
-     and this tile's seq 3 is published */
-  fd_stem_tile_in_t tmp = test_stem_in[ 0 ]; test_stem_in[ 0 ] = test_stem_in[ 1 ]; test_stem_in[ 1 ] = tmp;
-  FD_TEST( test_stem_in[ 0 ].idx==IN_IDX_QUIC && test_stem_in[ 0 ].seq==2UL );
-  fd_topo_link_t * quic = env->in_link[ IN_IDX_QUIC ];
-  fd_mcache_publish( quic->mcache, quic->depth, 3UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL );
-  int charge_busy = 0;
-  after_credit( env->ctx, env->stem, NULL, &charge_busy );
-  FD_TEST( env->ctx->batch_txn_cnt==1UL && !charge_busy );
-
-  test_stem_in[ 0 ].seq = 4UL;
-  after_credit( env->ctx, env->stem, NULL, &charge_busy );
-  FD_TEST( !env->ctx->batch_txn_cnt && charge_busy );
-  check_frag( env, 0UL, txn, txn_sz );
-  res_check( env, 1UL, 0UL, 0UL, 0UL, 0UL );
-  tmp = test_stem_in[ 0 ]; test_stem_in[ 0 ] = test_stem_in[ 1 ]; test_stem_in[ 1 ] = tmp;
-}
-
-/* One stem iteration publishes at most STEM_BURST: a frag that flushes
-   a full batch, a frag that flushes the batch ahead of it and then
-   goes alone, and an idle flush followed by a frag in the same
-   iteration.  Each iteration starts with OUT_BURST credits on a
-   reliable out, so publishing more fails the test. */
+/* One stem iteration publishes at most STEM_BURST.  Each iteration
+   starts with OUT_BURST credits on a reliable out, so publishing more
+   fails the test. */
 static void
 test_burst( void ) {
   test_env_t env[1]; test_env_init( env ); res_reset();
@@ -939,39 +843,66 @@ test_burst( void ) {
   ulong        seq = 0UL;
 
 # define ITER_BEGIN() do { test_cr_avail[0] = OUT_BURST; test_min_cr_avail = OUT_BURST; } while(0)
+# define QUEUE( n ) do {                                             \
+    for( ulong i=0UL; i<(n); i++ ) {                                 \
+      ITER_BEGIN();                                                  \
+      txn_sz[ i ] = txn_build( txn[ i ], 1UL, 0UL, ULONG_MAX );      \
+      feed( env, IN_IDX_QUIC, txn[ i ], txn_sz[ i ], 0UL );          \
+    }                                                                \
+    FD_TEST( env->ctx->batch.txn_cnt==(n) && pub_cnt( env )==seq );  \
+  } while(0)
+  ulong const last = FD_VERIFY_BATCH_TXN_MAX-1UL;
 
-  for( ulong round=0UL; round<3UL; round++ ) {
-    for( ulong i=0UL; i<FD_VERIFY_BATCH_TXN_MAX; i++ ) {
-      ulong sig_cnt = ( round && i==FD_VERIFY_BATCH_TXN_MAX-1UL ) ? FD_TXN_SIG_MAX : 1UL;
-      txn_sz[ i ] = txn_build( txn[ i ], sig_cnt, 0UL, ULONG_MAX );
-    }
-    for( ulong i=0UL; i<FD_VERIFY_BATCH_TXN_MAX-1UL; i++ ) {
-      ITER_BEGIN();
-      feed( env, IN_IDX_QUIC, txn[ i ], txn_sz[ i ], 0UL );
-    }
-    FD_TEST( env->ctx->batch_txn_cnt==FD_VERIFY_BATCH_TXN_MAX-1UL );
-    ITER_BEGIN();
-    if( round==2UL ) flush( env ); /* idle flush, then a frag in the same iteration */
-    feed( env, IN_IDX_QUIC, txn[ FD_VERIFY_BATCH_TXN_MAX-1UL ], txn_sz[ FD_VERIFY_BATCH_TXN_MAX-1UL ], 0UL );
-    FD_TEST( !env->ctx->batch_txn_cnt && test_cr_avail[0]==OUT_BURST-FD_VERIFY_BATCH_TXN_MAX );
-    for( ulong i=0UL; i<FD_VERIFY_BATCH_TXN_MAX; i++ ) check_frag( env, seq++, txn[ i ], txn_sz[ i ] );
-    res_check( env, FD_VERIFY_BATCH_TXN_MAX, 0UL, 0UL, 0UL, 0UL );
-  }
+  /* 7 wait, the eighth fills the call: 8 go out */
+  QUEUE( last );
+  ITER_BEGIN();
+  txn_sz[ last ] = txn_build( txn[ last ], 1UL, 0UL, ULONG_MAX );
+  feed( env, IN_IDX_QUIC, txn[ last ], txn_sz[ last ], 0UL );
+  FD_TEST( !env->ctx->batch.txn_cnt && test_cr_avail[0]==OUT_BURST-FD_VERIFY_BATCH_TXN_MAX );
+  for( ulong i=0UL; i<FD_VERIFY_BATCH_TXN_MAX; i++ ) check_frag( env, seq++, txn[ i ], txn_sz[ i ] );
+  res_check( env, FD_VERIFY_BATCH_TXN_MAX, 0UL, 0UL, 0UL, 0UL );
 
-  /* an unparsed bundle transaction flushes the batch ahead of it */
-  static uchar bad[ 64 ];
-  memset( bad, 0xff, sizeof(bad) );
-  for( ulong i=0UL; i<FD_VERIFY_BATCH_TXN_MAX-1UL; i++ ) {
+  /* 7 wait, a 12 finishes them: 7 go out */
+  QUEUE( last );
+  ITER_BEGIN();
+  txn_sz[ last ] = txn_build( txn[ last ], FD_TXN_SIG_MAX, 0UL, ULONG_MAX );
+  feed( env, IN_IDX_QUIC, txn[ last ], txn_sz[ last ], 0UL );
+  FD_TEST( env->ctx->batch.txn_cnt==1UL && test_cr_avail[0]==OUT_BURST-last );
+  for( ulong i=0UL; i<last; i++ ) check_frag( env, seq++, txn[ i ], txn_sz[ i ] );
+  res_check( env, last, 0UL, 0UL, 0UL, 0UL );
+
+  /* 4 more wait behind it, the fifth fills the call: 6 go out */
+  for( ulong i=0UL; i<5UL; i++ ) {
     ITER_BEGIN();
     txn_sz[ i ] = txn_build( txn[ i ], 1UL, 0UL, ULONG_MAX );
     feed( env, IN_IDX_QUIC, txn[ i ], txn_sz[ i ], 0UL );
   }
+  FD_TEST( !env->ctx->batch.txn_cnt && test_cr_avail[0]==OUT_BURST-6UL );
+  check_frag( env, seq++, txn[ last ], txn_sz[ last ] );
+  for( ulong i=0UL; i<5UL; i++ ) check_frag( env, seq++, txn[ i ], txn_sz[ i ] );
+  res_check( env, 6UL, 0UL, 0UL, 0UL, 0UL );
+
+  /* idle flush, then a frag in the same iteration: 8 go out */
+  QUEUE( last );
+  ITER_BEGIN();
+  flush( env );
+  txn_sz[ last ] = txn_build( txn[ last ], FD_VERIFY_BATCH_SIG_MAX, 0UL, ULONG_MAX );
+  feed( env, IN_IDX_QUIC, txn[ last ], txn_sz[ last ], 0UL );
+  FD_TEST( !env->ctx->batch.txn_cnt && test_cr_avail[0]==OUT_BURST-FD_VERIFY_BATCH_TXN_MAX );
+  for( ulong i=0UL; i<FD_VERIFY_BATCH_TXN_MAX; i++ ) check_frag( env, seq++, txn[ i ], txn_sz[ i ] );
+  res_check( env, FD_VERIFY_BATCH_TXN_MAX, 0UL, 0UL, 0UL, 0UL );
+
+  /* an unparsed bundle transaction flushes the ones ahead of it */
+  static uchar bad[ 64 ];
+  memset( bad, 0xff, sizeof(bad) );
+  QUEUE( last );
   ITER_BEGIN();
   feed( env, IN_IDX_BUNDLE, bad, sizeof(bad), 5UL );
-  FD_TEST( !env->ctx->batch_txn_cnt && test_cr_avail[0]==OUT_BURST-(FD_VERIFY_BATCH_TXN_MAX-1UL) );
-  for( ulong i=0UL; i<FD_VERIFY_BATCH_TXN_MAX-1UL; i++ ) check_frag( env, seq++, txn[ i ], txn_sz[ i ] );
-  res_check( env, FD_VERIFY_BATCH_TXN_MAX-1UL, 0UL, 1UL, 0UL, 0UL );
+  FD_TEST( !env->ctx->batch.txn_cnt && test_cr_avail[0]==OUT_BURST-last );
+  for( ulong i=0UL; i<last; i++ ) check_frag( env, seq++, txn[ i ], txn_sz[ i ] );
+  res_check( env, last, 0UL, 1UL, 0UL, 0UL );
 
+# undef QUEUE
 # undef ITER_BEGIN
   test_out_reliable[0] = 0;
 }
@@ -990,7 +921,7 @@ test_wire_vectors_batched( void ) {
 
   feed( env, IN_IDX_QUIC, i1, i1_sz, 0UL );
   feed( env, IN_IDX_QUIC, v1, v1_sz, 0UL );
-  FD_TEST( env->ctx->batch_txn_cnt==2UL );
+  FD_TEST( env->ctx->batch.txn_cnt==2UL );
   flush( env );
   FD_TEST( pub_cnt( env )==1UL );
   check_frag( env, 0UL, v1, v1_sz );
@@ -999,7 +930,7 @@ test_wire_vectors_batched( void ) {
   test_env_init( env ); res_reset();
   feed( env, IN_IDX_QUIC, v1, v1_sz, 0UL );
   feed( env, IN_IDX_QUIC, i1, i1_sz, 0UL ); /* not yet recorded: queued, fails its signature */
-  FD_TEST( env->ctx->batch_txn_cnt==2UL );
+  FD_TEST( env->ctx->batch.txn_cnt==2UL );
   flush( env );
   FD_TEST( pub_cnt( env )==1UL );
   check_frag( env, 0UL, v1, v1_sz );
@@ -1010,7 +941,7 @@ test_wire_vectors_batched( void ) {
   feed( env, IN_IDX_QUIC, i2, i2_sz, 0UL );
   feed( env, IN_IDX_QUIC, v2, v2_sz, 0UL );
   feed( env, IN_IDX_QUIC, i2, i2_sz, 0UL );
-  FD_TEST( env->ctx->batch_txn_cnt==3UL );
+  FD_TEST( env->ctx->batch.txn_cnt==3UL );
   flush( env );
   FD_TEST( pub_cnt( env )==1UL );
   check_frag( env, 0UL, v2, v2_sz );
@@ -1060,13 +991,13 @@ test_bundles( void ) {
 
   /* unparsed members of distinct bundles each fail only themselves */
   for( ulong i=0UL; i<FD_VERIFY_BATCH_TXN_MAX; i++ ) feed( env, IN_IDX_BUNDLE, bad, sizeof(bad), 103UL+i );
-  FD_TEST( !env->ctx->batch_txn_cnt && pub_cnt( env )==seq );
+  FD_TEST( !env->ctx->batch.txn_cnt && pub_cnt( env )==seq );
   res_check( env, 0UL, 0UL, FD_VERIFY_BATCH_TXN_MAX, 0UL, 0UL );
 
   /* interleaved with other transactions in one batch: arrival order */
   MAKE( 0, 1UL, OK ); MAKE( 1, 2UL, OK ); MAKE( 2, 1UL, OK ); MAKE( 3, 1UL, OK ); MAKE( 4, 1UL, OK );
   FEED( 0, 0UL ); FEED( 1, 200UL ); FEED( 2, 0UL ); FEED( 3, 200UL ); FEED( 4, 0UL );
-  FD_TEST( env->ctx->batch_txn_cnt==5UL );
+  FD_TEST( env->ctx->batch.txn_cnt==5UL );
   flush( env );
   OUT( 0 ); OUT( 1 ); OUT( 2 ); OUT( 3 ); OUT( 4 ); FD_TEST( pub_cnt( env )==seq );
   res_check( env, 5UL, 0UL, 0UL, 0UL, 0UL );
@@ -1133,8 +1064,6 @@ main( int     argc,
   }
   test_batch_full();
   test_idle_flush();
-  test_filtered_not_ready();
-  test_overrun_not_ready();
   test_age_flush();
   test_rejected_frag_hold();
   test_batch_mixed();
@@ -1143,7 +1072,6 @@ main( int     argc,
   test_wire_vectors();
   test_stalled_consumer();
   test_batch_positions();
-  test_in_slot_order();
   test_burst();
   test_wire_vectors_batched();
   test_bundles();
