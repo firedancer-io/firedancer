@@ -90,13 +90,17 @@
      we just deduct the writable (2) contribution that any read-only
      pubkey can never provide.)
 
+   The largest class needs fewer than that, because a transaction can
+   load at most 64 MiB of account data.  See
+   fd_accdb_cache_largest_class_acct_max.
+
    To summarize:
 
-   Bundles disabled: 2 *  96 =  192 slots/class,  288 in the largest (worst case single transaction)
-   Bundles enabled:  5 * 192 =  960 slots/class, 1440 in the largest (worst case 5-transaction bundle)
+   Bundles disabled: 2 *  96 =  192 slots/class, 159 in the largest (worst case single transaction)
+   Bundles enabled:  5 * 192 =  960 slots/class, 795 in the largest (worst case 5-transaction bundle)
 
-   The above works out to ~3.03 GiB minimum cache budget for bundles
-   disabled, and ~15.16 GiB minimum cache budget for bundles enabled. */
+   The above works out to ~1.77 GiB minimum cache budget for bundles
+   disabled, and ~8.86 GiB minimum cache budget for bundles enabled. */
 
 #define FD_ACCDB_CACHE_MIN_RESERVED_TXN (2UL*FD_ACCDB_MAX_TX_ACCOUNT_LOCKS)
 #define FD_ACCDB_CACHE_MIN_RESERVED_BUNDLE (2UL*FD_ACCDB_MAX_ACQUIRE_CNT)
@@ -117,17 +121,38 @@ static const ulong fd_accdb_cache_slot_sz[ FD_ACCDB_CACHE_CLASS_CNT ] = {
   10485760UL+FD_ACCDB_CACHE_META_SZ, /* class 7: 1M-10 MiB   */
 };
 
+#define FD_ACCDB_CACHE_LOADED_ACCOUNT_DATA_SIZE_LIMIT (64UL<<20)
+
+/* fd_accdb_cache_largest_class_acct_max returns the most read lines and
+   programdata placeholders one acquire can need in the largest class,
+   given min_reserved.  A transaction can load at most
+   FD_ACCDB_CACHE_LOADED_ACCOUNT_DATA_SIZE_LIMIT bytes of account data,
+   programdata included, which is 63 accounts of over 1 MiB (315 for a
+   bundle of 5 transactions). */
+
+FD_FN_CONST static inline ulong
+fd_accdb_cache_largest_class_acct_max( ulong min_reserved ) {
+  ulong acct_max     = (min_reserved+1UL)/2UL;
+  ulong txn_cnt      = (acct_max+FD_ACCDB_MAX_TX_ACCOUNT_LOCKS-1UL)/FD_ACCDB_MAX_TX_ACCOUNT_LOCKS;
+  ulong large_sz_min = fd_accdb_cache_slot_sz[ FD_ACCDB_CACHE_CLASS_CNT-2UL ]-FD_ACCDB_CACHE_META_SZ+1UL;
+  return fd_ulong_min( min_reserved, txn_cnt*(FD_ACCDB_CACHE_LOADED_ACCOUNT_DATA_SIZE_LIMIT/large_sz_min) );
+}
+
 /* fd_accdb_cache_class_min_reserved returns the minimum number of
    slots reserved for class c, given min_reserved. All classes apart
    from the largest class need to have at least min_reserved.
-   The largest class also needs a staging slot per account, so we add
-   on half as many slots again. */
+   The largest class needs fd_accdb_cache_largest_class_acct_max
+   slots, and also a staging slot per account, so we add on half of
+   min_reserved. */
 
 FD_FN_CONST static inline ulong
 fd_accdb_cache_class_min_reserved( ulong min_reserved,
                                    ulong c ) {
   ulong staging_slots = fd_ulong_if( c==FD_ACCDB_CACHE_CLASS_CNT-1UL, (min_reserved+1UL)/2UL, 0UL );
-  return min_reserved + staging_slots;
+  ulong load_slots    = fd_ulong_if( c==FD_ACCDB_CACHE_CLASS_CNT-1UL,
+                                     fd_accdb_cache_largest_class_acct_max( min_reserved ),
+                                     min_reserved );
+  return load_slots + staging_slots;
 }
 
 /* fd_accdb_cache_class_cnt computes the number of slots to allocate for

@@ -1429,7 +1429,9 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
     if( FD_UNLIKELY( fd_runtime_find_index_of_account( txn_out, programdata_key )!=ULONG_MAX ) ) continue;
 
     FD_TEST( bank->parent_accdb_fork_id.val!=USHORT_MAX );
-    if( FD_UNLIKELY( !fd_accdb_exists( runtime->accdb, bank->parent_accdb_fork_id, programdata_key->uc ) ) ) {
+    if( FD_UNLIKELY( !fd_accdb_exists( runtime->accdb, bank->parent_accdb_fork_id, programdata_key->uc ) ||
+                     fd_accdb_data_len( runtime->accdb, bank->accdb_fork_id, programdata_key->uc )<
+                     fd_accdb_data_len( runtime->accdb, bank->parent_accdb_fork_id, programdata_key->uc ) ) ) {
       int   skip_pd  = 0;
       ulong skip_len = 0UL;
       ulong skip_lamports = 0UL;

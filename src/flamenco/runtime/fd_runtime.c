@@ -2099,6 +2099,40 @@ fd_runtime_prepare_bundle_accounts( fd_runtime_t *      runtime,
       return err;
     }
 
+    /* Check that the accounts data length has not exceeded the
+       maximum loaded accounts data size.  Note that this does not mean
+       the transaction is below its loaded accounts data size limit,
+       just that the sum of the loaded accounts data has not exceeded
+       the maximum loaded accounts data size limit.  This does not take
+       into account the base cost, and compares against the 64MiB
+       protocol limit rather than the limit set by this transaction.
+       We rely on this bound not being exceeded to size the
+       accountsdb cache, so it's important that we check it here. */
+    ulong loaded_accounts_data = 0UL;
+    for( ushort j=0; j<txn_out->accounts.cnt; j++ ) {
+      uchar const * key = txn_out->accounts.keys[ j ].uc;
+      loaded_accounts_data += fd_accdb_data_len( runtime->accdb, bank->accdb_fork_id, key );
+      fd_acc_t acc = fd_accdb_read_one( runtime->accdb, bank->accdb_fork_id, key );
+
+      /* Add the programdata account to the loaded account data size,
+         if it is not a declared account. */
+      fd_bpf_state_t state[1];
+      if( acc.lamports && !memcmp( acc.owner, fd_solana_bpf_loader_upgradeable_program_id.key, 32UL ) &&
+          fd_bpf_loader_program_get_state( &acc, state )==FD_EXECUTOR_INSTR_SUCCESS &&
+          state->discriminant==FD_BPF_STATE_PROGRAM &&
+          fd_runtime_find_index_of_account( txn_out, &state->inner.program.programdata_address )==ULONG_MAX ) {
+        loaded_accounts_data += fd_accdb_data_len(
+          runtime->accdb,
+          bank->parent_accdb_fork_id,
+          state->inner.program.programdata_address.uc );
+      }
+      fd_accdb_unread_one( runtime->accdb, &acc );
+    }
+    if( FD_UNLIKELY( loaded_accounts_data>FD_VM_LOADED_ACCOUNTS_DATA_SIZE_LIMIT ) ) {
+      txn_out->err.txn_err = FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED;
+      return FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED;
+    }
+
     uint bpf_upgradeable = fd_txn_account_has_bpf_loader_upgradeable( txn_out->accounts.keys, txn_out->accounts.cnt );
     for( ushort j=0; j<txn_out->accounts.cnt; j++ ) {
       fd_pubkey_t const * key = &txn_out->accounts.keys[ j ];

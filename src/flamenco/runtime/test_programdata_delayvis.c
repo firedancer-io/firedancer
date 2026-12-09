@@ -378,6 +378,101 @@ test_close_then_invoke( fd_svm_mini_t * mini ) {
   FD_LOG_NOTICE(( "close -> invoke rejected (mark fired)... ok" ));
 }
 
+/* Case: a programdata closed this slot keeps a live parent copy.  A V1
+   transaction that declares 63 accounts over 1 MiB (the loaded-data
+   bound on class 7 reads) plus the closed program leaves no class 7
+   placeholder for that copy, so it must not be acquired. */
+
+#define WIDE_LARGE_CNT (63UL)
+
+static void
+build_wide_v1_txn( test_env_t *        env,
+                   fd_txn_p_t *        out,
+                   fd_pubkey_t const * recipient,
+                   fd_pubkey_t const * large ) {
+  fd_hash_t const * rbh = fd_blockhashes_peek_last_hash( &env->bank->f.block_hash_queue );
+  FD_TEST( rbh );
+  ulong   acct_cnt = 3UL+WIDE_LARGE_CNT+1UL; /* payer, recipient, system program, large..., program */
+  uchar * p = out->payload;
+  *p++ = 0x81;                          /* V1 */
+  *p++ = 1;                             /* signatures */
+  *p++ = 0;                             /* readonly signers */
+  *p++ = (uchar)(acct_cnt-2UL);         /* readonly unsigned */
+  FD_STORE( uint, p, 0xCU ); p += 4;    /* config: CU limit, loaded accounts data size limit */
+  memcpy( p, rbh->uc, 32UL ); p += 32;
+  *p++ = 1;                             /* instructions */
+  *p++ = (uchar)acct_cnt;
+  memcpy( p, env->payer.uc,                  32UL ); p += 32;
+  memcpy( p, recipient->uc,                  32UL ); p += 32;
+  memcpy( p, fd_solana_system_program_id.uc, 32UL ); p += 32;
+  for( ulong i=0UL; i<WIDE_LARGE_CNT; i++ ) { memcpy( p, large[ i ].uc, 32UL ); p += 32; }
+  memcpy( p, env->program.uc,                32UL ); p += 32;
+  FD_STORE( uint, p, 400000U );                                  p += 4;
+  FD_STORE( uint, p, (uint)FD_VM_LOADED_ACCOUNTS_DATA_SIZE_LIMIT ); p += 4;
+  *p++ = 2;                             /* system program */
+  *p++ = 2;                             /* payer, recipient */
+  FD_STORE( ushort, p, 12 ); p += 2;
+  *p++ = 0; *p++ = 1;
+  FD_STORE( uint,  p, 2U );        p += 4; /* SystemInstruction::Transfer */
+  FD_STORE( ulong, p, 1000000UL ); p += 8;
+  memset( p, 0, FD_TXN_SIGNATURE_SZ ); p += FD_TXN_SIGNATURE_SZ;
+  out->payload_sz = (ushort)(p-out->payload);
+  FD_TEST( fd_txn_parse( out->payload, out->payload_sz, TXN( out ), NULL ) );
+  out->pack_cu.non_execution_cus                 = 1000U;
+  out->pack_cu.requested_exec_plus_acct_data_cus = 400000U;
+}
+
+static void
+test_close_then_wide_reference( fd_svm_mini_t * mini ) {
+  setup_env( env, mini );
+  env->bank->f.features.enable_tx_v1                         = 0UL;
+  env->bank->f.features.increase_tx_v1_account_lock_limit_96 = 0UL;
+  fd_accdb_t * accdb = env->runtime->accdb;
+
+  /* Grow D past 1 MiB so its parent copy is a class 7 line. */
+  ulong   pd_dlen = PROGRAMDATA_METADATA_SIZE+(1UL<<20);
+  uchar * pd_data = calloc( 1UL, pd_dlen );
+  FD_TEST( pd_data );
+  fd_bpf_state_t pd_state = {
+    .discriminant = FD_BPF_STATE_PROGRAM_DATA,
+    .inner.program_data = {
+      .slot                          = TEST_PARENT_SLOT-1UL,
+      .upgrade_authority_address     = env->authority,
+      .has_upgrade_authority_address = 1,
+    },
+  };
+  ulong out_sz = 0UL;
+  FD_TEST( !fd_bpf_state_encode( &pd_state, pd_data, PROGRAMDATA_METADATA_SIZE, &out_sz ) );
+  put_account( accdb, env->parent_fork, &env->programdata,
+               fd_rent_exempt_minimum_balance( &env->bank->f.rent, pd_dlen ),
+               pd_data, pd_dlen, &fd_solana_bpf_loader_upgradeable_program_id, 0 );
+  free( pd_data );
+
+  fd_pubkey_t recipient = { .ul = { 0x1ec1b1e47UL } };
+  uint instr_data = FD_BPF_INSTR_CLOSE;
+  fd_pubkey_t const * accts[4] = { &env->programdata, &recipient, &env->authority, &env->program };
+  uint                cats [4] = { FD_TXN_ACCT_CAT_WRITABLE, FD_TXN_ACCT_CAT_WRITABLE, FD_TXN_ACCT_CAT_SIGNER, FD_TXN_ACCT_CAT_WRITABLE };
+  fd_txn_p_t txn[1];
+  build_loader_txn( env, txn, (uchar const *)&instr_data, sizeof(instr_data), accts, cats, 4UL );
+  FD_TEST( exec_single( env, txn )->err.txn_err==FD_RUNTIME_EXECUTE_SUCCESS );
+  FD_TEST( fd_accdb_data_len( accdb, env->fork_id, env->programdata.uc )<pd_dlen );
+
+  static uchar       big  [ (1UL<<20)+1UL ];
+  static fd_pubkey_t large[ WIDE_LARGE_CNT ];
+  for( ulong i=0UL; i<WIDE_LARGE_CNT; i++ ) {
+    large[ i ] = (fd_pubkey_t){ .ul = { 0xb16UL, i+1UL } };
+    put_account( accdb, env->parent_fork, &large[ i ],
+                 fd_rent_exempt_minimum_balance( &env->bank->f.rent, sizeof(big) ),
+                 big, sizeof(big), &fd_solana_system_program_id, 0 );
+  }
+
+  build_wide_v1_txn( env, txn, &recipient, large );
+  fd_txn_out_t * o = exec_single( env, txn );
+  FD_TEST( o->err.txn_err==FD_RUNTIME_EXECUTE_SUCCESS );
+  FD_TEST( o->accounts.executable_cnt==0 );
+  FD_LOG_NOTICE(( "close -> wide V1 reference executes, parent programdata not acquired... ok" ));
+}
+
 /* Case 3 (extend -> invoke): real ExtendProgram txn through
    common_extend_program (mark-site end-to-end); Agave DelayVisibility-
    fails a same-slot-extended program.  Also case 12 direction 1: the
@@ -1598,6 +1693,9 @@ main( int     argc,
       char ** argv ) {
   fd_svm_mini_limits_t limits[1];
   fd_svm_mini_limits_default( limits );
+  /* Enough joiners that the largest cache class is reservation-tracked,
+     so test_close_then_wide_reference exercises the placeholder cap. */
+  limits->accdb_joiner_cnt = 4UL;
   fd_svm_mini_t * mini = fd_svm_test_boot( &argc, &argv, limits );
 
   test_invoke_baseline              ( mini );
@@ -1605,6 +1703,7 @@ main( int     argc,
   test_lamport_credit_then_invoke   ( mini );
   test_setauthority_then_invoke     ( mini );
   test_close_then_invoke            ( mini );
+  test_close_then_wide_reference    ( mini );
   test_extend_then_invoke           ( mini );
   test_extend_disabled              ( mini );
   test_deploy_then_invoke           ( mini );

@@ -2483,9 +2483,15 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
 
   /* Count what each class needs */
   ulong need[ FD_ACCDB_CACHE_CLASS_CNT ] = {0};
+  ulong largest_class                    = FD_ACCDB_CACHE_CLASS_CNT-1UL;
+  ulong largest_class_reads              = 0UL;
   for( ulong i=0UL; i<pubkeys_cnt; i++ ) {
-    if( FD_LIKELY( acc[ i ]!=UINT_MAX ) ) need[ fd_accdb_cache_class( FD_ACCDB_SIZE_DATA( accdb->acc_pool[ acc[ i ] ].executable_size ) ) ]++;
-    need[ FD_ACCDB_CACHE_CLASS_CNT-1UL ] += (ulong)!!writable[ i ];
+    if( FD_LIKELY( acc[ i ]!=UINT_MAX ) ) {
+      ulong cls = fd_accdb_cache_class( FD_ACCDB_SIZE_DATA( accdb->acc_pool[ acc[ i ] ].executable_size ) );
+      need[ cls ]++;
+      largest_class_reads += (ulong)(cls==largest_class);
+    }
+    need[ largest_class ] += (ulong)!!writable[ i ];
   }
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) need[ c ] = fd_ulong_if( res_tracked( accdb, c ), need[ c ], 0UL );
 
@@ -2502,6 +2508,12 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
     ulong extra = reservation_type==RESERVATION_TYPE_MAYBE_PROGRAMDATA ? pubkeys_cnt : 0UL;
     ulong take[ FD_ACCDB_CACHE_CLASS_CNT ];
     for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) take[ c ] = need[ c ] + fd_ulong_if( res_tracked( accdb, c ), extra, 0UL );
+
+    if( FD_LIKELY( res_tracked( accdb, largest_class ) ) ) {
+      ulong acct_max        = fd_accdb_cache_largest_class_acct_max( accdb->shmem->cache_min_reserved );
+      ulong programdata_max = fd_ulong_sat_sub( acct_max, largest_class_reads );
+      take[ largest_class ] = need[ largest_class ] + fd_ulong_min( extra, programdata_max );
+    }
     for(;;) {
       ulong failed = ULONG_MAX;
       for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
