@@ -183,6 +183,8 @@ struct fd_done_packing {
   long  pack_end_ns;
   ulong bundle_txn_count;
 
+  ulong max_data_shreds;
+
   ulong bank_seq; /* The bank seq the slot ended on */
 };
 typedef struct fd_done_packing fd_done_packing_t;
