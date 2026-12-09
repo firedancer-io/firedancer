@@ -744,7 +744,7 @@ telemetry = true
     # releases and it is not recommended to change.  Going significantly
     # higher than the expected number of accounts on the chain may slow
     # down the index structure, and use more memory than is necessary.
-    max_accounts = 1_300_000_000
+    max_accounts = 1_400_000_000
 
     # The size of the in-memory cache for hit accounts, in GiB.  The
     # performance of the validator is surprisingly not sensitive to this
@@ -773,6 +773,20 @@ telemetry = true
     # a single large, transaction, or a large bundle of large
     # transactions, if enabled).
     cache_size_gib = 17
+
+    # The size of the in-memory account index, in GiB.  Each account
+    # version in memory takes 64 bytes.  0 keeps the index for every
+    # account in memory (max_accounts * 64 bytes, about 83 GiB at the
+    # default), as does any value at least that large.
+    #
+    # Otherwise the index holds this much: every account version that
+    # is not yet rooted, plus a cache of recently used rooted ones.
+    # Every rooted account is also indexed by a compact location table
+    # (about 10 bytes per account) that names where it lives in the
+    # accounts file.  Using a rooted account whose index entry is not
+    # cached costs one small extra read, and looking up an account that
+    # does not exist costs no read at all.
+    index_cache_size_gib = 0
 
 [runtime]
     # Certain slots are considered "live" in the validator if we must

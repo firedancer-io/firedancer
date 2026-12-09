@@ -27,9 +27,8 @@ fd_backup_cache_join( fd_backup_cache_t * backup,
                       fd_accdb_shmem_t *  accdb,
                       ulong *             epoch_fseq ) {
   ulong max_live_slots = accdb->max_live_slots;
-  ulong max_accounts   = accdb->max_accounts;
-
-  ulong chain_cnt = fd_ulong_pow2_up( (max_accounts>>1) + (max_accounts&1UL) );
+  ulong max_accounts   = accdb->acc_max;   /* acc_pool capacity */
+  ulong chain_cnt      = accdb->chain_cnt;
 
   FD_SCRATCH_ALLOC_INIT( l, accdb );
   /*                       */FD_SCRATCH_ALLOC_APPEND( l, FD_ACCDB_SHMEM_ALIGN,           sizeof(fd_accdb_shmem_t)                                );

@@ -1584,7 +1584,7 @@ writer_append_account( fd_snapin_tile_t * ctx,
                        ulong              lamports,
                        ulong              data_len,
                        int                executable ) {
-  FD_TEST( slot<=UINT_MAX );
+  FD_TEST( slot<FD_ACCDB_DISK_GEN_SNAP_BIT ); /* the record header's generation holds it */
   ulong account_sz = sizeof(fd_accdb_disk_meta_t)+data_len;
   FD_TEST( account_sz<=FD_SNAPIN_WRITE_BUF_MAX );
 
@@ -1599,8 +1599,9 @@ writer_append_account( fd_snapin_tile_t * ctx,
 
   /* Serialize the account metadata into the buffer */
   fd_accdb_disk_meta_t meta = {
-    .size       = (uint)data_len,
-    .generation = 0U,
+    .size       = FD_ACCDB_DISK_SIZE( data_len, executable ),
+    .generation = FD_ACCDB_DISK_GEN_SNAP( slot ),
+    .lamports   = lamports,
   };
   uchar * meta_ptr = ctx->writer.buf+buf_off;
   uchar * data_ptr = meta_ptr+sizeof(fd_accdb_disk_meta_t);

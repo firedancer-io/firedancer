@@ -501,6 +501,16 @@ fd_config_validatef( fd_configf_t const * config ) {
     }
   }
 
+  /* Snapshot production reads accounts through the in-memory index
+     only, so it needs every account there until it learns the location
+     table (accdb_lowmem_2_plan.md stage 6). */
+  if( FD_UNLIKELY( config->layout.enable_snapshot_production &&
+                   config->accounts.index_cache_size_gib &&
+                   config->accounts.index_cache_size_gib*(1UL<<30)/64UL<config->accounts.max_accounts ) ) {
+    FD_LOG_ERR(( "[layout].enable_snapshot_production=true does not yet support a partial account index: "
+                 "set [accounts].index_cache_size_gib = 0" ));
+  }
+
   if( FD_UNLIKELY( config->snapshots.server.enabled && !config->layout.enable_snapshot_production ) ) {
     FD_LOG_ERR(( "[snapshots.server].enabled=true requires [layout].enable_snapshot_production=true" ));
   }
