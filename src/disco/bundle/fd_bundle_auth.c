@@ -22,25 +22,87 @@ fd_bundle_auther_init( fd_bundle_auther_t * auther ) {
   return auther;
 }
 
-void
-fd_bundle_auther_handle_request_fail( fd_bundle_auther_t * auther ) {
-  switch( auther->state ) {
-  case FD_BUNDLE_AUTH_STATE_WAIT_CHALLENGE:
+static int
+fd_bundle_auther_expected_state( ulong request_ctx ) {
+  switch( fd_bundle_client_req_kind( request_ctx ) ) {
+  case FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthChallenge: return FD_BUNDLE_AUTH_STATE_WAIT_CHALLENGE;
+  case FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthTokens:    return FD_BUNDLE_AUTH_STATE_WAIT_TOKENS;
+  case FD_BUNDLE_CLIENT_REQ_Auth_RefreshAccessToken:    return FD_BUNDLE_AUTH_STATE_WAIT_REFRESH;
+  default:                                              return -1;
+  }
+}
+
+int
+fd_bundle_auther_handle_request_fail( fd_bundle_auther_t * auther,
+                                      ulong                request_ctx ) {
+  int expected_state = fd_bundle_auther_expected_state( request_ctx );
+  if( FD_UNLIKELY( expected_state<0 ||
+                   auther->state!=expected_state ||
+                   request_ctx!=auther->inflight_req_ctx ) ) {
+    return 0;
+  }
+  switch( fd_bundle_client_req_kind( request_ctx ) ) {
+  case FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthChallenge:
     FD_LOG_DEBUG(( "Request for auth challenge failed, retrying" ));
-    auther->state = FD_BUNDLE_AUTH_STATE_REQ_CHALLENGE;
-    auther->needs_poll = 1;
     break;
-  case FD_BUNDLE_AUTH_STATE_WAIT_TOKENS:
+  case FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthTokens:
     FD_LOG_DEBUG(( "Request for auth tokens failed" ));
-    auther->state = FD_BUNDLE_AUTH_STATE_REQ_CHALLENGE;
-    auther->needs_poll = 1;
     break;
-  case FD_BUNDLE_AUTH_STATE_WAIT_REFRESH:
+  case FD_BUNDLE_CLIENT_REQ_Auth_RefreshAccessToken:
     FD_LOG_DEBUG(( "Request to refresh access token failed, re-authenticating" ));
-    auther->state = FD_BUNDLE_AUTH_STATE_REQ_CHALLENGE;
-    auther->needs_poll = 1;
     break;
   }
+  fd_bundle_auther_reauth( auther );
+  return 1;
+}
+
+int
+fd_bundle_auther_handle_request_ok( fd_bundle_auther_t * auther,
+                                    ulong                request_ctx ) {
+  int expected_state = fd_bundle_auther_expected_state( request_ctx );
+  if( FD_UNLIKELY( expected_state<0 ||
+                   auther->state!=expected_state ||
+                   request_ctx!=auther->inflight_req_ctx ) ) {
+    return 1;
+  }
+  if( FD_UNLIKELY( !auther->has_pending ) ) {
+    fd_bundle_auther_reauth( auther );
+    return 0;
+  }
+
+  switch( fd_bundle_client_req_kind( request_ctx ) ) {
+  case FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthChallenge:
+    fd_memcpy( auther->challenge, auther->pending.challenge, 9UL );
+    auther->state      = FD_BUNDLE_AUTH_STATE_REQ_TOKENS;
+    auther->needs_poll = 1;
+    FD_LOG_DEBUG(( "Got auth challenge" ));
+    break;
+  case FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthTokens:
+    fd_memcpy( auther->refresh_token, auther->pending.refresh_token, auther->pending.refresh_token_sz );
+    auther->refresh_token_sz  = auther->pending.refresh_token_sz;
+    auther->reauth_at         = auther->pending.reauth_at;
+    fd_memcpy( auther->access_token, auther->pending.access_token, auther->pending.access_token_sz );
+    auther->access_token_sz   = auther->pending.access_token_sz;
+    auther->access_expires_at = auther->pending.access_expires_at;
+    auther->refresh_at        = auther->pending.refresh_at;
+    auther->has_token         = 1;
+    auther->state             = FD_BUNDLE_AUTH_STATE_DONE_WAIT;
+    FD_LOG_DEBUG(( "Got auth tokens" ));
+    break;
+  case FD_BUNDLE_CLIENT_REQ_Auth_RefreshAccessToken:
+    fd_memcpy( auther->access_token, auther->pending.access_token, auther->pending.access_token_sz );
+    auther->access_token_sz   = auther->pending.access_token_sz;
+    auther->access_expires_at = auther->pending.access_expires_at;
+    auther->refresh_at        = auther->pending.refresh_at;
+    auther->has_token         = 1;
+    auther->state             = FD_BUNDLE_AUTH_STATE_DONE_WAIT;
+    FD_LOG_DEBUG(( "Refreshed access token" ));
+    break;
+  }
+
+  auther->inflight_req_ctx = 0UL;
+  auther->has_pending      = 0;
+  return 1;
 }
 
 static void
@@ -54,18 +116,22 @@ fd_bundle_auther_req_challenge( fd_bundle_auther_t *   auther,
   FD_TEST( fd_pb_push_bytes( enc, 2U, auther->pubkey, 32UL ) ); /* pubkey */
 
   static char const path[] = "/auth.AuthService/GenerateAuthChallenge";
+  ulong req_ctx = fd_bundle_client_req_ctx( FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthChallenge, auther->req_seq+1UL );
   fd_grpc_h2_stream_t * request = fd_grpc_client_request_start(
       client,
       path, sizeof(path)-1,
-      FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthChallenge,
+      req_ctx,
       req, fd_pb_encoder_out_sz( enc ),
       NULL, 0,
       0 /* is_streaming */
   );
   if( FD_UNLIKELY( !request ) ) return;
 
-  auther->state      = FD_BUNDLE_AUTH_STATE_WAIT_CHALLENGE;
-  auther->needs_poll = 0;
+  auther->req_seq++;
+  auther->inflight_req_ctx = req_ctx;
+  auther->has_pending      = 0;
+  auther->state            = FD_BUNDLE_AUTH_STATE_WAIT_CHALLENGE;
+  auther->needs_poll       = 0;
   fd_grpc_client_deadline_set(
       request,
       FD_GRPC_DEADLINE_RX_END,
@@ -79,12 +145,17 @@ fd_bundle_auther_req_challenge( fd_bundle_auther_t *   auther,
 int
 fd_bundle_auther_handle_challenge_resp(
     fd_bundle_auther_t * auther,
+    ulong                request_ctx,
     void const *         data,
     ulong                data_sz
 ) {
-  auther->needs_poll = 1;
+  if( FD_UNLIKELY( auther->state!=FD_BUNDLE_AUTH_STATE_WAIT_CHALLENGE ||
+                   request_ctx!=auther->inflight_req_ctx ) ) {
+    return 1;
+  }
 
   fd_pb_inbuf_t in[1]; fd_pb_inbuf_init( in, data, data_sz );
+  char challenge[ 9 ];
   int found_challenge = 0;
   while( fd_pb_inbuf_sz( in ) ) {
     fd_pb_tlv_t tlv[1];
@@ -102,7 +173,7 @@ fd_bundle_auther_handle_challenge_resp(
         FD_LOG_WARNING(( "Unexpected auth.GenerateAuthChallengeResponse challenge size: %lu bytes", tlv->len ));
         goto fail;
       }
-      memcpy( auther->challenge, chal, 9UL );
+      fd_memcpy( challenge, chal, 9UL );
       found_challenge = 1;
     }
     if( FD_UNLIKELY( !fd_pb_tlv_skip( in, tlv ) ) ) {
@@ -115,12 +186,12 @@ fd_bundle_auther_handle_challenge_resp(
     goto fail;
   }
 
-  auther->state = FD_BUNDLE_AUTH_STATE_REQ_TOKENS;
-  FD_LOG_DEBUG(( "Got auth challenge" ));
+  fd_memcpy( auther->pending.challenge, challenge, 9UL );
+  auther->has_pending = 1;
   return 1;
 
 fail:
-  auther->state = FD_BUNDLE_AUTH_STATE_REQ_CHALLENGE;
+  fd_bundle_auther_reauth( auther );
   return 0;
 }
 
@@ -150,18 +221,22 @@ fd_bundle_auther_req_tokens( fd_bundle_auther_t *   auther,
   FD_TEST( fd_pb_push_bytes( enc, 3U, signed_chal,    64UL    ) ); /* signed_challenge */
 
   static char const path[] = "/auth.AuthService/GenerateAuthTokens";
+  ulong req_ctx = fd_bundle_client_req_ctx( FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthTokens, auther->req_seq+1UL );
   fd_grpc_h2_stream_t * request = fd_grpc_client_request_start(
       client,
       path, sizeof(path)-1,
-      FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthTokens,
+      req_ctx,
       req, fd_pb_encoder_out_sz( enc ),
       NULL, 0,
       0 /* is_streaming */
   );
   if( FD_UNLIKELY( !request ) ) return;
 
-  auther->state      = FD_BUNDLE_AUTH_STATE_WAIT_TOKENS;
-  auther->needs_poll = 0;
+  auther->req_seq++;
+  auther->inflight_req_ctx = req_ctx;
+  auther->has_pending      = 0;
+  auther->state            = FD_BUNDLE_AUTH_STATE_WAIT_TOKENS;
+  auther->needs_poll       = 0;
   fd_grpc_client_deadline_set(
       request,
       FD_GRPC_DEADLINE_RX_END,
@@ -219,23 +294,45 @@ fd_bundle_auth_decode_token( fd_pb_inbuf_t            sub,
 }
 
 static long
-fd_bundle_auther_half_life( fd_bundle_auth_token_t const * token,
-                            long                           now ) {
-  if( FD_UNLIKELY( !token->has_expires_at ) ) return LONG_MAX;
+fd_bundle_auther_expires_at( fd_bundle_auth_token_t const * token,
+                             long                           now ) {
+  if( FD_UNLIKELY( !token->has_expires_at || now<0L ) ) return LONG_MAX;
   long sec = token->expires_sec;
   if( FD_UNLIKELY( sec<=0L || sec>=LONG_MAX/(long)1e9-1L ) ) return LONG_MAX;
+  if( FD_UNLIKELY( token->expires_nanos<0 || token->expires_nanos>=(int)1e9 ) ) return LONG_MAX;
   long expires_at = sec*(long)1e9 + (long)token->expires_nanos;
-  if( FD_UNLIKELY( expires_at<=now ) ) return LONG_MAX;
+  if( FD_UNLIKELY( expires_at<=now+1L ) ) return LONG_MAX;
+  return expires_at;
+}
+
+static long
+fd_bundle_auther_half_life( long expires_at,
+                            long now ) {
+  if( FD_UNLIKELY( expires_at==LONG_MAX ) ) return LONG_MAX;
   return now + (expires_at-now)/2L;
 }
 
-int
-fd_bundle_auther_handle_tokens_resp(
+static int
+fd_bundle_auther_handle_token_resp(
     fd_bundle_auther_t * auther,
+    ulong                request_ctx,
     void const *         data,
     ulong                data_sz,
-    long                 now
+    long                 now,
+    int                  is_refresh
 ) {
+  char const * msg_name = is_refresh
+      ? "auth.RefreshAccessTokenResponse"
+      : "auth.GenerateAuthTokensResponse";
+  int expected_state = is_refresh
+      ? FD_BUNDLE_AUTH_STATE_WAIT_REFRESH
+      : FD_BUNDLE_AUTH_STATE_WAIT_TOKENS;
+  if( FD_UNLIKELY( auther->state!=expected_state ||
+                   request_ctx!=auther->inflight_req_ctx ) ) {
+    /* Auth restarted or request superseded while in flight */
+    return 1;
+  }
+
   fd_bundle_auth_token_t access_token  = {0};
   fd_bundle_auth_token_t refresh_token = {0};
   fd_pb_inbuf_t in[1]; fd_pb_inbuf_init( in, data, data_sz );
@@ -246,7 +343,7 @@ fd_bundle_auther_handle_tokens_resp(
       fd_pb_inbuf_t sub[1];
       if( FD_UNLIKELY( !fd_pb_tlv_submsg( in, tlv, sub ) ) ) goto decode_fail;
       if( FD_UNLIKELY( !fd_bundle_auth_decode_token( *sub, &access_token ) ) ) goto decode_fail;
-    } else if( tlv->field_id==2U ) { /* refresh_token */
+    } else if( !is_refresh && tlv->field_id==2U ) { /* refresh_token */
       fd_pb_inbuf_t sub[1];
       if( FD_UNLIKELY( !fd_pb_tlv_submsg( in, tlv, sub ) ) ) goto decode_fail;
       if( FD_UNLIKELY( !fd_bundle_auth_decode_token( *sub, &refresh_token ) ) ) goto decode_fail;
@@ -254,45 +351,57 @@ fd_bundle_auther_handle_tokens_resp(
     if( FD_UNLIKELY( !fd_pb_tlv_skip( in, tlv ) ) ) goto decode_fail;
   }
   if( FD_UNLIKELY( !access_token.value || !access_token.value_sz ) ) {
-    FD_LOG_WARNING(( "auth.GenerateAuthTokensResponse: missing access_token" ));
+    FD_LOG_WARNING(( "%s: missing access_token", msg_name ));
     goto fail;
   }
   if( FD_UNLIKELY( access_token.value_sz > sizeof(auther->access_token) ) ) {
-    FD_LOG_WARNING(( "auth.GenerateAuthTokensResponse: oversz access_token: %lu bytes", access_token.value_sz ));
+    FD_LOG_WARNING(( "%s: oversz access_token: %lu bytes", msg_name, access_token.value_sz ));
     goto fail;
   }
-  if( FD_UNLIKELY( !refresh_token.value || !refresh_token.value_sz ) ) {
-    FD_LOG_WARNING(( "auth.GenerateAuthTokensResponse: missing refresh_token" ));
-    goto fail;
+  if( !is_refresh ) {
+    if( FD_UNLIKELY( !refresh_token.value || !refresh_token.value_sz ) ) {
+      FD_LOG_WARNING(( "%s: missing refresh_token", msg_name ));
+      goto fail;
+    }
+    if( FD_UNLIKELY( refresh_token.value_sz > sizeof(auther->refresh_token) ) ) {
+      FD_LOG_WARNING(( "%s: oversz refresh_token: %lu bytes", msg_name, refresh_token.value_sz ));
+      goto fail;
+    }
+    fd_memcpy( auther->pending.refresh_token, refresh_token.value, refresh_token.value_sz );
+    auther->pending.refresh_token_sz = (ushort)refresh_token.value_sz;
+    long refresh_expires_at          = fd_bundle_auther_expires_at( &refresh_token, now );
+    auther->pending.reauth_at        = fd_bundle_auther_half_life( refresh_expires_at, now );
   }
-  if( FD_UNLIKELY( refresh_token.value_sz > sizeof(auther->refresh_token) ) ) {
-    FD_LOG_WARNING(( "auth.GenerateAuthTokensResponse: oversz refresh_token: %lu bytes", refresh_token.value_sz ));
-    goto fail;
-  }
 
-  fd_memcpy( auther->access_token, access_token.value, access_token.value_sz );
-  auther->access_token_sz = (ushort)access_token.value_sz;
-  auther->refresh_at      = fd_bundle_auther_half_life( &access_token, now );
-
-  fd_memcpy( auther->refresh_token, refresh_token.value, refresh_token.value_sz );
-  auther->refresh_token_sz = (ushort)refresh_token.value_sz;
-  auther->reauth_at        = fd_bundle_auther_half_life( &refresh_token, now );
-
-  auther->state = FD_BUNDLE_AUTH_STATE_DONE_WAIT;
-  FD_LOG_DEBUG(( "Got auth tokens" ));
+  fd_memcpy( auther->pending.access_token, access_token.value, access_token.value_sz );
+  auther->pending.access_token_sz   = (ushort)access_token.value_sz;
+  long access_expires_at            = fd_bundle_auther_expires_at( &access_token, now );
+  auther->pending.access_expires_at = access_expires_at;
+  auther->pending.refresh_at        = fd_bundle_auther_half_life( access_expires_at, now );
+  auther->has_pending               = 1;
   return 1;
 
 decode_fail:
-  FD_LOG_WARNING(( "Protobuf decode of (auth.GenerateAuthTokensResponse) failed" ));
+  FD_LOG_WARNING(( "Protobuf decode of (%s) failed", msg_name ));
 fail:
-  auther->state = FD_BUNDLE_AUTH_STATE_REQ_CHALLENGE;
-  auther->needs_poll = 1;
+  fd_bundle_auther_reauth( auther );
   return 0;
 }
 
-static void
-fd_bundle_auther_req_refresh( fd_bundle_auther_t * auther,
-                              fd_grpc_client_t *   client ) {
+int
+fd_bundle_auther_handle_tokens_resp(
+    fd_bundle_auther_t * auther,
+    ulong                request_ctx,
+    void const *         data,
+    ulong                data_sz,
+    long                 now
+) {
+  return fd_bundle_auther_handle_token_resp( auther, request_ctx, data, data_sz, now, 0 );
+}
+
+void
+fd_bundle_auther_refresh( fd_bundle_auther_t * auther,
+                          fd_grpc_client_t *   client ) {
   if( FD_UNLIKELY( fd_grpc_client_request_is_blocked( client ) ) ) return;
 
   uchar req[ sizeof(auther->refresh_token)+32UL ];
@@ -300,18 +409,21 @@ fd_bundle_auther_req_refresh( fd_bundle_auther_t * auther,
   FD_TEST( fd_pb_push_bytes( enc, 1U, auther->refresh_token, auther->refresh_token_sz ) ); /* refresh_token */
 
   static char const path[] = "/auth.AuthService/RefreshAccessToken";
+  ulong req_ctx = fd_bundle_client_req_ctx( FD_BUNDLE_CLIENT_REQ_Auth_RefreshAccessToken, auther->req_seq+1UL );
   fd_grpc_h2_stream_t * request = fd_grpc_client_request_start(
       client,
       path, sizeof(path)-1,
-      FD_BUNDLE_CLIENT_REQ_Auth_RefreshAccessToken,
+      req_ctx,
       req, fd_pb_encoder_out_sz( enc ),
       NULL, 0,
       0 /* is_streaming */
   );
   if( FD_UNLIKELY( !request ) ) return;
 
-  auther->state      = FD_BUNDLE_AUTH_STATE_WAIT_REFRESH;
-  auther->needs_poll = 0;
+  auther->req_seq++;
+  auther->inflight_req_ctx = req_ctx;
+  auther->has_pending      = 0;
+  auther->state            = FD_BUNDLE_AUTH_STATE_WAIT_REFRESH;
   fd_grpc_client_deadline_set(
       request,
       FD_GRPC_DEADLINE_RX_END,
@@ -323,47 +435,12 @@ fd_bundle_auther_req_refresh( fd_bundle_auther_t * auther,
 int
 fd_bundle_auther_handle_refresh_resp(
     fd_bundle_auther_t * auther,
+    ulong                request_ctx,
     void const *         data,
     ulong                data_sz,
     long                 now
 ) {
-  /* Auth restarted while the refresh was in flight */
-  if( FD_UNLIKELY( auther->state!=FD_BUNDLE_AUTH_STATE_WAIT_REFRESH ) ) return 1;
-
-  fd_bundle_auth_token_t access_token = {0};
-  fd_pb_inbuf_t in[1]; fd_pb_inbuf_init( in, data, data_sz );
-  while( fd_pb_inbuf_sz( in ) ) {
-    fd_pb_tlv_t tlv[1];
-    if( FD_UNLIKELY( !fd_pb_tlv_read( in, tlv ) ) ) goto decode_fail;
-    if( tlv->field_id==1U ) { /* access_token */
-      fd_pb_inbuf_t sub[1];
-      if( FD_UNLIKELY( !fd_pb_tlv_submsg( in, tlv, sub ) ) ) goto decode_fail;
-      if( FD_UNLIKELY( !fd_bundle_auth_decode_token( *sub, &access_token ) ) ) goto decode_fail;
-    }
-    if( FD_UNLIKELY( !fd_pb_tlv_skip( in, tlv ) ) ) goto decode_fail;
-  }
-  if( FD_UNLIKELY( !access_token.value || !access_token.value_sz ) ) {
-    FD_LOG_WARNING(( "auth.RefreshAccessTokenResponse: missing access_token" ));
-    goto fail;
-  }
-  if( FD_UNLIKELY( access_token.value_sz > sizeof(auther->access_token) ) ) {
-    FD_LOG_WARNING(( "auth.RefreshAccessTokenResponse: oversz access_token: %lu bytes", access_token.value_sz ));
-    goto fail;
-  }
-
-  fd_memcpy( auther->access_token, access_token.value, access_token.value_sz );
-  auther->access_token_sz = (ushort)access_token.value_sz;
-  auther->refresh_at      = fd_bundle_auther_half_life( &access_token, now );
-  auther->state = FD_BUNDLE_AUTH_STATE_DONE_WAIT;
-  FD_LOG_DEBUG(( "Refreshed access token" ));
-  return 1;
-
-decode_fail:
-  FD_LOG_WARNING(( "Protobuf decode of (auth.RefreshAccessTokenResponse) failed" ));
-fail:
-  auther->state = FD_BUNDLE_AUTH_STATE_REQ_CHALLENGE;
-  auther->needs_poll = 1;
-  return 0;
+  return fd_bundle_auther_handle_token_resp( auther, request_ctx, data, data_sz, now, 1 );
 }
 
 void
@@ -377,9 +454,6 @@ fd_bundle_auther_poll( fd_bundle_auther_t *   auther,
   case FD_BUNDLE_AUTH_STATE_REQ_TOKENS:
     fd_bundle_auther_req_tokens( auther, client, keyguard );
     break;
-  case FD_BUNDLE_AUTH_STATE_REQ_REFRESH:
-    fd_bundle_auther_req_refresh( auther, client );
-    break;
   default:
     break;
   }
@@ -387,12 +461,31 @@ fd_bundle_auther_poll( fd_bundle_auther_t *   auther,
 
 void
 fd_bundle_auther_reset( fd_bundle_auther_t * auther ) {
-  auther->state      = FD_BUNDLE_AUTH_STATE_REQ_CHALLENGE;
-  auther->needs_poll = 1;
+  auther->state             = FD_BUNDLE_AUTH_STATE_REQ_CHALLENGE;
+  auther->needs_poll        = 1;
+  auther->has_token         = 0;
+  auther->access_expires_at = 0L;
+  auther->refresh_at        = LONG_MAX;
+  auther->reauth_at         = LONG_MAX;
+  auther->inflight_req_ctx  = 0UL;
+  auther->has_pending       = 0;
 }
 
 void
-fd_bundle_auther_refresh( fd_bundle_auther_t * auther ) {
-  auther->state      = FD_BUNDLE_AUTH_STATE_REQ_REFRESH;
-  auther->needs_poll = 1;
+fd_bundle_auther_reauth( fd_bundle_auther_t * auther ) {
+  auther->state            = FD_BUNDLE_AUTH_STATE_REQ_CHALLENGE;
+  auther->needs_poll       = 1;
+  auther->refresh_at       = LONG_MAX;
+  auther->reauth_at        = LONG_MAX;
+  auther->inflight_req_ctx = 0UL;
+  auther->has_pending      = 0;
+}
+
+void
+fd_bundle_auther_invalidate_token( fd_bundle_auther_t * auther ) {
+  auther->has_token         = 0;
+  auther->access_expires_at = 0L;
+  if( auther->state>=FD_BUNDLE_AUTH_STATE_DONE_WAIT ) {
+    fd_bundle_auther_reset( auther );
+  }
 }
