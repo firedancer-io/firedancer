@@ -1,6 +1,6 @@
 {
     "name": "runtime_vote_write",
-    "id": 65,
+    "id": 67,
     "description": "One row per vote account rewritten by applying a block's Alpenglow footer certificates, the per-block vote-state mutations that replace vote transactions under Alpenglow: reward-cert signers are granted credits and have their latest vote set, finalization-cert signers have their root and latest vote set, and the block leader is granted the leader half of the reward credits. These writes do not change lamports and are excluded from runtime_block.other_diffs by volume. Only emitted when the alpenglow feature is active.",
     "fields": {
         "bank_seq": {
