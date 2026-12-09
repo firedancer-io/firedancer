@@ -220,11 +220,10 @@ bundle_stake_action( fd_bank_t const *          bank,
   if( prior_has_delegation && !account_changed ) return BUNDLE_STAKE_NONE;
 
   if( FD_FEATURE_ACTIVE_BANK( bank, remove_inactive_stakes ) ) {
-    int                        use_fp_stake_math = FD_FEATURE_ACTIVE_BANK( bank, upgrade_bpf_stake_program_to_v5_1 );
-    ulong                      warmup_epoch      = bank->f.warmup_cooldown_rate_epoch;
-    fd_delegation_t const *    delegation        = &stake_state->stake.stake.delegation;
-    if( fd_delegation_is_inactive( delegation, bank->f.epoch, stake_history, &warmup_epoch, use_fp_stake_math ) &&
-        fd_delegation_is_inactive( delegation, fd_ulong_sat_sub( bank->f.epoch, 1UL ), stake_history, &warmup_epoch, use_fp_stake_math ) ) {
+    ulong                   warmup_epoch = bank->f.warmup_cooldown_rate_epoch;
+    fd_delegation_t const * delegation   = &stake_state->stake.stake.delegation;
+    if( fd_delegation_is_inactive( delegation, bank->f.epoch, stake_history, &warmup_epoch ) &&
+        fd_delegation_is_inactive( delegation, fd_ulong_sat_sub( bank->f.epoch, 1UL ), stake_history, &warmup_epoch ) ) {
       return BUNDLE_STAKE_REMOVE;
     }
   }

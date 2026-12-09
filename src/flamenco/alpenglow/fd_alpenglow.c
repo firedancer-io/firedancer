@@ -483,29 +483,34 @@ vote_update_apply_v5( fd_vote_state_v5_t *  v5,
 static void
 vote_update_apply( fd_vote_state_versioned_t * vs,
                    fd_acc_t *                  acc,
-                   vote_update_t *             upd ) {
+                   vote_update_t *             upd,
+                   int                         record_event ) {
   if( vote_account_is_v5( acc ) ) {
     fd_vote_state_v5_t * v5 = fd_vote_account_v5( acc->data );
     vote_update_apply_v5( v5, upd );
-    upd->stored_vote_slot = v5->latest_vote;
-    upd->stored_vote_ts   = v5->last_timestamp.timestamp;
-    upd->stored_root_slot = v5->root_slot;
-    upd->stored_credits   = epoch_credits_at( acc, vs, upd->current_epoch );
+    if( FD_UNLIKELY( record_event ) ) {
+      upd->stored_vote_slot = v5->latest_vote;
+      upd->stored_vote_ts   = v5->last_timestamp.timestamp;
+      upd->stored_root_slot = v5->root_slot;
+      upd->stored_credits   = epoch_credits_at( acc, vs, upd->current_epoch );
+    }
     return;
   }
   if( upd->update_votes ) {
     vs_maybe_update_votes( vs, upd->vote_slot, upd->vote_ts_ns );
-    upd->stored_vote_slot = *fd_vsv_get_last_voted_slot( vs );
-    upd->stored_vote_ts   = fd_vsv_get_last_timestamp( vs )->timestamp;
+    if( FD_UNLIKELY( record_event ) ) {
+      upd->stored_vote_slot = *fd_vsv_get_last_voted_slot( vs );
+      upd->stored_vote_ts   = fd_vsv_get_last_timestamp( vs )->timestamp;
+    }
   }
   if( upd->update_root ) {
     ulong const * root = fd_vsv_get_root_slot( vs );
     ulong latest_root  = fd_ulong_max( root ? *root : upd->root_slot, upd->root_slot );
     fd_vsv_set_root_slot( vs, &latest_root );
-    upd->stored_root_slot = latest_root;
+    if( FD_UNLIKELY( record_event ) ) upd->stored_root_slot = latest_root;
   }
   if( upd->credits ) credits_increment( fd_vsv_get_epoch_credits_mutable( vs ), upd->migration_epoch, upd->current_epoch, upd->credits );
-  upd->stored_credits = epoch_credits_at( acc, vs, upd->current_epoch );
+  if( FD_UNLIKELY( record_event ) ) upd->stored_credits = epoch_credits_at( acc, vs, upd->current_epoch );
 }
 
 static void
@@ -849,7 +854,7 @@ fd_alpenglow_rewards_apply_slice( fd_bank_t *                         bank,
           .event_kind      = FD_EVENT_RUNTIME_VOTE_WRITE_KIND_REWARD_CERT,
           .cert_slot       = plan->reward_slot,
         };
-        vote_update_apply( vs, &acc, &upd[ upd_cnt++ ] );
+        vote_update_apply( vs, &acc, &upd[ upd_cnt++ ], fd_bank_report_runtime_diffs( bank ) );
       }
       if( in_fin ) {
         upd[ upd_cnt ] = (vote_update_t){
@@ -859,7 +864,7 @@ fd_alpenglow_rewards_apply_slice( fd_bank_t *                         bank,
           .event_kind    = FD_EVENT_RUNTIME_VOTE_WRITE_KIND_FINAL_CERT,
           .cert_slot     = plan->final_slot,
         };
-        vote_update_apply( vs, &acc, &upd[ upd_cnt++ ] );
+        vote_update_apply( vs, &acc, &upd[ upd_cnt++ ], fd_bank_report_runtime_diffs( bank ) );
       }
       ulong m = iter_kind==plan->memo_kind ? r : memo_rank( bank, plan->memo_kind, &ele->pubkey );
       vote_account_store( bank, accdb, capture_ctx, &acc, vs, upd, upd_cnt, cache && m!=ULONG_MAX ? cache->memo+m : NULL, q );
@@ -928,7 +933,7 @@ fd_alpenglow_rewards_apply_leader( fd_bank_t *                         bank,
   static FD_TL fd_vote_state_versioned_t vs[1];
   fd_acc_t acc;
   if( FD_UNLIKELY( !vote_account_open( bank, accdb, &plan->leader_vote_pubkey, vs, &acc ) ) ) return;
-  for( ulong i=0UL; i<upd_cnt; i++ ) vote_update_apply( vs, &acc, upd+i );
+  for( ulong i=0UL; i<upd_cnt; i++ ) vote_update_apply( vs, &acc, upd+i, fd_bank_report_runtime_diffs( bank ) );
 
   uchar __attribute__((aligned(FD_VOTE_QUEUE_ALIGN))) q_mem[ FD_VOTE_QUEUE_FOOTPRINT ];
   fd_vote_queue_t * q = fd_vote_queue_init( q_mem );
