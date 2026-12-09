@@ -1,7 +1,7 @@
 {
     "name": "runtime_vote_write",
-    "id": 65,
-    "description": "One row per vote account rewritten by applying a block's Alpenglow footer certificates, the per-block vote-state mutations that replace vote transactions under Alpenglow: reward-cert signers are granted credits and have their latest vote set, finalization-cert signers have their root and latest vote set, and the block leader is granted the leader half of the reward credits. These writes do not change lamports and are excluded from runtime_block.other_diffs by volume. Only emitted when the alpenglow feature is active.",
+    "id": 67,
+    "description": "One row per update applied to a vote account by a block's Alpenglow footer certificates (an account can get several rows in one block), the per-block vote-state mutations that replace vote transactions under Alpenglow: reward-cert signers are granted credits and have their latest vote set, finalization-cert signers have their root and latest vote set, and the block leader is granted the leader half of the reward credits. These writes do not change lamports and are excluded from runtime_block.other_diffs by volume. Only emitted when the alpenglow feature is active.",
     "fields": {
         "bank_seq": {
             "type": "UInt64",
@@ -49,7 +49,7 @@
         "credits_after": {
             "type": "UInt64",
             "compression": "T64, ZSTD",
-            "description": "The account's current-epoch credits after this write (0 if the epoch has no entry); the value the next epoch boundary pays rewards on"
+            "description": "The cumulative vote-credit counter in the account's current-epoch entry after this write (0 if the epoch has no entry). This is a running total, not the credits earned this epoch"
         },
         "vote_slot": {
             "type": "UInt64",

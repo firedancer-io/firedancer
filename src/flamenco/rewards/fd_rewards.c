@@ -1086,7 +1086,7 @@ calculate_rewards_and_distribute_vote_rewards( fd_bank_t *                    ba
       fd_vote_rewards_t * ele = &vote_ele_pool[idx];
 
       ulong rewards = ele->vote_rewards;
-      if( FD_UNLIKELY( !rewards && !ele->has_commission_entry ) ) continue;
+      if( FD_UNLIKELY( !rewards && ( !ele->has_commission_entry || !fd_bank_report_runtime_diffs( bank ) ) ) ) continue;
       distributed_rewards = fd_ulong_sat_add( distributed_rewards, rewards );
 
       fd_pubkey_t collector;
@@ -1151,7 +1151,7 @@ calculate_rewards_and_distribute_vote_rewards( fd_bank_t *                    ba
       fd_vote_rewards_t * ele = &vote_ele_pool[idx];
 
       ulong rewards = ele->vote_rewards;
-      if( rewards==0UL && !ele->has_commission_entry ) {
+      if( rewards==0UL && ( !ele->has_commission_entry || !fd_bank_report_runtime_diffs( bank ) ) ) {
         continue;
       }
 

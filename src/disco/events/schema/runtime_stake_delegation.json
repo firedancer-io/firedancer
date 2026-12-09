@@ -14,6 +14,7 @@
             "variants": {
                 "upsert": { "description": "Entry fully rewritten from the post-txn account state" },
                 "remove": { "description": "Entry removed, either by a transaction (has signature and index_in_slot) or by epoch-boundary inactive-stake pruning (non-transaction; index_in_slot is UInt64 max)" },
+                "bootup": { "description": "Post-reconciliation baseline entry: emitted once at boot from the finalized root delegation cache (after snapshot verification/refresh, or genesis load), not from the raw snapshot account stream", "deprecated": true },
                 "reward": { "description": "Entry fully rewritten by an epoch-reward payout during the partitioned-rewards window; pairs with the stake row in runtime_reward for the same slot and stake account" }
             }
         },
