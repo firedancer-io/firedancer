@@ -143,9 +143,12 @@ struct fd_accdb_partition {
   /* Compaction lifecycle flags.  queued is set when the partition is
      pushed onto the compaction_dlist and cleared when it is popped.
      compacting_now is set by the compaction tile around the actual
-     compaction work for this partition. */
+     compaction work for this partition.  snap_pinned is set by T2 on
+     FD_ACCDB_SNAPSHOT_SYNC_PIN_DISK and cleared progressively by
+     snapmk as each partition is parsed. */
   uchar queued;
   uchar compacting_now;
+  uchar snap_pinned;
 
   /* Per-compaction-pass telemetry accumulators for the
      accdb_compaction_completed event.  Reset when a partition's

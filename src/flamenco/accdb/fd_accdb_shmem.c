@@ -333,7 +333,10 @@ fd_accdb_shmem_new( void * shmem,
   fd_accdb_partition_t * partition_pool = partition_pool_join( partition_pool_new( _partition_pool, partition_cnt ) );
   FD_TEST( partition_pool );
   for( ulong i=0UL; i<partition_cnt; i++ ) {
-    partition_pool_ele( partition_pool, i )->write_offset = 0UL;
+    fd_accdb_partition_t * p = partition_pool_ele( partition_pool, i );
+    p->write_offset      = 0UL;
+    p->compaction_offset = 0UL;
+    p->snap_pinned       = 0;
   }
 
   for( ulong k=0UL; k<FD_ACCDB_COMPACTION_LAYER_CNT; k++ ) {
@@ -558,6 +561,7 @@ fd_accdb_shmem_partition_info( fd_accdb_shmem_t const *          accdb,
   uchar compacting       = FD_VOLATILE_CONST( p->compacting_now );
   uchar queued           = FD_VOLATILE_CONST( p->queued );
   out->compaction_state  = compacting ? 2 : ( queued ? 1 : 0 );
+  out->snap_pinned       = __atomic_load_n( &p->snap_pinned, __ATOMIC_ACQUIRE );
 }
 
 FD_STATIC_ASSERT( sizeof(((fd_accdb_shmem_writer_barrier_t *)0)->bits)*8UL==FD_ACCDB_MAX_JOINERS, barrier_width );
@@ -594,4 +598,13 @@ fd_accdb_shmem_writer_barrier_poll( fd_accdb_shmem_t const *          accdb,
 ulong const *
 fd_accdb_shmem_snapshot_sync( fd_accdb_shmem_t const * accdb ) {
   return &accdb->snapshot_sync;
+}
+
+void
+fd_accdb_shmem_snapshot_unpin_partition( fd_accdb_shmem_t * accdb,
+                                         ulong              partition_idx ) {
+  FD_CHECK_CRIT( partition_idx<accdb->partition_cnt, "snapshot unpin partition index out of range" );
+  fd_accdb_partition_t * partition_pool = (fd_accdb_partition_t *)( (uchar *)accdb + accdb->partition_pool_off );
+  fd_accdb_partition_t * p              = partition_pool_ele( partition_pool, partition_idx );
+  __atomic_store_n( &p->snap_pinned, (uchar)0, __ATOMIC_RELEASE );
 }

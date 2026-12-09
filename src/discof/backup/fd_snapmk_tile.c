@@ -1463,10 +1463,16 @@ after_credit( fd_snapmk_t *       ctx,
   case SNAPMK_STATE_ACCDB_CACHE_FINISH:
     *charge_busy = 1;
     clean_overruns( ctx );
-    /* done snapshotting accdb cache;
-       now instruct snaprd tile to start reading accdb disk data */
+    /* Rotate active write heads and pin all closed live partitions so
+       snaprd reads an immutable set while new writes and compaction of
+       unpinned partitions continue unimpeded. */
+    snapshot_sync_transition( ctx,
+                              FD_ACCDB_SNAPSHOT_SYNC_RUNNING,
+                              FD_ACCDB_SNAPSHOT_SYNC_PIN_DISK,
+                              FD_ACCDB_SNAPSHOT_SYNC_RUNNING_DISK );
     ctx->state = SNAPMK_STATE_ACCDB_DISK;
     atomic_fetch_add_explicit( ctx->rd_ctl, 1UL, memory_order_release );
+    if( FD_UNLIKELY( stem->sleep ) ) fd_sleep_ring( stem->sleep, ctx->rd_tile_id );
     break;
   case SNAPMK_STATE_ACCDB_DISK:
     /* driven by returnable_frag */
@@ -1529,7 +1535,9 @@ after_credit( fd_snapmk_t *       ctx,
        tiles, and notify accdb/replay to resume */
     ulong ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_DONE, 0, 1, 0 );
     if( broadcast( ctx, stem, ctl, charge_busy ) ) {
-      snapshot_sync_transition( ctx, FD_ACCDB_SNAPSHOT_SYNC_RUNNING, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
+      ulong sync_from = ctx->incremental ? FD_ACCDB_SNAPSHOT_SYNC_RUNNING
+                                         : FD_ACCDB_SNAPSHOT_SYNC_RUNNING_DISK;
+      snapshot_sync_transition( ctx, sync_from, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
       fd_snapmk_msg_created_t * msg = &snapmk_msg_alloc( ctx )->created;
       *msg = (fd_snapmk_msg_created_t) {
         .slot      = ctx->bank->f.slot,
@@ -2022,6 +2030,13 @@ snaprd_frag( fd_snapmk_t *       ctx,
           be drained before this frag is released (publish_batch above
           returns 0 only once the prestage is empty). */
       FD_CHECK_ERR( !parse->ps_cnt, "prestaged batch outlived its frag" );
+      /* Unpin this partition as soon as snapmk finishes parsing its
+         final frag (signaled by snaprd via ctl.som). */
+      if( FD_UNLIKELY( frag_sz && fd_frag_meta_ctl_som( ctl ) ) ) {
+        ulong part_idx = sig / fd_accdb_shmem_partition_sz( ctx->accdb_shmem );
+        fd_accdb_shmem_snapshot_unpin_partition( ctx->accdb_shmem, part_idx );
+        if( FD_UNLIKELY( ctx->accdb_sleep ) ) fd_sleep_ring( ctx->accdb_sleep, ctx->accdb_tile_id );
+      }
       if( FD_UNLIKELY( fd_frag_meta_ctl_eom( ctl ) ) ) {
         if( FD_UNLIKELY( parse->meta_sz || parse->acc_active || parse->pub_pending ) ) {
           FD_LOG_CRIT(( "snaprd stream ended mid-account record at accdb offset %lu "

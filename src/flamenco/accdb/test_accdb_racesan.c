@@ -4004,6 +4004,202 @@ test_snap_retire_shadow_tombstone_vs_readers( void ) {
   test_shmem_delete();
 }
 
+/* Fiber that writes and force-evicts a 4 MiB account so reserve_next_write
+   races concurrently with pin_disk_partitions rotating whead[0]. */
+
+static void
+fiber_write_evict_fn( void * ctx ) {
+  fiber_t * f = ctx;
+  uchar owner[ 32 ]; memset( owner, f->io.owner0, 32UL );
+  seq_write_data( f->accdb, f->io.fork_id, f->io.pubkey, f->io.lamports, owner, f->io.data_len, f->io.fill );
+  ulong cls = 0UL, idx = 0UL;
+  if( fd_accdb_debug_find_line( f->accdb, f->io.pubkey, &cls, &idx ) ) {
+    FD_TEST( evict_line( f->accdb, cls, idx ) );
+  }
+}
+
+static fd_racesan_async_t *
+fiber_write_evict( fiber_t *          f,
+                   fd_accdb_t *       accdb,
+                   fd_accdb_fork_id_t fork_id,
+                   uchar const *      pubkey,
+                   ulong              lamports,
+                   uchar              owner0,
+                   ulong              data_len,
+                   uchar              fill ) {
+  f->accdb = accdb;
+  f->io.fork_id  = fork_id;
+  memcpy( f->io.pubkey, pubkey, 32UL );
+  f->io.lamports = lamports;
+  f->io.owner0   = owner0;
+  f->io.data_len = data_len;
+  f->io.fill     = fill;
+  fd_racesan_async_new( f->async, f->stack, FIBER_STACK_MAX, fiber_write_evict_fn, f );
+  return f->async;
+}
+
+/* test_pin_disk_rotate_vs_writers races PIN_DISK write-head rotation
+   against concurrent reserve_next_write / allocate_next_write writers
+   (both parked at accdb_pin_disk:pre_rotate_cas and randomly woven). */
+
+static void
+test_pin_disk_rotate_vs_writers( void ) {
+  test_shmem_new_smallpart();
+  fd_accdb_t * ctl = join_new();
+  fd_accdb_t * jb  = join_new();
+  fd_accdb_t * jw  = join_new();
+
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( ctl, SENTINEL );
+
+  for( ulong iter=0UL; iter<16UL; iter++ ) {
+    /* Seed one on-disk record so whead[0] is non-zero before PIN_DISK. */
+    uchar K0[ 32 ]; mk_key( 92000UL+iter*2UL,     K0 );
+    uchar K1[ 32 ]; mk_key( 92000UL+iter*2UL+1UL, K1 );
+    uchar own0[ 32 ]; memset( own0, 0x31, 32UL );
+    seq_write_data( ctl, root, K0, 1000UL+iter, own0, BIG_DATA, 0xA1 );
+    ulong cls = 0UL, idx = 0UL;
+    FD_TEST( fd_accdb_debug_find_line( ctl, K0, &cls, &idx ) );
+    FD_TEST( evict_line( ctl, cls, idx ) );
+
+    snap_sync_drive( jb, FD_ACCDB_SNAPSHOT_SYNC_START_FULL, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+    fd_accdb_snapshot_sync_advance( &g_shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_PIN_DISK );
+
+    if( iter==0UL ) {
+      /* Park PIN_DISK right before its whead[0] CAS, let writer race FAA,
+         then resume PIN_DISK and verify it retries and rotates cleanly. */
+      fd_racesan_async_t * bg = fiber_background( &g_fiber[0], jb );
+      FD_TEST( fd_racesan_async_step_until( bg, "accdb_pin_disk:pre_rotate_cas", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+
+      fd_racesan_async_t * wr = fiber_write_evict( &g_fiber[1], jw, root, K1, 2000UL+iter, 0x32, BIG_DATA, 0xB2 );
+      async_finish( wr );
+      fiber_done( &g_fiber[1] );
+
+      async_finish( bg );
+      fiber_done( &g_fiber[0] );
+    } else {
+      fd_racesan_weave_t w[1];
+      fd_racesan_weave_new( w );
+      fd_racesan_weave_add( w, fiber_background ( &g_fiber[0], jb ) );
+      fd_racesan_weave_add( w, fiber_write_evict( &g_fiber[1], jw, root, K1, 2000UL+iter, 0x32, BIG_DATA, 0xB2 ) );
+      fd_racesan_weave_exec_rand( w, fd_ulong_hash( iter ^ g_seed_base ), STEP_MAX );
+      FD_TEST( !w->rem_cnt );
+      fd_racesan_weave_delete( w );
+      fiber_done( &g_fiber[0] );
+      fiber_done( &g_fiber[1] );
+    }
+
+    FD_TEST( fd_accdb_snapshot_sync_state( &g_shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING_DISK );
+
+    /* Verify both K0 and K1 survived with intact bytes. */
+    ulong lam = 0UL; int exec = 0; uchar own[32]; ulong dlen = 0UL;
+    FD_TEST( fd_accdb_read_one_nocache( ctl, root, K0, &lam, &exec, own, g_cold_data, &dlen )!=FD_ACCDB_READ_ONE_NOCACHE_MISS );
+    FD_TEST( lam==1000UL+iter && dlen==BIG_DATA && g_cold_data[0]==0xA1 && g_cold_data[BIG_DATA-1UL]==0xA1 );
+    FD_TEST( fd_accdb_read_one_nocache( ctl, root, K1, &lam, &exec, own, g_cold_data, &dlen )!=FD_ACCDB_READ_ONE_NOCACHE_MISS );
+    FD_TEST( lam==2000UL+iter && dlen==BIG_DATA && g_cold_data[0]==0xB2 && g_cold_data[BIG_DATA-1UL]==0xB2 );
+
+    snap_sync_drive( jb, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
+    for( int s=0; s<16; s++ ) drain_background( jb );
+
+    /* Clean up K0 and K1 so partition pool doesn't fill over iterations. */
+    fd_accdb_fork_id_t next = fd_accdb_attach_child( ctl, root );
+    seq_write( ctl, next, K0, 0UL, own0 );
+    seq_write( ctl, next, K1, 0UL, own0 );
+    fd_accdb_advance_root( ctl, next );
+    for( int s=0; s<32; s++ ) drain_background( jb );
+    root = next;
+  }
+
+  join_delete( ctl );
+  join_delete( jb );
+  join_delete( jw );
+  test_shmem_delete();
+}
+
+/* test_compact_skips_snap_pinned verifies that background_compact skips
+   a snap_pinned partition at the head of compaction_dlist[0] and
+   compacts unpinned partitions behind it while concurrent writers
+   enqueue additional partitions onto compaction_dlist[0], and once
+   unpinned, the pinned partition compacts to completion. */
+
+static void
+test_compact_skips_snap_pinned( void ) {
+  test_shmem_new_smallpart();
+  fd_accdb_t * ctl = join_new();
+  fd_accdb_t * jb  = join_new();
+  fd_accdb_t * jw  = join_new();
+
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( ctl, SENTINEL );
+  uchar own[ 32 ]; memset( own, 0x55, 32UL );
+
+  /* Fill and fragment partition 0 so it sits queued on compaction_dlist[0]. */
+  uchar K0[ 32 ]; mk_key( 93000UL, K0 );
+  epoch_setup_fragment( ctl, root, K0, 0x55, 0x77 );
+
+  /* Start full snapshot and PIN_DISK: partition 0 is now snap_pinned==1. */
+  snap_sync_drive( jb, FD_ACCDB_SNAPSHOT_SYNC_START_FULL, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+  snap_sync_drive( jb, FD_ACCDB_SNAPSHOT_SYNC_PIN_DISK,   FD_ACCDB_SNAPSHOT_SYNC_RUNNING_DISK );
+
+  ulong pinned_part = ULONG_MAX;
+  for( ulong i=0UL; i<fd_accdb_shmem_partition_max( g_shmem ); i++ ) {
+    fd_accdb_shmem_partition_info_t info[1];
+    fd_accdb_shmem_partition_info( g_shmem, i, info );
+    if( info->snap_pinned && info->layer==0 && info->compaction_state==1 ) {
+      pinned_part = i;
+      break;
+    }
+  }
+  FD_TEST( pinned_part!=ULONG_MAX );
+
+  /* Now write & fragment fresh unpinned partitions AFTER PIN_DISK so
+     they get pushed onto compaction_dlist[0] BEHIND pinned_part. */
+  uchar K1[ 32 ]; mk_key( 93001UL, K1 );
+  uchar K2[ 32 ]; mk_key( 93002UL, K2 );
+  epoch_setup_fragment( ctl, root, K1, 0x66, 0x88 );
+
+  ulong cmp_before = fd_accdb_shmetrics( ctl )->compactions_completed;
+
+  /* Weave background_compact (must skip pinned_part and compact unpinned
+     partitions behind it) with concurrent writes/evictions on jw. */
+  fd_racesan_weave_t w[1];
+  fd_racesan_weave_new( w );
+  fd_racesan_weave_add( w, fiber_compact_loop( &g_fiber[0], jb, 24 ) );
+  fd_racesan_weave_add( w, fiber_write_evict ( &g_fiber[1], jw, root, K2, 3333UL, 0x77, BIG_DATA, 0x99 ) );
+  fd_racesan_weave_exec_rand( w, fd_ulong_hash( 0x51A9UL ^ g_seed_base ), STEP_MAX );
+  FD_TEST( !w->rem_cnt );
+  fd_racesan_weave_delete( w );
+  fiber_done( &g_fiber[0] );
+  fiber_done( &g_fiber[1] );
+
+  /* Unpinned partition behind pinned_part must have compacted! */
+  FD_TEST( fd_accdb_shmetrics( ctl )->compactions_completed>cmp_before );
+  /* pinned_part must STILL be uncompacted (skipped)! */
+  fd_accdb_shmem_partition_info_t pinfo[1];
+  fd_accdb_shmem_partition_info( g_shmem, pinned_part, pinfo );
+  FD_TEST( pinfo->snap_pinned==1 );
+  FD_TEST( pinfo->compaction_offset==0UL );
+
+  /* Unpin pinned_part progressively and verify it now compacts to completion! */
+  ulong cmp_before_unpin = fd_accdb_shmetrics( ctl )->compactions_completed;
+  fd_accdb_shmem_snapshot_unpin_partition( g_shmem, pinned_part );
+  for( int s=0; s<32; s++ ) drain_background( jb );
+  FD_TEST( fd_accdb_shmetrics( ctl )->compactions_completed>cmp_before_unpin );
+
+  /* All live accounts must still be intact. */
+  ulong lam = 0UL; int exec = 0; uchar ro[32]; ulong dlen = 0UL;
+  FD_TEST( fd_accdb_read_one_nocache( ctl, root, K0, &lam, &exec, ro, g_cold_data, &dlen )!=FD_ACCDB_READ_ONE_NOCACHE_MISS );
+  FD_TEST( lam==LAMP_A && dlen==BIG_DATA && g_cold_data[0]==0x77 );
+  FD_TEST( fd_accdb_read_one_nocache( ctl, root, K1, &lam, &exec, ro, g_cold_data, &dlen )!=FD_ACCDB_READ_ONE_NOCACHE_MISS );
+  FD_TEST( lam==LAMP_A && dlen==BIG_DATA && g_cold_data[0]==0x88 );
+  FD_TEST( fd_accdb_read_one_nocache( ctl, root, K2, &lam, &exec, ro, g_cold_data, &dlen )!=FD_ACCDB_READ_ONE_NOCACHE_MISS );
+  FD_TEST( lam==3333UL && dlen==BIG_DATA && g_cold_data[0]==0x99 );
+
+  snap_sync_drive( jb, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
+  join_delete( ctl );
+  join_delete( jb );
+  join_delete( jw );
+  test_shmem_delete();
+}
+
 struct test_case { char const * name; void (*fn)( void ); };
 
 int
@@ -4062,6 +4258,8 @@ main( int     argc,
     TEST( test_slot_reuse_descends ),
     TEST( test_reset_vs_pass ),
     TEST( test_snap_retire_shadow_tombstone_vs_readers ),
+    TEST( test_pin_disk_rotate_vs_writers ),
+    TEST( test_compact_skips_snap_pinned ),
     {0}
   };
 # undef TEST

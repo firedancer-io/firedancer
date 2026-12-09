@@ -92,7 +92,7 @@ setup( void ) {
       fd_accdb_shmem_new( shmem_mem, 1024UL, 16UL, 128UL, 32UL, 32UL<<20,
                           32UL<<20, 2UL, 0, 42UL, 1UL, 0UL ) );
   FD_TEST( shmem );
-  shmem->snapshot_sync = FD_ACCDB_SNAPSHOT_SYNC_RUNNING;
+  shmem->snapshot_sync = FD_ACCDB_SNAPSHOT_SYNC_RUNNING_DISK;
 
   ctx->accdb           = shmem;
   ctx->accdb_direct_fd = DIRECT_FD;
@@ -159,6 +159,8 @@ run_read( void ) {
       expect_read += fd_ulong_align_up( frag_sz, 4096UL );
     }
     expect_cur += frag_sz;
+    int expect_part_end = (frag_sz>0UL && expect_cur==expect_sz);
+    FD_TEST( fd_frag_meta_ctl_som( m->ctl )==expect_part_end );
     frag_cnt++;
 
     if( fd_frag_meta_ctl_eom( m->ctl ) ) break;
@@ -181,6 +183,77 @@ part_set( ulong idx,
           ulong sz ) {
   ctx->part[ idx ].file_off = idx*PART_FULL_SZ;
   ctx->part[ idx ].sz       = sz;
+  ctx->part[ idx ].layer    = 0;
+}
+
+/* test_capture_pinned_layer_sort verifies backup_disk_capture selects
+   only snap_pinned live partitions (ignoring unpinned, empty, and
+   already-compacted partitions) and sorts them Layer-0 -> Layer-1 ->
+   Layer-2. */
+
+static void
+test_capture_pinned_layer_sort( void ) {
+  fd_accdb_shmem_t * shmem = (fd_accdb_shmem_t *)ctx->accdb;
+  fd_accdb_partition_t * pool = (fd_accdb_partition_t *)( (uchar *)shmem + shmem->partition_pool_off );
+  ulong part_sz = shmem->partition_sz;
+
+  shmem->partition_max = 8UL;
+  for( ulong i=0UL; i<8UL; i++ ) {
+    fd_accdb_partition_t * p = partition_pool_ele( pool, i );
+    p->write_offset      = 0UL;
+    p->compaction_offset = 0UL;
+    p->layer             = 0;
+    p->snap_pinned       = 0;
+  }
+
+  /* 0: layer 2, pinned */
+  partition_pool_ele( pool, 0UL )->write_offset = 4096UL;
+  partition_pool_ele( pool, 0UL )->layer        = 2;
+  partition_pool_ele( pool, 0UL )->snap_pinned  = 1;
+  /* 1: layer 0, NOT pinned -> must be skipped */
+  partition_pool_ele( pool, 1UL )->write_offset = 8192UL;
+  partition_pool_ele( pool, 1UL )->layer        = 0;
+  partition_pool_ele( pool, 1UL )->snap_pinned  = 0;
+  /* 2: layer 1, pinned */
+  partition_pool_ele( pool, 2UL )->write_offset = 12288UL;
+  partition_pool_ele( pool, 2UL )->layer        = 1;
+  partition_pool_ele( pool, 2UL )->snap_pinned  = 1;
+  /* 3: layer 0, pinned, empty (write_offset==0) -> must be skipped */
+  partition_pool_ele( pool, 3UL )->write_offset = 0UL;
+  partition_pool_ele( pool, 3UL )->layer        = 0;
+  partition_pool_ele( pool, 3UL )->snap_pinned  = 1;
+  /* 4: layer 0, pinned */
+  partition_pool_ele( pool, 4UL )->write_offset = 16384UL;
+  partition_pool_ele( pool, 4UL )->layer        = 0;
+  partition_pool_ele( pool, 4UL )->snap_pinned  = 1;
+  /* 5: layer 1, pinned, already compacted -> must be skipped */
+  partition_pool_ele( pool, 5UL )->write_offset      = 4096UL;
+  partition_pool_ele( pool, 5UL )->compaction_offset = 4096UL;
+  partition_pool_ele( pool, 5UL )->layer             = 1;
+  partition_pool_ele( pool, 5UL )->snap_pinned       = 1;
+  /* 6: layer 0, pinned */
+  partition_pool_ele( pool, 6UL )->write_offset = 20480UL;
+  partition_pool_ele( pool, 6UL )->layer        = 0;
+  partition_pool_ele( pool, 6UL )->snap_pinned  = 1;
+  /* 7: layer 2, pinned */
+  partition_pool_ele( pool, 7UL )->write_offset = 24576UL;
+  partition_pool_ele( pool, 7UL )->layer        = 2;
+  partition_pool_ele( pool, 7UL )->snap_pinned  = 1;
+
+  fd_accdb_shmem_writer_barrier_capture( ctx->accdb, ctx->barrier );
+  FD_TEST( backup_disk_capture( ctx )==1 );
+  FD_TEST( ctx->part_cnt==5UL );
+
+  /* First two must be layer 0 (partitions 4 and 6), then layer 1 (2),
+     then layer 2 (0 and 7). */
+  FD_TEST( ctx->part[ 0 ].layer==0 && ctx->part[ 0 ].file_off==4UL*part_sz && ctx->part[ 0 ].sz==16384UL );
+  FD_TEST( ctx->part[ 1 ].layer==0 && ctx->part[ 1 ].file_off==6UL*part_sz && ctx->part[ 1 ].sz==20480UL );
+  FD_TEST( ctx->part[ 2 ].layer==1 && ctx->part[ 2 ].file_off==2UL*part_sz && ctx->part[ 2 ].sz==12288UL );
+  FD_TEST( ctx->part[ 3 ].layer==2 );
+  FD_TEST( ctx->part[ 4 ].layer==2 );
+  FD_TEST( ( ctx->part[ 3 ].file_off==0UL*part_sz && ctx->part[ 4 ].file_off==7UL*part_sz ) ||
+           ( ctx->part[ 3 ].file_off==7UL*part_sz && ctx->part[ 4 ].file_off==0UL*part_sz ) );
+  FD_TEST( ctx->metrics.export_total_bytes==4096UL+12288UL+16384UL+20480UL+24576UL );
 }
 
 int
@@ -188,6 +261,8 @@ main( int     argc,
       char ** argv ) {
   fd_boot( &argc, &argv );
   setup();
+
+  test_capture_pinned_layer_sort();
 
   /* a 1234 byte tail, an exact frag, a sub-block partition, empty
      partitions at both ends; 9 frags wrap the 4 deep ring twice */

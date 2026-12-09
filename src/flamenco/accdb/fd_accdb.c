@@ -450,6 +450,12 @@ fd_accdb_reset( fd_accdb_t * accdb ) {
   chunk_pool_reset( accdb->chunk_pool );
   fork_pool_reset( accdb->fork_shmem_pool );
   partition_pool_reset( accdb->partition_pool );
+  for( ulong i=0UL; i<shmem->partition_cnt; i++ ) {
+    fd_accdb_partition_t * p = partition_pool_ele( accdb->partition_pool, i );
+    p->write_offset      = 0UL;
+    p->compaction_offset = 0UL;
+    p->snap_pinned       = 0;
+  }
 
   delta_reset( accdb );
 
@@ -988,6 +994,7 @@ change_partition( fd_accdb_t *           accdb,
   partition->filled_ticks      = 0L;
   partition->queued            = 0;
   partition->compacting_now    = 0;
+  partition->snap_pinned       = 0;
 
   ulong new_partition_idx = partition_pool_idx( accdb->partition_pool, partition );
   int had_partition = *has_partition;
@@ -2230,6 +2237,75 @@ snap_retire_drain( fd_accdb_t * accdb,
   return 0;
 }
 
+/* pin_disk_partitions rotates every non-empty active write head to a
+   fresh unpinned partition and marks every closed live partition with
+   snap_pinned = 1 so snaprd can read an immutable set of partitions
+   while concurrent writes and compaction of newer unpinned partitions
+   proceed unimpeded.  T2-only. */
+
+static void
+pin_disk_partitions( fd_accdb_t * accdb ) {
+  fd_accdb_shmem_t * shmem = accdb->shmem;
+
+  /* Rotate Layer-0 write head using the same boundary-crossing protocol
+     as reserve_next_write: CAS whead[0] past partition_sz so T2 is the
+     sole winner of change_partition while any racing writer spins until
+     the new empty partition is published. */
+  if( FD_LIKELY( FD_VOLATILE_CONST( shmem->has_partition[ 0 ] ) ) ) {
+    for(;;) {
+      accdb_offset_t cur = { .val = FD_VOLATILE_CONST( shmem->whead[ 0 ].val ) };
+      ulong off = packed_partition_offset( &cur );
+      if( off==0UL ) break; /* already on a fresh empty partition */
+      if( off>shmem->partition_sz ) {
+        fd_racesan_hook( "accdb_pin_disk:rotate_wait" );
+        FD_SPIN_PAUSE();
+        continue;
+      }
+      ulong rem = shmem->partition_sz - off + 1UL;
+      fd_racesan_hook( "accdb_pin_disk:pre_rotate_cas" );
+      if( FD_LIKELY( FD_ATOMIC_CAS( &shmem->whead[ 0 ].val, cur.val, cur.val + rem )==cur.val ) ) {
+        change_partition( accdb, &cur, &shmem->whead[ 0 ], &shmem->has_partition[ 0 ], 0 );
+        break;
+      }
+      FD_SPIN_PAUSE();
+    }
+  }
+
+  /* Layers 1..N-1 are single-writer (T2-only). */
+  for( ulong k=1UL; k<FD_ACCDB_COMPACTION_LAYER_CNT; k++ ) {
+    if( shmem->has_partition[ k ] && packed_partition_offset( &shmem->whead[ k ] )>0UL ) {
+      accdb_offset_t cur = shmem->whead[ k ];
+      change_partition( accdb, &cur, &shmem->whead[ k ], &shmem->has_partition[ k ], (uchar)k );
+    }
+  }
+
+  /* Pin every closed live partition (skipping active write heads, free
+     partitions with write_offset==0, and already-compacted /
+     deferred-free partitions with compaction_offset>=write_offset). */
+  fd_spinlock_acquire( &shmem->partition_lock );
+  ulong part_max = shmem->partition_max;
+  for( ulong i=0UL; i<part_max; i++ ) {
+    int is_whead = 0;
+    for( ulong k=0UL; k<FD_ACCDB_COMPACTION_LAYER_CNT; k++ ) {
+      if( shmem->has_partition[ k ] && packed_partition_idx( &shmem->whead[ k ] )==i ) {
+        is_whead = 1;
+        break;
+      }
+    }
+    if( is_whead ) continue;
+    fd_accdb_partition_t * p = partition_pool_ele( accdb->partition_pool, i );
+    if( p->write_offset==0UL || p->compaction_offset>=p->write_offset ) continue;
+    __atomic_store_n( &p->snap_pinned, (uchar)1, __ATOMIC_RELEASE );
+  }
+  if( accdb->carry_sz ) {
+    ulong carry_part = accdb->carry_off / shmem->partition_sz;
+    if( carry_part<part_max && FD_VOLATILE_CONST( partition_pool_ele( accdb->partition_pool, carry_part )->snap_pinned ) ) {
+      accdb->carry_sz = 0UL;
+    }
+  }
+  fd_spinlock_release( &shmem->partition_lock );
+}
+
 ulong
 fd_accdb_snapshot_reserve_write( fd_accdb_t * accdb,
                                  ulong        sz,
@@ -2304,6 +2380,7 @@ background_compact( fd_accdb_t * accdb,
     deferred_free_dlist_ele_pop_head( accdb->deferred_free_dlist, accdb->partition_pool );
     FD_ATOMIC_FETCH_AND_SUB( &accdb->shmem->shmetrics->disk_current_bytes, accdb->shmem->partition_sz );
     FD_VOLATILE( p->write_offset ) = 0UL;
+    FD_VOLATILE( p->snap_pinned  ) = 0;
     partition_pool_ele_release( accdb->partition_pool, p );
     fd_spinlock_release( &accdb->shmem->partition_lock );
   }
@@ -2314,18 +2391,25 @@ background_compact( fd_accdb_t * accdb,
     return;
   }
 
-  fd_accdb_partition_t * compact = compaction_dlist_ele_peek_head( accdb->compaction_dlist[ src_layer ], accdb->partition_pool );
-  if( FD_UNLIKELY( !compact ) ) {
-    FD_COMPILER_MFENCE();
-    FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
-    return;
+  /* Scan compaction_dlist[src_layer] under partition_lock (serializing
+     with concurrent push_tail from fd_accdb_shmem_bytes_freed) to pick
+     the first partition that is neither snapshot-pinned nor waiting on
+     its compaction_ready_epoch grace period.  Skipping snap_pinned
+     partitions avoids head-of-line blocking during Phase 2 disk export. */
+  fd_accdb_partition_t * compact = NULL;
+  fd_spinlock_acquire( &accdb->shmem->partition_lock );
+  for( compaction_dlist_iter_t iter = compaction_dlist_iter_fwd_init( accdb->compaction_dlist[ src_layer ], accdb->partition_pool );
+       !compaction_dlist_iter_done( iter, accdb->compaction_dlist[ src_layer ], accdb->partition_pool );
+       iter = compaction_dlist_iter_fwd_next( iter, accdb->compaction_dlist[ src_layer ], accdb->partition_pool ) ) {
+    fd_accdb_partition_t * cand = compaction_dlist_iter_ele( iter, accdb->compaction_dlist[ src_layer ], accdb->partition_pool );
+    if( FD_UNLIKELY( __atomic_load_n( &cand->snap_pinned, __ATOMIC_ACQUIRE ) ) ) continue;
+    if( FD_UNLIKELY( cand->compaction_ready_epoch>=min_epoch ) ) continue;
+    compact = cand;
+    break;
   }
+  fd_spinlock_release( &accdb->shmem->partition_lock );
 
-  /* Wait until all epoch-publishing joiners that were active when this
-     partition was enqueued for compaction have exited, ensuring any
-     in-flight pwritev2 to this partition has completed before we start
-     reading from it. */
-  if( FD_UNLIKELY( compact->compaction_ready_epoch>=min_epoch ) ) {
+  if( FD_UNLIKELY( !compact ) ) {
     FD_COMPILER_MFENCE();
     FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
     return;
@@ -2527,7 +2611,7 @@ background_compact( fd_accdb_t * accdb,
     fd_spinlock_acquire( &accdb->shmem->partition_lock );
 
     accdb->shmem->shmetrics->partitions_freed++;
-    compaction_dlist_ele_pop_head( accdb->compaction_dlist[ src_layer ], accdb->partition_pool );
+    compaction_dlist_ele_remove( accdb->compaction_dlist[ src_layer ], compact, accdb->partition_pool );
     FD_VOLATILE( compact->compacting_now ) = 0;
     FD_VOLATILE( compact->queued )         = 0;
     deferred_free_dlist_ele_push_tail( accdb->deferred_free_dlist, compact, accdb->partition_pool );
@@ -3829,14 +3913,29 @@ fd_accdb_background( fd_accdb_t * accdb,
   if( FD_UNLIKELY( snap_sync!=FD_ACCDB_SNAPSHOT_SYNC_IDLE ) ) {
     switch( snap_sync ) {
     case FD_ACCDB_SNAPSHOT_SYNC_RUNNING:
-      /* while producing a snapshot, don't do compaction work */
-      background_preevict( accdb, charge_busy, 0 );
+    case FD_ACCDB_SNAPSHOT_SYNC_RUNNING_DISK:
+      /* Compaction stays enabled during snapshot production; pinned
+         partitions (in RUNNING_DISK) are skipped by background_compact
+         and unpinned progressively as snapmk finishes parsing them. */
+      break;
+    case FD_ACCDB_SNAPSHOT_SYNC_PIN_DISK:
+      pin_disk_partitions( accdb );
+      fd_accdb_snapshot_sync_advance( snap_sync_p, FD_ACCDB_SNAPSHOT_SYNC_RUNNING_DISK );
+      *charge_busy = 1;
       return;
-    case FD_ACCDB_SNAPSHOT_SYNC_DONE:
+    case FD_ACCDB_SNAPSHOT_SYNC_DONE: {
       shmem->snap_active = 0;
+      ulong part_max = FD_VOLATILE_CONST( shmem->partition_max );
+      for( ulong i=0UL; i<part_max; i++ ) {
+        fd_accdb_partition_t * p = partition_pool_ele( accdb->partition_pool, i );
+        if( FD_UNLIKELY( FD_VOLATILE_CONST( p->snap_pinned ) ) ) {
+          __atomic_store_n( &p->snap_pinned, (uchar)0, __ATOMIC_RELEASE );
+        }
+      }
       fd_accdb_snapshot_sync_advance( snap_sync_p, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
       *charge_busy = 1;
       break;
+    }
     case FD_ACCDB_SNAPSHOT_SYNC_START_FULL:
       FD_CHECK_CRIT( !FD_VOLATILE_CONST( shmem->snapshot_loading ),
                      "snapshot production requested during snapshot load" );

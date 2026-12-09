@@ -3270,12 +3270,16 @@ test_snap_sync( fd_accdb_t *       accdb,
                expect, fd_accdb_snapshot_sync_state( &shmem->snapshot_sync ) ));
 }
 
-/* test_snapshot_concurrent_rooting exercises:
+/* test_snapshot_concurrent_rooting_and_compaction exercises:
    - Middle-fork pruning ([snap] [pruned] [live forks]) over 50 rooted
      slots rewriting small and 10 MiB accounts, closing pre-existing
      accounts (shadowing tombstones), and closing fresh accounts.
    - Exact S-state reads via fd_accdb_read_one_at_gen(G_S) vs live-fork
      reads via acquire / read_one_nocache / exists / lamports / data_len.
+   - PIN_DISK write-head rotation and progressive partition pinning:
+     pinned partitions are skipped while newer unpinned partitions
+     compact and recycle; unpinning lets previously pinned partitions
+     compact.
    - Post-snapshot incremental drain of snap_retire_set cleaning up both
      V_S(P) and shadowing tombstones V_R(P). */
 
@@ -3393,17 +3397,78 @@ test_snapshot_concurrent_rooting_and_compaction( void ) {
   /* Exactly 3 superseded S-versions (pk_hot, pk_close, pk_big) should be in snap_retire_set. */
   FD_TEST( shmem->snap_retire_cnt==3UL );
 
+  /* Phase 1 -> Phase 2: PIN_DISK rotates active write heads and pins closed partitions. */
+  test_snap_sync( accdb, shmem, FD_ACCDB_SNAPSHOT_SYNC_PIN_DISK, FD_ACCDB_SNAPSHOT_SYNC_RUNNING_DISK );
+
+  ulong pinned_cnt = 0UL;
+  ulong pinned_layer0_idx = ULONG_MAX;
+  ulong part_max_at_pin = fd_accdb_shmem_partition_max( shmem );
+  for( ulong i=0UL; i<part_max_at_pin; i++ ) {
+    fd_accdb_shmem_partition_info_t info[1];
+    fd_accdb_shmem_partition_info( shmem, i, info );
+    if( info->is_write_head ) {
+      /* Active write heads must NEVER be pinned, and must have rotated to offset 0! */
+      FD_TEST( !info->snap_pinned );
+      FD_TEST( info->write_offset==0UL );
+    } else if( info->write_offset==0UL || info->compaction_offset>=info->write_offset ) {
+      /* Free / already-compacted partitions must NEVER be pinned! */
+      FD_TEST( !info->snap_pinned );
+    } else {
+      FD_TEST( info->snap_pinned==1 );
+      pinned_cnt++;
+      if( info->layer==0 && pinned_layer0_idx==ULONG_MAX ) pinned_layer0_idx = i;
+    }
+  }
+  FD_TEST( pinned_cnt>=1UL );
+
+  /* Enqueue a pinned partition for compaction (if not already queued), AND
+     write + overwrite new 10 MiB accounts AFTER PIN_DISK so a newer unpinned
+     partition gets enqueued BEHIND the pinned one on compaction_dlist[0]. */
+  ulong compactions_before = fd_accdb_shmetrics( accdb )->compactions_completed;
+  for( ulong r=0UL; r<6UL; r++ ) {
+    fd_accdb_fork_id_t next = fd_accdb_attach_child( accdb, cur );
+    uchar pk_churn[ 32 ] = { 0xC0 };
+    memset( big_buf, (int)(0xC0U+r), big_sz );
+    accdb_write( accdb, next, pk_churn, 9000UL+r, big_buf, big_sz, owner3 );
+    fd_accdb_advance_root( accdb, next );
+    cur = next;
+    for( ulong t=0UL; t<8UL; t++ ) drain_background( accdb );
+  }
+  /* Compaction MUST have completed on the newer unpinned partitions while
+     leaving every pinned partition untouched! */
+  FD_TEST( fd_accdb_shmetrics( accdb )->compactions_completed>compactions_before );
+  for( ulong i=0UL; i<part_max_at_pin; i++ ) {
+    fd_accdb_shmem_partition_info_t info[1];
+    fd_accdb_shmem_partition_info( shmem, i, info );
+    if( info->snap_pinned ) {
+      FD_TEST( info->compaction_offset<info->write_offset );
+    }
+  }
+
+  /* Progressively unpin one pinned partition and verify it can now compact. */
+  if( pinned_layer0_idx!=ULONG_MAX ) {
+    fd_accdb_shmem_snapshot_unpin_partition( shmem, pinned_layer0_idx );
+    fd_accdb_shmem_partition_info_t info[1];
+    fd_accdb_shmem_partition_info( shmem, pinned_layer0_idx, info );
+    FD_TEST( info->snap_pinned==0 );
+  }
+
   /* Finish snapshot: DONE -> IDLE, then drain snap_retire_set completely. */
   test_snap_sync( accdb, shmem, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
   FD_TEST( shmem->snap_active==0 );
+  for( ulong i=0UL; i<fd_accdb_shmem_partition_max( shmem ); i++ ) {
+    fd_accdb_shmem_partition_info_t info[1];
+    fd_accdb_shmem_partition_info( shmem, i, info );
+    FD_TEST( !info->snap_pinned );
+  }
 
   for( ulong iter=0UL; iter<100UL && shmem->snap_retire_cnt; iter++ ) drain_background( accdb );
   FD_TEST( shmem->snap_retire_cnt==0UL );
   FD_TEST( !fd_accdb_requests_pending( accdb ) );
 
   /* After draining, both V_S(pk_close) AND its shadowing tombstone V_R(pk_close)
-     must be gone!  Live accounts: pk_hot, pk_big, pk_stay, 3 fills = 6. */
-  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==6UL );
+     must be gone!  Live accounts: pk_hot, pk_big, pk_stay, 3 fills, pk_churn = 7. */
+  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==7UL );
   FD_TEST( fd_accdb_exists( accdb, cur, pk_close )==0 );
   FD_TEST( fd_accdb_lamports( accdb, cur, pk_hot )==1050UL );
   FD_TEST( fd_accdb_lamports( accdb, cur, pk_big )==3050UL );
