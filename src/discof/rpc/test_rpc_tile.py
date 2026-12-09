@@ -1330,6 +1330,70 @@ WS_TEST_SUITE = [
     *SLOT_UNSUBSCRIBE,
 ]
 
+GET_EPOCH_SCHEDULE = [
+    {
+        "payload": {"jsonrpc": "2.0", "id": 0, "method": "getEpochSchedule"},
+        "description": "getEpochSchedule with no params",
+    },
+    *[
+        {
+            "payload": {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "getEpochSchedule",
+                "params": e,
+            },
+            "description": f"getEpochSchedule params={json.dumps(e)}",
+            "exclude_paths": ["root['msg']['error']['data']"],
+        }
+        for e in [*ALL_TYPES, *[[_e] for _e in ALL_TYPES]]
+    ],
+]
+
+GET_INFLATION_RATE = [
+    {
+        "payload": {"jsonrpc": "2.0", "id": 0, "method": "getInflationRate"},
+        "description": "getInflationRate with no params",
+    },
+    *[
+        {
+            "payload": {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "getInflationRate",
+                "params": e,
+            },
+            "description": f"getInflationRate params={json.dumps(e)}",
+            "exclude_paths": ["root['msg']['error']['data']"],
+        }
+        for e in [*ALL_TYPES, *[[_e] for _e in ALL_TYPES]]
+    ],
+]
+
+GET_STAKE_MINIMUM_DELEGATION = [
+    {
+        "payload": {"jsonrpc": "2.0", "id": 0, "method": "getStakeMinimumDelegation"},
+        "description": "getStakeMinimumDelegation with no params",
+        "exclude_paths": ["root['msg']['result']['context']['slot']"],
+    },
+    *[
+        {
+            "payload": {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "getStakeMinimumDelegation",
+                "params": e,
+            },
+            "description": f"getStakeMinimumDelegation params={json.dumps(e)}",
+            "exclude_paths": [
+                "root['msg']['error']['data']",
+                "root['msg']['result']['context']['slot']",
+            ],
+        }
+        for e in [*ALL_TYPES, *[[_e] for _e in ALL_TYPES]]
+    ],
+]
+
 TEST_SUITE = [
     *MISC,
     *GET_HEALTH,
@@ -1340,6 +1404,9 @@ TEST_SUITE = [
     *GET_HEIGHT,
     *GET_GENESIS_HASH,
     *GET_INFLATION_GOVERNOR,
+    *GET_INFLATION_RATE,
+    *GET_EPOCH_SCHEDULE,
+    *GET_STAKE_MINIMUM_DELEGATION,
     *GET_LATEST_BLOCKHASH,
     *GET_MINIMUM_BALANCE_FOR_RENT_EXEMPTION,
     *GET_SLOT,

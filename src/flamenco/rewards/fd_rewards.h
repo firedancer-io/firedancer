@@ -35,6 +35,16 @@ fd_apply_double_disinflation_rate( fd_bank_t * bank );
 void
 fd_apply_integer_inflation_initial_rate( fd_bank_t * bank );
 
+/* fd_rewards_inflation_rate computes the total, validator, and
+   foundation inflation rates for bank's current epoch, matching
+   Agave's JsonRpcRequestProcessor::get_inflation_rate. */
+
+void
+fd_rewards_inflation_rate( fd_bank_t const * bank,
+                           double *          out_total,
+                           double *          out_validator,
+                           double *          out_foundation );
+
 /* fd_begin_partitioned_rewards updates epoch bank stake and vote
    account reward calculations.  Updates vote accounts with payouts and
    increases capitalization.  Called in the epoch boundary (start of

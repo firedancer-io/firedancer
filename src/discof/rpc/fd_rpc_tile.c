@@ -43,7 +43,7 @@
 #include <linux/futex.h>
 #include "generated/fd_rpc_tile_seccomp.h"
 
-#define FD_RPC_AGAVE_API_VERSION "4.4.0"
+#define FD_RPC_AGAVE_API_VERSION "4.5.0"
 
 #define FD_HTTP_SERVER_RPC_MAX_REQUEST_LEN       8192UL
 
@@ -307,6 +307,12 @@ struct bank_info {
     double foundation;
     double foundation_term;
   } inflation;
+
+  struct {
+    double total;
+    double validator;
+    double foundation;
+  } inflation_rate;
 
   struct {
     ulong lamports_per_uint8_year;
@@ -802,6 +808,10 @@ returnable_frag( fd_rpc_tile_t *     ctx,
         bank->inflation.foundation      = slot_completed->inflation.foundation;
         bank->inflation.foundation_term = slot_completed->inflation.foundation_term;
 
+        bank->inflation_rate.total      = slot_completed->inflation_rate.total;
+        bank->inflation_rate.validator  = slot_completed->inflation_rate.validator;
+        bank->inflation_rate.foundation = slot_completed->inflation_rate.foundation;
+
         bank->rent.lamports_per_uint8_year = slot_completed->rent.lamports_per_uint8_year;
         bank->rent.exemption_threshold     = slot_completed->rent.exemption_threshold;
         bank->rent.burn_percent            = slot_completed->rent.burn_percent;
@@ -1007,26 +1017,32 @@ fd_rpc_print_str( fd_rpc_tile_t *       ctx,
   if( span<p ) fd_http_server_memcpy( ctx->http, (uchar const *)span, (ulong)(p-span) );
 }
 
-/* fd_rpc_print_float formats a double to match serde_json / zmij. */
+/* fd_rpc_fmt_float formats a double into buf[64] to match serde_json /
+   zmij shortest round-trip decimal representation. */
 
-static inline void
-fd_rpc_print_float( fd_rpc_tile_t * ctx,
-                    double          d ) {
-  char buf[ 64 ];
+static inline char const *
+fd_rpc_fmt_float( char   buf[ 64 ],
+                  double d ) {
   double test;
   int ok = 0;
   if( FD_LIKELY( sprintf( buf, "%1.15g", d )>0 && sscanf( buf, "%lg", &test )==1 && test==d ) ) ok = 1;
   else if( FD_LIKELY( sprintf( buf, "%1.16g", d )>0 && sscanf( buf, "%lg", &test )==1 && test==d ) ) ok = 1;
   else if( FD_LIKELY( sprintf( buf, "%1.17g", d )>0 ) ) ok = 1;
   if( FD_UNLIKELY( !ok ) ) {
-    fd_http_server_printf( ctx->http, " `0.0`" );
-    return;
+    strcpy( buf, "0.0" );
+    return buf;
   }
-  if( !strchr( buf, '.' ) && !strchr( buf, 'e' ) ) {
-    fd_http_server_printf( ctx->http, " `%s.0`", buf );
-  } else {
-    fd_http_server_printf( ctx->http, " `%s`", buf );
+  if( !strchr( buf, '.' ) && !strchr( buf, 'e' ) && !strchr( buf, 'E' ) ) {
+    strcat( buf, ".0" );
   }
+  return buf;
+}
+
+static inline void
+fd_rpc_print_float( fd_rpc_tile_t * ctx,
+                    double          d ) {
+  char buf[ 64 ];
+  fd_http_server_printf( ctx->http, " `%s`", fd_rpc_fmt_float( buf, d ) );
 }
 
 /* fd_rpc_err_invalid emits an "invalid type" / "invalid value" error
@@ -1764,7 +1780,7 @@ getClusterNodes( fd_rpc_tile_t *         ctx,
         case FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_FORWARDS:      name = "tpuForwards"; break;
         case FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_FORWARDS_QUIC: name = "tpuForwardsQuic"; break;
         case FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_QUIC:          name = "tpuQuic"; break;
-        case FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_VOTE:          name = "tpuVote"; break;
+        case FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_VOTE:          name = NULL; break;
         case FD_GOSSIP_CONTACT_INFO_SOCKET_TVU:               name = "tvu"; break;
         case FD_GOSSIP_CONTACT_INFO_SOCKET_TVU_QUIC:          name = NULL; break;
         case FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_VOTE_QUIC:     name = NULL; break;
@@ -1840,7 +1856,27 @@ getEpochInfo( fd_rpc_tile_t *         ctx,
   return PRINTF_JSON( ctx, "{\"jsonrpc\":\"2.0\",\"result\":{\"absoluteSlot\":%lu,\"blockHeight\":%lu,\"epoch\":%lu,\"slotIndex\":%lu,\"slotsInEpoch\":%lu,\"transactionCount\":%lu},\"id\":%s}\n", ctx->banks[ bank_idx ].slot, ctx->banks[ bank_idx ].block_height, ctx->banks[ bank_idx ].epoch, ctx->banks[ bank_idx ].slot_in_epoch, ctx->banks[ bank_idx ].slots_per_epoch, ctx->banks[ bank_idx ].transaction_count, id_cstr );
 }
 
-UNIMPLEMENTED(getEpochSchedule)
+static fd_http_server_response_t
+getEpochSchedule( fd_rpc_tile_t *         ctx,
+                  char const *            id_cstr,
+                  fd_rpc_params_t const * params ) {
+  FD_MCNT_INC( RPC, REQUEST_HANDLED_GET_EPOCH_SCHEDULE, 1UL );
+
+  fd_http_server_response_t response;
+  if( FD_UNLIKELY( !fd_rpc_validate_params( ctx, id_cstr, params, 0, 0, &response ) ) ) return response;
+
+  if( FD_UNLIKELY( !ctx->has_epoch_schedule ) ) {
+    return PRINTF_JSON( ctx, "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":%d,\"message\":\"Firedancer Error: No snapshot\"},\"id\":%s}\n", FD_RPC_ERROR_NO_SNAPSHOT, id_cstr );
+  }
+
+  return PRINTF_JSON( ctx, "{\"jsonrpc\":\"2.0\",\"result\":{\"firstNormalEpoch\":%lu,\"firstNormalSlot\":%lu,\"leaderScheduleSlotOffset\":%lu,\"slotsPerEpoch\":%lu,\"warmup\":%s},\"id\":%s}\n",
+                           ctx->epoch_schedule.first_normal_epoch,
+                           ctx->epoch_schedule.first_normal_slot,
+                           ctx->epoch_schedule.leader_schedule_slot_offset,
+                           ctx->epoch_schedule.slots_per_epoch,
+                           ctx->epoch_schedule.warmup ? "true" : "false",
+                           id_cstr );
+}
 UNIMPLEMENTED(getFeeForMessage)
 UNIMPLEMENTED(getFirstAvailableBlock) // TODO: Used by solana-exporter
 
@@ -2058,7 +2094,28 @@ getInflationGovernor( fd_rpc_tile_t *         ctx,
                            id_cstr );
 }
 
-UNIMPLEMENTED(getInflationRate)
+static fd_http_server_response_t
+getInflationRate( fd_rpc_tile_t *         ctx,
+                  char const *            id_cstr,
+                  fd_rpc_params_t const * params ) {
+  FD_MCNT_INC( RPC, REQUEST_HANDLED_GET_INFLATION_RATE, 1UL );
+
+  fd_http_server_response_t response;
+  if( FD_UNLIKELY( !fd_rpc_validate_params( ctx, id_cstr, params, 0, 0, &response ) ) ) return response;
+
+  if( FD_UNLIKELY( ctx->finalized_idx==ULONG_MAX ) ) {
+    return PRINTF_JSON( ctx, "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32065,\"message\":\"Firedancer Error: banks uninitialized\"},\"id\":%s}\n", id_cstr );
+  }
+
+  bank_info_t const * bank = &ctx->banks[ ctx->finalized_idx ];
+  char f_buf[ 64 ], t_buf[ 64 ], v_buf[ 64 ];
+  return PRINTF_JSON( ctx, "{\"jsonrpc\":\"2.0\",\"result\":{\"epoch\":%lu,\"foundation\":%s,\"total\":%s,\"validator\":%s},\"id\":%s}\n",
+                           bank->epoch,
+                           fd_rpc_fmt_float( f_buf, bank->inflation_rate.foundation ),
+                           fd_rpc_fmt_float( t_buf, bank->inflation_rate.total ),
+                           fd_rpc_fmt_float( v_buf, bank->inflation_rate.validator ),
+                           id_cstr );
+}
 UNIMPLEMENTED(getInflationReward) // TODO: Used by solana-exporter
 UNIMPLEMENTED(getLargestAccounts)
 
@@ -2498,7 +2555,38 @@ getSlotLeaders( fd_rpc_tile_t *         ctx,
   fd_http_server_printf( ctx->http, "],\"id\":%s}\n", id_cstr );
   return STAGE_JSON( ctx );
 }
-UNIMPLEMENTED(getStakeMinimumDelegation)
+static fd_http_server_response_t
+getStakeMinimumDelegation( fd_rpc_tile_t *         ctx,
+                           char const *            id_cstr,
+                           fd_rpc_params_t const * params ) {
+  FD_MCNT_INC( RPC, REQUEST_HANDLED_GET_STAKE_MINIMUM_DELEGATION, 1UL );
+
+  fd_http_server_response_t response;
+  if( FD_UNLIKELY( !fd_rpc_validate_params( ctx, id_cstr, params, 0, 1, &response ) ) ) return response;
+
+  ulong bank_idx = ULONG_MAX;
+  fd_rpc_val_t const * config = &params->v[ 0 ];
+  int config_valid = fd_rpc_validate_config( ctx, id_cstr, config, "struct RpcContextConfig",
+                                             1, /* has_commitment */
+                                             0, /* has_encoding */
+                                             0, /* has_data_slice */
+                                             1, /* has_min_context_slot */
+                                             &bank_idx,
+                                             NULL,
+                                             NULL,
+                                             NULL,
+                                             NULL,
+                                             &response );
+  if( FD_UNLIKELY( !config_valid ) ) return response;
+
+  /* Matches Agave stake_utils::get_minimum_delegation() (1 SOL). */
+  ulong const minimum_delegation = 1000000000UL;
+  return PRINTF_JSON( ctx, "{\"jsonrpc\":\"2.0\",\"result\":{\"context\":{\"apiVersion\":\"%s\",\"slot\":%lu},\"value\":%lu},\"id\":%s}\n",
+                           FD_RPC_AGAVE_API_VERSION,
+                           ctx->banks[ bank_idx ].slot,
+                           minimum_delegation,
+                           id_cstr );
+}
 UNIMPLEMENTED(getSupply)
 UNIMPLEMENTED(getTokenAccountBalance)
 UNIMPLEMENTED(getTokenAccountsByDelegate)

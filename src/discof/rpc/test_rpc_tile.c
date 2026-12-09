@@ -857,6 +857,73 @@ main( int     argc,
   expect_rpc_response( ctx, req_buf,
       "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"Invalid request\"},\"id\":1}" );
 
+  /* getEpochSchedule */
+  ctx->has_epoch_schedule = 0;
+  expect_rpc_response( ctx,
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getEpochSchedule\"}",
+      "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32008,\"message\":\"Firedancer Error: No snapshot\"},\"id\":1}" );
+  ctx->epoch_schedule = (fd_epoch_schedule_t){
+    .slots_per_epoch             = 432000UL,
+    .leader_schedule_slot_offset = 432000UL,
+    .warmup                      = 0,
+    .first_normal_epoch          = 0UL,
+    .first_normal_slot           = 0UL,
+  };
+  ctx->has_epoch_schedule = 1;
+  expect_rpc_response( ctx,
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getEpochSchedule\"}",
+      "{\"jsonrpc\":\"2.0\",\"result\":{\"firstNormalEpoch\":0,\"firstNormalSlot\":0,\"leaderScheduleSlotOffset\":432000,\"slotsPerEpoch\":432000,\"warmup\":false},\"id\":1}" );
+  ctx->epoch_schedule.warmup             = 1;
+  ctx->epoch_schedule.first_normal_epoch = 14UL;
+  ctx->epoch_schedule.first_normal_slot  = 524256UL;
+  expect_rpc_response( ctx,
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getEpochSchedule\",\"params\":[]}",
+      "{\"jsonrpc\":\"2.0\",\"result\":{\"firstNormalEpoch\":14,\"firstNormalSlot\":524256,\"leaderScheduleSlotOffset\":432000,\"slotsPerEpoch\":432000,\"warmup\":true},\"id\":1}" );
+  expect_rpc_response( ctx,
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getEpochSchedule\",\"params\":[1]}",
+      "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32602,\"message\":\"Invalid parameters: No parameters were expected\",\"data\":\"\"},\"id\":1}" );
+  ctx->has_epoch_schedule = 0;
+
+  /* getInflationRate */
+  ctx->finalized_idx = ULONG_MAX;
+  expect_rpc_response( ctx,
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getInflationRate\"}",
+      "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32065,\"message\":\"Firedancer Error: banks uninitialized\"},\"id\":1}" );
+  ctx->finalized_idx = 0UL;
+  ctx->banks[0].epoch                     = 100UL;
+  ctx->banks[0].inflation_rate.total      = 0.048123456789012;
+  ctx->banks[0].inflation_rate.validator  = 0.0457172839495614;
+  ctx->banks[0].inflation_rate.foundation = 0.0024061728394506;
+  expect_rpc_response( ctx,
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getInflationRate\"}",
+      "{\"jsonrpc\":\"2.0\",\"result\":{\"epoch\":100,\"foundation\":0.0024061728394506,\"total\":0.048123456789012,\"validator\":0.0457172839495614},\"id\":1}" );
+  ctx->banks[0].inflation_rate.foundation = 0.0;
+  ctx->banks[0].inflation_rate.total      = 1.0;
+  ctx->banks[0].inflation_rate.validator  = 1.0;
+  expect_rpc_response( ctx,
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getInflationRate\",\"params\":[]}",
+      "{\"jsonrpc\":\"2.0\",\"result\":{\"epoch\":100,\"foundation\":0.0,\"total\":1.0,\"validator\":1.0},\"id\":1}" );
+  expect_rpc_response( ctx,
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getInflationRate\",\"params\":[{}]}",
+      "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32602,\"message\":\"Invalid parameters: No parameters were expected\",\"data\":\"\"},\"id\":1}" );
+
+  /* getStakeMinimumDelegation */
+  FD_TEST( fd_cstr_printf_check( res_buf, sizeof(res_buf), NULL,
+      "{\"jsonrpc\":\"2.0\",\"result\":{\"context\":{\"apiVersion\":\"%s\",\"slot\":42},\"value\":1000000000},\"id\":1}",
+      FD_RPC_AGAVE_API_VERSION ) );
+  expect_rpc_response( ctx,
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getStakeMinimumDelegation\"}",
+      res_buf );
+  expect_rpc_response( ctx,
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getStakeMinimumDelegation\",\"params\":[{\"commitment\":\"processed\",\"minContextSlot\":42}]}",
+      res_buf );
+  expect_rpc_response( ctx,
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getStakeMinimumDelegation\",\"params\":[{\"minContextSlot\":43}]}",
+      "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32016,\"message\":\"Minimum context slot has not been reached\",\"data\":{\"contextSlot\":42}},\"id\":1}" );
+  expect_rpc_response( ctx,
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getStakeMinimumDelegation\",\"params\":[{},{}]}",
+      "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32602,\"message\":\"Invalid parameters: Expected from 0 to 1 parameters.\",\"data\":\"\\\"Got: 2\\\"\"},\"id\":1}" );
+
   expect_rpc_response( ctx,
       "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getMultipleAccounts\",\"params\":[\"not-an-array\"]}",
       "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32602,\"message\":\"Invalid params: invalid type: string \\\"not-an-array\\\", expected a sequence.\"},\"id\":1}" );

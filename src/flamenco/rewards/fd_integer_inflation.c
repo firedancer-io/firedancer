@@ -5,7 +5,6 @@
 #include "../runtime/sysvar/fd_sysvar_epoch_schedule.h"
 
 /* https://github.com/anza-xyz/agave/blob/9bcf93e368b5fb52c21677ed8c7f0360eb93b5b7/math-utils/src/inflation.rs#L6-L8 */
-#define FD_INTEGER_INFLATION_RATE_SCALE  (1000000000000000UL)
 #define FD_INTEGER_INFLATION_YEAR_NS     (31556925993600000UL)
 #define FD_INTEGER_INFLATION_DECAY_SCALE (((uint128)1UL)<<64)
 
@@ -192,9 +191,9 @@ integer_inflation_rate_between( fd_bank_t const * bank,
 }
 
 /* https://github.com/anza-xyz/agave/blob/9bcf93e368b5fb52c21677ed8c7f0360eb93b5b7/runtime/src/bank.rs#L3127-L3146 */
-static ulong
-integer_inflation_rate( fd_bank_t const * bank,
-                        ulong             inflation_start_slot ) {
+ulong
+fd_integer_inflation_rate( fd_bank_t const * bank,
+                           ulong             inflation_start_slot ) {
   fd_epoch_schedule_t const * epoch_schedule = &bank->f.epoch_schedule;
   ulong end_slot = fd_epoch_slot0( epoch_schedule, fd_slot_to_epoch( epoch_schedule, bank->f.slot, NULL ) );
 
@@ -218,7 +217,7 @@ fd_integer_inflation_epoch_rewards( fd_bank_t const * bank,
                                     ulong             epoch ) {
   fd_epoch_schedule_t const * epoch_schedule = &bank->f.epoch_schedule;
 
-  ulong rate        = integer_inflation_rate( bank, inflation_start_slot );
+  ulong rate        = fd_integer_inflation_rate( bank, inflation_start_slot );
   ulong ns_per_slot = fd_slot_params_at_slot( bank, fd_epoch_slot0( epoch_schedule, epoch ) ).ns_per_slot;
   ulong reward;
   if( FD_UNLIKELY( epoch_reward( capitalization, rate, fd_epoch_slot_cnt( epoch_schedule, epoch ), ns_per_slot, &reward ) ) ) {
