@@ -136,6 +136,8 @@ test_bundle_env_mock_conn_empty( test_bundle_env_t * env ) {
   fd_rng_new( ctx->rng, 42U, 42UL );
   jito->grpc.sock.connected        = 1;
   jito->auther.state               = FD_BUNDLE_AUTH_STATE_DONE_WAIT;
+  jito->auther.has_token           = 1;
+  jito->auther.access_expires_at   = LONG_MAX;
   jito->auther.refresh_at          = LONG_MAX;
   jito->auther.reauth_at           = LONG_MAX;
   jito->grpc.keepalive->ts_last_tx = ts_start;

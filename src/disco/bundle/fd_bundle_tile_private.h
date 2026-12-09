@@ -288,15 +288,6 @@ fd_bundle_grpc_next_deadline( fd_bundle_grpc_t const * grpc,
 int
 fd_bundle_grpc_status( fd_bundle_grpc_t const * grpc );
 
-/* fd_bundle_grpc_may_request returns 1 if grpc is ready to send a new
-   request. */
-
-FD_FN_PURE static inline int
-fd_bundle_grpc_may_request( fd_bundle_grpc_t const * grpc,
-                            long                     now ) {
-  return !fd_grpc_client_request_is_blocked( grpc->grpc_client ) && !fd_bundle_sock_should_stall( &grpc->sock, now );
-}
-
 /* fd_bundle_grpc_ping_deadline returns when to send the next keepalive
    PING, or LONG_MAX. */
 

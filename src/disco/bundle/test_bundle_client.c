@@ -1,4 +1,5 @@
 #include "test_bundle_common.c"
+#include "fd_bundle_tile.h"
 #include "../../ballet/base58/fd_base58.h"
 #include "../../ballet/pb/fd_pb_encode.h"
 #include "../../util/tmpl/fd_unit_test.c"
@@ -79,8 +80,14 @@ FD_UNIT_TEST( maintenance_deadlines_require_ready_request ) {
   state->jito->auther.needs_poll = 1;
   FD_TEST( fd_bundle_client_next_deadline( state->jito, g_clock )>g_clock );
   state->jito->auther.needs_poll = 0;
-  state->jito->auther.state = FD_BUNDLE_AUTH_STATE_REQ_CHALLENGE;
+  state->jito->auther.has_token = 0;
   FD_TEST( fd_bundle_client_next_deadline( state->jito, g_clock )>g_clock );
+  state->jito->auther.has_token = 1;
+  state->jito->auther.access_expires_at = g_clock;
+  FD_TEST( fd_bundle_client_next_deadline( state->jito, g_clock )>g_clock );
+  state->jito->auther.access_expires_at = LONG_MAX;
+  state->jito->auther.state = FD_BUNDLE_AUTH_STATE_WAIT_CHALLENGE;
+  FD_TEST( fd_bundle_client_next_deadline( state->jito, g_clock )<g_clock );
   state->jito->auther.state = FD_BUNDLE_AUTH_STATE_DONE_WAIT;
 
   state->jito->grpc.sock.backoff_until = g_clock+500L;
@@ -96,6 +103,17 @@ FD_UNIT_TEST( maintenance_deadlines_require_ready_request ) {
   FD_TEST( fd_bundle_client_next_deadline( state->jito, g_clock )>g_clock );
   fd_grpc_client_h2_conn( state->jito->grpc.grpc_client )->flags = 0U;
   FD_TEST( fd_bundle_client_next_deadline( state->jito, g_clock )==state->jito->grpc.keepalive->ts_next_tx );
+
+  state->jito->grpc.keepalive->ts_next_tx = LONG_MAX;
+  state->jito->auther.refresh_at     = g_clock-1L;
+  FD_TEST( fd_bundle_client_next_deadline( state->jito, g_clock )==state->jito->auther.refresh_at );
+  fd_h2_rbuf_push( state->jito->grpc.grpc_client->frame_tx, &byte, 1UL );
+  FD_TEST( fd_bundle_client_next_deadline( state->jito, g_clock )>g_clock );
+  fd_h2_rbuf_skip( state->jito->grpc.grpc_client->frame_tx, 1UL );
+  state->jito->auther.state = FD_BUNDLE_AUTH_STATE_WAIT_REFRESH;
+  FD_TEST( fd_bundle_client_next_deadline( state->jito, g_clock )>g_clock );
+  state->jito->auther.reauth_at = g_clock+50L;
+  FD_TEST( fd_bundle_client_next_deadline( state->jito, g_clock )==state->jito->auther.reauth_at );
   test_bundle_env_destroy( env );
 }
 
@@ -490,15 +508,15 @@ FD_UNIT_TEST( bundle_client_status ) {
     *state->jito->grpc.grpc_client = client_backup;
   }
 
-  for( int auth_state=0; auth_state<FD_BUNDLE_AUTH_STATE_DONE_WAIT; auth_state++ ) {
-    FD_TEST( fd_bundle_client_status( state->jito )==2 );
-    state->jito->auther.state = auth_state;
+  for( int auth_state=0; auth_state<=FD_BUNDLE_AUTH_STATE_WAIT_REFRESH; auth_state++ ) {
+    state->jito->auther.state     = auth_state;
+    state->jito->auther.has_token = 0;
     FD_TEST( fd_bundle_client_status( state->jito )==1 );
-    state->jito->auther.state = FD_BUNDLE_AUTH_STATE_DONE_WAIT;
-  }
-  for( int auth_state=FD_BUNDLE_AUTH_STATE_REQ_REFRESH; auth_state<=FD_BUNDLE_AUTH_STATE_WAIT_REFRESH; auth_state++ ) {
-    state->jito->auther.state = auth_state;
-    FD_TEST( fd_bundle_client_status( state->jito )==2 ); /* refreshing the token without downtime */
+    state->jito->auther.has_token         = 1;
+    state->jito->auther.access_expires_at = g_clock;
+    FD_TEST( fd_bundle_client_status( state->jito )==1 );
+    state->jito->auther.access_expires_at = LONG_MAX;
+    FD_TEST( fd_bundle_client_status( state->jito )==2 ); /* refreshing or re-authenticating without downtime */
   }
   state->jito->auther.state = FD_BUNDLE_AUTH_STATE_DONE_WAIT;
 
@@ -556,6 +574,7 @@ FD_UNIT_TEST( bundle_client_reset ) {
   FD_TEST( state->jito->grpc.rtt->is_rtt_valid==0 );
   FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_DONE_WAIT );
   FD_TEST( state->jito->auther.needs_poll==0 );
+  FD_TEST( state->jito->auther.has_token==1 );
   FD_TEST( state->jito->grpc.grpc_client->h2_hs_done==1 );
   FD_TEST( state->jito->grpc.grpc_client->stream_cnt==2 );
 
@@ -579,6 +598,9 @@ FD_UNIT_TEST( bundle_client_reset ) {
   FD_TEST( state->jito->grpc.rtt->is_rtt_valid==0 );
   FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_REQ_CHALLENGE );
   FD_TEST( state->jito->auther.needs_poll==1 );
+  FD_TEST( state->jito->auther.has_token==0 );
+  FD_TEST( state->jito->auther.inflight_req_ctx==0UL );
+  FD_TEST( state->jito->auther.has_pending==0 );
   FD_TEST( state->jito->grpc.grpc_client->h2_hs_done==0 );
   FD_TEST( state->jito->grpc.grpc_client->stream_cnt==0 );
 
@@ -917,6 +939,21 @@ FD_UNIT_TEST( bundle_client_subscribe_bundles ) {
   test_bundle_env_destroy( env );
 }
 
+/* Encodes an auth.Token submessage */
+
+static void
+encode_auth_token( fd_pb_encoder_t * enc,
+                   uint              field_id,
+                   char const *      val,
+                   long              expires_at ) {
+  FD_TEST( fd_pb_submsg_open( enc, field_id ) );
+  FD_TEST( fd_pb_push_cstr( enc, 1U, val ) ); /* value */
+  FD_TEST( fd_pb_submsg_open( enc, 2U ) ); /* expires_at_utc */
+  FD_TEST( fd_pb_push_int64( enc, 1U, expires_at/(long)1e9 ) ); /* seconds */
+  FD_TEST( fd_pb_submsg_close( enc ) );
+  FD_TEST( fd_pb_submsg_close( enc ) );
+}
+
 /* Encodes a GenerateAuthTokensResponse with tokens "AT1" and "RT1" */
 
 static ulong
@@ -925,22 +962,33 @@ encode_auth_tokens_response( uchar * payload_buf,
                              long    access_expires_at,
                              long    refresh_expires_at ) {
   fd_pb_encoder_t enc[1]; fd_pb_encoder_init( enc, payload_buf, payload_buf_sz );
-
-  FD_TEST( fd_pb_submsg_open( enc, 1U ) ); /* access_token */
-  FD_TEST( fd_pb_push_bytes( enc, 1U, "AT1", 3UL ) ); /* value */
-  FD_TEST( fd_pb_submsg_open( enc, 2U ) ); /* expires_at_utc */
-  FD_TEST( fd_pb_push_int64( enc, 1U, access_expires_at/(long)1e9 ) ); /* seconds */
-  FD_TEST( fd_pb_submsg_close( enc ) );
-  FD_TEST( fd_pb_submsg_close( enc ) );
-
-  FD_TEST( fd_pb_submsg_open( enc, 2U ) ); /* refresh_token */
-  FD_TEST( fd_pb_push_bytes( enc, 1U, "RT1", 3UL ) ); /* value */
-  FD_TEST( fd_pb_submsg_open( enc, 2U ) ); /* expires_at_utc */
-  FD_TEST( fd_pb_push_int64( enc, 1U, refresh_expires_at/(long)1e9 ) ); /* seconds */
-  FD_TEST( fd_pb_submsg_close( enc ) );
-  FD_TEST( fd_pb_submsg_close( enc ) );
-
+  encode_auth_token( enc, 1U, "AT1", access_expires_at  ); /* access_token */
+  encode_auth_token( enc, 2U, "RT1", refresh_expires_at ); /* refresh_token */
   return fd_pb_encoder_out_sz( enc );
+}
+
+/* Helper to install tokens via a GenerateAuthTokens rx_msg + OK rx_end */
+
+static void
+complete_auth_tokens( fd_bundle_tile_t * state,
+                      uchar const *      pb_buf,
+                      ulong              pb_sz ) {
+  ulong req_ctx = fd_bundle_client_req_ctx( FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthTokens, ++state->jito->auther.req_seq );
+  state->jito->auther.state            = FD_BUNDLE_AUTH_STATE_WAIT_TOKENS;
+  state->jito->auther.inflight_req_ctx = req_ctx;
+  state->jito->auther.has_pending      = 0;
+  fd_bundle_client_grpc_callbacks.rx_msg( state->jito, pb_buf, pb_sz, req_ctx );
+  FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_WAIT_TOKENS );
+  FD_TEST( state->jito->auther.has_pending==1 );
+  fd_grpc_resp_hdrs_t ok_hdrs = {
+    .h2_status   = 200,
+    .grpc_status = FD_GRPC_STATUS_OK
+  };
+  fd_bundle_client_grpc_callbacks.rx_end( state->jito, req_ctx, &ok_hdrs );
+  FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_DONE_WAIT );
+  FD_TEST( state->jito->auther.has_token==1 );
+  FD_TEST( state->jito->auther.has_pending==0 );
+  FD_TEST( state->jito->auther.inflight_req_ctx==0UL );
 }
 
 /* Verify that the client refreshes the access token */
@@ -960,14 +1008,11 @@ FD_UNIT_TEST( bundle_client_refresh_token ) {
   g_clock = t0;
   uchar pb_buf[ 256 ];
   ulong pb_sz = encode_auth_tokens_response( pb_buf, sizeof(pb_buf), t0+(long)3600e9, t0+(long)86400e9 );
-  fd_bundle_client_grpc_callbacks.rx_msg( state->jito, pb_buf, pb_sz, FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthTokens );
-  FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_DONE_WAIT );
+  complete_auth_tokens( state, pb_buf, pb_sz );
 
   /* Refresh halfway to expiry */
   FD_TEST( fd_bundle_client_next_deadline( state->jito, t0 )==t0+(long)1800e9 );
   g_clock = t0+(long)1800e9;
-  fd_bundle_client_step( state->jito, &charge_busy );
-  FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_REQ_REFRESH );
   fd_bundle_client_step( state->jito, &charge_busy );
   FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_WAIT_REFRESH );
 
@@ -978,7 +1023,9 @@ FD_UNIT_TEST( bundle_client_refresh_token ) {
   FD_TEST( grpc_client->stream_cnt==3 );
   fd_grpc_h2_stream_t * stream = &grpc_client->stream_pool[ 2 ];
   FD_TEST( stream->s.stream_id==grpc_client->stream_ids[ 2 ] );
-  FD_TEST( stream->request_ctx==FD_BUNDLE_CLIENT_REQ_Auth_RefreshAccessToken );
+  FD_TEST( fd_bundle_client_req_kind( stream->request_ctx )==FD_BUNDLE_CLIENT_REQ_Auth_RefreshAccessToken );
+  FD_TEST( stream->request_ctx==state->jito->auther.inflight_req_ctx );
+  ulong const refresh_req_ctx = stream->request_ctx;
 
   /* Request header */
   char const * const hdrs[] = {
@@ -1001,16 +1048,20 @@ FD_UNIT_TEST( bundle_client_refresh_token ) {
   FD_TEST( grpc_client->stream_cnt==4 );
   fd_grpc_client_stream_release( grpc_client, grpc_client->streams[ 3 ] );
 
-  /* Inject a response */
+  /* Inject a response message; token must stay staged until OK rx_end */
   long const t1 = g_clock;
   fd_pb_encoder_t enc[1]; fd_pb_encoder_init( enc, pb_buf, sizeof(pb_buf) );
-  FD_TEST( fd_pb_submsg_open( enc, 1U ) ); /* access_token */
-  FD_TEST( fd_pb_push_bytes( enc, 1U, "AT2", 3UL ) ); /* value */
-  FD_TEST( fd_pb_submsg_open( enc, 2U ) ); /* expires_at_utc */
-  FD_TEST( fd_pb_push_int64( enc, 1U, ( t1+(long)3600e9 )/(long)1e9 ) ); /* seconds */
-  FD_TEST( fd_pb_submsg_close( enc ) );
-  FD_TEST( fd_pb_submsg_close( enc ) );
-  fd_bundle_client_grpc_callbacks.rx_msg( state->jito, pb_buf, fd_pb_encoder_out_sz( enc ), FD_BUNDLE_CLIENT_REQ_Auth_RefreshAccessToken );
+  encode_auth_token( enc, 1U, "AT2", t1+(long)3600e9 ); /* access_token */
+  fd_bundle_client_grpc_callbacks.rx_msg( state->jito, pb_buf, fd_pb_encoder_out_sz( enc ), refresh_req_ctx );
+  FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_WAIT_REFRESH );
+  FD_TEST( state->jito->auther.access_token_sz==3 && fd_memeq( state->jito->auther.access_token, "AT1", 3UL ) );
+
+  /* Complete with OK trailers: AT2 is installed */
+  fd_grpc_resp_hdrs_t ok_hdrs = {
+    .h2_status   = 200,
+    .grpc_status = FD_GRPC_STATUS_OK
+  };
+  fd_bundle_client_grpc_callbacks.rx_end( state->jito, refresh_req_ctx, &ok_hdrs );
   FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_DONE_WAIT );
   FD_TEST( state->jito->auther.access_token_sz==3 && fd_memeq( state->jito->auther.access_token, "AT2", 3UL ) );
 
@@ -1023,7 +1074,8 @@ FD_UNIT_TEST( bundle_client_refresh_token ) {
 }
 
 /* Verify that the client re-authenticates before the refresh token
-   expires */
+   expires, keeping connected status and maintenance active until the
+   old access token expires or is rejected. */
 
 FD_UNIT_TEST( bundle_client_reauth ) {
   test_bundle_env_t env[1];
@@ -1041,8 +1093,7 @@ FD_UNIT_TEST( bundle_client_reauth ) {
   g_clock = t0;
   uchar pb_buf[ 256 ];
   ulong pb_sz = encode_auth_tokens_response( pb_buf, sizeof(pb_buf), t0+(long)3600e9, t0+(long)1800e9 );
-  fd_bundle_client_grpc_callbacks.rx_msg( state->jito, pb_buf, pb_sz, FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthTokens );
-  FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_DONE_WAIT );
+  complete_auth_tokens( state, pb_buf, pb_sz );
 
   /* Re-authenticate halfway to the refresh token's expiry */
   FD_TEST( fd_bundle_client_next_deadline( state->jito, t0 )==t0+(long)900e9 );
@@ -1052,19 +1103,281 @@ FD_UNIT_TEST( bundle_client_reauth ) {
   g_clock = t0+(long)900e9;
   fd_bundle_client_step( state->jito, &charge_busy );
   FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_REQ_CHALLENGE );
+  FD_TEST( fd_bundle_client_status( state->jito )==FD_BUNDLE_STATE_CONNECTED );
+  fd_bundle_client_step( state->jito, &charge_busy );
+  FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_WAIT_CHALLENGE );
+  FD_TEST( fd_bundle_client_status( state->jito )==FD_BUNDLE_STATE_CONNECTED );
+  FD_TEST( grpc_client->stream_cnt==3 );
+  FD_TEST( grpc_client->stream_pool[ 2 ].s.stream_id==grpc_client->stream_ids[ 2 ] );
+  FD_TEST( fd_bundle_client_req_kind( grpc_client->stream_pool[ 2 ].request_ctx )==FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthChallenge );
+  ulong const chal_req_ctx = grpc_client->stream_pool[ 2 ].request_ctx;
+
+  /* The current access token stays in use and maintenance continues
+     while re-authentication is in flight */
+  FD_TEST( state->jito->auther.access_token_sz==3 && fd_memeq( state->jito->auther.access_token, "AT1", 3UL ) );
+  state->jito->builder.valid_until = g_clock-1L;
+  FD_TEST( fd_bundle_client_next_deadline( state->jito, g_clock )==state->jito->builder.valid_until );
+  fd_bundle_client_step( state->jito, &charge_busy );
+  FD_TEST( state->jito->builder.wait==1 );
+  FD_TEST( grpc_client->stream_cnt==4 );
+  fd_grpc_client_stream_release( grpc_client, grpc_client->streams[ 3 ] );
+
+  state->jito->grpc.keepalive->ts_next_tx = g_clock-1L;
+  FD_TEST( fd_bundle_client_next_deadline( state->jito, g_clock )==state->jito->grpc.keepalive->ts_next_tx );
+  fd_bundle_client_step( state->jito, &charge_busy );
+  FD_TEST( state->jito->grpc.keepalive->inflight==1 );
+  state->jito->grpc.keepalive->inflight   = 0;
+  state->jito->grpc.keepalive->ts_next_tx = LONG_MAX;
+
+  /* Challenge retry preserves connected status while old token is valid */
+  fd_grpc_resp_hdrs_t unavail_hdrs = {
+    .h2_status   = 200,
+    .grpc_status = FD_GRPC_STATUS_UNAVAILABLE
+  };
+  fd_bundle_client_grpc_callbacks.rx_end( state->jito, chal_req_ctx, &unavail_hdrs );
+  FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_REQ_CHALLENGE );
+  FD_TEST( state->jito->auther.needs_poll==1 );
+  FD_TEST( fd_bundle_client_status( state->jito )==FD_BUNDLE_STATE_CONNECTED );
+
+  /* Once the old access token expires, status drops to CONNECTING and
+     maintenance pauses until re-authentication completes */
+  g_clock = t0+(long)3600e9;
+  state->jito->auther.state      = FD_BUNDLE_AUTH_STATE_WAIT_CHALLENGE;
+  state->jito->auther.needs_poll = 0;
+  state->jito->grpc.sock.backoff_until     = 0L;
+  state->jito->builder.wait = 0;
+  FD_TEST( fd_bundle_client_status( state->jito )==FD_BUNDLE_STATE_CONNECTING );
+  FD_TEST( fd_bundle_client_next_deadline( state->jito, g_clock )>g_clock );
+  fd_bundle_client_step( state->jito, &charge_busy );
+  FD_TEST( state->jito->builder.wait==0 );
+
+  /* If an app RPC gets UNAUTHENTICATED while reauth is in flight,
+     the old token is invalidated immediately without clobbering the
+     in-flight challenge */
+  g_clock = t0+(long)1000e9;
+  ulong const chal2_req_ctx = fd_bundle_client_req_ctx( FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthChallenge, ++state->jito->auther.req_seq );
+  state->jito->auther.inflight_req_ctx = chal2_req_ctx;
+  FD_TEST( fd_bundle_client_status( state->jito )==FD_BUNDLE_STATE_CONNECTED );
+  fd_grpc_resp_hdrs_t unauth_hdrs = {
+    .h2_status   = 200,
+    .grpc_status = FD_GRPC_STATUS_UNAUTHENTICATED
+  };
+  ulong const token_gen = state->jito->auther.token_gen;
+  fd_bundle_client_grpc_callbacks.rx_end( state->jito, fd_bundle_client_req_ctx( FD_BUNDLE_CLIENT_REQ_Bundle_GetBlockBuilderFeeInfo, token_gen-1UL ), &unauth_hdrs );
+  FD_TEST( state->jito->auther.has_token==1 ); /* rejected token was already replaced */
+  fd_bundle_client_grpc_callbacks.rx_end( state->jito, fd_bundle_client_req_ctx( FD_BUNDLE_CLIENT_REQ_Bundle_GetBlockBuilderFeeInfo, token_gen ), &unauth_hdrs );
+  FD_TEST( state->jito->auther.has_token==0 );
+  FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_WAIT_CHALLENGE );
+  FD_TEST( state->jito->auther.inflight_req_ctx==chal2_req_ctx );
+  FD_TEST( fd_bundle_client_status( state->jito )==FD_BUNDLE_STATE_CONNECTING );
+
+  test_bundle_env_destroy( env );
+}
+
+/* Verify that reauth_at remains active during WAIT_REFRESH and preempts
+   an in-flight refresh before the access token expires. */
+
+FD_UNIT_TEST( bundle_client_reauth_during_refresh ) {
+  test_bundle_env_t env[1];
+  test_bundle_env_create( env, wksp );
+  test_bundle_env_mock_conn( env );
+  fd_bundle_tile_t * const state       = env->state;
+  fd_grpc_client_t * const grpc_client = state->jito->grpc.grpc_client;
+  state->jito->builder.valid_until = LONG_MAX;
+  state->jito->grpc.keepalive->ts_next_tx    = LONG_MAX;
+  int charge_busy = 0;
+
+  /* 4s access token (refresh at +2s), 6s refresh token (reauth at +3s) */
+  long const t0 = (long)1000e9;
+  g_clock = t0;
+  uchar pb_buf[ 256 ];
+  ulong pb_sz = encode_auth_tokens_response( pb_buf, sizeof(pb_buf), t0+(long)4e9, t0+(long)6e9 );
+  complete_auth_tokens( state, pb_buf, pb_sz );
+  FD_TEST( fd_bundle_client_next_deadline( state->jito, t0 )==t0+(long)2e9 );
+
+  /* Start refresh at +2s */
+  g_clock = t0+(long)2e9;
+  fd_bundle_client_step( state->jito, &charge_busy );
+  FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_WAIT_REFRESH );
+  ulong const refresh_req_ctx = state->jito->auther.inflight_req_ctx;
+
+  /* Elapsed refresh_at is suppressed, but reauth_at at +3s stays active */
+  FD_TEST( fd_bundle_client_next_deadline( state->jito, g_clock )==t0+(long)3e9 );
+
+  /* At +3s, re-authentication replaces the refresh, even if there is no
+     stream quota left */
+  grpc_client->conn->peer_settings.max_concurrent_streams = 3U;
+  FD_TEST( fd_grpc_client_request_is_blocked( grpc_client ) );
+  FD_TEST( fd_bundle_client_next_deadline( state->jito, g_clock )==t0+(long)3e9 );
+  g_clock = t0+(long)3e9;
+  fd_bundle_client_step( state->jito, &charge_busy );
+  FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_REQ_CHALLENGE );
+  FD_TEST( fd_bundle_client_status( state->jito )==FD_BUNDLE_STATE_CONNECTED );
   fd_bundle_client_step( state->jito, &charge_busy );
   FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_WAIT_CHALLENGE );
   FD_TEST( grpc_client->stream_cnt==3 );
-  FD_TEST( grpc_client->stream_pool[ 2 ].s.stream_id==grpc_client->stream_ids[ 2 ] );
-  FD_TEST( grpc_client->stream_pool[ 2 ].request_ctx==FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthChallenge );
+  FD_TEST( state->jito->packet_subscription_live==1 );
+  ulong const chal_req_ctx = state->jito->auther.inflight_req_ctx;
+  FD_TEST( fd_bundle_client_req_kind( chal_req_ctx )==FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthChallenge );
 
-  /* The current access token stays in use until a new one arrives */
+  /* Late callbacks from the superseded refresh are ignored */
+  fd_pb_encoder_t enc[1]; fd_pb_encoder_init( enc, pb_buf, sizeof(pb_buf) );
+  encode_auth_token( enc, 1U, "AT_STALE", t0+(long)10e9 );
+  fd_bundle_client_grpc_callbacks.rx_msg( state->jito, pb_buf, fd_pb_encoder_out_sz( enc ), refresh_req_ctx );
+  fd_grpc_resp_hdrs_t ok_hdrs = {
+    .h2_status   = 200,
+    .grpc_status = FD_GRPC_STATUS_OK
+  };
+  fd_bundle_client_grpc_callbacks.rx_end( state->jito, refresh_req_ctx, &ok_hdrs );
+  fd_grpc_resp_hdrs_t http_err_hdrs = { .h2_status = 503 };
+  fd_bundle_client_grpc_callbacks.rx_end( state->jito, refresh_req_ctx, &http_err_hdrs );
+  fd_bundle_client_grpc_callbacks.rx_timeout( state->jito, refresh_req_ctx, FD_GRPC_DEADLINE_RX_END );
+  FD_TEST( state->jito->grpc.defer_reset==0 );
+  FD_TEST( state->jito->auther.has_token==1 );
+  FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_WAIT_CHALLENGE );
+  FD_TEST( state->jito->auther.inflight_req_ctx==chal_req_ctx );
   FD_TEST( state->jito->auther.access_token_sz==3 && fd_memeq( state->jito->auther.access_token, "AT1", 3UL ) );
 
   test_bundle_env_destroy( env );
 }
 
-/* Verify that a refresh rejected by the server re-authenticates */
+/* Verify that a server stream limit that only fits the subscriptions
+   does not prevent token renewal */
+
+FD_UNIT_TEST( bundle_client_refresh_stream_quota ) {
+  test_bundle_env_t env[1];
+  test_bundle_env_create( env, wksp );
+  test_bundle_env_mock_conn( env );
+  fd_bundle_tile_t * const state       = env->state;
+  fd_grpc_client_t * const grpc_client = state->jito->grpc.grpc_client;
+  state->jito->builder.valid_until = LONG_MAX;
+  state->jito->grpc.keepalive->ts_next_tx    = LONG_MAX;
+  int charge_busy = 0;
+
+  long const t0 = (long)1000e9;
+  g_clock = t0;
+  uchar pb_buf[ 256 ];
+  ulong pb_sz = encode_auth_tokens_response( pb_buf, sizeof(pb_buf), t0+(long)3600e9, t0+(long)86400e9 );
+  complete_auth_tokens( state, pb_buf, pb_sz );
+  grpc_client->conn->peer_settings.max_concurrent_streams = 2U;
+  FD_TEST( fd_grpc_client_request_is_blocked( grpc_client ) );
+  FD_TEST( fd_bundle_client_next_deadline( state->jito, t0 )==t0+(long)1800e9 );
+
+  /* A pending builder info request is about to free a stream */
+  g_clock = t0+(long)1800e9;
+  state->jito->builder.wait = 1;
+  FD_TEST( fd_bundle_client_next_deadline( state->jito, g_clock )>g_clock );
+  fd_bundle_client_step( state->jito, &charge_busy );
+  FD_TEST( state->jito->packet_subscription_live==1 );
+  state->jito->builder.wait = 0;
+
+  /* The packet subscription makes room for the refresh */
+  FD_TEST( fd_bundle_client_next_deadline( state->jito, g_clock )==g_clock );
+  fd_bundle_client_step( state->jito, &charge_busy );
+  FD_TEST( state->jito->packet_subscription_live==0 );
+  FD_TEST( state->jito->bundle_subscription_live==1 );
+  FD_TEST( grpc_client->stream_cnt==1 );
+  fd_bundle_client_step( state->jito, &charge_busy );
+  FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_WAIT_REFRESH );
+  FD_TEST( grpc_client->stream_cnt==2 );
+
+  /* Packets are resubscribed once the refresh stream is gone */
+  FD_TEST( fd_grpc_client_request_cancel( grpc_client, state->jito->auther.inflight_req_ctx )==1 );
+  fd_bundle_client_step( state->jito, &charge_busy );
+  fd_bundle_client_step( state->jito, &charge_busy );
+  FD_TEST( state->jito->packet_subscription_wait==1 );
+  FD_TEST( grpc_client->stream_cnt==2 );
+
+  test_bundle_env_destroy( env );
+}
+
+/* Verify that a refresh that times out or fails with an HTTP error does
+   not reset the connection while the access token is usable */
+
+FD_UNIT_TEST( bundle_client_refresh_unanswered ) {
+  test_bundle_env_t env[1];
+  test_bundle_env_create( env, wksp );
+  test_bundle_env_mock_conn( env );
+  fd_bundle_tile_t * const state = env->state;
+  fd_grpc_resp_hdrs_t http_err_hdrs = { .h2_status = 503 };
+
+  for( int timeout=0; timeout<2; timeout++ ) {
+    for( int has_token=1; has_token>=0; has_token-- ) {
+      ulong req_ctx = fd_bundle_client_req_ctx( FD_BUNDLE_CLIENT_REQ_Auth_RefreshAccessToken, ++state->jito->auther.req_seq );
+      state->jito->auther.state             = FD_BUNDLE_AUTH_STATE_WAIT_REFRESH;
+      state->jito->auther.inflight_req_ctx  = req_ctx;
+      state->jito->auther.has_token         = (uint)has_token & 1U;
+      state->jito->auther.access_expires_at = LONG_MAX;
+      state->jito->grpc.defer_reset              = 0;
+      state->jito->grpc.sock.backoff_until            = 0L;
+      if( timeout ) fd_bundle_client_grpc_callbacks.rx_timeout( state->jito, req_ctx, FD_GRPC_DEADLINE_RX_END );
+      else          fd_bundle_client_grpc_callbacks.rx_end( state->jito, req_ctx, &http_err_hdrs );
+      FD_TEST( state->jito->grpc.defer_reset==!has_token );
+      if( has_token ) {
+        FD_TEST( state->jito->auther.has_token==1 );
+        FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_REQ_CHALLENGE );
+        FD_TEST( state->jito->grpc.sock.backoff_until!=0L );
+      }
+    }
+  }
+
+  test_bundle_env_destroy( env );
+}
+
+/* Verify that unusable token responses are rejected without touching the
+   current access token */
+
+FD_UNIT_TEST( bundle_client_tokens_rejected ) {
+  test_bundle_env_t env[1];
+  test_bundle_env_create( env, wksp );
+  test_bundle_env_mock_conn( env );
+  fd_bundle_tile_t * const state = env->state;
+
+  long const t0 = (long)1000e9;
+  g_clock = t0;
+  uchar pb_buf[ 2048 ];
+  ulong pb_sz = encode_auth_tokens_response( pb_buf, sizeof(pb_buf), t0+(long)3600e9, t0+(long)86400e9 );
+  complete_auth_tokens( state, pb_buf, pb_sz );
+
+  char oversz[ sizeof(state->jito->auther.refresh_token)+2UL ];
+  fd_memset( oversz, 'R', sizeof(oversz)-1UL );
+  oversz[ sizeof(oversz)-1UL ] = '\0';
+
+  struct {
+    char const * refresh_token;
+    long         access_expires_at;
+    long         refresh_expires_at;
+  } const cases[] = {
+    { NULL,   t0+(long)3600e9, 0L               }, /* missing */
+    { "",     t0+(long)3600e9, t0+(long)86400e9 }, /* empty */
+    { oversz, t0+(long)3600e9, t0+(long)86400e9 },
+    { "RT2",  t0,              t0+(long)86400e9 }, /* expired access token */
+    { "RT2",  t0+(long)3600e9, t0-(long)1e9     }, /* expired refresh token */
+  };
+  for( ulong i=0UL; i<sizeof(cases)/sizeof(cases[0]); i++ ) {
+    fd_pb_encoder_t enc[1]; fd_pb_encoder_init( enc, pb_buf, sizeof(pb_buf) );
+    encode_auth_token( enc, 1U, "AT2", cases[ i ].access_expires_at );
+    if( cases[ i ].refresh_token ) encode_auth_token( enc, 2U, cases[ i ].refresh_token, cases[ i ].refresh_expires_at );
+
+    ulong req_ctx = fd_bundle_client_req_ctx( FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthTokens, ++state->jito->auther.req_seq );
+    ulong decode_fail_cnt = state->metrics.decode_fail_cnt;
+    state->jito->auther.state            = FD_BUNDLE_AUTH_STATE_WAIT_TOKENS;
+    state->jito->auther.inflight_req_ctx = req_ctx;
+    fd_bundle_client_grpc_callbacks.rx_msg( state->jito, pb_buf, fd_pb_encoder_out_sz( enc ), req_ctx );
+    FD_TEST( state->metrics.decode_fail_cnt==decode_fail_cnt+1UL );
+    FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_REQ_CHALLENGE );
+    FD_TEST( state->jito->auther.has_pending==0 );
+    FD_TEST( fd_bundle_auther_has_token( &state->jito->auther, t0 ) );
+    FD_TEST( state->jito->auther.access_token_sz==3 && fd_memeq( state->jito->auther.access_token, "AT1", 3UL ) );
+  }
+
+  test_bundle_env_destroy( env );
+}
+
+/* Verify that a refresh rejected by the server, ending with UNAVAILABLE
+   after delivering a message, or ending without a response
+   re-authenticates, and that stale refresh completions do not clobber a
+   newer request. */
 
 FD_UNIT_TEST( bundle_client_refresh_failed ) {
   test_bundle_env_t env[1];
@@ -1072,18 +1385,98 @@ FD_UNIT_TEST( bundle_client_refresh_failed ) {
   test_bundle_env_mock_conn( env );
 
   fd_bundle_tile_t * state = env->state;
+  state->jito->builder.valid_until = LONG_MAX;
+  state->jito->grpc.keepalive->ts_next_tx    = LONG_MAX;
+  long const t0 = (long)1000e9;
+  g_clock = t0;
+  uchar pb_buf[ 256 ];
+  ulong pb_sz = encode_auth_tokens_response( pb_buf, sizeof(pb_buf), t0+(long)3600e9, t0+(long)86400e9 );
+  complete_auth_tokens( state, pb_buf, pb_sz );
+
   fd_grpc_resp_hdrs_t hdrs = {
     .h2_status   = 200,
     .grpc_status = FD_GRPC_STATUS_UNAVAILABLE
   };
-  state->jito->auther.state = FD_BUNDLE_AUTH_STATE_WAIT_REFRESH;
-  fd_bundle_client_grpc_callbacks.rx_end( state->jito, FD_BUNDLE_CLIENT_REQ_Auth_RefreshAccessToken, &hdrs );
+  ulong const req1 = fd_bundle_client_req_ctx( FD_BUNDLE_CLIENT_REQ_Auth_RefreshAccessToken, ++state->jito->auther.req_seq );
+  state->jito->auther.state            = FD_BUNDLE_AUTH_STATE_WAIT_REFRESH;
+  state->jito->auther.inflight_req_ctx = req1;
+  state->jito->auther.has_pending      = 0;
+  fd_bundle_client_grpc_callbacks.rx_end( state->jito, req1, &hdrs );
   FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_REQ_CHALLENGE );
   FD_TEST( state->jito->auther.needs_poll==1 );
+  FD_TEST( state->jito->auther.has_token==1 );
   FD_TEST( state->jito->grpc.defer_reset==0 );
+
+  /* Message followed by UNAVAILABLE trailers must discard the new token
+     and leave the previous active token intact */
+  ulong const req2 = fd_bundle_client_req_ctx( FD_BUNDLE_CLIENT_REQ_Auth_RefreshAccessToken, ++state->jito->auther.req_seq );
+  state->jito->auther.state            = FD_BUNDLE_AUTH_STATE_WAIT_REFRESH;
+  state->jito->auther.needs_poll       = 0;
+  state->jito->auther.inflight_req_ctx = req2;
+  state->jito->auther.has_pending      = 0;
+  fd_pb_encoder_t enc[1]; fd_pb_encoder_init( enc, pb_buf, sizeof(pb_buf) );
+  encode_auth_token( enc, 1U, "AT_BAD", t0+(long)7200e9 );
+  fd_bundle_client_grpc_callbacks.rx_msg( state->jito, pb_buf, fd_pb_encoder_out_sz( enc ), req2 );
+  FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_WAIT_REFRESH );
+  FD_TEST( state->jito->auther.has_pending==1 );
+  FD_TEST( state->jito->auther.access_token_sz==3 && fd_memeq( state->jito->auther.access_token, "AT1", 3UL ) );
+  fd_bundle_client_grpc_callbacks.rx_end( state->jito, req2, &hdrs );
+  FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_REQ_CHALLENGE );
+  FD_TEST( state->jito->auther.needs_poll==1 );
+  FD_TEST( state->jito->auther.has_pending==0 );
+  FD_TEST( state->jito->auther.access_token_sz==3 && fd_memeq( state->jito->auther.access_token, "AT1", 3UL ) );
+
+  /* Empty OK response must not leave the auther stuck in WAIT_REFRESH */
+  fd_grpc_resp_hdrs_t ok_hdrs = {
+    .h2_status   = 200,
+    .grpc_status = FD_GRPC_STATUS_OK
+  };
+  ulong const req3 = fd_bundle_client_req_ctx( FD_BUNDLE_CLIENT_REQ_Auth_RefreshAccessToken, ++state->jito->auther.req_seq );
+  state->jito->auther.state            = FD_BUNDLE_AUTH_STATE_WAIT_REFRESH;
+  state->jito->auther.needs_poll       = 0;
+  state->jito->auther.inflight_req_ctx = req3;
+  state->jito->auther.has_pending      = 0;
+  fd_bundle_client_grpc_callbacks.rx_end( state->jito, req3, &ok_hdrs );
+  FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_REQ_CHALLENGE );
+  FD_TEST( state->jito->auther.needs_poll==1 );
+
+  /* Late OK trailers from an earlier refresh must not reset a newer
+     in-flight refresh */
+  ulong const req4 = fd_bundle_client_req_ctx( FD_BUNDLE_CLIENT_REQ_Auth_RefreshAccessToken, ++state->jito->auther.req_seq );
+  state->jito->auther.state            = FD_BUNDLE_AUTH_STATE_WAIT_REFRESH;
+  state->jito->auther.needs_poll       = 0;
+  state->jito->auther.inflight_req_ctx = req4;
+  state->jito->auther.has_pending      = 0;
+  fd_bundle_client_grpc_callbacks.rx_end( state->jito, req3, &ok_hdrs );
+  FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_WAIT_REFRESH );
+  FD_TEST( state->jito->auther.inflight_req_ctx==req4 );
+  FD_TEST( state->jito->auther.needs_poll==0 );
+
+  /* Stale refresh error (including UNAUTHENTICATED) must not clobber
+     an in-flight challenge or invalidate the active token */
+  ulong const chal_req = fd_bundle_client_req_ctx( FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthChallenge, ++state->jito->auther.req_seq );
+  state->jito->auther.state            = FD_BUNDLE_AUTH_STATE_WAIT_CHALLENGE;
+  state->jito->auther.inflight_req_ctx = chal_req;
+  state->jito->auther.needs_poll       = 0;
+  fd_bundle_client_grpc_callbacks.rx_end( state->jito, req4, &hdrs );
+  FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_WAIT_CHALLENGE );
+  FD_TEST( state->jito->auther.inflight_req_ctx==chal_req );
+  FD_TEST( state->jito->auther.needs_poll==0 );
+  FD_TEST( state->jito->auther.has_token==1 );
+
+  fd_grpc_resp_hdrs_t unauth_hdrs = {
+    .h2_status   = 200,
+    .grpc_status = FD_GRPC_STATUS_UNAUTHENTICATED
+  };
+  fd_bundle_client_grpc_callbacks.rx_end( state->jito, req4, &unauth_hdrs );
+  FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_WAIT_CHALLENGE );
+  FD_TEST( state->jito->auther.inflight_req_ctx==chal_req );
+  FD_TEST( state->jito->auther.needs_poll==0 );
+  FD_TEST( state->jito->auther.has_token==1 );
 
   test_bundle_env_destroy( env );
 }
+
 typedef struct {
   uchar const * payload;
   ulong         payload_sz;
@@ -1425,32 +1818,38 @@ FD_UNIT_TEST( request_failed_clears_wait ) {
   /* GetBlockBuilderFeeInfo: builder_info_wait should be cleared */
   state->jito->builder.wait = 1;
   state->jito->auther.state      = FD_BUNDLE_AUTH_STATE_DONE_WAIT;
+  state->jito->auther.has_token  = 1;
   state->jito->grpc.defer_reset       = 0;
   fd_bundle_client_grpc_callbacks.rx_end( state->jito, FD_BUNDLE_CLIENT_REQ_Bundle_GetBlockBuilderFeeInfo, &hdrs );
   FD_TEST( state->jito->builder.wait==0 );
   FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_REQ_CHALLENGE );
+  FD_TEST( state->jito->auther.has_token==0 );
   FD_TEST( state->jito->grpc.defer_reset==1 );
 
   /* SubscribePackets: packet_subscription_wait should be cleared */
   state->jito->packet_subscription_wait = 1;
   state->jito->packet_subscription_live = 1;
   state->jito->auther.state             = FD_BUNDLE_AUTH_STATE_DONE_WAIT;
+  state->jito->auther.has_token         = 1;
   state->jito->grpc.defer_reset              = 0;
   fd_bundle_client_grpc_callbacks.rx_end( state->jito, FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets, &hdrs );
   FD_TEST( state->jito->packet_subscription_wait==0 );
   FD_TEST( state->jito->packet_subscription_live==0 );
   FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_REQ_CHALLENGE );
+  FD_TEST( state->jito->auther.has_token==0 );
   FD_TEST( state->jito->grpc.defer_reset==1 );
 
   /* SubscribeBundles: bundle_subscription_wait should be cleared */
   state->jito->bundle_subscription_wait = 1;
   state->jito->bundle_subscription_live = 1;
   state->jito->auther.state             = FD_BUNDLE_AUTH_STATE_DONE_WAIT;
+  state->jito->auther.has_token         = 1;
   state->jito->grpc.defer_reset              = 0;
   fd_bundle_client_grpc_callbacks.rx_end( state->jito, FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles, &hdrs );
   FD_TEST( state->jito->bundle_subscription_wait==0 );
   FD_TEST( state->jito->bundle_subscription_live==0 );
   FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_REQ_CHALLENGE );
+  FD_TEST( state->jito->auther.has_token==0 );
   FD_TEST( state->jito->grpc.defer_reset==1 );
 
   test_bundle_env_destroy( env );
