@@ -206,63 +206,56 @@ fd_solfuzz_pb_instr_ctx_create( fd_solfuzz_runner_t *                runner,
   }
 
   /* Load in executable accounts */
-  for( ulong i=0UL; i<test_ctx->accounts_count; i++ ) {
-    fd_exec_test_acct_state_t const * prog  = &test_ctx->accounts[i];
-    fd_pubkey_t const *               owner = fd_type_pun_const( prog->owner );
-
-    if( !fd_executor_pubkey_is_bpf_loader( owner ) ) {
+  for( ulong i=0UL; i<txn_out->accounts.cnt; i++ ) {
+    fd_acc_t const * acc = txn_out->accounts.account[ i ];
+    if( FD_LIKELY( memcmp( acc->owner, fd_solana_bpf_loader_upgradeable_program_id.key, sizeof(fd_pubkey_t) ) ) ) {
       continue;
     }
 
-    if( FD_UNLIKELY( !memcmp( owner, fd_solana_bpf_loader_upgradeable_program_id.key, sizeof(fd_pubkey_t) ) ) ) {
-      fd_pb_bytes_array_t const * prog_data = fd_solfuzz_acct_data( prog );
-      if( FD_UNLIKELY( !prog_data ) ) continue;
-
-      fd_bpf_state_t program_loader_state[1];
-      int err = fd_bpf_loader_program_get_state2( prog_data->bytes, prog_data->size, program_loader_state );
-      if( FD_UNLIKELY( err!=FD_EXECUTOR_INSTR_SUCCESS ) ) {
-        continue;
-      }
-
-      if( program_loader_state->discriminant!=FD_BPF_STATE_PROGRAM ) {
-        continue;
-      }
-
-      fd_pubkey_t * programdata_acc = &program_loader_state->inner.program.programdata_address;
-
-      fd_exec_test_acct_state_t const * pd = NULL;
-      for( ulong j=0UL; j<test_ctx->accounts_count; j++ ) {
-        if( !memcmp( test_ctx->accounts[j].address, programdata_acc, sizeof(fd_pubkey_t) ) ) {
-          pd = &test_ctx->accounts[j];
-          break;
-        }
-      }
-      fd_pb_bytes_array_t const * pd_data = pd ? fd_solfuzz_acct_data( pd ) : NULL;
-      if( FD_UNLIKELY( pd==NULL || !pd_data ) ) {
-        continue;
-      }
-
-      FD_TEST( txn_out->accounts.executable_cnt < MAX_TX_ACCOUNT_LOCKS );
-      fd_acc_t * exe = txn_out->accounts.executable[ txn_out->accounts.executable_cnt ];
-      memcpy( exe->pubkey, programdata_acc->key, 32 );
-      memcpy( exe->owner,  pd->owner, sizeof(fd_pubkey_t) );
-      /* Agave loads a program into its ProgramCache from the
-         programdata bytes independently of the on-chain lamports
-         snapshot.  An instruction fixture may capture a programdata
-         account with zero lamports (a real 0-lamport account would
-         otherwise have all its other fields cleared between
-         transactions), and still expect the program to execute.  The
-         runtime treats an executable account as "deployed" only when it
-         exists, so present the programdata as existing whenever it
-         carries program data.  This executable account is read-only on
-         the invoke path and its lamports are never consumed, only used
-         as an existence gate. */
-      exe->lamports   = ( !pd->lamports && pd_data->size ) ? 1UL : pd->lamports;
-      exe->executable = pd->executable;
-      exe->data_len   = pd_data->size;
-      exe->data       = (uchar *)pd_data->bytes;
-      txn_out->accounts.executable_cnt++;
+    fd_bpf_state_t program_loader_state[1];
+    int err = fd_bpf_loader_program_get_state( acc, program_loader_state );
+    if( FD_UNLIKELY( err!=FD_EXECUTOR_INSTR_SUCCESS ) ) {
+      continue;
     }
+
+    if( program_loader_state->discriminant!=FD_BPF_STATE_PROGRAM ) {
+      continue;
+    }
+
+    fd_pubkey_t const * programdata_acc = &program_loader_state->inner.program.programdata_address;
+
+    fd_exec_test_acct_state_t const * pd = NULL;
+    for( ulong j=0UL; j<test_ctx->accounts_count; j++ ) {
+      if( !memcmp( test_ctx->accounts[j].address, programdata_acc, sizeof(fd_pubkey_t) ) ) {
+        if( !account_in_message[j] ) pd = &test_ctx->accounts[j];
+        break;
+      }
+    }
+    fd_pb_bytes_array_t const * pd_data = pd ? fd_solfuzz_acct_data( pd ) : NULL;
+    if( FD_UNLIKELY( pd==NULL || !pd_data ) ) {
+      continue;
+    }
+
+    FD_TEST( txn_out->accounts.executable_cnt < MAX_TX_ACCOUNT_LOCKS );
+    fd_acc_t * exe = txn_out->accounts.executable[ txn_out->accounts.executable_cnt ];
+    memcpy( exe->pubkey, programdata_acc->key, 32 );
+    memcpy( exe->owner,  pd->owner, sizeof(fd_pubkey_t) );
+    /* Agave loads a program into its ProgramCache from the
+       programdata bytes independently of the on-chain lamports
+       snapshot.  An instruction fixture may capture a programdata
+       account with zero lamports (a real 0-lamport account would
+       otherwise have all its other fields cleared between
+       transactions), and still expect the program to execute.  The
+       runtime treats an executable account as "deployed" only when it
+       exists, so present the programdata as existing whenever it
+       carries program data.  This executable account is read-only on
+       the invoke path and its lamports are never consumed, only used
+       as an existence gate. */
+    exe->lamports   = ( !pd->lamports && pd_data->size ) ? 1UL : pd->lamports;
+    exe->executable = pd->executable;
+    exe->data_len   = pd_data->size;
+    exe->data       = (uchar *)pd_data->bytes;
+    txn_out->accounts.executable_cnt++;
   }
 
   /* Load instruction accounts */
