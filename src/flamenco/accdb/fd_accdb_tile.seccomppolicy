@@ -26,6 +26,12 @@ fsync: (eq (arg 0) logfile_fd)
 # data that is not in the hot cache.
 pread64: (eq (arg 0) accounts_fd)
 
+# accounts database: read record headers
+#
+# With a location table ([accounts] index_cache_size_gib), rooting and
+# index cache upkeep read account record headers from the accounts file.
+preadv2: (eq (arg 0) accounts_fd)
+
 # accdb: write to the accounts database
 #
 # Users of the accounts database may need to write data to persistent
