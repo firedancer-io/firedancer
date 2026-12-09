@@ -23,7 +23,7 @@
 // https://github.com/anza-xyz/agave/blob/v2.0.1/sdk/program/src/vote/state/mod.rs#L51
 #define VOTE_CREDITS_MAXIMUM_PER_SLOT_OLD 8
 
-// https://github.com/anza-xyz/agave/blob/v2.0.1/sdk/program/src/clock.rs#L147
+// https://github.com/anza-xyz/solana-sdk/blob/clock%40v4.0.0/clock/src/lib.rs#L171
 #define SLOT_MAX ULONG_MAX
 
 #define ACCOUNTS_MAX 4 /* Vote instructions take in at most 4 accounts */
@@ -42,7 +42,7 @@
    account. Non-V5 accounts are not automatically upgraded, because V5
    accounts require the location to be set.
 
-   https://github.com/anza-xyz/agave/blob/v4.1.0-alpha.0/programs/vote/src/vote_state/mod.rs#L45-L77 */
+   https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L34-L53 */
 static int
 get_vote_state_handler_checked( fd_borrowed_account_t const * vote_account,
                                 int                           target_version,
@@ -66,7 +66,7 @@ get_vote_state_handler_checked( fd_borrowed_account_t const * vote_account,
   return FD_EXECUTOR_INSTR_SUCCESS;
 }
 
-/* https://github.com/anza-xyz/agave/blob/v4.1.0-alpha.0/programs/vote/src/vote_state/handler.rs#L379-L393 */
+/* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/handler.rs#L432-L445 */
 static int
 check_vote_account_length( fd_borrowed_account_t const * vote_account,
                            int                           target_version ) {
@@ -78,7 +78,7 @@ check_vote_account_length( fd_borrowed_account_t const * vote_account,
   return FD_EXECUTOR_INSTR_SUCCESS;
 }
 
-/* https://github.com/anza-xyz/agave/blob/v4.1.0-alpha.0/programs/vote/src/vote_state/handler.rs#L327-L342 */
+/* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/handler.rs#L381-L395 */
 static int
 init_vote_account_state( fd_exec_instr_ctx_t *         ctx,
                          fd_borrowed_account_t *       vote_account,
@@ -91,7 +91,7 @@ init_vote_account_state( fd_exec_instr_ctx_t *         ctx,
   return fd_vote_state_v4_set_vote_account_state( ctx, vote_account, versioned );
 }
 
-/* https://github.com/anza-xyz/agave/blob/v4.1.0-alpha.0/programs/vote/src/vote_state/handler.rs#L344-L362 */
+/* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/handler.rs#L397-L417 */
 static int
 init_vote_account_state_v2( fd_exec_instr_ctx_t *         ctx,
                             fd_borrowed_account_t *       vote_account,
@@ -118,7 +118,7 @@ fd_bls12_381_proof_of_possession_verify( uchar const msg[],
                "Rebuild with a MACHINE config that enables config/extra/with-blst.mk" ));
 }
 
-/* https://github.com/anza-xyz/agave/blob/v4.0.0-alpha.0/programs/vote/src/vote_state/mod.rs#L1059-L1108 */
+/* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L1015-L1058 */
 #define FD_VOTE_BLS_MSG_SZ ( 9 + 32 + 48 )
 static int
 fd_vote_verify_bls_proof_of_possession( fd_exec_instr_ctx_t * ctx,
@@ -147,7 +147,7 @@ fd_vote_verify_bls_proof_of_possession( fd_exec_instr_ctx_t * ctx,
 }
 #undef FD_VOTE_BLS_MSG_SZ
 
-/* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L716-L759 */
+/* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L692-L773 */
 static int
 authorize( fd_exec_instr_ctx_t *         ctx,
            fd_borrowed_account_t *       vote_account,
@@ -160,36 +160,36 @@ authorize( fd_exec_instr_ctx_t *         ctx,
            int                           is_vote_authorize_with_bls_enabled ) {
   fd_vote_state_versioned_t * vote_state_versioned = &ctx->runtime->vote_program.authorize.vote_state;
 
-  /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L724-L727 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L705 */
   int rc = get_vote_state_handler_checked( vote_account, target_version, 0, vote_state_versioned );
   if( FD_UNLIKELY( rc ) ) return rc;
 
-  /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L729-L756 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L707-L770 */
   switch( vote_authorize->discriminant ) {
 
-    /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L730-L750 */
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L708-L732 */
     case fd_vote_authorize_enum_voter: {
 
-      /* https://github.com/anza-xyz/agave/blob/v4.0.0-alpha.0/programs/vote/src/vote_state/mod.rs#L741-L743 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L709-L711 */
       if( FD_UNLIKELY( is_vote_authorize_with_bls_enabled && fd_vsv_has_bls_pubkey( vote_state_versioned ) ) ) {
         return FD_EXECUTOR_INSTR_ERR_INVALID_INSTR_DATA;
       }
 
-      /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L731-L732 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L712-L713 */
       int authorized_withdrawer_signer = !fd_vote_verify_authorized_signer(
           fd_vsv_get_authorized_withdrawer( vote_state_versioned ),
           signers,
           signers_cnt
       );
 
-      /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L737-L740 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L718-L721 */
       ulong target_epoch;
       rc = fd_ulong_checked_add( clock->leader_schedule_epoch, 1UL, &target_epoch );
       if( FD_UNLIKELY( rc!=FD_EXECUTOR_INSTR_SUCCESS ) ) {
         return FD_EXECUTOR_INSTR_ERR_INVALID_ACC_DATA;
       }
 
-      /* https://github.com/anza-xyz/agave/blob/v4.0.0-alpha.0/programs/vote/src/vote_state/mod.rs#L747 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L715 */
       rc = fd_vsv_set_new_authorized_voter(
           ctx,
           vote_state_versioned,
@@ -205,7 +205,7 @@ authorize( fd_exec_instr_ctx_t *         ctx,
       break;
     }
 
-    /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L751-L756 */
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L733-L737 */
     case fd_vote_authorize_enum_withdrawer: {
       rc = fd_vote_verify_authorized_signer(
           fd_vsv_get_authorized_withdrawer( vote_state_versioned ),
@@ -217,21 +217,21 @@ authorize( fd_exec_instr_ctx_t *         ctx,
       break;
     }
 
-    /* https://github.com/anza-xyz/agave/blob/v4.0.0-alpha.0/programs/vote/src/vote_state/mod.rs#L770 */
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L738 */
     case fd_vote_authorize_enum_voter_with_bls: {
-      /* https://github.com/anza-xyz/agave/blob/v4.0.0-alpha.0/programs/vote/src/vote_state/mod.rs#L771-L773 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L739-L741 */
       if( FD_UNLIKELY( !is_vote_authorize_with_bls_enabled ) ) {
         return FD_EXECUTOR_INSTR_ERR_INVALID_INSTR_DATA;
       }
 
-      /* https://github.com/anza-xyz/agave/blob/v4.0.0-alpha.0/programs/vote/src/vote_state/mod.rs#L774-L775 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L742-L743 */
       int authorized_withdrawer_signer = !fd_vote_verify_authorized_signer(
           fd_vsv_get_authorized_withdrawer( vote_state_versioned ),
           signers,
           signers_cnt
       );
 
-      /* https://github.com/anza-xyz/agave/blob/v4.0.0-alpha.0/programs/vote/src/vote_state/mod.rs#L777-L782 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L745-L750 */
       rc = fd_vote_verify_bls_proof_of_possession(
         ctx,
         vote_account->acc->pubkey,
@@ -242,14 +242,14 @@ authorize( fd_exec_instr_ctx_t *         ctx,
         return rc;
       }
 
-      /* https://github.com/anza-xyz/agave/blob/v4.0.0-alpha.0/programs/vote/src/vote_state/mod.rs#L787-L790 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L755-L758 */
       ulong target_epoch;
       rc = fd_ulong_checked_add( clock->leader_schedule_epoch, 1UL, &target_epoch );
       if( FD_UNLIKELY( rc!=FD_EXECUTOR_INSTR_SUCCESS ) ) {
         return FD_EXECUTOR_INSTR_ERR_INVALID_ACC_DATA;
       }
 
-      /* https://github.com/anza-xyz/agave/blob/v4.0.0-alpha.0/programs/vote/src/vote_state/mod.rs#L784 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L752 */
       rc = fd_vsv_set_new_authorized_voter(
           ctx,
           vote_state_versioned,
@@ -270,11 +270,11 @@ authorize( fd_exec_instr_ctx_t *         ctx,
       FD_LOG_CRIT(( "unsupported vote_authorize discriminant: %u", vote_authorize->discriminant ));
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L758 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L772 */
   return fd_vsv_set_vote_account_state( ctx, vote_account, vote_state_versioned );
 }
 
-/* https://github.com/anza-xyz/agave/blob/v4.0.0-alpha.0/programs/vote/src/vote_state/mod.rs#L808-L835 */
+/* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L776-L800 */
 static int
 update_validator_identity( fd_exec_instr_ctx_t *   ctx,
                            int                     target_version,
@@ -285,11 +285,11 @@ update_validator_identity( fd_exec_instr_ctx_t *   ctx,
                            int                     custom_commission_collector_enabled ) {
   fd_vote_state_versioned_t * vote_state_versioned = &ctx->runtime->vote_program.update_validator_identity.vote_state;
 
-  /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L768-L771 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L783 */
   int rc = get_vote_state_handler_checked( vote_account, target_version, 0, vote_state_versioned );
   if( FD_UNLIKELY( rc ) ) return rc;
 
-  /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L774 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L786 */
   rc = fd_vote_verify_authorized_signer(
       fd_vsv_get_authorized_withdrawer( vote_state_versioned ),
       signers,
@@ -297,25 +297,25 @@ update_validator_identity( fd_exec_instr_ctx_t *   ctx,
   );
   if( FD_UNLIKELY( rc ) ) return rc;
 
-  /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L777 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L789 */
   rc = fd_vote_verify_authorized_signer( node_pubkey, signers, signers_cnt );
   if( FD_UNLIKELY( rc ) ) return rc;
 
-  /* https://github.com/anza-xyz/agave/blob/v4.0.0-alpha.0/programs/vote/src/vote_state/mod.rs#L826 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L791 */
   fd_vsv_set_node_pubkey( vote_state_versioned, node_pubkey );
 
   /* Before SIMD-0232, block_revenue_collector is always synced with node_pubkey.
      After SIMD-0232, the collector can be set independently.
-     https://github.com/anza-xyz/agave/blob/v4.0.0-alpha.0/programs/vote/src/vote_state/mod.rs#L828-L832 */
+     https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L793-L797 */
   if( !custom_commission_collector_enabled ) {
     fd_vsv_set_block_revenue_collector( vote_state_versioned, node_pubkey );
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v4.0.0-alpha.0/programs/vote/src/vote_state/mod.rs#L834 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L799 */
   return fd_vsv_set_vote_account_state( ctx, vote_account, vote_state_versioned );
 }
 
-// https://github.com/anza-xyz/agave/blob/v2.0.1/programs/vote/src/vote_state/mod.rs#L971
+// https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L990
 static int
 is_commission_update_allowed( ulong slot, fd_epoch_schedule_t const * epoch_schedule ) {
   if( FD_LIKELY( epoch_schedule->slots_per_epoch > 0UL ) ) {
@@ -327,7 +327,7 @@ is_commission_update_allowed( ulong slot, fd_epoch_schedule_t const * epoch_sche
   }
 }
 
-/* https://github.com/anza-xyz/agave/blob/v4.0.0-alpha.0/programs/vote/src/vote_state/mod.rs#L838-L869 */
+/* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L803-L818 */
 static int
 update_commission( fd_exec_instr_ctx_t *         ctx,
                    int                           target_version,
@@ -338,7 +338,7 @@ update_commission( fd_exec_instr_ctx_t *         ctx,
                    fd_epoch_schedule_t const *   epoch_schedule,
                    fd_sol_sysvar_clock_t const * clock,
                    int                           disable_commission_update_rule ) {
-  /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L796-L799 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L809 */
   int rc         = 0;
   int get_vsv_rc = get_vote_state_handler_checked(
       vote_account,
@@ -361,10 +361,10 @@ update_commission( fd_exec_instr_ctx_t *         ctx,
     return FD_EXECUTOR_INSTR_ERR_CUSTOM_ERR;
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L810 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L810 */
   if( FD_UNLIKELY( get_vsv_rc ) ) return get_vsv_rc;
 
-  /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L813 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L813 */
   rc = fd_vote_verify_authorized_signer(
       fd_vsv_get_authorized_withdrawer( vote_state_versioned ),
       signers,
@@ -372,14 +372,14 @@ update_commission( fd_exec_instr_ctx_t *         ctx,
   );
   if( FD_UNLIKELY( rc ) ) return rc;
 
-  /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L815 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L815 */
   fd_vsv_set_commission( vote_state_versioned, commission, clock->epoch );
 
-  /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L817 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L817 */
   return fd_vsv_set_vote_account_state( ctx, vote_account, vote_state_versioned );
 }
 
-/* https://github.com/anza-xyz/agave/blob/v4.0.0-beta.6/programs/vote/src/vote_state/mod.rs#L871-L906 */
+/* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L820-L852 */
 static int
 update_commission_bps( fd_exec_instr_ctx_t *                    ctx,
                        fd_borrowed_account_t *                  vote_account,
@@ -390,16 +390,16 @@ update_commission_bps( fd_exec_instr_ctx_t *                    ctx,
                        int                                      block_revenue_sharing ) {
   fd_vote_state_versioned_t * vote_state_versioned = &ctx->runtime->vote_program.update_commission_bps.vote_state;
 
-  /* https://github.com/anza-xyz/agave/blob/v4.0.0-beta.6/programs/vote/src/vote_state/mod.rs#L882-L884 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L831-L833 */
   if( FD_UNLIKELY( args->kind.discriminant==fd_commission_kind_enum_block_revenue && !block_revenue_sharing ) ) {
     return FD_EXECUTOR_INSTR_ERR_INVALID_INSTR_DATA;
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v4.0.0-beta.6/programs/vote/src/vote_state/mod.rs#L886-L889 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L835 */
   int rc = get_vote_state_handler_checked( vote_account, target_version, false, vote_state_versioned );
   if( FD_UNLIKELY( rc ) ) return rc;
 
-  /* https://github.com/anza-xyz/agave/blob/v4.0.0-beta.6/programs/vote/src/vote_state/mod.rs#L894 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L840 */
   rc = fd_vote_verify_authorized_signer(
     fd_vsv_get_authorized_withdrawer( vote_state_versioned ),
     signers,
@@ -415,7 +415,7 @@ update_commission_bps( fd_exec_instr_ctx_t *                    ctx,
     current_epoch = clock->epoch;
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v4.0.0-beta.6/programs/vote/src/vote_state/mod.rs#L896-L903 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L842-L849 */
   switch( args->kind.discriminant ) {
     case fd_commission_kind_enum_inflation_rewards: {
       fd_vsv_set_inflation_rewards_commission_bps( vote_state_versioned, args->commission_bps, current_epoch );
@@ -436,7 +436,7 @@ update_commission_bps( fd_exec_instr_ctx_t *                    ctx,
 /* Updates the vote account's commission collector (SIMD-0232).
    collector_account==NULL means the collector is the vote account
    itself, which is exempt from the collector constraints.
-   https://github.com/anza-xyz/agave/blob/v4.2.0-beta.2/programs/vote/src/vote_state/mod.rs#L907-L935 */
+   https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L897-L931 */
 static int
 update_commission_collector( fd_exec_instr_ctx_t *         ctx,
                              fd_borrowed_account_t *       vote_account,
@@ -448,11 +448,11 @@ update_commission_collector( fd_exec_instr_ctx_t *         ctx,
                              fd_rent_t const *             rent ) {
   fd_vote_state_versioned_t * vote_state_versioned = &ctx->runtime->vote_program.update_commission_collector.vote_state;
 
-  /* https://github.com/anza-xyz/agave/blob/v4.2.0-beta.2/programs/vote/src/vote_state/mod.rs#L916 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L909 */
   int rc = get_vote_state_handler_checked( vote_account, target_version, 0, vote_state_versioned );
   if( FD_UNLIKELY( rc ) ) return rc;
 
-  /* https://github.com/anza-xyz/agave/blob/v4.2.0-beta.2/programs/vote/src/vote_state/mod.rs#L918-L919 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L911-L912 */
   rc = fd_vote_verify_authorized_signer(
       fd_vsv_get_authorized_withdrawer( vote_state_versioned ),
       signers,
@@ -462,7 +462,7 @@ update_commission_collector( fd_exec_instr_ctx_t *         ctx,
 
   /* An external collector must be system program owned, rent-exempt,
      and not reserved (checked via the writable flag).
-     https://github.com/anza-xyz/agave/blob/v4.2.0-beta.2/programs/vote/src/vote_state/mod.rs#L866-L905 */
+     https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L854-L895 */
   fd_pubkey_t const * new_collector_key;
   if( !collector_account ) {
     new_collector_key = (fd_pubkey_t const *)vote_account->acc->pubkey;
@@ -483,7 +483,7 @@ update_commission_collector( fd_exec_instr_ctx_t *         ctx,
     new_collector_key = (fd_pubkey_t const *)collector_account->acc->pubkey;
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v4.2.0-beta.2/programs/vote/src/vote_state/mod.rs#L923-L930 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L921-L928 */
   switch( kind->discriminant ) {
     case fd_commission_kind_enum_inflation_rewards: {
       fd_vsv_set_inflation_rewards_collector( vote_state_versioned, new_collector_key );
@@ -498,7 +498,7 @@ update_commission_collector( fd_exec_instr_ctx_t *         ctx,
     }
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v4.2.0-beta.2/programs/vote/src/vote_state/mod.rs#L934 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L930 */
   return fd_vsv_set_vote_account_state( ctx, vote_account, vote_state_versioned );
 }
 
@@ -545,7 +545,7 @@ update_location( fd_exec_instr_ctx_t *           ctx,
   return fd_vsv_set_vote_account_state( ctx, vote_account, versioned );
 }
 
-/* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L848C8-L903 */
+/* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L1061-L1127 */
 static int
 withdraw( fd_exec_instr_ctx_t *         ctx,
           fd_borrowed_account_t *       vote_account,
@@ -560,11 +560,11 @@ withdraw( fd_exec_instr_ctx_t *         ctx,
   fd_vote_state_versioned_t * versioned = &ctx->runtime->vote_program.withdraw.vote_state;
   *deinitialized = 0;
 
-  /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L860-L863 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L1073 */
   int rc = get_vote_state_handler_checked( vote_account, target_version, 0, versioned );
   if( FD_UNLIKELY( rc ) ) return rc;
 
-  /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L865 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L1075 */
   rc = fd_vote_verify_authorized_signer(
       fd_vsv_get_authorized_withdrawer( versioned ),
       signers,
@@ -573,25 +573,25 @@ withdraw( fd_exec_instr_ctx_t *         ctx,
   if( FD_UNLIKELY( rc ) ) return rc;
 
   /* Always zero until SIMD-0123 is activated.
-     https://github.com/anza-xyz/agave/blob/v4.0.0-alpha.0/programs/vote/src/vote_state/mod.rs#L1136 */
+     https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L1083 */
   ulong pending_delegator_rewards = fd_vsv_get_pending_delegator_rewards( versioned );
 
-  /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L867-L870 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L1077-L1080 */
   ulong vote_account_lamports = fd_borrowed_account_get_lamports( vote_account );
   if( FD_UNLIKELY( lamports>vote_account_lamports ) ) {
     return FD_EXECUTOR_INSTR_ERR_INSUFFICIENT_FUNDS;
   }
   ulong remaining_balance = vote_account_lamports-lamports;
 
-  /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L872-L896 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L1085-L1120 */
   if( FD_UNLIKELY( remaining_balance==0UL ) ) {
     /* SIMD-0123: vote account cannot be closed if pending_delegator_rewards > 0.
-       https://github.com/anza-xyz/agave/blob/v4.0.0-alpha.0/programs/vote/src/vote_state/mod.rs#L1139-L1143 */
+       https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L1086-L1090 */
     if( FD_UNLIKELY( pending_delegator_rewards > 0 ) ) {
       return FD_EXECUTOR_INSTR_ERR_INSUFFICIENT_FUNDS;
     }
 
-    /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L873-L883 */
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L1092-L1102 */
     fd_vote_epoch_credits_t const * last_epoch_credits = fd_vsv_get_last_epoch_credits( versioned );
     ulong                           last_epoch_with_credits;
     int                             reject_active_vote_account_close = 0;
@@ -601,7 +601,7 @@ withdraw( fd_exec_instr_ctx_t *         ctx,
       reject_active_vote_account_close = fd_ulong_sat_sub( current_epoch, last_epoch_with_credits )<2UL;
     }
 
-    /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L885-L890 */
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L1104-L1109 */
     if( FD_UNLIKELY( reject_active_vote_account_close ) ) {
       ctx->txn_out->err.custom_err = FD_VOTE_ERR_ACTIVE_VOTE_ACCOUNT_CLOSE;
       return FD_EXECUTOR_INSTR_ERR_CUSTOM_ERR;
@@ -615,12 +615,12 @@ withdraw( fd_exec_instr_ctx_t *         ctx,
       *deinitialized = 1;
     }
   } else {
-    /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L892-L895 */
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L1113-L1119 */
     ulong min_rent_exempt_balance = fd_rent_exempt_minimum_balance( rent_sysvar, fd_borrowed_account_get_data_len( vote_account ) );
 
     /* SIMD-0123: withdrawable balance when pending_delegator_rewards > 0
        is lamports - pending_delegator_rewards - rent_exempt_minimum.
-       https://github.com/anza-xyz/agave/blob/v4.0.0-alpha.0/programs/vote/src/vote_state/mod.rs#L1164-L1169 */
+       https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L1111-L1116 */
     ulong min_balance;
     if( FD_UNLIKELY( fd_ulong_checked_add( min_rent_exempt_balance, pending_delegator_rewards, &min_balance ) ) ) {
       return FD_EXECUTOR_INSTR_ERR_ARITHMETIC_OVERFLOW;
@@ -631,25 +631,25 @@ withdraw( fd_exec_instr_ctx_t *         ctx,
     }
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L898 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L1122 */
   rc = fd_borrowed_account_checked_sub_lamports( vote_account, lamports );
   if( FD_UNLIKELY( rc ) ) return rc;
 
-  /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L899 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L1123 */
   fd_borrowed_account_drop( vote_account );
 
-  /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L900 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L1124 */
   fd_guarded_borrowed_account_t to = {0};
   FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( ctx, to_account_index, &to );
 
-  /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L901 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L1125 */
   rc = fd_borrowed_account_checked_add_lamports( &to, lamports );
   if( FD_UNLIKELY( rc ) ) return rc;
 
   return FD_EXECUTOR_INSTR_SUCCESS;
 }
 
-/* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L905-L926 */
+/* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L1198-L1219 */
 static int
 initialize_account( fd_exec_instr_ctx_t *         ctx,
                     fd_borrowed_account_t *       vote_account,
@@ -661,30 +661,30 @@ initialize_account( fd_exec_instr_ctx_t *         ctx,
   int rc;
   fd_vote_state_versioned_t * versioned = &ctx->runtime->vote_program.init_account.vote_state;
 
-  /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L915 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L1208 */
   rc = check_vote_account_length( vote_account, target_version );
   if( FD_UNLIKELY( rc ) ) return rc;
 
-  /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L916 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L1209 */
   rc = fd_vsv_get_state( vote_account->acc, versioned );
   if( FD_UNLIKELY( rc ) ) return rc;
 
-  /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L918-L920 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L1211-L1213 */
   if( FD_UNLIKELY( !fd_vsv_is_uninitialized( versioned ) ) ) {
     return FD_EXECUTOR_INSTR_ERR_ACC_ALREADY_INITIALIZED;
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L923 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L1216 */
   rc = fd_vote_verify_authorized_signer( &vote_init->node_pubkey, signers, signers_cnt );
   if( FD_UNLIKELY( rc ) ) {
     return rc;
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/mod.rs#L925 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L1218 */
   return init_vote_account_state( ctx, vote_account, versioned, target_version, vote_init, clock );
 }
 
-/* https://github.com/anza-xyz/agave/blob/v4.0.0-alpha.0/programs/vote/src/vote_state/mod.rs#L1182-L1216
+/* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L1129-L1196
    Note: this is very similar to initialize_account() but also does verify_bls_proof_of_possession() */
 static int
 initialize_account_v2( fd_exec_instr_ctx_t *         ctx,
@@ -697,7 +697,7 @@ initialize_account_v2( fd_exec_instr_ctx_t *         ctx,
   int rc;
   fd_vote_state_versioned_t * versioned = &ctx->runtime->vote_program.init_account.vote_state;
 
-  /* https://github.com/anza-xyz/agave/blob/v4.0.0-alpha.0/programs/vote/src/vote_state/mod.rs#L1198 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L1155 */
   rc = check_vote_account_length( vote_account, target_version );
   if( FD_UNLIKELY( rc ) ) return rc;
 
@@ -713,7 +713,7 @@ initialize_account_v2( fd_exec_instr_ctx_t *         ctx,
     return rc;
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v4.0.0-alpha.0/programs/vote/src/vote_state/mod.rs#L1208-L1213 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L1181-L1186 */
   rc = fd_vote_verify_bls_proof_of_possession(
     ctx,
     vote_account->acc->pubkey,
@@ -724,7 +724,7 @@ initialize_account_v2( fd_exec_instr_ctx_t *         ctx,
     return rc;
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v4.0.0-alpha.0/programs/vote/src/vote_state/mod.rs#L1215 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L1188-L1195 */
   return init_vote_account_state_v2( ctx, vote_account, versioned, target_version, vote_init_v2, clock );
 }
 
@@ -732,7 +732,7 @@ initialize_account_v2( fd_exec_instr_ctx_t *         ctx,
 /* mod vote_processor                                                 */
 /**********************************************************************/
 
-/* https://github.com/anza-xyz/agave/blob/v2.0.1/programs/vote/src/vote_processor.rs#L21-L51 */
+/* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L21-L61 */
 static int
 process_authorize_with_seed_instruction( /* invoke_context */
                                          fd_exec_instr_ctx_t *       ctx,
@@ -746,7 +746,7 @@ process_authorize_with_seed_instruction( /* invoke_context */
                                          int                         is_vote_authorize_with_bls_enabled ) {
   int rc = 0;
 
-  /* https://github.com/anza-xyz/agave/blob/v2.0.1/programs/vote/src/vote_processor.rs#L31 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L36 */
   rc = fd_sysvar_instr_acct_check( ctx, 1, &fd_sysvar_clock_id );
   if( FD_UNLIKELY( rc ) ) return rc;
 
@@ -758,15 +758,15 @@ process_authorize_with_seed_instruction( /* invoke_context */
   ulong         expected_authority_keys_cnt             = 0UL;
   fd_pubkey_t   single_signer                           = { 0 };
 
-  /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_processor.rs#L30-L42 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L38-L50 */
   if( fd_instr_acc_is_signer_idx( ctx->instr, 2, &rc ) ) {
 
-    /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_processor.rs#L31 */
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L39 */
     fd_pubkey_t const * base_pubkey = NULL;
     rc = fd_exec_instr_ctx_get_key_of_account_at_index( ctx, 2UL, &base_pubkey );
     if( FD_UNLIKELY( rc ) ) return rc;
 
-    /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_processor.rs#L34-L40 */
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L42-L48 */
     expected_authority_keys[0] = &single_signer;
     rc = fd_pubkey_create_with_seed( ctx,
                                      base_pubkey->uc,
@@ -778,7 +778,7 @@ process_authorize_with_seed_instruction( /* invoke_context */
     expected_authority_keys_cnt = 1UL;
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_processor.rs#L43-L50 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L51-L60 */
   return authorize(
       ctx,
       vote_account,
@@ -796,26 +796,26 @@ process_authorize_with_seed_instruction( /* invoke_context */
 /* Entry point for the Vote Program                                   */
 /**********************************************************************/
 
-// https://github.com/anza-xyz/agave/blob/v2.0.1/programs/vote/src/vote_processor.rs#L57
+// https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L89
 int
 fd_vote_program_execute( fd_exec_instr_ctx_t * ctx ) {
   /* FD-specific init */
   int rc = FD_EXECUTOR_INSTR_SUCCESS;
 
-  // https://github.com/anza-xyz/agave/blob/v2.0.1/programs/vote/src/vote_processor.rs#L57
+  // https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L89
   FD_EXEC_CU_UPDATE( ctx, DEFAULT_COMPUTE_UNITS );
 
-  /* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_processor.rs#L64-L67 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L96-L99 */
   fd_guarded_borrowed_account_t me = {0};
   FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( ctx, 0, &me );
   if( FD_UNLIKELY( !fd_pubkey_eq( fd_borrowed_account_get_owner( &me ), &fd_solana_vote_program_id ) ) ) {
     return FD_EXECUTOR_INSTR_ERR_INVALID_ACC_OWNER;
   }
 
-  /* https://github.com/anza-xyz/agave/blob/v4.1.0-alpha.0/programs/vote/src/vote_processor.rs#L118-L119 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L101-L102 */
   int target_version = VOTE_STATE_TARGET_VERSION_V4;
 
-  // https://github.com/anza-xyz/agave/blob/v2.0.1/programs/vote/src/vote_processor.rs#L69
+  // https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L104
   fd_pubkey_t const * signers[FD_INSTR_SIGNERS_MAX] = { 0 };
   ulong               signers_cnt                   = 0UL;
   fd_exec_instr_ctx_get_signers( ctx, signers, &signers_cnt );
@@ -828,10 +828,10 @@ fd_vote_program_execute( fd_exec_instr_ctx_t * ctx ) {
   int validator_location_registration       = FD_FEATURE_ACTIVE_BANK( ctx->bank, validator_location_registration );
   int vote_account_initialize_v2            = 0;
 
-  /* https://github.com/anza-xyz/agave/blob/v4.1.0-alpha.0/programs/vote/src/vote_processor.rs#L72-L76 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L71-L75 */
   int is_vote_authorize_with_bls_enabled = bls_pubkey_management_in_vote_account;
 
-  /* https://github.com/anza-xyz/agave/blob/v4.1.0-alpha.0/programs/vote/src/vote_processor.rs#L63-L70 */
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L63-L69 */
   int is_init_account_v2_enabled =
       bls_pubkey_management_in_vote_account &&
       commission_rate_in_basis_points &&
@@ -851,13 +851,13 @@ fd_vote_program_execute( fd_exec_instr_ctx_t * ctx ) {
   /* InitializeAccount
    *
    * Instruction:
-   * https://github.com/anza-xyz/agave/blob/v2.0.1/sdk/program/src/vote/instruction.rs#L32
+   * https://github.com/anza-xyz/solana-sdk/blob/vote-interface%40v7.3.0/vote-interface/src/instruction.rs#L66
    *
    * Processor:
-   * https://github.com/anza-xyz/agave/blob/v2.0.1/programs/vote/src/vote_processor.rs#L71
+   * https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L116
    */
   case fd_vote_instruction_enum_initialize_account: {
-    // https://github.com/anza-xyz/agave/blob/v2.0.1/programs/vote/src/vote_processor.rs#L72
+    // https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L117
     rc = fd_sysvar_instr_acct_check( ctx, 1, &fd_sysvar_rent_id );
     if( FD_UNLIKELY( rc ) ) return rc;
     fd_rent_t rent_;
@@ -868,14 +868,14 @@ fd_vote_program_execute( fd_exec_instr_ctx_t * ctx ) {
                      fd_rent_exempt_minimum_balance( rent, fd_borrowed_account_get_data_len( &me ) ) ) )
       return FD_EXECUTOR_INSTR_ERR_INSUFFICIENT_FUNDS;
 
-    // https://github.com/anza-xyz/agave/blob/v2.0.1/programs/vote/src/vote_processor.rs#L76
+    // https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L122
     rc = fd_sysvar_instr_acct_check( ctx, 2, &fd_sysvar_clock_id );
     if( FD_UNLIKELY( rc ) ) return rc;
     fd_sol_sysvar_clock_t clock_;
     fd_sol_sysvar_clock_t const * clock = fd_sysvar_cache_clock_read( ctx->sysvar_cache, &clock_ );
     if( FD_UNLIKELY( !clock ) ) return FD_EXECUTOR_INSTR_ERR_UNSUPPORTED_SYSVAR;
 
-    // https://github.com/anza-xyz/agave/blob/v2.0.1/programs/vote/src/vote_processor.rs#L78
+    // https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L124
     rc = initialize_account( ctx, &me, target_version, &instruction->initialize_account, signers, signers_cnt, clock );
 
     if( FD_LIKELY( !rc ) ) {
@@ -889,17 +889,17 @@ fd_vote_program_execute( fd_exec_instr_ctx_t * ctx ) {
   /* Authorize
    *
    * Instruction:
-   * https://github.com/anza-xyz/agave/blob/v2.0.1/sdk/program/src/vote/instruction.rs#L40
+   * https://github.com/anza-xyz/solana-sdk/blob/vote-interface%40v7.3.0/vote-interface/src/instruction.rs#L77
    *
    * Processor:
-   * https://github.com/anza-xyz/agave/blob/v2.0.1/programs/vote/src/vote_processor.rs#L86
+   * https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L126
    *
    * Notes:
    * - Up to two signers: the vote authority and the authorized withdrawer.
    */
   case fd_vote_instruction_enum_authorize: {
     fd_pubkey_t const * voter_pubkey   = &instruction->authorize.pubkey;
-    // https://github.com/anza-xyz/agave/blob/v2.0.1/programs/vote/src/vote_processor.rs#L87
+    // https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L127
     rc = fd_sysvar_instr_acct_check( ctx, 1, &fd_sysvar_clock_id );
     if( FD_UNLIKELY( rc ) ) return rc;
     fd_sol_sysvar_clock_t clock_;
@@ -914,15 +914,15 @@ fd_vote_program_execute( fd_exec_instr_ctx_t * ctx ) {
   /* AuthorizeWithSeed
    *
    * Instruction:
-   * https://github.com/anza-xyz/agave/blob/v2.0.1/sdk/program/src/vote/instruction.rs#L117
+   * https://github.com/anza-xyz/solana-sdk/blob/vote-interface%40v7.3.0/vote-interface/src/instruction.rs#L161
    *
    * Processor:
-   * https://github.com/anza-xyz/agave/blob/v2.0.1/programs/vote/src/vote_processor.rs#L98
+   * https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L140
    */
   case fd_vote_instruction_enum_authorize_with_seed: {
     fd_vote_authorize_with_seed_args_t * args = &instruction->authorize_with_seed;
 
-    // https://github.com/anza-xyz/agave/blob/v2.0.1/programs/vote/src/vote_processor.rs#L99
+    // https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L141
     if( FD_UNLIKELY( ctx->instr->acct_cnt < 3 ) ) {
       rc = FD_EXECUTOR_INSTR_ERR_MISSING_ACC;
       break;
@@ -946,35 +946,35 @@ fd_vote_program_execute( fd_exec_instr_ctx_t * ctx ) {
   /* AuthorizeCheckedWithSeed
    *
    * Instruction:
-   * https://github.com/anza-xyz/agave/blob/v2.0.1/sdk/program/src/vote/instruction.rs#L131
+   * https://github.com/anza-xyz/solana-sdk/blob/vote-interface%40v7.3.0/vote-interface/src/instruction.rs#L179
    *
    * Processor:
-   * https://github.com/anza-xyz/agave/blob/v2.0.1/programs/vote/src/vote_processor.rs#L111
+   * https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L155
    */
   case fd_vote_instruction_enum_authorize_checked_with_seed: {
     fd_vote_authorize_checked_with_seed_args_t const * args = &instruction->authorize_checked_with_seed;
 
-    // https://github.com/anza-xyz/agave/blob/v2.0.1/programs/vote/src/vote_processor.rs#L112
+    // https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L156
     if( FD_UNLIKELY( ctx->instr->acct_cnt < 4 ) ) {
       rc = FD_EXECUTOR_INSTR_ERR_MISSING_ACC;
       break;
     }
 
-    // https://github.com/anza-xyz/agave/blob/v2.1.14/programs/vote/src/vote_processor.rs#L99-L100
+    // https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L157
     fd_pubkey_t const * new_authority = NULL;
     rc = fd_exec_instr_ctx_get_key_of_account_at_index( ctx, 3UL, &new_authority );
     if( FD_UNLIKELY( rc ) ) return rc;
 
-    // https://github.com/anza-xyz/agave/blob/v2.0.1/programs/vote/src/vote_processor.rs#L116
+    // https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L158
     if( FD_UNLIKELY( !fd_instr_acc_is_signer_idx( ctx->instr, 3, &rc ) ) ) {
-      /* https://github.com/anza-xyz/agave/blob/v3.0.3/transaction-context/src/lib.rs#L789 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/instruction.rs#L236 */
       if( FD_UNLIKELY( !!rc ) ) break;
-      // https://github.com/anza-xyz/agave/blob/v2.0.1/programs/vote/src/vote_processor.rs#L117
+      // https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L159
       rc = FD_EXECUTOR_INSTR_ERR_MISSING_REQUIRED_SIGNATURE;
       break;
     }
 
-    // https://github.com/anza-xyz/agave/blob/v2.0.1/programs/vote/src/vote_processor.rs#L119
+    // https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L161
     rc = process_authorize_with_seed_instruction(
         ctx,
         target_version,
@@ -992,30 +992,30 @@ fd_vote_program_execute( fd_exec_instr_ctx_t * ctx ) {
   /* UpdateValidatorIdentity
    *
    * Instruction:
-   * https://github.com/anza-xyz/agave/blob/v2.0.1/sdk/program/src/vote/instruction.rs#L65
+   * https://github.com/anza-xyz/solana-sdk/blob/vote-interface%40v7.3.0/vote-interface/src/instruction.rs#L102
    *
    * Processor:
-   * https://github.com/anza-xyz/agave/blob/v2.0.1/programs/vote/src/vote_processor.rs#L130
+   * https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L174
    */
   case fd_vote_instruction_enum_update_validator_identity: {
-    // https://github.com/anza-xyz/agave/blob/v2.0.1/programs/vote/src/vote_processor.rs#L131
+    // https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L175
     if( FD_UNLIKELY( ctx->instr->acct_cnt < 2 ) ) {
       rc = FD_EXECUTOR_INSTR_ERR_MISSING_ACC;
       break;
     }
 
-    // https://github.com/anza-xyz/agave/blob/v2.1.14/programs/vote/src/vote_processor.rs#L118-L120
+    // https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L176
     fd_pubkey_t const * node_pubkey = NULL;
     rc = fd_exec_instr_ctx_get_key_of_account_at_index( ctx, 1UL, &node_pubkey );
     if( FD_UNLIKELY( rc ) ) return rc;
 
-    // https://github.com/anza-xyz/agave/blob/v2.0.1/programs/vote/src/vote_processor.rs#L135
+    // https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L179
     rc = update_validator_identity( ctx, target_version, &me, node_pubkey, signers, signers_cnt, custom_commission_collector );
 
     break;
   }
 
-  // https://github.com/anza-xyz/agave/blob/v2.0.1/programs/vote/src/vote_processor.rs#L142
+  // https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L187
   case fd_vote_instruction_enum_update_commission: {
 
     // https://github.com/anza-xyz/agave/blob/v2.0.1/programs/vote/src/vote_processor.rs#L149
@@ -1032,7 +1032,7 @@ fd_vote_program_execute( fd_exec_instr_ctx_t * ctx ) {
       return FD_EXECUTOR_INSTR_ERR_UNSUPPORTED_SYSVAR;
     }
 
-    // https://github.com/anza-xyz/agave/blob/v2.0.1/programs/vote/src/vote_processor.rs#L145
+    // https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L188
     rc = update_commission(
         ctx,
         target_version,
@@ -1070,10 +1070,10 @@ fd_vote_program_execute( fd_exec_instr_ctx_t * ctx ) {
   /* Withdraw
    *
    * Instruction:
-   * https://github.com/anza-xyz/agave/blob/v2.0.1/sdk/program/src/vote/instruction.rs#L57
+   * https://github.com/anza-xyz/solana-sdk/blob/vote-interface%40v7.3.0/vote-interface/src/instruction.rs#L94
    *
    * Processor:
-   * https://github.com/anza-xyz/agave/blob/v2.0.1/programs/vote/src/vote_processor.rs#L216
+   * https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L261
    */
   case fd_vote_instruction_enum_withdraw: {
     if( FD_UNLIKELY( ctx->instr->acct_cnt < 2 ) ) {
@@ -1115,10 +1115,10 @@ fd_vote_program_execute( fd_exec_instr_ctx_t * ctx ) {
   /* AuthorizeChecked
    *
    * Instruction:
-   * https://github.com/anza-xyz/agave/blob/v2.0.1/sdk/program/src/vote/instruction.rs#L93
+   * https://github.com/anza-xyz/solana-sdk/blob/vote-interface%40v7.3.0/vote-interface/src/instruction.rs#L133
    *
    * Processor:
-   * https://github.com/anza-xyz/agave/blob/v2.0.1/programs/vote/src/vote_processor.rs#L234
+   * https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L284
    *
    * Notes:
    * - Up to three signers: the vote authority, the authorized withdrawer, and the new authority.
@@ -1130,21 +1130,21 @@ fd_vote_program_execute( fd_exec_instr_ctx_t * ctx ) {
       break;
     }
 
-    // https://github.com/anza-xyz/agave/blob/v2.1.14/programs/vote/src/vote_processor.rs#L243-L245
+    // https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L286
     fd_pubkey_t const * voter_pubkey = NULL;
     rc = fd_exec_instr_ctx_get_key_of_account_at_index( ctx, 3UL, &voter_pubkey );
     if( FD_UNLIKELY( rc ) ) return rc;
 
-    // https://github.com/anza-xyz/agave/blob/v2.0.1/programs/vote/src/vote_processor.rs#L239
+    // https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L287
     if( FD_UNLIKELY( !fd_instr_acc_is_signer_idx( ctx->instr, 3, &rc ) ) ) {
-      /* https://github.com/anza-xyz/agave/blob/v3.0.3/transaction-context/src/lib.rs#L789 */
+      /* https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/instruction.rs#L236 */
       if( FD_UNLIKELY( !!rc ) ) break;
 
       rc = FD_EXECUTOR_INSTR_ERR_MISSING_REQUIRED_SIGNATURE;
       break;
     }
 
-    // https://github.com/anza-xyz/agave/blob/v2.0.1/programs/vote/src/vote_processor.rs#L242
+    // https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L290
     rc = fd_sysvar_instr_acct_check( ctx, 1, &fd_sysvar_clock_id );
     if( FD_UNLIKELY( rc ) ) return rc;
     fd_sol_sysvar_clock_t clock_;
@@ -1168,17 +1168,17 @@ fd_vote_program_execute( fd_exec_instr_ctx_t * ctx ) {
   /* InitializeAccountV2
    *
    * Instruction:
-   * https://github.com/anza-xyz/solana-sdk/blob/vote-interface%40v5.0.0/vote-interface/src/instruction.rs#L195-L200
+   * https://github.com/anza-xyz/solana-sdk/blob/vote-interface%40v7.3.0/vote-interface/src/instruction.rs#L223-L243
    *
    * Processor:
-   * https://github.com/anza-xyz/agave/blob/v4.0.0-alpha.0/programs/vote/src/vote_processor.rs#L307-L324
+   * https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L303-L327
    *
    * Notes:
    * - The code is identical to InitializeAccount, except calling the actual initialize_account_v2
    * - Feature gated.
    */
   case fd_vote_instruction_enum_initialize_account_v2: {
-    /* https://github.com/anza-xyz/agave/blob/v4.0.0-alpha.0/programs/vote/src/vote_processor.rs#L308-L310 */
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L304-L306 */
     if( FD_UNLIKELY( !is_init_account_v2_enabled ) ) {
       return FD_EXECUTOR_INSTR_ERR_INVALID_INSTR_DATA;
     }
@@ -1212,10 +1212,10 @@ fd_vote_program_execute( fd_exec_instr_ctx_t * ctx ) {
   /* UpdateCommissionBps (commission_rate_in_basis_points feature)
    *
    * Instruction:
-   * https://github.com/anza-xyz/solana-sdk/blob/vote-interface%40v5.0.0/vote-interface/src/instruction.rs#L212-L221
+   * https://github.com/anza-xyz/solana-sdk/blob/vote-interface%40v7.3.0/vote-interface/src/instruction.rs#L255-L264
    *
    * Processor:
-   * https://github.com/anza-xyz/agave/blob/v4.0.0-alpha.0/programs/vote/src/vote_processor.rs#L325-L347
+   * https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L328-L338
    *
    */
   case fd_vote_instruction_enum_update_commission_bps: {
@@ -1232,21 +1232,21 @@ fd_vote_program_execute( fd_exec_instr_ctx_t * ctx ) {
   /* UpdateCommissionCollector (SIMD-0232)
    *
    * Instruction:
-   * https://github.com/anza-xyz/solana-sdk/blob/vote-interface%40v5.0.0/vote-interface/src/instruction.rs#L202-L210
+   * https://github.com/anza-xyz/solana-sdk/blob/vote-interface%40v7.3.0/vote-interface/src/instruction.rs#L245-L253
    *
    * Processor:
-   * https://github.com/anza-xyz/agave/blob/v4.2.0-beta.2/programs/vote/src/vote_processor.rs#L383-L408
+   * https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L339-L365
    *
    * Notes:
    * - Feature gated on custom_commission_collector
    */
   case fd_vote_instruction_enum_update_commission_collector: {
-    /* https://github.com/anza-xyz/agave/blob/v4.2.0-beta.2/programs/vote/src/vote_processor.rs#L384-L390 */
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L340-L346 */
     if( FD_UNLIKELY( !custom_commission_collector ) ) {
       return FD_EXECUTOR_INSTR_ERR_INVALID_INSTR_DATA;
     }
 
-    /* https://github.com/anza-xyz/agave/blob/v4.2.0-beta.2/programs/vote/src/vote_processor.rs#L392 */
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L348 */
     if( FD_UNLIKELY( ctx->instr->acct_cnt < 3 ) ) {
       rc = FD_EXECUTOR_INSTR_ERR_MISSING_ACC;
       break;
@@ -1254,7 +1254,7 @@ fd_vote_program_execute( fd_exec_instr_ctx_t * ctx ) {
 
     /* If instruction account 1 is the vote account itself, no account
        is borrowed.
-       https://github.com/anza-xyz/agave/blob/v4.2.0-beta.2/programs/vote/src/vote_processor.rs#L83-L98 */
+       https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L868-L874 */
     fd_pubkey_t const * collector_key = NULL;
     rc = fd_exec_instr_ctx_get_key_of_account_at_index( ctx, 1, &collector_key );
     if( FD_UNLIKELY( rc ) ) return rc;
@@ -1266,7 +1266,7 @@ fd_vote_program_execute( fd_exec_instr_ctx_t * ctx ) {
       collector_account = &collector;
     }
 
-    /* https://github.com/anza-xyz/agave/blob/v4.2.0-beta.2/programs/vote/src/vote_processor.rs#L395-L398 */
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L350-L353 */
     fd_rent_t rent_;
     fd_rent_t const * rent = fd_sysvar_cache_rent_read( ctx->sysvar_cache, &rent_ );
     if( FD_UNLIKELY( !rent ) ) return FD_EXECUTOR_INSTR_ERR_UNSUPPORTED_SYSVAR;
@@ -1288,10 +1288,10 @@ fd_vote_program_execute( fd_exec_instr_ctx_t * ctx ) {
   /* DepositDelegatorRewards (SIMD-0123)
    *
    * Instruction:
-   * https://github.com/anza-xyz/solana-sdk/blob/vote-interface%40v5.0.0/vote-interface/src/instruction.rs#L223-L228
+   * https://github.com/anza-xyz/solana-sdk/blob/vote-interface%40v7.3.0/vote-interface/src/instruction.rs#L266-L272
    *
    * Processor:
-   * https://github.com/anza-xyz/agave/blob/b76028e061ed3bc794d1d802429b3315f02e5a51/programs/vote/src/vote_processor.rs#L391-L393
+   * https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L366-L368
    *
    * Notes:
    * - Disabled, always fails with InvalidInstructionData
