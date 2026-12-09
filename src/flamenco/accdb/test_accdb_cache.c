@@ -32,7 +32,7 @@ main( int     argc,
        requested above. */
 
     for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
-      FD_TEST( class_cnt[c]>=fd_accdb_cache_min_reserved( 1 ) );
+      FD_TEST( class_cnt[c]>=fd_accdb_cache_class_min_reserved( fd_accdb_cache_min_reserved( 1 ), c ) );
     }
 
     /* Verify total memory does not exceed budget. */
