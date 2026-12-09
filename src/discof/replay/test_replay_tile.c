@@ -644,10 +644,11 @@ test_txn_completion_publish( fd_wksp_t * wksp ) {
   FD_TEST( bank->cost_tracker_fork_id==USHORT_MAX );
   bank->refcnt = 1UL;
 
-  /* Dispatch pins the bank's cost tracker until the task is done. */
+  /* Dispatch pins the bank's structures until the task is done. */
   fd_cost_tracker_store_t * cost_tracker_store = fd_bank_cost_tracker( bank );
   bank->cost_tracker_fork_id = fd_cost_tracker_store_new_fork( cost_tracker_store, USHORT_MAX );
   fd_cost_tracker_store_pin( cost_tracker_store, bank->cost_tracker_fork_id )->block_cost_limit = 48000000UL;
+  fd_blockhash_queues_pin( fd_bank_blockhash_queues( bank ), bank->blockhash_queues_fork_id );
 
   mock_sched_txn_idx = 37UL;
   fd_memset( &mock_sched_txn, 0x5a, sizeof(mock_sched_txn) );

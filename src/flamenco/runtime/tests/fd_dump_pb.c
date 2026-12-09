@@ -391,14 +391,12 @@ dump_fee_rate_governor( fd_bank_t *                        bank,
 }
 
 static void
-dump_blockhash_queue( fd_bank_t *                             bank,
+dump_blockhash_queue( fd_blockhashes_t const *                bhq,
                       fd_spad_t *                             spad,
                       fd_exec_test_blockhash_queue_entry_t ** entries_out,
-                      uint *                             count_out ) {
-  fd_blockhash_queues_t *  bhqs  = fd_bank_blockhash_queues( bank );
-  fd_blockhashes_t const * bhq   = fd_blockhash_queues_query( bhqs, bank->blockhash_queues_fork_id );
+                      uint *                                  count_out ) {
   FD_TEST( bhq );
-  ulong                    total = fd_blockhash_deq_cnt( bhq->d.deque );
+  ulong total = fd_blockhash_deq_cnt( bhq->d.deque );
 
   /* Dump the entries with age at most FD_BLOCKHASHES_MAX-1, oldest
      first.  The deque is in ascending hash_index order, so they are a
@@ -422,8 +420,6 @@ dump_blockhash_queue( fd_bank_t *                             bank,
     entry->lamports_per_signature = ele->lamports_per_signature;
   }
 
-  fd_blockhash_queues_query_fini( bhqs );
-
   *entries_out = entries;
   *count_out   = (uint)live;
 }
@@ -435,8 +431,9 @@ dump_txn_bank( fd_bank_t *                  bank,
   txn_context->has_bank              = true;
   fd_exec_test_txn_bank_t * txn_bank = &txn_context->bank;
 
-  /* TxnBank -> blockhash_queue */
-  dump_blockhash_queue( bank, spad, &txn_bank->blockhash_queue, &txn_bank->blockhash_queue_count );
+  /* TxnBank -> blockhash_queue (runs on execrp; bank is already pinned) */
+  fd_blockhashes_t const * bhq = fd_blockhash_queues_peek( fd_bank_blockhash_queues( bank ), bank->blockhash_queues_fork_id );
+  dump_blockhash_queue( bhq, spad, &txn_bank->blockhash_queue, &txn_bank->blockhash_queue_count );
 
   /* TxnBank -> rbh_lamports_per_signature */
   txn_bank->rbh_lamports_per_signature = (uint)bank->f.rbh_lamports_per_sig;
@@ -788,7 +785,10 @@ create_block_context_protobuf_from_block( fd_block_dump_ctx_t * dump_ctx,
   fd_exec_test_block_bank_t * block_bank = &block_context->bank;
 
   /* BlockBank -> blockhash_queue */
-  dump_blockhash_queue( parent_bank, spad, &block_bank->blockhash_queue, &block_bank->blockhash_queue_count );
+  fd_blockhash_queues_t *  bhqs = fd_bank_blockhash_queues( parent_bank );
+  fd_blockhashes_t const * bhq  = fd_blockhash_queues_pin( bhqs, parent_bank->blockhash_queues_fork_id );
+  dump_blockhash_queue( bhq, spad, &block_bank->blockhash_queue, &block_bank->blockhash_queue_count );
+  fd_blockhash_queues_unpin( bhqs, parent_bank->blockhash_queues_fork_id );
 
   /* BlockBank -> rbh_lamports_per_signature */
   block_bank->rbh_lamports_per_signature = (uint)parent_bank->f.rbh_lamports_per_sig;

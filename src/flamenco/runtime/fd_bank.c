@@ -234,7 +234,7 @@ fd_banks_footprint( ulong max_total_banks,
   l = FD_LAYOUT_APPEND( l, fd_cost_tracker_store_align(),  fd_cost_tracker_store_footprint( max_total_banks, cache_cnt ) );
   l = FD_LAYOUT_APPEND( l, fd_stake_rewards_align(),       fd_stake_rewards_footprint( max_stake_accounts, max_total_banks, FD_BANKS_STAKE_REWARDS_CACHE_CNT ) );
   l = FD_LAYOUT_APPEND( l, fd_epoch_credits_store_align(), fd_epoch_credits_store_footprint( max_total_banks, cache_cnt ) );
-  l = FD_LAYOUT_APPEND( l, fd_blockhash_queues_align(),    fd_blockhash_queues_footprint( max_total_banks, cache_cnt ) );
+  l = FD_LAYOUT_APPEND( l, fd_blockhash_queues_align(),    fd_blockhash_queues_footprint( max_total_banks ) );
   return FD_LAYOUT_FINI( l, fd_banks_align() );
 }
 
@@ -279,7 +279,7 @@ fd_banks_new( void * shmem,
   void *       cost_tracker_mem        = FD_SCRATCH_ALLOC_APPEND( l, fd_cost_tracker_store_align(),  fd_cost_tracker_store_footprint( max_total_banks, cache_cnt ) );
   void *       stake_rewards_pool_mem  = FD_SCRATCH_ALLOC_APPEND( l, fd_stake_rewards_align(),       fd_stake_rewards_footprint( max_stake_accounts, max_total_banks, FD_BANKS_STAKE_REWARDS_CACHE_CNT ) );
   void *       epoch_credits_mem       = FD_SCRATCH_ALLOC_APPEND( l, fd_epoch_credits_store_align(), fd_epoch_credits_store_footprint( max_total_banks, cache_cnt ) );
-  void *       blockhash_queues_mem    = FD_SCRATCH_ALLOC_APPEND( l, fd_blockhash_queues_align(),    fd_blockhash_queues_footprint( max_total_banks, cache_cnt ) );
+  void *       blockhash_queues_mem    = FD_SCRATCH_ALLOC_APPEND( l, fd_blockhash_queues_align(),    fd_blockhash_queues_footprint( max_total_banks ) );
 
   if( FD_UNLIKELY( FD_SCRATCH_ALLOC_FINI( l, fd_banks_align() ) != (ulong)banks_data + fd_banks_footprint( max_total_banks, cache_cnt, max_stake_accounts, max_vote_accounts ) ) ) {
     FD_LOG_WARNING(( "fd_banks_new: bad layout" ));
@@ -350,7 +350,7 @@ fd_banks_new( void * shmem,
   }
   banks_data->epoch_credits_offset = (ulong)epoch_credits - (ulong)banks_data;
 
-  fd_blockhash_queues_t * blockhash_queues = fd_blockhash_queues_join( fd_blockhash_queues_new( blockhash_queues_mem, max_total_banks, cache_cnt, seed ) );
+  fd_blockhash_queues_t * blockhash_queues = fd_blockhash_queues_join( fd_blockhash_queues_new( blockhash_queues_mem, max_total_banks, seed ) );
   if( FD_UNLIKELY( !blockhash_queues ) ) {
     FD_LOG_WARNING(( "Failed to create blockhash queues" ));
     return NULL;
@@ -422,7 +422,7 @@ fd_banks_join( void * banks_data_mem ) {
   void * cost_tracker_mem        = FD_SCRATCH_ALLOC_APPEND( l, fd_cost_tracker_store_align(),  fd_cost_tracker_store_footprint( banks_data->max_total_banks, banks_data->cache_cnt ) );
   void * stake_rewards_mem       = FD_SCRATCH_ALLOC_APPEND( l, fd_stake_rewards_align(),       fd_stake_rewards_footprint( banks_data->max_stake_accounts, banks_data->max_total_banks, FD_BANKS_STAKE_REWARDS_CACHE_CNT ) );
   void * epoch_credits_mem       = FD_SCRATCH_ALLOC_APPEND( l, fd_epoch_credits_store_align(), fd_epoch_credits_store_footprint( banks_data->max_total_banks, banks_data->cache_cnt ) );
-  void * blockhash_queues_mem    = FD_SCRATCH_ALLOC_APPEND( l, fd_blockhash_queues_align(),    fd_blockhash_queues_footprint( banks_data->max_total_banks, banks_data->cache_cnt ) );
+  void * blockhash_queues_mem    = FD_SCRATCH_ALLOC_APPEND( l, fd_blockhash_queues_align(),    fd_blockhash_queues_footprint( banks_data->max_total_banks ) );
 
   FD_SCRATCH_ALLOC_FINI( l, fd_banks_align() );
 

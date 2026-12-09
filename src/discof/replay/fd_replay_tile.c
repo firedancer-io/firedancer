@@ -1466,8 +1466,16 @@ prepare_leader_bank( fd_replay_tile_t *        ctx,
     FD_LOG_CRIT(( "invariant violation: bank is NULL for slot %lu", slot ));
   }
 
-  /* pin the cost tracker for the duration of the leader slot */
+  /* Worst-case simultaneous non-root blockhash queue pins:
+     - FD_SCHED_MAX_STAGING_LANES replay banks with in-flight TXN_EXEC
+     - 1 active leader bank
+     - 1 draining reparented leader bank
+     - 1 transient single-threaded pin (sysvar / event / dump) */
+  FD_STATIC_ASSERT( FD_BLOCKHASH_QUEUES_CACHE_CNT>=FD_SCHED_MAX_STAGING_LANES+3UL, bhq_cache_cnt_sufficient );
+
+  /* pin bank structures for the duration of the leader slot */
   fd_cost_tracker_store_pin( fd_bank_cost_tracker( ctx->leader_bank ), ctx->leader_bank->cost_tracker_fork_id );
+  fd_blockhash_queues_pin( fd_bank_blockhash_queues( ctx->leader_bank ), ctx->leader_bank->blockhash_queues_fork_id );
 
   ctx->leader_bank->preparation_begin_nanos = now;
 
@@ -2506,6 +2514,7 @@ process_motor_done( fd_replay_tile_t *                 ctx,
 
   /* unpin when we know leader bank done executing txns */
   fd_cost_tracker_store_unpin( fd_bank_cost_tracker( ctx->leader_bank ), ctx->leader_bank->cost_tracker_fork_id );
+  fd_blockhash_queues_unpin( fd_bank_blockhash_queues( ctx->leader_bank ), ctx->leader_bank->blockhash_queues_fork_id );
 
   if( FD_UNLIKELY( !slot_ended->completed ) ) {
     /* The leader slot was aborted by a reset mid-production.  The
@@ -2889,6 +2898,7 @@ dispatch_task( fd_replay_tile_t *  ctx,
       bank->refcnt++;
 
       fd_cost_tracker_store_pin( fd_bank_cost_tracker( bank ), bank->cost_tracker_fork_id );
+      fd_blockhash_queues_pin( fd_bank_blockhash_queues( bank ), bank->blockhash_queues_fork_id );
 
       if( FD_UNLIKELY( !bank->first_transaction_scheduled_nanos ) ) bank->first_transaction_scheduled_nanos = fd_clock_tile_now( ctx->clock );
 
@@ -3692,6 +3702,7 @@ process_exec_task_done( fd_replay_tile_t *          ctx,
       ulong txn_idx           = msg->txn_exec->txn_idx;
       ulong max_compute_units = fd_cost_tracker_store_peek( fd_bank_cost_tracker( bank ), bank->cost_tracker_fork_id )->block_cost_limit;
       fd_cost_tracker_store_unpin( fd_bank_cost_tracker( bank ), bank->cost_tracker_fork_id );
+      fd_blockhash_queues_unpin( fd_bank_blockhash_queues( bank ), bank->blockhash_queues_fork_id );
 
       if( FD_UNLIKELY( !msg->txn_exec->is_committable && bank->state!=FD_BANK_STATE_DEAD) ) {
         /* Every transaction in a valid block has to execute.
@@ -4384,6 +4395,7 @@ returnable_frag( fd_replay_tile_t *  ctx,
         fd_bank_t * old = fd_banks_bank_query( ctx->banks, drained->bank_idx );
         FD_TEST( old && old->bank_seq==drained->bank_seq && old->state==FD_BANK_STATE_DEAD && old->refcnt );
         fd_cost_tracker_store_unpin( fd_bank_cost_tracker( old ), old->cost_tracker_fork_id );
+        fd_blockhash_queues_unpin( fd_bank_blockhash_queues( old ), old->blockhash_queues_fork_id );
         old->refcnt--;
         break;
       }
