@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "adminctl_client.h"
+#include "../../shared/fd_bootinfo.h"
 #include "../../shared/fd_config.h"
 #include "../../shared/fd_action.h"
 #include "../../../discof/admin/fd_adminctl.h"
@@ -40,10 +41,9 @@ failover_args( int *    pargc,
   args->failover.takeover = !strcmp( (*pargv)[ 0 ], "takeover" );
   (*pargc)--;
   (*pargv)++;
-  char const * name    = strip_value( pargc, pargv, "--name"    );
+  fd_bootinfo_strip_cmdline_name( pargc, pargv, args->failover.name, sizeof(args->failover.name) );
   char const * address = strip_value( pargc, pargv, "--address" );
   char const * port    = strip_value( pargc, pargv, "--port"    );
-  if( FD_UNLIKELY( name ) ) fd_cstr_ncpy( args->failover.name, name, sizeof(args->failover.name) );
   args->failover.yes   = fd_env_strip_cmdline_contains( pargc, pargv, "--yes"   );
   args->failover.force = fd_env_strip_cmdline_contains( pargc, pargv, "--force" );
 

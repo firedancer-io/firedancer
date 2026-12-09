@@ -1,4 +1,5 @@
 #include "adminctl_client.h"
+#include "../../shared/fd_bootinfo.h"
 #include "../../shared/fd_config.h"
 #include "../../shared/fd_action.h"
 
@@ -13,8 +14,7 @@ add_authorized_voter_cmd_args( int *    pargc,
                                char *** pargv,
                                args_t * args ) {
 
-  char const * name = fd_env_strip_cmdline_cstr( pargc, pargv, "--name", NULL, NULL );
-  if( FD_UNLIKELY( name ) ) fd_cstr_ncpy( args->add_authorized_voter.name, name, sizeof(args->add_authorized_voter.name) );
+  fd_bootinfo_strip_cmdline_name( pargc, pargv, args->add_authorized_voter.name, sizeof(args->add_authorized_voter.name) );
 
   if( FD_UNLIKELY( *pargc<1 ) ) {
     FD_LOG_ERR(( "Usage: %s add-authorized-voter <keypair>", FD_BINARY_NAME ));

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "adminctl_client.h"
+#include "../../shared/fd_bootinfo.h"
 #include "../../shared/fd_config.h"
 #include "../../shared/fd_action.h"
 
@@ -32,8 +33,7 @@ set_identity_cmd_args( int *    pargc,
                        char *** pargv,
                        args_t * args) {
 
-  char const * name = fd_env_strip_cmdline_cstr( pargc, pargv, "--name", NULL, NULL );
-  if( FD_UNLIKELY( name ) ) fd_cstr_ncpy( args->set_identity.name, name, sizeof(args->set_identity.name) );
+  fd_bootinfo_strip_cmdline_name( pargc, pargv, args->set_identity.name, sizeof(args->set_identity.name) );
 
   if( FD_UNLIKELY( *pargc && !strcmp( (*pargv)[ *pargc-1 ], "--vote-history-file" ) ) ) goto err;
   char const * vote_history_file = fd_env_strip_cmdline_cstr( pargc, pargv, "--vote-history-file", NULL, NULL );

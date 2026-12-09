@@ -1,4 +1,5 @@
 #include "adminctl_client.h"
+#include "../../shared/fd_bootinfo.h"
 #include "../../shared/fd_config.h"
 #include "../../shared/fd_action.h"
 
@@ -12,16 +13,12 @@ add_shred_destination_cmd_args( int *    pargc,
                                 char *** pargv,
                                 args_t * args ) {
   for( int i=0; i<*pargc; i++ ) {
-    if( FD_UNLIKELY( !strcmp( (*pargv)[ i ], "--name" ) && ( i+1==*pargc || !strncmp( (*pargv)[ i+1 ], "--", 2UL ) ) ) ) {
-      FD_LOG_ERR(( "`--name` needs a value" ));
-    }
     if( FD_UNLIKELY( !strcmp( (*pargv)[ i ], "--type" ) && ( i+1==*pargc || !strncmp( (*pargv)[ i+1 ], "--", 2UL ) ) ) ) {
       FD_LOG_ERR(( "`--type` needs a value (`retransmit`, `leader`, or `both`)" ));
     }
   }
 
-  char const * name = fd_env_strip_cmdline_cstr( pargc, pargv, "--name", NULL, NULL );
-  if( FD_UNLIKELY( name ) ) fd_cstr_ncpy( args->add_shred_destination.name, name, sizeof(args->add_shred_destination.name) );
+  fd_bootinfo_strip_cmdline_name( pargc, pargv, args->add_shred_destination.name, sizeof(args->add_shred_destination.name) );
 
   char const * type = fd_env_strip_cmdline_cstr( pargc, pargv, "--type", NULL, "both" );
   if( !strcmp( type, "both" ) ) {
