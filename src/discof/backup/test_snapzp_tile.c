@@ -26,8 +26,11 @@ tile_new( ulong kind_id ) {
   FD_TEST( zst_sz<=sizeof(zst_mem[ 0 ]) );
   ctx->zst = ZSTD_initStaticCStream( zst_mem[ kind_id ], zst_sz );
   FD_TEST( ctx->zst );
-  FD_TEST( !ZSTD_isError( ZSTD_CCtx_setParameter( ctx->zst, ZSTD_c_stableInBuffer,  1 ) ) );
-  FD_TEST( !ZSTD_isError( ZSTD_CCtx_setParameter( ctx->zst, ZSTD_c_stableOutBuffer, 1 ) ) );
+  FD_TEST( !ZSTD_isError( ZSTD_CCtx_setParameter( ctx->zst, ZSTD_c_compressionLevel,      FD_BACKUP_ZSTD_LEVEL  ) ) );
+  FD_TEST( !ZSTD_isError( ZSTD_CCtx_setParameter( ctx->zst, ZSTD_c_stableInBuffer,        1                     ) ) );
+  FD_TEST( !ZSTD_isError( ZSTD_CCtx_setParameter( ctx->zst, ZSTD_c_stableOutBuffer,       1                     ) ) );
+  FD_TEST( !ZSTD_isError( ZSTD_CCtx_setParameter( ctx->zst, ZSTD_c_srcSizeHint,           (int)RAW_BUF_SZ       ) ) );
+  FD_TEST( !ZSTD_isError( ZSTD_CCtx_setParameter( ctx->zst, ZSTD_c_literalCompressionMode, ZSTD_lcm_uncompressed ) ) );
   ctx->raw     = ctx->raw_buf1;
   ctx->raw_buf = (ZSTD_inBuffer){ .src = ctx->raw_buf1, .size = 0UL };
 
