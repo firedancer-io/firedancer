@@ -85,7 +85,6 @@ fd_sysvar_stake_history_update( fd_bank_t *                      bank,
     ulong shift_count = fd_ulong_min( len, FD_SYSVAR_STAKE_HISTORY_CAP-1UL ) - idx;
     memmove( &entries[ idx+1UL ], &entries[ idx ], shift_count * sizeof(fd_stake_history_entry_t) );
     entries[ idx ] = *entry;
-    new_len = fd_ulong_min( len+1UL, FD_SYSVAR_STAKE_HISTORY_CAP );
   }
   /* else: idx == cap and not found - new entry would be truncated, drop */
 
