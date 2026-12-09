@@ -288,12 +288,6 @@ fd_main( int                        argc,
     }
   }
 
-  if( FD_UNLIKELY( !argc ) ) {
-    help_action->fn( NULL, NULL );
-    FD_LOG_WARNING(( "no subcommand specified, exiting" ));
-    return 1;
-  }
-
   /* We need to strip away (potentially leading) cmdline flags first,
      since the parser assumes the action is the leading argument */
   const char * opt_user_config_path = fd_env_strip_cmdline_cstr(
@@ -302,6 +296,12 @@ fd_main( int                        argc,
     "--config",
     "FIREDANCER_CONFIG_TOML",
     NULL );
+
+  if( FD_UNLIKELY( !argc ) ) {
+    help_action->fn( NULL, NULL );
+    FD_LOG_WARNING(( "no subcommand specified, exiting" ));
+    return 1;
+  }
 
   action_t * action = NULL;
   for( ulong i=0UL; ACTIONS[ i ]; i++ ) {

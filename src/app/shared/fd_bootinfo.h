@@ -113,6 +113,17 @@ fd_bootinfo_print( fd_bootinfo_instance_t const * instances,
 void
 fd_bootinfo_notice( fd_bootinfo_instance_t const * instance );
 
+/* fd_bootinfo_strip_cmdline_name strips `--name <name>` from the
+   command line and copies it into out (of size out_sz).  Logs an error
+   and exits if `--name` is missing its value, is empty, or does not fit
+   in out. */
+
+void
+fd_bootinfo_strip_cmdline_name( int *    pargc,
+                                char *** pargv,
+                                char *   out,
+                                ulong    out_sz );
+
 /* fd_bootinfo_adopt_named prepares config for a command that attaches
    to the full topology of a running validator.  If --config was given,
    the topology from the file is used and only the layout is verified.

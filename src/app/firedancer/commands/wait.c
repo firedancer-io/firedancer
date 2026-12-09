@@ -718,21 +718,7 @@ wait_cmd_args( int *    pargc,
   args->wait.skip_health_check   = fd_env_strip_cmdline_contains( pargc, pargv, "--skip-health-check" );
   args->wait.skip_snapshot_check = fd_env_strip_cmdline_contains( pargc, pargv, "--skip-snapshot-check" );
   args->wait.silent              = fd_env_strip_cmdline_contains( pargc, pargv, "--silent" );
-  args->wait.name[ 0 ] = '\0';
-  int has_name_flag = 0;
-  for( int i = 0; i < *pargc; i++ ) {
-    if( !strcmp( (*pargv)[ i ], "--name" ) ) { has_name_flag = 1; break; }
-  }
-  char const * name = fd_env_strip_cmdline_cstr( pargc, pargv, "--name", NULL, NULL );
-  if( FD_UNLIKELY( !name && has_name_flag ) )
-    FD_LOG_ERR(( "--name requires a value" ));
-  if( FD_UNLIKELY( name ) ) {
-    if( FD_UNLIKELY( name[ 0 ]=='\0' ) )
-      FD_LOG_ERR(( "--name must not be empty" ));
-    if( FD_UNLIKELY( strlen( name )>=sizeof(args->wait.name) ) )
-      FD_LOG_ERR(( "--name too long (max %lu characters)", sizeof(args->wait.name)-1UL ));
-    fd_cstr_ncpy( args->wait.name, name, sizeof(args->wait.name) );
-  }
+  fd_bootinfo_strip_cmdline_name( pargc, pargv, args->wait.name, sizeof(args->wait.name) );
 }
 
 static void

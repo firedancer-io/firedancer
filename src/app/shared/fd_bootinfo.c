@@ -414,12 +414,37 @@ fd_bootinfo_notice( fd_bootinfo_instance_t const * instance ) {
 }
 
 void
+fd_bootinfo_strip_cmdline_name( int *    pargc,
+                                char *** pargv,
+                                char *   out,
+                                ulong    out_sz ) {
+  out[ 0 ] = '\0';
+  int new_argc = 0;
+  for( int i=0; i<*pargc; i++ ) {
+    if( FD_LIKELY( strcmp( (*pargv)[ i ], "--name" ) ) ) {
+      (*pargv)[ new_argc++ ] = (*pargv)[ i ];
+    } else {
+      if( FD_UNLIKELY( i+1==*pargc || !strncmp( (*pargv)[ i+1 ], "--", 2UL ) ) )
+        FD_LOG_ERR(( "`--name` needs a value" ));
+      char const * val = (*pargv)[ ++i ];
+      if( FD_UNLIKELY( !val[ 0 ] ) )
+        FD_LOG_ERR(( "`--name` must not be empty" ));
+      if( FD_UNLIKELY( strlen( val )>=out_sz ) )
+        FD_LOG_ERR(( "`--name` too long (max %lu characters)", out_sz-1UL ));
+      fd_cstr_ncpy( out, val, out_sz );
+    }
+  }
+  *pargc = new_argc;
+  (*pargv)[ new_argc ] = NULL;
+}
+
+void
 fd_bootinfo_adopt_named( config_t *   config,
                          char const * opt_name ) {
   if( FD_LIKELY( config->has_user_config ) ) {
     if( FD_UNLIKELY( opt_name!=NULL && opt_name[ 0 ]!='\0' ) )
-      FD_LOG_ERR(( "--name cannot be used with a configuration file "
-                   "(--config or FIREDANCER_CONFIG_TOML)" ));
+      FD_LOG_ERR(( "Cannot use --name together with --config or FIREDANCER_CONFIG_TOML.  "
+                   "Pass either --config to target the validator defined in the file, or --name without a config file to discover it by name." ));
 
     /* config->boot_timestamp_nanos is this command's start time, not
        the validator's.  Adopt the running validator's, else zero it so
@@ -451,7 +476,7 @@ fd_bootinfo_adopt_named( config_t *   config,
   if( FD_UNLIKELY( !live_cnt ) ) {
     if( FD_UNLIKELY( cnt ) ) fd_bootinfo_print( instances, cnt );
     if( FD_UNLIKELY( opt_name!=NULL && opt_name[ 0 ]!='\0' ) )
-      FD_LOG_ERR(( "No running validator named `%s` found. If a validator is running, pass --config with the "
+      FD_LOG_ERR(( "No running validator named `%s` found. If a validator is running, pass --config instead of --name with the "
                    "configuration file it was started with.", opt_name ));
     FD_LOG_ERR(( "No running validator found. If a validator is running, pass --config with the "
                  "configuration file it was started with." ));
@@ -460,7 +485,7 @@ fd_bootinfo_adopt_named( config_t *   config,
   if( FD_UNLIKELY( live_cnt>1UL ) ) {
     fd_bootinfo_print( instances, cnt );
     if( FD_UNLIKELY( opt_name!=NULL && opt_name[ 0 ]!='\0' ) )
-      FD_LOG_ERR(( "Multiple running validators named `%s` found. Pass --config to select one.", opt_name ));
+      FD_LOG_ERR(( "Multiple running validators named `%s` found. Pass --config instead of --name to select one.", opt_name ));
     /* Only callers that accept --name pass a non-NULL opt_name. */
     FD_LOG_ERR(( "Multiple running validators found. Pass %sto select one.", opt_name ? "--name or --config " : "--config " ));
   }
