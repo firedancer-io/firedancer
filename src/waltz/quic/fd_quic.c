@@ -357,11 +357,14 @@ fd_quic_init( fd_quic_t * quic ) {
 
   /* State: Initialize packet meta pool */
   if( layout.pkt_meta_pool_off ) {
-    ulong pkt_meta_cnt                 = limits->inflight_frame_cnt;
-    ulong pkt_meta_laddr               = (ulong)quic + layout.pkt_meta_pool_off;
-    fd_quic_pkt_meta_t * pkt_meta_pool = fd_quic_pkt_meta_pool_new( (void*)pkt_meta_laddr, pkt_meta_cnt );
-    state->pkt_meta_pool               = fd_quic_pkt_meta_pool_join( pkt_meta_pool );
-    fd_quic_pkt_meta_ds_init_pool( pkt_meta_pool, pkt_meta_cnt );
+    ulong  pkt_meta_cnt  = limits->inflight_frame_cnt;
+    void * pkt_meta_mem  = (void *)( (ulong)quic + layout.pkt_meta_pool_off );
+    state->pkt_meta_pool = fd_quic_pkt_meta_pool_join( fd_quic_pkt_meta_pool_new( pkt_meta_mem, pkt_meta_cnt ) );
+    if( FD_UNLIKELY( !state->pkt_meta_pool ) ) {
+      FD_LOG_WARNING(( "NULL pkt_meta_pool" ));
+      return NULL;
+    }
+    fd_quic_pkt_meta_ds_init_pool( state->pkt_meta_pool, pkt_meta_cnt );
   }
 
   /* State: initialize each connection, and add to free list */
@@ -3105,7 +3108,9 @@ fd_quic_gen_frame_store_pkt_meta( const fd_quic_pkt_meta_t   * pkt_meta_tmpl,
 
   conn->used_pkt_meta++;
   fd_quic_pkt_meta_t * pkt_meta = fd_quic_pkt_meta_pool_ele_acquire( tracker->pool );
-  *pkt_meta = *pkt_meta_tmpl;
+  ulong prio     = pkt_meta->prio;
+  *pkt_meta      = *pkt_meta_tmpl;
+  pkt_meta->prio = prio;
   FD_QUIC_PKT_META_SET_TYPE( pkt_meta, type );
   pkt_meta->val = value;
   fd_quic_pkt_meta_insert( &tracker->sent_pkt_metas[pkt_meta->enc_level], pkt_meta, tracker->pool );
