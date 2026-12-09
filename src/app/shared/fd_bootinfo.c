@@ -414,6 +414,31 @@ fd_bootinfo_notice( fd_bootinfo_instance_t const * instance ) {
 }
 
 void
+fd_bootinfo_strip_cmdline_name( int *    pargc,
+                                char *** pargv,
+                                char *   out,
+                                ulong    out_sz ) {
+  out[ 0 ] = '\0';
+  int new_argc = 0;
+  for( int i=0; i<*pargc; i++ ) {
+    if( FD_LIKELY( strcmp( (*pargv)[ i ], "--name" ) ) ) {
+      (*pargv)[ new_argc++ ] = (*pargv)[ i ];
+    } else {
+      if( FD_UNLIKELY( i+1==*pargc || !strncmp( (*pargv)[ i+1 ], "--", 2UL ) ) )
+        FD_LOG_ERR(( "`--name` needs a value" ));
+      char const * val = (*pargv)[ ++i ];
+      if( FD_UNLIKELY( !val[ 0 ] ) )
+        FD_LOG_ERR(( "`--name` must not be empty" ));
+      if( FD_UNLIKELY( strlen( val )>=out_sz ) )
+        FD_LOG_ERR(( "`--name` too long (max %lu characters)", out_sz-1UL ));
+      fd_cstr_ncpy( out, val, out_sz );
+    }
+  }
+  *pargc = new_argc;
+  (*pargv)[ new_argc ] = NULL;
+}
+
+void
 fd_bootinfo_adopt_named( config_t *   config,
                          char const * opt_name ) {
   if( FD_LIKELY( config->has_user_config ) ) {
