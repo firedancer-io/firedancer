@@ -36,7 +36,7 @@ static fd_validator_location_t const no_loc = {0};
 /* ---- Mock store ---- */
 
 static fd_store_fec_t mock_store_fec;
-static uchar          mock_store_data[ 4096 ];
+static uchar          mock_store_data[ 8192 ];
 static ulong          mock_store_view_call_cnt;
 static ulong          mock_store_view_success_cnt;
 static ulong          mock_store_view_release_cnt;
@@ -429,7 +429,6 @@ setup_stem( fd_replay_tile_t * ctx, fd_wksp_t * wksp ) {
     else              *ctx->rotor_out  = out;
   }
   ctx->strmk_out->idx = ULONG_MAX; /* no stream maker unless a test gives it a link */
-  ctx->fec_out->idx   = ULONG_MAX;
 
   *test_stem_min_cr_avail = ULONG_MAX;
   *test_stem = (fd_stem_context_t) {
@@ -1455,51 +1454,35 @@ test_snapshot_intervals_use_block_height( void ) {
   ctx->snapmk.next_incremental_block_height  = ULONG_MAX;
   ctx->snapmk.base_slot                      = ULONG_MAX;
 
-  int   incremental = -1;
-  ulong height      = 0UL;
-  FD_TEST( !snapshot_due_for_root( ctx, 99998UL, 250000UL, 99999UL, 99999UL, &incremental, &height ) );
+  int incremental = -1;
+  FD_TEST( !snapshot_due_for_root( ctx, 99998UL, 250000UL, 99999UL, 99999UL, &incremental ) );
   FD_TEST( !incremental );
   FD_TEST( ctx->snapmk.next_full_block_height==100000UL );
 
   /* No snapshot is made while the snapshots behind a fast boot stream
      load. */
   ctx->snapshots_loading = 1;
-  FD_TEST( !snapshot_due_for_root( ctx, 99999UL, 250001UL, 100000UL, 100000UL, &incremental, &height ) );
+  FD_TEST( !snapshot_due_for_root( ctx, 99999UL, 250001UL, 100000UL, 100000UL, &incremental ) );
   ctx->snapshots_loading = 0;
 
-  FD_TEST( snapshot_due_for_root( ctx, 99999UL, 250001UL, 100000UL, 100000UL, &incremental, &height ) );
-  FD_TEST( !incremental && height==100000UL );
+  FD_TEST( snapshot_due_for_root( ctx, 99999UL, 250001UL, 100000UL, 100000UL, &incremental ) );
+  FD_TEST( !incremental );
 
   ctx->snapmk.next_full_block_height        = 200000UL;
   ctx->snapmk.incremental_interval_blocks   = 200UL;
   ctx->snapmk.next_incremental_block_height = ULONG_MAX;
   ctx->snapmk.base_slot                     = 100UL;
-  FD_TEST( !snapshot_due_for_root( ctx, 398UL, 250002UL, 399UL, 399UL, &incremental, &height ) );
+  FD_TEST( !snapshot_due_for_root( ctx, 398UL, 250002UL, 399UL, 399UL, &incremental ) );
   FD_TEST( !incremental );
   FD_TEST( ctx->snapmk.next_incremental_block_height==400UL );
 
-  FD_TEST( snapshot_due_for_root( ctx, 399UL, 250003UL, 400UL, 400UL, &incremental, &height ) );
-  FD_TEST( incremental && height==400UL );
+  FD_TEST( snapshot_due_for_root( ctx, 399UL, 250003UL, 400UL, 400UL, &incremental ) );
+  FD_TEST( incremental );
 
   ctx->snapmk.next_full_block_height        = 200000UL;
   ctx->snapmk.next_incremental_block_height = 200000UL;
-  FD_TEST( snapshot_due_for_root( ctx, 199999UL, 400UL, 200000UL, 200000UL, &incremental, &height ) );
+  FD_TEST( snapshot_due_for_root( ctx, 199999UL, 400UL, 200000UL, 200000UL, &incremental ) );
   FD_TEST( !incremental );
-
-  /* Once a stream closed for a snapshot, that snapshot's block height
-     holds while the root walks there, however far the consensus root
-     has moved on.  A manual snapshot request still takes over. */
-  ctx->strmk.stopping          = 1;
-  ctx->strmk.snap_incremental  = 1;
-  ctx->strmk.snap_block_height = 400UL;
-  FD_TEST( !snapshot_due_for_root( ctx, 398UL, 250002UL, 399UL, 200000UL, &incremental, &height ) );
-  FD_TEST(  snapshot_due_for_root( ctx, 399UL, 250003UL, 400UL, 200000UL, &incremental, &height ) );
-  FD_TEST( incremental && height==400UL );
-  ctx->snapmk.scheduled_at_slot = 250003UL;
-  FD_TEST(  snapshot_due_for_root( ctx, 398UL, 250003UL, 399UL, 200000UL, &incremental, &height ) );
-  FD_TEST( !incremental );
-  ctx->snapmk.scheduled_at_slot = ULONG_MAX;
-  ctx->strmk.stopping           = 0;
 
   FD_LOG_NOTICE(( "pass: test_snapshot_intervals_use_block_height" ));
 }
@@ -1548,7 +1531,8 @@ test_snapmk_start_leader_after_epoch_rollover( fd_wksp_t * wksp ) {
 }
 
 /* A snapshot, full or incremental, opens a stream once replay has
-   caught up and outside a rewards payout. */
+   caught up and outside a rewards payout.  In a payout it only ends
+   the stream that is open. */
 
 static void
 test_snapmk_start_opens_stream( fd_wksp_t * wksp,
@@ -1562,35 +1546,36 @@ test_snapmk_start_opens_stream( fd_wksp_t * wksp,
   ctx->published_root_bank_idx = bank->idx;
   ctx->snapmk.supported        = 1;
   ctx->snapmk.base_slot        = incremental ? 100UL : ULONG_MAX;
-  ctx->strmk.stopping          = 1;
   *ctx->snapmk_out = *ctx->slot_out;
-  *ctx->strmk_out  = *ctx->slot_out;
-  ulong refcnt      = bank->refcnt;
-  ulong strmk_chunk = ctx->strmk_out->chunk;
+  *ctx->strmk_out  = *ctx->epoch_out;
+  ulong refcnt  = bank->refcnt;
+  ulong out_idx = ctx->strmk_out->idx;
+  ulong seq     = test_stem_seqs[ out_idx ];
 
   /* Not before replay has caught up. */
   mock_epoch_rewards_active = 0;
   snapmk_start( ctx, test_stem, incremental );
-  FD_TEST( ctx->strmk_out->chunk==strmk_chunk && !ctx->strmk.active );
+  FD_TEST( test_stem_seqs[ out_idx ]==seq && !ctx->strmk.active );
   snapmk_done( ctx, test_stem, 1 );
 
   /* Nor during a rewards payout. */
   ctx->caught_up            = 1;
   mock_epoch_rewards_active = 1;
   snapmk_start( ctx, test_stem, incremental );
-  FD_TEST( ctx->strmk_out->chunk==strmk_chunk && !ctx->strmk.active );
+  fd_frag_meta_t const * line = test_stem_mcaches[ out_idx ]+fd_mcache_line_idx( seq, test_stem_depths[ out_idx ] );
+  FD_TEST( line->sig==REPLAY_SIG_STREAM_STOP && !ctx->strmk.active );
   snapmk_done( ctx, test_stem, 1 );
 
   mock_epoch_rewards_active = 0;
   ulong chunk = ctx->snapmk_out->chunk;
   snapmk_start( ctx, test_stem, incremental );
   fd_replay_snap_start_t const * msg = fd_chunk_to_laddr_const( ctx->snapmk_out->mem, chunk );
-  FD_TEST( ctx->strmk_out->chunk!=strmk_chunk && msg->slot==127UL && msg->base_slot==(incremental ? 100UL : 127UL) );
+  line = test_stem_mcaches[ out_idx ]+fd_mcache_line_idx( seq+1UL, test_stem_depths[ out_idx ] );
+  FD_TEST( line->sig==REPLAY_SIG_SNAP_START && msg->slot==127UL && msg->base_slot==(incremental ? 100UL : 127UL) );
   FD_TEST( ctx->strmk.active && ctx->strmk.bank_idx==bank->idx && bank->refcnt==refcnt+2UL );
-  FD_TEST( !ctx->strmk.stopping );
   snapmk_done( ctx, test_stem, 1 );
   strmk_done( ctx );
-  FD_TEST( bank->refcnt==refcnt );
+  FD_TEST( bank->refcnt==refcnt && !ctx->strmk.active );
 
   FD_LOG_NOTICE(( "pass: test_snapmk_start_opens_stream incremental=%d", incremental ));
 }
@@ -2773,73 +2758,48 @@ test_root_from_footer( fd_wksp_t * wksp ) {
   FD_LOG_NOTICE(( "pass: test_root_from_footer" ));
 }
 
-/* Serving a stream returns before the accdb root moves.  The
-   snapshots behind a fast boot stream do not hold the root while they
-   load. */
+/* The root and the pruning of a dead block wait while the stream maker
+   opens a stream, and until it has handled every frag on both of its
+   links.  The snapshots behind a fast boot stream do not hold the root
+   while they load. */
 
 static void
 test_root_waits_for_stream( fd_wksp_t * wksp ) {
   static fd_replay_tile_t ctx[ 1 ];
+  static ulong            fseq[ 1 ];
   fd_hash_t root_id = { .ul = { 100UL } };
   fd_hash_t id1     = { .ul = { 201UL } };
+  fd_hash_t id2     = { .ul = { 202UL } };
   fd_bank_t * root = setup_rooting_ctx( ctx, wksp, &root_id );
   add_block( ctx, root, 1UL, &id1 );
+  fd_bank_t * dead     = add_block( ctx, root, 2UL, &id2 );
+  ulong       dead_idx = dead->idx;
+  ulong       dead_cnt = 0UL;
+  fd_banks_mark_bank_dead( ctx->banks, dead_idx, ctx->dead_idxs, &dead_cnt );
   ctx->consensus_root      = id1;
   ctx->consensus_root_slot = 1UL;
-  ctx->strmk.active        = 1;
-  ctx->strmk.stopping      = 1;
+  ctx->snapshots_loading   = 1;
+  *ctx->strmk_out = *ctx->slot_out;
+  fseq[ 0 ]       = test_stem_seqs[ ctx->strmk_out->idx ];
+  ctx->strmk.fseq = fseq;
 
-  ctx->snapshots_loading = 1;
-  FD_TEST( !try_advance_published_root( ctx, test_stem ) );
+  /* A pinned root shows the root got past the stream maker. */
+  root->refcnt++;
+  ulong behind = ctx->metrics.storage_root_behind;
+
+  ctx->strmk.active = 1;
+  FD_TEST( !try_advance_published_root( ctx, test_stem ) && ctx->metrics.storage_root_behind==behind );
+  ctx->strmk.active = 0;
+
+  fseq[ 0 ]--;
+  FD_TEST( !try_advance_published_root( ctx, test_stem ) && ctx->metrics.storage_root_behind==behind );
+  FD_TEST( !try_prune_bank( ctx, test_stem ) && fd_banks_bank_query( ctx->banks, dead_idx ) );
+  fseq[ 0 ]++;
+
+  FD_TEST( !try_advance_published_root( ctx, test_stem ) && ctx->metrics.storage_root_behind==behind+1UL );
+  FD_TEST( try_prune_bank( ctx, test_stem ) && !fd_banks_bank_query( ctx->banks, dead_idx ) );
 
   FD_LOG_NOTICE(( "pass: test_root_waits_for_stream" ));
-}
-
-/* When the next snapshot is due behind a stream, replay sends stop on
-   the stream maker's link, settles the snapshot's block height and
-   keeps the root until the stream maker is done. */
-
-static void
-test_root_stop_settles_snapshot( fd_wksp_t * wksp,
-                                 int         fec_link ) {
-  static fd_replay_tile_t ctx[ 1 ];
-  fd_hash_t root_id = { .ul = { 100UL } };
-  fd_hash_t id1     = { .ul = { 201UL } };
-  fd_bank_t * root = setup_rooting_ctx( ctx, wksp, &root_id );
-  fd_bank_t * b1   = add_block( ctx, root, 1UL, &id1 );
-  ctx->consensus_root      = id1;
-  ctx->consensus_root_slot = 1UL;
-  ctx->caught_up           = 1;
-  ctx->strmk.active        = 1;
-  ctx->snapmk.supported    = 1;
-  ctx->snapmk.scheduled_at_slot             = ULONG_MAX;
-  ctx->snapmk.next_full_block_height        = ULONG_MAX;
-  ctx->snapmk.next_incremental_block_height = ULONG_MAX;
-  ctx->snapmk.incremental_interval_blocks   = 1UL;
-  ctx->snapmk.base_slot                     = 0UL;
-  *ctx->strmk_out = *ctx->slot_out;
-  if( fec_link ) *ctx->fec_out = *ctx->epoch_out;
-  ulong out_idx = ctx->strmk_out->idx;
-  ulong seq     = test_stem_seqs[ out_idx ];
-  ulong fec_idx = ctx->epoch_out->idx;
-  ulong fec_seq = test_stem_seqs[ fec_idx ];
-
-  FD_TEST( try_advance_published_root( ctx, test_stem ) );
-  FD_TEST( ctx->strmk.stopping && ctx->strmk.snap_incremental && ctx->strmk.snap_block_height==b1->f.block_height );
-  FD_TEST( ctx->published_root_slot==0UL );
-  FD_TEST( test_stem_seqs[ out_idx ]==seq+1UL );
-  fd_frag_meta_t const * line = test_stem_mcaches[ out_idx ]+fd_mcache_line_idx( seq, test_stem_depths[ out_idx ] );
-  FD_TEST( line->sig==REPLAY_SIG_STREAM_STOP );
-  /* the stop also goes on the FEC set link, if there is one */
-  line = test_stem_mcaches[ fec_idx ]+fd_mcache_line_idx( fec_seq, test_stem_depths[ fec_idx ] );
-  FD_TEST( test_stem_seqs[ fec_idx ]==fec_seq+(ulong)fec_link );
-  FD_TEST( !fec_link || line->sig==REPLAY_SIG_STREAM_STOP );
-
-  /* nothing more until the stream maker answers */
-  FD_TEST( !try_advance_published_root( ctx, test_stem ) );
-  FD_TEST( test_stem_seqs[ out_idx ]==seq+1UL && test_stem_seqs[ fec_idx ]==fec_seq+(ulong)fec_link );
-
-  FD_LOG_NOTICE(( "pass: test_root_stop_settles_snapshot fec_link=%d", fec_link ));
 }
 
 /* test_footer_cert_tasks drives replay_block_finalize with real signed
@@ -4709,7 +4669,7 @@ test_ag_leader_abandon_on_root_past_leader_slot( fd_wksp_t * wksp ) {
   FD_TEST( replay_out_sig( ctx, seq0 )==REPLAY_SIG_ROOT_ADVANCED );
   FD_TEST( ctx->notified_root_bank==b3 );
   mock_sched_cancel_idx = ULONG_MAX;
-  FD_TEST( try_prune_bank( ctx ) );
+  FD_TEST( try_prune_bank( ctx, test_stem ) );
   FD_TEST( mock_sched_cancel_idx==leader_idx );
   FD_TEST( !fd_banks_bank_query( ctx->banks, leader_idx ) );
 
@@ -5439,12 +5399,13 @@ test_ag_leader_fec_not_gated( fd_wksp_t * wksp ) {
   fd_hash_t mr2_0  = { .ul = { 2001UL } };
   fd_hash_t mr2_32 = { .ul = { 2002UL } };
   ulong seq0 = test_stem_seqs[ ctx->replay_out->idx ];
-  *ctx->fec_out = *ctx->slot_out;
-  ulong fec_idx   = ctx->fec_out->idx;
-  ulong fec_seq   = test_stem_seqs[ fec_idx ];
-  ulong fec_chunk = ctx->fec_out->chunk;
-  mock_store_fec.data_sz = 100U;
-  for( ulong i=0UL; i<100UL; i++ ) mock_store_data[ i ] = (uchar)i;
+  *ctx->strmk_out = *ctx->slot_out;
+  ulong fec_idx = ctx->strmk_out->idx;
+  ulong fec_seq = test_stem_seqs[ fec_idx ];
+  /* Each FEC set is bigger than a piece, so it goes out as two.  The
+     block starts with the first piece and ends with the last. */
+  mock_store_fec.data_sz = (uint)sizeof(((fd_strmk_fec_msg_t *)0)->data)+100U;
+  for( ulong i=0UL; i<sizeof(mock_store_data); i++ ) mock_store_data[ i ] = (uchar)i;
   mock_sched_capacity = ULONG_MAX;
   FD_TEST( !ctx->leader_stats.first_fec_returned_nanos );
   FD_TEST( !deliver_leader_fec( ctx, 2UL, 0U,               1UL, &id1, &zero, &mr2_0,  0 ) );
@@ -5948,8 +5909,6 @@ main( int     argc,
   test_root_newer_first( wksp );                    fd_wksp_reset( wksp, 42U );
   test_root_from_footer( wksp );                    fd_wksp_reset( wksp, 42U );
   test_root_waits_for_stream( wksp );               fd_wksp_reset( wksp, 42U );
-  test_root_stop_settles_snapshot( wksp, 0 );       fd_wksp_reset( wksp, 42U );
-  test_root_stop_settles_snapshot( wksp, 1 );       fd_wksp_reset( wksp, 42U );
   test_footer_cert_tasks( wksp );                   fd_wksp_reset( wksp, 42U );
   test_slot_completed_keeps_leader_sentinel( wksp ); fd_wksp_reset( wksp, 42U );
   test_drain_rotor_fecs( wksp );                    fd_wksp_reset( wksp, 42U );

@@ -37,15 +37,20 @@ static fd_pubkey_t test_acc_owner[ TEST_ACC_MAX ];
 static uchar       test_acc_data [ TEST_ACC_MAX ][ 256 ];
 static ulong       test_acc_len  [ TEST_ACC_MAX ];
 
+/* The reads the tile made, by fork. */
+
+static ulong test_read_cnt[ 8 ];
+
 static int
 test_accdb_read( fd_accdb_t *       accdb FD_PARAM_UNUSED,
-                 fd_accdb_fork_id_t fork_id FD_PARAM_UNUSED,
+                 fd_accdb_fork_id_t fork_id,
                  uchar const *      pubkey,
                  ulong *            out_lamports,
                  int *              out_executable,
                  uchar *            out_owner,
                  uchar *            out_data,
                  ulong *            out_data_len ) {
+  test_read_cnt[ fork_id.val&7 ]++;
   for( ulong i=0UL; i<test_acc_cnt; i++ ) {
     if( memcmp( pubkey, test_acc_key[ i ].uc, 32UL ) ) continue;
     *out_lamports   = 1UL;
@@ -60,14 +65,26 @@ test_accdb_read( fd_accdb_t *       accdb FD_PARAM_UNUSED,
   return FD_ACCDB_READ_ONE_NOCACHE_MISS;
 }
 
-#define fd_stem_publish           test_stem_publish
-#define fd_accdb_read_one_nocache test_accdb_read
+/* Whether this node's own snapshots are still loading. */
+
+static int test_loading;
+
+static int
+test_still_loading( fd_accdb_t const * accdb FD_PARAM_UNUSED ) {
+  return test_loading;
+}
+
+#define fd_stem_publish                 test_stem_publish
+#define fd_accdb_read_one_nocache       test_accdb_read
+#define fd_accdb_snapshot_still_loading test_still_loading
 #include "fd_strmk_tile.c"
+#undef fd_accdb_snapshot_still_loading
 #undef fd_accdb_read_one_nocache
 #undef fd_stem_publish
 #include "../../util/tmpl/fd_unit_test.c"
 
 #include <stdlib.h>
+#include <fcntl.h>
 
 struct keys_env {
   fd_strmk_t * ctx;
@@ -171,18 +188,30 @@ FD_UNIT_TEST( keys_prune ) {
   keys_env_destroy( env );
 }
 
-/* A full pool frees the keys older than the window, else drops. */
+/* A full pool frees the keys older than the window, else drops.  A
+   snapshot below a lost key gets no stream; replay still gets its
+   answer. */
 
 FD_UNIT_TEST( keys_full ) {
   keys_env_t env[1];
   keys_env_create( env );
+  fd_stem_context_t stem[ 1 ] = { { 0 } };
   keys_fill( env, 100UL, STRMK_KEY_MAX, 1UL );
   FD_TEST( strmk_key_pool_used( env->ctx->key_pool )==STRMK_KEY_MAX );
   keys_fill( env, 101UL, 1UL, STRMK_KEY_MAX+1UL );
   FD_TEST( env->ctx->metrics.key_dropped_cnt==1UL );
+  env->ctx->frag.start.slot = 100UL;
+  test_publish_cnt = 0UL;
+  after_frag( env->ctx, 0UL, 0UL, REPLAY_SIG_SNAP_START, 0UL, 0UL, 0UL, stem );
+  FD_TEST( test_publish_cnt==1UL && test_publish_sig==0UL && env->ctx->cur==UINT_MAX );
+
+  env->ctx->dropped_slot = 0UL;
   keys_fill( env, 100UL+STRMK_WINDOW, 1UL, STRMK_KEY_MAX+1UL );
   FD_TEST( env->ctx->metrics.key_dropped_cnt==1UL );
   FD_TEST( strmk_key_pool_used( env->ctx->key_pool )==1UL );
+  env->ctx->frag.start.slot = 99UL;
+  after_frag( env->ctx, 0UL, 1UL, REPLAY_SIG_SNAP_START, 0UL, 0UL, 0UL, stem );
+  FD_TEST( test_publish_cnt==2UL && env->ctx->cur==UINT_MAX );
   keys_env_destroy( env );
 }
 
@@ -224,7 +253,9 @@ FD_UNIT_TEST( txn_keys ) {
   FD_TEST( !fd_alut_state_encode( &meta, test_acc_data[ 0 ], FD_LOOKUP_TABLE_META_SIZE ) );
   for( ulong i=0UL; i<3UL; i++ ) ((fd_pubkey_t *)( test_acc_data[ 0 ]+FD_LOOKUP_TABLE_META_SIZE ))[ i ].ul[0] = 100UL+i;
 
+  memset( test_read_cnt, 0, sizeof(test_read_cnt) );
   strmk_store_txn( env->ctx, msg );
+  FD_TEST( test_read_cnt[ 3 ]==1UL );
   FD_TEST( env->ctx->metrics.key_cnt==5UL && strmk_key_pool_used( env->ctx->key_pool )==5UL );
   FD_TEST( key_stored( env, 1UL ) && key_stored( env, 2UL ) && key_stored( env, 10UL ) );
   FD_TEST( key_stored( env, 102UL ) && key_stored( env, 100UL ) && !key_stored( env, 101UL ) );
@@ -238,7 +269,13 @@ FD_UNIT_TEST( txn_keys ) {
   test_acc_cnt = 0UL;
   ((fd_pubkey_t *)payload)[ 2 ].ul[0] = 11UL;
   strmk_store_txn( env->ctx, msg );
-  FD_TEST( env->ctx->metrics.key_cnt==11UL && key_stored( env, 11UL ) );
+  FD_TEST( env->ctx->metrics.key_cnt==11UL && key_stored( env, 11UL ) && !env->ctx->dropped_slot );
+
+  /* while this node's own snapshots load, the block's keys count as lost */
+  test_loading = 1;
+  strmk_store_txn( env->ctx, msg );
+  test_loading = 0;
+  FD_TEST( env->ctx->dropped_slot==7UL );
   keys_env_destroy( env );
 }
 
@@ -320,7 +357,7 @@ FD_UNIT_TEST( leader_fec_keys ) {
   FD_TEST( ctx->metrics.key_cnt==6UL );
 
   /* a block whose transaction does not parse */
-  ulong bad_sz = sizeof(ulong)+sizeof(mblk)+6000UL;
+  ulong bad_sz = sizeof(ulong)+sizeof(mblk)+4900UL;
   msg->slot = 9UL;
   memset( msg->data, 0xFF, bad_sz );
   memcpy( msg->data, batch, sizeof(ulong)+sizeof(mblk) );
@@ -363,24 +400,56 @@ FD_UNIT_TEST( programdata_key ) {
   keys_env_destroy( env );
 }
 
-/* The stop message closes the stream, if any, and answers replay. */
+/* A new key is read where the parent of the block that touches it had
+   it.  The keys of a block past the stream's epoch are stored, not
+   sent. */
+
+FD_UNIT_TEST( read_at_parent ) {
+  keys_env_t env[1];
+  keys_env_create( env );
+  fd_strmk_t * ctx = env->ctx;
+  ctx->zstd = ZSTD_createCStream();
+  FD_TEST( ctx->zstd );
+  ctx->cur = 0U;
+  ctx->stream[ 0 ].fd          = open( "/dev/null", O_WRONLY );
+  ctx->stream[ 0 ].start_slot  = 5UL;
+  ctx->stream[ 0 ].end_slot    = 9UL;
+  ctx->stream[ 0 ].fork_id.val = 1;
+  FD_TEST( ctx->stream[ 0 ].fd>=0 );
+
+  fd_strmk_txn_msg_t msg[1];
+  memset( msg, 0, sizeof(*msg) );
+  msg->slot               = 7UL;
+  msg->parent_fork_id.val = 3;
+  ((fd_pubkey_t *)msg->txn->payload)[ 0 ].ul[0] = 1UL;
+  ((fd_pubkey_t *)msg->txn->payload)[ 1 ].ul[0] = 2UL;
+  TXN( msg->txn )->acct_addr_cnt = 2;
+
+  test_acc_cnt = 0UL;
+  memset( test_read_cnt, 0, sizeof(test_read_cnt) );
+  strmk_store_txn( ctx, msg );
+  FD_TEST( test_read_cnt[ 3 ]==2UL && !test_read_cnt[ 1 ] && ctx->metrics.appendvec_cnt==1UL );
+
+  msg->slot               = 10UL;
+  msg->parent_fork_id.val = 4;
+  ((fd_pubkey_t *)msg->txn->payload)[ 0 ].ul[0] = 3UL;
+  ((fd_pubkey_t *)msg->txn->payload)[ 1 ].ul[0] = 4UL;
+  strmk_store_txn( ctx, msg );
+  FD_TEST( !test_read_cnt[ 4 ] && key_stored( env, 3UL ) && key_stored( env, 4UL ) && ctx->metrics.appendvec_cnt==1UL );
+
+  close( ctx->stream[ 0 ].fd );
+  ZSTD_freeCStream( ctx->zstd );
+  keys_env_destroy( env );
+}
+
+/* The stop message closes the stream, if any.  Replay gets no answer. */
 
 FD_UNIT_TEST( stop ) {
   keys_env_t env[1];
   keys_env_create( env );
-  env->ctx->replay_out_idx = 1UL;
-  env->ctx->in_cnt         = 1UL;
-  fd_stem_context_t stem[ 1 ] = { { 0 } };
   test_publish_cnt = 0UL;
-  after_frag( env->ctx, 0UL, 0UL, REPLAY_SIG_STREAM_STOP, 0UL, 0UL, 0UL, stem );
-  FD_TEST( test_publish_cnt==1UL && test_publish_sig==0UL && env->ctx->cur==UINT_MAX );
-
-  /* with two queues the stream ends at the second stop */
-  env->ctx->in_cnt = 2UL;
-  after_frag( env->ctx, 1UL, 0UL, REPLAY_SIG_STREAM_STOP, 0UL, 0UL, 0UL, stem );
-  FD_TEST( test_publish_cnt==1UL );
-  after_frag( env->ctx, 0UL, 1UL, REPLAY_SIG_STREAM_STOP, 0UL, 0UL, 0UL, stem );
-  FD_TEST( test_publish_cnt==2UL );
+  after_frag( env->ctx, 0UL, 0UL, REPLAY_SIG_STREAM_STOP, 0UL, 0UL, 0UL, NULL );
+  FD_TEST( !test_publish_cnt && env->ctx->cur==UINT_MAX );
   keys_env_destroy( env );
 }
 

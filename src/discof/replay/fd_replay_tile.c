@@ -3543,19 +3543,9 @@ snapshot_due_for_root( fd_replay_tile_t * ctx,
                        ulong              advanceable_root_slot,
                        ulong              advanceable_root_block_height,
                        ulong              consensus_root_block_height,
-                       int *              out_incremental,
-                       ulong *            out_block_height ) {
-  *out_incremental  = 0;
-  *out_block_height = ULONG_MAX;
+                       int *              out_incremental ) {
+  *out_incremental = 0;
   if( FD_LIKELY( !ctx->snapmk.supported || ctx->snapmk.active || ctx->snapshots_loading ) ) return 0;
-
-  /* A stream closed for this snapshot, so its block height is settled:
-     the root walks there, not to a later one. */
-  if( FD_UNLIKELY( ctx->strmk.stopping ) ) {
-    *out_incremental  = ctx->strmk.snap_incremental && advanceable_root_slot<ctx->snapmk.scheduled_at_slot;
-    *out_block_height = ctx->strmk.snap_block_height;
-    return advanceable_root_block_height>=ctx->strmk.snap_block_height || advanceable_root_slot>=ctx->snapmk.scheduled_at_slot;
-  }
 
   int   caught_up   = ctx->caught_up; /* suspend periodic snaps until caught up */
   ulong full_target = ULONG_MAX;
@@ -3592,8 +3582,7 @@ snapshot_due_for_root( fd_replay_tile_t * ctx,
   int   incremental = incremental_target<full_target;
   if( FD_UNLIKELY( incremental ) ) target = incremental_target;
   if( FD_LIKELY( advanceable_root_block_height<target ) ) return 0;
-  *out_incremental  = incremental;
-  *out_block_height = target;
+  *out_incremental = incremental;
   return 1;
 }
 
@@ -3601,6 +3590,17 @@ static void
 snapmk_start( fd_replay_tile_t *  ctx,
               fd_stem_context_t * stem,
               int                 incremental );
+
+/* strmk_caught_up returns 1 if the stream maker has handled every
+   frag it was sent.  Rooting and pruning take away the forks it reads
+   those frags' accounts at. */
+
+static int
+strmk_caught_up( fd_replay_tile_t const *  ctx,
+                 fd_stem_context_t const * stem ) {
+  if( FD_LIKELY( ctx->strmk_out->idx==ULONG_MAX ) ) return 1;
+  return !fd_seq_lt( fd_fseq_query( ctx->strmk.fseq ), stem->seqs[ ctx->strmk_out->idx ] );
+}
 
 static int
 try_advance_published_root( fd_replay_tile_t *  ctx,
@@ -3610,6 +3610,10 @@ try_advance_published_root( fd_replay_tile_t *  ctx,
 
   /* accdb does not root while producing a snapshot. */
   if( FD_UNLIKELY( ctx->snapmk.active ) ) return 0;
+
+  /* The stream maker reads the root's bank while it opens a stream,
+     and reads accounts at the parents of the blocks it was sent. */
+  if( FD_UNLIKELY( ctx->strmk.active || !strmk_caught_up( ctx, stem ) ) ) return 0;
 
   /* If the new root is not available because the bank is/has been
      evicted, we can't advance the root.  Try again later. */
@@ -3629,24 +3633,6 @@ try_advance_published_root( fd_replay_tile_t *  ctx,
   FD_TEST( published_root_bank );
   ulong published_root_block_height = published_root_bank->f.block_height;
   ulong consensus_root_block_height = target_bank->f.block_height;
-
-  /* Serving a fast boot stream holds the root at its start slot until
-     the next snapshot and stream are due.  Once the next snapshot is
-     due, have strmk end its current stream and start a new one. */
-  if( FD_UNLIKELY( ctx->strmk.active ) ) {
-    int   incremental;
-    ulong block_height;
-    if( FD_UNLIKELY( !ctx->strmk.stopping &&
-                     snapshot_due_for_root( ctx, published_root_block_height, target_bank->f.slot, consensus_root_block_height, consensus_root_block_height, &incremental, &block_height ) ) ) {
-      fd_stem_publish( stem, ctx->strmk_out->idx, REPLAY_SIG_STREAM_STOP, ctx->strmk_out->chunk, 0UL, 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
-      if( ctx->fec_out->idx!=ULONG_MAX ) fd_stem_publish( stem, ctx->fec_out->idx, REPLAY_SIG_STREAM_STOP, ctx->fec_out->chunk, 0UL, 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
-      ctx->strmk.stopping          = 1;
-      ctx->strmk.snap_incremental  = !!incremental;
-      ctx->strmk.snap_block_height = block_height;
-      return 1;
-    }
-    return 0;
-  }
 
   ulong advanceable_root_idx = ULONG_MAX;
   if( FD_UNLIKELY( !fd_banks_advance_root_prepare( ctx->banks, target_bank->idx, &advanceable_root_idx ) ) ) {
@@ -3701,15 +3687,13 @@ try_advance_published_root( fd_replay_tile_t *  ctx,
     if( FD_UNLIKELY( ctx->timing_slot_of_bank[ b ]!=fd_timing_slot_pool_idx_null( ctx->timing_slot_pool ) && !fd_banks_bank_query( ctx->banks, b ) ) ) timing_slot_release( ctx, b );
   }
 
-  int   snap_incremental;
-  ulong snap_block_height;
-  int   snap_due = snapshot_due_for_root( ctx,
-                                          published_root_block_height,
-                                          advanceable_root_slot,
-                                          bank->f.block_height,
-                                          consensus_root_block_height,
-                                          &snap_incremental,
-                                          &snap_block_height );
+  int snap_incremental;
+  int snap_due = snapshot_due_for_root( ctx,
+                                        published_root_block_height,
+                                        advanceable_root_slot,
+                                        bank->f.block_height,
+                                        consensus_root_block_height,
+                                        &snap_incremental );
 
   ctx->published_root_slot     = advanceable_root_slot;
   ctx->published_root_bank_idx = advanceable_root_idx;
@@ -3761,7 +3745,10 @@ try_prune_sched( fd_replay_tile_t * ctx ) {
 }
 
 static int
-try_prune_bank( fd_replay_tile_t * ctx ) {
+try_prune_bank( fd_replay_tile_t *        ctx,
+                fd_stem_context_t const * stem ) {
+  if( FD_UNLIKELY( !strmk_caught_up( ctx, stem ) ) ) return 0;
+
   fd_banks_prune_cancel_info_t cancel_info[ 1 ];
 
   int pruned = fd_banks_prune_one_bank( ctx->banks, cancel_info );
@@ -3897,7 +3884,7 @@ after_credit( fd_replay_tile_t *  ctx,
     return;
   }
 
-  if( FD_UNLIKELY( try_prune_bank( ctx ) ) ) {
+  if( FD_UNLIKELY( try_prune_bank( ctx, stem ) ) ) {
     *charge_busy = 1;
     *opt_poll_in = 0;
     return;
@@ -4432,21 +4419,24 @@ snapmk_start( fd_replay_tile_t *  ctx,
   }
 
   /* update internal state */
-  ctx->snapmk.active  = 1;
-  ctx->strmk.stopping = 0;
+  ctx->snapmk.active = 1;
 
   if( FD_LIKELY( ctx->strmk_out->idx==ULONG_MAX || !ctx->caught_up ) ) return;
 
   /* strmk cannot open a new stream during the rewards distribution
-     period as the stream does not serve all stake accounts. */
+     period as the stream does not serve all stake accounts.  The
+     stream it has open ends at every snapshot. */
   fd_sysvar_epoch_rewards_t epoch_rewards[1];
   if( FD_UNLIKELY( !fd_sysvar_epoch_rewards_read( ctx->accdb, bank->accdb_fork_id, epoch_rewards ) ) ) epoch_rewards->active = 0;
-  if( FD_UNLIKELY( epoch_rewards->active ) ) return;
+  if( FD_UNLIKELY( epoch_rewards->active ) ) {
+    fd_stem_publish( stem, ctx->strmk_out->idx, REPLAY_SIG_STREAM_STOP, ctx->strmk_out->chunk, 0UL, 0UL, 0UL, tspub );
+    return;
+  }
 
   /* The stream maker gets the same message on its own link, behind
-     the transactions it has to see first.  A stream keeps the bank
-     and its epoch credits too, for its manifest. */
-  FD_CHECK_CRIT( !ctx->strmk.active, "stream start while a stream is open" );
+     the transactions it has to see first.  It keeps the bank and its
+     epoch credits until it has opened the stream. */
+  FD_CHECK_CRIT( !ctx->strmk.active, "stream start while the last one is opening" );
   fd_replay_snap_start_t * strmk_msg = fd_chunk_to_laddr( ctx->strmk_out->mem, ctx->strmk_out->chunk );
   *strmk_msg = *msg;
   fd_stem_publish( stem, ctx->strmk_out->idx, sig, ctx->strmk_out->chunk, sz, 0UL, 0UL, tspub );
@@ -4491,8 +4481,8 @@ snapmk_done( fd_replay_tile_t *  ctx,
   ctx->snapmk.active = 0;
 }
 
-/* strmk_done reacts to the stream maker ending its stream: the bank
-   is released and the published root can move on. */
+/* strmk_done reacts to the stream maker being done with the snapshot
+   bank: the bank is released and the published root can move on. */
 
 static void
 strmk_done( fd_replay_tile_t * ctx ) {
@@ -4594,7 +4584,7 @@ admin_snap_create( fd_replay_tile_t *  ctx,
     return;
   }
 
-  if( FD_UNLIKELY( ctx->snapmk.active ) ) {
+  if( FD_UNLIKELY( ctx->snapmk.active || ctx->strmk.active ) ) {
     FD_LOG_WARNING(( "admin requested snapshot creation, but currently busy creating another snapshot. ignoring ..." ));
     admin_respond( ctx, stem, FD_ADMINCTL_CMD_SNAP_CREATE, FD_SNAPSHOT_CREATE_RESULT_BUSY );
     return;
@@ -4603,19 +4593,6 @@ admin_snap_create( fd_replay_tile_t *  ctx,
   if( FD_UNLIKELY( ctx->snapshots_loading ) ) {
     FD_LOG_WARNING(( "admin requested snapshot creation, but the fast boot stream is still loading. ignoring ..." ));
     admin_respond( ctx, stem, FD_ADMINCTL_CMD_SNAP_CREATE, FD_SNAPSHOT_CREATE_RESULT_BUSY );
-    return;
-  }
-
-  /* A stream holds the published root; it ends for a scheduled snapshot. */
-  if( FD_UNLIKELY( ctx->strmk.active ) ) {
-    if( FD_UNLIKELY( ctx->snapmk.scheduled_at_slot!=ULONG_MAX ) ) {
-      FD_LOG_WARNING(( "admin requested snapshot creation, but a snapshot is already scheduled at slot %lu. ignoring ...", ctx->snapmk.scheduled_at_slot ));
-      admin_respond( ctx, stem, FD_ADMINCTL_CMD_SNAP_CREATE, FD_SNAPSHOT_CREATE_RESULT_BUSY );
-      return;
-    }
-
-    ctx->snapmk.scheduled_at_slot = ctx->published_root_slot+1UL;
-    admin_respond( ctx, stem, FD_ADMINCTL_CMD_SNAP_CREATE, FD_ADMINCTL_RESULT_SUCCESS );
     return;
   }
 
@@ -5273,8 +5250,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->highwater_leader_slot = ULONG_MAX;
   ctx->leader_parent_unconfirmed = 0;
   ctx->votor_leader_switch->slot = ULONG_MAX;
-  ctx->strmk.active   = 0;
-  ctx->strmk.stopping = 0;
+  ctx->strmk.active = 0;
 
   ctx->votor_final->slot       = ULONG_MAX;
   ctx->votor_parent_ready_slot = 0UL;
@@ -5355,7 +5331,11 @@ unprivileged_init( fd_topo_t const *      topo,
   *ctx->rotor_out  = out1( topo, tile, "replay_repair" );
   *ctx->snapmk_out = out1( topo, tile, "replay_snapmk" ); FD_TEST( ctx->snapmk.supported == (ctx->snapmk_out->idx!=ULONG_MAX) );
   *ctx->strmk_out  = out1( topo, tile, "replay_strmk"  );
-  *ctx->fec_out    = out1( topo, tile, "replay_fec"    );
+
+  if( FD_UNLIKELY( ctx->strmk_out->idx!=ULONG_MAX ) ) {
+    fd_topo_tile_t const * strmk = &topo->tiles[ fd_topo_find_tile( topo, "strmk", 0UL ) ];
+    ctx->strmk.fseq = strmk->in_link_fseq[ fd_topo_find_tile_in_link( topo, strmk, "replay_strmk", 0UL ) ];
+  }
 
   ctx->exec_cnt = 0UL;
   for( ulong i=0UL; i<FD_SCHED_MAX_EXEC_TILE_CNT; i++ ) ctx->exec_out[ i ].idx = ULONG_MAX;
@@ -5504,8 +5484,10 @@ during_housekeeping( fd_replay_tile_t * ctx ) {
    returnable_frag publishes the most on a completed sigverify task:
    slot dead plus one txn_executed per transaction.  Every
    after_credit path that publishes returns nonzero, which skips the
-   input poll, except REPLAY_SIG_SLOT_STATES, which adds one to each. */
-#define STEM_BURST (fd_ulong_max( 5UL, FD_EXECRP_SIGVERIFY_SIG_PARA+2UL ))
+   input poll, except REPLAY_SIG_SLOT_STATES, which adds one to each.
+   A FEC set of our own block goes to the stream maker in up to 7
+   pieces. */
+#define STEM_BURST (fd_ulong_max( 7UL, FD_EXECRP_SIGVERIFY_SIG_PARA+2UL ))
 
 /* Housekeeping interval in nanoseconds, tuned independently of output-link
    depths. */

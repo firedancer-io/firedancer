@@ -312,14 +312,21 @@ struct fd_strmk_txn_msg {
 };
 typedef struct fd_strmk_txn_msg fd_strmk_txn_msg_t;
 
+/* A FEC set of a block this node produced goes to the stream maker
+   on the same link (REPLAY_SIG_STREAM_FEC), in up to 7 pieces that
+   are no bigger than a transaction message. */
+
 struct fd_strmk_fec_msg {
   ulong              slot;
   fd_accdb_fork_id_t parent_fork_id;
   int                first;
   int                eob;
-  uchar              data[ FD_SHREDDER_NORMAL_FEC_SET_PAYLOAD_SZ ];
+  uchar              data[ sizeof(fd_strmk_txn_msg_t)-24UL ];
 };
 typedef struct fd_strmk_fec_msg fd_strmk_fec_msg_t;
+
+FD_STATIC_ASSERT( sizeof(fd_strmk_fec_msg_t)<=sizeof(fd_strmk_txn_msg_t), strmk_fec_msg );
+FD_STATIC_ASSERT( 7UL*sizeof(((fd_strmk_fec_msg_t *)0)->data)>=FD_SHREDDER_NORMAL_FEC_SET_PAYLOAD_SZ, strmk_fec_msg );
 
 /* fd_replay_final_cert carries the finalization cert parsed out of an
    Alpenglow block footer. */
