@@ -11,6 +11,7 @@ FD_PROTOTYPES_BEGIN
    reconstructed topology as before.  Otherwise the running validator
    is discovered from its bootinfo descriptor; opt_name selects an
    instance when more than one is running (NULL or empty for auto).
+   Passing opt_name with --config or FIREDANCER_CONFIG_TOML is an error.
    Logs an error and exits on failure. */
 
 fd_adminctl_t *
