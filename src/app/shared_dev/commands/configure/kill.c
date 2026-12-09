@@ -20,7 +20,7 @@ init_perm( fd_cap_chk_t *   chk,
   fd_cap_chk_root( chk, NAME, "check all open file descriptors in `/proc/`" );
 }
 
-static void
+static int
 cmdline( char * buf,
          size_t len,
          ulong  pid ) {
@@ -28,17 +28,23 @@ cmdline( char * buf,
   FD_TEST( fd_cstr_printf_check( path, PATH_MAX, NULL, "/proc/%lu/cmdline", pid ) );
 
   FILE * fp = fopen( path, "r" );
-  if( FD_UNLIKELY( !fp && errno==ENOENT ) ) {
+  if( FD_UNLIKELY( !fp && (errno==ENOENT || errno==ESRCH) ) ) {
     buf[ 0 ] = '\0';
-    return;
+    return 1;
   }
   if( FD_UNLIKELY( !fp ) ) FD_LOG_ERR(( "error opening `/proc/%lu/cmdline` (%i-%s)", pid, errno, fd_io_strerror( errno ) ));
 
   ulong read = fread( buf, 1, len - 1, fp );
-  if( FD_UNLIKELY( ferror( fp ) ) ) FD_LOG_ERR(( "error reading `/proc/%lu/cmdline` (%i-%s)", pid, errno, fd_io_strerror( errno ) ));
+  int read_errno = ferror( fp ) ? errno : 0;
   if( FD_UNLIKELY( fclose( fp ) ) ) FD_LOG_ERR(( "error closing `/proc/%lu/cmdline` (%i-%s)", pid, errno, fd_io_strerror( errno ) ));
+  if( FD_UNLIKELY( read_errno==ESRCH ) ) {
+    buf[ 0 ] = '\0';
+    return 1;
+  }
+  if( FD_UNLIKELY( read_errno ) ) FD_LOG_ERR(( "error reading `/proc/%lu/cmdline` (%i-%s)", pid, read_errno, fd_io_strerror( read_errno ) ));
 
   buf[ read ] = '\0';
+  return 0;
 }
 
 /* hugetlb_kib returns the process's HugetlbPages: usage from
@@ -54,7 +60,7 @@ hugetlb_kib( ulong pid ) {
   FD_TEST( fd_cstr_printf_check( path, PATH_MAX, NULL, "/proc/%lu/status", pid ) );
 
   int fd = open( path, O_RDONLY|O_CLOEXEC );
-  if( FD_UNLIKELY( -1==fd && errno==ENOENT ) ) return 0UL;
+  if( FD_UNLIKELY( -1==fd && (errno==ENOENT || errno==ESRCH) ) ) return 0UL;
   if( FD_UNLIKELY( -1==fd ) ) FD_LOG_ERR(( "error opening `%s` (%i-%s)", path, errno, fd_io_strerror( errno ) ));
 
   /* status is small (~1.5 KiB); one read gets it all */
@@ -63,8 +69,10 @@ hugetlb_kib( ulong pid ) {
   do {
     sz = read( fd, buf, sizeof(buf)-1UL );
   }while( FD_UNLIKELY( -1L==sz && errno==EINTR ) );
-  if( FD_UNLIKELY( sz<0L ) ) FD_LOG_ERR(( "error reading `%s` (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+  int read_errno = errno;
   if( FD_UNLIKELY( -1==close( fd ) ) ) FD_LOG_ERR(( "error closing `%s` (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+  if( FD_UNLIKELY( sz<0L && read_errno==ESRCH ) ) return 0UL; /* exited since the open */
+  if( FD_UNLIKELY( sz<0L ) ) FD_LOG_ERR(( "error reading `%s` (%i-%s)", path, read_errno, fd_io_strerror( read_errno ) ));
   buf[ sz ] = '\0';
 
   char const * line = strstr( buf, "\nHugetlbPages:" );
@@ -136,7 +144,7 @@ check_binary( ulong pid ) {
        but cmdline is world-readable; match its suffix like the
        historical scan. */
     char proc_cmdline[ PATH_MAX ];
-    cmdline( proc_cmdline, PATH_MAX, pid );
+    if( FD_UNLIKELY( cmdline( proc_cmdline, PATH_MAX, pid ) ) ) return KILL_NO;
     ulong cmdline_len = strlen( proc_cmdline );
     exe_len = (long)fd_ulong_min( cmdline_len, PATH_MAX-1UL );
     fd_memcpy( exe, proc_cmdline, (ulong)exe_len );
@@ -169,7 +177,7 @@ check_hugepages( config_t const * config,
   char path[ PATH_MAX ];
   FD_TEST( fd_cstr_printf_check( path, PATH_MAX, NULL, "/proc/%lu/maps", pid ) );
   FILE * fp = fopen( path, "r" );
-  if( FD_UNLIKELY( !fp && errno==ENOENT ) ) return KILL_NO;
+  if( FD_UNLIKELY( !fp && (errno==ENOENT || errno==ESRCH) ) ) return KILL_NO;
   else if( FD_UNLIKELY( !fp && errno==EACCES ) ) return KILL_CANT_INSPECT; /* unprivileged check; hugetlb user needs root inspection */
   else if( FD_UNLIKELY( !fp ) ) FD_LOG_ERR(( "error opening `%s` (%i-%s)", path, errno, fd_io_strerror( errno ) ));
 
@@ -185,10 +193,11 @@ check_hugepages( config_t const * config,
 
     if( FD_UNLIKELY( strstr( line, "anon_hugepage" ) || strstr( line, "memfd:" ) ) ) maybe_huge = 1;
   }
-  if( FD_UNLIKELY( ferror( fp ) ) )
-    FD_LOG_ERR(( "error reading `%s` (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+  int read_errno = ferror( fp ) ? errno : 0;
   if( FD_LIKELY( fclose( fp ) ) )
     FD_LOG_ERR(( "error closing `%s` (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+  if( FD_UNLIKELY( read_errno==ESRCH ) ) return KILL_NO;
+  if( FD_UNLIKELY( read_errno ) ) FD_LOG_ERR(( "error reading `%s` (%i-%s)", path, read_errno, fd_io_strerror( read_errno ) ));
 
   if( FD_UNLIKELY( result ) ) return result;
 
@@ -198,7 +207,7 @@ check_hugepages( config_t const * config,
 
   FD_TEST( fd_cstr_printf_check( path, PATH_MAX, NULL, "/proc/%lu/numa_maps", pid ) );
   fp = fopen( path, "r" );
-  if( FD_UNLIKELY( !fp && errno==ENOENT ) ) return KILL_NO;
+  if( FD_UNLIKELY( !fp && (errno==ENOENT || errno==ESRCH) ) ) return KILL_NO;
   else if( FD_UNLIKELY( !fp ) ) FD_LOG_ERR(( "error opening `%s` (%i-%s)", path, errno, fd_io_strerror( errno ) ));
 
   while( FD_LIKELY( fgets( line, 4096, fp ) ) ) {
@@ -208,10 +217,12 @@ check_hugepages( config_t const * config,
       break;
     }
   }
-  if( FD_UNLIKELY( ferror( fp ) ) )
-    FD_LOG_ERR(( "error reading `%s` (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+  read_errno = ferror( fp ) ? errno : 0;
   if( FD_LIKELY( fclose( fp ) ) )
     FD_LOG_ERR(( "error closing `%s` (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+  if( FD_UNLIKELY( read_errno==ESRCH ) ) return KILL_NO; /* exited mid-read */
+  if( FD_UNLIKELY( read_errno ) )
+    FD_LOG_ERR(( "error reading `%s` (%i-%s)", path, read_errno, fd_io_strerror( read_errno ) ));
 
   return result;
 }
@@ -355,7 +366,7 @@ init( config_t const * config ) {
        recycled since the scan, the new owner is not our target. */
     if( FD_UNLIKELY( proc_start_time( matched[ i ] )!=matched_start[ i ] ) ) continue;
     char proc_cmdline[ PATH_MAX ];
-    cmdline( proc_cmdline, PATH_MAX, matched[ i ] );
+    if( FD_UNLIKELY( cmdline( proc_cmdline, PATH_MAX, matched[ i ] ) ) ) continue;
     FD_LOG_NOTICE(( "killing process `%s` (%lu): %s", proc_cmdline, matched[ i ], kill_reason( match_err[ i ] ) ));
     if( FD_UNLIKELY( -1==kill( (int)matched[ i ], SIGKILL ) && errno!=ESRCH ) ) FD_LOG_ERR(( "kill failed (%i-%s)", errno, fd_io_strerror( errno ) ));
   }
@@ -372,10 +383,10 @@ check( config_t const * config,
   int   match_err[ MATCHED_MAX ];
   ulong matched_cnt = kill_scan( config, matched, matched_start, match_err );
 
-  if( FD_UNLIKELY( matched_cnt ) ) {
+  for( ulong i=0UL; i<matched_cnt; i++ ) {
     char proc_cmdline[ PATH_MAX ];
-    cmdline( proc_cmdline, PATH_MAX, matched[ 0 ] );
-    NOT_CONFIGURED( "process `%s` (%lu) %s", proc_cmdline, matched[ 0 ], kill_reason( match_err[ 0 ] ) );
+    if( FD_UNLIKELY( cmdline( proc_cmdline, PATH_MAX, matched[ i ] ) ) ) continue;
+    NOT_CONFIGURED( "process `%s` (%lu) %s", proc_cmdline, matched[ i ], kill_reason( match_err[ i ] ) );
   }
 
   CONFIGURE_OK();
