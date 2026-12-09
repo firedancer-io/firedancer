@@ -152,6 +152,12 @@ struct fd_replay_slot_completed {
   } inflation;
 
   struct {
+    double total;
+    double validator;
+    double foundation;
+  } inflation_rate;
+
+  struct {
     ulong lamports_per_uint8_year;
     double exemption_threshold;
     uchar burn_percent;

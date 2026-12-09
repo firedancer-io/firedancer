@@ -5836,6 +5836,12 @@ message MetricsRpcRequestHandled {
   uint64 invalid = 28;
   // GET /health
   uint64 health = 29;
+  // getEpochSchedule
+  uint64 get_epoch_schedule = 30;
+  // getInflationRate
+  uint64 get_inflation_rate = 31;
+  // getStakeMinimumDelegation
+  uint64 get_stake_minimum_delegation = 32;
 }
 
 // Time to handle one HTTP request or WebSocket message, excluding socket I/O

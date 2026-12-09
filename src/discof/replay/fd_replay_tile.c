@@ -1211,6 +1211,17 @@ publish_slot_completed( fd_replay_tile_t *        ctx,
   slot_info->inflation.initial         = inflation.initial;
   slot_info->inflation.taper           = inflation.taper;
 
+  if( FD_UNLIKELY( ctx->rpc_enabled ) ) {
+    fd_rewards_inflation_rate( bank,
+                               &slot_info->inflation_rate.total,
+                               &slot_info->inflation_rate.validator,
+                               &slot_info->inflation_rate.foundation );
+  } else {
+    slot_info->inflation_rate.total      = 0.0;
+    slot_info->inflation_rate.validator  = 0.0;
+    slot_info->inflation_rate.foundation = 0.0;
+  }
+
   fd_rent_t rent = bank->f.rent;
   slot_info->rent.burn_percent            = rent.burn_percent;
   slot_info->rent.lamports_per_uint8_year = rent.lamports_per_uint8_year;

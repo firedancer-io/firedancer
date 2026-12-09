@@ -100,6 +100,29 @@ slot_in_year_for_inflation( fd_bank_t const * bank ) {
                                                    inflation_start_slot, inflation_start_slot + num_slots );
 }
 
+void
+fd_rewards_inflation_rate( fd_bank_t const * bank,
+                           double *          out_total,
+                           double *          out_validator,
+                           double *          out_foundation ) {
+  if( FD_FEATURE_ACTIVE_BANK( bank, remove_runtime_float_ops ) ) {
+    ulong inflation_start_slot = inflation_start_slot_aligned_to_rewards( bank, &bank->f.epoch_schedule );
+    ulong rate_scaled          = fd_integer_inflation_rate( bank, inflation_start_slot );
+    double rate                = (double)rate_scaled / (double)FD_INTEGER_INFLATION_RATE_SCALE;
+    *out_total      = rate;
+    *out_validator  = rate;
+    *out_foundation = 0.0;
+    return;
+  }
+  fd_inflation_t const * inflation = &bank->f.inflation;
+  double slot_in_year              = slot_in_year_for_inflation( bank );
+  double t                         = total( inflation, slot_in_year );
+  volatile double f                = (slot_in_year < inflation->foundation_term) ? inflation->foundation * t : 0.0;
+  *out_total      = t;
+  *out_foundation = f;
+  *out_validator  = t - f;
+}
+
 /* https://github.com/anza-xyz/agave/blob/9bcf93e368b5fb52c21677ed8c7f0360eb93b5b7/runtime/src/bank.rs#L6265-L6270 */
 void
 fd_apply_double_disinflation_rate( fd_bank_t * bank ) {

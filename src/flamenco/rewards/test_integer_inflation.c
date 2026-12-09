@@ -364,7 +364,7 @@ test_scenarios( void ) {
     setup_scenario( s );
     set_epoch( v->epoch );
 
-    FD_TEST( integer_inflation_rate( bank, inflation_start_slot_aligned_to_rewards( bank, &bank->f.epoch_schedule ) )==v->rate );
+    FD_TEST( fd_integer_inflation_rate( bank, inflation_start_slot_aligned_to_rewards( bank, &bank->f.epoch_schedule ) )==v->rate );
     FD_TEST( calculate_epoch_inflation_rewards( bank, CAPITALIZATION, v->epoch )==v->reward );
     if( v->epoch ) FD_TEST( calculate_epoch_inflation_rewards( bank, CAPITALIZATION, v->epoch-1UL )==v->prev_reward );
 
@@ -373,7 +373,7 @@ test_scenarios( void ) {
       ulong slot = s->act[j].slot;
       if( s->act[j].off!=FDD || slot<=bank->f.slot || slot>=epoch_end ) continue;
       bank->f.slot = slot;
-      FD_TEST( integer_inflation_rate( bank, inflation_start_slot_aligned_to_rewards( bank, &bank->f.epoch_schedule ) )==v->rate );
+      FD_TEST( fd_integer_inflation_rate( bank, inflation_start_slot_aligned_to_rewards( bank, &bank->f.epoch_schedule ) )==v->rate );
       bank->f.slot = fd_epoch_slot0( &bank->f.epoch_schedule, v->epoch );
     }
   }
@@ -421,6 +421,37 @@ test_float_path_unchanged( void ) {
   FD_TEST( calculate_epoch_inflation_rewards( bank, CAPITALIZATION, 2UL )==expected );
 }
 
+static void
+test_rewards_inflation_rate( void ) {
+  /* Legacy float path (with foundation share active) */
+  reset_bank( 32UL, 0, 0UL, 0UL, &FD_SLOT_PARAMS_400MS );
+  bank->f.features.remove_runtime_float_ops = FD_FEATURE_DISABLED;
+  bank->f.inflation = (fd_inflation_t){
+    .initial         = 0.08,
+    .terminal        = 0.015,
+    .taper           = 0.15,
+    .foundation      = 0.05,
+    .foundation_term = 7.0,
+  };
+  set_epoch( 3UL );
+  double year = slot_in_year_for_inflation( bank );
+  double got_t = 0.0, got_v = 0.0, got_f = 0.0;
+  fd_rewards_inflation_rate( bank, &got_t, &got_v, &got_f );
+  FD_TEST( got_t==total( &bank->f.inflation, year ) );
+  FD_TEST( got_v==validator( &bank->f.inflation, year ) );
+  FD_TEST( got_f==foundation( &bank->f.inflation, year ) );
+  FD_TEST( got_f>0.0 );
+
+  /* Integer inflation path (remove_runtime_float_ops active) */
+  bank->f.features.remove_runtime_float_ops = 0UL;
+  fd_rewards_inflation_rate( bank, &got_t, &got_v, &got_f );
+  ulong start_slot = inflation_start_slot_aligned_to_rewards( bank, &bank->f.epoch_schedule );
+  double exp_rate  = (double)fd_integer_inflation_rate( bank, start_slot ) / (double)FD_INTEGER_INFLATION_RATE_SCALE;
+  FD_TEST( got_t==exp_rate );
+  FD_TEST( got_v==exp_rate );
+  FD_TEST( got_f==0.0 );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -434,6 +465,7 @@ main( int     argc,
   test_scenarios();
   test_feature_activation();
   test_float_path_unchanged();
+  test_rewards_inflation_rate();
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();
