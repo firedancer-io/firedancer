@@ -352,11 +352,19 @@ fd_event_block_completed_serialize( fd_circq_t *                       circq,
   ok &= !!fd_pb_push_uint64( encoder, 4U, (ulong)timestamp_nanos );
 
   FD_TEST( msg->txn_timing_cnt<=49019UL );
+  FD_TEST( msg->exec_task_timing_cnt<=406885UL );
+  FD_TEST( msg->exec_task_timing_nested_cnt<=357796UL );
 
   uchar const * _dyn = (uchar const *)msg + FD_EVENT_BLOCK_COMPLETED_PREFIX_SZ;
   fd_event_block_completed_txn_timing_t const * txn_timing = (fd_event_block_completed_txn_timing_t const *)_dyn;
   _dyn += msg->txn_timing_cnt*sizeof(txn_timing[0]);
   ulong txn_timing_cnt = msg->txn_timing_cnt;
+  fd_event_block_completed_exec_task_timing_t const * exec_task_timing = (fd_event_block_completed_exec_task_timing_t const *)_dyn;
+  _dyn += msg->exec_task_timing_cnt*sizeof(exec_task_timing[0]);
+  ulong exec_task_timing_cnt = msg->exec_task_timing_cnt;
+  fd_event_block_completed_exec_task_timing_nested_t const * exec_task_timing_nested = (fd_event_block_completed_exec_task_timing_nested_t const *)_dyn;
+  _dyn += msg->exec_task_timing_nested_cnt*sizeof(exec_task_timing_nested[0]);
+  ulong exec_task_timing_nested_cnt = msg->exec_task_timing_nested_cnt;
 
   ok &= !!fd_pb_submsg_open( encoder, 5U ); /* Event */
   ok &= !!fd_pb_submsg_open( encoder, 9U ); /* BlockCompleted */
@@ -442,12 +450,34 @@ fd_event_block_completed_serialize( fd_circq_t *                       circq,
     if( txn_timing[ k ].sigverify_dispatched_time ) ok &= !!fd_pb_push_uint64( encoder, 5U, (ulong)txn_timing[ k ].sigverify_dispatched_time );
     if( txn_timing[ k ].sigverify_done_time ) ok &= !!fd_pb_push_uint64( encoder, 6U, (ulong)txn_timing[ k ].sigverify_done_time );
     if( txn_timing[ k ].poh_mixed_time ) ok &= !!fd_pb_push_uint64( encoder, 7U, (ulong)txn_timing[ k ].poh_mixed_time );
+    if( txn_timing[ k ].exec_tile_idx ) ok &= !!fd_pb_push_uint32( encoder, 8U, (uint)txn_timing[ k ].exec_tile_idx );
+    if( txn_timing[ k ].sigverify_exec_tile_idx ) ok &= !!fd_pb_push_uint32( encoder, 9U, (uint)txn_timing[ k ].sigverify_exec_tile_idx );
     ok &= !!fd_pb_submsg_close( encoder );
   }
   if( msg->votor_repaired ) ok &= !!fd_pb_push_bool  ( encoder, 75U, msg->votor_repaired );
   if( msg->repair_request_shred_block_id_count ) ok &= !!fd_pb_push_uint32( encoder, 76U, (uint)msg->repair_request_shred_block_id_count );
   if( msg->repair_request_parent_count ) ok &= !!fd_pb_push_uint32( encoder, 77U, (uint)msg->repair_request_parent_count );
   if( msg->repair_request_fec_root_count ) ok &= !!fd_pb_push_uint32( encoder, 78U, (uint)msg->repair_request_fec_root_count );
+  ulong exec_task_timing_nested_off = 0UL;
+  for( ulong k=0UL; k<exec_task_timing_cnt; k++ ) {
+    ok &= !!fd_pb_submsg_open( encoder, 79U );
+    ulong nested_cnt = exec_task_timing[ k ].nested_cnt;
+    FD_TEST( nested_cnt<=32UL && nested_cnt<=exec_task_timing_nested_cnt-exec_task_timing_nested_off );
+    if( exec_task_timing[ k ].dispatched_time ) ok &= !!fd_pb_push_uint64( encoder, 1U, (ulong)exec_task_timing[ k ].dispatched_time );
+    if( exec_task_timing[ k ].done_time ) ok &= !!fd_pb_push_uint64( encoder, 2U, (ulong)exec_task_timing[ k ].done_time );
+    if( exec_task_timing[ k ].task_type ) ok &= !!fd_pb_push_int32 ( encoder, 3U, exec_task_timing[ k ].task_type );
+    if( exec_task_timing[ k ].exec_tile_idx ) ok &= !!fd_pb_push_uint32( encoder, 4U, (uint)exec_task_timing[ k ].exec_tile_idx );
+    if( exec_task_timing[ k ].item_count ) ok &= !!fd_pb_push_uint32( encoder, 5U, (uint)exec_task_timing[ k ].item_count );
+    for( ulong n=0UL; n<nested_cnt; n++ ) {
+      ok &= !!fd_pb_submsg_open( encoder, 6U );
+      if( exec_task_timing_nested[ exec_task_timing_nested_off+n ].accounts_index_in_slot ) ok &= !!fd_pb_push_uint32( encoder, 1U, (uint)exec_task_timing_nested[ exec_task_timing_nested_off+n ].accounts_index_in_slot );
+      if( exec_task_timing_nested[ exec_task_timing_nested_off+n ].accounts_index_in_txn ) ok &= !!fd_pb_push_uint32( encoder, 2U, (uint)exec_task_timing_nested[ exec_task_timing_nested_off+n ].accounts_index_in_txn );
+      ok &= !!fd_pb_submsg_close( encoder );
+    }
+    exec_task_timing_nested_off += nested_cnt;
+    ok &= !!fd_pb_submsg_close( encoder );
+  }
+  FD_TEST( exec_task_timing_nested_off==exec_task_timing_nested_cnt );
   ok &= !!fd_pb_submsg_close( encoder );
   ok &= !!fd_pb_submsg_close( encoder );
   FD_TEST( ok );
@@ -1227,6 +1257,8 @@ fd_event_serialize_by_type( ulong               type,
     FD_TEST( ev_sz>=FD_EVENT_BLOCK_COMPLETED_PREFIX_SZ );
     fd_event_block_completed_t const * msg = (fd_event_block_completed_t const *)ev;
     FD_TEST( msg->txn_timing_cnt<=49019UL );
+    FD_TEST( msg->exec_task_timing_cnt<=406885UL );
+    FD_TEST( msg->exec_task_timing_nested_cnt<=357796UL );
     FD_TEST( ev_sz==fd_event_block_completed_footprint( msg ) );
     fd_event_block_completed_serialize( circq, client, timestamp_nanos, link_seq, msg );
     break;

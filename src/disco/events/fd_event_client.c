@@ -66,6 +66,12 @@
 FD_STATIC_ASSERT( FD_EVENT_CLIENT_ZSTD_LEVEL<=3 || FD_EVENT_CLIENT_ZSTD_LEVEL>=16, zstd_level );
 #define FD_EVENT_CLIENT_STREAM_DRAIN_NANOS (30L*(long)1e9)
 
+/* The server refuses a chunk that decompresses to more than its
+   ZSTD_EVENT_MAX.  A chunk holds up to a batch of earlier events and
+   then one more event of any size.  test_events checks the largest
+   event against this. */
+#define FD_EVENT_CLIENT_ZSTD_CHUNK_MAX (32UL<<20)
+
 #define FD_EVENT_CLIENT_TOKEN_SZ (217UL)
 
 struct fd_event_client {

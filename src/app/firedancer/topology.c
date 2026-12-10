@@ -82,10 +82,12 @@ wire_event_links( fd_topo_t * topo ) {
     FD_TEST( fd_cstr_printf_check( link_name, sizeof(link_name), NULL, "%s_event", tile->name ) );
 
     /* The dcache must cover depth*MTU (a smaller region risks undetected
-       torn reads), so big-MTU links trade depth away to fit the budget. */
+       torn reads), so big-MTU links trade depth away to fit the budget.
+       The trade stops at a depth of 8, so that a burst of events still
+       has somewhere to queue. */
     ulong const event_link_dcache_max = 64UL<<20; /* 64 MiB data region per event link */
     ulong depth = 1024UL;
-    while( depth>1UL && fd_dcache_req_data_sz( max_sz, depth, 1UL, 1 )>event_link_dcache_max ) depth >>= 1;
+    while( depth>8UL && fd_dcache_req_data_sz( max_sz, depth, 1UL, 1 )>event_link_dcache_max ) depth >>= 1;
 
     fd_topo_link_t * link = fd_topob_link( topo, link_name, "event_in", depth, max_sz, 1UL );
     link->permit_no_producers = 1; /* written outside fd_stem; topo sees no producer */
