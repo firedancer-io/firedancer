@@ -2,6 +2,7 @@
 #define HEADER_fd_src_disco_bundle_fd_bundle_tile_private_h
 
 #include "fd_bundle_auth.h"
+#include "fd_bundle_tile.h"
 #include "fd_keepalive.h"
 #include "../fd_clock_tile.h"
 #include "../stem/fd_stem.h"
@@ -16,6 +17,7 @@
 #define FD_BUNDLE_CLIENT_MAX_TXN_PER_BUNDLE (5UL)
 
 #include "../../waltz/tlsrec/fd_tlsrec.h"
+#include "../../ballet/pb/fd_pb_tokenize.h"
 #include "../../ballet/x509/fd_x509_ca_store.h"
 #include "../../ballet/x509/fd_x509_verify.h"
 
@@ -26,7 +28,6 @@ struct fd_bundle_out_ctx {
   ulong       wmark;
   ulong       chunk;
 };
-
 typedef struct fd_bundle_out_ctx fd_bundle_out_ctx_t;
 
 /* fd_bundle_metrics_t contains private metric counters.  These get
@@ -46,94 +47,122 @@ struct fd_bundle_metrics {
 
   fd_histf_t msg_rx_delay[1];
 };
-
 typedef struct fd_bundle_metrics fd_bundle_metrics_t;
 
-/* fd_bundle_tile_t is the context object provided to callbacks from
-   stem, and contains all state needed to progress the tile. */
+/* fd_bundle_builder_t holds the builder's pubkey and commission that
+   the validator has to crank to receive tips. */
 
-struct fd_bundle_tile {
-  /* Key switch */
-  fd_keyswitch_t * keyswitch;
+struct fd_bundle_builder {
+  uchar pubkey[ 32 ];
+  uchar commission;  /* in [0,100] (percent) */
+  uchar avail;       /* Block builder info available? (potentially stale) */
+  uchar wait;        /* Request already in-flight? */
+  long  valid_until;
+};
+typedef struct fd_bundle_builder fd_bundle_builder_t;
 
-  /* Key guard */
-  fd_keyguard_client_t keyguard_client[1];
+/* fd_bundle_sock_t manages one non-blocking TCP connection, its DNS
+   resolution, waker epoll registration, and error backoff. */
 
-  uint is_ssl : 1;
-  int  keylog_fd;
-
-  /* Native TLS */
-  fd_tls_t           tls[1];
-  fd_chacha_rng_t    tls_rng[1];
-  fd_tlsrec_conn_t   tls_conn[1];
-  fd_x509_ca_store_t ca_store[1];
-
-  /* Config */
+struct fd_bundle_sock {
   char   server_fqdn[ FD_FQDN_BUF_MAX ]; /* cstr */
   ulong  server_fqdn_len;
-  char   server_sni[ FD_SNI_BUF_MAX ]; /* cstr */
-  ulong  server_sni_len;
   ushort server_tcp_port;
-
-  /* Resolver */
-  fd_netdb_fds_t netdb_fds[1];
-  uint server_ip4_addr; /* last DNS lookup result */
+  uint   server_ip4_addr; /* last DNS lookup result */
 
   /* TCP socket */
-  int  tcp_sock;
-  int  so_rcvbuf;
-  uint tcp_sock_connected : 1;
-  uint defer_reset : 1;
-  uint sock_in_epoll : 1;
+  int  fd;
+  uint connected       : 1;
+  uint in_epoll        : 1;
   uint epoll_out_armed : 1;
-  long cached_ts;
   long conn_deadline;
 
-  ulong   waker_client_idx;
-  ulong * waker_fseq;
-  long    next_step_deadline;
+  /* Error backoff */
+  uint backoff_iter;
+  long backoff_until;
+  long backoff_reset;
+};
+typedef struct fd_bundle_sock fd_bundle_sock_t;
+
+/* fd_bundle_grpc_t layers native TLS, an fd_grpc_client, and HTTP/2
+   PING keepalive/RTT over an fd_bundle_sock_t. */
+
+struct fd_bundle_grpc {
+  fd_bundle_tile_t * ctx;
+  fd_bundle_sock_t   sock;
+
+  uint   is_ssl      : 1;
+  uint   defer_reset : 1;
+  char   server_sni[ FD_SNI_BUF_MAX ]; /* cstr */
+  ulong  server_sni_len;
+
+  /* Native TLS, configured with this server's SNI */
+  fd_tls_t         tls[1];
+  fd_tlsrec_conn_t tls_conn[1];
 
   /* Keepalive via HTTP/2 PINGs (randomized) */
-  long              keepalive_interval;
   fd_keepalive_t    keepalive[1];
   fd_rtt_estimate_t rtt[1];
 
   /* gRPC client */
   void *                   grpc_client_mem;
-  ulong                    grpc_buf_max;
   fd_grpc_client_t *       grpc_client;
   fd_grpc_client_metrics_t grpc_metrics[1];
-  ulong                    map_seed;
+};
+typedef struct fd_bundle_grpc fd_bundle_grpc_t;
 
-  /* Bundle authenticator */
-  fd_bundle_auther_t auther;
+/* fd_bundle_client_t holds state for a Jito block engine connection. */
 
-  /* Bundle block builder info */
-  uchar builder_pubkey[ 32 ];
-  uchar builder_commission;  /* in [0,100] (percent) */
-  uchar builder_info_avail : 1;  /* Block builder info available? (potentially stale) */
-  uchar builder_info_wait  : 1;  /* Request already in-flight? */
-  long  builder_info_valid_until;
+struct fd_bundle_client {
+  fd_bundle_grpc_t    grpc;
+  fd_bundle_auther_t  auther;
+  fd_bundle_builder_t builder; /* refreshed every 5 minutes */
 
   /* Bundle subscriptions */
   uchar packet_subscription_live : 1;  /* Want to subscribe to a stream? */
   uchar packet_subscription_wait : 1;  /* Request already in-flight? */
   uchar bundle_subscription_live : 1;
   uchar bundle_subscription_wait : 1;
+};
+typedef struct fd_bundle_client fd_bundle_client_t;
+
+struct fd_bundle_tile {
+  fd_keyswitch_t * keyswitch;
+
+  fd_keyguard_client_t keyguard_client[1];
+
+  int keylog_fd;
+
+  /* Native TLS, shared by all clients */
+  fd_chacha_rng_t    tls_rng[1];
+  fd_x509_ca_store_t ca_store[1];
+
+  /* Resolver */
+  fd_netdb_fds_t netdb_fds[1];
+
+  /* Shared transport config */
+  int   so_rcvbuf;
+  long  keepalive_interval;
+  ulong grpc_buf_max;
+  ulong map_seed;
+  long  cached_ts;
+
+  ulong   waker_client_idx;
+  ulong * waker_fseq;
+  long    next_step_deadline;
+
+  /* Client instances */
+  fd_bundle_client_t * jito;
 
   /* Bundle state */
   ulong bundle_seq;
 
-  /* Error backoff */
   fd_rng_t rng[1];
-  uint     backoff_iter;
-  long     backoff_until;
-  long     backoff_reset;
 
   /* Stem publish */
-  fd_stem_context_t *       stem;
-  fd_bundle_out_ctx_t       verify_out;
-  fd_bundle_out_ctx_t       plugin_out;
+  fd_stem_context_t * stem;
+  fd_bundle_out_ctx_t verify_out;
+  fd_bundle_out_ctx_t plugin_out;
 
   /* App metrics */
   fd_bundle_metrics_t metrics;
@@ -163,14 +192,13 @@ struct fd_bundle_tile {
     ulong       wmark;
   } replay_in;
 };
-
 typedef struct fd_bundle_tile fd_bundle_tile_t;
 
 /* Define 'request_ctx' IDs to identify different types of gRPC calls */
 
-#define FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets            4
-#define FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles            5
-#define FD_BUNDLE_CLIENT_REQ_Bundle_GetBlockBuilderFeeInfo      6
+#define FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets       4
+#define FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles       5
+#define FD_BUNDLE_CLIENT_REQ_Bundle_GetBlockBuilderFeeInfo 6
 
 FD_PROTOTYPES_BEGIN
 
@@ -181,27 +209,118 @@ FD_PROTOTYPES_BEGIN
 long
 fd_bundle_now( fd_bundle_tile_t const * ctx );
 
-/* fd_bundle_client_grpc_callbacks provides callbacks for grpc_client. */
+void
+fd_bundle_sock_backoff( fd_bundle_sock_t * sock,
+                        fd_bundle_tile_t * ctx,
+                        long               now );
+
+FD_FN_PURE static inline int
+fd_bundle_sock_should_stall( fd_bundle_sock_t const * sock,
+                             long                     now ) {
+  return now < sock->backoff_until;
+}
+
+/* fd_bundle_grpc_reset closes the connection and resets TLS and gRPC
+   state. */
+
+void
+fd_bundle_grpc_reset( fd_bundle_grpc_t * grpc );
+
+/* fd_bundle_grpc_io advances connect, TLS/HTTP/2 I/O, and ping
+   timeouts.  Returns 1 if ready, 0 if waiting, or -1 on error. */
+
+int
+fd_bundle_grpc_io( fd_bundle_grpc_t * grpc,
+                   int *              charge_busy );
+
+/* fd_bundle_grpc_flush sends queued bytes and updates EPOLLOUT.
+   Returns 0 on success or -1 on error. */
+
+int
+fd_bundle_grpc_flush( fd_bundle_grpc_t * grpc );
+
+/* fd_bundle_grpc_next_deadline returns the next time (ns)
+   fd_bundle_grpc_io needs to wake up. */
+
+long
+fd_bundle_grpc_next_deadline( fd_bundle_grpc_t const * grpc,
+                              long                     now );
+
+/* fd_bundle_grpc_status returns the transport connection state
+   (DISCONNECTED, CONNECTING, or CONNECTED). */
+
+int
+fd_bundle_grpc_status( fd_bundle_grpc_t const * grpc );
+
+/* fd_bundle_grpc_may_request returns 1 if grpc is ready to send a new
+   request. */
+
+FD_FN_PURE static inline int
+fd_bundle_grpc_may_request( fd_bundle_grpc_t const * grpc,
+                            long                     now ) {
+  return !fd_grpc_client_request_is_blocked( grpc->grpc_client ) && !fd_bundle_sock_should_stall( &grpc->sock, now );
+}
+
+/* fd_bundle_grpc_ping_deadline returns when to send the next keepalive
+   PING, or LONG_MAX. */
+
+long
+fd_bundle_grpc_ping_deadline( fd_bundle_grpc_t const * grpc );
+
+/* fd_bundle_grpc_send_ping queues an HTTP/2 PING and updates the
+   keepalive timer. */
+
+void
+fd_bundle_grpc_send_ping( fd_bundle_grpc_t * grpc );
+
+/* fd_bundle_grpc_start_req starts a gRPC request with a timeout, or
+   returns NULL if blocked. */
+
+fd_grpc_h2_stream_t *
+fd_bundle_grpc_start_req( fd_bundle_grpc_t * grpc,
+                          ulong              id,
+                          char const *       path,
+                          void const *       msg,
+                          ulong              msg_sz,
+                          char const *       token,
+                          ulong              token_sz,
+                          int                is_streaming,
+                          int                deadline_kind );
+
+/* fd_bundle_handle_bundle_batch decodes a SubscribeBundlesResponse and
+   publishes each bundle's transactions to verify. */
+
+void
+fd_bundle_handle_bundle_batch( fd_bundle_tile_t *          ctx,
+                               fd_bundle_builder_t const * builder,
+                               uint                        default_ip4,
+                               fd_pb_inbuf_t               in );
+
+/* fd_bundle_handle_packet_batch decodes a SubscribePacketsResponse and
+   publishes each standalone transaction to verify. */
+
+void
+fd_bundle_handle_packet_batch( fd_bundle_tile_t * ctx,
+                               fd_pb_inbuf_t      in );
+
+/* fd_bundle_handle_builder_fee_info decodes a BlockBuilderFeeInfoResponse
+   and updates builder's pubkey, commission, and refresh deadline. */
+
+void
+fd_bundle_handle_builder_fee_info( fd_bundle_tile_t *    ctx,
+                                   fd_bundle_builder_t * builder,
+                                   fd_pb_inbuf_t         in );
+
+/* gRPC callbacks for the Jito client. */
 
 extern fd_grpc_client_callbacks_t fd_bundle_client_grpc_callbacks;
 
-/* fd_bundle_client_step is an all-in-one routine to drive client logic.
-   As long as the tile calls this periodically, the client will
-   reconnect to the bundle server, authenticate, and subscribe to
-   packets and bundles. */
+/* fd_bundle_client_step advances I/O, auth, fee info, subscriptions,
+   and PINGs. */
 
 void
-fd_bundle_client_step( fd_bundle_tile_t * bundle,
-                       int *              charge_busy );
-
-/* fd_bundle_client_step_reconnect drives the 'reconnect' state machine.
-   Once the HTTP/2 conn is established (SETTINGS exchanged), this
-   function drives the auth logic, requests block builder info, sets up
-   packet and bundle subscriptions, and PINGs. */
-
-int
-fd_bundle_client_step_reconnect( fd_bundle_tile_t * ctx,
-                                 long               now );
+fd_bundle_client_step( fd_bundle_client_t * client,
+                       int *                charge_busy );
 
 /* fd_bundle_client_next_deadline returns when fd_bundle_client_step
    next needs to run absent any fd event.  While TCP is connecting,
@@ -212,99 +331,25 @@ fd_bundle_client_step_reconnect( fd_bundle_tile_t * ctx,
    client and TLS TX is not blocked; blocked TX waits for EPOLLOUT. */
 
 long
-fd_bundle_client_next_deadline( fd_bundle_tile_t const * ctx,
-                                long                     now );
+fd_bundle_client_next_deadline( fd_bundle_client_t const * client,
+                                long                       now );
 
-/* fd_bundle_tile_backoff is called whenever an error occurs.  Stalls
-   forward progress for a randomized amount of time to prevent error
-   floods. */
-
-void
-fd_bundle_tile_backoff( fd_bundle_tile_t * ctx,
-                        long               now );
-
-/* fd_bundle_tile_should_stall returns 1 if forward progress should be
-   temporarily prevented due to an error. */
-
-FD_FN_PURE static inline int
-fd_bundle_tile_should_stall( fd_bundle_tile_t const * ctx,
-                             long                     now ) {
-  return now < ctx->backoff_until;
-}
-
-/* fd_bundle_tile_housekeeping runs periodically at a low frequency. */
-
-void
-fd_bundle_tile_housekeeping( fd_bundle_tile_t * ctx );
-
-/* fd_bundle_client_grpc_rx_start is the first RX callback of a stream. */
-
-void
-fd_bundle_client_grpc_rx_start(
-    void * app_ctx,
-    ulong  request_ctx
-) ;
-
-/* fd_bundle_client_grpc_rx_msg is called by grpc_client when a gRPC
-   message arrives (unary or server-streaming response). */
-
-void
-fd_bundle_client_grpc_rx_msg(
-    void *       app_ctx,      /* (fd_bundle_tile_t *) */
-    void const * protobuf,
-    ulong        protobuf_sz,
-    ulong        request_ctx   /* FD_BUNDLE_CLIENT_REQ_{...} */
-);
-
-/* fd_bundle_client_grpc_rx_end is called by grpc_client when a gRPC
-   server-streaming response finishes. */
-
-void
-fd_bundle_client_grpc_rx_end(
-    void *                app_ctx,
-    ulong                 request_ctx,
-    fd_grpc_resp_hdrs_t * resp
-);
-
-/* fd_bundle_client_grpc_rx_timeout is called by grpc_client when a
-   gRPC request deadline gets exceeded. */
-
-void
-fd_bundle_client_grpc_rx_timeout(
-    void * app_ctx,
-    ulong  request_ctx, /* FD_BUNDLE_CLIENT_REQ_{...} */
-    int    deadline_kind /* FD_GRPC_DEADLINE_{HEADER|RX_END} */
-);
-
-/* fd_bundle_client_status provides a "check engine light" using
-   FD_BUNDLE_STATE_{DISCONNECTED,CONNECTING,CONNECTED}.
-
-   DISCONNECTED means TCP or HTTP/2 is unavailable/dead, GOAWAY is being
-   sent, or keepalive has timed out.  CONNECTING means HTTP/2 setup,
-   authentication, builder info or either subscription is not ready.
-   CONNECTED means these checks pass and the gRPC client is connected. */
+/* fd_bundle_client_status returns the Jito client state (DISCONNECTED,
+   CONNECTING, or CONNECTED). */
 
 int
-fd_bundle_client_status( fd_bundle_tile_t const * ctx );
+fd_bundle_client_status( fd_bundle_client_t const * client );
+
+/* fd_bundle_client_reset disconnects and resets all Jito client state. */
+
+void
+fd_bundle_client_reset( fd_bundle_client_t * client );
 
 /* fd_bundle_request_ctx_cstr returns the gRPC method name for a
-   FD_BUNDLE_CLIENT_REQ_* ID.  Returns "unknown" the ID is not
-   recognized. */
+   FD_BUNDLE_CLIENT_REQ_* ID.  Returns "unknown" if not recognized. */
 
 FD_FN_CONST char const *
 fd_bundle_request_ctx_cstr( ulong request_ctx );
-
-/* fd_bundle_client_reset frees all connection-related resources. */
-
-void
-fd_bundle_client_reset( fd_bundle_tile_t * ctx );
-
-/* fd_bundle_client_send_ping enqueues an HTTP/2 PING and starts the
-   keepalive deadline.  Does nothing if the connection is unavailable,
-   busy, or lacks TX ring space. */
-
-void
-fd_bundle_client_send_ping( fd_bundle_tile_t * ctx );
 
 FD_PROTOTYPES_END
 
