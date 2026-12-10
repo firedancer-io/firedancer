@@ -5,6 +5,8 @@
 #include "fd_strmk_tile.h"
 #include "../../disco/stem/fd_stem.h"
 #include "../../flamenco/accdb/fd_accdb.h"
+#include "../../flamenco/runtime/fd_bank.h"
+#include <sys/mman.h>
 
 /* What the tile published last. */
 
@@ -62,6 +64,22 @@ test_accdb_read( fd_accdb_t *       accdb FD_PARAM_UNUSED,
   return FD_ACCDB_READ_ONE_NOCACHE_MISS;
 }
 
+/* The stake sets of the snapshot bank. */
+
+static fd_vote_stakes_t * test_vote_stakes;
+
+static fd_vote_stakes_t *
+test_bank_vote_stakes( fd_bank_t const * bank FD_PARAM_UNUSED ) {
+  return test_vote_stakes;
+}
+
+/* How far replay is on its link to the tile, and the message the
+   tile is handed.  The link holds 16 messages. */
+
+static ulong   test_replay_seq;
+static ulong   test_seq;
+static ulong * test_sync;
+
 /* Whether this node's own snapshots are still loading. */
 
 static int test_loading;
@@ -74,7 +92,9 @@ test_still_loading( fd_accdb_t const * accdb FD_PARAM_UNUSED ) {
 #define fd_stem_publish                 test_stem_publish
 #define fd_accdb_read_one_nocache       test_accdb_read
 #define fd_accdb_snapshot_still_loading test_still_loading
+#define fd_bank_vote_stakes             test_bank_vote_stakes
 #include "fd_strmk_tile.c"
+#undef fd_bank_vote_stakes
 #undef fd_accdb_snapshot_still_loading
 #undef fd_accdb_read_one_nocache
 #undef fd_stem_publish
@@ -88,6 +108,7 @@ struct keys_env {
   void *       map_mem;
   void *       pool_mem;
   void *       raw_mem;
+  void *       mcache_mem;
 };
 
 typedef struct keys_env keys_env_t;
@@ -111,6 +132,12 @@ keys_env_create( keys_env_t * env ) {
   env->raw_mem  = alloc( 4096UL, FD_SSMANIFEST_BUF_MIN );
   memset( env->ctx, 0, sizeof(fd_strmk_t) );
   env->ctx->raw = env->raw_mem;
+  env->mcache_mem     = alloc( fd_mcache_align(), fd_mcache_footprint( 16UL, 0UL ) );
+  env->ctx->in_mcache = fd_mcache_join( fd_mcache_new( env->mcache_mem, 16UL, 0UL, 0UL ) );
+  FD_TEST( env->ctx->in_mcache );
+  test_sync           = fd_mcache_seq_laddr( (fd_frag_meta_t *)env->ctx->in_mcache );
+  test_replay_seq     = 0UL;
+  test_seq            = 0UL;
   env->ctx->key_map  = strmk_key_map_join( strmk_key_map_new( env->map_mem, strmk_key_map_chain_cnt_est( STRMK_KEY_MAX ), 42UL ) );
   env->ctx->key_pool = strmk_key_pool_join( strmk_key_pool_new( env->pool_mem, STRMK_KEY_MAX ) );
   FD_TEST( env->ctx->key_map && env->ctx->key_pool );
@@ -120,6 +147,7 @@ keys_env_create( keys_env_t * env ) {
 
 static void
 keys_env_destroy( keys_env_t * env ) {
+  free( env->mcache_mem );
   free( env->raw_mem );
   free( env->pool_mem );
   free( env->map_mem );
@@ -145,13 +173,16 @@ keys_fill( keys_env_t * env,
 
 /* frag hands the tile one message from replay. */
 
+static fd_stem_context_t * test_stem;
+
 static void
 frag( fd_strmk_t * ctx,
       ulong        sig,
       void const * msg,
       ulong        sz ) {
   ctx->in_mem = (fd_wksp_t *)msg;
-  returnable_frag( ctx, 0UL, 0UL, sig, 0UL, sz, 0UL, 0UL, 0UL, NULL );
+  *test_sync  = test_replay_seq;
+  returnable_frag( ctx, 0UL, test_seq, sig, 0UL, sz, 0UL, 0UL, 0UL, test_stem );
 }
 
 static int
@@ -480,6 +511,189 @@ FD_UNIT_TEST( stop ) {
   test_publish_cnt = 0UL;
   frag( env->ctx, REPLAY_SIG_STREAM_STOP, NULL, 0UL );
   FD_TEST( !test_publish_cnt && !env->ctx->open );
+  keys_env_destroy( env );
+}
+
+/* A stream opens with the accounts the runtime uses on its own: the
+   sysvars, the Alpenglow accounts, every feature gate and, for every
+   vote account of the five stake sets, the account, its node and its
+   two collectors.  Each is read once, where the stream reads. */
+
+FD_UNIT_TEST( runtime_keys ) {
+  keys_env_t env[1];
+  keys_env_t want[1];
+  keys_env_create( env  );
+  keys_env_create( want );
+  fd_strmk_t * ctx = env->ctx;
+  ctx->zstd = ZSTD_createCStream();
+  FD_TEST( ctx->zstd );
+  ctx->open                    = 1;
+  ctx->stream[ 0 ].fd          = open( "/dev/null", O_WRONLY );
+  ctx->stream[ 0 ].start_slot  = 5UL;
+  ctx->stream[ 0 ].end_slot    = 9UL;
+  ctx->stream[ 0 ].fork_id.val = 1;
+  FD_TEST( ctx->stream[ 0 ].fd>=0 );
+
+  int disk_fd = memfd_create( "test_strmk_tile", 0 );
+  FD_TEST( disk_fd>=0 );
+  void * mem = alloc( fd_vote_stakes_align(), fd_vote_stakes_footprint( 16UL, 5UL ) );
+  test_vote_stakes = fd_vote_stakes_join( fd_vote_stakes_new( mem, disk_fd, 16UL, 5UL, 1234UL ), disk_fd );
+  FD_TEST( test_vote_stakes );
+  fd_bank_t * bank = alloc( alignof(fd_bank_t), sizeof(fd_bank_t) );
+  memset( bank, 0, sizeof(fd_bank_t) );
+  ushort fork = fd_vote_stakes_init( test_vote_stakes, 10UL );
+  bank->vote_stakes_fork_id = fork;
+
+  /* stake set n holds one vote account, with the keys 10n+1 to 10n+4 */
+  uchar                   bls[ FD_BLS_PUBKEY_COMPRESSED_SZ ] = { 1 };
+  fd_validator_location_t loc = {0};
+  fd_pubkey_t             k[ 4 ];
+  memset( k, 0, sizeof(k) );
+  for( ulong n=1UL; n<=5UL; n++ ) {
+    for( ulong i=0UL; i<4UL; i++ ) k[ i ].ul[0] = 10UL*n+1UL+i;
+    ushort bps = FD_VOTE_DEFAULT_BLOCK_REVENUE_COMMISSION_BPS;
+    if(      n==1UL ) fd_vote_stakes_snap_insert_t_1( test_vote_stakes, fork,    k, k+1, 1000UL, 1U, bls, bps, 0UL, k+2, k+3, &loc );
+    else if( n==2UL ) fd_vote_stakes_snap_insert_t_2( test_vote_stakes, fork,    k, k+1, 1000UL, 1U, bls, bps, 0UL, k+2, k+3, &loc );
+    else              fd_vote_stakes_snap_insert_t_n( test_vote_stakes, fork, n, k, k+1, 1000UL, 1U, bls, bps, 0UL, k+2, k+3, &loc );
+    strmk_store_keys( want->ctx, 5UL, k, 4UL );
+  }
+
+  fd_pubkey_t const * sysvar[] = {
+    &fd_sysvar_recent_block_hashes_id, &fd_sysvar_clock_id,          &fd_sysvar_slot_history_id,
+    &fd_sysvar_slot_hashes_id,         &fd_sysvar_epoch_schedule_id, &fd_sysvar_epoch_rewards_id,
+    &fd_sysvar_fees_id,                &fd_sysvar_rent_id,           &fd_sysvar_stake_history_id,
+    &fd_sysvar_last_restart_slot_id,   &fd_sysvar_incinerator_id,
+  };
+  for( ulong i=0UL; i<sizeof(sysvar)/sizeof(sysvar[0]); i++ ) strmk_store_keys( want->ctx, 5UL, sysvar[ i ], 1UL );
+  char const * seed[] = { "carlgration", "alpenclock", "vote_reward_account" };
+  for( ulong i=0UL; i<sizeof(seed)/sizeof(seed[0]); i++ ) {
+    fd_alpenglow_pda( seed[ i ], k );
+    strmk_store_keys( want->ctx, 5UL, k, 1UL );
+  }
+  for( fd_feature_id_t const * id = fd_feature_iter_init(); !fd_feature_iter_done( id ); id = fd_feature_iter_next( id ) ) {
+    strmk_store_keys( want->ctx, 5UL, &id->id, 1UL );
+  }
+
+  test_acc_cnt = 0UL;
+  memset( test_read_cnt, 0, sizeof(test_read_cnt) );
+  strmk_runtime_keys( ctx, bank );
+
+  ulong cnt = strmk_key_pool_used( want->ctx->key_pool );
+  FD_TEST( cnt>34UL && strmk_key_pool_used( ctx->key_pool )==cnt && test_read_cnt[ 1 ]==cnt );
+  for( ulong i=0UL; i<STRMK_KEY_MAX; i++ ) {
+    strmk_key_t const * ele = strmk_key_pool_ele( want->ctx->key_pool, i );
+    if( ele->slot==ULONG_MAX ) continue;
+    FD_TEST( strmk_key_map_ele_query( ctx->key_map, &ele->key, NULL, ctx->key_pool ) );
+  }
+
+  free( bank );
+  free( mem );
+  close( disk_fd );
+  close( ctx->stream[ 0 ].fd );
+  ZSTD_freeCStream( ctx->zstd );
+  keys_env_destroy( want );
+  keys_env_destroy( env );
+}
+
+/* Once replay has sent more than half a link of messages since the
+   tile last caught up, the tile gives up its stream and skips
+   transactions until it has caught up again.  A snapshot starts no
+   stream meanwhile, nor later below the last skipped block. */
+
+FD_UNIT_TEST( behind ) {
+  keys_env_t env[1];
+  keys_env_create( env );
+  fd_strmk_t * ctx = env->ctx;
+  ctx->zstd = ZSTD_createCStream();
+  FD_TEST( ctx->zstd );
+  fd_strmk_msg_t    out [ 1 ];
+  ulong             seqs[ 1 ] = { 0UL };
+  ulong             seq_prod  = 0UL;
+  fd_stem_context_t stem[ 1 ] = { { .seqs = seqs } };
+  ctx->out.mem      = out;
+  ctx->out.seq_prod = &seq_prod;
+  test_stem         = stem;
+  ctx->open                   = 1;
+  ctx->stream[ 0 ].start_slot = 5UL;
+  ctx->stream[ 0 ].end_slot   = 99UL;
+  ctx->stream[ 0 ].fd         = open( "/dev/null", O_WRONLY );
+  FD_TEST( ctx->stream[ 0 ].fd>=0 );
+
+  fd_strmk_txn_msg_t     msg  [1];
+  fd_replay_snap_start_t start[1];
+  memset( msg,   0, sizeof(*msg)   );
+  memset( start, 0, sizeof(*start) );
+  TXN( msg->txn )->acct_addr_cnt = 1;
+  fd_pubkey_t * key = (fd_pubkey_t *)msg->txn->payload;
+  test_acc_cnt     = 0UL;
+  test_publish_cnt = 0UL;
+
+  /* message 100 is the newest: caught up */
+  test_seq        = 100UL;
+  test_replay_seq = 101UL;
+  msg->slot       = 6UL;
+  key->ul[0]      = 1UL;
+  frag( ctx, REPLAY_SIG_STREAM_TXN, msg, sizeof(*msg) );
+  FD_TEST( key_stored( env, 1UL ) && ctx->open && !test_publish_cnt );
+
+  /* never more than 3 behind, and replay has sent 8 since: handled */
+  test_seq        = 105UL;
+  test_replay_seq = 108UL;
+  msg->slot       = 7UL;
+  key->ul[0]      = 2UL;
+  frag( ctx, REPLAY_SIG_STREAM_TXN, msg, sizeof(*msg) );
+  FD_TEST( key_stored( env, 2UL ) && ctx->open && !test_publish_cnt );
+
+  /* replay has sent 9 since: the stream ends and the transaction is
+     skipped */
+  test_seq        = 106UL;
+  test_replay_seq = 109UL;
+  msg->slot       = 8UL;
+  key->ul[0]      = 3UL;
+  frag( ctx, REPLAY_SIG_STREAM_TXN, msg, sizeof(*msg) );
+  FD_TEST( test_publish_cnt==1UL && test_publish_sig==FD_STRMK_MSG_CLOSE && !ctx->open );
+  FD_TEST( !key_stored( env, 3UL ) && ctx->dropped_slot==8UL );
+
+  /* not caught up yet: still skipped, and a snapshot above every
+     skipped block starts no stream */
+  test_seq        = 107UL;
+  msg->slot       = 9UL;
+  key->ul[0]      = 4UL;
+  frag( ctx, REPLAY_SIG_STREAM_TXN, msg, sizeof(*msg) );
+  FD_TEST( !key_stored( env, 4UL ) && ctx->dropped_slot==9UL );
+  test_seq    = 108UL;
+  test_replay_seq = 110UL;
+  start->slot = 50UL;
+  frag( ctx, REPLAY_SIG_SNAP_START, start, sizeof(*start) );
+  FD_TEST( test_publish_cnt==2UL && !test_publish_sig && !ctx->open );
+
+  /* caught up: stored again, and no stream below the last skipped
+     block */
+  test_seq        = 110UL;
+  test_replay_seq = 111UL;
+  msg->slot       = 10UL;
+  key->ul[0]      = 5UL;
+  frag( ctx, REPLAY_SIG_STREAM_TXN, msg, sizeof(*msg) );
+  FD_TEST( key_stored( env, 5UL ) && ctx->dropped_slot==9UL );
+  test_seq        = 111UL;
+  test_replay_seq = 112UL;
+  start->slot     = 8UL;
+  frag( ctx, REPLAY_SIG_SNAP_START, start, sizeof(*start) );
+  FD_TEST( test_publish_cnt==3UL && !test_publish_sig && !ctx->open );
+
+  /* replay runs 9 ahead at once, at a snapshot: the stream ends, none
+     starts */
+  ctx->open        = 1;
+  test_publish_cnt = 0UL;
+  test_seq         = 112UL;
+  test_replay_seq  = 120UL;
+  start->slot      = 50UL;
+  frag( ctx, REPLAY_SIG_SNAP_START, start, sizeof(*start) );
+  FD_TEST( test_publish_cnt==2UL && !test_publish_sig && !ctx->open && out->slot==5UL );
+
+  test_stem = NULL;
+  close( ctx->stream[ 0 ].fd );
+  ZSTD_freeCStream( ctx->zstd );
   keys_env_destroy( env );
 }
 
