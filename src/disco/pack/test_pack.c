@@ -1351,6 +1351,109 @@ test_limits( void ) {
   }
 }
 
+static void
+make_sys_alloc_txn( fd_txn_p_t *  txnp,
+                    ulong         i,
+                    uint          disc,
+                    ulong const * spaces,
+                    ulong         instr_cnt ) {
+  uchar *    p = txnp->payload;
+  fd_txn_t * t = TXN( txnp );
+  txnp->source_tpu = 0U;
+  txnp->source_ipv4 = 0U;
+  txnp->flags = 0U;
+  *(p++) = 1;
+  fd_memcpy( p, &i, sizeof(ulong) );
+  fd_memcpy( p+sizeof(ulong), SIGNATURE_SUFFIX, FD_TXN_SIGNATURE_SZ-sizeof(ulong)-sizeof(uint) );
+  fd_memcpy( p+FD_TXN_SIGNATURE_SZ-sizeof(uint), &disc, sizeof(uint) );
+  p += FD_TXN_SIGNATURE_SZ;
+
+  *t = (fd_txn_t){ .transaction_version=FD_TXN_VLEGACY, .signature_cnt=1, .signature_off=1,
+                   .message_off=FD_TXN_SIGNATURE_SZ+1UL, .readonly_unsigned_cnt=1,
+                   .acct_addr_cnt=2, .acct_addr_off=FD_TXN_SIGNATURE_SZ+1UL, .instr_cnt=(ushort)instr_cnt };
+  *p = 'a'+0x80; fd_memcpy( p+1, &i, sizeof(ulong) ); memset( p+9, 'A', FD_TXN_ACCT_ADDR_SZ-9 ); p += FD_TXN_ACCT_ADDR_SZ;
+  memset( p, 0, FD_TXN_ACCT_ADDR_SZ ); p += FD_TXN_ACCT_ADDR_SZ; /* System program */
+
+  for( ulong k=0UL; k<instr_cnt; k++ ) {
+    t->instr[ k ] = (fd_txn_instr_t){ .program_id=1, .acct_cnt=1, .acct_off=(ushort)(p-txnp->payload) };
+    *(p++) = 0;
+    uchar * d0 = p;
+    t->instr[ k ].data_off = (ushort)(p-txnp->payload);
+    FD_STORE( uint, p, disc ); p += 4UL;
+    if( disc==3U || disc==9U ) {
+      memset( p, 0, 32UL ); p += 32UL;
+      FD_STORE( ulong, p, 4UL ); p += 8UL;
+      memcpy( p, "seed", 4UL ); p += 4UL;
+    }
+    if( disc==0U || disc==3U || disc==13U ) { FD_STORE( ulong, p, 0UL ); p += 8UL; }
+    FD_STORE( ulong, p, spaces[ k ] ); p += 8UL;
+    if( disc!=8U ) { memset( p, 0, 32UL ); p += 32UL; }
+    t->instr[ k ].data_sz = (ushort)(p-d0);
+  }
+  txnp->payload_sz = (ushort)(p-txnp->payload);
+}
+
+/* Any System allocation > 10 MiB fails before zero-filling, so pack
+   ignores it and later allocations while preserving earlier valid ones
+   that still zero-fill before the transaction fails. */
+static void
+test_invalid_alloc_cost( void ) {
+  FD_LOG_NOTICE(( "TEST INVALID ALLOC COST" ));
+  ulong const TEN_MIB = 10UL*1024UL*1024UL;
+  uint const discs[ 5 ] = { 0U, 3U, 8U, 9U, 13U };
+  ulong const cases[ 4 ][ 2 ] = { { TEN_MIB, TEN_MIB }, { TEN_MIB+1UL, 0UL }, { 2UL*TEN_MIB, 0UL }, { ULONG_MAX, 0UL } };
+  fd_txn_p_t txnp[ 1 ];
+  ulong alloc = 0UL;
+
+  for( ulong d=0UL; d<5UL; d++ ) {
+    for( ulong c=0UL; c<4UL; c++ ) {
+      make_sys_alloc_txn( txnp, d*10UL+c, discs[ d ], &cases[ c ][ 0 ], 1UL );
+      FD_TEST( fd_pack_compute_cost( TXN(txnp), txnp->payload, NULL, NULL, NULL, NULL, &alloc )>0UL );
+      FD_TEST( alloc==cases[ c ][ 1 ] );
+    }
+  }
+
+  ulong valid2[ 2 ] = { TEN_MIB, TEN_MIB };
+  ulong valid3[ 3 ] = { TEN_MIB, TEN_MIB, 100UL };
+  ulong mixed1[ 2 ] = { TEN_MIB, TEN_MIB+1UL };
+  ulong mixed2[ 2 ] = { TEN_MIB+1UL, TEN_MIB };
+  ulong mixed3[ 3 ] = { TEN_MIB, TEN_MIB, TEN_MIB+1UL };
+  make_sys_alloc_txn( txnp, 100UL, 8U, valid2, 2UL );
+  FD_TEST( fd_pack_compute_cost( TXN(txnp), txnp->payload, NULL, NULL, NULL, NULL, &alloc )>0UL && alloc==2UL*TEN_MIB );
+  make_sys_alloc_txn( txnp, 101UL, 8U, valid3, 3UL );
+  FD_TEST( fd_pack_compute_cost( TXN(txnp), txnp->payload, NULL, NULL, NULL, NULL, &alloc )>0UL && alloc==2UL*TEN_MIB );
+  make_sys_alloc_txn( txnp, 102UL, 8U, mixed1, 2UL );
+  FD_TEST( fd_pack_compute_cost( TXN(txnp), txnp->payload, NULL, NULL, NULL, NULL, &alloc )>0UL && alloc==TEN_MIB );
+  make_sys_alloc_txn( txnp, 103UL, 8U, mixed2, 2UL );
+  FD_TEST( fd_pack_compute_cost( TXN(txnp), txnp->payload, NULL, NULL, NULL, NULL, &alloc )>0UL && alloc==0UL );
+  make_sys_alloc_txn( txnp, 104UL, 8U, mixed3, 3UL );
+  FD_TEST( fd_pack_compute_cost( TXN(txnp), txnp->payload, NULL, NULL, NULL, NULL, &alloc )>0UL && alloc==2UL*TEN_MIB );
+
+  /* Scheduling >10 MiB allocations must not consume block alloc budget. */
+  fd_pack_t * pack = init_all( 1024UL, 1UL, 5UL, &outcome );
+  ulong over_alloc = 2UL*TEN_MIB;
+  for( ulong i=0UL; i<10UL; i++ ) {
+    make_sys_alloc_txn( &txnp_scratch[ i ], 1000UL+i, 8U, &over_alloc, 1UL );
+    FD_TEST( insert( i, pack )>=0 );
+    fd_pack_microblock_complete( pack, 0UL );
+    FD_TEST( fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 0UL, FD_PACK_SCHEDULE_TXN, outcome.results )==1UL );
+    FD_TEST( outcome.results[ 0 ].txnp->pack_alloc==0U );
+  }
+  fd_pack_limits_usage_t usage[ 1 ];
+  fd_pack_get_block_limits( pack, usage, NULL );
+  FD_TEST( usage->alloc==0UL );
+
+  /* Valid 2x10 MiB transactions still fit right after. */
+  make_sys_alloc_txn( &txnp_scratch[ 10 ], 2000UL, 8U, valid2, 2UL );
+  FD_TEST( insert( 10UL, pack )>=0 );
+  fd_pack_microblock_complete( pack, 0UL );
+  FD_TEST( fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 0UL, FD_PACK_SCHEDULE_TXN, outcome.results )==1UL );
+  FD_TEST( outcome.results[ 0 ].txnp->pack_alloc==2U*(uint)TEN_MIB );
+  fd_pack_get_block_limits( pack, usage, NULL );
+  FD_TEST( usage->alloc==2UL*TEN_MIB );
+  FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
+}
+
 static inline void
 test_reject_writes_to_sysvars( void ) {
   FD_LOG_NOTICE(( "TEST SYSVARS" ));
@@ -2403,6 +2506,7 @@ main( int     argc,
   test_expiration();
   test_gap();
   test_limits();
+  test_invalid_alloc_cost();
   test_reject_writes_to_sysvars();
   test_copy_out();
   test_reject();
