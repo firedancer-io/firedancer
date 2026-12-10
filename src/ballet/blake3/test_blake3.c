@@ -131,7 +131,7 @@ test_avx_compress8_fast( void ) {
   uchar const * block_in = rand_buf;
   fd_blake3_avx_compress8_fast( block_in,      block_res,     0UL, 0 );
   fd_blake3_avx_compress8_fast( block_in+8192, block_res+256, 8UL, 0 );
-  ulong chunks_16_have = fd_hash( 0UL, block_res, 512UL );
+  ulong chunks_16_have = fd_hash_legacy( 0UL, block_res, 512UL );
   if( FD_UNLIKELY( chunks_16_hash!=chunks_16_have ) ) {
     FD_LOG_ERR(( "fd_blake3_avx_compress8_fast failed (expected %016lx got %016lx)",
                  chunks_16_hash, chunks_16_have ));
@@ -153,7 +153,7 @@ test_avx_compress8( void ) {
   for( uint i=0; i<8; i++ ) batch_hash[ i ] = block_res + 32*(8+i);
   for( uint i=0; i<8; i++ ) ctr_vec   [ i ] = 8+i;
   fd_blake3_avx_compress8( 8UL, batch_data, batch_sz, ctr_vec, batch_flags, batch_hash, NULL, 32U, NULL );
-  ulong chunks_16_have = fd_hash( 0UL, block_res, 512UL );
+  ulong chunks_16_have = fd_hash_legacy( 0UL, block_res, 512UL );
   if( FD_UNLIKELY( chunks_16_hash!=chunks_16_have ) ) {
     FD_LOG_ERR(( "fd_blake3_avx_compress8 failed (expected %016lx got %016lx)",
                   chunks_16_hash, chunks_16_have ));
@@ -173,7 +173,7 @@ test_avx_compress8_xof2048_para( void ) {
   fd_blake3_lthash_batch8( data+8, sz, lthash1 );
 
   for( ulong i=0UL; i<1024UL; i++ ) lthash0[i] = (ushort)( lthash0[i] + lthash1[i] );
-  FD_TEST( fd_hash( 0UL, lthash0, 2048UL )==lthash_1024_16_hash );
+  FD_TEST( fd_hash_legacy( 0UL, lthash0, 2048UL )==lthash_1024_16_hash );
 
   ulong iter = 100000UL;
   while( iter-- ) {
@@ -228,7 +228,7 @@ test_avx_compress8_xof2048_seq( void ) {
     for( ulong i=0UL; i<1024UL; i++ ) lthash[i] = (ushort)( lthash[i] + xof2048[i] );
   }
 
-  if( FD_UNLIKELY( fd_hash( 0UL, lthash, sizeof(lthash) )!=lthash_1024_16_hash ) ) {
+  if( FD_UNLIKELY( fd_hash_legacy( 0UL, lthash, sizeof(lthash) )!=lthash_1024_16_hash ) ) {
     FD_LOG_ERR(( "test_avx_compress8_xof2048_seq computed wrong result" ));
   }
 }
@@ -241,7 +241,7 @@ static void
 test_avx512_compress16_fast( void ) {
   uchar block_res[ 512 ] __attribute__((aligned(32)));
   fd_blake3_avx512_compress16_fast( rand_buf, block_res, 0UL, 0 );
-  ulong chunks_16_have = fd_hash( 0UL, block_res, 512UL );
+  ulong chunks_16_have = fd_hash_legacy( 0UL, block_res, 512UL );
   if( FD_UNLIKELY( chunks_16_hash!=chunks_16_have ) ) {
     FD_LOG_ERR(( "fd_blake3_avx512_compress16_fast failed (expected %016lx got %016lx)",
                  chunks_16_hash, chunks_16_have ));
@@ -258,7 +258,7 @@ test_avx512_compress16( void ) {
   ulong  ctr_vec    [ 16 ]; for( uint i=0; i<16; i++ ) ctr_vec    [i] = i;
   uint   batch_flags[ 16 ]; for( uint i=0; i<16; i++ ) batch_flags[i] = 0;
   fd_blake3_avx512_compress16( 16UL, batch_data, batch_sz, ctr_vec, batch_flags, batch_hash, NULL, 32U, NULL );
-  ulong chunks_16_have = fd_hash( 0UL, block_res, 512UL );
+  ulong chunks_16_have = fd_hash_legacy( 0UL, block_res, 512UL );
   if( FD_UNLIKELY( chunks_16_hash!=chunks_16_have ) ) {
     FD_LOG_ERR(( "fd_blake3_avx512_compress16 failed (expected %016lx got %016lx)",
                   chunks_16_hash, chunks_16_have ));
@@ -274,7 +274,7 @@ test_avx512_compress16_xof2048_para( void ) {
 
   ushort lthash[ 1024 ] __attribute__((aligned(64)));
   fd_blake3_lthash_batch16( data, sz, lthash );
-  if( FD_UNLIKELY( fd_hash( 0UL, lthash, sizeof(lthash) )!=lthash_1024_16_hash ) ) {
+  if( FD_UNLIKELY( fd_hash_legacy( 0UL, lthash, sizeof(lthash) )!=lthash_1024_16_hash ) ) {
     uchar expected32[ 32 ];
     fd_blake3_hash( rand_buf, 1024UL, expected32 );
     FD_LOG_HEXDUMP_WARNING(( "lthash[0..32] want", expected32, 32 ));
@@ -334,7 +334,7 @@ test_avx512_compress16_xof2048_seq( void ) {
     for( ulong i=0UL; i<1024UL; i++ ) lthash[i] = (ushort)( lthash[i] + xof2048[i] );
   }
 
-  if( FD_UNLIKELY( fd_hash( 0UL, lthash, sizeof(lthash) )!=lthash_1024_16_hash ) ) {
+  if( FD_UNLIKELY( fd_hash_legacy( 0UL, lthash, sizeof(lthash) )!=lthash_1024_16_hash ) ) {
     FD_LOG_ERR(( "test_avx512_compress16_xof2048_seq computed wrong result" ));
   }
 }
@@ -495,7 +495,7 @@ test_reduced_xof2048( void ) {
     for( ulong j=0UL; j<sz; j++ ) input[ j ] = fd_rng_uchar( rng );
     fd_blake3_append( blake, input, sz );
     fd_blake3_fini_2048( blake, hash );
-    acc ^= fd_hash( 0UL, hash, sizeof(hash) );
+    acc ^= fd_hash_legacy( 0UL, hash, sizeof(hash) );
   }
   FD_TEST( acc==0x79836ea1df1a342aUL );
 
@@ -523,7 +523,7 @@ test_lthash( void ) {
     FD_TEST( fd_memeq( ele, ele2, 32UL ) );
     for( ulong j=0UL; j<1024UL; j++ ) lthash[ j ] = (ushort)( lthash[ j ] + ele[ j ] );
   }
-  FD_TEST( fd_hash( 0UL, lthash, sizeof(lthash) )==lthash_1024_16_hash );
+  FD_TEST( fd_hash_legacy( 0UL, lthash, sizeof(lthash) )==lthash_1024_16_hash );
 
   fd_blake3_delete( fd_blake3_leave( blake ) );
 }

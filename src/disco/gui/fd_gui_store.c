@@ -60,7 +60,7 @@ FD_STATIC_ASSERT( sizeof(fd_gui_store_kv_idx_node_t)==16UL, fd_gui_store_kv_idx_
 #define MAP_NEXT              next
 #define MAP_PREV              prev
 #define MAP_KEY_EQ(k0,k1)     ( *(k0)==*(k1) )
-#define MAP_KEY_HASH(k,s)     fd_ulong_hash( (ulong)*(k) ^ (s) )
+#define MAP_KEY_HASH(k,s)     fd_ulong_hash( (ulong)*(k) ^ FD_LOAD( ulong, (s) ) )
 #define MAP_MULTI             1
 #define MAP_OPTIMIZE_RANDOM_ACCESS_REMOVAL 1
 #include "../../util/tmpl/fd_map_chain.c"

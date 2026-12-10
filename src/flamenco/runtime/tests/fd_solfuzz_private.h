@@ -13,7 +13,7 @@ FD_PROTOTYPES_BEGIN
 static inline ulong
 fd_solfuzz_hash( void const * data,
                  ulong        data_sz ) {
-  return data_sz ? fd_hash( 0UL, data, data_sz ) : 0UL;
+  return data_sz ? fd_hash_legacy( 0UL, data, data_sz ) : 0UL;
 }
 
 /* Returns the account data carried by an input account state, or NULL if

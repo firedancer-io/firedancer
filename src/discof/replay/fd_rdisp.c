@@ -549,7 +549,7 @@ typedef struct ustlt ustlt_t;
 #define MAP_KEY_T ustlt_key_t
 #define MAP_NEXT  map_next
 #define MAP_PREV  map_prev
-#define MAP_KEY_HASH(k,s) fd_hash32( (k)->acct.b, (s)+((k)->block_idx) )
+#define MAP_KEY_HASH(k,s) fd_hash_tagged( (s), (k)->acct.b, (ulong)(k)->block_idx )
 #define MAP_KEY_EQ(a,b)   (0==memcmp( (a), (b), sizeof(ustlt_key_t) ))
 #define MAP_OPTIMIZE_RANDOM_ACCESS_REMOVAL 1
 #include "../../util/tmpl/fd_map_chain.c"
@@ -1593,10 +1593,10 @@ prefetch_accts( fd_rdisp_t const *     disp,
                 ulong                  cnt ) {
   uint const * heads[ MAX_ACCT_PER_TXN ];
   uint const * chain = acct_map_private_chain_const( disp->acct_map );
-  ulong seed         = acct_map_seed     ( disp->acct_map );
+  fd_hash32_seed_t const * seed32 = acct_map_seed32( disp->acct_map );
   ulong chain_cnt    = acct_map_chain_cnt( disp->acct_map );
   for( ulong i=0UL; i<cnt; i++ ) {
-    heads[ i ] = chain + acct_map_private_chain_idx( addrs+i, seed, chain_cnt );
+    heads[ i ] = chain + acct_map_private_chain_idx( addrs+i, seed32, chain_cnt );
     __builtin_prefetch( heads[ i ], 0, 3 );
   }
   for( ulong i=0UL; i<cnt; i++ ) {

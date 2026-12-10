@@ -170,10 +170,15 @@
 
      // mymap_{chain_cnt,seed} return the mymap configuration.  Assumes
      // join is a current local join.  The values will be valid for the
-     // mymap lifetime.
+     // mymap lifetime.  mymap_seed is the scalar constructor seed; it is
+     // not a valid argument to mymap_key_hash.  mymap_hash_seed returns
+     // the prepared hash state derived from it (pass this to
+     // mymap_key_hash) and mymap_seed32 its fixed-32 member.
 
-     ulong mymap_chain_cnt( mymap_t const * join );
-     ulong mymap_seed     ( mymap_t const * join );
+     ulong                    mymap_chain_cnt( mymap_t const * join );
+     ulong                    mymap_seed     ( mymap_t const * join );
+     fd_hash_seed_t const *   mymap_hash_seed( mymap_t const * join );
+     fd_hash32_seed_t const * mymap_seed32   ( mymap_t const * join );
 
      // mymap_{shmap,shele,ele_max} return join details.  Assumes join
      // is a current local join.  The values will be valid for the join
@@ -195,14 +200,13 @@
      //
      // mymap_key_eq returns 1 if *k0 and *k1 are equal and 0 otherwise.
      //
-     // mymap_key_hash returns the hash of *key using the hash function
-     // seed.  Should ideally be a random mapping from a MAP_KEY_T to a
-     // ulong but this depends on what the user actually used for
-     // MAP_KEY_HASH.  The seed used by a particular mymap instance can
-     // be obtained above.
+     // mymap_key_hash hashes *key using borrowed prepared state from
+     // mymap_hash_seed( map ).  It never expands a scalar seed.  Should
+     // ideally be a random mapping from MAP_KEY_T to ulong, depending
+     // on what the user actually used for MAP_KEY_HASH.
 
      int   mymap_key_eq  ( ulong * k0,  ulong * k1 );
-     ulong mymap_key_hash( ulong * key, ulong seed );
+     ulong mymap_key_hash( ulong * key, void const * seed );
 
      // mymap_backoff does FD_SPIN_PAUSE a random number of times.  The
      // number of pauses is an approximately uniform IID random number
@@ -278,7 +282,7 @@
      // element at that time but the application is free to manage all
      // fields of the element except ele->key, ele->next and, if the
      // mymap is memoized, ele->hash ... insert will initialize the hash
-     // field to mymap_key_hash( key, seed ) and this will be stable
+     // field to mymap_key_hash( key, mymap_hash_seed( map ) ) and this will be stable
      // while ele is in mymap).  On failure, the mymap was not modified
      // by the call, no changes of ownership occurred in the call and
      // returns:
@@ -1121,11 +1125,17 @@
 #define MAP_KEY_EQ(k0,k1) ((*(k0))==(*(k1)))
 #endif
 
-/* MAP_KEY_HASH returns a random mapping of *key into ulong.  The
-   mapping is parameterized by the 64-bit ulong seed. */
+/* Hash macros borrow prepared state cached at construction.  Scalar
+   hashes may load its first word with FD_LOAD( ulong, seed ).  Public
+   constructors and seed() retain scalar seeds; key_hash() borrows
+   prepared state, e.g. from hash_seed(). */
+#include "../fd_hash.h"
+#define MAP_HASH_SEED(m) ((void const *)&(m)->hash_seed)
+
+/* MAP_KEY_HASH returns a random mapping of *key into ulong. */
 
 #ifndef MAP_KEY_HASH
-#define MAP_KEY_HASH(key,seed) fd_ulong_hash( (*(key)) ^ (seed) )
+#define MAP_KEY_HASH(key,seed) fd_ulong_hash( (*(key)) ^ FD_LOAD( ulong, (seed) ) )
 #endif
 
 /* If MAP_MEMOIZE is defined to non-zero, elements have a field that
@@ -1183,7 +1193,7 @@
    and/or interprocess usage. */
 
 #ifndef MAP_MAGIC
-#define MAP_MAGIC (0xf17eda2c37a7a900UL) /* firedancer map_para version 0 */
+#define MAP_MAGIC (0xf17eda2c37a7ab00UL ^ (FD_HASH32_HAS_AES<<8)) /* firedancer map_para version 2 */
 #endif
 
 /* MAP_IMPL_STYLE controls what to generate:
@@ -1245,8 +1255,9 @@ struct __attribute__((aligned(MAP_ALIGN))) MAP_(shmem_private) {
      some hash calcs. */
 
   ulong magic;     /* == MAP_MAGIC */
-  ulong seed;      /* Hash seed, arbitrary */
+  ulong seed;      /* Scalar constructor seed */
   ulong chain_cnt; /* Number of chains, positive integer power-of-two */
+  fd_hash_seed_t hash_seed; /* Keep hot scalar metadata beside the fixed-32 cache. */
 
   /* Padding to MAP_ALIGN alignment here */
 
@@ -1423,6 +1434,8 @@ MAP_(footprint)( ulong chain_cnt ) {
 }
 
 FD_FN_PURE static inline ulong MAP_(seed)     ( MAP_(t) const * join ) { return join->map->seed;      }
+FD_FN_PURE static inline fd_hash32_seed_t const * MAP_(seed32)( MAP_(t) const * join ) { return &join->map->hash_seed.seed32; }
+FD_FN_PURE static inline fd_hash_seed_t const * MAP_(hash_seed)( MAP_(t) const * join ) { return &join->map->hash_seed; }
 FD_FN_PURE static inline ulong MAP_(chain_cnt)( MAP_(t) const * join ) { return join->map->chain_cnt; }
 
 FD_FN_PURE static inline void const * MAP_(shmap_const)( MAP_(t) const * join ) { return join->map;     }
@@ -1440,7 +1453,8 @@ MAP_(key_eq)( MAP_KEY_T const * k0,
 
 FD_FN_PURE static inline ulong
 MAP_(key_hash)( MAP_KEY_T const * key,
-                ulong             seed ) {
+                void const *      seed ) {
+  (void)seed;
   return (MAP_KEY_HASH( (key), (seed) ));
 }
 
@@ -1510,7 +1524,7 @@ FD_FN_PURE static inline ulong
 MAP_(iter_chain_idx)( MAP_(t) const *   join,
                       MAP_KEY_T const * key ) {
   MAP_(shmem_t) const * map = join->map;
-  return MAP_(key_hash)( key, map->seed ) & (map->chain_cnt-1UL);
+  return MAP_(key_hash)( key, MAP_HASH_SEED(map) ) & (map->chain_cnt-1UL);
 }
 
 FD_FN_PURE static inline MAP_(iter_t)
@@ -1767,6 +1781,7 @@ MAP_(new)( void * shmem,
   MAP_(shmem_t) * map = (MAP_(shmem_t) *)shmem;
 
   map->seed      = seed;
+  fd_hash_seed_init( &map->hash_seed, seed );
   map->chain_cnt = chain_cnt;
 
   /* Set all the chains to version 0 and empty */
@@ -1890,7 +1905,7 @@ MAP_(insert)( MAP_(t) *   join,
 
   MAP_(shmem_t) * map = join->map;
 
-  ulong                         memo  = MAP_(key_hash)( &ele->MAP_KEY, map->seed );
+  ulong                         memo  = MAP_(key_hash)( &ele->MAP_KEY, MAP_HASH_SEED(map) );
   MAP_(shmem_private_chain_t) * chain = MAP_(shmem_private_chain)( map, memo );
 
   /* Insert element at the head of chain.  If chain is already locked,
@@ -1928,7 +1943,7 @@ MAP_(hint)( MAP_(t) const *   join,
   MAP_ELE_T *     ele0    = join->ele;
   ulong           ele_max = join->ele_max;
 
-  ulong                         memo  = (flags & FD_MAP_FLAG_USE_HINT) ? query->memo : MAP_(key_hash)( key, map->seed );
+  ulong                         memo  = (flags & FD_MAP_FLAG_USE_HINT) ? query->memo : MAP_(key_hash)( key, MAP_HASH_SEED(map) );
   MAP_(shmem_private_chain_t) * chain = MAP_(shmem_private_chain)( map, memo );
 
   if( FD_LIKELY( flags & FD_MAP_FLAG_PREFETCH_META ) ) FD_VOLATILE_CONST( chain->ver_cnt );
@@ -1953,7 +1968,7 @@ MAP_(remove)( MAP_(t) *         join,
   MAP_ELE_T *     ele     = join->ele;
   ulong           ele_max = join->ele_max;
 
-  ulong                         memo  = (flags & FD_MAP_FLAG_USE_HINT) ? query->memo : MAP_(key_hash)( key, map->seed );
+  ulong                         memo  = (flags & FD_MAP_FLAG_USE_HINT) ? query->memo : MAP_(key_hash)( key, MAP_HASH_SEED(map) );
   MAP_(shmem_private_chain_t) * chain = MAP_(shmem_private_chain)( map, memo );
 
   /* Find the key on the chain.  If found, remove it.  If not found,
@@ -2049,7 +2064,7 @@ MAP_(modify_try)( MAP_(t) *         join,
   MAP_ELE_T *     ele     = join->ele;
   ulong           ele_max = join->ele_max;
 
-  ulong                         memo  = (flags & FD_MAP_FLAG_USE_HINT) ? query->memo : MAP_(key_hash)( key, map->seed );
+  ulong                         memo  = (flags & FD_MAP_FLAG_USE_HINT) ? query->memo : MAP_(key_hash)( key, MAP_HASH_SEED(map) );
   MAP_(shmem_private_chain_t) * chain = MAP_(shmem_private_chain)( map, memo );
 
   /* Search for the key on chain.  If found, retain the chain lock
@@ -2146,7 +2161,7 @@ MAP_(query_try)( MAP_(t) const *   join,
   MAP_ELE_T const *     ele     = join->ele;
   ulong                 ele_max = join->ele_max;
 
-  ulong                               memo  = (flags & FD_MAP_FLAG_USE_HINT) ? query->memo : MAP_(key_hash)( key, map->seed );
+  ulong                               memo  = (flags & FD_MAP_FLAG_USE_HINT) ? query->memo : MAP_(key_hash)( key, MAP_HASH_SEED(map) );
   MAP_(shmem_private_chain_t) const * chain = MAP_(shmem_private_chain_const)( map, memo );
 
   /* Determine the version of the chain we are querying.  Then
@@ -2287,7 +2302,7 @@ MAP_(txn_add)( MAP_(txn_t) *     txn,
 
   /* Determine which chain manages this key */
 
-  ulong                         memo  = MAP_(key_hash)( key, map->seed );
+  ulong                         memo  = MAP_(key_hash)( key, MAP_HASH_SEED(map) );
   MAP_(shmem_private_chain_t) * chain = MAP_(shmem_private_chain)( map, memo );
 
   /* If this chain already needs to be locked for this transaction,
@@ -2484,7 +2499,7 @@ MAP_(txn_insert)( MAP_(t) *   join,
   ulong ele_idx = (ulong)(ele - join->ele);
   if( FD_UNLIKELY( ele_idx>=ele_max ) ) return FD_MAP_ERR_INVAL;
 
-  ulong                         memo  = MAP_(key_hash)( &ele->MAP_KEY, map->seed );
+  ulong                         memo  = MAP_(key_hash)( &ele->MAP_KEY, MAP_HASH_SEED(map) );
   MAP_(shmem_private_chain_t) * chain = MAP_(shmem_private_chain)( map, memo );
 
   /* Insert ele_idx at head of chain. */
@@ -2516,7 +2531,7 @@ MAP_(txn_remove)( MAP_(t) *         join,
   MAP_ELE_T *     ele     = join->ele;
   ulong           ele_max = join->ele_max;
 
-  ulong                         memo  = (flags & FD_MAP_FLAG_USE_HINT) ? query->memo : MAP_(key_hash)( key, map->seed );
+  ulong                         memo  = (flags & FD_MAP_FLAG_USE_HINT) ? query->memo : MAP_(key_hash)( key, MAP_HASH_SEED(map) );
   MAP_(shmem_private_chain_t) * chain = MAP_(shmem_private_chain)( map, memo );
 
   /* Find the key on the chain and remove it */
@@ -2589,7 +2604,7 @@ MAP_(txn_modify)( MAP_(t) *         join,
   MAP_ELE_T *     ele     = join->ele;
   ulong           ele_max = join->ele_max;
 
-  ulong                         memo  = (flags & FD_MAP_FLAG_USE_HINT) ? query->memo : MAP_(key_hash)( key, map->seed );
+  ulong                         memo  = (flags & FD_MAP_FLAG_USE_HINT) ? query->memo : MAP_(key_hash)( key, MAP_HASH_SEED(map) );
   MAP_(shmem_private_chain_t) * chain = MAP_(shmem_private_chain)( map, memo );
 
   /* Search the chain for key */
@@ -2814,7 +2829,7 @@ MAP_(verify)( MAP_(t) const * join ) {
   /* Validate map metadata */
 
   ulong magic     = map->magic;
-  ulong seed      = map->seed;
+  void const * seed = MAP_HASH_SEED(map);
   ulong chain_cnt = map->chain_cnt;
 
   MAP_TEST( magic==MAP_MAGIC );
@@ -2920,6 +2935,7 @@ MAP_(strerror)( int err ) {
 #undef MAP_MEMO
 #undef MAP_MEMOIZE
 #undef MAP_KEY_HASH
+#undef MAP_HASH_SEED
 #undef MAP_KEY_EQ
 #undef MAP_NEXT
 #undef MAP_IDX_T

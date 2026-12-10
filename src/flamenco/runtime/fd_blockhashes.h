@@ -53,7 +53,7 @@ typedef struct fd_blockhash_info fd_blockhash_info_t;
 /* Declare a separately chained hash map over the blockhash queue. */
 
 #define FD_BLOCKHASH_MAP_CHAIN_MAX  (512UL)
-#define FD_BLOCKHASH_MAP_FOOTPRINT (1048UL)
+#define FD_BLOCKHASH_MAP_FOOTPRINT (sizeof(fd_blockhash_map_t)+FD_BLOCKHASH_MAP_CHAIN_MAX*sizeof(ushort))
 
 #define MAP_NAME          fd_blockhash_map
 #define MAP_ELE_T         fd_blockhash_info_t

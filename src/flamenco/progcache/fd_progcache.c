@@ -6,10 +6,10 @@
 #define MAP_KEY_T             fd_progcache_rec_key_t
 #define MAP_KEY               pair
 #define MAP_KEY_EQ(k0,k1)     fd_progcache_rec_key_eq((k0),(k1))
-#define MAP_KEY_HASH(k0,seed) fd_progcache_rec_key_hash( &(k0)->prog, (seed) )
+#define MAP_KEY_HASH(k0,seed) fd_progcache_rec_key_hash( &(k0)->prog, FD_LOAD( ulong, (seed) ) )
 #define MAP_IDX_T             uint
 #define MAP_NEXT              map_next
-#define MAP_MAGIC             (0xf173da2ce77ecdb8UL)
+#define MAP_MAGIC             (0xf173da2ce77ecdd8UL ^ (FD_HASH32_HAS_AES<<8))
 #define MAP_IMPL_STYLE        2
 #include "../../util/tmpl/fd_map_chain_para.c"
 
@@ -25,7 +25,7 @@
 #define  MAP_KEY               xid
 #define  MAP_IDX_T             uint
 #define  MAP_NEXT              map_next
-#define  MAP_MAGIC             (0xf173da2ce77ecdb9UL)
+#define  MAP_MAGIC             (0xf173da2ce77ecdd9UL ^ (FD_HASH32_HAS_AES<<8))
 #define  MAP_IMPL_STYLE        2
 #include "../../util/tmpl/fd_map_chain.c"
 

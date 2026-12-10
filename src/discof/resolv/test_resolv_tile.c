@@ -257,6 +257,8 @@ FD_UNIT_TEST( resolv_blockhash_map_hashes_full_key ) {
 }
 
 FD_UNIT_TEST( resolv_stash_map_hashes_full_key ) {
+  fd_hash32_seed_t seed32[1];
+  fd_hash32_seed_init( seed32, TEST_HASH_SEED );
   blockhash_t key0 = {0};
   blockhash_t key1 = {0};
   key1.b[ 31UL ] = 1U;
@@ -264,11 +266,11 @@ FD_UNIT_TEST( resolv_stash_map_hashes_full_key ) {
   blockhash_t * key0_ptr = &key0;
   blockhash_t * key1_ptr = &key1;
 
-  ulong hash0 = map_chain_key_hash( &key0_ptr, TEST_HASH_SEED );
-  ulong hash1 = map_chain_key_hash( &key1_ptr, TEST_HASH_SEED );
+  ulong hash0 = map_chain_key_hash( &key0_ptr, seed32 );
+  ulong hash1 = map_chain_key_hash( &key1_ptr, seed32 );
 
-  FD_TEST( hash0==fd_hash32( key0.b, TEST_HASH_SEED ) );
-  FD_TEST( hash1==fd_hash32( key1.b, TEST_HASH_SEED ) );
+  FD_TEST( hash0==fd_hash32( key0.b, seed32 ) );
+  FD_TEST( hash1==fd_hash32( key1.b, seed32 ) );
   FD_TEST( hash0!=hash1 );
 }
 

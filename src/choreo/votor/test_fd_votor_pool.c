@@ -820,7 +820,7 @@ test_safe_to_skip_removes_chain_mate( void ) {
   slot_state_t *  ss = make_state( slot, epoch_info );
   fd_block_hash_t hash[ 4 ];
   state_random_hash( &hash[0] );
-  ulong         seed      = vote_stake_map_seed     ( g_states.notar_hash_stake_map );
+  fd_hash_seed_t const * seed = vote_stake_map_hash_seed( g_states.notar_hash_stake_map );
   ulong         chain_cnt = vote_stake_map_chain_cnt( g_states.notar_hash_stake_map );
   fd_block_id_t key0      = fd_block_id( slot, hash[0].uc );
   ulong         chain     = vote_stake_map_key_hash( &key0, seed ) & (chain_cnt-1UL);
@@ -1286,10 +1286,11 @@ collide_key( fd_rng_t *               rng,
              vote_stake_map_t const * map,
              ulong                    slot,
              fd_block_id_t *          key ) {
+  fd_hash_seed_t const * seed = vote_stake_map_hash_seed( map );
   key->slot = slot;
   for(;;) {
     for( ulong i=0UL; i<4UL; i++ ) FD_STORE( ulong, key->hash.uc+8UL*i, fd_rng_ulong( rng ) );
-    if( ( vote_stake_map_key_hash( key, vote_stake_map_seed( map ) ) & (vote_stake_map_chain_cnt( map )-1UL) )<CLEAR_WIN ) return;
+    if( ( vote_stake_map_key_hash( key, seed ) & (vote_stake_map_chain_cnt( map )-1UL) )<CLEAR_WIN ) return;
   }
 }
 

@@ -288,8 +288,8 @@ typedef struct fd_gui_peers_gossip_stats fd_gui_peers_gossip_stats_t;
 
 static inline ulong
 fd_gui_peers_sock_key_hash( fd_gossip_socket_t const * key,
-                            ulong                      seed ) {
-  if( FD_LIKELY( !key->is_ipv6 ) ) return fd_ulong_hash( seed ^ ((ulong)key->ip4<<16) ^ (ulong)key->port );
+                            fd_hash_seed_t const *     seed ) {
+  if( FD_LIKELY( !key->is_ipv6 ) ) return fd_ulong_hash( FD_LOAD( ulong, seed ) ^ ((ulong)key->ip4<<16) ^ (ulong)key->port );
   else                             return fd_ulong_hash( fd_hash( seed, key->ip6, 16UL ) ^ (ulong)key->port );
 }
 

@@ -47,7 +47,7 @@ typedef struct slot_state_ele slot_state_ele_t;
 #define MAP_KEY                slot
 #define MAP_KEY_T              ulong
 #define MAP_KEY_EQ(k0,k1)      ((*(k0))==(*(k1)))
-#define MAP_KEY_HASH(key,seed) (fd_ulong_hash((*(key))^(seed)))
+#define MAP_KEY_HASH(key,seed) (fd_ulong_hash((*(key))^FD_LOAD(ulong,(seed))))
 #define MAP_NEXT               next
 #include "../../util/tmpl/fd_map_chain.c"
 

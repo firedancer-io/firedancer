@@ -581,7 +581,7 @@ fd_accdb_snapshot_load_end( fd_accdb_t * accdb ) {
 static inline uint
 delta_chain( fd_accdb_shmem_t const * accdb,
              uchar const              pubkey[ 32 ] ) {
-  uint hash = (uint)fd_hash32( pubkey, accdb->delta.seed );
+  uint hash = (uint)fd_hash32( pubkey, &accdb->delta.seed32 );
   return hash & accdb->delta.chain_mask;
 }
 
@@ -1780,7 +1780,7 @@ chain_prewalk( fd_accdb_t * accdb,
   for( ulong i=0UL; i<cnt; i++ ) __builtin_prefetch( &accdb->acc_pool[ acc_idx[ i ] ], 0, 3 );
   for( ulong i=0UL; i<cnt; i++ ) {
     fd_accdb_accmeta_t const * acc = &accdb->acc_pool[ acc_idx[ i ] ];
-    map_idxs[ i ] = (uint)(fd_hash32( acc->key.pubkey, accdb->shmem->seed ) & (accdb->shmem->chain_cnt-1UL));
+    map_idxs[ i ] = (uint)(fd_hash32( acc->key.pubkey, &accdb->shmem->seed32 ) & (accdb->shmem->chain_cnt-1UL));
     if( purge ) __builtin_prefetch( &accdb->acc_map[ map_idxs[ i ] ], 1, 3 );
   }
   for( ulong i=0UL; i<cnt; i++ ) {  /* a purge walks from the head to its version; a root, from its version on */
@@ -2233,7 +2233,7 @@ background_compact( fd_accdb_t * accdb,
 
     fd_accdb_accmeta_t * accmeta = NULL;
     ulong source_packed = 0UL;
-    uint * chain = &accdb->acc_map[ fd_hash32( meta->pubkey, accdb->shmem->seed )&(accdb->shmem->chain_cnt-1UL) ];
+    uint * chain = &accdb->acc_map[ fd_hash32( meta->pubkey, &accdb->shmem->seed32 )&(accdb->shmem->chain_cnt-1UL) ];
     uint acc_idx = FD_VOLATILE_CONST( *chain );
     while( acc_idx!=UINT_MAX ) {
       fd_accdb_accmeta_t * candidate = &accdb->acc_pool[ acc_idx ];
@@ -2436,7 +2436,7 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
   uint acc     [ FD_ACCDB_MAX_ACQUIRE_CNT ];  /* the version found (UINT_MAX: none) */
   uint map_idx [ FD_ACCDB_MAX_ACQUIRE_CNT ];
   for( ulong i=0UL; i<pubkeys_cnt; i++ ) {
-    map_idx[ i ] = (uint)( fd_hash32( pubkeys[ i ], accdb->shmem->seed )&(accdb->shmem->chain_cnt-1UL) );
+    map_idx[ i ] = (uint)( fd_hash32( pubkeys[ i ], &accdb->shmem->seed32 )&(accdb->shmem->chain_cnt-1UL) );
     __builtin_prefetch( &accdb->acc_map[ map_idx[ i ] ], 0, 3 );
   }
   for( ulong i=0UL; i<pubkeys_cnt; i++ ) {
@@ -3006,7 +3006,7 @@ fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
   /* Find the visible version, as acquire does. */
   uint root_generation = accdb->fork_pool[ accdb->shmem->root_fork_id.val ].shmem->generation;
   fd_accdb_fork_t * fork = &accdb->fork_pool[ fork_id.val ];
-  ulong hash = fd_hash32( pubkey, accdb->shmem->seed )&(accdb->shmem->chain_cnt-1UL);
+  ulong hash = fd_hash32( pubkey, &accdb->shmem->seed32 )&(accdb->shmem->chain_cnt-1UL);
   uint acc_idx = FD_VOLATILE_CONST( accdb->acc_map[ hash ] );
   fd_accdb_accmeta_t const * accmeta = NULL;
   while( acc_idx!=UINT_MAX ) {
@@ -3104,7 +3104,7 @@ fd_accdb_exists( fd_accdb_t *       accdb,
 
   uint root_generation = accdb->fork_pool[ accdb->shmem->root_fork_id.val ].shmem->generation;
   fd_accdb_fork_t * fork = &accdb->fork_pool[ fork_id.val ];
-  ulong hash = fd_hash32( pubkey, accdb->shmem->seed )&(accdb->shmem->chain_cnt-1UL);
+  ulong hash = fd_hash32( pubkey, &accdb->shmem->seed32 )&(accdb->shmem->chain_cnt-1UL);
   uint acc = FD_VOLATILE_CONST( accdb->acc_map[ hash ] );
   while( acc!=UINT_MAX ) {
     fd_accdb_accmeta_t const * candidate_acc = &accdb->acc_pool[ acc ];
@@ -3141,7 +3141,7 @@ fd_accdb_probe_pd_this_fork( fd_accdb_t *       accdb,
 
   uint root_generation = accdb->fork_pool[ accdb->shmem->root_fork_id.val ].shmem->generation;
   fd_accdb_fork_t * fork = &accdb->fork_pool[ fork_id.val ];
-  ulong hash = fd_hash32( pubkey, accdb->shmem->seed )&(accdb->shmem->chain_cnt-1UL);
+  ulong hash = fd_hash32( pubkey, &accdb->shmem->seed32 )&(accdb->shmem->chain_cnt-1UL);
   uint acc = FD_VOLATILE_CONST( accdb->acc_map[ hash ] );
   while( acc!=UINT_MAX ) {
     fd_accdb_accmeta_t const * candidate_acc = &accdb->acc_pool[ acc ];
@@ -3190,7 +3190,7 @@ fd_accdb_lamports( fd_accdb_t *       accdb,
 
   uint root_generation = accdb->fork_pool[ accdb->shmem->root_fork_id.val ].shmem->generation;
   fd_accdb_fork_t * fork = &accdb->fork_pool[ fork_id.val ];
-  ulong hash = fd_hash32( pubkey, accdb->shmem->seed )&(accdb->shmem->chain_cnt-1UL);
+  ulong hash = fd_hash32( pubkey, &accdb->shmem->seed32 )&(accdb->shmem->chain_cnt-1UL);
   uint acc = FD_VOLATILE_CONST( accdb->acc_map[ hash ] );
   while( acc!=UINT_MAX ) {
     fd_accdb_accmeta_t const * candidate_acc = &accdb->acc_pool[ acc ];
@@ -3224,7 +3224,7 @@ fd_accdb_data_len( fd_accdb_t *       accdb,
 
   uint root_generation = accdb->fork_pool[ accdb->shmem->root_fork_id.val ].shmem->generation;
   fd_accdb_fork_t * fork = &accdb->fork_pool[ fork_id.val ];
-  ulong hash = fd_hash32( pubkey, accdb->shmem->seed )&(accdb->shmem->chain_cnt-1UL);
+  ulong hash = fd_hash32( pubkey, &accdb->shmem->seed32 )&(accdb->shmem->chain_cnt-1UL);
   uint acc = FD_VOLATILE_CONST( accdb->acc_map[ hash ] );
   while( acc!=UINT_MAX ) {
     fd_accdb_accmeta_t const * candidate_acc = &accdb->acc_pool[ acc ];
@@ -3397,7 +3397,7 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
     fork_gen = fork->shmem->generation;
   }
 
-  ulong seed      = accdb->shmem->seed;
+  fd_hash32_seed_t const * seed32 = &accdb->shmem->seed32;
   ulong chain_msk = accdb->shmem->chain_cnt - 1UL;
   if( FD_UNLIKELY( !incremental && accdb->shmem->root_fork_id.val==USHORT_MAX ) ) {
     FD_LOG_ERR(( "snapshot_write_batch called without a root fork attached" ));
@@ -3422,7 +3422,7 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
 
   ulong hashes[ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
   for( ulong i=0UL; i<cnt; i++ ) {
-    hashes[ i ] = fd_hash32( pubkeys[ i ], seed ) & chain_msk;
+    hashes[ i ] = fd_hash32( pubkeys[ i ], seed32 ) & chain_msk;
     __builtin_prefetch( &accdb->acc_map[ hashes[ i ] ], 1, 1 );
   }
 
@@ -3770,7 +3770,7 @@ fd_accdb_debug_find_line( fd_accdb_t *  accdb,
                           ulong *       out_idx ) {
   int  found    = 0;
   uint best_gen = 0U;
-  ulong hash = fd_hash32( pubkey, accdb->shmem->seed )&(accdb->shmem->chain_cnt-1UL);
+  ulong hash = fd_hash32( pubkey, &accdb->shmem->seed32 )&(accdb->shmem->chain_cnt-1UL);
   for( uint a=FD_VOLATILE_CONST( accdb->acc_map[ hash ] ); a!=UINT_MAX; a=FD_VOLATILE_CONST( accdb->acc_pool[ a ].map.next ) ) {
     fd_accdb_accmeta_t const * m = &accdb->acc_pool[ a ];
     ulong d = FD_VOLATILE_CONST( m->data );

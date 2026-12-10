@@ -3,6 +3,7 @@
 
 #include "../fd_disco_base.h"
 #include "fd_microblock.h"
+#include "../../util/fd_hash.h"
 
 /* Pack schedules transactions assuming they consume all the CUs they
    request in order to accommodate the worst case.  However,
@@ -24,7 +25,9 @@ typedef struct {
   ulong rebate_cus;
 } fd_pack_rebate_entry_t;
 
-#define FD_PACK_REBATE_SUM_MAP_FOOTPRINT (4UL*sizeof(ulong) + 16384UL*sizeof(fd_pack_rebate_entry_t))
+/* Five scalar header words (including lg_slot_cnt padding), prepared
+   seed context, then the slots.  The constructor checks this size. */
+#define FD_PACK_REBATE_SUM_MAP_FOOTPRINT (5UL*sizeof(ulong) + sizeof(fd_hash_seed_t) + 16384UL*sizeof(fd_pack_rebate_entry_t))
 #define FD_PACK_REBATE_SUM_MAP_ALIGN     (8UL)
 
 struct fd_pack_rebate_sum_private {

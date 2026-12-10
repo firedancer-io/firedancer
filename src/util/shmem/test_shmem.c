@@ -224,7 +224,7 @@ main( int     argc,
           FD_TEST( page_cnt     > 0UL                                                 );
           FD_TEST( page_cnt     <=((ulong)LONG_MAX/page_sz)                           );
           FD_TEST( info->mode   ==mode                                                );
-          FD_TEST( info->hash   ==(uint)fd_hash( 0UL, info->name, FD_SHMEM_NAME_MAX ) );
+          FD_TEST( info->hash   ==(uint)fd_hash_legacy( 0UL, info->name, FD_SHMEM_NAME_MAX ) );
           FD_TEST( !strcmp( info->name, name )                                        );
 
           fd_shmem_join_info_t * ref = &ref_info[idx];
@@ -374,7 +374,7 @@ main( int     argc,
     ref->page_cnt = pcnt;
     ref->mode     = mode;
     strcpy( ref->name, name );
-    ref->hash     = (uint)fd_hash( 0UL, ref->name, FD_SHMEM_NAME_MAX );
+    ref->hash     = (uint)fd_hash_legacy( 0UL, ref->name, FD_SHMEM_NAME_MAX );
 
     fd_shmem_join_info_t nop[1];
     fd_shmem_join_info_t info[1];

@@ -9,6 +9,7 @@
 
 #include "fd_runtime_err.h"
 #include "fd_runtime_const.h"
+#include "../../util/fd_hash.h"
 
 /* https://github.com/anza-xyz/agave/blob/v4.5.0/cost-model/src/block_cost_limits.rs#L18 */
 #define FD_WRITE_LOCK_UNITS (300U)
@@ -32,11 +33,11 @@
     FD_LAYOUT_INIT,                                                                                 \
       128UL /* alignof(fd_cost_tracker_t) */,  128UL /* sizeof(fd_cost_tracker_t) */          ),    \
       128UL /* alignof(cost_tracker_out_t )*/, 128UL /* sizeof(cost_tracker_out_t ) */        ),    \
-      8UL   /* alignof(account_cost_map_t) */, FD_COST_TRACKER_CHAIN_CNT_EST*4UL /*sizeof(uint)*/ +24UL /* sizeof(account_cost_map_t) */ ), \
+      8UL   /* alignof(account_cost_map_t) */, FD_COST_TRACKER_CHAIN_CNT_EST*4UL /*sizeof(uint)*/ +24UL+sizeof(fd_hash_seed_t) /* sizeof(account_cost_map_t) */ ), \
       4UL   /* alignof(account_cost_t) */,     FD_RUNTIME_MAX_TXN_ACC_WRITES_PER_SLOT*40UL /*sizeof(account_cost_t)*/ ), \
       128UL ) )                                               \
 
-#define FD_COST_TRACKER_MAGIC (0xF17EDA2CE7C05170UL) /* FIREDANCER COST V0 */
+#define FD_COST_TRACKER_MAGIC (0xF17EDA2CE7C05172UL ^ (FD_HASH32_HAS_AES<<8)) /* V2 */
 
 #define FD_COST_TRACKER_ALIGN (128UL)
 

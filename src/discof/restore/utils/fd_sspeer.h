@@ -32,7 +32,7 @@ fd_sspeer_key_eq( fd_sspeer_key_t const * k0,
 
 FD_FN_UNUSED static inline ulong
 fd_sspeer_key_hash( fd_sspeer_key_t const * key,
-                    ulong                   seed ) {
+                    fd_hash_seed_t const * seed ) {
   if( key->is_url ) {
     /* Use strnlen in case the string is not properly \0 terminated.
        Ideally, one would prefer sizeof(key->url.hostname) but that

@@ -61,7 +61,7 @@ typedef struct fd_repair_strat_peer fd_repair_strat_peer_t;
 #define MAP_KEY_T              fd_pubkey_t
 #define MAP_KEY                id_key
 #define MAP_KEY_EQ(k0,k1)      (!memcmp( (k0), (k1), sizeof(fd_pubkey_t) ))
-#define MAP_KEY_HASH(key,seed) fd_ulong_hash( (seed)^FD_LOAD( ulong, (key)->uc ) )
+#define MAP_KEY_HASH(key,seed) fd_ulong_hash( FD_LOAD( ulong, (seed) )^FD_LOAD( ulong, (key)->uc ) )
 #include "../../util/tmpl/fd_map_chain.c"
 
 #define SET_NAME fd_repair_strat_set

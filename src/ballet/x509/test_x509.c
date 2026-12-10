@@ -97,14 +97,14 @@ main( int     argc,
     /* Params */
     uchar public_key[ 32 ];
     for( ulong j=0UL; j<32UL; j++ ) public_key[ j ] = fd_rng_uchar( rng );
-    ulong hash = fd_hash( 0UL, public_key, 32UL );
+    ulong hash = fd_hash( &fd_hash_seed_zero, public_key, 32UL );
 
     /* Generate certificate */
     uchar cert[ FD_X509_MOCK_CERT_SZ ];
     fd_x509_mock_cert( cert, public_key );
 
     /* Ensure pubkey matches */
-    FD_TEST( fd_hash( 0UL, public_key, 32UL )==hash );  /* orig same */
+    FD_TEST( fd_hash( &fd_hash_seed_zero, public_key, 32UL )==hash );  /* orig same */
     FD_TEST( !fd_x509_extract_pubkey( cert, FD_X509_MOCK_CERT_SZ, &pubkey, &pubkey_len, &key_type ) );
     FD_TEST( pubkey_len==32UL && key_type==FD_X509_KEY_ED25519 );
     FD_TEST( 0==memcmp( pubkey, public_key, 32UL ) );  /* extract same */

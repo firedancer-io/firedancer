@@ -3,7 +3,7 @@
 #include <errno.h>
 #include <unistd.h>
 
-#define FD_COST_TRACKER_STORE_MAGIC (0xF17EDA2CC057B000UL) /* FIREDANCER COST TRACKER STORE V0 */
+#define FD_COST_TRACKER_STORE_MAGIC (0xF17EDA2CC057B002UL ^ (FD_HASH32_HAS_AES<<8)) /* V2 */
 
 /* set_t is the metadata of one fork's cost tracker.  An acquired cost
    tracker that is not cached is on disk. */

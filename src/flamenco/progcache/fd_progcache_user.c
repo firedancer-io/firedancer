@@ -214,7 +214,7 @@ fd_progcache_query( fd_progcache_t *    cache,
                     ulong               deploy_slot ) {
   /* Hash key to chain */
   fd_prog_recm_t const * rec_map = cache->join->rec.map;
-  ulong hash      = fd_progcache_rec_key_hash( key, rec_map->map->seed );
+  ulong hash      = fd_progcache_rec_key_hash( key, FD_LOAD( ulong, fd_prog_recm_seed32( rec_map ) ) );
   ulong chain_idx = (hash & (rec_map->map->chain_cnt-1UL) );
 
   /* Traverse chain for candidate */

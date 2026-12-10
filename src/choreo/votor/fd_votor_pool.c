@@ -152,7 +152,7 @@ typedef struct slot_state_ele slot_state_ele_t;
 #define MAP_KEY                slot
 #define MAP_KEY_T              ulong
 #define MAP_KEY_EQ(k0,k1)      ((*(k0))==(*(k1)))
-#define MAP_KEY_HASH(key,seed) (fd_ulong_hash((*(key))^(seed)))
+#define MAP_KEY_HASH(key,seed) (fd_ulong_hash((*(key))^FD_LOAD(ulong,(seed))))
 #define MAP_NEXT               next
 #include "../../util/tmpl/fd_map_chain.c"
 
@@ -1210,7 +1210,7 @@ typedef struct s2n_waiting_parent_cert_ele s2n_waiting_parent_cert_ele_t;
 #define MAP_NAME                           s2n_waiting_parent_cert_map
 #define MAP_ELE_T                          s2n_waiting_parent_cert_ele_t
 #define MAP_KEY                            parent.slot
-#define MAP_KEY_HASH(key,seed)             (fd_ulong_hash((*(key))^(seed)))
+#define MAP_KEY_HASH(key,seed)             (fd_ulong_hash((*(key))^FD_LOAD(ulong,(seed))))
 #define MAP_NEXT                           next
 #define MAP_MULTI                          1
 #define MAP_OPTIMIZE_RANDOM_ACCESS_REMOVAL 1

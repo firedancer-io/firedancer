@@ -7,6 +7,7 @@ fd_blockhashes_init( fd_blockhashes_t * mem,
     FD_LOG_WARNING(( "NULL mem" ));
     return NULL;
   }
+  FD_TEST( fd_blockhash_map_footprint( FD_BLOCKHASH_MAP_CHAIN_MAX )==FD_BLOCKHASH_MAP_FOOTPRINT );
   FD_TEST( fd_blockhash_deq_join( fd_blockhash_deq_new( &mem->d ) ) );
   memset( mem->d.deque, 0x5a, sizeof(fd_blockhash_info_t) * FD_BLOCKHASHES_DEQ_MAX );
   FD_TEST( fd_blockhash_map_join( fd_blockhash_map_new( mem, FD_BLOCKHASH_MAP_CHAIN_MAX, seed ) ) );

@@ -9,7 +9,7 @@ main( int     argc,
       char ** argv ) {
   fd_boot( &argc, &argv );
 
-  FD_TEST( fd_gossip_purged_footprint( 2097152UL )==332071424UL );
+  FD_TEST( fd_gossip_purged_footprint( 2097152UL )==332071808UL );
 
   ulong footprint = fd_gossip_purged_footprint( 8UL );
   void * mem = aligned_alloc( fd_gossip_purged_align(), footprint );
@@ -24,14 +24,16 @@ main( int     argc,
   FD_TEST( !fd_gossip_purged_len( purged ) );
 
   ulong const seed = 0x0123456789abcdefUL;
+  fd_hash32_seed_t seed32[1];
+  fd_hash32_seed_init( seed32, seed );
   fd_pubkey_t key0 = {0};
   fd_pubkey_t key1 = {0};
   key1.uc[ 31UL ] = 1U;
 
-  ulong hash0 = nci_origin_map_key_hash( &key0, seed );
-  ulong hash1 = nci_origin_map_key_hash( &key1, seed );
-  FD_TEST( hash0==fd_hash32( key0.uc, seed ) );
-  FD_TEST( hash1==fd_hash32( key1.uc, seed ) );
+  ulong hash0 = nci_origin_map_key_hash( &key0, seed32 );
+  ulong hash1 = nci_origin_map_key_hash( &key1, seed32 );
+  FD_TEST( hash0==fd_hash32( key0.uc, seed32 ) );
+  FD_TEST( hash1==fd_hash32( key1.uc, seed32 ) );
   FD_TEST( hash0!=hash1 );
 
   fd_gossip_hset_iter_t it[1];

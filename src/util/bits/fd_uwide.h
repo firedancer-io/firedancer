@@ -88,11 +88,20 @@ static inline void
 fd_uwide_mul( ulong * FD_RESTRICT _zh, ulong * FD_RESTRICT _zl,
               ulong               x,
               ulong               y ) {
+#if defined(FD_USING_GCC) && defined(__BMI2__)
+  /* Preserve the GCC mulx constraints for runtime operands, but let C
+     fold constants and strength-reduce multiplies by powers of two. */
+  if( !__builtin_constant_p(x) && !__builtin_constant_p(y) ) {
+    ulong lo, hi;
+    __asm__( "mulx %3,%0,%1" : "=r"(lo), "=r"(hi) : "d"(x), "rm"(y) );
+    *_zh = hi; *_zl = lo;
+    return;
+  }
+#endif
 #if FD_HAS_INT128
-    /* Compiles to one mulx instruction */
-    uint128 res = (uint128)x * (uint128)y;
-    *_zh = (ulong)(res>>64);
-    *_zl = (ulong) res;
+  uint128 res = (uint128)x * (uint128)y;
+  *_zh = (ulong)(res>>64);
+  *_zl = (ulong) res;
 #else
   ulong x1  = x>>32;  ulong x0  = (ulong)(uint)x;   /* both 2^32-1 @ worst case (x==y==2^64-1) */
   ulong y1  = y>>32;  ulong y0  = (ulong)(uint)y;   /* both 2^32-1 @ worst case */

@@ -66,9 +66,13 @@
     int   mymap_lg_slot_cnt( mymap_t const * map ); // Non-negative
     ulong mymap_slot_cnt   ( mymap_t const * map ); // == 2^lg_slot_cnt
 
-    // Return the hash map seed value used to construct the map.
+    // Return the scalar seed used to construct the map.  Not a valid
+    // argument to mymap_key_hash; use mymap_hash_seed (prepared state)
+    // or mymap_seed32 (its fixed-32 member) instead.
 
-    ulong mymap_seed( mymap_t const * map );
+    ulong                    mymap_seed     ( mymap_t const * map );
+    fd_hash_seed_t const *   mymap_hash_seed( mymap_t const * map );
+    fd_hash32_seed_t const * mymap_seed32   ( mymap_t const * map );
 
     // Returns the index of the slot (allows communicating locations of
     // map entries between users of mymap in different address spaces).
@@ -92,12 +96,11 @@
 
     int mymap_key_equal( ulong k0, ulong k1 );
 
-    // Return the hash of key using the hash function seed.  Should
-    // ideally be a random mapping from MAP_KEY_T -> MAP_HASH_T.  The
-    // seed used by a particular instance of a map can be obtained
-    // above.
+    // Hash key using borrowed prepared state from mymap_hash_seed( map ).
+    // Never expands a scalar seed.  Should ideally be a random mapping
+    // from MAP_KEY_T -> MAP_HASH_T, depending on MAP_KEY_HASH.
 
-    uint mymap_key_hash( ulong key, ulong seed );
+    uint mymap_key_hash( ulong key, void const * seed );
 
     // Insert key into the map, fast O(1).  Returns a pointer to the map
     // entry with key on success and NULL on failure (i.e. key is
@@ -237,11 +240,21 @@
 #define MAP_KEY_EQUAL_IS_SLOW 0
 #endif
 
+/* Hash macros borrow prepared state cached at construction.  Scalar
+   hashes may load its first word with FD_LOAD( ulong, seed ).  Public
+   constructors and seed() retain scalar seeds; key_hash() borrows
+   prepared state, e.g. from hash_seed(). */
+#include "../fd_hash.h"
+#define MAP_HASH_SEED(m) ((void const *)&(m)->hash_seed)
+#ifndef MAP_MAGIC
+#define MAP_MAGIC (0xf17eda2c32a5e200UL ^ (FD_HASH32_HAS_AES<<8)) /* dynamic map version 2 */
+#endif
+
 /* MAP_KEY_HASH takes a key and maps it into MAP_HASH_T uniform pseudo
    randomly. */
 
 #ifndef MAP_KEY_HASH
-#define MAP_KEY_HASH(key,seed) ((MAP_HASH_T)fd_ulong_hash( (key) ^ (seed) ))
+#define MAP_KEY_HASH(key,seed) ((MAP_HASH_T)fd_ulong_hash( (key) ^ FD_LOAD( ulong, (seed) ) ))
 #endif
 
 /* MAP_KEY_MOVE moves the contents from src to dst.  Non-POD key types
@@ -290,9 +303,11 @@
 #define MAP_(n) FD_EXPAND_THEN_CONCAT3(MAP_NAME,_,n)
 
 struct MAP_(private) {
+  ulong magic;
   ulong key_cnt;     /* == number of keys currently in map */
-  ulong seed;        /* Hash seed, arbitrary */
+  ulong seed;        /* Scalar constructor seed */
   ulong slot_mask;   /* == key_max == 2^lg_slot_cnt - 1 */
+  fd_hash_seed_t hash_seed; /* Hot mask precedes the larger prepared context. */
   int   lg_slot_cnt; /* non-negative */
   MAP_T slot[];     /* Actually 2^lg_slot_cnt in size */
 };
@@ -349,6 +364,7 @@ MAP_(new)( void *  shmem,
 
   map->key_cnt     = 0UL;
   map->seed        = seed;
+  fd_hash_seed_init( &map->hash_seed, seed );
   map->slot_mask   = slot_mask;
   map->lg_slot_cnt = lg_slot_cnt;
 
@@ -357,24 +373,39 @@ MAP_(new)( void *  shmem,
   for( ulong slot_idx=0UL; slot_idx<slot_cnt; slot_idx++ )
     slot[ slot_idx ].MAP_KEY = (MAP_KEY_NULL);
 
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( map->magic ) = MAP_MAGIC;
+  FD_COMPILER_MFENCE();
   return map;
 }
 
 static inline MAP_T *
 MAP_(join)( void * shmap ) {
   MAP_(private_t) * map = (MAP_(private_t) *)shmap;
+  if( FD_UNLIKELY( !map || map->magic!=MAP_MAGIC ) ) return NULL;
   MAP_T * slot = map->slot; FD_COMPILER_FORGET( slot );
   return slot;
 }
 
-static inline void * MAP_(leave) ( MAP_T * slot  ) { return (void *)MAP_(private_from_slot)( slot ); }
-static inline void * MAP_(delete)( void *  shmap ) { return shmap; }
+static inline void * MAP_(leave)( MAP_T * slot ) { return (void *)MAP_(private_from_slot)( slot ); }
+
+static inline void *
+MAP_(delete)( void * shmap ) {
+  MAP_(private_t) * map = (MAP_(private_t) *)shmap;
+  if( FD_UNLIKELY( !map || map->magic!=MAP_MAGIC ) ) return NULL;
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( map->magic ) = 0UL;
+  FD_COMPILER_MFENCE();
+  return shmap;
+}
 
 FD_FN_PURE static inline ulong MAP_(key_cnt)    ( MAP_T const * slot ) { return MAP_(private_from_slot_const)( slot )->key_cnt;       }
 FD_FN_PURE static inline ulong MAP_(key_max)    ( MAP_T const * slot ) { return MAP_(private_from_slot_const)( slot )->slot_mask;     }
 FD_FN_PURE static inline int   MAP_(lg_slot_cnt)( MAP_T const * slot ) { return MAP_(private_from_slot_const)( slot )->lg_slot_cnt;   }
 FD_FN_PURE static inline ulong MAP_(slot_cnt)   ( MAP_T const * slot ) { return MAP_(private_from_slot_const)( slot )->slot_mask+1UL; }
 FD_FN_PURE static inline ulong MAP_(seed)       ( MAP_T const * slot ) { return MAP_(private_from_slot_const)( slot )->seed;          }
+FD_FN_PURE static inline fd_hash32_seed_t const * MAP_(seed32)( MAP_T const * slot ) { return &MAP_(private_from_slot_const)( slot )->hash_seed.seed32; }
+FD_FN_PURE static inline fd_hash_seed_t const * MAP_(hash_seed)( MAP_T const * slot ) { return &MAP_(private_from_slot_const)( slot )->hash_seed; }
 
 FD_FN_CONST static inline ulong
 MAP_(slot_idx)( MAP_T const * map, MAP_T const * entry ) {
@@ -393,8 +424,8 @@ FD_FN_PURE static inline int MAP_(key_inval)( MAP_KEY_T k0               ) { ret
 FD_FN_PURE static inline int MAP_(key_equal)( MAP_KEY_T k0, MAP_KEY_T k1 ) { return (MAP_KEY_EQUAL(k0,k1)); }
 
 FD_FN_PURE static inline MAP_HASH_T
-MAP_(key_hash)( MAP_KEY_T key,
-                ulong     seed ) {
+MAP_(key_hash)( MAP_KEY_T    key,
+                void const * seed ) {
   (void)seed;
   return (MAP_KEY_HASH( (key), (seed) ));
 }
@@ -411,7 +442,7 @@ MAP_(insert)( MAP_T *   map,
   ulong slot_mask = hdr->slot_mask; /* == key_max (FIXME: MAKE KEY_MAX DISTINCT FROM SLOT_MASK?) */
   if( FD_UNLIKELY( key_cnt >= slot_mask ) ) return NULL;
 
-  MAP_HASH_T hash = MAP_(key_hash)( key, hdr->seed );
+  MAP_HASH_T hash = MAP_(key_hash)( key, MAP_HASH_SEED(hdr) );
   ulong      slot = MAP_(private_start)( hash, slot_mask );
   MAP_T * m;
   for(;;) {
@@ -446,7 +477,7 @@ MAP_(remove)( MAP_T * map,
   {
     ulong      _slot_mask = hdr->slot_mask;
     MAP_KEY_T  _key       = entry->MAP_KEY;
-    MAP_HASH_T _hash      = MAP_(key_hash)( _key, hdr->seed );
+    MAP_HASH_T _hash      = MAP_(key_hash)( _key, MAP_HASH_SEED(hdr) );
     ulong      _slot      = MAP_(private_start)( _hash, _slot_mask );
     for(;;) {
       if( FD_UNLIKELY( MAP_(key_inval)( map[_slot].MAP_KEY ) ) ) FD_LOG_CRIT(( "entry is not in the map" ));
@@ -490,7 +521,7 @@ MAP_(remove)( MAP_T * map,
 #     if MAP_MEMOIZE
       MAP_HASH_T hash = map[slot].MAP_HASH;
 #     else
-      MAP_HASH_T hash = MAP_(key_hash)( key, hdr->seed );
+      MAP_HASH_T hash = MAP_(key_hash)( key, MAP_HASH_SEED(hdr) );
 #     endif
       ulong start = MAP_(private_start)( hash, slot_mask );
       if( !(((hole<start) & (start<=slot)) | ((hole>slot) & ((hole<start) | (start<=slot)))) ) break;
@@ -520,7 +551,7 @@ MAP_(query)( MAP_T *   map,
 # endif
   MAP_(private_t) * hdr = MAP_(private_from_slot)( map );
   ulong      slot_mask = hdr->slot_mask;
-  MAP_HASH_T hash      = MAP_(key_hash)( key, hdr->seed );
+  MAP_HASH_T hash      = MAP_(key_hash)( key, MAP_HASH_SEED(hdr) );
   ulong      slot      = MAP_(private_start)( hash, slot_mask );
   MAP_T * m;
   for(;;) {
@@ -568,6 +599,8 @@ FD_PROTOTYPES_END
 #undef MAP_MOVE
 #undef MAP_KEY_MOVE
 #undef MAP_KEY_HASH
+#undef MAP_HASH_SEED
+#undef MAP_MAGIC
 #undef MAP_KEY_EQUAL_IS_SLOW
 #undef MAP_KEY_EQUAL
 #undef MAP_KEY_INVAL

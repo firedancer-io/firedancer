@@ -6,7 +6,7 @@
 /* fd_tpu_reasm_private.h contains reusable logic of fd_tpu_reasm such
    that it can be included in test cases. */
 
-#define FD_TPU_REASM_MAGIC (0xb4ef0d5ea766713cUL) /* random */
+#define FD_TPU_REASM_MAGIC (0xb4ef0d5ea766713eUL ^ (FD_HASH32_HAS_AES<<8)) /* V2 */
 
 /* FIXME use a doubly-linked map_chain here to optimize for fast removes */
 #define MAP_NAME  fd_tpu_reasm_map
@@ -15,7 +15,7 @@
 #define MAP_IDX_T uint
 #define MAP_KEY   k
 #define MAP_KEY_EQ(a,b) (((a)->conn_uid==(b)->conn_uid) & ((a)->stream_id==(b)->stream_id))
-#define MAP_KEY_HASH(key,seed) fd_tpu_reasm_key_hash( key, seed )
+#define MAP_KEY_HASH(key,seed) fd_tpu_reasm_key_hash( key, FD_LOAD( ulong, (seed) ) )
 #define MAP_NEXT  chain_next
 #include "../../util/tmpl/fd_map_chain.c"
 

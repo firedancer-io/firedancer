@@ -17,7 +17,7 @@ typedef struct fd_crds_private fd_crds_t;
 
 #define FD_CRDS_ALIGN 128UL
 
-#define FD_CRDS_MAGIC (0xf17eda2c37c7d50UL) /* firedancer crds version 0*/
+#define FD_CRDS_MAGIC (0xf17eda2c37c7d53UL ^ (FD_HASH32_HAS_AES<<8)) /* V3 */
 
 struct fd_crds_metrics {
   ulong count[ FD_METRICS_ENUM_CRDS_VALUE_TYPE_CNT ];

@@ -54,7 +54,7 @@ main( int     argc,
       ulong j;
       long nt = 0L, post = 0L;
       for( ulong i=0UL; i<1024UL; i++ ) {
-        dummy += fd_hash( i,     target, 2048UL*sizeof(ulong) );
+        dummy += fd_hash_legacy( i, target, 2048UL*sizeof(ulong) );
         pre -= fd_tickcount();
         j=1UL; while( target[j]!=1UL ) j=target[j];
         dummy += j;

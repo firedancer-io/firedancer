@@ -160,7 +160,7 @@ FD_STATIC_ASSERT( sizeof(done_ele_t)==40UL, done_ele_t );
 #define MAP_PREV              map_prev
 #define MAP_ELE_T             done_ele_t
 #define MAP_KEY_EQ(k0,k1)     ( ((k0)->slot==(k1)->slot) & ((k0)->fec_idx==(k1)->fec_idx) )
-#define MAP_KEY_HASH(key,s)  ((fd_ulong_hash( (key)->slot ^ (s) ) ^ fd_uint_hash( (key)->fec_idx ^ (uint)(s>>19) )))
+#define MAP_KEY_HASH(key,s)  ((fd_ulong_hash( (key)->slot ^ FD_LOAD( ulong, (s) ) ) ^ fd_uint_hash( (key)->fec_idx ^ (uint)(FD_LOAD( ulong, (s) )>>19) )))
 #define MAP_OPTIMIZE_RANDOM_ACCESS_REMOVAL 1
 #include "../../util/tmpl/fd_map_chain.c"
 

@@ -81,7 +81,7 @@ fd_rnonce_ss_compute( fd_rnonce_ss_t const * ss,
      compute a ton of hashes. */
   return (uint)(
     fd_ulong_if( normal_repair, 0x80000000UL, 0UL ) |
-    (0x7FFFFFFFUL & (fd_hash( 2270897969802886507UL, temp, sizeof(temp) ) + (((ulong)time_ns)>>24) ) ) );
+    (0x7FFFFFFFUL & (fd_hash_legacy( 2270897969802886507UL, temp, sizeof(temp) ) + (((ulong)time_ns)>>24) ) ) );
 }
 
 static inline int
@@ -108,7 +108,7 @@ fd_rnonce_ss_verify( fd_rnonce_ss_t const * ss,
 #define ALLOWED_TIME_DELTA FD_RNONCE_SS_DELTA_MAX
 
 #define CHECKN( temp ) do{ if( FD_LIKELY(                                                                                   \
-                         ( (fd_hash( 2270897969802886507UL, temp, sizeof(temp) ) + (((ulong)time_ns)>>24) - (ulong)nonce) & \
+                         ( (fd_hash_legacy( 2270897969802886507UL, temp, sizeof(temp) ) + (((ulong)time_ns)>>24) - (ulong)nonce) & \
                            0x7FFFFFFFUL ) <= ALLOWED_TIME_DELTA ) )                                                         \
                              return 1;                                                                                      \
                        } while( 0 )

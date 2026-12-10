@@ -12,7 +12,7 @@ pubkey_map_query( fd_shred_dest_t const * sdest,
                   fd_pubkey_t const *     key ) {
   uint const * map  = sdest->pubkey_map;
   ulong        mask = sdest->pubkey_map_mask;
-  ulong        slot = fd_hash32( key->uc, sdest->pubkey_map_seed ) & mask;
+  ulong        slot = fd_hash32( key->uc, &sdest->pubkey_map_seed32 ) & mask;
   for(;;) {
     uint idx = map[ slot ];
     if( FD_UNLIKELY( idx==UINT_MAX ) ) return FD_SHRED_DEST_NO_DEST;
@@ -71,6 +71,8 @@ fd_shred_dest_new( void                           * mem,
   uint * map       = FD_SCRATCH_ALLOC_APPEND( footprint, 64UL,                              sizeof(uint)*map_cnt                 );
   void * _info     = FD_SCRATCH_ALLOC_APPEND( footprint, alignof(fd_shred_dest_weighted_t), sizeof(fd_shred_dest_weighted_t)*cnt );
 
+  fd_hash32_seed_init( &sdest->pubkey_map_seed32, seed );
+
   ulong cnts[2] = { 0UL, 0UL }; /* cnts[0] = staked, cnts[1] = unstaked */
 
   ulong mask = map_cnt-1UL;
@@ -90,7 +92,7 @@ fd_shred_dest_new( void                           * mem,
 
     fd_pubkey_t const * key = &info[ i ].pubkey;
     if( FD_UNLIKELY( !memcmp( key->uc, null_pubkey.uc, 32UL ) ) ) continue;
-    ulong slot = fd_hash32( key->uc, seed ) & mask;
+    ulong slot = fd_hash32( key->uc, &sdest->pubkey_map_seed32 ) & mask;
     for(;;) {
       uint idx = map[ slot ];
       if( FD_LIKELY  ( idx==UINT_MAX                                     ) ) { map[ slot ] = (uint)i; break; }
@@ -124,7 +126,6 @@ fd_shred_dest_new( void                           * mem,
   sdest->unstaked_cnt               = unstaked_cnt;
   sdest->pubkey_map                 = map;
   sdest->pubkey_map_mask            = mask;
-  sdest->pubkey_map_seed            = seed;
 
   fd_shred_dest_idx_t source_idx = pubkey_map_query( sdest, source );
   if( FD_UNLIKELY( source_idx==FD_SHRED_DEST_NO_DEST ) ) {

@@ -76,7 +76,7 @@ struct fd_gossip_hset_private;
 typedef struct fd_gossip_hset_private fd_gossip_hset_t;
 
 #define FD_GOSSIP_PURGED_ALIGN 128UL
-#define FD_GOSSIP_PURGED_MAGIC (0xf17eda2c39070ed0UL) /* firedancer purged v0 */
+#define FD_GOSSIP_PURGED_MAGIC (0xf17eda2c39070ed2UL ^ (FD_HASH32_HAS_AES<<8)) /* V2 */
 
 static inline void
 fd_gossip_purged_generate_masks( ulong   mask,

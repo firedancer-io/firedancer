@@ -4,13 +4,16 @@ this file.
 
 =======================================================================
 
-fd_hash and fd_hash_memcpy are currently a modified implementation of
+fd_hash_legacy and fd_hash_memcpy_legacy are a modified implementation of
 the hashing algorithm in xxHash(r39).  xxHash(r39) can be found at
 https://github.com/Cyan4973/xxHash/releases/tag/r39 (note the xxHash
 source code repository has changed location a few times over the years).
 
-fd_hash32 and noncemap_key_hash_internal are currently modified versions
-of xxHash3. xxHash3 can be found at https://github.com/Cyan4973/xxHash/releases/tag/v0.8.3.
+The non-AES fd_hash and fd_hash32 backends, fd_hash32_legacy, and
+noncemap_key_hash_internal are modified versions of xxHash3. xxHash3 can
+be found at https://github.com/Cyan4973/xxHash/releases/tag/v0.8.3.
+The non-AES fd_hash fallback includes xxhash.h from that tag verbatim
+(src/third_party/xxhash).
 
 From https://github.com/Cyan4973/xxHash/archive/refs/tags/v0.8.3.zip at xxHash-v0.8.3/LICENSE
 
@@ -40,6 +43,39 @@ LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
 ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+=======================================================================
+
+The AES fd_hash and fd_hash32 backends follow the Go runtime AES hash construction:
+https://github.com/golang/go/blob/go1.24.0/src/runtime/asm_amd64.s
+
+Copyright 2009 The Go Authors.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of Google LLC nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 =======================================================================
 

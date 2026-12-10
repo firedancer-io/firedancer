@@ -23,7 +23,7 @@ typedef struct myele myele_t;
 #define MAP_KEY            mykey
 #define MAP_IDX_T          uint
 #define MAP_NEXT           mynext
-#define MAP_KEY_HASH(k,s)  fd_ulong_hash( ((ulong)*(k)) ^ (s) )
+#define MAP_KEY_HASH(k,s)  fd_ulong_hash( ((ulong)*(k)) ^ FD_LOAD( ulong, (s) ) )
 #define MAP_IMPL_STYLE     0
 #define MAP_MEMOIZE        1
 #define MAP_MEMO           mymemo
@@ -77,7 +77,7 @@ tile_main( int     argc,
   ulong      tile_idx = (ulong)(uint)argc;
   ulong      tile_cnt = (ulong)argv;
 
-  ulong seed = mymap_seed( map );
+  fd_hash_seed_t const * seed = mymap_hash_seed( map );
 
   /* Need to upgrade this if using more than 256 tiles or ~16.7M iterations */
 
@@ -657,6 +657,8 @@ main( int     argc,
 
   FD_TEST( mymap_chain_cnt_est( 0UL )                                ==mymap_chain_cnt_est( 1UL         ) );
   FD_TEST( mymap_chain_cnt_est( ele_max_max+(ele_max_max<ULONG_MAX) )==mymap_chain_cnt_est( ele_max_max ) );
+  fd_hash_seed_t hash_seed[1];
+  fd_hash_seed_init( hash_seed, fd_rng_ulong( rng ) );
   for( ulong rem=1000000UL; rem; rem-- ) {
     ulong ele_max_est   = fd_rng_ulong_roll( rng, ele_max_max+1UL ); /* In [0,ele_max_max] */
     ulong chain_cnt_est = mymap_chain_cnt_est( ele_max_est );
@@ -668,8 +670,7 @@ main( int     argc,
     int  eq = (k0==k1);
     FD_TEST( mymap_key_eq(&k0,&k0)==1 && mymap_key_eq(&k1,&k0)==eq && mymap_key_eq(&k0,&k1)==eq && mymap_key_eq(&k1,&k1)==1 );
 
-    ulong s = fd_rng_ulong( rng );
-    ulong h = mymap_key_hash( &k0, s ); FD_COMPILER_FORGET( h ); /* All values possible and hash quality depends on the user */
+    ulong h = mymap_key_hash( &k0, hash_seed ); FD_COMPILER_FORGET( h ); /* All values possible and hash quality depends on the user */
   }
 
   FD_LOG_NOTICE(( "Testing construction" ));

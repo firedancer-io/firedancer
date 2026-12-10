@@ -3803,10 +3803,10 @@ test_walk_vs_deferred_stack( void ) {
   /* X collides with K on the hash chain */
   uchar K[ 32UL ]; mk_key( 1000UL, K );
   uchar X[ 32UL ];
-  ulong hk = fd_hash32( K, g_shmem->seed ) & chain_msk;
+  ulong hk = fd_hash32( K, &g_shmem->seed32 ) & chain_msk;
   for( ulong j=1UL;; j++ ) {
     mk_key( 1000UL+j, X );
-    if( ( fd_hash32( X, g_shmem->seed ) & chain_msk )==hk ) break;
+    if( ( fd_hash32( X, &g_shmem->seed32 ) & chain_msk )==hk ) break;
   }
 
   for( ulong i=0UL; i<ITER_DEFAULT; i++ ) {

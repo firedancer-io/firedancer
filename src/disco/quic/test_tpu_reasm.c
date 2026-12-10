@@ -124,7 +124,7 @@ main( int     argc,
   void * dcache    = fd_dcache_join( fd_dcache_new( dcache_mem, dcache_sz, 0UL ) );
   FD_TEST( dcache );
 
-  static uchar __attribute__((aligned(alignof(fd_tpu_reasm_t)))) tpu_reasm_mem[ 9304 ];
+  static uchar __attribute__((aligned(alignof(fd_tpu_reasm_t)))) tpu_reasm_mem[ 9464 ];
   FD_LOG_INFO(( "fd_tpu_reasm_footprint(%lu,%lu)==%lu", depth, burst, fd_tpu_reasm_footprint( depth, burst ) ));
   FD_TEST( sizeof(tpu_reasm_mem)==fd_tpu_reasm_footprint( depth, burst ) );
 

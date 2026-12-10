@@ -26,7 +26,7 @@ typedef struct pair pair_t;
 #define MAP_KEY           mykey
 #define MAP_IDX_T         uint
 #define MAP_NEXT          mynext
-#define MAP_KEY_HASH(k,s) fd_ulong_hash( ((ulong)*(k)) ^ (s) )
+#define MAP_KEY_HASH(k,s) fd_ulong_hash( ((ulong)*(k)) ^ FD_LOAD( ulong, (s) ) )
 #define MAP_MULTI         1
 #include "fd_map_chain.c"
 
@@ -95,6 +95,8 @@ main( int     argc,
 
   FD_TEST( map_chain_cnt_est( 0UL )==map_chain_cnt_est( 1UL ) );
   FD_TEST( map_chain_cnt_est( ele_max+(ele_max<ULONG_MAX) )==map_chain_cnt_est( ele_max ) );
+  fd_hash_seed_t hash_seed[1];
+  fd_hash_seed_init( hash_seed, fd_rng_ulong( rng ) );
   for( ulong rem=1000000UL; rem; rem-- ) {
     ulong ele_max_est = 1UL+fd_rng_ulong_roll( rng, ele_max ); /* In [1,ele_max] */
     ulong chain_cnt   = map_chain_cnt_est( ele_max_est );
@@ -106,8 +108,7 @@ main( int     argc,
     int  eq = (k0==k1);
     FD_TEST( map_key_eq(&k0,&k0)==1  && map_key_eq(&k1,&k0)==eq && map_key_eq(&k0,&k1)==eq && map_key_eq(&k1,&k1)==1  );
 
-    ulong s = fd_rng_ulong( rng );
-    ulong h = map_key_hash( &k0, s ); FD_COMPILER_FORGET( h ); /* All values possible and hash quality depends on the user */
+    ulong h = map_key_hash( &k0, hash_seed ); FD_COMPILER_FORGET( h ); /* All values possible and hash quality depends on the user */
   }
 
   FD_TEST( !map_footprint( 0UL           ) ); // too small
