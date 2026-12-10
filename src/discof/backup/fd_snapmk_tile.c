@@ -841,11 +841,11 @@ snapmk_done_rename( fd_snapmk_t * ctx ) {
   ctx->state = SNAPMK_STATE_DONE;
 }
 
-/* snapmk_done_drop gives up on a snapshot that ran out of disk space.
-   The partial file is emptied and its pool slot stays free. */
+/* snapmk_discard empties the partial file of a snapshot that ran out
+   of disk space.  Its pool slot stays free. */
 
 static void
-snapmk_done_drop( fd_snapmk_t * ctx ) {
+snapmk_discard( fd_snapmk_t * ctx ) {
   fd_backup_inode_t * inode = &ctx->pool[ ctx->snap_idx ];
   if( FD_UNLIKELY( ftruncate( ctx->snap_fd, 0L ) ) ) {
     FD_LOG_ERR(( "ftruncate(%s) failed: %i-%s", inode->name, errno, fd_io_strerror( errno ) ));
@@ -1556,7 +1556,7 @@ after_credit( fd_snapmk_t *       ctx,
     for( ulong i=0UL; i<ctx->zp_cnt; i++ ) {
       ctx->write_err |= !!__atomic_load_n( &ctx->stats->worker[ i ].write_err, __ATOMIC_ACQUIRE );
     }
-    if( FD_UNLIKELY( ctx->write_err ) ) snapmk_done_drop  ( ctx );
+    if( FD_UNLIKELY( ctx->write_err ) ) snapmk_discard    ( ctx );
     else                                snapmk_done_rename( ctx );
     broadcast_prepare( ctx );
     ctx->state = SNAPMK_STATE_DONE;
