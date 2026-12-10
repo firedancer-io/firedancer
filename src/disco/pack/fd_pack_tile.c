@@ -434,6 +434,7 @@ typedef struct {
   struct {
     int                   enabled;
     int                   ib_inserted; /* in this slot */
+    char                  block_engine_memo[ 4 ];
     fd_acct_addr_t        vote_pubkey[1];
     fd_acct_addr_t        identity_pubkey[1];
     fd_bundle_crank_gen_t gen[1];
@@ -1017,6 +1018,9 @@ after_credit( fd_pack_ctx_t *     ctx,
       fd_txn_e_t * _bundle[ 1UL ];
       fd_txn_e_t * const * bundle = fd_pack_insert_bundle_init( ctx->pack, _bundle, 1UL );
 
+      if( ctx->crank->block_engine_memo[ 0 ] ) {
+        fd_bundle_crank_gen_set_memo( ctx->crank->gen, ctx->builder->sched_enabled ? ctx->crank->block_engine_memo : schedule_strategy_strings[ ctx->strategy ] );
+      }
       ulong txn_sz = fd_bundle_crank_generate( ctx->crank->gen, ctx->crank->prev_config, top_meta->commission_pubkey,
           ctx->crank->identity_pubkey, ctx->crank->tip_receiver_owner, ctx->crank->epoch, top_meta->commission,
           bundle[0]->txnp->payload, TXN( bundle[0]->txnp ) );
@@ -1730,6 +1734,7 @@ unprivileged_init( fd_topo_t const *      topo,
   FD_TEST( (tile->pack.schedule_strategy>=0) & (tile->pack.schedule_strategy<=FD_PACK_STRATEGY_AUCTION) );
 
   ctx->crank->enabled = tile->pack.bundle.enabled;
+  fd_cstr_ncpy( ctx->crank->block_engine_memo, tile->pack.bundle.block_engine_memo, sizeof(ctx->crank->block_engine_memo) );
   if( FD_UNLIKELY( tile->pack.bundle.enabled ) ) {
     if( FD_UNLIKELY( !fd_bundle_crank_gen_init( ctx->crank->gen, (fd_acct_addr_t const *)tile->pack.bundle.tip_distribution_program_addr,
             (fd_acct_addr_t const *)tile->pack.bundle.tip_payment_program_addr,

@@ -410,6 +410,33 @@ test_disconnect_fallback( void ) {
 }
 
 static void
+test_crank_memo( void ) {
+  FD_LOG_NOTICE(( "TEST crank memo follows scheduling mode at generation" ));
+  test_pack_tile_init( test_ctx );
+  fd_pack_ctx_t * ctx = test_ctx;
+  ctx->leader_slot            = 300UL;
+  ctx->slot_max_microblocks   = 4096UL;
+  ctx->builder->sched_enabled = 1;
+  ctx->crank->enabled         = 1;
+  fd_memcpy( ctx->crank->block_engine_memo, "FBA", 4UL );
+
+  /* The null builder pubkey makes generation fail so we can retry the
+     same bundle after disconnecting. */
+  inject_bundle_txn( ctx, 21UL, 1UL, 300UL, 300UL, 1U, 21U );
+  int busy = 0;
+  after_credit( ctx, NULL, NULL, &busy );
+  FD_TEST( ctx->crank->metrics[ 2 ]==1UL );
+  FD_TEST( fd_memeq( ctx->crank->gen->crank2->memo.memo, "FBA", 3UL ) );
+  FD_TEST( fd_memeq( ctx->crank->gen->crank3->memo.memo, "FBA", 3UL ) );
+
+  fd_fseq_update( (ulong *)ctx->builder->engine_active_fseq, 0UL );
+  after_credit( ctx, NULL, NULL, &busy );
+  FD_TEST( ctx->crank->metrics[ 2 ]==2UL );
+  FD_TEST( fd_memeq( ctx->crank->gen->crank2->memo.memo, "PRF", 3UL ) );
+  FD_TEST( fd_memeq( ctx->crank->gen->crank3->memo.memo, "PRF", 3UL ) );
+}
+
+static void
 test_crank_retry( void ) {
   FD_LOG_NOTICE(( "TEST failed crank clears readiness until retry" ));
   test_pack_tile_init( test_ctx );
@@ -603,6 +630,7 @@ main( int     argc,
   test_slot_rollover_admission();
   test_midpoint_fallback_sticks();
   test_disconnect_fallback();
+  test_crank_memo();
   test_crank_retry();
   test_builder_scheduling();
   test_deferred_bundle_order();

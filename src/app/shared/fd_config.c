@@ -422,6 +422,11 @@ fd_config_fill( fd_config_t * config,
     else FD_LOG_ERR(( "[tiles.bundle.block_engine.protocol] \"%s\" not recognized", protocol ));
   }
 
+  if( FD_UNLIKELY( config->tiles.bundle.block_engine.harmonic.relayer_url[ 0 ] &&
+                   config->tiles.bundle.block_engine.protocol_enum!=FD_BUNDLE_PROTOCOL_HARMONIC ) ) {
+    FD_LOG_ERR(( "[tiles.bundle.block_engine.harmonic.relayer_url] requires [tiles.bundle.block_engine.protocol] = \"harmonic\"" ));
+  }
+
   char const * strategy = config->tiles.bundle.block_engine.harmonic.strategy;
   if(      FD_LIKELY( !strcmp( strategy, "fba"  ) ) ) config->tiles.bundle.block_engine.harmonic.strategy_enum = FD_BUNDLE_STRATEGY_FBA;
   else if( FD_LIKELY( !strcmp( strategy, "fifo" ) ) ) config->tiles.bundle.block_engine.harmonic.strategy_enum = FD_BUNDLE_STRATEGY_FIFO;
@@ -432,8 +437,7 @@ fd_config_fill( fd_config_t * config,
     FD_LOG_ERR(( "[tiles.bundle.block_engine.pack_local_remaining_millis] must be at most 10000" ));
   }
 
-  if( FD_UNLIKELY( config->tiles.bundle.block_engine.url[ 0 ] ||
-                   config->tiles.bundle.block_engine.harmonic.relayer_url[ 0 ] ) ) {
+  if( FD_UNLIKELY( config->tiles.bundle.block_engine.protocol_enum==FD_BUNDLE_PROTOCOL_BAM ) ) {
     FD_LOG_ERR(( "unimplemented" ));
   }
   fd_config_fill_net( config );

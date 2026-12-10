@@ -62,6 +62,14 @@ fd_bundle_crank_gen_init( void                 * mem,
                           ulong                  commission_bps );
 
 
+/* fd_bundle_crank_gen_set_memo updates the 3-byte on-chain memo for
+   generated crank transactions. */
+
+void
+fd_bundle_crank_gen_set_memo( fd_bundle_crank_gen_t * gen,
+                              char const            * memo );
+
+
 /* fd_bundle_crank_get_addresses returns the account addresses that need
    to be queried at the start of each slot.  gen must be a valid
    initialized bundle crank generator.  epoch is the epoch number of the
