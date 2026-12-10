@@ -22,7 +22,7 @@
     [tiles.bundle.block_engine]
         # Regional endpoints (.auction.harmonic.gg / .tpu.harmonic.gg):
         # ams, ewr, fra, lon, sgp, slc, tyo
-        url = "https://auction.harmonic.gg"
+        url = "https://ewr.auction.harmonic.gg"
         protocol = "harmonic"
         advertise_tpu = true
         forward_shreds = true

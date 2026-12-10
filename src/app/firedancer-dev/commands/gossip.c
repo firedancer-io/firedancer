@@ -5,6 +5,7 @@
 #include "../../../disco/net/fd_net_tile.h" /* fd_topos_net_tiles */
 #include "../../../disco/fd_clock_tile.h"
 #include "../../../discof/gossip/fd_gossip_tile.h"
+#include "../../../flamenco/gossip/fd_gossip_message.h"
 
 #include "../../firedancer/commands/monitor_gossip/gossip_diag.h"
 
@@ -74,6 +75,7 @@ fd_gossip_subtopo( config_t * config, ulong tile_to_cpu[ FD_TILE_MAX ] FD_PARAM_
   gossip_tile->gossip.net_ip_addr            = config->net.ip_addr;
   gossip_tile->gossip.ip_addr                = config->net.ip_addr;
   gossip_tile->gossip.expected_shred_version = config->consensus.expected_shred_version;
+  gossip_tile->gossip.client_id              = FD_GOSSIP_CONTACT_INFO_CLIENT_FIREDANCER;
   gossip_tile->gossip.max_entries            = config->tiles.gossip.max_entries;
   gossip_tile->gossip.ports.gossip           = config->gossip.port;
   gossip_tile->gossip.ports.votor            = 0;
