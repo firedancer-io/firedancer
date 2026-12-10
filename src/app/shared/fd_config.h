@@ -427,6 +427,11 @@ struct fd_config {
           ulong remaining_millis;
           ulong remaining_cus;
         } slot_end;
+        struct {
+          char relayer_url[ FD_URL_MAX ];
+          char strategy[ 8 ];
+          int  strategy_enum;
+        } harmonic;
       } block_engine;
     } bundle;
 

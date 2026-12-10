@@ -13,3 +13,7 @@ publish, and auth helpers (`fd_bundle_tile_private.h`,
 
 - **Jito** (`fd_bundle_jito.c`): gRPC block-engine client for Jito
   packets, bundles, and builder fee info.
+- **Harmonic** (`fd_bundle_harmonic.c`): gRPC block-builder client
+  (strategy selection, leader window notices, block streaming, shred
+  receiver discovery) and Harmonic relayer client (TPU configs +
+  packet stream).

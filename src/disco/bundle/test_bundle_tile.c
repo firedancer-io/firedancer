@@ -1,6 +1,7 @@
 #define FD_TILE_TEST
 #include "fd_bundle_tile.c"
 #include "test_bundle_common.c"
+#include "../../ballet/pb/fd_pb_encode.h"
 #include "../../util/net/fd_ip4.h"
 #include "../../waltz/resolv/fd_lookup.h"
 #include <stdlib.h>
@@ -377,6 +378,96 @@ test_saturating_sub( void ) {
 }
 
 static void
+test_block_engine_update( void ) {
+  FD_LOG_NOTICE(( "TEST named block engine status" ));
+
+  fd_bundle_tile_t * ctx = test_ctx;
+  memset( ctx, 0, sizeof(fd_bundle_tile_t) );
+
+  fd_grpc_client_t     grpc     = { .h2_hs_done = 1 };
+  fd_harmonic_client_t harmonic = { .grpc = { .ctx         = ctx,
+                                              .grpc_client = &grpc,
+                                              .is_ssl      = 0,
+                                              .sock        = { .server_fqdn     = "primary",
+                                                               .server_fqdn_len = 7UL,
+                                                               .server_tcp_port = 1234U,
+                                                               .server_ip4_addr = FD_IP4_ADDR( 192, 0, 2, 1 ),
+                                                               .connected       = 1 } },
+                                    .auther.state  = FD_BUNDLE_AUTH_STATE_DONE_WAIT,
+                                    .builder.avail = 1,
+                                    .packets_live  = 1,
+                                    .bundles_live  = 1 };
+  fd_bundle_client_t   jito     = { .grpc = { .ctx         = ctx,
+                                              .grpc_client = &grpc,
+                                              .is_ssl      = 1,
+                                              .sock        = { .server_fqdn     = "secondary",
+                                                               .server_fqdn_len = 9UL,
+                                                               .server_tcp_port = 443U,
+                                                               .server_ip4_addr = FD_IP4_ADDR( 192, 0, 2, 2 ) } },
+                                    .auther.state             = FD_BUNDLE_AUTH_STATE_DONE_WAIT,
+                                    .builder.avail            = 1,
+                                    .packet_subscription_live = 1,
+                                    .bundle_subscription_live = 1 };
+  ctx->harmonic = &harmonic;
+  ctx->jito     = &jito;
+
+  fd_bundle_block_engine_update_t update[1] __attribute__((aligned(FD_CHUNK_ALIGN)));
+  fd_frag_meta_t meta[1];
+  fd_stem_context_t stem = { .mcaches      = (fd_frag_meta_t *[]){ meta },
+                             .depths       = (ulong []){ 1UL },
+                             .seqs         = (ulong []){ 0UL },
+                             .out_reliable = (int   []){ 0   } };
+  ctx->plugin_out.mem       = fd_type_pun( update );
+  ctx->bundle_status_plugin = UCHAR_MAX;
+
+  /* The secondary is down throughout the primary's handshake. */
+  FD_TEST( fd_bundle_tile_status( ctx )==FD_BUNDLE_STATE_DISCONNECTED );
+  FD_TEST( fd_bundle_tile_publish_block_engine_update( ctx, &stem ) );
+  FD_TEST( meta->sz==sizeof(fd_bundle_block_engine_update_t) );
+  FD_TEST( meta->sig==FD_BUNDLE_STATE_CONNECTING );
+  FD_TEST( !strcmp( update->name,    "harmonic"            ) );
+  FD_TEST( !strcmp( update->url,     "http://primary:1234" ) );
+  FD_TEST( !strcmp( update->ip_cstr, "192.0.2.1"           ) );
+  harmonic.blocks_live = 1;
+  FD_TEST( fd_bundle_tile_status( ctx )==FD_BUNDLE_STATE_DISCONNECTED );
+  FD_TEST( fd_bundle_tile_publish_block_engine_update( ctx, &stem ) );
+  FD_TEST( meta->sig==FD_BUNDLE_STATE_CONNECTED );
+
+  /* Bringing the secondary up must not produce a primary update. */
+  jito.grpc.sock.connected = 1;
+  FD_TEST( fd_bundle_tile_status( ctx )==FD_BUNDLE_STATE_CONNECTED );
+  FD_TEST( !fd_bundle_tile_publish_block_engine_update( ctx, &stem ) );
+  FD_TEST( stem.seqs[ 0 ]==2UL );
+  harmonic.grpc.sock.connected = 0;
+  FD_TEST( fd_bundle_tile_publish_block_engine_update( ctx, &stem ) );
+  FD_TEST( meta->sig==FD_BUNDLE_STATE_DISCONNECTED );
+  FD_TEST( !strcmp( update->name, "harmonic" ) );
+
+  ctx->sleep_mode = 1;
+  FD_TEST( fd_bundle_tile_publish_block_engine_update( ctx, &stem ) );
+  FD_TEST( meta->sig==FD_BUNDLE_STATE_SLEEPING );
+  ctx->sleep_mode = 0;
+  FD_TEST( fd_bundle_tile_publish_block_engine_update( ctx, &stem ) );
+  FD_TEST( meta->sig==FD_BUNDLE_STATE_DISCONNECTED );
+
+  /* A Jito-only tile names Jito and publishes its own endpoint. */
+  ctx->harmonic             = NULL;
+  ctx->bundle_status_plugin = UCHAR_MAX;
+  FD_TEST( fd_bundle_tile_publish_block_engine_update( ctx, &stem ) );
+  FD_TEST( meta->sig==FD_BUNDLE_STATE_CONNECTED );
+  FD_TEST( !strcmp( update->name,    "jito"                  ) );
+  FD_TEST( !strcmp( update->url,     "https://secondary:443" ) );
+  FD_TEST( !strcmp( update->ip_cstr, "192.0.2.2"             ) );
+
+  /* A relayer alone is not a block engine. */
+  fd_relayer_client_t relayer = {0};
+  ctx->jito                 = NULL;
+  ctx->relayer              = &relayer;
+  ctx->bundle_status_plugin = UCHAR_MAX;
+  FD_TEST( !fd_bundle_tile_publish_block_engine_update( ctx, &stem ) );
+}
+
+static void
 test_tls_keylog( void ) {
   fd_bundle_tile_t * ctx = test_ctx;
   memset( ctx, 0, sizeof(fd_bundle_tile_t) );
@@ -547,12 +638,15 @@ test_async_dns_nonblocking( void ) {
   sock->server_tcp_port = listen_port;
   g_clock = (long)10e9;
 
+  /* Skip the reserved zero ID on wraparound. */
+  state->dns_seq = ULONG_MAX;
+
   /* 1. Stepping queues async DNS without blocking; next step transmits query */
   int charge_busy = 0;
   fd_bundle_tile_step( state, &charge_busy );
   FD_TEST( charge_busy==1 );
   FD_TEST( sock->fd==-1 );
-  FD_TEST( sock->resolved==0 && sock->dns_req_id!=0UL );
+  FD_TEST( sock->resolved==0 && sock->dns_req_id==1UL );
   FD_TEST( fd_bundle_grpc_next_deadline( &state->jito->grpc, g_clock )==LONG_MAX );
   FD_TEST( fd_bundle_tile_next_deadline( state, g_clock )==0L );
 
@@ -616,7 +710,34 @@ test_async_dns_nonblocking( void ) {
   FD_TEST( state->metrics.transport_fail_cnt==fail_before+1UL );
   FD_TEST( sock->backoff_until>=g_clock );
 
-  /* 5. IPv4 literal fast path dials TCP immediately without querying DNS */
+  /* 5. Harmonic shred receiver hostname resolves asynchronously */
+  fd_harmonic_client_t harmonic[1];
+  fd_memset( harmonic, 0, sizeof(harmonic) );
+  harmonic->grpc.ctx                = state;
+  harmonic->grpc.grpc_client        = state->jito->grpc.grpc_client;
+  harmonic->grpc.sock.fd            = -1;
+  harmonic->grpc.sock.backoff_until = g_clock + (long)60e9;
+  state->harmonic                   = harmonic;
+
+  uchar ep_msg[ 128 ];
+  fd_pb_encoder_t enc[1]; fd_pb_encoder_init( enc, ep_msg, sizeof(ep_msg) );
+  FD_TEST( fd_pb_submsg_open( enc, 1U ) );
+  FD_TEST( fd_pb_push_cstr( enc, 2U, "peer:20001" ) );
+  FD_TEST( fd_pb_submsg_close( enc ) );
+  fd_harmonic_client_grpc_callbacks.rx_msg( harmonic, ep_msg, fd_pb_encoder_out_sz( enc ), FD_BUNDLE_CLIENT_REQ_Bundle_GetBlockEngineEndpoints );
+  FD_TEST( harmonic->shred_dns_req_id!=0UL && harmonic->shred_dns_port==20001U && harmonic->shreds.cnt==0UL );
+  fd_bundle_tile_step( state, &charge_busy ); /* flush query onto wire */
+  cli_sa_len = sizeof(cli_sa);
+  qlen = recvfrom( ns_fd, query, sizeof(query), MSG_DONTWAIT, fd_type_pun( &cli_sa ), &cli_sa_len );
+  FD_TEST( qlen>=22L );
+  rsz = test_craft_dns_reply( reply, query, 0x8180, 1, FD_IP4_ADDR( 10, 20, 30, 40 ) );
+  FD_TEST( rsz==(ulong)sendto( ns_fd, reply, rsz, 0, fd_type_pun( &cli_sa ), cli_sa_len ) );
+  fd_bundle_tile_step( state, &charge_busy );
+  FD_TEST( harmonic->shred_dns_req_id==0UL );
+  FD_TEST( harmonic->shreds.cnt==1UL && harmonic->shreds.ip4[ 0 ]==FD_IP4_ADDR( 10, 20, 30, 40 ) && harmonic->shreds.port[ 0 ]==20001U );
+  state->harmonic = NULL;
+
+  /* 6. IPv4 literal fast path dials TCP immediately without querying DNS */
   strcpy( sock->server_fqdn, "127.0.0.1" );
   sock->server_fqdn_len = 9UL;
   sock->backoff_until   = 0L;
@@ -678,6 +799,9 @@ test_pack_leader_state( void ) {
   FD_TEST( !memcmp( ctx->leader_state, &state, sizeof(fd_pack_leader_state_t) ) );
   FD_TEST( ctx->next_step_deadline==LONG_MAX );
 
+  fd_harmonic_client_t harmonic = { .block_lost = 1 };
+  ctx->harmonic = &harmonic;
+
   /* Later updates replace the whole message */
   state.tick          = 20UL;
   state.cus_remaining = 1000000UL;
@@ -685,6 +809,12 @@ test_pack_leader_state( void ) {
   FD_TEST( !memcmp( ctx->leader_state, &state, sizeof(fd_pack_leader_state_t) ) );
   FD_TEST( ctx->next_leader_slot==500UL );
   FD_TEST( ctx->reset_slot==100UL );
+  FD_TEST( harmonic.block_lost && !harmonic.leader_pending && ctx->next_step_deadline==LONG_MAX );
+
+  state.slot++;
+  inject_pack_leader_state( ctx, in_idx, &state );
+  FD_TEST( !harmonic.block_lost && harmonic.leader_pending && !ctx->next_step_deadline );
+  ctx->harmonic = NULL;
   free( mem );
 }
 
@@ -715,6 +845,7 @@ main( int     argc,
   test_replay_triggers_sleep_transition();
   test_boundary_thresholds();
   test_saturating_sub();
+  test_block_engine_update();
   test_tls_keylog();
   test_bundle_keyswitch();
   test_async_dns_nonblocking();

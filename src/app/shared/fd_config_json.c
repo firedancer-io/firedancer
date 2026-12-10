@@ -12,7 +12,7 @@
    or knowingly skipped) before the constant is bumped.  String keys of
    the user's own file are separately forced through the classification
    lists below. */
-FD_STATIC_ASSERT( sizeof(fd_config_t)==24464952UL, update_fd_config_to_json_for_the_layout_change );
+FD_STATIC_ASSERT( sizeof(fd_config_t)==24465240UL, update_fd_config_to_json_for_the_layout_change );
 
 #define REDACTED "[redacted]"
 
@@ -129,6 +129,7 @@ static char const * const jw_redacted_keys[] = {
   "tiles.quic.ssl_key_log_file",
   "tiles.bundle.bundle_url",
   "tiles.bundle.block_engine.url",
+  "tiles.bundle.block_engine.harmonic.relayer_url",
   "tiles.event.url",
   "tiles.shred.additional_shred_destinations_retransmit",
   "tiles.shred.additional_shred_destinations_leader",
@@ -166,6 +167,7 @@ static char const * const jw_reported_keys[] = {
   "net.xdp.listen_gre",
   "net.xdp.native_bond",
   "tiles.bundle.block_engine.protocol",
+  "tiles.bundle.block_engine.harmonic.strategy",
   "tiles.bundle.tls_domain_name",
   "tiles.bundle.tip_distribution_program_addr",
   "tiles.bundle.tip_payment_program_addr",
@@ -610,6 +612,10 @@ fd_config_to_json( fd_config_t const * config,
           jw_bool ( &w, "pack_local_txns",  config->tiles.bundle.block_engine.slot_end.pack_local_txns  );
           jw_ulong( &w, "remaining_millis", config->tiles.bundle.block_engine.slot_end.remaining_millis );
           jw_ulong( &w, "remaining_cus",    config->tiles.bundle.block_engine.slot_end.remaining_cus    );
+        jw_obj_close( &w );
+        jw_obj_open( &w, "harmonic" );
+          jw_url( &w, "relayer_url", config->tiles.bundle.block_engine.harmonic.relayer_url );
+          jw_str( &w, "strategy",    config->tiles.bundle.block_engine.harmonic.strategy    );
         jw_obj_close( &w );
       jw_obj_close( &w );
     jw_obj_close( &w );

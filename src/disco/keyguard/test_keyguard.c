@@ -3,6 +3,9 @@
 #include "../../flamenco/gossip/fd_gossip_value.h"
 #include "../../disco/repair/fd_repair_serde.h"
 #include "../../waltz/tls/fd_tls.h"
+#define HEADER_fd_src_flamenco_features_fd_features_h
+#include "../../flamenco/features/fd_features_generated.h"
+#undef HEADER_fd_src_flamenco_features_fd_features_h
 
 static uchar v1_buf [ 2UL*FD_TXN_MTU ];
 static uchar v1_txn [ FD_TXN_MAX_SZ ];
@@ -293,6 +296,26 @@ test_snapshot_hashes_authorize( void ) {
   FD_TEST( !fd_keyguard_payload_authorize( &authority, body, sizeof(body),      FD_KEYGUARD_ROLE_GOSSIP, FD_KEYGUARD_SIGN_TYPE_ED25519        ) );
 }
 
+static void
+test_contact_info_client_id( void ) {
+  fd_keyguard_authority_t authority = {0};
+  fd_memset( authority.identity_pubkey, 0xa5, 32UL );
+
+  uchar body[ 62 ] = {0};
+  FD_STORE( uint, body,      FD_GOSSIP_VALUE_CONTACT_INFO );
+  fd_memcpy( body+4UL, authority.identity_pubkey, 32UL );
+  FD_STORE( uint, body+54UL, FD_FEATURE_SET_ID );
+
+  body[ 58UL ] = 5U;  /* FD_GOSSIP_CONTACT_INFO_CLIENT_FIREDANCER */
+  FD_TEST(  fd_keyguard_payload_authorize( &authority, body, sizeof(body), FD_KEYGUARD_ROLE_GOSSIP, FD_KEYGUARD_SIGN_TYPE_ED25519 ) );
+  body[ 58UL ] = 9U;  /* FD_GOSSIP_CONTACT_INFO_CLIENT_HARMONIC_FIREDANCER */
+  FD_TEST(  fd_keyguard_payload_authorize( &authority, body, sizeof(body), FD_KEYGUARD_ROLE_GOSSIP, FD_KEYGUARD_SIGN_TYPE_ED25519 ) );
+  body[ 58UL ] = 10U;
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, body, sizeof(body), FD_KEYGUARD_ROLE_GOSSIP, FD_KEYGUARD_SIGN_TYPE_ED25519 ) );
+  body[ 58UL ] = 12U;
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, body, sizeof(body), FD_KEYGUARD_ROLE_GOSSIP, FD_KEYGUARD_SIGN_TYPE_ED25519 ) );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -303,6 +326,7 @@ main( int     argc,
   test_vote_history_authorize();
   test_failov_message();
   test_snapshot_hashes_authorize();
+  test_contact_info_client_id();
   FD_LOG_NOTICE(( "pass" ));
   return 0;
 }

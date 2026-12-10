@@ -213,6 +213,8 @@ fd_config_extract_pod( uchar *       pod,
   CFG_POP      ( bool,   tiles.bundle.block_engine.slot_end.pack_local_txns  );
   CFG_POP      ( ulong,  tiles.bundle.block_engine.slot_end.remaining_millis );
   CFG_POP      ( ulong,  tiles.bundle.block_engine.slot_end.remaining_cus    );
+  CFG_POP      ( cstr,   tiles.bundle.block_engine.harmonic.relayer_url      );
+  CFG_POP      ( cstr,   tiles.bundle.block_engine.harmonic.strategy         );
 
   CFG_POP      ( uint,   tiles.pack.max_pending_transactions              );
   CFG_POP      ( bool,   tiles.pack.use_consumed_cus                      );
