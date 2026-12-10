@@ -432,9 +432,6 @@ fd_config_fill( fd_config_t * config,
     FD_LOG_ERR(( "[tiles.bundle.block_engine.pack_local_remaining_millis] must be at most 10000" ));
   }
 
-  if( FD_UNLIKELY( config->tiles.bundle.block_engine.protocol_enum==FD_BUNDLE_PROTOCOL_BAM ) ) {
-    FD_LOG_ERR(( "unimplemented" ));
-  }
   fd_config_fill_net( config );
   fd_config_fillf( config );
 
