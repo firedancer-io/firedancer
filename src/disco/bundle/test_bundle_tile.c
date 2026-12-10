@@ -31,6 +31,90 @@ mock_replay_wksp_new( void ) {
 static fd_bundle_tile_t test_ctx[1];
 
 static void
+test_result_footprint( void ) {
+  fd_topo_tile_t tile = {0};
+  ulong grpc_sz = fd_grpc_client_footprint( FD_BUNDLE_CLIENT_MSG_SZ_MAX, FD_BUNDLE_CLIENT_MSG_SZ_MAX );
+  struct {
+    int   protocol; /* zero for Jito only */
+    ulong client_sz;
+    ulong transport_sz;
+  } const cases[] = {
+    { 0,                           sizeof(fd_bundle_client_t),   grpc_sz },
+    { FD_BUNDLE_PROTOCOL_HARMONIC, sizeof(fd_harmonic_client_t), grpc_sz },
+    { FD_BUNDLE_PROTOCOL_BAM,      fd_bam_client_footprint(),    grpc_sz },
+  };
+  for( ulong i=0UL; i<sizeof(cases)/sizeof(cases[0]); i++ ) {
+    tile.bundle.url[ 0 ]              = cases[ i ].protocol ? '\0' : 'a';
+    tile.bundle.block_engine_url[ 0 ] = cases[ i ].protocol ? 'a' : '\0';
+    tile.bundle.block_engine_protocol = cases[ i ].protocol;
+    ulong size = scratch_footprint( &tile );
+    ulong used = sizeof(fd_bundle_tile_t) + fd_adns_footprint( FD_BUNDLE_DNS_REQ_MAX ) +
+                 cases[ i ].client_sz + cases[ i ].transport_sz;
+    /* Apart from padding for adns, the client, transport, and end,
+       there must be no additional scratch. */
+    FD_TEST( size>=used && size-used<5UL*scratch_align() );
+  }
+}
+
+static void
+test_execle_feedback( void ) {
+  fd_bundle_tile_t * ctx = test_ctx;
+  memset( ctx, 0, sizeof(fd_bundle_tile_t) );
+  static fd_bam_client_t bam[1];
+  memset( bam, 0, sizeof(bam) );
+  bam->grpc.ctx     = ctx;
+  bam->grpc.sock.fd = -1;
+  ctx->bam          = bam;
+
+  struct {
+    fd_txn_p_t              txn;
+    fd_microblock_trailer_t trailer;
+  } frag __attribute__((aligned(FD_CHUNK_ALIGN))) = {0};
+  ulong sz = sizeof(fd_txn_p_t) + sizeof(fd_microblock_trailer_t);
+  ctx->in[0].kind = IN_KIND_EXECLE_POH;
+  ctx->in[0].mem  = fd_type_pun( &frag );
+
+  ulong old_id = 1UL;
+  ulong new_id = old_id + FD_BUNDLE_BAM_RESULT_MAX;
+  fd_bam_result_t * res = &bam->results[ old_id & (FD_BUNDLE_BAM_RESULT_MAX-1UL) ];
+  *res = (fd_bam_result_t){ .bundle_id = new_id, .txn_cnt = 2U };
+  frag.txn.flags                         = FD_TXN_P_FLAGS_EXECUTE_SUCCESS;
+  frag.txn.execle_cu.actual_consumed_cus = 50U;
+  frag.trailer.bundle_id                 = old_id;
+  frag.trailer.bundle_txn_idx            = 0U;
+  during_frag( ctx, 0UL, 0UL, 0UL, 0UL, sz, 0UL );
+  after_frag( ctx, 0UL, 0UL, 0UL, sz, 0UL, 0UL, NULL );
+  FD_TEST( res->bundle_id==new_id && !res->executed_cnt );
+
+  /* Overrun: stem drops the first frag without calling after_frag. */
+  frag.trailer.bundle_id = new_id;
+  during_frag( ctx, 0UL, 0UL, 0UL, 0UL, sz, 0UL );
+  FD_TEST( !res->executed_cnt );
+  during_frag( ctx, 0UL, 0UL, 0UL, 0UL, sz-1UL, 0UL );
+  after_frag( ctx, 0UL, 0UL, 0UL, sz-1UL, 0UL, 0UL, NULL );
+  FD_TEST( !res->executed_cnt );
+
+  /* Out-of-order txn_idx is ignored; in-order txn 0 advances count. */
+  frag.trailer.bundle_txn_idx = 1U;
+  during_frag( ctx, 0UL, 0UL, 0UL, 0UL, sz, 0UL );
+  after_frag( ctx, 0UL, 0UL, 0UL, sz, 0UL, 0UL, NULL );
+  FD_TEST( !res->executed_cnt );
+
+  frag.trailer.bundle_txn_idx = 0U;
+  during_frag( ctx, 0UL, 0UL, 0UL, 0UL, sz, 0UL );
+  frag.trailer.bundle_id = 0UL;
+  after_frag( ctx, 0UL, 0UL, 0UL, sz, 0UL, 0UL, NULL );
+  FD_TEST( res->executed_cnt==1U && res->cus[0]==50U );
+  during_frag( ctx, 0UL, 0UL, 0UL, 0UL, sz, 0UL );
+  after_frag( ctx, 0UL, 0UL, 0UL, sz, 0UL, 0UL, NULL );
+  FD_TEST( res->executed_cnt==1U );
+
+  fd_bam_client_reset( bam );
+  FD_TEST( !res->bundle_id );
+  ctx->bam = NULL;
+}
+
+static void
 inject_replay_frag( fd_bundle_tile_t * ctx,
                     ulong              in_idx,
                     ulong              chunk,
@@ -39,6 +123,7 @@ inject_replay_frag( fd_bundle_tile_t * ctx,
   fd_replay_next_leader_t * next_leader = (fd_replay_next_leader_t *)fd_chunk_to_laddr( ctx->in[ in_idx ].mem, chunk );
   next_leader->slot             = slot;
   next_leader->next_leader_slot = next_leader_slot;
+  next_leader->epoch_end_slot   = 0UL;
 
   during_frag( ctx, in_idx, 0UL, REPLAY_SIG_NEXT_LEADER, chunk, sizeof(fd_replay_next_leader_t), 0UL );
   after_frag( ctx, in_idx, 0UL, REPLAY_SIG_NEXT_LEADER, sizeof(fd_replay_next_leader_t), 0UL, 0UL, NULL );
@@ -72,7 +157,13 @@ test_replay_frag_ingest( void ) {
 
   /* Becoming leader resets to the parent of the leader slot, which may
      be behind the slot announced by the last next leader message. */
-  inject_replay_frag( ctx, in_idx, 0UL, 1010UL, 1012UL );
+  fd_replay_next_leader_t * nl = (fd_replay_next_leader_t *)fd_chunk_to_laddr( wksp, 0UL );
+  nl->slot             = 1010UL;
+  nl->next_leader_slot = 1012UL;
+  nl->epoch_end_slot   = 1011UL;
+  during_frag( ctx, in_idx, 0UL, REPLAY_SIG_NEXT_LEADER, 0UL, sizeof(fd_replay_next_leader_t), 0UL );
+  after_frag( ctx, in_idx, 0UL, REPLAY_SIG_NEXT_LEADER, sizeof(fd_replay_next_leader_t), 0UL, 0UL, NULL );
+  FD_TEST( ctx->epoch_end_slot==1011UL );
   fd_became_leader_t * leader = (fd_became_leader_t *)fd_chunk_to_laddr( wksp, 1UL );
   memset( leader, 0, sizeof(fd_became_leader_t) );
   leader->slot        = 1012UL;
@@ -81,6 +172,7 @@ test_replay_frag_ingest( void ) {
   after_frag( ctx, in_idx, 0UL, REPLAY_SIG_BECAME_LEADER, sizeof(fd_became_leader_t), 0UL, 0UL, NULL );
   FD_TEST( ctx->next_leader_slot==1012UL );
   FD_TEST( ctx->reset_slot==1008UL );
+  FD_TEST( ctx->epoch_end_slot==0UL );
 
   /* Other replay signals should be ignored */
   ulong prev_next = ctx->next_leader_slot;
@@ -117,10 +209,15 @@ test_maybe_sleep_no_replay( void ) {
 
   /* Should not sleep when a block engine is configured */
   fd_harmonic_client_t harmonic[1] = {0};
+  fd_bam_client_t      bam[1]      = {0};
   ctx->has_replay_in    = 1;
   ctx->next_leader_slot = ULONG_MAX;
   ctx->reset_slot       = 100UL;
   ctx->harmonic         = harmonic;
+  fd_bundle_tile_maybe_sleep( ctx, 1 );
+  FD_TEST( ctx->sleep_mode==0 );
+  ctx->harmonic         = NULL;
+  ctx->bam              = bam;
   fd_bundle_tile_maybe_sleep( ctx, 1 );
   FD_TEST( ctx->sleep_mode==0 );
 }
@@ -438,7 +535,7 @@ test_block_engine_update( void ) {
   FD_TEST( !strcmp( update->url,     "http://primary:1234" ) );
   FD_TEST( !strcmp( update->ip_cstr, "192.0.2.1"           ) );
   harmonic.blocks = FD_BUNDLE_SUB_LIVE;
-  FD_TEST( fd_bundle_tile_status( ctx )==FD_BUNDLE_STATE_DISCONNECTED );
+  FD_TEST( fd_bundle_tile_status( ctx )==FD_BUNDLE_STATE_CONNECTED );
   FD_TEST( fd_bundle_tile_publish_block_engine_update( ctx, &stem ) );
   FD_TEST( meta->sig==FD_BUNDLE_STATE_CONNECTED );
 
@@ -827,10 +924,70 @@ test_pack_leader_state( void ) {
   free( mem );
 }
 
+static void
+test_jito_pause( void ) {
+  FD_LOG_NOTICE(( "TEST Jito pause while block builder is active" ));
+
+  test_bundle_env_t env[1];
+  test_bundle_env_create( env, wksp );
+  test_bundle_env_mock_conn( env );
+  fd_bundle_tile_t * ctx = env->state;
+  long const now = fd_bundle_now( ctx );
+
+  fd_bam_client_t bam[1];
+  memset( bam, 0, sizeof(bam) );
+  bam->grpc.ctx             = ctx;
+  bam->grpc.grpc_client_mem = fd_wksp_alloc_laddr( wksp, fd_grpc_client_align(), fd_grpc_client_footprint( ctx->grpc_buf_max, ctx->grpc_buf_max ), 1UL );
+  FD_TEST( bam->grpc.grpc_client_mem );
+  bam->grpc.grpc_client = fd_grpc_client_new( bam->grpc.grpc_client_mem, &fd_bam_client_grpc_callbacks, bam->grpc.grpc_metrics, bam, ctx->grpc_buf_max, ctx->grpc_buf_max, 1UL );
+  fd_grpc_client_h2_conn( bam->grpc.grpc_client )->flags = 0;
+  bam->grpc.grpc_client->h2_hs_done = 1;
+  FD_TEST( fd_keepalive_init( bam->grpc.keepalive, ctx->rng, (long)60e9, (long)60e9, now ) );
+  int sp[2] = { -1, -1 };
+  FD_TEST( 0==socketpair( AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK, 0, sp ) );
+  bam->grpc.sock.fd         = sp[1];
+  bam->grpc.sock.connected  = 1;
+  bam->stream               = fd_grpc_client_stream_acquire( bam->grpc.grpc_client, FD_BUNDLE_CLIENT_REQ_Bam_InitSchedulerStream );
+  FD_TEST( bam->stream );
+  bam->heartbeat_seen       = 1;
+  bam->heartbeat_rx         = now;
+  bam->heartbeat_next       = now + (long)60e9;
+  bam->builder.avail        = 1;
+  bam->builder.valid_until  = now + (long)60e9;
+  ctx->bam                  = bam;
+
+  /* Active BAM pauses Jito, closes its socket, and hides it from tile
+     status and deadlines. */
+  FD_TEST( fd_bam_client_status( bam )==FD_BUNDLE_STATE_CONNECTED );
+  FD_TEST( ctx->jito->grpc.sock.fd>=0 );
+  int busy = 0;
+  fd_bundle_tile_step( ctx, &busy );
+  FD_TEST( ctx->jito->grpc.sock.fd==-1 && !ctx->jito->grpc.sock.connected );
+  FD_TEST( fd_bundle_tile_status( ctx )==FD_BUNDLE_STATE_CONNECTED );
+  FD_TEST( fd_bundle_tile_next_deadline( ctx, now )>now );
+
+  /* Stepping again while paused must not dial Jito. */
+  fd_bundle_tile_step( ctx, &busy );
+  FD_TEST( ctx->jito->grpc.sock.fd==-1 && !ctx->metrics.transport_fail_cnt );
+
+  /* Disconnecting BAM resumes Jito and includes its deadline again. */
+  ctx->next_leader_slot               = ULONG_MAX;
+  fd_bam_client_reset( bam );
+  bam->grpc.sock.backoff_until        = now + (long)60e9;
+  ctx->jito->grpc.sock.backoff_until  = now + (long)10e9;
+  fd_bundle_tile_step( ctx, &busy );
+  FD_TEST( fd_bundle_tile_status( ctx )==FD_BUNDLE_STATE_DISCONNECTED );
+  FD_TEST( fd_bundle_tile_next_deadline( ctx, now )==now+(long)10e9 );
+
+  ctx->bam = NULL;
+  close( sp[0] );
+  fd_wksp_free_laddr( bam->grpc.grpc_client_mem );
+  test_bundle_env_destroy( env );
+}
+
 int
 main( int     argc,
       char ** argv ) {
-  (void)scratch_footprint;
   (void)next_deadline;
   (void)before_credit;
   (void)after_credit;
@@ -844,6 +1001,8 @@ main( int     argc,
   wksp = fd_wksp_new_anonymous( FD_SHMEM_NORMAL_PAGE_SZ, 512UL, fd_shmem_cpu_idx( fd_shmem_numa_idx( cpu_idx ) ), "wksp", 16UL );
   FD_TEST( wksp );
 
+  test_result_footprint();
+  test_execle_feedback();
   test_replay_frag_ingest();
   test_maybe_sleep_no_replay();
   test_maybe_sleep_unknown_schedule();
@@ -859,6 +1018,7 @@ main( int     argc,
   test_bundle_keyswitch();
   test_async_dns_nonblocking();
   test_pack_leader_state();
+  test_jito_pause();
 
   fd_wksp_usage_t wksp_usage;
   FD_TEST( fd_wksp_usage( wksp, NULL, 0UL, &wksp_usage ) );

@@ -6,6 +6,7 @@
 #include "fd_keepalive.h"
 #include "../fd_clock_tile.h"
 #include "../tiles.h"
+#include "../metrics/generated/fd_metrics_enums.h"
 #include "../stem/fd_stem.h"
 #include "../keyguard/fd_keyswitch.h"
 #include "../keyguard/fd_keyguard_client.h"
@@ -194,6 +195,54 @@ struct fd_relayer_client {
 
 typedef struct fd_relayer_client fd_relayer_client_t;
 
+#define FD_BUNDLE_BAM_RESULT_MAX (2048UL) /* power of 2 */
+#define FD_BUNDLE_BAM_REPORT_MAX (256UL)
+
+/* In-flight or completed BAM batch awaiting execution or reporting. */
+
+struct fd_bam_result {
+  ulong seq;                                            /* BAM seq_id */
+  ulong bundle_id;                                      /* local ID, 0 if unused */
+  uint  cus    [ FD_BUNDLE_CLIENT_MAX_TXN_PER_BUNDLE ]; /* actual CUs consumed */
+  int   txn_err[ FD_BUNDLE_CLIENT_MAX_TXN_PER_BUNDLE ]; /* FD_RUNTIME_TXN_ERR_* (0 on success) */
+  uchar txn_cnt;
+  uchar executed_cnt;                                   /* txns received from execle so far */
+  uchar landed;                                         /* 1 if the batch landed in the block */
+};
+
+typedef struct fd_bam_result fd_bam_result_t;
+
+/* fd_bam_client_t is a single-connection Jito BAM block builder client
+   (GetAuthChallenge, InitSchedulerStream, GetBuilderConfig). */
+
+struct fd_bam_client {
+  fd_bundle_grpc_t    grpc;
+  fd_bundle_builder_t builder;
+
+  fd_grpc_h2_stream_t * stream;              /* InitSchedulerStream, NULL until opened */
+  uchar                 challenge_wait  : 1; /* GetAuthChallenge in flight */
+  uchar                 stream_accepted : 1; /* the node sent a message on the stream */
+  uchar                 pong_pending    : 1;
+  uchar                 heartbeat_seen  : 1; /* a BuilderHeartBeat arrived on this stream */
+  uchar                 leader_pending  : 1;
+  uint                  pong_id;
+  long                  heartbeat_next;      /* next ValidatorHeartBeat */
+  long                  heartbeat_rx;        /* last BuilderHeartBeat, or stream open */
+  char                  challenge[ FD_KEYGUARD_BAM_CHALLENGE_MAX+1UL ]; /* cstr, empty if none */
+
+  fd_bam_result_t results[ FD_BUNDLE_BAM_RESULT_MAX ]; /* in-flight batches, by bundle_id % MAX */
+  fd_bam_result_t reports[ FD_BUNDLE_BAM_REPORT_MAX ]; /* completed results queued to send */
+  ulong           report_head;
+  ulong           report_cnt;
+
+  fd_bundle_tpu_t         tpu;    /* kept across reconnects */
+  fd_bundle_shred_dests_t shreds; /* kept across reconnects */
+
+  struct fd_bam_registry * registry; /* BAM node-list discovery, NULL if unused */
+};
+
+typedef struct fd_bam_client fd_bam_client_t;
+
 /* fd_bundle_tile_t is the context object provided to callbacks from
    stem, and owns shared tile resources and client instances. */
 struct fd_bundle_tile {
@@ -206,6 +255,7 @@ struct fd_bundle_tile {
   /* Native TLS, shared by all clients */
   fd_chacha_rng_t    tls_rng[1];
   fd_x509_ca_store_t ca_store[1];
+  uchar              tls_cert_verify;
 
   /* Resolver */
   fd_netdb_fds_t netdb_fds[1];
@@ -232,6 +282,7 @@ struct fd_bundle_tile {
   fd_bundle_client_t *   jito;
   fd_harmonic_client_t * harmonic;
   fd_relayer_client_t *  relayer;
+  fd_bam_client_t *      bam;
 
   /* Bundle state */
   ulong bundle_seq;
@@ -269,6 +320,7 @@ struct fd_bundle_tile {
 
   ulong next_leader_slot; /* from replay became leader and next leader messages, or ULONG_MAX */
   ulong reset_slot;       /* from replay became leader and next leader messages, or ULONG_MAX */
+  ulong epoch_end_slot;   /* last slot of current epoch from replay, or 0 if unknown */
   int   sleep_mode;       /* 1 means sleeping, 0 means connecting/connected */
   long  sleep_check_ns;   /* next wallclock time to re-evaluate sleeping */
 
@@ -282,6 +334,13 @@ struct fd_bundle_tile {
   /* Staged values from during_frag, committed in after_frag */
   ulong next_leader_slot_staged;
   ulong reset_slot_staged;
+  ulong epoch_end_slot_staged;
+  struct {
+    ulong bundle_id;
+    uint  txn_idx;
+    uint  flags;
+    uint  cus;
+  } execle_txn_staged;
 
   int has_replay_in;
   struct {
@@ -304,6 +363,9 @@ typedef struct fd_bundle_tile fd_bundle_tile_t;
 #define FD_BUNDLE_CLIENT_REQ_Bundle_SubmitLeaderWindowInfo      10
 #define FD_BUNDLE_CLIENT_REQ_Relayer_SubscribePackets           11
 #define FD_BUNDLE_CLIENT_REQ_Relayer_GetTpuConfigs              12
+#define FD_BUNDLE_CLIENT_REQ_Bam_GetAuthChallenge               13
+#define FD_BUNDLE_CLIENT_REQ_Bam_InitSchedulerStream            14
+#define FD_BUNDLE_CLIENT_REQ_Bam_GetBuilderConfig               15
 
 FD_PROTOTYPES_BEGIN
 
@@ -537,9 +599,24 @@ long fd_relayer_client_next_deadline ( fd_relayer_client_t const * client, long 
 int  fd_relayer_client_status        ( fd_relayer_client_t const * client );
 void fd_relayer_client_reset         ( fd_relayer_client_t * client );
 
+/* BAM client lifecycle (fd_bundle_bam.c) */
+
+extern fd_grpc_client_callbacks_t fd_bam_client_grpc_callbacks;
+
+ulong fd_bam_client_align          ( void );
+ulong fd_bam_client_footprint      ( void );
+void  fd_bam_client_init           ( fd_bam_client_t * client, char const * url );
+void  fd_bam_client_step           ( fd_bam_client_t * client, int * charge_busy );
+long  fd_bam_client_next_deadline  ( fd_bam_client_t const * client, long now );
+int   fd_bam_client_status         ( fd_bam_client_t const * client );
+void  fd_bam_client_reset          ( fd_bam_client_t * client );
+void  fd_bam_client_on_dns         ( fd_bam_client_t * client, fd_adns_result_t const * res );
+void  fd_bam_client_on_txn_executed( fd_bam_client_t * client, ulong bundle_id, uint txn_idx, uint flags, uint cus );
+
 static inline int
 fd_bundle_tile_builder_active( fd_bundle_tile_t const * ctx ) {
-  return ctx->harmonic && fd_harmonic_client_status( ctx->harmonic )==FD_BUNDLE_STATE_CONNECTED;
+  return ( ctx->harmonic && fd_harmonic_client_status( ctx->harmonic )==FD_BUNDLE_STATE_CONNECTED ) ||
+         ( ctx->bam      && fd_bam_client_status     ( ctx->bam      )==FD_BUNDLE_STATE_CONNECTED );
 }
 
 /* Credits non-builder clients must keep free for the active builder. */

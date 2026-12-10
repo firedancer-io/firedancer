@@ -1452,6 +1452,7 @@ publish_slot_completed( fd_replay_tile_t *        ctx,
   next_leader->slot             = ctx->reset_slot;
   next_leader->next_leader_slot = ctx->leader_bank ? ctx->leader_bank->f.slot :
                                   query_next_leader_slot( ctx, fd_ulong_max( ctx->reset_slot+1UL, fd_ulong_if( ctx->highwater_leader_slot==ULONG_MAX, 0UL, ctx->highwater_leader_slot+1UL ) ) );
+  next_leader->epoch_end_slot   = ctx->epoch_end_slot;
   publish_replay_out( ctx, stem, REPLAY_SIG_NEXT_LEADER, sizeof(fd_replay_next_leader_t) );
 
   /* Skip the telemetry event for the initial boot block (snapshot /
