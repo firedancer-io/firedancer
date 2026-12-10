@@ -52,6 +52,7 @@ struct fd_svm_mini {
   ulong                accdb_max_accounts;
   ulong                accdb_max_live_slots;
   ulong                accdb_joiner_cnt;
+  ulong                accdb_acquire_acct_max;
 };
 
 typedef struct fd_svm_mini fd_svm_mini_t;
@@ -77,6 +78,10 @@ struct fd_svm_mini_limits {
      accdb a second time (e.g. an exec tile sharing mini's accounts DB)
      must set this to at least 2. */
   ulong accdb_joiner_cnt;
+
+  /* Most accounts the accdb sizes its cache for per acquire.  0 means
+     the transaction account lock limit. */
+  ulong accdb_acquire_acct_max;
 
   /* txn executor */
   ulong max_txn_write_locks;

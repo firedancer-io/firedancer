@@ -137,6 +137,7 @@ ulong
 fd_svm_mini_wksp_data_max( fd_svm_mini_limits_t const * limits ) {
   ulong txn_max     = limits->max_live_slots;
   ulong joiner_cnt  = fd_ulong_max( limits->accdb_joiner_cnt, 1UL );
+  ulong acct_max    = limits->accdb_acquire_acct_max ? limits->accdb_acquire_acct_max : TEST_ACQUIRE_ACCT_MAX;
 
   ulong pcache_sz         = fd_progcache_shmem_footprint( txn_max, fd_progcache_shmem_min_sz( txn_max ) );
   ulong txncache_shmem_sz = fd_txncache_shmem_footprint( txn_max, limits->max_txn_per_slot, ULONG_MAX );
@@ -146,7 +147,7 @@ fd_svm_mini_wksp_data_max( fd_svm_mini_limits_t const * limits ) {
 
   ulong accdb_shmem_sz = fd_accdb_shmem_footprint( limits->max_accounts, limits->max_live_slots,
                                                     TEST_WRITES_PER_SLOT, TEST_PARTITION_CNT,
-                                                    TEST_CACHE_FOOTPRINT, TEST_ACQUIRE_ACCT_MAX, joiner_cnt, 0UL );
+                                                    TEST_CACHE_FOOTPRINT, acct_max, joiner_cnt, 0UL );
   ulong accdb_join_sz  = fd_accdb_footprint( limits->max_live_slots, 1 );
 
 # define WKSP_ALLOC(a,s) fd_ulong_align_up( fd_ulong_max((s),1UL), fd_ulong_max((a),FD_WKSP_ALIGN_DEFAULT) )
@@ -177,6 +178,7 @@ fd_svm_mini_create( fd_wksp_t *                  wksp,
   ulong const wksp_tag    = limits->wksp_tag ? limits->wksp_tag : 42UL;
   ulong const txn_max     = limits->max_live_slots;
   ulong const joiner_cnt  = fd_ulong_max( limits->accdb_joiner_cnt, 1UL );
+  ulong const acct_max    = limits->accdb_acquire_acct_max ? limits->accdb_acquire_acct_max : TEST_ACQUIRE_ACCT_MAX;
 
   ulong progcache_sz      = fd_progcache_shmem_min_sz( txn_max );
   ulong pcache_sz         = fd_progcache_shmem_footprint( txn_max, progcache_sz );
@@ -187,7 +189,7 @@ fd_svm_mini_create( fd_wksp_t *                  wksp,
 
   ulong accdb_shmem_sz = fd_accdb_shmem_footprint( limits->max_accounts, limits->max_live_slots,
                                                     TEST_WRITES_PER_SLOT, TEST_PARTITION_CNT,
-                                                    TEST_CACHE_FOOTPRINT, TEST_ACQUIRE_ACCT_MAX, joiner_cnt, 0UL );
+                                                    TEST_CACHE_FOOTPRINT, acct_max, joiner_cnt, 0UL );
   ulong accdb_join_sz  = fd_accdb_footprint( limits->max_live_slots, 1 );
 
   /* Allocate objects */
@@ -221,7 +223,7 @@ fd_svm_mini_create( fd_wksp_t *                  wksp,
   fd_accdb_shmem_t * shmem = fd_accdb_shmem_join(
       fd_accdb_shmem_new( accdb_shmem, limits->max_accounts, limits->max_live_slots,
                           TEST_WRITES_PER_SLOT, TEST_PARTITION_CNT,
-                          TEST_PARTITION_SZ, TEST_CACHE_FOOTPRINT, TEST_ACQUIRE_ACCT_MAX, 0, 42UL, joiner_cnt, 0UL ) );
+                          TEST_PARTITION_SZ, TEST_CACHE_FOOTPRINT, acct_max, 0, 42UL, joiner_cnt, 0UL ) );
   FD_TEST( shmem );
   fd_accdb_t * accdb = fd_accdb_join( fd_accdb_new( accdb_join, shmem, accdb_fd, 0UL, NULL, NULL, 0UL, 1 ) );
   FD_TEST( accdb );
@@ -233,6 +235,7 @@ fd_svm_mini_create( fd_wksp_t *                  wksp,
   mini->accdb_max_accounts   = limits->max_accounts;
   mini->accdb_max_live_slots = limits->max_live_slots;
   mini->accdb_joiner_cnt     = joiner_cnt;
+  mini->accdb_acquire_acct_max = acct_max;
 
   void * shpcache = fd_progcache_shmem_new( pcache_mem, wksp_tag, 1UL, txn_max, progcache_sz );
   if( FD_UNLIKELY( !shpcache ) ) FD_LOG_ERR(( "fd_progcache_shmem_new failed" ));
@@ -500,7 +503,7 @@ fd_svm_mini_reset( fd_svm_mini_t *        mini,
   fd_accdb_shmem_t * shmem = fd_accdb_shmem_join(
       fd_accdb_shmem_new( mini->accdb_shmem_mem, mini->accdb_max_accounts, mini->accdb_max_live_slots,
                           TEST_WRITES_PER_SLOT, TEST_PARTITION_CNT,
-                          TEST_PARTITION_SZ, TEST_CACHE_FOOTPRINT, TEST_ACQUIRE_ACCT_MAX, 0, 42UL, mini->accdb_joiner_cnt, 0UL ) );
+                          TEST_PARTITION_SZ, TEST_CACHE_FOOTPRINT, mini->accdb_acquire_acct_max, 0, 42UL, mini->accdb_joiner_cnt, 0UL ) );
   FD_TEST( shmem );
 
   /* Re-truncate memfd */

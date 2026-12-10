@@ -95,7 +95,7 @@ fd_solfuzz_runner_new( fd_wksp_t *                         wksp,
   ulong const writes_per_slot      = 1024UL;
   ulong const partition_cnt        = 8192UL;
   ulong const partition_sz         = (1UL<<30UL);
-  ulong const cache_footprint      = (16UL<<30UL);
+  ulong const cache_footprint      = (9UL<<30UL);
   ulong const acquire_acct_max     = fd_accdb_cache_acquire_acct_max( 1 );
 
   ulong accdb_shmem_sz = fd_accdb_shmem_footprint( max_accounts, max_live_slots,

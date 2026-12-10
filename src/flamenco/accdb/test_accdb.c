@@ -34,6 +34,7 @@ static uchar owner3[ 32UL ] = { 3, 0 };
 #define TEST_CACHE_FOOTPRINT    (42UL<<20UL)
 
 static fd_accdb_shmem_t * test_shmem_mem;
+static int                test_bundle_enabled;
 
 static fd_accdb_t *
 test_setup_ex( int * out_fd,
@@ -57,7 +58,7 @@ test_setup_ex( int * out_fd,
   fd_accdb_shmem_t * shmem = fd_accdb_shmem_join(
       fd_accdb_shmem_new( shmem_mem, max_accounts, max_live_slots,
                           max_account_writes_per_slot, partition_cnt,
-                          partition_sz, cache_fp, acquire_acct_max, 0, 42UL, joiner_cnt, max_incremental_accounts ) );
+                          partition_sz, cache_fp, acquire_acct_max, test_bundle_enabled, 42UL, joiner_cnt, max_incremental_accounts ) );
   FD_TEST( shmem );
   test_shmem_mem = shmem_mem;
 
@@ -3254,6 +3255,89 @@ test_reservation_credits( void ) {
   test_teardown( a, fd );
 }
 
+/* test_largest_class_reservation: with more than 157 accounts per
+   acquire, acquire_a reserves fewer programdata placeholders in the
+   largest class than one per account.  160 accounts of over 1 MiB are
+   acquired, which leaves 315-160 placeholders there.  acquire_b and
+   release_ab settle the reservation, and release_a gives it all back. */
+
+#define LCR_ACCT_CNT (160UL)
+#define LCR_PD_CNT   (3UL)
+
+static void
+test_largest_class_reservation( void ) {
+  ulong largest = FD_ACCDB_CACHE_CLASS_CNT-1UL;
+  ulong cache_fp = 0UL;
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) cache_fp += fd_accdb_cache_class_min_reserved( LCR_ACCT_CNT, c )*fd_accdb_cache_slot_sz[ c ];
+  FD_TEST( fd_accdb_cache_largest_class_acct_max( LCR_ACCT_CNT )==315UL );
+
+  int fd;
+  test_bundle_enabled = 1;
+  fd_accdb_t * accdb = test_setup_ex( &fd, 1024UL, 8UL, 1024UL, 64UL, 11UL<<20UL, cache_fp, LCR_ACCT_CNT, 2UL, 0UL );
+  test_bundle_enabled = 0;
+  fd_accdb_shmem_t * sh = test_shmem_mem;
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, SENTINEL );
+  fd_accdb_fork_id_t f    = fd_accdb_attach_child( accdb, root );
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) FD_TEST( sh->cache_class_used[ c ].val!=ULONG_MAX );
+
+  static uchar    big[ (1UL<<20)+1UL ];
+  static uchar    pks   [ LCR_ACCT_CNT ][ 32 ];
+  static uchar    pd_pks[ LCR_PD_CNT   ][ 32 ];
+  uchar const *   pkp   [ LCR_ACCT_CNT ];
+  uchar const *   pd_pkp[ LCR_PD_CNT   ];
+  static int      wr    [ LCR_ACCT_CNT ];
+  static fd_acc_t accs  [ LCR_ACCT_CNT ];
+  static fd_acc_t pd_acc[ LCR_PD_CNT   ];
+  for( ulong i=0UL; i<LCR_ACCT_CNT; i++ ) {
+    fd_memset( pks[ i ], 0, 32UL ); pks[ i ][ 0 ] = 0x7E; pks[ i ][ 1 ] = (uchar)i; pkp[ i ] = pks[ i ];
+    accdb_write( accdb, f, pks[ i ], 1UL, big, sizeof(big), owner2 );
+  }
+  for( ulong i=0UL; i<LCR_PD_CNT; i++ ) {
+    fd_memset( pd_pks[ i ], 0, 32UL ); pd_pks[ i ][ 0 ] = 0x7F; pd_pks[ i ][ 1 ] = (uchar)i; pd_pkp[ i ] = pd_pks[ i ];
+    accdb_write( accdb, f, pd_pks[ i ], 1UL, big, sizeof(big), owner2 );
+  }
+
+  ulong used[ FD_ACCDB_CACHE_CLASS_CNT ], max[ FD_ACCDB_CACHE_CLASS_CNT ], res[ FD_ACCDB_CACHE_CLASS_CNT ];
+  fd_accdb_cache_class_occupancy( accdb, used, max, res );
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) FD_TEST( res[ c ]==0UL );
+
+  /* acquire_a: 160 reads and 155 placeholders in the largest class, a
+     placeholder per account elsewhere */
+  memset( accs, 0, sizeof(accs) );
+  fd_accdb_acquire_a( accdb, f, LCR_ACCT_CNT, pkp, wr, accs );
+  fd_accdb_cache_class_occupancy( accdb, used, max, res );
+  for( ulong c=0UL; c<largest; c++ ) FD_TEST( res[ c ]==LCR_ACCT_CNT );
+  FD_TEST( res[ largest ]==315UL );
+
+  /* acquire_b keeps what the programdata accounts need */
+  memset( pd_acc, 0, sizeof(pd_acc) );
+  fd_accdb_acquire_b( accdb, f, LCR_ACCT_CNT, LCR_PD_CNT, pd_pkp, pd_acc );
+  fd_accdb_cache_class_occupancy( accdb, used, max, res );
+  for( ulong c=0UL; c<largest; c++ ) FD_TEST( res[ c ]==0UL );
+  FD_TEST( res[ largest ]==LCR_ACCT_CNT+LCR_PD_CNT );
+
+  fd_accdb_release_ab( accdb, LCR_ACCT_CNT, accs, LCR_PD_CNT, pd_acc );
+  fd_accdb_cache_class_occupancy( accdb, used, max, res );
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) FD_TEST( res[ c ]==0UL );
+
+  /* release_a gives back everything acquire_a took */
+  memset( accs, 0, sizeof(accs) );
+  fd_accdb_acquire_a( accdb, f, LCR_ACCT_CNT, pkp, wr, accs );
+  fd_accdb_cache_class_occupancy( accdb, used, max, res );
+  FD_TEST( res[ largest ]==315UL );
+  fd_accdb_release_a( accdb, LCR_ACCT_CNT, accs );
+  fd_accdb_cache_class_occupancy( accdb, used, max, res );
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) FD_TEST( res[ c ]==0UL );
+
+  /* and the accdb is usable again */
+  memset( accs, 0, sizeof(accs) );
+  fd_accdb_acquire( accdb, f, 1UL, pkp, wr, accs );
+  FD_TEST( accs[ 0 ].data_len==sizeof(big) );
+  fd_accdb_release( accdb, 1UL, accs );
+
+  test_teardown( accdb, fd );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -3408,6 +3492,9 @@ main( int     argc,
   test_preevict_hungry_kept();
   FD_LOG_NOTICE(( "test_reservation_credits ..." ));
   test_reservation_credits();
+
+  FD_LOG_NOTICE(( "test_largest_class_reservation ..." ));
+  test_largest_class_reservation();
 
   FD_LOG_NOTICE(( "test_release_alloc ..." ));
   test_release_alloc();
