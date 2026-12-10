@@ -14,8 +14,8 @@ static ulong test_publish_cnt;
 static ulong test_publish_sig;
 
 static ulong
-test_stem_publish( fd_stem_context_t * stem    FD_PARAM_UNUSED,
-                   ulong               out_idx FD_PARAM_UNUSED,
+test_stem_publish( fd_stem_context_t * stem,
+                   ulong               out_idx,
                    ulong               sig,
                    ulong               chunk   FD_PARAM_UNUSED,
                    ulong               sz      FD_PARAM_UNUSED,
@@ -24,6 +24,7 @@ test_stem_publish( fd_stem_context_t * stem    FD_PARAM_UNUSED,
                    ulong               tspub   FD_PARAM_UNUSED ) {
   test_publish_cnt++;
   test_publish_sig = sig;
+  if( stem ) stem->seqs[ out_idx ]++;
   return 0UL;
 }
 
@@ -171,18 +172,19 @@ keys_fill( keys_env_t * env,
   }
 }
 
-/* frag hands the tile one message from replay. */
+/* frag hands the tile one message from replay.  Returns 1 if the tile
+   wants it again. */
 
 static fd_stem_context_t * test_stem;
 
-static void
+static int
 frag( fd_strmk_t * ctx,
       ulong        sig,
       void const * msg,
       ulong        sz ) {
   ctx->in_mem = (fd_wksp_t *)msg;
   *test_sync  = test_replay_seq;
-  returnable_frag( ctx, 0UL, test_seq, sig, 0UL, sz, 0UL, 0UL, 0UL, test_stem );
+  return returnable_frag( ctx, 0UL, test_seq, sig, 0UL, sz, 0UL, 0UL, 0UL, test_stem );
 }
 
 static int
@@ -474,7 +476,8 @@ FD_UNIT_TEST( read_at_parent ) {
   keys_env_destroy( env );
 }
 
-/* Closing a stream tells the file server which pool file it is in. */
+/* Closing a stream tells the file server which pool file it is in.
+   The next pool file is free once every file server has read that. */
 
 FD_UNIT_TEST( stream_close ) {
   keys_env_t env[1];
@@ -497,6 +500,18 @@ FD_UNIT_TEST( stream_close ) {
   test_publish_cnt = 0UL;
   strmk_stream_close( ctx, stem );
   FD_TEST( test_publish_cnt==1UL && test_publish_sig==FD_STRMK_MSG_CLOSE && out->idx==3U && out->slot==77UL && !ctx->open );
+
+  /* the CLOSE was message 0: both file servers have to read it */
+  ulong fseq[ 2 ] = { 0UL, 0UL };
+  FD_TEST( ctx->out.close_seq==1UL && strmk_close_seen( ctx ) );
+  ctx->out.cons_fseq[ 0 ] = fseq;
+  ctx->out.cons_fseq[ 1 ] = fseq+1;
+  ctx->out.cons_cnt       = 2UL;
+  FD_TEST( !strmk_close_seen( ctx ) );
+  fseq[ 0 ] = 2UL;
+  FD_TEST( !strmk_close_seen( ctx ) );
+  fseq[ 1 ] = 1UL;
+  FD_TEST( strmk_close_seen( ctx ) );
 
   close( ctx->stream[ 0 ].fd );
   ZSTD_freeCStream( ctx->zstd );
@@ -665,7 +680,7 @@ FD_UNIT_TEST( behind ) {
   test_replay_seq = 110UL;
   start->slot = 50UL;
   frag( ctx, REPLAY_SIG_SNAP_START, start, sizeof(*start) );
-  FD_TEST( test_publish_cnt==2UL && !test_publish_sig && !ctx->open );
+  FD_TEST( test_publish_cnt==2UL && !test_publish_sig && !ctx->open && ctx->metrics.stream_skip_cnt==1UL );
 
   /* caught up: stored again, and no stream below the last skipped
      block */
@@ -679,7 +694,7 @@ FD_UNIT_TEST( behind ) {
   test_replay_seq = 112UL;
   start->slot     = 8UL;
   frag( ctx, REPLAY_SIG_SNAP_START, start, sizeof(*start) );
-  FD_TEST( test_publish_cnt==3UL && !test_publish_sig && !ctx->open );
+  FD_TEST( test_publish_cnt==3UL && !test_publish_sig && !ctx->open && ctx->metrics.stream_skip_cnt==2UL );
 
   /* replay runs 9 ahead at once, at a snapshot: the stream ends, none
      starts */
@@ -690,6 +705,23 @@ FD_UNIT_TEST( behind ) {
   start->slot      = 50UL;
   frag( ctx, REPLAY_SIG_SNAP_START, start, sizeof(*start) );
   FD_TEST( test_publish_cnt==2UL && !test_publish_sig && !ctx->open && out->slot==5UL );
+
+  /* a file server has not read the CLOSE: the snapshot start comes
+     back until it has */
+  ulong fseq[ 1 ] = { 0UL };
+  ctx->out.cons_fseq[ 0 ] = fseq;
+  ctx->out.cons_cnt       = 1UL;
+  ctx->open        = 1;
+  test_publish_cnt = 0UL;
+  test_seq         = 113UL;
+  test_replay_seq  = 114UL;
+  start->slot      = 8UL;
+  FD_TEST( frag( ctx, REPLAY_SIG_SNAP_START, start, sizeof(*start) )==1 );
+  FD_TEST( test_publish_cnt==1UL && test_publish_sig==FD_STRMK_MSG_CLOSE && !ctx->open );
+  FD_TEST( frag( ctx, REPLAY_SIG_SNAP_START, start, sizeof(*start) )==1 && test_publish_cnt==1UL );
+  fseq[ 0 ] = ctx->out.close_seq;
+  FD_TEST( frag( ctx, REPLAY_SIG_SNAP_START, start, sizeof(*start) )==0 );
+  FD_TEST( test_publish_cnt==2UL && !test_publish_sig );
 
   test_stem = NULL;
   close( ctx->stream[ 0 ].fd );

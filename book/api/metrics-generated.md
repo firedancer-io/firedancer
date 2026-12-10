@@ -2317,6 +2317,7 @@
 | <span class="metrics-name">strmk_&#8203;account_&#8203;written</span> | counter | Account records written to the stream |
 | <span class="metrics-name">strmk_&#8203;account_&#8203;disk_&#8203;read</span> | counter | Account records read from disk rather than the cache |
 | <span class="metrics-name">strmk_&#8203;tombstone_&#8203;written</span> | counter | Records written for accounts that do not exist |
+| <span class="metrics-name">strmk_&#8203;stream_&#8203;skipped</span> | counter | Snapshots that got no stream because account keys were lost |
 | <span class="metrics-name">strmk_&#8203;key_&#8203;count</span> | gauge | Account keys stored |
 
 </div>

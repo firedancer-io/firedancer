@@ -142,6 +142,7 @@ struct fd_strmk {
     ulong account_cnt;
     ulong disk_read_cnt;
     ulong tombstone_cnt;
+    ulong stream_skip_cnt;
   } metrics;
 
   uchar *        raw;
@@ -166,6 +167,10 @@ struct fd_strmk {
     ulong   chunk0;
     ulong   wmark;
     ulong * seq_prod;
+
+    ulong const * cons_fseq[ FD_TOPO_MAX_TILES ];
+    ulong         cons_cnt;
+    ulong         close_seq;
   } out;
 
   ulong replay_out_idx;
@@ -331,7 +336,20 @@ strmk_stream_close( fd_strmk_t *        ctx,
   FD_LOG_INFO(( "closing the fast boot stream at slot %lu (%lu bytes)", ctx->stream->start_slot, ctx->stream->file_sz ));
 
   strmk_announce( ctx, stem, FD_STRMK_MSG_CLOSE );
+  ctx->out.close_seq = stem->seqs[ ctx->out.out_idx ];
   ctx->open = 0;
+}
+
+/* strmk_close_seen returns 1 once every file server has read the last
+   CLOSE.  From then on none of them serves the stream in the next
+   pool file. */
+
+static int
+strmk_close_seen( fd_strmk_t const * ctx ) {
+  for( ulong i=0UL; i<ctx->out.cons_cnt; i++ ) {
+    if( FD_UNLIKELY( fd_seq_lt( fd_fseq_query( ctx->out.cons_fseq[ i ] ), ctx->out.close_seq ) ) ) return 0;
+  }
+  return 1;
 }
 
 /**********************************************************************/
@@ -670,6 +688,7 @@ strmk_stream_start( fd_strmk_t *                   ctx,
   ulong lost_slot = fd_ulong_max( ctx->pruned_slot, ctx->dropped_slot );
   if( FD_UNLIKELY( lost_slot>msg->slot || ctx->skip ) ) {
     FD_LOG_WARNING(( "no fast boot stream at slot %lu: keys up to slot %lu were lost", msg->slot, lost_slot ));
+    ctx->metrics.stream_skip_cnt++;
     return;
   }
 
@@ -712,6 +731,7 @@ strmk_stream_start( fd_strmk_t *                   ctx,
      for it too. */
   if( FD_UNLIKELY( ctx->pruned_slot>stream->start_slot ) ) {
     FD_LOG_WARNING(( "no fast boot stream at slot %lu: keys up to slot %lu were lost", stream->start_slot, ctx->pruned_slot ));
+    ctx->metrics.stream_skip_cnt++;
     ctx->open = 0;
     return;
   }
@@ -761,6 +781,7 @@ returnable_frag( fd_strmk_t *        ctx,
   case REPLAY_SIG_SNAP_START:
     FD_CHECK_CRIT( sz==sizeof(fd_replay_snap_start_t), "bad snapshot start message" );
     strmk_stream_close( ctx, stem );
+    if( FD_UNLIKELY( !strmk_close_seen( ctx ) ) ) return 1;
     strmk_stream_start( ctx, stem, msg );
     /* replay holds the snapshot bank until this answer */
     fd_stem_publish( stem, ctx->replay_out_idx, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL );
@@ -783,6 +804,7 @@ metrics_write( fd_strmk_t * ctx ) {
   FD_MCNT_SET  ( STRMK, ACCOUNT_WRITTEN,   ctx->metrics.account_cnt     );
   FD_MCNT_SET  ( STRMK, ACCOUNT_DISK_READ, ctx->metrics.disk_read_cnt   );
   FD_MCNT_SET  ( STRMK, TOMBSTONE_WRITTEN, ctx->metrics.tombstone_cnt   );
+  FD_MCNT_SET  ( STRMK, STREAM_SKIPPED,    ctx->metrics.stream_skip_cnt );
   FD_MGAUGE_SET( STRMK, KEY_COUNT,         strmk_key_pool_used( ctx->key_pool ) );
 }
 
@@ -910,6 +932,19 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->out.wmark    = fd_dcache_compact_wmark ( ctx->out.mem, out_link->dcache, out_link->mtu );
   ctx->out.chunk    = ctx->out.chunk0;
   ctx->out.seq_prod = fd_mcache_seq_laddr( out_link->mcache );
+
+  ctx->out.close_seq = fd_mcache_seq_query( ctx->out.seq_prod );
+  ctx->out.cons_cnt  = 0UL;
+  for( ulong j=0UL; j<topo->tile_cnt; j++ ) {
+    fd_topo_tile_t const * consumer = &topo->tiles[ j ];
+    for( ulong k=0UL; k<consumer->in_cnt; k++ ) {
+      if( FD_LIKELY( consumer->in_link_id[ k ]!=tile->out_link_id[ ctx->out.out_idx ] ) ) continue;
+      if( FD_UNLIKELY( !consumer->in_link_reliable[ k ] ) ) continue;
+      FD_CHECK_ERR( ctx->out.cons_cnt<FD_TOPO_MAX_TILES, "too many strmk_out consumers" );
+      FD_TEST( consumer->in_link_fseq[ k ] );
+      ctx->out.cons_fseq[ ctx->out.cons_cnt++ ] = consumer->in_link_fseq[ k ];
+    }
+  }
 }
 
 /* One frag can close a stream, open the next and give the bank
