@@ -1,7 +1,10 @@
 #define FD_TILE_TEST
 #include "fd_bundle_tile.c"
 #include "test_bundle_common.c"
+#include "../../util/net/fd_ip4.h"
+#include "../../waltz/resolv/fd_lookup.h"
 #include <stdlib.h>
+#include <sys/mman.h>
 
 static long g_clock = 1L;
 
@@ -487,6 +490,175 @@ test_bundle_keyswitch( void ) {
   fd_wksp_free_laddr( keyswitch_mem );
 }
 
+/* Build a minimal DNS A-record response echoing the 1-label "peer"
+   question from a query packet. */
+
+static ulong
+test_craft_dns_reply( uchar *       out,
+                      uchar const * query,
+                      ushort        flags,
+                      ushort        ancount,
+                      uint          ip4_addr ) {
+  ulong i = 0UL;
+  out[ i++ ] = query[ 0 ]; out[ i++ ] = query[ 1 ];             /* id */
+  out[ i++ ] = (uchar)(flags>>8); out[ i++ ] = (uchar)flags;    /* flags */
+  out[ i++ ] = 0; out[ i++ ] = 1;                               /* qdcount */
+  out[ i++ ] = (uchar)(ancount>>8); out[ i++ ] = (uchar)ancount;/* ancount */
+  out[ i++ ] = 0; out[ i++ ] = 0;                               /* nscount */
+  out[ i++ ] = 0; out[ i++ ] = 0;                               /* arcount */
+  memcpy( out+i, query+12UL, 10UL ); i += 10UL;                 /* \x04peer\x00 + A + IN */
+  if( ancount ) {
+    out[ i++ ] = 0xc0; out[ i++ ] = 0x0c;                       /* name ptr */
+    out[ i++ ] = 0; out[ i++ ] = 1;                             /* type A */
+    out[ i++ ] = 0; out[ i++ ] = 1;                             /* class IN */
+    out[ i++ ] = 0; out[ i++ ] = 0; out[ i++ ] = 0; out[ i++ ] = 60; /* ttl */
+    out[ i++ ] = 0; out[ i++ ] = 4;                             /* rdlength */
+    memcpy( out+i, &ip4_addr, 4UL ); i += 4UL;
+  }
+  return i;
+}
+
+static void
+test_async_dns_nonblocking( void ) {
+  FD_LOG_NOTICE(( "TEST async DNS non-blocking" ));
+
+  /* Loopback TCP listener so connect() has a real target */
+  int listen_fd = socket( AF_INET, SOCK_STREAM|SOCK_CLOEXEC, 0 );
+  FD_TEST( listen_fd>=0 );
+  struct sockaddr_in listen_sa = { .sin_family = AF_INET, .sin_addr = { .s_addr = FD_IP4_ADDR( 127, 0, 0, 1 ) } };
+  FD_TEST( !bind( listen_fd, fd_type_pun( &listen_sa ), sizeof(listen_sa) ) );
+  FD_TEST( !listen( listen_fd, 4 ) );
+  socklen_t listen_sa_len = sizeof(listen_sa);
+  FD_TEST( !getsockname( listen_fd, fd_type_pun( &listen_sa ), &listen_sa_len ) );
+  ushort listen_port = fd_ushort_bswap( listen_sa.sin_port );
+
+  /* Loopback mock UDP nameserver */
+  int ns_fd = socket( AF_INET, SOCK_DGRAM|SOCK_CLOEXEC, 0 );
+  FD_TEST( ns_fd>=0 );
+  struct sockaddr_in ns_sa = { .sin_family = AF_INET, .sin_addr = { .s_addr = FD_IP4_ADDR( 127, 0, 0, 1 ) } };
+  FD_TEST( !bind( ns_fd, fd_type_pun( &ns_sa ), sizeof(ns_sa) ) );
+  socklen_t ns_sa_len = sizeof(ns_sa);
+  FD_TEST( !getsockname( ns_fd, fd_type_pun( &ns_sa ), &ns_sa_len ) );
+
+  int    saved_resolv_fd = fd_etc_resolv_conf_fd;
+  int    saved_hosts_fd  = fd_etc_hosts_fd;
+  ushort saved_ns_port   = fd_adns_ns_port;
+
+  int resolv_fd = memfd_create( "test_bundle_resolv", 0 );
+  FD_TEST( resolv_fd>=0 );
+  char const * resolv_cfg = "nameserver 127.0.0.1\noptions attempts:1\n";
+  FD_TEST( (long)strlen( resolv_cfg )==write( resolv_fd, resolv_cfg, strlen( resolv_cfg ) ) );
+  int hosts_fd = memfd_create( "test_bundle_hosts", 0 );
+  FD_TEST( hosts_fd>=0 );
+
+  fd_etc_resolv_conf_fd = resolv_fd;
+  fd_etc_hosts_fd       = hosts_fd;
+  fd_adns_ns_port       = fd_ushort_bswap( ns_sa.sin_port );
+
+  test_bundle_env_t env[1];
+  test_bundle_env_create( env, wksp );
+  fd_bundle_tile_t * state = env->state;
+  fd_bundle_sock_t * sock  = &state->jito->grpc.sock;
+  state->so_rcvbuf = 65536;
+
+  strcpy( sock->server_fqdn, "peer" );
+  sock->server_fqdn_len = 4UL;
+  sock->server_tcp_port = listen_port;
+  g_clock = (long)10e9;
+
+  /* 1. Stepping queues async DNS without blocking; next step transmits query */
+  int charge_busy = 0;
+  fd_bundle_tile_step( state, &charge_busy );
+  FD_TEST( charge_busy==1 );
+  FD_TEST( sock->fd==-1 );
+  FD_TEST( sock->resolved==0 && sock->dns_req_id!=0UL );
+  FD_TEST( fd_bundle_grpc_next_deadline( &state->jito->grpc, g_clock )==LONG_MAX );
+  FD_TEST( fd_bundle_tile_next_deadline( state, g_clock )==0L );
+
+  fd_bundle_tile_step( state, &charge_busy );
+  FD_TEST( fd_bundle_tile_next_deadline( state, g_clock )>g_clock &&
+           fd_bundle_tile_next_deadline( state, g_clock )<LONG_MAX );
+
+  uchar query[ 512 ];
+  struct sockaddr_in cli_sa;
+  socklen_t cli_sa_len = sizeof(cli_sa);
+  long qlen = recvfrom( ns_fd, query, sizeof(query), MSG_DONTWAIT, fd_type_pun( &cli_sa ), &cli_sa_len );
+  FD_TEST( qlen>=22L );
+
+  /* 2. Resetting while DNS is in flight ignores the stale reply */
+  fd_bundle_client_reset( state->jito );
+  FD_TEST( sock->resolved==0 && sock->dns_req_id==0UL );
+  sock->backoff_until = g_clock + (long)60e9; /* keep idle after reset */
+
+  uchar reply[ 512 ];
+  ulong rsz = test_craft_dns_reply( reply, query, 0x8180, 1, FD_IP4_ADDR( 127, 0, 0, 1 ) );
+  FD_TEST( rsz==(ulong)sendto( ns_fd, reply, rsz, 0, fd_type_pun( &cli_sa ), cli_sa_len ) );
+  charge_busy = 0;
+  fd_bundle_tile_step( state, &charge_busy );
+  FD_TEST( sock->fd==-1 && sock->dns_req_id==0UL && sock->resolved==0 );
+  FD_TEST( sock->server_ip4_addr==0U );
+
+  /* 3. Valid async DNS reply completes and dials TCP in the same step */
+  sock->backoff_until = 0L;
+  charge_busy = 0;
+  fd_bundle_tile_step( state, &charge_busy );
+  FD_TEST( sock->dns_req_id!=0UL && sock->fd==-1 );
+  fd_bundle_tile_step( state, &charge_busy );
+  cli_sa_len = sizeof(cli_sa);
+  qlen = recvfrom( ns_fd, query, sizeof(query), MSG_DONTWAIT, fd_type_pun( &cli_sa ), &cli_sa_len );
+  FD_TEST( qlen>=22L );
+
+  rsz = test_craft_dns_reply( reply, query, 0x8180, 1, FD_IP4_ADDR( 127, 0, 0, 1 ) );
+  FD_TEST( rsz==(ulong)sendto( ns_fd, reply, rsz, 0, fd_type_pun( &cli_sa ), cli_sa_len ) );
+  charge_busy = 0;
+  fd_bundle_tile_step( state, &charge_busy );
+  FD_TEST( charge_busy==1 );
+  FD_TEST( sock->dns_req_id==0UL && sock->resolved==0 );
+  FD_TEST( sock->server_ip4_addr==FD_IP4_ADDR( 127, 0, 0, 1 ) );
+  FD_TEST( sock->fd>=0 );
+
+  /* 4. NXDOMAIN triggers backoff and increments transport_fail_cnt */
+  fd_bundle_client_reset( state->jito );
+  sock->backoff_until = 0L;
+  ulong fail_before = state->metrics.transport_fail_cnt;
+  fd_bundle_tile_step( state, &charge_busy );
+  FD_TEST( sock->dns_req_id!=0UL );
+  fd_bundle_tile_step( state, &charge_busy );
+  cli_sa_len = sizeof(cli_sa);
+  qlen = recvfrom( ns_fd, query, sizeof(query), MSG_DONTWAIT, fd_type_pun( &cli_sa ), &cli_sa_len );
+  FD_TEST( qlen>=22L );
+
+  rsz = test_craft_dns_reply( reply, query, 0x8183, 0, 0U );
+  FD_TEST( rsz==(ulong)sendto( ns_fd, reply, rsz, 0, fd_type_pun( &cli_sa ), cli_sa_len ) );
+  fd_bundle_tile_step( state, &charge_busy );
+  FD_TEST( sock->dns_req_id==0UL && sock->resolved==0 && sock->fd==-1 );
+  FD_TEST( state->metrics.transport_fail_cnt==fail_before+1UL );
+  FD_TEST( sock->backoff_until>=g_clock );
+
+  /* 5. IPv4 literal fast path dials TCP immediately without querying DNS */
+  strcpy( sock->server_fqdn, "127.0.0.1" );
+  sock->server_fqdn_len = 9UL;
+  sock->backoff_until   = 0L;
+  sock->server_ip4_addr = 0U;
+  fd_bundle_tile_step( state, &charge_busy );
+  FD_TEST( sock->dns_req_id==0UL && sock->resolved==0 );
+  FD_TEST( sock->server_ip4_addr==FD_IP4_ADDR( 127, 0, 0, 1 ) );
+  FD_TEST( sock->fd>=0 );
+  FD_TEST( -1==recvfrom( ns_fd, query, sizeof(query), MSG_DONTWAIT, NULL, NULL ) && errno==EAGAIN );
+
+  fd_bundle_client_reset( state->jito );
+  FD_TEST( 0==close( ns_fd ) );
+  FD_TEST( 0==close( listen_fd ) );
+  FD_TEST( 0==close( resolv_fd ) );
+  FD_TEST( 0==close( hosts_fd ) );
+  fd_etc_resolv_conf_fd = saved_resolv_fd;
+  fd_etc_hosts_fd       = saved_hosts_fd;
+  fd_adns_ns_port       = saved_ns_port;
+
+  test_bundle_env_destroy( env );
+  g_clock = 1L;
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -516,6 +688,7 @@ main( int     argc,
   test_saturating_sub();
   test_tls_keylog();
   test_bundle_keyswitch();
+  test_async_dns_nonblocking();
 
   fd_wksp_usage_t wksp_usage;
   FD_TEST( fd_wksp_usage( wksp, NULL, 0UL, &wksp_usage ) );

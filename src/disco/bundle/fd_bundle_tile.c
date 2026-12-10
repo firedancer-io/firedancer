@@ -41,7 +41,7 @@ FD_STATIC_ASSERT( FD_BUNDLE_STATE_SLEEPING==FD_METRICS_ENUM_BUNDLE_CONN_STATE_V_
 FD_FN_CONST static ulong
 scratch_align( void ) {
   return fd_ulong_max( fd_ulong_max( alignof(fd_bundle_tile_t), alignof(fd_bundle_client_t) ),
-                       fd_grpc_client_align() );
+                       fd_ulong_max( fd_grpc_client_align(),    fd_adns_align() ) );
 }
 
 FD_FN_CONST static ulong
@@ -50,6 +50,7 @@ scratch_footprint( fd_topo_tile_t const * tile ) {
   l = FD_LAYOUT_APPEND( l, alignof(fd_bundle_tile_t),   sizeof(fd_bundle_tile_t)                        );
   l = FD_LAYOUT_APPEND( l, alignof(fd_bundle_client_t), sizeof(fd_bundle_client_t)                      );
   l = FD_LAYOUT_APPEND( l, fd_grpc_client_align(),      fd_grpc_client_footprint( tile->bundle.buf_sz ) );
+  l = FD_LAYOUT_APPEND( l, fd_adns_align(),             fd_adns_footprint( FD_BUNDLE_DNS_REQ_MAX )      );
   return FD_LAYOUT_FINI( l, scratch_align() );
 }
 
@@ -100,7 +101,20 @@ fd_bundle_tile_status( fd_bundle_tile_t const * ctx ) {
 static long
 fd_bundle_tile_next_deadline( fd_bundle_tile_t const * ctx,
                               long                     now ) {
-  return fd_bundle_client_next_deadline( ctx->jito, now );
+  return fd_long_min( fd_bundle_client_next_deadline( ctx->jito, now ),
+                      fd_adns_next_deadline( ctx->adns ) );
+}
+
+static void
+fd_bundle_tile_poll_dns( fd_bundle_tile_t * ctx,
+                         int *              charge_busy ) {
+  long now = fd_bundle_now( ctx );
+  fd_adns_result_t res[1];
+  while( fd_adns_advance( ctx->adns, now, res ) ) {
+    ctx->dns_inflight--;
+    *charge_busy = 1;
+    fd_bundle_sock_on_dns( &ctx->jito->grpc.sock, ctx, res );
+  }
 }
 
 static void
@@ -124,6 +138,9 @@ fd_bundle_tile_log_status( fd_bundle_tile_t * ctx ) {
 static void
 fd_bundle_tile_step( fd_bundle_tile_t * ctx,
                      int *              charge_busy ) {
+  if( FD_UNLIKELY( ctx->dns_inflight ) ) {
+    fd_bundle_tile_poll_dns( ctx, charge_busy );
+  }
   fd_bundle_client_step( ctx->jito, charge_busy );
   fd_bundle_tile_log_status( ctx );
 }
@@ -293,16 +310,21 @@ before_credit( fd_bundle_tile_t *  ctx,
 
   if( FD_UNLIKELY( ctx->halt_signing || ctx->sleep_mode ) ) {
     fd_bundle_sock_t * sock = &ctx->jito->grpc.sock;
-    if( ctx->sleep_mode && sock->fd>=0 ) {
+    if( ctx->sleep_mode && (sock->fd>=0 || sock->dns_req_id || sock->resolved) ) {
       fd_bundle_client_reset( ctx->jito );
       /* Override backoff so we don't treat this as an error */
       sock->backoff_until = 0;
       sock->backoff_iter  = 0;
     }
     /* The socket is closed so any wake (even one that raced the close)
-       is stale: drain it or the stem never parks, and rearm so the next
-       connection can wake us. */
+       is stale: drain it (including any late DNS replies on the shared
+       level-triggered UDP socket) or the stem never parks, and rearm
+       so the next connection can wake us. */
     if( FD_UNLIKELY( fd_fseq_query( ctx->waker_fseq )==1UL ) ) {
+      fd_adns_result_t res[1];
+      while( fd_adns_advance( ctx->adns, fd_bundle_now( ctx ), res ) ) {
+        ctx->dns_inflight--;
+      }
       fd_fseq_update( ctx->waker_fseq, 0UL );
       fd_waker_client_rearm( ctx->waker_client_idx );
     }
@@ -315,6 +337,9 @@ before_credit( fd_bundle_tile_t *  ctx,
     if( FD_LIKELY( fired ) ) fd_fseq_update( ctx->waker_fseq, 0UL );
     int busy = 0;
     fd_bundle_tile_step( ctx, &busy );
+    /* Drain any late duplicate DNS reply on the shared level-triggered
+       UDP socket if an epoll wake produced no client work. */
+    if( FD_UNLIKELY( fired && !busy && !ctx->dns_inflight ) ) fd_bundle_tile_poll_dns( ctx, &busy );
     if( FD_LIKELY( fired ) ) fd_waker_client_rearm( ctx->waker_client_idx );
     *charge_busy = busy;
     /* A step that made progress may have more buffered work: re-step
@@ -485,6 +510,7 @@ privileged_init( fd_topo_t const *      topo,
   fd_bundle_tile_t *   ctx      = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_bundle_tile_t),   sizeof(fd_bundle_tile_t)                        );
   fd_bundle_client_t * jito     = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_bundle_client_t), sizeof(fd_bundle_client_t)                      );
   void *               grpc_mem = FD_SCRATCH_ALLOC_APPEND( l, fd_grpc_client_align(),      fd_grpc_client_footprint( tile->bundle.buf_sz ) );
+  void *               adns_mem = FD_SCRATCH_ALLOC_APPEND( l, fd_adns_align(),             fd_adns_footprint( FD_BUNDLE_DNS_REQ_MAX )      );
 
   ulong scratch_top = FD_SCRATCH_ALLOC_FINI( l, scratch_align() );
   if( FD_UNLIKELY( scratch_top > (ulong)scratch + scratch_footprint( tile ) ) )
@@ -493,6 +519,7 @@ privileged_init( fd_topo_t const *      topo,
   memset( ctx,  0, sizeof(fd_bundle_tile_t)   );
   memset( jito, 0, sizeof(fd_bundle_client_t) );
   ctx->jito             = jito;
+  ctx->adns_mem         = adns_mem;
   ctx->grpc_buf_max     = tile->bundle.buf_sz;
   ctx->waker_client_idx = tile->waker_client_idx;
 
@@ -595,6 +622,9 @@ unprivileged_init( fd_topo_t const *      topo,
   FD_TEST( ctx->waker_client_idx!=ULONG_MAX );
   ctx->waker_fseq = fd_fseq_join( fd_topo_obj_laddr( topo, tile->waker_fseq_obj_id ) );
   FD_TEST( ctx->waker_fseq );
+
+  ctx->adns = fd_adns_join( fd_adns_new( ctx->adns_mem, FD_BUNDLE_DNS_REQ_MAX, FD_WAKER_INNER_FD( ctx->waker_client_idx ) ) );
+  FD_TEST( ctx->adns );
 
   ulong verify_out_idx = fd_topo_find_tile_out_link( topo, tile, "bundle_verif", tile->kind_id );
   if( FD_UNLIKELY( verify_out_idx==ULONG_MAX ) ) FD_LOG_ERR(( "Missing bundle_verif link" ));

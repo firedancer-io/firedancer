@@ -10,6 +10,7 @@
 #include "../keyguard/fd_keyguard_client.h"
 #include "../../waltz/grpc/fd_grpc_client.h"
 #include "../../waltz/http/fd_url.h"
+#include "../../waltz/resolv/fd_adns.h"
 #include "../../waltz/resolv/fd_netdb.h"
 #include "../../waltz/fd_rtt_est.h"
 #include "../../util/hist/fd_histf.h"
@@ -20,6 +21,8 @@
 #include "../../ballet/pb/fd_pb_tokenize.h"
 #include "../../ballet/x509/fd_x509_ca_store.h"
 #include "../../ballet/x509/fd_x509_verify.h"
+
+#define FD_BUNDLE_DNS_REQ_MAX (16UL)
 
 struct fd_bundle_out_ctx {
   ulong       idx;
@@ -71,11 +74,13 @@ struct fd_bundle_sock {
   uint   server_ip4_addr; /* last DNS lookup result */
 
   /* TCP socket */
-  int  fd;
-  uint connected       : 1;
-  uint in_epoll        : 1;
-  uint epoll_out_armed : 1;
-  long conn_deadline;
+  int   fd;
+  uint  connected       : 1;
+  uint  in_epoll        : 1;
+  uint  epoll_out_armed : 1;
+  uint  resolved        : 1;
+  ulong dns_req_id;
+  long  conn_deadline;
 
   /* Error backoff */
   uint backoff_iter;
@@ -139,6 +144,10 @@ struct fd_bundle_tile {
 
   /* Resolver */
   fd_netdb_fds_t netdb_fds[1];
+  void *         adns_mem;
+  fd_adns_t *    adns;
+  ulong          dns_seq;
+  ulong          dns_inflight;
 
   /* Shared transport config */
   int   so_rcvbuf;
@@ -194,20 +203,31 @@ struct fd_bundle_tile {
 };
 typedef struct fd_bundle_tile fd_bundle_tile_t;
 
-/* Define 'request_ctx' IDs to identify different types of gRPC calls */
-
 #define FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets       4
 #define FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles       5
 #define FD_BUNDLE_CLIENT_REQ_Bundle_GetBlockBuilderFeeInfo 6
 
 FD_PROTOTYPES_BEGIN
 
-/* fd_bundle_now returns wallclock nanoseconds from the tile's
-   fd_clock.  Backed by a weak symbol, allowing tests to override the
-   clock source. */
-
 long
 fd_bundle_now( fd_bundle_tile_t const * ctx );
+
+/* fd_bundle_tile_dns_start starts a non-blocking IPv4 DNS lookup for
+   host.  Returns a non-zero request ID, or 0 on error. */
+
+ulong
+fd_bundle_tile_dns_start( fd_bundle_tile_t * ctx,
+                          char const *       host );
+
+/* fd_bundle_sock_on_dns saves the resolved IP for sock, or sets a retry
+   wait if the lookup failed. */
+
+void
+fd_bundle_sock_on_dns( fd_bundle_sock_t *       sock,
+                       fd_bundle_tile_t *       ctx,
+                       fd_adns_result_t const * res );
+
+/* fd_bundle_sock_backoff sets a random wait time before retrying. */
 
 void
 fd_bundle_sock_backoff( fd_bundle_sock_t * sock,
@@ -240,7 +260,9 @@ int
 fd_bundle_grpc_flush( fd_bundle_grpc_t * grpc );
 
 /* fd_bundle_grpc_next_deadline returns the next time (ns)
-   fd_bundle_grpc_io needs to wake up. */
+   fd_bundle_grpc_io needs to wake up.  Returns LONG_MAX while DNS is
+   pending (callers combine with fd_adns_next_deadline) and now once
+   resolved. */
 
 long
 fd_bundle_grpc_next_deadline( fd_bundle_grpc_t const * grpc,
@@ -325,10 +347,12 @@ fd_bundle_client_step( fd_bundle_client_t * client,
 /* fd_bundle_client_next_deadline returns when fd_bundle_client_step
    next needs to run absent any fd event.  While TCP is connecting,
    returns the connection setup deadline; while disconnected, returns
-   the reconnect time (at least now).  Once connected, considers gRPC
-   deadlines, keepalive, builder info expiry and connection setup.
-   Returns now if decrypted bytes are buffered in the native TLS/gRPC
-   client and TLS TX is not blocked; blocked TX waits for EPOLLOUT. */
+   LONG_MAX if DNS is pending (callers advance fd_adns and combine with
+   fd_adns_next_deadline), now once resolved, or the reconnect time (at
+   least now).  Once connected, considers gRPC deadlines, keepalive,
+   builder info expiry and connection setup.  Returns now if decrypted
+   bytes are buffered in the native TLS/gRPC client and TLS TX is not
+   blocked; blocked TX waits for EPOLLOUT. */
 
 long
 fd_bundle_client_next_deadline( fd_bundle_client_t const * client,
