@@ -1068,9 +1068,7 @@ FD_UNIT_TEST( execrp_deferred_while_loading ) {
   fd_pubkey_t fee_payer = { .ul = { 0x1111UL } };
   fd_pubkey_t recipient = { .ul = { 0x2222UL } };
   fd_pubkey_t unseen    = { .ul = { 0x3333UL } };
-  fd_blockhash_info_t * blockhash_info = (fd_blockhash_info_t *)fd_blockhashes_peek_last( &bank->f.block_hash_queue );
-  FD_TEST( blockhash_info );
-  blockhash_info->lamports_per_signature = 5000UL;
+  test_bank_set_last_fee( env, bank, 5000UL );
   test_fund_account( env, &fee_payer, 1000000000UL );
   test_fund_account( env, &recipient, 1UL );
 
@@ -1117,9 +1115,7 @@ FD_UNIT_TEST( execrp_missing_alt_while_loading ) {
   fd_pubkey_t dead_alt   = { .ul = { 0xA2A2UL } };
   fd_pubkey_t unseen_alt = { .ul = { 0xA3A3UL } };
   fd_pubkey_t alt_addrs[ 3 ] = { { .ul = { 0xA4A4UL } }, { .ul = { 0xA5A5UL } }, { .ul = { 0xA6A6UL } } };
-  fd_blockhash_info_t * blockhash_info = (fd_blockhash_info_t *)fd_blockhashes_peek_last( &bank->f.block_hash_queue );
-  FD_TEST( blockhash_info );
-  blockhash_info->lamports_per_signature = 5000UL;
+  test_bank_set_last_fee( env, bank, 5000UL );
   test_fund_account( env, &fee_payer, 1000000000UL );
   test_put_account( env, bank->parent_accdb_fork_id, &dead_alt, &fd_solana_system_program_id, 0UL, 0, NULL, 0UL );
 
@@ -1150,9 +1146,7 @@ FD_UNIT_TEST( execrp_deferred_before_fee_check ) {
 
   fd_pubkey_t fee_payer = { .ul = { 0xC1C1UL } };
   fd_pubkey_t unseen    = { .ul = { 0xC2C2UL } };
-  fd_blockhash_info_t * blockhash_info = (fd_blockhash_info_t *)fd_blockhashes_peek_last( &bank->f.block_hash_queue );
-  FD_TEST( blockhash_info );
-  blockhash_info->lamports_per_signature = 5000UL;
+  test_bank_set_last_fee( env, bank, 5000UL );
   test_fund_account( env, &fee_payer, 100UL );
 
   fd_accdb_snapshot_load_begin( env->execrp->accdb );
@@ -1209,9 +1203,7 @@ FD_UNIT_TEST( execrp_alt_lands_at_probe_while_loading ) {
   fd_pubkey_t fee_payer = { .ul = { 0xD1D1UL } };
   fd_pubkey_t late_alt  = { .ul = { 0xD2D2UL } };
   fd_pubkey_t alt_addrs[ 3 ] = { { .ul = { 0xD3D3UL } }, { .ul = { 0xD4D4UL } }, { .ul = { 0xD5D5UL } } };
-  fd_blockhash_info_t * blockhash_info = (fd_blockhash_info_t *)fd_blockhashes_peek_last( &bank->f.block_hash_queue );
-  FD_TEST( blockhash_info );
-  blockhash_info->lamports_per_signature = 5000UL;
+  test_bank_set_last_fee( env, bank, 5000UL );
   test_fund_account( env, &fee_payer, 1000000000UL );
   for( ulong i=0UL; i<3UL; i++ ) test_fund_account( env, &alt_addrs[ i ], 1000000000UL );
 
