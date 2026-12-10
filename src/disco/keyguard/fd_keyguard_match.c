@@ -430,6 +430,17 @@ fd_keyguard_payload_matches_bam( uchar const * data,
   return 1;
 }
 
+/* Gravity relay login: prefix (8B), identity (32B), challenge (32B) */
+
+FD_FN_PURE static int
+fd_keyguard_payload_matches_gravity( uchar const * data,
+                                     ulong         sz,
+                                     int           sign_type ) {
+  if( sign_type!=FD_KEYGUARD_SIGN_TYPE_ED25519 ) return 0;
+  if( sz!=FD_KEYGUARD_GRAVITY_AUTH_SZ          ) return 0;
+  return fd_memeq( data, FD_KEYGUARD_GRAVITY_AUTH_PREFIX, FD_KEYGUARD_GRAVITY_AUTH_PREFIX_SZ );
+}
+
 FD_FN_PURE ulong
 fd_keyguard_payload_match( uchar const * data,
                            ulong         sz,
@@ -450,5 +461,6 @@ fd_keyguard_payload_match( uchar const * data,
   res |= fd_ulong_if( fd_keyguard_payload_matches_vote_history( data, sz, sign_type ), FD_KEYGUARD_PAYLOAD_VOTE_HISTORY, 0 );
   res |= fd_ulong_if( fd_keyguard_payload_matches_failov      ( data, sz, sign_type ), FD_KEYGUARD_PAYLOAD_FAILOV,       0 );
   res |= fd_ulong_if( fd_keyguard_payload_matches_bam         ( data, sz, sign_type ), FD_KEYGUARD_PAYLOAD_BAM,          0 );
+  res |= fd_ulong_if( fd_keyguard_payload_matches_gravity     ( data, sz, sign_type ), FD_KEYGUARD_PAYLOAD_GRAVITY,      0 );
   return res;
 }

@@ -1,10 +1,12 @@
 #include "test_bundle_common.c"
+#include "fd_gravity_wire.h"
 #include "../pack/fd_pack.h"
 #include "../../flamenco/runtime/fd_runtime_err.h"
 #include "../../ballet/base58/fd_base58.h"
 #include "../../ballet/pb/fd_pb_encode.h"
 #include "../../util/tmpl/fd_unit_test.c"
 
+#include <errno.h>
 #include <sys/socket.h>
 
 FD_IMPORT_BINARY( test_bundle_response, "src/disco/bundle/test_bundle_response.binpb" );
@@ -1829,6 +1831,261 @@ FD_UNIT_TEST( bam_result_backpressure ) {
   test_bundle_env_destroy( env );
 }
 
+static void
+test_gravity_send_frame( int           fd,
+                         uchar const * payload,
+                         ulong         payload_sz ) {
+  uchar hdr[ FD_GRAVITY_WIRE_FRAME_HDR_SZ ];
+  FD_STORE( uint,  hdr,     (uint)payload_sz );
+  FD_STORE( ulong, hdr+4UL, 12345UL          );
+  FD_TEST( (long)sizeof(hdr)==send( fd, hdr, sizeof(hdr), 0 ) );
+  FD_TEST( (long)payload_sz ==send( fd, payload, payload_sz, 0 ) );
+}
+
+static ulong
+test_gravity_recv_frame( int     fd,
+                         uchar * out,
+                         ulong   out_max ) {
+  uchar hdr[ FD_GRAVITY_WIRE_FRAME_HDR_SZ ];
+  FD_TEST( (long)sizeof(hdr)==recv( fd, hdr, sizeof(hdr), MSG_WAITALL ) );
+  ulong sz = (ulong)FD_LOAD( uint, hdr );
+  FD_TEST( sz<=out_max );
+  FD_TEST( (long)sz==recv( fd, out, sz, MSG_WAITALL ) );
+  return sz;
+}
+
+FD_UNIT_TEST( gravity_client_session ) {
+  test_bundle_env_t env[1];
+  test_bundle_env_create( env, wksp );
+  test_bundle_env_init_results( env, wksp );
+  fd_bundle_tile_t * state = env->state;
+
+  /* Jito supplies builder fee info */
+  state->jito->builder.avail      = 1;
+  state->jito->builder.commission = 5U;
+  fd_memset( state->jito->builder.pubkey, 0x33, 32UL );
+  fd_memset( state->identity_pubkey,      0x44, 32UL );
+
+  fd_gravity_client_t gravity[1];
+  fd_memset( gravity, 0, sizeof(gravity) );
+  gravity->ctx        = state;
+  gravity->ready_slot = ULONG_MAX;
+  gravity->raw_mem    = fd_wksp_alloc_laddr( wksp, 64UL, FD_BUNDLE_GRAVITY_RX_BUF_SZ + FD_BUNDLE_GRAVITY_TX_BUF_SZ, 1UL );
+  FD_TEST( gravity->raw_mem );
+
+  int sp[2] = { -1, -1 };
+  FD_TEST( 0==socketpair( AF_UNIX, SOCK_STREAM, 0, sp ) );
+  gravity->sock.fd        = sp[ 1 ];
+  gravity->sock.connected = 1;
+  state->gravity          = gravity;
+
+  /* 1. ClientHello sent immediately on connect */
+  int charge_busy = 0;
+  fd_gravity_client_step( gravity, &charge_busy );
+  FD_TEST( gravity->state==FD_BUNDLE_GRAVITY_STATE_AWAIT_HELLO );
+  uchar frame[ 512 ];
+  ulong fsz = test_gravity_recv_frame( sp[ 0 ], frame, sizeof(frame) );
+  FD_TEST( fsz==44UL && fd_memeq( frame, FD_GRAVITY_WIRE_MAGIC, 8UL ) &&
+           FD_LOAD( uint, frame+8UL )==FD_GRAVITY_WIRE_BOOT_CLIENT_HELLO &&
+           fd_memeq( frame+12UL, state->identity_pubkey, 32UL ) );
+
+  /* 2. Bootstrap accepted -> Handshake + Progress -> READY */
+  gravity->state          = FD_BUNDLE_GRAVITY_STATE_AWAIT_ACCEPT;
+  gravity->leader_pending = 1; /* one initial Progress even with a pending leader update */
+  uchar accepted[ 12 ];
+  fd_memcpy( accepted, FD_GRAVITY_WIRE_MAGIC, 8UL );
+  FD_STORE( uint, accepted+8UL, FD_GRAVITY_WIRE_BOOT_ACCEPTED );
+  FD_TEST( fd_bundle_tile_cr_reserve( state )==0UL );
+  test_gravity_send_frame( sp[ 0 ], accepted, sizeof(accepted) );
+  fd_gravity_client_step( gravity, &charge_busy );
+  FD_TEST( gravity->state==FD_BUNDLE_GRAVITY_STATE_READY );
+  FD_TEST( fd_gravity_client_status( gravity )==FD_BUNDLE_STATE_CONNECTED );
+  FD_TEST( fd_bundle_tile_cr_reserve( state )==state->stem->depths[ state->verify_out.idx ]/2UL );
+  fsz = test_gravity_recv_frame( sp[ 0 ], frame, sizeof(frame) ); FD_TEST( FD_LOAD( uint, frame )==FD_GRAVITY_WIRE_C2R_HANDSHAKE );
+  fsz = test_gravity_recv_frame( sp[ 0 ], frame, sizeof(frame) ); FD_TEST( FD_LOAD( uint, frame )==FD_GRAVITY_WIRE_C2R_PROGRESS  );
+  FD_TEST( -1==recv( sp[ 0 ], frame, sizeof(frame), MSG_DONTWAIT ) && errno==EAGAIN );
+
+  /* 2b. While Gravity is connected, Jito drops packets/bundles on
+         already-open subscriptions but still updates builder fee info. */
+  {
+    uchar pkt[ 64 ];
+    fd_pb_encoder_t enc[1]; fd_pb_encoder_init( enc, pkt, sizeof(pkt) );
+    FD_TEST( fd_pb_submsg_open( enc, 2U ) ); /* batch */
+    FD_TEST( fd_pb_submsg_open( enc, 1U ) ); /* packets */
+    FD_TEST( fd_pb_push_bytes( enc, 1U, "pkt0", 4UL ) );
+    FD_TEST( fd_pb_submsg_close( enc ) );
+    FD_TEST( fd_pb_submsg_close( enc ) );
+    fd_bundle_client_grpc_callbacks.rx_msg( state->jito, pkt, fd_pb_encoder_out_sz( enc ), FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets );
+    FD_TEST( published_txn_cnt( env )==0UL );
+
+    fd_pb_encoder_init( enc, pkt, sizeof(pkt) );
+    FD_TEST( fd_pb_submsg_open( enc, 1U ) ); /* bundles */
+    FD_TEST( fd_pb_submsg_open( enc, 2U ) ); /* bundle */
+    FD_TEST( fd_pb_submsg_open( enc, 2U ) ); /* packets */
+    FD_TEST( fd_pb_push_bytes( enc, 1U, "bnd0", 4UL ) );
+    FD_TEST( fd_pb_submsg_close( enc ) );
+    FD_TEST( fd_pb_submsg_close( enc ) );
+    FD_TEST( fd_pb_submsg_close( enc ) );
+    fd_bundle_client_grpc_callbacks.rx_msg( state->jito, pkt, fd_pb_encoder_out_sz( enc ), FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles );
+    FD_TEST( published_txn_cnt( env )==0UL );
+
+    fd_pb_encoder_init( enc, pkt, sizeof(pkt) );
+    FD_TEST( fd_pb_push_cstr( enc, 1U, "11111111111111111111111111111112" ) );
+    FD_TEST( fd_pb_push_uint64( enc, 2U, 7UL ) );
+    fd_bundle_client_grpc_callbacks.rx_msg( state->jito, pkt, fd_pb_encoder_out_sz( enc ), FD_BUNDLE_CLIENT_REQ_Bundle_GetBlockBuilderFeeInfo );
+    FD_TEST( state->jito->builder.avail && state->jito->builder.commission==7U );
+    state->jito->builder.commission = 5U;
+  }
+
+  /* 3. Ping -> Pong */
+  uchar ping[ 12 ]; FD_STORE( uint, ping, FD_GRAVITY_WIRE_R2C_PING ); FD_STORE( ulong, ping+4UL, 999UL );
+  test_gravity_send_frame( sp[ 0 ], ping, sizeof(ping) );
+  fd_gravity_client_step( gravity, &charge_busy );
+  fsz = test_gravity_recv_frame( sp[ 0 ], frame, sizeof(frame) );
+  FD_TEST( fsz==12UL && FD_LOAD( uint, frame )==FD_GRAVITY_WIRE_C2R_PONG && FD_LOAD( ulong, frame+4UL )==999UL );
+
+  /* 4. TPU address (port - 6) & ShredReceivers */
+  uchar tpu_msg[ 16 ];
+  FD_STORE( uint, tpu_msg, FD_GRAVITY_WIRE_R2C_TPU_ADDRESS );
+  tpu_msg[ 4 ] = 1U; FD_STORE( uint, tpu_msg+5UL, 0U ); /* Some(V4) */
+  tpu_msg[ 9 ] = 10; tpu_msg[ 10 ] = 2; tpu_msg[ 11 ] = 3; tpu_msg[ 12 ] = 4;
+  FD_STORE( ushort, tpu_msg+13UL, 8009U );
+  test_gravity_send_frame( sp[ 0 ], tpu_msg, 15UL );
+  uchar sh_msg[ 32 ];
+  FD_STORE( uint,  sh_msg,      FD_GRAVITY_WIRE_R2C_SHRED_RECV );
+  FD_STORE( ulong, sh_msg+4UL,  1UL );
+  FD_STORE( uint,  sh_msg+12UL, 0U ); /* V4 */
+  sh_msg[ 16 ] = 10; sh_msg[ 17 ] = 9; sh_msg[ 18 ] = 8; sh_msg[ 19 ] = 7;
+  FD_STORE( ushort, sh_msg+20UL, 20001U );
+  test_gravity_send_frame( sp[ 0 ], sh_msg, 22UL );
+  fd_gravity_client_step( gravity, &charge_busy );
+  FD_TEST( gravity->tpu.port==8003U && gravity->shreds.cnt==1UL && gravity->shreds.port[ 0 ]==20001U );
+
+  /* Port <= 6 cannot subtract 6 to form a valid UDP port and must be ignored. */
+  FD_STORE( ushort, tpu_msg+13UL, 6U );
+  test_gravity_send_frame( sp[ 0 ], tpu_msg, 15UL );
+  fd_gravity_client_step( gravity, &charge_busy );
+  FD_TEST( gravity->tpu.port==8003U );
+
+  /* 5. Graph with 1 loose txn + 1 2-txn bundle -> published in order with Jito builder info */
+  *state->leader_state = (fd_pack_leader_state_t){ .slot = 500UL, .slot_start_ns = g_clock, .slot_end_ns = g_clock + (long)4e8 };
+  uchar uuid[ 16 ] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
+  uchar bid [ 32 ]; fd_memset( bid, 0xAB, 32UL );
+  uchar tx_loose[ 80 ] = { 1 }; fd_memset( tx_loose+1UL, 0x11, 64UL );
+  uchar tx_b0   [ 80 ] = { 1 }; fd_memset( tx_b0   +1UL, 0x22, 64UL );
+  uchar tx_b1   [ 80 ] = { 1 }; fd_memset( tx_b1   +1UL, 0x33, 64UL );
+
+  uchar gbuf[ 1024 ]; uchar * p = gbuf;
+  FD_STORE( uint,  p, FD_GRAVITY_WIRE_R2C_GRAPH ); p += 4UL;
+  FD_STORE( ulong, p, 500UL );                     p += 8UL; /* slot */
+  FD_STORE( uint,  p, 0U );                        p += 4UL; /* index_in_slot */
+  fd_memcpy( p, uuid, 16UL );                      p += 16UL;
+  FD_STORE( ulong, p, 3UL );                       p += 8UL; /* row_offsets len */
+  FD_STORE( uint,  p, 0U ); FD_STORE( uint, p+4UL, 0U ); FD_STORE( uint, p+8UL, 0U ); p += 12UL;
+  FD_STORE( ulong, p, 0UL );                       p += 8UL; /* edge_cnt */
+  FD_STORE( ulong, p, 2UL );                       p += 8UL; /* node_cnt */
+  FD_STORE( uint,  p, 0U ); p += 4UL; fd_memcpy( p, tx_loose+1UL, 16UL ); p += 16UL; FD_STORE( uint, p, 0U ); p += 4UL;
+  FD_STORE( uint,  p, 1U ); p += 4UL; fd_memcpy( p, bid,          32UL ); p += 32UL; FD_STORE( uint, p, 1U ); p += 4UL;
+  FD_STORE( ulong, p, 1UL ); p += 8UL; /* 1 loose tx */
+  FD_STORE( ulong, p, sizeof(tx_loose) ); p += 8UL; fd_memcpy( p, tx_loose, sizeof(tx_loose) ); p += sizeof(tx_loose);
+  FD_STORE( ulong, p, 1UL ); p += 8UL; /* 1 bundle */
+  fd_memcpy( p, bid, 32UL ); p += 32UL;
+  FD_STORE( ulong, p, 2UL ); p += 8UL;
+  FD_STORE( ulong, p, sizeof(tx_b0) ); p += 8UL; fd_memcpy( p, tx_b0, sizeof(tx_b0) ); p += sizeof(tx_b0);
+  FD_STORE( ulong, p, sizeof(tx_b1) ); p += 8UL; fd_memcpy( p, tx_b1, sizeof(tx_b1) ); p += sizeof(tx_b1);
+  test_gravity_send_frame( sp[ 0 ], gbuf, (ulong)(p - gbuf) );
+  fd_gravity_client_step( gravity, &charge_busy );
+
+  FD_TEST( published_txn_cnt( env )==3UL );
+  fd_txn_m_t const * m0 = published_txn( env, 0UL, NULL );
+  fd_txn_m_t const * m1 = published_txn( env, 1UL, NULL );
+  fd_txn_m_t const * m2 = published_txn( env, 2UL, NULL );
+  FD_TEST( m0->block_engine.min_slot==500UL && m0->block_engine.max_slot==500UL && !m0->block_engine.atomic && m0->block_engine.commission==5U );
+  FD_TEST( fd_memeq( m0->block_engine.commission_pubkey, state->jito->builder.pubkey, 32UL ) );
+  FD_TEST( m1->block_engine.min_slot==500UL && m1->block_engine.max_slot==500UL &&  m1->block_engine.atomic && m1->block_engine.bundle_txn_cnt==2UL );
+  FD_TEST( m2->block_engine.bundle_id==m1->block_engine.bundle_id );
+
+  /* Retry the same signed transactions in a new graph before the old
+     graph receives any execution feedback. */
+  uchar retry_uuid[ 16 ] = { 2 };
+  fd_memcpy( gbuf+16UL, retry_uuid, sizeof(retry_uuid) );
+  test_gravity_send_frame( sp[ 0 ], gbuf, (ulong)(p-gbuf) );
+  fd_gravity_client_step( gravity, &charge_busy );
+  FD_TEST( published_txn_cnt( env )==6UL );
+  ulong retry_txn    = published_txn( env, 3UL, NULL )->block_engine.bundle_id;
+  ulong retry_bundle = published_txn( env, 4UL, NULL )->block_engine.bundle_id;
+  FD_TEST( retry_txn && retry_txn!=m0->block_engine.bundle_id );
+  FD_TEST( retry_bundle && retry_bundle!=m1->block_engine.bundle_id );
+  FD_TEST( retry_bundle==published_txn( env, 5UL, NULL )->block_engine.bundle_id );
+
+  /* Only the retry's graph UUID may appear on the wire. Complete the
+     bundle in reverse order, including a duplicate and an invalid index. */
+  fd_bundle_tile_txn_executed( state, retry_txn,    0U, FD_TXN_P_FLAGS_EXECUTE_SUCCESS, 12345U );
+  fd_bundle_tile_txn_executed( state, retry_bundle, 1U, (uint)(-FD_RUNTIME_TXN_ERR_BUNDLE_PEER)<<24, 0U );
+  fd_bundle_tile_txn_executed( state, retry_bundle, 1U, FD_TXN_P_FLAGS_EXECUTE_SUCCESS, 777U );
+  fd_bundle_tile_txn_executed( state, retry_bundle, UINT_MAX, FD_TXN_P_FLAGS_EXECUTE_SUCCESS, 888U );
+  fd_bundle_result_t * res = &state->results[ retry_bundle & (FD_BUNDLE_RESULT_MAX-1UL) ];
+  FD_TEST( res->executed==2U && !res->landed && res->txn_err[ 1 ]==FD_RUNTIME_TXN_ERR_BUNDLE_PEER );
+  fd_bundle_tile_txn_executed( state, retry_bundle, 0U, (uint)(-FD_RUNTIME_TXN_ERR_ACCOUNT_NOT_FOUND)<<24, 0U );
+  fd_gravity_client_step( gravity, &charge_busy );
+
+  fsz = test_gravity_recv_frame( sp[ 0 ], frame, sizeof(frame) );
+  FD_TEST( FD_LOAD( uint, frame )==FD_GRAVITY_WIRE_C2R_RESULT && FD_LOAD( ulong, frame+4UL )==500UL && fd_memeq( frame+12UL, retry_uuid, 16UL ) && FD_LOAD( uint, frame+28UL )==0U );
+  fsz = test_gravity_recv_frame( sp[ 0 ], frame, sizeof(frame) );
+  FD_TEST( FD_LOAD( uint, frame )==FD_GRAVITY_WIRE_C2R_RESULT && FD_LOAD( ulong, frame+4UL )==500UL && fd_memeq( frame+12UL, retry_uuid, 16UL ) && FD_LOAD( uint, frame+28UL )==1U );
+  FD_TEST( !state->results[ m0->block_engine.bundle_id & (FD_BUNDLE_RESULT_MAX-1UL) ].executed );
+  FD_TEST( !state->results[ m1->block_engine.bundle_id & (FD_BUNDLE_RESULT_MAX-1UL) ].executed );
+
+  /* 6. Graph iterator bounds & kind checks, plus result_dropped metrics. */
+  {
+    uchar bad_node[ 24 ] = {0};
+    FD_STORE( uint, bad_node, 2U ); /* invalid kind > 1 */
+    fd_gravity_wire_graph_t g = {
+      .nodes      = bad_node, .nodes_sz   = sizeof(bad_node),
+      .txs        = bad_node, .txs_sz     = 8UL,
+      .bundles    = bad_node, .bundles_sz = 40UL,
+    };
+    ulong         off = 0UL;
+    int           is_bundle = 0;
+    uchar const * ptr = NULL;
+    ulong         sz  = 0UL;
+    uchar const * txns[ FD_GRAVITY_WIRE_BUNDLE_TXN_MAX ];
+    ulong         szs [ FD_GRAVITY_WIRE_BUNDLE_TXN_MAX ];
+    FD_TEST( fd_gravity_wire_graph_node( &g, &off, &is_bundle, &ptr )==-1 );
+    off = g.nodes_sz + 1UL;
+    FD_TEST( fd_gravity_wire_graph_node( &g, &off, &is_bundle, &ptr )==-1 );
+    off = g.txs_sz + 1UL;
+    FD_TEST( fd_gravity_wire_graph_tx( &g, &off, &ptr, &sz )==-1 );
+    off = g.bundles_sz + 1UL;
+    FD_TEST( fd_gravity_wire_graph_bundle( &g, &off, &ptr, &sz, txns, szs )==-1 );
+
+    fd_bundle_result_t dummy = { .txn_cnt = 1U, .landed = 1U, .cus = { 10U }, .gravity = { .slot = 500UL } };
+    gravity->defer_reset = 1;
+    fd_gravity_client_report( gravity, &dummy );
+    FD_TEST( state->metrics.result_dropped[ FD_METRICS_ENUM_BUNDLE_RESULT_DROP_REASON_V_SESSION_RESET_IDX ]==1UL );
+    gravity->defer_reset = 0;
+
+    gravity->tx_off  = 0UL;
+    gravity->tx_used = FD_BUNDLE_GRAVITY_TX_BUF_SZ;
+    fd_gravity_client_report( gravity, &dummy );
+    FD_TEST( state->metrics.result_dropped[ FD_METRICS_ENUM_BUNDLE_RESULT_DROP_REASON_V_QUEUE_FULL_IDX ]==1UL );
+    FD_TEST( gravity->defer_reset==1 );
+    gravity->defer_reset = 0;
+    gravity->tx_used     = 0UL;
+  }
+
+  /* 7. 3s silence resets immediately */
+  g_clock += (long)3e9;
+  fd_gravity_client_step( gravity, &charge_busy );
+  FD_TEST( gravity->sock.fd==-1 && gravity->state==FD_BUNDLE_GRAVITY_STATE_INIT );
+  FD_TEST( fd_bundle_tile_cr_reserve( state )==0UL );
+
+  FD_TEST( 0==close( sp[ 0 ] ) );
+  fd_wksp_free_laddr( gravity->raw_mem );
+  state->gravity = NULL;
+  test_bundle_env_destroy( env );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -1838,7 +2095,7 @@ main( int     argc,
   if( cpu_idx>fd_shmem_cpu_cnt() ) cpu_idx = 0UL;
 
   char const * _page_sz = fd_env_strip_cmdline_cstr ( &argc, &argv, "--page-sz",     NULL, "normal"                     );
-  ulong        page_cnt = fd_env_strip_cmdline_ulong( &argc, &argv, "--page-cnt",    NULL, 512UL                        );
+  ulong        page_cnt = fd_env_strip_cmdline_ulong( &argc, &argv, "--page-cnt",    NULL, 4096UL                       );
   ulong        numa_idx = fd_env_strip_cmdline_ulong( &argc, &argv, "--numa-idx",    NULL, fd_shmem_numa_idx( cpu_idx ) );
 
   wksp = fd_wksp_new_anonymous( fd_cstr_to_shmem_page_sz( _page_sz ), page_cnt, fd_shmem_cpu_idx( numa_idx ), "wksp", 16UL );

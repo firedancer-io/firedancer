@@ -44,10 +44,17 @@ FD_STATIC_ASSERT( FD_BUNDLE_STATE_SLEEPING==FD_METRICS_ENUM_BUNDLE_CONN_STATE_V_
 
 FD_FN_CONST static ulong
 scratch_align( void ) {
-  return fd_ulong_max( fd_ulong_max( alignof(fd_bundle_tile_t), fd_ulong_max( fd_grpc_client_align(), fd_adns_align() ) ),
-                       fd_ulong_max( fd_ulong_max( alignof(fd_bundle_client_t), alignof(fd_harmonic_client_t) ),
-                                     fd_ulong_max( fd_ulong_max( alignof(fd_relayer_client_t), alignof(fd_bundle_result_t) ),
-                                                   alignof(fd_bam_client_t) ) ) );
+  ulong align = 64UL;
+  align = fd_ulong_max( align, alignof(fd_bundle_tile_t) );
+  align = fd_ulong_max( align, fd_adns_align() );
+  align = fd_ulong_max( align, fd_grpc_client_align() );
+  align = fd_ulong_max( align, alignof(fd_bundle_client_t) );
+  align = fd_ulong_max( align, alignof(fd_harmonic_client_t) );
+  align = fd_ulong_max( align, alignof(fd_bam_client_t) );
+  align = fd_ulong_max( align, alignof(fd_gravity_client_t) );
+  align = fd_ulong_max( align, alignof(fd_relayer_client_t) );
+  align = fd_ulong_max( align, alignof(fd_bundle_result_t) );
+  return align;
 }
 
 FD_FN_PURE static ulong
@@ -66,6 +73,10 @@ scratch_footprint( fd_topo_tile_t const * tile ) {
   if( tile->bundle.block_engine_url_len && tile->bundle.block_engine_protocol==FD_BUNDLE_PROTOCOL_BAM ) {
     l = FD_LAYOUT_APPEND( l, alignof(fd_bam_client_t), sizeof(fd_bam_client_t) );
     l = FD_LAYOUT_APPEND( l, fd_grpc_client_align(),   fd_grpc_client_footprint( tile->bundle.buf_sz ) );
+  }
+  if( tile->bundle.block_engine_url_len && tile->bundle.block_engine_protocol==FD_BUNDLE_PROTOCOL_GRAVITY ) {
+    l = FD_LAYOUT_APPEND( l, alignof(fd_gravity_client_t), sizeof(fd_gravity_client_t) );
+    l = FD_LAYOUT_APPEND( l, 64UL,                         FD_BUNDLE_GRAVITY_RX_BUF_SZ + FD_BUNDLE_GRAVITY_TX_BUF_SZ );
   }
   if( tile->bundle.relayer_url_len ) {
     l = FD_LAYOUT_APPEND( l, alignof(fd_relayer_client_t),  sizeof(fd_relayer_client_t) );
@@ -123,6 +134,7 @@ fd_bundle_tile_status( fd_bundle_tile_t const * ctx ) {
   if( ctx->jito     ) { any = 1; status = fd_int_min( status, fd_bundle_client_status  ( ctx->jito     ) ); }
   if( ctx->harmonic ) { any = 1; status = fd_int_min( status, fd_harmonic_client_status( ctx->harmonic ) ); }
   if( ctx->bam      ) { any = 1; status = fd_int_min( status, fd_bam_client_status     ( ctx->bam      ) ); }
+  if( ctx->gravity  ) { any = 1; status = fd_int_min( status, fd_gravity_client_status ( ctx->gravity  ) ); }
   if( ctx->relayer  ) { any = 1; status = fd_int_min( status, fd_relayer_client_status ( ctx->relayer  ) ); }
   return any ? status : FD_BUNDLE_STATE_DISCONNECTED;
 }
@@ -134,6 +146,7 @@ fd_bundle_tile_next_deadline( fd_bundle_tile_t const * ctx,
   if( ctx->jito     ) deadline = fd_long_min( deadline, fd_bundle_client_next_deadline  ( ctx->jito,     now ) );
   if( ctx->harmonic ) deadline = fd_long_min( deadline, fd_harmonic_client_next_deadline( ctx->harmonic, now ) );
   if( ctx->bam      ) deadline = fd_long_min( deadline, fd_bam_client_next_deadline     ( ctx->bam,      now ) );
+  if( ctx->gravity  ) deadline = fd_long_min( deadline, fd_gravity_client_next_deadline ( ctx->gravity,  now ) );
   if( ctx->relayer  ) deadline = fd_long_min( deadline, fd_relayer_client_next_deadline ( ctx->relayer,  now ) );
   deadline = fd_long_min( deadline, fd_adns_next_deadline( ctx->adns ) );
   return deadline;
@@ -157,6 +170,8 @@ fd_bundle_tile_poll_dns( fd_bundle_tile_t * ctx,
       fd_bundle_sock_on_dns( &ctx->relayer->grpc.sock, ctx, res );
     } else if( ctx->bam && res->req_id==ctx->bam->grpc.sock.dns_req_id ) {
       fd_bundle_sock_on_dns( &ctx->bam->grpc.sock, ctx, res );
+    } else if( ctx->gravity && res->req_id==ctx->gravity->sock.dns_req_id ) {
+      fd_bundle_sock_on_dns( &ctx->gravity->sock, ctx, res );
     }
   }
 }
@@ -188,6 +203,7 @@ fd_bundle_tile_step( fd_bundle_tile_t * ctx,
   /* Step the block builder first for priority on verify_out credits */
   if( ctx->harmonic ) fd_harmonic_client_step( ctx->harmonic, charge_busy );
   if( ctx->bam      ) fd_bam_client_step     ( ctx->bam,      charge_busy );
+  if( ctx->gravity  ) fd_gravity_client_step ( ctx->gravity,  charge_busy );
   if( ctx->jito     ) fd_bundle_client_step  ( ctx->jito,     charge_busy );
   if( ctx->relayer  ) fd_relayer_client_step ( ctx->relayer,  charge_busy );
   fd_bundle_tile_log_status( ctx );
@@ -279,6 +295,7 @@ fd_bundle_tile_housekeeping( fd_bundle_tile_t * ctx ) {
     if( ctx->jito     ) fd_bundle_client_reset  ( ctx->jito     );
     if( ctx->harmonic ) fd_harmonic_client_reset( ctx->harmonic );
     if( ctx->bam      ) fd_bam_client_reset     ( ctx->bam      );
+    if( ctx->gravity  ) fd_gravity_client_reset ( ctx->gravity  );
     if( ctx->relayer  ) fd_relayer_client_reset ( ctx->relayer  );
     fd_memcpy( ctx->identity_pubkey, ctx->keyswitch->bytes, 32UL );
     fd_keyswitch_state( ctx->keyswitch, FD_KEYSWITCH_STATE_COMPLETED );
@@ -288,6 +305,10 @@ fd_bundle_tile_housekeeping( fd_bundle_tile_t * ctx ) {
     if( ctx->jito     ) fd_bundle_grpc_unhalt( &ctx->jito->grpc     );
     if( ctx->harmonic ) fd_bundle_grpc_unhalt( &ctx->harmonic->grpc );
     if( ctx->bam      ) fd_bundle_grpc_unhalt( &ctx->bam->grpc      );
+    if( ctx->gravity ) {
+      if( ctx->gravity->sock.fd>=0 ) ctx->gravity->defer_reset = 1;
+      fd_bundle_sock_clear_backoff( &ctx->gravity->sock );
+    }
     if( ctx->relayer  ) fd_bundle_grpc_unhalt( &ctx->relayer->grpc  );
     ctx->sleep_check_ns     = 0;
     ctx->halt_signing       = 0;
@@ -308,6 +329,9 @@ fd_bundle_tile_housekeeping( fd_bundle_tile_t * ctx ) {
     if( ctx->bam ) {
       tpu    = ctx->bam->tpu;
       shreds = ctx->bam->shreds;
+    } else if( ctx->gravity ) {
+      tpu    = ctx->gravity->tpu;
+      shreds = ctx->gravity->shreds;
     } else if( ctx->harmonic ) {
       shreds = ctx->harmonic->shreds;
     }
@@ -327,13 +351,24 @@ fd_bundle_tile_housekeeping( fd_bundle_tile_t * ctx ) {
 static int
 fd_bundle_tile_publish_block_engine_update( fd_bundle_tile_t *  ctx,
                                             fd_stem_context_t * stem ) {
-  fd_bundle_grpc_t const * grpc;
+  fd_bundle_sock_t const * sock;
   char const *             name;
+  char const *             scheme;
   int                      status;
-  if(      ctx->harmonic ) { grpc = &ctx->harmonic->grpc; name = "harmonic"; status = fd_harmonic_client_status( ctx->harmonic ); }
-  else if( ctx->bam      ) { grpc = &ctx->bam->grpc;      name = "bam";      status = fd_bam_client_status     ( ctx->bam      ); }
-  else if( ctx->jito     ) { grpc = &ctx->jito->grpc;     name = "jito";     status = fd_bundle_client_status  ( ctx->jito     ); }
-  else return 0;
+  if( ctx->gravity ) {
+    sock   = &ctx->gravity->sock;
+    name   = "gravity";
+    scheme = "tcp";
+    status = fd_gravity_client_status( ctx->gravity );
+  } else {
+    fd_bundle_grpc_t const * grpc;
+    if(      ctx->harmonic ) { grpc = &ctx->harmonic->grpc; name = "harmonic"; status = fd_harmonic_client_status( ctx->harmonic ); }
+    else if( ctx->bam      ) { grpc = &ctx->bam->grpc;      name = "bam";      status = fd_bam_client_status     ( ctx->bam      ); }
+    else if( ctx->jito     ) { grpc = &ctx->jito->grpc;     name = "jito";     status = fd_bundle_client_status  ( ctx->jito     ); }
+    else return 0;
+    sock   = &grpc->sock;
+    scheme = grpc->is_ssl ? "https" : "http";
+  }
   if( ctx->sleep_mode ) status = FD_BUNDLE_STATE_SLEEPING;
   if( FD_LIKELY( status==ctx->bundle_status_plugin ) ) return 0;
 
@@ -343,15 +378,15 @@ fd_bundle_tile_publish_block_engine_update( fd_bundle_tile_t *  ctx,
 
   FD_TEST( fd_cstr_printf_check( update->url, sizeof(update->url), NULL,
                                 "%s://%.*s:%u",
-                                grpc->is_ssl ? "https" : "http",
-                                (int)grpc->sock.server_fqdn_len,
-                                grpc->sock.server_fqdn,
-                                grpc->sock.server_tcp_port ) );
+                                scheme,
+                                (int)sock->server_fqdn_len,
+                                sock->server_fqdn,
+                                sock->server_tcp_port ) );
 
   /* Format IPv4 string */
   snprintf( update->ip_cstr, sizeof(update->ip_cstr),
             FD_IP4_ADDR_FMT,
-            FD_IP4_ADDR_FMT_ARGS( grpc->sock.server_ip4_addr ) );
+            FD_IP4_ADDR_FMT_ARGS( sock->server_ip4_addr ) );
 
   ulong tspub = (ulong)fd_frag_meta_ts_comp( fd_bundle_now( ctx ) );
   fd_stem_publish(
@@ -450,6 +485,10 @@ after_frag( fd_bundle_tile_t *  ctx,
       ctx->bam->leader_pending = 1;
       ctx->next_step_deadline  = 0L;
     }
+    if( ctx->gravity ) {
+      ctx->gravity->leader_pending = 1;
+      ctx->next_step_deadline      = 0L;
+    }
     return;
   }
   if( FD_UNLIKELY( kind==IN_KIND_REPLAY_OUT ) ) {
@@ -478,6 +517,7 @@ before_credit( fd_bundle_tile_t *  ctx,
       if( ctx->jito     && fd_bundle_sock_is_active( &ctx->jito->grpc.sock     ) ) { fd_bundle_client_reset  ( ctx->jito     ); fd_bundle_sock_clear_backoff( &ctx->jito->grpc.sock     ); }
       if( ctx->harmonic && fd_bundle_sock_is_active( &ctx->harmonic->grpc.sock ) ) { fd_harmonic_client_reset( ctx->harmonic ); fd_bundle_sock_clear_backoff( &ctx->harmonic->grpc.sock ); }
       if( ctx->bam      && fd_bundle_sock_is_active( &ctx->bam->grpc.sock      ) ) { fd_bam_client_reset     ( ctx->bam      ); fd_bundle_sock_clear_backoff( &ctx->bam->grpc.sock      ); }
+      if( ctx->gravity  && fd_bundle_sock_is_active( &ctx->gravity->sock       ) ) { fd_gravity_client_reset ( ctx->gravity  ); fd_bundle_sock_clear_backoff( &ctx->gravity->sock       ); }
       if( ctx->relayer  && fd_bundle_sock_is_active( &ctx->relayer->grpc.sock  ) ) { fd_relayer_client_reset ( ctx->relayer  ); fd_bundle_sock_clear_backoff( &ctx->relayer->grpc.sock  ); }
     }
     /* The socket is closed so any wake (even one that raced the close)
@@ -690,6 +730,26 @@ fd_bundle_tile_init_tls( fd_bundle_tile_t *     ctx,
 }
 
 static void
+fd_bundle_tile_init_raw_endpoint( fd_bundle_sock_t * sock,
+                                  char const *       url_cstr,
+                                  ulong              url_len,
+                                  char const *       name ) {
+  sock->fd = -1;
+  char const * s = url_cstr;
+  ulong        n = url_len;
+  if( n>=6UL && fd_memeq( s, "tcp://", 6UL ) ) { s += 6UL; n -= 6UL; }
+  char const * colon = memchr( s, ':', n );
+  if( FD_UNLIKELY( !colon || colon==s ) ) FD_LOG_ERR(( "Could not parse %s (expected [tcp://]host:port)", name ));
+  ulong host_len = (ulong)(colon - s);
+  if( FD_UNLIKELY( host_len>=FD_FQDN_BUF_MAX ) ) FD_LOG_ERR(( "Hostname too long in %s", name ));
+  if( FD_UNLIKELY( n-host_len-1UL>5UL || fd_bundle_parse_host_port( s, n, &sock->server_tcp_port )!=host_len ) ) {
+    FD_LOG_ERR(( "Invalid port in %s", name ));
+  }
+  fd_cstr_fini( fd_cstr_append_text( fd_cstr_init( sock->server_fqdn ), s, host_len ) );
+  sock->server_fqdn_len = host_len;
+}
+
+static void
 privileged_init( fd_topo_t const *      topo,
                  fd_topo_tile_t const * tile ) {
   void * scratch = fd_topo_obj_laddr( topo, tile->tile_obj_id );
@@ -697,12 +757,13 @@ privileged_init( fd_topo_t const *      topo,
   int const has_jito     = !!tile->bundle.bundle_url_len;
   int const has_harmonic = tile->bundle.block_engine_url_len && tile->bundle.block_engine_protocol==FD_BUNDLE_PROTOCOL_HARMONIC;
   int const has_bam      = tile->bundle.block_engine_url_len && tile->bundle.block_engine_protocol==FD_BUNDLE_PROTOCOL_BAM;
+  int const has_gravity  = tile->bundle.block_engine_url_len && tile->bundle.block_engine_protocol==FD_BUNDLE_PROTOCOL_GRAVITY;
   int const has_relayer  = !!tile->bundle.relayer_url_len;
   int const has_results  = tile->bundle.block_engine_url_len && fd_bundle_protocol_reports_results( tile->bundle.block_engine_protocol );
-  if( FD_UNLIKELY( tile->bundle.block_engine_url_len && !has_harmonic && !has_bam ) ) {
+  if( FD_UNLIKELY( tile->bundle.block_engine_url_len && !has_harmonic && !has_bam && !has_gravity ) ) {
     FD_LOG_ERR(( "[tiles.bundle.block_engine.url] unsupported protocol %d", tile->bundle.block_engine_protocol ));
   }
-  if( FD_UNLIKELY( !has_jito && !has_harmonic && !has_bam ) ) {
+  if( FD_UNLIKELY( !has_jito && !has_harmonic && !has_bam && !has_gravity ) ) {
     FD_LOG_ERR(( "No bundle or block engine configured: set [tiles.bundle.bundle_url] or [tiles.bundle.block_engine.url]" ));
   }
 
@@ -715,6 +776,8 @@ privileged_init( fd_topo_t const *      topo,
   void *                 harmonic_mem = has_harmonic ? FD_SCRATCH_ALLOC_APPEND( l, fd_grpc_client_align(),        fd_grpc_client_footprint( tile->bundle.buf_sz ) ) : NULL;
   fd_bam_client_t *      bam          = has_bam      ? FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_bam_client_t),      sizeof(fd_bam_client_t) ) : NULL;
   void *                 bam_mem      = has_bam      ? FD_SCRATCH_ALLOC_APPEND( l, fd_grpc_client_align(),        fd_grpc_client_footprint( tile->bundle.buf_sz ) ) : NULL;
+  fd_gravity_client_t *  gravity      = has_gravity  ? FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_gravity_client_t),  sizeof(fd_gravity_client_t) ) : NULL;
+  void *                 gravity_mem  = has_gravity  ? FD_SCRATCH_ALLOC_APPEND( l, 64UL,                          FD_BUNDLE_GRAVITY_RX_BUF_SZ + FD_BUNDLE_GRAVITY_TX_BUF_SZ ) : NULL;
   fd_relayer_client_t *  relayer      = has_relayer  ? FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_relayer_client_t),  sizeof(fd_relayer_client_t) ) : NULL;
   void *                 relayer_mem  = has_relayer  ? FD_SCRATCH_ALLOC_APPEND( l, fd_grpc_client_align(),        fd_grpc_client_footprint( tile->bundle.buf_sz ) ) : NULL;
   fd_bundle_result_t *   results      = has_results  ? FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_bundle_result_t),   FD_BUNDLE_RESULT_MAX*sizeof(fd_bundle_result_t) ) : NULL;
@@ -727,6 +790,7 @@ privileged_init( fd_topo_t const *      topo,
   if( jito     ) memset( jito,     0, sizeof(fd_bundle_client_t)   );
   if( harmonic ) memset( harmonic, 0, sizeof(fd_harmonic_client_t) );
   if( bam      ) memset( bam,      0, sizeof(fd_bam_client_t)      );
+  if( gravity  ) memset( gravity,  0, sizeof(fd_gravity_client_t)  );
   if( relayer  ) memset( relayer,  0, sizeof(fd_relayer_client_t)  );
   if( results  ) memset( results,  0, FD_BUNDLE_RESULT_MAX*sizeof(fd_bundle_result_t) );
   ctx->adns_mem         = adns_mem;
@@ -735,6 +799,7 @@ privileged_init( fd_topo_t const *      topo,
   ctx->jito             = jito;
   ctx->harmonic         = harmonic;
   ctx->bam              = bam;
+  ctx->gravity          = gravity;
   ctx->relayer          = relayer;
   ctx->results          = results;
 
@@ -768,6 +833,14 @@ privileged_init( fd_topo_t const *      topo,
     fd_bundle_tile_init_grpc_endpoint( ctx, &bam->grpc, bam_mem,
                                        tile->bundle.block_engine_url, tile->bundle.block_engine_url_len,
                                        "", 0UL, "[tiles.bundle.block_engine.url]" );
+  }
+  if( has_gravity ) {
+    gravity->ctx        = ctx;
+    gravity->raw_mem    = gravity_mem;
+    gravity->ready_slot = ULONG_MAX;
+    fd_bundle_tile_init_raw_endpoint( &gravity->sock,
+                                      tile->bundle.block_engine_url, tile->bundle.block_engine_url_len,
+                                      "[tiles.bundle.block_engine.url]" );
   }
   if( has_relayer ) {
     fd_bundle_auther_init( &relayer->auther );

@@ -1754,8 +1754,8 @@ telemetry = true
         # Configuration for a block engine.
         [tiles.bundle.block_engine]
             # The selected block engine protocol.  One of: "harmonic",
-            # "bam".  A block engine will not be connected if left
-            # blank.
+            # "bam", "gravity".  A block engine will not be connected
+            # if left blank.
             protocol = ""
 
             # The URL of a block engine to receive ordered blocks from.

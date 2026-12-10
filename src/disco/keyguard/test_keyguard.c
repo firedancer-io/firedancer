@@ -369,6 +369,29 @@ test_contact_info_client_id( void ) {
   FD_TEST( !fd_keyguard_payload_authorize( &authority, body, sizeof(body), FD_KEYGUARD_ROLE_GOSSIP, FD_KEYGUARD_SIGN_TYPE_ED25519 ) );
 }
 
+static void
+test_gravity_auth( void ) {
+  fd_keyguard_authority_t authority;
+  memset( &authority, 0xAA, sizeof(authority) );
+  uchar body[ FD_KEYGUARD_GRAVITY_AUTH_SZ ];
+  memcpy( body,                                      FD_KEYGUARD_GRAVITY_AUTH_PREFIX, FD_KEYGUARD_GRAVITY_AUTH_PREFIX_SZ );
+  memcpy( body+FD_KEYGUARD_GRAVITY_AUTH_PREFIX_SZ,   authority.identity_pubkey,       32UL                               );
+  memset( body+FD_KEYGUARD_GRAVITY_AUTH_PREFIX_SZ+32UL, 0x55,                         32UL                               );
+
+  FD_TEST( fd_keyguard_payload_match( body, sizeof(body), FD_KEYGUARD_SIGN_TYPE_ED25519 )==FD_KEYGUARD_PAYLOAD_GRAVITY );
+  FD_TEST(  fd_keyguard_payload_authorize( &authority, body, sizeof(body),      FD_KEYGUARD_ROLE_BUNDLE, FD_KEYGUARD_SIGN_TYPE_ED25519        ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, body, sizeof(body)-1UL,  FD_KEYGUARD_ROLE_BUNDLE, FD_KEYGUARD_SIGN_TYPE_ED25519        ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, body, sizeof(body),      FD_KEYGUARD_ROLE_BUNDLE, FD_KEYGUARD_SIGN_TYPE_SHA256_ED25519 ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, body, sizeof(body),      FD_KEYGUARD_ROLE_GOSSIP, FD_KEYGUARD_SIGN_TYPE_ED25519        ) );
+  /* another identity */
+  body[ FD_KEYGUARD_GRAVITY_AUTH_PREFIX_SZ ] ^= (uchar)1;
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, body, sizeof(body), FD_KEYGUARD_ROLE_BUNDLE, FD_KEYGUARD_SIGN_TYPE_ED25519 ) );
+  body[ FD_KEYGUARD_GRAVITY_AUTH_PREFIX_SZ ] ^= (uchar)1;
+  /* another prefix */
+  body[ 0 ] ^= (uchar)1;
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, body, sizeof(body), FD_KEYGUARD_ROLE_BUNDLE, FD_KEYGUARD_SIGN_TYPE_ED25519 ) );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -381,6 +404,7 @@ main( int     argc,
   test_snapshot_hashes_authorize();
   test_contact_info_client_id();
   test_bam_auth();
+  test_gravity_auth();
   FD_LOG_NOTICE(( "pass" ));
   return 0;
 }

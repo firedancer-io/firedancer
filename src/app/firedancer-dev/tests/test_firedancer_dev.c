@@ -416,6 +416,7 @@ test_bundle_result_links( config_t * config ) {
     { 0,                           "",                      0 },
     { FD_BUNDLE_PROTOCOL_HARMONIC, "http://127.0.0.1:8001", 0 },
     { FD_BUNDLE_PROTOCOL_BAM,      "http://127.0.0.1:8001", 1 },
+    { FD_BUNDLE_PROTOCOL_GRAVITY,  "tcp://127.0.0.1:8001",  1 },
   };
   FD_TEST( config->firedancer.layout.execle_tile_count );
   for( ulong i=0UL; i<sizeof(cases)/sizeof(cases[0]); i++ ) {

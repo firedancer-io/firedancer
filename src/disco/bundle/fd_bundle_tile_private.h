@@ -70,10 +70,19 @@ typedef struct fd_bundle_builder fd_bundle_builder_t;
 /* Execution feedback is keyed by the local submission ID, not by a
    transaction signature or a provider's (session-local) request ID. */
 
-#define FD_BUNDLE_RESULT_MAX (256UL) /* power of 2 */
+#define FD_BUNDLE_RESULT_MAX (4096UL) /* power of 2 */
 
 struct fd_bundle_result {
-  ulong seq;                                            /* block builder batch seq_id */
+  union {
+    ulong seq; /* BAM batch seq_id */
+    struct {
+      ulong slot;
+      uchar graph_uuid[ 16 ];
+      uchar key       [ 32 ]; /* 16B sig prefix or 32B bundle id */
+      ulong graph_rx_at;      /* wallclock ns when graph arrived */
+      uchar is_bundle;        /* 1 if bundle node, 0 if loose txn */
+    } gravity;
+  };
   ulong bundle_id;                                      /* 0 if unused */
   uint  cus    [ FD_BUNDLE_CLIENT_MAX_TXN_PER_BUNDLE ]; /* consumed CUs */
   int   txn_err[ FD_BUNDLE_CLIENT_MAX_TXN_PER_BUNDLE ]; /* FD_RUNTIME_TXN_ERR_*, 0 if it succeeded */
@@ -83,6 +92,14 @@ struct fd_bundle_result {
 };
 
 typedef struct fd_bundle_result fd_bundle_result_t;
+
+#define FD_BUNDLE_GRAVITY_RX_BUF_SZ (8UL<<20)
+#define FD_BUNDLE_GRAVITY_TX_BUF_SZ (2UL<<20)
+
+#define FD_BUNDLE_GRAVITY_STATE_INIT         (0)
+#define FD_BUNDLE_GRAVITY_STATE_AWAIT_HELLO  (1)
+#define FD_BUNDLE_GRAVITY_STATE_AWAIT_ACCEPT (2)
+#define FD_BUNDLE_GRAVITY_STATE_READY        (3)
 
 /* fd_bundle_sock_t manages one non-blocking TCP connection, its DNS
    resolution, waker epoll registration, and error backoff. */
@@ -235,6 +252,30 @@ struct fd_bam_client {
 
 typedef struct fd_bam_client fd_bam_client_t;
 
+/* fd_gravity_client_t is a single-connection Gattaca/GBX (Gravity) raw
+   TCP block builder client.  Uses fd_bundle_sock_t directly (no TLS,
+   HTTP/2, gRPC, or Jito auther). */
+
+struct fd_gravity_client {
+  fd_bundle_tile_t * ctx;
+  fd_bundle_sock_t   sock;
+  void *             raw_mem; /* FD_BUNDLE_GRAVITY_RX_BUF_SZ + TX_BUF_SZ */
+  uchar              defer_reset    : 1;
+  uchar              leader_pending : 1;
+  uchar              state;         /* FD_BUNDLE_GRAVITY_STATE_* */
+  ulong              rx_used;
+  ulong              tx_off;
+  ulong              tx_used;
+  long               last_rx;       /* last frame received, or connect time */
+  long               progress_next; /* next periodic Progress */
+  ulong              ready_slot;    /* last slot ReadyForTips was sent for */
+
+  fd_bundle_tpu_t         tpu;    /* kept across reconnects */
+  fd_bundle_shred_dests_t shreds; /* kept across reconnects */
+};
+
+typedef struct fd_gravity_client fd_gravity_client_t;
+
 /* fd_bundle_tile_t is the context object provided to callbacks from
    stem, and owns shared tile resources and client instances. */
 struct fd_bundle_tile {
@@ -274,6 +315,7 @@ struct fd_bundle_tile {
   fd_harmonic_client_t * harmonic;
   fd_relayer_client_t *  relayer;
   fd_bam_client_t *      bam;
+  fd_gravity_client_t *  gravity;
 
   /* Bundle state */
   ulong bundle_seq;
@@ -391,11 +433,41 @@ fd_bundle_sock_on_dns( fd_bundle_sock_t *       sock,
                        fd_bundle_tile_t *       ctx,
                        fd_adns_result_t const * res );
 
+/* Next wakeup for a socket that has not yet connected. */
+long
+fd_bundle_sock_connect_deadline( fd_bundle_sock_t const * sock,
+                                 long                     now );
+
 /* fd_bundle_sock_backoff sets a random wait time before retrying. */
 
 void
 fd_bundle_sock_backoff( fd_bundle_sock_t * sock,
                         fd_bundle_tile_t * ctx );
+
+/* fd_bundle_sock_reset closes sock, removes it from epoll, cancels any
+   in-flight DNS lookup, and sets a retry backoff. */
+
+void
+fd_bundle_sock_reset( fd_bundle_sock_t * sock,
+                      fd_bundle_tile_t * ctx );
+
+/* fd_bundle_sock_epoll_out tells epoll whether to wake the tile when
+   sock can accept more outgoing bytes. */
+
+void
+fd_bundle_sock_epoll_out( fd_bundle_sock_t * sock,
+                          fd_bundle_tile_t * ctx,
+                          int                want );
+
+/* fd_bundle_sock_step_connect advances non-blocking DNS and TCP connect.
+   Returns 1 if connected, 0 if waiting, or -1 on error. */
+
+int
+fd_bundle_sock_step_connect( fd_bundle_sock_t * sock,
+                             fd_bundle_tile_t * ctx,
+                             char const *       scheme,
+                             char const *       label,
+                             int *              charge_busy );
 
 FD_FN_PURE static inline int
 fd_bundle_sock_should_stall( fd_bundle_sock_t const * sock,
@@ -609,10 +681,19 @@ int  fd_bam_client_status       ( fd_bam_client_t const * client );
 void fd_bam_client_reset        ( fd_bam_client_t * client );
 void fd_bam_client_report       ( fd_bam_client_t * client, fd_bundle_result_t const * res );
 
+/* Gravity client lifecycle (fd_bundle_gravity.c) */
+
+void fd_gravity_client_step         ( fd_gravity_client_t * client, int * charge_busy );
+long fd_gravity_client_next_deadline( fd_gravity_client_t const * client, long now );
+int  fd_gravity_client_status       ( fd_gravity_client_t const * client );
+void fd_gravity_client_reset        ( fd_gravity_client_t * client );
+void fd_gravity_client_report       ( fd_gravity_client_t * client, fd_bundle_result_t const * res );
+
 static inline int
 fd_bundle_tile_builder_active( fd_bundle_tile_t const * ctx ) {
   return ( ctx->harmonic && fd_harmonic_client_status( ctx->harmonic )==FD_BUNDLE_STATE_CONNECTED ) ||
-         ( ctx->bam      && fd_bam_client_status     ( ctx->bam      )==FD_BUNDLE_STATE_CONNECTED );
+         ( ctx->bam      && fd_bam_client_status     ( ctx->bam      )==FD_BUNDLE_STATE_CONNECTED ) ||
+         ( ctx->gravity  && fd_gravity_client_status ( ctx->gravity  )==FD_BUNDLE_STATE_CONNECTED );
 }
 
 /* Credits non-builder clients must leave free for the active builder. */

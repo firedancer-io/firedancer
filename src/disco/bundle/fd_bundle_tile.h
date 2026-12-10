@@ -22,6 +22,7 @@ typedef struct fd_bundle_tile fd_bundle_tile_t;
 
 #define FD_BUNDLE_PROTOCOL_HARMONIC (1)
 #define FD_BUNDLE_PROTOCOL_BAM      (2)
+#define FD_BUNDLE_PROTOCOL_GRAVITY  (3) /* Gattaca/GBX relay */
 
 /* Values match block_engine_SchedulingStrategy on the wire */
 #define FD_BUNDLE_STRATEGY_FIFO (1)
@@ -40,7 +41,7 @@ FD_PROTOTYPES_BEGIN
 
 FD_FN_CONST static inline int
 fd_bundle_protocol_reports_results( int protocol ) {
-  return protocol==FD_BUNDLE_PROTOCOL_BAM;
+  return protocol==FD_BUNDLE_PROTOCOL_BAM || protocol==FD_BUNDLE_PROTOCOL_GRAVITY;
 }
 
 extern fd_topo_run_tile_t fd_tile_bundle;

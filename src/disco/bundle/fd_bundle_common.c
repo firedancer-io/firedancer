@@ -69,7 +69,7 @@ fd_bundle_sock_backoff( fd_bundle_sock_t * sock,
   sock->backoff_iter = iter;
 }
 
-static void
+void
 fd_bundle_sock_reset( fd_bundle_sock_t * sock,
                       fd_bundle_tile_t * ctx ) {
   if( FD_UNLIKELY( sock->fd>=0 ) ) {
@@ -86,7 +86,7 @@ fd_bundle_sock_reset( fd_bundle_sock_t * sock,
   fd_bundle_sock_backoff( sock, ctx );
 }
 
-static void
+void
 fd_bundle_sock_epoll_out( fd_bundle_sock_t * sock,
                           fd_bundle_tile_t * ctx,
                           int                want ) {
@@ -225,7 +225,7 @@ fd_bundle_sock_connect( fd_bundle_sock_t * sock,
      0: still backing off, resolving, or connecting (tile wakes at next_deadline)
     -1: connect failed or timed out (caller should reset) */
 
-static int
+int
 fd_bundle_sock_step_connect( fd_bundle_sock_t * sock,
                              fd_bundle_tile_t * ctx,
                              char const *       scheme,
@@ -438,22 +438,20 @@ fd_bundle_grpc_start_req( fd_bundle_grpc_t * grpc,
 }
 
 long
+fd_bundle_sock_connect_deadline( fd_bundle_sock_t const * sock,
+                                 long                     now ) {
+  if( sock->fd>=0      ) return sock->conn_deadline;
+  if( sock->dns_req_id ) return LONG_MAX; /* fd_adns owns the wake deadline */
+  if( sock->resolved   ) return now;
+  return fd_long_max( sock->backoff_until, now );
+}
+
+long
 fd_bundle_grpc_next_deadline( fd_bundle_grpc_t const * grpc,
                               long                     now ) {
   fd_bundle_sock_t const * sock = &grpc->sock;
 
-  /* Connecting: completion/failure arrives as an EPOLLOUT/EPOLLERR
-     event, or the setup times out. */
-  if( FD_UNLIKELY( sock->fd>=0 && !sock->connected ) ) return sock->conn_deadline;
-
-  /* Disconnected: if a DNS lookup is in flight, fd_adns owns the wake
-     deadline; if DNS just finished, connect immediately; otherwise
-     wait until backoff expires. */
-  if( FD_UNLIKELY( sock->fd<0 ) ) {
-    if( FD_UNLIKELY( sock->dns_req_id ) ) return LONG_MAX;
-    if( FD_UNLIKELY( sock->resolved   ) ) return now;
-    return fd_long_max( sock->backoff_until, now );
-  }
+  if( FD_UNLIKELY( !sock->connected ) ) return fd_bundle_sock_connect_deadline( sock, now );
 
   /* Decrypted TLS bytes buffered in the gRPC client do not make the fd
      readable: drain now or they wait for the next unrelated event.
@@ -745,7 +743,8 @@ fd_bundle_tile_txn_executed( fd_bundle_tile_t * ctx,
   res->executed          |= bit;
   if( flags & FD_TXN_P_FLAGS_EXECUTE_SUCCESS ) res->landed |= bit;
   if( res->executed==(1U<<res->txn_cnt)-1U ) {
-    if( ctx->bam ) fd_bam_client_report( ctx->bam, res );
+    if(      ctx->bam     ) fd_bam_client_report    ( ctx->bam,     res );
+    else if( ctx->gravity ) fd_gravity_client_report( ctx->gravity, res );
     res->bundle_id = 0UL;
   }
 }

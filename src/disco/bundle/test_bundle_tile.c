@@ -35,6 +35,7 @@ test_result_footprint( void ) {
   fd_topo_tile_t tile = {0};
   tile.bundle.buf_sz = 32768UL;
   ulong grpc_sz    = fd_grpc_client_footprint( tile.bundle.buf_sz );
+  ulong gravity_sz = FD_BUNDLE_GRAVITY_RX_BUF_SZ + FD_BUNDLE_GRAVITY_TX_BUF_SZ;
   ulong results_sz = FD_BUNDLE_RESULT_MAX*sizeof(fd_bundle_result_t);
   struct {
     int   protocol; /* zero for Jito only */
@@ -42,9 +43,10 @@ test_result_footprint( void ) {
     ulong transport_sz;
     ulong results_sz;
   } const cases[] = {
-    { 0,                           sizeof(fd_bundle_client_t),   grpc_sz, 0UL        },
-    { FD_BUNDLE_PROTOCOL_HARMONIC, sizeof(fd_harmonic_client_t), grpc_sz, 0UL        },
-    { FD_BUNDLE_PROTOCOL_BAM,      sizeof(fd_bam_client_t),      grpc_sz, results_sz },
+    { 0,                           sizeof(fd_bundle_client_t),   grpc_sz,    0UL        },
+    { FD_BUNDLE_PROTOCOL_HARMONIC, sizeof(fd_harmonic_client_t), grpc_sz,    0UL        },
+    { FD_BUNDLE_PROTOCOL_BAM,      sizeof(fd_bam_client_t),      grpc_sz,    results_sz },
+    { FD_BUNDLE_PROTOCOL_GRAVITY,  sizeof(fd_gravity_client_t),  gravity_sz, results_sz },
   };
   for( ulong i=0UL; i<sizeof(cases)/sizeof(cases[0]); i++ ) {
     tile.bundle.bundle_url_len        = !cases[ i ].protocol;
@@ -465,32 +467,26 @@ test_block_engine_update( void ) {
   fd_bundle_tile_t * ctx = test_ctx;
   memset( ctx, 0, sizeof(fd_bundle_tile_t) );
 
-  fd_grpc_client_t     grpc     = { .h2_hs_done = 1 };
-  fd_harmonic_client_t harmonic = { .grpc = { .ctx         = ctx,
-                                              .grpc_client = &grpc,
-                                              .is_ssl      = 0,
-                                              .sock        = { .server_fqdn     = "primary",
-                                                               .server_fqdn_len = 7UL,
-                                                               .server_tcp_port = 1234U,
-                                                               .server_ip4_addr = FD_IP4_ADDR( 192, 0, 2, 1 ),
-                                                               .connected       = 1 } },
-                                    .auther.state  = FD_BUNDLE_AUTH_STATE_DONE_WAIT,
-                                    .builder.avail = 1,
-                                    .packets_live  = 1,
-                                    .bundles_live  = 1 };
-  fd_bundle_client_t   jito     = { .grpc = { .ctx         = ctx,
-                                              .grpc_client = &grpc,
-                                              .is_ssl      = 1,
-                                              .sock        = { .server_fqdn     = "secondary",
-                                                               .server_fqdn_len = 9UL,
-                                                               .server_tcp_port = 443U,
-                                                               .server_ip4_addr = FD_IP4_ADDR( 192, 0, 2, 2 ) } },
-                                    .auther.state             = FD_BUNDLE_AUTH_STATE_DONE_WAIT,
-                                    .builder.avail            = 1,
-                                    .packet_subscription_live = 1,
-                                    .bundle_subscription_live = 1 };
-  ctx->harmonic = &harmonic;
-  ctx->jito     = &jito;
+  fd_gravity_client_t gravity = { .sock = { .server_fqdn     = "primary",
+                                            .server_fqdn_len = 7UL,
+                                            .server_tcp_port = 1234U,
+                                            .server_ip4_addr = FD_IP4_ADDR( 192, 0, 2, 1 ),
+                                            .connected       = 1 },
+                                  .state = FD_BUNDLE_GRAVITY_STATE_AWAIT_ACCEPT };
+  fd_grpc_client_t   grpc = { .h2_hs_done = 1 };
+  fd_bundle_client_t jito = { .grpc = { .ctx         = ctx,
+                                        .grpc_client = &grpc,
+                                        .is_ssl      = 1,
+                                        .sock        = { .server_fqdn     = "secondary",
+                                                         .server_fqdn_len = 9UL,
+                                                         .server_tcp_port = 443U,
+                                                         .server_ip4_addr = FD_IP4_ADDR( 192, 0, 2, 2 ) } },
+                              .auther.state             = FD_BUNDLE_AUTH_STATE_DONE_WAIT,
+                              .builder.avail            = 1,
+                              .packet_subscription_live = 1,
+                              .bundle_subscription_live = 1 };
+  ctx->gravity = &gravity;
+  ctx->jito    = &jito;
 
   fd_bundle_block_engine_update_t update[1] __attribute__((aligned(FD_CHUNK_ALIGN)));
   fd_frag_meta_t meta[1];
@@ -506,10 +502,10 @@ test_block_engine_update( void ) {
   FD_TEST( fd_bundle_tile_publish_block_engine_update( ctx, &stem ) );
   FD_TEST( meta->sz==sizeof(fd_bundle_block_engine_update_t) );
   FD_TEST( meta->sig==FD_BUNDLE_STATE_CONNECTING );
-  FD_TEST( !strcmp( update->name,    "harmonic"            ) );
-  FD_TEST( !strcmp( update->url,     "http://primary:1234" ) );
-  FD_TEST( !strcmp( update->ip_cstr, "192.0.2.1"           ) );
-  harmonic.blocks_live = 1;
+  FD_TEST( !strcmp( update->name,    "gravity"            ) );
+  FD_TEST( !strcmp( update->url,     "tcp://primary:1234" ) );
+  FD_TEST( !strcmp( update->ip_cstr, "192.0.2.1"          ) );
+  gravity.state = FD_BUNDLE_GRAVITY_STATE_READY;
   FD_TEST( fd_bundle_tile_status( ctx )==FD_BUNDLE_STATE_DISCONNECTED );
   FD_TEST( fd_bundle_tile_publish_block_engine_update( ctx, &stem ) );
   FD_TEST( meta->sig==FD_BUNDLE_STATE_CONNECTED );
@@ -519,10 +515,10 @@ test_block_engine_update( void ) {
   FD_TEST( fd_bundle_tile_status( ctx )==FD_BUNDLE_STATE_CONNECTED );
   FD_TEST( !fd_bundle_tile_publish_block_engine_update( ctx, &stem ) );
   FD_TEST( stem.seqs[ 0 ]==2UL );
-  harmonic.grpc.sock.connected = 0;
+  gravity.sock.connected = 0;
   FD_TEST( fd_bundle_tile_publish_block_engine_update( ctx, &stem ) );
   FD_TEST( meta->sig==FD_BUNDLE_STATE_DISCONNECTED );
-  FD_TEST( !strcmp( update->name, "harmonic" ) );
+  FD_TEST( !strcmp( update->name, "gravity" ) );
 
   ctx->sleep_mode = 1;
   FD_TEST( fd_bundle_tile_publish_block_engine_update( ctx, &stem ) );
@@ -532,7 +528,7 @@ test_block_engine_update( void ) {
   FD_TEST( meta->sig==FD_BUNDLE_STATE_DISCONNECTED );
 
   /* A Jito-only tile names Jito and publishes its own endpoint. */
-  ctx->harmonic             = NULL;
+  ctx->gravity              = NULL;
   ctx->bundle_status_plugin = UCHAR_MAX;
   FD_TEST( fd_bundle_tile_publish_block_engine_update( ctx, &stem ) );
   FD_TEST( meta->sig==FD_BUNDLE_STATE_CONNECTED );

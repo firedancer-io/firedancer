@@ -5,7 +5,7 @@ $(call run-unit-test,test_bundle_crank)
 
 $(call add-hdrs,fd_bundle_tile.h)
 ifdef FD_HAS_HOSTED
-$(call add-objs,fd_bundle_auth fd_bundle_common fd_bundle_jito fd_bundle_harmonic fd_bundle_bam,fd_disco)
+$(call add-objs,fd_bundle_auth fd_bundle_common fd_bundle_jito fd_bundle_harmonic fd_bundle_bam fd_bundle_gravity fd_gravity_wire,fd_disco)
 $(call make-unit-test,test_bundle_client,test_bundle_client,fd_disco fd_waltz fd_tls fd_flamenco fd_tango fd_ballet fd_util)
 $(call run-unit-test,test_bundle_client)
 $(call make-unit-test,test_bundle_client_wraparound,test_bundle_client_wraparound,fd_disco fd_waltz fd_tls fd_flamenco fd_tango fd_ballet fd_util)

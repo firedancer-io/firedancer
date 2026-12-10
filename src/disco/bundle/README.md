@@ -20,3 +20,6 @@ publish, and auth helpers (`fd_bundle_tile_private.h`,
 - **BAM** (`fd_bundle_bam.c`): bidirectional gRPC scheduler stream
   with challenge-response auth, heartbeats, builder config/TPU/shred
   discovery, and per-batch execution result feedback.
+- **Gravity** (`fd_bundle_gravity.c`, `fd_gravity_wire.c`): raw TCP
+  block-builder client with binary wire framing, graph dispatch,
+  dynamic TPU/shred updates, and execution result reporting.
