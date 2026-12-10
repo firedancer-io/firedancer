@@ -5,6 +5,7 @@
 #include "../fd_flamenco_base.h"
 #include "../fd_rwlock.h"
 #include <stdatomic.h>
+#include <stddef.h>
 
 /* The number of transactions in each page.  This needs to be high
    enough to amortize the cost of caller code reserving pages from,
