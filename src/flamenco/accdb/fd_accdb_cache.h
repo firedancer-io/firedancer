@@ -52,8 +52,10 @@
 #define FD_ACCDB_MAX_TXN_PER_ACQUIRE  (5UL)
 #define FD_ACCDB_MAX_ACQUIRE_CNT      (FD_ACCDB_MAX_TXN_PER_ACQUIRE*FD_ACCDB_MAX_TX_ACCOUNT_LOCKS)
 
-/* min_reserved is the minimum number of slots reserved per class so a
-   worst-case batch of transactions can always execute fully in-memory.
+/* acquire_acct_max is the maximum number of accounts a single acquire
+   may request.  It determines the minimum number of slots reserved per
+   class so a worst-case batch of transactions can always execute fully
+   in-memory.
 
    The floor is driven by the per-class peak that fd_accdb_acquire_a can
    atomically increment for the simultaneously live transactions (a
@@ -102,12 +104,9 @@
    The above works out to ~1.77 GiB minimum cache budget for bundles
    disabled, and ~8.86 GiB minimum cache budget for bundles enabled. */
 
-#define FD_ACCDB_CACHE_MIN_RESERVED_TXN (2UL*FD_ACCDB_MAX_TX_ACCOUNT_LOCKS)
-#define FD_ACCDB_CACHE_MIN_RESERVED_BUNDLE (2UL*FD_ACCDB_MAX_ACQUIRE_CNT)
-
 FD_FN_CONST static inline ulong
-fd_accdb_cache_min_reserved( int bundle_enabled ) {
-  return bundle_enabled ? FD_ACCDB_CACHE_MIN_RESERVED_BUNDLE : FD_ACCDB_CACHE_MIN_RESERVED_TXN;
+fd_accdb_cache_acquire_acct_max( int bundle_enabled ) {
+  return bundle_enabled ? FD_ACCDB_MAX_ACQUIRE_CNT : FD_ACCDB_MAX_TX_ACCOUNT_LOCKS;
 }
 
 static const ulong fd_accdb_cache_slot_sz[ FD_ACCDB_CACHE_CLASS_CNT ] = {
@@ -125,33 +124,31 @@ static const ulong fd_accdb_cache_slot_sz[ FD_ACCDB_CACHE_CLASS_CNT ] = {
 
 /* fd_accdb_cache_largest_class_acct_max returns the most read lines and
    programdata placeholders one acquire can need in the largest class,
-   given min_reserved.  A transaction can load at most
+   given acquire_acct_max.  A transaction can load at most
    FD_ACCDB_CACHE_LOADED_ACCOUNT_DATA_SIZE_LIMIT bytes of account data,
    programdata included, which is 63 accounts of over 1 MiB (315 for a
    bundle of 5 transactions). */
 
 FD_FN_CONST static inline ulong
-fd_accdb_cache_largest_class_acct_max( ulong min_reserved ) {
-  ulong acct_max     = (min_reserved+1UL)/2UL;
-  ulong txn_cnt      = (acct_max+FD_ACCDB_MAX_TX_ACCOUNT_LOCKS-1UL)/FD_ACCDB_MAX_TX_ACCOUNT_LOCKS;
+fd_accdb_cache_largest_class_acct_max( ulong acquire_acct_max ) {
+  ulong txn_cnt      = (acquire_acct_max+FD_ACCDB_MAX_TX_ACCOUNT_LOCKS-1UL)/FD_ACCDB_MAX_TX_ACCOUNT_LOCKS;
   ulong large_sz_min = fd_accdb_cache_slot_sz[ FD_ACCDB_CACHE_CLASS_CNT-2UL ]-FD_ACCDB_CACHE_META_SZ+1UL;
-  return fd_ulong_min( min_reserved, txn_cnt*(FD_ACCDB_CACHE_LOADED_ACCOUNT_DATA_SIZE_LIMIT/large_sz_min) );
+  return fd_ulong_min( 2UL*acquire_acct_max, txn_cnt*(FD_ACCDB_CACHE_LOADED_ACCOUNT_DATA_SIZE_LIMIT/large_sz_min) );
 }
 
 /* fd_accdb_cache_class_min_reserved returns the minimum number of
-   slots reserved for class c, given min_reserved. All classes apart
-   from the largest class need to have at least min_reserved.
+   slots reserved for class c, given acquire_acct_max. All classes apart
+   from the largest class need to have at least 2 slots per account.
    The largest class needs fd_accdb_cache_largest_class_acct_max
-   slots, and also a staging slot per account, so we add on half of
-   min_reserved. */
+   slots, and also a staging slot per account. */
 
 FD_FN_CONST static inline ulong
-fd_accdb_cache_class_min_reserved( ulong min_reserved,
+fd_accdb_cache_class_min_reserved( ulong acquire_acct_max,
                                    ulong c ) {
-  ulong staging_slots = fd_ulong_if( c==FD_ACCDB_CACHE_CLASS_CNT-1UL, (min_reserved+1UL)/2UL, 0UL );
+  ulong staging_slots = fd_ulong_if( c==FD_ACCDB_CACHE_CLASS_CNT-1UL, acquire_acct_max, 0UL );
   ulong load_slots    = fd_ulong_if( c==FD_ACCDB_CACHE_CLASS_CNT-1UL,
-                                     fd_accdb_cache_largest_class_acct_max( min_reserved ),
-                                     min_reserved );
+                                     fd_accdb_cache_largest_class_acct_max( acquire_acct_max ),
+                                     2UL*acquire_acct_max );
   return load_slots + staging_slots;
 }
 
@@ -169,15 +166,15 @@ fd_accdb_cache_class_min_reserved( ulong min_reserved,
    class_cnt is populated with the slot count for each class on return.
    The sum of class_cnt[c]*slot_sz[c] will not exceed cache_footprint.
 
-   Every class gets at least min_reserved entries, guaranteeing a
-   worst-case batch can execute fully in memory regardless of account
-   size mix.  See the min_reserved comment block above for the
-   derivation (currently 288 per concurrently-live transaction).
+   Every class gets at least fd_accdb_cache_class_min_reserved
+   entries, guaranteeing a worst-case batch can execute fully in memory
+   regardless of account size mix.  See the acquire_acct_max comment
+   block above for the derivation.
    Returns 0 if the budget is too small for these minimums, or 1 on
    success.
 
    The algorithm:
-   1) Reserves min_reserved of each class off the top.
+   1) Reserves each class's minimum off the top.
    2) Tops up classes toward working-set targets, subject to the
       remaining budget and estimated population maximums.
    3) Iteratively allocates remaining budget proportional to access
@@ -189,7 +186,7 @@ fd_accdb_cache_class_min_reserved( ulong min_reserved,
 
 int
 fd_accdb_cache_class_cnt( ulong   cache_footprint,
-                          ulong   min_reserved,
+                          ulong   acquire_acct_max,
                           ulong * class_cnt );
 
 ulong

@@ -5,7 +5,7 @@
 
 int
 fd_accdb_cache_class_cnt( ulong   cache_footprint,
-                          ulong   min_reserved,
+                          ulong   acquire_acct_max,
                           ulong * class_cnt ) {
   /* Estimated max account population per class on mainnet.  Based on a
      full mainnet snapshot (1.118B accounts, 363.7 GiB, slot 393863972)
@@ -68,7 +68,7 @@ fd_accdb_cache_class_cnt( ulong   cache_footprint,
      1800UL,  /* class 4: p99  ~1.0K, needs headroom for pre-evict to keep up */
       512UL,  /* class 5: p99    ~66, was wastefully sized at 1.3K */
       704UL,  /* class 6: p99   ~212 */
-      544UL,  /* class 7: p99   ~179; staging covered by MIN_RESERVED */
+      544UL,  /* class 7: p99   ~179; staging covered by the class minimum */
   };
 
   ulong slot_sz_sum = ( fd_accdb_cache_slot_sz[ 0UL ] +
@@ -80,22 +80,22 @@ fd_accdb_cache_class_cnt( ulong   cache_footprint,
                         fd_accdb_cache_slot_sz[ 6UL ] +
                         fd_accdb_cache_slot_sz[ 7UL ] );
 
-  /* min_reserved is a runtime parameter; guard the Phase-1 cost
+  /* acquire_acct_max is a runtime parameter; guard the Phase-1 cost
      multiplication against overflow before it wraps and makes the
      "budget too small" check below misbehave (a wrapped small value
      would pass the check and yield bogus class counts).
 
-     We use (2UL*slot_sz_sum) here because the largest size class can
-     get up to 1.5 x min_reserved slots (for staging). */
-  if( FD_UNLIKELY( min_reserved>ULONG_MAX/(2UL*slot_sz_sum) ) ) {
-    FD_LOG_WARNING(( "cache_min_reserved %lu too large (overflows minimum cost)", min_reserved ));
+     We use (3UL*slot_sz_sum) here because the largest size class can
+     get up to 3 x acquire_acct_max slots (for staging). */
+  if( FD_UNLIKELY( acquire_acct_max>ULONG_MAX/(3UL*slot_sz_sum) ) ) {
+    FD_LOG_WARNING(( "acquire_acct_max %lu too large (overflows minimum cost)", acquire_acct_max ));
     for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) class_cnt[ c ] = 0UL;
     return 0;
   }
 
   ulong minimum_cost = 0UL;
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
-    minimum_cost += fd_accdb_cache_class_min_reserved( min_reserved, c ) * fd_accdb_cache_slot_sz[c];
+    minimum_cost += fd_accdb_cache_class_min_reserved( acquire_acct_max, c ) * fd_accdb_cache_slot_sz[c];
   }
 
   if( FD_UNLIKELY( cache_footprint<minimum_cost ) ) {
@@ -118,7 +118,7 @@ fd_accdb_cache_class_cnt( ulong   cache_footprint,
 
   ulong remaining = cache_footprint;
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
-    class_cnt[c] = fd_accdb_cache_class_min_reserved( min_reserved, c );
+    class_cnt[c] = fd_accdb_cache_class_min_reserved( acquire_acct_max, c );
     remaining   -= class_cnt[c] * fd_accdb_cache_slot_sz[c];
   }
 

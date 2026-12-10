@@ -2510,7 +2510,7 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
     for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) take[ c ] = need[ c ] + fd_ulong_if( res_tracked( accdb, c ), extra, 0UL );
 
     if( FD_LIKELY( res_tracked( accdb, largest_class ) ) ) {
-      ulong acct_max        = fd_accdb_cache_largest_class_acct_max( accdb->shmem->cache_min_reserved );
+      ulong acct_max        = fd_accdb_cache_largest_class_acct_max( accdb->shmem->acquire_acct_max );
       ulong programdata_max = fd_ulong_sat_sub( acct_max, largest_class_reads );
       take[ largest_class ] = need[ largest_class ] + fd_ulong_min( extra, programdata_max );
     }
