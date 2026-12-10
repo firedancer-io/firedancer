@@ -167,11 +167,11 @@ main( int     argc,
     .acc_map      = acc_map,
     .acc_pool     = acc_pool,
     .max_accounts = MAX_ACCOUNTS,
-    .seed         = 0x1234abcdUL,
     .chain_mask   = (uint)( CHAIN_CNT-1UL ),
     .epoch_slot   = &epoch_slot,
     .epoch        = &epoch
   };
+  fd_hash32_seed_init( &idx.seed32, 0x1234abcdUL );
   uchar const * cache    [ FD_ACCDB_CACHE_CLASS_CNT ] = { lines    };
   ulong         cache_max[ FD_ACCDB_CACHE_CLASS_CNT ] = { LINE_CNT };
   FD_TEST( fd_backup_cache_init( scan, cache, cache_max, &idx ) );
