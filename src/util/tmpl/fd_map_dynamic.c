@@ -387,8 +387,17 @@ MAP_(join)( void * shmap ) {
   return slot;
 }
 
-static inline void * MAP_(leave) ( MAP_T * slot  ) { return (void *)MAP_(private_from_slot)( slot ); }
-static inline void * MAP_(delete)( void *  shmap ) { return shmap; }
+static inline void * MAP_(leave)( MAP_T * slot ) { return (void *)MAP_(private_from_slot)( slot ); }
+
+static inline void *
+MAP_(delete)( void * shmap ) {
+  MAP_(private_t) * map = (MAP_(private_t) *)shmap;
+  if( FD_UNLIKELY( !map || map->magic!=MAP_MAGIC ) ) return NULL;
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( map->magic ) = 0UL;
+  FD_COMPILER_MFENCE();
+  return shmap;
+}
 
 FD_FN_PURE static inline ulong MAP_(key_cnt)    ( MAP_T const * slot ) { return MAP_(private_from_slot_const)( slot )->key_cnt;       }
 FD_FN_PURE static inline ulong MAP_(key_max)    ( MAP_T const * slot ) { return MAP_(private_from_slot_const)( slot )->slot_mask;     }

@@ -2,10 +2,11 @@
 #define HEADER_fd_src_flamenco_runtime_fd_txncache_shmem_h
 
 #include "../../util/fd_util_base.h"
+#include "../../util/fd_hash32.h"
 
 #define FD_TXNCACHE_SHMEM_ALIGN (4096UL)
 
-#define FD_TXNCACHE_SHMEM_MAGIC (0xF17EDA2CE58CC4E1UL) /* FIREDANCE SMCCHE V1 */
+#define FD_TXNCACHE_SHMEM_MAGIC (0xF17EDA2CE58CC4E2UL ^ (FD_HASH32_HAS_AES<<8)) /* FIREDANCE SMCCHE V2 */
 
 /* FD_TXNCACHE_MAX_SLOT_DELTAS is the practical bound on the maximum
    number of slot deltas that can be stored into the txncache.  This

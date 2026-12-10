@@ -187,6 +187,10 @@ main( int     argc,
 
   FD_TEST( map_leave ( map   )==shmap       );
   FD_TEST( map_delete( shmap )==(void *)mem );
+  FD_TEST( !map_join  ( shmap )             );
+  FD_TEST( !map_delete( shmap )             );
+  FD_TEST( !map_join  ( NULL  )             );
+  FD_TEST( !map_delete( NULL  )             );
 
   /* test handholding */
 #if FD_HAS_HOSTED && FD_TMPL_USE_HANDHOLDING
