@@ -1785,18 +1785,17 @@ snap_start( fd_snapmk_t *                  ctx,
              "snapshot-%lu-%s.tar.zst", ctx->bank->f.slot, encoded_hash ) );
   }
 
-  /* Skip the snapshot if the disk is short on space.  Must run before
-     the accdb request, which clears the changed accounts on a full. */
+  /* Skip the snapshot when the disk lacks room for the largest
+     snapshot of this kind plus an eighth.  Runs before the accdb
+     request, which clears the changed accounts on a full. */
   uint  slot0   = incremental ? ctx->snap_full_max : 0U;
   uint  slot1   = incremental ? ctx->snap_max      : ctx->snap_full_max;
   ulong need_sz = 0UL;
   for( uint i=slot0; i<slot1; i++ ) need_sz = fd_ulong_max( need_sz, ctx->pool_sz[ i ] );
-  /* The largest snapshot of this kind plus an eighth, for growth and
-     other writers on the same disk. */
   need_sz += need_sz/8UL;
   struct statfs st;
   if( FD_LIKELY( !fstatfs( ctx->snap_dir_fd, &st ) ) ) {
-    ulong free_sz = (ulong)st.f_bavail*(ulong)st.f_bsize + ctx->pool_sz[ snap_pool_select( ctx ) ];
+    ulong free_sz = (ulong)st.f_bavail*(ulong)st.f_frsize + ctx->pool_sz[ snap_pool_select( ctx ) ];
     if( FD_UNLIKELY( free_sz<need_sz ) ) {
       FD_LOG_WARNING(( "skipping %s snapshot at slot %lu, %s has %lu MiB free but needs about %lu MiB",
                        incremental ? "incremental" : "full", ctx->bank->f.slot, ctx->snap_dir, free_sz>>20, need_sz>>20 ));
