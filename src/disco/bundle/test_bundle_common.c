@@ -98,6 +98,11 @@ test_bundle_env_create( test_bundle_env_t * env,
   state->waker_client_idx = 0UL;
   state->grpc_buf_max     = 16384UL + sizeof(fd_h2_frame_hdr_t);
 
+  state->adns_mem = fd_wksp_alloc_laddr( wksp, fd_adns_align(), fd_adns_footprint( FD_BUNDLE_DNS_REQ_MAX ), 1UL );
+  FD_TEST( state->adns_mem );
+  state->adns = fd_adns_join( fd_adns_new( state->adns_mem, FD_BUNDLE_DNS_REQ_MAX, FD_WAKER_INNER_FD( state->waker_client_idx ) ) );
+  FD_TEST( state->adns );
+
   fd_bundle_client_t * jito = env->jito;
   state->jito                = jito;
   jito->grpc.ctx             = state;
@@ -217,6 +222,7 @@ test_bundle_env_destroy( test_bundle_env_t * env ) {
     FD_TEST( 0==close( env->state->jito->grpc.sock.fd ) );
     env->state->jito->grpc.sock.fd = -1;
   }
+  fd_wksp_free_laddr( fd_adns_delete( fd_adns_leave( env->state->adns ) ) );
   fd_wksp_free_laddr( fd_mcache_delete( fd_mcache_leave( env->out_mcache ) ) );
   fd_wksp_free_laddr( fd_dcache_delete( fd_dcache_leave( env->out_dcache ) ) );
   fd_wksp_free_laddr( env->state->jito->grpc.grpc_client_mem );

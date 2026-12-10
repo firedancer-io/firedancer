@@ -5,7 +5,7 @@ scheduling, keyguard/keyswitch integration, sleep-mode gating, and
 publishing received packets/bundles downstream to `verify`.
 
 Protocol clients are decoupled from the tile shell and share common
-non-blocking socket, TLS, HTTP/2 gRPC, keepalive,
+non-blocking socket, async DNS (`fd_adns`), TLS, HTTP/2 gRPC, keepalive,
 publish, and auth helpers (`fd_bundle_tile_private.h`,
 `fd_bundle_common.c`, `fd_bundle_auth.c`, `fd_keepalive.h`):
 
