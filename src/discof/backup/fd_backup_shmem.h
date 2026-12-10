@@ -94,7 +94,8 @@ struct __attribute__((aligned(128))) fd_backup_worker_stats {
   ulong compress_ticks;
   ulong sort_ticks;
   ulong io_blocked_ticks;
-  ulong reserved[ 5 ];
+  ulong write_err; /* a write ran out of disk space this job */
+  ulong reserved[ 4 ];
 };
 
 typedef struct fd_backup_worker_stats fd_backup_worker_stats_t;

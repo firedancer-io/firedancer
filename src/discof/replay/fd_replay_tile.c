@@ -4191,9 +4191,11 @@ snapmk_done( fd_replay_tile_t *  ctx,
   FD_CHECK_CRIT( bank, "invalid snapmk.bank_idx" );
   FD_CHECK_CRIT( bank->refcnt > 0UL, "invalid snapmk.bank_idx refcnt" );
 
-  /* A completed full snapshot becomes the base of later incrementals. */
-  if( FD_LIKELY( success && !ctx->snapmk.incremental ) ) {
-    ctx->snapmk.base_slot = bank->f.slot;
+  /* A completed full snapshot becomes the base of later incrementals.
+     A failed one already cleared accdb's changed accounts, so there is
+     no base until the next full snapshot completes. */
+  if( FD_LIKELY( !ctx->snapmk.incremental ) ) {
+    ctx->snapmk.base_slot = success ? bank->f.slot : ULONG_MAX;
   }
 
   if( FD_LIKELY( success ) ) {

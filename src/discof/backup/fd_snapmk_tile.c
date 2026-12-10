@@ -50,7 +50,6 @@
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/stat.h>
-#include <sys/vfs.h>
 #include <unistd.h>
 #include <stdatomic.h>
 
@@ -127,6 +126,7 @@ struct fd_snapmk {
   /* snapshot files */
 
   int  snap_fd;     /* current snapshot (-1 if idle) */
+  int  write_err;   /* a write ran out of disk space this job */
   int  snap_dir_fd; /* dirfd to prevent hijacking */
   char snap_dir  [ PATH_MAX ];
   char final_name[ FD_SNAP_NAME_MAX ];
@@ -549,6 +549,27 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->rd_seq_cache = ULONG_MAX;
 }
 
+/* snapmk_write writes sz bytes to the snapshot file and returns how
+   many were written.  Once a write runs out of disk space, the rest of
+   the snapshot is not written. */
+
+static ulong
+snapmk_write( fd_snapmk_t * ctx,
+              void const *  buf,
+              ulong         sz ) {
+  if( FD_UNLIKELY( ctx->write_err ) ) return 0UL;
+  ulong wr_sz;
+  int err = fd_io_write( ctx->snap_fd, buf, sz, sz, &wr_sz );
+  if( FD_UNLIKELY( err==ENOSPC || err==EDQUOT ) ) {
+    ctx->write_err = 1;
+    return 0UL;
+  }
+  if( FD_UNLIKELY( err ) ) {
+    FD_LOG_ERR(( "fd_io_write failed: %i-%s", err, fd_io_strerror( err ) ));
+  }
+  return wr_sz;
+}
+
 /* zip_reset discards any buffered data and assumes that the compression
    stream is clean (last frame was finished). */
 
@@ -622,21 +643,10 @@ zip_flush( fd_snapmk_t *     ctx,
   }
 
   /* Write compressed bytes to file */
-  ulong comp_wr_;
   ulong comp_sz = ctx->comp_buf.pos;
   t0 = fd_tickcount();
-  int wr_err = fd_io_write(
-      ctx->snap_fd,
-      ctx->comp,
-      comp_sz, comp_sz,
-      &comp_wr_ );
+  ulong comp_wr_ = snapmk_write( ctx, ctx->comp, comp_sz );
   t1 = fd_tickcount();
-  if( FD_UNLIKELY( wr_err ) ) {
-    FD_LOG_ERR(( "fd_io_write failed: %s", fd_io_strerror( wr_err ) ));
-  }
-  if( FD_UNLIKELY( comp_wr_ != comp_sz ) ) {
-    FD_LOG_ERR(( "fd_io_write did not write full buffer (expected %lu bytes, wrote %lu bytes)", comp_sz, comp_wr_ ));
-  }
   ctx->metrics.bytes_written    += comp_wr_;
   ctx->metrics.io_blocked_ticks += (ulong)( t1-t0 );
   if( FD_LIKELY( comp_sz ) ) fd_histf_sample( ctx->metrics.disk_write_hist, (ulong)( t1-t0 ) );
@@ -677,21 +687,14 @@ zip_align( fd_snapmk_t * ctx ) {
     uchar frame_hdr[ 8 ];
     FD_STORE( uint, frame_hdr,   ZSTD_MAGIC_SKIPPABLE_START );
     FD_STORE( uint, frame_hdr+4, (uint)( pad_sz-8 ) );
-    ulong wr_sz_;
-    int err = fd_io_write( ctx->snap_fd, frame_hdr, 8UL, 8UL, &wr_sz_ );
-    if( FD_UNLIKELY( err ) ) {
-      FD_LOG_ERR(( "fd_io_write failed: %i-%s", err, fd_io_strerror( err ) ));
-    }
     static uchar const zero[ 4096UL ] = {0};
-    err = fd_io_write( ctx->snap_fd, zero, pad_sz-8UL, pad_sz-8UL, &wr_sz_ );
-    if( FD_UNLIKELY( err ) ) {
-      FD_LOG_ERR(( "fd_io_write failed: %i-%s", err, fd_io_strerror( err ) ));
-    }
+    ulong wr_sz = snapmk_write( ctx, frame_hdr, 8UL );
+    wr_sz      += snapmk_write( ctx, zero, pad_sz-8UL );
     long t1 = fd_tickcount();
-    ctx->metrics.bytes_written    += pad_sz;
+    ctx->metrics.bytes_written    += wr_sz;
     ctx->metrics.io_blocked_ticks += (ulong)( t1-t0 );
     fd_histf_sample( ctx->metrics.disk_write_hist, (ulong)( t1-t0 ) );
-    ctx->pool_sz[ ctx->snap_idx ] += pad_sz;
+    ctx->pool_sz[ ctx->snap_idx ] += wr_sz;
     ctx->zstd_padding_sz          += pad_sz;
   }
   atomic_store_explicit( ctx->file_off_p, aoff, memory_order_release );
@@ -836,6 +839,31 @@ snapmk_done_rename( fd_snapmk_t * ctx ) {
                 (double)file_sz/1e9 ));
 
   ctx->state = SNAPMK_STATE_DONE;
+}
+
+/* snapmk_done_drop gives up on a snapshot that ran out of disk space.
+   The partial file is emptied and its pool slot stays free. */
+
+static void
+snapmk_done_drop( fd_snapmk_t * ctx ) {
+  fd_backup_inode_t * inode = &ctx->pool[ ctx->snap_idx ];
+  if( FD_UNLIKELY( ftruncate( ctx->snap_fd, 0L ) ) ) {
+    FD_LOG_ERR(( "ftruncate(%s) failed: %i-%s", inode->name, errno, fd_io_strerror( errno ) ));
+  }
+  struct flock lock = {
+    .l_type   = F_UNLCK,
+    .l_whence = SEEK_SET
+  };
+  if( FD_UNLIKELY( fcntl( ctx->snap_fd, F_SETLK, &lock ) ) ) {
+    FD_LOG_ERR(( "fcntl(F_UNLCK, %s) failed: %i-%s",
+                 inode->name, errno, fd_io_strerror( errno ) ));
+  }
+  ctx->pool_sz[ ctx->snap_idx ] = 0UL;
+  ctx->snap_fd     = -1;
+  ctx->end_time    = fd_log_wallclock();
+  ctx->fail_result = FD_EVENT_SNAPSHOT_CREATED_RESULT_NOT_ENOUGH_DISK_SPACE;
+  FD_LOG_WARNING(( "dropped %s snapshot at slot %lu, %s ran out of disk space",
+                   ctx->incremental ? "incremental" : "full", ctx->bank->f.slot, ctx->snap_dir ));
 }
 
 /* snapshot_sync_transition requests accdb to advance the snapshot sync
@@ -1524,9 +1552,13 @@ after_credit( fd_snapmk_t *       ctx,
     /* all data written to snapshot, file not yet structurally clean;
        now write end-of-snapshot marker */
     *charge_busy = 1;
-    snapmk_eof_marker ( ctx );
-    snapmk_done_rename( ctx );
-    broadcast_prepare ( ctx );
+    snapmk_eof_marker( ctx );
+    for( ulong i=0UL; i<ctx->zp_cnt; i++ ) {
+      ctx->write_err |= !!__atomic_load_n( &ctx->stats->worker[ i ].write_err, __ATOMIC_ACQUIRE );
+    }
+    if( FD_UNLIKELY( ctx->write_err ) ) snapmk_done_drop  ( ctx );
+    else                                snapmk_done_rename( ctx );
+    broadcast_prepare( ctx );
     ctx->state = SNAPMK_STATE_DONE;
     break;
   case SNAPMK_STATE_DONE: {
@@ -1535,6 +1567,10 @@ after_credit( fd_snapmk_t *       ctx,
     ulong ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_DONE, 0, 1, 0 );
     if( broadcast( ctx, stem, ctl, charge_busy ) ) {
       snapshot_sync_transition( ctx, FD_ACCDB_SNAPSHOT_SYNC_RUNNING, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
+      if( FD_UNLIKELY( ctx->write_err ) ) {
+        ctx->state = SNAPMK_STATE_FAIL;
+        break;
+      }
       fd_snapmk_msg_created_t * msg = &snapmk_msg_alloc( ctx )->created;
       *msg = (fd_snapmk_msg_created_t) {
         .slot      = ctx->bank->f.slot,
@@ -1774,38 +1810,6 @@ snap_start( fd_snapmk_t *                  ctx,
   }
   ulong root_generation = __atomic_load_n( &ctx->accdb_shfork[ root_fork_id.val ].generation, __ATOMIC_ACQUIRE );
 
-  /* final name of snap (during compression has a "partial" name) */
-  char encoded_hash[ FD_BASE58_ENCODED_32_SZ ];
-  fd_base58_encode_32( ctx->snap_hash, NULL, encoded_hash );
-  if( FD_UNLIKELY( incremental ) ) {
-    FD_TEST( fd_cstr_printf_check( ctx->final_name, FD_SNAP_NAME_MAX, NULL,
-             "incremental-snapshot-%lu-%lu-%s.tar.zst", ctx->base_slot, ctx->bank->f.slot, encoded_hash ) );
-  } else {
-    FD_TEST( fd_cstr_printf_check( ctx->final_name, FD_SNAP_NAME_MAX, NULL,
-             "snapshot-%lu-%s.tar.zst", ctx->bank->f.slot, encoded_hash ) );
-  }
-
-  /* Skip the snapshot when the disk lacks room for the largest
-     snapshot of this kind plus an eighth.  Runs before the accdb
-     request, which clears the changed accounts on a full. */
-  uint  slot0   = incremental ? ctx->snap_full_max : 0U;
-  uint  slot1   = incremental ? ctx->snap_max      : ctx->snap_full_max;
-  ulong need_sz = 0UL;
-  for( uint i=slot0; i<slot1; i++ ) need_sz = fd_ulong_max( need_sz, ctx->pool_sz[ i ] );
-  need_sz += need_sz/8UL;
-  struct statfs st;
-  if( FD_LIKELY( !fstatfs( ctx->snap_dir_fd, &st ) ) ) {
-    ulong free_sz = (ulong)st.f_bavail*(ulong)st.f_frsize + ctx->pool_sz[ snap_pool_select( ctx ) ];
-    if( FD_UNLIKELY( free_sz<need_sz ) ) {
-      FD_LOG_WARNING(( "skipping %s snapshot at slot %lu, %s has %lu MiB free but needs about %lu MiB",
-                       incremental ? "incremental" : "full", ctx->bank->f.slot, ctx->snap_dir, free_sz>>20, need_sz>>20 ));
-      ctx->end_time    = fd_log_wallclock();
-      ctx->fail_result = FD_EVENT_SNAPSHOT_CREATED_RESULT_NOT_ENOUGH_DISK_SPACE;
-      ctx->state       = SNAPMK_STATE_FAIL;
-      return -1;
-    }
-  }
-
   /* wait for accdb to disable compaction */
   ulong sync_req = incremental ? FD_ACCDB_SNAPSHOT_SYNC_START_INCR
                                : FD_ACCDB_SNAPSHOT_SYNC_START_FULL;
@@ -1824,6 +1828,17 @@ snap_start( fd_snapmk_t *                  ctx,
 
   /* user might have changed available snapshots */
   fd_snap_pool_recover( ctx->snap_dir_fd, ctx->snap_dir, ctx->pool, ctx->snap_max );
+
+  /* final name of snap (during compression has a "partial" name) */
+  char encoded_hash[ FD_BASE58_ENCODED_32_SZ ];
+  fd_base58_encode_32( ctx->snap_hash, NULL, encoded_hash );
+  if( FD_UNLIKELY( incremental ) ) {
+    FD_TEST( fd_cstr_printf_check( ctx->final_name, FD_SNAP_NAME_MAX, NULL,
+             "incremental-snapshot-%lu-%lu-%s.tar.zst", ctx->base_slot, ctx->bank->f.slot, encoded_hash ) );
+  } else {
+    FD_TEST( fd_cstr_printf_check( ctx->final_name, FD_SNAP_NAME_MAX, NULL,
+             "snapshot-%lu-%s.tar.zst", ctx->bank->f.slot, encoded_hash ) );
+  }
 
   uint snap_idx = snap_pool_acquire( ctx, stem );
   if( FD_UNLIKELY( snap_idx==UINT_MAX ) ) {
@@ -1858,6 +1873,7 @@ snap_start( fd_snapmk_t *                  ctx,
   ctx->comp_buf.pos    = 0UL;
   ctx->comp_buf.size   = COMP_BUF_SZ;
   ctx->zstd_frame_open = 0;
+  ctx->write_err       = 0;
   ctx->zstd_data_frame_cnt = 0UL;
   ctx->zstd_padding_sz = 0UL;
   ctx->uncompressed_sz = 0UL;

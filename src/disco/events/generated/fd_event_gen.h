@@ -471,7 +471,7 @@ fd_event_block_completed_footprint( fd_event_block_completed_t const * msg ) {
 /* Snapshot production result. */
 #define FD_EVENT_SNAPSHOT_CREATED_RESULT_SUCCESS                       (1) /* The snapshot was produced and published to the local snapshot directory. */
 #define FD_EVENT_SNAPSHOT_CREATED_RESULT_TOO_MANY_INCREMENTAL_ACCOUNTS (2) /* The incremental snapshot could not be produced because more accounts changed than snapshots.max_incremental_snapshot_accounts permits. */
-#define FD_EVENT_SNAPSHOT_CREATED_RESULT_NOT_ENOUGH_DISK_SPACE         (3) /* The snapshot was skipped because the snapshot directory did not have enough free space. */
+#define FD_EVENT_SNAPSHOT_CREATED_RESULT_NOT_ENOUGH_DISK_SPACE         (3) /* The snapshot was dropped because writing it ran out of disk space. */
 
 /* Zstandard compression strategy. */
 #define FD_EVENT_SNAPSHOT_CREATED_ZSTD_STRATEGY_FAST     (1) /* Zstandard fast strategy. */

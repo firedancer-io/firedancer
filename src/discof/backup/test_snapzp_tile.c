@@ -310,6 +310,40 @@ check_handlers( void ) {
   FD_TEST( 0==munmap( snapmk_buf, 4096UL ) );
 }
 
+/* check_disk_full points a tile at /dev/full.  The first flush runs
+   out of disk space without aborting, later flushes write nothing, the
+   flush message reports the failure, and the next job starts clean. */
+
+static void
+check_disk_full( void ) {
+  int full_fd = open( "/dev/full", O_WRONLY|O_CLOEXEC );
+  FD_TEST( full_fd>=0 );
+
+  fd_snapzp_t * ctx = tile_new( 0UL );
+  appendvec_slot_ticket = 10UL;
+  msg_start( ctx, &(fd_backup_start_msg_t){ .slot = 10UL, .slot_lo = 0UL } );
+  ctx->snap_fd = full_fd;
+
+  for( ulong i=0UL; i<3UL; i++ ) {
+    ctx->raw_buf.pos  = 0UL;
+    ctx->raw_buf.size = FD_TAR_BLOCK_SZ;
+    zip_flush( ctx );
+    FD_TEST( ctx->write_err );
+  }
+  FD_TEST( !ctx->metrics.bytes_written );
+
+  ulong ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_FLUSH, 0, 0, 0 );
+  FD_TEST( !returnable_frag( ctx, 0UL, 0UL, 0UL, 0UL, 0UL, ctl, 0UL, 0UL, NULL ) );
+  FD_TEST( stats->worker[ 0 ].write_err==1UL );
+
+  msg_start( ctx, &(fd_backup_start_msg_t){ .slot = 20UL, .slot_lo = 0UL } );
+  FD_TEST( !ctx->write_err );
+  FD_TEST( !stats->worker[ 0 ].write_err );
+
+  FD_TEST( 0==close( full_fd ) );
+  FD_TEST( 0==munmap( ctx, fd_ulong_align_up( sizeof(fd_snapzp_t), 4096UL ) ) );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -328,6 +362,7 @@ main( int     argc,
   check_names( 100UL, 98UL, incr, 5UL );
 
   check_handlers();
+  check_disk_full();
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

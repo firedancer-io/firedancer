@@ -59,11 +59,6 @@ fstat: (and (>= (arg 0) pool_min_fd)
 # snapshot: locate snapshot files
 getdents64: (eq (arg 0) dir_fd)
 
-# snapshot: check free space before starting a snapshot
-#
-# arg 0 is the file descriptor of the snapshots directory.
-fstatfs: (eq (arg 0) dir_fd)
-
 # snapshot: locate snapshot files
 newfstatat: (and (eq (arg 0) dir_fd)
                  (eq (arg 3) "AT_SYMLINK_NOFOLLOW"))
