@@ -1,34 +1,13 @@
-# Bundle tile 2.0
+# Bundle tile
 
-This directory contains a rewrite of the "bundle" tile.
+The bundle tile (`fd_bundle_tile.c`) owns tile lifecycle, epoll/stem
+scheduling, keyguard/keyswitch integration, sleep-mode gating, and
+publishing received packets/bundles downstream to `verify`.
 
-## Feature checklist
+Protocol clients are decoupled from the tile shell and share common
+non-blocking socket, TLS, HTTP/2 gRPC, keepalive,
+publish, and auth helpers (`fd_bundle_tile_private.h`,
+`fd_bundle_common.c`, `fd_bundle_auth.c`, `fd_keepalive.h`):
 
-**Bundle tile 1.0**
-
-Features supported by the old bundle tile:
-
-- [x] Packet delivery
-- [x] Bundle delivery
-- [X] gRPC over HTTP/2 connections without TLS
-- [x] gRPC over HTTP/2 connections with TLS
-- [x] Custom SNI
-- [x] Seccomp sandboxing
-- [x] Challenge-response auth token flow
-- [ ] Refresh auth token flow
-- [x] Basic metrics
-- [x] Connection time out
-- [ ] Reconnect back-off
-
-**Bundle tile 2.0**
-
-Features to ship in the new bundle tile:
-
-- [x] TCP performance metrics
-- [ ] HTTP/2 performance metrics
-- [ ] gRPC performance metrics
-- [x] SSL key log file
-
-**Unsure**
-
-- [ ] Power saving (yield to OS scheduler when I/O is inactive)
+- **Jito** (`fd_bundle_jito.c`): gRPC block-engine client for Jito
+  packets, bundles, and builder fee info.
