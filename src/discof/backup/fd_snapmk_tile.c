@@ -50,6 +50,7 @@
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 #include <stdatomic.h>
 
@@ -118,6 +119,7 @@ FD_STATIC_ASSERT( SNAPMK_STATE_STARTUP_BURST==FD_METRICS_ENUM_SNAPMK_JOB_STATE_V
 
 struct fd_snapmk {
   uint state;
+  int  fail_result; /* snapshot_created result sent in SNAPMK_STATE_FAIL */
 
   fd_backup_cache_t acc_cache[1];
   visited_set_t *   visited_set;
@@ -1595,7 +1597,7 @@ after_credit( fd_snapmk_t *       ctx,
   }
   case SNAPMK_STATE_FAIL: {
     fd_event_snapshot_created_t ev[1];
-    snapshot_event_init( ctx, FD_EVENT_SNAPSHOT_CREATED_RESULT_TOO_MANY_INCREMENTAL_ACCOUNTS, ev );
+    snapshot_event_init( ctx, ctx->fail_result, ev );
     snapmk_msg_alloc( ctx )->failed = (fd_snapmk_msg_failed_t) {
       .slot      = ctx->bank->f.slot,
       .base_slot = ctx->base_slot
@@ -1772,24 +1774,6 @@ snap_start( fd_snapmk_t *                  ctx,
   }
   ulong root_generation = __atomic_load_n( &ctx->accdb_shfork[ root_fork_id.val ].generation, __ATOMIC_ACQUIRE );
 
-  /* wait for accdb to disable compaction */
-  ulong sync_req = incremental ? FD_ACCDB_SNAPSHOT_SYNC_START_INCR
-                               : FD_ACCDB_SNAPSHOT_SYNC_START_FULL;
-  ulong sync_ack = snapshot_sync_request( ctx, FD_ACCDB_SNAPSHOT_SYNC_IDLE, sync_req );
-  if( FD_UNLIKELY( sync_ack==FD_ACCDB_SNAPSHOT_SYNC_FAIL ) ) {
-    FD_LOG_WARNING(( "cannot create incremental snapshot, too many accounts changed (increase [snapshots.max_incremental_snapshot_accounts])" ));
-    snapshot_sync_transition( ctx, FD_ACCDB_SNAPSHOT_SYNC_FAIL, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
-    ctx->end_time = fd_log_wallclock();
-    ctx->state = SNAPMK_STATE_FAIL;
-    return -1;
-  }
-  if( FD_UNLIKELY( sync_ack!=FD_ACCDB_SNAPSHOT_SYNC_RUNNING ) ) {
-    FD_LOG_CRIT(( "unexpected accdb snapshot sync state %lu", sync_ack ));
-  }
-
-  /* user might have changed available snapshots */
-  fd_snap_pool_recover( ctx->snap_dir_fd, ctx->snap_dir, ctx->pool, ctx->snap_max );
-
   /* final name of snap (during compression has a "partial" name) */
   char encoded_hash[ FD_BASE58_ENCODED_32_SZ ];
   fd_base58_encode_32( ctx->snap_hash, NULL, encoded_hash );
@@ -1800,6 +1784,47 @@ snap_start( fd_snapmk_t *                  ctx,
     FD_TEST( fd_cstr_printf_check( ctx->final_name, FD_SNAP_NAME_MAX, NULL,
              "snapshot-%lu-%s.tar.zst", ctx->bank->f.slot, encoded_hash ) );
   }
+
+  /* Skip the snapshot if the disk is short on space.  Must run before
+     the accdb request, which clears the changed accounts on a full. */
+  uint  slot0   = incremental ? ctx->snap_full_max : 0U;
+  uint  slot1   = incremental ? ctx->snap_max      : ctx->snap_full_max;
+  ulong need_sz = 0UL;
+  for( uint i=slot0; i<slot1; i++ ) need_sz = fd_ulong_max( need_sz, ctx->pool_sz[ i ] );
+  /* The largest snapshot of this kind plus an eighth, for growth and
+     other writers on the same disk. */
+  need_sz += need_sz/8UL;
+  struct statfs st;
+  if( FD_LIKELY( !fstatfs( ctx->snap_dir_fd, &st ) ) ) {
+    ulong free_sz = (ulong)st.f_bavail*(ulong)st.f_bsize + ctx->pool_sz[ snap_pool_select( ctx ) ];
+    if( FD_UNLIKELY( free_sz<need_sz ) ) {
+      FD_LOG_WARNING(( "skipping %s snapshot at slot %lu, %s has %lu MiB free but needs about %lu MiB",
+                       incremental ? "incremental" : "full", ctx->bank->f.slot, ctx->snap_dir, free_sz>>20, need_sz>>20 ));
+      ctx->end_time    = fd_log_wallclock();
+      ctx->fail_result = FD_EVENT_SNAPSHOT_CREATED_RESULT_NOT_ENOUGH_DISK_SPACE;
+      ctx->state       = SNAPMK_STATE_FAIL;
+      return -1;
+    }
+  }
+
+  /* wait for accdb to disable compaction */
+  ulong sync_req = incremental ? FD_ACCDB_SNAPSHOT_SYNC_START_INCR
+                               : FD_ACCDB_SNAPSHOT_SYNC_START_FULL;
+  ulong sync_ack = snapshot_sync_request( ctx, FD_ACCDB_SNAPSHOT_SYNC_IDLE, sync_req );
+  if( FD_UNLIKELY( sync_ack==FD_ACCDB_SNAPSHOT_SYNC_FAIL ) ) {
+    FD_LOG_WARNING(( "cannot create incremental snapshot, too many accounts changed (increase [snapshots.max_incremental_snapshot_accounts])" ));
+    snapshot_sync_transition( ctx, FD_ACCDB_SNAPSHOT_SYNC_FAIL, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
+    ctx->end_time    = fd_log_wallclock();
+    ctx->fail_result = FD_EVENT_SNAPSHOT_CREATED_RESULT_TOO_MANY_INCREMENTAL_ACCOUNTS;
+    ctx->state       = SNAPMK_STATE_FAIL;
+    return -1;
+  }
+  if( FD_UNLIKELY( sync_ack!=FD_ACCDB_SNAPSHOT_SYNC_RUNNING ) ) {
+    FD_LOG_CRIT(( "unexpected accdb snapshot sync state %lu", sync_ack ));
+  }
+
+  /* user might have changed available snapshots */
+  fd_snap_pool_recover( ctx->snap_dir_fd, ctx->snap_dir, ctx->pool, ctx->snap_max );
 
   uint snap_idx = snap_pool_acquire( ctx, stem );
   if( FD_UNLIKELY( snap_idx==UINT_MAX ) ) {
