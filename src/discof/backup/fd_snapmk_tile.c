@@ -543,6 +543,10 @@ unprivileged_init( fd_topo_t const *      topo,
   if( FD_UNLIKELY( ZSTD_isError( zst_err ) ) ) {
     FD_LOG_ERR(( "ZSTD_CCtx_setParameter(ZSTD_c_compressionLevel) failed: %s", ZSTD_getErrorName( zst_err ) ));
   }
+  zst_err = ZSTD_CCtx_setParameter( ctx->zst, ZSTD_c_contentSizeFlag, 1 );
+  if( FD_UNLIKELY( ZSTD_isError( zst_err ) ) ) {
+    FD_LOG_ERR(( "ZSTD_CCtx_setParameter(ZSTD_c_contentSizeFlag) failed: %s", ZSTD_getErrorName( zst_err ) ));
+  }
   ctx->raw_buf  = (ZSTD_inBuffer ){ .src = ctx->raw,  .size = 0UL         };
   ctx->comp_buf = (ZSTD_outBuffer){ .dst = ctx->comp, .size = COMP_BUF_SZ };
 
@@ -589,6 +593,12 @@ zip_flush( fd_snapmk_t *     ctx,
 
   /* Compress chunk */
   ulong raw_pos = ctx->raw_buf.pos;
+  if( FD_LIKELY( !ctx->zstd_frame_open && directive==ZSTD_e_end ) ) {
+    ulong err = ZSTD_CCtx_setPledgedSrcSize( ctx->zst, ctx->raw_buf.size - raw_pos );
+    if( FD_UNLIKELY( ZSTD_isError( err ) ) ) {
+      FD_LOG_ERR(( "ZSTD_CCtx_setPledgedSrcSize failed: %s", ZSTD_getErrorName( err ) ));
+    }
+  }
   long  t0  = fd_tickcount();
   ulong ret = ZSTD_compressStream2( ctx->zst, &ctx->comp_buf, &ctx->raw_buf, directive );
   long  t1  = fd_tickcount();
@@ -745,7 +755,7 @@ snapmk_status_cache_prepare( fd_snapmk_t * ctx ) {
 static int
 snapmk_status_cache( fd_snapmk_t * ctx ) {
   if( FD_UNLIKELY( ctx->raw_buf.size + FD_TXNCACHE_WRITER_BUF_MIN > RAW_BUF_SZ ) ) {
-    zip_flush( ctx, ZSTD_e_continue );
+    zip_flush( ctx, ZSTD_e_end );
     return 1;
   }
   ulong   buf_rem  = RAW_BUF_SZ - ctx->raw_buf.size;
@@ -753,8 +763,10 @@ snapmk_status_cache( fd_snapmk_t * ctx ) {
   ulong   chunk_sz = fd_txncache_writer_serialize( ctx->txncache_writer, chunk, buf_rem );
   if( FD_UNLIKELY( !chunk_sz ) ) { /* done serializing? */
     FD_CHECK_CRIT( ctx->status_cache_sz==ctx->status_cache_expected_sz, "status cache size does not match its TAR header" );
-    zip_flush( ctx, ZSTD_e_continue );
     ulong pad = fd_ulong_align_up( ctx->status_cache_sz, sizeof(fd_tar_meta_t) ) - ctx->status_cache_sz;
+    if( FD_UNLIKELY( ctx->raw_buf.size + pad > RAW_BUF_SZ ) ) {
+      zip_flush( ctx, ZSTD_e_end );
+    }
     if( pad ) {
       static uchar const zero[ sizeof(fd_tar_meta_t) ] = {0};
       zip_append( ctx, zero, pad );
@@ -765,7 +777,6 @@ snapmk_status_cache( fd_snapmk_t * ctx ) {
   }
   ctx->raw_buf.size    += chunk_sz;
   ctx->status_cache_sz += chunk_sz;
-  zip_flush( ctx, ZSTD_e_continue );
   return 1;
 }
 
@@ -1166,6 +1177,13 @@ snapmk_tar_headers( fd_snapmk_t * ctx ) {
   ctx->manifest_pad = fd_ulong_align_up( ctx->manifest_sz, 512UL ) - ctx->manifest_sz;
 
   zip_flush( ctx, ZSTD_e_end );
+
+  /* Pledge the manifest frame size up front so streaming chunks stay
+     in one frame with a known content size. */
+  ulong zst_err = ZSTD_CCtx_setPledgedSrcSize( ctx->zst, ctx->manifest_sz + ctx->manifest_pad );
+  if( FD_UNLIKELY( ZSTD_isError( zst_err ) ) ) {
+    FD_LOG_ERR(( "ZSTD_CCtx_setPledgedSrcSize failed: %s", ZSTD_getErrorName( zst_err ) ));
+  }
 }
 
 /* snapmk_manifest_chunk writes out a chunk of snapshot manifest data.
@@ -1187,10 +1205,12 @@ snapmk_manifest_chunk( fd_snapmk_t * ctx ) {
   if( FD_LIKELY( chunk_sz ) ) return 1;
 
   /* Done compressing manifest */
-  zip_flush( ctx, ZSTD_e_continue );
+  if( FD_UNLIKELY( ctx->raw_buf.size + ctx->manifest_pad > RAW_BUF_SZ ) ) {
+    zip_flush( ctx, ZSTD_e_continue );
+  }
   if( ctx->manifest_pad ) {
-    fd_memset( ctx->raw, 0, ctx->manifest_pad );
-    ctx->raw_buf.size = ctx->manifest_pad;
+    fd_memset( ctx->raw + ctx->raw_buf.size, 0, ctx->manifest_pad );
+    ctx->raw_buf.size += ctx->manifest_pad;
   }
   zip_flush( ctx, ZSTD_e_end );
   zip_align( ctx );
@@ -1824,10 +1844,11 @@ snap_start( fd_snapmk_t *                  ctx,
 
   /* compression buffers */
 
-  ctx->raw_buf.size  = 0UL;
-  ctx->raw_buf.pos   = 0UL;
-  ctx->comp_buf.pos  = 0UL;
-  ctx->comp_buf.size = COMP_BUF_SZ;
+  ctx->raw_buf.size    = 0UL;
+  ctx->raw_buf.pos     = 0UL;
+  ctx->comp_buf.pos    = 0UL;
+  ctx->comp_buf.size   = COMP_BUF_SZ;
+  ctx->zstd_frame_open = 0;
   ctx->zstd_data_frame_cnt = 0UL;
   ctx->zstd_padding_sz = 0UL;
   ctx->uncompressed_sz = 0UL;
@@ -1857,7 +1878,7 @@ snap_start( fd_snapmk_t *                  ctx,
   ctx->delta.ele_cnt   = 0UL;
   ctx->delta.ele_total = incremental ? __atomic_load_n( &ctx->accdb_shmem->delta.head, __ATOMIC_RELAXED ) : 0UL;
 
-  visited_set_null( ctx->visited_set );
+  if( FD_LIKELY( !incremental ) ) visited_set_null( ctx->visited_set );
 
   ctx->state              = SNAPMK_STATE_START;
   ctx->zp_ready           = 0UL;
