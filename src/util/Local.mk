@@ -4,7 +4,7 @@ $(call make-lib,fd_util_extra)
 # util only the ctl tools and tests link
 $(call make-lib,fd_util_test)
 $(call add-hdrs,fd_util_base.h fd_util.h)
-$(call add-hdrs,fd_hash.h fd_hash32.h)
+$(call add-hdrs,fd_hash.h fd_hash32.h fd_hash_aes.h)
 $(call add-objs,fd_hash fd_hash32 fd_hash_legacy fd_util,fd_util)
 $(call add-hdrs,fd_version.h)
 $(call add-objs,fd_version,fd_util)

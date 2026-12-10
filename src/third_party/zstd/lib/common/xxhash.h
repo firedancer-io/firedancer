@@ -11,7 +11,7 @@
 
 /* Local adaptations for Zstandard */
 
-#if !defined(XXH_NO_XXH3) && !defined(FD_XXHASH_ENABLE_XXH3)
+#ifndef XXH_NO_XXH3
 # define XXH_NO_XXH3
 #endif
 

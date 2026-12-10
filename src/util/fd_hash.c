@@ -1,11 +1,9 @@
 #include "fd_hash.h"
-#include "fd_hash_aes.h"
 
 #if !FD_HASH_HAS_AES
-#define FD_XXHASH_ENABLE_XXH3
 #define XXH_INLINE_ALL
 #define XXH_NAMESPACE fd_hash_xxh_
-#include "../third_party/zstd/lib/common/xxhash.h"
+#include "../third_party/xxhash/xxhash.h"
 #endif
 
 /* Public fixed seed for bounded, unseeded tables.  Not private state.

@@ -12,6 +12,8 @@ source code repository has changed location a few times over the years).
 The non-AES fd_hash and fd_hash32 backends, fd_hash32_legacy, and
 noncemap_key_hash_internal are modified versions of xxHash3. xxHash3 can
 be found at https://github.com/Cyan4973/xxHash/releases/tag/v0.8.3.
+The non-AES fd_hash fallback includes xxhash.h from that tag verbatim
+(src/third_party/xxhash).
 
 From https://github.com/Cyan4973/xxHash/archive/refs/tags/v0.8.3.zip at xxHash-v0.8.3/LICENSE
 

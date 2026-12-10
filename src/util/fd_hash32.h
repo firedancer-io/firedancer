@@ -6,12 +6,19 @@
 #if FD_HAS_AESNI && defined(__AES__)
 #define FD_HASH32_HAS_AES 1
 #include <immintrin.h>
-typedef ulong fd_hash32_v16_t __attribute__((vector_size(16),aligned(1),may_alias));
-#if defined(__VAES__) && defined(__AVX2__)
-typedef ulong fd_hash32_v32_t __attribute__((vector_size(32),aligned(1),may_alias));
-#endif
+/* Names give ulong lane counts.  Alignment one permits unaligned
+   FD_LOAD even in direct-access builds.  Declaring the 256-bit type is
+   fine without AVX; only passing or returning it changes the ABI. */
+typedef ulong fd_hash_u64x2_t __attribute__((vector_size(16),aligned(1),may_alias));
+typedef ulong fd_hash_u64x4_t __attribute__((vector_size(32),aligned(1),may_alias));
 #else
 #define FD_HASH32_HAS_AES 0
+#endif
+
+#if FD_HASH32_HAS_AES && defined(__VAES__) && defined(__AVX2__)
+#define FD_HASH32_HAS_VAES 1
+#else
+#define FD_HASH32_HAS_VAES 0
 #endif
 
 /* Prepared 32-byte, ulong-aligned hash state, owned by the shared object
@@ -97,22 +104,20 @@ fd_hash32_legacy( uchar const key[32],
 FD_FN_PURE __attribute__((nonnull(1,2))) static inline ulong
 fd_hash32( void const *             key,
            fd_hash32_seed_t const * seed32 ) {
-#if FD_HAS_AESNI && defined(__AES__)
-#if defined(__VAES__) && defined(__AVX2__)
-  fd_hash32_v32_t state = FD_LOAD( fd_hash32_v32_t, key ) ^ FD_LOAD( fd_hash32_v32_t, seed32->key );
+#if FD_HASH32_HAS_VAES
+  fd_hash_u64x4_t state = FD_LOAD( fd_hash_u64x4_t, key ) ^ FD_LOAD( fd_hash_u64x4_t, seed32->key );
   for( uint round=0U; round<3U; round++ ) {
-    state = (fd_hash32_v32_t)_mm256_aesenc_epi128( (__m256i)state, (__m256i)state );
+    state = (fd_hash_u64x4_t)_mm256_aesenc_epi128( (__m256i)state, (__m256i)state );
   }
   return state[0] ^ state[2];
-#else
-  fd_hash32_v16_t s0 = FD_LOAD( fd_hash32_v16_t, (uchar const *)key      ) ^ FD_LOAD( fd_hash32_v16_t, seed32->key   );
-  fd_hash32_v16_t s1 = FD_LOAD( fd_hash32_v16_t, (uchar const *)key+16UL ) ^ FD_LOAD( fd_hash32_v16_t, seed32->key+2 );
+#elif FD_HASH32_HAS_AES
+  fd_hash_u64x2_t s0 = FD_LOAD( fd_hash_u64x2_t, (uchar const *)key      ) ^ FD_LOAD( fd_hash_u64x2_t, seed32->key   );
+  fd_hash_u64x2_t s1 = FD_LOAD( fd_hash_u64x2_t, (uchar const *)key+16UL ) ^ FD_LOAD( fd_hash_u64x2_t, seed32->key+2 );
   for( uint round=0U; round<3U; round++ ) {
-    s0 = (fd_hash32_v16_t)_mm_aesenc_si128( (__m128i)s0, (__m128i)s0 );
-    s1 = (fd_hash32_v16_t)_mm_aesenc_si128( (__m128i)s1, (__m128i)s1 );
+    s0 = (fd_hash_u64x2_t)_mm_aesenc_si128( (__m128i)s0, (__m128i)s0 );
+    s1 = (fd_hash_u64x2_t)_mm_aesenc_si128( (__m128i)s1, (__m128i)s1 );
   }
   return s0[0] ^ s1[0];
-#endif
 #else
   return fd_hash32_private_xxh3( (uchar const *)key, seed32->key[0] );
 #endif
