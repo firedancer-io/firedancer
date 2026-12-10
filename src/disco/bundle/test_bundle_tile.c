@@ -1,12 +1,17 @@
 #define FD_TILE_TEST
 #include "fd_bundle_tile.c"
+#include "test_bundle_common.c"
 #include <stdlib.h>
+
+static long g_clock = 1L;
 
 long
 fd_bundle_now( fd_bundle_tile_t const * ctx ) {
   (void)ctx;
-  return 1L;
+  return g_clock;
 }
+
+static fd_wksp_t * wksp;
 
 /* ---- minimal helpers ------------------------------------------------ */
 
@@ -394,15 +399,18 @@ test_tls_keylog( void ) {
 
   int pipefd[2];
   FD_TEST( !pipe( pipefd ) );
+  fd_bundle_client_t jito[1]; fd_memset( jito, 0, sizeof(jito) );
   ctx->keylog_fd = pipefd[1];
+  ctx->jito      = jito;
+  ctx->jito->grpc.ctx = ctx;
 
   uchar client_random[32]; fd_memset( client_random, 0x11, sizeof(client_random) );
   uchar client_secret[32]; fd_memset( client_secret, 0x22, sizeof(client_secret) );
   uchar server_secret[32]; fd_memset( server_secret, 0x33, sizeof(server_secret) );
-  fd_memcpy( ctx->tls_conn->hs.base.client_random, client_random, sizeof(client_random) );
+  fd_memcpy( ctx->jito->grpc.tls_conn->hs.base.client_random, client_random, sizeof(client_random) );
 
-  fd_bundle_tls_keylog( &ctx->tls_conn->hs, server_secret, client_secret, FD_TLS_LEVEL_HANDSHAKE );
-  fd_bundle_tls_keylog( &ctx->tls_conn->hs, server_secret, client_secret, FD_TLS_LEVEL_APPLICATION );
+  fd_bundle_tls_keylog( &ctx->jito->grpc.tls_conn->hs, server_secret, client_secret, FD_TLS_LEVEL_HANDSHAKE );
+  fd_bundle_tls_keylog( &ctx->jito->grpc.tls_conn->hs, server_secret, client_secret, FD_TLS_LEVEL_APPLICATION );
   FD_TEST( !close( pipefd[1] ) );
 
   char random_hex[65];
@@ -435,6 +443,50 @@ test_tls_keylog( void ) {
   FD_TEST( !memcmp( actual, expected, actual_sz ) );
 }
 
+/* Ensure that the client disconnects and halts signing while switching keys */
+
+static void
+test_bundle_keyswitch( void ) {
+  FD_LOG_NOTICE(( "TEST bundle keyswitch" ));
+
+  test_bundle_env_t env[1];
+  test_bundle_env_create( env, wksp );
+  test_bundle_env_mock_conn( env );
+  fd_bundle_tile_t * state = env->state;
+
+  void * keyswitch_mem = fd_wksp_alloc_laddr( wksp, fd_keyswitch_align(), fd_keyswitch_footprint(), 1UL );
+  FD_TEST( keyswitch_mem );
+  state->keyswitch = fd_keyswitch_join( fd_keyswitch_new( keyswitch_mem, FD_KEYSWITCH_STATE_UNLOCKED ) );
+  memset( state->identity_pubkey, 0, 32 );
+
+  fd_bundle_tile_housekeeping( state ); /* should not switch */
+  FD_TEST( !state->jito->grpc.defer_reset );
+
+  fd_keyswitch_state( state->keyswitch, FD_KEYSWITCH_STATE_SWITCH_PENDING );
+  state->keyswitch->bytes[0] = 0x01;
+  fd_bundle_tile_housekeeping( state ); /* should halt and install the new public key */
+  FD_TEST( state->jito->grpc.sock.fd==-1 );
+  FD_TEST( state->halt_signing );
+  FD_TEST( fd_keyswitch_state_query( state->keyswitch )==FD_KEYSWITCH_STATE_COMPLETED );
+  FD_TEST( !state->jito->grpc.defer_reset );
+  FD_TEST( state->identity_pubkey[0]==0x01 );
+
+  state->sleep_check_ns     = 1L;
+  state->next_step_deadline = LONG_MAX;
+  fd_keyswitch_state( state->keyswitch, FD_KEYSWITCH_STATE_UNHALT_PENDING );
+  fd_bundle_tile_housekeeping( state ); /* should resume with the new public key without defer_reset on closed sock */
+  FD_TEST( !state->halt_signing );
+  FD_TEST( !state->jito->grpc.defer_reset );
+  FD_TEST( state->jito->grpc.sock.backoff_until==0L );
+  FD_TEST( state->next_step_deadline==0L );
+  FD_TEST( state->sleep_check_ns==0L );
+  FD_TEST( fd_keyswitch_state_query( state->keyswitch )==FD_KEYSWITCH_STATE_COMPLETED );
+  FD_TEST( state->identity_pubkey[0]==0x01 );
+
+  test_bundle_env_destroy( env );
+  fd_wksp_free_laddr( keyswitch_mem );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -447,6 +499,11 @@ main( int     argc,
 
   fd_boot( &argc, &argv );
 
+  ulong cpu_idx = fd_tile_cpu_id( fd_tile_idx() );
+  if( cpu_idx>fd_shmem_cpu_cnt() ) cpu_idx = 0UL;
+  wksp = fd_wksp_new_anonymous( FD_SHMEM_NORMAL_PAGE_SZ, 512UL, fd_shmem_cpu_idx( fd_shmem_numa_idx( cpu_idx ) ), "wksp", 16UL );
+  FD_TEST( wksp );
+
   test_replay_frag_ingest();
   test_maybe_sleep_no_replay();
   test_maybe_sleep_unknown_schedule();
@@ -458,6 +515,12 @@ main( int     argc,
   test_boundary_thresholds();
   test_saturating_sub();
   test_tls_keylog();
+  test_bundle_keyswitch();
+
+  fd_wksp_usage_t wksp_usage;
+  FD_TEST( fd_wksp_usage( wksp, NULL, 0UL, &wksp_usage ) );
+  FD_TEST( wksp_usage.free_cnt==wksp_usage.total_cnt );
+  fd_wksp_delete_anonymous( wksp );
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();
