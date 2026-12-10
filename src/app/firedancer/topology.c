@@ -44,7 +44,6 @@
 #include "../../flamenco/runtime/fd_bpf_frames.h"
 #include "../../flamenco/runtime/fd_cost_tracker.h"
 
-#include <errno.h>
 #include <sys/random.h>
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -1284,32 +1283,6 @@ fd_topo_initialize( config_t * config ) {
   /* Auto layout must run after all fd_topob_tile() calls so every tile gets a blocklist-aware CPU assignment. */
   if( FD_UNLIKELY( is_auto_affinity ) ) fd_topob_auto_layout( topo );
 
-  /* The snapshot production tiles have no CPU of their own.  If the
-     auto layout leaves them two CPUs or fewer, a full snapshot takes
-     long enough to stall replay, so turn production off. */
-  if( FD_UNLIKELY( is_auto_affinity && snapmk_enabled ) ) {
-    fd_topo_cpus_t cpus[1];
-    fd_topo_cpus_init( cpus );
-    FD_CPUSET_DECL( launch_cpu_set  );
-    FD_CPUSET_DECL( float_cpu_set   );
-    FD_CPUSET_DECL( cpuless_cpu_set );
-    if( FD_UNLIKELY( fd_cpuset_getaffinity( 0UL, launch_cpu_set ) ) )
-      FD_LOG_ERR(( "sched_getaffinity failed (%i-%s)", errno, fd_io_strerror( errno ) ));
-    fd_topo_cpus_floating( cpus, topo, launch_cpu_set, float_cpu_set, cpuless_cpu_set );
-    ulong snapmk_cpu_cnt = fd_cpuset_cnt( cpuless_cpu_set );
-    if( FD_UNLIKELY( snapmk_cpu_cnt<=2UL ) ) {
-      FD_LOG_WARNING(( "The auto layout leaves %lu CPUs for the snapshot production tiles, so [layout.enable_snapshot_production] "
-                       "is turned off.  Set [layout.affinity] to give these tiles CPUs of their own.", snapmk_cpu_cnt ));
-      config->firedancer.layout.enable_snapshot_production = 0;
-      if( FD_UNLIKELY( config->firedancer.snapshots.server.enabled ) ) {
-        FD_LOG_WARNING(( "[snapshots.server.enabled] is turned off because snapshot production is off" ));
-        config->firedancer.snapshots.server.enabled = 0;
-      }
-      fd_topo_initialize( config );
-      return;
-    }
-  }
-
   ulong fec_set_cnt = fd_shred_tile_fec_set_cnt( FD_SHRED_FIREDANCER_FEC_EXPOSURE,
                                                   config->tiles.shred.max_pending_shred_sets );
   ulong store_fec_set_cnt = shred_tile_cnt*fec_set_cnt;
@@ -1497,6 +1470,26 @@ fd_topo_initialize( config_t * config ) {
   fd_topob_waker( topo );
 
   fd_topob_sleep_finish( topo );
+
+  /* The snapshot production tiles have no CPU of their own.  If the
+     auto layout leaves them two CPUs or fewer, a full snapshot takes
+     long enough to stall replay, so turn production off. */
+  if( FD_UNLIKELY( is_auto_affinity && snapmk_enabled ) ) {
+    fd_topo_cpus_t cpus[1];
+    fd_topo_cpus_init( cpus );
+    ulong snapmk_cpu_cnt = fd_topo_cpus_spare_cnt( cpus, topo );
+    if( FD_UNLIKELY( snapmk_cpu_cnt<=2UL ) ) {
+      FD_LOG_WARNING(( "The auto layout leaves %lu CPUs for the snapshot production tiles, so [layout.enable_snapshot_production] "
+                       "is turned off.  Set [layout.affinity] to give these tiles CPUs of their own.", snapmk_cpu_cnt ));
+      config->firedancer.layout.enable_snapshot_production = 0;
+      if( FD_UNLIKELY( config->firedancer.snapshots.server.enabled ) ) {
+        FD_LOG_WARNING(( "[snapshots.server.enabled] is turned off because snapshot production is off" ));
+        config->firedancer.snapshots.server.enabled = 0;
+      }
+      fd_topo_initialize( config );
+      return;
+    }
+  }
 
   for( ulong i=0UL; i<topo->tile_cnt; i++ ) {
     fd_topo_configure_tile( &topo->tiles[ i ], config );

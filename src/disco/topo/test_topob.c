@@ -1741,6 +1741,58 @@ FD_UNIT_TEST( test_startup_whole_cores ) {
   }
 }
 
+/* Mainnet topology with snapshot production on */
+static tile_spec_t const MAINNET_SNAP_TILES[] = {
+  { "netlnk", 1 }, { "net",    2 }, { "metric", 1 }, { "diag",   1 },
+  { "snapct", 1 }, { "snapld", 1 }, { "snapdc", 3 }, { "snapin", 5 },
+  { "snapmk", 1 }, { "snapzp", 6 }, { "snaprd", 1 },
+  { "genesi", 1 }, { "ipecho", 1 }, { "gossvf", 1 }, { "gossip", 1 },
+  { "shred",  1 }, { "repair", 1 }, { "rserve", 1 }, { "replay", 1 },
+  { "accdb",  1 }, { "execrp",10 }, { "votor",  1 },
+  { "quic",   1 }, { "verify", 3 }, { "dedup",  1 }, { "resolv", 1 },
+  { "pack",   1 }, { "execle", 2 }, { "motor",  1 }, { "sign",   2 },
+  { "rpc",    1 }, { "admin",  1 }, { "event",  1 }, { "bundle", 1 },
+  { "gui",    1 },
+  { NULL, 0 }
+};
+
+/* The auto layout leaves CPU 0 and its sibling to tiles with no
+   cpu_idx from 20 to 37 cores, and more from 38 cores.  Pinned CPUs,
+   their siblings and isolated CPUs never count. */
+FD_UNIT_TEST( test_cpus_spare_cnt ) {
+  static ulong const CORES[] = { 20, 24, 32, 37, 38, 48 };
+  static fd_topo_cpus_t cpus[1];
+  static fd_topo_t _topo[1];
+  fd_topo_t * topo = _topo;
+  for( ulong c=0UL; c<sizeof(CORES)/sizeof(CORES[0]); c++ ) {
+    ulong n = CORES[ c ];
+    make_cpus_shape( cpus, 1UL, 1UL, n, 0UL, SMT_ON, NULL );
+    fd_memset( topo, 0, sizeof(*topo) );
+    make_tiles( topo, MAINNET_SNAP_TILES );
+    set_blocklist( topo, BLOCKLIST_0H( n ) );
+    topo->sleep_obj_id = ULONG_MAX;
+    fd_topob_auto_layout_cpus( topo, cpus );
+    ulong spare = fd_topo_cpus_spare_cnt( cpus, topo );
+    FD_LOG_INFO(( "%lu cores: %lu spare CPUs", n, spare ));
+    FD_TEST( n<38UL ? spare==2UL : spare>2UL );
+  }
+
+  /* 4 cores, CPUs 1-3 pinned: CPU 0 and its sibling 4 are spare */
+  make_cpus_shape( cpus, 1UL, 1UL, 4UL, 0UL, SMT_ON, NULL );
+  fd_memset( topo, 0, sizeof(*topo) );
+  for( ulong i=1UL; i<4UL; i++ ) floating_set_tile( topo, "verify", i, 0 );
+  FD_TEST( fd_topo_cpus_spare_cnt( cpus, topo )==2UL );
+
+  cpus->cpu[ 0 ].isolated = 1;
+  cpus->cpu[ 4 ].isolated = 1;
+  FD_TEST( fd_topo_cpus_spare_cnt( cpus, topo )==0UL );
+  cpus->cpu[ 0 ].isolated = 0;
+  cpus->cpu[ 4 ].isolated = 0;
+
+  floating_set_tile( topo, "verify", 0UL, 0 );
+  FD_TEST( fd_topo_cpus_spare_cnt( cpus, topo )==0UL );
+}
+
 int
 main( int     argc,
       char ** argv ) {
