@@ -1027,6 +1027,9 @@ telemetry = true
     # If snapshot production is disabled, the validator will have to
     # download a snapshot on every restart.
     #
+    # With affinity = "auto", snapshot production is turned off when
+    # these tiles would get two CPUs or fewer.
+    #
     # WARNING: This feature is not currently supported and should not be
     # enabled.  It may reduce the stability of the running validator.
     enable_snapshot_production = false
