@@ -5419,9 +5419,23 @@ test_ag_leader_fec_not_gated( fd_wksp_t * wksp ) {
   FD_TEST( ele->block_id_seen && fd_hash_eq( &ele->dmr, &id2 ) );
   FD_TEST( fd_hash_eq( &ele->latest_mr, &mr2_32 ) && ele->fec_cnt==2U );
 
+  /* The stream maker got both FEC sets, the skipped one too. */
+  FD_TEST( test_stem_seqs[ fec_idx ]==fec_seq+4UL );
+  for( ulong k=0UL; k<4UL; k++ ) {
+    fd_frag_meta_t const *     line = test_stem_mcaches[ fec_idx ]+fd_mcache_line_idx( fec_seq+k, test_stem_depths[ fec_idx ] );
+    fd_strmk_fec_msg_t const * msg  = fd_chunk_to_laddr_const( ctx->strmk_out->mem, line->chunk );
+    ulong                      off  = (k&1UL) ? sizeof(msg->data) : 0UL;
+    ulong                      len  = (k&1UL) ? 100UL : sizeof(msg->data);
+    FD_TEST( line->sig==REPLAY_SIG_STREAM_FEC && line->sz==offsetof( fd_strmk_fec_msg_t, data )+len );
+    FD_TEST( msg->slot==2UL && msg->parent_fork_id.val==leader->parent_accdb_fork_id.val );
+    FD_TEST( msg->first==( k==0UL ) && msg->eob==( k==3UL ) );
+    FD_TEST( !memcmp( msg->data, mock_store_data+off, len ) );
+  }
+
   /* A redelivery of it is skipped. */
   FD_TEST( !deliver_leader_fec( ctx, 2UL, FD_FEC_SHRED_CNT, 1UL, &id1, &id2,  &mr2_32, 1 ) );
-  FD_TEST( ele->fec_cnt==2U );
+  FD_TEST( ele->fec_cnt==2U && test_stem_seqs[ fec_idx ]==fec_seq+4UL );
+  mock_store_fec.data_sz = 0U;
   fd_block_id_t key2 = fd_block_id( 2UL, id2.uc );
   FD_TEST( fd_block_id_map_ele_query( ctx->block_id_map, &key2, NULL, ctx->block_id_arr )==ele );
   FD_TEST( !ctx->drain_rotor_fecs && test_stem_seqs[ ctx->replay_out->idx ]==seq0 );

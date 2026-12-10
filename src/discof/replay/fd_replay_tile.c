@@ -4494,6 +4494,43 @@ strmk_done( fd_replay_tile_t * ctx ) {
   ctx->strmk.active = 0;
 }
 
+/* strmk_leader_fec sends one of this node's own FEC sets to the stream
+   maker.  Our blocks are not replayed, so the stream maker finds the
+   accounts they touch in here. */
+
+static void
+strmk_leader_fec( fd_replay_tile_t *          ctx,
+                  fd_stem_context_t *         stem,
+                  fd_repair_out_fec_t const * fec ) {
+  if( FD_LIKELY( ctx->strmk_out->idx==ULONG_MAX ) ) return;
+  if( FD_UNLIKELY( !ctx->leader_bank || ctx->leader_bank->f.slot!=fec->slot ) ) return;
+  if( FD_UNLIKELY( ctx->block_id_arr[ ctx->leader_bank->idx ].block_id_seen ) ) return; /* a redelivery */
+
+  fd_store_fec_data_view_t data_view[1];
+  fd_rwlock_read( &ctx->store->fec_lock );
+  fd_store_fec_t * store_fec = fd_store_query( ctx->map_join, &fec->mr );
+  int view_err = store_fec ? fd_store_fec_data_view( ctx->store, ctx->store_disk_fd, store_fec, data_view ) : -1;
+  fd_rwlock_unread( &ctx->store->fec_lock );
+  if( FD_UNLIKELY( !store_fec || view_err ) ) return;
+
+  FD_TEST( store_fec->data_sz<=FD_SHREDDER_NORMAL_FEC_SET_PAYLOAD_SZ );
+  ulong off = 0UL;
+  do {
+    fd_strmk_fec_msg_t * strmk_msg = fd_chunk_to_laddr( ctx->strmk_out->mem, ctx->strmk_out->chunk );
+    ulong                data_sz   = fd_ulong_min( store_fec->data_sz-off, FD_STRMK_FEC_DATA_MAX );
+    ulong                sz        = offsetof( fd_strmk_fec_msg_t, data )+data_sz;
+    strmk_msg->slot           = fec->slot;
+    strmk_msg->parent_fork_id = ctx->leader_bank->parent_accdb_fork_id;
+    strmk_msg->first          = !off && fec->fec_set_idx==fec->update_parent_fec_idx;
+    strmk_msg->eob            = off+data_sz==store_fec->data_sz && fec->data_complete;
+    fd_memcpy( strmk_msg->data, data_view->data+off, data_sz );
+    fd_stem_publish( stem, ctx->strmk_out->idx, REPLAY_SIG_STREAM_FEC, ctx->strmk_out->chunk, sz, 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
+    ctx->strmk_out->chunk = fd_dcache_compact_next( ctx->strmk_out->chunk, sz, ctx->strmk_out->chunk0, ctx->strmk_out->wmark );
+    off += data_sz;
+  } while( off<store_fec->data_sz );
+  fd_store_fec_data_view_release( ctx->store, data_view );
+}
+
 static void
 msg_snapmk( fd_replay_tile_t *  ctx,
             fd_stem_context_t * stem,
@@ -4794,6 +4831,7 @@ returnable_frag( fd_replay_tile_t *  ctx,
 
       int evict_banks = 0;
       int res = can_process_rotor_fec( ctx, fec, &evict_banks );
+      if( FD_UNLIKELY( fec->is_leader ) ) strmk_leader_fec( ctx, stem, fec );
 
       /* drain_rotor_fecs: a bank eviction broke the replayable chain of
          FECs delivered from rotor (we lost a parent we needed to

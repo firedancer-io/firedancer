@@ -1375,12 +1375,12 @@ main( int     argc,
     fd_accdb_snapshot_load_begin( writer_accdb );
     EXPECT_HEALTH( HEALTH_BEHIND( "null" ) );
     fd_fseq_update( ctx->waker_fseq, 1UL );
-    ctx->idle_cnt = 2UL*ctx->in_cnt;
+    ctx->serve_due_ticks = stem->now;
     before_credit( ctx, stem, &charge_busy );
     FD_TEST( ctx->waker_rearm_pending && !fd_fseq_query( ctx->waker_fseq ) && !test_rearm_cnt );
     fd_accdb_snapshot_load_end( writer_accdb );
     EXPECT_HEALTH( HEALTH_OK );
-    ctx->idle_cnt = 2UL*ctx->in_cnt;
+    ctx->serve_due_ticks = stem->now;
     before_credit( ctx, stem, &charge_busy );
     FD_TEST( !ctx->waker_rearm_pending && test_rearm_cnt==1UL );
     ctx->delay_startup = 0;
