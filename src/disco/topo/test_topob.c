@@ -1741,21 +1741,6 @@ FD_UNIT_TEST( test_startup_whole_cores ) {
   }
 }
 
-/* Mainnet topology with snapshot production on */
-static tile_spec_t const MAINNET_SNAP_TILES[] = {
-  { "netlnk", 1 }, { "net",    2 }, { "metric", 1 }, { "diag",   1 },
-  { "snapct", 1 }, { "snapld", 1 }, { "snapdc", 3 }, { "snapin", 5 },
-  { "snapmk", 1 }, { "snapzp", 6 }, { "snaprd", 1 },
-  { "genesi", 1 }, { "ipecho", 1 }, { "gossvf", 1 }, { "gossip", 1 },
-  { "shred",  1 }, { "repair", 1 }, { "rserve", 1 }, { "replay", 1 },
-  { "accdb",  1 }, { "execrp",10 }, { "votor",  1 },
-  { "quic",   1 }, { "verify", 3 }, { "dedup",  1 }, { "resolv", 1 },
-  { "pack",   1 }, { "execle", 2 }, { "motor",  1 }, { "sign",   2 },
-  { "rpc",    1 }, { "admin",  1 }, { "event",  1 }, { "bundle", 1 },
-  { "gui",    1 },
-  { NULL, 0 }
-};
-
 /* The auto layout leaves CPU 0 and its sibling to tiles with no
    cpu_idx from 20 to 37 cores, and more from 38 cores.  Pinned CPUs,
    their siblings and isolated CPUs never count. */
@@ -1768,7 +1753,7 @@ FD_UNIT_TEST( test_cpus_spare_cnt ) {
     ulong n = CORES[ c ];
     make_cpus_shape( cpus, 1UL, 1UL, n, 0UL, SMT_ON, NULL );
     fd_memset( topo, 0, sizeof(*topo) );
-    make_tiles( topo, MAINNET_SNAP_TILES );
+    make_tiles( topo, MAINNET_TILES );
     set_blocklist( topo, BLOCKLIST_0H( n ) );
     topo->sleep_obj_id = ULONG_MAX;
     fd_topob_auto_layout_cpus( topo, cpus );

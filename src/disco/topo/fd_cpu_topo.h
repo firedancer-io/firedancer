@@ -62,8 +62,8 @@ fd_topo_cpus_floating( fd_topo_cpus_t const * cpus,
                        fd_cpuset_t *          cpuless_cpu_set );
 
 /* fd_topo_cpus_spare_cnt returns how many CPUs the tiles with no
-   cpu_idx would run on, launched on every online CPU.  CPUs that are
-   pinned, next to a pinned CPU, or isolated do not count. */
+   cpu_idx would run on, launched on every online CPU that is not
+   isolated.  Returns 0 when no CPU is free of pinned tiles. */
 
 ulong
 fd_topo_cpus_spare_cnt( fd_topo_cpus_t const * cpus,

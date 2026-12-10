@@ -263,25 +263,14 @@ fd_topo_cpus_floating( fd_topo_cpus_t const * cpus,
 ulong
 fd_topo_cpus_spare_cnt( fd_topo_cpus_t const * cpus,
                         fd_topo_t const *      topo ) {
-  ulong cpu_cnt = fd_ulong_min( cpus->cpu_cnt, FD_TILE_MAX );
-  FD_CPUSET_DECL( online );
-  for( ulong cpu=0UL; cpu<cpu_cnt; cpu++ ) {
-    if( cpus->cpu[ cpu ].online ) fd_cpuset_insert( online, cpu );
+  FD_CPUSET_DECL( launch );
+  for( ulong cpu=0UL; cpu<fd_ulong_min( cpus->cpu_cnt, FD_TILE_MAX ); cpu++ ) {
+    if( cpus->cpu[ cpu ].online && !cpus->cpu[ cpu ].isolated ) fd_cpuset_insert( launch, cpu );
   }
   FD_CPUSET_DECL( float_cpu_set );
   FD_CPUSET_DECL( spare );
-  fd_topo_cpus_floating( cpus, topo, online, float_cpu_set, spare );
+  fd_topo_cpus_floating( cpus, topo, launch, float_cpu_set, spare );
 
-  /* fd_topo_cpus_floating falls back to every CPU when none is free */
-  for( ulong i=0UL; i<topo->tile_cnt; i++ ) {
-    fd_topo_tile_t const * tile = &topo->tiles[ i ];
-    if( tile->cpu_idx>=cpu_cnt || tile->floats ) continue;
-    fd_cpuset_remove( spare, tile->cpu_idx );
-    ulong sibling = cpus->cpu[ tile->cpu_idx ].sibling;
-    if( sibling<FD_TILE_MAX ) fd_cpuset_remove( spare, sibling );
-  }
-  for( ulong cpu=0UL; cpu<cpu_cnt; cpu++ ) {
-    if( cpus->cpu[ cpu ].isolated ) fd_cpuset_remove( spare, cpu );
-  }
-  return fd_cpuset_cnt( spare );
+  /* Every launch CPU back means no CPU was free */
+  return fd_cpuset_eq( spare, launch ) ? 0UL : fd_cpuset_cnt( spare );
 }

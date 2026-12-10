@@ -1475,12 +1475,10 @@ fd_topo_initialize( config_t * config ) {
      auto layout leaves them two CPUs or fewer, a full snapshot takes
      long enough to stall replay, so turn production off. */
   if( FD_UNLIKELY( is_auto_affinity && snapmk_enabled ) ) {
-    fd_topo_cpus_t cpus[1];
-    fd_topo_cpus_init( cpus );
     ulong snapmk_cpu_cnt = fd_topo_cpus_spare_cnt( cpus, topo );
     if( FD_UNLIKELY( snapmk_cpu_cnt<=2UL ) ) {
       FD_LOG_WARNING(( "The auto layout leaves %lu CPUs for the snapshot production tiles, so [layout.enable_snapshot_production] "
-                       "is turned off.  Set [layout.affinity] to give these tiles CPUs of their own.", snapmk_cpu_cnt ));
+                       "is turned off.  Add cores to [layout.blocklist_cores] to leave more CPUs for these tiles.", snapmk_cpu_cnt ));
       config->firedancer.layout.enable_snapshot_production = 0;
       if( FD_UNLIKELY( config->firedancer.snapshots.server.enabled ) ) {
         FD_LOG_WARNING(( "[snapshots.server.enabled] is turned off because snapshot production is off" ));
