@@ -56,6 +56,9 @@
    up to FD_RUNTIME_ACC_SZ_MAX. */
 #define FD_SNAPIN_WRITE_FLUSH_SZ    (2UL<<20)
 
+/* Pubkeys per fd_accdb_snapshot_readahead call (stack bound) */
+#define FD_SNAPIN_RA_MAX            (1024UL)
+
 FD_STATIC_ASSERT( FD_SNAPIN_WRITE_BUF_SZ%FD_SNAPIN_DIRECT_ALIGN==0UL, write_buf_align );
 
 /* Raw state values exported by the metrics (states= enums) */
@@ -1485,6 +1488,22 @@ writer_flush( fd_snapin_tile_t * ctx ) {
   fd_snapin_account_batch_t * batch      = &ctx->writer.batch;
   ulong                       tile_idx   = ctx->tile_idx;
 
+  /* Start the index's disk reads for the whole flush at once (an
+     incremental load with a location table reads each key's earlier
+     record header), so they overlap the batches below */
+  if( FD_UNLIKELY( !ctx->full ) ) {
+    ulong off = 0UL;
+    for( ulong b=0UL; b<batch->cnt; b+=FD_SNAPIN_RA_MAX ) {
+      uchar const * ra[ FD_SNAPIN_RA_MAX ];
+      ulong         n = fd_ulong_min( FD_SNAPIN_RA_MAX, batch->cnt-b );
+      for( ulong i=0UL; i<n; i++ ) {
+        ra[ i ] = ctx->writer.buf+off;
+        off    += sizeof(fd_accdb_disk_meta_t)+(ulong)batch->data_lens[ b+i ];
+      }
+      fd_accdb_snapshot_readahead( ctx->accdb, fork_id, n, ra );
+    }
+  }
+
   uchar const * pubkeys[ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
   ulong slots          [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
   ulong data_lens      [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
@@ -1584,7 +1603,7 @@ writer_append_account( fd_snapin_tile_t * ctx,
                        ulong              lamports,
                        ulong              data_len,
                        int                executable ) {
-  FD_TEST( slot<=UINT_MAX );
+  FD_TEST( slot<FD_ACCDB_DISK_GEN_SNAP_BIT ); /* the record header's generation holds it */
   ulong account_sz = sizeof(fd_accdb_disk_meta_t)+data_len;
   FD_TEST( account_sz<=FD_SNAPIN_WRITE_BUF_MAX );
 
@@ -1599,8 +1618,9 @@ writer_append_account( fd_snapin_tile_t * ctx,
 
   /* Serialize the account metadata into the buffer */
   fd_accdb_disk_meta_t meta = {
-    .size       = (uint)data_len,
-    .generation = 0U,
+    .size       = FD_ACCDB_DISK_SIZE( data_len, executable ),
+    .generation = FD_ACCDB_DISK_GEN_SNAP( slot ),
+    .lamports   = lamports,
   };
   uchar * meta_ptr = ctx->writer.buf+buf_off;
   uchar * data_ptr = meta_ptr+sizeof(fd_accdb_disk_meta_t);

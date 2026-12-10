@@ -1503,6 +1503,14 @@
 | <span class="metrics-name">accdb_&#8203;compaction_&#8203;requested</span> | counter | Compactions requested on the account database |
 | <span class="metrics-name">accdb_&#8203;compaction_&#8203;completed</span> | counter | Compactions fully completed on the account database, less than or equal to the requested amount |
 | <span class="metrics-name">accdb_&#8203;account_&#8203;relocated_&#8203;bytes</span> | counter | Bytes moved in the account database during compaction |
+| <span class="metrics-name">accdb_&#8203;location_&#8203;used</span> | gauge | Rooted accounts in the location table; 0 unless index_cache_size_gib limits the in-memory index |
+| <span class="metrics-name">accdb_&#8203;location_&#8203;capacity</span> | gauge | Slots in the location table; 0 unless index_cache_size_gib limits the in-memory index |
+| <span class="metrics-name">accdb_&#8203;index_&#8203;cache_&#8203;used</span> | gauge | Account versions held by the in-memory index cache; 0 unless index_cache_size_gib limits it |
+| <span class="metrics-name">accdb_&#8203;index_&#8203;cache_&#8203;capacity</span> | gauge | Account versions the in-memory index cache can hold; 0 unless index_cache_size_gib limits it |
+| <span class="metrics-name">accdb_&#8203;index_&#8203;cache_&#8203;promoted</span> | counter | Rooted accounts read from the location table into the in-memory index cache |
+| <span class="metrics-name">accdb_&#8203;index_&#8203;cache_&#8203;evicted</span> | counter | Rooted accounts evicted from the in-memory index cache (they stay in the location table) |
+| <span class="metrics-name">accdb_&#8203;location_&#8203;tag_&#8203;miss</span> | counter | Account record headers read for a location table tag that matched another account |
+| <span class="metrics-name">accdb_&#8203;location_&#8203;readahead_&#8203;issued</span> | counter | Account records read ahead for a batch of in-memory index cache misses |
 | <span class="metrics-name">accdb_&#8203;account_&#8203;preevicted</span><br/>{accdb_&#8203;cache_&#8203;class="<span class="metrics-enum">le128_&#8203;b</span>"} | counter | Dirty accounts written back and evicted by the background preevict pass, by size class; clean lines reclaimed are not counted (0-128 B) |
 | <span class="metrics-name">accdb_&#8203;account_&#8203;preevicted</span><br/>{accdb_&#8203;cache_&#8203;class="<span class="metrics-enum">le512_&#8203;b</span>"} | counter | Dirty accounts written back and evicted by the background preevict pass, by size class; clean lines reclaimed are not counted (129-512 B) |
 | <span class="metrics-name">accdb_&#8203;account_&#8203;preevicted</span><br/>{accdb_&#8203;cache_&#8203;class="<span class="metrics-enum">le2_&#8203;kib</span>"} | counter | Dirty accounts written back and evicted by the background preevict pass, by size class; clean lines reclaimed are not counted (513 B-2 KiB) |

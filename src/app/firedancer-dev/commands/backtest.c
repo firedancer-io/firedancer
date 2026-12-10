@@ -129,6 +129,7 @@ backtest_topo( config_t * config ) {
   fd_topob_wksp( topo, "accdb_data" );
   fd_topo_obj_t * accdb_obj = setup_topo_accdb( topo, "accdb_data",
       config->firedancer.accounts.max_accounts,
+      config->firedancer.accounts.index_cache_size_gib*(1UL<<30UL)/FD_ACCDB_ACCMETA_SZ,
       config->firedancer.runtime.max_live_slots,
       FD_RUNTIME_MAX_ACC_WRITES_PER_SLOT,
       8192UL,

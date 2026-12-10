@@ -218,6 +218,14 @@
             }
         },
         "chunk_used":                 { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Fork list chunks in use" },
-        "chunk_capacity":             { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Fork list chunks the pool can hold" }
+        "chunk_capacity":             { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Fork list chunks the pool can hold" },
+        "location_used":              { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Rooted accounts in the location table; 0 unless index_cache_size_gib limits the in-memory index", "field_number": 443786242 },
+        "location_capacity":          { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Slots in the location table; 0 unless index_cache_size_gib limits the in-memory index", "field_number": 387034502 },
+        "index_cache_used":           { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Account versions held by the in-memory index cache; 0 unless index_cache_size_gib limits it", "field_number": 488948967 },
+        "index_cache_capacity":       { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Account versions the in-memory index cache can hold; 0 unless index_cache_size_gib limits it", "field_number": 271638075 },
+        "index_cache_promoted":       { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Rooted accounts read from the location table into the in-memory index cache", "field_number": 507231810 },
+        "index_cache_evicted":        { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Rooted accounts evicted from the in-memory index cache (they stay in the location table)", "field_number": 471543269 },
+        "location_tag_miss":          { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Account record headers read for a location table tag that matched another account", "field_number": 301532818 },
+        "location_readahead_issued":  { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Account records read ahead for a batch of in-memory index cache misses", "field_number": 411427256 }
     }
 }

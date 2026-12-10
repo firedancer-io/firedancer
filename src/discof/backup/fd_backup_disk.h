@@ -59,7 +59,8 @@ struct fd_snapmk_accparse {
 
   /* Whole records parsed out of the current frag, awaiting index
      lookup.  Staged one batch ahead of the batch being resolved so the
-     chain head prefetches issued here land during that walk. */
+     chain head prefetches issued here land during that walk.
+     ps_chain_idx holds fd_snapmk_accparse_hash values. */
   uint        ps_cnt;
   ulong       ps_chain_idx[ FD_BACKUP_DISK_PARA ];
   uint        ps_frag_off [ FD_BACKUP_DISK_PARA ];
@@ -71,6 +72,40 @@ typedef struct fd_snapmk_accparse fd_snapmk_accparse_t;
 FD_PROTOTYPES_BEGIN
 
 /* Implementation */
+
+/* fd_snapmk_accparse_hash returns what a lookup of pubkey needs: its
+   acc_map chain, or with a location table its loc hash. */
+
+static inline ulong
+fd_snapmk_accparse_hash( fd_backup_accidx_t const * idx,
+                         uchar const                pubkey[ static 32 ] ) {
+  if( fd_backup_accidx_loc( idx ) ) return fd_accdb_loc_hash( &idx->loc, pubkey );
+  return fd_backup_accidx_chain( idx, pubkey );
+}
+
+/* fd_snapmk_accparse_lookup_loc is fd_snapmk_accparse_lookup with a
+   location table (hash[ i ] is record i's loc hash).  A record is
+   claimed by the slot naming its exact file offset (offsets are unique,
+   so no header compare); acc_idx[ i ] is set to that slot's index.  A
+   slot is never a tombstone, and an unrooted record is never named.
+   L is not reclaimed memory, so no epoch is needed. */
+
+static inline void
+fd_snapmk_accparse_lookup_loc( fd_snapmk_accparse_t * parse,
+                               ulong const *          hash,
+                               ulong const *          file_off,
+                               uint *                 acc_idx,
+                               ulong                  cnt ) {
+  fd_accdb_loc_t const * loc = &parse->idx.loc;
+  for( ulong i=0UL; i<cnt; i++ ) {
+    ulong * slot = fd_accdb_loc_find_off( loc, fd_accdb_loc_key_from_hash( loc, hash[ i ] ), file_off[ i ] );
+    acc_idx[ i ] = UINT_MAX;
+    if( FD_UNLIKELY( !slot ) ) continue;
+    uint s = fd_accdb_loc_slot_idx( loc, slot );
+    if( FD_UNLIKELY( fd_backup_visited_test_and_set( parse->visited_set, (ulong)s ) ) ) continue;
+    acc_idx[ i ] = s;
+  }
+}
 
 /* fd_snapmk_accparse_lookup resolves cnt parsed disk records against
    the accdb index.  chain_idx[ i ] is the acc_map chain that record i's
@@ -90,6 +125,10 @@ fd_snapmk_accparse_lookup( fd_snapmk_accparse_t * parse,
                            ulong const *          file_off,
                            uint *                 acc_idx,
                            ulong                  cnt ) {
+  if( fd_backup_accidx_loc( &parse->idx ) ) {
+    fd_snapmk_accparse_lookup_loc( parse, chain_idx, file_off, acc_idx, cnt );
+    return;
+  }
   fd_backup_accidx_t *       idx      = &parse->idx;
   fd_accdb_accmeta_t const * acc_pool = idx->acc_pool;
 
@@ -162,11 +201,11 @@ fd_snapmk_accparse_lookup( fd_snapmk_accparse_t * parse,
 
 static inline int
 fd_snapmk_accparse_keep( fd_snapmk_accparse_t * parse ) {
-  if( FD_UNLIKELY( parse->meta.generation>parse->idx.root_generation ) ) {
+  if( FD_UNLIKELY( fd_accdb_disk_gen( parse->meta.generation )>parse->idx.root_generation ) ) {
     parse->acc_idx = UINT_MAX;
     return 0;
   }
-  ulong chain_idx = fd_backup_accidx_chain( &parse->idx, parse->meta.pubkey );
+  ulong chain_idx = fd_snapmk_accparse_hash( &parse->idx, parse->meta.pubkey );
   fd_snapmk_accparse_lookup( parse, &chain_idx, &parse->acc_file_off, &parse->acc_idx, 1UL );
   return parse->acc_idx!=UINT_MAX;
 }
@@ -303,6 +342,7 @@ fd_snapmk_accparse_prestage( fd_snapmk_accparse_t * parse ) {
   fd_backup_accidx_t const * idx      = &parse->idx;
   uint const *               acc_map  = idx->acc_map;
   fd_accdb_accmeta_t const * acc_pool = idx->acc_pool;
+  int                        use_loc  = fd_backup_accidx_loc( idx );
 
   ulong * chain_idx = parse->ps_chain_idx;
   ulong   n         = 0UL;
@@ -323,9 +363,10 @@ fd_snapmk_accparse_prestage( fd_snapmk_accparse_t * parse ) {
     ulong rec      = meta_sz + data_len;
     if( parse->data_sz < rec ) break;     /* account data straddles frag end */
 
-    if( FD_LIKELY( dm->generation <= idx->root_generation ) ) {
-      chain_idx[ n ] = fd_backup_accidx_chain( idx, dm->pubkey );
-      __builtin_prefetch( &acc_map[ chain_idx[ n ] ], 0, 3 );
+    if( FD_LIKELY( fd_accdb_disk_gen( dm->generation ) <= idx->root_generation ) ) {
+      chain_idx[ n ] = fd_snapmk_accparse_hash( idx, dm->pubkey );
+      if( use_loc ) fd_accdb_loc_prefetch( &idx->loc, fd_accdb_loc_key_from_hash( &idx->loc, chain_idx[ n ] ) );
+      else          __builtin_prefetch( &acc_map[ chain_idx[ n ] ], 0, 3 );
       parse->ps_frag_off[ n ] = (uint)( parse->src_gaddr - parse->frag_base_gaddr );
       parse->ps_file_off[ n ] = parse->src_off;
       n++;
@@ -339,7 +380,7 @@ fd_snapmk_accparse_prestage( fd_snapmk_accparse_t * parse ) {
 
   /* Head pass: acc_map lines were prefetched during the record walk
      above; prefetch the acc_pool[head] lines here. */
-  for( ulong i=0UL; i<n; i++ ) {
+  for( ulong i=0UL; i<n && !use_loc; i++ ) {
     uint head = FD_VOLATILE_CONST( acc_map[ chain_idx[ i ] ] );
     int  live = fd_backup_accidx_valid( idx, head );
     __builtin_prefetch( &acc_pool[ head & (uint)(-live) ], 0, 3 );

@@ -37,7 +37,7 @@ test_sysvar_cache_env_create( test_sysvar_cache_env_t * env,
   int accdb_fd = memfd_create( "accdb_test", 0 );
   if( FD_UNLIKELY( accdb_fd<0 ) ) FD_LOG_ERR(( "memfd_create failed" ));
 
-  ulong shmem_fp = fd_accdb_shmem_footprint( TEST_SYSVAR_MAX_ACCOUNTS,
+  ulong shmem_fp = fd_accdb_shmem_footprint( TEST_SYSVAR_MAX_ACCOUNTS, 0UL,
                                              TEST_SYSVAR_MAX_LIVE_SLOTS,
                                              TEST_SYSVAR_WRITES_PER_SLOT,
                                              TEST_SYSVAR_PARTITION_CNT,
@@ -47,7 +47,7 @@ test_sysvar_cache_env_create( test_sysvar_cache_env_t * env,
   void * shmem_mem = aligned_alloc( fd_accdb_shmem_align(), shmem_fp );
   FD_TEST( shmem_mem );
   fd_accdb_shmem_t * shmem = fd_accdb_shmem_join(
-      fd_accdb_shmem_new( shmem_mem, TEST_SYSVAR_MAX_ACCOUNTS,
+      fd_accdb_shmem_new( shmem_mem, TEST_SYSVAR_MAX_ACCOUNTS, 0UL,
                           TEST_SYSVAR_MAX_LIVE_SLOTS,
                           TEST_SYSVAR_WRITES_PER_SLOT,
                           TEST_SYSVAR_PARTITION_CNT,

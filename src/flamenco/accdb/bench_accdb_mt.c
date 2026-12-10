@@ -315,13 +315,13 @@ main( int     argc,
   ulong joiner_cnt   = max_threads+2UL;
   ulong max_accounts = 2UL*g_accounts;
   ulong writes       = g_accounts+4096UL;
-  ulong shmem_fp     = fd_accdb_shmem_footprint( max_accounts, BENCH_MAX_LIVE_SLOTS, writes, BENCH_PARTITION_CNT,
+  ulong shmem_fp     = fd_accdb_shmem_footprint( max_accounts, 0UL, BENCH_MAX_LIVE_SLOTS, writes, BENCH_PARTITION_CNT,
                                                  cache_fp, BENCH_MIN_RESERVED, joiner_cnt, 0UL );
   FD_TEST( shmem_fp );
   void * shmem_mem = mmap( NULL, shmem_fp, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE, -1, 0 );
   FD_TEST( shmem_mem!=MAP_FAILED );
   fd_accdb_shmem_t * shmem = fd_accdb_shmem_join(
-      fd_accdb_shmem_new( shmem_mem, max_accounts, BENCH_MAX_LIVE_SLOTS, writes, BENCH_PARTITION_CNT,
+      fd_accdb_shmem_new( shmem_mem, max_accounts, 0UL, BENCH_MAX_LIVE_SLOTS, writes, BENCH_PARTITION_CNT,
                           BENCH_PARTITION_SZ, cache_fp, BENCH_MIN_RESERVED, 0, 42UL, joiner_cnt, 0UL ) );
   FD_TEST( shmem );
 

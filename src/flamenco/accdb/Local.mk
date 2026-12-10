@@ -1,10 +1,16 @@
-$(call add-hdrs,fd_accdb.h fd_accdb_base.h fd_accdb_cache.h fd_accdb_shmem.h)
+$(call add-hdrs,fd_accdb.h fd_accdb_base.h fd_accdb_cache.h fd_accdb_shmem.h fd_accdb_loc.h)
 $(call add-objs,fd_accdb fd_accdb_cache fd_accdb_shmem,fd_flamenco)
 $(call add-objs,fd_accdb_tile,fd_disco) # TODO: MOVE TO DISCOF
 
 ifdef FD_HAS_HOSTED
 $(call make-unit-test,test_accdb,test_accdb,fd_flamenco fd_ballet fd_util)
 $(call run-unit-test,test_accdb)
+
+$(call make-unit-test,test_accdb_loc,test_accdb_loc,fd_util)
+$(call run-unit-test,test_accdb_loc)
+
+$(call make-unit-test,test_accdb_lowmem,test_accdb_lowmem,fd_flamenco fd_ballet fd_util)
+$(call run-unit-test,test_accdb_lowmem)
 
 $(call make-unit-test,test_accdb_cache,test_accdb_cache,fd_flamenco fd_ballet fd_util)
 $(call run-unit-test,test_accdb_cache)

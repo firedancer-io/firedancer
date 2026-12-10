@@ -285,6 +285,7 @@ fd_topo_obj_t *
 setup_topo_accdb( fd_topo_t *  topo,
                   char const * wksp_name,
                   ulong        max_accounts,
+                  ulong        index_cache_max,
                   ulong        max_live_slots,
                   ulong        max_account_writes_per_slot,
                   ulong        partition_cnt,
@@ -305,6 +306,7 @@ setup_topo_accdb( fd_topo_t *  topo,
   partition_cnt = fd_ulong_min( partition_cnt, FD_ACCDB_FILE_SZ_MAX/partition_sz );
 
   FD_TEST( fd_pod_insertf_ulong( topo->props, max_accounts,       "obj.%lu.max_accounts",       obj->id ) );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, index_cache_max,    "obj.%lu.index_cache_max",    obj->id ) );
   FD_TEST( fd_pod_insertf_ulong( topo->props, max_live_slots,     "obj.%lu.max_live_slots",     obj->id ) );
   FD_TEST( fd_pod_insertf_ulong( topo->props, max_account_writes_per_slot, "obj.%lu.max_account_writes_per_slot", obj->id ) );
   FD_TEST( fd_pod_insertf_ulong( topo->props, partition_cnt,      "obj.%lu.partition_cnt",      obj->id ) );
@@ -568,7 +570,9 @@ fd_topo_initialize( config_t * config ) {
     FD_TEST( fd_pod_insert_ulong( topo->props, "snapzp.fseq", zp_fseq->id ) );
 
     fd_topo_obj_t * backup = fd_topob_obj( topo, "backup", "snapmk" );
-    FD_TEST( fd_pod_insertf_ulong( topo->props, config->firedancer.accounts.max_accounts, "obj.%lu.max_accounts", backup->id ) );
+    ulong backup_idx_max = fd_accdb_shmem_backup_idx_max( config->firedancer.accounts.max_accounts,
+                                                          config->firedancer.accounts.index_cache_size_gib*(1UL<<30UL)/FD_ACCDB_ACCMETA_SZ );
+    FD_TEST( fd_pod_insertf_ulong( topo->props, backup_idx_max, "obj.%lu.max_accounts", backup->id ) );
     FD_TEST( fd_pod_insert_ulong( topo->props, "backup", backup->id ) );
   }
 
@@ -1356,6 +1360,7 @@ fd_topo_initialize( config_t * config ) {
   ulong partition_sz = config->development.accdb.partition_size_gib*(1UL<<30UL);
   fd_topo_obj_t * accdb_obj = setup_topo_accdb( topo, "accdb_data",
       config->firedancer.accounts.max_accounts,
+      config->firedancer.accounts.index_cache_size_gib*(1UL<<30UL)/FD_ACCDB_ACCMETA_SZ,
       config->firedancer.runtime.max_live_slots,
       FD_RUNTIME_MAX_ACC_WRITES_PER_SLOT,
       8192UL,
