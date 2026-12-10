@@ -1,6 +1,6 @@
-/* fd_bundle_common.c implements the shared TCP, TLS/gRPC transport,
-   transaction publish, and protobuf decode helpers for bundle tile
-   clients. */
+/* fd_bundle_common.c implements the shared TCP, async DNS, TLS/gRPC
+   transport, transaction publish, and protobuf decode helpers for
+   bundle tile clients. */
 
 #define _GNU_SOURCE /* SOL_TCP */
 #include "fd_bundle_tile_private.h"
@@ -62,6 +62,8 @@ fd_bundle_sock_reset( fd_bundle_sock_t * sock,
     sock->in_epoll        = 0;
     sock->epoll_out_armed = 0;
   }
+  sock->resolved   = 0;
+  sock->dns_req_id = 0UL;
   fd_bundle_sock_backoff( sock, ctx );
 }
 
@@ -75,6 +77,42 @@ fd_bundle_sock_epoll_out( fd_bundle_sock_t * sock,
   if( FD_UNLIKELY( -1==epoll_ctl( FD_WAKER_INNER_FD( ctx->waker_client_idx ), EPOLL_CTL_MOD, sock->fd, &ev ) ) )
     FD_LOG_ERR(( "epoll_ctl(MOD,tcp_sock) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
   sock->epoll_out_armed = !!want;
+}
+
+ulong
+fd_bundle_tile_dns_start( fd_bundle_tile_t * ctx,
+                          char const *       host ) {
+  ulong req_id = ctx->dns_seq + 1UL;
+  if( FD_UNLIKELY( !req_id ) ) req_id = 1UL;
+  if( FD_UNLIKELY( 0!=fd_adns_resolve( ctx->adns, host, req_id ) ) ) {
+    FD_LOG_WARNING(( "fd_adns_resolve `%s` failed: request table full", host ));
+    return 0UL;
+  }
+  ctx->dns_seq = req_id;
+  ctx->dns_inflight++;
+  return req_id;
+}
+
+void
+fd_bundle_sock_on_dns( fd_bundle_sock_t *       sock,
+                       fd_bundle_tile_t *       ctx,
+                       fd_adns_result_t const * res ) {
+  if( FD_UNLIKELY( !sock->dns_req_id || res->req_id!=sock->dns_req_id ) ) return;
+  sock->dns_req_id = 0UL;
+
+  if( FD_UNLIKELY( res->err || !res->addr_cnt || !res->addrs[ 0 ] ) ) {
+    if( res->err ) {
+      FD_LOG_WARNING(( "DNS lookup `%s` failed (%d-%s)", sock->server_fqdn, res->err, fd_gai_strerror( res->err ) ));
+    } else {
+      FD_LOG_WARNING(( "DNS lookup `%s` returned invalid IPv4 address", sock->server_fqdn ));
+    }
+    fd_bundle_sock_backoff( sock, ctx );
+    ctx->metrics.transport_fail_cnt++;
+    return;
+  }
+
+  sock->server_ip4_addr = res->addrs[ 0 ];
+  sock->resolved        = 1;
 }
 
 static int
@@ -103,8 +141,8 @@ fd_bundle_sock_get_connect_result( fd_bundle_sock_t const * sock ) {
   return so_err;
 }
 
-/* fd_bundle_sock_connect resolves sock->server_fqdn, opens a
-   non-blocking TCP socket, registers it with the tile's waker epoll fd,
+/* fd_bundle_sock_connect opens a non-blocking TCP socket to sock's
+   resolved IPv4 address, registers it with the tile's waker epoll fd,
    and initiates connect().  Returns 0 if the socket is
    connecting/connected, -1 on failure (caller should reset). */
 
@@ -113,19 +151,7 @@ fd_bundle_sock_connect( fd_bundle_sock_t * sock,
                         fd_bundle_tile_t * ctx,
                         char const *       scheme,
                         char const *       label ) {
-  /* FIXME IPv6 support */
-  fd_addrinfo_t hints = {0};
-  hints.ai_family = AF_INET;
-  fd_addrinfo_t * res = NULL;
-  uchar scratch[ 4096 ];
-  void * pscratch = scratch;
-  int err = fd_getaddrinfo( sock->server_fqdn, &hints, &res, &pscratch, sizeof(scratch) );
-  if( FD_UNLIKELY( err ) ) {
-    FD_LOG_WARNING(( "fd_getaddrinfo `%s` failed (%d-%s)", sock->server_fqdn, err, fd_gai_strerror( err ) ));
-    return -1;
-  }
-  uint const ip4_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr.s_addr;
-  sock->server_ip4_addr = ip4_addr;
+  uint ip4_addr = sock->server_ip4_addr;
 
   int tcp_sock = socket( AF_INET, SOCK_STREAM|SOCK_CLOEXEC, 0 );
   if( FD_UNLIKELY( tcp_sock<0 ) ) {
@@ -173,11 +199,12 @@ fd_bundle_sock_connect( fd_bundle_sock_t * sock,
   return 0;
 }
 
-/* fd_bundle_sock_step_connect drives non-blocking TCP connect (backoff
-   check, dial, POLLOUT completion, and connect timeout) on sock.
-   Returns:
+/* fd_bundle_sock_step_connect drives non-blocking DNS resolution and
+   TCP connect (backoff check, async lookup, dial, POLLOUT completion,
+   and connect timeout) on sock without blocking other clients on the
+   tile.  Returns:
      1: TCP socket is connected
-     0: still backing off or connecting (tile wakes at next_deadline)
+     0: still backing off, resolving, or connecting (tile wakes at next_deadline)
     -1: connect failed or timed out (caller should reset) */
 
 static int
@@ -195,9 +222,33 @@ fd_bundle_sock_step_connect( fd_bundle_sock_t * sock,
   }
 
   if( FD_UNLIKELY( sock->fd<0 ) ) {
-    if( FD_UNLIKELY( fd_bundle_sock_should_stall( sock, fd_bundle_now( ctx ) ) ) ) {
-      return 0;
+    if( FD_UNLIKELY( sock->dns_req_id ) ) return 0;
+    if( !sock->resolved ) {
+      if( FD_UNLIKELY( fd_bundle_sock_should_stall( sock, fd_bundle_now( ctx ) ) ) ) {
+        return 0;
+      }
+      uint ip4_addr = 0U;
+      if( fd_cstr_to_ip4_addr( sock->server_fqdn, &ip4_addr ) ) {
+        if( FD_UNLIKELY( !ip4_addr ) ) {
+          FD_LOG_WARNING(( "Refusing to connect to invalid IPv4 address `%s`", sock->server_fqdn ));
+          fd_bundle_sock_backoff( sock, ctx );
+          ctx->metrics.transport_fail_cnt++;
+          return 0;
+        }
+        sock->server_ip4_addr = ip4_addr;
+      } else {
+        ulong req_id = fd_bundle_tile_dns_start( ctx, sock->server_fqdn );
+        if( FD_UNLIKELY( !req_id ) ) {
+          fd_bundle_sock_backoff( sock, ctx );
+          ctx->metrics.transport_fail_cnt++;
+          return 0;
+        }
+        sock->dns_req_id = req_id;
+        *charge_busy = 1;
+        return 0;
+      }
     }
+    sock->resolved = 0;
     if( FD_UNLIKELY( -1==fd_bundle_sock_connect( sock, ctx, scheme, label ) ) ) return -1;
     *charge_busy = 1;
     return 0;
@@ -377,8 +428,14 @@ fd_bundle_grpc_next_deadline( fd_bundle_grpc_t const * grpc,
      event, or the setup times out. */
   if( FD_UNLIKELY( sock->fd>=0 && !sock->connected ) ) return sock->conn_deadline;
 
-  /* Disconnected: wake when backoff expires (or immediately if past). */
-  if( FD_UNLIKELY( sock->fd<0 ) ) return fd_long_max( sock->backoff_until, now );
+  /* Disconnected: if a DNS lookup is in flight, fd_adns owns the wake
+     deadline; if DNS just finished, connect immediately; otherwise
+     wait until backoff expires. */
+  if( FD_UNLIKELY( sock->fd<0 ) ) {
+    if( FD_UNLIKELY( sock->dns_req_id ) ) return LONG_MAX;
+    if( FD_UNLIKELY( sock->resolved   ) ) return now;
+    return fd_long_max( sock->backoff_until, now );
+  }
 
   /* Decrypted TLS bytes buffered in the gRPC client do not make the fd
      readable: drain now or they wait for the next unrelated event.
