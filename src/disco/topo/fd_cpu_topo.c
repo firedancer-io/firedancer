@@ -223,7 +223,7 @@ fd_topo_cpus_printf( fd_topo_cpus_t * cpus ) {
   }
 }
 
-void
+int
 fd_topo_cpus_floating( fd_topo_cpus_t const * cpus,
                        fd_topo_t const *      topo,
                        fd_cpuset_t const *    launch,
@@ -257,20 +257,19 @@ fd_topo_cpus_floating( fd_topo_cpus_t const * cpus,
     }
     fd_cpuset_subtract( cpuless_cpu_set, launch, claimed );
   }
-  if( FD_UNLIKELY( !fd_cpuset_cnt( cpuless_cpu_set ) ) ) fd_cpuset_copy( cpuless_cpu_set, launch );
+  if( FD_UNLIKELY( !fd_cpuset_cnt( cpuless_cpu_set ) ) ) {
+    fd_cpuset_copy( cpuless_cpu_set, launch );
+    return 1;
+  }
+  return 0;
 }
 
 ulong
 fd_topo_cpus_spare_cnt( fd_topo_cpus_t const * cpus,
-                        fd_topo_t const *      topo ) {
-  FD_CPUSET_DECL( launch );
-  for( ulong cpu=0UL; cpu<fd_ulong_min( cpus->cpu_cnt, FD_TILE_MAX ); cpu++ ) {
-    if( cpus->cpu[ cpu ].online && !cpus->cpu[ cpu ].isolated ) fd_cpuset_insert( launch, cpu );
-  }
+                        fd_topo_t const *      topo,
+                        fd_cpuset_t const *    launch ) {
   FD_CPUSET_DECL( float_cpu_set );
   FD_CPUSET_DECL( spare );
-  fd_topo_cpus_floating( cpus, topo, launch, float_cpu_set, spare );
-
-  /* Every launch CPU back means no CPU was free */
-  return fd_cpuset_eq( spare, launch ) ? 0UL : fd_cpuset_cnt( spare );
+  if( FD_UNLIKELY( fd_topo_cpus_floating( cpus, topo, launch, float_cpu_set, spare ) ) ) return 0UL;
+  return fd_cpuset_cnt( spare );
 }
