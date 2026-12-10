@@ -930,6 +930,14 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="CompactionRequested" summary="Compactions requested on the account database" />
     <counter name="CompactionCompleted" summary="Compactions fully completed on the account database, less than or equal to the requested amount" />
     <counter name="AccountRelocatedBytes" summary="Bytes moved in the account database during compaction" />
+    <gauge name="LocationUsed" summary="Rooted accounts in the location table; 0 unless index_cache_size_gib limits the in-memory index" />
+    <gauge name="LocationCapacity" summary="Slots in the location table; 0 unless index_cache_size_gib limits the in-memory index" />
+    <gauge name="IndexCacheUsed" summary="Account versions held by the in-memory index cache; 0 unless index_cache_size_gib limits it" />
+    <gauge name="IndexCacheCapacity" summary="Account versions the in-memory index cache can hold; 0 unless index_cache_size_gib limits it" />
+    <counter name="IndexCachePromoted" summary="Rooted accounts read from the location table into the in-memory index cache" />
+    <counter name="IndexCacheEvicted" summary="Rooted accounts evicted from the in-memory index cache (they stay in the location table)" />
+    <counter name="LocationTagMiss" summary="Account record headers read for a location table tag that matched another account" />
+    <counter name="LocationReadaheadIssued" summary="Account records read ahead for a batch of in-memory index cache misses" />
 
     <counter name="AccountPreevicted" enum="AccdbCacheClass" summary="Dirty accounts written back and evicted by the background preevict pass, by size class; clean lines reclaimed are not counted" />
     <counter name="DiskReadBytes" summary="Bytes read from the account database file by compaction and writeback" />

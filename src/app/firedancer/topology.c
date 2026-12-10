@@ -570,7 +570,9 @@ fd_topo_initialize( config_t * config ) {
     FD_TEST( fd_pod_insert_ulong( topo->props, "snapzp.fseq", zp_fseq->id ) );
 
     fd_topo_obj_t * backup = fd_topob_obj( topo, "backup", "snapmk" );
-    FD_TEST( fd_pod_insertf_ulong( topo->props, config->firedancer.accounts.max_accounts, "obj.%lu.max_accounts", backup->id ) );
+    ulong backup_idx_max = fd_accdb_shmem_backup_idx_max( config->firedancer.accounts.max_accounts,
+                                                          config->firedancer.accounts.index_cache_size_gib*(1UL<<30UL)/FD_ACCDB_ACCMETA_SZ );
+    FD_TEST( fd_pod_insertf_ulong( topo->props, backup_idx_max, "obj.%lu.max_accounts", backup->id ) );
     FD_TEST( fd_pod_insert_ulong( topo->props, "backup", backup->id ) );
   }
 

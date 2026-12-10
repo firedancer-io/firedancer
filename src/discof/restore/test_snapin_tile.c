@@ -171,6 +171,7 @@ test_stem_publish( fd_stem_context_t * stem,
 #define fd_accdb_snapshot_revert_whead               mock_accdb_snapshot_revert_whead
 #define fd_accdb_snapshot_reserve_write              mock_accdb_snapshot_reserve_write
 #define fd_accdb_snapshot_write_batch                mock_accdb_snapshot_write_batch
+#define fd_accdb_snapshot_readahead                  mock_accdb_snapshot_readahead
 #define fd_accdb_read_one_nocache                    mock_accdb_read_one_nocache
 #define fd_txncache_reset                            mock_txncache_reset
 #define fd_txncache_snapin_stage                     mock_txncache_snapin_stage
@@ -211,6 +212,7 @@ test_padded_sz( ulong used ) {
 #undef fd_txncache_snapin_stage
 #undef fd_txncache_reset
 #undef fd_accdb_read_one_nocache
+#undef fd_accdb_snapshot_readahead
 #undef fd_accdb_snapshot_write_batch
 #undef fd_accdb_snapshot_reserve_write
 #undef fd_accdb_snapshot_revert_whead
@@ -299,6 +301,7 @@ mock_accdb_advance_root( fd_accdb_t *       accdb,
 }
 
 void mock_accdb_snapshot_load_begin( fd_accdb_t * accdb ) { (void)accdb; test_accdb_load_begin_cnt++; }
+void mock_accdb_snapshot_readahead( fd_accdb_t * accdb, fd_accdb_fork_id_t fork_id, ulong cnt, uchar const * const * pubkeys ) { (void)accdb; (void)fork_id; (void)cnt; (void)pubkeys; }
 
 int
 mock_accdb_snapshot_recover_delta( fd_accdb_t *       accdb,

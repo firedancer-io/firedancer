@@ -11120,6 +11120,22 @@ message MetricsAccdb {
   uint64 chunk_used = 49;
   // Fork list chunks the pool can hold
   uint64 chunk_capacity = 50;
+  // Rooted accounts in the location table; 0 unless index_cache_size_gib limits the in-memory index
+  uint64 location_used = 443786242;
+  // Slots in the location table; 0 unless index_cache_size_gib limits the in-memory index
+  uint64 location_capacity = 387034502;
+  // Account versions held by the in-memory index cache; 0 unless index_cache_size_gib limits it
+  uint64 index_cache_used = 488948967;
+  // Account versions the in-memory index cache can hold; 0 unless index_cache_size_gib limits it
+  uint64 index_cache_capacity = 271638075;
+  // Rooted accounts read from the location table into the in-memory index cache
+  uint64 index_cache_promoted = 507231810;
+  // Rooted accounts evicted from the in-memory index cache (they stay in the location table)
+  uint64 index_cache_evicted = 471543269;
+  // Account record headers read for a location table tag that matched another account
+  uint64 location_tag_miss = 301532818;
+  // Account records read ahead for a batch of in-memory index cache misses
+  uint64 location_readahead_issued = 411427256;
 }
 
 // Metrics of one replay tile instance, one row per sweep

@@ -113,6 +113,7 @@ fd_accdb_shmem_footprint( ulong max_accounts,
   l = FD_LAYOUT_APPEND( l, alignof(uint),            chain_cnt*sizeof(uint)                                  );
   l = FD_LAYOUT_APPEND( l, alignof(fd_accdb_accmeta_t), acc_max*sizeof(fd_accdb_accmeta_t)                   );
   l = FD_LAYOUT_APPEND( l, FD_ACCDB_LOC_ALIGN,       fd_accdb_loc_footprint( loc_bkt )                       );
+  l = FD_LAYOUT_APPEND( l, alignof(uint),            loc_bkt ? acc_max*2UL*sizeof(uint) : 0UL                    );
   l = FD_LAYOUT_APPEND( l, alignof(fd_accdb_chunk_t), chunk_max*sizeof(fd_accdb_chunk_t)                     );
   l = FD_LAYOUT_APPEND( l, partition_pool_align(),   partition_pool_footprint( partition_cnt )               );
   for( ulong k=0UL; k<FD_ACCDB_COMPACTION_LAYER_CNT; k++ ) {
@@ -294,6 +295,7 @@ fd_accdb_shmem_new( void * shmem,
   void * _acc_map          = FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),            chain_cnt*sizeof(uint)                                  );
   void * _acc_pool_ele     = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_accmeta_t), acc_max*sizeof(fd_accdb_accmeta_t)                          );
   void * _loc              = FD_SCRATCH_ALLOC_APPEND( l, FD_ACCDB_LOC_ALIGN,       fd_accdb_loc_footprint( loc_bkt )                       );
+  void * _loc_hint         = FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),            loc_bkt ? acc_max*2UL*sizeof(uint) : 0UL                    );
   void * _chunk_pool_ele   = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_chunk_t), chunk_max*sizeof(fd_accdb_chunk_t)                    );
   void * _partition_pool   = FD_SCRATCH_ALLOC_APPEND( l, partition_pool_align(),   partition_pool_footprint( partition_cnt )               );
   void * _compaction_dlists[ FD_ACCDB_COMPACTION_LAYER_CNT ];
@@ -310,6 +312,7 @@ fd_accdb_shmem_new( void * shmem,
 
   fd_memset( _acc_map, 0xFF, chain_cnt*sizeof(uint) );
   fd_memset( _loc,     0,    fd_accdb_loc_footprint( loc_bkt ) );  /* every slot FREE */
+  if( loc_bkt ) fd_memset( _loc_hint, 0xff, acc_max*2UL*sizeof(uint) );
 
   FD_TEST( acc_pool_new( accdb->acc_pool ) );
   acc_pool_t _acc_pool_join[1];
@@ -390,6 +393,7 @@ fd_accdb_shmem_new( void * shmem,
   accdb->acc_max          = acc_max;
   accdb->loc_bkt_cnt      = loc_bkt;
   accdb->loc_off          = (ulong)_loc - (ulong)shmem;
+  accdb->loc_hint_off     = loc_bkt ? (ulong)_loc_hint - (ulong)shmem : 0UL;
   accdb->chunk_max        = chunk_max;
   accdb->joiner_cnt_max   = joiner_cnt;
   accdb->cache_min_reserved = cache_min_reserved;
@@ -432,6 +436,8 @@ fd_accdb_shmem_new( void * shmem,
   memset( accdb->shmetrics, 0, sizeof( fd_accdb_shmem_metrics_t ) );
   accdb->shmetrics->accounts_capacity = max_accounts;
   accdb->shmetrics->chunks_capacity   = chunk_max;
+  accdb->shmetrics->loc_capacity      = accdb->loc_bkt_cnt*FD_ACCDB_LOC_BKT_SLOTS;
+  accdb->shmetrics->index_capacity    = accdb->loc_bkt_cnt ? accdb->acc_max : 0UL;
 
   accdb->req  = (fd_accdb_req_t ){ .root_gen = 0U, .purge_seq = 0U, .purge_fork = { .val = USHORT_MAX } };
   accdb->done = (fd_accdb_done_t){ .root_gen = 0U, .purge_seq = 0U, .retiring = 0U };

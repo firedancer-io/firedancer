@@ -72,6 +72,14 @@ metrics_write( fd_accdb_tile_ctx_t * ctx ) {
   FD_MCNT_SET( ACCDB, COMPACTION_REQUESTED,     metrics->compactions_requested );
   FD_MCNT_SET( ACCDB, COMPACTION_COMPLETED,     metrics->compactions_completed );
   FD_MCNT_SET( ACCDB, ACCOUNT_RELOCATED_BYTES,  metrics->accounts_relocated_bytes );
+  FD_MGAUGE_SET( ACCDB, LOCATION_USED,          metrics->loc_used );
+  FD_MGAUGE_SET( ACCDB, LOCATION_CAPACITY,      metrics->loc_capacity );
+  FD_MGAUGE_SET( ACCDB, INDEX_CACHE_USED,       metrics->index_live );
+  FD_MGAUGE_SET( ACCDB, INDEX_CACHE_CAPACITY,   metrics->index_capacity );
+  FD_MCNT_SET( ACCDB, INDEX_CACHE_PROMOTED,     metrics->loc_promoted );
+  FD_MCNT_SET( ACCDB, INDEX_CACHE_EVICTED,      metrics->loc_evicted );
+  FD_MCNT_SET( ACCDB, LOCATION_TAG_MISS,        metrics->loc_false_match );
+  FD_MCNT_SET( ACCDB, LOCATION_READAHEAD_ISSUED, metrics->loc_readaheads );
 
   fd_accdb_metrics_t const * rt = fd_accdb_metrics( ctx->accdb );
   FD_MCNT_ENUM_COPY( ACCDB, ACCOUNT_PREEVICTED, rt->accounts_preevicted_per_class );

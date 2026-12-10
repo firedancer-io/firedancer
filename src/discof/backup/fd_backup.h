@@ -88,7 +88,8 @@ typedef struct fd_backup_cache_msg fd_backup_cache_msg_t;
 struct fd_backup_disk_msg {
   fd_pubkey_t pubkey;
   fd_pubkey_t owner;
-  uint        size;
+  ulong       lamports;  /* from the record header */
+  uint        size;      /* record header size word (exec bit included) */
   uint        acc_idx;
   uint        snap_sz;
   uint        data_sz;

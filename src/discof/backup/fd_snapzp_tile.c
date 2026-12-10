@@ -525,16 +525,22 @@ static void
 accmeta_await_evict( fd_snapzp_t * ctx,
                      uint          acc_idx ) {
   fd_backup_accidx_t * idx = &ctx->acc_cache->idx;
-  FD_CHECK_CRIT( fd_backup_accidx_valid( idx, acc_idx ), "invalid account index" );
+  FD_CHECK_CRIT( fd_backup_accidx_loc( idx ) ? (ulong)acc_idx<fd_accdb_loc_slot_cnt( &idx->loc )
+                                             : fd_backup_accidx_valid( idx, acc_idx ), "invalid account index" );
 
-  fd_accdb_accmeta_t const * acc = &idx->acc_pool[ acc_idx ];
   for(;;) {
     FD_COMPILER_MFENCE();
     FD_VOLATILE( *idx->epoch_slot ) = FD_VOLATILE_CONST( *idx->epoch );
     FD_HW_MFENCE();
 
-    ulong off_packed = FD_VOLATILE_CONST( acc->offset_fork );
-    int   done       = FD_ACCDB_OFF_CLEAN( off_packed & FD_ACCDB_OFF_MASK );  /* written back */
+    int done;
+    if( fd_backup_accidx_loc( idx ) ) {
+      /* acc_idx is the account's location table slot */
+      done = !fd_accdb_loc_slot_dirty( FD_VOLATILE_CONST( *fd_accdb_loc_slot_at( &idx->loc, acc_idx ) ) );
+    } else {
+      ulong off_packed = FD_VOLATILE_CONST( idx->acc_pool[ acc_idx ].offset_fork );
+      done = FD_ACCDB_OFF_CLEAN( off_packed & FD_ACCDB_OFF_MASK );  /* written back */
+    }
 
     FD_COMPILER_MFENCE();
     FD_VOLATILE( *idx->epoch_slot ) = ULONG_MAX;
@@ -717,15 +723,25 @@ msg_acc_disk_start( fd_snapzp_t *                ctx,
   ctx->disk.acc_idx = frag->acc_idx;
   ctx->disk.rec_off = (uint)ctx->raw_buf.size;
 
-  fd_accdb_accmeta_t const * accmeta = accmeta_disk( ctx, &ctx->disk.pubkey, ctx->disk.size, ctx->disk.acc_idx );
-  FD_CHECK_CRIT( accmeta, "bug in snapshot producer: rooted account disappeared from index" );
+  ulong lamports;
+  int   executable;
+  if( fd_backup_accidx_loc( &ctx->acc_cache->idx ) ) {
+    /* Location table: the record header has the fields */
+    lamports   = frag->lamports;
+    executable = FD_ACCDB_SIZE_EXEC( frag->size );
+  } else {
+    fd_accdb_accmeta_t const * accmeta = accmeta_disk( ctx, &ctx->disk.pubkey, ctx->disk.size, ctx->disk.acc_idx );
+    FD_CHECK_CRIT( accmeta, "bug in snapshot producer: rooted account disappeared from index" );
+    lamports   = FD_VOLATILE_CONST( accmeta->lamports );
+    executable = FD_ACCDB_SIZE_EXEC( FD_VOLATILE_CONST( accmeta->executable_size ) );
+  }
 
   snap_acc_hdr_t * hdr = (snap_acc_hdr_t *)( ctx->raw + ctx->raw_buf.size );
   memset( hdr, 0, sizeof(snap_acc_hdr_t) );
   hdr->pubkey    = ctx->disk.pubkey;
   hdr->owner     = ctx->disk.owner;
-  hdr->lamports   = FD_VOLATILE_CONST( accmeta->lamports );
-  hdr->executable = !!FD_ACCDB_SIZE_EXEC( FD_VOLATILE_CONST( accmeta->executable_size ) );
+  hdr->lamports   = lamports;
+  hdr->executable = !!executable;
   hdr->data_len   = data_len;
 
   ctx->raw_buf.size += sizeof(snap_acc_hdr_t);
@@ -813,13 +829,15 @@ msg_acc_disk_batch( fd_snapzp_t *                      ctx,
 
   fd_backup_accidx_t const * idx      = &ctx->acc_cache->idx;
   fd_accdb_accmeta_t const * acc_pool = idx->acc_pool;
+  int                        use_loc  = fd_backup_accidx_loc( idx );
 
-  /* MLP gather of account index entries */
+  /* MLP gather of account index entries (location table: acc_idx is a
+     slot index, and the record header has the fields) */
   static fd_accdb_accmeta_t const dead = {0};
   fd_accdb_accmeta_t const * gather[ FD_BACKUP_DISK_PARA ];
   for( ulong i=0UL; i<FD_BACKUP_DISK_PARA; i++ ) {
     uint ai = batch->acc_idx[ i ];
-    gather[ i ] = fd_backup_accidx_valid( idx, ai ) ? &acc_pool[ ai ] : &dead;
+    gather[ i ] = ( !use_loc && fd_backup_accidx_valid( idx, ai ) ) ? &acc_pool[ ai ] : &dead;
   }
   ulong lamports[ FD_BACKUP_DISK_PARA ];
   uint  exec_sz [ FD_BACKUP_DISK_PARA ];
@@ -841,7 +859,8 @@ msg_acc_disk_batch( fd_snapzp_t *                      ctx,
   for( ulong i=0UL; i<FD_BACKUP_DISK_PARA; i++ ) {
     uint acc_idx = batch->acc_idx[ i ];
     if( acc_idx==UINT_MAX ) continue;
-    FD_CHECK_CRIT( fd_backup_accidx_valid( idx, acc_idx ), "account index bounds check fail" );
+    FD_CHECK_CRIT( use_loc ? (ulong)acc_idx<fd_accdb_loc_slot_cnt( &idx->loc ) : fd_backup_accidx_valid( idx, acc_idx ),
+                   "account index bounds check fail" );
 
     fd_accdb_disk_meta_t const * dm = (fd_accdb_disk_meta_t const *)( base + batch->frag_off[ i ] );
     FD_CHECK_CRIT( (ulong)(dm+1) <= (ulong)ctx->snaprd_data1, "account data bounds check fail" );
@@ -849,9 +868,14 @@ msg_acc_disk_batch( fd_snapzp_t *                      ctx,
     ulong data_len = (ulong)FD_ACCDB_SIZE_DATA( dm->size );
     FD_CHECK_CRIT( (ulong)(dm+1)+data_len <= (ulong)ctx->snaprd_data1, "account data bounds check fail" );
 
-    /* validate that disk data matches index */
-    FD_CHECK_CRIT( FD_ACCDB_SIZE_DATA( exec_sz[ i ] )==data_len, "account query corruption detected" );
-    FD_CHECK_CRIT( !memcmp( gather[ i ]->key.pubkey, dm->pubkey, sizeof(fd_pubkey_t) ), "account query corruption detected" );
+    if( use_loc ) {
+      lamports[ i ] = dm->lamports;
+      exec_sz [ i ] = dm->size;
+    } else {
+      /* validate that disk data matches index */
+      FD_CHECK_CRIT( FD_ACCDB_SIZE_DATA( exec_sz[ i ] )==data_len, "account query corruption detected" );
+      FD_CHECK_CRIT( !memcmp( gather[ i ]->key.pubkey, dm->pubkey, sizeof(fd_pubkey_t) ), "account query corruption detected" );
+    }
 
     ulong rec_sz   = sizeof(snap_acc_hdr_t) + fd_ulong_align_up( data_len, 8UL );
     ulong data_pad = fd_ulong_align_up( data_len, 8UL ) - data_len;

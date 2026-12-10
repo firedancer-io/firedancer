@@ -108,6 +108,7 @@ struct __attribute__((aligned(FD_ACCDB_ALIGN))) fd_accdb_private {
   /* Location table (fd_accdb_loc.h), disabled (bkt_cnt 0) unless the
      index is a cache (accdb_lowmem_2_plan.md) */
   fd_accdb_loc_t loc[1];
+  uint *         loc_hint;    /* 2 per acc_pool element: L slot index, old record size (location table mode) */
 
   /* Index cache eviction (the accdb tile): sweep position over
      acc_pool, and whether a pass is under way (high to low water). */
@@ -325,6 +326,7 @@ fd_accdb_new( void *              ljoin,
   void * _acc_map          = FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),                  chain_cnt*sizeof(uint)                                  );
   void * _acc_pool_ele     = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_accmeta_t),    acc_max*sizeof(fd_accdb_accmeta_t)                      );
                              FD_SCRATCH_ALLOC_APPEND( l, FD_ACCDB_LOC_ALIGN,             fd_accdb_loc_footprint( shmem->loc_bkt_cnt )            );
+                             FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),                  shmem->loc_bkt_cnt ? acc_max*2UL*sizeof(uint) : 0UL         );
   void * _chunk_pool_ele   = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_chunk_t),      chunk_max*sizeof(fd_accdb_chunk_t)                      );
   void * _partition_pool   = FD_SCRATCH_ALLOC_APPEND( l, partition_pool_align(),         partition_pool_footprint( partition_cnt )               );
   void * _compaction_dlists[ FD_ACCDB_COMPACTION_LAYER_CNT ];
@@ -347,7 +349,8 @@ fd_accdb_new( void *              ljoin,
   FD_TEST( acc_pool_join( accdb->acc_pool_join, shmem->acc_pool, _acc_pool_ele, acc_max ) );
   accdb->acc_pool = accdb->acc_pool_join->ele;
   accdb->acc_map = _acc_map;
-  fd_accdb_loc_init( accdb->loc, (uchar *)shmem + shmem->loc_off, shmem->loc_bkt_cnt, shmem->seed+3UL );
+  fd_accdb_shmem_loc( shmem, accdb->loc );
+  accdb->loc_hint = shmem->loc_hint_off ? (uint *)( (uchar *)shmem + shmem->loc_hint_off ) : NULL;
   FD_TEST( chunk_pool_join( accdb->chunk_pool, shmem->chunk_pool, _chunk_pool_ele, chunk_max ) );
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) accdb->cache[ c ] = (uchar *)shmem + shmem->cache_region_off[ c ];
   accdb->partition_pool = partition_pool_join( _partition_pool );
@@ -469,6 +472,7 @@ fd_accdb_reset( fd_accdb_t * accdb ) {
   /* Clear hash chains and the location table */
   fd_memset( accdb->acc_map, 0xFF, shmem->chain_cnt*sizeof(uint) );
   fd_memset( accdb->loc->bkt, 0, fd_accdb_loc_footprint( accdb->loc->bkt_cnt ) );
+  if( accdb->loc_hint ) fd_memset( accdb->loc_hint, 0xff, shmem->acc_max*2UL*sizeof(uint) );
   shmem->acc_live         = 0UL;
   shmem->deferred_acc_cnt = 0UL;
 
@@ -518,6 +522,7 @@ fd_accdb_reset( fd_accdb_t * accdb ) {
   /* Shared metrics: zero gauges that reflect current state (now empty)
      but preserve counters and capacities. */
   shmem->shmetrics->accounts_total       = 0UL;
+  shmem->shmetrics->loc_used             = 0UL;
   shmem->shmetrics->chunks_used          = 0UL;
   shmem->shmetrics->disk_allocated_bytes = 0UL;
   shmem->shmetrics->disk_current_bytes   = 0UL;
@@ -787,6 +792,7 @@ fd_accdb_join_readonly( void *             ljoin,
   void * _acc_map          = FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),                  chain_cnt*sizeof(uint)                                  );
   void * _acc_pool_ele     = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_accmeta_t),    acc_max*sizeof(fd_accdb_accmeta_t)                      );
                              FD_SCRATCH_ALLOC_APPEND( l, FD_ACCDB_LOC_ALIGN,             fd_accdb_loc_footprint( shmem->loc_bkt_cnt )            );
+                             FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),                  shmem->loc_bkt_cnt ? acc_max*2UL*sizeof(uint) : 0UL         );
                              FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_chunk_t),      chunk_max*sizeof(fd_accdb_chunk_t)                      );
                              FD_SCRATCH_ALLOC_APPEND( l, partition_pool_align(),         partition_pool_footprint( partition_cnt )               );
   for( ulong k=0UL; k<FD_ACCDB_COMPACTION_LAYER_CNT; k++ ) {
@@ -804,7 +810,8 @@ fd_accdb_join_readonly( void *             ljoin,
   FD_TEST( acc_pool_join( accdb->acc_pool_join, shmem->acc_pool, _acc_pool_ele, acc_max ) );
   accdb->acc_pool = accdb->acc_pool_join->ele;
   accdb->acc_map  = _acc_map;
-  fd_accdb_loc_init( accdb->loc, (uchar *)shmem + shmem->loc_off, shmem->loc_bkt_cnt, shmem->seed+3UL );
+  fd_accdb_shmem_loc( shmem, accdb->loc );
+  accdb->loc_hint = shmem->loc_hint_off ? (uint *)( (uchar *)shmem + shmem->loc_hint_off ) : NULL;
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) accdb->cache[ c ] = (uchar *)shmem + shmem->cache_region_off[ c ];
 
   /* Writer-only structures: leave NULL so any accidental writer-path
@@ -1370,7 +1377,7 @@ loc_writeback( fd_accdb_t *                  accdb,
                ulong                         off ) {
   if( FD_LIKELY( !loc_on( accdb ) ) ) return;
   uint idx = FD_VOLATILE_CONST( line->slot_idx );
-  if( FD_LIKELY( idx==UINT_MAX || (ulong)idx>=accdb->loc->bkt_cnt*FD_ACCDB_LOC_BKT_WORDS ) ) return;
+  if( FD_LIKELY( idx==UINT_MAX || (ulong)idx>=fd_accdb_loc_slot_cnt( accdb->loc ) ) ) return;
   ulong * slot = fd_accdb_loc_slot_at( accdb->loc, idx );
   ulong   w    = FD_VOLATILE_CONST( *slot );
   if( fd_accdb_loc_slot_dirty( w ) && fd_accdb_loc_slot_off( w )==(ulong)cidx ) {
@@ -1413,7 +1420,7 @@ loc_find_key( fd_accdb_t *           accdb,
       if( !loc_dirty_is( accdb, w, pubkey ) ) continue;
     } else {
       read_full( accdb, fd_accdb_loc_slot_off( w ), hdr, sizeof(fd_accdb_disk_meta_t) );
-      if( FD_UNLIKELY( memcmp( hdr->pubkey, pubkey, 32UL ) ) ) { accdb->metrics->loc_false_match++; continue; }
+      if( FD_UNLIKELY( memcmp( hdr->pubkey, pubkey, 32UL ) ) ) { FD_ATOMIC_FETCH_AND_ADD( &accdb->shmem->shmetrics->loc_false_match, 1UL ); continue; }
     }
     *_w = w;
     return slot;
@@ -1433,7 +1440,7 @@ loc_find_hint( fd_accdb_t *       accdb,
   if( FD_UNLIKELY( hint==FD_ACCDB_OFF_DEAD || hint==FD_ACCDB_OFF_UPDATING ) ) return NULL;
   uint c   = (uint)hint;
   uint idx = FD_VOLATILE_CONST( line_at( accdb, c )->slot_idx );
-  if( FD_UNLIKELY( idx==UINT_MAX || (ulong)idx>=accdb->loc->bkt_cnt*FD_ACCDB_LOC_BKT_WORDS ) ) return NULL;
+  if( FD_UNLIKELY( idx==UINT_MAX || (ulong)idx>=fd_accdb_loc_slot_cnt( accdb->loc ) ) ) return NULL;
   ulong * slot = fd_accdb_loc_slot_at( accdb->loc, idx );
   ulong   w    = FD_VOLATILE_CONST( *slot );
   if( !fd_accdb_loc_slot_dirty( w ) || fd_accdb_loc_slot_off( w )!=(ulong)c ) return NULL;
@@ -1466,6 +1473,7 @@ loc_slot_free( fd_accdb_t *       accdb,
     if( FD_LIKELY( FD_ATOMIC_CAS( slot, w, w|FD_ACCDB_LOC_BUSY_BIT )==w ) ) break;
   }
   fd_accdb_loc_free( accdb->loc, key, slot );
+  FD_ATOMIC_FETCH_AND_SUB( &accdb->shmem->shmetrics->loc_used, 1UL );
 }
 
 /* loc_lookup finds a key's L slot before its rooted version changes.
@@ -1539,6 +1547,7 @@ loc_set( fd_accdb_t *               accdb,
   } else {
     slot = fd_accdb_loc_insert( loc, key, p );
     if( FD_UNLIKELY( !slot ) ) FD_LOG_ERR(( "accounts database location table is full, increase [accounts.max_accounts], current value is %lu", accdb->shmem->max_accounts ));
+    FD_ATOMIC_FETCH_AND_ADD( &accdb->shmem->shmetrics->loc_used, 1UL );
   }
   if( dirty ) {
     /* Bind the line to the slot, then recheck: a writeback that swapped
@@ -1674,8 +1683,51 @@ loc_promote( fd_accdb_t *                 accdb,
   }
   FD_COMPILER_MFENCE();  /* linked before the slot is released */
   fd_accdb_loc_unclaim( slot, w );
-  accdb->metrics->loc_promoted++;
+  FD_ATOMIC_FETCH_AND_ADD( &accdb->shmem->shmetrics->loc_promoted, 1UL );
   return acc_idx;
+}
+
+/* loc_readahead_batch starts the disk reads for an acquire's R misses
+   together.  An acquire can miss R for many accounts (up to
+   FD_ACCDB_MAX_ACQUIRE_CNT); loc_acquire resolves them one at a time,
+   each with a header read (and phase 5 then reads the data).  Serial,
+   that is one disk round trip per account.  Instead: key and prefetch
+   every miss's buckets (memory), then readahead() every candidate
+   record, header plus the first FD_ACCDB_LOC_RA_DATA bytes of data, so
+   the kernel reads them in parallel; loc_acquire's header reads and
+   most data reads then hit the page cache.  Candidates come from a racy
+   scan: a stale one costs a wasted readahead.  A DIRTY slot names a
+   line, not a record: skipped.  One miss needs no batching. */
+
+#define FD_ACCDB_LOC_RA_DATA (4096UL-sizeof(fd_accdb_disk_meta_t))
+
+#define LOC_RA_BATCH_MAX (FD_ACCDB_MAX_ACQUIRE_CNT>FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ? FD_ACCDB_MAX_ACQUIRE_CNT : FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX)
+
+static void
+loc_readahead_batch( fd_accdb_t *          accdb,
+                     ulong                 cnt,
+                     uchar const * const * pubkeys,
+                     uint const *          acc,        /* NULL: every key misses */
+                     ulong                 ra_sz ) {   /* bytes per record */
+  fd_accdb_loc_key_t key[ LOC_RA_BATCH_MAX ];
+  ulong              miss_cnt = 0UL;
+  FD_TEST( cnt<=LOC_RA_BATCH_MAX );
+  for( ulong i=0UL; i<cnt; i++ ) {
+    if( FD_LIKELY( acc && acc[ i ]!=UINT_MAX ) ) continue;
+    key[ miss_cnt ] = fd_accdb_loc_key( accdb->loc, pubkeys[ i ] );
+    fd_accdb_loc_prefetch( accdb->loc, key[ miss_cnt ] );
+    miss_cnt++;
+  }
+  if( FD_LIKELY( miss_cnt<2UL ) ) return;
+  for( ulong k=0UL; k<miss_cnt; k++ ) {
+    fd_accdb_loc_iter_t it[1];
+    for( ulong * s=fd_accdb_loc_iter_init( accdb->loc, key[ k ], it ); s; s=fd_accdb_loc_iter_next( accdb->loc, it ) ) {
+      ulong w = FD_VOLATILE_CONST( *s );
+      if( FD_UNLIKELY( w==FD_ACCDB_LOC_FREE || fd_accdb_loc_slot_dirty( w ) ) ) continue;
+      readahead( accdb->fd, (long)fd_accdb_loc_slot_off( w ), ra_sz );
+      FD_ATOMIC_FETCH_AND_ADD( &accdb->shmem->shmetrics->loc_readaheads, 1UL );
+    }
+  }
 }
 
 /* loc_acquire resolves an R miss in acquire: promote pubkey's L record
@@ -1700,6 +1752,12 @@ loc_acquire( fd_accdb_t *            accdb,
     ulong * slot = loc_find_key( accdb, key, pubkey, &w, &hdr );
     if( !slot ) return UINT_MAX;
     if( FD_LIKELY( !( w & ( FD_ACCDB_LOC_BUSY_BIT|FD_ACCDB_LOC_DIRTY_BIT ) ) ) ) {
+      /* Start the rest of a large record's data now: phase 5 reads it
+         after the hold rounds (the batch covered the first 4 KiB) */
+      ulong data_len = FD_ACCDB_SIZE_DATA( hdr.size );
+      if( FD_UNLIKELY( hdr.lamports && data_len>FD_ACCDB_LOC_RA_DATA ) ) {
+        readahead( accdb->fd, (long)( fd_accdb_loc_slot_off( w )+sizeof(fd_accdb_disk_meta_t)+FD_ACCDB_LOC_RA_DATA ), data_len-FD_ACCDB_LOC_RA_DATA );
+      }
       acc = loc_promote( accdb, slot, w, &hdr, map_idx );
       if( FD_LIKELY( acc!=UINT_MAX ) ) return acc;   /* (or LOC_ACQ_WAIT) */
     }
@@ -2324,7 +2382,29 @@ root_one_loc( fd_accdb_t *            accdb,
     if( a!=new_acc_idx && m->key.generation<=pgen && !memcmp( m->key.pubkey, new_acc->key.pubkey, 32UL ) ) { old_m = m; break; }
   }
   ulong   free_off, free_sz;
-  ulong * slot = loc_lookup( accdb, key, new_acc->key.pubkey, old_m, &free_off, &free_sz );
+  ulong * slot = NULL;
+  /* Incremental load: snapin found the key's slot (by header) while
+     loading, and nothing moves or frees a slot during a load.  The
+     slot still names that record unless compaction moved it since,
+     which only rewrites the offset, so it is the key's slot as long as
+     it is live and not dirty: no search, no header read.  Its record
+     is the one we free. */
+  uint hint  = accdb->loc_hint ? accdb->loc_hint[ 2UL*new_acc_idx     ] : UINT_MAX;
+  uint hsize = accdb->loc_hint ? accdb->loc_hint[ 2UL*new_acc_idx+1UL ] : 0U;
+  if( accdb->loc_hint ) accdb->loc_hint[ 2UL*new_acc_idx ] = UINT_MAX;
+  if( FD_LIKELY( hint!=UINT_MAX && !old_m &&
+                 (ulong)hint<fd_accdb_loc_slot_cnt( accdb->loc ) ) ) {
+    ulong * s = fd_accdb_loc_slot_at( accdb->loc, hint );
+    ulong   w = FD_VOLATILE_CONST( *s );
+    if( FD_LIKELY( w!=FD_ACCDB_LOC_FREE && !fd_accdb_loc_slot_dirty( w ) &&
+                   ( ( w>>FD_ACCDB_LOC_TAG_SHIFT ) & FD_ACCDB_LOC_TAG_MASK )==key.tag ) ) {
+      slot     = s;
+      free_off = fd_accdb_loc_slot_off( w );
+      free_sz  = (ulong)hsize;
+      FD_ATOMIC_FETCH_AND_ADD( &accdb->shmem->shmetrics->loc_root_hint_hit, 1UL );
+    }
+  }
+  if( FD_LIKELY( !slot ) ) slot = loc_lookup( accdb, key, new_acc->key.pubkey, old_m, &free_off, &free_sz );
 
   /* Publish first: a reader that misses R (the old version unlinked
      below) finds the new version in L, or DIRTY and walks R again */
@@ -3041,16 +3121,29 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
     }
     if( FD_UNLIKELY( loc_on( accdb ) ) ) {
       /* R walks newest first; with L a rooted copy may sit ahead of a
-         visible unrooted version ("Order").  Resolve via L on a miss. */
+         visible unrooted version ("Order").  Misses resolve via L below,
+         together. */
       a = r_walk( accdb, fork, fork_id.val, root_generation, pubkeys[ i ], map_idx[ i ] );
-      if( a==UINT_MAX ) {
-        for(;;) {
-          a = loc_acquire( accdb, fork, fork_id, pubkeys[ i ], map_idx[ i ] );
-          if( FD_LIKELY( a!=LOC_ACQ_WAIT ) ) break;
-          acc_wait( accdb );
-        }
-      }
     }
+    acc[ i ] = a;
+  }
+
+  if( FD_UNLIKELY( loc_on( accdb ) ) ) {
+    loc_readahead_batch( accdb, pubkeys_cnt, pubkeys, acc, sizeof(fd_accdb_disk_meta_t)+FD_ACCDB_LOC_RA_DATA );
+    for( ulong i=0UL; i<pubkeys_cnt; i++ ) {
+      if( FD_LIKELY( acc[ i ]!=UINT_MAX ) ) continue;
+      uint a;
+      for(;;) {
+        a = loc_acquire( accdb, fork, fork_id, pubkeys[ i ], map_idx[ i ] );
+        if( FD_LIKELY( a!=LOC_ACQ_WAIT ) ) break;
+        acc_wait( accdb );
+      }
+      acc[ i ] = a;
+    }
+  }
+
+  for( ulong i=0UL; i<pubkeys_cnt; i++ ) {
+    uint a = acc[ i ];
 #if FD_TMPL_USE_HANDHOLDING
     if( FD_UNLIKELY( a!=UINT_MAX ) ) FD_TEST( accdb->acc_pool[ a ].key.generation<=FD_VOLATILE_CONST( accdb->shmem->generation ) );
 #endif
@@ -4002,6 +4095,7 @@ background_evict( fd_accdb_t * accdb,
   fd_accdb_shmem_t * shmem = accdb->shmem;
   ulong max  = shmem->acc_max;
   ulong live = FD_VOLATILE_CONST( shmem->acc_live );
+  shmem->shmetrics->index_live = live;   /* gauge */
   if( !accdb->evicting ) {
     if( FD_LIKELY( live*100UL<max*EVICT_HI_PCT && !acc_pool_is_empty( accdb->acc_pool_join ) ) ) return;
     accdb->evicting = 1;
@@ -4066,7 +4160,7 @@ background_evict( fd_accdb_t * accdb,
     evicted++;
   }
   if( wb_cnt ) evict_writeback( accdb, wb_cidx, wb_acc, wb_cnt );
-  accdb->metrics->loc_evicted += evicted;
+  accdb->shmem->shmetrics->loc_evicted += evicted;   /* accdb tile only */
   if( evicted ) {
     shmem->deferred_epoch = FD_ATOMIC_FETCH_AND_ADD( &shmem->epoch, 1UL );
     fd_accdb_done_t done = shmem->done;
@@ -4122,7 +4216,7 @@ rescan:
     if( FD_UNLIKELY( w==FD_ACCDB_LOC_FREE || fd_accdb_loc_slot_busy( w ) || fd_accdb_loc_slot_off( w )==file_off ) ) continue;
     fd_accdb_disk_meta_t hdr;
     read_full( accdb, fd_accdb_loc_slot_off( w ), &hdr, sizeof(fd_accdb_disk_meta_t) );
-    if( FD_LIKELY( memcmp( hdr.pubkey, pubkey, 32UL ) ) ) { accdb->metrics->loc_false_match++; continue; }
+    if( FD_LIKELY( memcmp( hdr.pubkey, pubkey, 32UL ) ) ) { FD_ATOMIC_FETCH_AND_ADD( &accdb->shmem->shmetrics->loc_false_match, 1UL ); continue; }
     ulong old_slot = fd_accdb_disk_snap_slot( hdr.generation );
     if( FD_UNLIKELY( old_slot==slot ) ) {
       FD_LOG_WARNING(( "corrupt snapshot: duplicate account at slot %lu", slot ));
@@ -4136,6 +4230,7 @@ rescan:
         ulong mw = FD_VOLATILE_CONST( *mine );
         if( fd_accdb_loc_slot_off( mw )!=file_off || !fd_accdb_loc_claim( mine, mw ) ) return result;
         fd_accdb_loc_free( loc, key, mine );
+        FD_ATOMIC_FETCH_AND_SUB( &accdb->shmem->shmetrics->loc_used, 1UL );
         *used_removed += entry_sz;
       }
       fd_accdb_shmem_bytes_freed( accdb->shmem, file_off, entry_sz );
@@ -4153,6 +4248,7 @@ rescan:
     } else {
       if( FD_UNLIKELY( !fd_accdb_loc_claim( s, w ) ) ) goto rescan;
       fd_accdb_loc_free( loc, key, s );
+      FD_ATOMIC_FETCH_AND_SUB( &accdb->shmem->shmetrics->loc_used, 1UL );
     }
     fd_accdb_shmem_bytes_freed( accdb->shmem, fd_accdb_loc_slot_off( w ), old_sz );
     *used_removed      += old_sz;
@@ -4164,6 +4260,7 @@ rescan:
 
   mine = fd_accdb_loc_insert( loc, key, file_off );
   if( FD_UNLIKELY( !mine ) ) FD_LOG_ERR(( "accounts database location table is full during snapshot loading, increase [accounts.max_accounts], current value is %lu", accdb->shmem->max_accounts ));
+  FD_ATOMIC_FETCH_AND_ADD( &accdb->shmem->shmetrics->loc_used, 1UL );
   *used_added += entry_sz;
   goto rescan;
 }
@@ -4176,14 +4273,30 @@ static int
 snapshot_incr_loc( fd_accdb_t *  accdb,
                    uchar const * pubkey,
                    ulong *       old_slot,
-                   ulong *       old_lamports ) {
+                   ulong *       old_lamports,
+                   uint *        slot_idx,
+                   uint *        rec_size ) {
   ulong w;
   fd_accdb_disk_meta_t hdr;
-  if( !loc_find_key( accdb, fd_accdb_loc_key( accdb->loc, pubkey ), pubkey, &w, &hdr ) ) return 0;
+  ulong * s = loc_find_key( accdb, fd_accdb_loc_key( accdb->loc, pubkey ), pubkey, &w, &hdr );
+  if( !s ) return 0;
   FD_TEST( !fd_accdb_loc_slot_dirty( w ) );   /* nothing commits during a load */
+  *slot_idx     = fd_accdb_loc_slot_idx( accdb->loc, s );
+  *rec_size     = (uint)rec_sz( hdr.size );
   *old_slot     = fd_accdb_disk_snap_slot( hdr.generation );
   *old_lamports = hdr.lamports;
   return 1;
+}
+
+void
+fd_accdb_snapshot_readahead( fd_accdb_t *          accdb,
+                             fd_accdb_fork_id_t    fork_id,
+                             ulong                 cnt,
+                             uchar const * const * pubkeys ) {
+  if( FD_LIKELY( !loc_on( accdb ) || fork_id.val==USHORT_MAX ) ) return;   /* only an incremental reads L */
+  for( ulong off=0UL; off<cnt; off+=LOC_RA_BATCH_MAX ) {
+    loc_readahead_batch( accdb, fd_ulong_min( LOC_RA_BATCH_MAX, cnt-off ), pubkeys+off, NULL, sizeof(fd_accdb_disk_meta_t) );
+  }
 }
 
 int
@@ -4202,8 +4315,6 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
                                ulong *             out_replaced_lamports,
                                ulong *             out_ignored_lamports,
                                uchar *             results ) {
-#define CHAIN_LOCKED (UINT_MAX-1U)
-
   FD_TEST( cnt>0UL && cnt<=FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX );
 
   int incremental = fork_id.val!=USHORT_MAX;
@@ -4233,7 +4344,7 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
   /* Snapshot slots are stored in the 32-bit cache_idx scratch field
      during loading.  Reject anything that would truncate. */
   for( ulong i=0UL; i<cnt; i++ ) {
-    if( FD_UNLIKELY( slots[ i ]>UINT_MAX ) ) FD_LOG_ERR(( "snapshot slot %lu exceeds 2^32-1, accdb format must be widened", slots[ i ] ));
+    if( FD_UNLIKELY( slots[ i ]>=UINT_MAX ) ) FD_LOG_ERR(( "snapshot slot %lu exceeds 2^32-2, accdb format must be widened", slots[ i ] ));
   }
 
   /* Phase 1: compute hashes and prefetch chain heads. */
@@ -4287,19 +4398,27 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
   }
 
   /* Phase 1c: prefetch acquired accmetas for write (RFO) and
-     speculatively prefetch the first chain node of non-empty buckets
-     before Phase 2 serializes on per-chain CAS locks.  Valid pool
-     indices are < max_accounts < UINT_MAX, so both empty (UINT_MAX)
-     and locked (CHAIN_LOCKED) buckets fail h<CHAIN_LOCKED. */
+     speculatively prefetch the first chain node of non-empty buckets. */
   for( ulong i=0UL; i<cnt; i++ ) {
     __builtin_prefetch( acquired[ i ], 1, 1 );
     uint h = FD_VOLATILE_CONST( accdb->acc_map[ hashes[ i ] ] );
-    if( h<CHAIN_LOCKED ) {
-      __builtin_prefetch( &accdb->acc_pool[ h ], 0, 1 );
-    }
+    if( h!=UINT_MAX ) __builtin_prefetch( &accdb->acc_pool[ h ], 0, 1 );
   }
 
-  /* Phase 2: walk and commit under the account chain lock. */
+  /* Phase 2: index each record, lock free.  Chains stay walkable
+     throughout (the accdb tile may walk and splice them meanwhile).
+
+     A new version is prepended by a CAS of the chain head; a failed
+     CAS walks the chain again.  A version of the key already loaded
+     into this load's fork (another record of it, possibly another
+     snapin tile's) is updated in place instead, under a claim: its
+     slot word (cache_idx) is CASed to SLOT_BUSY, so two tiles with the
+     same key serialize on that accmeta and the newer slot wins.  Two
+     tiles inserting the same key race on the head CAS: the loser walks
+     again and finds the winner's version.  Snapin never unlinks (only
+     the accdb tile does), so nothing is freed here but disk bytes. */
+
+#define SLOT_BUSY UINT_MAX
 
   ulong used_bytes_added   = 0UL;
   ulong used_bytes_removed = 0UL;
@@ -4307,133 +4426,140 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
 
   for( ulong i=0UL; i<cnt; i++ ) {
     ulong entry_sz = sizeof(fd_accdb_disk_meta_t)+data_lens[ i ];
-    int   skip     = 0;
+    uint  slot     = (uint)slots[ i ];
 
-    uint chain_head;
-    for(;;) {
-      chain_head = FD_VOLATILE_CONST( accdb->acc_map[ hashes[ i ] ] );
-      if( FD_UNLIKELY( chain_head==CHAIN_LOCKED ) ) {
-        FD_SPIN_PAUSE();
-        continue;
-      }
-      if( FD_LIKELY( FD_ATOMIC_CAS( &accdb->acc_map[ hashes[ i ] ], chain_head, CHAIN_LOCKED )==chain_head ) ) {
-        break;
-      }
-      FD_SPIN_PAUSE();
-    }
-
-    fd_accdb_accmeta_t * existing       = NULL;
-    fd_accdb_accmeta_t * cross_existing = NULL; /* cross-fork dup (incremental only) */
-    uint next_acc = chain_head;
-    while( next_acc!=UINT_MAX ) {
-      fd_accdb_accmeta_t * candidate = &accdb->acc_pool[ next_acc ];
-      uint                 cand_next = FD_VOLATILE_CONST( candidate->map.next );
-
-      if( FD_LIKELY( cand_next!=UINT_MAX ) ) {
-        __builtin_prefetch( &accdb->acc_pool[ cand_next ], 0, 1 );
-      }
-
-      if( FD_UNLIKELY( !memcmp( pubkeys[ i ], candidate->key.pubkey, 32UL ) ) ) {
-        if( FD_LIKELY( (ulong)candidate->cache_idx>slots[ i ] ) ) {
-          skip = 1;
-        } else if( FD_UNLIKELY( (ulong)candidate->cache_idx==slots[ i ] ) ) {
-          FD_LOG_WARNING(( "corrupt snapshot: duplicate account at slot %lu", slots[ i ] ));
-          FD_COMPILER_MFENCE();
-          FD_VOLATILE( accdb->acc_map[ hashes[ i ] ] ) = chain_head;
-          result = -1;
-          goto fini;
-        } else if( FD_UNLIKELY( incremental ) && candidate->key.generation!=fork_gen ) {
-          cross_existing = candidate;
-        } else {
-          existing = candidate;
-        }
-        break;
-      }
-      if( FD_UNLIKELY( fd_accdb_acc_unlinked( candidate ) ) ) { next_acc = chain_head; continue; }
-      next_acc = cand_next;
-    }
-
-    /* Location table mode: the rooted version from the full load is in
-       L (R holds only this load's versions and promoted copies) */
+    int   loc_done     = 0;   /* L looked up (once: L is not written during an incremental load) */
+    int   loc_found    = 0;
+    uint  loc_sidx     = UINT_MAX;
+    uint  loc_rsz      = 0U;
+    ulong loc_slot     = 0UL;
     ulong loc_lamports = 0UL;
-    int   loc_cross    = 0;
-    if( FD_UNLIKELY( incremental && loc_on( accdb ) && !skip && !existing && !cross_existing ) ) {
-      ulong old_slot;
-      if( snapshot_incr_loc( accdb, pubkeys[ i ], &old_slot, &loc_lamports ) ) {
-        if( FD_LIKELY( old_slot>slots[ i ] ) ) {
-          skip = 1;
-        } else if( FD_UNLIKELY( old_slot==slots[ i ] ) ) {
+
+    for(;;) {
+      /* Walk: this fork's version of the key, and a version from the
+         full load (any other generation) */
+      uint                 head           = FD_VOLATILE_CONST( accdb->acc_map[ hashes[ i ] ] );
+      fd_accdb_accmeta_t * existing       = NULL;
+      fd_accdb_accmeta_t * cross_existing = NULL;
+      for( uint a=head; a!=UINT_MAX; ) {
+        fd_accdb_accmeta_t * candidate = &accdb->acc_pool[ a ];
+        uint                 cand_next = FD_VOLATILE_CONST( candidate->map.next );
+        if( FD_LIKELY( cand_next!=UINT_MAX ) ) __builtin_prefetch( &accdb->acc_pool[ cand_next ], 0, 1 );
+        if( FD_UNLIKELY( !memcmp( pubkeys[ i ], candidate->key.pubkey, 32UL ) ) ) {
+          if( incremental && candidate->key.generation==fork_gen ) existing = candidate;
+          else if( !cross_existing )                               cross_existing = candidate;
+          if( existing || !incremental ) break;
+        }
+        if( FD_UNLIKELY( fd_accdb_acc_unlinked( candidate ) ) ) {
+          head = FD_VOLATILE_CONST( accdb->acc_map[ hashes[ i ] ] );
+          a = head; existing = NULL; cross_existing = NULL;
+          continue;
+        }
+        a = cand_next;
+      }
+      if( !incremental ) { existing = cross_existing; cross_existing = NULL; }   /* full load: one generation */
+
+      /* Update in place: claim the version's slot word */
+      if( existing ) {
+        uint old_slot;
+        for(;;) {
+          old_slot = FD_VOLATILE_CONST( existing->cache_idx );
+          if( FD_UNLIKELY( old_slot==SLOT_BUSY ) ) { FD_SPIN_PAUSE(); continue; }
+          if( old_slot>=slot ) break;
+          if( FD_LIKELY( FD_ATOMIC_CAS( &existing->cache_idx, old_slot, SLOT_BUSY )==old_slot ) ) break;
+        }
+        if( FD_UNLIKELY( old_slot==slot ) ) {
           FD_LOG_WARNING(( "corrupt snapshot: duplicate account at slot %lu", slots[ i ] ));
-          FD_COMPILER_MFENCE();
-          FD_VOLATILE( accdb->acc_map[ hashes[ i ] ] ) = chain_head;
           result = -1;
           goto fini;
-        } else {
-          loc_cross = 1;
+        }
+        if( old_slot>slot ) {
+          results[ i ] = FD_ACCDB_SNAPSHOT_WRITE_IGNORED;
+          fd_accdb_shmem_bytes_freed( accdb->shmem, file_offsets[ i ], entry_sz );
+          ignored_lamports += lamports[ i ];
+          ignored++;
+          break;
+        }
+        ulong old_sz = sizeof(fd_accdb_disk_meta_t) + FD_ACCDB_SIZE_DATA( existing->executable_size );
+        fd_accdb_shmem_bytes_freed( accdb->shmem, fd_accdb_acc_offset( existing ), old_sz );
+        used_bytes_removed += old_sz;
+        replaced_lamports  += existing->lamports;
+        replaced++;
+        results[ i ] = existing->lamports ? FD_ACCDB_SNAPSHOT_WRITE_REPLACED : FD_ACCDB_SNAPSHOT_WRITE_LOADED;
+        existing->lamports        = lamports[ i ];
+        existing->executable_size = FD_ACCDB_SIZE_PACK( (uint)data_lens[ i ], executables[ i ] );
+        existing->offset_fork     = incremental ? fd_accdb_acc_pack_offset_fork( file_offsets[ i ], fork_id.val ) : file_offsets[ i ];
+        FD_COMPILER_MFENCE();   /* the fields before the release */
+        FD_VOLATILE( existing->cache_idx ) = slot;
+        used_bytes_added += entry_sz;
+        break;
+      }
+
+      /* An older version from the full load: in R, or in L (location
+         table mode) */
+      ulong cross_slot     = 0UL;
+      ulong cross_lamports = 0UL;
+      int   cross          = 0;
+      if( cross_existing ) {
+        cross          = 1;
+        cross_slot     = (ulong)cross_existing->cache_idx;
+        cross_lamports = cross_existing->lamports;
+      } else if( incremental && loc_on( accdb ) ) {
+        if( !loc_done ) {
+          loc_found = snapshot_incr_loc( accdb, pubkeys[ i ], &loc_slot, &loc_lamports, &loc_sidx, &loc_rsz );
+          loc_done  = 1;
+        }
+        if( loc_found ) { cross = 1; cross_slot = loc_slot; cross_lamports = loc_lamports; }
+      }
+      if( cross ) {
+        if( FD_UNLIKELY( cross_slot==slots[ i ] ) ) {
+          FD_LOG_WARNING(( "corrupt snapshot: duplicate account at slot %lu", slots[ i ] ));
+          result = -1;
+          goto fini;
+        }
+        if( FD_LIKELY( cross_slot>slots[ i ] ) ) {
+          results[ i ] = FD_ACCDB_SNAPSHOT_WRITE_IGNORED;
+          fd_accdb_shmem_bytes_freed( accdb->shmem, file_offsets[ i ], entry_sz );
+          ignored_lamports += lamports[ i ];
+          ignored++;
+          break;
         }
       }
-    }
 
-    if( FD_UNLIKELY( skip ) ) {
-      results[ i ] = FD_ACCDB_SNAPSHOT_WRITE_IGNORED;
-      FD_COMPILER_MFENCE();
-      FD_VOLATILE( accdb->acc_map[ hashes[ i ] ] ) = chain_head;
-      fd_accdb_shmem_bytes_freed( accdb->shmem, file_offsets[ i ], entry_sz );
-      ignored_lamports  += lamports[ i ];
-      ignored++;
-      continue;
-    }
-
-    fd_accdb_accmeta_t * accmeta;
-    uint new_head = chain_head;
-
-    fd_accdb_accmeta_t const * prev = existing ? existing : cross_existing;
-    ulong prev_lamports = prev ? prev->lamports : loc_lamports;
-    if( !prev_lamports )                results[ i ] = FD_ACCDB_SNAPSHOT_WRITE_LOADED;
-    else if( cross_existing||loc_cross ) results[ i ] = FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS;
-    else                                results[ i ] = FD_ACCDB_SNAPSHOT_WRITE_REPLACED;
-
-    if( FD_UNLIKELY( existing ) ) {
-      accmeta = existing;
-      ulong old_sz = sizeof(fd_accdb_disk_meta_t) + FD_ACCDB_SIZE_DATA( accmeta->executable_size );
-      fd_accdb_shmem_bytes_freed( accdb->shmem, fd_accdb_acc_offset( accmeta ), old_sz );
-      used_bytes_removed += old_sz;
-      replaced_lamports += accmeta->lamports;
-      replaced++;
-    } else {
-      accmeta = acquired[ acquired_used++ ];
-
-      uint acc_idx = (uint)acc_pool_idx( accdb->acc_pool_join, accmeta );
-
+      /* Prepend a new version */
+      fd_accdb_accmeta_t * accmeta = acquired[ acquired_used ];
+      uint                 acc_idx = (uint)acc_pool_idx( accdb->acc_pool_join, accmeta );
       fd_memcpy( accmeta->key.pubkey, pubkeys[ i ], 32UL );
-      accmeta->key.generation = incremental ? fork_gen : gen;
-      accmeta->map.next = chain_head;
-      new_head = acc_idx;
-
-      if( FD_UNLIKELY( incremental ) ) {
-        fork_list_append( accdb, fork->shmem, acc_idx );
+      accmeta->key.generation  = incremental ? fork_gen : gen;
+      accmeta->cache_idx       = slot;
+      accmeta->lamports        = lamports[ i ];
+      accmeta->executable_size = FD_ACCDB_SIZE_PACK( (uint)data_lens[ i ], executables[ i ] );
+      accmeta->offset_fork     = incremental ? fd_accdb_acc_pack_offset_fork( file_offsets[ i ], fork_id.val ) : file_offsets[ i ];
+      accmeta->map.next        = head;
+      if( accdb->loc_hint ) {
+        accdb->loc_hint[ 2UL*acc_idx     ] = ( loc_found && !cross_existing ) ? loc_sidx : UINT_MAX;
+        accdb->loc_hint[ 2UL*acc_idx+1UL ] = loc_rsz;
       }
+      FD_COMPILER_MFENCE();   /* the accmeta before the head */
+      if( FD_UNLIKELY( FD_ATOMIC_CAS( &accdb->acc_map[ hashes[ i ] ], head, acc_idx )!=head ) ) continue;   /* walk again */
+      acquired_used++;
+      if( FD_UNLIKELY( incremental ) ) fork_list_append( accdb, fork->shmem, acc_idx );
 
-      if( FD_UNLIKELY( cross_existing || loc_cross ) ) {
-        replaced_lamports += cross_existing ? cross_existing->lamports : loc_lamports;
+      if( !cross ) {
+        results[ i ] = FD_ACCDB_SNAPSHOT_WRITE_LOADED;
+        loaded++;
+      } else {
+        results[ i ] = cross_lamports ? FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS : FD_ACCDB_SNAPSHOT_WRITE_LOADED;
+        replaced_lamports += cross_lamports;
         replaced++;
         cross_replaced++;
-      } else {
-        loaded++;
       }
+      used_bytes_added += entry_sz;
+      break;
     }
-
-    accmeta->cache_idx       = (uint)slots[ i ];
-    accmeta->lamports        = lamports[ i ];
-    accmeta->executable_size = FD_ACCDB_SIZE_PACK( (uint)data_lens[ i ], executables[ i ] );
-    ulong file_off           = file_offsets[ i ];
-    accmeta->offset_fork     = incremental ? fd_accdb_acc_pack_offset_fork( file_off, fork_id.val ) : file_off;
-
-    FD_COMPILER_MFENCE();
-    FD_VOLATILE( accdb->acc_map[ hashes[ i ] ] ) = new_head;
-
-    used_bytes_added += entry_sz;
   }
+
+#undef SLOT_BUSY
 
 fini:
   for( ulong i=acquired_used; i<cnt; i++ ) {
@@ -4453,7 +4579,6 @@ fini:
 
   return result;
 
-#undef CHAIN_LOCKED
 }
 
 static void

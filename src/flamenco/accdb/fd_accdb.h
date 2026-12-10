@@ -563,6 +563,20 @@ fd_accdb_snapshot_reserve_write( fd_accdb_t * accdb,
                                  ulong        sz,
                                  ulong        dead_tail_sz );
 
+/* fd_accdb_snapshot_readahead starts the disk reads that
+   fd_accdb_snapshot_write_batch will need for the cnt pubkeys about to
+   be written to fork_id, so they overlap instead of costing one round
+   trip each.  With a location table, an incremental load reads each
+   key's full-snapshot record header (old slot and lamports); a caller
+   with many records per flush calls this once before writing them.  A
+   no-op for a full load or without a location table.  Thread safe. */
+
+void
+fd_accdb_snapshot_readahead( fd_accdb_t *          accdb,
+                             fd_accdb_fork_id_t    fork_id,
+                             ulong                 cnt,
+                             uchar const * const * pubkeys );
+
 /* Maximum number of accounts passed to a single
    fd_accdb_snapshot_write_batch call. */
 #define FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX (32UL)
@@ -570,9 +584,12 @@ fd_accdb_snapshot_reserve_write( fd_accdb_t * accdb,
 /* fd_accdb_snapshot_write_batch processes up to
    FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX accounts at once, using software
    prefetching to overlap hash chain memory latency with useful work.
-   It is thread safe across distinct joins and locks each
-   pubkey's hash chain across lookup and commit.  Snapshot loading
-   excludes non-snapshot accdb operations while these locks are held.
+   It is thread safe across distinct joins and takes no locks: a new
+   version is prepended with a CAS on its hash chain head (a lost CAS
+   walks the chain again), and a version already loaded by this load is
+   updated in place under a claim on its slot, so racing loads of one
+   key settle on the newest slot.  Chains stay walkable throughout, so
+   the accdb tile and readers may run concurrently.
    Each pubkey[i] points to a 32-byte public key.
    *out_replaced_lamports is set to the sum of the lamports of all
    accounts replaced by this batch (i.e. the previous lamports value
@@ -585,10 +602,10 @@ fd_accdb_snapshot_reserve_write( fd_accdb_t * accdb,
    signal — the caller should flag the snapshot malformed).  Output
    counters are not meaningful when -1 is returned.
 
-   Each slots[i] must be <= UINT_MAX.  Slots are held in a 32-bit
-   scratch field during snapshot loading; the accdb format must be
-   widened before Solana reaches slot 2^32.  Passing a larger slot
-   crashes the process.
+   Each slots[i] must be < UINT_MAX.  Slots are held in a 32-bit
+   scratch field during snapshot loading (UINT_MAX marks a claimed
+   one); the accdb format must be widened before Solana reaches slot
+   2^32-1.  Passing a larger slot crashes the process.
 
    file_offsets[i] is the pre-reserved on-disk location for pubkeys[i].
 

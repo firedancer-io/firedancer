@@ -39,6 +39,17 @@ struct fd_accdb_shmem_metrics {
    ulong accounts_relocated;
    ulong accounts_relocated_bytes;
    ulong partitions_freed;
+
+   /* Location table (index cache mode, all 0 otherwise) */
+   ulong loc_used;          /* rooted accounts in L */
+   ulong loc_capacity;      /* L slots */
+   ulong index_live;        /* accmetas in R (acc_live mirror) */
+   ulong index_capacity;    /* accmetas R can hold */
+   ulong loc_promoted;      /* rooted accmetas installed in R from L */
+   ulong loc_evicted;       /* rooted accmetas evicted from R */
+   ulong loc_false_match;   /* record headers read for another key's tag */
+   ulong loc_readaheads;    /* records read ahead for batched index cache misses */
+   ulong loc_root_hint_hit; /* incremental roots resolved from the load's slot hint (no L search) */
 };
 
 typedef struct fd_accdb_shmem_metrics fd_accdb_shmem_metrics_t;
@@ -56,11 +67,6 @@ struct fd_accdb_metrics {
   ulong accounts_not_found_per_class[ FD_ACCDB_CACHE_CLASS_CNT ];
   ulong accounts_waited;
   ulong accounts_deleted;
-
-  /* Location table (index cache mode) */
-  ulong loc_promoted;     /* rooted accmetas installed in R from L */
-  ulong loc_evicted;      /* rooted accmetas evicted from R */
-  ulong loc_false_match;  /* record headers read for another key's tag */
 
   ulong acquire_failed;
 
@@ -156,6 +162,16 @@ FD_FN_CONST static inline ulong
 fd_accdb_shmem_loc_bkt_cnt( ulong max_accounts,
                             ulong index_cache_max ) {
   return fd_accdb_shmem_lowmem( max_accounts, index_cache_max ) ? fd_accdb_loc_bkt_cnt( max_accounts ) : 0UL;
+}
+
+/* fd_accdb_shmem_backup_idx_max bounds the account identities snapshot
+   production tracks: acc_pool indices, or location table slot indices
+   if there is one. */
+
+FD_FN_CONST static inline ulong
+fd_accdb_shmem_backup_idx_max( ulong max_accounts,
+                               ulong index_cache_max ) {
+  return fd_accdb_shmem_lowmem( max_accounts, index_cache_max ) ? fd_accdb_shmem_loc_bkt_cnt( max_accounts, index_cache_max )*FD_ACCDB_LOC_BKT_WORDS : max_accounts;
 }
 
 FD_PROTOTYPES_BEGIN

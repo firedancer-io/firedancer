@@ -66,6 +66,8 @@ static void *             g_shmem_mem;
 static fd_accdb_shmem_t * g_shmem;
 static int                g_fd;
 
+static ulong g_index_cache_max = 0UL;   /* nonzero: location table mode */
+
 static fd_accdb_shmem_t *
 test_shmem_new_cfg2( ulong cache_fp,
                      ulong cache_min_reserved,
@@ -73,12 +75,12 @@ test_shmem_new_cfg2( ulong cache_fp,
   g_fd = memfd_create( "accdb_racesan", 0 );
   if( FD_UNLIKELY( g_fd<0 ) ) FD_LOG_ERR(( "memfd_create failed" ));
 
-  ulong shmem_fp = fd_accdb_shmem_footprint( T_MAX_ACCOUNTS, 0UL, T_MAX_LIVE_SLOTS, T_WRITES_PER_SLOT, T_PARTITION_CNT, cache_fp, cache_min_reserved, T_JOINER_CNT, 0UL );
+  ulong shmem_fp = fd_accdb_shmem_footprint( T_MAX_ACCOUNTS, g_index_cache_max, T_MAX_LIVE_SLOTS, T_WRITES_PER_SLOT, T_PARTITION_CNT, cache_fp, cache_min_reserved, T_JOINER_CNT, 0UL );
   FD_TEST( shmem_fp );
   g_shmem_mem = aligned_alloc( fd_accdb_shmem_align(), shmem_fp );
   FD_TEST( g_shmem_mem );
   g_shmem = fd_accdb_shmem_join(
-      fd_accdb_shmem_new( g_shmem_mem, T_MAX_ACCOUNTS, 0UL, T_MAX_LIVE_SLOTS,
+      fd_accdb_shmem_new( g_shmem_mem, T_MAX_ACCOUNTS, g_index_cache_max, T_MAX_LIVE_SLOTS,
                           T_WRITES_PER_SLOT, T_PARTITION_CNT,
                           partition_sz, cache_fp, cache_min_reserved, 0, 42UL, T_JOINER_CNT, 0UL ) );
   FD_TEST( g_shmem );
@@ -3849,6 +3851,297 @@ test_walk_vs_deferred_stack( void ) {
   test_shmem_delete();
 }
 
+/* ===================================================================
+   LOCATION TABLE (accdb_lowmem_2_plan.md)
+
+   With index_cache_max below max_accounts, L names every rooted account
+   and R is a cache.  Weaves of the paths that meet on one key's slot
+   word and chain: promote (loc_promote: claim, R check, prepend,
+   unclaim), root (root_one_loc: loc_set, unlink older versions),
+   eviction (background_evict: writeback of dirty rooted lines, unlink
+   of clean ones), writeback publishing into L (loc_writeback) and
+   compaction (L slot CAS, then the cached copy).  Oracle: every read
+   sees the version its fork sees, and afterwards L alone names that
+   record (a nocache read with the key out of R).
+   =================================================================== */
+
+#define LOC_INDEX_CACHE (128UL)
+#define LOC_FILL_BASE   (300000UL)  /* filler keys, reused: L is sized for T_MAX_ACCOUNTS */
+#define LOC_ITER        (256UL)
+
+static void
+test_loc_shmem_new( int   smallpart,
+                    ulong index_cache ) {
+  g_index_cache_max = index_cache;
+  if( smallpart ) test_shmem_new_smallpart();
+  else            test_shmem_new();
+  g_index_cache_max = 0UL;
+  FD_TEST( g_shmem->loc_bkt_cnt );
+}
+
+/* loc_push_out writes twice R's capacity in filler keys on forks rooted
+   one by one, so the accdb tile evicts other rooted accmetas from R. */
+
+static fd_accdb_fork_id_t
+loc_push_out( fd_accdb_t *       ctl,
+              fd_accdb_t *       jb,
+              fd_accdb_fork_id_t root,
+              ulong              v ) {
+  ulong cnt = 2UL*g_shmem->acc_max;
+  for( ulong r=0UL; r<cnt; r+=8UL ) {   /* a write of an L-only key takes 2 accmetas */
+    fd_accdb_fork_id_t f = fd_accdb_attach_child( ctl, root );
+    for( ulong k=r; k<r+8UL; k++ ) {
+      uchar key[ 32UL ]; mk_key( LOC_FILL_BASE+k, key );
+      drain_background( jb );   /* single threaded: keep R below its mark */
+      seq_write( ctl, f, key, 7UL+v, NULL );
+    }
+    fd_accdb_advance_root( ctl, f );
+    catch_up( jb );
+    for( ulong b=0UL; b<8UL; b++ ) drain_background( jb );
+    root = f;
+  }
+  return root;
+}
+
+static void
+loc_collide( uchar const K[ 32UL ],
+             ulong       base,
+             uchar       J[ 32UL ] ) {
+  ulong chain_msk = g_shmem->chain_cnt-1UL;
+  ulong hk        = fd_hash32( K, g_shmem->seed ) & chain_msk;
+  for( ulong j=1UL;; j++ ) {
+    mk_key( base+j, J );
+    if( memcmp( J, K, 32UL ) && ( fd_hash32( J, g_shmem->seed ) & chain_msk )==hk ) return;
+  }
+}
+
+/* test_loc_promote_vs_root: J and K share an R chain.  J is rooted in
+   L only; fork A has a new version of K.  While the accdb tile roots A
+   (root_one_loc: slot update, unlink of K's older rooted versions on
+   the chain), a reader on A promotes J from L (claim, R check, head CAS
+   on the same chain) and another reads K.  Each sees its value, and
+   after K is pushed out of R, L alone names both records. */
+
+static void
+test_loc_promote_vs_root( void ) {
+  test_loc_shmem_new( 0, LOC_INDEX_CACHE );
+  fd_accdb_t * ctl = join_new();
+  fd_accdb_t * jr  = join_new();
+  fd_accdb_t * j2  = join_new();
+  fd_accdb_t * jb  = join_new();
+  uchar K[ 32UL ]; mk_key( 5000UL, K );
+  uchar J[ 32UL ]; loc_collide( K, 5000UL, J );
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( ctl, SENTINEL );
+  {
+    fd_accdb_fork_id_t f = fd_accdb_attach_child( ctl, root );
+    seq_write( ctl, f, K, 1000UL, NULL );
+    seq_write( ctl, f, J, 99UL,   NULL );
+    fd_accdb_advance_root( ctl, f );
+    catch_up( jb );
+    root = f;
+  }
+  ulong lam = 1000UL;
+  for( ulong i=0UL; i<LOC_ITER; i++ ) {
+    root = loc_push_out( ctl, jb, root, i );   /* J (and K) out of R */
+
+    fd_accdb_fork_id_t a = fd_accdb_attach_child( ctl, root );
+    seq_write( ctl, a, K, lam+1UL, NULL );
+    fd_accdb_advance_root( ctl, a );
+
+    fd_racesan_weave_t w[1];
+    fd_racesan_weave_new( w );
+    fd_racesan_weave_add( w, fiber_acquire_expect( &g_fiber[0], jr, a, J, 99UL    ) );
+    fd_racesan_weave_add( w, fiber_acquire_expect( &g_fiber[1], j2, a, K, lam+1UL ) );
+    fd_racesan_weave_add( w, fiber_background    ( &g_fiber[2], jb ) );
+    fd_racesan_weave_exec_rand( w, fd_ulong_hash( i ^ g_seed_base ), STEP_MAX );
+    FD_TEST( !w->rem_cnt );
+    fd_racesan_weave_delete( w );
+    fiber_done( &g_fiber[0] );
+    fiber_done( &g_fiber[1] );
+    fiber_done( &g_fiber[2] );
+    catch_up( jb );
+    root = a;
+    lam++;
+
+    FD_TEST( fd_accdb_lamports( ctl, root, K )==lam );
+    FD_TEST( fd_accdb_lamports( ctl, root, J )==99UL );
+  }
+  root = loc_push_out( ctl, jb, root, LOC_ITER );
+  FD_TEST( nocache_check( ctl, root, K, lam,  0, 0UL, 0 )!=FD_ACCDB_READ_ONE_NOCACHE_MISS );
+  FD_TEST( nocache_check( ctl, root, J, 99UL, 0, 0UL, 0 )!=FD_ACCDB_READ_ONE_NOCACHE_MISS );
+  fd_accdb_shmem_metrics_t const * m = fd_accdb_shmetrics( jr );
+  FD_LOG_NOTICE(( "loc_promote_vs_root: promoted %lu", m->loc_promoted ));
+  FD_TEST( m->loc_promoted>0UL );
+  join_delete( ctl );
+  join_delete( jr );
+  join_delete( j2 );
+  join_delete( jb );
+  test_shmem_delete();
+}
+
+/* test_loc_promote_vs_evict: two readers promote K (rooted, L only)
+   while the accdb tile evicts R down from its high mark; each read
+   sees K's value and R never exceeds its capacity. */
+
+static void
+test_loc_promote_vs_evict( void ) {
+  test_loc_shmem_new( 0, LOC_INDEX_CACHE );
+  fd_accdb_t * ctl = join_new();
+  fd_accdb_t * jr  = join_new();
+  fd_accdb_t * j2  = join_new();
+  fd_accdb_t * jb  = join_new();
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( ctl, SENTINEL );
+  uchar K[ 32UL ]; mk_key( 6000UL, K );
+  {
+    fd_accdb_fork_id_t f = fd_accdb_attach_child( ctl, root );
+    seq_write( ctl, f, K, 4242UL, NULL );
+    fd_accdb_advance_root( ctl, f );
+    catch_up( jb );
+    root = f;
+  }
+  ulong evicted0 = fd_accdb_shmetrics( jb )->loc_evicted;
+  for( ulong i=0UL; i<LOC_ITER; i++ ) {
+    root = loc_push_out( ctl, jb, root, i );
+    /* promote filler up to the eviction mark, so the weave's
+       background passes evict */
+    for( ulong k=0UL; k<2UL*LOC_INDEX_CACHE; k++ ) {
+      if( g_shmem->acc_live*100UL>=g_shmem->acc_max*90UL ) break;
+      uchar key[ 32UL ]; mk_key( LOC_FILL_BASE+k, key );
+      uchar const * pks[1] = { key }; int wr[1] = { 0 }; fd_acc_t acc[1];
+      memset( acc, 0, sizeof(acc) );
+      fd_accdb_acquire( ctl, root, 1UL, pks, wr, acc );
+      FD_TEST( acc[0].lamports==7UL+i );
+      fd_accdb_release( ctl, 1UL, acc );
+    }
+    fd_racesan_weave_t w[1];
+    fd_racesan_weave_new( w );
+    fd_racesan_weave_add( w, fiber_acquire_expect( &g_fiber[0], jr, root, K, 4242UL ) );
+    fd_racesan_weave_add( w, fiber_acquire_expect( &g_fiber[1], j2, root, K, 4242UL ) );
+    fd_racesan_weave_add( w, fiber_compact_loop  ( &g_fiber[2], jb, 4 ) );
+    fd_racesan_weave_exec_rand( w, fd_ulong_hash( i ^ g_seed_base ), STEP_MAX );
+    FD_TEST( !w->rem_cnt );
+    fd_racesan_weave_delete( w );
+    fiber_done( &g_fiber[0] );
+    fiber_done( &g_fiber[1] );
+    fiber_done( &g_fiber[2] );
+    for( ulong b=0UL; b<8UL; b++ ) drain_background( jb );
+    FD_TEST( g_shmem->acc_live<=g_shmem->acc_max );
+  }
+  ulong evicted = fd_accdb_shmetrics( jb )->loc_evicted - evicted0;
+  FD_LOG_NOTICE(( "loc_promote_vs_evict: evicted %lu", evicted ));
+  FD_TEST( evicted>0UL );
+  FD_TEST( fd_accdb_lamports( ctl, root, K )==4242UL );
+  join_delete( ctl );
+  join_delete( jr );
+  join_delete( j2 );
+  join_delete( jb );
+  test_shmem_delete();
+}
+
+/* test_loc_writeback_vs_root: K's rooted version (fork A) is dirty: its
+   slot is DIRTY naming its line.  An evictor writes that line back
+   (loc_writeback: CAS the slot DIRTY(line) -> offset via slot_idx)
+   while the accdb tile roots B with a newer K (root_one_loc finds the
+   slot from A's version's offset word, retrying if the writeback moves
+   it, and rewrites it).  The slot must end naming B's version, never
+   A's written back record. */
+
+static void
+test_loc_writeback_vs_root( void ) {
+  test_loc_shmem_new( 0, LOC_INDEX_CACHE );
+  fd_accdb_t * ctl = join_new();
+  fd_accdb_t * je  = join_new();
+  fd_accdb_t * jb  = join_new();
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( ctl, SENTINEL );
+  uchar K[ 32UL ]; mk_key( 7000UL, K );
+  ulong hits = 0UL;
+  for( ulong i=0UL; i<LOC_ITER; i++ ) {
+    ulong lam = 10000UL+2UL*i;
+    fd_accdb_fork_id_t a = fd_accdb_attach_child( ctl, root );
+    seq_write_data( ctl, a, K, lam, NULL, 64UL, (uchar)i );
+    fd_accdb_advance_root( ctl, a );
+    catch_up( jb );                                   /* A's K rooted, dirty */
+    ulong cls, idx;
+    FD_TEST( line_find( ctl, K, &cls, &idx ) );
+
+    fd_accdb_fork_id_t b = fd_accdb_attach_child( ctl, a );
+    seq_write_data( ctl, b, K, lam+1UL, NULL, 64UL, (uchar)(i+1UL) );
+    fd_accdb_advance_root( ctl, b );
+
+    fd_racesan_weave_t w[1];
+    fd_racesan_weave_new( w );
+    fd_racesan_weave_add( w, fiber_evict(      &g_fiber[0], je, cls, idx ) );
+    fd_racesan_weave_add( w, fiber_background( &g_fiber[1], jb ) );
+    fd_racesan_weave_exec_rand( w, fd_ulong_hash( i ^ g_seed_base ), STEP_MAX );
+    FD_TEST( !w->rem_cnt );
+    fd_racesan_weave_delete( w );
+    hits += (ulong)( g_fiber[0].evict.evicted==1 );
+    fiber_done( &g_fiber[0] );
+    fiber_done( &g_fiber[1] );
+    catch_up( jb );
+    root = b;
+
+    FD_TEST( fd_accdb_lamports( ctl, root, K )==lam+1UL );
+    if( !( i&15UL ) ) {
+      root = loc_push_out( ctl, jb, root, i );        /* K out of R: L alone names it */
+      FD_TEST( nocache_check( ctl, root, K, lam+1UL, 0, 64UL, (uchar)(i+1UL) )!=FD_ACCDB_READ_ONE_NOCACHE_MISS );
+    }
+  }
+  FD_LOG_NOTICE(( "loc_writeback_vs_root: evictor won %lu / %lu", hits, LOC_ITER ));
+  FD_TEST( hits>0UL );
+  join_delete( ctl );
+  join_delete( je );
+  join_delete( jb );
+  test_shmem_delete();
+}
+
+/* test_loc_nocache_vs_compact: K's record sits in a partition queued
+   for compaction, K in L only.  A nocache reader finds K in L and reads
+   the record while compaction moves it (slot CAS, then any cached
+   copy).  The read and a later L-only read see K's bytes. */
+
+static void
+test_loc_nocache_vs_compact( void ) {
+  test_loc_shmem_new( 1, 4UL*LOC_INDEX_CACHE );   /* the fragment setup rewrites ~30 rooted keys on one unrooted fork (2 accmetas each), with no eviction in between */
+  fd_accdb_t * ctl = join_new();
+  fd_accdb_t * jr  = join_new();
+  fd_accdb_t * jc  = join_new();
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( ctl, SENTINEL );
+  ulong relocated0 = fd_accdb_shmetrics( jc )->accounts_relocated;
+  for( ulong i=0UL; i<8UL; i++ ) {
+    uchar Ki[ 32UL ]; mk_key( 8000UL+i*16UL, Ki );
+    uchar o0 = (uchar)( 0x40 | (i & 0x0F) );
+    uchar fl = (uchar)( 0x80 | (i & 0x0F) );
+    for( ulong b=0UL; b<8UL; b++ ) drain_background( jc );   /* R down to its low mark */
+    fd_accdb_fork_id_t a = fd_accdb_attach_child( ctl, root );
+    epoch_setup_fragment( ctl, a, Ki, o0, fl );
+    fd_accdb_advance_root( ctl, a );
+    catch_up( jc );
+    root = a;
+    fd_accdb_debug_force_preevict( jc );      /* K clean on disk */
+    root = loc_push_out( ctl, jc, root, i );  /* K out of R */
+
+    fd_racesan_weave_t w[1];
+    fd_racesan_weave_new( w );
+    fd_racesan_weave_add( w, fiber_nocache( &g_fiber[0], jr, root, Ki, LAMP_A, o0, BIG_DATA, fl ) );
+    fd_racesan_weave_add( w, fiber_compact_loop( &g_fiber[1], jc, 8 ) );
+    fd_racesan_weave_exec_rand( w, fd_ulong_hash( i ^ g_seed_base ), STEP_MAX );
+    FD_TEST( !w->rem_cnt );
+    fd_racesan_weave_delete( w );
+    fiber_done( &g_fiber[0] );
+    fiber_done( &g_fiber[1] );
+    for( int s2=0; s2<16; s2++ ) drain_background( jc );
+    FD_TEST( nocache_check( ctl, root, Ki, LAMP_A, o0, BIG_DATA, fl )!=FD_ACCDB_READ_ONE_NOCACHE_MISS );
+  }
+  ulong relocated = fd_accdb_shmetrics( jc )->accounts_relocated - relocated0;
+  FD_LOG_NOTICE(( "loc_nocache_vs_compact: relocated %lu", relocated ));
+  FD_TEST( relocated>0UL );
+  join_delete( ctl );
+  join_delete( jr );
+  join_delete( jc );
+  test_shmem_delete();
+}
+
 struct test_case { char const * name; void (*fn)( void ); };
 
 int
@@ -3906,6 +4199,10 @@ main( int     argc,
     TEST( test_initial_root_vs_pass ),
     TEST( test_slot_reuse_descends ),
     TEST( test_reset_vs_pass ),
+    TEST( test_loc_promote_vs_root ),
+    TEST( test_loc_promote_vs_evict ),
+    TEST( test_loc_writeback_vs_root ),
+    TEST( test_loc_nocache_vs_compact ),
     {0}
   };
 # undef TEST
