@@ -1139,6 +1139,12 @@ fd_bundle_request_ctx_cstr( ulong request_ctx ) {
     return "relayer.SubscribePackets";
   case FD_BUNDLE_CLIENT_REQ_Relayer_GetTpuConfigs:
     return "GetTpuConfigs";
+  case FD_BUNDLE_CLIENT_REQ_Bam_GetAuthChallenge:
+    return "GetAuthChallenge";
+  case FD_BUNDLE_CLIENT_REQ_Bam_InitSchedulerStream:
+    return "InitSchedulerStream";
+  case FD_BUNDLE_CLIENT_REQ_Bam_GetBuilderConfig:
+    return "GetBuilderConfig";
   default:
     return "unknown";
   }

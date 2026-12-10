@@ -19,9 +19,7 @@
     commission_bps = 1000
 
     [tiles.bundle.block_engine]
-        # Regional endpoints (.testnet.bam.jito.wtf):
-        # dfw, ewr, fra, sea, slc
-        url = "http://testnet.bam.jito.wtf"
+        url = "https://testnet.registry.bam.jito.wtf/v1/nodes"
         protocol = "bam"
         advertise_tpu = true
         forward_shreds = true

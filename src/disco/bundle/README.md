@@ -20,3 +20,6 @@ publish, and auth helpers (`fd_bundle_tile_private.h`,
 - **Harmonic** (`fd_bundle_harmonic.c`): gRPC block-builder and relayer
   clients for Harmonic ordered blocks, packets, bundles, and strategy
   selection.
+- **BAM** (`fd_bundle_bam.c`): bidirectional gRPC scheduler stream
+  with challenge-response auth, heartbeats, builder config/TPU/shred
+  discovery, and per-batch execution result feedback.

@@ -316,6 +316,7 @@ typedef struct fd_replay_leader_footer fd_replay_leader_footer_t;
 struct fd_replay_next_leader {
   ulong slot;
   ulong next_leader_slot;
+  ulong epoch_end_slot;
 };
 typedef struct fd_replay_next_leader fd_replay_next_leader_t;
 

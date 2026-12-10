@@ -20,9 +20,7 @@
     commission_bps = 0
 
     [tiles.bundle.block_engine]
-        # Regional endpoints (.mainnet.bam.jito.wtf):
-        # ams, dfw, dub, ewr, fra, hkg, iad, lax, lon, pit
-        url = "http://mainnet.bam.jito.wtf"
+        url = "https://mainnet.registry.bam.jito.wtf/v1/nodes"
         protocol = "bam"
         advertise_tpu = true
         forward_shreds = true
