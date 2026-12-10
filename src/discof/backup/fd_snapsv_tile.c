@@ -2280,7 +2280,7 @@ after_credit_pre( fd_snapsv_t *       ctx,
       ctx->fast_boot.conn = 1;
       shovel( ctx, stem, i, now );
     }
-    ctx->fast_boot.next = now+FD_SNAPSV_WAKE_PERIOD;
+    ctx->fast_boot.next = now+FD_SNAPSV_POLL_PERIOD;
   }
 
   /* Prepare for sleep.  Only sleep if no input link has a frag ready. */
@@ -2333,7 +2333,7 @@ after_credit( fd_snapsv_t *       ctx,
   ring->sq->sqe_head = head;
   uint to_submit = tail - head;
   FD_STATIC_ASSERT( FD_SNAPSV_WAKE_PERIOD<(long)1e9, bounds );
-  fd_kernel_timespec_t timeout = { .tv_nsec = FD_SNAPSV_WAKE_PERIOD };
+  fd_kernel_timespec_t timeout = { .tv_nsec = ctx->fast_boot.conn ? FD_SNAPSV_POLL_PERIOD : FD_SNAPSV_WAKE_PERIOD };
   fd_io_uring_getevents_arg_t enter_arg = { .ts = (ulong)&timeout };
   int submitted = fd_io_uring_enter(
       ring->ioring_fd, to_submit, !!waiting,

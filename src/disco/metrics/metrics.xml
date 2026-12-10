@@ -2309,6 +2309,7 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="AccountWritten" summary="Account records written to the stream" />
     <counter name="AccountDiskRead" summary="Account records read from disk rather than the cache" />
     <counter name="TombstoneWritten" summary="Records written for accounts that do not exist" />
+    <counter name="StreamSkipped" summary="Snapshots that got no stream because account keys were lost" />
     <gauge name="KeyCount" summary="Account keys stored" />
 </tile>
 
