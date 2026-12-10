@@ -51,6 +51,8 @@ bundle_client_topo( config_t *   config ) {
   fd_cstr_ncpy( bundle_tile->bundle.sni, config->tiles.bundle.tls_domain_name, sizeof(bundle_tile->bundle.sni) );
   fd_cstr_ncpy( bundle_tile->bundle.block_engine_url, config->tiles.bundle.block_engine.url, sizeof(bundle_tile->bundle.block_engine_url) );
   bundle_tile->bundle.block_engine_protocol = config->tiles.bundle.block_engine.protocol_enum;
+  fd_cstr_ncpy( bundle_tile->bundle.relayer_url, config->tiles.bundle.block_engine.harmonic.relayer_url, sizeof(bundle_tile->bundle.relayer_url) );
+  bundle_tile->bundle.strategy = config->tiles.bundle.block_engine.harmonic.strategy_enum;
   fd_cstr_ncpy( bundle_tile->bundle.identity_key_path, config->paths.identity_key, sizeof(bundle_tile->bundle.identity_key_path) );
   fd_cstr_ncpy( bundle_tile->bundle.key_log_path, config->development.bundle.ssl_key_log_file, sizeof(bundle_tile->bundle.key_log_path) );
   bundle_tile->bundle.keepalive_interval_nanos = config->tiles.bundle.keepalive_interval_millis * (ulong)1e6;

@@ -1682,6 +1682,13 @@ fd_topo_configure_tile( fd_topo_tile_t * tile,
     tile->gossip.bind_ip_addr           = config->net.ip_addr;
     fd_cstr_ncpy( tile->gossip.identity_key_path, identity_key_path, sizeof(tile->gossip.identity_key_path) );
     tile->gossip.expected_shred_version = config->consensus.expected_shred_version;
+    tile->gossip.client_id              = FD_GOSSIP_CONTACT_INFO_CLIENT_FIREDANCER;
+    if( config->tiles.bundle.enabled && config->tiles.bundle.block_engine.url[ 0 ] ) {
+      switch( config->tiles.bundle.block_engine.protocol_enum ) {
+      case FD_BUNDLE_PROTOCOL_HARMONIC: tile->gossip.client_id = FD_GOSSIP_CONTACT_INFO_CLIENT_HARMONIC_FIREDANCER; break;
+      default: break;
+      }
+    }
     tile->gossip.max_entries            = config->tiles.gossip.max_entries;
     tile->gossip.boot_timestamp_nanos   = config->boot_timestamp_nanos;
 
@@ -1972,6 +1979,17 @@ fd_topo_configure_tile( fd_topo_tile_t * tile,
       PARSE_BUNDLE_PUBKEY( pack, tip_payment_program_addr      );
       PARSE_BUNDLE_PUBKEY( pack, tip_distribution_authority    );
       tile->pack.bundle.commission_bps = config->tiles.bundle.commission_bps;
+      tile->pack.bundle.block_engine_memo[ 0 ] = '\0';
+      if( config->tiles.bundle.block_engine.url[ 0 ] &&
+          config->tiles.bundle.block_engine.protocol_enum==FD_BUNDLE_PROTOCOL_HARMONIC ) {
+        char const * memo = "???";
+        switch( config->tiles.bundle.block_engine.harmonic.strategy_enum ) {
+        case FD_BUNDLE_STRATEGY_FBA:  memo = "FBA"; break;
+        case FD_BUNDLE_STRATEGY_MREV: memo = "MRV"; break;
+        case FD_BUNDLE_STRATEGY_FIFO: memo = "FIF"; break;
+        }
+        fd_cstr_ncpy( tile->pack.bundle.block_engine_memo, memo, sizeof(tile->pack.bundle.block_engine_memo) );
+      }
       fd_cstr_ncpy( tile->pack.bundle.identity_key_path, identity_key_path, sizeof(tile->pack.bundle.identity_key_path) );
       fd_cstr_ncpy( tile->pack.bundle.vote_account_path, config->paths.vote_account, sizeof(tile->pack.bundle.vote_account_path) );
     } else {
@@ -2115,12 +2133,14 @@ fd_topo_configure_tile( fd_topo_tile_t * tile,
     tile->backtest.boot_timestamp_nanos = config->boot_timestamp_nanos;
 
   } else if( FD_UNLIKELY( !strcmp( tile->name, "bundle" ) ) ) {
-    fd_cstr_ncpy( tile->bundle.url,               config->tiles.bundle.url,                    sizeof(tile->bundle.url) );
-    fd_cstr_ncpy( tile->bundle.sni,               config->tiles.bundle.tls_domain_name,        sizeof(tile->bundle.sni) );
-    fd_cstr_ncpy( tile->bundle.block_engine_url,  config->tiles.bundle.block_engine.url,       sizeof(tile->bundle.block_engine_url) );
+    fd_cstr_ncpy( tile->bundle.url,               config->tiles.bundle.url,                               sizeof(tile->bundle.url) );
+    fd_cstr_ncpy( tile->bundle.sni,               config->tiles.bundle.tls_domain_name,                   sizeof(tile->bundle.sni) );
+    fd_cstr_ncpy( tile->bundle.block_engine_url,  config->tiles.bundle.block_engine.url,                  sizeof(tile->bundle.block_engine_url) );
     tile->bundle.block_engine_protocol    = config->tiles.bundle.block_engine.protocol_enum;
-    fd_cstr_ncpy( tile->bundle.identity_key_path, identity_key_path,                           sizeof(tile->bundle.identity_key_path) );
-    fd_cstr_ncpy( tile->bundle.key_log_path,      config->development.bundle.ssl_key_log_file, sizeof(tile->bundle.key_log_path) );
+    fd_cstr_ncpy( tile->bundle.relayer_url,       config->tiles.bundle.block_engine.harmonic.relayer_url, sizeof(tile->bundle.relayer_url) );
+    tile->bundle.strategy                 = config->tiles.bundle.block_engine.harmonic.strategy_enum;
+    fd_cstr_ncpy( tile->bundle.identity_key_path, identity_key_path,                                      sizeof(tile->bundle.identity_key_path) );
+    fd_cstr_ncpy( tile->bundle.key_log_path,      config->development.bundle.ssl_key_log_file,            sizeof(tile->bundle.key_log_path) );
     tile->bundle.keepalive_interval_nanos = config->tiles.bundle.keepalive_interval_millis * (ulong)1e6;
     tile->bundle.tls_cert_verify          = !!config->tiles.bundle.tls_cert_verify;
 
