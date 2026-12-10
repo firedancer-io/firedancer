@@ -148,20 +148,8 @@ privileged_init( fd_topo_t const *      topo,
 }
 
 static void
-unprivileged_init( fd_topo_t const *      topo,
-                   fd_topo_tile_t const * tile ) {
-  FD_CHECK_ERR( tile->kind_id < SNAPZP_TILE_MAX, "too many snapzp tiles" );
-
-  FD_SCRATCH_ALLOC_INIT( l, fd_topo_obj_laddr( topo, tile->tile_obj_id ) );
-  fd_snapzp_t * ctx      = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_snapzp_t), sizeof(fd_snapzp_t) );
-  void *        _accdb   = FD_SCRATCH_ALLOC_APPEND( l, fd_accdb_align(),     fd_accdb_footprint( tile->snapzp.max_live_slots, 0 ) );
-  void *        _zstd    = FD_SCRATCH_ALLOC_APPEND( l, 32UL,                 ZSTD_estimateCStreamSize( FD_BACKUP_ZSTD_LEVEL ) );
-  FD_SCRATCH_ALLOC_FINI( l, scratch_align() );
-
-  memset( ctx, 0, sizeof(fd_snapzp_t) );  /* 64 MiB-ish memset */
-  ctx->snap_fd_cnt = tile->snapzp.snap_fd_cnt;
-  ctx->snap_fd     = -1;
-
+zstd_init( fd_snapzp_t * ctx,
+           void *        _zstd ) {
   ctx->zst = ZSTD_initStaticCStream( _zstd, ZSTD_estimateCStreamSize( FD_BACKUP_ZSTD_LEVEL ) );
   FD_TEST( ctx->zst );
   ulong zst_err;
@@ -185,6 +173,28 @@ unprivileged_init( fd_topo_t const *      topo,
   if( FD_UNLIKELY( ZSTD_isError( zst_err ) ) ) {
     FD_LOG_ERR(( "ZSTD_CCtx_setParameter(ZSTD_c_literalCompressionMode) failed: %s", ZSTD_getErrorName( zst_err ) ));
   }
+  zst_err = ZSTD_CCtx_setParameter( ctx->zst, ZSTD_c_contentSizeFlag, 1 );
+  if( FD_UNLIKELY( ZSTD_isError( zst_err ) ) ) {
+    FD_LOG_ERR(( "ZSTD_CCtx_setParameter(ZSTD_c_contentSizeFlag) failed: %s", ZSTD_getErrorName( zst_err ) ));
+  }
+}
+
+static void
+unprivileged_init( fd_topo_t const *      topo,
+                   fd_topo_tile_t const * tile ) {
+  FD_CHECK_ERR( tile->kind_id < SNAPZP_TILE_MAX, "too many snapzp tiles" );
+
+  FD_SCRATCH_ALLOC_INIT( l, fd_topo_obj_laddr( topo, tile->tile_obj_id ) );
+  fd_snapzp_t * ctx      = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_snapzp_t), sizeof(fd_snapzp_t) );
+  void *        _accdb   = FD_SCRATCH_ALLOC_APPEND( l, fd_accdb_align(),     fd_accdb_footprint( tile->snapzp.max_live_slots, 0 ) );
+  void *        _zstd    = FD_SCRATCH_ALLOC_APPEND( l, 32UL,                 ZSTD_estimateCStreamSize( FD_BACKUP_ZSTD_LEVEL ) );
+  FD_SCRATCH_ALLOC_FINI( l, scratch_align() );
+
+  memset( ctx, 0, sizeof(fd_snapzp_t) );  /* 64 MiB-ish memset */
+  ctx->snap_fd_cnt = tile->snapzp.snap_fd_cnt;
+  ctx->snap_fd     = -1;
+
+  zstd_init( ctx, _zstd );
   ctx->raw     = ctx->raw_buf1;
   ctx->raw_buf = (ZSTD_inBuffer){ .src = ctx->raw_buf1, .size = 0UL };
 
@@ -442,6 +452,10 @@ zip_flush( fd_snapzp_t * ctx ) {
   }
   ctx->sort_cnt = 0U;
 
+  ulong pledge_err = ZSTD_CCtx_setPledgedSrcSize( ctx->zst, in_buf.size );
+  if( FD_UNLIKELY( ZSTD_isError( pledge_err ) ) ) {
+    FD_LOG_ERR(( "ZSTD_CCtx_setPledgedSrcSize failed: %s", ZSTD_getErrorName( pledge_err ) ));
+  }
   long  t0  = fd_tickcount();
   ulong ret = ZSTD_compressStream2( ctx->zst, &out_buf, &in_buf, ZSTD_e_end );
   long  t1  = fd_tickcount();

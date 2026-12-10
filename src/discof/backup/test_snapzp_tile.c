@@ -22,15 +22,8 @@ tile_new( ulong kind_id ) {
   fd_snapzp_t * ctx = mmap( NULL, fd_ulong_align_up( sizeof(fd_snapzp_t), 4096UL ), PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0 );
   FD_TEST( ctx!=MAP_FAILED );
 
-  ulong zst_sz = ZSTD_estimateCStreamSize( FD_BACKUP_ZSTD_LEVEL );
-  FD_TEST( zst_sz<=sizeof(zst_mem[ 0 ]) );
-  ctx->zst = ZSTD_initStaticCStream( zst_mem[ kind_id ], zst_sz );
-  FD_TEST( ctx->zst );
-  FD_TEST( !ZSTD_isError( ZSTD_CCtx_setParameter( ctx->zst, ZSTD_c_compressionLevel,      FD_BACKUP_ZSTD_LEVEL  ) ) );
-  FD_TEST( !ZSTD_isError( ZSTD_CCtx_setParameter( ctx->zst, ZSTD_c_stableInBuffer,        1                     ) ) );
-  FD_TEST( !ZSTD_isError( ZSTD_CCtx_setParameter( ctx->zst, ZSTD_c_stableOutBuffer,       1                     ) ) );
-  FD_TEST( !ZSTD_isError( ZSTD_CCtx_setParameter( ctx->zst, ZSTD_c_srcSizeHint,           (int)RAW_BUF_SZ       ) ) );
-  FD_TEST( !ZSTD_isError( ZSTD_CCtx_setParameter( ctx->zst, ZSTD_c_literalCompressionMode, ZSTD_lcm_uncompressed ) ) );
+  FD_TEST( ZSTD_estimateCStreamSize( FD_BACKUP_ZSTD_LEVEL )<=sizeof(zst_mem[ 0 ]) );
+  zstd_init( ctx, zst_mem[ kind_id ] );
   ctx->raw     = ctx->raw_buf1;
   ctx->raw_buf = (ZSTD_inBuffer){ .src = ctx->raw_buf1, .size = 0UL };
 
@@ -149,6 +142,20 @@ verify_frames( ulong start_off,
   uchar * decomp = mmap( NULL, dcap, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0 );
   FD_TEST( comp!=MAP_FAILED && decomp!=MAP_FAILED );
   FD_TEST( pread( snap_fd, comp, comp_sz, (long)start_off )==(long)comp_sz );
+
+  /* Every non-skippable frame must declare its decompressed size. */
+  ulong cpos = 0UL;
+  while( cpos < comp_sz ) {
+    ulong fsz = ZSTD_findFrameCompressedSize( comp + cpos, comp_sz - cpos );
+    FD_TEST( !ZSTD_isError( fsz ) && fsz > 0UL );
+    uint magic = FD_LOAD( uint, comp + cpos );
+    if( (magic & 0xFFFFFFF0U)!=ZSTD_MAGIC_SKIPPABLE_START ) {
+      ulong fcs = ZSTD_getFrameContentSize( comp + cpos, fsz );
+      FD_TEST( fcs!=ZSTD_CONTENTSIZE_UNKNOWN && fcs!=ZSTD_CONTENTSIZE_ERROR && fcs<=RAW_BUF_SZ );
+    }
+    cpos += fsz;
+  }
+  FD_TEST( cpos == comp_sz );
 
   ZSTD_DStream * ds = ZSTD_createDStream();
   FD_TEST( ds );
