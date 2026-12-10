@@ -2068,6 +2068,16 @@ fd_runtime_prepare_bundle_accounts( fd_runtime_t *      runtime,
   int           acquire_writable[ FD_BUNDLE_ACCT_MAX ];
   ulong         acquire_cnt = 0UL;
 
+  /* Drop any bundles that contain too many large accounts. These would
+     exceed the loaded accounts data size, so they are fine to drop.
+     We need to drop them before reserving slots for them in the
+     accountsdb cache, as the accountsdb cache only contains enough
+     slots for transactions that respect the loaded accounts data size
+     limit. */
+  ulong largest_class     = FD_ACCDB_CACHE_CLASS_CNT-1UL;
+  ulong largest_class_max = fd_accdb_largest_class_acct_max( runtime->accdb );
+  ulong largest_class_cnt = 0UL;
+
   /* First resolve a deduped set of account keys for all txns in the
     bundle.  This includes static account keys as well as ALUT resolved
     addresses. */
@@ -2104,6 +2114,16 @@ fd_runtime_prepare_bundle_accounts( fd_runtime_t *      runtime,
       int dup = 0;
       for( ulong k=0UL; k<acquire_cnt; k++ ) if( FD_UNLIKELY( !memcmp( acquire_pubkeys[ k ], key->uc, 32UL ) ) ) { acquire_writable[ k ] |= writable; dup = 1; break; }
       if( FD_UNLIKELY( dup ) ) continue;
+
+      /* Check that this transaction doesn't exceed the capacity of the
+         largest cache class. */
+      ulong data_len     = fd_accdb_data_len( runtime->accdb, bank->accdb_fork_id, key->uc );
+      largest_class_cnt += (ulong)( fd_accdb_cache_class( data_len )==largest_class );
+      if( FD_UNLIKELY( largest_class_cnt>largest_class_max ) ) {
+        txn_out->err.txn_err = FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED;
+        return FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED;
+      }
+
       FD_TEST( acquire_cnt<FD_BUNDLE_ACCT_MAX );
       acquire_pubkeys [ acquire_cnt ] = key->uc;
       /* Acquire writable if any bundle member can write this account. */
@@ -2162,6 +2182,21 @@ fd_runtime_prepare_bundle_accounts( fd_runtime_t *      runtime,
     int dup = 0;
     for( ulong u=0UL; u<pd_cnt; u++ ) if( FD_UNLIKELY( !memcmp( programdata_keys[ u ].uc, programdata_key->uc, 32UL ) ) ) { dup = 1; break; }
     if( dup ) continue;
+
+    /* Check that any large implicit programdata accounts also do not
+       cause the bundle to exceed the loaded accounts data size limit. */
+    ulong programdata_len = fd_accdb_data_len( runtime->accdb, bank->parent_accdb_fork_id, programdata_key->uc );
+    largest_class_cnt    += (ulong)( fd_accdb_cache_class( programdata_len )==largest_class );
+    if( FD_UNLIKELY( largest_class_cnt>largest_class_max ) ) {
+      /* Find the transaction that declares the program so that the
+         error can be attributed to the correct transaction. */
+      ulong t = 0UL;
+      while( (t+1UL)<txn_cnt && fd_runtime_find_index_of_account( &txn_outs[ t ], fd_type_pun_const( &acc->pubkey ) )==ULONG_MAX ) t++;
+      fd_accdb_release_a( runtime->accdb, runtime->accounts.account_cnt, runtime->accounts.account );
+      runtime->accounts.account_cnt = 0UL;
+      txn_outs[ t ].err.txn_err     = FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED;
+      return FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED;
+    }
 
     FD_TEST( pd_cnt<FD_BUNDLE_ACCT_MAX );
     programdata_keys[ pd_cnt ] = *programdata_key;

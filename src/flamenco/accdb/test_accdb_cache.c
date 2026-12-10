@@ -92,8 +92,8 @@ main( int     argc,
 
   for( int bundle=0; bundle<2; bundle++ ) {
     ulong acct_max = fd_accdb_cache_acquire_acct_max( bundle );
-    ulong small    = bundle ?  960UL : 192UL;
-    ulong large    = bundle ? 1440UL : 288UL;
+    ulong small    = bundle ? 960UL : 192UL;
+    ulong large    = bundle ? 795UL : 288UL;
 
     ulong minimum = 0UL;
     for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
