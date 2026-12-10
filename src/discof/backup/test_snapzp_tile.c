@@ -7,7 +7,9 @@
 #define FD_TILE_TEST
 #pragma GCC diagnostic ignored "-Wunused-function"
 #include "fd_snapzp_tile.c"
+#include "../../flamenco/accdb/fd_accdb_cache.h"
 
+#include <stdlib.h>
 #include <sys/mman.h>
 
 /* shared state that snapmk normally owns */
@@ -303,6 +305,128 @@ check_handlers( void ) {
   FD_TEST( 0==munmap( snapmk_buf, 4096UL ) );
 }
 
+/* check_delta_range drives msg_acc_delta_range against a real accdb
+   with coalesced disk reads, standalone >2 MiB reads, cached accounts,
+   and tombstones across a 32 MiB frame boundary. */
+
+static void
+check_delta_range( void ) {
+  ulong const acc_cnt = 520UL;
+  ulong cache_fp = 0UL;
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) cache_fp += 2UL*fd_accdb_cache_slot_sz[ c ];
+
+  int db_fd = memfd_create( "test_snapzp_accdb", 0U );
+  FD_TEST( db_fd>=0 );
+
+  ulong shmem_fp = fd_accdb_shmem_footprint( 2048UL, 64UL, 8192UL, 8192UL, cache_fp, 2UL, 1UL, 1024UL );
+  void * shmem_mem = aligned_alloc( fd_accdb_shmem_align(), shmem_fp );
+  FD_TEST( shmem_mem );
+  fd_accdb_shmem_t * shmem = fd_accdb_shmem_join(
+      fd_accdb_shmem_new( shmem_mem, 2048UL, 64UL, 8192UL, 8192UL, 1UL<<30UL,
+                          cache_fp, 2UL, 0, 42UL, 1UL, 1024UL ) );
+  FD_TEST( shmem );
+
+  ulong rw_fp = fd_accdb_footprint( 64UL, 1 );
+  void * rw_mem = aligned_alloc( fd_accdb_align(), rw_fp );
+  FD_TEST( rw_mem );
+  fd_accdb_t * rw = fd_accdb_join( fd_accdb_new( rw_mem, shmem, db_fd, 0UL, NULL, NULL, 0UL, 1 ) );
+  FD_TEST( rw );
+  fd_accdb_set_preevict_interval( rw, 0L );
+
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( rw, (fd_accdb_fork_id_t){ .val = USHORT_MAX } );
+  fd_accdb_fork_id_t f1   = fd_accdb_attach_child( rw, root );
+
+  /* Populate acc_cnt live accounts matching test_acc_len() so we can
+     verify via verify_frames. */
+  for( ulong i=0UL; i<acc_cnt; i++ ) {
+    uchar pk[ 32 ] = {0};
+    FD_STORE( ulong, pk, i );
+    uchar owner[ 32 ] = {0};
+    FD_STORE( ulong, owner, i % 7UL );
+    ulong dlen = test_acc_len( i );
+    uchar const * pks[ 1 ] = { pk };
+    int wr[ 1 ] = { 1 };
+    fd_acc_t acc[ 1 ];
+    memset( acc, 0, sizeof(acc) );
+    fd_accdb_acquire( rw, f1, 1UL, pks, wr, acc );
+    acc[ 0 ].lamports   = 1000UL + i;
+    acc[ 0 ].executable = (int)(i & 1UL);
+    acc[ 0 ].data_len   = dlen;
+    memcpy( acc[ 0 ].owner, owner, 32UL );
+    for( ulong j=0UL; j<dlen; j++ ) acc[ 0 ].data[ j ] = (uchar)((i + j) & 0xffUL);
+    acc[ 0 ].commit     = 1;
+    fd_accdb_release( rw, 1UL, acc );
+  }
+  fd_accdb_advance_root( rw, f1 );
+  int charge_busy = 0;
+  fd_accdb_background( rw, &charge_busy );
+
+  ulong delta_head = shmem->delta.head;
+  FD_TEST( delta_head==acc_cnt );
+
+  ulong epoch_slot = ULONG_MAX;
+  ulong ro_fp = fd_accdb_footprint( 64UL, 0 );
+  void * ro_mem = aligned_alloc( fd_accdb_align(), ro_fp );
+  FD_TEST( ro_mem );
+  fd_accdb_t * ro = fd_accdb_join_readonly( ro_mem, shmem, &epoch_slot, db_fd );
+  FD_TEST( ro );
+
+  fd_snapzp_t * ctx = tile_new( 0UL );
+  ctx->accdb         = ro;
+  ctx->accdb_fd      = db_fd;
+  ctx->delta_pool    = (fd_accdb_delta_t const *)( (uchar const *)shmem + shmem->delta.ele_off );
+  ctx->delta_ele_max = shmem->delta.ele_max;
+
+  appendvec_slot_ticket = 600UL;
+  msg_start( ctx, &(fd_backup_start_msg_t){ .slot = 600UL, .slot_lo = 500UL, .fork_id = f1.val } );
+  ctx->snap_fd = snap_fd;
+
+  ulong start_off = file_off;
+  fd_backup_delta_msg_t rng = { .idx_lo = 0UL, .idx_hi = delta_head };
+  msg_acc_delta( ctx, &rng );
+  zip_flush( ctx );
+  FD_TEST( ctx->sort_cnt==0U );
+  FD_TEST( ctx->snapshot_disk_account_cnt>0UL );
+  FD_TEST( ctx->snapshot_cached_account_cnt>0UL );
+  FD_TEST( epoch_slot==ULONG_MAX );
+
+  verify_frames( start_off, file_off, 0UL, acc_cnt, 2UL );
+
+  /* Verify tombstones (closed accounts) take the MISS path. */
+  fd_accdb_fork_id_t f2 = fd_accdb_attach_child( rw, f1 );
+  uchar tomb_pk[ 32 ] = {0};
+  FD_STORE( ulong, tomb_pk, 0xbeefUL );
+  uchar const * tpks[ 1 ] = { tomb_pk };
+  int twr[ 1 ] = { 1 };
+  fd_acc_t tacc[ 1 ];
+  memset( tacc, 0, sizeof(tacc) );
+  fd_accdb_acquire( rw, f2, 1UL, tpks, twr, tacc );
+  tacc[ 0 ].lamports = 100UL;
+  tacc[ 0 ].commit   = 1;
+  fd_accdb_release( rw, 1UL, tacc );
+  memset( tacc, 0, sizeof(tacc) );
+  fd_accdb_acquire( rw, f2, 1UL, tpks, twr, tacc );
+  tacc[ 0 ].lamports = 0UL;
+  tacc[ 0 ].commit   = 1;
+  fd_accdb_release( rw, 1UL, tacc );
+  fd_accdb_advance_root( rw, f2 );
+  fd_accdb_background( rw, &charge_busy );
+  FD_TEST( shmem->delta.head==acc_cnt + 1UL );
+
+  msg_start( ctx, &(fd_backup_start_msg_t){ .slot = 601UL, .slot_lo = 500UL, .fork_id = f2.val } );
+  ctx->snap_fd = snap_fd;
+  fd_backup_delta_msg_t tomb_rng = { .idx_lo = acc_cnt, .idx_hi = acc_cnt + 1UL };
+  msg_acc_delta( ctx, &tomb_rng );
+  zip_flush( ctx );
+  FD_TEST( ctx->snapshot_tombstone_cnt==1UL );
+
+  FD_TEST( 0==munmap( ctx, fd_ulong_align_up( sizeof(fd_snapzp_t), 4096UL ) ) );
+  free( ro_mem );
+  free( rw_mem );
+  free( shmem_mem );
+  close( db_fd );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -321,6 +445,7 @@ main( int     argc,
   check_names( 100UL, 98UL, incr, 5UL );
 
   check_handlers();
+  check_delta_range();
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

@@ -3254,6 +3254,125 @@ test_reservation_credits( void ) {
   test_teardown( a, fd );
 }
 
+static void
+test_probe_batch_nocache( void ) {
+  ulong cache_fp = 0UL;
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) cache_fp += 2UL*fd_accdb_cache_slot_sz[ c ];
+
+  int fd;
+  fd_accdb_t * accdb = test_setup_ex( &fd, 1024UL, 64UL, 8192UL, 8192UL, 1UL<<30UL, cache_fp, 2UL, 1UL, 256UL );
+
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, SENTINEL );
+  fd_accdb_fork_id_t f1   = fd_accdb_attach_child( accdb, root );
+
+  /* Write 20 accounts of mixed sizes so most evict to disk, plus one
+     tombstone and one absent pubkey. */
+  ulong const n_live = 20UL;
+  ulong const n_tot  = n_live + 2UL;
+  uchar keys[ 22 ][ 32 ];
+  uchar data_buf[ 2048 ];
+  for( ulong i=0UL; i<n_live; i++ ) {
+    memset( keys[ i ], 0, 32UL );
+    FD_STORE( ulong, keys[ i ], 0x1000UL + i );
+    uchar owner[ 32 ];
+    memset( owner, (int)(0x20UL + i), 32UL );
+    ulong dlen = (i % 3UL)==0UL ? 0UL : (i % 3UL)==1UL ? 165UL : 1024UL;
+    for( ulong j=0UL; j<dlen; j++ ) data_buf[ j ] = (uchar)((i + j) & 0xffUL);
+    fd_acc_t acc[ 1 ];
+    memset( acc, 0, sizeof(acc) );
+    uchar const * pks[ 1 ] = { keys[ i ] };
+    int wr[ 1 ] = { 1 };
+    fd_accdb_acquire( accdb, f1, 1UL, pks, wr, acc );
+    acc[ 0 ].lamports   = 5000UL + i;
+    acc[ 0 ].executable = (int)(i & 1UL);
+    acc[ 0 ].data_len   = dlen;
+    memcpy( acc[ 0 ].owner, owner, 32UL );
+    if( dlen ) memcpy( acc[ 0 ].data, data_buf, dlen );
+    acc[ 0 ].commit     = 1;
+    fd_accdb_release( accdb, 1UL, acc );
+  }
+  memset( keys[ n_live ], 0, 32UL );
+  FD_STORE( ulong, keys[ n_live ], 0x9001UL );
+  accdb_write( accdb, f1, keys[ n_live ], 100UL, NULL, 0UL, owner2 );
+  accdb_write( accdb, f1, keys[ n_live ], 0UL,   NULL, 0UL, owner2 );
+
+  memset( keys[ n_live+1UL ], 0, 32UL );
+  FD_STORE( ulong, keys[ n_live+1UL ], 0x9002UL );
+
+  fd_accdb_advance_root( accdb, f1 );
+  drain_background( accdb );
+
+  ulong epoch_slot = ULONG_MAX;
+  ulong ro_fp = fd_accdb_footprint( test_shmem_mem->max_live_slots, 0 );
+  void * ro_mem = aligned_alloc( fd_accdb_align(), ro_fp );
+  FD_TEST( ro_mem );
+  fd_accdb_t * ro = fd_accdb_join_readonly( ro_mem, test_shmem_mem, &epoch_slot, fd );
+  FD_TEST( ro );
+
+  fd_accdb_epoch_enter( ro );
+  FD_TEST( epoch_slot!=ULONG_MAX );
+
+  fd_accdb_delta_probe_t probes[ 22 ];
+  fd_accdb_probe_batch_nocache( ro, f1, keys[ 0 ], 32UL, n_tot, probes );
+
+  ulong disk_cnt  = 0UL;
+  ulong cache_cnt = 0UL;
+  uchar rd_owner[ 32 ];
+  uchar rd_data[ 2048 ];
+  for( ulong i=0UL; i<n_live; i++ ) {
+    ulong want_len = (i % 3UL)==0UL ? 0UL : (i % 3UL)==1UL ? 165UL : 1024UL;
+    uchar want_owner[ 32 ];
+    memset( want_owner, (int)(0x20UL + i), 32UL );
+
+    if( probes[ i ].kind==FD_ACCDB_PROBE_DISK ) {
+      disk_cnt++;
+      FD_TEST( probes[ i ].lamports  == 5000UL + i );
+      FD_TEST( probes[ i ].data_len  == want_len );
+      FD_TEST( probes[ i ].executable == (uchar)(i & 1UL) );
+
+      /* Verify on-disk owner+data directly and via read_one_nocache (iov2). */
+      ulong off = probes[ i ].file_off + offsetof( fd_accdb_disk_meta_t, owner );
+      FD_TEST( pread( fd, rd_owner, 32UL, (long)off )==32L );
+      FD_TEST( !memcmp( rd_owner, want_owner, 32UL ) );
+      if( want_len ) {
+        FD_TEST( pread( fd, rd_data, want_len, (long)(off + 32UL) )==(long)want_len );
+        for( ulong j=0UL; j<want_len; j++ ) FD_TEST( rd_data[ j ]==(uchar)((i + j) & 0xffUL) );
+      }
+
+      ulong lam = 0UL; ulong dlen = 0UL; int exec = 0;
+      memset( rd_owner, 0, 32UL );
+      memset( rd_data,  0, sizeof(rd_data) );
+      int src = fd_accdb_read_one_nocache( ro, f1, keys[ i ], &lam, &exec, rd_owner, rd_data, &dlen );
+      FD_TEST( src==FD_ACCDB_READ_ONE_NOCACHE_DISK );
+      FD_TEST( epoch_slot!=ULONG_MAX ); /* nested epoch preserved */
+      FD_TEST( lam==5000UL + i && exec==(int)(i & 1UL) && dlen==want_len );
+      FD_TEST( !memcmp( rd_owner, want_owner, 32UL ) );
+      for( ulong j=0UL; j<want_len; j++ ) FD_TEST( rd_data[ j ]==(uchar)((i + j) & 0xffUL) );
+    } else {
+      FD_TEST( probes[ i ].kind==FD_ACCDB_PROBE_SLOW );
+      cache_cnt++;
+      ulong lam = 0UL; ulong dlen = 0UL; int exec = 0;
+      memset( rd_owner, 0, 32UL );
+      memset( rd_data,  0, sizeof(rd_data) );
+      int src = fd_accdb_read_one_nocache( ro, f1, keys[ i ], &lam, &exec, rd_owner, rd_data, &dlen );
+      FD_TEST( src==FD_ACCDB_READ_ONE_NOCACHE_CACHE );
+      FD_TEST( epoch_slot!=ULONG_MAX ); /* nested epoch preserved */
+      FD_TEST( lam==5000UL + i && exec==(int)(i & 1UL) && dlen==want_len );
+      FD_TEST( !memcmp( rd_owner, want_owner, 32UL ) );
+      for( ulong j=0UL; j<want_len; j++ ) FD_TEST( rd_data[ j ]==(uchar)((i + j) & 0xffUL) );
+    }
+  }
+  FD_TEST( disk_cnt>0UL && cache_cnt>0UL );
+  FD_TEST( probes[ n_live     ].kind==FD_ACCDB_PROBE_MISS );
+  FD_TEST( probes[ n_live+1UL ].kind==FD_ACCDB_PROBE_MISS );
+
+  fd_accdb_epoch_leave( ro );
+  FD_TEST( epoch_slot==ULONG_MAX );
+
+  free( ro_mem );
+  test_teardown( accdb, fd );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -3411,6 +3530,9 @@ main( int     argc,
 
   FD_LOG_NOTICE(( "test_release_alloc ..." ));
   test_release_alloc();
+
+  FD_LOG_NOTICE(( "test_probe_batch_nocache ..." ));
+  test_probe_batch_nocache();
 
   FD_LOG_NOTICE(( "success" ));
 

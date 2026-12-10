@@ -25,6 +25,7 @@
 #include "generated/fd_snapzp_tile_seccomp.h"
 #include "../../tango/fseq/fd_fseq.h"
 #include <fcntl.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #include <errno.h>
 
@@ -41,10 +42,13 @@ FD_STATIC_ASSERT( SORT_REC_MAX*sizeof(ulong) <= COMP_BUF_SZ, sort_scratch  );
 struct fd_snapzp {
   fd_backup_cache_t  acc_cache[1];
 
-  fd_backup_overrun_t * overrun;
-  fd_backup_stats_t *   stats;
-  fd_accdb_t *       accdb;
-  fd_accdb_fork_id_t fork_id;
+  fd_backup_overrun_t *    overrun;
+  fd_backup_stats_t *      stats;
+  fd_accdb_t *             accdb;
+  fd_accdb_fork_id_t       fork_id;
+  int                      accdb_fd;
+  fd_accdb_delta_t const * delta_pool;
+  ulong                    delta_ele_max;
 
   /* compression buffer */
   ZSTD_CCtx *   zst;
@@ -145,6 +149,19 @@ privileged_init( fd_topo_t const *      topo,
       FD_LOG_ERR(( "fcntl(snapshot pool fd %d) failed (%i-%s), was the snapshot pool initialized on boot?",
                    FD_SNAP_DIO_FD( i ), errno, fd_io_strerror( errno ) ));
   }
+
+  /* Give each tile its own kernel open file description for accounts.db
+     so parallel reads do not contend on a shared struct file. */
+  if( FD_LIKELY( -1!=fcntl( FD_ACCDB_FD_RO, F_GETFD ) ) ) {
+    char path[ 64 ];
+    FD_TEST( fd_cstr_printf_check( path, sizeof(path), NULL, "/proc/self/fd/%d", FD_ACCDB_FD_RO ) );
+    int own_fd = open( path, O_RDONLY | O_NOATIME );
+    if( FD_UNLIKELY( own_fd<0 ) ) own_fd = open( path, O_RDONLY );
+    if( FD_LIKELY( own_fd>=0 ) ) {
+      FD_TEST( dup2( own_fd, FD_ACCDB_FD_RO )==FD_ACCDB_FD_RO );
+      close( own_fd );
+    }
+  }
 }
 
 static void
@@ -225,6 +242,9 @@ unprivileged_init( fd_topo_t const *      topo,
   FD_TEST( epoch_fseq );
   ctx->accdb = fd_accdb_join_readonly( _accdb, accdb_shmem_ro, epoch_fseq, FD_ACCDB_FD_RO );
   FD_TEST( ctx->accdb );
+  ctx->accdb_fd      = FD_ACCDB_FD_RO;
+  ctx->delta_pool    = (fd_accdb_delta_t const *)( (uchar const *)accdb_shmem_ro + accdb_shmem_ro->delta.ele_off );
+  ctx->delta_ele_max = accdb_shmem_ro->delta.ele_max;
   FD_TEST( fd_backup_cache_join( ctx->acc_cache, accdb_shmem_ro, epoch_fseq ) );
   fd_histf_join( fd_metrics_histf_new_ns( ctx->metrics.disk_write_hist, FD_MHIST_EDGES_NS( SNAPZP, DISK_WRITE_DURATION_NANOS ) ) );
   ctx->overrun = fd_backup_overrun( fd_topo_obj_laddr( topo, tile->snapzp.visited_set_obj_id ) );
@@ -613,46 +633,218 @@ msg_acc_cache( fd_snapzp_t *                 ctx,
   }
 }
 
+typedef struct {
+  ulong file_off;
+  ulong lamports;
+  uint  pool_idx;
+  uint  exec_data_len; /* bit 31 = executable, low 31 bits = data_len */
+} delta_disk_item_t;
+
+#define DELTA_DISK_MAX       (245760UL)
+#define DELTA_COALESCE_GAP   (16384UL)
+#define DELTA_COALESCE_CHUNK (2UL<<20)
+
+FD_STATIC_ASSERT( DELTA_DISK_MAX*sizeof(delta_disk_item_t)<=(6UL<<20),                        delta_disk_buf      );
+FD_STATIC_ASSERT( (16UL<<20)+FD_RUNTIME_ACC_SZ_MAX<=COMP_BUF_SZ,                              delta_scratch_buf   );
+FD_STATIC_ASSERT( sizeof(fd_accdb_disk_meta_t)>=64UL,                                         disk_meta_align     );
+FD_STATIC_ASSERT( offsetof( fd_accdb_disk_meta_t, owner )+32UL==sizeof(fd_accdb_disk_meta_t), disk_meta_owner_adj );
+
+static inline ulong
+delta_append_rec( fd_snapzp_t * ctx,
+                  uchar const   pubkey[ 32 ],
+                  uchar const * owner,
+                  ulong         lamports,
+                  uchar         executable,
+                  uchar const * data,
+                  ulong         data_len ) {
+  ulong            start    = ctx->raw_buf.size;
+  snap_acc_hdr_t * hdr      = (snap_acc_hdr_t *)( ctx->raw + start );
+  ulong            data_pad = fd_ulong_align_up( data_len, 8UL ) - data_len;
+  ulong            rec_sz   = sizeof(snap_acc_hdr_t) + data_len + data_pad;
+  memset( hdr, 0, sizeof(snap_acc_hdr_t) );
+  memcpy( hdr->pubkey.uc, pubkey, 32UL );
+  if( FD_LIKELY( owner ) ) memcpy( hdr->owner.uc, owner, 32UL );
+  hdr->lamports   = lamports;
+  hdr->executable = executable;
+  hdr->data_len   = data_len;
+  if( FD_LIKELY( data_len ) ) fd_memcpy( ctx->raw + start + sizeof(snap_acc_hdr_t), data, data_len );
+  if( data_pad ) fd_memset( ctx->raw + start + sizeof(snap_acc_hdr_t) + data_len, 0, data_pad );
+  ctx->raw_buf.size = start + rec_sz;
+  sort_rec_push( ctx, start );
+  ctx->snapshot_account_cnt++;
+  ctx->snapshot_account_sz += rec_sz;
+  ctx->metrics.accounts_compressed++;
+  return rec_sz;
+}
+
+static void
+snapzp_preadv2_full( int    fd,
+                     ulong  off,
+                     void * buf,
+                     ulong  sz ) {
+  for( ulong done=0UL; done<sz; ) {
+    struct iovec iov = { .iov_base = (uchar *)buf + done, .iov_len = sz - done };
+    long r = preadv2( fd, &iov, 1, (long)( off + done ), 0 );
+    if( FD_UNLIKELY( -1==r && ( errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK ) ) ) continue;
+    else if( FD_UNLIKELY( -1==r ) ) FD_LOG_ERR(( "preadv2() failed (%d-%s)", errno, fd_io_strerror( errno ) ));
+    else if( FD_UNLIKELY( !r ) ) FD_LOG_ERR(( "accounts.db short read at off=%lu sz=%lu", off+done, sz ));
+    done += (ulong)r;
+  }
+}
+
+/* delta_disk_drain sorts pending disk accounts by file offset, merges
+   nearby reads into scratch, and appends records into ctx->raw. */
+
+static void
+delta_disk_drain( fd_snapzp_t *       ctx,
+                  delta_disk_item_t * pend_a,
+                  delta_disk_item_t * pend_b,
+                  ulong               cnt,
+                  ulong               or_off,
+                  uchar *             scratch ) {
+  if( FD_UNLIKELY( !cnt ) ) return;
+
+  delta_disk_item_t * src = pend_a;
+  delta_disk_item_t * dst = pend_b;
+  if( FD_LIKELY( cnt>1UL ) ) {
+    uint passes = ( or_off>>39 ) ? 4U : 3U;
+    uint hist[ 2048 ];
+    for( uint pass=0U; pass<passes; pass++ ) {
+      uint sh = 6U + pass*11U;
+      fd_memset( hist, 0, sizeof(hist) );
+      for( ulong i=0UL; i<cnt; i++ ) hist[ (src[ i ].file_off>>sh) & 0x7ffUL ]++;
+      uint sum = 0U;
+      for( uint b=0U; b<2048U; b++ ) {
+        uint c = hist[ b ];
+        hist[ b ] = sum;
+        sum += c;
+      }
+      for( ulong i=0UL; i<cnt; i++ ) {
+        dst[ hist[ (src[ i ].file_off>>sh) & 0x7ffUL ]++ ] = src[ i ];
+      }
+      delta_disk_item_t * tmp = src;
+      src = dst;
+      dst = tmp;
+    }
+  }
+
+  ulong const owner_off = offsetof( fd_accdb_disk_meta_t, owner );
+  ulong const meta_sz   = sizeof(fd_accdb_disk_meta_t);
+  for( ulong k=0UL; k<cnt; ) {
+    ulong s0 = src[ k ].file_off + owner_off;
+    ulong e0 = src[ k ].file_off + meta_sz + (src[ k ].exec_data_len & 0x7fffffffU);
+    ulong k0 = k++;
+    while( k<cnt ) {
+      ulong s1 = src[ k ].file_off + owner_off;
+      ulong e1 = src[ k ].file_off + meta_sz + (src[ k ].exec_data_len & 0x7fffffffU);
+      if( s1<e0 || s1-e0>DELTA_COALESCE_GAP || e1-s0>DELTA_COALESCE_CHUNK ) break;
+      e0 = e1;
+      k++;
+    }
+    snapzp_preadv2_full( ctx->accdb_fd, s0, scratch, e0 - s0 );
+    for( ulong m=k0; m<k; m++ ) {
+      delta_disk_item_t const * it = &src[ m ];
+      uchar const * rec_src = scratch + ( it->file_off + owner_off - s0 );
+      delta_append_rec( ctx, ctx->delta_pool[ it->pool_idx ].pubkey, rec_src,
+                        it->lamports, (uchar)( it->exec_data_len>>31 ),
+                        rec_src + 32UL, it->exec_data_len & 0x7fffffffU );
+      ctx->snapshot_disk_account_cnt++;
+    }
+  }
+}
+
 static void
 msg_acc_delta( fd_snapzp_t *                 ctx,
-               fd_backup_delta_msg_t const * batch ) {
+               fd_backup_delta_msg_t const * msg ) {
   FD_CHECK_CRIT( ctx->snap_fd>=0, "invalid snapshot file descriptor" );
   FD_CHECK_CRIT( !ctx->disk.active, "received account delta while already processing a disk account" );
-  FD_CHECK_CRIT( batch->cnt<=FD_BACKUP_CACHE_PARA, "invalid delta account batch" );
+  FD_CHECK_CRIT( msg->idx_lo<=msg->idx_hi && msg->idx_hi<=ctx->delta_ele_max, "delta range out of bounds" );
 
-  ulong const rec_max = sizeof(snap_acc_hdr_t) + FD_RUNTIME_ACC_SZ_MAX;
-  FD_STATIC_ASSERT( sizeof(snap_acc_hdr_t)+FD_RUNTIME_ACC_SZ_MAX<=RAW_BUF_SZ, raw_buf_too_small );
+  /* Reuse idle comp_buf1 for sort arrays, read scratch, and slow staging. */
+  delta_disk_item_t * pend_a   = (delta_disk_item_t *)( ctx->comp_buf1 );
+  delta_disk_item_t * pend_b   = (delta_disk_item_t *)( ctx->comp_buf1 + (6UL<<20) );
+  uchar *             scratch  = ctx->comp_buf1 + (12UL<<20);
+  uchar *             slow_buf = ctx->comp_buf1 + (16UL<<20);
 
-  for( ulong i=0UL; i<(ulong)batch->cnt; i++ ) {
-    if( FD_UNLIKELY( ctx->raw_buf.size + rec_max > RAW_BUF_SZ ) ) zip_flush( ctx );
+  ulong planned_sz = ctx->raw_buf.size;
+  ulong pend_cnt   = 0UL;
+  ulong or_off     = 0UL;
 
-    ulong            start = ctx->raw_buf.size;
-    snap_acc_hdr_t * hdr   = (snap_acc_hdr_t *)( ctx->raw + start );
-    memset( hdr, 0, sizeof(snap_acc_hdr_t) );
-    hdr->pubkey = batch->pubkey[ i ];
+  fd_accdb_delta_probe_t probes[ 128 ];
 
-    ulong lamports   = 0UL;
-    ulong data_len   = 0UL;
-    int   executable = 0;
-    int source = fd_accdb_read_one_nocache( ctx->accdb, ctx->fork_id, batch->pubkey[ i ].uc,
-                                            &lamports, &executable, hdr->owner.uc,
-                                            ctx->raw + start + sizeof(snap_acc_hdr_t), &data_len );
-    FD_CHECK_CRIT( data_len<=FD_RUNTIME_ACC_SZ_MAX, "accdb returned oversized account" );
-    hdr->lamports   = lamports;
-    hdr->executable = (uchar)!!executable;
-    hdr->data_len   = data_len;
+  fd_accdb_epoch_enter( ctx->accdb );
 
-    ulong data_pad = fd_ulong_align_up( data_len, 8UL ) - data_len;
-    if( data_pad ) fd_memset( ctx->raw + start + sizeof(snap_acc_hdr_t) + data_len, 0, data_pad );
-    ctx->raw_buf.size = start + sizeof(snap_acc_hdr_t) + data_len + data_pad;
-    sort_rec_push( ctx, start );
-    ctx->snapshot_account_cnt++;
-    ctx->snapshot_account_sz += sizeof(snap_acc_hdr_t) + data_len + data_pad;
-    ctx->snapshot_tombstone_cnt      += source==FD_ACCDB_READ_ONE_NOCACHE_MISS;
-    ctx->snapshot_cached_account_cnt += source==FD_ACCDB_READ_ONE_NOCACHE_CACHE;
-    ctx->snapshot_disk_account_cnt   += source==FD_ACCDB_READ_ONE_NOCACHE_DISK;
-    ctx->metrics.accounts_compressed++;
+  for( ulong idx=msg->idx_lo; idx<msg->idx_hi; ) {
+    ulong n = fd_ulong_min( 128UL, msg->idx_hi - idx );
+    fd_accdb_probe_batch_nocache( ctx->accdb, ctx->fork_id,
+                                  ctx->delta_pool[ idx ].pubkey, sizeof(fd_accdb_delta_t),
+                                  n, probes );
+
+    ulong consumed = n;
+    for( ulong k=0UL; k<n; k++ ) {
+      ulong pidx = idx + k;
+      fd_accdb_delta_probe_t const * pr = &probes[ k ];
+
+      if( pr->kind==FD_ACCDB_PROBE_DISK &&
+          pr->data_len<=DELTA_COALESCE_CHUNK - sizeof(fd_accdb_disk_meta_t) ) {
+        ulong rec_sz = sizeof(snap_acc_hdr_t) + fd_ulong_align_up( pr->data_len, 8UL );
+        if( FD_UNLIKELY( planned_sz + rec_sz > RAW_BUF_SZ || pend_cnt>=DELTA_DISK_MAX ) ) {
+          consumed = k;
+          break;
+        }
+        pend_a[ pend_cnt++ ] = (delta_disk_item_t){
+          .file_off      = pr->file_off,
+          .lamports      = pr->lamports,
+          .pool_idx      = (uint)pidx,
+          .exec_data_len = ((uint)pr->executable << 31) | pr->data_len
+        };
+        or_off     |= pr->file_off;
+        planned_sz += rec_sz;
+      } else if( pr->kind==FD_ACCDB_PROBE_MISS ) {
+        ulong rec_sz = sizeof(snap_acc_hdr_t);
+        if( FD_UNLIKELY( planned_sz + rec_sz > RAW_BUF_SZ ) ) {
+          consumed = k;
+          break;
+        }
+        planned_sz += delta_append_rec( ctx, ctx->delta_pool[ pidx ].pubkey, NULL, 0UL, 0, NULL, 0UL );
+        ctx->snapshot_tombstone_cnt++;
+      } else {
+        ulong lamports   = 0UL;
+        ulong data_len   = 0UL;
+        int   executable = 0;
+        uchar owner[ 32 ] = {0};
+        int source = fd_accdb_read_one_nocache( ctx->accdb, ctx->fork_id,
+                                                ctx->delta_pool[ pidx ].pubkey,
+                                                &lamports, &executable, owner,
+                                                slow_buf, &data_len );
+        FD_CHECK_CRIT( data_len<=FD_RUNTIME_ACC_SZ_MAX, "accdb returned oversized account" );
+        ulong rec_sz = sizeof(snap_acc_hdr_t) + fd_ulong_align_up( data_len, 8UL );
+        if( FD_UNLIKELY( planned_sz + rec_sz > RAW_BUF_SZ ) ) {
+          consumed = k;
+          break;
+        }
+        planned_sz += delta_append_rec( ctx, ctx->delta_pool[ pidx ].pubkey, owner,
+                                        lamports, (uchar)!!executable, slow_buf, data_len );
+        ctx->snapshot_tombstone_cnt      += source==FD_ACCDB_READ_ONE_NOCACHE_MISS;
+        ctx->snapshot_cached_account_cnt += source==FD_ACCDB_READ_ONE_NOCACHE_CACHE;
+        ctx->snapshot_disk_account_cnt   += source==FD_ACCDB_READ_ONE_NOCACHE_DISK;
+      }
+    }
+
+    if( FD_UNLIKELY( consumed<n ) ) {
+      delta_disk_drain( ctx, pend_a, pend_b, pend_cnt, or_off, scratch );
+      fd_accdb_epoch_leave( ctx->accdb );
+      zip_flush( ctx );
+      fd_accdb_epoch_enter( ctx->accdb );
+      planned_sz = 0UL;
+      pend_cnt   = 0UL;
+      or_off     = 0UL;
+    }
+    idx += consumed;
   }
+
+  delta_disk_drain( ctx, pend_a, pend_b, pend_cnt, or_off, scratch );
+  fd_accdb_epoch_leave( ctx->accdb );
 }
 
 /* accmeta_disk validates that an index entry (at acc_idx with given

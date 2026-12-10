@@ -116,9 +116,11 @@ fd_accdb_join( void * shaccdb );
    external_epoch_slots[] pointer and defers partition reclamation
    accordingly, the same way it does for in-shmem joiner_epochs[].
 
-   Only fd_accdb_read_one_nocache, fd_accdb_read_one_meta, fd_accdb_exists,
-   fd_accdb_lamports, fd_accdb_data_len, and fd_accdb_metrics are supported
-   on a readonly join; any other API is undefined behavior. */
+   Only fd_accdb_read_one_nocache, fd_accdb_read_one_meta,
+   fd_accdb_probe_batch_nocache, fd_accdb_epoch_enter,
+   fd_accdb_epoch_leave, fd_accdb_exists, fd_accdb_lamports,
+   fd_accdb_data_len, and fd_accdb_metrics are supported on a readonly
+   join; any other API is undefined behavior. */
 
 fd_accdb_t *
 fd_accdb_join_readonly( void *             ljoin,
@@ -511,6 +513,38 @@ fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
                            uchar *            out_owner,
                            uchar *            out_data,
                            ulong *            out_data_len );
+
+/* Batched probe for read-only callers that hold an epoch and read clean
+   on-disk records themselves.  Returns MISS for missing or zero-lamport
+   accounts, DISK for clean disk records, and SLOW when the caller must
+   fall back to fd_accdb_read_one_nocache. */
+
+#define FD_ACCDB_PROBE_MISS (0)
+#define FD_ACCDB_PROBE_SLOW (1)
+#define FD_ACCDB_PROBE_DISK (2)
+
+struct fd_accdb_delta_probe {
+  ulong file_off;
+  ulong lamports;
+  uint  data_len;
+  uchar executable;
+  uchar kind;
+};
+typedef struct fd_accdb_delta_probe fd_accdb_delta_probe_t;
+
+void
+fd_accdb_epoch_enter( fd_accdb_t * accdb );
+
+void
+fd_accdb_epoch_leave( fd_accdb_t * accdb );
+
+void
+fd_accdb_probe_batch_nocache( fd_accdb_t *             accdb,
+                              fd_accdb_fork_id_t       fork_id,
+                              uchar const *            pubkeys_base,
+                              ulong                    pubkey_stride,
+                              ulong                    cnt,
+                              fd_accdb_delta_probe_t * out );
 
 /* Reads owner (32 bytes) and data length without acquiring account data.
    Uses cache when available, otherwise reads only the owner from disk.
