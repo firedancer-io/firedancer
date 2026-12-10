@@ -32,6 +32,15 @@ pread64: (eq (arg 0) accounts_fd)
 # index cache upkeep read account record headers from the accounts file.
 preadv2: (eq (arg 0) accounts_fd)
 
+# accounts database: start reads early
+#
+# With a location table ([accounts] index_cache_size_gib), an acquire
+# that misses the in-memory index for several accounts reads their
+# records ahead in parallel.
+#
+# arg 0 is the file descriptor to read from
+readahead: (eq (arg 0) accounts_fd)
+
 # accdb: write to the accounts database
 #
 # Users of the accounts database may need to write data to persistent

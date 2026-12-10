@@ -155,16 +155,57 @@ test_churn( void ) {
     bg( accdb );
     root = f;
   }
+
+  /* Batched acquires: 32 keys at once, most missing R (L-only), some
+     absent, read ahead together then resolved one by one */
+  ulong ra0 = fd_accdb_shmetrics( accdb )->loc_readaheads;
+  for( ulong i0=0UL; i0+32UL<=n; i0+=997UL ) {
+    uchar         pkb[ 32 ][ 32 ];
+    uchar const * pks[ 32 ];
+    int           wr [ 32 ];
+    fd_acc_t      acc[ 32 ];
+    for( ulong k=0UL; k<32UL; k++ ) {
+      ulong i = ( i0 + k*613UL ) % n;
+      key_of( i, pkb[ k ] ); pks[ k ] = pkb[ k ]; wr[ k ] = 0;
+    }
+    fd_accdb_acquire( accdb, root, 32UL, pks, wr, acc );
+    for( ulong k=0UL; k<32UL; k++ ) {
+      ulong i = ( i0 + k*613UL ) % n;
+      if( ver[ i ]==ULONG_MAX ) { FD_TEST( !acc[ k ].lamports ); continue; }
+      FD_TEST( acc[ k ].lamports==val_lamports( i, ver[ i ] ) );
+      FD_TEST( acc[ k ].data_len==val_len( i, ver[ i ] ) );
+      for( ulong b=0UL; b<acc[ k ].data_len; b++ ) FD_TEST( acc[ k ].data[ b ]==val_byte( i, ver[ i ], b ) );
+    }
+    fd_accdb_release( accdb, 32UL, acc );
+    bg( accdb );
+  }
+  ulong ra = fd_accdb_shmetrics( accdb )->loc_readaheads - ra0;
+  FD_LOG_NOTICE(( "churn: batched acquires read ahead %lu records", ra ));
+  FD_TEST( ra>0UL );
+
   for( ulong i=0UL; i<n; i++ ) {
     check_acct( accdb, root, i, ver[ i ] );
     if( !(i&255UL) ) bg( accdb );  /* reads promote: let the accdb tile keep up */
   }
-  fd_accdb_metrics_t const * m = fd_accdb_metrics( accdb );
+  fd_accdb_shmem_metrics_t const * m = fd_accdb_shmetrics( accdb );
   FD_LOG_NOTICE(( "churn: promoted %lu evicted %lu false matches %lu, acc_live %lu / %lu",
                   m->loc_promoted, m->loc_evicted, m->loc_false_match, g_shmem->acc_live, g_shmem->acc_max ));
   FD_TEST( m->loc_evicted>n/2UL );
   FD_TEST( m->loc_promoted>0UL );
   FD_TEST( g_shmem->acc_live<=g_shmem->acc_max );
+
+  /* the loc_used gauge matches L, which holds every live account */
+  ulong live = 0UL, scan = 0UL;
+  for( ulong i=0UL; i<n; i++ ) live += (ulong)( ver[ i ]!=ULONG_MAX );
+  fd_accdb_loc_t loc[1];
+  fd_accdb_shmem_loc( g_shmem, loc );
+  for( ulong b=0UL; b<loc->bkt_cnt; b++ ) {
+    ulong const * bk = fd_accdb_loc_bkt( loc, b );
+    for( ulong l=0UL; l<FD_ACCDB_LOC_BKT_SLOTS; l++ ) scan += (ulong)( bk[ 1UL+l ]!=FD_ACCDB_LOC_FREE );
+  }
+  FD_LOG_NOTICE(( "churn: L used %lu (scan %lu, live %lu) / %lu", m->loc_used, scan, live, m->loc_capacity ));
+  FD_TEST( m->loc_used==scan && scan==live );
+  FD_TEST( m->loc_capacity==g_shmem->loc_bkt_cnt*FD_ACCDB_LOC_BKT_SLOTS && m->index_capacity==g_shmem->acc_max );
 
   fd_rng_delete( fd_rng_leave( rng ) );
   free( ver );
@@ -262,8 +303,12 @@ test_snapshot( void ) {
     for( ulong k=0UL; k<cnt; k++ ) ver[ idx[ k ] ] = 2UL;
   }
   fd_accdb_snapshot_load_end( accdb );
+  ulong hint0 = fd_accdb_shmetrics( accdb )->loc_root_hint_hit;
   fd_accdb_advance_root( accdb, inc );
   bg( accdb );
+  ulong hints = fd_accdb_shmetrics( accdb )->loc_root_hint_hit - hint0;
+  FD_LOG_NOTICE(( "incremental root: %lu slots from the load's hint", hints ));
+  FD_TEST( hints>0UL );   /* every incremental key was found in L at load: no root-time L search */
 
   for( ulong i=0UL; i<n; i++ ) {
     check_acct( accdb, inc, i, ver[ i ] );
@@ -290,7 +335,7 @@ test_snapshot( void ) {
     if( !(i&255UL) ) bg( accdb );
   }
   fd_accdb_shmem_metrics_t const * sm = fd_accdb_shmetrics( accdb );
-  fd_accdb_metrics_t const *       m  = fd_accdb_metrics( accdb );
+  fd_accdb_shmem_metrics_t const * m  = fd_accdb_shmetrics( accdb );
   FD_LOG_NOTICE(( "snapshot: relocated %lu compactions %lu promoted %lu evicted %lu",
                   sm->accounts_relocated, sm->compactions_completed, m->loc_promoted, m->loc_evicted ));
   FD_TEST( sm->compactions_completed>0UL );
@@ -427,6 +472,143 @@ test_snapshot_race( void ) {
   teardown( race_accdb[ 0 ], race_fd );
 }
 
+/* test_incr_race: snapin tiles load an incremental into one fork
+   without a lock (CAS prepend + walk again, in-place update under a
+   slot claim), while the accdb tile runs.  Every key was in the full
+   load (slot 100); thread t loads every key at slot 200+t.  The newest
+   must win, exactly one version per key on the fork, each record
+   counted once, lamports conserved.  With and without L. */
+
+static fd_accdb_t *   incr_bg_accdb;
+static ulong volatile incr_bg_stop;
+static fd_accdb_fork_id_t incr_fork;
+
+static void *
+incr_bg_thread( void * arg ) {
+  (void)arg;
+  while( !incr_bg_stop ) { int busy = 0; fd_accdb_background( incr_bg_accdb, &busy ); }
+  return NULL;
+}
+
+static void *
+incr_thread( void * arg ) {
+  ulong t = (ulong)arg;
+  while( !race_go ) FD_SPIN_PAUSE();
+  for( ulong j0=0UL; j0<race_n; j0+=8UL ) {
+    ulong idx[ 8 ], cnt=0UL;
+    for( ulong j=j0; j<fd_ulong_min( race_n, j0+8UL ); j++ ) {
+      ulong i = ( t&1UL ) ? race_n-1UL-j : ( j*7919UL + t*104729UL )%race_n;
+      int dup = 0; for( ulong k=0UL; k<cnt; k++ ) dup |= idx[ k ]==i;
+      if( dup ) continue;
+      idx[ cnt++ ] = i;
+    }
+    uchar         pkb[ 8 ][ 32 ];
+    uchar const * pks[ 8 ];
+    ulong lam[ 8 ], len[ 8 ], off[ 8 ], slot[ 8 ];
+    int   ex[ 8 ];
+    uchar res[ 8 ];
+    ulong tot = 0UL;
+    for( ulong k=0UL; k<cnt; k++ ) {
+      key_of( idx[ k ], pkb[ k ] ); pks[ k ] = pkb[ k ];
+      lam[ k ] = val_lamports( idx[ k ], 10UL+t ); len[ k ] = val_len( idx[ k ], 10UL+t );
+      ex[ k ] = (int)( idx[ k ]%5UL==0UL ); slot[ k ] = 200UL+t;
+      tot += sizeof(fd_accdb_disk_meta_t)+len[ k ];
+    }
+    ulong o = fd_accdb_snapshot_reserve_write( race_accdb[ t ], tot, 0UL );
+    uchar * buf = malloc( tot );
+    ulong bo = 0UL;
+    for( ulong k=0UL; k<cnt; k++ ) {
+      fd_accdb_disk_meta_t h;
+      fd_memcpy( h.pubkey, pks[ k ], 32UL );
+      h.size       = FD_ACCDB_DISK_SIZE( len[ k ], ex[ k ] );
+      h.generation = FD_ACCDB_DISK_GEN_SNAP( slot[ k ] );
+      h.lamports   = lam[ k ];
+      fd_memset( h.owner, (int)( idx[ k ]&0xff ), 32UL );
+      fd_memcpy( buf+bo, &h, sizeof(h) );
+      for( ulong b=0UL; b<len[ k ]; b++ ) buf[ bo+sizeof(h)+b ] = val_byte( idx[ k ], 10UL+t, b );
+      off[ k ] = o+bo;
+      bo += sizeof(h)+len[ k ];
+    }
+    FD_TEST( pwrite( race_fd, buf, bo, (long)o )==(long)bo );
+    free( buf );
+    ulong ign, rep, lod, repl, ignl;
+    FD_TEST( !fd_accdb_snapshot_write_batch( race_accdb[ t ], incr_fork, cnt, pks, slot, lam, len, ex, off, &ign, &rep, &lod, &repl, &ignl, res ) );
+    for( ulong k=0UL; k<cnt; k++ ) { race_cnt[ t ][ res[ k ] & 3U ]++; race_lam_in[ t ] += lam[ k ]; }
+    race_lam[ t ][ 0 ] += repl;
+    race_lam[ t ][ 1 ] += ignl;
+  }
+  return NULL;
+}
+
+static void
+test_incr_race( int lowmem ) {
+  ulong n = 6000UL;
+  fd_memset( race_cnt, 0, sizeof(race_cnt) ); fd_memset( race_lam, 0, sizeof(race_lam) ); fd_memset( race_lam_in, 0, sizeof(race_lam_in) );
+  race_go = 0UL; incr_bg_stop = 0UL;
+  g_joiner_cnt = RACE_T+1UL;
+  race_accdb[ 0 ] = setup( &race_fd, 8UL*n, lowmem ? 4UL*n : 0UL );   /* R holds the incremental's versions */
+  g_joiner_cnt = 1UL;
+  FD_TEST( !!g_shmem->loc_bkt_cnt==!!lowmem );
+  race_n = n;
+  for( ulong t=1UL; t<RACE_T; t++ ) {
+    void * lmem = aligned_alloc( fd_accdb_align(), fd_accdb_footprint( 64UL, 1 ) );
+    race_accdb[ t ] = fd_accdb_join( fd_accdb_new( lmem, g_shmem, race_fd, 0UL, NULL, NULL, 0UL, 0 ) );
+    FD_TEST( race_accdb[ t ] );
+  }
+  fd_accdb_t * accdb = race_accdb[ 0 ];
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, SENTINEL );
+
+  /* Full load: every key at slot 100 */
+  fd_accdb_snapshot_load_begin( accdb );
+  ulong lam_full = 0UL;
+  for( ulong i0=0UL; i0<n; i0+=8UL ) {
+    ulong idx[ 8 ], slot[ 8 ], v[ 8 ], cnt=0UL;
+    uchar res[ 8 ];
+    for( ulong i=i0; i<fd_ulong_min( n, i0+8UL ); i++ ) { idx[ cnt ] = i; slot[ cnt ] = 100UL; v[ cnt ] = 0UL; lam_full += val_lamports( i, 0UL ); cnt++; }
+    FD_TEST( !snap_write( accdb, race_fd, SENTINEL, cnt, idx, slot, v, res ) );
+  }
+  fd_accdb_snapshot_load_end( accdb );
+
+  /* Incremental, raced, with the accdb tile running */
+  incr_fork = fd_accdb_attach_child( accdb, root );
+  void * bmem = aligned_alloc( fd_accdb_align(), fd_accdb_footprint( 64UL, 1 ) );
+  incr_bg_accdb = fd_accdb_join( fd_accdb_new( bmem, g_shmem, race_fd, 0UL, NULL, NULL, 0UL, 1 ) );
+  FD_TEST( incr_bg_accdb );
+  fd_accdb_snapshot_load_begin( accdb );
+  pthread_t bt;
+  FD_TEST( !pthread_create( &bt, NULL, incr_bg_thread, NULL ) );
+  pthread_t th[ RACE_T ];
+  for( ulong t=0UL; t<RACE_T; t++ ) FD_TEST( !pthread_create( &th[ t ], NULL, incr_thread, (void *)t ) );
+  race_go = 1UL;
+  for( ulong t=0UL; t<RACE_T; t++ ) FD_TEST( !pthread_join( th[ t ], NULL ) );
+  incr_bg_stop = 1UL;
+  FD_TEST( !pthread_join( bt, NULL ) );
+  fd_accdb_snapshot_load_end( accdb );
+
+  ulong tot[ 4 ] = {0}; ulong repl = 0UL, ignl = 0UL, recs = 0UL, lam_all = 0UL, lam_win = 0UL;
+  for( ulong t=0UL; t<RACE_T; t++ ) {
+    for( ulong r=0UL; r<4UL; r++ ) { tot[ r ] += race_cnt[ t ][ r ]; recs += race_cnt[ t ][ r ]; }
+    repl += race_lam[ t ][ 0 ]; ignl += race_lam[ t ][ 1 ]; lam_all += race_lam_in[ t ];
+  }
+  for( ulong i=0UL; i<n; i++ ) lam_win += val_lamports( i, 10UL+RACE_T-1UL );
+  FD_LOG_NOTICE(( "incr race (lowmem %d): records %lu cross %lu replaced %lu ignored %lu loaded %lu",
+                  lowmem, recs, tot[ FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS ], tot[ FD_ACCDB_SNAPSHOT_WRITE_REPLACED ],
+                  tot[ FD_ACCDB_SNAPSHOT_WRITE_IGNORED ], tot[ FD_ACCDB_SNAPSHOT_WRITE_LOADED ] ));
+  FD_TEST( tot[ FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS ]==n );   /* one fork version per key, prepended once */
+  FD_TEST( !tot[ FD_ACCDB_SNAPSHOT_WRITE_LOADED ] );
+  FD_TEST( repl+ignl==lam_all-lam_win+lam_full );                /* every losing version counted once */
+
+  fd_accdb_advance_root( accdb, incr_fork );
+  bg( accdb );
+  for( ulong i=0UL; i<n; i++ ) {
+    check_acct( accdb, incr_fork, i, 10UL+RACE_T-1UL );
+    if( !(i&255UL) ) bg( accdb );
+  }
+  for( ulong t=1UL; t<RACE_T; t++ ) free( race_accdb[ t ] );
+  free( incr_bg_accdb );
+  teardown( race_accdb[ 0 ], race_fd );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -434,6 +616,8 @@ main( int     argc,
   test_churn();
   test_snapshot();
   test_snapshot_race();
+  test_incr_race( 1 );
+  test_incr_race( 0 );
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();
   return 0;

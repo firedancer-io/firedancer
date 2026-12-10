@@ -167,11 +167,20 @@ fd_accdb_loc_key_from_hash( fd_accdb_loc_t const * loc,
   return k;
 }
 
+/* fd_accdb_loc_hash returns pubkey's hash (nonzero), from which
+   fd_accdb_loc_key_from_hash rebuilds its key. */
+
+FD_FN_PURE static inline ulong
+fd_accdb_loc_hash( fd_accdb_loc_t const * loc,
+                   uchar const            pubkey[ 32 ] ) {
+  ulong h = fd_hash32( pubkey, loc->seed );
+  return fd_ulong_if( !!h, h, 1UL );
+}
+
 FD_FN_PURE static inline fd_accdb_loc_key_t
 fd_accdb_loc_key( fd_accdb_loc_t const * loc,
                   uchar const            pubkey[ 32 ] ) {
-  ulong h = fd_hash32( pubkey, loc->seed );
-  return fd_accdb_loc_key_from_hash( loc, fd_ulong_if( !!h, h, 1UL ) );
+  return fd_accdb_loc_key_from_hash( loc, fd_accdb_loc_hash( loc, pubkey ) );
 }
 
 /* Slot word accessors */
@@ -453,7 +462,12 @@ fd_accdb_loc_find_off( fd_accdb_loc_t const * loc,
 }
 
 /* Slot index <-> address (a cache line remembers its version's slot
-   by index). */
+   by index).  Indices are below fd_accdb_loc_slot_cnt. */
+
+FD_FN_PURE static inline ulong
+fd_accdb_loc_slot_cnt( fd_accdb_loc_t const * loc ) {
+  return loc->bkt_cnt*FD_ACCDB_LOC_BKT_WORDS;
+}
 
 static inline uint
 fd_accdb_loc_slot_idx( fd_accdb_loc_t const * loc,
@@ -465,6 +479,28 @@ static inline ulong *
 fd_accdb_loc_slot_at( fd_accdb_loc_t const * loc,
                       uint                   idx ) {
   return loc->bkt + idx;
+}
+
+/* fd_accdb_loc_find_dirty returns key's slot if it is DIRTY naming
+   cache line cidx, or NULL.  hint (the line's slot_idx: may be stale
+   or UINT_MAX) is tried first. */
+
+static inline ulong *
+fd_accdb_loc_find_dirty( fd_accdb_loc_t const * loc,
+                         fd_accdb_loc_key_t     key,
+                         uint                   cidx,
+                         uint                   hint ) {
+  ulong mask = FD_ACCDB_LOC_TAG_FIELD | FD_ACCDB_LOC_DIRTY_BIT | FD_ACCDB_LOC_OFF_MASK;
+  ulong want = ( key.tag<<FD_ACCDB_LOC_TAG_SHIFT ) | FD_ACCDB_LOC_DIRTY_BIT | (ulong)cidx;
+  if( FD_LIKELY( (ulong)hint<fd_accdb_loc_slot_cnt( loc ) ) ) {
+    ulong * s = fd_accdb_loc_slot_at( loc, hint );
+    if( FD_LIKELY( ( FD_VOLATILE_CONST( *s ) & mask )==want ) ) return s;
+  }
+  fd_accdb_loc_iter_t it[1];
+  for( ulong * s=fd_accdb_loc_iter_init( loc, key, it ); s; s=fd_accdb_loc_iter_next( loc, it ) ) {
+    if( ( FD_VOLATILE_CONST( *s ) & mask )==want ) return s;
+  }
+  return NULL;
 }
 
 FD_PROTOTYPES_END
