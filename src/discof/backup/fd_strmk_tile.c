@@ -103,6 +103,7 @@ typedef struct strmk_stream strmk_stream_t;
 
 struct fd_strmk {
   int   open;       /* a stream is being written */
+  int   skip;       /* too far behind replay, transactions are skipped */
   uint  next;       /* the pool file the next stream goes in */
   uint  stream_max; /* pool files */
 
@@ -112,6 +113,9 @@ struct fd_strmk {
   fd_wksp_t * in_mem;
   ulong       in_chunk0;
   ulong       in_wmark;
+
+  fd_frag_meta_t const * in_mcache;
+  ulong                  in_caught; /* where the tile last had nothing left to read */
 
   struct {
     int   sob;
@@ -566,6 +570,11 @@ strmk_alut_keys( fd_strmk_t *                   ctx,
 static void
 strmk_store_txn( fd_strmk_t *               ctx,
                  fd_strmk_txn_msg_t const * msg ) {
+  if( FD_UNLIKELY( ctx->skip ) ) {
+    ctx->dropped_slot = fd_ulong_max( ctx->dropped_slot, msg->slot );
+    return;
+  }
+
   /* While this node's own snapshots load, a lookup table may not be
      there yet and the keys picked from it are missed. */
   if( FD_UNLIKELY( fd_accdb_snapshot_still_loading( ctx->accdb ) ) ) {
@@ -659,7 +668,7 @@ strmk_stream_start( fd_strmk_t *                   ctx,
   /* A key the store lost above the snapshot slot would be read at a
      later block, with a later value.  This snapshot gets no stream. */
   ulong lost_slot = fd_ulong_max( ctx->pruned_slot, ctx->dropped_slot );
-  if( FD_UNLIKELY( lost_slot>msg->slot ) ) {
+  if( FD_UNLIKELY( lost_slot>msg->slot || ctx->skip ) ) {
     FD_LOG_WARNING(( "no fast boot stream at slot %lu: keys up to slot %lu were lost", msg->slot, lost_slot ));
     return;
   }
@@ -725,9 +734,21 @@ returnable_frag( fd_strmk_t *        ctx,
                  ulong               tsorig,
                  ulong               tspub,
                  fd_stem_context_t * stem ) {
-  (void)in_idx; (void)seq; (void)ctl; (void)tsorig; (void)tspub;
+  (void)in_idx; (void)ctl; (void)tsorig; (void)tspub;
   FD_CHECK_CRIT( chunk>=ctx->in_chunk0 && chunk<=ctx->in_wmark, "input frag is out-of-bounds" );
   void const * msg = fd_chunk_to_laddr_const( ctx->in_mem, chunk );
+
+  /* Too far behind replay: give up the stream and skip ahead. */
+  ulong replay_seq = fd_mcache_seq_query( fd_mcache_seq_laddr_const( ctx->in_mcache ) );
+  long  lag        = fd_seq_diff( replay_seq, ctx->in_caught );
+  if( fd_seq_diff( replay_seq, seq )<=1L ) {
+    ctx->skip      = 0;
+    ctx->in_caught = seq;
+  } else if( FD_UNLIKELY( lag>(long)( fd_mcache_depth( ctx->in_mcache )/2UL ) && !ctx->skip ) ) {
+    FD_LOG_WARNING(( "%ld messages behind replay, skipping ahead", lag ));
+    strmk_stream_close( ctx, stem );
+    ctx->skip = 1;
+  }
 
   switch( sig ) {
   case REPLAY_SIG_STREAM_TXN:
@@ -873,6 +894,8 @@ unprivileged_init( fd_topo_t const *      topo,
   FD_TEST( ctx->in_mem );
   ctx->in_chunk0 = fd_dcache_compact_chunk0( ctx->in_mem, in_link->dcache );
   ctx->in_wmark  = fd_dcache_compact_wmark ( ctx->in_mem, in_link->dcache, in_link->mtu );
+  ctx->in_mcache = in_link->mcache;
+  ctx->in_caught = fd_mcache_seq_query( fd_mcache_seq_laddr_const( ctx->in_mcache ) );
 
   /* The tile gives banks back to replay on strmk_replay and tells the
      file server about stream files on strmk_out. */
