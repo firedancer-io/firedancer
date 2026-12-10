@@ -59,14 +59,14 @@ fd_accdb_shmem_footprint( ulong max_accounts,
                           ulong max_account_writes_per_slot,
                           ulong partition_cnt,
                           ulong cache_footprint,
-                          ulong cache_min_reserved,
+                          ulong acquire_acct_max,
                           ulong joiner_cnt,
                           ulong max_incremental_accounts ) {
   if( FD_UNLIKELY( !max_accounts    ) ) return 0UL;
   if( FD_UNLIKELY( !max_live_slots  ) ) return 0UL;
   if( FD_UNLIKELY( !max_account_writes_per_slot) ) return 0UL;
   if( FD_UNLIKELY( !partition_cnt   ) ) return 0UL;
-  if( FD_UNLIKELY( !cache_min_reserved ) ) return 0UL;
+  if( FD_UNLIKELY( !acquire_acct_max ) ) return 0UL;
   /* Partition indices are packed into 13 bits of accdb_offset_t
      (bits 63..51), so partition_cnt==8192 uses indices 0..8191, the
      full 13-bit range.  The initial write-head sentinel encodes its
@@ -96,7 +96,7 @@ fd_accdb_shmem_footprint( ulong max_accounts,
 
   if( FD_UNLIKELY( !cache_footprint ) ) return 0UL;
   ulong cache_class_max[ FD_ACCDB_CACHE_CLASS_CNT ];
-  if( FD_UNLIKELY( !fd_accdb_cache_class_cnt( cache_footprint, cache_min_reserved, cache_class_max ) ) ) return 0UL;
+  if( FD_UNLIKELY( !fd_accdb_cache_class_cnt( cache_footprint, acquire_acct_max, cache_class_max ) ) ) return 0UL;
 
   if( FD_UNLIKELY( max_incremental_accounts>UINT_MAX ) ) return 0UL;
   ulong delta_chain_cnt = fd_ulong_pow2_up( (max_incremental_accounts>>1) + (max_incremental_accounts&1UL) );
@@ -130,7 +130,7 @@ fd_accdb_shmem_new( void * shmem,
                     ulong  partition_cnt,
                     ulong  partition_sz,
                     ulong  cache_footprint,
-                    ulong  cache_min_reserved,
+                    ulong  acquire_acct_max,
                     int    bundle_enabled,
                     ulong  seed,
                     ulong  joiner_cnt,
@@ -250,13 +250,13 @@ fd_accdb_shmem_new( void * shmem,
     return NULL;
   }
 
-  if( FD_UNLIKELY( !cache_min_reserved ) ) {
-    FD_LOG_WARNING(( "cache_min_reserved must be non-zero" ));
+  if( FD_UNLIKELY( !acquire_acct_max ) ) {
+    FD_LOG_WARNING(( "acquire_acct_max must be non-zero" ));
     return NULL;
   }
 
   ulong cache_class_max[ FD_ACCDB_CACHE_CLASS_CNT ];
-  if( FD_UNLIKELY( !fd_accdb_cache_class_cnt( cache_footprint, cache_min_reserved, cache_class_max ) ) ) {
+  if( FD_UNLIKELY( !fd_accdb_cache_class_cnt( cache_footprint, acquire_acct_max, cache_class_max ) ) ) {
     FD_LOG_WARNING(( "invalid cache_footprint" ));
     return NULL;
   }
@@ -351,7 +351,7 @@ fd_accdb_shmem_new( void * shmem,
 
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
     ulong max_c       = cache_class_max[ c ];
-    ulong floor_c     = fd_ulong_min( fd_accdb_cache_class_min_reserved( cache_min_reserved, c ), max_c );
+    ulong floor_c     = fd_ulong_min( fd_accdb_cache_class_min_reserved( acquire_acct_max, c ), max_c );
     ulong headroom    = ( max_c>floor_c ) ? ( max_c - floor_c ) : 0UL;
     ulong cap         = fd_ulong_min( 8192UL, (64UL<<20) / fd_accdb_cache_slot_sz[ c ] );
     ulong burst_floor = fd_ulong_min( 512UL, headroom/2UL );
@@ -378,7 +378,7 @@ fd_accdb_shmem_new( void * shmem,
   accdb->max_accounts     = max_accounts;
   accdb->chunk_max        = chunk_max;
   accdb->joiner_cnt_max   = joiner_cnt;
-  accdb->cache_min_reserved = cache_min_reserved;
+  accdb->acquire_acct_max = acquire_acct_max;
   accdb->partition_cnt    = partition_cnt;
   accdb->partition_sz     = partition_sz;
   accdb->partition_max    = 0UL;

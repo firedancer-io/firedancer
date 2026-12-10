@@ -357,12 +357,12 @@ test_env_create( test_env_t * env, fd_wksp_t * wksp ) {
   ulong const accdb_partition_cnt  = 8UL;
   ulong const accdb_partition_sz   = 1UL<<26UL; /* 64 MiB */
   ulong const accdb_cache_footprint   = 336UL<<20UL; /* 336 MiB, no evictions */
-  ulong const accdb_cache_min_reserved = 16UL;        /* fd_accdb_cache_min_reserved( 0 ) needs a >2 GiB cache */
+  ulong const accdb_acquire_acct_max  = 8UL;         /* fd_accdb_cache_acquire_acct_max( 0 ) needs a >2 GiB cache */
   ulong const accdb_joiner_cnt     = 1UL;
 
   ulong accdb_shmem_sz = fd_accdb_shmem_footprint( accdb_max_accounts, accdb_max_live_slots,
                                                    accdb_writes_per_slot, accdb_partition_cnt,
-                                                   accdb_cache_footprint, accdb_cache_min_reserved,
+                                                   accdb_cache_footprint, accdb_acquire_acct_max,
                                                    accdb_joiner_cnt, 0UL );
   ulong accdb_join_sz  = fd_accdb_footprint( accdb_max_live_slots, 1 );
 
@@ -377,7 +377,7 @@ test_env_create( test_env_t * env, fd_wksp_t * wksp ) {
   fd_accdb_shmem_t * shmem = fd_accdb_shmem_join(
       fd_accdb_shmem_new( env->accdb_shmem, accdb_max_accounts, accdb_max_live_slots,
                           accdb_writes_per_slot, accdb_partition_cnt, accdb_partition_sz,
-                          accdb_cache_footprint, accdb_cache_min_reserved, 0, 42UL, accdb_joiner_cnt, 0UL ) );
+                          accdb_cache_footprint, accdb_acquire_acct_max, 0, 42UL, accdb_joiner_cnt, 0UL ) );
   FD_TEST( shmem );
   env->accdb = fd_accdb_join( fd_accdb_new( env->accdb_join, shmem, env->accdb_fd, 0UL, NULL, NULL, 0UL, 1 ) );
   FD_TEST( env->accdb );

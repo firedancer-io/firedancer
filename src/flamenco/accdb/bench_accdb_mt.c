@@ -65,7 +65,7 @@ static uchar dummy_owner[ 32 ] = { 0xEE };
 #define BENCH_MAX_LIVE_SLOTS    (64UL)
 #define BENCH_PARTITION_CNT     (8192UL)
 #define BENCH_PARTITION_SZ      (1UL<<30UL)
-#define BENCH_MIN_RESERVED      (2UL*BENCH_MAX_ACCTS_PER_TXN)
+#define BENCH_ACQUIRE_ACCT_MAX  (BENCH_MAX_ACCTS_PER_TXN)
 
 /* Transaction archetype: ro_cnt read-only and rw_cnt writable
    accounts, picked with frequency weight (parts per 10000), reverted
@@ -316,13 +316,13 @@ main( int     argc,
   ulong max_accounts = 2UL*g_accounts;
   ulong writes       = g_accounts+4096UL;
   ulong shmem_fp     = fd_accdb_shmem_footprint( max_accounts, BENCH_MAX_LIVE_SLOTS, writes, BENCH_PARTITION_CNT,
-                                                 cache_fp, BENCH_MIN_RESERVED, joiner_cnt, 0UL );
+                                                 cache_fp, BENCH_ACQUIRE_ACCT_MAX, joiner_cnt, 0UL );
   FD_TEST( shmem_fp );
   void * shmem_mem = mmap( NULL, shmem_fp, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE, -1, 0 );
   FD_TEST( shmem_mem!=MAP_FAILED );
   fd_accdb_shmem_t * shmem = fd_accdb_shmem_join(
       fd_accdb_shmem_new( shmem_mem, max_accounts, BENCH_MAX_LIVE_SLOTS, writes, BENCH_PARTITION_CNT,
-                          BENCH_PARTITION_SZ, cache_fp, BENCH_MIN_RESERVED, 0, 42UL, joiner_cnt, 0UL ) );
+                          BENCH_PARTITION_SZ, cache_fp, BENCH_ACQUIRE_ACCT_MAX, 0, 42UL, joiner_cnt, 0UL ) );
   FD_TEST( shmem );
 
   /* One join per worker, plus the background join (compaction). */
