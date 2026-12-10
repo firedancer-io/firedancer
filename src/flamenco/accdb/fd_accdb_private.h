@@ -642,6 +642,7 @@ struct fd_accdb_shmem_private {
   ulong acc_max;        /* acc_pool capacity (R) */
   ulong loc_bkt_cnt;    /* location table buckets, 0 if L is off */
   ulong loc_off;        /* location table, from shmem base */
+  ulong loc_hint_off;   /* 2 uints per acc_pool element: L slot index found by an incremental load (UINT_MAX none) and that record's size; 0 if L is off */
   ulong chunk_max;
 
   /* Hard upper bound on concurrent joiners, set at construction.
@@ -815,6 +816,15 @@ fd_accdb_shmem_cache_alloc_reset( fd_accdb_shmem_t * shmem ) {
 }
 
 FD_PROTOTYPES_BEGIN
+
+/* fd_accdb_shmem_loc points loc at shmem's location table (disabled,
+   bkt_cnt 0, if shmem has none). */
+
+static inline fd_accdb_loc_t *
+fd_accdb_shmem_loc( fd_accdb_shmem_t const * shmem,
+                    fd_accdb_loc_t *         loc ) {
+  return fd_accdb_loc_init( loc, (uchar *)shmem + shmem->loc_off, shmem->loc_bkt_cnt, shmem->seed+3UL );
+}
 
 /* fd_accdb_set_preevict_interval sets the minimum ticks between this
    join's background pre-eviction watermark scans (default ~100000; 0

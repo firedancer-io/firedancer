@@ -56,6 +56,9 @@
    up to FD_RUNTIME_ACC_SZ_MAX. */
 #define FD_SNAPIN_WRITE_FLUSH_SZ    (2UL<<20)
 
+/* Pubkeys per fd_accdb_snapshot_readahead call (stack bound) */
+#define FD_SNAPIN_RA_MAX            (1024UL)
+
 FD_STATIC_ASSERT( FD_SNAPIN_WRITE_BUF_SZ%FD_SNAPIN_DIRECT_ALIGN==0UL, write_buf_align );
 
 /* Raw state values exported by the metrics (states= enums) */
@@ -1484,6 +1487,22 @@ writer_flush( fd_snapin_tile_t * ctx ) {
   ushort                      stake_fork = FD_VOLATILE_CONST( ctx->shmem->stake_fork );
   fd_snapin_account_batch_t * batch      = &ctx->writer.batch;
   ulong                       tile_idx   = ctx->tile_idx;
+
+  /* Start the index's disk reads for the whole flush at once (an
+     incremental load with a location table reads each key's earlier
+     record header), so they overlap the batches below */
+  if( FD_UNLIKELY( !ctx->full ) ) {
+    ulong off = 0UL;
+    for( ulong b=0UL; b<batch->cnt; b+=FD_SNAPIN_RA_MAX ) {
+      uchar const * ra[ FD_SNAPIN_RA_MAX ];
+      ulong         n = fd_ulong_min( FD_SNAPIN_RA_MAX, batch->cnt-b );
+      for( ulong i=0UL; i<n; i++ ) {
+        ra[ i ] = ctx->writer.buf+off;
+        off    += sizeof(fd_accdb_disk_meta_t)+(ulong)batch->data_lens[ b+i ];
+      }
+      fd_accdb_snapshot_readahead( ctx->accdb, fork_id, n, ra );
+    }
+  }
 
   uchar const * pubkeys[ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
   ulong slots          [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
