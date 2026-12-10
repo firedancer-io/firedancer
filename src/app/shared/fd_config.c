@@ -413,6 +413,7 @@ fd_config_fill( fd_config_t * config,
   if( config->tiles.bundle.block_engine.url[ 0 ] ) {
     if(      FD_UNLIKELY( !config->tiles.bundle.block_engine.protocol[ 0 ]                ) ) FD_LOG_ERR(( "[tiles.bundle.block_engine.url] requires [tiles.bundle.block_engine.protocol]" ));
     else if( FD_LIKELY( !strcmp( config->tiles.bundle.block_engine.protocol, "harmonic" ) ) ) config->tiles.bundle.block_engine.protocol_enum = FD_BUNDLE_PROTOCOL_HARMONIC;
+    else if( FD_LIKELY( !strcmp( config->tiles.bundle.block_engine.protocol, "bam"      ) ) ) config->tiles.bundle.block_engine.protocol_enum = FD_BUNDLE_PROTOCOL_BAM;
     else FD_LOG_ERR(( "[tiles.bundle.block_engine.protocol] \"%s\" not recognized", config->tiles.bundle.block_engine.protocol ));
   } else if( FD_UNLIKELY( config->tiles.bundle.block_engine.protocol[ 0 ] ) ) {
     FD_LOG_ERR(( "[tiles.bundle.block_engine.protocol] requires [tiles.bundle.block_engine.url]" ));

@@ -17,3 +17,6 @@ publish, and auth helpers (`fd_bundle_tile_private.h`,
   (strategy selection, leader window notices, block streaming, shred
   receiver discovery) and Harmonic relayer client (TPU configs +
   packet stream).
+- **BAM** (`fd_bundle_bam.c`): bidirectional gRPC scheduler stream
+  with challenge-response auth, heartbeats, builder config/TPU/shred
+  discovery, and per-batch execution result feedback.

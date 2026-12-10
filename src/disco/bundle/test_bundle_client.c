@@ -1,4 +1,6 @@
 #include "test_bundle_common.c"
+#include "../pack/fd_pack.h"
+#include "../../flamenco/runtime/fd_runtime_err.h"
 #include "../../ballet/base58/fd_base58.h"
 #include "../../ballet/pb/fd_pb_encode.h"
 #include "../../util/tmpl/fd_unit_test.c"
@@ -1482,6 +1484,351 @@ FD_UNIT_TEST( relayer_client_session ) {
   state->relayer = NULL;
   test_bundle_env_destroy( env );
 }
+
+FD_UNIT_TEST( bam_client_session ) {
+  test_bundle_env_t env[1];
+  test_bundle_env_create( env, wksp );
+  test_bundle_env_init_results( env, wksp );
+  fd_bundle_tile_t * state = env->state;
+
+  fd_bam_client_t bam[1];
+  fd_memset( bam, 0, sizeof(bam) );
+  int srv_sock = -1;
+  test_mock_grpc_init( state, &bam->grpc, &fd_bam_client_grpc_callbacks, bam, &srv_sock );
+  state->bam = bam;
+
+  /* 1. Login cutoff blocks reconnect when within 40 slots of leader */
+  int saved_fd = bam->grpc.sock.fd;
+  bam->grpc.sock.fd = -1;
+  bam->grpc.sock.connected = 0;
+  state->reset_slot       = 100UL;
+  state->next_leader_slot = 120UL;
+  FD_TEST( fd_bam_client_next_deadline( bam, g_clock )==g_clock+(long)4e8 );
+  bam->grpc.sock.fd = saved_fd;
+  bam->grpc.sock.connected = 1;
+  state->next_leader_slot = ULONG_MAX;
+
+  /* 2. GetAuthChallenge -> reject 8B challenge (32B total collides with shred), then accept valid challenge */
+  int charge_busy = 0;
+  fd_bam_client_step( bam, &charge_busy );
+  FD_TEST( bam->challenge_wait );
+  uchar msg[ 256 ];
+  fd_pb_encoder_t enc[1]; fd_pb_encoder_init( enc, msg, sizeof(msg) );
+  FD_TEST( fd_pb_push_cstr( enc, 1U, "12345678" ) );
+  fd_bam_client_grpc_callbacks.rx_msg( bam, msg, fd_pb_encoder_out_sz( enc ), FD_BUNDLE_CLIENT_REQ_Bam_GetAuthChallenge );
+  FD_TEST( !bam->challenge[ 0 ] );
+  bam->grpc.sock.backoff_until = 0L;
+
+  fd_pb_encoder_init( enc, msg, sizeof(msg) );
+  FD_TEST( fd_pb_push_cstr( enc, 1U, "test-challenge-123" ) );
+  fd_bam_client_grpc_callbacks.rx_msg( bam, msg, fd_pb_encoder_out_sz( enc ), FD_BUNDLE_CLIENT_REQ_Bam_GetAuthChallenge );
+  FD_TEST( !strcmp( bam->challenge, "test-challenge-123" ) );
+  bam->challenge_wait = 0;
+
+  /* Fake stream open directly (avoids needing a live sign tile in unit test) */
+  bam->stream = fd_grpc_client_stream_acquire( bam->grpc.grpc_client, FD_BUNDLE_CLIENT_REQ_Bam_InitSchedulerStream );
+  FD_TEST( bam->stream );
+  bam->heartbeat_rx   = g_clock;
+  bam->heartbeat_next = g_clock + (long)5e9;
+
+  /* 3. Receive BuilderHeartBeat + Ping; sending pong/heartbeat on the
+        open stream must still work even when peer max_concurrent_streams==1 */
+  fd_pb_encoder_init( enc, msg, sizeof(msg) );
+  FD_TEST( fd_pb_submsg_open( enc, 1U ) );
+  FD_TEST( fd_pb_submsg_open( enc, 1U ) ); FD_TEST( fd_pb_submsg_close( enc ) ); /* heart_beat */
+  FD_TEST( fd_pb_submsg_open( enc, 3U ) ); FD_TEST( fd_pb_push_uint32( enc, 1U, 42U ) ); FD_TEST( fd_pb_submsg_close( enc ) ); /* ping */
+  FD_TEST( fd_pb_submsg_close( enc ) );
+  fd_bam_client_grpc_callbacks.rx_msg( bam, msg, fd_pb_encoder_out_sz( enc ), FD_BUNDLE_CLIENT_REQ_Bam_InitSchedulerStream );
+  FD_TEST( bam->stream_accepted && bam->heartbeat_seen && bam->pong_pending && bam->pong_id==42U );
+  FD_TEST( fd_bundle_tile_cr_reserve( state )==0UL );
+
+  bam->grpc.grpc_client->conn->peer_settings.max_concurrent_streams = 1U;
+  bam->heartbeat_next = g_clock + (long)2e8;
+  FD_TEST( fd_grpc_client_request_is_blocked( bam->grpc.grpc_client ) );
+  FD_TEST( fd_bam_client_next_deadline( bam, g_clock )==bam->heartbeat_next );
+  fd_bam_client_step( bam, &charge_busy );
+  FD_TEST( !bam->pong_pending );
+  g_clock = bam->heartbeat_next;
+  bam->heartbeat_rx = g_clock;
+  fd_bam_client_step( bam, &charge_busy );
+  FD_TEST( bam->heartbeat_next>g_clock );
+  bam->grpc.grpc_client->conn->peer_settings.max_concurrent_streams = 100U;
+
+  /* 3b. Empty ConfigResponse must wait for the 1s retry timer */
+  bam->grpc.keepalive->interval = 0L;
+  fd_bam_client_step( bam, &charge_busy );
+  FD_TEST( bam->builder.wait && bam->builder.valid_until==g_clock+(long)1e9 );
+  fd_bam_client_grpc_callbacks.rx_msg( bam, "", 0UL, FD_BUNDLE_CLIENT_REQ_Bam_GetBuilderConfig );
+  fd_grpc_resp_hdrs_t ok_resp = { .h2_status = 200U, .grpc_status = FD_GRPC_STATUS_OK };
+  fd_bam_client_grpc_callbacks.rx_end( bam, FD_BUNDLE_CLIENT_REQ_Bam_GetBuilderConfig, &ok_resp );
+  FD_TEST( !bam->builder.avail && !bam->builder.wait );
+  fd_bam_client_step( bam, &charge_busy );
+  FD_TEST( !bam->builder.wait );
+  FD_TEST( fd_bam_client_next_deadline( bam, g_clock )==bam->builder.valid_until );
+  g_clock = bam->builder.valid_until;
+  bam->heartbeat_rx = g_clock;
+  fd_bam_client_step( bam, &charge_busy );
+  FD_TEST( bam->builder.wait );
+
+  /* 4. ConfigResponse sets builder + TPU + shred_socks -> CONNECTED */
+  fd_pb_encoder_init( enc, msg, sizeof(msg) );
+  FD_TEST( fd_pb_submsg_open( enc, 1U ) );
+  FD_TEST( fd_pb_push_cstr( enc, 1U, "11111111111111111111111111111112" ) );
+  FD_TEST( fd_pb_push_uint64( enc, 2U, 5UL ) );
+  FD_TEST( fd_pb_submsg_close( enc ) );
+  FD_TEST( fd_pb_submsg_open( enc, 2U ) );
+  FD_TEST( fd_pb_push_uint32( enc, 3U, 1U ) ); /* superseded by the TPU socket below */
+  FD_TEST( fd_pb_submsg_open( enc, 3U ) ); FD_TEST( fd_pb_push_cstr( enc, 1U, "10.1.2.3" ) ); FD_TEST( fd_pb_push_uint64( enc, 2U, 9000UL ) ); FD_TEST( fd_pb_submsg_close( enc ) );
+  FD_TEST( fd_pb_submsg_open( enc, 4U ) ); FD_TEST( fd_pb_push_cstr( enc, 1U, "10.1.2.4" ) ); FD_TEST( fd_pb_push_uint64( enc, 2U, 9001UL ) ); FD_TEST( fd_pb_submsg_close( enc ) );
+  FD_TEST( fd_pb_submsg_open( enc, 5U ) ); FD_TEST( fd_pb_push_cstr( enc, 1U, "10.1.2.5" ) ); FD_TEST( fd_pb_push_uint64( enc, 2U, 9002UL ) ); FD_TEST( fd_pb_submsg_close( enc ) );
+  FD_TEST( fd_pb_submsg_close( enc ) );
+  fd_bam_client_grpc_callbacks.rx_msg( bam, msg, fd_pb_encoder_out_sz( enc ), FD_BUNDLE_CLIENT_REQ_Bam_GetBuilderConfig );
+  FD_TEST( bam->builder.avail && bam->builder.commission==5U );
+  FD_TEST( bam->tpu.port==9000U && bam->tpu.fwd_port==9001U && bam->shreds.cnt==1UL && bam->shreds.port[ 0 ]==9002U );
+  FD_TEST( fd_bam_client_status( bam )==FD_BUNDLE_STATE_CONNECTED );
+  FD_TEST( fd_bundle_tile_cr_reserve( state )==state->stem->depths[ state->verify_out.idx ]/2UL );
+
+  /* 4b. Partial ConfigResponse without bam_config updates builder info
+         while preserving existing TPU and shred destinations. */
+  fd_pb_encoder_init( enc, msg, sizeof(msg) );
+  FD_TEST( fd_pb_submsg_open( enc, 1U ) );
+  FD_TEST( fd_pb_push_cstr( enc, 1U, "11111111111111111111111111111112" ) );
+  FD_TEST( fd_pb_push_uint64( enc, 2U, 7UL ) );
+  FD_TEST( fd_pb_submsg_close( enc ) );
+  fd_bam_client_grpc_callbacks.rx_msg( bam, msg, fd_pb_encoder_out_sz( enc ), FD_BUNDLE_CLIENT_REQ_Bam_GetBuilderConfig );
+  FD_TEST( bam->builder.avail && bam->builder.commission==7U );
+  FD_TEST( bam->tpu.port==9000U && bam->tpu.fwd_port==9001U && bam->shreds.cnt==1UL && bam->shreds.port[ 0 ]==9002U );
+
+  /* A wrong wire type on the last TPU/forward socket or any shred socket
+     rejects the config without replacing the advertised destinations. */
+  for( uint field=3U; field<=5U; field++ ) {
+    ulong decode_fail_cnt = state->metrics.decode_fail_cnt;
+    fd_pb_encoder_init( enc, msg, sizeof(msg) );
+    FD_TEST( fd_pb_submsg_open( enc, 2U ) );
+    FD_TEST( fd_pb_submsg_open( enc, field ) ); FD_TEST( fd_pb_submsg_close( enc ) );
+    FD_TEST( fd_pb_push_uint32( enc, field, 1U ) );
+    if( field==5U ) { FD_TEST( fd_pb_submsg_open( enc, field ) ); FD_TEST( fd_pb_submsg_close( enc ) ); }
+    FD_TEST( fd_pb_submsg_close( enc ) );
+    fd_bam_client_grpc_callbacks.rx_msg( bam, msg, fd_pb_encoder_out_sz( enc ), FD_BUNDLE_CLIENT_REQ_Bam_GetBuilderConfig );
+    FD_TEST( state->metrics.decode_fail_cnt==decode_fail_cnt+1UL );
+    FD_TEST( bam->tpu.port==9000U && bam->tpu.fwd_port==9001U && bam->shreds.cnt==1UL && bam->shreds.port[ 0 ]==9002U );
+  }
+
+  /* A present config with only a new TPU socket clears the shred list
+     but does not partially replace the TPU/forward pair. */
+  fd_pb_encoder_init( enc, msg, sizeof(msg) );
+  FD_TEST( fd_pb_submsg_open( enc, 2U ) );
+  FD_TEST( fd_pb_submsg_open( enc, 3U ) ); FD_TEST( fd_pb_push_cstr( enc, 1U, "10.1.2.6" ) ); FD_TEST( fd_pb_push_uint64( enc, 2U, 9003UL ) ); FD_TEST( fd_pb_submsg_close( enc ) );
+  FD_TEST( fd_pb_submsg_close( enc ) );
+  fd_bam_client_grpc_callbacks.rx_msg( bam, msg, fd_pb_encoder_out_sz( enc ), FD_BUNDLE_CLIENT_REQ_Bam_GetBuilderConfig );
+  FD_TEST( bam->tpu.port==9000U && bam->tpu.fwd_port==9001U && !bam->shreds.cnt );
+
+  /* 5. Receive 2-txn atomic batch + report execution results */
+  uchar tx0[ 16 ] = { 1, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
+  uchar tx1[ 16 ] = { 1, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01 };
+  fd_pb_encoder_init( enc, msg, sizeof(msg) );
+  FD_TEST( fd_pb_submsg_open( enc, 1U ) ); /* v0 */
+  FD_TEST( fd_pb_submsg_open( enc, 2U ) ); /* multiple_atomic_txn_batch */
+  FD_TEST( fd_pb_submsg_open( enc, 3U ) ); /* batches */
+  FD_TEST( fd_pb_push_uint32( enc, 1U, 77U ) ); /* seq_id */
+  FD_TEST( fd_pb_push_uint64( enc, 2U, 600UL ) ); /* max_schedule_slot */
+  for( int k=0; k<2; k++ ) {
+    FD_TEST( fd_pb_submsg_open( enc, 3U ) ); /* packets */
+    FD_TEST( fd_pb_push_bytes( enc, 1U, k ? tx1 : tx0, 16UL ) );
+    FD_TEST( fd_pb_submsg_open( enc, 2U ) ); /* meta */
+    FD_TEST( fd_pb_submsg_open( enc, 2U ) ); /* flags */
+    FD_TEST( fd_pb_push_bool( enc, 2U, 1 ) ); /* revert_on_error */
+    FD_TEST( fd_pb_submsg_close( enc ) );
+    FD_TEST( fd_pb_submsg_close( enc ) );
+    FD_TEST( fd_pb_submsg_close( enc ) );
+  }
+  FD_TEST( fd_pb_submsg_close( enc ) );
+  FD_TEST( fd_pb_submsg_close( enc ) );
+  FD_TEST( fd_pb_submsg_close( enc ) );
+  fd_bam_client_grpc_callbacks.rx_msg( bam, msg, fd_pb_encoder_out_sz( enc ), FD_BUNDLE_CLIENT_REQ_Bam_InitSchedulerStream );
+  FD_TEST( published_txn_cnt( env )==2UL );
+  FD_TEST( published_txn( env, 0UL, NULL )->block_engine.min_slot==0UL );
+  FD_TEST( published_txn( env, 0UL, NULL )->block_engine.max_slot==600UL );
+  FD_TEST( published_txn( env, 0UL, NULL )->block_engine.atomic==1U );
+
+  ulong id = published_txn( env, 0UL, NULL )->block_engine.bundle_id;
+  FD_TEST( id && id==published_txn( env, 1UL, NULL )->block_engine.bundle_id );
+  fd_bundle_result_t * result = &state->results[ id & (FD_BUNDLE_RESULT_MAX-1UL) ];
+  FD_TEST( result->bundle_id==id && result->seq==77UL );
+  fd_bundle_tile_txn_executed( state, id, 0U, FD_TXN_P_FLAGS_BUNDLE|FD_TXN_P_FLAGS_EXECUTE_SUCCESS, 100U );
+  FD_TEST( result->executed==1U && !bam->report_cnt );
+  fd_bundle_tile_txn_executed( state, id, 1U, FD_TXN_P_FLAGS_BUNDLE|FD_TXN_P_FLAGS_EXECUTE_SUCCESS, 200U );
+  FD_TEST( !result->bundle_id && bam->report_cnt==1UL );
+
+  /* 6. Heartbeat timeout sets defer_reset, next step resets */
+  g_clock += (long)6e9;
+  fd_bam_client_step( bam, &charge_busy );
+  FD_TEST( bam->grpc.defer_reset==1 );
+  fd_bam_client_step( bam, &charge_busy );
+  FD_TEST( bam->grpc.defer_reset==0 && bam->grpc.sock.fd==-1 );
+
+  FD_TEST( 0==close( srv_sock ) );
+  fd_wksp_free_laddr( bam->grpc.grpc_client_mem );
+  state->bam = NULL;
+  test_bundle_env_destroy( env );
+}
+
+static void
+test_bam_expect_report( fd_h2_rbuf_t * wire,
+                        uint           stream_id,
+                        ulong          seq,
+                        int            failed ) {
+  fd_h2_frame_hdr_t frame;
+  fd_grpc_hdr_t     hdr;
+  FD_TEST( fd_h2_rbuf_used_sz( wire )>=sizeof(frame)+sizeof(hdr) );
+  fd_h2_rbuf_pop_copy( wire, &frame, sizeof(frame) );
+  fd_h2_rbuf_pop_copy( wire, &hdr,   sizeof(hdr)   );
+  ulong msg_sz = fd_uint_bswap( hdr.msg_sz );
+  FD_TEST( frame.typlen==fd_h2_frame_typlen( FD_H2_FRAME_TYPE_DATA, sizeof(hdr)+msg_sz ) );
+  FD_TEST( fd_uint_bswap( frame.r_stream_id )==stream_id && !frame.flags && !hdr.compressed );
+  uchar msg[ 256 ];
+  FD_TEST( msg_sz<=sizeof(msg) && msg_sz<=fd_h2_rbuf_used_sz( wire ) );
+  fd_h2_rbuf_pop_copy( wire, msg, msg_sz );
+
+  fd_pb_inbuf_t in; fd_pb_inbuf_init( &in, msg, msg_sz );
+  ulong val;
+  FD_TEST( fd_bundle_pb_submsg( in, 1U, &in )==1 ); /* v0 */
+  FD_TEST( fd_bundle_pb_submsg( in, 3U, &in )==1 ); /* multiple_atomic_txn_batch_result */
+  FD_TEST( fd_bundle_pb_submsg( in, 1U, &in )==1 ); /* results */
+  FD_TEST( fd_bundle_pb_varint( in, 1U, &val )==1 && val==seq );
+  if( failed ) {
+    FD_TEST( fd_bundle_pb_submsg( in, 3U, &in  )==1 ); /* not_committed */
+    FD_TEST( fd_bundle_pb_submsg( in, 1U, &in  )==1 ); /* transaction_error */
+    FD_TEST( fd_bundle_pb_varint( in, 1U, &val )==1 && val==1UL ); /* index */
+    FD_TEST( fd_bundle_pb_varint( in, 2U, &val )==1 && val==2UL ); /* ACCOUNT_NOT_FOUND */
+  } else {
+    FD_TEST( fd_bundle_pb_submsg( in, 2U, &in  )==1 ); /* committed */
+    FD_TEST( fd_bundle_pb_submsg( in, 1U, &in  )==1 ); /* transaction_results */
+    FD_TEST( fd_bundle_pb_varint( in, 1U, &val )==1 && val==seq+7UL ); /* cus_consumed */
+    FD_TEST( fd_bundle_pb_varint( in, 4U, &val )==1 && val==1UL    ); /* execution_success */
+  }
+}
+
+FD_UNIT_TEST( bam_result_backpressure ) {
+  test_bundle_env_t env[1]; test_bundle_env_create( env, wksp );
+  test_bundle_env_init_results( env, wksp );
+  fd_bundle_tile_t * state = env->state;
+  fd_bam_client_t bam[1] = {0};
+  state->bam = bam;
+  test_mock_grpc_init( state, &bam->grpc, &fd_bam_client_grpc_callbacks, bam, &env->server_sock );
+  fd_grpc_client_t * grpc = bam->grpc.grpc_client;
+  bam->stream = fd_grpc_client_stream_acquire( grpc, FD_BUNDLE_CLIENT_REQ_Bam_InitSchedulerStream );
+  bam->heartbeat_rx   = g_clock;
+  bam->heartbeat_next = LONG_MAX;
+  bam->grpc.keepalive->interval = 0L;
+
+  /* A competing request can reject the send even though the TX path is ready. */
+  fd_grpc_h2_stream_t * other = fd_grpc_client_stream_acquire( grpc, FD_BUNDLE_CLIENT_REQ_Bam_GetBuilderConfig );
+  FD_TEST( !fd_grpc_client_stream_send_is_blocked( grpc ) );
+  fd_bundle_result_t res = { .seq=100UL, .txn_cnt=1U, .landed=1U, .cus={107U} };
+  state->next_step_deadline = LONG_MAX;
+  fd_bam_client_report( bam, &res );
+  FD_TEST( !state->next_step_deadline );
+  bam->pong_pending   = 1;
+  bam->pong_id        = 9U;
+  bam->leader_pending = 1;
+  *state->leader_state = (fd_pack_leader_state_t){ .slot = 600UL, .slot_start_ns = g_clock, .slot_end_ns = g_clock + (long)4e8, .tick = 1UL, .cus_remaining = 1000UL };
+  int busy = 0;
+  fd_bam_client_step( bam, &busy );
+  FD_TEST( !busy && bam->pong_pending && bam->leader_pending && bam->report_cnt==1UL && fd_h2_rbuf_is_empty( wire_rx( env ) ) );
+  FD_TEST( fd_grpc_client_stream_send_msg( grpc, other, (uchar const *)"", 0UL ) );
+  FD_TEST( !fd_bundle_grpc_flush( &bam->grpc ) );
+  FD_TEST( !fd_h2_rbuf_is_empty( wire_rx( env ) ) );
+  fd_bam_client_step( bam, &busy );
+  FD_TEST( busy && !bam->pong_pending && bam->leader_pending && !fd_h2_rbuf_is_empty( wire_rx( env ) ) );
+  fd_bam_client_step( bam, &busy );
+  FD_TEST( busy && !bam->leader_pending && !fd_h2_rbuf_is_empty( wire_rx( env ) ) );
+
+  /* gRPC takes ownership of the first report but cannot write it yet. */
+  bam->stream->s.tx_wnd = 0U;
+  grpc->conn->peer_settings.max_concurrent_streams = 1U;
+  FD_TEST( fd_grpc_client_request_is_blocked( grpc ) );
+  fd_bam_client_step( bam, &busy );
+  FD_TEST( !bam->report_cnt && fd_grpc_client_stream_send_is_blocked( grpc ) );
+  FD_TEST( fd_h2_rbuf_is_empty( wire_rx( env ) ) );
+  /* Blocked TX still observes the receive deadline of an outstanding request. */
+  other->has_rx_end_deadline   = 1;
+  other->rx_end_deadline_nanos = g_clock+1L;
+  FD_TEST( fd_bam_client_next_deadline( bam, g_clock )==other->rx_end_deadline_nanos );
+  other->has_rx_end_deadline = 0;
+
+  /* Reuse the source record, fill the queue across its wrap, and drop only the excess. */
+  for( ulong j=0UL; j<=FD_BUNDLE_BAM_REPORT_MAX; j++ ) {
+    res = (fd_bundle_result_t){ .seq=101UL+j, .txn_cnt=1U, .landed=1U, .cus={(uint)(108UL+j)} };
+    if( !j ) {
+      res.txn_cnt      = 2U;
+      res.landed       = 0U;
+      res.txn_err[ 0 ] = FD_RUNTIME_TXN_ERR_BUNDLE_PEER;
+      res.txn_err[ 1 ] = FD_RUNTIME_TXN_ERR_ACCOUNT_NOT_FOUND;
+    }
+    fd_bam_client_report( bam, &res );
+  }
+  fd_bam_client_step( bam, &busy );
+  FD_TEST( bam->report_cnt==FD_BUNDLE_BAM_REPORT_MAX && fd_h2_rbuf_is_empty( wire_rx( env ) ) );
+  FD_TEST( state->metrics.result_dropped[ FD_METRICS_ENUM_BUNDLE_RESULT_DROP_REASON_V_QUEUE_FULL_IDX ]==1UL );
+
+  /* Peer credit permits exactly one copy of every retained result, in order. */
+  uint stream_id = bam->stream->s.stream_id;
+  fd_h2_window_update_t update = {
+    .hdr       = { .typlen=fd_h2_frame_typlen( FD_H2_FRAME_TYPE_WINDOW_UPDATE, 4UL ), .r_stream_id=fd_uint_bswap( stream_id ) },
+    .increment = fd_uint_bswap( 65535U )
+  };
+  FD_TEST( (long)sizeof(update)==send( env->server_sock, &update, sizeof(update), 0 ) );
+  fd_bam_client_step( bam, &busy );
+  fd_h2_rbuf_t * wire = wire_rx( env );
+  test_bam_expect_report( wire, stream_id, 100UL, 0 );
+  test_bam_expect_report( wire, stream_id, 101UL, 1 );
+  FD_TEST( fd_h2_rbuf_is_empty( wire ) );
+  for( ulong j=1UL; j<FD_BUNDLE_BAM_REPORT_MAX; j++ ) {
+    fd_bam_client_step( bam, &busy );
+    wire = wire_rx( env );
+    test_bam_expect_report( wire, stream_id, 101UL+j, 0 );
+    FD_TEST( fd_h2_rbuf_is_empty( wire ) );
+  }
+  fd_bam_client_step( bam, &busy );
+  FD_TEST( !bam->report_cnt && fd_h2_rbuf_is_empty( wire_rx( env ) ) );
+
+  /* Reset counts ready and in-flight reports once and invalidates both. */
+  for( ulong j=0UL; j<FD_BUNDLE_BAM_REPORT_MAX; j++ ) {
+    res.seq = 400UL+j;
+    fd_bam_client_report( bam, &res );
+  }
+  fd_bundle_result_alloc( state, 41UL, 1UL )->seq = 901UL;
+  bam->grpc.defer_reset = 1;
+  fd_bam_client_report( bam, &res ); /* completed while the old stream was closing */
+  fd_bam_client_step( bam, &busy );
+  FD_TEST( !bam->report_cnt && !bam->stream );
+  FD_TEST( state->metrics.result_dropped[ FD_METRICS_ENUM_BUNDLE_RESULT_DROP_REASON_V_SESSION_RESET_IDX ]==FD_BUNDLE_BAM_REPORT_MAX+2UL );
+  fd_bam_client_reset( bam );
+  FD_TEST( state->metrics.result_dropped[ FD_METRICS_ENUM_BUNDLE_RESULT_DROP_REASON_V_SESSION_RESET_IDX ]==FD_BUNDLE_BAM_REPORT_MAX+2UL );
+
+  FD_TEST( 0==close( env->server_sock ) );
+  fd_wksp_free_laddr( bam->grpc.grpc_client_mem );
+  test_mock_grpc_init( state, &bam->grpc, &fd_bam_client_grpc_callbacks, bam, &env->server_sock );
+  bam->stream = fd_grpc_client_stream_acquire( bam->grpc.grpc_client, FD_BUNDLE_CLIENT_REQ_Bam_InitSchedulerStream );
+  bam->heartbeat_rx   = g_clock;
+  bam->heartbeat_next = LONG_MAX;
+  bam->grpc.keepalive->interval = 0L;
+  /* The next session can reuse the provider sequence, but not the old submission ID. */
+  fd_bundle_result_alloc( state, 42UL, 1UL )->seq = 901UL;
+  fd_bundle_tile_txn_executed( state, 41UL, 0U, FD_TXN_P_FLAGS_EXECUTE_SUCCESS,  10U );
+  fd_bundle_tile_txn_executed( state, 42UL, 0U, FD_TXN_P_FLAGS_EXECUTE_SUCCESS, 908U );
+  FD_TEST( bam->report_cnt==1UL );
+  fd_bam_client_step( bam, &busy );
+  wire = wire_rx( env );
+  test_bam_expect_report( wire, bam->stream->s.stream_id, 901UL, 0 );
+  FD_TEST( !bam->report_cnt && fd_h2_rbuf_is_empty( wire ) );
+
+  fd_bam_client_reset( bam );
+  fd_wksp_free_laddr( bam->grpc.grpc_client_mem );
+  test_bundle_env_destroy( env );
+}
+
 int
 main( int     argc,
       char ** argv ) {

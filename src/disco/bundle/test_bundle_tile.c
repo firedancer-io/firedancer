@@ -31,6 +31,87 @@ mock_replay_wksp_new( void ) {
 static fd_bundle_tile_t test_ctx[1];
 
 static void
+test_result_footprint( void ) {
+  fd_topo_tile_t tile = {0};
+  tile.bundle.buf_sz = 32768UL;
+  ulong grpc_sz    = fd_grpc_client_footprint( tile.bundle.buf_sz );
+  ulong results_sz = FD_BUNDLE_RESULT_MAX*sizeof(fd_bundle_result_t);
+  struct {
+    int   protocol; /* zero for Jito only */
+    ulong client_sz;
+    ulong transport_sz;
+    ulong results_sz;
+  } const cases[] = {
+    { 0,                           sizeof(fd_bundle_client_t),   grpc_sz, 0UL        },
+    { FD_BUNDLE_PROTOCOL_HARMONIC, sizeof(fd_harmonic_client_t), grpc_sz, 0UL        },
+    { FD_BUNDLE_PROTOCOL_BAM,      sizeof(fd_bam_client_t),      grpc_sz, results_sz },
+  };
+  for( ulong i=0UL; i<sizeof(cases)/sizeof(cases[0]); i++ ) {
+    tile.bundle.bundle_url_len        = !cases[ i ].protocol;
+    tile.bundle.block_engine_url_len  = !!cases[ i ].protocol;
+    tile.bundle.block_engine_protocol = cases[ i ].protocol;
+    ulong size = scratch_footprint( &tile );
+    ulong used = sizeof(fd_bundle_tile_t) + fd_adns_footprint( FD_BUNDLE_DNS_REQ_MAX ) +
+                 cases[ i ].client_sz + cases[ i ].transport_sz + cases[ i ].results_sz;
+    /* Apart from padding for adns, the client, transport, result ring
+       and end, there must be no additional scratch. */
+    FD_TEST( size>=used && size-used<5UL*scratch_align() );
+  }
+}
+
+static void
+test_execle_feedback( void ) {
+  fd_bundle_tile_t * ctx = test_ctx;
+  memset( ctx, 0, sizeof(fd_bundle_tile_t) );
+  ctx->results = calloc( FD_BUNDLE_RESULT_MAX, sizeof(fd_bundle_result_t) );
+  FD_TEST( ctx->results );
+
+  struct {
+    fd_txn_p_t              txn;
+    fd_microblock_trailer_t trailer;
+  } frag = {0};
+  ulong sz = sizeof(fd_txn_p_t) + sizeof(fd_microblock_trailer_t);
+  ctx->in[0].kind = IN_KIND_EXECLE_POH;
+  ctx->in[0].mem  = fd_type_pun( &frag );
+
+  ulong old_id = 1UL;
+  ulong new_id = old_id + FD_BUNDLE_RESULT_MAX;
+  fd_bundle_result_t * res = fd_bundle_result_alloc( ctx, old_id, 2UL );
+  FD_TEST( res==fd_bundle_result_alloc( ctx, new_id, 2UL ) );
+  FD_TEST( ctx->metrics.result_dropped[ FD_METRICS_ENUM_BUNDLE_RESULT_DROP_REASON_V_RING_OVERWRITE_IDX ]==1UL );
+  frag.txn.flags                         = FD_TXN_P_FLAGS_EXECUTE_SUCCESS;
+  frag.txn.execle_cu.actual_consumed_cus = 50U;
+  frag.trailer.bundle_id                 = old_id;
+  frag.trailer.bundle_txn_idx            = 1U;
+  during_frag( ctx, 0UL, 0UL, 0UL, 0UL, sz, 0UL );
+  after_frag( ctx, 0UL, 0UL, 0UL, sz, 0UL, 0UL, NULL );
+  FD_TEST( res->bundle_id==new_id && !res->executed );
+
+  /* Overrun: the stem discards the first fragment without calling after_frag. */
+  frag.trailer.bundle_id = new_id;
+  during_frag( ctx, 0UL, 0UL, 0UL, 0UL, sz, 0UL );
+  FD_TEST( !res->executed );
+  during_frag( ctx, 0UL, 0UL, 0UL, 0UL, sz-1UL, 0UL );
+  after_frag( ctx, 0UL, 0UL, 0UL, sz-1UL, 0UL, 0UL, NULL );
+  FD_TEST( !res->executed );
+
+  during_frag( ctx, 0UL, 0UL, 0UL, 0UL, sz, 0UL );
+  frag.trailer.bundle_id = 0UL;
+  after_frag( ctx, 0UL, 0UL, 0UL, sz, 0UL, 0UL, NULL );
+  FD_TEST( res->executed==2U && res->landed==2U && res->cus[1]==50U );
+  frag.trailer.bundle_txn_idx = 0U;
+  during_frag( ctx, 0UL, 0UL, 0UL, 0UL, sz, 0UL );
+  after_frag( ctx, 0UL, 0UL, 0UL, sz, 0UL, 0UL, NULL );
+  FD_TEST( res->executed==2U );
+
+  fd_bundle_results_reset( ctx );
+  FD_TEST( !res->bundle_id );
+  FD_TEST( ctx->metrics.result_dropped[ FD_METRICS_ENUM_BUNDLE_RESULT_DROP_REASON_V_SESSION_RESET_IDX ]==1UL );
+  free( ctx->results );
+  ctx->results = NULL;
+}
+
+static void
 inject_replay_frag( fd_bundle_tile_t * ctx,
                     ulong              in_idx,
                     ulong              chunk,
@@ -821,7 +902,6 @@ test_pack_leader_state( void ) {
 int
 main( int     argc,
       char ** argv ) {
-  (void)scratch_footprint;
   (void)next_deadline;
   (void)before_credit;
   (void)after_credit;
@@ -835,6 +915,8 @@ main( int     argc,
   wksp = fd_wksp_new_anonymous( FD_SHMEM_NORMAL_PAGE_SZ, 512UL, fd_shmem_cpu_idx( fd_shmem_numa_idx( cpu_idx ) ), "wksp", 16UL );
   FD_TEST( wksp );
 
+  test_result_footprint();
+  test_execle_feedback();
   test_replay_frag_ingest();
   test_maybe_sleep_no_replay();
   test_maybe_sleep_unknown_schedule();

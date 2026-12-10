@@ -130,6 +130,15 @@ test_bundle_env_create( test_bundle_env_t * env,
 }
 
 FD_FN_UNUSED static void
+test_bundle_env_init_results( test_bundle_env_t * env,
+                              fd_wksp_t *         wksp ) {
+  ulong sz = FD_BUNDLE_RESULT_MAX*sizeof(fd_bundle_result_t);
+  env->state->results = fd_wksp_alloc_laddr( wksp, alignof(fd_bundle_result_t), sz, 1UL );
+  FD_TEST( env->state->results );
+  fd_memset( env->state->results, 0, sz );
+}
+
+FD_FN_UNUSED static void
 test_bundle_env_mock_conn_empty( test_bundle_env_t * env ) {
   fd_bundle_tile_t *   ctx  = env->state;
   fd_bundle_client_t * jito = ctx->jito;
@@ -227,5 +236,6 @@ test_bundle_env_destroy( test_bundle_env_t * env ) {
   fd_wksp_free_laddr( fd_mcache_delete( fd_mcache_leave( env->out_mcache ) ) );
   fd_wksp_free_laddr( fd_dcache_delete( fd_dcache_leave( env->out_dcache ) ) );
   fd_wksp_free_laddr( env->state->jito->grpc.grpc_client_mem );
+  fd_wksp_free_laddr( env->state->results );
   fd_memset( env, 0, sizeof(test_bundle_env_t) );
 }

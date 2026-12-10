@@ -21,6 +21,7 @@ typedef struct fd_bundle_tile fd_bundle_tile_t;
 #define FD_BUNDLE_STATE_SLEEPING     (3)
 
 #define FD_BUNDLE_PROTOCOL_HARMONIC (1)
+#define FD_BUNDLE_PROTOCOL_BAM      (2)
 
 /* Values match block_engine_SchedulingStrategy on the wire */
 #define FD_BUNDLE_STRATEGY_FIFO (1)
@@ -36,6 +37,11 @@ struct fd_bundle_block_engine_update {
 typedef struct fd_bundle_block_engine_update fd_bundle_block_engine_update_t;
 
 FD_PROTOTYPES_BEGIN
+
+FD_FN_CONST static inline int
+fd_bundle_protocol_reports_results( int protocol ) {
+  return protocol==FD_BUNDLE_PROTOCOL_BAM;
+}
 
 extern fd_topo_run_tile_t fd_tile_bundle;
 

@@ -6,6 +6,7 @@
 #include "fd_bundle_tile_private.h"
 #include "../waker/fd_waker.h"
 #include "../fd_txn_m.h"
+#include "../pack/fd_pack.h"
 #include "../../waltz/h2/fd_h2_conn.h"
 #include "../../waltz/http/fd_url.h" /* fd_url_unescape */
 #include "../../ballet/base58/fd_base58.h"
@@ -705,6 +706,50 @@ fd_bundle_batch_push( fd_bundle_batch_t * batch,
   batch->txn[ idx ].source_ipv4 = source_ipv4;
 }
 
+FD_STATIC_ASSERT( !(FD_BUNDLE_RESULT_MAX & (FD_BUNDLE_RESULT_MAX-1UL)), result_ring_pow2 );
+FD_STATIC_ASSERT( FD_BUNDLE_CLIENT_MAX_TXN_PER_BUNDLE<=8UL, result_mask_fits_uchar );
+
+fd_bundle_result_t *
+fd_bundle_result_alloc( fd_bundle_tile_t * ctx,
+                        ulong              bundle_id,
+                        ulong              txn_cnt ) {
+  fd_bundle_result_t * res = &ctx->results[ bundle_id & (FD_BUNDLE_RESULT_MAX-1UL) ];
+  if( FD_UNLIKELY( res->bundle_id ) ) ctx->metrics.result_dropped[ FD_METRICS_ENUM_BUNDLE_RESULT_DROP_REASON_V_RING_OVERWRITE_IDX ]++;
+  *res = (fd_bundle_result_t){ .bundle_id=bundle_id, .txn_cnt=(uchar)txn_cnt };
+  return res;
+}
+
+void
+fd_bundle_results_reset( fd_bundle_tile_t * ctx ) {
+  if( !ctx->results ) return;
+  for( ulong i=0UL; i<FD_BUNDLE_RESULT_MAX; i++ ) {
+    ctx->metrics.result_dropped[ FD_METRICS_ENUM_BUNDLE_RESULT_DROP_REASON_V_SESSION_RESET_IDX ] += !!ctx->results[ i ].bundle_id;
+    ctx->results[ i ].bundle_id = 0UL;
+  }
+}
+
+void
+fd_bundle_tile_txn_executed( fd_bundle_tile_t * ctx,
+                             ulong              bundle_id,
+                             uint               txn_idx,
+                             uint               flags,
+                             uint               cus ) {
+  if( !bundle_id ) return;
+  fd_bundle_result_t * res = &ctx->results[ bundle_id & (FD_BUNDLE_RESULT_MAX-1UL) ];
+  if( res->bundle_id!=bundle_id || txn_idx>=res->txn_cnt ) return;
+  uchar bit = (uchar)(1U<<txn_idx);
+  if( res->executed & bit ) return;
+
+  res->txn_err[ txn_idx ] = -(int)(flags>>24);
+  res->cus    [ txn_idx ] = cus;
+  res->executed          |= bit;
+  if( flags & FD_TXN_P_FLAGS_EXECUTE_SUCCESS ) res->landed |= bit;
+  if( res->executed==(1U<<res->txn_cnt)-1U ) {
+    if( ctx->bam ) fd_bam_client_report( ctx->bam, res );
+    res->bundle_id = 0UL;
+  }
+}
+
 ulong
 fd_bundle_batch_publish( fd_bundle_tile_t *          ctx,
                          fd_bundle_builder_t const * builder,
@@ -1110,6 +1155,12 @@ fd_bundle_request_ctx_cstr( ulong request_ctx ) {
     return "relayer.SubscribePackets";
   case FD_BUNDLE_CLIENT_REQ_Relayer_GetTpuConfigs:
     return "GetTpuConfigs";
+  case FD_BUNDLE_CLIENT_REQ_Bam_GetAuthChallenge:
+    return "GetAuthChallenge";
+  case FD_BUNDLE_CLIENT_REQ_Bam_InitSchedulerStream:
+    return "InitSchedulerStream";
+  case FD_BUNDLE_CLIENT_REQ_Bam_GetBuilderConfig:
+    return "GetBuilderConfig";
   default:
     return "unknown";
   }

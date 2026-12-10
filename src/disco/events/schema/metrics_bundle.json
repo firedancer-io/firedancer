@@ -141,6 +141,18 @@
             }
         },
         "txn_pending":                { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Transactions buffered and waiting to be published", "deprecated": true },
-        "txn_buffer_full_dropped":    { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Transactions from the block engine dropped because the verify tiles were too slow to keep up" }
+        "txn_buffer_full_dropped":    { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Transactions from the block engine dropped because the verify tiles were too slow to keep up" },
+        "result_dropped": {
+            "type": "Tuple",
+            "description": "Block builder execution results dropped before reporting, by cause",
+            "aliases": {
+                "all": ["ring_overwrite", "queue_full", "session_reset"]
+            },
+            "fields": {
+                "ring_overwrite": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Execution feedback was still outstanding when the tracking entry was reused" },
+                "queue_full":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "A completed BAM result arrived while the send queue was full" },
+                "session_reset":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "The block builder session ended before the result was accepted for sending" }
+            }
+        }
     }
 }

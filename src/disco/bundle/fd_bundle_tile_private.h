@@ -6,6 +6,7 @@
 #include "fd_keepalive.h"
 #include "../fd_clock_tile.h"
 #include "../tiles.h"
+#include "../metrics/generated/fd_metrics_enums.h"
 #include "../stem/fd_stem.h"
 #include "../keyguard/fd_keyswitch.h"
 #include "../keyguard/fd_keyguard_client.h"
@@ -48,6 +49,7 @@ struct fd_bundle_metrics {
   ulong transport_fail_cnt;
   ulong missing_builder_info_fail_cnt;
   ulong backpressure_drop_cnt;
+  ulong result_dropped[ FD_METRICS_ENUM_BUNDLE_RESULT_DROP_REASON_CNT ];
 
   fd_histf_t msg_rx_delay[1];
 };
@@ -64,6 +66,23 @@ struct fd_bundle_builder {
   long  valid_until;
 };
 typedef struct fd_bundle_builder fd_bundle_builder_t;
+
+/* Execution feedback is keyed by the local submission ID, not by a
+   transaction signature or a provider's (session-local) request ID. */
+
+#define FD_BUNDLE_RESULT_MAX (256UL) /* power of 2 */
+
+struct fd_bundle_result {
+  ulong seq;                                            /* block builder batch seq_id */
+  ulong bundle_id;                                      /* 0 if unused */
+  uint  cus    [ FD_BUNDLE_CLIENT_MAX_TXN_PER_BUNDLE ]; /* consumed CUs */
+  int   txn_err[ FD_BUNDLE_CLIENT_MAX_TXN_PER_BUNDLE ]; /* FD_RUNTIME_TXN_ERR_*, 0 if it succeeded */
+  uchar txn_cnt;
+  uchar executed;                                       /* bit i set once transaction i executed */
+  uchar landed;                                         /* bit i set if transaction i landed in the block */
+};
+
+typedef struct fd_bundle_result fd_bundle_result_t;
 
 /* fd_bundle_sock_t manages one non-blocking TCP connection, its DNS
    resolution, waker epoll registration, and error backoff. */
@@ -179,6 +198,43 @@ struct fd_relayer_client {
 
 typedef struct fd_relayer_client fd_relayer_client_t;
 
+#define FD_BUNDLE_BAM_REPORT_MAX (256UL)
+
+struct fd_bam_report {
+  uchar msg[ 256 ]; /* serialized multiple_atomic_txn_batch_result */
+  ulong msg_sz;
+};
+
+typedef struct fd_bam_report fd_bam_report_t;
+
+/* fd_bam_client_t is a single-connection Jito BAM block builder client
+   (GetAuthChallenge, InitSchedulerStream, GetBuilderConfig). */
+
+struct fd_bam_client {
+  fd_bundle_grpc_t    grpc;
+  fd_bundle_builder_t builder;
+
+  fd_grpc_h2_stream_t * stream;              /* InitSchedulerStream, NULL until opened */
+  uchar                 challenge_wait  : 1; /* GetAuthChallenge in flight */
+  uchar                 stream_accepted : 1; /* the node sent a message on the stream */
+  uchar                 pong_pending    : 1;
+  uchar                 heartbeat_seen  : 1; /* a BuilderHeartBeat arrived on this stream */
+  uchar                 leader_pending  : 1;
+  uint                  pong_id;
+  long                  heartbeat_next;      /* next ValidatorHeartBeat */
+  long                  heartbeat_rx;        /* last BuilderHeartBeat, or stream open */
+  char                  challenge[ FD_KEYGUARD_BAM_CHALLENGE_MAX+1UL ]; /* cstr, empty if none */
+
+  fd_bam_report_t reports[ FD_BUNDLE_BAM_REPORT_MAX ]; /* completed reports for this stream */
+  ulong           report_head;
+  ulong           report_cnt;
+
+  fd_bundle_tpu_t         tpu;    /* kept across reconnects */
+  fd_bundle_shred_dests_t shreds; /* kept across reconnects */
+};
+
+typedef struct fd_bam_client fd_bam_client_t;
+
 /* fd_bundle_tile_t is the context object provided to callbacks from
    stem, and owns shared tile resources and client instances. */
 struct fd_bundle_tile {
@@ -217,6 +273,7 @@ struct fd_bundle_tile {
   fd_bundle_client_t *   jito;
   fd_harmonic_client_t * harmonic;
   fd_relayer_client_t *  relayer;
+  fd_bam_client_t *      bam;
 
   /* Bundle state */
   ulong bundle_seq;
@@ -227,6 +284,10 @@ struct fd_bundle_tile {
   fd_stem_context_t * stem;
   fd_bundle_out_ctx_t verify_out;
   fd_bundle_out_ctx_t plugin_out;
+
+  /* In-flight submissions, indexed by bundle_id % FD_BUNDLE_RESULT_MAX.
+     NULL for providers that do not report execution results. */
+  fd_bundle_result_t * results;
 
   /* App metrics */
   fd_bundle_metrics_t metrics;
@@ -270,6 +331,12 @@ struct fd_bundle_tile {
   /* Staged values from during_frag, committed in after_frag */
   ulong next_leader_slot_staged;
   ulong reset_slot_staged;
+  struct {
+    ulong bundle_id;
+    uint  txn_idx;
+    uint  flags;
+    uint  cus;
+  } execle_txn_staged;
 
   int has_replay_in;
   struct {
@@ -292,6 +359,9 @@ typedef struct fd_bundle_tile fd_bundle_tile_t;
 #define FD_BUNDLE_CLIENT_REQ_Bundle_SubmitLeaderWindowInfo      10
 #define FD_BUNDLE_CLIENT_REQ_Relayer_SubscribePackets           11
 #define FD_BUNDLE_CLIENT_REQ_Relayer_GetTpuConfigs              12
+#define FD_BUNDLE_CLIENT_REQ_Bam_GetAuthChallenge               13
+#define FD_BUNDLE_CLIENT_REQ_Bam_InitSchedulerStream            14
+#define FD_BUNDLE_CLIENT_REQ_Bam_GetBuilderConfig               15
 
 FD_PROTOTYPES_BEGIN
 
@@ -429,6 +499,13 @@ int  fd_bundle_pb_submsg              ( fd_pb_inbuf_t in, uint field_id, fd_pb_i
 int  fd_bundle_pb_cstr                ( fd_pb_inbuf_t in, uint field_id, char * out, ulong out_max );
 int  fd_bundle_decode_socket          ( fd_pb_inbuf_t in, uint * ip4, ushort * port );
 
+void
+fd_bundle_tile_txn_executed( fd_bundle_tile_t * ctx,
+                             ulong              bundle_id,
+                             uint               txn_idx,
+                             uint               flags,
+                             uint               cus );
+
 /* Stack-local bundle accumulator shared across protocol decoders. */
 struct fd_bundle_batch {
   ulong txn_cnt; /* transactions seen, including dropped ones */
@@ -455,6 +532,14 @@ fd_bundle_batch_publish( fd_bundle_tile_t *          ctx,
                          fd_bundle_batch_t const *   batch,
                          ulong                       min_slot,
                          ulong                       max_slot );
+
+fd_bundle_result_t *
+fd_bundle_result_alloc( fd_bundle_tile_t * ctx,
+                        ulong              bundle_id,
+                        ulong              txn_cnt );
+
+void
+fd_bundle_results_reset( fd_bundle_tile_t * ctx );
 
 int
 fd_bundle_client_set_builder( fd_bundle_tile_t *    ctx,
@@ -514,9 +599,20 @@ long fd_relayer_client_next_deadline ( fd_relayer_client_t const * client, long 
 int  fd_relayer_client_status        ( fd_relayer_client_t const * client );
 void fd_relayer_client_reset         ( fd_relayer_client_t * client );
 
+/* BAM client lifecycle (fd_bundle_bam.c) */
+
+extern fd_grpc_client_callbacks_t fd_bam_client_grpc_callbacks;
+
+void fd_bam_client_step         ( fd_bam_client_t * client, int * charge_busy );
+long fd_bam_client_next_deadline( fd_bam_client_t const * client, long now );
+int  fd_bam_client_status       ( fd_bam_client_t const * client );
+void fd_bam_client_reset        ( fd_bam_client_t * client );
+void fd_bam_client_report       ( fd_bam_client_t * client, fd_bundle_result_t const * res );
+
 static inline int
 fd_bundle_tile_builder_active( fd_bundle_tile_t const * ctx ) {
-  return ctx->harmonic && fd_harmonic_client_status( ctx->harmonic )==FD_BUNDLE_STATE_CONNECTED;
+  return ( ctx->harmonic && fd_harmonic_client_status( ctx->harmonic )==FD_BUNDLE_STATE_CONNECTED ) ||
+         ( ctx->bam      && fd_bam_client_status     ( ctx->bam      )==FD_BUNDLE_STATE_CONNECTED );
 }
 
 /* Credits non-builder clients must leave free for the active builder. */
