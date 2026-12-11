@@ -1,7 +1,6 @@
 /* The snapzp tile gathers account data, compresses it, and writes it to
    disk.
 
-   It has three modes:
    - cache: resolve account pointers from in-memory DB cache (fall back
             to disk on overrun)
    - disk:  recover accounts from streaming disk reads (from snaprd)
@@ -39,14 +38,21 @@
 FD_STATIC_ASSERT( RAW_BUF_SZ <= (1UL<<25),                   sort_off_bits );
 FD_STATIC_ASSERT( SORT_REC_MAX*sizeof(ulong) <= COMP_BUF_SZ, sort_scratch  );
 
+#define DELTA_READ_MAX (2UL<<20)
+
+typedef struct {
+  ulong file_off;
+  uint  raw_off;
+  uint  sz;
+} delta_read_t;
+
 struct fd_snapzp {
   fd_backup_cache_t  acc_cache[1];
 
-  fd_backup_overrun_t * overrun;
-  fd_backup_stats_t *   stats;
-  fd_accdb_t *       accdb;
-  fd_accdb_fork_id_t fork_id;
-
+  fd_backup_overrun_t *    overrun;
+  fd_backup_stats_t *      stats;
+  fd_accdb_t *             accdb;
+  fd_accdb_fork_id_t       fork_id;
   fd_accdb_delta_t const * delta_pool;
   ulong                    delta_max;
 
@@ -116,8 +122,16 @@ struct fd_snapzp {
   uint  sort_cnt;
   ulong sort_a[ SORT_REC_MAX ];
 
-  __attribute__((aligned(4096))) uchar raw_buf1 [ COMP_BUF_SZ ];
-  __attribute__((aligned(4096))) uchar comp_buf1[ COMP_BUF_SZ ];
+  __attribute__((aligned(4096))) uchar raw_buf1[ COMP_BUF_SZ ];
+
+  /* The compression buffer is free while we gather delta accounts. */
+  union {
+    __attribute__((aligned(4096))) uchar comp_buf1[ COMP_BUF_SZ ];
+    struct {
+      delta_read_t reads[ SORT_REC_MAX ];
+      uchar        buf[ 32UL+FD_RUNTIME_ACC_SZ_MAX ];
+    } delta;
+  };
 };
 typedef struct fd_snapzp fd_snapzp_t;
 
@@ -633,47 +647,40 @@ msg_acc_cache( fd_snapzp_t *                 ctx,
   }
 }
 
-#define DELTA_READ_MAX (2UL<<20)
-
-typedef struct {
-  ulong file_off;
-  uint  raw_off;
-  uint  sz;
-} delta_read_t;
-
 #define SORT_NAME        sort_delta_reads
 #define SORT_KEY_T       delta_read_t
 #define SORT_BEFORE(a,b) ((a).file_off<(b).file_off)
 #include "../../util/tmpl/fd_sort.c"
 
-/* Read up to 128 nearby accounts together.  A single large account
-   can exceed the 2 MiB limit and gets its own read. */
+/* Read from the first owner through the last account's data.
+   An account larger than the batch limit gets its own read. */
 
 static void
-read_delta_disk( fd_snapzp_t *  ctx,
-                 delta_read_t * reads,
-                 ulong          cnt,
-                 uchar *        scratch ) {
+read_delta_disk( fd_snapzp_t * ctx,
+                 ulong         cnt ) {
+  FD_STATIC_ASSERT( DELTA_READ_MAX<=sizeof(ctx->delta.buf), delta_read_too_large );
+  delta_read_t * reads = ctx->delta.reads;
   sort_delta_reads_inplace( reads, cnt );
   for( ulong i=0UL; i<cnt; ) {
-    ulong lo    = reads[ i ].file_off;
-    ulong hi    = lo + reads[ i ].sz;
-    ulong limit = fd_ulong_min( i+FD_BACKUP_DISK_PARA, cnt );
-    ulong end   = i+1UL;
-    for( ; end<limit; end++ ) {
-      ulong next = reads[ end ].file_off + reads[ end ].sz;
-      if( next-lo>DELTA_READ_MAX ) break;
-      hi = next;
+    ulong off = reads[ i ].file_off;
+    ulong sz  = reads[ i ].sz;
+    ulong end = i+1UL;
+    while( end<cnt && end-i<FD_BACKUP_DISK_PARA ) {
+      ulong span = reads[ end ].file_off + reads[ end ].sz - off;
+      if( span>DELTA_READ_MAX ) {
+        break;
+      }
+      sz = span;
+      end++;
     }
 
-    fd_accdb_snapshot_read( ctx->accdb, lo, scratch, hi-lo );
+    fd_accdb_snapshot_read( ctx->accdb, off, ctx->delta.buf, sz );
     for( ; i<end; i++ ) {
-      delta_read_t const * read = &reads[ i ];
-      uchar const * src = scratch + (read->file_off-lo);
-      snap_acc_hdr_t * hdr = (snap_acc_hdr_t *)( ctx->raw + read->raw_off );
+      uchar const *    src = ctx->delta.buf + (reads[ i ].file_off-off);
+      snap_acc_hdr_t * hdr = (snap_acc_hdr_t *)( ctx->raw + reads[ i ].raw_off );
       fd_memcpy( hdr->owner.uc, src, 32UL );
       fd_memcpy( hdr+1, src+32UL, hdr->data_len );
-      sort_rec_push( ctx, read->raw_off );
+      sort_rec_push( ctx, reads[ i ].raw_off );
     }
   }
 }
@@ -685,25 +692,22 @@ msg_acc_delta( fd_snapzp_t *                 ctx,
   FD_CHECK_CRIT( !ctx->disk.active, "received account delta while already processing a disk account" );
   FD_CHECK_CRIT( msg->idx_lo<=msg->idx_hi && msg->idx_hi<=ctx->delta_max, "invalid delta range" );
 
-  /* comp_buf1 is free until we sort and compress the frame. */
-  FD_STATIC_ASSERT( SORT_REC_MAX*sizeof(delta_read_t)+32UL+FD_RUNTIME_ACC_SZ_MAX<=COMP_BUF_SZ, delta_scratch );
-  delta_read_t * reads   = (delta_read_t *)ctx->comp_buf1;
-  uchar *        scratch = (uchar *)( reads+SORT_REC_MAX );
-  ulong          cnt     = 0UL;
+  FD_STATIC_ASSERT( sizeof(snap_acc_hdr_t)+FD_RUNTIME_ACC_SZ_MAX<=RAW_BUF_SZ, raw_buf_too_small );
 
+  fd_acc_t acc = { .data = ctx->delta.buf };
+  ulong    cnt = 0UL;
   for( uint i=msg->idx_lo; i<msg->idx_hi; ) {
     uchar const * pubkey = ctx->delta_pool[ i ].pubkey;
-    fd_acc_t acc = { .data = scratch };
     ulong disk_off;
     int source = fd_accdb_snapshot_query( ctx->accdb, ctx->fork_id, pubkey, &acc, &disk_off );
     FD_CHECK_CRIT( acc.data_len<=FD_RUNTIME_ACC_SZ_MAX, "accdb returned oversized account" );
     ulong data_sz = fd_ulong_align_up( acc.data_len, 8UL );
     ulong rec_sz  = sizeof(snap_acc_hdr_t) + data_sz;
     if( FD_UNLIKELY( ctx->raw_buf.size + rec_sz > RAW_BUF_SZ ) ) {
-      read_delta_disk( ctx, reads, cnt, scratch );
+      /* The flush overwrites the cached data.  Retry this account. */
+      read_delta_disk( ctx, cnt );
       zip_flush( ctx );
       cnt = 0UL;
-      /* The flush reused scratch.  Retry this account. */
       continue;
     }
 
@@ -714,8 +718,9 @@ msg_acc_delta( fd_snapzp_t *                 ctx,
     hdr->lamports   = acc.lamports;
     hdr->executable = (uchar)!!acc.executable;
     hdr->data_len   = acc.data_len;
+    /* Reserve space for disk accounts and fill it in file order. */
     if( source==FD_ACCDB_READ_ONE_NOCACHE_DISK ) {
-      reads[ cnt++ ] = (delta_read_t){ disk_off, (uint)start, (uint)(32UL+acc.data_len) };
+      ctx->delta.reads[ cnt++ ] = (delta_read_t){ disk_off, (uint)start, (uint)(32UL+acc.data_len) };
     } else {
       if( source==FD_ACCDB_READ_ONE_NOCACHE_CACHE ) {
         fd_memcpy( hdr->owner.uc, acc.owner, 32UL );
@@ -733,7 +738,7 @@ msg_acc_delta( fd_snapzp_t *                 ctx,
     ctx->metrics.accounts_compressed++;
     i++;
   }
-  read_delta_disk( ctx, reads, cnt, scratch );
+  read_delta_disk( ctx, cnt );
 }
 
 /* accmeta_disk validates that an index entry (at acc_idx with given

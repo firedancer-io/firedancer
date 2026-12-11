@@ -513,15 +513,14 @@ fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
                            uchar *            out_data,
                            ulong *            out_data_len );
 
-/* During snapshot production, rooting and compaction are paused.  This
-   pins disk offsets for the snapshot root until the snapshot ends.
+/* fd_accdb_snapshot_query looks up a pubkey at the snapshot root.
+   Supply FD_RUNTIME_ACC_SZ_MAX bytes at acc->data.  Returns
+   FD_ACCDB_READ_ONE_NOCACHE_* and fills lamports, executable and data_len
+   (all zero on MISS).  CACHE copies the owner and data.  DISK returns
+   the file offset of the 32-byte owner followed by data_len bytes.
 
-   fd_accdb_snapshot_query requires acc->data to point to at least
-   FD_RUNTIME_ACC_SZ_MAX bytes.  Returns FD_ACCDB_READ_ONE_NOCACHE_*.
-   CACHE and DISK fill lamports, executable and data_len.  CACHE copies
-   owner and data.  DISK returns the offset of the 32-byte owner followed
-   by data_len bytes of account data.  Use fd_accdb_snapshot_read to read
-   one or more such records before releasing the snapshot root. */
+   Rooting and compaction pause during snapshot production.  Read any
+   deferred records with fd_accdb_snapshot_read before the snapshot ends. */
 
 int
 fd_accdb_snapshot_query( fd_accdb_t *       accdb,

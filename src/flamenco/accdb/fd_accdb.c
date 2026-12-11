@@ -3079,11 +3079,11 @@ read_one_nocache( fd_accdb_t *       accdb,
        the word unchanged, the clean offset is the record d sizes */
     if( FD_UNLIKELY( FD_VOLATILE_CONST( accmeta->data )!=d ) ) continue;
     accdb->metrics->accounts_not_found_per_class[ fd_accdb_cache_class( data_len ) ]++;
-    fd_racesan_hook( "accdb_nocache:pre_preadv2" );
     ulong start = off+offsetof( fd_accdb_disk_meta_t, owner );
     if( opt_disk_off ) {
       *opt_disk_off = start;
     } else {
+      fd_racesan_hook( "accdb_nocache:pre_preadv2" );
       read_full( accdb, start, out_owner, 32UL );
       if( read_len ) read_full( accdb, start+32UL, out_data, read_len );
     }
@@ -3119,8 +3119,10 @@ fd_accdb_snapshot_query( fd_accdb_t *       accdb,
                          uchar const *      pubkey,
                          fd_acc_t *         acc,
                          ulong *            disk_off ) {
-  FD_DCHECK_CRIT( fd_accdb_snapshot_sync_state( &accdb->shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING &&
-                  fork_id.val==accdb->shmem->root_fork_id.val, "snapshot must hold the root" );
+  FD_CHECK_CRIT( fd_accdb_snapshot_sync_state( &accdb->shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING &&
+                 fork_id.val==accdb->shmem->root_fork_id.val, "snapshot must hold the root" );
+  acc->data_len   = 0UL;
+  acc->executable = 0;
   return read_one_nocache( accdb, fork_id, pubkey, &acc->lamports, &acc->executable,
                            acc->owner, acc->data, &acc->data_len, disk_off );
 }
@@ -3130,6 +3132,8 @@ fd_accdb_snapshot_read( fd_accdb_t * accdb,
                         ulong        off,
                         uchar *      buf,
                         ulong        sz ) {
+  FD_CHECK_CRIT( fd_accdb_snapshot_sync_state( &accdb->shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING,
+                 "snapshot disk read outside snapshot production" );
   read_full( accdb, off, buf, sz );
 }
 

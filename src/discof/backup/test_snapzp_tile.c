@@ -371,7 +371,9 @@ check_delta_range( void ) {
   zip_flush( ctx );
   verify_frames( start, file_off, 0UL, acc_cnt, 2UL );
   FD_TEST( ctx->snapshot_cached_account_cnt );
-  FD_TEST( fd_accdb_metrics( ctx->accdb )->read_ops < ctx->snapshot_disk_account_cnt );
+  ulong reads = fd_accdb_metrics( ctx->accdb )->read_ops;
+  FD_TEST( reads && reads<ctx->snapshot_disk_account_cnt );
+  FD_TEST( reads*FD_BACKUP_DISK_PARA>=ctx->snapshot_disk_account_cnt );
   FD_TEST( epoch==ULONG_MAX );
 
   fd_accdb_delta_t missing = { .pubkey = { 0xff, 0xff } };

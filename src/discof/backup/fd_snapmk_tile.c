@@ -1258,13 +1258,15 @@ snapmk_accdb_delta( fd_snapmk_t *       ctx,
                     fd_stem_context_t * stem ) {
   if( FD_UNLIKELY( ctx->delta.ele_cnt==ctx->delta.ele_total ) ) return 0;
 
+  /* Split small deltas across all workers. */
   ulong cnt     = fd_ulong_min( 131072UL, (ctx->delta.ele_total+ctx->zp_cnt-1UL)/ctx->zp_cnt );
   ulong out_idx = zp_rr_next( ctx );
   ulong chunk;
   fd_backup_delta_msg_t * msg = zp_alloc( ctx, out_idx, sizeof(fd_backup_delta_msg_t), &chunk );
   msg->idx_lo = (uint)ctx->delta.ele_cnt;
-  msg->idx_hi = (uint)fd_ulong_min( ctx->delta.ele_cnt+cnt, ctx->delta.ele_total );
-  ctx->delta.ele_cnt = msg->idx_hi;
+  ctx->delta.ele_cnt = fd_ulong_min( ctx->delta.ele_cnt+cnt, ctx->delta.ele_total );
+  msg->idx_hi = (uint)ctx->delta.ele_cnt;
+
   ulong ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_ACC_DELTA, 0, 0, 0 );
   zp_publish( ctx, stem, out_idx, 0UL, chunk, sizeof(fd_backup_delta_msg_t), ctl, 0UL, 0UL );
 
