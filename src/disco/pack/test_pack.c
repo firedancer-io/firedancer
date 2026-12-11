@@ -1393,9 +1393,42 @@ make_sys_alloc_txn( fd_txn_p_t *  txnp,
   txnp->payload_sz = (ushort)(p-txnp->payload);
 }
 
-/* Any System allocation > 10 MiB fails before zero-filling, so pack
-   ignores it and later allocations while preserving earlier valid ones
-   that still zero-fill before the transaction fails. */
+static void
+make_sys_raw_txn( fd_txn_p_t *          txnp,
+                  ulong                 i,
+                  uchar const * const * datas,
+                  ushort const *        data_szs,
+                  ulong                 instr_cnt ) {
+  uchar *    p = txnp->payload;
+  fd_txn_t * t = TXN( txnp );
+  txnp->source_tpu = 0U;
+  txnp->source_ipv4 = 0U;
+  txnp->flags = 0U;
+  *(p++) = 1;
+  fd_memcpy( p, &i, sizeof(ulong) );
+  fd_memcpy( p+sizeof(ulong), SIGNATURE_SUFFIX, FD_TXN_SIGNATURE_SZ-sizeof(ulong)-sizeof(uint) );
+  memset( p+FD_TXN_SIGNATURE_SZ-sizeof(uint), 0, sizeof(uint) );
+  p += FD_TXN_SIGNATURE_SZ;
+
+  *t = (fd_txn_t){ .transaction_version=FD_TXN_VLEGACY, .signature_cnt=1, .signature_off=1,
+                   .message_off=FD_TXN_SIGNATURE_SZ+1UL, .readonly_unsigned_cnt=1,
+                   .acct_addr_cnt=2, .acct_addr_off=FD_TXN_SIGNATURE_SZ+1UL, .instr_cnt=(ushort)instr_cnt };
+  *p = 'a'+0x80; fd_memcpy( p+1, &i, sizeof(ulong) ); memset( p+9, 'A', FD_TXN_ACCT_ADDR_SZ-9 ); p += FD_TXN_ACCT_ADDR_SZ;
+  memset( p, 0, FD_TXN_ACCT_ADDR_SZ ); p += FD_TXN_ACCT_ADDR_SZ; /* System program */
+
+  for( ulong k=0UL; k<instr_cnt; k++ ) {
+    ushort acct_off = (ushort)(p-txnp->payload);
+    *(p++) = 0;
+    t->instr[ k ] = (fd_txn_instr_t){ .program_id=1, .acct_cnt=1, .acct_off=acct_off,
+                                      .data_off=(ushort)(p-txnp->payload), .data_sz=data_szs[ k ] };
+    if( data_szs[ k ] ) { fd_memcpy( p, datas[ k ], data_szs[ k ] ); p += data_szs[ k ]; }
+  }
+  txnp->payload_sz = (ushort)(p-txnp->payload);
+}
+
+/* Any undecodable or > 10 MiB System instruction fails before
+   zero-filling, so pack ignores it and later allocations while
+   preserving earlier valid ones that still execute before failure. */
 static void
 test_invalid_alloc_cost( void ) {
   FD_LOG_NOTICE(( "TEST INVALID ALLOC COST" ));
@@ -1428,6 +1461,79 @@ test_invalid_alloc_cost( void ) {
   FD_TEST( fd_pack_compute_cost( TXN(txnp), txnp->payload, NULL, NULL, NULL, NULL, &alloc )>0UL && alloc==0UL );
   make_sys_alloc_txn( txnp, 104UL, 8U, mixed3, 3UL );
   FD_TEST( fd_pack_compute_cost( TXN(txnp), txnp->payload, NULL, NULL, NULL, NULL, &alloc )>0UL && alloc==2UL*TEN_MIB );
+
+  /* Truncated owner/payload on any allocating System instruction must charge 0. */
+  for( ulong d=0UL; d<5UL; d++ ) {
+    make_sys_alloc_txn( txnp, 200UL+d, discs[ d ], &TEN_MIB, 1UL );
+    TXN(txnp)->instr[ 0 ].data_sz = (ushort)(TXN(txnp)->instr[ 0 ].data_sz - 1U);
+    FD_TEST( fd_pack_compute_cost( TXN(txnp), txnp->payload, NULL, NULL, NULL, NULL, &alloc )>0UL && alloc==0UL );
+  }
+  /* Two 20-byte CreateAccount(10 MiB) instructions missing 32B owner charge 0. */
+  uchar ca_valid[ 52 ] = {0};
+  FD_STORE( uint,  ca_valid,      0U );
+  FD_STORE( ulong, ca_valid+12UL, TEN_MIB );
+  uchar const * ca_trunc2[ 2 ]    = { ca_valid, ca_valid };
+  ushort const  ca_trunc2_sz[ 2 ] = { 20U, 20U };
+  make_sys_raw_txn( txnp, 210UL, ca_trunc2, ca_trunc2_sz, 2UL );
+  FD_TEST( fd_pack_compute_cost( TXN(txnp), txnp->payload, NULL, NULL, NULL, NULL, &alloc )>0UL && alloc==0UL );
+
+  /* Mixed valid + truncated preserves pre-failure prefix, drops suffix. */
+  ushort const ca_val_then_trunc[ 2 ] = { 52U, 20U };
+  ushort const ca_trunc_then_val[ 2 ] = { 20U, 52U };
+  make_sys_raw_txn( txnp, 211UL, ca_trunc2, ca_val_then_trunc, 2UL );
+  FD_TEST( fd_pack_compute_cost( TXN(txnp), txnp->payload, NULL, NULL, NULL, NULL, &alloc )>0UL && alloc==TEN_MIB );
+  make_sys_raw_txn( txnp, 212UL, ca_trunc2, ca_trunc_then_val, 2UL );
+  FD_TEST( fd_pack_compute_cost( TXN(txnp), txnp->payload, NULL, NULL, NULL, NULL, &alloc )>0UL && alloc==0UL );
+
+  /* Invalid UTF-8 seed in CreateAccountWithSeed / AllocateWithSeed charges 0. */
+  uint const seed_discs[ 2 ] = { 3U, 9U };
+  for( ulong s=0UL; s<2UL; s++ ) {
+    make_sys_alloc_txn( txnp, 220UL+s, seed_discs[ s ], &TEN_MIB, 1UL );
+    txnp->payload[ TXN(txnp)->instr[ 0 ].data_off + 44UL ] = 0xFFU;
+    FD_TEST( fd_pack_compute_cost( TXN(txnp), txnp->payload, NULL, NULL, NULL, NULL, &alloc )>0UL && alloc==0UL );
+  }
+
+  /* Undecodable non-allocating System ix stops later allocations; valid short
+     System ix (e.g. AdvanceNonceAccount = 4B, Transfer = 12B) does not. */
+  uchar adv_nonce[ 4 ] = {0};   FD_STORE( uint, adv_nonce,  4U );
+  uchar transfer[ 12 ] = {0};   FD_STORE( uint, transfer,   2U );
+  uchar bad_disc[ 4 ]  = {0};   FD_STORE( uint, bad_disc,  99U );
+  uchar const * seq_ok1[ 2 ]  = { adv_nonce, ca_valid }; ushort const seq_ok1_sz[ 2 ]  = {  4U, 52U };
+  uchar const * seq_ok2[ 2 ]  = { transfer,  ca_valid }; ushort const seq_ok2_sz[ 2 ]  = { 12U, 52U };
+  uchar const * seq_bad1[ 2 ] = { bad_disc,  ca_valid }; ushort const seq_bad1_sz[ 2 ] = {  4U, 52U };
+  uchar const * seq_bad2[ 2 ] = { transfer,  ca_valid }; ushort const seq_bad2_sz[ 2 ] = {  4U, 52U };
+  uchar const * seq_bad3[ 2 ] = { adv_nonce, ca_valid }; ushort const seq_bad3_sz[ 2 ] = {  0U, 52U };
+  uchar const * seq_pre[ 2 ]  = { ca_valid,  bad_disc }; ushort const seq_pre_sz[ 2 ]  = { 52U,  4U };
+  make_sys_raw_txn( txnp, 230UL, seq_ok1,  seq_ok1_sz,  2UL );
+  FD_TEST( fd_pack_compute_cost( TXN(txnp), txnp->payload, NULL, NULL, NULL, NULL, &alloc )>0UL && alloc==TEN_MIB );
+  make_sys_raw_txn( txnp, 231UL, seq_ok2,  seq_ok2_sz,  2UL );
+  FD_TEST( fd_pack_compute_cost( TXN(txnp), txnp->payload, NULL, NULL, NULL, NULL, &alloc )>0UL && alloc==TEN_MIB );
+  make_sys_raw_txn( txnp, 232UL, seq_bad1, seq_bad1_sz, 2UL );
+  FD_TEST( fd_pack_compute_cost( TXN(txnp), txnp->payload, NULL, NULL, NULL, NULL, &alloc )>0UL && alloc==0UL );
+  make_sys_raw_txn( txnp, 233UL, seq_bad2, seq_bad2_sz, 2UL );
+  FD_TEST( fd_pack_compute_cost( TXN(txnp), txnp->payload, NULL, NULL, NULL, NULL, &alloc )>0UL && alloc==0UL );
+  make_sys_raw_txn( txnp, 234UL, seq_bad3, seq_bad3_sz, 2UL );
+  FD_TEST( fd_pack_compute_cost( TXN(txnp), txnp->payload, NULL, NULL, NULL, NULL, &alloc )>0UL && alloc==0UL );
+  make_sys_raw_txn( txnp, 235UL, seq_pre,  seq_pre_sz,  2UL );
+  FD_TEST( fd_pack_compute_cost( TXN(txnp), txnp->payload, NULL, NULL, NULL, NULL, &alloc )>0UL && alloc==TEN_MIB );
+
+  /* V1 instruction boundary around FD_TXN_MTU_V0 (1232 bytes): 1232B
+     decodes validly, 1233B fails limited_deserialize because owner
+     crosses byte 1232. */
+  uchar big_seed[ 1300 ] = {0};
+  FD_STORE( uint, big_seed, 3U );
+  memset( big_seed+44UL, 'a', 1141UL );
+  FD_STORE( ulong, big_seed+36UL, 1140UL );
+  FD_STORE( ulong, big_seed+44UL+1140UL+8UL, TEN_MIB );
+  uchar const * big_arr[ 1 ]    = { big_seed };
+  ushort const  big_ok_sz[ 1 ]  = { 1232U };
+  make_sys_raw_txn( txnp, 240UL, big_arr, big_ok_sz, 1UL );
+  FD_TEST( fd_pack_compute_cost( TXN(txnp), txnp->payload, NULL, NULL, NULL, NULL, &alloc )>0UL && alloc==TEN_MIB );
+  FD_STORE( ulong, big_seed+36UL, 1141UL );
+  FD_STORE( ulong, big_seed+44UL+1141UL+8UL, TEN_MIB );
+  ushort const  big_over_sz[ 1 ] = { 1233U };
+  make_sys_raw_txn( txnp, 241UL, big_arr, big_over_sz, 1UL );
+  FD_TEST( fd_pack_compute_cost( TXN(txnp), txnp->payload, NULL, NULL, NULL, NULL, &alloc )>0UL && alloc==0UL );
 
   /* Scheduling >10 MiB allocations must not consume block alloc budget. */
   fd_pack_t * pack = init_all( 1024UL, 1UL, 5UL, &outcome );
