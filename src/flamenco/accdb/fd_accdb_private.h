@@ -673,9 +673,44 @@ struct fd_accdb_shmem_private {
      and never decremented. */
   ulong epoch __attribute__((aligned(64)));
 
-  /* Synchronization with snapshot producer to inhibit compaction
-     Holds one of FD_ACCDB_SNAPSHOT_SYNC_* */
+  /* Synchronization with snapshot producer.  Holds one of
+     FD_ACCDB_SNAPSHOT_SYNC_* */
   ulong snapshot_sync __attribute__((aligned(64)));
+
+  /* Snapshot keep (fd_accdb.c "Snapshot keep").  Accdb tile only
+     unless noted.
+
+     snap_gen       root generation of the running snapshot, UINT_MAX
+                    when none (set on START, cleared on DONE).
+     snap_incr      1 if the running snapshot is incremental.
+     incr_ele_total delta entries the incremental holds (entries are
+                    bump allocated: later ones are for the next).
+     keep_grp_off   shmem offset of the kept-chain bitmap: bit g is
+                    set if a version on one of chains
+                    [g,g+1)*FD_ACCDB_KEEP_GRP_CHAINS was kept.  The
+                    sweep after DONE visits only those chains.
+     keep_grp_wcnt  words in the kept-chain bitmap.
+     keep_cnt       versions kept in the index and not yet swept.  The
+                    next snapshot starts only once it is 0 (read by
+                    snapmk).
+     keep_sweep_w   word cursor in keep_grp for the sweep after DONE.
+     snap_held      bit p: the full snapshot's disk scan still reads
+                    partition p, so compaction holds it.  Set by the
+                    accdb tile at capture (fd_accdb_shmem_snap_capture),
+                    cleared by the producer as it finishes p, and all
+                    cleared on START and DONE.
+     snap_part_sz   bytes of partition p the disk scan reads (valid
+                    while bit p of snap_held is set). */
+
+  uint  snap_gen;
+  uint  snap_incr;
+  ulong incr_ele_total;
+  ulong keep_grp_off;
+  ulong keep_grp_wcnt;
+  ulong keep_cnt;
+  ulong keep_sweep_w;
+  ulong snap_held   [ FD_ACCDB_PARTITION_CNT_MAX/64UL ] __attribute__((aligned(64)));
+  ulong snap_part_sz[ FD_ACCDB_PARTITION_CNT_MAX ];
 
   /* Each joiner epoch is padded to a full cache line to prevent
      false sharing between joiners writing to adjacent slots. */
@@ -802,6 +837,45 @@ fd_accdb_shmem_cache_alloc_reset( fd_accdb_shmem_t * shmem ) {
     }
     shmem->cache_hazard[ j ].cnt = 0UL;
   }
+}
+
+/* Kept-chain bitmap (keep_grp_off): one bit per group of
+   FD_ACCDB_KEEP_GRP_CHAINS hash chains. */
+
+#define FD_ACCDB_KEEP_GRP_LG     (4)
+#define FD_ACCDB_KEEP_GRP_CHAINS (1UL<<FD_ACCDB_KEEP_GRP_LG)
+
+FD_FN_CONST static inline ulong
+fd_accdb_keep_grp_wcnt( ulong chain_cnt ) {
+  ulong grp_cnt = ( chain_cnt+FD_ACCDB_KEEP_GRP_CHAINS-1UL )>>FD_ACCDB_KEEP_GRP_LG;
+  return ( grp_cnt+63UL )>>6;
+}
+
+static inline ulong *
+fd_accdb_shmem_keep_grp( fd_accdb_shmem_t const * shmem ) {
+  return (ulong *)( (ulong)shmem + shmem->keep_grp_off );
+}
+
+/* fd_accdb_shmem_snap_reset clears the snapshot keep state. */
+
+static inline void
+fd_accdb_shmem_snap_reset( fd_accdb_shmem_t * shmem ) {
+  shmem->snap_gen       = UINT_MAX;
+  shmem->snap_incr      = 0U;
+  shmem->incr_ele_total = 0UL;
+  shmem->keep_cnt       = 0UL;
+  shmem->keep_sweep_w   = 0UL;
+  memset( shmem->snap_held, 0, sizeof(shmem->snap_held) );
+  memset( fd_accdb_shmem_keep_grp( shmem ), 0, shmem->keep_grp_wcnt*sizeof(ulong) );
+}
+
+/* fd_accdb_shmem_snap_is_held returns 1 if the running full snapshot's
+   disk scan still reads partition_idx (compaction must not move it). */
+
+static inline int
+fd_accdb_shmem_snap_is_held( fd_accdb_shmem_t const * shmem,
+                             ulong                    partition_idx ) {
+  return (int)( ( FD_VOLATILE_CONST( shmem->snap_held[ partition_idx>>6 ] )>>(partition_idx&63UL) ) & 1UL );
 }
 
 FD_PROTOTYPES_BEGIN
