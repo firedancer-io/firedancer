@@ -224,9 +224,13 @@
 /* Instruction that executes stmt without changing control flow */
 # define INTERP_ALU(opcode, stmt) \
   INTERP_INSTR_BEGIN(opcode) { ulong * _d = &REG_DST; stmt; } INTERP_INSTR_END
-/* Instruction that jumps to the immediate offset with cond is true */
+/* Instruction that jumps to the immediate offset with cond is true.
+   Uses a real (predicted) branch instead of a cmov so the next pc does
+   not wait on cond (found to be ~10% faster on mainnet replay).  The
+   empty asm keeps the compiler from turning it back into a cmov (needed
+   on both gcc and clang). */
 # define INTERP_JMP(opcode, cond) \
-  INTERP_BRANCH_BEGIN(opcode) pc += fd_ulong_if( (cond), INS_OFF, 0UL ); INTERP_BRANCH_END
+  INTERP_BRANCH_BEGIN(opcode) if( cond ) { pc += INS_OFF; __asm__(""); } INTERP_BRANCH_END
 
   goto interp_exec;
 interp_exec:
