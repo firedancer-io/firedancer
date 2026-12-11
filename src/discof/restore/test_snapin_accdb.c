@@ -116,13 +116,13 @@ test_env_init( test_env_t * env,
   if( stake_fd!=FD_STAKE_DELEGATIONS_FD ) FD_TEST( !close( stake_fd ) );
 
   ulong shmem_fp = fd_accdb_shmem_footprint( TEST_MAX_ACCOUNTS, 16UL, 128UL, 32UL,
-                                             TEST_CACHE_FOOTPRINT, 2UL,
+                                             TEST_CACHE_FOOTPRINT, 1UL,
                                              worker_cnt, 0UL );
   env->shmem_mem = aligned_alloc( fd_accdb_shmem_align(), shmem_fp );
   FD_TEST( env->shmem_mem );
   env->shmem = fd_accdb_shmem_join(
       fd_accdb_shmem_new( env->shmem_mem, TEST_MAX_ACCOUNTS, 16UL, 128UL, 32UL,
-                          TEST_PARTITION_SZ, TEST_CACHE_FOOTPRINT, 2UL,
+                          TEST_PARTITION_SZ, TEST_CACHE_FOOTPRINT, 1UL,
                           0, 42UL, worker_cnt, 0UL ) );
   FD_TEST( env->shmem );
 
@@ -445,6 +445,35 @@ test_capitalization_crafted_mismatch( void ) {
   test_env_free( env );
 }
 
+/* An account with no lamports is stored without its data. */
+
+static void
+test_zero_lamport_data_dropped( void ) {
+  test_env_t env[1];
+  test_env_init( env, 1UL );
+  fd_snapin_tile_t * ctx = &env->worker[ 0 ];
+
+  uchar pubkey[ 32UL ] = { 0x77U };
+  uchar owner [ 32UL ] = { 0x42U };
+  uchar data  [ 37UL ] = { 0x01U };
+  ulong idx  = ctx->writer.batch.cnt;
+  ulong used = ctx->writer.buf_used;
+  FD_TEST( !writer_append_account( ctx, pubkey, owner, data, TEST_CAP_FULL_SLOT, 0UL, sizeof(data), 0 ) );
+  FD_TEST( ctx->writer.batch.data_lens[ idx ]==0U );
+  FD_TEST( ctx->writer.buf_used==used+sizeof(fd_accdb_disk_meta_t) );
+
+  pubkey[ 0 ] = 0x78U;
+  idx  = ctx->writer.batch.cnt;
+  used = ctx->writer.buf_used;
+  FD_TEST( !writer_append_account( ctx, pubkey, owner, data, TEST_CAP_FULL_SLOT, 1UL, sizeof(data), 0 ) );
+  FD_TEST( ctx->writer.batch.data_lens[ idx ]==(uint)sizeof(data) );
+  FD_TEST( ctx->writer.buf_used==used+sizeof(fd_accdb_disk_meta_t)+sizeof(data) );
+
+  cap_flush( env );
+  fd_accdb_snapshot_load_end( ctx->accdb );
+  test_env_free( env );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -454,6 +483,7 @@ main( int     argc,
   test_snapin_accdb( 9UL );
   test_capitalization_versions_past_2_64();
   test_capitalization_crafted_mismatch();
+  test_zero_lamport_data_dropped();
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

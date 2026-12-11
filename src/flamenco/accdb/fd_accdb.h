@@ -291,7 +291,8 @@ fd_accdb_purge( fd_accdb_t *       accdb,
    on that fork, but advancing past it or purging it is forbidden while
    any acquire on it is outstanding.
 
-   pubkeys_cnt is the number of accounts to acquire, and pubkeys is an
+   pubkeys_cnt is the number of accounts to acquire, at most
+   FD_ACCDB_MAX_TX_ACCOUNT_LOCKS for fd_accdb_acquire, and pubkeys is an
    array of pointers to the 32-byte pubkeys of the accounts to acquire.
    writable is an array of flags indicating whether each corresponding
    account in pubkeys is being acquired for read (0) or write (1).
@@ -368,6 +369,10 @@ fd_accdb_acquire( fd_accdb_t *          accdb,
                   int *                 writable,
                   fd_acc_t *            out_accs );
 
+/* fd_accdb_acquire_a and fd_accdb_acquire_b together must not acquire
+   more accounts of the largest cache class than
+   fd_accdb_largest_class_acct_max. */
+
 void
 fd_accdb_acquire_a( fd_accdb_t *          accdb,
                     fd_accdb_fork_id_t    fork_id,
@@ -404,6 +409,24 @@ void
 fd_accdb_release( fd_accdb_t * accdb,
                   ulong        accs_cnt,
                   fd_acc_t *   accs );
+
+/* fd_accdb_largest_class_acct_max returns the most accounts of the
+   largest cache class that one two-phase acquire may hold: those found
+   by fd_accdb_acquire_a plus those acquired by fd_accdb_acquire_b.  The
+   cache does not reserve for more, so the caller must not exceed it. */
+
+ulong
+fd_accdb_largest_class_acct_max( fd_accdb_t const * accdb );
+
+/* fd_accdb_release_a abandons a two-phase acquire after
+   fd_accdb_acquire_a, without calling fd_accdb_acquire_b.  It releases
+   the accounts acquired by fd_accdb_acquire_a and gives back the
+   reservations made for programdata. */
+
+void
+fd_accdb_release_a( fd_accdb_t * accdb,
+                    ulong        accs_cnt,
+                    fd_acc_t *   accs );
 
 void
 fd_accdb_release_ab( fd_accdb_t * accdb,

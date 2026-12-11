@@ -17,7 +17,7 @@ main( int     argc,
   for( ulong t=0UL; t<sizeof(test_gb)/sizeof(test_gb[0]); t++ ) {
     ulong footprint = test_gb[t] * (1UL<<30);
 
-    int ok = fd_accdb_cache_class_cnt( footprint, fd_accdb_cache_min_reserved( 1 ), class_cnt );
+    int ok = fd_accdb_cache_class_cnt( footprint, fd_accdb_cache_acquire_acct_max( 1 ), class_cnt );
 
     FD_LOG_NOTICE(( "=== %lu GiB cache === (%s)", test_gb[t],
                      ok ? "ok" : "too small" ));
@@ -28,11 +28,11 @@ main( int     argc,
       continue;
     }
 
-    /* Verify every class has at least the min_reserved floor we
+    /* Verify every class has at least the class minimum floor we
        requested above. */
 
     for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
-      FD_TEST( class_cnt[c]>=fd_accdb_cache_class_min_reserved( fd_accdb_cache_min_reserved( 1 ), c ) );
+      FD_TEST( class_cnt[c]>=fd_accdb_cache_class_min_reserved( fd_accdb_cache_acquire_acct_max( 1 ), c ) );
     }
 
     /* Verify total memory does not exceed budget. */
@@ -81,7 +81,7 @@ main( int     argc,
   /* Edge case: budget too small for the per-class minimums.  Should
      return failure and zero all class counts. */
 
-  FD_TEST( !fd_accdb_cache_class_cnt( 1UL<<20, fd_accdb_cache_min_reserved( 1 ), class_cnt ) );
+  FD_TEST( !fd_accdb_cache_class_cnt( 1UL<<20, fd_accdb_cache_acquire_acct_max( 1 ), class_cnt ) );
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
     FD_TEST( class_cnt[c]==0UL );
   }
@@ -91,25 +91,25 @@ main( int     argc,
      accounts and a bundle up to 480. */
 
   for( int bundle=0; bundle<2; bundle++ ) {
-    ulong min_reserved = fd_accdb_cache_min_reserved( bundle );
-    ulong small        = bundle ?  960UL : 192UL;
-    ulong large        = bundle ? 1440UL : 288UL;
+    ulong acct_max = fd_accdb_cache_acquire_acct_max( bundle );
+    ulong small    = bundle ? 960UL : 192UL;
+    ulong large    = bundle ? 795UL : 288UL;
 
     ulong minimum = 0UL;
     for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
       ulong expected = c==FD_ACCDB_CACHE_CLASS_CNT-1UL ? large : small;
-      FD_TEST( fd_accdb_cache_class_min_reserved( min_reserved, c )==expected );
+      FD_TEST( fd_accdb_cache_class_min_reserved( acct_max, c )==expected );
       minimum += expected*fd_accdb_cache_slot_sz[c];
     }
 
     /* A budget of exactly the minimums gives each class its minimum.
        One byte less is rejected. */
 
-    FD_TEST( fd_accdb_cache_class_cnt( minimum, min_reserved, class_cnt ) );
+    FD_TEST( fd_accdb_cache_class_cnt( minimum, acct_max, class_cnt ) );
     for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
       FD_TEST( class_cnt[c]==( c==FD_ACCDB_CACHE_CLASS_CNT-1UL ? large : small ) );
     }
-    FD_TEST( !fd_accdb_cache_class_cnt( minimum-1UL, min_reserved, class_cnt ) );
+    FD_TEST( !fd_accdb_cache_class_cnt( minimum-1UL, acct_max, class_cnt ) );
   }
   FD_LOG_NOTICE(( "class minimums: ok" ));
 
@@ -135,7 +135,7 @@ main( int     argc,
      pop_max (1.041B) exceeds that ceiling, so mirror the same clamp
      here when checking. */
 
-  FD_TEST( fd_accdb_cache_class_cnt( (all_caps_gib+1UL)*(1UL<<30), fd_accdb_cache_min_reserved( 1 ), class_cnt ) );
+  FD_TEST( fd_accdb_cache_class_cnt( (all_caps_gib+1UL)*(1UL<<30), fd_accdb_cache_acquire_acct_max( 1 ), class_cnt ) );
   FD_LOG_NOTICE(( "=== %lu GiB cache (all-caps+1) ===", all_caps_gib+1UL ));
   ulong total_caps = 0UL;
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {

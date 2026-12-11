@@ -642,14 +642,14 @@ struct fd_accdb_shmem_private {
 
   /* Hard upper bound on concurrent joiners, set at construction.
      Used to determine whether cache_class_used tracking can be
-     skipped for a given class (when max[c] >= MIN_RESERVED *
+     skipped for a given class (when max[c] >= the class minimum *
      joiner_cnt, every reservation succeeds trivially). */
   ulong joiner_cnt_max;
 
-  /* Per-joiner worst-case cache reservation, set at construction.
+  /* Maximum accounts a single acquire may request, set at construction.
      Used by fd_accdb_shmem_cache_alloc_reset (on new and on reset) to
      pick the untracked classes. */
-  ulong cache_min_reserved;
+  ulong acquire_acct_max;
 
   ulong partition_pool_off;
 
@@ -774,7 +774,7 @@ struct fd_accdb_shmem_private {
 
 /* fd_accdb_shmem_cache_alloc_reset makes every cache line FREE and
    empty, with no hints, holds or idle reservation credits.
-   cache_class_max, cache_region_off, cache_min_reserved and
+   cache_class_max, cache_region_off, acquire_acct_max and
    joiner_cnt_max must be set.  If a class has enough lines for every
    joiner's worst case at once (the class minimum per joiner), no
    reservation can overflow, and the cache_class_used sentinel
@@ -783,7 +783,7 @@ struct fd_accdb_shmem_private {
 static inline void
 fd_accdb_shmem_cache_alloc_reset( fd_accdb_shmem_t * shmem ) {
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
-    ulong worst = fd_accdb_cache_class_min_reserved( shmem->cache_min_reserved, c )*shmem->joiner_cnt_max;
+    ulong worst = fd_accdb_cache_class_min_reserved( shmem->acquire_acct_max, c )*shmem->joiner_cnt_max;
     shmem->clock_hand      [ c ].val = 0UL;
     shmem->cache_class_init[ c ].val = 0UL;
     shmem->cache_class_used[ c ].val = fd_ulong_if( shmem->cache_class_max[ c ]>=worst, ULONG_MAX, 0UL );

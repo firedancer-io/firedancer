@@ -1621,17 +1621,111 @@ test_v1_account_lock_limit( fd_svm_mini_t * mini ) {
   FD_TEST( fd_executor_validate_account_locks( env->bank, &env->txn_in, txn_out )==FD_RUNTIME_TXN_ERR_ACCOUNT_LOADED_TWICE );
 }
 
+/* The accdb cache reserves for a limited number of accounts of the
+   largest class per acquire.  Prepare rejects a bundle that needs more
+   and leaves nothing acquired.  Declared accounts are counted before
+   acquiring, and undeclared programdata after. */
+
+#define TEST_LARGE_MAX (16UL)
+
+static void
+test_bundle_largest_class_limit( fd_svm_mini_t * mini ) {
+  setup_env( env, mini );
+  fd_accdb_t *       accdb  = env->runtime->accdb;
+  fd_accdb_fork_id_t parent = env->bank->parent_accdb_fork_id;
+  FD_TEST( fd_accdb_largest_class_acct_max( accdb )==TEST_LARGE_MAX );
+
+  static uchar big[ (1UL<<20)+1UL ];
+  fd_pubkey_t  payer   = { .ul[0]=1UL };
+  fd_pubkey_t  program = { .ul[0]=2UL };
+  fd_pubkey_t  pd      = { .ul[0]=3UL };
+  fd_pubkey_t  large[ TEST_LARGE_MAX+1UL ];
+  create_test_account( accdb, env->fork_id, &payer, 1000000UL, 0U, NULL, &fd_solana_system_program_id );
+  for( ulong i=0UL; i<=TEST_LARGE_MAX; i++ ) {
+    large[ i ] = (fd_pubkey_t){ .ul = { 0xb16UL, i+1UL } };
+    create_test_account( accdb, env->fork_id, &large[ i ], 1000000UL, (uint)sizeof(big), big, &fd_solana_system_program_id );
+  }
+
+  /* Program{ programdata_address = pd }, with a large pd on the parent */
+  fd_bpf_state_t state = { .discriminant = FD_BPF_STATE_PROGRAM, .inner.program.programdata_address = pd };
+  uchar program_data[ SIZE_OF_PROGRAM ];
+  ulong out_sz = 0UL;
+  FD_TEST( !fd_bpf_state_encode( &state, program_data, sizeof(program_data), &out_sz ) );
+  create_test_account( accdb, env->fork_id, &program, 1000000UL, (uint)sizeof(program_data), program_data, &fd_solana_bpf_loader_upgradeable_program_id );
+  create_test_account( accdb, parent,       &pd,      1000000UL, (uint)sizeof(big),          big,          &fd_solana_bpf_loader_upgradeable_program_id );
+
+  fd_signature_t signature = {0};
+  fd_hash_t      blockhash;
+  fd_memset( blockhash.uc, 0xAB, sizeof(blockhash) );
+
+  /* Each case is a two transaction bundle.  The transactions declare
+     large[ lo0, hi0 ) and large[ lo1, hi1 ), and the second one may
+     also declare the program (but not its pd). */
+  struct {
+    ulong lo0, hi0;
+    ulong lo1, hi1;
+    int   has_program;
+    ulong large_cnt;   /* distinct large accounts declared */
+    int   err;
+  } const cases[] = {
+    { 0UL,  8UL,  8UL, 16UL, 0, 16UL, FD_RUNTIME_EXECUTE_SUCCESS                                },
+    { 0UL,  8UL,  8UL, 17UL, 0, 17UL, FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED },
+    { 0UL, 12UL,  4UL, 16UL, 0, 16UL, FD_RUNTIME_EXECUTE_SUCCESS                                }, /* shared accounts count once */
+    { 0UL,  8UL,  8UL, 15UL, 1, 15UL, FD_RUNTIME_EXECUTE_SUCCESS                                }, /* 15 + pd */
+    { 0UL,  8UL,  8UL, 16UL, 1, 16UL, FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED }, /* 16 + pd */
+    { 0UL,  8UL,  8UL, 16UL, 0, 16UL, FD_RUNTIME_EXECUTE_SUCCESS                                }, /* everything was given back */
+  };
+
+  for( ulong c=0UL; c<sizeof(cases)/sizeof(cases[0]); c++ ) {
+    fd_pubkey_t keys[2][ TEST_LARGE_MAX+3UL ];
+    ulong       key_cnt[2] = { 0UL, 0UL };
+    keys[0][ key_cnt[0]++ ] = payer;
+    keys[1][ key_cnt[1]++ ] = payer;
+    for( ulong i=cases[c].lo0; i<cases[c].hi0; i++ ) keys[0][ key_cnt[0]++ ] = large[ i ];
+    for( ulong i=cases[c].lo1; i<cases[c].hi1; i++ ) keys[1][ key_cnt[1]++ ] = large[ i ];
+    if( cases[c].has_program ) keys[1][ key_cnt[1]++ ] = program;
+
+    fd_txn_p_t  txn[2] = {0};
+    fd_txn_in_t in [2] = {0};
+    for( ulong i=0UL; i<2UL; i++ ) {
+      ulong sz = txn_serialize( txn[i].payload, 1UL, &signature, 1UL, 0UL, key_cnt[i]-1UL, key_cnt[i], keys[i], &blockhash );
+      txn[i].payload_sz = (ushort)sz;
+      FD_TEST( fd_txn_parse( txn[i].payload, sz, TXN( &txn[i] ), NULL ) );
+      in[i].txn              = &txn[i];
+      in[i].bundle.is_bundle = 1;
+      env->txn_out[i].err.txn_err = FD_RUNTIME_EXECUTE_SUCCESS;
+    }
+
+    int err = fd_runtime_prepare_bundle_accounts( env->runtime, env->bank, in, env->txn_out, 2UL );
+    FD_TEST( err==cases[c].err );
+    FD_TEST( env->txn_out[0].err.txn_err==cases[c].err );
+    FD_TEST( env->txn_out[1].err.txn_err==FD_RUNTIME_EXECUTE_SUCCESS );
+    if( err==FD_RUNTIME_EXECUTE_SUCCESS ) {
+      FD_TEST( env->runtime->accounts.account_cnt==1UL+cases[c].large_cnt+(ulong)cases[c].has_program );
+      FD_TEST( env->runtime->accounts.executable_cnt==(ulong)cases[c].has_program );
+      fd_runtime_fini_bundle( env->runtime );
+    }
+    FD_TEST( !env->runtime->accounts.account_cnt );
+    FD_TEST( !env->runtime->accounts.executable_cnt );
+  }
+
+  FD_LOG_NOTICE(( "test bundle largest class limit... ok" ));
+}
+
 int
 main( int     argc,
       char ** argv ) {
   fd_svm_mini_limits_t limits[1];
   fd_svm_mini_limits_default( limits );
+  /* A small largest class limit for test_bundle_largest_class_limit */
+  limits->accdb_acquire_acct_max = TEST_LARGE_MAX/2UL;
   fd_svm_mini_t * mini = fd_svm_test_boot( &argc, &argv, limits );
 
   test_execute_bundles( mini );
   test_cancel_bundle( mini );
   test_inactive_stake_update( mini );
   test_v1_account_lock_limit( mini );
+  test_bundle_largest_class_limit( mini );
 
   FD_LOG_NOTICE(( "pass" ));
   fd_svm_test_halt( mini );

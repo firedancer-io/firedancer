@@ -163,8 +163,9 @@ initialize_accdb( fd_accdb_t *         accdb,
     fd_memcpy( acc.owner, account->owner.uc, 32UL );
     acc.lamports = account->lamports;
     acc.executable = !!account->executable;
-    acc.data_len = account->data_len;
-    fd_memcpy( acc.data, account->data, account->data_len );
+    /* An account with no lamports is stored with no data */
+    acc.data_len = account->lamports ? account->data_len : 0UL;
+    fd_memcpy( acc.data, account->data, acc.data_len );
 
     fd_lthash_value_t new_hash[1];
     fd_hashes_account_lthash_simple( account->pubkey.uc, acc.owner, acc.lamports, acc.executable, account->data, account->data_len, new_hash );
