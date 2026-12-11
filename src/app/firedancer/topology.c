@@ -581,7 +581,7 @@ fd_topo_initialize( config_t * config ) {
     FOR(snapdc_tile_cnt) fd_topob_link( topo, "snapdc_in",     "snapdc_in",     FD_SNAPSHOT_DC_IN_DEPTH,                  FD_SNAPSHOT_DATA_MTU,          1UL );
 
     /**/                 fd_topob_link( topo, "snapin_manif",  "snapin_manif",  4UL,                                      sizeof(fd_snapshot_manifest_t),1UL ); /* FULL, INCREMENTAL and REPLAY_READY; snapshot retries may publish again */
-    FOR(snapct_tile_cnt) fd_topob_link( topo, "snapct_repr",   "snapct_repr",   128UL,                                    0UL,                           1UL )->permit_no_consumers = 1; /* TODO: wire in repair later */
+    /**/                 fd_topob_link( topo, "snapct_repr",   "snapct_repr",   128UL,                                    0UL,                           1UL )->permit_no_consumers = 1; /* TODO: wire in repair later */
     if( FD_LIKELY( config->tiles.gui.enabled ) ) {
       /**/               fd_topob_link( topo, "snapct_gui",    "snapct_gui",    128UL,                                    sizeof(fd_snapct_update_t),    1UL );
       FOR(snapin_tile_cnt) fd_topob_link( topo, "snapin_gui",    "snapin_gui",    128UL,                                    FD_GUI_CONFIG_PARSE_MAX_VALID_ACCT_SZ, 1UL );
@@ -840,10 +840,10 @@ fd_topo_initialize( config_t * config ) {
       }
                       fd_topob_tile_in (    topo, "snapct",  i,            "metric_in", "snapld_dc",     i,            FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED );
                       fd_topob_tile_out(    topo, "snapct",  i,                         "snapct_ld",     i                                                  );
-                      fd_topob_tile_out(    topo, "snapct",  i,                         "snapct_repr",   i                                                  );
                       fd_topob_tile_in (    topo, "snapld",  i,            "metric_in", "snapct_ld",     i,            FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED );
                       fd_topob_tile_out(    topo, "snapld",  i,                         "snapld_dc",     i                                                  );
     }
+    /**/              fd_topob_tile_out(    topo, "snapct",  fast_boot,                 "snapct_repr",   0UL                                                );
     if( FD_LIKELY( config->tiles.gui.enabled ) ) {
       /**/            fd_topob_tile_out(    topo, "snapct",  fast_boot,                 "snapct_gui",    0UL                                                );
     }
