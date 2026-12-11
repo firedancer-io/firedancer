@@ -78,6 +78,7 @@ struct fd_snapzp {
 
   /* snapshot files (all O_DIRECT write-only seekable) */
   int   snap_fd;      /* current snap being written */
+  int   write_err;    /* a write ran out of disk space this job */
   ulong snap_fd_cnt;  /* open snap fd count (see FD_SNAP_DIO_FD) */
 
   /* bump allocator for file offsets used to coordinate snapzp take
@@ -310,6 +311,7 @@ msg_start( fd_snapzp_t *                 ctx,
   ctx->fork_id       = (fd_accdb_fork_id_t){ .val = frag->fork_id };
   ctx->snapshot_slot = frag->slot;
   ctx->slot_lo       = frag->slot_lo;
+  ctx->write_err     = 0;
 
   ulong zst_err = ZSTD_CCtx_reset( ctx->zst, ZSTD_reset_session_only );
   if( FD_UNLIKELY( ZSTD_isError( zst_err ) ) ) {
@@ -337,6 +339,7 @@ msg_start( fd_snapzp_t *                 ctx,
   __atomic_store_n( &stats->compress_ticks,      0UL, __ATOMIC_RELAXED );
   __atomic_store_n( &stats->sort_ticks,          0UL, __ATOMIC_RELAXED );
   __atomic_store_n( &stats->io_blocked_ticks,    0UL, __ATOMIC_RELAXED );
+  __atomic_store_n( &stats->write_err,           0UL, __ATOMIC_RELAXED );
   __atomic_store_n( &stats->uncompressed_sz,     0UL, __ATOMIC_RELEASE );
   memset( &ctx->disk, 0, sizeof(ctx->disk) );
   ctx->sort_cnt     = 0U;
@@ -520,11 +523,17 @@ zip_flush( fd_snapzp_t * ctx ) {
   ulong off = __atomic_fetch_add( ctx->file_off, comp_asz, __ATOMIC_RELAXED );
   FD_TEST( fd_ulong_is_aligned( off,      4096UL ) );
   FD_TEST( fd_ulong_is_aligned( comp_asz, 4096UL ) );
+  if( FD_UNLIKELY( ctx->write_err ) ) return;
   t0 = fd_tickcount();
   long write_sz = pwrite( ctx->snap_fd, comp_head, comp_asz, (long)off );
   t1 = fd_tickcount();
   if( FD_UNLIKELY( write_sz!=(long)comp_asz ) ) {
-    FD_LOG_ERR(( "pwrite failed: %i-%s", errno, fd_io_strerror( errno ) ));
+    /* Out of disk space: write nothing more, snapmk drops the snapshot */
+    if( FD_UNLIKELY( write_sz<0L && errno!=ENOSPC && errno!=EDQUOT ) ) {
+      FD_LOG_ERR(( "pwrite failed: %i-%s", errno, fd_io_strerror( errno ) ));
+    }
+    ctx->write_err = 1;
+    return;
   }
   ctx->metrics.bytes_written    += comp_asz;
   ctx->metrics.io_blocked_ticks += (ulong)( t1-t0 );
@@ -961,6 +970,7 @@ returnable_frag( fd_snapzp_t *       ctx,
     __atomic_store_n( &stats->compress_ticks,      ctx->metrics.compress_ticks-ctx->snapshot_compress_ticks0,     __ATOMIC_RELAXED );
     __atomic_store_n( &stats->sort_ticks,          ctx->metrics.sort_ticks-ctx->snapshot_sort_ticks0,             __ATOMIC_RELAXED );
     __atomic_store_n( &stats->io_blocked_ticks,    ctx->metrics.io_blocked_ticks-ctx->snapshot_io_blocked_ticks0, __ATOMIC_RELAXED );
+    __atomic_store_n( &stats->write_err,           (ulong)ctx->write_err,            __ATOMIC_RELAXED );
     __atomic_store_n( &stats->uncompressed_sz,     ctx->snapshot_uncompressed_sz,    __ATOMIC_RELEASE );
     break;
   case FD_BACKUP_ORIG_DONE:

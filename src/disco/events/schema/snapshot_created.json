@@ -8,7 +8,8 @@
             "description": "Snapshot production result.",
             "variants": {
                 "success":                       { "description": "The snapshot was produced and published to the local snapshot directory." },
-                "too_many_incremental_accounts": { "description": "The incremental snapshot could not be produced because more accounts changed than snapshots.max_incremental_snapshot_accounts permits." }
+                "too_many_incremental_accounts": { "description": "The incremental snapshot could not be produced because more accounts changed than snapshots.max_incremental_snapshot_accounts permits." },
+                "not_enough_disk_space":         { "description": "The snapshot was dropped because writing it ran out of disk space." }
             }
         },
         "slot":                      { "type": "UInt64",        "compression": "DoubleDelta, ZSTD", "description": "The snapshot slot. The snapshot contains the chain state after replaying this slot." },
