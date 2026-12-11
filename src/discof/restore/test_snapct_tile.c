@@ -722,6 +722,21 @@ test_stream_instance_init( void ) {
   fd_sspeer_selector_add( ctx->selector, &key, ctx->resolved_servers[ 0 ].addr, 5000UL, 100UL, 150UL, full_hash, incr_hash );
   fd_sspeer_selector_process_cluster_slot( ctx->selector );
 
+  /* With [consensus.wait_for_supermajority_at_slot] set, a server
+     whose newest snapshot is below that slot is not taken: first no
+     server is left, then the closer one loses to the one at the
+     slot. */
+  fd_sspeer_key_t low = { .is_url = 1 };
+  strcpy( low.url.hostname, "low" );
+  low.url.resolved_addr = test_addr( 0x0A000002U, 8899 );
+  fd_sspeer_selector_add( ctx->selector, &low, low.url.resolved_addr, 1UL, 100UL, 149UL, full_hash, incr_hash );
+  fd_sspeer_selector_process_cluster_slot( ctx->selector );
+  ctx->wfs_is_configured = 1;
+  ctx->config.wfs_slot   = 151UL;
+  after_credit( ctx, NULL, NULL, &busy );
+  FD_TEST( ctx->state==FD_SNAPCT_STATE_INIT && test_publish_cnt==published );
+  ctx->config.wfs_slot   = 150UL;
+
   /* As for a snapshot download, the pick waits for gossip to settle,
      so the best server is taken and not the first one heard of. */
   after_credit( ctx, NULL, NULL, &busy );
@@ -732,6 +747,9 @@ test_stream_instance_init( void ) {
   after_credit( ctx, NULL, NULL, &busy );
   FD_TEST( ctx->state==FD_SNAPCT_STATE_READING_STREAM );
   FD_TEST( ctx->fast_boot.stream_slot==150UL && ctx->fast_boot.stream_hash[ 0 ]==0x11 && ctx->peer.full_slot==100UL && ctx->peer.full_hash[ 0 ]==0x22 );
+  FD_TEST( ctx->peer.addr.l==ctx->resolved_servers[ 0 ].addr.l );
+  fd_sspeer_selector_remove( ctx->selector, &low );
+  ctx->wfs_is_configured = 0;
   fd_ssctrl_init_t const * init = fd_chunk_to_laddr_const( output, test_publish_chunk );
   FD_TEST( test_publish_sig==FD_SNAPSHOT_MSG_CTRL_INIT_FULL && init->fast_boot_stream && !init->is_redirect && !init->file );
   FD_TEST( init->slot==150UL && init->snapshot_hash[ 0 ]==0x11 && init->snapshot_hash[ 31 ]==0x11 );

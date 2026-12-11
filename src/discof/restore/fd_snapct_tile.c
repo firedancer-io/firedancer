@@ -1043,7 +1043,7 @@ stream_after_credit( fd_snapct_tile_t *  ctx,
                      long                now ) {
   switch( ctx->state ) {
     case FD_SNAPCT_STATE_INIT: {
-      fd_sspeer_t best = fd_sspeer_selector_best( ctx->selector, 0, FD_SSPEER_SLOT_UNKNOWN, 0UL );
+      fd_sspeer_t best = fd_sspeer_selector_best( ctx->selector, 0, FD_SSPEER_SLOT_UNKNOWN, wfs_floor( ctx ) );
       if( FD_UNLIKELY( !best.addr.l ) ) {
         if( FD_UNLIKELY( now>ctx->fast_boot.give_up_nanos ) ) FD_LOG_ERR(( "timed out waiting for a server with a fast boot stream in [snapshots.sources]" ));
         if( FD_UNLIKELY( now>ctx->deadline_nanos ) ) {
@@ -1063,7 +1063,7 @@ stream_after_credit( fd_snapct_tile_t *  ctx,
     case FD_SNAPCT_STATE_COLLECTING_PEERS: {
       if( FD_UNLIKELY( !ctx->gossip.saturated && now<ctx->deadline_nanos ) ) break;
 
-      ctx->peer = fd_sspeer_selector_best( ctx->selector, 0, FD_SSPEER_SLOT_UNKNOWN, 0UL );
+      ctx->peer = fd_sspeer_selector_best( ctx->selector, 0, FD_SSPEER_SLOT_UNKNOWN, wfs_floor( ctx ) );
       if( FD_UNLIKELY( !ctx->peer.addr.l ) ) {
         ctx->deadline_nanos = now;
         set_state( ctx, FD_SNAPCT_STATE_INIT );
