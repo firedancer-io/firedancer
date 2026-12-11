@@ -408,7 +408,7 @@ struct fd_config {
 
     struct {
       int  enabled;
-      char url[ FD_URL_MAX ];
+      char bundle_url[ FD_URL_MAX ];
       char tls_domain_name[ FD_SNI_BUF_MAX ];
       char tip_distribution_program_addr[ FD_BASE58_ENCODED_32_SZ ];
       char tip_payment_program_addr[ FD_BASE58_ENCODED_32_SZ ];
@@ -416,6 +416,23 @@ struct fd_config {
       uint commission_bps;
       ulong keepalive_interval_millis;
       int   tls_cert_verify;
+      struct {
+        char url[ FD_URL_MAX ];
+        char protocol[ 16 ];
+        int  protocol_enum;
+        int  advertise_tpu;
+        int  forward_shreds;
+        struct {
+          int   pack_local_txns;
+          ulong remaining_millis;
+          ulong remaining_cus;
+        } slot_end;
+        struct {
+          char relayer_url[ FD_URL_MAX ];
+          char strategy[ 8 ];
+          int  strategy_enum;
+        } harmonic;
+      } block_engine;
     } bundle;
 
     struct {

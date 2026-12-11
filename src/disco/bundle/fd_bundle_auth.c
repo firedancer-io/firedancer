@@ -38,13 +38,14 @@ fd_bundle_auther_handle_request_fail( fd_bundle_auther_t * auther ) {
 
 static void
 fd_bundle_auther_req_challenge( fd_bundle_auther_t *   auther,
-                                fd_grpc_client_t *     client ) {
+                                fd_grpc_client_t *     client,
+                                uchar const            pubkey[ static 32 ] ) {
   if( FD_UNLIKELY( fd_grpc_client_request_is_blocked( client ) ) ) return;
 
   uchar req[ 64 ];
   fd_pb_encoder_t enc[1]; fd_pb_encoder_init( enc, req, sizeof(req) );
   FD_TEST( fd_pb_push_uint32( enc, 1U, 2U ) ); /* role = VALIDATOR */
-  FD_TEST( fd_pb_push_bytes( enc, 2U, auther->pubkey, 32UL ) ); /* pubkey */
+  FD_TEST( fd_pb_push_bytes( enc, 2U, pubkey, 32UL ) ); /* pubkey */
 
   static char const path[] = "/auth.AuthService/GenerateAuthChallenge";
   fd_grpc_h2_stream_t * request = fd_grpc_client_request_start(
@@ -65,7 +66,7 @@ fd_bundle_auther_req_challenge( fd_bundle_auther_t *   auther,
       fd_log_wallclock()+FD_BUNDLE_AUTH_REQUEST_TIMEOUT );
 
   char key_cstr[ FD_BASE58_ENCODED_32_SZ ];
-  fd_base58_encode_32( auther->pubkey, NULL, key_cstr );
+  fd_base58_encode_32( pubkey, NULL, key_cstr );
   FD_LOG_INFO(( "Requesting bundle auth challenge (identity=%s)", key_cstr ));
 }
 
@@ -120,14 +121,15 @@ fail:
 static void
 fd_bundle_auther_req_tokens( fd_bundle_auther_t *   auther,
                              fd_grpc_client_t *     client,
-                             fd_keyguard_client_t * keyguard ) {
+                             fd_keyguard_client_t * keyguard,
+                             uchar const            pubkey[ static 32 ] ) {
   if( FD_UNLIKELY( fd_grpc_client_request_is_blocked( client ) ) ) return;
 
   /* Format challenge string as '{base58(pubkey)}-{challenge}' */
   char  chal[ FD_BASE58_ENCODED_32_SZ+1UL+9UL ];
   ulong enc_len;
   char * p = chal;
-  fd_base58_encode_32( auther->pubkey, &enc_len, p );
+  fd_base58_encode_32( pubkey, &enc_len, p );
   p += enc_len;
   p = fd_cstr_append_char( p, '-' );
   p = fd_cstr_append_text( p, auther->challenge, 9UL );
@@ -138,9 +140,9 @@ fd_bundle_auther_req_tokens( fd_bundle_auther_t *   auther,
 
   uchar req[ 256 ];
   fd_pb_encoder_t enc[1]; fd_pb_encoder_init( enc, req, sizeof(req) );
-  FD_TEST( fd_pb_push_bytes( enc, 1U, chal,           chal_sz ) ); /* challenge */
-  FD_TEST( fd_pb_push_bytes( enc, 2U, auther->pubkey, 32UL    ) ); /* client_pubkey */
-  FD_TEST( fd_pb_push_bytes( enc, 3U, signed_chal,    64UL    ) ); /* signed_challenge */
+  FD_TEST( fd_pb_push_bytes( enc, 1U, chal,        chal_sz ) ); /* challenge */
+  FD_TEST( fd_pb_push_bytes( enc, 2U, pubkey,      32UL    ) ); /* client_pubkey */
+  FD_TEST( fd_pb_push_bytes( enc, 3U, signed_chal, 64UL    ) ); /* signed_challenge */
 
   static char const path[] = "/auth.AuthService/GenerateAuthTokens";
   fd_grpc_h2_stream_t * request = fd_grpc_client_request_start(
@@ -218,13 +220,14 @@ fail:
 void
 fd_bundle_auther_poll( fd_bundle_auther_t *   auther,
                        fd_grpc_client_t *     client,
-                       fd_keyguard_client_t * keyguard ) {
+                       fd_keyguard_client_t * keyguard,
+                       uchar const            pubkey[ static 32 ] ) {
   switch( auther->state ) {
   case FD_BUNDLE_AUTH_STATE_REQ_CHALLENGE:
-    fd_bundle_auther_req_challenge( auther, client );
+    fd_bundle_auther_req_challenge( auther, client, pubkey );
     break;
   case FD_BUNDLE_AUTH_STATE_REQ_TOKENS:
-    fd_bundle_auther_req_tokens( auther, client, keyguard );
+    fd_bundle_auther_req_tokens( auther, client, keyguard, pubkey );
     break;
   default:
     break;

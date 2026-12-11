@@ -12,6 +12,7 @@
 #include "../../shared_dev/commands/dev.h"
 #include "../../../choreo/votor/fd_votor_pool.h"
 #include "../../../discof/genesis/fd_genesi_tile.h"
+#include "../../../disco/bundle/fd_bundle_tile.h"
 #include "../../../disco/topo/fd_cpu_topo.h"
 #include "../../../disco/topo/fd_topob.h"
 #include "../../../disco/net/fd_net_tile.h"
@@ -399,6 +400,42 @@ test_efficient_layout( config_t const * config ) {
   free( fd_votor_pool_delete( fd_votor_pool_leave( pool ) ) );
 }
 
+static void
+test_bundle_result_links( config_t * config ) {
+  config->tiles.bundle.enabled = 1;
+  strcpy( config->tiles.bundle.bundle_url, "http://127.0.0.1:8000" );
+  strcpy( config->tiles.bundle.tip_distribution_program_addr, "11111111111111111111111111111111" );
+  strcpy( config->tiles.bundle.tip_payment_program_addr,      "11111111111111111111111111111111" );
+  strcpy( config->tiles.bundle.tip_distribution_authority,    "11111111111111111111111111111111" );
+
+  struct {
+    int          protocol; /* zero for Jito only */
+    char const * url;
+    int          results;
+  } const cases[] = {
+    { 0,                           "",                      0 },
+    { FD_BUNDLE_PROTOCOL_HARMONIC, "http://127.0.0.1:8001", 0 },
+    { FD_BUNDLE_PROTOCOL_BAM,      "http://127.0.0.1:8001", 1 },
+    { FD_BUNDLE_PROTOCOL_GRAVITY,  "tcp://127.0.0.1:8001",  1 },
+  };
+  FD_TEST( config->firedancer.layout.execle_tile_count );
+  for( ulong i=0UL; i<sizeof(cases)/sizeof(cases[0]); i++ ) {
+    config->tiles.bundle.block_engine.protocol_enum = cases[ i ].protocol;
+    strcpy( config->tiles.bundle.block_engine.url, cases[ i ].url );
+    fd_topo_initialize( config );
+
+    fd_topo_t const * topo = &config->topo;
+    ulong bundle_idx = fd_topo_find_tile( topo, "bundle", 0UL );
+    FD_TEST( bundle_idx!=ULONG_MAX );
+    fd_topo_tile_t const * bundle = &topo->tiles[ bundle_idx ];
+    FD_TEST( (fd_topo_find_tile_in_link( topo, bundle, "pack_bundle", 0UL )!=ULONG_MAX)==!!cases[ i ].protocol );
+    FD_TEST( (fd_pod_query_ulong( topo->props, "bundle_active", ULONG_MAX )!=ULONG_MAX)==!!cases[ i ].protocol );
+    for( ulong j=0UL; j<config->firedancer.layout.execle_tile_count; j++ ) {
+      FD_TEST( (fd_topo_find_tile_in_link( topo, bundle, "execle_poh", j )!=ULONG_MAX)==cases[ i ].results );
+    }
+  }
+}
+
 int
 firedancer_dev_test_run( int     argc,
                          char ** argv,
@@ -579,6 +616,7 @@ main( int     argc,
     test_net_shred_links( &config->topo );
     test_net_shred_links_reordered();
     test_efficient_layout( config );
+    test_bundle_result_links( config );
     fd_halt();
     return 0;
   }

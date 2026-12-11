@@ -3,6 +3,9 @@
 #include "../../flamenco/gossip/fd_gossip_value.h"
 #include "../../disco/repair/fd_repair_serde.h"
 #include "../../waltz/tls/fd_tls.h"
+#define HEADER_fd_src_flamenco_features_fd_features_h
+#include "../../flamenco/features/fd_features_generated.h"
+#undef HEADER_fd_src_flamenco_features_fd_features_h
 
 static uchar v1_buf [ 2UL*FD_TXN_MTU ];
 static uchar v1_txn [ FD_TXN_MAX_SZ ];
@@ -63,6 +66,59 @@ test_failov_message( void ) {
   fd_memcpy( other, fd_tls13_cli_sign_prefix, sizeof(fd_tls13_cli_sign_prefix) );
   FD_TEST( !fd_keyguard_payload_authorize( &authority, other, 146UL, FD_KEYGUARD_ROLE_FAILOV, FD_KEYGUARD_SIGN_TYPE_ED25519 ) );
   FD_TEST( !fd_keyguard_payload_authorize( &authority, other, 162UL, FD_KEYGUARD_ROLE_FAILOV, FD_KEYGUARD_SIGN_TYPE_ED25519 ) );
+}
+
+/* test_bam_auth: the bundle role signs a BAM login challenge after the
+   BAM label, as well as a Jito login challenge. */
+
+static void
+test_bam_auth( void ) {
+  fd_keyguard_authority_t authority   = {0};
+  ulong const             label_sz    = FD_KEYGUARD_BAM_AUTH_LABEL_SZ;
+  char const              challenge[] = "challenge-6f1c2a9e-3b4d-4e8f-9a1b-2c3d4e5f6a7b";
+  ulong const             sz          = label_sz+strlen( challenge );
+  uchar                   msg[ FD_KEYGUARD_BAM_AUTH_MTU+1UL ];
+  fd_memcpy( msg, FD_KEYGUARD_BAM_AUTH_LABEL, label_sz );
+  fd_memset( msg+label_sz, 'a', sizeof(msg)-label_sz );
+  fd_memcpy( msg+label_sz, challenge, strlen( challenge ) );
+
+  FD_TEST( fd_keyguard_payload_match( msg, sz, FD_KEYGUARD_SIGN_TYPE_ED25519 )==FD_KEYGUARD_PAYLOAD_BAM );
+  FD_TEST(  fd_keyguard_payload_authorize( &authority, msg, sz,                           FD_KEYGUARD_ROLE_BUNDLE, FD_KEYGUARD_SIGN_TYPE_ED25519               ) );
+  /* a challenge of 1 to 127 bytes */
+  FD_TEST(  fd_keyguard_payload_authorize( &authority, msg, label_sz+1UL,                 FD_KEYGUARD_ROLE_BUNDLE, FD_KEYGUARD_SIGN_TYPE_ED25519               ) );
+  FD_TEST(  fd_keyguard_payload_authorize( &authority, msg, FD_KEYGUARD_BAM_AUTH_MTU,     FD_KEYGUARD_ROLE_BUNDLE, FD_KEYGUARD_SIGN_TYPE_ED25519               ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, msg, label_sz,                     FD_KEYGUARD_ROLE_BUNDLE, FD_KEYGUARD_SIGN_TYPE_ED25519               ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, msg, 32UL,                         FD_KEYGUARD_ROLE_BUNDLE, FD_KEYGUARD_SIGN_TYPE_ED25519               ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, msg, FD_KEYGUARD_BAM_AUTH_MTU+1UL, FD_KEYGUARD_ROLE_BUNDLE, FD_KEYGUARD_SIGN_TYPE_ED25519               ) );
+  /* wrong sign type */
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, msg, sz,                           FD_KEYGUARD_ROLE_BUNDLE, FD_KEYGUARD_SIGN_TYPE_SHA256_ED25519        ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, msg, sz,                           FD_KEYGUARD_ROLE_BUNDLE, FD_KEYGUARD_SIGN_TYPE_PUBKEY_CONCAT_ED25519 ) );
+  /* altered label, label without its NUL, NUL in the challenge */
+  ulong const flip[ 3 ] = { 0UL, label_sz-1UL, sz-1UL };
+  uchar const val [ 3 ] = { 'Y', '_',          0       };
+  for( ulong i=0UL; i<3UL; i++ ) {
+    uchar b = msg[ flip[ i ] ];
+    msg[ flip[ i ] ] = val[ i ];
+    FD_TEST( !fd_keyguard_payload_authorize( &authority, msg, sz,                         FD_KEYGUARD_ROLE_BUNDLE, FD_KEYGUARD_SIGN_TYPE_ED25519               ) );
+    msg[ flip[ i ] ] = b;
+  }
+
+  /* No other role signs it */
+  for( int role=0; role<FD_KEYGUARD_ROLE_CNT; role++ ) {
+    if( role==FD_KEYGUARD_ROLE_BUNDLE ) continue;
+    FD_TEST( !fd_keyguard_payload_authorize( &authority, msg, sz, role, FD_KEYGUARD_SIGN_TYPE_ED25519 ) );
+  }
+
+  /* The bundle role signs a Jito login challenge, but not a ping or a
+     transaction */
+  uchar other[ 32 ];
+  fd_memset( other, 0x5a, sizeof(other) );
+  FD_TEST(  fd_keyguard_payload_authorize( &authority, other, 9UL,  FD_KEYGUARD_ROLE_BUNDLE, FD_KEYGUARD_SIGN_TYPE_PUBKEY_CONCAT_ED25519 ) );
+  fd_memcpy( other, "SOLANA_PING_PONG", 16UL );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, other, 32UL, FD_KEYGUARD_ROLE_BUNDLE, FD_KEYGUARD_SIGN_TYPE_ED25519               ) );
+  ulong msg_sz;
+  build_txn_v1( v1_buf, 1UL, 1UL, 0UL, &msg_sz );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, v1_buf, msg_sz, FD_KEYGUARD_ROLE_BUNDLE, FD_KEYGUARD_SIGN_TYPE_ED25519 ) );
 }
 
 static ulong
@@ -293,6 +349,49 @@ test_snapshot_hashes_authorize( void ) {
   FD_TEST( !fd_keyguard_payload_authorize( &authority, body, sizeof(body),      FD_KEYGUARD_ROLE_GOSSIP, FD_KEYGUARD_SIGN_TYPE_ED25519        ) );
 }
 
+static void
+test_contact_info_client_id( void ) {
+  fd_keyguard_authority_t authority = {0};
+  fd_memset( authority.identity_pubkey, 0xa5, 32UL );
+
+  uchar body[ 62 ] = {0};
+  FD_STORE( uint, body,      FD_GOSSIP_VALUE_CONTACT_INFO );
+  fd_memcpy( body+4UL, authority.identity_pubkey, 32UL );
+  FD_STORE( uint, body+54UL, FD_FEATURE_SET_ID );
+
+  body[ 58UL ] = 5U;  /* FD_GOSSIP_CONTACT_INFO_CLIENT_FIREDANCER */
+  FD_TEST(  fd_keyguard_payload_authorize( &authority, body, sizeof(body), FD_KEYGUARD_ROLE_GOSSIP, FD_KEYGUARD_SIGN_TYPE_ED25519 ) );
+  body[ 58UL ] = 9U;  /* FD_GOSSIP_CONTACT_INFO_CLIENT_HARMONIC_FIREDANCER */
+  FD_TEST(  fd_keyguard_payload_authorize( &authority, body, sizeof(body), FD_KEYGUARD_ROLE_GOSSIP, FD_KEYGUARD_SIGN_TYPE_ED25519 ) );
+  body[ 58UL ] = 12U; /* FD_GOSSIP_CONTACT_INFO_CLIENT_FIRE_BAM */
+  FD_TEST(  fd_keyguard_payload_authorize( &authority, body, sizeof(body), FD_KEYGUARD_ROLE_GOSSIP, FD_KEYGUARD_SIGN_TYPE_ED25519 ) );
+  body[ 58UL ] = 10U;
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, body, sizeof(body), FD_KEYGUARD_ROLE_GOSSIP, FD_KEYGUARD_SIGN_TYPE_ED25519 ) );
+}
+
+static void
+test_gravity_auth( void ) {
+  fd_keyguard_authority_t authority;
+  memset( &authority, 0xAA, sizeof(authority) );
+  uchar body[ FD_KEYGUARD_GRAVITY_AUTH_SZ ];
+  memcpy( body,                                      FD_KEYGUARD_GRAVITY_AUTH_PREFIX, FD_KEYGUARD_GRAVITY_AUTH_PREFIX_SZ );
+  memcpy( body+FD_KEYGUARD_GRAVITY_AUTH_PREFIX_SZ,   authority.identity_pubkey,       32UL                               );
+  memset( body+FD_KEYGUARD_GRAVITY_AUTH_PREFIX_SZ+32UL, 0x55,                         32UL                               );
+
+  FD_TEST( fd_keyguard_payload_match( body, sizeof(body), FD_KEYGUARD_SIGN_TYPE_ED25519 )==FD_KEYGUARD_PAYLOAD_GRAVITY );
+  FD_TEST(  fd_keyguard_payload_authorize( &authority, body, sizeof(body),      FD_KEYGUARD_ROLE_BUNDLE, FD_KEYGUARD_SIGN_TYPE_ED25519        ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, body, sizeof(body)-1UL,  FD_KEYGUARD_ROLE_BUNDLE, FD_KEYGUARD_SIGN_TYPE_ED25519        ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, body, sizeof(body),      FD_KEYGUARD_ROLE_BUNDLE, FD_KEYGUARD_SIGN_TYPE_SHA256_ED25519 ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, body, sizeof(body),      FD_KEYGUARD_ROLE_GOSSIP, FD_KEYGUARD_SIGN_TYPE_ED25519        ) );
+  /* another identity */
+  body[ FD_KEYGUARD_GRAVITY_AUTH_PREFIX_SZ ] ^= (uchar)1;
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, body, sizeof(body), FD_KEYGUARD_ROLE_BUNDLE, FD_KEYGUARD_SIGN_TYPE_ED25519 ) );
+  body[ FD_KEYGUARD_GRAVITY_AUTH_PREFIX_SZ ] ^= (uchar)1;
+  /* another prefix */
+  body[ 0 ] ^= (uchar)1;
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, body, sizeof(body), FD_KEYGUARD_ROLE_BUNDLE, FD_KEYGUARD_SIGN_TYPE_ED25519 ) );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -303,6 +402,9 @@ main( int     argc,
   test_vote_history_authorize();
   test_failov_message();
   test_snapshot_hashes_authorize();
+  test_contact_info_client_id();
+  test_bam_auth();
+  test_gravity_auth();
   FD_LOG_NOTICE(( "pass" ));
   return 0;
 }

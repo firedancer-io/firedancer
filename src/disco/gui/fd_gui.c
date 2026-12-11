@@ -1901,17 +1901,6 @@ fd_gui_poll( fd_gui_t * gui, long now ) {
       }
     }
 
-    ulong bundle_tile_idx = fd_topo_find_tile( gui->topo, "bundle", 0UL );
-    if( FD_LIKELY( bundle_tile_idx!=ULONG_MAX ) ) {
-      volatile ulong const * bundle_metrics = fd_metrics_tile( gui->topo->tiles[ bundle_tile_idx ].metrics );
-      int cur_state = (int)bundle_metrics[ MIDX( GAUGE, BUNDLE, CONN_STATE ) ];
-      if( FD_UNLIKELY( cur_state != gui->block_engine.status ) ) {
-        gui->block_engine.status = cur_state;
-        fd_gui_printf_block_engine( gui );
-        fd_http_server_ws_broadcast( gui->http );
-      }
-    }
-
     fd_gui_printf_health( gui );
     fd_http_server_ws_broadcast( gui->http );
 
@@ -2988,8 +2977,10 @@ fd_gui_handle_genesis_hash( fd_gui_t *        gui,
 
 void
 fd_gui_handle_block_engine_update( fd_gui_t *                              gui,
-                                   fd_bundle_block_engine_update_t const * update ) {
+                                   fd_bundle_block_engine_update_t const * update,
+                                   int                                     status ) {
   gui->block_engine.has_block_engine = 1;
+  gui->block_engine.status           = status;
 
   /* copy strings and ensure null termination within bounds */
   FD_TEST( fd_cstr_nlen( update->name,    sizeof(gui->block_engine.name   ) ) < sizeof(gui->block_engine.name   ) );

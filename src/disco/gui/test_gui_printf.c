@@ -169,6 +169,34 @@ staged( fd_http_server_t * http,
 }
 
 static void
+test_block_engine_update( fd_http_server_t * http ) {
+  fd_gui_t * gui = aligned_alloc( fd_gui_align(), fd_gui_footprint( 1UL, 1UL, 1UL ) );
+  FD_TEST( gui );
+  gui->http                          = http;
+  gui->block_engine.has_block_engine = 0;
+  gui->block_engine.status           = FD_BUNDLE_STATE_DISCONNECTED;
+
+  fd_bundle_block_engine_update_t update = { .name = "gravity", .url = "tcp://primary:1234", .ip_cstr = "192.0.2.1" };
+  for( int i=0; i<2; i++ ) {
+    int          status = i ? FD_BUNDLE_STATE_SLEEPING : FD_BUNDLE_STATE_CONNECTED;
+    char const * label  = i ? "sleeping"               : "connected";
+    ulong off = http->stage_off;
+    fd_gui_handle_block_engine_update( gui, &update, status );
+    FD_TEST( gui->block_engine.has_block_engine );
+    FD_TEST( gui->block_engine.status==status );
+
+    char  expected[ 256 ];
+    ulong len;
+    FD_TEST( fd_cstr_printf_check( expected, sizeof(expected), &len,
+                                  "{\"topic\":\"block_engine\",\"key\":\"update\",\"value\":{\"name\":\"gravity\","
+                                  "\"url\":\"tcp://primary:1234\",\"ip\":\"192.0.2.1\",\"status\":\"%s\"}}", label ) );
+    FD_TEST( http->stage_off==off+len );
+    FD_TEST( !memcmp( http->oring+(off%http->oring_sz), expected, len ) );
+  }
+  free( gui );
+}
+
+static void
 test_centi( fd_http_server_t * http ) {
   char expect[ 64 ];
   ulong len;
@@ -653,6 +681,7 @@ main( int     argc,
   fd_boot( &argc, &argv );
 
   fd_http_server_t * http = http_new();
+  test_block_engine_update( http );
   test_centi( http );
   free( fd_http_server_delete( fd_http_server_leave( http ) ) );
 

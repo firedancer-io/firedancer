@@ -34,6 +34,8 @@
 #define FD_TXN_P_FLAGS_EXECUTE_SUCCESS    (16U)
 #define FD_TXN_P_FLAGS_FEES_ONLY          (32U)
 #define FD_TXN_P_FLAGS_DURABLE_NONCE      (64U)
+#define FD_TXN_P_FLAGS_NO_REVERT          (128U) /* bundle of one that lands even if it fails, so runs outside the bundle */
+#define FD_TXN_P_FLAGS_BLOCK_ENGINE       (256U) /* submitted by the slot's block engine */
 
 #define FD_TXN_P_FLAGS_RESULT_MASK  (0xFF000000U)
 
@@ -554,10 +556,10 @@ void         fd_pack_insert_txn_cancel( fd_pack_t * pack, fd_txn_e_t * txn      
    region of memory of size bundle_meta_sz (as provided in pack_new).
    If bundle_meta is non-NULL, the contents of the memory will be copied
    to a metadata region associated with this bundle and can be retrieved
-   later with fd_pack_peek_bundle_meta.  The contents of bundle_meta is
-   not retrievable if initializer_bundle is non-zero, so you may wish to
-   just pass NULL in that case.  This function does not retain any
-   interest in the contents of bundle_meta after it returns.
+   later with fd_pack_schedule_next_microblock, or fd_pack_peek_bundle_meta
+   for a non-initializer bundle.  A NULL bundle_meta supplies zeroed
+   metadata.  This function does not retain any interest in the contents
+   of bundle_meta after it returns.
 
    txn_cnt must be in [1, MAX_TXN_PER_BUNDLE].  A txn_cnt of 1 inserts a
    single-transaction bundle which is transaction with extremely high
@@ -657,8 +659,7 @@ void                 fd_pack_insert_bundle_cancel( fd_pack_t * pack, fd_txn_e_t 
    schedule, delete, or expire call.  The size of the region pointed to
    by the returned pointer is bundle_meta_sz.  If this bundle was
    inserted with bundle_meta==NULL, then the contents of the region
-   pointed to by the returned pointer are arbitrary, but it will be safe
-   to read.
+   pointed to by the returned pointer are zero.
 
    Pack doesn't do anything special to ensure the returned pointer
    points to memory with any particular alignment.  It will naturally
@@ -730,6 +731,10 @@ void fd_pack_set_rotation_end_ns( fd_pack_t * pack, long end_ns );
    Inspecting these flags is the proper way to tell which codepath
    executed.
 
+   If bundle_meta_out is non-NULL and something is scheduled, pack
+   writes bundle_meta_sz bytes there: the selected bundle's metadata, or
+   all zeros for regular transactions.
+
    Returns the number of transactions in the scheduled microblock or
    bundle.  The return value may be 0 if there are no eligible
    transactions at the moment. */
@@ -739,7 +744,8 @@ fd_pack_schedule_next_microblock( fd_pack_t  * pack,
                                   ulong        total_cus,
                                   ulong        bank_tile,
                                   int          schedule_flags,
-                                  fd_txn_e_t * out );
+                                  fd_txn_e_t * out,
+                                  void       * bundle_meta_out );
 
 
 /* fd_pack_rebate_cus adjusts the compute unit accounting for the
@@ -793,6 +799,11 @@ ulong fd_pack_expire_before( fd_pack_t * pack, ulong expire_before );
    transaction was found (and then removed) and 0 if not.  The count
    might be >1 if a bundle was caused to be deleted. */
 ulong fd_pack_delete_transaction( fd_pack_t * pack, fd_ed25519_sig_t const * sig0 );
+
+/* fd_pack_delete_bundles removes queued block-engine submissions when
+   block_engine is 1, or Jito bundles and initializers when it is 0.
+   Regular transactions are left untouched.  Returns the number of txns deleted. */
+ulong fd_pack_delete_bundles( fd_pack_t * pack, int block_engine );
 
 /* fd_pack_end_block resets some state to prepare for the next block.
    Specifically, the per-block limits are cleared and transactions in

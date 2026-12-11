@@ -73,7 +73,9 @@ fd_keyguard_authorize_gossip( fd_keyguard_authority_t const * authority,
       uchar client_id   = data[ off ];
       (void)commit; /* Checking commit introduces a circular dependency between disco and app :'( */
       if( feature_set!=FD_FEATURE_SET_ID ) return 0;
-      if( client_id  !=5                 ) return 0; /* FD_GOSSIP_CONTACT_INFO_CLIENT_FIREDANCER */
+      if( client_id!=5  /* FD_GOSSIP_CONTACT_INFO_CLIENT_FIREDANCER */          &&
+          client_id!=9  /* FD_GOSSIP_CONTACT_INFO_CLIENT_HARMONIC_FIREDANCER */ &&
+          client_id!=12 /* FD_GOSSIP_CONTACT_INFO_CLIENT_FIRE_BAM */ ) return 0;
 
       break;
     case FD_GOSSIP_VALUE_DUPLICATE_SHRED:
@@ -351,7 +353,9 @@ fd_keyguard_payload_authorize( fd_keyguard_authority_t const * authority,
     return 1;
 
   case FD_KEYGUARD_ROLE_BUNDLE:
-    if( FD_UNLIKELY( payload_mask != FD_KEYGUARD_PAYLOAD_BUNDLE ) ) {
+    if( payload_mask==FD_KEYGUARD_PAYLOAD_GRAVITY &&
+        fd_memeq( data+FD_KEYGUARD_GRAVITY_AUTH_PREFIX_SZ, authority->identity_pubkey, 32UL ) ) return 1;
+    if( FD_UNLIKELY( payload_mask!=FD_KEYGUARD_PAYLOAD_BUNDLE && payload_mask!=FD_KEYGUARD_PAYLOAD_BAM ) ) {
       FD_LOG_WARNING(( "unauthorized payload type for bundle (mask=%#lx)", payload_mask ));
       return 0;
     }

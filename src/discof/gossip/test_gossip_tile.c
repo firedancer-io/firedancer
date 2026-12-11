@@ -368,6 +368,82 @@ test_snapshot_hashes( void ) {
   free( mem );
 }
 
+static uchar bundle_tpu_mem[ sizeof(fd_bundle_tpu_t) ] __attribute__((aligned(FD_CHUNK_ALIGN)));
+
+static void
+check_bundle_tpu( fd_bundle_tpu_t const *    tpu,
+                  long                       now,
+                  fd_gossip_contact_info_t * out_ci ) {
+  *(fd_bundle_tpu_t *)bundle_tpu_mem = *tpu;
+  ulong prev_sign = sign_cnt;
+  FD_TEST( !returnable_frag( &ctx, 4UL, 0UL, 0UL, 0UL, sizeof(fd_bundle_tpu_t), 0UL, 0UL, 0UL, NULL ) );
+  fd_gossip_advance( ctx.gossip, now, NULL, NULL );
+  FD_TEST( sign_cnt==prev_sign+1UL );
+  uchar wire[ 4UL + 32UL + 8UL + 64UL + FD_GOSSIP_VALUE_MAX_SZ ];
+  FD_STORE( uint,  wire,      FD_GOSSIP_MESSAGE_PUSH );
+  memset( wire+4UL, 0, 32UL );
+  FD_STORE( ulong, wire+36UL, 1UL );
+  memset( wire+44UL, 0, 64UL );
+  fd_memcpy( wire+108UL, sign_data, sign_sz );
+  fd_gossip_message_t msg[ 1 ];
+  FD_TEST( fd_gossip_message_deserialize( msg, wire, 108UL+sign_sz ) );
+  FD_TEST( msg->tag==FD_GOSSIP_MESSAGE_PUSH && msg->push->values_len==1UL );
+  FD_TEST( msg->push->values[ 0 ].tag==FD_GOSSIP_VALUE_CONTACT_INFO );
+  *out_ci = *msg->push->values[ 0 ].contact_info;
+}
+
+static void
+test_bundle_tpu( void ) {
+  static ulong metrics[ FD_METRICS_TOTAL_SZ/sizeof(ulong) ];
+  fd_metrics_tl = metrics;
+  uint own_ip4 = FD_IP4_ADDR( 198, 51, 100, 1 );
+  memset( ctx.my_contact_info, 0, sizeof(fd_gossip_contact_info_t) );
+  ctx.my_contact_info->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU               ] = (fd_gossip_socket_t){ .ip4=own_ip4, .port=fd_ushort_bswap( 8000 ) };
+  ctx.my_contact_info->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_QUIC          ] = (fd_gossip_socket_t){ .ip4=own_ip4, .port=fd_ushort_bswap( 8006 ) };
+  ctx.my_contact_info->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_FORWARDS      ] = (fd_gossip_socket_t){ .ip4=own_ip4, .port=fd_ushort_bswap( 8001 ) };
+  ctx.my_contact_info->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_FORWARDS_QUIC ] = (fd_gossip_socket_t){ .ip4=own_ip4, .port=fd_ushort_bswap( 8007 ) };
+  void * mem = join_gossip();
+  ctx.in[ 4 ] = (fd_gossip_in_ctx_t){ .kind = IN_KIND_BUNDLE_GOSSIP, .mem = (fd_wksp_t *)bundle_tpu_mem, .mtu = sizeof(fd_bundle_tpu_t) };
+  sign_cnt = 0UL;
+  uint tpu_ip4 = FD_IP4_ADDR( 10, 0, 0, 1 );
+  uint fwd_ip4 = FD_IP4_ADDR( 10, 0, 0, 2 );
+  long now     = fd_clock_tile_now( ctx.clock );
+  fd_gossip_contact_info_t ci[ 1 ];
+
+  /* Valid TPU and forward TPU update all four sockets (+6 for QUIC). */
+  fd_bundle_tpu_t tpu = { .ip4=tpu_ip4, .port=9000, .fwd_ip4=fwd_ip4, .fwd_port=9001 };
+  check_bundle_tpu( &tpu, now+=1000000L, ci );
+  FD_TEST( ci->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU               ].ip4==tpu_ip4 && ci->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU               ].port==fd_ushort_bswap( 9000 ) );
+  FD_TEST( ci->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_QUIC          ].ip4==tpu_ip4 && ci->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_QUIC          ].port==fd_ushort_bswap( 9006 ) );
+  FD_TEST( ci->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_FORWARDS      ].ip4==fwd_ip4 && ci->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_FORWARDS      ].port==fd_ushort_bswap( 9001 ) );
+  FD_TEST( ci->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_FORWARDS_QUIC ].ip4==fwd_ip4 && ci->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_FORWARDS_QUIC ].port==fd_ushort_bswap( 9007 ) );
+
+  /* Missing or overflowing forward TPU clears both forward sockets rather
+     than advertising port 6 or a wrapped QUIC port. */
+  tpu = (fd_bundle_tpu_t){ .ip4=tpu_ip4, .port=9000, .fwd_ip4=0U, .fwd_port=0 };
+  check_bundle_tpu( &tpu, now+=1000000L, ci );
+  FD_TEST( ci->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU               ].ip4==tpu_ip4 && ci->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU               ].port==fd_ushort_bswap( 9000 ) );
+  FD_TEST( ci->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_QUIC          ].ip4==tpu_ip4 && ci->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_QUIC          ].port==fd_ushort_bswap( 9006 ) );
+  FD_TEST( !ci->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_FORWARDS      ].ip4 && !ci->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_FORWARDS      ].port );
+  FD_TEST( !ci->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_FORWARDS_QUIC ].ip4 && !ci->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_FORWARDS_QUIC ].port );
+  tpu = (fd_bundle_tpu_t){ .ip4=tpu_ip4, .port=9000, .fwd_ip4=fwd_ip4, .fwd_port=(ushort)(USHORT_MAX-5U) };
+  check_bundle_tpu( &tpu, now+=1000000L, ci );
+  FD_TEST( !ci->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_FORWARDS      ].ip4 && !ci->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_FORWARDS      ].port );
+  FD_TEST( !ci->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_FORWARDS_QUIC ].ip4 && !ci->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_FORWARDS_QUIC ].port );
+
+  /* Zero or overflowing primary TPU restores our own contact info. */
+  tpu = (fd_bundle_tpu_t){ .ip4=tpu_ip4, .port=(ushort)(USHORT_MAX-5U), .fwd_ip4=fwd_ip4, .fwd_port=9001 };
+  check_bundle_tpu( &tpu, now+=1000000L, ci );
+  FD_TEST( ci->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU               ].ip4==own_ip4 && ci->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU               ].port==fd_ushort_bswap( 8000 ) );
+  FD_TEST( ci->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_QUIC          ].ip4==own_ip4 && ci->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_QUIC          ].port==fd_ushort_bswap( 8006 ) );
+  FD_TEST( ci->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_FORWARDS      ].ip4==own_ip4 && ci->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_FORWARDS      ].port==fd_ushort_bswap( 8001 ) );
+  FD_TEST( ci->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_FORWARDS_QUIC ].ip4==own_ip4 && ci->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_FORWARDS_QUIC ].port==fd_ushort_bswap( 8007 ) );
+  tpu = (fd_bundle_tpu_t){0};
+  check_bundle_tpu( &tpu, now+=1000000L, ci );
+  FD_TEST( ci->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU ].ip4==own_ip4 && ci->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU ].port==fd_ushort_bswap( 8000 ) );
+  free( mem );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -379,6 +455,7 @@ main( int     argc,
   test_wfs_state_transitions();
   test_wfs_stake_list();
   test_snapshot_hashes();
+  test_bundle_tpu();
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

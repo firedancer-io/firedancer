@@ -7,6 +7,7 @@
 #include "../platform/fd_sys_util.h"
 #include "../../util/tile/fd_tile_private.h"
 #include "../../ballet/toml/fd_toml.h"
+#include "../../disco/bundle/fd_bundle_tile.h"
 #include "../../disco/genesis/fd_genesis_cluster.h"
 #include "../../discof/genesis/fd_genesi_tile.h"
 #include "../../disco/net/fd_net_tile.h"
@@ -408,6 +409,25 @@ fd_config_fill( fd_config_t * config,
   }
   else if( FD_LIKELY( !strcmp( config->tiles.pack.schedule_strategy, "auction"  ) ) ) config->tiles.pack.schedule_strategy_enum = 2;
   else FD_LOG_ERR(( "[tiles.pack.schedule_strategy] %s not recognized", config->tiles.pack.schedule_strategy ));
+
+  if( config->tiles.bundle.block_engine.url[ 0 ] ) {
+    if(      FD_UNLIKELY( !config->tiles.bundle.block_engine.protocol[ 0 ]                ) ) FD_LOG_ERR(( "[tiles.bundle.block_engine.url] requires [tiles.bundle.block_engine.protocol]" ));
+    else if( FD_LIKELY( !strcmp( config->tiles.bundle.block_engine.protocol, "harmonic" ) ) ) config->tiles.bundle.block_engine.protocol_enum = FD_BUNDLE_PROTOCOL_HARMONIC;
+    else if( FD_LIKELY( !strcmp( config->tiles.bundle.block_engine.protocol, "bam"      ) ) ) config->tiles.bundle.block_engine.protocol_enum = FD_BUNDLE_PROTOCOL_BAM;
+    else if( FD_LIKELY( !strcmp( config->tiles.bundle.block_engine.protocol, "gravity"  ) ) ) config->tiles.bundle.block_engine.protocol_enum = FD_BUNDLE_PROTOCOL_GRAVITY;
+    else FD_LOG_ERR(( "[tiles.bundle.block_engine.protocol] \"%s\" not recognized", config->tiles.bundle.block_engine.protocol ));
+  } else if( FD_UNLIKELY( config->tiles.bundle.block_engine.protocol[ 0 ] ) ) {
+    FD_LOG_ERR(( "[tiles.bundle.block_engine.protocol] requires [tiles.bundle.block_engine.url]" ));
+  }
+
+  if(      FD_LIKELY( !strcmp( config->tiles.bundle.block_engine.harmonic.strategy, "fba"  ) ) ) config->tiles.bundle.block_engine.harmonic.strategy_enum = FD_BUNDLE_STRATEGY_FBA;
+  else if( FD_LIKELY( !strcmp( config->tiles.bundle.block_engine.harmonic.strategy, "fifo" ) ) ) config->tiles.bundle.block_engine.harmonic.strategy_enum = FD_BUNDLE_STRATEGY_FIFO;
+  else if( FD_LIKELY( !strcmp( config->tiles.bundle.block_engine.harmonic.strategy, "mrev" ) ) ) config->tiles.bundle.block_engine.harmonic.strategy_enum = FD_BUNDLE_STRATEGY_MREV;
+  else FD_LOG_ERR(( "[tiles.bundle.block_engine.harmonic.strategy] %s not recognized", config->tiles.bundle.block_engine.harmonic.strategy ));
+
+  if( FD_UNLIKELY( config->tiles.bundle.block_engine.slot_end.remaining_millis>10000UL ) ) {
+    FD_LOG_ERR(( "[tiles.bundle.block_engine.slot_end.remaining_millis] must be at most 10000" ));
+  }
 
   fd_config_fill_net( config );
   fd_config_fillf( config );

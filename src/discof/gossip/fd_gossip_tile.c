@@ -11,6 +11,7 @@
 #include "../../flamenco/stakes/fd_stake_weight_sort.h"
 #include "../../disco/topo/fd_dns_resolve.h"
 #include "../../disco/fd_txn_m.h"
+#include "../../disco/tiles.h"
 #include "../restore/utils/fd_ssmsg.h"
 #include "../restore/utils/fd_wfs.h"
 #include "../restore/utils/fd_ssarchive.h"
@@ -22,6 +23,7 @@
 #define IN_KIND_EPOCH         (4)
 #define IN_KIND_SNAPIN_MANIF  (6)
 #define IN_KIND_SNAPMK        (7)
+#define IN_KIND_BUNDLE_GOSSIP (8)
 
 FD_FN_CONST static inline ulong
 scratch_align( void ) {
@@ -357,6 +359,29 @@ handle_shred_version( fd_gossip_tile_ctx_t * ctx,
   fd_gossip_set_shred_version( ctx->gossip, (ushort)sig );
 }
 
+/* Advertise the bundle tile's TPU, or ours (kept in my_contact_info) if
+   it is zero.  As in Agave, the QUIC ports are the UDP ports plus 6. */
+static void
+handle_bundle_tpu( fd_gossip_tile_ctx_t *  ctx,
+                   fd_bundle_tpu_t const * tpu ) {
+  fd_gossip_socket_t sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_CNT ];
+  fd_memcpy( sockets, ctx->my_contact_info->sockets, sizeof(sockets) );
+  if( tpu->ip4 && tpu->port && tpu->port<=USHORT_MAX-6U ) {
+    sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU      ] = (fd_gossip_socket_t){ .ip4 = tpu->ip4, .port = fd_ushort_bswap( tpu->port              ) };
+    sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_QUIC ] = (fd_gossip_socket_t){ .ip4 = tpu->ip4, .port = fd_ushort_bswap( (ushort)(tpu->port+6U) ) };
+    if( tpu->fwd_ip4 && tpu->fwd_port && tpu->fwd_port<=USHORT_MAX-6U ) {
+      sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_FORWARDS      ] = (fd_gossip_socket_t){ .ip4 = tpu->fwd_ip4, .port = fd_ushort_bswap( tpu->fwd_port              ) };
+      sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_FORWARDS_QUIC ] = (fd_gossip_socket_t){ .ip4 = tpu->fwd_ip4, .port = fd_ushort_bswap( (ushort)(tpu->fwd_port+6U) ) };
+    } else {
+      sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_FORWARDS      ] = (fd_gossip_socket_t){0};
+      sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_FORWARDS_QUIC ] = (fd_gossip_socket_t){0};
+    }
+  }
+  fd_gossip_set_sockets( ctx->gossip, sockets );
+  FD_LOG_NOTICE(( "Advertising TPU " FD_IP4_ADDR_FMT ":%hu", FD_IP4_ADDR_FMT_ARGS( sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU ].ip4 ),
+                  fd_ushort_bswap( sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_TPU ].port ) ));
+}
+
 static void
 handle_epoch( fd_gossip_tile_ctx_t *      ctx,
               fd_epoch_info_msg_t const * msg ) {
@@ -566,6 +591,7 @@ returnable_frag( fd_gossip_tile_ctx_t * ctx,
     case IN_KIND_SHRED_VERSION: handle_shred_version( ctx, sig ); break;
     case IN_KIND_EPOCH:         handle_epoch( ctx, fd_chunk_to_laddr_const( ctx->in[ in_idx ].mem, chunk ) ); break;
     case IN_KIND_SNAPMK:        handle_snapmk( ctx, sig, fd_chunk_to_laddr_const( ctx->in[ in_idx ].mem, chunk ) ); break;
+    case IN_KIND_BUNDLE_GOSSIP: handle_bundle_tpu( ctx, fd_chunk_to_laddr_const( ctx->in[ in_idx ].mem, chunk ) ); break;
     case IN_KIND_SNAPIN_MANIF: {
       if( FD_LIKELY( ctx->wfs_state==FD_GOSSIP_WFS_STATE_DONE ) ) break;
 
@@ -709,6 +735,8 @@ unprivileged_init( fd_topo_t const *      topo,
       ctx->in[ i ].kind = IN_KIND_SNAPIN_MANIF;
     } else if( FD_UNLIKELY( !strcmp( link->name, "snapmk_out" ) ) ) {
       ctx->in[ i ].kind = IN_KIND_SNAPMK;
+    } else if( FD_UNLIKELY( !strcmp( link->name, "bundle_gossip" ) ) ) {
+      ctx->in[ i ].kind = IN_KIND_BUNDLE_GOSSIP;
     } else {
       FD_LOG_ERR(( "unexpected input link name %s", link->name ));
     }
@@ -746,7 +774,7 @@ unprivileged_init( fd_topo_t const *      topo,
 
   ctx->my_contact_info->outset = (ulong)FD_NANOSEC_TO_MICRO( tile->gossip.boot_timestamp_nanos );
 
-  ctx->my_contact_info->version.client      = FD_GOSSIP_CONTACT_INFO_CLIENT_FIREDANCER;
+  ctx->my_contact_info->version.client      = tile->gossip.client_id ? tile->gossip.client_id : FD_GOSSIP_CONTACT_INFO_CLIENT_FIREDANCER;
   ctx->my_contact_info->version.major       = (ushort)fd_major_version;
   ctx->my_contact_info->version.minor       = (ushort)fd_minor_version;
   ctx->my_contact_info->version.patch       = (ushort)fd_patch_version;
