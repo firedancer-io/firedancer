@@ -94,6 +94,6 @@
         "account_disk_read":          { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Account records read from disk rather than the cache" },
         "tombstone_written":          { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Records written for accounts that do not exist" },
         "key_count":                  { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Account keys stored" },
-        "stream_skipped":             { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Snapshots that got no stream because account keys were lost", "field_number": 516021087 }
+        "stream_skipped":             { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Snapshots that got no stream because account keys were lost" }
     }
 }
