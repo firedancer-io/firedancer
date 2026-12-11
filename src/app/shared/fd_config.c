@@ -122,6 +122,21 @@ fd_config_fillf( fd_config_t * config ) {
   if( FD_UNLIKELY( strcmp( config->firedancer.layout.mode, "performance" ) && strcmp( config->firedancer.layout.mode, "efficient" ) ) )
     FD_LOG_ERR(( "[layout.mode] %s not recognized", config->firedancer.layout.mode ));
 
+  fd_configf_t * f = &config->firedancer;
+  if( FD_UNLIKELY( f->layout.enable_snapshot_production && !f->snapshots.max_full_snapshots_to_keep ) ) {
+    if( FD_UNLIKELY( f->snapshots.server.enabled ) ) {
+      FD_LOG_ERR(( "[snapshots.server].enabled=true requires [snapshots].max_full_snapshots_to_keep to be nonzero" ));
+    }
+    FD_LOG_WARNING(( "[snapshots].max_full_snapshots_to_keep is 0, disabling snapshot production" ));
+    f->layout.enable_snapshot_production = 0;
+  }
+  if( FD_UNLIKELY( f->layout.enable_snapshot_production &&
+                   f->snapshots.incremental_snapshot_interval_blocks &&
+                   !f->snapshots.max_incremental_snapshots_to_keep ) ) {
+    FD_LOG_WARNING(( "[snapshots].max_incremental_snapshots_to_keep is 0, disabling incremental snapshot production" ));
+    f->snapshots.incremental_snapshot_interval_blocks = 0UL;
+  }
+
   if( FD_UNLIKELY( strcmp( config->paths.accounts, "" ) ) ) {
     replace( config->paths.accounts, "{user}", config->user );
     replace( config->paths.accounts, "{name}", config->name );
