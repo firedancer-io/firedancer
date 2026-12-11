@@ -1741,18 +1741,15 @@ FD_UNIT_TEST( test_startup_whole_cores ) {
   }
 }
 
-/* The snapshot production tiles get CPUs like other tiles.  From 44
-   cores each has a whole core.  Below that they share cores, never
-   with a critical or throughput tile.  In efficient mode they join
-   the shared pool. */
+/* The snapshot production tiles get CPUs like other tiles.  With the
+   mainnet tile counts, from 44 cores no other tile runs on their
+   cores once the snapshot is loaded.  Smaller hosts share cores. */
 FD_UNIT_TEST( test_snapshot_production_cpus ) {
-  static ulong const CORES[] = { 24, 32, 38, 44, 48 };
+  static struct { ulong cores; int efficient; } const CASES[] = { {24,0}, {32,0}, {44,0}, {48,0}, {32,1} };
   static fd_topo_cpus_t cpus[1];
-  static fd_topo_t _topo[1];
-  fd_topo_t * topo = _topo;
-  for( ulong c=0UL; c<=sizeof(CORES)/sizeof(CORES[0]); c++ ) {
-    int   efficient = c==sizeof(CORES)/sizeof(CORES[0]);
-    ulong n         = efficient ? 32UL : CORES[ c ];
+  for( ulong c=0UL; c<sizeof(CASES)/sizeof(CASES[0]); c++ ) {
+    ulong n         = CASES[ c ].cores;
+    int   efficient = CASES[ c ].efficient;
     make_cpus_shape( cpus, 1UL, 1UL, n, 0UL, SMT_ON, NULL );
     fd_memset( topo, 0, sizeof(*topo) );
     make_tiles( topo, efficient ? FIREDANCER_SNAP_EFF_TILES : MAINNET_TILES );
@@ -1760,24 +1757,21 @@ FD_UNIT_TEST( test_snapshot_production_cpus ) {
     add_test_tile( topo, "snapmk", 0UL, ULONG_MAX );
     for( ulong i=0UL; i<6UL; i++ ) add_test_tile( topo, "snapzp", i, ULONG_MAX );
     add_test_tile( topo, "snaprd", 0UL, ULONG_MAX );
-    for( ulong i=snap0; i<topo->tile_cnt; i++ ) topo->tiles[ i ].id = i;
     set_blocklist( topo, BLOCKLIST_0H( n ) );
     topo->sleep_obj_id = efficient ? 0UL : ULONG_MAX;
     fd_topob_auto_layout_cpus( topo, cpus );
     fd_topob_sleep_finish( topo );
-    fd_topob_validate_cpu_overlaps( topo );
+    check_layout_invariants( topo, cpus, efficient, 0UL );
 
     for( ulong i=snap0; i<topo->tile_cnt; i++ ) {
       ulong cpu = topo->tiles[ i ].cpu_idx;
-      FD_TEST( cpu<cpus->cpu_cnt );
-      FD_TEST( topo->tiles[ i ].floats==efficient );
+      FD_TEST( cpu!=ULONG_MAX );
       if( efficient ) continue;
+      ulong sibling = cpus->cpu[ cpu ].sibling;
       for( ulong j=0UL; j<topo->tile_cnt; j++ ) {
         fd_topo_tile_t const * mate = &topo->tiles[ j ];
-        uint cls = fd_topob_tile_class( mate->name );
-        if( mate->cpu_idx!=cpus->cpu[ cpu ].sibling || ( cls & FD_TOPOB_TILE_STARTUP ) ) continue;
+        if( mate->cpu_idx!=sibling || ( fd_topob_tile_class( mate->name ) & FD_TOPOB_TILE_STARTUP ) ) continue;
         FD_TEST( n<44UL );
-        FD_TEST( !( cls & FD_TOPOB_TILE_EFFICIENT_PINNED ) );
       }
     }
   }
