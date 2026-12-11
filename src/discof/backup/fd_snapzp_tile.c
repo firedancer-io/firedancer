@@ -129,7 +129,7 @@ struct fd_snapzp {
     __attribute__((aligned(4096))) uchar comp_buf1[ COMP_BUF_SZ ];
     struct {
       delta_read_t reads[ SORT_REC_MAX ];
-      uchar        buf[ 32UL+FD_RUNTIME_ACC_SZ_MAX ];
+      uchar        buf[ sizeof(fd_pubkey_t)+FD_RUNTIME_ACC_SZ_MAX ];
     } delta;
   };
 };
@@ -678,8 +678,8 @@ read_delta_disk( fd_snapzp_t * ctx,
     for( ; i<end; i++ ) {
       uchar const *    src = ctx->delta.buf + (reads[ i ].file_off-off);
       snap_acc_hdr_t * hdr = (snap_acc_hdr_t *)( ctx->raw + reads[ i ].raw_off );
-      fd_memcpy( hdr->owner.uc, src, 32UL );
-      fd_memcpy( hdr+1, src+32UL, hdr->data_len );
+      fd_memcpy( hdr->owner.uc, src, sizeof(hdr->owner) );
+      fd_memcpy( hdr+1, src+sizeof(hdr->owner), hdr->data_len );
       sort_rec_push( ctx, reads[ i ].raw_off );
     }
   }
@@ -714,16 +714,16 @@ msg_acc_delta( fd_snapzp_t *                 ctx,
     ulong            start = ctx->raw_buf.size;
     snap_acc_hdr_t * hdr   = (snap_acc_hdr_t *)( ctx->raw + start );
     memset( hdr, 0, sizeof(snap_acc_hdr_t) );
-    fd_memcpy( hdr->pubkey.uc, pubkey, 32UL );
+    fd_memcpy( hdr->pubkey.uc, pubkey, sizeof(hdr->pubkey) );
     hdr->lamports   = acc.lamports;
     hdr->executable = (uchar)!!acc.executable;
     hdr->data_len   = acc.data_len;
     /* Reserve space for disk accounts and fill it in file order. */
     if( source==FD_ACCDB_READ_ONE_NOCACHE_DISK ) {
-      ctx->delta.reads[ cnt++ ] = (delta_read_t){ disk_off, (uint)start, (uint)(32UL+acc.data_len) };
+      ctx->delta.reads[ cnt++ ] = (delta_read_t){ disk_off, (uint)start, (uint)(sizeof(hdr->owner)+acc.data_len) };
     } else {
       if( source==FD_ACCDB_READ_ONE_NOCACHE_CACHE ) {
-        fd_memcpy( hdr->owner.uc, acc.owner, 32UL );
+        fd_memcpy( hdr->owner.uc, acc.owner, sizeof(hdr->owner) );
         fd_memcpy( hdr+1, acc.data, acc.data_len );
       }
       sort_rec_push( ctx, start );
