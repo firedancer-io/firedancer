@@ -107,7 +107,8 @@ backtest_topo( config_t * config ) {
 
   fd_topob_wksp( topo, "backt" );
   fd_topo_tile_t * backt_tile = fd_topob_tile( topo, "backt", "backt", "metric_in", NEXT_CPU, 0, 0, 0 );
-  backt_tile->allow_shutdown = 1;
+  backt_tile->allow_shutdown   = 1;
+  backt_tile->outlives_startup = 1;
 
   fd_topob_wksp( topo, "replay" );
   fd_topo_tile_t * replay_tile = fd_topob_tile( topo, "replay", "replay", "metric_in", NEXT_CPU, 1, 0, 0 );
