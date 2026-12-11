@@ -41,9 +41,9 @@ FD_STATIC_ASSERT( SORT_REC_MAX*sizeof(ulong) <= COMP_BUF_SZ, sort_scratch  );
 #define DELTA_READ_MAX (2UL<<20)
 
 typedef struct {
-  ulong file_off;
-  uint  raw_off;
-  uint  sz;
+  ulong file_off; /* byte offset of the owner in accounts.db */
+  uint  raw_off;  /* byte offset of the account header in ctx->raw */
+  uint  sz;       /* owner and account data in bytes */
 } delta_read_t;
 
 struct fd_snapzp {
