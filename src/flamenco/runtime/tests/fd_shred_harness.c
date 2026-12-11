@@ -459,7 +459,7 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
       root_blk_mr = FD_LOAD( fd_mr32_t, marker->header.parent_block_id.uc );
       break;
     }
-    if( rec->fec_set_idx && marker->kind==FD_BLOCK_MARKER_KIND_UPDATE_PARENT && rec->slot>input->root_slot && marker->update_parent.new_parent_slot==input->root_slot ) {
+    if( rec->fec_set_idx && completed[ k-1UL ].data_complete && marker->kind==FD_BLOCK_MARKER_KIND_UPDATE_PARENT && rec->slot>input->root_slot && marker->update_parent.new_parent_slot==input->root_slot ) {
       root_blk_mr = FD_LOAD( fd_mr32_t, marker->update_parent.new_parent_block_id.uc );
       break;
     }
@@ -515,7 +515,7 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
     fd_block_marker_t marker[1];
     ulong             parent = ULONG_MAX;
     if( !rec->fec_set_idx ) parent = rec->slot-rec->parent_off;
-    else if( !fd_block_marker_de( marker, rec->payload, rec->shred_sz[ 0 ] ) && marker->kind==FD_BLOCK_MARKER_KIND_UPDATE_PARENT ) parent = marker->update_parent.new_parent_slot;
+    else if( completed[ k-1UL ].data_complete && !fd_block_marker_de( marker, rec->payload, rec->shred_sz[ 0 ] ) && marker->kind==FD_BLOCK_MARKER_KIND_UPDATE_PARENT ) parent = marker->update_parent.new_parent_slot;
     int reaches = parent==input->root_slot || ( parent>input->root_slot && parent<rec->slot && whole_at[ parent-input->root_slot ]!=ULONG_MAX );
     linked = rec->fec_set_idx ? ( linked | reaches ) : reaches;
     at     = rec->fec_set_idx ? fd_ulong_max( at, rec->shred_idx ) : rec->shred_idx;
