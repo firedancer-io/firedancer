@@ -30,7 +30,10 @@
 #define IN_KIND_REPLAY       (4UL)
 
 /* Minimum time between microblocks per execle.  Zero disables pacing. */
-#define MICROBLOCK_DURATION_NS  (0L)
+#define MICROBLOCK_DURATION_NS  (2000L) /* skip the fseq read until an execle can plausibly be done */
+
+/* Most passes in a row that skip input polling to drain a backlog */
+#define PACK_DRAIN_MAX (8UL)
 
 /* There are 151 accepted blockhashes.  The execle tile does the final
    check, but making this as precise as possible limits spam.  When we
@@ -352,9 +355,9 @@ typedef struct {
 
   ulong    execle_cnt;
   ulong    execle_idle_bitset; /* bit i is 1 if we've observed *execle_current[i]==execle_expect[i] */
-  int      poll_cursor; /* in [0, execle_cnt), the next execle to poll */
   int      use_consumed_cus;
   long     skip_cnt;
+  ulong    drain_cnt; /* consecutive passes that skipped input polling */
   ulong *  execle_current[ FD_PACK_MAX_EXECLE_TILES ];
   ulong    execle_expect[ FD_PACK_MAX_EXECLE_TILES  ];
   /* execle_ready_at[x] means don't check execle x until tickcount is at
@@ -694,9 +697,51 @@ next_deadline( fd_pack_ctx_t * ctx ) {
 }
 
 static inline void
+publish_microblock( fd_pack_ctx_t *     ctx,
+                    fd_stem_context_t * stem,
+                    int                 i,
+                    fd_txn_e_t *        microblock_dst,
+                    ulong               schedule_cnt,
+                    long                now,
+                    long                now2 ) {
+  fd_pack_out_ctx_t * execle_out = &ctx->execle_out[ i ];
+  ulong tsorig = (ulong)fd_frag_meta_ts_comp( now  );
+  ulong tspub  = (ulong)fd_frag_meta_ts_comp( now2 );
+  ulong chunk  = execle_out->chunk;
+  ulong msg_sz = schedule_cnt*sizeof(fd_txn_e_t);
+  fd_microblock_execle_trailer_t * trailer = (fd_microblock_execle_trailer_t*)(microblock_dst+schedule_cnt);
+  trailer->bank_idx = ctx->leader_bank_idx;
+  trailer->bank_seq = ctx->leader_bank_seq;
+  trailer->microblock_idx = ctx->slot_microblock_cnt;
+  trailer->pack_idx = ctx->pack_idx;
+  trailer->pack_txn_idx = ctx->pack_txn_cnt;
+  trailer->is_bundle = !!(microblock_dst->txnp->flags & FD_TXN_P_FLAGS_BUNDLE);
+
+  /* When sending MAX_TXN_PER_MICROBLOCK transactions as fd_txn_e_t
+     to execle, there must be room for the trailer at the end. */
+  FD_STATIC_ASSERT( MAX_TXN_PER_MICROBLOCK*sizeof(fd_txn_e_t)+sizeof(fd_microblock_execle_trailer_t)<=MAX_MICROBLOCK_SZ, pack_execle_mtu );
+
+  ulong sig = fd_disco_poh_sig( ctx->leader_slot, POH_PKT_TYPE_MICROBLOCK, (ulong)i );
+  ctx->execle_expect[ i ] = fd_stem_publish( stem, execle_out->out_idx, sig, chunk, msg_sz+sizeof(fd_microblock_execle_trailer_t), 0UL, tsorig, tspub );
+  ctx->execle_ready_at[i] = now2 + (long)ctx->microblock_duration_ticks;
+  execle_out->chunk = fd_dcache_compact_next( execle_out->chunk, msg_sz+sizeof(fd_microblock_execle_trailer_t), execle_out->chunk0, execle_out->wmark );
+  ctx->slot_microblock_cnt += fd_ulong_if( trailer->is_bundle, schedule_cnt, 1UL );
+  ctx->pack_idx += fd_uint_if( trailer->is_bundle, (uint)schedule_cnt, 1U );
+  ctx->pack_txn_cnt += schedule_cnt;
+  ctx->slot_bundle_txn_cnt += fd_ulong_if( trailer->is_bundle, schedule_cnt, 0UL );
+
+  ctx->execle_idle_bitset &= ~(1UL<<i);
+  ctx->skip_cnt           = 0L;
+  fd_pack_pacing_update_consumed_cus( ctx->pacer, fd_pack_current_block_cost( ctx->pack ), now2 );
+
+  ctx->last_sched_metrics->time = now2;
+  fd_pack_get_sched_metrics( ctx->pack, ctx->last_sched_metrics->sched_results );
+}
+
+static inline void
 after_credit( fd_pack_ctx_t *     ctx,
               fd_stem_context_t * stem,
-              int *               opt_poll_in FD_PARAM_UNUSED,
+              int *               opt_poll_in,
               int *               charge_busy ) {
   if( FD_UNLIKELY( (ctx->skip_cnt--)>0L ) ) return; /* It would take ages for this to hit LONG_MIN */
 
@@ -706,50 +751,27 @@ after_credit( fd_pack_ctx_t *     ctx,
 
   int pacing_execle_cnt = (int)fd_ulong_min( fd_pack_pacing_enabled_bank_cnt( ctx->pacer, now ), execle_cnt );
 
-  /* If any execle are busy, check one of the busy ones see if it is
-     still busy. */
-  if( FD_LIKELY( ctx->execle_idle_bitset!=fd_ulong_mask_lsb( (int)execle_cnt ) ) ) {
-    int   poll_cursor = ctx->poll_cursor;
-    ulong busy_bitset = (~ctx->execle_idle_bitset) & fd_ulong_mask_lsb( (int)execle_cnt );
-
-    /* Suppose execle_cnt is 4 and idle_bitset looks something like this
-       (pretending it's a uchar):
-                0000 1001
-                       ^ busy cursor is 1
-       Then busy_bitset is
-                0000 0110
-       Rotate it right by 2 bits
-                1000 0001
-       Find lsb returns 0, so busy cursor remains 2, and we poll
-       execle 2.
-
-       If instead idle_bitset were
-                0000 1110
-                       ^
-       The rotated version would be
-                0100 0000
-       Find lsb will return 6, so busy cursor would be set to 0, and
-       we'd poll execle 0, which is the right one. */
-    poll_cursor++;
-    poll_cursor = (poll_cursor + fd_ulong_find_lsb( fd_ulong_rotate_right( busy_bitset, (poll_cursor&63) ) )) & 63;
+  /* Mark every execle that has finished its microblock idle. */
+  ulong busy_bitset = (~ctx->execle_idle_bitset) & fd_ulong_mask_lsb( (int)execle_cnt );
+  while( busy_bitset ) {
+    int i = fd_ulong_find_lsb( busy_bitset );
+    busy_bitset = fd_ulong_pop_lsb( busy_bitset );
 
     if( FD_UNLIKELY(
         /* if microblock duration is 0, bypass the execle_ready_at check
            to avoid a potential cache miss.  Can't use an ifdef here
            because FD_UNLIKELY is a macro, but the compiler should
            eliminate the check easily. */
-        ( (MICROBLOCK_DURATION_NS==0L) || (ctx->execle_ready_at[poll_cursor]<now) ) &&
-        (fd_fseq_query( ctx->execle_current[poll_cursor] )==ctx->execle_expect[poll_cursor]) ) ) {
+        ( (MICROBLOCK_DURATION_NS==0L) || (ctx->execle_ready_at[i]<now) ) &&
+        (fd_fseq_query( ctx->execle_current[i] )==ctx->execle_expect[i]) ) ) {
       *charge_busy = 1;
-      ctx->execle_idle_bitset |= 1UL<<poll_cursor;
+      ctx->execle_idle_bitset |= 1UL<<i;
 
       long complete_duration = -fd_tickcount();
-      int completed = fd_pack_microblock_complete( ctx->pack, (ulong)poll_cursor );
+      int completed = fd_pack_microblock_complete( ctx->pack, (ulong)i );
       complete_duration      += fd_tickcount();
       if( FD_LIKELY( completed ) ) fd_histf_sample( ctx->complete_duration, (ulong)complete_duration );
     }
-
-    ctx->poll_cursor = poll_cursor;
   }
 
 
@@ -932,8 +954,9 @@ after_credit( fd_pack_ctx_t *     ctx,
     }
   }
 
-  /* Try to schedule the next microblock. */
-  if( FD_LIKELY( ctx->execle_idle_bitset ) ) { /* Optimize for schedule */
+  /* Schedule a microblock to every idle execle. */
+  long now2 = now; /* end of the last schedule attempt */
+  while( FD_LIKELY( ctx->execle_idle_bitset ) ) { /* Optimize for schedule */
     any_ready = 1;
 
     int i = fd_ulong_find_lsb( ctx->execle_idle_bitset );
@@ -965,62 +988,44 @@ after_credit( fd_pack_ctx_t *     ctx,
     fd_txn_e_t * microblock_dst = fd_chunk_to_laddr( execle_out->mem, execle_out->chunk );
     long schedule_duration = -fd_tickcount();
     ulong schedule_cnt = fd_pack_schedule_next_microblock( ctx->pack, CUS_PER_MICROBLOCK, (ulong)i, flags, microblock_dst );
-    schedule_duration      += fd_tickcount();
+    now2 = fd_tickcount();
+    schedule_duration += now2;
     fd_histf_sample( (schedule_cnt>0UL) ? ctx->schedule_duration : ctx->no_sched_duration, (ulong)schedule_duration );
 
     if( fd_pack_auction_running( ctx->pack ) ) {
       /* End the auction early if we have reached the CU limit. */
       if( fd_pack_current_block_cost( ctx->pack )>=ctx->auction_cu_limit ) {
         auction_end( ctx, now, FD_METRICS_ENUM_PACK_AUCTION_END_REASON_V_LIMIT_IDX );
+        now2 = fd_tickcount();
       }
     }
 
     if( FD_LIKELY( schedule_cnt ) ) {
       any_scheduled = 1;
-      long  now2   = fd_tickcount();
-      ulong tsorig = (ulong)fd_frag_meta_ts_comp( now  ); /* A bound on when we observed execle was idle */
-      ulong tspub  = (ulong)fd_frag_meta_ts_comp( now2 );
-      ulong chunk  = execle_out->chunk;
-      ulong msg_sz = schedule_cnt*sizeof(fd_txn_e_t);
-      fd_microblock_execle_trailer_t * trailer = (fd_microblock_execle_trailer_t*)(microblock_dst+schedule_cnt);
-      trailer->bank_idx = ctx->leader_bank_idx;
-      trailer->bank_seq = ctx->leader_bank_seq;
-      trailer->microblock_idx = ctx->slot_microblock_cnt;
-      trailer->pack_idx = ctx->pack_idx;
-      trailer->pack_txn_idx = ctx->pack_txn_cnt;
-      trailer->is_bundle = !!(microblock_dst->txnp->flags & FD_TXN_P_FLAGS_BUNDLE);
-
-      /* When sending MAX_TXN_PER_MICROBLOCK transactions as fd_txn_e_t
-         to execle, there must be room for the trailer at the end. */
-      FD_STATIC_ASSERT( MAX_TXN_PER_MICROBLOCK*sizeof(fd_txn_e_t)+sizeof(fd_microblock_execle_trailer_t)<=MAX_MICROBLOCK_SZ, pack_execle_mtu );
-
-      ulong sig = fd_disco_poh_sig( ctx->leader_slot, POH_PKT_TYPE_MICROBLOCK, (ulong)i );
-      ctx->execle_expect[ i ] = fd_stem_publish( stem, execle_out->out_idx, sig, chunk, msg_sz+sizeof(fd_microblock_execle_trailer_t), 0UL, tsorig, tspub );
-      ctx->execle_ready_at[i] = now2 + (long)ctx->microblock_duration_ticks;
-      execle_out->chunk = fd_dcache_compact_next( execle_out->chunk, msg_sz+sizeof(fd_microblock_execle_trailer_t), execle_out->chunk0, execle_out->wmark );
-      ctx->slot_microblock_cnt += fd_ulong_if( trailer->is_bundle, schedule_cnt, 1UL );
-      ctx->pack_idx += fd_uint_if( trailer->is_bundle, (uint)schedule_cnt, 1U );
-      ctx->pack_txn_cnt += schedule_cnt;
-      ctx->slot_bundle_txn_cnt += fd_ulong_if( trailer->is_bundle, schedule_cnt, 0UL );
-
-      ctx->execle_idle_bitset = fd_ulong_pop_lsb( ctx->execle_idle_bitset );
-      ctx->skip_cnt           = (long)schedule_cnt * fd_long_if( ctx->use_consumed_cus, (long)execle_cnt/2L, 1L );
-      fd_pack_pacing_update_consumed_cus( ctx->pacer, fd_pack_current_block_cost( ctx->pack ), now2 );
-
-      ctx->last_sched_metrics->time = now2;
-      fd_pack_get_sched_metrics( ctx->pack, ctx->last_sched_metrics->sched_results );
-
-      /* If we're using CU rebates, then we have one in for each execle
-         in addition to the two normal ones.  We want to skip schedule
-         attempts for (execle_cnt + 1) link polls after a successful
-         schedule attempt. */
-      fd_long_store_if( ctx->use_consumed_cus, &(ctx->skip_cnt), (long)(ctx->execle_cnt + 1) );
-    }
+      int is_bundle = !!(microblock_dst->txnp->flags & FD_TXN_P_FLAGS_BUNDLE);
+      publish_microblock( ctx, stem, i, microblock_dst, schedule_cnt, now, now2 );
+      /* The next bundle may need a crank first, and the slot or an
+         auction may have ended or the pacer slowed down */
+      if( FD_UNLIKELY( is_bundle ) ) break;
+      if( FD_UNLIKELY( ctx->slot_microblock_cnt>=ctx->slot_max_microblocks ) ) break;
+      if( FD_UNLIKELY( fd_clock_tile_tickcount_to_wallclock( ctx->clock, now2 )>=ctx->slot_end_ns ) ) break;
+      if( FD_UNLIKELY( ctx->strategy==FD_PACK_STRATEGY_AUCTION && now<ctx->auction_final_start_tick &&
+                       ( now2>=ctx->auction_next_tick || now2>=ctx->auction_final_start_tick ) ) ) break;
+      pacing_execle_cnt = (int)fd_ulong_min( fd_pack_pacing_enabled_bank_cnt( ctx->pacer, now2 ), execle_cnt );
+    } else break;
   }
+
+  /* Drain a backlog before taking in more, while it drains (something
+     was scheduled this pass), and unless an initializer bundle waits on
+     its rebate, which arrives on an in.  Poll at least every
+     PACK_DRAIN_MAX passes for replay control and rebates. */
+  int drain = any_scheduled && fd_pack_avail_txn_cnt( ctx->pack )>64UL && !fd_pack_initializer_bundle_pending( ctx->pack );
+  ctx->drain_cnt = fd_ulong_if( drain && ctx->drain_cnt<PACK_DRAIN_MAX, ctx->drain_cnt+1UL, 0UL );
+  if( FD_LIKELY( ctx->drain_cnt ) ) *opt_poll_in = 0;
 
   update_metric_state( ctx, now, FD_PACK_METRIC_STATE_EXECLES,     any_ready     );
   update_metric_state( ctx, now, FD_PACK_METRIC_STATE_MICROBLOCKS, any_scheduled );
-  now = fd_tickcount();
+  now = any_ready ? now2 : fd_tickcount();
   update_metric_state( ctx, now, FD_PACK_METRIC_STATE_TRANSACTIONS, fd_pack_avail_txn_cnt( ctx->pack )>0 );
 
   /* Did we send the maximum allowed microblocks? Then end the slot. */
@@ -1668,8 +1673,8 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->limits.slot_max_v1_account_locks    = limits_lower->max_v1_account_locks;
 
   ctx->execle_cnt       = tile->pack.execle_tile_count;
-  ctx->poll_cursor      = 0;
   ctx->skip_cnt         = 0L;
+  ctx->drain_cnt        = 0UL;
   ctx->execle_idle_bitset = fd_ulong_mask_lsb( (int)tile->pack.execle_tile_count );
   for( ulong i=0UL; i<tile->pack.execle_tile_count; i++ ) {
     ulong busy_obj_id = fd_pod_queryf_ulong( topo->props, ULONG_MAX, "execle_busy.%lu", i );
@@ -1766,8 +1771,9 @@ populate_allowed_fds( fd_topo_t const *      topo,
 }
 
 #define STEM_BURST (2UL)
+#define STEM_STICKY_POLL_MAX (4UL)
 
-#define STEM_LAZY  (128L*3000L)
+#define STEM_LAZY  (32000L)
 
 #define STEM_CALLBACK_CONTEXT_TYPE  fd_pack_ctx_t
 #define STEM_CALLBACK_CONTEXT_ALIGN alignof(fd_pack_ctx_t)

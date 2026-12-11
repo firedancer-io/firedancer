@@ -2178,6 +2178,11 @@ fd_pack_set_initializer_bundles_ready( fd_pack_t * pack ) {
   pack->initializer_bundle_state = FD_PACK_IB_STATE_READY;
 }
 
+int
+fd_pack_initializer_bundle_pending( fd_pack_t const * pack ) {
+  return pack->initializer_bundle_state==FD_PACK_IB_STATE_PENDING;
+}
+
 void
 fd_pack_set_rotation_end_ns( fd_pack_t * pack,
                              long        end_ns ) {
