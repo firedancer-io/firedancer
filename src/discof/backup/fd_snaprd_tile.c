@@ -39,9 +39,10 @@ struct fd_snaprd {
   fd_accdb_shmem_t const * accdb;
 
   /* these are valid while reading a snapshot of accdb partition bounds */
-  struct {
+  struct fd_snaprd_part {
     ulong file_off;
     ulong sz;
+    uchar layer;
   } part[ SNAPRD_PART_MAX ];
   ulong part_cnt;
   ulong part_idx;
@@ -186,11 +187,12 @@ next_partition( fd_snaprd_t * ctx ) {
 
 static int
 backup_disk_capture( fd_snaprd_t * ctx ) {
-  FD_CHECK_CRIT( fd_accdb_snapshot_sync_state( fd_accdb_shmem_snapshot_sync( ctx->accdb ) )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING,
-                 "backup capture outside snapshot_sync RUNNING" );
+  FD_CHECK_CRIT( fd_accdb_snapshot_sync_state( fd_accdb_shmem_snapshot_sync( ctx->accdb ) )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING_DISK,
+                 "backup capture outside snapshot_sync RUNNING_DISK" );
 
-  /* Accounts evicted during the cache pass may still be on their way
-     to disk, so wait for those writers before sampling the bounds. */
+  /* Accounts evicted during the cache pass or written to the
+     just-rotated write heads may still be on their way to disk, so wait
+     for those writers before sampling the pinned partition bounds. */
   if( FD_UNLIKELY( fd_accdb_shmem_writer_barrier_poll( ctx->accdb, ctx->barrier ) ) ) return 0;
 
   ulong part_max = fd_accdb_shmem_partition_max( ctx->accdb );
@@ -203,25 +205,39 @@ backup_disk_capture( fd_snaprd_t * ctx ) {
   ctx->part_cnt = 0UL;
   ulong export_total_bytes = 0UL;
   for( ulong i=0UL; i<part_max; i++ ) {
-    /* the accdb partitions might grow after we save offsets into
-       ctx->part, but we can safely ignore any future data (newly added
-       rooted accounts will have been saved from cache, and non-rooted
-       accounts are ignored regardless) */
-
     fd_accdb_shmem_partition_info_t info[ 1 ];
     fd_accdb_shmem_partition_info( ctx->accdb, i, info );
 
-    ulong sz = info->write_offset_raw;
-    if( FD_UNLIKELY( info->is_write_head && sz>part_sz ) ) return 0; /* mid-rotation, retry */
+    if( !info->snap_pinned ) continue;
+    ulong sz = info->write_offset;
     FD_CHECK_CRIT( sz<=part_sz, "accdb partition write_offset exceeds partition size" );
 
     if( !sz ) continue;
-    if( FD_UNLIKELY( info->compaction_offset>=sz ) ) continue; /* already compacted, partition effectively dead */
+    if( FD_UNLIKELY( info->compaction_offset>=sz ) ) continue;
     ctx->part[ ctx->part_cnt ].file_off = i*part_sz;
     ctx->part[ ctx->part_cnt ].sz       = sz;
+    ctx->part[ ctx->part_cnt ].layer    = info->layer;
     ctx->part_cnt++;
     export_total_bytes += sz;
   }
+
+  /* Sort pinned partitions by compaction layer ascending (Layer-0 ->
+     Layer-1 -> Layer-2) so hot, heavily-fragmented Layer-0 partitions
+     are scanned and unpinned first. */
+  ulong write_pos = 0UL;
+  for( uchar target_layer=0; target_layer<FD_ACCDB_COMPACTION_LAYER_CNT; target_layer++ ) {
+    for( ulong i=write_pos; i<ctx->part_cnt; i++ ) {
+      if( ctx->part[ i ].layer==target_layer ) {
+        if( i!=write_pos ) {
+          struct fd_snaprd_part tmp = ctx->part[ write_pos ];
+          ctx->part[ write_pos ] = ctx->part[ i ];
+          ctx->part[ i ] = tmp;
+        }
+        write_pos++;
+      }
+    }
+  }
+
   ctx->metrics.export_progress_bytes = 0UL;
   ctx->metrics.export_total_bytes    = export_total_bytes;
 
@@ -288,8 +304,8 @@ after_credit( fd_snaprd_t *       ctx,
 
   FD_CHECK_CRIT( *stem->cr_avail <= UINT_MAX, "cr_avail underflow" );
   FD_CHECK_CRIT( ctx->part_cur <= ctx->part_sz, "partition cursor overflow" );
-  FD_CHECK_CRIT( fd_accdb_snapshot_sync_state( fd_accdb_shmem_snapshot_sync( ctx->accdb ) )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING,
-                 "accdb resumed compaction while backup read in progress" );
+  FD_CHECK_CRIT( fd_accdb_snapshot_sync_state( fd_accdb_shmem_snapshot_sync( ctx->accdb ) )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING_DISK,
+                 "accdb left RUNNING_DISK while backup read in progress" );
 
   ulong burst_rem = STEM_BURST;
   while( ctx->state==SNAPRD_STATE_READ && stem->cr_avail[ 0 ] && burst_rem-- ) {
@@ -323,6 +339,7 @@ after_credit( fd_snaprd_t *       ctx,
 
     ctx->part_cur += frag_sz;
 
+    int part_end = (frag_sz>0UL && ctx->part_cur==ctx->part_sz);
     int eom = 0;
     if( FD_UNLIKELY( ctx->part_cur==ctx->part_sz && !next_partition( ctx ) ) ) {
       ctx->state = SNAPRD_STATE_DONE;
@@ -330,7 +347,7 @@ after_credit( fd_snaprd_t *       ctx,
     }
 
     ulong sz    = fd_ulong_min( frag_sz, (ulong)USHORT_MAX );
-    ulong ctl   = fd_frag_meta_ctl( FD_BACKUP_ORIG_DISK_FRAG, 0, eom, 0 );
+    ulong ctl   = fd_frag_meta_ctl( FD_BACKUP_ORIG_DISK_FRAG, part_end, eom, 0 );
     ulong tspub = frag_sz;
     fd_stem_publish( stem, 0UL, src_off, chunk, sz, ctl, 0UL, tspub );
     ctx->out.chunk = fd_dcache_compact_next( chunk, read_len, ctx->out.chunk0, ctx->out.wmark );

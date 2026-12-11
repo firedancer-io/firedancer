@@ -3254,6 +3254,324 @@ test_reservation_credits( void ) {
   test_teardown( a, fd );
 }
 
+/* Helper: drive snapshot_sync transition synchronously in single-threaded tests. */
+
+static void
+test_snap_sync( fd_accdb_t *       accdb,
+                fd_accdb_shmem_t * shmem,
+                ulong              req,
+                ulong              expect ) {
+  fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, req );
+  for( ulong iter=0UL; iter<10000UL; iter++ ) {
+    drain_background( accdb );
+    if( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==expect ) return;
+  }
+  FD_LOG_ERR(( "snapshot_sync failed to reach %lu (stuck at %lu)",
+               expect, fd_accdb_snapshot_sync_state( &shmem->snapshot_sync ) ));
+}
+
+/* test_snapshot_concurrent_rooting_and_compaction exercises:
+   - Middle-fork pruning ([snap] [pruned] [live forks]) over 50 rooted
+     slots rewriting small and 10 MiB accounts, closing pre-existing
+     accounts (shadowing tombstones), and closing fresh accounts.
+   - Exact S-state reads via fd_accdb_read_one_at_gen(G_S) vs live-fork
+     reads via acquire / read_one_nocache / exists / lamports / data_len.
+   - PIN_DISK write-head rotation and progressive partition pinning:
+     pinned partitions are skipped while newer unpinned partitions
+     compact and recycle; unpinning lets previously pinned partitions
+     compact.
+   - Post-snapshot incremental drain of snap_retire_set cleaning up both
+     V_S(P) and shadowing tombstones V_R(P). */
+
+static void
+test_snapshot_concurrent_rooting_and_compaction( void ) {
+  int fd;
+  ulong const part_sz = 16UL<<20; /* 16 MiB partitions so 10 MiB writes roll quickly */
+  fd_accdb_t * accdb = test_setup_ex( &fd, 4096UL, 64UL, 512UL, 32UL, part_sz,
+                                      64UL<<20, TEST_CACHE_MIN_RESERVED, 1UL, 1024UL );
+  fd_accdb_shmem_t * shmem = test_shmem_mem;
+
+  static uchar big_buf[ 10UL<<20 ];
+  static uchar rd_buf [ 10UL<<20 ];
+  ulong const big_sz = 10UL<<20;
+
+  uchar pk_hot  [ 32 ] = { 0xA1 };
+  uchar pk_close[ 32 ] = { 0xA2 };
+  uchar pk_big  [ 32 ] = { 0xA3 };
+  uchar pk_fresh[ 32 ] = { 0xA4 };
+  uchar pk_stay [ 32 ] = { 0xA5 };
+
+  fd_accdb_fork_id_t cur = fd_accdb_attach_child( accdb, SENTINEL );
+
+  /* Seed snapshot slot S state. */
+  uchar d_hot0[ 64 ];   memset( d_hot0,   0x11, sizeof(d_hot0)   );
+  uchar d_cls0[ 64 ];   memset( d_cls0,   0x22, sizeof(d_cls0)   );
+  uchar d_stay[ 64 ];   memset( d_stay,   0x33, sizeof(d_stay)   );
+  memset( big_buf, 0x44, big_sz );
+
+  accdb_write( accdb, cur, pk_hot,   1000UL, d_hot0,  sizeof(d_hot0), owner2 );
+  accdb_write( accdb, cur, pk_close, 2000UL, d_cls0,  sizeof(d_cls0), owner2 );
+  accdb_write( accdb, cur, pk_big,   3000UL, big_buf, big_sz,         owner2 );
+  accdb_write( accdb, cur, pk_stay,  4000UL, d_stay,  sizeof(d_stay), owner2 );
+
+  /* Write a couple more 10 MiB accounts before S so we have at least one
+     closed Layer-0 partition AND an active Layer-0 write head. */
+  for( ulong j=0UL; j<3UL; j++ ) {
+    uchar pk_fill[ 32 ] = { 0xB0, (uchar)j };
+    memset( big_buf, (int)(0x50U+j), big_sz );
+    accdb_write( accdb, cur, pk_fill, 5000UL+j, big_buf, big_sz, owner2 );
+  }
+
+  /* Flush cache so snapshot accounts sit on disk as well. */
+  for( ulong iter=0UL; iter<8UL; iter++ ) drain_background( accdb );
+
+  /* Capture snapshot generation G_S and start FULL snapshot. */
+  uint snap_gen = shmem->generation - 1U;
+  test_snap_sync( accdb, shmem, FD_ACCDB_SNAPSHOT_SYNC_START_FULL, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+  FD_TEST( shmem->snap_active==1 );
+  FD_TEST( shmem->snap_gen==snap_gen );
+
+  ulong accounts_at_S = fd_accdb_shmetrics( accdb )->accounts_total;
+  FD_TEST( accounts_at_S==7UL ); /* 4 named + 3 fill */
+
+  /* Advance root through 50 slots during the active snapshot. */
+  for( ulong s=1UL; s<=50UL; s++ ) {
+    fd_accdb_fork_id_t next = fd_accdb_attach_child( accdb, cur );
+
+    /* Rewrite pk_hot every slot. */
+    uchar d_hot[ 64 ]; memset( d_hot, (int)(0x80U+(s&0x7FU)), sizeof(d_hot) );
+    accdb_write( accdb, next, pk_hot, 1000UL+s, d_hot, sizeof(d_hot), owner3 );
+
+    /* Close pk_close at slot 1, recreate at slot 20, close again at slot 30. */
+    if( s==1UL || s==30UL ) {
+      accdb_write( accdb, next, pk_close, 0UL, NULL, 0UL, owner2 );
+    } else if( s==20UL ) {
+      uchar d_re[ 64 ]; memset( d_re, 0x99, sizeof(d_re) );
+      accdb_write( accdb, next, pk_close, 2500UL, d_re, sizeof(d_re), owner3 );
+    }
+
+    /* Rewrite 10 MiB pk_big every 10 slots so middle 10 MiB versions must be pruned! */
+    if( (s%10UL)==0UL ) {
+      memset( big_buf, (int)(0xA0U+s), big_sz );
+      accdb_write( accdb, next, pk_big, 3000UL+s, big_buf, big_sz, owner3 );
+    }
+
+    /* Write a brand-new fresh tombstone (never existed at S) -> must be dropped immediately! */
+    pk_fresh[ 1 ] = (uchar)s;
+    accdb_write( accdb, next, pk_fresh, 0UL, NULL, 0UL, owner2 );
+
+    fd_accdb_advance_root( accdb, next );
+    drain_background( accdb );
+    cur = next;
+
+    /* Verify exact S state via fd_accdb_read_one_at_gen(G_S). */
+    ulong lam; int exec; uchar own[32]; ulong dlen;
+    int rc = fd_accdb_read_one_at_gen( accdb, snap_gen, pk_hot, &lam, &exec, own, rd_buf, &dlen );
+    FD_TEST( rc!=FD_ACCDB_READ_ONE_NOCACHE_MISS && lam==1000UL && dlen==64UL && rd_buf[0]==0x11 );
+
+    rc = fd_accdb_read_one_at_gen( accdb, snap_gen, pk_close, &lam, &exec, own, rd_buf, &dlen );
+    FD_TEST( rc!=FD_ACCDB_READ_ONE_NOCACHE_MISS && lam==2000UL && dlen==64UL && rd_buf[0]==0x22 );
+
+    rc = fd_accdb_read_one_at_gen( accdb, snap_gen, pk_big, &lam, &exec, own, rd_buf, &dlen );
+    FD_TEST( rc!=FD_ACCDB_READ_ONE_NOCACHE_MISS && lam==3000UL && dlen==big_sz && rd_buf[0]==0x44 && rd_buf[big_sz-1UL]==0x44 );
+
+    /* Verify live queries see exact latest rooted state! */
+    FD_TEST( fd_accdb_exists( accdb, cur, pk_hot )==1 );
+    FD_TEST( fd_accdb_lamports( accdb, cur, pk_hot )==1000UL+s );
+    FD_TEST( fd_accdb_data_len( accdb, cur, pk_hot )==64UL );
+
+    int expect_close_live = (s>=20UL && s<30UL);
+    FD_TEST( fd_accdb_exists( accdb, cur, pk_close )==expect_close_live );
+    FD_TEST( fd_accdb_lamports( accdb, cur, pk_close )==(expect_close_live ? 2500UL : 0UL) );
+    FD_TEST( fd_accdb_data_len( accdb, cur, pk_close )==(expect_close_live ? 64UL : 0UL) );
+    ulong live_lam = 999UL;
+    FD_TEST( accdb_read( accdb, cur, pk_close, &live_lam, NULL, NULL, NULL )==expect_close_live );
+    rc = fd_accdb_read_one_nocache( accdb, cur, pk_close, &lam, &exec, own, rd_buf, &dlen );
+    FD_TEST( (rc!=FD_ACCDB_READ_ONE_NOCACHE_MISS)==expect_close_live );
+
+    /* Verify fresh tombstones were dropped and middle versions pruned:
+       at most accounts_at_S + 3 (hot, close, big) live versions! */
+    FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total<=accounts_at_S+3UL );
+  }
+
+  /* Exactly 3 superseded S-versions (pk_hot, pk_close, pk_big) should be in snap_retire_set. */
+  FD_TEST( shmem->snap_retire_cnt==3UL );
+
+  /* Phase 1 -> Phase 2: PIN_DISK rotates active write heads and pins closed partitions. */
+  test_snap_sync( accdb, shmem, FD_ACCDB_SNAPSHOT_SYNC_PIN_DISK, FD_ACCDB_SNAPSHOT_SYNC_RUNNING_DISK );
+
+  ulong pinned_cnt = 0UL;
+  ulong pinned_layer0_idx = ULONG_MAX;
+  ulong part_max_at_pin = fd_accdb_shmem_partition_max( shmem );
+  for( ulong i=0UL; i<part_max_at_pin; i++ ) {
+    fd_accdb_shmem_partition_info_t info[1];
+    fd_accdb_shmem_partition_info( shmem, i, info );
+    if( info->is_write_head ) {
+      /* Active write heads must NEVER be pinned, and must have rotated to offset 0! */
+      FD_TEST( !info->snap_pinned );
+      FD_TEST( info->write_offset==0UL );
+    } else if( info->write_offset==0UL || info->compaction_offset>=info->write_offset ) {
+      /* Free / already-compacted partitions must NEVER be pinned! */
+      FD_TEST( !info->snap_pinned );
+    } else {
+      FD_TEST( info->snap_pinned==1 );
+      pinned_cnt++;
+      if( info->layer==0 && pinned_layer0_idx==ULONG_MAX ) pinned_layer0_idx = i;
+    }
+  }
+  FD_TEST( pinned_cnt>=1UL );
+
+  /* Enqueue a pinned partition for compaction (if not already queued), AND
+     write + overwrite new 10 MiB accounts AFTER PIN_DISK so a newer unpinned
+     partition gets enqueued BEHIND the pinned one on compaction_dlist[0]. */
+  ulong compactions_before = fd_accdb_shmetrics( accdb )->compactions_completed;
+  for( ulong r=0UL; r<6UL; r++ ) {
+    fd_accdb_fork_id_t next = fd_accdb_attach_child( accdb, cur );
+    uchar pk_churn[ 32 ] = { 0xC0 };
+    memset( big_buf, (int)(0xC0U+r), big_sz );
+    accdb_write( accdb, next, pk_churn, 9000UL+r, big_buf, big_sz, owner3 );
+    fd_accdb_advance_root( accdb, next );
+    cur = next;
+    for( ulong t=0UL; t<8UL; t++ ) drain_background( accdb );
+  }
+  /* Compaction MUST have completed on the newer unpinned partitions while
+     leaving every pinned partition untouched! */
+  FD_TEST( fd_accdb_shmetrics( accdb )->compactions_completed>compactions_before );
+  for( ulong i=0UL; i<part_max_at_pin; i++ ) {
+    fd_accdb_shmem_partition_info_t info[1];
+    fd_accdb_shmem_partition_info( shmem, i, info );
+    if( info->snap_pinned ) {
+      FD_TEST( info->compaction_offset<info->write_offset );
+    }
+  }
+
+  /* Progressively unpin one pinned partition and verify it can now compact. */
+  if( pinned_layer0_idx!=ULONG_MAX ) {
+    fd_accdb_shmem_snapshot_unpin_partition( shmem, pinned_layer0_idx );
+    fd_accdb_shmem_partition_info_t info[1];
+    fd_accdb_shmem_partition_info( shmem, pinned_layer0_idx, info );
+    FD_TEST( info->snap_pinned==0 );
+  }
+
+  /* Finish snapshot: DONE -> IDLE, then drain snap_retire_set completely. */
+  test_snap_sync( accdb, shmem, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
+  FD_TEST( shmem->snap_active==0 );
+  for( ulong i=0UL; i<fd_accdb_shmem_partition_max( shmem ); i++ ) {
+    fd_accdb_shmem_partition_info_t info[1];
+    fd_accdb_shmem_partition_info( shmem, i, info );
+    FD_TEST( !info->snap_pinned );
+  }
+
+  for( ulong iter=0UL; iter<100UL && shmem->snap_retire_cnt; iter++ ) drain_background( accdb );
+  FD_TEST( shmem->snap_retire_cnt==0UL );
+  FD_TEST( !fd_accdb_requests_pending( accdb ) );
+
+  /* After draining, both V_S(pk_close) AND its shadowing tombstone V_R(pk_close)
+     must be gone!  Live accounts: pk_hot, pk_big, pk_stay, 3 fills, pk_churn = 7. */
+  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==7UL );
+  FD_TEST( fd_accdb_exists( accdb, cur, pk_close )==0 );
+  FD_TEST( fd_accdb_lamports( accdb, cur, pk_hot )==1050UL );
+  FD_TEST( fd_accdb_lamports( accdb, cur, pk_big )==3050UL );
+
+  test_teardown( accdb, fd );
+}
+
+/* test_snapshot_incremental_delta_concurrent_rooting verifies:
+   - delta.head captured before root release stays an immutable prefix
+     [0, latched_head) while concurrent root_level writes after S_inc
+     append past latched_head.
+   - fd_accdb_read_one_at_gen(G_{S_inc}) observes exact S_inc state,
+     including returning MISS for accounts closed at S_inc even after
+     later slots recreate them! */
+
+static void
+test_snapshot_incremental_delta_concurrent_rooting( void ) {
+  int fd;
+  fd_accdb_t * accdb = test_setup_ex( &fd, 1024UL, 64UL, 128UL, 16UL, 16UL<<20,
+                                      32UL<<20, TEST_CACHE_MIN_RESERVED, 1UL, 512UL );
+  fd_accdb_shmem_t * shmem = test_shmem_mem;
+
+  fd_accdb_fork_id_t cur = fd_accdb_attach_child( accdb, SENTINEL );
+  uchar pk_a[ 32 ] = { 0xE1 };
+  uchar pk_b[ 32 ] = { 0xE2 };
+  uchar pk_c[ 32 ] = { 0xE3 };
+  uchar pk_d[ 32 ] = { 0xE4 };
+  uchar data[ 32 ] = { 0x55 };
+
+  accdb_write( accdb, cur, pk_a, 100UL, data, sizeof(data), owner2 );
+  accdb_write( accdb, cur, pk_b, 200UL, data, sizeof(data), owner2 );
+  accdb_write( accdb, cur, pk_c, 300UL, data, sizeof(data), owner2 );
+
+  /* Produce full snapshot at S_full to reset delta. */
+  test_snap_sync( accdb, shmem, FD_ACCDB_SNAPSHOT_SYNC_START_FULL, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+  test_snap_sync( accdb, shmem, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
+  FD_TEST( shmem->delta.head==0UL );
+
+  /* Advance root to S_inc: modify A & B, close C. */
+  fd_accdb_fork_id_t f_inc = fd_accdb_attach_child( accdb, cur );
+  data[0] = 0x61; accdb_write( accdb, f_inc, pk_a, 110UL, data, sizeof(data), owner2 );
+  data[0] = 0x62; accdb_write( accdb, f_inc, pk_b, 220UL, data, sizeof(data), owner2 );
+  accdb_write( accdb, f_inc, pk_c, 0UL, NULL, 0UL, owner2 );
+  fd_accdb_advance_root( accdb, f_inc );
+  drain_background( accdb );
+  cur = f_inc;
+
+  uint snap_inc_gen = shmem->generation - 1U;
+  test_snap_sync( accdb, shmem, FD_ACCDB_SNAPSHOT_SYNC_START_INCR, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+  ulong latched_head = shmem->delta.head;
+  FD_TEST( latched_head==3UL );
+
+  /* Snapshot the latched delta pubkeys to verify immutability. */
+  fd_accdb_delta_t const * delta_pool = (fd_accdb_delta_t const *)( (uchar const *)shmem + shmem->delta.ele_off );
+  uchar saved_pks[ 3 ][ 32 ];
+  for( ulong i=0UL; i<3UL; i++ ) memcpy( saved_pks[ i ], delta_pool[ i ].pubkey, 32UL );
+
+  /* Concurrently advance root 10 more slots: overwrite A & B, RECREATE C,
+     and create brand-new D! */
+  for( ulong s=1UL; s<=10UL; s++ ) {
+    fd_accdb_fork_id_t next = fd_accdb_attach_child( accdb, cur );
+    data[0] = (uchar)(0x70U+s);
+    accdb_write( accdb, next, pk_a, 1000UL+s, data, sizeof(data), owner3 );
+    accdb_write( accdb, next, pk_b, 2000UL+s, data, sizeof(data), owner3 );
+    accdb_write( accdb, next, pk_c, 3000UL+s, data, sizeof(data), owner3 );
+    pk_d[ 1 ] = (uchar)s;
+    accdb_write( accdb, next, pk_d, 4000UL+s, data, sizeof(data), owner3 );
+    fd_accdb_advance_root( accdb, next );
+    drain_background( accdb );
+    cur = next;
+  }
+
+  /* Latched delta prefix [0, latched_head) must be untouched, while live
+     delta.head grew past latched_head with the new D accounts. */
+  FD_TEST( shmem->delta.head==3UL+10UL );
+  for( ulong i=0UL; i<3UL; i++ ) {
+    FD_TEST( !memcmp( saved_pks[ i ], delta_pool[ i ].pubkey, 32UL ) );
+  }
+
+  /* Verify fd_accdb_read_one_at_gen(snap_inc_gen) returns exact S_inc state! */
+  ulong lam; int exec; uchar own[32]; uchar rdata[64]; ulong dlen;
+  FD_TEST( fd_accdb_read_one_at_gen( accdb, snap_inc_gen, pk_a, &lam, &exec, own, rdata, &dlen )!=FD_ACCDB_READ_ONE_NOCACHE_MISS );
+  FD_TEST( lam==110UL && rdata[0]==0x61 );
+  FD_TEST( fd_accdb_read_one_at_gen( accdb, snap_inc_gen, pk_b, &lam, &exec, own, rdata, &dlen )!=FD_ACCDB_READ_ONE_NOCACHE_MISS );
+  FD_TEST( lam==220UL && rdata[0]==0x62 );
+  /* C was closed at S_inc -> MUST read as MISS (tombstone) at snap_inc_gen even
+     though live root recreated C with 3010 lamports! */
+  FD_TEST( fd_accdb_read_one_at_gen( accdb, snap_inc_gen, pk_c, &lam, &exec, own, rdata, &dlen )==FD_ACCDB_READ_ONE_NOCACHE_MISS );
+  FD_TEST( lam==0UL );
+  FD_TEST( fd_accdb_lamports( accdb, cur, pk_c )==3010UL );
+  /* D did not exist at S_inc -> MUST read as MISS. */
+  pk_d[ 1 ] = 1;
+  FD_TEST( fd_accdb_read_one_at_gen( accdb, snap_inc_gen, pk_d, &lam, &exec, own, rdata, &dlen )==FD_ACCDB_READ_ONE_NOCACHE_MISS );
+
+  /* Finish incremental snapshot and drain snap_retire_set. */
+  test_snap_sync( accdb, shmem, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
+  for( ulong iter=0UL; iter<100UL && shmem->snap_retire_cnt; iter++ ) drain_background( accdb );
+  FD_TEST( shmem->snap_retire_cnt==0UL );
+  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==13UL ); /* A, B, C + 10 D */
+
+  test_teardown( accdb, fd );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -3411,6 +3729,12 @@ main( int     argc,
 
   FD_LOG_NOTICE(( "test_release_alloc ..." ));
   test_release_alloc();
+
+  FD_LOG_NOTICE(( "test_snapshot_concurrent_rooting_and_compaction ..." ));
+  test_snapshot_concurrent_rooting_and_compaction();
+
+  FD_LOG_NOTICE(( "test_snapshot_incremental_delta_concurrent_rooting ..." ));
+  test_snapshot_incremental_delta_concurrent_rooting();
 
   FD_LOG_NOTICE(( "success" ));
 

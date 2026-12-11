@@ -160,6 +160,7 @@ struct fd_accdb_shmem_partition_info {
   uchar compaction_state;   /* 0=idle, 1=queued, 2=compacting                   */
   uchar is_write_head;      /* non-zero if this partition is the active write   */
                             /* head for any layer at the time of the snapshot   */
+  uchar snap_pinned;        /* non-zero while pinned for snapshot disk export   */
 };
 
 typedef struct fd_accdb_shmem_partition_info fd_accdb_shmem_partition_info_t;
@@ -196,6 +197,14 @@ fd_accdb_shmem_writer_barrier_poll( fd_accdb_shmem_t const *          accdb,
 ulong const *
 fd_accdb_shmem_snapshot_sync( fd_accdb_shmem_t const * accdb );
 
+/* fd_accdb_shmem_snapshot_unpin_partition clears the snapshot
+   compaction pin on partition_idx once snapmk has finished parsing all
+   records from it. */
+
+void
+fd_accdb_shmem_snapshot_unpin_partition( fd_accdb_shmem_t * accdb,
+                                         ulong              partition_idx );
+
 FD_PROTOTYPES_END
 
 /* fd_accdb_delta tracks account addresses changed since a full snap.
@@ -219,15 +228,16 @@ FD_STATIC_ASSERT( __builtin_offsetof(fd_accdb_delta_t, next)==32UL, delta_ele_ne
    - IDLE -> {START_FULL,START_INCR}
    - START_FULL -> RUNNING
    - START_INCR -> {RUNNING,FAIL}
-   - RUNNING -> DONE
-   - FAIL -> DONE
-   - DONE -> IDLE */
-#define FD_ACCDB_SNAPSHOT_SYNC_IDLE       (0UL) /* accdb: steady state */
-#define FD_ACCDB_SNAPSHOT_SYNC_START_FULL (1UL) /* client: i want to create a full snapshot */
-#define FD_ACCDB_SNAPSHOT_SYNC_START_INCR (2UL) /* client: i want to create an incremental snapshot */
-#define FD_ACCDB_SNAPSHOT_SYNC_RUNNING    (3UL) /* accdb: ack, snapshot creation active */
-#define FD_ACCDB_SNAPSHOT_SYNC_DONE       (4UL) /* client: i am done snapshotting */
-#define FD_ACCDB_SNAPSHOT_SYNC_FAIL       (5UL) /* accdb: error during incremental creation */
+   - RUNNING -> PIN_DISK -> RUNNING_DISK
+   - {RUNNING,RUNNING_DISK,FAIL} -> DONE -> IDLE */
+#define FD_ACCDB_SNAPSHOT_SYNC_IDLE         (0UL) /* accdb: steady state */
+#define FD_ACCDB_SNAPSHOT_SYNC_START_FULL   (1UL) /* client: i want to create a full snapshot */
+#define FD_ACCDB_SNAPSHOT_SYNC_START_INCR   (2UL) /* client: i want to create an incremental snapshot */
+#define FD_ACCDB_SNAPSHOT_SYNC_RUNNING      (3UL) /* accdb: ack, snapshot creation active (cache/delta phase) */
+#define FD_ACCDB_SNAPSHOT_SYNC_DONE         (4UL) /* client: i am done snapshotting */
+#define FD_ACCDB_SNAPSHOT_SYNC_FAIL         (5UL) /* accdb: error during incremental creation */
+#define FD_ACCDB_SNAPSHOT_SYNC_PIN_DISK     (6UL) /* client: rotate write heads & pin live partitions for disk scan */
+#define FD_ACCDB_SNAPSHOT_SYNC_RUNNING_DISK (7UL) /* accdb: ack, live partitions pinned & immutable */
 
 static inline ulong
 fd_accdb_snapshot_sync_state( ulong const * sync ) {

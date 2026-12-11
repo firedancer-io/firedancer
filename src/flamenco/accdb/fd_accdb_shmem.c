@@ -101,6 +101,8 @@ fd_accdb_shmem_footprint( ulong max_accounts,
   if( FD_UNLIKELY( max_incremental_accounts>UINT_MAX ) ) return 0UL;
   ulong delta_chain_cnt = fd_ulong_pow2_up( (max_incremental_accounts>>1) + (max_incremental_accounts&1UL) );
 
+  ulong snap_retire_word_cnt = (max_accounts+63UL) / 64UL;
+
   ulong l;
   l = FD_LAYOUT_INIT;
   l = FD_LAYOUT_APPEND( l, FD_ACCDB_SHMEM_ALIGN,     sizeof(fd_accdb_shmem_t)                                );
@@ -119,6 +121,7 @@ fd_accdb_shmem_footprint( ulong max_accounts,
   }
   l = FD_LAYOUT_APPEND( l, alignof(uint),            delta_chain_cnt*sizeof(uint)                            );
   l = FD_LAYOUT_APPEND( l, alignof(fd_accdb_delta_t),max_incremental_accounts*sizeof(fd_accdb_delta_t)       );
+  l = FD_LAYOUT_APPEND( l, alignof(ulong),           snap_retire_word_cnt*sizeof(ulong)                      );
   return FD_LAYOUT_FINI( l, FD_ACCDB_SHMEM_ALIGN );
 }
 
@@ -278,6 +281,8 @@ fd_accdb_shmem_new( void * shmem,
     return NULL;
   }
 
+  ulong snap_retire_word_cnt = (max_accounts+63UL) / 64UL;
+
   FD_SCRATCH_ALLOC_INIT( l, shmem );
   fd_accdb_shmem_t * accdb = FD_SCRATCH_ALLOC_APPEND( l, FD_ACCDB_SHMEM_ALIGN,     sizeof(fd_accdb_shmem_t)                                );
   void * _fork_pool_ele    = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_fork_shmem_t), max_live_slots*sizeof(fd_accdb_fork_shmem_t)      );
@@ -297,6 +302,7 @@ fd_accdb_shmem_new( void * shmem,
   }
   void * _delta_map  = FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),             delta_chain_cnt*sizeof(uint)                      );
   void * _delta_pool = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_delta_t), max_incremental_accounts*sizeof(fd_accdb_delta_t) );
+  void * _snap_retire = FD_SCRATCH_ALLOC_APPEND( l, alignof(ulong),           snap_retire_word_cnt*sizeof(ulong)                );
 
   fd_memset( _acc_map, 0xFF, chain_cnt*sizeof(uint) );
 
@@ -327,7 +333,10 @@ fd_accdb_shmem_new( void * shmem,
   fd_accdb_partition_t * partition_pool = partition_pool_join( partition_pool_new( _partition_pool, partition_cnt ) );
   FD_TEST( partition_pool );
   for( ulong i=0UL; i<partition_cnt; i++ ) {
-    partition_pool_ele( partition_pool, i )->write_offset = 0UL;
+    fd_accdb_partition_t * p = partition_pool_ele( partition_pool, i );
+    p->write_offset      = 0UL;
+    p->compaction_offset = 0UL;
+    p->snap_pinned       = 0;
   }
 
   for( ulong k=0UL; k<FD_ACCDB_COMPACTION_LAYER_CNT; k++ ) {
@@ -338,7 +347,8 @@ fd_accdb_shmem_new( void * shmem,
   deferred_free_dlist_t * deferred_free = deferred_free_dlist_join( deferred_free_dlist_new( _deferred_free_dlist ) );
   FD_TEST( deferred_free );
 
-  fd_memset( _delta_map, 0xFF, delta_chain_cnt*sizeof(uint) );
+  fd_memset( _delta_map,   0xFF, delta_chain_cnt*sizeof(uint) );
+  fd_memset( _snap_retire, 0,    snap_retire_word_cnt*sizeof(ulong) );
 
   accdb->seed = seed;
   accdb->root_fork_id = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
@@ -396,8 +406,14 @@ fd_accdb_shmem_new( void * shmem,
   accdb->deferred_fork_head   = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
   accdb->deferred_fork_tail   = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
 
-  accdb->epoch          = 1UL;
-  accdb->snapshot_sync  = FD_ACCDB_SNAPSHOT_SYNC_IDLE;
+  accdb->epoch                = 1UL;
+  accdb->snapshot_sync        = FD_ACCDB_SNAPSHOT_SYNC_IDLE;
+  accdb->snap_active          = 0;
+  accdb->snap_gen             = 0U;
+  accdb->snap_retire_off      = (ulong)_snap_retire - (ulong)shmem;
+  accdb->snap_retire_word_cnt = snap_retire_word_cnt;
+  accdb->snap_retire_cnt      = 0UL;
+  accdb->snap_retire_cursor   = 0UL;
   accdb->joiner_cnt     = 0UL;
   for( ulong i=0UL; i<FD_ACCDB_MAX_JOINERS; i++ ) accdb->joiner_epochs[ i ].val = ULONG_MAX;
 
@@ -545,6 +561,7 @@ fd_accdb_shmem_partition_info( fd_accdb_shmem_t const *          accdb,
   uchar compacting       = FD_VOLATILE_CONST( p->compacting_now );
   uchar queued           = FD_VOLATILE_CONST( p->queued );
   out->compaction_state  = compacting ? 2 : ( queued ? 1 : 0 );
+  out->snap_pinned       = __atomic_load_n( &p->snap_pinned, __ATOMIC_ACQUIRE );
 }
 
 FD_STATIC_ASSERT( sizeof(((fd_accdb_shmem_writer_barrier_t *)0)->bits)*8UL==FD_ACCDB_MAX_JOINERS, barrier_width );
@@ -581,4 +598,13 @@ fd_accdb_shmem_writer_barrier_poll( fd_accdb_shmem_t const *          accdb,
 ulong const *
 fd_accdb_shmem_snapshot_sync( fd_accdb_shmem_t const * accdb ) {
   return &accdb->snapshot_sync;
+}
+
+void
+fd_accdb_shmem_snapshot_unpin_partition( fd_accdb_shmem_t * accdb,
+                                         ulong              partition_idx ) {
+  FD_CHECK_CRIT( partition_idx<accdb->partition_cnt, "snapshot unpin partition index out of range" );
+  fd_accdb_partition_t * partition_pool = (fd_accdb_partition_t *)( (uchar *)accdb + accdb->partition_pool_off );
+  fd_accdb_partition_t * p              = partition_pool_ele( partition_pool, partition_idx );
+  __atomic_store_n( &p->snap_pinned, (uchar)0, __ATOMIC_RELEASE );
 }
