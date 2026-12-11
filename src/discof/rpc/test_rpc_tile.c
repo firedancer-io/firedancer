@@ -1027,6 +1027,39 @@ main( int     argc,
         "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"Encoded binary (base 58) data should be less than 128 bytes, please use Base64 encoding.\"},\"id\":1}" );
   }
 
+  /* -- account reads while the snapshots load -- */
+  {
+    static char const balance[]   = "{\"jsonrpc\":\"2.0\",\"result\":{\"context\":{\"apiVersion\":\"" FD_RPC_AGAVE_API_VERSION "\",\"slot\":42},\"value\":1000000},\"id\":1}";
+    static char const unhealthy[] = "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32005,\"message\":\"Node is unhealthy\",\"data\":{\"slotsBehind\":null}},\"id\":1}";
+
+    FD_TEST( fd_cstr_printf_check( req_buf, sizeof(req_buf), NULL,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getBalance\",\"params\":[\"%s\"]}",
+        addr_a_b58 ) );
+    expect_rpc_response( ctx, req_buf, balance );
+
+    fd_accdb_snapshot_load_begin( writer_accdb );
+    expect_rpc_response( ctx, req_buf, unhealthy );
+
+    FD_TEST( fd_cstr_printf_check( req_buf, sizeof(req_buf), NULL,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getAccountInfo\",\"params\":[\"%s\"]}",
+        addr_a_b58 ) );
+    expect_rpc_response( ctx, req_buf, unhealthy );
+
+    FD_TEST( fd_cstr_printf_check( req_buf, sizeof(req_buf), NULL,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getMultipleAccounts\",\"params\":[[\"%s\"]]}",
+        addr_a_b58 ) );
+    expect_rpc_response( ctx, req_buf, unhealthy );
+
+    expect_rpc_response( ctx, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getAgGenesisCert\"}", unhealthy );
+
+    fd_accdb_snapshot_load_end( writer_accdb );
+
+    FD_TEST( fd_cstr_printf_check( req_buf, sizeof(req_buf), NULL,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getBalance\",\"params\":[\"%s\"]}",
+        addr_a_b58 ) );
+    expect_rpc_response( ctx, req_buf, balance );
+  }
+
   /* -- Option<CommitmentConfig> handlers reject a missing or malformed commitment -- */
   expect_rpc_response( ctx,
       "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getInflationGovernor\",\"params\":[{}]}",
