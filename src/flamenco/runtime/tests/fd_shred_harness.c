@@ -1,11 +1,14 @@
 #include "fd_solfuzz_private.h"
 #include "generated/shred.pb.h"
 
+#include "../fd_executor.h"
+#include "../fd_runtime.h"
 #include "../../../ballet/shred/fd_shred.h"
 #include "../../../disco/shred/fd_fec_resolver.h"
 #include "../../../disco/events/generated/fd_event_gen.h"
 #include "../../../disco/metrics/fd_metrics.h"
 #include "../../../disco/repair/fd_repair.h"
+#include "../../../discof/replay/fd_execrp.h"
 #include "../../../discof/replay/fd_sched.h"
 #include "../../alpenglow/fd_block_marker_serde.h"
 
@@ -32,7 +35,7 @@ static ulong const SCHED_DEPTH          = 4096UL;
 static ulong const SCHED_BLOCK_CNT_MAX  = 128UL;
 static ulong const SCHED_EXEC_CNT       = 4UL;
 
-/* Tick window passed to fd_sched_block_verify_ticks.  Alpenglow blocks
+/* Tick window passed to fd_sched_set_poh_params.  Alpenglow blocks
    carry one tick, so a slot starts at tick_height max_tick_height-1
    (ticks_per_slot=64 to match the Agave harness's reference bank). */
 static ulong const SLOT_MAX_TICK_HEIGHT = 64UL;
@@ -62,7 +65,10 @@ typedef struct {
   uint      fec_set_idx;
   uchar     sig[ FD_SHRED_SIGNATURE_SZ ];
   fd_hash_t mr;
-  int       spilled; /* the resolver evicted the set unfinished */
+  uchar     data_variant;   /* variant of the set's data shreds */
+  uchar     parity_variant; /* variant of the set's parity shreds */
+  int       spilled;        /* the resolver evicted the set unfinished */
+  int       done;           /* the resolver completed the set */
 } fd_shred_set_first_t;
 
 #define SORT_NAME                sort_completed_fec
@@ -123,6 +129,62 @@ capture_completed_fec( fd_spad_t *                spad,
 
   /* Shreds are always chained, so the chained root is present. */
   memcpy( out->cmr.hash, (uchar const *)base_data + fd_shred_chain_off( base_data->variant ), FD_SHRED_MERKLE_ROOT_SZ );
+}
+
+/* Runs the tasks the scheduler has ready, as the replay tile does, and
+   sets dead[ bank_idx ] for each block that fails.  Transactions are
+   checked but not executed.  Signatures, PoH hashes and certificates
+   are not checked. */
+static void
+run_sched_tasks( fd_sched_t *      sched,
+                 fd_bank_t const * bank,
+                 fd_txn_out_t *    txn_out,
+                 uchar *           dead ) {
+  fd_sched_task_t task[1];
+  for(;;) {
+    while( fd_sched_pruned_block_next( sched )!=ULONG_MAX ) {}
+    if( !fd_sched_task_next_ready( sched, task ) ) break;
+    switch( task->task_type ) {
+      case FD_SCHED_TT_BLOCK_START: {
+        ulong bank_idx = task->block_start->bank_idx;
+        fd_sched_set_poh_params( sched, bank_idx, SLOT_MAX_TICK_HEIGHT-1UL, SLOT_MAX_TICK_HEIGHT, &(fd_hash_t){0} );
+        fd_sched_set_flh_active( sched, bank_idx, FD_FEATURE_ACTIVE_BANK( bank, alpenglow_fast_leader_handover ) );
+        if( fd_sched_task_done( sched, FD_SCHED_TT_BLOCK_START, ULONG_MAX, ULONG_MAX, NULL ) ) dead[ bank_idx ] = 1;
+        break;
+      }
+      case FD_SCHED_TT_TXN_EXEC: {
+        fd_txn_in_t txn_in = { .txn = fd_sched_get_txn( sched, task->txn_exec->txn_idx ) };
+        fd_memset( &txn_out->err, 0, sizeof(txn_out->err) );
+        fd_compute_budget_details_new( &txn_out->details.compute_budget );
+        if( fd_executor_verify_transaction( bank, &txn_in, txn_out ) ) {
+          dead[ task->txn_exec->bank_idx ] = 1;
+          fd_sched_block_abandon( sched, task->txn_exec->bank_idx, FD_SCHED_ABANDON_INVALID );
+        }
+        fd_sched_task_done( sched, FD_SCHED_TT_TXN_EXEC, task->txn_exec->txn_idx, task->txn_exec->exec_idx, NULL );
+        break;
+      }
+      case FD_SCHED_TT_POH_HASH: {
+        fd_execrp_poh_hash_done_msg_t msg[1];
+        msg->cnt = task->poh_hash->cnt;
+        memcpy( msg->hash, task->poh_hash->hash, task->poh_hash->cnt*sizeof(fd_hash_t) );
+        if( fd_sched_task_done( sched, FD_SCHED_TT_POH_HASH, ULONG_MAX, task->poh_hash->exec_idx, msg ) ) dead[ task->poh_hash->bank_idx ] = 1;
+        break;
+      }
+      case FD_SCHED_TT_LTHASH_SUB:
+      case FD_SCHED_TT_LTHASH_ADD: {
+        fd_lthash_value_t lthash[1];
+        fd_lthash_zero( lthash );
+        fd_sched_task_done( sched, task->task_type, ULONG_MAX, task->lthash->exec_idx, lthash );
+        break;
+      }
+      case FD_SCHED_TT_TXN_SIGVERIFY: fd_sched_task_done( sched, FD_SCHED_TT_TXN_SIGVERIFY, ULONG_MAX, task->txn_sigverify->exec_idx, NULL ); break;
+      case FD_SCHED_TT_CERT_VERIFY:   fd_sched_task_done( sched, FD_SCHED_TT_CERT_VERIFY,   ULONG_MAX, task->cert_verify->exec_idx,   NULL ); break;
+      case FD_SCHED_TT_BLOCK_END:     fd_sched_task_done( sched, FD_SCHED_TT_BLOCK_END,     ULONG_MAX, ULONG_MAX,                     NULL ); break;
+      case FD_SCHED_TT_MARK_DEAD:     dead[ task->mark_dead->bank_idx ] = 1;                                                               break;
+      default: FD_LOG_CRIT(( "unexpected task type %lu", task->task_type ));
+    }
+  }
+  FD_TEST( fd_sched_is_drained( sched ) );
 }
 
 ulong
@@ -204,6 +266,10 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
   fd_fec_resolver_set_bypass_verify( resolver, 1 );
   fd_fec_resolver_advance_slot_old ( resolver, input->root_slot );
 
+  /* Memory for a second resolver with every depth 1: 3 FEC sets. */
+  fd_fec_set_t * probe_sets = fd_spad_alloc( runner->spad, alignof(fd_fec_set_t), sizeof(fd_fec_set_t)*3UL );
+  void *         probe_mem  = fd_spad_alloc( runner->spad, fd_fec_resolver_align(), fd_fec_resolver_footprint( 1UL, 1UL, 1UL, 1UL ) );
+
   /* Initialize sched so completed FEC sets can be replay-ingested in
      order.  Repair is set up below, once the root block id is known. */
   fd_rng_t rng_mem[1];
@@ -216,6 +282,16 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
   fd_sched_block_add_done( sched, 0UL, ULONG_MAX, input->root_slot );
   fd_sched_root_notify( sched, 0UL );
   fd_sched_advance_root( sched, 0UL );
+
+  fd_txn_out_t * txn_out = fd_spad_alloc( runner->spad, alignof(fd_txn_out_t), sizeof(fd_txn_out_t) );
+
+  /* Every feature is off but the two below.  Only
+     fd_executor_verify_transaction and the fast leader handover flag
+     given to the scheduler read the bank. */
+  runner->bank->f.slot = 0UL;
+  fd_features_disable_all( &runner->bank->f.features );
+  FD_FEATURE_SET_ACTIVE( &runner->bank->f.features, enable_tx_v1,                   0UL );
+  FD_FEATURE_SET_ACTIVE( &runner->bank->f.features, alpenglow_fast_leader_handover, 0UL );
 
   /* completed[] caches FEC payloads for sched ingestion.  This is a
      simplified version of store specifically for the harness.  Instead
@@ -262,7 +338,20 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
     while( s<set_cnt && ( sets[ s ].spilled || sets[ s ].slot!=shred->slot || sets[ s ].fec_set_idx!=shred->fec_set_idx ) ) s++;
     set_of[ i ] = (uint)s;
     if( s<set_cnt && memcmp( sets[ s ].sig, shred->signature, FD_SHRED_SIGNATURE_SZ ) ) {
-      to_repair[ i ] = 2;
+      /* The resolver drops a shred that breaks one of its per-shred
+         rules before it compares versions.  A fresh resolver applies
+         those rules without adding the shred to the FEC set.  Until
+         the set is complete, the resolver also drops a shred whose
+         variant is not the set's. */
+      fd_fec_resolver_t * probe = fd_fec_resolver_join( fd_fec_resolver_new( probe_mem, 1UL, 1UL, 1UL, 1UL, RESOLVER_SLOT_MAX, probe_sets, 0UL ) );
+      fd_fec_resolver_set_shred_version( probe, (ushort)input->shred_version );
+      fd_fec_resolver_set_bypass_verify( probe, 1 );
+      fd_fec_resolver_advance_slot_old ( probe, input->root_slot );
+      fd_fec_set_t const * probe_set;
+      fd_shred_t const *   probe_shred;
+      int   probe_rc = fd_fec_resolver_add_shred( probe, shred, shred_msg->size, FD_SHRED_PROTOCOL_BLK_MAX, FD_FEC_RESOLVER_SHRED_SRC_TURBINE, dummy_leader_pubkey.uc, &probe_set, &probe_shred, NULL, NULL );
+      uchar variant  = fd_shred_is_data( fd_shred_type( shred->variant ) ) ? sets[ s ].data_variant : sets[ s ].parity_variant;
+      if( probe_rc==FD_FEC_RESOLVER_SHRED_OKAY && ( sets[ s ].done || shred->variant==variant ) ) to_repair[ i ] = 2;
       continue;
     }
 
@@ -292,17 +381,23 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
     }
 
     if( s==set_cnt && ( rc==FD_FEC_RESOLVER_SHRED_OKAY || rc==FD_FEC_RESOLVER_SHRED_COMPLETES ) ) {
-      sets[ s ].slot        = shred->slot;
-      sets[ s ].fec_set_idx = shred->fec_set_idx;
+      uchar type  = fd_shred_type( shred->variant );
+      uchar other = fd_shred_variant( fd_shred_swap_type( type ), (uchar)fd_shred_merkle_cnt( shred->variant ) );
+      sets[ s ].slot           = shred->slot;
+      sets[ s ].fec_set_idx    = shred->fec_set_idx;
       memcpy( sets[ s ].sig,     shred->signature,      FD_SHRED_SIGNATURE_SZ );
       memcpy( sets[ s ].mr.hash, out_merkle_root->hash, sizeof(fd_hash_t)     );
-      sets[ s ].spilled     = 0;
+      sets[ s ].data_variant   = fd_shred_is_data( type ) ? shred->variant : other;
+      sets[ s ].parity_variant = fd_shred_is_data( type ) ? other : shred->variant;
+      sets[ s ].spilled        = 0;
+      sets[ s ].done           = 0;
       set_cnt++;
     }
     to_repair[ i ] = s<set_cnt && ( rc==FD_FEC_RESOLVER_SHRED_OKAY || rc==FD_FEC_RESOLVER_SHRED_COMPLETES || rc==FD_FEC_RESOLVER_SHRED_DUPLICATE );
 
     /* We only want to replay the FEC set once it's complete. */
     if( rc!=FD_FEC_RESOLVER_SHRED_COMPLETES ) continue;
+    sets[ s ].done = 1;
 
     /* completed[] is sized to shred_cnt, which is a strict upper bound
        on completion count, so overflow here is a harness sizing bug. */
@@ -323,8 +418,7 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
   /* One result per completed FEC set, as both validators complete sets
      whether or not the slot is connected: per slot, the contiguous run
      from index 0 in which every set chains to the previous one's
-     Merkle root.  Only these sets are given to repair below, which
-     drives the block verdict. */
+     Merkle root.  The run stops at the set that ends the slot. */
   for( ulong k=0UL; k<completed_cnt; k++ ) {
     fd_shred_completed_fec_t * rec = &completed[ k ];
     int first_in_slot = ( k==0UL ) || ( completed[ k-1UL ].slot!=rec->slot );
@@ -332,7 +426,7 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
       rec->chained = rec->fec_set_idx==0U;
     } else {
       fd_shred_completed_fec_t * prev = &completed[ k-1UL ];
-      rec->chained = prev->chained && rec->fec_set_idx==prev->fec_set_idx+FD_FEC_SHRED_CNT && !memcmp( rec->cmr.hash, prev->mr.hash, sizeof(fd_hash_t) );
+      rec->chained = prev->chained && !prev->slot_complete && rec->fec_set_idx==prev->fec_set_idx+FD_FEC_SHRED_CNT && !memcmp( rec->cmr.hash, prev->mr.hash, sizeof(fd_hash_t) );
     }
     if( !rec->chained ) continue;
     FD_TEST( effects->fec_set_results_count<max_fec_results );
@@ -350,18 +444,25 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
     out_fec->payload_hash = fd_solfuzz_hash( rec->payload, rec->payload_sz );
   }
 
-  /* The root block id is the parent block id named by the block header
-     in shred 0 of the first completed block that builds on the root
-     slot.  Without one, nothing can link to the root, but repair still
-     invalidates slots with a bad block header. */
+  /* The root block id is the parent block id named by the first block
+     that builds on the root slot: by the block header in shred 0 if its
+     shreds name the root slot, or by an UpdateParent to the root slot,
+     whichever comes first by slot, then FEC set.  Without one, nothing
+     can link to the root, but repair still invalidates slots with a bad
+     block header. */
   fd_mr32_t root_blk_mr = {0};
   for( ulong k=0UL; k<completed_cnt; k++ ) {
     fd_shred_completed_fec_t * rec = &completed[ k ];
-    if( rec->fec_set_idx!=0U || rec->slot<rec->parent_off || rec->slot-rec->parent_off!=input->root_slot ) continue;
     fd_block_marker_t marker[1];
-    if( fd_block_marker_de( marker, rec->payload, rec->shred_sz[ 0 ] ) || marker->kind!=FD_BLOCK_MARKER_KIND_HEADER ) continue;
-    root_blk_mr = FD_LOAD( fd_mr32_t, marker->header.parent_block_id.uc );
-    break;
+    if( !rec->chained || fd_block_marker_de( marker, rec->payload, rec->shred_sz[ 0 ] ) ) continue;
+    if( !rec->fec_set_idx && marker->kind==FD_BLOCK_MARKER_KIND_HEADER && rec->slot-rec->parent_off==input->root_slot ) {
+      root_blk_mr = FD_LOAD( fd_mr32_t, marker->header.parent_block_id.uc );
+      break;
+    }
+    if( rec->fec_set_idx && marker->kind==FD_BLOCK_MARKER_KIND_UPDATE_PARENT && rec->slot>input->root_slot && marker->update_parent.new_parent_slot==input->root_slot ) {
+      root_blk_mr = FD_LOAD( fd_mr32_t, marker->update_parent.new_parent_block_id.uc );
+      break;
+    }
   }
 
   /* Repair window.  Shreds for slots outside (root_slot,
@@ -390,10 +491,45 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
   for( ulong j=0UL; j<blk_max; j++ ) blk_bank_idx[ j ] = UINT_MAX;
   blk_bank_idx[ fd_repair_blk_pool_idx( repair->blk_pool, repair->root_blk ) ] = 0U;
 
+  /* The FEC set each blk's bank started at. */
+  uint * blk_bank_fec = fd_spad_alloc( runner->spad, alignof(uint), sizeof(uint)*blk_max );
+
   /* The FEC set each input shred completed, if any. */
   ulong * rec_of = fd_spad_alloc( runner->spad, alignof(ulong), sizeof(ulong)*shred_cnt );
   for( ulong n=0UL; n<shred_cnt;     n++ ) rec_of[ n ] = ULONG_MAX;
   for( ulong k=0UL; k<completed_cnt; k++ ) rec_of[ completed[ k ].shred_idx ] = k;
+
+  /* A block gets a verdict if it has every FEC set and a parent chain
+     that reaches the root slot through such blocks.  Its parent may be
+     the slot its shreds name, or the slot an UpdateParent at the start
+     of one of its later FEC sets names.  whole_at holds, by slot, the
+     input shred that gave such a block its last missing FEC set, and
+     ULONG_MAX for every other slot. */
+  ulong * whole_at = fd_spad_alloc( runner->spad, alignof(ulong), sizeof(ulong)*slot_max );
+  for( ulong j=0UL; j<slot_max; j++ ) whole_at[ j ] = ULONG_MAX;
+  ulong at     = 0UL;
+  int   linked = 0;
+  for( ulong k=0UL; k<completed_cnt; k++ ) {
+    fd_shred_completed_fec_t const * rec = &completed[ k ];
+    if( !rec->chained || rec->slot<=input->root_slot ) continue;
+    fd_block_marker_t marker[1];
+    ulong             parent = ULONG_MAX;
+    if( !rec->fec_set_idx ) parent = rec->slot-rec->parent_off;
+    else if( !fd_block_marker_de( marker, rec->payload, rec->shred_sz[ 0 ] ) && marker->kind==FD_BLOCK_MARKER_KIND_UPDATE_PARENT ) parent = marker->update_parent.new_parent_slot;
+    int reaches = parent==input->root_slot || ( parent>input->root_slot && parent<rec->slot && whole_at[ parent-input->root_slot ]!=ULONG_MAX );
+    linked = rec->fec_set_idx ? ( linked | reaches ) : reaches;
+    at     = rec->fec_set_idx ? fd_ulong_max( at, rec->shred_idx ) : rec->shred_idx;
+    if( rec->slot_complete && linked ) whole_at[ rec->slot-input->root_slot ] = at;
+  }
+
+  /* By bank index: the banks replay marked dead, and the banks whose
+     block gets a verdict, as does every block it is built on.  An
+     all-zero block id names no block, so no block builds on a root
+     whose id is all zeros. */
+  uchar * dead   = fd_spad_alloc( runner->spad, 1UL, SCHED_BLOCK_CNT_MAX );
+  uchar * judged = fd_spad_alloc( runner->spad, 1UL, SCHED_BLOCK_CNT_MAX );
+  fd_memset( dead, 0, SCHED_BLOCK_CNT_MAX );
+  judged[ 0 ] = !!memcmp( &root_blk_mr, &(fd_mr32_t){0}, sizeof(fd_mr32_t) );
 
   /* Give repair the shreds in the order they arrived, as the shred and
      repair tiles do. */
@@ -402,11 +538,8 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
     fd_shred_set_first_t const * set = &sets[ set_of[ n ] ];
     if( set->slot<=input->root_slot || set->slot>=input->root_slot+slot_max ) continue;
 
-    /* Whether repair had given up on the slot's block, and whether the
-       block had all its FEC sets, before this shred. */
+    /* Whether repair had given up on the slot before this shred. */
     fd_repair_slot_meta_t * meta        = fd_repair_slot_meta( repair, set->slot );
-    fd_repair_blk_t const * eager       = fd_repair_blk_pool_ele_const( repair->blk_pool, meta->eager_blk_idx );
-    int                     whole       = eager && eager->cmpl_fec_cnt && eager->buff_fec_cnt==eager->cmpl_fec_cnt;
     int                     invalidated = meta->invalidated;
 
     /* Step 3: fd_repair_slot_invalidated() or fd_repair_shred_insert(),
@@ -424,6 +557,13 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
     fd_shred_completed_fec_t * rec        = rec_of[ n ]==ULONG_MAX ? NULL : &completed[ rec_of[ n ] ];
     int                        bad_header = 0;
     if( rec && (ulong)rec->fec_set_idx+rec->num_data_shreds<=fec_blk_max*FD_FEC_SHRED_CNT ) {
+      /* The block marker at the start of the FEC set, if any, goes
+         with the completion, as in the shred tile. */
+      fd_block_marker_t          marker[1];
+      int                        has_marker    = !fd_block_marker_de( marker, rec->payload, rec->shred_sz[ 0 ] );
+      fd_block_header_t const *  header        = has_marker && marker->kind==FD_BLOCK_MARKER_KIND_HEADER        ? &marker->header        : NULL;
+      fd_update_parent_t const * update_parent = has_marker && marker->kind==FD_BLOCK_MARKER_KIND_UPDATE_PARENT ? &marker->update_parent : NULL;
+
       fd_shred_t const * shred = NULL;
       int                ok    = 0;
       for( ulong i=0UL; i<rec->num_data_shreds; i++ ) {
@@ -431,19 +571,23 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
         ok    = shred->data.parent_off && shred->data.parent_off<=shred->slot-input->root_slot;
         if( ok ) fd_repair_shred_insert( repair, shred, fd_type_pun_const( &rec->mr ), 0L );
       }
-      if( ok ) fd_repair_fec_complete( repair, shred, fd_type_pun_const( &rec->mr ), NULL, NULL, 0, 0U, 0U, 0U, 0U, 0U, 0U, 0L );
+      if( ok ) fd_repair_fec_complete( repair, shred, fd_type_pun_const( &rec->mr ), header, update_parent, 0, 0U, 0U, 0U, 0U, 0U, 0U, 0L );
 
-      /* In the first slot of a leader window, a bad block header
-         leaves the blk unlinked until an UpdateParent overrides it. */
-      fd_shred_t const * shred0 = (fd_shred_t const *)rec->data_shreds;
-      fd_block_marker_t  marker[1];
-      bad_header = !rec->fec_set_idx && shred0->data.parent_off && shred0->data.parent_off<=shred0->slot-input->root_slot &&
-                   ( fd_block_marker_de( marker, fd_shred_data_payload( shred0 ), fd_shred_payload_sz( shred0 ) ) || marker->kind!=FD_BLOCK_MARKER_KIND_HEADER || marker->header.parent_slot!=shred0->slot-shred0->data.parent_off );
+      /* A block header that names another parent slot than the shreds
+         do. */
+      bad_header = ok && !rec->fec_set_idx && header && header->parent_slot!=rec->slot-rec->parent_off;
     }
 
-    /* Repair gave up on the block before it had all its FEC sets, and
-       never delivers the rest. */
-    if( ( !invalidated && meta->invalidated && !whole ) || bad_header ) {
+    /* Repair gives up on a block that does not have every FEC set yet
+       when the leader signs a second version of a FEC set, or when it
+       invalidates the slot.  A missing block header does not count.
+       Repair's reason for it is the same as for a header that names
+       another parent slot, which bad_header covers. */
+    fd_repair_blk_t const * eager    = fd_repair_blk_pool_ele_const( repair->blk_pool, meta->eager_blk_idx );
+    int                     reason   = eager ? (int)eager->telemetry.cancelled_reason : 0;
+    int                     gives_up = to_repair[ n ]==2 || ( !invalidated && meta->invalidated && reason!=FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_INVALID_BLOCK_HEADER );
+    ulong                   off      = set->slot-input->root_slot;
+    if( whole_at[ off ]!=ULONG_MAX && ( bad_header || ( gives_up && n<=whole_at[ off ] ) ) ) {
       effects->block_parse_result = FD_EXEC_TEST_BLOCK_PARSE_RESULT_REJECTED_INVALID_HEADER;
     }
 
@@ -465,40 +609,26 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
       }
       FD_TEST( popped_rec );
 
-      /* Match Agave's model of only parsing deshreddable batches.
-         Otherwise, Firedancer's eager per-FEC parsing might reject a
-         block for a bad FEC set that Agave simply doesn't parse at all.
-         A FEC set is deshreddable iff some FEC set at or after it in
-         the same slot's chain carries DATA_COMPLETE.  Complete batches
-         are still fed one FEC set at a time.  Only the final,
-         potentially incomplete batch is held back.  fec_set_results are captured
-         from the completed sets above, independent of the scheduler. */
-      int deshreddable = 0;
-      for( ulong j=0UL; j<completed_cnt; j++ ) {
-        if( completed[ j ].chained && completed[ j ].slot==popped_rec->slot && completed[ j ].fec_set_idx>=popped_rec->fec_set_idx && completed[ j ].data_complete ) {
-          deshreddable = 1;
-          break;
-        }
-      }
-      if( !deshreddable ) continue;
-
       /* Bank lineage comes from the repair blk tree.  Repair delivers a
          blk only after its parent blk in full, so the parent's bank_idx
-         is known unless its batches were held back above.  The blk's
-         first FEC set starts a new bank, later FEC sets reuse the blk's.
+         is known.  The blk's first FEC set starts a new bank, later FEC
+         sets reuse the blk's.
          With an UpdateParent the first FEC set is init_fec_cnt, as in
          replay: FEC sets before it are the abandoned prefix, and a bank
-         already built on the prefix is given up, not reused. */
+         already built on the prefix is given up, not reused.  Replay
+         drops the FEC sets of a dead block and of its children. */
       if( out.fec_idx<blk->init_fec_cnt ) continue; /* the prefix, after repair confirmed the UpdateParent */
       uint parent_bank_idx;
       if( out.fec_idx==blk->init_fec_cnt ) {
         parent_bank_idx = blk_bank_idx[ blk->parent ];
-        if( parent_bank_idx==UINT_MAX ) continue;
+        if( parent_bank_idx==UINT_MAX || dead[ parent_bank_idx ] ) continue;
         if( blk_bank_idx[ out.blk_idx ]!=UINT_MAX ) fd_sched_block_abandon( sched, blk_bank_idx[ out.blk_idx ], FD_SCHED_ABANDON_DISCARDED ); /* the optimistic prefix bank */
         blk_bank_idx[ out.blk_idx ] = next_bank_idx++;
+        blk_bank_fec[ out.blk_idx ] = out.fec_idx;
+        judged[ blk_bank_idx[ out.blk_idx ] ] = judged[ parent_bank_idx ] && whole_at[ blk->slot-input->root_slot ]!=ULONG_MAX;
       } else {
         parent_bank_idx = blk_bank_idx[ out.blk_idx ];
-        if( parent_bank_idx==UINT_MAX ) continue;
+        if( parent_bank_idx==UINT_MAX || dead[ parent_bank_idx ] ) continue;
       }
       uint bank_idx = blk_bank_idx[ out.blk_idx ];
 
@@ -527,20 +657,22 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
          refcounts); the harness has no banks, so it just discards. */
       while( fd_sched_pruned_block_next( sched )!=ULONG_MAX ) {}
 
-      /* Final step: ingest the completed FEC set. */
+      /* Final step: ingest the completed FEC set, then run the tasks it
+         made ready. */
       FD_TEST( fd_sched_fec_can_ingest( sched, &sched_fec ) );
-      if( !fd_sched_fec_ingest( sched, &sched_fec ) ) {
-        effects->block_parse_result = FD_EXEC_TEST_BLOCK_PARSE_RESULT_REJECTED_INVALID_HEADER;
-      } else {
-        /* Harness stops at FEC ingest, so verify this slot's tick
-           window here.  Only complete batches reach this point, so
-           this matches Agave's model of only verifying deshredded
-           batches. */
-        if( fd_sched_block_verify_ticks( sched, bank_idx, SLOT_MAX_TICK_HEIGHT-1UL, SLOT_MAX_TICK_HEIGHT ) ) {
-          effects->block_parse_result = FD_EXEC_TEST_BLOCK_PARSE_RESULT_REJECTED_INVALID_HEADER;
-        }
-      }
+      if( !fd_sched_fec_ingest( sched, &sched_fec ) ) dead[ bank_idx ] = 1;
+      run_sched_tasks( sched, runner->bank, txn_out, dead );
     }
+  }
+
+  /* A dead bank rejects the input if its block gets a verdict, as does
+     every block it is built on.  It does not count if repair has since
+     seen the block's UpdateParent: the bank held the FEC sets before
+     it, and the block may still replay from the UpdateParent. */
+  for( ulong j=0UL; j<blk_max; j++ ) {
+    fd_repair_blk_t const * blk = fd_repair_blk_pool_ele_const( repair->blk_pool, j );
+    if( blk_bank_idx[ j ]==UINT_MAX || !dead[ blk_bank_idx[ j ] ] || !judged[ blk_bank_idx[ j ] ] || blk_bank_fec[ j ]!=blk->init_fec_cnt ) continue;
+    effects->block_parse_result = FD_EXEC_TEST_BLOCK_PARSE_RESULT_REJECTED_INVALID_HEADER;
   }
 
   /* Finalize scratch allocation and return encoded effects span. */
