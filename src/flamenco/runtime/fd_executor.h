@@ -113,7 +113,8 @@ int
 fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
                                     fd_bank_t *         bank,
                                     fd_txn_in_t const * txn_in,
-                                    fd_txn_out_t *      txn_out );
+                                    fd_txn_out_t *      txn_out,
+                                    int *               skip_load );
 
 void
 fd_executor_setup_accounts_for_txn_bundle( fd_runtime_t *      runtime,
