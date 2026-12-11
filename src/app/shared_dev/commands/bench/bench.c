@@ -139,9 +139,6 @@ add_bench_topo( fd_topo_t  * topo,
 void
 fd_topo_initialize( config_t * config );
 
-int
-fd_topo_snapmk_too_few_cpus( config_t * config );
-
 void
 bench_topo( config_t * config ) {
   config->tiles.rpc.delay_startup = 0;
@@ -177,9 +174,6 @@ bench_topo( config_t * config ) {
                   config->net.ip_addr,
                   rpc_port,
                   rpc_ip_addr );
-
-  /* The bench tiles take CPUs from the snapshot production tiles */
-  if( FD_UNLIKELY( fd_topo_snapmk_too_few_cpus( config ) ) ) bench_topo( config );
 }
 
 static pid_t bench_pid;

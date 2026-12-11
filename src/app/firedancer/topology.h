@@ -13,15 +13,6 @@ FD_PROTOTYPES_BEGIN
 void
 fd_topo_initialize( fd_config_t * config );
 
-/* fd_topo_snapmk_too_few_cpus turns snapshot production off and
-   returns 1 when the auto layout in config->topo leaves the snapshot
-   production tiles two CPUs or fewer, which makes a full snapshot slow
-   enough to stall replay.  The caller then builds the topology again.
-   Returns 0 otherwise. */
-
-int
-fd_topo_snapmk_too_few_cpus( fd_config_t * config );
-
 fd_topo_obj_t *
 setup_topo_banks( fd_topo_t *  topo,
                   char const * wksp_name,

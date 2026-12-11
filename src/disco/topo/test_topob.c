@@ -1741,109 +1741,46 @@ FD_UNIT_TEST( test_startup_whole_cores ) {
   }
 }
 
-/* Online CPUs, and online CPUs outside every tile CPU (the launcher's
-   CPUs with the cpuset partition of an efficient mode layout) */
-
-static void
-spare_launch( fd_cpuset_t *          launch,
-              fd_topo_cpus_t const * cpus,
-              fd_topo_t const *      topo,
-              int                    partition ) {
-  fd_cpuset_new( launch );
-  for( ulong cpu=0UL; cpu<cpus->cpu_cnt; cpu++ ) if( cpus->cpu[ cpu ].online ) fd_cpuset_insert( launch, cpu );
-  for( ulong i=0UL; partition && i<topo->tile_cnt; i++ ) {
-    if( topo->tiles[ i ].cpu_idx<FD_TILE_MAX ) fd_cpuset_remove( launch, topo->tiles[ i ].cpu_idx );
-  }
-}
-
-static ulong
-spare_layout( fd_topo_cpus_t *    cpus,
-              fd_topo_t *         topo,
-              ulong               n,
-              tile_spec_t const * tiles,
-              int                 efficient,
-              int                 partition ) {
-  make_cpus_shape( cpus, 1UL, 1UL, n, 0UL, SMT_ON, NULL );
-  fd_memset( topo, 0, sizeof(*topo) );
-  make_tiles( topo, tiles );
-  set_blocklist( topo, BLOCKLIST_0H( n ) );
-  topo->sleep_obj_id = efficient ? 0UL : ULONG_MAX;
-  fd_topob_auto_layout_cpus( topo, cpus );
-  fd_topob_sleep_finish( topo );
-  FD_CPUSET_DECL( launch );
-  spare_launch( launch, cpus, topo, partition );
-  return fd_topo_cpus_spare_cnt( cpus, topo, launch );
-}
-
-static tile_spec_t const MAINNET_BENCH_TILES[] = {
-  { "netlnk", 1 }, { "net",    2 }, { "metric", 1 }, { "diag",   1 },
-  { "snapct", 1 }, { "snapld", 1 }, { "snapdc", 3 }, { "snapin", 5 },
-  { "genesi", 1 }, { "ipecho", 1 }, { "gossvf", 1 }, { "gossip", 1 },
-  { "shred",  1 }, { "repair", 1 }, { "rserve", 1 }, { "replay", 1 },
-  { "accdb",  1 }, { "execrp",10 }, { "votor",  1 },
-  { "quic",   1 }, { "verify", 3 }, { "dedup",  1 }, { "resolv", 1 },
-  { "pack",   1 }, { "execle", 2 }, { "motor",  1 }, { "sign",   2 },
-  { "rpc",    1 }, { "admin",  1 }, { "event",  1 }, { "bundle", 1 },
-  { "gui",    1 }, { "bencho", 1 }, { "benchg", 4 }, { "benchs", 2 },
-  { NULL, 0 }
-};
-
-/* The auto layout leaves CPU 0 and its sibling to tiles with no
-   cpu_idx from 20 to 37 cores, and more from 38 cores. */
-FD_UNIT_TEST( test_cpus_spare_cnt ) {
-  static ulong const CORES[] = { 20, 24, 32, 37, 38, 48 };
+/* The snapshot production tiles get CPUs like other tiles.  From 44
+   cores each has a whole core.  Below that they share cores, never
+   with a critical or throughput tile.  In efficient mode they join
+   the shared pool. */
+FD_UNIT_TEST( test_snapshot_production_cpus ) {
+  static ulong const CORES[] = { 24, 32, 38, 44, 48 };
   static fd_topo_cpus_t cpus[1];
   static fd_topo_t _topo[1];
   fd_topo_t * topo = _topo;
-  for( ulong c=0UL; c<sizeof(CORES)/sizeof(CORES[0]); c++ ) {
-    ulong n     = CORES[ c ];
-    ulong spare = spare_layout( cpus, topo, n, MAINNET_TILES, 0, 0 );
-    FD_LOG_NOTICE(( "%lu cores: %lu spare CPUs", n, spare ));
-    FD_TEST( n<38UL ? spare==2UL : spare>2UL );
+  for( ulong c=0UL; c<=sizeof(CORES)/sizeof(CORES[0]); c++ ) {
+    int   efficient = c==sizeof(CORES)/sizeof(CORES[0]);
+    ulong n         = efficient ? 32UL : CORES[ c ];
+    make_cpus_shape( cpus, 1UL, 1UL, n, 0UL, SMT_ON, NULL );
+    fd_memset( topo, 0, sizeof(*topo) );
+    make_tiles( topo, efficient ? FIREDANCER_SNAP_EFF_TILES : MAINNET_TILES );
+    ulong snap0 = topo->tile_cnt;
+    add_test_tile( topo, "snapmk", 0UL, ULONG_MAX );
+    for( ulong i=0UL; i<6UL; i++ ) add_test_tile( topo, "snapzp", i, ULONG_MAX );
+    add_test_tile( topo, "snaprd", 0UL, ULONG_MAX );
+    for( ulong i=snap0; i<topo->tile_cnt; i++ ) topo->tiles[ i ].id = i;
+    set_blocklist( topo, BLOCKLIST_0H( n ) );
+    topo->sleep_obj_id = efficient ? 0UL : ULONG_MAX;
+    fd_topob_auto_layout_cpus( topo, cpus );
+    fd_topob_sleep_finish( topo );
+    fd_topob_validate_cpu_overlaps( topo );
+
+    for( ulong i=snap0; i<topo->tile_cnt; i++ ) {
+      ulong cpu = topo->tiles[ i ].cpu_idx;
+      FD_TEST( cpu<cpus->cpu_cnt );
+      FD_TEST( topo->tiles[ i ].floats==efficient );
+      if( efficient ) continue;
+      for( ulong j=0UL; j<topo->tile_cnt; j++ ) {
+        fd_topo_tile_t const * mate = &topo->tiles[ j ];
+        uint cls = fd_topob_tile_class( mate->name );
+        if( mate->cpu_idx!=cpus->cpu[ cpu ].sibling || ( cls & FD_TOPOB_TILE_STARTUP ) ) continue;
+        FD_TEST( n<44UL );
+        FD_TEST( !( cls & FD_TOPOB_TILE_EFFICIENT_PINNED ) );
+      }
+    }
   }
-
-  /* Efficient mode: the shared pool of the floats tiles sits in the
-     cpuset partition, out of reach of tiles with no cpu_idx */
-  ulong eff_all  = spare_layout( cpus, topo, 24UL, FIREDANCER_SNAP_EFF_TILES, 1, 0 );
-  ulong eff_part = spare_layout( cpus, topo, 24UL, FIREDANCER_SNAP_EFF_TILES, 1, 1 );
-  FD_LOG_NOTICE(( "24 cores efficient: %lu spare CPUs, %lu outside the partition", eff_all, eff_part ));
-  FD_TEST( eff_part<eff_all );
-
-  /* The bench tiles take 2 of the 4 spare CPUs of 38 cores */
-  ulong bench = spare_layout( cpus, topo, 38UL, MAINNET_BENCH_TILES, 0, 0 );
-  FD_LOG_NOTICE(( "38 cores with bench tiles: %lu spare CPUs", bench ));
-  FD_TEST( bench==2UL );
-
-  /* 4 cores, CPUs 1-3 pinned: CPU 0 and its sibling 4 are spare */
-  FD_CPUSET_DECL( launch );
-  make_cpus_shape( cpus, 1UL, 1UL, 4UL, 0UL, SMT_ON, NULL );
-  fd_memset( topo, 0, sizeof(*topo) );
-  for( ulong i=1UL; i<4UL; i++ ) floating_set_tile( topo, "verify", i, 0 );
-  spare_launch( launch, cpus, topo, 0 );
-  FD_TEST( fd_topo_cpus_spare_cnt( cpus, topo, launch )==2UL );
-
-  /* No free CPU: the spare pair isolated, or every CPU pinned */
-  cpus->cpu[ 0 ].isolated = 1;
-  cpus->cpu[ 4 ].isolated = 1;
-  FD_TEST( fd_topo_cpus_spare_cnt( cpus, topo, launch )==0UL );
-  cpus->cpu[ 0 ].isolated = 0;
-  cpus->cpu[ 4 ].isolated = 0;
-  floating_set_tile( topo, "verify", 0UL, 0 );
-  FD_TEST( fd_topo_cpus_spare_cnt( cpus, topo, launch )==0UL );
-
-  /* 6 cores, tiles pinned to isolated cores 2-5, launched on the 4
-     housekeeping CPUs of cores 0 and 1: all 4 are spare */
-  make_cpus_shape( cpus, 1UL, 1UL, 6UL, 0UL, SMT_ON, NULL );
-  fd_memset( topo, 0, sizeof(*topo) );
-  for( ulong i=2UL; i<6UL; i++ ) {
-    floating_set_tile( topo, "verify", i, 0 );
-    cpus->cpu[ i     ].isolated = 1;
-    cpus->cpu[ i+6UL ].isolated = 1;
-  }
-  fd_cpuset_new( launch );
-  fd_cpuset_insert( launch, 0UL ); fd_cpuset_insert( launch, 1UL );
-  fd_cpuset_insert( launch, 6UL ); fd_cpuset_insert( launch, 7UL );
-  FD_TEST( fd_topo_cpus_spare_cnt( cpus, topo, launch )==4UL );
 }
 
 int

@@ -223,7 +223,7 @@ fd_topo_cpus_printf( fd_topo_cpus_t * cpus ) {
   }
 }
 
-int
+void
 fd_topo_cpus_floating( fd_topo_cpus_t const * cpus,
                        fd_topo_t const *      topo,
                        fd_cpuset_t const *    launch,
@@ -257,19 +257,5 @@ fd_topo_cpus_floating( fd_topo_cpus_t const * cpus,
     }
     fd_cpuset_subtract( cpuless_cpu_set, launch, claimed );
   }
-  if( FD_UNLIKELY( !fd_cpuset_cnt( cpuless_cpu_set ) ) ) {
-    fd_cpuset_copy( cpuless_cpu_set, launch );
-    return 1;
-  }
-  return 0;
-}
-
-ulong
-fd_topo_cpus_spare_cnt( fd_topo_cpus_t const * cpus,
-                        fd_topo_t const *      topo,
-                        fd_cpuset_t const *    launch ) {
-  FD_CPUSET_DECL( float_cpu_set );
-  FD_CPUSET_DECL( spare );
-  if( FD_UNLIKELY( fd_topo_cpus_floating( cpus, topo, launch, float_cpu_set, spare ) ) ) return 0UL;
-  return fd_cpuset_cnt( spare );
+  if( FD_UNLIKELY( !fd_cpuset_cnt( cpuless_cpu_set ) ) ) fd_cpuset_copy( cpuless_cpu_set, launch );
 }

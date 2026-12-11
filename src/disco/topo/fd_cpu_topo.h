@@ -52,24 +52,14 @@ fd_topo_cpus_l3_complete( fd_topo_cpus_t const * cpus );
    CPUs of the floats tiles minus pinned CPUs and their siblings.
    cpuless_cpu_set, for tiles with no cpu_idx, gets the first non-empty
    of float_cpu_set & launch, launch minus pinned CPUs and siblings of
-   non-floating pinned tiles, both minus isolated CPUs, and launch.
-   Returns 1 when it falls back to launch because no CPU is free, 0
-   otherwise. */
+   non-floating pinned tiles, both minus isolated CPUs, and launch. */
 
-int
+void
 fd_topo_cpus_floating( fd_topo_cpus_t const * cpus,
                        fd_topo_t const *      topo,
                        fd_cpuset_t const *    launch,
                        fd_cpuset_t *          float_cpu_set,
                        fd_cpuset_t *          cpuless_cpu_set );
-
-/* fd_topo_cpus_spare_cnt returns how many CPUs the tiles with no
-   cpu_idx get when launched on launch, 0 when no CPU is free. */
-
-ulong
-fd_topo_cpus_spare_cnt( fd_topo_cpus_t const * cpus,
-                        fd_topo_t const *      topo,
-                        fd_cpuset_t const *    launch );
 
 FD_PROTOTYPES_END
 

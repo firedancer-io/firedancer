@@ -1022,13 +1022,11 @@ telemetry = true
     #  snapmk, snaprd, snapsv, snapzp
     #
     # These tiles do not use up CPU cycles while idle but increase
-    # memory usage (typically by a few GiB).
+    # memory usage (typically by a few GiB).  With affinity = "auto"
+    # each of them gets a CPU like other tiles.
     #
     # If snapshot production is disabled, the validator will have to
     # download a snapshot on every restart.
-    #
-    # With affinity = "auto", snapshot production is turned off when
-    # these tiles would get two CPUs or fewer.
     #
     # WARNING: This feature is not currently supported and should not be
     # enabled.  It may reduce the stability of the running validator.

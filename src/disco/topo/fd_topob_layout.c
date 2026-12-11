@@ -62,6 +62,9 @@ static struct { char const * name; uint flags; } const TILE_CLASS[] = {
   { "motor",  POSTSTART|CRITICAL           },
   { "execrp", POSTSTART|DEDICATED|THRUPUT  },
   { "solcap", POSTSTART|PIN_EFF            },
+  { "snapmk", POSTSTART                    },
+  { "snapzp", POSTSTART                    },
+  { "snaprd", POSTSTART                    },
 
   /* Yield to the kernel scheduler */
   { "netlnk", FLOATING                     },
@@ -75,9 +78,6 @@ static struct { char const * name; uint flags; } const TILE_CLASS[] = {
   { "admin",  FLOATING                     },
   { "failov", FLOATING                     },
   { "snapsv", FLOATING|PIN_EFF             },
-  { "snapmk", FLOATING                     },
-  { "snapzp", FLOATING                     },
-  { "snaprd", FLOATING                     },
 };
 
 #undef ALWAYS
