@@ -205,9 +205,8 @@ struct fd_snapmk {
   ulong base_slot;
 
   struct {
-    fd_accdb_delta_t const * pool;
-    ulong                    ele_cnt;
-    ulong                    ele_total;
+    ulong ele_cnt;
+    ulong ele_total;
   } delta;
 
   /* replay in link */
@@ -442,7 +441,6 @@ unprivileged_init( fd_topo_t const *      topo,
   }
   ctx->accdb_root_fork = &accdb_shmem_ro->root_fork_id;
 
-  ctx->delta.pool      = (fd_accdb_delta_t const *)( (uchar const *)accdb_shmem_ro + accdb_shmem_ro->delta.ele_off );
   ctx->delta.ele_cnt   = 0UL;
   ctx->delta.ele_total = 0UL;
 
@@ -1253,25 +1251,20 @@ snapmk_accdb_cache( fd_snapmk_t *       ctx,
   return 1;
 }
 
-/* snapmk_accdb_delta drains a batch of incremental snapshot accounts
-   and passes them to snapzp for a compression job. */
+/* Give each snapzp a contiguous range so it can combine nearby reads. */
 
 static int
 snapmk_accdb_delta( fd_snapmk_t *       ctx,
                     fd_stem_context_t * stem ) {
+  if( FD_UNLIKELY( ctx->delta.ele_cnt==ctx->delta.ele_total ) ) return 0;
+
+  ulong cnt     = fd_ulong_min( 131072UL, (ctx->delta.ele_total+ctx->zp_cnt-1UL)/ctx->zp_cnt );
   ulong out_idx = zp_rr_next( ctx );
-
-  fd_backup_delta_msg_t batch = {0};
-  while( batch.cnt<FD_BACKUP_CACHE_PARA && ctx->delta.ele_cnt<ctx->delta.ele_total ) {
-    fd_accdb_delta_t const * cur = &ctx->delta.pool[ ctx->delta.ele_cnt++ ];
-    fd_memcpy( &batch.pubkey[ batch.cnt ], cur->pubkey, sizeof(fd_pubkey_t) );
-    batch.cnt++;
-  }
-  if( FD_UNLIKELY( !batch.cnt ) ) return 0;
-
   ulong chunk;
-  void * payload = zp_alloc( ctx, out_idx, sizeof(fd_backup_delta_msg_t), &chunk );
-  fd_memcpy( payload, &batch, sizeof(fd_backup_delta_msg_t) );
+  fd_backup_delta_msg_t * msg = zp_alloc( ctx, out_idx, sizeof(fd_backup_delta_msg_t), &chunk );
+  msg->idx_lo = (uint)ctx->delta.ele_cnt;
+  msg->idx_hi = (uint)fd_ulong_min( ctx->delta.ele_cnt+cnt, ctx->delta.ele_total );
+  ctx->delta.ele_cnt = msg->idx_hi;
   ulong ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_ACC_DELTA, 0, 0, 0 );
   zp_publish( ctx, stem, out_idx, 0UL, chunk, sizeof(fd_backup_delta_msg_t), ctl, 0UL, 0UL );
 

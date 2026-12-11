@@ -116,7 +116,8 @@ fd_accdb_join( void * shaccdb );
    external_epoch_slots[] pointer and defers partition reclamation
    accordingly, the same way it does for in-shmem joiner_epochs[].
 
-   Only fd_accdb_read_one_nocache, fd_accdb_read_one_meta, fd_accdb_exists,
+   Only fd_accdb_read_one_nocache, fd_accdb_read_one_meta,
+   fd_accdb_snapshot_query, fd_accdb_snapshot_read, fd_accdb_exists,
    fd_accdb_lamports, fd_accdb_data_len, and fd_accdb_metrics are supported
    on a readonly join; any other API is undefined behavior. */
 
@@ -511,6 +512,29 @@ fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
                            uchar *            out_owner,
                            uchar *            out_data,
                            ulong *            out_data_len );
+
+/* During snapshot production, rooting and compaction are paused.  This
+   pins disk offsets for the snapshot root until the snapshot ends.
+
+   fd_accdb_snapshot_query requires acc->data to point to at least
+   FD_RUNTIME_ACC_SZ_MAX bytes.  Returns FD_ACCDB_READ_ONE_NOCACHE_*.
+   CACHE and DISK fill lamports, executable and data_len.  CACHE copies
+   owner and data.  DISK returns the offset of the 32-byte owner followed
+   by data_len bytes of account data.  Use fd_accdb_snapshot_read to read
+   one or more such records before releasing the snapshot root. */
+
+int
+fd_accdb_snapshot_query( fd_accdb_t *       accdb,
+                         fd_accdb_fork_id_t fork_id,
+                         uchar const *      pubkey,
+                         fd_acc_t *         acc,
+                         ulong *            disk_off );
+
+void
+fd_accdb_snapshot_read( fd_accdb_t * accdb,
+                        ulong        off,
+                        uchar *      buf,
+                        ulong        sz );
 
 /* Reads owner (32 bytes) and data length without acquiring account data.
    Uses cache when available, otherwise reads only the owner from disk.
