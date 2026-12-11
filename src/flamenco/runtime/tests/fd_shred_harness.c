@@ -623,6 +623,7 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
         parent_bank_idx = blk_bank_idx[ blk->parent ];
         if( parent_bank_idx==UINT_MAX || dead[ parent_bank_idx ] ) continue;
         if( blk_bank_idx[ out.blk_idx ]!=UINT_MAX ) fd_sched_block_abandon( sched, blk_bank_idx[ out.blk_idx ], FD_SCHED_ABANDON_DISCARDED ); /* the optimistic prefix bank */
+        FD_TEST( next_bank_idx<SCHED_BLOCK_CNT_MAX );
         blk_bank_idx[ out.blk_idx ] = next_bank_idx++;
         blk_bank_fec[ out.blk_idx ] = out.fec_idx;
         judged[ blk_bank_idx[ out.blk_idx ] ] = judged[ parent_bank_idx ] && whole_at[ blk->slot-input->root_slot ]!=ULONG_MAX;
