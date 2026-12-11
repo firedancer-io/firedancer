@@ -1585,6 +1585,9 @@ writer_append_account( fd_snapin_tile_t * ctx,
                        ulong              data_len,
                        int                executable ) {
   FD_TEST( slot<=UINT_MAX );
+  /* An account with no lamports has no data.  The accdb sizes an
+     account by the length stored here, even if it has no lamports. */
+  if( FD_UNLIKELY( !lamports ) ) data_len = 0UL;
   ulong account_sz = sizeof(fd_accdb_disk_meta_t)+data_len;
   FD_TEST( account_sz<=FD_SNAPIN_WRITE_BUF_MAX );
 
