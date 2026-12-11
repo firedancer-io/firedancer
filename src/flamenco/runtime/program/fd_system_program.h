@@ -578,6 +578,12 @@ int fd_system_program_exec_create_account_allow_prefund( fd_exec_instr_ctx_t * c
 
 /* User APIs */
 
+/* Return the first instruction's nonce account index for AdvanceNonceAccount,
+   or USHORT_MAX otherwise.  Account and blockhash validation are separate. */
+
+ushort
+fd_system_program_nonce_index( fd_txn_in_t const * txn_in );
+
 /* fd_check_transaction_age returns 0 if the transactions age is valid,
    returns non-zero otherwise. This is determined by the age of the
    blockhash provided in the transaction message or by the validity of

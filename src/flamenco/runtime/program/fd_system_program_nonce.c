@@ -763,6 +763,18 @@ fd_system_program_exec_upgrade_nonce_account( fd_exec_instr_ctx_t * ctx ) {
   return FD_EXECUTOR_INSTR_SUCCESS;
 }
 
+ushort
+fd_system_program_nonce_index( fd_txn_in_t const * txn_in ) {
+  fd_txn_t const * txn = TXN( txn_in->txn );
+  if( !txn->instr_cnt ) return USHORT_MAX;
+  fd_txn_instr_t const * instr   = &txn->instr[0];
+  uchar const *          payload = txn_in->txn->payload;
+  if( !instr->acct_cnt || instr->data_sz<sizeof(uint) ||
+      memcmp( fd_txn_get_acct_addrs( txn, payload )+instr->program_id, &fd_solana_system_program_id, sizeof(fd_pubkey_t) ) ||
+      FD_LOAD( uint, fd_txn_get_instr_data( instr, payload ) )!=FD_SYSTEM_PROGRAM_INSTR_ADVANCE_NONCE_ACCOUNT ) return USHORT_MAX;
+  return fd_txn_get_instr_accts( instr, payload )[0];
+}
+
 /* https://github.com/anza-xyz/agave/blob/v4.5.0/runtime/src/bank/check_transactions.rs#L140-L160 */
 /* The age of a transaction is valid under two conditions. The first is that
    the transactions blockhash is a recent blockhash (within 151) in the block
@@ -810,34 +822,8 @@ fd_check_transaction_age( fd_bank_t *         bank,
   /* load_message_nonce_account */
 
   /* https://github.com/anza-xyz/solana-sdk/blob/svm-transaction%40v8.0.0/svm-transaction/src/svm_message.rs#L146-L178 */
-  /* get_durable_nonce */
-  if( FD_UNLIKELY( !TXN( txn_in->txn )->instr_cnt ) ) {
-    return FD_RUNTIME_TXN_ERR_BLOCKHASH_NOT_FOUND;
-  }
-  /* Check the first instruction (nonce instruction) to see if the
-     program id is the system program.  Also make sure that it is an
-     advance nonce account instruction.  Finally make sure that the
-     first instruction account is writable; if it is, then that account
-     is a durable nonce account. */
-  fd_txn_instr_t const * txn_instr = &TXN( txn_in->txn )->instr[0];
-  if( FD_UNLIKELY( txn_instr->acct_cnt==0 ) ) {
-    return FD_RUNTIME_TXN_ERR_BLOCKHASH_NOT_FOUND;
-  }
-
-  fd_acct_addr_t const * tx_accs   = fd_txn_get_acct_addrs( TXN( txn_in->txn ), txn_in->txn->payload );
-  fd_acct_addr_t const * prog_id   = tx_accs + txn_instr->program_id;
-  if( FD_UNLIKELY( memcmp( prog_id->b, fd_solana_system_program_id.key, sizeof( fd_pubkey_t ) ) ) ) {
-    return FD_RUNTIME_TXN_ERR_BLOCKHASH_NOT_FOUND;
-  }
-  uchar const * instr_data  = fd_txn_get_instr_data( txn_instr, txn_in->txn->payload );
-  uchar const * instr_accts = fd_txn_get_instr_accts( txn_instr, txn_in->txn->payload );
-  uchar         nonce_idx   = instr_accts[0];
-
-  /* https://github.com/anza-xyz/solana-sdk/blob/svm-transaction%40v8.0.0/svm-transaction/src/svm_message.rs#L158-L164 */
-  if( FD_UNLIKELY( txn_instr->data_sz<4UL || FD_LOAD( uint, instr_data ) !=
-                   (uint)FD_SYSTEM_PROGRAM_INSTR_ADVANCE_NONCE_ACCOUNT ) ) {
-    return FD_RUNTIME_TXN_ERR_BLOCKHASH_NOT_FOUND;
-  }
+  ushort nonce_idx = fd_system_program_nonce_index( txn_in );
+  if( FD_UNLIKELY( nonce_idx==USHORT_MAX ) ) return FD_RUNTIME_TXN_ERR_BLOCKHASH_NOT_FOUND;
 
   /* Nonce account must be...
      - writable
@@ -891,6 +877,8 @@ fd_check_transaction_age( fd_bank_t *         bank,
   /* Finally check that the nonce is authorized by seeing if any
      accounts in the nonce instruction are signers.  This is a
      successful exit case. */
+  fd_txn_instr_t const * txn_instr   = &TXN( txn_in->txn )->instr[0];
+  uchar const *          instr_accts = fd_txn_get_instr_accts( txn_instr, txn_in->txn->payload );
   for( ushort i=0; i<txn_instr->acct_cnt; ++i ) {
     if( fd_txn_is_signer( TXN( txn_in->txn ), (int)instr_accts[i] ) ) {
       if( fd_pubkey_eq( &txn_out->accounts.keys[ instr_accts[i] ], &state->authority ) ) {

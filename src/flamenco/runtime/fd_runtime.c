@@ -999,11 +999,12 @@ fd_runtime_pre_execute_check( fd_runtime_t *      runtime,
      earlier bundle transaction can deploy a program, which changes
      whether a pool account parses as a program account, and therefore
      which PD account is being implicitly accounted for. */
+  int skip_load = 0;
   if( FD_UNLIKELY( txn_in->bundle.is_bundle ) ) {
     fd_executor_setup_accounts_for_txn_bundle( runtime, txn_in, txn_out );
     err = fd_runtime_setup_bundle_executables( runtime, bank, txn_out );
   } else {
-    err = fd_executor_setup_accounts_for_txn( runtime, bank, txn_in, txn_out );
+    err = fd_executor_setup_accounts_for_txn( runtime, bank, txn_in, txn_out, &skip_load );
   }
   if( FD_UNLIKELY( err!=FD_RUNTIME_EXECUTE_SUCCESS ) ) {
     txn_out->err.is_committable = 0;
@@ -1053,10 +1054,10 @@ fd_runtime_pre_execute_check( fd_runtime_t *      runtime,
     return err;
   }
 
-  /* With a valid fee payer, setup only skips acquiring accounts if they
-     are known to exceed the loaded accounts data size limit.
+  /* With a valid fee payer, setup skips the ordered loader only for a
+     proven size-limit failure.
      https://github.com/anza-xyz/agave/blob/v4.5.0/svm/src/transaction_processor.rs#L543-L549 */
-  if( FD_UNLIKELY( runtime->accounts.account_cnt<txn_out->accounts.cnt ) ) {
+  if( FD_UNLIKELY( skip_load ) ) {
     txn_out->details.loaded_accounts_data_size = txn_out->details.compute_budget.loaded_accounts_data_size_limit;
     err = FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED;
   } else {

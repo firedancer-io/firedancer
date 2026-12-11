@@ -412,10 +412,34 @@ test_off_no_nonce_limit_exceeded( fd_svm_mini_t * mini ) {
   FD_TEST( txn_out->details.loaded_accounts_data_size==0UL );
 }
 
-/* CASE 4 — feature ON, no nonce, load fails at size limit: expects the
-   accumulator clamped to the requested limit. */
+/* Exercise the offset check with shared synthetic instruction data, not a
+   serialized transaction.  Keep instruction zero for nonce validation. */
 static void
-test_on_no_nonce_limit_exceeded( fd_svm_mini_t * mini, int v1_sysvar_overflow ) {
+set_v1_config( fd_bank_t * bank, fd_txn_p_t * txn_p, uint limit, int overflow ) {
+  fd_txn_t * txn = TXN( txn_p );
+  bank->f.features.enable_tx_v1 = 0UL;
+  txn->transaction_version      = FD_TXN_V1;
+  txn->recent_blockhash_off     = 288;
+  txn->v1_txn_config_values_off = 256;
+  fd_memcpy( txn_p->payload+txn->recent_blockhash_off, txn_p->payload, sizeof(fd_hash_t) );
+  FD_STORE( uint, txn_p->payload+4,                             1U<<3 ); /* loaded data limit */
+  FD_STORE( uint, txn_p->payload+txn->v1_txn_config_values_off, limit );
+  if( overflow ) {
+    txn->instr_cnt = FD_TXN_INSTR_MAX;
+    for( ushort i=1; i<txn->instr_cnt; i++ ) {
+      txn->instr[i].program_id = txn->instr[0].program_id;
+      txn->instr[i].data_off   = 320;
+      txn->instr[i].data_sz    = 1024;
+    }
+  }
+  FD_TEST( fd_sysvar_instructions_offsets_overflow( txn )==overflow );
+}
+
+/* CASE 4 — A size failure charges the limit.  A sysvar failure charges
+   only the accounts before it.  Neither needs to acquire the oversized
+   account when its size alone proves failure or it follows the sysvar. */
+static void
+test_on_no_nonce_limit_exceeded( fd_svm_mini_t * mini, int v1, int overflow, ushort sysvar_idx ) {
   fd_bank_t * bank; fd_accdb_fork_id_t fork_id; fd_pubkey_t fee_payer;
   setup_env( mini, /*feature_on=*/1, &bank, &fork_id, &fee_payer );
 
@@ -428,35 +452,32 @@ test_on_no_nonce_limit_exceeded( fd_svm_mini_t * mini, int v1_sysvar_overflow ) 
   fd_txn_in_t  txn_in[1];
   uint const limit = 200U;
   build_limit_exceeded_txn( bank, &fee_payer, &large_acct, limit, txn_p, txn_in, txn_out );
-
-  if( v1_sysvar_overflow ) {
-    bank->f.features.enable_tx_v1 = 0UL;
-    fd_txn_t * txn = TXN( txn_p );
-    txn->transaction_version      = FD_TXN_V1;
-    txn->recent_blockhash_off     = 160;
-    txn->v1_txn_config_values_off = 128;
-    fd_memcpy( txn_p->payload+txn->recent_blockhash_off, txn_p->payload, sizeof(fd_hash_t) );
-    FD_STORE( uint, txn_p->payload+4,                             1U<<3 ); /* loaded data limit */
-    FD_STORE( uint, txn_p->payload+txn->v1_txn_config_values_off, limit );
-
-    /* Reuse the same data for every synthetic instruction.  The sysvar
-       would overflow if constructed, but it is not in the key list. */
-    txn->instr_cnt = FD_TXN_INSTR_MAX;
-    for( ushort i=0; i<txn->instr_cnt; i++ ) {
-      txn->instr[i].program_id = 2;
-      txn->instr[i].data_off   = 256;
-      txn->instr[i].data_sz    = 1024;
+  fd_txn_t * txn = TXN( txn_p );
+  ushort large_idx = 1;
+  if( v1 ) {
+    if( sysvar_idx ) {
+      large_idx = (ushort)(3-sysvar_idx);
+      fd_pubkey_t * keys = (fd_pubkey_t *)(txn_p->payload+txn->acct_addr_off);
+      keys[3]          = keys[2];
+      keys[large_idx]  = large_acct;
+      keys[sysvar_idx] = fd_sysvar_instructions_id;
+      txn->acct_addr_cnt = 4;
+      txn->instr[0].program_id = 3;
     }
-    FD_TEST( fd_sysvar_instructions_offsets_overflow( txn ) );
+    /* Ordinary instruction accounts are not nonce candidates. */
+    txn->instr[0].acct_cnt = 1;
+    txn->instr[0].acct_off = 224;
+    txn_p->payload[224] = (uchar)large_idx;
+    set_v1_config( bank, txn_p, limit, overflow );
   }
 
   fd_runtime_prepare_and_execute_txn( mini->runtime, bank, txn_in, txn_out );
-
-  FD_TEST( !txn_out->accounts.account_acquired[ 1 ] );
-
+  int sysvar_first = sysvar_idx==1 && overflow;
   FD_TEST( txn_out->err.is_fees_only );
   FD_TEST( txn_out->err.txn_err==FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED );
-  FD_TEST( txn_out->details.loaded_accounts_data_size==(ulong)limit );
+  FD_TEST( txn_out->details.loaded_accounts_data_size==(sysvar_first ? FD_TRANSACTION_ACCOUNT_BASE_SIZE : limit) );
+  FD_TEST( !txn_out->accounts.account_acquired[ large_idx ] );
+  if( sysvar_idx ) FD_TEST( txn_out->accounts.account_acquired[ sysvar_idx ]==sysvar_first );
 }
 
 /* CASE 5 — feature OFF, separate nonce account: expects
@@ -484,6 +505,38 @@ test_off_separate_nonce_bad_program( fd_svm_mini_t * mini ) {
   FD_TEST( txn_out->err.txn_err==FD_RUNTIME_TXN_ERR_PROGRAM_ACCOUNT_NOT_FOUND );
   FD_TEST( txn_out->accounts.nonce_idx_in_txn==1UL );
   FD_TEST( txn_out->details.loaded_accounts_data_size==FD_SYSTEM_PROGRAM_NONCE_DLEN );
+}
+
+/* A durable nonce after an overflowing sysvar is needed for rollback,
+   but is not part of the prefix charged with the feature enabled. */
+static void
+test_sysvar_before_nonce( fd_svm_mini_t * mini, int feature_on ) {
+  fd_bank_t * bank; fd_accdb_fork_id_t fork_id; fd_pubkey_t fee_payer;
+  setup_env( mini, feature_on, &bank, &fork_id, &fee_payer );
+  fd_pubkey_t nonce_key;   fd_memset( &nonce_key,   0x77, sizeof(fd_pubkey_t) );
+  fd_pubkey_t bad_program; fd_memset( &bad_program, 0x22, sizeof(fd_pubkey_t) );
+  fd_hash_t durable_nonce = make_stale_durable_nonce();
+  put_nonce_account( mini, &nonce_key, &fee_payer, &durable_nonce );
+
+  fd_txn_p_t  txn_p[1];
+  fd_txn_in_t txn_in[1];
+  build_separate_nonce_txn( &fee_payer, &nonce_key, &bad_program, &durable_nonce, txn_p, txn_in, txn_out );
+  fd_txn_t *    txn  = TXN( txn_p );
+  fd_pubkey_t * keys = (fd_pubkey_t *)(txn_p->payload+txn->acct_addr_off);
+  keys[1] = fd_sysvar_instructions_id;
+  keys[2] = nonce_key;
+  txn->readonly_unsigned_cnt = 2;
+  txn_p->payload[ txn->instr[0].acct_off ] = 2;
+  set_v1_config( bank, txn_p, 1000U, 1 );
+
+  fd_runtime_prepare_and_execute_txn( mini->runtime, bank, txn_in, txn_out );
+  FD_TEST( txn_out->err.is_fees_only );
+  FD_TEST( txn_out->err.txn_err==FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED );
+  FD_TEST( txn_out->accounts.nonce_idx_in_txn==2UL );
+  FD_TEST( txn_out->accounts.account_acquired[2] );
+  FD_TEST( !txn_out->accounts.account_acquired[3] );
+  FD_TEST( !txn_out->accounts.account_acquired[4] );
+  FD_TEST( txn_out->details.loaded_accounts_data_size==(feature_on ? FD_TRANSACTION_ACCOUNT_BASE_SIZE : FD_SYSTEM_PROGRAM_NONCE_DLEN) );
 }
 
 /* CASE 6 — feature OFF, fee_payer IS the nonce account: expects 80 (the
@@ -542,11 +595,10 @@ test_on_separate_nonce_limit_exceeded( fd_svm_mini_t * mini ) {
   FD_TEST( txn_out->details.loaded_accounts_data_size==(ulong)limit );
 }
 
-/* CASE 8 — feature ON, the program's implicit programdata exceeds the
-   limit: expects the requested limit, with the programdata size charged
-   but the programdata not loaded. */
+/* CASE 8 — feature ON: charge implicit programdata without loading its
+   contents, whether it crosses the limit or the sysvar fails next. */
 static void
-test_on_programdata_limit_exceeded( fd_svm_mini_t * mini ) {
+test_on_programdata_load( fd_svm_mini_t * mini, int sysvar, uint limit ) {
   fd_bank_t * bank; fd_accdb_fork_id_t fork_id; fd_pubkey_t fee_payer;
   setup_env( mini, /*feature_on=*/1, &bank, &fork_id, &fee_payer );
 
@@ -564,14 +616,24 @@ test_on_programdata_limit_exceeded( fd_svm_mini_t * mini ) {
 
   fd_txn_p_t   txn_p[1];
   fd_txn_in_t  txn_in[1];
-  uint const limit = 1000U;
   build_limit_exceeded_txn( bank, &fee_payer, &program, limit, txn_p, txn_in, txn_out );
 
+  if( sysvar ) {
+    fd_txn_t *    txn  = TXN( txn_p );
+    fd_pubkey_t * keys = (fd_pubkey_t *)(txn_p->payload+txn->acct_addr_off);
+    keys[3] = keys[2];
+    keys[2] = fd_sysvar_instructions_id;
+    txn->acct_addr_cnt = 4;
+    txn->instr[0].program_id = 3;
+    set_v1_config( bank, txn_p, limit, 1 );
+  }
   fd_runtime_prepare_and_execute_txn( mini->runtime, bank, txn_in, txn_out );
 
   FD_TEST( txn_out->err.is_fees_only );
   FD_TEST( txn_out->err.txn_err==FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED );
-  FD_TEST( txn_out->details.loaded_accounts_data_size==(ulong)limit );
+  ulong prefix_sz = 3UL*FD_TRANSACTION_ACCOUNT_BASE_SIZE + sizeof(program_data) + sizeof(programdata_data);
+  FD_TEST( txn_out->details.loaded_accounts_data_size==fd_ulong_min( limit, prefix_sz ) );
+  if( sysvar ) FD_TEST( !txn_out->accounts.account_acquired[3] );
   FD_TEST( txn_out->accounts.executable_cnt==0UL );
   FD_TEST( txn_out->accounts.executable_skipped_cnt==1 );
 }
@@ -585,12 +647,19 @@ main( int argc, char ** argv ) {
   test_off_no_nonce_bad_program        ( mini );
   test_on_no_nonce_bad_program         ( mini );
   test_off_no_nonce_limit_exceeded     ( mini );
-  test_on_no_nonce_limit_exceeded      ( mini, 0 );
-  test_on_no_nonce_limit_exceeded      ( mini, 1 );
+  test_on_no_nonce_limit_exceeded      ( mini, 0, 0, 0 ); /* legacy */
+  test_on_no_nonce_limit_exceeded      ( mini, 1, 1, 0 ); /* sysvar absent */
+  test_on_no_nonce_limit_exceeded      ( mini, 1, 1, 1 ); /* sysvar first */
+  test_on_no_nonce_limit_exceeded      ( mini, 1, 1, 2 ); /* size first */
+  test_on_no_nonce_limit_exceeded      ( mini, 1, 0, 1 ); /* sysvar fits */
+  test_sysvar_before_nonce             ( mini, 0 );
+  test_sysvar_before_nonce             ( mini, 1 );
   test_off_separate_nonce_bad_program  ( mini );
   test_off_same_nonce_bad_program      ( mini );
   test_on_separate_nonce_limit_exceeded( mini );
-  test_on_programdata_limit_exceeded   ( mini );
+  test_on_programdata_load             ( mini, 0, 1000U );
+  test_on_programdata_load             ( mini, 1, 1000U ); /* programdata crosses the limit */
+  test_on_programdata_load             ( mini, 1, 6000U ); /* sysvar fails after programdata */
 
   FD_LOG_NOTICE(( "pass" ));
   fd_svm_test_halt( mini );
