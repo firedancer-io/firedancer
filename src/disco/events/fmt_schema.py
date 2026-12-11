@@ -21,7 +21,7 @@ import os
 
 INDENT = "    "
 
-ATTRS = ( "type", "compression", "description", "max_len", "dynamic", "field_number", "deprecated", "renamed_from", "aliases" )
+ATTRS = ( "type", "compression", "description", "max_len", "total_max_len", "dynamic", "field_number", "deprecated", "renamed_from", "aliases" )
 NESTED = ( "element", "variants", "fields" )
 
 
@@ -51,6 +51,8 @@ def inline_body( obj, type_w, comp_w ):
     out += f'"description": {jstr(obj["description"])}'
     if "max_len" in obj:
         out += f', "max_len": {obj["max_len"]}'
+    if "total_max_len" in obj:
+        out += f', "total_max_len": {obj["total_max_len"]}'
     if "field_number" in obj:
         out += f', "field_number": {obj["field_number"]}'
     if obj.get( "deprecated" ):

@@ -72,6 +72,33 @@ typedef struct fd_reception_stats fd_reception_stats_t;
 
 #define FD_REPLAY_TXN_TIMING_SLOTS (16UL)
 
+/* A block's capture holds as many non-transaction exec tile tasks and
+   LtHash account references as the event does.  The event is sized to
+   hold every one of them that a block can produce under consensus
+   limits.  The LtHash term is one subtraction per account plus one
+   addition per write, and the cap on a block's writers bounds both.
+   The PoH term is one task per microblock, where a microblock is the
+   tick or holds at least one transaction.  Then come the footer's certs
+   and one reward slice per exec tile.
+
+   A demoted block redoes its LtHash work once promoted.  When its first
+   redone task is dispatched, the capture drops the records of the round
+   the block threw away, so the bound holds through any number of
+   demotions.  See task_timing_start().
+
+   The development options that raise the block limits can exceed these
+   bounds, and the capture drops the excess. */
+#define FD_REPLAY_TASK_TIMING_MAX FD_EVENT_BLOCK_COMPLETED_EXEC_TASK_TIMING_MAX
+#define FD_REPLAY_LTHASH_REF_MAX  FD_EVENT_BLOCK_COMPLETED_EXEC_TASK_TIMING_NESTED_MAX
+FD_STATIC_ASSERT( FD_REPLAY_TASK_TIMING_MAX>=2UL*FD_RDISP_MAX_WRITERS_PER_BLOCK+FD_MAX_TXN_PER_SLOT+1UL+FD_ALPENGLOW_FOOTER_CERT_MAX+FD_SCHED_MAX_EXEC_TILE_CNT, exec_task_timing_ships_full_block );
+FD_STATIC_ASSERT( FD_REPLAY_LTHASH_REF_MAX>=2UL*FD_RDISP_MAX_WRITERS_PER_BLOCK, lthash_ref_ships_full_block );
+FD_STATIC_ASSERT( FD_EVENT_BLOCK_COMPLETED_EXEC_TASK_TIMING_NESTED_ELEM_MAX>=FD_SCHED_LTHASH_BATCH_MAX, lthash_ref_ships_full_task );
+
+/* The event's task element is 24 bytes, and the largest event sizes the
+   replay event link.  item_count is a UInt8 there to keep the element
+   at that size next to its nested count. */
+FD_STATIC_ASSERT( sizeof(fd_event_block_completed_exec_task_timing_t)==24UL, exec_task_timing_element_sz );
+
 struct fd_replay_txn_timing {
   long received_ns;
 
@@ -80,16 +107,53 @@ struct fd_replay_txn_timing {
   long sigverify_done_ticks;
   long exec_disp_ticks;
   long exec_done_ticks;
+
+  uchar exec_tile_idx;
+  uchar sigverify_exec_tile_idx;
 };
 
 typedef struct fd_replay_txn_timing fd_replay_txn_timing_t;
+
+/* An exec tile task other than a transaction. */
+struct fd_replay_task_timing {
+  long  disp_ticks;
+  long  done_ticks; /* LONG_MAX until the task's result lands. */
+  uchar item_cnt;
+  uchar task_type;
+  uchar exec_tile_idx;
+  uchar ref_cnt; /* Account references recorded for the task. */
+};
+
+typedef struct fd_replay_task_timing fd_replay_task_timing_t;
+
+/* One account an LtHash task hashed.  See FD_SCHED_LTHASH_REF. */
+struct fd_replay_lthash_ref {
+  uint  index_in_slot;
+  uchar index_in_txn;
+};
+
+typedef struct fd_replay_lthash_ref fd_replay_lthash_ref_t;
+
+FD_STATIC_ASSERT( FD_SCHED_MAX_EXEC_TILE_CNT<=UCHAR_MAX, task_timing_exec_tile_idx_fits );
+FD_STATIC_ASSERT( FD_SCHED_POH_PARA<=UCHAR_MAX,          task_timing_poh_item_cnt_fits );
+FD_STATIC_ASSERT( FD_SCHED_LTHASH_BATCH_MAX<=UCHAR_MAX,  task_timing_lthash_item_cnt_fits );
+
+struct fd_replay_task_pending {
+  ulong bank_idx; /* ULONG_MAX if the exec tile's task has no record. */
+  ulong task_idx; /* The record's index in the block's capture. */
+};
+
+typedef struct fd_replay_task_pending fd_replay_task_pending_t;
 
 struct fd_replay_txn_timing_slot {
   struct {
     ulong next;
   } pool;
 
-  ulong cnt;
+  ulong cnt;        /* Transaction records. */
+  ulong task_cnt;   /* Non-transaction task records. */
+  ulong ref_cnt;    /* Account references recorded. */
+  ulong demote_cnt; /* The block's demotion count when its LtHash records were made. */
 };
 
 typedef struct fd_replay_txn_timing_slot fd_replay_txn_timing_slot_t;
@@ -167,7 +231,6 @@ FD_STATIC_ASSERT( FD_EVENT_BLOCK_COMPLETED_TXN_TIMING_MAX>=FD_MAX_TXN_PER_SLOT, 
 struct fd_replay_footer_end {
   fd_alpenglow_rewards_plan_t plan;
   ulong                       leader_credits; /* Summed from the reward slices as they complete. */
-  ulong                       cert_next;      /* Footer certs sent to tiles so far, in fd_alpenglow_footer_certs order. */
   int                         finalized;      /* Set once BLOCK_END is processed.  The block then fully completes on its last footer task. */
 };
 typedef struct fd_replay_footer_end fd_replay_footer_end_t;
@@ -448,10 +511,15 @@ struct fd_replay_tile {
      replaying.  A block that cannot get a slot (more than
      FD_REPLAY_TXN_TIMING_SLOTS blocks replaying at once) captures
      nothing.  Slot depth is max_txn_per_slot, so the records sit in a
-     side array sized at footprint time. */
+     side array sized at footprint time.  The slot also captures the
+     block's other exec tile tasks and the accounts its LtHash tasks
+     hashed. */
   fd_replay_txn_timing_slot_t * timing_slot_pool;    /* fd_pool, FD_REPLAY_TXN_TIMING_SLOTS elements */
   fd_replay_txn_timing_t *      timing_rec;          /* [FD_REPLAY_TXN_TIMING_SLOTS*max_txn_per_slot], slot i at i*max_txn_per_slot */
+  fd_replay_task_timing_t *     task_rec;            /* [FD_REPLAY_TXN_TIMING_SLOTS*FD_REPLAY_TASK_TIMING_MAX], slot i at i*FD_REPLAY_TASK_TIMING_MAX */
+  fd_replay_lthash_ref_t *      ref_rec;             /* [FD_REPLAY_TXN_TIMING_SLOTS*FD_REPLAY_LTHASH_REF_MAX], slot i at i*FD_REPLAY_LTHASH_REF_MAX */
   ulong *                       timing_slot_of_bank; /* [max_live_slots] bank_idx -> pool idx or idx_null */
+  fd_replay_task_pending_t      task_pending[ FD_SCHED_MAX_EXEC_TILE_CNT ]; /* Indexed by exec tile. */
 
   /* Whether the runtime has been booted either from snapshot loading
      or from genesis. */
