@@ -4373,6 +4373,134 @@ test_vote_bounds( fd_gui_t * gui ) {
   FD_LOG_NOTICE(( "test_vote_bounds: ok" ));
 }
 
+static void
+test_slot_limits( fd_gui_t * gui ) {
+  long const now = sec_ns( 10UL );
+  void * http_mem = timeline_http_open( gui );
+  gui->summary.slot_caught_up = ULONG_MAX;
+  for( ulong i=0UL; i<FD_GUI_TURBINE_SLOT_HISTORY_SZ; i++ ) gui->summary.slots_max_turbine[ i ].slot = ULONG_MAX;
+
+  /* Case 1: populated limits including allocated bytes and data shreds. */
+  ulong const slot_num = 700UL;
+  ulong const bank_seq = 55UL;
+  fd_gui_became_leader( gui, slot_num, now, now+sec_ns( 1UL ), 100000000UL, 131072UL, bank_seq );
+
+  fd_done_packing_t done_packing = {0};
+  done_packing.bank_seq                            = bank_seq;
+  done_packing.microblocks_in_slot                 = 256UL;
+  done_packing.end_slot_reason                     = FD_PACK_END_SLOT_REASON_TIME;
+  done_packing.max_data_shreds                     = 32768UL;
+  done_packing.limits_usage->block_cost            = 42000000UL;
+  done_packing.limits_usage->block_data_bytes      = 512000UL;
+  done_packing.limits_usage->microblocks           = 256UL;
+  done_packing.limits_usage->alloc                 = 99999999UL; /* pack estimate, must not be used */
+  done_packing.limits->max_cost_per_block          = 100000000UL;
+  done_packing.limits->max_write_cost_per_acct     = 40000000UL;
+  done_packing.limits->max_data_bytes_per_block    = 33554432UL;
+  done_packing.limits->max_allocated_data_per_block = 100000000UL;
+  fd_gui_unbecame_leader( gui, slot_num, &done_packing );
+
+  fd_replay_slot_completed_t completed = {
+    .slot                  = slot_num,
+    .bank_seq              = bank_seq,
+    .parent_slot           = ULONG_MAX,
+    .parent_bank_seq       = ULONG_MAX,
+    .completion_time_nanos = now+sec_ns( 2UL ),
+    .identity_balance      = ULONG_MAX,
+    .vote_success          = ULONG_MAX,
+    .vote_failed           = ULONG_MAX,
+    .nonvote_success       = ULONG_MAX,
+    .nonvote_failed        = ULONG_MAX,
+    .transaction_fee       = ULONG_MAX,
+    .priority_fee          = ULONG_MAX,
+    .tips                  = ULONG_MAX,
+    .shred_cnt             = 1536UL,
+    .voted_rank            = USHORT_MAX,
+    .vote_count            = USHORT_MAX,
+    .vote_balance          = ULONG_MAX,
+    .vote_commission       = USHORT_MAX,
+    .cost_tracker = {
+      .block_cost                   = 42000000UL,
+      .allocated_accounts_data_size = 12345678UL,
+      .block_cost_limit             = 100000000UL,
+      .account_cost_limit           = 40000000UL,
+      .pool_idx                     = ULONG_MAX,
+    },
+  };
+  fd_gui_handle_replay_update( gui, &completed, now+sec_ns( 2UL ) );
+  fd_http_server_unstage( gui->http );
+  fd_gui_slot_t const * slot = fd_gui_slot_get( gui, slot_num, bank_seq );
+  FD_TEST( slot );
+  fd_gui_printf_slot_transactions_request( gui, slot_num, 1UL, slot );
+  FD_TEST( !gui->http->stage_err );
+  ulong len = fd_http_server_stage_len( gui->http );
+  FD_TEST( len && gui->http->stage_off%gui->http->oring_sz+len<=gui->http->oring_sz );
+
+  test_json_t resp   = { (char const *)gui->http->oring+gui->http->stage_off%gui->http->oring_sz, len };
+  test_json_t value  = test_json_field( resp, "value" );
+  test_json_t limits = test_json_field( value, "limits" );
+  FD_TEST( test_json_ulong( test_json_field( limits, "used_total_block_cost"      ) )==42000000UL  );
+  FD_TEST( test_json_ulong( test_json_field( limits, "used_total_bytes"           ) )==512000UL    );
+  FD_TEST( test_json_ulong( test_json_field( limits, "used_total_microblocks"     ) )==256UL       );
+  FD_TEST( test_json_ulong( test_json_field( limits, "used_total_allocated_bytes" ) )==12345678UL  );
+  FD_TEST( test_json_ulong( test_json_field( limits, "used_total_data_shreds"     ) )==1536UL      );
+  FD_TEST( test_json_ulong( test_json_field( limits, "max_total_block_cost"       ) )==100000000UL );
+  FD_TEST( test_json_ulong( test_json_field( limits, "max_account_write_cost"     ) )==40000000UL  );
+  FD_TEST( test_json_ulong( test_json_field( limits, "max_total_bytes"            ) )==33554432UL  );
+  FD_TEST( test_json_ulong( test_json_field( limits, "max_total_microblocks"      ) )==131072UL    );
+  FD_TEST( test_json_ulong( test_json_field( limits, "max_total_allocated_bytes"  ) )==100000000UL );
+  FD_TEST( test_json_ulong( test_json_field( limits, "max_total_data_shreds"      ) )==32768UL     );
+
+  /* Case 2: skipped leader slot with retained done_packing metadata
+     (unbecame_leader without became_leader, bank_seq==ULONG_MAX,
+     allocated_accounts_data_size==UINT_MAX, shred_cnt==UINT_MAX);
+     used_total_allocated_bytes, used_total_data_shreds, and
+     publish.shreds are null while max_total_allocated_bytes and
+     max_total_data_shreds still report the slot's real limits from
+     done_packing. */
+  fd_http_server_unstage( gui->http );
+  ulong const slot_num2 = 701UL;
+  ulong const bank_seq2 = 56UL;
+  fd_done_packing_t done_packing2 = {0};
+  done_packing2.bank_seq                            = bank_seq2;
+  done_packing2.microblocks_in_slot                 = 16UL;
+  done_packing2.end_slot_reason                     = FD_PACK_END_SLOT_REASON_ABANDONED;
+  done_packing2.max_data_shreds                     = 32768UL;
+  done_packing2.limits_usage->alloc                 = 4096UL;
+  done_packing2.limits->max_allocated_data_per_block = 50000000UL;
+  fd_gui_unbecame_leader( gui, slot_num2, &done_packing2 );
+
+  fd_gui_slot_t slot2 = {
+    .slot                         = slot_num2,
+    .bank_seq                     = ULONG_MAX,
+    .parent_slot                  = ULONG_MAX,
+    .completed_time               = LONG_MAX,
+    .level                        = FD_GUI_SLOT_LEVEL_ROOTED,
+    .skip                         = FD_GUI_SKIP_STATUS_FINALIZED,
+    .vote_slot                    = ULONG_MAX,
+    .allocated_accounts_data_size = UINT_MAX,
+    .shred_cnt                    = UINT_MAX,
+  };
+  fd_gui_printf_slot_transactions_request( gui, slot_num2, 2UL, &slot2 );
+  FD_TEST( !gui->http->stage_err );
+  len = fd_http_server_stage_len( gui->http );
+  FD_TEST( len && gui->http->stage_off%gui->http->oring_sz+len<=gui->http->oring_sz );
+
+  resp   = (test_json_t){ (char const *)gui->http->oring+gui->http->stage_off%gui->http->oring_sz, len };
+  value  = test_json_field( resp, "value" );
+  test_json_t publish = test_json_field( value, "publish" );
+  limits = test_json_field( value, "limits" );
+  FD_TEST( test_json_string_eq( test_json_field( publish, "level"                  ), "skipped"   ) );
+  FD_TEST( test_json_kind ( test_json_field( publish, "shreds"                     ) )==FD_JTOK_NULL );
+  FD_TEST( test_json_kind ( test_json_field( limits,  "used_total_allocated_bytes" ) )==FD_JTOK_NULL );
+  FD_TEST( test_json_ulong( test_json_field( limits,  "max_total_allocated_bytes"  ) )==50000000UL   );
+  FD_TEST( test_json_kind ( test_json_field( limits,  "used_total_data_shreds"     ) )==FD_JTOK_NULL );
+  FD_TEST( test_json_ulong( test_json_field( limits,  "max_total_data_shreds"      ) )==32768UL      );
+
+  test_http_close( gui, http_mem );
+  FD_LOG_NOTICE(( "test_slot_limits: ok" ));
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -4476,6 +4604,7 @@ main( int     argc,
   test_store_t tx[ 1 ];
   store_open( tx, TEST_STORE_BYTES, 14 );
   test_txn_insert_bounds( tx->gui );
+  test_slot_limits( tx->gui );
   store_close( tx );
 
   test_store_t rv[ 1 ];

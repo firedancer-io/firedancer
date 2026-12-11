@@ -518,8 +518,9 @@ get_done_packing( fd_pack_ctx_t * ctx, fd_done_packing_t * done_packing, int rea
   fd_pack_metrics_write( ctx->pack );
 
   done_packing->microblocks_in_slot = ctx->slot_microblock_cnt;
-  done_packing->end_slot_reason = reason;
-  done_packing->bank_seq        = ctx->leader_bank_seq;
+  done_packing->end_slot_reason     = reason;
+  done_packing->max_data_shreds     = ctx->limits.slot_max_data_shreds;
+  done_packing->bank_seq            = ctx->leader_bank_seq;
   fd_pack_get_block_limits( ctx->pack, done_packing->limits_usage, done_packing->limits );
 
 #define DELTA( mem, m ) (fd_metrics_tl[ MIDX(COUNTER, PACK, TXN_SCHEDULE_ATTEMPTED_##m) ] - ctx->mem->sched_results[ FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_##m##_IDX ])
@@ -1663,9 +1664,11 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->bench_max_shreds_per_block    = tile->pack.bench_max_shreds_per_block;
   ctx->crank->enabled                = tile->pack.bundle.enabled;
 
-  ctx->limits.slot_max_cost                = limits_lower->max_cost_per_block;
-  ctx->limits.slot_max_write_cost_per_acct = limits_lower->max_write_cost_per_acct;
-  ctx->limits.slot_max_v1_account_locks    = limits_lower->max_v1_account_locks;
+  ctx->limits.slot_max_cost                     = limits_lower->max_cost_per_block;
+  ctx->limits.slot_max_write_cost_per_acct      = limits_lower->max_write_cost_per_acct;
+  ctx->limits.slot_max_allocated_data_per_block = limits_lower->max_allocated_data_per_block;
+  ctx->limits.slot_max_data_shreds              = tile->pack.max_shreds_per_block;
+  ctx->limits.slot_max_v1_account_locks         = limits_lower->max_v1_account_locks;
 
   ctx->execle_cnt       = tile->pack.execle_tile_count;
   ctx->poll_cursor      = 0;
