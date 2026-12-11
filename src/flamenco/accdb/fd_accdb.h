@@ -529,7 +529,10 @@ fd_accdb_snapshot_query( fd_accdb_t *       accdb,
                          fd_acc_t *         acc,
                          ulong *            disk_off );
 
-void
+/* Records fit within a single preallocated partition.  Stop at its
+   end and return the number of bytes read. */
+
+ulong
 fd_accdb_snapshot_read( fd_accdb_t * accdb,
                         ulong        off,
                         uchar *      buf,

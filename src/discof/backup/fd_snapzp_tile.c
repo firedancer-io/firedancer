@@ -38,12 +38,11 @@
 FD_STATIC_ASSERT( RAW_BUF_SZ <= (1UL<<25),                   sort_off_bits );
 FD_STATIC_ASSERT( SORT_REC_MAX*sizeof(ulong) <= COMP_BUF_SZ, sort_scratch  );
 
-#define DELTA_READ_MAX (2UL<<20)
+#define DELTA_READ_SZ (2UL<<20)
 
 typedef struct {
   ulong file_off; /* byte offset of the owner in accounts.db */
   uint  raw_off;  /* byte offset of the account header in ctx->raw */
-  uint  sz;       /* owner and account data in bytes */
 } delta_read_t;
 
 struct fd_snapzp {
@@ -652,36 +651,31 @@ msg_acc_cache( fd_snapzp_t *                 ctx,
 #define SORT_BEFORE(a,b) ((a).file_off<(b).file_off)
 #include "../../util/tmpl/fd_sort.c"
 
-/* Read from the first owner through the last account's data.
-   An account larger than the batch limit gets its own read. */
+/* Start a new 2 MiB read when an account doesn't fit entirely in the
+   buffer.  A larger account gets its own read. */
 
 static void
 read_delta_disk( fd_snapzp_t * ctx,
                  ulong         cnt ) {
-  FD_STATIC_ASSERT( DELTA_READ_MAX<=sizeof(ctx->delta.buf), delta_read_too_large );
+  FD_STATIC_ASSERT( DELTA_READ_SZ<=sizeof(ctx->delta.buf), delta_read_too_large );
   delta_read_t * reads = ctx->delta.reads;
   sort_delta_reads_inplace( reads, cnt );
-  for( ulong i=0UL; i<cnt; ) {
-    ulong off = reads[ i ].file_off;
-    ulong sz  = reads[ i ].sz;
-    ulong end = i+1UL;
-    while( end<cnt && end-i<FD_BACKUP_DISK_PARA ) {
-      ulong span = reads[ end ].file_off + reads[ end ].sz - off;
-      if( span>DELTA_READ_MAX ) {
-        break;
-      }
-      sz = span;
-      end++;
-    }
 
-    fd_accdb_snapshot_read( ctx->accdb, off, ctx->delta.buf, sz );
-    for( ; i<end; i++ ) {
-      uchar const *    src = ctx->delta.buf + (reads[ i ].file_off-off);
-      snap_acc_hdr_t * hdr = (snap_acc_hdr_t *)( ctx->raw + reads[ i ].raw_off );
-      fd_memcpy( hdr->owner.uc, src, sizeof(hdr->owner) );
-      fd_memcpy( hdr+1, src+sizeof(hdr->owner), hdr->data_len );
-      sort_rec_push( ctx, reads[ i ].raw_off );
+  ulong lo = 0UL;
+  ulong hi = 0UL;
+  for( ulong i=0UL; i<cnt; i++ ) {
+    snap_acc_hdr_t * hdr = (snap_acc_hdr_t *)( ctx->raw + reads[ i ].raw_off );
+    ulong off = reads[ i ].file_off;
+    ulong sz  = sizeof(hdr->owner) + hdr->data_len;
+    if( off+sz>hi ) {
+      lo = off;
+      hi = lo + fd_accdb_snapshot_read( ctx->accdb, lo, ctx->delta.buf, fd_ulong_max( DELTA_READ_SZ, sz ) );
+      FD_CHECK_CRIT( off+sz<=hi, "account extends past partition end" );
     }
+    uchar const * src = ctx->delta.buf + (off-lo);
+    fd_memcpy( hdr->owner.uc, src, sizeof(hdr->owner) );
+    fd_memcpy( hdr+1, src+sizeof(hdr->owner), hdr->data_len );
+    sort_rec_push( ctx, reads[ i ].raw_off );
   }
 }
 
@@ -720,7 +714,7 @@ msg_acc_delta( fd_snapzp_t *                 ctx,
     hdr->data_len   = acc.data_len;
     /* Reserve space for disk accounts and fill it in file order. */
     if( source==FD_ACCDB_READ_ONE_NOCACHE_DISK ) {
-      ctx->delta.reads[ cnt++ ] = (delta_read_t){ disk_off, (uint)start, (uint)(sizeof(hdr->owner)+acc.data_len) };
+      ctx->delta.reads[ cnt++ ] = (delta_read_t){ disk_off, (uint)start };
     } else {
       if( source==FD_ACCDB_READ_ONE_NOCACHE_CACHE ) {
         fd_memcpy( hdr->owner.uc, acc.owner, sizeof(hdr->owner) );

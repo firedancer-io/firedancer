@@ -3127,14 +3127,17 @@ fd_accdb_snapshot_query( fd_accdb_t *       accdb,
                            acc->owner, acc->data, &acc->data_len, disk_off );
 }
 
-void
+ulong
 fd_accdb_snapshot_read( fd_accdb_t * accdb,
                         ulong        off,
                         uchar *      buf,
                         ulong        sz ) {
   FD_CHECK_CRIT( fd_accdb_snapshot_sync_state( &accdb->shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING,
                  "snapshot disk read outside snapshot production" );
+  ulong part_sz = accdb->shmem->partition_sz;
+  sz = fd_ulong_min( sz, part_sz - off%part_sz );
   read_full( accdb, off, buf, sz );
+  return sz;
 }
 
 int

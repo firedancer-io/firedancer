@@ -373,8 +373,23 @@ check_delta_range( void ) {
   FD_TEST( ctx->snapshot_cached_account_cnt );
   ulong reads = fd_accdb_metrics( ctx->accdb )->read_ops;
   FD_TEST( reads && reads<ctx->snapshot_disk_account_cnt );
-  FD_TEST( reads*FD_BACKUP_DISK_PARA>=ctx->snapshot_disk_account_cnt );
   FD_TEST( epoch==ULONG_MAX );
+
+  /* A single read can cover more than 128 owners, even at the end of
+     the last partition. */
+  ulong const cnt = 129UL;
+  ulong end   = shmem->partition_fallocated * shmem->partition_sz;
+  ulong bytes = fd_accdb_metrics( ctx->accdb )->bytes_read;
+  ctx->raw_buf.size = cnt*sizeof(snap_acc_hdr_t);
+  memset( ctx->raw, 0, cnt*sizeof(snap_acc_hdr_t) );
+  for( ulong i=0UL; i<cnt; i++ ) {
+    ulong off = end - i*sizeof(fd_accdb_disk_meta_t) - sizeof(fd_pubkey_t);
+    ctx->delta.reads[ i ] = (delta_read_t){ off, (uint)(i*sizeof(snap_acc_hdr_t)) };
+  }
+  read_delta_disk( ctx, cnt );
+  FD_TEST( fd_accdb_metrics( ctx->accdb )->read_ops==reads+1UL );
+  FD_TEST( fd_accdb_metrics( ctx->accdb )->bytes_read-bytes==end-ctx->delta.reads[ 0 ].file_off );
+  zip_flush( ctx );
 
   fd_accdb_delta_t missing = { .pubkey = { 0xff, 0xff } };
   ctx->delta_pool = &missing;
