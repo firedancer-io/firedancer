@@ -694,13 +694,36 @@ FD_UNIT_TEST( grpc_stream_error_releases_h2_quota ) {
   FD_TEST( fd_uint_bswap( rst_stream.error_code )==FD_H2_ERR_PROTOCOL );
 }
 
+/* test_tls_install_keys puts conn into the connected state with the
+   given application traffic secrets (RFC 8446 section 7.3), skipping
+   the handshake. */
+
+static void
+test_tls_install_keys( fd_tlsrec_conn_t * conn,
+                       uchar const        write_secret[ static 32 ],
+                       uchar const        read_secret [ static 32 ] ) {
+  fd_tlsrec_keys_t * keys = &conn->keys[1];
+  fd_memcpy( keys->write_secret, write_secret, 32UL );
+  fd_memcpy( keys->read_secret,  read_secret,  32UL );
+  fd_tls_hkdf_expand_label( keys->write_key, 16UL, keys->write_secret, "key", 3UL, NULL, 0UL );
+  fd_tls_hkdf_expand_label( keys->write_iv,  12UL, keys->write_secret, "iv",  2UL, NULL, 0UL );
+  fd_tls_hkdf_expand_label( keys->read_key,  16UL, keys->read_secret,  "key", 3UL, NULL, 0UL );
+  fd_tls_hkdf_expand_label( keys->read_iv,   12UL, keys->read_secret,  "iv",  2UL, NULL, 0UL );
+  fd_aes_gcm_init( &keys->write_gcm, keys->write_key, 16UL, keys->write_iv );
+  fd_aes_gcm_init( &keys->read_gcm,  keys->read_key,  16UL, keys->read_iv  );
+  conn->read_seq  = 0UL;
+  conn->write_seq = 0UL;
+  conn->hs.base.state = FD_TLS_HS_CONNECTED;
+}
+
 FD_UNIT_TEST( tls_socket_eof_disconnects ) {
   fd_grpc_client_reset( client );
 
   fd_tls_t tls = {0};
   fd_tlsrec_conn_t tls_conn[1];
   fd_tlsrec_conn_init( tls_conn, &tls, 0 );
-  tls_conn->hs.base.state = FD_TLS_HS_CONNECTED;
+  uchar const zero_secret[ 32 ] = {0};
+  test_tls_install_keys( tls_conn, zero_secret, zero_secret );
 
   int sock[2];
   FD_TEST( !socketpair( AF_UNIX, SOCK_STREAM, 0, sock ) );
@@ -739,7 +762,8 @@ FD_UNIT_TEST( tls_no_alpn_refuses_h2 ) {
   fd_tls_t tls = {0};
   fd_tlsrec_conn_t tls_conn[1];
   fd_tlsrec_conn_init( tls_conn, &tls, 0 );
-  tls_conn->hs.base.state = FD_TLS_HS_CONNECTED;
+  uchar const zero_secret[ 32 ] = {0};
+  test_tls_install_keys( tls_conn, zero_secret, zero_secret );
   FD_TEST( fd_tlsrec_conn_is_ready( tls_conn ) );
   FD_TEST( !tls_conn->hs.cli.alpn_negotiated );
 
@@ -754,28 +778,6 @@ FD_UNIT_TEST( tls_no_alpn_refuses_h2 ) {
 
   FD_TEST( !close( sock[0] ) );
   FD_TEST( !close( sock[1] ) );
-}
-
-/* test_tls_install_keys puts conn into the connected state with the
-   given application traffic secrets (RFC 8446 section 7.3), skipping
-   the handshake. */
-
-static void
-test_tls_install_keys( fd_tlsrec_conn_t * conn,
-                       uchar const        write_secret[ static 32 ],
-                       uchar const        read_secret [ static 32 ] ) {
-  fd_tlsrec_keys_t * keys = &conn->keys[1];
-  fd_memcpy( keys->write_secret, write_secret, 32UL );
-  fd_memcpy( keys->read_secret,  read_secret,  32UL );
-  fd_tls_hkdf_expand_label( keys->write_key, 16UL, keys->write_secret, "key", 3UL, NULL, 0UL );
-  fd_tls_hkdf_expand_label( keys->write_iv,  12UL, keys->write_secret, "iv",  2UL, NULL, 0UL );
-  fd_tls_hkdf_expand_label( keys->read_key,  16UL, keys->read_secret,  "key", 3UL, NULL, 0UL );
-  fd_tls_hkdf_expand_label( keys->read_iv,   12UL, keys->read_secret,  "iv",  2UL, NULL, 0UL );
-  fd_aes_gcm_init( &keys->write_gcm, keys->write_key, 16UL, keys->write_iv );
-  fd_aes_gcm_init( &keys->read_gcm,  keys->read_key,  16UL, keys->read_iv  );
-  conn->read_seq  = 0UL;
-  conn->write_seq = 0UL;
-  conn->hs.base.state = FD_TLS_HS_CONNECTED;
 }
 
 /* A send parked on EAGAIN must not stop RX: a KeyUpdate from the peer
