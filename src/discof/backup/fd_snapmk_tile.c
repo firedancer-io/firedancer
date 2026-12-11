@@ -181,6 +181,8 @@ struct fd_snapmk {
   fd_ssmanifest_writer_t manifest_writer[1];
   fd_txncache_writer_t   txncache_writer[1];
 
+  int               fail_event_result;
+
   ulong manifest_pad;
   ulong manifest_sz;
 
@@ -1594,14 +1596,16 @@ after_credit( fd_snapmk_t *       ctx,
     break;
   }
   case SNAPMK_STATE_FAIL: {
-    fd_event_snapshot_created_t ev[1];
-    snapshot_event_init( ctx, FD_EVENT_SNAPSHOT_CREATED_RESULT_TOO_MANY_INCREMENTAL_ACCOUNTS, ev );
+    if( FD_LIKELY( ctx->fail_event_result ) ) {
+      fd_event_snapshot_created_t ev[1];
+      snapshot_event_init( ctx, ctx->fail_event_result, ev );
+      fd_event_report_snapshot_created( ev );
+    }
     snapmk_msg_alloc( ctx )->failed = (fd_snapmk_msg_failed_t) {
       .slot      = ctx->bank->f.slot,
       .base_slot = ctx->base_slot
     };
     snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_FAILED );
-    fd_event_report_snapshot_created( ev );
     ctx->snap_idx = UINT_MAX;
     ctx->state    = SNAPMK_STATE_SLEEP;
     *charge_busy  = 1;
@@ -1696,16 +1700,46 @@ snap_pool_acquire( fd_snapmk_t *       ctx,
   fd_cstr_ncpy( msg->name, inode->name, sizeof(msg->name) );
   snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_DELETED );
 
-  /* do a blocking wait for the file to become free  */
+  /* Try a non-blocking write lock with a brief retry loop (~10 ms) so
+     snapsv can process FD_SNAPMK_MSG_DELETED without blocking replay's
+     root indefinitely if an active HTTP download holds F_RDLCK. */
 
   int snap_fd = FD_SNAP_FD( snap_pool_idx );
   struct flock lock = {
     .l_type   = F_WRLCK,
     .l_whence = SEEK_SET
   };
-  if( FD_UNLIKELY( fcntl( snap_fd, F_SETLKW, &lock ) ) ) {
-    FD_LOG_ERR(( "fcntl(F_SETLKW, %s) failed: %i-%s",
-                 ctx->pool[ snap_pool_idx ].name, errno, fd_io_strerror( errno ) ));
+  int locked = 0;
+  for( ulong attempt=0UL; attempt<100UL; attempt++ ) {
+    if( FD_LIKELY( !fcntl( snap_fd, F_SETLK, &lock ) ) ) {
+      locked = 1;
+      break;
+    }
+    if( FD_UNLIKELY( errno!=EAGAIN && errno!=EACCES && errno!=EINTR ) ) {
+      FD_LOG_ERR(( "fcntl(F_SETLK, %s) failed: %i-%s",
+                   ctx->pool[ snap_pool_idx ].name, errno, fd_io_strerror( errno ) ));
+    }
+    fd_log_sleep( 100000L );
+  }
+  if( FD_UNLIKELY( !locked ) ) {
+    FD_LOG_WARNING(( "snapshot file %s is busy (active reader holds lock), aborting snapshot production",
+                     inode->name ));
+    /* Re-advertise the still-intact snapshot so snapsv and gossip stay
+       in sync after the FD_SNAPMK_MSG_DELETED emitted above. */
+    struct stat st;
+    if( FD_LIKELY( !syscall( SYS_fstat, snap_fd, &st ) ) ) {
+      fd_snapmk_msg_found_t * found = &snapmk_msg_alloc( ctx )->found;
+      *found = (fd_snapmk_msg_found_t) {
+        .slot         = inode->incr_slot!=ULONG_MAX ? inode->incr_slot : inode->full_slot,
+        .base_slot    = inode->incr_slot!=ULONG_MAX ? inode->full_slot : ULONG_MAX,
+        .sz           = (ulong)st.st_size,
+        .pool_idx     = snap_pool_idx,
+        .fs_timestamp = ((long)st.st_mtim.tv_sec*(long)1e9) + (long)st.st_mtim.tv_nsec
+      };
+      fd_cstr_ncpy( found->name, inode->name, sizeof(found->name) );
+      snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_FOUND );
+    }
+    return UINT_MAX;
   }
 
   FD_LOG_INFO(( "evicting old snapshot file: %s", inode->name ));
@@ -1749,7 +1783,8 @@ snap_start( fd_snapmk_t *                  ctx,
 
   fd_bank_t * bank = fd_banks_bank_query( ctx->banks, msg->bank_idx );
   FD_TEST( bank );
-  ctx->bank = bank;
+  ctx->bank              = bank;
+  ctx->fail_event_result = 0;
 
   int incremental = msg->slot!=msg->base_slot;
   if( FD_UNLIKELY( incremental ) ) {
@@ -1772,19 +1807,16 @@ snap_start( fd_snapmk_t *                  ctx,
   }
   ulong root_generation = __atomic_load_n( &ctx->accdb_shfork[ root_fork_id.val ].generation, __ATOMIC_ACQUIRE );
 
-  /* wait for accdb to disable compaction */
-  ulong sync_req = incremental ? FD_ACCDB_SNAPSHOT_SYNC_START_INCR
-                               : FD_ACCDB_SNAPSHOT_SYNC_START_FULL;
-  ulong sync_ack = snapshot_sync_request( ctx, FD_ACCDB_SNAPSHOT_SYNC_IDLE, sync_req );
-  if( FD_UNLIKELY( sync_ack==FD_ACCDB_SNAPSHOT_SYNC_FAIL ) ) {
+  /* Check incremental delta capacity before evicting an old snapshot
+     file (replay pauses rooting while snapmk is active, so delta.head
+     cannot grow). */
+  if( FD_UNLIKELY( incremental &&
+                   __atomic_load_n( &ctx->accdb_shmem->delta.head, __ATOMIC_ACQUIRE )>=ctx->accdb_shmem->delta.ele_max ) ) {
     FD_LOG_WARNING(( "cannot create incremental snapshot, too many accounts changed (increase [snapshots.max_incremental_snapshot_accounts])" ));
-    snapshot_sync_transition( ctx, FD_ACCDB_SNAPSHOT_SYNC_FAIL, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
+    ctx->fail_event_result = FD_EVENT_SNAPSHOT_CREATED_RESULT_TOO_MANY_INCREMENTAL_ACCOUNTS;
     ctx->end_time = fd_log_wallclock();
     ctx->state = SNAPMK_STATE_FAIL;
     return -1;
-  }
-  if( FD_UNLIKELY( sync_ack!=FD_ACCDB_SNAPSHOT_SYNC_RUNNING ) ) {
-    FD_LOG_CRIT(( "unexpected accdb snapshot sync state %lu", sync_ack ));
   }
 
   /* user might have changed available snapshots */
@@ -1801,10 +1833,30 @@ snap_start( fd_snapmk_t *                  ctx,
              "snapshot-%lu-%s.tar.zst", ctx->bank->f.slot, encoded_hash ) );
   }
 
+  /* Acquire the snapshot FD BEFORE calling START_FULL / START_INCR so
+     a lock timeout never resets accdb's delta table. */
   uint snap_idx = snap_pool_acquire( ctx, stem );
   if( FD_UNLIKELY( snap_idx==UINT_MAX ) ) {
-    snapshot_sync_transition( ctx, FD_ACCDB_SNAPSHOT_SYNC_RUNNING, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
-    return 0; /* not ready */
+    ctx->fail_event_result = 0;
+    ctx->end_time = fd_log_wallclock();
+    ctx->state = SNAPMK_STATE_FAIL;
+    return -1;
+  }
+
+  /* wait for accdb to disable compaction */
+  ulong sync_req = incremental ? FD_ACCDB_SNAPSHOT_SYNC_START_INCR
+                               : FD_ACCDB_SNAPSHOT_SYNC_START_FULL;
+  ulong sync_ack = snapshot_sync_request( ctx, FD_ACCDB_SNAPSHOT_SYNC_IDLE, sync_req );
+  if( FD_UNLIKELY( sync_ack==FD_ACCDB_SNAPSHOT_SYNC_FAIL ) ) {
+    FD_LOG_WARNING(( "cannot create incremental snapshot, too many accounts changed (increase [snapshots.max_incremental_snapshot_accounts])" ));
+    snapshot_sync_transition( ctx, FD_ACCDB_SNAPSHOT_SYNC_FAIL, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
+    ctx->fail_event_result = FD_EVENT_SNAPSHOT_CREATED_RESULT_TOO_MANY_INCREMENTAL_ACCOUNTS;
+    ctx->end_time = fd_log_wallclock();
+    ctx->state = SNAPMK_STATE_FAIL;
+    return -1;
+  }
+  if( FD_UNLIKELY( sync_ack!=FD_ACCDB_SNAPSHOT_SYNC_RUNNING ) ) {
+    FD_LOG_CRIT(( "unexpected accdb snapshot sync state %lu", sync_ack ));
   }
   ctx->snap_idx = snap_idx;
   ctx->snap_fd  = FD_SNAP_FD( ctx->snap_idx );
