@@ -621,10 +621,8 @@ test_on_programdata_load( fd_svm_mini_t * mini, int sysvar, uint limit ) {
   if( sysvar ) {
     fd_txn_t *    txn  = TXN( txn_p );
     fd_pubkey_t * keys = (fd_pubkey_t *)(txn_p->payload+txn->acct_addr_off);
-    keys[3] = keys[2];
-    keys[2] = fd_sysvar_instructions_id;
-    txn->acct_addr_cnt = 4;
-    txn->instr[0].program_id = 3;
+    keys[2] = fd_sysvar_instructions_id; /* last key: all declared accounts are acquired */
+    txn->instr[0].program_id = 1;
     set_v1_config( bank, txn_p, limit, 1 );
   }
   fd_runtime_prepare_and_execute_txn( mini->runtime, bank, txn_in, txn_out );
@@ -633,7 +631,7 @@ test_on_programdata_load( fd_svm_mini_t * mini, int sysvar, uint limit ) {
   FD_TEST( txn_out->err.txn_err==FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED );
   ulong prefix_sz = 3UL*FD_TRANSACTION_ACCOUNT_BASE_SIZE + sizeof(program_data) + sizeof(programdata_data);
   FD_TEST( txn_out->details.loaded_accounts_data_size==fd_ulong_min( limit, prefix_sz ) );
-  if( sysvar ) FD_TEST( !txn_out->accounts.account_acquired[3] );
+  if( sysvar ) FD_TEST( txn_out->accounts.account_acquired[2] );
   FD_TEST( txn_out->accounts.executable_cnt==0UL );
   FD_TEST( txn_out->accounts.executable_skipped_cnt==1 );
 }
