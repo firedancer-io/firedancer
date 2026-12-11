@@ -317,6 +317,7 @@ test_queued_jito_purged_on_takeover( void ) {
     fd_pack_ctx_t * ctx    = test_ctx;
     ulong *         active = (ulong *)ctx->builder_active;
     ctx->leader_slot = 300UL;
+    fd_memcpy( ctx->crank->block_engine_memo, "FBA", 4UL );
     ulong const first  = 0xaaaaaaaa00000015UL;
     ulong const second = 0xbbbbbbbb00000017UL;
     ulong const third  = 0xcccccccc00000019UL;
@@ -328,6 +329,8 @@ test_queued_jito_purged_on_takeover( void ) {
        submission, an obsolete crank, and an unfinished builder bundle. */
     fd_fseq_update( active, 0UL );
     inject_bundle_txn( ctx, 20UL,   1UL,   0UL,   0UL, 1U, 20U );
+    FD_TEST( fd_memeq( ctx->crank->gen->crank2->memo.memo, "PRF", 3UL ) );
+    FD_TEST( fd_memeq( ctx->crank->gen->crank3->memo.memo, "PRF", 3UL ) );
     fd_pack_set_rotation_end_ns( ctx->pack, LONG_MIN ); /* Jito goes to the tip-ranked queue; builder stays FIFO. */
     inject_bundle_txn( ctx, second, 1UL, 300UL, 300UL, 1U, 23U );
     inject_bundle_txn( ctx, 24UL,   1UL,   0UL,   0UL, 1U, 24U );
@@ -339,6 +342,8 @@ test_queued_jito_purged_on_takeover( void ) {
     if( late ) ctx->builder_midpoint_tick = fd_tickcount() - 1L;
     fd_fseq_update( active, 1UL );
     builder_sync_mode( ctx, fd_tickcount() );
+    FD_TEST( fd_memeq( ctx->crank->gen->crank2->memo.memo, "FBA", 3UL ) );
+    FD_TEST( fd_memeq( ctx->crank->gen->crank3->memo.memo, "FBA", 3UL ) );
     FD_TEST( !ctx->crank->ib_inserted );
     FD_TEST( fd_pack_avail_txn_cnt( ctx->pack )==4UL );
     FD_TEST( builder_schedule_flags( ctx, 0, fd_tickcount(), normal )==FD_PACK_SCHEDULE_BUNDLE );

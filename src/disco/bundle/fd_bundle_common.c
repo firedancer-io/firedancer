@@ -437,6 +437,20 @@ fd_bundle_grpc_start_req( fd_bundle_grpc_t * grpc,
   return request;
 }
 
+int
+fd_bundle_grpc_subscribe( fd_bundle_grpc_t *         grpc,
+                          fd_bundle_auther_t const * auther,
+                          uchar *                    state,
+                          ulong                      id,
+                          char const *               path,
+                          void const *               msg,
+                          ulong                      msg_sz ) {
+  if( FD_UNLIKELY( !fd_bundle_grpc_start_req( grpc, id, path, msg, msg_sz, auther->access_token, auther->access_token_sz,
+                                              0, FD_GRPC_DEADLINE_HEADER ) ) ) return 0;
+  *state = FD_BUNDLE_SUB_WAIT;
+  return 1;
+}
+
 long
 fd_bundle_sock_connect_deadline( fd_bundle_sock_t const * sock,
                                  long                     now ) {
@@ -663,22 +677,21 @@ fd_bundle_tile_publish_txn( fd_bundle_tile_t *          ctx,
   long now       = fd_bundle_now( ctx );
   fd_txn_m_t * txnm = fd_chunk_to_laddr( ctx->verify_out.mem, ctx->verify_out.chunk );
   *txnm = (fd_txn_m_t) {
-    .reference_block_height = 0UL,
-    .payload_sz             = (ushort)txn_sz,
-    .txn_t_sz               = 0U,
-    .source_ipv4            = source_ipv4,
-    .source_tpu             = FD_TXN_M_TPU_SOURCE_BUNDLE,
-    .first_seen_nanos       = now,
-    .block_engine = {
-      .bundle_id      = is_bundle ? ctx->bundle_seq : 0UL,
-      .bundle_txn_cnt = is_bundle ? bundle_txn_cnt : 1UL,
-      .min_slot       = is_bundle ? min_slot : 0UL,
-      .max_slot       = is_bundle ? max_slot : 0UL,
-      .commission     = is_bundle ? builder->commission : (uchar)0,
-      .atomic         = is_bundle ? (uchar)atomic : (uchar)0,
-    },
+    .payload_sz                  = (ushort)txn_sz,
+    .source_ipv4                 = source_ipv4,
+    .source_tpu                  = FD_TXN_M_TPU_SOURCE_BUNDLE,
+    .first_seen_nanos            = now,
+    .block_engine.bundle_txn_cnt = 1UL,
   };
-  if( is_bundle ) fd_memcpy( txnm->block_engine.commission_pubkey, builder->pubkey, 32UL );
+  if( is_bundle ) {
+    txnm->block_engine.bundle_id      = ctx->bundle_seq;
+    txnm->block_engine.bundle_txn_cnt = bundle_txn_cnt;
+    txnm->block_engine.min_slot       = min_slot;
+    txnm->block_engine.max_slot       = max_slot;
+    txnm->block_engine.commission     = builder->commission;
+    txnm->block_engine.atomic         = (uchar)atomic;
+    fd_memcpy( txnm->block_engine.commission_pubkey, builder->pubkey, 32UL );
+  }
   fd_memcpy( fd_txn_m_payload( txnm ), txn, txn_sz );
 
   ulong sz    = fd_txn_m_realized_footprint( txnm, 0, 0 );
@@ -1084,6 +1097,18 @@ fd_bundle_decode_socket( fd_pb_inbuf_t in,
                    fd_bundle_pb_varint( in, 2U, &port_         )<0 ) ) return 0; /* port */
   if( FD_UNLIKELY( !fd_cstr_to_ip4_addr( ip, ip4 ) || !*ip4 || !port_ || port_>USHORT_MAX ) ) return 0;
   *port = (ushort)port_;
+  return 1;
+}
+
+int
+fd_bundle_decode_tpu( fd_pb_inbuf_t     tpu_sock,
+                      fd_pb_inbuf_t     fwd_sock,
+                      fd_bundle_tpu_t * out ) {
+  fd_bundle_tpu_t tpu = {0};
+  if( FD_UNLIKELY( !fd_bundle_decode_socket( tpu_sock, &tpu.ip4,     &tpu.port     ) ||
+                   !fd_bundle_decode_socket( fwd_sock, &tpu.fwd_ip4, &tpu.fwd_port ) ||
+                   tpu.port>USHORT_MAX-6U || tpu.fwd_port>USHORT_MAX-6U ) ) return 0; /* +6 for QUIC */
+  *out = tpu;
   return 1;
 }
 

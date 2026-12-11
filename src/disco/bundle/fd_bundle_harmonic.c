@@ -21,7 +21,7 @@ FD_STATIC_ASSERT( offsetof( fd_relayer_client_t,  grpc )==0UL, grpc_at_offset_0 
 static void
 fd_harmonic_mark_block_lost( fd_harmonic_client_t * client ) {
   fd_bundle_tile_t * ctx = client->grpc.ctx;
-  if( FD_UNLIKELY( client->blocks_live &&
+  if( FD_UNLIKELY( client->blocks==FD_BUNDLE_SUB_LIVE &&
                    ctx->leader_state->slot!=ULONG_MAX &&
                    fd_bundle_now( ctx )<ctx->leader_state->slot_end_ns ) ) {
     FD_LOG_WARNING(( "Block engine connection reset during leader slot %lu, dropping the rest of its block", ctx->leader_state->slot ));
@@ -36,14 +36,11 @@ fd_harmonic_client_reset( fd_harmonic_client_t * client ) {
 
   fd_bundle_grpc_reset( &client->grpc );
   fd_bundle_auther_reset( &client->auther );
-  client->builder        = (fd_bundle_builder_t){0};
-  client->packets_live   = 0;
-  client->packets_wait   = 0;
-  client->bundles_live   = 0;
-  client->bundles_wait   = 0;
-  client->blocks_live    = 0;
-  client->blocks_wait    = 0;
-  client->strategy_set   = 0;
+  client->builder          = (fd_bundle_builder_t){0};
+  client->packets          = FD_BUNDLE_SUB_IDLE;
+  client->bundles          = FD_BUNDLE_SUB_IDLE;
+  client->blocks           = FD_BUNDLE_SUB_IDLE;
+  client->strategy_set     = 0;
   client->strategy_wait    = 0;
   client->endpoints_sent   = 0;
   client->shred_dns_port   = 0U;
@@ -100,7 +97,7 @@ fd_harmonic_step_session( fd_harmonic_client_t * client,
     if( FD_UNLIKELY( now>=ctx->leader_state->slot_end_ns ) ) {
       FD_LOG_WARNING(( "Leader window info for slot %lu was never sent (slot ended)", ctx->leader_state->slot ));
       client->leader_pending = 0;
-    } else if( client->blocks_live && fd_harmonic_submit_leader_window_info( client ) ) {
+    } else if( client->blocks==FD_BUNDLE_SUB_LIVE && fd_harmonic_submit_leader_window_info( client ) ) {
       return 1;
     }
   }
@@ -139,34 +136,22 @@ fd_harmonic_step_session( fd_harmonic_client_t * client,
       return !!client->strategy_wait;
     }
   } else {
-    if( FD_UNLIKELY( !client->packets_live && !client->packets_wait ) ) {
-      client->packets_wait = !!fd_bundle_grpc_start_req(
-          &client->grpc, FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets,
-          BLOCK_ENGINE "SubscribePackets", "", 0UL,
-          client->auther.access_token, client->auther.access_token_sz,
-          0, FD_GRPC_DEADLINE_HEADER );
-      return !!client->packets_wait;
+    if( FD_UNLIKELY( client->packets==FD_BUNDLE_SUB_IDLE ) ) {
+      return fd_bundle_grpc_subscribe( &client->grpc, &client->auther, &client->packets,
+                                       FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets, BLOCK_ENGINE "SubscribePackets", "", 0UL );
     }
-    if( FD_UNLIKELY( !client->bundles_live && !client->bundles_wait ) ) {
+    if( FD_UNLIKELY( client->bundles==FD_BUNDLE_SUB_IDLE ) ) {
       /* Harmonic serves bundles on SubscribeBundles2 only */
-      client->bundles_wait = !!fd_bundle_grpc_start_req(
-          &client->grpc, FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles,
-          BLOCK_ENGINE "SubscribeBundles2", "", 0UL,
-          client->auther.access_token, client->auther.access_token_sz,
-          0, FD_GRPC_DEADLINE_HEADER );
-      return !!client->bundles_wait;
+      return fd_bundle_grpc_subscribe( &client->grpc, &client->auther, &client->bundles,
+                                       FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles, BLOCK_ENGINE "SubscribeBundles2", "", 0UL );
     }
-    if( FD_UNLIKELY( !client->blocks_live && !client->blocks_wait ) ) {
+    if( FD_UNLIKELY( client->blocks==FD_BUNDLE_SUB_IDLE ) ) {
       uchar           req[ 128 ];
       fd_pb_encoder_t enc[1]; fd_pb_encoder_init( enc, req, sizeof(req) );
       FD_TEST( fd_pb_push_cstr( enc, 1U, fd_version_cstr    ) ); /* version */
       FD_TEST( fd_pb_push_cstr( enc, 2U, fd_commit_ref_cstr ) ); /* commit_hash */
-      client->blocks_wait = !!fd_bundle_grpc_start_req(
-          &client->grpc, FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBlocks,
-          BLOCK_ENGINE "SubscribeBlocks2", req, fd_pb_encoder_out_sz( enc ),
-          client->auther.access_token, client->auther.access_token_sz,
-          0, FD_GRPC_DEADLINE_HEADER );
-      return !!client->blocks_wait;
+      return fd_bundle_grpc_subscribe( &client->grpc, &client->auther, &client->blocks,
+                                       FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBlocks, BLOCK_ENGINE "SubscribeBlocks2", req, fd_pb_encoder_out_sz( enc ) );
     }
   }
 
@@ -210,9 +195,9 @@ fd_harmonic_client_status( fd_harmonic_client_t const * client ) {
 
   if( FD_UNLIKELY( client->auther.state!=FD_BUNDLE_AUTH_STATE_DONE_WAIT ) ) return FD_BUNDLE_STATE_CONNECTING;
   if( FD_UNLIKELY( !client->builder.avail ||
-                   !client->packets_live  ||
-                   !client->bundles_live  ||
-                   !client->blocks_live ) ) return FD_BUNDLE_STATE_CONNECTING;
+                   client->packets!=FD_BUNDLE_SUB_LIVE ||
+                   client->bundles!=FD_BUNDLE_SUB_LIVE ||
+                   client->blocks!=FD_BUNDLE_SUB_LIVE ) ) return FD_BUNDLE_STATE_CONNECTING;
   return FD_BUNDLE_STATE_CONNECTED;
 }
 
@@ -368,9 +353,9 @@ static void
 fd_harmonic_grpc_rx_start( void * app_ctx, ulong request_ctx ) {
   fd_harmonic_client_t * client = app_ctx;
   switch( request_ctx ) {
-  case FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets: client->packets_live = 1; client->packets_wait = 0; break;
-  case FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles: client->bundles_live = 1; client->bundles_wait = 0; break;
-  case FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBlocks:  client->blocks_live  = 1; client->blocks_wait  = 0; break;
+  case FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets: client->packets = FD_BUNDLE_SUB_LIVE; break;
+  case FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles: client->bundles = FD_BUNDLE_SUB_LIVE; break;
+  case FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBlocks:  client->blocks  = FD_BUNDLE_SUB_LIVE; break;
   }
 }
 
@@ -418,9 +403,9 @@ fd_harmonic_grpc_rx_end( void *                app_ctx,
   fd_harmonic_client_t * client = app_ctx;
 
   switch( request_ctx ) {
-  case FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets:        client->packets_live  = 0; client->packets_wait  = 0; break;
-  case FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles:        client->bundles_live  = 0; client->bundles_wait  = 0; break;
-  case FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBlocks:         fd_harmonic_mark_block_lost( client ); client->blocks_live = 0; client->blocks_wait = 0; break;
+  case FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets:        client->packets       = FD_BUNDLE_SUB_IDLE; break;
+  case FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles:        client->bundles       = FD_BUNDLE_SUB_IDLE; break;
+  case FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBlocks:         fd_harmonic_mark_block_lost( client ); client->blocks = FD_BUNDLE_SUB_IDLE; break;
   case FD_BUNDLE_CLIENT_REQ_Bundle_GetBlockBuilderFeeInfo:  client->builder.wait  = 0; break;
   case FD_BUNDLE_CLIENT_REQ_Bundle_SetStrategy:             client->strategy_wait = 0; break;
   }
@@ -453,11 +438,10 @@ void
 fd_relayer_client_reset( fd_relayer_client_t * client ) {
   fd_bundle_grpc_reset( &client->grpc );
   fd_bundle_auther_reset( &client->auther );
-  client->packets_live = 0;
-  client->packets_wait = 0;
-  client->tpu_avail    = 0;
-  client->tpu_wait     = 0;
-  client->tpu_next     = 0L;
+  client->packets   = FD_BUNDLE_SUB_IDLE;
+  client->tpu_avail = 0;
+  client->tpu_wait  = 0;
+  client->tpu_next  = 0L;
 }
 
 static int
@@ -480,13 +464,9 @@ fd_relayer_step_session( fd_relayer_client_t * client,
     return !!client->tpu_wait;
   }
 
-  if( FD_UNLIKELY( !client->packets_live && !client->packets_wait ) ) {
-    client->packets_wait = !!fd_bundle_grpc_start_req(
-        &client->grpc, FD_BUNDLE_CLIENT_REQ_Relayer_SubscribePackets,
-        "/relayer.Relayer/SubscribePackets", "", 0UL,
-        client->auther.access_token, client->auther.access_token_sz,
-        0, FD_GRPC_DEADLINE_HEADER );
-    return !!client->packets_wait;
+  if( FD_UNLIKELY( client->packets==FD_BUNDLE_SUB_IDLE ) ) {
+    return fd_bundle_grpc_subscribe( &client->grpc, &client->auther, &client->packets,
+                                     FD_BUNDLE_CLIENT_REQ_Relayer_SubscribePackets, "/relayer.Relayer/SubscribePackets", "", 0UL );
   }
 
   if( FD_UNLIKELY( fd_keepalive_should_tx( client->grpc.keepalive, now ) ) ) {
@@ -527,7 +507,7 @@ fd_relayer_client_status( fd_relayer_client_t const * client ) {
   if( FD_UNLIKELY( status!=FD_BUNDLE_STATE_CONNECTED ) ) return status;
 
   if( FD_UNLIKELY( client->auther.state!=FD_BUNDLE_AUTH_STATE_DONE_WAIT ) ) return FD_BUNDLE_STATE_CONNECTING;
-  if( FD_UNLIKELY( !client->tpu_avail || !client->packets_live ) ) return FD_BUNDLE_STATE_CONNECTING;
+  if( FD_UNLIKELY( !client->tpu_avail || client->packets!=FD_BUNDLE_SUB_LIVE ) ) return FD_BUNDLE_STATE_CONNECTING;
   return FD_BUNDLE_STATE_CONNECTED;
 }
 
@@ -543,14 +523,10 @@ fd_relayer_handle_tpu_configs( fd_relayer_client_t * client,
     FD_LOG_WARNING(( "Protobuf decode of (relayer.GetTpuConfigsResponse) failed" ));
     return;
   }
-  fd_bundle_tpu_t tpu = {0};
-  if( FD_UNLIKELY( !fd_bundle_decode_socket( *tpu_sock, &tpu.ip4,     &tpu.port     ) ||
-                   !fd_bundle_decode_socket( *fwd_sock, &tpu.fwd_ip4, &tpu.fwd_port ) ||
-                   tpu.port>USHORT_MAX-6U || tpu.fwd_port>USHORT_MAX-6U ) ) { /* +6 for QUIC TPU port */
+  if( FD_UNLIKELY( !fd_bundle_decode_tpu( *tpu_sock, *fwd_sock, &client->tpu ) ) ) {
     FD_LOG_WARNING(( "Invalid relayer TPU" ));
     return;
   }
-  client->tpu       = tpu;
   client->tpu_avail = 1;
   client->tpu_next  = fd_bundle_now( ctx ) + (long)60e9;
 }
@@ -561,8 +537,7 @@ static void
 fd_relayer_grpc_rx_start( void * app_ctx, ulong request_ctx ) {
   fd_relayer_client_t * client = app_ctx;
   if( request_ctx==FD_BUNDLE_CLIENT_REQ_Relayer_SubscribePackets ) {
-    client->packets_live = 1;
-    client->packets_wait = 0;
+    client->packets = FD_BUNDLE_SUB_LIVE;
   }
 }
 
@@ -597,8 +572,8 @@ fd_relayer_grpc_rx_end( void *                app_ctx,
                         fd_grpc_resp_hdrs_t * resp ) {
   fd_relayer_client_t * client = app_ctx;
 
-  if( request_ctx==FD_BUNDLE_CLIENT_REQ_Relayer_SubscribePackets ) { client->packets_live = 0; client->packets_wait = 0; }
-  if( request_ctx==FD_BUNDLE_CLIENT_REQ_Relayer_GetTpuConfigs    )   client->tpu_wait     = 0;
+  if( request_ctx==FD_BUNDLE_CLIENT_REQ_Relayer_SubscribePackets ) client->packets  = FD_BUNDLE_SUB_IDLE;
+  if( request_ctx==FD_BUNDLE_CLIENT_REQ_Relayer_GetTpuConfigs    ) client->tpu_wait = 0;
 
   int is_stream = (request_ctx==FD_BUNDLE_CLIENT_REQ_Relayer_SubscribePackets);
   fd_bundle_grpc_on_rx_end( &client->grpc, &client->auther, request_ctx, is_stream, resp );

@@ -49,8 +49,8 @@ test_result_footprint( void ) {
     { FD_BUNDLE_PROTOCOL_GRAVITY,  sizeof(fd_gravity_client_t),  gravity_sz, results_sz },
   };
   for( ulong i=0UL; i<sizeof(cases)/sizeof(cases[0]); i++ ) {
-    tile.bundle.bundle_url_len        = !cases[ i ].protocol;
-    tile.bundle.block_engine_url_len  = !!cases[ i ].protocol;
+    tile.bundle.bundle_url[ 0 ]       = cases[ i ].protocol ? '\0' : 'a';
+    tile.bundle.block_engine_url[ 0 ] = cases[ i ].protocol ? 'a' : '\0';
     tile.bundle.block_engine_protocol = cases[ i ].protocol;
     ulong size = scratch_footprint( &tile );
     ulong used = sizeof(fd_bundle_tile_t) + fd_adns_footprint( FD_BUNDLE_DNS_REQ_MAX ) +
@@ -481,10 +481,10 @@ test_block_engine_update( void ) {
                                                          .server_fqdn_len = 9UL,
                                                          .server_tcp_port = 443U,
                                                          .server_ip4_addr = FD_IP4_ADDR( 192, 0, 2, 2 ) } },
-                              .auther.state             = FD_BUNDLE_AUTH_STATE_DONE_WAIT,
-                              .builder.avail            = 1,
-                              .packet_subscription_live = 1,
-                              .bundle_subscription_live = 1 };
+                              .auther.state   = FD_BUNDLE_AUTH_STATE_DONE_WAIT,
+                              .builder.avail  = 1,
+                              .packets        = FD_BUNDLE_SUB_LIVE,
+                              .bundles        = FD_BUNDLE_SUB_LIVE };
   ctx->gravity = &gravity;
   ctx->jito    = &jito;
 

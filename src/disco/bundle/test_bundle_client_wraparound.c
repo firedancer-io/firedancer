@@ -81,7 +81,7 @@ test_bundle_msg_oversized_wraparound( fd_wksp_t * wksp ) {
   test_bundle_env_mock_h2_hs( state );
   test_bundle_env_mock_bundle_stream( state );
 
-  FD_TEST( jito->bundle_subscription_live );
+  FD_TEST( jito->bundles==FD_BUNDLE_SUB_LIVE );
   FD_TEST( jito->grpc.sock.backoff_iter==0U );
   FD_TEST( client->stream_cnt==1UL );
   FD_TEST( client->request_stream );
@@ -110,8 +110,7 @@ test_bundle_msg_oversized_wraparound( fd_wksp_t * wksp ) {
   FD_TEST( client->conn->rx_data_cnt_rem==0U );
   FD_TEST( jito->grpc.defer_reset==1 );
   FD_TEST( jito->grpc.sock.backoff_iter==1U );
-  FD_TEST( !jito->bundle_subscription_live );
-  FD_TEST( !jito->bundle_subscription_wait );
+  FD_TEST( jito->bundles==FD_BUNDLE_SUB_IDLE );
   FD_TEST( client->stream_cnt==0UL );
   FD_TEST( !client->request_stream );
   expect_rst_stream( client->frame_tx, stream_id, FD_H2_ERR_INTERNAL );

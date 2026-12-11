@@ -14,11 +14,9 @@ void
 fd_bundle_client_reset( fd_bundle_client_t * client ) {
   fd_bundle_grpc_reset( &client->grpc );
   fd_bundle_auther_reset( &client->auther );
-  client->builder                  = (fd_bundle_builder_t){0};
-  client->packet_subscription_live = 0;
-  client->packet_subscription_wait = 0;
-  client->bundle_subscription_live = 0;
-  client->bundle_subscription_wait = 0;
+  client->builder = (fd_bundle_builder_t){0};
+  client->packets = FD_BUNDLE_SUB_IDLE;
+  client->bundles = FD_BUNDLE_SUB_IDLE;
 }
 
 static inline int
@@ -51,23 +49,15 @@ fd_bundle_client_step_session( fd_bundle_client_t * client,
 
   if( !fd_bundle_client_subs_paused( client ) ) {
     /* Subscribe to packets */
-    if( FD_UNLIKELY( !client->packet_subscription_live && !client->packet_subscription_wait ) ) {
-      client->packet_subscription_wait = !!fd_bundle_grpc_start_req(
-          &client->grpc, FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets,
-          BLOCK_ENGINE "SubscribePackets", "", 0UL,
-          client->auther.access_token, client->auther.access_token_sz,
-          0, FD_GRPC_DEADLINE_HEADER );
-      return !!client->packet_subscription_wait;
+    if( FD_UNLIKELY( client->packets==FD_BUNDLE_SUB_IDLE ) ) {
+      return fd_bundle_grpc_subscribe( &client->grpc, &client->auther, &client->packets,
+                                       FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets, BLOCK_ENGINE "SubscribePackets", "", 0UL );
     }
 
     /* Subscribe to bundles */
-    if( FD_UNLIKELY( !client->bundle_subscription_live && !client->bundle_subscription_wait ) ) {
-      client->bundle_subscription_wait = !!fd_bundle_grpc_start_req(
-          &client->grpc, FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles,
-          BLOCK_ENGINE "SubscribeBundles", "", 0UL,
-          client->auther.access_token, client->auther.access_token_sz,
-          0, FD_GRPC_DEADLINE_HEADER );
-      return !!client->bundle_subscription_wait;
+    if( FD_UNLIKELY( client->bundles==FD_BUNDLE_SUB_IDLE ) ) {
+      return fd_bundle_grpc_subscribe( &client->grpc, &client->auther, &client->bundles,
+                                       FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles, BLOCK_ENGINE "SubscribeBundles", "", 0UL );
     }
   }
 
@@ -114,8 +104,7 @@ fd_bundle_client_status( fd_bundle_client_t const * client ) {
   }
   if( FD_UNLIKELY( !client->builder.avail ) ) return FD_BUNDLE_STATE_CONNECTING;
   if( !fd_bundle_client_subs_paused( client ) &&
-      FD_UNLIKELY( ( !client->packet_subscription_live ) |
-                   ( !client->bundle_subscription_live ) ) ) {
+      FD_UNLIKELY( client->packets!=FD_BUNDLE_SUB_LIVE || client->bundles!=FD_BUNDLE_SUB_LIVE ) ) {
     return FD_BUNDLE_STATE_CONNECTING;
   }
   return FD_BUNDLE_STATE_CONNECTED;
@@ -132,14 +121,8 @@ fd_bundle_client_grpc_rx_start( void * app_ctx,
                                 ulong  request_ctx ) {
   fd_bundle_client_t * client = app_ctx;
   switch( request_ctx ) {
-  case FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets:
-    client->packet_subscription_live = 1;
-    client->packet_subscription_wait = 0;
-    break;
-  case FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles:
-    client->bundle_subscription_live = 1;
-    client->bundle_subscription_wait = 0;
-    break;
+  case FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets: client->packets = FD_BUNDLE_SUB_LIVE; break;
+  case FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles: client->bundles = FD_BUNDLE_SUB_LIVE; break;
   }
 }
 
@@ -176,29 +159,15 @@ fd_bundle_client_grpc_rx_msg( void *       app_ctx,
 }
 
 static void
-fd_bundle_client_clear_request( fd_bundle_client_t * client,
-                                ulong                request_ctx ) {
-  switch( request_ctx ) {
-  case FD_BUNDLE_CLIENT_REQ_Bundle_GetBlockBuilderFeeInfo:
-    client->builder.wait = 0;
-    break;
-  case FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets:
-    client->packet_subscription_live = 0;
-    client->packet_subscription_wait = 0;
-    break;
-  case FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles:
-    client->bundle_subscription_live = 0;
-    client->bundle_subscription_wait = 0;
-    break;
-  }
-}
-
-static void
 fd_bundle_client_grpc_rx_end( void *                app_ctx,
                               ulong                 request_ctx,
                               fd_grpc_resp_hdrs_t * resp ) {
   fd_bundle_client_t * client = app_ctx;
-  fd_bundle_client_clear_request( client, request_ctx );
+  switch( request_ctx ) {
+  case FD_BUNDLE_CLIENT_REQ_Bundle_GetBlockBuilderFeeInfo: client->builder.wait = 0; break;
+  case FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets:       client->packets      = FD_BUNDLE_SUB_IDLE; break;
+  case FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles:       client->bundles      = FD_BUNDLE_SUB_IDLE; break;
+  }
   int is_stream = (request_ctx==FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets ||
                    request_ctx==FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles);
   fd_bundle_grpc_on_rx_end( &client->grpc, &client->auther, request_ctx, is_stream, resp );

@@ -59,30 +59,31 @@ scratch_align( void ) {
 
 FD_FN_PURE static ulong
 scratch_footprint( fd_topo_tile_t const * tile ) {
+  int const protocol = tile->bundle.block_engine_url[ 0 ] ? tile->bundle.block_engine_protocol : 0;
   ulong l = FD_LAYOUT_INIT;
   l = FD_LAYOUT_APPEND( l, alignof(fd_bundle_tile_t), sizeof(fd_bundle_tile_t) );
   l = FD_LAYOUT_APPEND( l, fd_adns_align(),           fd_adns_footprint( FD_BUNDLE_DNS_REQ_MAX ) );
-  if( tile->bundle.bundle_url_len ) {
+  if( tile->bundle.bundle_url[ 0 ] ) {
     l = FD_LAYOUT_APPEND( l, alignof(fd_bundle_client_t), sizeof(fd_bundle_client_t) );
     l = FD_LAYOUT_APPEND( l, fd_grpc_client_align(),      fd_grpc_client_footprint( tile->bundle.buf_sz ) );
   }
-  if( tile->bundle.block_engine_url_len && tile->bundle.block_engine_protocol==FD_BUNDLE_PROTOCOL_HARMONIC ) {
+  if( protocol==FD_BUNDLE_PROTOCOL_HARMONIC ) {
     l = FD_LAYOUT_APPEND( l, alignof(fd_harmonic_client_t), sizeof(fd_harmonic_client_t) );
     l = FD_LAYOUT_APPEND( l, fd_grpc_client_align(),        fd_grpc_client_footprint( tile->bundle.buf_sz ) );
   }
-  if( tile->bundle.block_engine_url_len && tile->bundle.block_engine_protocol==FD_BUNDLE_PROTOCOL_BAM ) {
+  if( protocol==FD_BUNDLE_PROTOCOL_BAM ) {
     l = FD_LAYOUT_APPEND( l, alignof(fd_bam_client_t), sizeof(fd_bam_client_t) );
     l = FD_LAYOUT_APPEND( l, fd_grpc_client_align(),   fd_grpc_client_footprint( tile->bundle.buf_sz ) );
   }
-  if( tile->bundle.block_engine_url_len && tile->bundle.block_engine_protocol==FD_BUNDLE_PROTOCOL_GRAVITY ) {
+  if( protocol==FD_BUNDLE_PROTOCOL_GRAVITY ) {
     l = FD_LAYOUT_APPEND( l, alignof(fd_gravity_client_t), sizeof(fd_gravity_client_t) );
     l = FD_LAYOUT_APPEND( l, 64UL,                         FD_BUNDLE_GRAVITY_RX_BUF_SZ + FD_BUNDLE_GRAVITY_TX_BUF_SZ );
   }
-  if( tile->bundle.relayer_url_len ) {
+  if( tile->bundle.relayer_url[ 0 ] ) {
     l = FD_LAYOUT_APPEND( l, alignof(fd_relayer_client_t),  sizeof(fd_relayer_client_t) );
     l = FD_LAYOUT_APPEND( l, fd_grpc_client_align(),        fd_grpc_client_footprint( tile->bundle.buf_sz ) );
   }
-  if( tile->bundle.block_engine_url_len && fd_bundle_protocol_reports_results( tile->bundle.block_engine_protocol ) ) {
+  if( fd_bundle_protocol_reports_results( protocol ) ) {
     l = FD_LAYOUT_APPEND( l, alignof(fd_bundle_result_t), FD_BUNDLE_RESULT_MAX*sizeof(fd_bundle_result_t) );
   }
   return FD_LAYOUT_FINI( l, scratch_align() );
@@ -646,9 +647,7 @@ fd_bundle_tile_init_grpc_endpoint( fd_bundle_tile_t * ctx,
                                    fd_bundle_grpc_t * grpc,
                                    void *             grpc_mem,
                                    char const *       url_cstr,
-                                   ulong              url_len,
                                    char const *       sni_cstr,
-                                   ulong              sni_len,
                                    char const *       name ) {
   grpc->ctx             = ctx;
   grpc->grpc_client_mem = grpc_mem;
@@ -656,7 +655,7 @@ fd_bundle_tile_init_grpc_endpoint( fd_bundle_tile_t * ctx,
 
   fd_url_t url[1];
   _Bool is_ssl = 0;
-  if( FD_UNLIKELY( fd_url_parse_endpoint( url, url_cstr, url_len, &grpc->sock.server_tcp_port, &is_ssl, name ) ) ) {
+  if( FD_UNLIKELY( fd_url_parse_endpoint( url, url_cstr, strlen( url_cstr ), &grpc->sock.server_tcp_port, &is_ssl, name ) ) ) {
     FD_LOG_ERR(( "Could not parse %s", name ));
   }
   if( FD_UNLIKELY( url->host_len>=FD_FQDN_BUF_MAX ) ) {
@@ -665,6 +664,7 @@ fd_bundle_tile_init_grpc_endpoint( fd_bundle_tile_t * ctx,
   fd_cstr_fini( fd_cstr_append_text( fd_cstr_init( grpc->sock.server_fqdn ), url->host, url->host_len ) );
   grpc->sock.server_fqdn_len = url->host_len;
 
+  ulong sni_len = strlen( sni_cstr );
   if( FD_UNLIKELY( sni_len ) ) {
     fd_cstr_fini( fd_cstr_append_text( fd_cstr_init( grpc->server_sni ), sni_cstr, sni_len ) );
     grpc->server_sni_len = sni_len;
@@ -732,11 +732,10 @@ fd_bundle_tile_init_tls( fd_bundle_tile_t *     ctx,
 static void
 fd_bundle_tile_init_raw_endpoint( fd_bundle_sock_t * sock,
                                   char const *       url_cstr,
-                                  ulong              url_len,
                                   char const *       name ) {
   sock->fd = -1;
   char const * s = url_cstr;
-  ulong        n = url_len;
+  ulong        n = strlen( s );
   if( n>=6UL && fd_memeq( s, "tcp://", 6UL ) ) { s += 6UL; n -= 6UL; }
   char const * colon = memchr( s, ':', n );
   if( FD_UNLIKELY( !colon || colon==s ) ) FD_LOG_ERR(( "Could not parse %s (expected [tcp://]host:port)", name ));
@@ -754,16 +753,17 @@ privileged_init( fd_topo_t const *      topo,
                  fd_topo_tile_t const * tile ) {
   void * scratch = fd_topo_obj_laddr( topo, tile->tile_obj_id );
 
-  int const has_jito     = !!tile->bundle.bundle_url_len;
-  int const has_harmonic = tile->bundle.block_engine_url_len && tile->bundle.block_engine_protocol==FD_BUNDLE_PROTOCOL_HARMONIC;
-  int const has_bam      = tile->bundle.block_engine_url_len && tile->bundle.block_engine_protocol==FD_BUNDLE_PROTOCOL_BAM;
-  int const has_gravity  = tile->bundle.block_engine_url_len && tile->bundle.block_engine_protocol==FD_BUNDLE_PROTOCOL_GRAVITY;
-  int const has_relayer  = !!tile->bundle.relayer_url_len;
-  int const has_results  = tile->bundle.block_engine_url_len && fd_bundle_protocol_reports_results( tile->bundle.block_engine_protocol );
-  if( FD_UNLIKELY( tile->bundle.block_engine_url_len && !has_harmonic && !has_bam && !has_gravity ) ) {
-    FD_LOG_ERR(( "[tiles.bundle.block_engine.url] unsupported protocol %d", tile->bundle.block_engine_protocol ));
+  int const protocol     = tile->bundle.block_engine_url[ 0 ] ? tile->bundle.block_engine_protocol : 0;
+  int const has_jito     = !!tile->bundle.bundle_url[ 0 ];
+  int const has_harmonic = protocol==FD_BUNDLE_PROTOCOL_HARMONIC;
+  int const has_bam      = protocol==FD_BUNDLE_PROTOCOL_BAM;
+  int const has_gravity  = protocol==FD_BUNDLE_PROTOCOL_GRAVITY;
+  int const has_relayer  = !!tile->bundle.relayer_url[ 0 ];
+  int const has_results  = fd_bundle_protocol_reports_results( protocol );
+  if( FD_UNLIKELY( tile->bundle.block_engine_url[ 0 ] && !has_harmonic && !has_bam && !has_gravity ) ) {
+    FD_LOG_ERR(( "[tiles.bundle.block_engine.url] unsupported protocol %d", protocol ));
   }
-  if( FD_UNLIKELY( !has_jito && !has_harmonic && !has_bam && !has_gravity ) ) {
+  if( FD_UNLIKELY( !has_jito && !protocol ) ) {
     FD_LOG_ERR(( "No bundle or block engine configured: set [tiles.bundle.bundle_url] or [tiles.bundle.block_engine.url]" ));
   }
 
@@ -818,35 +818,30 @@ privileged_init( fd_topo_t const *      topo,
   if( has_jito ) {
     fd_bundle_auther_init( &jito->auther );
     fd_bundle_tile_init_grpc_endpoint( ctx, &jito->grpc, jito_mem,
-                                       tile->bundle.bundle_url, tile->bundle.bundle_url_len,
-                                       tile->bundle.sni, tile->bundle.sni_len,
+                                       tile->bundle.bundle_url, tile->bundle.sni,
                                        "[tiles.bundle.bundle_url]" );
   }
   if( has_harmonic ) {
     harmonic->strategy = tile->bundle.strategy;
     fd_bundle_auther_init( &harmonic->auther );
     fd_bundle_tile_init_grpc_endpoint( ctx, &harmonic->grpc, harmonic_mem,
-                                       tile->bundle.block_engine_url, tile->bundle.block_engine_url_len,
-                                       "", 0UL, "[tiles.bundle.block_engine.url]" );
+                                       tile->bundle.block_engine_url, "", "[tiles.bundle.block_engine.url]" );
   }
   if( has_bam ) {
     fd_bundle_tile_init_grpc_endpoint( ctx, &bam->grpc, bam_mem,
-                                       tile->bundle.block_engine_url, tile->bundle.block_engine_url_len,
-                                       "", 0UL, "[tiles.bundle.block_engine.url]" );
+                                       tile->bundle.block_engine_url, "", "[tiles.bundle.block_engine.url]" );
   }
   if( has_gravity ) {
     gravity->ctx        = ctx;
     gravity->raw_mem    = gravity_mem;
     gravity->ready_slot = ULONG_MAX;
-    fd_bundle_tile_init_raw_endpoint( &gravity->sock,
-                                      tile->bundle.block_engine_url, tile->bundle.block_engine_url_len,
+    fd_bundle_tile_init_raw_endpoint( &gravity->sock, tile->bundle.block_engine_url,
                                       "[tiles.bundle.block_engine.url]" );
   }
   if( has_relayer ) {
     fd_bundle_auther_init( &relayer->auther );
     fd_bundle_tile_init_grpc_endpoint( ctx, &relayer->grpc, relayer_mem,
-                                       tile->bundle.relayer_url, tile->bundle.relayer_url_len,
-                                       "", 0UL, "[tiles.bundle.block_engine.harmonic.relayer_url]" );
+                                       tile->bundle.relayer_url, "", "[tiles.bundle.block_engine.harmonic.relayer_url]" );
   }
 
   /* Initialize native TLS before seccomp (reads CA certs from disk) */

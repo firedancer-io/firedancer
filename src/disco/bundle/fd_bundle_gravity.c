@@ -364,24 +364,17 @@ fd_gravity_step_session( fd_gravity_client_t * client,
 
   if( FD_UNLIKELY( client->state!=FD_BUNDLE_GRAVITY_STATE_READY ) ) return 0;
 
-  if( FD_UNLIKELY( client->leader_pending ) ) {
-    client->leader_pending = 0;
-    if( ctx->leader_state->slot!=ULONG_MAX && ctx->leader_state->slot!=client->ready_slot ) {
-      uchar buf[ 32 ];
-      ulong sz = fd_gravity_wire_ready_for_tips( buf, sizeof(buf), ctx->leader_state->slot );
-      fd_gravity_enqueue( client, buf, sz, now );
-      client->ready_slot = ctx->leader_state->slot;
-    }
-    fd_gravity_send_progress( client, now );
-    return 1;
+  if( FD_LIKELY( !client->leader_pending && now<client->progress_next ) ) return 0;
+  ulong slot = ctx->leader_state->slot;
+  if( client->leader_pending && slot!=ULONG_MAX && slot!=client->ready_slot ) {
+    uchar buf[ 32 ];
+    ulong sz = fd_gravity_wire_ready_for_tips( buf, sizeof(buf), slot );
+    fd_gravity_enqueue( client, buf, sz, now );
+    client->ready_slot = slot;
   }
-
-  if( FD_UNLIKELY( now>=client->progress_next ) ) {
-    fd_gravity_send_progress( client, now );
-    return 1;
-  }
-
-  return 0;
+  client->leader_pending = 0;
+  fd_gravity_send_progress( client, now );
+  return 1;
 }
 
 void
@@ -450,16 +443,10 @@ fd_gravity_client_report( fd_gravity_client_t *      client,
     .graph_rx_at = res->gravity.graph_rx_at,
     .run_at      = (ulong)now,
     .done_at     = (ulong)now,
-    .worker      = 0,
   };
   for( ulong j=0UL; j<res->txn_cnt; j++ ) {
-    if( res->landed & (1U<<j) ) {
-      wres.ni [ j ] = 0U;
-      wres.cus[ j ] = res->cus[ j ];
-    } else {
-      wres.ni [ j ] = fd_gravity_wire_ni_from_txn_err( res->txn_err[ j ] );
-      wres.cus[ j ] = 0UL;
-    }
+    if( res->landed & (1U<<j) ) wres.cus[ j ] = res->cus[ j ];
+    else                         wres.ni [ j ] = fd_gravity_wire_ni_from_txn_err( res->txn_err[ j ] );
   }
   uchar buf[ 256 ];
   ulong sz = fd_gravity_wire_result( buf, sizeof(buf), &wres );

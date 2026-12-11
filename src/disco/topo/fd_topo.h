@@ -348,14 +348,10 @@ struct fd_topo_tile {
 
     struct {
       char  bundle_url[ FD_URL_MAX ];
-      ulong bundle_url_len;
       char  sni[ FD_SNI_BUF_MAX ];
-      ulong sni_len;
       char  block_engine_url[ FD_URL_MAX ];
-      ulong block_engine_url_len;
       int   block_engine_protocol; /* FD_BUNDLE_PROTOCOL_* */
       char  relayer_url[ FD_URL_MAX ];
-      ulong relayer_url_len;
       int   strategy; /* FD_BUNDLE_STRATEGY_* */
       char  identity_key_path[ PATH_MAX ];
       char  key_log_path[ PATH_MAX ];

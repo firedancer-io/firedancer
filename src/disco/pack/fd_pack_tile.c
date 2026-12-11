@@ -422,7 +422,6 @@ typedef struct {
     ulong txn_cnt;
     ulong txn_received;
     ulong min_blockhash_height;
-    int   is_block_engine;
     fd_txn_e_t * _txn[ FD_PACK_MAX_TXN_PER_BUNDLE ];
     fd_txn_e_t * const * bundle; /* points to _txn when non-NULL */
   } current_bundle[1];
@@ -492,18 +491,23 @@ remove_ib( fd_pack_ctx_t * ctx ) {
   ctx->crank->ib_inserted = 0;
 }
 
+static inline void
+cancel_partial_bundle( fd_pack_ctx_t * ctx ) {
+  FD_MCNT_INC( PACK, TXN_DROPPED_PARTIAL_BUNDLE, ctx->current_bundle->txn_received );
+  fd_pack_insert_bundle_cancel( ctx->pack, ctx->current_bundle->bundle, ctx->current_bundle->txn_cnt );
+  ctx->current_bundle->id     = 0UL;
+  ctx->current_bundle->bundle = NULL;
+}
+
 /* Drop queued and partially received bundles from one source, and record
    the partial submission's ID in rejected_id so its remaining fragments
    are ignored. */
 static inline void
 builder_drop_bundles( fd_pack_ctx_t * ctx,
                       int             block_engine ) {
-  if( FD_UNLIKELY( ctx->current_bundle->bundle && ctx->current_bundle->is_block_engine==block_engine ) ) {
-    FD_MCNT_INC( PACK, TXN_DROPPED_PARTIAL_BUNDLE, ctx->current_bundle->txn_received );
-    fd_pack_insert_bundle_cancel( ctx->pack, ctx->current_bundle->bundle, ctx->current_bundle->txn_cnt );
+  if( FD_UNLIKELY( ctx->current_bundle->bundle && !!ctx->blk_engine_cfg->bundle_id==block_engine ) ) {
     ctx->current_bundle->rejected_id = ctx->current_bundle->id;
-    ctx->current_bundle->id          = 0UL;
-    ctx->current_bundle->bundle      = NULL;
+    cancel_partial_bundle( ctx );
   }
   ulong deleted = fd_pack_delete_bundles( ctx->pack, block_engine );
   if( block_engine ) FD_MCNT_INC( PACK, TXN_DROPPED_EXPIRED, deleted );
@@ -523,6 +527,9 @@ builder_sync_mode( fd_pack_ctx_t * ctx,
   ctx->builder_is_exclusive = exclusive;
   remove_ib( ctx );
   if( exclusive ) builder_drop_bundles( ctx, 0 );
+  if( ctx->crank->block_engine_memo[ 0 ] ) {
+    fd_bundle_crank_gen_set_memo( ctx->crank->gen, exclusive ? ctx->crank->block_engine_memo : schedule_strategy_strings[ ctx->strategy ] );
+  }
 }
 
 /* builder_schedule_flags adjusts pack's scheduling flags while a block
@@ -979,13 +986,6 @@ after_credit( fd_pack_ctx_t *     ctx,
       block_builder_info_t ib_meta = *top_meta;
       ib_meta.bundle_id = 0UL;
 
-      /* The memo names whoever schedules the block: the engine, or pack
-         in fallback (and in Jito mode, as set at init). */
-      if( FD_UNLIKELY( ctx->crank->block_engine_memo[ 0 ] ) ) {
-        fd_bundle_crank_gen_set_memo( ctx->crank->gen, ctx->builder_is_exclusive ? ctx->crank->block_engine_memo
-                                                                                 : schedule_strategy_strings[ ctx->strategy ] );
-      }
-
       fd_txn_e_t * _bundle[ 1UL ];
       fd_txn_e_t * const * bundle = fd_pack_insert_bundle_init( ctx->pack, _bundle, 1UL );
 
@@ -1295,13 +1295,8 @@ during_frag( fd_pack_ctx_t * ctx,
           ctx->cur_spot                    = NULL;
           return;
         }
-        if( FD_UNLIKELY( ctx->current_bundle->bundle ) ) {
-          FD_MCNT_INC( PACK, TXN_DROPPED_PARTIAL_BUNDLE, ctx->current_bundle->txn_received );
-          fd_pack_insert_bundle_cancel( ctx->pack, ctx->current_bundle->bundle, ctx->current_bundle->txn_cnt );
-          ctx->current_bundle->bundle = NULL;
-        }
+        if( FD_UNLIKELY( ctx->current_bundle->bundle ) ) cancel_partial_bundle( ctx );
         ctx->current_bundle->id                   = bundle_id;
-        ctx->current_bundle->is_block_engine      = is_be;
         ctx->current_bundle->txn_cnt              = txnm->block_engine.bundle_txn_cnt;
         ctx->current_bundle->min_blockhash_height = ULONG_MAX;
         ctx->current_bundle->txn_received         = 0UL;
@@ -1601,7 +1596,7 @@ after_frag( fd_pack_ctx_t *     ctx,
         long insert_duration = -fd_tickcount();
         int result = fd_pack_insert_bundle_fini( ctx->pack, ctx->current_bundle->bundle, ctx->current_bundle->txn_cnt, ctx->current_bundle->min_blockhash_height, 0, ctx->blk_engine_cfg, &deleted );
         insert_duration       += fd_tickcount();
-        if( FD_UNLIKELY( ctx->current_bundle->is_block_engine && result>=0 && now<ctx->builder_midpoint_tick ) ) {
+        if( FD_UNLIKELY( ctx->blk_engine_cfg->bundle_id && result>=0 && now<ctx->builder_midpoint_tick ) ) {
           ctx->builder_seen = 1;
         }
         long burst             = fd_long_max( now+ctx->auction_bundle_end_gap_tick, ctx->auction_last_attempt_tick+ctx->auction_spacing_tick );

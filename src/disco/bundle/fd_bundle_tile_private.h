@@ -153,6 +153,10 @@ struct fd_bundle_grpc {
 };
 typedef struct fd_bundle_grpc fd_bundle_grpc_t;
 
+#define FD_BUNDLE_SUB_IDLE (0)
+#define FD_BUNDLE_SUB_WAIT (1) /* waiting for response headers */
+#define FD_BUNDLE_SUB_LIVE (2)
+
 /* fd_bundle_client_t holds state for a Jito block engine connection. */
 
 struct fd_bundle_client {
@@ -160,11 +164,8 @@ struct fd_bundle_client {
   fd_bundle_auther_t  auther;
   fd_bundle_builder_t builder; /* refreshed every 5 minutes */
 
-  /* Bundle subscriptions */
-  uchar packet_subscription_live : 1;  /* Want to subscribe to a stream? */
-  uchar packet_subscription_wait : 1;  /* Request already in-flight? */
-  uchar bundle_subscription_live : 1;
-  uchar bundle_subscription_wait : 1;
+  uchar packets; /* FD_BUNDLE_SUB_* */
+  uchar bundles;
 };
 typedef struct fd_bundle_client fd_bundle_client_t;
 
@@ -178,12 +179,9 @@ struct fd_harmonic_client {
   fd_bundle_builder_t builder;
 
   int   strategy; /* FD_BUNDLE_STRATEGY_*, kept across reconnects */
-  uchar packets_live   : 1;
-  uchar packets_wait   : 1;
-  uchar bundles_live   : 1;
-  uchar bundles_wait   : 1;
-  uchar blocks_live    : 1;
-  uchar blocks_wait    : 1;
+  uchar packets;  /* FD_BUNDLE_SUB_* */
+  uchar bundles;
+  uchar blocks;
   uchar strategy_set   : 1;
   uchar strategy_wait  : 1;
   uchar endpoints_sent : 1;
@@ -204,10 +202,9 @@ struct fd_relayer_client {
   fd_bundle_grpc_t   grpc;
   fd_bundle_auther_t auther;
 
-  uchar packets_live : 1;
-  uchar packets_wait : 1;
-  uchar tpu_avail    : 1;
-  uchar tpu_wait     : 1;
+  uchar packets; /* FD_BUNDLE_SUB_* */
+  uchar tpu_avail : 1;
+  uchar tpu_wait  : 1;
   long  tpu_next;
 
   fd_bundle_tpu_t tpu;
@@ -544,6 +541,15 @@ fd_bundle_grpc_start_req( fd_bundle_grpc_t * grpc,
                           int                is_streaming,
                           int                deadline_kind );
 
+int
+fd_bundle_grpc_subscribe( fd_bundle_grpc_t *         grpc,
+                          fd_bundle_auther_t const * auther,
+                          uchar *                    state,
+                          ulong                      id,
+                          char const *               path,
+                          void const *               msg,
+                          ulong                      msg_sz );
+
 long
 fd_bundle_grpc_next_deadline_session( fd_bundle_grpc_t const *   grpc,
                                       fd_bundle_auther_t const * auther,
@@ -561,7 +567,7 @@ void fd_bundle_grpc_on_ping_ack   ( void * app_ctx );
 void fd_bundle_grpc_on_auth_msg( fd_bundle_grpc_t * grpc, fd_bundle_auther_t * auther, void const * protobuf, ulong protobuf_sz, ulong request_ctx );
 int  fd_bundle_grpc_on_rx_end  ( fd_bundle_grpc_t * grpc, fd_bundle_auther_t * auther, ulong request_ctx, int is_stream, fd_grpc_resp_hdrs_t * resp );
 
-/* Shared Jito/Harmonic/Relayer protobuf decoders (fd_bundle_common.c) */
+/* Shared protobuf decoders (fd_bundle_common.c) */
 
 void fd_bundle_handle_bundle_batch    ( fd_bundle_tile_t * ctx, fd_bundle_builder_t const * builder, uint default_ip4, fd_pb_inbuf_t in );
 void fd_bundle_handle_packet_batch    ( fd_bundle_tile_t * ctx, fd_pb_inbuf_t in, uint batch_field );
@@ -570,6 +576,7 @@ int  fd_bundle_pb_varint              ( fd_pb_inbuf_t in, uint field_id, ulong *
 int  fd_bundle_pb_submsg              ( fd_pb_inbuf_t in, uint field_id, fd_pb_inbuf_t * out );
 int  fd_bundle_pb_cstr                ( fd_pb_inbuf_t in, uint field_id, char * out, ulong out_max );
 int  fd_bundle_decode_socket          ( fd_pb_inbuf_t in, uint * ip4, ushort * port );
+int  fd_bundle_decode_tpu             ( fd_pb_inbuf_t tpu_sock, fd_pb_inbuf_t fwd_sock, fd_bundle_tpu_t * out );
 
 void
 fd_bundle_tile_txn_executed( fd_bundle_tile_t * ctx,

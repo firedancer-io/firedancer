@@ -344,9 +344,7 @@ fd_bam_handle_packet( fd_bam_client_t *   client,
     if( FD_UNLIKELY( !fd_pb_tlv_skip( &in, tlv ) ) ) return 0;
   }
 
-  int const atomic = !!revert;
-  if( FD_UNLIKELY( batch->txn_cnt && atomic!=batch->atomic ) ) batch->invalid = 1;
-  batch->atomic = (uchar)atomic;
+  batch->atomic &= !!revert;
   fd_bundle_batch_push( batch, data, data_sz, client->grpc.sock.server_ip4_addr );
   return 1;
 }
@@ -354,7 +352,7 @@ fd_bam_handle_packet( fd_bam_client_t *   client,
 static int
 fd_bam_handle_batch( fd_bam_client_t * client,
                      fd_pb_inbuf_t     in ) {
-  fd_bundle_batch_t batch  = {0};
+  fd_bundle_batch_t batch  = { .atomic=1 };
   ulong             seq_id = 0UL;
   ulong             slot   = 0UL;
   while( fd_pb_inbuf_sz( &in ) ) {
@@ -515,13 +513,7 @@ fd_bam_handle_config( fd_bam_client_t * client,
   }
 
   if( has_bam_cfg ) {
-    fd_bundle_tpu_t tpu = {0};
-    if( has_tpu && has_fwd &&
-        fd_bundle_decode_socket( *tpu_sock, &tpu.ip4,     &tpu.port     ) &&
-        fd_bundle_decode_socket( *fwd_sock, &tpu.fwd_ip4, &tpu.fwd_port ) &&
-        tpu.port<=USHORT_MAX-6U && tpu.fwd_port<=USHORT_MAX-6U ) { /* +6 for QUIC TPU port */
-      client->tpu = tpu;
-    }
+    if( has_tpu && has_fwd ) fd_bundle_decode_tpu( *tpu_sock, *fwd_sock, &client->tpu );
     client->shreds = shreds;
   }
   return;

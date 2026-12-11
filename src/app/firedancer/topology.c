@@ -2131,14 +2131,10 @@ fd_topo_configure_tile( fd_topo_tile_t * tile,
 
   } else if( FD_UNLIKELY( !strcmp( tile->name, "bundle" ) ) ) {
     fd_cstr_ncpy( tile->bundle.bundle_url, config->tiles.bundle.bundle_url, sizeof(tile->bundle.bundle_url) );
-    tile->bundle.bundle_url_len = strnlen( tile->bundle.bundle_url, sizeof(tile->bundle.bundle_url)-1UL );
     fd_cstr_ncpy( tile->bundle.sni, config->tiles.bundle.tls_domain_name, sizeof(tile->bundle.sni) );
-    tile->bundle.sni_len = strnlen( tile->bundle.sni, sizeof(tile->bundle.sni)-1UL );
     fd_cstr_ncpy( tile->bundle.block_engine_url, config->tiles.bundle.block_engine.url, sizeof(tile->bundle.block_engine_url) );
-    tile->bundle.block_engine_url_len = strnlen( tile->bundle.block_engine_url, sizeof(tile->bundle.block_engine_url)-1UL );
     tile->bundle.block_engine_protocol = config->tiles.bundle.block_engine.protocol_enum;
     fd_cstr_ncpy( tile->bundle.relayer_url, config->tiles.bundle.block_engine.harmonic.relayer_url, sizeof(tile->bundle.relayer_url) );
-    tile->bundle.relayer_url_len = strnlen( tile->bundle.relayer_url, sizeof(tile->bundle.relayer_url)-1UL );
     tile->bundle.strategy = config->tiles.bundle.block_engine.harmonic.strategy_enum;
     fd_cstr_ncpy( tile->bundle.identity_key_path, identity_key_path, sizeof(tile->bundle.identity_key_path) );
     fd_cstr_ncpy( tile->bundle.key_log_path, config->development.bundle.ssl_key_log_file, sizeof(tile->bundle.key_log_path) );

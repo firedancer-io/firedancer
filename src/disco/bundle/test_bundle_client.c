@@ -447,9 +447,9 @@ FD_UNIT_TEST( bundle_msg_oversized ) {
     .msg_sz     = fd_uint_bswap( USHORT_MAX )
   };
 
-  FD_TEST( state->jito->bundle_subscription_live );
+  FD_TEST( state->jito->bundles==FD_BUNDLE_SUB_LIVE );
   fd_grpc_client_h2_callbacks.data( h2_conn, &stream->s, &hdr, sizeof(fd_grpc_hdr_t), 0UL );
-  FD_TEST( !state->jito->bundle_subscription_live );
+  FD_TEST( state->jito->bundles==FD_BUNDLE_SUB_IDLE );
   FD_TEST( state->jito->grpc.defer_reset );
 
   test_bundle_env_destroy( env );
@@ -512,12 +512,12 @@ FD_UNIT_TEST( bundle_client_status ) {
   *state->jito = jito_backup;
 
   FD_TEST( fd_bundle_client_status( state->jito )==2 );
-  state->jito->packet_subscription_live = 0;
+  state->jito->packets = FD_BUNDLE_SUB_IDLE;
   FD_TEST( fd_bundle_client_status( state->jito )==1 );
   *state->jito = jito_backup;
 
   FD_TEST( fd_bundle_client_status( state->jito )==2 );
-  state->jito->bundle_subscription_live = 0;
+  state->jito->bundles = FD_BUNDLE_SUB_IDLE;
   FD_TEST( fd_bundle_client_status( state->jito )==1 );
   *state->jito = jito_backup;
 
@@ -548,10 +548,8 @@ FD_UNIT_TEST( bundle_client_reset ) {
   FD_TEST( state->jito->grpc.defer_reset==0 );
   FD_TEST( state->jito->builder.avail==1 );
   FD_TEST( state->jito->builder.wait==0 );
-  FD_TEST( state->jito->packet_subscription_live==1 );
-  FD_TEST( state->jito->packet_subscription_wait==0 );
-  FD_TEST( state->jito->bundle_subscription_live==1 );
-  FD_TEST( state->jito->bundle_subscription_wait==0 );
+  FD_TEST( state->jito->packets==FD_BUNDLE_SUB_LIVE );
+  FD_TEST( state->jito->bundles==FD_BUNDLE_SUB_LIVE );
   FD_TEST( state->jito->grpc.rtt->is_rtt_valid==0 );
   FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_DONE_WAIT );
   FD_TEST( state->jito->auther.needs_poll==0 );
@@ -571,10 +569,8 @@ FD_UNIT_TEST( bundle_client_reset ) {
   FD_TEST( state->jito->grpc.defer_reset==0 );
   FD_TEST( state->jito->builder.avail==0 );
   FD_TEST( state->jito->builder.wait==0 );
-  FD_TEST( state->jito->packet_subscription_live==0 );
-  FD_TEST( state->jito->packet_subscription_wait==0 );
-  FD_TEST( state->jito->bundle_subscription_live==0 );
-  FD_TEST( state->jito->bundle_subscription_wait==0 );
+  FD_TEST( state->jito->packets==FD_BUNDLE_SUB_IDLE );
+  FD_TEST( state->jito->bundles==FD_BUNDLE_SUB_IDLE );
   FD_TEST( state->jito->grpc.rtt->is_rtt_valid==0 );
   FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_REQ_CHALLENGE );
   FD_TEST( state->jito->auther.needs_poll==1 );
@@ -794,8 +790,7 @@ FD_UNIT_TEST( bundle_client_subscribe_packets ) {
   fd_bundle_tile_t * const state       = env->state;
   fd_grpc_client_t * const grpc_client = state->jito->grpc.grpc_client;
 
-  state->jito->packet_subscription_live = 0;
-  FD_TEST( state->jito->packet_subscription_wait==0 );
+  state->jito->packets = FD_BUNDLE_SUB_IDLE;
 
   /* But it's blocked on stream count ... */
   FD_TEST( fd_grpc_client_request_is_blocked( state->jito->grpc.grpc_client )==0 );
@@ -804,13 +799,13 @@ FD_UNIT_TEST( bundle_client_subscribe_packets ) {
   FD_TEST( fd_grpc_client_request_is_blocked( state->jito->grpc.grpc_client )==1 );
   int charge_busy = 0;
   fd_bundle_client_step( state->jito, &charge_busy );
-  FD_TEST( state->jito->packet_subscription_wait==0 );
+  FD_TEST( state->jito->packets==FD_BUNDLE_SUB_IDLE );
 
   /* Unblock it ... */
   state->jito->grpc.grpc_client->conn->peer_settings.max_concurrent_streams = 3;
   FD_TEST( fd_grpc_client_request_is_blocked( state->jito->grpc.grpc_client )==0 );
   fd_bundle_client_step( state->jito, &charge_busy );
-  FD_TEST( state->jito->packet_subscription_wait==1 );
+  FD_TEST( state->jito->packets==FD_BUNDLE_SUB_WAIT );
 
   /* Get newly created stream */
   FD_TEST( !grpc_client->request_stream ); /* request instantly flushed */
@@ -847,9 +842,9 @@ FD_UNIT_TEST( bundle_client_subscribe_packets ) {
   FD_TEST( grpc_hdr.msg_sz==0 );
 
   /* Inject a response */
-  FD_TEST( state->jito->packet_subscription_wait==1 );
+  FD_TEST( state->jito->packets==FD_BUNDLE_SUB_WAIT );
   fd_bundle_client_grpc_callbacks.rx_start( state->jito, FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets );
-  FD_TEST( state->jito->packet_subscription_wait==0 );
+  FD_TEST( state->jito->packets==FD_BUNDLE_SUB_LIVE );
 
   test_bundle_env_destroy( env );
 }
@@ -863,8 +858,7 @@ FD_UNIT_TEST( bundle_client_subscribe_bundles ) {
   fd_bundle_tile_t * const state       = env->state;
   fd_grpc_client_t * const grpc_client = state->jito->grpc.grpc_client;
 
-  state->jito->bundle_subscription_live = 0;
-  FD_TEST( state->jito->bundle_subscription_wait==0 );
+  state->jito->bundles = FD_BUNDLE_SUB_IDLE;
 
   /* But it's blocked on stream count ... */
   FD_TEST( fd_grpc_client_request_is_blocked( state->jito->grpc.grpc_client )==0 );
@@ -873,13 +867,13 @@ FD_UNIT_TEST( bundle_client_subscribe_bundles ) {
   FD_TEST( fd_grpc_client_request_is_blocked( state->jito->grpc.grpc_client )==1 );
   int charge_busy = 0;
   fd_bundle_client_step( state->jito, &charge_busy );
-  FD_TEST( state->jito->bundle_subscription_wait==0 );
+  FD_TEST( state->jito->bundles==FD_BUNDLE_SUB_IDLE );
 
   /* Unblock it ... */
   state->jito->grpc.grpc_client->conn->peer_settings.max_concurrent_streams = 3;
   FD_TEST( fd_grpc_client_request_is_blocked( state->jito->grpc.grpc_client )==0 );
   fd_bundle_client_step( state->jito, &charge_busy );
-  FD_TEST( state->jito->bundle_subscription_wait==1 );
+  FD_TEST( state->jito->bundles==FD_BUNDLE_SUB_WAIT );
 
   /* Get newly created stream */
   FD_TEST( !grpc_client->request_stream ); /* request instantly flushed */
@@ -916,9 +910,9 @@ FD_UNIT_TEST( bundle_client_subscribe_bundles ) {
   FD_TEST( grpc_hdr.msg_sz==0 );
 
   /* Inject a response */
-  FD_TEST( state->jito->bundle_subscription_wait==1 );
+  FD_TEST( state->jito->bundles==FD_BUNDLE_SUB_WAIT );
   fd_bundle_client_grpc_callbacks.rx_start( state->jito, FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles );
-  FD_TEST( state->jito->bundle_subscription_wait==0 );
+  FD_TEST( state->jito->bundles==FD_BUNDLE_SUB_LIVE );
 
   test_bundle_env_destroy( env );
 }
@@ -1270,25 +1264,21 @@ FD_UNIT_TEST( request_failed_clears_wait ) {
   FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_REQ_CHALLENGE );
   FD_TEST( state->jito->grpc.defer_reset==1 );
 
-  /* SubscribePackets: packet_subscription_wait should be cleared */
-  state->jito->packet_subscription_wait = 1;
-  state->jito->packet_subscription_live = 1;
-  state->jito->auther.state             = FD_BUNDLE_AUTH_STATE_DONE_WAIT;
-  state->jito->grpc.defer_reset              = 0;
+  /* SubscribePackets: clear a pending subscription */
+  state->jito->packets          = FD_BUNDLE_SUB_WAIT;
+  state->jito->auther.state     = FD_BUNDLE_AUTH_STATE_DONE_WAIT;
+  state->jito->grpc.defer_reset = 0;
   fd_bundle_client_grpc_callbacks.rx_end( state->jito, FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets, &hdrs );
-  FD_TEST( state->jito->packet_subscription_wait==0 );
-  FD_TEST( state->jito->packet_subscription_live==0 );
+  FD_TEST( state->jito->packets==FD_BUNDLE_SUB_IDLE );
   FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_REQ_CHALLENGE );
   FD_TEST( state->jito->grpc.defer_reset==1 );
 
-  /* SubscribeBundles: bundle_subscription_wait should be cleared */
-  state->jito->bundle_subscription_wait = 1;
-  state->jito->bundle_subscription_live = 1;
-  state->jito->auther.state             = FD_BUNDLE_AUTH_STATE_DONE_WAIT;
-  state->jito->grpc.defer_reset              = 0;
+  /* SubscribeBundles: clear a live subscription */
+  state->jito->bundles          = FD_BUNDLE_SUB_LIVE;
+  state->jito->auther.state     = FD_BUNDLE_AUTH_STATE_DONE_WAIT;
+  state->jito->grpc.defer_reset = 0;
   fd_bundle_client_grpc_callbacks.rx_end( state->jito, FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles, &hdrs );
-  FD_TEST( state->jito->bundle_subscription_wait==0 );
-  FD_TEST( state->jito->bundle_subscription_live==0 );
+  FD_TEST( state->jito->bundles==FD_BUNDLE_SUB_IDLE );
   FD_TEST( state->jito->auther.state==FD_BUNDLE_AUTH_STATE_REQ_CHALLENGE );
   FD_TEST( state->jito->grpc.defer_reset==1 );
 
@@ -1376,18 +1366,18 @@ FD_UNIT_TEST( harmonic_client_session ) {
 
   /* 3. SetStrategy before subscriptions */
   fd_harmonic_client_step( harmonic, &charge_busy );
-  FD_TEST( harmonic->strategy_wait && !harmonic->packets_wait );
+  FD_TEST( harmonic->strategy_wait && harmonic->packets==FD_BUNDLE_SUB_IDLE );
   fd_grpc_resp_hdrs_t ok = { .h2_status = 200U, .grpc_status = FD_GRPC_STATUS_OK };
   fd_harmonic_client_grpc_callbacks.rx_end( harmonic, FD_BUNDLE_CLIENT_REQ_Bundle_SetStrategy, &ok );
   FD_TEST( harmonic->strategy_set && !harmonic->strategy_wait );
 
   /* 4. Subscribe packets, bundles2, blocks2 */
   FD_TEST( fd_bundle_tile_cr_reserve( state )==0UL );
-  fd_harmonic_client_step( harmonic, &charge_busy ); FD_TEST( harmonic->packets_wait );
+  fd_harmonic_client_step( harmonic, &charge_busy ); FD_TEST( harmonic->packets==FD_BUNDLE_SUB_WAIT );
   fd_harmonic_client_grpc_callbacks.rx_start( harmonic, FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets );
-  fd_harmonic_client_step( harmonic, &charge_busy ); FD_TEST( harmonic->bundles_wait );
+  fd_harmonic_client_step( harmonic, &charge_busy ); FD_TEST( harmonic->bundles==FD_BUNDLE_SUB_WAIT );
   fd_harmonic_client_grpc_callbacks.rx_start( harmonic, FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles );
-  fd_harmonic_client_step( harmonic, &charge_busy ); FD_TEST( harmonic->blocks_wait );
+  fd_harmonic_client_step( harmonic, &charge_busy ); FD_TEST( harmonic->blocks==FD_BUNDLE_SUB_WAIT );
   fd_harmonic_client_grpc_callbacks.rx_start( harmonic, FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBlocks );
   FD_TEST( fd_harmonic_client_status( harmonic )==FD_BUNDLE_STATE_CONNECTED );
   FD_TEST( fd_bundle_tile_cr_reserve( state )==state->stem->depths[ state->verify_out.idx ]/2UL );
@@ -1437,12 +1427,12 @@ FD_UNIT_TEST( harmonic_client_session ) {
   FD_TEST( m2->block_engine.bundle_id==m1->block_engine.bundle_id );
 
   /* 6. SubscribeBlocks rx_end mid-slot marks block_lost and clears
-        leader_pending before clearing blocks_live, and keeps block_lost
+        leader_pending before clearing the block subscription, and keeps block_lost
         through the deferred reset */
   harmonic->leader_pending = 1;
   fd_grpc_resp_hdrs_t resp = { .h2_status = 200U, .grpc_status = FD_GRPC_STATUS_UNAVAILABLE };
   fd_harmonic_client_grpc_callbacks.rx_end( harmonic, FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBlocks, &resp );
-  FD_TEST( harmonic->block_lost && !harmonic->leader_pending && !harmonic->blocks_live && harmonic->grpc.defer_reset );
+  FD_TEST( harmonic->block_lost && !harmonic->leader_pending && harmonic->blocks==FD_BUNDLE_SUB_IDLE && harmonic->grpc.defer_reset );
   fd_harmonic_client_step( harmonic, &charge_busy );
   FD_TEST( harmonic->block_lost && !harmonic->grpc.defer_reset );
   FD_TEST( fd_bundle_tile_cr_reserve( state )==0UL );
@@ -1476,7 +1466,7 @@ FD_UNIT_TEST( relayer_client_session ) {
   relayer->tpu_wait = 0;
 
   fd_relayer_client_step( relayer, &charge_busy );
-  FD_TEST( relayer->packets_wait );
+  FD_TEST( relayer->packets==FD_BUNDLE_SUB_WAIT );
   fd_relayer_client_grpc_callbacks.rx_start( relayer, FD_BUNDLE_CLIENT_REQ_Relayer_SubscribePackets );
   FD_TEST( fd_relayer_client_status( relayer )==FD_BUNDLE_STATE_CONNECTED );
 
