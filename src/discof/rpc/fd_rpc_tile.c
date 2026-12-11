@@ -1658,6 +1658,10 @@ getAccountInfo( fd_rpc_tile_t *         ctx,
                                              &response );
   if( FD_UNLIKELY( !config_valid ) ) return response;
 
+  if( FD_UNLIKELY( fd_accdb_snapshot_still_loading( ctx->accdb ) ) ) {
+    return PRINTF_JSON( ctx, "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":%d,\"message\":\"Node is unhealthy\",\"data\":{\"slotsBehind\":null}},\"id\":%s}\n", FD_RPC_ERROR_NODE_UNHEALTHY, id_cstr );
+  }
+
   bank_info_t * info = &ctx->banks[ bank_idx ];
   ulong acct_lamports;
   int   acct_executable;
@@ -1708,6 +1712,10 @@ getBalance( fd_rpc_tile_t *         ctx,
                                              NULL,
                                              &response );
   if( FD_UNLIKELY( !config_valid ) ) return response;
+
+  if( FD_UNLIKELY( fd_accdb_snapshot_still_loading( ctx->accdb ) ) ) {
+    return PRINTF_JSON( ctx, "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":%d,\"message\":\"Node is unhealthy\",\"data\":{\"slotsBehind\":null}},\"id\":%s}\n", FD_RPC_ERROR_NODE_UNHEALTHY, id_cstr );
+  }
 
   ulong balance = fd_accdb_lamports( ctx->accdb, ctx->banks[ bank_idx ].accdb_fork_id, address.uc );
 
@@ -1933,6 +1941,10 @@ getAgGenesisCert( fd_rpc_tile_t *         ctx,
 
   if( FD_UNLIKELY( ctx->finalized_idx==ULONG_MAX ) ) {
     return PRINTF_JSON( ctx, "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32065,\"message\":\"Firedancer Error: banks uninitialized\"},\"id\":%s}\n", id_cstr );
+  }
+
+  if( FD_UNLIKELY( fd_accdb_snapshot_still_loading( ctx->accdb ) ) ) {
+    return PRINTF_JSON( ctx, "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":%d,\"message\":\"Node is unhealthy\",\"data\":{\"slotsBehind\":null}},\"id\":%s}\n", FD_RPC_ERROR_NODE_UNHEALTHY, id_cstr );
   }
 
   bank_info_t * info = &ctx->banks[ ctx->finalized_idx ];
@@ -2412,6 +2424,10 @@ getMultipleAccounts( fd_rpc_tile_t *         ctx,
   fd_pubkey_t addresses[ 100UL ];
   for( ulong i=0UL; i<cnt; i++ ) {
     if( FD_UNLIKELY( !fd_rpc_validate_address( ctx, id_cstr, &keys[ i ], &addresses[ i ], &response ) ) ) return response;
+  }
+
+  if( FD_UNLIKELY( fd_accdb_snapshot_still_loading( ctx->accdb ) ) ) {
+    return PRINTF_JSON( ctx, "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":%d,\"message\":\"Node is unhealthy\",\"data\":{\"slotsBehind\":null}},\"id\":%s}\n", FD_RPC_ERROR_NODE_UNHEALTHY, id_cstr );
   }
 
   fd_http_server_printf( ctx->http,
