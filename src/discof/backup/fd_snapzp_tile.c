@@ -646,6 +646,46 @@ msg_acc_cache( fd_snapzp_t *                 ctx,
   }
 }
 
+/* Reserve a record in the raw frame, or return ULONG_MAX if full.
+   Disk reads fill the owner and data later, in file order. */
+
+static inline ulong
+reserve_account( fd_snapzp_t * ctx,
+                 uchar const * pubkey,
+                 ulong         lamports,
+                 int           executable,
+                 ulong         data_len ) {
+  ulong data_sz = fd_ulong_align_up( data_len, 8UL );
+  ulong rec_sz  = sizeof(snap_acc_hdr_t) + data_sz;
+  ulong start   = ctx->raw_buf.size;
+  FD_CHECK_CRIT( rec_sz<=RAW_BUF_SZ, "oversize snapshot account record" );
+  if( FD_UNLIKELY( start+rec_sz>RAW_BUF_SZ ) ) return ULONG_MAX;
+
+  snap_acc_hdr_t * hdr = (snap_acc_hdr_t *)( ctx->raw + start );
+  memset( hdr, 0, sizeof(snap_acc_hdr_t) );
+  fd_memcpy( hdr->pubkey.uc, pubkey, sizeof(hdr->pubkey) );
+  hdr->lamports   = lamports;
+  hdr->executable = (uchar)!!executable;
+  hdr->data_len   = data_len;
+  if( data_sz>data_len ) fd_memset( (uchar *)(hdr+1) + data_len, 0, data_sz-data_len );
+  ctx->raw_buf.size += rec_sz;
+  ctx->snapshot_account_cnt++;
+  ctx->snapshot_account_sz += rec_sz;
+  ctx->metrics.accounts_compressed++;
+  return start;
+}
+
+static inline void
+finish_account( fd_snapzp_t * ctx,
+                ulong         start,
+                uchar const * owner,
+                uchar const * data ) {
+  snap_acc_hdr_t * hdr = (snap_acc_hdr_t *)( ctx->raw + start );
+  fd_memcpy( hdr->owner.uc, owner, sizeof(hdr->owner) );
+  if( FD_LIKELY( hdr->data_len ) ) fd_memcpy( hdr+1, data, hdr->data_len );
+  sort_rec_push( ctx, start );
+}
+
 #define SORT_NAME        sort_delta_reads
 #define SORT_KEY_T       delta_read_t
 #define SORT_BEFORE(a,b) ((a).file_off<(b).file_off)
@@ -673,9 +713,7 @@ read_delta_disk( fd_snapzp_t * ctx,
       FD_CHECK_CRIT( off+sz<=hi, "account extends past partition end" );
     }
     uchar const * src = ctx->delta.buf + (off-lo);
-    fd_memcpy( hdr->owner.uc, src, sizeof(hdr->owner) );
-    fd_memcpy( hdr+1, src+sizeof(hdr->owner), hdr->data_len );
-    sort_rec_push( ctx, reads[ i ].raw_off );
+    finish_account( ctx, reads[ i ].raw_off, src, src+sizeof(hdr->owner) );
   }
 }
 
@@ -695,9 +733,8 @@ msg_acc_delta( fd_snapzp_t *                 ctx,
     ulong disk_off;
     int source = fd_accdb_snapshot_query( ctx->accdb, ctx->fork_id, pubkey, &acc, &disk_off );
     FD_CHECK_CRIT( acc.data_len<=FD_RUNTIME_ACC_SZ_MAX, "accdb returned oversized account" );
-    ulong data_sz = fd_ulong_align_up( acc.data_len, 8UL );
-    ulong rec_sz  = sizeof(snap_acc_hdr_t) + data_sz;
-    if( FD_UNLIKELY( ctx->raw_buf.size + rec_sz > RAW_BUF_SZ ) ) {
+    ulong start = reserve_account( ctx, pubkey, acc.lamports, acc.executable, acc.data_len );
+    if( FD_UNLIKELY( start==ULONG_MAX ) ) {
       /* The flush overwrites the cached data.  Retry this account. */
       read_delta_disk( ctx, cnt );
       zip_flush( ctx );
@@ -705,31 +742,16 @@ msg_acc_delta( fd_snapzp_t *                 ctx,
       continue;
     }
 
-    ulong            start = ctx->raw_buf.size;
-    snap_acc_hdr_t * hdr   = (snap_acc_hdr_t *)( ctx->raw + start );
-    memset( hdr, 0, sizeof(snap_acc_hdr_t) );
-    fd_memcpy( hdr->pubkey.uc, pubkey, sizeof(hdr->pubkey) );
-    hdr->lamports   = acc.lamports;
-    hdr->executable = (uchar)!!acc.executable;
-    hdr->data_len   = acc.data_len;
-    /* Reserve space for disk accounts and fill it in file order. */
     if( source==FD_ACCDB_READ_ONE_NOCACHE_DISK ) {
       ctx->delta.reads[ cnt++ ] = (delta_read_t){ disk_off, (uint)start };
+      ctx->snapshot_disk_account_cnt++;
+    } else if( source==FD_ACCDB_READ_ONE_NOCACHE_CACHE ) {
+      finish_account( ctx, start, acc.owner, acc.data );
+      ctx->snapshot_cached_account_cnt++;
     } else {
-      if( source==FD_ACCDB_READ_ONE_NOCACHE_CACHE ) {
-        fd_memcpy( hdr->owner.uc, acc.owner, sizeof(hdr->owner) );
-        fd_memcpy( hdr+1, acc.data, acc.data_len );
-      }
       sort_rec_push( ctx, start );
+      ctx->snapshot_tombstone_cnt++;
     }
-    fd_memset( (uchar *)(hdr+1) + acc.data_len, 0, data_sz-acc.data_len );
-    ctx->raw_buf.size += rec_sz;
-    ctx->snapshot_account_cnt++;
-    ctx->snapshot_account_sz += rec_sz;
-    ctx->snapshot_tombstone_cnt      += source==FD_ACCDB_READ_ONE_NOCACHE_MISS;
-    ctx->snapshot_cached_account_cnt += source==FD_ACCDB_READ_ONE_NOCACHE_CACHE;
-    ctx->snapshot_disk_account_cnt   += source==FD_ACCDB_READ_ONE_NOCACHE_DISK;
-    ctx->metrics.accounts_compressed++;
     i++;
   }
   read_delta_disk( ctx, cnt );
@@ -933,37 +955,14 @@ msg_acc_disk_batch( fd_snapzp_t *                      ctx,
     FD_CHECK_CRIT( FD_ACCDB_SIZE_DATA( exec_sz[ i ] )==data_len, "account query corruption detected" );
     FD_CHECK_CRIT( !memcmp( gather[ i ]->key.pubkey, dm->pubkey, sizeof(fd_pubkey_t) ), "account query corruption detected" );
 
-    ulong rec_sz   = sizeof(snap_acc_hdr_t) + fd_ulong_align_up( data_len, 8UL );
-    ulong data_pad = fd_ulong_align_up( data_len, 8UL ) - data_len;
-    FD_CHECK_CRIT( rec_sz<=RAW_BUF_SZ, "oversize snapshot account record" );
-    if( FD_UNLIKELY( ctx->raw_buf.size + rec_sz > RAW_BUF_SZ ) ) {
+    int   executable = FD_ACCDB_SIZE_EXEC( exec_sz[ i ] );
+    ulong start      = reserve_account( ctx, dm->pubkey, lamports[ i ], executable, data_len );
+    if( FD_UNLIKELY( start==ULONG_MAX ) ) {
       zip_flush( ctx );
+      start = reserve_account( ctx, dm->pubkey, lamports[ i ], executable, data_len );
     }
-
-    ulong start = ctx->raw_buf.size;
-    snap_acc_hdr_t * hdr = (snap_acc_hdr_t *)( ctx->raw + start );
-    memset( hdr, 0, sizeof(snap_acc_hdr_t) );
-    memcpy( hdr->pubkey.uc, dm->pubkey, sizeof(fd_pubkey_t) );
-    memcpy( hdr->owner.uc,  dm->owner,  sizeof(fd_pubkey_t) );
-    hdr->lamports   = lamports[ i ];
-    hdr->executable = !!FD_ACCDB_SIZE_EXEC( exec_sz[ i ] );
-    hdr->data_len   = data_len;
-    ctx->raw_buf.size += sizeof(snap_acc_hdr_t);
-
-    if( FD_LIKELY( data_len ) ) {
-      uchar const * data = base + batch->frag_off[ i ] + sizeof(fd_accdb_disk_meta_t);
-      fd_memcpy( ctx->raw + ctx->raw_buf.size, data, data_len );
-      ctx->raw_buf.size += data_len;
-    }
-    if( data_pad ) {
-      fd_memset( ctx->raw + ctx->raw_buf.size, 0, data_pad );
-      ctx->raw_buf.size += data_pad;
-    }
-    sort_rec_push( ctx, start );
-    ctx->snapshot_account_cnt++;
-    ctx->snapshot_account_sz += rec_sz;
+    finish_account( ctx, start, dm->owner, (uchar const *)(dm+1) );
     ctx->snapshot_disk_account_cnt++;
-    ctx->metrics.accounts_compressed++;
   }
 }
 
