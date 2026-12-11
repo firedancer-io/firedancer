@@ -5185,7 +5185,7 @@ static fd_metrics_sample_field_t const fields_strmk[ 48 ] = {
   { FD_METRICS_COUNTER_STRMK_ACCOUNT_WRITTEN_OFF, 30U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_STRMK_ACCOUNT_DISK_READ_OFF, 31U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_STRMK_TOMBSTONE_WRITTEN_OFF, 32U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
-  { FD_METRICS_COUNTER_STRMK_STREAM_SKIPPED_OFF, 516021087U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
+  { FD_METRICS_COUNTER_STRMK_STREAM_SKIPPED_OFF, 34U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_GAUGE_STRMK_KEY_COUNT_OFF, 33U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
 };
 
@@ -5244,7 +5244,7 @@ fd_metrics_sample_schema_t const fd_metrics_sample_tiles[] = {
   { "snaprd", 59U, fields_snaprd, 61UL, 756UL },
   { "snapsv", 60U, fields_snapsv, 69UL, 833UL },
   { "motor", 62U, fields_motor, 38UL, 512UL },
-  { "strmk", 67U, fields_strmk, 48UL, 635UL },
+  { "strmk", 67U, fields_strmk, 48UL, 632UL },
   { NULL, 0U, NULL, 0UL, 0UL }
 };
 

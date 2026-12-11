@@ -14597,7 +14597,7 @@ message MetricsStrmk {
   // Account keys stored
   uint64 key_count = 33;
   // Snapshots that got no stream because account keys were lost
-  uint64 stream_skipped = 516021087;
+  uint64 stream_skipped = 34;
 }
 
 // Combined event type
