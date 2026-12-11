@@ -400,7 +400,7 @@ test_background_snapshot_instance( void ) {
   ctx->config.fast_boot                  = 1;
   ctx->config.incremental_snapshots      = 1;
   ctx->load_incremental                  = 1;
-  ctx->resolved_servers_cnt              = 1UL;
+  ctx->config.sources.servers_cnt        = 1UL;
   ctx->out_ld.mem                        = (fd_wksp_t *)output;
   ctx->out_ld.wmark                      = 128UL;
   ctx->snapld_in_mem                     = input;
@@ -429,11 +429,11 @@ test_background_snapshot_instance( void ) {
   ctx->in_kind[ 0 ]  = IN_KIND_STREAM;
   ctx->stream_in_mem = input;
   test_server( &stream->server, 100UL, 0x22, 150UL, 0x11 );
-  /* The name and scheme are looked up among the resolved servers, as
+  /* The name and scheme are looked up among the listed servers, as
      for any snapshot download. */
-  ctx->resolved_servers[ 0 ].addr     = test_addr( 0x0A000001U, 8899 );
-  ctx->resolved_servers[ 0 ].is_https = 1;
-  strcpy( ctx->resolved_servers[ 0 ].hostname, "server" );
+  ctx->dns_servers[ 0 ].port     = test_addr( 0x0A000001U, 8899 ).port;
+  ctx->dns_servers[ 0 ].is_https = 1;
+  strcpy( ctx->dns_servers[ 0 ].hostname, "server" );
   FD_TEST( !returnable_frag( ctx, 0UL, 0UL, FD_SNAPSHOT_MSG_STREAM_INIT, 0UL, sizeof(*stream), 0UL, 0UL, 0UL, NULL ) );
   FD_TEST( ctx->peer.incr_slot==150UL && ctx->peer.incr_hash[ 0 ]==0x11 && ctx->peer.incr_hash[ 31 ]==0x11 );
   FD_TEST( ctx->peer.full_slot==100UL && ctx->peer.full_hash[ 0 ]==0x22 && ctx->peer.full_hash[ 31 ]==0x22 );
@@ -1558,13 +1558,17 @@ test_start_after_init_acks( void ) {
       ctx->peer.incr_hash[ 0 ]             = 1;
       ctx->predicted_incremental.full_slot = 100UL;
       ctx->predicted_incremental.slot      = 200UL;
-      ctx->resolved_servers_cnt          = 2UL;
-      ctx->resolved_servers[ 0 ].addr     = ctx->peer.addr;
-      ctx->resolved_servers[ 0 ].is_https = 0;
-      fd_cstr_ncpy( ctx->resolved_servers[ 0 ].hostname, "alpha.example", FD_FQDN_BUF_MAX );
-      ctx->resolved_servers[ 1 ].addr     = ctx->peer.addr;
-      ctx->resolved_servers[ 1 ].is_https = 1;
-      fd_cstr_ncpy( ctx->resolved_servers[ 1 ].hostname, "beta.example", FD_FQDN_BUF_MAX );
+      /* beta is listed twice, first on another port without HTTPS */
+      ctx->config.sources.servers_cnt = 3UL;
+      ctx->dns_servers[ 0 ].port      = ctx->peer.addr.port;
+      ctx->dns_servers[ 0 ].is_https  = 0;
+      fd_cstr_ncpy( ctx->dns_servers[ 0 ].hostname, "alpha.example", FD_FQDN_BUF_MAX );
+      ctx->dns_servers[ 1 ].port      = (ushort)~ctx->peer.addr.port;
+      ctx->dns_servers[ 1 ].is_https  = 0;
+      fd_cstr_ncpy( ctx->dns_servers[ 1 ].hostname, "beta.example", FD_FQDN_BUF_MAX );
+      ctx->dns_servers[ 2 ].port      = ctx->peer.addr.port;
+      ctx->dns_servers[ 2 ].is_https  = 1;
+      fd_cstr_ncpy( ctx->dns_servers[ 2 ].hostname, "beta.example", FD_FQDN_BUF_MAX );
       ctx->peer.key.is_url = source!=0;
       if( source ) {
         ctx->peer.key.url.resolved_addr = ctx->peer.addr;
