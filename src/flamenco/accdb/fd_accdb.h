@@ -116,9 +116,10 @@ fd_accdb_join( void * shaccdb );
    external_epoch_slots[] pointer and defers partition reclamation
    accordingly, the same way it does for in-shmem joiner_epochs[].
 
-   Only fd_accdb_read_one_nocache, fd_accdb_read_one_meta, fd_accdb_exists,
-   fd_accdb_lamports, fd_accdb_data_len, and fd_accdb_metrics are supported
-   on a readonly join; any other API is undefined behavior. */
+   Only fd_accdb_read_one_nocache, fd_accdb_read_one_snap,
+   fd_accdb_snap_locate, fd_accdb_read_one_meta, fd_accdb_exists,
+   fd_accdb_lamports, fd_accdb_data_len, and fd_accdb_metrics are
+   supported on a readonly join; any other API is undefined behavior. */
 
 fd_accdb_t *
 fd_accdb_join_readonly( void *             ljoin,
@@ -511,6 +512,36 @@ fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
                            uchar *            out_owner,
                            uchar *            out_data,
                            ulong *            out_data_len );
+
+/* fd_accdb_read_one_snap is fd_accdb_read_one_nocache for snapshot
+   producers: reads the version of pubkey that a snapshot of root
+   generation snap_gen holds, even after rooting moved past it.  Only
+   valid while that snapshot runs (fd_accdb.c "Snapshot keep").
+   Read-only joins may call it. */
+
+int
+fd_accdb_read_one_snap( fd_accdb_t *  accdb,
+                        uint          snap_gen,
+                        uchar const * pubkey,
+                        ulong *       out_lamports,
+                        int *         out_executable,
+                        uchar *       out_owner,
+                        uchar *       out_data,
+                        ulong *       out_data_len );
+
+/* fd_accdb_snap_locate looks up the versions of the cnt pubkeys a
+   snapshot of root generation snap_gen holds, in lock-step (the cache
+   misses overlap), and sets out_key[i] to the file offset of pubkey
+   i's record plus one, or 0 if it is not on disk yet (or not found).  A
+   hint to order reads by (fd_accdb_read_one_snap), which also warms the
+   lookups.  Read-only joins may call it. */
+
+void
+fd_accdb_snap_locate( fd_accdb_t *  accdb,
+                      uint          snap_gen,
+                      ulong         cnt,
+                      uchar const * pubkey,   /* cnt*32 bytes */
+                      ulong *       out_key );
 
 /* Reads owner (32 bytes) and data length without acquiring account data.
    Uses cache when available, otherwise reads only the owner from disk.
