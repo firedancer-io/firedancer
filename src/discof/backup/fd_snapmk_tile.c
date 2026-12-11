@@ -104,6 +104,10 @@ FD_STATIC_ASSERT( SNAPMK_STATE_STARTUP_BURST==FD_METRICS_ENUM_SNAPMK_JOB_STATE_V
    Asserted at init.  Sizes the per-link snaprd-seq shadow rings. */
 #define FD_SNAPMK_ZP_DEPTH 1024
 
+/* At 400 bytes per account, a full range gives snapzp 50 MiB of
+   uncompressed records to group into 32 MiB frames. */
+#define SNAPMK_DELTA_RANGE_MAX (131072UL)
+
 /* Max number of reliable snapmk_out consumers */
 #define SNAPMK_OUT_CONS_MAX 64
 
@@ -1259,8 +1263,9 @@ snapmk_accdb_delta( fd_snapmk_t *       ctx,
   if( FD_UNLIKELY( ctx->delta.ele_cnt==ctx->delta.ele_total ) ) return 0;
 
   /* Split small deltas across all workers. */
-  ulong cnt     = fd_ulong_min( 131072UL, (ctx->delta.ele_total+ctx->zp_cnt-1UL)/ctx->zp_cnt );
-  ulong out_idx = zp_rr_next( ctx );
+  ulong per_tile = (ctx->delta.ele_total+ctx->zp_cnt-1UL)/ctx->zp_cnt;
+  ulong cnt      = fd_ulong_min( per_tile, SNAPMK_DELTA_RANGE_MAX );
+  ulong out_idx  = zp_rr_next( ctx );
   ulong chunk;
   fd_backup_delta_msg_t * msg = zp_alloc( ctx, out_idx, sizeof(fd_backup_delta_msg_t), &chunk );
   msg->idx_lo = (uint)ctx->delta.ele_cnt;
