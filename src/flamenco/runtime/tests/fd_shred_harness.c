@@ -69,6 +69,7 @@ typedef struct {
   uchar     parity_variant; /* variant of the set's parity shreds */
   int       spilled;        /* the resolver evicted the set unfinished */
   int       done;           /* the resolver completed the set */
+  int       refused;        /* repair refused one of the set's shreds */
 } fd_shred_set_first_t;
 
 #define SORT_NAME                sort_completed_fec
@@ -129,6 +130,53 @@ capture_completed_fec( fd_spad_t *                spad,
 
   /* Shreds are always chained, so the chained root is present. */
   memcpy( out->cmr.hash, (uchar const *)base_data + fd_shred_chain_off( base_data->variant ), FD_SHRED_MERKLE_ROOT_SZ );
+}
+
+/* Gives repair an input shred with the repair tile's filters and, if
+   the shred completes a FEC set, the set's data shreds (some may be
+   rebuilt) and its completion.  Returns 1 if repair refuses one of the
+   shreds: it gives up on the slot at it, or the set's block header
+   names another parent slot than the shreds do.  A missing block
+   header does not count.  Repair gives up on it for the same reason
+   as on the other header, but Agave keeps the shred. */
+static int
+repair_shred( fd_repair_t *                    repair,
+              ulong                            root_slot,
+              fd_shred_t const *               in,
+              fd_mr32_t const *                mr,
+              fd_shred_completed_fec_t const * rec ) {
+  ulong                   idx_max     = repair->fec_blk_max*FD_FEC_SHRED_CNT;
+  fd_repair_slot_meta_t * meta        = fd_repair_slot_meta( repair, in->slot );
+  int                     invalidated = meta->invalidated;
+
+  if( fd_shred_is_data( fd_shred_type( in->variant ) ) && in->idx<idx_max && in->data.parent_off && in->data.parent_off<=in->slot-root_slot ) {
+    fd_repair_shred_insert( repair, in, mr, 0L );
+  }
+
+  int bad_header = 0;
+  if( rec && (ulong)rec->fec_set_idx+rec->num_data_shreds<=idx_max ) {
+    /* The block marker at the start of the FEC set, if any, goes with
+       the completion, as in the shred tile. */
+    fd_block_marker_t          marker[1];
+    int                        has_marker    = !fd_block_marker_de( marker, rec->payload, rec->shred_sz[ 0 ] );
+    fd_block_header_t const *  header        = has_marker && marker->kind==FD_BLOCK_MARKER_KIND_HEADER        ? &marker->header        : NULL;
+    fd_update_parent_t const * update_parent = has_marker && marker->kind==FD_BLOCK_MARKER_KIND_UPDATE_PARENT ? &marker->update_parent : NULL;
+
+    fd_shred_t const * shred = NULL;
+    int                ok    = 0;
+    for( ulong i=0UL; i<rec->num_data_shreds; i++ ) {
+      shred = (fd_shred_t const *)( rec->data_shreds + i*FD_SHRED_MIN_SZ );
+      ok    = shred->data.parent_off && shred->data.parent_off<=shred->slot-root_slot;
+      if( ok ) fd_repair_shred_insert( repair, shred, fd_type_pun_const( &rec->mr ), 0L );
+    }
+    if( ok ) fd_repair_fec_complete( repair, shred, fd_type_pun_const( &rec->mr ), header, update_parent, 0, 0U, 0U, 0U, 0U, 0U, 0U, 0L );
+
+    bad_header = ok && !rec->fec_set_idx && header && header->parent_slot!=rec->slot-rec->parent_off;
+  }
+
+  fd_repair_blk_t const * eager  = fd_repair_blk_pool_ele_const( repair->blk_pool, meta->eager_blk_idx );
+  int                     reason = eager ? (int)eager->telemetry.cancelled_reason : 0;
+  return bad_header || ( !invalidated && meta->invalidated && reason!=FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_INVALID_BLOCK_HEADER );
 }
 
 /* Runs the tasks the scheduler has ready, as the replay tile does, and
@@ -391,6 +439,7 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
       sets[ s ].parity_variant = fd_shred_is_data( type ) ? other : shred->variant;
       sets[ s ].spilled        = 0;
       sets[ s ].done           = 0;
+      sets[ s ].refused        = 0;
       set_cnt++;
     }
     to_repair[ i ] = s<set_cnt && ( rc==FD_FEC_RESOLVER_SHRED_OKAY || rc==FD_FEC_RESOLVER_SHRED_COMPLETES || rc==FD_FEC_RESOLVER_SHRED_DUPLICATE );
@@ -415,10 +464,48 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
   /* Sort by (slot, fec_set_idx) to find each slot's chain of FEC sets. */
   sort_completed_fec_inplace( completed, completed_cnt );
 
+  /* The FEC set each input shred completed, if any. */
+  ulong * rec_of = fd_spad_alloc( runner->spad, alignof(ulong), sizeof(ulong)*shred_cnt );
+  for( ulong n=0UL; n<shred_cnt;     n++ ) rec_of[ n ] = ULONG_MAX;
+  for( ulong k=0UL; k<completed_cnt; k++ ) rec_of[ completed[ k ].shred_idx ] = k;
+
+  /* Repair window.  Shreds for slots outside (root_slot,
+     root_slot+slot_max) are not given to repair, like the repair tile.
+     The harness never advances the root, so the window covers every
+     completed slot (the resolver bounds these by RESOLVER_SLOT_MAX).
+     It is sized to the input since fd_repair_new clears its whole
+     footprint on every run. */
+  ulong slot_max = 1UL;
+  for( ulong s=0UL; s<set_cnt; s++ ) {
+    if( sets[ s ].slot>input->root_slot ) slot_max = fd_ulong_max( slot_max, sets[ s ].slot-input->root_slot+1UL );
+  }
+  FD_TEST( slot_max<=RESOLVER_SLOT_MAX );
+  ulong         fec_max     = fd_ulong_max( set_cnt, 1UL );
+  ulong         fec_blk_max = FD_SHRED_PROTOCOL_BLK_MAX/FD_FEC_SHRED_CNT;
+  void *        repair_mem  = fd_spad_alloc( runner->spad, fd_repair_align(), fd_repair_footprint( slot_max, fec_max, fec_blk_max ) );
+  fd_repair_t * repair      = fd_repair_join( fd_repair_new( repair_mem, slot_max, fec_max, fec_blk_max, 0UL ) );
+  FD_TEST( repair );
+
+  /* A shred that repair refuses does not count toward its FEC set, as
+     in Agave, whose blockstore does not store it.  Find these FEC sets
+     by giving repair every shred once.  Which ones it refuses does not
+     depend on the root block id, so none is given.  Second versions are
+     left out: after one, repair looks at no more shreds of the slot. */
+  fd_repair_init( repair, input->root_slot, &(fd_mr32_t){0}, NULL, NULL );
+  for( ulong n=0UL; n<shred_cnt; n++ ) {
+    if( to_repair[ n ]!=1 ) continue;
+    fd_shred_set_first_t * set = &sets[ set_of[ n ] ];
+    if( set->slot<=input->root_slot || set->slot>=input->root_slot+slot_max ) continue;
+    fd_shred_completed_fec_t const * rec = rec_of[ n ]==ULONG_MAX ? NULL : &completed[ rec_of[ n ] ];
+    if( repair_shred( repair, input->root_slot, (fd_shred_t const *)input->shreds[ n ]->bytes, fd_type_pun_const( &set->mr ), rec ) ) set->refused = 1;
+  }
+  fd_repair_fini( repair );
+
   /* One result per completed FEC set, as both validators complete sets
      whether or not the slot is connected: per slot, the contiguous run
      from index 0 in which every set chains to the previous one's
-     Merkle root.  The run stops at the set that ends the slot. */
+     Merkle root.  The run stops at the set that ends the slot, and
+     before a set with a refused shred. */
   for( ulong k=0UL; k<completed_cnt; k++ ) {
     fd_shred_completed_fec_t * rec = &completed[ k ];
     int first_in_slot = ( k==0UL ) || ( completed[ k-1UL ].slot!=rec->slot );
@@ -428,6 +515,7 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
       fd_shred_completed_fec_t * prev = &completed[ k-1UL ];
       rec->chained = prev->chained && !prev->slot_complete && rec->fec_set_idx==prev->fec_set_idx+FD_FEC_SHRED_CNT && !memcmp( rec->cmr.hash, prev->mr.hash, sizeof(fd_hash_t) );
     }
+    if( sets[ set_of[ rec->shred_idx ] ].refused ) rec->chained = 0;
     if( !rec->chained ) continue;
     FD_TEST( effects->fec_set_results_count<max_fec_results );
     fd_exec_test_fec_set_parse_result_t * out_fec = &effects->fec_set_results[ effects->fec_set_results_count++ ];
@@ -465,22 +553,6 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
     }
   }
 
-  /* Repair window.  Shreds for slots outside (root_slot,
-     root_slot+slot_max) are not given to repair, like the repair tile.
-     The harness never advances the root, so the window covers every
-     completed slot (the resolver bounds these by RESOLVER_SLOT_MAX).
-     It is sized to the input since fd_repair_new clears its whole
-     footprint on every run. */
-  ulong slot_max = 1UL;
-  for( ulong s=0UL; s<set_cnt; s++ ) {
-    if( sets[ s ].slot>input->root_slot ) slot_max = fd_ulong_max( slot_max, sets[ s ].slot-input->root_slot+1UL );
-  }
-  FD_TEST( slot_max<=RESOLVER_SLOT_MAX );
-  ulong         fec_max     = fd_ulong_max( set_cnt, 1UL );
-  ulong         fec_blk_max = FD_SHRED_PROTOCOL_BLK_MAX/FD_FEC_SHRED_CNT;
-  void *        repair_mem  = fd_spad_alloc( runner->spad, fd_repair_align(), fd_repair_footprint( slot_max, fec_max, fec_blk_max ) );
-  fd_repair_t * repair      = fd_repair_join( fd_repair_new( repair_mem, slot_max, fec_max, fec_blk_max, 0UL ) );
-  FD_TEST( repair );
   fd_repair_init( repair, input->root_slot, &root_blk_mr, NULL, NULL );
 
   /* Bank index of each repair blk, UINT_MAX until its first FEC set
@@ -493,11 +565,6 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
 
   /* The FEC set each blk's bank started at. */
   uint * blk_bank_fec = fd_spad_alloc( runner->spad, alignof(uint), sizeof(uint)*blk_max );
-
-  /* The FEC set each input shred completed, if any. */
-  ulong * rec_of = fd_spad_alloc( runner->spad, alignof(ulong), sizeof(ulong)*shred_cnt );
-  for( ulong n=0UL; n<shred_cnt;     n++ ) rec_of[ n ] = ULONG_MAX;
-  for( ulong k=0UL; k<completed_cnt; k++ ) rec_of[ completed[ k ].shred_idx ] = k;
 
   /* A block gets a verdict if it has every FEC set and a parent chain
      that reaches the root slot through such blocks.  Its parent may be
@@ -538,56 +605,16 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
     fd_shred_set_first_t const * set = &sets[ set_of[ n ] ];
     if( set->slot<=input->root_slot || set->slot>=input->root_slot+slot_max ) continue;
 
-    /* Whether repair had given up on the slot before this shred. */
-    fd_repair_slot_meta_t * meta        = fd_repair_slot_meta( repair, set->slot );
-    int                     invalidated = meta->invalidated;
-
-    /* Step 3: fd_repair_slot_invalidated() or fd_repair_shred_insert(),
-       with the repair tile's filters. */
-    fd_shred_t const * in = (fd_shred_t const *)input->shreds[ n ]->bytes;
-    if( to_repair[ n ]==2 ) {
-      fd_repair_slot_invalidated( repair, set->slot, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_MERKLE_ROOT_MISMATCH, 0L );
-    } else if( fd_shred_is_data( fd_shred_type( in->variant ) ) && in->idx<fec_blk_max*FD_FEC_SHRED_CNT &&
-               in->data.parent_off && in->data.parent_off<=in->slot-input->root_slot ) {
-      fd_repair_shred_insert( repair, in, fd_type_pun_const( &set->mr ), 0L );
-    }
-
-    /* When the shred completes a FEC set, give repair the set's data
-       shreds (some may be rebuilt) and its completion. */
-    fd_shred_completed_fec_t * rec        = rec_of[ n ]==ULONG_MAX ? NULL : &completed[ rec_of[ n ] ];
-    int                        bad_header = 0;
-    if( rec && (ulong)rec->fec_set_idx+rec->num_data_shreds<=fec_blk_max*FD_FEC_SHRED_CNT ) {
-      /* The block marker at the start of the FEC set, if any, goes
-         with the completion, as in the shred tile. */
-      fd_block_marker_t          marker[1];
-      int                        has_marker    = !fd_block_marker_de( marker, rec->payload, rec->shred_sz[ 0 ] );
-      fd_block_header_t const *  header        = has_marker && marker->kind==FD_BLOCK_MARKER_KIND_HEADER        ? &marker->header        : NULL;
-      fd_update_parent_t const * update_parent = has_marker && marker->kind==FD_BLOCK_MARKER_KIND_UPDATE_PARENT ? &marker->update_parent : NULL;
-
-      fd_shred_t const * shred = NULL;
-      int                ok    = 0;
-      for( ulong i=0UL; i<rec->num_data_shreds; i++ ) {
-        shred = (fd_shred_t const *)( rec->data_shreds + i*FD_SHRED_MIN_SZ );
-        ok    = shred->data.parent_off && shred->data.parent_off<=shred->slot-input->root_slot;
-        if( ok ) fd_repair_shred_insert( repair, shred, fd_type_pun_const( &rec->mr ), 0L );
-      }
-      if( ok ) fd_repair_fec_complete( repair, shred, fd_type_pun_const( &rec->mr ), header, update_parent, 0, 0U, 0U, 0U, 0U, 0U, 0U, 0L );
-
-      /* A block header that names another parent slot than the shreds
-         do. */
-      bad_header = ok && !rec->fec_set_idx && header && header->parent_slot!=rec->slot-rec->parent_off;
-    }
-
-    /* Repair gives up on a block that does not have every FEC set yet
-       when the leader signs a second version of a FEC set, or when it
-       invalidates the slot.  A missing block header does not count.
-       Repair's reason for it is the same as for a header that names
-       another parent slot, which bad_header covers. */
-    fd_repair_blk_t const * eager    = fd_repair_blk_pool_ele_const( repair->blk_pool, meta->eager_blk_idx );
-    int                     reason   = eager ? (int)eager->telemetry.cancelled_reason : 0;
-    int                     gives_up = to_repair[ n ]==2 || ( !invalidated && meta->invalidated && reason!=FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_INVALID_BLOCK_HEADER );
-    ulong                   off      = set->slot-input->root_slot;
-    if( whole_at[ off ]!=ULONG_MAX && ( bad_header || ( gives_up && n<=whole_at[ off ] ) ) ) {
+    /* Step 3: fd_repair_slot_invalidated() for a second version of a
+       FEC set, else the shred.  Either way repair may give up on the
+       block.  That rejects the input if the block gets a verdict and
+       did not have every FEC set yet. */
+    fd_shred_completed_fec_t const * rec      = rec_of[ n ]==ULONG_MAX ? NULL : &completed[ rec_of[ n ] ];
+    int                              gives_up = 1;
+    if( to_repair[ n ]==2 ) fd_repair_slot_invalidated( repair, set->slot, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_MERKLE_ROOT_MISMATCH, 0L );
+    else                    gives_up = repair_shred( repair, input->root_slot, (fd_shred_t const *)input->shreds[ n ]->bytes, fd_type_pun_const( &set->mr ), rec );
+    ulong off = set->slot-input->root_slot;
+    if( gives_up && whole_at[ off ]!=ULONG_MAX && n<=whole_at[ off ] ) {
       effects->block_parse_result = FD_EXEC_TEST_BLOCK_PARSE_RESULT_REJECTED_INVALID_HEADER;
     }
 
