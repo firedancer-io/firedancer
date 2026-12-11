@@ -13,7 +13,7 @@
 #define TEST_WORKER_MAX      (9UL)
 #define TEST_MAX_ACCOUNTS    (65536UL)
 #define TEST_PARTITION_SZ    (32UL<<20)
-#define TEST_CACHE_FOOTPRINT (32UL<<20)
+#define TEST_CACHE_FOOTPRINT (42UL<<20)
 
 typedef struct {
   uchar pubkey[ 32UL ];
