@@ -23,6 +23,11 @@ main( int     argc,
 
 static fd_grpc_client_t * client;
 
+/* The largest messages the client under test sends and receives. */
+
+#define TEST_TX_MAX (65536UL)
+#define TEST_RX_MAX (32768UL)
+
 /* test_grpc_client_mock_conn injects a fake connection state into the
    gRPC client. */
 
@@ -63,6 +68,7 @@ cb_rx_end( void * app_ctx,
 }
 
 static ulong g_rx_msg_cnt;
+static ulong g_rx_msg_sz;
 static fd_grpc_h2_stream_t * g_rx_msg_closed_stream;
 
 static void
@@ -70,8 +76,9 @@ cb_rx_msg( void *       app_ctx,
            void const * protobuf,
            ulong        protobuf_sz,
            ulong        request_ctx ) {
-  (void)app_ctx; (void)protobuf; (void)protobuf_sz; (void)request_ctx;
+  (void)app_ctx; (void)protobuf; (void)request_ctx;
   g_rx_msg_cnt++;
+  g_rx_msg_sz = protobuf_sz;
   if( !g_rx_msg_closed_stream ) return;
   FD_TEST( g_rx_msg_closed_stream->s.state==FD_H2_STREAM_STATE_CLOSED );
   ulong const tx_used = fd_h2_rbuf_used_sz( client->frame_tx );
@@ -163,7 +170,7 @@ FD_UNIT_TEST( header_deadline ) {
   client->conn->flags &= (uchar)~FD_H2_CONN_FLAGS_SEND_GOAWAY;
 
   /* Queue the reset before rx_timeout fills the remaining TX space. */
-  static uchar const filler[ 4096 ] = {0};
+  static uchar const filler[ TEST_TX_MAX ] = {0};
   ulong const prefix = client->frame_tx_buf_max-sizeof(fd_h2_rst_stream_t);
   fd_h2_rbuf_push( client->frame_tx, filler, prefix );
   g_rx_timeout_fill_tx = 1;
@@ -543,7 +550,7 @@ FD_UNIT_TEST( split_end_stream_headers ) {
     g_rx_start_fill_tx = c==4;
     test_rx_frame( FD_H2_FRAME_TYPE_HEADERS, ( c<2 || c==4 ) ? FD_H2_FLAG_END_STREAM : 0U, 1U, hdrs, 1UL );
     FD_TEST( client->stream_cnt==1UL );
-    static uchar const filler[ 4096 ] = {0};
+    static uchar const filler[ TEST_TX_MAX ] = {0};
     ulong const tx_prefix = c==4 ? client->frame_tx_buf_max-sizeof(fd_h2_ping_t) : 0UL;
     if( c==4 ) fd_h2_rbuf_push( client->frame_tx, filler, tx_prefix );
     test_rx_frame( FD_H2_FRAME_TYPE_CONTINUATION, FD_H2_FLAG_END_HEADERS|( c==3 ? FD_H2_FLAG_END_STREAM : 0U ),
@@ -569,7 +576,7 @@ FD_UNIT_TEST( split_end_stream_headers ) {
 FD_UNIT_TEST( data_end_stream_before_callbacks ) {
   static uchar const messages[] = {0,0,0,0,1,'a',0,0,0,0,1,'b'};
   static uchar const request[]  = {0,0,0,0,3,'a','b','c'};
-  static uchar const filler[ 4096 ] = {0};
+  static uchar const filler[ TEST_TX_MAX ] = {0};
   for( int c=0; c<4; c++ ) {
     fd_grpc_client_reset( client );
     test_grpc_client_mock_conn( client );
@@ -910,7 +917,8 @@ FD_UNIT_TEST( request_deadlines_under_tx_backpressure ) {
   fd_grpc_client_deadline_set( peer, FD_GRPC_DEADLINE_RX_END, 1234L );
   fd_grpc_client_deadline_set( bad,  FD_GRPC_DEADLINE_HEADER, 1234L );
   fd_grpc_client_deadline_set( live, FD_GRPC_DEADLINE_HEADER, 1234L );
-  fd_h2_rbuf_push( client->frame_tx, client->frame_scratch, client->frame_tx_buf_max-sizeof(fd_h2_rst_stream_t)+1UL );
+  static uchar const filler[ TEST_TX_MAX ] = {0};
+  fd_h2_rbuf_push( client->frame_tx, filler, client->frame_tx_buf_max-sizeof(fd_h2_rst_stream_t)+1UL );
 
   g_rx_end_cnt = g_timeout_details.cnt = 0UL;
   fd_grpc_client_service_streams( client, 1234L );
@@ -937,14 +945,208 @@ FD_UNIT_TEST( request_deadlines_under_tx_backpressure ) {
   FD_TEST( !fd_grpc_client_stream_acquire( client, 0UL )->rst_pending ); /* pool reuse */
 }
 
+/* The client sends a message of exactly tx_max bytes and refuses one
+   byte more.  The largest message does not fit the TX frame buffer
+   together with its DATA frame headers, so the tail goes out once the
+   socket has taken the head. */
+
+FD_UNIT_TEST( tx_max_message ) {
+  fd_grpc_client_reset( client );
+  test_grpc_client_mock_conn( client );
+  int sock[2];
+  FD_TEST( !socketpair( AF_UNIX, SOCK_STREAM, 0, sock ) );
+
+  fd_grpc_h2_stream_t * stream = fd_grpc_client_request_start( client, "/test", 5UL, 0UL, NULL, 0UL, NULL, 0UL, 1 );
+  FD_TEST( stream );
+  fd_h2_rbuf_skip( client->frame_tx, fd_h2_rbuf_used_sz( client->frame_tx ) );
+  client->conn->tx_wnd = stream->s.tx_wnd = (uint)( 2UL*TEST_TX_MAX );
+
+  static uchar msg[ TEST_TX_MAX+1UL ];
+  for( ulong i=0UL; i<sizeof(msg); i++ ) msg[ i ] = (uchar)( i*2654435761UL>>24 );
+  FD_TEST( !fd_grpc_client_stream_send_msg( client, stream, msg, TEST_TX_MAX+1UL ) );
+  FD_TEST(  fd_grpc_client_stream_send_msg( client, stream, msg, TEST_TX_MAX     ) );
+  FD_TEST( fd_grpc_client_request_stream_busy( client ) );
+
+  static uchar wire[ 2UL*TEST_TX_MAX ];
+  ulong wire_sz = 0UL;
+  for( ulong rem=16UL; rem && ( fd_grpc_client_request_stream_busy( client ) || fd_grpc_client_tx_pending( client ) ); rem-- ) {
+    int charge_busy = 0;
+    FD_TEST( fd_grpc_client_rxtx_socket( client, sock[0], 0L, &charge_busy )>=0 );
+    for(;;) {
+      long n = recv( sock[1], wire+wire_sz, sizeof(wire)-wire_sz, MSG_DONTWAIT );
+      if( n<=0L ) break;
+      wire_sz += (ulong)n;
+    }
+  }
+  FD_TEST( !fd_grpc_client_request_stream_busy( client ) && !fd_grpc_client_tx_pending( client ) );
+
+  /* The DATA frames carry the gRPC header and then the message. */
+  static uchar body[ sizeof(fd_grpc_hdr_t)+TEST_TX_MAX ];
+  ulong body_sz = 0UL;
+  for( ulong off=0UL; off<wire_sz; ) {
+    fd_h2_frame_hdr_t frame_hdr;
+    FD_TEST( off+sizeof(frame_hdr)<=wire_sz );
+    memcpy( &frame_hdr, wire+off, sizeof(frame_hdr) );
+    ulong frame_sz = fd_h2_frame_length( frame_hdr.typlen );
+    off += sizeof(frame_hdr);
+    FD_TEST( fd_h2_frame_type( frame_hdr.typlen )==FD_H2_FRAME_TYPE_DATA && frame_sz<=16384UL );
+    FD_TEST( off+frame_sz<=wire_sz && body_sz+frame_sz<=sizeof(body) );
+    memcpy( body+body_sz, wire+off, frame_sz );
+    body_sz += frame_sz;
+    off     += frame_sz;
+  }
+  fd_grpc_hdr_t grpc_hdr = { .compressed = 0U, .msg_sz = fd_uint_bswap( (uint)TEST_TX_MAX ) };
+  FD_TEST( body_sz==sizeof(body) );
+  FD_TEST( !memcmp( body, &grpc_hdr, sizeof(fd_grpc_hdr_t) ) );
+  FD_TEST( !memcmp( body+sizeof(fd_grpc_hdr_t), msg, TEST_TX_MAX ) );
+
+  FD_TEST( !close( sock[0] ) );
+  FD_TEST( !close( sock[1] ) );
+  fd_grpc_client_reset( client );
+}
+
+/* The client delivers a response message of exactly rx_max bytes and
+   fails a request that gets one byte more. */
+
+FD_UNIT_TEST( rx_max_message ) {
+  static uchar const body[ TEST_RX_MAX ] = {0};
+  for( ulong extra_sz=0UL; extra_sz<=1UL; extra_sz++ ) {
+    fd_grpc_client_reset( client );
+    test_grpc_client_mock_conn( client );
+    fd_grpc_h2_stream_t * stream = fd_grpc_client_stream_acquire( client, 0UL );
+    stream->hdrs.h2_status     = 200U;
+    stream->hdrs.is_grpc_proto = 1U;
+    g_rx_msg_cnt = 0UL;
+    g_rx_end_cnt = 0UL;
+
+    fd_grpc_hdr_t hdr = { .compressed = 0U, .msg_sz = fd_uint_bswap( (uint)( TEST_RX_MAX+extra_sz ) ) };
+    fd_grpc_h2_cb_data( client->conn, &stream->s, &hdr, sizeof(hdr), 0UL );
+    if( extra_sz ) {
+      FD_TEST( !client->stream_cnt && g_rx_end_cnt==1UL && !g_rx_msg_cnt );
+      continue;
+    }
+    FD_TEST( client->stream_cnt==1UL && !g_rx_end_cnt );
+    fd_grpc_h2_cb_data( client->conn, &stream->s, body, sizeof(body), 0UL );
+    FD_TEST( client->stream_cnt==1UL && !g_rx_end_cnt && g_rx_msg_cnt==1UL && g_rx_msg_sz==TEST_RX_MAX );
+  }
+  fd_grpc_client_reset( client );
+}
+
+/* Any tx_max and rx_max are legal.  A client built for empty messages
+   still takes an HTTP/2 frame of the largest default size from the
+   peer.  Its TX frame buffer still fits the header fields of a request
+   with the longest path, host and version, and a 1024-byte token, which
+   is the longest a caller of the client holds. */
+
+FD_UNIT_TEST( zero_max ) {
+  static uchar mem[ 1UL<<18 ] __attribute__((aligned(128)));
+  FD_TEST( fd_grpc_client_footprint( 0UL, 0UL )<=sizeof(mem) );
+  fd_grpc_client_metrics_t metrics = {0};
+  fd_grpc_client_t * small = fd_grpc_client_new( mem, client->callbacks, &metrics, NULL, 0UL, 0UL, 1UL );
+  FD_TEST( small );
+  test_grpc_client_mock_conn( small );
+
+  static uchar const payload[ 16384 ] = {0};
+  fd_h2_tx( small->frame_rx, payload, sizeof(payload), 0xfaU /* unknown type, ignored */, 0U, 0U );
+  fd_h2_rx( small->conn, small->frame_rx, small->frame_tx, small->frame_scratch, small->frame_scratch_max, &fd_grpc_client_h2_callbacks );
+  FD_TEST( !small->conn->flags && fd_h2_rbuf_is_empty( small->frame_rx ) && fd_h2_rbuf_is_empty( small->frame_tx ) );
+
+  char path   [ 127 ];                            memset( path,    'p', sizeof(path)    );
+  char host   [ 255 ];                            memset( host,    'h', sizeof(host)    );
+  char version[ FD_GRPC_CLIENT_VERSION_LEN_MAX ]; memset( version, 'v', sizeof(version) );
+  char token  [ 1024 ];                           memset( token,   't', sizeof(token)   );
+  fd_grpc_client_set_authority( small, host, sizeof(host), (ushort)65535 );
+  fd_grpc_client_set_version  ( small, version, sizeof(version) );
+  fd_grpc_h2_stream_t * stream = fd_grpc_client_request_start( small, path, sizeof(path), 0UL, NULL, 0UL, token, sizeof(token), 1 );
+  FD_TEST( stream );
+  fd_h2_frame_hdr_t frame_hdr;
+  fd_h2_rbuf_pop_copy( small->frame_tx, &frame_hdr, sizeof(frame_hdr) );
+  FD_TEST( fd_h2_frame_type( frame_hdr.typlen )==FD_H2_FRAME_TYPE_HEADERS );
+  FD_TEST( fd_h2_frame_length( frame_hdr.typlen )==fd_h2_rbuf_used_sz( small->frame_tx ) );
+  FD_TEST( fd_h2_frame_length( frame_hdr.typlen )>sizeof(path)+sizeof(host)+sizeof(version)+sizeof(token) );
+  fd_h2_rbuf_skip( small->frame_tx, fd_h2_rbuf_used_sz( small->frame_tx ) );
+
+  FD_TEST( !fd_grpc_client_stream_send_msg( small, stream, (uchar const *)"x", 1UL ) );
+  FD_TEST(  fd_grpc_client_stream_send_msg( small, stream, (uchar const *)"",  0UL ) );
+  FD_TEST( fd_h2_rbuf_used_sz( small->frame_tx )==sizeof(fd_h2_frame_hdr_t)+sizeof(fd_grpc_hdr_t) );
+  fd_grpc_client_delete( small );
+}
+
+/* test_request_start starts a request with the longest path and a token
+   of token_sz bytes on a fresh connection.  Returns the length of the
+   HEADERS frame it queued, or 0 if the client refused the request. */
+
+static ulong
+test_request_start( ulong token_sz ) {
+  static char token[ 32768 ];
+  char        path [ 127 ];
+  FD_TEST( token_sz<=sizeof(token) );
+  memset( token, 't', token_sz     );
+  memset( path,  'p', sizeof(path) );
+  fd_grpc_client_reset( client );
+  test_grpc_client_mock_conn( client );
+  fd_grpc_h2_stream_t * stream = fd_grpc_client_request_start( client, path, sizeof(path), 0UL, NULL, 0UL, token, token_sz, 1 );
+  if( !stream ) return 0UL;
+  fd_h2_frame_hdr_t frame_hdr;
+  fd_h2_rbuf_pop_copy( client->frame_tx, &frame_hdr, sizeof(frame_hdr) );
+  FD_TEST( fd_h2_frame_type( frame_hdr.typlen )==FD_H2_FRAME_TYPE_HEADERS );
+  FD_TEST( fd_h2_frame_length( frame_hdr.typlen )==fd_h2_rbuf_used_sz( client->frame_tx ) );
+  return fd_h2_frame_length( frame_hdr.typlen );
+}
+
+/* A request whose headers do not fit one HTTP/2 frame is refused whole.
+   Nothing is queued and no stream is taken, so the next request starts
+   as usual.  The longest headers that fit make a frame the peer still
+   accepts. */
+
+FD_UNIT_TEST( request_headers_one_frame ) {
+  char host   [ 255 ];                            memset( host,    'h', sizeof(host)    );
+  char version[ FD_GRPC_CLIENT_VERSION_LEN_MAX ]; memset( version, 'v', sizeof(version) );
+  fd_grpc_client_set_authority( client, host, sizeof(host), (ushort)65535 );
+  fd_grpc_client_set_version  ( client, version, sizeof(version) );
+
+  /* Bisect for the longest token whose request still starts. */
+  ulong fit_sz  = 1024UL;
+  ulong over_sz = 32768UL;
+  FD_TEST(  test_request_start( fit_sz  ) );
+  FD_TEST( !test_request_start( over_sz ) );
+  while( fit_sz+1UL<over_sz ) {
+    ulong token_sz = (fit_sz+over_sz)/2UL;
+    if( test_request_start( token_sz ) ) fit_sz  = token_sz;
+    else                                 over_sz = token_sz;
+  }
+  ulong frame_sz = test_request_start( fit_sz );
+  FD_TEST( frame_sz>fit_sz && frame_sz<=client->conn->peer_settings.max_frame_size );
+
+  FD_TEST( !test_request_start( over_sz ) );
+  FD_TEST( fd_h2_rbuf_is_empty( client->frame_tx ) && !client->conn->tx_frame_p );
+  FD_TEST( !client->stream_cnt && !client->conn->stream_active_cnt[1] && !client->request_stream );
+  FD_TEST( !fd_grpc_client_request_is_blocked( client ) );
+  FD_TEST( fd_grpc_client_request_start( client, "/test", 5UL, 0UL, NULL, 0UL, NULL, 0UL, 1 ) );
+
+  fd_grpc_client_set_authority( client, "", 0UL, (ushort)0 );
+  fd_grpc_client_set_version  ( client, "0.0.0", 5UL );
+  fd_grpc_client_reset( client );
+}
+
 int
 main( int     argc,
       char ** argv ) {
   fd_boot( &argc, &argv );
 
-  static uchar client_mem[ 262144 ] __attribute__((aligned(128)));
-  ulong const buf_max = 4096UL;
-  FD_TEST( fd_grpc_client_footprint( buf_max )<=sizeof(client_mem) );
+  /* The send and receive sides are sized separately.  Two buffers grow
+     with tx_max, the send side's message buffer and the TX frame
+     buffer.  The RX frame buffer, the frame scratch and each stream's
+     message buffer grow with rx_max.  Each holds a message of that size
+     behind its gRPC header.  The client under test gets a larger send
+     size than receive size, so that a test which sizes one side by the
+     other fails. */
+  static uchar client_mem[ 1UL<<20 ] __attribute__((aligned(128)));
+  ulong const tx_max = TEST_TX_MAX;
+  ulong const rx_max = TEST_RX_MAX;
+  FD_TEST( fd_grpc_client_footprint( tx_max, rx_max )<=sizeof(client_mem) );
+  FD_TEST( fd_grpc_client_footprint( 2UL*tx_max, rx_max )-fd_grpc_client_footprint( tx_max, rx_max )==2UL*tx_max );
+  FD_TEST( fd_grpc_client_footprint( tx_max, 2UL*rx_max )-fd_grpc_client_footprint( tx_max, rx_max )==(2UL+FD_GRPC_CLIENT_MAX_STREAMS)*rx_max );
 
   fd_grpc_client_callbacks_t callbacks = {
     .rx_start   = cb_rx_start,
@@ -955,8 +1157,11 @@ main( int     argc,
   fd_grpc_client_metrics_t metrics = {0};
   void * app_ctx = (void *)( 0x1234UL );
   ulong rng_seed = 1UL;
-  client = fd_grpc_client_new( client_mem, &callbacks, &metrics, app_ctx, buf_max, rng_seed );
+  client = fd_grpc_client_new( client_mem, &callbacks, &metrics, app_ctx, tx_max, rx_max, rng_seed );
   FD_TEST( client );
+  FD_TEST( client->pb_tx_max==sizeof(fd_grpc_hdr_t)+tx_max && client->frame_tx_buf_max==client->pb_tx_max );
+  FD_TEST( client->frame_rx_buf_max==sizeof(fd_grpc_hdr_t)+rx_max && client->frame_scratch_max==client->frame_rx_buf_max );
+  for( ulong i=0UL; i<FD_GRPC_CLIENT_MAX_STREAMS; i++ ) FD_TEST( client->stream_pool[ i ].msg_buf_max==sizeof(fd_grpc_hdr_t)+rx_max );
 
   fd_unit_tests( argc, argv );
 

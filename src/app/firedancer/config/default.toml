@@ -2327,9 +2327,9 @@ telemetry = true
     [development.bundle]
         # Specify the maximum Protobuf message size in KiB.
         #
-        # This affects the size of various gRPC-related buffers,
-        # including socket buffer sizes, the TLS buffer, the HTTP/2
-        # frame buffer, and a Protobuf encode buffer.
+        # This sizes the socket receive buffer and the gRPC client's
+        # buffers.  Nine hold a Protobuf message, one for sending and
+        # eight for receiving, and three hold HTTP/2 frames.
         buffer_size_kib = 2048
 
         # Log TLS encryption keys for block engine connection.  An empty

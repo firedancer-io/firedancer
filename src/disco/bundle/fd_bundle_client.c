@@ -194,7 +194,7 @@ fd_bundle_client_request_builder_info( fd_bundle_tile_t * ctx ) {
       ctx->auther.access_token, ctx->auther.access_token_sz,
       0 /* is_streaming */
   );
-  if( FD_UNLIKELY( !request ) ) return;
+  FD_TEST_CRIT( request );
   fd_grpc_client_deadline_set(
       request,
       FD_GRPC_DEADLINE_RX_END,
@@ -216,7 +216,7 @@ fd_bundle_client_subscribe_packets( fd_bundle_tile_t * ctx ) {
       ctx->auther.access_token, ctx->auther.access_token_sz,
       0 /* is_streaming */
   );
-  if( FD_UNLIKELY( !request ) ) return;
+  FD_TEST_CRIT( request );
   fd_grpc_client_deadline_set(
       request,
       FD_GRPC_DEADLINE_HEADER,
@@ -238,7 +238,7 @@ fd_bundle_client_subscribe_bundles( fd_bundle_tile_t * ctx ) {
       ctx->auther.access_token, ctx->auther.access_token_sz,
       0 /* is_streaming */
   );
-  if( FD_UNLIKELY( !request ) ) return;
+  FD_TEST_CRIT( request );
   fd_grpc_client_deadline_set(
       request,
       FD_GRPC_DEADLINE_HEADER,
