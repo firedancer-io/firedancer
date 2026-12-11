@@ -460,7 +460,7 @@ test_bundle_keyswitch( void ) {
   void * keyswitch_mem = fd_wksp_alloc_laddr( wksp, fd_keyswitch_align(), fd_keyswitch_footprint(), 1UL );
   FD_TEST( keyswitch_mem );
   state->keyswitch = fd_keyswitch_join( fd_keyswitch_new( keyswitch_mem, FD_KEYSWITCH_STATE_UNLOCKED ) );
-  memset( state->jito->auther.pubkey, 0, 32 );
+  memset( state->identity_pubkey, 0, 32 );
 
   fd_bundle_tile_housekeeping( state ); /* should not switch */
   FD_TEST( !state->jito->grpc.defer_reset );
@@ -472,7 +472,7 @@ test_bundle_keyswitch( void ) {
   FD_TEST( state->halt_signing );
   FD_TEST( fd_keyswitch_state_query( state->keyswitch )==FD_KEYSWITCH_STATE_COMPLETED );
   FD_TEST( !state->jito->grpc.defer_reset );
-  FD_TEST( state->jito->auther.pubkey[0]==0x01 );
+  FD_TEST( state->identity_pubkey[0]==0x01 );
 
   state->sleep_check_ns     = 1L;
   state->next_step_deadline = LONG_MAX;
@@ -484,7 +484,7 @@ test_bundle_keyswitch( void ) {
   FD_TEST( state->next_step_deadline==0L );
   FD_TEST( state->sleep_check_ns==0L );
   FD_TEST( fd_keyswitch_state_query( state->keyswitch )==FD_KEYSWITCH_STATE_COMPLETED );
-  FD_TEST( state->jito->auther.pubkey[0]==0x01 );
+  FD_TEST( state->identity_pubkey[0]==0x01 );
 
   test_bundle_env_destroy( env );
   fd_wksp_free_laddr( keyswitch_mem );

@@ -195,7 +195,7 @@ fd_bundle_tile_housekeeping( fd_bundle_tile_t * ctx ) {
   if( FD_UNLIKELY( fd_keyswitch_state_query( ctx->keyswitch )==FD_KEYSWITCH_STATE_SWITCH_PENDING ) ) {
     ctx->halt_signing = 1;
     fd_bundle_client_reset( ctx->jito );
-    fd_memcpy( ctx->jito->auther.pubkey, ctx->keyswitch->bytes, 32UL );
+    fd_memcpy( ctx->identity_pubkey, ctx->keyswitch->bytes, 32UL );
     fd_keyswitch_state( ctx->keyswitch, FD_KEYSWITCH_STATE_COMPLETED );
   }
 
@@ -469,13 +469,17 @@ static void
 fd_bundle_tile_init_grpc_tls( fd_bundle_tile_t * ctx,
                               fd_bundle_grpc_t * grpc,
                               int                tls_cert_verify ) {
+  if( FD_UNLIKELY( !grpc->is_ssl ) ) return;
   static uchar const alpn[] = { 2, 'h', '2' };
   fd_tls_t * tls = fd_tls_join( fd_tls_new( grpc->tls ) );
   tls->rng = ctx->tls_rng;
   if( FD_LIKELY( ctx->keylog_fd>=0 ) ) tls->secrets_fn = fd_bundle_tls_keylog;
   fd_memcpy( tls->alpn, alpn, sizeof(alpn) );
   tls->alpn_sz = sizeof(alpn);
-  if( FD_LIKELY( grpc->is_ssl && tls_cert_verify ) ) tls->ca_store = ctx->ca_store;
+  fd_memcpy( tls->server_name, grpc->server_sni, grpc->server_sni_len );
+  tls->server_name[ grpc->server_sni_len ] = '\0';
+  tls->server_name_len = (ushort)grpc->server_sni_len;
+  if( FD_LIKELY( tls_cert_verify ) ) tls->ca_store = ctx->ca_store;
 }
 
 static void
@@ -524,8 +528,8 @@ privileged_init( fd_topo_t const *      topo,
   ctx->waker_client_idx = tile->waker_client_idx;
 
   uchar const * public_key = fd_keyload_load( tile->bundle.identity_key_path, 1 /* public key only */ );
+  fd_memcpy( ctx->identity_pubkey, public_key, 32UL );
   fd_bundle_auther_init( &ctx->jito->auther );
-  fd_memcpy( ctx->jito->auther.pubkey, public_key, 32UL );
 
   ctx->keylog_fd = -1;
 

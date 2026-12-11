@@ -160,6 +160,9 @@ struct fd_bundle_tile {
   ulong * waker_fseq;
   long    next_step_deadline;
 
+  /* Validator identity, updated on init and keyswitch */
+  uchar identity_pubkey[ 32 ];
+
   /* Client instances */
   fd_bundle_client_t * jito;
 
@@ -231,8 +234,7 @@ fd_bundle_sock_on_dns( fd_bundle_sock_t *       sock,
 
 void
 fd_bundle_sock_backoff( fd_bundle_sock_t * sock,
-                        fd_bundle_tile_t * ctx,
-                        long               now );
+                        fd_bundle_tile_t * ctx );
 
 FD_FN_PURE static inline int
 fd_bundle_sock_should_stall( fd_bundle_sock_t const * sock,

@@ -27,7 +27,7 @@ fd_bundle_client_step_session( fd_bundle_client_t * client,
 
   /* Drive auth */
   if( FD_UNLIKELY( client->auther.needs_poll ) ) {
-    fd_bundle_auther_poll( &client->auther, client->grpc.grpc_client, client->grpc.ctx->keyguard_client );
+    fd_bundle_auther_poll( &client->auther, client->grpc.grpc_client, client->grpc.ctx->keyguard_client, client->grpc.ctx->identity_pubkey );
     return 1;
   }
   if( FD_UNLIKELY( client->auther.state!=FD_BUNDLE_AUTH_STATE_DONE_WAIT ) ) return 0;
@@ -44,28 +44,22 @@ fd_bundle_client_step_session( fd_bundle_client_t * client,
 
   /* Subscribe to packets */
   if( FD_UNLIKELY( !client->packet_subscription_live && !client->packet_subscription_wait ) ) {
-    if( FD_LIKELY( fd_bundle_grpc_start_req(
+    client->packet_subscription_wait = !!fd_bundle_grpc_start_req(
         &client->grpc, FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets,
         BLOCK_ENGINE "SubscribePackets", "", 0UL,
         client->auther.access_token, client->auther.access_token_sz,
-        0, FD_GRPC_DEADLINE_HEADER ) ) ) {
-      client->packet_subscription_wait = 1;
-      return 1;
-    }
-    return 0;
+        0, FD_GRPC_DEADLINE_HEADER );
+    return !!client->packet_subscription_wait;
   }
 
   /* Subscribe to bundles */
   if( FD_UNLIKELY( !client->bundle_subscription_live && !client->bundle_subscription_wait ) ) {
-    if( FD_LIKELY( fd_bundle_grpc_start_req(
+    client->bundle_subscription_wait = !!fd_bundle_grpc_start_req(
         &client->grpc, FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles,
         BLOCK_ENGINE "SubscribeBundles", "", 0UL,
         client->auther.access_token, client->auther.access_token_sz,
-        0, FD_GRPC_DEADLINE_HEADER ) ) ) {
-      client->bundle_subscription_wait = 1;
-      return 1;
-    }
-    return 0;
+        0, FD_GRPC_DEADLINE_HEADER );
+    return !!client->bundle_subscription_wait;
   }
 
   /* Send a PING */
@@ -83,18 +77,11 @@ fd_bundle_client_step( fd_bundle_client_t * client,
   fd_bundle_tile_t * ctx = client->grpc.ctx;
 
   int rc = fd_bundle_grpc_io( &client->grpc, charge_busy );
-  if( FD_UNLIKELY( rc<0 ) ) {
-    fd_bundle_client_reset( client );
-    ctx->metrics.transport_fail_cnt++;
-    *charge_busy = 1;
-    return;
-  }
-
   if( FD_LIKELY( rc>0 ) ) {
     *charge_busy |= fd_bundle_client_step_session( client, fd_bundle_now( ctx ) );
+    rc = fd_bundle_grpc_flush( &client->grpc );
   }
-
-  if( FD_UNLIKELY( -1==fd_bundle_grpc_flush( &client->grpc ) ) ) {
+  if( FD_UNLIKELY( rc<0 ) ) {
     fd_bundle_client_reset( client );
     ctx->metrics.transport_fail_cnt++;
     *charge_busy = 1;
@@ -186,13 +173,13 @@ fd_bundle_client_grpc_rx_msg( void *       app_ctx,
   case FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthChallenge:
     if( FD_UNLIKELY( !fd_bundle_auther_handle_challenge_resp( &client->auther, protobuf, protobuf_sz ) ) ) {
       ctx->metrics.decode_fail_cnt++;
-      fd_bundle_sock_backoff( &client->grpc.sock, ctx, fd_bundle_now( ctx ) );
+      fd_bundle_sock_backoff( &client->grpc.sock, ctx );
     }
     break;
   case FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthTokens:
     if( FD_UNLIKELY( !fd_bundle_auther_handle_tokens_resp( &client->auther, protobuf, protobuf_sz ) ) ) {
       ctx->metrics.decode_fail_cnt++;
-      fd_bundle_sock_backoff( &client->grpc.sock, ctx, fd_bundle_now( ctx ) );
+      fd_bundle_sock_backoff( &client->grpc.sock, ctx );
     }
     break;
   case FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles:
@@ -237,7 +224,7 @@ fd_bundle_client_grpc_rx_end( void *                app_ctx,
 
   if( FD_UNLIKELY( resp->h2_status!=200 ) ) {
     FD_LOG_WARNING(( "gRPC request failed (HTTP status %u)", resp->h2_status ));
-    fd_bundle_sock_backoff( &client->grpc.sock, ctx, fd_bundle_now( ctx ) );
+    fd_bundle_sock_backoff( &client->grpc.sock, ctx );
     fd_bundle_auther_reset( &client->auther );
     client->grpc.defer_reset = 1;
     return;
@@ -251,7 +238,7 @@ fd_bundle_client_grpc_rx_end( void *                app_ctx,
 
   if( request_ctx==FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets ||
       request_ctx==FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles ) {
-    fd_bundle_sock_backoff( &client->grpc.sock, ctx, fd_bundle_now( ctx ) );
+    fd_bundle_sock_backoff( &client->grpc.sock, ctx );
     client->grpc.defer_reset = 1;
     FD_LOG_INFO(( "%s stream failed (gRPC status %u-%s). Reconnecting ...",
                   fd_bundle_request_ctx_cstr( request_ctx ),
@@ -263,7 +250,7 @@ fd_bundle_client_grpc_rx_end( void *                app_ctx,
     FD_LOG_INFO(( "gRPC request failed (gRPC status %u-%s): %.*s",
                   resp->grpc_status, fd_grpc_status_cstr( resp->grpc_status ),
                   (int)resp->grpc_msg_len, resp->grpc_msg ));
-    fd_bundle_sock_backoff( &client->grpc.sock, ctx, fd_bundle_now( ctx ) );
+    fd_bundle_sock_backoff( &client->grpc.sock, ctx );
     if( request_ctx==FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthChallenge ||
         request_ctx==FD_BUNDLE_CLIENT_REQ_Auth_GenerateAuthTokens ) {
       fd_bundle_auther_handle_request_fail( &client->auther );

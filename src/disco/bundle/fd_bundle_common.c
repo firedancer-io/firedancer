@@ -34,8 +34,8 @@ fd_bundle_now( fd_bundle_tile_t const * ctx ) {
 
 void
 fd_bundle_sock_backoff( fd_bundle_sock_t * sock,
-                        fd_bundle_tile_t * ctx,
-                        long               now ) {
+                        fd_bundle_tile_t * ctx ) {
+  long now  = fd_bundle_now( ctx );
   uint iter = sock->backoff_iter;
   if( now < sock->backoff_reset ) iter = 0U;
   iter++;
@@ -64,7 +64,7 @@ fd_bundle_sock_reset( fd_bundle_sock_t * sock,
   }
   sock->resolved   = 0;
   sock->dns_req_id = 0UL;
-  fd_bundle_sock_backoff( sock, ctx, fd_bundle_now( ctx ) );
+  fd_bundle_sock_backoff( sock, ctx );
 }
 
 static void
@@ -106,7 +106,7 @@ fd_bundle_sock_on_dns( fd_bundle_sock_t *       sock,
     } else {
       FD_LOG_WARNING(( "DNS lookup `%s` returned invalid IPv4 address", sock->server_fqdn ));
     }
-    fd_bundle_sock_backoff( sock, ctx, fd_bundle_now( ctx ) );
+    fd_bundle_sock_backoff( sock, ctx );
     ctx->metrics.transport_fail_cnt++;
     return;
   }
@@ -143,16 +143,14 @@ fd_bundle_sock_get_connect_result( fd_bundle_sock_t const * sock ) {
 
 /* fd_bundle_sock_connect opens a non-blocking TCP socket to sock's
    resolved IPv4 address, registers it with the tile's waker epoll fd,
-   and initiates connect().  Returns 1 if the socket is
-   connecting/connected, 0 on failure (having reset sock and
-   incremented transport_fail_cnt). */
+   and initiates connect().  Returns 0 if the socket is
+   connecting/connected, -1 on failure (caller should reset). */
 
 static int
 fd_bundle_sock_connect( fd_bundle_sock_t * sock,
                         fd_bundle_tile_t * ctx,
                         char const *       scheme,
-                        char const *       label,
-                        ulong              label_len ) {
+                        char const *       label ) {
   uint ip4_addr = sock->server_ip4_addr;
 
   int tcp_sock = socket( AF_INET, SOCK_STREAM|SOCK_CLOEXEC, 0 );
@@ -181,26 +179,24 @@ fd_bundle_sock_connect( fd_bundle_sock_t * sock,
     FD_LOG_ERR(( "fcntl(tcp_sock,F_SETFL,O_NONBLOCK) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
   }
 
-  FD_LOG_INFO(( "Connecting to %s://" FD_IP4_ADDR_FMT ":%hu (%.*s)",
+  FD_LOG_INFO(( "Connecting to %s://" FD_IP4_ADDR_FMT ":%hu (%s)",
                 scheme,
                 FD_IP4_ADDR_FMT_ARGS( ip4_addr ), sock->server_tcp_port,
-                (int)label_len, label ));
+                label ));
 
   int connect_err = fd_bundle_sock_do_connect( sock, ip4_addr );
   /* FD_LIKELY as EINPROGRESS is expected */
   if( FD_LIKELY( connect_err ) ) {
     if( FD_UNLIKELY( connect_err!=EINPROGRESS ) ) {
       FD_LOG_WARNING(( "connect(tcp_sock," FD_IP4_ADDR_FMT ":%u) failed (%i-%s)",
-                      FD_IP4_ADDR_FMT_ARGS( ip4_addr ), sock->server_tcp_port,
-                      connect_err, fd_io_strerror( connect_err ) ));
-      fd_bundle_sock_reset( sock, ctx );
-      ctx->metrics.transport_fail_cnt++;
-      return 0;
+                       FD_IP4_ADDR_FMT_ARGS( ip4_addr ), sock->server_tcp_port,
+                       connect_err, fd_io_strerror( connect_err ) ));
+      return -1;
     }
   }
 
   sock->conn_deadline = fd_bundle_now( ctx ) + FD_BUNDLE_CONN_TIMEOUT_NS;
-  return 1;
+  return 0;
 }
 
 /* fd_bundle_sock_step_connect drives non-blocking DNS resolution and
@@ -216,7 +212,6 @@ fd_bundle_sock_step_connect( fd_bundle_sock_t * sock,
                              fd_bundle_tile_t * ctx,
                              char const *       scheme,
                              char const *       label,
-                             ulong              label_len,
                              int *              charge_busy ) {
   if( FD_LIKELY( sock->connected ) ) return 1;
 
@@ -236,16 +231,15 @@ fd_bundle_sock_step_connect( fd_bundle_sock_t * sock,
       if( fd_cstr_to_ip4_addr( sock->server_fqdn, &ip4_addr ) ) {
         if( FD_UNLIKELY( !ip4_addr ) ) {
           FD_LOG_WARNING(( "Refusing to connect to invalid IPv4 address `%s`", sock->server_fqdn ));
-          fd_bundle_sock_backoff( sock, ctx, fd_bundle_now( ctx ) );
+          fd_bundle_sock_backoff( sock, ctx );
           ctx->metrics.transport_fail_cnt++;
           return 0;
         }
         sock->server_ip4_addr = ip4_addr;
-        sock->resolved        = 1;
       } else {
         ulong req_id = fd_bundle_tile_dns_start( ctx, sock->server_fqdn );
         if( FD_UNLIKELY( !req_id ) ) {
-          fd_bundle_sock_backoff( sock, ctx, fd_bundle_now( ctx ) );
+          fd_bundle_sock_backoff( sock, ctx );
           ctx->metrics.transport_fail_cnt++;
           return 0;
         }
@@ -255,9 +249,8 @@ fd_bundle_sock_step_connect( fd_bundle_sock_t * sock,
       }
     }
     sock->resolved = 0;
-    if( FD_LIKELY( fd_bundle_sock_connect( sock, ctx, scheme, label, label_len ) ) ) {
-      *charge_busy = 1;
-    }
+    if( FD_UNLIKELY( -1==fd_bundle_sock_connect( sock, ctx, scheme, label ) ) ) return -1;
+    *charge_busy = 1;
     return 0;
   }
 
@@ -305,10 +298,6 @@ fd_bundle_grpc_init_conn( fd_bundle_grpc_t * grpc ) {
   fd_bundle_tile_t * ctx = grpc->ctx;
   if( grpc->is_ssl ) {
     fd_tls_t * tls = grpc->tls;
-    ulong sni_len = grpc->server_sni_len;
-    fd_memcpy( tls->server_name, grpc->server_sni, sni_len );
-    tls->server_name[ sni_len ] = '\0';
-    tls->server_name_len = (ushort)sni_len;
     if( FD_UNLIKELY( !fd_rng_secure( tls->kex_private_key, 32UL ) ) ) FD_LOG_CRIT(( "fd_rng_secure failed" ));
     fd_x25519_public( tls->kex_public_key, tls->kex_private_key );
     fd_tlsrec_conn_init( grpc->tls_conn, tls, 0 );
@@ -334,7 +323,7 @@ fd_bundle_grpc_io( fd_bundle_grpc_t * grpc,
 
   if( FD_UNLIKELY( !sock->connected ) ) {
     char const * scheme = grpc->is_ssl ? "https" : "http";
-    int rc = fd_bundle_sock_step_connect( sock, ctx, scheme, grpc->server_sni, grpc->server_sni_len, charge_busy );
+    int rc = fd_bundle_sock_step_connect( sock, ctx, scheme, grpc->server_sni, charge_busy );
     if( FD_LIKELY( rc<=0 ) ) return rc;
     fd_bundle_grpc_init_conn( grpc );
   }
@@ -417,7 +406,6 @@ fd_bundle_grpc_start_req( fd_bundle_grpc_t * grpc,
                           ulong              token_sz,
                           int                is_streaming,
                           int                deadline_kind ) {
-  if( FD_UNLIKELY( fd_grpc_client_request_is_blocked( grpc->grpc_client ) ) ) return NULL;
   fd_grpc_h2_stream_t * request = fd_grpc_client_request_start(
       grpc->grpc_client,
       path, strlen( path ),
@@ -528,7 +516,8 @@ fd_bundle_tile_publish_txn( fd_bundle_tile_t *          ctx,
                             ulong                       txn_sz,  /* <=FD_TXN_MTU */
                             uint                        source_ipv4,
                             ulong                       bundle_txn_cnt ) {
-  int is_bundle = bundle_txn_cnt>0UL;
+  int  is_bundle = bundle_txn_cnt>0UL;
+  long now       = fd_bundle_now( ctx );
   fd_txn_m_t * txnm = fd_chunk_to_laddr( ctx->verify_out.mem, ctx->verify_out.chunk );
   *txnm = (fd_txn_m_t) {
     .reference_block_height = 0UL,
@@ -536,7 +525,7 @@ fd_bundle_tile_publish_txn( fd_bundle_tile_t *          ctx,
     .txn_t_sz               = 0U,
     .source_ipv4            = source_ipv4,
     .source_tpu             = FD_TXN_M_TPU_SOURCE_BUNDLE,
-    .first_seen_nanos       = fd_bundle_now( ctx ),
+    .first_seen_nanos       = now,
     .block_engine = {
       .bundle_id      = is_bundle ? ctx->bundle_seq : 0UL,
       .bundle_txn_cnt = is_bundle ? bundle_txn_cnt : 1UL,
@@ -544,11 +533,10 @@ fd_bundle_tile_publish_txn( fd_bundle_tile_t *          ctx,
     },
   };
   if( is_bundle ) fd_memcpy( txnm->block_engine.commission_pubkey, builder->pubkey, 32UL );
-  else            fd_memset( txnm->block_engine.commission_pubkey, 0, 32UL );
   fd_memcpy( fd_txn_m_payload( txnm ), txn, txn_sz );
 
   ulong sz    = fd_txn_m_realized_footprint( txnm, 0, 0 );
-  ulong tspub = (ulong)fd_frag_meta_ts_comp( fd_bundle_now( ctx ) );
+  ulong tspub = (ulong)fd_frag_meta_ts_comp( now );
   fd_stem_publish( ctx->stem, ctx->verify_out.idx, (ulong)is_bundle, ctx->verify_out.chunk, sz, 0UL, 0UL, tspub );
   ctx->verify_out.chunk = fd_dcache_compact_next( ctx->verify_out.chunk, sz, ctx->verify_out.chunk0, ctx->verify_out.wmark );
   ctx->metrics.txn_received_cnt++;
