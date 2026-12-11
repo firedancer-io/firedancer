@@ -21,6 +21,17 @@
 
 /* These tests have no accounts database, hence no StakeHistory */
 
+static void
+test_bank_advance_root( fd_banks_t *               banks,
+                        ulong                      root_bank_idx,
+                        fd_stake_history_t const * stake_history ) {
+  static ulong hash_seq = 1UL;
+  fd_bank_t * bank = fd_banks_bank_query( banks, root_bank_idx );
+  fd_hash_t   hash = { .ul = { hash_seq++ } };
+  fd_blockhash_queues_insert( fd_bank_blockhash_queues( bank ), bank->blockhash_queues_fork_id, &hash, 0UL );
+  fd_banks_advance_root( banks, root_bank_idx, stake_history );
+}
+
 static fd_stake_delegations_t *
 test_bank_stake_delegations_frontier_mark( fd_bank_t * bank ) {
   fd_stake_delegations_t * stake_delegations = fd_bank_stake_delegations_modify( bank );
@@ -246,7 +257,7 @@ test_bank_advancing( void * mem ) {
   FD_TEST( result == 1 );
   FD_TEST( advanceable_bank_idx == bank_idx_A ); /* Should be able to publish up to A */
 
-  fd_banks_advance_root( banks, bank_idx_A, NULL );
+  test_bank_advance_root( banks, bank_idx_A, NULL );
   fd_bank_t * new_root = fd_banks_root( banks );
   FD_TEST( new_root );
   FD_TEST( new_root == bank_A );
@@ -256,7 +267,7 @@ test_bank_advancing( void * mem ) {
   FD_TEST( result == 1 );
   FD_TEST( advanceable_bank_idx == bank_idx_B ); /* Should be able to publish up to B */
 
-  fd_banks_advance_root( banks, bank_idx_B, NULL );
+  test_bank_advance_root( banks, bank_idx_B, NULL );
   new_root = fd_banks_root( banks );
   FD_TEST( new_root );
   FD_TEST( new_root == bank_B );
@@ -267,7 +278,7 @@ test_bank_advancing( void * mem ) {
   FD_TEST( advanceable_bank_idx == bank_idx_M ); /* Should be able to publish up to M */
 
   /* Actually publish up to M. */
-  fd_banks_advance_root( banks, bank_idx_M, NULL );
+  test_bank_advance_root( banks, bank_idx_M, NULL );
   new_root = fd_banks_root( banks );
   FD_TEST( new_root );
   FD_TEST( new_root == bank_M );
@@ -316,7 +327,7 @@ test_bank_advancing( void * mem ) {
   FD_TEST( advanceable_bank_idx == bank_idx_T ); /* Should be able to publish up to T */
 
   /* Actually publish up to T. */
-  fd_banks_advance_root( banks, bank_idx_T, NULL );
+  test_bank_advance_root( banks, bank_idx_T, NULL );
   new_root = fd_banks_root( banks );
   FD_TEST( new_root );
   FD_TEST( new_root == bank_T );
@@ -490,7 +501,7 @@ test_bank_dead_eviction( void * mem ) {
   FD_TEST( fd_banks_pool_used( bank_data_pool )==7UL );
   fd_banks_mark_bank_dead( banks, bank_Z->idx, NULL, NULL );
 
-  fd_banks_advance_root( banks, bank_C->idx, NULL );
+  test_bank_advance_root( banks, bank_C->idx, NULL );
   FD_TEST( fd_banks_pool_used( bank_data_pool )==3UL );
   FD_TEST( fd_banks_bank_query( banks, bank_C->idx ) );
   FD_TEST( fd_banks_bank_query( banks, bank_G->idx ) );
@@ -522,7 +533,7 @@ test_bank_dead_eviction( void * mem ) {
   /* Case: dead bank is the left-most child of the parent. */
   bank_D = fd_banks_new_bank( banks, bank_C->idx, 0L, 0 );
 
-  fd_banks_advance_root( banks, bank_G->idx, NULL );
+  test_bank_advance_root( banks, bank_G->idx, NULL );
 
   bank_W = fd_banks_new_bank( banks, bank_G->idx, 0L, 0 );
   bank_I = fd_banks_new_bank( banks, bank_G->idx, 0L, 0 );
@@ -596,7 +607,7 @@ test_bank_dead_advance_root( void * mem ) {
      first. */
   fd_banks_mark_bank_dead( banks, bank_B_idx, NULL, NULL );
   fd_banks_mark_bank_dead( banks, bank_X_idx, NULL, NULL );
-  fd_banks_advance_root( banks, bank_A->idx, NULL );
+  test_bank_advance_root( banks, bank_A->idx, NULL );
   FD_TEST( fd_banks_pool_used( bank_data_pool )==3UL );
 
   fd_banks_prune_cancel_info_t cancel[ 1 ];
@@ -879,7 +890,7 @@ test_bank_stake_delegations_dynamic_sizing( void * mem ) {
   FD_TEST( !test_stake_delegations_contains( root_stake_delegations, &stake_1 ) );
 
   fd_banks_mark_bank_frozen( child_bank );
-  fd_banks_advance_root( banks_small, child_bank_idx, NULL );
+  test_bank_advance_root( banks_small, child_bank_idx, NULL );
   root_stake_delegations = fd_banks_stake_delegations_root_query( banks_small );
   FD_TEST( test_stake_delegations_find_copy( root_stake_delegations, &stake_0, stake_delegation ) );
   FD_TEST( stake_delegation->stake==33UL );
@@ -942,7 +953,7 @@ test_bank_advance_root_preserves_inherited_stake_rewards( void * mem ) {
   FD_TEST( bank_B->stake_rewards_fork_id==fork_idx );
   fd_banks_mark_bank_frozen( bank_B );
 
-  fd_banks_advance_root( banks, bank_B->idx, NULL );
+  test_bank_advance_root( banks, bank_B->idx, NULL );
 
   fd_bank_t * new_root = fd_banks_root( banks );
   FD_TEST( new_root==bank_B );
@@ -1089,7 +1100,7 @@ test_bank_clear( void * mem ) {
   FD_TEST( new_child->f.slot == 201UL );
   fd_banks_mark_bank_frozen( new_child );
 
-  fd_banks_advance_root( banks, new_child_idx, NULL );
+  test_bank_advance_root( banks, new_child_idx, NULL );
   FD_TEST( banks->root_idx == new_child_idx );
 
   fd_banks_clear( banks );
@@ -1322,7 +1333,7 @@ test_bank_advance_root_prunes_inactive_stakes( void * mem ) {
     FD_TEST( stake_delegation->deactivation_epoch==USHORT_MAX );
     test_bank_stake_delegations_frontier_unmark( sibling );
 
-    fd_banks_advance_root( banks, child->idx, NULL );
+    test_bank_advance_root( banks, child->idx, NULL );
     FD_TEST( !!test_stake_delegations_contains(
         stake_delegations, &stake_account )==!feature_active );
   }
@@ -1606,19 +1617,19 @@ main( int argc, char ** argv ) {
      Also, verify that the stake delegations have been correctly
      applied to the new root. */
 
-  fd_banks_advance_root( banks, bank2->idx, NULL );
+  test_bank_advance_root( banks, bank2->idx, NULL );
   fd_bank_t * new_root = fd_banks_root( banks );
   FD_TEST( new_root );
   FD_TEST( new_root->f.slot == 2UL );
   FD_TEST( new_root == bank2 );
 
-  fd_banks_advance_root( banks, bank6->idx, NULL );
+  test_bank_advance_root( banks, bank6->idx, NULL );
   new_root = fd_banks_root( banks );
   FD_TEST( new_root );
   FD_TEST( new_root->f.slot == 6UL );
   FD_TEST( new_root == bank6 );
 
-  fd_banks_advance_root( banks, bank7->idx, NULL );
+  test_bank_advance_root( banks, bank7->idx, NULL );
   new_root = fd_banks_root( banks );
   FD_TEST( new_root );
   FD_TEST( new_root->f.slot == 7UL );
