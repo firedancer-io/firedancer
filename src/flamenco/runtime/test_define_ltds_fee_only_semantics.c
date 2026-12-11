@@ -5,6 +5,7 @@
 #include "fd_runtime_err.h"
 #include "fd_executor.h"
 #include "fd_system_ids.h"
+#include "sysvar/fd_sysvar_instructions.h"
 #include "../features/fd_features.h"
 #include "../../disco/fd_txn_p.h"
 #include "../../ballet/sha256/fd_sha256.h"
@@ -414,7 +415,7 @@ test_off_no_nonce_limit_exceeded( fd_svm_mini_t * mini ) {
 /* CASE 4 — feature ON, no nonce, load fails at size limit: expects the
    accumulator clamped to the requested limit. */
 static void
-test_on_no_nonce_limit_exceeded( fd_svm_mini_t * mini ) {
+test_on_no_nonce_limit_exceeded( fd_svm_mini_t * mini, int v1_sysvar_overflow ) {
   fd_bank_t * bank; fd_accdb_fork_id_t fork_id; fd_pubkey_t fee_payer;
   setup_env( mini, /*feature_on=*/1, &bank, &fork_id, &fee_payer );
 
@@ -428,7 +429,30 @@ test_on_no_nonce_limit_exceeded( fd_svm_mini_t * mini ) {
   uint const limit = 200U;
   build_limit_exceeded_txn( bank, &fee_payer, &large_acct, limit, txn_p, txn_in, txn_out );
 
+  if( v1_sysvar_overflow ) {
+    bank->f.features.enable_tx_v1 = 0UL;
+    fd_txn_t * txn = TXN( txn_p );
+    txn->transaction_version      = FD_TXN_V1;
+    txn->recent_blockhash_off     = 160;
+    txn->v1_txn_config_values_off = 128;
+    fd_memcpy( txn_p->payload+txn->recent_blockhash_off, txn_p->payload, sizeof(fd_hash_t) );
+    FD_STORE( uint, txn_p->payload+4,                             1U<<3 ); /* loaded data limit */
+    FD_STORE( uint, txn_p->payload+txn->v1_txn_config_values_off, limit );
+
+    /* Reuse the same data for every synthetic instruction.  The sysvar
+       would overflow if constructed, but it is not in the key list. */
+    txn->instr_cnt = FD_TXN_INSTR_MAX;
+    for( ushort i=0; i<txn->instr_cnt; i++ ) {
+      txn->instr[i].program_id = 2;
+      txn->instr[i].data_off   = 256;
+      txn->instr[i].data_sz    = 1024;
+    }
+    FD_TEST( fd_sysvar_instructions_offsets_overflow( txn ) );
+  }
+
   fd_runtime_prepare_and_execute_txn( mini->runtime, bank, txn_in, txn_out );
+
+  FD_TEST( !txn_out->accounts.account_acquired[ 1 ] );
 
   FD_TEST( txn_out->err.is_fees_only );
   FD_TEST( txn_out->err.txn_err==FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED );
@@ -561,7 +585,8 @@ main( int argc, char ** argv ) {
   test_off_no_nonce_bad_program        ( mini );
   test_on_no_nonce_bad_program         ( mini );
   test_off_no_nonce_limit_exceeded     ( mini );
-  test_on_no_nonce_limit_exceeded      ( mini );
+  test_on_no_nonce_limit_exceeded      ( mini, 0 );
+  test_on_no_nonce_limit_exceeded      ( mini, 1 );
   test_off_separate_nonce_bad_program  ( mini );
   test_off_same_nonce_bad_program      ( mini );
   test_on_separate_nonce_limit_exceeded( mini );

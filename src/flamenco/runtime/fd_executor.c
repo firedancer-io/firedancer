@@ -1317,7 +1317,8 @@ fd_executor_txn_will_fail( fd_runtime_t *       runtime,
   }
   *out_loaded_sz = loaded_sz;
   return loaded_sz>txn_out->details.compute_budget.loaded_accounts_data_size_limit &&
-         !fd_sysvar_instructions_offsets_overflow( TXN( txn_in->txn ) );
+         ( !fd_sysvar_instructions_offsets_overflow( TXN( txn_in->txn ) ) ||
+           fd_runtime_find_index_of_account( txn_out, &fd_sysvar_instructions_id )==ULONG_MAX );
 }
 
 int
