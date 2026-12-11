@@ -1593,8 +1593,8 @@ privileged_init( fd_topo_t const *      topo,
 
       char path[ 64UL ];
       FD_TEST( fd_cstr_printf_check( path, sizeof( path ), NULL, "/proc/%lu/task/%lu/stat", pid, tid ) );
-      ctx->stat_fds[ i ] = open( path, O_RDONLY );
-      if( FD_UNLIKELY( -1==ctx->stat_fds[ i ] ) ) {
+      int stat_fd = open( path, O_RDONLY );
+      if( FD_UNLIKELY( -1==stat_fd ) ) {
         /* Might be a tile that's allowed to shutdown already did so
            before we got to here, due to a race condition.  Just
            proceed, we will not be able to get metrics for the shut
@@ -1604,21 +1604,27 @@ privileged_init( fd_topo_t const *      topo,
       }
 
       FD_TEST( fd_cstr_printf_check( path, sizeof( path ), NULL, "/proc/%lu/task/%lu/sched", pid, tid ) );
-      ctx->sched_fds[ i ] = open( path, O_RDONLY );
-      if( FD_UNLIKELY( -1==ctx->sched_fds[ i ] ) ) {
+      int sched_fd = open( path, O_RDONLY );
+      if( FD_UNLIKELY( -1==sched_fd ) ) {
         if( FD_LIKELY( 2UL!=ctx->metrics[ i ][ FD_METRICS_GAUGE_TILE_STATE_OFF ] ) ) FD_LOG_ERR(( "open sched failed (%i-%s)", errno, strerror( errno ) ));
-        ctx->stat_fds[ i ] = -1;
+        if( FD_UNLIKELY( close( stat_fd ) ) ) FD_LOG_ERR(( "close() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
         break;
       }
 
       /* Absent on kernels without CONFIG_SCHED_INFO: wait then reads 0,
          as it did without CONFIG_SCHEDSTATS. */
       FD_TEST( fd_cstr_printf_check( path, sizeof( path ), NULL, "/proc/%lu/task/%lu/schedstat", pid, tid ) );
-      ctx->schedstat_fds[ i ] = open( path, O_RDONLY );
-      if( FD_UNLIKELY( -1==ctx->schedstat_fds[ i ] && errno!=ENOENT ) ) {
+      int schedstat_fd = open( path, O_RDONLY );
+      if( FD_UNLIKELY( -1==schedstat_fd && errno!=ENOENT ) ) {
         if( FD_LIKELY( 2UL!=ctx->metrics[ i ][ FD_METRICS_GAUGE_TILE_STATE_OFF ] ) ) FD_LOG_ERR(( "open schedstat failed (%i-%s)", errno, strerror( errno ) ));
-        ctx->stat_fds[ i ] = -1;
+        if( FD_UNLIKELY( close( stat_fd  ) ) ) FD_LOG_ERR(( "close() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+        if( FD_UNLIKELY( close( sched_fd ) ) ) FD_LOG_ERR(( "close() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+        break;
       }
+
+      ctx->stat_fds[ i ]      = stat_fd;
+      ctx->sched_fds[ i ]     = sched_fd;
+      ctx->schedstat_fds[ i ] = schedstat_fd;
       break;
     }
   }
