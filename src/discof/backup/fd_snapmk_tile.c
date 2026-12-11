@@ -1262,7 +1262,7 @@ snapmk_accdb_delta( fd_snapmk_t *       ctx,
                     fd_stem_context_t * stem ) {
   if( FD_UNLIKELY( ctx->delta.ele_cnt==ctx->delta.ele_total ) ) return 0;
 
-  /* Split small deltas across all workers. */
+  /* Limit each job to a worker's share of a small delta. */
   ulong per_tile = (ctx->delta.ele_total+ctx->zp_cnt-1UL)/ctx->zp_cnt;
   ulong cnt      = fd_ulong_min( per_tile, SNAPMK_DELTA_RANGE_MAX );
   ulong out_idx  = zp_rr_next( ctx );
