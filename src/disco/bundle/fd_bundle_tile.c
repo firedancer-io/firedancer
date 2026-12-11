@@ -1,6 +1,5 @@
 #define _GNU_SOURCE
 #include "fd_bundle_tile_private.h"
-#include "fd_bundle_tile.h"
 #include "../fd_txn_m.h"
 #include "../metrics/fd_metrics.h"
 #include "../topo/fd_topo.h"
@@ -41,14 +40,17 @@ FD_STATIC_ASSERT( FD_BUNDLE_STATE_SLEEPING==FD_METRICS_ENUM_BUNDLE_CONN_STATE_V_
 
 FD_FN_CONST static ulong
 scratch_align( void ) {
-  return fd_ulong_max( alignof(fd_bundle_tile_t), fd_grpc_client_align() );
+  return fd_ulong_max( fd_ulong_max( alignof(fd_bundle_tile_t), alignof(fd_bundle_client_t) ),
+                       fd_ulong_max( fd_grpc_client_align(),    fd_adns_align() ) );
 }
 
 FD_FN_CONST static ulong
 scratch_footprint( fd_topo_tile_t const * tile ) {
   ulong l = FD_LAYOUT_INIT;
-  l = FD_LAYOUT_APPEND( l, alignof(fd_bundle_tile_t), sizeof(fd_bundle_tile_t)                        );
-  l = FD_LAYOUT_APPEND( l, fd_grpc_client_align(),    fd_grpc_client_footprint( tile->bundle.buf_sz ) );
+  l = FD_LAYOUT_APPEND( l, alignof(fd_bundle_tile_t),   sizeof(fd_bundle_tile_t)                        );
+  l = FD_LAYOUT_APPEND( l, alignof(fd_bundle_client_t), sizeof(fd_bundle_client_t)                      );
+  l = FD_LAYOUT_APPEND( l, fd_grpc_client_align(),      fd_grpc_client_footprint( tile->bundle.buf_sz ) );
+  l = FD_LAYOUT_APPEND( l, fd_adns_align(),             fd_adns_footprint( FD_BUNDLE_DNS_REQ_MAX )      );
   return FD_LAYOUT_FINI( l, scratch_align() );
 }
 
@@ -91,6 +93,58 @@ fd_bundle_tile_maybe_sleep( fd_bundle_tile_t * ctx, long now_ns ) {
   }
 }
 
+static int
+fd_bundle_tile_status( fd_bundle_tile_t const * ctx ) {
+  return fd_bundle_client_status( ctx->jito );
+}
+
+static long
+fd_bundle_tile_next_deadline( fd_bundle_tile_t const * ctx,
+                              long                     now ) {
+  return fd_long_min( fd_bundle_client_next_deadline( ctx->jito, now ),
+                      fd_adns_next_deadline( ctx->adns ) );
+}
+
+static void
+fd_bundle_tile_poll_dns( fd_bundle_tile_t * ctx,
+                         int *              charge_busy ) {
+  long now = fd_bundle_now( ctx );
+  fd_adns_result_t res[1];
+  while( fd_adns_advance( ctx->adns, now, res ) ) {
+    ctx->dns_inflight--;
+    *charge_busy = 1;
+    fd_bundle_sock_on_dns( &ctx->jito->grpc.sock, ctx, res );
+  }
+}
+
+static void
+fd_bundle_tile_log_status( fd_bundle_tile_t * ctx ) {
+  int status = fd_bundle_tile_status( ctx );
+
+  int const connected_now    = ( status==FD_BUNDLE_STATE_CONNECTED );
+  int const connected_before = ( ctx->bundle_status_logged==FD_BUNDLE_STATE_CONNECTED );
+
+  if( FD_UNLIKELY( connected_now!=connected_before ) ) {
+    long ts = fd_log_wallclock();
+    if( FD_LIKELY( ts-(ctx->last_bundle_status_log_nanos) >= (long)1e6 ) ) {
+      if( connected_now ) FD_LOG_INFO(( "Connected to bundle server" ));
+      else                FD_LOG_INFO(( "Disconnected from bundle server" ));
+      ctx->last_bundle_status_log_nanos = ts;
+      ctx->bundle_status_logged = (uchar)status;
+    }
+  }
+}
+
+static void
+fd_bundle_tile_step( fd_bundle_tile_t * ctx,
+                     int *              charge_busy ) {
+  if( FD_UNLIKELY( ctx->dns_inflight ) ) {
+    fd_bundle_tile_poll_dns( ctx, charge_busy );
+  }
+  fd_bundle_client_step( ctx->jito, charge_busy );
+  fd_bundle_tile_log_status( ctx );
+}
+
 static inline void
 metrics_write( fd_bundle_tile_t * ctx ) {
   FD_MCNT_SET  ( BUNDLE, TXN_RX,                    ctx->metrics.txn_received_cnt              );
@@ -103,9 +157,9 @@ metrics_write( fd_bundle_tile_t * ctx ) {
   FD_MCNT_SET  ( BUNDLE, CLIENT_FAILED_NO_FEE_INFO, ctx->metrics.missing_builder_info_fail_cnt );
   FD_MCNT_SET  ( BUNDLE, TXN_BUFFER_FULL_DROPPED,   ctx->metrics.backpressure_drop_cnt         );
 
-  FD_MGAUGE_SET( BUNDLE, LAST_RTT_NANOS,      (ulong)ctx->rtt->latest_rtt   );
-  FD_MGAUGE_SET( BUNDLE, RTT_SMOOTHED_NANOS,  (ulong)ctx->rtt->smoothed_rtt );
-  FD_MGAUGE_SET( BUNDLE, RTT_DEVIATION_NANOS, (ulong)ctx->rtt->var_rtt      );
+  FD_MGAUGE_SET( BUNDLE, LAST_RTT_NANOS,      (ulong)ctx->jito->grpc.rtt->latest_rtt   );
+  FD_MGAUGE_SET( BUNDLE, RTT_SMOOTHED_NANOS,  (ulong)ctx->jito->grpc.rtt->smoothed_rtt );
+  FD_MGAUGE_SET( BUNDLE, RTT_DEVIATION_NANOS, (ulong)ctx->jito->grpc.rtt->var_rtt      );
 
   FD_MHIST_COPY( BUNDLE, MESSAGE_RX_DELAY_NANOS, ctx->metrics.msg_rx_delay );
 
@@ -118,7 +172,7 @@ metrics_write( fd_bundle_tile_t * ctx ) {
   FD_MGAUGE_SET( BUNDLE, HEAP_CAPACITY_BYTES, usage->total_sz );
   FD_MGAUGE_SET( BUNDLE, HEAP_FREE_BYTES,     usage->free_sz  );
 
-  int status = fd_bundle_client_status( ctx );
+  int status = fd_bundle_tile_status( ctx );
   ulong state = (ulong)status;
   if( FD_UNLIKELY( ctx->sleep_mode ) ) state = FD_BUNDLE_STATE_SLEEPING;
 
@@ -126,10 +180,10 @@ metrics_write( fd_bundle_tile_t * ctx ) {
   ctx->bundle_status_recent = (uchar)state;
 }
 
-void
+static void
 fd_bundle_tile_housekeeping( fd_bundle_tile_t * ctx ) {
   long log_interval_ns = (long)30e9;
-  int  status          = fd_bundle_client_status( ctx );
+  int  status          = fd_bundle_tile_status( ctx );
   long log_next_ns     = ctx->last_bundle_status_log_nanos + log_interval_ns;
   long now_ns          = fd_log_wallclock();
 
@@ -139,17 +193,20 @@ fd_bundle_tile_housekeeping( fd_bundle_tile_t * ctx ) {
   }
 
   if( FD_UNLIKELY( fd_keyswitch_state_query( ctx->keyswitch )==FD_KEYSWITCH_STATE_SWITCH_PENDING ) ) {
-    if( ctx->tcp_sock>=0 ) fd_bundle_client_reset( ctx );
     ctx->halt_signing = 1;
-    fd_memcpy( ctx->auther.pubkey, ctx->keyswitch->bytes, 32UL );
+    fd_bundle_client_reset( ctx->jito );
+    fd_memcpy( ctx->identity_pubkey, ctx->keyswitch->bytes, 32UL );
     fd_keyswitch_state( ctx->keyswitch, FD_KEYSWITCH_STATE_COMPLETED );
   }
 
   if( FD_UNLIKELY( fd_keyswitch_state_query( ctx->keyswitch )==FD_KEYSWITCH_STATE_UNHALT_PENDING ) ) {
-    ctx->defer_reset        = 1;
-    ctx->sleep_check_ns     = 0;
-    ctx->halt_signing       = 0;
-    ctx->next_step_deadline = 0L; /* the socket was closed outside a step: step now */
+    fd_bundle_grpc_t * grpc = &ctx->jito->grpc;
+    if( grpc->sock.fd>=0 ) grpc->defer_reset = 1;
+    grpc->sock.backoff_until = 0;
+    grpc->sock.backoff_iter  = 0;
+    ctx->sleep_check_ns      = 0;
+    ctx->halt_signing        = 0;
+    ctx->next_step_deadline  = 0L; /* the socket was closed outside a step: step now */
     fd_keyswitch_state( ctx->keyswitch, FD_KEYSWITCH_STATE_COMPLETED );
   }
 
@@ -157,27 +214,26 @@ fd_bundle_tile_housekeeping( fd_bundle_tile_t * ctx ) {
 }
 
 static void
-fd_bundle_tile_publish_block_engine_update(
-    fd_bundle_tile_t *  ctx,
-    fd_stem_context_t * stem
-) {
+fd_bundle_tile_publish_block_engine_update( fd_bundle_tile_t *  ctx,
+                                            fd_stem_context_t * stem ) {
   fd_bundle_block_engine_update_t * update =
       fd_chunk_to_laddr( ctx->plugin_out.mem, ctx->plugin_out.chunk );
   memset( update, 0, sizeof(fd_bundle_block_engine_update_t) );
 
-  strncpy( update->name, "jito", sizeof(update->name) );
+  fd_bundle_grpc_t const * grpc = &ctx->jito->grpc;
+  fd_cstr_ncpy( update->name, "jito", sizeof(update->name) );
 
   FD_TEST( fd_cstr_printf_check( update->url, sizeof(update->url), NULL,
                                 "%s://%.*s:%u",
-                                ctx->is_ssl ? "https" : "http",
-                                (int)ctx->server_fqdn_len,
-                                ctx->server_fqdn,
-                                ctx->server_tcp_port ) );
+                                grpc->is_ssl ? "https" : "http",
+                                (int)grpc->sock.server_fqdn_len,
+                                grpc->sock.server_fqdn,
+                                grpc->sock.server_tcp_port ) );
 
   /* Format IPv4 string */
   snprintf( update->ip_cstr, sizeof(update->ip_cstr),
             FD_IP4_ADDR_FMT,
-            FD_IP4_ADDR_FMT_ARGS( ctx->server_ip4_addr ) );
+            FD_IP4_ADDR_FMT_ARGS( grpc->sock.server_ip4_addr ) );
 
   ulong tspub = (ulong)fd_frag_meta_ts_comp( fd_bundle_now( ctx ) );
   fd_stem_publish(
@@ -253,16 +309,22 @@ before_credit( fd_bundle_tile_t *  ctx,
   }
 
   if( FD_UNLIKELY( ctx->halt_signing || ctx->sleep_mode ) ) {
-    if( ctx->sleep_mode && ctx->tcp_sock>=0 ) {
-      fd_bundle_client_reset( ctx );
+    fd_bundle_sock_t * sock = &ctx->jito->grpc.sock;
+    if( ctx->sleep_mode && (sock->fd>=0 || sock->dns_req_id || sock->resolved) ) {
+      fd_bundle_client_reset( ctx->jito );
       /* Override backoff so we don't treat this as an error */
-      ctx->backoff_until = 0;
-      ctx->backoff_iter  = 0;
+      sock->backoff_until = 0;
+      sock->backoff_iter  = 0;
     }
     /* The socket is closed so any wake (even one that raced the close)
-       is stale: drain it or the stem never parks, and rearm so the next
-       connection can wake us. */
+       is stale: drain it (including any late DNS replies on the shared
+       level-triggered UDP socket) or the stem never parks, and rearm
+       so the next connection can wake us. */
     if( FD_UNLIKELY( fd_fseq_query( ctx->waker_fseq )==1UL ) ) {
+      fd_adns_result_t res[1];
+      while( fd_adns_advance( ctx->adns, fd_bundle_now( ctx ), res ) ) {
+        ctx->dns_inflight--;
+      }
       fd_fseq_update( ctx->waker_fseq, 0UL );
       fd_waker_client_rearm( ctx->waker_client_idx );
     }
@@ -274,12 +336,15 @@ before_credit( fd_bundle_tile_t *  ctx,
   if( FD_UNLIKELY( fired || now>=ctx->next_step_deadline ) ) {
     if( FD_LIKELY( fired ) ) fd_fseq_update( ctx->waker_fseq, 0UL );
     int busy = 0;
-    fd_bundle_client_step( ctx, &busy );
+    fd_bundle_tile_step( ctx, &busy );
+    /* Drain any late duplicate DNS reply on the shared level-triggered
+       UDP socket if an epoll wake produced no client work. */
+    if( FD_UNLIKELY( fired && !busy && !ctx->dns_inflight ) ) fd_bundle_tile_poll_dns( ctx, &busy );
     if( FD_LIKELY( fired ) ) fd_waker_client_rearm( ctx->waker_client_idx );
     *charge_busy = busy;
     /* A step that made progress may have more buffered work: re-step
        immediately. */
-    ctx->next_step_deadline = busy ? 0L : fd_bundle_client_next_deadline( ctx, fd_bundle_now( ctx ) );
+    ctx->next_step_deadline = busy ? 0L : fd_bundle_tile_next_deadline( ctx, fd_bundle_now( ctx ) );
   }
 }
 
@@ -330,8 +395,9 @@ fd_bundle_tls_keylog( void const * handshake,
                       uint         encryption_level ) {
   fd_tlsrec_conn_t const * tls_conn = (fd_tlsrec_conn_t const *)(
       (ulong)handshake - offsetof(fd_tlsrec_conn_t, hs) );
-  fd_bundle_tile_t * ctx = (fd_bundle_tile_t *)(
-      (ulong)tls_conn - offsetof(fd_bundle_tile_t, tls_conn) );
+  fd_bundle_grpc_t const * grpc = (fd_bundle_grpc_t const *)(
+      (ulong)tls_conn - offsetof(fd_bundle_grpc_t, tls_conn) );
+  fd_bundle_tile_t * ctx = grpc->ctx;
   fd_tls_estate_t const * hs = handshake;
 
   char const * client_label;
@@ -359,77 +425,84 @@ fd_bundle_tls_keylog( void const * handshake,
 
 #ifndef FD_TILE_TEST
 static void
-fd_bundle_tile_parse_endpoint( fd_bundle_tile_t *     ctx,
-                               fd_topo_tile_t const * tile ) {
+fd_bundle_tile_init_grpc_endpoint( fd_bundle_tile_t * ctx,
+                                   fd_bundle_grpc_t * grpc,
+                                   void *             grpc_mem,
+                                   char const *       url_cstr,
+                                   ulong              url_len,
+                                   char const *       sni_cstr,
+                                   ulong              sni_len,
+                                   char const *       name ) {
+  grpc->ctx             = ctx;
+  grpc->grpc_client_mem = grpc_mem;
+  grpc->sock.fd         = -1;
+
   fd_url_t url[1];
   _Bool is_ssl = 0;
-  if( FD_UNLIKELY( fd_url_parse_endpoint( url,
-                                          tile->bundle.url,
-                                          tile->bundle.url_len,
-                                          &ctx->server_tcp_port,
-                                          &is_ssl,
-                                          "[tiles.bundle.url]" ) ) ) {
-    FD_LOG_ERR(( "Could not parse [tiles.bundle.url]" ));
+  if( FD_UNLIKELY( fd_url_parse_endpoint( url, url_cstr, url_len, &grpc->sock.server_tcp_port, &is_ssl, name ) ) ) {
+    FD_LOG_ERR(( "Could not parse %s", name ));
   }
   if( FD_UNLIKELY( url->host_len>=FD_FQDN_BUF_MAX ) ) {
     FD_LOG_CRIT(( "Invalid url->host_len" )); /* unreachable */
   }
-  fd_cstr_fini( fd_cstr_append_text( fd_cstr_init( ctx->server_fqdn ), url->host, url->host_len ) );
-  ctx->server_fqdn_len = url->host_len;
+  fd_cstr_fini( fd_cstr_append_text( fd_cstr_init( grpc->sock.server_fqdn ), url->host, url->host_len ) );
+  grpc->sock.server_fqdn_len = url->host_len;
 
-  if( FD_UNLIKELY( tile->bundle.sni_len ) ) {
-    fd_cstr_fini( fd_cstr_append_text( fd_cstr_init( ctx->server_sni ), tile->bundle.sni, tile->bundle.sni_len ) );
-    ctx->server_sni_len = tile->bundle.sni_len;
+  if( FD_UNLIKELY( sni_len ) ) {
+    fd_cstr_fini( fd_cstr_append_text( fd_cstr_init( grpc->server_sni ), sni_cstr, sni_len ) );
+    grpc->server_sni_len = sni_len;
   } else {
-    fd_cstr_fini( fd_cstr_append_text( fd_cstr_init( ctx->server_sni ), url->host, url->host_len ) );
-    ctx->server_sni_len = url->host_len;
+    fd_cstr_fini( fd_cstr_append_text( fd_cstr_init( grpc->server_sni ), url->host, url->host_len ) );
+    grpc->server_sni_len = url->host_len;
   }
 
-  if( FD_UNLIKELY( ctx->server_sni_len>=sizeof(ctx->tls->server_name) ) ) {
+  if( FD_UNLIKELY( grpc->server_sni_len>=sizeof(grpc->tls->server_name) ) ) {
     FD_LOG_ERR(( "Server name is %lu bytes, longer than the %lu byte maximum: "
-                 "check [tiles.bundle.url] and [tiles.bundle.tls_domain_name]",
-                 ctx->server_sni_len, sizeof(ctx->tls->server_name)-1UL ));
+                 "check %s and [tiles.bundle.tls_domain_name]",
+                 grpc->server_sni_len, sizeof(grpc->tls->server_name)-1UL, name ));
   }
 
-  ctx->is_ssl = !!is_ssl;
+  grpc->is_ssl = !!is_ssl;
 }
 
+static void
+fd_bundle_tile_init_grpc_tls( fd_bundle_tile_t * ctx,
+                              fd_bundle_grpc_t * grpc,
+                              int                tls_cert_verify ) {
+  if( FD_UNLIKELY( !grpc->is_ssl ) ) return;
+  static uchar const alpn[] = { 2, 'h', '2' };
+  fd_tls_t * tls = fd_tls_join( fd_tls_new( grpc->tls ) );
+  tls->rng = ctx->tls_rng;
+  if( FD_LIKELY( ctx->keylog_fd>=0 ) ) tls->secrets_fn = fd_bundle_tls_keylog;
+  fd_memcpy( tls->alpn, alpn, sizeof(alpn) );
+  tls->alpn_sz = sizeof(alpn);
+  fd_memcpy( tls->server_name, grpc->server_sni, grpc->server_sni_len );
+  tls->server_name[ grpc->server_sni_len ] = '\0';
+  tls->server_name_len = (ushort)grpc->server_sni_len;
+  if( FD_LIKELY( tls_cert_verify ) ) tls->ca_store = ctx->ca_store;
+}
 
 static void
 fd_bundle_tile_init_tls( fd_bundle_tile_t *     ctx,
                          fd_topo_tile_t const * tile ) {
-  /* Initialize native TLS */
-  fd_tls_t * tls = fd_tls_join( fd_tls_new( ctx->tls ) );
-
   uchar rng_key[ FD_CHACHA_KEY_SZ ];
   if( FD_UNLIKELY( !fd_rng_secure( rng_key, sizeof(rng_key) ) ) ) FD_LOG_CRIT(( "fd_rng_secure failed" ));
   fd_chacha_rng_init( ctx->tls_rng, rng_key, FD_CHACHA_RNG_ALGO_CHACHA8 );
   fd_memzero_explicit( rng_key, sizeof(rng_key) );
-  tls->rng = ctx->tls_rng;
-  if( FD_LIKELY( ctx->keylog_fd>=0 ) ) tls->secrets_fn = fd_bundle_tls_keylog;
 
-  /* ALPN: h2 */
-  static uchar const alpn[] = { 2, 'h', '2' };
-  fd_memcpy( tls->alpn, alpn, sizeof(alpn) );
-  tls->alpn_sz = sizeof(alpn);
-
-  if( FD_UNLIKELY( !ctx->is_ssl ) ) return; /* plaintext, nothing to verify */
-
-  if( FD_UNLIKELY( !tile->bundle.tls_cert_verify ) ) {
-    FD_LOG_WARNING(( "[tiles.bundle.tls_cert_verify] is disabled.  The block engine "
-                     "certificate will not be verified.  This is insecure." ));
-    return;
+  if( FD_LIKELY( ctx->jito->grpc.is_ssl ) ) {
+    if( FD_UNLIKELY( !tile->bundle.tls_cert_verify ) ) {
+      FD_LOG_WARNING(( "[tiles.bundle.tls_cert_verify] is disabled.  The block engine "
+                       "certificate will not be verified.  This is insecure." ));
+    } else if( FD_UNLIKELY( fd_x509_ca_store_load_system( ctx->ca_store )<0L ) ) {
+      FD_LOG_ERR(( "No CA certificate bundle found, cannot verify the block engine "
+                   "certificate.  Install the system CA certificates, or set "
+                   "`[tiles.bundle] tls_cert_verify = false` to disable verification "
+                   "(insecure)." ));
+    }
   }
 
-  /* Load system CA certificates */
-  if( FD_UNLIKELY( fd_x509_ca_store_load_system( ctx->ca_store )<0L ) ) {
-    FD_LOG_ERR(( "No CA certificate bundle found, cannot verify the block engine "
-                 "certificate.  Install the system CA certificates, or set "
-                 "`[tiles.bundle] tls_cert_verify = false` to disable verification "
-                 "(insecure)." ));
-  }
-
-  tls->ca_store = ctx->ca_store;
+  fd_bundle_tile_init_grpc_tls( ctx, &ctx->jito->grpc, !!tile->bundle.tls_cert_verify );
 }
 
 static void
@@ -438,22 +511,25 @@ privileged_init( fd_topo_t const *      topo,
   void * scratch = fd_topo_obj_laddr( topo, tile->tile_obj_id );
 
   FD_SCRATCH_ALLOC_INIT( l, scratch );
-  fd_bundle_tile_t * ctx         = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_bundle_tile_t), sizeof(fd_bundle_tile_t)                        );
-  void *             grpc_mem    = FD_SCRATCH_ALLOC_APPEND( l, fd_grpc_client_align(),    fd_grpc_client_footprint( tile->bundle.buf_sz ) );
+  fd_bundle_tile_t *   ctx      = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_bundle_tile_t),   sizeof(fd_bundle_tile_t)                        );
+  fd_bundle_client_t * jito     = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_bundle_client_t), sizeof(fd_bundle_client_t)                      );
+  void *               grpc_mem = FD_SCRATCH_ALLOC_APPEND( l, fd_grpc_client_align(),      fd_grpc_client_footprint( tile->bundle.buf_sz ) );
+  void *               adns_mem = FD_SCRATCH_ALLOC_APPEND( l, fd_adns_align(),             fd_adns_footprint( FD_BUNDLE_DNS_REQ_MAX )      );
 
   ulong scratch_top = FD_SCRATCH_ALLOC_FINI( l, scratch_align() );
   if( FD_UNLIKELY( scratch_top > (ulong)scratch + scratch_footprint( tile ) ) )
     FD_LOG_ERR(( "scratch overflow %lu %lu %lu", scratch_top - (ulong)scratch - scratch_footprint( tile ), scratch_top, (ulong)scratch + scratch_footprint( tile ) ));
 
-  memset( ctx, 0, sizeof(fd_bundle_tile_t) );
-  ctx->grpc_client_mem  = grpc_mem;
+  memset( ctx,  0, sizeof(fd_bundle_tile_t)   );
+  memset( jito, 0, sizeof(fd_bundle_client_t) );
+  ctx->jito             = jito;
+  ctx->adns_mem         = adns_mem;
   ctx->grpc_buf_max     = tile->bundle.buf_sz;
-  ctx->tcp_sock         = -1;
   ctx->waker_client_idx = tile->waker_client_idx;
 
-  fd_bundle_auther_init( &ctx->auther );
   uchar const * public_key = fd_keyload_load( tile->bundle.identity_key_path, 1 /* public key only */ );
-  fd_memcpy( ctx->auther.pubkey, public_key, 32UL );
+  fd_memcpy( ctx->identity_pubkey, public_key, 32UL );
+  fd_bundle_auther_init( &ctx->jito->auther );
 
   ctx->keylog_fd = -1;
 
@@ -464,7 +540,10 @@ privileged_init( fd_topo_t const *      topo,
     }
   }
 
-  fd_bundle_tile_parse_endpoint( ctx, tile );
+  fd_bundle_tile_init_grpc_endpoint( ctx, &ctx->jito->grpc, grpc_mem,
+                                     tile->bundle.url, tile->bundle.url_len,
+                                     tile->bundle.sni, tile->bundle.sni_len,
+                                     "[tiles.bundle.url]" );
 
   /* Initialize native TLS before seccomp (reads CA certs from disk) */
   fd_bundle_tile_init_tls( ctx, tile );
@@ -548,6 +627,9 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->waker_fseq = fd_fseq_join( fd_topo_obj_laddr( topo, tile->waker_fseq_obj_id ) );
   FD_TEST( ctx->waker_fseq );
 
+  ctx->adns = fd_adns_join( fd_adns_new( ctx->adns_mem, FD_BUNDLE_DNS_REQ_MAX, FD_WAKER_INNER_FD( ctx->waker_client_idx ) ) );
+  FD_TEST( ctx->adns );
+
   ulong verify_out_idx = fd_topo_find_tile_out_link( topo, tile, "bundle_verif", tile->kind_id );
   if( FD_UNLIKELY( verify_out_idx==ULONG_MAX ) ) FD_LOG_ERR(( "Missing bundle_verif link" ));
   ctx->verify_out = bundle_out_link( topo, &topo->links[ tile->out_link_id[ verify_out_idx ] ], verify_out_idx );
@@ -597,13 +679,15 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->halt_signing     = 0;
   if( !has_replay_in ) memset( &ctx->replay_in, 0, sizeof(ctx->replay_in) );
 
-  ctx->grpc_client = fd_grpc_client_new( ctx->grpc_client_mem, &fd_bundle_client_grpc_callbacks, ctx->grpc_metrics, ctx, ctx->grpc_buf_max, ctx->map_seed );
-  if( FD_UNLIKELY( !ctx->grpc_client ) ) {
+  fd_bundle_grpc_t * jito_grpc = &ctx->jito->grpc;
+  jito_grpc->grpc_client = fd_grpc_client_new( jito_grpc->grpc_client_mem, &fd_bundle_client_grpc_callbacks,
+                                               jito_grpc->grpc_metrics, ctx->jito, ctx->grpc_buf_max, ctx->map_seed );
+  if( FD_UNLIKELY( !jito_grpc->grpc_client ) ) {
     FD_LOG_CRIT(( "fd_grpc_client_new failed" )); /* unreachable */
   }
-  fd_grpc_client_set_version( ctx->grpc_client, fd_version_cstr, strlen( fd_version_cstr ) );
-  fd_grpc_client_set_authority( ctx->grpc_client, ctx->server_sni, ctx->server_sni_len, ctx->server_tcp_port );
-  fd_grpc_client_set_https( ctx->grpc_client, ctx->is_ssl );
+  fd_grpc_client_set_version( jito_grpc->grpc_client, fd_version_cstr, strlen( fd_version_cstr ) );
+  fd_grpc_client_set_authority( jito_grpc->grpc_client, jito_grpc->server_sni, jito_grpc->server_sni_len, jito_grpc->sock.server_tcp_port );
+  fd_grpc_client_set_https( jito_grpc->grpc_client, jito_grpc->is_ssl );
 
   fd_histf_new( ctx->metrics.msg_rx_delay,
       FD_MHIST_MIN( BUNDLE, MESSAGE_RX_DELAY_NANOS ),

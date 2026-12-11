@@ -12,8 +12,10 @@
 #include "fd_io_readline.h"
 
 int
-fd_get_resolv_conf( fd_resolvconf_t * conf ) {
-  int nns = 0;
+fd_get_resolv_conf( fd_resolvconf_t * conf,
+                    int               ns_family ) {
+  int nns      = 0;
+  int saw_ipv6 = 0;
 
   conf->ndots = 1;
   conf->timeout = 5;
@@ -69,14 +71,16 @@ fd_get_resolv_conf( fd_resolvconf_t * conf ) {
       for( p=line+11; isspace(*p); p++ );
       for( z=p; *z && !isspace(*z); z++ );
       *z=0;
-      if( fd_lookup_ipliteral( conf->ns+nns, p, AF_UNSPEC ) > 0 )
-        nns++;
+      int rc = fd_lookup_ipliteral( conf->ns+nns, p, ns_family );
+      if( rc>0 ) nns++;
+      else if( ns_family==AF_INET && rc==FD_EAI_NODATA ) saw_ipv6 = 1;
       continue;
     }
   }
 
 no_resolv_conf:
   if( !nns ) {
+    if( FD_UNLIKELY( saw_ipv6 ) ) FD_LOG_WARNING(( "IPv6 nameservers in /etc/resolv.conf are unsupported; trying 127.0.0.1" ));
     fd_lookup_ipliteral( conf->ns, "127.0.0.1", AF_UNSPEC );
     nns = 1;
   }

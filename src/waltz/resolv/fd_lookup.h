@@ -52,7 +52,8 @@ fd_lookup_ipliteral( struct address buf[ static 1 ],
                      int            family );
 
 __attribute__((__visibility__("hidden"))) int
-fd_get_resolv_conf( fd_resolvconf_t * );
+fd_get_resolv_conf( fd_resolvconf_t * conf,
+                    int               ns_family );
 
 __attribute__((__visibility__("hidden"))) int
 fd_res_msend_rc( int,

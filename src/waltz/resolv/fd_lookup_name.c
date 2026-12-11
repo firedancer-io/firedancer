@@ -218,7 +218,7 @@ name_from_dns_search( struct address buf[ static MAXADDRS ],
   fd_resolvconf_t conf;
   size_t l;
 
-  if( fd_get_resolv_conf( &conf ) < 0 ) return -1;
+  if( fd_get_resolv_conf( &conf, AF_UNSPEC ) < 0 ) return -1;
 
   /* Count dots, suppress search when >=ndots or name ends in
    * a dot, which is an explicit request for global scope. */
@@ -306,21 +306,13 @@ fd_dns_nameservers( uint * addrs,
                     uint * opt_timeout,
                     uint * opt_attempts ) {
   fd_resolvconf_t conf;
-  if( FD_UNLIKELY( fd_get_resolv_conf( &conf )<0 ) ) return FD_EAI_SYSTEM;
+  if( FD_UNLIKELY( fd_get_resolv_conf( &conf, AF_INET )<0 ) ) return FD_EAI_SYSTEM;
   if( FD_LIKELY( opt_timeout  ) ) *opt_timeout  = conf.timeout;
   if( FD_LIKELY( opt_attempts ) ) *opt_attempts = conf.attempts;
 
-  ulong out = 0UL;
-  for( uint i=0U; i<conf.nns && out<addr_max; i++ ) {
-    if( FD_UNLIKELY( conf.ns[ i ].family!=AF_INET ) ) continue; /* v6 nameservers unsupported */
-    addrs[ out++ ] = FD_LOAD( uint, conf.ns[ i ].addr );
-  }
-  /* v6-only resolv.conf: same 127.0.0.1 fallback as no nameservers */
-  if( FD_UNLIKELY( !out && addr_max ) ) {
-    if( FD_UNLIKELY( conf.nns ) ) FD_LOG_WARNING(( "IPv6 nameservers in /etc/resolv.conf are unsupported; trying 127.0.0.1" ));
-    addrs[ out++ ] = fd_uint_bswap( INADDR_LOOPBACK );
-  }
-  return (int)out;
+  ulong cnt = fd_ulong_min( conf.nns, addr_max );
+  for( ulong i=0UL; i<cnt; i++ ) addrs[ i ] = FD_LOAD( uint, conf.ns[ i ].addr );
+  return (int)cnt;
 }
 
 static const struct policy {
