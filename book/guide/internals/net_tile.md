@@ -3,18 +3,42 @@
 At a high level, a net tile acts as a translation layer between the
 Internet (IPv4) and the Firedancer messaging subsystem ("tango").
 
-Currently, all versions of Firedancer use the Linux AF_XDP APIs, which
-bypass most of the Linux network stack.  AF_XDP bypasses large parts of
-the kernel's routing code, avoids expensive context switches, and most
-notably offloads (most) data copies to network hardware (often called
-"zero copy" I/O).
+A net tile consists of a simple event loop that passes incoming packets
+down to app tiles, and routes outgoing packets to the right network
+interface.  With the default `[layout.mode]` ("performance"), a net
+tile never sleeps (busy polling).
 
-A net tile never sleeps (busy polling).  It consists of a simple event
-loop that passes incoming packets down to app tiles, and routes outgoing
-packets to the right network interface.  Internally, it wakes up the
-kernel ~20k times a second to do batches of RX and TX.
+## Network providers
 
-### Terminology
+The `[net.provider]` option selects how net tiles send and receive
+packets:
+
+- `xdp`: Linux AF_XDP sockets.  AF_XDP bypasses large parts of the
+  kernel's networking and routing code, avoids expensive context
+  switches, and with zero copy I/O lets the NIC write packets directly
+  into memory shared with Firedancer.
+- `socket`: UDP sockets for RX and a raw IPv4 socket for TX, using
+  regular system calls.  Slower, and provided as a fallback for hosts
+  that do not support XDP.
+- `mlx5`: A userspace data path for Mellanox ConnectX-4 and newer NICs.
+  Linux creates the NIC queues, but the net tile posts work requests
+  and polls completions through the mapped queues directly.
+- `iavf`: A userspace data path for Intel ice and i40e based NICs.
+  Requires SR-IOV and an IOMMU.
+- `auto` (default): Picks a provider based on what the system supports.
+
+Unless noted otherwise, the rest of this page describes the `xdp`
+provider.  It wakes up the kernel with `sendto()` calls to flush
+batches of TX (see `fd_net_flusher_t` in
+`src/disco/net/xdp/fd_xdp_tile.c`), and with `recvmsg()` calls when the
+kernel requests an RX wakeup.  If preferred busy polling is enabled,
+`sendto()` drives both RX and TX processing in the kernel.
+
+In the experimental "efficient" `[layout.mode]`, an idle `xdp` net tile
+may park instead of busy polling, unless preferred busy polling is
+enabled.
+
+## Terminology
 
 - NIC: "Network interface"
 - XDP: "eXpress Data Path", a family of Linux APIs
@@ -79,9 +103,44 @@ Linux has some undocumented problems with ethtool offloads like GRO and
 UDP segmentation.  Those speed up regular sockets I/O, so are often
 enabled by default, but cause packet corruption in XDP sockets.
 
-The NIC is configured to steer all Firedancer traffic to a single queue
-per net tile.  This is because one XDP socket is required per NIC
-channel.  Multiple XDP sockets per net tile does not scale well.
+Each NIC queue that Firedancer receives on needs its own XDP socket, and
+multiple XDP sockets per net tile do not scale well.  So, each net tile
+binds one XDP socket to one NIC queue.
+
+Queues are numbered per network device.  Let N be the number of net
+tiles per device.  Without native bonding, all net tiles share one
+device, so N is `[layout.net_tile_count]`, and net tile `i` uses queue
+`i`.  With `[net.xdp.native_bond]`, the net tiles are split evenly
+across the bond members, so N is `[layout.net_tile_count]` divided by
+the number of members, and queue numbering restarts at 0 for each
+member.  For example, with 4 net tiles and 2 bond members, `net:0` and
+`net:1` use queues 0 and 1 of the first member, and `net:2` and `net:3`
+use queues 0 and 1 of the second member.
+
+The `ethtool-channels` stage steers incoming traffic to those queues
+according to `[net.xdp.rss_queue_mode]`.  For a bond interface, it
+configures each bond member separately:
+
+- "simple": The channel count is set to N, so all incoming traffic,
+  including traffic not meant for Firedancer, lands on net tile
+  queues.  The stage resets the RSS indirection table to its default,
+  includes UDP ports in the UDP/IPv4 RSS hash, and removes all ntuple
+  rules.  The XDP program passes packets not meant for Firedancer on to
+  the kernel.
+- "dedicated": The channel count is set to the maximum.  The RSS
+  indirection table excludes queues `[0,N)`, so regular traffic spreads
+  over the remaining queues, which have no XDP sockets.  ntuple rules
+  then steer Firedancer's UDP destination ports to queues `[0,N)`.
+  With N>1, the rules are split into a power of two number of groups by
+  the lowest bits of the IPv4 source address, and the groups are
+  assigned to the queues round-robin.  If GRE listening is enabled, all
+  GRE packets go to queue 0.
+- "auto" (default): Tries "dedicated", and falls back to "simple" if
+  the NIC does not accept the configuration.  Exception: if GRE
+  listening is enabled and the NIC driver is not `mlx5_core`,
+  Firedancer selects "simple" before the configure stage runs, so
+  "dedicated" is never attempted (see `xdp_rss_queue_mode_check` in
+  `src/app/shared/fd_auto_net.c`).
 
 In the future, the net tile may also reconfigure /sys/class/net params
 such as `gro_flush_timeout` and `napi_defer_hard_irqs`.  Those change
@@ -130,21 +189,27 @@ recommended.
 RX links are inherently unreliable (don't backpressure).  Each app tile
 *should* be able to sift through packets at line rate.
 
-The RX topology is created by the `fd_net_tile_topo` API.
+The RX topology is created by `fd_topos_net_rx_link` and
+`fd_topos_net_shred_rx_link` in `src/disco/net/fd_net_tile_topo.c`.
 
-For each combination of (net tile, app tile kind) there is one RX mcache.
+For most app tile kinds, there is one RX mcache for each combination of
+(net tile, app tile kind).  Multiple app tiles of the same kind each
+read from the same RX mcache, but "take turns" picking out packets based
+on a load balancing policy.
 
-Multiple app tiles of the same kind will each read from the same RX
-mcache but "take turns" picking out packets based on a load balancing
-policy.
+Shred tiles are the exception: each net tile has one RX mcache per shred
+tile.  The net tile steers each shred to the shred tile that owns its
+FEC set (see `fd_net_shred_steer`).
 
-So, if there are 2 net tiles, 3 quic tiles, and 1 shred tile, the
+So, if there are 2 net tiles, 3 quic tiles, and 2 shred tiles, the
 following RX links exist.
 
 - `net:0` → `quic`
-- `net:0` → `shred`
+- `net:0` → `shred:0`
+- `net:0` → `shred:1`
 - `net:1` → `quic`
-- `net:1` → `shred`
+- `net:1` → `shred:0`
+- `net:1` → `shred:1`
 
 There is one UMEM dcache object per net tile.  All RX mcaches of each
 net tile share that same dcache.
@@ -298,7 +363,8 @@ https://docs.kernel.org/networking/napi.html
 
 ### mcache ring (RX)
 
-There is one mcache ring per downstream tile interested in traffic.
+There is one mcache ring per downstream tile kind interested in traffic
+(per shred tile for shred traffic, see [RX Links](#rx-links)).
 
 The number of UMEM buffers in 'MCACHE' state is equal to the depths of
 all mcache RX rings.  The `chunk` field of each mcache slot/line points
@@ -322,9 +388,9 @@ For incoming packets, a frag_meta is interpreted as follows.
 | `sig`    | `u64` | Compressed `netmux_sig` fields        |
 | `chunk`  | `u32` | wksp offset right shifted by 6 bits   |
 | `sz`     | `u16` | Packet size including Ethernet header |
-| `ctl`    | `u16` | Low 6 bits of wksp offset             |
-| `tsorig` | `u32` | Unused                                |
-| `tspub`  | `u32` | Unused                                |
+| `ctl`    | `u16` | Byte offset from the chunk address    |
+| `tsorig` | `u32` | Unused (zero)                         |
+| `tspub`  | `u32` | Publish timestamp (compressed ticks)  |
 
 Given the workspace base address (see `fd_wksp.h`) of the UMEM, the
 absolute address of a packet is reconstructed as follows:
@@ -347,7 +413,9 @@ Most other tiles also don't use the `ctl` field.
 
 The XDP API does not have alignment guarantees for received packets, so
 the net tile just reuses the `ctl` field to encode the low bits of the
-packet offset (a value in range `[0,63]`).
+packet offset (usually a value in range `[0,63]`).  When the net tile
+strips a VLAN tag or a GRE header in place, it adds the stripped size to
+`ctl`, so the value can exceed 63.
 
 :::
 
@@ -387,7 +455,16 @@ transitions across ring buffers / FIFO queues.
 
 App tiles instruct net tiles to send packets via mcache TX rings.
 All net tiles listen for new outgoing packets on all TX mcaches, taking
-turns according to the packet's load balancing hash.
+turns according to the packet's load balancing hash (see
+`fd_net_tx_select`).  Packets routed via loopback are always sent by
+`net:0`, because only `net:0` has an XDP socket on the loopback device.
+Most packets that userland routing cannot handle (e.g. no route, an
+unsupported route type, a route out of a non-XDP interface, or an
+unresolved neighbor) are sent through a regular socket and routed by
+the kernel (the TX "slow path", see the `PktTxSlowPath*` metrics).
+GRE routes are an exception: packets are dropped if the GRE interface
+lacks a source or endpoint address, or if the outer route goes through
+GRE or loopback (see the `PktTxDropped` metric, reason `GreNoRoute`).
 
 The frag_meta of these rings is interpreted as follows:
 
@@ -405,11 +482,17 @@ Packet data is 64 byte aligned.
 
 The sig field consists of the following subfields.
 
-| Bits      | Type  | Description                      |
-|-----------|-------|----------------------------------|
-| `[0,32)`  | `u32` | IPv4 dest address (big endian)   |
-| `[40,44)` | `u4`  | Compressed offset of UDP payload |
-| `[44,64)` | `u20` | Load balancing hash              |
+| Bits      | Type  | Description                           |
+|-----------|-------|---------------------------------------|
+| `[0,32)`  | `u32` | IPv4 dest address (big endian)        |
+| `[32,40)` | `u8`  | Protocol index (`DST_PROTO_OUTGOING`) |
+| `[40,44)` | `u4`  | Compressed offset of UDP payload      |
+| `[44,64)` | `u20` | Load balancing hash                   |
+
+The load balancing hash is computed from hash inputs supplied by the
+producer, usually the destination IP address and port.  Some producers
+pass other values: QUIC passes port 0, and pktgen passes 0 for both the
+IP address and the port.
 
 ### FREE, TX rings
 
@@ -442,7 +525,8 @@ and simplicity, a second XDP socket is used.
 Alternatively, the net tile could have sent such traffic out to the
 public gateway, in hopes that the traffic gets mirrored back.
 
-But for now, Firedancer also binds XDP to loopback. This is a small performance hit for other traffic, but otherwise won't interfere.
+But for now, Firedancer also binds XDP to loopback.  This is a small
+performance hit for other traffic, but otherwise won't interfere.
 
 The loopback device only supports XDP in SKB mode.
 
@@ -450,12 +534,12 @@ The loopback device only supports XDP in SKB mode.
 
 ### `firedancer-dev pktgen`
 
-The `firedancerd-dev pktgen` command floods an Ethernet neighbor with
+The `firedancer-dev pktgen` command floods an Ethernet neighbor with
 small packets.  The purpose of this tool is to benchmark the TX path of
 the net tile.
 
-`firedancer-dev pktgen` runs a single net tile and a special pktgen tile
-generating TX load.
+`firedancer-dev pktgen` runs `[layout.net_tile_count]` net tiles and a
+special pktgen tile generating TX load.
 
 The packet size can be changed with `--pkt-sz <bytes>`, which sets the
 size of the L3 header + payload.  It defaults to 46 (a minimum size
@@ -487,8 +571,8 @@ Linux network device name like `eth0`.
 
 ## Considerations
 
-These are the main known considerations and limitations of the
-Firedancer v0.4 net tile. This list is likely to become out of date.
+These are the main known considerations and limitations of the `xdp`
+net tile.  This list is likely to become out of date.
 
 - Firedancer does not support IPv6
   - It would be a trivial exercise to add IPv6 support
@@ -499,9 +583,15 @@ Firedancer v0.4 net tile. This list is likely to become out of date.
     (1280 on IPv6 vs 1500 on IPv4), mandatory UDP checksums, and
     longer addresses requiring a more complex route table lookup routine
 - The net tile supports only one external network interface
-  (in addition to loopback)
+  (in addition to loopback).  An 802.3ad bond counts as one interface:
+  with `[net.xdp.native_bond]`, XDP is installed on each bond member.
 - Firedancer cannot share a network interface with other AF_XDP apps
-- The net tile only supports simple route tables, see [Netlink](./netlink.md).
+- The net tile only supports simple route tables, see
+  [Netlink](./netlink.md).  Route lookups only consult the `local` and
+  `main` tables.  Policy routing (`ip rule`) and additional route tables
+  are not supported: a route in `main` (e.g. the default route) may be
+  used even where the kernel's policy rules would choose a different
+  route.
 - Running Firedancer is believed to cause a performance detriment to
   apps using Linux networking on the shared interfaces
 - The number of RX mcaches is `O(n*m)` where n is the number of net

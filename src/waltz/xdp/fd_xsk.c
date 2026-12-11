@@ -271,7 +271,7 @@ fd_xsk_init( fd_xsk_t *              xsk,
     FD_LOG_WARNING(( "NULL umem_addr" ));
     return NULL;
   }
-  if( FD_UNLIKELY( !fd_ulong_is_aligned( (ulong)params->umem_addr, 4096UL ) ) ) {
+  if( FD_UNLIKELY( !fd_ulong_is_aligned( (ulong)params->umem_addr, FD_XSK_UMEM_ALIGN ) ) ) {
     FD_LOG_WARNING(( "misaligned params->umem_addr" ));
     return NULL;
   }
