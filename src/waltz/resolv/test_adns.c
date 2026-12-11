@@ -171,7 +171,7 @@ test_answer_parse( void ) {
 static void
 test_network_completion( void ) {
   /* Mock nameserver */
-  int ns_fd = socket( AF_INET, SOCK_DGRAM|SOCK_CLOEXEC, 0 );
+  int ns_fd = socket( AF_INET, SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0 );
   FD_TEST( ns_fd>=0 );
   struct sockaddr_in ns_sa = { .sin_family = AF_INET, .sin_addr = { .s_addr = FD_IP4_ADDR( 127, 0, 0, 1 ) } };
   FD_TEST( !bind( ns_fd, fd_type_pun( &ns_sa ), sizeof(ns_sa) ) );
@@ -179,10 +179,21 @@ test_network_completion( void ) {
   FD_TEST( !getsockname( ns_fd, fd_type_pun( &ns_sa ), &ns_sa_len ) );
   fd_adns_ns_port = fd_ushort_bswap( ns_sa.sin_port );
 
-  /* Point the client at it.  attempts:1 exercises the EDNS0 fallback
-     restoring a send after the only attempt was consumed. */
+  int refused_fd = socket( AF_INET, SOCK_DGRAM|SOCK_CLOEXEC, 0 );
+  FD_TEST( refused_fd>=0 );
+  ns_sa.sin_addr.s_addr = FD_IP4_ADDR( 127, 0, 0, 2 );
+  FD_TEST( !bind( refused_fd, fd_type_pun( &ns_sa ), sizeof(ns_sa) ) );
+
+  /* IPv6 entries must not consume any of the three server slots.
+     The broadcast send fails, 127.0.0.2 refuses, and 127.0.0.1 answers.
+     attempts:1 exercises EDNS0 fallback on the last attempt. */
   FD_TEST( 0==close( fd_etc_resolv_conf_fd ) );
-  fd_etc_resolv_conf_fd = memfd_with( "nameserver 127.0.0.1\noptions attempts:1\n" );
+  fd_etc_resolv_conf_fd = memfd_with( "nameserver fe80::1%lo\n"
+                                      "nameserver ::1\n"
+                                      "nameserver 127.255.255.255\n"
+                                      "nameserver 127.0.0.2\n"
+                                      "nameserver 127.0.0.1\n"
+                                      "options attempts:1\n" );
 
   fd_adns_t * adns = new_adns( 4UL );
   fd_adns_result_t res[ 1 ];
@@ -227,13 +238,20 @@ test_network_completion( void ) {
   FD_TEST( q2len==22L && query2[ 11 ]==0 ); /* plain query, no OPT */
   reply[ 3 ] = (uchar)(reply[ 3 ]&0xF0);
 
+  /* REFUSED from one server must not preempt the other's answer. */
+  query2[ 2 ] = 0x81;
+  query2[ 3 ] = 0x85;
+  FD_TEST( q2len==sendto( refused_fd, query2, (ulong)q2len, 0, fd_type_pun( &cli ), cli_len ) );
+  FD_TEST( 0==fd_adns_advance( adns, 5L, res ) );
+
   /* Valid reply: completes with the answer address */
   FD_TEST( rsz==(ulong)sendto( ns_fd, reply, rsz, 0, fd_type_pun( &cli ), cli_len ) );
-  FD_TEST( 1==fd_adns_advance( adns, 5L, res ) );
+  FD_TEST( 1==fd_adns_advance( adns, 6L, res ) );
   FD_TEST( res->req_id==42UL && !res->err && res->addr_cnt==1UL );
   FD_TEST( res->addrs[ 0 ]==FD_IP4_ADDR( 9, 9, 9, 9 ) );
 
   fd_adns_delete( fd_adns_leave( adns ) );
+  FD_TEST( 0==close( refused_fd ) );
   FD_TEST( 0==close( ns_fd ) );
   fd_adns_ns_port = 53;
 }
@@ -250,6 +268,11 @@ main( int     argc,
   test_expiry_and_requeue();
   test_backpressure();
   test_answer_parse();
+
+  /* If every send fails, the lookup should still expire normally. */
+  FD_TEST( 0==close( fd_etc_resolv_conf_fd ) );
+  fd_etc_resolv_conf_fd = memfd_with( "nameserver 127.255.255.255\n" );
+  test_expiry_and_requeue();
   test_network_completion();
 
   FD_LOG_NOTICE(( "pass" ));

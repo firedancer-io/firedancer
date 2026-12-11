@@ -11,3 +11,7 @@ publish, and auth helpers (`fd_bundle_tile_private.h`,
 
 - **Jito** (`fd_bundle_jito.c`): gRPC block-engine client for Jito
   packets, bundles, and builder fee info.
+
+Bundle DNS requires an IPv4 nameserver.  The tile reads the first three
+IPv4 nameservers from `/etc/resolv.conf` at startup.  Restart the
+validator to pick up changes.
