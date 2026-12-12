@@ -114,7 +114,7 @@ fd_ssmanifest_writer_init( fd_ssmanifest_writer_t * enc,
       int   executable;
       uchar owner[ 32UL ];
       ulong data_len;
-      fd_accdb_read_one_nocache( accdb, accdb_fork_id, ele->vote.uc, &lamports, &executable, owner, acc_data, &data_len );
+      fd_accdb_read_one_nocache( accdb, accdb_fork_id, ele->vote.uc, &lamports, &executable, owner, acc_data, &data_len, NULL );
       if( FD_UNLIKELY( !lamports ||
                        !fd_vsv_is_correct_size_owner_and_init( owner, acc_data, data_len ) ||
                        fd_vote_account_authorized_voter( acc_data, data_len, epoch_key, &ele->voter ) ) ) {

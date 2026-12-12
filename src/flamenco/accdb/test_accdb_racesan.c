@@ -559,7 +559,7 @@ fiber_nocache_exec( void * _ctx ) {
   uchar owner[ 32UL ];
   memset( owner, 0xAB, 32UL ); /* poison so a skipped owner-write is visible */
   f->nocache.result = fd_accdb_read_one_nocache( f->accdb, f->nocache.fork_id, f->nocache.pubkey,
-                                                 &lamports, &executable, owner, g_nocache_data, &data_len );
+                                                 &lamports, &executable, owner, g_nocache_data, &data_len, NULL );
   if( FD_LIKELY( f->nocache.expect_lamports ) ) {
     FD_TEST( lamports==f->nocache.expect_lamports );
     FD_TEST( data_len==f->nocache.expect_data_len );
@@ -1659,7 +1659,7 @@ test_compact_reloc_integrity( void ) {
     uchar owner[ 32UL ]; memset( owner, 0xEE, 32UL );
     ulong ro0 = fd_accdb_metrics( ctl )->read_ops;
     g_cold_data[0]=0xEE; g_cold_data[ BIG_DATA-1UL ]=0xEE;
-    fd_accdb_read_one_nocache( ctl, root, Ki, &lamports, &executable, owner, g_cold_data, &data_len );
+    fd_accdb_read_one_nocache( ctl, root, Ki, &lamports, &executable, owner, g_cold_data, &data_len, NULL );
     int hit_disk = fd_accdb_metrics( ctl )->read_ops > ro0;
 
     if( FD_LIKELY( hit_disk ) ) {
@@ -1751,7 +1751,7 @@ test_compact_batch( void ) {
     ulong lamports = 0UL; int executable = 0; ulong data_len = 0UL;
     uchar owner[ 32UL ]; memset( owner, 0xEE, 32UL );
     g_cold_data[0] = 0xEE; g_cold_data[ BATCH_REC_DATA-1UL ] = 0xEE;
-    fd_accdb_read_one_nocache( ctl, root, keys[ i ], &lamports, &executable, owner, g_cold_data, &data_len );
+    fd_accdb_read_one_nocache( ctl, root, keys[ i ], &lamports, &executable, owner, g_cold_data, &data_len, NULL );
     uchar want_fill = dead[ i ] ? (uchar)(0xB0+i) : (uchar)(0xA0+i);
     ulong want_lamp = dead[ i ] ? 2000UL+i : 1000UL+i;
     uchar want_own  = dead[ i ] ? (uchar)(0xD0+i) : (uchar)(0x40+i);
@@ -1979,7 +1979,7 @@ nocache_check( fd_accdb_t *       accdb,
   int   exec = 0;
   ulong len  = 0UL;
   uchar owner[ 32UL ];
-  int   r = fd_accdb_read_one_nocache( accdb, fork_id, pubkey, &lam, &exec, owner, g_cold_data, &len );
+  int   r = fd_accdb_read_one_nocache( accdb, fork_id, pubkey, &lam, &exec, owner, g_cold_data, &len, NULL );
   FD_TEST( lam==lamports && owner[ 0 ]==owner0 && len==data_len );
   if( len ) FD_TEST( g_cold_data[ 0 ]==fill && g_cold_data[ len/2UL ]==fill && g_cold_data[ len-1UL ]==fill );
   return r;

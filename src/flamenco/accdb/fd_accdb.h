@@ -116,9 +116,10 @@ fd_accdb_join( void * shaccdb );
    external_epoch_slots[] pointer and defers partition reclamation
    accordingly, the same way it does for in-shmem joiner_epochs[].
 
-   Only fd_accdb_read_one_nocache, fd_accdb_read_one_meta, fd_accdb_exists,
-   fd_accdb_lamports, fd_accdb_data_len, and fd_accdb_metrics are supported
-   on a readonly join; any other API is undefined behavior. */
+   Only fd_accdb_read_one_nocache, fd_accdb_read_one_meta,
+   fd_accdb_snapshot_read, fd_accdb_exists, fd_accdb_lamports,
+   fd_accdb_data_len, and fd_accdb_metrics are supported on a readonly
+   join; any other API is undefined behavior. */
 
 fd_accdb_t *
 fd_accdb_join_readonly( void *             ljoin,
@@ -477,24 +478,29 @@ fd_accdb_probe_pd_this_fork( fd_accdb_t *       accdb,
    against the account's actual length.  On a cache hit the bytes are
    memcpy'd from the cache line without holding it, and the copy is
    kept only if the account stayed bound to the line and the line's seq
-   was even and unchanged across it; otherwise the owner and data are
-   preadv2'd from the disk fd passed at join time (looping on short
-   reads).  A version whose only copy is in the cache (not yet written
-   back) and whose copy failed is retried until one of the two works.
+   was even and unchanged across it.  If the copy fails and the version
+   has no disk record yet, the lookup retries.
+
+   Pass NULL for opt_disk_off to read disk records immediately.
+   A snapshot producer holding the root can defer disk reads by
+   supplying opt_disk_off.  On DISK, *opt_disk_off receives the byte
+   offset of the 32-byte owner followed by the data in accounts.db.
+   Read these bytes with fd_accdb_snapshot_read before rooting and
+   compaction resume.
 
    If out_data is NULL, only account metadata is read: no account data
    is copied or read from disk.  out_data_len still reports the full
    account data length.  This permits bounded owner checks on accounts
    that are too large to load.
 
-   If the account does not exist, *out_lamports is set to zero and the
-   other outputs are undefined; otherwise *out_lamports is non-zero and
-   out_executable, out_owner, out_data, and out_data_len are all filled
-   in.
+   On MISS, *out_lamports is zero.  The call leaves *out_executable
+   and *out_data_len unchanged.  Otherwise it fills all three values.
+   It also fills out_owner and the requested out_data unless the
+   disk read was deferred.
 
    Returns FD_ACCDB_READ_ONE_NOCACHE_MISS when the account does not
    exist, FD_ACCDB_READ_ONE_NOCACHE_CACHE when read from cache, or
-   FD_ACCDB_READ_ONE_NOCACHE_DISK when read from disk.
+   FD_ACCDB_READ_ONE_NOCACHE_DISK for immediate or deferred disk I/O.
 
    The function takes no reference; nothing needs to be released. */
 
@@ -510,7 +516,18 @@ fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
                            int *              out_executable,
                            uchar *            out_owner,
                            uchar *            out_data,
-                           ulong *            out_data_len );
+                           ulong *            out_data_len,
+                           ulong *            opt_disk_off );
+
+/* fd_accdb_snapshot_read reads up to sz bytes from accounts.db at
+   offset off into buf during snapshot production.  It stops at the
+   partition boundary and returns the number of bytes read. */
+
+ulong
+fd_accdb_snapshot_read( fd_accdb_t * accdb,
+                        ulong        off,
+                        uchar *      buf,
+                        ulong        sz );
 
 /* Reads owner (32 bytes) and data length without acquiring account data.
    Uses cache when available, otherwise reads only the owner from disk.
