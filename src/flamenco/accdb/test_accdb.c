@@ -3254,6 +3254,75 @@ test_reservation_credits( void ) {
   test_teardown( a, fd );
 }
 
+static void
+test_read_batch_meta( void ) {
+  int fd;
+  fd_accdb_t * accdb = test_setup( &fd, 1024UL, 64UL, 8192UL, 8192UL, 1UL<<30UL );
+
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, SENTINEL );
+  fd_accdb_fork_id_t f1   = fd_accdb_attach_child( accdb, root );
+  fd_accdb_fork_id_t f2   = fd_accdb_attach_child( accdb, root );
+  fd_accdb_fork_id_t c1   = fd_accdb_attach_child( accdb, f1 );
+
+  uchar owner[ 32 ] = { 0x11 };
+  fd_pubkey_t pks[ 4 ];
+  memset( pks[ 0 ].uc, 0x01, 32UL ); /* root */
+  memset( pks[ 1 ].uc, 0x02, 32UL ); /* f1   */
+  memset( pks[ 2 ].uc, 0x03, 32UL ); /* tomb */
+  memset( pks[ 3 ].uc, 0x04, 32UL ); /* miss */
+
+  uchar small_data[ 77 ]; memset( small_data, 0xAA, sizeof(small_data) );
+  ulong big_sz = 1UL<<20;
+  uchar * big_data = aligned_alloc( 64UL, big_sz );
+  FD_TEST( big_data );
+  memset( big_data, 0xBB, big_sz );
+
+  accdb_write( accdb, root, pks[ 0 ].uc, 100UL, small_data, sizeof(small_data), owner );
+  accdb_write( accdb, f1,   pks[ 1 ].uc, 200UL, big_data,   big_sz,             owner );
+  accdb_write( accdb, root, pks[ 2 ].uc, 300UL, small_data, 40UL,               owner );
+  accdb_write( accdb, f1,   pks[ 2 ].uc, 0UL,   NULL,       0UL,                owner );
+
+  ulong lam[ 4 ];
+  uint  len[ 4 ];
+  ulong reads = fd_accdb_metrics( accdb )->bytes_read;
+
+  /* Zero count is a no-op */
+  fd_accdb_read_batch_meta( accdb, c1, 0UL, pks, lam, len );
+
+  /* Child c1 inherits root + f1, sees f1's tombstone as 0/0, no disk reads */
+  fd_accdb_read_batch_meta( accdb, c1, 4UL, pks, lam, len );
+  FD_TEST( lam[ 0 ]==100UL && len[ 0 ]==sizeof(small_data) );
+  FD_TEST( lam[ 1 ]==200UL && len[ 1 ]==big_sz             );
+  FD_TEST( lam[ 2 ]==0UL   && len[ 2 ]==0U                 );
+  FD_TEST( lam[ 3 ]==0UL   && len[ 3 ]==0U                 );
+  FD_TEST( fd_accdb_metrics( accdb )->bytes_read==reads );
+
+  /* Sibling f2 sees root's live pk_tomb and does not see f1's pk_f1 */
+  fd_accdb_read_batch_meta( accdb, f2, 4UL, pks, lam, len );
+  FD_TEST( lam[ 0 ]==100UL && len[ 0 ]==sizeof(small_data) );
+  FD_TEST( lam[ 1 ]==0UL   && len[ 1 ]==0U                 );
+  FD_TEST( lam[ 2 ]==300UL && len[ 2 ]==40U                );
+  FD_TEST( lam[ 3 ]==0UL   && len[ 3 ]==0U                 );
+  FD_TEST( fd_accdb_metrics( accdb )->bytes_read==reads );
+
+  /* Readonly join supports fd_accdb_read_batch_meta */
+  ulong ro_epoch = ULONG_MAX;
+  void * ro_mem = aligned_alloc( fd_accdb_align(), fd_accdb_footprint( 64UL, 0 ) );
+  FD_TEST( ro_mem );
+  fd_accdb_t * ro = fd_accdb_join_readonly( ro_mem, test_shmem_mem, &ro_epoch, fd );
+  FD_TEST( ro );
+  fd_accdb_read_batch_meta( ro, c1, 4UL, pks, lam, len );
+  FD_TEST( lam[ 0 ]==100UL && len[ 0 ]==sizeof(small_data) );
+  FD_TEST( lam[ 1 ]==200UL && len[ 1 ]==big_sz             );
+  FD_TEST( lam[ 2 ]==0UL   && len[ 2 ]==0U                 );
+  FD_TEST( lam[ 3 ]==0UL   && len[ 3 ]==0U                 );
+  FD_TEST( ro_epoch==ULONG_MAX );
+  free( ro_mem );
+  free( big_data );
+
+  test_teardown( accdb, fd );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -3411,6 +3480,9 @@ main( int     argc,
 
   FD_LOG_NOTICE(( "test_release_alloc ..." ));
   test_release_alloc();
+
+  FD_LOG_NOTICE(( "test_read_batch_meta ..." ));
+  test_read_batch_meta();
 
   FD_LOG_NOTICE(( "success" ));
 
