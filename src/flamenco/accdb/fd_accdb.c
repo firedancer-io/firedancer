@@ -3046,11 +3046,8 @@ read_one_nocache( fd_accdb_t *       accdb,
 
   accdb->metrics->accounts_acquired_per_class[ fd_accdb_cache_class( FD_ACCDB_SIZE_DATA( FD_VOLATILE_CONST( accmeta->executable_size ) ) ) ]++;
 
-  /* Copy from the line without holding it, else read the disk.  A
-     dirty version has no record yet, so retry until it is clean.  The
-     fields are stable while another fork can see the version, but an
-     overwrite on its own fork changes them, so each try reloads them:
-     the lengths are those of the word the copy is checked against. */
+  /* An overwrite on the same fork can change the length.  Reload it
+     with the word we validate on each attempt. */
   ulong lamports;
   uint  es;
   ulong data_len;
@@ -3061,13 +3058,17 @@ read_one_nocache( fd_accdb_t *       accdb,
     es       = FD_ACCDB_DATA_ES( d );
     data_len = FD_ACCDB_SIZE_DATA( es );
     ulong read_len = out_data ? data_len : 0UL;
+
+    /* Use the cached owner and data only if the copy stayed valid. */
     FD_COMPILER_MFENCE();  /* the word before the line */
-    if( FD_LIKELY( FD_ACCDB_SIZE_CACHE_VALID( FD_ACCDB_DATA_ES( d ) ) &&
+    if( FD_LIKELY( FD_ACCDB_SIZE_CACHE_VALID( es ) &&
                    fd_accdb_line_read_unheld( line_at( accdb, FD_ACCDB_DATA_CIDX( d ) ), &accmeta->data, d, out_owner, out_data, read_len ) ) ) {
       result = FD_ACCDB_READ_ONE_NOCACHE_CACHE;
       accdb->metrics->bytes_copied += read_len;
       break;
     }
+
+    /* A dirty version has no disk record yet. */
     ulong off = fd_accdb_acc_offset( accmeta );
     if( FD_UNLIKELY( off==FD_ACCDB_OFF_DEAD ) ) goto done;   /* unlinked under us */
     if( FD_UNLIKELY( !FD_ACCDB_OFF_CLEAN( off ) ) ) {
@@ -3079,6 +3080,8 @@ read_one_nocache( fd_accdb_t *       accdb,
        the word unchanged, the clean offset is the record d sizes */
     if( FD_UNLIKELY( FD_VOLATILE_CONST( accmeta->data )!=d ) ) continue;
     accdb->metrics->accounts_not_found_per_class[ fd_accdb_cache_class( data_len ) ]++;
+
+    /* The snapshot producer groups disk reads by offset. */
     ulong start = off+offsetof( fd_accdb_disk_meta_t, owner );
     if( opt_disk_off ) {
       *opt_disk_off = start;

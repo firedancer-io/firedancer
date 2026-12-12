@@ -726,35 +726,48 @@ msg_acc_delta( fd_snapzp_t *                 ctx,
 
   FD_STATIC_ASSERT( sizeof(snap_acc_hdr_t)+FD_RUNTIME_ACC_SZ_MAX<=RAW_BUF_SZ, raw_buf_too_small );
 
-  fd_acc_t acc = { .data = ctx->delta.buf };
-  ulong    cnt = 0UL;
+  fd_acc_t acc         = { .data = ctx->delta.buf };
+  ulong    pending_cnt = 0UL;
   for( uint i=msg->idx_lo; i<msg->idx_hi; ) {
     uchar const * pubkey = ctx->delta_pool[ i ].pubkey;
     ulong disk_off;
     int source = fd_accdb_snapshot_query( ctx->accdb, ctx->fork_id, pubkey, &acc, &disk_off );
     FD_CHECK_CRIT( acc.data_len<=FD_RUNTIME_ACC_SZ_MAX, "accdb returned oversized account" );
+
     ulong start = reserve_account( ctx, pubkey, acc.lamports, acc.executable, acc.data_len );
     if( FD_UNLIKELY( start==ULONG_MAX ) ) {
       /* The flush overwrites the cached data.  Retry this account. */
-      read_delta_disk( ctx, cnt );
+      read_delta_disk( ctx, pending_cnt );
       zip_flush( ctx );
-      cnt = 0UL;
+      pending_cnt = 0UL;
       continue;
     }
 
-    if( source==FD_ACCDB_READ_ONE_NOCACHE_DISK ) {
-      ctx->delta.reads[ cnt++ ] = (delta_read_t){ disk_off, (uint)start };
-      ctx->snapshot_disk_account_cnt++;
-    } else if( source==FD_ACCDB_READ_ONE_NOCACHE_CACHE ) {
+    switch( source ) {
+    case FD_ACCDB_READ_ONE_NOCACHE_CACHE:
+      /* Copy the cache hit before the next lookup reuses the buffer. */
       finish_account( ctx, start, acc.owner, acc.data );
       ctx->snapshot_cached_account_cnt++;
-    } else {
+      break;
+
+    case FD_ACCDB_READ_ONE_NOCACHE_DISK:
+      /* Fill the reserved space later in file order. */
+      ctx->delta.reads[ pending_cnt++ ] = (delta_read_t){ .file_off = disk_off, .raw_off = (uint)start };
+      ctx->snapshot_disk_account_cnt++;
+      break;
+
+    case FD_ACCDB_READ_ONE_NOCACHE_MISS:
+      /* A tombstone only needs the header. */
       sort_rec_push( ctx, start );
       ctx->snapshot_tombstone_cnt++;
+      break;
+
+    default:
+      FD_LOG_CRIT(( "invalid snapshot account source %d", source ));
     }
     i++;
   }
-  read_delta_disk( ctx, cnt );
+  read_delta_disk( ctx, pending_cnt );
 }
 
 /* accmeta_disk validates that an index entry (at acc_idx with given
