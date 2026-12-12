@@ -651,12 +651,13 @@ msg_acc_cache( fd_snapzp_t *                 ctx,
 #define SORT_BEFORE(a,b) ((a).file_off<(b).file_off)
 #include "../../util/tmpl/fd_sort.c"
 
-/* read_delta_disk starts a new 2 MiB read when an account doesn't fit
-   entirely in the buffer.  A larger account gets its own read. */
+/* finish_pending_disk_reads fills the reserved records in file order.
+   Start a new 2 MiB read when the next account doesn't fit entirely
+   in the buffer.  A larger account gets its own read. */
 
 static void
-read_delta_disk( fd_snapzp_t * ctx,
-                 ulong         cnt ) {
+finish_pending_disk_reads( fd_snapzp_t * ctx,
+                           ulong         cnt ) {
   FD_STATIC_ASSERT( DELTA_READ_SZ<=sizeof(ctx->delta.buf), delta_read_too_large );
   delta_read_t * reads = ctx->delta.reads;
   sort_delta_reads_inplace( reads, cnt );
@@ -702,10 +703,12 @@ msg_acc_delta( fd_snapzp_t *                 ctx,
     ulong data_sz = fd_ulong_align_up( acc.data_len, 8UL );
     ulong rec_sz  = sizeof(snap_acc_hdr_t) + data_sz;
     if( FD_UNLIKELY( ctx->raw_buf.size + rec_sz > RAW_BUF_SZ ) ) {
-      /* The flush overwrites the cached data.  Retry this account. */
-      read_delta_disk( ctx, pending_cnt );
+      /* Complete the current frame before compressing it. */
+      finish_pending_disk_reads( ctx, pending_cnt );
       zip_flush( ctx );
       pending_cnt = 0UL;
+
+      /* The flush reused acc.data.  Retry the current lookup. */
       continue;
     }
 
@@ -749,7 +752,7 @@ msg_acc_delta( fd_snapzp_t *                 ctx,
     ctx->metrics.accounts_compressed++;
     i++;
   }
-  read_delta_disk( ctx, pending_cnt );
+  finish_pending_disk_reads( ctx, pending_cnt );
 }
 
 /* accmeta_disk validates that an index entry (at acc_idx with given

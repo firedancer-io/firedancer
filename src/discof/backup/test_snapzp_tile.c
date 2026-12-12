@@ -386,7 +386,7 @@ check_delta_range( void ) {
     ulong off = end - i*sizeof(fd_accdb_disk_meta_t) - sizeof(fd_pubkey_t);
     ctx->delta.reads[ i ] = (delta_read_t){ off, (uint)(i*sizeof(snap_acc_hdr_t)) };
   }
-  read_delta_disk( ctx, cnt );
+  finish_pending_disk_reads( ctx, cnt );
   FD_TEST( fd_accdb_metrics( ctx->accdb )->read_ops==reads+1UL );
   FD_TEST( fd_accdb_metrics( ctx->accdb )->bytes_read-bytes==end-ctx->delta.reads[ 0 ].file_off );
   zip_flush( ctx );
