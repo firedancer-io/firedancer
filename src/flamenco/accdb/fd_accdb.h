@@ -515,12 +515,13 @@ fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
 
 /* fd_accdb_snapshot_query looks up a pubkey at the snapshot root.
    Supply FD_RUNTIME_ACC_SZ_MAX bytes at acc->data.  Returns
-   FD_ACCDB_READ_ONE_NOCACHE_* and fills lamports, executable and data_len
-   (all zero on MISS).  CACHE copies the owner and data.  DISK returns
-   the file offset of the 32-byte owner followed by data_len bytes.
+   FD_ACCDB_READ_ONE_NOCACHE_* and fills lamports, executable and
+   data_len (all zero on MISS).  CACHE copies the owner and data.
+   DISK sets *disk_off to the file offset of the 32-byte owner
+   followed by data_len bytes of data.
 
    Rooting and compaction pause during snapshot production.  Read any
-   deferred records with fd_accdb_snapshot_read before the snapshot ends. */
+   deferred records before the snapshot ends. */
 
 int
 fd_accdb_snapshot_query( fd_accdb_t *       accdb,
@@ -529,8 +530,9 @@ fd_accdb_snapshot_query( fd_accdb_t *       accdb,
                          fd_acc_t *         acc,
                          ulong *            disk_off );
 
-/* Records fit within a single preallocated partition.  Stop at its
-   end and return the number of bytes read. */
+/* fd_accdb_snapshot_read reads up to sz bytes from accounts.db at
+   offset off into buf during snapshot production.  It stops at the
+   partition boundary and returns the number of bytes read. */
 
 ulong
 fd_accdb_snapshot_read( fd_accdb_t * accdb,

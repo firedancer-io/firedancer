@@ -105,7 +105,8 @@ struct fd_backup_disk_batch_msg {
 };
 typedef struct fd_backup_disk_batch_msg fd_backup_disk_batch_msg_t;
 
-/* Incremental snapshot accounts in delta.pool[idx_lo,idx_hi). */
+/* fd_backup_delta_msg_t assigns the delta pool range [idx_lo,idx_hi)
+   to one snapzp tile. */
 
 struct fd_backup_delta_msg {
   uint idx_lo;

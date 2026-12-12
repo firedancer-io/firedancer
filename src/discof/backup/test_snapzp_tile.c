@@ -311,8 +311,8 @@ check_handlers( void ) {
   FD_TEST( 0==munmap( snapmk_buf, 4096UL ) );
 }
 
-/* Exercise cached and disk accounts, including single large reads and a
-   frame flush partway through a range. */
+/* check_delta_range exercises cached accounts, disk reads, tombstones
+   and a frame flush partway through a range. */
 
 static void
 check_delta_range( void ) {
@@ -322,14 +322,14 @@ check_delta_range( void ) {
   /* Two cache lines per class force small accounts onto disk too. */
   ulong cache_sz = 0UL;
   for( ulong i=0UL; i<FD_ACCDB_CACHE_CLASS_CNT; i++ ) cache_sz += 2UL*fd_accdb_cache_slot_sz[ i ];
-  ulong shmem_sz = fd_accdb_shmem_footprint( 2048UL, 64UL, 8192UL, 8192UL, cache_sz, 2UL, 1UL, 1024UL );
-  void * mem = aligned_alloc( fd_accdb_shmem_align(), shmem_sz );
+  ulong  shmem_sz = fd_accdb_shmem_footprint( 2048UL, 64UL, 8192UL, 8192UL, cache_sz, 2UL, 1UL, 1024UL );
+  void * mem      = aligned_alloc( fd_accdb_shmem_align(), shmem_sz );
   FD_TEST( mem );
   fd_accdb_shmem_t * shmem = fd_accdb_shmem_join(
       fd_accdb_shmem_new( mem, 2048UL, 64UL, 8192UL, 8192UL, 1UL<<30, cache_sz, 2UL, 0, 42UL, 1UL, 1024UL ) );
   FD_TEST( shmem );
-  void * rw_mem = aligned_alloc( fd_accdb_align(), fd_accdb_footprint( 64UL, 1 ) );
-  fd_accdb_t * rw = fd_accdb_join( fd_accdb_new( rw_mem, shmem, db_fd, 0UL, NULL, NULL, 0UL, 1 ) );
+  void *       rw_mem = aligned_alloc( fd_accdb_align(), fd_accdb_footprint( 64UL, 1 ) );
+  fd_accdb_t * rw     = fd_accdb_join( fd_accdb_new( rw_mem, shmem, db_fd, 0UL, NULL, NULL, 0UL, 1 ) );
   FD_TEST( rw );
   fd_accdb_fork_id_t root = fd_accdb_attach_child( rw, (fd_accdb_fork_id_t){ .val = USHORT_MAX } );
   fd_accdb_fork_id_t fork = fd_accdb_attach_child( rw, root );
@@ -354,9 +354,9 @@ check_delta_range( void ) {
   fd_accdb_background( rw, &busy );
   FD_TEST( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
 
-  ulong epoch = ULONG_MAX;
-  void * ro_mem = aligned_alloc( fd_accdb_align(), fd_accdb_footprint( 64UL, 0 ) );
-  fd_snapzp_t * ctx = tile_new( 0UL );
+  ulong         epoch  = ULONG_MAX;
+  void *        ro_mem = aligned_alloc( fd_accdb_align(), fd_accdb_footprint( 64UL, 0 ) );
+  fd_snapzp_t * ctx    = tile_new( 0UL );
   ctx->accdb      = fd_accdb_join_readonly( ro_mem, shmem, &epoch, db_fd );
   ctx->delta_pool = (fd_accdb_delta_t const *)( (uchar const *)shmem + shmem->delta.ele_off );
   ctx->delta_max  = shmem->delta.ele_max;
@@ -377,11 +377,11 @@ check_delta_range( void ) {
 
   /* A single read can cover more than 128 owners, even at the end of
      the last partition. */
-  ulong const cnt = 129UL;
-  ulong end   = shmem->partition_fallocated * shmem->partition_sz;
-  ulong bytes = fd_accdb_metrics( ctx->accdb )->bytes_read;
+  ulong const cnt   = 129UL;
+  ulong const end   = shmem->partition_fallocated * shmem->partition_sz;
+  ulong const bytes = fd_accdb_metrics( ctx->accdb )->bytes_read;
   ctx->raw_buf.size = cnt*sizeof(snap_acc_hdr_t);
-  memset( ctx->raw, 0, cnt*sizeof(snap_acc_hdr_t) );
+  memset( ctx->raw, 0, ctx->raw_buf.size );
   for( ulong i=0UL; i<cnt; i++ ) {
     ulong off = end - i*sizeof(fd_accdb_disk_meta_t) - sizeof(fd_pubkey_t);
     ctx->delta.reads[ i ] = (delta_read_t){ off, (uint)(i*sizeof(snap_acc_hdr_t)) };

@@ -651,8 +651,8 @@ msg_acc_cache( fd_snapzp_t *                 ctx,
 #define SORT_BEFORE(a,b) ((a).file_off<(b).file_off)
 #include "../../util/tmpl/fd_sort.c"
 
-/* Start a new 2 MiB read when an account doesn't fit entirely in the
-   buffer.  A larger account gets its own read. */
+/* read_delta_disk starts a new 2 MiB read when an account doesn't fit
+   entirely in the buffer.  A larger account gets its own read. */
 
 static void
 read_delta_disk( fd_snapzp_t * ctx,
@@ -665,8 +665,8 @@ read_delta_disk( fd_snapzp_t * ctx,
   ulong hi = 0UL;
   for( ulong i=0UL; i<cnt; i++ ) {
     snap_acc_hdr_t * hdr = (snap_acc_hdr_t *)( ctx->raw + reads[ i ].raw_off );
-    ulong off = reads[ i ].file_off;
-    ulong sz  = sizeof(hdr->owner) + hdr->data_len;
+    ulong            off = reads[ i ].file_off;
+    ulong            sz  = sizeof(hdr->owner) + hdr->data_len;
     if( off+sz>hi ) {
       lo = off;
       hi = lo + fd_accdb_snapshot_read( ctx->accdb, lo, ctx->delta.buf, fd_ulong_max( DELTA_READ_SZ, sz ) );
@@ -678,6 +678,9 @@ read_delta_disk( fd_snapzp_t * ctx,
     sort_rec_push( ctx, reads[ i ].raw_off );
   }
 }
+
+/* msg_acc_delta reserves space in the frame for each account.  It
+   finishes pending disk reads before flushing or returning. */
 
 static void
 msg_acc_delta( fd_snapzp_t *                 ctx,
@@ -692,8 +695,8 @@ msg_acc_delta( fd_snapzp_t *                 ctx,
   ulong    pending_cnt = 0UL;
   for( uint i=msg->idx_lo; i<msg->idx_hi; ) {
     uchar const * pubkey = ctx->delta_pool[ i ].pubkey;
-    ulong disk_off;
-    int source = fd_accdb_snapshot_query( ctx->accdb, ctx->fork_id, pubkey, &acc, &disk_off );
+    ulong         disk_off;
+    int           source = fd_accdb_snapshot_query( ctx->accdb, ctx->fork_id, pubkey, &acc, &disk_off );
     FD_CHECK_CRIT( acc.data_len<=FD_RUNTIME_ACC_SZ_MAX, "accdb returned oversized account" );
 
     ulong data_sz = fd_ulong_align_up( acc.data_len, 8UL );

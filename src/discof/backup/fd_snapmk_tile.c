@@ -1255,7 +1255,8 @@ snapmk_accdb_cache( fd_snapmk_t *       ctx,
   return 1;
 }
 
-/* Give each snapzp a contiguous range so it can combine nearby reads. */
+/* snapmk_accdb_delta sends one contiguous range to a ready snapzp
+   tile.  Returns zero once all accounts have been assigned. */
 
 static int
 snapmk_accdb_delta( fd_snapmk_t *       ctx,
@@ -1268,9 +1269,9 @@ snapmk_accdb_delta( fd_snapmk_t *       ctx,
   ulong out_idx  = zp_rr_next( ctx );
   ulong chunk;
   fd_backup_delta_msg_t * msg = zp_alloc( ctx, out_idx, sizeof(fd_backup_delta_msg_t), &chunk );
-  msg->idx_lo = (uint)ctx->delta.ele_cnt;
+  msg->idx_lo        = (uint)ctx->delta.ele_cnt;
   ctx->delta.ele_cnt = fd_ulong_min( ctx->delta.ele_cnt+cnt, ctx->delta.ele_total );
-  msg->idx_hi = (uint)ctx->delta.ele_cnt;
+  msg->idx_hi        = (uint)ctx->delta.ele_cnt;
 
   ulong ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_ACC_DELTA, 0, 0, 0 );
   zp_publish( ctx, stem, out_idx, 0UL, chunk, sizeof(fd_backup_delta_msg_t), ctl, 0UL, 0UL );
