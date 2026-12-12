@@ -37,6 +37,25 @@ ulong
 fd_sshttp_content_len( fd_sshttp_t const * http );
 
 ulong
+fd_sshttp_total_sz( fd_sshttp_t const * http );
+
+int
+fd_sshttp_is_range_response( fd_sshttp_t const * http );
+
+int
+fd_sshttp_accepts_ranges( fd_sshttp_t const * http );
+
+int
+fd_sshttp_is_keepalive( fd_sshttp_t const * http );
+
+fd_ip4_port_t
+fd_sshttp_addr( fd_sshttp_t const * http );
+
+char const *
+fd_sshttp_path( fd_sshttp_t const * http,
+                ulong *             out_len );
+
+ulong
 fd_sshttp_resolved_slot( fd_sshttp_t const * http );
 
 uchar const *
@@ -61,6 +80,43 @@ fd_sshttp_init( fd_sshttp_t * http,
                 ulong         path_len,
                 ulong         hops,
                 long          now );
+
+/* fd_sshttp_init_range initializes an sshttp connection requesting the
+   inclusive byte range [range_start, range_end] when range_end !=
+   ULONG_MAX, an open-ended byte range [range_start, EOF) when
+   range_start > 0 && range_end == ULONG_MAX, or the full object
+   (identical to fd_sshttp_init) when range_start == 0 && range_end ==
+   ULONG_MAX.  If the server answers 206 Partial Content, Content-Range
+   is validated against range_start and total_sz is recorded.  If
+   range_start == 0 and the server answers 200 OK instead of 206,
+   fd_sshttp falls back transparently to streaming the full body
+   (fd_sshttp_is_range_response returns 0).  If range_start > 0, a 200
+   response is rejected as an error. */
+
+int
+fd_sshttp_init_range( fd_sshttp_t * http,
+                      fd_ip4_port_t addr,
+                      char const *  hostname,
+                      int           is_https,
+                      char const *  path,
+                      ulong         path_len,
+                      ulong         range_start,
+                      ulong         range_end,
+                      ulong         hops,
+                      long          now );
+
+/* fd_sshttp_next_range issues the next byte range request for the
+   resolved target of http (bounded [range_start, range_end] or
+   open-ended [range_start, EOF) when range_start > 0 && range_end ==
+   ULONG_MAX), reusing the open HTTP/1.1 keep-alive socket when
+   available or reconnecting otherwise.  Returns 0 on success and -1 on
+   failure. */
+
+int
+fd_sshttp_next_range( fd_sshttp_t * http,
+                      ulong         range_start,
+                      ulong         range_end,
+                      long          now );
 
 void
 fd_sshttp_cancel( fd_sshttp_t * http );

@@ -165,11 +165,15 @@ http_recv_tls( fd_sshttp_t *        http,
   int err = fd_tlsrec_sock_rx( http->tls_sock, &http->tls_conn, http->sockfd, &tcp_rx_sz );
   if( FD_UNLIKELY( err ) ) {
     if( err==FD_TLSREC_SOCK_ERR_EOF ) {
-      FD_LOG_WARNING(( "peer " FD_IP4_ADDR_FMT ":%hu closed the connection mid-response",
-                       FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
+      if( FD_LIKELY( !http->reused ) ) {
+        FD_LOG_WARNING(( "peer " FD_IP4_ADDR_FMT ":%hu closed the connection mid-response",
+                         FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
+      }
     } else if( err==FD_TLSREC_SOCK_ERR_RECV ) {
-      FD_LOG_WARNING(( "recv() failed (%d-%s) from " FD_IP4_ADDR_FMT ":%hu", errno, fd_io_strerror( errno ),
-                       FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
+      if( FD_LIKELY( !http->reused ) ) {
+        FD_LOG_WARNING(( "recv() failed (%d-%s) from " FD_IP4_ADDR_FMT ":%hu", errno, fd_io_strerror( errno ),
+                         FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
+      }
     }
     return FD_SSHTTP_ADVANCE_ERROR;
   }
@@ -183,8 +187,12 @@ http_recv_tls( fd_sshttp_t *        http,
 static int
 setup_redirect_tls( fd_sshttp_t * http,
                     long          now ) {
+  ulong range_start = http->range_start;
+  ulong range_end   = http->range_enabled ? http->range_end : ULONG_MAX;
   fd_sshttp_cancel( http );
-  if( FD_UNLIKELY( fd_sshttp_init( http, http->addr, http->hostname, http->is_https, http->location, http->location_len, ULONG_MAX, now ) ) ) {
+  if( FD_UNLIKELY( fd_sshttp_init_range( http, http->addr, http->hostname, http->is_https,
+                                         http->location, http->location_len,
+                                         range_start, range_end, ULONG_MAX, now ) ) ) {
     return FD_SSHTTP_ADVANCE_ERROR;
   }
   return FD_SSHTTP_ADVANCE_AGAIN;
@@ -233,16 +241,27 @@ fd_sshttp_new( void * shmem,
   FD_SCRATCH_ALLOC_INIT( l, shmem );
   fd_sshttp_t * sshttp = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_sshttp_t), sizeof(fd_sshttp_t) );
 
-  sshttp->state    = FD_SSHTTP_STATE_INIT;
-  sshttp->sockfd   = -1;
-  sshttp->epoll_fd = epoll_fd;
-  sshttp->content_len = 0UL;
-  sshttp->rx_lowat    = 0UL;
-  sshttp->rx_parked   = 0;
+  sshttp->state         = FD_SSHTTP_STATE_INIT;
+  sshttp->sockfd        = -1;
+  sshttp->epoll_fd      = epoll_fd;
+  sshttp->epoll_events  = 0U;
+  sshttp->path[ 0 ]     = '\0';
+  sshttp->path_len      = 0UL;
+  sshttp->content_len   = 0UL;
+  sshttp->content_read  = 0UL;
+  sshttp->total_sz      = 0UL;
+  sshttp->range_enabled = 0;
+  sshttp->range_start   = 0UL;
+  sshttp->range_end     = ULONG_MAX;
+  sshttp->is_range_resp  = 0;
+  sshttp->accepts_ranges = 0;
+  sshttp->keep_alive     = 0;
+  sshttp->reused         = 0;
+  sshttp->rx_lowat       = 0UL;
+  sshttp->rx_parked      = 0;
   fd_cstr_fini( sshttp->snapshot_name );
   sshttp->resolved_slot = 0UL;
   fd_memset( sshttp->resolved_hash, 0, FD_HASH_FOOTPRINT );
-
   /* Initialize native TLS config */
   fd_tlsrec_sock_init( sshttp->tls_sock );
   fd_sshttp_tls_init( &sshttp->tls, sshttp );
@@ -282,16 +301,62 @@ fd_sshttp_join( void * shhttp ) {
 
 /* http_init_ssl removed — replaced by http_init_tls (native fd_tls) */
 
-int
-fd_sshttp_init( fd_sshttp_t * http,
-                fd_ip4_port_t addr,
-                char const *  hostname,
-                int           is_https,
+static int
+format_request( fd_sshttp_t * http,
                 char const *  path,
                 ulong         path_len,
-                ulong         hops,
-                long          now ) {
+                ushort        port_host ) {
+  if( FD_UNLIKELY( path_len>=sizeof(http->path) ) ) return 0;
+  memmove( http->path, path, path_len );
+  http->path[ path_len ] = '\0';
+  http->path_len         = path_len;
+
+  char range_hdr[ 64 ];
+  if( http->range_enabled ) {
+    if( http->range_end==ULONG_MAX ) {
+      FD_TEST( fd_cstr_printf_check( range_hdr, sizeof(range_hdr), NULL,
+        "Range: bytes=%lu-\r\n", http->range_start ) );
+    } else {
+      FD_TEST( fd_cstr_printf_check( range_hdr, sizeof(range_hdr), NULL,
+        "Range: bytes=%lu-%lu\r\n", http->range_start, http->range_end ) );
+    }
+  } else {
+    range_hdr[ 0 ] = '\0';
+  }
+
+  if( FD_LIKELY( http->hostname[0] ) ) {
+    return fd_cstr_printf_check( http->request, sizeof(http->request), &http->request_len,
+      "GET %.*s HTTP/1.1\r\n"
+      "User-Agent: Firedancer\r\n"
+      "Accept: */*\r\n"
+      "Accept-Encoding: identity\r\n"
+      "Host: %s:%u\r\n"
+      "%s\r\n",
+      (int)path_len, http->path, http->hostname, port_host, range_hdr );
+  }
+  return fd_cstr_printf_check( http->request, sizeof(http->request), &http->request_len,
+    "GET %.*s HTTP/1.1\r\n"
+    "User-Agent: Firedancer\r\n"
+    "Accept: */*\r\n"
+    "Accept-Encoding: identity\r\n"
+    "Host: " FD_IP4_ADDR_FMT ":%u\r\n"
+    "%s\r\n",
+    (int)path_len, http->path, FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), port_host, range_hdr );
+}
+
+int
+fd_sshttp_init_range( fd_sshttp_t * http,
+                      fd_ip4_port_t addr,
+                      char const *  hostname,
+                      int           is_https,
+                      char const *  path,
+                      ulong         path_len,
+                      ulong         range_start,
+                      ulong         range_end,
+                      ulong         hops,
+                      long          now ) {
   FD_TEST( http->state==FD_SSHTTP_STATE_INIT );
+  FD_TEST( range_end==ULONG_MAX || range_start<=range_end );
 
   ulong hostname_len = strnlen( hostname, sizeof(http->hostname) );
   if( FD_UNLIKELY( hostname_len==sizeof(http->hostname) ) ) {
@@ -316,26 +381,17 @@ fd_sshttp_init( fd_sshttp_t * http,
     http->resolved_slot = 0UL;
     fd_memset( http->resolved_hash, 0, FD_HASH_FOOTPRINT );
   }
-  http->request_sent = 0UL;
-  int fmt_ok;
-  if( FD_LIKELY( hostname[0] ) ) {
-    fmt_ok = fd_cstr_printf_check( http->request, sizeof(http->request), &http->request_len,
-      "GET %.*s HTTP/1.1\r\n"
-      "User-Agent: Firedancer\r\n"
-      "Accept: */*\r\n"
-      "Accept-Encoding: identity\r\n"
-      "Host: %s:%u\r\n\r\n",
-      (int)path_len, path, hostname, fd_ushort_bswap( addr.port ) );
-  } else {
-    fmt_ok = fd_cstr_printf_check( http->request, sizeof(http->request), &http->request_len,
-      "GET %.*s HTTP/1.1\r\n"
-      "User-Agent: Firedancer\r\n"
-      "Accept: */*\r\n"
-      "Accept-Encoding: identity\r\n"
-      "Host: " FD_IP4_ADDR_FMT ":%u\r\n\r\n",
-      (int)path_len, path, FD_IP4_ADDR_FMT_ARGS( addr.addr ), fd_ushort_bswap( addr.port ) );
-  }
-  if( FD_UNLIKELY( !fmt_ok ) ) {
+
+  http->addr           = addr;
+  http->range_enabled  = (range_end!=ULONG_MAX) || (range_start>0UL);
+  http->range_start    = range_start;
+  http->range_end      = range_end;
+  http->is_range_resp  = 0;
+  http->accepts_ranges = 0;
+  http->keep_alive     = 0;
+  http->reused         = 0;
+  http->request_sent   = 0UL;
+  if( FD_UNLIKELY( !format_request( http, path, path_len, fd_ushort_bswap( addr.port ) ) ) ) {
     FD_LOG_WARNING(( "HTTP request too long for %.*s", (int)path_len, path ));
     return -1;
   }
@@ -343,8 +399,10 @@ fd_sshttp_init( fd_sshttp_t * http,
   http->response_len = 0UL;
   http->content_len  = 0UL;
   http->content_read = 0UL;
+  http->total_sz     = 0UL;
+  http->rx_lowat     = 0UL;
+  http->rx_parked    = 0;
 
-  http->addr   = addr;
   http->sockfd = socket( AF_INET, SOCK_STREAM|SOCK_NONBLOCK, 0 );
   if( FD_UNLIKELY( -1==http->sockfd ) ) {
     FD_LOG_WARNING(( "socket() failed (%d-%s) for " FD_IP4_ADDR_FMT ":%hu", errno, fd_io_strerror( errno ),
@@ -389,32 +447,132 @@ fd_sshttp_init( fd_sshttp_t * http,
   return 0;
 }
 
+int
+fd_sshttp_init( fd_sshttp_t * http,
+                fd_ip4_port_t addr,
+                char const *  hostname,
+                int           is_https,
+                char const *  path,
+                ulong         path_len,
+                ulong         hops,
+                long          now ) {
+  return fd_sshttp_init_range( http, addr, hostname, is_https, path, path_len, 0UL, ULONG_MAX, hops, now );
+}
+
+static void
+rx_lowat_reset( fd_sshttp_t * http );
+
+static int
+send_request( fd_sshttp_t * http,
+              long          now );
+
+/* epoll_sync keeps the inner epoll registration in sync with http's
+   state: active sockets register EPOLLIN (plus EPOLLOUT only while
+   sending), while idle keep-alive sockets are removed completely so a
+   peer reset/hangup (EPOLLERR/EPOLLHUP, which epoll delivers even for
+   a zero interest mask) cannot spin the waker and snapld tiles. */
+
+static void
+epoll_sync( fd_sshttp_t * http ) {
+  if( FD_UNLIKELY( http->sockfd==-1 ) ) return;
+  if( FD_UNLIKELY( http->state==FD_SSHTTP_STATE_KEEPALIVE ) ) {
+    if( FD_LIKELY( http->epoll_events ) ) {
+      if( FD_UNLIKELY( -1==epoll_ctl( http->epoll_fd, EPOLL_CTL_DEL, http->sockfd, NULL ) ) ) {
+        FD_LOG_ERR(( "epoll_ctl(DEL) failed (%d-%s)", errno, fd_io_strerror( errno ) ));
+      }
+      http->epoll_events = 0U;
+    }
+    return;
+  }
+  int  out    = http->state==FD_SSHTTP_STATE_REQ || (http->is_https && fd_tlsrec_sock_tx_pending( http->tls_sock ));
+  uint events = EPOLLIN | (out ? EPOLLOUT : 0U);
+  if( FD_UNLIKELY( !http->epoll_events ) ) {
+    struct epoll_event ev = { .events = events, .data.fd = http->sockfd };
+    if( FD_UNLIKELY( -1==epoll_ctl( http->epoll_fd, EPOLL_CTL_ADD, http->sockfd, &ev ) ) ) {
+      FD_LOG_ERR(( "epoll_ctl(ADD) failed (%d-%s)", errno, fd_io_strerror( errno ) ));
+    }
+    http->epoll_events = events;
+  } else if( FD_UNLIKELY( events!=http->epoll_events ) ) {
+    struct epoll_event ev = { .events = events, .data.fd = http->sockfd };
+    if( FD_UNLIKELY( -1==epoll_ctl( http->epoll_fd, EPOLL_CTL_MOD, http->sockfd, &ev ) ) ) {
+      FD_LOG_ERR(( "epoll_ctl(MOD) failed (%d-%s)", errno, fd_io_strerror( errno ) ));
+    }
+    http->epoll_events = events;
+  }
+}
+
+int
+fd_sshttp_next_range( fd_sshttp_t * http,
+                      ulong         range_start,
+                      ulong         range_end,
+                      long          now ) {
+  FD_TEST( (range_end==ULONG_MAX && range_start>0UL) || (range_end!=ULONG_MAX && range_start<=range_end) );
+  if( FD_LIKELY( http->state==FD_SSHTTP_STATE_KEEPALIVE && http->sockfd!=-1 ) ) {
+    rx_lowat_reset( http );
+    http->range_enabled  = 1;
+    http->range_start    = range_start;
+    http->range_end      = range_end;
+    http->is_range_resp  = 0;
+    http->accepts_ranges = 0;
+    http->keep_alive     = 0;
+    http->reused         = 1;
+    http->request_sent   = 0UL;
+    http->response_len   = 0UL;
+    http->content_len    = 0UL;
+    http->content_read   = 0UL;
+    http->rx_parked      = 0;
+    if( FD_UNLIKELY( !format_request( http, http->path, http->path_len, fd_ushort_bswap( http->addr.port ) ) ) ) {
+      fd_sshttp_cancel( http );
+      return -1;
+    }
+    http->state    = FD_SSHTTP_STATE_REQ;
+    http->deadline = now + FD_SSHTTP_DEADLINE_NANOS;
+    if( FD_UNLIKELY( send_request( http, now )==FD_SSHTTP_ADVANCE_ERROR ) ) return -1;
+    if( FD_LIKELY( http->sockfd!=-1 && (http->state==FD_SSHTTP_STATE_REQ || http->state==FD_SSHTTP_STATE_RESP) ) ) {
+      epoll_sync( http );
+    }
+    return 0;
+  }
+  fd_sshttp_cancel( http );
+  return fd_sshttp_init_range( http, http->addr, http->hostname, http->is_https,
+                               http->path, http->path_len, range_start, range_end, 0UL, now );
+}
+
 long
 fd_sshttp_deadline( fd_sshttp_t const * http ) {
   switch( http->state ) {
-    case FD_SSHTTP_STATE_INIT:     return LONG_MAX;
+    case FD_SSHTTP_STATE_INIT:
+    case FD_SSHTTP_STATE_KEEPALIVE: return LONG_MAX;
     case FD_SSHTTP_STATE_REDIRECT:
-    case FD_SSHTTP_STATE_DONE:     return 0L;       /* non-I/O work pending */
+    case FD_SSHTTP_STATE_DONE:      return 0L;       /* non-I/O work pending */
     case FD_SSHTTP_STATE_DL:
       /* Body bytes already buffered (response residual or decrypted TLS
-         plaintext) don't keep the socket readable: run now.  Otherwise
-         the caller bounds download progress. */
-      if( http->response_len || (http->is_https && fd_tlsrec_sock_rx_avail( http->tls_sock )) ) return 0L;
+         plaintext) or a completed range don't keep the socket readable:
+         run now.  Otherwise the caller bounds download progress. */
+      if( http->content_read>=http->content_len || http->response_len ||
+          (http->is_https && fd_tlsrec_sock_rx_avail( http->tls_sock )) ) return 0L;
       return LONG_MAX;
-    default:                       return http->deadline;
+    default:                        return http->deadline;
   }
 }
 
 void
 fd_sshttp_cancel( fd_sshttp_t * http ) {
   if( FD_LIKELY( http->state!=FD_SSHTTP_STATE_INIT && -1!=http->sockfd ) ) {
-    if( FD_UNLIKELY( -1==epoll_ctl( http->epoll_fd, EPOLL_CTL_DEL, http->sockfd, NULL ) ) ) FD_LOG_ERR(( "epoll_ctl(DEL) failed (%d-%s)", errno, fd_io_strerror( errno ) ));
+    if( FD_LIKELY( http->epoll_events ) ) {
+      if( FD_UNLIKELY( -1==epoll_ctl( http->epoll_fd, EPOLL_CTL_DEL, http->sockfd, NULL ) ) ) FD_LOG_ERR(( "epoll_ctl(DEL) failed (%d-%s)", errno, fd_io_strerror( errno ) ));
+      http->epoll_events = 0U;
+    }
     if( FD_UNLIKELY( -1==close( http->sockfd ) ) ) FD_LOG_ERR(( "close() failed (%d-%s) for " FD_IP4_ADDR_FMT ":%hu", errno, fd_io_strerror( errno ),
                                                                 FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
     http->sockfd = -1;
   }
-  http->state = FD_SSHTTP_STATE_INIT;
-
+  http->state        = FD_SSHTTP_STATE_INIT;
+  http->epoll_events = 0U;
+  http->rx_lowat     = 0UL;
+  http->rx_parked    = 0;
+  http->keep_alive = 0;
+  http->reused     = 0;
   /* Clean up native TLS state */
   fd_tlsrec_conn_fini( &http->tls_conn );
   fd_memzero_explicit( http->tls.kex_private_key, 32UL );
@@ -432,8 +590,10 @@ http_send( fd_sshttp_t * http,
   if( FD_UNLIKELY( -1==sent && errno==EAGAIN ) ) {
     return FD_SSHTTP_ADVANCE_AGAIN;
   } else if( FD_UNLIKELY( -1==sent ) ) {
-    FD_LOG_WARNING(( "sendto() failed (%d-%s) to " FD_IP4_ADDR_FMT ":%hu", errno, fd_io_strerror( errno ),
-                     FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
+    if( FD_LIKELY( !http->reused ) ) {
+      FD_LOG_WARNING(( "sendto() failed (%d-%s) to " FD_IP4_ADDR_FMT ":%hu", errno, fd_io_strerror( errno ),
+                       FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
+    }
     fd_sshttp_cancel( http );
     return FD_SSHTTP_ADVANCE_ERROR;
   }
@@ -465,18 +625,36 @@ http_recv( fd_sshttp_t *        http,
   if( FD_UNLIKELY( -1==read && errno==EAGAIN ) ) {
     return FD_SSHTTP_ADVANCE_AGAIN;
   } else if( FD_UNLIKELY( -1==read ) ) {
-    FD_LOG_WARNING(( "readv() failed (%d-%s) from " FD_IP4_ADDR_FMT ":%hu", errno, fd_io_strerror( errno ),
-                     FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
+    if( FD_LIKELY( !http->reused ) ) {
+      FD_LOG_WARNING(( "readv() failed (%d-%s) from " FD_IP4_ADDR_FMT ":%hu", errno, fd_io_strerror( errno ),
+                       FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
+    }
     fd_sshttp_cancel( http );
     return FD_SSHTTP_ADVANCE_ERROR;
   } else if( FD_UNLIKELY( !read ) ) {
-    FD_LOG_WARNING(( "peer " FD_IP4_ADDR_FMT ":%hu closed the connection mid-response",
-                     FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
+    if( FD_LIKELY( !http->reused ) ) {
+      FD_LOG_WARNING(( "peer " FD_IP4_ADDR_FMT ":%hu closed the connection mid-response",
+                       FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
+    }
     fd_sshttp_cancel( http );
     return FD_SSHTTP_ADVANCE_ERROR;
   }
 
   return read;
+}
+
+static int
+retry_reused_conn( fd_sshttp_t * http,
+                   long          now ) {
+  ulong range_start = http->range_start;
+  ulong range_end   = http->range_enabled ? http->range_end : ULONG_MAX;
+  fd_sshttp_cancel( http );
+  if( FD_UNLIKELY( fd_sshttp_init_range( http, http->addr, http->hostname, http->is_https,
+                                         http->path, http->path_len,
+                                         range_start, range_end, 0UL, now ) ) ) {
+    return FD_SSHTTP_ADVANCE_ERROR;
+  }
+  return FD_SSHTTP_ADVANCE_AGAIN;
 }
 
 static int
@@ -489,8 +667,12 @@ send_request( fd_sshttp_t * http,
     return FD_SSHTTP_ADVANCE_ERROR;
   }
 
-  long sent = http_send( http, http->request+http->request_sent, http->request_len-http->request_sent );
-  if( FD_UNLIKELY( sent<=0 ) ) return (int)sent;
+  int  was_reused = http->reused;
+  long sent       = http_send( http, http->request+http->request_sent, http->request_len-http->request_sent );
+  if( FD_UNLIKELY( sent<=0 ) ) {
+    if( FD_UNLIKELY( sent==FD_SSHTTP_ADVANCE_ERROR && was_reused ) ) return retry_reused_conn( http, now );
+    return (int)sent;
+  }
 
   http->request_sent += (ulong)sent;
   if( FD_UNLIKELY( http->request_sent==http->request_len ) ) {
@@ -612,28 +794,10 @@ follow_redirect( fd_sshttp_t *        http,
   }
 
   /* Pre-validate that the redirect request will fit in the request
-     buffer.  The request is rebuilt from scratch by fd_sshttp_init
+     buffer.  The request is rebuilt from scratch by fd_sshttp_init_range
      during the redirect, but the format must match so that a path
-     accepted here will not overflow in fd_sshttp_init. */
-  int pre_check;
-  if( FD_LIKELY( http->hostname[0] ) ) {
-    pre_check = fd_cstr_printf_check( http->request, sizeof(http->request), &http->request_len,
-      "GET %.*s HTTP/1.1\r\n"
-      "User-Agent: Firedancer\r\n"
-      "Accept: */*\r\n"
-      "Accept-Encoding: identity\r\n"
-      "Host: %s:%u\r\n\r\n",
-      (int)location_len, location, http->hostname, port );
-  } else {
-    pre_check = fd_cstr_printf_check( http->request, sizeof(http->request), &http->request_len,
-      "GET %.*s HTTP/1.1\r\n"
-      "User-Agent: Firedancer\r\n"
-      "Accept: */*\r\n"
-      "Accept-Encoding: identity\r\n"
-      "Host: " FD_IP4_ADDR_FMT ":%u\r\n\r\n",
-      (int)location_len, location, FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), port );
-  }
-  if( FD_UNLIKELY( !pre_check ) ) {
+     accepted here will not overflow in fd_sshttp_init_range. */
+  if( FD_UNLIKELY( !format_request( http, location, location_len, port ) ) ) {
     FD_LOG_WARNING(( "redirect request too long `%.*s` from " FD_IP4_ADDR_FMT ":%hu", (int)location_len, location,
                      FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
     fd_sshttp_cancel( http );
@@ -643,18 +807,22 @@ follow_redirect( fd_sshttp_t *        http,
   http->addr.port = fd_ushort_bswap( port );
   FD_LOG_INFO(( "following redirect to %s://" FD_IP4_ADDR_FMT ":%hu%.*s", http->is_https ? "https" : "http",
                 FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ),
-                (int)location_len, location ));
+                (int)location_len, http->path ));
 
   if( FD_UNLIKELY( http->is_https ) ) {
     http->state        = FD_SSHTTP_STATE_REDIRECT;
-    http->location_len = location_len;
-    FD_TEST( location_len<PATH_MAX-1UL );
-    fd_memcpy( http->location, location, location_len );
-    http->location[ location_len ] = '\0';
+    http->location_len = http->path_len;
+    FD_TEST( http->location_len<PATH_MAX-1UL );
+    fd_memcpy( http->location, http->path, http->location_len );
+    http->location[ http->location_len ] = '\0';
   } else {
     if( FD_LIKELY( !fd_sshttp_fuzz ) ) {
+      ulong range_start = http->range_start;
+      ulong range_end   = http->range_enabled ? http->range_end : ULONG_MAX;
       fd_sshttp_cancel( http );
-      if( FD_UNLIKELY( fd_sshttp_init( http, http->addr, http->hostname, http->is_https, location, location_len, ULONG_MAX, now ) ) ) {
+      if( FD_UNLIKELY( fd_sshttp_init_range( http, http->addr, http->hostname, http->is_https,
+                                             http->path, http->path_len,
+                                             range_start, range_end, ULONG_MAX, now ) ) ) {
         return FD_SSHTTP_ADVANCE_ERROR;
       }
     } else {
@@ -685,6 +853,68 @@ rx_lowat_update( fd_sshttp_t * http ) {
   http->rx_lowat = lowat;
 }
 
+static void
+rx_lowat_reset( fd_sshttp_t * http ) {
+  if( FD_UNLIKELY( http->is_https || !http->rx_lowat ) ) return;
+  int so_rcvlowat = 1;
+  if( FD_UNLIKELY( -1==setsockopt( http->sockfd, SOL_SOCKET, SO_RCVLOWAT, &so_rcvlowat, sizeof(int) ) ) ) {
+    FD_LOG_ERR(( "setsockopt(SOL_SOCKET,SO_RCVLOWAT,1) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+  }
+  http->rx_lowat = 0UL;
+}
+
+/* parse_content_range parses RFC 9110 Content-Range:
+   "bytes <first>-<last>/<total>".  Returns 0 on success, -1 on error. */
+
+static int
+parse_content_range( char const * value,
+                     ulong        value_len,
+                     ulong *      out_first,
+                     ulong *      out_last,
+                     ulong *      out_total ) {
+  char const * p   = value;
+  char const * end = value + value_len;
+  while( p<end && (*p==' ' || *p=='\t') ) p++;
+  while( end>p && (end[-1]==' ' || end[-1]=='\t') ) end--;
+  if( FD_UNLIKELY( (ulong)(end-p)<6UL || strncasecmp( p, "bytes ", 6UL ) ) ) return -1;
+  p += 6;
+  while( p<end && (*p==' ' || *p=='\t') ) p++;
+
+  char const * dash = memchr( p, '-', (ulong)(end-p) );
+  if( FD_UNLIKELY( !dash ) ) return -1;
+  char const * slash = memchr( dash+1, '/', (ulong)(end-(dash+1)) );
+  if( FD_UNLIKELY( !slash ) ) return -1;
+
+  ulong first = 0UL, last = 0UL, total = 0UL;
+  if( FD_UNLIKELY( fd_http_parse_content_len( p,       (ulong)(dash-p),       &first ) ) ) return -1;
+  if( FD_UNLIKELY( fd_http_parse_content_len( dash+1,  (ulong)(slash-dash-1), &last  ) ) ) return -1;
+  if( FD_UNLIKELY( fd_http_parse_content_len( slash+1, (ulong)(end-slash-1),  &total ) ) ) return -1;
+  if( FD_UNLIKELY( !total || first>last || last>=total ) ) return -1;
+
+  *out_first = first;
+  *out_last  = last;
+  *out_total = total;
+  return 0;
+}
+
+static int
+hdr_has_token( char const * value,
+               ulong        value_len,
+               char const * token,
+               ulong        token_len ) {
+  char const * p   = value;
+  char const * end = value + value_len;
+  while( p<end ) {
+    while( p<end && (*p==' ' || *p=='\t' || *p==',') ) p++;
+    char const * t0 = p;
+    while( p<end && *p!=',' ) p++;
+    char const * t1 = p;
+    while( t1>t0 && (t1[-1]==' ' || t1[-1]=='\t') ) t1--;
+    if( (ulong)(t1-t0)==token_len && !strncasecmp( t0, token, token_len ) ) return 1;
+  }
+  return 0;
+}
+
 static int
 read_response( fd_sshttp_t *        http,
                struct iovec const * iov,
@@ -704,10 +934,15 @@ read_response( fd_sshttp_t *        http,
     return FD_SSHTTP_ADVANCE_ERROR;
   }
 
-  struct iovec resp_iov = { .iov_base = http->response+http->response_len, .iov_len = sizeof(http->response)-http->response_len };
+  int          was_reused = http->reused && !http->response_len;
+  struct iovec resp_iov   = { .iov_base = http->response+http->response_len, .iov_len = sizeof(http->response)-http->response_len };
   long read = http_recv( http, &resp_iov, 1UL, resp_iov.iov_len );
-  if( FD_UNLIKELY( read<=0 ) ) return (int)read;
+  if( FD_UNLIKELY( read<=0 ) ) {
+    if( FD_UNLIKELY( read==FD_SSHTTP_ADVANCE_ERROR && was_reused ) ) return retry_reused_conn( http, now );
+    return (int)read;
+  }
 
+  http->reused        = 0;
   http->response_len += (ulong)read;
 
   int               minor_version;
@@ -739,27 +974,46 @@ read_response( fd_sshttp_t *        http,
     return follow_redirect( http, headers, header_cnt, now );
   }
 
-  if( FD_UNLIKELY( status!=200 ) ) {
+  int accept_206 = http->range_enabled && status==206;
+  int accept_200 = status==200 && (!http->range_enabled || http->range_start==0UL);
+  if( FD_UNLIKELY( !accept_206 && !accept_200 ) ) {
     FD_LOG_WARNING(( "unexpected response status %d %.*s from " FD_IP4_ADDR_FMT ":%hu", status, (int)message_len, message,
                      FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
     fd_sshttp_cancel( http );
     return FD_SSHTTP_ADVANCE_ERROR;
   }
 
-  http->content_read = 0UL;
-  http->content_len = ULONG_MAX;
+  http->content_read   = 0UL;
+  http->content_len    = ULONG_MAX;
+  http->accepts_ranges = 0;
+  int   has_range      = 0;
+  ulong range_first    = 0UL;
+  ulong range_last     = 0UL;
+  ulong range_total    = 0UL;
+  int   conn_close     = 0;
   for( ulong i=0UL; i<header_cnt; i++ ) {
-    if( FD_LIKELY( headers[i].name_len!=14UL ) ) continue;
-    if( FD_LIKELY( strncasecmp( headers[i].name, "content-length", 14UL ) ) ) continue;
-
-    ulong val = 0UL;
-    if( FD_UNLIKELY( fd_http_parse_content_len( headers[i].value, (ulong)headers[i].value_len, &val ) || val==0UL ) ) {
-      FD_LOG_WARNING(( "invalid content-length in response from " FD_IP4_ADDR_FMT ":%hu", FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
-      fd_sshttp_cancel( http );
-      return FD_SSHTTP_ADVANCE_ERROR;
+    if( headers[i].name_len==14UL && !strncasecmp( headers[i].name, "content-length", 14UL ) ) {
+      ulong val = 0UL;
+      if( FD_UNLIKELY( fd_http_parse_content_len( headers[i].value, (ulong)headers[i].value_len, &val ) || val==0UL ) ) {
+        FD_LOG_WARNING(( "invalid content-length in response from " FD_IP4_ADDR_FMT ":%hu", FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
+        fd_sshttp_cancel( http );
+        return FD_SSHTTP_ADVANCE_ERROR;
+      }
+      http->content_len = val;
+    } else if( accept_206 && headers[i].name_len==13UL && !strncasecmp( headers[i].name, "content-range", 13UL ) ) {
+      if( FD_UNLIKELY( has_range || parse_content_range( headers[i].value, (ulong)headers[i].value_len, &range_first, &range_last, &range_total ) ) ) {
+        FD_LOG_WARNING(( "invalid content-range `%.*s` from " FD_IP4_ADDR_FMT ":%hu",
+                         (int)headers[i].value_len, headers[i].value,
+                         FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
+        fd_sshttp_cancel( http );
+        return FD_SSHTTP_ADVANCE_ERROR;
+      }
+      has_range = 1;
+    } else if( headers[i].name_len==13UL && !strncasecmp( headers[i].name, "accept-ranges", 13UL ) ) {
+      if( hdr_has_token( headers[i].value, (ulong)headers[i].value_len, "bytes", 5UL ) ) http->accepts_ranges = 1;
+    } else if( headers[i].name_len==10UL && !strncasecmp( headers[i].name, "connection", 10UL ) ) {
+      if( hdr_has_token( headers[i].value, (ulong)headers[i].value_len, "close", 5UL ) ) conn_close = 1;
     }
-    http->content_len = val;
-    break;
   }
 
   if( FD_UNLIKELY( http->content_len==ULONG_MAX ) ) {
@@ -769,14 +1023,34 @@ read_response( fd_sshttp_t *        http,
     return FD_SSHTTP_ADVANCE_ERROR;
   }
 
-  http->state     = FD_SSHTTP_STATE_DL;
-  http->rx_lowat  = 0UL;
-  http->rx_parked = 0;
+  if( accept_206 ) {
+    ulong expected_last = has_range ? fd_ulong_min( http->range_end, range_total-1UL ) : 0UL;
+    if( FD_UNLIKELY( !has_range || range_first!=http->range_start || range_last!=expected_last ||
+                     http->content_len!=(range_last-range_first)+1UL ) ) {
+      FD_LOG_WARNING(( "mismatched content-range (%lu-%lu/%lu, clen=%lu) for requested %lu-%lu from " FD_IP4_ADDR_FMT ":%hu",
+                       range_first, range_last, range_total, http->content_len, http->range_start, http->range_end,
+                       FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
+      fd_sshttp_cancel( http );
+      return FD_SSHTTP_ADVANCE_ERROR;
+    }
+    http->is_range_resp = 1;
+    http->total_sz      = range_total;
+  } else {
+    http->is_range_resp = 0;
+    http->total_sz      = http->content_len;
+  }
+
+  http->keep_alive = !http->is_https && http->range_enabled && http->range_end!=ULONG_MAX && http->is_range_resp && minor_version>=1 && !conn_close && !fd_sshttp_fuzz;
+  http->state      = FD_SSHTTP_STATE_DL;
+  http->rx_lowat   = 0UL;
+  http->rx_parked  = 0;
   if( FD_UNLIKELY( (ulong)parsed<http->response_len ) ) {
     /* Body bytes past the caller's buffer are kept in response, with
        response_len repurposed as the residual length, drained by
        read_body before it reads the socket again. */
-    ulong leftover = fd_ulong_min( http->response_len - (ulong)parsed, http->content_len );
+    ulong extra = http->response_len - (ulong)parsed;
+    if( FD_UNLIKELY( extra>http->content_len ) ) http->keep_alive = 0;
+    ulong leftover = fd_ulong_min( extra, http->content_len );
     ulong copy_len = fd_ulong_min( leftover, iov[0].iov_len );
     fd_memcpy( iov[0].iov_base, http->response+parsed, copy_len );
     memmove( http->response, http->response+(ulong)parsed+copy_len, leftover-copy_len );
@@ -800,6 +1074,11 @@ read_body( fd_sshttp_t *        http,
            ulong *              data_len,
            long                 now ) {
   if( FD_UNLIKELY( http->content_read>=http->content_len ) ) {
+    if( FD_LIKELY( http->keep_alive && http->sockfd!=-1 ) ) {
+      http->state     = FD_SSHTTP_STATE_KEEPALIVE;
+      http->rx_parked = 0;
+      return FD_SSHTTP_ADVANCE_DONE;
+    }
     if( FD_UNLIKELY( http->is_https ) ) {
       http->state = FD_SSHTTP_STATE_DONE;
       http->deadline = now + FD_SSHTTP_DEADLINE_NANOS;
@@ -853,6 +1132,39 @@ fd_sshttp_content_len( fd_sshttp_t const * http ) {
 }
 
 ulong
+fd_sshttp_total_sz( fd_sshttp_t const * http ) {
+  return http->total_sz;
+}
+
+int
+fd_sshttp_is_range_response( fd_sshttp_t const * http ) {
+  return http->is_range_resp;
+}
+
+int
+fd_sshttp_accepts_ranges( fd_sshttp_t const * http ) {
+  return http->accepts_ranges || http->is_range_resp;
+}
+
+int
+fd_sshttp_is_keepalive( fd_sshttp_t const * http ) {
+  return http->state==FD_SSHTTP_STATE_KEEPALIVE && http->sockfd!=-1;
+}
+
+
+fd_ip4_port_t
+fd_sshttp_addr( fd_sshttp_t const * http ) {
+  return http->addr;
+}
+
+char const *
+fd_sshttp_path( fd_sshttp_t const * http,
+                ulong *             out_len ) {
+  if( out_len ) *out_len = http->path_len;
+  return http->path;
+}
+
+ulong
 fd_sshttp_resolved_slot( fd_sshttp_t const * http ) {
   return http->resolved_slot;
 }
@@ -873,7 +1185,8 @@ fd_sshttp_advance( fd_sshttp_t *        http,
   *downloading = 0;
   int res;
   switch( http->state ) {
-    case FD_SSHTTP_STATE_INIT:     return FD_SSHTTP_ADVANCE_AGAIN;
+    case FD_SSHTTP_STATE_INIT:
+    case FD_SSHTTP_STATE_KEEPALIVE: return FD_SSHTTP_ADVANCE_AGAIN;
     case FD_SSHTTP_STATE_CONNECT:  res = http_connect_tls( http, now ); break;
     case FD_SSHTTP_STATE_REDIRECT: res = setup_redirect_tls( http, now ); break;
     case FD_SSHTTP_STATE_REQ:      res = send_request( http, now ); break;
@@ -886,16 +1199,6 @@ fd_sshttp_advance( fd_sshttp_t *        http,
     default:                       return FD_SSHTTP_ADVANCE_ERROR;
   }
 
-  /* Only wait for writability while there is something to send,
-     otherwise a connected socket is always ready and the tile spins. */
-  if( FD_LIKELY( http->sockfd!=-1 ) ) {
-    int out = http->state==FD_SSHTTP_STATE_REQ || (http->is_https && fd_tlsrec_sock_tx_pending( http->tls_sock ));
-    uint events = EPOLLIN | (out ? EPOLLOUT : 0U);
-    if( FD_UNLIKELY( events!=http->epoll_events ) ) {
-      struct epoll_event ev = { .events = events, .data.fd = http->sockfd };
-      if( FD_UNLIKELY( -1==epoll_ctl( http->epoll_fd, EPOLL_CTL_MOD, http->sockfd, &ev ) ) ) FD_LOG_ERR(( "epoll_ctl(MOD) failed (%d-%s)", errno, fd_io_strerror( errno ) ));
-      http->epoll_events = events;
-    }
-  }
+  epoll_sync( http );
   return res;
 }
