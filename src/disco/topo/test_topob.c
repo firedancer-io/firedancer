@@ -1741,6 +1741,42 @@ FD_UNIT_TEST( test_startup_whole_cores ) {
   }
 }
 
+/* The snapshot production tiles get CPUs like other tiles.  With the
+   mainnet tile counts, from 41 cores no other tile runs on their
+   cores once the snapshot is loaded.  Smaller hosts share cores. */
+FD_UNIT_TEST( test_snapshot_production_cpus ) {
+  static struct { ulong cores; int efficient; } const CASES[] = { {24,0}, {32,0}, {40,0}, {41,0}, {48,0}, {32,1} };
+  static fd_topo_cpus_t cpus[1];
+  for( ulong c=0UL; c<sizeof(CASES)/sizeof(CASES[0]); c++ ) {
+    ulong n         = CASES[ c ].cores;
+    int   efficient = CASES[ c ].efficient;
+    make_cpus_shape( cpus, 1UL, 1UL, n, 0UL, SMT_ON, NULL );
+    fd_memset( topo, 0, sizeof(*topo) );
+    make_tiles( topo, efficient ? FIREDANCER_SNAP_EFF_TILES : MAINNET_TILES );
+    ulong snap0 = topo->tile_cnt;
+    add_test_tile( topo, "snapmk", 0UL, ULONG_MAX );
+    for( ulong i=0UL; i<5UL; i++ ) add_test_tile( topo, "snapzp", i, ULONG_MAX );
+    add_test_tile( topo, "snaprd", 0UL, ULONG_MAX );
+    set_blocklist( topo, BLOCKLIST_0H( n ) );
+    topo->sleep_obj_id = efficient ? 0UL : ULONG_MAX;
+    fd_topob_auto_layout_cpus( topo, cpus );
+    fd_topob_sleep_finish( topo );
+    check_layout_invariants( topo, cpus, efficient, 0UL );
+
+    for( ulong i=snap0; i<topo->tile_cnt; i++ ) {
+      ulong cpu = topo->tiles[ i ].cpu_idx;
+      FD_TEST( cpu!=ULONG_MAX );
+      if( efficient ) continue;
+      ulong sibling = cpus->cpu[ cpu ].sibling;
+      for( ulong j=0UL; j<topo->tile_cnt; j++ ) {
+        fd_topo_tile_t const * mate = &topo->tiles[ j ];
+        if( mate->cpu_idx!=sibling || ( fd_topob_tile_class( mate->name ) & FD_TOPOB_TILE_STARTUP ) ) continue;
+        FD_TEST( n<41UL );
+      }
+    }
+  }
+}
+
 int
 main( int     argc,
       char ** argv ) {

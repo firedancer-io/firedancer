@@ -1022,7 +1022,8 @@ telemetry = true
     #  snapmk, snaprd, snapsv, snapzp
     #
     # These tiles do not use up CPU cycles while idle but increase
-    # memory usage (typically by a few GiB).
+    # memory usage (typically by a few GiB).  With affinity = "auto",
+    # snapmk, snaprd and each snapzp tile take a CPU like other tiles.
     #
     # If snapshot production is disabled, the validator will have to
     # download a snapshot on every restart.
@@ -1164,7 +1165,7 @@ telemetry = true
     # How many snapshot compressor tiles to run.  These tiles do not
     # consume CPU when idle.  If set to 0, snapshot creation and all
     # associated tiles are disabled.
-    snapzp_tile_count = 6
+    snapzp_tile_count = 5
 
     # How many snapshot server tiles to run.  These tiles do not consume
     # CPU when idle.
