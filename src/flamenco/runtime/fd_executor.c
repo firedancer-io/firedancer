@@ -1296,9 +1296,13 @@ fd_executor_txn_will_fail( fd_runtime_t *       runtime,
   fd_accdb_fork_id_t fork_id = bank->accdb_fork_id;
   *out_loaded_sz = 0UL;
 
+  ulong lamports[ MAX_TX_ACCOUNT_LOCKS ];
+  uint  data_len[ MAX_TX_ACCOUNT_LOCKS ];
+  fd_accdb_read_batch_meta( accdb, fork_id, txn_out->accounts.cnt, txn_out->accounts.keys, lamports, data_len );
+
   /* First, validate the fee payer */
-  ulong fee_payer_lamp = fd_accdb_lamports( accdb, fork_id, txn_out->accounts.keys[ FD_FEE_PAYER_TXN_IDX ].uc );
-  ulong fee_payer_dlen = fd_accdb_data_len( accdb, fork_id, txn_out->accounts.keys[ FD_FEE_PAYER_TXN_IDX ].uc );
+  ulong fee_payer_lamp = lamports[ FD_FEE_PAYER_TXN_IDX ];
+  ulong fee_payer_dlen = data_len[ FD_FEE_PAYER_TXN_IDX ];
   ulong min_balance    = fee_payer_dlen ? fd_rent_exempt_minimum_balance( &bank->f.rent, FD_SYSTEM_PROGRAM_NONCE_DLEN ) : 0UL;
   ulong fee            = fd_ulong_sat_add( txn_out->details.execution_fee, txn_out->details.priority_fee );
   if( (fee_payer_dlen && fee_payer_dlen!=FD_SYSTEM_PROGRAM_NONCE_DLEN) ||
@@ -1312,7 +1316,7 @@ fd_executor_txn_will_fail( fd_runtime_t *       runtime,
   ulong loaded_sz = fee_payer_dlen;
   for( ushort i=1; i<txn_out->accounts.cnt; i++ ) {
     if( FD_LIKELY( !fd_pubkey_eq( &txn_out->accounts.keys[ i ], &fd_sysvar_instructions_id ) ) ) {
-      loaded_sz += fd_accdb_data_len( accdb, fork_id, txn_out->accounts.keys[ i ].uc );
+      loaded_sz += data_len[ i ];
     }
   }
   *out_loaded_sz = loaded_sz;
@@ -1457,21 +1461,26 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
   /* If the programdata pushes the transaction over its loaded accounts
      data size limit, the transaction fails before executing.  Record
      the programdata sizes for that check instead of loading them. */
-  ulong pd_sz = 0UL;
-  for( ushort i=0; i<executable_acquire_cnt; i++ ) {
-    int dup = 0;
-    for( ushort j=0; j<i; j++ ) dup |= fd_pubkey_eq( &programdata_keys[ i ], &programdata_keys[ j ] );
-    if( !dup ) pd_sz += fd_accdb_data_len( runtime->accdb, bank->accdb_fork_id, pubkeys[ i ] );
-  }
-  if( FD_UNLIKELY( loaded_sz+pd_sz>txn_out->details.compute_budget.loaded_accounts_data_size_limit ) ) {
+  if( FD_UNLIKELY( executable_acquire_cnt ) ) {
+    ulong pd_lamports[ MAX_TX_ACCOUNT_LOCKS ];
+    uint  pd_data_len[ MAX_TX_ACCOUNT_LOCKS ];
+    fd_accdb_read_batch_meta( runtime->accdb, bank->accdb_fork_id, executable_acquire_cnt, programdata_keys, pd_lamports, pd_data_len );
+    ulong pd_sz = 0UL;
     for( ushort i=0; i<executable_acquire_cnt; i++ ) {
-      if( !fd_accdb_lamports( runtime->accdb, bank->accdb_fork_id, pubkeys[ i ] ) ) continue;
-      ushort s = txn_out->accounts.executable_skipped_cnt++;
-      txn_out->accounts.executable_skipped_key[ s ] = programdata_keys[ i ];
-      txn_out->accounts.executable_skipped_len[ s ] = fd_accdb_data_len( runtime->accdb, bank->accdb_fork_id, pubkeys[ i ] );
+      int dup = 0;
+      for( ushort j=0; j<i; j++ ) dup |= fd_pubkey_eq( &programdata_keys[ i ], &programdata_keys[ j ] );
+      if( !dup ) pd_sz += pd_data_len[ i ];
     }
-    executable_acquire_cnt = 0;
-    executable_account_cnt = 0;
+    if( FD_UNLIKELY( loaded_sz+pd_sz>txn_out->details.compute_budget.loaded_accounts_data_size_limit ) ) {
+      for( ushort i=0; i<executable_acquire_cnt; i++ ) {
+        if( !pd_lamports[ i ] ) continue;
+        ushort s = txn_out->accounts.executable_skipped_cnt++;
+        txn_out->accounts.executable_skipped_key[ s ] = programdata_keys[ i ];
+        txn_out->accounts.executable_skipped_len[ s ] = pd_data_len[ i ];
+      }
+      executable_acquire_cnt = 0;
+      executable_account_cnt = 0;
+    }
   }
 
   /* acquire_b must refund exactly what acquire_a reserved.  acquire_a
