@@ -22,6 +22,14 @@ fd_bonding_is_master( char const * device );
 uint
 fd_bonding_slave_cnt( char const * device );
 
+#define FD_BONDING_MODE_SZ (64UL)
+
+/* fd_bonding_read_mode reads the Linux bonding mode name from sysfs.
+   Returns 0 on success or -1 with errno set. */
+int
+fd_bonding_read_mode( char const * device,
+                      char         mode[ FD_BONDING_MODE_SZ ] );
+
 /* fd_bonding_is_lacp returns 1 if the given bond master is in 802.3ad
    (LACP link aggregation) mode.  Returns 0 if it is in any other mode,
    or if the bonding mode could not be determined (in which case a

@@ -35,6 +35,9 @@ FD_STATIC_ASSERT( FD_SLEEP_OUT_MAX ==FD_TOPO_MAX_TILE_OUT_LINKS, sleep_limits );
 /* Maximum number of additional ip addresses */
 #define FD_NET_MAX_SRC_ADDR 4
 
+/* Each member occupies one bit in the bond TX mask. */
+#define FD_TOPO_BOND_MEMBER_MAX (16UL)
+
 /* Maximum number of additional destinations for leader shreds and for retransmitted shreds */
 #define FD_TOPO_ADTL_DESTS_MAX ( 32UL)
 
@@ -226,9 +229,10 @@ struct fd_topo_tile {
       fd_topo_net_tile_t net;
 
       char  if_name[ 16 ];
-      char  members[ 16 ][ 16 ];
+      char  members[ FD_TOPO_BOND_MEMBER_MAX ][ 16 ];
       ulong member_cnt;
       uint  vf_index;
+      int   active_backup;
       uint  rx_queue_size;
       uint  tx_queue_size;
 
@@ -253,6 +257,9 @@ struct fd_topo_tile {
       ulong route_max;
       ulong route_peer_max;
       char  neigh_if[ 16 ];        /* neigh4 interface name */
+      char  bond_members[ FD_TOPO_BOND_MEMBER_MAX ][ 16 ];
+      ulong bond_member_cnt;
+      int   bond_lacp;
       ulong neigh4_obj_id;         /* neigh4 hash map */
     } netlink;
 

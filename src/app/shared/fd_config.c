@@ -10,7 +10,6 @@
 #include "../../disco/genesis/fd_genesis_cluster.h"
 #include "../../discof/genesis/fd_genesi_tile.h"
 #include "../../disco/net/fd_net_tile.h"
-#include "../../disco/net/fd_linux_bond.h"
 #include "../../disco/net/iavf/fd_iavf.h"
 #include "../../disco/pack/fd_pack_cost.h"
 #include "../../disco/pack/fd_microblock.h"
@@ -223,13 +222,9 @@ fd_config_fill_net( fd_config_t * config ) {
   if( 0==strcmp( config->net.provider, "iavf" ) ) {
     char members[ FD_IAVF_MEMBER_MAX ][ 16 ];
     ulong member_cnt;
-    if( FD_UNLIKELY( -1==fd_iavf_member_interfaces( config->net.interface, members, &member_cnt ) ) ) {
-      int err = errno;
-      if( err==EOPNOTSUPP && fd_bonding_is_active_backup( config->net.interface ) ) {
-        FD_LOG_ERR(( "IAVF does not support bond `%s` in active-backup mode. "
-                     "Only 802.3ad (LACP) bonds are currently supported.", config->net.interface ));
-      }
-      FD_LOG_ERR(( "IAVF requires ice or i40e PFs on a physical interface or 802.3ad bond (%i-%s)", err, fd_io_strerror( err ) ));
+    char diagnostic[ FD_IAVF_MEMBER_DIAG_SZ ];
+    if( FD_UNLIKELY( -1==fd_iavf_member_interfaces( config->net.interface, members, &member_cnt, NULL, diagnostic ) ) ) {
+      FD_LOG_ERR(( "%s", diagnostic ));
     }
   }
 

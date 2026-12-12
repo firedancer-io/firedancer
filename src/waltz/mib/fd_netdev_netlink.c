@@ -3,6 +3,7 @@
 #include "../../util/net/fd_ip4.h"
 #include "fd_netdev_tbl.h"
 #include <linux/if_link.h>
+#include <linux/if_bonding.h>
 
 #if !defined(__linux__)
 #error "fd_netdev_netlink.c requires a Linux system with kernel headers"
@@ -15,6 +16,70 @@
 #include <linux/ip.h>
 #include <linux/ipv6.h>
 #include <linux/if_tunnel.h>
+
+static struct rtattr const *
+find_link_attr( void const * attrs,
+                long         sz,
+                ushort       type ) {
+  for( struct rtattr const * a=attrs; RTA_OK( a, sz ); a=RTA_NEXT( a, sz ) ) {
+    if( (a->rta_type & NLA_TYPE_MASK)==type ) return a;
+  }
+  return NULL;
+}
+
+static struct rtattr const *
+child_attr( struct rtattr const * parent,
+            ushort                type ) {
+  return parent ? find_link_attr( RTA_DATA( parent ), (long)RTA_PAYLOAD( parent ), type ) : NULL;
+}
+
+int
+fd_netdev_netlink_bond_link( struct nlmsghdr const * nlh,
+                             uint                    ifindex,
+                             uint                    bond_ifindex,
+                             int                     lacp,
+                             fd_netdev_bond_link_t * link ) {
+  *link = (fd_netdev_bond_link_t){0};
+  if( nlh->nlmsg_type!=RTM_NEWLINK || nlh->nlmsg_len<NLMSG_LENGTH( sizeof(struct ifinfomsg) ) ) return -1;
+  struct ifinfomsg const * ifi = NLMSG_DATA( nlh );
+  if( ifi->ifi_family!=AF_UNSPEC || (uint)ifi->ifi_index!=ifindex ) return -1;
+  if( !(ifi->ifi_flags & IFF_UP) ) return 0;
+
+  long sz = (long)IFLA_PAYLOAD( nlh );
+  struct rtattr const * info = find_link_attr( IFLA_RTA( ifi ), sz, IFLA_LINKINFO );
+  struct rtattr const * agg;
+  if( ifindex==bond_ifindex ) {
+    struct rtattr const * kind = child_attr( info, IFLA_INFO_KIND );
+    if( !kind || RTA_PAYLOAD( kind )!=5UL || memcmp( RTA_DATA( kind ), "bond", 5UL ) ) return 0;
+    struct rtattr const * data = child_attr( info, IFLA_INFO_DATA );
+    struct rtattr const * mode = child_attr( data, IFLA_BOND_MODE );
+    if( !mode || RTA_PAYLOAD( mode )!=sizeof(uchar) ) return -1;
+    if( FD_LOAD( uchar, RTA_DATA( mode ) )!=(lacp ? BOND_MODE_8023AD : BOND_MODE_ACTIVEBACKUP) ) return 0;
+    if( !lacp ) {
+      struct rtattr const * active = child_attr( data, IFLA_BOND_ACTIVE_SLAVE );
+      if( active && RTA_PAYLOAD( active )==sizeof(uint) ) link->active_ifindex = FD_LOAD( uint, RTA_DATA( active ) );
+      return 0;
+    }
+    agg = child_attr( child_attr( data, IFLA_BOND_AD_INFO ), IFLA_BOND_AD_INFO_AGGREGATOR );
+  } else {
+    struct rtattr const * master = find_link_attr( IFLA_RTA( ifi ), sz, IFLA_MASTER );
+    if( !master || RTA_PAYLOAD( master )!=sizeof(uint) || FD_LOAD( uint, RTA_DATA( master ) )!=bond_ifindex ) return 0;
+    /* Linux bond_slave_can_tx requires a running member with carrier,
+       bond link status UP and member state ACTIVE. */
+    if( !(ifi->ifi_flags & IFF_LOWER_UP) ) return 0;
+    struct rtattr const * data  = child_attr( info, IFLA_INFO_SLAVE_DATA );
+    struct rtattr const * state = child_attr( data, IFLA_BOND_SLAVE_STATE );
+    struct rtattr const * mii   = child_attr( data, IFLA_BOND_SLAVE_MII_STATUS );
+    if( !state || RTA_PAYLOAD( state )!=sizeof(uchar) || FD_LOAD( uchar, RTA_DATA( state ) )!=BOND_STATE_ACTIVE ) return 0;
+    if( !mii   || RTA_PAYLOAD( mii   )!=sizeof(uchar) || FD_LOAD( uchar, RTA_DATA( mii   ) )!=BOND_LINK_UP      ) return 0;
+    agg = child_attr( data, IFLA_BOND_SLAVE_AD_AGGREGATOR_ID );
+  }
+  if( agg && RTA_PAYLOAD( agg )==sizeof(ushort) ) {
+    link->aggregator_id  = FD_LOAD( ushort, RTA_DATA( agg ) );
+    link->has_aggregator = 1;
+  }
+  return 0;
+}
 
 static fd_netdev_t *
 fd_netdev_init( fd_netdev_t * netdev ) {

@@ -177,12 +177,19 @@ setup_iavf_tile( fd_topo_t *             topo,
 
   FD_STATIC_ASSERT( sizeof(tile->iavf.if_name)==IF_NAMESIZE, str_bounds );
   fd_cstr_ncpy( tile->iavf.if_name, net_cfg->interface, IF_NAMESIZE );
-
+  char diagnostic[ FD_IAVF_MEMBER_DIAG_SZ ];
   if( first_tile!=NULL ) {
+    tile->iavf.active_backup = first_tile->iavf.active_backup;
     tile->iavf.member_cnt = first_tile->iavf.member_cnt;
     fd_memcpy( tile->iavf.members, first_tile->iavf.members, sizeof(tile->iavf.members) );
-  } else if( FD_UNLIKELY( -1==fd_iavf_member_interfaces( net_cfg->interface, tile->iavf.members, &tile->iavf.member_cnt ) ) ) {
-    FD_LOG_ERR(( "IAVF member discovery failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+  } else if( FD_UNLIKELY( -1==fd_iavf_member_interfaces( net_cfg->interface, tile->iavf.members, &tile->iavf.member_cnt,
+                                                        &tile->iavf.active_backup, diagnostic ) ) ) {
+    FD_LOG_ERR(( "%s", diagnostic ));
+  } else if( 0!=strcmp( net_cfg->interface, tile->iavf.members[0] ) ) {
+    FD_STATIC_ASSERT( FD_IAVF_MEMBER_MAX==FD_TOPO_BOND_MEMBER_MAX, member_cnt );
+    fd_memcpy( netlink_tile->netlink.bond_members, tile->iavf.members, sizeof(tile->iavf.members) );
+    netlink_tile->netlink.bond_member_cnt = tile->iavf.member_cnt;
+    netlink_tile->netlink.bond_lacp       = !tile->iavf.active_backup;
   }
 
   tile->iavf.net.bind_address = net_cfg->bind_address_parsed;

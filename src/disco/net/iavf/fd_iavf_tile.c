@@ -76,6 +76,8 @@ typedef struct fd_iavf_tile_vf fd_iavf_tile_vf_t;
 struct __attribute__((aligned(64UL))) fd_iavf_tile {
   fd_iavf_tile_vf_t     vfs[ FD_IAVF_MEMBER_MAX ];
   ulong                 vf_cnt;
+  int                   active_backup;
+  ushort                tx_eligible_vfs;
   ulong                 tx_vf_idx;
   ulong                 rx_next_vf;
   /* vf_link_usable shares tile 0's PF link decision with the other tiles. */
@@ -304,11 +306,25 @@ fd_iavf_tile_select_tx_vf( fd_iavf_tile_t * ctx,
   ulong available[ FD_IAVF_MEMBER_MAX ];
   ulong available_cnt = 0UL;
   for( ulong vf_idx=0UL; vf_idx<ctx->vf_cnt; vf_idx++ ) {
-    if( ctx->vfs[vf_idx].vf_info.link_usable ) {
+    if( (ctx->tx_eligible_vfs & (1U<<vf_idx)) && ctx->vfs[vf_idx].vf_info.link_usable ) {
       available[ available_cnt++ ] = vf_idx;
     }
   }
   return 0!=available_cnt ? available[ hash%available_cnt ] : ULONG_MAX;
+}
+
+static void
+fd_iavf_tile_set_tx_mask( fd_iavf_tile_t * ctx,
+                          ushort           tx_mask ) {
+  ushort removed = (ushort)(ctx->tx_eligible_vfs & ~tx_mask);
+  for( ulong i=0UL; i<ctx->vf_cnt; i++ ) {
+    if( !(removed & (1U<<i)) ) continue;
+    /* Discard the member's TX batch that has not reached the NIC. */
+    fd_iavf_queue_t * queue = &ctx->vfs[i].tx_queue;
+    ctx->metrics.tx_no_link_cnt += queue->prod-queue->posted;
+    queue->prod = queue->posted;
+  }
+  ctx->tx_eligible_vfs = tx_mask;
 }
 
 static inline int
@@ -448,17 +464,23 @@ before_frag( fd_iavf_tile_t * ctx,
 
   if( !fd_net_tx_select( &ctx->net, sig ) ) return 1;
 
-  ulong const hash = fd_disco_netmux_sig_hash( sig );
-  fd_net_tx_route_t const * route = &ctx->net.tx_route;
-  ctx->tx_vf_idx = route->use_loopback ? 0UL : fd_iavf_tile_select_tx_vf( ctx, hash );
-  if( FD_UNLIKELY( ctx->tx_vf_idx==ULONG_MAX ) ) {
-    ctx->metrics.tx_no_link_cnt++;
-    return 1;
-  }
-  fd_iavf_queue_t const * tx_queue = &ctx->vfs[ ctx->tx_vf_idx ].tx_queue;
-  if( FD_UNLIKELY( !route->use_loopback && tx_queue->prod-tx_queue->cons>=tx_queue->depth-1UL ) ) {
-    ctx->metrics.tx_no_buffer_cnt++;
-    return 1;
+  fd_net_tx_route_t * route = &ctx->net.tx_route;
+  /* Use the first VF's next TX buffer for loopback and socket fallback,
+     even when its link is down. */
+  ctx->tx_vf_idx = 0UL;
+  if( !route->use_loopback && !route->routing_failure ) {
+    ulong vf_idx = fd_iavf_tile_select_tx_vf( ctx, fd_disco_netmux_sig_hash( sig ) );
+    if( FD_UNLIKELY( vf_idx==ULONG_MAX ) ) {
+      ctx->net.metrics.tx_slow_path_reason_cnt[ FD_METRICS_ENUM_PKT_TX_SLOW_PATH_REASON_V_NO_USABLE_TX_MEMBER_IDX ]++;
+      route->routing_failure = 1;
+    } else {
+      fd_iavf_queue_t const * tx_queue = &ctx->vfs[ vf_idx ].tx_queue;
+      if( FD_UNLIKELY( tx_queue->prod-tx_queue->cons>=tx_queue->depth-1UL ) ) {
+        ctx->metrics.tx_no_buffer_cnt++;
+        return 1;
+      }
+      ctx->tx_vf_idx = vf_idx;
+    }
   }
 
   fd_net_tx_route_result_increment( &ctx->net );
@@ -474,7 +496,11 @@ during_frag( fd_iavf_tile_t * ctx,
              ulong            chunk,
              ulong            frame_sz,
              ulong            ctl ) {
-  (void)seq; (void)sig; (void)ctl;
+  (void)seq; (void)ctl;
+  if( FD_UNLIKELY( ctx->net.in_kind[in_idx]==FD_NET_IN_KIND_IPROUTE && (sig & FD_NETLINK_BOND_SIG) ) ) {
+    FD_TEST( !frame_sz );
+    return;
+  }
   fd_net_in_frag_validate( &ctx->net, in_idx, chunk, frame_sz );
 
   if( FD_UNLIKELY( fd_net_iproute_msg_stage( &ctx->net, in_idx, chunk, frame_sz ) ) ) return;
@@ -496,9 +522,13 @@ after_frag( fd_iavf_tile_t *    ctx,
             ulong               tsorig,
             ulong               tspub,
             fd_stem_context_t * stem ) {
-  (void)seq; (void)sig; (void)tsorig; (void)tspub;
+  (void)seq; (void)tsorig; (void)tspub;
 
   if( FD_UNLIKELY( ctx->net.in_kind[ in_idx ]==FD_NET_IN_KIND_IPROUTE ) ) {
+    if( sig & FD_NETLINK_BOND_SIG ) {
+      fd_iavf_tile_set_tx_mask( ctx, (ushort)sig );
+      return;
+    }
     fd_iproute_msg_t const * msg = &ctx->net.iproute_msg;
     if( msg->op==FD_IPROUTE_OP_FLUSH ) {
       fd_fib4_clear( ctx->net.router.fib_local );
@@ -527,8 +557,8 @@ after_frag( fd_iavf_tile_t *    ctx,
 
   if( FD_UNLIKELY( !fd_net_tx_pkt_prep( &ctx->net, frame, &frame_sz, in_idx ) ) ) return;
 
-  /* Packets that failed userland routing are sent on net.sock starting
-     at the IPv4 header, and the kernel builds the L2 header.  The send
+  /* Socket fallback sends on net.sock starting at the IPv4 header,
+     and the kernel builds the L2 header.  The send
      is synchronous, so no descriptor is posted and the chunk is reused. */
   if( FD_UNLIKELY( ctx->net.tx_route.routing_failure ) ) {
     if( FD_LIKELY( fd_net_tx_sock_send( &ctx->net, frame, frame_sz ) ) ) {
@@ -578,6 +608,10 @@ after_frag( fd_iavf_tile_t *    ctx,
     return;
   }
 
+  if( ctx->active_backup ) {
+    /* fail_over_mac=active changes the bond MAC along with the active PF. */
+    fd_memcpy( ((fd_eth_hdr_t *)frame)->src, vf->vf_info.mac_addr, 6UL );
+  }
   fd_iavf_hw_tx_enqueue( vf, frame_sz );
   ctx->net.metrics.tx_gre_cnt += (ulong)ctx->net.tx_route.use_gre;
   ulong const pending_desc_cnt = tx_queue->prod-tx_queue->posted;
@@ -968,13 +1002,14 @@ privileged_init( fd_topo_t const *      topo,
   fd_iavf_tile_t const * owner = fd_topo_obj_laddr( topo, topo->tiles[ owner_tile_id ].tile_obj_id );
   ctx->vf_link_usable_shared = owner->vf_link_usable;
 
+  ctx->active_backup = tile->iavf.active_backup;
+  /* Netlink sets the TX mask for bonds. For a standalone PF, set its VF's bit here. */
+  ctx->tx_eligible_vfs = (ushort)(0==strcmp( tile->iavf.if_name, tile->iavf.members[0] ));
   /* Queue IDs match IAVF tile indices */
   for( ulong vf_idx=0UL; vf_idx<ctx->vf_cnt; vf_idx++ ) {
     fd_iavf_tile_vf_t * vf = &ctx->vfs[vf_idx];
-    char const * pf_if = tile->iavf.members[vf_idx];
-
     if( FD_UNLIKELY( -1==fd_iavf_hw_map_regs( vf, tile->kind_id ) ) ) {
-      FD_LOG_ERR(( "VF register mapping for PF %s failed (%i-%s)", pf_if, errno, fd_io_strerror( errno ) ));
+      FD_LOG_ERR(( "VF register mapping for PF %s failed (%i-%s)", tile->iavf.members[vf_idx], errno, fd_io_strerror( errno ) ));
     }
   }
 
