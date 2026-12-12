@@ -493,14 +493,14 @@ fd_accdb_probe_pd_this_fork( fd_accdb_t *       accdb,
    account data length.  This permits bounded owner checks on accounts
    that are too large to load.
 
-   On MISS, *out_lamports is zero and the other outputs are undefined.
-   Otherwise, the call fills out_lamports, out_executable and
-   out_data_len.  It also fills out_owner and the requested out_data
-   unless the read was deferred.
+   On MISS, *out_lamports is zero.  The call leaves *out_executable
+   and *out_data_len unchanged.  Otherwise it fills all three values.
+   It also fills out_owner and the requested out_data unless the
+   disk read was deferred.
 
    Returns FD_ACCDB_READ_ONE_NOCACHE_MISS when the account does not
    exist, FD_ACCDB_READ_ONE_NOCACHE_CACHE when read from cache, or
-   FD_ACCDB_READ_ONE_NOCACHE_DISK for an immediate or deferred disk read.
+   FD_ACCDB_READ_ONE_NOCACHE_DISK for immediate or deferred disk I/O.
 
    The function takes no reference; nothing needs to be released. */
 
