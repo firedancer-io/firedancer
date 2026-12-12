@@ -44,7 +44,7 @@ struct fd_snapzp {
   fd_backup_overrun_t * overrun;
   fd_backup_stats_t *   stats;
   fd_accdb_t *       accdb;
-  fd_accdb_fork_id_t fork_id;
+  uint               root_gen; /* accdb generation of the snapshot */
 
   /* compression buffer */
   ZSTD_CCtx *   zst;
@@ -307,7 +307,7 @@ msg_start( fd_snapzp_t *                 ctx,
            fd_backup_start_msg_t const * frag ) {
   FD_CHECK_CRIT( frag->snap_idx < ctx->snap_fd_cnt, "invalid snapshot pool slot" );
   ctx->snap_fd       = FD_SNAP_DIO_FD( frag->snap_idx );
-  ctx->fork_id       = (fd_accdb_fork_id_t){ .val = frag->fork_id };
+  ctx->root_gen      = frag->root_gen;
   ctx->snapshot_slot = frag->slot;
   ctx->slot_lo       = frag->slot_lo;
 
@@ -627,6 +627,14 @@ msg_acc_cache( fd_snapzp_t *                 ctx,
   }
 }
 
+/* delta_ord_sort orders an incremental batch's reads by file offset
+   (key<<8|i; key 0: in a cache line or not found, read first). */
+
+#define SORT_NAME        delta_ord_sort
+#define SORT_KEY_T       ulong
+#define SORT_BEFORE(a,b) ( (a)<(b) )
+#include "../../util/tmpl/fd_sort.c"
+
 static void
 msg_acc_delta( fd_snapzp_t *                 ctx,
                fd_backup_delta_msg_t const * batch ) {
@@ -636,8 +644,17 @@ msg_acc_delta( fd_snapzp_t *                 ctx,
 
   ulong const rec_max = sizeof(snap_acc_hdr_t) + FD_RUNTIME_ACC_SZ_MAX;
   FD_STATIC_ASSERT( sizeof(snap_acc_hdr_t)+FD_RUNTIME_ACC_SZ_MAX<=RAW_BUF_SZ, raw_buf_too_small );
+  FD_STATIC_ASSERT( FD_BACKUP_CACHE_PARA<=256UL, ord_idx_bits );
 
-  for( ulong i=0UL; i<(ulong)batch->cnt; i++ ) {
+  ulong cnt = batch->cnt;
+  ulong ord[ FD_BACKUP_CACHE_PARA ];
+  ulong tmp[ FD_BACKUP_CACHE_PARA ];
+  fd_accdb_snap_locate( ctx->accdb, ctx->root_gen, cnt, batch->pubkey[ 0 ].uc, ord );
+  for( ulong i=0UL; i<cnt; i++ ) ord[ i ] = ( ord[ i ]<<8 ) | i;
+  ulong const * sorted = delta_ord_sort_stable_fast( ord, cnt, tmp );
+
+  for( ulong j=0UL; j<cnt; j++ ) {
+    ulong i = sorted[ j ] & 0xFFUL;
     if( FD_UNLIKELY( ctx->raw_buf.size + rec_max > RAW_BUF_SZ ) ) zip_flush( ctx );
 
     ulong            start = ctx->raw_buf.size;
@@ -648,9 +665,9 @@ msg_acc_delta( fd_snapzp_t *                 ctx,
     ulong lamports   = 0UL;
     ulong data_len   = 0UL;
     int   executable = 0;
-    int source = fd_accdb_read_one_nocache( ctx->accdb, ctx->fork_id, batch->pubkey[ i ].uc,
-                                            &lamports, &executable, hdr->owner.uc,
-                                            ctx->raw + start + sizeof(snap_acc_hdr_t), &data_len );
+    int source = fd_accdb_read_one_snap( ctx->accdb, ctx->root_gen, batch->pubkey[ i ].uc,
+                                         &lamports, &executable, hdr->owner.uc,
+                                         ctx->raw + start + sizeof(snap_acc_hdr_t), &data_len );
     FD_CHECK_CRIT( data_len<=FD_RUNTIME_ACC_SZ_MAX, "accdb returned oversized account" );
     hdr->lamports   = lamports;
     hdr->executable = (uchar)!!executable;

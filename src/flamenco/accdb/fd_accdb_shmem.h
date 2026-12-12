@@ -14,6 +14,11 @@
    are successively colder compaction tiers: partitions at layer K are
    compacted into layer K+1. */
 
+/* FD_ACCDB_PARTITION_CNT_MAX bounds partition_cnt (partition indices
+   are packed into 13 bits of a file offset). */
+
+#define FD_ACCDB_PARTITION_CNT_MAX (1UL<<13)
+
 #define FD_ACCDB_COMPACTION_LAYER_CNT (3UL)
 
 #define FD_ACCDB_COMPACTION_THRESHOLD_PCT (30UL)
@@ -150,6 +155,7 @@ struct fd_accdb_shmem_partition_info {
   ulong write_offset_raw;   /* active head's reservation tip, may exceed the partition size */
   ulong bytes_freed;        /* bytes marked freed within the partition          */
   ulong compaction_offset;  /* current compaction read offset within partition  */
+  ulong compaction_epoch;   /* enqueue order while queued (lower is earlier)     */
   ulong read_ops;
   ulong bytes_read;
   ulong write_ops;
@@ -195,6 +201,26 @@ fd_accdb_shmem_writer_barrier_poll( fd_accdb_shmem_t const *          accdb,
 
 ulong const *
 fd_accdb_shmem_snapshot_sync( fd_accdb_shmem_t const * accdb );
+
+/* fd_accdb_shmem_snap_disk_hold tells compaction to hold any partition
+   not yet marked scanned (fd_accdb_shmem_snap_scanned).  Called by
+   snaprd when it begins capturing partition bounds for a full disk
+   scan (before its writer barrier), so compaction stays unblocked
+   through the cache pass and pauses only for the disk scan. */
+
+void
+fd_accdb_shmem_snap_disk_hold( fd_accdb_shmem_t * accdb );
+
+/* fd_accdb_shmem_snap_scanned tells compaction that the running full
+   snapshot's disk scan is done with partition_idx: every record in it
+   the snapshot holds has been resolved, or the scan does not read it.
+   Compaction holds a partition until then once snap_disk_hold is set
+   (fd_accdb.c "Snapshot keep").  Called by the producer while
+   snapshot_sync is RUNNING. */
+
+void
+fd_accdb_shmem_snap_scanned( fd_accdb_shmem_t * accdb,
+                             ulong              partition_idx );
 
 FD_PROTOTYPES_END
 
