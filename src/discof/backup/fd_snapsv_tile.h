@@ -27,12 +27,14 @@
    - tspub: unix nanosecond timestamp of event (**not tickcount**) */
 
 #define FD_SNAPSV_WAKE_PERIOD ((long)50e6) /*   50 ms */
+#define FD_SNAPSV_POLL_PERIOD ((long) 1e6) /*    1 ms */
 #define FD_SNAPSV_SYNC_PERIOD ((long)50e6) /*   50 ms */
 #define FD_SNAPSV_SYNC_EXPIRY ((long) 1e9) /* 1000 ms */
 
 /* FD_SNAPSV_MSG_* give message types */
 
-#define FD_SNAPSV_MSG_SNAP 1 /* fd_snapsv_msg_snap_t */
+#define FD_SNAPSV_MSG_SNAP      1 /* fd_snapsv_msg_snap_t for a snapshot */
+#define FD_SNAPSV_MSG_FAST_BOOT 2 /* fd_snapsv_msg_snap_t for a fast boot stream */
 
 /* FD_SNAPSV_CLOSE_* give reasons an upload ended */
 

@@ -311,6 +311,21 @@ struct fiber {
       ulong              idx;
       int                evicted;
     } evict;
+
+    struct {
+      fd_accdb_fork_id_t fork_id;
+      uchar              pubkey[ 32UL ];
+      ulong              slot;
+      ulong              lamports;
+      int                cached; /* stream mode, the record stays in the cache */
+    } snapshot_write;
+
+    struct {
+      fd_accdb_fork_id_t fork_id;
+      uchar              pubkey[ 32UL ];
+      ulong              lamports; /* what the loader writes */
+      ulong              kind;     /* which lookup to run */
+    } lookup;
   };
 };
 typedef struct fiber fiber_t;
@@ -410,6 +425,62 @@ fiber_release_write( fiber_t *          fiber,
   fiber->release_write.lamports = lamports;
   fd_memcpy( fiber->release_write.pubkey, pubkey, 32UL );
   fd_racesan_async_new( fiber->async, fiber->stack, FIBER_STACK_MAX, fiber_release_write_exec, fiber );
+  return fiber->async;
+}
+
+/* snapshot write fiber: the snapshot loader writes one empty account
+   on fork_id, full-snapshot mode, or stream mode kept in the cache. */
+
+static void
+fiber_snapshot_write_exec( void * _ctx ) {
+  fiber_t * f = _ctx;
+  ulong         slots      [1] = { f->snapshot_write.slot     };
+  ulong         lamports   [1] = { f->snapshot_write.lamports };
+  ulong         data_lens  [1] = { 0UL };
+  int           executables[1] = { 0 };
+  ulong         file_offsets[1] = { 0UL };
+
+  fd_accdb_disk_meta_t meta;
+  memcpy( meta.pubkey, f->snapshot_write.pubkey, 32UL );
+  meta.size       = 0U;
+  meta.generation = 0U;
+  memset( meta.owner, 0, 32UL );
+  uchar const * pks[1] = { meta.pubkey };
+  if( !f->snapshot_write.cached ) {
+    file_offsets[0] = fd_accdb_snapshot_reserve_write( f->accdb, sizeof(fd_accdb_disk_meta_t), 0UL );
+    FD_TEST( pwrite( g_fd, meta.b, sizeof(meta), (long)file_offsets[0] )==(long)sizeof(meta) );
+  }
+  int mode = f->snapshot_write.cached ? FD_ACCDB_SNAPSHOT_MODE_STREAM : FD_ACCDB_SNAPSHOT_MODE_FULL;
+
+  ulong ignored;
+  ulong replaced;
+  ulong loaded;
+  ulong replaced_lamports;
+  ulong ignored_lamports;
+  uchar results[1];
+  uint  replaced_sizes[1];
+  int err = fd_accdb_snapshot_write_batch( f->accdb, f->snapshot_write.fork_id, mode, 1UL, pks, slots, lamports,
+                                           data_lens, executables, file_offsets,
+                                           &ignored, &replaced, &loaded,
+                                           &replaced_lamports, &ignored_lamports, replaced_sizes, results );
+  FD_TEST( !err );
+}
+
+static fd_racesan_async_t *
+fiber_snapshot_write( fiber_t *          fiber,
+                     fd_accdb_t *       accdb,
+                     fd_accdb_fork_id_t fork_id,
+                     uchar const *      pubkey,
+                     ulong              slot,
+                     ulong              lamports,
+                     int                cached ) {
+  fiber->accdb                  = accdb;
+  fiber->snapshot_write.fork_id  = fork_id;
+  fiber->snapshot_write.slot     = slot;
+  fiber->snapshot_write.lamports = lamports;
+  fiber->snapshot_write.cached   = cached;
+  memcpy( fiber->snapshot_write.pubkey, pubkey, 32UL );
+  fd_racesan_async_new( fiber->async, fiber->stack, FIBER_STACK_MAX, fiber_snapshot_write_exec, fiber );
   return fiber->async;
 }
 
@@ -599,6 +670,55 @@ fiber_nocache( fiber_t *          fiber,
   fiber->nocache.expect_data_fill = expect_data_fill;
   fd_memcpy( fiber->nocache.pubkey, pubkey, 32UL );
   fd_racesan_async_new( fiber->async, fiber->stack, FIBER_STACK_MAX, fiber_nocache_exec, fiber );
+  return fiber->async;
+}
+
+/* lookup fiber: one read-only lookup of an empty account the loader
+   may be writing.  It sees the account from before or after the
+   write.  Kind 5 reads the loading state first: once no load runs, an
+   account only in the snapshots must be found. */
+
+static void
+fiber_lookup_exec( void * _ctx ) {
+  fiber_t *          f        = _ctx;
+  fd_accdb_fork_id_t fork_id  = f->lookup.fork_id;
+  uchar const *      pubkey   = f->lookup.pubkey;
+  ulong              lamports = 0UL;
+  switch( f->lookup.kind ) {
+    case 0UL: lamports = fd_accdb_lamports( f->accdb, fork_id, pubkey );                                                 break;
+    case 1UL: FD_TEST( !fd_accdb_data_len( f->accdb, fork_id, pubkey ) );                                                break;
+    case 2UL: FD_TEST( fd_accdb_exists( f->accdb, fork_id, pubkey )<=fd_accdb_has_record( f->accdb, fork_id, pubkey ) ); break;
+    case 3UL: {
+      int   pd_write;
+      ulong data_len;
+      fd_accdb_probe_pd_this_fork( f->accdb, fork_id, pubkey, &pd_write, &data_len, &lamports );
+      break;
+    }
+    case 5UL: FD_TEST( fd_accdb_snapshot_still_loading( f->accdb ) || fd_accdb_exists( f->accdb, fork_id, pubkey ) ); break;
+    default: {
+      int   executable;
+      ulong data_len;
+      uchar owner[ 32UL ];
+      if( fd_accdb_read_one_nocache( f->accdb, fork_id, pubkey, &lamports, &executable, owner, g_nocache_data, &data_len )==FD_ACCDB_READ_ONE_NOCACHE_MISS ) lamports = 0UL;
+      break;
+    }
+  }
+  FD_TEST( !lamports || lamports==f->lookup.lamports );
+}
+
+static fd_racesan_async_t *
+fiber_lookup( fiber_t *          fiber,
+              fd_accdb_t *       accdb,
+              fd_accdb_fork_id_t fork_id,
+              uchar const *      pubkey,
+              ulong              lamports,
+              ulong              kind ) {
+  fiber->accdb           = accdb;
+  fiber->lookup.fork_id  = fork_id;
+  fiber->lookup.lamports = lamports;
+  fiber->lookup.kind     = kind;
+  memcpy( fiber->lookup.pubkey, pubkey, 32UL );
+  fd_racesan_async_new( fiber->async, fiber->stack, FIBER_STACK_MAX, fiber_lookup_exec, fiber );
   return fiber->async;
 }
 
@@ -1112,6 +1232,178 @@ test_acquire_vs_release( void ) {
   join_delete( ctl );
   join_delete( jr );
   join_delete( jw );
+  test_shmem_delete();
+}
+
+/* test_release_vs_snapshot_write: a live commit on a fork the snapshot
+   loader cannot see races the loader writing the same key.  Whichever
+   side lands first, the commit must never be lost, its fork must keep
+   reading it, and the loader's fork must read the snapshot copy. */
+
+static void
+test_release_vs_snapshot_write( void ) {
+  test_shmem_new();
+  fd_accdb_t * ctl = join_new();
+  fd_accdb_t * jw  = join_new();
+  fd_accdb_t * jl  = join_new();
+
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( ctl, SENTINEL );
+  fd_accdb_fork_id_t full = fd_accdb_attach_child( ctl, root );
+  fd_accdb_fork_id_t live = fd_accdb_attach_child( ctl, root );
+  fd_accdb_snapshot_load_begin( ctl );
+
+  for( ulong i=0UL; i<ITER_DEFAULT; i++ ) {
+    /* Cycle the keys so both fresh keys and keys with earlier versions
+       are covered. */
+    uchar key[ 32UL ]; mk_key( 43UL + (i & 255UL), key );
+
+    fd_racesan_weave_t w[1];
+    fd_racesan_weave_new( w );
+    fd_racesan_weave_add( w, fiber_release_write( &g_fiber[0], jw, live, key, 400UL+i ) );
+    fd_racesan_weave_add( w, fiber_snapshot_write( &g_fiber[1], jl, full, key, 10UL+i, 100UL+i, 0 ) );
+    fd_racesan_weave_exec_rand( w, fd_ulong_hash( i ^ g_seed_base ), STEP_MAX );
+    FD_TEST( !w->rem_cnt );
+    fd_racesan_weave_delete( w );
+    fiber_done( &g_fiber[0] );
+    fiber_done( &g_fiber[1] );
+
+    FD_TEST( fd_accdb_lamports( ctl, live, key )==400UL+i );
+    FD_TEST( fd_accdb_lamports( ctl, full, key )==100UL+i );
+    FD_TEST( fd_accdb_lamports( ctl, root, key )==0UL );
+  }
+
+  fd_accdb_snapshot_load_end( ctl );
+  join_delete( ctl );
+  join_delete( jw );
+  join_delete( jl );
+  test_shmem_delete();
+}
+
+/* test_release_vs_snapshot_write_cached: test_release_vs_snapshot_write
+   with the loader keeping its record in the cache. */
+
+static void
+test_release_vs_snapshot_write_cached( void ) {
+  test_shmem_new();
+  fd_accdb_t * ctl = join_new();
+  fd_accdb_t * jw  = join_new();
+  fd_accdb_t * jl  = join_new();
+
+  fd_accdb_fork_id_t root   = fd_accdb_attach_child( ctl, SENTINEL );
+  fd_accdb_fork_id_t stream = fd_accdb_attach_child( ctl, root );
+  fd_accdb_fork_id_t live   = fd_accdb_attach_child( ctl, root );
+  fd_accdb_snapshot_load_begin( ctl );
+
+  for( ulong i=0UL; i<ITER_DEFAULT; i++ ) {
+    uchar key[ 32UL ]; mk_key( 43UL + (i & 255UL), key );
+
+    fd_racesan_weave_t w[1];
+    fd_racesan_weave_new( w );
+    fd_racesan_weave_add( w, fiber_release_write( &g_fiber[0], jw, live, key, 400UL+i ) );
+    fd_racesan_weave_add( w, fiber_snapshot_write( &g_fiber[1], jl, stream, key, 10UL+i, 100UL+i, 1 ) );
+    fd_racesan_weave_exec_rand( w, fd_ulong_hash( i ^ g_seed_base ), STEP_MAX );
+    FD_TEST( !w->rem_cnt );
+    fd_racesan_weave_delete( w );
+    fiber_done( &g_fiber[0] );
+    fiber_done( &g_fiber[1] );
+
+    FD_TEST( fd_accdb_lamports( ctl, live,   key )==400UL+i );
+    FD_TEST( fd_accdb_lamports( ctl, root,   key )==0UL );
+    /* A repeat of the key is ignored, so the stream keeps the first
+       version it wrote. */
+    FD_TEST( fd_accdb_lamports( ctl, stream, key )==100UL+(i & 255UL) );
+  }
+
+  fd_accdb_snapshot_load_end( ctl );
+  join_delete( ctl );
+  join_delete( jw );
+  join_delete( jl );
+  test_shmem_delete();
+}
+
+/* test_acquire_vs_snapshot_write_cached_tiny: with a cache of a few
+   class-0 lines, each cached stream record evicts an earlier one to
+   disk while a reader on a child fork reads the record written in
+   the previous round. */
+
+static void
+test_acquire_vs_snapshot_write_cached_tiny( void ) {
+  test_shmem_new_tiny();
+  fd_accdb_t * ctl = join_new();
+  fd_accdb_t * jr  = join_new();
+  fd_accdb_t * jl  = join_new();
+
+  fd_accdb_fork_id_t root   = fd_accdb_attach_child( ctl, SENTINEL );
+  fd_accdb_fork_id_t stream = fd_accdb_attach_child( ctl, root );
+  fd_accdb_fork_id_t child  = fd_accdb_attach_child( ctl, stream );
+  fd_accdb_snapshot_load_begin( ctl );
+
+  /* 256 keys cycle, so later rounds repeat keys (ignored) while the
+     reader keeps cold loading evicted ones. */
+  for( ulong i=0UL; i<ITER_DEFAULT; i++ ) {
+    ulong k = i & 255UL;
+    uchar key[ 32UL ]; mk_key( 1000UL+k, key );
+
+    fd_racesan_weave_t w[1];
+    fd_racesan_weave_new( w );
+    if( i ) {
+      ulong kp = (i-1UL) & 255UL;
+      uchar prev[ 32UL ]; mk_key( 1000UL+kp, prev );
+      fd_racesan_weave_add( w, fiber_acquire_expect( &g_fiber[0], jr, child, prev, 1000UL+kp ) );
+    }
+    fd_racesan_weave_add( w, fiber_snapshot_write( &g_fiber[1], jl, stream, key, 10UL+i, 1000UL+k, 1 ) );
+    fd_racesan_weave_exec_rand( w, fd_ulong_hash( i ^ g_seed_base ), STEP_MAX );
+    FD_TEST( !w->rem_cnt );
+    fd_racesan_weave_delete( w );
+    if( i ) fiber_done( &g_fiber[0] );
+    fiber_done( &g_fiber[1] );
+
+    FD_TEST( fd_accdb_lamports( ctl, child, key )==1000UL+k );
+  }
+
+  fd_accdb_snapshot_load_end( ctl );
+  join_delete( ctl );
+  join_delete( jr );
+  join_delete( jl );
+  test_shmem_delete();
+}
+
+/* test_lookup_vs_snapshot_write: each read-only lookup of a key races
+   the loader writing that key.  A lookup that finds the key's chain
+   locked waits for the loader.  Every round uses a fresh key, so it
+   races a real insert, and the rounds fit the account pool. */
+
+static void
+test_lookup_vs_snapshot_write( void ) {
+  test_shmem_new();
+  fd_accdb_t * ctl = join_new();
+  fd_accdb_t * jr  = join_new();
+  fd_accdb_t * jl  = join_new();
+
+  fd_accdb_fork_id_t root   = fd_accdb_attach_child( ctl, SENTINEL );
+  fd_accdb_fork_id_t stream = fd_accdb_attach_child( ctl, root );
+  fd_accdb_snapshot_load_begin( ctl );
+
+  for( ulong i=0UL; i<1000UL; i++ ) {
+    uchar key[ 32UL ]; mk_key( 2000UL+i, key );
+
+    fd_racesan_weave_t w[1];
+    fd_racesan_weave_new( w );
+    fd_racesan_weave_add( w, fiber_lookup( &g_fiber[0], jr, stream, key, 100UL+i, i%5UL ) );
+    fd_racesan_weave_add( w, fiber_snapshot_write( &g_fiber[1], jl, stream, key, 10UL+i, 100UL+i, 1 ) );
+    fd_racesan_weave_exec_rand( w, fd_ulong_hash( i ^ g_seed_base ), STEP_MAX );
+    FD_TEST( !w->rem_cnt );
+    fd_racesan_weave_delete( w );
+    fiber_done( &g_fiber[0] );
+    fiber_done( &g_fiber[1] );
+
+    FD_TEST( fd_accdb_lamports( ctl, stream, key )==100UL+i );
+  }
+
+  fd_accdb_snapshot_load_end( ctl );
+  join_delete( ctl );
+  join_delete( jr );
+  join_delete( jl );
   test_shmem_delete();
 }
 
@@ -1983,6 +2275,47 @@ nocache_check( fd_accdb_t *       accdb,
   FD_TEST( lam==lamports && owner[ 0 ]==owner0 && len==data_len );
   if( len ) FD_TEST( g_cold_data[ 0 ]==fill && g_cold_data[ len/2UL ]==fill && g_cold_data[ len-1UL ]==fill );
   return r;
+}
+
+/* test_snapshot_write_cached_vs_evict: the cache evicts a stream
+   record's line after the loader published it and before the record is
+   linked into its chain.  The line is written back, the record is
+   linked unbound and reads right from disk. */
+
+static void
+test_snapshot_write_cached_vs_evict( void ) {
+  test_shmem_new();
+  fd_accdb_t * ctl = join_new();
+  fd_accdb_t * jl  = join_new();
+
+  fd_accdb_fork_id_t root   = fd_accdb_attach_child( ctl, SENTINEL );
+  fd_accdb_fork_id_t stream = fd_accdb_attach_child( ctl, root );
+  fd_accdb_snapshot_load_begin( ctl );
+
+  uchar key[ 32UL ]; mk_key( 4000UL, key );
+  fd_racesan_async_t * l = fiber_snapshot_write( &g_fiber[0], jl, stream, key, 10UL, 123UL, 1 );
+  FD_TEST( fd_racesan_async_step_until( l, "accdb_snapshot_write:pre_link", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+
+  /* The record took the first line of its class. */
+  fd_accdb_cache_line_t * line = fd_accdb_debug_line_addr( ctl, 0UL, 0UL );
+  fd_accdb_accmeta_t *    m    = accmeta_at( ctl, line->acc_idx );
+  FD_TEST( line->state==FD_ACCDB_LINE_SHARED && m->lamports==123UL );
+  FD_TEST( acc_bound( m ) && acc_off( m )==FD_ACCDB_OFF_DIRTY( FD_ACCDB_ACC_CIDX_PACK( 0UL, 0UL ) ) );
+
+  ulong wr0 = fd_accdb_metrics( ctl )->write_ops;
+  FD_TEST( evict_line( ctl, 0UL, 0UL ) );
+  FD_TEST( fd_accdb_metrics( ctl )->write_ops>wr0 );
+  FD_TEST( !acc_bound( m ) && FD_ACCDB_OFF_CLEAN( acc_off( m ) ) );
+
+  async_finish( l );
+  fiber_done( &g_fiber[0] );
+  FD_TEST( fd_accdb_lamports( ctl, stream, key )==123UL );
+  FD_TEST( nocache_check( ctl, stream, key, 123UL, 0, 0UL, 0 )==FD_ACCDB_READ_ONE_NOCACHE_DISK );
+
+  fd_accdb_snapshot_load_end( ctl );
+  join_delete( ctl );
+  join_delete( jl );
+  test_shmem_delete();
 }
 
 /* freed_total is the bytes marked freed over every partition. */
@@ -3436,6 +3769,528 @@ catch_up( fd_accdb_t * jb ) {
   }
 }
 
+/* Fast boot.  The snapshots behind the stream are written on the root
+   fork (snap) and hidden, and the stream's fork (stream) is rooted from
+   the start, while forks are rooted and purged beside the loaders. */
+
+/* linked_cnt is the number of records in the index.  loader is the
+   join the snapshot records were written through. */
+
+static ulong
+linked_cnt( fd_accdb_t * loader ) {
+  fd_accdb_flush_metrics( loader );
+  return fd_accdb_shmetrics( loader )->accounts_total;
+}
+
+static void
+hidden_load_begin( fd_accdb_t *         ctl,
+                   fd_accdb_fork_id_t * snap,
+                   fd_accdb_fork_id_t * stream ) {
+  *snap   = fd_accdb_attach_child( ctl, SENTINEL );
+  *stream = fd_accdb_attach_child( ctl, *snap );
+  fd_accdb_snapshot_hide_parent( ctl, *stream );
+  fd_accdb_snapshot_load_begin( ctl );
+  catch_up( ctl );
+}
+
+static void
+hidden_load_end( fd_accdb_t * ctl ) {
+  fd_accdb_snapshot_load_mark_written( ctl );
+  while( fd_accdb_snapshot_still_loading( ctl ) ) drain_background( ctl );
+  catch_up( ctl );
+}
+
+static void
+seq_snapshot_write( fd_accdb_t *       accdb,
+                    fd_accdb_fork_id_t fork_id,
+                    uchar const *      key,
+                    ulong              slot,
+                    ulong              lamports,
+                    int                cached ) {
+  async_finish( fiber_snapshot_write( &g_fiber[3], accdb, fork_id, key, slot, lamports, cached ) );
+  fiber_done( &g_fiber[3] );
+}
+
+#define ITER_HIDDEN (300UL)
+
+/* test_snapshot_write_vs_root_hidden: a fork that wrote a key is
+   rooted while a snapshot tile writes its copy of the key.  The rooted
+   version must be the only one left, whichever lands first.  On odd
+   rounds the rooted version deletes an account the stream had sent. */
+
+static void
+test_snapshot_write_vs_root_hidden( void ) {
+  test_shmem_new();
+  fd_accdb_t * ctl = join_new();
+  fd_accdb_t * jl  = join_new();
+  fd_accdb_t * jb  = join_new();
+
+  fd_accdb_fork_id_t snap;
+  fd_accdb_fork_id_t stream;
+  hidden_load_begin( ctl, &snap, &stream );
+
+  fd_accdb_fork_id_t root = stream;
+  for( ulong i=0UL; i<ITER_HIDDEN; i++ ) {
+    uchar key [ 32UL ]; mk_key(  5000UL+i, key  );
+    uchar key2[ 32UL ]; mk_key( 15000UL+i, key2 );
+    ulong lamports = (i&1UL) ? 0UL : 400UL+i;
+    if( !lamports ) seq_snapshot_write( jl, stream, key, 20UL, 300UL+i, 1 );
+
+    /* The fork writes a second key, before or after: the accdb tile
+       works on the two chains one after the other, and the copy can
+       land in between. */
+    fd_accdb_fork_id_t a = fd_accdb_attach_child( ctl, root );
+    if(   i&2UL  ) seq_write( ctl, a, key2, 900UL+i, NULL );
+    seq_write( ctl, a, key, lamports, NULL );
+    if( !(i&2UL) ) seq_write( ctl, a, key2, 900UL+i, NULL );
+    fd_accdb_advance_root( ctl, a );
+
+    fd_racesan_weave_t w[1];
+    fd_racesan_weave_new( w );
+    fd_racesan_weave_add( w, fiber_background(     &g_fiber[0], jb ) );
+    fd_racesan_weave_add( w, fiber_snapshot_write( &g_fiber[1], jl, snap, key, 10UL, 100UL+i, 0 ) );
+    fd_racesan_weave_exec_rand( w, fd_ulong_hash( i ^ g_seed_base ), STEP_MAX );
+    FD_TEST( !w->rem_cnt );
+    fd_racesan_weave_delete( w );
+    fiber_done( &g_fiber[0] );
+    fiber_done( &g_fiber[1] );
+    catch_up( ctl );
+
+    FD_TEST( linked_cnt( jl )==2UL*(i+1UL) );
+    FD_TEST( fd_accdb_lamports( ctl, a, key )==lamports && fd_accdb_lamports( ctl, a, key2 )==900UL+i );
+    root = a;
+  }
+
+  /* The deletion markers stay when the load ends. */
+  hidden_load_end( ctl );
+  FD_TEST( linked_cnt( jl )==2UL*ITER_HIDDEN );
+  for( ulong i=0UL; i<ITER_HIDDEN; i++ ) {
+    uchar key[ 32UL ]; mk_key( 5000UL+i, key );
+    FD_TEST( fd_accdb_lamports( ctl, root, key )==( (i&1UL) ? 0UL : 400UL+i ) );
+  }
+
+  join_delete( ctl );
+  join_delete( jl );
+  join_delete( jb );
+  test_shmem_delete();
+}
+
+/* test_stream_write_vs_root_hidden: as above with the stream's record
+   of the key as the late writer.  On odd rounds a snapshot copy is
+   already there. */
+
+static void
+test_stream_write_vs_root_hidden( void ) {
+  test_shmem_new();
+  fd_accdb_t * ctl = join_new();
+  fd_accdb_t * jl  = join_new();
+  fd_accdb_t * jb  = join_new();
+
+  fd_accdb_fork_id_t snap;
+  fd_accdb_fork_id_t stream;
+  hidden_load_begin( ctl, &snap, &stream );
+
+  fd_accdb_fork_id_t root = stream;
+  for( ulong i=0UL; i<ITER_HIDDEN; i++ ) {
+    uchar key[ 32UL ]; mk_key( 6000UL+i, key );
+    if( i&1UL ) seq_snapshot_write( jl, snap, key, 10UL, 100UL+i, 0 );
+
+    fd_accdb_fork_id_t a = fd_accdb_attach_child( ctl, root );
+    seq_write( ctl, a, key, 400UL+i, NULL );
+    fd_accdb_advance_root( ctl, a );
+
+    fd_racesan_weave_t w[1];
+    fd_racesan_weave_new( w );
+    fd_racesan_weave_add( w, fiber_background(     &g_fiber[0], jb ) );
+    fd_racesan_weave_add( w, fiber_snapshot_write( &g_fiber[1], jl, stream, key, 20UL, 300UL+i, 1 ) );
+    fd_racesan_weave_exec_rand( w, fd_ulong_hash( i ^ g_seed_base ), STEP_MAX );
+    FD_TEST( !w->rem_cnt );
+    fd_racesan_weave_delete( w );
+    fiber_done( &g_fiber[0] );
+    fiber_done( &g_fiber[1] );
+    catch_up( ctl );
+
+    FD_TEST( linked_cnt( jl )==i+1UL );
+    FD_TEST( fd_accdb_lamports( ctl, a, key )==400UL+i );
+    root = a;
+  }
+
+  hidden_load_end( ctl );
+  FD_TEST( linked_cnt( jl )==ITER_HIDDEN );
+  for( ulong i=0UL; i<ITER_HIDDEN; i++ ) {
+    uchar key[ 32UL ]; mk_key( 6000UL+i, key );
+    FD_TEST( fd_accdb_lamports( ctl, root, key )==400UL+i );
+  }
+
+  join_delete( ctl );
+  join_delete( jl );
+  join_delete( jb );
+  test_shmem_delete();
+}
+
+/* test_snapshot_write_vs_purge_hidden: a dead fork that wrote a key is
+   purged while a snapshot tile writes its copy of the key.  The copy
+   must survive, stay hidden while the load runs and show after.  On
+   odd rounds the copy is already there and the stream's record of the
+   key is the late writer: it replaces the copy. */
+
+static void
+test_snapshot_write_vs_purge_hidden( void ) {
+  test_shmem_new();
+  fd_accdb_t * ctl = join_new();
+  fd_accdb_t * jl  = join_new();
+  fd_accdb_t * jb  = join_new();
+
+  fd_accdb_fork_id_t snap;
+  fd_accdb_fork_id_t stream;
+  hidden_load_begin( ctl, &snap, &stream );
+
+  for( ulong i=0UL; i<ITER_HIDDEN; i++ ) {
+    uchar key[ 32UL ]; mk_key( 7000UL+i, key );
+    if( i&1UL ) seq_snapshot_write( jl, snap, key, 10UL, 100UL+i, 0 );
+
+    fd_accdb_fork_id_t dead = fd_accdb_attach_child( ctl, stream );
+    seq_write( ctl, dead, key, 400UL+i, NULL );
+    fd_accdb_purge( ctl, dead );
+
+    fd_racesan_weave_t w[1];
+    fd_racesan_weave_new( w );
+    fd_racesan_weave_add( w, fiber_background( &g_fiber[0], jb ) );
+    if( i&1UL ) fd_racesan_weave_add( w, fiber_snapshot_write( &g_fiber[1], jl, stream, key, 20UL, 300UL+i, 1 ) );
+    else        fd_racesan_weave_add( w, fiber_snapshot_write( &g_fiber[1], jl, snap,   key, 10UL, 100UL+i, 0 ) );
+    fd_racesan_weave_exec_rand( w, fd_ulong_hash( i ^ g_seed_base ), STEP_MAX );
+    FD_TEST( !w->rem_cnt );
+    fd_racesan_weave_delete( w );
+    fiber_done( &g_fiber[0] );
+    fiber_done( &g_fiber[1] );
+    catch_up( ctl );
+
+    FD_TEST( linked_cnt( jl )==i+1UL );
+    FD_TEST( fd_accdb_lamports( ctl, stream, key )==( (i&1UL) ? 300UL+i : 0UL ) );
+  }
+
+  hidden_load_end( ctl );
+  FD_TEST( linked_cnt( jl )==ITER_HIDDEN );
+  for( ulong i=0UL; i<ITER_HIDDEN; i++ ) {
+    uchar key[ 32UL ]; mk_key( 7000UL+i, key );
+    FD_TEST( fd_accdb_lamports( ctl, stream, key )==( (i&1UL) ? 300UL+i : 100UL+i ) );
+  }
+
+  join_delete( ctl );
+  join_delete( jl );
+  join_delete( jb );
+  test_shmem_delete();
+}
+
+/* test_snapshot_write_vs_first_root_hidden: the stream fork's own
+   root is applied while a snapshot tile writes its copy of a key the
+   stream already sent.  The copy must be dropped whichever lands
+   first: the stream fork counts as rooted from the start. */
+
+static void
+test_snapshot_write_vs_first_root_hidden( void ) {
+  test_shmem_new();
+  fd_accdb_t * ctl = join_new();
+  fd_accdb_t * jl  = join_new();
+  fd_accdb_t * jb  = join_new();
+
+  uchar key[ 32UL ]; mk_key( 9000UL, key );
+  for( ulong i=0UL; i<ITER_HIDDEN; i++ ) {
+    fd_accdb_reset( ctl );
+    fd_accdb_fork_id_t snap   = fd_accdb_attach_child( ctl, SENTINEL );
+    fd_accdb_fork_id_t stream = fd_accdb_attach_child( ctl, snap );
+    fd_accdb_snapshot_hide_parent( ctl, stream );
+    fd_accdb_snapshot_load_begin( ctl );
+    seq_snapshot_write( jl, stream, key, 20UL, 300UL+i, 1 );
+
+    fd_racesan_weave_t w[1];
+    fd_racesan_weave_new( w );
+    fd_racesan_weave_add( w, fiber_background(     &g_fiber[0], jb ) );
+    fd_racesan_weave_add( w, fiber_snapshot_write( &g_fiber[1], jl, snap, key, 10UL, 100UL+i, 0 ) );
+    fd_racesan_weave_exec_rand( w, fd_ulong_hash( i ^ g_seed_base ), STEP_MAX );
+    FD_TEST( !w->rem_cnt );
+    fd_racesan_weave_delete( w );
+    fiber_done( &g_fiber[0] );
+    fiber_done( &g_fiber[1] );
+    catch_up( ctl );
+
+    FD_TEST( linked_cnt( jl )==1UL );
+    FD_TEST( fd_accdb_lamports( ctl, stream, key )==300UL+i );
+    hidden_load_end( ctl );
+    FD_TEST( linked_cnt( jl )==1UL );
+    FD_TEST( fd_accdb_lamports( ctl, stream, key )==300UL+i );
+  }
+
+  join_delete( ctl );
+  join_delete( jl );
+  join_delete( jb );
+  test_shmem_delete();
+}
+
+/* test_load_end_vs_lookup: the accdb tile ends a fast boot load while
+   a block's fork reads.  An account only in the snapshots reads as
+   missing or as loaded.  An account the stream sent reads as the
+   stream's record throughout, also where that says the account does
+   not exist. */
+
+static void
+test_load_end_vs_lookup( void ) {
+  test_shmem_new();
+  fd_accdb_t * ctl = join_new();
+  fd_accdb_t * jl  = join_new();
+  fd_accdb_t * jb  = join_new();
+  fd_accdb_t * jr0 = join_new();
+  fd_accdb_t * jr1 = join_new();
+  fd_accdb_t * jr2 = join_new();
+
+  uchar k_snap[ 32UL ]; mk_key( 8001UL, k_snap );
+  uchar k_both[ 32UL ]; mk_key( 8002UL, k_both );
+  uchar k_gone[ 32UL ]; mk_key( 8003UL, k_gone );
+  uchar k_mark[ 32UL ]; mk_key( 8004UL, k_mark );
+
+  for( ulong i=0UL; i<ITER_HIDDEN; i++ ) {
+    fd_accdb_reset( ctl );
+    fd_accdb_fork_id_t snap;
+    fd_accdb_fork_id_t stream;
+    hidden_load_begin( ctl, &snap, &stream );
+
+    seq_snapshot_write( jl, snap,   k_snap, 10UL, 101UL, 0 );
+    seq_snapshot_write( jl, snap,   k_both, 10UL, 102UL, 0 );
+    seq_snapshot_write( jl, stream, k_both, 20UL, 202UL, 1 );
+    seq_snapshot_write( jl, snap,   k_gone, 10UL, 103UL, 0 );
+    seq_snapshot_write( jl, stream, k_gone, 20UL, 0UL,   1 );
+    seq_snapshot_write( jl, snap,   k_mark, 10UL, 0UL,   0 );
+
+    fd_accdb_fork_id_t block = fd_accdb_attach_child( ctl, stream );
+    FD_TEST( fd_accdb_lamports( ctl, block, k_snap )==0UL   );
+    FD_TEST( fd_accdb_lamports( ctl, block, k_both )==202UL );
+    fd_accdb_snapshot_load_mark_written( ctl );
+
+    fd_racesan_weave_t w[1];
+    fd_racesan_weave_new( w );
+    fd_racesan_weave_add( w, fiber_compact_loop(   &g_fiber[0], jb, 2 ) );
+    fd_racesan_weave_add( w, fiber_lookup(         &g_fiber[1], jr0, block, k_snap, 101UL, (i&1UL) ? 5UL : (i/2UL)%5UL ) );
+    fd_racesan_weave_add( w, fiber_acquire_expect( &g_fiber[2], jr1, block, k_both, 202UL ) );
+    fd_racesan_weave_add( w, fiber_lookup(         &g_fiber[3], jr2, block, k_gone, 0UL, (i/5UL)%5UL ) );
+    fd_racesan_weave_exec_rand( w, fd_ulong_hash( i ^ g_seed_base ), STEP_MAX );
+    FD_TEST( !w->rem_cnt );
+    fd_racesan_weave_delete( w );
+    for( ulong f=0UL; f<4UL; f++ ) fiber_done( &g_fiber[ f ] );
+    while( fd_accdb_snapshot_still_loading( ctl ) ) drain_background( ctl );
+    catch_up( ctl );
+
+    FD_TEST( fd_accdb_lamports( ctl, block, k_snap )==101UL );
+    FD_TEST( fd_accdb_lamports( ctl, block, k_both )==202UL );
+    FD_TEST( fd_accdb_lamports( ctl, block, k_gone )==0UL   );
+    FD_TEST( fd_accdb_lamports( ctl, block, k_mark )==0UL   );
+    FD_TEST( linked_cnt( jl )==4UL );
+  }
+
+  join_delete( ctl );
+  join_delete( jl );
+  join_delete( jb );
+  join_delete( jr0 );
+  join_delete( jr1 );
+  join_delete( jr2 );
+  test_shmem_delete();
+}
+
+/* test_stream_unlink_vs_walk: a reader stands on the hidden snapshot
+   copy of X while the stream's record of X replaces it.  X, Y and K
+   share a hash chain:
+
+       Y (head) -> snapshot copy of X -> K (tail)
+
+   The reader wants K.  It is parked at the first post_next (on Y,
+   holding next == the copy); the stream tile writes X, which unlinks
+   the copy and hands it to the accdb tile; the reader resumes, loads
+   the copy's next (now a stack link), and must see the mark, restart,
+   and find K.  On odd rounds the accdb tile has taken the copy over
+   before the reader resumes. */
+
+static void
+test_stream_unlink_vs_walk( void ) {
+  test_shmem_new();
+  fd_accdb_t * ctl = join_new();
+  fd_accdb_t * jl  = join_new();
+  fd_accdb_t * jr  = join_new();
+  fd_accdb_t * jb  = join_new();
+
+  ulong chain_msk = g_shmem->chain_cnt-1UL;
+  uchar K[ 32UL ]; mk_key( 9000UL, K );
+  uchar X[ 32UL ];
+  uchar Y[ 32UL ];
+  ulong hk = fd_hash32( K, g_shmem->seed ) & chain_msk;
+  ulong j  = 1UL;
+  for(;; j++ ) {
+    mk_key( 9000UL+j, X );
+    if( ( fd_hash32( X, g_shmem->seed ) & chain_msk )==hk ) break;
+  }
+  for( j++;; j++ ) {
+    mk_key( 9000UL+j, Y );
+    if( ( fd_hash32( Y, g_shmem->seed ) & chain_msk )==hk ) break;
+  }
+
+  for( ulong i=0UL; i<ITER_HIDDEN; i++ ) {
+    fd_accdb_reset( ctl );
+    fd_accdb_fork_id_t snap;
+    fd_accdb_fork_id_t stream;
+    hidden_load_begin( ctl, &snap, &stream );
+    fd_accdb_fork_id_t block = fd_accdb_attach_child( ctl, stream );
+
+    seq_snapshot_write( jl, stream, K, 20UL, 500UL+i, 1 );  /* tail */
+    seq_snapshot_write( jl, snap,   X, 10UL, 100UL,   0 );  /* the copy */
+    seq_snapshot_write( jl, stream, Y, 20UL, 600UL,   1 );  /* head */
+
+    fd_racesan_async_t * ra = fiber_acquire_expect( &g_fiber[0], jr, block, K, 500UL+i );
+    FD_TEST( fd_racesan_async_step_until( ra, "accdb_acquire:post_next", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+
+    seq_snapshot_write( jl, stream, X, 20UL, 300UL, 1 );
+    FD_TEST( g_shmem->unlinked_head!=UINT_MAX );
+    if( i&1UL ) {
+      fd_accdb_snapshot_load_mark_written( ctl );
+      drain_background( jb );
+      FD_TEST( g_shmem->unlinked_head==UINT_MAX && g_shmem->deferred_acc_head!=UINT_MAX );
+    }
+
+    async_finish( ra );  /* expect_lamports==500+i is the oracle */
+    fiber_done( &g_fiber[0] );
+
+    if( i&1UL ) catch_up( ctl );
+    else        hidden_load_end( ctl );
+    FD_TEST( g_shmem->unlinked_head==UINT_MAX && g_shmem->deferred_acc_head==UINT_MAX );
+    FD_TEST( fd_accdb_lamports( ctl, block, K )==500UL+i );
+    FD_TEST( fd_accdb_lamports( ctl, block, X )==300UL );
+    FD_TEST( linked_cnt( jl )==3UL );
+  }
+
+  join_delete( ctl );
+  join_delete( jl );
+  join_delete( jr );
+  join_delete( jb );
+  test_shmem_delete();
+}
+
+/* test_unlinked_push_vs_pass: two stream writers each replace a
+   snapshot copy while the accdb tile runs a pass.  The pass takes the
+   copies handed over so far, whatever the order of the two pushes and
+   its own exchange, and the rest waits for the end of the load. */
+
+static void
+test_unlinked_push_vs_pass( void ) {
+  test_shmem_new();
+  fd_accdb_t * ctl = join_new();
+  fd_accdb_t * jl0 = join_new();
+  fd_accdb_t * jl1 = join_new();
+  fd_accdb_t * jb  = join_new();
+
+  uchar k0[ 32UL ]; mk_key( 9500UL, k0 );
+  uchar k1[ 32UL ]; mk_key( 9501UL, k1 );
+  uchar kb[ 32UL ]; mk_key( 9502UL, kb );
+
+  for( ulong i=0UL; i<ITER_HIDDEN; i++ ) {
+    fd_accdb_reset( ctl );
+    fd_accdb_fork_id_t snap;
+    fd_accdb_fork_id_t stream;
+    hidden_load_begin( ctl, &snap, &stream );
+    seq_snapshot_write( jl0, snap, k0, 10UL, 100UL, 0 );
+    seq_snapshot_write( jl0, snap, k1, 10UL, 101UL, 0 );
+
+    /* A root gives the accdb tile a pass. */
+    fd_accdb_fork_id_t a = fd_accdb_attach_child( ctl, stream );
+    seq_write( ctl, a, kb, 500UL+i, NULL );
+    fd_accdb_advance_root( ctl, a );
+
+    fd_racesan_weave_t w[1];
+    fd_racesan_weave_new( w );
+    fd_racesan_weave_add( w, fiber_background(     &g_fiber[0], jb ) );
+    fd_racesan_weave_add( w, fiber_snapshot_write( &g_fiber[1], jl0, stream, k0, 20UL, 200UL, 1 ) );
+    fd_racesan_weave_add( w, fiber_snapshot_write( &g_fiber[2], jl1, stream, k1, 20UL, 201UL, 1 ) );
+    fd_racesan_weave_exec_rand( w, fd_ulong_hash( i ^ g_seed_base ), STEP_MAX );
+    FD_TEST( !w->rem_cnt );
+    fd_racesan_weave_delete( w );
+    for( ulong f=0UL; f<3UL; f++ ) fiber_done( &g_fiber[ f ] );
+    catch_up( ctl );
+
+    hidden_load_end( ctl );
+    FD_TEST( g_shmem->unlinked_head==UINT_MAX && g_shmem->deferred_acc_head==UINT_MAX );
+    FD_TEST( fd_accdb_lamports( ctl, a, k0 )==200UL && fd_accdb_lamports( ctl, a, k1 )==201UL );
+    FD_TEST( fd_accdb_lamports( ctl, a, kb )==500UL+i );
+    fd_accdb_flush_metrics( jl1 );
+    FD_TEST( linked_cnt( jl0 )==3UL );
+  }
+
+  join_delete( ctl );
+  join_delete( jl0 );
+  join_delete( jl1 );
+  join_delete( jb );
+  test_shmem_delete();
+}
+
+/* test_prewalk_vs_stream_unlink: the accdb tile's read-ahead of a
+   chain stands on a snapshot copy while the stream's record replaces
+   it.  K and X share a hash chain:
+
+       block's K (head) -> snapshot copy of X
+
+   The tile roots the block.  Its read-ahead is parked about to load
+   the copy's next; the stream tile writes X, which unlinks the copy
+   and hands it over; the read-ahead resumes on a stack link and must
+   end.  On odd rounds another copy is already on the stack. */
+
+static void
+test_prewalk_vs_stream_unlink( void ) {
+  test_shmem_new();
+  fd_accdb_t * ctl = join_new();
+  fd_accdb_t * jl  = join_new();
+  fd_accdb_t * jb  = join_new();
+
+  ulong chain_msk = g_shmem->chain_cnt-1UL;
+  uchar K[ 32UL ]; mk_key( 9600UL, K );
+  uchar X[ 32UL ];
+  uchar Z[ 32UL ]; mk_key( 9599UL, Z );
+  ulong hk = fd_hash32( K, g_shmem->seed ) & chain_msk;
+  for( ulong j=1UL;; j++ ) {
+    mk_key( 9600UL+j, X );
+    if( ( fd_hash32( X, g_shmem->seed ) & chain_msk )==hk ) break;
+  }
+
+  for( ulong i=0UL; i<ITER_HIDDEN; i++ ) {
+    fd_accdb_reset( ctl );
+    fd_accdb_fork_id_t snap;
+    fd_accdb_fork_id_t stream;
+    hidden_load_begin( ctl, &snap, &stream );
+    seq_snapshot_write( jl, snap, X, 10UL, 100UL, 0 );
+    if( i&1UL ) {
+      seq_snapshot_write( jl, snap,   Z, 10UL, 101UL, 0 );
+      seq_snapshot_write( jl, stream, Z, 20UL, 301UL, 1 );
+    }
+
+    fd_accdb_fork_id_t a = fd_accdb_attach_child( ctl, stream );
+    seq_write( ctl, a, K, 500UL+i, NULL );
+    fd_accdb_advance_root( ctl, a );
+
+    fd_racesan_async_t * bg = fiber_background( &g_fiber[0], jb );
+    FD_TEST( fd_racesan_async_step_until( bg, "accdb_prewalk:pre_next", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+
+    seq_snapshot_write( jl, stream, X, 20UL, 300UL, 1 );
+
+    async_finish( bg );
+    fiber_done( &g_fiber[0] );
+    catch_up( ctl );
+
+    FD_TEST( fd_accdb_lamports( ctl, a, K )==500UL+i && fd_accdb_lamports( ctl, a, X )==300UL );
+    FD_TEST( linked_cnt( jl )==( (i&1UL) ? 3UL : 2UL ) );
+    hidden_load_end( ctl );
+    FD_TEST( g_shmem->unlinked_head==UINT_MAX && g_shmem->deferred_acc_head==UINT_MAX );
+  }
+
+  join_delete( ctl );
+  join_delete( jl );
+  join_delete( jb );
+  test_shmem_delete();
+}
+
 /* T1 fibers, woven against T2: purge, advance_root, initial root
    attach (result in probe.fork_id) and reset. */
 
@@ -3472,6 +4327,55 @@ fiber_t1( fiber_t *          fiber,
   fiber->probe.fork_id = fork_id;
   fd_racesan_async_new( fiber->async, fiber->stack, FIBER_STACK_MAX, exec, fiber );
   return fiber->async;
+}
+
+/* attach-after-load fiber: what replay does at the end of a fast boot
+   load.  It waits for the load to end, then starts a block. */
+
+static void
+fiber_attach_after_load_exec( void * _ctx ) {
+  fiber_t * f = _ctx;
+  while( fd_accdb_snapshot_still_loading( f->accdb ) ) fd_racesan_hook( "test:still_loading" );
+  f->probe.fork_id = fd_accdb_attach_child( f->accdb, f->probe.fork_id );
+}
+
+/* test_load_end_vs_attach: the fork pool is full when a fast boot load
+   ends (the two held forks take the last two slots).  A block started
+   once the load has ended must find a slot: by then the held slots are
+   on their way out and the attach waits for them. */
+
+static void
+test_load_end_vs_attach( void ) {
+  test_shmem_new();
+  fd_accdb_t * ctl = join_new();
+  fd_accdb_t * jb  = join_new();
+  fd_accdb_t * ja  = join_new();
+
+  for( ulong i=0UL; i<ITER_HIDDEN; i++ ) {
+    fd_accdb_reset( ctl );
+    fd_accdb_fork_id_t snap;
+    fd_accdb_fork_id_t stream;
+    hidden_load_begin( ctl, &snap, &stream );
+    fd_accdb_fork_id_t tip = stream;
+    for( ulong k=0UL; k<T_MAX_LIVE_SLOTS-2UL; k++ ) tip = fd_accdb_attach_child( ctl, tip );
+    fd_accdb_snapshot_load_mark_written( ctl );
+
+    fd_racesan_weave_t w[1];
+    fd_racesan_weave_new( w );
+    fd_racesan_weave_add( w, fiber_compact_loop(      &g_fiber[0], jb, 16 ) );
+    fd_racesan_weave_add( w, fiber_t1( &g_fiber[1], fiber_attach_after_load_exec, ja, tip ) );
+    fd_racesan_weave_exec_rand( w, fd_ulong_hash( i ^ g_seed_base ), STEP_MAX );
+    FD_TEST( !w->rem_cnt );
+    fd_racesan_weave_delete( w );
+    fiber_done( &g_fiber[0] );
+    fiber_done( &g_fiber[1] );
+    catch_up( ctl );
+  }
+
+  join_delete( ctl );
+  join_delete( jb );
+  join_delete( ja );
+  test_shmem_delete();
 }
 
 /* test_root_lag_reads: T1 roots several levels ahead of T2 and keeps
@@ -3906,6 +4810,20 @@ main( int     argc,
     TEST( test_initial_root_vs_pass ),
     TEST( test_slot_reuse_descends ),
     TEST( test_reset_vs_pass ),
+    TEST( test_release_vs_snapshot_write ),
+    TEST( test_release_vs_snapshot_write_cached ),
+    TEST( test_acquire_vs_snapshot_write_cached_tiny ),
+    TEST( test_lookup_vs_snapshot_write ),
+    TEST( test_snapshot_write_cached_vs_evict ),
+    TEST( test_snapshot_write_vs_root_hidden ),
+    TEST( test_stream_write_vs_root_hidden ),
+    TEST( test_snapshot_write_vs_purge_hidden ),
+    TEST( test_snapshot_write_vs_first_root_hidden ),
+    TEST( test_load_end_vs_lookup ),
+    TEST( test_stream_unlink_vs_walk ),
+    TEST( test_unlinked_push_vs_pass ),
+    TEST( test_prewalk_vs_stream_unlink ),
+    TEST( test_load_end_vs_attach ),
     {0}
   };
 # undef TEST

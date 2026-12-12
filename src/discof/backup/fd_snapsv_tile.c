@@ -18,6 +18,9 @@
 
 #define _GNU_SOURCE
 #include "fd_snapsv_tile.h"
+#include "fd_strmk_tile.h"
+#include <sys/syscall.h>
+#include <sys/stat.h>
 #include "fd_snapmk_tile.h"
 #include "../../disco/fd_clock_tile.h"
 #include "../../disco/stem/fd_stem.h"
@@ -27,6 +30,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <linux/futex.h>
@@ -86,7 +90,7 @@ snap_key_hash( snap_key_t const * key,
 
 /* Tile state */
 
-#define IN_LINK_MAX 1 /* cannot trivially grow */
+#define IN_LINK_MAX 2 /* snapmk_out and strmk_out */
 
 /* 8 ought to be enough ... The SQE/CQE count per conn is limited due
    to fixed depth pipelining. */
@@ -142,6 +146,7 @@ struct snapsv_conn {
     uint  head:1;        /* HEAD request? */
     uint  get_snap:1;    /* GET request for a snapshot? (streaming) */
     uint  incremental:1; /* incremental snap requested? */
+    uint  fast_boot:1;   /* redirect to the fast boot stream after the one at stream.slot? */
   } req;
 
   struct {
@@ -161,6 +166,14 @@ struct snapsv_conn {
     ulong req_sent; /* payload bytes handed to the socket */
     uint  range:1;  /* range request? */
   } snap;
+
+  /* a fast boot stream request, served from a pool file instead of a
+     snapshot */
+  struct {
+    uint  active:1;
+    uint  idx;  /* pool file */
+    ulong slot; /* start slot of the stream the request names, checked on every read */
+  } stream;
 
   fd_kernel_timespec_t idle_timeout;
 
@@ -221,7 +234,21 @@ struct fd_snapsv {
   /* snapshot files */
   int dir_fd;
 
+  /* Fast boot stream files, served for fast boot.  slot[ i ] is the
+     slot the stream in pool file i starts at, ULONG_MAX while
+     the file is not served. */
+  struct {
+    ulong max;
+    ulong slot  [ FD_STRMK_POOL_MAX ];
+    uchar hash  [ FD_STRMK_POOL_MAX ][ 32 ];
+    int   fd    [ FD_STRMK_POOL_MAX ];
+    int   closed[ FD_STRMK_POOL_MAX ];
+    int   conn; /* a conn is being sent a fast boot stream */
+    long  next; /* when to look at those conns again */
+  } fast_boot;
+
   /* tango input links */
+  ulong in_cnt;
   uchar in_kind[ IN_LINK_MAX ];
   struct {
     void * mem;
@@ -277,6 +304,7 @@ typedef union snapsv_udata snapsv_udata_t;
 FD_STATIC_ASSERT( sizeof(snapsv_udata_t)==sizeof(ulong), layout );
 
 #define IN_KIND_SNAPMK 0
+#define IN_KIND_STRMK  1
 
 static ulong
 scratch_align( void ) {
@@ -285,7 +313,7 @@ scratch_align( void ) {
 
 FD_FN_PURE static ulong
 snapsv_fd_max( fd_topo_tile_t const * tile ) {
-  return FIXED_FD_CNT + tile->snapsv.snap_max + tile->snapsv.conn_max;
+  return FIXED_FD_CNT + tile->snapsv.snap_max + tile->snapsv.fast_boot_stream_max + tile->snapsv.conn_max;
 }
 
 FD_FN_PURE static ulong
@@ -341,6 +369,11 @@ snapsv_listen( fd_ip6_addr_t const * listen_addr,
   optval = 1;
   if( FD_UNLIKELY( -1==setsockopt( sock_fd, SOL_SOCKET, SO_REUSEPORT, &optval, sizeof(int) ) ) ) {
     FD_LOG_ERR(( "setsockopt(SOL_SOCKET,SO_REUSEPORT) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+  }
+  /* a fast boot stream is sent in small pieces as it grows */
+  optval = 1;
+  if( FD_UNLIKELY( -1==setsockopt( sock_fd, IPPROTO_TCP, TCP_NODELAY, &optval, sizeof(int) ) ) ) {
+    FD_LOG_ERR(( "setsockopt(IPPROTO_TCP,TCP_NODELAY) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
   }
   /* TCP urgent meaningless for snapshot protocol */
   optval = 1;
@@ -441,12 +474,19 @@ privileged_init( fd_topo_t const *      topo,
     FD_LOG_ERR(( "io_uring_register_buffers() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
   }
 
+  ctx->fast_boot.max = tile->snapsv.fast_boot_stream_max;
+  FD_CHECK_ERR( ctx->fast_boot.max<=FD_STRMK_POOL_MAX, "too many fast boot streams" );
+  for( ulong i=0UL; i<ctx->fast_boot.max; i++ ) ctx->fast_boot.fd[ i ] = FD_STRMK_RO_FD( i );
+
   /* Build file descriptor table */
   FD_TEST( tile->snapsv.snap_max<=FD_SNAP_MAX );
   fd_table[ FIXED_FD_LISTEN ] = ctx->listen_fd;
   uint fixed_fd = FIXED_FD_CNT;
   for( ulong i=0UL; i<tile->snapsv.snap_max; i++ ) {
     fd_table[ fixed_fd++ ] = FD_SNAP_RO_FD( i );
+  }
+  for( ulong i=0UL; i<tile->snapsv.fast_boot_stream_max; i++ ) {
+    fd_table[ fixed_fd++ ] = FD_STRMK_RO_FD( i );
   }
   ctx->conn0_fd_idx = fixed_fd;
   if( FD_UNLIKELY( fd_io_uring_register_files( ctx->ring->ioring_fd, fd_table, fd_max )<0 ) ) {
@@ -520,15 +560,24 @@ unprivileged_init( fd_topo_t const *      topo,
   FD_TEST( snap_map_join( ctx->snap_map, slots, map_ele_max, map_ele_max, map_seed ) );
   ctx->snap_max = tile->snapsv.snap_max;
 
+  /* fast boot stream table setup */
+
+  ctx->fast_boot.max = tile->snapsv.fast_boot_stream_max;
+  for( ulong i=0UL; i<ctx->fast_boot.max; i++ ) {
+    ctx->fast_boot.slot  [ i ] = ULONG_MAX;
+    ctx->fast_boot.closed[ i ] = 0;
+  }
+
   /* link setup */
 
   FD_CHECK_ERR( tile->in_cnt<=IN_LINK_MAX, "too many input links" );
-  FD_CHECK_ERR( tile->in_cnt==1, "snapsv is hardcoded to only support one input link" );
+  ctx->in_cnt = tile->in_cnt;
   for( ulong i=0UL; i<tile->in_cnt; i++ ) {
     fd_topo_link_t const * link = &topo->links[ tile->in_link_id[ i ] ];
-    FD_CHECK_ERR( !strcmp( link->name, "snapmk_out" ), "unexpected input link" );
+    int is_strmk = !strcmp( link->name, "strmk_out" );
+    FD_CHECK_ERR( is_strmk || !strcmp( link->name, "snapmk_out" ), "unexpected input link" );
     FD_CHECK_ERR( tile->in_link_poll[ i ], "expecting polled input link" );
-    ctx->in_kind[ i ]   = IN_KIND_SNAPMK;
+    ctx->in_kind[ i ]   = is_strmk ? IN_KIND_STRMK : IN_KIND_SNAPMK;
     ctx->in[ i ].mem    = fd_wksp_containing( link->dcache );
     ctx->in[ i ].chunk0 = fd_dcache_compact_chunk0( ctx->in[ i ].mem, link->dcache );
     ctx->in[ i ].wmark  = fd_dcache_compact_wmark( ctx->in[ i ].mem, link->dcache, link->mtu );
@@ -668,7 +717,7 @@ event_prepare( fd_snapsv_t const * ctx,
       .req_seq  = conn->req.req_seq,
       .slot_idx = conn_idx
     },
-    .slot       = conn->snap.key.slot,
+    .slot       = conn->stream.active ? conn->stream.slot : conn->snap.key.slot,
     .base_slot  = conn->snap.key.base_slot,
     .snap_sz    = conn->snap.file_sz,
     .req_off    = conn->snap.req_off0,
@@ -688,10 +737,10 @@ event_prepare( fd_snapsv_t const * ctx,
 static void
 event_publish( fd_snapsv_t *       ctx,
                fd_stem_context_t * stem,
+               ulong               sig,
                long                now, /* unix nanos */
                int                 som,
                int                 eom ) {
-  ulong sig   = FD_SNAPSV_MSG_SNAP;
   ulong chunk = ctx->out.chunk;
   ulong sz    = sizeof(fd_snapsv_msg_snap_t);
   ulong ctl   = fd_frag_meta_ctl( 0UL, som, eom, 0 );
@@ -711,8 +760,9 @@ event_snap( fd_snapsv_t *       ctx,
             int                 som,
             int                 eom ) {
   if( FD_UNLIKELY( ctx->out.out_idx < 0L ) ) return;
+  ulong sig = ctx->conn0[ conn_idx ].stream.active ? FD_SNAPSV_MSG_FAST_BOOT : FD_SNAPSV_MSG_SNAP;
   event_prepare( ctx, conn_idx );
-  event_publish( ctx, stem, now, som, eom );
+  event_publish( ctx, stem, sig, now, som, eom );
 }
 
 /* prep_accept enqueues an io_uring conn accept SQE. */
@@ -811,9 +861,10 @@ static void
 conn_req_next( fd_snapsv_t * ctx,
                uint          conn_idx ) {
   snapsv_conn_t * conn = &ctx->conn0[ conn_idx ];
-  memset( &conn->req,  0, sizeof(conn->req ) );
-  memset( &conn->res,  0, sizeof(conn->res ) );
-  memset( &conn->snap, 0, sizeof(conn->snap) );
+  memset( &conn->req,    0, sizeof(conn->req   ) );
+  memset( &conn->res,    0, sizeof(conn->res   ) );
+  memset( &conn->snap,   0, sizeof(conn->snap  ) );
+  memset( &conn->stream, 0, sizeof(conn->stream) );
   conn->snap.key = (snap_key_t){ ULONG_MAX, ULONG_MAX };
   conn->state = CONN_STATE_REQ_PEEK;
   prep_peek( ctx, conn_idx );
@@ -910,7 +961,7 @@ populate_allowed_fds( fd_topo_t const *      topo,
                       ulong                  out_fds_cnt,
                       int *                  out_fds ) {
   fd_snapsv_t * ctx = fd_topo_obj_laddr( topo, tile->tile_obj_id );
-  if( FD_UNLIKELY( out_fds_cnt<4+ctx->snap_max ) ) FD_LOG_ERR(( "out_fds_cnt %lu", out_fds_cnt ));
+  if( FD_UNLIKELY( out_fds_cnt<4+ctx->snap_max+tile->snapsv.fast_boot_stream_max ) ) FD_LOG_ERR(( "out_fds_cnt %lu", out_fds_cnt ));
   ulong out_cnt = 0UL;
   out_fds[ out_cnt++ ] = 2; /* stderr */
   if( FD_LIKELY( -1!=fd_log_private_logfile_fd() ) )
@@ -919,6 +970,8 @@ populate_allowed_fds( fd_topo_t const *      topo,
   out_fds[ out_cnt++ ] = ctx->listen_fd;
   for( ulong i=0UL; i<ctx->snap_max; i++ )
     out_fds[ out_cnt++ ] = FD_SNAP_RO_FD( i ); /* snapshot pool */
+  for( ulong i=0UL; i<tile->snapsv.fast_boot_stream_max; i++ )
+    out_fds[ out_cnt++ ] = FD_STRMK_RO_FD( i ); /* fast boot pool */
   return out_cnt;
 }
 
@@ -929,12 +982,17 @@ populate_allowed_seccomp( fd_topo_t const *      topo,
                           struct sock_filter *   out ) {
   fd_snapsv_t * ctx = fd_topo_obj_laddr( topo, tile->tile_obj_id );
   FD_CHECK_ERR( ctx->snap_max, "snapsv snap_max is zero" );
+  /* The range is empty unless fast boot streams are served. */
+  uint fast_boot_min_fd = (uint)FD_STRMK_RO_FD( 0 );
+  uint fast_boot_max_fd = ctx->fast_boot.max ? (uint)FD_STRMK_RO_FD( ctx->fast_boot.max-1UL ) : fast_boot_min_fd-1U;
   populate_sock_filter_policy_fd_snapsv_tile(
       out_cnt, out,
       (uint)fd_log_private_logfile_fd(),
       (uint)ctx->ring->ioring_fd,
       (uint)FD_SNAP_RO_FD( 0 ),
-      (uint)FD_SNAP_RO_FD( ctx->snap_max-1UL ) );
+      (uint)FD_SNAP_RO_FD( ctx->snap_max-1UL ),
+      fast_boot_min_fd,
+      fast_boot_max_fd );
   return sock_filter_policy_fd_snapsv_tile_instr_cnt;
 }
 
@@ -943,8 +1001,9 @@ rlimit_file_cnt( fd_topo_t const *      topo,
                  fd_topo_tile_t const * tile ) {
   (void)topo;
   /* stderr, logfile, boot control pipe, io_uring, listen socket, one
-     spare for accept, the snapshot pool, and active connections */
-  return 6UL + tile->snapsv.snap_max + tile->snapsv.conn_max;
+     spare for accept, the snapshot pool, the fast boot files, and
+     active connections */
+  return 6UL + tile->snapsv.snap_max + tile->snapsv.fast_boot_stream_max + tile->snapsv.conn_max;
 }
 
 /* handle_accept handles the completion of an accept op. */
@@ -1012,6 +1071,38 @@ conn_snap_entry( fd_snapsv_t *   ctx,
 
 static int
 snap_lock( snap_entry_t * entry );
+
+/* fast_boot_file_sz returns the current size of a fast boot file.  A
+   stream file grows while it is served, so its size cannot be
+   cached. */
+
+static ulong
+fast_boot_file_sz( fd_snapsv_t const * ctx,
+                   ulong               fast_boot_idx ) {
+  struct stat st;
+  if( FD_UNLIKELY( 0!=syscall( SYS_fstat, ctx->fast_boot.fd[ fast_boot_idx ], &st ) ) ) {
+    FD_LOG_ERR(( "fstat(fast boot file %lu) failed (%i-%s)", fast_boot_idx, errno, fd_io_strerror( errno ) ));
+  }
+  return (ulong)st.st_size;
+}
+
+/* conn_file_fd_idx returns the io_uring file index of the file that a
+   request is streaming, or ULONG_MAX if that file is gone: the
+   snapshot was recycled, or the fast boot stream's file was reused. */
+
+static ulong
+conn_file_fd_idx( fd_snapsv_t *   ctx,
+                  snapsv_conn_t * conn ) {
+  if( FD_UNLIKELY( conn->stream.active ) ) {
+    if( ctx->fast_boot.slot[ conn->stream.idx ]!=conn->stream.slot ) return ULONG_MAX;
+    return FIXED_FD_CNT + ctx->snap_max + conn->stream.idx;
+  }
+  snap_entry_t const * snap = conn_snap_entry( ctx, conn );
+  if( FD_UNLIKELY( !snap ) ) return ULONG_MAX;
+  ulong pool_idx = (ulong)( snap->fd - FD_SNAP_RO_FD( 0 ) );
+  FD_CHECK_CRIT( pool_idx<ctx->snap_max, "snapshot has invalid file descriptor" );
+  return FIXED_FD_CNT + pool_idx;
+}
 
 /* shovel dispatches snapshot streaming I/O work.
    This forms a 2-job deep pipeline that attempts to concurrently do
@@ -1084,8 +1175,8 @@ shovel( fd_snapsv_t *       ctx,
   if( conn->rdbuf_idx==UINT_MAX &&
       !conn->disk_inflight      &&
       conn->snap.req_cur < conn->snap.req_off1 ) {
-    snap_entry_t const * snap = conn_snap_entry( ctx, conn );
-    if( FD_UNLIKELY( !snap ) ) {
+    ulong fd_idx = conn_file_fd_idx( ctx, conn );
+    if( FD_UNLIKELY( fd_idx==ULONG_MAX ) ) {
       conn->res.close_kind = FD_SNAPSV_CLOSE_ABORT;
       conn->closing        = 1U;
       shovel( ctx, stem, conn_idx, now );
@@ -1094,15 +1185,13 @@ shovel( fd_snapsv_t *       ctx,
 
     iobuf_alloc( ctx, &conn->rdbuf_idx );
     ulong read_sz = fd_ulong_min( ctx->iobuf_sz, conn->snap.req_off1-conn->snap.req_cur );
-    ulong pool_idx = (ulong)( snap->fd - FD_SNAP_RO_FD( 0 ) );
-    FD_CHECK_CRIT( pool_idx<ctx->snap_max, "snapshot has invalid file descriptor" );
 
     fd_io_uring_sqe_t * sqe = fd_io_uring_get_sqe( ctx->ring->sq );
     FD_CHECK_ERR( sqe, "io_uring submission queue full" );
     *sqe = (fd_io_uring_sqe_t) {
       .opcode    = FD_IORING_OP_READ_FIXED,
       .flags     = FD_IOSQE_FIXED_FILE,
-      .fd        = (int)( FIXED_FD_CNT + pool_idx ),
+      .fd        = (int)fd_idx,
       .off       = conn->snap.req_cur,
       .addr      = (ulong)( ctx->iobuf0 + (ulong)conn->rdbuf_idx*ctx->iobuf_sz ),
       .len       = (uint)read_sz,
@@ -1120,6 +1209,18 @@ shovel( fd_snapsv_t *       ctx,
                    conn->rdbuf_idx==UINT_MAX &&
                    !conn->disk_inflight &&
                    !conn->net_inflight ) ) {
+    /* A fast boot stream is sent until it closes.  Send what it grew
+       by, or wait for more. */
+    if( conn->stream.active && conn_file_fd_idx( ctx, conn )!=ULONG_MAX ) {
+      ulong sz = fast_boot_file_sz( ctx, conn->stream.idx );
+      if( sz>conn->snap.req_off1 ) {
+        conn->snap.file_sz  = sz;
+        conn->snap.req_off1 = sz;
+        shovel( ctx, stem, conn_idx, now );
+        return;
+      }
+      if( !ctx->fast_boot.closed[ conn->stream.idx ] ) return;
+    }
     conn->res.close_kind = FD_SNAPSV_CLOSE_DONE;
     event_snap( ctx, stem, conn_idx, now, 0, 1 ); /* eom */
     conn->req.get_snap = 0;
@@ -1140,8 +1241,8 @@ shovel_comp_disk( fd_snapsv_t *       ctx,
                  "unexpected shovel disk completion" );
   conn->disk_inflight = 0U;
 
-  /* snapshot file recycled between submission and completion? */
-  if( FD_UNLIKELY( !conn_snap_entry( ctx, conn ) ) ) {
+  /* file recycled between submission and completion? */
+  if( FD_UNLIKELY( ULONG_MAX==conn_file_fd_idx( ctx, conn ) ) ) {
     conn->res.close_kind = FD_SNAPSV_CLOSE_ABORT;
     conn->closing        = 1U;
     shovel( ctx, stem, conn_idx, now );
@@ -1201,6 +1302,7 @@ shovel_comp_net( fd_snapsv_t *       ctx,
   conn->snap.req_sent += (ulong)res;
   conn->active_ts      = now;
   FD_MCNT_INC( SNAPSV, HTTP_TX_BYTES, (ulong)res );
+  if( conn->stream.active ) FD_MCNT_INC( SNAPSV, FAST_BOOT_TX_BYTES, (ulong)res );
   shovel( ctx, stem, conn_idx, now );
 }
 
@@ -1276,12 +1378,13 @@ serve_http_err( fd_snapsv_t * ctx,
   FD_CHECK_ERR( conn->state==CONN_STATE_RES_WRITE_ERR, "state confusion" );
   iobuf_alloc( ctx, &conn->iobuf_idx );
   uchar * iobuf = conn_iobuf( ctx, conn );
-  snap_entry_t const * snap = conn->snap.key.slot!=ULONG_MAX ? conn_snap_entry( ctx, conn ) : NULL;
+  int   has_file  = conn->snap.key.slot!=ULONG_MAX || conn->stream.active;
+  ulong object_sz = ( has_file && conn_file_fd_idx( ctx, conn )!=ULONG_MAX ) ? conn->snap.file_sz : ULONG_MAX;
   conn->res.sent = 0;
   conn->res.len  = (uint)build_err_hdr(
       (char *)iobuf,
       conn->res.status,
-      snap ? snap->sz : ULONG_MAX,
+      object_sz,
       conn->sick );
   prep_write_hdr( ctx, conn_idx );
 }
@@ -1293,6 +1396,7 @@ build_snap_res_hdr( char  out[ static RES_HDR_MAX ],
                     ulong range0,
                     ulong range1,
                     ulong object_sz,
+                    int   stream,     /* body runs until the conn closes? */
                     int   sick ) {    /* set 'Connection: close'? */
   char * p = fd_cstr_init( out );
   if( range ) {
@@ -1315,9 +1419,16 @@ build_snap_res_hdr( char  out[ static RES_HDR_MAX ],
     p = fd_cstr_append_ulong_as_text( p, 0, 0, object_sz, fd_ulong_base10_dig_cnt( object_sz ) );
     p = fd_cstr_append_cstr( p, "\r\n" );
   }
-  p = fd_cstr_append_cstr( p, "Content-Length: " );
-  ulong content_len = range1 - range0;
-  p = fd_cstr_append_ulong_as_text( p, 0, 0, content_len, fd_ulong_base10_dig_cnt( content_len ) );
+  if( stream ) {
+    p = fd_cstr_append_cstr( p, "Stream-Offset: " );
+    p = fd_cstr_append_ulong_as_text( p, 0, 0, range0, fd_ulong_base10_dig_cnt( range0 ) );
+    p = fd_cstr_append_cstr( p, "\r\nStream-Size: " );
+    p = fd_cstr_append_ulong_as_text( p, 0, 0, object_sz, fd_ulong_base10_dig_cnt( object_sz ) );
+  } else {
+    p = fd_cstr_append_cstr( p, "Content-Length: " );
+    ulong content_len = range1 - range0;
+    p = fd_cstr_append_ulong_as_text( p, 0, 0, content_len, fd_ulong_base10_dig_cnt( content_len ) );
+  }
   p = fd_cstr_append_cstr( p, "\r\n" );
   if( sick ) {
     p = fd_cstr_append_cstr( p, "Connection: close\r\n" );
@@ -1338,18 +1449,34 @@ serve_snap_res_hdr( fd_snapsv_t *       ctx,
   snapsv_conn_t * conn = &ctx->conn0[ conn_idx ];
   FD_CHECK_ERR( conn->state==CONN_STATE_RES_WRITE_HDR, "state confusion" );
 
-  snap_entry_t * snap = conn_snap_entry( ctx, conn );
-  if( FD_UNLIKELY( !snap ) ) {
-    /* rare edge case: snap was deleted by the snapmk tile just after
-       the user requested it.  Don't bother returning an error, just
-       abort the conn. */
-    conn_close( ctx, stem, conn_idx, now );
-    return;
+  /* a fast boot stream is always Zstandard */
+  int is_zstd = 1;
+  if( FD_UNLIKELY( conn->stream.active ) ) {
+    /* the stream's file was reused just after the peer asked for it */
+    if( FD_UNLIKELY( conn_file_fd_idx( ctx, conn )==ULONG_MAX ) ) {
+      conn_close( ctx, stem, conn_idx, now );
+      return;
+    }
+  } else {
+    snap_entry_t * snap = conn_snap_entry( ctx, conn );
+    if( FD_UNLIKELY( !snap ) ) {
+      /* rare edge case: snap was deleted by the snapmk tile just after
+         the user requested it.  Don't bother returning an error, just
+         abort the conn. */
+      conn_close( ctx, stem, conn_idx, now );
+      return;
+    }
+    if( FD_UNLIKELY( !snap_lock( snap ) ) ) {
+      conn_close( ctx, stem, conn_idx, now );
+      return;
+    }
+    is_zstd = snap->is_zstd;
   }
-  if( FD_UNLIKELY( !snap_lock( snap ) ) ) {
-    conn_close( ctx, stem, conn_idx, now );
-    return;
-  }
+
+  /* the body of a fast boot stream ends when the conn closes */
+  int stream = conn->stream.active && !conn->req.head;
+  if( stream ) conn->sick = 1U;
+
   /* return response header */
   FD_CHECK_ERR( conn->iobuf_idx==UINT_MAX, "conn has stale iobuf" );
   iobuf_alloc( ctx, &conn->iobuf_idx );
@@ -1357,10 +1484,11 @@ serve_snap_res_hdr( fd_snapsv_t *       ctx,
   conn->res.sent   = 0;
   conn->res.len    = (uint)build_snap_res_hdr(
       (char *)iobuf,
-      conn->snap.range,
-      snap->is_zstd,
+      conn->snap.range && !stream,
+      is_zstd,
       conn->snap.req_off0, conn->snap.req_off1,
-      snap->sz,
+      conn->snap.file_sz,
+      stream,
       conn->sick );
   conn->res.hdr_ts = now;
   prep_write_hdr( ctx, conn_idx );
@@ -1395,23 +1523,25 @@ newest_snap( fd_snapsv_t * ctx,
   return entry;
 }
 
+/* build_redirect_hdr names a snapshot or a fast boot stream:
+   <prefix>[<base_slot>-]<slot>-<hash>.tar[.zst].  base_slot is
+   ULONG_MAX when the name has none. */
+
 static ulong
-build_redirect_hdr( char        out[ static RES_HDR_MAX ], /* not a cstr */
-                    int         incremental,
-                    ulong       slot,
-                    ulong       base_slot,
-                    uchar const hash[ static 32 ],
-                    int         is_zstd,
-                    int         sick ) {
+build_redirect_hdr( char         out[ static RES_HDR_MAX ], /* not a cstr */
+                    char const * prefix,
+                    ulong        slot,
+                    ulong        base_slot,
+                    uchar const  hash[ static 32 ],
+                    int          is_zstd,
+                    int          sick ) {
   char * p = fd_cstr_init( out );
   p = fd_cstr_append_cstr( p, "HTTP/1.1 302 Found\r\n" );
   p = fd_cstr_append_cstr( p, "Location: /" );
-  if( incremental ) {
-    p = fd_cstr_append_cstr( p, "incremental-snapshot-" );
+  p = fd_cstr_append_cstr( p, prefix );
+  if( base_slot!=ULONG_MAX ) {
     p = fd_cstr_append_ulong_as_text( p, 0, 0, base_slot, fd_ulong_base10_dig_cnt( base_slot ) );
     p = fd_cstr_append_char( p, '-' );
-  } else {
-    p = fd_cstr_append_cstr( p, "snapshot-" );
   }
   p = fd_cstr_append_ulong_as_text( p, 0, 0, slot, fd_ulong_base10_dig_cnt( slot ) );
   p = fd_cstr_append_char( p, '-' );
@@ -1436,8 +1566,35 @@ serve_redirect( fd_snapsv_t * ctx,
   snapsv_conn_t * conn = &ctx->conn0[ conn_idx ];
   FD_CHECK_ERR( conn->state==CONN_STATE_RES_REDIRECT, "state confusion" );
 
-  snap_entry_t * snap = newest_snap( ctx, conn->req.incremental );
-  if( FD_UNLIKELY( !snap ) ) {
+  char const *  prefix    = conn->req.incremental ? "incremental-snapshot-" : "snapshot-";
+  ulong         base_slot = ULONG_MAX;
+  ulong         slot      = 0UL;
+  uchar const * hash      = NULL;
+  int           is_zstd   = 1;
+  if( FD_UNLIKELY( conn->req.fast_boot ) ) {
+    /* The first stream after the one the peer finished, closed or
+       not, so a peer far behind still reads every stream in order. */
+    ulong idx = ULONG_MAX;
+    for( ulong i=0UL; i<ctx->fast_boot.max; i++ ) {
+      if( ctx->fast_boot.slot[ i ]==ULONG_MAX || ctx->fast_boot.slot[ i ]<=conn->stream.slot ) continue;
+      if( idx==ULONG_MAX || ctx->fast_boot.slot[ i ]<ctx->fast_boot.slot[ idx ] ) idx = i;
+    }
+    if( FD_LIKELY( idx!=ULONG_MAX ) ) {
+      prefix = "fast-boot-stream-";
+      slot   = ctx->fast_boot.slot[ idx ];
+      hash   = ctx->fast_boot.hash[ idx ];
+    }
+  } else {
+    snap_entry_t * snap = newest_snap( ctx, conn->req.incremental );
+    if( FD_LIKELY( snap ) ) {
+      base_slot = snap->key.base_slot;
+      slot      = snap->key.slot;
+      hash      = snap->hash;
+      is_zstd   = snap->is_zstd;
+    }
+  }
+
+  if( FD_UNLIKELY( !hash ) ) {
     conn->state      = CONN_STATE_RES_WRITE_ERR;
     conn->res.status = 404U;
     serve_http_err( ctx, conn_idx );
@@ -1447,15 +1604,8 @@ serve_redirect( fd_snapsv_t * ctx,
   /* return response */
   FD_CHECK_ERR( conn->iobuf_idx==UINT_MAX, "conn has stale iobuf" );
   iobuf_alloc( ctx, &conn->iobuf_idx );
-  uchar * iobuf = conn_iobuf( ctx, conn );
   conn->res.sent = 0;
-  conn->res.len  = (uint)build_redirect_hdr(
-      (char *)iobuf,
-      conn->req.incremental,
-      snap->key.slot, snap->key.base_slot,
-      snap->hash,
-      snap->is_zstd,
-      conn->sick );
+  conn->res.len  = (uint)build_redirect_hdr( (char *)conn_iobuf( ctx, conn ), prefix, slot, base_slot, hash, is_zstd, conn->sick );
   prep_write_hdr( ctx, conn_idx );
 }
 
@@ -1496,11 +1646,12 @@ handle_write_hdr_comp( fd_snapsv_t *       ctx,
     conn_req_done( ctx, stem, conn_idx, now );
     return;
   case CONN_STATE_RES_WRITE_HDR:
-    if( conn->req.head || conn->snap.key.slot==ULONG_MAX ) {
+    if( conn->req.head || ( conn->snap.key.slot==ULONG_MAX && !conn->stream.active ) ) {
       conn_req_done( ctx, stem, conn_idx, now );
       return;
     }
     /* now serve the snapshot body */
+    ctx->fast_boot.conn |= (int)conn->stream.active;
     conn->req.get_snap = 1; /* streaming begin */
     event_snap( ctx, stem, conn_idx, now, 1, 0 ); /* som */
     conn->state = CONN_STATE_RES_SHOVEL;
@@ -1535,6 +1686,33 @@ match_snapshot_path( char const * path,
   };
   return out;
 }
+
+/* match_fast_boot_stream_path parses the name a fast boot stream is
+   served under and returns the pool file holding that stream, or
+   ULONG_MAX if there is none.  name_slot is the slot in the name,
+   ULONG_MAX if the name does not parse. */
+
+static ulong
+match_fast_boot_stream_path( fd_snapsv_t const * ctx,
+                             char const *        path,
+                             ulong               path_len,
+                             ulong *             name_slot ) {
+  *name_slot = ULONG_MAX;
+  char cstr[ FD_SNAP_NAME_MAX ];
+  if( FD_UNLIKELY( path_len>=FD_SNAP_NAME_MAX-1 ) ) return ULONG_MAX;
+  fd_cstr_fini( fd_cstr_append_text( fd_cstr_init( cstr ), path, path_len ) );
+
+  ulong slot;
+  uchar hash[ 32 ];
+  if( FD_UNLIKELY( 0!=fd_ssarchive_parse_fast_boot_filename( cstr, &slot, hash ) ) ) return ULONG_MAX;
+  *name_slot = slot;
+
+  for( ulong i=0UL; i<ctx->fast_boot.max; i++ ) {
+    if( ctx->fast_boot.slot[ i ]==slot && !memcmp( ctx->fast_boot.hash[ i ], hash, 32UL ) ) return i;
+  }
+  return ULONG_MAX;
+}
+
 
 /* parse_range_header parses a 'Range: bytes=start-end' header.
    value points to the header value char[value_len].
@@ -1612,6 +1790,32 @@ hdr_has_token( char const * value,
     if( (ulong)( t1-t0 )==tok_len && !strncasecmp( t0, tok, tok_len ) ) return 1;
   }
   return 0;
+}
+
+/* conn_begin_file sets a conn up to serve a file of file_sz bytes,
+   honoring a Range header.  The caller has already set the fields
+   that say which file this is. */
+
+static void
+conn_begin_file( snapsv_conn_t * conn,
+                 ulong           file_sz,
+                 char const *    range,
+                 ulong           range_len ) {
+  conn->state         = CONN_STATE_RES_WRITE_HDR;
+  conn->snap.file_sz  = file_sz;
+  conn->snap.req_off0 = 0UL;
+  conn->snap.req_off1 = file_sz;
+  conn->snap.req_cur  = 0UL;
+  if( range && !conn->req.head ) {
+    int range_err = parse_range_header( range, range_len, file_sz, &conn->snap.req_off0, &conn->snap.req_off1 );
+    if( FD_UNLIKELY( range_err ) ) {
+      conn->state      = CONN_STATE_RES_WRITE_ERR;
+      conn->res.status = (uint)( range_err==-2 ? 416 : 400 );
+    } else {
+      conn->snap.req_cur = conn->snap.req_off0;
+      conn->snap.range   = 1U;
+    }
+  }
 }
 
 /* handle_peek handles newly received TCP data.  peek_len bytes of
@@ -1749,6 +1953,7 @@ handle_peek( fd_snapsv_t *       ctx,
   }
 
   conn->snap.range    = 0U;
+  conn->stream.active = 0U;
   conn->snap.req_off0 = 0UL;
   conn->snap.req_off1 = 0UL;
 
@@ -1760,6 +1965,42 @@ handle_peek( fd_snapsv_t *       ctx,
   for( ulong i=0UL; path_len && i<15; i++ ) {
     if( FD_LIKELY( path[ 0 ]!='/' ) ) break;
     path++; path_len--;
+  }
+
+  /* A fast boot stream by name?  A peer that reads a closed stream
+     from its end or past it has finished it and is sent on to the
+     stream after it.  So is a peer resuming a stream whose file was recycled,
+     which a Range header tells apart from a first read. */
+  if( FD_UNLIKELY( ctx->fast_boot.max && path_len>17UL && !memcmp( path, "fast-boot-stream-", 17UL ) ) ) {
+    ulong fast_boot_idx = match_fast_boot_stream_path( ctx, path, path_len, &conn->stream.slot );
+    if( FD_UNLIKELY( fast_boot_idx==ULONG_MAX && ( conn->stream.slot==ULONG_MAX || !range ) ) ) goto not_found;
+    FD_MCNT_INC( SNAPSV, FAST_BOOT_REQUEST_SERVED, 1UL );
+
+    if( FD_LIKELY( fast_boot_idx!=ULONG_MAX ) ) {
+      ulong sz       = fast_boot_file_sz( ctx, fast_boot_idx );
+      int   finished = 0;
+      if( ctx->fast_boot.closed[ fast_boot_idx ] ) {
+        conn_begin_file( conn, sz, range, range_len );
+        finished = conn->state==CONN_STATE_RES_WRITE_ERR && conn->res.status==416U;
+      } else {
+        conn_begin_file( conn, ULONG_MAX, range, range_len );
+        conn->snap.file_sz = sz;
+        if( FD_UNLIKELY( conn->state==CONN_STATE_RES_WRITE_HDR && conn->snap.req_off0>sz ) ) {
+          conn->state      = CONN_STATE_RES_WRITE_ERR;
+          conn->res.status = 416U;
+        }
+      }
+      conn->snap.req_off1 = sz;
+      if( FD_LIKELY( !finished ) ) {
+        conn->stream.active = 1U;
+        conn->stream.idx    = (uint)fast_boot_idx;
+        return;
+      }
+    }
+
+    conn->state         = CONN_STATE_RES_REDIRECT;
+    conn->req.fast_boot = 1;
+    return;
   }
 
   if( path_len==16 ) {
@@ -1776,6 +2017,16 @@ handle_peek( fd_snapsv_t *       ctx,
       conn->req.incremental = 1;
       return;
     }
+  } else if( path_len==24 && ctx->fast_boot.max && !memcmp( path, "fast-boot-stream.tar.zst", 24UL ) ) {
+    /* Redirect to the stream at the newest snapshot: the first stream
+       after the slot before it. */
+    snap_entry_t * snap = newest_snap( ctx, 1 );
+    if( !snap ) snap = newest_snap( ctx, 0 );
+    if( FD_UNLIKELY( !snap ) ) goto not_found;
+    conn->state         = CONN_STATE_RES_REDIRECT;
+    conn->req.fast_boot = 1;
+    conn->stream.slot   = snap->key.slot-1UL;
+    return;
   }
 
   /* found a snapshot? */
@@ -1784,25 +2035,9 @@ handle_peek( fd_snapsv_t *       ctx,
     if( FD_UNLIKELY( !entry ) ) goto not_found;
     if( FD_UNLIKELY( 0!=memcmp( entry->hash, query_hash, 32UL ) ) ) goto not_found;
     if( FD_UNLIKELY( entry->is_zstd!=query_is_zstd ) ) goto not_found;
-    conn->state           = CONN_STATE_RES_WRITE_HDR;
     conn->snap.key        = query;
-    conn->snap.file_sz    = entry->sz;
-    conn->snap.range      = 0U;
-    conn->snap.req_off0   = 0UL;
-    conn->snap.req_off1   = entry->sz;
-    conn->snap.req_cur    = 0UL;
     conn->req.incremental = entry->key.base_slot!=ULONG_MAX;
-
-    if( range && !conn->req.head ) {
-      int range_err = parse_range_header( range, range_len, entry->sz, &conn->snap.req_off0, &conn->snap.req_off1 );
-      if( FD_UNLIKELY( range_err ) ) {
-        conn->state      = CONN_STATE_RES_WRITE_ERR;
-        conn->res.status = (uint)( range_err==-2 ? 416 : 400 );
-      } else {
-        conn->snap.req_cur = conn->snap.req_off0;
-        conn->snap.range   = 1U;
-      }
-    }
+    conn_begin_file( conn, entry->sz, range, range_len );
     return;
   }
 
@@ -2036,9 +2271,24 @@ after_credit_pre( fd_snapsv_t *       ctx,
     }
   }
 
-  /* Prepare for sleep */
-  int waiting = !!futex_prep( ctx, 0UL );
-  stem_in_update( &stem->in[ 0 ] );
+  /* Send what the fast boot streams grew by. */
+  if( FD_UNLIKELY( ctx->fast_boot.conn && now>=ctx->fast_boot.next ) ) {
+    ctx->fast_boot.conn = 0;
+    for( uint i=0U; i<ctx->conn_max; i++ ) {
+      snapsv_conn_t * conn = &ctx->conn0[ i ];
+      if( conn->state!=CONN_STATE_RES_SHOVEL || !conn->stream.active ) continue;
+      ctx->fast_boot.conn = 1;
+      shovel( ctx, stem, i, now );
+    }
+    ctx->fast_boot.next = now+FD_SNAPSV_POLL_PERIOD;
+  }
+
+  /* Prepare for sleep.  Only sleep if no input link has a frag ready. */
+  int waiting = 1;
+  for( ulong i=0UL; i<ctx->in_cnt; i++ ) {
+    waiting &= !!futex_prep( ctx, i );
+    stem_in_update( &stem->in[ i ] );
+  }
   return waiting;
 }
 
@@ -2083,7 +2333,7 @@ after_credit( fd_snapsv_t *       ctx,
   ring->sq->sqe_head = head;
   uint to_submit = tail - head;
   FD_STATIC_ASSERT( FD_SNAPSV_WAKE_PERIOD<(long)1e9, bounds );
-  fd_kernel_timespec_t timeout = { .tv_nsec = FD_SNAPSV_WAKE_PERIOD };
+  fd_kernel_timespec_t timeout = { .tv_nsec = ctx->fast_boot.conn ? FD_SNAPSV_POLL_PERIOD : FD_SNAPSV_WAKE_PERIOD };
   fd_io_uring_getevents_arg_t enter_arg = { .ts = (ulong)&timeout };
   int submitted = fd_io_uring_enter(
       ring->ioring_fd, to_submit, !!waiting,
@@ -2227,6 +2477,31 @@ msg_snapmk( fd_snapsv_t *           ctx,
   }
 }
 
+/* msg_strmk is called for every strmk_out frag: a fast boot stream
+   file is ready to serve, or stopped growing.  The file size is read
+   with fstat because the stream grows while it is served.  A closed
+   stream is served to its end until its file is reused by a later
+   stream. */
+
+static void
+msg_strmk( fd_snapsv_t *          ctx,
+           ulong                  msg_type, /* sig */
+           fd_strmk_msg_t const * msg,
+           ulong                  msg_sz ) {
+  FD_CHECK_CRIT( msg_sz==sizeof(fd_strmk_msg_t), "ABI mismatch" );
+  FD_CHECK_CRIT( msg->idx<ctx->fast_boot.max, "invalid fast boot stream index" );
+  if( msg_type==FD_STRMK_MSG_OPEN ) {
+    ctx->fast_boot.slot  [ msg->idx ] = msg->slot;
+    ctx->fast_boot.closed[ msg->idx ] = 0;
+    memcpy( ctx->fast_boot.hash[ msg->idx ], msg->hash, 32UL );
+  } else {
+    /* The next stream goes into the next pool file: stop serving the
+       closed stream still in it. */
+    ctx->fast_boot.slot  [ (msg->idx+1UL)%ctx->fast_boot.max ] = ULONG_MAX;
+    ctx->fast_boot.closed[ msg->idx ] = 1;
+  }
+}
+
 /* returnable_frag is called for every input frag */
 
 static int
@@ -2242,18 +2517,22 @@ returnable_frag( fd_snapsv_t *       ctx,
                  fd_stem_context_t * stem ) {
   (void)ctl; (void)tsorig; (void)tspub; (void)stem;
   ctx->in[ in_idx ].seq_cons = seq;
+  FD_CHECK_CRIT( chunk >= ctx->in[ in_idx ].chunk0 &&
+                 chunk <= ctx->in[ in_idx ].wmark &&
+                 sz    <= ctx->in[ in_idx ].mtu,
+                 "input frag is out-of-bounds" );
+  void const * msg = fd_chunk_to_laddr_const( ctx->in[ in_idx ].mem, chunk );
   switch( ctx->in_kind[ in_idx ] ) {
   case IN_KIND_SNAPMK:
-    FD_CHECK_CRIT( chunk >= ctx->in[ in_idx ].chunk0 &&
-                   chunk <= ctx->in[ in_idx ].wmark &&
-                   sz    <= ctx->in[ in_idx ].mtu,
-                   "input frag is out-of-bounds" );
-    fd_snapmk_msg_t const * msg = fd_chunk_to_laddr_const( ctx->in[ in_idx ].mem, chunk );
     msg_snapmk( ctx, sig, msg, sz );
-    return 0; /* ok */
+    break;
+  case IN_KIND_STRMK:
+    msg_strmk( ctx, sig, msg, sz );
+    break;
   default:
     FD_LOG_CRIT(( "unhandled frag from in_idx=%lu", in_idx ));
   }
+  return 0; /* ok */
 }
 
 static void
@@ -2269,6 +2548,11 @@ metrics_write( fd_snapsv_t * ctx ) {
   FD_MGAUGE_SET( SNAPSV, SNAPSHOT_AVAILABLE_INCREMENTAL, ctx->snap_cnt_incr  );
   FD_MGAUGE_SET( SNAPSV, CONN_OPEN,                      ctx->conn_cnt       );
   FD_MHIST_COPY( SNAPSV, DISK_READ_DURATION_NANOS,       ctx->disk_read_hist );
+  ulong fast_boot_cnt = 0UL;
+  for( ulong i=0UL; i<ctx->fast_boot.max; i++ ) {
+    fast_boot_cnt += ctx->fast_boot.slot[ i ]!=ULONG_MAX && !ctx->fast_boot.closed[ i ];
+  }
+  FD_MGAUGE_SET( SNAPSV, FAST_BOOT_STREAM_AVAILABLE, fast_boot_cnt );
 }
 
 /* snapsv uses a custom sleep with io_uring_enter and doesn't currently

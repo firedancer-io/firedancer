@@ -680,7 +680,7 @@ FD_UNIT_TEST( test_build_snap_res_hdr ) {
   char hdr[ RES_HDR_MAX ];
 
   /* whole object, zstd */
-  HDR_EQ( build_snap_res_hdr( hdr, 0, 1, 0UL, 4096UL, 4096UL, 0 ),
+  HDR_EQ( build_snap_res_hdr( hdr, 0, 1, 0UL, 4096UL, 4096UL, 0, 0 ),
           "HTTP/1.1 200 OK\r\n"
           "Content-Type: application/zstd\r\n"
           "Accept-Ranges: bytes\r\n"
@@ -688,7 +688,7 @@ FD_UNIT_TEST( test_build_snap_res_hdr ) {
           "\r\n" );
 
   /* whole object, uncompressed tar */
-  HDR_EQ( build_snap_res_hdr( hdr, 0, 0, 0UL, 4096UL, 4096UL, 0 ),
+  HDR_EQ( build_snap_res_hdr( hdr, 0, 0, 0UL, 4096UL, 4096UL, 0, 0 ),
           "HTTP/1.1 200 OK\r\n"
           "Content-Type: application/x-tar\r\n"
           "Accept-Ranges: bytes\r\n"
@@ -697,7 +697,7 @@ FD_UNIT_TEST( test_build_snap_res_hdr ) {
 
   /* partial content.  The half open [range0,range1) becomes the
      inclusive 'Content-Range: bytes range0-(range1-1)/object_sz'. */
-  HDR_EQ( build_snap_res_hdr( hdr, 1, 1, 0UL, 100UL, 4096UL, 0 ),
+  HDR_EQ( build_snap_res_hdr( hdr, 1, 1, 0UL, 100UL, 4096UL, 0, 0 ),
           "HTTP/1.1 206 Partial Content\r\n"
           "Content-Type: application/zstd\r\n"
           "Accept-Ranges: bytes\r\n"
@@ -706,7 +706,7 @@ FD_UNIT_TEST( test_build_snap_res_hdr ) {
           "\r\n" );
 
   /* a range that runs to the end of the object */
-  HDR_EQ( build_snap_res_hdr( hdr, 1, 0, 4000UL, 4096UL, 4096UL, 0 ),
+  HDR_EQ( build_snap_res_hdr( hdr, 1, 0, 4000UL, 4096UL, 4096UL, 0, 0 ),
           "HTTP/1.1 206 Partial Content\r\n"
           "Content-Type: application/x-tar\r\n"
           "Accept-Ranges: bytes\r\n"
@@ -715,7 +715,7 @@ FD_UNIT_TEST( test_build_snap_res_hdr ) {
           "\r\n" );
 
   /* single byte range */
-  HDR_EQ( build_snap_res_hdr( hdr, 1, 1, 7UL, 8UL, 4096UL, 0 ),
+  HDR_EQ( build_snap_res_hdr( hdr, 1, 1, 7UL, 8UL, 4096UL, 0, 0 ),
           "HTTP/1.1 206 Partial Content\r\n"
           "Content-Type: application/zstd\r\n"
           "Accept-Ranges: bytes\r\n"
@@ -724,7 +724,7 @@ FD_UNIT_TEST( test_build_snap_res_hdr ) {
           "\r\n" );
 
   /* an empty object still advertises range support */
-  HDR_EQ( build_snap_res_hdr( hdr, 0, 1, 0UL, 0UL, 0UL, 0 ),
+  HDR_EQ( build_snap_res_hdr( hdr, 0, 1, 0UL, 0UL, 0UL, 0, 0 ),
           "HTTP/1.1 200 OK\r\n"
           "Content-Type: application/zstd\r\n"
           "Accept-Ranges: bytes\r\n"
@@ -732,11 +732,22 @@ FD_UNIT_TEST( test_build_snap_res_hdr ) {
           "\r\n" );
 
   /* 'Connection: close' when conn is sick */
-  HDR_EQ( build_snap_res_hdr( hdr, 0, 1, 0UL, 4096UL, 4096UL, 1 ),
+  HDR_EQ( build_snap_res_hdr( hdr, 0, 1, 0UL, 4096UL, 4096UL, 0, 1 ),
           "HTTP/1.1 200 OK\r\n"
           "Content-Type: application/zstd\r\n"
           "Accept-Ranges: bytes\r\n"
           "Content-Length: 4096\r\n"
+          "Connection: close\r\n"
+          "\r\n" );
+
+  /* a fast boot stream has no length: where the body starts and the
+     size of the stream so far instead */
+  HDR_EQ( build_snap_res_hdr( hdr, 0, 1, 100UL, 300UL, 300UL, 1, 1 ),
+          "HTTP/1.1 200 OK\r\n"
+          "Content-Type: application/zstd\r\n"
+          "Accept-Ranges: bytes\r\n"
+          "Stream-Offset: 100\r\n"
+          "Stream-Size: 300\r\n"
           "Connection: close\r\n"
           "\r\n" );
 
@@ -745,7 +756,7 @@ FD_UNIT_TEST( test_build_snap_res_hdr ) {
   {
     ulong r0, r1;
     FD_TEST( 0==parse_range_header( "bytes=-500", 10UL, 1000UL, &r0, &r1 ) );
-    HDR_EQ( build_snap_res_hdr( hdr, 1, 1, r0, r1, 1000UL, 0 ),
+    HDR_EQ( build_snap_res_hdr( hdr, 1, 1, r0, r1, 1000UL, 0, 0 ),
             "HTTP/1.1 206 Partial Content\r\n"
             "Content-Type: application/zstd\r\n"
             "Accept-Ranges: bytes\r\n"
@@ -755,7 +766,8 @@ FD_UNIT_TEST( test_build_snap_res_hdr ) {
   }
 
   /* worst case sizes fit the buffer */
-  FD_TEST( build_snap_res_hdr( hdr, 1, 1, 0UL, ULONG_MAX, ULONG_MAX, 1 )<RES_HDR_MAX );
+  FD_TEST( build_snap_res_hdr( hdr, 1, 1, 0UL, ULONG_MAX, ULONG_MAX, 0, 1 )<RES_HDR_MAX );
+  FD_TEST( build_snap_res_hdr( hdr, 0, 1, ULONG_MAX, ULONG_MAX, ULONG_MAX, 1, 1 )<RES_HDR_MAX );
 }
 
 FD_UNIT_TEST( test_build_redirect_hdr ) {
@@ -765,27 +777,34 @@ FD_UNIT_TEST( test_build_redirect_hdr ) {
   memset( hash, 0, sizeof(hash) );
 
   /* the all-zero hash encodes as 32 base58 '1's */
-  HDR_EQ( build_redirect_hdr( hdr, 0, 100UL, ULONG_MAX, hash, 1, 0 ),
+  HDR_EQ( build_redirect_hdr( hdr, "snapshot-", 100UL, ULONG_MAX, hash, 1, 0 ),
           "HTTP/1.1 302 Found\r\n"
           "Location: /snapshot-100-11111111111111111111111111111111.tar.zst\r\n"
           "Content-Length: 0\r\n"
           "\r\n" );
 
-  HDR_EQ( build_redirect_hdr( hdr, 0, 100UL, ULONG_MAX, hash, 0, 0 ),
+  HDR_EQ( build_redirect_hdr( hdr, "snapshot-", 100UL, ULONG_MAX, hash, 0, 0 ),
           "HTTP/1.1 302 Found\r\n"
           "Location: /snapshot-100-11111111111111111111111111111111.tar\r\n"
           "Content-Length: 0\r\n"
           "\r\n" );
 
   /* incremental redirects name the base slot first */
-  HDR_EQ( build_redirect_hdr( hdr, 1, 250UL, 100UL, hash, 1, 0 ),
+  HDR_EQ( build_redirect_hdr( hdr, "incremental-snapshot-", 250UL, 100UL, hash, 1, 0 ),
           "HTTP/1.1 302 Found\r\n"
           "Location: /incremental-snapshot-100-250-11111111111111111111111111111111.tar.zst\r\n"
           "Content-Length: 0\r\n"
           "\r\n" );
 
+  /* a fast boot stream is named like a full snapshot */
+  HDR_EQ( build_redirect_hdr( hdr, "fast-boot-stream-", 100UL, ULONG_MAX, hash, 1, 0 ),
+          "HTTP/1.1 302 Found\r\n"
+          "Location: /fast-boot-stream-100-11111111111111111111111111111111.tar.zst\r\n"
+          "Content-Length: 0\r\n"
+          "\r\n" );
+
   /* sick conns get a 'Connection: close' */
-  HDR_EQ( build_redirect_hdr( hdr, 0, 100UL, ULONG_MAX, hash, 1, 1 ),
+  HDR_EQ( build_redirect_hdr( hdr, "snapshot-", 100UL, ULONG_MAX, hash, 1, 1 ),
           "HTTP/1.1 302 Found\r\n"
           "Location: /snapshot-100-11111111111111111111111111111111.tar.zst\r\n"
           "Content-Length: 0\r\n"
@@ -796,7 +815,7 @@ FD_UNIT_TEST( test_build_redirect_hdr ) {
      request path matcher */
   {
     memcpy( hash, test_hash( 11UL ), 32UL );
-    build_redirect_hdr( hdr, 1, 250UL, 100UL, hash, 1, 0 );
+    build_redirect_hdr( hdr, "incremental-snapshot-", 250UL, 100UL, hash, 1, 0 );
     char const * loc = strstr( hdr, "Location: /" );
     FD_TEST( loc );
     loc += strlen( "Location: /" );
@@ -809,7 +828,7 @@ FD_UNIT_TEST( test_build_redirect_hdr ) {
 
   /* worst case sizes fit the buffer */
   memset( hash, 0xff, sizeof(hash) );
-  FD_TEST( build_redirect_hdr( hdr, 1, ULONG_MAX-1UL, ULONG_MAX-1UL, hash, 1, 1 )<RES_HDR_MAX );
+  FD_TEST( build_redirect_hdr( hdr, "incremental-snapshot-", ULONG_MAX-1UL, ULONG_MAX-1UL, hash, 1, 1 )<RES_HDR_MAX );
 }
 
 #undef HDR_EQ

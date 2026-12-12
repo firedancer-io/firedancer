@@ -61,6 +61,7 @@ backtest_topo( config_t * config ) {
   config->development.no_clone = 1;
 
   config->firedancer.layout.resolv_tile_count = 0;
+  config->firedancer.snapshots.fast_boot.enabled = 0;
 
   ulong execrp_tile_cnt = config->firedancer.layout.execrp_tile_count;
   ulong snapdc_tile_cnt = config->firedancer.layout.snapdc_tile_count;
@@ -106,7 +107,8 @@ backtest_topo( config_t * config ) {
 
   fd_topob_wksp( topo, "backt" );
   fd_topo_tile_t * backt_tile = fd_topob_tile( topo, "backt", "backt", "metric_in", NEXT_CPU, 0, 0, 0 );
-  backt_tile->allow_shutdown = 1;
+  backt_tile->allow_shutdown   = 1;
+  backt_tile->outlives_startup = 1;
 
   fd_topob_wksp( topo, "replay" );
   fd_topo_tile_t * replay_tile = fd_topob_tile( topo, "replay", "replay", "metric_in", NEXT_CPU, 1, 0, 0 );

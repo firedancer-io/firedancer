@@ -406,7 +406,7 @@ static void delta_reset( fd_accdb_t * accdb );
 /* wait_idle waits until the accdb tile has applied every published
    root / purge request and released everything they retired.  The
    accdb tile then does not touch the fork, acc or chunk pools until the
-   next request. */
+   next request, or until a fast boot load is marked written. */
 
 static void
 wait_idle( fd_accdb_t * accdb ) {
@@ -512,6 +512,9 @@ fd_accdb_reset( fd_accdb_t * accdb ) {
   shmem->shmetrics->in_compaction        = 0;
 
   shmem->snapshot_loading = 0;
+  shmem->stream_gen       = 0U;
+  shmem->stream_fork_id   = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
+  shmem->unlinked_head    = UINT_MAX;
 
   FD_COMPILER_MFENCE();
 
@@ -524,7 +527,20 @@ void
 fd_accdb_snapshot_load_begin( fd_accdb_t * accdb ) {
   FD_CHECK_CRIT( fd_accdb_snapshot_sync_state( &accdb->shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_IDLE,
                  "snapshot load started while snapshot production active" );
-  FD_VOLATILE( accdb->shmem->snapshot_loading ) = 1;
+  FD_VOLATILE( accdb->shmem->snapshot_loading ) = FD_ACCDB_SNAPSHOT_LOAD_WRITING;
+}
+
+void
+fd_accdb_snapshot_load_mark_written( fd_accdb_t * accdb ) {
+  FD_CHECK_CRIT( accdb->shmem->stream_gen, "load marked written with no hidden parent" );
+  FD_VOLATILE( accdb->shmem->snapshot_loading ) = FD_ACCDB_SNAPSHOT_LOAD_WRITTEN;
+  FD_COMPILER_MFENCE();
+  if( FD_UNLIKELY( accdb->sleep ) ) fd_sleep_ring( accdb->sleep, accdb->sleep_tile_id );
+}
+
+int
+fd_accdb_snapshot_still_loading( fd_accdb_t const * accdb ) {
+  return FD_VOLATILE_CONST( accdb->shmem->snapshot_loading )!=FD_ACCDB_SNAPSHOT_LOAD_IDLE;
 }
 
 static inline void
@@ -538,37 +554,13 @@ void
 fd_accdb_snapshot_load_end( fd_accdb_t * accdb ) {
   fd_accdb_flush_metrics( accdb );
 
-  /* Wait for any pending incremental root / purge request to finish so
-     its fork chunks and replaced accounts are released and its freed
-     partition bytes are visible to the compaction sweep below. */
-  wait_idle( accdb );
-
-  /* Once the snapshot is done loading, the cold partition we were
-     writing into is left open as the layer 2 head, and we switch the
-     layer 0 head to a new hot partition. */
-  ulong const cold = FD_ACCDB_COMPACTION_LAYER_CNT-1UL;
-  if( FD_LIKELY( accdb->shmem->has_partition[ 0 ] ) ) {
-    if( FD_LIKELY( !accdb->shmem->has_partition[ cold ] ) ) {
-      accdb_offset_t snap_head = accdb->shmem->whead[ 0 ];
-      int            no_head   = 0;
-      change_partition( accdb, &snap_head, &accdb->shmem->whead[ 0 ], &no_head, 0 );
-      fd_spinlock_acquire( &accdb->shmem->partition_lock );
-      accdb->shmem->whead[ cold ]         = snap_head;
-      accdb->shmem->has_partition[ cold ] = 1;
-      fd_spinlock_release( &accdb->shmem->partition_lock );
-    } else {
-      change_partition( accdb, &accdb->shmem->whead[ 0 ], &accdb->shmem->whead[ 0 ], &accdb->shmem->has_partition[ 0 ], 0 );
-    }
-  }
+  /* Wait for pending root / purge requests.  The accdb tile ends a
+     fast boot load itself and does not wait. */
+  if( FD_LIKELY( FD_VOLATILE_CONST( accdb->shmem->snapshot_loading )!=FD_ACCDB_SNAPSHOT_LOAD_WRITTEN ) ) wait_idle( accdb );
 
   fd_spinlock_acquire( &accdb->shmem->partition_lock );
-  if( FD_LIKELY( accdb->shmem->has_partition[ 0 ] ) ) {
-    ulong new_idx = packed_partition_idx( &accdb->shmem->whead[ 0 ] );
-    fd_accdb_partition_t * newp = partition_pool_ele( accdb->partition_pool, new_idx );
-    FD_VOLATILE( newp->layer ) = 0;
-  }
 
-  FD_VOLATILE( accdb->shmem->snapshot_loading ) = 0;
+  FD_VOLATILE( accdb->shmem->snapshot_loading ) = FD_ACCDB_SNAPSHOT_LOAD_IDLE;
 
   /* Sweep all partitions written during the load — any that crossed
      the fragmentation threshold while enqueue was suppressed are
@@ -640,8 +632,9 @@ fd_accdb_snapshot_save_whead( fd_accdb_t *                   accdb,
   /* Flush metrics to update disk_current_bytes. */
   fd_accdb_flush_metrics( accdb );
 
-  out->whead_val          = FD_VOLATILE_CONST( accdb->shmem->whead[ 0 ].val );
-  out->has_partition      = FD_VOLATILE_CONST( accdb->shmem->has_partition[ 0 ] );
+  ulong const cold = FD_ACCDB_COMPACTION_LAYER_CNT-1UL;
+  out->whead_val          = FD_VOLATILE_CONST( accdb->shmem->whead[ cold ].val );
+  out->has_partition      = FD_VOLATILE_CONST( accdb->shmem->has_partition[ cold ] );
   out->partition_max      = FD_VOLATILE_CONST( accdb->shmem->partition_max );
   out->disk_current_bytes = FD_VOLATILE_CONST( accdb->shmem->shmetrics->disk_current_bytes );
 
@@ -673,12 +666,13 @@ fd_accdb_snapshot_revert_whead( fd_accdb_t *                         accdb,
      before releasing.  Closed partitions have write_offset set by
      change_partition, but the last active partition still has
      write_offset == 0 from its initialization.  The real byte offset
-     is encoded in whead[0]. */
-  if( shmem->has_partition[ 0 ] && cur_partition_max>recover->partition_max ) {
-    ulong active_idx = packed_partition_idx( &shmem->whead[ 0 ] );
+     is encoded in whead[cold]. */
+  ulong const cold = FD_ACCDB_COMPACTION_LAYER_CNT-1UL;
+  if( shmem->has_partition[ cold ] && cur_partition_max>recover->partition_max ) {
+    ulong active_idx = packed_partition_idx( &shmem->whead[ cold ] );
     if( active_idx>=recover->partition_max && active_idx<cur_partition_max ) {
       fd_accdb_partition_t * active = partition_pool_ele( accdb->partition_pool, active_idx );
-      active->write_offset = packed_partition_offset( &shmem->whead[ 0 ] );
+      active->write_offset = packed_partition_offset( &shmem->whead[ cold ] );
     }
   }
 
@@ -701,9 +695,9 @@ fd_accdb_snapshot_revert_whead( fd_accdb_t *                         accdb,
     partition_pool_ele_release( accdb->partition_pool, part );
   }
 
-  shmem->whead[ 0 ].val     = recover->whead_val;
-  shmem->has_partition[ 0 ] = recover->has_partition;
-  shmem->partition_max      = recover->partition_max;
+  shmem->whead[ cold ].val     = recover->whead_val;
+  shmem->has_partition[ cold ] = recover->has_partition;
+  shmem->partition_max         = recover->partition_max;
 
   /* disk_used_bytes is NOT saved/restored here.  It is implicitly
      reverted by purge_inner -> acc_unlink, which decrements
@@ -990,21 +984,11 @@ change_partition( fd_accdb_t *           accdb,
   ulong new_partition_idx = partition_pool_idx( accdb->partition_pool, partition );
   int had_partition = *has_partition;
 
-  /* Snapshot-load tiering: accounts loaded from a snapshot never get
-     a second write, so compaction-driven promotion never fires and
-     they would otherwise live in Hot forever.  When snapshot_loading
-     is set, tag the new partition as Cold up front.
-     fd_accdb_snapshot_load_end transfers the last snapshot partition
-     to the Cold write head if that head is not already set. */
-  if( FD_UNLIKELY( FD_VOLATILE_CONST( accdb->shmem->snapshot_loading ) && layer==0 ) ) {
-    FD_VOLATILE( partition->layer ) = FD_ACCDB_COMPACTION_LAYER_CNT-1UL;
-  }
-
   if( FD_UNLIKELY( new_partition_idx>=accdb->shmem->partition_max ) ) FD_VOLATILE( accdb->shmem->partition_max ) = new_partition_idx+1UL;
   fd_spinlock_release( &accdb->shmem->partition_lock );
 
   /* Back the partition before publishing the head, so no writer
-     reserves into it while fallocate is running.  Layer-0 writers spin
+     reserves into it while fallocate is running.  Other writers spin
      on the head until then. */
   if( FD_UNLIKELY( new_partition_idx>=FD_VOLATILE_CONST( accdb->shmem->partition_fallocated ) ) ) {
     fd_spinlock_acquire( &accdb->shmem->grow_lock );
@@ -1022,15 +1006,16 @@ change_partition( fd_accdb_t *           accdb,
   fd_spinlock_release( &accdb->shmem->partition_lock );
 }
 
-/* Reserve sz bytes in the layer-0 write head and set
+/* Reserve sz bytes in write head `head` and set
    out_partition_idx to where they landed.  Bumps no counters. */
 
 static inline ulong
 reserve_next_write( fd_accdb_t * accdb,
+                    ulong        head,
                     ulong        sz,
                     ulong *      out_partition_idx ) {
   for(;;) {
-    accdb_offset_t offset = { .val = FD_ATOMIC_FETCH_AND_ADD( &accdb->shmem->whead[ 0 ].val, sz ) };
+    accdb_offset_t offset = { .val = FD_ATOMIC_FETCH_AND_ADD( &accdb->shmem->whead[ head ].val, sz ) };
     if( FD_LIKELY( packed_partition_offset( &offset )+sz<=accdb->shmem->partition_sz ) ) {
       *out_partition_idx = packed_partition_idx( &offset );
       return packed_partition_file_offset( &offset, accdb->shmem->partition_sz );
@@ -1050,7 +1035,7 @@ reserve_next_write( fd_accdb_t * accdb,
          index. */
       ulong stale_partition = packed_partition_idx( &offset );
       for(;;) {
-        accdb_offset_t cur = { .val = FD_VOLATILE_CONST( accdb->shmem->whead[ 0 ].val ) };
+        accdb_offset_t cur = { .val = FD_VOLATILE_CONST( accdb->shmem->whead[ head ].val ) };
         if( packed_partition_idx( &cur )!=stale_partition ) break;
         if( packed_partition_offset( &cur )<=accdb->shmem->partition_sz ) break;
         fd_racesan_hook( "accdb_reserve:switch_wait" );
@@ -1059,18 +1044,19 @@ reserve_next_write( fd_accdb_t * accdb,
       continue;
     }
 
-    change_partition( accdb, &offset, &accdb->shmem->whead[ 0 ], &accdb->shmem->has_partition[ 0 ], 0 );
+    change_partition( accdb, &offset, &accdb->shmem->whead[ head ], &accdb->shmem->has_partition[ head ], (uchar)head );
   }
 }
 
-/* Reserve sz bytes.  Layer-0 write metrics are deferred until
+/* Reserve sz bytes.  Write metrics are deferred until
    explicitly flushed. */
 
 static inline ulong
 allocate_next_write( fd_accdb_t * accdb,
+                     ulong        head,
                      ulong        sz ) {
   ulong partition_idx;
-  ulong file_offset = reserve_next_write( accdb, sz, &partition_idx );
+  ulong file_offset = reserve_next_write( accdb, head, sz, &partition_idx );
 
   /* Very rarely the reservation crosses into a new partition.  Since
      stats are aggregated per-partition, any accumulated stats are
@@ -1332,7 +1318,7 @@ line_writeback( fd_accdb_t *             accdb,
 
     /* Flush the chunk at the end, or when it would overflow a partition */
     if( n && ( k==cnt || sz+esz>accdb->shmem->partition_sz ) ) {
-      ulong off = allocate_next_write( accdb, sz );
+      ulong off = allocate_next_write( accdb, 0UL, sz );
       write_iov( accdb, off, iov, 2UL*n, sz );
       FD_ATOMIC_FETCH_AND_ADD( &accdb->shmem->shmetrics->disk_used_bytes, sz );
       fd_racesan_hook( "accdb_writeback:post_write" );
@@ -1678,19 +1664,67 @@ deferred_acc_append( fd_accdb_t * accdb,
   shmem->deferred_acc_head = acc_idx;
 }
 
+/* The snapshot loader locks a chain while it writes accounts into it.
+   Reads and commits wait for the lock to clear before reading the
+   chain's head.  Roots and purges take the lock too while the
+   snapshots behind a fast boot stream load.  At any other time they
+   and compaction never run beside a loader, and read the head as
+   is. */
+
+#define CHAIN_LOCKED (UINT_MAX-1U)
+
+static inline uint
+chain_head( uint const * head ) {
+  for(;;) {
+    uint acc = FD_VOLATILE_CONST( *head );
+    if( FD_LIKELY( acc!=CHAIN_LOCKED ) ) return acc;
+    fd_racesan_hook( "accdb_chain_head:locked" );
+    FD_SPIN_PAUSE();
+  }
+}
+
+/* chain_lock locks a chain and returns the head it held.  Storing a
+   head back unlocks it. */
+
+static inline uint
+chain_lock( uint * chain ) {
+  for(;;) {
+    uint head = chain_head( chain );
+    if( FD_LIKELY( FD_ATOMIC_CAS( chain, head, CHAIN_LOCKED )==head ) ) return head;
+  }
+}
+
+/* acc_unlinked_push hands an acc that a loader of a fast boot unlinked
+   to the accdb tile, which releases it. */
+
+static inline void
+acc_unlinked_push( fd_accdb_t * accdb,
+                   uint         acc_idx ) {
+  fd_accdb_accmeta_t * accmeta = &accdb->acc_pool[ acc_idx ];
+  FD_ATOMIC_FETCH_AND_OR( &accmeta->data, FD_ACCDB_DATA( 0U, FD_ACCDB_SIZE_UNLINKED_BIT ) );
+  fd_racesan_hook( "accdb_unlinked_push:post_mark" );
+  FD_COMPILER_MFENCE();
+  for(;;) {
+    uint old_head = FD_VOLATILE_CONST( accdb->shmem->unlinked_head );
+    FD_VOLATILE( accmeta->map.next ) = old_head;
+    if( FD_LIKELY( FD_ATOMIC_CAS( &accdb->shmem->unlinked_head, old_head, acc_idx )==old_head ) ) break;
+    FD_SPIN_PAUSE();
+  }
+}
+
 /* acc_unlink removes a version from its chain and sets its offset DEAD.
-   Its line, if any, ages out clean.  Only the accdb tile removes, and
-   inserts touch only the head: CAS the head, or else store into the
-   predecessor. */
+   Its line, if any, ages out clean.  Only the accdb tile removes, or a
+   fast boot loader under the chain's lock, and inserts touch only the
+   head: CAS the head, or else store into the predecessor.  head is the
+   chain's head, or the head a chain held when the caller locked it. */
 
 static inline void
 acc_unlink( fd_accdb_t * accdb,
-            uint         map_idx,
+            uint *       head,
             uint         acc_idx ) {
   /* Splice it out of the chain */
   fd_accdb_accmeta_t * meta = &accdb->acc_pool[ acc_idx ];
   uint                 next = FD_VOLATILE_CONST( meta->map.next );
-  uint *               head = &accdb->acc_map[ map_idx ];
   if( FD_UNLIKELY( FD_VOLATILE_CONST( *head )!=acc_idx || FD_ATOMIC_CAS( head, acc_idx, next )!=acc_idx ) ) {
     uint prev = FD_VOLATILE_CONST( *head );
     for( uint cur; (cur=FD_VOLATILE_CONST( accdb->acc_pool[ prev ].map.next ))!=acc_idx; ) prev = cur;
@@ -1795,12 +1829,14 @@ chain_prewalk( fd_accdb_t * accdb,
   for( ulong i=0UL; i<cnt; i++ ) {  /* a purge walks from the head to its version; a root, from its version on */
     if( purge ) cur[ i ] = FD_VOLATILE_CONST( accdb->acc_map[ map_idxs[ i ] ] );
     else        cur[ i ] = FD_VOLATILE_CONST( accdb->acc_pool[ acc_idx[ i ] ].map.next );
+    if( FD_UNLIKELY( purge && cur[ i ]==CHAIN_LOCKED ) ) cur[ i ] = UINT_MAX;
   }
 
   for(;;) {
     ulong live = 0UL;
     for( ulong i=0UL; i<cnt; i++ ) {
       if( cur[ i ]==UINT_MAX || ( purge && cur[ i ]==acc_idx[ i ] ) ) continue;
+      fd_racesan_hook( "accdb_prewalk:pre_next" );
       cur[ i ] = FD_VOLATILE_CONST( accdb->acc_pool[ cur[ i ] ].map.next );
       live++;
     }
@@ -1820,6 +1856,8 @@ purge_inner( fd_accdb_t *       accdb,
     child = next;
   }
 
+  int hiding = !!FD_VOLATILE_CONST( accdb->shmem->stream_gen );
+
   fd_accdb_chunk_t * tail      = NULL;
   ulong              list_cnt  = 0UL;
   uint               chunk_idx = fork->shmem->chunk_head;
@@ -1836,7 +1874,13 @@ purge_inner( fd_accdb_t *       accdb,
         uint acc_map_idx = map_idxs[ w ];
 
         fd_racesan_hook( "accdb_purge:pre_unlink" );
-        acc_unlink( accdb, acc_map_idx, acc_idx );
+        uint * chain = &accdb->acc_map[ acc_map_idx ];
+        uint   head  = hiding ? chain_lock( chain ) : 0U;
+        acc_unlink( accdb, hiding ? &head : chain, acc_idx );
+        if( FD_UNLIKELY( hiding ) ) {
+          FD_COMPILER_MFENCE();
+          FD_VOLATILE( *chain ) = head;
+        }
         deferred_acc_append( accdb, acc_idx );
       }
     }
@@ -1863,6 +1907,10 @@ root_level( fd_accdb_t *       accdb,
 
   fd_accdb_fork_t * parent_fork = &accdb->fork_pool[ fork->shmem->parent_id.val ];
 
+  int hiding = !!FD_VOLATILE_CONST( accdb->shmem->stream_gen );
+  if( FD_UNLIKELY( hiding ) ) FD_VOLATILE( accdb->shmem->rooted_gen ) = fork->shmem->generation;
+  fd_racesan_hook( "accdb_advance:post_rooted_gen" );
+
   /* And for any accounts which were updated in the newly rooted slot,
      we will now never need to access any older version, so we can
      discard any slots earlier than the one we are rooting. */
@@ -1884,12 +1932,16 @@ root_level( fd_accdb_t *       accdb,
 
         delta_insert( accdb, new_acc->key.pubkey );
 
+        uint * chain = &accdb->acc_map[ acc_map_idx ];
+        uint   head  = hiding ? chain_lock( chain ) : 0U;
+        uint * headp = hiding ? &head : chain;
+
         /* Unlink every older version this fork could see: they are all
            behind new_acc (everything ahead of it was prepended by a
            non-ancestor fork). */
         FD_TEST( new_acc->key.generation==fork->shmem->generation && fd_accdb_acc_fork_id( new_acc )==fork_id.val );
 #if FD_TMPL_USE_HANDHOLDING
-        uint chk = FD_VOLATILE_CONST( accdb->acc_map[ acc_map_idx ] );
+        uint chk = FD_VOLATILE_CONST( *headp );
         while( chk!=UINT_MAX && chk!=new_acc_idx ) {
           fd_accdb_accmeta_t const * ahead = &accdb->acc_pool[ chk ];
           FD_TEST( !( (ahead->key.generation<=parent_fork->shmem->generation || descends_set_test( fork->descends, fd_accdb_acc_fork_id(ahead) ) ) && !memcmp( new_acc->key.pubkey, ahead->key.pubkey, 32UL ) ) );
@@ -1903,7 +1955,7 @@ root_level( fd_accdb_t *       accdb,
           uint next = FD_VOLATILE_CONST( cur_acc->map.next );
           if( FD_LIKELY( (cur_acc->key.generation<=parent_fork->shmem->generation || descends_set_test( fork->descends, fd_accdb_acc_fork_id(cur_acc) ) ) && !memcmp( new_acc->key.pubkey, cur_acc->key.pubkey, 32UL ) ) ) {
             fd_racesan_hook( "accdb_advance:pre_unlink" );
-            acc_unlink( accdb, acc_map_idx, acc );
+            acc_unlink( accdb, headp, acc );
             deferred_acc_append( accdb, acc );
           }
           acc = next;
@@ -1912,10 +1964,16 @@ root_level( fd_accdb_t *       accdb,
         /* If the newly rooted version is a tombstone (lamports==0, e.g.
            account was closed), drop it from the index too: no fork can
            reach it anymore, and keeping it around just wastes a hash
-           slot and the disk bytes it occupies. */
-        if( FD_UNLIKELY( new_acc->lamports==0UL ) ) {
-          acc_unlink( accdb, acc_map_idx, new_acc_idx );
+           slot and the disk bytes it occupies.  While the snapshots
+           behind a fast boot stream load it is kept: a snapshot copy
+           of the account may still arrive, and loses to it. */
+        if( FD_UNLIKELY( new_acc->lamports==0UL && !hiding ) ) {
+          acc_unlink( accdb, headp, new_acc_idx );
           deferred_acc_append( accdb, new_acc_idx );
+        }
+        if( FD_UNLIKELY( hiding ) ) {
+          FD_COMPILER_MFENCE();
+          FD_VOLATILE( *chain ) = head;
         }
       }
     }
@@ -1932,8 +1990,13 @@ root_level( fd_accdb_t *       accdb,
   /* Retire the old root.  Its accounts stay visible through the
      generation <= root_generation fast path.  A reader that loaded the
      old root_fork_id may still read its slot, so the slot is released
-     only after the epoch bump that ends the pass drains. */
-  fork_slot_defer( accdb, fork->shmem->parent_id );
+     only after the epoch bump that ends the pass drains.  The loaders
+     of a fast boot keep writing through their two forks, so those
+     slots are retired when the load ends. */
+  if( FD_LIKELY( fork_id.val               !=accdb->shmem->stream_fork_id.val &&
+                 fork->shmem->parent_id.val!=accdb->shmem->stream_fork_id.val ) ) {
+    fork_slot_defer( accdb, fork->shmem->parent_id );
+  }
 
   fd_racesan_hook( "accdb_advance:pre_publish_root" );
   FD_COMPILER_MFENCE();
@@ -2053,9 +2116,15 @@ background_requests( fd_accdb_t * accdb ) {
      and the tile keeps doing other work. */
   if( FD_UNLIKELY( !background_release( accdb ) ) ) return 0;
 
+  /* Once the loaders of a fast boot have stopped, a pass ends the
+     load: it shows the snapshot records and retires the two held fork
+     slots.  The request read after this holds the stream fork's
+     root. */
+  int load_end = FD_VOLATILE_CONST( shmem->snapshot_loading )==FD_ACCDB_SNAPSHOT_LOAD_WRITTEN;
+
   fd_accdb_req_t  req  = { .u = FD_VOLATILE_CONST( shmem->req.u ) };
   fd_accdb_done_t done = shmem->done;
-  if( FD_LIKELY( done.root_gen==req.root_gen && done.purge_seq==req.purge_seq ) ) return 0;
+  if( FD_LIKELY( done.root_gen==req.root_gen && done.purge_seq==req.purge_seq && !load_end ) ) return 0;
   FD_COMPILER_MFENCE();
 
   /* The newest purge_cnt forks of the chain are the ones not yet
@@ -2077,6 +2146,23 @@ background_requests( fd_accdb_t * accdb ) {
     root_level( accdb, root->child_id );
   }
 
+  if( FD_UNLIKELY( load_end ) ) {
+    FD_COMPILER_MFENCE();
+    FD_VOLATILE( shmem->stream_gen ) = 0U;
+    fork_slot_defer( accdb, accdb->fork_pool[ shmem->stream_fork_id.val ].shmem->parent_id );
+    if( FD_LIKELY( shmem->stream_fork_id.val!=shmem->root_fork_id.val ) ) fork_slot_defer( accdb, shmem->stream_fork_id );
+    shmem->stream_fork_id = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
+  }
+
+  /* Release the accs the loaders of a fast boot unlinked. */
+  uint acc = FD_ATOMIC_XCHG( &shmem->unlinked_head, UINT_MAX );
+  while( acc!=UINT_MAX ) {
+    uint next = accdb->acc_pool[ acc ].map.next;
+    deferred_acc_append( accdb, acc );
+    accdb->metrics->accounts_deleted++;
+    acc = next;
+  }
+
   /* One grace period for everything unlinked or retired in this pass. */
   if( FD_LIKELY( shmem->deferred_acc_head!=UINT_MAX || shmem->deferred_fork_head.val!=USHORT_MAX ) ) {
     shmem->deferred_epoch = FD_ATOMIC_FETCH_AND_ADD( &shmem->epoch, 1UL );
@@ -2087,6 +2173,7 @@ background_requests( fd_accdb_t * accdb ) {
   FD_COMPILER_MFENCE();
   FD_VOLATILE( shmem->done.u ) = done.u;
   FD_COMPILER_MFENCE();
+  if( FD_UNLIKELY( load_end ) ) fd_accdb_snapshot_load_end( accdb );
   return 1;
 }
 
@@ -2095,7 +2182,7 @@ fd_accdb_snapshot_reserve_write( fd_accdb_t * accdb,
                                  ulong        sz,
                                  ulong        dead_tail_sz ) {
   FD_TEST( sz && sz<=accdb->shmem->partition_sz && dead_tail_sz<=sz );
-  ulong off = allocate_next_write( accdb, sz );
+  ulong off = allocate_next_write( accdb, FD_ACCDB_COMPACTION_LAYER_CNT-1UL, sz );
   if( dead_tail_sz ) fd_accdb_shmem_bytes_freed( accdb->shmem, off+sz-dead_tail_sz, dead_tail_sz );
   return off;
 }
@@ -2443,6 +2530,7 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
 
   fd_accdb_fork_t * fork = &accdb->fork_pool[ fork_id.val ];
   uint root_generation = accdb->fork_pool[ accdb->shmem->root_fork_id.val ].shmem->generation;
+  uint stream_gen      = FD_VOLATILE_CONST( accdb->shmem->stream_gen );
   fd_racesan_hook( "accdb_acquire:post_root_gen" );
 
   /* Prefetch chain heads, then accmetas */
@@ -2453,7 +2541,7 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
     __builtin_prefetch( &accdb->acc_map[ map_idx[ i ] ], 0, 3 );
   }
   for( ulong i=0UL; i<pubkeys_cnt; i++ ) {
-    acc[ i ] = FD_VOLATILE_CONST( accdb->acc_map[ map_idx[ i ] ] );
+    acc[ i ] = chain_head( &accdb->acc_map[ map_idx[ i ] ] );
     if( FD_LIKELY( acc[ i ]!=UINT_MAX ) ) __builtin_prefetch( &accdb->acc_pool[ acc[ i ] ], 0, 3 );
   }
 
@@ -2472,11 +2560,13 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
          loaded it, next may be a deferred stack link, so restart */
       if( FD_UNLIKELY( fd_accdb_acc_unlinked( m ) ) ) {
         fd_racesan_hook( "accdb_acquire:restart" );
-        a = FD_VOLATILE_CONST( accdb->acc_map[ map_idx[ i ] ] );
+        a = chain_head( &accdb->acc_map[ map_idx[ i ] ] );
         continue;
       }
       a = next;
     }
+    /* A snapshot record is hidden while a fast boot load runs. */
+    if( FD_UNLIKELY( a!=UINT_MAX && accdb->acc_pool[ a ].key.generation<stream_gen ) ) a = UINT_MAX;
 #if FD_TMPL_USE_HANDHOLDING
     if( FD_UNLIKELY( a!=UINT_MAX ) ) FD_TEST( accdb->acc_pool[ a ].key.generation<=FD_VOLATILE_CONST( accdb->shmem->generation ) );
 #endif
@@ -2801,7 +2891,7 @@ commit_disk( fd_accdb_t *                  accdb,
     { .iov_base = (void *)( staging+1UL ), .iov_len = a->data_len                  },
   };
   ulong sz  = sizeof(fd_accdb_disk_meta_t)+a->data_len;
-  ulong off = allocate_next_write( accdb, sz );
+  ulong off = allocate_next_write( accdb, 0UL, sz );
   write_iov( accdb, off, iov, 2UL, sz );
   FD_ATOMIC_FETCH_AND_ADD( &accdb->shmem->shmetrics->disk_used_bytes, sz );
   fd_racesan_hook( "accdb_commit:post_disk" );
@@ -2920,7 +3010,7 @@ release_inner( fd_accdb_t * accdb,
 
     /* Prepend it to its chain and append to the fork's list */
     for(;;) {
-      uint head = FD_VOLATILE_CONST( accdb->acc_map[ a->_acc_map_idx ] );
+      uint head = chain_head( &accdb->acc_map[ a->_acc_map_idx ] );
       m->map.next = head;
       FD_COMPILER_MFENCE();  /* the accmeta's fields before the head */
       fd_racesan_hook( "accdb_release:pre_chain_cas" );
@@ -3018,9 +3108,10 @@ fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
 
   /* Find the visible version, as acquire does. */
   uint root_generation = accdb->fork_pool[ accdb->shmem->root_fork_id.val ].shmem->generation;
+  uint stream_gen      = FD_VOLATILE_CONST( accdb->shmem->stream_gen );
   fd_accdb_fork_t * fork = &accdb->fork_pool[ fork_id.val ];
   ulong hash = fd_hash32( pubkey, accdb->shmem->seed )&(accdb->shmem->chain_cnt-1UL);
-  uint acc_idx = FD_VOLATILE_CONST( accdb->acc_map[ hash ] );
+  uint acc_idx = chain_head( &accdb->acc_map[ hash ] );
   fd_accdb_accmeta_t const * accmeta = NULL;
   while( acc_idx!=UINT_MAX ) {
     fd_accdb_accmeta_t const * candidate = &accdb->acc_pool[ acc_idx ];
@@ -3032,9 +3123,12 @@ fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
       accmeta = candidate;
       break;
     }
-    if( FD_UNLIKELY( fd_accdb_acc_unlinked( candidate ) ) ) { acc_idx = FD_VOLATILE_CONST( accdb->acc_map[ hash ] ); continue; }
+    if( FD_UNLIKELY( fd_accdb_acc_unlinked( candidate ) ) ) { acc_idx = chain_head( &accdb->acc_map[ hash ] ); continue; }
     acc_idx = next_idx;
   }
+
+  /* A snapshot record is hidden while a fast boot load runs. */
+  if( FD_UNLIKELY( accmeta && accmeta->key.generation<stream_gen ) ) accmeta = NULL;
 
   int result = FD_ACCDB_READ_ONE_NOCACHE_MISS;
   *out_lamports = 0UL;
@@ -3107,24 +3201,27 @@ fd_accdb_read_one_meta( fd_accdb_t *       accdb,
                                    out_owner, NULL, out_data_len );
 }
 
-int
-fd_accdb_exists( fd_accdb_t *       accdb,
-                 fd_accdb_fork_id_t fork_id,
-                 uchar const *      pubkey ) {
+static int
+exists_inner( fd_accdb_t *       accdb,
+              fd_accdb_fork_id_t fork_id,
+              uchar const *      pubkey,
+              int                include_zero_lamport ) {
+  fd_racesan_hook( "accdb_exists:pre_lookup" );
   FD_COMPILER_MFENCE();
   FD_VOLATILE( *accdb->my_epoch_slot ) = FD_VOLATILE_CONST( accdb->shmem->epoch );
   FD_HW_MFENCE();
 
   uint root_generation = accdb->fork_pool[ accdb->shmem->root_fork_id.val ].shmem->generation;
+  uint stream_gen      = FD_VOLATILE_CONST( accdb->shmem->stream_gen );
   fd_accdb_fork_t * fork = &accdb->fork_pool[ fork_id.val ];
   ulong hash = fd_hash32( pubkey, accdb->shmem->seed )&(accdb->shmem->chain_cnt-1UL);
-  uint acc = FD_VOLATILE_CONST( accdb->acc_map[ hash ] );
+  uint acc = chain_head( &accdb->acc_map[ hash ] );
   while( acc!=UINT_MAX ) {
     fd_accdb_accmeta_t const * candidate_acc = &accdb->acc_pool[ acc ];
     uint next_acc = FD_VOLATILE_CONST( candidate_acc->map.next );
 
     if( FD_UNLIKELY( (candidate_acc->key.generation>root_generation && fd_accdb_acc_fork_id(candidate_acc)!=fork_id.val && !descends_set_test( fork->descends, fd_accdb_acc_fork_id(candidate_acc) )) ) || memcmp( pubkey, candidate_acc->key.pubkey, 32UL ) ) {
-      if( FD_UNLIKELY( fd_accdb_acc_unlinked( candidate_acc ) ) ) { acc = FD_VOLATILE_CONST( accdb->acc_map[ hash ] ); continue; }
+      if( FD_UNLIKELY( fd_accdb_acc_unlinked( candidate_acc ) ) ) { acc = chain_head( &accdb->acc_map[ hash ] ); continue; }
       acc = next_acc;
       continue;
     }
@@ -3132,13 +3229,30 @@ fd_accdb_exists( fd_accdb_t *       accdb,
     break;
   }
 
+  /* A snapshot record is hidden while a fast boot load runs. */
+  if( FD_UNLIKELY( acc!=UINT_MAX && accdb->acc_pool[ acc ].key.generation<stream_gen ) ) acc = UINT_MAX;
+
   int result;
   if( FD_UNLIKELY( acc==UINT_MAX ) ) result = 0;
-  else                               result = !!FD_VOLATILE_CONST( accdb->acc_pool[ acc ].lamports );
+  else                               result = include_zero_lamport || !!FD_VOLATILE_CONST( accdb->acc_pool[ acc ].lamports );
 
   FD_COMPILER_MFENCE();
   FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
   return result;
+}
+
+int
+fd_accdb_exists( fd_accdb_t *       accdb,
+                 fd_accdb_fork_id_t fork_id,
+                 uchar const *      pubkey ) {
+  return exists_inner( accdb, fork_id, pubkey, 0 );
+}
+
+int
+fd_accdb_has_record( fd_accdb_t *       accdb,
+                     fd_accdb_fork_id_t fork_id,
+                     uchar const *      pubkey ) {
+  return exists_inner( accdb, fork_id, pubkey, 1 );
 }
 
 int
@@ -3153,21 +3267,25 @@ fd_accdb_probe_pd_this_fork( fd_accdb_t *       accdb,
   FD_HW_MFENCE();
 
   uint root_generation = accdb->fork_pool[ accdb->shmem->root_fork_id.val ].shmem->generation;
+  uint stream_gen      = FD_VOLATILE_CONST( accdb->shmem->stream_gen );
   fd_accdb_fork_t * fork = &accdb->fork_pool[ fork_id.val ];
   ulong hash = fd_hash32( pubkey, accdb->shmem->seed )&(accdb->shmem->chain_cnt-1UL);
-  uint acc = FD_VOLATILE_CONST( accdb->acc_map[ hash ] );
+  uint acc = chain_head( &accdb->acc_map[ hash ] );
   while( acc!=UINT_MAX ) {
     fd_accdb_accmeta_t const * candidate_acc = &accdb->acc_pool[ acc ];
     uint next_acc = FD_VOLATILE_CONST( candidate_acc->map.next );
 
     if( FD_UNLIKELY( (candidate_acc->key.generation>root_generation && fd_accdb_acc_fork_id(candidate_acc)!=fork_id.val && !descends_set_test( fork->descends, fd_accdb_acc_fork_id(candidate_acc) )) ) || memcmp( pubkey, candidate_acc->key.pubkey, 32UL ) ) {
-      if( FD_UNLIKELY( fd_accdb_acc_unlinked( candidate_acc ) ) ) { acc = FD_VOLATILE_CONST( accdb->acc_map[ hash ] ); continue; }
+      if( FD_UNLIKELY( fd_accdb_acc_unlinked( candidate_acc ) ) ) { acc = chain_head( &accdb->acc_map[ hash ] ); continue; }
       acc = next_acc;
       continue;
     }
 
     break;
   }
+
+  /* A snapshot record is hidden while a fast boot load runs. */
+  if( FD_UNLIKELY( acc!=UINT_MAX && accdb->acc_pool[ acc ].key.generation<stream_gen ) ) acc = UINT_MAX;
 
   int   pd        = 0;
   int   gen_match = 0;
@@ -3202,21 +3320,25 @@ fd_accdb_lamports( fd_accdb_t *       accdb,
   FD_HW_MFENCE();
 
   uint root_generation = accdb->fork_pool[ accdb->shmem->root_fork_id.val ].shmem->generation;
+  uint stream_gen      = FD_VOLATILE_CONST( accdb->shmem->stream_gen );
   fd_accdb_fork_t * fork = &accdb->fork_pool[ fork_id.val ];
   ulong hash = fd_hash32( pubkey, accdb->shmem->seed )&(accdb->shmem->chain_cnt-1UL);
-  uint acc = FD_VOLATILE_CONST( accdb->acc_map[ hash ] );
+  uint acc = chain_head( &accdb->acc_map[ hash ] );
   while( acc!=UINT_MAX ) {
     fd_accdb_accmeta_t const * candidate_acc = &accdb->acc_pool[ acc ];
     uint next_acc = FD_VOLATILE_CONST( candidate_acc->map.next );
 
     if( FD_UNLIKELY( (candidate_acc->key.generation>root_generation && fd_accdb_acc_fork_id(candidate_acc)!=fork_id.val && !descends_set_test( fork->descends, fd_accdb_acc_fork_id(candidate_acc) )) ) || memcmp( pubkey, candidate_acc->key.pubkey, 32UL ) ) {
-      if( FD_UNLIKELY( fd_accdb_acc_unlinked( candidate_acc ) ) ) { acc = FD_VOLATILE_CONST( accdb->acc_map[ hash ] ); continue; }
+      if( FD_UNLIKELY( fd_accdb_acc_unlinked( candidate_acc ) ) ) { acc = chain_head( &accdb->acc_map[ hash ] ); continue; }
       acc = next_acc;
       continue;
     }
 
     break;
   }
+
+  /* A snapshot record is hidden while a fast boot load runs. */
+  if( FD_UNLIKELY( acc!=UINT_MAX && accdb->acc_pool[ acc ].key.generation<stream_gen ) ) acc = UINT_MAX;
 
   ulong result;
   if( FD_UNLIKELY( acc==UINT_MAX ) ) result = 0UL;
@@ -3236,21 +3358,25 @@ fd_accdb_data_len( fd_accdb_t *       accdb,
   FD_HW_MFENCE();
 
   uint root_generation = accdb->fork_pool[ accdb->shmem->root_fork_id.val ].shmem->generation;
+  uint stream_gen      = FD_VOLATILE_CONST( accdb->shmem->stream_gen );
   fd_accdb_fork_t * fork = &accdb->fork_pool[ fork_id.val ];
   ulong hash = fd_hash32( pubkey, accdb->shmem->seed )&(accdb->shmem->chain_cnt-1UL);
-  uint acc = FD_VOLATILE_CONST( accdb->acc_map[ hash ] );
+  uint acc = chain_head( &accdb->acc_map[ hash ] );
   while( acc!=UINT_MAX ) {
     fd_accdb_accmeta_t const * candidate_acc = &accdb->acc_pool[ acc ];
     uint next_acc = FD_VOLATILE_CONST( candidate_acc->map.next );
 
     if( FD_UNLIKELY( (candidate_acc->key.generation>root_generation && fd_accdb_acc_fork_id(candidate_acc)!=fork_id.val && !descends_set_test( fork->descends, fd_accdb_acc_fork_id(candidate_acc) )) ) || memcmp( pubkey, candidate_acc->key.pubkey, 32UL ) ) {
-      if( FD_UNLIKELY( fd_accdb_acc_unlinked( candidate_acc ) ) ) { acc = FD_VOLATILE_CONST( accdb->acc_map[ hash ] ); continue; }
+      if( FD_UNLIKELY( fd_accdb_acc_unlinked( candidate_acc ) ) ) { acc = chain_head( &accdb->acc_map[ hash ] ); continue; }
       acc = next_acc;
       continue;
     }
 
     break;
   }
+
+  /* A snapshot record is hidden while a fast boot load runs. */
+  if( FD_UNLIKELY( acc!=UINT_MAX && accdb->acc_pool[ acc ].key.generation<stream_gen ) ) acc = UINT_MAX;
 
   ulong result;
   if( FD_UNLIKELY( acc==UINT_MAX || !FD_VOLATILE_CONST( accdb->acc_pool[ acc ].lamports ) ) ) result = 0UL;
@@ -3381,9 +3507,25 @@ background_preevict( fd_accdb_t * accdb,
   FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
 }
 
+void
+fd_accdb_snapshot_hide_parent( fd_accdb_t *       accdb,
+                               fd_accdb_fork_id_t fork_id ) {
+  fd_accdb_shmem_t * shmem = accdb->shmem;
+  fd_accdb_fork_t *  fork  = &accdb->fork_pool[ fork_id.val ];
+  FD_TEST( fork->shmem->parent_id.val==shmem->root_fork_id.val );
+
+  shmem->stream_fork_id = fork_id;
+  shmem->rooted_gen     = fork->shmem->generation;
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( shmem->stream_gen ) = fork->shmem->generation;
+
+  fd_accdb_advance_root( accdb, fork_id );
+}
+
 int
 fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
                                fd_accdb_fork_id_t  fork_id,
+                               int                 mode,
                                ulong               cnt,
                                uchar const * const pubkeys[],
                                ulong  const        slots[],
@@ -3396,26 +3538,21 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
                                ulong *             accounts_loaded,
                                ulong *             out_replaced_lamports,
                                ulong *             out_ignored_lamports,
+                               uint *              replaced_sizes,
                                uchar *             results ) {
-#define CHAIN_LOCKED (UINT_MAX-1U)
-
   FD_TEST( cnt>0UL && cnt<=FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX );
 
-  int incremental = fork_id.val!=USHORT_MAX;
+  int incremental = mode==FD_ACCDB_SNAPSHOT_MODE_INCREMENTAL;
 
-  fd_accdb_fork_t * fork     = NULL;
-  uint              fork_gen = 0U;
-  if( FD_UNLIKELY( incremental ) ) {
-    fork     = &accdb->fork_pool[ fork_id.val ];
-    fork_gen = fork->shmem->generation;
-  }
+  FD_TEST( fork_id.val!=USHORT_MAX );
+  FD_TEST( accdb->shmem->root_fork_id.val!=USHORT_MAX );
+  fd_accdb_fork_t * fork            = &accdb->fork_pool[ fork_id.val ];
+  uint              fork_gen        = fork->shmem->generation;
+  uint              root_generation = accdb->fork_pool[ accdb->shmem->root_fork_id.val ].shmem->generation;
+  uint              stream_gen      = FD_VOLATILE_CONST( accdb->shmem->stream_gen );
 
   ulong seed      = accdb->shmem->seed;
   ulong chain_msk = accdb->shmem->chain_cnt - 1UL;
-  if( FD_UNLIKELY( !incremental && accdb->shmem->root_fork_id.val==USHORT_MAX ) ) {
-    FD_LOG_ERR(( "snapshot_write_batch called without a root fork attached" ));
-  }
-  uint  gen       = incremental ? 0U : accdb->fork_pool[ accdb->shmem->root_fork_id.val ].shmem->generation;
 
   ulong ignored           = 0UL;
   ulong replaced          = 0UL;
@@ -3441,7 +3578,7 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
 
   /* Phase 1b: reject same-slot duplicate pubkeys. */
 
-  for( ulong i=1UL; i<cnt; i++ ) {
+  for( ulong i=1UL; i<cnt && mode!=FD_ACCDB_SNAPSHOT_MODE_STREAM; i++ ) {
     for( ulong j=0UL; j<i; j++ ) {
       if( FD_UNLIKELY( hashes[ j ]==hashes[ i ] && slots[ j ]==slots[ i ] &&
                        !memcmp( pubkeys[ j ], pubkeys[ i ], 32UL ) ) ) {
@@ -3479,22 +3616,40 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
     ulong entry_sz = sizeof(fd_accdb_disk_meta_t)+data_lens[ i ];
     int   skip     = 0;
 
-    uint chain_head;
-    for(;;) {
-      chain_head = FD_VOLATILE_CONST( accdb->acc_map[ hashes[ i ] ] );
-      if( FD_UNLIKELY( chain_head==CHAIN_LOCKED ) ) {
-        FD_SPIN_PAUSE();
-        continue;
+    /* A stream record is kept in the cache.  It takes its line before
+       its chain is locked.  A record the cache has no line for is
+       written to disk instead. */
+    uint  cidx   = FD_ACCDB_ACC_CIDX_INVAL;
+    ulong offset = file_offsets[ i ];
+    if( FD_UNLIKELY( mode==FD_ACCDB_SNAPSHOT_MODE_STREAM ) ) {
+      fd_accdb_disk_meta_t const * record = (fd_accdb_disk_meta_t const *)pubkeys[ i ];
+      FD_TEST( record->size==data_lens[ i ] );
+      FD_COMPILER_MFENCE();
+      FD_VOLATILE( *accdb->my_epoch_slot ) = FD_VOLATILE_CONST( accdb->shmem->epoch );
+      FD_HW_MFENCE();
+      cidx = commit_dst( accdb, fd_accdb_cache_class( data_lens[ i ] ), FD_ACCDB_ACC_CIDX_INVAL );
+      if( FD_UNLIKELY( cidx==FD_ACCDB_ACC_CIDX_INVAL ) ) {
+        struct iovec iov = { .iov_base = (void *)record, .iov_len = entry_sz };
+        offset = allocate_next_write( accdb, 0UL, entry_sz );
+        write_iov( accdb, offset, &iov, 1UL, entry_sz );
+      } else {
+        fd_accdb_cache_line_t * line = line_at( accdb, cidx );
+        fd_memcpy( line->owner, record->owner, 32UL );
+        fd_memcpy( line+1UL, record+1UL, data_lens[ i ] );
       }
-      if( FD_LIKELY( FD_ATOMIC_CAS( &accdb->acc_map[ hashes[ i ] ], chain_head, CHAIN_LOCKED )==chain_head ) ) {
-        break;
-      }
-      FD_SPIN_PAUSE();
+      FD_COMPILER_MFENCE();
+      FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
     }
 
+    uint chain_head = chain_lock( &accdb->acc_map[ hashes[ i ] ] );
+    if( FD_UNLIKELY( stream_gen ) ) root_generation = FD_VOLATILE_CONST( accdb->shmem->rooted_gen );
+
+    fd_racesan_hook( "accdb_snapshot_write:locked" );
+
     fd_accdb_accmeta_t * existing       = NULL;
-    fd_accdb_accmeta_t * cross_existing = NULL; /* cross-fork dup (incremental only) */
-    uint next_acc = chain_head;
+    fd_accdb_accmeta_t * cross_existing = NULL; /* cross-fork dup */
+    uint last_live = UINT_MAX;                  /* last live version seen; the new node is linked after it */
+    uint next_acc  = chain_head;
     while( next_acc!=UINT_MAX ) {
       fd_accdb_accmeta_t * candidate = &accdb->acc_pool[ next_acc ];
       uint                 cand_next = FD_VOLATILE_CONST( candidate->map.next );
@@ -3504,7 +3659,25 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
       }
 
       if( FD_UNLIKELY( !memcmp( pubkeys[ i ], candidate->key.pubkey, 32UL ) ) ) {
-        if( FD_LIKELY( (ulong)candidate->cache_idx>slots[ i ] ) ) {
+        /* Live records must sit before snapshot-loaded records so any
+           queries during replay return the live version of the
+           account. */
+        if( FD_UNLIKELY( candidate->key.generation>root_generation &&
+                         fd_accdb_acc_fork_id( candidate )!=fork_id.val &&
+                         !descends_set_test( fork->descends, fd_accdb_acc_fork_id( candidate ) ) ) ) {
+          last_live = next_acc;
+          next_acc  = cand_next;
+          continue;
+        }
+
+        /* Behind a fast boot stream a stream record supersedes the
+           hidden snapshot copy, and a snapshot copy loses to any record
+           that is not hidden: the stream's, a rooted write or a kept
+           deletion marker. */
+        int hidden = candidate->key.generation<stream_gen;
+        if( FD_UNLIKELY( mode==FD_ACCDB_SNAPSHOT_MODE_STREAM && hidden ) ) {
+          cross_existing = candidate;
+        } else if( FD_LIKELY( mode==FD_ACCDB_SNAPSHOT_MODE_STREAM || ( stream_gen && !hidden ) || (ulong)candidate->cache_idx>slots[ i ] ) ) {
           skip = 1;
         } else if( FD_UNLIKELY( (ulong)candidate->cache_idx==slots[ i ] ) ) {
           FD_LOG_WARNING(( "corrupt snapshot: duplicate account at slot %lu", slots[ i ] ));
@@ -3525,9 +3698,11 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
 
     if( FD_UNLIKELY( skip ) ) {
       results[ i ] = FD_ACCDB_SNAPSHOT_WRITE_IGNORED;
+      replaced_sizes[ i ] = 0U;
       FD_COMPILER_MFENCE();
       FD_VOLATILE( accdb->acc_map[ hashes[ i ] ] ) = chain_head;
-      fd_accdb_shmem_bytes_freed( accdb->shmem, file_offsets[ i ], entry_sz );
+      if( FD_LIKELY( cidx==FD_ACCDB_ACC_CIDX_INVAL ) ) fd_accdb_shmem_bytes_freed( accdb->shmem, offset, entry_sz );
+      else                                            line_free( accdb, cidx );
       ignored_lamports  += lamports[ i ];
       ignored++;
       continue;
@@ -3540,6 +3715,7 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
     if( !prev || !prev->lamports ) results[ i ] = FD_ACCDB_SNAPSHOT_WRITE_LOADED;
     else if( cross_existing )      results[ i ] = FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS;
     else                           results[ i ] = FD_ACCDB_SNAPSHOT_WRITE_REPLACED;
+    replaced_sizes[ i ] = prev ? FD_ACCDB_SIZE_DATA( prev->executable_size ) : 0U;
 
     if( FD_UNLIKELY( existing ) ) {
       accmeta = existing;
@@ -3554,9 +3730,13 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
       uint acc_idx = (uint)acc_pool_idx( accdb->acc_pool_join, accmeta );
 
       fd_memcpy( accmeta->key.pubkey, pubkeys[ i ], 32UL );
-      accmeta->key.generation = incremental ? fork_gen : gen;
-      accmeta->map.next = chain_head;
-      new_head = acc_idx;
+      accmeta->key.generation = fork_gen;
+      if( FD_UNLIKELY( last_live!=UINT_MAX ) ) {
+        accmeta->map.next = accdb->acc_pool[ last_live ].map.next;
+      } else {
+        accmeta->map.next = chain_head;
+        new_head = acc_idx;
+      }
 
       if( FD_UNLIKELY( incremental ) ) {
         fork_list_append( accdb, fork->shmem, acc_idx );
@@ -3571,16 +3751,37 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
       }
     }
 
-    accmeta->cache_idx       = (uint)slots[ i ];
-    accmeta->lamports        = lamports[ i ];
-    accmeta->executable_size = FD_ACCDB_SIZE_PACK( (uint)data_lens[ i ], executables[ i ] );
-    ulong file_off           = file_offsets[ i ];
-    accmeta->offset_fork     = incremental ? fd_accdb_acc_pack_offset_fork( file_off, fork_id.val ) : file_off;
+    uint es = FD_ACCDB_SIZE_PACK( (uint)data_lens[ i ], executables[ i ] );
+    accmeta->lamports = lamports[ i ];
+    if( FD_LIKELY( cidx==FD_ACCDB_ACC_CIDX_INVAL ) ) {
+      accmeta->offset_fork         = fd_accdb_acc_pack_offset_fork( offset, fork_id.val );
+      FD_VOLATILE( accmeta->data ) = FD_ACCDB_DATA( (uint)slots[ i ], es );
+      used_bytes_added            += entry_sz;
+    } else {
+      /* Kept in its cache line until the cache evicts it, like a
+         committed write.  A stream record's slot is never read. */
+      fd_accdb_cache_line_t * line = line_at( accdb, cidx );
+      accmeta->offset_fork         = fd_accdb_acc_pack_offset_fork( FD_ACCDB_OFF_DIRTY( cidx ), fork_id.val );
+      FD_VOLATILE( accmeta->data ) = FD_ACCDB_DATA( cidx, es|FD_ACCDB_SIZE_CACHE_VALID_BIT );
+      line->acc_idx                = (uint)acc_pool_idx( accdb->acc_pool_join, accmeta );
+      line_seq_close( line );
+      line_publish( line );
+    }
 
+    fd_racesan_hook( "accdb_snapshot_write:pre_link" );
     FD_COMPILER_MFENCE();
-    FD_VOLATILE( accdb->acc_map[ hashes[ i ] ] ) = new_head;
+    if( FD_UNLIKELY( last_live!=UINT_MAX && !existing ) ) {
+      FD_VOLATILE( accdb->acc_pool[ last_live ].map.next ) = (uint)acc_pool_idx( accdb->acc_pool_join, accmeta );
+    }
 
-    used_bytes_added += entry_sz;
+    /* A stream record replaces the hidden snapshot copy of its
+       account.  The accdb tile releases the copy. */
+    if( FD_UNLIKELY( cross_existing && mode==FD_ACCDB_SNAPSHOT_MODE_STREAM ) ) {
+      uint cross_idx = (uint)acc_pool_idx( accdb->acc_pool_join, cross_existing );
+      acc_unlink( accdb, &new_head, cross_idx );
+      acc_unlinked_push( accdb, cross_idx );
+    }
+    FD_VOLATILE( accdb->acc_map[ hashes[ i ] ] ) = new_head;
   }
 
 fini:
@@ -3599,8 +3800,6 @@ fini:
   *out_ignored_lamports  = ignored_lamports;
 
   return result;
-
-#undef CHAIN_LOCKED
 }
 
 static void

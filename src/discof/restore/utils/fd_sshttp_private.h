@@ -41,6 +41,8 @@ struct fd_sshttp_private {
   char  request[ 4096UL ];
   ulong request_len;
   ulong request_sent;
+  ulong range_start; /* byte offset the request resumes at, 0 for the whole body */
+  int   is_stream;   /* a fast boot stream, see fd_sshttp_init */
 
   ulong response_len;
   char  response[ USHORT_MAX ];
@@ -60,6 +62,7 @@ struct fd_sshttp_private {
 
   ulong content_len;
   ulong content_read;
+  ulong stream_avail; /* bytes between the peer's position at request and tip of the stream at server response */
 
   ulong rx_lowat;  /* SO_RCVLOWAT set on a plaintext body socket, 0 until set */
   int   rx_parked; /* last plaintext body read found the socket empty */

@@ -278,6 +278,18 @@ FD_UNIT_TEST( test_duplicates ) {
   FD_TEST( feed_all( p, tar_buf, off )==FD_SSPARSE_ADVANCE_ERROR );
 }
 
+/* The manifest result carries the slot in the manifest's path. */
+FD_UNIT_TEST( test_manifest_slot ) {
+  fd_ssparse_t p[1];
+  fd_ssparse_init( p );
+  ulong sz = append_tar_entry( tar_buf, sizeof(tar_buf), 0UL, "snapshots/440123518/440123518", (uchar const *)"\xAB", 1UL );
+
+  fd_ssparse_advance_result_t result[1];
+  FD_TEST( fd_ssparse_advance( p, tar_buf, sz, result )==FD_SSPARSE_ADVANCE_AGAIN ); /* the tar header */
+  FD_TEST( fd_ssparse_advance( p, tar_buf+result->bytes_consumed, sz-result->bytes_consumed, result )==FD_SSPARSE_ADVANCE_MANIFEST_DONE );
+  FD_TEST( result->manifest.slot==440123518UL );
+}
+
 FD_UNIT_TEST( test_ordering ) {
   fd_ssparse_t p[1];
   ulong off;
