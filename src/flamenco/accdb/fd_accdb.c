@@ -3261,6 +3261,70 @@ fd_accdb_data_len( fd_accdb_t *       accdb,
   return result;
 }
 
+void
+fd_accdb_read_batch_meta( fd_accdb_t *        accdb,
+                          fd_accdb_fork_id_t  fork_id,
+                          ulong               cnt,
+                          fd_pubkey_t const * pubkeys,
+                          ulong *             out_lamports,
+                          uint *              out_data_len ) {
+  if( FD_UNLIKELY( !cnt ) ) return;
+
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( *accdb->my_epoch_slot ) = FD_VOLATILE_CONST( accdb->shmem->epoch );
+  FD_HW_MFENCE();
+
+  uint              root_generation = accdb->fork_pool[ accdb->shmem->root_fork_id.val ].shmem->generation;
+  fd_accdb_fork_t * fork            = &accdb->fork_pool[ fork_id.val ];
+  ulong             seed            = accdb->shmem->seed;
+  ulong             mask            = accdb->shmem->chain_cnt-1UL;
+
+  uint map_idx[ FD_ACCDB_MAX_ACQUIRE_CNT ];
+  uint acc    [ FD_ACCDB_MAX_ACQUIRE_CNT ];
+
+  for( ulong off=0UL; off<cnt; off+=FD_ACCDB_MAX_ACQUIRE_CNT ) {
+    ulong n = fd_ulong_min( cnt-off, FD_ACCDB_MAX_ACQUIRE_CNT );
+
+    for( ulong i=0UL; i<n; i++ ) {
+      map_idx[ i ] = (uint)( fd_hash32( pubkeys[ off+i ].uc, seed ) & mask );
+      __builtin_prefetch( &accdb->acc_map[ map_idx[ i ] ], 0, 3 );
+    }
+    for( ulong i=0UL; i<n; i++ ) {
+      acc[ i ] = FD_VOLATILE_CONST( accdb->acc_map[ map_idx[ i ] ] );
+      if( FD_LIKELY( acc[ i ]!=UINT_MAX ) ) __builtin_prefetch( &accdb->acc_pool[ acc[ i ] ], 0, 3 );
+    }
+    for( ulong i=0UL; i<n; i++ ) {
+      uchar const * pk = pubkeys[ off+i ].uc;
+      uint          a  = acc[ i ];
+      while( a!=UINT_MAX ) {
+        fd_accdb_accmeta_t const * m    = &accdb->acc_pool[ a ];
+        uint                       next = FD_VOLATILE_CONST( m->map.next );
+        if( FD_LIKELY( !memcmp( pk, m->key.pubkey, 32UL ) &&
+                       ( m->key.generation<=root_generation ||
+                         fd_accdb_acc_fork_id( m )==fork_id.val ||
+                         descends_set_test( fork->descends, fd_accdb_acc_fork_id( m ) ) ) ) ) break;
+        if( FD_UNLIKELY( fd_accdb_acc_unlinked( m ) ) ) {
+          a = FD_VOLATILE_CONST( accdb->acc_map[ map_idx[ i ] ] );
+          continue;
+        }
+        a = next;
+      }
+      ulong lamports = 0UL;
+      uint  data_len = 0U;
+      if( FD_LIKELY( a!=UINT_MAX ) ) {
+        fd_accdb_accmeta_t const * m = &accdb->acc_pool[ a ];
+        lamports = FD_VOLATILE_CONST( m->lamports );
+        if( FD_LIKELY( lamports ) ) data_len = FD_ACCDB_SIZE_DATA( FD_VOLATILE_CONST( m->executable_size ) );
+      }
+      out_lamports[ off+i ] = lamports;
+      out_data_len[ off+i ] = data_len;
+    }
+  }
+
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
+}
+
 /* background_preevict (the accdb tile) refills a class's free lines up
    to its target, as hints in the joins' rings.  It runs when the class
    drops below low water or a join ran out, and visits at most

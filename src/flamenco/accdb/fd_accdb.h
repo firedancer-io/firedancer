@@ -3,6 +3,7 @@
 
 #include "fd_accdb_base.h"
 #include "fd_accdb_shmem.h"
+#include "../fd_flamenco_base.h" /* fd_pubkey_t */
 
 /* The accdb is a fork aware database that can be queried to get the
    current state of any accounts as-of a given fork, and update them. */
@@ -116,9 +117,10 @@ fd_accdb_join( void * shaccdb );
    external_epoch_slots[] pointer and defers partition reclamation
    accordingly, the same way it does for in-shmem joiner_epochs[].
 
-   Only fd_accdb_read_one_nocache, fd_accdb_read_one_meta, fd_accdb_exists,
-   fd_accdb_lamports, fd_accdb_data_len, and fd_accdb_metrics are supported
-   on a readonly join; any other API is undefined behavior. */
+   Only fd_accdb_read_one_nocache, fd_accdb_read_one_meta,
+   fd_accdb_read_batch_meta, fd_accdb_exists, fd_accdb_lamports,
+   fd_accdb_data_len, and fd_accdb_metrics are supported on a readonly
+   join; any other API is undefined behavior. */
 
 fd_accdb_t *
 fd_accdb_join_readonly( void *             ljoin,
@@ -539,6 +541,24 @@ ulong
 fd_accdb_data_len( fd_accdb_t *       accdb,
                    fd_accdb_fork_id_t fork_id,
                    uchar const *      pubkey );
+
+/* fd_accdb_read_batch_meta is fd_accdb_lamports and fd_accdb_data_len
+   for cnt accounts at once under a single epoch bracket with prefetched
+   acc_map and acc_pool lookups, matching Phase 1 of fd_accdb_acquire.
+   For account i (pubkeys[i]), out_lamports[i] is its lamports and
+   out_data_len[i] its data length, both zero if it does not exist
+   (missing or a tombstone).  Reads only in-memory index metadata, never
+   account data or disk.  Note that lamports and data_len are not read
+   atomically together if a concurrent writer is overwriting the same
+   fork.  Supported on readonly joins. */
+
+void
+fd_accdb_read_batch_meta( fd_accdb_t *        accdb,
+                          fd_accdb_fork_id_t  fork_id,
+                          ulong               cnt,
+                          fd_pubkey_t const * pubkeys,
+                          ulong *             out_lamports,
+                          uint *              out_data_len );
 
 /* fd_accdb_reset clears in-memory index state and re-establishes pool
    joins.  Generation and request/completion counters are preserved.
