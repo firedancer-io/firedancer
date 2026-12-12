@@ -554,6 +554,12 @@ fd_accdb_shmem_partition_info( fd_accdb_shmem_t const *          accdb,
 }
 
 void
+fd_accdb_shmem_snap_disk_hold( fd_accdb_shmem_t * accdb ) {
+  FD_VOLATILE( accdb->snap_disk_hold ) = 1U;
+  FD_HW_MFENCE(); /* StoreLoad: visible before writer_barrier_capture reads joiner_epochs */
+}
+
+void
 fd_accdb_shmem_snap_scanned( fd_accdb_shmem_t * accdb,
                              ulong              partition_idx ) {
   FD_CHECK_CRIT( partition_idx<FD_ACCDB_PARTITION_CNT_MAX, "partition index out of range" );

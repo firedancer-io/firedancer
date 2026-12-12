@@ -291,6 +291,10 @@ before_credit( fd_snaprd_t *       ctx,
   ctx->idle_cnt   = 0UL;
   *charge_busy = 1;
 
+  /* Hold unscanned partitions from compaction before capturing the
+     writer barrier: any compaction step already inside its epoch
+     drains before backup_disk_capture samples partition bounds. */
+  fd_accdb_shmem_snap_disk_hold( ctx->accdb );
   fd_accdb_shmem_writer_barrier_capture( ctx->accdb, ctx->barrier );
 }
 

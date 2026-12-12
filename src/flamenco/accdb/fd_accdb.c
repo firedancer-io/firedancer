@@ -1833,27 +1833,50 @@ restart:
   }
 }
 
-/* keeps_sweep frees, once the producer is done, what was kept for the
-   snapshot (keeps_chain_sweep).  Only the chain groups marked in
-   keep_grp are visited, so cost scales with keeps, not index size. */
+/* snap_end_step clears the active snapshot state on its first call,
+   then sweeps keep_grp in bounded passes (each retired as its own
+   batch).  Returns 1 once every swept batch has been released. */
 
-static void
-keeps_sweep( fd_accdb_t * accdb ) {
+#define KEEP_SWEEP_GRPS_MAX  (256UL)
+#define KEEP_SWEEP_WORDS_MAX (4096UL)
+
+static int
+snap_end_step( fd_accdb_t * accdb ) {
   fd_accdb_shmem_t * shmem = accdb->shmem;
-  if( FD_LIKELY( !shmem->keep_cnt ) ) return;
+  if( FD_UNLIKELY( shmem->snap_gen!=UINT_MAX ) ) {
+    FD_LOG_INFO(( "snapshot keep: %lu superseded %sversions kept in the index",
+                  shmem->keep_cnt, shmem->snap_incr ? "incremental " : "" ));
+    FD_VOLATILE( shmem->snap_gen       ) = UINT_MAX;
+    FD_VOLATILE( shmem->snap_disk_hold ) = 0U;
+    FD_COMPILER_MFENCE();
+    shmem->snap_incr      = 0U;
+    shmem->incr_ele_total = 0UL;
+    shmem->keep_sweep_w   = 0UL;
+  }
+  if( FD_LIKELY( !shmem->keep_cnt ) ) return 1;
+
   uint    root_gen  = accdb->fork_pool[ shmem->root_fork_id.val ].shmem->generation;
   ulong   chain_cnt = shmem->chain_cnt;
   ulong * grp_map   = fd_accdb_shmem_keep_grp( shmem );
   ulong   wcnt      = shmem->keep_grp_wcnt;
-  for( ulong w=0UL; w<wcnt; w++ ) {
-    for( ulong bits=grp_map[ w ]; bits; bits=fd_ulong_pop_lsb( bits ) ) {
+  ulong   w         = shmem->keep_sweep_w;
+  ulong   grps      = 0UL;
+  ulong   words     = 0UL;
+  for( ; w<wcnt && words<KEEP_SWEEP_WORDS_MAX && grps<KEEP_SWEEP_GRPS_MAX; words++ ) {
+    ulong bits = grp_map[ w ];
+    while( bits && grps<KEEP_SWEEP_GRPS_MAX ) {
       ulong c0 = ( (w<<6) + (ulong)fd_ulong_find_lsb( bits ) )<<FD_ACCDB_KEEP_GRP_LG;
       ulong c1 = fd_ulong_min( c0+FD_ACCDB_KEEP_GRP_CHAINS, chain_cnt );
       for( ulong c=c0; c<c1; c++ ) keeps_chain_sweep( accdb, c, root_gen );
+      bits &= bits-1UL;
+      grps++;
     }
-    grp_map[ w ] = 0UL;
+    grp_map[ w ] = bits;
+    if( FD_LIKELY( !bits ) ) w++;
   }
-  shmem->keep_cnt = 0UL;
+  shmem->keep_sweep_w = w;
+  if( FD_LIKELY( w>=wcnt ) ) shmem->keep_cnt = 0UL;
+  return !shmem->keep_cnt;
 }
 
 /* snap_begin starts a snapshot of the applied root (between request
@@ -1872,20 +1895,6 @@ snap_begin( fd_accdb_t * accdb,
   FD_COMPILER_MFENCE();
   FD_VOLATILE( shmem->snap_gen ) = accdb->fork_pool[ shmem->root_fork_id.val ].shmem->generation;
   FD_COMPILER_MFENCE();
-}
-
-/* snap_end frees what was kept, as a batch of its own. */
-
-static void
-snap_end( fd_accdb_t * accdb ) {
-  fd_accdb_shmem_t * shmem = accdb->shmem;
-  FD_LOG_INFO(( "snapshot keep: %lu superseded %sversions kept in the index",
-                shmem->keep_cnt, shmem->snap_incr ? "incremental " : "" ));
-  keeps_sweep( accdb );
-  FD_VOLATILE( shmem->snap_gen ) = UINT_MAX;
-  FD_COMPILER_MFENCE();
-  shmem->snap_incr      = 0U;
-  shmem->incr_ele_total = 0UL;
 }
 
 /* fork_slot_defer chains a retired fork pool slot onto the deferred
@@ -2395,11 +2404,15 @@ background_compact( fd_accdb_t * accdb,
     return;
   }
 
-  /* A full snapshot's disk scan matches records by exact file offset:
-     hold each partition until the scan finishes it.  Incrementals read
-     by index, so compaction relocates kept versions normally. */
-  if( FD_UNLIKELY( FD_VOLATILE_CONST( accdb->shmem->snap_gen )!=UINT_MAX && !accdb->shmem->snap_incr &&
+  /* Once a full snapshot's disk scan starts (snap_disk_hold), it
+     matches records by exact file offset: hold each partition until the
+     scan finishes it.  During the cache pass and incrementals,
+     compaction relocates kept versions normally.  Clear any partial-
+     record carry for this layer before pausing so other layers are not
+     blocked from compacting already-scanned partitions. */
+  if( FD_UNLIKELY( FD_VOLATILE_CONST( accdb->shmem->snap_disk_hold ) &&
                    !fd_accdb_shmem_snap_is_scanned( accdb->shmem, partition_pool_idx( accdb->partition_pool, compact ) ) ) ) {
+    if( FD_UNLIKELY( accdb->carry_sz && accdb->carry_layer==src_layer ) ) accdb->carry_sz = 0UL;
     FD_COMPILER_MFENCE();
     FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
     return;
@@ -3940,13 +3953,17 @@ fd_accdb_background( fd_accdb_t * accdb,
          snapshot partitions until scanned (background_compact) */
       break;
     case FD_ACCDB_SNAPSHOT_SYNC_DONE:
-      /* Free what was kept, as a batch of its own */
-      if( FD_UNLIKELY( shmem->done.retiring ) ) { *charge_busy = 1; return; }
-      if( FD_LIKELY( shmem->snap_gen!=UINT_MAX ) ) snap_end( accdb );
-      retire_batch( accdb, shmem->done );
-      fd_accdb_snapshot_sync_advance( snap_sync_p, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
+      /* Release the snapshot, then sweep kept groups in bounded passes
+         while letting requests, preeviction and compaction run. */
+      if( FD_LIKELY( !shmem->done.retiring ) ) {
+        int done = snap_end_step( accdb );
+        retire_batch( accdb, shmem->done );
+        if( FD_LIKELY( done && !shmem->done.retiring ) ) {
+          fd_accdb_snapshot_sync_advance( snap_sync_p, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
+        }
+      }
       *charge_busy = 1;
-      return;
+      break;
     case FD_ACCDB_SNAPSHOT_SYNC_START_FULL:
       FD_CHECK_CRIT( !FD_VOLATILE_CONST( shmem->snapshot_loading ),
                      "snapshot production requested during snapshot load" );

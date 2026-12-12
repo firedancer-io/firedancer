@@ -310,6 +310,231 @@ check_handlers( void ) {
   FD_TEST( 0==munmap( snapmk_buf, 4096UL ) );
 }
 
+static void
+delta_write_acc( fd_accdb_t *       accdb,
+                 fd_accdb_fork_id_t fork_id,
+                 uchar const        pubkey[ 32 ],
+                 ulong              lamports,
+                 int                exec,
+                 uchar const        owner[ 32 ],
+                 uchar const *      data,
+                 ulong              data_len ) {
+  fd_acc_t acc = fd_accdb_write_one( accdb, fork_id, pubkey );
+  acc.lamports   = lamports;
+  acc.executable = exec;
+  acc.data_len   = data_len;
+  acc.commit     = 1;
+  fd_memcpy( acc.owner, owner, 32UL );
+  if( data_len ) fd_memcpy( acc.data, data, data_len );
+  fd_accdb_unwrite_one( accdb, &acc );
+}
+
+/* check_delta_handler drives msg_acc_delta against a real accdb with a
+   mixed batch (clean on-disk records in reverse disk order, a dirty-
+   cache account, a pre-snapshot tombstone, and a never-written pubkey)
+   while newer rooted versions supersede them, and checks that every
+   pubkey is emitted once with its snap_gen payload and exact counters. */
+
+static void
+check_delta_handler( void ) {
+  ulong cache_fp = 32UL<<20;
+  ulong shmem_fp = fd_accdb_shmem_footprint( 1024UL, 32UL, 64UL, 32UL, cache_fp, 2UL, 1UL, 128UL );
+  FD_TEST( shmem_fp );
+  void * shmem_mem = aligned_alloc( fd_accdb_shmem_align(), shmem_fp );
+  FD_TEST( shmem_mem );
+  fd_accdb_shmem_t * shmem = fd_accdb_shmem_join(
+      fd_accdb_shmem_new( shmem_mem, 1024UL, 32UL, 64UL, 32UL, 12UL<<20, cache_fp, 2UL, 0, 77UL, 1UL, 128UL ) );
+  FD_TEST( shmem );
+
+  int db_fd = memfd_create( "test_snapzp_delta_accdb", 0U );
+  FD_TEST( db_fd>=0 );
+
+  ulong accdb_fp = fd_accdb_footprint( 32UL, 1 );
+  void * accdb_mem = aligned_alloc( fd_accdb_align(), accdb_fp );
+  FD_TEST( accdb_mem );
+  fd_accdb_t * accdb = fd_accdb_join( fd_accdb_new( accdb_mem, shmem, db_fd, 0UL, NULL, NULL, 0UL, 1 ) );
+  FD_TEST( accdb );
+
+  ulong ro_epoch = ULONG_MAX;
+  ulong ro_fp    = fd_accdb_footprint( 32UL, 0 );
+  void * ro_mem  = aligned_alloc( fd_accdb_align(), ro_fp );
+  FD_TEST( ro_mem );
+  fd_accdb_t * accdb_ro = fd_accdb_join_readonly( ro_mem, shmem, &ro_epoch, db_fd );
+  FD_TEST( accdb_ro );
+
+  /* 6 distinct accounts:
+       0..2: clean on-disk (2 MiB each, class 7, evicted by writing 2
+             fillers so all three sit on disk with increasing offsets)
+       3:    dirty in cache (100 B, class 0, never evicted)
+       4:    closed before snap_gen (missing tombstone)
+       5:    never written (missing tombstone) */
+  enum { N = 6, DISK_LEN = 2<<20, CACHE_LEN = 100 };
+  fd_pubkey_t keys[ N ];
+  for( ulong i=0UL; i<N; i++ ) {
+    memset( keys[ i ].uc, 0, 32UL );
+    FD_STORE( ulong, keys[ i ].uc, 0x100UL + i );
+  }
+  uchar owner[ N ][ 32UL ];
+  for( ulong i=0UL; i<N; i++ ) {
+    memset( owner[ i ], 0, 32UL );
+    FD_STORE( ulong, owner[ i ], 0x200UL + i );
+  }
+
+  uchar * big = mmap( NULL, DISK_LEN, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0 );
+  FD_TEST( big!=MAP_FAILED );
+  uchar small[ CACHE_LEN ];
+
+  fd_accdb_fork_id_t sentinel = { .val = USHORT_MAX };
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, sentinel );
+  fd_accdb_fork_id_t f0   = fd_accdb_attach_child( accdb, root );
+  /* Seed account 4 before closing it, then reset delta via full snap */
+  delta_write_acc( accdb, f0, keys[ 4 ].uc, 444UL, 0, owner[ 4 ], small, 16UL );
+  fd_accdb_advance_root( accdb, f0 );
+  int busy = 0;
+  for( int k=0; k<4; k++ ) fd_accdb_background( accdb, &busy );
+
+  fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_START_FULL );
+  fd_accdb_background( accdb, &busy );
+  fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_DONE );
+  for( int k=0; k<8; k++ ) fd_accdb_background( accdb, &busy );
+  FD_TEST( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_IDLE );
+
+  /* Populate delta at f1: disk0..2, fillers to push disk0..2 out of
+     class 7 cache onto disk, dirty cached account 3 (class 0), close 4. */
+  fd_accdb_fork_id_t f1 = fd_accdb_attach_child( accdb, f0 );
+  for( ulong i=0UL; i<3UL; i++ ) {
+    memset( big, (int)(0x40UL + i), DISK_LEN );
+    delta_write_acc( accdb, f1, keys[ i ].uc, 1000UL+i, (int)(i&1UL), owner[ i ], big, DISK_LEN );
+  }
+  ulong filler_cnt = shmem->cache_class_max[ FD_ACCDB_CACHE_CLASS_CNT-1UL ] + 1UL;
+  for( ulong k=0UL; k<filler_cnt; k++ ) {
+    uchar fk[ 32UL ] = {0};
+    FD_STORE( ulong, fk, 0x900UL + k );
+    memset( big, 0x99, DISK_LEN );
+    delta_write_acc( accdb, f1, fk, 9999UL, 0, owner[ 0 ], big, DISK_LEN );
+  }
+  memset( small, 0x73, CACHE_LEN );
+  delta_write_acc( accdb, f1, keys[ 3 ].uc, 1003UL, 1, owner[ 3 ], small, CACHE_LEN );
+  delta_write_acc( accdb, f1, keys[ 4 ].uc, 0UL,    0, owner[ 4 ], NULL,  0UL );
+  fd_accdb_advance_root( accdb, f1 );
+  for( int k=0; k<4; k++ ) fd_accdb_background( accdb, &busy );
+
+  /* Start incremental snapshot at f1 */
+  fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_START_INCR );
+  fd_accdb_background( accdb, &busy );
+  FD_TEST( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+  uint snap_gen = shmem->snap_gen;
+
+  /* Supersede accounts 0..3 after snap_gen (closing account 1 -> shadowing
+     tombstone) to verify msg_acc_delta still emits snap_gen payloads. */
+  fd_accdb_fork_id_t f2 = fd_accdb_attach_child( accdb, f1 );
+  memset( big, 0xEE, DISK_LEN );
+  delta_write_acc( accdb, f2, keys[ 0 ].uc, 8000UL, 0, owner[ 0 ], big, DISK_LEN );
+  delta_write_acc( accdb, f2, keys[ 1 ].uc, 0UL,    0, owner[ 1 ], NULL, 0UL );
+  delta_write_acc( accdb, f2, keys[ 2 ].uc, 8002UL, 0, owner[ 2 ], big, DISK_LEN );
+  memset( small, 0xEE, CACHE_LEN );
+  delta_write_acc( accdb, f2, keys[ 3 ].uc, 8003UL, 0, owner[ 3 ], small, CACHE_LEN );
+  fd_accdb_advance_root( accdb, f2 );
+  for( int k=0; k<4; k++ ) fd_accdb_background( accdb, &busy );
+
+  /* Build batch in scrambled order: [disk2, never, disk0, closed_pre, cached, disk1] */
+  ulong const perm[ N ] = { 2UL, 5UL, 0UL, 4UL, 3UL, 1UL };
+  fd_backup_delta_msg_t batch;
+  memset( &batch, 0, sizeof(batch) );
+  batch.cnt = N;
+  for( ulong i=0UL; i<N; i++ ) batch.pubkey[ i ] = keys[ perm[ i ] ];
+
+  /* Confirm snap_locate puts disk keys out of order so sorting reorders them,
+     and leaves dirty-cache + missing accounts at key 0 */
+  ulong loc[ N ] = {0};
+  fd_accdb_snap_locate( accdb_ro, snap_gen, N, batch.pubkey[ 0 ].uc, loc );
+  FD_TEST( loc[ 0 ] > 0UL && loc[ 2 ] > 0UL && loc[ 5 ] > 0UL );
+  FD_TEST( loc[ 0 ]!=loc[ 2 ] && loc[ 2 ]!=loc[ 5 ] && loc[ 0 ]!=loc[ 5 ] );
+  FD_TEST( !( loc[ 0 ] < loc[ 2 ] && loc[ 2 ] < loc[ 5 ] ) ); /* scrambled order */
+  FD_TEST( loc[ 1 ]==0UL && loc[ 3 ]==0UL && loc[ 4 ]==0UL ); /* missing / dirty-cache */
+
+  fd_snapzp_t * ctx = tile_new( 0UL );
+  ctx->accdb = accdb_ro;
+  appendvec_slot_ticket = 600UL;
+  msg_start( ctx, &(fd_backup_start_msg_t){ .slot = 600UL, .slot_lo = 500UL, .root_gen = snap_gen } );
+  ctx->snap_fd = snap_fd;
+
+  ulong start_off = file_off;
+  msg_acc_delta( ctx, &batch );
+  zip_flush( ctx );
+  ulong end_off = file_off;
+
+  FD_TEST( ctx->snapshot_account_cnt       == 6UL );
+  FD_TEST( ctx->snapshot_disk_account_cnt  == 3UL );
+  FD_TEST( ctx->snapshot_cached_account_cnt== 1UL );
+  FD_TEST( ctx->snapshot_tombstone_cnt     == 2UL );
+
+  /* Decompress and verify every pubkey emitted exactly once with snap_gen data */
+  ulong comp_sz = end_off - start_off;
+  uchar * comp   = mmap( NULL, fd_ulong_align_up( comp_sz, 4096UL ), PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0 );
+  ulong   dcap   = 16UL<<20;
+  uchar * decomp = mmap( NULL, dcap, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0 );
+  FD_TEST( comp!=MAP_FAILED && decomp!=MAP_FAILED );
+  FD_TEST( pread( snap_fd, comp, comp_sz, (long)start_off )==(long)comp_sz );
+
+  ZSTD_DStream * ds = ZSTD_createDStream();
+  FD_TEST( ds );
+  ZSTD_inBuffer  in  = { .src = comp,   .size = comp_sz, .pos = 0UL };
+  ZSTD_outBuffer out = { .dst = decomp, .size = dcap,    .pos = 0UL };
+  while( in.pos < in.size ) FD_TEST( !ZSTD_isError( ZSTD_decompressStream( ds, &out, &in ) ) );
+  ZSTD_freeDStream( ds );
+
+  uchar seen[ N ] = {0};
+  ulong pos   = 0UL;
+  ulong found = 0UL;
+  while( pos < out.pos ) {
+    fd_tar_meta_t const * tar = (fd_tar_meta_t const *)( decomp + pos );
+    ulong file_sz = fd_tar_meta_get_size( tar );
+    pos += FD_TAR_BLOCK_SZ;
+    ulong end = pos + file_sz;
+    while( pos < end ) {
+      snap_acc_hdr_t const * hdr = (snap_acc_hdr_t const *)( decomp + pos );
+      ulong id = FD_LOAD( ulong, hdr->pubkey.uc ) - 0x100UL;
+      FD_TEST( id < N );
+      FD_TEST( !seen[ id ] );
+      seen[ id ] = 1;
+      uchar const * payload = decomp + pos + sizeof(snap_acc_hdr_t);
+      if( id < 3UL ) {
+        FD_TEST( hdr->lamports  == 1000UL + id );
+        FD_TEST( hdr->executable== (uchar)(id & 1UL) );
+        FD_TEST( hdr->data_len  == DISK_LEN );
+        FD_TEST( !memcmp( hdr->owner.uc, owner[ id ], 32UL ) );
+        FD_TEST( payload[ 0 ]==(uchar)(0x40UL+id) && payload[ DISK_LEN-1 ]==(uchar)(0x40UL+id) );
+      } else if( id == 3UL ) {
+        FD_TEST( hdr->lamports  == 1003UL );
+        FD_TEST( hdr->executable== 1 );
+        FD_TEST( hdr->data_len  == CACHE_LEN );
+        FD_TEST( !memcmp( hdr->owner.uc, owner[ 3 ], 32UL ) );
+        FD_TEST( payload[ 0 ]==0x73 && payload[ CACHE_LEN-1 ]==0x73 );
+      } else {
+        FD_TEST( hdr->lamports == 0UL );
+        FD_TEST( hdr->data_len == 0UL );
+      }
+      pos += sizeof(snap_acc_hdr_t) + fd_ulong_align_up( hdr->data_len, 8UL );
+      found++;
+    }
+    pos = fd_ulong_align_up( end, FD_TAR_BLOCK_SZ );
+  }
+  FD_TEST( found == N );
+
+  fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_DONE );
+  for( int k=0; k<8; k++ ) fd_accdb_background( accdb, &busy );
+
+  FD_TEST( 0==munmap( comp,   fd_ulong_align_up( comp_sz, 4096UL ) ) );
+  FD_TEST( 0==munmap( decomp, dcap ) );
+  FD_TEST( 0==munmap( big,    DISK_LEN ) );
+  FD_TEST( 0==munmap( ctx,    fd_ulong_align_up( sizeof(fd_snapzp_t), 4096UL ) ) );
+  free( ro_mem );
+  free( accdb_mem );
+  free( shmem_mem );
+  close( db_fd );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -328,6 +553,7 @@ main( int     argc,
   check_names( 100UL, 98UL, incr, 5UL );
 
   check_handlers();
+  check_delta_handler();
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

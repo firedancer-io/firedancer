@@ -691,17 +691,21 @@ struct fd_accdb_shmem_private {
                     sweeps only those chains (keeps_sweep).
      keep_grp_wcnt  words in the kept-chain bitmap.
      keep_cnt       versions kept in the index for the snapshot.
+     keep_sweep_w   word cursor in keep_grp for bounded DONE cleanup.
+     snap_disk_hold 1 while a full snapshot's disk scan holds unscanned
+                    partitions from compaction (set by snaprd before
+                    capturing bounds, cleared on DONE).
      snap_scanned   bit p: the full disk scan is done with partition p,
-                    or does not read it (set by the producer).
-                    Compaction holds the other partitions while a full
-                    snapshot runs. */
+                    or does not read it (set by the producer). */
 
   uint  snap_gen;
   uint  snap_incr;
+  uint  snap_disk_hold;
   ulong incr_ele_total;
   ulong keep_grp_off;
   ulong keep_grp_wcnt;
   ulong keep_cnt;
+  ulong keep_sweep_w;
   ulong snap_scanned[ FD_ACCDB_PARTITION_CNT_MAX/64UL ] __attribute__((aligned(64)));
 
   /* Each joiner epoch is padded to a full cache line to prevent
@@ -854,8 +858,10 @@ static inline void
 fd_accdb_shmem_snap_reset( fd_accdb_shmem_t * shmem ) {
   shmem->snap_gen       = UINT_MAX;
   shmem->snap_incr      = 0U;
+  shmem->snap_disk_hold = 0U;
   shmem->incr_ele_total = 0UL;
   shmem->keep_cnt       = 0UL;
+  shmem->keep_sweep_w   = 0UL;
   memset( shmem->snap_scanned, 0, sizeof(shmem->snap_scanned) );
   memset( fd_accdb_shmem_keep_grp( shmem ), 0, shmem->keep_grp_wcnt*sizeof(ulong) );
 }

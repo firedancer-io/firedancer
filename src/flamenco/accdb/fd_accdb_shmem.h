@@ -198,11 +198,21 @@ fd_accdb_shmem_writer_barrier_poll( fd_accdb_shmem_t const *          accdb,
 ulong const *
 fd_accdb_shmem_snapshot_sync( fd_accdb_shmem_t const * accdb );
 
+/* fd_accdb_shmem_snap_disk_hold tells compaction to hold any partition
+   not yet marked scanned (fd_accdb_shmem_snap_scanned).  Called by
+   snaprd when it begins capturing partition bounds for a full disk
+   scan (before its writer barrier), so compaction stays unblocked
+   through the cache pass and pauses only for the disk scan. */
+
+void
+fd_accdb_shmem_snap_disk_hold( fd_accdb_shmem_t * accdb );
+
 /* fd_accdb_shmem_snap_scanned tells compaction that the running full
    snapshot's disk scan is done with partition_idx: every record in it
    the snapshot holds has been resolved, or the scan does not read it.
-   Compaction holds a partition until then (fd_accdb.c "Snapshot keep").
-   Called by the producer while snapshot_sync is RUNNING. */
+   Compaction holds a partition until then once snap_disk_hold is set
+   (fd_accdb.c "Snapshot keep").  Called by the producer while
+   snapshot_sync is RUNNING. */
 
 void
 fd_accdb_shmem_snap_scanned( fd_accdb_shmem_t * accdb,

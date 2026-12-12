@@ -3352,9 +3352,20 @@ test_snapshot_keep( void ) {
   }
   for( ulong i=0UL; i<KEEP_ACC_CNT; i++ ) snap_read_check( accdb, gen, keys[ i ], 100UL+i, (uchar)(0x10+i) );
 
-  /* Compaction holds every partition until snap_scanned */
+  /* Cache pass (before snap_disk_hold): compaction runs freely */
   fd_accdb_shmem_metrics_t const * m = fd_accdb_shmetrics( accdb );
   FD_TEST( m->compactions_requested>0UL );
+  ulong cache_done = m->compactions_completed;
+  for( int k=0; k<256; k++ ) drain_background( accdb );
+  FD_TEST( m->compactions_completed>cache_done );
+  for( ulong i=0UL; i<KEEP_ACC_CNT; i++ ) snap_read_check( accdb, gen, keys[ i ], 100UL+i, (uchar)(0x10+i) );
+
+  /* Disk scan (after snap_disk_hold): compaction holds unscanned
+     partitions until snap_scanned (including mid-partition with carry) */
+  f = snap_level( accdb, f, keys, all, (ulong[]){ 4000UL, 4001UL, 4002UL }, 3UL, 0x64 );
+  f = snap_level( accdb, f, keys, all, (ulong[]){ 5000UL, 5001UL, 5002UL }, 3UL, 0x65 );
+  drain_background( accdb ); /* start a layer-0 compaction step (leaves carry) */
+  fd_accdb_shmem_snap_disk_hold( shmem );
   ulong done_before = m->compactions_completed;
   for( int k=0; k<64; k++ ) drain_background( accdb );
   FD_TEST( m->compactions_completed==done_before );
@@ -3365,9 +3376,9 @@ test_snapshot_keep( void ) {
 
   /* DONE frees keeps and shadowing tombstone */
   fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_DONE );
-  for( int k=0; k<4; k++ ) drain_background( accdb );
+  for( int k=0; k<8; k++ ) drain_background( accdb );
   FD_TEST( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_IDLE );
-  FD_TEST( shmem->snap_gen==UINT_MAX && !shmem->keep_cnt );
+  FD_TEST( shmem->snap_gen==UINT_MAX && !shmem->snap_disk_hold && !shmem->keep_cnt );
   FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==3UL );
   { ulong lamports; ulong dl; uchar o[ 32UL ]; FD_TEST( !accdb_read( accdb, f, keys[ 3 ], &lamports, NULL, &dl, o ) ); }
 
@@ -3377,10 +3388,10 @@ test_snapshot_keep( void ) {
   uint gen2 = shmem->snap_gen;
   f = snap_level( accdb, f, keys, all, (ulong[]){ 7UL, 8UL }, 2UL, 0x70 );
   FD_TEST( shmem->keep_cnt==2UL );
-  snap_read_check( accdb, gen2, keys[ 0 ], 3000UL, 0x60 );
-  snap_read_check( accdb, gen2, keys[ 1 ], 3001UL, 0x61 );
+  snap_read_check( accdb, gen2, keys[ 0 ], 5000UL, 0x65 );
+  snap_read_check( accdb, gen2, keys[ 1 ], 5001UL, 0x66 );
   fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_DONE );
-  for( int k=0; k<4; k++ ) drain_background( accdb );
+  for( int k=0; k<8; k++ ) drain_background( accdb );
   FD_TEST( !shmem->keep_cnt && fd_accdb_shmetrics( accdb )->accounts_total==3UL );
 
   test_teardown( accdb, fd );
@@ -3448,11 +3459,88 @@ test_snapshot_incr_keep( void ) {
 
   /* DONE sweeps keeps and account 2's shadowing tombstone */
   fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_DONE );
-  for( int k=0; k<4; k++ ) drain_background( accdb );
+  for( int k=0; k<8; k++ ) drain_background( accdb );
   FD_TEST( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_IDLE );
   FD_TEST( !shmem->keep_cnt && shmem->snap_gen==UINT_MAX && !shmem->snap_incr );
   FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==3UL );
   { ulong lamports; ulong dl; uchar o[ 32UL ]; FD_TEST( !accdb_read( accdb, f, keys[ 2 ], &lamports, NULL, &dl, o ) ); }
+
+  test_teardown( accdb, fd );
+}
+
+/* test_snapshot_keep_bounded_sweep: DONE cleanup is bounded per
+   background pass, clears snap_gen up front so concurrent rooting
+   runs between passes without adding new keeps, and transitions to
+   IDLE only after all kept versions and tombstones are retired. */
+
+static void
+test_snapshot_keep_bounded_sweep( void ) {
+  int fd;
+  fd_accdb_t * accdb = test_setup_ex( &fd, 16384UL, 64UL, 1024UL, 16UL, 12UL<<20, tiny_cache_fp(), 2UL, 1UL, 0UL );
+  fd_accdb_shmem_t * shmem = test_shmem_mem;
+
+  ulong const n = 600UL;
+  uchar keys[ 600 ][ 32UL ];
+  uchar data[ 64UL ];
+  uchar owner[ 32UL ];
+  memset( data,  0x33, sizeof(data)  );
+  memset( owner, 0x55, sizeof(owner) );
+
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, SENTINEL );
+  fd_accdb_fork_id_t f    = fd_accdb_attach_child( accdb, root );
+  for( ulong i=0UL; i<n; i++ ) {
+    memset( keys[ i ], 0, 32UL );
+    FD_STORE( ulong, keys[ i ], i+1UL );
+    FD_STORE( ulong, keys[ i ]+8UL, fd_ulong_hash( i+1UL ) );
+    accdb_write( accdb, f, keys[ i ], 100UL+i, data, sizeof(data), owner );
+  }
+  fd_accdb_advance_root( accdb, f );
+  for( int k=0; k<4; k++ ) drain_background( accdb );
+
+  fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_START_FULL );
+  drain_background( accdb );
+  FD_TEST( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+
+  /* Supersede all 600 accounts across >256 chain groups (closing every 5th) */
+  fd_accdb_fork_id_t f2 = fd_accdb_attach_child( accdb, f );
+  ulong closed = 0UL;
+  for( ulong i=0UL; i<n; i++ ) {
+    ulong lam = (i%5UL)==0UL ? 0UL : 500UL+i;
+    if( !lam ) closed++;
+    accdb_write( accdb, f2, keys[ i ], lam, data, sizeof(data), owner );
+  }
+  fd_accdb_advance_root( accdb, f2 );
+  for( int k=0; k<4; k++ ) drain_background( accdb );
+  FD_TEST( shmem->keep_cnt==n );
+
+  /* First DONE tick clears snap_gen and sweeps only one bounded slice */
+  fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_DONE );
+  int busy = 0;
+  fd_accdb_background( accdb, &busy );
+  FD_TEST( busy );
+  FD_TEST( shmem->snap_gen==UINT_MAX );
+  FD_TEST( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_DONE );
+
+  /* Rooting proceeds mid-sweep without adding keeps */
+  fd_accdb_fork_id_t f3 = fd_accdb_attach_child( accdb, f2 );
+  accdb_write( accdb, f3, keys[ 1 ], 999UL, data, sizeof(data), owner );
+  fd_accdb_advance_root( accdb, f3 );
+
+  ulong passes = 1UL;
+  while( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )!=FD_ACCDB_SNAPSHOT_SYNC_IDLE ) {
+    busy = 0;
+    fd_accdb_background( accdb, &busy );
+    passes++;
+    FD_TEST( passes<64UL );
+  }
+  FD_TEST( passes>2UL );
+  FD_TEST( !shmem->keep_cnt );
+  FD_TEST( !fd_accdb_requests_pending( accdb ) );
+  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==n-closed );
+
+  ulong lamports, dl; uchar o[ 32UL ];
+  FD_TEST( accdb_read( accdb, f3, keys[ 1 ], &lamports, NULL, &dl, o ) && lamports==999UL );
+  FD_TEST( !accdb_read( accdb, f3, keys[ 0 ], &lamports, NULL, &dl, o ) );
 
   test_teardown( accdb, fd );
 }
@@ -3620,6 +3708,9 @@ main( int     argc,
 
   FD_LOG_NOTICE(( "test_snapshot_incr_keep ..." ));
   test_snapshot_incr_keep();
+
+  FD_LOG_NOTICE(( "test_snapshot_keep_bounded_sweep ..." ));
+  test_snapshot_keep_bounded_sweep();
 
   FD_LOG_NOTICE(( "success" ));
 
