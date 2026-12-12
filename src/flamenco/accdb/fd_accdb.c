@@ -3002,16 +3002,16 @@ fd_accdb_unwrite_one( fd_accdb_t * accdb,
   fd_accdb_release( accdb, 1UL, acc );
 }
 
-static int
-read_one_nocache( fd_accdb_t *       accdb,
-                  fd_accdb_fork_id_t fork_id,
-                  uchar const *      pubkey,
-                  ulong *            out_lamports,
-                  int *              out_executable,
-                  uchar *            out_owner,
-                  uchar *            out_data,
-                  ulong *            out_data_len,
-                  ulong *            opt_disk_off ) {
+int
+fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
+                           fd_accdb_fork_id_t fork_id,
+                           uchar const *      pubkey,
+                           ulong *            out_lamports,
+                           int *              out_executable,
+                           uchar *            out_owner,
+                           uchar *            out_data,
+                           ulong *            out_data_len,
+                           ulong *            opt_disk_off ) {
   /* The epoch keeps the accmeta and its record alive */
   FD_COMPILER_MFENCE();
   FD_VOLATILE( *accdb->my_epoch_slot ) = FD_VOLATILE_CONST( accdb->shmem->epoch );
@@ -3084,6 +3084,8 @@ read_one_nocache( fd_accdb_t *       accdb,
     /* The snapshot producer groups disk reads by offset. */
     ulong start = off+offsetof( fd_accdb_disk_meta_t, owner );
     if( opt_disk_off ) {
+      FD_CHECK_CRIT( fd_accdb_snapshot_sync_state( &accdb->shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING &&
+                     fork_id.val==accdb->shmem->root_fork_id.val, "snapshot must hold the root" );
       *opt_disk_off = start;
     } else {
       fd_racesan_hook( "accdb_nocache:pre_preadv2" );
@@ -3101,33 +3103,6 @@ done:
   FD_COMPILER_MFENCE();
   FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
   return result;
-}
-
-int
-fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
-                           fd_accdb_fork_id_t fork_id,
-                           uchar const *      pubkey,
-                           ulong *            out_lamports,
-                           int *              out_executable,
-                           uchar *            out_owner,
-                           uchar *            out_data,
-                           ulong *            out_data_len ) {
-  return read_one_nocache( accdb, fork_id, pubkey, out_lamports, out_executable,
-                           out_owner, out_data, out_data_len, NULL );
-}
-
-int
-fd_accdb_snapshot_query( fd_accdb_t *       accdb,
-                         fd_accdb_fork_id_t fork_id,
-                         uchar const *      pubkey,
-                         fd_acc_t *         acc,
-                         ulong *            disk_off ) {
-  FD_CHECK_CRIT( fd_accdb_snapshot_sync_state( &accdb->shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING &&
-                 fork_id.val==accdb->shmem->root_fork_id.val, "snapshot must hold the root" );
-  acc->data_len   = 0UL;
-  acc->executable = 0;
-  return read_one_nocache( accdb, fork_id, pubkey, &acc->lamports, &acc->executable,
-                           acc->owner, acc->data, &acc->data_len, disk_off );
 }
 
 ulong
@@ -3152,7 +3127,7 @@ fd_accdb_read_one_meta( fd_accdb_t *       accdb,
   ulong lamports;
   int   executable;
   return fd_accdb_read_one_nocache( accdb, fork_id, pubkey, &lamports, &executable,
-                                   out_owner, NULL, out_data_len );
+                                   out_owner, NULL, out_data_len, NULL );
 }
 
 int

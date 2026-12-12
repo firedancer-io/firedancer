@@ -692,15 +692,21 @@ msg_acc_delta( fd_snapzp_t *                 ctx,
 
   FD_STATIC_ASSERT( sizeof(snap_acc_hdr_t)+FD_RUNTIME_ACC_SZ_MAX<=RAW_BUF_SZ, raw_buf_too_small );
 
-  fd_acc_t acc         = { .data = ctx->delta.buf };
-  ulong    pending_cnt = 0UL;
+  ulong pending_cnt = 0UL;
   for( uint i=msg->idx_lo; i<msg->idx_hi; ) {
     uchar const * pubkey = ctx->delta_pool[ i ].pubkey;
-    ulong         disk_off;
-    int           source = fd_accdb_snapshot_query( ctx->accdb, ctx->fork_id, pubkey, &acc, &disk_off );
-    FD_CHECK_CRIT( acc.data_len<=FD_RUNTIME_ACC_SZ_MAX, "accdb returned oversized account" );
 
-    ulong data_sz = fd_ulong_align_up( acc.data_len, 8UL );
+    ulong disk_off;
+    ulong lamports;
+    uchar owner[ sizeof(fd_pubkey_t) ];
+    ulong data_len   = 0UL;
+    int   executable = 0;
+    int   source     = fd_accdb_read_one_nocache( ctx->accdb, ctx->fork_id, pubkey,
+                                                  &lamports, &executable, owner, ctx->delta.buf,
+                                                  &data_len, &disk_off );
+    FD_CHECK_CRIT( data_len<=FD_RUNTIME_ACC_SZ_MAX, "accdb returned oversized account" );
+
+    ulong data_sz = fd_ulong_align_up( data_len, 8UL );
     ulong rec_sz  = sizeof(snap_acc_hdr_t) + data_sz;
     if( FD_UNLIKELY( ctx->raw_buf.size + rec_sz > RAW_BUF_SZ ) ) {
       /* Complete the current frame before compressing it. */
@@ -708,7 +714,7 @@ msg_acc_delta( fd_snapzp_t *                 ctx,
       zip_flush( ctx );
       pending_cnt = 0UL;
 
-      /* The flush reused acc.data.  Retry the current lookup. */
+      /* The flush reused ctx->delta.buf.  Retry the current lookup. */
       continue;
     }
 
@@ -716,16 +722,16 @@ msg_acc_delta( fd_snapzp_t *                 ctx,
     snap_acc_hdr_t * hdr     = (snap_acc_hdr_t *)( ctx->raw + raw_off );
     memset( hdr, 0, sizeof(snap_acc_hdr_t) );
     fd_memcpy( hdr->pubkey.uc, pubkey, sizeof(hdr->pubkey) );
-    hdr->lamports   = acc.lamports;
-    hdr->executable = (uchar)!!acc.executable;
-    hdr->data_len   = acc.data_len;
-    if( data_sz>acc.data_len ) fd_memset( (uchar *)(hdr+1) + acc.data_len, 0, data_sz-acc.data_len );
+    hdr->lamports   = lamports;
+    hdr->executable = (uchar)!!executable;
+    hdr->data_len   = data_len;
+    if( data_sz>data_len ) fd_memset( (uchar *)(hdr+1) + data_len, 0, data_sz-data_len );
 
     switch( source ) {
     case FD_ACCDB_READ_ONE_NOCACHE_CACHE:
       /* Copy the cache hit before the next lookup reuses the buffer. */
-      fd_memcpy( hdr->owner.uc, acc.owner, sizeof(hdr->owner) );
-      if( FD_LIKELY( acc.data_len ) ) fd_memcpy( hdr+1, acc.data, acc.data_len );
+      fd_memcpy( hdr->owner.uc, owner, sizeof(hdr->owner) );
+      if( FD_LIKELY( data_len ) ) fd_memcpy( hdr+1, ctx->delta.buf, data_len );
       sort_rec_push( ctx, raw_off );
       ctx->snapshot_cached_account_cnt++;
       break;

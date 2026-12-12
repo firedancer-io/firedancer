@@ -1016,7 +1016,8 @@ create_instr_context_protobuf_from_instructions( fd_exec_test_instr_context_t * 
       &acc.executable,
       acc.owner,
       acc.data,
-      &acc.data_len
+      &acc.data_len,
+      NULL
     );
     if( FD_UNLIKELY( !acc.lamports ) ) continue;
 

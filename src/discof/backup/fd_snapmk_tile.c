@@ -729,7 +729,7 @@ snapmk_status_cache_prepare( fd_snapmk_t * ctx ) {
   FD_STATIC_ASSERT( RAW_BUF_SZ>=FD_RUNTIME_ACC_SZ_MAX, raw_buf_sz );
   fd_accdb_read_one_nocache( ctx->accdb, bank->accdb_fork_id, fd_sysvar_slot_history_id.uc,
                              &slot_history_lamports, &slot_history_exec, slot_history_owner,
-                             ctx->raw, &slot_history_sz );
+                             ctx->raw, &slot_history_sz, NULL );
   if( FD_UNLIKELY( !slot_history_lamports ) ) slot_history_sz = 0UL;
   fd_txncache_writer_init( ctx->txncache_writer, ctx->txncache, bank->f.slot, ctx->raw, slot_history_sz, ctx->status_cache_writer_arena, ctx->status_cache_writer_arena_sz );
   ctx->status_cache_sz          = 0UL;

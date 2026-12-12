@@ -117,9 +117,9 @@ fd_accdb_join( void * shaccdb );
    accordingly, the same way it does for in-shmem joiner_epochs[].
 
    Only fd_accdb_read_one_nocache, fd_accdb_read_one_meta,
-   fd_accdb_snapshot_query, fd_accdb_snapshot_read, fd_accdb_exists,
-   fd_accdb_lamports, fd_accdb_data_len, and fd_accdb_metrics are supported
-   on a readonly join; any other API is undefined behavior. */
+   fd_accdb_snapshot_read, fd_accdb_exists, fd_accdb_lamports,
+   fd_accdb_data_len, and fd_accdb_metrics are supported on a readonly
+   join; any other API is undefined behavior. */
 
 fd_accdb_t *
 fd_accdb_join_readonly( void *             ljoin,
@@ -478,24 +478,29 @@ fd_accdb_probe_pd_this_fork( fd_accdb_t *       accdb,
    against the account's actual length.  On a cache hit the bytes are
    memcpy'd from the cache line without holding it, and the copy is
    kept only if the account stayed bound to the line and the line's seq
-   was even and unchanged across it; otherwise the owner and data are
-   preadv2'd from the disk fd passed at join time (looping on short
-   reads).  A version whose only copy is in the cache (not yet written
-   back) and whose copy failed is retried until one of the two works.
+   was even and unchanged across it.  If the copy fails and the version
+   has no disk record yet, the lookup retries.
+
+   Pass NULL for opt_disk_off to read disk records immediately.
+   A snapshot producer holding the root can defer disk reads by
+   supplying opt_disk_off.  On DISK, *opt_disk_off receives the byte
+   offset of the 32-byte owner followed by the data in accounts.db.
+   Read these bytes with fd_accdb_snapshot_read before rooting and
+   compaction resume.
 
    If out_data is NULL, only account metadata is read: no account data
    is copied or read from disk.  out_data_len still reports the full
    account data length.  This permits bounded owner checks on accounts
    that are too large to load.
 
-   If the account does not exist, *out_lamports is set to zero and the
-   other outputs are undefined; otherwise *out_lamports is non-zero and
-   out_executable, out_owner, out_data, and out_data_len are all filled
-   in.
+   On MISS, *out_lamports is zero and the other outputs are undefined.
+   Otherwise, the call fills out_lamports, out_executable and
+   out_data_len.  It also fills out_owner and the requested out_data
+   unless the read was deferred.
 
    Returns FD_ACCDB_READ_ONE_NOCACHE_MISS when the account does not
    exist, FD_ACCDB_READ_ONE_NOCACHE_CACHE when read from cache, or
-   FD_ACCDB_READ_ONE_NOCACHE_DISK when read from disk.
+   FD_ACCDB_READ_ONE_NOCACHE_DISK for an immediate or deferred disk read.
 
    The function takes no reference; nothing needs to be released. */
 
@@ -511,24 +516,8 @@ fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
                            int *              out_executable,
                            uchar *            out_owner,
                            uchar *            out_data,
-                           ulong *            out_data_len );
-
-/* fd_accdb_snapshot_query looks up a pubkey at the snapshot root.
-   Supply FD_RUNTIME_ACC_SZ_MAX bytes at acc->data.  Returns
-   FD_ACCDB_READ_ONE_NOCACHE_* and fills lamports, executable and
-   data_len (all zero on MISS).  CACHE copies the owner and data.
-   DISK sets *disk_off to the file offset of the 32-byte owner
-   followed by data_len bytes of data.
-
-   Rooting and compaction pause during snapshot production.  Read any
-   deferred records before the snapshot ends. */
-
-int
-fd_accdb_snapshot_query( fd_accdb_t *       accdb,
-                         fd_accdb_fork_id_t fork_id,
-                         uchar const *      pubkey,
-                         fd_acc_t *         acc,
-                         ulong *            disk_off );
+                           ulong *            out_data_len,
+                           ulong *            opt_disk_off );
 
 /* fd_accdb_snapshot_read reads up to sz bytes from accounts.db at
    offset off into buf during snapshot production.  It stops at the
