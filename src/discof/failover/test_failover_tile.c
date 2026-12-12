@@ -105,6 +105,10 @@ pair( fd_failover_tile_ctx_t * ctx,
     s->owner   = (int)ADMITTED_IDX;
     s->tls.fd  = sv[ 0 ];
     s->tls.conn.hs.base.state = FD_TLS_HS_CONNECTED;
+    uchar const zero_key[ 16 ] = {0};
+    uchar const zero_iv [ 12 ] = {0};
+    fd_aes_128_gcm_init( &s->tls.conn.keys[ 1 ].read_gcm,  zero_key, zero_iv );
+    fd_aes_128_gcm_init( &s->tls.conn.keys[ 1 ].write_gcm, zero_key, zero_iv );
     s->tls.paired = 1;
     c->local_hello = ctx->hello;
     ch->live++;

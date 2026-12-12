@@ -251,11 +251,13 @@ fd_aes_gcm_encrypt_ref( fd_aes_gcm_ref_t * aes_gcm,
                         uchar const *      aad,
                         ulong              aad_sz,
                         uchar              tag[ 16 ] ) {
+  if( FD_UNLIKELY( sz > FD_AES_GCM_MSG_MAX || aad_sz > FD_AES_GCM_AAD_MAX ) ) {
+    FD_LOG_CRIT(( "invalid aes-gcm length (sz=%lu aad_sz=%lu)", sz, aad_sz ));
+  }
 
   fd_gcm128_aad( aes_gcm, aad, aad_sz );
 
-  ulong bulk = 0UL;
-  int res = fd_gcm128_encrypt( aes_gcm, p+bulk, c+bulk, sz-bulk );
+  int res = fd_gcm128_encrypt( aes_gcm, p, c, sz );
   FD_DCHECK_CRIT( res==0, "internal error" );
 
   /* CRYPTO_gcm128_tag */
@@ -271,14 +273,53 @@ fd_aes_gcm_decrypt_ref( fd_aes_gcm_ref_t * aes_gcm,
                         uchar const *      aad,
                         ulong              aad_sz,
                         uchar const        tag[ 16 ] ) {
+  if( FD_UNLIKELY( sz > FD_AES_GCM_MSG_MAX || aad_sz > FD_AES_GCM_AAD_MAX ) ) {
+    return FD_AES_GCM_DECRYPT_FAIL;
+  }
 
   fd_gcm128_aad( aes_gcm, aad, aad_sz );
 
-  ulong bulk = 0UL;
-  int res = fd_gcm128_decrypt( aes_gcm, c+bulk, p+bulk, sz-bulk );
+  int res = fd_gcm128_decrypt( aes_gcm, c, p, sz );
   FD_DCHECK_CRIT( res==0, "internal error" );
 
   /* CRYPTO_gcm128_finish */
   fd_gcm128_finish( aes_gcm );
   return 0==memcmp( aes_gcm->Xi.c, tag, 16 );  /* TODO USE CONSTANT TIME COMPARE */
+}
+
+void
+fd_aes_gcm_encrypt_iv_ref( fd_aes_gcm_ref_t const * aes_gcm,
+                           uchar const              iv[ 12 ],
+                           uchar *                  c,
+                           uchar const *            p,
+                           ulong                    sz,
+                           uchar const *            aad,
+                           ulong                    aad_sz,
+                           uchar                    tag[ 16 ] ) {
+  if( FD_UNLIKELY( sz > FD_AES_GCM_MSG_MAX || aad_sz > FD_AES_GCM_AAD_MAX ) ) {
+    FD_LOG_CRIT(( "invalid aes-gcm length (sz=%lu aad_sz=%lu)", sz, aad_sz ));
+  }
+  fd_aes_gcm_ref_t tmp = *aes_gcm;
+  fd_aes_gcm_set_iv_ref( &tmp, iv );
+  fd_aes_gcm_encrypt_ref( &tmp, c, p, sz, aad, aad_sz, tag );
+  fd_memzero_explicit( &tmp, sizeof(tmp) );
+}
+
+int
+fd_aes_gcm_decrypt_iv_ref( fd_aes_gcm_ref_t const * aes_gcm,
+                           uchar const              iv[ 12 ],
+                           uchar const *            c,
+                           uchar *                  p,
+                           ulong                    sz,
+                           uchar const *            aad,
+                           ulong                    aad_sz,
+                           uchar const              tag[ 16 ] ) {
+  if( FD_UNLIKELY( sz > FD_AES_GCM_MSG_MAX || aad_sz > FD_AES_GCM_AAD_MAX ) ) {
+    return FD_AES_GCM_DECRYPT_FAIL;
+  }
+  fd_aes_gcm_ref_t tmp = *aes_gcm;
+  fd_aes_gcm_set_iv_ref( &tmp, iv );
+  int ok = fd_aes_gcm_decrypt_ref( &tmp, c, p, sz, aad, aad_sz, tag );
+  fd_memzero_explicit( &tmp, sizeof(tmp) );
+  return ok;
 }
