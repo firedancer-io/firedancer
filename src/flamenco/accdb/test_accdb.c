@@ -1014,25 +1014,25 @@ test_mainnet_footprint( void ) {
   /* Mainnet-scale parameters:
      max_accounts                = 1.2B   (current mainnet account count)
      max_live_slots              = 4096   (generous unrooted slot window)
-     max_account_writes_per_slot = 325152 (see below, this test uses 100M cu blocks)
+     max_account_writes_per_slot = 327168 (see below, this test uses 100M cu blocks)
 
-     Derivation: pack a 100M CU block with txns each having 96 writable
+     Derivation: pack a 100M CU block with txns each having 128 writable
      accounts at minimum cost per txn:
-       min_cost = FD_PACK_COST_PER_SIGNATURE + 96*FD_WRITE_LOCK_UNITS
-                = 720 + 96*300 = 29520
-       max_txns = floor(100000000 / 29520) = 3387
-       max_distinct_writable = 3387 * 96 = 325152
+       min_cost = FD_PACK_COST_PER_SIGNATURE + 128*FD_WRITE_LOCK_UNITS
+                = 720 + 128*300 = 39120
+       max_txns = floor(100000000 / 39120) = 2556
+       max_distinct_writable = 2556 * 128 = 327168
 
      partition_cnt               = 8192
      partition_sz                = 1 GiB
      cache_footprint             = 32 GiB */
   ulong max_accounts                = 1200000000UL;
   ulong max_live_slots              = 4096UL;
-  ulong max_account_writes_per_slot = 96UL * (100000000UL / (300UL*96UL + 720UL));
+  ulong max_account_writes_per_slot = 128UL * (100000000UL / (300UL*128UL + 720UL));
   ulong partition_cnt               = 8192UL;
   ulong cache_footprint             = 32UL*(1UL<<30UL);
 
-  FD_TEST( max_account_writes_per_slot==325152UL );
+  FD_TEST( max_account_writes_per_slot==327168UL );
 
   ulong shmem_fp = fd_accdb_shmem_footprint( max_accounts, max_live_slots, max_account_writes_per_slot, partition_cnt, cache_footprint, 320UL, 1UL, 0UL );
   FD_TEST( shmem_fp );

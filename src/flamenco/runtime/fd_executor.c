@@ -376,11 +376,8 @@ fd_executor_check_status_cache( fd_txncache_t *     status_cache,
 static inline ulong
 get_transaction_account_lock_limit( fd_bank_t *      bank,
                                     fd_txn_t const * txn ) {
-  if( txn->transaction_version==FD_TXN_V1 &&
-      FD_FEATURE_ACTIVE_BANK( bank, increase_tx_v1_account_lock_limit_96 ) ) {
-    return MAX_TX_ACCOUNT_LOCKS;
-  }
-  return MAX_TX_ACCOUNT_LOCKS_V0;
+  if( txn->transaction_version!=FD_TXN_V1 ) return MAX_TX_ACCOUNT_LOCKS_V0;
+  return fd_runtime_v1_account_lock_limit( bank );
 }
 
 /* https://github.com/anza-xyz/agave/blob/v4.5.0/runtime/src/bank/check_transactions.rs#L118-L166 */
