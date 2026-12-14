@@ -802,17 +802,23 @@ snapmk_rename( fd_snapmk_t *       ctx,
   return 1;
 }
 
+static int
+snapmk_fsync( fd_snapmk_t * ctx ) {
+  while( FD_UNLIKELY( fsync( ctx->snap_fd ) ) ) {
+    int err = errno;
+    if( err==EINTR ) continue;
+    snapmk_file_error( ctx, "fsync", err );
+    return 0;
+  }
+  return 1;
+}
+
 /* Check for delayed write errors before publishing the archive. */
 static void
 snapmk_done_rename( fd_snapmk_t * ctx ) {
   ulong file_sz;
   if( FD_UNLIKELY( !snapmk_seek( ctx, FD_IO_SEEK_TYPE_END, &file_sz ) ) ) return;
-  while( FD_UNLIKELY( fsync( ctx->snap_fd ) ) ) {
-    int err = errno;
-    if( err==EINTR ) continue;
-    snapmk_file_error( ctx, "fsync", err );
-    return;
-  }
+  if( FD_UNLIKELY( !snapmk_fsync( ctx ) ) ) return;
 
   fd_backup_inode_t * inode = &ctx->pool[ ctx->snap_idx ];
   if( FD_UNLIKELY( !snapmk_rename( ctx, inode, ctx->final_name ) ) ) return;
@@ -847,8 +853,13 @@ snapmk_done_rename( fd_snapmk_t * ctx ) {
 
 static void
 snapmk_discard( fd_snapmk_t * ctx ) {
-  if( FD_UNLIKELY( ctx->pool[ ctx->snap_idx ].full_slot==ULONG_MAX && ftruncate( ctx->snap_fd, 0L ) ) ) {
-    snapmk_file_error( ctx, "ftruncate", errno );
+  if( ctx->pool[ ctx->snap_idx ].full_slot==ULONG_MAX ) {
+    if( FD_UNLIKELY( ftruncate( ctx->snap_fd, 0L ) ) ) {
+      snapmk_file_error( ctx, "ftruncate", errno );
+    } else {
+      /* Consume delayed write errors before reusing this descriptor. */
+      snapmk_fsync( ctx );
+    }
   }
   snapmk_unlock( ctx );
 }

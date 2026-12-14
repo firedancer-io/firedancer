@@ -26,7 +26,6 @@ FD_PROTOTYPES_BEGIN
 static inline fd_backup_err_t
 fd_snap_pool_error( int err ) {
   if( err==ENOSPC || err==EDQUOT ) return FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE;
-  if( err==ECANCELED )             return FD_BACKUP_ERR_CANCELLED;
   return FD_BACKUP_ERR_WRITE_FAILED;
 }
 
