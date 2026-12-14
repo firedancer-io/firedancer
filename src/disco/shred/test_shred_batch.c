@@ -18,6 +18,10 @@ main( int     argc,
   FD_TEST( !fd_shred_batch_pack_data_max( 128UL, 31000UL ) ); /* 4 FEC; last batch needs 4 */
   FD_TEST( !fd_shred_batch_pack_data_max( 24576UL, FD_SHRED_BATCH_WMARK_CHAINED ) );
 
+  /* Smallest local block size that still lets pack schedule entries. */
+  FD_TEST( !fd_shred_batch_pack_data_max( FD_SHRED_BATCH_PACK_MIN_SHREDS-1UL, M ) );
+  FD_TEST(  fd_shred_batch_pack_data_max( FD_SHRED_BATCH_PACK_MIN_SHREDS,     M ) );
+
   /* Helper is nonzero at every slot-time shred count.  Fewer shreds
      must yield a strictly smaller byte budget.  shred_safe is below
      the no-padding payload (every data shred full). */

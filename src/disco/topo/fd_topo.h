@@ -378,6 +378,7 @@ struct fd_topo_tile {
 
     struct {
       ulong max_pending_transactions;
+      ulong max_block_size_bytes;
       ulong execle_tile_count;
       ulong max_cost_per_block;
       ulong max_shreds_per_block;

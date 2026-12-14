@@ -99,6 +99,10 @@ FD_STATIC_ASSERT( ( FD_SHRED_BATCH_FEC_SETS_MAX ) == ( 4UL ), FD_SHRED_BATCH_FEC
 FD_STATIC_ASSERT( ( FD_SHRED_BATCH_BLOCK_DATA_OHEAD ) < ( FD_FEC_BLK_MAX * FD_SHREDDER_CHAINED_FEC_SET_PAYLOAD_SZ ), FD_SHRED_BATCH_BLOCK_DATA_OHEAD );
 #define FD_SHRED_BATCH_BLOCK_DATA_SZ_MAX ( (FD_FEC_BLK_MAX-2UL) * FD_SHREDDER_CHAINED_FEC_SET_PAYLOAD_SZ - FD_SHRED_BATCH_BLOCK_DATA_OHEAD )
 
+/* Minimum data shreds for a nonzero pack budget with one transaction
+   per microblock: 1 first + 3 last + 2 reserved + 2 middle FEC sets. */
+#define FD_SHRED_BATCH_PACK_MIN_SHREDS (8UL * FD_FEC_SHRED_CNT)
+
 /* fd_shred_batch_pack_data_max: how many entry bytes (microblock
    headers + txn payloads, excluding empty ticks) pack can emit in a
    slot without producing more than slot_max_data_shreds.
