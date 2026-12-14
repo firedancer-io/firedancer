@@ -334,7 +334,6 @@ struct fd_config {
 
     struct {
       char ssl_key_log_file[ PATH_MAX ];
-      uint buffer_size_kib;
     } bundle;
 
     struct {

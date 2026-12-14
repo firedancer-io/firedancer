@@ -406,6 +406,7 @@ fd_bundle_grpc_start_req( fd_bundle_grpc_t * grpc,
                           ulong              token_sz,
                           int                is_streaming,
                           int                deadline_kind ) {
+  if( FD_UNLIKELY( fd_grpc_client_request_is_blocked( grpc->grpc_client ) ) ) return NULL;
   fd_grpc_h2_stream_t * request = fd_grpc_client_request_start(
       grpc->grpc_client,
       path, strlen( path ),
@@ -414,7 +415,7 @@ fd_bundle_grpc_start_req( fd_bundle_grpc_t * grpc,
       token, token_sz,
       is_streaming
   );
-  if( FD_UNLIKELY( !request ) ) return NULL;
+  FD_TEST_CRIT( request );
   fd_grpc_client_deadline_set( request, deadline_kind, fd_bundle_now( grpc->ctx ) + FD_BUNDLE_CLIENT_REQUEST_TIMEOUT );
   return request;
 }
