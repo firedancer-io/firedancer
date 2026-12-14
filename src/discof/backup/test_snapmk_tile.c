@@ -209,12 +209,21 @@ check_start_error( fd_snapmk_t * ctx,
   char data[5];
   FD_TEST( pread( fd, data, sizeof(data), 0L )==5L && !memcmp( data, "retry", 5UL ) );
 
-  /* The next attempt sees the occupied partial name before pausing accdb. */
-  FD_TEST( snap_pool_select( ctx )==UINT_MAX );
+  /* The manifest's full was absent at startup.  Only full 43 is in the pool. */
+  start.base_slot = 42UL;
   FD_TEST( snap_start( ctx, stem, &start )==-1 && ctx->state==SNAPMK_STATE_FAIL );
   after_credit( ctx, stem, &poll, &busy );
   FD_TEST( published==4UL && meta[3].sig==FD_SNAPMK_MSG_FAILED );
   failed = fd_chunk_to_laddr_const( out, meta[3].chunk );
+  FD_TEST( failed->err==FD_BACKUP_ERR_MISSING_BASE && failed->base_slot==42UL && !failed->delta_reset );
+
+  /* The next full sees the occupied partial name before pausing accdb. */
+  start.base_slot = start.slot;
+  FD_TEST( snap_start( ctx, stem, &start )==-1 && ctx->state==SNAPMK_STATE_FAIL );
+  FD_TEST( snap_pool_select( ctx )==UINT_MAX );
+  after_credit( ctx, stem, &poll, &busy );
+  FD_TEST( published==5UL && meta[4].sig==FD_SNAPMK_MSG_FAILED );
+  failed = fd_chunk_to_laddr_const( out, meta[4].chunk );
   FD_TEST( failed->err==FD_BACKUP_ERR_WRITE_FAILED && !failed->delta_reset );
   FD_TEST( sync==FD_ACCDB_SNAPSHOT_SYNC_IDLE && !ctx->error );
 }
@@ -324,7 +333,7 @@ check_pool_loss( void ) {
   ctx->base_slot = 39UL;
   ctx->state     = SNAPMK_STATE_EOF_MARKER;
   after_credit( ctx, stem, &poll, &busy );
-  FD_TEST( ctx->error==FD_BACKUP_ERR_WRITE_FAILED && published==4UL );
+  FD_TEST( ctx->error==FD_BACKUP_ERR_MISSING_BASE && published==4UL );
   ctx->error       = FD_BACKUP_SUCCESS;
   ctx->incremental = 0;
   fd_cstr_ncpy( ctx->final_name, "snapshot-45-11111111111111111111111111111111.tar.zst", sizeof(ctx->final_name) );
