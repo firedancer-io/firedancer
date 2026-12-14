@@ -804,6 +804,7 @@ fd_gui_network_stats_snap_egress( fd_topo_t const *        topo,
       if( FD_UNLIKELY( !strcmp( link_name, "shred_net"  ) ) ) cur->out.turbine += bytes;
       if( FD_UNLIKELY( !strcmp( link_name, "repair_net" ) ) ) cur->out.repair  += bytes;
       if( FD_UNLIKELY( !strcmp( link_name, "rserve_net" ) ) ) cur->out.rserve  += bytes;
+      if( FD_UNLIKELY( !strcmp( link_name, "quic_net"   ) ) ) cur->out.tpu     += bytes;
       if( FD_UNLIKELY( !strcmp( link_name, "votor_net"  ) ) ) cur->out.votor   += bytes;
     }
   }
@@ -830,6 +831,7 @@ fd_gui_network_stats_snap( fd_gui_t *               gui,
   cur->out.votor   = 0UL;
   cur->in.votor    = 0UL;
   fd_gui_network_stats_snap_egress( topo, "net",  cur );
+  fd_gui_network_stats_snap_egress( topo, "sock", cur );
   fd_gui_network_stats_snap_egress( topo, "mlx5", cur );
   fd_gui_network_stats_snap_egress( topo, "iavf", cur );
 
