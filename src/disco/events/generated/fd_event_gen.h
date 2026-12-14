@@ -513,7 +513,6 @@ fd_event_block_completed_footprint( fd_event_block_completed_t const * msg ) {
 #define FD_EVENT_SNAPSHOT_CREATED_RESULT_CANCELLED                     (3) /* The snapshot producer cancelled the current job. */
 #define FD_EVENT_SNAPSHOT_CREATED_RESULT_NOT_ENOUGH_DISK_SPACE         (4) /* The snapshot was dropped because writing it ran out of disk space. */
 #define FD_EVENT_SNAPSHOT_CREATED_RESULT_WRITE_FAILED                  (5) /* The snapshot was dropped because a file operation failed or a write was short. */
-#define FD_EVENT_SNAPSHOT_CREATED_RESULT_NO_FILE                       (6) /* No usable file remains in the pool for this snapshot type. */
 
 /* Zstandard compression strategy. */
 #define FD_EVENT_SNAPSHOT_CREATED_ZSTD_STRATEGY_FAST     (1) /* Zstandard fast strategy. */

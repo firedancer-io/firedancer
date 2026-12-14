@@ -1533,18 +1533,15 @@ test_snapshot_found_deleted_state( fd_wksp_t * wksp ) {
 
   /* DELETED messages: reset-if-match. */
 
-  ctx->snapmk.base_slot = 200UL;
   fd_snapmk_msg_deleted_t * del = &msg->deleted;
   del->slot      = 100UL;
   del->base_slot = ULONG_MAX; /* full */
   msg_snapmk( ctx, NULL, FD_SNAPMK_MSG_DELETED, in_idx, chunk0 );
   FD_TEST( ctx->snapmk.snap_finished_full==200UL );
-  FD_TEST( ctx->snapmk.base_slot==200UL );
 
   del->slot = 200UL;
   msg_snapmk( ctx, NULL, FD_SNAPMK_MSG_DELETED, in_idx, chunk0 );
   FD_TEST( ctx->snapmk.snap_finished_full==0UL );
-  FD_TEST( ctx->snapmk.base_slot==ULONG_MAX );
 
   del->slot      = 250UL;
   del->base_slot = 200UL; /* incremental */
@@ -1758,7 +1755,6 @@ test_wait_info_produced_incr_cnt( fd_wksp_t * wksp ) {
 
   /* Failed incremental: it does not. */
 
-  msg->failed = (fd_snapmk_msg_failed_t){ .err = FD_BACKUP_ERR_WRITE_FAILED };
   root->refcnt++;
   FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
   ctx->snapmk.active      = 1;
@@ -1768,18 +1764,8 @@ test_wait_info_produced_incr_cnt( fd_wksp_t * wksp ) {
   FD_TEST( ctx->snapmk.snap_produced_incr_cnt==1UL );
   FD_TEST( ctx->snapmk.base_slot==700UL );
 
-  /* A rejected full never reset the delta for the previous full. */
+  /* A failed full invalidates the base for subsequent incrementals. */
   ulong refcnt = root->refcnt;
-  msg->failed = (fd_snapmk_msg_failed_t){ .err = FD_BACKUP_ERR_NO_FILE };
-  root->refcnt++;
-  FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
-  ctx->snapmk.active      = 1;
-  ctx->snapmk.incremental = 0;
-  msg_snapmk( ctx, NULL, FD_SNAPMK_MSG_FAILED, in_idx, chunk0 );
-  FD_TEST( !ctx->snapmk.active && root->refcnt==refcnt && ctx->snapmk.base_slot==700UL );
-
-  /* A full that failed after the reset invalidates the base. */
-  msg->failed = (fd_snapmk_msg_failed_t){ .err = FD_BACKUP_ERR_WRITE_FAILED, .delta_reset = 1 };
   root->refcnt++;
   FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
   ctx->snapmk.active      = 1;

@@ -251,12 +251,6 @@ fd_gossip_push_snapshot_hashes( fd_gossip_t *                       gossip,
                                 fd_gossip_snapshot_hashes_t const * snapshot_hashes,
                                 long                                now );
 
-/* Withdraw our snapshot hashes, including pending publications. */
-
-void
-fd_gossip_clear_snapshot_hashes( fd_gossip_t * gossip,
-                                 long          now );
-
 FD_PROTOTYPES_END
 
 #endif /* HEADER_fd_src_flamenco_gossip_fd_gossip_h */

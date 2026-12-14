@@ -4359,12 +4359,16 @@ snapmk_done( fd_replay_tile_t *  ctx,
   FD_CHECK_CRIT( bank, "invalid snapmk.bank_idx" );
   FD_CHECK_CRIT( bank->refcnt > 0UL, "invalid snapmk.bank_idx refcnt" );
 
+  /* A completed full snapshot becomes the base of later incrementals. */
+  if( FD_LIKELY( !ctx->snapmk.incremental ) ) {
+    ctx->snapmk.base_slot = success ? bank->f.slot : ULONG_MAX;
+  }
+
   if( FD_LIKELY( success ) ) {
     if( FD_UNLIKELY( ctx->snapmk.incremental ) ) {
       ctx->snapmk.snap_finished_incr = bank->f.slot;
       ctx->snapmk.snap_produced_incr_cnt++;
     } else {
-      ctx->snapmk.base_slot          = bank->f.slot;
       ctx->snapmk.snap_finished_full = bank->f.slot;
     }
   }
@@ -4395,7 +4399,6 @@ msg_snapmk( fd_replay_tile_t *  ctx,
        watermark would claim one that no longer exists. */
     fd_snapmk_msg_deleted_t const * deleted = fd_chunk_to_laddr( ctx->in[ in_idx ].mem, chunk );
     if( FD_UNLIKELY( deleted->base_slot==ULONG_MAX ) ) {
-      if( deleted->slot==ctx->snapmk.base_slot          ) ctx->snapmk.base_slot          = ULONG_MAX;
       if( deleted->slot==ctx->snapmk.snap_finished_full ) ctx->snapmk.snap_finished_full = 0UL;
     } else {
       if( deleted->slot==ctx->snapmk.snap_finished_incr ) ctx->snapmk.snap_finished_incr = 0UL;
@@ -4405,12 +4408,9 @@ msg_snapmk( fd_replay_tile_t *  ctx,
   case FD_SNAPMK_MSG_CREATED:
     snapmk_done( ctx, stem, 1 );
     break;
-  case FD_SNAPMK_MSG_FAILED: {
-    fd_snapmk_msg_failed_t const * failed = fd_chunk_to_laddr( ctx->in[ in_idx ].mem, chunk );
-    if( failed->delta_reset ) ctx->snapmk.base_slot = ULONG_MAX;
+  case FD_SNAPMK_MSG_FAILED:
     snapmk_done( ctx, stem, 0 );
     break;
-  }
   default:
     break;
   }

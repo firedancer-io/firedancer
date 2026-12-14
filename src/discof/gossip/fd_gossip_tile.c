@@ -269,11 +269,17 @@ metrics_write( fd_gossip_tile_ctx_t * ctx ) {
    infos — a strong convergence signal. */
 #define FD_GOSSIP_PEER_SAT_QUIET_NS (500L*1000L*1000L)
 
+/* Peers keep the value with the newest wallclock, which is in
+   milliseconds.  Two pushes in the same millisecond would tie, so
+   each push is dated at least one millisecond after the last. */
+
 static void
 publish_snap( fd_gossip_tile_ctx_t * ctx,
               long                   now ) {
+  now = fd_long_max( now, ctx->snap_publish_nanos+1000000L /* 1 ms */ );
   if( FD_UNLIKELY( fd_gossip_push_snapshot_hashes( ctx->gossip, ctx->snap, now ) ) ) return;
-  ctx->snap_publish = 0;
+  ctx->snap_publish_nanos = now;
+  ctx->snap_publish       = 0;
 }
 
 static void
@@ -421,13 +427,6 @@ handle_snapmk( fd_gossip_tile_ctx_t *  ctx,
   fd_gossip_snapshot_hashes_t * snap = ctx->snap;
 
   if( sig==FD_SNAPMK_MSG_DELETED ) {
-    if( msg->deleted.base_slot==ULONG_MAX && msg->deleted.slot==snap->full_slot ) {
-      fd_gossip_clear_snapshot_hashes( ctx->gossip, fd_clock_tile_now( ctx->clock ) );
-      snap->full_slot       = 0UL;
-      snap->incremental_len = 0UL;
-      ctx->snap_publish     = 0;
-      return;
-    }
     /* The incremental we advertise is being deleted.  Advertise the
        full snapshot alone. */
     if( !snap->incremental_len                              ) return;
@@ -463,7 +462,7 @@ handle_snapmk( fd_gossip_tile_ctx_t *  ctx,
       ctx->snap_publish     = 1;
     } else {
       /* A newer incremental on our full replaces the one we have. */
-      if( !snap->full_slot || full_slot!=snap->full_slot ) return;
+      if( full_slot!=snap->full_slot ) return;
       if( snap->incremental_len && incr_slot<=snap->incremental[ 0 ].slot ) return;
       fd_memcpy( snap->incremental[ 0 ].hash, hash, 32UL );
       snap->incremental[ 0 ].slot = incr_slot;

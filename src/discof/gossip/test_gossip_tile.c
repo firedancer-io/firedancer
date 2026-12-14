@@ -1,5 +1,4 @@
 #include "fd_gossip_tile.c"
-#include "../../flamenco/gossip/fd_gossip_txbuild.h"
 
 #include <stdlib.h>
 
@@ -358,62 +357,13 @@ test_snapshot_hashes( void ) {
   FD_TEST( sign_cnt==6UL );
   check_pushed( 200UL, 6, 0UL, 0 );
 
-  /* Publish the full, but leave the next incremental awaiting a signature. */
-  fd_stem_context_t stem[1] = {0};
-  ctx.update_out[ fd_gossip_update_link( FD_GOSSIP_UPDATE_TAG_SNAPSHOT_HASHES ) ].idx = ULONG_MAX;
-  fd_crds_metrics_t const * crds = fd_gossip_crds_metrics( ctx.gossip );
-  uchar signature[64] = {0};
-  while( fd_gossip_sign_pend_cnt( ctx.gossip ) ) {
-    signature[0]++;
-    fd_gossip_sign_response( ctx.gossip, signature, stem, fd_clock_tile_now( ctx.clock ) );
-  }
-  FD_TEST( crds->count[ FD_GOSSIP_VALUE_SNAPSHOT_HASHES ]==1UL );
-
-  /* Save a peer's copy of our signed full for a later pull response. */
-  uchar peer[32] = {1};
-  uchar signed_hashes[ FD_GOSSIP_VALUE_MAX_SZ ];
-  fd_memcpy( signed_hashes,      signature, 64UL );
-  fd_memcpy( signed_hashes+64UL, sign_data, sign_sz );
-  fd_gossip_txbuild_t response[1];
-  fd_gossip_txbuild_init( response, peer, FD_GOSSIP_MESSAGE_PULL_RESPONSE );
-  fd_gossip_txbuild_append( response, 64UL+sign_sz, signed_hashes );
-
-  /* Losing the advertised full also invalidates its incrementals. */
-  snapmk_msg( FD_SNAPMK_MSG_CREATED, 210UL, 200UL, "incremental-snapshot-200-210-11111111111111111111111111111118.tar.zst" );
-  check_pushed( 200UL, 6, 210UL, 7 );
+  /* Other deletes, bad names and uncompressed snapshots change
+     nothing. */
   snapmk_msg( FD_SNAPMK_MSG_DELETED, 200UL, ULONG_MAX, "snapshot-200-11111111111111111111111111111117.tar.zst" );
-  FD_TEST( !ctx.snap->full_slot && !ctx.snap->incremental_len );
-  FD_TEST( !crds->count[ FD_GOSSIP_VALUE_SNAPSHOT_HASHES ] );
-
-  /* Neither the late signature for 210 nor the peer's copy can restore it. */
-  FD_TEST( fd_gossip_sign_pend_cnt( ctx.gossip )==1UL );
-  signature[0]++;
-  fd_gossip_sign_response( ctx.gossip, signature, stem, fd_clock_tile_now( ctx.clock ) );
-  FD_TEST( !crds->count[ FD_GOSSIP_VALUE_SNAPSHOT_HASHES ] );
-  fd_gossip_message_t * echo = (fd_gossip_message_t *)ctx.gossvf_staged;
-  FD_TEST( fd_gossip_message_deserialize( echo, response->bytes, response->bytes_len ) );
-  ulong msg_sz = fd_gossip_message_used_sz( echo );
-  fd_memset( ctx.gossvf_staged+msg_sz, 0, FD_GOSSIP_MESSAGE_MAX_CRDS );
-  ulong payload_off = msg_sz+FD_GOSSIP_MESSAGE_MAX_CRDS;
-  fd_memcpy( ctx.gossvf_staged+payload_off, response->bytes, response->bytes_len );
-  fd_gossip_rx( ctx.gossip, (fd_ip4_port_t){0}, ctx.gossvf_staged, payload_off+response->bytes_len, fd_clock_tile_now( ctx.clock ), stem );
-  FD_TEST( !crds->count[ FD_GOSSIP_VALUE_SNAPSHOT_HASHES ] );
-
-  snapmk_msg( FD_SNAPMK_MSG_CREATED, 220UL, 200UL, "incremental-snapshot-200-220-11111111111111111111111111111119.tar.zst" );
   snapmk_msg( FD_SNAPMK_MSG_DELETED, 105UL, 100UL,     "incremental-snapshot-100-105-11111111111111111111111111111115.tar.zst" );
   snapmk_msg( FD_SNAPMK_MSG_CREATED, 300UL, ULONG_MAX, "garbage" );
   snapmk_msg( FD_SNAPMK_MSG_FOUND,   300UL, ULONG_MAX, "snapshot-300-11111111111111111111111111111117.tar" );
-  FD_TEST( sign_cnt==7UL );
-
-  /* A retained full can be announced again after a failed recycle. */
-  snapmk_msg( FD_SNAPMK_MSG_FOUND, 200UL, ULONG_MAX, "snapshot-200-11111111111111111111111111111117.tar.zst" );
-  FD_TEST( sign_cnt==8UL );
-  check_pushed( 200UL, 6, 0UL, 0 );
-
-  FD_TEST( fd_gossip_sign_pend_cnt( ctx.gossip )==1UL );
-  signature[0]++;
-  fd_gossip_sign_response( ctx.gossip, signature, stem, fd_clock_tile_now( ctx.clock ) );
-  FD_TEST( crds->count[ FD_GOSSIP_VALUE_SNAPSHOT_HASHES ]==1UL );
+  FD_TEST( sign_cnt==6UL );
 
   free( mem );
 }

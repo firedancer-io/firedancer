@@ -269,8 +269,7 @@ struct fd_snapmk {
   uchar comp[ COMP_BUF_SZ ];
 
   /* startup related */
-  fd_startup_gate_t      startup_gate[1];
-  ulong volatile const * snapct_state;
+  fd_startup_gate_t startup_gate[1];
 
   struct {
     ulong      snapshots_started[ FD_METRICS_ENUM_SNAP_TYPE_CNT ];
@@ -404,10 +403,6 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->idle_iter          = 0UL;
 
   fd_startup_gate_init( ctx->startup_gate, topo );
-  ulong snapct = fd_topo_find_tile( topo, "snapct", 0UL );
-  if( snapct!=ULONG_MAX ) {
-    ctx->snapct_state = &fd_metrics_tile( topo->tiles[ snapct ].metrics )[ MIDX( GAUGE, TILE, STATE ) ];
-  }
 
   ctx->incremental = 0;
   ctx->base_slot   = ULONG_MAX;
@@ -947,7 +942,6 @@ snapmk_fail_result( fd_backup_err_t err ) {
   if( err==FD_BACKUP_ERR_TOO_MANY_ACCOUNTS )     return FD_EVENT_SNAPSHOT_CREATED_RESULT_TOO_MANY_INCREMENTAL_ACCOUNTS;
   if( err==FD_BACKUP_ERR_CANCELLED )             return FD_EVENT_SNAPSHOT_CREATED_RESULT_CANCELLED;
   if( err==FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE ) return FD_EVENT_SNAPSHOT_CREATED_RESULT_NOT_ENOUGH_DISK_SPACE;
-  if( err==FD_BACKUP_ERR_NO_FILE )               return FD_EVENT_SNAPSHOT_CREATED_RESULT_NO_FILE;
   return FD_EVENT_SNAPSHOT_CREATED_RESULT_WRITE_FAILED;
 }
 
@@ -1475,7 +1469,7 @@ snap_pool_refresh( fd_snapmk_t *       ctx,
         return 1;
       }
     }
-    ctx->error = FD_BACKUP_ERR_NO_FILE;
+    ctx->error = FD_BACKUP_ERR_WRITE_FAILED;
   }
   return 1;
 }
@@ -1692,7 +1686,7 @@ after_credit( fd_snapmk_t *       ctx,
       if( err==FD_BACKUP_ERR_CANCELLED )             reason = "cancelled";
       if( err==FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE ) reason = "not enough disk space";
       if( err==FD_BACKUP_ERR_SHORT_WRITE )           reason = "short write";
-      if( err==FD_BACKUP_ERR_NO_FILE )               reason = "no usable snapshot file";
+      if( err==FD_BACKUP_ERR_WRITE_FAILED && ctx->snap_idx==UINT_MAX ) reason = "no usable snapshot file";
       FD_LOG_WARNING(( "dropped %s snapshot at slot %lu, %s: %s",
                        ctx->incremental ? "incremental" : "full", ctx->bank->f.slot, ctx->snap_dir, reason ));
     }
@@ -1702,10 +1696,9 @@ after_credit( fd_snapmk_t *       ctx,
     fd_event_snapshot_created_t ev[1];
     snapshot_event_init( ctx, snapmk_fail_result( err ), ev );
     snapmk_msg_alloc( ctx )->failed = (fd_snapmk_msg_failed_t) {
-      .slot        = ctx->bank->f.slot,
-      .base_slot   = ctx->base_slot,
-      .err         = err,
-      .delta_reset = !ctx->incremental && ctx->snap_idx!=UINT_MAX
+      .slot      = ctx->bank->f.slot,
+      .base_slot = ctx->base_slot,
+      .err       = err
     };
     snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_FAILED );
     fd_event_report_snapshot_created( ev );
@@ -1719,8 +1712,6 @@ after_credit( fd_snapmk_t *       ctx,
   }
   case SNAPMK_STATE_STARTUP: /* wait for startup */
     if( FD_UNLIKELY( fd_startup_gate_idle( ctx->startup_gate, stem->caught_up ) ) ) {
-      /* Wait for snapct to exit after renaming its downloads. */
-      if( ctx->snapct_state && *ctx->snapct_state!=2UL ) break;
       ctx->state = SNAPMK_STATE_STARTUP_BURST;
       fd_snap_pool_recover( ctx->snap_dir_fd, ctx->snap_dir, ctx->pool, ctx->snap_max );
     }
@@ -1886,7 +1877,7 @@ snap_start( fd_snapmk_t *                  ctx,
 
   uint snap_idx = ctx->error ? UINT_MAX : snap_pool_select( ctx );
   if( FD_UNLIKELY( snap_idx==UINT_MAX ) ) {
-    if( !ctx->error ) ctx->error = FD_BACKUP_ERR_NO_FILE;
+    if( !ctx->error ) ctx->error = FD_BACKUP_ERR_WRITE_FAILED;
     ctx->state = SNAPMK_STATE_FAIL;
     return -1;
   }
