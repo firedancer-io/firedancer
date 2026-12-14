@@ -4,6 +4,41 @@
 #include <stdlib.h>
 #include <sys/mman.h>
 
+/* The last snaprd buffer stays live until the compressor flushes and
+   returns its data credits.  No further disk pass is needed to free it. */
+static void
+check_disk_flush( void ) {
+  static fd_snapmk_t ctx[1];
+  fd_frag_meta_t meta[16] = {0};
+  fd_frag_meta_t * mcache = meta;
+  ulong seq = 0UL, depth = 16UL, credits = 16UL, min_credits = 16UL;
+  fd_stem_context_t stem[1] = {{
+    .mcaches = &mcache, .seqs = &seq, .depths = &depth,
+    .cr_avail = &credits, .min_cr_avail = &min_credits
+  }};
+  ulong ack = 0UL;
+  atomic_ulong rd_fseq = 0UL;
+  ctx->rd_fseq = &rd_fseq;
+  ctx->zp_cons_fseq[0] = &ack;
+  ctx->zp_cnt = 1UL;
+  ctx->zp_ready = 1UL;
+  ctx->in_kind[0] = IN_KIND_SNAPZP;
+  ctx->state = SNAPMK_STATE_ACCDB_DISK;
+  ctx->accparse->input_active = 1;
+  int busy = 0, poll = 1;
+  ulong end = fd_frag_meta_ctl( FD_BACKUP_ORIG_DISK_FRAG, 0, 1, 0 );
+  FD_TEST( !snaprd_frag( ctx, stem, 15UL, 0UL, 0UL, end, 0UL ) );
+  after_credit( ctx, stem, &poll, &busy );
+  FD_TEST( ctx->state==SNAPMK_STATE_ACCDB_DISK_FLUSH && seq==1UL && !rd_fseq );
+  FD_TEST( fd_frag_meta_ctl_orig( meta[0].ctl )==FD_BACKUP_ORIG_FLUSH );
+  FD_TEST( !returnable_frag( ctx, 0UL, 0UL, 0UL, 0UL, 0UL, meta[0].ctl, 0UL, 0UL, stem ) );
+  after_credit( ctx, stem, &poll, &busy );
+  FD_TEST( ctx->state==SNAPMK_STATE_ACCDB_DISK_FLUSH && !rd_fseq );
+  ack = seq;
+  after_credit( ctx, stem, &poll, &busy );
+  FD_TEST( ctx->state==SNAPMK_STATE_ACCDB_DISK_FINISH && rd_fseq==16UL );
+}
+
 /* Acknowledge the request to resume compaction, as accdb would. */
 static void *
 resume_accdb( void * arg ) {
@@ -149,6 +184,7 @@ int
 main( int     argc,
       char ** argv ) {
   fd_boot( &argc, &argv );
+  check_disk_flush();
   check_cancel( 0 );
   check_cancel( 1 );
   FD_LOG_NOTICE(( "pass" ));
