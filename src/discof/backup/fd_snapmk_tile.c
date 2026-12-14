@@ -154,7 +154,6 @@ struct fd_snapmk {
   ulong          rd_seq;       /* first snaprd frag still needed by snapmk */
   ulong          rd_seq_cache; /* last watermark published to snaprd */
   fd_wksp_t *    rd_in_mem;
-  ulong          rd_in_mtu;
   ulong          rd_fseq_dummy;
 
   /* per zp out link shadow ring: rd_shadow[i][seq%depth] = snaprd seq
@@ -168,12 +167,12 @@ struct fd_snapmk {
     ulong  chunk0;
     ulong  wmark;
 
-    ulong *       seq_prod;
+    ulong * seq_prod;
   } out;
 
   ulong zp_rr_idx; /* round-robin cursor over zp out links */
   ulong zp_ready;         /* bit set */
-  ulong zp_flush_pending; /* bit set */
+  ulong zp_send_pending;  /* compressors yet to receive the current command */
   ulong zp_ack_pending;   /* compressors yet to acknowledge FLUSH, DONE or FAIL */
 
   fd_banks_t *    banks;
@@ -230,7 +229,12 @@ struct fd_snapmk {
   ushort                in_kind[ FD_TOPO_MAX_TILE_IN_LINKS ];
 
   fd_backup_overrun_t * overrun;
-  fd_backup_stats_t *   stats;
+  fd_backup_done_msg_t zp_totals;
+  struct {
+    void const * mem;
+    ulong        chunk0;
+    ulong        wmark;
+  } zp_in[ SNAPZP_TILE_MAX ];
   fd_snapmk_accparse_t  accparse[1];
 
   /* disk batch staging (FD_BACKUP_ORIG_ACC_DISK_BATCH).  A batch is
@@ -287,7 +291,7 @@ typedef struct fd_snapmk fd_snapmk_t;
 
 #define IN_KIND_REPLAY 1
 #define IN_KIND_SNAPRD 2
-#define IN_KIND_SNAPZP 3 /* plus compressor index */
+#define IN_KIND_SNAPZP 3
 
 FD_FN_CONST static inline ulong
 scratch_align( void ) {
@@ -406,10 +410,8 @@ unprivileged_init( fd_topo_t const *      topo,
   void * _backup   = fd_topo_obj_laddr( topo, tile->snapmk.visited_set_obj_id );
   ctx->visited_set = fd_backup_set    ( _backup );
   ctx->overrun     = fd_backup_overrun( _backup );
-  ctx->stats       = fd_backup_stats  ( _backup );
   FD_TEST( ctx->visited_set );
   FD_TEST( ctx->overrun     );
-  FD_TEST( ctx->stats       );
 
   ulong banks_obj_id = tile->snapmk.banks_obj_id;
   FD_TEST( banks_obj_id!=ULONG_MAX );
@@ -464,15 +466,18 @@ unprivileged_init( fd_topo_t const *      topo,
       fd_topo_wksp_t const * link_wksp = &topo->workspaces[ topo->objs[ link->dcache_obj_id ].wksp_id ];
       FD_CHECK_CRIT( link->mtu<=UINT_MAX, "oob MTU" );
       ctx->rd_in_mem = link_wksp->wksp;
-      ctx->rd_in_mtu = link->mtu;
       /* snaprd credits also track outstanding compressor reads */
       ulong * fseq = tile->in_link_fseq[ i ];
       FD_CHECK_ERR( fseq, "no fseq for snaprd_out link" );
       ctx->rd_fseq = (atomic_ulong *)fseq;
       ctx->rd_tile_id = fd_topo_find_link_producer( topo, link );
     } else if( 0==strcmp( link->name, "snapzp_mk" ) ) {
-      FD_TEST( link->kind_id<tile->out_cnt-1UL );
-      ctx->in_kind[ i ] = (ushort)(IN_KIND_SNAPZP+link->kind_id);
+      ulong k = link->kind_id;
+      FD_TEST( k<tile->out_cnt-1UL && link->mtu==sizeof(fd_backup_done_msg_t) );
+      ctx->in_kind[ i ] = (ushort)(IN_KIND_SNAPZP+k);
+      ctx->zp_in[ k ].mem    = fd_wksp_containing( link->dcache );
+      ctx->zp_in[ k ].chunk0 = fd_dcache_compact_chunk0( ctx->zp_in[ k ].mem, link->dcache );
+      ctx->zp_in[ k ].wmark  = fd_dcache_compact_wmark( ctx->zp_in[ k ].mem, link->dcache, link->mtu );
     } else {
       FD_LOG_ERR(( "Unexpected input link \"%s\"", link->name ));
     }
@@ -882,7 +887,7 @@ snapshot_sync_request( fd_snapmk_t * ctx,
   }
 }
 
-static inline ulong
+static inline void
 zp_publish( fd_snapmk_t *       ctx,
             fd_stem_context_t * stem,
             ulong               out_idx,
@@ -893,24 +898,8 @@ zp_publish( fd_snapmk_t *       ctx,
             ulong               tsorig,
             ulong               tspub ) {
   FD_TEST( out_idx<ctx->zp_cnt );
-  fd_frag_meta_t * mcache = stem->mcaches[ out_idx ];
-  ulong            depth  = stem->depths [ out_idx ];
-  ulong *          seqp   = &stem->seqs  [ out_idx ];
-  ulong            seq    = *seqp;
-# if FD_HAS_AVX
-  fd_mcache_publish_avx( mcache, depth, seq, sig, chunk, sz, ctl, tsorig, tspub );
-# elif FD_HAS_ARM
-  fd_mcache_publish_arm( mcache, depth, seq, sig, chunk, sz, ctl, tsorig, tspub );
-# else
-  fd_mcache_publish    ( mcache, depth, seq, sig, chunk, sz, ctl, tsorig, tspub );
-# endif
-  ulong cr_avail = fd_ulong_sat_sub( stem->cr_avail[ out_idx ], 1UL );
-  stem->cr_avail[ out_idx ] = cr_avail;
-  *stem->min_cr_avail       = fd_ulong_min( cr_avail, *stem->min_cr_avail );
-  if( FD_UNLIKELY( !cr_avail ) ) ctx->zp_ready &= ~fd_ulong_mask_bit( (int)out_idx );
-  *seqp = fd_seq_inc( seq, 1UL );
-  if( FD_UNLIKELY( stem->sleep ) ) fd_sleep_wake_check( stem->sleep, stem->wake+stem->wake_off[ out_idx ], (ulong)(stem->wake_off[ out_idx+1UL ]-stem->wake_off[ out_idx ]) );
-  return seq;
+  fd_stem_publish( stem, out_idx, sig, chunk, sz, ctl, tsorig, tspub );
+  if( FD_UNLIKELY( !stem->cr_avail[ out_idx ] ) ) ctx->zp_ready &= ~fd_ulong_mask_bit( (int)out_idx );
 }
 
 static int
@@ -920,44 +909,6 @@ zp_drained( fd_snapmk_t const *       ctx,
     if( fd_seq_lt( fd_fseq_query( ctx->zp_cons_fseq[ i ] ), stem->seqs[ i ] ) ) return 0;
   }
   return 1;
-}
-
-/* FLUSH and DONE follow account data on each reliable work link.
-   The worker replies on snapzp_mk after processing the command. */
-
-static void
-broadcast_prepare( fd_snapmk_t * ctx ) {
-  ctx->zp_flush_pending = fd_ulong_mask( 0, (int)ctx->zp_cnt-1 );
-}
-
-static int
-broadcast( fd_snapmk_t *       ctx,
-           fd_stem_context_t * stem,
-           ulong               ctl,
-           int *               charge_busy ) {
-  for( ulong i=0UL; i<ctx->zp_cnt; i++ ) {
-    ulong bit = fd_ulong_mask_bit( (int)i );
-    if( !(ctx->zp_flush_pending & bit) || !stem->cr_avail[ i ] ) continue;
-    zp_publish( ctx, stem, i, 0UL, 0UL, 0UL, ctl, 0UL, 0UL );
-    ctx->zp_flush_pending &= ~bit;
-    ctx->zp_ack_pending   |=  bit;
-    *charge_busy = 1;
-  }
-  return !ctx->zp_flush_pending && !ctx->zp_ack_pending && zp_drained( ctx, stem );
-}
-
-/* zp_rr_next picks a snapzp tile for a new job (ULONG_MAX if none are
-   ready).  FIXME rewrite this O(1) with rotate+find_lsb. */
-
-static ulong
-zp_rr_next( fd_snapmk_t * ctx ) {
-  ulong n = ctx->zp_cnt;
-  for( ulong k=0UL; k<n; k++ ) {
-    ulong idx = ctx->zp_rr_idx;
-    ctx->zp_rr_idx = fd_ulong_if( ctx->zp_rr_idx+1UL>=n, 0UL, ctx->zp_rr_idx+1UL );
-    if( ctx->zp_ready & (1UL<<idx) ) return idx;
-  }
-  return ULONG_MAX;
 }
 
 /* zp_alloc allocates a message payload on snapmk_zp[ out_idx ]. */
@@ -974,6 +925,58 @@ zp_alloc( fd_snapmk_t * ctx,
   ctx->zp_out[ out_idx ].chunk =
       fd_dcache_compact_next( *chunk, sz, ctx->zp_out[ out_idx ].chunk0, ctx->zp_out[ out_idx ].wmark );
   return laddr;
+}
+
+static void
+broadcast_prepare( fd_snapmk_t * ctx ) {
+  ctx->zp_send_pending = fd_ulong_mask( 0, (int)ctx->zp_cnt-1 );
+}
+
+/* START carries the job description.  FLUSH and DONE require replies. */
+static int
+broadcast( fd_snapmk_t *       ctx,
+           fd_stem_context_t * stem,
+           ulong               orig,
+           int *               charge_busy ) {
+  ulong ctl = fd_frag_meta_ctl( orig, 0, orig==FD_BACKUP_ORIG_DONE, 0 );
+  for( ulong pending=ctx->zp_send_pending; pending; pending=fd_ulong_pop_lsb( pending ) ) {
+    ulong i = (ulong)fd_ulong_find_lsb( pending );
+    if( !stem->cr_avail[ i ] ) continue;
+    ulong bit = fd_ulong_mask_bit( (int)i );
+    ulong chunk = 0UL;
+    ulong sz    = 0UL;
+    if( orig==FD_BACKUP_ORIG_START ) {
+      sz = sizeof(fd_backup_start_msg_t);
+      fd_backup_start_msg_t * frag = zp_alloc( ctx, i, sz, &chunk );
+      memset( frag, 0, sz );
+      frag->slot     = ctx->bank->f.slot;
+      frag->slot_lo  = ctx->incremental ? ctx->base_slot+1UL : 0UL;
+      frag->snap_idx = ctx->snap_idx;
+      frag->fork_id  = ctx->bank->accdb_fork_id.val;
+      ctx->zp_ready &= ~bit;
+    } else {
+      ctx->zp_ack_pending |= bit;
+    }
+    zp_publish( ctx, stem, i, 0UL, chunk, sz, ctl, 0UL, 0UL );
+    ctx->zp_send_pending &= ~bit;
+    *charge_busy = 1;
+  }
+  if( ctx->zp_send_pending || ctx->zp_ack_pending ) return 0;
+  return orig==FD_BACKUP_ORIG_START || zp_drained( ctx, stem );
+}
+
+/* zp_rr_next picks a snapzp tile for a new job (ULONG_MAX if none are
+   ready).  FIXME rewrite this O(1) with rotate+find_lsb. */
+
+static ulong
+zp_rr_next( fd_snapmk_t * ctx ) {
+  ulong n = ctx->zp_cnt;
+  for( ulong k=0UL; k<n; k++ ) {
+    ulong idx = ctx->zp_rr_idx;
+    ctx->zp_rr_idx = fd_ulong_if( ctx->zp_rr_idx+1UL>=n, 0UL, ctx->zp_rr_idx+1UL );
+    if( ctx->zp_ready & (1UL<<idx) ) return idx;
+  }
+  return ULONG_MAX;
 }
 
 /* rd_ack sends read acknowledgements to snaprd. */
@@ -1387,33 +1390,9 @@ after_credit( fd_snapmk_t *       ctx,
     *charge_busy = 0;
     break;
   }
-  case SNAPMK_STATE_START: {
-    ulong zp_cnt   = ctx->zp_cnt;
-    int   did_work = 0;
-    for( ulong i=0UL; i<zp_cnt; i++ ) {
-      /* FIXME use find_lsb? */
-      if( !fd_ulong_extract_bit( ctx->zp_flush_pending, (int)i ) ) continue;
-      if( !stem->cr_avail[ i ] ) continue;
-      ulong chunk;
-      fd_backup_start_msg_t * frag = zp_alloc( ctx, i, sizeof(fd_backup_start_msg_t), &chunk );
-      memset( frag, 0, sizeof(fd_backup_start_msg_t) );
-      frag->slot     = ctx->bank->f.slot;
-      frag->slot_lo  = ctx->incremental ? ctx->base_slot+1UL : 0UL;
-      frag->snap_idx = ctx->snap_idx;
-      frag->fork_id  = ctx->bank->accdb_fork_id.val;
-      ulong ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_START, 0, 0, 0 );
-      zp_publish( ctx, stem, i, 0UL, chunk, sizeof(fd_backup_start_msg_t), ctl, 0UL, 0UL );
-      ctx->zp_flush_pending &= ~fd_ulong_mask_bit( (int)i );
-      ctx->zp_ready         &= ~fd_ulong_mask_bit( (int)i );
-      *charge_busy = 1;
-      did_work = 1;
-    }
-    /* all snapzp tiles have been told to start; begin writing the tar */
-    if( (!ctx->zp_flush_pending) & (!did_work) ) {
-      ctx->state = SNAPMK_STATE_TAR_HEADERS;
-    }
+  case SNAPMK_STATE_START:
+    if( broadcast( ctx, stem, FD_BACKUP_ORIG_START, charge_busy ) ) ctx->state = SNAPMK_STATE_TAR_HEADERS;
     break;
-  }
   case SNAPMK_STATE_TAR_HEADERS:
     *charge_busy = 1;
     snapmk_tar_headers( ctx );
@@ -1425,24 +1404,20 @@ after_credit( fd_snapmk_t *       ctx,
       ctx->state = ctx->incremental ? SNAPMK_STATE_ACCDB_DELTA : SNAPMK_STATE_ACCDB_CACHE;
     }
     break;
-  case SNAPMK_STATE_ACCDB_CACHE: {
+  case SNAPMK_STATE_ACCDB_CACHE:
+  case SNAPMK_STATE_ACCDB_DELTA: {
     if( !ctx->zp_ready ) break;
     *charge_busy = 1;
-    if( FD_UNLIKELY( !snapmk_accdb_cache( ctx, stem ) ) ) {
+    int more = ctx->incremental ? snapmk_accdb_delta( ctx, stem ) : snapmk_accdb_cache( ctx, stem );
+    if( FD_UNLIKELY( !more ) ) {
       broadcast_prepare( ctx );
-      ctx->state = SNAPMK_STATE_ACCDB_CACHE_FLUSH;
+      ctx->state = ctx->incremental ? SNAPMK_STATE_ACCDB_DELTA_FLUSH : SNAPMK_STATE_ACCDB_CACHE_FLUSH;
     }
     break;
   }
-  case SNAPMK_STATE_ACCDB_CACHE_FLUSH: {
-    /* done reading from cache; now tell snapzp workers to end their
-       Zstandard frames */
-    ulong ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_FLUSH, 0, 0, 0 );
-    if( broadcast( ctx, stem, ctl, charge_busy ) ) {
-      ctx->state = SNAPMK_STATE_ACCDB_CACHE_FINISH;
-    }
+  case SNAPMK_STATE_ACCDB_CACHE_FLUSH:
+    if( broadcast( ctx, stem, FD_BACKUP_ORIG_FLUSH, charge_busy ) ) ctx->state = SNAPMK_STATE_ACCDB_CACHE_FINISH;
     break;
-  }
   case SNAPMK_STATE_ACCDB_CACHE_FINISH:
     *charge_busy = 1;
     clean_overruns( ctx );
@@ -1454,33 +1429,13 @@ after_credit( fd_snapmk_t *       ctx,
   case SNAPMK_STATE_ACCDB_DISK:
     /* driven by returnable_frag */
     break;
-  case SNAPMK_STATE_ACCDB_DISK_FLUSH: {
-    /* done reading from disk; now tell snapzp workers to end their
-       Zstandard frames */
-    ulong ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_FLUSH, 0, 0, 0 );
-    if( broadcast( ctx, stem, ctl, charge_busy ) ) {
-      /* No compressor still references the final read buffers. */
-      rd_ack( ctx, stem );
-      ctx->state = SNAPMK_STATE_ACCDB_DISK_FINISH;
+  case SNAPMK_STATE_ACCDB_DISK_FLUSH:
+  case SNAPMK_STATE_ACCDB_DELTA_FLUSH:
+    if( broadcast( ctx, stem, FD_BACKUP_ORIG_FLUSH, charge_busy ) ) {
+      if( !ctx->incremental ) rd_ack( ctx, stem );
+      ctx->state = ctx->incremental ? SNAPMK_STATE_ACCDB_DELTA_FINISH : SNAPMK_STATE_ACCDB_DISK_FINISH;
     }
     break;
-  }
-  case SNAPMK_STATE_ACCDB_DELTA: {
-    if( !ctx->zp_ready ) break;
-    *charge_busy = 1;
-    if( FD_UNLIKELY( !snapmk_accdb_delta( ctx, stem ) ) ) {
-      broadcast_prepare( ctx );
-      ctx->state = SNAPMK_STATE_ACCDB_DELTA_FLUSH;
-    }
-    break;
-  }
-  case SNAPMK_STATE_ACCDB_DELTA_FLUSH: {
-    ulong ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_FLUSH, 0, 0, 0 );
-    if( broadcast( ctx, stem, ctl, charge_busy ) ) {
-      ctx->state = SNAPMK_STATE_ACCDB_DELTA_FINISH;
-    }
-    break;
-  }
   case SNAPMK_STATE_ACCDB_DISK_FINISH:
   case SNAPMK_STATE_ACCDB_DELTA_FINISH: {
     /* accounts done, snapzp workers idle; now process status cache */
@@ -1512,8 +1467,7 @@ after_credit( fd_snapmk_t *       ctx,
   case SNAPMK_STATE_DONE: {
     /* snapshot file complete; now broadcast "done" signal to all worker
        tiles, and notify accdb/replay to resume */
-    ulong ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_DONE, 0, 1, 0 );
-    if( broadcast( ctx, stem, ctl, charge_busy ) ) {
+    if( broadcast( ctx, stem, FD_BACKUP_ORIG_DONE, charge_busy ) ) {
       snapshot_sync_transition( ctx, FD_ACCDB_SNAPSHOT_SYNC_RUNNING, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
       fd_snapmk_msg_created_t * msg = &snapmk_msg_alloc( ctx )->created;
       *msg = (fd_snapmk_msg_created_t) {
@@ -1524,48 +1478,26 @@ after_credit( fd_snapmk_t *       ctx,
       };
       fd_cstr_ncpy( msg->name, ctx->final_name, sizeof(msg->name) );
 
-      ulong account_count = 0UL;
-      ulong accounts_size = 0UL;
-      ulong tombstone_count = 0UL;
-      ulong cached_accounts_count = 0UL;
-      ulong disk_accounts_count = 0UL;
-      ulong zstd_data_frame_count = ctx->zstd_data_frame_cnt;
-      ulong zstd_padding_size = ctx->zstd_padding_sz;
-      ulong uncompressed_size = ctx->uncompressed_sz;
-      ulong compress_ticks = ctx->metrics.compress_ticks - ctx->snapshot_compress_ticks0;
-      ulong sort_ticks = 0UL;
-      ulong io_blocked_ticks = ctx->metrics.io_blocked_ticks - ctx->snapshot_io_blocked_ticks0;
-      for( ulong i=0UL; i<ctx->zp_cnt; i++ ) {
-        fd_backup_worker_stats_t const * stats = &ctx->stats->worker[ i ];
-        uncompressed_size     += __atomic_load_n( &stats->uncompressed_sz,     __ATOMIC_ACQUIRE );
-        account_count         += __atomic_load_n( &stats->account_cnt,         __ATOMIC_RELAXED );
-        accounts_size         += __atomic_load_n( &stats->account_sz,          __ATOMIC_RELAXED );
-        tombstone_count       += __atomic_load_n( &stats->tombstone_cnt,       __ATOMIC_RELAXED );
-        cached_accounts_count += __atomic_load_n( &stats->cached_account_cnt,  __ATOMIC_RELAXED );
-        disk_accounts_count   += __atomic_load_n( &stats->disk_account_cnt,    __ATOMIC_RELAXED );
-        zstd_data_frame_count += __atomic_load_n( &stats->zstd_data_frame_cnt, __ATOMIC_RELAXED );
-        zstd_padding_size     += __atomic_load_n( &stats->zstd_padding_sz,     __ATOMIC_RELAXED );
-        compress_ticks        += __atomic_load_n( &stats->compress_ticks,      __ATOMIC_RELAXED );
-        sort_ticks            += __atomic_load_n( &stats->sort_ticks,          __ATOMIC_RELAXED );
-        io_blocked_ticks      += __atomic_load_n( &stats->io_blocked_ticks,    __ATOMIC_RELAXED );
-      }
-      FD_TEST( account_count==tombstone_count+cached_accounts_count+disk_accounts_count );
+      fd_backup_done_msg_t const * totals = &ctx->zp_totals;
+      FD_TEST( totals->account_cnt==totals->tombstone_cnt+totals->cached_account_cnt+totals->disk_account_cnt );
       fd_event_snapshot_created_t ev[1];
       snapshot_event_init( ctx, FD_EVENT_SNAPSHOT_CREATED_RESULT_SUCCESS, ev );
-      ev->account_count         = account_count;
-      ev->tombstone_count       = tombstone_count;
-      ev->cached_accounts_count = cached_accounts_count;
-      ev->disk_accounts_count   = disk_accounts_count;
+      ev->account_count         = totals->account_cnt;
+      ev->tombstone_count       = totals->tombstone_cnt;
+      ev->cached_accounts_count = totals->cached_account_cnt;
+      ev->disk_accounts_count   = totals->disk_account_cnt;
       ev->manifest_size         = ctx->manifest_sz;
-      ev->accounts_size         = accounts_size;
+      ev->accounts_size         = totals->account_sz;
       ev->status_cache_size     = ctx->status_cache_sz;
       ev->compressed_size       = ctx->final_sz;
-      ev->uncompressed_size     = uncompressed_size;
-      ev->zstd_data_frame_count = zstd_data_frame_count;
-      ev->zstd_padding_size     = zstd_padding_size;
-      ev->duration_compress_nanos   = fd_metrics_convert_ticks_to_nanoseconds( compress_ticks   );
-      ev->duration_sort_nanos       = fd_metrics_convert_ticks_to_nanoseconds( sort_ticks       );
-      ev->duration_io_blocked_nanos = fd_metrics_convert_ticks_to_nanoseconds( io_blocked_ticks );
+      ev->uncompressed_size     = ctx->uncompressed_sz + totals->uncompressed_sz;
+      ev->zstd_data_frame_count = ctx->zstd_data_frame_cnt + totals->zstd_data_frame_cnt;
+      ev->zstd_padding_size     = ctx->zstd_padding_sz + totals->zstd_padding_sz;
+      ulong compress_ticks   = ctx->metrics.compress_ticks - ctx->snapshot_compress_ticks0;
+      ulong io_blocked_ticks = ctx->metrics.io_blocked_ticks - ctx->snapshot_io_blocked_ticks0;
+      ev->duration_compress_nanos   = fd_metrics_convert_ticks_to_nanoseconds( compress_ticks + totals->compress_ticks );
+      ev->duration_sort_nanos       = fd_metrics_convert_ticks_to_nanoseconds( totals->sort_ticks );
+      ev->duration_io_blocked_nanos = fd_metrics_convert_ticks_to_nanoseconds( io_blocked_ticks + totals->io_blocked_ticks );
 
       snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_CREATED );
       fd_event_report_snapshot_created( ev );
@@ -1882,6 +1814,7 @@ snap_start( fd_snapmk_t *                  ctx,
 
   ctx->state              = SNAPMK_STATE_START;
   ctx->zp_ready           = 0UL;
+  ctx->zp_totals          = (fd_backup_done_msg_t){0};
   ctx->disk_out_idx       = -1;
   ctx->disk_batch_pending = 0;
   broadcast_prepare( ctx );
@@ -2043,7 +1976,7 @@ returnable_frag( fd_snapmk_t *       ctx,
                  ulong               tsorig,
                  ulong               tspub,
                  fd_stem_context_t * stem ) {
-  (void)sz; (void)tsorig;
+  (void)tsorig;
   ulong kind = ctx->in_kind[ in_idx ];
   if( kind==IN_KIND_REPLAY ) {
     if( FD_UNLIKELY( sig!=REPLAY_SIG_SNAP_START ) ) FD_LOG_ERR(( "unexpected replay_snapmk message (sig=%lu)", sig ));
@@ -2074,9 +2007,27 @@ returnable_frag( fd_snapmk_t *       ctx,
   if( FD_UNLIKELY( ctx->error && orig!=FD_BACKUP_ORIG_FAIL ) ) return 0;
   ulong i = kind - IN_KIND_SNAPZP;
   FD_TEST( i<ctx->zp_cnt );
-  FD_TEST( orig==FD_BACKUP_ORIG_FLUSH || orig==FD_BACKUP_ORIG_DONE || (orig==FD_BACKUP_ORIG_FAIL && ctx->reset_sent) );
+  ulong expected = ctx->reset_sent ? FD_BACKUP_ORIG_FAIL
+                 : ctx->state==SNAPMK_STATE_DONE ? FD_BACKUP_ORIG_DONE : FD_BACKUP_ORIG_FLUSH;
+  FD_TEST( orig==expected );
   ulong bit = fd_ulong_mask_bit( (int)i );
   FD_TEST( ctx->zp_ack_pending & bit );
+  if( orig==FD_BACKUP_ORIG_DONE ) {
+    FD_CHECK_CRIT( ctx->state==SNAPMK_STATE_DONE && sz==sizeof(fd_backup_done_msg_t) &&
+                   chunk>=ctx->zp_in[ i ].chunk0 && chunk<=ctx->zp_in[ i ].wmark, "invalid compressor totals" );
+    fd_backup_done_msg_t const * msg = fd_chunk_to_laddr_const( ctx->zp_in[ i ].mem, chunk );
+    ctx->zp_totals.account_cnt         += msg->account_cnt;
+    ctx->zp_totals.account_sz          += msg->account_sz;
+    ctx->zp_totals.tombstone_cnt       += msg->tombstone_cnt;
+    ctx->zp_totals.cached_account_cnt  += msg->cached_account_cnt;
+    ctx->zp_totals.disk_account_cnt    += msg->disk_account_cnt;
+    ctx->zp_totals.zstd_data_frame_cnt += msg->zstd_data_frame_cnt;
+    ctx->zp_totals.zstd_padding_sz     += msg->zstd_padding_sz;
+    ctx->zp_totals.uncompressed_sz     += msg->uncompressed_sz;
+    ctx->zp_totals.compress_ticks      += msg->compress_ticks;
+    ctx->zp_totals.sort_ticks          += msg->sort_ticks;
+    ctx->zp_totals.io_blocked_ticks    += msg->io_blocked_ticks;
+  }
   ctx->zp_ack_pending &= ~bit;
   return 0;
 }

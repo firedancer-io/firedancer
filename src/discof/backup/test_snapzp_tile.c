@@ -11,7 +11,6 @@
 #include <sys/mman.h>
 
 /* shared state that snapmk normally owns */
-static fd_backup_stats_t stats[1];
 static ulong volatile    file_off;
 static ulong volatile    appendvec_slot_ticket;
 static int               snap_fd;
@@ -27,8 +26,6 @@ tile_new( ulong kind_id ) {
   ctx->raw     = ctx->raw_buf1;
   ctx->raw_buf = (ZSTD_inBuffer){ .src = ctx->raw_buf1, .size = 0UL };
 
-  ctx->kind_id     = kind_id;
-  ctx->stats       = stats;
   ctx->file_off    = &file_off;
   ctx->appendvec_slot_ticket = &appendvec_slot_ticket;
   ctx->snap_fd_cnt = 1UL;
@@ -303,6 +300,7 @@ check_handlers( void ) {
   zip_flush( ctx );
   FD_TEST( ctx->sort_cnt==0U );
   verify_frames( multi_off, file_off, 1UL, acc_cnt - 1UL, 2UL );
+  FD_TEST( ctx->stats.account_cnt==acc_cnt && ctx->stats.disk_account_cnt==acc_cnt );
 
   FD_TEST( 0==munmap( ctx,        fd_ulong_align_up( sizeof(fd_snapzp_t), 4096UL ) ) );
   FD_TEST( 0==munmap( pool,       fd_ulong_align_up( acc_cnt*sizeof(fd_accdb_accmeta_t), 4096UL ) ) );
@@ -324,6 +322,7 @@ check_cancel( void ) {
   fd_snapzp_t * ctx = tile_new( 0UL );
   ctx->ctrl_in_idx = 1UL;
   msg_start( ctx, &(fd_backup_start_msg_t){ .slot = 10UL } );
+  ctx->stats.account_cnt = 1UL;
   ctx->snap_fd = snap_fd;
   ctx->raw_buf.size = FD_TAR_BLOCK_SZ;
   ulong off = file_off;
@@ -342,6 +341,14 @@ check_cancel( void ) {
   FD_TEST( !returnable_frag( ctx, 0UL, 1UL, 0UL, 0UL, 0UL, flush, 0UL, 0UL, stem ) );
   FD_TEST( seq==2UL && fd_frag_meta_ctl_orig( meta[1].ctl )==FD_BACKUP_ORIG_FLUSH );
   FD_TEST( ctx->metrics.bytes_written && !ctx->error );
+  fd_backup_done_msg_t totals __attribute__((aligned(FD_CHUNK_ALIGN)));
+  ctx->reply.mem = &totals;
+  ulong done = fd_frag_meta_ctl( FD_BACKUP_ORIG_DONE, 0, 1, 0 );
+  ulong idx = seq;
+  FD_TEST( !returnable_frag( ctx, 0UL, 2UL, 0UL, 0UL, 0UL, done, 0UL, 0UL, stem ) );
+  FD_TEST( seq==idx+1UL && meta[idx].ctl==done && meta[idx].sz==sizeof(totals) );
+  FD_TEST( !totals.account_cnt && totals.zstd_data_frame_cnt==2UL && totals.uncompressed_sz==2UL*FD_TAR_BLOCK_SZ );
+  FD_TEST( totals.compress_ticks==ctx->metrics.compress_ticks-ctx->snapshot_compress_ticks0 );
   FD_TEST( 0==munmap( ctx, fd_ulong_align_up( sizeof(fd_snapzp_t), 4096UL ) ) );
 }
 
