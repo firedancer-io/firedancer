@@ -652,16 +652,6 @@ crds_release( fd_crds_t *         crds,
   crds_pool_ele_release( crds->pool, entry );
 }
 
-void
-fd_crds_expire_snapshot_hashes( fd_crds_t *   crds,
-                                uchar const * pubkey,
-                                long          now ) {
-  fd_crds_key_t key = { .tag = FD_GOSSIP_VALUE_SNAPSHOT_HASHES };
-  fd_memcpy( key.pubkey, pubkey, 32UL );
-  fd_crds_entry_t * entry = lookup_map_ele_query( crds->lookup_map, &key, NULL, crds->pool );
-  if( entry ) crds_release( crds, entry, now, 0, NULL );
-}
-
 static inline fd_crds_entry_t *
 crds_acquire( fd_crds_t *         crds,
               int                 is_contact_info,

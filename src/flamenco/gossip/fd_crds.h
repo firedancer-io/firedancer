@@ -97,13 +97,6 @@ fd_crds_advance( fd_crds_t *         crds,
 ulong
 fd_crds_len( fd_crds_t const * crds );
 
-/* Expire the snapshot hashes for this identity, if present. */
-
-void
-fd_crds_expire_snapshot_hashes( fd_crds_t *   crds,
-                                uchar const * pubkey,
-                                long          now );
-
 /* fd_crds_insert upserts a CRDS value into the data store.  If the
    value's key is not yet present, a new entry is acquired and indexed.
    If a matching key already exists, the candidate is compared against
