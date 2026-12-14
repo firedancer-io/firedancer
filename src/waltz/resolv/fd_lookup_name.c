@@ -277,10 +277,11 @@ fd_dns_ip4_answer( uchar const * answer,
                    ulong         answer_sz,
                    uint *        addrs,
                    ulong         addr_max ) {
-  if( FD_UNLIKELY( answer_sz<12UL ) )      return FD_EAI_AGAIN;  /* short of a full header */
-  if( FD_UNLIKELY( (answer[ 3 ]&15)==2 ) ) return FD_EAI_AGAIN;  /* SERVFAIL */
-  if( FD_UNLIKELY( (answer[ 3 ]&15)==3 ) ) return FD_EAI_NONAME; /* NXDOMAIN */
-  if( FD_UNLIKELY( (answer[ 3 ]&15)!=0 ) ) return FD_EAI_FAIL;
+  if( FD_UNLIKELY( answer_sz<12UL ) ) return FD_EAI_AGAIN; /* short of a full header */
+  int rcode = answer[ 3 ]&15;
+  if( FD_UNLIKELY( rcode==2 ) ) return FD_EAI_AGAIN;  /* SERVFAIL */
+  if( FD_UNLIKELY( rcode==3 ) ) return FD_EAI_NONAME; /* NXDOMAIN */
+  if( FD_UNLIKELY( rcode!=0 ) ) return FD_EAI_FAIL;
 
   struct address buf[ MAXADDRS ];
   char           canon[ FD_FQDN_BUF_MAX ] = {0};
