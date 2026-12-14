@@ -764,7 +764,6 @@ snapmk_status_cache( fd_snapmk_t * ctx ) {
       zip_append( ctx, zero, pad );
     }
     zip_end_frame( ctx );
-    ctx->state = SNAPMK_STATE_EOF_MARKER;
     return 0;
   }
   ctx->raw_buf.size    += chunk_sz;
@@ -1205,8 +1204,6 @@ snapmk_manifest_chunk( fd_snapmk_t * ctx ) {
     ctx->raw_buf.size += ctx->manifest_pad;
   }
   zip_flush( ctx, ZSTD_e_end );
-  zip_align( ctx );
-  ctx->accounts_start_time = fd_log_wallclock();
   return 0;
 }
 
@@ -1442,7 +1439,8 @@ after_credit( fd_snapmk_t *       ctx,
   case SNAPMK_STATE_MANIFEST:
     *charge_busy = 1;
     if( FD_UNLIKELY( !snapmk_manifest_chunk( ctx ) ) ) {
-      ctx->state = ctx->incremental ? SNAPMK_STATE_ACCDB_DELTA : SNAPMK_STATE_ACCDB_CACHE;
+      snapmk_status_cache_prepare( ctx );
+      ctx->state = SNAPMK_STATE_STATUS_CACHE;
     }
     break;
   case SNAPMK_STATE_ACCDB_CACHE: {
@@ -1501,21 +1499,26 @@ after_credit( fd_snapmk_t *       ctx,
   }
   case SNAPMK_STATE_ACCDB_DISK_FINISH:
   case SNAPMK_STATE_ACCDB_DELTA_FINISH: {
-    /* accounts done, snapzp workers idle; now process status cache */
+    /* accounts done, snapzp workers idle; seek past all snapzp pwrites
+       and reset zstd stream state before writing the TAR EOF marker */
+    *charge_busy = 1;
     long file_sz = lseek( ctx->snap_fd, 0L, SEEK_END );
     if( FD_UNLIKELY( file_sz<0L ) ) {
       FD_LOG_ERR(( "lseek failed: %i-%s", errno, fd_io_strerror( errno ) ));
     }
     ctx->pool_sz[ ctx->snap_idx ] = (ulong)file_sz;
-    snapmk_status_cache_prepare( ctx );
-    ctx->state = SNAPMK_STATE_STATUS_CACHE;
+    zip_reset( ctx );
+    ctx->state = SNAPMK_STATE_EOF_MARKER;
     break;
   }
   case SNAPMK_STATE_STATUS_CACHE:
-    /* process status cache piece wise */
+    /* process status cache piece wise; once complete, align the stream
+       for snapzp O_DIRECT writes before starting accounts/ export */
     *charge_busy = 1;
     if( FD_UNLIKELY( !snapmk_status_cache( ctx ) ) ) {
-      ctx->state = SNAPMK_STATE_EOF_MARKER;
+      zip_align( ctx );
+      ctx->accounts_start_time = fd_log_wallclock();
+      ctx->state = ctx->incremental ? SNAPMK_STATE_ACCDB_DELTA : SNAPMK_STATE_ACCDB_CACHE;
     }
     break;
   case SNAPMK_STATE_EOF_MARKER:
