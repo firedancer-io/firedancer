@@ -52,6 +52,11 @@
 #define FD_SNAPMK_MSG_STARTED 4 /* fd_snapmk_msg_started_t */
 #define FD_SNAPMK_MSG_FAILED  5 /* fd_snapmk_msg_failed_t */
 
+/* Worker control messages on snapmk_out carry no payload. */
+#define FD_SNAPMK_MSG_CTRL_READ  6 /* start the disk pass */
+#define FD_SNAPMK_MSG_CTRL_ERROR 7 /* stop work and drain queued data */
+#define FD_SNAPMK_MSG_CTRL_FAIL  8 /* reset and acknowledge */
+
 /* fd_snapmk_msg_found_t signals that a pre-existing snapshot was found
    on the file system.  That snapshot comes from a previous run or was
    just downloaded by the snapshot loading pipeline.
@@ -109,14 +114,12 @@ struct fd_snapmk_msg_started {
 
 typedef struct fd_snapmk_msg_started fd_snapmk_msg_started_t;
 
-/* fd_snapmk_msg_failed_t signals that snapshot production failed.
-   Currently, there is only one failure reason: too many accounts
-   changed since the full snapshot to fit in the incremental snap. */
+/* The first error reported by the snapshot production pipeline. */
 
 struct fd_snapmk_msg_failed {
-  ulong slot;
-  ulong base_slot; /* ULONG_MAX if full snapshot */
-  uint  reserved;
+  ulong           slot;
+  ulong           base_slot; /* ULONG_MAX if full snapshot */
+  fd_backup_err_t err;
 };
 
 typedef struct fd_snapmk_msg_failed fd_snapmk_msg_failed_t;

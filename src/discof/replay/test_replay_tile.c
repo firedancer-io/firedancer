@@ -1759,9 +1759,21 @@ test_wait_info_produced_incr_cnt( fd_wksp_t * wksp ) {
   FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
   ctx->snapmk.active      = 1;
   ctx->snapmk.incremental = 1;
-  snapmk_done( ctx, NULL, 0 );
+  msg_snapmk( ctx, NULL, FD_SNAPMK_MSG_FAILED, in_idx, chunk0 );
   FD_TEST( !ctx->snapmk.epoch_credits_view->credits );
   FD_TEST( ctx->snapmk.snap_produced_incr_cnt==1UL );
+  FD_TEST( ctx->snapmk.base_slot==700UL );
+
+  /* A failed full invalidates the base for subsequent incrementals. */
+  ulong refcnt = root->refcnt;
+  root->refcnt++;
+  FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
+  ctx->snapmk.active      = 1;
+  ctx->snapmk.incremental = 0;
+  msg_snapmk( ctx, NULL, FD_SNAPMK_MSG_FAILED, in_idx, chunk0 );
+  FD_TEST( !ctx->snapmk.active && root->refcnt==refcnt );
+  FD_TEST( ctx->snapmk.base_slot==ULONG_MAX );
+  FD_TEST( ctx->snapmk.snap_finished_full==700UL );
 
   FD_LOG_NOTICE(( "pass: test_wait_info_produced_incr_cnt" ));
 }
