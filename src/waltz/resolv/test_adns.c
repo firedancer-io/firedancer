@@ -212,10 +212,13 @@ test_network_completion( void ) {
   ns_sa.sin_addr.s_addr = FD_IP4_ADDR( 127, 0, 0, 2 );
   FD_TEST( !bind( refused_fd, fd_type_pun( &ns_sa ), sizeof(ns_sa) ) );
 
-  /* The broadcast send fails, 127.0.0.2 refuses, and 127.0.0.1 answers.
+  /* IPv6 entries must not consume any of the three server slots.
+     The broadcast send fails, 127.0.0.2 refuses, and 127.0.0.1 answers.
      attempts:1 exercises EDNS0 fallback on the last attempt. */
   FD_TEST( 0==close( fd_etc_resolv_conf_fd ) );
-  fd_etc_resolv_conf_fd = memfd_with( "nameserver 127.255.255.255\n"
+  fd_etc_resolv_conf_fd = memfd_with( "nameserver fe80::1%lo\n"
+                                      "nameserver ::1\n"
+                                      "nameserver 127.255.255.255\n"
                                       "nameserver 127.0.0.2\n"
                                       "nameserver 127.0.0.1\n"
                                       "options attempts:1\n" );

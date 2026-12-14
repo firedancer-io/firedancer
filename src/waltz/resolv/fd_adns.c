@@ -26,8 +26,6 @@ static uchar const opt_rr[ OPT_RR_SZ ] = { 0, 0, 41, (uchar)(ANSWER_MTU>>8), (uc
 
 FD_TL ushort fd_adns_ns_port = 53;
 
-#define NS_MAX (3UL) /* MAXNS */
-
 #define REQ_STATE_IDLE    (0)
 #define REQ_STATE_PENDING (1)
 #define REQ_STATE_DONE    (2)
@@ -47,7 +45,7 @@ typedef struct fd_adns_req fd_adns_req_t;
 struct fd_adns_private {
   int   fd;
 
-  uint  ns[ NS_MAX ];
+  uint  ns[ MAXNS ];
   ulong ns_cnt;
   long  retry_nanos;
   uint  attempts;
@@ -113,18 +111,15 @@ fd_adns_new( void * shmem,
 
   /* resolv.conf: nameservers plus retry cadence (timeout is the total
      budget spread over attempts, like the blocking resolver). */
-  uint ns[ NS_MAX ];
-  uint timeout  = 5U;
-  uint attempts = 2U;
-  int  ns_cnt = fd_dns_nameservers( ns, NS_MAX, &timeout, &attempts );
-  if( FD_UNLIKELY( ns_cnt<=0 ) ) {
+  fd_resolvconf_t conf;
+  if( FD_UNLIKELY( fd_get_resolv_conf( &conf, AF_INET )<0 ) ) {
     FD_LOG_WARNING(( "no usable IPv4 nameservers in /etc/resolv.conf" ));
-    ns_cnt = 0;
+    conf = (fd_resolvconf_t){0};
   }
-  adns->ns_cnt = (ulong)ns_cnt;
-  for( ulong i=0UL; i<adns->ns_cnt; i++ ) adns->ns[ i ] = ns[ i ];
-  adns->attempts    = fd_uint_max( attempts, 1U );
-  adns->retry_nanos = ((long)timeout*1000L*1000L*1000L)/(long)adns->attempts;
+  adns->ns_cnt = conf.nns;
+  for( ulong i=0UL; i<adns->ns_cnt; i++ ) adns->ns[ i ] = FD_LOAD( uint, conf.ns[ i ].addr );
+  adns->attempts    = fd_uint_max( conf.attempts, 1U );
+  adns->retry_nanos = ((long)conf.timeout*1000L*1000L*1000L)/(long)adns->attempts;
 
   adns->fd = socket( AF_INET, SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0 );
   if( FD_UNLIKELY( -1==adns->fd ) ) FD_LOG_ERR(( "socket() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
