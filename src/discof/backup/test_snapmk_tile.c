@@ -19,10 +19,10 @@ check_file_errors( void ) {
   int full = open( "/dev/full", O_WRONLY );
   FD_TEST( full>=0 );
   ctx->snap_fd = full;
-  FD_TEST( !snapmk_write( ctx, "data", 4UL ) && fd_backup_error( stats )==ENOSPC );
+  FD_TEST( !snapmk_write( ctx, "data", 4UL ) && fd_backup_error( stats )==FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE );
   fd_backup_reset( stats );
   snapmk_done_rename( ctx ); /* fsync on /dev/full fails */
-  FD_TEST( fd_backup_error( stats )==EINVAL && ctx->state==SNAPMK_STATE_EOF_MARKER );
+  FD_TEST( fd_backup_error( stats )==FD_BACKUP_ERR_WRITE_FAILED && ctx->state==SNAPMK_STATE_EOF_MARKER );
   FD_TEST( !close( full ) );
 
   /* A failed rename leaves a reusable partial file. */
@@ -39,7 +39,7 @@ check_file_errors( void ) {
   FD_TEST( snapmk_write( ctx, "data", 4UL )==4UL );
   fd_cstr_ncpy( ctx->final_name, "missing/snapshot", sizeof(ctx->final_name) );
   snapmk_done_rename( ctx );
-  FD_TEST( fd_backup_error( stats )==ENOENT && ctx->pool[0].full_slot==ULONG_MAX );
+  FD_TEST( fd_backup_error( stats )==FD_BACKUP_ERR_WRITE_FAILED && ctx->pool[0].full_slot==ULONG_MAX );
   FD_TEST( !ctx->metrics.snapshots_finished[ FD_METRICS_ENUM_SNAP_TYPE_V_FULL_IDX ] );
   snapmk_discard( ctx );
   FD_TEST( snapmk_fail_result( fd_backup_reset( stats ) )==FD_EVENT_SNAPSHOT_CREATED_RESULT_WRITE_FAILED );
@@ -68,9 +68,9 @@ resume_accdb( void * arg ) {
 }
 
 static void
-check_cancel( int incremental,
-              int err,
-              int expected_result ) {
+check_cancel( int             incremental,
+              fd_backup_err_t err,
+              int             expected_result ) {
   static fd_snapmk_t ctx[1];
   static fd_bank_t bank[1];
   static fd_backup_stats_t stats[1];
@@ -123,7 +123,7 @@ check_cancel( int incremental,
   ctx->snap_fd = fd;
   FD_TEST( snapmk_write( ctx, "data", 4UL )==4UL );
   fd_backup_fail( stats, err );
-  fd_backup_fail( stats, EIO );
+  fd_backup_fail( stats, FD_BACKUP_ERR_TOO_MANY_ACCOUNTS );
   FD_TEST( !snapmk_write( ctx, "more", 4UL ) );
 
   int busy = 0, blocked = 0, poll = 1;
@@ -200,9 +200,14 @@ main( int     argc,
       char ** argv ) {
   fd_boot( &argc, &argv );
   check_file_errors();
-  check_cancel( 0, ECANCELED, FD_EVENT_SNAPSHOT_CREATED_RESULT_CANCELLED             );
-  check_cancel( 0, ENOSPC,    FD_EVENT_SNAPSHOT_CREATED_RESULT_NOT_ENOUGH_DISK_SPACE );
-  check_cancel( 1, EDQUOT,    FD_EVENT_SNAPSHOT_CREATED_RESULT_NOT_ENOUGH_DISK_SPACE );
+  FD_TEST( fd_snap_pool_error( ENOSPC )==FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE );
+  FD_TEST( fd_snap_pool_error( EDQUOT )==FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE );
+  FD_TEST( fd_snap_pool_error( EIO )==FD_BACKUP_ERR_WRITE_FAILED );
+  FD_TEST( fd_snap_pool_error( ECANCELED )==FD_BACKUP_ERR_CANCELLED );
+  check_cancel( 0, FD_BACKUP_ERR_CANCELLED,             FD_EVENT_SNAPSHOT_CREATED_RESULT_CANCELLED             );
+  check_cancel( 0, FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE, FD_EVENT_SNAPSHOT_CREATED_RESULT_NOT_ENOUGH_DISK_SPACE );
+  check_cancel( 1, FD_BACKUP_ERR_WRITE_FAILED,          FD_EVENT_SNAPSHOT_CREATED_RESULT_WRITE_FAILED          );
+  check_cancel( 1, FD_BACKUP_ERR_SHORT_WRITE,           FD_EVENT_SNAPSHOT_CREATED_RESULT_WRITE_FAILED          );
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();
   return 0;

@@ -329,7 +329,7 @@ check_disk_full( void ) {
 
   ctx->raw_buf.size = FD_TAR_BLOCK_SZ;
   FD_TEST( !zip_flush( ctx ) );
-  FD_TEST( fd_backup_error( stats )==ENOSPC );
+  FD_TEST( fd_backup_error( stats )==FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE );
   FD_TEST( !ctx->metrics.bytes_written );
 
   ulong off = file_off;
@@ -339,14 +339,14 @@ check_disk_full( void ) {
   FD_TEST( peer->raw_buf.size==FD_TAR_BLOCK_SZ );
   FD_TEST( !zip_flush( peer ) );
   FD_TEST( file_off==off && !peer->metrics.bytes_written );
-  fd_backup_fail( stats, EDQUOT );
-  FD_TEST( fd_backup_error( stats )==ENOSPC );
+  fd_backup_fail( stats, FD_BACKUP_ERR_WRITE_FAILED );
+  FD_TEST( fd_backup_error( stats )==FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE );
 
   ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_FAIL, 0, 1, 0 );
   FD_TEST( !returnable_frag( ctx,  0UL, 0UL, 0UL, 0UL, 0UL, ctl, 0UL, 0UL, NULL ) );
   FD_TEST( !returnable_frag( peer, 0UL, 0UL, 0UL, 0UL, 0UL, ctl, 0UL, 0UL, NULL ) );
   FD_TEST( ctx->snap_fd==-1 && peer->snap_fd==-1 );
-  FD_TEST( fd_backup_error( stats )==ENOSPC );
+  FD_TEST( fd_backup_error( stats )==FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE );
 
   fd_backup_reset( stats );
   msg_start( ctx, &(fd_backup_start_msg_t){ .slot = 20UL } );

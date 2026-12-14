@@ -14,6 +14,7 @@
 #define ZSTD_STATIC_LINKING_ONLY
 #include <zstd.h>
 #include "fd_backup.h"
+#include "fd_snap_pool.h"
 #include "fd_backup_cache.h"
 #include "fd_backup_shmem.h"
 #include "../../disco/metrics/fd_metrics.h"
@@ -527,7 +528,7 @@ zip_flush( fd_snapzp_t * ctx ) {
   long write_sz = pwrite( ctx->snap_fd, comp_head, comp_asz, (long)off );
   t1 = fd_tickcount();
   if( FD_UNLIKELY( write_sz!=(long)comp_asz ) ) {
-    fd_backup_fail( ctx->stats, write_sz<0L ? errno : FD_BACKUP_ERR_SHORT_WRITE );
+    fd_backup_fail( ctx->stats, write_sz<0L ? fd_snap_pool_error( errno ) : FD_BACKUP_ERR_SHORT_WRITE );
     return 0;
   }
   ctx->metrics.bytes_written    += comp_asz;
