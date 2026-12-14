@@ -1,6 +1,6 @@
 ifdef FD_HAS_HOSTED
-$(call add-hdrs,fd_gui.h fd_gui_shred.h fd_gui_printf.h fd_gui_printf_private.h fd_gui_peers.h fd_gui_config_parse.h fd_gui_metrics.h fd_gui_store.h fd_gui_hist.h fd_gui_ema.h fd_gui_gossip_bw.h)
-$(call add-objs,fd_gui fd_gui_timeline fd_gui_shred fd_gui_printf fd_gui_timeline_printf fd_gui_peers fd_gui_config_parse fd_gui_tile fd_gui_store fd_gui_hist fd_gui_gossip_bw generated/http_import_dist,fd_disco)
+$(call add-hdrs,fd_gui.h fd_gui_shred.h fd_gui_printf.h fd_gui_printf_private.h fd_gui_peers.h fd_gui_config_parse.h fd_gui_metrics.h fd_gui_store.h fd_gui_hist.h fd_gui_ema.h fd_gui_gossip_bw.h fd_gui_subs.h)
+$(call add-objs,fd_gui fd_gui_timeline fd_gui_shred fd_gui_printf fd_gui_timeline_printf fd_gui_peers fd_gui_config_parse fd_gui_tile fd_gui_store fd_gui_hist fd_gui_gossip_bw fd_gui_subs generated/http_import_dist,fd_disco)
 $(OBJDIR)/obj/disco/gui/fd_gui_tile.o: book/public/fire.svg
 $(call make-unit-test,test_live_table,test_live_table,fd_disco fd_choreo fd_flamenco fd_util)
 $(call make-unit-test,test_gui_geoip,test_gui_geoip,fd_util)
@@ -18,6 +18,8 @@ $(call make-unit-test,test_gui_tile,test_gui_tile,fd_disco fd_discof fd_choreo f
 $(call run-unit-test,test_gui_tile)
 $(call make-unit-test,test_gui_printf,test_gui_printf,fd_disco fd_discof fd_choreo fd_flamenco fd_waltz fd_tango fd_ballet fd_util)
 $(call run-unit-test,test_gui_printf)
+$(call make-unit-test,test_gui_subs,test_gui_subs,fd_disco fd_waltz fd_ballet fd_util)
+$(call run-unit-test,test_gui_subs)
 
 FD_GUI_FRONTEND_FILES := $(call rfiles,src/disco/gui/dist/)
 FD_GUI_FRONTEND_CMP := $(patsubst src/disco/gui/dist/%,src/disco/gui/dist_cmp/%,$(FD_GUI_FRONTEND_FILES))

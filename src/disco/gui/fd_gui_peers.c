@@ -2,8 +2,20 @@
 #include "fd_gui_printf.h"
 #include "fd_gui_config_parse.h"
 #include "fd_gui_metrics.h"
+#include "fd_gui_subs.h"
 #include "../../disco/metrics/fd_metrics_base.h"
 #include "../../ballet/json/fd_jtok.h"
+
+#define PEERS_HAS_SUBS( peers, topic ) \
+  ( !(peers)->subs || fd_gui_subs_has_subscribers( (peers)->subs, (topic) ) )
+
+#define PEERS_PUBLISH( peers, topic ) \
+  fd_gui_subs_publish( (peers)->subs, (peers)->http, (topic) )
+
+#define FD_GUI_PEERS_GOSSIP_EMA_HALF_LIFE_NS     (5L*1000L*1000L*1000L)
+#define FD_GUI_PEERS_GOSSIP_DERIVED_INTERVAL_NS  (1000L*1000L*1000L)
+#define FD_GUI_PEERS_GOSSIP_TRAFFIC_INTERVAL_NS  (5L*1000L*1000L*1000L)
+#define FD_GUI_PEERS_PEER_STATS_INTERVAL_NS      (1000L*1000L*1000L)
 
 FD_IMPORT_BINARY( dbip_f, "src/disco/gui/dbip.bin.zst" );
 
@@ -169,6 +181,9 @@ fd_gui_peers_new( void *             shmem,
 
     ctx->http = http;
     ctx->topo = topo;
+    ctx->subs = NULL;
+    ctx->has_identity_key = 0;
+    fd_memset( &ctx->identity_key, 0, sizeof(ctx->identity_key) );
 
     ctx->wfs_enabled = !!strcmp( wfs_expected_bank_hash_cstr, "" );
 
@@ -186,7 +201,27 @@ fd_gui_peers_new( void *             shmem,
     ctx->next_client_nanos              = now;
     ctx->next_metric_rate_update_nanos  = now;
     ctx->next_gossip_stats_update_nanos = now;
+    ctx->next_gossip_derived_nanos      = now;
+    ctx->next_gossip_traffic_nanos      = now;
+    ctx->next_peer_stats_nanos          = now;
     memset( &ctx->gossip_stats, 0, sizeof(ctx->gossip_stats) );
+    memset( &ctx->gossip_ema,   0, sizeof(ctx->gossip_ema)   );
+    memset( &ctx->peer_stats,   0, sizeof(ctx->peer_stats)   );
+    for( ulong i=0UL; i<FD_GUI_PEERS_HEALTH_EMA_CNT; i++ ) {
+      fd_gui_ema_init( &ctx->gossip_ema->health_ema[ i ], now, FD_GUI_PEERS_GOSSIP_EMA_HALF_LIFE_NS );
+    }
+    fd_gui_ema_init( &ctx->gossip_ema->expired_ema, now, FD_GUI_PEERS_GOSSIP_EMA_HALF_LIFE_NS );
+    for( ulong i=0UL; i<FD_METRICS_ENUM_CRDS_VALUE_TYPE_CNT; i++ ) {
+      fd_gui_ema_init( &ctx->gossip_ema->storage_cnt_tx_ema[ i ],   now, FD_GUI_PEERS_GOSSIP_EMA_HALF_LIFE_NS );
+      fd_gui_ema_init( &ctx->gossip_ema->storage_bytes_tx_ema[ i ], now, FD_GUI_PEERS_GOSSIP_EMA_HALF_LIFE_NS );
+    }
+    for( ulong i=0UL; i<FD_METRICS_ENUM_GOSSIP_MESSAGE_TYPE_CNT; i++ ) {
+      fd_gui_ema_init( &ctx->gossip_ema->msg_bytes_rx_ema[ i ], now, FD_GUI_PEERS_GOSSIP_EMA_HALF_LIFE_NS );
+      fd_gui_ema_init( &ctx->gossip_ema->msg_bytes_tx_ema[ i ], now, FD_GUI_PEERS_GOSSIP_EMA_HALF_LIFE_NS );
+      fd_gui_ema_init( &ctx->gossip_ema->msg_cnt_rx_ema[ i ],   now, FD_GUI_PEERS_GOSSIP_EMA_HALF_LIFE_NS );
+      fd_gui_ema_init( &ctx->gossip_ema->msg_cnt_tx_ema[ i ],   now, FD_GUI_PEERS_GOSSIP_EMA_HALF_LIFE_NS );
+    }
+    ctx->gossip_ema->next_hist_sample_nanos = now;
 
     for( ulong i = 0; i<FD_CONTACT_INFO_TABLE_SIZE; i++) {
       ctx->contact_info_table[ i ].row.valid = 0;
@@ -303,9 +338,17 @@ fd_gui_peers_gossip_stats_snap( fd_gui_peers_ctx_t *          peers,
   for( ulong j=0UL; j<rx_cnt; j++ ) {
     fd_gui_peers_node_t const * cur = &peers->contact_info_table[ rx_top[ j ] ];
     fd_gui_config_parse_info_t * node_info = fd_gui_peers_node_info_map_ele_query( peers->node_info_map, &cur->row.pubkey, NULL, peers->node_info_pool );
-    if( FD_LIKELY( node_info && !node_info->cleared ) ) FD_TEST( fd_cstr_printf_check( gossip_stats->network_ingress_peer_names[ j ], FD_GUI_CONFIG_PARSE_VALIDATOR_INFO_NAME_SZ+1UL, NULL, "%s", node_info->name ) );
-    else                         gossip_stats->network_ingress_peer_names[ j ][ 0 ] = '\0';
+    if( FD_LIKELY( node_info && !node_info->cleared ) ) {
+      FD_TEST( fd_cstr_printf_check( gossip_stats->network_ingress_peer_names[ j ],     FD_GUI_CONFIG_PARSE_VALIDATOR_INFO_NAME_SZ+1UL,     NULL, "%s", node_info->name ) );
+      FD_TEST( fd_cstr_printf_check( gossip_stats->network_ingress_peer_icon_urls[ j ], FD_GUI_CONFIG_PARSE_VALIDATOR_INFO_ICON_URI_SZ+1UL, NULL, "%s", node_info->icon_uri ) );
+      FD_TEST( fd_cstr_printf_check( gossip_stats->network_ingress_peer_keybase[ j ],   FD_GUI_CONFIG_PARSE_VALIDATOR_INFO_KEYBASE_USERNAME_SZ+1UL, NULL, "%s", node_info->keybase_username ) );
+    } else {
+      gossip_stats->network_ingress_peer_names[ j ][ 0 ]     = '\0';
+      gossip_stats->network_ingress_peer_icon_urls[ j ][ 0 ] = '\0';
+      gossip_stats->network_ingress_peer_keybase[ j ][ 0 ]   = '\0';
+    }
     gossip_stats->network_ingress_peer_bytes_per_sec[ j ] = (long)rx_val[ j ];
+    gossip_stats->network_ingress_peer_stakes[ j ]        = cur->row.has_vote_info ? cur->row.stake : 0UL;
     fd_memcpy( &gossip_stats->network_ingress_peer_identities[ j ], cur->row.pubkey.uc, 32UL );
   }
 
@@ -315,9 +358,17 @@ fd_gui_peers_gossip_stats_snap( fd_gui_peers_ctx_t *          peers,
   for( ulong j=0UL; j<tx_cnt; j++ ) {
     fd_gui_peers_node_t const * cur = &peers->contact_info_table[ tx_top[ j ] ];
     fd_gui_config_parse_info_t * node_info = fd_gui_peers_node_info_map_ele_query( peers->node_info_map, &cur->row.pubkey, NULL, peers->node_info_pool );
-    if( FD_LIKELY( node_info && !node_info->cleared ) ) FD_TEST( fd_cstr_printf_check( gossip_stats->network_egress_peer_names[ j ], FD_GUI_CONFIG_PARSE_VALIDATOR_INFO_NAME_SZ+1UL, NULL, "%s", node_info->name ) );
-    else                         gossip_stats->network_egress_peer_names[ j ][ 0 ] = '\0';
+    if( FD_LIKELY( node_info && !node_info->cleared ) ) {
+      FD_TEST( fd_cstr_printf_check( gossip_stats->network_egress_peer_names[ j ],     FD_GUI_CONFIG_PARSE_VALIDATOR_INFO_NAME_SZ+1UL,     NULL, "%s", node_info->name ) );
+      FD_TEST( fd_cstr_printf_check( gossip_stats->network_egress_peer_icon_urls[ j ], FD_GUI_CONFIG_PARSE_VALIDATOR_INFO_ICON_URI_SZ+1UL, NULL, "%s", node_info->icon_uri ) );
+      FD_TEST( fd_cstr_printf_check( gossip_stats->network_egress_peer_keybase[ j ],   FD_GUI_CONFIG_PARSE_VALIDATOR_INFO_KEYBASE_USERNAME_SZ+1UL, NULL, "%s", node_info->keybase_username ) );
+    } else {
+      gossip_stats->network_egress_peer_names[ j ][ 0 ]     = '\0';
+      gossip_stats->network_egress_peer_icon_urls[ j ][ 0 ] = '\0';
+      gossip_stats->network_egress_peer_keybase[ j ][ 0 ]   = '\0';
+    }
     gossip_stats->network_egress_peer_bytes_per_sec[ j ] = (long)tx_val[ j ];
+    gossip_stats->network_egress_peer_stakes[ j ]        = cur->row.has_vote_info ? cur->row.stake : 0UL;
     fd_memcpy( &gossip_stats->network_egress_peer_identities[ j ], cur->row.pubkey.uc, 32UL );
   }
 
@@ -556,8 +607,10 @@ wfs_handle_contact_info_update( fd_gui_peers_ctx_t * peers,
     wp->is_online = 1;
     wfs_fresh_dlist_idx_push_tail( peers->wfs_fresh_dlist, idx, peers->wfs_peers );
 
-    fd_gui_peers_printf_wfs_add( peers, &idx, 1UL );
-    fd_http_server_ws_broadcast( peers->http );
+    if( FD_UNLIKELY( PEERS_HAS_SUBS( peers, FD_GUI_TOPIC_STARTUP ) ) ) {
+      fd_gui_peers_printf_wfs_add( peers, &idx, 1UL );
+      PEERS_PUBLISH( peers, FD_GUI_TOPIC_STARTUP );
+    }
   } else {
     wfs_fresh_dlist_idx_remove( peers->wfs_fresh_dlist, idx, peers->wfs_peers );
     wfs_fresh_dlist_idx_push_tail( peers->wfs_fresh_dlist, idx, peers->wfs_peers );
@@ -577,8 +630,10 @@ wfs_handle_contact_info_remove( fd_gui_peers_ctx_t * peers,
     wfs_fresh_dlist_idx_remove( peers->wfs_fresh_dlist, idx, peers->wfs_peers );
     wp->is_online = 0;
 
-    fd_gui_peers_printf_wfs_remove( peers, &idx, 1UL );
-    fd_http_server_ws_broadcast( peers->http );
+    if( FD_UNLIKELY( PEERS_HAS_SUBS( peers, FD_GUI_TOPIC_STARTUP ) ) ) {
+      fd_gui_peers_printf_wfs_remove( peers, &idx, 1UL );
+      PEERS_PUBLISH( peers, FD_GUI_TOPIC_STARTUP );
+    }
   }
 }
 
@@ -677,8 +732,10 @@ fd_gui_peers_handle_gossip_update( fd_gui_peers_ctx_t *               peers,
           fd_gui_peers_node_sock_map_idx_insert     ( peers->node_sock_map, update->contact_info->idx, peers->contact_info_table );
 
           /* broadcast update to WebSocket clients */
-          fd_gui_peers_printf_nodes( peers, (int[]){ FD_GUI_PEERS_NODE_UPDATE }, (ulong[]){ update->contact_info->idx }, 1UL );
-          fd_http_server_ws_broadcast( peers->http );
+          if( FD_UNLIKELY( PEERS_HAS_SUBS( peers, FD_GUI_TOPIC_PEERS ) ) ) {
+            fd_gui_peers_printf_nodes( peers, (int[]){ FD_GUI_PEERS_NODE_UPDATE }, (ulong[]){ update->contact_info->idx }, 1UL );
+            PEERS_PUBLISH( peers, FD_GUI_TOPIC_PEERS );
+          }
 
           wfs_handle_contact_info_update( peers, (fd_pubkey_t const *)update->origin, now );
         } else {
@@ -756,12 +813,16 @@ fd_gui_peers_handle_gossip_update( fd_gui_peers_ctx_t *               peers,
           /* update live tables */
           fd_gui_peers_live_table_idx_insert        ( peers->live_table,  update->contact_info->idx, peers->contact_info_table );
 
-          fd_gui_printf_peers_view_resize( peers, fd_gui_peers_live_table_ele_cnt( peers->live_table ) );
-          fd_http_server_ws_broadcast( peers->http );
+          if( FD_UNLIKELY( PEERS_HAS_SUBS( peers, FD_GUI_TOPIC_GOSSIP_STATS ) ) ) {
+            fd_gui_printf_peers_view_resize( peers, fd_gui_peers_live_table_ele_cnt( peers->live_table ) );
+            PEERS_PUBLISH( peers, FD_GUI_TOPIC_GOSSIP_STATS );
+          }
 
           /* broadcast update to WebSocket clients */
-          fd_gui_peers_printf_nodes( peers, (int[]){ FD_GUI_PEERS_NODE_ADD }, (ulong[]){ update->contact_info->idx }, 1UL );
-          fd_http_server_ws_broadcast( peers->http );
+          if( FD_UNLIKELY( PEERS_HAS_SUBS( peers, FD_GUI_TOPIC_PEERS ) ) ) {
+            fd_gui_peers_printf_nodes( peers, (int[]){ FD_GUI_PEERS_NODE_ADD }, (ulong[]){ update->contact_info->idx }, 1UL );
+            PEERS_PUBLISH( peers, FD_GUI_TOPIC_PEERS );
+          }
 
           wfs_handle_contact_info_update( peers, (fd_pubkey_t const *)update->origin, now );
         }
@@ -802,12 +863,16 @@ fd_gui_peers_handle_gossip_update( fd_gui_peers_ctx_t *               peers,
         fd_gui_peers_node_pubkey_map_idx_remove_fast( peers->node_pubkey_map, update->contact_info_remove->idx, peers->contact_info_table );
         peer->row.valid = 0;
 
-        fd_gui_printf_peers_view_resize( peers, fd_gui_peers_live_table_ele_cnt( peers->live_table ) );
-        fd_http_server_ws_broadcast( peers->http );
+        if( FD_UNLIKELY( PEERS_HAS_SUBS( peers, FD_GUI_TOPIC_GOSSIP_STATS ) ) ) {
+          fd_gui_printf_peers_view_resize( peers, fd_gui_peers_live_table_ele_cnt( peers->live_table ) );
+          PEERS_PUBLISH( peers, FD_GUI_TOPIC_GOSSIP_STATS );
+        }
 
         /* broadcast update to WebSocket clients */
-        fd_gui_peers_printf_nodes( peers, (int[]){ FD_GUI_PEERS_NODE_DELETE }, (ulong[]){ update->contact_info_remove->idx }, 1UL );
-        fd_http_server_ws_broadcast( peers->http );
+        if( FD_UNLIKELY( PEERS_HAS_SUBS( peers, FD_GUI_TOPIC_PEERS ) ) ) {
+          fd_gui_peers_printf_nodes( peers, (int[]){ FD_GUI_PEERS_NODE_DELETE }, (ulong[]){ update->contact_info_remove->idx }, 1UL );
+          PEERS_PUBLISH( peers, FD_GUI_TOPIC_PEERS );
+        }
         break;
       }
       default: break;
@@ -872,8 +937,10 @@ fd_gui_peers_handle_epoch_info( fd_gui_peers_ctx_t *        peers,
   }
   if( FD_UNLIKELY( updated_cnt ) ) {
     peers->delinquency.reconcile = 1;
-    fd_gui_peers_printf_nodes( peers, peers->scratch.actions, peers->scratch.idxs, updated_cnt );
-    fd_http_server_ws_broadcast( peers->http );
+    if( FD_UNLIKELY( PEERS_HAS_SUBS( peers, FD_GUI_TOPIC_PEERS ) ) ) {
+      fd_gui_peers_printf_nodes( peers, peers->scratch.actions, peers->scratch.idxs, updated_cnt );
+      PEERS_PUBLISH( peers, FD_GUI_TOPIC_PEERS );
+    }
   }
 }
 
@@ -963,8 +1030,10 @@ fd_gui_peers_handle_slot_completed( fd_gui_peers_ctx_t *      peers,
   }
 
   if( FD_UNLIKELY( updated_cnt ) ) {
-    fd_gui_peers_printf_nodes( peers, peers->scratch.actions, peers->scratch.idxs, updated_cnt );
-    fd_http_server_ws_broadcast( peers->http );
+    if( FD_UNLIKELY( PEERS_HAS_SUBS( peers, FD_GUI_TOPIC_PEERS ) ) ) {
+      fd_gui_peers_printf_nodes( peers, peers->scratch.actions, peers->scratch.idxs, updated_cnt );
+      PEERS_PUBLISH( peers, FD_GUI_TOPIC_PEERS );
+    }
   }
 }
 
@@ -1009,8 +1078,28 @@ fd_gui_peers_handle_config_account( fd_gui_peers_ctx_t *  peers,
     fd_gui_peers_live_table_ele_remove( peers->live_table, peer, peers->contact_info_table );
     fd_cstr_ncpy( peer->row.name, info->cleared ? "" : info->name, sizeof(peer->row.name) );
     fd_gui_peers_live_table_ele_insert( peers->live_table, peer, peers->contact_info_table );
-    fd_gui_peers_printf_nodes( peers, (int[]){ FD_GUI_PEERS_NODE_UPDATE }, (ulong[]){ (ulong)( peer-peers->contact_info_table ) }, 1UL );
-    fd_http_server_ws_broadcast( peers->http );
+    if( FD_UNLIKELY( PEERS_HAS_SUBS( peers, FD_GUI_TOPIC_PEERS ) ) ) {
+      fd_gui_peers_printf_nodes( peers, (int[]){ FD_GUI_PEERS_NODE_UPDATE }, (ulong[]){ (ulong)( peer-peers->contact_info_table ) }, 1UL );
+      PEERS_PUBLISH( peers, FD_GUI_TOPIC_PEERS );
+    }
+  }
+
+  if( FD_UNLIKELY( peers->has_identity_key && !memcmp( info->pubkey.uc, peers->identity_key.uc, 32UL ) ) ) {
+    if( FD_UNLIKELY( PEERS_HAS_SUBS( peers, FD_GUI_TOPIC_SUMMARY ) ) ) {
+      fd_gui_peers_printf_identity_info( peers );
+      PEERS_PUBLISH( peers, FD_GUI_TOPIC_SUMMARY );
+    }
+  }
+}
+
+void
+fd_gui_peers_set_identity( fd_gui_peers_ctx_t * peers,
+                           uchar const *        identity_pubkey ) {
+  fd_memcpy( peers->identity_key.uc, identity_pubkey, 32UL );
+  peers->has_identity_key = 1;
+  if( FD_UNLIKELY( PEERS_HAS_SUBS( peers, FD_GUI_TOPIC_SUMMARY ) ) ) {
+    fd_gui_peers_printf_identity_info( peers );
+    PEERS_PUBLISH( peers, FD_GUI_TOPIC_SUMMARY );
   }
 }
 
@@ -1053,8 +1142,10 @@ fd_gui_peers_start_wfs( fd_gui_peers_ctx_t *        peers,
   /* Emit the wait_for_supermajority.stakes message with stakes and
      infos.  By this point all config accounts have been processed so
      node_info_map is populated. */
-  fd_gui_peers_printf_wfs_stakes( peers );
-  fd_http_server_ws_broadcast( peers->http );
+  if( FD_UNLIKELY( PEERS_HAS_SUBS( peers, FD_GUI_TOPIC_STARTUP ) ) ) {
+    fd_gui_peers_printf_wfs_stakes( peers );
+    PEERS_PUBLISH( peers, FD_GUI_TOPIC_STARTUP );
+  }
   peers->wfs_stakes_sent = 1;
 
   ulong added_cnt = 0UL;
@@ -1068,8 +1159,10 @@ fd_gui_peers_start_wfs( fd_gui_peers_ctx_t *        peers,
     }
   }
   if( FD_LIKELY( added_cnt ) ) {
-    fd_gui_peers_printf_wfs_add( peers, peers->scratch.wfs_peers, added_cnt );
-    fd_http_server_ws_broadcast( peers->http );
+    if( FD_UNLIKELY( PEERS_HAS_SUBS( peers, FD_GUI_TOPIC_STARTUP ) ) ) {
+      fd_gui_peers_printf_wfs_add( peers, peers->scratch.wfs_peers, added_cnt );
+      PEERS_PUBLISH( peers, FD_GUI_TOPIC_STARTUP );
+    }
   }
   peers->wfs_peers_valid = 1;
 }
@@ -1452,9 +1545,166 @@ fd_gui_peers_ws_conn_rr_advance( fd_gui_peers_ctx_t * peers, long now ) {
 }
 
 
+static void
+fd_gui_peers_recompute_peer_stats( fd_gui_peers_ctx_t * peers ) {
+  fd_gui_peers_summary_stats_t s = {0};
+
+  for( fd_gui_peers_node_pubkey_map_iter_t iter = fd_gui_peers_node_pubkey_map_iter_init( peers->node_pubkey_map, peers->contact_info_table );
+       !fd_gui_peers_node_pubkey_map_iter_done( iter, peers->node_pubkey_map, peers->contact_info_table );
+       iter = fd_gui_peers_node_pubkey_map_iter_next( iter, peers->node_pubkey_map, peers->contact_info_table ) ) {
+    fd_gui_peers_node_t const * cur = fd_gui_peers_node_pubkey_map_iter_ele_const( iter, peers->node_pubkey_map, peers->contact_info_table );
+    s.gossip_peer_count++;
+    if( cur->row.has_vote_info ) {
+      s.validator_count++;
+      if( cur->row.delinquent ) {
+        s.delinquent_validator_count++;
+        s.delinquent_stake += cur->row.stake;
+      } else {
+        s.active_stake += cur->row.stake;
+      }
+    } else {
+      s.rpc_count++;
+    }
+  }
+
+  /* Pick current epoch from peers->epochs[0..1] for total/connected stake. */
+  ulong epoch_idx = ULONG_MAX;
+  if( FD_LIKELY( peers->delinquency.epoch!=ULONG_MAX &&
+                 peers->epochs[ peers->delinquency.epoch % 2UL ].epoch==peers->delinquency.epoch ) ) {
+    epoch_idx = peers->delinquency.epoch % 2UL;
+  } else {
+    ulong min_epoch = ULONG_MAX;
+    for( ulong k=0UL; k<2UL; k++ ) {
+      if( peers->epochs[ k ].epoch!=ULONG_MAX && peers->epochs[ k ].epoch<min_epoch ) {
+        min_epoch = peers->epochs[ k ].epoch;
+        epoch_idx = k;
+      }
+    }
+  }
+
+  if( FD_LIKELY( epoch_idx!=ULONG_MAX ) ) {
+    fd_gui_peers_voter_t const * stakes = peers->epochs[ epoch_idx ].stakes;
+    ulong                        cnt    = peers->epochs[ epoch_idx ].stakes_cnt;
+    ulong i = 0UL;
+    while( i<cnt ) {
+      fd_gui_peers_voter_t const * best = fd_gui_peers_voter_best_for_identity( stakes, cnt, &i );
+      s.total_stake += best->weight.stake;
+      s.staked_validator_count++;
+      ulong peer_idx = fd_gui_peers_node_pubkey_map_idx_query( peers->node_pubkey_map, &best->weight.id_key, ULONG_MAX, peers->contact_info_table );
+      if( peer_idx!=ULONG_MAX ) {
+        s.known_connected_stake += best->weight.stake;
+      }
+    }
+  } else {
+    s.total_stake           = s.active_stake + s.delinquent_stake;
+    s.known_connected_stake = s.total_stake;
+    s.staked_validator_count = s.validator_count;
+  }
+
+  peers->peer_stats = s;
+}
+
+static void
+fd_gui_peers_update_gossip_ema( fd_gui_peers_ctx_t * peers,
+                                long                 now ) {
+  fd_gui_peers_gossip_stats_t const * cur = peers->gossip_stats;
+  fd_gui_peers_gossip_ema_t *         ema = peers->gossip_ema;
+
+  ulong cur_health[ FD_GUI_PEERS_HEALTH_EMA_CNT ] = {
+    cur->network_health_push_msg_rx_success,
+    cur->network_health_push_msg_rx_failure,
+    cur->network_health_push_crds_rx_success,
+    cur->network_health_push_crds_rx_failure,
+    cur->network_health_push_crds_rx_duplicate,
+    cur->network_health_pull_response_msg_rx_success,
+    cur->network_health_pull_response_msg_rx_failure,
+    cur->network_health_pull_response_crds_rx_success,
+    cur->network_health_pull_response_crds_rx_failure,
+    cur->network_health_pull_response_crds_rx_duplicate
+  };
+
+  if( FD_UNLIKELY( !ema->has_prev ) ) {
+    fd_memcpy( ema->prev_health, cur_health, sizeof(ema->prev_health) );
+    ema->prev_expired_cnt = cur->storage_expired_cnt;
+    fd_memcpy( ema->prev_storage_cnt_tx,   cur->storage_cnt_tx,    sizeof(ema->prev_storage_cnt_tx)   );
+    fd_memcpy( ema->prev_storage_bytes_tx, cur->storage_bytes_tx,  sizeof(ema->prev_storage_bytes_tx) );
+    fd_memcpy( ema->prev_msg_bytes_rx,     cur->messages_bytes_rx, sizeof(ema->prev_msg_bytes_rx)     );
+    fd_memcpy( ema->prev_msg_bytes_tx,     cur->messages_bytes_tx, sizeof(ema->prev_msg_bytes_tx)     );
+    fd_memcpy( ema->prev_msg_cnt_rx,       cur->messages_count_rx, sizeof(ema->prev_msg_cnt_rx)       );
+    fd_memcpy( ema->prev_msg_cnt_tx,       cur->messages_count_tx, sizeof(ema->prev_msg_cnt_tx)       );
+    ema->prev_time_nanos        = now;
+    ema->next_hist_sample_nanos = now;
+    ema->has_prev               = 1;
+    return;
+  }
+
+  long dt_ns = now - ema->prev_time_nanos;
+  if( FD_UNLIKELY( dt_ns<=0L ) ) return;
+
+  double inv_dt_sec = 1e9 / (double)dt_ns;
+  double alpha      = fd_gui_ema_alpha( dt_ns, FD_GUI_PEERS_GOSSIP_EMA_HALF_LIFE_NS );
+
+  for( ulong i=0UL; i<FD_GUI_PEERS_HEALTH_EMA_CNT; i++ ) {
+    double rate = (double)fd_ulong_sat_sub( cur_health[ i ], ema->prev_health[ i ] ) * inv_dt_sec;
+    fd_gui_ema_advance_alpha( &ema->health_ema[ i ], now, rate, alpha );
+    ema->prev_health[ i ] = cur_health[ i ];
+  }
+
+  {
+    double rate = (double)fd_ulong_sat_sub( cur->storage_expired_cnt, ema->prev_expired_cnt ) * inv_dt_sec;
+    fd_gui_ema_advance_alpha( &ema->expired_ema, now, rate, alpha );
+    ema->prev_expired_cnt = cur->storage_expired_cnt;
+  }
+
+  for( ulong i=0UL; i<FD_METRICS_ENUM_CRDS_VALUE_TYPE_CNT; i++ ) {
+    double r_cnt   = (double)fd_ulong_sat_sub( cur->storage_cnt_tx[ i ],   ema->prev_storage_cnt_tx[ i ]   ) * inv_dt_sec;
+    double r_bytes = (double)fd_ulong_sat_sub( cur->storage_bytes_tx[ i ], ema->prev_storage_bytes_tx[ i ] ) * inv_dt_sec;
+    fd_gui_ema_advance_alpha( &ema->storage_cnt_tx_ema[ i ],   now, r_cnt,   alpha );
+    fd_gui_ema_advance_alpha( &ema->storage_bytes_tx_ema[ i ], now, r_bytes, alpha );
+    ema->prev_storage_cnt_tx[ i ]   = cur->storage_cnt_tx[ i ];
+    ema->prev_storage_bytes_tx[ i ] = cur->storage_bytes_tx[ i ];
+  }
+
+  for( ulong i=0UL; i<FD_METRICS_ENUM_GOSSIP_MESSAGE_TYPE_CNT; i++ ) {
+    double r_brx = (double)fd_ulong_sat_sub( cur->messages_bytes_rx[ i ], ema->prev_msg_bytes_rx[ i ] ) * inv_dt_sec;
+    double r_btx = (double)fd_ulong_sat_sub( cur->messages_bytes_tx[ i ], ema->prev_msg_bytes_tx[ i ] ) * inv_dt_sec;
+    double r_crx = (double)fd_ulong_sat_sub( cur->messages_count_rx[ i ], ema->prev_msg_cnt_rx[ i ]   ) * inv_dt_sec;
+    double r_ctx = (double)fd_ulong_sat_sub( cur->messages_count_tx[ i ], ema->prev_msg_cnt_tx[ i ]   ) * inv_dt_sec;
+    fd_gui_ema_advance_alpha( &ema->msg_bytes_rx_ema[ i ], now, r_brx, alpha );
+    fd_gui_ema_advance_alpha( &ema->msg_bytes_tx_ema[ i ], now, r_btx, alpha );
+    fd_gui_ema_advance_alpha( &ema->msg_cnt_rx_ema[ i ],   now, r_crx, alpha );
+    fd_gui_ema_advance_alpha( &ema->msg_cnt_tx_ema[ i ],   now, r_ctx, alpha );
+    ema->prev_msg_bytes_rx[ i ] = cur->messages_bytes_rx[ i ];
+    ema->prev_msg_bytes_tx[ i ] = cur->messages_bytes_tx[ i ];
+    ema->prev_msg_cnt_rx[ i ]   = cur->messages_count_rx[ i ];
+    ema->prev_msg_cnt_tx[ i ]   = cur->messages_count_tx[ i ];
+  }
+
+  ema->prev_time_nanos = now;
+
+  if( FD_UNLIKELY( now>=ema->next_hist_sample_nanos ) ) {
+    fd_gui_peers_health_hist_sample_t * slot = &ema->health_hist[ ema->health_hist_head ];
+    slot->sample_time_nanos = now;
+    for( ulong i=0UL; i<FD_GUI_PEERS_HEALTH_EMA_CNT; i++ ) slot->vals[ i ] = ema->health_ema[ i ].value;
+    ema->health_hist_head = (ema->health_hist_head + 1UL) % FD_GUI_PEERS_GOSSIP_HEALTH_HIST_CNT;
+    if( ema->health_hist_cnt < FD_GUI_PEERS_GOSSIP_HEALTH_HIST_CNT ) ema->health_hist_cnt++;
+
+    ema->expired_hist[ ema->expired_hist_head ] = cur->storage_expired_cnt;
+    ema->expired_hist_head = (ema->expired_hist_head + 1UL) % FD_GUI_PEERS_GOSSIP_EXPIRED_HIST_CNT;
+    if( ema->expired_hist_cnt < FD_GUI_PEERS_GOSSIP_EXPIRED_HIST_CNT ) ema->expired_hist_cnt++;
+    ulong oldest_idx = (ema->expired_hist_head + FD_GUI_PEERS_GOSSIP_EXPIRED_HIST_CNT - ema->expired_hist_cnt) % FD_GUI_PEERS_GOSSIP_EXPIRED_HIST_CNT;
+    ema->expired_last_min = fd_ulong_sat_sub( cur->storage_expired_cnt, ema->expired_hist[ oldest_idx ] );
+
+    ema->next_hist_sample_nanos = now + 1000L*1000L*1000L;
+  }
+}
+
 long
 fd_gui_peers_next_deadline( fd_gui_peers_ctx_t const * peers ) {
   long due = fd_long_min( peers->next_metric_rate_update_nanos, peers->next_gossip_stats_update_nanos );
+  due = fd_long_min( due, peers->next_gossip_derived_nanos );
+  due = fd_long_min( due, peers->next_gossip_traffic_nanos );
+  due = fd_long_min( due, peers->next_peer_stats_nanos     );
   if( FD_UNLIKELY( peers->open_ws_conn_cnt ) ) due = fd_long_min( due, peers->next_client_nanos+1L ); /* fires on now>next */
   return due;
 }
@@ -1476,8 +1726,10 @@ fd_gui_peers_poll( fd_gui_peers_ctx_t * peers, long now ) {
     if( FD_UNLIKELY( evicted_cnt>=256UL ) ) break;
   }
   if( FD_UNLIKELY( evicted_cnt ) ) {
-    fd_gui_peers_printf_wfs_remove( peers, peers->scratch.wfs_peers, evicted_cnt );
-    fd_http_server_ws_broadcast( peers->http );
+    if( FD_UNLIKELY( PEERS_HAS_SUBS( peers, FD_GUI_TOPIC_STARTUP ) ) ) {
+      fd_gui_peers_printf_wfs_remove( peers, peers->scratch.wfs_peers, evicted_cnt );
+      PEERS_PUBLISH( peers, FD_GUI_TOPIC_STARTUP );
+    }
     return 1;
   }
 
@@ -1491,7 +1743,7 @@ fd_gui_peers_poll( fd_gui_peers_ctx_t * peers, long now ) {
          formatting above. */
       fd_gui_peers_viewport_snap( peers, ws_conn_id );
       fd_gui_printf_peers_viewport_update( peers, ws_conn_id );
-      FD_TEST( !fd_http_server_ws_send( peers->http, ws_conn_id ) );
+      (void)fd_http_server_ws_send( peers->http, ws_conn_id );
 
 #if LOGGING
       fd_gui_peers_viewport_log( peers, ws_conn_id );
@@ -1518,11 +1770,46 @@ fd_gui_peers_poll( fd_gui_peers_ctx_t * peers, long now ) {
 
   if( FD_LIKELY( now >= peers->next_gossip_stats_update_nanos ) ) {
     fd_gui_peers_gossip_stats_snap( peers, peers->gossip_stats, now );
-    fd_gui_peers_printf_gossip_stats( peers );
-    fd_http_server_ws_broadcast( peers->http );
+    fd_gui_peers_update_gossip_ema( peers, now );
+    if( FD_UNLIKELY( PEERS_HAS_SUBS( peers, FD_GUI_TOPIC_GOSSIP_RAW ) ) ) {
+      fd_gui_peers_printf_gossip_stats( peers );
+      PEERS_PUBLISH( peers, FD_GUI_TOPIC_GOSSIP_RAW );
+    }
 
     peers->next_gossip_stats_update_nanos = now + (FD_GUI_PEERS_GOSSIP_STATS_UPDATE_INTERVAL_MILLIS * 1000000L);
-    return 1;
+    did_work = 1;
+  }
+
+  if( FD_UNLIKELY( now >= peers->next_gossip_derived_nanos ) ) {
+    if( FD_UNLIKELY( PEERS_HAS_SUBS( peers, FD_GUI_TOPIC_GOSSIP_STATS ) ) ) {
+      fd_gui_peers_printf_gossip_stats_derived( peers );
+      PEERS_PUBLISH( peers, FD_GUI_TOPIC_GOSSIP_STATS );
+    }
+    if( FD_UNLIKELY( PEERS_HAS_SUBS( peers, FD_GUI_TOPIC_STARTUP ) ) ) {
+      fd_gui_peers_printf_startup_gossip( peers );
+      PEERS_PUBLISH( peers, FD_GUI_TOPIC_STARTUP );
+    }
+    peers->next_gossip_derived_nanos = now + FD_GUI_PEERS_GOSSIP_DERIVED_INTERVAL_NS;
+    did_work = 1;
+  }
+
+  if( FD_UNLIKELY( now >= peers->next_gossip_traffic_nanos ) ) {
+    if( FD_UNLIKELY( PEERS_HAS_SUBS( peers, FD_GUI_TOPIC_GOSSIP_TRAFFIC ) ) ) {
+      fd_gui_peers_printf_gossip_traffic( peers );
+      PEERS_PUBLISH( peers, FD_GUI_TOPIC_GOSSIP_TRAFFIC );
+    }
+    peers->next_gossip_traffic_nanos = now + FD_GUI_PEERS_GOSSIP_TRAFFIC_INTERVAL_NS;
+    did_work = 1;
+  }
+
+  if( FD_UNLIKELY( now >= peers->next_peer_stats_nanos ) ) {
+    if( FD_UNLIKELY( PEERS_HAS_SUBS( peers, FD_GUI_TOPIC_PEER_STATS ) ) ) {
+      fd_gui_peers_recompute_peer_stats( peers );
+      fd_gui_peers_printf_peer_stats( peers );
+      PEERS_PUBLISH( peers, FD_GUI_TOPIC_PEER_STATS );
+    }
+    peers->next_peer_stats_nanos = now + FD_GUI_PEERS_PEER_STATS_INTERVAL_NS;
+    did_work = 1;
   }
 
   return did_work;
@@ -1537,25 +1824,90 @@ fd_gui_peers_ws_open( fd_gui_peers_ctx_t *  peers,
   peers->client_viewports[ ws_conn_id ].start_row = 0;
   peers->client_viewports[ ws_conn_id ].row_cnt = 0;
   peers->client_viewports[ ws_conn_id ].sort_key = FD_GUI_PEERS_LIVE_TABLE_DEFAULT_SORT_KEY;
+  peers->client_viewports[ ws_conn_id ].peer_send_idx = FD_CONTACT_INFO_TABLE_SIZE;
   fd_gui_peers_ws_conn_rr_grow( peers, ws_conn_id );
+}
 
-  peers->client_viewports[ ws_conn_id ].peer_send_idx = 0UL;
-  peers->pending_ws_conn_cnt++;
-
-  if( FD_UNLIKELY( peers->wfs_stakes_sent ) ) {
-    fd_gui_peers_printf_wfs_stakes( peers );
-    FD_TEST( !fd_http_server_ws_send( peers->http, ws_conn_id ) );
+void
+fd_gui_peers_send_topic_snapshot( fd_gui_peers_ctx_t * peers,
+                                  ulong                ws_conn_id,
+                                  ulong                topic,
+                                  long                 now ) {
+  (void)now;
+  switch( topic ) {
+    case FD_GUI_TOPIC_SUMMARY: {
+      fd_gui_peers_printf_identity_info( peers );
+      if( FD_UNLIKELY( fd_http_server_ws_send( peers->http, ws_conn_id ) ) ) return;
+      break;
+    }
+    case FD_GUI_TOPIC_PEER_STATS: {
+      fd_gui_peers_recompute_peer_stats( peers );
+      fd_gui_peers_printf_peer_stats( peers );
+      if( FD_UNLIKELY( fd_http_server_ws_send( peers->http, ws_conn_id ) ) ) return;
+      break;
+    }
+    case FD_GUI_TOPIC_PEERS: {
+      if( FD_LIKELY( peers->client_viewports[ ws_conn_id ].peer_send_idx>=FD_CONTACT_INFO_TABLE_SIZE ) ) {
+        peers->client_viewports[ ws_conn_id ].peer_send_idx = 0UL;
+        peers->pending_ws_conn_cnt++;
+      }
+      break;
+    }
+    case FD_GUI_TOPIC_GOSSIP_STATS: {
+      if( FD_UNLIKELY( !peers->gossip_ema->has_prev ) ) fd_gui_peers_update_gossip_ema( peers, now );
+      fd_gui_printf_peers_view_resize( peers, fd_gui_peers_live_table_ele_cnt( peers->live_table ) );
+      if( FD_UNLIKELY( fd_http_server_ws_send( peers->http, ws_conn_id ) ) ) return;
+      fd_gui_peers_printf_gossip_health_history( peers );
+      if( FD_UNLIKELY( fd_http_server_ws_send( peers->http, ws_conn_id ) ) ) return;
+      fd_gui_peers_printf_gossip_stats_derived( peers );
+      if( FD_UNLIKELY( fd_http_server_ws_send( peers->http, ws_conn_id ) ) ) return;
+      break;
+    }
+    case FD_GUI_TOPIC_GOSSIP_TRAFFIC: {
+      fd_gui_peers_printf_gossip_traffic( peers );
+      if( FD_UNLIKELY( fd_http_server_ws_send( peers->http, ws_conn_id ) ) ) return;
+      break;
+    }
+    case FD_GUI_TOPIC_GOSSIP_RAW: {
+      fd_gui_peers_printf_gossip_stats( peers );
+      if( FD_UNLIKELY( fd_http_server_ws_send( peers->http, ws_conn_id ) ) ) return;
+      break;
+    }
+    case FD_GUI_TOPIC_STARTUP: {
+      if( FD_UNLIKELY( peers->wfs_stakes_sent ) ) {
+        fd_gui_peers_printf_wfs_stakes( peers );
+        if( FD_UNLIKELY( fd_http_server_ws_send( peers->http, ws_conn_id ) ) ) return;
+      }
+      if( FD_UNLIKELY( peers->wfs_peers_valid ) ) {
+        ulong added_cnt = 0UL;
+        for( ulong i=0UL; i<peers->wfs_peers_cnt; i++ ) {
+          if( FD_UNLIKELY( peers->wfs_peers[ i ].is_online ) ) peers->scratch.wfs_peers[ added_cnt++ ] = i;
+        }
+        if( FD_LIKELY( added_cnt ) ) {
+          fd_gui_peers_printf_wfs_add( peers, peers->scratch.wfs_peers, added_cnt );
+          if( FD_UNLIKELY( fd_http_server_ws_send( peers->http, ws_conn_id ) ) ) return;
+        }
+      }
+      fd_gui_peers_printf_startup_gossip( peers );
+      if( FD_UNLIKELY( fd_http_server_ws_send( peers->http, ws_conn_id ) ) ) return;
+      break;
+    }
+    default:
+      break;
   }
+}
 
-  if( FD_UNLIKELY( peers->wfs_peers_valid ) ) {
-    ulong added_cnt = 0UL;
-    for( ulong i=0UL; i<peers->wfs_peers_cnt; i++ ) {
-      if( FD_UNLIKELY( peers->wfs_peers[ i ].is_online ) ) peers->scratch.wfs_peers[ added_cnt++ ] = i;
+void
+fd_gui_peers_on_topic_unsubscribed( fd_gui_peers_ctx_t * peers,
+                                    ulong                ws_conn_id,
+                                    ulong                topic ) {
+  if( topic==FD_GUI_TOPIC_PEERS ) {
+    if( FD_UNLIKELY( peers->client_viewports[ ws_conn_id ].peer_send_idx<FD_CONTACT_INFO_TABLE_SIZE ) ) {
+      peers->client_viewports[ ws_conn_id ].peer_send_idx = FD_CONTACT_INFO_TABLE_SIZE;
+      peers->pending_ws_conn_cnt--;
     }
-    if( FD_LIKELY( added_cnt ) ) {
-      fd_gui_peers_printf_wfs_add( peers, peers->scratch.wfs_peers, added_cnt );
-      FD_TEST( !fd_http_server_ws_send( peers->http, ws_conn_id ) );
-    }
+  } else if( topic==FD_GUI_TOPIC_GOSSIP_STATS ) {
+    peers->client_viewports[ ws_conn_id ].row_cnt = 0UL;
   }
 }
 

@@ -1786,6 +1786,94 @@ fd_http_server_ws_broadcast( fd_http_server_t * http ) {
   return 0;
 }
 
+int
+fd_http_server_ws_multicast( fd_http_server_t * http,
+                             ulong const *      conn_mask,
+                             ulong              conn_mask_word_cnt ) {
+  if( FD_UNLIKELY( http->stage_err ) ) {
+    http->stage_err = 0;
+    http->stage_len = 0;
+    http->stage_reserved_end = 0UL;
+    http->stage_comp_len = 0;
+    return -1;
+  }
+
+  ulong max_words = (http->max_ws_conns + 63UL) >> 6;
+  ulong word_cnt  = fd_ulong_min( conn_mask_word_cnt, max_words );
+
+  int has_target    = 0;
+  int need_compress = 0;
+  for( ulong w=0UL; w<word_cnt; w++ ) {
+    ulong bits = conn_mask[ w ];
+    while( bits ) {
+      ulong bit = (ulong)fd_ulong_find_lsb( bits );
+      bits &= bits - 1UL;
+      ulong i = (w << 6) + bit;
+      if( FD_UNLIKELY( i>=http->max_ws_conns ) ) break;
+      if( FD_LIKELY( http->pollfds[ http->max_conns+i ].fd==-1 ) ) continue;
+      has_target = 1;
+      need_compress |= http->ws_conns[ i ].compress_websocket;
+    }
+  }
+
+  if( FD_UNLIKELY( !has_target ) ) {
+    http->stage_len = 0;
+    http->stage_reserved_end = 0UL;
+    http->stage_comp_len = 0;
+    return 0;
+  }
+
+  int compressed = need_compress ? fd_http_ws_compress_maybe( http ) : 0;
+
+  if( FD_UNLIKELY( http->stage_err || ws_frame_oversz( http ) ) ) {
+    http->stage_err = 0;
+    http->stage_len = 0;
+    http->stage_reserved_end = 0UL;
+    http->stage_comp_len = 0;
+    return -1;
+  }
+
+  ulong queued_cnt = 0UL;
+  for( ulong w=0UL; w<word_cnt; w++ ) {
+    ulong bits = conn_mask[ w ];
+    while( bits ) {
+      ulong bit = (ulong)fd_ulong_find_lsb( bits );
+      bits &= bits - 1UL;
+      ulong i = (w << 6) + bit;
+      if( FD_UNLIKELY( i>=http->max_ws_conns ) ) break;
+      if( FD_LIKELY( http->pollfds[ http->max_conns+i ].fd==-1 ) ) continue;
+
+      struct fd_http_server_ws_connection * conn = &http->ws_conns[ i ];
+      if( FD_UNLIKELY( conn->send_frame_cnt==http->max_ws_send_frame_cnt ) ) {
+        close_conn( http, i+http->max_conns, FD_HTTP_SERVER_CONNECTION_CLOSE_WS_CLIENT_TOO_SLOW );
+        continue;
+      }
+
+      fd_http_server_ws_frame_t frame = {
+        .off = fd_ulong_if(conn->compress_websocket && compressed, http->stage_off+http->stage_len, http->stage_off),
+        .len = (uint)fd_ulong_if(conn->compress_websocket && compressed, http->stage_comp_len, http->stage_len),
+        .compressed = conn->compress_websocket && compressed,
+      };
+
+      conn->send_frames[ (conn->send_frame_idx+conn->send_frame_cnt) % http->max_ws_send_frame_cnt ] = frame;
+      conn->send_frame_cnt++;
+
+      if( FD_LIKELY( conn->send_frame_cnt==1UL ) ) {
+        ws_conn_treap_ele_insert( http->ws_conn_treap, conn, http->ws_conns );
+      }
+      epoll_update_out( http, http->max_conns+i );
+      queued_cnt++;
+    }
+  }
+
+  if( FD_LIKELY( queued_cnt ) ) http->stage_off += http->stage_len+http->stage_comp_len;
+  http->stage_len = 0;
+  http->stage_reserved_end = 0UL;
+  http->stage_comp_len = 0;
+
+  return 0;
+}
+
 void
 fd_http_server_stage_trunc( fd_http_server_t * http,
                              ulong len ) {

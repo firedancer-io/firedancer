@@ -1764,6 +1764,7 @@ struct fd_gui {
   fd_gui_timeline_scratch_t timeline_scratch;
 
   fd_http_server_t * http;
+  fd_gui_subs_t *    subs;
   fd_topo_t const * topo;
   fd_accdb_shmem_t const * accdb_shmem;
 
@@ -2284,6 +2285,12 @@ void
 fd_gui_ws_open( fd_gui_t *  gui,
                 ulong       conn_id,
                 long now );
+
+void
+fd_gui_send_topic_snapshot( fd_gui_t * gui,
+                            ulong      ws_conn_id,
+                            ulong      topic,
+                            long       now );
 
 /* fd_gui_ws_send_epochs sends epoch messages for the current and next
    epochs (those that are known) to ws_conn_id.  Epochs that start after

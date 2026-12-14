@@ -60,6 +60,15 @@ fd_gui_printf_epoch( fd_gui_t * gui,
                      ulong      epoch );
 
 void
+fd_gui_printf_epoch_summary( fd_gui_t * gui,
+                             ulong      epoch );
+
+void
+fd_gui_printf_sub_set_response( fd_http_server_t * http,
+                                ulong              id,
+                                ulong              topic_mask );
+
+void
 fd_gui_peers_printf_nodes( fd_gui_peers_ctx_t *  peers,
                            int *                 actions,
                            ulong *               idxs,
@@ -235,6 +244,24 @@ void
 fd_gui_peers_printf_gossip_stats( fd_gui_peers_ctx_t *  peers );
 
 void
+fd_gui_peers_printf_gossip_stats_derived( fd_gui_peers_ctx_t * peers );
+
+void
+fd_gui_peers_printf_gossip_health_history( fd_gui_peers_ctx_t * peers );
+
+void
+fd_gui_peers_printf_gossip_traffic( fd_gui_peers_ctx_t * peers );
+
+void
+fd_gui_peers_printf_startup_gossip( fd_gui_peers_ctx_t * peers );
+
+void
+fd_gui_peers_printf_peer_stats( fd_gui_peers_ctx_t * peers );
+
+void
+fd_gui_peers_printf_identity_info( fd_gui_peers_ctx_t * peers );
+
+void
 fd_gui_peers_printf_wfs_add( fd_gui_peers_ctx_t * peers,
                              ulong const *        idxs,
                              ulong                cnt );
@@ -267,5 +294,8 @@ fd_gui_accounts_stats_window_push( fd_gui_t * gui );
 
 void
 fd_gui_printf_accounts_stats( fd_gui_t * gui );
+
+void
+fd_gui_printf_accounts_summary( fd_gui_t * gui );
 
 #endif /* HEADER_fd_src_disco_gui_fd_gui_printf_h */

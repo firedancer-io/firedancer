@@ -17,6 +17,7 @@
 #include "fd_gui_config_parse.h"
 #include "fd_gui_ema.h"
 #include "fd_gui_gossip_bw.h"
+#include "fd_gui_subs.h"
 
 #include "../../disco/metrics/generated/fd_metrics_enums.h"
 #include "../../flamenco/gossip/fd_gossip_message.h"
@@ -99,6 +100,14 @@ typedef struct fd_gui_wfs_peer fd_gui_wfs_peer_t;
 #define FD_GUI_PEERS_WS_SEND_CHUNK_CNT                     ( 200UL) /* ~1 ms of formatting and compression */
 #define FD_GUI_PEERS_METRIC_RATE_UPDATE_INTERVAL_MILLIS    ( 150L)
 #define FD_GUI_PEERS_GOSSIP_STATS_UPDATE_INTERVAL_MILLIS   ( 300L)
+#define FD_GUI_PEERS_GOSSIP_DERIVED_INTERVAL_MILLIS        (1000L)
+#define FD_GUI_PEERS_GOSSIP_TRAFFIC_INTERVAL_MILLIS        (5000L)
+#define FD_GUI_PEERS_PEER_STATS_INTERVAL_MILLIS            (1000L)
+
+#define FD_GUI_PEERS_GOSSIP_HEALTH_HIST_CNT                (  36UL)
+#define FD_GUI_PEERS_GOSSIP_EXPIRED_HIST_CNT               (  61UL)
+#define FD_GUI_PEERS_GOSSIP_STATS_EMA_HALF_LIFE_NS         (5000000000L)
+#define FD_GUI_PEERS_HEALTH_EMA_CNT                        (  10UL)
 
 FD_STATIC_ASSERT( FD_CONTACT_INFO_TABLE_SIZE < UINT_MAX, gui_peer_idx_fits_uint );
 
@@ -232,12 +241,18 @@ struct fd_gui_peers_gossip_stats {
   ulong network_ingress_peer_sz;
   long  network_ingress_peer_bytes_per_sec   [ FD_GUI_PEERS_GOSSIP_TOP_PEERS_CNT ];
   char  network_ingress_peer_names           [ FD_GUI_PEERS_GOSSIP_TOP_PEERS_CNT ][ FD_GUI_CONFIG_PARSE_VALIDATOR_INFO_NAME_SZ + 1UL ];
+  char  network_ingress_peer_icon_urls       [ FD_GUI_PEERS_GOSSIP_TOP_PEERS_CNT ][ FD_GUI_CONFIG_PARSE_VALIDATOR_INFO_ICON_URI_SZ + 1UL ];
+  char  network_ingress_peer_keybase         [ FD_GUI_PEERS_GOSSIP_TOP_PEERS_CNT ][ FD_GUI_CONFIG_PARSE_VALIDATOR_INFO_KEYBASE_USERNAME_SZ + 1UL ];
+  ulong network_ingress_peer_stakes          [ FD_GUI_PEERS_GOSSIP_TOP_PEERS_CNT ];
   fd_pubkey_t network_ingress_peer_identities[ FD_GUI_PEERS_GOSSIP_TOP_PEERS_CNT ];
   long  network_ingress_total_bytes_per_sec;
   ulong network_egress_total_bytes;
   ulong network_egress_peer_sz;
   long  network_egress_peer_bytes_per_sec   [ FD_GUI_PEERS_GOSSIP_TOP_PEERS_CNT ];
   char  network_egress_peer_names           [ FD_GUI_PEERS_GOSSIP_TOP_PEERS_CNT ][ FD_GUI_CONFIG_PARSE_VALIDATOR_INFO_NAME_SZ + 1UL ];
+  char  network_egress_peer_icon_urls       [ FD_GUI_PEERS_GOSSIP_TOP_PEERS_CNT ][ FD_GUI_CONFIG_PARSE_VALIDATOR_INFO_ICON_URI_SZ + 1UL ];
+  char  network_egress_peer_keybase         [ FD_GUI_PEERS_GOSSIP_TOP_PEERS_CNT ][ FD_GUI_CONFIG_PARSE_VALIDATOR_INFO_KEYBASE_USERNAME_SZ + 1UL ];
+  ulong network_egress_peer_stakes          [ FD_GUI_PEERS_GOSSIP_TOP_PEERS_CNT ];
   fd_pubkey_t network_egress_peer_identities[ FD_GUI_PEERS_GOSSIP_TOP_PEERS_CNT ];
   long  network_egress_total_bytes_per_sec;
   ulong storage_capacity;
@@ -256,6 +271,59 @@ struct fd_gui_peers_gossip_stats {
   ulong messages_count_tx[ FD_METRICS_ENUM_GOSSIP_MESSAGE_TYPE_CNT ];
 };
 typedef struct fd_gui_peers_gossip_stats fd_gui_peers_gossip_stats_t;
+
+struct fd_gui_peers_health_hist_sample {
+  long   sample_time_nanos;
+  double vals[ FD_GUI_PEERS_HEALTH_EMA_CNT ];
+};
+typedef struct fd_gui_peers_health_hist_sample fd_gui_peers_health_hist_sample_t;
+
+struct fd_gui_peers_gossip_ema {
+  int   has_prev;
+  long  prev_time_nanos;
+  long  next_hist_sample_nanos;
+  ulong prev_health[ FD_GUI_PEERS_HEALTH_EMA_CNT ];
+  fd_gui_ema_t health_ema[ FD_GUI_PEERS_HEALTH_EMA_CNT ];
+
+  fd_gui_peers_health_hist_sample_t health_hist[ FD_GUI_PEERS_GOSSIP_HEALTH_HIST_CNT ];
+  ulong health_hist_head;
+  ulong health_hist_cnt;
+
+  ulong        prev_storage_cnt_tx  [ FD_METRICS_ENUM_CRDS_VALUE_TYPE_CNT ];
+  ulong        prev_storage_bytes_tx[ FD_METRICS_ENUM_CRDS_VALUE_TYPE_CNT ];
+  fd_gui_ema_t storage_cnt_tx_ema   [ FD_METRICS_ENUM_CRDS_VALUE_TYPE_CNT ];
+  fd_gui_ema_t storage_bytes_tx_ema [ FD_METRICS_ENUM_CRDS_VALUE_TYPE_CNT ];
+
+  ulong        prev_expired_cnt;
+  fd_gui_ema_t expired_ema;
+  ulong        expired_hist[ FD_GUI_PEERS_GOSSIP_EXPIRED_HIST_CNT ];
+  ulong        expired_hist_head;
+  ulong        expired_hist_cnt;
+  ulong        expired_last_min;
+
+  ulong        prev_msg_bytes_rx[ FD_METRICS_ENUM_GOSSIP_MESSAGE_TYPE_CNT ];
+  ulong        prev_msg_bytes_tx[ FD_METRICS_ENUM_GOSSIP_MESSAGE_TYPE_CNT ];
+  ulong        prev_msg_cnt_rx  [ FD_METRICS_ENUM_GOSSIP_MESSAGE_TYPE_CNT ];
+  ulong        prev_msg_cnt_tx  [ FD_METRICS_ENUM_GOSSIP_MESSAGE_TYPE_CNT ];
+  fd_gui_ema_t msg_bytes_rx_ema [ FD_METRICS_ENUM_GOSSIP_MESSAGE_TYPE_CNT ];
+  fd_gui_ema_t msg_bytes_tx_ema [ FD_METRICS_ENUM_GOSSIP_MESSAGE_TYPE_CNT ];
+  fd_gui_ema_t msg_cnt_rx_ema   [ FD_METRICS_ENUM_GOSSIP_MESSAGE_TYPE_CNT ];
+  fd_gui_ema_t msg_cnt_tx_ema   [ FD_METRICS_ENUM_GOSSIP_MESSAGE_TYPE_CNT ];
+};
+typedef struct fd_gui_peers_gossip_ema fd_gui_peers_gossip_ema_t;
+
+struct fd_gui_peers_summary_stats {
+  ulong total_stake;
+  ulong active_stake;
+  ulong delinquent_stake;
+  ulong known_connected_stake;
+  ulong staked_validator_count;
+  ulong validator_count;
+  ulong delinquent_validator_count;
+  ulong rpc_count;
+  ulong gossip_peer_count;
+};
+typedef struct fd_gui_peers_summary_stats fd_gui_peers_summary_stats_t;
 
 #define POOL_NAME fd_gui_peers_node_info_pool
 #define POOL_T    fd_gui_config_parse_info_t
@@ -370,6 +438,9 @@ struct fd_gui_peers_ctx {
   long next_client_nanos; /* ns timestamp when we'll service the next ws client */
   long next_metric_rate_update_nanos; /* ns timestamp when we'll next update rate-of-change metrics */
   long next_gossip_stats_update_nanos; /* ns timestamp when we'll next broadcast out gossip stats message */
+  long next_gossip_derived_nanos; /* ns timestamp when we'll next advance derived gossip EMAs + publish gossip_stats */
+  long next_gossip_traffic_nanos; /* ns timestamp when we'll next publish gossip_traffic */
+  long next_peer_stats_nanos; /* ns timestamp when we'll next publish peer_stats */
 
   fd_gui_config_parse_info_t * node_info_pool;
   fd_gui_peers_node_info_map_t * node_info_map;
@@ -379,7 +450,16 @@ struct fd_gui_peers_ctx {
   fd_gui_peers_bw_dirty_dlist_t bw_dirty_dlist[ 1 ];
 
   fd_http_server_t * http;
+  fd_gui_subs_t *    subs;
   fd_topo_t const * topo;
+
+  int         has_identity_key;
+  fd_pubkey_t identity_key;
+  ulong       current_epoch;
+
+  fd_gui_peers_gossip_ema_t    gossip_ema[ 1 ];
+  fd_gui_peers_summary_stats_t peer_stats;
+  int                          peer_stats_valid;
 
   ulong max_ws_conn_cnt;
   ulong open_ws_conn_cnt;
@@ -529,6 +609,21 @@ fd_gui_peers_ws_open( fd_gui_peers_ctx_t *  peers,
 void
 fd_gui_peers_ws_close( fd_gui_peers_ctx_t * peers,
                        ulong                ws_conn_id );
+
+void
+fd_gui_peers_set_identity( fd_gui_peers_ctx_t * peers,
+                           uchar const *        identity_pubkey );
+
+void
+fd_gui_peers_send_topic_snapshot( fd_gui_peers_ctx_t * peers,
+                                  ulong                ws_conn_id,
+                                  ulong                topic,
+                                  long                 now );
+
+void
+fd_gui_peers_on_topic_unsubscribed( fd_gui_peers_ctx_t * peers,
+                                    ulong                ws_conn_id,
+                                    ulong                topic );
 
 /* fd_gui_peers_poll should be called in a the tile's main spin loop to
    periodically update peers internal state as well as publish new

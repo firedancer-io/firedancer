@@ -2,6 +2,13 @@
 #include "fd_gui_printf.h"
 #include "fd_gui_metrics.h"
 #include "fd_gui_hist.h"
+#include "fd_gui_subs.h"
+
+#define GUI_HAS_SUBS( gui, topic ) \
+  ( !(gui)->subs || fd_gui_subs_has_subscribers( (gui)->subs, (topic) ) )
+
+#define GUI_PUBLISH( gui, topic ) \
+  fd_gui_subs_publish( (gui)->subs, (gui)->http, (topic) )
 
 #include "../metrics/fd_metrics.h"
 #include "../../discof/gossip/fd_gossip_tile.h"
@@ -487,14 +494,26 @@ fd_gui_set_identity( fd_gui_t *    gui,
 
   gui->summary.slot_voted = ULONG_MAX;
 
-  fd_gui_printf_identity_key( gui );
-  fd_http_server_ws_broadcast( gui->http );
-  fd_gui_printf_vote_slot( gui );
-  fd_http_server_ws_broadcast( gui->http );
-  fd_gui_printf_vote_state( gui );
-  fd_http_server_ws_broadcast( gui->http );
-  fd_gui_printf_missed_vote_history( gui, gui->epoch.current_epoch );
-  fd_http_server_ws_broadcast( gui->http );
+  if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SUMMARY ) ) ) {
+    fd_gui_printf_identity_key( gui );
+    GUI_PUBLISH( gui, FD_GUI_TOPIC_SUMMARY );
+    fd_gui_printf_vote_slot( gui );
+    GUI_PUBLISH( gui, FD_GUI_TOPIC_SUMMARY );
+    fd_gui_printf_vote_state( gui );
+    GUI_PUBLISH( gui, FD_GUI_TOPIC_SUMMARY );
+  }
+  if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SLOT ) ) ) {
+    fd_gui_printf_missed_vote_history( gui, gui->epoch.current_epoch );
+    GUI_PUBLISH( gui, FD_GUI_TOPIC_SLOT );
+  }
+  if( FD_UNLIKELY( gui->epoch.current_epoch!=ULONG_MAX && GUI_HAS_SUBS( gui, FD_GUI_TOPIC_EPOCH_SUMMARY ) ) ) {
+    for( ulong e=gui->epoch.current_epoch; e<=gui->epoch.current_epoch+1UL; e++ ) {
+      if( FD_LIKELY( fd_gui_epoch( gui, e ) ) ) {
+        fd_gui_printf_epoch_summary( gui, e );
+        GUI_PUBLISH( gui, FD_GUI_TOPIC_EPOCH_SUMMARY );
+      }
+    }
+  }
 }
 
 void
@@ -533,97 +552,153 @@ fd_gui_handle_diag_snapshot( fd_gui_t *   gui,
 
   gui->system.resources = *snapshot;
   gui->system.valid     = 1;
-  fd_gui_printf_system_resources( gui );
-  fd_http_server_ws_broadcast( gui->http );
+  if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_OVERVIEW ) ) ) {
+    fd_gui_printf_system_resources( gui );
+    GUI_PUBLISH( gui, FD_GUI_TOPIC_OVERVIEW );
+  }
 }
 
 void
 fd_gui_ws_open( fd_gui_t * gui,
                 ulong      ws_conn_id,
-                long now ) {
-  fd_gui_printf_is_alpenglow( gui );
-  FD_TEST( !fd_http_server_ws_send( gui->http, ws_conn_id ) );
+                long       now ) {
+  (void)gui;
+  (void)ws_conn_id;
+  (void)now;
+}
 
-  void (* printers[] )( fd_gui_t * gui ) = {
-    fd_gui_printf_boot_progress,
-    fd_gui_printf_version,
-    fd_gui_printf_cluster,
-    fd_gui_printf_commit_hash,
-    fd_gui_printf_identity_key,
-    fd_gui_printf_vote_key,
-    fd_gui_printf_startup_time_nanos,
-    fd_gui_printf_vote_state,
-    fd_gui_printf_turbine_slot,
-    fd_gui_printf_repair_slot,
-    fd_gui_printf_slot_caught_up,
-    fd_gui_printf_tps_history,
-    fd_gui_printf_estimated_tps,
-    fd_gui_printf_tiles,
-    fd_gui_printf_schedule_strategy,
-    fd_gui_printf_identity_balance,
-    fd_gui_printf_vote_balance,
-    fd_gui_printf_vote_commission,
-    fd_gui_printf_estimated_slot_duration_nanos,
-    fd_gui_printf_root_slot,
-    fd_gui_printf_storage_slot,
-    fd_gui_printf_reset_slot,
-    fd_gui_printf_active_fork_cnt,
-    fd_gui_printf_completed_slot,
-    fd_gui_printf_estimated_slot,
-    fd_gui_printf_live_tile_timers,
-    fd_gui_printf_live_tile_metrics,
-    fd_gui_printf_catch_up_history,
-    fd_gui_printf_health
-  };
+void
+fd_gui_send_topic_snapshot( fd_gui_t * gui,
+                            ulong      ws_conn_id,
+                            ulong      topic,
+                            long       now ) {
+  switch( topic ) {
+    case FD_GUI_TOPIC_SUMMARY: {
+      fd_gui_printf_is_alpenglow( gui );
+      if( FD_UNLIKELY( fd_http_server_ws_send( gui->http, ws_conn_id ) ) ) return;
 
-  ulong printers_len = sizeof(printers) / sizeof(printers[0]);
-  for( ulong i=0UL; i<printers_len; i++ ) {
-    printers[ i ]( gui );
-    FD_TEST( !fd_http_server_ws_send( gui->http, ws_conn_id ) );
-  }
+      void (* printers[] )( fd_gui_t * gui ) = {
+        fd_gui_printf_boot_progress,
+        fd_gui_printf_version,
+        fd_gui_printf_cluster,
+        fd_gui_printf_commit_hash,
+        fd_gui_printf_identity_key,
+        fd_gui_printf_vote_key,
+        fd_gui_printf_startup_time_nanos,
+        fd_gui_printf_vote_state,
+        fd_gui_printf_turbine_slot,
+        fd_gui_printf_repair_slot,
+        fd_gui_printf_slot_caught_up,
+        fd_gui_printf_tiles,
+        fd_gui_printf_schedule_strategy,
+        fd_gui_printf_identity_balance,
+        fd_gui_printf_vote_balance,
+        fd_gui_printf_vote_commission,
+        fd_gui_printf_estimated_slot_duration_nanos,
+        fd_gui_printf_root_slot,
+        fd_gui_printf_storage_slot,
+        fd_gui_printf_reset_slot,
+        fd_gui_printf_active_fork_cnt,
+        fd_gui_printf_completed_slot,
+        fd_gui_printf_estimated_slot,
+        fd_gui_printf_finalized_slot,
+        fd_gui_printf_notarized_slot,
+        fd_gui_printf_vote_slot,
+        fd_gui_printf_health
+      };
 
-  fd_gui_printf_finalized_slot( gui );
-  FD_TEST( !fd_http_server_ws_send( gui->http, ws_conn_id ) );
-  fd_gui_printf_notarized_slot( gui );
-  FD_TEST( !fd_http_server_ws_send( gui->http, ws_conn_id ) );
-  fd_gui_printf_vote_slot( gui );
-  FD_TEST( !fd_http_server_ws_send( gui->http, ws_conn_id ) );
+      ulong printers_len = sizeof(printers) / sizeof(printers[0]);
+      for( ulong i=0UL; i<printers_len; i++ ) {
+        printers[ i ]( gui );
+        if( FD_UNLIKELY( fd_http_server_ws_send( gui->http, ws_conn_id ) ) ) return;
+      }
 
-  if( FD_LIKELY( gui->system.valid ) ) {
-    fd_gui_printf_system_resources( gui );
-    FD_TEST( !fd_http_server_ws_send( gui->http, ws_conn_id ) );
-  }
+      fd_gui_printf_server_time_nanos( gui, now );
+      if( FD_UNLIKELY( fd_http_server_ws_send( gui->http, ws_conn_id ) ) ) return;
 
-  {
-    fd_gui_printf_live_program_cache( gui );
-    FD_TEST( !fd_http_server_ws_send( gui->http, ws_conn_id ) );
-
-    if( FD_LIKELY( gui->summary.accounts_stats_have_reference ) ) {
-      fd_gui_printf_accounts_stats( gui );
-      FD_TEST( !fd_http_server_ws_send( gui->http, ws_conn_id ) );
+      if( FD_LIKELY( gui->block_engine.has_block_engine ) ) {
+        fd_gui_printf_block_engine( gui );
+        if( FD_UNLIKELY( fd_http_server_ws_send( gui->http, ws_conn_id ) ) ) return;
+      }
+      break;
     }
-  }
-
-  if( FD_LIKELY( gui->block_engine.has_block_engine ) ) {
-    fd_gui_printf_block_engine( gui );
-    FD_TEST( !fd_http_server_ws_send( gui->http, ws_conn_id ) );
-  }
-
-  if( FD_LIKELY( gui->epoch.current_epoch!=ULONG_MAX ) ) {
-    fd_gui_printf_skipped_history( gui, gui->epoch.current_epoch );
-    FD_TEST( !fd_http_server_ws_send( gui->http, ws_conn_id ) );
-    fd_gui_printf_skipped_history_cluster( gui, gui->epoch.current_epoch );
-    FD_TEST( !fd_http_server_ws_send( gui->http, ws_conn_id ) );
-
-    fd_gui_printf_missed_vote_history( gui, gui->epoch.current_epoch );
-    FD_TEST( !fd_http_server_ws_send( gui->http, ws_conn_id ) );
-  }
-
-  /* rebroadcast 10s of historical shred data */
-  long const shred_history_start = now-10L*1000L*1000L*1000L;
-  if( FD_LIKELY( !fd_gui_shred_window_is_empty( gui, shred_history_start, now ) ) ) {
-    fd_gui_printf_shred_rebroadcast( gui, shred_history_start, now );
-    FD_TEST( !fd_http_server_ws_send( gui->http, ws_conn_id ) );
+    case FD_GUI_TOPIC_EPOCH_SUMMARY: {
+      if( FD_LIKELY( gui->epoch.current_epoch!=ULONG_MAX ) ) {
+        for( ulong e=gui->epoch.current_epoch; e<=gui->epoch.current_epoch+1UL; e++ ) {
+          if( FD_LIKELY( fd_gui_epoch( gui, e ) ) ) {
+            fd_gui_printf_skip_rate( gui, e );
+            if( FD_UNLIKELY( fd_http_server_ws_send( gui->http, ws_conn_id ) ) ) return;
+            fd_gui_printf_epoch_summary( gui, e );
+            if( FD_UNLIKELY( fd_http_server_ws_send( gui->http, ws_conn_id ) ) ) return;
+          }
+        }
+      }
+      break;
+    }
+    case FD_GUI_TOPIC_OVERVIEW: {
+      fd_gui_printf_tps_history( gui );
+      if( FD_UNLIKELY( fd_http_server_ws_send( gui->http, ws_conn_id ) ) ) return;
+      fd_gui_printf_estimated_tps( gui );
+      if( FD_UNLIKELY( fd_http_server_ws_send( gui->http, ws_conn_id ) ) ) return;
+      fd_gui_printf_live_tile_timers( gui );
+      if( FD_UNLIKELY( fd_http_server_ws_send( gui->http, ws_conn_id ) ) ) return;
+      fd_gui_printf_live_tile_metrics( gui );
+      if( FD_UNLIKELY( fd_http_server_ws_send( gui->http, ws_conn_id ) ) ) return;
+      fd_gui_printf_live_program_cache( gui );
+      if( FD_UNLIKELY( fd_http_server_ws_send( gui->http, ws_conn_id ) ) ) return;
+      fd_gui_printf_live_network_metrics( gui, gui->summary.network_stats_current );
+      if( FD_UNLIKELY( fd_http_server_ws_send( gui->http, ws_conn_id ) ) ) return;
+      fd_gui_printf_live_txn_waterfall( gui, gui->summary.txn_waterfall_reference, gui->summary.txn_waterfall_current, 0UL );
+      if( FD_UNLIKELY( fd_http_server_ws_send( gui->http, ws_conn_id ) ) ) return;
+      fd_gui_printf_live_tile_stats( gui, gui->summary.tile_stats_reference, gui->summary.tile_stats_current );
+      if( FD_UNLIKELY( fd_http_server_ws_send( gui->http, ws_conn_id ) ) ) return;
+      if( FD_LIKELY( gui->system.valid ) ) {
+        fd_gui_printf_system_resources( gui );
+        if( FD_UNLIKELY( fd_http_server_ws_send( gui->http, ws_conn_id ) ) ) return;
+      }
+      break;
+    }
+    case FD_GUI_TOPIC_SHREDS: {
+      /* rebroadcast 10s of historical shred data */
+      long const shred_history_start = now-10L*1000L*1000L*1000L;
+      if( FD_LIKELY( !fd_gui_shred_window_is_empty( gui, shred_history_start, now ) ) ) {
+        fd_gui_printf_shred_rebroadcast( gui, shred_history_start, now );
+        if( FD_UNLIKELY( fd_http_server_ws_send( gui->http, ws_conn_id ) ) ) return;
+      }
+      break;
+    }
+    case FD_GUI_TOPIC_SLOT: {
+      if( FD_LIKELY( gui->epoch.current_epoch!=ULONG_MAX ) ) {
+        fd_gui_printf_skipped_history( gui, gui->epoch.current_epoch );
+        if( FD_UNLIKELY( fd_http_server_ws_send( gui->http, ws_conn_id ) ) ) return;
+        fd_gui_printf_skipped_history_cluster( gui, gui->epoch.current_epoch );
+        if( FD_UNLIKELY( fd_http_server_ws_send( gui->http, ws_conn_id ) ) ) return;
+        fd_gui_printf_missed_vote_history( gui, gui->epoch.current_epoch );
+        if( FD_UNLIKELY( fd_http_server_ws_send( gui->http, ws_conn_id ) ) ) return;
+      }
+      break;
+    }
+    case FD_GUI_TOPIC_ACCOUNTS: {
+      if( FD_LIKELY( gui->summary.accounts_stats_have_reference ) ) {
+        fd_gui_printf_accounts_stats( gui );
+        if( FD_UNLIKELY( fd_http_server_ws_send( gui->http, ws_conn_id ) ) ) return;
+      }
+      break;
+    }
+    case FD_GUI_TOPIC_ACCOUNTS_SUMMARY: {
+      if( FD_LIKELY( gui->summary.accounts_stats_have_reference ) ) {
+        fd_gui_printf_accounts_summary( gui );
+        if( FD_UNLIKELY( fd_http_server_ws_send( gui->http, ws_conn_id ) ) ) return;
+      }
+      break;
+    }
+    case FD_GUI_TOPIC_STARTUP: {
+      fd_gui_printf_catch_up_history( gui );
+      if( FD_UNLIKELY( fd_http_server_ws_send( gui->http, ws_conn_id ) ) ) return;
+      break;
+    }
+    default:
+      break;
   }
 }
 
@@ -1539,8 +1614,10 @@ fd_gui_run_boot_progress( fd_gui_t * gui, long now ) {
     gui->summary.slot_caught_up = gui->summary.slot_tower;
     gui->summary.boot_progress.catching_up_time_nanos = now;
 
-    fd_gui_printf_slot_caught_up( gui );
-    fd_http_server_ws_broadcast( gui->http );
+    if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SUMMARY ) ) ) {
+      fd_gui_printf_slot_caught_up( gui );
+      GUI_PUBLISH( gui, FD_GUI_TOPIC_SUMMARY );
+    }
   }
 
   /* state transitions */
@@ -1556,8 +1633,10 @@ fd_gui_run_boot_progress( fd_gui_t * gui, long now ) {
         gui->summary.slot_caught_up = fd_gui_boot_snapshot_slot( gui );
         gui->summary.boot_progress.catching_up_time_nanos = now;
 
-        fd_gui_printf_slot_caught_up( gui );
-        fd_http_server_ws_broadcast( gui->http );
+        if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SUMMARY ) ) ) {
+          fd_gui_printf_slot_caught_up( gui );
+          GUI_PUBLISH( gui, FD_GUI_TOPIC_SUMMARY );
+        }
       }
       gui->summary.boot_progress.phase = FD_GUI_BOOT_PROGRESS_TYPE_RUNNING;
       for( ulong k=0UL; k<FD_ACCDB_COMPACTION_LAYER_CNT; k++ ) {
@@ -1738,8 +1817,10 @@ fd_gui_handle_repair_slot( fd_gui_t * gui, ulong slot, long now ) {
   if( FD_UNLIKELY( !was_sent && slot!=gui->summary.slot_repair ) ) {
     gui->summary.slot_repair = slot;
 
-    fd_gui_printf_repair_slot( gui );
-    fd_http_server_ws_broadcast( gui->http );
+    if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SUMMARY ) ) ) {
+      fd_gui_printf_repair_slot( gui );
+      GUI_PUBLISH( gui, FD_GUI_TOPIC_SUMMARY );
+    }
 
     if( FD_UNLIKELY( gui->summary.slot_caught_up==ULONG_MAX ) ) fd_gui_try_insert_run_length_slot( gui->summary.catch_up_repair, FD_GUI_REPAIR_CATCH_UP_HISTORY_SZ, &gui->summary.catch_up_repair_sz, slot );
   }
@@ -1769,8 +1850,10 @@ fd_gui_sample_catchup_slot( fd_gui_t * gui ) {
   if( FD_LIKELY( !slot || ( gui->summary.slot_turbine!=ULONG_MAX && slot<=gui->summary.slot_turbine ) ) ) return;
 
   gui->summary.slot_turbine = slot;
-  fd_gui_printf_turbine_slot( gui );
-  fd_http_server_ws_broadcast( gui->http );
+  if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SUMMARY ) ) ) {
+    fd_gui_printf_turbine_slot( gui );
+    GUI_PUBLISH( gui, FD_GUI_TOPIC_SUMMARY );
+  }
   fd_gui_try_insert_run_length_slot( gui->summary.catch_up_turbine, FD_GUI_TURBINE_CATCH_UP_HISTORY_SZ, &gui->summary.catch_up_turbine_sz, slot );
 }
 
@@ -1845,8 +1928,10 @@ fd_gui_poll( fd_gui_t * gui, long now ) {
 
   if( FD_LIKELY( now>gui->next_sample_200millis ) ) {
     fd_gui_estimated_tps_snap( gui );
-    fd_gui_printf_estimated_tps( gui );
-    fd_http_server_ws_broadcast( gui->http );
+    if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_OVERVIEW ) ) ) {
+      fd_gui_printf_estimated_tps( gui );
+      GUI_PUBLISH( gui, FD_GUI_TOPIC_OVERVIEW );
+    }
 
     if( FD_LIKELY( gui->leader_begin_slot<=gui->leader_end_slot ) ) {
       for( ulong i=0UL; i<gui->tile_cnt; i++ ) {
@@ -1859,9 +1944,13 @@ fd_gui_poll( fd_gui_t * gui, long now ) {
   }
 
   if( FD_LIKELY( now>gui->next_sample_100millis ) ) {
+    int has_overview = GUI_HAS_SUBS( gui, FD_GUI_TOPIC_OVERVIEW );
+
     fd_gui_txn_waterfall_snap( gui, gui->summary.txn_waterfall_current );
-    fd_gui_printf_live_txn_waterfall( gui, gui->summary.txn_waterfall_reference, gui->summary.txn_waterfall_current, 0UL /* TODO: REAL NEXT LEADER SLOT */ );
-    fd_http_server_ws_broadcast( gui->http );
+    if( FD_UNLIKELY( has_overview ) ) {
+      fd_gui_printf_live_txn_waterfall( gui, gui->summary.txn_waterfall_reference, gui->summary.txn_waterfall_current, 0UL /* TODO: REAL NEXT LEADER SLOT */ );
+      GUI_PUBLISH( gui, FD_GUI_TOPIC_OVERVIEW );
+    }
 
     if( FD_LIKELY( gui->leader_begin_slot>gui->leader_end_slot ) ) {
       gui->summary.txn_waterfall_current->sample_time_nanos = now;
@@ -1870,24 +1959,36 @@ fd_gui_poll( fd_gui_t * gui, long now ) {
 
     fd_gui_network_stats_snap( gui, gui->summary.network_stats_current );
     fd_gui_network_rate_max_update( gui, now );
-    fd_gui_printf_live_network_metrics( gui, gui->summary.network_stats_current );
-    fd_http_server_ws_broadcast( gui->http );
+    if( FD_UNLIKELY( has_overview ) ) {
+      fd_gui_printf_live_network_metrics( gui, gui->summary.network_stats_current );
+      GUI_PUBLISH( gui, FD_GUI_TOPIC_OVERVIEW );
+    }
 
     *gui->summary.tile_stats_reference = *gui->summary.tile_stats_current;
     fd_gui_tile_stats_snap( gui, gui->summary.txn_waterfall_current, gui->summary.tile_stats_current, now );
-    fd_gui_printf_live_tile_stats( gui, gui->summary.tile_stats_reference, gui->summary.tile_stats_current );
-    fd_http_server_ws_broadcast( gui->http );
+    if( FD_UNLIKELY( has_overview ) ) {
+      fd_gui_printf_live_tile_stats( gui, gui->summary.tile_stats_reference, gui->summary.tile_stats_current );
+      GUI_PUBLISH( gui, FD_GUI_TOPIC_OVERVIEW );
+    }
 
     {
       fd_gui_progcache_sample( gui );
-      fd_gui_printf_live_program_cache( gui );
-      fd_http_server_ws_broadcast( gui->http );
+      if( FD_UNLIKELY( has_overview ) ) {
+        fd_gui_printf_live_program_cache( gui );
+        GUI_PUBLISH( gui, FD_GUI_TOPIC_OVERVIEW );
+      }
 
       *gui->summary.accounts_stats_reference = *gui->summary.accounts_stats_current;
       fd_gui_accounts_stats_snap( gui, gui->summary.accounts_stats_current );
       fd_gui_accounts_stats_window_push( gui );
-      fd_gui_printf_accounts_stats( gui );
-      fd_http_server_ws_broadcast( gui->http );
+      if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_ACCOUNTS ) ) ) {
+        fd_gui_printf_accounts_stats( gui );
+        GUI_PUBLISH( gui, FD_GUI_TOPIC_ACCOUNTS );
+      }
+      if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_ACCOUNTS_SUMMARY ) ) ) {
+        fd_gui_printf_accounts_summary( gui );
+        GUI_PUBLISH( gui, FD_GUI_TOPIC_ACCOUNTS_SUMMARY );
+      }
       gui->summary.accounts_stats_have_reference = 1;
     }
 
@@ -1896,8 +1997,10 @@ fd_gui_poll( fd_gui_t * gui, long now ) {
       fd_gui_run_boot_progress( gui, now );
       if( FD_UNLIKELY( memcmp( &gui->summary.boot_progress, &gui->summary.prev_boot_progress, sizeof(fd_gui_boot_progress_t) ) ) ) {
         gui->summary.prev_boot_progress = gui->summary.boot_progress;
-        fd_gui_printf_boot_progress( gui );
-        fd_http_server_ws_broadcast( gui->http );
+        if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SUMMARY ) ) ) {
+          fd_gui_printf_boot_progress( gui );
+          GUI_PUBLISH( gui, FD_GUI_TOPIC_SUMMARY );
+        }
       }
     }
 
@@ -1907,17 +2010,23 @@ fd_gui_poll( fd_gui_t * gui, long now ) {
       int cur_state = (int)bundle_metrics[ MIDX( GAUGE, BUNDLE, CONN_STATE ) ];
       if( FD_UNLIKELY( cur_state != gui->block_engine.status ) ) {
         gui->block_engine.status = cur_state;
-        fd_gui_printf_block_engine( gui );
-        fd_http_server_ws_broadcast( gui->http );
+        if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SUMMARY ) ) ) {
+          fd_gui_printf_block_engine( gui );
+          GUI_PUBLISH( gui, FD_GUI_TOPIC_SUMMARY );
+        }
       }
     }
 
-    fd_gui_printf_health( gui );
-    fd_http_server_ws_broadcast( gui->http );
+    if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SUMMARY ) ) ) {
+      fd_gui_printf_health( gui );
+      GUI_PUBLISH( gui, FD_GUI_TOPIC_SUMMARY );
+    }
 
     if( FD_UNLIKELY( gui->epoch.missed_vote_history_dirty!=ULONG_MAX ) ) {
-      fd_gui_printf_missed_vote_history( gui, gui->epoch.missed_vote_history_dirty );
-      fd_http_server_ws_broadcast( gui->http );
+      if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SLOT ) ) ) {
+        fd_gui_printf_missed_vote_history( gui, gui->epoch.missed_vote_history_dirty );
+        GUI_PUBLISH( gui, FD_GUI_TOPIC_SLOT );
+      }
       gui->epoch.missed_vote_history_dirty = ULONG_MAX;
     }
 
@@ -1927,9 +2036,10 @@ fd_gui_poll( fd_gui_t * gui, long now ) {
 
   if( FD_LIKELY( now>gui->next_sample_50millis ) ) {
     fd_gui_shred_flush( gui, now );
-    if( FD_LIKELY( !fd_gui_shred_window_is_empty( gui, gui->shreds.broadcast_watermark_ns, now-1L ) ) ) {
+    if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SHREDS ) ) &&
+        FD_LIKELY( !fd_gui_shred_window_is_empty( gui, gui->shreds.broadcast_watermark_ns, now-1L ) ) ) {
       fd_gui_printf_shred_updates( gui, gui->shreds.broadcast_watermark_ns, now-1L );
-      fd_http_server_ws_broadcast( gui->http );
+      GUI_PUBLISH( gui, FD_GUI_TOPIC_SHREDS );
     }
     gui->shreds.broadcast_watermark_ns = now;
 
@@ -1941,8 +2051,10 @@ fd_gui_poll( fd_gui_t * gui, long now ) {
     if( FD_LIKELY( gui->summary.slot_caught_up!=ULONG_MAX ) ) fd_gui_sample_repair_slot( gui, now );
 
     if( FD_UNLIKELY( gui->snapsv.pending_cnt ) ) {
-      fd_gui_printf_snapshot_transfers( gui );
-      fd_http_server_ws_broadcast( gui->http );
+      if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SNAPSHOT_SERVER ) ) ) {
+        fd_gui_printf_snapshot_transfers( gui );
+        GUI_PUBLISH( gui, FD_GUI_TOPIC_SNAPSHOT_SERVER );
+      }
       gui->snapsv.pending_cnt = 0UL;
     }
 
@@ -1953,11 +2065,18 @@ fd_gui_poll( fd_gui_t * gui, long now ) {
   if( FD_LIKELY( now>gui->next_sample_40millis ) ) {
     fd_gui_tile_timers_snap( gui, now );
 
-    fd_gui_printf_live_tile_timers( gui );
-    fd_http_server_ws_broadcast( gui->http );
+    if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SUMMARY ) ) ) {
+      fd_gui_printf_server_time_nanos( gui, now );
+      GUI_PUBLISH( gui, FD_GUI_TOPIC_SUMMARY );
+    }
 
-    fd_gui_printf_live_tile_metrics( gui );
-    fd_http_server_ws_broadcast( gui->http );
+    if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_OVERVIEW ) ) ) {
+      fd_gui_printf_live_tile_timers( gui );
+      GUI_PUBLISH( gui, FD_GUI_TOPIC_OVERVIEW );
+
+      fd_gui_printf_live_tile_metrics( gui );
+      GUI_PUBLISH( gui, FD_GUI_TOPIC_OVERVIEW );
+    }
 
     if( FD_LIKELY( gui->leader_begin_slot>gui->leader_end_slot ) ) {
       for( ulong i=0UL; i<gui->tile_cnt; i++ ) {
@@ -1980,9 +2099,6 @@ fd_gui_poll( fd_gui_t * gui, long now ) {
 
   if( FD_LIKELY( now>gui->next_sample_10millis ) ) {
     if( FD_UNLIKELY( gui->leader_begin_slot>gui->leader_end_slot ) ) fd_gui_scheduler_counts_snap( gui, now );
-
-    fd_gui_printf_server_time_nanos( gui, now );
-    fd_http_server_ws_broadcast( gui->http );
 
     /* Lazy eviction must outpace ingest: ~1 ms of batches per tick */
     long evict_end = fd_tickcount() + (long)( 1e6*gui->tick_per_ns );
@@ -2300,10 +2416,8 @@ fd_gui_ws_send_epochs( fd_gui_t * gui,
   if( FD_UNLIKELY( gui->epoch.current_epoch==ULONG_MAX ) ) return;
   for( ulong e=gui->epoch.current_epoch; e<=gui->epoch.current_epoch+1UL; e++ ) {
     if( FD_LIKELY( fd_gui_epoch( gui, e ) ) ) {
-      fd_gui_printf_skip_rate( gui, e );
-      FD_TEST( !fd_http_server_ws_send( gui->http, ws_conn_id ) );
       fd_gui_printf_epoch( gui, e );
-      FD_TEST( !fd_http_server_ws_send( gui->http, ws_conn_id ) );
+      if( FD_UNLIKELY( fd_http_server_ws_send( gui->http, ws_conn_id ) ) ) return;
     }
   }
 }
@@ -2475,8 +2589,10 @@ fd_gui_update_boot_epoch_duration( fd_gui_t * gui ) {
 
   if( FD_UNLIKELY( prev!=gui->summary.boot_progress.boot_target_slot_duration_nanos ) ) {
     gui->summary.prev_boot_progress = gui->summary.boot_progress;
-    fd_gui_printf_boot_progress( gui );
-    fd_http_server_ws_broadcast( gui->http );
+    if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SUMMARY ) ) ) {
+      fd_gui_printf_boot_progress( gui );
+      GUI_PUBLISH( gui, FD_GUI_TOPIC_SUMMARY );
+    }
   }
 }
 
@@ -2560,8 +2676,14 @@ fd_gui_handle_epoch_info( fd_gui_t *                  gui,
 
   fd_gui_update_boot_epoch_duration( gui );
 
-  fd_gui_printf_epoch( gui, epoch_info->epoch );
-  fd_http_server_ws_broadcast( gui->http );
+  if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_EPOCH ) ) ) {
+    fd_gui_printf_epoch( gui, epoch_info->epoch );
+    GUI_PUBLISH( gui, FD_GUI_TOPIC_EPOCH );
+  }
+  if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_EPOCH_SUMMARY ) ) ) {
+    fd_gui_printf_epoch_summary( gui, epoch_info->epoch );
+    GUI_PUBLISH( gui, FD_GUI_TOPIC_EPOCH_SUMMARY );
+  }
 }
 
 void
@@ -2583,8 +2705,10 @@ fd_gui_handle_shred( fd_gui_t * gui,
   if( FD_UNLIKELY( !was_sent && is_turbine && slot!=gui->summary.slot_turbine ) ) {
     gui->summary.slot_turbine = slot;
 
-    fd_gui_printf_turbine_slot( gui );
-    fd_http_server_ws_broadcast( gui->http );
+    if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SUMMARY ) ) ) {
+      fd_gui_printf_turbine_slot( gui );
+      GUI_PUBLISH( gui, FD_GUI_TOPIC_SUMMARY );
+    }
 
     gui->turbine_slots[ slot % FD_GUI_TURBINE_RECV_TIMESTAMPS ].slot = slot;
     gui->turbine_slots[ slot % FD_GUI_TURBINE_RECV_TIMESTAMPS ].timestamp = tsorig;
@@ -2604,8 +2728,10 @@ fd_gui_handle_shred( fd_gui_t * gui,
 
     if( FD_LIKELY( slot_cnt>0 ) ) {
       gui->summary.estimated_slot_duration_nanos = (ulong)(duration_sum / slot_cnt);
-      fd_gui_printf_estimated_slot_duration_nanos( gui );
-      fd_http_server_ws_broadcast( gui->http );
+      if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SUMMARY ) ) ) {
+        fd_gui_printf_estimated_slot_duration_nanos( gui );
+        GUI_PUBLISH( gui, FD_GUI_TOPIC_SUMMARY );
+      }
     }
 
     if( FD_UNLIKELY( gui->summary.slot_caught_up==ULONG_MAX ) ) fd_gui_try_insert_run_length_slot( gui->summary.catch_up_turbine, FD_GUI_TURBINE_CATCH_UP_HISTORY_SZ, &gui->summary.catch_up_turbine_sz, slot );
@@ -2710,8 +2836,10 @@ fd_gui_handle_root_advanced( fd_gui_t * gui,
      slots still queued on other inputs (which are polled independently
      of replay_out) are not dropped. */
   fd_gui_event_closed_slot_wmark_advance( gui, fd_ulong_sat_sub( _slot, 1UL ) );
-  fd_gui_printf_root_slot( gui );
-  fd_http_server_ws_broadcast( gui->http );
+  if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SUMMARY ) ) ) {
+    fd_gui_printf_root_slot( gui );
+    GUI_PUBLISH( gui, FD_GUI_TOPIC_SUMMARY );
+  }
 
   for( ulong cslot=_slot, cbank_seq=bank_seq; ; ) {
     fd_gui_slot_t * c = fd_gui_slot_get( gui, cslot, cbank_seq );
@@ -2724,8 +2852,10 @@ fd_gui_handle_root_advanced( fd_gui_t * gui,
       c->finalization_kind = FD_GUI_AG_FINAL_IMPLICIT;
     }
 
-    fd_gui_printf_slot( gui, cslot, c );
-    fd_http_server_ws_broadcast( gui->http );
+    if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SLOT ) ) ) {
+      fd_gui_printf_slot( gui, cslot, c );
+      GUI_PUBLISH( gui, FD_GUI_TOPIC_SLOT );
+    }
 
     fd_gui_epoch_t * epoch = fd_gui_get_epoch_by_slot( gui, cslot );
     if( FD_LIKELY( epoch ) ) {
@@ -2761,8 +2891,10 @@ fd_gui_handle_root_advanced( fd_gui_t * gui,
 
       fd_gui_slot_t const * skipped = fd_gui_slot_get_canon_safe( gui, s );
       if( FD_UNLIKELY( skipped->skip!=FD_GUI_SKIP_STATUS_FINALIZED ) ) continue;
-      fd_gui_printf_slot( gui, s, skipped );
-      fd_http_server_ws_broadcast( gui->http );
+      if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SLOT ) ) ) {
+        fd_gui_printf_slot( gui, s, skipped );
+        GUI_PUBLISH( gui, FD_GUI_TOPIC_SLOT );
+      }
     }
 
     fd_gui_timeline_root_block( gui, &cc, prev_rooted, now );
@@ -2831,8 +2963,10 @@ fd_gui_ag_slot_publish( fd_gui_t *               gui,
   slot->level             = level;
 
   fd_gui_slot_t * canon = fd_gui_slot_get_canon( gui, ent->slot );
-  fd_gui_printf_slot( gui, ent->slot, fd_ptr_if( !!canon, canon, slot ) );
-  fd_http_server_ws_broadcast( gui->http );
+  if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SLOT ) ) ) {
+    fd_gui_printf_slot( gui, ent->slot, fd_ptr_if( !!canon, canon, slot ) );
+    GUI_PUBLISH( gui, FD_GUI_TOPIC_SLOT );
+  }
 }
 
 static void
@@ -2841,8 +2975,10 @@ fd_gui_ag_update_notarized_slot( fd_gui_t * gui,
   if( FD_LIKELY( gui->summary.slot_notarized!=ULONG_MAX && slot<=gui->summary.slot_notarized ) ) return;
 
   gui->summary.slot_notarized = slot;
-  fd_gui_printf_notarized_slot( gui );
-  fd_http_server_ws_broadcast( gui->http );
+  if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SUMMARY ) ) ) {
+    fd_gui_printf_notarized_slot( gui );
+    GUI_PUBLISH( gui, FD_GUI_TOPIC_SUMMARY );
+  }
 }
 
 void
@@ -2891,8 +3027,10 @@ fd_gui_handle_ag_finalized( fd_gui_t *        gui,
 
   if( FD_LIKELY( gui->summary.slot_finalized==ULONG_MAX || slot>gui->summary.slot_finalized ) ) {
     gui->summary.slot_finalized = slot;
-    fd_gui_printf_finalized_slot( gui );
-    fd_http_server_ws_broadcast( gui->http );
+    if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SUMMARY ) ) ) {
+      fd_gui_printf_finalized_slot( gui );
+      GUI_PUBLISH( gui, FD_GUI_TOPIC_SUMMARY );
+    }
   }
 }
 
@@ -2904,8 +3042,10 @@ fd_gui_handle_ag_skip_cert( fd_gui_t * gui,
   if( FD_LIKELY( ent->skip>=FD_GUI_SKIP_STATUS_NOTARIZED ) ) return;
   ent->skip = FD_GUI_SKIP_STATUS_NOTARIZED;
 
-  fd_gui_printf_slot( gui, slot, fd_gui_slot_get_canon_safe( gui, slot ) );
-  fd_http_server_ws_broadcast( gui->http );
+  if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SLOT ) ) ) {
+    fd_gui_printf_slot( gui, slot, fd_gui_slot_get_canon_safe( gui, slot ) );
+    GUI_PUBLISH( gui, FD_GUI_TOPIC_SLOT );
+  }
   fd_gui_ag_update_notarized_slot( gui, slot );
 }
 
@@ -2915,8 +3055,10 @@ fd_gui_handle_ag_leader( fd_gui_t * gui,
   if( FD_UNLIKELY( gui->summary.slot_reset==parent_slot ) ) return;
 
   gui->summary.slot_reset = parent_slot;
-  fd_gui_printf_reset_slot( gui );
-  fd_http_server_ws_broadcast( gui->http );
+  if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SUMMARY ) ) ) {
+    fd_gui_printf_reset_slot( gui );
+    GUI_PUBLISH( gui, FD_GUI_TOPIC_SUMMARY );
+  }
 }
 
 int
@@ -2957,8 +3099,10 @@ fd_gui_handle_ag_reward( fd_gui_t * gui,
     if( FD_UNLIKELY( epoch_changed ) ) {
       fd_gui_slot_t const * skipped = fd_gui_slot_get_canon_safe( gui, slot );
       if( FD_LIKELY( skipped->skip==FD_GUI_SKIP_STATUS_FINALIZED || fd_gui_ag_slot_is_skip_notarized( gui, slot ) ) ) {
-        fd_gui_printf_slot( gui, slot, skipped );
-        fd_http_server_ws_broadcast( gui->http );
+        if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SLOT ) ) ) {
+          fd_gui_printf_slot( gui, slot, skipped );
+          GUI_PUBLISH( gui, FD_GUI_TOPIC_SLOT );
+        }
       }
     }
     return;
@@ -2968,8 +3112,10 @@ fd_gui_handle_ag_reward( fd_gui_t * gui,
   rec->vote_rewarded = vote_rewarded;
   fd_gui_slot_set_voter_state( rec, is_voter );
   if( FD_UNLIKELY( !changed ) ) return;
-  fd_gui_printf_slot( gui, slot, rec );
-  fd_http_server_ws_broadcast( gui->http );
+  if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SLOT ) ) ) {
+    fd_gui_printf_slot( gui, slot, rec );
+    GUI_PUBLISH( gui, FD_GUI_TOPIC_SLOT );
+  }
 }
 
 void
@@ -2981,8 +3127,10 @@ fd_gui_handle_genesis_hash( fd_gui_t *        gui,
 
   if( FD_LIKELY( strcmp( gui->summary.cluster, cluster_name ) ) ) {
     gui->summary.cluster = fd_genesis_cluster_name(cluster);
-    fd_gui_printf_cluster( gui );
-    fd_http_server_ws_broadcast( gui->http );
+    if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SUMMARY ) ) ) {
+      fd_gui_printf_cluster( gui );
+      GUI_PUBLISH( gui, FD_GUI_TOPIC_SUMMARY );
+    }
   }
 }
 
@@ -3002,8 +3150,10 @@ fd_gui_handle_block_engine_update( fd_gui_t *                              gui,
   fd_memcpy( gui->block_engine.url,     update->url,     url_len+1UL );
   fd_memcpy( gui->block_engine.ip_cstr, update->ip_cstr, ip_cstr_len+1UL );
 
-  fd_gui_printf_block_engine( gui );
-  fd_http_server_ws_broadcast( gui->http );
+  if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SUMMARY ) ) ) {
+    fd_gui_printf_block_engine( gui );
+    GUI_PUBLISH( gui, FD_GUI_TOPIC_SUMMARY );
+  }
 }
 
 void
@@ -3087,8 +3237,10 @@ fd_gui_broadcast_skip_rate( fd_gui_t * gui,
   gui->summary.skip_rate[ slot ].skipped = rec->my_skipped_slots;
   gui->summary.skip_rate[ slot ].total   = rec->my_total_slots;
 
-  fd_gui_printf_skip_rate( gui, epoch );
-  fd_http_server_ws_broadcast( gui->http );
+  if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_EPOCH_SUMMARY ) ) ) {
+    fd_gui_printf_skip_rate( gui, epoch );
+    GUI_PUBLISH( gui, FD_GUI_TOPIC_EPOCH_SUMMARY );
+  }
 }
 
 /* Returns 1 if the frontier was updated, and 0 otherwise. */
@@ -3114,8 +3266,10 @@ handle_tower_slot( fd_gui_t * gui, ulong reset_slot, ulong reset_bank_seq, long 
   gui->summary.slot_tower          = reset_slot;
   gui->summary.slot_tower_bank_seq = reset_bank_seq;
 
-  fd_gui_printf_completed_slot( gui );
-  fd_http_server_ws_broadcast( gui->http );
+  if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SUMMARY ) ) ) {
+    fd_gui_printf_completed_slot( gui );
+    GUI_PUBLISH( gui, FD_GUI_TOPIC_SUMMARY );
+  }
 
   /* ensure a history exists */
   if( FD_UNLIKELY( prev_reset_slot==ULONG_MAX || gui->summary.slot_rooted==ULONG_MAX ) ) return 1;
@@ -3141,8 +3295,10 @@ handle_tower_slot( fd_gui_t * gui, ulong reset_slot, ulong reset_bank_seq, long 
 
     /* Publish new/changed slots */
     if( FD_LIKELY( skipped_old!=skipped_new || slot>prev_reset_slot || obank!=nbank ) ) {
-      fd_gui_printf_slot( gui, slot, fd_gui_slot_get_canon_safe( gui, slot ) );
-      fd_http_server_ws_broadcast( gui->http );
+      if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SLOT ) ) ) {
+        fd_gui_printf_slot( gui, slot, fd_gui_slot_get_canon_safe( gui, slot ) );
+        GUI_PUBLISH( gui, FD_GUI_TOPIC_SLOT );
+      }
     }
 
     /* Persist skip status */
@@ -3163,8 +3319,10 @@ set_vote_state( fd_gui_t * gui,
                 int        vote_state ) {
   if( FD_UNLIKELY( gui->summary.vote_state!=vote_state ) ) {
     gui->summary.vote_state = vote_state;
-    fd_gui_printf_vote_state( gui );
-    fd_http_server_ws_broadcast( gui->http );
+    if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SUMMARY ) ) ) {
+      fd_gui_printf_vote_state( gui );
+      GUI_PUBLISH( gui, FD_GUI_TOPIC_SUMMARY );
+    }
   }
 }
 
@@ -3176,15 +3334,19 @@ fd_gui_handle_replay_update( fd_gui_t *                         gui,
 
   if( FD_LIKELY( gui->summary.slot_storage!=slot_completed->storage_slot ) ) {
     gui->summary.slot_storage = slot_completed->storage_slot;
-    fd_gui_printf_storage_slot( gui );
-    fd_http_server_ws_broadcast( gui->http );
+    if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SUMMARY ) ) ) {
+      fd_gui_printf_storage_slot( gui );
+      GUI_PUBLISH( gui, FD_GUI_TOPIC_SUMMARY );
+    }
   }
 
   if( FD_UNLIKELY( slot_completed->identity_balance!=ULONG_MAX && gui->summary.identity_account_balance!=slot_completed->identity_balance ) ) {
     gui->summary.identity_account_balance = slot_completed->identity_balance;
 
-    fd_gui_printf_identity_balance( gui );
-    fd_http_server_ws_broadcast( gui->http );
+    if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SUMMARY ) ) ) {
+      fd_gui_printf_identity_balance( gui );
+      GUI_PUBLISH( gui, FD_GUI_TOPIC_SUMMARY );
+    }
   }
 
   if( FD_UNLIKELY( gui->summary.boot_progress.catching_up_first_replay_slot==ULONG_MAX ) ) {
@@ -3271,14 +3433,18 @@ fd_gui_handle_replay_update( fd_gui_t *                         gui,
   if( FD_UNLIKELY( gui->summary.slot_caught_up==ULONG_MAX && slot_turbine_hist_full && gui->summary.slots_max_turbine[ 0 ].slot < (slot_completed->slot + 3UL) ) ) {
     gui->summary.slot_caught_up = slot_completed->slot + 4UL;
 
-    fd_gui_printf_slot_caught_up( gui );
-    fd_http_server_ws_broadcast( gui->http );
+    if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SUMMARY ) ) ) {
+      fd_gui_printf_slot_caught_up( gui );
+      GUI_PUBLISH( gui, FD_GUI_TOPIC_SUMMARY );
+    }
   }
 
   if( FD_UNLIKELY( slot_completed->voted && slot_completed->slot>=FD_NUM_SLOTS_FOR_REWARD && ( gui->summary.slot_voted==ULONG_MAX || vote_slot>gui->summary.slot_voted ) ) ) {
     gui->summary.slot_voted = vote_slot;
-    fd_gui_printf_vote_slot( gui );
-    fd_http_server_ws_broadcast( gui->http );
+    if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SUMMARY ) ) ) {
+      fd_gui_printf_vote_slot( gui );
+      GUI_PUBLISH( gui, FD_GUI_TOPIC_SUMMARY );
+    }
   }
 
   /* Bind this bank only to certificates for the same block. */
@@ -3286,13 +3452,17 @@ fd_gui_handle_replay_update( fd_gui_t *                         gui,
 
   if( FD_UNLIKELY( slot_completed->vote_balance!=ULONG_MAX && gui->summary.vote_account_balance!=slot_completed->vote_balance ) ) {
     gui->summary.vote_account_balance = slot_completed->vote_balance;
-    fd_gui_printf_vote_balance( gui );
-    fd_http_server_ws_broadcast( gui->http );
+    if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SUMMARY ) ) ) {
+      fd_gui_printf_vote_balance( gui );
+      GUI_PUBLISH( gui, FD_GUI_TOPIC_SUMMARY );
+    }
   }
   if( FD_UNLIKELY( slot_completed->vote_commission!=USHORT_MAX && gui->summary.vote_commission!=slot_completed->vote_commission ) ) {
     gui->summary.vote_commission = slot_completed->vote_commission;
-    fd_gui_printf_vote_commission( gui );
-    fd_http_server_ws_broadcast( gui->http );
+    if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SUMMARY ) ) ) {
+      fd_gui_printf_vote_commission( gui );
+      GUI_PUBLISH( gui, FD_GUI_TOPIC_SUMMARY );
+    }
   }
 
   if( FD_LIKELY( slot_completed->slot>=FD_NUM_SLOTS_FOR_REWARD ) ) {
@@ -3314,8 +3484,10 @@ fd_gui_handle_replay_update( fd_gui_t *                         gui,
 
   if( FD_UNLIKELY( frontier_updated && gui->summary.slot_estimated!=slot_completed->slot ) ) {
     gui->summary.slot_estimated = slot_completed->slot;
-    fd_gui_printf_estimated_slot( gui );
-    fd_http_server_ws_broadcast( gui->http );
+    if( FD_UNLIKELY( GUI_HAS_SUBS( gui, FD_GUI_TOPIC_SUMMARY ) ) ) {
+      fd_gui_printf_estimated_slot( gui );
+      GUI_PUBLISH( gui, FD_GUI_TOPIC_SUMMARY );
+    }
   }
 }
 

@@ -495,6 +495,20 @@ fd_http_server_ws_send( fd_http_server_t * http,
 int
 fd_http_server_ws_broadcast( fd_http_server_t * http );
 
+/* Multicast the contents of the staging buffer as a WebSocket message
+   to every connected client whose bit is set in conn_mask (bit
+   (i & 63) of conn_mask[ i >> 6 ] corresponds to ws_conn_id == i, up
+   to min( max_ws_connection_cnt, conn_mask_word_cnt * 64 )).  The
+   staging buffer is then cleared.  Returns -1 on failure if the ring
+   buffer is in an error state or the frame is oversized, and then
+   clears the error state.  Compresses the staged payload at most once
+   if at least one targeted open connection negotiates compression. */
+
+int
+fd_http_server_ws_multicast( fd_http_server_t * http,
+                             ulong const *      conn_mask,
+                             ulong              conn_mask_word_cnt );
+
 /* fd_http_server_epoll_poll drives the server forward: a non-blocking
    epoll_wait on the registered set, servicing only ready connections.
    conn_max limits the number of fds serviced per call (clamped to

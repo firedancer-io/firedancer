@@ -47,6 +47,7 @@ struct ws_msg_state {
   ulong last_len;              /* Payload length of the most recent message */
   uchar last_msg[ WS_MSG_MAX ]; /* Payload of the most recent message */
   int   open;                  /* Set once ws_open has fired */
+  ulong open_conn_id;
   ulong close_cnt;
 };
 
@@ -64,9 +65,9 @@ request_upgrade( fd_http_server_request_t const * request ) {
 static void
 ws_open_capture( ulong  ws_conn_id,
                  void * ctx ) {
-  (void)ws_conn_id;
   ws_msg_state_t * state = (ws_msg_state_t *)ctx;
-  state->open = 1;
+  state->open         = 1;
+  state->open_conn_id = ws_conn_id;
 }
 
 static void
@@ -1764,6 +1765,98 @@ test_close_in_request_callback( void ) {
   free( scratch );
 }
 
+static void
+test_ws_multicast( void ) {
+  FD_LOG_NOTICE(( "Testing WebSocket multicast" ));
+
+  fd_http_server_params_t params = ws_test_params();
+  params.max_connection_cnt    = 4UL;
+  params.max_ws_connection_cnt = 4UL;
+
+  ws_msg_state_t state = {0};
+  fd_http_server_callbacks_t callbacks = {
+    .request    = request_upgrade,
+    .close      = NULL,
+    .ws_open    = ws_open_capture,
+    .ws_close   = ws_close_capture,
+    .ws_message = ws_message_capture,
+  };
+
+  ulong footprint = fd_ulong_align_up( fd_http_server_footprint( params ), 128UL );
+  uchar * scratch = aligned_alloc( 128UL, footprint );
+  FD_TEST( scratch );
+  fd_http_server_t * http = fd_http_server_join( fd_http_server_new( scratch, params, callbacks, &state ) );
+  FD_TEST( http );
+  FD_TEST( fd_http_server_listen( http, new_epoll(), 0U, 0U ) );
+
+  struct sockaddr_in server_addr = {0};
+  socklen_t server_addr_sz = sizeof( server_addr );
+  FD_TEST( !getsockname( fd_http_server_fd( http ), fd_type_pun( &server_addr ), &server_addr_sz ) );
+  struct sockaddr_in connect_addr = {
+    .sin_family      = AF_INET,
+    .sin_port        = server_addr.sin_port,
+    .sin_addr.s_addr = htonl( INADDR_LOOPBACK ),
+  };
+
+  int fds[ 2 ];
+  ulong conn_ids[ 2 ];
+  for( ulong i=0UL; i<2UL; i++ ) {
+    fds[ i ] = socket( AF_INET, SOCK_STREAM, 0 );
+    FD_TEST( fds[ i ]>=0 );
+    int one = 1;
+    FD_TEST( !setsockopt( fds[ i ], IPPROTO_TCP, TCP_NODELAY, &one, sizeof( one ) ) );
+    FD_TEST( !connect( fds[ i ], fd_type_pun( &connect_addr ), sizeof( connect_addr ) ) );
+    state.open = 0;
+    ws_connect( http, fds[ i ], &state );
+    conn_ids[ i ] = state.open_conn_id;
+  }
+  FD_TEST( conn_ids[ 0 ]!=conn_ids[ 1 ] );
+
+  /* Empty mask drops staged message cleanly */
+  ulong mask = 0UL;
+  fd_http_server_memcpy( http, (uchar const *)"drop", 4UL );
+  fd_http_server_ws_multicast( http, &mask, 1UL );
+  FD_TEST( http->stage_len==0UL );
+
+  /* Send to conn 0 only */
+  mask = 1UL << conn_ids[ 0 ];
+  fd_http_server_memcpy( http, (uchar const *)"only0", 5UL );
+  fd_http_server_ws_multicast( http, &mask, 1UL );
+
+  /* Send to conn 1 only */
+  mask = 1UL << conn_ids[ 1 ];
+  fd_http_server_memcpy( http, (uchar const *)"only1", 5UL );
+  fd_http_server_ws_multicast( http, &mask, 1UL );
+
+  /* Send to both */
+  mask = (1UL << conn_ids[ 0 ]) | (1UL << conn_ids[ 1 ]);
+  fd_http_server_memcpy( http, (uchar const *)"both!", 5UL );
+  fd_http_server_ws_multicast( http, &mask, 1UL );
+
+  for( ulong i=0UL; i<50UL; i++ ) poll_1ms( http );
+
+  char const * want0[ 2 ] = { "only0", "both!" };
+  char const * want1[ 2 ] = { "only1", "both!" };
+  for( ulong j=0UL; j<2UL; j++ ) {
+    uchar hdr[ 2 ], got[ 8 ];
+    recv_exact( fds[ 0 ], hdr, 2UL );
+    FD_TEST( hdr[ 0 ]==0x81 && hdr[ 1 ]==5 );
+    recv_exact( fds[ 0 ], got, 5UL );
+    FD_TEST( !memcmp( got, want0[ j ], 5UL ) );
+
+    recv_exact( fds[ 1 ], hdr, 2UL );
+    FD_TEST( hdr[ 0 ]==0x81 && hdr[ 1 ]==5 );
+    recv_exact( fds[ 1 ], got, 5UL );
+    FD_TEST( !memcmp( got, want1[ j ], 5UL ) );
+  }
+
+  close( fds[ 0 ] );
+  close( fds[ 1 ] );
+  close( fd_http_server_fd( http ) );
+  fd_http_server_delete( fd_http_server_leave( http ) );
+  free( scratch );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -1792,6 +1885,7 @@ main( int     argc,
   test_ws_fragmented_split();
   test_ws_fragmented_interleaved_control();
   test_ws_ping_during_pong();
+  test_ws_multicast();
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

@@ -1,3 +1,4 @@
+import argparse
 import asyncio
 import websockets
 import time
@@ -5,16 +6,40 @@ import json
 from collections import defaultdict
 import zstandard as zstd
 
-async def measure_bandwidth(uri):
+ALL_TOPICS = [
+    "summary",
+    "epoch_summary",
+    "peer_stats",
+    "accounts_summary",
+    "accounts",
+    "overview",
+    "shreds",
+    "slot",
+    "gossip_stats",
+    "gossip_traffic",
+    "gossip_raw",
+    "startup",
+    "epoch",
+    "peers",
+    "snapshot_server",
+]
+
+async def measure_bandwidth(uri, topics):
     dcmp = zstd.ZstdDecompressor()
     async with websockets.connect(uri, max_size=1_000_000_000, subprotocols=['compress-zstd']) as websocket:
+        await websocket.send(json.dumps({
+            "id": 1,
+            "topic": "subscribe",
+            "key": "set",
+            "params": {"topics": topics},
+        }))
         start_time = time.time()
         total_bytes_by_group = defaultdict(int)
         overall_total_bytes = 0
 
         while True:
             frame = await websocket.recv()
-            if(isinstance(frame, bytes)):
+            if isinstance(frame, bytes):
                 frame_sz = len(frame)
                 data = json.loads(dcmp.stream_reader(frame).readall())
             else:
@@ -34,13 +59,11 @@ async def measure_bandwidth(uri):
                     if bandwidth_mbps >= 0.001:
                         bandwidths.append((group, bandwidth_mbps))
 
-                # Sort by bandwidth in descending order
                 bandwidths.sort(key=lambda x: x[1], reverse=True)
 
                 for group, bandwidth_mbps in bandwidths:
                     print(f"Incoming bandwidth for {str(group):50}: {bandwidth_mbps:6.2f} Mbps")
 
-                # Calculate and print the overall total bandwidth
                 overall_bandwidth_mbps = (overall_total_bytes * 8) / (elapsed_time * 1_000_000)
                 print(f"Total incoming bandwidth: {overall_bandwidth_mbps:.2f} Mbps")
 
@@ -48,4 +71,10 @@ async def measure_bandwidth(uri):
                 total_bytes_by_group.clear()
                 overall_total_bytes = 0
 
-asyncio.get_event_loop().run_until_complete(measure_bandwidth('ws://localhost:80/websocket'))
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--uri', default='ws://localhost:80/websocket')
+    parser.add_argument('--topics', default=','.join(ALL_TOPICS), help='Comma-separated list of topics to subscribe to')
+    args = parser.parse_args()
+    topics = [t.strip() for t in args.topics.split(',') if t.strip()]
+    asyncio.run(measure_bandwidth(args.uri, topics))

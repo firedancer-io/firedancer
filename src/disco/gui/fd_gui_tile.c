@@ -22,8 +22,11 @@
 #include "../../disco/keyguard/fd_keyload.h"
 #include "../../disco/keyguard/fd_keyswitch.h"
 #include "../../disco/gui/fd_gui.h"
+#include "../../disco/gui/fd_gui_printf.h"
+#include "../../disco/gui/fd_gui_subs.h"
 #include "../../disco/gui/fd_gui_store.h"
 #include "../../disco/gui/fd_gui_hist.h"
+#include "../../ballet/json/fd_jtok.h"
 #include "../../discof/replay/fd_execrp.h"
 #include "../../disco/metrics/fd_metrics.h"
 #include "../../disco/net/fd_net_tile.h"
@@ -182,6 +185,7 @@ typedef struct {
   fd_gui_t * gui;
   fd_gui_store_t * db;
   fd_gui_peers_ctx_t * peers;
+  fd_gui_subs_t * subs;
 
   long last_ws_upgrade_nanos;
 
@@ -243,6 +247,7 @@ scratch_align( void ) {
   a = fd_ulong_max( a, fd_http_server_align() );
   a = fd_ulong_max( a, fd_gui_peers_align() );
   a = fd_ulong_max( a, fd_gui_align() );
+  a = fd_ulong_max( a, fd_gui_subs_align() );
   return a;
 }
 
@@ -269,6 +274,7 @@ scratch_footprint( fd_topo_tile_t const * tile ) {
   l = FD_LAYOUT_APPEND( l, fd_gui_peers_align(),    fd_gui_peers_footprint( http_param.max_ws_connection_cnt ) );
   l = FD_LAYOUT_APPEND( l, fd_gui_align(),          fd_gui_footprint( tile->gui.tile_cnt, tile->gui.max_live_slots, tile->gui.max_txn_per_slot ) );
   l = FD_LAYOUT_APPEND( l, fd_gui_store_align(),    store_fp );
+  l = FD_LAYOUT_APPEND( l, fd_gui_subs_align(),     fd_gui_subs_footprint( http_param.max_ws_connection_cnt ) );
   l = FD_LAYOUT_APPEND( l, alignof( int ),          http_param.max_ws_connection_cnt*sizeof( int ) );
   return FD_LAYOUT_FINI( l, scratch_align() );
 }
@@ -281,6 +287,7 @@ during_housekeeping( fd_gui_ctx_t * ctx ) {
 
   if( FD_UNLIKELY( fd_keyswitch_state_query( ctx->keyswitch )==FD_KEYSWITCH_STATE_SWITCH_PENDING ) ) {
     fd_gui_set_identity( ctx->gui, ctx->keyswitch->bytes );
+    fd_gui_peers_set_identity( ctx->peers, ctx->keyswitch->bytes );
     fd_keyswitch_state( ctx->keyswitch, FD_KEYSWITCH_STATE_COMPLETED );
   }
 }
@@ -877,12 +884,7 @@ gui_ws_open( ulong  conn_id,
              void * _ctx ) {
   fd_gui_ctx_t * ctx = (fd_gui_ctx_t *)_ctx;
 
-  /* Register epoch and peer state before any initial sends: staging or
-     sending can synchronously close conn_id, and gui_ws_close must see
-     the registered state to clean it up. */
   long now = fd_clock_tile_now( ctx->clock );
-  ctx->epoch_pending[ conn_id ] = 1;
-  ctx->epoch_pending_cnt++;
   fd_gui_peers_ws_open( ctx->peers, conn_id, now );
   fd_gui_ws_open( ctx->gui, conn_id, now );
 }
@@ -897,7 +899,99 @@ gui_ws_close( ulong  conn_id,
     ctx->epoch_pending[ conn_id ] = 0;
     ctx->epoch_pending_cnt--;
   }
+  fd_gui_subs_ws_close( ctx->subs, conn_id );
   fd_gui_peers_ws_close( ctx->peers, conn_id );
+}
+
+static int
+gui_ws_handle_sub( fd_gui_ctx_t * ctx,
+                   ulong          ws_conn_id,
+                   uchar const *  data,
+                   ulong          data_len ) {
+  ulong         id        = 0UL; int has_id = 0;
+  fd_jtok_str_t topic     = {0};
+  fd_jtok_str_t key       = {0};
+  char const *  params    = NULL;
+  ulong         params_sz = 0UL;
+
+  fd_jtok_t j[1]; fd_jtok_init( j, data, data_len );
+  fd_jtok_str_t member;
+  fd_jtok_obj_enter( j );
+  while( fd_jtok_obj_next( j, &member ) ) {
+    if(      fd_jtok_str_eq( &member, "id"     ) ) { fd_jtok_ulong( j, &id ); has_id = 1; }
+    else if( fd_jtok_str_eq( &member, "topic"  ) ) fd_jtok_str( j, &topic );
+    else if( fd_jtok_str_eq( &member, "key"    ) ) fd_jtok_str( j, &key );
+    else if( fd_jtok_str_eq( &member, "params" ) ) {
+      if( FD_UNLIKELY( fd_jtok_peek( j )!=FD_JTOK_OBJ ) ) return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
+      fd_jtok_raw( j, &params, &params_sz );
+    }
+  }
+  if( FD_UNLIKELY( fd_jtok_fini( j ) || !has_id || !topic.ptr || !key.ptr ) ) return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
+
+  if( FD_LIKELY( !fd_jtok_str_eq( &topic, "subscribe" ) || !fd_jtok_str_eq( &key, "set" ) ) ) {
+    return FD_HTTP_SERVER_CONNECTION_CLOSE_UNKNOWN_METHOD;
+  }
+  if( FD_UNLIKELY( !params ) ) return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
+
+  ulong desired_mask = 0UL;
+  int   has_topics   = 0;
+
+  fd_jtok_t jp[1]; fd_jtok_init( jp, params, params_sz );
+  fd_jtok_str_t pmem;
+  fd_jtok_obj_enter( jp );
+  while( fd_jtok_obj_next( jp, &pmem ) ) {
+    if( fd_jtok_str_eq( &pmem, "topics" ) ) {
+      has_topics = 1;
+      if( FD_UNLIKELY( fd_jtok_peek( jp )!=FD_JTOK_ARR ) ) return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
+      fd_jtok_arr_enter( jp );
+      while( fd_jtok_arr_next( jp ) ) {
+        fd_jtok_str_t tstr = {0};
+        fd_jtok_str( jp, &tstr );
+        if( FD_UNLIKELY( !tstr.ptr ) ) return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
+        char tbuf[ 32UL ];
+        long tlen = fd_jtok_str_decode( &tstr, tbuf, sizeof(tbuf) );
+        if( FD_UNLIKELY( tlen<=0L ) ) return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
+        ulong tid = fd_gui_topic_from_str( tbuf, (ulong)tlen );
+        if( FD_UNLIKELY( tid==ULONG_MAX ) ) return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
+        desired_mask |= (1UL << tid);
+      }
+    }
+  }
+  if( FD_UNLIKELY( fd_jtok_fini( jp ) || !has_topics ) ) return FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST;
+
+  ulong added_mask   = 0UL;
+  ulong removed_mask = 0UL;
+  fd_gui_subs_set( ctx->subs, ws_conn_id, desired_mask, &added_mask, &removed_mask );
+
+  for( ulong r = removed_mask; r; r &= r-1UL ) {
+    ulong tid = (ulong)fd_ulong_find_lsb( r );
+    if( tid==FD_GUI_TOPIC_EPOCH && ctx->epoch_pending[ ws_conn_id ] ) {
+      ctx->epoch_pending[ ws_conn_id ] = 0;
+      ctx->epoch_pending_cnt--;
+    }
+    fd_gui_peers_on_topic_unsubscribed( ctx->peers, ws_conn_id, tid );
+  }
+
+  fd_gui_printf_sub_set_response( ctx->gui_server, id, desired_mask );
+  if( FD_UNLIKELY( fd_http_server_ws_send( ctx->gui_server, ws_conn_id ) ) ) return 0;
+
+  long now = fd_clock_tile_now( ctx->clock );
+  for( ulong a = added_mask; a; a &= a-1UL ) {
+    ulong tid = (ulong)fd_ulong_find_lsb( a );
+    if( FD_UNLIKELY( !fd_gui_subs_is_subscribed( ctx->subs, ws_conn_id, tid ) ) ) break;
+    if( tid==FD_GUI_TOPIC_EPOCH ) {
+      if( FD_LIKELY( !ctx->epoch_pending[ ws_conn_id ] ) ) {
+        ctx->epoch_pending[ ws_conn_id ] = 1;
+        ctx->epoch_pending_cnt++;
+      }
+      continue;
+    }
+    fd_gui_send_topic_snapshot( ctx->gui, ws_conn_id, tid, now );
+    if( FD_UNLIKELY( !fd_gui_subs_is_subscribed( ctx->subs, ws_conn_id, tid ) ) ) break;
+    fd_gui_peers_send_topic_snapshot( ctx->peers, ws_conn_id, tid, now );
+  }
+
+  return 0;
 }
 
 static void
@@ -907,7 +1001,8 @@ gui_ws_message( ulong         ws_conn_id,
                 void *        _ctx ) {
   fd_gui_ctx_t * ctx = (fd_gui_ctx_t *)_ctx;
 
-  int reason = fd_gui_ws_message( ctx->gui, ws_conn_id, data, data_len );
+  int reason = gui_ws_handle_sub( ctx, ws_conn_id, data, data_len );
+  if( FD_LIKELY( reason==FD_HTTP_SERVER_CONNECTION_CLOSE_UNKNOWN_METHOD ) ) reason = fd_gui_ws_message( ctx->gui, ws_conn_id, data, data_len );
   if( FD_UNLIKELY( reason==FD_HTTP_SERVER_CONNECTION_CLOSE_UNKNOWN_METHOD ) ) reason = fd_gui_peers_ws_message( ctx->peers, ws_conn_id, data, data_len );
 
   if( FD_UNLIKELY( reason<0 ) ) fd_http_server_ws_close( ctx->gui_server, ws_conn_id, reason );
@@ -1006,9 +1101,10 @@ unprivileged_init( fd_topo_t const *      topo,
   FD_SCRATCH_ALLOC_INIT( l, scratch );
   fd_gui_ctx_t * ctx = FD_SCRATCH_ALLOC_APPEND( l, alignof( fd_gui_ctx_t ), sizeof( fd_gui_ctx_t )                                    );
                        FD_SCRATCH_ALLOC_APPEND( l, fd_http_server_align(),  fd_http_server_footprint( http_param )                    );
-  void * _peers      = FD_SCRATCH_ALLOC_APPEND( l, fd_gui_peers_align(),    fd_gui_peers_footprint( http_param.max_ws_connection_cnt) );
-  void * _gui        = FD_SCRATCH_ALLOC_APPEND( l, fd_gui_align(),          fd_gui_footprint( tile->gui.tile_cnt, tile->gui.max_live_slots, tile->gui.max_txn_per_slot ) );
-                       FD_SCRATCH_ALLOC_APPEND( l, fd_gui_store_align(),       fd_gui_hist_store_footprint( tile->gui.db_size_gib<<30, tile->gui.tile_cnt ) );
+  void * _peers        = FD_SCRATCH_ALLOC_APPEND( l, fd_gui_peers_align(),    fd_gui_peers_footprint( http_param.max_ws_connection_cnt) );
+  void * _gui          = FD_SCRATCH_ALLOC_APPEND( l, fd_gui_align(),          fd_gui_footprint( tile->gui.tile_cnt, tile->gui.max_live_slots, tile->gui.max_txn_per_slot ) );
+                         FD_SCRATCH_ALLOC_APPEND( l, fd_gui_store_align(),    fd_gui_hist_store_footprint( tile->gui.db_size_gib<<30, tile->gui.tile_cnt ) );
+  void * _subs         = FD_SCRATCH_ALLOC_APPEND( l, fd_gui_subs_align(),     fd_gui_subs_footprint( http_param.max_ws_connection_cnt ) );
   int * _epoch_pending = FD_SCRATCH_ALLOC_APPEND( l, alignof( int ),          http_param.max_ws_connection_cnt*sizeof( int ) );
 
   fd_http_static_file_t const * index_html = index_html_etag_init( ctx );
@@ -1076,6 +1172,12 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->gui   = fd_gui_join( fd_gui_new( _gui, ctx->gui_server, fd_version_cstr, tile->gui.cluster, ctx->identity_key, ctx->has_vote_key, ctx->vote_key->uc, tile->gui.max_live_slots, tile->gui.max_txn_per_slot, ctx->snapshots_enabled, tile->gui.is_voting, tile->gui.schedule_strategy, tile->gui.wfs_bank_hash, tile->gui.expected_shred_version, tile->gui.wfs_slot, tile->gui.accounts_database_path, tile->gui.gui_database_path, ctx->db, ctx->topo, accdb_shmem, fd_clock_tile_now( ctx->clock ) ) );
   FD_TEST( ctx->gui );
   FD_TEST( ctx->db );
+
+  ctx->subs = fd_gui_subs_join( fd_gui_subs_new( _subs, http_param.max_ws_connection_cnt ) );
+  FD_TEST( ctx->subs );
+  ctx->gui->subs   = ctx->subs;
+  ctx->peers->subs = ctx->subs;
+  if( FD_LIKELY( ctx->identity_key ) ) fd_gui_peers_set_identity( ctx->peers, ctx->identity_key );
 
   ctx->keyswitch = fd_keyswitch_join( fd_topo_obj_laddr( topo, tile->id_keyswitch_obj_id ) );
   FD_TEST( ctx->keyswitch );

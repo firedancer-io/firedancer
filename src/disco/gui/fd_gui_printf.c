@@ -151,7 +151,7 @@ fd_gui_printf_slot_caught_up( fd_gui_t * gui ) {
 
 void
 fd_gui_printf_catch_up_history( fd_gui_t * gui ) {
-  jsonp_open_envelope( gui->http, "summary", "catch_up_history" );
+  jsonp_open_envelope( gui->http, "startup", "catch_up_history" );
     jsonp_open_object( gui->http, "value" );
       jsonp_open_array( gui->http, "turbine" );
         for( ulong i=0UL; i<gui->summary.catch_up_turbine_sz; i+=2 ) {
@@ -309,7 +309,7 @@ fd_gui_printf_skipped_history_cluster( fd_gui_t * gui, ulong epoch ) {
 
 void
 fd_gui_printf_tps_history( fd_gui_t * gui ) {
-  jsonp_open_envelope( gui->http, "summary", "tps_history" );
+  jsonp_open_envelope( gui->http, "overview", "tps_history" );
     jsonp_open_array( gui->http, "value" );
 
     for( ulong i=0UL; i<FD_GUI_TPS_HISTORY_SAMPLE_CNT; i++ ) {
@@ -330,7 +330,7 @@ fd_gui_printf_tps_history( fd_gui_t * gui ) {
 
 void
 fd_gui_printf_block_engine( fd_gui_t * gui ) {
-  jsonp_open_envelope( gui->http, "block_engine", "update" );
+  jsonp_open_envelope( gui->http, "summary", "block_engine" );
     jsonp_open_object( gui->http, "value" );
       jsonp_string( gui->http, "name",   gui->block_engine.name );
       jsonp_string( gui->http, "url",    gui->block_engine.url );
@@ -460,7 +460,7 @@ void
 fd_gui_printf_skip_rate( fd_gui_t * gui,
                          ulong      epoch ) {
   fd_gui_epoch_t const * rec = fd_gui_epoch( gui, epoch );
-  jsonp_open_envelope( gui->http, "summary", "skip_rate" );
+  jsonp_open_envelope( gui->http, "epoch_summary", "skip_rate" );
     jsonp_open_object( gui->http, "value" );
       jsonp_ulong( gui->http, "epoch", FD_LIKELY( rec ) ? rec->epoch : 0UL );
       double skip_rate = ( FD_LIKELY( rec ) && rec->my_total_slots ) ? (double)rec->my_skipped_slots/(double)rec->my_total_slots : 0.0;
@@ -510,6 +510,81 @@ fd_gui_printf_epoch( fd_gui_t * gui,
       jsonp_close_array( gui->http );
     jsonp_close_object( gui->http );
   jsonp_close_envelope( gui->http );
+}
+
+void
+fd_gui_printf_epoch_summary( fd_gui_t * gui,
+                             ulong      epoch ) {
+  fd_gui_epoch_t const * meta = fd_gui_epoch( gui, epoch );
+  ulong total_stake = 0UL;
+  ulong my_stake    = 0UL;
+  ulong stakes_cnt  = FD_LIKELY( meta ) ? meta->stakes_cnt : 0UL;
+  for( ulong i=0UL; i<stakes_cnt; i++ ) {
+    total_stake += meta->stakes[ i ].stake;
+    if( FD_UNLIKELY( !memcmp( meta->stakes[ i ].id_key.uc, gui->summary.identity_key->uc, 32UL ) ) ) {
+      my_stake += meta->stakes[ i ].stake;
+    }
+  }
+
+  ulong my_pub_idx = ULONG_MAX;
+  ulong pub_cnt    = FD_LIKELY( meta ) ? meta->pub_cnt : 0UL;
+  for( ulong i=0UL; i<pub_cnt; i++ ) {
+    if( FD_UNLIKELY( !memcmp( meta->pub[ i ].uc, gui->summary.identity_key->uc, 32UL ) ) ) {
+      my_pub_idx = i;
+      break;
+    }
+  }
+  ulong sched_cnt = FD_LIKELY( meta ) ? (meta->slot_cnt+FD_EPOCH_SLOTS_PER_ROTATION-1UL)/FD_EPOCH_SLOTS_PER_ROTATION : 0UL;
+
+  jsonp_open_envelope( gui->http, "epoch_summary", "new" );
+    jsonp_open_object( gui->http, "value" );
+      jsonp_ulong( gui->http, "epoch", FD_LIKELY( meta ) ? meta->epoch : 0UL );
+      if( FD_LIKELY( meta && meta->start_time!=LONG_MAX ) ) jsonp_ulong_as_str( gui->http, "start_time_nanos", (ulong)meta->start_time );
+      else                                                  jsonp_null( gui->http, "start_time_nanos" );
+      if( FD_LIKELY( meta && meta->end_time!=LONG_MAX ) )   jsonp_ulong_as_str( gui->http, "end_time_nanos", (ulong)meta->end_time );
+      else                                                  jsonp_null( gui->http, "end_time_nanos" );
+      jsonp_ulong( gui->http, "start_slot", FD_LIKELY( meta ) ? meta->start_slot : 0UL );
+      jsonp_ulong( gui->http, "end_slot",   FD_LIKELY( meta ) ? meta->start_slot+meta->slot_cnt-1UL : 0UL );
+      jsonp_open_object( gui->http, "epoch_schedule" );
+        jsonp_ulong( gui->http, "slots_per_epoch",    FD_LIKELY( meta ) ? meta->epoch_schedule.slots_per_epoch    : 0UL );
+        jsonp_ulong( gui->http, "first_normal_epoch", FD_LIKELY( meta ) ? meta->epoch_schedule.first_normal_epoch : 0UL );
+        jsonp_ulong( gui->http, "first_normal_slot",  FD_LIKELY( meta ) ? meta->epoch_schedule.first_normal_slot  : 0UL );
+        jsonp_bool(  gui->http, "warmup",             FD_LIKELY( meta ) ? meta->epoch_schedule.warmup             : 0   );
+      jsonp_close_object( gui->http );
+      jsonp_ulong( gui->http, "target_slot_duration_nanos", FD_LIKELY( meta ) ? (ulong)meta->target_slot_duration_ns : LONG_MAX );
+      jsonp_ulong_as_str( gui->http, "excluded_stake_lamports", 0UL );
+      jsonp_ulong_as_str( gui->http, "total_stake_lamports",    total_stake );
+      jsonp_ulong_as_str( gui->http, "my_stake_lamports",       my_stake );
+      jsonp_ulong(        gui->http, "staked_validator_count",  stakes_cnt );
+      jsonp_open_array( gui->http, "my_leader_slots" );
+        if( FD_LIKELY( meta && my_pub_idx!=ULONG_MAX ) ) {
+          for( ulong i=0UL; i<sched_cnt; i++ ) {
+            if( FD_UNLIKELY( (ulong)meta->sched[ i ]==my_pub_idx ) ) {
+              jsonp_ulong( gui->http, NULL, meta->start_slot + i*FD_EPOCH_SLOTS_PER_ROTATION );
+            }
+          }
+        }
+      jsonp_close_array( gui->http );
+    jsonp_close_object( gui->http );
+  jsonp_close_envelope( gui->http );
+}
+
+void
+fd_gui_printf_sub_set_response( fd_http_server_t * http,
+                                ulong              id,
+                                ulong              topic_mask ) {
+  jsonp_open_envelope( http, "subscribe", "set" );
+    jsonp_ulong( http, "id", id );
+    jsonp_open_object( http, "value" );
+      jsonp_open_array( http, "topics" );
+        for( ulong t=0UL; t<FD_GUI_TOPIC_CNT; t++ ) {
+          if( (topic_mask >> t) & 1UL ) {
+            jsonp_string( http, NULL, fd_gui_topic_name( t ) );
+          }
+        }
+      jsonp_close_array( http );
+    jsonp_close_object( http );
+  jsonp_close_envelope( http );
 }
 
 static void
@@ -566,7 +641,7 @@ fd_gui_printf_live_txn_waterfall( fd_gui_t *                     gui,
                                   fd_gui_txn_waterfall_t const * prev,
                                   fd_gui_txn_waterfall_t const * cur,
                                   ulong                          next_leader_slot ) {
-  jsonp_open_envelope( gui->http, "summary", "live_txn_waterfall" );
+  jsonp_open_envelope( gui->http, "overview", "live_txn_waterfall" );
     jsonp_open_object( gui->http, "value" );
       jsonp_ulong( gui->http, "next_leader_slot", next_leader_slot );
       fd_gui_printf_waterfall( gui, prev, cur );
@@ -612,7 +687,7 @@ fd_gui_printf_network_metrics( fd_gui_t *                     gui,
 void
 fd_gui_printf_live_network_metrics( fd_gui_t *                     gui,
                                     fd_gui_network_stats_t const * cur ) {
-  jsonp_open_envelope( gui->http, "summary", "live_network_metrics" );
+  jsonp_open_envelope( gui->http, "overview", "live_network_metrics" );
     jsonp_open_object( gui->http, "value" );
       fd_gui_printf_network_metrics( gui, cur );
     jsonp_close_object( gui->http );
@@ -661,7 +736,7 @@ void
 fd_gui_printf_live_tile_stats( fd_gui_t *                  gui,
                                fd_gui_tile_stats_t const * prev,
                                fd_gui_tile_stats_t const * cur ) {
-  jsonp_open_envelope( gui->http, "summary", "live_tile_primary_metric" );
+  jsonp_open_envelope( gui->http, "overview", "live_tile_primary_metric" );
     jsonp_open_object( gui->http, "value" );
       jsonp_ulong( gui->http, "next_leader_slot", 0UL );
       fd_gui_printf_tile_stats( gui, prev, cur );
@@ -802,7 +877,7 @@ fd_gui_printf_tile_metrics( fd_gui_t *                        gui,
 
 void
 fd_gui_printf_live_tile_timers( fd_gui_t * gui ) {
-  jsonp_open_envelope( gui->http, "summary", "live_tile_timers" );
+  jsonp_open_envelope( gui->http, "overview", "live_tile_timers" );
     jsonp_open_array( gui->http, "value" );
       fd_gui_printf_tile_timers( gui, gui->summary.tile_timers_packed );
     jsonp_close_array( gui->http );
@@ -811,7 +886,7 @@ fd_gui_printf_live_tile_timers( fd_gui_t * gui ) {
 
 void
 fd_gui_printf_live_tile_metrics( fd_gui_t * gui ) {
-  jsonp_open_envelope( gui->http, "summary", "live_tile_metrics" );
+  jsonp_open_envelope( gui->http, "overview", "live_tile_metrics" );
       jsonp_open_object( gui->http, "value" );
         fd_gui_printf_tile_metrics( gui, gui->summary.tile_timers_packed );
       jsonp_close_object( gui->http );
@@ -822,7 +897,7 @@ void
 fd_gui_printf_estimated_tps( fd_gui_t * gui ) {
   ulong idx = (gui->summary.estimated_tps_history_idx+FD_GUI_TPS_HISTORY_SAMPLE_CNT-1UL) % FD_GUI_TPS_HISTORY_SAMPLE_CNT;
 
-  jsonp_open_envelope( gui->http, "summary", "estimated_tps" );
+  jsonp_open_envelope( gui->http, "overview", "estimated_tps" );
     jsonp_open_object( gui->http, "value" );
       ulong success_cnt = gui->summary.estimated_tps_history[ idx ].nonvote_success
                         + gui->summary.estimated_tps_history[ idx ].vote_success;
@@ -870,7 +945,7 @@ fd_gui_printf_live_program_cache( fd_gui_t * gui ) {
     }
   }
 
-  jsonp_open_envelope( gui->http, "summary", "live_program_cache" );
+  jsonp_open_envelope( gui->http, "overview", "live_program_cache" );
     jsonp_open_object( gui->http, "value" );
       jsonp_ulong( gui->http, "hits",            gui->summary.progcache_hits_1min    );
       jsonp_ulong( gui->http, "lookups",         gui->summary.progcache_lookups_1min );
@@ -901,7 +976,7 @@ fd_gui_system_file_category_cstr( uint category ) {
 void
 fd_gui_printf_system_resources( fd_gui_t * gui ) {
   fd_diag_system_resources_t const * system = &gui->system.resources;
-  jsonp_open_envelope( gui->http, "summary", "live_system_resources" );
+  jsonp_open_envelope( gui->http, "overview", "live_system_resources" );
     jsonp_open_object( gui->http, "value" );
       jsonp_open_array( gui->http, "cpus" );
         for( ulong i=0UL; i<(ulong)system->cpu_cnt; i++ ) {
@@ -1518,6 +1593,92 @@ fd_gui_printf_accounts_stats( fd_gui_t * gui ) {
       }
       jsonp_close_array( gui->http );
 
+    jsonp_close_object( gui->http );
+  jsonp_close_envelope( gui->http );
+
+# undef WRATE
+}
+
+void
+fd_gui_printf_accounts_summary( fd_gui_t * gui ) {
+  fd_gui_accounts_stats_t const * cur = gui->summary.accounts_stats_current;
+
+  ulong  n           = gui->summary.accdb->accdb_win_count;
+  double weighted_dt = 0.0;
+  for( ulong k=0UL; k<n; k++ ) {
+    double w  = (double)(n - k);
+    ulong  ri = (gui->summary.accdb->accdb_win_idx + FD_GUI_ACCDB_WIN_SAMPLES - 1UL - k) % FD_GUI_ACCDB_WIN_SAMPLES;
+    weighted_dt += w * (double)gui->summary.accdb->accdb_win_dt_nanos[ ri ] / 1e9;
+  }
+
+# define WRATE( ring ) ( fd_gui_accdb_weighted_rate( (ring), gui->summary.accdb->accdb_win_idx, n, weighted_dt ) )
+
+  double agg_acquired_rate            = WRATE( gui->summary.accdb->agg_acquired_win            );
+  double agg_acquired_writable_rate   = WRATE( gui->summary.accdb->agg_acquired_writable_win   );
+  double agg_bytes_read_rate          = WRATE( gui->summary.accdb->agg_bytes_read_win          );
+  double agg_bytes_copied_rate        = WRATE( gui->summary.accdb->agg_bytes_copied_win        );
+  double agg_bytes_written_rate       = WRATE( gui->summary.accdb->agg_bytes_written_win       );
+  double agg_bytes_written_accdb_rate = WRATE( gui->summary.accdb->agg_bytes_written_accdb_win );
+  double agg_read_ops_rate            = WRATE( gui->summary.accdb->agg_read_ops_win            );
+  double agg_write_ops_rate           = WRATE( gui->summary.accdb->agg_write_ops_win           );
+  double agg_relocated_bytes_rate     = WRATE( gui->summary.accdb->agg_relocated_bytes_win     );
+  double agg_misses_rate              = WRATE( gui->summary.accdb->agg_misses_win              );
+
+  double agg_hit_rate = agg_acquired_rate>0.0
+    ? fmax( 0.0, 1.0 - agg_misses_rate / agg_acquired_rate )
+    : 0.0;
+
+  ulong cache_size_bytes = 0UL;
+  ulong gui_tile_idx = fd_topo_find_tile( gui->topo, "gui", 0UL );
+  if( FD_LIKELY( gui_tile_idx!=ULONG_MAX ) ) {
+    cache_size_bytes = gui->topo->tiles[ gui_tile_idx ].gui.cache_size_gib * (1UL<<30);
+  }
+
+  jsonp_open_envelope( gui->http, "accounts_summary", "stats" );
+    jsonp_open_object( gui->http, "value" );
+      jsonp_long( gui->http, "sample_time_nanos", cur->sample_time_nanos );
+
+      jsonp_open_object( gui->http, "disk" );
+        jsonp_ulong( gui->http, "accounts_total",    cur->accounts_total       );
+        jsonp_ulong( gui->http, "accounts_capacity", cur->accounts_capacity    );
+        jsonp_ulong( gui->http, "allocated_bytes",   cur->disk_allocated_bytes );
+        jsonp_ulong( gui->http, "current_bytes",     cur->disk_current_bytes   );
+        jsonp_ulong( gui->http, "used_bytes",        cur->disk_used_bytes      );
+      jsonp_close_object( gui->http );
+
+      jsonp_open_object( gui->http, "compaction" );
+        jsonp_ulong( gui->http, "in_compaction", cur->in_compaction );
+        if( FD_LIKELY( gui->summary.accdb->next_compaction_partition_idx!=ULONG_MAX ) ) {
+          jsonp_double( gui->http, "next_compaction_remaining_seconds", gui->summary.accdb->next_compaction_remaining_secs );
+          jsonp_ulong(  gui->http, "next_compaction_partition_idx",     gui->summary.accdb->next_compaction_partition_idx  );
+        } else {
+          jsonp_null( gui->http, "next_compaction_remaining_seconds" );
+          jsonp_null( gui->http, "next_compaction_partition_idx"     );
+        }
+        jsonp_ulong(  gui->http, "compactions_requested",    cur->compactions_requested    );
+        jsonp_ulong(  gui->http, "compactions_completed",    cur->compactions_completed    );
+        jsonp_ulong(  gui->http, "accounts_relocated_bytes", cur->accounts_relocated_bytes );
+        jsonp_double( gui->http, "relocated_bytes_per_sec",  agg_relocated_bytes_rate );
+      jsonp_close_object( gui->http );
+
+      jsonp_open_object( gui->http, "cache" );
+        jsonp_double_4dp( gui->http, "hit_rate_ema", agg_hit_rate );
+        jsonp_ulong(      gui->http, "size_bytes",   cache_size_bytes );
+      jsonp_close_object( gui->http );
+
+      jsonp_open_object( gui->http, "io" );
+        jsonp_double( gui->http, "acquired_per_sec",          agg_acquired_rate          );
+        jsonp_double( gui->http, "acquired_writable_per_sec", agg_acquired_writable_rate );
+        jsonp_double( gui->http, "bytes_read_per_sec",        agg_bytes_read_rate        );
+        jsonp_double( gui->http, "bytes_copied_per_sec",      agg_bytes_copied_rate      );
+        jsonp_double( gui->http, "bytes_written_per_sec",     agg_bytes_written_rate     );
+        jsonp_double( gui->http, "read_ops_per_sec",          agg_read_ops_rate          );
+        jsonp_double( gui->http, "write_ops_per_sec",         agg_write_ops_rate         );
+        jsonp_double( gui->http, "prewrite_ratio",
+                      agg_bytes_written_rate>0.0
+                        ? fmin( 1.0, agg_bytes_written_accdb_rate / agg_bytes_written_rate )
+                        : 0.0 );
+      jsonp_close_object( gui->http );
     jsonp_close_object( gui->http );
   jsonp_close_envelope( gui->http );
 
@@ -2764,7 +2925,7 @@ fd_gui_printf_peers_viewport_request( fd_gui_peers_ctx_t *  peers,
 
 void
 fd_gui_printf_peers_view_resize( fd_gui_peers_ctx_t *  peers, ulong sz ) {
-  jsonp_open_envelope( peers->http, "gossip", "peers_size_update" );
+  jsonp_open_envelope( peers->http, "gossip_stats", "peers_size_update" );
     jsonp_ulong( peers->http, "value", sz );
   jsonp_close_envelope( peers->http );
 }
@@ -2773,7 +2934,7 @@ void
 fd_gui_peers_printf_gossip_stats( fd_gui_peers_ctx_t *  peers ) {
   fd_gui_peers_gossip_stats_t * cur = peers->gossip_stats;
 
-  jsonp_open_envelope( peers->http, "gossip", "network_stats" );
+  jsonp_open_envelope( peers->http, "gossip_raw", "network_stats" );
     jsonp_open_object( peers->http, "value" );
 
       jsonp_open_object( peers->http, "health" );
@@ -2952,7 +3113,7 @@ fd_gui_printf_shreds_window( fd_gui_t * gui, long after_ns, long before_ns ) {
 
 void
 fd_gui_printf_shred_updates( fd_gui_t * gui, long after_ns, long before_ns ) {
-  jsonp_open_envelope( gui->http, "slot", "live_shreds" );
+  jsonp_open_envelope( gui->http, "shreds", "live_shreds" );
     jsonp_open_object( gui->http, "value" );
       fd_gui_printf_shreds_window( gui, after_ns, before_ns );
     jsonp_close_object( gui->http );
@@ -2961,7 +3122,7 @@ fd_gui_printf_shred_updates( fd_gui_t * gui, long after_ns, long before_ns ) {
 
 void
 fd_gui_printf_shred_rebroadcast( fd_gui_t * gui, long after, long before ) {
-  jsonp_open_envelope( gui->http, "slot", "live_shreds" );
+  jsonp_open_envelope( gui->http, "shreds", "live_shreds" );
     jsonp_open_object( gui->http, "value" );
       fd_gui_printf_shreds_window( gui, after, before );
     jsonp_close_object( gui->http );
@@ -2972,7 +3133,7 @@ void
 fd_gui_peers_printf_wfs_add( fd_gui_peers_ctx_t * peers,
                              ulong const *        idxs,
                              ulong                cnt ) {
-  jsonp_open_envelope( peers->http, "wait_for_supermajority", "peer_add" );
+  jsonp_open_envelope( peers->http, "startup", "wfs_peer_add" );
     jsonp_open_array( peers->http, "value" );
       for( ulong i=0UL; i<cnt; i++ ) {
         fd_gui_wfs_peer_t * wp = &peers->wfs_peers[ idxs[ i ] ];
@@ -2988,7 +3149,7 @@ void
 fd_gui_peers_printf_wfs_remove( fd_gui_peers_ctx_t * peers,
                                 ulong const *        idxs,
                                 ulong                cnt ) {
-  jsonp_open_envelope( peers->http, "wait_for_supermajority", "peer_remove" );
+  jsonp_open_envelope( peers->http, "startup", "wfs_peer_remove" );
     jsonp_open_array( peers->http, "value" );
       for( ulong i=0UL; i<cnt; i++ ) {
         fd_gui_wfs_peer_t * wp = &peers->wfs_peers[ idxs[ i ] ];
@@ -3002,7 +3163,7 @@ fd_gui_peers_printf_wfs_remove( fd_gui_peers_ctx_t * peers,
 
 void
 fd_gui_peers_printf_wfs_stakes( fd_gui_peers_ctx_t * peers ) {
-  jsonp_open_envelope( peers->http, "wait_for_supermajority", "stakes" );
+  jsonp_open_envelope( peers->http, "startup", "wfs_stakes" );
     jsonp_open_object( peers->http, "value" );
 
       jsonp_open_array( peers->http, "staked_pubkeys" );
@@ -3039,5 +3200,214 @@ fd_gui_peers_printf_wfs_stakes( fd_gui_peers_ctx_t * peers ) {
       jsonp_close_array( peers->http );
 
     jsonp_close_object( peers->http );
+  jsonp_close_envelope( peers->http );
+}
+
+static void
+fd_gui_peers_printf_health_ema_obj( fd_http_server_t * http,
+                                    double const       vals[ FD_GUI_PEERS_HEALTH_EMA_CNT ] ) {
+  jsonp_double( http, "num_push_messages_rx_success",           vals[ 0 ] );
+  jsonp_double( http, "num_push_messages_rx_failure",           vals[ 1 ] );
+  jsonp_double( http, "num_push_entries_rx_success",            vals[ 2 ] );
+  jsonp_double( http, "num_push_entries_rx_failure",            vals[ 3 ] );
+  jsonp_double( http, "num_push_entries_rx_duplicate",          vals[ 4 ] );
+  jsonp_double( http, "num_pull_response_messages_rx_success",  vals[ 5 ] );
+  jsonp_double( http, "num_pull_response_messages_rx_failure",  vals[ 6 ] );
+  jsonp_double( http, "num_pull_response_entries_rx_success",   vals[ 7 ] );
+  jsonp_double( http, "num_pull_response_entries_rx_failure",   vals[ 8 ] );
+  jsonp_double( http, "num_pull_response_entries_rx_duplicate", vals[ 9 ] );
+}
+
+void
+fd_gui_peers_printf_gossip_health_history( fd_gui_peers_ctx_t * peers ) {
+  fd_gui_peers_gossip_ema_t const * ema = peers->gossip_ema;
+  ulong cnt   = ema->health_hist_cnt;
+  ulong start = (ema->health_hist_head + FD_GUI_PEERS_GOSSIP_HEALTH_HIST_CNT - cnt) % FD_GUI_PEERS_GOSSIP_HEALTH_HIST_CNT;
+
+  jsonp_open_envelope( peers->http, "gossip_stats", "health_history" );
+    jsonp_open_array( peers->http, "value" );
+      for( ulong i=0UL; i<cnt; i++ ) {
+        fd_gui_peers_health_hist_sample_t const * s = &ema->health_hist[ (start + i) % FD_GUI_PEERS_GOSSIP_HEALTH_HIST_CNT ];
+        jsonp_open_object( peers->http, NULL );
+          jsonp_long( peers->http, "ts", s->sample_time_nanos / 1000000L );
+          jsonp_open_object( peers->http, "value" );
+            fd_gui_peers_printf_health_ema_obj( peers->http, s->vals );
+          jsonp_close_object( peers->http );
+        jsonp_close_object( peers->http );
+      }
+    jsonp_close_array( peers->http );
+  jsonp_close_envelope( peers->http );
+}
+
+void
+fd_gui_peers_printf_gossip_stats_derived( fd_gui_peers_ctx_t * peers ) {
+  fd_gui_peers_gossip_stats_t const * cur = peers->gossip_stats;
+  fd_gui_peers_gossip_ema_t const *   ema = peers->gossip_ema;
+
+  double health_vals[ FD_GUI_PEERS_HEALTH_EMA_CNT ];
+  for( ulong i=0UL; i<FD_GUI_PEERS_HEALTH_EMA_CNT; i++ ) {
+    health_vals[ i ] = ema->health_ema[ i ].value;
+  }
+
+  jsonp_open_envelope( peers->http, "gossip_stats", "update" );
+    jsonp_open_object( peers->http, "value" );
+      jsonp_long( peers->http, "ts", ema->prev_time_nanos / 1000000L );
+
+      jsonp_open_object( peers->http, "health" );
+        fd_gui_peers_printf_health_ema_obj( peers->http, health_vals );
+        jsonp_ulong_as_str( peers->http, "total_stake",              cur->network_health_total_stake              );
+        jsonp_ulong       ( peers->http, "total_peers",              cur->network_health_total_peers              );
+        jsonp_ulong_as_str( peers->http, "connected_stake",          cur->network_health_connected_stake          );
+        jsonp_ulong       ( peers->http, "connected_staked_peers",   cur->network_health_connected_staked_peers   );
+        jsonp_ulong       ( peers->http, "connected_unstaked_peers", cur->network_health_connected_unstaked_peers );
+      jsonp_close_object( peers->http );
+
+      jsonp_open_object( peers->http, "storage" );
+        jsonp_ulong ( peers->http, "capacity",         cur->storage_capacity );
+        jsonp_ulong ( peers->http, "expired_count",    cur->storage_expired_cnt );
+        jsonp_ulong ( peers->http, "evicted_count",    cur->storage_evicted_cnt );
+        jsonp_double( peers->http, "expired_per_sec",  ema->expired_ema.value );
+        jsonp_ulong ( peers->http, "expired_last_min", ema->expired_last_min );
+        jsonp_open_array( peers->http, "count" );
+          for( ulong i=0UL; i<FD_METRICS_ENUM_CRDS_VALUE_TYPE_CNT; i++ ) jsonp_ulong( peers->http, NULL, cur->storage_active_cnt[ i ] );
+        jsonp_close_array( peers->http );
+        jsonp_open_array( peers->http, "count_tx_per_sec" );
+          for( ulong i=0UL; i<FD_METRICS_ENUM_CRDS_VALUE_TYPE_CNT; i++ ) jsonp_double( peers->http, NULL, ema->storage_cnt_tx_ema[ i ].value );
+        jsonp_close_array( peers->http );
+        jsonp_open_array( peers->http, "bytes_tx_per_sec" );
+          for( ulong i=0UL; i<FD_METRICS_ENUM_CRDS_VALUE_TYPE_CNT; i++ ) jsonp_double( peers->http, NULL, ema->storage_bytes_tx_ema[ i ].value );
+        jsonp_close_array( peers->http );
+      jsonp_close_object( peers->http );
+
+      jsonp_open_object( peers->http, "messages" );
+        jsonp_open_array( peers->http, "bytes_rx_per_sec" );
+          for( ulong i=0UL; i<FD_METRICS_ENUM_GOSSIP_MESSAGE_TYPE_CNT; i++ ) jsonp_double( peers->http, NULL, ema->msg_bytes_rx_ema[ i ].value );
+        jsonp_close_array( peers->http );
+        jsonp_open_array( peers->http, "bytes_tx_per_sec" );
+          for( ulong i=0UL; i<FD_METRICS_ENUM_GOSSIP_MESSAGE_TYPE_CNT; i++ ) jsonp_double( peers->http, NULL, ema->msg_bytes_tx_ema[ i ].value );
+        jsonp_close_array( peers->http );
+        jsonp_open_array( peers->http, "messages_rx_per_sec" );
+          for( ulong i=0UL; i<FD_METRICS_ENUM_GOSSIP_MESSAGE_TYPE_CNT; i++ ) jsonp_double( peers->http, NULL, ema->msg_cnt_rx_ema[ i ].value );
+        jsonp_close_array( peers->http );
+        jsonp_open_array( peers->http, "messages_tx_per_sec" );
+          for( ulong i=0UL; i<FD_METRICS_ENUM_GOSSIP_MESSAGE_TYPE_CNT; i++ ) jsonp_double( peers->http, NULL, ema->msg_cnt_tx_ema[ i ].value );
+        jsonp_close_array( peers->http );
+      jsonp_close_object( peers->http );
+    jsonp_close_object( peers->http );
+  jsonp_close_envelope( peers->http );
+}
+
+void
+fd_gui_peers_printf_gossip_traffic( fd_gui_peers_ctx_t * peers ) {
+  fd_gui_peers_gossip_stats_t const * cur = peers->gossip_stats;
+
+  jsonp_open_envelope( peers->http, "gossip_traffic", "update" );
+    jsonp_open_object( peers->http, "value" );
+      jsonp_open_object( peers->http, "ingress" );
+        jsonp_open_array( peers->http, "peer_names" );
+          for( ulong i=0UL; i<cur->network_ingress_peer_sz; i++ ) jsonp_string( peers->http, NULL, cur->network_ingress_peer_names[ i ] );
+        jsonp_close_array( peers->http );
+        jsonp_open_array( peers->http, "peer_identities" );
+          for( ulong i=0UL; i<cur->network_ingress_peer_sz; i++ ) {
+            char identity_base58[ FD_BASE58_ENCODED_32_SZ ];
+            fd_base58_encode_32( cur->network_ingress_peer_identities[ i ].uc, NULL, identity_base58 );
+            jsonp_string( peers->http, NULL, identity_base58 );
+          }
+        jsonp_close_array( peers->http );
+        jsonp_open_array( peers->http, "peer_throughput" );
+          for( ulong i=0UL; i<cur->network_ingress_peer_sz; i++ ) jsonp_long( peers->http, NULL, cur->network_ingress_peer_bytes_per_sec[ i ] );
+        jsonp_close_array( peers->http );
+        jsonp_open_array( peers->http, "peer_icon_urls" );
+          for( ulong i=0UL; i<cur->network_ingress_peer_sz; i++ ) jsonp_string( peers->http, NULL, cur->network_ingress_peer_icon_urls[ i ] );
+        jsonp_close_array( peers->http );
+        jsonp_open_array( peers->http, "peer_keybase" );
+          for( ulong i=0UL; i<cur->network_ingress_peer_sz; i++ ) jsonp_string( peers->http, NULL, cur->network_ingress_peer_keybase[ i ] );
+        jsonp_close_array( peers->http );
+        jsonp_open_array( peers->http, "peer_stakes" );
+          for( ulong i=0UL; i<cur->network_ingress_peer_sz; i++ ) jsonp_ulong_as_str( peers->http, NULL, cur->network_ingress_peer_stakes[ i ] );
+        jsonp_close_array( peers->http );
+        jsonp_long( peers->http, "total_throughput", cur->network_ingress_total_bytes_per_sec );
+      jsonp_close_object( peers->http );
+
+      jsonp_open_object( peers->http, "egress" );
+        jsonp_open_array( peers->http, "peer_names" );
+          for( ulong i=0UL; i<cur->network_egress_peer_sz; i++ ) jsonp_string( peers->http, NULL, cur->network_egress_peer_names[ i ] );
+        jsonp_close_array( peers->http );
+        jsonp_open_array( peers->http, "peer_identities" );
+          for( ulong i=0UL; i<cur->network_egress_peer_sz; i++ ) {
+            char identity_base58[ FD_BASE58_ENCODED_32_SZ ];
+            fd_base58_encode_32( cur->network_egress_peer_identities[ i ].uc, NULL, identity_base58 );
+            jsonp_string( peers->http, NULL, identity_base58 );
+          }
+        jsonp_close_array( peers->http );
+        jsonp_open_array( peers->http, "peer_throughput" );
+          for( ulong i=0UL; i<cur->network_egress_peer_sz; i++ ) jsonp_long( peers->http, NULL, cur->network_egress_peer_bytes_per_sec[ i ] );
+        jsonp_close_array( peers->http );
+        jsonp_open_array( peers->http, "peer_icon_urls" );
+          for( ulong i=0UL; i<cur->network_egress_peer_sz; i++ ) jsonp_string( peers->http, NULL, cur->network_egress_peer_icon_urls[ i ] );
+        jsonp_close_array( peers->http );
+        jsonp_open_array( peers->http, "peer_keybase" );
+          for( ulong i=0UL; i<cur->network_egress_peer_sz; i++ ) jsonp_string( peers->http, NULL, cur->network_egress_peer_keybase[ i ] );
+        jsonp_close_array( peers->http );
+        jsonp_open_array( peers->http, "peer_stakes" );
+          for( ulong i=0UL; i<cur->network_egress_peer_sz; i++ ) jsonp_ulong_as_str( peers->http, NULL, cur->network_egress_peer_stakes[ i ] );
+        jsonp_close_array( peers->http );
+        jsonp_long( peers->http, "total_throughput", cur->network_egress_total_bytes_per_sec );
+      jsonp_close_object( peers->http );
+    jsonp_close_object( peers->http );
+  jsonp_close_envelope( peers->http );
+}
+
+void
+fd_gui_peers_printf_startup_gossip( fd_gui_peers_ctx_t * peers ) {
+  fd_gui_peers_gossip_stats_t const * cur = peers->gossip_stats;
+  jsonp_open_envelope( peers->http, "startup", "gossip" );
+    jsonp_open_object( peers->http, "value" );
+      jsonp_ulong_as_str( peers->http, "connected_stake",          cur->network_health_connected_stake );
+      jsonp_ulong       ( peers->http, "connected_staked_peers",   cur->network_health_connected_staked_peers );
+      jsonp_ulong       ( peers->http, "connected_unstaked_peers", cur->network_health_connected_unstaked_peers );
+      jsonp_long        ( peers->http, "ingress_total_throughput", cur->network_ingress_total_bytes_per_sec );
+      jsonp_long        ( peers->http, "egress_total_throughput",  cur->network_egress_total_bytes_per_sec );
+    jsonp_close_object( peers->http );
+  jsonp_close_envelope( peers->http );
+}
+
+void
+fd_gui_peers_printf_peer_stats( fd_gui_peers_ctx_t * peers ) {
+  fd_gui_peers_summary_stats_t const * s = &peers->peer_stats;
+  jsonp_open_envelope( peers->http, "peer_stats", "update" );
+    jsonp_open_object( peers->http, "value" );
+      jsonp_ulong_as_str( peers->http, "total_stake",                s->total_stake );
+      jsonp_ulong_as_str( peers->http, "active_stake",               s->active_stake );
+      jsonp_ulong_as_str( peers->http, "delinquent_stake",           s->delinquent_stake );
+      jsonp_ulong_as_str( peers->http, "known_connected_stake",      s->known_connected_stake );
+      jsonp_ulong       ( peers->http, "staked_validator_count",     s->staked_validator_count );
+      jsonp_ulong       ( peers->http, "validator_count",            s->validator_count );
+      jsonp_ulong       ( peers->http, "delinquent_validator_count", s->delinquent_validator_count );
+      jsonp_ulong       ( peers->http, "rpc_count",                  s->rpc_count );
+      jsonp_ulong       ( peers->http, "gossip_peer_count",          s->gossip_peer_count );
+    jsonp_close_object( peers->http );
+  jsonp_close_envelope( peers->http );
+}
+
+void
+fd_gui_peers_printf_identity_info( fd_gui_peers_ctx_t * peers ) {
+  fd_gui_config_parse_info_t * info = NULL;
+  if( FD_LIKELY( peers->has_identity_key && peers->node_info_map ) ) {
+    info = fd_gui_peers_node_info_map_ele_query( peers->node_info_map, &peers->identity_key, NULL, peers->node_info_pool );
+  }
+
+  jsonp_open_envelope( peers->http, "summary", "identity_info" );
+    if( info && !info->cleared ) {
+      jsonp_open_object( peers->http, "value" );
+        jsonp_string( peers->http, "name",             info->name );
+        jsonp_string( peers->http, "details",          info->details );
+        jsonp_string( peers->http, "website",          info->website );
+        jsonp_string( peers->http, "icon_url",         info->icon_uri );
+        jsonp_string( peers->http, "keybase_username", info->keybase_username );
+      jsonp_close_object( peers->http );
+    } else {
+      jsonp_null( peers->http, "value" );
+    }
   jsonp_close_envelope( peers->http );
 }
