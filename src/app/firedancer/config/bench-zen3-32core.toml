@@ -32,4 +32,5 @@
   max_pending_shred_sets = 16384
 
 [tiles.pack]
+  max_block_size_kib = 0
   schedule_strategy = "perf"

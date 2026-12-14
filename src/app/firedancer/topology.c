@@ -1919,6 +1919,7 @@ fd_topo_configure_tile( fd_topo_tile_t * tile,
   } else if( FD_UNLIKELY( !strcmp( tile->name, "pack" ) ) ) {
 
     tile->pack.max_pending_transactions      = config->tiles.pack.max_pending_transactions;
+    tile->pack.max_block_size_bytes          = fd_ulong_sat_mul( config->tiles.pack.max_block_size_kib, 1024UL );
     tile->pack.execle_tile_count             = config->firedancer.layout.execle_tile_count;
     tile->pack.max_cost_per_block            = config->limits.max_cost_per_block;
     tile->pack.max_shreds_per_block          = config->limits.max_shreds_per_block;
