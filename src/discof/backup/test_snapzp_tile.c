@@ -320,7 +320,7 @@ check_cancel( void ) {
   msg_start( peer, &(fd_backup_start_msg_t){ .slot = 10UL } );
   ctx->snap_fd  = snap_fd;
   peer->snap_fd = snap_fd;
-  fd_backup_fail( ctx->stats, ECANCELED );
+  fd_backup_fail( ctx->stats, FD_BACKUP_ERR_CANCELLED );
 
   ulong off = file_off;
   peer->raw_buf.size = FD_TAR_BLOCK_SZ;
@@ -329,13 +329,13 @@ check_cancel( void ) {
   FD_TEST( peer->raw_buf.size==FD_TAR_BLOCK_SZ );
   FD_TEST( !zip_flush( peer ) );
   FD_TEST( file_off==off && !peer->metrics.bytes_written );
-  FD_TEST( fd_backup_error( stats )==ECANCELED );
+  FD_TEST( fd_backup_error( stats )==FD_BACKUP_ERR_CANCELLED );
 
   ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_FAIL, 0, 1, 0 );
   FD_TEST( !returnable_frag( ctx,  0UL, 0UL, 0UL, 0UL, 0UL, ctl, 0UL, 0UL, NULL ) );
   FD_TEST( !returnable_frag( peer, 0UL, 0UL, 0UL, 0UL, 0UL, ctl, 0UL, 0UL, NULL ) );
   FD_TEST( ctx->snap_fd==-1 && peer->snap_fd==-1 );
-  FD_TEST( fd_backup_error( stats )==ECANCELED );
+  FD_TEST( fd_backup_error( stats )==FD_BACKUP_ERR_CANCELLED );
 
   fd_backup_reset( stats );
   msg_start( ctx, &(fd_backup_start_msg_t){ .slot = 20UL } );

@@ -18,8 +18,11 @@
 #define FD_BACKUP_ORIG_ACC_DELTA      8  /* mk->zp: address of account */
 #define FD_BACKUP_ORIG_FAIL           9  /* mk->zp: discard pending work and return to idle */
 
-/* Positive error codes are errno values. */
-#define FD_BACKUP_ERR_TOO_MANY_ACCOUNTS (-1)
+typedef enum {
+  FD_BACKUP_SUCCESS = 0,
+  FD_BACKUP_ERR_TOO_MANY_ACCOUNTS,
+  FD_BACKUP_ERR_CANCELLED
+} fd_backup_err_t;
 
 /* FD_BACKUP_CACHE_PARA controls the batch size of ultra-sparse random
    index lookups from acc_map.  Tunes memory-level parallelism settings

@@ -68,8 +68,8 @@ check_cancel( int incremental ) {
   FD_TEST( fd>=0 );
   ctx->snap_fd = fd;
   FD_TEST( write( fd, "data", 4UL )==4L );
-  fd_backup_fail( stats, ECANCELED );
-  fd_backup_fail( stats, EIO );
+  fd_backup_fail( stats, FD_BACKUP_ERR_CANCELLED );
+  fd_backup_fail( stats, FD_BACKUP_ERR_TOO_MANY_ACCOUNTS );
 
   int busy = 0, blocked = 0, poll = 1;
   if( !incremental ) {
@@ -118,7 +118,7 @@ check_cancel( int incremental ) {
   fd_event_tl = NULL;
   FD_TEST( event_seq==1UL && event->result==FD_EVENT_SNAPSHOT_CREATED_RESULT_CANCELLED );
   FD_TEST( published==1UL && meta[2][0].sig==FD_SNAPMK_MSG_FAILED );
-  FD_TEST( msg->failed.err==ECANCELED );
+  FD_TEST( msg->failed.err==FD_BACKUP_ERR_CANCELLED );
   FD_TEST( msg->failed.slot==42UL && msg->failed.base_slot==ctx->base_slot );
   FD_TEST( sync==FD_ACCDB_SNAPSHOT_SYNC_IDLE && ctx->state==SNAPMK_STATE_SLEEP && !fd_backup_error( stats ) );
   FD_TEST( ctx->snap_fd==-1 && ctx->snap_idx==UINT_MAX && !lseek( fd, 0L, SEEK_END ) );

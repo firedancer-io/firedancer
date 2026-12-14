@@ -204,7 +204,7 @@ main( int     argc,
   FD_TEST( read_cnt==7UL*4UL+2UL );
 
   /* Cancellation must produce a single end marker without a read. */
-  fd_backup_fail( stats, ECANCELED );
+  fd_backup_fail( stats, FD_BACKUP_ERR_CANCELLED );
   uint const states[] = { SNAPRD_STATE_CAPTURE, SNAPRD_STATE_DRAIN, SNAPRD_STATE_READ };
   for( ulong i=0UL; i<3UL; i++ ) {
     ctx->state = states[ i ];

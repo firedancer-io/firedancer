@@ -112,9 +112,9 @@ typedef struct fd_snapmk_msg_started fd_snapmk_msg_started_t;
 /* The first error reported by the snapshot production pipeline. */
 
 struct fd_snapmk_msg_failed {
-  ulong slot;
-  ulong base_slot; /* ULONG_MAX if full snapshot */
-  int   err;       /* errno or FD_BACKUP_ERR_* */
+  ulong           slot;
+  ulong           base_slot; /* ULONG_MAX if full snapshot */
+  fd_backup_err_t err;
 };
 
 typedef struct fd_snapmk_msg_failed fd_snapmk_msg_failed_t;

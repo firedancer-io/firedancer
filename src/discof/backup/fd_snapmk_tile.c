@@ -861,7 +861,7 @@ snapmk_discard( fd_snapmk_t * ctx ) {
 
 /* Map the pipeline error to the result reported in telemetry. */
 static int
-snapmk_fail_result( int err ) {
+snapmk_fail_result( fd_backup_err_t err ) {
   if( err==FD_BACKUP_ERR_TOO_MANY_ACCOUNTS ) return FD_EVENT_SNAPSHOT_CREATED_RESULT_TOO_MANY_INCREMENTAL_ACCOUNTS;
   return FD_EVENT_SNAPSHOT_CREATED_RESULT_CANCELLED;
 }
@@ -1649,11 +1649,10 @@ after_credit( fd_snapmk_t *       ctx,
       snapmk_discard( ctx );
       snapshot_sync_transition( ctx, FD_ACCDB_SNAPSHOT_SYNC_RUNNING, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
     }
-    int err = fd_backup_reset( ctx->stats );
-    if( err!=FD_BACKUP_ERR_TOO_MANY_ACCOUNTS ) {
-      FD_LOG_WARNING(( "dropped %s snapshot at slot %lu, %s: %s",
-                       ctx->incremental ? "incremental" : "full", ctx->bank->f.slot, ctx->snap_dir,
-                       fd_io_strerror( err ) ));
+    fd_backup_err_t err = fd_backup_reset( ctx->stats );
+    if( err==FD_BACKUP_ERR_CANCELLED ) {
+      FD_LOG_WARNING(( "cancelled %s snapshot at slot %lu",
+                       ctx->incremental ? "incremental" : "full", ctx->bank->f.slot ));
     }
     ctx->end_time = fd_log_wallclock();
     ulong type = ctx->incremental ? FD_METRICS_ENUM_SNAP_TYPE_V_INCREMENTAL_IDX : FD_METRICS_ENUM_SNAP_TYPE_V_FULL_IDX;
