@@ -12,9 +12,11 @@ check_disk_flush( void ) {
   fd_frag_meta_t meta[16] = {0};
   fd_frag_meta_t * mcache = meta;
   ulong seq = 0UL, depth = 16UL, credits = 16UL, min_credits = 16UL;
+  int reliable = 1;
   fd_stem_context_t stem[1] = {{
     .mcaches = &mcache, .seqs = &seq, .depths = &depth,
-    .cr_avail = &credits, .min_cr_avail = &min_credits
+    .cr_avail = &credits, .min_cr_avail = &min_credits,
+    .cr_decrement_amount = 1UL, .out_reliable = &reliable
   }};
   ulong ack = 0UL;
   atomic_ulong rd_fseq = 0UL;
@@ -37,6 +39,27 @@ check_disk_flush( void ) {
   ack = seq;
   after_credit( ctx, stem, &poll, &busy );
   FD_TEST( ctx->state==SNAPMK_STATE_ACCDB_DISK_FINISH && rd_fseq==16UL );
+}
+
+static void
+check_done_replies( void ) {
+  static fd_snapmk_t ctx[1];
+  ctx->state = SNAPMK_STATE_DONE;
+  ctx->zp_cnt = 2UL;
+  ctx->zp_ack_pending = 3UL;
+  fd_backup_done_msg_t a __attribute__((aligned(FD_CHUNK_ALIGN))) = { .account_cnt = 2UL, .cached_account_cnt = 2UL, .compress_ticks = 5UL };
+  fd_backup_done_msg_t b __attribute__((aligned(FD_CHUNK_ALIGN))) = { .account_cnt = 3UL, .disk_account_cnt = 3UL, .compress_ticks = 7UL };
+  ctx->in_kind[0] = IN_KIND_SNAPZP;
+  ctx->in_kind[1] = IN_KIND_SNAPZP+1;
+  ctx->zp_in[0].mem = &a;
+  ctx->zp_in[1].mem = &b;
+  ulong ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_DONE, 0, 1, 0 );
+  FD_TEST( !returnable_frag( ctx, 1UL, 0UL, 0UL, 0UL, sizeof(b), ctl, 0UL, 0UL, NULL ) );
+  FD_TEST( ctx->zp_ack_pending==1UL && ctx->zp_totals.account_cnt==3UL );
+  FD_TEST( !returnable_frag( ctx, 0UL, 0UL, 0UL, 0UL, sizeof(a), ctl, 0UL, 0UL, NULL ) );
+  FD_TEST( !ctx->zp_ack_pending && ctx->zp_totals.account_cnt==5UL );
+  FD_TEST( ctx->zp_totals.cached_account_cnt==2UL && ctx->zp_totals.disk_account_cnt==3UL );
+  FD_TEST( ctx->zp_totals.compress_ticks==12UL );
 }
 
 static void
@@ -107,7 +130,6 @@ check_cancel( int             incremental,
               int             expected_result ) {
   static fd_snapmk_t ctx[1];
   static fd_bank_t bank[1];
-  static fd_backup_stats_t stats[1];
   static fd_backup_overrun_t overrun[1];
   FD_TEST( !ctx->error );
   ctx->in_kind[0] = IN_KIND_SNAPRD;
@@ -115,7 +137,6 @@ check_cancel( int             incremental,
   ctx->in_kind[2] = IN_KIND_SNAPZP+1;
   overrun->slot[0].seq = UINT_MAX;
   ctx->overrun = overrun;
-  ctx->stats   = stats;
   ctx->bank    = bank;
   ctx->bank->f.slot = 42UL;
   ctx->incremental = incremental;
@@ -239,6 +260,7 @@ main( int     argc,
       char ** argv ) {
   fd_boot( &argc, &argv );
   check_disk_flush();
+  check_done_replies();
   check_file_errors();
   FD_TEST( fd_snap_pool_error( ENOSPC )==FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE );
   FD_TEST( fd_snap_pool_error( EDQUOT )==FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE );

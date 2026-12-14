@@ -46,7 +46,6 @@ struct fd_snapzp {
   fd_backup_cache_t  acc_cache[1];
 
   fd_backup_overrun_t * overrun;
-  fd_backup_stats_t *   stats;
   fd_accdb_t *       accdb;
   fd_accdb_fork_id_t fork_id;
 
@@ -57,17 +56,16 @@ struct fd_snapzp {
 
   ulong idle_cnt;
 
-  ulong kind_id;   /* index of this tile kind */
-  ulong frame_cnt; /* frames written by this tile */
+  fd_backup_done_msg_t stats;
+  struct {
+    void * mem;
+    ulong  chunk0;
+    ulong  wmark;
+    ulong  chunk;
+  } reply;
+
   ulong snapshot_slot;
   ulong slot_lo;   /* lowest appendvec slot this archive may use */
-  ulong snapshot_account_cnt;
-  ulong snapshot_account_sz;
-  ulong snapshot_tombstone_cnt;
-  ulong snapshot_cached_account_cnt;
-  ulong snapshot_disk_account_cnt;
-  ulong snapshot_zstd_padding_sz;
-  ulong snapshot_uncompressed_sz;
   ulong snapshot_compress_ticks0;
   ulong snapshot_sort_ticks0;
   ulong snapshot_io_blocked_ticks0;
@@ -213,7 +211,14 @@ unprivileged_init( fd_topo_t const *      topo,
     }
   }
   FD_TEST( ctx->snapmk_zp_mem && ctx->ctrl_in_idx!=ULONG_MAX );
-  FD_TEST( tile->out_cnt==1UL && !strcmp( topo->links[ tile->out_link_id[0] ].name, "snapzp_mk" ) );
+
+  FD_TEST( tile->out_cnt==1UL );
+  fd_topo_link_t const * reply = &topo->links[ tile->out_link_id[0] ];
+  FD_TEST( !strcmp( reply->name, "snapzp_mk" ) && reply->mtu==sizeof(fd_backup_done_msg_t) );
+  ctx->reply.mem    = fd_wksp_containing( reply->dcache );
+  ctx->reply.chunk0 = fd_dcache_compact_chunk0( ctx->reply.mem, reply->dcache );
+  ctx->reply.wmark  = fd_dcache_compact_wmark( ctx->reply.mem, reply->dcache, reply->mtu );
+  ctx->reply.chunk  = ctx->reply.chunk0;
 
   /* discover snaprd_out link */
   ulong snaprd_wksp_id = fd_topo_find_wksp( topo, "snaprd_out" );
@@ -231,8 +236,6 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->snaprd_mem = topo->workspaces[ snaprd_wksp_id ].wksp;
   FD_TEST( ctx->snaprd_mem );
 
-  ctx->kind_id = tile->kind_id;
-  ctx->frame_cnt = 0UL;
   memset( &ctx->disk, 0, sizeof(ctx->disk) );
 
   void * _accdb_shmem = fd_topo_obj_laddr( topo, tile->snapzp.accdb_obj_id );
@@ -245,10 +248,7 @@ unprivileged_init( fd_topo_t const *      topo,
   FD_TEST( fd_backup_cache_join( ctx->acc_cache, accdb_shmem_ro, epoch_fseq ) );
   fd_histf_join( fd_metrics_histf_new_ns( ctx->metrics.disk_write_hist, FD_MHIST_EDGES_NS( SNAPZP, DISK_WRITE_DURATION_NANOS ) ) );
   ctx->overrun = fd_backup_overrun( fd_topo_obj_laddr( topo, tile->snapzp.visited_set_obj_id ) );
-  ctx->stats   = fd_backup_stats  ( fd_topo_obj_laddr( topo, tile->snapzp.visited_set_obj_id ) );
   FD_TEST( ctx->overrun );
-  FD_TEST( ctx->stats   );
-  FD_STATIC_ASSERT( SNAPZP_TILE_MAX==FD_BACKUP_STATS_MAX, backup_stats_max );
 
   ulong * zp_fseq = fd_fseq_join( fd_topo_obj_laddr( topo, tile->snapzp.zp_fseq_id ) ); FD_TEST( zp_fseq );
   ulong * zp_app  = fd_fseq_app_laddr( zp_fseq );
@@ -322,29 +322,10 @@ msg_start( fd_snapzp_t *                 ctx,
   if( FD_UNLIKELY( ZSTD_isError( zst_err ) ) ) {
     FD_LOG_ERR(( "ZSTD_CCtx_reset failed: %s", ZSTD_getErrorName( zst_err ) ));
   }
-  ctx->frame_cnt = 0UL;
-  ctx->snapshot_account_cnt = 0UL;
-  ctx->snapshot_account_sz  = 0UL;
-  ctx->snapshot_tombstone_cnt = 0UL;
-  ctx->snapshot_cached_account_cnt = 0UL;
-  ctx->snapshot_disk_account_cnt = 0UL;
-  ctx->snapshot_zstd_padding_sz = 0UL;
-  ctx->snapshot_uncompressed_sz = 0UL;
+  ctx->stats = (fd_backup_done_msg_t){0};
   ctx->snapshot_compress_ticks0 = ctx->metrics.compress_ticks;
   ctx->snapshot_sort_ticks0     = ctx->metrics.sort_ticks;
   ctx->snapshot_io_blocked_ticks0 = ctx->metrics.io_blocked_ticks;
-  fd_backup_worker_stats_t * stats = &ctx->stats->worker[ ctx->kind_id ];
-  __atomic_store_n( &stats->account_cnt,         0UL, __ATOMIC_RELAXED );
-  __atomic_store_n( &stats->account_sz,          0UL, __ATOMIC_RELAXED );
-  __atomic_store_n( &stats->tombstone_cnt,       0UL, __ATOMIC_RELAXED );
-  __atomic_store_n( &stats->cached_account_cnt,  0UL, __ATOMIC_RELAXED );
-  __atomic_store_n( &stats->disk_account_cnt,    0UL, __ATOMIC_RELAXED );
-  __atomic_store_n( &stats->zstd_data_frame_cnt, 0UL, __ATOMIC_RELAXED );
-  __atomic_store_n( &stats->zstd_padding_sz,     0UL, __ATOMIC_RELAXED );
-  __atomic_store_n( &stats->compress_ticks,      0UL, __ATOMIC_RELAXED );
-  __atomic_store_n( &stats->sort_ticks,          0UL, __ATOMIC_RELAXED );
-  __atomic_store_n( &stats->io_blocked_ticks,    0UL, __ATOMIC_RELAXED );
-  __atomic_store_n( &stats->uncompressed_sz,     0UL, __ATOMIC_RELEASE );
   memset( &ctx->disk, 0, sizeof(ctx->disk) );
   ctx->sort_cnt     = 0U;
   ctx->raw_buf.pos  = 0UL;
@@ -419,7 +400,7 @@ zip_flush( fd_snapzp_t * ctx ) {
   ulong content_usz = ctx->raw_buf.size;
   ulong content_asz = fd_ulong_align_up( content_usz, 512UL );
   FD_TEST( content_asz <= RAW_BUF_SZ );
-  ctx->snapshot_uncompressed_sz += sizeof(fd_tar_meta_t) + content_asz;
+  ctx->stats.uncompressed_sz += sizeof(fd_tar_meta_t) + content_asz;
 
   /* Sort accounts into comp_buf1 and compress back into raw_buf1. */
   ZSTD_inBuffer  in_buf;
@@ -495,7 +476,7 @@ zip_flush( fd_snapzp_t * ctx ) {
   fd_tar_meta_t meta; fd_backup_tar_file_hdr( &meta, content_usz );
 
   /* Generate a unique file name */
-  ctx->frame_cnt++;
+  ctx->stats.zstd_data_frame_cnt += 2UL; /* TAR header and accounts */
   do {
     char * p = fd_cstr_init( meta.name );
     p = fd_cstr_append_cstr( p, "accounts/" );
@@ -521,7 +502,7 @@ zip_flush( fd_snapzp_t * ctx ) {
     FD_STORE( uint, tail,   ZSTD_MAGIC_SKIPPABLE_START );
     FD_STORE( uint, tail+4, (uint)( pad_sz-8 ) );
     fd_memset( tail+8, 0, pad_sz-8 );
-    ctx->snapshot_zstd_padding_sz += pad_sz;
+    ctx->stats.zstd_padding_sz += pad_sz;
   }
 
   ulong off = __atomic_fetch_add( ctx->file_off, comp_asz, __ATOMIC_RELAXED );
@@ -624,9 +605,9 @@ msg_acc_cache( fd_snapzp_t *                 ctx,
     }
     FD_CHECK_ERR( err==FD_BACKUP_CACHE_SUCCESS, "unexpected cache error code" );
     sort_rec_push( ctx, prev_sz );
-    ctx->snapshot_account_cnt++;
-    ctx->snapshot_account_sz += buf->size - prev_sz;
-    ctx->snapshot_cached_account_cnt++;
+    ctx->stats.account_cnt++;
+    ctx->stats.account_sz += buf->size - prev_sz;
+    ctx->stats.cached_account_cnt++;
     ctx->metrics.accounts_compressed++;
   }
 
@@ -669,11 +650,11 @@ msg_acc_delta( fd_snapzp_t *                 ctx,
     if( data_pad ) fd_memset( ctx->raw + start + sizeof(snap_acc_hdr_t) + data_len, 0, data_pad );
     ctx->raw_buf.size = start + sizeof(snap_acc_hdr_t) + data_len + data_pad;
     sort_rec_push( ctx, start );
-    ctx->snapshot_account_cnt++;
-    ctx->snapshot_account_sz += sizeof(snap_acc_hdr_t) + data_len + data_pad;
-    ctx->snapshot_tombstone_cnt      += source==FD_ACCDB_READ_ONE_NOCACHE_MISS;
-    ctx->snapshot_cached_account_cnt += source==FD_ACCDB_READ_ONE_NOCACHE_CACHE;
-    ctx->snapshot_disk_account_cnt   += source==FD_ACCDB_READ_ONE_NOCACHE_DISK;
+    ctx->stats.account_cnt++;
+    ctx->stats.account_sz += sizeof(snap_acc_hdr_t) + data_len + data_pad;
+    ctx->stats.tombstone_cnt      += source==FD_ACCDB_READ_ONE_NOCACHE_MISS;
+    ctx->stats.cached_account_cnt += source==FD_ACCDB_READ_ONE_NOCACHE_CACHE;
+    ctx->stats.disk_account_cnt   += source==FD_ACCDB_READ_ONE_NOCACHE_DISK;
     ctx->metrics.accounts_compressed++;
   }
 }
@@ -813,9 +794,9 @@ msg_acc_disk( fd_snapzp_t * ctx,
       ctx->raw_buf.size += ctx->disk.data_pad;
     }
     sort_rec_push( ctx, ctx->disk.rec_off );
-    ctx->snapshot_account_cnt++;
-    ctx->snapshot_account_sz += sizeof(snap_acc_hdr_t) + fd_ulong_align_up( (ulong)FD_ACCDB_SIZE_DATA( ctx->disk.size ), 8UL );
-    ctx->snapshot_disk_account_cnt++;
+    ctx->stats.account_cnt++;
+    ctx->stats.account_sz += sizeof(snap_acc_hdr_t) + fd_ulong_align_up( (ulong)FD_ACCDB_SIZE_DATA( ctx->disk.size ), 8UL );
+    ctx->stats.disk_account_cnt++;
     ctx->metrics.accounts_compressed++;
     memset( &ctx->disk, 0, sizeof(ctx->disk) );
   }
@@ -898,9 +879,9 @@ msg_acc_disk_batch( fd_snapzp_t *                      ctx,
       ctx->raw_buf.size += data_pad;
     }
     sort_rec_push( ctx, start );
-    ctx->snapshot_account_cnt++;
-    ctx->snapshot_account_sz += rec_sz;
-    ctx->snapshot_disk_account_cnt++;
+    ctx->stats.account_cnt++;
+    ctx->stats.account_sz += rec_sz;
+    ctx->stats.disk_account_cnt++;
     ctx->metrics.accounts_compressed++;
   }
 }
@@ -962,23 +943,19 @@ returnable_frag( fd_snapzp_t *       ctx,
     msg_acc_disk_batch( ctx, MSG_TRANSLATE( fd_backup_disk_batch_msg_t ), sig );
     break;
   case FD_BACKUP_ORIG_FLUSH:
-    if( FD_UNLIKELY( !zip_flush( ctx ) ) ) break;
-    fd_backup_worker_stats_t * stats = &ctx->stats->worker[ ctx->kind_id ];
-    __atomic_store_n( &stats->account_cnt,         ctx->snapshot_account_cnt,        __ATOMIC_RELAXED );
-    __atomic_store_n( &stats->account_sz,          ctx->snapshot_account_sz,         __ATOMIC_RELAXED );
-    __atomic_store_n( &stats->tombstone_cnt,       ctx->snapshot_tombstone_cnt,      __ATOMIC_RELAXED );
-    __atomic_store_n( &stats->cached_account_cnt,  ctx->snapshot_cached_account_cnt, __ATOMIC_RELAXED );
-    __atomic_store_n( &stats->disk_account_cnt,    ctx->snapshot_disk_account_cnt,   __ATOMIC_RELAXED );
-    __atomic_store_n( &stats->zstd_data_frame_cnt, 2UL*ctx->frame_cnt,                __ATOMIC_RELAXED );
-    __atomic_store_n( &stats->zstd_padding_sz,     ctx->snapshot_zstd_padding_sz,    __ATOMIC_RELAXED );
-    __atomic_store_n( &stats->compress_ticks,      ctx->metrics.compress_ticks-ctx->snapshot_compress_ticks0,     __ATOMIC_RELAXED );
-    __atomic_store_n( &stats->sort_ticks,          ctx->metrics.sort_ticks-ctx->snapshot_sort_ticks0,             __ATOMIC_RELAXED );
-    __atomic_store_n( &stats->io_blocked_ticks,    ctx->metrics.io_blocked_ticks-ctx->snapshot_io_blocked_ticks0, __ATOMIC_RELAXED );
-    __atomic_store_n( &stats->uncompressed_sz,     ctx->snapshot_uncompressed_sz,    __ATOMIC_RELEASE );
+    if( zip_flush( ctx ) ) fd_stem_publish( stem, 0UL, 0UL, 0UL, 0UL, ctl, 0UL, 0UL );
     break;
-  case FD_BACKUP_ORIG_DONE:
+  case FD_BACKUP_ORIG_DONE: {
+    ctx->stats.compress_ticks   = ctx->metrics.compress_ticks   - ctx->snapshot_compress_ticks0;
+    ctx->stats.sort_ticks       = ctx->metrics.sort_ticks       - ctx->snapshot_sort_ticks0;
+    ctx->stats.io_blocked_ticks = ctx->metrics.io_blocked_ticks - ctx->snapshot_io_blocked_ticks0;
+    ulong reply = ctx->reply.chunk;
+    fd_memcpy( fd_chunk_to_laddr( ctx->reply.mem, reply ), &ctx->stats, sizeof(ctx->stats) );
+    fd_stem_publish( stem, 0UL, 0UL, reply, sizeof(ctx->stats), ctl, 0UL, 0UL );
+    ctx->reply.chunk = fd_dcache_compact_next( reply, sizeof(ctx->stats), ctx->reply.chunk0, ctx->reply.wmark );
     msg_done( ctx );
     break;
+  }
   default:
     FD_LOG_CRIT(( "unknown backup instruction (orig=%lu, seq=%lu)", orig, seq ));
   }
@@ -986,8 +963,6 @@ returnable_frag( fd_snapzp_t *       ctx,
   /* A failed flush reports ERROR in place of its acknowledgment. */
   if( FD_UNLIKELY( ctx->error ) ) {
     fd_stem_publish( stem, 0UL, (ulong)ctx->error, 0UL, 0UL, fd_frag_meta_ctl( FD_BACKUP_ORIG_ERROR, 0, 0, 0 ), 0UL, 0UL );
-  } else if( FD_UNLIKELY( orig==FD_BACKUP_ORIG_FLUSH || orig==FD_BACKUP_ORIG_DONE ) ) {
-    fd_stem_publish( stem, 0UL, 0UL, 0UL, 0UL, ctl, 0UL, 0UL );
   }
   return 0;
 }

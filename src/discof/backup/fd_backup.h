@@ -84,6 +84,22 @@ struct fd_backup_start_msg {
 };
 typedef struct fd_backup_start_msg fd_backup_start_msg_t;
 
+/* Each compressor returns its totals with DONE. */
+struct fd_backup_done_msg {
+  ulong account_cnt;
+  ulong account_sz;
+  ulong tombstone_cnt;
+  ulong cached_account_cnt;
+  ulong disk_account_cnt;
+  ulong zstd_data_frame_cnt;
+  ulong zstd_padding_sz;
+  ulong uncompressed_sz;
+  ulong compress_ticks;
+  ulong sort_ticks;
+  ulong io_blocked_ticks;
+};
+typedef struct fd_backup_done_msg fd_backup_done_msg_t;
+
 /* fd_backup_cache_msg_t (FD_BACKUP_ORIG_ACC_CACHE) is a batch of cached
    account compression jobs. */
 
