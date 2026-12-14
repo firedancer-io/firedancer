@@ -398,6 +398,8 @@ enum SnapshotCreatedResult {
   SNAPSHOT_CREATED_RESULT_SUCCESS = 1;  // The snapshot was produced and published to the local snapshot directory.
   SNAPSHOT_CREATED_RESULT_TOO_MANY_INCREMENTAL_ACCOUNTS = 2;  // The incremental snapshot could not be produced because more accounts changed than snapshots.max_incremental_snapshot_accounts permits.
   SNAPSHOT_CREATED_RESULT_CANCELLED = 3;  // The snapshot producer cancelled the current job.
+  SNAPSHOT_CREATED_RESULT_NOT_ENOUGH_DISK_SPACE = 4;  // The snapshot was dropped because writing it ran out of disk space.
+  SNAPSHOT_CREATED_RESULT_WRITE_FAILED = 5;  // The snapshot was dropped because a file operation failed or a write was short.
 }
 
 // Zstandard compression strategy.

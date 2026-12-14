@@ -14,6 +14,7 @@
 #define ZSTD_STATIC_LINKING_ONLY
 #include <zstd.h>
 #include "fd_backup.h"
+#include "fd_snap_pool.h"
 #include "fd_snapmk_tile.h"
 #include "fd_backup_cache.h"
 #include "fd_backup_shmem.h"
@@ -79,6 +80,7 @@ struct fd_snapzp {
 
   /* snapshot files (all O_DIRECT write-only seekable) */
   int   snap_fd;      /* current snap being written */
+  uint  snap_idx;
   ulong snap_fd_cnt;  /* open snap fd count (see FD_SNAP_DIO_FD) */
 
   /* bump allocator for file offsets used to coordinate snapzp take
@@ -313,6 +315,7 @@ msg_start( fd_snapzp_t *                 ctx,
            fd_backup_start_msg_t const * frag ) {
   FD_CHECK_CRIT( frag->snap_idx < ctx->snap_fd_cnt, "invalid snapshot pool slot" );
   ctx->snap_fd       = FD_SNAP_DIO_FD( frag->snap_idx );
+  ctx->snap_idx      = frag->snap_idx;
   ctx->fork_id       = (fd_accdb_fork_id_t){ .val = frag->fork_id };
   ctx->snapshot_slot = frag->slot;
   ctx->slot_lo       = frag->slot_lo;
@@ -509,13 +512,24 @@ zip_flush( fd_snapzp_t * ctx ) {
   FD_TEST( fd_ulong_is_aligned( comp_asz, 4096UL ) );
   t0 = fd_tickcount();
   long write_sz = pwrite( ctx->snap_fd, comp_head, comp_asz, (long)off );
+  int err = errno;
   t1 = fd_tickcount();
-  if( FD_UNLIKELY( write_sz!=(long)comp_asz ) ) {
-    FD_LOG_ERR(( "pwrite failed: %i-%s", errno, fd_io_strerror( errno ) ));
-  }
-  ctx->metrics.bytes_written    += comp_asz;
+  ctx->metrics.bytes_written    += (ulong)fd_long_max( write_sz, 0L );
   ctx->metrics.io_blocked_ticks += (ulong)( t1-t0 );
   fd_histf_sample( ctx->metrics.disk_write_hist, (ulong)( t1-t0 ) );
+
+  if( FD_UNLIKELY( write_sz!=(long)comp_asz ) ) {
+    char name[ FD_SNAP_NAME_MAX ];
+    fd_snap_pool_partial_name( name, ctx->snap_idx );
+    if( write_sz<0L ) {
+      FD_LOG_WARNING(( "pwrite(%s, %lu bytes at offset %lu) failed: %i-%s", name, comp_asz, off, err, fd_io_strerror( err ) ));
+      ctx->error = fd_snap_pool_error( err );
+    } else {
+      FD_LOG_WARNING(( "short pwrite(%s) at offset %lu: wrote %ld of %lu bytes", name, off, write_sz, comp_asz ));
+      ctx->error = FD_BACKUP_ERR_SHORT_WRITE;
+    }
+    return 0;
+  }
   return 1;
 }
 

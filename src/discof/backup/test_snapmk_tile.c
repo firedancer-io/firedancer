@@ -1,8 +1,49 @@
+#define _GNU_SOURCE
+#include "fd_backup.h"
+#include "../../flamenco/runtime/fd_bank.h"
+
+/* Use the descriptors opened by the test, even with a low file limit. */
+static int pool_fds[ FD_SNAP_MAX ];
+#undef FD_SNAP_FD
+#define FD_SNAP_FD( i ) pool_fds[ i ]
+#include "fd_snap_pool.c"
+
+static fd_bank_t test_bank[1];
+static int       fsync_err;
+static int       seek_err;
+
+static int
+test_fsync( int fd ) {
+  if( !fsync_err ) return fsync( fd );
+  errno = fsync_err;
+  fsync_err = 0;
+  return -1;
+}
+
+static int
+test_seek( int     fd,
+           long    off,
+           int     type,
+           ulong * idx ) {
+  if( !seek_err ) return fd_io_seek( fd, off, type, idx );
+  int err = seek_err;
+  seek_err = 0;
+  return err;
+}
+
+#define fd_banks_bank_query( banks, idx ) test_bank
+#define fsync      test_fsync
+#define fd_io_seek test_seek
 #include "fd_snapmk_tile.c"
+#undef fd_io_seek
+#undef fsync
+#undef fd_banks_bank_query
 
 #include <pthread.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 
 /* The last snaprd buffer stays live until the compressor flushes and
    returns its data credits.  No further disk pass is needed to free it. */
@@ -62,12 +103,15 @@ check_done_replies( void ) {
   FD_TEST( ctx->zp_totals.compress_ticks==12UL );
 }
 
-/* Acknowledge the request to resume compaction, as accdb would. */
+/* Acknowledge requests to pause and resume compaction. */
 static void *
-resume_accdb( void * arg ) {
+mock_accdb( void * arg ) {
   ulong * sync = arg;
   long deadline = fd_log_wallclock() + (long)5e9;
   while( fd_accdb_snapshot_sync_state( sync )!=FD_ACCDB_SNAPSHOT_SYNC_DONE ) {
+    if( fd_accdb_snapshot_sync_state( sync )==FD_ACCDB_SNAPSHOT_SYNC_START_FULL ) {
+      fd_accdb_snapshot_sync_advance( sync, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+    }
     FD_TEST( fd_log_wallclock()<deadline );
     FD_YIELD();
   }
@@ -75,8 +119,187 @@ resume_accdb( void * arg ) {
   return NULL;
 }
 
+/* A failed recycle must stop before truncation.  A failed truncate
+   must stop before the initial seek. */
 static void
-check_cancel( int incremental ) {
+check_start_error( fd_snapmk_t * ctx,
+                   int           fd,
+                   int           expect_seek ) {
+  int recycle = ctx->pool[0].full_slot!=ULONG_MAX;
+  pool_fds[0] = fd;
+
+  fd_frag_meta_t meta[16] = {0};
+  fd_frag_meta_t * mcache = meta;
+  ulong depth = 16UL, seq = 0UL, credits = 16UL, min_credits = 16UL;
+  int reliable = 1;
+  fd_stem_context_t stem[1] = {{
+    .mcaches = &mcache, .seqs = &seq, .depths = &depth,
+    .cr_avail = &credits, .min_cr_avail = &min_credits,
+    .cr_decrement_amount = 1UL, .out_reliable = &reliable
+  }};
+  uchar out[4096] __attribute__((aligned(FD_CHUNK_ALIGN)));
+  ulong published = 0UL;
+  ctx->out.mem      = out;
+  ctx->out.chunk    = 0UL;
+  ctx->out.wmark    = (sizeof(out)-sizeof(fd_snapmk_msg_t))/FD_CHUNK_SZ;
+  ctx->out.seq_prod = &published;
+
+  fd_accdb_fork_shmem_t fork[1] = {0};
+  ulong sync = FD_ACCDB_SNAPSHOT_SYNC_IDLE;
+  ctx->accdb_root_fork     = &test_bank->accdb_fork_id;
+  ctx->accdb_shfork        = fork;
+  ctx->accdb_snapshot_sync = &sync;
+  pthread_t thread;
+  FD_TEST( !pthread_create( &thread, NULL, mock_accdb, &sync ) );
+
+  ctx->snap_idx     = UINT_MAX;
+  ctx->state        = SNAPMK_STATE_IDLE;
+  test_bank->f.slot = 44UL;
+  fd_replay_snap_start_t start = { .slot=44UL, .base_slot=44UL };
+  seek_err = ESPIPE;
+  FD_TEST( snap_start( ctx, stem, &start )==-1 );
+  FD_TEST( seek_err==(expect_seek ? 0 : ESPIPE) );
+  seek_err = 0;
+  FD_TEST( ctx->snap_idx==0U && ctx->error==FD_BACKUP_ERR_WRITE_FAILED );
+  FD_TEST( published==1UL && meta[0].sig==(recycle ? FD_SNAPMK_MSG_DELETED : FD_SNAPMK_MSG_STARTED) );
+
+  /* Resume at the point where all workers have acknowledged FAIL. */
+  ulong failed_before = ctx->metrics.snapshots_failed[ FD_METRICS_ENUM_SNAP_TYPE_V_FULL_IDX ];
+  ctx->state      = SNAPMK_STATE_FAIL;
+  ctx->reset_sent = 1;
+  int poll = 1, busy = 0;
+  after_credit( ctx, stem, &poll, &busy );
+  FD_TEST( !pthread_join( thread, NULL ) );
+
+  FD_TEST( published==(recycle ? 3UL : 2UL) && meta[published-1UL].sig==FD_SNAPMK_MSG_FAILED );
+  fd_snapmk_msg_failed_t const * failed = fd_chunk_to_laddr_const( out, meta[published-1UL].chunk );
+  FD_TEST( failed->slot==44UL && failed->err==FD_BACKUP_ERR_WRITE_FAILED );
+  FD_TEST( ctx->metrics.snapshots_failed[ FD_METRICS_ENUM_SNAP_TYPE_V_FULL_IDX ]==failed_before+1UL );
+  FD_TEST( ctx->state==SNAPMK_STATE_SLEEP && sync==FD_ACCDB_SNAPSHOT_SYNC_IDLE );
+  if( !recycle ) return;
+
+  FD_TEST( meta[1].sig==FD_SNAPMK_MSG_FOUND );
+  fd_snapmk_msg_found_t const * found = fd_chunk_to_laddr_const( out, meta[1].chunk );
+  FD_TEST( found->slot==43UL && found->base_slot==ULONG_MAX && !strcmp( found->name, ctx->pool[0].name ) );
+  FD_TEST( found->sz==5UL && ctx->pool_sz[0]==5UL );
+  char data[5];
+  FD_TEST( pread( fd, data, sizeof(data), 0L )==5L && !memcmp( data, "retry", 5UL ) );
+}
+
+/* Let the first write succeed partially and the next fail with EFBIG. */
+static void
+check_partial_write( fd_snapmk_t * ctx ) {
+  struct rlimit old;
+  FD_TEST( !getrlimit( RLIMIT_FSIZE, &old ) );
+  struct rlimit cut = { .rlim_cur=2048UL, .rlim_max=old.rlim_max };
+  struct sigaction prev, ignore = { .sa_handler=SIG_IGN };
+  FD_TEST( !sigaction( SIGXFSZ, &ignore, &prev ) );
+  FD_TEST( !setrlimit( RLIMIT_FSIZE, &cut ) );
+  uchar buf[4096] = {0};
+  ulong written = snapmk_write( ctx, buf, sizeof(buf) );
+  FD_TEST( !setrlimit( RLIMIT_FSIZE, &old ) );
+  FD_TEST( !sigaction( SIGXFSZ, &prev, NULL ) );
+
+  FD_TEST( ctx->error==FD_BACKUP_ERR_WRITE_FAILED && written==2048UL );
+  FD_TEST( ctx->metrics.bytes_written==written && ctx->pool_sz[0]==written );
+  FD_TEST( lseek( ctx->snap_fd, 0L, SEEK_END )==(long)written );
+}
+
+static void
+check_file_errors( void ) {
+  static fd_snapmk_t ctx[1];
+  atomic_ulong file_off = ULONG_MAX;
+  ctx->file_off_p        = &file_off;
+  ctx->snap_max          = 1U;
+  ctx->snap_full_max     = 1U;
+  ctx->pool[0].full_slot = ULONG_MAX;
+
+  int full = open( "/dev/full", O_WRONLY );
+  FD_TEST( full>=0 );
+  fd_cstr_ncpy( ctx->snap_dir, "/dev", sizeof(ctx->snap_dir) );
+  fd_cstr_ncpy( ctx->pool[0].name, "full", sizeof(ctx->pool[0].name) );
+  ctx->snap_fd = full;
+  FD_TEST( !snapmk_write( ctx, "data", 4UL ) && ctx->error==FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE );
+  zip_align( ctx );
+  FD_TEST( file_off==ULONG_MAX );
+  FD_TEST( !close( full ) );
+
+  char dir[] = "/tmp/test_snapmk_tile.XXXXXX";
+  FD_TEST( mkdtemp( dir ) );
+  int dfd = open( dir, O_RDONLY|O_DIRECTORY );
+  FD_TEST( dfd>=0 );
+  fd_cstr_ncpy( ctx->snap_dir, dir, sizeof(ctx->snap_dir) );
+  ctx->snap_dir_fd = dfd;
+  fd_snap_pool_partial_name( ctx->pool[0].name, 0U );
+  int fd = openat( dfd, ctx->pool[0].name, O_CREAT|O_EXCL|O_RDWR, 0600 );
+  FD_TEST( fd>=0 );
+  ctx->snap_fd = fd;
+  ctx->error   = FD_BACKUP_SUCCESS;
+  check_partial_write( ctx );
+  snapmk_discard( ctx );
+  FD_TEST( !lseek( fd, 0L, SEEK_END ) );
+  ctx->error = FD_BACKUP_SUCCESS;
+
+  /* The read-only file fails at truncate.  The writable one reaches
+     the injected seek error. */
+  int ro = openat( dfd, ctx->pool[0].name, O_RDONLY );
+  FD_TEST( ro>=0 );
+  check_start_error( ctx, ro, 0 );
+  FD_TEST( !close( ro ) );
+  check_start_error( ctx, fd, 1 );
+
+  /* The rename would succeed if the fsync error were ignored. */
+  ctx->snap_idx     = 0U;
+  ctx->snap_fd      = fd;
+  ctx->state        = SNAPMK_STATE_EOF_MARKER;
+  ctx->bank->f.slot = 43UL;
+  char const * name = "snapshot-43-11111111111111111111111111111111.tar.zst";
+  FD_TEST( snapmk_write( ctx, "data", 4UL )==4UL );
+  fd_cstr_ncpy( ctx->final_name, name, sizeof(ctx->final_name) );
+  fsync_err = EIO;
+  snapmk_done_rename( ctx );
+  FD_TEST( !fsync_err && ctx->error==FD_BACKUP_ERR_WRITE_FAILED && ctx->state==SNAPMK_STATE_EOF_MARKER );
+  FD_TEST( faccessat( dfd, ctx->final_name, F_OK, 0 )==-1 && errno==ENOENT );
+
+  /* Consume a delayed write error on the discarded file and keep
+     the original failure reason. */
+  fsync_err = ENOSPC;
+  snapmk_discard( ctx );
+  FD_TEST( !fsync_err && ctx->error==FD_BACKUP_ERR_WRITE_FAILED && !lseek( fd, 0L, SEEK_END ) );
+
+  /* A failed rename leaves a reusable partial file. */
+  ctx->snap_fd = fd;
+  ctx->error   = FD_BACKUP_SUCCESS;
+  FD_TEST( snapmk_write( ctx, "data", 4UL )==4UL );
+  fd_cstr_ncpy( ctx->final_name, "missing/snapshot", sizeof(ctx->final_name) );
+  snapmk_done_rename( ctx );
+  FD_TEST( ctx->error==FD_BACKUP_ERR_WRITE_FAILED && ctx->pool[0].full_slot==ULONG_MAX );
+  FD_TEST( !ctx->metrics.snapshots_finished[ FD_METRICS_ENUM_SNAP_TYPE_V_FULL_IDX ] );
+  snapmk_discard( ctx );
+  FD_TEST( snapmk_fail_result( ctx->error )==FD_EVENT_SNAPSHOT_CREATED_RESULT_WRITE_FAILED );
+  FD_TEST( !lseek( fd, 0L, SEEK_END ) );
+
+  ctx->error   = FD_BACKUP_SUCCESS;
+  ctx->snap_fd = fd;
+  fd_cstr_ncpy( ctx->final_name, name, sizeof(ctx->final_name) );
+  FD_TEST( snapmk_write( ctx, "retry", 5UL )==5UL );
+  snapmk_done_rename( ctx );
+  FD_TEST( ctx->state==SNAPMK_STATE_DONE && ctx->final_sz==5UL && ctx->pool[0].full_slot==43UL );
+
+  /* Block the recycle rename and verify the old full survives. */
+  char partial[ FD_SNAP_NAME_MAX ];
+  fd_snap_pool_partial_name( partial, 0U );
+  FD_TEST( !mkdirat( dfd, partial, 0700 ) );
+  check_start_error( ctx, fd, 0 );
+  FD_TEST( !unlinkat( dfd, partial, AT_REMOVEDIR ) );
+  FD_TEST( !unlinkat( dfd, ctx->pool[0].name, 0 ) );
+  FD_TEST( !close( fd ) && !close( dfd ) && !rmdir( dir ) );
+}
+
+static void
+check_cancel( int             incremental,
+              fd_backup_err_t err,
+              int             expected_result ) {
   static fd_snapmk_t ctx[1];
   static fd_bank_t bank[1];
   static fd_backup_overrun_t overrun[1];
@@ -93,6 +316,8 @@ check_cancel( int incremental ) {
   ctx->snap_idx = 0U;
   ctx->pool[0].full_slot = ULONG_MAX;
   ctx->state = incremental ? SNAPMK_STATE_ACCDB_DELTA : SNAPMK_STATE_ACCDB_DISK;
+  ulong type = incremental ? FD_METRICS_ENUM_SNAP_TYPE_V_INCREMENTAL_IDX : FD_METRICS_ENUM_SNAP_TYPE_V_FULL_IDX;
+  ulong failed_before = ctx->metrics.snapshots_failed[ type ];
   ulong sync = FD_ACCDB_SNAPSHOT_SYNC_RUNNING;
   ctx->accdb_snapshot_sync = &sync;
 
@@ -123,8 +348,9 @@ check_cancel( int incremental ) {
 
   int fd = memfd_create( "test_snapmk_tile", 0U );
   FD_TEST( fd>=0 );
+  pool_fds[0] = fd;
   ctx->snap_fd = fd;
-  FD_TEST( write( fd, "data", 4UL )==4L );
+  FD_TEST( snapmk_write( ctx, "data", 4UL )==4UL );
   int busy = 0, blocked = 1, poll = 1;
   credits[1] = 0UL;
   ctx->zp_ready = 0UL;
@@ -137,9 +363,10 @@ check_cancel( int incremental ) {
 
   /* An error must get through even when a work link has no credit. */
   ulong error = fd_frag_meta_ctl( FD_BACKUP_ORIG_ERROR, 0, 0, 0 );
-  FD_TEST( !returnable_frag( ctx, 1UL, 0UL, FD_BACKUP_ERR_CANCELLED, 0UL, 0UL, error, 0UL, 0UL, stem ) );
+  FD_TEST( !returnable_frag( ctx, 1UL, 0UL, (ulong)err, 0UL, 0UL, error, 0UL, 0UL, stem ) );
   after_credit( ctx, stem, &poll, &busy );
   FD_TEST( published==1UL && meta[2][0].sig==FD_SNAPMK_MSG_CTRL_ERROR );
+  FD_TEST( !snapmk_write( ctx, "more", 4UL ) );
   FD_TEST( ctx->state==SNAPMK_STATE_FAIL );
 
   /* Discard late data and keep the first error. */
@@ -173,18 +400,17 @@ check_cancel( int incremental ) {
                                    .mcache = events, .depth = 16UL, .seq_store = &event_seq };
   fd_event_tl = &reporter;
   pthread_t thread;
-  FD_TEST( !pthread_create( &thread, NULL, resume_accdb, &sync ) );
+  FD_TEST( !pthread_create( &thread, NULL, mock_accdb, &sync ) );
   after_credit( ctx, stem, &poll, &busy );
   FD_TEST( !pthread_join( thread, NULL ) );
   fd_event_tl = NULL;
-  FD_TEST( event_seq==1UL && event->result==FD_EVENT_SNAPSHOT_CREATED_RESULT_CANCELLED );
+  FD_TEST( event_seq==1UL && event->result==expected_result );
   FD_TEST( published==3UL && meta[2][2].sig==FD_SNAPMK_MSG_FAILED && !poll );
-  FD_TEST( msg->failed.err==FD_BACKUP_ERR_CANCELLED );
+  FD_TEST( msg->failed.err==err );
   FD_TEST( msg->failed.slot==42UL && msg->failed.base_slot==ctx->base_slot );
   FD_TEST( sync==FD_ACCDB_SNAPSHOT_SYNC_IDLE && ctx->state==SNAPMK_STATE_SLEEP && !ctx->error );
   FD_TEST( ctx->snap_fd==-1 && ctx->snap_idx==UINT_MAX && !lseek( fd, 0L, SEEK_END ) );
-  ulong type = incremental ? FD_METRICS_ENUM_SNAP_TYPE_V_INCREMENTAL_IDX : FD_METRICS_ENUM_SNAP_TYPE_V_FULL_IDX;
-  FD_TEST( ctx->metrics.snapshots_failed[ type ]==1UL );
+  FD_TEST( ctx->metrics.snapshots_failed[ type ]==failed_before+1UL );
   FD_TEST( !close( fd ) );
 
   /* accdb can reject an incremental before any worker starts. */
@@ -197,6 +423,7 @@ check_cancel( int incremental ) {
     FD_TEST( ctx->state==SNAPMK_STATE_SLEEP && !ctx->error );
     FD_TEST( published==4UL && msg->failed.err==FD_BACKUP_ERR_TOO_MANY_ACCOUNTS );
     FD_TEST( event_seq==2UL && event->result==FD_EVENT_SNAPSHOT_CREATED_RESULT_TOO_MANY_INCREMENTAL_ACCOUNTS );
+    FD_TEST( ctx->metrics.snapshots_failed[ type ]==failed_before+2UL );
     FD_TEST( seqs[0]==ack[0] && seqs[1]==ack[1] );
   }
 }
@@ -207,8 +434,15 @@ main( int     argc,
   fd_boot( &argc, &argv );
   check_disk_flush();
   check_done_replies();
-  check_cancel( 0 );
-  check_cancel( 1 );
+  check_file_errors();
+  FD_TEST( fd_snap_pool_error( ENOSPC )==FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE );
+  FD_TEST( fd_snap_pool_error( EDQUOT )==FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE );
+  FD_TEST( fd_snap_pool_error( EIO )==FD_BACKUP_ERR_WRITE_FAILED );
+  FD_TEST( fd_snap_pool_error( ECANCELED )==FD_BACKUP_ERR_WRITE_FAILED );
+  check_cancel( 0, FD_BACKUP_ERR_CANCELLED,             FD_EVENT_SNAPSHOT_CREATED_RESULT_CANCELLED             );
+  check_cancel( 0, FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE, FD_EVENT_SNAPSHOT_CREATED_RESULT_NOT_ENOUGH_DISK_SPACE );
+  check_cancel( 1, FD_BACKUP_ERR_WRITE_FAILED,          FD_EVENT_SNAPSHOT_CREATED_RESULT_WRITE_FAILED          );
+  check_cancel( 1, FD_BACKUP_ERR_SHORT_WRITE,           FD_EVENT_SNAPSHOT_CREATED_RESULT_WRITE_FAILED          );
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();
   return 0;

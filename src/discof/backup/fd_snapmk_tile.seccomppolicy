@@ -39,8 +39,10 @@ write: (or (eq (arg 0) 2)
 
 # logging: 'WARNING' and above fsync the logfile to disk immediately
 #
-# arg 0 is the file descriptor to fsync.
-fsync: (eq (arg 0) logfile_fd)
+# Check the snapshot file for delayed write errors before rename.
+fsync: (or (eq (arg 0) logfile_fd)
+           (and (>= (arg 0) pool_min_fd)
+                (<= (arg 0) pool_max_fd)))
 
 # snapshot: the tile tracks and aligns its write position in the
 # snapshot file, and seeks past the regions the snapzp tiles pwrite.
