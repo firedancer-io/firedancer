@@ -310,40 +310,38 @@ check_handlers( void ) {
   FD_TEST( 0==munmap( snapmk_buf, 4096UL ) );
 }
 
-/* Both compressors must drain queued work before the next START. */
+/* The control link can interrupt a backlog on the work link. */
 static void
 check_cancel( void ) {
-  fd_snapzp_t * ctx  = tile_new( 0UL );
-  fd_snapzp_t * peer = tile_new( 1UL );
-  appendvec_slot_ticket = 10UL;
-  msg_start( ctx, &(fd_backup_start_msg_t){ .slot = 10UL, .slot_lo = 0UL } );
-  msg_start( peer, &(fd_backup_start_msg_t){ .slot = 10UL } );
-  ctx->snap_fd  = snap_fd;
-  peer->snap_fd = snap_fd;
-  fd_backup_fail( ctx->stats, FD_BACKUP_ERR_CANCELLED );
-
-  ulong off = file_off;
-  peer->raw_buf.size = FD_TAR_BLOCK_SZ;
-  ulong ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_FLUSH, 0, 0, 0 );
-  FD_TEST( !returnable_frag( peer, 0UL, 0UL, 0UL, 0UL, 0UL, ctl, 0UL, 0UL, NULL ) );
-  FD_TEST( peer->raw_buf.size==FD_TAR_BLOCK_SZ );
-  FD_TEST( !zip_flush( peer ) );
-  FD_TEST( file_off==off && !peer->metrics.bytes_written );
-  FD_TEST( fd_backup_error( stats )==FD_BACKUP_ERR_CANCELLED );
-
-  ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_FAIL, 0, 1, 0 );
-  FD_TEST( !returnable_frag( ctx,  0UL, 0UL, 0UL, 0UL, 0UL, ctl, 0UL, 0UL, NULL ) );
-  FD_TEST( !returnable_frag( peer, 0UL, 0UL, 0UL, 0UL, 0UL, ctl, 0UL, 0UL, NULL ) );
-  FD_TEST( ctx->snap_fd==-1 && peer->snap_fd==-1 );
-  FD_TEST( fd_backup_error( stats )==FD_BACKUP_ERR_CANCELLED );
-
-  fd_backup_reset( stats );
-  msg_start( ctx, &(fd_backup_start_msg_t){ .slot = 20UL } );
+  fd_frag_meta_t meta[16] = {0};
+  fd_frag_meta_t * mcache = meta;
+  ulong seq = 0UL, depth = 16UL, credits = 16UL, min_credits = 16UL;
+  int reliable = 1;
+  fd_stem_context_t stem[1] = {{
+    .mcaches = &mcache, .seqs = &seq, .depths = &depth, .cr_avail = &credits,
+    .min_cr_avail = &min_credits, .cr_decrement_amount = 1UL, .out_reliable = &reliable
+  }};
+  fd_snapzp_t * ctx = tile_new( 0UL );
+  ctx->ctrl_in_idx = 1UL;
+  msg_start( ctx, &(fd_backup_start_msg_t){ .slot = 10UL } );
   ctx->snap_fd = snap_fd;
   ctx->raw_buf.size = FD_TAR_BLOCK_SZ;
-  FD_TEST( zip_flush( ctx ) );
-  FD_TEST( ctx->metrics.bytes_written && !fd_backup_error( stats ) );
-  FD_TEST( 0==munmap( peer, fd_ulong_align_up( sizeof(fd_snapzp_t), 4096UL ) ) );
+  ulong off = file_off;
+  ulong flush = fd_frag_meta_ctl( FD_BACKUP_ORIG_FLUSH, 0, 0, 0 );
+  FD_TEST( !returnable_frag( ctx, 1UL, 0UL, FD_SNAPMK_MSG_CTRL_ERROR, 0UL, 0UL, 0UL, 0UL, 0UL, stem ) );
+  FD_TEST( !returnable_frag( ctx, 0UL, 0UL, 0UL, 0UL, 0UL, flush, 0UL, 0UL, stem ) );
+  FD_TEST( ctx->error && !seq && ctx->raw_buf.size==FD_TAR_BLOCK_SZ && file_off==off );
+  FD_TEST( !returnable_frag( ctx, 1UL, 1UL, FD_SNAPMK_MSG_CTRL_FAIL, 0UL, 0UL, 0UL, 0UL, 0UL, stem ) );
+  FD_TEST( !ctx->error && ctx->snap_fd==-1 );
+  FD_TEST( seq==1UL && fd_frag_meta_ctl_orig( meta[0].ctl )==FD_BACKUP_ORIG_FAIL );
+
+  msg_start( ctx, &(fd_backup_start_msg_t){ .slot = 20UL } );
+  FD_TEST( !ctx->raw_buf.size );
+  ctx->snap_fd = snap_fd;
+  ctx->raw_buf.size = FD_TAR_BLOCK_SZ;
+  FD_TEST( !returnable_frag( ctx, 0UL, 1UL, 0UL, 0UL, 0UL, flush, 0UL, 0UL, stem ) );
+  FD_TEST( seq==2UL && fd_frag_meta_ctl_orig( meta[1].ctl )==FD_BACKUP_ORIG_FLUSH );
+  FD_TEST( ctx->metrics.bytes_written && !ctx->error );
   FD_TEST( 0==munmap( ctx, fd_ulong_align_up( sizeof(fd_snapzp_t), 4096UL ) ) );
 }
 

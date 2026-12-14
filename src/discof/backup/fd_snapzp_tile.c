@@ -14,6 +14,7 @@
 #define ZSTD_STATIC_LINKING_ONLY
 #include <zstd.h>
 #include "fd_backup.h"
+#include "fd_snapmk_tile.h"
 #include "fd_backup_cache.h"
 #include "fd_backup_shmem.h"
 #include "../../disco/metrics/fd_metrics.h"
@@ -39,6 +40,8 @@ FD_STATIC_ASSERT( RAW_BUF_SZ <= (1UL<<25),                   sort_off_bits );
 FD_STATIC_ASSERT( SORT_REC_MAX*sizeof(ulong) <= COMP_BUF_SZ, sort_scratch  );
 
 struct fd_snapzp {
+  ulong           ctrl_in_idx;
+  fd_backup_err_t error;
   fd_backup_cache_t  acc_cache[1];
 
   fd_backup_overrun_t * overrun;
@@ -198,15 +201,18 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->raw     = ctx->raw_buf1;
   ctx->raw_buf = (ZSTD_inBuffer){ .src = ctx->raw_buf1, .size = 0UL };
 
+  ctx->ctrl_in_idx = ULONG_MAX;
   for( ulong i=0UL; i<tile->in_cnt; i++ ) {
     fd_topo_link_t const * link = &topo->links[ tile->in_link_id[ i ] ];
+    if( 0==strcmp( link->name, "snapmk_out" ) ) ctx->ctrl_in_idx = i;
     if( 0==strcmp( link->name, "snapmk_zp" ) ) {
       ctx->snapmk_zp_mem    = topo->workspaces[ topo->objs[ link->dcache_obj_id ].wksp_id ].wksp;
       ctx->snapmk_zp_chunk0 = fd_dcache_compact_chunk0( ctx->snapmk_zp_mem, link->dcache );
       ctx->snapmk_zp_wmark  = fd_dcache_compact_wmark ( ctx->snapmk_zp_mem, link->dcache, link->mtu );
     }
   }
-  FD_TEST( ctx->snapmk_zp_mem );
+  FD_TEST( ctx->snapmk_zp_mem && ctx->ctrl_in_idx!=ULONG_MAX );
+  FD_TEST( tile->out_cnt==1UL && !strcmp( topo->links[ tile->out_link_id[0] ].name, "snapzp_mk" ) );
 
   /* discover snaprd_out link */
   ulong snaprd_wksp_id = fd_topo_find_wksp( topo, "snaprd_out" );
@@ -403,7 +409,6 @@ sort_recs( fd_snapzp_t * ctx ) {
 
 static int
 zip_flush( fd_snapzp_t * ctx ) {
-  if( FD_UNLIKELY( fd_backup_error( ctx->stats ) ) ) return 0;
   FD_CHECK_CRIT( !ctx->disk.active, "attempted to flush with active defrag op" );
 
   /* Nothing buffered */
@@ -518,8 +523,6 @@ zip_flush( fd_snapzp_t * ctx ) {
     ctx->snapshot_zstd_padding_sz += pad_sz;
   }
 
-  /* Another tile may have failed while we compressed the frame. */
-  if( FD_UNLIKELY( fd_backup_error( ctx->stats ) ) ) return 0;
   ulong off = __atomic_fetch_add( ctx->file_off, comp_asz, __ATOMIC_RELAXED );
   FD_TEST( fd_ulong_is_aligned( off,      4096UL ) );
   FD_TEST( fd_ulong_is_aligned( comp_asz, 4096UL ) );
@@ -558,7 +561,6 @@ accmeta_await_evict( fd_snapzp_t * ctx,
     FD_VOLATILE( *idx->epoch_slot ) = ULONG_MAX;
 
     if( FD_LIKELY( done ) ) break;
-    if( FD_UNLIKELY( fd_backup_error( ctx->stats ) ) ) return;
     FD_SPIN_PAUSE(); /* FIXME yield to OS instead? */
   }
 
@@ -922,12 +924,19 @@ returnable_frag( fd_snapzp_t *       ctx,
                  ulong               tsorig,
                  ulong               tspub,
                  fd_stem_context_t * stem ) {
-  (void)in_idx; (void)stem;
   ctx->idle_cnt = 0UL;
+  if( FD_UNLIKELY( in_idx==ctx->ctrl_in_idx ) ) {
+    if( sig==FD_SNAPMK_MSG_CTRL_ERROR ) ctx->error = FD_BACKUP_ERR_CANCELLED;
+    if( sig==FD_SNAPMK_MSG_CTRL_FAIL ) {
+      FD_TEST( ctx->error );
+      msg_done( ctx );
+      ctx->error = FD_BACKUP_SUCCESS;
+      fd_stem_publish( stem, 0UL, 0UL, 0UL, 0UL, fd_frag_meta_ctl( FD_BACKUP_ORIG_FAIL, 0, 1, 0 ), 0UL, 0UL );
+    }
+    return 0;
+  }
+  if( FD_UNLIKELY( ctx->error ) ) return 0; /* drain until FAIL */
   ulong orig = fd_frag_meta_ctl_orig( ctl );
-
-  /* Discard queued work until snapmk sends the reset. */
-  if( FD_UNLIKELY( fd_backup_error( ctx->stats ) && orig!=FD_BACKUP_ORIG_FAIL ) ) return 0;
 
 # define MSG_TRANSLATE( msg_type ) __extension__({ \
     FD_CHECK_CRIT( chunk >= ctx->snapmk_zp_chunk0 && chunk <= ctx->snapmk_zp_wmark && sz==sizeof(msg_type), "input frag bounds check failed: " #msg_type ); \
@@ -965,7 +974,6 @@ returnable_frag( fd_snapzp_t *       ctx,
     __atomic_store_n( &stats->io_blocked_ticks,    ctx->metrics.io_blocked_ticks-ctx->snapshot_io_blocked_ticks0, __ATOMIC_RELAXED );
     __atomic_store_n( &stats->uncompressed_sz,     ctx->snapshot_uncompressed_sz,    __ATOMIC_RELEASE );
     break;
-  case FD_BACKUP_ORIG_FAIL:
   case FD_BACKUP_ORIG_DONE:
     msg_done( ctx );
     break;
@@ -973,6 +981,12 @@ returnable_frag( fd_snapzp_t *       ctx,
     FD_LOG_CRIT(( "unknown backup instruction (orig=%lu, seq=%lu)", orig, seq ));
   }
 
+  /* A failed flush reports ERROR in place of its acknowledgment. */
+  if( FD_UNLIKELY( ctx->error ) ) {
+    fd_stem_publish( stem, 0UL, (ulong)ctx->error, 0UL, 0UL, fd_frag_meta_ctl( FD_BACKUP_ORIG_ERROR, 0, 0, 0 ), 0UL, 0UL );
+  } else if( FD_UNLIKELY( orig==FD_BACKUP_ORIG_FLUSH || orig==FD_BACKUP_ORIG_DONE ) ) {
+    fd_stem_publish( stem, 0UL, 0UL, 0UL, 0UL, ctl, 0UL, 0UL );
+  }
   return 0;
 }
 

@@ -7,16 +7,17 @@
 #include "../../util/archive/fd_tar.h"
 
 /* tango frag type in fd_frag_meta_t::ctl::orig
-   Used by links snapmk_zp, snaprd_out. */
+   Used by links snapmk_zp, snapzp_mk and snaprd_out. */
 #define FD_BACKUP_ORIG_START          1  /* mk->zp: start compressing */
 #define FD_BACKUP_ORIG_ACC_CACHE      2  /* mk->zp: pointers to cached account */
 #define FD_BACKUP_ORIG_ACC_DISK       3  /* mk->zp: disk offset to cold account */
-#define FD_BACKUP_ORIG_FLUSH          4  /* mk->zp: flush compress buffer */
-#define FD_BACKUP_ORIG_DONE           5  /* mk->zp: stop compressing; mk->replay: free bank_idx */
+#define FD_BACKUP_ORIG_FLUSH          4  /* mk->zp: flush buffer; zp->mk: flushed */
+#define FD_BACKUP_ORIG_DONE           5  /* mk->zp: stop compressing; zp->mk: done */
 #define FD_BACKUP_ORIG_ACC_DISK_BATCH 6  /* mk->zp: batch of cold accounts within one rd frag */
 #define FD_BACKUP_ORIG_DISK_FRAG      7  /* rd->mk: accdb file frag */
 #define FD_BACKUP_ORIG_ACC_DELTA      8  /* mk->zp: address of account */
-#define FD_BACKUP_ORIG_FAIL           9  /* mk->zp: discard pending work and return to idle */
+#define FD_BACKUP_ORIG_FAIL           9  /* rd/zp->mk: reset complete */
+#define FD_BACKUP_ORIG_ERROR         10  /* zp->mk: sig is the backup error */
 
 typedef enum {
   FD_BACKUP_SUCCESS = 0,

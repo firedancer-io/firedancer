@@ -62,7 +62,6 @@ test_pread( int    fd,
 }
 
 static fd_snaprd_t       ctx[1];
-static fd_backup_stats_t stats[1];
 static fd_stem_context_t stem[1];
 static fd_frag_meta_t *  mcache;
 static ulong             seqs[1];
@@ -96,7 +95,6 @@ setup( void ) {
   shmem->snapshot_sync = FD_ACCDB_SNAPSHOT_SYNC_RUNNING;
 
   ctx->accdb           = shmem;
-  ctx->stats           = stats;
   ctx->accdb_direct_fd = DIRECT_FD;
   ctx->out.mem         = mem;
   ctx->out.chunk0      = fd_dcache_compact_chunk0( mem, dcache );
@@ -147,7 +145,7 @@ run_read( void ) {
     int poll_in = 1;
     int busy    = 0;
     after_credit( ctx, stem, &poll_in, &busy );
-    FD_TEST( busy && !poll_in && !cr_avail[0] );
+    FD_TEST( busy && poll_in && !cr_avail[0] );
 
     fd_frag_meta_t const * m = mcache + fd_mcache_line_idx( seq0+frag_cnt, DEPTH );
     FD_TEST( m->seq==seq0+frag_cnt );
@@ -171,7 +169,7 @@ run_read( void ) {
     expect_cur = 0UL;
   }
   FD_TEST( expect_idx==ctx->part_cnt );
-  FD_TEST( ctx->state==SNAPRD_STATE_DONE );
+  FD_TEST( ctx->state==SNAPRD_STATE_IDLE );
   FD_TEST( ctx->metrics.bytes_read==expect_read );
   FD_TEST( read_bytes==expect_read );
   FD_TEST( ctx->metrics.export_progress_bytes==expect_total );
@@ -203,23 +201,25 @@ main( int     argc,
   /* 7 full frags take 4 short reads each, the two tails one each */
   FD_TEST( read_cnt==7UL*4UL+2UL );
 
-  /* Cancellation must produce a single end marker without a read. */
-  fd_backup_fail( stats, FD_BACKUP_ERR_CANCELLED );
-  uint const states[] = { SNAPRD_STATE_CAPTURE, SNAPRD_STATE_DRAIN, SNAPRD_STATE_READ };
-  for( ulong i=0UL; i<3UL; i++ ) {
+  /* ERROR stops reads.  FAIL acknowledges the reset exactly once. */
+  uint const states[] = { SNAPRD_STATE_IDLE, SNAPRD_STATE_CAPTURE, SNAPRD_STATE_DRAIN, SNAPRD_STATE_READ };
+  for( ulong i=0UL; i<4UL; i++ ) {
     ctx->state = states[ i ];
     ulong seq = seqs[0];
     ulong reads = read_cnt;
     int busy = 0;
     int poll_in = 1;
-    cr_avail[0] = 2UL;
+    cr_avail[0] = 1UL;
+    after_frag( ctx, 0UL, 0UL, FD_SNAPMK_MSG_CTRL_ERROR, 0UL, 0UL, 0UL, stem );
     after_credit( ctx, stem, &poll_in, &busy );
-    after_credit( ctx, stem, &poll_in, &busy );
-    FD_TEST( ctx->state==SNAPRD_STATE_DONE && seqs[0]==seq+1UL && read_cnt==reads );
+    FD_TEST( ctx->state==SNAPRD_STATE_ERROR && seqs[0]==seq && read_cnt==reads );
+    after_frag( ctx, 0UL, 1UL, FD_SNAPMK_MSG_CTRL_FAIL, 0UL, 0UL, 0UL, stem );
+    FD_TEST( ctx->state==SNAPRD_STATE_IDLE && seqs[0]==seq+1UL );
     fd_frag_meta_t const * m = mcache + fd_mcache_line_idx( seq, DEPTH );
-    FD_TEST( !m->tspub && fd_frag_meta_ctl_eom( m->ctl ) );
+    FD_TEST( !m->sz && fd_frag_meta_ctl_orig( m->ctl )==FD_BACKUP_ORIG_FAIL );
   }
-  fd_backup_reset( stats );
+  after_frag( ctx, 0UL, 2UL, FD_SNAPMK_MSG_CTRL_READ, 0UL, 0UL, 0UL, stem );
+  FD_TEST( ctx->state==SNAPRD_STATE_CAPTURE );
   ctx->part_cnt = 1UL;
   part_set( 0UL, 4096UL );
   FD_TEST( run_read()==1UL && read_bytes==4096UL );

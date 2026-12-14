@@ -3,9 +3,8 @@
    snapmk discovers accounts (zero copy) and generates compression jobs
    for downstream snapzp tiles (load balanced).
 
-   snapmk uses snaprd as a worker thread.  The snapmk's snaprd_out fseq
-   has an application region, which indicates when snaprd should spring
-   into action.  Once activated, it reads all accdb partitions into a
+   snapmk sends READ on snapmk_out to start the disk pass.  The
+   snaprd tile then reads all accdb partitions into a
    ring buffer (mcache/dcache).  snaprd is a separate worker thread
    because otherwise, snapmk would be blocked on synchronous I/O and
    waste time copying data.
@@ -40,10 +39,11 @@
    The snapmk tile achieves this by tracking the snapzp job -> snaprd
    frag seq in rd_shadow.
 
-   On error all tiles discard queued work.  If snaprd is
-   active, snapmk drains its link through the end marker.  It then
-   waits for every snapzp to acknowledge FAIL before truncating the
-   file and releasing the snapshot to accdb and replay. */
+   A compressor reports an error on its snapzp_mk link.  snapmk
+   broadcasts ERROR on snapmk_out so workers discard queued work.
+   Once every snapmk_zp link drains, snapmk broadcasts FAIL on the
+   same control link.  Each worker acknowledges FAIL after its last
+   output.  Only then can snapmk release the partial file and bank. */
 
 #define _GNU_SOURCE
 #define ZSTD_STATIC_LINKING_ONLY
@@ -109,9 +109,6 @@ FD_STATIC_ASSERT( SNAPMK_STATE_STARTUP_BURST==FD_METRICS_ENUM_SNAPMK_JOB_STATE_V
    Asserted at init.  Sizes the per-link snaprd-seq shadow rings. */
 #define FD_SNAPMK_ZP_DEPTH 1024
 
-/* Max number of reliable snapmk_out consumers */
-#define SNAPMK_OUT_CONS_MAX 64
-
 /* SNAPMK_STEM_BURST: number of snapmk_out frags published in one event
    loop cycle (snapmk_zp links are exempt) */
 #define SNAPMK_STEM_BURST 3UL
@@ -123,6 +120,9 @@ FD_STATIC_ASSERT( SNAPMK_STATE_STARTUP_BURST==FD_METRICS_ENUM_SNAPMK_JOB_STATE_V
 
 struct fd_snapmk {
   uint state;
+  fd_backup_err_t error;
+  int reset_sent;
+  int rd_reset_pending;
 
   fd_backup_cache_t acc_cache[1];
   visited_set_t *   visited_set;
@@ -151,7 +151,6 @@ struct fd_snapmk {
 
   atomic_ulong * rd_fseq;
   ulong          rd_tile_id;   /* snaprd, rung when a credit return finds it parked on backpressure */
-  atomic_ulong * rd_ctl;
   ulong          rd_seq;       /* seq of the snaprd frag last parsed */
   ulong          rd_seq_cache; /* last watermark published to snaprd */
   fd_wksp_t *    rd_in_mem;
@@ -169,15 +168,13 @@ struct fd_snapmk {
     ulong  chunk0;
     ulong  wmark;
 
-    ulong const * cons_fseq[ SNAPMK_OUT_CONS_MAX ];
-    ulong         cons_cnt;
     ulong *       seq_prod;
   } out;
 
   ulong zp_rr_idx; /* round-robin cursor over zp out links */
   ulong zp_ready;         /* bit set */
   ulong zp_flush_pending; /* bit set */
-  ulong zp_barrier[ SNAPZP_TILE_MAX ];
+  ulong zp_ack_pending;   /* compressors yet to acknowledge FLUSH, DONE or FAIL */
 
   fd_banks_t *    banks;
   fd_bank_t *     bank;
@@ -290,6 +287,7 @@ typedef struct fd_snapmk fd_snapmk_t;
 
 #define IN_KIND_REPLAY 1
 #define IN_KIND_SNAPRD 2
+#define IN_KIND_SNAPZP 3 /* plus compressor index */
 
 FD_FN_CONST static inline ulong
 scratch_align( void ) {
@@ -467,13 +465,14 @@ unprivileged_init( fd_topo_t const *      topo,
       FD_CHECK_CRIT( link->mtu<=UINT_MAX, "oob MTU" );
       ctx->rd_in_mem = link_wksp->wksp;
       ctx->rd_in_mtu = link->mtu;
-      /* fseq used for cnc and flow control of snaprd tile */
+      /* snaprd credits also track outstanding compressor reads */
       ulong * fseq = tile->in_link_fseq[ i ];
       FD_CHECK_ERR( fseq, "no fseq for snaprd_out link" );
       ctx->rd_fseq = (atomic_ulong *)fseq;
-      ctx->rd_ctl  = fd_fseq_app_laddr( fseq );
       ctx->rd_tile_id = fd_topo_find_link_producer( topo, link );
-      FD_STATIC_ASSERT( sizeof(ulong)<=FD_FSEQ_APP_FOOTPRINT, fseq_app_space );
+    } else if( 0==strcmp( link->name, "snapzp_mk" ) ) {
+      FD_TEST( link->kind_id<tile->out_cnt-1UL );
+      ctx->in_kind[ i ] = (ushort)(IN_KIND_SNAPZP+link->kind_id);
     } else {
       FD_LOG_ERR(( "Unexpected input link \"%s\"", link->name ));
     }
@@ -522,17 +521,6 @@ unprivileged_init( fd_topo_t const *      topo,
 
   FD_TEST( out_link->mcache );
   ctx->out.seq_prod = fd_mcache_seq_laddr( out_link->mcache );
-  ctx->out.cons_cnt = 0UL;
-  for( ulong j=0UL; j<topo->tile_cnt; j++ ) {
-    fd_topo_tile_t const * consumer = &topo->tiles[ j ];
-    for( ulong k=0UL; k<consumer->in_cnt; k++ ) {
-      if( FD_LIKELY( consumer->in_link_id[ k ]!=tile->out_link_id[ ctx->out.out_idx ] ) ) continue;
-      if( FD_UNLIKELY( !consumer->in_link_reliable[ k ] ) ) continue;
-      FD_CHECK_ERR( ctx->out.cons_cnt<SNAPMK_OUT_CONS_MAX, "too many snapmk_out consumers" );
-      FD_TEST( consumer->in_link_fseq[ k ] );
-      ctx->out.cons_fseq[ ctx->out.cons_cnt++ ] = consumer->in_link_fseq[ k ];
-    }
-  }
 
   ctx->zst = ZSTD_initStaticCStream( _zstd, ZSTD_estimateCStreamSize( FD_BACKUP_ZSTD_LEVEL ) );
   FD_TEST( ctx->zst );
@@ -925,16 +913,8 @@ zp_publish( fd_snapmk_t *       ctx,
   return seq;
 }
 
-/* broadcast is called repeatedly until a message has been sent to all
-   snapzp tiles.  Returns 1 if the message was sent to all tiles, 0
-   otherwise (call again).
-
-   broadcast_prepare must be called once before attempting to broadcast.
-
-   Typically, a barrier is installed before the broadcast (wait for all
-   snapzp tiles to catch up before broadcasting).  Then, another
-   barrier is installed at the broadcast (wait for all snapzp tiles to
-   ACK the broadcast before continuing). */
+/* FLUSH and DONE follow account data on each reliable work link.
+   The worker replies on snapzp_mk after processing the command. */
 
 static void
 broadcast_prepare( fd_snapmk_t * ctx ) {
@@ -946,43 +926,15 @@ broadcast( fd_snapmk_t *       ctx,
            fd_stem_context_t * stem,
            ulong               ctl,
            int *               charge_busy ) {
-  int did_work = 0;
-  ulong zp_cnt = ctx->zp_cnt;
-  for( ulong i=0UL; i<zp_cnt; i++ ) {
-    if( !fd_ulong_extract_bit( ctx->zp_flush_pending, (int)i ) ) continue;
-    if( !stem->cr_avail[ i ] ) continue;
+  for( ulong i=0UL; i<ctx->zp_cnt; i++ ) {
+    ulong bit = fd_ulong_mask_bit( (int)i );
+    if( !(ctx->zp_flush_pending & bit) || !stem->cr_avail[ i ] ) continue;
     zp_publish( ctx, stem, i, 0UL, 0UL, 0UL, ctl, 0UL, 0UL );
-    ctx->zp_barrier[ i ] = stem->seqs[ i ]; /* FINISH barrier */
-    ctx->zp_flush_pending &= ~fd_ulong_mask_bit( (int)i );
+    ctx->zp_flush_pending &= ~bit;
+    ctx->zp_ack_pending   |=  bit;
     *charge_busy = 1;
-    did_work = 1;
   }
-  if( (!ctx->zp_flush_pending) & (!did_work) ) {
-    return 1;
-  }
-  return 0;
-}
-
-/* barrier_install blocks this tile until all snapzp tiles have caught
-   up with the last published messages. */
-
-static void
-barrier_install( fd_snapmk_t *             ctx,
-                 fd_stem_context_t const * stem ) {
-  ulong zp_cnt = ctx->zp_cnt;
-  for( ulong i=0UL; i<zp_cnt; i++ ) {
-    ctx->zp_barrier[ i ] = stem->seqs[ i ]; /* FLUSH barrier */
-  }
-}
-
-/* Drain outstanding work, then send FAIL on each compressor link.
-   The second barrier waits for every compressor to consume FAIL. */
-static void
-snapmk_cancel( fd_snapmk_t *             ctx,
-               fd_stem_context_t const * stem ) {
-  barrier_install( ctx, stem );
-  broadcast_prepare( ctx );
-  ctx->state = SNAPMK_STATE_FAIL;
+  return !ctx->zp_flush_pending && !ctx->zp_ack_pending;
 }
 
 /* zp_rr_next picks a snapzp tile for a new job (ULONG_MAX if none are
@@ -1109,68 +1061,29 @@ check_credit( fd_snapmk_t *       ctx,
               int *               is_backpressured ) {
   (void)charge_busy;
 
-  if( FD_LIKELY( ctx->state!=SNAPMK_STATE_ACCDB_DISK ) ) {
-    clean_overruns( ctx );
-    if( FD_UNLIKELY( ctx->snap_idx!=UINT_MAX && ctx->state!=SNAPMK_STATE_FAIL && fd_backup_error( ctx->stats ) ) )
-      snapmk_cancel( ctx, stem );
-  }
+  if( ctx->state!=SNAPMK_STATE_ACCDB_DISK ) clean_overruns( ctx );
 
-  if( FD_LIKELY( ctx->state!=SNAPMK_STATE_IDLE &&
-                 ctx->state!=SNAPMK_STATE_SLEEP ) ) {
-    zp_sync_cr_avail( ctx, stem );
+  /* Keep polling replies while a data link is full.  The producers
+     check credits on each work link before publishing. */
+  if( FD_UNLIKELY( ctx->error && ctx->snap_idx!=UINT_MAX ) ) {
+    if( ctx->reset_sent ) rd_ack( ctx, stem );
+    *is_backpressured = 0;
+    return;
   }
-
   switch( ctx->state ) {
-  case SNAPMK_STATE_IDLE:
-  case SNAPMK_STATE_SLEEP:
-    break;
-
-  /* these state send jobs to snapzp tiles */
   case SNAPMK_STATE_ACCDB_DISK:
     rd_ack( ctx, stem );
-    if( FD_UNLIKELY( fd_backup_error( ctx->stats ) ) ) {
-      *is_backpressured = 0; /* drain snaprd even without compressor credits */
-      return;
-    }
-    if( FD_UNLIKELY( ctx->disk_out_idx>=0 ) ) {
-      if( FD_UNLIKELY( !fd_ulong_extract_bit( ctx->zp_ready, ctx->disk_out_idx ) ) ) {
-        *is_backpressured = 1;
-        return;
-      }
-    }
     __attribute__((fallthrough));
   case SNAPMK_STATE_START:
   case SNAPMK_STATE_ACCDB_CACHE:
   case SNAPMK_STATE_ACCDB_DELTA:
-    if( FD_UNLIKELY( !ctx->zp_ready ) ) {
-      *is_backpressured = 1;
-      return;
-    }
-    *is_backpressured = 0; /* undo stem backpressure */
-    break;
-
-  /* these states broadcast */
-  case SNAPMK_STATE_FAIL:
-    if( ctx->snap_idx==UINT_MAX || *is_backpressured ) break;
-    __attribute__((fallthrough));
   case SNAPMK_STATE_ACCDB_CACHE_FLUSH:
-  case SNAPMK_STATE_ACCDB_CACHE_FINISH:
   case SNAPMK_STATE_ACCDB_DISK_FLUSH:
-  case SNAPMK_STATE_ACCDB_DISK_FINISH:
   case SNAPMK_STATE_ACCDB_DELTA_FLUSH:
-  case SNAPMK_STATE_ACCDB_DELTA_FINISH: {
-    /* wait for snapzp tiles to acknowledge zp_barrier[*] */
+    zp_sync_cr_avail( ctx, stem );
     *is_backpressured = 0;
-    for( ulong i=0UL; i < ctx->zp_cnt; i++ ) {
-      if( FD_UNLIKELY( fd_seq_lt( fd_fseq_query( ctx->zp_cons_fseq[ i ] ), ctx->zp_barrier[ i ] ) ) ) {
-        *is_backpressured = 1;
-        return;
-      }
-    }
     break;
-  }
   default:
-    /* use default backpressure mechanism */
     break;
   }
 }
@@ -1376,6 +1289,9 @@ snapmk_msg_publish( fd_snapmk_t *       ctx,
   case FD_SNAPMK_MSG_STARTED: sz = sizeof(fd_snapmk_msg_started_t); break;
   case FD_SNAPMK_MSG_FAILED:  sz = sizeof(fd_snapmk_msg_failed_t);  break;
   case FD_SNAPMK_MSG_FOUND:   sz = sizeof(fd_snapmk_msg_found_t);   break;
+  case FD_SNAPMK_MSG_CTRL_READ:
+  case FD_SNAPMK_MSG_CTRL_ERROR:
+  case FD_SNAPMK_MSG_CTRL_FAIL: sz = 0UL; break;
   default:
     FD_LOG_CRIT(( "invalid msg_type %lu", msg_type ));
   }
@@ -1441,7 +1357,13 @@ after_credit( fd_snapmk_t *       ctx,
               fd_stem_context_t * stem,
               int *               poll_in,
               int *               charge_busy ) {
-  (void)poll_in;
+  if( FD_UNLIKELY( ctx->error && ctx->state!=SNAPMK_STATE_FAIL ) ) {
+    if( !stem->cr_avail[ ctx->out.out_idx ] ) return;
+    snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_CTRL_ERROR );
+    ctx->state = SNAPMK_STATE_FAIL;
+    *charge_busy = 1;
+    return;
+  }
 
   switch( ctx->state ) {
   case SNAPMK_STATE_IDLE:
@@ -1495,9 +1417,9 @@ after_credit( fd_snapmk_t *       ctx,
     }
     break;
   case SNAPMK_STATE_ACCDB_CACHE: {
+    if( !ctx->zp_ready ) break;
     *charge_busy = 1;
     if( FD_UNLIKELY( !snapmk_accdb_cache( ctx, stem ) ) ) {
-      barrier_install( ctx, stem );
       broadcast_prepare( ctx );
       ctx->state = SNAPMK_STATE_ACCDB_CACHE_FLUSH;
     }
@@ -1518,7 +1440,7 @@ after_credit( fd_snapmk_t *       ctx,
     /* done snapshotting accdb cache;
        now instruct snaprd tile to start reading accdb disk data */
     ctx->state = SNAPMK_STATE_ACCDB_DISK;
-    atomic_fetch_add_explicit( ctx->rd_ctl, 1UL, memory_order_release );
+    snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_CTRL_READ );
     break;
   case SNAPMK_STATE_ACCDB_DISK:
     /* driven by returnable_frag */
@@ -1533,9 +1455,9 @@ after_credit( fd_snapmk_t *       ctx,
     break;
   }
   case SNAPMK_STATE_ACCDB_DELTA: {
+    if( !ctx->zp_ready ) break;
     *charge_busy = 1;
     if( FD_UNLIKELY( !snapmk_accdb_delta( ctx, stem ) ) ) {
-      barrier_install( ctx, stem );
       broadcast_prepare( ctx );
       ctx->state = SNAPMK_STATE_ACCDB_DELTA_FLUSH;
     }
@@ -1572,7 +1494,7 @@ after_credit( fd_snapmk_t *       ctx,
        now write end-of-snapshot marker */
     *charge_busy = 1;
     snapmk_eof_marker( ctx );
-    if( FD_UNLIKELY( fd_backup_error( ctx->stats ) ) ) break;
+    if( FD_UNLIKELY( ctx->error ) ) break;
     snapmk_done_rename( ctx );
     broadcast_prepare( ctx );
     break;
@@ -1644,12 +1566,23 @@ after_credit( fd_snapmk_t *       ctx,
   }
   case SNAPMK_STATE_FAIL: {
     if( ctx->snap_idx!=UINT_MAX ) {
-      ulong ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_FAIL, 0, 1, 0 );
-      if( !broadcast( ctx, stem, ctl, charge_busy ) ) break;
+      if( !ctx->reset_sent ) {
+        /* RESET must not overtake work on a different link. */
+        for( ulong i=0UL; i<ctx->zp_cnt; i++ )
+          if( fd_seq_lt( fd_fseq_query( ctx->zp_cons_fseq[ i ] ), stem->seqs[ i ] ) ) return;
+        if( !stem->cr_avail[ ctx->out.out_idx ] ) break;
+        snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_CTRL_FAIL );
+        ctx->reset_sent       = 1;
+        ctx->rd_reset_pending = 1;
+        ctx->zp_ack_pending   = fd_ulong_mask( 0, (int)ctx->zp_cnt-1 );
+        *charge_busy = 1;
+        break;
+      }
+      if( ctx->rd_reset_pending || ctx->zp_ack_pending || stem->cr_avail[ ctx->out.out_idx ]<SNAPMK_STEM_BURST ) break;
       snapmk_discard( ctx );
       snapshot_sync_transition( ctx, FD_ACCDB_SNAPSHOT_SYNC_RUNNING, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
     }
-    fd_backup_err_t err = fd_backup_reset( ctx->stats );
+    fd_backup_err_t err = ctx->error;
     if( err==FD_BACKUP_ERR_CANCELLED ) {
       FD_LOG_WARNING(( "cancelled %s snapshot at slot %lu",
                        ctx->incremental ? "incremental" : "full", ctx->bank->f.slot ));
@@ -1666,9 +1599,12 @@ after_credit( fd_snapmk_t *       ctx,
     };
     snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_FAILED );
     fd_event_report_snapshot_created( ev );
-    ctx->snap_idx = UINT_MAX;
-    ctx->state    = SNAPMK_STATE_SLEEP;
-    *charge_busy  = 1;
+    ctx->snap_idx   = UINT_MAX;
+    ctx->error      = FD_BACKUP_SUCCESS;
+    ctx->reset_sent = 0;
+    ctx->state      = SNAPMK_STATE_SLEEP;
+    *charge_busy    = 1;
+    *poll_in        = 0;
     break;
   }
   case SNAPMK_STATE_STARTUP: /* wait for startup */
@@ -1851,7 +1787,7 @@ snap_start( fd_snapmk_t *                  ctx,
   if( FD_UNLIKELY( sync_ack==FD_ACCDB_SNAPSHOT_SYNC_FAIL ) ) {
     FD_LOG_WARNING(( "cannot create incremental snapshot, too many accounts changed (increase [snapshots.max_incremental_snapshot_accounts])" ));
     snapshot_sync_transition( ctx, FD_ACCDB_SNAPSHOT_SYNC_FAIL, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
-    fd_backup_fail( ctx->stats, FD_BACKUP_ERR_TOO_MANY_ACCOUNTS );
+    ctx->error = FD_BACKUP_ERR_TOO_MANY_ACCOUNTS;
     ctx->state = SNAPMK_STATE_FAIL;
     return -1;
   }
@@ -1978,10 +1914,6 @@ snaprd_frag( fd_snapmk_t *       ctx,
 
   fd_snapmk_accparse_t * parse = ctx->accparse;
   ctx->rd_seq = seq;
-  if( FD_UNLIKELY( fd_backup_error( ctx->stats ) ) ) {
-    if( fd_frag_meta_ctl_eom( ctl ) ) snapmk_cancel( ctx, stem );
-    return 0;
-  }
   if( FD_LIKELY( !parse->input_active ) ) {
     uchar const * data = fd_chunk_to_laddr_const( ctx->rd_in_mem, chunk );
     parse->data            = data;
@@ -2055,7 +1987,6 @@ snaprd_frag( fd_snapmk_t *       ctx,
                         parse->acc_off, parse->acc_sz, parse->pub_pending ));
         }
         ctx->disk_out_idx = -1;
-        barrier_install( ctx, stem );
         broadcast_prepare( ctx );
         ctx->state = SNAPMK_STATE_ACCDB_DISK_FLUSH;
       }
@@ -2118,9 +2049,32 @@ returnable_frag( fd_snapmk_t *       ctx,
     ctx->replay_in_seq_cons = fd_seq_inc( seq, 1UL );
     return 0;
   case IN_KIND_SNAPRD:
+    if( FD_UNLIKELY( ctx->error ) ) {
+      /* FAIL follows any reads still in flight. */
+      ctx->rd_seq = fd_seq_inc( seq, 1UL );
+      if( fd_frag_meta_ctl_orig( ctl )==FD_BACKUP_ORIG_FAIL ) {
+        FD_TEST( ctx->rd_reset_pending );
+        ctx->rd_reset_pending = 0;
+      }
+      return 0;
+    }
     return snaprd_frag( ctx, stem, seq, sig, chunk, ctl, tspub );
-  default:
-    FD_LOG_CRIT(( "unexpected msg from link %lu with sig %lu", in_idx, sig ));
+  default: {
+    ulong i = ctx->in_kind[ in_idx ] - IN_KIND_SNAPZP;
+    FD_TEST( i<ctx->zp_cnt );
+    ulong orig = fd_frag_meta_ctl_orig( ctl );
+    if( FD_UNLIKELY( orig==FD_BACKUP_ORIG_ERROR ) ) {
+      FD_TEST( sig!=FD_BACKUP_SUCCESS );
+      if( !ctx->error ) ctx->error = (fd_backup_err_t)sig;
+      return 0;
+    }
+    if( FD_UNLIKELY( ctx->error && orig!=FD_BACKUP_ORIG_FAIL ) ) return 0;
+    FD_TEST( orig==FD_BACKUP_ORIG_FLUSH || orig==FD_BACKUP_ORIG_DONE || (orig==FD_BACKUP_ORIG_FAIL && ctx->reset_sent) );
+    ulong bit = fd_ulong_mask_bit( (int)i );
+    FD_TEST( ctx->zp_ack_pending & bit );
+    ctx->zp_ack_pending &= ~bit;
+    return 0;
+  }
   }
 }
 
