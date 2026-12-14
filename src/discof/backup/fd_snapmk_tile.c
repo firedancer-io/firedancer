@@ -2044,48 +2044,41 @@ returnable_frag( fd_snapmk_t *       ctx,
                  ulong               tspub,
                  fd_stem_context_t * stem ) {
   (void)sz; (void)tsorig;
-  switch( ctx->in_kind[ in_idx ] ) {
-  case IN_KIND_REPLAY:
-    switch( sig ) {
-    case REPLAY_SIG_SNAP_START: {
-      fd_replay_snap_start_t const * msg = fd_chunk_to_laddr_const( ctx->replay_in_mem, chunk );
-      int res = snap_start( ctx, stem, msg );
-      if( res==0 ) return 1; /* not ready yet */
-      break;
-    }
-    default:
-      FD_LOG_ERR(( "unexpected replay_snapmk message (sig=%lu)", sig ));
-    }
+  ulong kind = ctx->in_kind[ in_idx ];
+  if( kind==IN_KIND_REPLAY ) {
+    if( FD_UNLIKELY( sig!=REPLAY_SIG_SNAP_START ) ) FD_LOG_ERR(( "unexpected replay_snapmk message (sig=%lu)", sig ));
+    fd_replay_snap_start_t const * msg = fd_chunk_to_laddr_const( ctx->replay_in_mem, chunk );
+    if( !snap_start( ctx, stem, msg ) ) return 1; /* not ready yet */
     ctx->replay_in_seq_cons = fd_seq_inc( seq, 1UL );
     return 0;
-  case IN_KIND_SNAPRD:
-    if( FD_UNLIKELY( ctx->error ) ) {
-      /* FAIL follows any reads still in flight. */
-      ctx->rd_seq = fd_seq_inc( seq, 1UL );
-      if( fd_frag_meta_ctl_orig( ctl )==FD_BACKUP_ORIG_FAIL ) {
-        FD_TEST( ctx->rd_reset_pending );
-        ctx->rd_reset_pending = 0;
-      }
-      return 0;
+  }
+
+  ulong orig = fd_frag_meta_ctl_orig( ctl );
+  if( FD_UNLIKELY( orig==FD_BACKUP_ORIG_ERROR ) ) {
+    FD_TEST( ctx->snap_idx!=UINT_MAX && sig!=FD_BACKUP_SUCCESS );
+    if( !ctx->error ) ctx->error = (fd_backup_err_t)sig;
+  }
+
+  if( kind==IN_KIND_SNAPRD ) {
+    if( FD_LIKELY( !ctx->error ) ) return snaprd_frag( ctx, stem, seq, sig, chunk, ctl, tspub );
+    /* FAIL follows any reads still in flight. */
+    ctx->rd_seq = fd_seq_inc( seq, 1UL );
+    if( orig==FD_BACKUP_ORIG_FAIL ) {
+      FD_TEST( ctx->rd_reset_pending );
+      ctx->rd_reset_pending = 0;
     }
-    return snaprd_frag( ctx, stem, seq, sig, chunk, ctl, tspub );
-  default: {
-    ulong i = ctx->in_kind[ in_idx ] - IN_KIND_SNAPZP;
-    FD_TEST( i<ctx->zp_cnt );
-    ulong orig = fd_frag_meta_ctl_orig( ctl );
-    if( FD_UNLIKELY( orig==FD_BACKUP_ORIG_ERROR ) ) {
-      FD_TEST( sig!=FD_BACKUP_SUCCESS );
-      if( !ctx->error ) ctx->error = (fd_backup_err_t)sig;
-      return 0;
-    }
-    if( FD_UNLIKELY( ctx->error && orig!=FD_BACKUP_ORIG_FAIL ) ) return 0;
-    FD_TEST( orig==FD_BACKUP_ORIG_FLUSH || orig==FD_BACKUP_ORIG_DONE || (orig==FD_BACKUP_ORIG_FAIL && ctx->reset_sent) );
-    ulong bit = fd_ulong_mask_bit( (int)i );
-    FD_TEST( ctx->zp_ack_pending & bit );
-    ctx->zp_ack_pending &= ~bit;
     return 0;
   }
-  }
+
+  /* A late FLUSH reply cannot acknowledge a reset. */
+  if( FD_UNLIKELY( ctx->error && orig!=FD_BACKUP_ORIG_FAIL ) ) return 0;
+  ulong i = kind - IN_KIND_SNAPZP;
+  FD_TEST( i<ctx->zp_cnt );
+  FD_TEST( orig==FD_BACKUP_ORIG_FLUSH || orig==FD_BACKUP_ORIG_DONE || (orig==FD_BACKUP_ORIG_FAIL && ctx->reset_sent) );
+  ulong bit = fd_ulong_mask_bit( (int)i );
+  FD_TEST( ctx->zp_ack_pending & bit );
+  ctx->zp_ack_pending &= ~bit;
+  return 0;
 }
 
 static void
