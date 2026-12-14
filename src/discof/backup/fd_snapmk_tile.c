@@ -104,6 +104,10 @@ FD_STATIC_ASSERT( SNAPMK_STATE_STARTUP_BURST==FD_METRICS_ENUM_SNAPMK_JOB_STATE_V
    Asserted at init.  Sizes the per-link snaprd-seq shadow rings. */
 #define FD_SNAPMK_ZP_DEPTH 1024
 
+/* At 400 bytes per account, a full range gives snapzp 50 MiB of
+   uncompressed records to group into 32 MiB frames. */
+#define SNAPMK_DELTA_RANGE_MAX (131072UL)
+
 /* Max number of reliable snapmk_out consumers */
 #define SNAPMK_OUT_CONS_MAX 64
 
@@ -205,9 +209,8 @@ struct fd_snapmk {
   ulong base_slot;
 
   struct {
-    fd_accdb_delta_t const * pool;
-    ulong                    ele_cnt;
-    ulong                    ele_total;
+    ulong ele_cnt;
+    ulong ele_total;
   } delta;
 
   /* replay in link */
@@ -442,7 +445,6 @@ unprivileged_init( fd_topo_t const *      topo,
   }
   ctx->accdb_root_fork = &accdb_shmem_ro->root_fork_id;
 
-  ctx->delta.pool      = (fd_accdb_delta_t const *)( (uchar const *)accdb_shmem_ro + accdb_shmem_ro->delta.ele_off );
   ctx->delta.ele_cnt   = 0UL;
   ctx->delta.ele_total = 0UL;
 
@@ -727,7 +729,7 @@ snapmk_status_cache_prepare( fd_snapmk_t * ctx ) {
   FD_STATIC_ASSERT( RAW_BUF_SZ>=FD_RUNTIME_ACC_SZ_MAX, raw_buf_sz );
   fd_accdb_read_one_nocache( ctx->accdb, bank->accdb_fork_id, fd_sysvar_slot_history_id.uc,
                              &slot_history_lamports, &slot_history_exec, slot_history_owner,
-                             ctx->raw, &slot_history_sz );
+                             ctx->raw, &slot_history_sz, NULL );
   if( FD_UNLIKELY( !slot_history_lamports ) ) slot_history_sz = 0UL;
   fd_txncache_writer_init( ctx->txncache_writer, ctx->txncache, bank->f.slot, ctx->raw, slot_history_sz, ctx->status_cache_writer_arena, ctx->status_cache_writer_arena_sz );
   ctx->status_cache_sz          = 0UL;
@@ -1253,25 +1255,24 @@ snapmk_accdb_cache( fd_snapmk_t *       ctx,
   return 1;
 }
 
-/* snapmk_accdb_delta drains a batch of incremental snapshot accounts
-   and passes them to snapzp for a compression job. */
+/* snapmk_accdb_delta sends one contiguous range to a ready snapzp
+   tile.  Returns zero once all accounts have been assigned. */
 
 static int
 snapmk_accdb_delta( fd_snapmk_t *       ctx,
                     fd_stem_context_t * stem ) {
-  ulong out_idx = zp_rr_next( ctx );
+  if( FD_UNLIKELY( ctx->delta.ele_cnt==ctx->delta.ele_total ) ) return 0;
 
-  fd_backup_delta_msg_t batch = {0};
-  while( batch.cnt<FD_BACKUP_CACHE_PARA && ctx->delta.ele_cnt<ctx->delta.ele_total ) {
-    fd_accdb_delta_t const * cur = &ctx->delta.pool[ ctx->delta.ele_cnt++ ];
-    fd_memcpy( &batch.pubkey[ batch.cnt ], cur->pubkey, sizeof(fd_pubkey_t) );
-    batch.cnt++;
-  }
-  if( FD_UNLIKELY( !batch.cnt ) ) return 0;
-
+  /* Limit each job to a worker's share of a small delta. */
+  ulong per_tile = (ctx->delta.ele_total+ctx->zp_cnt-1UL)/ctx->zp_cnt;
+  ulong cnt      = fd_ulong_min( per_tile, SNAPMK_DELTA_RANGE_MAX );
+  ulong out_idx  = zp_rr_next( ctx );
   ulong chunk;
-  void * payload = zp_alloc( ctx, out_idx, sizeof(fd_backup_delta_msg_t), &chunk );
-  fd_memcpy( payload, &batch, sizeof(fd_backup_delta_msg_t) );
+  fd_backup_delta_msg_t * msg = zp_alloc( ctx, out_idx, sizeof(fd_backup_delta_msg_t), &chunk );
+  msg->idx_lo        = (uint)ctx->delta.ele_cnt;
+  ctx->delta.ele_cnt = fd_ulong_min( ctx->delta.ele_cnt+cnt, ctx->delta.ele_total );
+  msg->idx_hi        = (uint)ctx->delta.ele_cnt;
+
   ulong ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_ACC_DELTA, 0, 0, 0 );
   zp_publish( ctx, stem, out_idx, 0UL, chunk, sizeof(fd_backup_delta_msg_t), ctl, 0UL, 0UL );
 

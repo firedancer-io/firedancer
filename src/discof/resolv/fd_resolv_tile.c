@@ -314,7 +314,7 @@ peek_alut( fd_resolv_ctx_t *  ctx,
   int   executable;
   ulong data_len;
   fd_accdb_read_one_nocache( ctx->accdb, ctx->bank->accdb_fork_id, addr_lut_acc.uc,
-                             &lamports, &executable, ctx->alut_owner, ctx->alut_data, &data_len );
+                             &lamports, &executable, ctx->alut_owner, ctx->alut_data, &data_len, NULL );
   if( FD_UNLIKELY( !lamports ) ) return FD_RUNTIME_TXN_ERR_ADDRESS_LOOKUP_TABLE_NOT_FOUND;
 
   return fd_alut_interp_next( interp, &addr_lut_acc, ctx->alut_owner, ctx->alut_data, data_len );
@@ -328,7 +328,7 @@ refresh_slot_hashes( fd_resolv_ctx_t * ctx ) {
   int   executable;
   ulong data_len;
   fd_accdb_read_one_nocache( ctx->accdb, ctx->bank->accdb_fork_id, fd_sysvar_slot_hashes_id.uc,
-                             &lamports, &executable, ctx->alut_owner, ctx->alut_data, &data_len );
+                             &lamports, &executable, ctx->alut_owner, ctx->alut_data, &data_len, NULL );
   ctx->slot_hashes_sz = lamports ? fd_ulong_min( data_len, FD_SYSVAR_SLOT_HASHES_BINCODE_SZ ) : 0UL;
   fd_memcpy( ctx->slot_hashes_data, ctx->alut_data, ctx->slot_hashes_sz );
 }

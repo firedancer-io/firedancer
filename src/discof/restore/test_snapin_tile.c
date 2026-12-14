@@ -342,8 +342,10 @@ mock_accdb_read_one_nocache( fd_accdb_t *       accdb,
                              int *              out_executable,
                              uchar *            out_owner,
                              uchar *            out_data,
-                             ulong *            out_data_len ) {
+                             ulong *            out_data_len,
+                             ulong *            opt_disk_off ) {
   (void)accdb;
+  FD_TEST( !opt_disk_off );
   test_sysvar_t const * sv = &test_slot_history;
   if( memcmp( pubkey, fd_sysvar_slot_history_id.uc, 32UL ) ) {
     ulong idx;

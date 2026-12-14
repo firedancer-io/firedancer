@@ -3010,7 +3010,8 @@ fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
                            int *              out_executable,
                            uchar *            out_owner,
                            uchar *            out_data,
-                           ulong *            out_data_len ) {
+                           ulong *            out_data_len,
+                           ulong *            opt_disk_off ) {
   /* The epoch keeps the accmeta and its record alive */
   FD_COMPILER_MFENCE();
   FD_VOLATILE( *accdb->my_epoch_slot ) = FD_VOLATILE_CONST( accdb->shmem->epoch );
@@ -3045,11 +3046,8 @@ fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
 
   accdb->metrics->accounts_acquired_per_class[ fd_accdb_cache_class( FD_ACCDB_SIZE_DATA( FD_VOLATILE_CONST( accmeta->executable_size ) ) ) ]++;
 
-  /* Copy from the line without holding it, else read the disk.  A
-     dirty version has no record yet, so retry until it is clean.  The
-     fields are stable while another fork can see the version, but an
-     overwrite on its own fork changes them, so each try reloads them:
-     the lengths are those of the word the copy is checked against. */
+  /* An overwrite on the same fork can change the length.  Reload it
+     with the word we validate on each attempt. */
   ulong lamports;
   uint  es;
   ulong data_len;
@@ -3060,13 +3058,17 @@ fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
     es       = FD_ACCDB_DATA_ES( d );
     data_len = FD_ACCDB_SIZE_DATA( es );
     ulong read_len = out_data ? data_len : 0UL;
+
+    /* Use the cached owner and data only if the copy stayed valid. */
     FD_COMPILER_MFENCE();  /* the word before the line */
-    if( FD_LIKELY( FD_ACCDB_SIZE_CACHE_VALID( FD_ACCDB_DATA_ES( d ) ) &&
+    if( FD_LIKELY( FD_ACCDB_SIZE_CACHE_VALID( es ) &&
                    fd_accdb_line_read_unheld( line_at( accdb, FD_ACCDB_DATA_CIDX( d ) ), &accmeta->data, d, out_owner, out_data, read_len ) ) ) {
       result = FD_ACCDB_READ_ONE_NOCACHE_CACHE;
       accdb->metrics->bytes_copied += read_len;
       break;
     }
+
+    /* A dirty version has no disk record yet. */
     ulong off = fd_accdb_acc_offset( accmeta );
     if( FD_UNLIKELY( off==FD_ACCDB_OFF_DEAD ) ) goto done;   /* unlinked under us */
     if( FD_UNLIKELY( !FD_ACCDB_OFF_CLEAN( off ) ) ) {
@@ -3078,10 +3080,18 @@ fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
        the word unchanged, the clean offset is the record d sizes */
     if( FD_UNLIKELY( FD_VOLATILE_CONST( accmeta->data )!=d ) ) continue;
     accdb->metrics->accounts_not_found_per_class[ fd_accdb_cache_class( data_len ) ]++;
-    fd_racesan_hook( "accdb_nocache:pre_preadv2" );
+
+    /* The snapshot producer groups disk reads by offset. */
     ulong start = off+offsetof( fd_accdb_disk_meta_t, owner );
-    read_full( accdb, start, out_owner, 32UL );
-    if( read_len ) read_full( accdb, start+32UL, out_data, read_len );
+    if( opt_disk_off ) {
+      FD_CHECK_CRIT( fd_accdb_snapshot_sync_state( &accdb->shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING &&
+                     fork_id.val==accdb->shmem->root_fork_id.val, "snapshot must hold the root" );
+      *opt_disk_off = start;
+    } else {
+      fd_racesan_hook( "accdb_nocache:pre_preadv2" );
+      read_full( accdb, start, out_owner, 32UL );
+      if( read_len ) read_full( accdb, start+32UL, out_data, read_len );
+    }
     result = FD_ACCDB_READ_ONE_NOCACHE_DISK;
     break;
   }
@@ -3095,6 +3105,19 @@ done:
   return result;
 }
 
+ulong
+fd_accdb_snapshot_read( fd_accdb_t * accdb,
+                        ulong        off,
+                        uchar *      buf,
+                        ulong        sz ) {
+  FD_CHECK_CRIT( fd_accdb_snapshot_sync_state( &accdb->shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING,
+                 "snapshot disk read outside snapshot production" );
+  ulong part_sz = accdb->shmem->partition_sz;
+  sz = fd_ulong_min( sz, part_sz - off%part_sz );
+  read_full( accdb, off, buf, sz );
+  return sz;
+}
+
 int
 fd_accdb_read_one_meta( fd_accdb_t *       accdb,
                         fd_accdb_fork_id_t fork_id,
@@ -3104,7 +3127,7 @@ fd_accdb_read_one_meta( fd_accdb_t *       accdb,
   ulong lamports;
   int   executable;
   return fd_accdb_read_one_nocache( accdb, fork_id, pubkey, &lamports, &executable,
-                                   out_owner, NULL, out_data_len );
+                                   out_owner, NULL, out_data_len, NULL );
 }
 
 int

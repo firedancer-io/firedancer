@@ -15,7 +15,7 @@
 #define FD_BACKUP_ORIG_DONE           5  /* mk->zp: stop compressing; mk->replay: free bank_idx */
 #define FD_BACKUP_ORIG_ACC_DISK_BATCH 6  /* mk->zp: batch of cold accounts within one rd frag */
 #define FD_BACKUP_ORIG_DISK_FRAG      7  /* rd->mk: accdb file frag */
-#define FD_BACKUP_ORIG_ACC_DELTA      8  /* mk->zp: address of account */
+#define FD_BACKUP_ORIG_ACC_DELTA      8  /* mk->zp: delta pool range */
 
 /* FD_BACKUP_CACHE_PARA controls the batch size of ultra-sparse random
    index lookups from acc_map.  Tunes memory-level parallelism settings
@@ -105,12 +105,12 @@ struct fd_backup_disk_batch_msg {
 };
 typedef struct fd_backup_disk_batch_msg fd_backup_disk_batch_msg_t;
 
-/* fd_backup_delta_msg_t is a batch of incremental snapshot accounts by
-   address. */
+/* fd_backup_delta_msg_t assigns the delta pool range [idx_lo,idx_hi)
+   to one snapzp tile. */
 
 struct fd_backup_delta_msg {
-  uint        cnt;
-  fd_pubkey_t pubkey[ FD_BACKUP_CACHE_PARA ];
+  uint idx_lo;
+  uint idx_hi;
 };
 
 typedef struct fd_backup_delta_msg fd_backup_delta_msg_t;

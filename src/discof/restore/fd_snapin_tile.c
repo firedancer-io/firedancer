@@ -639,7 +639,7 @@ read_sysvar( fd_snapin_tile_t *      ctx,
   uchar owner[ 32UL ];
   int   source = fd_accdb_read_one_nocache( ctx->accdb, fork_id, sysvar->id->uc,
                                             lamports, &executable, owner,
-                                            ctx->staged.data, data_len );
+                                            ctx->staged.data, data_len, NULL );
   if( source==FD_ACCDB_READ_ONE_NOCACHE_MISS ) {
     if( FD_UNLIKELY( sysvar->required ) ) {
       FD_LOG_WARNING(( "%s sysvar account was not present in the accounts database", sysvar->name ));
