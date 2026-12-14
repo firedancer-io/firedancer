@@ -353,10 +353,13 @@ drain_answers( fd_adns_t * adns,
     if( FD_UNLIKELY( answer[ 4 ]!=req->query[ 4 ] || answer[ 5 ]!=req->query[ 5 ] ) ) continue;
     if( FD_UNLIKELY( memcmp( answer+12, req->query+12, (ulong)req->qlen-12UL ) ) ) continue;
 
+    int rcode = answer[ 3 ]&15;
+    if( FD_UNLIKELY( rcode==5 ) ) continue; /* REFUSED applies only to this nameserver. */
+
     /* FORMERR/NOTIMP from an EDNS0-unaware server: resend plain.
        Guarantee a send remains, else attempts:1 expires the request
        at the sends_left check instead of retrying. */
-    if( FD_UNLIKELY( ((answer[ 3 ]&15)==1 || (answer[ 3 ]&15)==4) && !req->no_edns ) ) {
+    if( FD_UNLIKELY( (rcode==1 || rcode==4) && !req->no_edns ) ) {
       req->no_edns        = 1;
       req->sends_left     = fd_uint_max( req->sends_left, 1U );
       req->deadline_nanos = 0L; /* due immediately */
