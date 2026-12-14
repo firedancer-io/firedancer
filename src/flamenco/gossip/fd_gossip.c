@@ -59,6 +59,7 @@ typedef struct stake stake_t;
 struct fd_gossip_private {
   uchar               identity_pubkey[ 32UL ];
   ulong               identity_stake;
+  ulong               snapshot_hashes_wallclock; /* our latest publication or withdrawal, in ms */
 
   fd_gossip_metrics_t metrics[1];
 
@@ -271,6 +272,7 @@ fd_gossip_sign_response( fd_gossip_t *       gossip,
   }
   case SIGN_PEND_VALUE: {
     fd_gossip_value_t * value = gossip->sign_pend[ idx ].value;
+    if( FD_UNLIKELY( value->tag==FD_GOSSIP_VALUE_SNAPSHOT_HASHES && value->wallclock<gossip->snapshot_hashes_wallclock ) ) break;
     fd_memcpy( value->signature, signature, 64UL );
     int origin_active = 0; /* Value doesn't matter, since is_me=1 it's never used. */
     if( FD_UNLIKELY( fd_crds_insert( gossip->crds, value, data, sz, gossip->identity_stake, origin_active, 1, 0, now, stem, NULL ) ) ) break;
@@ -444,6 +446,7 @@ fd_gossip_new( void *                           shmem,
 
   gossip->sign_pend_head = 0UL;
   gossip->sign_pend_cnt  = 0UL;
+  gossip->snapshot_hashes_wallclock = 0UL;
   gossip->my_contact_info.crds_val_sz = 0UL;
   gossip->my_contact_info.gen         = 0UL;
   gossip->my_contact_info.refresh_due = 0;
@@ -820,6 +823,12 @@ rx_values( fd_gossip_t *             gossip,
     ulong origin_stake = get_stake( gossip, value->origin );
     int is_me = !memcmp( value->origin, gossip->identity_pubkey, 32UL );
 
+    /* Peers can echo our hashes after we withdraw them. */
+    if( FD_UNLIKELY( is_me && value->tag==FD_GOSSIP_VALUE_SNAPSHOT_HASHES && value->wallclock<gossip->snapshot_hashes_wallclock ) ) {
+      results[ i ] = -1L;
+      continue;
+    }
+
     int origin_ping_tracker_active = 0;
     fd_ip4_port_t origin_addr = { 0 };
     fd_ip4_port_t prev_addr   = { 0 };
@@ -1102,16 +1111,27 @@ int
 fd_gossip_push_snapshot_hashes( fd_gossip_t *                       gossip,
                                 fd_gossip_snapshot_hashes_t const * snapshot_hashes,
                                 long                                now ) {
+  /* Peers keep the newest wallclock.  Avoid ties within a millisecond. */
   fd_gossip_value_t value = {
     .tag             = FD_GOSSIP_VALUE_SNAPSHOT_HASHES,
-    .wallclock       = (ulong)FD_NANOSEC_TO_MILLI( now ),
+    .wallclock       = fd_ulong_max( (ulong)FD_NANOSEC_TO_MILLI( now ), gossip->snapshot_hashes_wallclock+1UL ),
     .snapshot_hashes = {
       *snapshot_hashes
     },
   };
   fd_memcpy( value.origin, gossip->identity_pubkey, 32UL );
 
-  return fd_gossip_push( gossip, &value );
+  if( FD_UNLIKELY( fd_gossip_push( gossip, &value ) ) ) return -1;
+  gossip->snapshot_hashes_wallclock = value.wallclock;
+  return 0;
+}
+
+void
+fd_gossip_clear_snapshot_hashes( fd_gossip_t * gossip,
+                                 long          now ) {
+  /* A signing request may already be dated ahead of the local clock. */
+  gossip->snapshot_hashes_wallclock = fd_ulong_max( gossip->snapshot_hashes_wallclock, (ulong)FD_NANOSEC_TO_MILLI( now ) )+1UL;
+  fd_crds_expire_snapshot_hashes( gossip->crds, gossip->identity_pubkey, now );
 }
 
 static void
