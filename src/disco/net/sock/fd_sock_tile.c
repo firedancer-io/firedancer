@@ -1,4 +1,4 @@
-#define _GNU_SOURCE /* dup3 */
+#define _GNU_SOURCE /* recvmmsg, sendmmsg */
 #include "fd_sock_tile_private.h"
 #include "../fd_net_tile.h"
 #include "../../fd_disco_base.h"
@@ -9,8 +9,6 @@
 
 #include <stdalign.h> /* alignof */
 #include <errno.h>
-#include <fcntl.h> /* fcntl */
-#include <unistd.h> /* dup3, close */
 #include <netinet/in.h> /* sockaddr_in */
 #include <net/if.h> /* if_nametoindex */
 #include <linux/filter.h> /* SO_ATTACH_FILTER */
@@ -24,8 +22,7 @@
    FIXME keep in sync with fd_net_tile_topo.c */
 #define STEM_BURST (64UL)
 
-/* Place RX socket file descriptors in contiguous integer range. */
-#define RX_SOCK_FD_MIN (128)
+FD_STATIC_ASSERT( FD_SOCK_TILE_MAX_SOCKETS==9, seccomp_rx_fd_cnt );
 
 /* Controls max ancillary data size.
    Must be aligned by alignof(struct cmsghdr) */
@@ -51,7 +48,10 @@ populate_allowed_seccomp( fd_topo_t const *      topo,
   FD_SCRATCH_ALLOC_INIT( l, fd_topo_obj_laddr( topo, tile->tile_obj_id ) );
   fd_sock_tile_t * ctx = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_sock_tile_t), sizeof(fd_sock_tile_t) );
 
-  populate_sock_filter_policy_fd_sock_tile( out_cnt, out, (uint)fd_log_private_logfile_fd(), (uint)ctx->tx_sock, RX_SOCK_FD_MIN, RX_SOCK_FD_MIN+(uint)ctx->sock_cnt );
+  populate_sock_filter_policy_fd_sock_tile( out_cnt, out, (uint)fd_log_private_logfile_fd(), (uint)ctx->tx_sock,
+                                            (uint)ctx->pollfd[ 0 ].fd, (uint)ctx->pollfd[ 1 ].fd, (uint)ctx->pollfd[ 2 ].fd,
+                                            (uint)ctx->pollfd[ 3 ].fd, (uint)ctx->pollfd[ 4 ].fd, (uint)ctx->pollfd[ 5 ].fd,
+                                            (uint)ctx->pollfd[ 6 ].fd, (uint)ctx->pollfd[ 7 ].fd, (uint)ctx->pollfd[ 8 ].fd );
   return sock_filter_policy_fd_sock_tile_instr_cnt;
 }
 
@@ -106,37 +106,30 @@ scratch_footprint( fd_topo_tile_t const * tile ) {
 }
 
 /* create_udp_socket creates and configures a new UDP socket for the
-   sock tile at the given file descriptor ID. */
+   sock tile and returns its file descriptor. */
 
-static void
-create_udp_socket( int    sock_fd,
-                   uint   bind_addr,
+static int
+create_udp_socket( uint   bind_addr,
                    ushort listen_port,
                    int    so_rcvbuf,
                    uint   lo_ifindex ) {
 
-  if( fcntl( sock_fd, F_GETFD, 0 )!=-1 ) {
-    FD_LOG_ERR(( "file descriptor %d already exists", sock_fd ));
-  } else if( errno!=EBADF ) {
-    FD_LOG_ERR(( "fcntl(F_GETFD) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
-  }
-
-  int orig_fd = socket( AF_INET, SOCK_DGRAM, IPPROTO_UDP );
-  if( FD_UNLIKELY( orig_fd<0 ) ) {
-    FD_LOG_ERR(( "socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+  int sock_fd = socket( AF_INET, SOCK_DGRAM|SOCK_CLOEXEC, IPPROTO_UDP );
+  if( FD_UNLIKELY( sock_fd<0 ) ) {
+    FD_LOG_ERR(( "socket(AF_INET,SOCK_DGRAM|SOCK_CLOEXEC,IPPROTO_UDP) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
   }
 
   int reuseport = 1;
-  if( FD_UNLIKELY( setsockopt( orig_fd, SOL_SOCKET, SO_REUSEPORT, &reuseport, sizeof(int) )<0 ) ) {
+  if( FD_UNLIKELY( setsockopt( sock_fd, SOL_SOCKET, SO_REUSEPORT, &reuseport, sizeof(int) )<0 ) ) {
     FD_LOG_ERR(( "setsockopt(SOL_SOCKET,SO_REUSEPORT,1) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
   }
 
   int ip_pktinfo = 1;
-  if( FD_UNLIKELY( setsockopt( orig_fd, IPPROTO_IP, IP_PKTINFO, &ip_pktinfo, sizeof(int) )<0 ) ) {
+  if( FD_UNLIKELY( setsockopt( sock_fd, IPPROTO_IP, IP_PKTINFO, &ip_pktinfo, sizeof(int) )<0 ) ) {
     FD_LOG_ERR(( "setsockopt(IPPROTO_IP,IP_PKTINFO,1) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
   }
 
-  if( FD_UNLIKELY( 0!=setsockopt( orig_fd, SOL_SOCKET, SO_RCVBUF, &so_rcvbuf, sizeof(int) ) ) ) {
+  if( FD_UNLIKELY( 0!=setsockopt( sock_fd, SOL_SOCKET, SO_RCVBUF, &so_rcvbuf, sizeof(int) ) ) ) {
     FD_LOG_ERR(( "setsockopt(SOL_SOCKET,SO_RCVBUF,%i) failed (%i-%s)", so_rcvbuf, errno, fd_io_strerror( errno ) ));
   }
 
@@ -155,28 +148,15 @@ create_udp_socket( int    sock_fd,
       BPF_STMT( BPF_RET|BPF_K, 0 )
     };
     struct sock_fprog prog = { .len = 4, .filter = filter };
-    if( FD_UNLIKELY( 0!=setsockopt( orig_fd, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog) ) ) ) {
+    if( FD_UNLIKELY( 0!=setsockopt( sock_fd, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog) ) ) ) {
       FD_LOG_ERR(( "setsockopt(SO_ATTACH_FILTER) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
     }
   }
-  if( FD_UNLIKELY( 0!=bind( orig_fd, fd_type_pun_const( &saddr ), sizeof(struct sockaddr_in) ) ) ) {
+  if( FD_UNLIKELY( 0!=bind( sock_fd, fd_type_pun_const( &saddr ), sizeof(struct sockaddr_in) ) ) ) {
     FD_LOG_ERR(( "bind(0.0.0.0:%i) failed (%i-%s)", listen_port, errno, fd_io_strerror( errno ) ));
   }
 
-  if( orig_fd==sock_fd ) {
-    if( FD_UNLIKELY( fcntl( sock_fd, F_SETFD, FD_CLOEXEC ) ) ) {
-      FD_LOG_ERR(( "fcntl(F_SETFD) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
-    }
-    return;
-  }
-  int dup_res = dup3( orig_fd, sock_fd, O_CLOEXEC );
-  if( FD_UNLIKELY( dup_res!=sock_fd ) ) {
-    FD_LOG_ERR(( "dup3 returned %i (%i-%s)", dup_res, errno, fd_io_strerror( errno ) ));
-  }
-
-  if( FD_UNLIKELY( 0!=close( orig_fd ) ) ) {
-    FD_LOG_ERR(( "close(%d) failed (%i-%s)", orig_fd, errno, fd_io_strerror( errno ) ));
-  }
+  return sock_fd;
 }
 
 static void
@@ -199,6 +179,8 @@ privileged_init( fd_topo_t const *      topo,
   fd_memset( batch_sa,  0, STEM_BURST*sizeof(struct sockaddr_in) );
   fd_memset( batch_msg, 0, STEM_BURST*sizeof(struct mmsghdr)     );
 
+  for( uint j=0U; j<FD_SOCK_TILE_MAX_SOCKETS; j++ ) ctx->pollfd[ j ].fd = -1;
+
   ctx->batch_cnt   = 0UL;
   ctx->batch_iov   = batch_iov;
   ctx->batch_cmsg  = batch_cmsg;
@@ -218,10 +200,6 @@ privileged_init( fd_topo_t const *      topo,
     }
   }
 
-  /* Create receive sockets.  Incrementally assign them to file
-     descriptors starting at sock_fd_min. */
-
-  int sock_fd_min = RX_SOCK_FD_MIN;
   fd_net_rx_proto_t protos[ FD_NET_RX_PROTO_CNT ];
   fd_net_rx_protos_list( protos, &tile->net );
   for( ulong proto_idx=0UL; proto_idx<FD_NET_RX_PROTO_CNT; proto_idx++ ) {
@@ -246,9 +224,7 @@ privileged_init( fd_topo_t const *      topo,
       continue;
     }
 
-    int sock_fd = sock_fd_min + (int)sock_idx;
-    create_udp_socket( sock_fd, tile->sock.net.bind_address, listen_port, tile->sock.so_rcvbuf, ctx->lo_ifindex );
-    ctx->pollfd[ sock_idx ].fd     = sock_fd;
+    ctx->pollfd[ sock_idx ].fd     = create_udp_socket( tile->sock.net.bind_address, listen_port, tile->sock.so_rcvbuf, ctx->lo_ifindex );
     ctx->pollfd[ sock_idx ].events = POLLIN;
     ctx->sock_cnt++;
   }
@@ -736,7 +712,7 @@ static ulong
 rlimit_file_cnt( fd_topo_t const *      topo,
                  fd_topo_tile_t const * tile ) {
   fd_sock_tile_t * ctx = fd_topo_obj_laddr( topo, tile->tile_obj_id );
-  return RX_SOCK_FD_MIN + ctx->sock_cnt;
+  return ctx->sock_cnt;
 }
 
 #define STEM_NEVER_PARK             1

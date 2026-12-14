@@ -1,13 +1,21 @@
 # logfile_fd: It can be disabled by configuration, but typically tiles
 #             will open a log file on boot and write all messages there.
-uint logfile_fd, uint tx_fd, uint rx_fd0, uint rx_fd1
+uint logfile_fd, uint tx_fd, uint rx_fd0, uint rx_fd1, uint rx_fd2, uint rx_fd3, uint rx_fd4,
+                               uint rx_fd5, uint rx_fd6, uint rx_fd7, uint rx_fd8
 
 # net: check for completions
 ppoll
 
 # net: receive packets
-recvmmsg: (and (and (>= (arg 0) rx_fd0)
-                    (<  (arg 0) rx_fd1))
+recvmmsg: (and (or (eq (arg 0) rx_fd0)
+                   (eq (arg 0) rx_fd1)
+                   (eq (arg 0) rx_fd2)
+                   (eq (arg 0) rx_fd3)
+                   (eq (arg 0) rx_fd4)
+                   (eq (arg 0) rx_fd5)
+                   (eq (arg 0) rx_fd6)
+                   (eq (arg 0) rx_fd7)
+                   (eq (arg 0) rx_fd8))
                (<= (arg 2) 64)
                (eq (arg 3) MSG_DONTWAIT)
                (eq (arg 4) 0))
