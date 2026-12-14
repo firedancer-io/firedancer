@@ -55,7 +55,7 @@ fd_bundle_auther_req_challenge( fd_bundle_auther_t *   auther,
       NULL, 0,
       0 /* is_streaming */
   );
-  if( FD_UNLIKELY( !request ) ) return;
+  FD_TEST_CRIT( request );
 
   auther->state      = FD_BUNDLE_AUTH_STATE_WAIT_CHALLENGE;
   auther->needs_poll = 0;
@@ -151,7 +151,7 @@ fd_bundle_auther_req_tokens( fd_bundle_auther_t *   auther,
       NULL, 0,
       0 /* is_streaming */
   );
-  if( FD_UNLIKELY( !request ) ) return;
+  FD_TEST_CRIT( request );
 
   auther->state      = FD_BUNDLE_AUTH_STATE_WAIT_TOKENS;
   auther->needs_poll = 0;

@@ -45,10 +45,10 @@ scratch_align( void ) {
 }
 
 FD_FN_CONST static ulong
-scratch_footprint( fd_topo_tile_t const * tile ) {
+scratch_footprint( fd_topo_tile_t const * tile FD_PARAM_UNUSED ) {
   ulong l = FD_LAYOUT_INIT;
   l = FD_LAYOUT_APPEND( l, alignof(fd_bundle_tile_t), sizeof(fd_bundle_tile_t)                        );
-  l = FD_LAYOUT_APPEND( l, fd_grpc_client_align(),    fd_grpc_client_footprint( tile->bundle.buf_sz ) );
+  l = FD_LAYOUT_APPEND( l, fd_grpc_client_align(),    fd_grpc_client_footprint( FD_BUNDLE_CLIENT_MSG_SZ_MAX, FD_BUNDLE_CLIENT_MSG_SZ_MAX ) );
   return FD_LAYOUT_FINI( l, scratch_align() );
 }
 
@@ -439,7 +439,7 @@ privileged_init( fd_topo_t const *      topo,
 
   FD_SCRATCH_ALLOC_INIT( l, scratch );
   fd_bundle_tile_t * ctx         = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_bundle_tile_t), sizeof(fd_bundle_tile_t)                        );
-  void *             grpc_mem    = FD_SCRATCH_ALLOC_APPEND( l, fd_grpc_client_align(),    fd_grpc_client_footprint( tile->bundle.buf_sz ) );
+  void *             grpc_mem    = FD_SCRATCH_ALLOC_APPEND( l, fd_grpc_client_align(),    fd_grpc_client_footprint( FD_BUNDLE_CLIENT_MSG_SZ_MAX, FD_BUNDLE_CLIENT_MSG_SZ_MAX ) );
 
   ulong scratch_top = FD_SCRATCH_ALLOC_FINI( l, scratch_align() );
   if( FD_UNLIKELY( scratch_top > (ulong)scratch + scratch_footprint( tile ) ) )
@@ -447,7 +447,7 @@ privileged_init( fd_topo_t const *      topo,
 
   memset( ctx, 0, sizeof(fd_bundle_tile_t) );
   ctx->grpc_client_mem  = grpc_mem;
-  ctx->grpc_buf_max     = tile->bundle.buf_sz;
+  ctx->grpc_buf_max     = FD_BUNDLE_CLIENT_MSG_SZ_MAX;
   ctx->tcp_sock         = -1;
   ctx->waker_client_idx = tile->waker_client_idx;
 
@@ -560,10 +560,7 @@ unprivileged_init( fd_topo_t const *      topo,
   }
 
   /* Set socket receive buffer size */
-  ulong so_rcvbuf = tile->bundle.buf_sz;
-  if( FD_UNLIKELY( so_rcvbuf < 2048UL  ) ) FD_LOG_ERR(( "Invalid [development.bundle.buffer_size_kib]: too small" ));
-  if( FD_UNLIKELY( so_rcvbuf > INT_MAX ) ) FD_LOG_ERR(( "Invalid [development.bundle.buffer_size_kib]: too large" ));
-  ctx->so_rcvbuf = (int)so_rcvbuf;
+  ctx->so_rcvbuf = (int)FD_BUNDLE_CLIENT_MSG_SZ_MAX;
 
   /* Set idle ping timer */
   ctx->keepalive_interval = (long)tile->bundle.keepalive_interval_nanos;
@@ -597,7 +594,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->halt_signing     = 0;
   if( !has_replay_in ) memset( &ctx->replay_in, 0, sizeof(ctx->replay_in) );
 
-  ctx->grpc_client = fd_grpc_client_new( ctx->grpc_client_mem, &fd_bundle_client_grpc_callbacks, ctx->grpc_metrics, ctx, ctx->grpc_buf_max, ctx->map_seed );
+  ctx->grpc_client = fd_grpc_client_new( ctx->grpc_client_mem, &fd_bundle_client_grpc_callbacks, ctx->grpc_metrics, ctx, ctx->grpc_buf_max, ctx->grpc_buf_max, ctx->map_seed );
   if( FD_UNLIKELY( !ctx->grpc_client ) ) {
     FD_LOG_CRIT(( "fd_grpc_client_new failed" )); /* unreachable */
   }

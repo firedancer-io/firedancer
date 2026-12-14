@@ -10,6 +10,7 @@
 
 #define FD_CONFIG_DEPRECATED_KEYS( X )        \
   X( development.bundle.ssl_heap_size_mib )   \
+  X( development.bundle.buffer_size_kib )     \
   X( tiles.tower.write_vote_history_file )    \
   X( tiles.repair.slot_max )                  \
   X( tiles.txsend.txsend_src_port )           \
