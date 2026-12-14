@@ -590,6 +590,7 @@ fd_io_strerror( int err ) {
   case EDEADLK        : return "EDEADLK-resource deadlock avoided";
   case EDESTADDRREQ   : return "EDESTADDRREQ-destination address required";
   case EDOM           : return "EDOM-numerical argument out of domain";
+  case EDQUOT         : return "EDQUOT-disk quota exceeded";
   case EEXIST         : return "EEXIST-file exists";
   case EFAULT         : return "EFAULT-bad address";
   case EFBIG          : return "EFBIG-file too large";

@@ -62,6 +62,7 @@ test_pread( int    fd,
 }
 
 static fd_snaprd_t       ctx[1];
+static fd_backup_stats_t stats[1];
 static fd_stem_context_t stem[1];
 static fd_frag_meta_t *  mcache;
 static ulong             seqs[1];
@@ -95,6 +96,7 @@ setup( void ) {
   shmem->snapshot_sync = FD_ACCDB_SNAPSHOT_SYNC_RUNNING;
 
   ctx->accdb           = shmem;
+  ctx->stats           = stats;
   ctx->accdb_direct_fd = DIRECT_FD;
   ctx->out.mem         = mem;
   ctx->out.chunk0      = fd_dcache_compact_chunk0( mem, dcache );
@@ -200,6 +202,27 @@ main( int     argc,
   FD_TEST( run_read()==9UL );
   /* 7 full frags take 4 short reads each, the two tails one each */
   FD_TEST( read_cnt==7UL*4UL+2UL );
+
+  /* Cancellation must produce a single end marker without a read. */
+  fd_backup_fail( stats, ENOSPC );
+  uint const states[] = { SNAPRD_STATE_CAPTURE, SNAPRD_STATE_DRAIN, SNAPRD_STATE_READ };
+  for( ulong i=0UL; i<3UL; i++ ) {
+    ctx->state = states[ i ];
+    ulong seq = seqs[0];
+    ulong reads = read_cnt;
+    int busy = 0;
+    int poll_in = 1;
+    cr_avail[0] = 2UL;
+    after_credit( ctx, stem, &poll_in, &busy );
+    after_credit( ctx, stem, &poll_in, &busy );
+    FD_TEST( ctx->state==SNAPRD_STATE_DONE && seqs[0]==seq+1UL && read_cnt==reads );
+    fd_frag_meta_t const * m = mcache + fd_mcache_line_idx( seq, DEPTH );
+    FD_TEST( !m->tspub && fd_frag_meta_ctl_eom( m->ctl ) );
+  }
+  stats->write_err = 0;
+  ctx->part_cnt = 1UL;
+  part_set( 0UL, 4096UL );
+  FD_TEST( run_read()==1UL && read_bytes==4096UL );
 
   /* no data on disk: one empty frag carrying eom, no read */
   ctx->part_cnt = 0UL;

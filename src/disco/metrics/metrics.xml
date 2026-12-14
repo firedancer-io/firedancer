@@ -2215,6 +2215,7 @@ deliberate exception with lint-allow="<rule id>")
     <gauge name="IncrementalAccountUsed" summary="Distinct accounts changed in rooted slots since the last full snapshot job started; saturates at IncrementalAccountCapacity" />
     <gauge name="IncrementalAccountCapacity" summary="Maximum changed accounts that can be tracked; once reached, no incremental snapshot can be created until the next full snapshot" />
     <gauge name="DiskAllocatedBytes" summary="Logical bytes allocated across managed snapshot files, including partial and retained files" />
+    <counter name="SnapshotFailed" enum="SnapType" summary="Snapshot creation jobs that failed, by snapshot type" />
 </tile>
 
 <tile name="snapzp">

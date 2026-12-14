@@ -182,6 +182,17 @@
                 "b15": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "[10000000000, inf) nanos" },
                 "sum": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Sum of samples (nanos)" }
             }
+        },
+        "snapshot_failed": {
+            "type": "Tuple",
+            "description": "Snapshot creation jobs that failed, by snapshot type",
+            "aliases": {
+                "all": ["full", "incremental"]
+            },
+            "fields": {
+                "full":        { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Full snapshot" },
+                "incremental": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Incremental snapshot" }
+            }
         }
     }
 }

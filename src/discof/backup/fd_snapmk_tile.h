@@ -111,7 +111,7 @@ typedef struct fd_snapmk_msg_started fd_snapmk_msg_started_t;
 
 /* fd_snapmk_msg_failed_t signals that snapshot production failed:
    too many accounts changed since the full snapshot to fit in the
-   incremental snap, or the disk is short on space. */
+   incremental snap, or writing the archive failed. */
 
 struct fd_snapmk_msg_failed {
   ulong slot;
