@@ -105,7 +105,6 @@ struct fd_gossip_tile_ctx {
   /* The snapshots we advertise on gossip. */
   fd_gossip_snapshot_hashes_t snap[ 1 ];
   int                         snap_publish;       /* is the version in gossip dirty and needs to be updated? */
-  long                        snap_publish_nanos; /* time of the last push                                   */
 };
 
 typedef struct fd_gossip_tile_ctx fd_gossip_tile_ctx_t;
