@@ -4,9 +4,9 @@
 FD_IMPORT_BINARY( file_0, "src/disco/gui/dist/LICENSE_DEPENDENCIES" );
 FD_IMPORT_BINARY( file_0_zstd, "src/disco/gui/dist_cmp/LICENSE_DEPENDENCIES.zst" );
 FD_IMPORT_BINARY( file_0_gzip, "src/disco/gui/dist_cmp/LICENSE_DEPENDENCIES.gz" );
-FD_IMPORT_BINARY( file_1, "src/disco/gui/dist/assets/Chart-C__U0Ndp.js" );
-FD_IMPORT_BINARY( file_1_zstd, "src/disco/gui/dist_cmp/assets/Chart-C__U0Ndp.js.zst" );
-FD_IMPORT_BINARY( file_1_gzip, "src/disco/gui/dist_cmp/assets/Chart-C__U0Ndp.js.gz" );
+FD_IMPORT_BINARY( file_1, "src/disco/gui/dist/assets/Chart-XpMV39ph.js" );
+FD_IMPORT_BINARY( file_1_zstd, "src/disco/gui/dist_cmp/assets/Chart-XpMV39ph.js.zst" );
+FD_IMPORT_BINARY( file_1_gzip, "src/disco/gui/dist_cmp/assets/Chart-XpMV39ph.js.gz" );
 FD_IMPORT_BINARY( file_2, "src/disco/gui/dist/assets/NotoFlagsOnly.woff2" );
 FD_IMPORT_BINARY( file_2_zstd, "src/disco/gui/dist_cmp/assets/NotoFlagsOnly.woff2.zst" );
 FD_IMPORT_BINARY( file_2_gzip, "src/disco/gui/dist_cmp/assets/NotoFlagsOnly.woff2.gz" );
@@ -34,24 +34,24 @@ FD_IMPORT_BINARY( file_9_gzip, "src/disco/gui/dist_cmp/assets/frankendancer_circ
 FD_IMPORT_BINARY( file_10, "src/disco/gui/dist/assets/frankendancer_harmonic_circle_logo-RW9Ak0Ky.svg" );
 FD_IMPORT_BINARY( file_10_zstd, "src/disco/gui/dist_cmp/assets/frankendancer_harmonic_circle_logo-RW9Ak0Ky.svg.zst" );
 FD_IMPORT_BINARY( file_10_gzip, "src/disco/gui/dist_cmp/assets/frankendancer_harmonic_circle_logo-RW9Ak0Ky.svg.gz" );
-FD_IMPORT_BINARY( file_11, "src/disco/gui/dist/assets/hoverUtils-CfXYb5RE.js" );
-FD_IMPORT_BINARY( file_11_zstd, "src/disco/gui/dist_cmp/assets/hoverUtils-CfXYb5RE.js.zst" );
-FD_IMPORT_BINARY( file_11_gzip, "src/disco/gui/dist_cmp/assets/hoverUtils-CfXYb5RE.js.gz" );
+FD_IMPORT_BINARY( file_11, "src/disco/gui/dist/assets/hoverUtils-BguLEkMH.js" );
+FD_IMPORT_BINARY( file_11_zstd, "src/disco/gui/dist_cmp/assets/hoverUtils-BguLEkMH.js.zst" );
+FD_IMPORT_BINARY( file_11_gzip, "src/disco/gui/dist_cmp/assets/hoverUtils-BguLEkMH.js.gz" );
 FD_IMPORT_BINARY( file_12, "src/disco/gui/dist/assets/hoverUtils-D-Ma-VRD.css" );
 FD_IMPORT_BINARY( file_12_zstd, "src/disco/gui/dist_cmp/assets/hoverUtils-D-Ma-VRD.css.zst" );
 FD_IMPORT_BINARY( file_12_gzip, "src/disco/gui/dist_cmp/assets/hoverUtils-D-Ma-VRD.css.gz" );
-FD_IMPORT_BINARY( file_13, "src/disco/gui/dist/assets/index-BteiFe5t.js" );
-FD_IMPORT_BINARY( file_13_zstd, "src/disco/gui/dist_cmp/assets/index-BteiFe5t.js.zst" );
-FD_IMPORT_BINARY( file_13_gzip, "src/disco/gui/dist_cmp/assets/index-BteiFe5t.js.gz" );
+FD_IMPORT_BINARY( file_13, "src/disco/gui/dist/assets/index-BGE41-fk.js" );
+FD_IMPORT_BINARY( file_13_zstd, "src/disco/gui/dist_cmp/assets/index-BGE41-fk.js.zst" );
+FD_IMPORT_BINARY( file_13_gzip, "src/disco/gui/dist_cmp/assets/index-BGE41-fk.js.gz" );
 FD_IMPORT_BINARY( file_14, "src/disco/gui/dist/assets/index-C4f5vRnc.css" );
 FD_IMPORT_BINARY( file_14_zstd, "src/disco/gui/dist_cmp/assets/index-C4f5vRnc.css.zst" );
 FD_IMPORT_BINARY( file_14_gzip, "src/disco/gui/dist_cmp/assets/index-C4f5vRnc.css.gz" );
 FD_IMPORT_BINARY( file_15, "src/disco/gui/dist/assets/index-DPxooePb.css" );
 FD_IMPORT_BINARY( file_15_zstd, "src/disco/gui/dist_cmp/assets/index-DPxooePb.css.zst" );
 FD_IMPORT_BINARY( file_15_gzip, "src/disco/gui/dist_cmp/assets/index-DPxooePb.css.gz" );
-FD_IMPORT_BINARY( file_16, "src/disco/gui/dist/assets/index-g34jILHv.js" );
-FD_IMPORT_BINARY( file_16_zstd, "src/disco/gui/dist_cmp/assets/index-g34jILHv.js.zst" );
-FD_IMPORT_BINARY( file_16_gzip, "src/disco/gui/dist_cmp/assets/index-g34jILHv.js.gz" );
+FD_IMPORT_BINARY( file_16, "src/disco/gui/dist/assets/index-Jjk4DO5W.js" );
+FD_IMPORT_BINARY( file_16_zstd, "src/disco/gui/dist_cmp/assets/index-Jjk4DO5W.js.zst" );
+FD_IMPORT_BINARY( file_16_gzip, "src/disco/gui/dist_cmp/assets/index-Jjk4DO5W.js.gz" );
 FD_IMPORT_BINARY( file_17, "src/disco/gui/dist/assets/inter-tight-latin-400-normal-BLrFJfvD.woff" );
 FD_IMPORT_BINARY( file_17_zstd, "src/disco/gui/dist_cmp/assets/inter-tight-latin-400-normal-BLrFJfvD.woff.zst" );
 FD_IMPORT_BINARY( file_17_gzip, "src/disco/gui/dist_cmp/assets/inter-tight-latin-400-normal-BLrFJfvD.woff.gz" );
@@ -67,9 +67,9 @@ FD_IMPORT_BINARY( file_20_gzip, "src/disco/gui/dist_cmp/assets/roboto-mono-latin
 FD_IMPORT_BINARY( file_21, "src/disco/gui/dist/assets/roboto-mono-latin-400-normal-GekRknry.woff2" );
 FD_IMPORT_BINARY( file_21_zstd, "src/disco/gui/dist_cmp/assets/roboto-mono-latin-400-normal-GekRknry.woff2.zst" );
 FD_IMPORT_BINARY( file_21_gzip, "src/disco/gui/dist_cmp/assets/roboto-mono-latin-400-normal-GekRknry.woff2.gz" );
-FD_IMPORT_BINARY( file_22, "src/disco/gui/dist/assets/wsWorker-DdFKIVTc.js" );
-FD_IMPORT_BINARY( file_22_zstd, "src/disco/gui/dist_cmp/assets/wsWorker-DdFKIVTc.js.zst" );
-FD_IMPORT_BINARY( file_22_gzip, "src/disco/gui/dist_cmp/assets/wsWorker-DdFKIVTc.js.gz" );
+FD_IMPORT_BINARY( file_22, "src/disco/gui/dist/assets/wsWorker-C1oSYC82.js" );
+FD_IMPORT_BINARY( file_22_zstd, "src/disco/gui/dist_cmp/assets/wsWorker-C1oSYC82.js.zst" );
+FD_IMPORT_BINARY( file_22_gzip, "src/disco/gui/dist_cmp/assets/wsWorker-C1oSYC82.js.gz" );
 FD_IMPORT_BINARY( file_23, "src/disco/gui/dist/assets/zstd-dec-DXS79bz9.wasm" );
 FD_IMPORT_BINARY( file_23_zstd, "src/disco/gui/dist_cmp/assets/zstd-dec-DXS79bz9.wasm.zst" );
 FD_IMPORT_BINARY( file_23_gzip, "src/disco/gui/dist_cmp/assets/zstd-dec-DXS79bz9.wasm.gz" );
@@ -91,7 +91,7 @@ fd_http_static_file_t STATIC_FILES[] = {
 		.gzip_data_len = &file_0_gzip_sz,
 	},
 	{
-		.name = "/assets/Chart-C__U0Ndp.js",
+		.name = "/assets/Chart-XpMV39ph.js",
 		.data = file_1,
 		.data_len = &file_1_sz,
 		.zstd_data = file_1_zstd,
@@ -181,7 +181,7 @@ fd_http_static_file_t STATIC_FILES[] = {
 		.gzip_data_len = &file_10_gzip_sz,
 	},
 	{
-		.name = "/assets/hoverUtils-CfXYb5RE.js",
+		.name = "/assets/hoverUtils-BguLEkMH.js",
 		.data = file_11,
 		.data_len = &file_11_sz,
 		.zstd_data = file_11_zstd,
@@ -199,7 +199,7 @@ fd_http_static_file_t STATIC_FILES[] = {
 		.gzip_data_len = &file_12_gzip_sz,
 	},
 	{
-		.name = "/assets/index-BteiFe5t.js",
+		.name = "/assets/index-BGE41-fk.js",
 		.data = file_13,
 		.data_len = &file_13_sz,
 		.zstd_data = file_13_zstd,
@@ -226,7 +226,7 @@ fd_http_static_file_t STATIC_FILES[] = {
 		.gzip_data_len = &file_15_gzip_sz,
 	},
 	{
-		.name = "/assets/index-g34jILHv.js",
+		.name = "/assets/index-Jjk4DO5W.js",
 		.data = file_16,
 		.data_len = &file_16_sz,
 		.zstd_data = file_16_zstd,
@@ -280,7 +280,7 @@ fd_http_static_file_t STATIC_FILES[] = {
 		.gzip_data_len = &file_21_gzip_sz,
 	},
 	{
-		.name = "/assets/wsWorker-DdFKIVTc.js",
+		.name = "/assets/wsWorker-C1oSYC82.js",
 		.data = file_22,
 		.data_len = &file_22_sz,
 		.zstd_data = file_22_zstd,
