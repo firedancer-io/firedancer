@@ -35,8 +35,46 @@ client = new WebSocket("ws://localhost:80/websocket");
 The port to connect to is specified in the validator configuration TOML
 file.
 
-The API is split into various topics which will be streamed to any and
-all connected clients.
+Connections start with an empty subscription set. Clients must call
+`subscribe.set` to subscribe to topics before streamed messages are sent.
+
+## Subscriptions
+A connection receives no streamed updates until it subscribes. Send a
+`subscribe.set` request to replace the connection's active topic set:
+
+```json
+{
+    "topic": "subscribe",
+    "key": "set",
+    "id": 1,
+    "params": {
+        "topics": ["summary", "epoch_summary", "peer_stats"]
+    }
+}
+```
+
+The server replies with the sorted active set and sends the initial
+*Once* snapshot for each newly added topic. Unknown topic names close
+the connection.
+
+```json
+{
+    "topic": "subscribe",
+    "key": "set",
+    "id": 1,
+    "value": {
+        "topics": ["epoch_summary", "peer_stats", "summary"]
+    }
+}
+```
+
+Subscribable topics: `summary`, `overview`, `epoch`, `epoch_summary`,
+`peer_stats`, `gossip_stats`, `gossip_traffic`, `gossip_raw`, `peers`,
+`slot`, `shreds`, `startup`, `accounts`, `accounts_summary`,
+`snapshot_server`.
+
+On-demand query requests (`slot.*`, `gossip.*`, `timeline.*`) do not
+require a topic subscription.
 
 ## Compression
 If configured properly, the server can optionally compress messages
@@ -84,15 +122,14 @@ below. The meaning of these frequencies are:
 
 | Frequency&nbsp;&nbsp;&nbsp; | Meaning |
 |-----------------------------|---------|
-| *Once*                      | The message is published only once, immediately after a connection is established |
+| *Once*                      | The message is published once when subscribing to the topic |
 | *Live*                      | The message is published live, immediately after the underlying data in the validator is changed |
 | *Request*                   | The message is published in response to a specific client request |
 | *1s*                        | The message is republished at regular one second intervals |
-| *Once* + *Live*             | The message is published immediately after a connection is established, and then republished whenever the data is changed |
+| *Once* + *Live*             | The message is published when subscribing to the topic, and republished whenever the data changes |
 
-Most information related to the state of the validator is sent both
-`Once` when the connection is established, and then live whenever it is
-updated.
+Most state messages are sent `Once` upon subscribing to their topic,
+and then live whenever updated.
 
 All data is encoded in JSON, with a containing envelope as follows:
 
@@ -148,7 +185,7 @@ choice of this validator might not be the newest, or the heaviest (most
 voted on, or most likely to be chosen) fork.
 
 For example, when showing the transactions per second (TPS) rate under
-`summary.estimated_tps`, it will be calculated using the transactions
+`overview.estimated_tps`, it will be calculated using the transactions
 and block timings observed in the current fork. Similarly, the
 `completed_slot` is the last completed slot on the current fork choice.
 
@@ -255,6 +292,23 @@ key as the validator has now.
 When changing identity key, current vote information is reset and
 republished for the new identity. Other summary information continues
 counting for blocks published by this validator instance.
+
+#### `summary.identity_info`
+| frequency       | type                  | example |
+|-----------------|-----------------------|---------|
+| *Once* + *Live* | `PeerUpdateInfo\|null` | below   |
+
+Self-reported ConfigProgram metadata for the validator's current
+identity key (`name`, `details`, `website`, `icon_url`,
+`keybase_username`), or `null` if none is published.
+
+#### `summary.vote_key`
+| frequency       | type          | example                                        |
+|-----------------|---------------|------------------------------------------------|
+| *Once* + *Live* | `string\|null` | `"8ri9HeWZv4Dcf4BD46pVPjmefzJLpbtfdAtyxyeG4enL"` |
+
+The base58-encoded vote account public key configured for the validator,
+or `null` if non-voting.
 
 #### `summary.vote_state`
 | frequency       | type     | example  |
@@ -371,49 +425,6 @@ errors.
 NOTE: this message is only supported on the Firedancer client, the
 Frankendancer client will always publish `null` for this message
 
-#### `summary.catch_up_history`
-| frequency | type             | example   |
-|-----------|------------------|-----------|
-| *Once*    | `CatchUpHistory` | see below |
-
-This validator records a history of all slots that were received from
-turbine or repair responses, as well as shred events that occurred while
-catching up.  After catching up, slots are no longer recorded in this
-history. For repair and turbine slots, the history is available for the
-lifetime of the validator.  Shred events are only available if the
-validator is in the catching up phase.
-
-::: details Example
-
-```json
-{
-	"topic": "summary",
-	"key": "catch_up_history",
-	"value": {
-        "repair": [11, 12, 13, ...],
-        "turbine": [21, 22, 23, ...],
-        "shreds": {
-            "reference_slot": 289245044,
-            "reference_ts": "1739657041588242791",
-            "slot_delta": [0, 0],
-            "shred_idx": [1234, null],
-            "event": [0, 1],
-            "event_ts_delta": ["1000000", "2000000"]
-        }
-	}
-}
-```
-
-:::
-
-**`CatchUpHistory`**
-| Field      | Type          | Description |
-|------------|---------------|-------------|
-| repair     | `number[]`    | A list of all slots for which a repair shred was received that are older than `summary.caught_up_slot` |
-| turbine    | `number[]`    | A list of all slots for which a turbine shred was received that are older than `summary.caught_up_slot` |
-| shreds     | `SlotShreds`  | A list of shred events which have occurred for this validator in the past 15 seconds. If the validator has already caught up, or has not yet started catching up, then `null` |
-
-
 #### `summary.startup_time_nanos`
 | frequency | type     | example             |
 |-----------|----------|---------------------|
@@ -425,9 +436,9 @@ validator downloads a snapshot and fully catches up to the cluster.
 
 
 #### `summary.server_time_nanos`
-| frequency | type     | example             |
-|-----------|----------|---------------------|
-| *Once*    | `string` |  `"1719910299914232"` |
+| frequency        | type     | example               |
+|------------------|----------|-----------------------|
+| *Once* + *40ms*  | `string` | `"1719910299914232"` |
 
 
 #### `summary.startup_progress`
@@ -646,7 +657,7 @@ Stake that is not admitted for that epoch, for example vote accounts
 without a BLS key or below the admission balance, is not counted.
 
 During the `waiting_for_supermajority` phase, per-peer offline status
-is available via the `wait_for_supermajority.peer_{add|remove}` message.
+is available via the `startup.wfs_peer_{add|remove}` message.
 
 #### `summary.schedule_strategy`
 | frequency  | type     | example |
@@ -738,7 +749,7 @@ genesis hash).
 | kind     | `string` | What kind of tile it is. In Firedancer, one of the above tiles. In Frankendancer, might be one of `net`, `sock`, `quic`, `verify`, `dedup`, `pack`, `bank`, `poh`, `shred`, `store`, `sign`, `plugin`, or `http` |
 | kind_id  | `number` | The index of the tile in its kind. For example, if there are four `verify` tiles they have `kind_id` values of 0, 1, 2, and 3 respectively |
 | pid      | `number` | The process id of the tile |
-| priority | `string` | The priority label of the tile. One of `"floating"`, `"startup"`, `"normal"`, or `"critical"`. This is also reported in `summary.live_tile_metrics.priority` for backwards compatibility |
+| priority | `string` | The priority label of the tile. One of `"floating"`, `"startup"`, `"normal"`, or `"critical"`. This is also reported in `overview.live_tile_metrics.priority` for backwards compatibility |
 
 ::: details Example
 
@@ -899,30 +910,126 @@ average from the prior 750 slots, or around five minutes. Live here
 means the estimate is republished whenever it changes, which is when
 a new slot is confirmed on the currently active fork.
 
-#### `summary.skip_rate`
-| frequency       | type       | example                                 |
-|-----------------|------------|-----------------------------------------|
-| *Once* + *Live* | `SkipRate` | `{"epoch": 522, "skip_rate": 0.456172}` |
+#### `summary.health`
+| frequency        | type     | example |
+|------------------|----------|---------|
+| *Once* + *100ms* | `Health` | below   |
 
-The skip rate of an epoch is the ratio of `skipped_slots/total_slots`
-for our leader slots in that epoch.  The skip rate is only known for
-slots that have happened since the validator was started, and we do
-not incorporate slots from before boot, as we cannot know if they were
-skipped or not.  If this validator has not had any leader slots since it
-was booted, the skip rate reported will be zero.
+Provides precise status information for the major validator
+subsystems. The status is computed by the diagnostics tile (diag),
+which periodically reads metrics from the relevant tiles and
+evaluates liveness conditions.
 
-The skip rate is specific to this running validator, and not any
-given identity key. If the validator identity is changed with
-`set-identity`, the skip rate will remain the same at first, and then
-start incorporating skips for the new identity key.
+Each subsystem reports a specific state string describing its
+current operational status. All subsystems share the `"disabled"`
+state, which indicates that the relevant tiles are not present in
+the topology or the feature is not configured. The remaining states
+are subsystem-specific and described below.
 
-**`SkipRate`**
-| Field     | Type     | Description |
-|-----------|----------|-------------|
-| epoch     | `number` | The epoch that the skip rate is being published for |
-| skip_rate | `number` | The updated skip rate for the provided epoch |
+::: details Example
 
-#### `summary.tps_history`
+```json
+{
+    "topic": "summary",
+    "key": "health",
+    "value": {
+        "vote": "voting",
+        "bundle": "connected",
+        "replay": "running",
+        "turbine": "running",
+        "builder": "disabled"
+    }
+}
+```
+
+:::
+
+**`Health`**
+| Field   | Type     | Description |
+|---------|----------|-------------|
+| vote    | `string` | Vote subsystem status |
+| bundle  | `string` | Bundle subsystem status |
+| replay  | `string` | Replay subsystem status |
+| turbine | `string` | Turbine subsystem status |
+| builder | `string` | External block builder status |
+
+**`vote`** states:
+| State          | Description |
+|----------------|-------------|
+| `disabled`     | The validator is non-voting, or the active consensus tile (`tower` for Tower or `votor` for Alpenglow) is not present in the topology. Also reported when the validator is not in the current epoch's voter rank map. |
+| `not_started`  | The active consensus tile exists but is not yet running, or the validator has not yet recorded a vote |
+| `delinquent`   | Under Tower, the vote distance exceeds 150 slots or the vote slot has not advanced for over 60 seconds. Under Alpenglow, the validator is delinquent according to the exact 128-slot on-chain vote-account lookback in `summary.vote_state`. Also reported when votes land but the vote account fails the validator admission ticket filter (not V4 with a BLS pubkey, or below the V4 rent-exempt minimum), so its stake is not admitted: no leader slots, no rewards |
+| `voting`       | The validator is voting and is not `delinquent` |
+
+**`bundle`** states:
+| State          | Description |
+|----------------|-------------|
+| `disabled`     | No bundle tiles are configured in the topology |
+| `disconnected` | All bundle tiles are disconnected from their block engine |
+| `connecting`   | At least one bundle tile is attempting to connect, but none are connected or sleeping |
+| `connected`    | At least one bundle tile has an active connection to its block engine |
+| `sleeping`     | At least one bundle tile is deliberately idle (for example, no upcoming leader slots, or standing by while another block source is active), but none are connected |
+
+**`replay`** states:
+| State          | Description |
+|----------------|-------------|
+| `disabled`     | The replay tile is not present in the topology |
+| `not_started`  | The replay tile exists but is not yet running, or the turbine slot or reset slot is zero (replay has not yet begun) |
+| `behind`       | The gap between the turbine slot and the reset slot exceeds 12 slots, or the reset slot has not advanced in over 12 seconds |
+| `running`      | The replay tile is keeping up with incoming turbine data |
+
+**`turbine`** states:
+| State              | Description |
+|--------------------|-------------|
+| `disabled`         | No shred tiles or no replay tile are present in the topology |
+| `not_started`      | The relevant tiles exist but are not yet all running, or the turbine slot is zero |
+| `stalled`          | The turbine slot has not advanced in over 12 seconds |
+| `repair_outpacing` | Turbine slot is advancing, but repair byte throughput has exceeded turbine byte throughput over the last 12-second window, indicating degraded turbine connectivity |
+| `running`          | Turbine is receiving shreds and its throughput exceeds repair |
+
+**`builder`** states:
+| State          | Description |
+|----------------|-------------|
+| `disabled`     | No external block builder is configured. Validator clients without block builder support always report this state |
+| `disconnected` | The block builder is disconnected |
+| `connecting`   | The block builder connection is being established |
+| `unhealthy`    | The block builder is connected but is not in a usable state |
+| `connected`    | The block builder is connected and healthy |
+
+#### `summary.block_engine`
+| frequency       | type          | example |
+|-----------------|---------------|-------- |
+| *Once* + *Live* | `BlockEngine` | below   |
+
+::: details Example
+
+```json
+{
+    "topic": "summary",
+    "key": "block_engine",
+    "value": {
+        "name": "jito",
+        "url": "https://mainnet.block-engine.jito.wtf",
+        "ip": "141.98.216.97",
+        "status": "connected"
+    }
+}
+```
+
+:::
+
+**`BlockEngine`**
+| Field      | Type     | Description |
+|------------|----------|-------------|
+| name       | `string` | A short, descriptive name for the block engine |
+| url        | `string` | An HTTP URL for the block engine which the validator client connects to |
+| ip         | `string` | The resolved IP address of the block engine |
+| status     | `string` | One of `disconnected`, `connecting`, or `connected` indicating the state of the connection to the block engine |
+
+### overview
+High-frequency live metrics for the overview dashboard.
+
+#### `overview.tps_history`
 | frequency | type         | example |
 |-----------|--------------|---------|
 | *Once*    | `number[][]` | below   |
@@ -947,7 +1054,7 @@ Under Alpenglow, votes are not transactions. Each sample is
 [[914.24, 0], [985, 0]]
 ```
 
-#### `summary.estimated_tps`
+#### `overview.estimated_tps`
 | frequency       | type     | example |
 |-----------------|----------|---------|
 | *Once* + *Live* | `object` | below   |
@@ -964,7 +1071,7 @@ failed non-vote rates:
 
 ```json
 {
-    "topic": "summary",
+    "topic": "overview",
     "key": "estimated_tps",
     "value": {
         "total": 8348,
@@ -984,7 +1091,7 @@ transaction rates.
 
 ```json
 {
-    "topic": "summary",
+    "topic": "overview",
     "key": "estimated_tps",
     "value": {
         "success": 1473,
@@ -995,7 +1102,7 @@ transaction rates.
 
 :::
 
-#### `summary.live_network_metrics`
+#### `overview.live_network_metrics`
 | frequency        | type             | example |
 |------------------|------------------|---------|
 | *Once* + *100ms* | `NetworkMetrics` | below   |
@@ -1038,7 +1145,7 @@ Prometheus metrics endpoint
 
 ```json
 {
-    "topic": "summary",
+    "topic": "overview",
     "key": "live_network_metrics",
     "value": {
         "ingress": [12345432, 5431234, 92345, 43210, 8765, 123, 765432, 1024],
@@ -1061,7 +1168,7 @@ Prometheus metrics endpoint
 | ingress_max_5m | `number`   | peak total EMA-smoothed (1-second half-life) ingress throughput in bytes per second across all protocols, rolling 5-minute window |
 | egress_max_5m  | `number`   | peak total EMA-smoothed (1-second half-life) egress throughput in bytes per second across all protocols, rolling 5-minute window |
 
-#### `summary.live_txn_waterfall`
+#### `overview.live_txn_waterfall`
 | frequency        | type               | example |
 |------------------|--------------------|---------|
 | *Once* + *100ms* | `LiveTxnWaterfall` | below   |
@@ -1070,7 +1177,7 @@ Prometheus metrics endpoint
 
 ```json
 {
-    "topic": "summary",
+    "topic": "overview",
     "key": "live_txn_waterfall",
     "value": {
         "next_leader_slot": 285228774,
@@ -1154,7 +1261,7 @@ strictly. Transactions in could be more or less than transactions out
 due to sampling jitter. When subtracting, be sure to account for
 potential underflow.
 
-#### `summary.live_tile_primary_metric`
+#### `overview.live_tile_primary_metric`
 | frequency        | type                    | example |
 |------------------|-------------------------|---------|
 | *Once* + *100ms* | `LiveTilePrimaryMetric` | below   |
@@ -1163,7 +1270,7 @@ potential underflow.
 
 ```json
 {
-    "topic": "summary",
+    "topic": "overview",
     "key": "live_tile_primary_metric",
     "value": {
         "next_leader_slot": 285228774,
@@ -1207,7 +1314,7 @@ potential underflow.
 | net_out                    | `number` | Network egress bytes per second (W) |
 
 
-#### `summary.live_tile_timers`
+#### `overview.live_tile_timers`
 | frequency        | type       | example |
 |------------------|------------|---------|
 | *Once* + *25ms*  | `number[]` | below   |
@@ -1224,7 +1331,7 @@ first connect by the `summary.tiles` message.
 
 ```json
 {
-    "topic": "summary",
+    "topic": "overview",
     "key": "live_tile_timers",
     "value": [
         44.972112412,
@@ -1248,7 +1355,7 @@ first connect by the `summary.tiles` message.
 
 :::
 
-#### `summary.live_tile_metrics`
+#### `overview.live_tile_metrics`
 | frequency        | type          | example |
 |------------------|---------------|---------|
 | *Once* + *25ms*  | `TileMetrics` | below   |
@@ -1349,7 +1456,7 @@ reported when you first connect by the `summary.tiles` message.
 
 ```json
 {
-    "topic": "summary",
+    "topic": "overview",
     "key": "live_tile_metrics",
     "value": {
         "timers": [
@@ -1467,7 +1574,7 @@ tile have not been published for the following fields
 Since the fields are not nullable, they contain the previously held
 value. The client should ignore / interpolate them where applicable.
 
-#### `summary.live_program_cache`
+#### `overview.live_program_cache`
 | frequency        | type                    | example |
 |------------------|-------------------------|---------|
 | *Once* + *100ms* | `ProgramCacheMetrics`   | below   |
@@ -1482,7 +1589,7 @@ sBPF ELF binaries on every transaction execution.
 
 ```json
 {
-    "topic": "summary",
+    "topic": "overview",
     "key": "live_program_cache",
     "value": {
         "hits": 482910,
@@ -1519,93 +1626,7 @@ The hit rate can be derived as `hits / lookups`. Heap utilization can be
 derived as `1 - (free_bytes / size_bytes)`. A healthy validator should
 have a high hit rate (close to 1.0) and low spill counts.
 
-#### `summary.health`
-| frequency        | type     | example |
-|------------------|----------|---------|
-| *Once* + *100ms* | `Health` | below   |
-
-Provides precise status information for the major validator
-subsystems. The status is computed by the diagnostics tile (diag),
-which periodically reads metrics from the relevant tiles and
-evaluates liveness conditions.
-
-Each subsystem reports a specific state string describing its
-current operational status. All subsystems share the `"disabled"`
-state, which indicates that the relevant tiles are not present in
-the topology or the feature is not configured. The remaining states
-are subsystem-specific and described below.
-
-::: details Example
-
-```json
-{
-    "topic": "summary",
-    "key": "health",
-    "value": {
-        "vote": "voting",
-        "bundle": "connected",
-        "replay": "running",
-        "turbine": "running",
-        "builder": "disabled"
-    }
-}
-```
-
-:::
-
-**`Health`**
-| Field   | Type     | Description |
-|---------|----------|-------------|
-| vote    | `string` | Vote subsystem status |
-| bundle  | `string` | Bundle subsystem status |
-| replay  | `string` | Replay subsystem status |
-| turbine | `string` | Turbine subsystem status |
-| builder | `string` | External block builder status |
-
-**`vote`** states:
-| State          | Description |
-|----------------|-------------|
-| `disabled`     | The validator is non-voting, or the active consensus tile (`tower` for Tower or `votor` for Alpenglow) is not present in the topology. Also reported when the validator is not in the current epoch's voter rank map. |
-| `not_started`  | The active consensus tile exists but is not yet running, or the validator has not yet recorded a vote |
-| `delinquent`   | Under Tower, the vote distance exceeds 150 slots or the vote slot has not advanced for over 60 seconds. Under Alpenglow, the validator is delinquent according to the exact 128-slot on-chain vote-account lookback in `summary.vote_state`. Also reported when votes land but the vote account fails the validator admission ticket filter (not V4 with a BLS pubkey, or below the V4 rent-exempt minimum), so its stake is not admitted: no leader slots, no rewards |
-| `voting`       | The validator is voting and is not `delinquent` |
-
-**`bundle`** states:
-| State          | Description |
-|----------------|-------------|
-| `disabled`     | No bundle tiles are configured in the topology |
-| `disconnected` | All bundle tiles are disconnected from their block engine |
-| `connecting`   | At least one bundle tile is attempting to connect, but none are connected or sleeping |
-| `connected`    | At least one bundle tile has an active connection to its block engine |
-| `sleeping`     | At least one bundle tile is deliberately idle (for example, no upcoming leader slots, or standing by while another block source is active), but none are connected |
-
-**`replay`** states:
-| State          | Description |
-|----------------|-------------|
-| `disabled`     | The replay tile is not present in the topology |
-| `not_started`  | The replay tile exists but is not yet running, or the turbine slot or reset slot is zero (replay has not yet begun) |
-| `behind`       | The gap between the turbine slot and the reset slot exceeds 12 slots, or the reset slot has not advanced in over 12 seconds |
-| `running`      | The replay tile is keeping up with incoming turbine data |
-
-**`turbine`** states:
-| State              | Description |
-|--------------------|-------------|
-| `disabled`         | No shred tiles or no replay tile are present in the topology |
-| `not_started`      | The relevant tiles exist but are not yet all running, or the turbine slot is zero |
-| `stalled`          | The turbine slot has not advanced in over 12 seconds |
-| `repair_outpacing` | Turbine slot is advancing, but repair byte throughput has exceeded turbine byte throughput over the last 12-second window, indicating degraded turbine connectivity |
-| `running`          | Turbine is receiving shreds and its throughput exceeds repair |
-
-**`builder`** states:
-| State          | Description |
-|----------------|-------------|
-| `disabled`     | No external block builder is configured. Validator clients without block builder support always report this state |
-| `disconnected` | The block builder is disconnected |
-| `connecting`   | The block builder connection is being established |
-| `unhealthy`    | The block builder is connected but is not in a usable state |
-| `connected`    | The block builder is connected and healthy |
-
-#### `summary.live_system_resources`
+#### `overview.live_system_resources`
 | frequency      | type         | example |
 |----------------|--------------|---------|
 | *Once* + *30s* | `SystemLive` | below   |
@@ -1622,7 +1643,7 @@ seconds. The Firedancer allocation breakdown is fixed at startup.
 
 ```json
 {
-    "topic": "summary",
+    "topic": "overview",
     "key": "live_system_resources",
     "value": {
         "cpus": [
@@ -2110,42 +2131,22 @@ tier, after which it is reclaimed.
 | compaction_frac         | `number`  | Fraction of the partition that the compaction read head has processed |
 | is_write_head           | `boolean` | True if this partition is the active write head for any tier |
 
-### block_engine
-Block engines are providers of additional transactions to the validator,
-which are configurable by the operator. The validator may not be
-configured to use any block engines, in which case no update will be
-provided. For now, at most one block engine can be configured, and the
-name and url will not change during the lifetime of the validator.
+### accounts_summary
+Lightweight subset of `accounts.stats` for summary views.
 
-#### `block_engine.update`
-| frequency       | type          | example |
-|-----------------|---------------|-------- |
-| *Once* + *Live* | `BlockEngine` | below   |
+#### `accounts_summary.stats`
+| frequency        | type                   | example |
+|------------------|------------------------|---------|
+| *Once* + *100ms* | `AccountsSummaryStats` | below   |
 
-::: details Example
-
-```json
-{
-    "topic": "block_engine",
-    "key": "update",
-    "value": {
-        "name": "jito",
-        "url": "https://mainnet.block-engine.jito.wtf",
-        "ip": "141.98.216.97",
-        "status": "connected"
-    }
-}
-```
-
-:::
-
-**`BlockEngine`**
-| Field      | Type     | Description |
-|------------|----------|-------------|
-| name       | `string` | A short, descriptive name for the block engine |
-| url        | `string` | An HTTP URL for the block engine which the validator client connects to |
-| ip         | `string` | The resolved IP address of the block engine |
-| status     | `string` | One of `disconnected`, `connecting`, or `connected` indicating the state of the connection to the block engine |
+**`AccountsSummaryStats`**
+| Field             | Type                 | Description |
+|-------------------|----------------------|-------------|
+| sample_time_nanos | `string`             | UNIX timestamp in nanoseconds of the sample |
+| disk              | `AccountsDisk`       | Same fields as `accounts.stats` `disk` |
+| compaction        | `AccountsCompaction` | Same fields as `accounts.stats` `compaction` |
+| cache             | `object`             | `{ "hit_rate_ema": number }` |
+| io                | `object`             | Subset of `accounts.stats` `io`: `acquired_per_sec`, `acquired_writable_per_sec`, `bytes_read_per_sec`, `bytes_copied_per_sec`, `bytes_written_per_sec`, `read_ops_per_sec`, `write_ops_per_sec`, `prewrite_ratio` |
 
 ### epoch
 Information about an epoch. Epochs are never modified once they have
@@ -2252,6 +2253,55 @@ epoch is speculatively known as soon as `end_slot` in epoch T-2 is
 completed, rather than rooted, but no speculative epoch information is
 published until the epoch is finalized by rooting the slot.
 
+### epoch_summary
+Lightweight epoch metadata, stake totals, and this validator's leader
+slots (without the full cluster `leader_slots` or per-validator stake
+arrays in `epoch.new`).
+
+#### `epoch_summary.new`
+| frequency       | type           | example |
+|-----------------|----------------|---------|
+| *Once* + *Live* | `EpochSummary` | below   |
+
+**`EpochSummary`**
+| Field                      | Type                        | Description |
+|----------------------------|-----------------------------|-------------|
+| epoch                      | `number`                    | Epoch number |
+| start_time_nanos           | `string\|null`               | Epoch start UNIX timestamp in nanoseconds, or `null` |
+| end_time_nanos             | `string\|null`               | Epoch end UNIX timestamp in nanoseconds, or `null` |
+| start_slot                 | `number`                    | First slot (inclusive) in the epoch |
+| end_slot                   | `number`                    | Last slot (inclusive) in the epoch |
+| epoch_schedule             | `EpochScheduleConfig\|null`  | Cluster epoch schedule parameters, or `null` on Frankendancer |
+| target_slot_duration_nanos | `number`                    | Target slot duration in nanoseconds |
+| excluded_stake_lamports    | `string`                    | Excluded stake in lamports |
+| total_stake_lamports       | `string`                    | Total active stake across the epoch stake set in lamports |
+| my_stake_lamports          | `string`                    | Active stake delegated to this validator's current identity key in lamports |
+| staked_validator_count     | `number`                    | Number of staked validators in the epoch stake set |
+| my_leader_slots            | `number[]`                  | Sorted list of slot indices (`slot - start_slot`, one per 4-slot leader group) assigned to this validator's current identity key |
+
+#### `epoch_summary.skip_rate`
+| frequency       | type       | example                                 |
+|-----------------|------------|-----------------------------------------|
+| *Once* + *Live* | `SkipRate` | `{"epoch": 522, "skip_rate": 0.456172}` |
+
+The skip rate of an epoch is the ratio of `skipped_slots/total_slots`
+for our leader slots in that epoch.  The skip rate is only known for
+slots that have happened since the validator was started, and we do
+not incorporate slots from before boot, as we cannot know if they were
+skipped or not.  If this validator has not had any leader slots since it
+was booted, the skip rate reported will be zero.
+
+The skip rate is specific to this running validator, and not any
+given identity key. If the validator identity is changed with
+`set-identity`, the skip rate will remain the same at first, and then
+start incorporating skips for the new identity key.
+
+**`SkipRate`**
+| Field     | Type     | Description |
+|-----------|----------|-------------|
+| epoch     | `number` | The epoch that the skip rate is being published for |
+| skip_rate | `number` | The updated skip rate for the provided epoch |
+
 ### gossip
 Information about the validator's connection to the gossip network.
 Gossip is a distributed database which maintains a single underlying
@@ -2270,8 +2320,9 @@ Gossip connection metrics. This table is large and updates frequently.
 Instead of sending a new copy of the table to every client periodically,
 the node maintains a viewport of a sorted instance of the Peer Table.
 The `gossip.query_scroll`, `gossip.query_sort`,
-`gossip.peers_size_update`, and `gossip.view_update` allow the client to
-synchronize with and update their viewport.
+`gossip_stats.peers_size_update`, and `gossip.view_update` allow the
+client to synchronize with and update their viewport. Live
+`gossip.view_update` diffs are pushed while subscribed to `gossip_stats`.
 
 A viewport is parameterized by the following attributes:
 
@@ -2285,112 +2336,6 @@ increases the visual impact of their ordering.
 The server imposes a limit of a maximum of 200 rows per viewport. When a
 client first connects, the server assigns them a default viewport state,
 which is specified below.
-
-#### `gossip.network_stats`
-| frequency       | type                 | example     |
-|-----------------|----------------------|-------------|
-| *Once* + *300ms* | `GossipNetworkStats` | below       |
-
-::: details Example
-
-```json
-{
-    "health": {
-        "num_push_messages_rx_success": 1234,
-        "num_push_messages_rx_failure": 0,
-        "num_push_entries_rx_success": 0,
-        "num_push_entries_rx_failure": 0,
-        "num_push_entries_rx_duplicate": 0,
-        "num_pull_response_messages_rx_success": 0,
-        "num_pull_response_messages_rx_failure": 0,
-        "num_pull_response_entries_rx_success": 0,
-        "num_pull_response_entries_rx_failure": 0,
-        "num_pull_response_entries_rx_duplicate": 0,
-        "total_stake": "411123000000000000",
-        "total_staked_peers": "911",
-        "total_unstaked_peers": "5334",
-        "connected_stake": "123456789",
-        "connected_staked_peers": 623,
-        "connected_unstaked_peers": 1432,
-    },
-    "ingress": {
-        "total_throughput": 131204210,
-        "peer_names": ["Coinbase 02", "Figment", "Jupiter", ... ],
-        "peer_identities": ["FDpbCBMxVnDK7maPM5tGv6MvB3v1sRMC86PZ8okm21FD", "FD7btgySsrjuo25CJCj7oE7VPMyezDhnx7pZkj2v69FD", "FDXWcZ7T1wP4bW9SB4XgNNwjnFEJ982nE8aVbbNuwFD", ... ],
-        "peer_throughput": [15121541, 11697591, 9131124 ]
-    },
-    "egress": {
-        "total_throughput": 131204210,
-        "peer_names": ["Coinbase 02", "Figment", "Jupiter", ... ],
-        "peer_identities": ["FDpbCBMxVnDK7maPM5tGv6MvB3v1sRMC86PZ8okm21FD", "FD7btgySsrjuo25CJCj7oE7VPMyezDhnx7pZkj2v69FD", "FDXWcZ7T1wP4bW9SB4XgNNwjnFEJ982nE8aVbbNuwFD", ... ],
-        "peer_throughput": [15121541, 11697591, 9131124 ]
-    },
-    "storage": {
-        "capacity": 2097152,
-        "expired_total": 1234,
-        "evicted_total": 0,
-        "count": [0, 10608, 95, ...],
-        "count_tx": [0, 10608, 95, ...],
-        "bytes_tx": [0, 9827342, 9723, ...],
-    },
-    "messages": {
-        "num_bytes_rx": [857419, 8839524, 43480758, ...],
-        "num_bytes_tx": [28938, 2416123, 72351557, ...],
-        "num_messages_rx": [1364, 20477, 456094, ...],
-        "num_messages_tx": [26, 2490, 73599, ...],
-    }
-}
-```
-
-:::
-
-**`GossipNetworkStats`**
-| Field      | Type                   | Description |
-|------------|------------------------|-------------|
-| health     | `GossipNetworkStake`   | Aggregate statistics related to the health of the gossip network and the amount of connected peers / stake |
-| ingress    | `GossipNetworkTraffic` | Ingress network traffic and peer metrics |
-| egress     | `GossipNetworkTraffic` | Egress network traffic and peer metrics |
-| storage    | `GossipStorageStats`   | Storage statistics showing the storage utilization for the Gossip Table. Inner arrays are ordered according to the following `tables_entries` array `["ContactInfoV1","Vote","LowestSlot","SnapshotHashes","AccountsHashes","EpochSlots","VersionV1","VersionV2","NodeInstance","DuplicateShred","IncrementalSnapshotHashes","ContactInfoV2","RestartLastVotedForkSlots","RestartHeaviestFork"]` |
-| messages   | `GossipMessageStats`   | Message statistics showing the message traffic for the Gossip Table. Inner arrays are ordered according to the following `message_types` array ["pull_request","pull_response","push","ping","pong","prune"] |
-
-
-**`GossipNetworkHealth`**
-| Field                                                              | Type     | Description |
-|--------------------------------------------------------------------|----------|-------------|
-| num_{push\|pull_response}\_entries_rx_{success\|failure\|duplicate} | `number` | The number of Gossip Table entries that this node has ever received. `success` means only entries that were fully received and included in the Table are counted. `failure` means only entries that were dropped for any reason, including parsing failures or invariant violations, are counted. `duplicate` refers to entries that were dropped as duplicates. {push\|pull_request} means that only entries received via Gossip {push\|pull_request} messages are counted |
-| num_{push\|pull_response}\_messages_rx_{success\|failure}           | `number` | The number of Gossip messages that this node has ever received. `success` means only messages that were fully valid, even if any entries they contain were dropped. `failure` means only messages that were dropped for any reason, including parsing failures or invariant violations, are counted. `duplicate` refers to messages that were dropped as duplicates. {push\|pull_request} is the type of Gossip message counted |
-| total_stake                                                        | `number` | The total active stake on the Solana network for the current epoch. The information is derived from the getLeaderSchedule rpc call at startup and is fixed for the duration of the epoch |
-| total_staked_peers                                                 | `number` | The total number of peers on the current epoch leader schedule also active on Gossip.  This information is derived from `getClusterNodes` and `getLeaderSchedule` rpc calls at startup |
-| total_unstaked_peers                                               | `number` | The total number of peers active on gossip, not including peers on the leader schedule.  This information is derived from `getClusterNodes` and `getLeaderSchedule` rpc calls at startup |
-| connected_stake                                                    | `number` | The sum of active stake across all peers with a ContactInfo entry in the Gossip Table.  The stake quantity is taken from the leader schedule, and reflects the activate stake at the start of the current epoch |
-| connected_staked_peers                                             | `number` | The number of currently connected peers that have nonzero active stake |
-| connected_unstaked_peers                                           | `number` | The number of currently connected peers without any stake currently active |
-
-**`GossipNetworkTraffic`**
-| Field            | Type       | Description |
-|------------------|------------|-------------|
-| total_throughput | `number`   | The Gossip network throughput in bytes per second |
-| peer_names       | `string[]` | The names of the 64 peers on the Gossip network with the largest contribution to our traffic |
-| peer_identities  | `string[]` | The base58 identity pubkey of the 64 peers on the Gossip network with the largest contribution to our traffic |
-| peer_throughput  | `number[]` | A list of network throughputs in bytes per second. The peer name for each entry is the corresponding entry in `peer_names` |
-
-**`GossipStorageStats`**
-| Field         | Type       | Description |
-|---------------|------------|-------------|
-| capacity      | `number`   | The total number of entries that can be stored in the Gossip Table before old entries start being evicted |
-| expired_total | `number`   | The cumulative number of Gossip Table entries that have expired and been removed |
-| evicted_total | `number`   | The cumulative number of Gossip Table entries that have been evicted due to insufficient space |
-| count         | `number[]` | `count[i]` is the number of currently active `table_entries[i]` entries currently in the Gossip Table |
-| count_tx      | `number[]` | `count_tx[i]` is the number of egress `table_entries[i]` entries transmitted until now |
-| bytes_tx      | `number[]` | `bytes_tx[i]` is the number of egress `table_entries[i]` bytes transmitted until now |
-
-**`GossipMessageStats`**
-| Field           | Type       | Description |
-|-----------------|------------|-------------|
-| num_bytes_rx    | `number[]` | `num_bytes_rx[i]` is the ingress cumulative byte amount received as `message_types[i]` messages |
-| num_bytes_tx    | `number[]` | `num_bytes_tx[i]` is the egress cumulative byte amount sent for `message_types[i]` messages |
-| num_messages_rx | `number[]` | `num_messages_rx[i]` is the ingress cumulative message count received as `message_types[i]` messages |
-| num_messages_tx | `number[]` | `num_messages_tx[i]` is the egress cumulative message count sent for `message_types[i]` messages |
 
 #### `gossip.query_scroll`
 | frequency | type             | example     |
@@ -2519,28 +2464,6 @@ direction of `0`. Note that the relative ordering of columns with
 
 :::
 
-#### `gossip.peers_size_update`
-| frequency | type     | example     |
-|-----------|----------|-------------|
-| *Live*    | `number` | below       |
-
-The latest known count of the number of rows in the gossip peer table.
-This is sent every time the total number of rows in the gossip peer
-table changes.
-
-::: details Example
-
-```json
-{
-    "topic": "gossip",
-    "key": "peers_size_update",
-    "value": 1234
-}
-```
-
-:::
-
-
 #### `gossip.view_update`
 | frequency       | type                   | example     |
 |-----------------|------------------------|-------------|
@@ -2585,6 +2508,194 @@ values).
 | row_index   | `number` | The index of the updated cell's row |
 | column_name | `string` | The name of the updated cell's column |
 | new_value   | `any`    | The new value display in the cell |
+
+### gossip_stats
+Server-computed gossip health EMAs, storage/message rate EMAs, and peer
+table size. Derived from `gossip_raw.network_stats`.
+
+#### `gossip_stats.health_history`
+| frequency | type                        | example |
+|-----------|-----------------------------|---------|
+| *Once*    | `GossipHealthHistoryPoint[]` | below   |
+
+Up to 36 one-second samples of the 5s half-life health rate EMAs so
+clients can render a 30s sparkline immediately upon subscribing.
+
+**`GossipHealthHistoryPoint`**
+| Field | Type     | Description |
+|-------|----------|-------------|
+| ts    | `number` | Sample timestamp in UNIX milliseconds |
+| value | `object` | Map of the 10 `GossipNetworkHealth` counter EMA rates (per second): `num_push_messages_rx_success`, `num_push_messages_rx_failure`, `num_push_entries_rx_success`, `num_push_entries_rx_failure`, `num_push_entries_rx_duplicate`, `num_pull_response_messages_rx_success`, `num_pull_response_messages_rx_failure`, `num_pull_response_entries_rx_success`, `num_pull_response_entries_rx_failure`, `num_pull_response_entries_rx_duplicate` |
+
+#### `gossip_stats.update`
+| frequency      | type                 | example |
+|----------------|----------------------|---------|
+| *Once* + *1s*  | `GossipStatsDerived` | below   |
+
+**`GossipStatsDerived`**
+| Field    | Type     | Description |
+|----------|----------|-------------|
+| ts       | `number` | Sample timestamp in UNIX milliseconds |
+| health   | `object` | The 10 per-second health EMA rates plus `total_stake` (`string`), `total_peers`, `connected_stake` (`string`), `connected_staked_peers`, `connected_unstaked_peers` |
+| storage  | `object` | `capacity`, `expired_count`, `expired_per_sec`, `expired_last_min`, `evicted_count`, `count` (`number[14]`), `count_tx_per_sec` (`number[14]`), `bytes_tx_per_sec` (`number[14]`) |
+| messages | `object` | Per-second EMA rates (`number[6]`): `num_bytes_rx_per_sec`, `num_bytes_tx_per_sec`, `num_messages_rx_per_sec`, `num_messages_tx_per_sec` |
+
+#### `gossip_stats.peers_size_update`
+| frequency | type     | example     |
+|-----------|----------|-------------|
+| *Once* + *Live* | `number` | below       |
+
+The latest known count of the number of rows in the gossip peer table.
+This is sent every time the total number of rows in the gossip peer
+table changes.
+
+::: details Example
+
+```json
+{
+    "topic": "gossip_stats",
+    "key": "peers_size_update",
+    "value": 1234
+}
+```
+
+:::
+
+
+### gossip_traffic
+Top-peer gossip ingress and egress breakdown, enriched with peer
+metadata and stake.
+
+#### `gossip_traffic.update`
+| frequency      | type            | example |
+|----------------|-----------------|---------|
+| *Once* + *5s*  | `GossipTraffic` | below   |
+
+**`GossipTraffic`**
+| Field   | Type                | Description |
+|---------|---------------------|-------------|
+| ingress | `GossipTrafficSide` | Top peers by ingress throughput |
+| egress  | `GossipTrafficSide` | Top peers by egress throughput |
+
+**`GossipTrafficSide`**
+| Field            | Type              | Description |
+|------------------|-------------------|-------------|
+| peer_names       | `(string\|null)[]` | Peer display names |
+| peer_identities  | `string[]`        | Base58 identity pubkeys |
+| peer_icon_urls   | `(string\|null)[]` | Self-reported icon URLs |
+| peer_keybase     | `(string\|null)[]` | Self-reported Keybase usernames |
+| peer_stakes      | `string[]`        | Active stake in lamports |
+| peer_throughput  | `number[]`        | Bytes per second per peer |
+| total_throughput | `number`          | Total bytes per second across all peers |
+
+### gossip_raw
+Raw unaggregated gossip counters and top-peer throughput.
+
+#### `gossip_raw.network_stats`
+| frequency       | type                 | example     |
+|-----------------|----------------------|-------------|
+| *Once* + *300ms* | `GossipNetworkStats` | below       |
+
+::: details Example
+
+```json
+{
+    "health": {
+        "num_push_messages_rx_success": 1234,
+        "num_push_messages_rx_failure": 0,
+        "num_push_entries_rx_success": 0,
+        "num_push_entries_rx_failure": 0,
+        "num_push_entries_rx_duplicate": 0,
+        "num_pull_response_messages_rx_success": 0,
+        "num_pull_response_messages_rx_failure": 0,
+        "num_pull_response_entries_rx_success": 0,
+        "num_pull_response_entries_rx_failure": 0,
+        "num_pull_response_entries_rx_duplicate": 0,
+        "total_stake": "411123000000000000",
+        "total_staked_peers": "911",
+        "total_unstaked_peers": "5334",
+        "connected_stake": "123456789",
+        "connected_staked_peers": 623,
+        "connected_unstaked_peers": 1432,
+    },
+    "ingress": {
+        "total_throughput": 131204210,
+        "peer_names": ["Coinbase 02", "Figment", "Jupiter", ... ],
+        "peer_identities": ["FDpbCBMxVnDK7maPM5tGv6MvB3v1sRMC86PZ8okm21FD", "FD7btgySsrjuo25CJCj7oE7VPMyezDhnx7pZkj2v69FD", "FDXWcZ7T1wP4bW9SB4XgNNwjnFEJ982nE8aVbbNuwFD", ... ],
+        "peer_throughput": [15121541, 11697591, 9131124 ]
+    },
+    "egress": {
+        "total_throughput": 131204210,
+        "peer_names": ["Coinbase 02", "Figment", "Jupiter", ... ],
+        "peer_identities": ["FDpbCBMxVnDK7maPM5tGv6MvB3v1sRMC86PZ8okm21FD", "FD7btgySsrjuo25CJCj7oE7VPMyezDhnx7pZkj2v69FD", "FDXWcZ7T1wP4bW9SB4XgNNwjnFEJ982nE8aVbbNuwFD", ... ],
+        "peer_throughput": [15121541, 11697591, 9131124 ]
+    },
+    "storage": {
+        "capacity": 2097152,
+        "expired_total": 1234,
+        "evicted_total": 0,
+        "count": [0, 10608, 95, ...],
+        "count_tx": [0, 10608, 95, ...],
+        "bytes_tx": [0, 9827342, 9723, ...],
+    },
+    "messages": {
+        "num_bytes_rx": [857419, 8839524, 43480758, ...],
+        "num_bytes_tx": [28938, 2416123, 72351557, ...],
+        "num_messages_rx": [1364, 20477, 456094, ...],
+        "num_messages_tx": [26, 2490, 73599, ...],
+    }
+}
+```
+
+:::
+
+**`GossipNetworkStats`**
+| Field      | Type                   | Description |
+|------------|------------------------|-------------|
+| health     | `GossipNetworkStake`   | Aggregate statistics related to the health of the gossip network and the amount of connected peers / stake |
+| ingress    | `GossipNetworkTraffic` | Ingress network traffic and peer metrics |
+| egress     | `GossipNetworkTraffic` | Egress network traffic and peer metrics |
+| storage    | `GossipStorageStats`   | Storage statistics showing the storage utilization for the Gossip Table. Inner arrays are ordered according to the following `tables_entries` array `["ContactInfoV1","Vote","LowestSlot","SnapshotHashes","AccountsHashes","EpochSlots","VersionV1","VersionV2","NodeInstance","DuplicateShred","IncrementalSnapshotHashes","ContactInfoV2","RestartLastVotedForkSlots","RestartHeaviestFork"]` |
+| messages   | `GossipMessageStats`   | Message statistics showing the message traffic for the Gossip Table. Inner arrays are ordered according to the following `message_types` array ["pull_request","pull_response","push","ping","pong","prune"] |
+
+
+**`GossipNetworkHealth`**
+| Field                                                              | Type     | Description |
+|--------------------------------------------------------------------|----------|-------------|
+| num_{push\|pull_response}\_entries_rx_{success\|failure\|duplicate} | `number` | The number of Gossip Table entries that this node has ever received. `success` means only entries that were fully received and included in the Table are counted. `failure` means only entries that were dropped for any reason, including parsing failures or invariant violations, are counted. `duplicate` refers to entries that were dropped as duplicates. {push\|pull_request} means that only entries received via Gossip {push\|pull_request} messages are counted |
+| num_{push\|pull_response}\_messages_rx_{success\|failure}           | `number` | The number of Gossip messages that this node has ever received. `success` means only messages that were fully valid, even if any entries they contain were dropped. `failure` means only messages that were dropped for any reason, including parsing failures or invariant violations, are counted. `duplicate` refers to messages that were dropped as duplicates. {push\|pull_request} is the type of Gossip message counted |
+| total_stake                                                        | `number` | The total active stake on the Solana network for the current epoch. The information is derived from the getLeaderSchedule rpc call at startup and is fixed for the duration of the epoch |
+| total_staked_peers                                                 | `number` | The total number of peers on the current epoch leader schedule also active on Gossip.  This information is derived from `getClusterNodes` and `getLeaderSchedule` rpc calls at startup |
+| total_unstaked_peers                                               | `number` | The total number of peers active on gossip, not including peers on the leader schedule.  This information is derived from `getClusterNodes` and `getLeaderSchedule` rpc calls at startup |
+| connected_stake                                                    | `number` | The sum of active stake across all peers with a ContactInfo entry in the Gossip Table.  The stake quantity is taken from the leader schedule, and reflects the activate stake at the start of the current epoch |
+| connected_staked_peers                                             | `number` | The number of currently connected peers that have nonzero active stake |
+| connected_unstaked_peers                                           | `number` | The number of currently connected peers without any stake currently active |
+
+**`GossipNetworkTraffic`**
+| Field            | Type       | Description |
+|------------------|------------|-------------|
+| total_throughput | `number`   | The Gossip network throughput in bytes per second |
+| peer_names       | `string[]` | The names of the 64 peers on the Gossip network with the largest contribution to our traffic |
+| peer_identities  | `string[]` | The base58 identity pubkey of the 64 peers on the Gossip network with the largest contribution to our traffic |
+| peer_throughput  | `number[]` | A list of network throughputs in bytes per second. The peer name for each entry is the corresponding entry in `peer_names` |
+
+**`GossipStorageStats`**
+| Field         | Type       | Description |
+|---------------|------------|-------------|
+| capacity      | `number`   | The total number of entries that can be stored in the Gossip Table before old entries start being evicted |
+| expired_total | `number`   | The cumulative number of Gossip Table entries that have expired and been removed |
+| evicted_total | `number`   | The cumulative number of Gossip Table entries that have been evicted due to insufficient space |
+| count         | `number[]` | `count[i]` is the number of currently active `table_entries[i]` entries currently in the Gossip Table |
+| count_tx      | `number[]` | `count_tx[i]` is the number of egress `table_entries[i]` entries transmitted until now |
+| bytes_tx      | `number[]` | `bytes_tx[i]` is the number of egress `table_entries[i]` bytes transmitted until now |
+
+**`GossipMessageStats`**
+| Field           | Type       | Description |
+|-----------------|------------|-------------|
+| num_bytes_rx    | `number[]` | `num_bytes_rx[i]` is the ingress cumulative byte amount received as `message_types[i]` messages |
+| num_bytes_tx    | `number[]` | `num_bytes_tx[i]` is the egress cumulative byte amount sent for `message_types[i]` messages |
+| num_messages_rx | `number[]` | `num_messages_rx[i]` is the ingress cumulative message count received as `message_types[i]` messages |
+| num_messages_tx | `number[]` | `num_messages_tx[i]` is the egress cumulative message count sent for `message_types[i]` messages |
 
 ### peers
 Information about validator peers from the cluster. Peer data is sourced
@@ -2712,12 +2823,89 @@ full and includes this node itself, nodes with a different
 `shred_version`, nodes publishing corrupt or bad information, and so
 on.
 
-### wait_for_supermajority
-Messages published during the wait-for-supermajority phase. These
-messages are only published if the client is configured to boot with
-the `waiting_for_supermajority` phase enabled.
+### peer_stats
+Aggregate cluster peer and stake counters derived from `peers` and `epoch`.
 
-#### `wait_for_supermajority.stakes`
+#### `peer_stats.update`
+| frequency      | type        | example |
+|----------------|-------------|---------|
+| *Once* + *1s*  | `PeerStats` | below   |
+
+**`PeerStats`**
+| Field                      | Type     | Description |
+|----------------------------|----------|-------------|
+| total_stake                | `string` | Total active stake in lamports |
+| active_stake               | `string` | Non-delinquent active stake in lamports |
+| delinquent_stake           | `string` | Delinquent active stake in lamports |
+| known_connected_stake      | `string` | Active stake of peers currently in gossip in lamports |
+| staked_validator_count     | `number` | Number of staked validators in the current epoch |
+| validator_count            | `number` | Number of voting validators |
+| delinquent_validator_count | `number` | Number of delinquent voting validators |
+| rpc_count                  | `number` | Number of unstaked peers in gossip |
+| gossip_peer_count          | `number` | Total number of peers in gossip |
+
+### startup
+Messages used during validator startup (gossip discovery, catch-up, and
+wait-for-supermajority).
+
+#### `startup.catch_up_history`
+| frequency | type             | example   |
+|-----------|------------------|-----------|
+| *Once*    | `CatchUpHistory` | see below |
+
+This validator records a history of all slots that were received from
+turbine or repair responses, as well as shred events that occurred while
+catching up.  After catching up, slots are no longer recorded in this
+history. For repair and turbine slots, the history is available for the
+lifetime of the validator.  Shred events are only available if the
+validator is in the catching up phase.
+
+::: details Example
+
+```json
+{
+	"topic": "startup",
+	"key": "catch_up_history",
+	"value": {
+        "repair": [11, 12, 13, ...],
+        "turbine": [21, 22, 23, ...],
+        "shreds": {
+            "reference_slot": 289245044,
+            "reference_ts": "1739657041588242791",
+            "slot_delta": [0, 0],
+            "shred_idx": [1234, null],
+            "event": [0, 1],
+            "event_ts_delta": ["1000000", "2000000"]
+        }
+	}
+}
+```
+
+:::
+
+**`CatchUpHistory`**
+| Field      | Type          | Description |
+|------------|---------------|-------------|
+| repair     | `number[]`    | A list of all slots for which a repair shred was received that are older than `summary.caught_up_slot` |
+| turbine    | `number[]`    | A list of all slots for which a turbine shred was received that are older than `summary.caught_up_slot` |
+| shreds     | `SlotShreds`  | A list of shred events which have occurred for this validator in the past 15 seconds. If the validator has already caught up, or has not yet started catching up, then `null` |
+
+
+#### `startup.gossip`
+| frequency     | type            | example |
+|---------------|-----------------|---------|
+| *Once* + *1s* | `StartupGossip` | below   |
+
+**`StartupGossip`**
+| Field                    | Type     | Description |
+|--------------------------|----------|-------------|
+| connected_stake          | `string` | Connected stake in lamports |
+| connected_staked_peers   | `number` | Connected staked peer count |
+| connected_unstaked_peers | `number` | Connected unstaked peer count |
+| ingress_total_throughput | `number` | Total gossip ingress bytes per second |
+| egress_total_throughput  | `number` | Total gossip egress bytes per second |
+
+#### `startup.wfs_stakes`
 | frequency | type                          | example |
 |-----------|-------------------------------|---------|
 | *Once*    | `WaitForSupermajorityEpoch`   | below   |
@@ -2730,8 +2918,8 @@ the snapshot.
 
 ```json
 {
-    "topic": "wait_for_supermajority",
-    "key": "stakes",
+    "topic": "startup",
+    "key": "wfs_stakes",
     "value": {
         "staked_pubkeys": [
             "Fe4StcZSQ228dKK2hni7aCP7ZprNhj8QKWzFe5usGFYF",
@@ -2767,7 +2955,7 @@ the snapshot.
 | staked_lamports | `string[]`                 | A list with the same length as `staked_pubkeys`. `staked_lamports[ i ]` is the number of lamports staked on `staked_pubkeys[ i ]` |
 | infos           | `(PeerUpdateInfo\|null)[]` | A list with the same length as `staked_pubkeys`. Each element is a `PeerUpdateInfo` object if the validator has published self-reported info via ConfigProgram in the snapshot, or `null` otherwise |
 
-#### `wait_for_supermajority.peer_add`
+#### `startup.wfs_peer_add`
 | frequency       | type       | example |
 |-----------------|------------|---------|
 | *Once* + *Live* | `string[]` | below   |
@@ -2776,8 +2964,8 @@ the snapshot.
 
 ```json
 {
-    "topic": "wait_for_supermajority",
-    "key": "peer_add",
+    "topic": "startup",
+    "key": "wfs_peer_add",
     "value": [
         "Fe4StcZSQ228dKK2hni7aCP7ZprNhj8QKWzFe5usGFYF",
         "2CeCyRoYQcctDmbXWrSUfTT4aQkGVCnArAmbdmQ5QGFi"
@@ -2791,7 +2979,7 @@ Value is a flat array of base58-encoded identity pubkeys that have come
 online since the last message (or all currently-online peers on initial
 connect).
 
-#### `wait_for_supermajority.peer_remove`
+#### `startup.wfs_peer_remove`
 | frequency | type       | example |
 |-----------|------------|---------|
 | *Live*    | `string[]` | below   |
@@ -2800,8 +2988,8 @@ connect).
 
 ```json
 {
-    "topic": "wait_for_supermajority",
-    "key": "peer_remove",
+    "topic": "startup",
+    "key": "wfs_peer_remove",
     "value": [
         "9aE6Bp1hbDpMFKqnWGUMbfxfMPXswPbkNwNrSjhpFiSN"
     ]
@@ -4109,45 +4297,6 @@ The `slot` array is run-length encoded as inclusive
 |-------|------------|-------------|
 | slot  | `number[]` | An even-length array of inclusive `[run_start, run_end]` pairs for missed reward slots |
 
-#### `slot.live_shreds`
-| frequency   | type          | example |
-|-------------|---------------|---------|
-| *50ms*      | `SlotShreds` | below   |
-
-The validator sends a continuous stream of update messages with detailed
-information about the time and duration of different shred state
-transitions (i.e. shred events). A given event is only ever sent once
-and is broadcast to all WebSocket clients.
-
-:::details Example
-
-```json
-{
-	"topic": "slot",
-	"key": "live_shreds",
-	"value": {
-        "reference_slot": 289245044,
-        "reference_ts": "1739657041588242791",
-        "slot_delta": [0, 0],
-        "shred_idx": [1234, null],
-        "event": [0, 1],
-        "event_ts_delta": ["1000000", "2000000"]
-    }
-}
-```
-
-:::
-
-**`SlotShreds`**
-| Field           | Type               | Description |
-|-----------------|--------------------|-------------|
-| reference_slot  | `number`           | The smallest slot number across all the shreds in a given message |
-| reference_ts    | `number`           | The smallest UNIX nanosecond event timestamp number across all the events in a given message |
-| slot_delta      | `number[]`         | `reference_slot + slot_delta[i]` is the slot to which shred event `i` belongs |
-| shred_idx       | `(number\|null)[]` | `shred_idx[i]` is the slot shred index of the shred for shred event `i`.  If null, then shred event `i` applies to all shreds in the slot (i.e. this is used for `slot_complete`) |
-| event           | `number[]`         | `event[i]` is the enum value for shred event `i`. Possible values are `repair_request` (0), `shred_received_turbine` (1), `shred_received_repair` (2), `shred_replay_exec_done` (3), `slot_complete` (4), and `shred_published` (6) |
-| event_ts_delta  | `string[]`         | `reference_ts + event_ts_delta[i]` is the UNIX nanosecond timestamp when shred event `i` occurred |
-
 #### `slot.update`
 | frequency   | type          | example |
 |-------------|---------------|---------|
@@ -4770,3 +4919,46 @@ These are the possible error codes that might be included in `txn_error_code` an
 | BlockhashNonceAlreadyAdvanced         | 50   | This transaction references a nonce account that is already advanced |
 | BlockhashNonceAdvanceFailed           | 51   | This transaction is a nonce transaction but the advance instruction was not valid or failed |
 | BlockhashNonceWrong                   | 52   | This transaction is a nonce transaction but the blockhash is not the correct one |
+
+### shreds
+Live shred state transition stream.
+
+#### `shreds.live_shreds`
+| frequency   | type          | example |
+|-------------|---------------|---------|
+| *Once* + *50ms* | `SlotShreds` | below   |
+
+The validator sends a continuous stream of update messages with detailed
+information about the time and duration of different shred state
+transitions (i.e. shred events). A given event is only ever sent once
+and is sent to subscribed clients (with a 10s history snapshot on subscribe).
+
+:::details Example
+
+```json
+{
+	"topic": "shreds",
+	"key": "live_shreds",
+	"value": {
+        "reference_slot": 289245044,
+        "reference_ts": "1739657041588242791",
+        "slot_delta": [0, 0],
+        "shred_idx": [1234, null],
+        "event": [0, 1],
+        "event_ts_delta": ["1000000", "2000000"]
+    }
+}
+```
+
+:::
+
+**`SlotShreds`**
+| Field           | Type               | Description |
+|-----------------|--------------------|-------------|
+| reference_slot  | `number`           | The smallest slot number across all the shreds in a given message |
+| reference_ts    | `number`           | The smallest UNIX nanosecond event timestamp number across all the events in a given message |
+| slot_delta      | `number[]`         | `reference_slot + slot_delta[i]` is the slot to which shred event `i` belongs |
+| shred_idx       | `(number\|null)[]` | `shred_idx[i]` is the slot shred index of the shred for shred event `i`.  If null, then shred event `i` applies to all shreds in the slot (i.e. this is used for `slot_complete`) |
+| event           | `number[]`         | `event[i]` is the enum value for shred event `i`. Possible values are `repair_request` (0), `shred_received_turbine` (1), `shred_received_repair` (2), `shred_replay_exec_done` (3), `slot_complete` (4), and `shred_published` (6) |
+| event_ts_delta  | `string[]`         | `reference_ts + event_ts_delta[i]` is the UNIX nanosecond timestamp when shred event `i` occurred |
+
