@@ -311,51 +311,55 @@ check_handlers( void ) {
   FD_TEST( 0==munmap( snapmk_buf, 4096UL ) );
 }
 
-/* One failed write stops both compressors, even if the other file
-   descriptor still accepts writes. */
-
+/* The control link can interrupt a backlog on the work link. */
 static void
-check_disk_full( void ) {
-  int full_fd = open( "/dev/full", O_WRONLY|O_CLOEXEC );
-  FD_TEST( full_fd>=0 );
-
-  fd_snapzp_t * ctx  = tile_new( 0UL );
-  fd_snapzp_t * peer = tile_new( 1UL );
-  appendvec_slot_ticket = 10UL;
-  msg_start( ctx, &(fd_backup_start_msg_t){ .slot = 10UL, .slot_lo = 0UL } );
-  msg_start( peer, &(fd_backup_start_msg_t){ .slot = 10UL } );
-  ctx->snap_fd = full_fd;
-  peer->snap_fd = snap_fd;
-
-  ctx->raw_buf.size = FD_TAR_BLOCK_SZ;
-  FD_TEST( !zip_flush( ctx ) );
-  FD_TEST( fd_backup_error( stats )==FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE );
-  FD_TEST( !ctx->metrics.bytes_written );
-
-  ulong off = file_off;
-  peer->raw_buf.size = FD_TAR_BLOCK_SZ;
-  ulong ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_FLUSH, 0, 0, 0 );
-  FD_TEST( !returnable_frag( peer, 0UL, 0UL, 0UL, 0UL, 0UL, ctl, 0UL, 0UL, NULL ) );
-  FD_TEST( peer->raw_buf.size==FD_TAR_BLOCK_SZ );
-  FD_TEST( !zip_flush( peer ) );
-  FD_TEST( file_off==off && !peer->metrics.bytes_written );
-  fd_backup_fail( stats, FD_BACKUP_ERR_WRITE_FAILED );
-  FD_TEST( fd_backup_error( stats )==FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE );
-
-  ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_FAIL, 0, 1, 0 );
-  FD_TEST( !returnable_frag( ctx,  0UL, 0UL, 0UL, 0UL, 0UL, ctl, 0UL, 0UL, NULL ) );
-  FD_TEST( !returnable_frag( peer, 0UL, 0UL, 0UL, 0UL, 0UL, ctl, 0UL, 0UL, NULL ) );
-  FD_TEST( ctx->snap_fd==-1 && peer->snap_fd==-1 );
-  FD_TEST( fd_backup_error( stats )==FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE );
-
-  fd_backup_reset( stats );
-  msg_start( ctx, &(fd_backup_start_msg_t){ .slot = 20UL } );
+check_cancel( int disk_full ) {
+  fd_frag_meta_t meta[16] = {0};
+  fd_frag_meta_t * mcache = meta;
+  ulong seq = 0UL, depth = 16UL, credits = 16UL, min_credits = 16UL;
+  int reliable = 1;
+  fd_stem_context_t stem[1] = {{
+    .mcaches = &mcache, .seqs = &seq, .depths = &depth, .cr_avail = &credits,
+    .min_cr_avail = &min_credits, .cr_decrement_amount = 1UL, .out_reliable = &reliable
+  }};
+  fd_snapzp_t * ctx = tile_new( 0UL );
+  ctx->ctrl_in_idx = 1UL;
+  msg_start( ctx, &(fd_backup_start_msg_t){ .slot = 10UL } );
   ctx->snap_fd = snap_fd;
   ctx->raw_buf.size = FD_TAR_BLOCK_SZ;
-  FD_TEST( zip_flush( ctx ) );
-  FD_TEST( ctx->metrics.bytes_written && !fd_backup_error( stats ) );
-  FD_TEST( 0==close( full_fd ) );
-  FD_TEST( 0==munmap( peer, fd_ulong_align_up( sizeof(fd_snapzp_t), 4096UL ) ) );
+  ulong off = file_off;
+  ulong flush = fd_frag_meta_ctl( FD_BACKUP_ORIG_FLUSH, 0, 0, 0 );
+  /* The first failed write reports ERROR once, even with a second
+     flush queued before the controller responds. */
+  if( disk_full ) {
+    int full = open( "/dev/full", O_WRONLY|O_CLOEXEC );
+    FD_TEST( full>=0 );
+    ctx->snap_fd = full;
+    FD_TEST( !returnable_frag( ctx, 0UL, 0UL, 0UL, 0UL, 0UL, flush, 0UL, 0UL, stem ) );
+    FD_TEST( seq==1UL && fd_frag_meta_ctl_orig( meta[0].ctl )==FD_BACKUP_ORIG_ERROR );
+    FD_TEST( meta[0].sig==FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE && !ctx->metrics.bytes_written );
+    FD_TEST( !close( full ) );
+    ctx->snap_fd = snap_fd;
+    ctx->raw_buf.size = FD_TAR_BLOCK_SZ;
+    off = file_off;
+    FD_TEST( !returnable_frag( ctx, 0UL, 1UL, 0UL, 0UL, 0UL, flush, 0UL, 0UL, stem ) );
+    FD_TEST( seq==1UL && file_off==off );
+  }
+  ulong replies = seq;
+  FD_TEST( !returnable_frag( ctx, 1UL, 0UL, FD_SNAPMK_MSG_CTRL_ERROR, 0UL, 0UL, 0UL, 0UL, 0UL, stem ) );
+  FD_TEST( !returnable_frag( ctx, 0UL, 0UL, 0UL, 0UL, 0UL, flush, 0UL, 0UL, stem ) );
+  FD_TEST( ctx->error && seq==replies && ctx->raw_buf.size==FD_TAR_BLOCK_SZ && file_off==off );
+  FD_TEST( !returnable_frag( ctx, 1UL, 1UL, FD_SNAPMK_MSG_CTRL_FAIL, 0UL, 0UL, 0UL, 0UL, 0UL, stem ) );
+  FD_TEST( !ctx->error && ctx->snap_fd==-1 );
+  FD_TEST( seq==replies+1UL && fd_frag_meta_ctl_orig( meta[replies].ctl )==FD_BACKUP_ORIG_FAIL );
+
+  msg_start( ctx, &(fd_backup_start_msg_t){ .slot = 20UL } );
+  FD_TEST( !ctx->raw_buf.size );
+  ctx->snap_fd = snap_fd;
+  ctx->raw_buf.size = FD_TAR_BLOCK_SZ;
+  FD_TEST( !returnable_frag( ctx, 0UL, 1UL, 0UL, 0UL, 0UL, flush, 0UL, 0UL, stem ) );
+  FD_TEST( seq==replies+2UL && fd_frag_meta_ctl_orig( meta[replies+1UL].ctl )==FD_BACKUP_ORIG_FLUSH );
+  FD_TEST( ctx->metrics.bytes_written && !ctx->error );
   FD_TEST( 0==munmap( ctx, fd_ulong_align_up( sizeof(fd_snapzp_t), 4096UL ) ) );
 }
 
@@ -371,7 +375,7 @@ check_short_write( void ) {
   ctx->raw_buf.size = FD_TAR_BLOCK_SZ;
   FD_TEST( !zip_flush( ctx ) );
   FD_TEST( !setrlimit( RLIMIT_FSIZE, &old ) );
-  FD_TEST( fd_backup_error( stats )==FD_BACKUP_ERR_SHORT_WRITE );
+  FD_TEST( ctx->error==FD_BACKUP_ERR_SHORT_WRITE );
   FD_TEST( lseek( snap_fd, 0L, SEEK_END )==(long)cut.rlim_cur );
   FD_TEST( 0==munmap( ctx, fd_ulong_align_up( sizeof(fd_snapzp_t), 4096UL ) ) );
 }
@@ -394,7 +398,8 @@ main( int     argc,
   check_names( 100UL, 98UL, incr, 5UL );
 
   check_handlers();
-  check_disk_full();
+  check_cancel( 0 );
+  check_cancel( 1 );
   check_short_write();
 
   FD_LOG_NOTICE(( "pass" ));

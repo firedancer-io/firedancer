@@ -3,23 +3,21 @@
    This tile is typically either sleeping or doing iowait. */
 
 #include "fd_backup.h"
-#include "fd_backup_shmem.h"
+#include "fd_snapmk_tile.h"
 #include "../../disco/metrics/fd_metrics.h"
 #include "../../disco/topo/fd_topo.h"
 #include "../../flamenco/accdb/fd_accdb.h"
 #include "../../flamenco/accdb/fd_accdb_shmem.h"
-#include "../../tango/fseq/fd_fseq.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
-#include <stdatomic.h>
 #include <time.h>
 #include <linux/futex.h>
 #include "generated/fd_snaprd_tile_seccomp.h"
 
 #define SNAPRD_STATE_IDLE    0
 #define SNAPRD_STATE_READ    1
-#define SNAPRD_STATE_DONE    2
+#define SNAPRD_STATE_ERROR   2
 #define SNAPRD_STATE_CAPTURE 3 /* sampling accdb partition bounds */
 #define SNAPRD_STATE_DRAIN   4 /* waiting for in-flight accdb writes to land */
 
@@ -31,14 +29,9 @@ FD_STATIC_ASSERT( (FD_BACKUP_RD_MTU % 4096UL)==0UL, rd_mtu_direct_io );
 struct fd_snaprd {
   uint state;
 
-  /* control signal from snapmk, which wakes up the tile */
-  atomic_ulong * in_ctl;
-  ulong          in_ctl_seq;
-
   ulong idle_cnt;
 
   fd_accdb_shmem_t const * accdb;
-  fd_backup_stats_t *      stats;
 
   /* these are valid while reading a snapshot of accdb partition bounds */
   struct {
@@ -128,8 +121,6 @@ unprivileged_init( fd_topo_t const *      topo,
   fd_snaprd_t * ctx = fd_topo_obj_laddr( topo, tile->tile_obj_id );
 
   ctx->state      = SNAPRD_STATE_IDLE;
-  ctx->in_ctl     = NULL;
-  ctx->in_ctl_seq = 0UL;
   ctx->idle_cnt   = 0UL;
   memset( &ctx->metrics, 0, sizeof(ctx->metrics) );
   fd_histf_join( fd_metrics_histf_new_ns( ctx->metrics.disk_read_hist, FD_MHIST_EDGES_NS( SNAPRD, DISK_READ_DURATION_NANOS ) ) );
@@ -144,21 +135,7 @@ unprivileged_init( fd_topo_t const *      topo,
   FD_CHECK_ERR( !strcmp( out_link->name, "snaprd_out" ), "topology mismatch" );
   FD_CHECK_ERR( out_link->mtu && out_link->mtu<=UINT_MAX, "topology mismatch" );
 
-
-  ulong snapmk_tile_id = fd_topo_find_tile( topo, "snapmk", 0UL );
-  FD_CHECK_ERR( snapmk_tile_id!=ULONG_MAX, "missing snapmk tile" );
-  fd_topo_tile_t const * snapmk_tile = &topo->tiles[ snapmk_tile_id ];
-  ctx->stats = fd_backup_stats( fd_topo_obj_laddr( topo, snapmk_tile->snapmk.visited_set_obj_id ) );
-
-  ulong snapmk_in_idx = fd_topo_find_tile_in_link( topo, snapmk_tile, "snaprd_out", out_link->kind_id );
-  FD_CHECK_ERR( snapmk_in_idx!=ULONG_MAX, "missing snapmk input link for snaprd_out" );
-  FD_CHECK_ERR( snapmk_tile->in_link_reliable[ snapmk_in_idx ], "snaprd_out consumer is not reliable" );
-
-  ulong * fseq = fd_fseq_join( fd_topo_obj_laddr( topo, snapmk_tile->in_link_fseq_obj_id[ snapmk_in_idx ] ) );
-  FD_TEST( fseq );
-  ctx->in_ctl = fd_fseq_app_laddr( fseq );
-  FD_STATIC_ASSERT( sizeof(ulong)<=FD_FSEQ_APP_FOOTPRINT, fseq_app_space );
-  ctx->in_ctl_seq = atomic_load_explicit( ctx->in_ctl, memory_order_acquire );
+  FD_CHECK_ERR( tile->in_cnt==1UL && !strcmp( topo->links[ tile->in_link_id[0] ].name, "snapmk_out" ), "missing snapmk control link" );
 
   ctx->out.mem    = topo->workspaces[ topo->objs[ out_link->dcache_obj_id ].wksp_id ].wksp;
   ctx->out.chunk0 = fd_dcache_compact_chunk0( ctx->out.mem, out_link->dcache );
@@ -247,26 +224,36 @@ backup_disk_drain( fd_snaprd_t * ctx ) {
   ctx->state = SNAPRD_STATE_READ;
 }
 
+/* Commands arrive in order on snapmk_out.  Acknowledge FAIL on
+   snaprd_out after the last read, including when READ never arrived. */
 static void
-before_credit( fd_snaprd_t *       ctx,
-               fd_stem_context_t * stem,
-               int *               charge_busy ) {
-  (void)charge_busy;
-
-  ulong ctl_cur  = atomic_load_explicit( ctx->in_ctl, memory_order_acquire );
-  ulong ctl_prev = ctx->in_ctl_seq;
-  if( FD_LIKELY( ctl_prev==ctl_cur ) ) {
-    if( FD_UNLIKELY( ctx->idle_cnt++ > 16384UL && !stem->sleep ) ) fd_log_sleep( (long)1e6 );
-    return;
+after_frag( fd_snaprd_t *       ctx,
+            ulong               in_idx,
+            ulong               seq,
+            ulong               sig,
+            ulong               sz,
+            ulong               tsorig,
+            ulong               tspub,
+            fd_stem_context_t * stem ) {
+  (void)in_idx; (void)seq; (void)sz; (void)tsorig; (void)tspub;
+  ctx->idle_cnt = 0UL;
+  switch( sig ) {
+  case FD_SNAPMK_MSG_CTRL_READ:
+    FD_TEST( ctx->state==SNAPRD_STATE_IDLE );
+    fd_accdb_shmem_writer_barrier_capture( ctx->accdb, ctx->barrier );
+    ctx->state = SNAPRD_STATE_CAPTURE;
+    break;
+  case FD_SNAPMK_MSG_CTRL_ERROR:
+    ctx->state = SNAPRD_STATE_ERROR;
+    break;
+  case FD_SNAPMK_MSG_CTRL_FAIL:
+    FD_TEST( ctx->state==SNAPRD_STATE_ERROR );
+    ctx->state = SNAPRD_STATE_IDLE;
+    fd_stem_publish( stem, 0UL, 0UL, 0UL, 0UL, fd_frag_meta_ctl( FD_BACKUP_ORIG_FAIL, 0, 1, 0 ), 0UL, 0UL );
+    break;
+  default:
+    break;
   }
-
-  /* new backup job */
-  ctx->in_ctl_seq = ctl_cur;
-  ctx->state      = SNAPRD_STATE_CAPTURE;
-  ctx->idle_cnt   = 0UL;
-  *charge_busy = 1;
-
-  fd_accdb_shmem_writer_barrier_capture( ctx->accdb, ctx->barrier );
 }
 
 static void
@@ -274,15 +261,9 @@ after_credit( fd_snaprd_t *       ctx,
               fd_stem_context_t * stem,
               int *               opt_poll_in,
               int *               charge_busy ) {
-  if( ctx->state==SNAPRD_STATE_IDLE || ctx->state==SNAPRD_STATE_DONE ) return;
-
-  /* End the stream even when cancellation races the first read. */
-  if( FD_UNLIKELY( fd_backup_error( ctx->stats ) ) ) {
-    ulong ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_DISK_FRAG, 0, 1, 0 );
-    fd_stem_publish( stem, 0UL, 0UL, ctx->out.chunk, 0UL, ctl, 0UL, 0UL );
-    ctx->state = SNAPRD_STATE_DONE;
-    *charge_busy = 1;
-    *opt_poll_in = 0;
+  (void)opt_poll_in;
+  if( ctx->state==SNAPRD_STATE_IDLE || ctx->state==SNAPRD_STATE_ERROR ) {
+    if( FD_UNLIKELY( ctx->idle_cnt++ > 16384UL && !stem->sleep ) ) fd_log_sleep( (long)1e6 );
     return;
   }
 
@@ -340,7 +321,7 @@ after_credit( fd_snaprd_t *       ctx,
 
     int eom = 0;
     if( FD_UNLIKELY( ctx->part_cur==ctx->part_sz && !next_partition( ctx ) ) ) {
-      ctx->state = SNAPRD_STATE_DONE;
+      ctx->state = SNAPRD_STATE_IDLE;
       eom = 1;
     }
 
@@ -352,7 +333,6 @@ after_credit( fd_snaprd_t *       ctx,
 
     ctx->idle_cnt = 0UL;
     *charge_busy = 1;
-    *opt_poll_in = 0;
   }
 }
 
@@ -367,7 +347,7 @@ metrics_write( fd_snaprd_t * ctx ) {
 
 #define STEM_CALLBACK_CONTEXT_TYPE  fd_snaprd_t
 #define STEM_CALLBACK_CONTEXT_ALIGN alignof(fd_snaprd_t)
-#define STEM_CALLBACK_BEFORE_CREDIT before_credit
+#define STEM_CALLBACK_AFTER_FRAG    after_frag
 #define STEM_CALLBACK_AFTER_CREDIT  after_credit
 #define STEM_CALLBACK_METRICS_WRITE metrics_write
 #include "../../disco/stem/fd_stem.c"

@@ -18,7 +18,6 @@
    - bit vector shadowing the account index
    - MPSC queue tracking overruns */
 
-#include "fd_backup.h"
 #include "../../util/fd_util.h"
 
 /* Declare a bit vector */
@@ -102,32 +101,11 @@ typedef struct fd_backup_worker_stats fd_backup_worker_stats_t;
 
 struct fd_backup_stats {
   fd_backup_worker_stats_t worker[ FD_BACKUP_STATS_MAX ];
-  fd_backup_err_t error;
 };
 
 typedef struct fd_backup_stats fd_backup_stats_t;
 
 FD_PROTOTYPES_BEGIN
-
-/* The first error cancels this attempt.  Only snapmk resets it, after
-   the reader and all compressors have stopped. */
-
-static inline void
-fd_backup_fail( fd_backup_stats_t * stats,
-                fd_backup_err_t     err ) {
-  fd_backup_err_t expected = FD_BACKUP_SUCCESS;
-  __atomic_compare_exchange_n( &stats->error, &expected, err, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED );
-}
-
-static inline fd_backup_err_t
-fd_backup_error( fd_backup_stats_t const * stats ) {
-  return __atomic_load_n( &stats->error, __ATOMIC_ACQUIRE );
-}
-
-static inline fd_backup_err_t
-fd_backup_reset( fd_backup_stats_t * stats ) {
-  return __atomic_exchange_n( &stats->error, FD_BACKUP_SUCCESS, __ATOMIC_ACQ_REL );
-}
 
 static inline void
 fd_backup_overrun_push( fd_backup_overrun_t * q,
