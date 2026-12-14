@@ -268,6 +268,16 @@ main( int     argc,
   FD_TEST( fd_config_to_json( config, json, sizeof(json) ) );
   FD_TEST( strstr( json, "\"transaction_cache_size_mib\":3072" ) );
 
+  /* The effective config reports the clamped limit, while the user
+     config preserves the originally requested value. */
+  static char const pack_toml[] = "[tiles.pack]\n  max_block_size_kib = 19249\n";
+  fd_config_load( 0, default_config, strlen( default_config ), NULL, NULL, 0UL, pack_toml, strlen( pack_toml ), "pack.toml", config, 0 );
+  FD_TEST( config->tiles.pack.max_block_size_kib==19248UL );
+  FD_TEST( fd_config_to_json( config, json, sizeof(json) ) );
+  FD_TEST( strstr( json, "\"max_block_size_kib\":19248" ) );
+  FD_TEST( fd_config_user_toml_to_json( config, user_json, sizeof(user_json) ) );
+  FD_TEST( strstr( user_json, "\"max_block_size_kib\":19249" ) );
+
   FD_LOG_NOTICE(( "rendered %lu bytes", len ));
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

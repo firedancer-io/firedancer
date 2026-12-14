@@ -286,7 +286,7 @@ typedef struct {
     ulong slot_max_v1_account_locks;
   } limits;
   ulong max_cost_per_block;         /* config->limits.max_cost_per_block, caps leader's slot_max_cost */
-  ulong max_shreds_per_block;       /* config->limits.max_shreds_per_block, caps leader's slot_max_data_shreds */
+  ulong max_shreds_per_block;       /* caps leader's slot_max_data_shreds, including the local block size limit */
   ulong bench_max_shreds_per_block; /* [development.bench], floors the leader's slot_max_data_shreds */
 
   /* If drain_execle is non-zero, then the pack tile must wait until all
@@ -1639,7 +1639,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->leader_bank_seq               = ULONG_MAX;
   ctx->parent_switch                 = FD_PACK_PARENT_SWITCH_NONE;
   ctx->switch_abandoned              = 0;
-  ctx->update_parent_bank->slot     = ULONG_MAX;
+  ctx->update_parent_bank->slot      = ULONG_MAX;
   ctx->slot_parent_unconfirmed       = 0;
   ctx->slot_end_held                 = 0;
   ctx->pack_idx                      = 0UL;
@@ -1662,6 +1662,10 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->max_shreds_per_block          = tile->pack.max_shreds_per_block;
   ctx->bench_max_shreds_per_block    = tile->pack.bench_max_shreds_per_block;
   ctx->crank->enabled                = tile->pack.bundle.enabled;
+
+  if( tile->pack.max_block_size_bytes ) {
+    ctx->max_shreds_per_block = fd_ulong_min( ctx->max_shreds_per_block, tile->pack.max_block_size_bytes / FD_SHRED_MIN_SZ );
+  }
 
   ctx->limits.slot_max_cost                = limits_lower->max_cost_per_block;
   ctx->limits.slot_max_write_cost_per_acct = limits_lower->max_write_cost_per_acct;
