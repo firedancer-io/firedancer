@@ -1,5 +1,16 @@
 #define _GNU_SOURCE
+#include "../../util/fd_util_base.h"
+
+static ulong test_rearm_cnt;
+
+static void
+test_waker_client_rearm( ulong idx FD_PARAM_UNUSED ) {
+  test_rearm_cnt++;
+}
+
+#define fd_waker_client_rearm test_waker_client_rearm
 #include "fd_rpc_tile.c"
+#undef fd_waker_client_rearm
 #include "../../disco/topo/fd_topob.h"
 #include "../../waltz/http/fd_http_server_private.h"
 #include "../../util/pod/fd_pod.h"
@@ -1016,6 +1027,39 @@ main( int     argc,
         "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"Encoded binary (base 58) data should be less than 128 bytes, please use Base64 encoding.\"},\"id\":1}" );
   }
 
+  /* -- account reads while the snapshots load -- */
+  {
+    static char const balance[]   = "{\"jsonrpc\":\"2.0\",\"result\":{\"context\":{\"apiVersion\":\"" FD_RPC_AGAVE_API_VERSION "\",\"slot\":42},\"value\":1000000},\"id\":1}";
+    static char const unhealthy[] = "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32005,\"message\":\"Node is unhealthy\",\"data\":{\"slotsBehind\":null}},\"id\":1}";
+
+    FD_TEST( fd_cstr_printf_check( req_buf, sizeof(req_buf), NULL,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getBalance\",\"params\":[\"%s\"]}",
+        addr_a_b58 ) );
+    expect_rpc_response( ctx, req_buf, balance );
+
+    fd_accdb_snapshot_load_begin( writer_accdb );
+    expect_rpc_response( ctx, req_buf, unhealthy );
+
+    FD_TEST( fd_cstr_printf_check( req_buf, sizeof(req_buf), NULL,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getAccountInfo\",\"params\":[\"%s\"]}",
+        addr_a_b58 ) );
+    expect_rpc_response( ctx, req_buf, unhealthy );
+
+    FD_TEST( fd_cstr_printf_check( req_buf, sizeof(req_buf), NULL,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getMultipleAccounts\",\"params\":[[\"%s\"]]}",
+        addr_a_b58 ) );
+    expect_rpc_response( ctx, req_buf, unhealthy );
+
+    expect_rpc_response( ctx, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getAgGenesisCert\"}", unhealthy );
+
+    fd_accdb_snapshot_load_end( writer_accdb );
+
+    FD_TEST( fd_cstr_printf_check( req_buf, sizeof(req_buf), NULL,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getBalance\",\"params\":[\"%s\"]}",
+        addr_a_b58 ) );
+    expect_rpc_response( ctx, req_buf, balance );
+  }
+
   /* -- Option<CommitmentConfig> handlers reject a missing or malformed commitment -- */
   expect_rpc_response( ctx,
       "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getInflationGovernor\",\"params\":[{}]}",
@@ -1355,6 +1399,24 @@ main( int     argc,
     DRIVE_ROOT_ADVANCED( 4UL, 400UL );
     FD_TEST( ctx->cluster_confirmed_slot==400UL );
     EXPECT_HEALTH( HEALTH_OK );
+
+    /* While snapshots load, as behind a fast boot stream, health is
+       Unknown and a tile with delay_startup takes no connections */
+
+    int charge_busy = 0;
+    ctx->delay_startup = 1;
+    fd_accdb_snapshot_load_begin( writer_accdb );
+    EXPECT_HEALTH( HEALTH_BEHIND( "null" ) );
+    fd_fseq_update( ctx->waker_fseq, 1UL );
+    ctx->serve_due_ticks = stem->now;
+    before_credit( ctx, stem, &charge_busy );
+    FD_TEST( ctx->waker_rearm_pending && !fd_fseq_query( ctx->waker_fseq ) && !test_rearm_cnt );
+    fd_accdb_snapshot_load_end( writer_accdb );
+    EXPECT_HEALTH( HEALTH_OK );
+    ctx->serve_due_ticks = stem->now;
+    before_credit( ctx, stem, &charge_busy );
+    FD_TEST( !ctx->waker_rearm_pending && test_rearm_cnt==1UL );
+    ctx->delay_startup = 0;
 
     DRIVE_CERT( FD_CERT_KIND_FAST_FINAL, 600UL );
     ctx->banks[ 3 ].slot = 450UL;

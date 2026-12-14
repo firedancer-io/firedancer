@@ -117,8 +117,9 @@ fd_accdb_join( void * shaccdb );
    accordingly, the same way it does for in-shmem joiner_epochs[].
 
    Only fd_accdb_read_one_nocache, fd_accdb_read_one_meta, fd_accdb_exists,
-   fd_accdb_lamports, fd_accdb_data_len, and fd_accdb_metrics are supported
-   on a readonly join; any other API is undefined behavior. */
+   fd_accdb_lamports, fd_accdb_data_len, fd_accdb_metrics, and
+   fd_accdb_snapshot_still_loading are supported on a readonly join; any
+   other API is undefined behavior. */
 
 fd_accdb_t *
 fd_accdb_join_readonly( void *             ljoin,
@@ -127,16 +128,23 @@ fd_accdb_join_readonly( void *             ljoin,
                         int                fd_ro );
 
 /* fd_accdb_snapshot_load_{begin,end} suspend compaction while snapshot
-   writers build the index.  New layer-0 partitions are tagged Cold;
-   load_end waits for any pending root / purge requests to complete and
-   opens a fresh Hot partition for runtime writes.  Call begin before
-   any writer starts and end after all writers stop. */
+   writers build the index.  The writers fill Cold partitions through
+   the cold write head, which compaction takes over after.  load_end
+   waits for any pending root / purge requests to complete.  Call begin
+   before any writer starts and end after all writers stop. */
 
 void
 fd_accdb_snapshot_load_begin( fd_accdb_t * accdb );
 
 void
 fd_accdb_snapshot_load_end( fd_accdb_t * accdb );
+
+/* fd_accdb_snapshot_load_mark_written is called once the writers of a
+   fast boot load have stopped.  The accdb tile then shows the snapshot
+   records and ends the load. */
+
+void
+fd_accdb_snapshot_load_mark_written( fd_accdb_t * accdb );
 
 /* fd_accdb_snapshot_recover_delta appends into the accdb delta set the
    accounts modified at fork_id.
@@ -151,13 +159,13 @@ int
 fd_accdb_snapshot_recover_delta( fd_accdb_t *       accdb,
                                  fd_accdb_fork_id_t fork_id );
 
-/* fd_accdb_snapshot_recovery_t captures layer-0 write head metadata.
+/* fd_accdb_snapshot_recovery_t captures cold write head metadata.
    Used by fd_accdb_snapshot_{save,revert}_whead to save and restore
    accdb state across an incremental snapshot attempt. */
 
 struct fd_accdb_snapshot_recovery {
-  ulong whead_val;             /* whead[0].val */
-  int   has_partition;         /* has_partition[0] */
+  ulong whead_val;             /* whead[cold].val */
+  int   has_partition;         /* has_partition[cold] */
   ulong partition_max;         /* partition_max */
   ulong disk_current_bytes;    /* disk_current_bytes metric */
   ulong savepoint_bytes_freed; /* bytes_freed of the save-point partition */
@@ -165,7 +173,7 @@ struct fd_accdb_snapshot_recovery {
 
 typedef struct fd_accdb_snapshot_recovery fd_accdb_snapshot_recovery_t;
 
-/* fd_accdb_snapshot_save_whead captures the current layer-0 write head,
+/* fd_accdb_snapshot_save_whead captures the current cold write head,
    partition state, and disk_current_bytes metric into the provided
    recovery struct.  Also captures the save-point partition's
    bytes_freed. */
@@ -174,7 +182,7 @@ void
 fd_accdb_snapshot_save_whead( fd_accdb_t *                   accdb,
                               fd_accdb_snapshot_recovery_t * out );
 
-/* fd_accdb_snapshot_revert_whead restores the layer-0 write head to a
+/* fd_accdb_snapshot_revert_whead restores the cold write head to a
    previously saved position.
 
    It waits for the accdb tile to apply pending root / purge requests
@@ -257,6 +265,12 @@ fd_accdb_advance_root( fd_accdb_t *       accdb,
 
 int
 fd_accdb_requests_pending( fd_accdb_t const * accdb );
+
+/* fd_accdb_snapshot_still_loading returns 1 while a snapshot or fast
+   boot stream is being loaded, 0 otherwise. */
+
+int
+fd_accdb_snapshot_still_loading( fd_accdb_t const * accdb );
 
 /* fd_accdb_purge removes the provided fork and all of its descendants
    from the accounts database.
@@ -435,6 +449,14 @@ fd_accdb_exists( fd_accdb_t *       accdb,
                  fd_accdb_fork_id_t fork_id,
                  uchar const *      pubkey );
 
+/* fd_accdb_has_record is like fd_accdb_exists but also counts records
+   with zero lamports. */
+
+int
+fd_accdb_has_record( fd_accdb_t *       accdb,
+                     fd_accdb_fork_id_t fork_id,
+                     uchar const *      pubkey );
+
 /* fd_accdb_probe_pd_this_fork checks whether the newest version of
    pubkey visible on fork_id was committed on fork_id itself.  If so,
    returns 1 and sets *out_pd_write to that version's pd_write flag,
@@ -554,7 +576,7 @@ fd_accdb_data_len( fd_accdb_t *       accdb,
 void
 fd_accdb_reset( fd_accdb_t * accdb );
 
-/* Reserves one contiguous range of sz bytes in the layer-0 account
+/* Reserves one contiguous range of sz bytes in the cold account
    log.  The last dead_tail_sz bytes are padding with no live record
    and are counted as freed. */
 
@@ -562,6 +584,14 @@ ulong
 fd_accdb_snapshot_reserve_write( fd_accdb_t * accdb,
                                  ulong        sz,
                                  ulong        dead_tail_sz );
+
+/* fd_accdb_snapshot_hide_parent roots fork_id, the fork of a fast boot
+   stream.  Its parent must be the root fork.  The snapshots are
+   written there, and reads do not see them until the load ends. */
+
+void
+fd_accdb_snapshot_hide_parent( fd_accdb_t *       accdb,
+                               fd_accdb_fork_id_t fork_id );
 
 /* Maximum number of accounts passed to a single
    fd_accdb_snapshot_write_batch call. */
@@ -571,8 +601,10 @@ fd_accdb_snapshot_reserve_write( fd_accdb_t * accdb,
    FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX accounts at once, using software
    prefetching to overlap hash chain memory latency with useful work.
    It is thread safe across distinct joins and locks each
-   pubkey's hash chain across lookup and commit.  Snapshot loading
-   excludes non-snapshot accdb operations while these locks are held.
+   pubkey's hash chain across lookup and commit.  Live writes and reads
+   may run alongside, but no advance_root or purge may be requested or
+   pending while snapshot writers are in flight, except behind a fast
+   boot stream (fd_accdb_snapshot_hide_parent).
    Each pubkey[i] points to a 32-byte public key.
    *out_replaced_lamports is set to the sum of the lamports of all
    accounts replaced by this batch (i.e. the previous lamports value
@@ -595,26 +627,58 @@ fd_accdb_snapshot_reserve_write( fd_accdb_t * accdb,
    results receives one FD_ACCDB_SNAPSHOT_WRITE_* code per account.
    Not meaningful when -1 is returned.
 
-   fork_id controls recovery behavior:
+   fork_id is the fork the versions are written on.  mode says what
+   kind of load this is:
 
-     USHORT_MAX, full-snapshot mode.  Existing entries with the same
-                 pubkey are replaced in-place.  No fork list entries
-                 are created.
+     FD_ACCDB_SNAPSHOT_MODE_FULL
+        A full snapshot, or both snapshots behind a fast boot stream,
+        which share one fork.  A same-pubkey version on fork_id is
+        replaced in place.  No fork list entries are created, so the
+        load can only be undone by fd_accdb_reset.
 
-     other,      incremental-snapshot mode.  Cross-snapshot overrides
-                 insert a new acc_pool entry alongside the old one and
-                 add it to fork_id's list, so fd_accdb_purge can
-                 revert the incremental writes on failure.  Intra-fork
-                 duplicates are replaced in-place. */
+     FD_ACCDB_SNAPSHOT_MODE_INCREMENTAL
+        An incremental on top of a full that lives on the parent fork.
+        A version from another fork is shadowed by a new acc_pool entry
+        added to fork_id's list, so fd_accdb_purge can revert the load
+        and rooting fork_id drops the older copies.  A same-fork
+        version is replaced in place.
+
+     FD_ACCDB_SNAPSHOT_MODE_STREAM
+        A fast boot stream.  No fork list entries are created.  A
+        repeat of a version already written is ignored whatever its
+        slot, never a corrupt-snapshot error.  Each pubkeys[i] points at
+        the account's whole record, the disk header then the data, and
+        file_offsets is not used: the records are kept in the cache.
+        They reach the disk when the cache evicts them, or at once when
+        the cache has no line for them.
+
+   A version written while the load runs on a newer fork is a live
+   write.  The snapshot copy is linked behind it, so that fork keeps
+   reading its own write.
+
+   Behind a fast boot stream (fd_accdb_snapshot_hide_parent) a stream
+   record replaces the snapshot copy of its account (REPLACED_CROSS if
+   that copy was funded) and is ignored once the account has a rooted
+   write or deletion.  A snapshot copy is ignored once the account has
+   any of these: the stream's record, a rooted write or deletion.
+
+   replaced_sizes[i] receives the data size of the account version
+   that account i superseded, 0 if there was none.  Not meaningful
+   when -1 is returned. */
 
 #define FD_ACCDB_SNAPSHOT_WRITE_IGNORED        (0) /* a newer version existed, write dropped */
 #define FD_ACCDB_SNAPSHOT_WRITE_LOADED         (1) /* no prior funded version */
-#define FD_ACCDB_SNAPSHOT_WRITE_REPLACED       (2) /* superseded a funded version from this load */
-#define FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS (3) /* superseded a funded version from an earlier snapshot */
+#define FD_ACCDB_SNAPSHOT_WRITE_REPLACED       (2) /* superseded a funded version on the same fork */
+#define FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS (3) /* superseded a funded version on another fork */
+
+#define FD_ACCDB_SNAPSHOT_MODE_FULL        (0)
+#define FD_ACCDB_SNAPSHOT_MODE_INCREMENTAL (1)
+#define FD_ACCDB_SNAPSHOT_MODE_STREAM      (2)
 
 int
 fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
                                fd_accdb_fork_id_t  fork_id,
+                               int                 mode,
                                ulong               cnt,
                                uchar const * const pubkeys[],
                                ulong  const        slots[],
@@ -627,6 +691,7 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
                                ulong *             accounts_loaded,
                                ulong *             out_replaced_lamports,
                                ulong *             out_ignored_lamports,
+                               uint *              replaced_sizes,
                                uchar *             results );
 
 /* fd_accdb_background performs one unit of background work.
@@ -681,8 +746,8 @@ fd_accdb_shmetrics( fd_accdb_t * accdb );
 fd_accdb_metrics_t const *
 fd_accdb_metrics( fd_accdb_t * accdb );
 
-/* fd_accdb_flush_metrics publishes this joiner's pending layer-0 write
-   metrics.  Normal layer-0 writes defer these metrics by default.
+/* fd_accdb_flush_metrics publishes this joiner's pending write
+   metrics.  Normal writes defer these metrics by default.
 
    NOTE: A flush delayed past partition reuse can credit old counters
    to the new partition.  The impact on metrics accuracy is expected

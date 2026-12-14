@@ -18,6 +18,7 @@
 #include "../../flamenco/runtime/sysvar/fd_sysvar_rent.h" /* IWYU pragma: keep */
 #include "../../flamenco/runtime/sysvar/fd_sysvar_epoch_schedule.h"
 #include "../../flamenco/runtime/sysvar/fd_sysvar_stake_history.h"
+#include "../../flamenco/runtime/sysvar/fd_sysvar_epoch_rewards.h"
 #include "../../flamenco/leaders/fd_multi_epoch_leaders.h"
 #include "../../flamenco/progcache/fd_progcache_admin.h" /* IWYU pragma: keep */
 #include "../../flamenco/rewards/fd_rewards.h" /* IWYU pragma: keep */
@@ -35,7 +36,7 @@ static fd_validator_location_t const no_loc = {0};
 /* ---- Mock store ---- */
 
 static fd_store_fec_t mock_store_fec;
-static uchar          mock_store_data[ 4096 ];
+static uchar          mock_store_data[ 8192 ];
 static ulong          mock_store_view_call_cnt;
 static ulong          mock_store_view_success_cnt;
 static ulong          mock_store_view_release_cnt;
@@ -281,6 +282,8 @@ mock_runtime_block_execute_prepare_fn( fd_banks_t *         banks FD_PARAM_UNUSE
 #define fd_progcache_attach_child            mock_progcache_attach_child_fn
 #define fd_accdb_attach_child                mock_accdb_attach_child_fn
 #define fd_accdb_requests_pending(a)         ( (a) ? (fd_accdb_requests_pending)(a) : 0 )
+static int   mock_accdb_still_loading;
+#define fd_accdb_snapshot_still_loading(a)   ( (a) ? (fd_accdb_snapshot_still_loading)(a) : mock_accdb_still_loading )
 #define fd_txncache_cancel_fork(tc,f)        ((void)(tc),(void)(f))
 #define fd_progcache_cancel_fork(c,f)        ((void)(c),(void)(f))
 #define fd_accdb_purge(a,f)                  ((void)(a),(void)(f))
@@ -288,6 +291,7 @@ mock_runtime_block_execute_prepare_fn( fd_banks_t *         banks FD_PARAM_UNUSE
 #define fd_txncache_metrics_snap(t,o)        do { if( t ) (fd_txncache_metrics_snap)(t,o); else memset( (o), 0, sizeof(*(o)) ); } while(0)
 #define fd_accdb_metrics(a)                  ( (a) ? (fd_accdb_metrics)(a) : &mock_accdb_metrics )
 #define fd_progcache_cache_class_occupancy(c,u,m) do { if( (c)->shmem ) (fd_progcache_cache_class_occupancy)(c,u,m); else { memset( u, 0, FD_PROGCACHE_CACHE_CLASS_CNT*sizeof(ulong) ); memset( m, 0, FD_PROGCACHE_CACHE_CLASS_CNT*sizeof(ulong) ); } } while(0)
+#define fd_sched_set_lthash_inband_only(s,v) do { if( (s) ) (fd_sched_set_lthash_inband_only)(s,v); } while(0)
 #define fd_sched_fec_waits_for_lane(s,p,f)  ( (s) ? (fd_sched_fec_waits_for_lane)(s,p,f) : mock_sched_lane_wait )
 #define fd_sched_block_start_writes(s,b,a,c) do { if( (s) ) (fd_sched_block_start_writes)(s,b,a,c); } while(0)
 /* Bypass unrelated boot dependencies while exercising snapshot DONE to completion. */
@@ -299,11 +303,20 @@ mock_runtime_block_execute_prepare_fn( fd_banks_t *         banks FD_PARAM_UNUSE
 #define fd_multi_epoch_leaders_epoch_msg_init(m,msg) do { if( !mock_snapshot_boot ) (fd_multi_epoch_leaders_epoch_msg_init)(m,msg); } while(0)
 #define fd_multi_epoch_leaders_epoch_msg_fini(m)     do { if( !mock_snapshot_boot ) (fd_multi_epoch_leaders_epoch_msg_fini)(m); } while(0)
 #define fd_progcache_reset(cache)                    do { if( !mock_snapshot_boot ) (fd_progcache_reset)(cache); } while(0)
-#define fd_sysvar_stake_history_read(a,f,d,v) (mock_snapshot_boot ? NULL : (fd_sysvar_stake_history_read)(a,f,d,v))
+#define fd_sysvar_stake_history_read(a,f,d,v) ((mock_snapshot_boot||!(a)) ? NULL : (fd_sysvar_stake_history_read)(a,f,d,v))
 #define fd_stake_delegations_refresh(d,e,h,w,r)       do { if( !mock_snapshot_boot ) (fd_stake_delegations_refresh)(d,e,h,w,r); } while(0)
 #define fd_vote_stakes_refresh(v,f,a,i)              do { if( !mock_snapshot_boot ) (fd_vote_stakes_refresh)(v,f,a,i); } while(0)
-#define fd_rewards_recalculate_partitioned_rewards(k,a,s,c) do { if( !mock_snapshot_boot ) (fd_rewards_recalculate_partitioned_rewards)(k,a,s,c); } while(0)
+#define fd_rewards_recalculate_partitioned_rewards(k,a,s,c) do { if( !mock_snapshot_boot && (a) ) (fd_rewards_recalculate_partitioned_rewards)(k,a,s,c); } while(0)
 #define fd_accdb_lamports(a,i,p) (mock_snapshot_boot ? 0UL : (fd_accdb_lamports)(a,i,p))
+/* The epoch rewards sysvar says whether a payout is running. */
+static int mock_epoch_rewards_active;
+static fd_sysvar_epoch_rewards_t *
+mock_epoch_rewards_read_fn( fd_sysvar_epoch_rewards_t * out ) {
+  if( !mock_epoch_rewards_active ) return NULL;
+  out->active = 1;
+  return out;
+}
+#define fd_sysvar_epoch_rewards_read(a,f,o) ( (a) ? (fd_sysvar_epoch_rewards_read)(a,f,o) : mock_epoch_rewards_read_fn(o) )
 static ulong mock_migration_slot = ULONG_MAX;
 #define fd_alpenglow_migration_slot(b,a) (mock_snapshot_boot || mock_footer_finalize ? mock_migration_slot : (fd_alpenglow_migration_slot)(b,a))
 #define fd_runtime_block_execute_prepare     mock_runtime_block_execute_prepare_fn
@@ -415,6 +428,7 @@ setup_stem( fd_replay_tile_t * ctx, fd_wksp_t * wksp ) {
     else if( i==3UL ) *ctx->slot_out   = out;
     else              *ctx->rotor_out  = out;
   }
+  ctx->strmk_out->idx = ULONG_MAX; /* no stream maker unless a test gives it a link */
 
   *test_stem_min_cr_avail = ULONG_MAX;
   *test_stem = (fd_stem_context_t) {
@@ -757,6 +771,28 @@ test_txn_completion_publish( fd_wksp_t * wksp ) {
   FD_TEST( out->transaction_fee==msg->txn_exec->transaction_fee );
   FD_TEST( out->priority_fee==msg->txn_exec->priority_fee );
   FD_TEST( out->tips==msg->txn_exec->tips );
+
+  /* A transaction the exec tile hands back goes to the scheduler as
+     deferred: the bank reference and the cost tracker pin come back,
+     nothing is published, the block is not ruled dead. */
+  bank->refcnt = 1UL;
+  fd_cost_tracker_store_pin( cost_tracker_store, bank->cost_tracker_fork_id );
+  mock_sched_task_done_cnt      = 0UL;
+  mock_sched_task_done_exec_idx = ULONG_MAX;
+  fd_memset( msg, 0, sizeof(*msg) );
+  msg->bank_idx              = bank->idx;
+  msg->txn_deferred->txn_idx = mock_sched_txn_idx;
+  sig = (FD_EXECRP_TT_TXN_DEFERRED<<32) | 7UL;
+  FD_TEST( !returnable_frag( ctx, TEST_EXECRP_IN_IDX, 1UL, sig, in_chunk,
+                             sizeof(*msg), 0UL, 0UL, 0UL, test_stem ) );
+  FD_TEST( bank->refcnt==0UL );
+  FD_TEST( mock_sched_task_done_cnt==1UL );
+  FD_TEST( mock_sched_task_done_type==FD_SCHED_TT_TXN_DEFERRED );
+  FD_TEST( mock_sched_task_done_txn_idx==mock_sched_txn_idx );
+  FD_TEST( mock_sched_task_done_exec_idx==7UL );
+  FD_TEST( mock_sched_abandon_cnt==0UL );
+  FD_TEST( bank->state!=FD_BANK_STATE_DEAD );
+  FD_TEST( test_stem_seqs[ out_idx ]==1UL );
 
   fd_cost_tracker_store_release( cost_tracker_store, bank->cost_tracker_fork_id );
   bank->cost_tracker_fork_id = USHORT_MAX;
@@ -1423,6 +1459,12 @@ test_snapshot_intervals_use_block_height( void ) {
   FD_TEST( !incremental );
   FD_TEST( ctx->snapmk.next_full_block_height==100000UL );
 
+  /* No snapshot is made while the snapshots behind a fast boot stream
+     load. */
+  ctx->snapshots_loading = 1;
+  FD_TEST( !snapshot_due_for_root( ctx, 99999UL, 250001UL, 100000UL, 100000UL, &incremental ) );
+  ctx->snapshots_loading = 0;
+
   FD_TEST( snapshot_due_for_root( ctx, 99999UL, 250001UL, 100000UL, 100000UL, &incremental ) );
   FD_TEST( !incremental );
 
@@ -1486,6 +1528,56 @@ test_snapmk_start_leader_after_epoch_rollover( fd_wksp_t * wksp ) {
   FD_TEST( ctx->snapmk.active );
 
   FD_LOG_NOTICE(( "pass: test_snapmk_start_leader_after_epoch_rollover" ));
+}
+
+/* A snapshot, full or incremental, opens a stream once replay has
+   caught up and outside a rewards payout.  In a payout it only ends
+   the stream that is open. */
+
+static void
+test_snapmk_start_opens_stream( fd_wksp_t * wksp,
+                                int         incremental ) {
+  static fd_replay_tile_t ctx[ 1 ];
+  setup_ctx( ctx, wksp );
+
+  fd_bank_t * bank = fd_banks_root( ctx->banks );
+  FD_TEST( bank );
+  bank->f.slot                 = 127UL;
+  ctx->published_root_bank_idx = bank->idx;
+  ctx->snapmk.supported        = 1;
+  ctx->snapmk.base_slot        = incremental ? 100UL : ULONG_MAX;
+  *ctx->snapmk_out = *ctx->slot_out;
+  *ctx->strmk_out  = *ctx->epoch_out;
+  ulong refcnt  = bank->refcnt;
+  ulong out_idx = ctx->strmk_out->idx;
+  ulong seq     = test_stem_seqs[ out_idx ];
+
+  /* Not before replay has caught up. */
+  mock_epoch_rewards_active = 0;
+  snapmk_start( ctx, test_stem, incremental );
+  FD_TEST( test_stem_seqs[ out_idx ]==seq && !ctx->strmk.active );
+  snapmk_done( ctx, test_stem, 1 );
+
+  /* Nor during a rewards payout. */
+  ctx->caught_up            = 1;
+  mock_epoch_rewards_active = 1;
+  snapmk_start( ctx, test_stem, incremental );
+  fd_frag_meta_t const * line = test_stem_mcaches[ out_idx ]+fd_mcache_line_idx( seq, test_stem_depths[ out_idx ] );
+  FD_TEST( line->sig==REPLAY_SIG_STREAM_STOP && !ctx->strmk.active );
+  snapmk_done( ctx, test_stem, 1 );
+
+  mock_epoch_rewards_active = 0;
+  ulong chunk = ctx->snapmk_out->chunk;
+  snapmk_start( ctx, test_stem, incremental );
+  fd_replay_snap_start_t const * msg = fd_chunk_to_laddr_const( ctx->snapmk_out->mem, chunk );
+  line = test_stem_mcaches[ out_idx ]+fd_mcache_line_idx( seq+1UL, test_stem_depths[ out_idx ] );
+  FD_TEST( line->sig==REPLAY_SIG_SNAP_START && msg->slot==127UL && msg->base_slot==(incremental ? 100UL : 127UL) );
+  FD_TEST( ctx->strmk.active && ctx->strmk.bank_idx==bank->idx && bank->refcnt==refcnt+2UL );
+  snapmk_done( ctx, test_stem, 1 );
+  strmk_done( ctx );
+  FD_TEST( bank->refcnt==refcnt && !ctx->strmk.active );
+
+  FD_LOG_NOTICE(( "pass: test_snapmk_start_opens_stream incremental=%d", incremental ));
 }
 
 static void
@@ -1934,7 +2026,7 @@ test_consensus_root_notification_handoff( fd_wksp_t * wksp ) {
   ulong seq0    = test_stem_seqs[ out_idx ];
   ulong slot_seq0 = test_stem_seqs[ ctx->slot_out->idx ];
   mock_snapshot_boot = 1;
-  on_snapshot_message( ctx, test_stem, 0UL, 0UL, fd_ssmsg_sig( FD_SSMSG_DONE ) );
+  on_snapshot_message( ctx, test_stem, 0UL, 0UL, fd_ssmsg_sig( FD_SSMSG_REPLAY_READY ) );
   mock_snapshot_boot = 0;
   fd_metrics_tl = saved_metrics_tl;
   FD_TEST( root->accdb_fork_id.val==37U );
@@ -2664,6 +2756,50 @@ test_root_from_footer( fd_wksp_t * wksp ) {
   mock_footer_finalize = 0;
 
   FD_LOG_NOTICE(( "pass: test_root_from_footer" ));
+}
+
+/* The root and the pruning of a dead block wait while the stream maker
+   opens a stream, and until it has handled every frag on both of its
+   links.  The snapshots behind a fast boot stream do not hold the root
+   while they load. */
+
+static void
+test_root_waits_for_stream( fd_wksp_t * wksp ) {
+  static fd_replay_tile_t ctx[ 1 ];
+  static ulong            fseq[ 1 ];
+  fd_hash_t root_id = { .ul = { 100UL } };
+  fd_hash_t id1     = { .ul = { 201UL } };
+  fd_hash_t id2     = { .ul = { 202UL } };
+  fd_bank_t * root = setup_rooting_ctx( ctx, wksp, &root_id );
+  add_block( ctx, root, 1UL, &id1 );
+  fd_bank_t * dead     = add_block( ctx, root, 2UL, &id2 );
+  ulong       dead_idx = dead->idx;
+  ulong       dead_cnt = 0UL;
+  fd_banks_mark_bank_dead( ctx->banks, dead_idx, ctx->dead_idxs, &dead_cnt );
+  ctx->consensus_root      = id1;
+  ctx->consensus_root_slot = 1UL;
+  ctx->snapshots_loading   = 1;
+  *ctx->strmk_out = *ctx->slot_out;
+  fseq[ 0 ]       = test_stem_seqs[ ctx->strmk_out->idx ];
+  ctx->strmk.fseq = fseq;
+
+  /* A pinned root shows the root got past the stream maker. */
+  root->refcnt++;
+  ulong behind = ctx->metrics.storage_root_behind;
+
+  ctx->strmk.active = 1;
+  FD_TEST( !try_advance_published_root( ctx, test_stem ) && ctx->metrics.storage_root_behind==behind );
+  ctx->strmk.active = 0;
+
+  fseq[ 0 ]--;
+  FD_TEST( !try_advance_published_root( ctx, test_stem ) && ctx->metrics.storage_root_behind==behind );
+  FD_TEST( !try_prune_bank( ctx, test_stem ) && fd_banks_bank_query( ctx->banks, dead_idx ) );
+  fseq[ 0 ]++;
+
+  FD_TEST( !try_advance_published_root( ctx, test_stem ) && ctx->metrics.storage_root_behind==behind+1UL );
+  FD_TEST( try_prune_bank( ctx, test_stem ) && !fd_banks_bank_query( ctx->banks, dead_idx ) );
+
+  FD_LOG_NOTICE(( "pass: test_root_waits_for_stream" ));
 }
 
 /* test_footer_cert_tasks drives replay_block_finalize with real signed
@@ -4026,6 +4162,79 @@ test_rotor_fec_merged_copies( fd_wksp_t * wksp ) {
   FD_LOG_NOTICE(( "pass: test_rotor_fec_merged_copies" ));
 }
 
+/* A fast boot replays while the snapshots behind the stream load.  A
+   block that starts a new epoch waits for them to finish, a block in
+   the same epoch does not. */
+
+static void
+test_rotor_fec_holds_at_epoch_boundary( fd_wksp_t * wksp ) {
+  static fd_replay_tile_t ctx[ 1 ];
+  setup_ctx( ctx, wksp );
+  fd_hash_t parent_bid = { .ul = { 0xBEEFUL } };
+  setup_ag_root( ctx, &parent_bid );
+  ctx->snapshots_loading = 1;
+  ctx->epoch_end_slot    = 127UL;
+
+  /* Slot 5 stays in epoch 0: not held.  Its bank is never started. */
+  ulong     ing0 = mock_sched_fec_ingest_cnt;
+  fd_hash_t B    = { .ul = { 0xB5UL } };
+  fd_hash_t mr5  = { .ul = { 501 } };
+  FD_TEST( deliver_rotor_fec_bid( ctx, 5UL, 0U, 0UL, &parent_bid, &B, &mr5, 1, 0 )==0 );
+  FD_TEST( mock_sched_fec_ingest_cnt==ing0+1UL && !ctx->epoch_boundary_hold );
+
+  /* Slot 128 starts epoch 1 on the unstarted parent: held. */
+  fd_hash_t mr128 = { .ul = { 601 } };
+  FD_TEST( deliver_rotor_fec( ctx, 128UL, 0U, 5UL, &B, &mr128, 0, 0 )==1 );
+  FD_TEST( mock_sched_fec_ingest_cnt==ing0+1UL && ctx->epoch_boundary_hold );
+
+  /* A block whose leader handed over starts at its UpdateParent FEC,
+     not at FEC 0: held the same way. */
+  fd_hash_t mr129 = { .ul = { 602 } };
+  FD_TEST( deliver_rotor_fec_up( ctx, 129UL, 32U, 32U, 5UL, &B, &mr129, 0, 0 )==1 );
+  FD_TEST( mock_sched_fec_ingest_cnt==ing0+1UL && ctx->epoch_boundary_hold );
+
+  /* The snapshots are done loading: the block goes through. */
+  finish_snapshot_load( ctx );
+  FD_TEST( !ctx->snapshots_loading && !ctx->epoch_boundary_hold );
+  FD_TEST( deliver_rotor_fec( ctx, 128UL, 0U, 5UL, &B, &mr128, 0, 0 )==0 );
+  FD_TEST( mock_sched_fec_ingest_cnt==ing0+2UL );
+
+  FD_LOG_NOTICE(( "pass: test_rotor_fec_holds_at_epoch_boundary" ));
+}
+
+/* A fast boot keeps two banks free while the snapshots load: the
+   loader holds two accdb forks that have no bank. */
+
+static void
+test_rotor_fec_keeps_banks_free_while_loading( fd_wksp_t * wksp ) {
+  static fd_replay_tile_t ctx[ 1 ];
+  setup_ctx( ctx, wksp );
+  fd_hash_t parent_bid = { .ul = { 0xBEEFUL } };
+  setup_ag_root( ctx, &parent_bid );
+  ctx->snapshots_loading = 1;
+  ctx->epoch_end_slot    = ULONG_MAX;
+
+  fd_bank_t * tip = fd_banks_root( ctx->banks );
+  while( fd_banks_pool_used_cnt( ctx->banks )+2UL<fd_banks_pool_max_cnt( ctx->banks ) ) {
+    tip = fd_banks_new_bank( ctx->banks, tip->idx, 0L, 0 );
+    FD_TEST( tip );
+  }
+
+  /* Two banks are free: a new block waits. */
+  ulong     ing0 = mock_sched_fec_ingest_cnt;
+  ulong     full = ctx->metrics.banks_full;
+  fd_hash_t B    = { .ul = { 0xB5UL } };
+  fd_hash_t mr5  = { .ul = { 501 } };
+  FD_TEST( deliver_rotor_fec_bid( ctx, 5UL, 0U, 0UL, &parent_bid, &B, &mr5, 1, 0 )==1 );
+  FD_TEST( mock_sched_fec_ingest_cnt==ing0 && ctx->metrics.banks_full==full+1UL );
+
+  /* The snapshots are done loading: it goes through. */
+  ctx->snapshots_loading = 0;
+  FD_TEST( deliver_rotor_fec_bid( ctx, 5UL, 0U, 0UL, &parent_bid, &B, &mr5, 1, 0 )==0 );
+  FD_TEST( mock_sched_fec_ingest_cnt==ing0+1UL );
+  FD_LOG_NOTICE(( "pass: test_rotor_fec_keeps_banks_free_while_loading" ));
+}
+
 /* test_dead_block_children_drop: what replay does around a block it
    ruled dead, as observed live with a block whose footer cert failed
    verification.  mark_bank_dead publishes SLOT_DEAD; the dead bank is
@@ -4327,6 +4536,7 @@ deliver_leader_fec( fd_replay_tile_t * ctx,
   fec->parent_block_id = *parent_block_id;
   fec->block_id        = *block_id;
   fec->slot_complete   = !!slot_complete;
+  fec->data_complete   = !!slot_complete;
   fec->is_leader       = 1;
   ctx->execrp_idle_cnt = 2UL*ctx->in_cnt + 4UL;
   return returnable_frag( ctx, TEST_REPAIR_IN_IDX, 0UL, REPAIR_SIG_FEC, chunk,
@@ -4459,7 +4669,7 @@ test_ag_leader_abandon_on_root_past_leader_slot( fd_wksp_t * wksp ) {
   FD_TEST( replay_out_sig( ctx, seq0 )==REPLAY_SIG_ROOT_ADVANCED );
   FD_TEST( ctx->notified_root_bank==b3 );
   mock_sched_cancel_idx = ULONG_MAX;
-  FD_TEST( try_prune_bank( ctx ) );
+  FD_TEST( try_prune_bank( ctx, test_stem ) );
   FD_TEST( mock_sched_cancel_idx==leader_idx );
   FD_TEST( !fd_banks_bank_query( ctx->banks, leader_idx ) );
 
@@ -5153,7 +5363,8 @@ test_flh_switch_superseded( fd_wksp_t * wksp ) {
 
 /* Our leader FECs bind to the existing leader bank and never enter
    sched, so a full sched or a full bank pool must not hold them back
-   the way it holds back other FECs. */
+   the way it holds back other FECs.  With a stream maker their bytes
+   go out for the fast boot stream. */
 
 static void
 test_ag_leader_fec_not_gated( fd_wksp_t * wksp ) {
@@ -5188,6 +5399,13 @@ test_ag_leader_fec_not_gated( fd_wksp_t * wksp ) {
   fd_hash_t mr2_0  = { .ul = { 2001UL } };
   fd_hash_t mr2_32 = { .ul = { 2002UL } };
   ulong seq0 = test_stem_seqs[ ctx->replay_out->idx ];
+  *ctx->strmk_out = *ctx->slot_out;
+  ulong fec_idx = ctx->strmk_out->idx;
+  ulong fec_seq = test_stem_seqs[ fec_idx ];
+  /* Each FEC set is bigger than a piece, so it goes out as two.  The
+     block starts with the first piece and ends with the last. */
+  mock_store_fec.data_sz = (uint)sizeof(((fd_strmk_fec_msg_t *)0)->data)+100U;
+  for( ulong i=0UL; i<sizeof(mock_store_data); i++ ) mock_store_data[ i ] = (uchar)i;
   mock_sched_capacity = ULONG_MAX;
   FD_TEST( !ctx->leader_stats.first_fec_returned_nanos );
   FD_TEST( !deliver_leader_fec( ctx, 2UL, 0U,               1UL, &id1, &zero, &mr2_0,  0 ) );
@@ -5201,9 +5419,23 @@ test_ag_leader_fec_not_gated( fd_wksp_t * wksp ) {
   FD_TEST( ele->block_id_seen && fd_hash_eq( &ele->dmr, &id2 ) );
   FD_TEST( fd_hash_eq( &ele->latest_mr, &mr2_32 ) && ele->fec_cnt==2U );
 
+  /* The stream maker got both FEC sets, the skipped one too. */
+  FD_TEST( test_stem_seqs[ fec_idx ]==fec_seq+4UL );
+  for( ulong k=0UL; k<4UL; k++ ) {
+    fd_frag_meta_t const *     line = test_stem_mcaches[ fec_idx ]+fd_mcache_line_idx( fec_seq+k, test_stem_depths[ fec_idx ] );
+    fd_strmk_fec_msg_t const * msg  = fd_chunk_to_laddr_const( ctx->strmk_out->mem, line->chunk );
+    ulong                      off  = (k&1UL) ? sizeof(msg->data) : 0UL;
+    ulong                      len  = (k&1UL) ? 100UL : sizeof(msg->data);
+    FD_TEST( line->sig==REPLAY_SIG_STREAM_FEC && line->sz==offsetof( fd_strmk_fec_msg_t, data )+len );
+    FD_TEST( msg->slot==2UL && msg->parent_fork_id.val==leader->parent_accdb_fork_id.val );
+    FD_TEST( msg->first==( k==0UL ) && msg->eob==( k==3UL ) );
+    FD_TEST( !memcmp( msg->data, mock_store_data+off, len ) );
+  }
+
   /* A redelivery of it is skipped. */
   FD_TEST( !deliver_leader_fec( ctx, 2UL, FD_FEC_SHRED_CNT, 1UL, &id1, &id2,  &mr2_32, 1 ) );
-  FD_TEST( ele->fec_cnt==2U );
+  FD_TEST( ele->fec_cnt==2U && test_stem_seqs[ fec_idx ]==fec_seq+4UL );
+  mock_store_fec.data_sz = 0U;
   fd_block_id_t key2 = fd_block_id( 2UL, id2.uc );
   FD_TEST( fd_block_id_map_ele_query( ctx->block_id_map, &key2, NULL, ctx->block_id_arr )==ele );
   FD_TEST( !ctx->drain_rotor_fecs && test_stem_seqs[ ctx->replay_out->idx ]==seq0 );
@@ -5232,6 +5464,7 @@ setup_snapshot_test_ctx( fd_replay_tile_t *   ctx,
   FD_TEST( banks_mem );
   ctx->banks = fd_banks_join( fd_banks_new( banks_mem, FD_STAKE_DELEGATIONS_FD, bank_cnt, bank_cnt, 8UL, 128UL, 8UL, 0, 43UL ) );
   FD_TEST( ctx->banks );
+  ctx->max_live_slots = bank_cnt;
 
   fd_bank_t * root = fd_banks_init_bank( ctx->banks );
   FD_TEST( root );
@@ -5292,7 +5525,7 @@ snapshot_done( fd_replay_tile_t * ctx ) {
   volatile ulong * saved = fd_metrics_tl;
   fd_metrics_tl      = wfs_metrics;
   mock_snapshot_boot = 1;
-  on_snapshot_message( ctx, test_stem, 0UL, 0UL, fd_ssmsg_sig( FD_SSMSG_DONE ) );
+  on_snapshot_message( ctx, test_stem, 0UL, 0UL, fd_ssmsg_sig( FD_SSMSG_REPLAY_READY ) );
   mock_snapshot_boot = 0;
   fd_metrics_tl      = saved;
 }
@@ -5309,6 +5542,37 @@ test_snapshot_boot_bank_migration_slot( fd_wksp_t * wksp ) {
   FD_TEST( root->f.alpenglow_migration_slot==64UL );
 
   FD_LOG_NOTICE(( "pass: test_snapshot_boot_bank_migration_slot" ));
+}
+
+/* Booting from a snapshot marks the snapshots as loading; the finish
+   step clears it, refreshes the stake delegations and gives every
+   live bank the stake totals. */
+
+static void
+test_finish_snapshot_load( fd_wksp_t * wksp ) {
+  static fd_replay_tile_t   ctx[1];
+  static fd_runtime_stack_t stack[1];
+
+  memset( ctx, 0, sizeof(*ctx) );
+  setup_snapshot_test_ctx( ctx, wksp, stack, 100UL );
+  snapshot_done( ctx );
+  FD_TEST( ctx->snapshots_loading );
+
+  fd_bank_t * root  = fd_banks_root( ctx->banks );
+  fd_bank_t * child = fd_banks_new_bank( ctx->banks, root->idx, 0L, 0 );
+  child = fd_banks_clone_from_parent( ctx->banks, child->idx );
+  /* Stale totals in the store, other values in the banks: both go.
+     No stake account is loaded here, so the refreshed totals are 0. */
+  fd_stake_delegations_set_totals( fd_banks_stake_delegations_root_query( ctx->banks ), 7UL, 8UL, 9UL );
+  root->f.total_effective_stake  = root->f.total_activating_stake  = root->f.total_deactivating_stake  = 5UL;
+  child->f.total_effective_stake = child->f.total_activating_stake = child->f.total_deactivating_stake = 5UL;
+
+  finish_snapshot_load( ctx );
+  FD_TEST( !ctx->snapshots_loading );
+  FD_TEST( !root->f.total_effective_stake  && !root->f.total_activating_stake  && !root->f.total_deactivating_stake  );
+  FD_TEST( !child->f.total_effective_stake && !child->f.total_activating_stake && !child->f.total_deactivating_stake );
+
+  FD_LOG_NOTICE(( "pass: test_finish_snapshot_load" ));
 }
 
 static void
@@ -5528,12 +5792,18 @@ test_wfs_leader_gate( fd_wksp_t * wksp ) {
   FD_TEST( !ctx->wfs_complete );
   FD_TEST( try_become_leader( ctx, test_stem, FD_METRICS_SAMPLE_REASON_LEADER_START, 0UL )==0 );
 
-  /* after_credit returns immediately when wfs_complete==0.  If the
+  /* after_credit only finishes the snapshot load when wfs_complete==0,
+     and only once the accounts database says the load is done.  If the
      gate didn't fire, it would crash on our minimal ctx. */
   ctx->is_booted = 1;
   int opt_poll_in = 1;
   int charge_busy = 0;
+  mock_accdb_still_loading = 1;
   after_credit( ctx, test_stem, &opt_poll_in, &charge_busy );
+  FD_TEST( ctx->snapshots_loading && !charge_busy );
+  mock_accdb_still_loading = 0;
+  after_credit( ctx, test_stem, &opt_poll_in, &charge_busy );
+  FD_TEST( !ctx->snapshots_loading && charge_busy && !opt_poll_in );
 
   FD_LOG_NOTICE(( "pass: test_wfs_leader_gate" ));
 }
@@ -5633,6 +5903,7 @@ main( int     argc,
   test_wait_info_snapshot_intervals();
   test_wait_info_produced_incr_cnt( wksp );         fd_wksp_reset( wksp, 42U );
   test_snapshot_boot_bank_migration_slot( wksp );   fd_wksp_reset( wksp, 42U );
+  test_finish_snapshot_load( wksp );                fd_wksp_reset( wksp, 42U );
   test_wfs_error_aborts( wksp );                    fd_wksp_reset( wksp, 42U );
   test_wfs_bank_hash_mismatch( wksp );              fd_wksp_reset( wksp, 42U );
   test_wfs_done_idempotency( wksp );                fd_wksp_reset( wksp, 42U );
@@ -5651,6 +5922,7 @@ main( int     argc,
   test_root_lagging_replay( wksp );                 fd_wksp_reset( wksp, 42U );
   test_root_newer_first( wksp );                    fd_wksp_reset( wksp, 42U );
   test_root_from_footer( wksp );                    fd_wksp_reset( wksp, 42U );
+  test_root_waits_for_stream( wksp );               fd_wksp_reset( wksp, 42U );
   test_footer_cert_tasks( wksp );                   fd_wksp_reset( wksp, 42U );
   test_slot_completed_keeps_leader_sentinel( wksp ); fd_wksp_reset( wksp, 42U );
   test_drain_rotor_fecs( wksp );                    fd_wksp_reset( wksp, 42U );
@@ -5666,6 +5938,8 @@ main( int     argc,
   test_rotor_fec_rooted_past( wksp );               fd_wksp_reset( wksp, 42U );
   test_rotor_fec_merged_copies( wksp );             fd_wksp_reset( wksp, 42U );
   test_rotor_fec_redelivered_final( wksp );         fd_wksp_reset( wksp, 42U );
+  test_rotor_fec_holds_at_epoch_boundary( wksp );   fd_wksp_reset( wksp, 42U );
+  test_rotor_fec_keeps_banks_free_while_loading( wksp ); fd_wksp_reset( wksp, 42U );
   test_ag_set_identity_leader_slot( wksp, 1 );      fd_wksp_reset( wksp, 42U );
   test_ag_set_identity_leader_slot( wksp, 0 );      fd_wksp_reset( wksp, 42U );
   test_dead_block_children_drop( wksp );
@@ -5689,6 +5963,8 @@ main( int     argc,
   test_ag_leader_fec_not_gated( wksp );
   fd_wksp_reset( wksp, 42U );
   test_snapmk_start_leader_after_epoch_rollover( wksp );
+  test_snapmk_start_opens_stream( wksp, 0 );
+  test_snapmk_start_opens_stream( wksp, 1 );
 
   FD_TEST( mock_store_view_success_cnt==mock_store_view_release_cnt );
 

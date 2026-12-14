@@ -695,7 +695,8 @@ before_credit( fd_rpc_tile_t *     ctx,
   if( FD_LIKELY( !stem->caught_up && stem->now<ctx->serve_due_ticks ) ) return;
   ctx->serve_due_ticks = stem->now + ctx->serve_ticks;
 
-  int replay_ready = ctx->confirmed_idx!=ULONG_MAX && ctx->processed_idx!=ULONG_MAX && ctx->finalized_idx!=ULONG_MAX;
+  int replay_ready = ctx->confirmed_idx!=ULONG_MAX && ctx->processed_idx!=ULONG_MAX && ctx->finalized_idx!=ULONG_MAX &&
+                     !fd_accdb_snapshot_still_loading( ctx->accdb );
   if( FD_UNLIKELY( ctx->delay_startup && !replay_ready ) ) {
     /* Consume readiness so an early connection does not veto every
        park, but do not rearm: the listen fd stays readable and would
@@ -1657,6 +1658,10 @@ getAccountInfo( fd_rpc_tile_t *         ctx,
                                              &response );
   if( FD_UNLIKELY( !config_valid ) ) return response;
 
+  if( FD_UNLIKELY( fd_accdb_snapshot_still_loading( ctx->accdb ) ) ) {
+    return PRINTF_JSON( ctx, "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":%d,\"message\":\"Node is unhealthy\",\"data\":{\"slotsBehind\":null}},\"id\":%s}\n", FD_RPC_ERROR_NODE_UNHEALTHY, id_cstr );
+  }
+
   bank_info_t * info = &ctx->banks[ bank_idx ];
   ulong acct_lamports;
   int   acct_executable;
@@ -1707,6 +1712,10 @@ getBalance( fd_rpc_tile_t *         ctx,
                                              NULL,
                                              &response );
   if( FD_UNLIKELY( !config_valid ) ) return response;
+
+  if( FD_UNLIKELY( fd_accdb_snapshot_still_loading( ctx->accdb ) ) ) {
+    return PRINTF_JSON( ctx, "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":%d,\"message\":\"Node is unhealthy\",\"data\":{\"slotsBehind\":null}},\"id\":%s}\n", FD_RPC_ERROR_NODE_UNHEALTHY, id_cstr );
+  }
 
   ulong balance = fd_accdb_lamports( ctx->accdb, ctx->banks[ bank_idx ].accdb_fork_id, address.uc );
 
@@ -1785,6 +1794,7 @@ getClusterNodes( fd_rpc_tile_t *         ctx,
         case FD_GOSSIP_CONTACT_INFO_SOCKET_TVU_QUIC:          name = NULL; break;
         case FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_VOTE_QUIC:     name = NULL; break;
         case FD_GOSSIP_CONTACT_INFO_SOCKET_ALPENGLOW:         name = NULL; break;
+        case FD_GOSSIP_CONTACT_INFO_SOCKET_FAST_BOOT:         name = NULL; break;
         default: FD_LOG_ERR(( "unreachable "));
       }
       if( FD_UNLIKELY( !name ) ) continue;
@@ -1933,6 +1943,10 @@ getAgGenesisCert( fd_rpc_tile_t *         ctx,
     return PRINTF_JSON( ctx, "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32065,\"message\":\"Firedancer Error: banks uninitialized\"},\"id\":%s}\n", id_cstr );
   }
 
+  if( FD_UNLIKELY( fd_accdb_snapshot_still_loading( ctx->accdb ) ) ) {
+    return PRINTF_JSON( ctx, "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":%d,\"message\":\"Node is unhealthy\",\"data\":{\"slotsBehind\":null}},\"id\":%s}\n", FD_RPC_ERROR_NODE_UNHEALTHY, id_cstr );
+  }
+
   bank_info_t * info = &ctx->banks[ ctx->finalized_idx ];
   ulong acct_lamports;
   int   acct_executable;
@@ -2016,6 +2030,9 @@ _getHealth( fd_rpc_tile_t * ctx ) {
   /* Requests are not served until RPC has initialized banks */
   if( FD_UNLIKELY( ctx->confirmed_idx==ULONG_MAX ) ) return FD_RPC_HEALTH_STATUS_UNKNOWN;
   if( FD_UNLIKELY( ctx->cluster_confirmed_slot==ULONG_MAX ) ) return FD_RPC_HEALTH_STATUS_UNKNOWN;
+
+  /* A fast boot replays blocks before its snapshots are loaded */
+  if( FD_UNLIKELY( fd_accdb_snapshot_still_loading( ctx->accdb ) ) ) return FD_RPC_HEALTH_STATUS_UNKNOWN;
 
   ulong slots_behind = fd_ulong_sat_sub( ctx->cluster_confirmed_slot, ctx->banks[ ctx->confirmed_idx ].slot );
   if( FD_LIKELY( slots_behind<=FD_RPC_HEALTH_CHECK_SLOT_DISTANCE ) ) return FD_RPC_HEALTH_STATUS_OK;
@@ -2407,6 +2424,10 @@ getMultipleAccounts( fd_rpc_tile_t *         ctx,
   fd_pubkey_t addresses[ 100UL ];
   for( ulong i=0UL; i<cnt; i++ ) {
     if( FD_UNLIKELY( !fd_rpc_validate_address( ctx, id_cstr, &keys[ i ], &addresses[ i ], &response ) ) ) return response;
+  }
+
+  if( FD_UNLIKELY( fd_accdb_snapshot_still_loading( ctx->accdb ) ) ) {
+    return PRINTF_JSON( ctx, "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":%d,\"message\":\"Node is unhealthy\",\"data\":{\"slotsBehind\":null}},\"id\":%s}\n", FD_RPC_ERROR_NODE_UNHEALTHY, id_cstr );
   }
 
   fd_http_server_printf( ctx->http,

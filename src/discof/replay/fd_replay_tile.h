@@ -118,6 +118,9 @@
 #define REPLAY_SIG_CONFIRM_PARENT (17)
 #define REPLAY_SIG_ABANDON_LEADER     (18)
 #define REPLAY_SIG_UPDATE_PARENT_BANK (19) /* see fd_replay_update_parent_bank_t */
+#define REPLAY_SIG_STREAM_TXN     (20)
+#define REPLAY_SIG_STREAM_FEC     (21)
+#define REPLAY_SIG_STREAM_STOP    (22)
 
 /* fd_replay_slot_completed promises that it will deliver at most 2
    frags for a given slot (at most 2 equivocating blocks).  The first
@@ -297,6 +300,35 @@ struct fd_replay_snap_start {
   fd_pubkey_t leader; /* leader of slot, written to the manifest for Agave */
 };
 typedef struct fd_replay_snap_start fd_replay_snap_start_t;
+
+/* The replay tile sends the stream maker every transaction it
+   dispatches (REPLAY_SIG_STREAM_TXN), so that the stream maker can
+   find the accounts it touches. */
+
+struct fd_strmk_txn_msg {
+  ulong              slot;           /* the transaction's block */
+  fd_accdb_fork_id_t parent_fork_id; /* the block's parent, where its lookup tables are read */
+  fd_txn_p_t         txn[ 1 ];
+};
+typedef struct fd_strmk_txn_msg fd_strmk_txn_msg_t;
+
+/* A FEC set of a block this node produced goes to the stream maker
+   on the same link (REPLAY_SIG_STREAM_FEC), in up to 7 pieces that
+   are no bigger than a transaction message. */
+
+#define FD_STRMK_FEC_DATA_MAX (sizeof(fd_strmk_txn_msg_t)-24UL)
+
+struct fd_strmk_fec_msg {
+  ulong              slot;
+  fd_accdb_fork_id_t parent_fork_id;
+  int                first;
+  int                eob;
+  uchar              data[ FD_STRMK_FEC_DATA_MAX ];
+};
+typedef struct fd_strmk_fec_msg fd_strmk_fec_msg_t;
+
+FD_STATIC_ASSERT( sizeof(fd_strmk_fec_msg_t)<=sizeof(fd_strmk_txn_msg_t),           strmk_fec_msg );
+FD_STATIC_ASSERT( 7UL*FD_STRMK_FEC_DATA_MAX>=FD_SHREDDER_NORMAL_FEC_SET_PAYLOAD_SZ, strmk_fec_msg );
 
 /* fd_replay_final_cert carries the finalization cert parsed out of an
    Alpenglow block footer. */
