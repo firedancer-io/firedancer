@@ -40,8 +40,10 @@ test_seek( int     fd,
 #undef fd_banks_bank_query
 
 #include <pthread.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 
 /* The last snaprd buffer stays live until the compressor flushes and
    returns its data credits.  No further disk pass is needed to free it. */
@@ -184,6 +186,25 @@ check_start_error( fd_snapmk_t * ctx,
   FD_TEST( pread( fd, data, sizeof(data), 0L )==5L && !memcmp( data, "retry", 5UL ) );
 }
 
+/* Let the first write succeed partially and the next fail with EFBIG. */
+static void
+check_partial_write( fd_snapmk_t * ctx ) {
+  struct rlimit old;
+  FD_TEST( !getrlimit( RLIMIT_FSIZE, &old ) );
+  struct rlimit cut = { .rlim_cur=2048UL, .rlim_max=old.rlim_max };
+  struct sigaction prev, ignore = { .sa_handler=SIG_IGN };
+  FD_TEST( !sigaction( SIGXFSZ, &ignore, &prev ) );
+  FD_TEST( !setrlimit( RLIMIT_FSIZE, &cut ) );
+  uchar buf[4096] = {0};
+  ulong written = snapmk_write( ctx, buf, sizeof(buf) );
+  FD_TEST( !setrlimit( RLIMIT_FSIZE, &old ) );
+  FD_TEST( !sigaction( SIGXFSZ, &prev, NULL ) );
+
+  FD_TEST( ctx->error==FD_BACKUP_ERR_WRITE_FAILED && written==2048UL );
+  FD_TEST( ctx->metrics.bytes_written==written && ctx->pool_sz[0]==written );
+  FD_TEST( lseek( ctx->snap_fd, 0L, SEEK_END )==(long)written );
+}
+
 static void
 check_file_errors( void ) {
   static fd_snapmk_t ctx[1];
@@ -212,6 +233,11 @@ check_file_errors( void ) {
   fd_snap_pool_partial_name( ctx->pool[0].name, 0U );
   int fd = openat( dfd, ctx->pool[0].name, O_CREAT|O_EXCL|O_RDWR, 0600 );
   FD_TEST( fd>=0 );
+  ctx->snap_fd = fd;
+  ctx->error   = FD_BACKUP_SUCCESS;
+  check_partial_write( ctx );
+  snapmk_discard( ctx );
+  FD_TEST( !lseek( fd, 0L, SEEK_END ) );
   ctx->error = FD_BACKUP_SUCCESS;
 
   /* The read-only file fails at truncate.  The writable one reaches

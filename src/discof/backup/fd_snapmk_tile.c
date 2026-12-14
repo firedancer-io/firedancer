@@ -568,13 +568,21 @@ snapmk_write( fd_snapmk_t * ctx,
               void const *  buf,
               ulong         sz ) {
   if( FD_UNLIKELY( ctx->error || !sz ) ) return 0UL;
-  ulong written;
-  long  start = fd_tickcount();
-  int   err   = fd_io_write( ctx->snap_fd, buf, sz, sz, &written );
-  ulong ticks = (ulong)( fd_tickcount()-start );
-  ctx->metrics.io_blocked_ticks += ticks;
-  fd_histf_sample( ctx->metrics.disk_write_hist, ticks );
-  if( FD_UNLIKELY( err ) ) snapmk_file_error( ctx, "write", err );
+  /* Count each short write before a later write can fail. */
+  ulong written = 0UL;
+  while( written<sz ) {
+    ulong n;
+    long  start = fd_tickcount();
+    int   err   = fd_io_write( ctx->snap_fd, (uchar const *)buf+written, 1UL, sz-written, &n );
+    ulong ticks = (ulong)( fd_tickcount()-start );
+    ctx->metrics.io_blocked_ticks += ticks;
+    fd_histf_sample( ctx->metrics.disk_write_hist, ticks );
+    if( FD_UNLIKELY( err ) ) {
+      snapmk_file_error( ctx, "write", err );
+      break;
+    }
+    written += n;
+  }
   ctx->metrics.bytes_written    += written;
   ctx->pool_sz[ ctx->snap_idx ] += written;
   return written;
