@@ -253,13 +253,20 @@ test_network_completion( void ) {
   FD_TEST( 0==fd_adns_advance( adns, 3L, res ) );
   recv_query( ns_fd, refused_fd, &plain, 0 );
 
+  /* A late NOTIMP from the other server must neither end the lookup
+     nor restart the plain retry. */
+  long deadline = fd_adns_next_deadline( adns );
+  send_error( refused_fd, &edns, 4 );
+  FD_TEST( 0==fd_adns_advance( adns, 4L, res ) );
+  FD_TEST( fd_adns_next_deadline( adns )==deadline );
+
   /* REFUSED from one server must not preempt the other's answer. */
   send_error( refused_fd, &plain, 5 );
   FD_TEST( 0==fd_adns_advance( adns, 5L, res ) );
 
-  /* Valid reply: completes with the answer address */
+  /* A queued answer still wins at the final deadline. */
   FD_TEST( rsz==(ulong)sendto( ns_fd, reply, rsz, 0, fd_type_pun( &plain.cli ), sizeof(plain.cli) ) );
-  FD_TEST( 1==fd_adns_advance( adns, 6L, res ) );
+  FD_TEST( 1==fd_adns_advance( adns, deadline, res ) );
   FD_TEST( res->req_id==42UL && !res->err && res->addr_cnt==1UL );
   FD_TEST( res->addrs[ 0 ]==FD_IP4_ADDR( 9, 9, 9, 9 ) );
 
@@ -281,6 +288,20 @@ test_network_completion( void ) {
   FD_TEST( fd_adns_next_deadline( adns )==expiry );
   FD_TEST( 1==fd_adns_advance( adns, expiry, res ) );
   FD_TEST( res->req_id==43UL && res->err==FD_EAI_AGAIN && !res->addr_cnt );
+
+  /* Without a valid answer, a late EDNS rejection must not grant
+     another send after the one plain retry. */
+  FD_TEST( 0==fd_adns_resolve( adns, "peer", 44UL ) );
+  FD_TEST( 0==fd_adns_advance( adns, expiry, res ) );
+  recv_query( ns_fd, refused_fd, &edns, 1 );
+  send_error( ns_fd, &edns, 1 ); /* FORMERR */
+  FD_TEST( 0==fd_adns_advance( adns, expiry+1L, res ) );
+  recv_query( ns_fd, refused_fd, &plain, 0 );
+  deadline = fd_adns_next_deadline( adns );
+  send_error( refused_fd, &edns, 4 ); /* NOTIMP */
+  FD_TEST( 0==fd_adns_advance( adns, expiry+2L, res ) );
+  FD_TEST( 1==fd_adns_advance( adns, deadline, res ) );
+  FD_TEST( res->req_id==44UL && res->err==FD_EAI_AGAIN && !res->addr_cnt );
 
   fd_adns_delete( fd_adns_leave( adns ) );
   FD_TEST( 0==close( refused_fd ) );
