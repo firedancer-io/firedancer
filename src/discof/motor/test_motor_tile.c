@@ -1,4 +1,5 @@
 #include "fd_motor_tile.c"
+#include "../../util/pod/fd_pod_format.h"
 
 int volatile const fd_startup_skip_checks = 1;
 
@@ -61,6 +62,18 @@ main( int     argc,
   }
   tile->in_cnt  = 3UL;
   tile->out_cnt = 2UL;
+
+  /* The topology provides the leader timing tables, and its execle_poh
+     link belongs to execle tile 3. */
+  ulong const timing_table_max = 4UL;
+  void * tables = fd_wksp_alloc_laddr( wksp, alignof(fd_leader_txn_timing_table_t), FD_LEADER_TXN_TIMING_TABLE_CNT*fd_leader_txn_timing_table_footprint( timing_table_max ), 1UL );
+  FD_TEST( tables );
+  topo->objs[6].id     = 6UL;
+  topo->objs[6].offset = fd_wksp_gaddr( wksp, tables );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, 6UL, "ldr_tt" ) );
+  tile->motor.max_txn_per_slot = timing_table_max;
+  topo->links[0].kind_id       = 3UL;
+
   unprivileged_init( topo, tile );
   fd_motor_tile_t * ctx = scratch;
   FD_TEST( ctx->slot==ULONG_MAX && !ctx->expect_pack_idx );
@@ -138,6 +151,10 @@ main( int     argc,
     FD_TEST( !before_frag( ctx, 0UL, 0UL, execle_sig ) );
     FD_TEST( !returnable_frag( ctx, 0UL, 0UL, execle_sig, execle_chunk, sizeof(*txn)+sizeof(*trailer), 0UL, 0UL, 0UL, stem ) );
     FD_TEST( ctx->expect_pack_idx==pack_idx+1U && seqs[0]==4UL*(slot-1UL)+2UL );
+    /* The transaction's timing record names the execle tile whose link
+       the microblock came in on. */
+    fd_leader_txn_timing_table_t const * table = fd_leader_txn_timing_table_const( tables, ctx->timing_table_idx, timing_table_max );
+    FD_TEST( table->slot==slot && table->cnt==1UL && table->rec[ 0 ].exec_tile_idx==3 );
     FD_TEST( !returnable_frag( ctx, 1UL, 0UL, pack_sig, pack_chunk, sizeof(*done), 0UL, 0UL, 0UL, stem ) );
     FD_TEST( ctx->expect_pack_idx==pack_idx+2U && seqs[1]==slot );
     fd_poh_leader_slot_ended_t const * ended = fd_chunk_to_laddr_const( wksp, mcaches[1][slot-1UL].chunk );

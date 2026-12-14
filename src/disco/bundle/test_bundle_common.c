@@ -20,7 +20,8 @@ struct test_bundle_env {
   int               server_sock;
   ulong             waker_fseq[ FD_FSEQ_FOOTPRINT/sizeof(ulong) ] __attribute__((aligned(FD_FSEQ_ALIGN)));
 
-  fd_bundle_tile_t state[1];
+  fd_bundle_tile_t   state[1];
+  fd_bundle_client_t jito[1];
 };
 
 typedef struct test_bundle_env test_bundle_env_t;
@@ -88,7 +89,6 @@ test_bundle_env_create( test_bundle_env_t * env,
     .idx    = 0UL,
   };
 
-  state->tcp_sock        = -1;
   state->waker_fseq      = fd_fseq_join( fd_fseq_new( env->waker_fseq, 0UL ) );
   FD_TEST( state->waker_fseq );
   /* fd_waker_install pins the outer/inner epoll fds process-wide, so
@@ -96,11 +96,21 @@ test_bundle_env_create( test_bundle_env_t * env,
   static int waker_installed = 0;
   if( !waker_installed ) { fd_waker_install( 1UL ); waker_installed = 1; }
   state->waker_client_idx = 0UL;
-  state->grpc_buf_max    = 16384UL + sizeof(fd_h2_frame_hdr_t);
-  state->grpc_client_mem = fd_wksp_alloc_laddr( wksp, fd_grpc_client_align(), fd_grpc_client_footprint( state->grpc_buf_max ), 1UL );
-  FD_TEST( state->grpc_client_mem );
-  state->grpc_client     = fd_grpc_client_new( state->grpc_client_mem, &fd_bundle_client_grpc_callbacks, state->grpc_metrics, state, state->grpc_buf_max, 1UL );
-  fd_h2_conn_t * h2_conn = fd_grpc_client_h2_conn( state->grpc_client );
+  state->grpc_buf_max     = 16384UL + sizeof(fd_h2_frame_hdr_t);
+
+  state->adns_mem = fd_wksp_alloc_laddr( wksp, fd_adns_align(), fd_adns_footprint( FD_BUNDLE_DNS_REQ_MAX ), 1UL );
+  FD_TEST( state->adns_mem );
+  state->adns = fd_adns_join( fd_adns_new( state->adns_mem, FD_BUNDLE_DNS_REQ_MAX, FD_WAKER_INNER_FD( state->waker_client_idx ) ) );
+  FD_TEST( state->adns );
+
+  fd_bundle_client_t * jito = env->jito;
+  state->jito                = jito;
+  jito->grpc.ctx             = state;
+  jito->grpc.sock.fd         = -1;
+  jito->grpc.grpc_client_mem = fd_wksp_alloc_laddr( wksp, fd_grpc_client_align(), fd_grpc_client_footprint( state->grpc_buf_max ), 1UL );
+  FD_TEST( jito->grpc.grpc_client_mem );
+  jito->grpc.grpc_client     = fd_grpc_client_new( jito->grpc.grpc_client_mem, &fd_bundle_client_grpc_callbacks, jito->grpc.grpc_metrics, jito, state->grpc_buf_max, 1UL );
+  fd_h2_conn_t * h2_conn = fd_grpc_client_h2_conn( jito->grpc.grpc_client );
   h2_conn->flags = 0;
   /* Clamp max_frame_size to buffer capacity so oversized frames are
      rejected by the H2 layer before filling the rx buffer. */
@@ -112,51 +122,55 @@ test_bundle_env_create( test_bundle_env_t * env,
   long ka_interval = (long)1e9;
   long ka_timeout  = (long)1e9;
   long now = fd_bundle_now( state );
-  FD_TEST( fd_keepalive_init( state->keepalive, state->rng, ka_interval, ka_timeout, now ) );
-  FD_TEST( state->keepalive->ts_next_tx >= now + (state->keepalive->interval>>1) );
+  FD_TEST( fd_keepalive_init( jito->grpc.keepalive, state->rng, ka_interval, ka_timeout, now ) );
+  FD_TEST( jito->grpc.keepalive->ts_next_tx >= now + (jito->grpc.keepalive->interval>>1) );
 
   return env;
 }
 
 FD_FN_UNUSED static void
 test_bundle_env_mock_conn_empty( test_bundle_env_t * env ) {
-  fd_bundle_tile_t * ctx = env->state;
+  fd_bundle_tile_t *   ctx  = env->state;
+  fd_bundle_client_t * jito = ctx->jito;
   long const ts_start = fd_bundle_now( ctx );
   fd_rng_new( ctx->rng, 42U, 42UL );
-  ctx->tcp_sock_connected    = 1;
-  ctx->auther.state          = FD_BUNDLE_AUTH_STATE_DONE_WAIT;
-  ctx->keepalive->ts_last_tx = ts_start;
-  ctx->keepalive->ts_last_rx = ts_start;
+  jito->grpc.sock.connected        = 1;
+  jito->auther.state               = FD_BUNDLE_AUTH_STATE_DONE_WAIT;
+  jito->grpc.keepalive->ts_last_tx = ts_start;
+  jito->grpc.keepalive->ts_last_rx = ts_start;
   fd_rng_new( ctx->rng, 42U, 42UL );
-  FD_TEST( !fd_keepalive_is_timeout( ctx->keepalive, ts_start ) );
-  FD_TEST( !fd_keepalive_should_tx ( ctx->keepalive, ts_start ) );
+  FD_TEST( !fd_keepalive_is_timeout( jito->grpc.keepalive, ts_start ) );
+  FD_TEST( !fd_keepalive_should_tx ( jito->grpc.keepalive, ts_start ) );
 
   int sockpair[2] = { -1, -1 };
   FD_TEST( 0==socketpair( AF_UNIX, SOCK_STREAM, 0, sockpair ) );
-  env->server_sock = sockpair[0];
-  ctx->tcp_sock    = sockpair[1];
+  env->server_sock   = sockpair[0];
+  jito->grpc.sock.fd = sockpair[1];
 }
 
 FD_FN_UNUSED static void
 test_bundle_env_mock_h2_hs( fd_bundle_tile_t * ctx ) {
-  ctx->grpc_client->h2_hs_done  = 1;
-  FD_TEST( !fd_grpc_client_request_is_blocked( ctx->grpc_client ) );
+  fd_bundle_client_t * jito = ctx->jito;
+  jito->grpc.grpc_client->h2_hs_done = 1;
+  FD_TEST( !fd_grpc_client_request_is_blocked( jito->grpc.grpc_client ) );
   long const ts_start = fd_bundle_now( ctx );
-  FD_TEST( !fd_bundle_tile_should_stall( ctx, ts_start ) );
+  FD_TEST( !fd_bundle_sock_should_stall( &jito->grpc.sock, ts_start ) );
 }
 
 FD_FN_UNUSED static void
 test_bundle_env_mock_builder_info( fd_bundle_tile_t * ctx ) {
-  ctx->builder_info_avail = 1;
-  ctx->builder_info_valid_until = fd_bundle_now( ctx ) + (long)( 60e9 * 5. );
+  fd_bundle_client_t * jito = ctx->jito;
+  jito->builder.avail       = 1;
+  jito->builder.valid_until = fd_bundle_now( ctx ) + (long)( 60e9 * 5. );
   /* FIXME actually fill it in ... */
 }
 
 FD_FN_UNUSED static void
 test_bundle_env_mock_builder_info_req( fd_bundle_tile_t * ctx ) {
-  ctx->builder_info_wait = 1;
+  fd_bundle_client_t * jito = ctx->jito;
+  jito->builder.wait = 1;
 
-  fd_grpc_h2_stream_t * stream = fd_grpc_client_stream_acquire( ctx->grpc_client, FD_BUNDLE_CLIENT_REQ_Bundle_GetBlockBuilderFeeInfo );
+  fd_grpc_h2_stream_t * stream = fd_grpc_client_stream_acquire( jito->grpc.grpc_client, FD_BUNDLE_CLIENT_REQ_Bundle_GetBlockBuilderFeeInfo );
   FD_TEST( stream );
   stream->hdrs.h2_status     = 200;
   stream->hdrs.is_grpc_proto = 1;
@@ -164,9 +178,10 @@ test_bundle_env_mock_builder_info_req( fd_bundle_tile_t * ctx ) {
 
 FD_FN_UNUSED static void
 test_bundle_env_mock_bundle_stream( fd_bundle_tile_t * ctx ) {
-  ctx->bundle_subscription_live = 1;
+  fd_bundle_client_t * jito = ctx->jito;
+  jito->bundle_subscription_live = 1;
 
-  fd_grpc_h2_stream_t * stream = fd_grpc_client_stream_acquire( ctx->grpc_client, FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles );
+  fd_grpc_h2_stream_t * stream = fd_grpc_client_stream_acquire( jito->grpc.grpc_client, FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles );
   FD_TEST( stream );
   stream->hdrs.h2_status     = 200;
   stream->hdrs.is_grpc_proto = 1;
@@ -174,9 +189,10 @@ test_bundle_env_mock_bundle_stream( fd_bundle_tile_t * ctx ) {
 
 FD_FN_UNUSED static void
 test_bundle_env_mock_packet_stream( fd_bundle_tile_t * ctx ) {
-  ctx->packet_subscription_live = 1;
+  fd_bundle_client_t * jito = ctx->jito;
+  jito->packet_subscription_live = 1;
 
-  fd_grpc_h2_stream_t * stream = fd_grpc_client_stream_acquire( ctx->grpc_client, FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets );
+  fd_grpc_h2_stream_t * stream = fd_grpc_client_stream_acquire( jito->grpc.grpc_client, FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets );
   FD_TEST( stream );
   stream->hdrs.h2_status     = 200;
   stream->hdrs.is_grpc_proto = 1;
@@ -192,8 +208,8 @@ test_bundle_env_mock_conn( test_bundle_env_t * env ) {
   test_bundle_env_mock_bundle_stream( ctx );
   test_bundle_env_mock_packet_stream( ctx );
 
-  FD_TEST( fd_bundle_client_status( ctx )==2 );
-  FD_TEST( fd_h2_rbuf_free_sz( ctx->grpc_client->frame_tx )>=2048UL );
+  FD_TEST( fd_bundle_client_status( ctx->jito )==2 );
+  FD_TEST( fd_h2_rbuf_free_sz( ctx->jito->grpc.grpc_client->frame_tx )>=2048UL );
 }
 
 static void
@@ -202,12 +218,13 @@ test_bundle_env_destroy( test_bundle_env_t * env ) {
     FD_TEST( 0==close( env->server_sock ) );
     env->server_sock = -1;
   }
-  if( env && env->state->tcp_sock>=0 ) {
-    FD_TEST( 0==close( env->state->tcp_sock ) );
-    env->state->tcp_sock = -1;
+  if( env && env->state->jito->grpc.sock.fd>=0 ) {
+    FD_TEST( 0==close( env->state->jito->grpc.sock.fd ) );
+    env->state->jito->grpc.sock.fd = -1;
   }
+  fd_wksp_free_laddr( fd_adns_delete( fd_adns_leave( env->state->adns ) ) );
   fd_wksp_free_laddr( fd_mcache_delete( fd_mcache_leave( env->out_mcache ) ) );
   fd_wksp_free_laddr( fd_dcache_delete( fd_dcache_leave( env->out_dcache ) ) );
-  fd_wksp_free_laddr( env->state->grpc_client_mem );
+  fd_wksp_free_laddr( env->state->jito->grpc.grpc_client_mem );
   fd_memset( env, 0, sizeof(test_bundle_env_t) );
 }

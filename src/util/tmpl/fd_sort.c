@@ -626,7 +626,7 @@ SORT_(private_quick)( SORT_KEY_T * key,
       SORT_IDX_T m = SORT_IDX_IF( to_right, k, SORT_IDX_IF( to_left, i, j ) );
 
 #     if SORT_QUICK_SWAP_MINIMIZE
-      if( FD_LIKELY( j!=h ) ) { key[j] = key[m]; key[m] = kj; } /* ~2/3 prob */
+      if( FD_LIKELY( j!=m ) ) { key[j] = key[m]; key[m] = kj; } /* ~2/3 prob */
 #     else
       /**/                      key[j] = key[m]; key[m] = kj;
 #     endif
@@ -783,7 +783,7 @@ SORT_(private_select)( SORT_KEY_T * key,
       SORT_IDX_T m = SORT_IDX_IF( to_right, k, SORT_IDX_IF( to_left, i, j ) );
 
 #     if SORT_QUICK_SWAP_MINIMIZE
-      if( FD_LIKELY( j!=h ) ) { key[j] = key[m]; key[m] = kj; }
+      if( FD_LIKELY( j!=m ) ) { key[j] = key[m]; key[m] = kj; }
 #     else
       /**/                      key[j] = key[m]; key[m] = kj;
 #     endif
@@ -897,7 +897,7 @@ SORT_(private_quick_node)( void * _tpool,
       SORT_IDX_T m = SORT_IDX_IF( to_right, k, SORT_IDX_IF( to_left, i, j ) );
 
 #     if SORT_QUICK_SWAP_MINIMIZE
-      if( FD_LIKELY( j!=h ) ) { key[j] = key[m]; key[m] = kj; }
+      if( FD_LIKELY( j!=m ) ) { key[j] = key[m]; key[m] = kj; }
 #     else
       /**/                      key[j] = key[m]; key[m] = kj;
 #     endif

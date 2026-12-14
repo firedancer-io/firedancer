@@ -9,6 +9,7 @@
             "variants": {
                 "success":                       { "description": "The snapshot was produced and published to the local snapshot directory." },
                 "too_many_incremental_accounts": { "description": "The incremental snapshot could not be produced because more accounts changed than snapshots.max_incremental_snapshot_accounts permits." },
+                "cancelled":                     { "description": "The snapshot producer cancelled the current job." },
                 "not_enough_disk_space":         { "description": "The snapshot was dropped because writing it ran out of disk space." },
                 "write_failed":                  { "description": "The snapshot was dropped because a file operation failed or a write was short." }
             }

@@ -500,7 +500,7 @@ static const fd_acct_addr_t null_addr = { 0 };
 #define MAP_KEY_HASH(key)     ((uint)fd_ulong_hash( fd_ulong_load_8( (key).b ) ))
 #define MAP_KEY_EQUAL_IS_SLOW 1
 #define MAP_MEMOIZE           0
-#define MAX_QUERY_OPT         2 /* rare hits */
+#define MAP_QUERY_OPT         2 /* rare hits */
 #include "../../util/tmpl/fd_map.c"
 
 /* Since transactions can also expire, we also maintain a parallel

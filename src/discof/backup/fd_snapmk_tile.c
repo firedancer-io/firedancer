@@ -40,7 +40,7 @@
    The snapmk tile achieves this by tracking the snapzp job -> snaprd
    frag seq in rd_shadow.
 
-   On a write error all tiles discard queued work.  If snaprd is
+   On error all tiles discard queued work.  If snaprd is
    active, snapmk drains its link through the end marker.  It then
    waits for every snapzp to acknowledge FAIL before truncating the
    file and releasing the snapshot to accdb and replay. */
@@ -844,18 +844,21 @@ snapmk_done_rename( fd_snapmk_t * ctx ) {
 
 /* All writers have stopped.  Only truncate a partial file. */
 
-static int
+static void
 snapmk_discard( fd_snapmk_t * ctx ) {
   fd_backup_inode_t * inode = &ctx->pool[ ctx->snap_idx ];
   if( FD_UNLIKELY( inode->full_slot==ULONG_MAX && ftruncate( ctx->snap_fd, 0L ) ) ) {
     FD_LOG_WARNING(( "ftruncate(%s) failed: %i-%s", inode->name, errno, fd_io_strerror( errno ) ));
   }
   snapmk_unlock( ctx );
-  int err = __atomic_exchange_n( &ctx->stats->write_err, 0, __ATOMIC_ACQ_REL );
-  FD_LOG_WARNING(( "dropped %s snapshot at slot %lu, %s: %s",
-                   ctx->incremental ? "incremental" : "full", ctx->bank->f.slot, ctx->snap_dir,
-                   err==FD_BACKUP_SHORT_WRITE ? "short write" : fd_io_strerror( err ) ));
-  if( err==ENOSPC || err==EDQUOT ) return FD_EVENT_SNAPSHOT_CREATED_RESULT_NOT_ENOUGH_DISK_SPACE;
+}
+
+/* Map the pipeline error to the result reported in telemetry. */
+static int
+snapmk_fail_result( int err ) {
+  if( err==FD_BACKUP_ERR_TOO_MANY_ACCOUNTS ) return FD_EVENT_SNAPSHOT_CREATED_RESULT_TOO_MANY_INCREMENTAL_ACCOUNTS;
+  if( err==ECANCELED )                       return FD_EVENT_SNAPSHOT_CREATED_RESULT_CANCELLED;
+  if( err==ENOSPC || err==EDQUOT )           return FD_EVENT_SNAPSHOT_CREATED_RESULT_NOT_ENOUGH_DISK_SPACE;
   return FD_EVENT_SNAPSHOT_CREATED_RESULT_WRITE_FAILED;
 }
 
@@ -1660,22 +1663,28 @@ after_credit( fd_snapmk_t *       ctx,
     break;
   }
   case SNAPMK_STATE_FAIL: {
-    int result = FD_EVENT_SNAPSHOT_CREATED_RESULT_TOO_MANY_INCREMENTAL_ACCOUNTS;
     if( ctx->snap_idx!=UINT_MAX ) {
       ulong ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_FAIL, 0, 1, 0 );
       if( !broadcast( ctx, stem, ctl, charge_busy ) ) break;
-      result = snapmk_discard( ctx );
+      snapmk_discard( ctx );
       snapmk_report_file( ctx, stem, ctx->snap_idx );
       snapshot_sync_transition( ctx, FD_ACCDB_SNAPSHOT_SYNC_RUNNING, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
+    }
+    int err = fd_backup_reset( ctx->stats );
+    if( err!=FD_BACKUP_ERR_TOO_MANY_ACCOUNTS ) {
+      FD_LOG_WARNING(( "dropped %s snapshot at slot %lu, %s: %s",
+                       ctx->incremental ? "incremental" : "full", ctx->bank->f.slot, ctx->snap_dir,
+                       err==FD_BACKUP_ERR_SHORT_WRITE ? "short write" : fd_io_strerror( err ) ));
     }
     ctx->end_time = fd_log_wallclock();
     ulong type = ctx->incremental ? FD_METRICS_ENUM_SNAP_TYPE_V_INCREMENTAL_IDX : FD_METRICS_ENUM_SNAP_TYPE_V_FULL_IDX;
     ctx->metrics.snapshots_failed[ type ]++;
     fd_event_snapshot_created_t ev[1];
-    snapshot_event_init( ctx, result, ev );
+    snapshot_event_init( ctx, snapmk_fail_result( err ), ev );
     snapmk_msg_alloc( ctx )->failed = (fd_snapmk_msg_failed_t) {
       .slot      = ctx->bank->f.slot,
-      .base_slot = ctx->base_slot
+      .base_slot = ctx->base_slot,
+      .err       = err
     };
     snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_FAILED );
     fd_event_report_snapshot_created( ev );
@@ -1845,6 +1854,7 @@ snap_start( fd_snapmk_t *                  ctx,
   if( FD_UNLIKELY( sync_ack==FD_ACCDB_SNAPSHOT_SYNC_FAIL ) ) {
     FD_LOG_WARNING(( "cannot create incremental snapshot, too many accounts changed (increase [snapshots.max_incremental_snapshot_accounts])" ));
     snapshot_sync_transition( ctx, FD_ACCDB_SNAPSHOT_SYNC_FAIL, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
+    fd_backup_fail( ctx->stats, FD_BACKUP_ERR_TOO_MANY_ACCOUNTS );
     ctx->state = SNAPMK_STATE_FAIL;
     return -1;
   }

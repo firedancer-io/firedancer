@@ -18,11 +18,14 @@ struct fd_leader_txn_timing_rec {
   long dispatched_ticks;
   long replayed_ticks;
   long poh_mixed_ticks;
+
+  uchar exec_tile_idx; /* The execle tile that executed the transaction. */
 };
 
 typedef struct fd_leader_txn_timing_rec fd_leader_txn_timing_rec_t;
 
-FD_STATIC_ASSERT( sizeof(fd_leader_txn_timing_rec_t)==32UL, leader_txn_timing_rec );
+FD_STATIC_ASSERT( sizeof(fd_leader_txn_timing_rec_t)==40UL, leader_txn_timing_rec );
+FD_STATIC_ASSERT( FD_PACK_MAX_EXECLE_TILES<=UCHAR_MAX,      leader_txn_timing_exec_tile_idx_fits );
 
 /* The ldr_tt object holds FD_LEADER_TXN_TIMING_TABLE_CNT tables back to
    back, each with room for config->limits.max_txn_per_slot records, so

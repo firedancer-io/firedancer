@@ -20,7 +20,7 @@ check_file_errors( void ) {
   FD_TEST( full>=0 );
   ctx->snap_fd = full;
   FD_TEST( !snapmk_write( ctx, "data", 4UL ) && fd_backup_error( stats )==ENOSPC );
-  stats->write_err = 0;
+  fd_backup_reset( stats );
   snapmk_done_rename( ctx ); /* fsync on /dev/full fails */
   FD_TEST( fd_backup_error( stats )==EINVAL && ctx->state==SNAPMK_STATE_EOF_MARKER );
   FD_TEST( !close( full ) );
@@ -35,13 +35,14 @@ check_file_errors( void ) {
   int fd = openat( dfd, ctx->pool[0].name, O_CREAT|O_EXCL|O_RDWR, 0600 );
   FD_TEST( fd>=0 );
   ctx->snap_fd = fd;
-  stats->write_err = 0;
+  fd_backup_reset( stats );
   FD_TEST( snapmk_write( ctx, "data", 4UL )==4UL );
   fd_cstr_ncpy( ctx->final_name, "missing/snapshot", sizeof(ctx->final_name) );
   snapmk_done_rename( ctx );
   FD_TEST( fd_backup_error( stats )==ENOENT && ctx->pool[0].full_slot==ULONG_MAX );
   FD_TEST( !ctx->metrics.snapshots_finished[ FD_METRICS_ENUM_SNAP_TYPE_V_FULL_IDX ] );
-  FD_TEST( snapmk_discard( ctx )==FD_EVENT_SNAPSHOT_CREATED_RESULT_WRITE_FAILED );
+  snapmk_discard( ctx );
+  FD_TEST( snapmk_fail_result( fd_backup_reset( stats ) )==FD_EVENT_SNAPSHOT_CREATED_RESULT_WRITE_FAILED );
   FD_TEST( !fd_backup_error( stats ) && !lseek( fd, 0L, SEEK_END ) );
 
   ctx->snap_fd = fd;
@@ -117,7 +118,8 @@ check_cancel( int incremental ) {
   FD_TEST( fd>=0 );
   ctx->snap_fd = fd;
   FD_TEST( snapmk_write( ctx, "data", 4UL )==4UL );
-  fd_backup_fail( stats, incremental ? EDQUOT : ENOSPC );
+  fd_backup_fail( stats, ECANCELED );
+  fd_backup_fail( stats, EIO );
   FD_TEST( !snapmk_write( ctx, "more", 4UL ) );
 
   int busy = 0, blocked = 0, poll = 1;
@@ -165,14 +167,28 @@ check_cancel( int incremental ) {
   after_credit( ctx, stem, &poll, &busy );
   FD_TEST( !pthread_join( thread, NULL ) );
   fd_event_tl = NULL;
-  FD_TEST( event_seq==1UL && event->result==FD_EVENT_SNAPSHOT_CREATED_RESULT_NOT_ENOUGH_DISK_SPACE );
+  FD_TEST( event_seq==1UL && event->result==FD_EVENT_SNAPSHOT_CREATED_RESULT_CANCELLED );
   FD_TEST( published==1UL && meta[2][0].sig==FD_SNAPMK_MSG_FAILED );
+  FD_TEST( msg->failed.err==ECANCELED );
   FD_TEST( msg->failed.slot==42UL && msg->failed.base_slot==ctx->base_slot );
   FD_TEST( sync==FD_ACCDB_SNAPSHOT_SYNC_IDLE && ctx->state==SNAPMK_STATE_SLEEP && !fd_backup_error( stats ) );
   FD_TEST( ctx->snap_fd==-1 && ctx->snap_idx==UINT_MAX && !lseek( fd, 0L, SEEK_END ) );
   ulong type = incremental ? FD_METRICS_ENUM_SNAP_TYPE_V_INCREMENTAL_IDX : FD_METRICS_ENUM_SNAP_TYPE_V_FULL_IDX;
   FD_TEST( ctx->metrics.snapshots_failed[ type ]==1UL );
   FD_TEST( !close( fd ) );
+
+  /* accdb can reject an incremental before any worker starts. */
+  if( incremental ) {
+    ctx->state = SNAPMK_STATE_FAIL;
+    fd_backup_fail( stats, FD_BACKUP_ERR_TOO_MANY_ACCOUNTS );
+    fd_event_tl = &reporter;
+    after_credit( ctx, stem, &poll, &busy );
+    fd_event_tl = NULL;
+    FD_TEST( ctx->state==SNAPMK_STATE_SLEEP && !fd_backup_error( stats ) );
+    FD_TEST( published==2UL && msg->failed.err==FD_BACKUP_ERR_TOO_MANY_ACCOUNTS );
+    FD_TEST( event_seq==2UL && event->result==FD_EVENT_SNAPSHOT_CREATED_RESULT_TOO_MANY_INCREMENTAL_ACCOUNTS );
+    FD_TEST( seqs[0]==ack[0] && seqs[1]==ack[1] );
+  }
 }
 
 int

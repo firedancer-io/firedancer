@@ -33,10 +33,14 @@
 #include <linux/futex.h>
 #include "generated/fd_event_tile_seccomp.h"
 
-#define GRPC_BUF_MAX (12UL<<20UL) /* 12 MiB */
+#define GRPC_BUF_MAX (44UL<<20UL) /* 44 MiB */
 
-/* The largest event, compressed in the worst case, has to fit the
-   gRPC send buffer. */
+/* The largest event, compressed in the worst case, has to fit the gRPC
+   send buffer.  44 MiB is the smallest whole number of MiB that does.
+   We keep the buffer tight because the gRPC client allocates twelve
+   buffers of that size.  The event client also refuses a telemetry
+   server that accepts fewer bytes on one event stream than a full
+   buffer.  See FD_EVENT_CLIENT_STREAM_BODY_CAP. */
 FD_STATIC_ASSERT( FD_EVENT_CLIENT_FITS( FD_EVENT_BLOCK_COMPLETED_BUF_MAX, GRPC_BUF_MAX ), event_fits_grpc_tx_buf );
 
 /* Raw state values exported by the metrics (states= enums) */
@@ -46,9 +50,12 @@ FD_STATIC_ASSERT( FD_EVENT_CLIENT_STATE_AUTHENTICATING==FD_METRICS_ENUM_EVENT_CO
 FD_STATIC_ASSERT( FD_EVENT_CLIENT_STATE_CONNECTED==FD_METRICS_ENUM_EVENT_CONN_STATE_V_CONNECTED_IDX, metrics_state );
 FD_STATIC_ASSERT( FD_EVENT_CLIENT_FITS( FD_EVENT_BOOT_BUF_MAX, GRPC_BUF_MAX ), boot_event_fits_grpc_tx_buf );
 
-/* Sized so the event workspace (circq + ~144 MiB client/ctx) fits in one
+/* Sized so the event workspace (circq + 12 gRPC buffers + ~20 MiB
+   client/ctx) fits in two gigantic pages with ~16 MiB to spare.  A
+   larger GRPC_BUF_MAX shrinks the circq, not the spare.  Reduce this
+   queue if the rest outgrows the spare, to avoid growing into a third
    gigantic page. */
-#define EVENT_CIRCQ_SZ ((1UL<<30UL)-(160UL<<20UL))
+#define EVENT_CIRCQ_SZ ((2UL<<30UL)-12UL*GRPC_BUF_MAX-(36UL<<20UL))
 
 #define METRICS_SAMPLE_INTERVAL_SECS (10L)
 

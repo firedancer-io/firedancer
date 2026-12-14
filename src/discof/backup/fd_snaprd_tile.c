@@ -38,7 +38,7 @@ struct fd_snaprd {
   ulong idle_cnt;
 
   fd_accdb_shmem_t const * accdb;
-  fd_backup_stats_t const * stats;
+  fd_backup_stats_t *      stats;
 
   /* these are valid while reading a snapshot of accdb partition bounds */
   struct {

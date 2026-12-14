@@ -204,6 +204,17 @@ enum BlockCompletedPackEndReason {
   BLOCK_COMPLETED_PACK_END_REASON_REPARENTED = 5;  // Fast leader handover: production started on an optimistic parent and ParentReady named another. Only this value if this is the bank of the abandoned prefix. Bank abandoned_reason for this row is reparented. Pack did not actually end this block, only the bank. Microblock_count, pack costs, pack timings, and bundle_txn_count are all 0. The block continues on a new bank and reports its own row.
 }
 
+// What the task did.
+enum BlockCompletedExecTaskTimingTaskType {
+  BLOCK_COMPLETED_EXEC_TASK_TIMING_TASK_TYPE_UNSPECIFIED = 0;
+  BLOCK_COMPLETED_EXEC_TASK_TIMING_TASK_TYPE_POH_HASH = 1;  // Hashed up to 16 microblocks of PoH entries.
+  BLOCK_COMPLETED_EXEC_TASK_TIMING_TASK_TYPE_LTHASH_SUB = 2;  // Hashed accounts as they are on the parent fork and subtracted them, up to 32 accounts.
+  BLOCK_COMPLETED_EXEC_TASK_TIMING_TASK_TYPE_LTHASH_ADD = 3;  // Hashed the block's final versions of accounts and added them, up to 32 accounts.
+  BLOCK_COMPLETED_EXEC_TASK_TIMING_TASK_TYPE_LTHASH_SPEC = 4;  // A speculative addition of one account whose writers had all completed, hashed while the block was still receiving FEC sets.
+  BLOCK_COMPLETED_EXEC_TASK_TIMING_TASK_TYPE_CERT_VERIFY = 5;  // Verified one footer certificate.
+  BLOCK_COMPLETED_EXEC_TASK_TIMING_TASK_TYPE_VOTE_REWARDS = 6;  // Applied one slice of the footer's vote rewards.
+}
+
 // Which system C library the validator is running against.
 enum BootLibcKind {
   BOOT_LIBC_KIND_UNSPECIFIED = 0;
@@ -386,8 +397,9 @@ enum SnapshotCreatedResult {
   SNAPSHOT_CREATED_RESULT_UNSPECIFIED = 0;
   SNAPSHOT_CREATED_RESULT_SUCCESS = 1;  // The snapshot was produced and published to the local snapshot directory.
   SNAPSHOT_CREATED_RESULT_TOO_MANY_INCREMENTAL_ACCOUNTS = 2;  // The incremental snapshot could not be produced because more accounts changed than snapshots.max_incremental_snapshot_accounts permits.
-  SNAPSHOT_CREATED_RESULT_NOT_ENOUGH_DISK_SPACE = 3;  // The snapshot was dropped because writing it ran out of disk space.
-  SNAPSHOT_CREATED_RESULT_WRITE_FAILED = 4;  // The snapshot was dropped because a file operation failed or a write was short.
+  SNAPSHOT_CREATED_RESULT_CANCELLED = 3;  // The snapshot producer cancelled the current job.
+  SNAPSHOT_CREATED_RESULT_NOT_ENOUGH_DISK_SPACE = 4;  // The snapshot was dropped because writing it ran out of disk space.
+  SNAPSHOT_CREATED_RESULT_WRITE_FAILED = 5;  // The snapshot was dropped because a file operation failed or a write was short.
 }
 
 // Zstandard compression strategy.
@@ -1128,6 +1140,30 @@ message RuntimeTxnAccountDiffs {
   bool is_rm_vote = 12;
 }
 
+// One account, named by a transaction that wrote it.
+message BlockCompletedExecTaskTimingAccounts {
+  // 0-indexed position within its block of the transaction that wrote the account, the first the scheduler saw, as in txn_timing. 4294967295 if the scheduler did not see the account's writer.
+  uint32 index_in_slot = 1;
+  // 0-indexed position of the account in that transaction's account list, the static accounts in message order followed by the lookup table accounts, writable before readonly. 255 if the scheduler did not see the account's writer.
+  uint32 index_in_txn = 2;
+}
+
+// One exec tile task.
+message BlockCompletedExecTaskTiming {
+  // When the task left the scheduler.
+  uint64 dispatched_time = 1;
+  // When the task's result reached the scheduler. The tile was busy from dispatched_time to here.
+  uint64 done_time = 2;
+  // What the task did.
+  BlockCompletedExecTaskTimingTaskType task_type = 3;
+  // Execution tile the task ran on, as the tile's index among the execrp tiles.
+  uint32 exec_tile_idx = 4;
+  // Items the task processed: microblocks for poh_hash, accounts for the LtHash types, 1 for cert_verify and vote_rewards.
+  uint32 item_count = 5;
+  // The accounts an LtHash task hashed, one entry per account. Empty for the other task types. An account is identified by a transaction that wrote it and by the account's position in that transaction, which fd.blocks resolves to the pubkey. The transaction is the first the scheduler saw write the account while it tracked the block. An account whose writer the scheduler did not see is recorded with sentinel values. That includes accounts written by start-of-block processing, or by a block that did not own its scheduler lane while its transactions were parsed, including a block demoted and promoted again.
+  repeated BlockCompletedExecTaskTimingAccounts accounts = 6;
+}
+
 // Timestamps for one transaction. A zero timestamp means the stage did not occur on this path, was never reached, or its stamp was unavailable.
 message BlockCompletedTxnTiming {
   // Earliest time attributable to the transaction. Replayed blocks: network arrival of the shred completing the FEC set carrying the transaction; gap to parsed_time is the internal latency to parse. Leader blocks: entry into this validator — TPU network arrival, block engine receipt (bundles), gossip receipt (votes), or creation time (self-originated).
@@ -1144,6 +1180,10 @@ message BlockCompletedTxnTiming {
   uint64 sigverify_done_time = 6;
   // When the transaction was mixed into the PoH stream, fixing its position in the block; transactions of one microblock share the stamp. 0 for blocks this validator did not produce.
   uint64 poh_mixed_time = 7;
+  // Execution tile that ran the transaction. Replayed blocks: the tile's index among the execrp tiles. Leader blocks: its index among the execle tiles, a separate set that is_leader tells apart. With dispatched_time and replayed_time this gives the tile's busy interval.
+  uint32 exec_tile_idx = 8;
+  // Execution tile that verified the transaction's signatures, from sigverify_dispatched_time to sigverify_done_time, on a tile that may differ from exec_tile_idx. 0 for leader blocks.
+  uint32 sigverify_exec_tile_idx = 9;
 }
 
 // One mounted filesystem.
@@ -2244,6 +2284,44 @@ message MetricsDedupRegimeDurationNanos {
   uint64 backpressure_sleeping = 10;
 }
 
+// Duration of one read from the account database file
+message MetricsResolvAccdbDiskReadDurationNanos {
+  // [0, 1000) nanos
+  uint64 b0 = 1;
+  // [1000, 2683) nanos
+  uint64 b1 = 2;
+  // [2683, 7198) nanos
+  uint64 b2 = 3;
+  // [7198, 19310) nanos
+  uint64 b3 = 4;
+  // [19310, 51802) nanos
+  uint64 b4 = 5;
+  // [51802, 138967) nanos
+  uint64 b5 = 6;
+  // [138967, 372801) nanos
+  uint64 b6 = 7;
+  // [372801, 1000098) nanos
+  uint64 b7 = 8;
+  // [1000098, 2682921) nanos
+  uint64 b8 = 9;
+  // [2682921, 7197360) nanos
+  uint64 b9 = 10;
+  // [7197360, 19308057) nanos
+  uint64 b10 = 11;
+  // [19308057, 51796919) nanos
+  uint64 b11 = 12;
+  // [51796919, 138953434) nanos
+  uint64 b12 = 13;
+  // [138953434, 372764583) nanos
+  uint64 b13 = 14;
+  // [372764583, 1000000000) nanos
+  uint64 b14 = 15;
+  // [1000000000, inf) nanos
+  uint64 b15 = 16;
+  // Sum of samples (nanos)
+  uint64 sum = 17;
+}
+
 // Accounts not found in the account database cache and read from disk, by cache size class
 message MetricsResolvAccdbAccountCacheMissed {
   // 0-128 B
@@ -2986,6 +3064,82 @@ message MetricsPackRegimeDurationNanos {
   uint64 caught_up_sleeping = 9;
   // Backpressure + Sleeping
   uint64 backpressure_sleeping = 10;
+}
+
+// Duration of one write to the account database file
+message MetricsExecleAccdbDiskWriteDurationNanos {
+  // [0, 1000) nanos
+  uint64 b0 = 1;
+  // [1000, 2683) nanos
+  uint64 b1 = 2;
+  // [2683, 7198) nanos
+  uint64 b2 = 3;
+  // [7198, 19310) nanos
+  uint64 b3 = 4;
+  // [19310, 51802) nanos
+  uint64 b4 = 5;
+  // [51802, 138967) nanos
+  uint64 b5 = 6;
+  // [138967, 372801) nanos
+  uint64 b6 = 7;
+  // [372801, 1000098) nanos
+  uint64 b7 = 8;
+  // [1000098, 2682921) nanos
+  uint64 b8 = 9;
+  // [2682921, 7197360) nanos
+  uint64 b9 = 10;
+  // [7197360, 19308057) nanos
+  uint64 b10 = 11;
+  // [19308057, 51796919) nanos
+  uint64 b11 = 12;
+  // [51796919, 138953434) nanos
+  uint64 b12 = 13;
+  // [138953434, 372764583) nanos
+  uint64 b13 = 14;
+  // [372764583, 1000000000) nanos
+  uint64 b14 = 15;
+  // [1000000000, inf) nanos
+  uint64 b15 = 16;
+  // Sum of samples (nanos)
+  uint64 sum = 17;
+}
+
+// Duration of one read from the account database file
+message MetricsExecleAccdbDiskReadDurationNanos {
+  // [0, 1000) nanos
+  uint64 b0 = 1;
+  // [1000, 2683) nanos
+  uint64 b1 = 2;
+  // [2683, 7198) nanos
+  uint64 b2 = 3;
+  // [7198, 19310) nanos
+  uint64 b3 = 4;
+  // [19310, 51802) nanos
+  uint64 b4 = 5;
+  // [51802, 138967) nanos
+  uint64 b5 = 6;
+  // [138967, 372801) nanos
+  uint64 b6 = 7;
+  // [372801, 1000098) nanos
+  uint64 b7 = 8;
+  // [1000098, 2682921) nanos
+  uint64 b8 = 9;
+  // [2682921, 7197360) nanos
+  uint64 b9 = 10;
+  // [7197360, 19308057) nanos
+  uint64 b10 = 11;
+  // [19308057, 51796919) nanos
+  uint64 b11 = 12;
+  // [51796919, 138953434) nanos
+  uint64 b12 = 13;
+  // [138953434, 372764583) nanos
+  uint64 b13 = 14;
+  // [372764583, 1000000000) nanos
+  uint64 b14 = 15;
+  // [1000000000, inf) nanos
+  uint64 b15 = 16;
+  // Sum of samples (nanos)
+  uint64 sum = 17;
 }
 
 // Duration of one transaction cache insert
@@ -3738,6 +3892,82 @@ message MetricsShredRegimeDurationNanos {
   uint64 backpressure_sleeping = 10;
 }
 
+// Duration of one write to the account database file by compaction and writeback
+message MetricsAccdbDiskWriteDurationNanos {
+  // [0, 1000) nanos
+  uint64 b0 = 1;
+  // [1000, 2683) nanos
+  uint64 b1 = 2;
+  // [2683, 7198) nanos
+  uint64 b2 = 3;
+  // [7198, 19310) nanos
+  uint64 b3 = 4;
+  // [19310, 51802) nanos
+  uint64 b4 = 5;
+  // [51802, 138967) nanos
+  uint64 b5 = 6;
+  // [138967, 372801) nanos
+  uint64 b6 = 7;
+  // [372801, 1000098) nanos
+  uint64 b7 = 8;
+  // [1000098, 2682921) nanos
+  uint64 b8 = 9;
+  // [2682921, 7197360) nanos
+  uint64 b9 = 10;
+  // [7197360, 19308057) nanos
+  uint64 b10 = 11;
+  // [19308057, 51796919) nanos
+  uint64 b11 = 12;
+  // [51796919, 138953434) nanos
+  uint64 b12 = 13;
+  // [138953434, 372764583) nanos
+  uint64 b13 = 14;
+  // [372764583, 1000000000) nanos
+  uint64 b14 = 15;
+  // [1000000000, inf) nanos
+  uint64 b15 = 16;
+  // Sum of samples (nanos)
+  uint64 sum = 17;
+}
+
+// Duration of one read from the account database file by compaction
+message MetricsAccdbDiskReadDurationNanos {
+  // [0, 1000) nanos
+  uint64 b0 = 1;
+  // [1000, 2683) nanos
+  uint64 b1 = 2;
+  // [2683, 7198) nanos
+  uint64 b2 = 3;
+  // [7198, 19310) nanos
+  uint64 b3 = 4;
+  // [19310, 51802) nanos
+  uint64 b4 = 5;
+  // [51802, 138967) nanos
+  uint64 b5 = 6;
+  // [138967, 372801) nanos
+  uint64 b6 = 7;
+  // [372801, 1000098) nanos
+  uint64 b7 = 8;
+  // [1000098, 2682921) nanos
+  uint64 b8 = 9;
+  // [2682921, 7197360) nanos
+  uint64 b9 = 10;
+  // [7197360, 19308057) nanos
+  uint64 b10 = 11;
+  // [19308057, 51796919) nanos
+  uint64 b11 = 12;
+  // [51796919, 138953434) nanos
+  uint64 b12 = 13;
+  // [138953434, 372764583) nanos
+  uint64 b13 = 14;
+  // [372764583, 1000000000) nanos
+  uint64 b14 = 15;
+  // [1000000000, inf) nanos
+  uint64 b15 = 16;
+  // Sum of samples (nanos)
+  uint64 sum = 17;
+}
+
 // Program cache slots reclaimed by the background preevict pass, by size class
 message MetricsAccdbProgcachePreevicted {
   // 0-128 KiB
@@ -3940,6 +4170,82 @@ message MetricsAccdbRegimeDurationNanos {
   uint64 caught_up_sleeping = 9;
   // Backpressure + Sleeping
   uint64 backpressure_sleeping = 10;
+}
+
+// Duration of one write to the account database file
+message MetricsReplayAccdbDiskWriteDurationNanos {
+  // [0, 1000) nanos
+  uint64 b0 = 1;
+  // [1000, 2683) nanos
+  uint64 b1 = 2;
+  // [2683, 7198) nanos
+  uint64 b2 = 3;
+  // [7198, 19310) nanos
+  uint64 b3 = 4;
+  // [19310, 51802) nanos
+  uint64 b4 = 5;
+  // [51802, 138967) nanos
+  uint64 b5 = 6;
+  // [138967, 372801) nanos
+  uint64 b6 = 7;
+  // [372801, 1000098) nanos
+  uint64 b7 = 8;
+  // [1000098, 2682921) nanos
+  uint64 b8 = 9;
+  // [2682921, 7197360) nanos
+  uint64 b9 = 10;
+  // [7197360, 19308057) nanos
+  uint64 b10 = 11;
+  // [19308057, 51796919) nanos
+  uint64 b11 = 12;
+  // [51796919, 138953434) nanos
+  uint64 b12 = 13;
+  // [138953434, 372764583) nanos
+  uint64 b13 = 14;
+  // [372764583, 1000000000) nanos
+  uint64 b14 = 15;
+  // [1000000000, inf) nanos
+  uint64 b15 = 16;
+  // Sum of samples (nanos)
+  uint64 sum = 17;
+}
+
+// Duration of one read from the account database file
+message MetricsReplayAccdbDiskReadDurationNanos {
+  // [0, 1000) nanos
+  uint64 b0 = 1;
+  // [1000, 2683) nanos
+  uint64 b1 = 2;
+  // [2683, 7198) nanos
+  uint64 b2 = 3;
+  // [7198, 19310) nanos
+  uint64 b3 = 4;
+  // [19310, 51802) nanos
+  uint64 b4 = 5;
+  // [51802, 138967) nanos
+  uint64 b5 = 6;
+  // [138967, 372801) nanos
+  uint64 b6 = 7;
+  // [372801, 1000098) nanos
+  uint64 b7 = 8;
+  // [1000098, 2682921) nanos
+  uint64 b8 = 9;
+  // [2682921, 7197360) nanos
+  uint64 b9 = 10;
+  // [7197360, 19308057) nanos
+  uint64 b10 = 11;
+  // [19308057, 51796919) nanos
+  uint64 b11 = 12;
+  // [51796919, 138953434) nanos
+  uint64 b12 = 13;
+  // [138953434, 372764583) nanos
+  uint64 b13 = 14;
+  // [372764583, 1000000000) nanos
+  uint64 b14 = 15;
+  // [1000000000, inf) nanos
+  uint64 b15 = 16;
+  // Sum of samples (nanos)
+  uint64 sum = 17;
 }
 
 // Out-of-band lthash tasks handed to exec tiles, each a batch of the accounts SchedLthashSubDispatched and SchedLthashAddDispatched count, by type
@@ -5766,6 +6072,44 @@ message MetricsMetricRegimeDurationNanos {
   uint64 backpressure_sleeping = 10;
 }
 
+// Duration of one read from the account database file
+message MetricsRpcAccdbDiskReadDurationNanos {
+  // [0, 1000) nanos
+  uint64 b0 = 1;
+  // [1000, 2683) nanos
+  uint64 b1 = 2;
+  // [2683, 7198) nanos
+  uint64 b2 = 3;
+  // [7198, 19310) nanos
+  uint64 b3 = 4;
+  // [19310, 51802) nanos
+  uint64 b4 = 5;
+  // [51802, 138967) nanos
+  uint64 b5 = 6;
+  // [138967, 372801) nanos
+  uint64 b6 = 7;
+  // [372801, 1000098) nanos
+  uint64 b7 = 8;
+  // [1000098, 2682921) nanos
+  uint64 b8 = 9;
+  // [2682921, 7197360) nanos
+  uint64 b9 = 10;
+  // [7197360, 19308057) nanos
+  uint64 b10 = 11;
+  // [19308057, 51796919) nanos
+  uint64 b11 = 12;
+  // [51796919, 138953434) nanos
+  uint64 b12 = 13;
+  // [138953434, 372764583) nanos
+  uint64 b13 = 14;
+  // [372764583, 1000000000) nanos
+  uint64 b14 = 15;
+  // [1000000000, inf) nanos
+  uint64 b15 = 16;
+  // Sum of samples (nanos)
+  uint64 sum = 17;
+}
+
 // Accounts not found in the account database cache and read from disk, by cache size class
 message MetricsRpcAccdbAccountCacheMissed {
   // 0-128 B
@@ -6350,6 +6694,82 @@ message MetricsIpechoRegimeDurationNanos {
   uint64 caught_up_sleeping = 9;
   // Backpressure + Sleeping
   uint64 backpressure_sleeping = 10;
+}
+
+// Duration of one write to the account database file
+message MetricsExecrpAccdbDiskWriteDurationNanos {
+  // [0, 1000) nanos
+  uint64 b0 = 1;
+  // [1000, 2683) nanos
+  uint64 b1 = 2;
+  // [2683, 7198) nanos
+  uint64 b2 = 3;
+  // [7198, 19310) nanos
+  uint64 b3 = 4;
+  // [19310, 51802) nanos
+  uint64 b4 = 5;
+  // [51802, 138967) nanos
+  uint64 b5 = 6;
+  // [138967, 372801) nanos
+  uint64 b6 = 7;
+  // [372801, 1000098) nanos
+  uint64 b7 = 8;
+  // [1000098, 2682921) nanos
+  uint64 b8 = 9;
+  // [2682921, 7197360) nanos
+  uint64 b9 = 10;
+  // [7197360, 19308057) nanos
+  uint64 b10 = 11;
+  // [19308057, 51796919) nanos
+  uint64 b11 = 12;
+  // [51796919, 138953434) nanos
+  uint64 b12 = 13;
+  // [138953434, 372764583) nanos
+  uint64 b13 = 14;
+  // [372764583, 1000000000) nanos
+  uint64 b14 = 15;
+  // [1000000000, inf) nanos
+  uint64 b15 = 16;
+  // Sum of samples (nanos)
+  uint64 sum = 17;
+}
+
+// Duration of one read from the account database file
+message MetricsExecrpAccdbDiskReadDurationNanos {
+  // [0, 1000) nanos
+  uint64 b0 = 1;
+  // [1000, 2683) nanos
+  uint64 b1 = 2;
+  // [2683, 7198) nanos
+  uint64 b2 = 3;
+  // [7198, 19310) nanos
+  uint64 b3 = 4;
+  // [19310, 51802) nanos
+  uint64 b4 = 5;
+  // [51802, 138967) nanos
+  uint64 b5 = 6;
+  // [138967, 372801) nanos
+  uint64 b6 = 7;
+  // [372801, 1000098) nanos
+  uint64 b7 = 8;
+  // [1000098, 2682921) nanos
+  uint64 b8 = 9;
+  // [2682921, 7197360) nanos
+  uint64 b9 = 10;
+  // [7197360, 19308057) nanos
+  uint64 b10 = 11;
+  // [19308057, 51796919) nanos
+  uint64 b11 = 12;
+  // [51796919, 138953434) nanos
+  uint64 b12 = 13;
+  // [138953434, 372764583) nanos
+  uint64 b13 = 14;
+  // [372764583, 1000000000) nanos
+  uint64 b14 = 15;
+  // [1000000000, inf) nanos
+  uint64 b15 = 16;
+  // Sum of samples (nanos)
+  uint64 sum = 17;
 }
 
 // Duration of one transaction cache insert
@@ -9378,6 +9798,8 @@ message BlockCompleted {
   uint32 repair_request_parent_count = 77;
   // Alpenglow FecRoot requests: asks a peer for a FEC set's merkle root for a specified FEC set index. Always 0 before alpenglow and for leader blocks.
   uint32 repair_request_fec_root_count = 78;
+  // The exec tile tasks other than transaction execution and signature verification, one entry per task in dispatch order. Together with the tile indices in txn_timing this accounts for every busy interval of every exec tile, with one exception: a block demoted off its scheduler lane redoes its LtHash work once promoted again, and the LtHash tasks from before the demotion are not listed. Durations are as the scheduler sees them, from dispatch to the result landing, so they include the return hop and replay's polling delay. Empty on leader blocks and on dead and abandoned rows, and best-effort like txn_timing when no capture slot was free.
+  repeated BlockCompletedExecTaskTiming exec_task_timing = 79;
 }
 
 // Reported once when the validator process starts. A wide fingerprint of the host, operating system, kernel, hardware, network, build, and validator configuration at launch.
@@ -10676,6 +11098,8 @@ message MetricsResolv {
   uint64 accdb_disk_read = 33;
   // Account data bytes copied in memory between cache lines, staging buffers and callers; disk reads excluded
   uint64 accdb_copied_bytes = 34;
+  // Duration of one read from the account database file
+  MetricsResolvAccdbDiskReadDurationNanos accdb_disk_read_duration_nanos = 35;
 }
 
 // Metrics of one pack tile instance, one row per sweep
@@ -10930,6 +11354,10 @@ message MetricsExecle {
   MetricsExecleTxncacheQueryDurationNanos txncache_query_duration_nanos = 66;
   // Duration of one transaction cache insert
   MetricsExecleTxncacheInsertDurationNanos txncache_insert_duration_nanos = 67;
+  // Duration of one read from the account database file
+  MetricsExecleAccdbDiskReadDurationNanos accdb_disk_read_duration_nanos = 68;
+  // Duration of one write to the account database file
+  MetricsExecleAccdbDiskWriteDurationNanos accdb_disk_write_duration_nanos = 69;
 }
 
 // Metrics of one shred tile instance, one row per sweep
@@ -11130,6 +11558,10 @@ message MetricsAccdb {
   uint64 chunk_used = 49;
   // Fork list chunks the pool can hold
   uint64 chunk_capacity = 50;
+  // Duration of one read from the account database file by compaction
+  MetricsAccdbDiskReadDurationNanos disk_read_duration_nanos = 51;
+  // Duration of one write to the account database file by compaction and writeback
+  MetricsAccdbDiskWriteDurationNanos disk_write_duration_nanos = 52;
 }
 
 // Metrics of one replay tile instance, one row per sweep
@@ -11460,6 +11892,10 @@ message MetricsReplay {
   uint64 stake_delegation_disk_written = 162;
   // Time all tiles spent in stake delegation spill file reads and writes
   uint64 stake_delegation_disk_duration_nanos = 163;
+  // Duration of one read from the account database file
+  MetricsReplayAccdbDiskReadDurationNanos accdb_disk_read_duration_nanos = 164;
+  // Duration of one write to the account database file
+  MetricsReplayAccdbDiskWriteDurationNanos accdb_disk_write_duration_nanos = 165;
 }
 
 // Metrics of one rotor tile instance, one row per sweep
@@ -12387,6 +12823,8 @@ message MetricsRpc {
   uint64 accdb_disk_read = 36;
   // Account data bytes copied in memory between cache lines, staging buffers and callers; disk reads excluded
   uint64 accdb_copied_bytes = 37;
+  // Duration of one read from the account database file
+  MetricsRpcAccdbDiskReadDurationNanos accdb_disk_read_duration_nanos = 38;
 }
 
 // Metrics of one diag tile instance, one row per sweep
@@ -12937,6 +13375,10 @@ message MetricsExecrp {
   MetricsExecrpTxncacheQueryDurationNanos txncache_query_duration_nanos = 68;
   // Duration of one transaction cache insert
   MetricsExecrpTxncacheInsertDurationNanos txncache_insert_duration_nanos = 69;
+  // Duration of one read from the account database file
+  MetricsExecrpAccdbDiskReadDurationNanos accdb_disk_read_duration_nanos = 70;
+  // Duration of one write to the account database file
+  MetricsExecrpAccdbDiskWriteDurationNanos accdb_disk_write_duration_nanos = 71;
 }
 
 // Metrics of one votor tile instance, one row per sweep

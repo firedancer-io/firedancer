@@ -101,27 +101,31 @@ typedef struct fd_backup_worker_stats fd_backup_worker_stats_t;
 
 struct fd_backup_stats {
   fd_backup_worker_stats_t worker[ FD_BACKUP_STATS_MAX ];
-  int write_err;
+  int error;
 };
 
 typedef struct fd_backup_stats fd_backup_stats_t;
 
 FD_PROTOTYPES_BEGIN
 
-/* The first writer to fail stops the job.  Only snapmk clears the
-   error, after the reader and all compressors have acknowledged it. */
-#define FD_BACKUP_SHORT_WRITE (-1)
+/* The first error cancels this attempt.  Only snapmk resets it, after
+   the reader and all compressors have stopped. */
 
 static inline void
 fd_backup_fail( fd_backup_stats_t * stats,
                 int                 err ) {
   int expected = 0;
-  __atomic_compare_exchange_n( &stats->write_err, &expected, err, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED );
+  __atomic_compare_exchange_n( &stats->error, &expected, err, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED );
 }
 
 static inline int
 fd_backup_error( fd_backup_stats_t const * stats ) {
-  return __atomic_load_n( &stats->write_err, __ATOMIC_ACQUIRE );
+  return __atomic_load_n( &stats->error, __ATOMIC_ACQUIRE );
+}
+
+static inline int
+fd_backup_reset( fd_backup_stats_t * stats ) {
+  return __atomic_exchange_n( &stats->error, 0, __ATOMIC_ACQ_REL );
 }
 
 static inline void

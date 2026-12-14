@@ -84,6 +84,7 @@ struct fd_motor_tile {
   fd_startup_gate_t startup_gate[1];
 
   int in_kind[ 64 ];
+  ulong in_execle_idx[ 64 ]; /* The execle tile behind each execle_poh link. */
   fd_motor_in_t in[ 64 ];
 
   fd_poh_out_t shred_out[ 1 ];
@@ -109,7 +110,8 @@ static ulong
 prepare_entry( fd_motor_tile_t *               ctx,
                fd_microblock_trailer_t const * trailer,
                ulong                           txn_cnt,
-               fd_txn_p_t const *              txns ) {
+               fd_txn_p_t const *              txns,
+               ulong                           execle_idx ) {
   ulong executed_txn_cnt = 0UL;
   for( ulong i=0UL; i<txn_cnt; i++ ) executed_txn_cnt += !!(txns[ i ].flags & FD_TXN_P_FLAGS_EXECUTE_SUCCESS);
   if( FD_UNLIKELY( !executed_txn_cnt ) ) return 0UL;
@@ -124,6 +126,7 @@ prepare_entry( fd_motor_tile_t *               ctx,
         .dispatched_ticks = trailer->exec_start_ticks,
         .replayed_ticks   = trailer->exec_end_ticks,
         .poh_mixed_ticks  = mixed_ticks,
+        .exec_tile_idx    = (uchar)execle_idx,
       };
     }
   }
@@ -417,7 +420,7 @@ returnable_frag( fd_motor_tile_t *   ctx,
       ulong txn_cnt = (sz-sizeof(fd_microblock_trailer_t))/sizeof(fd_txn_p_t);
       fd_txn_p_t const * txns = fd_chunk_to_laddr_const( ctx->in[ in_idx ].mem, chunk );
       fd_microblock_trailer_t const * trailer = fd_type_pun_const( (uchar const *)txns+sz-sizeof(fd_microblock_trailer_t) );
-      ulong payload_sz = prepare_entry( ctx, trailer, txn_cnt, txns );
+      ulong payload_sz = prepare_entry( ctx, trailer, txn_cnt, txns, ctx->in_execle_idx[ in_idx ] );
       if( FD_LIKELY( payload_sz ) ) publish_shred( ctx, stem, payload_sz, 0 );
       break;
     }
@@ -456,6 +459,10 @@ unprivileged_init( fd_topo_t const *      topo,
     else if( !strcmp( link->name, "pack_poh"   ) ) ctx->in_kind[ i ] = IN_KIND_PACK;
     else if( !strcmp( link->name, "execle_poh" ) ) ctx->in_kind[ i ] = IN_KIND_EXECLE;
     else FD_LOG_ERR(( "unexpected input link name %s", link->name ));
+
+    /* Each execle tile writes its own execle_poh link, so that link's
+       kind_id is the tile's index. */
+    if( ctx->in_kind[ i ]==IN_KIND_EXECLE ) ctx->in_execle_idx[ i ] = link->kind_id;
   }
 
   *ctx->replay_out = out1( topo, tile, "poh_replay" );

@@ -348,7 +348,7 @@ check_disk_full( void ) {
   FD_TEST( ctx->snap_fd==-1 && peer->snap_fd==-1 );
   FD_TEST( fd_backup_error( stats )==ENOSPC );
 
-  stats->write_err = 0;
+  fd_backup_reset( stats );
   msg_start( ctx, &(fd_backup_start_msg_t){ .slot = 20UL } );
   ctx->snap_fd = snap_fd;
   ctx->raw_buf.size = FD_TAR_BLOCK_SZ;
@@ -371,7 +371,7 @@ check_short_write( void ) {
   ctx->raw_buf.size = FD_TAR_BLOCK_SZ;
   FD_TEST( !zip_flush( ctx ) );
   FD_TEST( !setrlimit( RLIMIT_FSIZE, &old ) );
-  FD_TEST( fd_backup_error( stats )==FD_BACKUP_SHORT_WRITE );
+  FD_TEST( fd_backup_error( stats )==FD_BACKUP_ERR_SHORT_WRITE );
   FD_TEST( lseek( snap_fd, 0L, SEEK_END )==(long)cut.rlim_cur );
   FD_TEST( 0==munmap( ctx, fd_ulong_align_up( sizeof(fd_snapzp_t), 4096UL ) ) );
 }
