@@ -90,8 +90,8 @@ struct fd_snapmk_msg_created {
 
 typedef struct fd_snapmk_msg_created fd_snapmk_msg_created_t;
 
-/* fd_snapmk_msg_deleted_t signals that a snapshot is about to be
-   deleted. */
+/* fd_snapmk_msg_deleted_t signals that a snapshot is no longer
+   available. */
 
 struct fd_snapmk_msg_deleted {
   ulong slot;
@@ -120,6 +120,7 @@ struct fd_snapmk_msg_failed {
   ulong           slot;
   ulong           base_slot; /* ULONG_MAX if full snapshot */
   fd_backup_err_t err;
+  int             delta_reset; /* accdb started a full snapshot */
 };
 
 typedef struct fd_snapmk_msg_failed fd_snapmk_msg_failed_t;

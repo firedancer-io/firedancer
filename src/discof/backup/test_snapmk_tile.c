@@ -197,7 +197,7 @@ check_start_error( fd_snapmk_t * ctx,
 
   FD_TEST( published==(recycle ? 3UL : 2UL) && meta[published-1UL].sig==FD_SNAPMK_MSG_FAILED );
   fd_snapmk_msg_failed_t const * failed = fd_chunk_to_laddr_const( out, meta[published-1UL].chunk );
-  FD_TEST( failed->slot==44UL && failed->err==FD_BACKUP_ERR_WRITE_FAILED );
+  FD_TEST( failed->slot==44UL && failed->err==FD_BACKUP_ERR_WRITE_FAILED && failed->delta_reset );
   FD_TEST( ctx->metrics.snapshots_failed[ FD_METRICS_ENUM_SNAP_TYPE_V_FULL_IDX ]==failed_before+1UL );
   FD_TEST( ctx->state==SNAPMK_STATE_SLEEP && sync==FD_ACCDB_SNAPSHOT_SYNC_IDLE );
   if( !recycle ) return;
@@ -215,7 +215,7 @@ check_start_error( fd_snapmk_t * ctx,
   after_credit( ctx, stem, &poll, &busy );
   FD_TEST( published==4UL && meta[3].sig==FD_SNAPMK_MSG_FAILED );
   failed = fd_chunk_to_laddr_const( out, meta[3].chunk );
-  FD_TEST( failed->err==FD_BACKUP_ERR_WRITE_FAILED );
+  FD_TEST( failed->err==FD_BACKUP_ERR_WRITE_FAILED && !failed->delta_reset );
   FD_TEST( sync==FD_ACCDB_SNAPSHOT_SYNC_IDLE && !ctx->error );
 }
 
@@ -617,6 +617,7 @@ check_cancel( int             incremental,
   FD_TEST( event_seq==1UL && event->result==expected_result );
   FD_TEST( published==3UL && meta[2][2].sig==FD_SNAPMK_MSG_FAILED && !poll );
   FD_TEST( msg->failed.err==err );
+  FD_TEST( msg->failed.delta_reset==!incremental );
   FD_TEST( msg->failed.slot==42UL && msg->failed.base_slot==ctx->base_slot );
   FD_TEST( sync==FD_ACCDB_SNAPSHOT_SYNC_IDLE && ctx->state==SNAPMK_STATE_SLEEP && !ctx->error );
   FD_TEST( ctx->snap_fd==-1 && ctx->snap_idx==UINT_MAX && !lseek( fd, 0L, SEEK_END ) );
