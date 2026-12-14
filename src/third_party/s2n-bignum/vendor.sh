@@ -123,7 +123,6 @@ readonly -a S2N_FILES=(
   x86/secp256k1/bignum_tomont_p256k1_alt.S
   x86/secp256k1/bignum_triple_p256k1.S
   x86/secp256k1/bignum_triple_p256k1_alt.S
-  x86/sha3/sha3_keccak_f1600.S
   arm/curve25519/bignum_inv_p25519.S
   arm/curve25519/curve25519_x25519_byte_alt.S
   arm/curve25519/curve25519_x25519base_byte_alt.S
@@ -176,7 +175,6 @@ readonly -a S2N_FILES=(
   arm/secp256k1/bignum_sub_p256k1.S
   arm/secp256k1/bignum_tomont_p256k1.S
   arm/secp256k1/bignum_triple_p256k1.S
-  arm/sha3/sha3_keccak_f1600.S
 )
 
 tmp="$( mktemp -d "${TMPDIR:-/tmp}/fd-s2n-vendor.XXXXXX" )"

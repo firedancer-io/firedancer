@@ -74,3 +74,4 @@ containing:
 | `blst/` | https://github.com/supranational/blst | Apache-2.0 |
 | `zstd/` | https://github.com/facebook/zstd | BSD-3-Clause (of dual BSD/GPL-2) |
 | `zlib/` | https://github.com/madler/zlib (deflate side only) | zlib |
+| `xkcp/` | https://github.com/XKCP/XKCP (portable Keccak-p[1600] only) | CC0/BSD-style |

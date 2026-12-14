@@ -97,6 +97,15 @@ fd_keccak256_hash( void const * data,
                    ulong        sz,
                    void *       hash );
 
+/* fd_keccak256_p1600 applies the Keccak-p[1600,round_cnt] permutation
+   (FIPS 202 section 3.3) to state in place, i.e. the last round_cnt
+   rounds of Keccak-f[1600].  state[x+5*y] is lane A[x,y].  round_cnt is
+   in [0,24]. */
+
+void
+fd_keccak256_p1600( ulong state[ 25 ],
+                    ulong round_cnt );
+
 FD_PROTOTYPES_END
 
 #endif /* HEADER_fd_src_ballet_keccak256_fd_keccak256_h */

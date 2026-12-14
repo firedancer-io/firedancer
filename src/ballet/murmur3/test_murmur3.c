@@ -39,6 +39,7 @@ static fd_murmur3_32_test_vector_t const fd_murmur3_32_test_vector[] = {
   { 0x7317b434U, "sol_log_data",                          12UL, 0 },
   { 0xadb8efc8U, "sol_get_processed_sibling_instruction", 37UL, 0 },
   { 0xdb0f6d13U, "sol_multi3",                            10UL, 0 },
+  { 0x79644085U, "sol_keccak_p1600",                      16UL, 0 },
   {0}
 };
 

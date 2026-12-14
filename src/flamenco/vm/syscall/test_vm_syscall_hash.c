@@ -7,7 +7,7 @@
 
 /* Generic test harness for all hash syscalls (sha256, keccak256, sha512).
    They all share the same interface and CU model; only the hash algo and
-   output size differ. */
+   output size differ.  sol_keccak_p1600 is tested on its own below. */
 
 typedef struct {
   char const *           name;
@@ -148,6 +148,164 @@ test_hash_all( fd_vm_t * vm, hash_test_spec_t const * spec ) {
   vm->instr_ctx->txn_out->err.exec_err_kind = 0;
 }
 
+/* Keccak-p[1600,12] and Keccak-p[1600,24] of the all-zero state. */
+
+static ulong const p1600_zero_12[25] = {
+  0x8e5e5438b9a78617UL, 0xd9cd6a50f259d01eUL, 0x87b8e7c652a91f35UL, 0x1093e067cde4e0c5UL,
+  0xb033ab90f2d95a45UL, 0xe0a72f72a8dd1a45UL, 0xc53780aa14672f9cUL, 0x3edd47f50051071dUL,
+  0xb3a31d310c178accUL, 0x79b586a59257aaa0UL, 0xbc4a7c3db3b1f99bUL, 0x68874063e68a6793UL,
+  0x5c6c03332e0e2566UL, 0x9caa1202b9f030daUL, 0x5f3b9a782bcf7a9fUL, 0xe536c1e061ae7923UL,
+  0x6de9b618b73c87ecUL, 0x2abed1f170918ac2UL, 0x6aabbd53daed24b7UL, 0xbfc1416a2c2ee15aUL,
+  0xc6cfe036b90952afUL, 0x45503617dc7060d7UL, 0x625611b2c29f7ae4UL, 0xd43671db2c30647aUL,
+  0xcffd0d76222ca01cUL
+};
+
+static ulong const p1600_zero_24[25] = {
+  0xf1258f7940e1dde7UL, 0x84d5ccf933c0478aUL, 0xd598261ea65aa9eeUL, 0xbd1547306f80494dUL,
+  0x8b284e056253d057UL, 0xff97a42d7f8e6fd4UL, 0x90fee5a0a44647c4UL, 0x8c5bda0cd6192e76UL,
+  0xad30a6f71b19059cUL, 0x30935ab7d08ffc64UL, 0xeb5aa93f2317d635UL, 0xa9a6e6260d712103UL,
+  0x81a57c16dbcf555fUL, 0x43b831cd0347c826UL, 0x01f22f1a11a5569fUL, 0x05e5635a21d9ae61UL,
+  0x64befef28cc970f2UL, 0x613670957bc46611UL, 0xb87c5a554fd00ecbUL, 0x8c3ee88a1ccf32c8UL,
+  0x940c7922ae3a2614UL, 0x1841f924a2c509e4UL, 0x16f53526e70465c2UL, 0x75f644e97f30a13bUL,
+  0xeaf1ff7b5ceca249UL
+};
+
+/* p1600_call invokes sol_keccak_p1600 with cu compute units available
+   and returns its error code.  The recorded error is checked against
+   the return value and cleared. */
+
+static int
+p1600_call( fd_vm_t * vm,
+            ulong     state_addr,
+            ulong     rounds,
+            ulong     cu ) {
+  vm->cu     = cu;
+  vm->reg[0] = 0xccccUL;
+  int err = fd_vm_syscall_sol_keccak_p1600( vm, state_addr, rounds, 0UL, 0UL, 0UL );
+  if( err==FD_VM_SUCCESS ) {
+    FD_TEST( vm->reg[0]==0UL );
+    FD_TEST( !vm->instr_ctx->txn_out->err.exec_err );
+  } else {
+    FD_TEST( vm->reg[0]==0xccccUL );
+    FD_TEST( vm->instr_ctx->txn_out->err.exec_err );
+  }
+  vm->instr_ctx->txn_out->err.exec_err      = 0;
+  vm->instr_ctx->txn_out->err.exec_err_kind = 0;
+  return err;
+}
+
+static void
+test_keccak_p1600( fd_vm_t * vm ) {
+  ulong const heap  = FD_VM_MEM_MAP_HEAP_REGION_START;
+  ulong const cu    = FD_VM_COMPUTE_UNIT_LIMIT;
+  ulong const cost[2]   = { 70UL, 130UL };
+  ulong const rounds[2] = { 12UL,  24UL };
+  ulong ptn[ 25 ];
+  for( ulong i=0UL; i<200UL; i++ ) ((uchar *)ptn)[ i ] = (uchar)i;
+
+  FD_TEST( FD_VM_KECCAK_P1600_BASE_COST+12UL*FD_VM_KECCAK_P1600_ROUND_COST==cost[0] );
+  FD_TEST( FD_VM_KECCAK_P1600_BASE_COST+24UL*FD_VM_KECCAK_P1600_ROUND_COST==cost[1] );
+
+  /* Known answers, in place, bytes around the state untouched */
+
+  for( ulong k=0UL; k<2UL; k++ ) {
+    ulong const * zero = k ? p1600_zero_24 : p1600_zero_12;
+    memset( vm->heap, 0xcc, 512UL );
+    memset( vm->heap+64UL, 0, 200UL );
+    FD_TEST( p1600_call( vm, heap+64UL, rounds[k], cu )==FD_VM_SUCCESS );
+    FD_TEST( vm->cu==cu-cost[k] );
+    FD_TEST( !memcmp( vm->heap+64UL, zero, 200UL ) );
+    for( ulong i=0UL;   i< 64UL; i++ ) FD_TEST( vm->heap[i]==0xcc );
+    for( ulong i=264UL; i<512UL; i++ ) FD_TEST( vm->heap[i]==0xcc );
+
+    ulong expected[ 25 ]; memcpy( expected, ptn, sizeof(expected) );
+    fd_keccak256_p1600( expected, rounds[k] );
+    memcpy( vm->heap+64UL, ptn, 200UL );
+    FD_TEST( p1600_call( vm, heap+64UL, rounds[k], cu )==FD_VM_SUCCESS );
+    FD_TEST( !memcmp( vm->heap+64UL, expected, 200UL ) );
+  }
+
+  /* The last 200 bytes of the heap are a valid state, one word further
+     is not */
+
+  memset( vm->heap+FD_VM_HEAP_DEFAULT-208UL, 0, 208UL );
+  FD_TEST( p1600_call( vm, heap+FD_VM_HEAP_DEFAULT-200UL, 12UL, cu )==FD_VM_SUCCESS );
+  FD_TEST( !memcmp( vm->heap+FD_VM_HEAP_DEFAULT-200UL, p1600_zero_12, 200UL ) );
+  for( ulong i=0UL; i<8UL; i++ ) FD_TEST( !vm->heap[ FD_VM_HEAP_DEFAULT-208UL+i ] );
+  FD_TEST( p1600_call( vm, heap+FD_VM_HEAP_DEFAULT-192UL, 12UL, cu )==FD_VM_SYSCALL_ERR_SEGFAULT );
+  FD_TEST( vm->cu==cu-70UL );
+
+  /* rounds is neither 12 nor 24: nothing is charged */
+
+  static ulong const bad_rounds[] = { 0UL, 1UL, 11UL, 13UL, 23UL, 25UL, 36UL, 48UL, 12UL|(1UL<<32), 24UL|(1UL<<63), ULONG_MAX };
+  memcpy( vm->heap+64UL, ptn, 200UL );
+  for( ulong i=0UL; i<sizeof(bad_rounds)/sizeof(bad_rounds[0]); i++ ) {
+    FD_TEST( p1600_call( vm, heap+64UL, bad_rounds[i], cu )==FD_VM_SYSCALL_ERR_INVALID_ATTRIBUTE );
+    FD_TEST( vm->cu==cu );
+    FD_TEST( p1600_call( vm, heap+64UL, bad_rounds[i], 0UL )==FD_VM_SYSCALL_ERR_INVALID_ATTRIBUTE ); /* before the budget */
+    FD_TEST( p1600_call( vm, heap+65UL, bad_rounds[i], cu  )==FD_VM_SYSCALL_ERR_INVALID_ATTRIBUTE ); /* before the alignment */
+    FD_TEST( p1600_call( vm, 0UL,       bad_rounds[i], cu  )==FD_VM_SYSCALL_ERR_INVALID_ATTRIBUTE ); /* before the address */
+  }
+  FD_TEST( !memcmp( vm->heap+64UL, ptn, 200UL ) );
+
+  /* Compute budget: the exact cost is enough, one less is not */
+
+  for( ulong k=0UL; k<2UL; k++ ) {
+    memcpy( vm->heap+64UL, ptn, 200UL );
+    FD_TEST( p1600_call( vm, heap+64UL, rounds[k], cost[k]-1UL )==FD_VM_SYSCALL_ERR_COMPUTE_BUDGET_EXCEEDED );
+    FD_TEST( vm->cu==0UL );
+    FD_TEST( p1600_call( vm, heap+64UL, rounds[k], 0UL         )==FD_VM_SYSCALL_ERR_COMPUTE_BUDGET_EXCEEDED );
+    FD_TEST( p1600_call( vm, heap+65UL, rounds[k], cost[k]-1UL )==FD_VM_SYSCALL_ERR_COMPUTE_BUDGET_EXCEEDED ); /* before the alignment */
+    FD_TEST( p1600_call( vm, 0UL,       rounds[k], cost[k]-1UL )==FD_VM_SYSCALL_ERR_COMPUTE_BUDGET_EXCEEDED ); /* before the address */
+    FD_TEST( !memcmp( vm->heap+64UL, ptn, 200UL ) );
+    FD_TEST( p1600_call( vm, heap+64UL, rounds[k], cost[k]     )==FD_VM_SUCCESS );
+    FD_TEST( vm->cu==0UL );
+  }
+
+  /* state is not aligned to 8: charged, state untouched */
+
+  memcpy( vm->heap+64UL, ptn, 200UL );
+  for( ulong off=1UL; off<8UL; off++ ) {
+    FD_TEST( p1600_call( vm, heap+64UL+off, 24UL, cu )==FD_VM_SYSCALL_ERR_UNALIGNED_POINTER );
+    FD_TEST( vm->cu==cu-130UL );
+    FD_TEST( p1600_call( vm, off,           12UL, cu )==FD_VM_SYSCALL_ERR_UNALIGNED_POINTER ); /* before the address */
+    FD_TEST( p1600_call( vm, ULONG_MAX-off+1UL, 12UL, cu )==FD_VM_SYSCALL_ERR_UNALIGNED_POINTER );
+  }
+  FD_TEST( !memcmp( vm->heap+64UL, ptn, 200UL ) );
+
+  /* The same holds when the VM does not check alignment on translation */
+
+  uchar is_deprecated = vm->is_deprecated;
+  vm->is_deprecated = 1;
+  FD_TEST( p1600_call( vm, heap+65UL, 12UL, cu )==FD_VM_SYSCALL_ERR_UNALIGNED_POINTER );
+  FD_TEST( p1600_call( vm, heap+64UL, 12UL, cu )==FD_VM_SUCCESS );
+  vm->is_deprecated = is_deprecated;
+
+  /* Invalid address: unmapped, read-only, past the end of a region,
+     wrapping around the address space */
+
+  static ulong const bad_addr[] = {
+    0UL,
+    8UL,
+    FD_VM_MEM_MAP_PROGRAM_REGION_START,                 /* rodata is 64 bytes, read-only */
+    FD_VM_MEM_MAP_HEAP_REGION_START-8UL,
+    FD_VM_MEM_MAP_HEAP_REGION_START+FD_VM_HEAP_DEFAULT-192UL,
+    FD_VM_MEM_MAP_HEAP_REGION_START+FD_VM_HEAP_DEFAULT-8UL,
+    FD_VM_MEM_MAP_HEAP_REGION_START+FD_VM_HEAP_DEFAULT,
+    FD_VM_MEM_MAP_INPUT_REGION_START,                   /* no input region */
+    ULONG_MAX-199UL,
+    ULONG_MAX-7UL
+  };
+  for( ulong i=0UL; i<sizeof(bad_addr)/sizeof(bad_addr[0]); i++ ) {
+    for( ulong k=0UL; k<2UL; k++ ) {
+      FD_TEST( p1600_call( vm, bad_addr[i], rounds[k], cu )==FD_VM_SYSCALL_ERR_SEGFAULT );
+      FD_TEST( vm->cu==cu-cost[k] );
+    }
+  }
+
+  FD_LOG_NOTICE(( "Passed: keccak_p1600" ));
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -183,7 +341,8 @@ main( int     argc,
   test_vm_minimal_exec_instr_ctx( instr_ctx, runtime, bank, txn_out );
 
   /* Activate feature-gated syscalls */
-  FD_FEATURE_SET_ACTIVE( &bank->f.features, enable_sha512_syscall,  0UL );
+  FD_FEATURE_SET_ACTIVE( &bank->f.features, enable_sha512_syscall,       0UL );
+  FD_FEATURE_SET_ACTIVE( &bank->f.features, enable_keccak_p1600_syscall, 0UL );
 
   int vm_ok = !!fd_vm_init(
       vm, instr_ctx, FD_VM_HEAP_DEFAULT, FD_VM_COMPUTE_UNIT_LIMIT,
@@ -237,6 +396,9 @@ main( int     argc,
     FD_LOG_NOTICE(( "--- Testing %s ---", specs[i].name ));
     test_hash_all( vm, &specs[i] );
   }
+
+  FD_LOG_NOTICE(( "--- Testing keccak_p1600 ---" ));
+  test_keccak_p1600( vm );
 
   fd_vm_delete    ( fd_vm_leave    ( vm  ) );
   fd_sha256_delete( fd_sha256_leave( sha ) );

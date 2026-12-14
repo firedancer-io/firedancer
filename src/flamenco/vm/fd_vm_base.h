@@ -239,6 +239,16 @@ FD_PROTOTYPES_END
 
 #define FD_VM_SHA256_MAX_SLICES                         (           20000UL)
 
+/* FD_VM_KECCAK_P1600_BASE_COST is the base number of compute units
+   consumed to call sol_keccak_p1600 */
+
+#define FD_VM_KECCAK_P1600_BASE_COST                    (              10UL)
+
+/* FD_VM_KECCAK_P1600_ROUND_COST is the incremental number of units
+   consumed by sol_keccak_p1600 (based on rounds) */
+
+#define FD_VM_KECCAK_P1600_ROUND_COST                   (               5UL)
+
 /* FD_VM_MAX_CALL_DEPTH is the maximum SBF to BPF call depth */
 
 #define FD_VM_MAX_CALL_DEPTH                            (              64UL)
@@ -671,7 +681,8 @@ fd_vm_syscall_set( ulong                 slot,
     set = FD_SBPF_SYSCALL_BASE | FD_SBPF_SYSCALL_NODEPLOY
         | fd_uint_if( FD_FEATURE_ACTIVE( slot, features, enable_sha512_syscall          ), FD_SBPF_SYSCALL_SHA512,          0U )
         | fd_uint_if( FD_FEATURE_ACTIVE( slot, features, enable_big_mod_exp_syscall     ), FD_SBPF_SYSCALL_BIG_MOD_EXP,     0U )
-        | fd_uint_if( FD_FEATURE_ACTIVE( slot, features, enable_sol_multi3              ), FD_SBPF_SYSCALL_MULTI3,          0U );
+        | fd_uint_if( FD_FEATURE_ACTIVE( slot, features, enable_sol_multi3              ), FD_SBPF_SYSCALL_MULTI3,          0U )
+        | fd_uint_if( FD_FEATURE_ACTIVE( slot, features, enable_keccak_p1600_syscall    ), FD_SBPF_SYSCALL_KECCAK_P1600,    0U );
   }
   if( is_deploy ) set &= ~FD_SBPF_SYSCALL_NODEPLOY;
   return set;
