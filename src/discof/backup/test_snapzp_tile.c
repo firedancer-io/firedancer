@@ -30,6 +30,7 @@ tile_new( ulong kind_id ) {
   ctx->file_off    = &file_off;
   ctx->appendvec_slot_ticket = &appendvec_slot_ticket;
   ctx->snap_fd_cnt = 1UL;
+  FD_TEST( fd_metrics_histf_new_ns( ctx->metrics.disk_write_hist, FD_MHIST_EDGES_NS( SNAPZP, DISK_WRITE_DURATION_NANOS ) ) );
   return ctx;
 }
 
@@ -309,6 +310,17 @@ check_handlers( void ) {
   FD_TEST( 0==munmap( snapmk_buf, 4096UL ) );
 }
 
+static void
+check_write_metrics( fd_snapzp_t const * ctx,
+                     ulong               bytes,
+                     ulong               calls ) {
+  fd_histf_t const * hist = ctx->metrics.disk_write_hist;
+  ulong samples = 0UL;
+  for( ulong i=0UL; i<FD_HISTF_BUCKET_CNT; i++ ) samples += fd_histf_cnt( hist, i );
+  FD_TEST( ctx->metrics.bytes_written==bytes && samples==calls );
+  FD_TEST( ctx->metrics.io_blocked_ticks && ctx->metrics.io_blocked_ticks==fd_histf_sum( hist ) );
+}
+
 /* The control link can interrupt a backlog on the work link. */
 static void
 check_cancel( int disk_full ) {
@@ -336,7 +348,8 @@ check_cancel( int disk_full ) {
     ctx->snap_fd = full;
     FD_TEST( !returnable_frag( ctx, 0UL, 0UL, 0UL, 0UL, 0UL, flush, 0UL, 0UL, stem ) );
     FD_TEST( seq==1UL && fd_frag_meta_ctl_orig( meta[0].ctl )==FD_BACKUP_ORIG_ERROR );
-    FD_TEST( meta[0].sig==FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE && !ctx->metrics.bytes_written );
+    FD_TEST( meta[0].sig==FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE );
+    check_write_metrics( ctx, 0UL, 1UL );
     FD_TEST( !close( full ) );
     ctx->snap_fd = snap_fd;
     ctx->raw_buf.size = FD_TAR_BLOCK_SZ;
@@ -358,7 +371,8 @@ check_cancel( int disk_full ) {
   ctx->raw_buf.size = FD_TAR_BLOCK_SZ;
   FD_TEST( !returnable_frag( ctx, 0UL, 1UL, 0UL, 0UL, 0UL, flush, 0UL, 0UL, stem ) );
   FD_TEST( seq==replies+2UL && fd_frag_meta_ctl_orig( meta[replies+1UL].ctl )==FD_BACKUP_ORIG_FLUSH );
-  FD_TEST( ctx->metrics.bytes_written && !ctx->error );
+  FD_TEST( !ctx->error );
+  check_write_metrics( ctx, file_off-off, disk_full ? 2UL : 1UL );
   fd_backup_done_msg_t totals __attribute__((aligned(FD_CHUNK_ALIGN)));
   ctx->reply.mem = &totals;
   ulong done = fd_frag_meta_ctl( FD_BACKUP_ORIG_DONE, 0, 1, 0 );
@@ -384,6 +398,7 @@ check_short_write( void ) {
   FD_TEST( !setrlimit( RLIMIT_FSIZE, &old ) );
   FD_TEST( ctx->error==FD_BACKUP_ERR_SHORT_WRITE );
   FD_TEST( lseek( snap_fd, 0L, SEEK_END )==(long)cut.rlim_cur );
+  check_write_metrics( ctx, 2048UL, 1UL );
   FD_TEST( 0==munmap( ctx, fd_ulong_align_up( sizeof(fd_snapzp_t), 4096UL ) ) );
 }
 

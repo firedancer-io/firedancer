@@ -512,8 +512,13 @@ zip_flush( fd_snapzp_t * ctx ) {
   FD_TEST( fd_ulong_is_aligned( comp_asz, 4096UL ) );
   t0 = fd_tickcount();
   long write_sz = pwrite( ctx->snap_fd, comp_head, comp_asz, (long)off );
+  int err = errno;
+  t1 = fd_tickcount();
+  ctx->metrics.bytes_written    += (ulong)fd_long_max( write_sz, 0L );
+  ctx->metrics.io_blocked_ticks += (ulong)( t1-t0 );
+  fd_histf_sample( ctx->metrics.disk_write_hist, (ulong)( t1-t0 ) );
+
   if( FD_UNLIKELY( write_sz!=(long)comp_asz ) ) {
-    int err = errno;
     char name[ FD_SNAP_NAME_MAX ];
     fd_snap_pool_partial_name( name, ctx->snap_idx );
     if( write_sz<0L ) {
@@ -525,10 +530,6 @@ zip_flush( fd_snapzp_t * ctx ) {
     }
     return 0;
   }
-  t1 = fd_tickcount();
-  ctx->metrics.bytes_written    += comp_asz;
-  ctx->metrics.io_blocked_ticks += (ulong)( t1-t0 );
-  fd_histf_sample( ctx->metrics.disk_write_hist, (ulong)( t1-t0 ) );
   return 1;
 }
 
