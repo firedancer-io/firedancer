@@ -310,6 +310,43 @@ check_handlers( void ) {
   FD_TEST( 0==munmap( snapmk_buf, 4096UL ) );
 }
 
+/* Both compressors must drain queued work before the next START. */
+static void
+check_cancel( void ) {
+  fd_snapzp_t * ctx  = tile_new( 0UL );
+  fd_snapzp_t * peer = tile_new( 1UL );
+  appendvec_slot_ticket = 10UL;
+  msg_start( ctx, &(fd_backup_start_msg_t){ .slot = 10UL, .slot_lo = 0UL } );
+  msg_start( peer, &(fd_backup_start_msg_t){ .slot = 10UL } );
+  ctx->snap_fd  = snap_fd;
+  peer->snap_fd = snap_fd;
+  fd_backup_fail( ctx->stats, ECANCELED );
+
+  ulong off = file_off;
+  peer->raw_buf.size = FD_TAR_BLOCK_SZ;
+  ulong ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_FLUSH, 0, 0, 0 );
+  FD_TEST( !returnable_frag( peer, 0UL, 0UL, 0UL, 0UL, 0UL, ctl, 0UL, 0UL, NULL ) );
+  FD_TEST( peer->raw_buf.size==FD_TAR_BLOCK_SZ );
+  FD_TEST( !zip_flush( peer ) );
+  FD_TEST( file_off==off && !peer->metrics.bytes_written );
+  FD_TEST( fd_backup_error( stats )==ECANCELED );
+
+  ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_FAIL, 0, 1, 0 );
+  FD_TEST( !returnable_frag( ctx,  0UL, 0UL, 0UL, 0UL, 0UL, ctl, 0UL, 0UL, NULL ) );
+  FD_TEST( !returnable_frag( peer, 0UL, 0UL, 0UL, 0UL, 0UL, ctl, 0UL, 0UL, NULL ) );
+  FD_TEST( ctx->snap_fd==-1 && peer->snap_fd==-1 );
+  FD_TEST( fd_backup_error( stats )==ECANCELED );
+
+  fd_backup_reset( stats );
+  msg_start( ctx, &(fd_backup_start_msg_t){ .slot = 20UL } );
+  ctx->snap_fd = snap_fd;
+  ctx->raw_buf.size = FD_TAR_BLOCK_SZ;
+  FD_TEST( zip_flush( ctx ) );
+  FD_TEST( ctx->metrics.bytes_written && !fd_backup_error( stats ) );
+  FD_TEST( 0==munmap( peer, fd_ulong_align_up( sizeof(fd_snapzp_t), 4096UL ) ) );
+  FD_TEST( 0==munmap( ctx, fd_ulong_align_up( sizeof(fd_snapzp_t), 4096UL ) ) );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -328,6 +365,7 @@ main( int     argc,
   check_names( 100UL, 98UL, incr, 5UL );
 
   check_handlers();
+  check_cancel();
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

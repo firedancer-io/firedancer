@@ -109,14 +109,12 @@ struct fd_snapmk_msg_started {
 
 typedef struct fd_snapmk_msg_started fd_snapmk_msg_started_t;
 
-/* fd_snapmk_msg_failed_t signals that snapshot production failed.
-   Currently, there is only one failure reason: too many accounts
-   changed since the full snapshot to fit in the incremental snap. */
+/* The first error reported by the snapshot production pipeline. */
 
 struct fd_snapmk_msg_failed {
   ulong slot;
   ulong base_slot; /* ULONG_MAX if full snapshot */
-  uint  reserved;
+  int   err;       /* errno or FD_BACKUP_ERR_* */
 };
 
 typedef struct fd_snapmk_msg_failed fd_snapmk_msg_failed_t;

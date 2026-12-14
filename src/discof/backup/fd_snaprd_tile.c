@@ -3,6 +3,7 @@
    This tile is typically either sleeping or doing iowait. */
 
 #include "fd_backup.h"
+#include "fd_backup_shmem.h"
 #include "../../disco/metrics/fd_metrics.h"
 #include "../../disco/topo/fd_topo.h"
 #include "../../flamenco/accdb/fd_accdb.h"
@@ -37,6 +38,7 @@ struct fd_snaprd {
   ulong idle_cnt;
 
   fd_accdb_shmem_t const * accdb;
+  fd_backup_stats_t *      stats;
 
   /* these are valid while reading a snapshot of accdb partition bounds */
   struct {
@@ -146,6 +148,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ulong snapmk_tile_id = fd_topo_find_tile( topo, "snapmk", 0UL );
   FD_CHECK_ERR( snapmk_tile_id!=ULONG_MAX, "missing snapmk tile" );
   fd_topo_tile_t const * snapmk_tile = &topo->tiles[ snapmk_tile_id ];
+  ctx->stats = fd_backup_stats( fd_topo_obj_laddr( topo, snapmk_tile->snapmk.visited_set_obj_id ) );
 
   ulong snapmk_in_idx = fd_topo_find_tile_in_link( topo, snapmk_tile, "snaprd_out", out_link->kind_id );
   FD_CHECK_ERR( snapmk_in_idx!=ULONG_MAX, "missing snapmk input link for snaprd_out" );
@@ -271,6 +274,18 @@ after_credit( fd_snaprd_t *       ctx,
               fd_stem_context_t * stem,
               int *               opt_poll_in,
               int *               charge_busy ) {
+  if( ctx->state==SNAPRD_STATE_IDLE || ctx->state==SNAPRD_STATE_DONE ) return;
+
+  /* End the stream even when cancellation races the first read. */
+  if( FD_UNLIKELY( fd_backup_error( ctx->stats ) ) ) {
+    ulong ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_DISK_FRAG, 0, 1, 0 );
+    fd_stem_publish( stem, 0UL, 0UL, ctx->out.chunk, 0UL, ctl, 0UL, 0UL );
+    ctx->state = SNAPRD_STATE_DONE;
+    *charge_busy = 1;
+    *opt_poll_in = 0;
+    return;
+  }
+
   if( FD_UNLIKELY( ctx->state==SNAPRD_STATE_CAPTURE ) ) {
     *charge_busy = 1;
     if( FD_UNLIKELY( !backup_disk_capture( ctx ) ) ) return;

@@ -398,14 +398,16 @@ sort_recs( fd_snapzp_t * ctx ) {
 /* zip_flush sorts buffered accounts by (owner, data_len), compresses
    the frame, and writes it with direct I/O.  Both buffers are sized
    COMP_BUF_SZ so comp_buf1 holds the sorted accounts and raw_buf1
-   receives the compressed frame without a third 32 MiB buffer. */
+   receives the compressed frame without a third 32 MiB buffer.
+   Returns zero if the job failed. */
 
-static void
+static int
 zip_flush( fd_snapzp_t * ctx ) {
+  if( FD_UNLIKELY( fd_backup_error( ctx->stats ) ) ) return 0;
   FD_CHECK_CRIT( !ctx->disk.active, "attempted to flush with active defrag op" );
 
   /* Nothing buffered */
-  if( FD_UNLIKELY( !ctx->raw_buf.size ) ) return;
+  if( FD_UNLIKELY( !ctx->raw_buf.size ) ) return 1;
 
   /* Align input frame by 512 bytes (TAR file format) */
   ulong content_usz = ctx->raw_buf.size;
@@ -516,7 +518,8 @@ zip_flush( fd_snapzp_t * ctx ) {
     ctx->snapshot_zstd_padding_sz += pad_sz;
   }
 
-  /* Allocate file range to write into */
+  /* Another tile may have failed while we compressed the frame. */
+  if( FD_UNLIKELY( fd_backup_error( ctx->stats ) ) ) return 0;
   ulong off = __atomic_fetch_add( ctx->file_off, comp_asz, __ATOMIC_RELAXED );
   FD_TEST( fd_ulong_is_aligned( off,      4096UL ) );
   FD_TEST( fd_ulong_is_aligned( comp_asz, 4096UL ) );
@@ -529,6 +532,7 @@ zip_flush( fd_snapzp_t * ctx ) {
   ctx->metrics.bytes_written    += comp_asz;
   ctx->metrics.io_blocked_ticks += (ulong)( t1-t0 );
   fd_histf_sample( ctx->metrics.disk_write_hist, (ulong)( t1-t0 ) );
+  return 1;
 }
 
 /* accmeta_await_evict waits until the account data belonging to the
@@ -554,6 +558,7 @@ accmeta_await_evict( fd_snapzp_t * ctx,
     FD_VOLATILE( *idx->epoch_slot ) = ULONG_MAX;
 
     if( FD_LIKELY( done ) ) break;
+    if( FD_UNLIKELY( fd_backup_error( ctx->stats ) ) ) return;
     FD_SPIN_PAUSE(); /* FIXME yield to OS instead? */
   }
 
@@ -597,7 +602,7 @@ msg_acc_cache( fd_snapzp_t *                 ctx,
     if( FD_UNLIKELY( err==FD_BACKUP_CACHE_ERR_SPACE ) ) {
       FD_COMPILER_MFENCE();
       FD_VOLATILE( *idx->epoch_slot ) = ULONG_MAX;
-      zip_flush( ctx );
+      if( FD_UNLIKELY( !zip_flush( ctx ) ) ) return;
       FD_COMPILER_MFENCE();
       FD_VOLATILE( *idx->epoch_slot ) = FD_VOLATILE_CONST( *idx->epoch );
       FD_HW_MFENCE();
@@ -638,7 +643,7 @@ msg_acc_delta( fd_snapzp_t *                 ctx,
   FD_STATIC_ASSERT( sizeof(snap_acc_hdr_t)+FD_RUNTIME_ACC_SZ_MAX<=RAW_BUF_SZ, raw_buf_too_small );
 
   for( ulong i=0UL; i<(ulong)batch->cnt; i++ ) {
-    if( FD_UNLIKELY( ctx->raw_buf.size + rec_max > RAW_BUF_SZ ) ) zip_flush( ctx );
+    if( FD_UNLIKELY( ctx->raw_buf.size + rec_max > RAW_BUF_SZ && !zip_flush( ctx ) ) ) return;
 
     ulong            start = ctx->raw_buf.size;
     snap_acc_hdr_t * hdr   = (snap_acc_hdr_t *)( ctx->raw + start );
@@ -706,10 +711,9 @@ accmeta_disk( fd_snapzp_t *       ctx,
    The account data fragment size is in tspub.
 
    msg_acc_disk_start is a helper function that starts a disk account
-   defrag operation.  Returns the number of bytes consumed (always the
-   frag data size). */
+   defrag operation.  Returns zero if the job failed. */
 
-static ulong
+static int
 msg_acc_disk_start( fd_snapzp_t *                ctx,
                     fd_backup_disk_msg_t const * frag ) {
   FD_CHECK_CRIT( ctx->snap_fd>=0, "invalid snapshot file descriptor" );
@@ -719,9 +723,7 @@ msg_acc_disk_start( fd_snapzp_t *                ctx,
   ulong rec_sz   = sizeof(snap_acc_hdr_t) + fd_ulong_align_up( data_len, 8UL );
   FD_CHECK_CRIT( rec_sz<=RAW_BUF_SZ, "oversize snapshot account record" );
   FD_CHECK_CRIT( frag->snap_sz==rec_sz, "disk account snapshot size mismatch" );
-  if( FD_UNLIKELY( ctx->raw_buf.size + rec_sz > RAW_BUF_SZ ) ) {
-    zip_flush( ctx );
-  }
+  if( FD_UNLIKELY( ctx->raw_buf.size + rec_sz > RAW_BUF_SZ && !zip_flush( ctx ) ) ) return 0;
 
   memset( &ctx->disk, 0, sizeof(ctx->disk) );
   ctx->disk.active  = 1;
@@ -745,7 +747,7 @@ msg_acc_disk_start( fd_snapzp_t *                ctx,
   ctx->raw_buf.size += sizeof(snap_acc_hdr_t);
   ctx->disk.data_rem = data_len;
   ctx->disk.data_pad = fd_ulong_align_up( data_len, 8UL ) - data_len;
-  return (ulong)frag->data_sz;
+  return 1;
 }
 
 static void
@@ -767,10 +769,10 @@ msg_acc_disk( fd_snapzp_t * ctx,
     FD_CHECK_CRIT( chunk>=ctx->snapmk_zp_chunk0 && chunk<=ctx->snapmk_zp_wmark && sz==sizeof(fd_backup_disk_msg_t),
                    "input frag bounds check failed: fd_backup_disk_msg_t(som=1)" );
     fd_backup_disk_msg_t const * frag = fd_chunk_to_laddr_const( ctx->snapmk_zp_mem, chunk );
-    frag_sz = msg_acc_disk_start( ctx, frag );
-    if( FD_UNLIKELY( tspub!=frag_sz ) ) {
-      FD_LOG_CRIT(( "invalid accdb disk frag stream: size mismatch (%lu != %lu)", tspub, frag_sz ));
+    if( FD_UNLIKELY( frag_sz!=frag->data_sz ) ) {
+      FD_LOG_CRIT(( "invalid accdb disk frag stream: size mismatch (%lu != %u)", frag_sz, frag->data_sz ));
     }
+    if( FD_UNLIKELY( !msg_acc_disk_start( ctx, frag ) ) ) return;
   } else {
     FD_CHECK_CRIT( !sz, "invalid accdb disk frag stream: non-SOM frag must not have a descriptor" );
   }
@@ -870,9 +872,7 @@ msg_acc_disk_batch( fd_snapzp_t *                      ctx,
     ulong rec_sz   = sizeof(snap_acc_hdr_t) + fd_ulong_align_up( data_len, 8UL );
     ulong data_pad = fd_ulong_align_up( data_len, 8UL ) - data_len;
     FD_CHECK_CRIT( rec_sz<=RAW_BUF_SZ, "oversize snapshot account record" );
-    if( FD_UNLIKELY( ctx->raw_buf.size + rec_sz > RAW_BUF_SZ ) ) {
-      zip_flush( ctx );
-    }
+    if( FD_UNLIKELY( ctx->raw_buf.size + rec_sz > RAW_BUF_SZ && !zip_flush( ctx ) ) ) return;
 
     ulong start = ctx->raw_buf.size;
     snap_acc_hdr_t * hdr = (snap_acc_hdr_t *)( ctx->raw + start );
@@ -901,8 +901,7 @@ msg_acc_disk_batch( fd_snapzp_t *                      ctx,
   }
 }
 
-/* msg_done is called on all snapzp tiles once all account data has been
-   compressed.  This causes snapzp to enter sleep state. */
+/* Release the file on success or failure.  START resets the buffers. */
 
 static void
 msg_done( fd_snapzp_t * ctx ) {
@@ -927,6 +926,9 @@ returnable_frag( fd_snapzp_t *       ctx,
   ctx->idle_cnt = 0UL;
   ulong orig = fd_frag_meta_ctl_orig( ctl );
 
+  /* Discard queued work until snapmk sends the reset. */
+  if( FD_UNLIKELY( fd_backup_error( ctx->stats ) && orig!=FD_BACKUP_ORIG_FAIL ) ) return 0;
+
 # define MSG_TRANSLATE( msg_type ) __extension__({ \
     FD_CHECK_CRIT( chunk >= ctx->snapmk_zp_chunk0 && chunk <= ctx->snapmk_zp_wmark && sz==sizeof(msg_type), "input frag bounds check failed: " #msg_type ); \
     (msg_type const *)fd_chunk_to_laddr_const( ctx->snapmk_zp_mem, chunk ); \
@@ -949,7 +951,7 @@ returnable_frag( fd_snapzp_t *       ctx,
     msg_acc_disk_batch( ctx, MSG_TRANSLATE( fd_backup_disk_batch_msg_t ), sig );
     break;
   case FD_BACKUP_ORIG_FLUSH:
-    zip_flush( ctx );
+    if( FD_UNLIKELY( !zip_flush( ctx ) ) ) break;
     fd_backup_worker_stats_t * stats = &ctx->stats->worker[ ctx->kind_id ];
     __atomic_store_n( &stats->account_cnt,         ctx->snapshot_account_cnt,        __ATOMIC_RELAXED );
     __atomic_store_n( &stats->account_sz,          ctx->snapshot_account_sz,         __ATOMIC_RELAXED );
@@ -963,6 +965,7 @@ returnable_frag( fd_snapzp_t *       ctx,
     __atomic_store_n( &stats->io_blocked_ticks,    ctx->metrics.io_blocked_ticks-ctx->snapshot_io_blocked_ticks0, __ATOMIC_RELAXED );
     __atomic_store_n( &stats->uncompressed_sz,     ctx->snapshot_uncompressed_sz,    __ATOMIC_RELEASE );
     break;
+  case FD_BACKUP_ORIG_FAIL:
   case FD_BACKUP_ORIG_DONE:
     msg_done( ctx );
     break;

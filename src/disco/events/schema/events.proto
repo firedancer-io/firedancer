@@ -397,6 +397,7 @@ enum SnapshotCreatedResult {
   SNAPSHOT_CREATED_RESULT_UNSPECIFIED = 0;
   SNAPSHOT_CREATED_RESULT_SUCCESS = 1;  // The snapshot was produced and published to the local snapshot directory.
   SNAPSHOT_CREATED_RESULT_TOO_MANY_INCREMENTAL_ACCOUNTS = 2;  // The incremental snapshot could not be produced because more accounts changed than snapshots.max_incremental_snapshot_accounts permits.
+  SNAPSHOT_CREATED_RESULT_CANCELLED = 3;  // The snapshot producer cancelled the current job.
 }
 
 // Zstandard compression strategy.
@@ -8583,6 +8584,14 @@ message MetricsEventRegimeDurationNanos {
   uint64 backpressure_sleeping = 10;
 }
 
+// Snapshot creation jobs that failed, by snapshot type
+message MetricsSnapmkSnapshotFailed {
+  // Full snapshot
+  uint64 full = 1;
+  // Incremental snapshot
+  uint64 incremental = 2;
+}
+
 // Duration of one write to the snapshot file
 message MetricsSnapmkDiskWriteDurationNanos {
   // [0, 10000) nanos
@@ -13842,6 +13851,8 @@ message MetricsSnapmk {
   uint64 disk_allocated_bytes = 40;
   // Duration of one write to the snapshot file
   MetricsSnapmkDiskWriteDurationNanos disk_write_duration_nanos = 41;
+  // Snapshot creation jobs that failed, by snapshot type
+  MetricsSnapmkSnapshotFailed snapshot_failed = 42;
 }
 
 // Metrics of one snapzp tile instance, one row per sweep

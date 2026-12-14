@@ -2242,6 +2242,8 @@
 | <span class="metrics-name">snapmk_&#8203;incremental_&#8203;account_&#8203;used</span> | gauge | Distinct accounts changed in rooted slots since the last full snapshot job started; saturates at IncrementalAccountCapacity |
 | <span class="metrics-name">snapmk_&#8203;incremental_&#8203;account_&#8203;capacity</span> | gauge | Maximum changed accounts that can be tracked; once reached, no incremental snapshot can be created until the next full snapshot |
 | <span class="metrics-name">snapmk_&#8203;disk_&#8203;allocated_&#8203;bytes</span> | gauge | Logical bytes allocated across managed snapshot files, including partial and retained files |
+| <span class="metrics-name">snapmk_&#8203;snapshot_&#8203;failed</span><br/>{snap_&#8203;type="<span class="metrics-enum">full</span>"} | counter | Snapshot creation jobs that failed, by snapshot type (Full snapshot) |
+| <span class="metrics-name">snapmk_&#8203;snapshot_&#8203;failed</span><br/>{snap_&#8203;type="<span class="metrics-enum">incremental</span>"} | counter | Snapshot creation jobs that failed, by snapshot type (Incremental snapshot) |
 
 </div>
 

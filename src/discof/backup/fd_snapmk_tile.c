@@ -38,7 +38,12 @@
    must not only backpressure on slow snapmk but slow snapzps too.
 
    The snapmk tile achieves this by tracking the snapzp job -> snaprd
-   frag seq in rd_shadow. */
+   frag seq in rd_shadow.
+
+   On error all tiles discard queued work.  If snaprd is
+   active, snapmk drains its link through the end marker.  It then
+   waits for every snapzp to acknowledge FAIL before truncating the
+   file and releasing the snapshot to accdb and replay. */
 
 #define _GNU_SOURCE
 #define ZSTD_STATIC_LINKING_ONLY
@@ -268,6 +273,7 @@ struct fd_snapmk {
   struct {
     ulong      snapshots_started[ FD_METRICS_ENUM_SNAP_TYPE_CNT ];
     ulong      snapshots_finished[ FD_METRICS_ENUM_SNAP_TYPE_CNT ];
+    ulong      snapshots_failed[ FD_METRICS_ENUM_SNAP_TYPE_CNT ];
     ulong      last_snapshot_slot_started_full;
     ulong      last_snapshot_slot_started_incremental;
     ulong      last_snapshot_slot_finished_full;
@@ -784,6 +790,19 @@ snapmk_eof_marker( fd_snapmk_t * ctx ) {
   zip_flush( ctx, ZSTD_e_end );
 }
 
+static void
+snapmk_unlock( fd_snapmk_t * ctx ) {
+  struct flock lock = {
+    .l_type   = F_UNLCK,
+    .l_whence = SEEK_SET
+  };
+  if( FD_UNLIKELY( fcntl( ctx->snap_fd, F_SETLK, &lock ) ) ) {
+    FD_LOG_ERR(( "fcntl(F_UNLCK, %s) failed: %i-%s",
+                 ctx->pool[ ctx->snap_idx ].name, errno, fd_io_strerror( errno ) ));
+  }
+  ctx->snap_fd = -1;
+}
+
 /* snapmk_done_rename renames the "partial" snapshot file to a proper
    "snapshot-*.tar.zst" or "incremental-snapshot-*-*.tar.zst" file. */
 
@@ -797,14 +816,7 @@ snapmk_done_rename( fd_snapmk_t * ctx ) {
   ctx->pool_sz[ ctx->snap_idx ] = ctx->final_sz;
 
   fd_backup_inode_t * inode = &ctx->pool[ ctx->snap_idx ];
-  struct flock lock = {
-    .l_type   = F_UNLCK,
-    .l_whence = SEEK_SET
-  };
-  if( FD_UNLIKELY( fcntl( ctx->snap_fd, F_SETLK, &lock ) ) ) {
-    FD_LOG_ERR(( "fcntl(F_UNLCK, %s) failed: %i-%s",
-                 inode->name, errno, fd_io_strerror( errno ) ));
-  }
+  snapmk_unlock( ctx );
   if( FD_UNLIKELY( syscall( SYS_renameat2, ctx->snap_dir_fd, inode->name,
                            ctx->snap_dir_fd, ctx->final_name, 0U ) ) ) {
     FD_LOG_ERR(( "renameat2(%s, %s) failed: %s", inode->name, ctx->final_name, fd_io_strerror( errno ) ));
@@ -824,8 +836,6 @@ snapmk_done_rename( fd_snapmk_t * ctx ) {
     ctx->metrics.snapshots_finished[ FD_METRICS_ENUM_SNAP_TYPE_V_FULL_IDX ]++;
   }
 
-  ctx->snap_fd = -1;
-
   ctx->end_time = fd_log_wallclock();
   FD_LOG_INFO(( "%s snapshot created in %.3f seconds (%s/%s, %.3f GB)",
                 ctx->incremental ? "incremental" : "full",
@@ -834,6 +844,26 @@ snapmk_done_rename( fd_snapmk_t * ctx ) {
                 (double)file_sz/1e9 ));
 
   ctx->state = SNAPMK_STATE_DONE;
+}
+
+/* Release the partial file after all workers have stopped. */
+
+static void
+snapmk_discard( fd_snapmk_t * ctx ) {
+  fd_backup_inode_t * inode = &ctx->pool[ ctx->snap_idx ];
+  if( FD_UNLIKELY( ftruncate( ctx->snap_fd, 0L ) ) ) {
+    FD_LOG_WARNING(( "ftruncate(%s) failed: %i-%s", inode->name, errno, fd_io_strerror( errno ) ));
+  } else {
+    ctx->pool_sz[ ctx->snap_idx ] = 0UL;
+  }
+  snapmk_unlock( ctx );
+}
+
+/* Map the pipeline error to the result reported in telemetry. */
+static int
+snapmk_fail_result( int err ) {
+  if( err==FD_BACKUP_ERR_TOO_MANY_ACCOUNTS ) return FD_EVENT_SNAPSHOT_CREATED_RESULT_TOO_MANY_INCREMENTAL_ACCOUNTS;
+  return FD_EVENT_SNAPSHOT_CREATED_RESULT_CANCELLED;
 }
 
 /* snapshot_sync_transition requests accdb to advance the snapshot sync
@@ -943,6 +973,16 @@ barrier_install( fd_snapmk_t *             ctx,
   for( ulong i=0UL; i<zp_cnt; i++ ) {
     ctx->zp_barrier[ i ] = stem->seqs[ i ]; /* FLUSH barrier */
   }
+}
+
+/* Drain outstanding work, then send FAIL on each compressor link.
+   The second barrier waits for every compressor to consume FAIL. */
+static void
+snapmk_cancel( fd_snapmk_t *             ctx,
+               fd_stem_context_t const * stem ) {
+  barrier_install( ctx, stem );
+  broadcast_prepare( ctx );
+  ctx->state = SNAPMK_STATE_FAIL;
 }
 
 /* zp_rr_next picks a snapzp tile for a new job (ULONG_MAX if none are
@@ -1067,10 +1107,12 @@ check_credit( fd_snapmk_t *       ctx,
               fd_stem_context_t * stem,
               int *               charge_busy,
               int *               is_backpressured ) {
-  (void)stem; (void)charge_busy; (void)is_backpressured;
+  (void)charge_busy;
 
   if( FD_LIKELY( ctx->state!=SNAPMK_STATE_ACCDB_DISK ) ) {
     clean_overruns( ctx );
+    if( FD_UNLIKELY( ctx->snap_idx!=UINT_MAX && ctx->state!=SNAPMK_STATE_FAIL && fd_backup_error( ctx->stats ) ) )
+      snapmk_cancel( ctx, stem );
   }
 
   if( FD_LIKELY( ctx->state!=SNAPMK_STATE_IDLE &&
@@ -1086,6 +1128,10 @@ check_credit( fd_snapmk_t *       ctx,
   /* these state send jobs to snapzp tiles */
   case SNAPMK_STATE_ACCDB_DISK:
     rd_ack( ctx, stem );
+    if( FD_UNLIKELY( fd_backup_error( ctx->stats ) ) ) {
+      *is_backpressured = 0; /* drain snaprd even without compressor credits */
+      return;
+    }
     if( FD_UNLIKELY( ctx->disk_out_idx>=0 ) ) {
       if( FD_UNLIKELY( !fd_ulong_extract_bit( ctx->zp_ready, ctx->disk_out_idx ) ) ) {
         *is_backpressured = 1;
@@ -1104,6 +1150,9 @@ check_credit( fd_snapmk_t *       ctx,
     break;
 
   /* these states broadcast */
+  case SNAPMK_STATE_FAIL:
+    if( ctx->snap_idx==UINT_MAX || *is_backpressured ) break;
+    __attribute__((fallthrough));
   case SNAPMK_STATE_ACCDB_CACHE_FLUSH:
   case SNAPMK_STATE_ACCDB_CACHE_FINISH:
   case SNAPMK_STATE_ACCDB_DISK_FLUSH:
@@ -1522,10 +1571,10 @@ after_credit( fd_snapmk_t *       ctx,
     /* all data written to snapshot, file not yet structurally clean;
        now write end-of-snapshot marker */
     *charge_busy = 1;
-    snapmk_eof_marker ( ctx );
+    snapmk_eof_marker( ctx );
+    if( FD_UNLIKELY( fd_backup_error( ctx->stats ) ) ) break;
     snapmk_done_rename( ctx );
-    broadcast_prepare ( ctx );
-    ctx->state = SNAPMK_STATE_DONE;
+    broadcast_prepare( ctx );
     break;
   case SNAPMK_STATE_DONE: {
     /* snapshot file complete; now broadcast "done" signal to all worker
@@ -1594,11 +1643,27 @@ after_credit( fd_snapmk_t *       ctx,
     break;
   }
   case SNAPMK_STATE_FAIL: {
+    if( ctx->snap_idx!=UINT_MAX ) {
+      ulong ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_FAIL, 0, 1, 0 );
+      if( !broadcast( ctx, stem, ctl, charge_busy ) ) break;
+      snapmk_discard( ctx );
+      snapshot_sync_transition( ctx, FD_ACCDB_SNAPSHOT_SYNC_RUNNING, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
+    }
+    int err = fd_backup_reset( ctx->stats );
+    if( err!=FD_BACKUP_ERR_TOO_MANY_ACCOUNTS ) {
+      FD_LOG_WARNING(( "dropped %s snapshot at slot %lu, %s: %s",
+                       ctx->incremental ? "incremental" : "full", ctx->bank->f.slot, ctx->snap_dir,
+                       fd_io_strerror( err ) ));
+    }
+    ctx->end_time = fd_log_wallclock();
+    ulong type = ctx->incremental ? FD_METRICS_ENUM_SNAP_TYPE_V_INCREMENTAL_IDX : FD_METRICS_ENUM_SNAP_TYPE_V_FULL_IDX;
+    ctx->metrics.snapshots_failed[ type ]++;
     fd_event_snapshot_created_t ev[1];
-    snapshot_event_init( ctx, FD_EVENT_SNAPSHOT_CREATED_RESULT_TOO_MANY_INCREMENTAL_ACCOUNTS, ev );
+    snapshot_event_init( ctx, snapmk_fail_result( err ), ev );
     snapmk_msg_alloc( ctx )->failed = (fd_snapmk_msg_failed_t) {
       .slot      = ctx->bank->f.slot,
-      .base_slot = ctx->base_slot
+      .base_slot = ctx->base_slot,
+      .err       = err
     };
     snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_FAILED );
     fd_event_report_snapshot_created( ev );
@@ -1772,6 +1837,14 @@ snap_start( fd_snapmk_t *                  ctx,
   }
   ulong root_generation = __atomic_load_n( &ctx->accdb_shfork[ root_fork_id.val ].generation, __ATOMIC_ACQUIRE );
 
+  if( FD_UNLIKELY( incremental ) ) {
+    ctx->metrics.snapshots_started[ FD_METRICS_ENUM_SNAP_TYPE_V_INCREMENTAL_IDX ]++;
+    ctx->metrics.last_snapshot_slot_started_incremental = ctx->bank->f.slot;
+  } else {
+    ctx->metrics.snapshots_started[ FD_METRICS_ENUM_SNAP_TYPE_V_FULL_IDX ]++;
+    ctx->metrics.last_snapshot_slot_started_full = ctx->bank->f.slot;
+  }
+
   /* wait for accdb to disable compaction */
   ulong sync_req = incremental ? FD_ACCDB_SNAPSHOT_SYNC_START_INCR
                                : FD_ACCDB_SNAPSHOT_SYNC_START_FULL;
@@ -1779,7 +1852,7 @@ snap_start( fd_snapmk_t *                  ctx,
   if( FD_UNLIKELY( sync_ack==FD_ACCDB_SNAPSHOT_SYNC_FAIL ) ) {
     FD_LOG_WARNING(( "cannot create incremental snapshot, too many accounts changed (increase [snapshots.max_incremental_snapshot_accounts])" ));
     snapshot_sync_transition( ctx, FD_ACCDB_SNAPSHOT_SYNC_FAIL, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
-    ctx->end_time = fd_log_wallclock();
+    fd_backup_fail( ctx->stats, FD_BACKUP_ERR_TOO_MANY_ACCOUNTS );
     ctx->state = SNAPMK_STATE_FAIL;
     return -1;
   }
@@ -1867,13 +1940,6 @@ snap_start( fd_snapmk_t *                  ctx,
   ctx->zp_ready           = 0UL;
   ctx->disk_out_idx       = -1;
   ctx->disk_batch_pending = 0;
-  if( FD_UNLIKELY( incremental ) ) {
-    ctx->metrics.snapshots_started[ FD_METRICS_ENUM_SNAP_TYPE_V_INCREMENTAL_IDX ]++;
-    ctx->metrics.last_snapshot_slot_started_incremental = ctx->bank->f.slot;
-  } else {
-    ctx->metrics.snapshots_started[ FD_METRICS_ENUM_SNAP_TYPE_V_FULL_IDX ]++;
-    ctx->metrics.last_snapshot_slot_started_full = ctx->bank->f.slot;
-  }
   broadcast_prepare( ctx );
 
   if( FD_UNLIKELY( incremental ) ) {
@@ -1913,6 +1979,10 @@ snaprd_frag( fd_snapmk_t *       ctx,
 
   fd_snapmk_accparse_t * parse = ctx->accparse;
   ctx->rd_seq = seq;
+  if( FD_UNLIKELY( fd_backup_error( ctx->stats ) ) ) {
+    if( fd_frag_meta_ctl_eom( ctl ) ) snapmk_cancel( ctx, stem );
+    return 0;
+  }
   if( FD_LIKELY( !parse->input_active ) ) {
     uchar const * data = fd_chunk_to_laddr_const( ctx->rd_in_mem, chunk );
     parse->data            = data;
@@ -2067,6 +2137,7 @@ metrics_write( fd_snapmk_t * ctx ) {
   FD_MGAUGE_SET    ( SNAPMK, JOB_STATE,                      ctx->state                                                     );
   FD_MCNT_ENUM_COPY( SNAPMK, SNAPSHOT_STARTED,               ctx->metrics.snapshots_started                                 );
   FD_MCNT_ENUM_COPY( SNAPMK, SNAPSHOT_FINISHED,              ctx->metrics.snapshots_finished                                );
+  FD_MCNT_ENUM_COPY( SNAPMK, SNAPSHOT_FAILED,                ctx->metrics.snapshots_failed                                  );
   FD_MGAUGE_SET    ( SNAPMK, LAST_STARTED_SLOT_FULL,         ctx->metrics.last_snapshot_slot_started_full                   );
   FD_MGAUGE_SET    ( SNAPMK, LAST_STARTED_SLOT_INCREMENTAL,  ctx->metrics.last_snapshot_slot_started_incremental            );
   FD_MGAUGE_SET    ( SNAPMK, LAST_FINISHED_SLOT_FULL,        ctx->metrics.last_snapshot_slot_finished_full                  );
