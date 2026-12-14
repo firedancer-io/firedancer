@@ -474,20 +474,17 @@ telemetry = true
     # Controls how many snapshots are allowed to be kept in the
     # snapshots directory on disk.
     #
-    # On boot, any excess snapshots are deleted, oldest snapshot slot
-    # first.  The remaining slots form a fixed pool that snapshot
-    # production then recycles.  Once the pool is full, the validator
-    # replaces the oldest snapshot whose partial name is available.
+    # On boot, the validator deletes excess snapshots, oldest first.
+    # Once a limit is reached, a new snapshot normally replaces the
+    # oldest one of the same kind.
     #
     # A minimum of 2 is recommended so one useful snapshot remains if
     # the validator crashes while another snapshot is still being
     # created.
     #
-    # Removing, renaming or replacing a managed file (including a
-    # .snapshot-xN.partial placeholder) reduces the pool until restart.
-    # The validator holds the files open, so deleting a snapshot can
-    # leave its disk space in use until the validator restarts.
-    # If all files of one kind are lost, production of that kind fails.
+    # Moving or deleting snapshots while the validator is running can
+    # interrupt snapshot production.  Deleted files may still use disk
+    # space until the validator restarts.
     #
     # If a value is 0, downloaded snapshots of that kind are loaded but
     # not saved to disk.  If both values are 0, snapshots already in
