@@ -418,6 +418,7 @@ struct fd_config {
 
     struct {
       uint  max_pending_transactions;
+      ulong max_block_size_kib;
       int   use_consumed_cus;
       char  schedule_strategy[ 16 ];
       int   schedule_strategy_enum;

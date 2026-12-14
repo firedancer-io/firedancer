@@ -253,6 +253,7 @@ typedef struct {
     ulong slot_max_allocated_data_per_block;
     ulong slot_max_data_shreds;
   } limits;
+  ulong max_shreds_per_block;       /* caps leader's slot_max_data_shreds, including the local block size limit */
   ulong bench_max_shreds_per_block; /* [development.bench], floors the leader's slot_max_data_shreds */
 
   /* If drain_execle is non-zero, then the pack tile must wait until all
@@ -1268,7 +1269,8 @@ after_frag( fd_pack_ctx_t *     ctx,
        fit in max_shred_idx given our shredding.  We fill a batch until
        the next microblock would not fit in two FEC sets, then pad out
        that batch.  Empty ticks are subtracted below. */
-    ulong shreds            = fd_ulong_max( ctx->_became_leader->limits.slot_max_data_shreds, ctx->bench_max_shreds_per_block );
+    ulong shreds            = fd_ulong_min( fd_ulong_max( ctx->_became_leader->limits.slot_max_data_shreds, ctx->bench_max_shreds_per_block ),
+                                            ctx->max_shreds_per_block );
     ulong max_microblock_sz = sizeof(fd_entry_batch_header_t) + EFFECTIVE_TXN_PER_MICROBLOCK*FD_TPU_MTU;
     ulong base_max_data     = fd_shred_batch_pack_data_max( shreds, max_microblock_sz );
     FD_TEST( base_max_data );
@@ -1547,8 +1549,13 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->auction_spacing_tick          = (long)(tick_per_ns*(double)FD_PACK_AUCTION_SPACING_NS);
   ctx->auction_interval_tick         = (long)(tick_per_ns*(double)FD_PACK_AUCTION_INTERVAL_NS);
   ctx->use_consumed_cus              = tile->pack.use_consumed_cus;
+  ctx->max_shreds_per_block          = tile->pack.max_shreds_per_block;
   ctx->bench_max_shreds_per_block    = tile->pack.bench_max_shreds_per_block;
   ctx->crank->enabled                = tile->pack.bundle.enabled;
+
+  if( tile->pack.max_block_size_bytes ) {
+    ctx->max_shreds_per_block = fd_ulong_min( ctx->max_shreds_per_block, tile->pack.max_block_size_bytes / FD_SHRED_MIN_SZ );
+  }
 
   ctx->limits.slot_max_cost                = limits_lower->max_cost_per_block;
   ctx->limits.slot_max_write_cost_per_acct = limits_lower->max_write_cost_per_acct;

@@ -1726,6 +1726,15 @@ telemetry = true
         # value is 65524.  It is not recommended to change this.
         max_pending_transactions = 65524
 
+        # Artificially limit the size of blocks produced by pack.
+        # Smaller blocks are redistributed more reliably between peers,
+        # but fit fewer transactions.
+        #
+        # Zero uses the protocol limit.  Pack will never exceed the
+        # block size protocol limit, and log a warning on startup if
+        # this value is too large.
+        max_block_size_kib = 8000
+
         # When a transaction consumes fewer CUs than it requests, the
         # execle and pack tiles work together to adjust the block limits
         # so that a different transaction can consume the unspent CUs.
