@@ -557,7 +557,7 @@ send_expected_slot( fd_snapct_tile_t *  ctx,
 }
 
 /* snapshot_pool_select picks a snapshot file to overwrite with newly
-   downloaded data.  pool[return value] gives the inode to recycle. */
+   downloaded data.  Returns UINT_MAX if all slots are retired. */
 
 static uint
 snapshot_pool_select( fd_backup_inode_t const * pool,
@@ -566,6 +566,7 @@ snapshot_pool_select( fd_backup_inode_t const * pool,
   uint  selected = UINT_MAX;
   ulong oldest   = ULONG_MAX;
   for( uint i=slot0; i<slot1; i++ ) {
+    if( FD_UNLIKELY( !pool[ i ].name[0] ) ) continue;
     if( FD_UNLIKELY( pool[ i ].full_slot==ULONG_MAX ) ) return i;
     ulong slot = pool[ i ].incr_slot==ULONG_MAX ? pool[ i ].full_slot : pool[ i ].incr_slot;
     if( slot<oldest ) {
@@ -2378,16 +2379,14 @@ privileged_init( fd_topo_t const *      topo,
       FD_LOG_ERR(( "inherited snapshot pool is larger than the expected %u slots", snap_max ));
     }
     fd_snap_pool_recover( ctx->local_out.dir_fd, tile->snapct.snapshots_path, pool, snap_max );
-    if( FD_LIKELY( snap_full_max ) ) {
-      uint full_idx = snapshot_pool_select( pool, 0U, snap_full_max );
-      FD_TEST( full_idx!=UINT_MAX );
+    uint full_idx = snapshot_pool_select( pool, 0U, snap_full_max );
+    if( FD_LIKELY( full_idx!=UINT_MAX ) ) {
       ctx->local_out.full_snapshot_fd = FD_SNAP_FD( full_idx );
       fd_cstr_ncpy( ctx->local_out.full_snapshot_name, pool[ full_idx ].name, FD_SNAP_NAME_MAX );
     }
 
-    if( FD_LIKELY( need_incr_fd ) ) {
-      uint incr_idx = snapshot_pool_select( pool, snap_full_max, snap_max );
-      FD_TEST( incr_idx!=UINT_MAX );
+    uint incr_idx = need_incr_fd ? snapshot_pool_select( pool, snap_full_max, snap_max ) : UINT_MAX;
+    if( FD_LIKELY( incr_idx!=UINT_MAX ) ) {
       ctx->local_out.incremental_snapshot_fd = FD_SNAP_FD( incr_idx );
       fd_cstr_ncpy( ctx->local_out.incremental_snapshot_name, pool[ incr_idx ].name, FD_SNAP_NAME_MAX );
     }

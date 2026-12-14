@@ -1907,6 +1907,13 @@ test_log_download_peer_churn( fd_ssping_t * ssping ) {
 
 static void
 test_keep_zero_skips_archive_writes( void ) {
+  /* An empty name marks a retired descriptor, even in a nonempty pool. */
+  fd_backup_inode_t pool[2] = {0};
+  FD_TEST( snapshot_pool_select( pool, 0U, 2U )==UINT_MAX );
+  fd_snap_pool_partial_name( pool[1].name, 1U );
+  pool[1].full_slot = ULONG_MAX;
+  FD_TEST( snapshot_pool_select( pool, 0U, 2U )==1U );
+
   fd_snap_pool_layout_t l00 = fd_snap_pool_layout( 0UL, 0UL );
   FD_TEST( l00.full_max==0UL && l00.incr_max==0UL && l00.max==0UL );
   fd_snap_pool_layout_t l01 = fd_snap_pool_layout( 0UL, 1UL );

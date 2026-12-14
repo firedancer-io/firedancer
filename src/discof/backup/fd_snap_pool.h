@@ -50,8 +50,8 @@ fd_snap_pool_partial_name( char name[ static FD_SNAP_NAME_MAX ],
 }
 
 /* Recovers directory-entry metadata for each inherited pool
-   descriptor.  The caller must ensure directory ownership is quiescent
-   for the duration of the scan. */
+   descriptor.  An empty name marks a retired slot.  The caller must
+   ensure directory ownership is quiescent for the duration of the scan. */
 
 void
 fd_snap_pool_recover( int                 snapshots_fd,

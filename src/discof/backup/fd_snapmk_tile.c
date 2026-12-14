@@ -800,13 +800,14 @@ snapmk_unlock( fd_snapmk_t * ctx ) {
   ctx->snap_fd = -1;
 }
 
-/* Check that the name still refers to the file opened at boot. */
+/* The open descriptor retains the file's bytes even if the name is lost. */
 static int
-snapmk_check_file( fd_snapmk_t const * ctx,
-                   uint                idx,
-                   int                 fd ) {
+snapmk_check_file( fd_snapmk_t * ctx,
+                   uint          idx,
+                   int           fd ) {
   struct stat file, path;
   if( FD_UNLIKELY( syscall( SYS_fstat, fd, &file ) ) ) return errno;
+  ctx->pool_sz[ idx ] = (ulong)file.st_size;
   if( FD_UNLIKELY( fstatat( ctx->snap_dir_fd, ctx->pool[ idx ].name, &path, AT_SYMLINK_NOFOLLOW ) ) ) return errno;
   return file.st_dev==path.st_dev && file.st_ino==path.st_ino ? 0 : ESTALE;
 }
@@ -818,7 +819,6 @@ snapmk_retire( fd_snapmk_t * ctx,
   FD_LOG_WARNING(( "cannot verify snapshot file %s/%s (%i-%s), skipping until restart",
                    ctx->snap_dir, ctx->pool[ idx ].name, err, err==ESTALE ? "file replaced" : fd_io_strerror( err ) ));
   ctx->pool[ idx ].name[0] = '\0';
-  ctx->pool_sz[ idx ] = 0UL;
 }
 
 /* Recheck after waiting for a lock or writing the archive. */
@@ -880,8 +880,7 @@ snapmk_done_rename( fd_snapmk_t * ctx ) {
     return;
   }
   snapmk_unlock( ctx );
-  ctx->final_sz                 = file_sz;
-  ctx->pool_sz[ ctx->snap_idx ] = file_sz;
+  ctx->final_sz = file_sz;
 
   if( FD_UNLIKELY( ctx->incremental ) ) {
     inode->full_slot = ctx->base_slot;
@@ -1399,7 +1398,7 @@ snapmk_report_file( fd_snapmk_t *       ctx,
   struct stat st;
   if( FD_UNLIKELY( 0!=syscall( SYS_fstat, FD_SNAP_FD( snap_idx ), &st ) ) ) return;
   ctx->pool_sz[ snap_idx ] = (ulong)st.st_size;
-  if( FD_UNLIKELY( inode->full_slot==ULONG_MAX ) ) return;
+  if( FD_UNLIKELY( !inode->name[0] || inode->full_slot==ULONG_MAX ) ) return;
   fd_snapmk_msg_found_t * msg = &snapmk_msg_alloc( ctx )->found;
   *msg = (fd_snapmk_msg_found_t) {
     .slot         = inode->incr_slot!=ULONG_MAX ? inode->incr_slot : inode->full_slot,
