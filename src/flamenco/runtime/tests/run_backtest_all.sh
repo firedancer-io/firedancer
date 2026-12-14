@@ -24,3 +24,4 @@ src/flamenco/runtime/tests/run_ledger_backtest.sh -l mainnet-481322000-481322240
 # src/flamenco/runtime/tests/run_ledger_backtest.sh -l raise-cpi-nesting-limit-to-8-121e1be0 -g -m 3000 -e 340
 # src/flamenco/runtime/tests/run_ledger_backtest.sh -l increase-tx-v1-account-lock-limit-96-ea633176 -m 2000000 -e 2117
 src/flamenco/runtime/tests/run_ledger_backtest.sh -l raise-block-limit-200ms-0373c8d0 -m 2000000 -e 1870
+src/flamenco/runtime/tests/run_ledger_backtest.sh -l increase-tx-v1-account-lock-limit-128-0373c8d0 -m 2000000 -e 3145

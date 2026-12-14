@@ -1591,31 +1591,40 @@ test_v1_account_lock_limit( fd_svm_mini_t * mini ) {
 
   struct {
     uchar version;
-    ulong feature;
+    ulong feature_96;
+    ulong feature_128;
     ulong cnt;
     int   err;
   } const cases[] = {
-    { FD_TXN_V1,      FD_FEATURE_DISABLED, MAX_TX_ACCOUNT_LOCKS_V0,     FD_RUNTIME_EXECUTE_SUCCESS                },
-    { FD_TXN_V1,      FD_FEATURE_DISABLED, MAX_TX_ACCOUNT_LOCKS_V0+1UL, FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
-    { FD_TXN_V1,      0UL,                 MAX_TX_ACCOUNT_LOCKS_V0+1UL, FD_RUNTIME_EXECUTE_SUCCESS                },
-    { FD_TXN_V1,      0UL,                 MAX_TX_ACCOUNT_LOCKS,         FD_RUNTIME_EXECUTE_SUCCESS                },
-    { FD_TXN_V1,      0UL,                 MAX_TX_ACCOUNT_LOCKS+1UL,     FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
-    { FD_TXN_V1,      TEST_CHILD_SLOT+1UL, MAX_TX_ACCOUNT_LOCKS_V0+1UL, FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
-    { FD_TXN_V0,      0UL,                 MAX_TX_ACCOUNT_LOCKS_V0,     FD_RUNTIME_EXECUTE_SUCCESS                },
-    { FD_TXN_V0,      0UL,                 MAX_TX_ACCOUNT_LOCKS_V0+1UL, FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
-    { FD_TXN_VLEGACY, 0UL,                 MAX_TX_ACCOUNT_LOCKS_V0+1UL, FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
+    { FD_TXN_V1,      FD_FEATURE_DISABLED, FD_FEATURE_DISABLED, MAX_TX_ACCOUNT_LOCKS_V0,        FD_RUNTIME_EXECUTE_SUCCESS                },
+    { FD_TXN_V1,      FD_FEATURE_DISABLED, FD_FEATURE_DISABLED, MAX_TX_ACCOUNT_LOCKS_V0+1UL,    FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
+    { FD_TXN_V1,      FD_FEATURE_DISABLED, 0UL,                 MAX_TX_ACCOUNT_LOCKS_V0,        FD_RUNTIME_EXECUTE_SUCCESS                },
+    { FD_TXN_V1,      FD_FEATURE_DISABLED, 0UL,                 MAX_TX_ACCOUNT_LOCKS_V0+1UL,    FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
+    { FD_TXN_V1,      0UL,                 FD_FEATURE_DISABLED, MAX_TX_ACCOUNT_LOCKS_V0+1UL,    FD_RUNTIME_EXECUTE_SUCCESS                },
+    { FD_TXN_V1,      0UL,                 FD_FEATURE_DISABLED, MAX_TX_ACCOUNT_LOCKS_V1_96,     FD_RUNTIME_EXECUTE_SUCCESS                },
+    { FD_TXN_V1,      0UL,                 FD_FEATURE_DISABLED, MAX_TX_ACCOUNT_LOCKS_V1_96+1UL, FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
+    { FD_TXN_V1,      0UL,                 TEST_CHILD_SLOT+1UL, MAX_TX_ACCOUNT_LOCKS_V1_96+1UL, FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
+    { FD_TXN_V1,      0UL,                 0UL,                 MAX_TX_ACCOUNT_LOCKS_V1_96+1UL, FD_RUNTIME_EXECUTE_SUCCESS                },
+    { FD_TXN_V1,      0UL,                 0UL,                 MAX_TX_ACCOUNT_LOCKS,           FD_RUNTIME_EXECUTE_SUCCESS                },
+    { FD_TXN_V1,      0UL,                 0UL,                 MAX_TX_ACCOUNT_LOCKS+1UL,       FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
+    { FD_TXN_V1,      TEST_CHILD_SLOT+1UL, 0UL,                 MAX_TX_ACCOUNT_LOCKS_V0+1UL,    FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
+    { FD_TXN_V0,      0UL,                 0UL,                 MAX_TX_ACCOUNT_LOCKS_V0,        FD_RUNTIME_EXECUTE_SUCCESS                },
+    { FD_TXN_V0,      0UL,                 0UL,                 MAX_TX_ACCOUNT_LOCKS_V0+1UL,    FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
+    { FD_TXN_VLEGACY, 0UL,                 0UL,                 MAX_TX_ACCOUNT_LOCKS_V0+1UL,    FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
   };
 
   for( ulong c=0UL; c<sizeof(cases)/sizeof(cases[0]); c++ ) {
     TXN( txnp )->transaction_version = cases[c].version;
-    env->bank->f.features.increase_tx_v1_account_lock_limit_96 = cases[c].feature;
+    env->bank->f.features.increase_tx_v1_account_lock_limit_96  = cases[c].feature_96;
+    env->bank->f.features.increase_tx_v1_account_lock_limit_128 = cases[c].feature_128;
     txn_out->accounts.cnt = (uchar)cases[c].cnt;
     FD_TEST( fd_executor_validate_account_locks( env->bank, &env->txn_in, txn_out )==cases[c].err );
   }
 
   /* Duplicates past the old limit are still caught */
   TXN( txnp )->transaction_version = FD_TXN_V1;
-  env->bank->f.features.increase_tx_v1_account_lock_limit_96 = 0UL;
+  env->bank->f.features.increase_tx_v1_account_lock_limit_96  = 0UL;
+  env->bank->f.features.increase_tx_v1_account_lock_limit_128 = 0UL;
   txn_out->accounts.cnt = (uchar)MAX_TX_ACCOUNT_LOCKS;
   txn_out->accounts.keys[ MAX_TX_ACCOUNT_LOCKS-1UL ] = txn_out->accounts.keys[ 0 ];
   FD_TEST( fd_executor_validate_account_locks( env->bank, &env->txn_in, txn_out )==FD_RUNTIME_TXN_ERR_ACCOUNT_LOADED_TWICE );
@@ -1715,6 +1724,108 @@ test_bundle_largest_class_limit( fd_svm_mini_t * mini ) {
   FD_LOG_NOTICE(( "test bundle largest class limit... ok" ));
 }
 
+/* txn_serialize_v1 writes a V1 transaction with one signer and key_cnt
+   writable accounts.  keys[1] is the system program.  Its only
+   instruction transfers lamports from keys[0] to the last key. */
+
+static ulong
+txn_serialize_v1( uchar *             buf,
+                  fd_pubkey_t const * keys,
+                  ulong               key_cnt,
+                  fd_hash_t const *   blockhash,
+                  ulong               lamports,
+                  ulong               sig ) {
+  uchar * p = buf;
+  *p++ = (uchar)0x81;
+  *p++ = (uchar)1;                                        /* signatures */
+  *p++ = (uchar)0;                                        /* readonly signed */
+  *p++ = (uchar)0;                                        /* readonly unsigned */
+  FD_STORE( uint, p, 0xCU );              p += 4UL;       /* config mask: CU limit, loaded data limit */
+  fd_memcpy( p, blockhash, 32UL );        p += 32UL;
+  *p++ = (uchar)1;                                        /* instructions */
+  *p++ = (uchar)key_cnt;
+  fd_memcpy( p, keys, 32UL*key_cnt );     p += 32UL*key_cnt;
+  FD_STORE( uint, p, 1000U );             p += 4UL;       /* CU limit */
+  FD_STORE( uint, p, 32768U );            p += 4UL;       /* loaded data limit */
+  *p++ = (uchar)1;                                        /* program id index */
+  *p++ = (uchar)2;                                        /* instruction accounts */
+  FD_STORE( ushort, p, (ushort)12 );      p += 2UL;       /* instruction data size */
+  *p++ = (uchar)0;
+  *p++ = (uchar)(key_cnt-1UL);
+  FD_STORE( uint,  p, (uint)FD_SYSTEM_PROGRAM_INSTR_TRANSFER ); p += 4UL;
+  FD_STORE( ulong, p, lamports );         p += 8UL;
+  fd_memset( p, 0, 64UL );
+  FD_STORE( ulong, p, sig );              p += 64UL;
+  return (ulong)(p-buf);
+}
+
+static void
+test_v1_wide_txn( fd_svm_mini_t * mini ) {
+  setup_env( env, mini );
+  env->bank->f.features.enable_tx_v1                         = 0UL;
+  env->bank->f.features.increase_tx_v1_account_lock_limit_96 = 0UL;
+
+  fd_pubkey_t system = {0};
+  fd_hash_t   blockhash;
+  fd_memset( blockhash.uc, 0xAB, FD_HASH_FOOTPRINT );
+
+  static fd_pubkey_t keys[ 123 ];
+  for( ulong i=0UL; i<123UL; i++ ) keys[ i ] = (fd_pubkey_t){ .ul[0] = 0xA000UL + i };
+  keys[ 1 ] = system;
+  create_test_account( env->mini->runtime->accdb, env->fork_id, &keys[0], 1000000000UL, 0UL, NULL, &system );
+
+  struct {
+    ulong cnt;
+    ulong feature_128;
+    int   err;
+  } const cases[] = {
+    {  96UL, FD_FEATURE_DISABLED, FD_RUNTIME_EXECUTE_SUCCESS                },
+    {  97UL, FD_FEATURE_DISABLED, FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
+    { 123UL, FD_FEATURE_DISABLED, FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
+    {  97UL, 0UL,                 FD_RUNTIME_EXECUTE_SUCCESS                },
+    { 123UL, 0UL,                 FD_RUNTIME_EXECUTE_SUCCESS                },
+  };
+
+  /* 123 is the most accounts that fit beside the transfer. */
+  ulong const lamports = 1000000UL;
+
+  static fd_txn_p_t txnp[1];
+  for( ulong c=0UL; c<sizeof(cases)/sizeof(cases[0]); c++ ) {
+    env->bank->f.features.increase_tx_v1_account_lock_limit_128 = cases[c].feature_128;
+    FD_TEST( fd_runtime_v1_account_lock_limit( env->bank )==( cases[c].feature_128==FD_FEATURE_DISABLED ? MAX_TX_ACCOUNT_LOCKS_V1_96 : MAX_TX_ACCOUNT_LOCKS ) );
+
+    fd_memset( txnp, 0, sizeof(txnp) );
+    ulong sz = txn_serialize_v1( txnp->payload, keys, cases[c].cnt, &blockhash, lamports, c+1UL );
+    FD_TEST( sz<=FD_TXN_MTU );
+    txnp->payload_sz = (ushort)sz;
+    FD_TEST( fd_txn_parse( txnp->payload, sz, TXN( txnp ), NULL ) );
+    FD_TEST( TXN( txnp )->acct_addr_cnt==cases[c].cnt );
+
+    fd_txn_out_t * txn_out = &env->txn_out[0];
+    env->txn_in.txn              = txnp;
+    env->txn_in.bundle.is_bundle = 0;
+    fd_runtime_prepare_and_execute_txn( env->runtime, env->bank, &env->txn_in, txn_out );
+    FD_TEST( txn_out->err.txn_err==cases[c].err );
+
+    /* A transaction over the limit is not committable: the leader drops
+       it and replay marks a block holding it dead. */
+    if( cases[c].err==FD_RUNTIME_EXECUTE_SUCCESS ) {
+      FD_TEST( txn_out->err.is_committable );
+      FD_TEST( txn_out->accounts.cnt==cases[c].cnt );
+      fd_runtime_commit_txn( env->runtime, env->bank, NULL, txn_out );
+    } else {
+      FD_TEST( !txn_out->err.is_committable );
+      fd_runtime_cancel_txn( env->runtime, NULL, NULL, txn_out );
+    }
+
+    /* The transfer credits the last account only if the transaction
+       committed. */
+    fd_acc_t dst = fd_accdb_read_one( env->runtime->accdb, env->fork_id, keys[ cases[c].cnt-1UL ].uc );
+    FD_TEST( dst.lamports==( cases[c].err==FD_RUNTIME_EXECUTE_SUCCESS ? lamports : 0UL ) );
+    fd_accdb_unread_one( env->runtime->accdb, &dst );
+  }
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -1728,6 +1839,7 @@ main( int     argc,
   test_cancel_bundle( mini );
   test_inactive_stake_update( mini );
   test_v1_account_lock_limit( mini );
+  test_v1_wide_txn( mini );
   test_bundle_largest_class_limit( mini );
 
   FD_LOG_NOTICE(( "pass" ));

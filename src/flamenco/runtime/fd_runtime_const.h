@@ -60,16 +60,16 @@ FD_PROTOTYPES_BEGIN
    raise_block_limit_200ms feature gates.  Clusters with a larger block
    cost limit ([development.bench]) are not supported.  A transaction
    with w writable accounts costs at least 720+300*w CUs and carries at
-   most MAX_TX_ACCOUNT_LOCKS (96) writable accounts.  Thus W writables
-   need at least ceil(W/96) transactions:
+   most MAX_TX_ACCOUNT_LOCKS (128) writable accounts.  Thus W writables
+   need at least ceil(W/128) transactions:
 
-     300*W + 720*ceil(W/96) <= 100000000
+     300*W + 720*ceil(W/128) <= 100000000
 
-   The largest solution is 325202: 3387 full 96-account transactions
-   cost 99984240 CUs, and one more with 50 writables brings the total to
-   99999960 CUs.  A 325203rd writable would cost 100000260 CUs. */
+   The largest solution is 327196: 2556 full 128-account transactions
+   cost 99990720 CUs, and one more with 28 writables brings the total to
+   99999840 CUs.  A 327197th writable would cost 100000140 CUs. */
 
-#define FD_RUNTIME_MAX_TXN_ACC_WRITES_PER_SLOT (325202UL)
+#define FD_RUNTIME_MAX_TXN_ACC_WRITES_PER_SLOT (327196UL)
 
 /* With 100M stake accounts, ceil(100M/4096)=24415 partitions.
    Assuming uniform hashing, one partition has
@@ -82,7 +82,7 @@ FD_PROTOTYPES_BEGIN
    on the number of unique accounts that can be written to in a single
    slot.  The worst case can be defined by:
    1. Worst case number of writable accounts in a slot from worst-case
-      transactions.  This bound comes from the cost tracker: 325202.
+      transactions.  This bound comes from the cost tracker: 327196.
    2. During partitioned epoch rewards.  A reasonable upper bound is
       8192 accounts per stake partition since the odds of this happening
       are very very low.
