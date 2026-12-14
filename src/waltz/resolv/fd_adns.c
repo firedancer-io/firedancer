@@ -354,7 +354,8 @@ drain_answers( fd_adns_t * adns,
     /* FORMERR/NOTIMP from an EDNS0-unaware server: resend plain.
        Guarantee a send remains, else attempts:1 expires the request
        at the sends_left check instead of retrying. */
-    if( FD_UNLIKELY( (rcode==1 || rcode==4) && !req->no_edns ) ) {
+    if( FD_UNLIKELY( rcode==1 || rcode==4 ) ) {
+      if( req->no_edns ) continue; /* Another server may still be rejecting the original query. */
       req->no_edns        = 1;
       req->sends_left     = fd_uint_max( req->sends_left, 1U );
       req->deadline_nanos = 0L; /* due immediately */
