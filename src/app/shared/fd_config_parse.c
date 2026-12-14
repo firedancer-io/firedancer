@@ -207,6 +207,7 @@ fd_config_extract_pod( uchar *       pod,
   CFG_POP      ( bool,   tiles.bundle.tls_cert_verify                     );
 
   CFG_POP      ( uint,   tiles.pack.max_pending_transactions              );
+  CFG_POP      ( ulong,  tiles.pack.max_block_size_kib                    );
   CFG_POP      ( bool,   tiles.pack.use_consumed_cus                      );
   CFG_POP      ( cstr,   tiles.pack.schedule_strategy                     );
   CFG_POP_ARRAY( cstr,   tiles.pack.account_blocklist                     );

@@ -14,6 +14,7 @@
 #include "../../disco/net/iavf/fd_iavf.h"
 #include "../../disco/pack/fd_pack_cost.h"
 #include "../../disco/pack/fd_microblock.h"
+#include "../../disco/shred/fd_shred_batch.h"
 #include "../../ballet/shred/fd_shred.h"
 #include "../../ballet/txn/fd_txn.h"
 #include "../../discof/restore/utils/fd_ssarchive.h"
@@ -424,6 +425,13 @@ fd_config_fill( fd_config_t * config,
                                                       (config->limits.max_shreds_per_block*FD_SHRED_DATA_PAYLOAD_MAX - 65UL*sizeof(fd_entry_batch_header_t))/FD_TXN_MIN_SERIALIZED_SZ ); /* 64 ticks + one giant microblock */
   if( FD_LIKELY( !config->development.bench.max_cost_per_block && !config->development.bench.max_shreds_per_block ) ) FD_TEST( config->limits.max_txn_per_slot==FD_MAX_TXN_PER_SLOT );
 
+  ulong max_block_size_kib = config->limits.max_shreds_per_block * FD_SHRED_MIN_SZ / 1024UL;
+  if( FD_UNLIKELY( config->tiles.pack.max_block_size_kib>max_block_size_kib ) ) {
+    FD_LOG_WARNING(( "[tiles.pack.max_block_size_kib] %lu KiB exceeds the protocol limit, reducing to %lu KiB",
+                     config->tiles.pack.max_block_size_kib, max_block_size_kib ));
+    config->tiles.pack.max_block_size_kib = max_block_size_kib;
+  }
+
   if( FD_LIKELY( config->is_live_cluster) ) {
     if( FD_UNLIKELY( !config->development.sandbox ) )                            FD_LOG_ERR(( "trying to join a live cluster, but configuration disables the sandbox which is a development only feature" ));
     if( FD_UNLIKELY( config->development.no_clone ) )                            FD_LOG_ERR(( "trying to join a live cluster, but configuration disables multiprocess which is a development only feature" ));
@@ -679,6 +687,10 @@ fd_config_validate( fd_config_t const * config ) {
   CFG_HAS_NON_ZERO( tiles.dedup.signature_cache_size );
 
   CFG_HAS_NON_ZERO( tiles.pack.max_pending_transactions );
+
+  ulong min_block_size_kib = (FD_SHRED_BATCH_PACK_MIN_SHREDS * FD_SHRED_MIN_SZ + 1023UL) / 1024UL;
+  if( FD_UNLIKELY( config->tiles.pack.max_block_size_kib && config->tiles.pack.max_block_size_kib<min_block_size_kib ) )
+    FD_LOG_ERR(( "invalid [tiles.pack.max_block_size_kib]: must be 0 or at least %lu KiB", min_block_size_kib ));
 
   CFG_HAS_NON_ZERO( tiles.shred.max_pending_shred_sets );
 

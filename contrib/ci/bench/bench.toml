@@ -13,6 +13,7 @@ telemetry = false
         # A full 65k pool slows pack, and whether it fills before the
         # first slot is a race
         max_pending_transactions = 16384
+        max_block_size_kib = 0
     [tiles.rpc]
         enabled = true
     [tiles.gui]
