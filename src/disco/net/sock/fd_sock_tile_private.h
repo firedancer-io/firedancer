@@ -61,6 +61,7 @@ typedef struct fd_sock_link_rx fd_sock_link_rx_t;
 struct fd_sock_tile {
   /* RX SOCK_DGRAM sockets */
   struct pollfd pollfd[ FD_SOCK_TILE_MAX_SOCKETS ];
+  int           epoll_fd; /* Waits for RX or a stem wake in efficient mode */
   uint          sock_cnt;
   uint          lo_ifindex;
   double        tick_per_ns;
