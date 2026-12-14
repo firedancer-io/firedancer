@@ -800,24 +800,27 @@ snapmk_unlock( fd_snapmk_t * ctx ) {
   ctx->snap_fd = -1;
 }
 
-/* The open descriptor retains the file's bytes even if the name is lost. */
+/* Distinguish a confirmed mismatch from a failed stat (including ESTALE). */
+#define SNAPMK_FILE_REPLACED (-1)
+
 static int
 snapmk_check_file( fd_snapmk_t * ctx,
                    uint          idx,
                    int           fd ) {
   struct stat file, path;
   if( FD_UNLIKELY( syscall( SYS_fstat, fd, &file ) ) ) return errno;
+  /* The descriptor retains the file's bytes even if the name is lost. */
   ctx->pool_sz[ idx ] = (ulong)file.st_size;
   if( FD_UNLIKELY( fstatat( ctx->snap_dir_fd, ctx->pool[ idx ].name, &path, AT_SYMLINK_NOFOLLOW ) ) ) return errno;
-  return file.st_dev==path.st_dev && file.st_ino==path.st_ino ? 0 : ESTALE;
+  return file.st_dev==path.st_dev && file.st_ino==path.st_ino ? 0 : SNAPMK_FILE_REPLACED;
 }
 
 static void
 snapmk_retire( fd_snapmk_t * ctx,
                uint          idx,
                int           err ) {
-  FD_LOG_WARNING(( "cannot verify snapshot file %s/%s (%i-%s), skipping until restart",
-                   ctx->snap_dir, ctx->pool[ idx ].name, err, err==ESTALE ? "file replaced" : fd_io_strerror( err ) ));
+  FD_LOG_WARNING(( "cannot verify snapshot file %s/%s (%s), skipping until restart",
+                   ctx->snap_dir, ctx->pool[ idx ].name, err==SNAPMK_FILE_REPLACED ? "file replaced" : fd_io_strerror( err ) ));
   ctx->pool[ idx ].name[0] = '\0';
 }
 
@@ -827,13 +830,31 @@ snapmk_check_active( fd_snapmk_t * ctx ) {
   if( !ctx->pool[ ctx->snap_idx ].name[0] ) return 0;
   int err = snapmk_check_file( ctx, ctx->snap_idx, ctx->snap_fd );
   if( FD_LIKELY( !err ) ) return 1;
-  if( err==ENOENT || err==ESTALE ) {
+  if( err==ENOENT || err==ESTALE || err==SNAPMK_FILE_REPLACED ) {
     snapmk_retire( ctx, ctx->snap_idx, err );
     if( !ctx->error ) ctx->error = FD_BACKUP_ERR_WRITE_FAILED;
   } else {
     snapmk_file_error( ctx, "stat", err );
   }
   return 0;
+}
+
+/* Startup deletes partials and loads archives.  Keep a replacement
+   under a name that startup ignores. */
+static void
+snapmk_quarantine( fd_snapmk_t const * ctx,
+                   char const *        name ) {
+  char saved[ FD_SNAP_NAME_MAX ];
+  for( ulong i=0UL; i<2UL; i++ ) {
+    FD_TEST( fd_cstr_printf_check( saved, sizeof(saved), NULL, ".snapshot-x%u-%lu.quarantine", ctx->snap_idx, (ulong)ctx->start_time+i ) );
+    if( !syscall( SYS_renameat2, ctx->snap_dir_fd, name, ctx->snap_dir_fd, saved, RENAME_NOREPLACE ) ) {
+      FD_LOG_WARNING(( "quarantined unexpected file %s/%s as %s", ctx->snap_dir, name, saved ));
+      return;
+    }
+    if( errno!=EEXIST ) break;
+  }
+  int err = errno;
+  FD_LOG_WARNING(( "cannot quarantine %s/%s (%i-%s), check the file before restarting", ctx->snap_dir, name, err, fd_io_strerror( err ) ));
 }
 
 static int
@@ -848,7 +869,12 @@ snapmk_rename( fd_snapmk_t *       ctx,
     return 0;
   }
   fd_cstr_ncpy( inode->name, name, sizeof(inode->name) );
-  return 1;
+  int err = snapmk_check_file( ctx, ctx->snap_idx, ctx->snap_fd );
+  if( FD_LIKELY( !err ) ) return 1;
+  if( err==SNAPMK_FILE_REPLACED ) snapmk_quarantine( ctx, name );
+  snapmk_retire( ctx, ctx->snap_idx, err );
+  ctx->error = fd_snap_pool_error( err );
+  return 0;
 }
 
 static int
@@ -871,14 +897,6 @@ snapmk_done_rename( fd_snapmk_t * ctx ) {
 
   fd_backup_inode_t * inode = &ctx->pool[ ctx->snap_idx ];
   if( FD_UNLIKELY( !snapmk_rename( ctx, inode, ctx->final_name ) ) ) return;
-  /* The source may have changed between stat and rename.  Keep an
-     unverified final file out of both publication and cleanup. */
-  int err = snapmk_check_file( ctx, ctx->snap_idx, ctx->snap_fd );
-  if( FD_UNLIKELY( err ) ) {
-    snapmk_retire( ctx, ctx->snap_idx, err );
-    ctx->error = fd_snap_pool_error( err );
-    return;
-  }
   snapmk_unlock( ctx );
   ctx->final_sz = file_sz;
 
@@ -1438,7 +1456,7 @@ snap_pool_refresh( fd_snapmk_t *       ctx,
     if( !inode->name[0] ) continue;
     int err = snapmk_check_file( ctx, idx, FD_SNAP_FD( idx ) );
     if( FD_LIKELY( !err ) ) continue;
-    if( FD_UNLIKELY( err!=ENOENT && err!=ESTALE ) ) {
+    if( FD_UNLIKELY( err!=ENOENT && err!=ESTALE && err!=SNAPMK_FILE_REPLACED ) ) {
       FD_LOG_WARNING(( "cannot check snapshot file %s/%s (%i-%s)", ctx->snap_dir, inode->name, err, fd_io_strerror( err ) ));
       ctx->error = fd_snap_pool_error( err );
       break;
@@ -1771,11 +1789,11 @@ snap_pool_select( fd_snapmk_t const * ctx ) {
   return slot_idx;
 }
 
-static void
+static int
 snap_pool_recycle( fd_snapmk_t *       ctx,
                    fd_stem_context_t * stem ) {
   fd_backup_inode_t * inode = &ctx->pool[ ctx->snap_idx ];
-  if( inode->full_slot==ULONG_MAX ) return;
+  if( inode->full_slot==ULONG_MAX ) return snapmk_check_active( ctx );
 
   /* Ask consumers to unlock before waiting for the file. */
   snapmk_report_deleted( ctx, stem, ctx->snap_idx );
@@ -1792,10 +1810,11 @@ snap_pool_recycle( fd_snapmk_t *       ctx,
   FD_LOG_INFO(( "evicting old snapshot file: %s", inode->name ));
   char partial_name[ sizeof(inode->name) ];
   fd_snap_pool_partial_name( partial_name, ctx->snap_idx );
-  if( FD_UNLIKELY( !snapmk_rename( ctx, inode, partial_name ) ) ) return;
+  if( FD_UNLIKELY( !snapmk_rename( ctx, inode, partial_name ) ) ) return 0;
 
   inode->full_slot = ULONG_MAX;
   inode->incr_slot = ULONG_MAX;
+  return 1;
 }
 
 /* snap_start boots the snap production pipeline.
@@ -1890,8 +1909,7 @@ snap_start( fd_snapmk_t *                  ctx,
   atomic_store_explicit( ctx->file_off_p, 0UL, memory_order_relaxed );
   ctx->snap_idx = snap_idx;
   ctx->snap_fd  = FD_SNAP_FD( snap_idx );
-  snap_pool_recycle( ctx, stem );
-  if( FD_UNLIKELY( ctx->error || !snapmk_check_active( ctx ) ) ) return -1;
+  if( FD_UNLIKELY( !snap_pool_recycle( ctx, stem ) ) ) return -1;
 
   snapmk_msg_alloc( ctx )->started = (fd_snapmk_msg_started_t) {
     .slot      = ctx->bank->f.slot,

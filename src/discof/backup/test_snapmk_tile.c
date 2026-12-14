@@ -9,20 +9,20 @@ static int pool_fds[ FD_SNAP_MAX ];
 #define FD_SNAP_FD( i ) pool_fds[ i ]
 #include "fd_snap_pool.c"
 
-static fd_bank_t test_bank[1];
-static int       fsync_err;
-static int       seek_err;
-static int       replace_partial;
+static fd_bank_t    test_bank[1];
+static int          fsync_err;
+static int          seek_err;
+static char const * replace_source;
 
-/* Replace the source between its last stat and the final rename. */
+/* Replace the source between its last stat and the rename. */
 static int
 test_fstatat( int           dir_fd,
               char const *  name,
               struct stat * st,
               int           flags ) {
   int rc = fstatat( dir_fd, name, st, flags );
-  if( replace_partial && !rc && !strcmp( name, ".snapshot-x0.partial" ) ) {
-    replace_partial = 0;
+  if( replace_source && !rc && !strcmp( name, replace_source ) ) {
+    replace_source = NULL;
     FD_TEST( !renameat( dir_fd, "incoming", dir_fd, name ) );
   }
   return rc;
@@ -478,21 +478,37 @@ check_file_errors( void ) {
   FD_TEST( !unlinkat( dfd, ctx->pool[0].name, 0 ) );
   FD_TEST( !close( fd ) );
 
-  ctx->snap_idx          = 0U;
-  ctx->pool[0].full_slot = ULONG_MAX;
-  fd_snap_pool_partial_name( ctx->pool[0].name, 0U );
-  fd        = openat( dfd, ctx->pool[0].name, O_CREAT|O_EXCL|O_RDWR, 0600 );
-  int other = openat( dfd, "incoming", O_CREAT|O_EXCL|O_RDWR, 0600 );
-  FD_TEST( fd>=0 && other>=0 && write( other, "keep", 4UL )==4L );
-  ctx->snap_fd = fd;
-  replace_partial = 1;
-  snapmk_done_rename( ctx );
-  FD_TEST( !replace_partial && ctx->error==FD_BACKUP_ERR_WRITE_FAILED );
-  FD_TEST( ctx->metrics.snapshots_finished[ FD_METRICS_ENUM_SNAP_TYPE_V_FULL_IDX ]==1UL );
-  FD_TEST( !snapmk_discard( ctx ) && !ctx->pool[0].name[0] );
-  FD_TEST( lseek( other, 0L, SEEK_END )==4L );
-  FD_TEST( !unlinkat( dfd, ctx->final_name, 0 ) );
-  FD_TEST( !close( other ) && !close( fd ) && !close( dfd ) && !rmdir( dir ) );
+  /* Startup loads final names and deletes partials.  A replacement
+     must survive either rename under an unmanaged name. */
+  char const * partial = ".snapshot-x0.partial";
+  char const * saved[] = { ".snapshot-x0-123.quarantine", ".snapshot-x0-124.quarantine" };
+  for( int recycle=0; recycle<=1; recycle++ ) {
+    ctx->snap_idx          = 0U;
+    ctx->start_time        = 123L;
+    ctx->error             = FD_BACKUP_SUCCESS;
+    ctx->pool[0].full_slot = recycle ? 44UL : ULONG_MAX;
+    replace_source = recycle ? ctx->final_name : partial;
+    fd_cstr_ncpy( ctx->pool[0].name, replace_source, FD_SNAP_NAME_MAX );
+    fd = openat( dfd, replace_source, O_CREAT|O_EXCL|O_RDWR, 0600 );
+    int other = openat( dfd, "incoming", O_CREAT|O_EXCL|O_RDWR, 0600 );
+    FD_TEST( fd>=0 && other>=0 && write( other, "keep", 4UL )==4L );
+    ctx->snap_fd = fd;
+    if( recycle ) FD_TEST( !snapmk_rename( ctx, ctx->pool, partial ) );
+    else          snapmk_done_rename( ctx );
+    FD_TEST( !replace_source && ctx->error==FD_BACKUP_ERR_WRITE_FAILED );
+    FD_TEST( ctx->metrics.snapshots_finished[ FD_METRICS_ENUM_SNAP_TYPE_V_FULL_IDX ]==1UL );
+    FD_TEST( !snapmk_discard( ctx ) && !ctx->pool[0].name[0] );
+    FD_TEST( faccessat( dfd, ctx->final_name, F_OK, 0 )==-1 && errno==ENOENT );
+    FD_TEST( faccessat( dfd, partial, F_OK, 0 )==-1 && errno==ENOENT );
+    struct stat original, quarantined;
+    FD_TEST( !fstat( other, &original ) && !fstatat( dfd, saved[recycle], &quarantined, AT_SYMLINK_NOFOLLOW ) );
+    FD_TEST( original.st_ino==quarantined.st_ino && quarantined.st_size==4L );
+    char data[4];
+    FD_TEST( pread( other, data, 4UL, 0L )==4L && !memcmp( data, "keep", 4UL ) );
+    FD_TEST( !close( other ) && !close( fd ) );
+  }
+  FD_TEST( !unlinkat( dfd, saved[0], 0 ) && !unlinkat( dfd, saved[1], 0 ) );
+  FD_TEST( !close( dfd ) && !rmdir( dir ) );
 }
 
 static void
