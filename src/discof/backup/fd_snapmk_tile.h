@@ -90,8 +90,8 @@ struct fd_snapmk_msg_created {
 
 typedef struct fd_snapmk_msg_created fd_snapmk_msg_created_t;
 
-/* fd_snapmk_msg_deleted_t signals that a snapshot is about to be
-   deleted. */
+/* fd_snapmk_msg_deleted_t signals that a snapshot is no longer
+   available. */
 
 struct fd_snapmk_msg_deleted {
   ulong slot;

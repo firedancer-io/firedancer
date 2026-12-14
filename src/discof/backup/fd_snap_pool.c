@@ -46,16 +46,17 @@ fd_snap_pool_recover( int                 snapshots_fd,
         if( FD_LIKELY( found[ i ] ) ) continue;
         if( FD_LIKELY( st.st_dev!=pool_st[ i ].st_dev || st.st_ino!=pool_st[ i ].st_ino ) ) continue;
 
-        if( FD_UNLIKELY( strlen( entry->d_name )>=sizeof(pool[ i ].name) ) )
-          FD_LOG_ERR(( "snapshot pool file name `%s` too long", entry->d_name ));
-        fd_cstr_ncpy( pool[ i ].name, entry->d_name, sizeof(pool[ i ].name) );
+        if( FD_UNLIKELY( strlen( entry->d_name )>=sizeof(pool[ i ].name) ) ) continue;
 
         int is_zstd;
         uchar decoded_hash[ FD_HASH_FOOTPRINT ];
         if( FD_UNLIKELY( -1==fd_ssarchive_parse_filename( entry->d_name, &pool[ i ].full_slot, &pool[ i ].incr_slot, decoded_hash, &is_zstd ) ) ) {
+          char partial[ FD_SNAP_NAME_MAX ];
+          if( strcmp( entry->d_name, fd_snap_pool_partial_name( partial, i ) ) ) continue;
           pool[ i ].full_slot = ULONG_MAX;
           pool[ i ].incr_slot = ULONG_MAX;
         }
+        fd_cstr_ncpy( pool[ i ].name, entry->d_name, sizeof(pool[ i ].name) );
         found[ i ] = 1;
         break;
       }
