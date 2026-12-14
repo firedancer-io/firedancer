@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "fd_backup.h"
 #include "../../flamenco/runtime/fd_bank.h"
+#include <stdio.h>
 
 /* Use the descriptors opened by the test, even with a low file limit. */
 static int pool_fds[ FD_SNAP_MAX ];
@@ -11,6 +12,21 @@ static int pool_fds[ FD_SNAP_MAX ];
 static fd_bank_t test_bank[1];
 static int       fsync_err;
 static int       seek_err;
+static int       replace_partial;
+
+/* Replace the source between its last stat and the final rename. */
+static int
+test_fstatat( int           dir_fd,
+              char const *  name,
+              struct stat * st,
+              int           flags ) {
+  int rc = fstatat( dir_fd, name, st, flags );
+  if( replace_partial && !rc && !strcmp( name, ".snapshot-x0.partial" ) ) {
+    replace_partial = 0;
+    FD_TEST( !renameat( dir_fd, "incoming", dir_fd, name ) );
+  }
+  return rc;
+}
 
 static int
 test_fsync( int fd ) {
@@ -32,11 +48,13 @@ test_seek( int     fd,
 }
 
 #define fd_banks_bank_query( banks, idx ) test_bank
+#define fstatat    test_fstatat
 #define fsync      test_fsync
 #define fd_io_seek test_seek
 #include "fd_snapmk_tile.c"
 #undef fd_io_seek
 #undef fsync
+#undef fstatat
 #undef fd_banks_bank_query
 
 #include <pthread.h>
@@ -179,7 +197,7 @@ check_start_error( fd_snapmk_t * ctx,
 
   FD_TEST( published==(recycle ? 3UL : 2UL) && meta[published-1UL].sig==FD_SNAPMK_MSG_FAILED );
   fd_snapmk_msg_failed_t const * failed = fd_chunk_to_laddr_const( out, meta[published-1UL].chunk );
-  FD_TEST( failed->slot==44UL && failed->err==FD_BACKUP_ERR_WRITE_FAILED );
+  FD_TEST( failed->slot==44UL && failed->err==FD_BACKUP_ERR_WRITE_FAILED && failed->delta_reset );
   FD_TEST( ctx->metrics.snapshots_failed[ FD_METRICS_ENUM_SNAP_TYPE_V_FULL_IDX ]==failed_before+1UL );
   FD_TEST( ctx->state==SNAPMK_STATE_SLEEP && sync==FD_ACCDB_SNAPSHOT_SYNC_IDLE );
   if( !recycle ) return;
@@ -190,6 +208,15 @@ check_start_error( fd_snapmk_t * ctx,
   FD_TEST( found->sz==5UL && ctx->pool_sz[0]==5UL );
   char data[5];
   FD_TEST( pread( fd, data, sizeof(data), 0L )==5L && !memcmp( data, "retry", 5UL ) );
+
+  /* The next attempt sees the occupied partial name before pausing accdb. */
+  FD_TEST( snap_pool_select( ctx )==UINT_MAX );
+  FD_TEST( snap_start( ctx, stem, &start )==-1 && ctx->state==SNAPMK_STATE_FAIL );
+  after_credit( ctx, stem, &poll, &busy );
+  FD_TEST( published==4UL && meta[3].sig==FD_SNAPMK_MSG_FAILED );
+  failed = fd_chunk_to_laddr_const( out, meta[3].chunk );
+  FD_TEST( failed->err==FD_BACKUP_ERR_NO_FILE && !failed->delta_reset );
+  FD_TEST( sync==FD_ACCDB_SNAPSHOT_SYNC_IDLE && !ctx->error );
 }
 
 /* Let the first write succeed partially and the next fail with EFBIG. */
@@ -264,6 +291,12 @@ check_pool_loss( void ) {
   FD_TEST( ctx->state==SNAPMK_STATE_STARTUP_BURST );
   for( uint i=0U; i<=ctx->snap_max; i++ ) after_credit( ctx, stem, &poll, &busy );
   FD_TEST( ctx->state==SNAPMK_STATE_SLEEP && published==4UL && meta[0].sig==FD_SNAPMK_MSG_FOUND );
+
+  /* An untracked final name must block selection before eviction. */
+  fd_cstr_ncpy( ctx->final_name, "incoming", sizeof(ctx->final_name) );
+  FD_TEST( !mkdirat( dfd, ctx->final_name, 0700 ) );
+  FD_TEST( snap_pool_select( ctx )==UINT_MAX );
+  FD_TEST( !unlinkat( dfd, ctx->final_name, AT_REMOVEDIR ) );
   fd_cstr_ncpy( ctx->final_name, names[0], sizeof(ctx->final_name) );
   FD_TEST( snap_pool_select( ctx )==0U );
   FD_TEST( !mkdirat( dfd, ".snapshot-x0.partial", 0700 ) );
@@ -272,9 +305,11 @@ check_pool_loss( void ) {
 
   /* With no free file, pick the oldest usable incremental. */
   ctx->incremental = 1;
+  ctx->base_slot   = 40UL;
+  fd_cstr_ncpy( ctx->final_name, "incremental-snapshot-40-45-11111111111111111111111111111111.tar.zst", sizeof(ctx->final_name) );
   FD_TEST( snap_pool_select( ctx )==5U );
   FD_TEST( !renameat( dfd, names[5], dfd, ".snapshot-x6.partial" ) );
-  FD_TEST( snap_pool_refresh( ctx, stem ) && snap_pool_select( ctx )==2U );
+  FD_TEST( snap_pool_refresh( ctx, stem, ctx->snap_max ) && !ctx->error && snap_pool_select( ctx )==2U );
   for( uint i=2U; i<=4U; i++ ) {
     char partial[ FD_SNAP_NAME_MAX ];
     FD_TEST( !symlinkat( "missing", dfd, fd_snap_pool_partial_name( partial, i ) ) );
@@ -285,7 +320,15 @@ check_pool_loss( void ) {
     FD_TEST( !unlinkat( dfd, fd_snap_pool_partial_name( partial, i ), 0 ) );
   }
   FD_TEST( snap_pool_select( ctx )==2U );
+
+  /* An incremental needs its own base even if another full remains. */
+  ctx->base_slot = 39UL;
+  ctx->state     = SNAPMK_STATE_EOF_MARKER;
+  after_credit( ctx, stem, &poll, &busy );
+  FD_TEST( ctx->error==FD_BACKUP_ERR_NO_FILE && published==4UL );
+  ctx->error       = FD_BACKUP_SUCCESS;
   ctx->incremental = 0;
+  fd_cstr_ncpy( ctx->final_name, "snapshot-45-11111111111111111111111111111111.tar.zst", sizeof(ctx->final_name) );
 
   /* More completed files were lost than fit in a single burst. */
   FD_TEST( !renameat( dfd, names[0], dfd, "keep" ) );
@@ -293,14 +336,14 @@ check_pool_loss( void ) {
   FD_TEST( !renameat( dfd, names[3], dfd, names[4] ) );
   uint deleted[] = { 0U, 2U, 3U, 4U };
   for( ulong i=0UL; i<4UL; i++ ) {
-    FD_TEST( !snap_pool_refresh( ctx, stem ) );
+    FD_TEST( !snap_pool_refresh( ctx, stem, ctx->snap_max ) );
     FD_TEST( published==5UL+i && meta[4UL+i].sig==FD_SNAPMK_MSG_DELETED );
     uint idx = deleted[i];
     FD_TEST( msg->deleted.pool_idx==idx && !strcmp( msg->deleted.name, names[idx] ) );
     FD_TEST( msg->deleted.slot==40UL+idx && msg->deleted.base_slot==(idx ? 40UL : ULONG_MAX) );
     FD_TEST( !ctx->pool_sz[idx] );
   }
-  FD_TEST( snap_pool_refresh( ctx, stem ) );
+  FD_TEST( snap_pool_refresh( ctx, stem, ctx->snap_max ) );
   FD_TEST( snap_pool_select( ctx )==1U );
   ctx->incremental = 1;
   FD_TEST( snap_pool_select( ctx )==UINT_MAX );
@@ -318,7 +361,7 @@ check_pool_loss( void ) {
   ctx->error = FD_BACKUP_SUCCESS;
   FD_TEST( lseek( FD_SNAP_FD( 1U ), 0L, SEEK_END )==1L );
   FD_TEST( !renameat( dfd, "keep", dfd, names[0] ) );
-  FD_TEST( snap_pool_refresh( ctx, stem ) && published==8UL );
+  FD_TEST( snap_pool_refresh( ctx, stem, ctx->snap_max ) && published==8UL );
   FD_TEST( snap_pool_select( ctx )==UINT_MAX );
 
   FD_TEST( !unlinkat( dfd, names[1], 0 ) && !unlinkat( dfd, "moved", 0 ) );
@@ -411,11 +454,26 @@ check_file_errors( void ) {
 
   /* The blocked rename must leave the old full and the other file in place. */
   check_start_error( ctx, fd, 0 );
-  FD_TEST( snap_pool_select( ctx )==UINT_MAX );
   FD_TEST( !unlinkat( dfd, ".snapshot-x0.partial", 0 ) );
   FD_TEST( snap_pool_select( ctx )==0U );
   FD_TEST( !unlinkat( dfd, ctx->pool[0].name, 0 ) );
-  FD_TEST( !close( fd ) && !close( dfd ) && !rmdir( dir ) );
+  FD_TEST( !close( fd ) );
+
+  ctx->snap_idx          = 0U;
+  ctx->pool[0].full_slot = ULONG_MAX;
+  fd_snap_pool_partial_name( ctx->pool[0].name, 0U );
+  fd        = openat( dfd, ctx->pool[0].name, O_CREAT|O_EXCL|O_RDWR, 0600 );
+  int other = openat( dfd, "incoming", O_CREAT|O_EXCL|O_RDWR, 0600 );
+  FD_TEST( fd>=0 && other>=0 && write( other, "keep", 4UL )==4L );
+  ctx->snap_fd = fd;
+  replace_partial = 1;
+  snapmk_done_rename( ctx );
+  FD_TEST( !replace_partial && ctx->error==FD_BACKUP_ERR_WRITE_FAILED );
+  FD_TEST( ctx->metrics.snapshots_finished[ FD_METRICS_ENUM_SNAP_TYPE_V_FULL_IDX ]==1UL );
+  FD_TEST( !snapmk_discard( ctx ) && !ctx->pool[0].name[0] );
+  FD_TEST( lseek( other, 0L, SEEK_END )==4L );
+  FD_TEST( !unlinkat( dfd, ctx->final_name, 0 ) );
+  FD_TEST( !close( other ) && !close( fd ) && !close( dfd ) && !rmdir( dir ) );
 }
 
 static void
@@ -532,6 +590,7 @@ check_cancel( int             incremental,
   FD_TEST( event_seq==1UL && event->result==expected_result );
   FD_TEST( published==3UL && meta[2][2].sig==FD_SNAPMK_MSG_FAILED && !poll );
   FD_TEST( msg->failed.err==err );
+  FD_TEST( msg->failed.delta_reset==!incremental );
   FD_TEST( msg->failed.slot==42UL && msg->failed.base_slot==ctx->base_slot );
   FD_TEST( sync==FD_ACCDB_SNAPSHOT_SYNC_IDLE && ctx->state==SNAPMK_STATE_SLEEP && !ctx->error );
   FD_TEST( ctx->snap_fd==-1 && ctx->snap_idx==UINT_MAX && !lseek( fd, 0L, SEEK_END ) );

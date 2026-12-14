@@ -120,6 +120,7 @@ struct fd_snapmk_msg_failed {
   ulong           slot;
   ulong           base_slot; /* ULONG_MAX if full snapshot */
   fd_backup_err_t err;
+  int             delta_reset; /* accdb started a full snapshot */
 };
 
 typedef struct fd_snapmk_msg_failed fd_snapmk_msg_failed_t;

@@ -485,6 +485,8 @@ telemetry = true
     #
     # Removing, renaming or replacing a managed file (including a
     # .snapshot-xN.partial placeholder) reduces the pool until restart.
+    # The validator holds the files open, so deleting a snapshot can
+    # leave its disk space in use until the validator restarts.
     # If all files of one kind are lost, production of that kind fails.
     #
     # If a value is 0, downloaded snapshots of that kind are loaded but

@@ -357,13 +357,21 @@ test_snapshot_hashes( void ) {
   FD_TEST( sign_cnt==6UL );
   check_pushed( 200UL, 6, 0UL, 0 );
 
-  /* Other deletes, bad names and uncompressed snapshots change
-     nothing. */
+  /* Losing the advertised full also invalidates its incrementals. */
+  snapmk_msg( FD_SNAPMK_MSG_CREATED, 210UL, 200UL, "incremental-snapshot-200-210-11111111111111111111111111111118.tar.zst" );
+  check_pushed( 200UL, 6, 210UL, 7 );
   snapmk_msg( FD_SNAPMK_MSG_DELETED, 200UL, ULONG_MAX, "snapshot-200-11111111111111111111111111111117.tar.zst" );
+  FD_TEST( !ctx.snap->full_slot && !ctx.snap->incremental_len );
+  snapmk_msg( FD_SNAPMK_MSG_CREATED, 220UL, 200UL, "incremental-snapshot-200-220-11111111111111111111111111111119.tar.zst" );
   snapmk_msg( FD_SNAPMK_MSG_DELETED, 105UL, 100UL,     "incremental-snapshot-100-105-11111111111111111111111111111115.tar.zst" );
   snapmk_msg( FD_SNAPMK_MSG_CREATED, 300UL, ULONG_MAX, "garbage" );
   snapmk_msg( FD_SNAPMK_MSG_FOUND,   300UL, ULONG_MAX, "snapshot-300-11111111111111111111111111111117.tar" );
-  FD_TEST( sign_cnt==6UL );
+  FD_TEST( sign_cnt==7UL );
+
+  /* A retained full can be announced again after a failed recycle. */
+  snapmk_msg( FD_SNAPMK_MSG_FOUND, 200UL, ULONG_MAX, "snapshot-200-11111111111111111111111111111117.tar.zst" );
+  FD_TEST( sign_cnt==8UL );
+  check_pushed( 200UL, 6, 0UL, 0 );
 
   free( mem );
 }

@@ -813,8 +813,10 @@ snapmk_check_file( fd_snapmk_t const * ctx,
 
 static void
 snapmk_retire( fd_snapmk_t * ctx,
-               uint          idx ) {
-  FD_LOG_WARNING(( "snapshot file %s/%s missing or replaced, skipping until restart", ctx->snap_dir, ctx->pool[ idx ].name ));
+               uint          idx,
+               int           err ) {
+  FD_LOG_WARNING(( "cannot verify snapshot file %s/%s (%i-%s), skipping until restart",
+                   ctx->snap_dir, ctx->pool[ idx ].name, err, err==ESTALE ? "file replaced" : fd_io_strerror( err ) ));
   ctx->pool[ idx ].name[0] = '\0';
   ctx->pool_sz[ idx ] = 0UL;
 }
@@ -826,7 +828,7 @@ snapmk_check_active( fd_snapmk_t * ctx ) {
   int err = snapmk_check_file( ctx, ctx->snap_idx, ctx->snap_fd );
   if( FD_LIKELY( !err ) ) return 1;
   if( err==ENOENT || err==ESTALE ) {
-    snapmk_retire( ctx, ctx->snap_idx );
+    snapmk_retire( ctx, ctx->snap_idx, err );
     if( !ctx->error ) ctx->error = FD_BACKUP_ERR_WRITE_FAILED;
   } else {
     snapmk_file_error( ctx, "stat", err );
@@ -869,6 +871,14 @@ snapmk_done_rename( fd_snapmk_t * ctx ) {
 
   fd_backup_inode_t * inode = &ctx->pool[ ctx->snap_idx ];
   if( FD_UNLIKELY( !snapmk_rename( ctx, inode, ctx->final_name ) ) ) return;
+  /* The source may have changed between stat and rename.  Keep an
+     unverified final file out of both publication and cleanup. */
+  int err = snapmk_check_file( ctx, ctx->snap_idx, ctx->snap_fd );
+  if( FD_UNLIKELY( err ) ) {
+    snapmk_retire( ctx, ctx->snap_idx, err );
+    ctx->error = fd_snap_pool_error( err );
+    return;
+  }
   snapmk_unlock( ctx );
   ctx->final_sz                 = file_sz;
   ctx->pool_sz[ ctx->snap_idx ] = file_sz;
@@ -1402,6 +1412,57 @@ snapmk_report_file( fd_snapmk_t *       ctx,
   snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_FOUND );
 }
 
+static void
+snapmk_report_deleted( fd_snapmk_t *       ctx,
+                       fd_stem_context_t * stem,
+                       uint                idx ) {
+  fd_backup_inode_t const * inode = &ctx->pool[ idx ];
+  fd_snapmk_msg_deleted_t * msg = &snapmk_msg_alloc( ctx )->deleted;
+  *msg = (fd_snapmk_msg_deleted_t) {
+    .slot      = inode->incr_slot!=ULONG_MAX ? inode->incr_slot : inode->full_slot,
+    .base_slot = inode->incr_slot!=ULONG_MAX ? inode->full_slot : ULONG_MAX,
+    .pool_idx  = idx
+  };
+  fd_cstr_ncpy( msg->name, inode->name, sizeof(msg->name) );
+  snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_DELETED );
+}
+
+/* Check the pool at job start and the full snapshots again before
+   finishing an incremental.  Publish at most one DELETED per pass. */
+static int
+snap_pool_refresh( fd_snapmk_t *       ctx,
+                   fd_stem_context_t * stem,
+                   uint                end ) {
+  while( ctx->pool_idx<end ) {
+    uint idx = ctx->pool_idx++;
+    fd_backup_inode_t * inode = &ctx->pool[ idx ];
+    if( !inode->name[0] ) continue;
+    int err = snapmk_check_file( ctx, idx, FD_SNAP_FD( idx ) );
+    if( FD_LIKELY( !err ) ) continue;
+    if( FD_UNLIKELY( err!=ENOENT && err!=ESTALE ) ) {
+      FD_LOG_WARNING(( "cannot check snapshot file %s/%s (%i-%s)", ctx->snap_dir, inode->name, err, fd_io_strerror( err ) ));
+      ctx->error = fd_snap_pool_error( err );
+      break;
+    }
+    int completed = inode->full_slot!=ULONG_MAX;
+    if( completed ) snapmk_report_deleted( ctx, stem, idx );
+    snapmk_retire( ctx, idx, err );
+    if( completed ) {
+      return 0;
+    }
+  }
+  ctx->pool_idx = 0U;
+  if( ctx->incremental && !ctx->error ) {
+    for( uint i=0U; i<ctx->snap_full_max; i++ ) {
+      if( ctx->pool[ i ].name[0] && ctx->pool[ i ].full_slot==ctx->base_slot ) {
+        return 1;
+      }
+    }
+    ctx->error = FD_BACKUP_ERR_NO_FILE;
+  }
+  return 1;
+}
+
 static int
 snapshot_zstd_strategy( ZSTD_strategy strategy ) {
   switch( strategy ) {
@@ -1543,6 +1604,7 @@ after_credit( fd_snapmk_t *       ctx,
     /* all data written to snapshot, file not yet structurally clean;
        now write end-of-snapshot marker */
     *charge_busy = 1;
+    if( ctx->incremental && ( !snap_pool_refresh( ctx, stem, ctx->snap_full_max ) || ctx->error ) ) break;
     snapmk_eof_marker( ctx );
     if( FD_UNLIKELY( ctx->error ) ) break;
     snapmk_done_rename( ctx );
@@ -1623,9 +1685,10 @@ after_credit( fd_snapmk_t *       ctx,
     fd_event_snapshot_created_t ev[1];
     snapshot_event_init( ctx, snapmk_fail_result( err ), ev );
     snapmk_msg_alloc( ctx )->failed = (fd_snapmk_msg_failed_t) {
-      .slot      = ctx->bank->f.slot,
-      .base_slot = ctx->base_slot,
-      .err       = err
+      .slot        = ctx->bank->f.slot,
+      .base_slot   = ctx->base_slot,
+      .err         = err,
+      .delta_reset = !ctx->incremental && ctx->snap_idx!=UINT_MAX
     };
     snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_FAILED );
     fd_event_report_snapshot_created( ev );
@@ -1659,60 +1722,22 @@ after_credit( fd_snapmk_t *       ctx,
   }
 }
 
-static void
-snapmk_report_deleted( fd_snapmk_t *       ctx,
-                       fd_stem_context_t * stem,
-                       uint                idx ) {
-  fd_backup_inode_t const * inode = &ctx->pool[ idx ];
-  fd_snapmk_msg_deleted_t * msg = &snapmk_msg_alloc( ctx )->deleted;
-  *msg = (fd_snapmk_msg_deleted_t) {
-    .slot      = inode->incr_slot!=ULONG_MAX ? inode->incr_slot : inode->full_slot,
-    .base_slot = inode->incr_slot!=ULONG_MAX ? inode->full_slot : ULONG_MAX,
-    .pool_idx  = idx
-  };
-  fd_cstr_ncpy( msg->name, inode->name, sizeof(msg->name) );
-  snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_DELETED );
-}
-
-/* Retire missing files before starting the job.  Keep the start frag
-   pending so each iteration publishes at most one DELETED. */
+/* RENAME_NOREPLACE also checks for arrivals after selection. */
 static int
-snap_pool_refresh( fd_snapmk_t *       ctx,
-                   fd_stem_context_t * stem ) {
-  while( ctx->pool_idx<ctx->snap_max ) {
-    uint idx = ctx->pool_idx++;
-    fd_backup_inode_t * inode = &ctx->pool[ idx ];
-    if( !inode->name[0] ) continue;
-    int err = snapmk_check_file( ctx, idx, FD_SNAP_FD( idx ) );
-    if( FD_LIKELY( !err ) ) continue;
-    if( FD_UNLIKELY( err!=ENOENT && err!=ESTALE ) ) {
-      FD_LOG_WARNING(( "cannot check snapshot file %s/%s (%i-%s)", ctx->snap_dir, inode->name, err, fd_io_strerror( err ) ));
-      ctx->error = fd_snap_pool_error( err );
-      break;
-    }
-    int completed = inode->full_slot!=ULONG_MAX;
-    if( completed ) snapmk_report_deleted( ctx, stem, idx );
-    snapmk_retire( ctx, idx );
-    if( completed ) {
-      return 0;
-    }
-  }
-  ctx->pool_idx = 0U;
-  return 1;
+snap_pool_path_free( fd_snapmk_t const * ctx,
+                     char const *        name ) {
+  struct stat st;
+  int err = fstatat( ctx->snap_dir_fd, name, &st, AT_SYMLINK_NOFOLLOW ) ? errno : EEXIST;
+  if( FD_LIKELY( err==ENOENT ) ) return 1;
+  FD_LOG_WARNING(( "snapshot destination %s/%s unavailable (%i-%s)", ctx->snap_dir, name, err, fd_io_strerror( err ) ));
+  return 0;
 }
 
-/* Skip occupied partial names for this job.  RENAME_NOREPLACE still
-   protects against a file appearing after selection. */
 static int
 snap_pool_can_recycle( fd_snapmk_t const * ctx,
                        uint                idx ) {
   char partial[ FD_SNAP_NAME_MAX ];
-  fd_snap_pool_partial_name( partial, idx );
-  struct stat st;
-  int err = fstatat( ctx->snap_dir_fd, partial, &st, AT_SYMLINK_NOFOLLOW ) ? errno : EEXIST;
-  if( FD_LIKELY( err==ENOENT ) ) return 1;
-  FD_LOG_WARNING(( "cannot recycle %s to %s/%s (%i-%s)", ctx->pool[ idx ].name, ctx->snap_dir, partial, err, fd_io_strerror( err ) ));
-  return 0;
+  return snap_pool_path_free( ctx, fd_snap_pool_partial_name( partial, idx ) );
 }
 
 /* Prefer the same snapshot, then a free file, then the oldest
@@ -1732,6 +1757,7 @@ snap_pool_select( fd_snapmk_t const * ctx ) {
     }
     if( slot_idx==UINT_MAX && inode->full_slot==ULONG_MAX ) slot_idx = i;
   }
+  if( FD_UNLIKELY( !snap_pool_path_free( ctx, ctx->final_name ) ) ) return UINT_MAX;
   if( slot_idx!=UINT_MAX ) return slot_idx;
 
   ulong oldest = ULONG_MAX;
@@ -1819,7 +1845,7 @@ snap_start( fd_snapmk_t *                  ctx,
   }
   ulong root_generation = __atomic_load_n( &ctx->accdb_shfork[ root_fork_id.val ].generation, __ATOMIC_ACQUIRE );
 
-  if( FD_UNLIKELY( !snap_pool_refresh( ctx, stem ) ) ) return 0;
+  if( FD_UNLIKELY( !snap_pool_refresh( ctx, stem, ctx->snap_max ) ) ) return 0;
 
   if( FD_UNLIKELY( incremental ) ) {
     ctx->metrics.snapshots_started[ FD_METRICS_ENUM_SNAP_TYPE_V_INCREMENTAL_IDX ]++;
@@ -1840,8 +1866,8 @@ snap_start( fd_snapmk_t *                  ctx,
              "snapshot-%lu-%s.tar.zst", ctx->bank->f.slot, encoded_hash ) );
   }
 
-  uint snap_idx = snap_pool_select( ctx );
-  if( FD_UNLIKELY( ctx->error || snap_idx==UINT_MAX ) ) {
+  uint snap_idx = ctx->error ? UINT_MAX : snap_pool_select( ctx );
+  if( FD_UNLIKELY( snap_idx==UINT_MAX ) ) {
     if( !ctx->error ) ctx->error = FD_BACKUP_ERR_NO_FILE;
     ctx->state = SNAPMK_STATE_FAIL;
     return -1;
