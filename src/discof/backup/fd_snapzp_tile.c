@@ -38,7 +38,8 @@
 FD_STATIC_ASSERT( RAW_BUF_SZ <= (1UL<<25),                   sort_off_bits );
 FD_STATIC_ASSERT( SORT_REC_MAX*sizeof(ulong) <= COMP_BUF_SZ, sort_scratch  );
 
-#define DELTA_READ_SZ (2UL<<20)
+#define DELTA_READ_SZ  (2UL<<20)
+#define DELTA_READ_GAP (4UL<<10)
 
 typedef struct {
   ulong file_off; /* byte offset of the owner in accounts.db */
@@ -54,6 +55,7 @@ struct fd_snapzp {
   fd_accdb_fork_id_t       fork_id;
   fd_accdb_delta_t const * delta_pool;
   ulong                    delta_max;
+  ulong                    part_sz;
 
   /* compression buffer */
   ZSTD_CCtx *   zst;
@@ -254,6 +256,7 @@ unprivileged_init( fd_topo_t const *      topo,
   FD_TEST( ctx->accdb );
   ctx->delta_pool = (fd_accdb_delta_t const *)( (uchar const *)accdb_shmem_ro + accdb_shmem_ro->delta.ele_off );
   ctx->delta_max  = accdb_shmem_ro->delta.ele_max;
+  ctx->part_sz    = fd_accdb_shmem_partition_sz( accdb_shmem_ro );
   FD_TEST( fd_backup_cache_join( ctx->acc_cache, accdb_shmem_ro, epoch_fseq ) );
   fd_histf_join( fd_metrics_histf_new_ns( ctx->metrics.disk_write_hist, FD_MHIST_EDGES_NS( SNAPZP, DISK_WRITE_DURATION_NANOS ) ) );
   ctx->overrun = fd_backup_overrun( fd_topo_obj_laddr( topo, tile->snapzp.visited_set_obj_id ) );
@@ -652,8 +655,8 @@ msg_acc_cache( fd_snapzp_t *                 ctx,
 #include "../../util/tmpl/fd_sort.c"
 
 /* finish_pending_disk_reads fills the reserved records in file order.
-   Start a new 2 MiB read when the next account doesn't fit entirely
-   in the buffer.  A larger account gets its own read. */
+   Merge gaps of up to 4 KiB to save a read.  Stop at the last account
+   that fits in 2 MiB.  Larger accounts get their own read. */
 
 static void
 finish_pending_disk_reads( fd_snapzp_t * ctx,
@@ -670,7 +673,17 @@ finish_pending_disk_reads( fd_snapzp_t * ctx,
     ulong            sz  = sizeof(hdr->owner) + hdr->data_len;
     if( off+sz>hi ) {
       lo = off;
-      hi = lo + fd_accdb_snapshot_read( ctx->accdb, lo, ctx->delta.buf, fd_ulong_max( DELTA_READ_SZ, sz ) );
+      hi = off+sz;
+      ulong limit = fd_ulong_min( DELTA_READ_SZ, ctx->part_sz - lo%ctx->part_sz );
+      for( ulong j=i+1UL; j<cnt; j++ ) {
+        ulong next = reads[ j ].file_off;
+        if( next-hi>DELTA_READ_GAP ) break;
+        snap_acc_hdr_t const * next_hdr = (snap_acc_hdr_t const *)( ctx->raw + reads[ j ].raw_off );
+        ulong                  end      = next + sizeof(next_hdr->owner) + next_hdr->data_len;
+        if( end-lo>limit ) break;
+        hi = end;
+      }
+      hi = lo + fd_accdb_snapshot_read( ctx->accdb, lo, ctx->delta.buf, hi-lo );
       FD_CHECK_CRIT( off+sz<=hi, "account extends past partition end" );
     }
     uchar const * src = ctx->delta.buf + (off-lo);

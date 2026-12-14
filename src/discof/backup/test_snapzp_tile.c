@@ -360,6 +360,7 @@ check_delta_range( void ) {
   ctx->accdb      = fd_accdb_join_readonly( ro_mem, shmem, &epoch, db_fd );
   ctx->delta_pool = (fd_accdb_delta_t const *)( (uchar const *)shmem + shmem->delta.ele_off );
   ctx->delta_max  = shmem->delta.ele_max;
+  ctx->part_sz    = fd_accdb_shmem_partition_sz( shmem );
   FD_TEST( ctx->accdb );
 
   appendvec_slot_ticket = 600UL;
@@ -389,6 +390,21 @@ check_delta_range( void ) {
   finish_pending_disk_reads( ctx, cnt );
   FD_TEST( fd_accdb_metrics( ctx->accdb )->read_ops==reads+1UL );
   FD_TEST( fd_accdb_metrics( ctx->accdb )->bytes_read-bytes==end-ctx->delta.reads[ 0 ].file_off );
+  zip_flush( ctx );
+
+  /* Merge a gap at the limit.  Split one byte beyond it. */
+  ulong const owner_sz = sizeof(fd_pubkey_t);
+  ulong const stride   = owner_sz + DELTA_READ_GAP;
+  ulong const before   = fd_accdb_metrics( ctx->accdb )->bytes_read;
+  reads = fd_accdb_metrics( ctx->accdb )->read_ops;
+  ctx->raw_buf.size = 3UL*sizeof(snap_acc_hdr_t);
+  memset( ctx->raw, 0, ctx->raw_buf.size );
+  ctx->delta.reads[ 0 ] = (delta_read_t){ 0UL,            0U };
+  ctx->delta.reads[ 1 ] = (delta_read_t){ stride,         sizeof(snap_acc_hdr_t) };
+  ctx->delta.reads[ 2 ] = (delta_read_t){ 2UL*stride+1UL, 2UL*sizeof(snap_acc_hdr_t) };
+  finish_pending_disk_reads( ctx, 3UL );
+  FD_TEST( fd_accdb_metrics( ctx->accdb )->read_ops==reads+2UL );
+  FD_TEST( fd_accdb_metrics( ctx->accdb )->bytes_read-before==3UL*owner_sz+DELTA_READ_GAP );
   zip_flush( ctx );
 
   fd_accdb_delta_t missing = { .pubkey = { 0xff, 0xff } };
