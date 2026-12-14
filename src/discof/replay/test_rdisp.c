@@ -10,7 +10,7 @@
 #include <sys/stat.h>
 #endif
 
-#define TEST_FOOTPRINT (1792UL*1024UL*1024UL)
+#define TEST_FOOTPRINT (2304UL*1024UL*1024UL)
 uchar * footprint;
 /* verify used with depth==100 and depth==300 */
 #define TEST_ACCT_EXTRA (64UL)
@@ -851,7 +851,7 @@ main( int     argc,
   FD_LOG_NOTICE(( "Using --random-iterations %lu", rand_iters ));
 
   FD_LOG_NOTICE(( "%lu", fd_rdisp_footprint( 65536UL, 2048UL, 0UL ) ));
-  FD_TEST( fd_rdisp_footprint( 65536UL, 2048UL, 0UL )==1688388224UL );
+  FD_TEST( fd_rdisp_footprint( 65536UL, 2048UL, 0UL )==2225292416UL );
 
   test_mainnet( block_file, exec_tiles, 20UL, 0UL, 1 );
 

@@ -1591,31 +1591,40 @@ test_v1_account_lock_limit( fd_svm_mini_t * mini ) {
 
   struct {
     uchar version;
-    ulong feature;
+    ulong feature_96;
+    ulong feature_128;
     ulong cnt;
     int   err;
   } const cases[] = {
-    { FD_TXN_V1,      FD_FEATURE_DISABLED, MAX_TX_ACCOUNT_LOCKS_V0,     FD_RUNTIME_EXECUTE_SUCCESS                },
-    { FD_TXN_V1,      FD_FEATURE_DISABLED, MAX_TX_ACCOUNT_LOCKS_V0+1UL, FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
-    { FD_TXN_V1,      0UL,                 MAX_TX_ACCOUNT_LOCKS_V0+1UL, FD_RUNTIME_EXECUTE_SUCCESS                },
-    { FD_TXN_V1,      0UL,                 MAX_TX_ACCOUNT_LOCKS,         FD_RUNTIME_EXECUTE_SUCCESS                },
-    { FD_TXN_V1,      0UL,                 MAX_TX_ACCOUNT_LOCKS+1UL,     FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
-    { FD_TXN_V1,      TEST_CHILD_SLOT+1UL, MAX_TX_ACCOUNT_LOCKS_V0+1UL, FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
-    { FD_TXN_V0,      0UL,                 MAX_TX_ACCOUNT_LOCKS_V0,     FD_RUNTIME_EXECUTE_SUCCESS                },
-    { FD_TXN_V0,      0UL,                 MAX_TX_ACCOUNT_LOCKS_V0+1UL, FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
-    { FD_TXN_VLEGACY, 0UL,                 MAX_TX_ACCOUNT_LOCKS_V0+1UL, FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
+    { FD_TXN_V1,      FD_FEATURE_DISABLED, FD_FEATURE_DISABLED, MAX_TX_ACCOUNT_LOCKS_V0,        FD_RUNTIME_EXECUTE_SUCCESS                },
+    { FD_TXN_V1,      FD_FEATURE_DISABLED, FD_FEATURE_DISABLED, MAX_TX_ACCOUNT_LOCKS_V0+1UL,    FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
+    { FD_TXN_V1,      FD_FEATURE_DISABLED, 0UL,                 MAX_TX_ACCOUNT_LOCKS_V0,        FD_RUNTIME_EXECUTE_SUCCESS                },
+    { FD_TXN_V1,      FD_FEATURE_DISABLED, 0UL,                 MAX_TX_ACCOUNT_LOCKS_V0+1UL,    FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
+    { FD_TXN_V1,      0UL,                 FD_FEATURE_DISABLED, MAX_TX_ACCOUNT_LOCKS_V0+1UL,    FD_RUNTIME_EXECUTE_SUCCESS                },
+    { FD_TXN_V1,      0UL,                 FD_FEATURE_DISABLED, MAX_TX_ACCOUNT_LOCKS_V1_96,     FD_RUNTIME_EXECUTE_SUCCESS                },
+    { FD_TXN_V1,      0UL,                 FD_FEATURE_DISABLED, MAX_TX_ACCOUNT_LOCKS_V1_96+1UL, FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
+    { FD_TXN_V1,      0UL,                 TEST_CHILD_SLOT+1UL, MAX_TX_ACCOUNT_LOCKS_V1_96+1UL, FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
+    { FD_TXN_V1,      0UL,                 0UL,                 MAX_TX_ACCOUNT_LOCKS_V1_96+1UL, FD_RUNTIME_EXECUTE_SUCCESS                },
+    { FD_TXN_V1,      0UL,                 0UL,                 MAX_TX_ACCOUNT_LOCKS,           FD_RUNTIME_EXECUTE_SUCCESS                },
+    { FD_TXN_V1,      0UL,                 0UL,                 MAX_TX_ACCOUNT_LOCKS+1UL,       FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
+    { FD_TXN_V1,      TEST_CHILD_SLOT+1UL, 0UL,                 MAX_TX_ACCOUNT_LOCKS_V0+1UL,    FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
+    { FD_TXN_V0,      0UL,                 0UL,                 MAX_TX_ACCOUNT_LOCKS_V0,        FD_RUNTIME_EXECUTE_SUCCESS                },
+    { FD_TXN_V0,      0UL,                 0UL,                 MAX_TX_ACCOUNT_LOCKS_V0+1UL,    FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
+    { FD_TXN_VLEGACY, 0UL,                 0UL,                 MAX_TX_ACCOUNT_LOCKS_V0+1UL,    FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
   };
 
   for( ulong c=0UL; c<sizeof(cases)/sizeof(cases[0]); c++ ) {
     TXN( txnp )->transaction_version = cases[c].version;
-    env->bank->f.features.increase_tx_v1_account_lock_limit_96 = cases[c].feature;
+    env->bank->f.features.increase_tx_v1_account_lock_limit_96  = cases[c].feature_96;
+    env->bank->f.features.increase_tx_v1_account_lock_limit_128 = cases[c].feature_128;
     txn_out->accounts.cnt = (uchar)cases[c].cnt;
     FD_TEST( fd_executor_validate_account_locks( env->bank, &env->txn_in, txn_out )==cases[c].err );
   }
 
   /* Duplicates past the old limit are still caught */
   TXN( txnp )->transaction_version = FD_TXN_V1;
-  env->bank->f.features.increase_tx_v1_account_lock_limit_96 = 0UL;
+  env->bank->f.features.increase_tx_v1_account_lock_limit_96  = 0UL;
+  env->bank->f.features.increase_tx_v1_account_lock_limit_128 = 0UL;
   txn_out->accounts.cnt = (uchar)MAX_TX_ACCOUNT_LOCKS;
   txn_out->accounts.keys[ MAX_TX_ACCOUNT_LOCKS-1UL ] = txn_out->accounts.keys[ 0 ];
   FD_TEST( fd_executor_validate_account_locks( env->bank, &env->txn_in, txn_out )==FD_RUNTIME_TXN_ERR_ACCOUNT_LOADED_TWICE );

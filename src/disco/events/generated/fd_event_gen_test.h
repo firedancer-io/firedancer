@@ -147,8 +147,8 @@ fd_event_runtime_txn_fill_max( fd_event_runtime_txn_t * msg ) {
   msg->cost_programs_execution = UINT_MAX;
   msg->cost_loaded_accounts_data_size = UINT_MAX;
   msg->cost_allocated_accounts_data_size = ULONG_MAX;
-  msg->account_diffs_cnt = 96UL;
-  for( ulong k=0UL; k<96UL; k++ ) {
+  msg->account_diffs_cnt = 128UL;
+  for( ulong k=0UL; k<128UL; k++ ) {
     fd_memset( msg->account_diffs[ k ].pubkey, 0xFF, 32UL );
     fd_memset( msg->account_diffs[ k ].owner, 0xFF, 32UL );
     fd_memset( msg->account_diffs[ k ].prev_owner, 0xFF, 32UL );
@@ -162,12 +162,12 @@ fd_event_runtime_txn_fill_max( fd_event_runtime_txn_t * msg ) {
     msg->account_diffs[ k ].is_new_vote = 1;
     msg->account_diffs[ k ].is_rm_vote = 1;
   }
-  msg->writable_accounts_cnt = 96UL;
-  for( ulong k=0UL; k<96UL; k++ ) {
+  msg->writable_accounts_cnt = 128UL;
+  for( ulong k=0UL; k<128UL; k++ ) {
     fd_memset( msg->writable_accounts[ k ], 0xFF, 32UL );
   }
-  msg->readonly_accounts_cnt = 96UL;
-  for( ulong k=0UL; k<96UL; k++ ) {
+  msg->readonly_accounts_cnt = 128UL;
+  for( ulong k=0UL; k<128UL; k++ ) {
     fd_memset( msg->readonly_accounts[ k ], 0xFF, 32UL );
   }
   msg->program_ids_cnt = 64UL;
@@ -271,20 +271,20 @@ fd_event_block_completed_fill_max( fd_event_block_completed_t * msg ) {
   msg->repair_request_shred_block_id_count = UINT_MAX;
   msg->repair_request_parent_count = UINT_MAX;
   msg->repair_request_fec_root_count = UINT_MAX;
-  msg->exec_task_timing_cnt = 406885UL;
-  for( ulong k=0UL; k<406885UL; k++ ) {
+  msg->exec_task_timing_cnt = 408877UL;
+  for( ulong k=0UL; k<408877UL; k++ ) {
     msg->exec_task_timing[ k ].dispatched_time = ULONG_MAX;
     msg->exec_task_timing[ k ].done_time = ULONG_MAX;
     msg->exec_task_timing[ k ].task_type = INT_MAX;
     msg->exec_task_timing[ k ].exec_tile_idx = UCHAR_MAX;
     msg->exec_task_timing[ k ].item_count = UCHAR_MAX;
   }
-  msg->exec_task_timing_nested_cnt = 357796UL;
-  for( ulong k=0UL; k<357796UL; k++ ) {
+  msg->exec_task_timing_nested_cnt = 359788UL;
+  for( ulong k=0UL; k<359788UL; k++ ) {
     msg->exec_task_timing_nested[ k ].accounts_index_in_slot = UINT_MAX;
     msg->exec_task_timing_nested[ k ].accounts_index_in_txn = UCHAR_MAX;
   }
-  for( ulong k=0UL, rem=357796UL; k<406885UL; k++ ) {
+  for( ulong k=0UL, rem=359788UL; k<408877UL; k++ ) {
     ulong n = fd_ulong_min( rem, 32UL );
     msg->exec_task_timing[ k ].nested_cnt = (uchar)n;
     rem -= n;

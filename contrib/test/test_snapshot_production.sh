@@ -63,7 +63,7 @@ telemetry = false
     provider = "socket"
 [accounts]
     max_accounts = 2000000
-    cache_size_gib = 4
+    cache_size_gib = 5
 [runtime]
     max_live_slots = 512
     program_cache_size_mib = 320
