@@ -105,10 +105,17 @@ check_done_replies( void ) {
 /* Acknowledge requests to pause and resume compaction. */
 static void *
 mock_accdb( void * arg ) {
-  ulong * sync = arg;
+  fd_snapmk_t * ctx = arg;
+  ulong * sync = ctx->accdb_snapshot_sync;
   long deadline = fd_log_wallclock() + (long)5e9;
   while( fd_accdb_snapshot_sync_state( sync )!=FD_ACCDB_SNAPSHOT_SYNC_DONE ) {
     if( fd_accdb_snapshot_sync_state( sync )==FD_ACCDB_SNAPSHOT_SYNC_START_FULL ) {
+      /* In the recycle test the partial name becomes occupied after
+         file selection, just before snapmk tries the rename. */
+      if( ctx->pool[0].full_slot!=ULONG_MAX ) {
+        int other = openat( ctx->snap_dir_fd, ".snapshot-x0.partial", O_CREAT|O_EXCL|O_RDWR, 0600 );
+        FD_TEST( other>=0 && !close( other ) );
+      }
       fd_accdb_snapshot_sync_advance( sync, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
     }
     FD_TEST( fd_log_wallclock()<deadline );
@@ -149,7 +156,7 @@ check_start_error( fd_snapmk_t * ctx,
   ctx->accdb_shfork        = fork;
   ctx->accdb_snapshot_sync = &sync;
   pthread_t thread;
-  FD_TEST( !pthread_create( &thread, NULL, mock_accdb, &sync ) );
+  FD_TEST( !pthread_create( &thread, NULL, mock_accdb, ctx ) );
 
   ctx->snap_idx     = UINT_MAX;
   ctx->state        = SNAPMK_STATE_IDLE;
@@ -259,12 +266,31 @@ check_pool_loss( void ) {
   FD_TEST( ctx->state==SNAPMK_STATE_SLEEP && published==4UL && meta[0].sig==FD_SNAPMK_MSG_FOUND );
   fd_cstr_ncpy( ctx->final_name, names[0], sizeof(ctx->final_name) );
   FD_TEST( snap_pool_select( ctx )==0U );
+  FD_TEST( !mkdirat( dfd, ".snapshot-x0.partial", 0700 ) );
+  FD_TEST( snap_pool_select( ctx )==UINT_MAX );
+  FD_TEST( !unlinkat( dfd, ".snapshot-x0.partial", AT_REMOVEDIR ) );
+
+  /* With no free file, pick the oldest usable incremental. */
+  ctx->incremental = 1;
+  FD_TEST( snap_pool_select( ctx )==5U );
+  FD_TEST( !renameat( dfd, names[5], dfd, ".snapshot-x6.partial" ) );
+  FD_TEST( snap_pool_refresh( ctx, stem ) && snap_pool_select( ctx )==2U );
+  for( uint i=2U; i<=4U; i++ ) {
+    char partial[ FD_SNAP_NAME_MAX ];
+    FD_TEST( !symlinkat( "missing", dfd, fd_snap_pool_partial_name( partial, i ) ) );
+    FD_TEST( snap_pool_select( ctx )==(i==4U ? UINT_MAX : i+1U) );
+  }
+  for( uint i=2U; i<=4U; i++ ) {
+    char partial[ FD_SNAP_NAME_MAX ];
+    FD_TEST( !unlinkat( dfd, fd_snap_pool_partial_name( partial, i ), 0 ) );
+  }
+  FD_TEST( snap_pool_select( ctx )==2U );
+  ctx->incremental = 0;
 
   /* More completed files were lost than fit in a single burst. */
   FD_TEST( !renameat( dfd, names[0], dfd, "keep" ) );
   FD_TEST( !unlinkat( dfd, names[2], 0 ) );
   FD_TEST( !renameat( dfd, names[3], dfd, names[4] ) );
-  FD_TEST( !renameat( dfd, names[5], dfd, ".snapshot-x6.partial" ) );
   uint deleted[] = { 0U, 2U, 3U, 4U };
   for( ulong i=0UL; i<4UL; i++ ) {
     FD_TEST( !snap_pool_refresh( ctx, stem ) );
@@ -383,13 +409,11 @@ check_file_errors( void ) {
   snapmk_done_rename( ctx );
   FD_TEST( ctx->state==SNAPMK_STATE_DONE && ctx->final_sz==5UL && ctx->pool[0].full_slot==43UL );
 
-  /* Block the recycle rename and verify the old full survives. */
-  char partial[ FD_SNAP_NAME_MAX ];
-  fd_snap_pool_partial_name( partial, 0U );
-  int other = openat( dfd, partial, O_CREAT|O_EXCL|O_RDWR, 0600 );
-  FD_TEST( other>=0 && !close( other ) );
+  /* The blocked rename must leave the old full and the other file in place. */
   check_start_error( ctx, fd, 0 );
-  FD_TEST( !unlinkat( dfd, partial, 0 ) );
+  FD_TEST( snap_pool_select( ctx )==UINT_MAX );
+  FD_TEST( !unlinkat( dfd, ".snapshot-x0.partial", 0 ) );
+  FD_TEST( snap_pool_select( ctx )==0U );
   FD_TEST( !unlinkat( dfd, ctx->pool[0].name, 0 ) );
   FD_TEST( !close( fd ) && !close( dfd ) && !rmdir( dir ) );
 }
@@ -501,7 +525,7 @@ check_cancel( int             incremental,
                                    .mcache = events, .depth = 16UL, .seq_store = &event_seq };
   fd_event_tl = &reporter;
   pthread_t thread;
-  FD_TEST( !pthread_create( &thread, NULL, mock_accdb, &sync ) );
+  FD_TEST( !pthread_create( &thread, NULL, mock_accdb, ctx ) );
   after_credit( ctx, stem, &poll, &busy );
   FD_TEST( !pthread_join( thread, NULL ) );
   fd_event_tl = NULL;

@@ -1613,7 +1613,7 @@ after_credit( fd_snapmk_t *       ctx,
       if( err==FD_BACKUP_ERR_CANCELLED )             reason = "cancelled";
       if( err==FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE ) reason = "not enough disk space";
       if( err==FD_BACKUP_ERR_SHORT_WRITE )           reason = "short write";
-      if( err==FD_BACKUP_ERR_NO_FILE )               reason = "no usable snapshot file until restart";
+      if( err==FD_BACKUP_ERR_NO_FILE )               reason = "no usable snapshot file";
       FD_LOG_WARNING(( "dropped %s snapshot at slot %lu, %s: %s",
                        ctx->incremental ? "incremental" : "full", ctx->bank->f.slot, ctx->snap_dir, reason ));
     }
@@ -1701,25 +1701,44 @@ snap_pool_refresh( fd_snapmk_t *       ctx,
   return 1;
 }
 
-/* Return UINT_MAX when all files of the requested type are lost. */
+/* Skip occupied partial names for this job.  RENAME_NOREPLACE still
+   protects against a file appearing after selection. */
+static int
+snap_pool_can_recycle( fd_snapmk_t const * ctx,
+                       uint                idx ) {
+  char partial[ FD_SNAP_NAME_MAX ];
+  fd_snap_pool_partial_name( partial, idx );
+  struct stat st;
+  int err = fstatat( ctx->snap_dir_fd, partial, &st, AT_SYMLINK_NOFOLLOW ) ? errno : EEXIST;
+  if( FD_LIKELY( err==ENOENT ) ) return 1;
+  FD_LOG_WARNING(( "cannot recycle %s to %s/%s (%i-%s)", ctx->pool[ idx ].name, ctx->snap_dir, partial, err, fd_io_strerror( err ) ));
+  return 0;
+}
+
+/* Prefer the same snapshot, then a free file, then the oldest
+   snapshot we can recycle.  Return UINT_MAX if none are usable. */
 
 static uint
 snap_pool_select( fd_snapmk_t const * ctx ) {
   uint slot0 = ctx->incremental ? ctx->snap_full_max : 0U;
   uint slot1 = ctx->incremental ? ctx->snap_max      : ctx->snap_full_max;
 
-  /* if this snapshot already exists, recreate it */
+  uint slot_idx = UINT_MAX;
   for( uint i=slot0; i<slot1; i++ ) {
-    if( FD_UNLIKELY( !strcmp( ctx->pool[ i ].name, ctx->final_name ) ) ) return i;
+    fd_backup_inode_t const * inode = &ctx->pool[ i ];
+    if( !inode->name[0] ) continue;
+    if( FD_UNLIKELY( !strcmp( inode->name, ctx->final_name ) ) ) {
+      return snap_pool_can_recycle( ctx, i ) ? i : UINT_MAX;
+    }
+    if( slot_idx==UINT_MAX && inode->full_slot==ULONG_MAX ) slot_idx = i;
   }
+  if( slot_idx!=UINT_MAX ) return slot_idx;
 
-  uint  slot_idx = UINT_MAX;
-  ulong oldest   = ULONG_MAX;
+  ulong oldest = ULONG_MAX;
   for( uint i=slot0; i<slot1; i++ ) {
     if( FD_UNLIKELY( !ctx->pool[ i ].name[0] ) ) continue;
-    if( FD_UNLIKELY( ctx->pool[ i ].full_slot==ULONG_MAX ) ) return i; /* free */
     ulong slot = ctx->incremental ? ctx->pool[ i ].incr_slot : ctx->pool[ i ].full_slot;
-    if( slot<oldest ) {
+    if( slot<oldest && snap_pool_can_recycle( ctx, i ) ) {
       oldest   = slot;
       slot_idx = i;
     }

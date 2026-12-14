@@ -476,8 +476,8 @@ telemetry = true
     #
     # On boot, any excess snapshots are deleted, oldest snapshot slot
     # first.  The remaining slots form a fixed pool that snapshot
-    # production then recycles, so a newly created snapshot always
-    # replaces the oldest one.
+    # production then recycles.  Once the pool is full, the validator
+    # replaces the oldest snapshot whose partial name is available.
     #
     # A minimum of 2 is recommended so one useful snapshot remains if
     # the validator crashes while another snapshot is still being
