@@ -18,3 +18,5 @@
     tip_payment_program_addr = "T1pyyaTNZsKv2WcRAB8oVnk93mLJw2XzjtVYqCsaHqt"
     tip_distribution_authority = "8F4jGUmxF36vQ6yabnsxX6AQVXdKBhs8kGSUuRKSg8Xt"
     commission_bps = 0
+[tiles.pack]
+    max_block_size_kib = 8000

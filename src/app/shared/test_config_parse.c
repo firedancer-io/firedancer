@@ -223,7 +223,7 @@ main( int     argc,
   FD_TEST( fd_toml_parse( firedancer_default_config, firedancer_default_config_sz, pod, scratch, sizeof(scratch), NULL ) == FD_TOML_SUCCESS );
   FD_TEST( fd_config_extract_pod( pod, config ) == config );
   fd_config_validate( config );  /* exits process with code 1 on failure */
-  FD_TEST( config->tiles.pack.max_block_size_kib==8000UL );
+  FD_TEST( config->tiles.pack.max_block_size_kib==0UL );
   FD_TEST(  ulong_config_is_valid( config, &config->tiles.pack.max_block_size_kib,   0UL ) );
   FD_TEST( !ulong_config_is_valid( config, &config->tiles.pack.max_block_size_kib, 300UL ) );
   FD_TEST(  ulong_config_is_valid( config, &config->tiles.pack.max_block_size_kib, 301UL ) );

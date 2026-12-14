@@ -11,3 +11,5 @@
 [snapshots]
     [snapshots.sources]
         servers = [ "http://solana-mainnet-rpc.jumpisolated.com:8899" ]
+[tiles.pack]
+    max_block_size_kib = 8000

@@ -1768,7 +1768,7 @@ telemetry = true
         # Zero uses the protocol limit.  Pack will never exceed the
         # block size protocol limit, and log a warning on startup if
         # this value is too large.
-        max_block_size_kib = 8000
+        max_block_size_kib = 0
 
         # When a transaction consumes fewer CUs than it requests, the
         # execle and pack tiles work together to adjust the block limits
@@ -2316,19 +2316,20 @@ telemetry = true
         # validator and the rest of the network.
         max_cost_per_block = 0
 
-        # Solana has a consensus-agreed-upon limit of 16,384 data shreds
-        # (and as many parity shreds) per block with 200ms slots.  This
-        # limit prevents a malicious (or mistaken) validator from
-        # slowing down the network by producing a huge block.  When
-        # benchmarking, this limit can be the bottleneck of the whole
-        # system, so this option is provided to raise the limit.  0
-        # keeps the consensus limit; any other value is the raised
-        # number of data shreds per block, which must be a multiple of
-        # 16,384, and the block data byte limit scales with it.
+        # Solana has a protocol limit of 16,384 data shreds (and as many
+        # parity shreds) per block with 200ms slots.  When benchmarking,
+        # this limit can be the bottleneck of the whole system, so this
+        # option is provided to raise the limit.  0 keeps the consensus
+        # limit; any other value is the raised number of data shreds per
+        # block, which must be a multiple of 16,384, and the block data
+        # byte limit scales with it.
         #
         # This option should not be used in a production network, since
         # it would cause consensus violations between the validator and
         # the rest of the network.
+        #
+        # [tiles.pack.max_block_size_kib] should be set to 0 if this
+        # option is non-zero.
         max_shreds_per_block = 0
 
     # Experimental options for the bundle tile.  These should not be

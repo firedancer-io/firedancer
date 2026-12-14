@@ -430,6 +430,11 @@ fd_config_fill( fd_config_t * config,
     FD_LOG_WARNING(( "[tiles.pack.max_block_size_kib] %lu KiB exceeds the protocol limit, reducing to %lu KiB",
                      config->tiles.pack.max_block_size_kib, max_block_size_kib ));
     config->tiles.pack.max_block_size_kib = max_block_size_kib;
+  } else if( FD_UNLIKELY( config->development.bench.max_shreds_per_block &&
+                          config->tiles.pack.max_block_size_kib &&
+                          config->tiles.pack.max_block_size_kib<max_block_size_kib ) ) {
+    FD_LOG_WARNING(( "[tiles.pack.max_block_size_kib] %lu KiB caps produced blocks below [development.bench.max_shreds_per_block] (%lu shreds, %lu KiB)",
+                     config->tiles.pack.max_block_size_kib, config->development.bench.max_shreds_per_block, max_block_size_kib ));
   }
 
   if( FD_LIKELY( config->is_live_cluster) ) {
