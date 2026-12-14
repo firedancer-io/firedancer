@@ -4,6 +4,7 @@
 /* Snapshot inode/file descriptor management */
 
 #include "fd_backup.h"
+#include <errno.h>
 
 /* fd_snap_pool_layout_t describes how the snapshot pool slots are
    partitioned:
@@ -20,6 +21,14 @@ struct fd_snap_pool_layout {
 typedef struct fd_snap_pool_layout fd_snap_pool_layout_t;
 
 FD_PROTOTYPES_BEGIN
+
+/* Translate file errors before reporting them to the other tiles. */
+static inline fd_backup_err_t
+fd_snap_pool_error( int err ) {
+  if( err==ENOSPC || err==EDQUOT ) return FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE;
+  if( err==ECANCELED )             return FD_BACKUP_ERR_CANCELLED;
+  return FD_BACKUP_ERR_WRITE_FAILED;
+}
 
 FD_FN_CONST static inline fd_snap_pool_layout_t
 fd_snap_pool_layout( ulong full_max,

@@ -546,6 +546,27 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->rd_seq_cache = ULONG_MAX;
 }
 
+static void
+snapmk_file_error( fd_snapmk_t * ctx,
+                   char const *  op,
+                   int           err ) {
+  FD_LOG_WARNING(( "%s(%s/%s) failed: %i-%s", op, ctx->snap_dir, ctx->pool[ ctx->snap_idx ].name, err, fd_io_strerror( err ) ));
+  ctx->error = fd_snap_pool_error( err );
+}
+
+/* A failed write stops all writers for this snapshot. */
+
+static ulong
+snapmk_write( fd_snapmk_t * ctx,
+              void const *  buf,
+              ulong         sz ) {
+  if( FD_UNLIKELY( ctx->error ) ) return 0UL;
+  ulong wr_sz;
+  int err = fd_io_write( ctx->snap_fd, buf, sz, sz, &wr_sz );
+  if( FD_UNLIKELY( err ) ) snapmk_file_error( ctx, "write", err );
+  return wr_sz;
+}
+
 /* zip_reset discards any buffered data and assumes that the compression
    stream is clean (last frame was finished). */
 
@@ -619,21 +640,10 @@ zip_flush( fd_snapmk_t *     ctx,
   }
 
   /* Write compressed bytes to file */
-  ulong comp_wr_;
   ulong comp_sz = ctx->comp_buf.pos;
   t0 = fd_tickcount();
-  int wr_err = fd_io_write(
-      ctx->snap_fd,
-      ctx->comp,
-      comp_sz, comp_sz,
-      &comp_wr_ );
+  ulong comp_wr_ = snapmk_write( ctx, ctx->comp, comp_sz );
   t1 = fd_tickcount();
-  if( FD_UNLIKELY( wr_err ) ) {
-    FD_LOG_ERR(( "fd_io_write failed: %s", fd_io_strerror( wr_err ) ));
-  }
-  if( FD_UNLIKELY( comp_wr_ != comp_sz ) ) {
-    FD_LOG_ERR(( "fd_io_write did not write full buffer (expected %lu bytes, wrote %lu bytes)", comp_sz, comp_wr_ ));
-  }
   ctx->metrics.bytes_written    += comp_wr_;
   ctx->metrics.io_blocked_ticks += (ulong)( t1-t0 );
   if( FD_LIKELY( comp_sz ) ) fd_histf_sample( ctx->metrics.disk_write_hist, (ulong)( t1-t0 ) );
@@ -657,9 +667,11 @@ zip_end_frame( fd_snapmk_t * ctx ) {
 
 static void
 zip_align( fd_snapmk_t * ctx ) {
+  if( FD_UNLIKELY( ctx->error ) ) return;
   long off = lseek( ctx->snap_fd, 0L, SEEK_CUR );
   if( FD_UNLIKELY( off<0L ) ) {
-    FD_LOG_ERR(( "lseek failed: %i-%s", errno, fd_io_strerror( errno ) ));
+    snapmk_file_error( ctx, "lseek", errno );
+    return;
   }
   ulong uoff   = (ulong)off;
   /* Align using skippable frame */
@@ -674,21 +686,14 @@ zip_align( fd_snapmk_t * ctx ) {
     uchar frame_hdr[ 8 ];
     FD_STORE( uint, frame_hdr,   ZSTD_MAGIC_SKIPPABLE_START );
     FD_STORE( uint, frame_hdr+4, (uint)( pad_sz-8 ) );
-    ulong wr_sz_;
-    int err = fd_io_write( ctx->snap_fd, frame_hdr, 8UL, 8UL, &wr_sz_ );
-    if( FD_UNLIKELY( err ) ) {
-      FD_LOG_ERR(( "fd_io_write failed: %i-%s", err, fd_io_strerror( err ) ));
-    }
     static uchar const zero[ 4096UL ] = {0};
-    err = fd_io_write( ctx->snap_fd, zero, pad_sz-8UL, pad_sz-8UL, &wr_sz_ );
-    if( FD_UNLIKELY( err ) ) {
-      FD_LOG_ERR(( "fd_io_write failed: %i-%s", err, fd_io_strerror( err ) ));
-    }
+    ulong wr_sz = snapmk_write( ctx, frame_hdr, 8UL );
+    wr_sz      += snapmk_write( ctx, zero, pad_sz-8UL );
     long t1 = fd_tickcount();
-    ctx->metrics.bytes_written    += pad_sz;
+    ctx->metrics.bytes_written    += wr_sz;
     ctx->metrics.io_blocked_ticks += (ulong)( t1-t0 );
     fd_histf_sample( ctx->metrics.disk_write_hist, (ulong)( t1-t0 ) );
-    ctx->pool_sz[ ctx->snap_idx ] += pad_sz;
+    ctx->pool_sz[ ctx->snap_idx ] += wr_sz;
     ctx->zstd_padding_sz          += pad_sz;
   }
   atomic_store_explicit( ctx->file_off_p, aoff, memory_order_release );
@@ -796,25 +801,40 @@ snapmk_unlock( fd_snapmk_t * ctx ) {
   ctx->snap_fd = -1;
 }
 
-/* snapmk_done_rename renames the "partial" snapshot file to a proper
-   "snapshot-*.tar.zst" or "incremental-snapshot-*-*.tar.zst" file. */
+static int
+snapmk_rename( fd_snapmk_t *       ctx,
+               fd_backup_inode_t * inode,
+               char const *        name ) {
+  if( FD_UNLIKELY( syscall( SYS_renameat2, ctx->snap_dir_fd, inode->name, ctx->snap_dir_fd, name, 0U ) ) ) {
+    int err = errno;
+    FD_LOG_WARNING(( "renameat2(%s/%s, %s) failed: %i-%s", ctx->snap_dir, inode->name, name, err, fd_io_strerror( err ) ));
+    ctx->error = fd_snap_pool_error( err );
+    return 0;
+  }
+  fd_cstr_ncpy( inode->name, name, sizeof(inode->name) );
+  return 1;
+}
 
+/* Check for delayed write errors before publishing the archive. */
 static void
 snapmk_done_rename( fd_snapmk_t * ctx ) {
   long file_sz = lseek( ctx->snap_fd, 0L, SEEK_END );
   if( FD_UNLIKELY( file_sz<0L ) ) {
-    FD_LOG_ERR(( "lseek failed: %s", fd_io_strerror( errno ) ));
+    snapmk_file_error( ctx, "lseek", errno );
+    return;
   }
-  ctx->final_sz                 = (ulong)file_sz;
-  ctx->pool_sz[ ctx->snap_idx ] = ctx->final_sz;
+  while( FD_UNLIKELY( fsync( ctx->snap_fd ) ) ) {
+    int err = errno;
+    if( err==EINTR ) continue;
+    snapmk_file_error( ctx, "fsync", err );
+    return;
+  }
 
   fd_backup_inode_t * inode = &ctx->pool[ ctx->snap_idx ];
+  if( FD_UNLIKELY( !snapmk_rename( ctx, inode, ctx->final_name ) ) ) return;
   snapmk_unlock( ctx );
-  if( FD_UNLIKELY( syscall( SYS_renameat2, ctx->snap_dir_fd, inode->name,
-                           ctx->snap_dir_fd, ctx->final_name, 0U ) ) ) {
-    FD_LOG_ERR(( "renameat2(%s, %s) failed: %s", inode->name, ctx->final_name, fd_io_strerror( errno ) ));
-  }
-  fd_cstr_ncpy( inode->name, ctx->final_name, sizeof(inode->name) );
+  ctx->final_sz                 = (ulong)file_sz;
+  ctx->pool_sz[ ctx->snap_idx ] = ctx->final_sz;
 
   if( FD_UNLIKELY( ctx->incremental ) ) {
     inode->full_slot = ctx->base_slot;
@@ -839,15 +859,14 @@ snapmk_done_rename( fd_snapmk_t * ctx ) {
   ctx->state = SNAPMK_STATE_DONE;
 }
 
-/* Release the partial file after all workers have stopped. */
+/* All writers have stopped.  Only truncate a partial file. */
 
 static void
 snapmk_discard( fd_snapmk_t * ctx ) {
   fd_backup_inode_t * inode = &ctx->pool[ ctx->snap_idx ];
-  if( FD_UNLIKELY( ftruncate( ctx->snap_fd, 0L ) ) ) {
-    FD_LOG_WARNING(( "ftruncate(%s) failed: %i-%s", inode->name, errno, fd_io_strerror( errno ) ));
-  } else {
-    ctx->pool_sz[ ctx->snap_idx ] = 0UL;
+  if( FD_UNLIKELY( inode->full_slot==ULONG_MAX && ftruncate( ctx->snap_fd, 0L ) ) ) {
+    int err = errno;
+    FD_LOG_WARNING(( "ftruncate(%s/%s) failed: %i-%s", ctx->snap_dir, inode->name, err, fd_io_strerror( err ) ));
   }
   snapmk_unlock( ctx );
 }
@@ -856,7 +875,9 @@ snapmk_discard( fd_snapmk_t * ctx ) {
 static int
 snapmk_fail_result( fd_backup_err_t err ) {
   if( err==FD_BACKUP_ERR_TOO_MANY_ACCOUNTS ) return FD_EVENT_SNAPSHOT_CREATED_RESULT_TOO_MANY_INCREMENTAL_ACCOUNTS;
-  return FD_EVENT_SNAPSHOT_CREATED_RESULT_CANCELLED;
+  if( err==FD_BACKUP_ERR_CANCELLED )           return FD_EVENT_SNAPSHOT_CREATED_RESULT_CANCELLED;
+  if( err==FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE ) return FD_EVENT_SNAPSHOT_CREATED_RESULT_NOT_ENOUGH_DISK_SPACE;
+  return FD_EVENT_SNAPSHOT_CREATED_RESULT_WRITE_FAILED;
 }
 
 /* snapshot_sync_transition requests accdb to advance the snapshot sync
@@ -1314,6 +1335,29 @@ snapmk_msg_publish( fd_snapmk_t *       ctx,
   snapmk_out_wake( ctx, stem );
 }
 
+/* Count the bytes on disk even if a partial file could not be emptied.
+   Announce only completed snapshots. */
+static void
+snapmk_report_file( fd_snapmk_t *       ctx,
+                    fd_stem_context_t * stem,
+                    ulong               snap_idx ) {
+  fd_backup_inode_t * inode = &ctx->pool[ snap_idx ];
+  struct stat st;
+  if( FD_UNLIKELY( 0!=syscall( SYS_fstat, FD_SNAP_FD( snap_idx ), &st ) ) ) return;
+  ctx->pool_sz[ snap_idx ] = (ulong)st.st_size;
+  if( FD_UNLIKELY( inode->full_slot==ULONG_MAX ) ) return;
+  fd_snapmk_msg_found_t * msg = &snapmk_msg_alloc( ctx )->found;
+  *msg = (fd_snapmk_msg_found_t) {
+    .slot         = inode->incr_slot!=ULONG_MAX ? inode->incr_slot : inode->full_slot,
+    .base_slot    = inode->incr_slot!=ULONG_MAX ? inode->full_slot : ULONG_MAX,
+    .pool_idx     = (uint)snap_idx,
+    .sz           = (ulong)st.st_size,
+    .fs_timestamp = ((long)st.st_mtim.tv_sec*(long)1e9) + (long)st.st_mtim.tv_nsec
+  };
+  fd_cstr_ncpy( msg->name, inode->name, sizeof(msg->name) );
+  snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_FOUND );
+}
+
 static int
 snapshot_zstd_strategy( ZSTD_strategy strategy ) {
   switch( strategy ) {
@@ -1441,7 +1485,8 @@ after_credit( fd_snapmk_t *       ctx,
     /* accounts done, snapzp workers idle; now process status cache */
     long file_sz = lseek( ctx->snap_fd, 0L, SEEK_END );
     if( FD_UNLIKELY( file_sz<0L ) ) {
-      FD_LOG_ERR(( "lseek failed: %i-%s", errno, fd_io_strerror( errno ) ));
+      snapmk_file_error( ctx, "lseek", errno );
+      break;
     }
     ctx->pool_sz[ ctx->snap_idx ] = (ulong)file_sz;
     snapmk_status_cache_prepare( ctx );
@@ -1521,12 +1566,17 @@ after_credit( fd_snapmk_t *       ctx,
       }
       if( ctx->rd_reset_pending || ctx->zp_ack_pending || stem->cr_avail[ ctx->out.out_idx ]<SNAPMK_STEM_BURST ) break;
       snapmk_discard( ctx );
+      snapmk_report_file( ctx, stem, ctx->snap_idx );
       snapshot_sync_transition( ctx, FD_ACCDB_SNAPSHOT_SYNC_RUNNING, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
     }
     fd_backup_err_t err = ctx->error;
-    if( err==FD_BACKUP_ERR_CANCELLED ) {
-      FD_LOG_WARNING(( "cancelled %s snapshot at slot %lu",
-                       ctx->incremental ? "incremental" : "full", ctx->bank->f.slot ));
+    if( err!=FD_BACKUP_ERR_TOO_MANY_ACCOUNTS ) {
+      char const * reason = "write failed";
+      if( err==FD_BACKUP_ERR_CANCELLED )             reason = "cancelled";
+      if( err==FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE ) reason = "not enough disk space";
+      if( err==FD_BACKUP_ERR_SHORT_WRITE )           reason = "short write";
+      FD_LOG_WARNING(( "dropped %s snapshot at slot %lu, %s: %s",
+                       ctx->incremental ? "incremental" : "full", ctx->bank->f.slot, ctx->snap_dir, reason ));
     }
     ctx->end_time = fd_log_wallclock();
     ulong type = ctx->incremental ? FD_METRICS_ENUM_SNAP_TYPE_V_INCREMENTAL_IDX : FD_METRICS_ENUM_SNAP_TYPE_V_FULL_IDX;
@@ -1559,23 +1609,7 @@ after_credit( fd_snapmk_t *       ctx,
       ctx->state = SNAPMK_STATE_SLEEP;
       break;
     }
-    ulong snap_idx = ctx->startup_pool_idx++;
-    fd_backup_inode_t * inode = &ctx->pool[ snap_idx ];
-    struct stat st;
-    if( FD_UNLIKELY( 0!=syscall( SYS_fstat, FD_SNAP_FD( snap_idx ), &st ) ) ) break;
-    ctx->pool_sz[ snap_idx ] = (ulong)st.st_size;
-    if( FD_UNLIKELY( inode->full_slot==ULONG_MAX ) ) break;
-    fd_snapmk_msg_found_t * msg = &snapmk_msg_alloc( ctx )->found;
-    *msg = (fd_snapmk_msg_found_t) {
-      .slot         = inode->incr_slot!=ULONG_MAX ? inode->incr_slot : inode->full_slot,
-      .base_slot    = inode->incr_slot!=ULONG_MAX ? inode->full_slot : ULONG_MAX,
-      .pool_idx     = (uint)snap_idx,
-      .fs_timestamp = LONG_MAX
-    };
-    fd_cstr_ncpy( msg->name, inode->name, sizeof(msg->name) );
-    msg->sz           = (ulong)st.st_size;
-    msg->fs_timestamp = ((long)st.st_mtim.tv_sec*(long)1e9) + (long)st.st_mtim.tv_nsec;
-    snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_FOUND );
+    snapmk_report_file( ctx, stem, ctx->startup_pool_idx++ );
     break;
   }
   default:
@@ -1652,16 +1686,8 @@ snap_pool_acquire( fd_snapmk_t *       ctx,
   FD_LOG_INFO(( "evicting old snapshot file: %s", inode->name ));
   char partial_name[ sizeof(inode->name) ];
   fd_snap_pool_partial_name( partial_name, snap_pool_idx );
-  if( FD_UNLIKELY( syscall( SYS_renameat2, ctx->snap_dir_fd, inode->name,
-                           ctx->snap_dir_fd, partial_name, 0U ) ) ) {
-    FD_LOG_ERR(( "renameat2(%s, %s) failed: %s", inode->name, partial_name, fd_io_strerror( errno ) ));
-  }
-  fd_cstr_ncpy( inode->name, partial_name, sizeof(inode->name) );
+  if( FD_UNLIKELY( !snapmk_rename( ctx, inode, partial_name ) ) ) return snap_pool_idx;
 
-  if( FD_UNLIKELY( ftruncate( snap_fd, 0L ) ) ) {
-    FD_LOG_ERR(( "ftruncate(%s) failed: %s", inode->name, fd_io_strerror( errno ) ));
-  }
-  ctx->pool_sz[ snap_pool_idx ] = 0UL;
   inode->full_slot = ULONG_MAX;
   inode->incr_slot = ULONG_MAX;
   return snap_pool_idx;
@@ -1750,13 +1776,10 @@ snap_start( fd_snapmk_t *                  ctx,
              "snapshot-%lu-%s.tar.zst", ctx->bank->f.slot, encoded_hash ) );
   }
 
-  uint snap_idx = snap_pool_acquire( ctx, stem );
-  if( FD_UNLIKELY( snap_idx==UINT_MAX ) ) {
-    snapshot_sync_transition( ctx, FD_ACCDB_SNAPSHOT_SYNC_RUNNING, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
-    return 0; /* not ready */
-  }
-  ctx->snap_idx = snap_idx;
+  atomic_store_explicit( ctx->file_off_p, 0UL, memory_order_relaxed );
+  ctx->snap_idx = snap_pool_acquire( ctx, stem );
   ctx->snap_fd  = FD_SNAP_FD( ctx->snap_idx );
+  if( FD_UNLIKELY( ctx->error ) ) return -1;
 
   snapmk_msg_alloc( ctx )->started = (fd_snapmk_msg_started_t) {
     .slot      = ctx->bank->f.slot,
@@ -1766,14 +1789,15 @@ snap_start( fd_snapmk_t *                  ctx,
   snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_STARTED );
 
   if( FD_UNLIKELY( ftruncate( ctx->snap_fd, 0L ) ) ) {
-    FD_LOG_ERR(( "ftruncate(%s) failed: %i-%s", ctx->pool[ ctx->snap_idx ].name, errno, fd_io_strerror( errno ) ));
+    snapmk_file_error( ctx, "ftruncate", errno );
+    return -1;
+  }
+  if( FD_UNLIKELY( lseek( ctx->snap_fd, 0L, SEEK_SET )<0L ) ) {
+    snapmk_file_error( ctx, "lseek", errno );
+    return -1;
   }
   ctx->pool_sz[ ctx->snap_idx ] = 0UL;
-  if( FD_UNLIKELY( lseek( ctx->snap_fd, 0L, SEEK_SET )<0L ) ) {
-    FD_LOG_ERR(( "lseek(%s) failed: %i-%s", ctx->pool[ ctx->snap_idx ].name, errno, fd_io_strerror( errno ) ));
-  }
 
-  atomic_store_explicit( ctx->file_off_p,              0UL,               memory_order_relaxed );
   atomic_store_explicit( ctx->appendvec_slot_ticket_p, ctx->bank->f.slot, memory_order_relaxed );
 
   /* compression buffers */
