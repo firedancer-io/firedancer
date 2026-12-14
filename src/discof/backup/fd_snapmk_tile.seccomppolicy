@@ -83,6 +83,7 @@ fcntl: (and (>= (arg 0) pool_min_fd)
 # snapshot: a completed snapshot is renamed from its
 # ".snapshot-x<i>.partial" placeholder name to the final snapshot name,
 # and an evicted snapshot is renamed back to its placeholder name.
+# RENAME_NOREPLACE prevents overwriting a file added by the operator.
 #
 # arg 0 is the file descriptor for the directory that the file is
 # being renamed from.
@@ -92,7 +93,7 @@ fcntl: (and (>= (arg 0) pool_min_fd)
 # one used in arg 0.
 renameat2: (and (eq (arg 0) dir_fd)
                 (eq (arg 2) dir_fd)
-                (eq (arg 4) 0))
+                (eq (arg 4) 1))
 
 # snapshot manifest: vote account reads on accdb cache miss
 preadv2: (eq (arg 0) accdb_ro_fd)

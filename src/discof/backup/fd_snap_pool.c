@@ -16,8 +16,8 @@ fd_snap_pool_recover( int                 snapshots_fd,
   FD_TEST( pool_max && pool_max<=FD_SNAP_MAX );
 
   struct stat pool_st[ FD_SNAP_MAX ];
-  int         found  [ FD_SNAP_MAX ] = {0};
   for( uint i=0U; i<pool_max; i++ ) {
+    pool[ i ].name[0] = '\0';
     if( FD_UNLIKELY( -1==syscall( SYS_fstat, FD_SNAP_FD( i ), &pool_st[ i ] ) ) )
       FD_LOG_ERR(( "fstat(snapshot pool fd %d) failed (%i-%s), was the snapshot pool initialized on boot?",
                    FD_SNAP_FD( i ), errno, fd_io_strerror( errno ) ));
@@ -43,27 +43,27 @@ fd_snap_pool_recover( int                 snapshots_fd,
       if( FD_UNLIKELY( -1==fstatat( snapshots_fd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW ) ) ) continue;
 
       for( uint i=0U; i<pool_max; i++ ) {
-        if( FD_LIKELY( found[ i ] ) ) continue;
+        if( FD_LIKELY( pool[ i ].name[0] ) ) continue;
         if( FD_LIKELY( st.st_dev!=pool_st[ i ].st_dev || st.st_ino!=pool_st[ i ].st_ino ) ) continue;
 
-        if( FD_UNLIKELY( strlen( entry->d_name )>=sizeof(pool[ i ].name) ) )
-          FD_LOG_ERR(( "snapshot pool file name `%s` too long", entry->d_name ));
-        fd_cstr_ncpy( pool[ i ].name, entry->d_name, sizeof(pool[ i ].name) );
+        if( FD_UNLIKELY( strlen( entry->d_name )>=sizeof(pool[ i ].name) ) ) continue;
 
         int is_zstd;
         uchar decoded_hash[ FD_HASH_FOOTPRINT ];
         if( FD_UNLIKELY( -1==fd_ssarchive_parse_filename( entry->d_name, &pool[ i ].full_slot, &pool[ i ].incr_slot, decoded_hash, &is_zstd ) ) ) {
+          char partial[ FD_SNAP_NAME_MAX ];
+          if( strcmp( entry->d_name, fd_snap_pool_partial_name( partial, i ) ) ) continue;
           pool[ i ].full_slot = ULONG_MAX;
           pool[ i ].incr_slot = ULONG_MAX;
         }
-        found[ i ] = 1;
+        fd_cstr_ncpy( pool[ i ].name, entry->d_name, sizeof(pool[ i ].name) );
         break;
       }
     }
   }
 
   for( uint i=0U; i<pool_max; i++ ) {
-    if( FD_UNLIKELY( !found[ i ] ) )
-      FD_LOG_ERR(( "snapshot pool fd %d has no directory entry in `%s`", FD_SNAP_FD( i ), snapshots_path ));
+    if( FD_UNLIKELY( !pool[ i ].name[0] ) )
+      FD_LOG_WARNING(( "snapshot pool fd %d has no managed name in `%s`, skipping until restart", FD_SNAP_FD( i ), snapshots_path ));
   }
 }
