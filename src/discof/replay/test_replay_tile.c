@@ -205,6 +205,7 @@ static ulong mock_txncache_fork_id_next;
 static ulong mock_progcache_fork_id_next;
 static ushort mock_accdb_fork_id_next;
 static fd_accdb_metrics_t mock_accdb_metrics; /* metrics_write without an accdb */
+static int   mock_accdb_sweeping;  /* fd_accdb_snapshot_sweeping without an accdb */
 static int   mock_epoch_boundary_enabled;
 static int   mock_snapshot_boot;
 
@@ -281,6 +282,7 @@ mock_runtime_block_execute_prepare_fn( fd_banks_t *         banks FD_PARAM_UNUSE
 #define fd_progcache_attach_child            mock_progcache_attach_child_fn
 #define fd_accdb_attach_child                mock_accdb_attach_child_fn
 #define fd_accdb_requests_pending(a)         ( (a) ? (fd_accdb_requests_pending)(a) : 0 )
+#define fd_accdb_snapshot_sweeping(a)        ( (a) ? (fd_accdb_snapshot_sweeping)(a) : mock_accdb_sweeping )
 #define fd_txncache_cancel_fork(tc,f)        ((void)(tc),(void)(f))
 #define fd_progcache_cancel_fork(c,f)        ((void)(c),(void)(f))
 #define fd_accdb_purge(a,f)                  ((void)(a),(void)(f))
@@ -1428,6 +1430,10 @@ test_snapshot_intervals_use_block_height( void ) {
   FD_TEST( !incremental );
   FD_TEST( ctx->snapmk.next_full_block_height==100000UL );
 
+  /* Due, but accdb still sweeps the last snapshot: wait (no bank pinned) */
+  mock_accdb_sweeping = 1;
+  FD_TEST( !snapshot_due_for_root( ctx, 99999UL, 250001UL, 100000UL, 100000UL, &incremental ) );
+  mock_accdb_sweeping = 0;
   FD_TEST( snapshot_due_for_root( ctx, 99999UL, 250001UL, 100000UL, 100000UL, &incremental ) );
   FD_TEST( !incremental );
 

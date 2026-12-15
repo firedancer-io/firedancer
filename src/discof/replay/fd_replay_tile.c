@@ -3570,6 +3570,11 @@ snapshot_due_for_root( fd_replay_tile_t * ctx,
   *out_incremental = 0;
   if( FD_LIKELY( !ctx->snapmk.supported || ctx->snapmk.active ) ) return 0;
 
+  /* accdb starts the next snapshot only after sweeping what the last
+     one kept.  Wait for a later root rather than pin the bank (and so
+     the root) meanwhile. */
+  if( FD_UNLIKELY( fd_accdb_snapshot_sweeping( ctx->accdb ) ) ) return 0;
+
   int   caught_up   = ctx->caught_up; /* suspend periodic snaps until caught up */
   ulong full_target = ULONG_MAX;
   ulong interval    = ctx->snapmk.full_interval_blocks;
@@ -4509,8 +4514,8 @@ admin_snap_create( fd_replay_tile_t *  ctx,
     return;
   }
 
-  if( FD_UNLIKELY( ctx->snapmk.active ) ) {
-    FD_LOG_WARNING(( "admin requested snapshot creation, but currently busy creating another snapshot. ignoring ..." ));
+  if( FD_UNLIKELY( ctx->snapmk.active || fd_accdb_snapshot_sweeping( ctx->accdb ) ) ) {
+    FD_LOG_WARNING(( "admin requested snapshot creation, but currently busy creating (or cleaning up after) another snapshot. ignoring ..." ));
     admin_respond( ctx, stem, FD_ADMINCTL_CMD_SNAP_CREATE, FD_SNAPSHOT_CREATE_RESULT_BUSY );
     return;
   }

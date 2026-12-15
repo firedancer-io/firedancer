@@ -554,6 +554,14 @@ fd_accdb_read_one_snap( fd_accdb_t *  accdb,
                         uchar *       out_data,
                         ulong *       out_data_len );
 
+/* fd_accdb_snapshot_sweeping returns 1 while accdb still frees what the
+   last snapshot kept.  accdb starts the next snapshot only after that,
+   so a caller should not pin a snapshot bank (and so the root) until
+   this returns 0. */
+
+int
+fd_accdb_snapshot_sweeping( fd_accdb_t const * accdb );
+
 /* fd_accdb_snap_locate looks up the versions of the cnt pubkeys a
    snapshot of root generation snap_gen holds, in lock-step (the cache
    misses overlap), and sets out_key[i] to the file offset of pubkey

@@ -3458,6 +3458,11 @@ fd_accdb_read_one_snap( fd_accdb_t *  accdb,
   return result;
 }
 
+int
+fd_accdb_snapshot_sweeping( fd_accdb_t const * accdb ) {
+  return fd_accdb_shmem_snap_sweeping( accdb->shmem );
+}
+
 void
 fd_accdb_snap_locate( fd_accdb_t *  accdb,
                       uint          snap_gen,
