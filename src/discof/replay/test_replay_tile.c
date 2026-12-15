@@ -1541,10 +1541,11 @@ test_snapshot_found_deleted_state( fd_wksp_t * wksp ) {
   FD_TEST( ctx->snapmk.snap_finished_full==200UL );
   FD_TEST( ctx->snapmk.base_slot==200UL );
 
+  /* Another file can still contain the same full snapshot. */
   del->slot = 200UL;
   msg_snapmk( ctx, NULL, FD_SNAPMK_MSG_DELETED, in_idx, chunk0 );
   FD_TEST( ctx->snapmk.snap_finished_full==0UL );
-  FD_TEST( ctx->snapmk.base_slot==ULONG_MAX );
+  FD_TEST( ctx->snapmk.base_slot==200UL );
 
   del->slot      = 250UL;
   del->base_slot = 200UL; /* incremental */
@@ -1768,7 +1769,7 @@ test_wait_info_produced_incr_cnt( fd_wksp_t * wksp ) {
   FD_TEST( ctx->snapmk.snap_produced_incr_cnt==1UL );
   FD_TEST( ctx->snapmk.base_slot==700UL );
 
-  /* A full missing from the first scan never generates a DELETED message. */
+  /* Only snapmk can confirm that the last copy of the full is gone. */
   ulong refcnt = root->refcnt;
   msg->failed = (fd_snapmk_msg_failed_t){ .base_slot = 700UL, .err = FD_BACKUP_ERR_MISSING_BASE };
   root->refcnt++;

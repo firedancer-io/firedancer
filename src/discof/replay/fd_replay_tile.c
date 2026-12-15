@@ -4399,7 +4399,6 @@ msg_snapmk( fd_replay_tile_t *  ctx,
        watermark would claim one that no longer exists. */
     fd_snapmk_msg_deleted_t const * deleted = fd_chunk_to_laddr( ctx->in[ in_idx ].mem, chunk );
     if( FD_UNLIKELY( deleted->base_slot==ULONG_MAX ) ) {
-      if( deleted->slot==ctx->snapmk.base_slot          ) ctx->snapmk.base_slot          = ULONG_MAX;
       if( deleted->slot==ctx->snapmk.snap_finished_full ) ctx->snapmk.snap_finished_full = 0UL;
     } else {
       if( deleted->slot==ctx->snapmk.snap_finished_incr ) ctx->snapmk.snap_finished_incr = 0UL;
