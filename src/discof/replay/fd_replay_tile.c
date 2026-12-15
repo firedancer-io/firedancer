@@ -1832,11 +1832,6 @@ try_become_leader( fd_replay_tile_t *  ctx,
   fd_hash_t const * parent_block_id = &ctx->votor_leader->parent_block_id;
   fd_block_id_t     parent_key      = fd_block_id( parent_slot, parent_block_id->uc );
 
-  fd_block_id_ele_t * block_id_ele = fd_block_id_map_ele_query( ctx->block_id_map, &parent_key, NULL, ctx->block_id_arr );
-  if( FD_UNLIKELY( !block_id_ele ) ) return 0;
-  fd_bank_t * reset_bank = fd_banks_bank_query( ctx->banks, fd_block_id_ele_get_idx( ctx->block_id_arr, block_id_ele ) );
-  if( FD_UNLIKELY( !reset_bank || reset_bank->bank_seq!=block_id_ele->bank_seq || reset_bank->state!=FD_BANK_STATE_FROZEN ) ) return 0;
-
   /* A finalization above the parent, or a root that excludes it, means
      we should give up our leader slot. */
   if( FD_UNLIKELY( ( ctx->votor_final->slot!=ULONG_MAX && ctx->votor_final->slot>parent_slot ) ||
@@ -1853,6 +1848,11 @@ try_become_leader( fd_replay_tile_t *  ctx,
     ctx->next_leader_slot = ULONG_MAX;
     return 0;
   }
+
+  fd_block_id_ele_t * block_id_ele = fd_block_id_map_ele_query( ctx->block_id_map, &parent_key, NULL, ctx->block_id_arr );
+  if( FD_UNLIKELY( !block_id_ele ) ) return 0;
+  fd_bank_t * reset_bank = fd_banks_bank_query( ctx->banks, fd_block_id_ele_get_idx( ctx->block_id_arr, block_id_ele ) );
+  if( FD_UNLIKELY( !reset_bank || reset_bank->bank_seq!=block_id_ele->bank_seq || reset_bank->state!=FD_BANK_STATE_FROZEN ) ) return 0;
 
   if( FD_UNLIKELY( !fd_banks_can_start_bank( ctx->banks ) ) ) return 0;
   if( FD_UNLIKELY( ctx->halt_replay ) ) return 0;
@@ -2241,7 +2241,9 @@ try_fini_leader( fd_replay_tile_t *  ctx,
      the parent is confirmed: tell it to give the slot up.  The bank dies
      on the aborted slot ended that comes back. */
 
-  if( FD_UNLIKELY( ctx->leader_parent_unconfirmed && ctx->leader_bank && ctx->votor_parent_ready_slot>ctx->leader_bank->f.slot ) ) {
+  if( FD_UNLIKELY( ctx->leader_parent_unconfirmed && ctx->leader_bank && ( ctx->votor_parent_ready_slot>ctx->leader_bank->f.slot ||
+                     ( ctx->votor_final->slot!=ULONG_MAX && ctx->votor_final->slot>=ctx->leader_bank->f.slot ) ||
+                     ( ctx->consensus_root_slot!=ULONG_MAX && ctx->consensus_root_slot>=ctx->leader_bank->f.slot ) ) ) ) {
     ctx->metrics.leader_window_superseded++;
     ctx->leader_parent_unconfirmed = 0;
     fd_replay_abandon_leader_t * msg = fd_chunk_to_laddr( ctx->replay_out->mem, ctx->replay_out->chunk );
@@ -2251,14 +2253,18 @@ try_fini_leader( fd_replay_tile_t *  ctx,
   }
 
   /* Certs skipped our window while it was switching parent, before the
-     new bank was built.  The new parent may never freeze, so don't wait
-     for it: build nothing, and tell pack to give the slot up.  Pack
-     still drains the old bank first, so motor sends the marker and its
-     drain report releases the old bank as usual.  The aborted slot
-     ended that follows finds no leader bank. */
+     new bank was built, or a finalization or root settled past it, as
+     above.  The new parent may never freeze, so don't wait for it:
+     build nothing, and tell pack to give the slot up.  Pack still
+     drains the old bank first, so motor sends the marker and its drain
+     report releases the old bank as usual.  The aborted slot ended
+     that follows finds no leader bank. */
 
   fd_votor_leader_t * sw = ctx->votor_leader_switch;
-  if( FD_UNLIKELY( sw->slot!=ULONG_MAX && ctx->votor_parent_ready_slot>sw->slot ) ) {
+  if( FD_UNLIKELY( sw->slot!=ULONG_MAX &&
+                   ( ctx->votor_parent_ready_slot>sw->slot ||
+                     ( ctx->votor_final->slot!=ULONG_MAX && ctx->votor_final->slot>=sw->slot ) ||
+                     ( ctx->consensus_root_slot!=ULONG_MAX && ctx->consensus_root_slot>=sw->slot ) ) ) ) {
     FD_TEST( !ctx->leader_bank );
     ctx->metrics.leader_window_superseded++;
     fd_replay_abandon_leader_t * msg = fd_chunk_to_laddr( ctx->replay_out->mem, ctx->replay_out->chunk );
@@ -2626,9 +2632,11 @@ try_update_parent_bank( fd_replay_tile_t *  ctx,
   if( FD_LIKELY( switch_parent->slot==ULONG_MAX ) ) return 0;
   FD_TEST( ctx->is_leader && !ctx->leader_bank );
 
-  /* Certs skipped our window: try_fini_leader gives the slot up instead,
-     even if the new parent is frozen. */
-  if( FD_UNLIKELY( ctx->votor_parent_ready_slot>switch_parent->slot ) ) return 0;
+  /* Certs skipped our window: try_fini_leader gives the slot up
+     instead, even if the new parent is frozen. */
+  if( FD_UNLIKELY( ctx->votor_parent_ready_slot>switch_parent->slot ||
+                   ( ctx->votor_final->slot!=ULONG_MAX && ctx->votor_final->slot>=switch_parent->slot ) ||
+                   ( ctx->consensus_root_slot!=ULONG_MAX && ctx->consensus_root_slot>=switch_parent->slot ) ) ) return 0;
 
   fd_block_id_t       parent_key = fd_block_id( switch_parent->parent_slot, switch_parent->parent_block_id.uc );
   fd_block_id_ele_t * parent_ele = fd_block_id_map_ele_query( ctx->block_id_map, &parent_key, NULL, ctx->block_id_arr );
@@ -3488,7 +3496,9 @@ can_process_rotor_fec( fd_replay_tile_t       * ctx,
   }
 
   /* A block's first FEC set needs a staging lane.  This comes after the
-     eviction decision so that a wait for a lane doesn't shadow it. */
+     eviction decision so that a wait for a lane doesn't shadow it.  If
+     this is a postfix on a parent switch block, we let it through
+     because it could cancel execution on a prefix and free up a lane. */
   if( FD_UNLIKELY( fec->fec_set_idx==0U && fd_sched_fec_waits_for_lane( ctx->sched, parent_bank_idx, 1 ) ) ) {
     ctx->metrics.lane_wait++;
     return PROCESS_FEC_FULL;
@@ -4576,6 +4586,13 @@ returnable_frag( fd_replay_tile_t *  ctx,
             msg->slot = leader->slot;
             publish_replay_out( ctx, stem, REPLAY_SIG_CONFIRM_PARENT, sizeof(fd_replay_confirm_parent_t) );
           }
+        } else if( FD_UNLIKELY( ctx->highwater_leader_slot!=ULONG_MAX && leader->slot<=ctx->highwater_leader_slot ) ) {
+          /* A LEADER for a window we already started, and gave up on
+             while it was still in flight: a finalization or root (eg.
+             from a replayed footer) settled past our optimistic slot
+             before votor's LEADER for it was read.  Every real LEADER
+             names a later window, so drop it rather than rearm the slot
+             being abandoned. */
         } else {
           if( FD_LIKELY( !ctx->is_leader ) ) ctx->leader_parent_unconfirmed = 0; /* an armed start that never began */
           *ctx->votor_leader    = *leader;

@@ -2922,6 +2922,10 @@ after_frag( fd_votor_tile_t *   ctx,
     chunk->leader = (fd_votor_leader_t){ .slot = slot, .parent_slot = block->slot, .parent_block_id = FD_LOAD( fd_hash_t, block->hash.uc ), .parent_ready_ns = fd_clock_tile_now( ctx->clock ) };
     fd_stem_publish( stem, OUT_IDX_VOTOR, FD_VOTOR_SIG_OPTIMISTIC_LEADER, ctx->votor_out_chunk, sizeof(fd_votor_msg_t), 0UL, fd_frag_meta_ts_comp( fd_tickcount() ), fd_frag_meta_ts_comp( fd_tickcount() ) );
     ctx->votor_out_chunk = fd_dcache_compact_next( ctx->votor_out_chunk, sizeof(fd_votor_msg_t), ctx->votor_out_chunk0, ctx->votor_out_wmark );
+
+    ulong reward_slot = fd_ulong_sat_sub( ctx->optimistic_leader_slot, FD_NUM_SLOTS_FOR_REWARD );
+    publish_reward_cert( ctx, stem, reward_slot ); /* only first slot in window may be created without a parentReady */
+
     if( FD_UNLIKELY( ctx->failover_enabled ) ) failover_after_leader( ctx, stem );
     break;
   }
