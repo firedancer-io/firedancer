@@ -40,7 +40,7 @@ struct fd_snaprd {
 
   ulong idle_cnt;
 
-  fd_accdb_shmem_t * accdb;
+  fd_accdb_shmem_t const * accdb;
 
   /* Partitions left to read, captured at scan start (unordered) */
   struct {
