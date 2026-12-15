@@ -58,6 +58,7 @@ test_seek( int     fd,
 #undef fd_banks_bank_query
 
 #include <pthread.h>
+#include <sys/wait.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/resource.h>
@@ -702,12 +703,87 @@ check_capture_handshake( void ) {
   FD_TEST( seq==1UL && meta[0].sig==FD_SNAPMK_MSG_CTRL_READ );
 }
 
+/* A reader holding the oldest snapshot file only delays recycling it
+   briefly: snapmk drops the snapshot (replay holds its bank meanwhile)
+   and leaves the file as it was.  Once unlocked, recycling works. */
+static void
+check_recycle_busy( void ) {
+  static fd_snapmk_t ctx[1];
+  fd_frag_meta_t meta[16] = {0};
+  fd_frag_meta_t * mcache = meta;
+  ulong depth = 16UL, seq = 0UL, credits = 16UL, min_credits = 16UL;
+  int reliable = 1;
+  fd_stem_context_t stem[1] = {{
+    .mcaches = &mcache, .seqs = &seq, .depths = &depth,
+    .cr_avail = &credits, .min_cr_avail = &min_credits,
+    .cr_decrement_amount = 1UL, .out_reliable = &reliable
+  }};
+  uchar out[4096] __attribute__((aligned(FD_CHUNK_ALIGN)));
+  ulong published = 0UL;
+  ctx->out.mem      = out;
+  ctx->out.chunk    = 0UL;
+  ctx->out.wmark    = (sizeof(out)-sizeof(fd_snapmk_msg_t))/FD_CHUNK_SZ;
+  ctx->out.seq_prod = &published;
+
+  char dir[] = "/tmp/test_snapmk_tile.XXXXXX";
+  FD_TEST( mkdtemp( dir ) );
+  int dfd = open( dir, O_RDONLY|O_DIRECTORY );
+  FD_TEST( dfd>=0 );
+  fd_cstr_ncpy( ctx->snap_dir, dir, sizeof(ctx->snap_dir) );
+  ctx->snap_dir_fd = dfd;
+  char const * name = "snapshot-40-11111111111111111111111111111111.tar.zst";
+  int fd = openat( dfd, name, O_CREAT|O_EXCL|O_RDWR, 0600 );
+  FD_TEST( fd>=0 && write( fd, "full", 4UL )==4L );
+  pool_fds[0]            = fd;
+  ctx->snap_idx          = 0U;
+  ctx->snap_fd           = fd;
+  ctx->pool[0].full_slot = 40UL;
+  ctx->pool[0].incr_slot = ULONG_MAX;
+  fd_cstr_ncpy( ctx->pool[0].name, name, sizeof(ctx->pool[0].name) );
+
+  /* A reader process (locks are per process) holds the file */
+  int ready[2], go[2];
+  FD_TEST( !pipe( ready ) && !pipe( go ) );
+  pid_t pid = fork();
+  FD_TEST( pid>=0 );
+  if( !pid ) {
+    struct flock rd = { .l_type = F_RDLCK, .l_whence = SEEK_SET };
+    char c = (char)!fcntl( fd, F_SETLK, &rd );
+    if( write( ready[1], &c, 1UL )!=1L || read( go[0], &c, 1UL )!=1L ) _exit( 1 );
+    _exit( 0 );
+  }
+  char c = 0;
+  FD_TEST( read( ready[0], &c, 1UL )==1L && c );
+
+  FD_TEST( !snap_pool_recycle( ctx, stem ) );
+  FD_TEST( ctx->error==FD_BACKUP_ERR_WRITE_FAILED );
+  FD_TEST( ctx->pool[0].full_slot==40UL && !strcmp( ctx->pool[0].name, name ) );
+  FD_TEST( !faccessat( dfd, name, F_OK, 0 ) );
+  FD_TEST( seq==1UL && meta[0].sig==FD_SNAPMK_MSG_DELETED ); /* FAIL re-advertises it */
+
+  /* The reader is done: the file is recycled */
+  FD_TEST( write( go[1], &c, 1UL )==1L );
+  int wstatus;
+  FD_TEST( waitpid( pid, &wstatus, 0 )==pid && WIFEXITED( wstatus ) && !WEXITSTATUS( wstatus ) );
+  ctx->error = FD_BACKUP_SUCCESS;
+  FD_TEST( snap_pool_recycle( ctx, stem ) );
+  FD_TEST( ctx->pool[0].full_slot==ULONG_MAX && !ctx->error );
+  char partial[ FD_SNAP_NAME_MAX ];
+  FD_TEST( !strcmp( ctx->pool[0].name, fd_snap_pool_partial_name( partial, 0U ) ) );
+
+  FD_TEST( !unlinkat( dfd, partial, 0 ) );
+  FD_TEST( !close( fd ) && !close( dfd ) && !rmdir( dir ) );
+  close( ready[0] ); close( ready[1] ); close( go[0] ); close( go[1] );
+  pool_fds[0] = -1;
+}
+
 int
 main( int     argc,
       char ** argv ) {
   fd_boot( &argc, &argv );
   check_disk_flush();
   check_capture_handshake();
+  check_recycle_busy();
   check_done_replies();
   check_file_errors();
   check_pool_loss();

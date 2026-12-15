@@ -118,6 +118,10 @@ FD_STATIC_ASSERT( SNAPMK_STATE_STARTUP_BURST==FD_METRICS_ENUM_SNAPMK_JOB_STATE_V
 #define IDLE_THRES (16384UL)   /* no of idle busy loop iters before sleeping */
 #define IDLE_SLEEP ((long)1e6) /* sleep duration (nanoseconds) */
 
+/* recycling a snapshot file waits at most ~10 ms for readers to unlock it */
+#define SNAPMK_RECYCLE_LOCK_TRIES (100UL)
+#define SNAPMK_RECYCLE_LOCK_WAIT  ((long)1e5) /* nanoseconds */
+
 struct fd_snapmk {
   uint state;
   fd_backup_err_t error;
@@ -1845,16 +1849,29 @@ snap_pool_recycle( fd_snapmk_t *       ctx,
   fd_backup_inode_t * inode = &ctx->pool[ ctx->snap_idx ];
   if( inode->full_slot==ULONG_MAX ) return snapmk_check_active( ctx );
 
-  /* Ask consumers to unlock before waiting for the file. */
+  /* Ask consumers to unlock before taking the file.  A reader (e.g. a
+     snapsv download) may hold it for long, while replay still holds the
+     snapshot bank: give up after a short wait rather than stall rooting
+     (FAIL re-advertises the file). */
   snapmk_report_deleted( ctx, stem, ctx->snap_idx );
 
   struct flock lock = {
     .l_type   = F_WRLCK,
     .l_whence = SEEK_SET
   };
-  if( FD_UNLIKELY( fcntl( ctx->snap_fd, F_SETLKW, &lock ) ) ) {
-    FD_LOG_ERR(( "fcntl(F_SETLKW, %s) failed: %i-%s",
-                 inode->name, errno, fd_io_strerror( errno ) ));
+  for( ulong attempt=0UL;; attempt++ ) {
+    if( FD_LIKELY( !fcntl( ctx->snap_fd, F_SETLK, &lock ) ) ) break;
+    if( FD_UNLIKELY( errno!=EAGAIN && errno!=EACCES && errno!=EINTR ) ) {
+      FD_LOG_ERR(( "fcntl(F_SETLK, %s) failed: %i-%s",
+                   inode->name, errno, fd_io_strerror( errno ) ));
+    }
+    if( FD_UNLIKELY( attempt>=SNAPMK_RECYCLE_LOCK_TRIES ) ) {
+      FD_LOG_WARNING(( "snapshot file %s/%s is busy (still being read), dropping this snapshot",
+                       ctx->snap_dir, inode->name ));
+      if( !ctx->error ) ctx->error = FD_BACKUP_ERR_WRITE_FAILED;
+      return 0;
+    }
+    fd_log_sleep( SNAPMK_RECYCLE_LOCK_WAIT );
   }
 
   FD_LOG_INFO(( "evicting old snapshot file: %s", inode->name ));
