@@ -427,6 +427,12 @@ handle_snapmk( fd_gossip_tile_ctx_t *  ctx,
   fd_gossip_snapshot_hashes_t * snap = ctx->snap;
 
   if( sig==FD_SNAPMK_MSG_DELETED ) {
+    if( msg->deleted.base_slot==ULONG_MAX && msg->deleted.slot==snap->full_slot ) {
+      fd_memset( snap, 0, sizeof(*snap) );
+      ctx->snap_publish = 0;
+      return;
+    }
+
     /* The incremental we advertise is being deleted.  Advertise the
        full snapshot alone. */
     if( !snap->incremental_len                              ) return;
@@ -462,7 +468,7 @@ handle_snapmk( fd_gossip_tile_ctx_t *  ctx,
       ctx->snap_publish     = 1;
     } else {
       /* A newer incremental on our full replaces the one we have. */
-      if( full_slot!=snap->full_slot ) return;
+      if( !snap->full_slot || full_slot!=snap->full_slot ) return;
       if( snap->incremental_len && incr_slot<=snap->incremental[ 0 ].slot ) return;
       fd_memcpy( snap->incremental[ 0 ].hash, hash, 32UL );
       snap->incremental[ 0 ].slot = incr_slot;

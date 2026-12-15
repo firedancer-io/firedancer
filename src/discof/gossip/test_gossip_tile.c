@@ -359,11 +359,29 @@ test_snapshot_hashes( void ) {
 
   /* Other deletes, bad names and uncompressed snapshots change
      nothing. */
-  snapmk_msg( FD_SNAPMK_MSG_DELETED, 200UL, ULONG_MAX, "snapshot-200-11111111111111111111111111111117.tar.zst" );
+  snapmk_msg( FD_SNAPMK_MSG_DELETED, 100UL, ULONG_MAX, "snapshot-100-11111111111111111111111111111113.tar.zst" );
   snapmk_msg( FD_SNAPMK_MSG_DELETED, 105UL, 100UL,     "incremental-snapshot-100-105-11111111111111111111111111111115.tar.zst" );
   snapmk_msg( FD_SNAPMK_MSG_CREATED, 300UL, ULONG_MAX, "garbage" );
   snapmk_msg( FD_SNAPMK_MSG_FOUND,   300UL, ULONG_MAX, "snapshot-300-11111111111111111111111111111117.tar" );
   FD_TEST( sign_cnt==6UL );
+
+  /* The full disappears before the next incremental is published. */
+  fd_snapmk_msg_t pending = { .created = {
+    .slot      = 210UL,
+    .base_slot = 200UL,
+    .name      = "incremental-snapshot-200-210-11111111111111111111111111111118.tar.zst"
+  } };
+  handle_snapmk( &ctx, FD_SNAPMK_MSG_CREATED, &pending );
+  FD_TEST( ctx.snap_publish && ctx.snap->incremental_len==1UL );
+  snapmk_msg( FD_SNAPMK_MSG_DELETED, 200UL, ULONG_MAX, "snapshot-200-11111111111111111111111111111117.tar.zst" );
+  FD_TEST( !ctx.snap->full_slot && !ctx.snap->incremental_len );
+  snapmk_msg( FD_SNAPMK_MSG_CREATED, 220UL, 200UL, "incremental-snapshot-200-220-11111111111111111111111111111119.tar.zst" );
+  FD_TEST( sign_cnt==6UL );
+
+  /* A failed recycle can leave the full available again. */
+  snapmk_msg( FD_SNAPMK_MSG_FOUND, 200UL, ULONG_MAX, "snapshot-200-11111111111111111111111111111117.tar.zst" );
+  FD_TEST( sign_cnt==7UL );
+  check_pushed( 200UL, 6, 0UL, 0 );
 
   free( mem );
 }
