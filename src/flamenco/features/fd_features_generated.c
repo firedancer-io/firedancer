@@ -2326,7 +2326,7 @@ fd_feature_id_t const ids[] = {
     .id                        = {"\xd3\x97\x67\xd4\xf5\x70\x77\x68\x84\x02\x32\xde\x03\x9d\xd5\xa5\xff\x8a\x0c\x0f\xdf\x34\x11\x3d\xe2\x2a\xa9\x4e\x2b\x10\x06\x89"},
                                  /* FExvq8oXh3wk3n4vDzLQUFhYWzbyiyhrKSQDmNfucoBN */
     .name                      = "alpenglow_fast_leader_handover",
-    .implemented               = 0,
+    .implemented               = 1,
     .cleaned_up                = 0 },
 
   { .index                     = offsetof(fd_features_t, enforce_correct_proof_size)>>3,
