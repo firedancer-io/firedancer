@@ -776,14 +776,14 @@ struct fd_accdb_shmem_private {
    empty, with no hints, holds or idle reservation credits.
    cache_class_max, cache_region_off, cache_min_reserved and
    joiner_cnt_max must be set.  If a class has enough lines for every
-   joiner's worst case at once (cache_min_reserved per joiner), no
+   joiner's worst case at once (the class minimum per joiner), no
    reservation can overflow, and the cache_class_used sentinel
    ULONG_MAX tells acquire to skip the counter. */
 
 static inline void
 fd_accdb_shmem_cache_alloc_reset( fd_accdb_shmem_t * shmem ) {
-  ulong worst = shmem->cache_min_reserved*shmem->joiner_cnt_max;
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
+    ulong worst = fd_accdb_cache_class_min_reserved( shmem->cache_min_reserved, c )*shmem->joiner_cnt_max;
     shmem->clock_hand      [ c ].val = 0UL;
     shmem->cache_class_init[ c ].val = 0UL;
     shmem->cache_class_used[ c ].val = fd_ulong_if( shmem->cache_class_max[ c ]>=worst, ULONG_MAX, 0UL );

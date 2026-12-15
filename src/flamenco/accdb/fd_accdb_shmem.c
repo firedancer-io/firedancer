@@ -351,7 +351,7 @@ fd_accdb_shmem_new( void * shmem,
 
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
     ulong max_c       = cache_class_max[ c ];
-    ulong floor_c     = fd_ulong_min( cache_min_reserved, max_c );
+    ulong floor_c     = fd_ulong_min( fd_accdb_cache_class_min_reserved( cache_min_reserved, c ), max_c );
     ulong headroom    = ( max_c>floor_c ) ? ( max_c - floor_c ) : 0UL;
     ulong cap         = fd_ulong_min( 8192UL, (64UL<<20) / fd_accdb_cache_slot_sz[ c ] );
     ulong burst_floor = fd_ulong_min( 512UL, headroom/2UL );
