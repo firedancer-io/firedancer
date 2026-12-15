@@ -4298,9 +4298,9 @@ test_up_dead_prefix_then_marker( void ) {
   fd_repair_fini( repair );
 }
 
-/* The prefix dies and the slot completes without an UpdateParent: still
-   not invalidated by repair.  Replay's bank is dead, so the block is never
-   completed or voted on, and it is only kept for repair. */
+/* The prefix dies and the slot completes without an UpdateParent: no
+   UpdateParent can come any more, so its death is final and the slot is
+   invalidated.  Nothing past the dead prefix is delivered. */
 
 static void
 test_up_dead_prefix_no_marker( void ) {
@@ -4310,8 +4310,11 @@ test_up_dead_prefix_no_marker( void ) {
   fd_mr32_t m41 = hash( 0x42 );
 
   fd_repair_blk_dead( repair, 4UL, fd_type_pun_const( &hash_null ), 0U );
+  FD_TEST( e4->prefix_dead && !invalidated( repair, 4UL ) && e4->eager && queued( repair, e4 ) );
   complete( repair, 4UL, 3UL, 1U, 1, &m41 );
-  FD_TEST( !invalidated( repair, 4UL ) && !e4->init_fec_cnt && memcmp( &e4->dmr, fd_type_pun_const( &hash_null ), sizeof(fd_mr32_t) ) );
+  FD_TEST( invalidated( repair, 4UL ) && !e4->prefix_dead && !e4->eager && !queued( repair, e4 ) && !e4->init_fec_cnt );
+  FD_TEST( !memcmp( &e4->dmr, fd_type_pun_const( &hash_null ), sizeof(fd_mr32_t) ) ); /* never completed as the eager blk */
+  FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) );
   fd_repair_fini( repair );
 }
 
