@@ -3526,7 +3526,30 @@ test_snapshot_keep( void ) {
   ulong done_before = m->compactions_completed;
   for( int k=0; k<64; k++ ) drain_background( accdb );
   FD_TEST( m->compactions_completed==done_before );
-  for( ulong p=0UL; p<shmem->partition_max; p++ ) fd_accdb_shmem_snap_scanned( shmem, p );
+
+  /* Superseding versions in captured partitions queues them, held */
+  f = snap_level( accdb, f, keys, all, (ulong[]){ 5000UL, 5001UL, 5002UL }, 3UL, 0x65 );
+  FD_TEST( m->compactions_completed==done_before );
+
+  /* Releasing all but the queue head (mid-compaction, else queued
+     first): compaction moves on to the ones queued behind it */
+  ulong head = ULONG_MAX, head_rank = ULONG_MAX, queued = 0UL;
+  for( ulong p=0UL; p<shmem->partition_max; p++ ) {
+    fd_accdb_shmem_partition_info_t info[ 1 ];
+    fd_accdb_shmem_partition_info( shmem, p, info );
+    if( !info->compaction_state ) continue;
+    queued++;
+    ulong rank = info->compaction_state==2 ? 0UL : 1UL+info->compaction_epoch;
+    if( rank<head_rank ) { head = p; head_rank = rank; }
+  }
+  FD_TEST( queued>=2UL && fd_accdb_shmem_snap_is_held( shmem, head ) );
+  for( ulong p=0UL; p<shmem->partition_max; p++ ) if( p!=head ) fd_accdb_shmem_snap_scanned( shmem, p );
+  for( int k=0; k<256; k++ ) drain_background( accdb );
+  FD_TEST( m->compactions_completed>done_before );
+  { fd_accdb_shmem_partition_info_t info[ 1 ]; fd_accdb_shmem_partition_info( shmem, head, info ); FD_TEST( info->compaction_state ); }
+
+  fd_accdb_shmem_snap_scanned( shmem, head );
+  done_before = m->compactions_completed;
   for( int k=0; k<256; k++ ) drain_background( accdb );
   FD_TEST( m->compactions_completed>done_before );
   for( ulong i=0UL; i<KEEP_ACC_CNT; i++ ) snap_read_check( accdb, gen, keys[ i ], 100UL+i, (uchar)(0x10+i) );

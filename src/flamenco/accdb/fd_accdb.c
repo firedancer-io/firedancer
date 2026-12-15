@@ -2449,28 +2449,33 @@ background_compact( fd_accdb_t * accdb,
     FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
     return;
   }
-  fd_accdb_partition_t * compact = compaction_dlist_ele_peek_head( accdb->compaction_dlist[ src_layer ], accdb->partition_pool );
+  /* Take the first queued partition that is ready and that a full
+     snapshot's disk scan does not hold (the scan matches records by
+     exact file offset, so it holds each partition it reads until done
+     with it), so the queue keeps moving behind a held one.
+
+     Ready: all epoch-publishing joiners that were active when the
+     partition was queued have exited, so any in-flight pwritev2 to it
+     has completed.  Partitions are queued in epoch order, so none after
+     an unready one is ready.  The dlist is walked under partition_lock
+     (concurrent push_tail in fd_accdb_shmem_bytes_freed). */
+  fd_accdb_partition_t * compact = NULL;
+  fd_spinlock_acquire( &accdb->shmem->partition_lock );
+  for( compaction_dlist_iter_t iter = compaction_dlist_iter_fwd_init( accdb->compaction_dlist[ src_layer ], accdb->partition_pool );
+       !compaction_dlist_iter_done( iter, accdb->compaction_dlist[ src_layer ], accdb->partition_pool );
+       iter = compaction_dlist_iter_fwd_next( iter, accdb->compaction_dlist[ src_layer ], accdb->partition_pool ) ) {
+    fd_accdb_partition_t * cand = compaction_dlist_iter_ele( iter, accdb->compaction_dlist[ src_layer ], accdb->partition_pool );
+    if( FD_UNLIKELY( cand->compaction_ready_epoch>=min_epoch ) ) break;
+    if( FD_UNLIKELY( fd_accdb_shmem_snap_is_held( accdb->shmem, partition_pool_idx( accdb->partition_pool, cand ) ) ) ) continue;
+    compact = cand;
+    break;
+  }
+  fd_spinlock_release( &accdb->shmem->partition_lock );
+
+  /* A partial-record carry only applies to the partition it was read
+     from (checked below).  With nothing to compact, drop this layer's so
+     other layers are not blocked behind it. */
   if( FD_UNLIKELY( !compact ) ) {
-    FD_COMPILER_MFENCE();
-    FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
-    return;
-  }
-
-  /* Wait until all epoch-publishing joiners that were active when this
-     partition was enqueued for compaction have exited, ensuring any
-     in-flight pwritev2 to this partition has completed before we start
-     reading from it. */
-  if( FD_UNLIKELY( compact->compaction_ready_epoch>=min_epoch ) ) {
-    FD_COMPILER_MFENCE();
-    FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
-    return;
-  }
-
-  /* A full snapshot's disk scan matches records by exact file offset:
-     hold each partition it reads until it is done with it.  Clear any
-     partial-record carry for this layer before pausing so other layers
-     are not blocked from compacting partitions the scan is done with. */
-  if( FD_UNLIKELY( fd_accdb_shmem_snap_is_held( accdb->shmem, partition_pool_idx( accdb->partition_pool, compact ) ) ) ) {
     if( FD_UNLIKELY( accdb->carry_sz && accdb->carry_layer==src_layer ) ) accdb->carry_sz = 0UL;
     FD_COMPILER_MFENCE();
     FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
@@ -2677,7 +2682,7 @@ background_compact( fd_accdb_t * accdb,
     fd_spinlock_acquire( &accdb->shmem->partition_lock );
 
     accdb->shmem->shmetrics->partitions_freed++;
-    compaction_dlist_ele_pop_head( accdb->compaction_dlist[ src_layer ], accdb->partition_pool );
+    compaction_dlist_ele_remove( accdb->compaction_dlist[ src_layer ], compact, accdb->partition_pool ); /* not the head if one is held */
     FD_VOLATILE( compact->compacting_now ) = 0;
     FD_VOLATILE( compact->queued )         = 0;
     deferred_free_dlist_ele_push_tail( accdb->deferred_free_dlist, compact, accdb->partition_pool );
