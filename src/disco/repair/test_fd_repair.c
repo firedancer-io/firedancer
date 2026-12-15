@@ -4318,6 +4318,104 @@ test_up_dead_prefix_no_marker( void ) {
   fd_repair_fini( repair );
 }
 
+/* The prefix dies and FEC sets keep trickling in without an
+   UpdateParent: none is delivered, even with a redelivery pending
+   (replay's MISSING_FEC on the dead prefix), so replay does not rebuild
+   the dead prefix from FEC set 0 for each one.  The blk is still
+   repaired, and once whole its death is final. */
+
+static void
+test_up_dead_prefix_held( void ) {
+  fd_repair_t * repair = setup();
+  fd_mr32_t     d1;
+  fd_repair_blk_t const * e4 = up_dead_setup( repair, &d1 );
+
+  fd_repair_blk_dead( repair, 4UL, fd_type_pun_const( &hash_null ), 0U );
+  for( uint k=1U; k<4U; k++ ) {
+    fd_mr32_t m = hash( (uchar)( 0x42+k ) );
+    repair->reconsume = 1;
+    complete( repair, 4UL, 3UL, k, 0, &m );
+    FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) );
+    FD_TEST( e4->prefix_dead && !invalidated( repair, 4UL ) && e4->eager && queued( repair, e4 ) && e4->buff_fec_cnt==k+1U && e4->cons_fec_cnt==1U );
+  }
+  fd_mr32_t m44 = hash( 0x46 );
+  complete( repair, 4UL, 3UL, 4U, 1, &m44 );
+  FD_TEST( invalidated( repair, 4UL ) && !e4->prefix_dead && !queued( repair, e4 ) );
+  FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) );
+  fd_repair_fini( repair );
+}
+
+/* The prefix dies, FEC sets arrive held, then the UpdateParent comes:
+   the hold is released and the stream goes on from the UpdateParent on
+   the new parent, the held prefix FEC sets are skipped. */
+
+static void
+test_up_dead_prefix_held_then_marker( void ) {
+  fd_repair_t * repair = setup();
+  fd_mr32_t     d1;
+  fd_repair_blk_t const * e4 = up_dead_setup( repair, &d1 );
+  fd_mr32_t m41 = hash( 0x42 ), m42 = hash( 0x43 ), m43 = hash( 0x44 );
+
+  fd_repair_blk_dead( repair, 4UL, fd_type_pun_const( &hash_null ), 0U );
+  complete( repair, 4UL, 3UL, 1U, 0, &m41 );
+  FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) && e4->prefix_dead );
+
+  last_dc ( repair, 4UL, 3UL, 2U, 1, &m42 );
+  shred_up( repair, 4UL, 3UL, 3U, 1, 1UL, &d1, &m43 );
+  FD_TEST( !e4->prefix_dead && e4->init_fec_cnt==3U && e4->parent_slot==1UL );
+  complete( repair, 4UL, 3UL, 2U, 0, &m42 );
+  FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) ); /* still the prefix */
+  complete( repair, 4UL, 3UL, 3U, 1, &m43 );
+  expect( repair, e4, 3U );
+  FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) && !invalidated( repair, 4UL ) );
+  fd_repair_fini( repair );
+}
+
+/* The prefix dies and is held, and a notarized version of the same
+   block shares its FEC sets.  The notar blk is consumed on its own, by
+   id, and never through the held eager blk. */
+
+static void
+test_up_dead_prefix_held_twin( void ) {
+  fd_repair_t * repair = setup();
+  fd_mr32_t     d1;
+  fd_repair_blk_t const * e4 = up_dead_setup( repair, &d1 );
+  fd_mr32_t m40 = hash( 0x41 ), m41 = hash( 0x42 );
+  fd_mr32_t d3  = eager_req( repair, 3UL )->dmr;
+
+  fd_repair_blk_dead( repair, 4UL, fd_type_pun_const( &hash_null ), 0U );
+  FD_TEST( e4->prefix_dead );
+
+  fd_repair_blk_t * n4 = notar( repair, 4UL, 0x4A );
+  fd_mr_t k0 = { .mr32 = m40 }, k1 = { .mr32 = m41 };
+  FD_TEST( fd_repair_fec_notarized( repair, 4UL, &n4->dmr, 0U,               &k0, 0L ) );
+  FD_TEST( fd_repair_fec_notarized( repair, 4UL, &n4->dmr, FD_FEC_SHRED_CNT, &k1, 0L ) );
+  fd_repair_blk_parented( repair, 4UL, &n4->dmr, 3UL, &d3, 2U, 0L );
+  complete( repair, 4UL, 3UL, 1U, 0, &m41 ); /* completes FEC set 1 of both */
+  expect( repair, n4, 0U ); expect( repair, n4, 1U );
+  FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) && e4->prefix_dead && e4->cons_fec_cnt==1U );
+  fd_repair_fini( repair );
+}
+
+/* The prefix dies after the blk is whole, without an UpdateParent: final
+   at once. */
+
+static void
+test_up_dead_prefix_whole( void ) {
+  fd_repair_t * repair = setup();
+  fd_mr32_t     d1;
+  fd_repair_blk_t const * e4 = up_dead_setup( repair, &d1 );
+  fd_mr32_t m41 = hash( 0x42 );
+
+  complete( repair, 4UL, 3UL, 1U, 1, &m41 );
+  expect( repair, e4, 1U );
+  fd_mr32_t d4 = e4->dmr;
+  fd_repair_blk_dead( repair, 4UL, &d4, 1U*FD_FEC_SHRED_CNT );
+  FD_TEST( invalidated( repair, 4UL ) && !e4->prefix_dead && !e4->eager && !queued( repair, e4 ) );
+  FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) );
+  fd_repair_fini( repair );
+}
+
 /* The stream after the UpdateParent dies: the block itself is invalid,
    so the slot is invalidated. */
 
@@ -4360,6 +4458,45 @@ test_up_dead_old_stream_late( void ) {
   complete( repair, 4UL, 3UL, 2U, 1, &m42 );
   expect( repair, e4, 2U );
   FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) );
+  fd_repair_fini( repair );
+}
+
+/* Repair completes the blk before replay, which reports the death of
+   its incomplete turbine copy under a zero id: the zero id still names
+   the slot's eager blk, now with its dmr, so the death of a whole
+   prefix without an UpdateParent is final at once. */
+
+static void
+test_up_dead_prefix_whole_zero_id( void ) {
+  fd_repair_t * repair = setup();
+  fd_mr32_t     d1;
+  fd_repair_blk_t const * e4 = up_dead_setup( repair, &d1 );
+  fd_mr32_t m41 = hash( 0x42 );
+
+  complete( repair, 4UL, 3UL, 1U, 1, &m41 );
+  expect( repair, e4, 1U );
+  FD_TEST( memcmp( &e4->dmr, fd_type_pun_const( &hash_null ), sizeof(fd_mr32_t) ) ); /* whole, with its dmr */
+  fd_repair_blk_dead( repair, 4UL, fd_type_pun_const( &hash_null ), 0U );
+  FD_TEST( invalidated( repair, 4UL ) && !e4->prefix_dead && !e4->eager && !queued( repair, e4 ) );
+  FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) );
+  fd_repair_fini( repair );
+}
+
+/* The same ordering outside the window start: the zero-id death of a
+   blk repair completed first still invalidates the slot. */
+
+static void
+test_up_dead_not_window_start_whole_zero_id( void ) {
+  fd_repair_t * repair = setup();
+  fd_mr32_t     root = hash( 0xEE ), m50 = hash( 0x51 );
+  shred0  ( repair, 5UL, 0UL, &root, &m50 );
+  complete( repair, 5UL, 0UL, 0U, 1, &m50 );
+  fd_repair_blk_t const * e5 = eager_req( repair, 5UL );
+  expect( repair, e5, 0U );
+  FD_TEST( memcmp( &e5->dmr, fd_type_pun_const( &hash_null ), sizeof(fd_mr32_t) ) );
+
+  fd_repair_blk_dead( repair, 5UL, fd_type_pun_const( &hash_null ), 0U );
+  FD_TEST( invalidated( repair, 5UL ) && !e5->eager && !queued( repair, e5 ) );
   fd_repair_fini( repair );
 }
 
@@ -4451,9 +4588,15 @@ main( int     argc,
   test_up_never_sends_marker_fec_early();
   test_up_dead_prefix_then_marker();
   test_up_dead_prefix_no_marker();
+  test_up_dead_prefix_held();
+  test_up_dead_prefix_held_then_marker();
+  test_up_dead_prefix_held_twin();
+  test_up_dead_prefix_whole();
   test_up_dead_after_marker();
   test_up_dead_old_stream_late();
   test_up_dead_not_window_start();
+  test_up_dead_prefix_whole_zero_id();
+  test_up_dead_not_window_start_whole_zero_id();
   test_eager_invalidated();
   test_finalize_other();
   test_finalize_moves_child();
