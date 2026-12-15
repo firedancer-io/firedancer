@@ -346,7 +346,7 @@ fd_accdb_acc_unlinked( fd_accdb_accmeta_t const * acc ) {
 
 static inline ulong
 fd_accdb_acc_offset( fd_accdb_accmeta_t const * acc ) {
-  return acc->offset_fork & FD_ACCDB_OFF_MASK;
+  return FD_VOLATILE_CONST( acc->offset_fork ) & FD_ACCDB_OFF_MASK;
 }
 
 static inline ushort
