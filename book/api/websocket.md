@@ -4073,9 +4073,9 @@ This message is Tower-only and is not published by an Alpenglow validator.
 :::
 
 #### `slot.missed_vote_history`
-| frequency        | type                | example |
-|------------------|---------------------|---------|
-| *Once* + *100ms* | `MissedVoteHistory` | below   |
+| frequency | type                | example |
+|-----------|---------------------|---------|
+| *Once*    | `MissedVoteHistory` | below   |
 
 An Alpenglow-only collection of resolved slots from the current epoch
 for which this validator was an eligible voter for that slot but was not
@@ -4097,6 +4097,7 @@ The `slot` array is run-length encoded as inclusive
     "topic": "slot",
     "key": "missed_vote_history",
     "value": {
+        "epoch": 663,
         "slot": [286576808, 286576810, 286625025, 286625025]
     }
 }
@@ -4107,6 +4108,7 @@ The `slot` array is run-length encoded as inclusive
 **`MissedVoteHistory`**
 | Field | Type       | Description |
 |-------|------------|-------------|
+| epoch | `number`   | The epoch that these missed vote slots belong to |
 | slot  | `number[]` | An even-length array of inclusive `[run_start, run_end]` pairs for missed reward slots |
 
 #### `slot.live_shreds`
