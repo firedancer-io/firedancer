@@ -821,10 +821,10 @@ check_status_cache_done( void ) {
 }
 
 /* A full snapshot file kept after a failed recycle is reported again
-   with its incrementals (its DELETED dropped them from gossip), but
-   not incrementals of another full. */
+   with the newest incremental based on it (its DELETED dropped that
+   from gossip), not older ones or incrementals of another full. */
 static void
-check_report_incrs( void ) {
+check_report_full( void ) {
   static fd_snapmk_t ctx[1];
   memset( ctx, 0, sizeof(fd_snapmk_t) );
   fd_frag_meta_t meta[16] = {0};
@@ -847,20 +847,27 @@ check_report_incrs( void ) {
   ulong full[5] = { 40UL, 30UL, 40UL, 30UL, 40UL };
   ulong incr[5] = { ULONG_MAX, ULONG_MAX, 45UL, 35UL, 47UL };
   for( uint i=0U; i<5U; i++ ) {
-    pool_fds[ i ] = memfd_create( "report_incrs", 0U );
+    pool_fds[ i ] = memfd_create( "report_full", 0U );
     FD_TEST( pool_fds[ i ]>=0 );
     ctx->pool[ i ].full_slot = full[ i ];
     ctx->pool[ i ].incr_slot = incr[ i ];
     FD_TEST( fd_cstr_printf_check( ctx->pool[ i ].name, sizeof(ctx->pool[ i ].name), NULL, "snap-%u", i ) );
   }
-  FD_TEST( snapmk_incr_cnt( ctx, 0U )==2UL && snapmk_incr_cnt( ctx, 1U )==1UL );
-  FD_TEST( !snapmk_incr_cnt( ctx, 2U ) ); /* not a full */
-  snapmk_report_incrs( ctx, stem, 0U );
+  /* full 40: itself, then incremental 47 (not 45) */
+  snapmk_report_full( ctx, stem, 0U );
   FD_TEST( seq==2UL && meta[0].sig==FD_SNAPMK_MSG_FOUND && meta[1].sig==FD_SNAPMK_MSG_FOUND );
-  for( ulong k=0UL; k<2UL; k++ ) {
-    fd_snapmk_msg_found_t const * found = fd_chunk_to_laddr_const( out, meta[ k ].chunk );
-    FD_TEST( found->base_slot==40UL && ( found->slot==45UL || found->slot==47UL ) );
-  }
+  fd_snapmk_msg_found_t const * found = fd_chunk_to_laddr_const( out, meta[ 0 ].chunk );
+  FD_TEST( found->slot==40UL && found->base_slot==ULONG_MAX );
+  found = fd_chunk_to_laddr_const( out, meta[ 1 ].chunk );
+  FD_TEST( found->slot==47UL && found->base_slot==40UL );
+  /* full 30: itself and incremental 35 */
+  snapmk_report_full( ctx, stem, 1U );
+  FD_TEST( seq==4UL );
+  found = fd_chunk_to_laddr_const( out, meta[ 3 ].chunk );
+  FD_TEST( found->slot==35UL && found->base_slot==30UL );
+  /* an incremental: only itself */
+  snapmk_report_full( ctx, stem, 2U );
+  FD_TEST( seq==5UL );
   for( uint i=0U; i<5U; i++ ) { FD_TEST( !close( pool_fds[ i ] ) ); pool_fds[ i ] = -1; }
 }
 
@@ -872,7 +879,7 @@ main( int     argc,
   check_capture_handshake();
   check_recycle_busy();
   check_status_cache_done();
-  check_report_incrs();
+  check_report_full();
   check_done_replies();
   check_file_errors();
   check_pool_loss();

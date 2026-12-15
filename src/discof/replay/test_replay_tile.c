@@ -2390,11 +2390,14 @@ test_snapmk_release_before_completion( fd_wksp_t * wksp ) {
   ctx->snapmk.bank_held         = 0;
   ctx->snapmk.scheduled_at_slot = 104UL;
 
-  /* Slot 103 (< 104) still roots while active==1, then 104 holds. */
+  /* Slot 103 (< 104) still roots while active==1, then 104 holds.
+     Eviction is suppressed only while the hold blocks rooting. */
   FD_TEST( try_advance_published_root( ctx, test_stem ) );
   FD_TEST( ctx->published_root_slot==103UL );
+  FD_TEST( !ctx->snapmk.scheduled_held );
   FD_TEST( !try_advance_published_root( ctx, test_stem ) );
   FD_TEST( ctx->published_root_slot==103UL );
+  FD_TEST( ctx->snapmk.scheduled_held );
 
   /* The active snapshot finishes but accdb still sweeps it: 104 holds
      (rooting must not pass the scheduled slot) */
@@ -2409,6 +2412,7 @@ test_snapmk_release_before_completion( fd_wksp_t * wksp ) {
   FD_TEST( !snapmk_scheduled_hold( ctx ) );
   FD_TEST( try_advance_published_root( ctx, test_stem ) );
   FD_TEST( ctx->published_root_slot==104UL );
+  FD_TEST( !ctx->snapmk.scheduled_held );
   FD_TEST( ctx->snapmk.active==1 && ctx->snapmk.bank_held==1 );
   FD_TEST( ctx->snapmk.scheduled_at_slot==ULONG_MAX );
   FD_TEST( b4->refcnt==1UL );

@@ -3515,7 +3515,7 @@ can_process_rotor_fec( fd_replay_tile_t       * ctx,
       /* While a snapshot holds the root bank (or rooting waits at a
          scheduled snapshot slot), rooting is paused so evicting would
          only drop the tip and replay it again. */
-      if( FD_UNLIKELY( fd_sched_is_drained( ctx->sched ) && !ctx->snapmk.bank_held && !snapmk_scheduled_hold( ctx ) ) ) *evict_banks_out = 1;
+      if( FD_UNLIKELY( fd_sched_is_drained( ctx->sched ) && !ctx->snapmk.bank_held && !ctx->snapmk.scheduled_held ) ) *evict_banks_out = 1;
       return PROCESS_FEC_WAIT;
     }
   }
@@ -3634,6 +3634,7 @@ static int
 try_advance_published_root( fd_replay_tile_t *  ctx,
                             fd_stem_context_t * stem ) {
 
+  ctx->snapmk.scheduled_held = 0;
   if( FD_LIKELY( ctx->published_root_slot==ctx->consensus_root_slot ) ) return 0;
 
   /* snapmk holds the root bank (and so the root) until it has written
@@ -3670,7 +3671,10 @@ try_advance_published_root( fd_replay_tile_t *  ctx,
 
   /* Hold before an admin-scheduled snapshot slot while another snapshot
      is active (or accdb still sweeps it) so rooting does not skip past it. */
-  if( FD_UNLIKELY( snapmk_scheduled_hold( ctx ) && bank->f.slot>=ctx->snapmk.scheduled_at_slot ) ) return 0;
+  if( FD_UNLIKELY( snapmk_scheduled_hold( ctx ) && bank->f.slot>=ctx->snapmk.scheduled_at_slot ) ) {
+    ctx->snapmk.scheduled_held = 1;
+    return 0;
+  }
 
   if( FD_UNLIKELY( advanceable_root_idx>=ctx->block_id_len ) ) {
     FD_LOG_CRIT(( "invariant violation: advanceable root ele out of bounds [0, %lu) index %lu", ctx->block_id_len, advanceable_root_idx ));
