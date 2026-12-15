@@ -170,6 +170,7 @@ struct fd_repair_blk {
   uchar highest_req  : 1; /* tile: a HIGHEST req was made */
   uchar orphan_req   : 1; /* tile: an ORPHAN req was made */
   uchar hard_dead    : 1; /* a notar blk agave rejects, eg. for a bad UpdateParent, never repaired or consumed, unlike an invalidated slot nothing revives it */
+  uchar prefix_dead  : 1; /* the eager blk of a window-start slot died in replay before any UpdateParent: not further consumed until an UpdateParent revives it, invalidated if it completes without one */
 
   ulong * fecs; /* fec_pool idx of each FEC set, null if none, fec_blk_max of them */
 
@@ -342,10 +343,21 @@ fd_repair_fini( fd_repair_t * self );
    gets re-delivered, we can notify replay that it is a finalized block
    so replay can detect a hard fork.
 
+   A zero blk_mr names replay's incomplete turbine copy, the slot's
+   eager blk, even if repair has completed it (and computed its dmr)
+   before the death arrives.
+
    latest_fec_idx is the highest fec_set_idx the dead bank held, not
    necessarily the one that failed.  UINT_MAX means the death is final
    (alpenglow_fast_leader_handover is not active on the dead bank), so
-   the blk is never exempted as an optimistic prefix.  */
+   the blk is never exempted as an optimistic prefix.
+
+   The eager blk of a window-start slot that dies before any
+   UpdateParent may be an optimistic prefix, revived by an UpdateParent
+   later in the block.  It is held (prefix_dead): nothing more of it is
+   consumed.  An UpdateParent releases it from there.  If it is
+   complete, or completes, without one, no UpdateParent can come and the
+   slot is invalidated as for any other death. */
 
 void
 fd_repair_blk_dead( fd_repair_t *     self,
