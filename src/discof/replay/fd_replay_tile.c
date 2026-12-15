@@ -4366,7 +4366,8 @@ snapmk_done( fd_replay_tile_t *  ctx,
 
   if( FD_LIKELY( success ) ) {
     if( FD_UNLIKELY( ctx->snapmk.incremental ) ) {
-      ctx->snapmk.snap_finished_incr = bank->f.slot;
+      ctx->snapmk.snap_finished_incr      = bank->f.slot;
+      ctx->snapmk.snap_finished_incr_base = ctx->snapmk.base_slot;
       ctx->snapmk.snap_produced_incr_cnt++;
     } else {
       ctx->snapmk.snap_finished_full = bank->f.slot;
@@ -4390,7 +4391,10 @@ msg_snapmk( fd_replay_tile_t *  ctx,
     if( FD_UNLIKELY( found->base_slot==ULONG_MAX ) ) {
       if( found->slot > ctx->snapmk.snap_finished_full ) ctx->snapmk.snap_finished_full = found->slot;
     } else {
-      if( found->slot > ctx->snapmk.snap_finished_incr ) ctx->snapmk.snap_finished_incr = found->slot;
+      if( found->slot > ctx->snapmk.snap_finished_incr ) {
+        ctx->snapmk.snap_finished_incr      = found->slot;
+        ctx->snapmk.snap_finished_incr_base = found->base_slot;
+      }
     }
     break;
   }
@@ -4399,9 +4403,11 @@ msg_snapmk( fd_replay_tile_t *  ctx,
        watermark would claim one that no longer exists. */
     fd_snapmk_msg_deleted_t const * deleted = fd_chunk_to_laddr( ctx->in[ in_idx ].mem, chunk );
     if( FD_UNLIKELY( deleted->base_slot==ULONG_MAX ) ) {
-      if( deleted->slot==ctx->snapmk.snap_finished_full ) ctx->snapmk.snap_finished_full = 0UL;
+      if( deleted->slot==ctx->snapmk.snap_finished_full      ) ctx->snapmk.snap_finished_full = 0UL;
+      if( deleted->slot==ctx->snapmk.snap_finished_incr_base ) ctx->snapmk.snap_finished_incr = 0UL;
     } else {
-      if( deleted->slot==ctx->snapmk.snap_finished_incr ) ctx->snapmk.snap_finished_incr = 0UL;
+      if( deleted->slot==ctx->snapmk.snap_finished_incr && deleted->base_slot==ctx->snapmk.snap_finished_incr_base )
+        ctx->snapmk.snap_finished_incr = 0UL;
     }
     break;
   }
@@ -4411,8 +4417,8 @@ msg_snapmk( fd_replay_tile_t *  ctx,
   case FD_SNAPMK_MSG_FAILED: {
     fd_snapmk_msg_failed_t const * failed = fd_chunk_to_laddr( ctx->in[ in_idx ].mem, chunk );
     if( failed->err==FD_BACKUP_ERR_MISSING_BASE && failed->base_slot==ctx->snapmk.base_slot ) {
-      ctx->snapmk.base_slot          = ULONG_MAX;
-      ctx->snapmk.snap_finished_incr = 0UL;
+      ctx->snapmk.base_slot = ULONG_MAX;
+      if( failed->base_slot==ctx->snapmk.snap_finished_incr_base ) ctx->snapmk.snap_finished_incr = 0UL;
     }
     snapmk_done( ctx, stem, 0 );
     break;
@@ -5115,6 +5121,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->snapmk.base_slot                     = ULONG_MAX;
   ctx->snapmk.snap_finished_full            = 0UL;
   ctx->snapmk.snap_finished_incr            = 0UL;
+  ctx->snapmk.snap_finished_incr_base       = ULONG_MAX;
   ctx->snapmk.snap_produced_incr_cnt        = 0UL;
   if( FD_UNLIKELY( !ctx->snapmk.supported ) ) {
     ctx->snapmk.full_interval_blocks        = 0UL;
