@@ -3508,8 +3508,10 @@ can_process_rotor_fec( fd_replay_tile_t       * ctx,
   }
 
   /* A block's first FEC set needs a staging lane.  This comes after the
-     eviction decision so that a wait for a lane doesn't shadow it. */
-  if( FD_UNLIKELY( fec->fec_set_idx==fec->update_parent_fec_idx && fd_sched_fec_waits_for_lane( ctx->sched, parent_bank_idx, 1 ) ) ) {
+     eviction decision so that a wait for a lane doesn't shadow it.  If
+     this is a postfix on a parent switch block, we let it through
+     because it could cancel execution on a prefix and free up a lane. */
+  if( FD_UNLIKELY( fec->fec_set_idx==0U && fd_sched_fec_waits_for_lane( ctx->sched, parent_bank_idx, 1 ) ) ) {
     ctx->metrics.lane_wait++;
     return PROCESS_FEC_FULL;
   }
@@ -4602,6 +4604,13 @@ returnable_frag( fd_replay_tile_t *  ctx,
             msg->slot = leader->slot;
             publish_replay_out( ctx, stem, REPLAY_SIG_CONFIRM_PARENT, sizeof(fd_replay_confirm_parent_t) );
           }
+        } else if( FD_UNLIKELY( ctx->highwater_leader_slot!=ULONG_MAX && leader->slot<=ctx->highwater_leader_slot ) ) {
+          /* A LEADER for a window we already started, and gave up on
+             while it was still in flight: a finalization or root (eg.
+             from a replayed footer) settled past our optimistic slot
+             before votor's LEADER for it was read.  Every real LEADER
+             names a later window, so drop it rather than rearm the slot
+             being abandoned. */
         } else {
           if( FD_LIKELY( !ctx->is_leader ) ) ctx->leader_parent_unconfirmed = 0; /* an armed start that never began */
           *ctx->votor_leader    = *leader;

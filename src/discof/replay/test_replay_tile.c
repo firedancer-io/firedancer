@@ -4956,6 +4956,39 @@ test_flh_superseded( fd_wksp_t * wksp,
   FD_LOG_NOTICE(( "pass: test_flh_superseded (how=%d)", how ));
 }
 
+/* A finalization or root settles past our optimistic slot while
+   votor's LEADER for it is still in flight (a replayed footer advances
+   the root without votor).  Replay gives the slot up, then reads the
+   late LEADER: it must not rearm the slot, or the aborted slot ended
+   that follows would find next_leader_slot at the slot it ends. */
+
+static void
+test_flh_superseded_late_leader( fd_wksp_t * wksp ) {
+  static fd_replay_tile_t ctx[ 1 ];
+  fd_hash_t root_id = { .ul = { 0xBEEFUL } };
+  fd_hash_t id3     = { .ul = { 203UL } };
+  fd_bank_t * b3 = setup_flh_ctx( ctx, wksp, &root_id, &id3 );
+
+  deliver_optimistic( ctx, b3 );
+  FD_TEST( ctx->is_leader && ctx->leader_bank && ctx->leader_parent_unconfirmed && ctx->highwater_leader_slot==4UL );
+  fd_bank_t * leader = ctx->leader_bank;
+
+  ulong seq0 = test_stem_seqs[ ctx->replay_out->idx ];
+  settle_past_window( ctx, 2 );
+  FD_TEST( try_fini_leader( ctx, test_stem ) );
+  FD_TEST( count_sig( ctx, seq0, REPLAY_SIG_ABANDON_LEADER )==1UL && !ctx->leader_parent_unconfirmed );
+
+  deliver_leader( ctx, 4UL, 3UL, &id3 ); /* the LEADER already in flight */
+  FD_TEST( ctx->next_leader_slot==ULONG_MAX && ctx->is_leader && ctx->leader_bank==leader );
+  FD_TEST( !count_sig( ctx, seq0, REPLAY_SIG_CONFIRM_PARENT ) && !count_sig( ctx, seq0, REPLAY_SIG_UPDATE_PARENT ) );
+
+  fd_poh_leader_slot_ended_t slot_ended = { .completed = 0, .slot = 4UL };
+  process_motor_done( ctx, test_stem, &slot_ended );
+  FD_TEST( !ctx->is_leader && !ctx->leader_bank && leader->state==FD_BANK_STATE_DEAD );
+
+  FD_LOG_NOTICE(( "pass: test_flh_superseded_late_leader" ));
+}
+
 /* Fast leader handover, sad path: LEADER names a parent other than the
    optimistic one.  Replay tells pack to switch (UPDATE_PARENT) and
    kills the old bank quietly, keeping its leader refcount for the
@@ -5742,6 +5775,7 @@ main( int     argc,
   test_flh_optimistic_start( wksp );                fd_wksp_reset( wksp, 42U );
   test_flh_optimistic_gates( wksp );                fd_wksp_reset( wksp, 42U );
   for( int how=0; how<3; how++ ) { test_flh_superseded( wksp, how ); fd_wksp_reset( wksp, 42U ); }
+  test_flh_superseded_late_leader( wksp );          fd_wksp_reset( wksp, 42U );
   test_flh_prepare_update_parent( wksp );              fd_wksp_reset( wksp, 42U );
   test_flh_update_parent_bank( wksp, 0 );           fd_wksp_reset( wksp, 42U );
   test_flh_update_parent_bank( wksp, 1 );           fd_wksp_reset( wksp, 42U );
