@@ -59,6 +59,7 @@ test_seek( int     fd,
 
 #include <pthread.h>
 #include <sys/wait.h>
+#include <sys/mman.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/resource.h>
@@ -201,6 +202,7 @@ check_start_error( fd_snapmk_t * ctx,
   FD_TEST( !ctx->capture_step );
 
   FD_TEST( published==(recycle ? 3UL : 2UL) && meta[published-1UL].sig==FD_SNAPMK_MSG_FAILED );
+  for( ulong i=0UL; i<published; i++ ) FD_TEST( meta[ i ].sig!=FD_SNAPMK_MSG_RELEASED ); /* failed before the status cache: bank never released by snapmk */
   fd_snapmk_msg_failed_t const * failed = fd_chunk_to_laddr_const( out, meta[published-1UL].chunk );
   FD_TEST( failed->slot==44UL && failed->err==FD_BACKUP_ERR_WRITE_FAILED );
   FD_TEST( ctx->metrics.snapshots_failed[ FD_METRICS_ENUM_SNAP_TYPE_V_FULL_IDX ]==failed_before+1UL );
@@ -777,6 +779,91 @@ check_recycle_busy( void ) {
   pool_fds[0] = -1;
 }
 
+/* Once the status cache is written, snapmk releases the bank exactly
+   once and moves on to the accounts: the cache pass for a full, the
+   delta pass for an incremental. */
+static void
+check_status_cache_done( void ) {
+  for( int incremental=0; incremental<2; incremental++ ) {
+    static fd_snapmk_t ctx[1];
+    memset( ctx, 0, sizeof(fd_snapmk_t) );
+    fd_frag_meta_t meta[16] = {0};
+    fd_frag_meta_t * mcache = meta;
+    ulong depth = 16UL, seq = 0UL, credits = 16UL, min_credits = 16UL;
+    int reliable = 1;
+    fd_stem_context_t stem[1] = {{
+      .mcaches = &mcache, .seqs = &seq, .depths = &depth,
+      .cr_avail = &credits, .min_cr_avail = &min_credits,
+      .cr_decrement_amount = 1UL, .out_reliable = &reliable
+    }};
+    uchar out[4096] __attribute__((aligned(FD_CHUNK_ALIGN)));
+    ulong published = 0UL;
+    ctx->out.mem      = out;
+    ctx->out.wmark    = (sizeof(out)-sizeof(fd_snapmk_msg_t))/FD_CHUNK_SZ;
+    ctx->out.seq_prod = &published;
+    atomic_ulong file_off = 0UL;
+    ctx->file_off_p  = &file_off;
+    ctx->snap_fd     = memfd_create( "status_cache_done", 0U );
+    FD_TEST( ctx->snap_fd>=0 );
+    ctx->bank        = test_bank;
+    ctx->snap.slot   = 44UL;
+    ctx->incremental = incremental;
+    ctx->state       = SNAPMK_STATE_STATUS_CACHE;
+
+    snapmk_status_cache_done( ctx, stem );
+    FD_TEST( seq==1UL && meta[0].sig==FD_SNAPMK_MSG_RELEASED );
+    FD_TEST( ((fd_snapmk_msg_t const *)fd_chunk_to_laddr_const( out, meta[0].chunk ))->released.slot==44UL );
+    FD_TEST( !ctx->bank );
+    FD_TEST( ctx->state==( incremental ? SNAPMK_STATE_ACCDB_DELTA : SNAPMK_STATE_ACCDB_CACHE ) );
+    FD_TEST( !ctx->error && !(atomic_load( &file_off )%4096UL) );
+    FD_TEST( !close( ctx->snap_fd ) );
+  }
+}
+
+/* A full snapshot file kept after a failed recycle is reported again
+   with its incrementals (its DELETED dropped them from gossip), but
+   not incrementals of another full. */
+static void
+check_report_incrs( void ) {
+  static fd_snapmk_t ctx[1];
+  memset( ctx, 0, sizeof(fd_snapmk_t) );
+  fd_frag_meta_t meta[16] = {0};
+  fd_frag_meta_t * mcache = meta;
+  ulong depth = 16UL, seq = 0UL, credits = 16UL, min_credits = 16UL;
+  int reliable = 1;
+  fd_stem_context_t stem[1] = {{
+    .mcaches = &mcache, .seqs = &seq, .depths = &depth,
+    .cr_avail = &credits, .min_cr_avail = &min_credits,
+    .cr_decrement_amount = 1UL, .out_reliable = &reliable
+  }};
+  uchar out[8192] __attribute__((aligned(FD_CHUNK_ALIGN)));
+  ulong published = 0UL;
+  ctx->out.mem      = out;
+  ctx->out.wmark    = (sizeof(out)-sizeof(fd_snapmk_msg_t))/FD_CHUNK_SZ;
+  ctx->out.seq_prod = &published;
+  ctx->snap_full_max = 2U;
+  ctx->snap_max      = 5U;
+  /* slot 0: full 40, slot 1: full 30, slots 2..4: incrementals on 40, 30, 40 */
+  ulong full[5] = { 40UL, 30UL, 40UL, 30UL, 40UL };
+  ulong incr[5] = { ULONG_MAX, ULONG_MAX, 45UL, 35UL, 47UL };
+  for( uint i=0U; i<5U; i++ ) {
+    pool_fds[ i ] = memfd_create( "report_incrs", 0U );
+    FD_TEST( pool_fds[ i ]>=0 );
+    ctx->pool[ i ].full_slot = full[ i ];
+    ctx->pool[ i ].incr_slot = incr[ i ];
+    FD_TEST( fd_cstr_printf_check( ctx->pool[ i ].name, sizeof(ctx->pool[ i ].name), NULL, "snap-%u", i ) );
+  }
+  FD_TEST( snapmk_incr_cnt( ctx, 0U )==2UL && snapmk_incr_cnt( ctx, 1U )==1UL );
+  FD_TEST( !snapmk_incr_cnt( ctx, 2U ) ); /* not a full */
+  snapmk_report_incrs( ctx, stem, 0U );
+  FD_TEST( seq==2UL && meta[0].sig==FD_SNAPMK_MSG_FOUND && meta[1].sig==FD_SNAPMK_MSG_FOUND );
+  for( ulong k=0UL; k<2UL; k++ ) {
+    fd_snapmk_msg_found_t const * found = fd_chunk_to_laddr_const( out, meta[ k ].chunk );
+    FD_TEST( found->base_slot==40UL && ( found->slot==45UL || found->slot==47UL ) );
+  }
+  for( uint i=0U; i<5U; i++ ) { FD_TEST( !close( pool_fds[ i ] ) ); pool_fds[ i ] = -1; }
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -784,6 +871,8 @@ main( int     argc,
   check_disk_flush();
   check_capture_handshake();
   check_recycle_busy();
+  check_status_cache_done();
+  check_report_incrs();
   check_done_replies();
   check_file_errors();
   check_pool_loss();

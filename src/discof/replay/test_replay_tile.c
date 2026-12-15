@@ -2396,8 +2396,17 @@ test_snapmk_release_before_completion( fd_wksp_t * wksp ) {
   FD_TEST( !try_advance_published_root( ctx, test_stem ) );
   FD_TEST( ctx->published_root_slot==103UL );
 
-  /* Once the active snapshot finishes, 104 roots and triggers snapmk. */
-  ctx->snapmk.active = 0;
+  /* The active snapshot finishes but accdb still sweeps it: 104 holds
+     (rooting must not pass the scheduled slot) */
+  ctx->snapmk.active  = 0;
+  mock_accdb_sweeping = 1;
+  FD_TEST( snapmk_scheduled_hold( ctx ) );
+  FD_TEST( !try_advance_published_root( ctx, test_stem ) );
+  FD_TEST( ctx->published_root_slot==103UL );
+
+  /* Once the sweep is done, 104 roots and triggers snapmk. */
+  mock_accdb_sweeping = 0;
+  FD_TEST( !snapmk_scheduled_hold( ctx ) );
   FD_TEST( try_advance_published_root( ctx, test_stem ) );
   FD_TEST( ctx->published_root_slot==104UL );
   FD_TEST( ctx->snapmk.active==1 && ctx->snapmk.bank_held==1 );

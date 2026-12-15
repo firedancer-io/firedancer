@@ -1457,6 +1457,36 @@ snapmk_report_deleted( fd_snapmk_t *       ctx,
   snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_DELETED );
 }
 
+/* snapmk_incr_cnt counts the incremental snapshot files based on the
+   full snapshot file at pool slot idx (0 if it holds no full snapshot).
+   snapmk_report_incrs reports them as found. */
+
+static ulong
+snapmk_incr_cnt( fd_snapmk_t const * ctx,
+                 uint                idx ) {
+  fd_backup_inode_t const * full = &ctx->pool[ idx ];
+  if( !full->name[0] || full->full_slot==ULONG_MAX || full->incr_slot!=ULONG_MAX ) return 0UL;
+  ulong cnt = 0UL;
+  for( uint i=ctx->snap_full_max; i<ctx->snap_max; i++ ) {
+    fd_backup_inode_t const * inode = &ctx->pool[ i ];
+    cnt += inode->name[0] && inode->incr_slot!=ULONG_MAX && inode->full_slot==full->full_slot;
+  }
+  return cnt;
+}
+
+static void
+snapmk_report_incrs( fd_snapmk_t *       ctx,
+                     fd_stem_context_t * stem,
+                     uint                idx ) {
+  if( !snapmk_incr_cnt( ctx, idx ) ) return;
+  for( uint i=ctx->snap_full_max; i<ctx->snap_max; i++ ) {
+    fd_backup_inode_t const * inode = &ctx->pool[ i ];
+    if( inode->name[0] && inode->incr_slot!=ULONG_MAX && inode->full_slot==ctx->pool[ idx ].full_slot ) {
+      snapmk_report_file( ctx, stem, i );
+    }
+  }
+}
+
 /* Check the pool at job start and the full snapshots again before
    finishing an incremental.  Publish at most one DELETED per pass. */
 static int
@@ -1552,6 +1582,20 @@ snapmk_bank_release( fd_snapmk_t *       ctx,
   };
   snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_RELEASED );
   ctx->bank = NULL;
+}
+
+/* snapmk_status_cache_done moves on to the accounts once the status
+   cache is written.  Accounts are read by snapshot generation, which
+   accdb keeps while rooting moves on (fd_accdb.c "Snapshot keep"), so
+   replay gets its bank back here. */
+
+static void
+snapmk_status_cache_done( fd_snapmk_t *       ctx,
+                          fd_stem_context_t * stem ) {
+  zip_align( ctx );
+  ctx->accounts_start_time = fd_log_wallclock();
+  snapmk_bank_release( ctx, stem );
+  ctx->state = ctx->incremental ? SNAPMK_STATE_ACCDB_DELTA : SNAPMK_STATE_ACCDB_CACHE;
 }
 
 /* after_credit runs every run loop iteration, provided that all out
@@ -1661,15 +1705,7 @@ after_credit( fd_snapmk_t *       ctx,
   case SNAPMK_STATE_STATUS_CACHE:
     /* process status cache piece wise */
     *charge_busy = 1;
-    if( FD_UNLIKELY( !snapmk_status_cache( ctx ) ) ) {
-      zip_align( ctx );
-      ctx->accounts_start_time = fd_log_wallclock();
-      /* Accounts are read by snapshot generation, which accdb keeps
-         while rooting moves on (fd_accdb.c "Snapshot keep"): give
-         replay its bank back */
-      snapmk_bank_release( ctx, stem );
-      ctx->state = ctx->incremental ? SNAPMK_STATE_ACCDB_DELTA : SNAPMK_STATE_ACCDB_CACHE;
-    }
+    if( FD_UNLIKELY( !snapmk_status_cache( ctx ) ) ) snapmk_status_cache_done( ctx, stem );
     break;
   case SNAPMK_STATE_EOF_MARKER:
     /* all data written to snapshot, file not yet structurally clean;
@@ -1736,8 +1772,15 @@ after_credit( fd_snapmk_t *       ctx,
         *charge_busy = 1;
         break;
       }
-      if( ctx->rd_reset_pending || ctx->zp_ack_pending || stem->cr_avail[ ctx->out.out_idx ]<SNAPMK_STEM_BURST ) break;
-      if( snapmk_discard( ctx ) ) snapmk_report_file( ctx, stem, ctx->snap_idx );
+      /* A full snapshot file kept intact (recycling it failed) was
+         reported DELETED, which also drops its incrementals from gossip:
+         report it and them again. */
+      ulong dep_cnt = snapmk_incr_cnt( ctx, ctx->snap_idx );
+      if( ctx->rd_reset_pending || ctx->zp_ack_pending || stem->cr_avail[ ctx->out.out_idx ]<SNAPMK_STEM_BURST+dep_cnt ) break;
+      if( snapmk_discard( ctx ) ) {
+        snapmk_report_file( ctx, stem, ctx->snap_idx );
+        snapmk_report_incrs( ctx, stem, ctx->snap_idx );
+      }
       snapshot_sync_transition( ctx, FD_ACCDB_SNAPSHOT_SYNC_RUNNING, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
     }
     fd_backup_err_t err = ctx->error;

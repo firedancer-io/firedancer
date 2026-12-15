@@ -3314,6 +3314,16 @@ live_block_id_ele( fd_replay_tile_t *  ctx,
   return ele;
 }
 
+/* snapmk_scheduled_hold returns 1 if rooting stops at an admin-
+   scheduled snapshot slot: while a snapshot runs or accdb still sweeps
+   the last one, the next snapshot cannot start there yet. */
+
+static inline int
+snapmk_scheduled_hold( fd_replay_tile_t const * ctx ) {
+  return ctx->snapmk.scheduled_at_slot!=ULONG_MAX &&
+         ( ctx->snapmk.active || fd_accdb_snapshot_sweeping( ctx->accdb ) );
+}
+
 static int
 can_process_rotor_fec( fd_replay_tile_t       * ctx,
                        fd_repair_out_fec_t    * fec,
@@ -3502,9 +3512,10 @@ can_process_rotor_fec( fd_replay_tile_t       * ctx,
     int is_new_block = fec->fec_set_idx==fec->update_parent_fec_idx;
     if( FD_UNLIKELY( is_new_block ) ) {
       ctx->metrics.banks_full++;
-      /* While a snapshot holds the root bank, rooting is paused so
-         evicting would only drop the tip and replay it again. */
-      if( FD_UNLIKELY( fd_sched_is_drained( ctx->sched ) && !ctx->snapmk.bank_held ) ) *evict_banks_out = 1;
+      /* While a snapshot holds the root bank (or rooting waits at a
+         scheduled snapshot slot), rooting is paused so evicting would
+         only drop the tip and replay it again. */
+      if( FD_UNLIKELY( fd_sched_is_drained( ctx->sched ) && !ctx->snapmk.bank_held && !snapmk_scheduled_hold( ctx ) ) ) *evict_banks_out = 1;
       return PROCESS_FEC_WAIT;
     }
   }
@@ -3658,8 +3669,8 @@ try_advance_published_root( fd_replay_tile_t *  ctx,
   FD_TEST( bank );
 
   /* Hold before an admin-scheduled snapshot slot while another snapshot
-     is active so rooting does not skip past it. */
-  if( FD_UNLIKELY( ctx->snapmk.active && bank->f.slot>=ctx->snapmk.scheduled_at_slot ) ) return 0;
+     is active (or accdb still sweeps it) so rooting does not skip past it. */
+  if( FD_UNLIKELY( snapmk_scheduled_hold( ctx ) && bank->f.slot>=ctx->snapmk.scheduled_at_slot ) ) return 0;
 
   if( FD_UNLIKELY( advanceable_root_idx>=ctx->block_id_len ) ) {
     FD_LOG_CRIT(( "invariant violation: advanceable root ele out of bounds [0, %lu) index %lu", ctx->block_id_len, advanceable_root_idx ));
@@ -4514,9 +4525,14 @@ admin_snap_create( fd_replay_tile_t *  ctx,
     return;
   }
 
-  if( FD_UNLIKELY( ctx->snapmk.active || fd_accdb_snapshot_sweeping( ctx->accdb ) ) ) {
-    FD_LOG_WARNING(( "admin requested snapshot creation, but currently busy creating (or cleaning up after) another snapshot. ignoring ..." ));
+  if( FD_UNLIKELY( ctx->snapmk.active ) ) {
+    FD_LOG_WARNING(( "admin requested snapshot creation, but currently busy creating another snapshot. ignoring ..." ));
     admin_respond( ctx, stem, FD_ADMINCTL_CMD_SNAP_CREATE, FD_SNAPSHOT_CREATE_RESULT_BUSY );
+    return;
+  }
+  if( FD_UNLIKELY( fd_accdb_snapshot_sweeping( ctx->accdb ) ) ) {
+    FD_LOG_WARNING(( "admin requested snapshot creation, but accounts are still being cleaned up after the last snapshot. try again shortly" ));
+    admin_respond( ctx, stem, FD_ADMINCTL_CMD_SNAP_CREATE, FD_SNAPSHOT_CREATE_RESULT_NOT_READY );
     return;
   }
 
