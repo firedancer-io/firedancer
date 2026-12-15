@@ -40,12 +40,12 @@
 #define ITER_DEFAULT (4096UL)
 #define STEP_MAX     (100000UL)
 
-/* Cache footprint for tests.  Must cover cache_min_reserved slots of
-   every size class (class 7 is 10 MiB each).  We use cache_min_reserved
-   =4 here (vs replay's 640) since these tests have only a handful of
+/* Cache footprint for tests.  Must cover 2*acquire_acct_max slots of
+   every size class (class 7 is 10 MiB each).  We use acquire_acct_max
+   =2 here (vs replay's 320) since these tests have only a handful of
    joiners and touch a single small account, keeping the one-time
    allocation small enough to create per test cheaply. */
-#define TEST_CACHE_MIN_RESERVED (4UL)
+#define TEST_ACQUIRE_ACCT_MAX   (2UL)
 #define TEST_CACHE_FOOTPRINT    (256UL<<20UL)
 
 #define FIBER_STACK_MAX (1UL<<21)
@@ -68,32 +68,32 @@ static int                g_fd;
 
 static fd_accdb_shmem_t *
 test_shmem_new_cfg2( ulong cache_fp,
-                     ulong cache_min_reserved,
+                     ulong acquire_acct_max,
                      ulong partition_sz ) {
   g_fd = memfd_create( "accdb_racesan", 0 );
   if( FD_UNLIKELY( g_fd<0 ) ) FD_LOG_ERR(( "memfd_create failed" ));
 
-  ulong shmem_fp = fd_accdb_shmem_footprint( T_MAX_ACCOUNTS, T_MAX_LIVE_SLOTS, T_WRITES_PER_SLOT, T_PARTITION_CNT, cache_fp, cache_min_reserved, T_JOINER_CNT, 0UL );
+  ulong shmem_fp = fd_accdb_shmem_footprint( T_MAX_ACCOUNTS, T_MAX_LIVE_SLOTS, T_WRITES_PER_SLOT, T_PARTITION_CNT, cache_fp, acquire_acct_max, T_JOINER_CNT, 0UL );
   FD_TEST( shmem_fp );
   g_shmem_mem = aligned_alloc( fd_accdb_shmem_align(), shmem_fp );
   FD_TEST( g_shmem_mem );
   g_shmem = fd_accdb_shmem_join(
       fd_accdb_shmem_new( g_shmem_mem, T_MAX_ACCOUNTS, T_MAX_LIVE_SLOTS,
                           T_WRITES_PER_SLOT, T_PARTITION_CNT,
-                          partition_sz, cache_fp, cache_min_reserved, 0, 42UL, T_JOINER_CNT, 0UL ) );
+                          partition_sz, cache_fp, acquire_acct_max, 0, 42UL, T_JOINER_CNT, 0UL ) );
   FD_TEST( g_shmem );
   return g_shmem;
 }
 
 static fd_accdb_shmem_t *
 test_shmem_new_cfg( ulong cache_fp,
-                    ulong cache_min_reserved ) {
-  return test_shmem_new_cfg2( cache_fp, cache_min_reserved, T_PARTITION_SZ );
+                    ulong acquire_acct_max ) {
+  return test_shmem_new_cfg2( cache_fp, acquire_acct_max, T_PARTITION_SZ );
 }
 
 static fd_accdb_shmem_t *
 test_shmem_new( void ) {
-  return test_shmem_new_cfg( TEST_CACHE_FOOTPRINT, TEST_CACHE_MIN_RESERVED );
+  return test_shmem_new_cfg( TEST_CACHE_FOOTPRINT, TEST_ACQUIRE_ACCT_MAX );
 }
 
 /* Small-partition config for compaction/reclamation tests.  A partition
@@ -107,33 +107,34 @@ test_shmem_new( void ) {
 #define EPOCH_ITER (32UL)         /* compaction setup writes ~100 MB/iter; keep modest */
 #define BIG_DATA   (4UL<<20)      /* 4 MiB: 3 records fill a 12 MiB partition */
 
-/* Minimal cache: set the footprint to EXACTLY cache_min_reserved * sum of
-   all class slot sizes.  At that footprint the allocator's phase-1 gives
-   each class exactly cache_min_reserved slots and phase-2 has zero budget
-   left to top up — so class 0 has exactly cache_min_reserved slots.  With
+/* Minimal cache: set the footprint to EXACTLY the class minimums * the
+   class slot sizes.  At that footprint the allocator's phase-1 gives
+   each class exactly its minimum and phase-2 has zero budget left to
+   top up — so class 0 has exactly TEST_TINY_CACHE_MIN_RESERVED slots.  With
    only a few class-0 slots, a handful of distinct class-0 accounts forces
    CLOCK eviction, and re-reading an evicted account cold-loads from the
    backing memfd.  (Slot sizes mirror fd_accdb_cache_slot_sz in
    fd_accdb_cache.c; META_SZ is FD_ACCDB_CACHE_META_SZ.) */
-#define TEST_TINY_CACHE_MIN_RESERVED (8UL)
+#define TEST_TINY_ACQUIRE_ACCT_MAX   (4UL)
+#define TEST_TINY_CACHE_MIN_RESERVED (2UL*TEST_TINY_ACQUIRE_ACCT_MAX)
 
 static ulong
 test_tiny_cache_footprint( void ) {
   ulong const data[ FD_ACCDB_CACHE_CLASS_CNT ] =
     { 128UL, 512UL, 2048UL, 8192UL, 32768UL, 131072UL, 1048576UL, 10485760UL };
   ulong sum = 0UL;
-  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) sum += fd_accdb_cache_class_min_reserved( TEST_TINY_CACHE_MIN_RESERVED, c )*( data[ c ] + FD_ACCDB_CACHE_META_SZ );
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) sum += fd_accdb_cache_class_min_reserved( TEST_TINY_ACQUIRE_ACCT_MAX, c )*( data[ c ] + FD_ACCDB_CACHE_META_SZ );
   return sum;
 }
 
 static fd_accdb_shmem_t *
 test_shmem_new_tiny( void ) {
-  return test_shmem_new_cfg( test_tiny_cache_footprint(), TEST_TINY_CACHE_MIN_RESERVED );
+  return test_shmem_new_cfg( test_tiny_cache_footprint(), TEST_TINY_ACQUIRE_ACCT_MAX );
 }
 
 static fd_accdb_shmem_t *
 test_shmem_new_smallpart( void ) {
-  return test_shmem_new_cfg2( test_tiny_cache_footprint(), TEST_TINY_CACHE_MIN_RESERVED, T_SMALL_PARTITION_SZ );
+  return test_shmem_new_cfg2( test_tiny_cache_footprint(), TEST_TINY_ACQUIRE_ACCT_MAX, T_SMALL_PARTITION_SZ );
 }
 
 static void
@@ -1702,7 +1703,7 @@ test_compact_reloc_integrity( void ) {
 
 static void
 test_compact_batch( void ) {
-  test_shmem_new_cfg2( test_tiny_cache_footprint(), TEST_TINY_CACHE_MIN_RESERVED, 24UL<<20 );
+  test_shmem_new_cfg2( test_tiny_cache_footprint(), TEST_TINY_ACQUIRE_ACCT_MAX, 24UL<<20 );
   fd_accdb_t * ctl = join_new();
   fd_accdb_t * jc  = join_new();
 
@@ -2706,7 +2707,7 @@ test_fallback_vs_reserve( void ) {
   fd_accdb_fork_id_t root = fd_accdb_attach_child( ctl, SENTINEL );
 
   ulong const n = TEST_TINY_CACHE_MIN_RESERVED;
-  FD_TEST( g_shmem->cache_class_max[ 0 ]==n && g_shmem->cache_class_max[ 7 ]==fd_accdb_cache_class_min_reserved( n, 7UL ) );
+  FD_TEST( g_shmem->cache_class_max[ 0 ]==n && g_shmem->cache_class_max[ 7 ]==fd_accdb_cache_class_min_reserved( TEST_TINY_ACQUIRE_ACCT_MAX, 7UL ) );
 
   uchar big[ 32UL ]; mk_key( 700000UL, big );
   uchar big_owner[ 32UL ] = { 0xBA };

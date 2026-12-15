@@ -1008,7 +1008,7 @@ dead_probe_mid( test_env_t * env, int bundle ) {
   int   pd = 0; ulong len = ULONG_MAX; ulong lamports = ULONG_MAX;
   FD_TEST( fd_accdb_probe_pd_this_fork( env->runtime->accdb, env->fork_id, env->programdata.uc, &pd, &len, &lamports ) );
   FD_TEST( !lamports );          /* dead ... */
-  FD_TEST( len==env->pd_dlen );  /* ... but full length */
+  FD_TEST( !len );               /* ... and stored without data */
 }
 
 static void
@@ -1111,7 +1111,7 @@ test_dead_pd_with_data_not_counted( fd_svm_mini_t * mini ) {
   int   pd = 0; ulong len = ULONG_MAX; ulong lamports = ULONG_MAX;
   FD_TEST( fd_accdb_probe_pd_this_fork( accdb, env->fork_id, env->programdata.uc, &pd, &len, &lamports ) );
   FD_TEST( !lamports );          /* dead ... */
-  FD_TEST( len==env->pd_dlen );  /* ... but still full length */
+  FD_TEST( !len );               /* ... and stored without data */
 
   fd_txn_p_t txn[1];
   build_invoke_txn( env, txn );

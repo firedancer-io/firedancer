@@ -22,7 +22,7 @@
      bench_accdb_cleanup --t1-cpu 94 --t2-cpu 95 */
 
 #define BENCH_CACHE_FOOTPRINT    (64UL<<20UL)
-#define BENCH_CACHE_MIN_RESERVED (2UL)
+#define BENCH_ACQUIRE_ACCT_MAX   (1UL)
 #define BENCH_MAX_LIVE_SLOTS     (8UL)
 #define BENCH_PARTITION_CNT      (64UL)
 #define BENCH_PARTITION_SZ       (1UL<<30UL)
@@ -53,7 +53,7 @@ bench_setup( ulong writes_per_slot ) {
                                               max_writes,
                                               BENCH_PARTITION_CNT,
                                               BENCH_CACHE_FOOTPRINT,
-                                              BENCH_CACHE_MIN_RESERVED,
+                                              BENCH_ACQUIRE_ACCT_MAX,
                                               2UL,
                                               0UL );
   FD_TEST( shmem_fp );
@@ -67,7 +67,7 @@ bench_setup( ulong writes_per_slot ) {
                           BENCH_PARTITION_CNT,
                           BENCH_PARTITION_SZ,
                           BENCH_CACHE_FOOTPRINT,
-                          BENCH_CACHE_MIN_RESERVED,
+                          BENCH_ACQUIRE_ACCT_MAX,
                           0,
                           42UL,
                           2UL,
