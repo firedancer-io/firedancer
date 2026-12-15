@@ -758,7 +758,7 @@ check_recycle_busy( void ) {
   FD_TEST( read( ready[0], &c, 1UL )==1L && c );
 
   FD_TEST( !snap_pool_recycle( ctx, stem ) );
-  FD_TEST( ctx->error==FD_BACKUP_ERR_WRITE_FAILED );
+  FD_TEST( ctx->error==FD_BACKUP_ERR_BUSY );
   FD_TEST( ctx->pool[0].full_slot==40UL && !strcmp( ctx->pool[0].name, name ) );
   FD_TEST( !faccessat( dfd, name, F_OK, 0 ) );
   FD_TEST( seq==1UL && meta[0].sig==FD_SNAPMK_MSG_DELETED ); /* FAIL re-advertises it */

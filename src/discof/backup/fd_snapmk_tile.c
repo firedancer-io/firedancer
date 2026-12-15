@@ -1790,6 +1790,7 @@ after_credit( fd_snapmk_t *       ctx,
       if( err==FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE ) reason = "not enough disk space";
       if( err==FD_BACKUP_ERR_SHORT_WRITE )           reason = "short write";
       if( err==FD_BACKUP_ERR_MISSING_BASE )          reason = "missing full snapshot";
+      if( err==FD_BACKUP_ERR_BUSY )                  reason = "oldest snapshot file still being read";
       if( err==FD_BACKUP_ERR_WRITE_FAILED && ctx->snap_idx==UINT_MAX ) reason = "no usable snapshot file";
       FD_LOG_WARNING(( "dropped %s snapshot at slot %lu, %s: %s",
                        ctx->incremental ? "incremental" : "full", ctx->snap.slot, ctx->snap_dir, reason ));
@@ -1911,7 +1912,7 @@ snap_pool_recycle( fd_snapmk_t *       ctx,
     if( FD_UNLIKELY( attempt>=SNAPMK_RECYCLE_LOCK_TRIES ) ) {
       FD_LOG_WARNING(( "snapshot file %s/%s is busy (still being read), dropping this snapshot",
                        ctx->snap_dir, inode->name ));
-      if( !ctx->error ) ctx->error = FD_BACKUP_ERR_WRITE_FAILED;
+      if( !ctx->error ) ctx->error = FD_BACKUP_ERR_BUSY;
       return 0;
     }
     fd_log_sleep( SNAPMK_RECYCLE_LOCK_WAIT );

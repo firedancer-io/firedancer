@@ -4342,6 +4342,7 @@ snapmk_start( fd_replay_tile_t *  ctx,
 
   bank->refcnt++;
   ctx->snapmk.bank_idx    = bank->idx;
+  ctx->snapmk.block_height = bank->f.block_height;
   ctx->snapmk.incremental = !!incremental;
 
   /* Snapmk reads the bank's epoch credits in place, so they stay
@@ -4464,6 +4465,12 @@ msg_snapmk( fd_replay_tile_t *  ctx,
     if( failed->err==FD_BACKUP_ERR_MISSING_BASE && failed->base_slot==ctx->snapmk.base_slot ) {
       ctx->snapmk.base_slot          = ULONG_MAX;
       ctx->snapmk.snap_finished_incr = 0UL;
+    }
+    /* A full dropped because a reader held the file to recycle: retry
+       after an incremental interval rather than a full one (incrementals
+       pause until a full succeeds) */
+    if( failed->err==FD_BACKUP_ERR_BUSY && !ctx->snapmk.incremental && ctx->snapmk.incremental_interval_blocks ) {
+      ctx->snapmk.next_full_block_height = ctx->snapmk.block_height + ctx->snapmk.incremental_interval_blocks;
     }
     snapmk_done( ctx, stem, 0, failed->slot );
     break;

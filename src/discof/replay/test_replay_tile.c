@@ -2413,6 +2413,17 @@ test_snapmk_release_before_completion( fd_wksp_t * wksp ) {
   FD_TEST( ctx->snapmk.scheduled_at_slot==ULONG_MAX );
   FD_TEST( b4->refcnt==1UL );
 
+  /* That full is dropped because the file to recycle is busy: retry
+     after an incremental interval, not a full one */
+  ctx->snapmk.incremental_interval_blocks = 10UL;
+  ctx->snapmk.full_interval_blocks        = 100000UL;
+  ctx->snapmk.next_full_block_height      = 200000UL;
+  msg->failed = (fd_snapmk_msg_failed_t){ .slot = 104UL, .base_slot = ULONG_MAX, .err = FD_BACKUP_ERR_BUSY };
+  msg_snapmk( ctx, test_stem, FD_SNAPMK_MSG_FAILED, in_idx, chunk0 );
+  FD_TEST( !ctx->snapmk.active && !ctx->snapmk.bank_held && !b4->refcnt );
+  FD_TEST( ctx->snapmk.next_full_block_height==b4->f.block_height+10UL );
+  FD_TEST( ctx->snapmk.base_slot==ULONG_MAX );
+
   FD_LOG_NOTICE(( "pass: test_snapmk_release_before_completion" ));
 }
 
