@@ -68,7 +68,8 @@ until compgen -G "$work/snapshots/incremental-snapshot-*.tar.zst" >/dev/null; do
   sleep 1
 done
 kill -TERM "$pid"
-wait "$pid"
+# The validator handles TERM, but its launcher may report the signal.
+wait "$pid" || [[ $? == 143 ]]
 pid=
 ls -lh "$work/snapshots/"*.tar.zst
 
