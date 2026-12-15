@@ -576,6 +576,7 @@ setup_ctx( fd_replay_tile_t * ctx,
   ctx->highwater_leader_slot = ULONG_MAX;
   ctx->next_leader_slot      = ULONG_MAX;
   ctx->reset_slot            = 0UL;
+  ctx->votor_leader_switch->slot = ULONG_MAX; /* as unprivileged_init */
   ctx->block_id_len   = bid_cnt;
   ctx->max_live_slots = bid_cnt;
   ctx->consensus_root_slot     = ULONG_MAX;
@@ -2147,6 +2148,7 @@ setup_rooting_ctx( fd_replay_tile_t * ctx,
   ctx->finalized_block_id_lo.slot = 0UL;
   ctx->finalized_block_id_hi.slot = 0UL;
   ctx->votor_final->slot       = ULONG_MAX;
+  ctx->votor_leader_switch->slot = ULONG_MAX; /* as unprivileged_init */
 
   mock_sched_root_notify_cnt = 0UL;
   mock_sched_root_notify_idx = ULONG_MAX;
@@ -4895,13 +4897,32 @@ test_flh_optimistic_gates( fd_wksp_t * wksp ) {
   FD_LOG_NOTICE(( "pass: test_flh_optimistic_gates" ));
 }
 
+/* settle_past_window makes the cluster settle past our window at slot
+   4, by how: 0 a later window's ParentReady, 1 a finalization past it
+   with no ParentReady (votor caught up on certs), 2 a root at our own
+   slot. */
+
+static void
+settle_past_window( fd_replay_tile_t * ctx,
+                    int                how ) {
+  switch( how ) {
+  case 0: ctx->votor_parent_ready_slot = 8UL; break;
+  case 1: ctx->votor_final->slot       = 8UL; break;
+  case 2: ctx->consensus_root_slot     = 4UL; break;
+  default: FD_LOG_ERR(( "bad how %d", how ));
+  }
+}
+
 /* The cluster skips our window before LEADER confirms the optimistic
    parent, so votor never sends that LEADER.  Replay tells pack to give
    the slot up (REPLAY_SIG_ABANDON_LEADER), once, and the aborted slot
-   ended that comes back kills the bank instead of wedging is_leader. */
+   ended that comes back kills the bank instead of wedging is_leader.
+   The same when a finalization or root settles past our slot without
+   a later ParentReady. */
 
 static void
-test_flh_superseded( fd_wksp_t * wksp ) {
+test_flh_superseded( fd_wksp_t * wksp,
+                     int         how ) {
   static fd_replay_tile_t ctx[ 1 ];
   fd_hash_t root_id = { .ul = { 0xBEEFUL } };
   fd_hash_t id3     = { .ul = { 203UL } };
@@ -4912,8 +4933,12 @@ test_flh_superseded( fd_wksp_t * wksp ) {
   fd_bank_t * leader = ctx->leader_bank;
   FD_TEST( !try_fini_leader( ctx, test_stem ) ); /* our window is not skipped */
 
+  ctx->votor_final->slot = 3UL;   /* finality and a root below our slot settle nothing */
+  ctx->consensus_root_slot = 3UL;
+  FD_TEST( !try_fini_leader( ctx, test_stem ) );
+
   ulong seq0 = test_stem_seqs[ ctx->replay_out->idx ];
-  ctx->votor_parent_ready_slot = 8UL;
+  settle_past_window( ctx, how );
   FD_TEST( try_fini_leader( ctx, test_stem ) );
   FD_TEST( ctx->is_leader && ctx->leader_bank==leader && !ctx->leader_parent_unconfirmed );
   fd_replay_abandon_leader_t const * abandon = last_sig( ctx, seq0, REPLAY_SIG_ABANDON_LEADER );
@@ -4928,7 +4953,40 @@ test_flh_superseded( fd_wksp_t * wksp ) {
   FD_TEST( leader->state==FD_BANK_STATE_DEAD && !leader->refcnt );
   FD_TEST( !count_sig( ctx, seq0, REPLAY_SIG_LEADER_FOOTER ) );
 
-  FD_LOG_NOTICE(( "pass: test_flh_superseded" ));
+  FD_LOG_NOTICE(( "pass: test_flh_superseded (how=%d)", how ));
+}
+
+/* A finalization or root settles past our optimistic slot while
+   votor's LEADER for it is still in flight (a replayed footer advances
+   the root without votor).  Replay gives the slot up, then reads the
+   late LEADER: it must not rearm the slot, or the aborted slot ended
+   that follows would find next_leader_slot at the slot it ends. */
+
+static void
+test_flh_superseded_late_leader( fd_wksp_t * wksp ) {
+  static fd_replay_tile_t ctx[ 1 ];
+  fd_hash_t root_id = { .ul = { 0xBEEFUL } };
+  fd_hash_t id3     = { .ul = { 203UL } };
+  fd_bank_t * b3 = setup_flh_ctx( ctx, wksp, &root_id, &id3 );
+
+  deliver_optimistic( ctx, b3 );
+  FD_TEST( ctx->is_leader && ctx->leader_bank && ctx->leader_parent_unconfirmed && ctx->highwater_leader_slot==4UL );
+  fd_bank_t * leader = ctx->leader_bank;
+
+  ulong seq0 = test_stem_seqs[ ctx->replay_out->idx ];
+  settle_past_window( ctx, 2 );
+  FD_TEST( try_fini_leader( ctx, test_stem ) );
+  FD_TEST( count_sig( ctx, seq0, REPLAY_SIG_ABANDON_LEADER )==1UL && !ctx->leader_parent_unconfirmed );
+
+  deliver_leader( ctx, 4UL, 3UL, &id3 ); /* the LEADER already in flight */
+  FD_TEST( ctx->next_leader_slot==ULONG_MAX && ctx->is_leader && ctx->leader_bank==leader );
+  FD_TEST( !count_sig( ctx, seq0, REPLAY_SIG_CONFIRM_PARENT ) && !count_sig( ctx, seq0, REPLAY_SIG_UPDATE_PARENT ) );
+
+  fd_poh_leader_slot_ended_t slot_ended = { .completed = 0, .slot = 4UL };
+  process_motor_done( ctx, test_stem, &slot_ended );
+  FD_TEST( !ctx->is_leader && !ctx->leader_bank && leader->state==FD_BANK_STATE_DEAD );
+
+  FD_LOG_NOTICE(( "pass: test_flh_superseded_late_leader" ));
 }
 
 /* Fast leader handover, sad path: LEADER names a parent other than the
@@ -5096,7 +5154,8 @@ test_flh_leader_during_switch( fd_wksp_t * wksp ) {
    be built for the skipped slot: replay gives the slot up instead. */
 
 static void
-test_flh_switch_superseded_parent_frozen( fd_wksp_t * wksp ) {
+test_flh_switch_superseded_parent_frozen( fd_wksp_t * wksp,
+                                         int         how ) {
   static fd_replay_tile_t ctx[ 1 ];
   fd_hash_t root_id = { .ul = { 0xBEEFUL } };
   fd_hash_t id3     = { .ul = { 203UL } };
@@ -5116,7 +5175,7 @@ test_flh_switch_superseded_parent_frozen( fd_wksp_t * wksp ) {
   fd_bank_t * b2 = add_block( ctx, b1, 2UL, &id2 );
   fd_hash_t alpentick2 = { .ul = { 0xA2UL } };
   fd_blockhash_queues_insert( fd_bank_blockhash_queues( b2 ), b2->blockhash_queues_fork_id, &alpentick2, 0UL );
-  ctx->votor_parent_ready_slot = 8UL;
+  settle_past_window( ctx, how );
 
   ulong seq0 = test_stem_seqs[ ctx->replay_out->idx ];
   FD_TEST( !try_update_parent_bank( ctx, test_stem ) ); /* in after_credit's order */
@@ -5133,11 +5192,16 @@ test_flh_switch_superseded_parent_frozen( fd_wksp_t * wksp ) {
   process_motor_done( ctx, test_stem, &slot_ended );
   FD_TEST( !ctx->is_leader && !ctx->leader_bank && !count_sig( ctx, seq0, REPLAY_SIG_LEADER_FOOTER ) );
 
-  FD_LOG_NOTICE(( "pass: test_flh_switch_superseded_parent_frozen" ));
+  FD_LOG_NOTICE(( "pass: test_flh_switch_superseded_parent_frozen (how=%d)", how ));
 }
 
+/* The cluster settles past our window, by how (see settle_past_window),
+   while the slot switches parent and before the new bank: replay gives
+   the slot up and builds nothing, even once the new parent freezes. */
+
 static void
-test_flh_switch_superseded( fd_wksp_t * wksp ) {
+test_flh_switch_superseded( fd_wksp_t * wksp,
+                            int         how ) {
   static fd_replay_tile_t ctx[ 1 ];
   fd_hash_t root_id = { .ul = { 0xBEEFUL } };
   fd_hash_t id3     = { .ul = { 203UL } };
@@ -5155,7 +5219,7 @@ test_flh_switch_superseded( fd_wksp_t * wksp ) {
   FD_TEST( !try_fini_leader( ctx, test_stem ) ); /* our window is not skipped */
 
   ulong seq0 = test_stem_seqs[ ctx->replay_out->idx ];
-  ctx->votor_parent_ready_slot = 8UL;
+  settle_past_window( ctx, how );
   FD_TEST( try_fini_leader( ctx, test_stem ) );
   fd_replay_abandon_leader_t const * abandon = last_sig( ctx, seq0, REPLAY_SIG_ABANDON_LEADER );
   FD_TEST( abandon && abandon->slot==4UL );
@@ -5179,7 +5243,7 @@ test_flh_switch_superseded( fd_wksp_t * wksp ) {
   FD_TEST( !ctx->is_leader && !ctx->leader_bank && !ctx->recv_poh );
   FD_TEST( !count_sig( ctx, seq0, REPLAY_SIG_LEADER_FOOTER ) );
 
-  FD_LOG_NOTICE(( "pass: test_flh_switch_superseded" ));
+  FD_LOG_NOTICE(( "pass: test_flh_switch_superseded (how=%d)", how ));
 }
 
 /* Our leader FECs bind to the existing leader bank and never enter
@@ -5710,13 +5774,14 @@ main( int     argc,
   test_ag_skip_timeout_cancels_replay( wksp );      fd_wksp_reset( wksp, 42U );
   test_flh_optimistic_start( wksp );                fd_wksp_reset( wksp, 42U );
   test_flh_optimistic_gates( wksp );                fd_wksp_reset( wksp, 42U );
-  test_flh_superseded( wksp );                      fd_wksp_reset( wksp, 42U );
+  for( int how=0; how<3; how++ ) { test_flh_superseded( wksp, how ); fd_wksp_reset( wksp, 42U ); }
+  test_flh_superseded_late_leader( wksp );          fd_wksp_reset( wksp, 42U );
   test_flh_prepare_update_parent( wksp );              fd_wksp_reset( wksp, 42U );
   test_flh_update_parent_bank( wksp, 0 );           fd_wksp_reset( wksp, 42U );
   test_flh_update_parent_bank( wksp, 1 );           fd_wksp_reset( wksp, 42U );
   test_flh_leader_during_switch( wksp );            fd_wksp_reset( wksp, 42U );
-  test_flh_switch_superseded( wksp );               fd_wksp_reset( wksp, 42U );
-  test_flh_switch_superseded_parent_frozen( wksp ); fd_wksp_reset( wksp, 42U );
+  for( int how=0; how<3; how++ ) { test_flh_switch_superseded( wksp, how ); fd_wksp_reset( wksp, 42U ); }
+  for( int how=0; how<3; how++ ) { test_flh_switch_superseded_parent_frozen( wksp, how ); fd_wksp_reset( wksp, 42U ); }
   test_ag_leader_fec_not_gated( wksp );
   fd_wksp_reset( wksp, 42U );
   test_snapmk_start_leader_after_epoch_rollover( wksp );
