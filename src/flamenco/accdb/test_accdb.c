@@ -256,7 +256,7 @@ test_pd_write_bit_and_probe( void ) {
   pd = 0; len = ULONG_MAX;
   FD_TEST( fd_accdb_probe_pd_this_fork( accdb, f2, pk2, &pd, &len, &lamports )==1 );
   FD_TEST( pd==1 );      /* bit reported despite lamports==0 */
-  FD_TEST( len==4UL );   /* post-close committed len */
+  FD_TEST( len==0UL );   /* a zero-lamport account is stored without data */
   FD_TEST( lamports==0UL );
 
   /* Not-found -> returns 0, pd=0, out_data_len untouched. */

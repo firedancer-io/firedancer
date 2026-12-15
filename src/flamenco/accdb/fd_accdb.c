@@ -2849,6 +2849,9 @@ release_inner( fd_accdb_t * accdb,
     uint s = a->_staging;
     if( FD_LIKELY( !a->commit ) ) { line_free( accdb, s ); continue; }
 
+    /* A zero-lamport account is stored without data */
+    if( FD_UNLIKELY( !a->lamports ) ) a->data_len = 0UL;
+
     ulong c  = fd_accdb_cache_class( a->data_len );
     uint  es = FD_ACCDB_SIZE_PACK( (uint)a->data_len, a->executable )
              | FD_ACCDB_SIZE_CACHE_VALID_BIT
@@ -3580,6 +3583,7 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
   ulong acquired_used      = 0UL;
 
   for( ulong i=0UL; i<cnt; i++ ) {
+    FD_TEST( lamports[ i ] || !data_lens[ i ] );
     ulong entry_sz = sizeof(fd_accdb_disk_meta_t)+data_lens[ i ];
     int   skip     = 0;
 
