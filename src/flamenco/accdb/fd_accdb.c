@@ -1816,44 +1816,71 @@ acc_free( fd_accdb_t * accdb,
 }
 
 /* keeps_chain_sweep frees, on chain c, every version kept for the
-   snapshot and the rooted tombstones left to shadow one.  A kept
-   version is a rooted one behind a newer rooted version of its account.
-
-   An unshadowed rooted tombstone with rooted versions of its account
-   behind it frees the shadowed versions first, then itself (freeing the
-   tombstone first would briefly expose the kept version); any remaining
-   shadowed rooted version goes too.  Each free restarts the walk. */
+   snapshot (a rooted version behind a newer rooted version of its
+   account), then every rooted tombstone (left to hide a kept version,
+   or garbage: rooting frees a tombstone with nothing behind it).  In
+   that order, freeing a tombstone never exposes a version behind it. */
 
 static void
 keeps_chain_sweep( fd_accdb_t * accdb,
                    ulong        c,
                    uint         root_gen ) {
-restart:
-  for( uint a=accdb->acc_map[ c ]; a!=UINT_MAX; a=accdb->acc_pool[ a ].map.next ) {
-    fd_accdb_accmeta_t const * m = &accdb->acc_pool[ a ];
-    if( m->key.generation>root_gen ) continue;
-
-    int shadowed = 0;
-    for( uint b=accdb->acc_map[ c ]; b!=a; b=accdb->acc_pool[ b ].map.next ) {
-      fd_accdb_accmeta_t const * n = &accdb->acc_pool[ b ];
-      shadowed |= n->key.generation<=root_gen && !memcmp( n->key.pubkey, m->key.pubkey, 32UL );
-    }
-    if( shadowed ) { acc_free( accdb, (uint)c, a ); goto restart; }
-    if( m->lamports ) continue; /* the live version */
-
-    /* A rooted tombstone: free what it shadows, then it */
-    int shadows = 0;
-    for( uint b=m->map.next; b!=UINT_MAX; ) {
-      fd_accdb_accmeta_t const * n    = &accdb->acc_pool[ b ];
-      uint                       next = n->map.next;
-      if( n->key.generation<=root_gen && !memcmp( n->key.pubkey, m->key.pubkey, 32UL ) ) {
-        acc_free( accdb, (uint)c, b );
-        shadows = 1;
+  for( uint a=accdb->acc_map[ c ]; a!=UINT_MAX; ) {
+    fd_accdb_accmeta_t const * m    = &accdb->acc_pool[ a ];
+    uint                       next = m->map.next; /* acc_free reuses it */
+    if( m->key.generation<=root_gen ) {
+      int hidden = 0;
+      for( uint b=accdb->acc_map[ c ]; b!=a && !hidden; b=accdb->acc_pool[ b ].map.next ) {
+        fd_accdb_accmeta_t const * n = &accdb->acc_pool[ b ];
+        hidden = n->key.generation<=root_gen && !memcmp( n->key.pubkey, m->key.pubkey, 32UL );
       }
-      b = next;
+      if( hidden ) acc_free( accdb, (uint)c, a );
     }
-    if( shadows ) { acc_free( accdb, (uint)c, a ); goto restart; }
+    a = next;
   }
+  for( uint a=accdb->acc_map[ c ]; a!=UINT_MAX; ) {
+    fd_accdb_accmeta_t const * m    = &accdb->acc_pool[ a ];
+    uint                       next = m->map.next;
+    if( m->key.generation<=root_gen && !m->lamports ) acc_free( accdb, (uint)c, a );
+    a = next;
+  }
+}
+
+/* keeps_batch_sweep sweeps the chains of grp_cnt keep groups (at most
+   KEEP_SWEEP_BATCH).  Like chain_prewalk, it first walks them all in
+   lock-step so their cache misses overlap, then sweeps each from
+   cache. */
+
+#define KEEP_SWEEP_BATCH (4UL)
+
+static void
+keeps_batch_sweep( fd_accdb_t *  accdb,
+                   ulong const * grp,
+                   ulong         grp_cnt,
+                   uint          root_gen ) {
+  ulong chain[ KEEP_SWEEP_BATCH*FD_ACCDB_KEEP_GRP_CHAINS ];
+  uint  cur  [ KEEP_SWEEP_BATCH*FD_ACCDB_KEEP_GRP_CHAINS ];
+  ulong cnt = 0UL;
+  for( ulong i=0UL; i<grp_cnt; i++ ) {
+    ulong c0 = grp[ i ]<<FD_ACCDB_KEEP_GRP_LG;
+    ulong c1 = fd_ulong_min( c0+FD_ACCDB_KEEP_GRP_CHAINS, accdb->shmem->chain_cnt );
+    for( ulong c=c0; c<c1; c++ ) {
+      chain[ cnt ] = c;
+      cur  [ cnt ] = FD_VOLATILE_CONST( accdb->acc_map[ c ] );
+      if( cur[ cnt ]!=UINT_MAX ) __builtin_prefetch( &accdb->acc_pool[ cur[ cnt ] ], 0, 3 ); /* the first step's load */
+      cnt++;
+    }
+  }
+  ulong live = cnt;
+  while( live ) {
+    live = 0UL;
+    for( ulong j=0UL; j<cnt; j++ ) {
+      if( cur[ j ]==UINT_MAX ) continue;
+      cur[ j ] = FD_VOLATILE_CONST( accdb->acc_pool[ cur[ j ] ].map.next );
+      if( cur[ j ]!=UINT_MAX ) { __builtin_prefetch( &accdb->acc_pool[ cur[ j ] ], 0, 3 ); live++; } /* the next step's load */
+    }
+  }
+  for( ulong j=0UL; j<cnt; j++ ) keeps_chain_sweep( accdb, chain[ j ], root_gen );
 }
 
 /* snap_end ends the running snapshot (DONE).  What it kept is left to
@@ -1885,24 +1912,28 @@ static void
 keep_sweep_step( fd_accdb_t * accdb ) {
   fd_accdb_shmem_t * shmem = accdb->shmem;
   uint    root_gen  = accdb->fork_pool[ shmem->root_fork_id.val ].shmem->generation;
-  ulong   chain_cnt = shmem->chain_cnt;
   ulong * grp_map   = fd_accdb_shmem_keep_grp( shmem );
   ulong   wcnt      = shmem->keep_grp_wcnt;
   ulong   w         = shmem->keep_sweep_w;
   ulong   grps      = 0UL;
   ulong   words     = 0UL;
+  ulong   batch[ KEEP_SWEEP_BATCH ]; /* keep groups, swept together */
+  ulong   batch_cnt = 0UL;
   for( ; w<wcnt && words<KEEP_SWEEP_WORDS_MAX && grps<KEEP_SWEEP_GRPS_MAX; words++ ) {
     ulong bits = grp_map[ w ];
     while( bits && grps<KEEP_SWEEP_GRPS_MAX ) {
-      ulong c0 = ( (w<<6) + (ulong)fd_ulong_find_lsb( bits ) )<<FD_ACCDB_KEEP_GRP_LG;
-      ulong c1 = fd_ulong_min( c0+FD_ACCDB_KEEP_GRP_CHAINS, chain_cnt );
-      for( ulong c=c0; c<c1; c++ ) keeps_chain_sweep( accdb, c, root_gen );
+      batch[ batch_cnt++ ] = (w<<6) + (ulong)fd_ulong_find_lsb( bits );
+      if( batch_cnt==KEEP_SWEEP_BATCH ) {
+        keeps_batch_sweep( accdb, batch, batch_cnt, root_gen );
+        batch_cnt = 0UL;
+      }
       bits &= bits-1UL;
       grps++;
     }
     grp_map[ w ] = bits;
     if( FD_LIKELY( !bits ) ) w++;
   }
+  if( batch_cnt ) keeps_batch_sweep( accdb, batch, batch_cnt, root_gen );
   shmem->keep_sweep_w = w;
   if( FD_LIKELY( w>=wcnt ) ) shmem->keep_cnt = 0UL;
 }
