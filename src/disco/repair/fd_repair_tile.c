@@ -1294,7 +1294,7 @@ after_credit( fd_repair_tile_t *  ctx,
     }
     if( FD_LIKELY( req_cnt ) ) *req_cnt += (uint)fd_uint_popcnt( mask );
 
-    long hedge  = fd_long_if( escape, 1L<<24, fd_long_min( fd_long_max( fd_repair_strat_hedge_ns( peer ), 1L<<24 ), FD_REPAIR_STRAT_HEDGE_NS ) );
+    long hedge  = fd_long_if( escaped, 1L<<24, fd_long_min( fd_long_max( fd_repair_strat_hedge_ns( peer ), 1L<<24 ), FD_REPAIR_STRAT_HEDGE_NS ) );
     req.timeout = now+hedge; /* no backoff: a re-pick gets a new shred nonce, and a random escape pick does not slow the next one */
     req.attempt   = (uchar)fd_uint_min( req.attempt+1U, UCHAR_MAX );
     req.last_peer = (ushort)( 1UL+(ulong)( peer-ctx->strat->cur.peers ) );
