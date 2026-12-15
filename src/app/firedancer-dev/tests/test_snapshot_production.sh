@@ -7,13 +7,28 @@ work=$(mktemp -d)
 config=$work/config.toml
 pid=
 
+# A validator can exit before its last tile releases the workspace.
+teardown() {
+  for attempt in {1..5}; do
+    if sudo "$bin" configure fini cpuset hugetlbfs --config "$config" >> "$work/output" 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
 cleanup() {
   local status=$?
   if [[ -n $pid ]]; then
     kill -TERM "$pid" 2>/dev/null || true
     wait "$pid" || true
   fi
-  sudo "$bin" configure fini cpuset hugetlbfs --config "$config" >> "$work/output" 2>&1 || status=1
+  if ! teardown; then
+    tail -n 40 "$work/output" >&2
+    echo "Teardown failed. Retained test configuration at $config" >&2
+    exit 1
+  fi
   if (( status )); then
     tail -n 80 "$work/output" >&2
   fi
@@ -33,7 +48,7 @@ telemetry = false
 [log]
     path = "$work/fd.log"
 [hugetlbfs]
-    mount_path = "$work/pages"
+    mount_path = "${FD_TEST_MOUNT_PATH:-$work/pages}"
     max_page_size = "${FD_TEST_PAGE_SIZE:-gigantic}"
 [net]
     provider = "socket"
@@ -58,7 +73,7 @@ telemetry = false
 EOF
 
 # A final archive name appears only after snapmk has finished the file.
-timeout -k 10s 120s sudo "$bin" dev --no-watch --config "$config" > "$work/output" 2>&1 &
+timeout --preserve-status -k 10s 120s sudo "$bin" dev --no-watch --config "$config" > "$work/output" 2>&1 &
 pid=$!
 until compgen -G "$work/snapshots/incremental-snapshot-*.tar.zst" >/dev/null; do
   if ! kill -0 "$pid" 2>/dev/null; then
@@ -74,7 +89,7 @@ pid=
 ls -lh "$work/snapshots/"*.tar.zst
 
 # Keep the dev client's genesis and keys, but rebuild all database state.
-sudo "$bin" configure fini cpuset hugetlbfs --config "$config" >> "$work/output" 2>&1
+teardown
 rm -f "$work"/base/*.db
 echo "Reloading snapshots offline into a fresh database"
 timeout -k 10s 60s sudo "$bin" snapshot-load --offline --no-watch --config "$config" >> "$work/output" 2>&1

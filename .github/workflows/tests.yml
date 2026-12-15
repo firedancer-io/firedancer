@@ -109,6 +109,9 @@ jobs:
       - name: Produce and reload full and incremental snapshots
         if: ${{ matrix.run-integration-tests }}
         timeout-minutes: 5
+        env:
+          # The hugepages action reclaims these workspaces after a cancelled job.
+          FD_TEST_MOUNT_PATH: /mnt/.fd
         run: |
           source /opt/${{ matrix.compiler }}/${{ matrix.compiler }}-${{ matrix.compiler-version }}/activate
           bash src/app/firedancer-dev/tests/test_snapshot_production.sh "$(make --silent objdir)/bin/firedancer-dev"
