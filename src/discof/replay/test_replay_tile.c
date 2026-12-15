@@ -1533,15 +1533,19 @@ test_snapshot_found_deleted_state( fd_wksp_t * wksp ) {
 
   /* DELETED messages: reset-if-match. */
 
+  ctx->snapmk.base_slot = 200UL;
   fd_snapmk_msg_deleted_t * del = &msg->deleted;
   del->slot      = 100UL;
   del->base_slot = ULONG_MAX; /* full */
   msg_snapmk( ctx, NULL, FD_SNAPMK_MSG_DELETED, in_idx, chunk0 );
   FD_TEST( ctx->snapmk.snap_finished_full==200UL );
+  FD_TEST( ctx->snapmk.base_slot==200UL );
 
+  /* Another file can still contain the same full snapshot. */
   del->slot = 200UL;
   msg_snapmk( ctx, NULL, FD_SNAPMK_MSG_DELETED, in_idx, chunk0 );
   FD_TEST( ctx->snapmk.snap_finished_full==0UL );
+  FD_TEST( ctx->snapmk.base_slot==200UL );
 
   del->slot      = 250UL;
   del->base_slot = 200UL; /* incremental */
@@ -1755,17 +1759,32 @@ test_wait_info_produced_incr_cnt( fd_wksp_t * wksp ) {
 
   /* Failed incremental: it does not. */
 
+  msg->failed = (fd_snapmk_msg_failed_t){ .err = FD_BACKUP_ERR_WRITE_FAILED };
   root->refcnt++;
   FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
   ctx->snapmk.active      = 1;
   ctx->snapmk.incremental = 1;
   msg_snapmk( ctx, NULL, FD_SNAPMK_MSG_FAILED, in_idx, chunk0 );
   FD_TEST( !ctx->snapmk.epoch_credits_view->credits );
+  FD_TEST( ctx->snapmk.snap_finished_incr==700UL );
   FD_TEST( ctx->snapmk.snap_produced_incr_cnt==1UL );
   FD_TEST( ctx->snapmk.base_slot==700UL );
 
-  /* A failed full invalidates the base for subsequent incrementals. */
+  /* Only snapmk can confirm that the last copy of the full is gone. */
   ulong refcnt = root->refcnt;
+  msg->failed = (fd_snapmk_msg_failed_t){ .base_slot = 700UL, .err = FD_BACKUP_ERR_MISSING_BASE };
+  root->refcnt++;
+  FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
+  ctx->snapmk.active      = 1;
+  ctx->snapmk.incremental = 1;
+  msg_snapmk( ctx, NULL, FD_SNAPMK_MSG_FAILED, in_idx, chunk0 );
+  FD_TEST( !ctx->snapmk.active && root->refcnt==refcnt && ctx->snapmk.base_slot==ULONG_MAX );
+  FD_TEST( ctx->snapmk.snap_finished_incr==0UL );
+  FD_TEST( ctx->snapmk.snap_produced_incr_cnt==1UL );
+
+  /* A failed full invalidates the base for subsequent incrementals. */
+  ctx->snapmk.base_slot = 700UL;
+  msg->failed = (fd_snapmk_msg_failed_t){ .base_slot = ULONG_MAX, .err = FD_BACKUP_ERR_WRITE_FAILED };
   root->refcnt++;
   FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
   ctx->snapmk.active      = 1;

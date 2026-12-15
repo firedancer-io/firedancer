@@ -4408,9 +4408,15 @@ msg_snapmk( fd_replay_tile_t *  ctx,
   case FD_SNAPMK_MSG_CREATED:
     snapmk_done( ctx, stem, 1 );
     break;
-  case FD_SNAPMK_MSG_FAILED:
+  case FD_SNAPMK_MSG_FAILED: {
+    fd_snapmk_msg_failed_t const * failed = fd_chunk_to_laddr( ctx->in[ in_idx ].mem, chunk );
+    if( failed->err==FD_BACKUP_ERR_MISSING_BASE && failed->base_slot==ctx->snapmk.base_slot ) {
+      ctx->snapmk.base_slot          = ULONG_MAX;
+      ctx->snapmk.snap_finished_incr = 0UL;
+    }
     snapmk_done( ctx, stem, 0 );
     break;
+  }
   default:
     break;
   }
