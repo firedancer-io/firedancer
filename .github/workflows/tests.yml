@@ -114,7 +114,7 @@ jobs:
           HUGE_TLBFS_MOUNT_PATH: /mnt/.fd
         run: |
           source /opt/${{ matrix.compiler }}/${{ matrix.compiler }}-${{ matrix.compiler-version }}/activate
-          src/app/firedancer-dev/tests/test_snapshot_production.sh
+          contrib/test/test_snapshot_production.sh
 
       - name: run integration tests
         if: ${{ matrix.run-integration-tests }}
