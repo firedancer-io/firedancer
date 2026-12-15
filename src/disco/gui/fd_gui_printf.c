@@ -1804,6 +1804,7 @@ fd_gui_printf_missed_vote_history( fd_gui_t * gui,
                                    ulong      epoch ) {
   jsonp_open_envelope( gui->http, "slot", "missed_vote_history" );
     jsonp_open_object( gui->http, "value" );
+      jsonp_ulong( gui->http, "epoch", epoch );
       jsonp_open_array( gui->http, "slot" );
         fd_gui_epoch_t const * rec = fd_gui_epoch( gui, epoch );
         ulong lo, hi;

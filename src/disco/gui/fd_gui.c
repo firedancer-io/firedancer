@@ -454,9 +454,8 @@ fd_gui_new( void *                   shmem,
 
   gui->block_engine.has_block_engine = 0;
 
-  gui->epoch.current_epoch             = ULONG_MAX;
-  gui->epoch.has_epoch_schedule        = 0;
-  gui->epoch.missed_vote_history_dirty = ULONG_MAX;
+  gui->epoch.current_epoch      = ULONG_MAX;
+  gui->epoch.has_epoch_schedule = 0;
 
   gui->shreds.leader_shred_cnt        = 0UL;
   gui->shreds.leader_shred_slot       = ULONG_MAX;
@@ -492,8 +491,6 @@ fd_gui_set_identity( fd_gui_t *    gui,
   fd_gui_printf_vote_slot( gui );
   fd_http_server_ws_broadcast( gui->http );
   fd_gui_printf_vote_state( gui );
-  fd_http_server_ws_broadcast( gui->http );
-  fd_gui_printf_missed_vote_history( gui, gui->epoch.current_epoch );
   fd_http_server_ws_broadcast( gui->http );
 }
 
@@ -1917,12 +1914,6 @@ fd_gui_poll( fd_gui_t * gui, long now ) {
     fd_gui_printf_health( gui );
     fd_http_server_ws_broadcast( gui->http );
 
-    if( FD_UNLIKELY( gui->epoch.missed_vote_history_dirty!=ULONG_MAX ) ) {
-      fd_gui_printf_missed_vote_history( gui, gui->epoch.missed_vote_history_dirty );
-      fd_http_server_ws_broadcast( gui->http );
-      gui->epoch.missed_vote_history_dirty = ULONG_MAX;
-    }
-
     gui->next_sample_100millis += 100L*1000L*1000L;
     return 1;
   }
@@ -2944,13 +2935,9 @@ fd_gui_handle_ag_reward( fd_gui_t * gui,
   if( FD_LIKELY( epoch ) ) {
     ulong idx = slot - epoch->start_slot;
     if( FD_LIKELY( idx<epoch->slot_cnt && ( epoch->vote_rewarded[ idx ]!=vote_rewarded || epoch->is_voter[ idx ]!=is_voter ) ) ) {
-      int was_missed = epoch->vote_rewarded[ idx ]==FD_GUI_VOTE_REWARDED_NO && epoch->is_voter[ idx ]==FD_GUI_IS_VOTER_YES;
       epoch_changed = 1;
       epoch->vote_rewarded[ idx ] = vote_rewarded;
       epoch->is_voter[ idx ]      = is_voter;
-      int is_missed = vote_rewarded==FD_GUI_VOTE_REWARDED_NO && is_voter==FD_GUI_IS_VOTER_YES;
-
-      if( FD_UNLIKELY( was_missed!=is_missed ) ) gui->epoch.missed_vote_history_dirty = epoch->epoch; /* coalesced into one broadcast per poll */
     }
   }
 
