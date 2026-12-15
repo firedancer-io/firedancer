@@ -1768,17 +1768,8 @@ test_wait_info_produced_incr_cnt( fd_wksp_t * wksp ) {
   FD_TEST( ctx->snapmk.snap_produced_incr_cnt==1UL );
   FD_TEST( ctx->snapmk.base_slot==700UL );
 
-  /* A rejected full never reset the delta for the previous full. */
-  ulong refcnt = root->refcnt;
-  msg->failed = (fd_snapmk_msg_failed_t){ .err = FD_BACKUP_ERR_WRITE_FAILED };
-  root->refcnt++;
-  FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
-  ctx->snapmk.active      = 1;
-  ctx->snapmk.incremental = 0;
-  msg_snapmk( ctx, NULL, FD_SNAPMK_MSG_FAILED, in_idx, chunk0 );
-  FD_TEST( !ctx->snapmk.active && root->refcnt==refcnt && ctx->snapmk.base_slot==700UL );
-
   /* A full missing from the first scan never generates a DELETED message. */
+  ulong refcnt = root->refcnt;
   msg->failed = (fd_snapmk_msg_failed_t){ .base_slot = 700UL, .err = FD_BACKUP_ERR_MISSING_BASE };
   root->refcnt++;
   FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
@@ -1787,9 +1778,9 @@ test_wait_info_produced_incr_cnt( fd_wksp_t * wksp ) {
   msg_snapmk( ctx, NULL, FD_SNAPMK_MSG_FAILED, in_idx, chunk0 );
   FD_TEST( !ctx->snapmk.active && root->refcnt==refcnt && ctx->snapmk.base_slot==ULONG_MAX );
 
-  /* A full that failed after the reset invalidates the base. */
+  /* A failed full invalidates the base for subsequent incrementals. */
   ctx->snapmk.base_slot = 700UL;
-  msg->failed = (fd_snapmk_msg_failed_t){ .err = FD_BACKUP_ERR_WRITE_FAILED, .delta_reset = 1 };
+  msg->failed = (fd_snapmk_msg_failed_t){ .base_slot = ULONG_MAX, .err = FD_BACKUP_ERR_WRITE_FAILED };
   root->refcnt++;
   FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
   ctx->snapmk.active      = 1;

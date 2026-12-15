@@ -1697,10 +1697,9 @@ after_credit( fd_snapmk_t *       ctx,
     fd_event_snapshot_created_t ev[1];
     snapshot_event_init( ctx, snapmk_fail_result( err ), ev );
     snapmk_msg_alloc( ctx )->failed = (fd_snapmk_msg_failed_t) {
-      .slot        = ctx->bank->f.slot,
-      .base_slot   = ctx->base_slot,
-      .err         = err,
-      .delta_reset = !ctx->incremental && ctx->snap_idx!=UINT_MAX
+      .slot      = ctx->bank->f.slot,
+      .base_slot = ctx->base_slot,
+      .err       = err
     };
     snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_FAILED );
     fd_event_report_snapshot_created( ev );
