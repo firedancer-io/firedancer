@@ -55,6 +55,7 @@ blk_insert( fd_repair_t *     self,
   blk->highest_req   = 0;
   blk->orphan_req    = 0;
   blk->hard_dead     = 0;
+  blk->prefix_dead   = 0;
   memset( &blk->telemetry, 0, sizeof(blk->telemetry) );
   blk->telemetry.last_cmpl_fec_idx = UINT_MAX;
   blk->eager_ts      = 0L;
@@ -98,6 +99,7 @@ consume( fd_repair_t *     self,
   fd_repair_slot_meta_t const * meta = fd_repair_slot_meta( self, blk->slot );
   if( FD_UNLIKELY( meta->invalidated && !memcmp( &blk->dmr, &hash_null, sizeof(fd_mr32_t) ) ) ) return;
   if( FD_UNLIKELY( blk->hard_dead ) ) return;
+  if( FD_UNLIKELY( blk->prefix_dead ) ) return; /* a dead prefix, held until an UpdateParent revives it, see fd_repair_blk_dead */
   if( FD_UNLIKELY( blk->parent==fd_repair_blk_pool_idx_null( self->blk_pool ) ) ) return; /* orphaned, even if partly consumed */
 
   /* For a notarized (by-id) block, repair must check the FEC-0 block header and any UpdateParent against Agave's rules before it hands the block to replay. */
@@ -126,7 +128,7 @@ consume( fd_repair_t *     self,
   }
   ulong             idx   = fd_repair_blk_pool_idx( self->blk_pool, blk );
   fd_repair_blk_t * eager = fd_repair_blk_pool_ele( self->blk_pool, meta->eager_blk_idx );
-  if( FD_UNLIKELY(  eager && meta->eager_blk_idx!=idx && !meta->invalidated && !memcmp( &eager->dmr, &hash_null, sizeof(fd_mr32_t) ) ) ) {
+  if( FD_UNLIKELY(  eager && meta->eager_blk_idx!=idx && !meta->invalidated && !eager->prefix_dead && !memcmp( &eager->dmr, &hash_null, sizeof(fd_mr32_t) ) ) ) {
     int dup = eager->parent==blk->parent;
     for( uint k=blk->cons_fec_cnt; dup && k<blk->buff_fec_cnt; k++ ) dup = eager->fecs[ k ]==blk->fecs[ k ];
     if( FD_LIKELY( dup ) ) {
@@ -407,6 +409,8 @@ update_parent( fd_repair_t * self,
     }
     if( FD_UNLIKELY( bad &&  eager ) ) { fd_repair_slot_invalidated( self, slot, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_INVALID_UPDATE_PARENT, ts ); continue; }
 
+    blk->prefix_dead = 0; /* the UpdateParent revives a dead prefix */
+
     if( FD_UNLIKELY( !eager ) ) {
       blk->init_fec_cnt = fec_idx;
       blk->cons_fec_cnt = fd_uint_max( blk->cons_fec_cnt, fec_idx ); /* stream starts at the UpdateParent, prefix is skipped */
@@ -587,16 +591,31 @@ fd_repair_blk_dead( fd_repair_t *     self,
                     ulong             slot,
                     fd_mr32_t const * blk_mr,
                     uint              latest_fec_idx ) {
-  fd_repair_blk_t * dead = fd_repair_blk_map_ele_query( self->blk_map, &slot, NULL, self->blk_pool );
-  while( dead && memcmp( &dead->dmr, blk_mr, sizeof(fd_mr32_t) ) ) dead = (fd_repair_blk_t *)fd_repair_blk_map_ele_next_const( dead, NULL, self->blk_pool );
+  fd_repair_slot_meta_t * meta = fd_repair_slot_meta( self, slot );
+
+  fd_repair_blk_t * dead; /* blk_mr could be zero. */
+  if( FD_UNLIKELY( !memcmp( blk_mr, &hash_null, sizeof(fd_mr32_t) ) ) ) {
+    dead = fd_repair_blk_pool_ele( self->blk_pool, meta->eager_blk_idx );
+  } else {
+    dead = fd_repair_blk_map_ele_query( self->blk_map, &slot, NULL, self->blk_pool );
+    while( dead && memcmp( &dead->dmr, blk_mr, sizeof(fd_mr32_t) ) ) dead = (fd_repair_blk_t *)fd_repair_blk_map_ele_next_const( dead, NULL, self->blk_pool );
+  }
   if( FD_UNLIKELY( !dead ) ) return;
 
-  fd_repair_slot_meta_t * meta   = fd_repair_slot_meta( self, slot );
-  int                     eager  = meta->eager_blk_idx==fd_repair_blk_pool_idx( self->blk_pool, dead );
-  uint                    bound  = dead->init_fec_cnt ? dead->init_fec_cnt*FD_FEC_SHRED_CNT : UINT_MAX; /* UINT_MAX latest_fec_idx (no FLH) is never a prefix */
-  int                     prefix = eager && fd_is_start_of_window( slot ) && latest_fec_idx<bound;
-  if( FD_UNLIKELY( prefix ) ) return; /* the optimistic prefix died, the block may still replay from an UpdateParent */
+  int  eager  = meta->eager_blk_idx==fd_repair_blk_pool_idx( self->blk_pool, dead );
+  uint bound  = dead->init_fec_cnt ? dead->init_fec_cnt*FD_FEC_SHRED_CNT : UINT_MAX; /* UINT_MAX latest_fec_idx (no FLH) is never a prefix */
+  int  prefix = eager && fd_is_start_of_window( slot ) && latest_fec_idx<bound;
+  if( FD_UNLIKELY( prefix ) ) {
+    if( FD_UNLIKELY( dead->init_fec_cnt ) ) return; /* the optimistic prefix died, the block replays from its UpdateParent */
+    /* If the block is already done, its death is final. Otherwise hold
+       it until an updateParent comes (or the block completes). */
+    if( FD_LIKELY( !(dead->cmpl_fec_cnt && dead->buff_fec_cnt==dead->cmpl_fec_cnt) ) ) {
+      dead->prefix_dead = 1;
+      return;
+    }
+  }
 
+  dead->prefix_dead = 0;
   blk_treap_remove( self, dead ); /* replay rejected it, no point repairing the rest */
   if( FD_LIKELY( !eager || meta->invalidated ) ) return;
 
@@ -752,14 +771,26 @@ fd_repair_fec_complete( fd_repair_t *              self,
   if( FD_UNLIKELY( block_header   && !fec->fec_idx ) ) { fec->block_header  = *block_header;   fec->is_block_header  = 1; }
   if( FD_UNLIKELY( _update_parent &&  fec->fec_idx ) ) { fec->update_parent = *_update_parent; fec->is_update_parent = 1; update_parent( self, slot, fec->fec_idx, ts ); }
 
-  int                     cmpl  = eager && !meta->invalidated && eager->cmpl_fec_cnt && !memcmp( &eager->dmr, &hash_null, sizeof(fd_mr32_t) );
+  int cmpl = eager && eager->cmpl_fec_cnt && !memcmp( &eager->dmr, &hash_null, sizeof(fd_mr32_t) );
   for( uint k=0U; cmpl && k<eager->cmpl_fec_cnt; k++ ) {
     cmpl = eager->fecs[ k ]!=fd_repair_fec_pool_idx_null( self->fec_pool ) && fd_repair_fec_pool_ele( self->fec_pool, eager->fecs[ k ] )->fec_complete;
   }
+  /* A dead prefix that is now whole has no UpdateParent and never will:
+     its death is final, as in fd_repair_blk_dead. */
+  if( FD_UNLIKELY( cmpl && eager->prefix_dead && !eager->init_fec_cnt ) ) {
+    eager->prefix_dead = 0;
+    blk_treap_remove( self, eager ); /* replay rejected it */
+    if( FD_LIKELY( !meta->invalidated ) ) {
+      meta->invalidated = 1; /* turbine must not rebuild it */
+      eager->eager      = 0; /* never repaired by position */
+      if( FD_LIKELY( eager->parent!=fd_repair_blk_pool_idx_null( self->blk_pool ) ) ) cascade( self, fd_repair_blk_pool_ele( self->blk_pool, eager->parent ) ); /* delivers the notar blks held behind it */
+    }
+  }
+
   meta->leader |= (uint)!!is_leader;
   if( FD_UNLIKELY( is_leader && eager ) ) eager->eager = 0; /* our own, never repaired */
   if( FD_UNLIKELY( is_leader && eager && meta->final_blk_idx!=meta->eager_blk_idx && meta->notar_blk_idx!=meta->eager_blk_idx ) ) blk_treap_remove( self, eager );
-  if( FD_UNLIKELY( cmpl ) ) {
+  if( FD_UNLIKELY( cmpl && !meta->invalidated ) ) {
     compute_dmr( self, eager );
     link_orphans( self, eager ); /* the blks naming its dmr waited for it */
     dedup( self, eager, ts );
