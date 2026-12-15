@@ -106,6 +106,13 @@ jobs:
           source /opt/${{ matrix.compiler }}/${{ matrix.compiler }}-${{ matrix.compiler-version }}/activate
           make run-test-vectors
 
+      - name: Produce and reload full and incremental snapshots
+        if: ${{ matrix.run-integration-tests }}
+        timeout-minutes: 5
+        run: |
+          source /opt/${{ matrix.compiler }}/${{ matrix.compiler }}-${{ matrix.compiler-version }}/activate
+          bash src/app/firedancer-dev/tests/test_snapshot_production.sh "$(make --silent objdir)/bin/firedancer-dev"
+
       - name: run integration tests
         if: ${{ matrix.run-integration-tests }}
         run: |

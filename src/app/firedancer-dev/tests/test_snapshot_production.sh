@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Produce snapshots on a single-node dev cluster and load them offline.
+set -euo pipefail
+
+bin=${1:?usage: test_snapshot_production.sh path/to/firedancer-dev}
+work=$(mktemp -d)
+config=$work/config.toml
+pid=
+
+cleanup() {
+  local status=$?
+  if [[ -n $pid ]]; then
+    kill -TERM "$pid" 2>/dev/null || true
+    wait "$pid" || true
+  fi
+  sudo "$bin" configure fini cpuset hugetlbfs --config "$config" >> "$work/output" 2>&1 || status=1
+  if (( status )); then
+    tail -n 80 "$work/output" >&2
+  fi
+  rm -rf --one-file-system -- "$work"
+  echo "Removed snapshot test files and workspaces"
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+
+cat > "$config" <<EOF
+name = "snaptest"
+telemetry = false
+[paths]
+    base = "$work/base"
+    snapshots = "$work/snapshots"
+[log]
+    path = "$work/fd.log"
+[hugetlbfs]
+    mount_path = "$work/pages"
+    max_page_size = "${FD_TEST_PAGE_SIZE:-gigantic}"
+[net]
+    provider = "socket"
+[accounts]
+    max_accounts = 2000000
+    cache_size_gib = 4
+[runtime]
+    max_live_slots = 512
+    program_cache_size_mib = 320
+    stake_delegation_cache_cnt = 100000
+    transaction_cache_size_mib = 128
+[consensus]
+    max_unfinalized_slots = 256
+[tiles.gui]
+    enabled = false
+[layout]
+    enable_snapshot_production = true
+    affinity = "f128"
+[snapshots]
+    full_snapshot_interval_blocks = 64
+    incremental_snapshot_interval_blocks = 16
+EOF
+
+# A final archive name appears only after snapmk has finished the file.
+timeout -k 10s 120s sudo "$bin" dev --no-watch --config "$config" > "$work/output" 2>&1 &
+pid=$!
+until compgen -G "$work/snapshots/incremental-snapshot-*.tar.zst" >/dev/null; do
+  if ! kill -0 "$pid" 2>/dev/null; then
+    echo "Validator exited before producing both snapshots" >&2
+    exit 1
+  fi
+  sleep 1
+done
+kill -TERM "$pid"
+wait "$pid"
+pid=
+ls -lh "$work/snapshots/"*.tar.zst
+
+# Keep the dev client's genesis and keys, but rebuild all database state.
+sudo "$bin" configure fini cpuset hugetlbfs --config "$config" >> "$work/output" 2>&1
+rm -f "$work"/base/*.db
+echo "Reloading snapshots offline into a fresh database"
+timeout -k 10s 60s sudo "$bin" snapshot-load --offline --no-watch --config "$config" >> "$work/output" 2>&1
+grep -F 'full snapshot load completed' "$work/fd.log"
+grep -F 'incremental snapshot load completed' "$work/fd.log"
