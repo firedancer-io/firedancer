@@ -576,6 +576,10 @@ struct fd_rdisp_blockinfo {
   uint  last_insert_was_serializing:1;
   uint  inserted_extra_ptxn:1;
 
+  /* The counts are reset when the block is demoted, so they only count
+     since the block was added or last demoted.  That is fine because
+     nothing depends on their absolute values.  They just need to be
+     consistent with one another. */
   uint inserted_cnt;
   uint dispatched_cnt;
   uint completed_cnt;
@@ -1228,6 +1232,18 @@ fd_rdisp_demote_block( fd_rdisp_t *          disp,
   lane->inserted_cnt   -= block->inserted_cnt;
   lane->dispatched_cnt -= block->dispatched_cnt;
   lane->completed_cnt  -= block->completed_cnt;
+
+  /* The block is empty, so no score computed from the counts is still
+     in use.  Reset the counts and serializing state like a newly added
+     block.  Otherwise the pseudo-transactions re-created after each
+     promotion would keep adding to inserted_cnt. */
+  block->last_insert_was_serializing = 0U;
+  block->inserted_extra_ptxn         = 0U;
+
+  block->inserted_cnt     = 0U;
+  block->dispatched_cnt   = 0U;
+  block->completed_cnt    = 0U;
+  block->last_serializing = 0U;
 
   block->linear_block_number = (uint)disp->unstaged_lblk_num++;
 
