@@ -3807,6 +3807,44 @@ test_snapshot_incr_keep( void ) {
   test_teardown( accdb, fd );
 }
 
+/* test_snapshot_done_with_requests: DONE is handled on a pass that
+   also applies a root request, so snapmk never waits behind them. */
+
+static void
+test_snapshot_done_with_requests( void ) {
+  int fd;
+  fd_accdb_t * accdb = test_setup_ex( &fd, 1024UL, 64UL, 64UL, 64UL, 12UL<<20, tiny_cache_fp(), 1UL, 1UL, 0UL );
+  fd_accdb_shmem_t * shmem = test_shmem_mem;
+  uchar keys[ KEEP_ACC_CNT ][ 32UL ];
+  for( ulong i=0UL; i<KEEP_ACC_CNT; i++ ) keep_mk_key( i, keys[ i ] );
+  ulong all[ KEEP_ACC_CNT ] = { 0UL, 1UL, 2UL, 3UL };
+
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, SENTINEL );
+  fd_accdb_fork_id_t f = snap_level( accdb, root, keys, all, (ulong[]){ 100UL, 101UL }, 2UL, 0x10 );
+  fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_START_FULL );
+  drain_background( accdb );
+  FD_TEST( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+
+  /* a root request is pending when DONE arrives: one pass does both */
+  uchar owner[ 32UL ]; memset( owner, 0x55, 32UL );
+  static uchar data[ 64UL ];
+  fd_accdb_fork_id_t f2 = fd_accdb_attach_child( accdb, f );
+  accdb_write( accdb, f2, keys[ 0 ], 200UL, data, sizeof(data), owner );
+  fd_accdb_advance_root( accdb, f2 );
+  FD_TEST( fd_accdb_requests_pending( accdb ) );
+  fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_DONE );
+  drain_background( accdb );
+  FD_TEST( !fd_accdb_requests_pending( accdb ) );
+  FD_TEST( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_IDLE );
+  FD_TEST( shmem->snap_gen==UINT_MAX );
+
+  /* what it kept is still swept after */
+  for( int k=0; k<8; k++ ) drain_background( accdb );
+  FD_TEST( !shmem->keep_cnt );
+
+  test_teardown( accdb, fd );
+}
+
 /* test_snapshot_keep_bounded_sweep: DONE goes IDLE at once, then the
    background sweep frees kept versions and tombstones in bounded
    passes while rooting runs between them without adding new keeps.
@@ -4070,6 +4108,9 @@ main( int     argc,
 
   FD_LOG_NOTICE(( "test_snapshot_keep_bounded_sweep ..." ));
   test_snapshot_keep_bounded_sweep();
+
+  FD_LOG_NOTICE(( "test_snapshot_done_with_requests ..." ));
+  test_snapshot_done_with_requests();
 
   FD_LOG_NOTICE(( "success" ));
 

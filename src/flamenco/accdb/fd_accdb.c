@@ -4114,10 +4114,20 @@ fd_accdb_background( fd_accdb_t * accdb,
   /* The batch a pass retires is usually free to release right away
      (no reader mid-epoch).  A held batch keeps the tile busy, so it
      does not park with it.  A call that applies requests does nothing
-     else, as before: single-threaded joins without a compaction buffer
-     call it once after a purge. */
+     else (but DONE), as before: single-threaded joins without a
+     compaction buffer call it once after a purge. */
   int requests = background_requests( accdb );
   if( FD_UNLIKELY( !background_release( accdb ) ) ) *charge_busy = 1;
+
+  /* DONE only ends the snapshot (what it kept is swept below, in the
+     background).  Handled on request passes too, so snapmk never waits
+     behind root/purge requests. */
+  if( FD_UNLIKELY( snap_sync==FD_ACCDB_SNAPSHOT_SYNC_DONE ) ) {
+    snap_end( accdb );
+    fd_accdb_snapshot_sync_advance( snap_sync_p, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
+    *charge_busy = 1;
+    return;
+  }
   if( FD_UNLIKELY( requests ) ) {
     *charge_busy = 1;
     return;
@@ -4137,12 +4147,6 @@ fd_accdb_background( fd_accdb_t * accdb,
       }
       *charge_busy = 1;
       break;
-    case FD_ACCDB_SNAPSHOT_SYNC_DONE:
-      /* What the snapshot kept is swept below, in the background */
-      snap_end( accdb );
-      fd_accdb_snapshot_sync_advance( snap_sync_p, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
-      *charge_busy = 1;
-      return;
     case FD_ACCDB_SNAPSHOT_SYNC_START_FULL:
       FD_CHECK_CRIT( !FD_VOLATILE_CONST( shmem->snapshot_loading ),
                      "snapshot production requested during snapshot load" );
