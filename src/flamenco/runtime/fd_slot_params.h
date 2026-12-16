@@ -141,8 +141,12 @@ FD_PROTOTYPES_BEGIN
 fd_slot_params_t
 fd_slot_params_from_genesis( fd_genesis_t const * genesis );
 
+/* fd_slot_params_raise_block_limit sets params->max_block_units to the
+   limit of the largest raise_block_limit_200ms gate active at slot, if
+   reduce_slot_time_to_200ms is also active. */
+
 void
-fd_slot_params_raise_block_limit( fd_slot_params_t *    params,
+fd_slot_params_raise_block_limit(fd_slot_params_t *    params,
                                   fd_features_t const * features,
                                   ulong                 slot );
 
