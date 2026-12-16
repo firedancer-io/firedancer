@@ -2201,28 +2201,32 @@ fd_feature_id_t const ids[] = {
                                  /* iBRL5RuWhw4yqaAZu96RUULHckHTZAoe2b77qaV38JZ */
     .name                      = "reduce_slot_time_to_350ms",
     .implemented               = 1,
-    .cleaned_up                = 0 },
+    .cleaned_up                = 0,
+    .hardcode_for_fuzzing      = 1 },
 
   { .index                     = offsetof(fd_features_t, reduce_slot_time_to_300ms)>>3,
     .id                        = {"\x0a\x8c\x98\x36\x88\x99\x6a\x91\x79\x8d\x6b\xfb\x98\x23\x05\x98\x9b\x58\x21\x93\x36\xc0\x9d\x1c\xd4\x30\x18\xff\x7d\x39\x38\xfb"},
                                  /* iBRLL3k18HST852F1Mf3Lv83waTNQmmqvKDxvYGwQFL */
     .name                      = "reduce_slot_time_to_300ms",
     .implemented               = 1,
-    .cleaned_up                = 0 },
+    .cleaned_up                = 0,
+    .hardcode_for_fuzzing      = 1 },
 
   { .index                     = offsetof(fd_features_t, reduce_slot_time_to_250ms)>>3,
     .id                        = {"\x0a\x8c\x98\x37\x20\x1a\xa1\x50\x65\x89\xb6\x6b\xd4\x52\x0e\xa9\xbb\xff\xf2\x1c\xeb\x4d\x1a\x8f\x07\x53\xaa\x97\xae\x36\xc5\xe6"},
                                  /* iBRLMc81UjRa8fn8A6eE8bJTnRbgQoPTynM51akENCV */
     .name                      = "reduce_slot_time_to_250ms",
     .implemented               = 1,
-    .cleaned_up                = 0 },
+    .cleaned_up                = 0,
+    .hardcode_for_fuzzing      = 1 },
 
   { .index                     = offsetof(fd_features_t, reduce_slot_time_to_200ms)>>3,
     .id                        = {"\x0a\x8c\x98\x3f\x83\xc7\xc8\x2b\x9e\x34\xe0\xfa\x90\x4f\xc3\xd3\x31\x94\xe8\x34\x59\x8f\x0c\xe6\xb7\xf2\x29\x10\xb5\x0d\x71\xd7"},
                                  /* iBRLjhJnkmDZgNoZRDMW11d8ZV7HvsL3vAyRjZB5npW */
     .name                      = "reduce_slot_time_to_200ms",
     .implemented               = 1,
-    .cleaned_up                = 0 },
+    .cleaned_up                = 0,
+    .hardcode_for_fuzzing      = 1 },
 
   { .index                     = offsetof(fd_features_t, set_lamports_per_byte_to_6333)>>3,
     .id                        = {"\x35\x0d\x9f\xc4\x1f\x1f\xd7\xf2\xdd\xce\xca\xfa\x8f\x5f\xae\x76\xd4\x93\xdf\xa5\x5c\xf2\x66\x7d\x8b\x31\x01\x35\x9c\x8f\x83\x5b"},
@@ -2490,36 +2494,36 @@ fd_feature_id_t const ids[] = {
     .cleaned_up                = 0 },
 
   { .index                     = offsetof(fd_features_t, raise_block_limit_200ms_60m)>>3,
-    .id                        = {"\x0a\x8c\x98\x32\x7e\x83\x87\x18\x8d\x1f\x24\x6e\x6d\x44\x12\x0d\x8b\x06\x66\xb6\x5f\xe1\x85\xb6\x7b\x0f\xa7\xd3\x2e\xd8\x6c\xb9"},
-                                 /* iBRL9Qs3HzfcseQX3qveEVdSeWebqW9AT4UEoiTis1A */
+    .id                        = {"\x88\x03\x62\x4c\x13\x38\x1b\xba\x32\xde\x1c\x6d\xdc\x72\x65\x16\x52\x59\xaf\xe2\x78\x2b\x5a\x23\xbb\xbb\xdc\x6d\x89\x46\xfb\xcd"},
+                                 /* A9wSW9VPPhixVKrwjz1CdkAxGpcezUCt9BYsj1WUiUu2 */
     .name                      = "raise_block_limit_200ms_60m",
     .implemented               = 1,
     .cleaned_up                = 0 },
 
   { .index                     = offsetof(fd_features_t, raise_block_limit_200ms_70m)>>3,
-    .id                        = {"\x0a\x8c\x98\x3c\x10\xa0\x29\xe4\xfb\x69\xd5\x94\xa1\x9d\xe2\x81\xdd\x80\x4d\x36\x5f\xd9\x04\xb0\xfd\xce\x86\x23\x6d\x01\x02\x14"},
-                                 /* iBRLacTyPUjZT3FbojPK8wVJmnaWzu3SiMktZxk4szT */
+    .id                        = {"\xe1\x16\xf0\xb4\xdf\x2c\x00\x51\xa8\x4f\x99\x91\x62\x38\xf7\xda\x60\x46\x52\xc0\x04\xa9\x46\x6d\x06\x3c\xae\x84\xd6\x1c\xbe\xaa"},
+                                 /* G9f2BtauT3xkt14x8UxHrBwF7meBucbH5qGvvULJt5qK */
     .name                      = "raise_block_limit_200ms_70m",
     .implemented               = 1,
     .cleaned_up                = 0 },
 
   { .index                     = offsetof(fd_features_t, raise_block_limit_200ms_80m)>>3,
-    .id                        = {"\x0a\x8c\x98\x36\x16\x0a\x41\xd1\xea\x95\x1a\xd3\x6e\x24\x02\xb8\x7a\xa6\xe3\xac\xb3\xaf\xc3\x88\x28\x26\x47\x49\x80\xc2\x6f\xe1"},
-                                 /* iBRLJsQJEcYfkvGkwUQMNGZNq32FmKEJcSgPHRygwtc */
+    .id                        = {"\x9a\x1d\xf8\x1e\x15\x0b\x06\x0b\x3e\xe1\x7f\x30\x5c\x48\xce\x14\x45\x62\x7c\x82\xe9\xf1\x6e\x30\x35\xa0\x67\x2c\x0a\x1c\x12\xa8"},
+                                 /* BNcHqpmTrQj658vkD97NfvjrPALgSSfAasxB3ApiZcM5 */
     .name                      = "raise_block_limit_200ms_80m",
     .implemented               = 1,
     .cleaned_up                = 0 },
 
   { .index                     = offsetof(fd_features_t, raise_block_limit_200ms_90m)>>3,
-    .id                        = {"\x0a\x8c\x98\x36\xc0\x9e\x1a\xa6\x5e\x9e\x87\x54\x50\x0b\xa4\x2e\x2b\x0a\x66\x09\x30\x88\x4f\x77\xfc\xc2\x1e\x58\x96\xe2\x2d\x57"},
-                                 /* iBRLLdADRxQBWUjSKf2tSStb4H3JDckTNCBtp5ohh4i */
+    .id                        = {"\xcb\xaf\xc1\xb4\xc9\x03\x48\x9e\xe5\xf7\x50\x1e\x15\x4a\x7a\x86\x42\x33\x2d\x40\x0a\xc0\x3b\x61\xe9\x5e\xd5\x07\x80\xa1\x38\xb7"},
+                                 /* Ei7CkzE6f6v78ytXNkjQLU5gic2kp8r6M3uyU5PygqAN */
     .name                      = "raise_block_limit_200ms_90m",
     .implemented               = 1,
     .cleaned_up                = 0 },
 
   { .index                     = offsetof(fd_features_t, raise_block_limit_200ms_100m)>>3,
-    .id                        = {"\x0a\x8c\x98\x38\xdc\x58\x59\xf3\xdc\xb2\x86\x45\x20\x7c\x8f\xe0\x42\xbd\x8f\x64\x84\xa6\xd7\x39\x08\xe4\x29\xc3\xd9\x26\x78\xe7"},
-                                 /* iBRLSB8aewZRgj8UNDerrC5uQfJwC5nrs2MYd5JDXtr */
+    .id                        = {"\x5c\xa1\xfa\x9c\x7d\x64\xd7\xc0\xa0\xaa\xbf\x60\x2d\xd6\x69\xbd\x80\xf5\xdc\xd6\xc9\x03\xbc\x00\x6d\x4c\x9f\x33\x7a\xfb\x3a\x92"},
+                                 /* 7EbmGQFmSqsnyg6be5B48LdDGQDZnjQLPxa6fmV9GmzZ */
     .name                      = "raise_block_limit_200ms_100m",
     .implemented               = 1,
     .cleaned_up                = 0 },
@@ -2536,7 +2540,7 @@ typedef struct fd_feature_id_lookup_entry fd_feature_id_lookup_entry_t;
 #define MAP_PERFECT_NAME      fd_feature_id_lookup
 #define MAP_PERFECT_LG_TBL_SZ 13
 #define MAP_PERFECT_T         fd_feature_id_lookup_entry_t
-#define MAP_PERFECT_HASH_C    2081U
+#define MAP_PERFECT_HASH_C    5551U
 #define MAP_PERFECT_HASH_PP( u ) (((MAP_PERFECT_HASH_C*(((u)^((u)>>32))&UINT_MAX))&UINT_MAX)>>(32-(MAP_PERFECT_LG_TBL_SZ)))
 #define MAP_PERFECT_HASH_R( u )  ((MAP_PERFECT_HASH_C*(uint)((u)^((u)>>32)))>>(32-(MAP_PERFECT_LG_TBL_SZ)))
 #define MAP_PERFECT_KEY_T     ulong
@@ -2859,11 +2863,11 @@ typedef struct fd_feature_id_lookup_entry fd_feature_id_lookup_entry_t;
 #define MAP_PERFECT_314 0xf3c6b09362953438UL, .val = &ids[314]
 #define MAP_PERFECT_315 0xad6e00a42224dd2cUL, .val = &ids[315]
 #define MAP_PERFECT_316 0xd1c6c076ac3fd910UL, .val = &ids[316]
-#define MAP_PERFECT_317 0x1887837e32988c0aUL, .val = &ids[317]
-#define MAP_PERFECT_318 0xe429a0103c988c0aUL, .val = &ids[318]
-#define MAP_PERFECT_319 0xd1410a1636988c0aUL, .val = &ids[319]
-#define MAP_PERFECT_320 0xa61a9ec036988c0aUL, .val = &ids[320]
-#define MAP_PERFECT_321 0xf35958dc38988c0aUL, .val = &ids[321]
+#define MAP_PERFECT_317 0xba1b38134c620388UL, .val = &ids[317]
+#define MAP_PERFECT_318 0x51002cdfb4f016e1UL, .val = &ids[318]
+#define MAP_PERFECT_319 0x0b060b151ef81d9aUL, .val = &ids[319]
+#define MAP_PERFECT_320 0x9e4803c9b4c1afcbUL, .val = &ids[320]
+#define MAP_PERFECT_321 0xc0d7647d9cfaa15cUL, .val = &ids[321]
 
 #include "../../util/tmpl/fd_map_perfect.c"
 

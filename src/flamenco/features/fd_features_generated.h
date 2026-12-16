@@ -333,10 +333,10 @@ union fd_features {
     /* 0xf3c6b09362953438 */ ulong early_instruction_trace_overflow_detection;
     /* 0xad6e00a42224dd2c */ ulong enable_sol_multi3;
     /* 0xd1c6c076ac3fd910 */ ulong increase_tx_v1_account_lock_limit_96;
-    /* 0x1887837e32988c0a */ ulong raise_block_limit_200ms_60m;
-    /* 0xe429a0103c988c0a */ ulong raise_block_limit_200ms_70m;
-    /* 0xd1410a1636988c0a */ ulong raise_block_limit_200ms_80m;
-    /* 0xa61a9ec036988c0a */ ulong raise_block_limit_200ms_90m;
-    /* 0xf35958dc38988c0a */ ulong raise_block_limit_200ms_100m;
+    /* 0xba1b38134c620388 */ ulong raise_block_limit_200ms_60m;
+    /* 0x51002cdfb4f016e1 */ ulong raise_block_limit_200ms_70m;
+    /* 0x0b060b151ef81d9a */ ulong raise_block_limit_200ms_80m;
+    /* 0x9e4803c9b4c1afcb */ ulong raise_block_limit_200ms_90m;
+    /* 0xc0d7647d9cfaa15c */ ulong raise_block_limit_200ms_100m;
   };
 };

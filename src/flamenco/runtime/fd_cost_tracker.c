@@ -381,8 +381,8 @@ add_transaction_execution_cost( fd_cost_tracker_t * _cost_tracker,
     account_cost_t * account_cost = account_cost_map_ele_query( map, writable_acc, NULL, pool );
     if( FD_UNLIKELY( !account_cost ) ) {
       if( FD_UNLIKELY( cost_tracker->accounts_used>=FD_RUNTIME_MAX_TXN_ACC_WRITES_PER_SLOT ) ) {
-        FD_LOG_CRIT(( "block writes more than %lu distinct accounts (block_cost_limit %lu); only block cost limits up to FD_SLOT_PARAMS_MAX_BLOCK_UNITS are supported",
-                      FD_RUNTIME_MAX_TXN_ACC_WRITES_PER_SLOT, _cost_tracker->block_cost_limit ));
+        FD_LOG_CRIT(( "block writes more than %lu distinct accounts (block_cost_limit %lu); only block cost limits up to %lu are supported",
+                      FD_RUNTIME_MAX_TXN_ACC_WRITES_PER_SLOT, _cost_tracker->block_cost_limit, FD_SLOT_PARAMS_MAX_BLOCK_UNITS ));
       }
 
       account_cost = pool+cost_tracker->accounts_used;
