@@ -146,7 +146,7 @@ struct snapsv_conn {
     uint  head:1;        /* HEAD request? */
     uint  get_snap:1;    /* GET request for a snapshot? (streaming) */
     uint  incremental:1; /* incremental snap requested? */
-    uint  fast_boot:1;   /* redirect to the fast boot stream after the one at stream.slot? */
+    uint  fast_boot:1;   /* redirect to a fast boot stream? */
   } req;
 
   struct {
@@ -1557,6 +1557,18 @@ build_redirect_hdr( char         out[ static RES_HDR_MAX ], /* not a cstr */
   return (ulong)( p - out );
 }
 
+static ulong
+fast_boot_stream_idx( fd_snapsv_t const * ctx,
+                      ulong               slot,
+                      uchar const *       hash ) {
+  for( ulong i=0UL; i<ctx->fast_boot.max; i++ ) {
+    if( ctx->fast_boot.slot[ i ]==slot && !memcmp( ctx->fast_boot.hash[ i ], hash, 32UL ) ) {
+      return i;
+    }
+  }
+  return ULONG_MAX;
+}
+
 /* serve_redirect dispatches a RES_WRITE_HDR job for a /snapshot.tar.bz2
    redirect. */
 
@@ -1572,12 +1584,19 @@ serve_redirect( fd_snapsv_t * ctx,
   uchar const * hash      = NULL;
   int           is_zstd   = 1;
   if( FD_UNLIKELY( conn->req.fast_boot ) ) {
-    /* The first stream after the one the peer finished, closed or
-       not, so a peer far behind still reads every stream in order. */
     ulong idx = ULONG_MAX;
-    for( ulong i=0UL; i<ctx->fast_boot.max; i++ ) {
-      if( ctx->fast_boot.slot[ i ]==ULONG_MAX || ctx->fast_boot.slot[ i ]<=conn->stream.slot ) continue;
-      if( idx==ULONG_MAX || ctx->fast_boot.slot[ i ]<ctx->fast_boot.slot[ idx ] ) idx = i;
+    if( conn->stream.slot==ULONG_MAX ) {
+      /* Redirect to the stream at the newest snapshot. */
+      snap_entry_t * snap = newest_snap( ctx, 1 );
+      if( !snap ) snap = newest_snap( ctx, 0 );
+      if( snap ) idx = fast_boot_stream_idx( ctx, snap->key.slot, snap->hash );
+    } else {
+      /* The first stream after the one the peer finished, closed or
+         not, so a peer far behind still reads every stream in order. */
+      for( ulong i=0UL; i<ctx->fast_boot.max; i++ ) {
+        if( ctx->fast_boot.slot[ i ]==ULONG_MAX || ctx->fast_boot.slot[ i ]<=conn->stream.slot ) continue;
+        if( idx==ULONG_MAX || ctx->fast_boot.slot[ i ]<ctx->fast_boot.slot[ idx ] ) idx = i;
+      }
     }
     if( FD_LIKELY( idx!=ULONG_MAX ) ) {
       prefix = "fast-boot-stream-";
@@ -1706,11 +1725,7 @@ match_fast_boot_stream_path( fd_snapsv_t const * ctx,
   uchar hash[ 32 ];
   if( FD_UNLIKELY( 0!=fd_ssarchive_parse_fast_boot_filename( cstr, &slot, hash ) ) ) return ULONG_MAX;
   *name_slot = slot;
-
-  for( ulong i=0UL; i<ctx->fast_boot.max; i++ ) {
-    if( ctx->fast_boot.slot[ i ]==slot && !memcmp( ctx->fast_boot.hash[ i ], hash, 32UL ) ) return i;
-  }
-  return ULONG_MAX;
+  return fast_boot_stream_idx( ctx, slot, hash );
 }
 
 
@@ -2018,14 +2033,9 @@ handle_peek( fd_snapsv_t *       ctx,
       return;
     }
   } else if( path_len==24 && ctx->fast_boot.max && !memcmp( path, "fast-boot-stream.tar.zst", 24UL ) ) {
-    /* Redirect to the stream at the newest snapshot: the first stream
-       after the slot before it. */
-    snap_entry_t * snap = newest_snap( ctx, 1 );
-    if( !snap ) snap = newest_snap( ctx, 0 );
-    if( FD_UNLIKELY( !snap ) ) goto not_found;
     conn->state         = CONN_STATE_RES_REDIRECT;
     conn->req.fast_boot = 1;
-    conn->stream.slot   = snap->key.slot-1UL;
+    conn->stream.slot   = ULONG_MAX;
     return;
   }
 
