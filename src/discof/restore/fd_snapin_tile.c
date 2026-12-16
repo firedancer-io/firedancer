@@ -344,6 +344,8 @@ struct fd_snapin_tile {
   struct {
     ulong full_bytes_read;
     ulong incremental_bytes_read;
+    ulong snapshot_accounts_loaded;
+    ulong snapshot_bytes_written;
 
     /* Account counters (full + incremental) */
     ulong accounts_loaded;
@@ -474,6 +476,15 @@ metrics_write( fd_snapin_tile_t * ctx ) {
   FD_MCNT_SET      ( SNAPIN, ACCOUNT_BATCH_PROCESSED,          ctx->metrics.total_account_batches_processed );
   FD_MCNT_ENUM_COPY( SNAPIN, FLUSH_REGIME_DURATION_NANOS,      ctx->metrics.flush_ticks                     );
   FD_MHIST_COPY    ( SNAPIN, DISK_WRITE_DURATION_NANOS,        ctx->metrics.disk_write_duration             );
+
+  if( FD_UNLIKELY( ctx->fast_boot.stream ) ) return;
+  if( ctx->full ) {
+    FD_MGAUGE_SET( SNAPIN, INSERTED_ACCOUNT_COUNT_FULL,    ctx->metrics.snapshot_accounts_loaded );
+    FD_MGAUGE_SET( SNAPIN, DISK_WRITE_PROGRESS_BYTES_FULL, ctx->metrics.snapshot_bytes_written   );
+  } else {
+    FD_MGAUGE_SET( SNAPIN, INSERTED_ACCOUNT_COUNT_INCREMENTAL,    ctx->metrics.snapshot_accounts_loaded );
+    FD_MGAUGE_SET( SNAPIN, DISK_WRITE_PROGRESS_BYTES_INCREMENTAL, ctx->metrics.snapshot_bytes_written   );
+  }
 }
 
 /* verify_slot_deltas_with_slot_history verifies the 'SlotHistory'
@@ -1470,8 +1481,9 @@ writer_pwrite( fd_snapin_tile_t * ctx,
       if( res<0L && err==EINTR ) continue;
       FD_LOG_ERR(( "snapshot write failed at offset %lu (%d-%s)", off+done, err, fd_io_strerror( err ) ));
     }
-    done += (ulong)res;
-    ctx->metrics.disk_bytes_written += (ulong)res;
+    done                                += (ulong)res;
+    ctx->metrics.disk_bytes_written     += (ulong)res;
+    ctx->metrics.snapshot_bytes_written += (ulong)res;
   }
 }
 
@@ -1587,9 +1599,11 @@ writer_flush( fd_snapin_tile_t * ctx ) {
       }
     }
 
-    ctx->metrics.accounts_ignored  += accounts_ignored;
-    ctx->metrics.accounts_replaced += accounts_replaced;
-    ctx->metrics.accounts_loaded   += accounts_loaded;
+    ctx->metrics.accounts_ignored         += accounts_ignored;
+    ctx->metrics.accounts_replaced        += accounts_replaced;
+    ctx->metrics.accounts_loaded          += accounts_loaded;
+    ctx->metrics.snapshot_accounts_loaded += accounts_loaded;
+
     ctx->shmem->values[ tile_idx ].loaded            += accounts_loaded;
     ctx->shmem->values[ tile_idx ].duplicates        += accounts_ignored + accounts_replaced;
     ulong duplicate_lamports_hi, duplicate_lamports;
@@ -2093,6 +2107,8 @@ handle_control_frag( fd_snapin_tile_t *  ctx,
       ctx->load_slot = msg->slot;
 
       reset_attempt_state( ctx );
+      ctx->metrics.snapshot_accounts_loaded = 0UL;
+      ctx->metrics.snapshot_bytes_written   = 0UL;
 
       /* Rewind metric counters (no-op unless recovering from a fail) */
       if( FD_UNLIKELY( ctx->fast_boot.enabled ) ) {
@@ -2247,7 +2263,7 @@ handle_control_frag( fd_snapin_tile_t *  ctx,
         break;
       }
 
-      fd_accdb_flush_metrics( ctx->accdb );
+      metrics_write( ctx );
 
       /* Publish prior total updates before the FINI ack. */
       FD_COMPILER_MFENCE(); /* publish before ack */

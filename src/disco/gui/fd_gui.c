@@ -1508,15 +1508,67 @@ fd_gui_tile_stats_snap( fd_gui_t *                     gui,
 }
 
 static void
+fd_gui_sample_snapshot( fd_gui_t *             gui,
+                        volatile ulong const * snapct_metrics,
+                        ulong                  snapshot_idx,
+                        long                   now ) {
+  fd_gui_boot_progress_t * progress = &gui->summary.boot_progress;
+
+  ulong stream_tile_cnt = progress->fast_boot_stream_tile_cnt;
+  ulong snapdc_tile_cnt = fd_topo_tile_name_cnt( gui->topo, "snapdc" );
+  ulong snapin_tile_cnt = fd_topo_tile_name_cnt( gui->topo, "snapin" );
+  ulong snap_type       = snapshot_idx==FD_GUI_BOOT_PROGRESS_FULL_SNAPSHOT_IDX ? FD_METRICS_ENUM_SNAP_TYPE_V_FULL_IDX
+                                                                             : FD_METRICS_ENUM_SNAP_TYPE_V_INCREMENTAL_IDX;
+  ulong retry_cnt       = snapct_metrics[ MIDX( COUNTER, SNAPCT, LOAD_RETRIED ) + snap_type ];
+
+  /* reset boot state if necessary */
+  if( FD_UNLIKELY( progress->loading_snapshot[ snapshot_idx ].reset_cnt!=retry_cnt ) ) {
+    progress->loading_snapshot[ snapshot_idx ].reset_time_nanos = now;
+    progress->loading_snapshot[ snapshot_idx ].reset_cnt        = retry_cnt;
+  }
+
+  /* metadata */
+  progress->loading_snapshot[ snapshot_idx ].total_bytes_compressed = snapct_metrics[ MIDX( GAUGE, SNAPCT, READ_EXPECTED_BYTES ) + snap_type ];
+  progress->loading_snapshot[ snapshot_idx ].sample_time_nanos      = now;
+
+  /* read stage */
+  progress->loading_snapshot[ snapshot_idx ].read_bytes_compressed = snapct_metrics[ MIDX( GAUGE, SNAPCT, READ_PROGRESS_BYTES ) + snap_type ];
+
+  /* decompress stage */
+  ulong compressed_bytes   = 0UL;
+  ulong decompressed_bytes = 0UL;
+  for( ulong i=stream_tile_cnt; i<snapdc_tile_cnt; i++ ) {
+    fd_topo_tile_t const * snapdc         = &gui->topo->tiles[ fd_topo_find_tile( gui->topo, "snapdc", i ) ];
+    volatile ulong const * snapdc_metrics = fd_metrics_tile( snapdc->metrics );
+    compressed_bytes   += snapdc_metrics[ MIDX( GAUGE, SNAPDC, COMPRESSED_PROGRESS_BYTES   ) + snap_type ];
+    decompressed_bytes += snapdc_metrics[ MIDX( GAUGE, SNAPDC, DECOMPRESSED_PROGRESS_BYTES ) + snap_type ];
+  }
+  progress->loading_snapshot[ snapshot_idx ].decompress_bytes_compressed   = compressed_bytes;
+  progress->loading_snapshot[ snapshot_idx ].decompress_bytes_decompressed = decompressed_bytes;
+
+  /* insert stage */
+  ulong parsed_bytes  = ULONG_MAX;
+  ulong accounts      = 0UL;
+  ulong bytes_written = 0UL;
+  for( ulong i=stream_tile_cnt; i<snapin_tile_cnt; i++ ) {
+    fd_topo_tile_t const * snapin         = &gui->topo->tiles[ fd_topo_find_tile( gui->topo, "snapin", i ) ];
+    volatile ulong const * snapin_metrics = fd_metrics_tile( snapin->metrics );
+    parsed_bytes   = fd_ulong_min( parsed_bytes, snapin_metrics[ MIDX( GAUGE, SNAPIN, PARSE_PROGRESS_BYTES ) + snap_type ] );
+    accounts      += snapin_metrics[ MIDX( GAUGE, SNAPIN, INSERTED_ACCOUNT_COUNT    ) + snap_type ];
+    bytes_written += snapin_metrics[ MIDX( GAUGE, SNAPIN, DISK_WRITE_PROGRESS_BYTES ) + snap_type ];
+  }
+  progress->loading_snapshot[ snapshot_idx ].insert_bytes_decompressed = parsed_bytes;
+  progress->loading_snapshot[ snapshot_idx ].insert_accounts_current   = accounts;
+  progress->loading_snapshot[ snapshot_idx ].insert_bytes_written      = bytes_written;
+}
+
+static void
 fd_gui_run_boot_progress( fd_gui_t * gui, long now ) {
   fd_topo_tile_t const * stream = &gui->topo->tiles[ fd_topo_find_tile( gui->topo, "snapct", 0UL ) ];
   ulong stream_tile_cnt = (ulong)!!stream->snapct.fast_boot_stream;
   gui->summary.boot_progress.fast_boot_stream_tile_cnt = stream_tile_cnt;
   fd_topo_tile_t const * snapct = &gui->topo->tiles[ fd_topo_find_tile( gui->topo, "snapct", stream_tile_cnt ) ];
   volatile ulong * snapct_metrics = fd_metrics_tile( snapct->metrics );
-
-  ulong snapdc_tile_cnt = fd_topo_tile_name_cnt( gui->topo, "snapdc" );
-  ulong snapin_tile_cnt = fd_topo_tile_name_cnt( gui->topo, "snapin" );
 
   /* Backtest topologies have no gossip tile; treat wait-for-supermajority
      as done. */
@@ -1530,6 +1582,7 @@ fd_gui_run_boot_progress( fd_gui_t * gui, long now ) {
   }
 
   ulong snapshot_phase = snapct_metrics[ MIDX( GAUGE, SNAPCT, LOAD_STATE ) ];
+  uchar prev_phase     = gui->summary.boot_progress.phase;
 
   /* Backtest topologies have no turbine, so the regular catch-up
      detection (turbine slot vs. replayed slot) can never trigger.
@@ -1593,72 +1646,24 @@ fd_gui_run_boot_progress( fd_gui_t * gui, long now ) {
   /* It's possible for the incremental snapshot phase to be skipped, or
      complete before we can sample it.  This ensures we always get at
      least one pass of the metrics. */
-  if( FD_UNLIKELY( gui->summary.boot_progress.phase==FD_GUI_BOOT_PROGRESS_TYPE_CATCHING_UP
-                && gui->summary.boot_progress.loading_snapshot[ FD_GUI_BOOT_PROGRESS_INCREMENTAL_SNAPSHOT_IDX ].reset_cnt==ULONG_MAX ) ) {
-    gui->summary.boot_progress.phase = FD_GUI_BOOT_PROGRESS_TYPE_LOADING_INCREMENTAL_SNAPSHOT;
+  for( ulong i=0UL; i<FD_GUI_BOOT_PROGRESS_SNAPSHOT_CNT; i++ ) {
+    uchar phase = i==FD_GUI_BOOT_PROGRESS_FULL_SNAPSHOT_IDX ? FD_GUI_BOOT_PROGRESS_TYPE_LOADING_FULL_SNAPSHOT
+                                                            : FD_GUI_BOOT_PROGRESS_TYPE_LOADING_INCREMENTAL_SNAPSHOT;
+    int missed = gui->summary.boot_progress.loading_snapshot[ i ].slot!=ULONG_MAX &&
+                 gui->summary.boot_progress.loading_snapshot[ i ].reset_cnt==ULONG_MAX;
+    if( gui->summary.boot_progress.phase==phase || prev_phase==phase || missed ) {
+      fd_gui_sample_snapshot( gui, snapct_metrics, i, now );
+    }
   }
 
-  switch ( gui->summary.boot_progress.phase ) {
+  switch( gui->summary.boot_progress.phase ) {
     case FD_GUI_BOOT_PROGRESS_TYPE_JOINING_GOSSIP: {
       gui->summary.boot_progress.joining_gossip_time_nanos = now;
       break;
     }
     case FD_GUI_BOOT_PROGRESS_TYPE_LOADING_FULL_SNAPSHOT:
-    case FD_GUI_BOOT_PROGRESS_TYPE_LOADING_INCREMENTAL_SNAPSHOT: {
-      ulong snapshot_idx = fd_ulong_if( gui->summary.boot_progress.phase==FD_GUI_BOOT_PROGRESS_TYPE_LOADING_FULL_SNAPSHOT, FD_GUI_BOOT_PROGRESS_FULL_SNAPSHOT_IDX, FD_GUI_BOOT_PROGRESS_INCREMENTAL_SNAPSHOT_IDX );
-      ulong _retry_cnt = fd_ulong_if( snapshot_idx==FD_GUI_BOOT_PROGRESS_FULL_SNAPSHOT_IDX, snapct_metrics[ MIDX( COUNTER, SNAPCT, LOAD_RETRIED_FULL ) ], snapct_metrics[ MIDX( COUNTER, SNAPCT, LOAD_RETRIED_INCREMENTAL ) ]);
-
-      /* reset boot state if necessary */
-      if( FD_UNLIKELY( gui->summary.boot_progress.loading_snapshot[ snapshot_idx ].reset_cnt!=_retry_cnt ) ) {
-        gui->summary.boot_progress.loading_snapshot[ snapshot_idx ].reset_time_nanos = now;
-        gui->summary.boot_progress.loading_snapshot[ snapshot_idx ].reset_cnt = _retry_cnt;
-      }
-
-      ulong _total_bytes                   = fd_ulong_if( snapshot_idx==FD_GUI_BOOT_PROGRESS_FULL_SNAPSHOT_IDX, snapct_metrics[ MIDX( GAUGE, SNAPCT, READ_EXPECTED_BYTES_FULL ) ],        snapct_metrics[ MIDX( GAUGE, SNAPCT, READ_EXPECTED_BYTES_INCREMENTAL ) ]                );
-      ulong _read_bytes                    = fd_ulong_if( snapshot_idx==FD_GUI_BOOT_PROGRESS_FULL_SNAPSHOT_IDX, snapct_metrics[ MIDX( GAUGE, SNAPCT, READ_PROGRESS_BYTES_FULL ) ],        snapct_metrics[ MIDX( GAUGE, SNAPCT, READ_PROGRESS_BYTES_INCREMENTAL ) ]                 );
-      ulong _decompress_decompressed_bytes = 0UL;
-      ulong _decompress_compressed_bytes   = 0UL;
-      for( ulong i=stream_tile_cnt; i<snapdc_tile_cnt; i++ ) {
-        fd_topo_tile_t const * snapdc = &gui->topo->tiles[ fd_topo_find_tile( gui->topo, "snapdc", i ) ];
-        volatile ulong const * snapdc_metrics = fd_metrics_tile( snapdc->metrics );
-        _decompress_decompressed_bytes += snapdc_metrics[ fd_ulong_if( snapshot_idx==FD_GUI_BOOT_PROGRESS_FULL_SNAPSHOT_IDX, MIDX( GAUGE, SNAPDC, DECOMPRESSED_PROGRESS_BYTES_FULL ), MIDX( GAUGE, SNAPDC, DECOMPRESSED_PROGRESS_BYTES_INCREMENTAL ) ) ];
-        _decompress_compressed_bytes   += snapdc_metrics[ fd_ulong_if( snapshot_idx==FD_GUI_BOOT_PROGRESS_FULL_SNAPSHOT_IDX, MIDX( GAUGE, SNAPDC, COMPRESSED_PROGRESS_BYTES_FULL ),   MIDX( GAUGE, SNAPDC, COMPRESSED_PROGRESS_BYTES_INCREMENTAL )   ) ];
-      }
-      ulong _insert_metric                 = fd_ulong_if( snapshot_idx==FD_GUI_BOOT_PROGRESS_FULL_SNAPSHOT_IDX, MIDX( GAUGE, SNAPIN, PARSE_PROGRESS_BYTES_FULL ), MIDX( GAUGE, SNAPIN, PARSE_PROGRESS_BYTES_INCREMENTAL ) );
-      ulong _insert_bytes                  = ULONG_MAX;
-      ulong _insert_accounts_total         = 0UL;
-      ulong _insert_bytes_written_total    = 0UL;
-      for( ulong i=stream_tile_cnt; i<snapin_tile_cnt; i++ ) {
-        fd_topo_tile_t const * snapin = &gui->topo->tiles[ fd_topo_find_tile( gui->topo, "snapin", i ) ];
-        volatile ulong const * snapin_metrics = fd_metrics_tile( snapin->metrics );
-        _insert_bytes           = fd_ulong_min( _insert_bytes, snapin_metrics[ _insert_metric ] );
-        _insert_accounts_total += snapin_metrics[ MIDX( GAUGE, SNAPIN, ACCOUNT_PROGRESS_NEW ) ];
-        _insert_bytes_written_total += snapin_metrics[ MIDX( COUNTER, SNAPIN, DISK_WRITTEN_BYTES ) ];
-      }
-
-      ulong _insert_accounts_baseline      = fd_ulong_if( snapshot_idx==FD_GUI_BOOT_PROGRESS_FULL_SNAPSHOT_IDX, 0UL, gui->summary.boot_progress.loading_snapshot[ FD_GUI_BOOT_PROGRESS_FULL_SNAPSHOT_IDX ].insert_accounts_current );
-      ulong _insert_accounts               = fd_ulong_sat_sub( _insert_accounts_total, _insert_accounts_baseline );
-      ulong _insert_bytes_written_baseline = fd_ulong_if( snapshot_idx==FD_GUI_BOOT_PROGRESS_FULL_SNAPSHOT_IDX, 0UL, gui->summary.boot_progress.loading_snapshot[ FD_GUI_BOOT_PROGRESS_FULL_SNAPSHOT_IDX ].insert_bytes_written );
-      ulong _insert_bytes_written          = fd_ulong_sat_sub( _insert_bytes_written_total, _insert_bytes_written_baseline );
-
-      /* metadata */
-      gui->summary.boot_progress.loading_snapshot[ snapshot_idx ].total_bytes_compressed = _total_bytes;
-      gui->summary.boot_progress.loading_snapshot[ snapshot_idx ].sample_time_nanos = now;
-
-      /* read stage */
-      gui->summary.boot_progress.loading_snapshot[ snapshot_idx ].read_bytes_compressed = _read_bytes;
-
-      /* decompress stage */
-      gui->summary.boot_progress.loading_snapshot[ snapshot_idx ].decompress_bytes_compressed   = _decompress_compressed_bytes;
-      gui->summary.boot_progress.loading_snapshot[ snapshot_idx ].decompress_bytes_decompressed = _decompress_decompressed_bytes;
-
-      /* insert stage */
-      gui->summary.boot_progress.loading_snapshot[ snapshot_idx ].insert_bytes_decompressed = _insert_bytes;
-      gui->summary.boot_progress.loading_snapshot[ snapshot_idx ].insert_accounts_current   = _insert_accounts;
-      gui->summary.boot_progress.loading_snapshot[ snapshot_idx ].insert_bytes_written      = _insert_bytes_written;
-
+    case FD_GUI_BOOT_PROGRESS_TYPE_LOADING_INCREMENTAL_SNAPSHOT:
       break;
-    }
     case FD_GUI_BOOT_PROGRESS_TYPE_WAITING_FOR_SUPERMAJORITY: {
       /* Only reachable when the topology has a gossip tile. */
       gui->summary.boot_progress.wfs_total_stake     = gossip_metrics[ MIDX( GAUGE, GOSSIP, WAIT_FOR_SUPERMAJORITY_STAKE_TRACKED_LAMPORTS ) ];

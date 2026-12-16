@@ -687,7 +687,7 @@ struct fd_replay_tile {
   /* fast boot stream maker */
   struct {
     uint    active:1; /* it is opening a stream */
-    ulong   bank_idx;
+    ulong   start_seq;
     ulong * fseq;     /* how far it has read its link */
     fd_epoch_credits_view_t epoch_credits_view[1];
   } strmk;

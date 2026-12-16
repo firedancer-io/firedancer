@@ -1572,10 +1572,23 @@ test_snapmk_start_opens_stream( fd_wksp_t * wksp,
   fd_replay_snap_start_t const * msg = fd_chunk_to_laddr_const( ctx->snapmk_out->mem, chunk );
   line = test_stem_mcaches[ out_idx ]+fd_mcache_line_idx( seq+1UL, test_stem_depths[ out_idx ] );
   FD_TEST( line->sig==REPLAY_SIG_SNAP_START && msg->slot==127UL && msg->base_slot==(incremental ? 100UL : 127UL) );
-  FD_TEST( ctx->strmk.active && ctx->strmk.bank_idx==bank->idx && bank->refcnt==refcnt+2UL );
+  FD_TEST( ctx->strmk.active && ctx->strmk.start_seq==seq+1UL && bank->refcnt==refcnt+2UL );
   snapmk_done( ctx, test_stem, 1 );
-  strmk_done( ctx );
+
+  ulong fseq = ctx->strmk.start_seq;
+  ctx->strmk.fseq = &fseq;
+  test_stem_seqs[ out_idx ]++;
+  try_release_stream_bank( ctx );
+  FD_TEST( bank->refcnt==refcnt+1UL && ctx->strmk.active );
+
+  fseq++;
+  try_release_stream_bank( ctx );
   FD_TEST( bank->refcnt==refcnt && !ctx->strmk.active );
+  FD_TEST( !strmk_caught_up( ctx, test_stem ) );
+
+  fseq++;
+  try_release_stream_bank( ctx );
+  FD_TEST( bank->refcnt==refcnt && strmk_caught_up( ctx, test_stem ) );
 
   FD_LOG_NOTICE(( "pass: test_snapmk_start_opens_stream incremental=%d", incremental ));
 }

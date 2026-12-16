@@ -151,6 +151,22 @@
                 "b15": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "[1000000000, inf) nanos" },
                 "sum": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Sum of samples (nanos)" }
             }
+        },
+        "inserted_account_count": {
+            "type": "Tuple",
+            "description": "New accounts this tile inserted from each snapshot in the current attempt",
+            "fields": {
+                "full":        { "type": "UInt64", "compression": "T64, ZSTD", "description": "Full snapshot" },
+                "incremental": { "type": "UInt64", "compression": "T64, ZSTD", "description": "Incremental snapshot" }
+            }
+        },
+        "disk_write_progress_bytes": {
+            "type": "Tuple",
+            "description": "Bytes this tile wrote to the accounts database from each snapshot in the current attempt",
+            "fields": {
+                "full":        { "type": "UInt64", "compression": "T64, ZSTD", "description": "Full snapshot" },
+                "incremental": { "type": "UInt64", "compression": "T64, ZSTD", "description": "Incremental snapshot" }
+            }
         }
     }
 }

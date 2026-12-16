@@ -172,8 +172,6 @@ struct fd_strmk {
     ulong         cons_cnt;
     ulong         close_seq;
   } out;
-
-  ulong replay_out_idx;
 };
 
 typedef struct fd_strmk fd_strmk_t;
@@ -783,8 +781,6 @@ returnable_frag( fd_strmk_t *        ctx,
     strmk_stream_close( ctx, stem );
     if( FD_UNLIKELY( !strmk_close_seen( ctx ) ) ) return 1;
     strmk_stream_start( ctx, stem, msg );
-    /* replay holds the snapshot bank until this answer */
-    fd_stem_publish( stem, ctx->replay_out_idx, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL );
     break;
   case REPLAY_SIG_STREAM_FEC:
     FD_CHECK_CRIT( sz-offsetof( fd_strmk_fec_msg_t, data )<=FD_STRMK_FEC_DATA_MAX, "bad FEC set message" );
@@ -919,10 +915,6 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->in_mcache = in_link->mcache;
   ctx->in_caught = fd_mcache_seq_query( fd_mcache_seq_laddr_const( ctx->in_mcache ) );
 
-  /* The tile gives banks back to replay on strmk_replay and tells the
-     file server about stream files on strmk_out. */
-  ctx->replay_out_idx = fd_topo_find_tile_out_link( topo, tile, "strmk_replay", 0UL );
-  FD_CHECK_ERR( ctx->replay_out_idx!=ULONG_MAX, "missing strmk_replay link" );
   ctx->out.out_idx = fd_topo_find_tile_out_link( topo, tile, "strmk_out", 0UL );
   FD_CHECK_ERR( ctx->out.out_idx!=ULONG_MAX, "missing strmk_out link" );
   fd_topo_link_t const * out_link = &topo->links[ tile->out_link_id[ ctx->out.out_idx ] ];
@@ -947,10 +939,9 @@ unprivileged_init( fd_topo_t const *      topo,
   }
 }
 
-/* One frag can close a stream, open the next and give the bank
-   back. */
+/* One frag can close a stream and open the next. */
 
-#define STEM_BURST (4UL)
+#define STEM_BURST (2UL)
 
 #define STEM_CALLBACK_CONTEXT_TYPE    fd_strmk_t
 #define STEM_CALLBACK_CONTEXT_ALIGN   alignof(fd_strmk_t)

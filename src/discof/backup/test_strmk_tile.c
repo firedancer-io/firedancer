@@ -226,8 +226,7 @@ FD_UNIT_TEST( keys_prune ) {
 }
 
 /* A full pool frees the keys older than the window, else drops.  A
-   snapshot below a lost key gets no stream; replay still gets its
-   answer. */
+   snapshot below a lost key gets no stream. */
 
 FD_UNIT_TEST( keys_full ) {
   keys_env_t env[1];
@@ -239,7 +238,7 @@ FD_UNIT_TEST( keys_full ) {
   FD_TEST( env->ctx->metrics.key_dropped_cnt==1UL );
   test_publish_cnt = 0UL;
   frag( env->ctx, REPLAY_SIG_SNAP_START, start, sizeof(start) );
-  FD_TEST( test_publish_cnt==1UL && test_publish_sig==0UL && !env->ctx->open );
+  FD_TEST( !test_publish_cnt && !env->ctx->open );
 
   env->ctx->dropped_slot = 0UL;
   keys_fill( env, 100UL+STRMK_WINDOW, 1UL, STRMK_KEY_MAX+1UL );
@@ -247,7 +246,7 @@ FD_UNIT_TEST( keys_full ) {
   FD_TEST( strmk_key_pool_used( env->ctx->key_pool )==1UL );
   start->slot = 99UL;
   frag( env->ctx, REPLAY_SIG_SNAP_START, start, sizeof(start) );
-  FD_TEST( test_publish_cnt==2UL && !env->ctx->open );
+  FD_TEST( !test_publish_cnt && !env->ctx->open );
   keys_env_destroy( env );
 }
 
@@ -680,7 +679,7 @@ FD_UNIT_TEST( behind ) {
   test_replay_seq = 110UL;
   start->slot = 50UL;
   frag( ctx, REPLAY_SIG_SNAP_START, start, sizeof(*start) );
-  FD_TEST( test_publish_cnt==2UL && !test_publish_sig && !ctx->open && ctx->metrics.stream_skip_cnt==1UL );
+  FD_TEST( test_publish_cnt==1UL && !ctx->open && ctx->metrics.stream_skip_cnt==1UL );
 
   /* caught up: stored again, and no stream below the last skipped
      block */
@@ -694,7 +693,7 @@ FD_UNIT_TEST( behind ) {
   test_replay_seq = 112UL;
   start->slot     = 8UL;
   frag( ctx, REPLAY_SIG_SNAP_START, start, sizeof(*start) );
-  FD_TEST( test_publish_cnt==3UL && !test_publish_sig && !ctx->open && ctx->metrics.stream_skip_cnt==2UL );
+  FD_TEST( test_publish_cnt==1UL && !ctx->open && ctx->metrics.stream_skip_cnt==2UL );
 
   /* replay runs 9 ahead at once, at a snapshot: the stream ends, none
      starts */
@@ -704,7 +703,7 @@ FD_UNIT_TEST( behind ) {
   test_replay_seq  = 120UL;
   start->slot      = 50UL;
   frag( ctx, REPLAY_SIG_SNAP_START, start, sizeof(*start) );
-  FD_TEST( test_publish_cnt==2UL && !test_publish_sig && !ctx->open && out->slot==5UL );
+  FD_TEST( test_publish_cnt==1UL && test_publish_sig==FD_STRMK_MSG_CLOSE && !ctx->open && out->slot==5UL );
 
   /* a file server has not read the CLOSE: the snapshot start comes
      back until it has */
@@ -721,7 +720,7 @@ FD_UNIT_TEST( behind ) {
   FD_TEST( frag( ctx, REPLAY_SIG_SNAP_START, start, sizeof(*start) )==1 && test_publish_cnt==1UL );
   fseq[ 0 ] = ctx->out.close_seq;
   FD_TEST( frag( ctx, REPLAY_SIG_SNAP_START, start, sizeof(*start) )==0 );
-  FD_TEST( test_publish_cnt==2UL && !test_publish_sig );
+  FD_TEST( test_publish_cnt==1UL && test_publish_sig==FD_STRMK_MSG_CLOSE );
 
   test_stem = NULL;
   close( ctx->stream[ 0 ].fd );

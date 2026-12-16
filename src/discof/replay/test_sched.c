@@ -1528,8 +1528,15 @@ run_deferred_lanes_full_case( void ) {
   hand_back_first_txn( sched, 2UL );
   for( ulong b=3UL; b<6UL; b++ ) {
     ingest_two_txn_block( sched, b, 0x3c5e7a9b1d2f4068UL+b );
+    FD_TEST( !fd_sched_fec_waits_for_lane( sched, b, 1 ) );
     hand_back_first_txn( sched, b );
   }
+
+  fd_sched_set_lthash_inband_only( sched, 0 );
+  FD_TEST( fd_sched_fec_waits_for_lane( sched, 1UL, 1 ) );
+  FD_TEST( !fd_sched_fec_waits_for_lane( sched, 2UL, 1 ) );
+  fd_sched_set_lthash_inband_only( sched, 1 );
+
   ingest_empty_ag_block( sched, 6UL, 0x5a7c9e1b3d2f4086UL );
   FD_TEST( run_until_idle( sched )==ULONG_MAX );
   FD_TEST( !fd_sched_is_drained( sched ) );

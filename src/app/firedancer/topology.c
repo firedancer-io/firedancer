@@ -546,7 +546,6 @@ fd_topo_initialize( config_t * config ) {
   }
   if( strmk_enabled ) {
     fd_topob_wksp( topo, "strmk"        );
-    fd_topob_wksp( topo, "strmk_replay" );
     fd_topob_wksp( topo, "strmk_out"    );
     fd_topob_wksp( topo, "replay_strmk" );
   }
@@ -594,7 +593,6 @@ fd_topo_initialize( config_t * config ) {
   if( snapmk_enabled ) fd_topob_link( topo, "snapmk_out",    "snapmk_out",    128UL,                                    sizeof(fd_snapmk_msg_t),       1UL );
   if( snapmk_enabled ) fd_topob_link( topo, "snaprd_out",    "snaprd_out",    16UL,                                     FD_BACKUP_RD_MTU,              1UL );
   FOR(snapsv_tile_cnt) fd_topob_link( topo, "snapsv_out",    "snapsv_out",    16384UL,                                  sizeof(fd_snapsv_msg_t),       1UL )->permit_no_consumers = 1;
-  if( strmk_enabled )  fd_topob_link( topo, "strmk_replay",  "strmk_replay",  128UL,                                    0UL,                           1UL );
   if( strmk_enabled )  fd_topob_link( topo, "strmk_out",     "strmk_out",     128UL,                                    sizeof(fd_strmk_msg_t),        1UL );
   if( strmk_enabled )  fd_topob_link( topo, "replay_strmk",  "replay_strmk",  16384UL,                                  sizeof(fd_strmk_txn_msg_t),    1UL );
   fd_topo_obj_t * zp_fseq = NULL;
@@ -918,10 +916,6 @@ fd_topo_initialize( config_t * config ) {
   FOR(snapsv_tile_cnt) fd_topob_tile_in (   topo, "snapsv",  i,            "metric_in", "snapmk_out",    0UL,          FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED );
   FOR(snapsv_tile_cnt) fd_topob_tile_out(   topo, "snapsv",  i,                         "snapsv_out",    i                                                  );
   if( strmk_enabled ) {
-    /* The stream maker writes the fast boot stream from the snapshot
-       bank and gives the bank back on strmk_replay. */
-    /*               */fd_topob_tile_out(   topo, "strmk",   0UL,                       "strmk_replay",  0UL                                                );
-    /*               */fd_topob_tile_in (   topo, "replay",  0UL,          "metric_in", "strmk_replay",  0UL,          FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED );
     /*               */fd_topob_tile_out(   topo, "strmk",   0UL,                       "strmk_out",     0UL                                                );
     FOR(snapsv_tile_cnt) fd_topob_tile_in ( topo, "snapsv",  i,            "metric_in", "strmk_out",     0UL,          FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED );
     /* Replay sends the stream maker every transaction it dispatches

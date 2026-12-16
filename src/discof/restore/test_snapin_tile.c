@@ -2860,6 +2860,20 @@ test_accumulator_fold( void ) {
   test_cluster_delete( cl );
 }
 
+static void
+cluster_write_accounts( test_cluster_t * cl,
+                        ulong            cnt ) {
+  uchar owner[ 32UL ] = {0};
+  for( ulong t=0UL; t<cl->tile_cnt; t++ ) {
+    fd_snapin_tile_t * ctx = &cl->ctx[ t ];
+    for( ulong i=0UL; i<cnt; i++ ) {
+      fd_pubkey_t key = { .ul = { t, i } };
+      FD_TEST( !writer_append_account( ctx, key.uc, owner, NULL, ctx->load_slot, 0UL, 0UL, 0 ) );
+    }
+    FD_TEST( !writer_flush( ctx ) );
+  }
+}
+
 /* The per-tile ACCOUNT_LOADED gauges must never dip mid-load: the GUI
    and the snapshot-load watch sum them across all snapin tiles and take
    deltas off that sum.  Walk a full load, an incremental load and a
@@ -2872,6 +2886,7 @@ test_gauge_sum_continuity( void ) {
 
   test_cluster_t * cl = test_cluster_new( n, 1UL );
   test_counters_reset();
+  test_io_reset();
   test_stream_init( T );
   ulong owner[ TEST_AV_MAX ];
 
@@ -2881,11 +2896,13 @@ test_gauge_sum_continuity( void ) {
   cluster_stream( cl, TEST_ORDER_ROUND_ROBIN, owner );
 
   ulong full_share = 100UL;
-  for( ulong t=0UL; t<n; t++ ) cl->ctx[ t ].metrics.accounts_loaded = full_share;
+  cluster_write_accounts( cl, full_share );
   FD_TEST( test_loaded_sum( cl )==full_share*n );
 
   cluster_barrier( cl, FD_SNAPSHOT_MSG_CTRL_FINI );
   FD_TEST( test_loaded_sum( cl )==full_share*n );   /* was ~0 before: every tile zeroed here */
+  FD_TEST( FD_MGAUGE_GET( SNAPIN, INSERTED_ACCOUNT_COUNT_FULL    )==full_share );
+  FD_TEST( FD_MGAUGE_GET( SNAPIN, DISK_WRITE_PROGRESS_BYTES_FULL )==test_padded_sz( full_share*sizeof(fd_accdb_disk_meta_t) ) );
 
   test_stamp_sysvars( cl, bank_slot );
   cl->ctx[ 0 ].lead.manifest_capitalization = 0UL;
@@ -2898,7 +2915,8 @@ test_gauge_sum_continuity( void ) {
   cluster_barrier( cl, FD_SNAPSHOT_MSG_CTRL_INIT_INCR );
   FD_TEST( test_loaded_sum( cl )==full_share*n );   /* resumes from the full share */
 
-  for( ulong t=0UL; t<n; t++ ) cl->ctx[ t ].metrics.accounts_loaded += 7UL;
+  cluster_stream( cl, TEST_ORDER_ROUND_ROBIN, owner );
+  cluster_write_accounts( cl, 7UL );
   FD_TEST( test_loaded_sum( cl )==(full_share+7UL)*n );
   cluster_barrier( cl, FD_SNAPSHOT_MSG_CTRL_FAIL );
   FD_TEST( test_loaded_sum( cl )==(full_share+7UL)*n ); /* FAIL alone does not rewind */
@@ -2913,9 +2931,12 @@ test_gauge_sum_continuity( void ) {
 
   cluster_stream( cl, TEST_ORDER_ROUND_ROBIN, owner );
   ulong incr_share = 11UL;
-  for( ulong t=0UL; t<n; t++ ) cl->ctx[ t ].metrics.accounts_loaded += incr_share;
+  cluster_write_accounts( cl, incr_share );
   cluster_barrier( cl, FD_SNAPSHOT_MSG_CTRL_FINI );
   FD_TEST( test_loaded_sum( cl )==(full_share+incr_share)*n );
+  FD_TEST( FD_MGAUGE_GET( SNAPIN, INSERTED_ACCOUNT_COUNT_FULL           )==full_share );
+  FD_TEST( FD_MGAUGE_GET( SNAPIN, INSERTED_ACCOUNT_COUNT_INCREMENTAL    )==incr_share );
+  FD_TEST( FD_MGAUGE_GET( SNAPIN, DISK_WRITE_PROGRESS_BYTES_INCREMENTAL )==test_padded_sz( incr_share*sizeof(fd_accdb_disk_meta_t) ) );
 
   test_stamp_sysvars( cl, bank_slot );
   cl->ctx[ 0 ].lead.manifest_capitalization = cl->ctx[ 0 ].lead.recovery.capitalization;
@@ -3217,6 +3238,14 @@ test_stream_mode( void ) {
   for( ulong t=0UL; t<n; t++ ) FD_TEST( cl->ctx[ t ].state==FD_SNAPSHOT_STATE_PROCESSING );
   FD_TEST( test_pub_cnt==pub0+1UL && test_pub_sig[ pub0 ]==fd_ssmsg_sig( FD_SSMSG_REPLAY_READY ) && test_pub_out_idx[ pub0 ]==0UL );
   FD_TEST( test_write_mode==FD_ACCDB_SNAPSHOT_MODE_STREAM );
+
+  FD_MGAUGE_SET( SNAPIN, INSERTED_ACCOUNT_COUNT_FULL,        0UL );
+  FD_MGAUGE_SET( SNAPIN, INSERTED_ACCOUNT_COUNT_INCREMENTAL, 0UL );
+  metrics_write( &cl->ctx[ 0 ] );
+  FD_TEST(  FD_MGAUGE_GET( SNAPIN, ACCOUNT_PROGRESS_NEW               ) );
+  FD_TEST( !FD_MGAUGE_GET( SNAPIN, INSERTED_ACCOUNT_COUNT_FULL        ) );
+  FD_TEST( !FD_MGAUGE_GET( SNAPIN, INSERTED_ACCOUNT_COUNT_INCREMENTAL ) );
+
   FD_TEST( !test_accdb_advance_root_cnt && test_feature_restore_cnt==1UL && !test_accdb_load_end_cnt ); /* snapin roots nothing here */
   FD_TEST( test_accdb_read_one_cnt==FD_SYSVAR_CACHE_ENTRY_CNT+1UL && test_accdb_read_one_fork.val==cl->ctx[ 0 ].lead.accdb_full_fork_id.val );
   FD_TEST( cl->ctx[ 0 ].staged.data[ 0 ]==0xA1 ); /* the half account is intact */
@@ -3359,13 +3388,17 @@ test_background_snapshot( void ) {
       FD_TEST( !writer_flush( &cl->ctx[ t ] ) );
       FD_TEST( test_write_mode==FD_ACCDB_SNAPSHOT_MODE_FULL && test_pwrite_call_cnt==pw+1UL );
       cl->ctx[ t ].state = FD_SNAPSHOT_STATE_FINISHING;
+      send_control( &cl->ctx[ t ], 0UL, FD_SNAPSHOT_MSG_CTRL_FINI );
+      FD_TEST( FD_MGAUGE_GET( SNAPIN, INSERTED_ACCOUNT_COUNT_INCREMENTAL    )==1UL );
+      FD_TEST( FD_MGAUGE_GET( SNAPIN, DISK_WRITE_PROGRESS_BYTES_INCREMENTAL )==cl->ctx[ t ].metrics.disk_bytes_written );
       send_control( &cl->ctx[ t ], 0UL, FD_SNAPSHOT_MSG_CTRL_NEXT );
     }
     for( ulong t=1UL; t<n; t++ ) send_control( &cl->ctx[ t ], 0UL, FD_SNAPSHOT_MSG_CTRL_INIT_FULL );
     for( ulong t=1UL; t<n; t++ ) {
       start_processing_attempt( &cl->ctx[ t ] );
       FD_TEST( cl->ctx[ t ].full && cl->ctx[ t ].load_fork==20UL && cl->ctx[ t ].claimed_appendvec==t-1UL );
-      ulong pw = test_pwrite_call_cnt;
+      ulong incr_bytes = cl->ctx[ t ].metrics.disk_bytes_written;
+      ulong pw         = test_pwrite_call_cnt;
       test_write_mode = -1;
       FD_TEST( !writer_append_account( &cl->ctx[ t ], pubkey, owner, NULL, 100UL, 5UL, 0UL, 0 ) );
       FD_TEST( !writer_flush( &cl->ctx[ t ] ) );
@@ -3373,6 +3406,10 @@ test_background_snapshot( void ) {
       /* The full's start keeps the incremental's count. */
       FD_TEST( cl->ctx[ t ].metrics.accounts_loaded==2UL );
       cl->ctx[ t ].state = FD_SNAPSHOT_STATE_FINISHING;
+      send_control( &cl->ctx[ t ], 0UL, FD_SNAPSHOT_MSG_CTRL_FINI );
+      FD_TEST( FD_MGAUGE_GET( SNAPIN, INSERTED_ACCOUNT_COUNT_FULL           )==1UL );
+      FD_TEST( FD_MGAUGE_GET( SNAPIN, DISK_WRITE_PROGRESS_BYTES_FULL        )==cl->ctx[ t ].metrics.disk_bytes_written-incr_bytes );
+      FD_TEST( FD_MGAUGE_GET( SNAPIN, DISK_WRITE_PROGRESS_BYTES_INCREMENTAL )==incr_bytes );
     }
     FD_TEST( !cl->ctx[ 0 ].shmem->fast_boot.snapshots_done && !test_accdb_advance_root_cnt );
     for( ulong t=1UL; t<n; t++ ) send_control( &cl->ctx[ t ], 0UL, FD_SNAPSHOT_MSG_CTRL_DONE );
@@ -3601,7 +3638,8 @@ test_writer_short_write_and_eintr( void ) {
   FD_TEST( test_pwrite_sz [0]==5UL && test_pwrite_off[0]==10UL && test_pwrite_data[0][0]==1U );
   FD_TEST( test_pwrite_sz [1]==5UL && test_pwrite_off[1]==10UL && test_pwrite_data[1][0]==1U );
   FD_TEST( test_pwrite_sz [2]==3UL && test_pwrite_off[2]==12UL && test_pwrite_data[2][0]==3U );
-  FD_TEST( ctx->metrics.disk_bytes_written==sizeof(data) );
+  FD_TEST( ctx->metrics.disk_bytes_written    ==sizeof(data) );
+  FD_TEST( ctx->metrics.snapshot_bytes_written==sizeof(data) );
 }
 
 static void
@@ -3997,6 +4035,9 @@ int
 main( int     argc,
       char ** argv ) {
   fd_boot( &argc, &argv );
+
+  static uchar metrics_scratch[ FD_METRICS_FOOTPRINT( 0UL ) ] __attribute__((aligned(FD_METRICS_ALIGN)));
+  fd_metrics_register( (ulong *)fd_metrics_new( metrics_scratch, 0UL ) );
 
   test_ctx = aligned_alloc( alignof(fd_snapin_tile_t), sizeof(fd_snapin_tile_t) );
   FD_TEST( test_ctx );

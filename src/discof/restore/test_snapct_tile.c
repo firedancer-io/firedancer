@@ -354,7 +354,7 @@ test_stream_signals( void ) {
   test_ctx_wake_init( ctx );
 
   ctx->config.fast_boot_stream  = 1;
-  ctx->fast_boot.give_up_nanos  = LONG_MAX;
+  ctx->stream_deadline_nanos    = LONG_MAX;
   ctx->state                    = FD_SNAPCT_STATE_READING_STREAM;
   ctx->metrics.full.bytes_total = 100UL;
   ctx->metrics.full.bytes_read  = 100UL;
@@ -676,7 +676,7 @@ test_stream_instance_init( void ) {
   ctx->state                        = FD_SNAPCT_STATE_INIT;
   ctx->config.fast_boot             = 1;
   ctx->config.fast_boot_stream      = 1;
-  ctx->fast_boot.give_up_nanos      = LONG_MAX;
+  ctx->stream_deadline_nanos        = LONG_MAX;
   ctx->config.incremental_snapshots = 1;
   ctx->load_incremental             = 1;
   ctx->deadline_nanos               = LONG_MAX;
@@ -746,7 +746,7 @@ test_stream_instance_init( void ) {
   ctx->gossip.saturated = 1;
   after_credit( ctx, NULL, NULL, &busy );
   FD_TEST( ctx->state==FD_SNAPCT_STATE_READING_STREAM );
-  FD_TEST( ctx->fast_boot.stream_slot==150UL && ctx->fast_boot.stream_hash[ 0 ]==0x11 && ctx->peer.full_slot==100UL && ctx->peer.full_hash[ 0 ]==0x22 );
+  FD_TEST( ctx->peer.incr_slot==150UL && ctx->peer.incr_hash[ 0 ]==0x11 && ctx->peer.full_slot==100UL && ctx->peer.full_hash[ 0 ]==0x22 );
   FD_TEST( ctx->peer.addr.l==ctx->resolved_servers[ 0 ].addr.l );
   fd_sspeer_selector_remove( ctx->selector, &low );
   ctx->wfs_is_configured = 0;
@@ -797,7 +797,7 @@ test_stream_instance_init( void ) {
   ctx->flush_ack_cnt = 1;
   after_credit( ctx, NULL, NULL, &busy );
   FD_TEST( ctx->state==FD_SNAPCT_STATE_READING_STREAM && ctx->deadline_nanos>now && test_publish_cnt==published+2UL );
-  FD_TEST( ctx->fast_boot.stream_slot==160UL && ctx->fast_boot.stream_hash[ 0 ]==0x44 && ctx->peer.full_slot==100UL && ctx->peer.full_hash[ 0 ]==0x22 );
+  FD_TEST( ctx->peer.incr_slot==160UL && ctx->peer.incr_hash[ 0 ]==0x44 && ctx->peer.full_slot==100UL && ctx->peer.full_hash[ 0 ]==0x22 );
   init = fd_chunk_to_laddr_const( output, test_publish_chunk );
   FD_TEST( test_publish_sig==FD_SNAPSHOT_MSG_CTRL_INIT_FULL && init->fast_boot_stream && init->slot==160UL && init->snapshot_hash[ 0 ]==0x44 );
   char hash_b58[ FD_BASE58_ENCODED_32_SZ ];
@@ -836,9 +836,9 @@ test_stream_instance_init( void ) {
   after_credit( ctx, NULL, NULL, &busy );
   after_credit( ctx, NULL, NULL, &busy );
   FD_TEST( ctx->state==FD_SNAPCT_STATE_READING_STREAM );
-  FD_TEST( ctx->fast_boot.stream_slot==200UL && ctx->fast_boot.stream_hash[ 0 ]==0x33 && ctx->peer.full_slot==200UL && ctx->peer.full_hash[ 0 ]==0x33 );
+  FD_TEST( ctx->peer.incr_slot==FD_SSPEER_SLOT_UNKNOWN && ctx->peer.full_slot==200UL && ctx->peer.full_hash[ 0 ]==0x33 );
   init = fd_chunk_to_laddr_const( output, test_publish_chunk );
-  FD_TEST( test_publish_sig==FD_SNAPSHOT_MSG_CTRL_INIT_FULL && init->slot==200UL && init->snapshot_hash[ 0 ]==0x33 );
+  FD_TEST( test_publish_sig==FD_SNAPSHOT_MSG_CTRL_INIT_FULL && init->fast_boot_stream && init->slot==200UL && init->snapshot_hash[ 0 ]==0x33 );
   FD_TEST( !strcmp( ctx->http_full_snapshot_name, "fast-boot-stream-200-4Ss5JMkXAD9Z7cktFEdrqeMuT6jGMF1pVozTyPHZ6zT4.tar.zst" ) );
 
   /* The stream request fails before the stream answered, and the
@@ -851,7 +851,7 @@ test_stream_instance_init( void ) {
   published = test_publish_cnt;
   after_credit( ctx, NULL, NULL, &busy );
   FD_TEST( ctx->state==FD_SNAPCT_STATE_FLUSHING_STREAM_RESET && test_publish_cnt==published+1UL && test_publish_sig==FD_SNAPSHOT_MSG_CTRL_FAIL );
-  FD_TEST( ctx->fast_boot.stream_slot==200UL && ctx->fast_boot.stream_hash[ 0 ]==0x33 );
+  FD_TEST( ctx->peer.full_slot==200UL && ctx->peer.full_hash[ 0 ]==0x33 );
   meta->total_sz = 2000UL;
   snapld_frag( ctx, FD_SNAPSHOT_MSG_META, sizeof(*meta), 0UL, NULL );
   FD_TEST( ctx->state==FD_SNAPCT_STATE_FLUSHING_STREAM_RESET && ctx->deadline_nanos!=LONG_MAX );
@@ -878,7 +878,7 @@ test_fast_boot_gossip_server( fd_ssping_t * ssping ) {
   ctx->state                   = FD_SNAPCT_STATE_INIT;
   ctx->config.fast_boot        = 1;
   ctx->config.fast_boot_stream = 1;
-  ctx->fast_boot.give_up_nanos = LONG_MAX;
+  ctx->stream_deadline_nanos   = LONG_MAX;
   ctx->deadline_nanos          = LONG_MAX;
   ctx->flush_ack_cnt           = 1;
   ctx->config.sources.gossip.allow_any        = 0;
@@ -925,7 +925,7 @@ test_fast_boot_gossip_server( fd_ssping_t * ssping ) {
   ctx->ssping = NULL; after_credit( ctx, NULL, NULL, &busy ); ctx->ssping = ssping;
   FD_TEST( ctx->state==FD_SNAPCT_STATE_READING_STREAM );
   FD_TEST( ctx->peer.addr.l==fast_boot.l && !ctx->peer.key.is_url && fd_pubkey_eq( ctx->peer.key.pubkey, &peer ) );
-  FD_TEST( ctx->fast_boot.stream_slot==150UL && ctx->fast_boot.stream_hash[ 0 ]==0x11 && ctx->peer.full_slot==100UL && ctx->peer.full_hash[ 0 ]==0x22 );
+  FD_TEST( ctx->peer.incr_slot==150UL && ctx->peer.incr_hash[ 0 ]==0x11 && ctx->peer.full_slot==100UL && ctx->peer.full_hash[ 0 ]==0x22 );
 
   /* The stream is asked for over plain HTTP by address. */
   snapld_frag( ctx, FD_SNAPSHOT_MSG_CTRL_INIT_FULL, 0UL, 0UL, NULL );
@@ -957,7 +957,7 @@ test_stream_unanswered( void ) {
   ctx->selector                = fd_sspeer_selector_join( fd_sspeer_selector_new( sel, TOTAL_PEERS_MAX, TEST_SELECTOR_SEED ) );
   ctx->config.fast_boot        = 1;
   ctx->config.fast_boot_stream = 1;
-  ctx->fast_boot.give_up_nanos = LONG_MAX;
+  ctx->stream_deadline_nanos   = LONG_MAX;
   ctx->flush_ack_cnt           = 1;
   ctx->out_ld.mem              = (fd_wksp_t *)output;
   ctx->out_ld.wmark            = 128UL;
@@ -991,7 +991,7 @@ test_stream_unanswered( void ) {
   ctx->malformed               = 0;
   after_credit( ctx, NULL, NULL, &busy );
   FD_TEST( ctx->state==FD_SNAPCT_STATE_INIT );
-  ctx->fast_boot.give_up_nanos = LONG_MIN;
+  ctx->stream_deadline_nanos   = LONG_MIN;
   pid = fork(); FD_TEST( pid>=0 );
   if( !pid ) { after_credit( ctx, NULL, NULL, &busy ); _exit( 0 ); }
   FD_TEST( waitpid( pid, &status, 0 )==pid );

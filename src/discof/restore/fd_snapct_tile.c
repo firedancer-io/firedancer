@@ -142,12 +142,6 @@ struct fd_snapct_tile {
   int                        wfs_is_configured;
   int                        load_incremental;
 
-  struct {
-    ulong stream_slot;
-    uchar stream_hash[ FD_HASH_FOOTPRINT ];
-    long  give_up_nanos; /* when to stop waiting for a server with a stream */
-  } fast_boot;
-
   fd_netdb_fds_t netdb_fds[1];
 
   ulong   waker_client_idx;
@@ -195,6 +189,7 @@ struct fd_snapct_tile {
   int           malformed;
   int           load_complete;
   long          deadline_nanos;
+  long          stream_deadline_nanos; /* when to stop waiting for a server with a stream */
   long          io_due_nanos;
   int           flush_ack;
   int           flush_ack_cnt;
@@ -735,36 +730,51 @@ populate_allowed_fds( fd_topo_t const *      topo,
   return out_cnt;
 }
 
+static ulong
+stream_slot( fd_sspeer_t const * peer ) {
+  return peer->incr_slot!=FD_SSPEER_SLOT_UNKNOWN ? peer->incr_slot : peer->full_slot;
+}
+
 static void
 init_load( fd_snapct_tile_t *  ctx,
            fd_stem_context_t * stem,
            int                 full,
            int                 file ) {
   ctx->snapshot_start_timestamp_ns = fd_clock_tile_now( ctx->clock );
+
   fd_ssctrl_init_t * out = fd_chunk_to_laddr( ctx->out_ld.mem, ctx->out_ld.chunk );
-  out->file = file;
-  out->zstd = !file || (full ? ctx->local_in.full_snapshot_zstd : ctx->local_in.incremental_snapshot_zstd);
+  out->file             = file;
+  out->zstd             = !file || (full ? ctx->local_in.full_snapshot_zstd : ctx->local_in.incremental_snapshot_zstd);
+  out->is_redirect      = !file && full && !ctx->config.fast_boot;
+  out->fast_boot_stream = ctx->config.fast_boot_stream;
+  out->file_sz          = 0UL;
+
   if( file ) {
-    out->slot = full ? ctx->local_in.full_snapshot_slot : ctx->local_in.incremental_snapshot_slot;
+    out->slot    = full ? ctx->local_in.full_snapshot_slot : ctx->local_in.incremental_snapshot_slot;
+    out->file_sz = full ? ctx->local_in.full_snapshot_size : ctx->local_in.incremental_snapshot_size;
     if( full ) fd_memcpy( out->snapshot_hash, ctx->local_in.full_snapshot_hash, FD_HASH_FOOTPRINT );
     else       fd_memcpy( out->snapshot_hash, ctx->local_in.incremental_snapshot_hash, FD_HASH_FOOTPRINT );
+  } else if( ctx->config.fast_boot_stream ) {
+    out->slot = stream_slot( &ctx->peer );
+    if( out->slot==ctx->peer.incr_slot ) fd_memcpy( out->snapshot_hash, ctx->peer.incr_hash, FD_HASH_FOOTPRINT );
+    else                                 fd_memcpy( out->snapshot_hash, ctx->peer.full_hash, FD_HASH_FOOTPRINT );
+
+    FD_BASE58_ENCODE_32_BYTES( out->snapshot_hash, hash_b58 );
+    FD_TEST( fd_cstr_printf_check( ctx->http_full_snapshot_name, PATH_MAX, NULL, "fast-boot-stream-%lu-%s.tar.zst", out->slot, hash_b58 ) );
   } else {
     out->slot = full ? ctx->predicted_incremental.full_slot : ctx->predicted_incremental.slot;
     if( full ) fd_memcpy( out->snapshot_hash, ctx->peer.full_hash, FD_HASH_FOOTPRINT );
     else       fd_memcpy( out->snapshot_hash, ctx->peer.incr_hash, FD_HASH_FOOTPRINT );
   }
 
-  out->is_redirect = !file && full && !ctx->config.fast_boot;
-  out->fast_boot_stream = 0;
-
-  if( file ) out->file_sz = full ? ctx->local_in.full_snapshot_size : ctx->local_in.incremental_snapshot_size;
-  else       out->file_sz = 0UL;
-
   fd_stem_publish( stem, ctx->out_ld.idx, full ? FD_SNAPSHOT_MSG_CTRL_INIT_FULL : FD_SNAPSHOT_MSG_CTRL_INIT_INCR, ctx->out_ld.chunk, sizeof(fd_ssctrl_init_t), 0UL, 0UL, 0UL );
   ctx->out_ld.chunk = fd_dcache_compact_next( ctx->out_ld.chunk, sizeof(fd_ssctrl_init_t), ctx->out_ld.chunk0, ctx->out_ld.wmark );
-  ctx->flush_ack = 0;
-  ctx->start_sent = 0;
+
+  ctx->flush_ack     = 0;
+  ctx->start_sent    = 0;
   ctx->load_complete = 0;
+
+  if( ctx->config.fast_boot_stream ) return;
 
   /* The full learns its name from the redirect, the incremental gets
      its name at START, and a local file has none.  Clear stale names
@@ -788,9 +798,11 @@ log_download( fd_snapct_tile_t * ctx,
               int                is_https ) {
   fd_sspeer_t const * peer = &ctx->peer;
   char const *        what = full ? "full snapshot" : "incremental snapshot";
-  if( ctx->config.fast_boot_stream ) what = "the fast boot stream";
   ulong               slot = full ? ctx->predicted_incremental.full_slot : ctx->predicted_incremental.slot;
-  if( ctx->config.fast_boot_stream ) slot = ctx->fast_boot.stream_slot;
+  if( ctx->config.fast_boot_stream ) {
+    what = "fast boot stream";
+    slot = stream_slot( peer );
+  }
 
   if( peer->key.is_url ) {
     char const * scheme = is_https ? "https" : "http";
@@ -965,29 +977,6 @@ next_deadline( fd_snapct_tile_t * ctx ) {
   return fd_clock_tile_wallclock_to_tickcount( ctx->clock, next );
 }
 
-/* stream_init_load asks snapld for the fast boot stream by name. */
-
-static void
-stream_init_load( fd_snapct_tile_t *  ctx,
-                  fd_stem_context_t * stem ) {
-  ctx->snapshot_start_timestamp_ns = fd_clock_tile_now( ctx->clock );
-  fd_ssctrl_init_t * out = fd_chunk_to_laddr( ctx->out_ld.mem, ctx->out_ld.chunk );
-  out->file             = 0;
-  out->fast_boot_stream = 1;
-  out->zstd             = 1;
-  out->slot             = ctx->fast_boot.stream_slot;
-  out->is_redirect      = 0;
-  out->file_sz          = 0UL;
-  fd_memcpy( out->snapshot_hash, ctx->fast_boot.stream_hash, FD_HASH_FOOTPRINT );
-  fd_stem_publish( stem, ctx->out_ld.idx, FD_SNAPSHOT_MSG_CTRL_INIT_FULL, ctx->out_ld.chunk, sizeof(fd_ssctrl_init_t), 0UL, 0UL, 0UL );
-  ctx->out_ld.chunk = fd_dcache_compact_next( ctx->out_ld.chunk, sizeof(fd_ssctrl_init_t), ctx->out_ld.chunk0, ctx->out_ld.wmark );
-  ctx->flush_ack  = 0;
-  ctx->start_sent = 0;
-
-  FD_BASE58_ENCODE_32_BYTES( ctx->fast_boot.stream_hash, hash_b58 );
-  FD_TEST( fd_cstr_printf_check( ctx->http_full_snapshot_name, PATH_MAX, NULL, "fast-boot-stream-%lu-%s.tar.zst", ctx->fast_boot.stream_slot, hash_b58 ) );
-}
-
 /* start_server sets the address, hostname and scheme snapld uses to
    reach ctx->peer.  Peers outside the config list use HTTP without a
    hostname. */
@@ -1022,7 +1011,7 @@ stream_meta( fd_snapct_tile_t *       ctx,
     FD_LOG_ERR(( "invalid meta frag in state %s", fd_snapct_state_str( ctx->state ) ));
   }
 
-  if( FD_UNLIKELY( !meta->total_sz ) ) FD_LOG_ERR(( "the fast boot stream at slot %lu is empty", ctx->fast_boot.stream_slot ));
+  if( FD_UNLIKELY( !meta->total_sz ) ) FD_LOG_ERR(( "fast boot stream at slot %lu is empty", stream_slot( &ctx->peer ) ));
   ctx->metrics.full.bytes_total = meta->total_sz;
   ctx->deadline_nanos           = LONG_MAX;
 
@@ -1045,7 +1034,7 @@ stream_after_credit( fd_snapct_tile_t *  ctx,
     case FD_SNAPCT_STATE_INIT: {
       fd_sspeer_t best = fd_sspeer_selector_best( ctx->selector, 0, FD_SSPEER_SLOT_UNKNOWN, wfs_floor( ctx ) );
       if( FD_UNLIKELY( !best.addr.l ) ) {
-        if( FD_UNLIKELY( now>ctx->fast_boot.give_up_nanos ) ) FD_LOG_ERR(( "timed out waiting for a server with a fast boot stream in [snapshots.sources]" ));
+        if( FD_UNLIKELY( now>ctx->stream_deadline_nanos ) ) FD_LOG_ERR(( "timed out waiting for a server with a fast boot stream in [snapshots.sources]" ));
         if( FD_UNLIKELY( now>ctx->deadline_nanos ) ) {
           FD_LOG_NOTICE(( "no server in [snapshots.sources] offers a snapshot "
                           "for the fast boot yet, waiting" ));
@@ -1069,12 +1058,9 @@ stream_after_credit( fd_snapct_tile_t *  ctx,
         set_state( ctx, FD_SNAPCT_STATE_INIT );
         break;
       }
-      int has_incremental = ctx->peer.incr_slot!=FD_SSPEER_SLOT_UNKNOWN;
-      ctx->fast_boot.stream_slot = has_incremental ? ctx->peer.incr_slot : ctx->peer.full_slot;
-      fd_memcpy( ctx->fast_boot.stream_hash, has_incremental ? ctx->peer.incr_hash : ctx->peer.full_hash, FD_HASH_FOOTPRINT );
       ctx->deadline_nanos = now+FD_SNAPCT_STREAM_ABSENT_NS;
       set_state( ctx, FD_SNAPCT_STATE_READING_STREAM );
-      stream_init_load( ctx, stem );
+      init_load( ctx, stem, 1, 0 );
       break;
     }
 
@@ -2779,11 +2765,13 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->state          = FD_SNAPCT_STATE_INIT;
   ctx->malformed      = 0;
   ctx->load_complete  = 0;
-  FD_CHECK_ERR( ctx->config.wait_for_peers_timeout_nanos>0L, "snapct wait_for_peers_timeout_nanos must be positive" );
-  ctx->deadline_nanos = fd_clock_tile_now( ctx->clock ) + ctx->config.wait_for_peers_timeout_nanos;
   ctx->flush_ack      = 0;
   ctx->flush_ack_cnt  = 0;
   ctx->peer.addr.l    = 0UL;
+
+  FD_CHECK_ERR( ctx->config.wait_for_peers_timeout_nanos>0L, "snapct wait_for_peers_timeout_nanos must be positive" );
+  ctx->deadline_nanos        = fd_clock_tile_now( ctx->clock ) + ctx->config.wait_for_peers_timeout_nanos;
+  ctx->stream_deadline_nanos = ctx->deadline_nanos;
 
   fd_memset( ctx->http_full_snapshot_name, 0, PATH_MAX );
   fd_memset( ctx->http_incr_snapshot_name, 0, PATH_MAX );
@@ -2818,8 +2806,6 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->predicted_incremental.pending   = 0;
   ctx->predicted_incremental.committed = 0;
   fd_memset( &ctx->predicted_incremental.peer, 0, sizeof(fd_sspeer_t) );
-  ctx->fast_boot.stream_slot           = ULONG_MAX;
-  ctx->fast_boot.give_up_nanos         = ctx->deadline_nanos;
 
   fd_memset( &ctx->metrics, 0, sizeof(ctx->metrics) );
 

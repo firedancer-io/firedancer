@@ -113,7 +113,6 @@
 #define IN_KIND_GOSSIP_OUT (10)
 #define IN_KIND_SNAPMK     (11)
 #define IN_KIND_ADMIN      (12)
-#define IN_KIND_STRMK      (13)
 
 #define DEBUG_LOGGING 0
 
@@ -3591,6 +3590,18 @@ snapmk_start( fd_replay_tile_t *  ctx,
               fd_stem_context_t * stem,
               int                 incremental );
 
+static void
+try_release_stream_bank( fd_replay_tile_t * ctx ) {
+  if( FD_LIKELY( !ctx->strmk.active ) ) return;
+  if( fd_seq_le( fd_fseq_query( ctx->strmk.fseq ), ctx->strmk.start_seq ) ) return;
+
+  fd_bank_t * bank = fd_banks_bank_query( ctx->banks, ctx->published_root_bank_idx );
+  FD_CHECK_CRIT( bank && bank->refcnt>0UL, "invalid stream snapshot bank" );
+  fd_epoch_credits_view_fini( ctx->strmk.epoch_credits_view );
+  bank->refcnt--;
+  ctx->strmk.active = 0;
+}
+
 /* strmk_caught_up returns 1 if the stream maker has handled every
    frag it was sent.  Rooting and pruning take away the forks it reads
    those frags' accounts at. */
@@ -3845,6 +3856,8 @@ after_credit( fd_replay_tile_t *  ctx,
   fd_replay_slot_states_t * states = fd_chunk_to_laddr( ctx->replay_out->mem, ctx->replay_out->chunk );
   states->cnt = fd_sched_slot_states_drain( ctx->sched, states->states );
   if( FD_UNLIKELY( states->cnt ) ) publish_replay_out( ctx, stem, REPLAY_SIG_SLOT_STATES, sizeof(fd_replay_slot_states_t) );
+
+  try_release_stream_bank( ctx );
 
   if( FD_UNLIKELY( ctx->halt_replay && !ctx->is_leader ) ) return;
   if( FD_UNLIKELY( !ctx->is_booted ) ) return;
@@ -4438,13 +4451,13 @@ snapmk_start( fd_replay_tile_t *  ctx,
      epoch credits until it has opened the stream. */
   FD_CHECK_CRIT( !ctx->strmk.active, "stream start while the last one is opening" );
   fd_replay_snap_start_t * strmk_msg = fd_chunk_to_laddr( ctx->strmk_out->mem, ctx->strmk_out->chunk );
-  *strmk_msg = *msg;
-  fd_stem_publish( stem, ctx->strmk_out->idx, sig, ctx->strmk_out->chunk, sz, 0UL, 0UL, tspub );
+  *strmk_msg            = *msg;
+  ctx->strmk.start_seq  = fd_stem_publish( stem, ctx->strmk_out->idx, sig, ctx->strmk_out->chunk, sz, 0UL, 0UL, tspub );
   ctx->strmk_out->chunk = fd_dcache_compact_next( ctx->strmk_out->chunk, sz, ctx->strmk_out->chunk0, ctx->strmk_out->wmark );
+
   bank->refcnt++;
   FD_TEST( fd_epoch_credits_view_init( ctx->strmk.epoch_credits_view, fd_bank_epoch_credits( bank ), bank->epoch_credits_fork_id ) );
-  ctx->strmk.active   = 1;
-  ctx->strmk.bank_idx = bank->idx;
+  ctx->strmk.active = 1;
 }
 
 /* snapmk_done reacts to the snapmk tile reporting completion. */
@@ -4479,19 +4492,6 @@ snapmk_done( fd_replay_tile_t *  ctx,
   fd_epoch_credits_view_fini( ctx->snapmk.epoch_credits_view );
   bank->refcnt--;
   ctx->snapmk.active = 0;
-}
-
-/* strmk_done reacts to the stream maker being done with the snapshot
-   bank: the bank is released and the published root can move on. */
-
-static void
-strmk_done( fd_replay_tile_t * ctx ) {
-  FD_CHECK_CRIT( ctx->strmk.active, "spurious stream done msg (no stream open)" );
-  fd_bank_t * bank = fd_banks_bank_query( ctx->banks, ctx->strmk.bank_idx );
-  FD_CHECK_CRIT( bank && bank->refcnt>0UL, "invalid strmk.bank_idx" );
-  fd_epoch_credits_view_fini( ctx->strmk.epoch_credits_view );
-  bank->refcnt--;
-  ctx->strmk.active = 0;
 }
 
 /* strmk_leader_fec sends one of this node's own FEC sets to the stream
@@ -4926,9 +4926,6 @@ returnable_frag( fd_replay_tile_t *  ctx,
     case IN_KIND_SNAPMK:
       msg_snapmk( ctx, stem, sig, in_idx, chunk );
       break;
-    case IN_KIND_STRMK:
-      strmk_done( ctx );
-      break;
     case IN_KIND_ADMIN:
       msg_admin( ctx, stem, fd_frag_meta_ctl_orig( ctl ), sig );
       break;
@@ -5353,7 +5350,6 @@ unprivileged_init( fd_topo_t const *      topo,
     else if( !strcmp( link->name, "rpc_replay"    ) ) ctx->in_kind[ i ] = IN_KIND_RPC;
     else if( !strcmp( link->name, "gossip_misc"   ) ) ctx->in_kind[ i ] = IN_KIND_GOSSIP_OUT;
     else if( !strcmp( link->name, "snapmk_out"    ) ) ctx->in_kind[ i ] = IN_KIND_SNAPMK;
-    else if( !strcmp( link->name, "strmk_replay"  ) ) ctx->in_kind[ i ] = IN_KIND_STRMK;
     else if( !strcmp( link->name, "admin_replay"  ) ) ctx->in_kind[ i ] = IN_KIND_ADMIN;
     else if( !strcmp( link->name, "votor_out"     ) ) ctx->in_kind[ i ] = IN_KIND_VOTOR;
     else FD_LOG_ERR(( "unexpected input link name %s", link->name ));

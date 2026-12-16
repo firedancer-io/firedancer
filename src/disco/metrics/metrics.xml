@@ -1657,6 +1657,8 @@ deliberate exception with lint-allow="<rule id>")
 <tile name="snapin">
     <gauge name="StreamState" states="SnapshotStreamState" summary="Snapshot inserter state" />
     <gauge name="ParseProgressBytes" enum="SnapType" summary="Decompressed bytes of each snapshot this tile parsed in the current attempt; every snapin tile parses the whole stream, so take the min across tiles" />
+    <gauge name="InsertedAccountCount" enum="SnapType" summary="New accounts this tile inserted from each snapshot in the current attempt" />
+    <gauge name="DiskWriteProgressBytes" enum="SnapType" summary="Bytes this tile wrote to the accounts database from each snapshot in the current attempt" />
     <counter name="DiskWrittenBytes" summary="Bytes this tile has written to the accounts database file" />
     <gauge name="AccountProgress" enum="SnapinAccountResult" summary="Accounts this tile processed in the current load, by result (Ignored accounts are not inserted); sum across tiles, rewinds on retry" />
     <counter name="AccountProcessed" summary="Accounts processed across all snapshots" />
