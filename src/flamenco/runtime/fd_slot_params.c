@@ -52,6 +52,18 @@ fd_slot_params_from_genesis( fd_genesis_t const * genesis ) {
   return params;
 }
 
+void
+fd_slot_params_raise_block_limit( fd_slot_params_t *    params,
+                                  fd_features_t const * features,
+                                  ulong                 slot ) {
+  if( !FD_FEATURE_ACTIVE( slot, features, reduce_slot_time_to_200ms ) ) return;
+  if(      FD_FEATURE_ACTIVE( slot, features, raise_block_limit_200ms_100m ) ) params->max_block_units = 100000000UL;
+  else if( FD_FEATURE_ACTIVE( slot, features, raise_block_limit_200ms_90m  ) ) params->max_block_units =  90000000UL;
+  else if( FD_FEATURE_ACTIVE( slot, features, raise_block_limit_200ms_80m  ) ) params->max_block_units =  80000000UL;
+  else if( FD_FEATURE_ACTIVE( slot, features, raise_block_limit_200ms_70m  ) ) params->max_block_units =  70000000UL;
+  else if( FD_FEATURE_ACTIVE( slot, features, raise_block_limit_200ms_60m  ) ) params->max_block_units =  60000000UL;
+}
+
 int
 fd_slot_params_any_reduction_effective( fd_features_t const *       features,
                                         fd_epoch_schedule_t const * epoch_schedule,
@@ -88,6 +100,7 @@ fd_slot_params_lookup( fd_slot_params_t const *    default_params,
       result = *gate->params;
     }
   }
+  fd_slot_params_raise_block_limit( &result, features, slot );
   return result;
 }
 

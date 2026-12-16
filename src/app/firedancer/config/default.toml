@@ -2306,9 +2306,10 @@ telemetry = true
         transaction_mode = "noop"
 
         # Solana has a consensus-agreed maximum number of compute units
-        # per block, on the order of 50,000,000, which works out to
-        # around 83,000 transfers a second since each consumes about
-        # 1,500 CUs.  When benchmarking, this can be the limiting
+        # per block, between 50,000,000 and 100,000,000 with 200ms
+        # slots, which works out to around 166,000 to 333,000 transfers
+        # a second since each consumes about 1,500 CUs.  When
+        # benchmarking, this can be the limiting
         # bottleneck of the system, so this option is provided to raise
         # the limit.  0 keeps the consensus limits; any other value is
         # the raised CUs per block and memory that scales with

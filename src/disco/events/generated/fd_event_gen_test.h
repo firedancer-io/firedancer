@@ -255,8 +255,8 @@ fd_event_block_completed_fill_max( fd_event_block_completed_t * msg ) {
   msg->pack_data_bytes = ULONG_MAX;
   msg->pack_end_reason = INT_MAX;
   msg->bundle_txn_count = ULONG_MAX;
-  msg->txn_timing_cnt = 49019UL;
-  for( ulong k=0UL; k<49019UL; k++ ) {
+  msg->txn_timing_cnt = 98039UL;
+  for( ulong k=0UL; k<98039UL; k++ ) {
     msg->txn_timing[ k ].received_time = ULONG_MAX;
     msg->txn_timing[ k ].parsed_time = ULONG_MAX;
     msg->txn_timing[ k ].dispatched_time = ULONG_MAX;
@@ -271,20 +271,20 @@ fd_event_block_completed_fill_max( fd_event_block_completed_t * msg ) {
   msg->repair_request_shred_block_id_count = UINT_MAX;
   msg->repair_request_parent_count = UINT_MAX;
   msg->repair_request_fec_root_count = UINT_MAX;
-  msg->exec_task_timing_cnt = 406885UL;
-  for( ulong k=0UL; k<406885UL; k++ ) {
+  msg->exec_task_timing_cnt = 781107UL;
+  for( ulong k=0UL; k<781107UL; k++ ) {
     msg->exec_task_timing[ k ].dispatched_time = ULONG_MAX;
     msg->exec_task_timing[ k ].done_time = ULONG_MAX;
     msg->exec_task_timing[ k ].task_type = INT_MAX;
     msg->exec_task_timing[ k ].exec_tile_idx = UCHAR_MAX;
     msg->exec_task_timing[ k ].item_count = UCHAR_MAX;
   }
-  msg->exec_task_timing_nested_cnt = 357796UL;
-  for( ulong k=0UL; k<357796UL; k++ ) {
+  msg->exec_task_timing_nested_cnt = 682998UL;
+  for( ulong k=0UL; k<682998UL; k++ ) {
     msg->exec_task_timing_nested[ k ].accounts_index_in_slot = UINT_MAX;
     msg->exec_task_timing_nested[ k ].accounts_index_in_txn = UCHAR_MAX;
   }
-  for( ulong k=0UL, rem=357796UL; k<406885UL; k++ ) {
+  for( ulong k=0UL, rem=682998UL; k<781107UL; k++ ) {
     ulong n = fd_ulong_min( rem, 32UL );
     msg->exec_task_timing[ k ].nested_cnt = (uchar)n;
     rem -= n;
