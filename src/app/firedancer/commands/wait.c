@@ -543,7 +543,7 @@ wait_cmd_fn( args_t *   args,
 
   /* Attach to the running validator's config (once). */
 
-  fd_bootinfo_adopt_named( config, args->wait.name );
+  fd_bootinfo_adopt_named( config, args->wait.name, NULL );
 
   /* Read the validator PID before sandboxing (requires filesystem). */
 

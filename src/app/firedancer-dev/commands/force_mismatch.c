@@ -156,7 +156,7 @@ force_mismatch_cmd_fn( args_t *   args,
     while( !any_live_validator() ) fd_log_sleep( (long)1e6 );
   }
 
-  fd_bootinfo_adopt( config );
+  fd_bootinfo_adopt( config, NULL );
   reconstruct_topo( config, args->force_mismatch.topo );
   fd_bootinfo_check_layout( config );
 

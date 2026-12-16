@@ -51,7 +51,7 @@ monitor_gossip_cmd_perm( args_t *         args FD_PARAM_UNUSED,
 void
 monitor_gossip_cmd_fn( args_t *   args,
                        config_t * config ) {
-  fd_bootinfo_adopt( config );
+  fd_bootinfo_adopt( config, NULL );
   reconstruct_topo( config, args->monitor_gossip.topo );
 
   struct sigaction sa = {

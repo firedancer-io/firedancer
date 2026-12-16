@@ -2007,7 +2007,7 @@ watch_cmd_fn( args_t *   args,
               config_t * config ) {
   /* Development commands spawn watch internally with the validator's
      own config, only discover when invoked standalone. */
-  if( FD_LIKELY( args->watch.drain_output_fd==-1 ) ) fd_bootinfo_adopt( config );
+  if( FD_LIKELY( args->watch.drain_output_fd==-1 ) ) fd_bootinfo_adopt( config, NULL );
 
   int allow_fds[ 5 ];
   ulong allow_fds_cnt = 0;
