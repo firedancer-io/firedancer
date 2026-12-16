@@ -39,6 +39,14 @@ fsync: (eq (arg 0) logfile_fd)
 # pass -1.  The BPF program treats all args as ulongs though.
 poll: (and (eq (arg 2) "(int)-1"))
 
+# supervisor: resume an interrupted poll
+#
+# SIGSTOP followed by SIGCONT, a cgroup freeze or a debugger attach
+# interrupts the poll() above, and the kernel resumes it via
+# restart_syscall, even though the timeout is infinite.  Without this
+# the pidns process is killed with SIGSYS, and all tiles with it.
+restart_syscall
+
 # supervisor: get exited process exit status
 #
 # Once the parent or a child process has exited, the pidns will wait4()
