@@ -52,7 +52,7 @@ typedef struct {
   ushort    shred_sz[ FD_FEC_SHRED_CNT ];
   int       data_complete;
   int       slot_complete;
-  int       chained; /* in its slot's contiguous chain from FEC set 0 */
+  int       reported; /* in the contiguous prefix from FEC set 0 */
   ulong     shred_idx; /* input shred that completed it */
   ulong     payload_sz;
   uchar *   payload;
@@ -461,7 +461,7 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
     completed_cnt++;
   }
 
-  /* Sort by (slot, fec_set_idx) to find each slot's chain of FEC sets. */
+  /* Sort by (slot, fec_set_idx) to find each slot's contiguous prefix. */
   sort_completed_fec_inplace( completed, completed_cnt );
 
   /* The FEC set each input shred completed, if any. */
@@ -501,22 +501,20 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
   }
   fd_repair_fini( repair );
 
-  /* One result per completed FEC set, as both validators complete sets
-     whether or not the slot is connected: per slot, the contiguous run
-     from index 0 in which every set chains to the previous one's
-     Merkle root.  The run stops at the set that ends the slot, and
-     before a set with a refused shred. */
+  /* Report consecutive complete FEC sets from index 0 through the end
+     of the slot, stopping before a set with a refused shred.  Alpenglow
+     uses the double Merkle root for block identity (SIMD-0340). */
   for( ulong k=0UL; k<completed_cnt; k++ ) {
     fd_shred_completed_fec_t * rec = &completed[ k ];
     int first_in_slot = ( k==0UL ) || ( completed[ k-1UL ].slot!=rec->slot );
     if( first_in_slot ) {
-      rec->chained = rec->fec_set_idx==0U;
+      rec->reported = rec->fec_set_idx==0U;
     } else {
       fd_shred_completed_fec_t * prev = &completed[ k-1UL ];
-      rec->chained = prev->chained && !prev->slot_complete && rec->fec_set_idx==prev->fec_set_idx+FD_FEC_SHRED_CNT && !memcmp( rec->cmr.hash, prev->mr.hash, sizeof(fd_hash_t) );
+      rec->reported = prev->reported && !prev->slot_complete && rec->fec_set_idx==prev->fec_set_idx+FD_FEC_SHRED_CNT;
     }
-    if( sets[ set_of[ rec->shred_idx ] ].refused ) rec->chained = 0;
-    if( !rec->chained ) continue;
+    if( sets[ set_of[ rec->shred_idx ] ].refused ) rec->reported = 0;
+    if( !rec->reported ) continue;
     FD_TEST( effects->fec_set_results_count<max_fec_results );
     fd_exec_test_fec_set_parse_result_t * out_fec = &effects->fec_set_results[ effects->fec_set_results_count++ ];
     fd_memset( out_fec, 0, sizeof(*out_fec) );
@@ -542,7 +540,7 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
   for( ulong k=0UL; k<completed_cnt; k++ ) {
     fd_shred_completed_fec_t * rec = &completed[ k ];
     fd_block_marker_t marker[1];
-    if( !rec->chained || fd_block_marker_de( marker, rec->payload, rec->shred_sz[ 0 ] ) ) continue;
+    if( !rec->reported || fd_block_marker_de( marker, rec->payload, rec->shred_sz[ 0 ] ) ) continue;
     if( !rec->fec_set_idx && marker->kind==FD_BLOCK_MARKER_KIND_HEADER && rec->slot-rec->parent_off==input->root_slot ) {
       root_blk_mr = FD_LOAD( fd_mr32_t, marker->header.parent_block_id.uc );
       break;
@@ -578,7 +576,7 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
   int   linked = 0;
   for( ulong k=0UL; k<completed_cnt; k++ ) {
     fd_shred_completed_fec_t const * rec = &completed[ k ];
-    if( !rec->chained || rec->slot<=input->root_slot ) continue;
+    if( !rec->reported || rec->slot<=input->root_slot ) continue;
     fd_block_marker_t marker[1];
     ulong             parent = ULONG_MAX;
     if( !rec->fec_set_idx ) parent = rec->slot-rec->parent_off;
