@@ -2291,7 +2291,7 @@ deliberate exception with lint-allow="<rule id>")
     <histogram name="DiskReadDurationNanos" min="10000" max="10000000000">
         <summary>Duration of one read from a snapshot file, from queueing the read until the tile sees it complete</summary>
     </histogram>
-    <gauge name="FastBootStreamAvailable" summary="Fast boot stream files currently available for download" />
+    <gauge name="FastBootStreamAvailable" summary="Fast boot streams currently open" />
     <counter name="FastBootRequestServed" summary="HTTP requests for fast boot streams served" />
     <counter name="FastBootTxBytes" summary="Bytes sent in fast boot stream responses" />
 </tile>
@@ -2307,7 +2307,7 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="KeyStored" summary="Account keys stored, the first time a block touched them since the last stream start" />
     <counter name="KeyDropped" summary="Account keys not stored because the key pool was full" />
     <counter name="KeySkipped" summary="Account keys not written because the stream already sent them" />
-    <counter name="AppendvecWritten" summary="Appendvec entries written to the stream, one per transaction" />
+    <counter name="AppendvecWritten" summary="Appendvec entries written to fast boot streams" />
     <counter name="AccountWritten" summary="Account records written to the stream" />
     <counter name="AccountDiskRead" summary="Account records read from disk rather than the cache" />
     <counter name="TombstoneWritten" summary="Records written for accounts that do not exist" />

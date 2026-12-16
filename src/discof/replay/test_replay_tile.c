@@ -2771,10 +2771,9 @@ test_root_from_footer( fd_wksp_t * wksp ) {
   FD_LOG_NOTICE(( "pass: test_root_from_footer" ));
 }
 
-/* The root and the pruning of a dead block wait while the stream maker
-   opens a stream, and until it has handled every frag on both of its
-   links.  The snapshots behind a fast boot stream do not hold the root
-   while they load. */
+/* Rooting and pruning wait for the stream maker to finish opening
+   the stream and handle every message from replay.  Both continue
+   while the snapshots load. */
 
 static void
 test_root_waits_for_stream( fd_wksp_t * wksp ) {

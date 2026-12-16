@@ -89,7 +89,7 @@
         "key_stored":                 { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Account keys stored, the first time a block touched them since the last stream start" },
         "key_dropped":                { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Account keys not stored because the key pool was full" },
         "key_skipped":                { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Account keys not written because the stream already sent them" },
-        "appendvec_written":          { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Appendvec entries written to the stream, one per transaction" },
+        "appendvec_written":          { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Appendvec entries written to fast boot streams" },
         "account_written":            { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Account records written to the stream" },
         "account_disk_read":          { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Account records read from disk rather than the cache" },
         "tombstone_written":          { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Records written for accounts that do not exist" },

@@ -2301,7 +2301,7 @@
 | <span class="metrics-name">snapsv_&#8203;http_&#8203;tx_&#8203;bytes</span> | counter | Bytes sent in responses from the snapshot service |
 | <span class="metrics-name">snapsv_&#8203;disk_&#8203;read_&#8203;bytes</span> | counter | Bytes read from snapshot files to serve requests |
 | <span class="metrics-name">snapsv_&#8203;disk_&#8203;read_&#8203;duration_&#8203;nanos</span> | histogram | Duration of one read from a snapshot file, from queueing the read until the tile sees it complete |
-| <span class="metrics-name">snapsv_&#8203;fast_&#8203;boot_&#8203;stream_&#8203;available</span> | gauge | Fast boot stream files currently available for download |
+| <span class="metrics-name">snapsv_&#8203;fast_&#8203;boot_&#8203;stream_&#8203;available</span> | gauge | Fast boot streams currently open |
 | <span class="metrics-name">snapsv_&#8203;fast_&#8203;boot_&#8203;request_&#8203;served</span> | counter | HTTP requests for fast boot streams served |
 | <span class="metrics-name">snapsv_&#8203;fast_&#8203;boot_&#8203;tx_&#8203;bytes</span> | counter | Bytes sent in fast boot stream responses |
 
@@ -2317,7 +2317,7 @@
 | <span class="metrics-name">strmk_&#8203;key_&#8203;stored</span> | counter | Account keys stored, the first time a block touched them since the last stream start |
 | <span class="metrics-name">strmk_&#8203;key_&#8203;dropped</span> | counter | Account keys not stored because the key pool was full |
 | <span class="metrics-name">strmk_&#8203;key_&#8203;skipped</span> | counter | Account keys not written because the stream already sent them |
-| <span class="metrics-name">strmk_&#8203;appendvec_&#8203;written</span> | counter | Appendvec entries written to the stream, one per transaction |
+| <span class="metrics-name">strmk_&#8203;appendvec_&#8203;written</span> | counter | Appendvec entries written to fast boot streams |
 | <span class="metrics-name">strmk_&#8203;account_&#8203;written</span> | counter | Account records written to the stream |
 | <span class="metrics-name">strmk_&#8203;account_&#8203;disk_&#8203;read</span> | counter | Account records read from disk rather than the cache |
 | <span class="metrics-name">strmk_&#8203;tombstone_&#8203;written</span> | counter | Records written for accounts that do not exist |

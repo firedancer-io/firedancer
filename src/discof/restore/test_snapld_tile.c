@@ -621,9 +621,8 @@ test_stream( void ) {
   FD_TEST( !close( server ) );
 }
 
-/* A FAIL for a fast boot stream before the server answered resets the
-   load and is acked.  Once the stream answered the FAIL is late: the
-   stream is kept, with its request in flight, and nothing is acked. */
+/* snapld resets the stream and forwards FAIL even after the server
+   has answered. */
 static void
 test_stream_fail( void ) {
   static fd_sshttp_t http[1];
@@ -802,9 +801,8 @@ test_stream_parked( void ) {
   FD_TEST( !close( server ) );
 }
 
-/* A snapshot request that fails before any of its response arrived
-   is sent again, FD_SNAPLD_REQUEST_RETRY_MAX times at most.  Once
-   part of the response went downstream a failure ends the load. */
+/* During fast boot, snapld retries dropped snapshot requests and
+   resumes partial downloads.  A dropped request fails a normal load. */
 static void
 test_request_retry( void ) {
   static fd_sshttp_t http[1];

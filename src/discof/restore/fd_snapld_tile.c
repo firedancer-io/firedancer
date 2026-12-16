@@ -36,10 +36,8 @@
    again. */
 #define FD_SNAPLD_STREAM_RETRY_NS (50L*1000L*1000L) /* 50 milliseconds */
 
-/* How many times a snapshot request is sent again when it fails
-   before any of its response arrived.  Each try waits up to ten
-   seconds for the server, so this covers about a minute of no
-   answer. */
+/* Retry limit for snapshot downloads and unanswered stream requests
+   during fast boot.  A partial download resumes at the next byte. */
 #define FD_SNAPLD_REQUEST_RETRY_MAX (5U)
 
 /* The snapld tile is responsible for loading data from the local file
@@ -342,8 +340,8 @@ handle_connection_failure( fd_snapld_tile_t * ctx,
   return 1;
 }
 
-/* publish_caught_up reports, once per stream, that the stream has
-   been read as far as the server has it. */
+/* publish_caught_up reports once per load, when snapld has read all
+   the bytes the server had when it answered. */
 
 static void
 publish_caught_up( fd_snapld_tile_t *  ctx,

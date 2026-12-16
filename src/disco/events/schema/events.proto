@@ -14130,7 +14130,7 @@ message MetricsSnapsv {
   uint64 disk_read_bytes = 30;
   // Duration of one read from a snapshot file, from queueing the read until the tile sees it complete
   MetricsSnapsvDiskReadDurationNanos disk_read_duration_nanos = 31;
-  // Fast boot stream files currently available for download
+  // Fast boot streams currently open
   uint64 fast_boot_stream_available = 32;
   // HTTP requests for fast boot streams served
   uint64 fast_boot_request_served = 33;
@@ -14606,7 +14606,7 @@ message MetricsStrmk {
   uint64 key_dropped = 27;
   // Account keys not written because the stream already sent them
   uint64 key_skipped = 28;
-  // Appendvec entries written to the stream, one per transaction
+  // Appendvec entries written to fast boot streams
   uint64 appendvec_written = 29;
   // Account records written to the stream
   uint64 account_written = 30;
