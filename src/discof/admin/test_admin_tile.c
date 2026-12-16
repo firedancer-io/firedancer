@@ -1,4 +1,23 @@
+#include "../../disco/keyguard/fd_keyswitch.h"
+#include "fd_adminctl.h"
+
+/* Answer the blocking sign tile preflight inline. */
+static uchar const * authorized_voter;
+
+static void
+mock_keyswitch_state( fd_keyswitch_t * ks,
+                      ulong            state ) {
+  if( state==FD_KEYSWITCH_STATE_SWITCH_PENDING && ks->param==FD_KEYSWITCH_PARAM_IDENTITY_CHECK ) {
+    int reject = authorized_voter && fd_memeq( ks->bytes, authorized_voter, 32UL );
+    ks->result = reject ? FD_SET_IDENTITY_RESULT_AUTHORIZED_VOTER : FD_ADMINCTL_RESULT_SUCCESS;
+    state      = reject ? FD_KEYSWITCH_STATE_FAILED : FD_KEYSWITCH_STATE_COMPLETED;
+  }
+  fd_keyswitch_state( ks, state );
+}
+
+#define fd_keyswitch_state mock_keyswitch_state
 #include "fd_admin_tile.c"
+#undef fd_keyswitch_state
 #include "../../disco/topo/fd_topob.h"
 
 #define TEST_SIGN_CNT (2UL)
@@ -135,6 +154,7 @@ test_set_identity( void ) {
   ctx.topo = test_topo;
 
   uchar keypair[ 64 ]; memset( keypair, 0x44, sizeof(keypair) );
+  ctx.failover_epoch = 23UL;
   ulong vote_history_slot = 8UL;
   ulong state = FD_SET_IDENTITY_STATE_UNLOCKED;
 
@@ -151,7 +171,7 @@ test_set_identity( void ) {
   poll_set_identity( &ctx, &state, 0UL, keypair, vote_history_slot );
   FD_TEST( state==FD_SET_IDENTITY_STATE_VOTER_HALT_REQUESTED );
   FD_TEST( voter_ks->state==FD_KEYSWITCH_STATE_SWITCH_PENDING && voter_ks->param==40UL );
-  FD_TEST( FD_LOAD( ulong, voter_ks->bytes+32UL )==8UL );
+  FD_TEST( FD_LOAD( ulong, voter_ks->bytes+32UL )==8UL && FD_LOAD( ulong, voter_ks->bytes+40UL )==23UL );
   voter_ks->result = 42UL;
   fd_keyswitch_state( voter_ks, FD_KEYSWITCH_STATE_COMPLETED );
   poll_set_identity( &ctx, &state, 0UL, keypair, vote_history_slot );
@@ -352,6 +372,15 @@ test_failover_command( ulong cmd_id,
 }
 
 static void
+poll_admin( int expect_busy,
+            int expect_poll_in ) {
+  int poll_in = 1;
+  int busy    = 0;
+  after_credit( &ctx, bus_stem, &poll_in, &busy );
+  FD_TEST( busy==expect_busy && poll_in==expect_poll_in );
+}
+
+static void
 test_failover_identity( void ) {
   setup();
   FD_TEST( fd_topob_new( test_topo, "admin-test" ) );
@@ -366,9 +395,29 @@ test_failover_identity( void ) {
   uchar third[ 32 ]; fd_memset( third, 0x66, 32UL );
   bus_setup( 8UL );
 
+  /* A refused key leaves the identity, target and epoch untouched. */
+  FD_TEST( fd_sha512_join( fd_sha512_new( ctx.sha512 ) ) );
+  ctx.adminctl = fd_adminctl_join( fd_adminctl_new( adminctl_mem ) );
+  FD_TEST( ctx.adminctl );
+  void * payload;
+  ulong  payload_max;
+  ulong  slot_idx = fd_adminctl_reserve( ctx.adminctl, &payload, &payload_max );
+  FD_TEST( slot_idx!=ULONG_MAX && payload_max>=sizeof(fd_adminctl_set_identity_t) );
+  fd_adminctl_set_identity_t req = { .version=FD_ADMINCTL_SET_IDENTITY_PAYLOAD_VERSION };
+  fd_ed25519_public_from_private( req.keypair+32UL, req.keypair, ctx.sha512 );
+  authorized_voter = req.keypair+32UL;
+  fd_memcpy( payload, &req, sizeof(req) );
+  fd_adminctl_publish( ctx.adminctl, slot_idx, FD_ADMINCTL_CMD_SET_IDENTITY, sizeof(req) );
+  poll_admin( 1, 0 );
+  authorized_voter = NULL;
+  FD_TEST( fd_adminctl_wait( ctx.adminctl, slot_idx )==FD_SET_IDENTITY_RESULT_AUTHORIZED_VOTER );
+  uchar target[ 32 ]; fd_memset( target, 0x5A, 32UL );
+  FD_TEST( fd_memeq( ctx.failover_pubkey, target, 32UL ) && fd_memeq( ctx.identity_pubkey, spare, 32UL ) );
+  FD_TEST( !ctx.failover_epoch && !ctx.failover_pending && !bus_seq && sign_ks->state==FD_KEYSWITCH_STATE_UNLOCKED );
+
   /* The set-identity key becomes the failover identity, and nothing
      goes to the failover tile until every tile switched. */
-  failover_operator_begin( &ctx, third );
+  FD_TEST( failover_operator_begin( &ctx, third )==FD_ADMINCTL_RESULT_SUCCESS );
   FD_TEST( ctx.failover_epoch==1UL && fd_memeq( ctx.failover_pubkey, third, 32UL ) && ctx.failover_pending && !bus_seq );
   FD_TEST( sign_ks->param==FD_KEYSWITCH_PARAM_IDENTITY_KEYPAIR && votor_ks->failover==0UL );
   fd_memcpy( ctx.identity_pubkey, third, 32UL );
@@ -380,25 +429,16 @@ test_failover_identity( void ) {
   /* So does any other key.  With three credits left OPERATOR waits,
      and goes out once there is room. */
   bus_cr_avail = 3UL;
-  failover_operator_begin( &ctx, spare );
+  FD_TEST( failover_operator_begin( &ctx, spare )==FD_ADMINCTL_RESULT_SUCCESS );
   fd_memcpy( ctx.identity_pubkey, spare, 32UL );
   failover_operator_notify( &ctx, bus_stem );
   FD_TEST( ctx.failover_pending && bus_seq==1UL && fd_memeq( ctx.failover_pubkey, spare, 32UL ) );
-  FD_TEST( fd_sha512_join( fd_sha512_new( ctx.sha512 ) ) );
-  ctx.adminctl = fd_adminctl_join( fd_adminctl_new( adminctl_mem ) );
-  FD_TEST( ctx.adminctl );
-  void * payload;
-  ulong  payload_max;
-  ulong  slot_idx = fd_adminctl_reserve( ctx.adminctl, &payload, &payload_max );
+  slot_idx = fd_adminctl_reserve( ctx.adminctl, &payload, &payload_max );
   FD_TEST( slot_idx!=ULONG_MAX );
   fd_adminctl_failover_req_t creq = { .version=FD_ADMINCTL_FAILOVER_PAYLOAD_VERSION, .cmd=FD_ADMINCTL_FAILOVER_CMD_HANDOFF };
   fd_memcpy( payload, &creq, sizeof(creq) );
   fd_adminctl_publish( ctx.adminctl, slot_idx, FD_ADMINCTL_CMD_FAILOVER_PROMOTE, sizeof(creq) );
-  ulong  poll_idx;
-  void * data;
-  ulong  data_sz;
-  FD_TEST( fd_adminctl_poll( ctx.adminctl, FD_ADMINCTL_CMD_IDLE, &poll_idx, &data, &data_sz )==FD_ADMINCTL_CMD_FAILOVER_PROMOTE );
-  failover_request( &ctx, bus_stem, poll_idx, FD_ADMINCTL_CMD_FAILOVER_PROMOTE, data, data_sz );
+  poll_admin( 1, 0 );
   FD_TEST( bus_seq==1UL );
   FD_TEST( fd_adminctl_wait( ctx.adminctl, slot_idx )==FD_FAILOVER_CONTROL_RESULT_BUSY );
   bus_cr_avail = 8UL;
@@ -454,15 +494,6 @@ submit_shred_destination( fd_adminctl_add_shred_dest_t const * req,
   fd_memcpy( payload, req, sz );
   fd_adminctl_publish( ctx.adminctl, slot_idx, FD_ADMINCTL_CMD_ADD_SHRED_DEST, sz );
   return slot_idx;
-}
-
-static void
-poll_admin( int expect_busy,
-            int expect_poll_in ) {
-  int poll_in = 1;
-  int busy    = 0;
-  after_credit( &ctx, bus_stem, &poll_in, &busy );
-  FD_TEST( busy==expect_busy && poll_in==expect_poll_in );
 }
 
 static void

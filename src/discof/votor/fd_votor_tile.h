@@ -163,7 +163,7 @@ typedef struct fd_votor_hist_msg fd_votor_hist_msg_t;
 
 /* Frame sizes */
 
-#define FD_VOTOR_ADOPT_REQ_HDR_SZ (32UL) /* the identity the adoption is for, before the payload */
+#define FD_VOTOR_ADOPT_REQ_HDR_SZ (sizeof(fd_pubkey_t)+sizeof(ulong)) /* the identity the adoption is for and the failover epoch*/
 #define FD_VOTOR_ADOPT_EMPTY_SZ   (8UL)  /* an empty payload, a slot as a ulong */
 
 /* Result codes */
