@@ -144,14 +144,15 @@
             "type": "Tuple",
             "description": "Transmit jobs that failed userland routing and selected the kernel fallback, by reason",
             "aliases": {
-                "all": ["no_route", "unsupported_route", "interface_missing", "unsupported_interface", "no_neighbor"]
+                "all": ["no_route", "unsupported_route", "interface_missing", "unsupported_interface", "no_neighbor", "no_usable_tx_member"]
             },
             "fields": {
                 "no_route":              { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "No matching route" },
                 "unsupported_route":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Unsupported route type" },
                 "interface_missing":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Interface not available" },
                 "unsupported_interface": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Interface type not supported" },
-                "no_neighbor":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Next-hop neighbor unresolved or inactive" }
+                "no_neighbor":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Next-hop neighbor unresolved or inactive" },
+                "no_usable_tx_member":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "No usable TX member" }
             }
         },
         "pkt_tx_slow_path_submitted": { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Packets submitted to a kernel socket on the slow path" }

@@ -305,14 +305,13 @@ iavf_check( fd_config_t    const * config,
   if( !info->has_vfio && !info->has_vfio_module ) return 0;
 
   if( info->is_bonded_if ) {
-    /* Linux ice driver started allowing LACP bonds in combination with
-       SR-IOV from Linux v6.5.
+    /* Linux v6.5 removed the ice restriction on combining bonding and SR-IOV.
        https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=1c769b1a303f7a3b447fc7244340b77823bdbfdc */
-    static fd_auto_driver_rq_t const iavf_lacp_drivers[ NET_DRIVER_CNT_MAX ] = {
+    static fd_auto_driver_rq_t const iavf_bond_drivers[ NET_DRIVER_CNT_MAX ] = {
       { "ice",  6,  5, 0, 0 },
       { "i40e", 5, 14, 0, 0 }
     };
-    if( 0==fd_auto_check_driver( info, iavf_lacp_drivers ) ) return 0;
+    if( 0==fd_auto_check_driver( info, iavf_bond_drivers ) ) return 0;
   }
 
   return 1;
@@ -506,7 +505,7 @@ static int
 scrape_iavf_pfs( fd_config_t const * config ) {
   char members[ FD_IAVF_MEMBER_MAX ][ IF_NAMESIZE ];
   ulong member_cnt;
-  if( FD_UNLIKELY( -1==fd_iavf_member_interfaces( config->net.interface, members, &member_cnt ) ) ) return 0;
+  if( FD_UNLIKELY( -1==fd_iavf_member_interfaces( config->net.interface, members, &member_cnt, NULL, NULL ) ) ) return 0;
   uint vf_index = config->net.iavf.vf_index;
 
   /* Each PF needs ARI, an IOMMU, PCIe resources for VFs and ntuple filtering */

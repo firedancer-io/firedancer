@@ -25,8 +25,10 @@ read_slaves( char const * device,
   FILE * fp = fopen( path, "r" );
   if( FD_UNLIKELY( !fp ) )
     FD_LOG_ERR(( "error configuring network device, fopen(%s) failed (%i-%s)", path, errno, fd_io_strerror( errno ) ));
-  if( FD_UNLIKELY( !fgets( output, 4096, fp ) ) )
+  if( FD_UNLIKELY( !fgets( output, 4096, fp ) ) ) {
+    if( feof( fp ) && !ferror( fp ) ) FD_LOG_ERR(( "Bond %s has no members.", device ));
     FD_LOG_ERR(( "error configuring network device, fgets(%s) failed (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+  }
   if( FD_UNLIKELY( feof( fp ) ) ) FD_LOG_ERR(( "error configuring network device, fgets(%s) failed (EOF)", path ));
   if( FD_UNLIKELY( ferror( fp ) ) ) FD_LOG_ERR(( "error configuring network device, fgets(%s) failed (error)", path ));
   if( FD_UNLIKELY( strlen( output ) == 4095 ) ) FD_LOG_ERR(( "line too long in `%s`", path ));
@@ -66,34 +68,41 @@ fd_bonding_slave_iter_ele(
   return iter->tok;
 }
 
-static int
-fd_bonding_is_mode( char const * device,
-                    char const * mode ) {
+int
+fd_bonding_read_mode( char const * device,
+                      char         mode[ FD_BONDING_MODE_SZ ] ) {
   char path[ PATH_MAX ];
   FD_TEST( fd_cstr_printf_check( path, PATH_MAX, NULL, "/sys/class/net/%s/bonding/mode", device ) );
 
   FILE * fp = fopen( path, "r" );
-  if( FD_UNLIKELY( !fp ) ) {
-    FD_LOG_WARNING(( "failed to detect bonding mode of device `%s`, fopen(%s) failed (%i-%s)",
-                     device, path, errno, fd_io_strerror( errno ) ));
-    return 0;
-  }
-
-  /* The mode node holds the mode name followed by its numeric ID,
-     e.g. "802.3ad 4" */
-  char line[ 64 ];
+  if( FD_UNLIKELY( !fp ) ) return -1;
   errno = 0;
-  char * res = fgets( line, sizeof(line), fp );
-  int    err = errno;
-  fclose( fp );
-  if( FD_UNLIKELY( !res ) ) {
-    FD_LOG_WARNING(( "failed to detect bonding mode of device `%s`, fgets(%s) failed (%i-%s)",
-                     device, path, err, fd_io_strerror( err ) ));
+  int err = 0;
+  if( !fgets( mode, FD_BONDING_MODE_SZ, fp ) ) err = errno ? errno : EPROTO;
+  if( fclose( fp ) && !err ) err = errno;
+  if( FD_UNLIKELY( err ) ) {
+    errno = err;
+    return -1;
+  }
+  /* Linux reports the mode name followed by its numeric ID, e.g. "802.3ad 4". */
+  char * space = strchr( mode, ' ' );
+  if( FD_UNLIKELY( !space || space==mode ) ) {
+    errno = EPROTO;
+    return -1;
+  }
+  *space = '\0';
+  return 0;
+}
+
+static int
+fd_bonding_is_mode( char const * device,
+                    char const * expected ) {
+  char mode[ FD_BONDING_MODE_SZ ];
+  if( FD_UNLIKELY( -1==fd_bonding_read_mode( device, mode ) ) ) {
+    FD_LOG_WARNING(( "Reading the bonding mode of %s failed (%i-%s)", device, errno, fd_io_strerror( errno ) ));
     return 0;
   }
-
-  ulong mode_len = strlen( mode );
-  return 0==strncmp( line, mode, mode_len ) && line[ mode_len ]==' ';
+  return 0==strcmp( mode, expected );
 }
 
 int

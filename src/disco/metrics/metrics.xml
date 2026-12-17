@@ -233,6 +233,7 @@ deliberate exception with lint-allow="<rule id>")
     <int value="2" name="InterfaceMissing" label="Interface not available" />
     <int value="3" name="UnsupportedInterface" label="Interface type not supported" />
     <int value="4" name="NoNeighbor" label="Next-hop neighbor unresolved or inactive" />
+    <int value="5" name="NoUsableTxMember" label="No usable TX member" />
 </enum>
 
 <tile name="net">
@@ -307,7 +308,7 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="PktTxCompletedBytes" summary="Bytes of packets completed by the NIC" />
     <counter name="PktTxDropped" enum="PktTxDropReason" summary="Transmit jobs dropped, by reason" />
     <counter name="PktTxRouted" enum="PktTxRouteResult" summary="Transmit jobs accepted after route resolution, by result" />
-    <counter name="PktTxSlowPathRouted" enum="PktTxSlowPathReason" summary="Transmit jobs that failed userland routing and selected the kernel fallback, by reason" />
+    <counter name="PktTxSlowPathRouted" enum="PktTxSlowPathReason" summary="Transmit jobs that selected the kernel fallback, by reason" />
     <counter name="PktTxNoLinkDropped" summary="Transmit jobs dropped because no configured VF or bond member can send traffic" />
     <counter name="PktTxLoopbackFailed" summary="Loopback transmit jobs dropped because the socket send failed or accepted only part of a batch" />
     <counter name="GrePktTxSubmitted" summary="GRE transmit jobs submitted to the NIC or a kernel socket" />
