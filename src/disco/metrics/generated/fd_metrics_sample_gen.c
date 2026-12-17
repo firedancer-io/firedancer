@@ -4798,7 +4798,7 @@ static fd_metrics_sample_field_t const fields_event[ 54 ] = {
   { FD_METRICS_COUNTER_EVENT_CREDIT_STALLED_OFF, 40U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
 };
 
-static fd_metrics_sample_field_t const fields_snapmk[ 89 ] = {
+static fd_metrics_sample_field_t const fields_snapmk[ 91 ] = {
   { FD_METRICS_GAUGE_TILE_PID_OFF, 8U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_GAUGE_TILE_TID_OFF, 9U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_GAUGE_TILE_LAST_CPU_INDEX_OFF, 10U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
@@ -4888,6 +4888,8 @@ static fd_metrics_sample_field_t const fields_snapmk[ 89 ] = {
   { FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_FAILED_FULL_OFF, 1U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_FAILED_INCREMENTAL_OFF, 2U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { 0, 0U, FD_METRICS_SAMPLE_CLOSE, NULL, 0UL },
+  { FD_METRICS_GAUGE_SNAPMK_INCREMENTAL_TOMBSTONE_COUNT_OFF, 43U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
+  { FD_METRICS_GAUGE_SNAPMK_LAST_DELTA_RESET_DURATION_NANOS_OFF, 44U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
 };
 
 static fd_metrics_sample_field_t const fields_snapzp[ 64 ] = {
@@ -5181,7 +5183,7 @@ fd_metrics_sample_schema_t const fd_metrics_sample_tiles[] = {
   { "votor", 54U, fields_votor, 353UL, 3671UL },
   { "gui", 55U, fields_gui, 410UL, 4528UL },
   { "event", 56U, fields_event, 54UL, 699UL },
-  { "snapmk", 57U, fields_snapmk, 89UL, 992UL },
+  { "snapmk", 57U, fields_snapmk, 91UL, 1016UL },
   { "snapzp", 58U, fields_snapzp, 64UL, 792UL },
   { "snaprd", 59U, fields_snaprd, 61UL, 756UL },
   { "snapsv", 60U, fields_snapsv, 66UL, 797UL },

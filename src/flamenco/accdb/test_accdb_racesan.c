@@ -69,18 +69,23 @@ static int                g_fd;
 static fd_accdb_shmem_t *
 test_shmem_new_cfg2( ulong cache_fp,
                      ulong acquire_acct_max,
-                     ulong partition_sz ) {
+                     ulong partition_sz,
+                     int   track_incremental_accounts ) {
   g_fd = memfd_create( "accdb_racesan", 0 );
   if( FD_UNLIKELY( g_fd<0 ) ) FD_LOG_ERR(( "memfd_create failed" ));
 
-  ulong shmem_fp = fd_accdb_shmem_footprint( T_MAX_ACCOUNTS, T_MAX_LIVE_SLOTS, T_WRITES_PER_SLOT, T_PARTITION_CNT, cache_fp, acquire_acct_max, T_JOINER_CNT, 0UL );
+  ulong shmem_fp = fd_accdb_shmem_footprint( T_MAX_ACCOUNTS, T_MAX_LIVE_SLOTS,
+                                             T_WRITES_PER_SLOT, T_PARTITION_CNT,
+                                             cache_fp, acquire_acct_max,
+                                             T_JOINER_CNT, track_incremental_accounts );
   FD_TEST( shmem_fp );
   g_shmem_mem = aligned_alloc( fd_accdb_shmem_align(), shmem_fp );
   FD_TEST( g_shmem_mem );
   g_shmem = fd_accdb_shmem_join(
       fd_accdb_shmem_new( g_shmem_mem, T_MAX_ACCOUNTS, T_MAX_LIVE_SLOTS,
                           T_WRITES_PER_SLOT, T_PARTITION_CNT,
-                          partition_sz, cache_fp, acquire_acct_max, 0, 42UL, T_JOINER_CNT, 0UL ) );
+                          partition_sz, cache_fp, acquire_acct_max, 0,
+                          42UL, T_JOINER_CNT, track_incremental_accounts ) );
   FD_TEST( g_shmem );
   return g_shmem;
 }
@@ -88,7 +93,7 @@ test_shmem_new_cfg2( ulong cache_fp,
 static fd_accdb_shmem_t *
 test_shmem_new_cfg( ulong cache_fp,
                     ulong acquire_acct_max ) {
-  return test_shmem_new_cfg2( cache_fp, acquire_acct_max, T_PARTITION_SZ );
+  return test_shmem_new_cfg2( cache_fp, acquire_acct_max, T_PARTITION_SZ, 0 );
 }
 
 static fd_accdb_shmem_t *
@@ -134,7 +139,7 @@ test_shmem_new_tiny( void ) {
 
 static fd_accdb_shmem_t *
 test_shmem_new_smallpart( void ) {
-  return test_shmem_new_cfg2( test_tiny_cache_footprint(), TEST_TINY_ACQUIRE_ACCT_MAX, T_SMALL_PARTITION_SZ );
+  return test_shmem_new_cfg2( test_tiny_cache_footprint(), TEST_TINY_ACQUIRE_ACCT_MAX, T_SMALL_PARTITION_SZ, 0 );
 }
 
 static void
@@ -1703,7 +1708,7 @@ test_compact_reloc_integrity( void ) {
 
 static void
 test_compact_batch( void ) {
-  test_shmem_new_cfg2( test_tiny_cache_footprint(), TEST_TINY_ACQUIRE_ACCT_MAX, 24UL<<20 );
+  test_shmem_new_cfg2( test_tiny_cache_footprint(), TEST_TINY_ACQUIRE_ACCT_MAX, 24UL<<20, 0 );
   fd_accdb_t * ctl = join_new();
   fd_accdb_t * jc  = join_new();
 
@@ -3903,6 +3908,73 @@ fiber_nocache_missing( fiber_t *          f,
   return f->async;
 }
 
+static void
+fiber_scan_delta( void * ctx ) {
+  fd_accdb_t * reader = ctx;
+  uint         idx[ 2 ];
+  ulong        cursor = 0UL;
+  uint         gen    = g_shmem->snap_gen;
+  FD_TEST( fd_accdb_snap_delta( reader, gen, &cursor, idx, 2UL )==1UL );
+  uchar key[ 32UL ];
+  uchar owner[ 32UL ];
+  ulong lamports;
+  ulong len;
+  int   exec;
+  FD_TEST( fd_accdb_snap_read_idx( reader, gen, idx[ 0 ], key, &lamports, &exec, owner, NULL, &len )==FD_ACCDB_READ_ONE_NOCACHE_MISS );
+  FD_TEST( FD_LOAD( ulong, key )==1UL && !lamports );
+}
+
+/* Park the scanner after reading marks for a tombstone in the
+   snapshot and a later creation.  Reopen the former and close the
+   latter.  The epoch must prevent reuse of the post-snapshot index
+   until the reader has filtered it by generation. */
+
+static void
+test_delta_vs_root( void ) {
+  test_shmem_new_cfg2( TEST_CACHE_FOOTPRINT, TEST_ACQUIRE_ACCT_MAX, T_PARTITION_SZ, 1 );
+  fd_accdb_t * ctl = join_new();
+  fd_accdb_t * bg  = join_new();
+  fd_accdb_t * rd  = join_new();
+  uchar a[ 32UL ];
+  uchar b[ 32UL ];
+  mk_key( 1UL, a );
+  mk_key( 2UL, b );
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( ctl, SENTINEL );
+  seq_write( ctl, root, a, 10UL, NULL );
+  fd_accdb_fork_id_t f = fd_accdb_attach_child( ctl, root );
+  seq_write( ctl, f, a, 0UL, NULL );
+  fd_accdb_advance_root( ctl, f );
+  catch_up( bg );
+  fd_accdb_snapshot_sync_advance( &g_shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_START_INCR );
+  drain_background( bg );
+  FD_TEST( g_shmem->snap_incr_cnt==1UL && g_shmem->delta.tombstone_cnt==1UL );
+  f = fd_accdb_attach_child( ctl, f );
+  seq_write( ctl, f, b, 10UL, NULL );
+  fd_accdb_advance_root( ctl, f );
+  catch_up( bg );
+
+  fiber_t * scan = &g_fiber[ 0 ];
+  fd_racesan_async_new( scan->async, scan->stack, FIBER_STACK_MAX, fiber_scan_delta, rd );
+  FD_TEST( fd_racesan_async_step_until( scan->async, "accdb_delta:post_scan", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+  f = fd_accdb_attach_child( ctl, f );
+  seq_write( ctl, f, a, 20UL, NULL );
+  seq_write( ctl, f, b, 0UL, NULL );
+  fd_accdb_advance_root( ctl, f );
+  drain_background( bg );
+  FD_TEST( g_shmem->done.retiring && g_shmem->keep_cnt==1UL );
+  FD_TEST( g_shmem->delta.account_cnt==1UL && !g_shmem->delta.tombstone_cnt );
+  async_finish( scan->async );
+  fiber_done( scan );
+  catch_up( bg );
+  fd_accdb_snapshot_sync_advance( &g_shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_DONE );
+  drain_background_n( bg, 8UL );
+  FD_TEST( !g_shmem->keep_cnt && g_shmem->shmetrics->accounts_total==1UL );
+  join_delete( ctl );
+  join_delete( bg );
+  join_delete( rd );
+  test_shmem_delete();
+}
+
 /* test_keep_sweep_vs_readers: a full snapshot keeps K's version behind
    the tombstone that closed it.  After DONE the background sweep frees
    the kept version, then the tombstone.  Readers on a live fork (read-
@@ -4031,6 +4103,7 @@ main( int     argc,
     TEST( test_preevict_batch ),
     TEST( test_reclaim_vs_snapshot_capture ),
     TEST( test_keep_sweep_vs_readers ),
+    TEST( test_delta_vs_root ),
     TEST( test_tombstone_orphan_ebr_poison ),
     TEST( test_probe_vs_pd_commit ),
     TEST( test_pd_parent_read_vs_child_write ),

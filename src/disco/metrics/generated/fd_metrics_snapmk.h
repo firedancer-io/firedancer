@@ -36,6 +36,8 @@ enum {
   FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_FAILED_OFF,
   FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_FAILED_FULL_OFF = FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_FAILED_OFF,
   FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_FAILED_INCREMENTAL_OFF,
+  FD_METRICS_GAUGE_SNAPMK_INCREMENTAL_TOMBSTONE_COUNT_OFF,
+  FD_METRICS_GAUGE_SNAPMK_LAST_DELTA_RESET_DURATION_NANOS_OFF,
 };
 
 #define FD_METRICS_GAUGE_SNAPMK_JOB_STATE_NAME "snapmk_job_state"
@@ -89,12 +91,12 @@ enum {
 
 #define FD_METRICS_GAUGE_SNAPMK_INCREMENTAL_ACCOUNT_PROGRESS_NAME "snapmk_incremental_account_progress"
 #define FD_METRICS_GAUGE_SNAPMK_INCREMENTAL_ACCOUNT_PROGRESS_TYPE (FD_METRICS_TYPE_GAUGE)
-#define FD_METRICS_GAUGE_SNAPMK_INCREMENTAL_ACCOUNT_PROGRESS_DESC "Accounts changed since the base snapshot that have been written so far for the incremental snapshot being created. Resets when a snapshot starts, and stays zero for a full snapshot, which has no changed account walk"
+#define FD_METRICS_GAUGE_SNAPMK_INCREMENTAL_ACCOUNT_PROGRESS_DESC "Account records dispatched for the current incremental snapshot, including tombstones. Zero for a full snapshot"
 #define FD_METRICS_GAUGE_SNAPMK_INCREMENTAL_ACCOUNT_PROGRESS_CVT  (FD_METRICS_CONVERTER_NONE)
 
 #define FD_METRICS_GAUGE_SNAPMK_INCREMENTAL_ACCOUNT_EXPECTED_NAME "snapmk_incremental_account_expected"
 #define FD_METRICS_GAUGE_SNAPMK_INCREMENTAL_ACCOUNT_EXPECTED_TYPE (FD_METRICS_TYPE_GAUGE)
-#define FD_METRICS_GAUGE_SNAPMK_INCREMENTAL_ACCOUNT_EXPECTED_DESC "Accounts changed since the base snapshot, sampled when the incremental snapshot started; 0 for a full snapshot. Replay may record more changes while the job runs, so progress can exceed this"
+#define FD_METRICS_GAUGE_SNAPMK_INCREMENTAL_ACCOUNT_EXPECTED_DESC "Account records required at the start of the incremental snapshot. Zero for a full snapshot"
 #define FD_METRICS_GAUGE_SNAPMK_INCREMENTAL_ACCOUNT_EXPECTED_CVT  (FD_METRICS_CONVERTER_NONE)
 
 #define FD_METRICS_COUNTER_SNAPMK_IO_BLOCKED_DURATION_NANOS_NAME "snapmk_io_blocked_duration_nanos"
@@ -115,12 +117,12 @@ enum {
 
 #define FD_METRICS_GAUGE_SNAPMK_INCREMENTAL_ACCOUNT_USED_NAME "snapmk_incremental_account_used"
 #define FD_METRICS_GAUGE_SNAPMK_INCREMENTAL_ACCOUNT_USED_TYPE (FD_METRICS_TYPE_GAUGE)
-#define FD_METRICS_GAUGE_SNAPMK_INCREMENTAL_ACCOUNT_USED_DESC "Distinct accounts changed in rooted slots since the last full snapshot job started; saturates at IncrementalAccountCapacity"
+#define FD_METRICS_GAUGE_SNAPMK_INCREMENTAL_ACCOUNT_USED_DESC "Account records required for an incremental snapshot of the current root, including tombstones"
 #define FD_METRICS_GAUGE_SNAPMK_INCREMENTAL_ACCOUNT_USED_CVT  (FD_METRICS_CONVERTER_NONE)
 
 #define FD_METRICS_GAUGE_SNAPMK_INCREMENTAL_ACCOUNT_CAPACITY_NAME "snapmk_incremental_account_capacity"
 #define FD_METRICS_GAUGE_SNAPMK_INCREMENTAL_ACCOUNT_CAPACITY_TYPE (FD_METRICS_TYPE_GAUGE)
-#define FD_METRICS_GAUGE_SNAPMK_INCREMENTAL_ACCOUNT_CAPACITY_DESC "Maximum changed accounts that can be tracked; once reached, no incremental snapshot can be created until the next full snapshot"
+#define FD_METRICS_GAUGE_SNAPMK_INCREMENTAL_ACCOUNT_CAPACITY_DESC "Account index slots covered by the incremental snapshot bitmap. Zero when disabled"
 #define FD_METRICS_GAUGE_SNAPMK_INCREMENTAL_ACCOUNT_CAPACITY_CVT  (FD_METRICS_CONVERTER_NONE)
 
 #define FD_METRICS_GAUGE_SNAPMK_DISK_ALLOCATED_BYTES_NAME "snapmk_disk_allocated_bytes"
@@ -134,7 +136,17 @@ enum {
 #define FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_FAILED_CVT  (FD_METRICS_CONVERTER_NONE)
 #define FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_FAILED_CNT  (2UL)
 
-#define FD_METRICS_SNAPMK_TOTAL (23UL)
+#define FD_METRICS_GAUGE_SNAPMK_INCREMENTAL_TOMBSTONE_COUNT_NAME "snapmk_incremental_tombstone_count"
+#define FD_METRICS_GAUGE_SNAPMK_INCREMENTAL_TOMBSTONE_COUNT_TYPE (FD_METRICS_TYPE_GAUGE)
+#define FD_METRICS_GAUGE_SNAPMK_INCREMENTAL_TOMBSTONE_COUNT_DESC "Deleted accounts retained at the current root for incremental snapshots"
+#define FD_METRICS_GAUGE_SNAPMK_INCREMENTAL_TOMBSTONE_COUNT_CVT  (FD_METRICS_CONVERTER_NONE)
+
+#define FD_METRICS_GAUGE_SNAPMK_LAST_DELTA_RESET_DURATION_NANOS_NAME "snapmk_last_delta_reset_duration_nanos"
+#define FD_METRICS_GAUGE_SNAPMK_LAST_DELTA_RESET_DURATION_NANOS_TYPE (FD_METRICS_TYPE_GAUGE)
+#define FD_METRICS_GAUGE_SNAPMK_LAST_DELTA_RESET_DURATION_NANOS_DESC "Time spent reclaiming tombstones and resetting the bitmap at the start of the most recent full snapshot, 0 if none"
+#define FD_METRICS_GAUGE_SNAPMK_LAST_DELTA_RESET_DURATION_NANOS_CVT  (FD_METRICS_CONVERTER_NONE)
+
+#define FD_METRICS_SNAPMK_TOTAL (25UL)
 extern const fd_metrics_meta_t FD_METRICS_SNAPMK[FD_METRICS_SNAPMK_TOTAL];
 
 #endif /* HEADER_fd_src_disco_metrics_generated_fd_metrics_snapmk_h */

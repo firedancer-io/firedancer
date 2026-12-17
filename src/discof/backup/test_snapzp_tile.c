@@ -423,19 +423,19 @@ delta_write_acc( fd_accdb_t *       accdb,
 
 /* check_delta_handler drives msg_acc_delta against a real accdb with a
    mixed batch (clean on-disk records in reverse disk order, a dirty-
-   cache account, a pre-snapshot tombstone, and a never-written pubkey)
+   cache account, and two tombstones, one since reopened)
    while newer rooted versions supersede them, and checks that every
    pubkey is emitted once with its snap_gen payload and exact counters. */
 
 static void
 check_delta_handler( void ) {
   ulong cache_fp = 42UL<<20;
-  ulong shmem_fp = fd_accdb_shmem_footprint( 1024UL, 32UL, 64UL, 32UL, cache_fp, 1UL, 1UL, 128UL );
+  ulong shmem_fp = fd_accdb_shmem_footprint( 1024UL, 32UL, 64UL, 32UL, cache_fp, 1UL, 1UL, 1 );
   FD_TEST( shmem_fp );
   void * shmem_mem = aligned_alloc( fd_accdb_shmem_align(), shmem_fp );
   FD_TEST( shmem_mem );
   fd_accdb_shmem_t * shmem = fd_accdb_shmem_join(
-      fd_accdb_shmem_new( shmem_mem, 1024UL, 32UL, 64UL, 32UL, 12UL<<20, cache_fp, 1UL, 0, 77UL, 1UL, 128UL ) );
+      fd_accdb_shmem_new( shmem_mem, 1024UL, 32UL, 64UL, 32UL, 12UL<<20, cache_fp, 1UL, 0, 77UL, 1UL, 1 ) );
   FD_TEST( shmem );
 
   int db_fd = memfd_create( "test_snapzp_delta_accdb", 0U );
@@ -458,8 +458,8 @@ check_delta_handler( void ) {
        0..2: clean on-disk (2 MiB each, class 7, evicted by writing 2
              fillers so all three sit on disk with increasing offsets)
        3:    dirty in cache (100 B, class 0, never evicted)
-       4:    closed before snap_gen (missing tombstone)
-       5:    never written (missing tombstone) */
+       4:    closed before snap_gen, reopened after
+       5:    closed before snap_gen */
   enum { N = 6, DISK_LEN = 2<<20, CACHE_LEN = 100 };
   fd_pubkey_t keys[ N ];
   for( ulong i=0UL; i<N; i++ ) {
@@ -474,12 +474,13 @@ check_delta_handler( void ) {
 
   uchar * big = mmap( NULL, DISK_LEN, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0 );
   FD_TEST( big!=MAP_FAILED );
-  uchar small[ CACHE_LEN ];
+  uchar small[ CACHE_LEN ] = {0};
 
   fd_accdb_fork_id_t sentinel = { .val = USHORT_MAX };
   fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, sentinel );
   fd_accdb_fork_id_t f0   = fd_accdb_attach_child( accdb, root );
-  /* Seed account 4 before closing it, then reset delta via full snap */
+  /* Seed accounts 4 and 5, then reset delta via full snap */
+  delta_write_acc( accdb, f0, keys[ 5 ].uc, 555UL, 0, owner[ 5 ], small, 16UL );
   delta_write_acc( accdb, f0, keys[ 4 ].uc, 444UL, 0, owner[ 4 ], small, 16UL );
   fd_accdb_advance_root( accdb, f0 );
   int busy = 0;
@@ -492,7 +493,7 @@ check_delta_handler( void ) {
   FD_TEST( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_IDLE );
 
   /* Populate delta at f1: disk0..2, fillers to push disk0..2 out of
-     class 7 cache onto disk, dirty cached account 3 (class 0), close 4. */
+     class 7 cache onto disk, dirty cached account 3 (class 0), close 4 and 5. */
   fd_accdb_fork_id_t f1 = fd_accdb_attach_child( accdb, f0 );
   for( ulong i=0UL; i<3UL; i++ ) {
     memset( big, (int)(0x40UL + i), DISK_LEN );
@@ -508,6 +509,7 @@ check_delta_handler( void ) {
   memset( small, 0x73, CACHE_LEN );
   delta_write_acc( accdb, f1, keys[ 3 ].uc, 1003UL, 1, owner[ 3 ], small, CACHE_LEN );
   delta_write_acc( accdb, f1, keys[ 4 ].uc, 0UL,    0, owner[ 4 ], NULL,  0UL );
+  delta_write_acc( accdb, f1, keys[ 5 ].uc, 0UL,    0, owner[ 5 ], NULL,  0UL );
   fd_accdb_advance_root( accdb, f1 );
   for( int k=0; k<4; k++ ) fd_accdb_background( accdb, &busy );
 
@@ -526,27 +528,43 @@ check_delta_handler( void ) {
   delta_write_acc( accdb, f2, keys[ 2 ].uc, 8002UL, 0, owner[ 2 ], big, DISK_LEN );
   memset( small, 0xEE, CACHE_LEN );
   delta_write_acc( accdb, f2, keys[ 3 ].uc, 8003UL, 0, owner[ 3 ], small, CACHE_LEN );
+  delta_write_acc( accdb, f2, keys[ 4 ].uc, 8004UL, 0, owner[ 4 ], small, 16UL );
   fd_accdb_advance_root( accdb, f2 );
   for( int k=0; k<4; k++ ) fd_accdb_background( accdb, &busy );
 
-  /* Build batch in scrambled order: [disk2, never, disk0, closed_pre, cached, disk1] */
+  /* Select just the six test accounts from the snapshot, skipping fillers. */
+  fd_snapzp_t * ctx = tile_new( 0UL );
+  ctx->accdb = accdb_ro;
+  FD_TEST( fd_backup_cache_join( ctx->acc_cache, shmem, &ro_epoch ) );
+  uint  idx[ FD_BACKUP_CACHE_PARA ];
+  uint  by_key[ N ];
+  memset( by_key, 0xff, sizeof(by_key) );
+  ulong cursor = 0UL;
+  ulong cnt    = fd_accdb_snap_delta( accdb_ro, snap_gen, &cursor, idx, FD_BACKUP_CACHE_PARA );
+  FD_TEST( cnt==N+filler_cnt );
+  for( ulong i=0UL; i<cnt; i++ ) {
+    ulong id = FD_LOAD( ulong, ctx->acc_cache->idx.acc_pool[ idx[ i ] ].key.pubkey ) - 0x100UL;
+    if( id<N ) {
+      FD_TEST( by_key[ id ]==UINT_MAX );
+      by_key[ id ] = idx[ i ];
+    }
+  }
+  /* Scramble disk order. */
   ulong const perm[ N ] = { 2UL, 5UL, 0UL, 4UL, 3UL, 1UL };
   fd_backup_delta_msg_t batch;
   memset( &batch, 0, sizeof(batch) );
   batch.cnt = N;
-  for( ulong i=0UL; i<N; i++ ) batch.pubkey[ i ] = keys[ perm[ i ] ];
+  for( ulong i=0UL; i<N; i++ ) batch.acc_idx[ i ] = by_key[ perm[ i ] ];
 
   /* Confirm snap_locate puts disk keys out of order so sorting reorders them,
-     and leaves dirty-cache + missing accounts at key 0 */
+     and leaves dirty-cache + closed accounts at key 0 */
   ulong loc[ N ] = {0};
-  fd_accdb_snap_locate( accdb_ro, snap_gen, N, batch.pubkey[ 0 ].uc, loc );
+  fd_accdb_snap_locate( accdb_ro, N, batch.acc_idx, loc );
   FD_TEST( loc[ 0 ] > 0UL && loc[ 2 ] > 0UL && loc[ 5 ] > 0UL );
   FD_TEST( loc[ 0 ]!=loc[ 2 ] && loc[ 2 ]!=loc[ 5 ] && loc[ 0 ]!=loc[ 5 ] );
   FD_TEST( !( loc[ 0 ] < loc[ 2 ] && loc[ 2 ] < loc[ 5 ] ) ); /* scrambled order */
-  FD_TEST( loc[ 1 ]==0UL && loc[ 3 ]==0UL && loc[ 4 ]==0UL ); /* missing / dirty-cache */
+  FD_TEST( loc[ 1 ]==0UL && loc[ 3 ]==0UL && loc[ 4 ]==0UL ); /* closed / dirty-cache */
 
-  fd_snapzp_t * ctx = tile_new( 0UL );
-  ctx->accdb = accdb_ro;
   appendvec_slot_ticket = 600UL;
   msg_start( ctx, &(fd_backup_start_msg_t){ .slot = 600UL, .slot_lo = 500UL, .root_gen = snap_gen } );
   ctx->snap_fd = snap_fd;
