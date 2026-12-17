@@ -198,8 +198,9 @@ init_topo( config_t * cfg,
   cfg->firedancer.snapshots.server.enabled          = snap;
   char * p   = cfg->layout.affinity;
   char * end = p + sizeof(cfg->layout.affinity);
+  /* Shared entries so CPUs can repeat on small hosts */
   for( ulong i=0UL; i<affinity_cnt; i++ ) {
-    int n = snprintf( p, (ulong)(end-p), "%s%lu", i ? "," : "", i % cpu_cnt );
+    int n = snprintf( p, (ulong)(end-p), "%ss%lu", i ? "," : "", i % cpu_cnt );
     FD_TEST( n>0 && (ulong)n<(ulong)(end-p) );
     p += n;
   }
