@@ -639,7 +639,7 @@ struct fd_sched {
   ulong                 depth;         /* Immutable.  Pool depth. */
   ulong                 block_cnt_max; /* Immutable. */
   ulong                 exec_cnt;      /* Immutable. */
-  uint                  bypass_poh_verify:1;      /* Test/fuzz: skip the PoH end_hash compare in maybe_mixin. */
+  uint                  bypass_poh_verify:1;      /* Test/fuzz: skip the PoH end_hash compares. */
   uint                  bypass_alut_resolution:1; /* Test/fuzz: skip ALUT resolution (no accdb). */
   uint                  cert_dispatch:1;          /* Set if footer certs can go out as tasks ahead of BLOCK_END.  Off when replay verifies them all at block end. */
   ulong                 sigverify_group; /* Signature count a sigverify task collects, FD_ED25519_VERIFIER_GROUP in production */
@@ -4300,24 +4300,6 @@ verify_ticks_final( fd_sched_block_t * block ) {
   return verify_ticks_eager( block );
 }
 
-int
-fd_sched_block_verify_ticks( fd_sched_t * sched,
-                             ulong        bank_idx,
-                             ulong        tick_height,
-                             ulong        max_tick_height ) {
-  FD_TEST( sched->canary==FD_SCHED_MAGIC );
-  FD_TEST( bank_idx<sched->block_cnt_max );
-  FD_TEST( max_tick_height>tick_height );
-  fd_sched_block_t * block = block_pool_ele( sched, bank_idx );
-  /* Set the tick window directly; skip fd_sched_set_poh_params
-     PoH fixup, unneeded here and unsafe to repeat per FEC set. */
-  block->tick_height     = tick_height;
-  block->max_tick_height = max_tick_height;
-  /* fec_eos => slot fully ingested, so the TOO_FEW check is meaningful
-     too. */
-  return block->fec_eos ? verify_ticks_final( block ) : verify_ticks_eager( block );
-}
-
 #define CHECK( cond )  do {           \
   if( FD_UNLIKELY( !(cond) ) ) {      \
     return FD_SCHED_DEAD_REASON_NONE; \
@@ -4745,7 +4727,7 @@ poh_retire_mblk( fd_sched_t * sched, fd_sched_block_t * block, uint mblk_idx ) {
     block->poh_hash_cmp_done_cnt++;
     sched->metrics->mblk_poh_done_cnt++;
     free_mblk( sched, block, mblk_idx );
-    if( FD_UNLIKELY( memcmp( mblk->curr_hash, mblk->end_hash, sizeof(fd_hash_t) ) ) ) {
+    if( FD_UNLIKELY( !sched->bypass_poh_verify && memcmp( mblk->curr_hash, mblk->end_hash, sizeof(fd_hash_t) ) ) ) {
       FD_BASE58_ENCODE_32_BYTES( mblk->curr_hash->hash, our_str );
       FD_BASE58_ENCODE_32_BYTES( mblk->end_hash->hash, ref_str );
       FD_LOG_INFO(( "bad block: TICK_HASH_MISMATCH, mblk %u, ours %s, claimed %s, slot %lu, parent slot %lu", mblk_idx, our_str, ref_str, block->slot, block->parent_slot ));

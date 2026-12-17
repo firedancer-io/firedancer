@@ -657,19 +657,8 @@ fd_sched_set_poh_params( fd_sched_t * sched, ulong bank_idx, ulong tick_height, 
 void
 fd_sched_set_flh_active( fd_sched_t * sched, ulong bank_idx, int flh_active );
 
-/* fd_sched_block_verify_ticks sets the tick window and verifies
-   ticks on bank_idx (shred fuzz harness, no exec).  Returns
-   FD_SCHED_DEAD_REASON_NONE (0) if valid, else the
-   FD_SCHED_DEAD_REASON_* the ticks are invalid for.  Does not rule the
-   block invalid; the caller decides what to do with the verdict. */
-int
-fd_sched_block_verify_ticks( fd_sched_t * sched,
-                             ulong        bank_idx,
-                             ulong        tick_height,
-                             ulong        max_tick_height );
-
 /* fd_sched_set_bypass_poh_verify configures whether the per-microblock
-   PoH end_hash comparison in maybe_mixin is bypassed.  This is intended
+   PoH end_hash comparison is bypassed, ticks too.  This is intended
    for test and fuzz harnesses: the expected end_hash is carried in the
    shred payload, so comparing it would reject any mutated input before
    the deeper parse/tick logic is exercised.  Production call sites
