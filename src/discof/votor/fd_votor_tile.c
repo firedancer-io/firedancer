@@ -429,19 +429,21 @@ struct fd_votor_tile {
   int         failover_enabled;         /* the topology has the failover links */
   int         installed_by_failover;    /* the identity we run came from a failover switch, not boot or set-identity */
   ulong       highest_unsent_slot;      /* highest vote the tile built but did not send, ULONG_MAX none */
-  int         failover_hist_adopted;    /* a history, possibly empty, was adopted since the last switch */
-  fd_pubkey_t adopted_key;              /* identity the accepted history belongs to */
   ulong       failover_epoch;           /* admin epoch at the last identity switch */
-  ulong       adopted_tip;              /* tip of the adopted history, ULONG_MAX for an empty one or none */
-  ulong       pending_leader_slot;      /* leader floor for the staged history */
+  fd_pubkey_t failover_key;             /* identity whose vote and leader bounds survive demotion */
   int         vote_authority;           /* our rank may be installed, 0 keeps us unranked */
   int         hist_was_truncated;       /* the last export dropped windows, warned once */
   ulong       last_leader_slot;         /* slot of the last LEADER we published, ULONG_MAX before any */
-  ulong       adopted_last_leader_slot; /* window of the adopted last LEADER or vote bound, ULONG_MAX when none */
+  ulong       failover_last_leader_slot; /* window of the adopted last LEADER or vote bound, ULONG_MAX when none */
   ulong       last_vote_slot;           /* highest slot we broadcast a vote for, ULONG_MAX before any */
   fd_pubkey_t last_vote_key;            /* the identity that vote went out as */
   ulong       root_slot;                /* replay's root at the last completed slot, ULONG_MAX before any */
   ulong       highest_completed_slot;   /* highest slot replay completed, 0 before any */
+
+  /* Valid while the loop has a staged history. */
+  fd_pubkey_t staged_key;
+  ulong       staged_tip;               /* highest peer vote, ULONG_MAX for an empty history */
+  ulong       staged_last_leader_slot;  /* leader floor to install with this history */
 
   /* Publish a vote history snapshot (votor_hist) that the failover tile forwards to the peer */
 
@@ -1382,7 +1384,7 @@ next_window( ulong slot ) {
 /* Combines local and previously adopted leadership restrictions. */
 static ulong
 failover_leader_floor( fd_votor_tile_t const * ctx ) {
-  return failover_max_slot( ctx->last_leader_slot, ctx->adopted_last_leader_slot );
+  return failover_max_slot( ctx->last_leader_slot, ctx->failover_last_leader_slot );
 }
 
 /* The vote-history file gives the first eligible slot.  An adopted
@@ -1392,7 +1394,7 @@ find_next_leader_slot( fd_votor_tile_t const * ctx,
                        ulong                   start_slot ) {
   start_slot = fd_ulong_max( start_slot, ctx->keyswitch_leader_slot );
   start_slot = fd_ulong_max( start_slot, ctx->vote_history_slot );
-  if( FD_UNLIKELY( ctx->failover_enabled && ctx->adopted_last_leader_slot!=ULONG_MAX ) ) {
+  if( FD_UNLIKELY( ctx->failover_enabled && ctx->failover_last_leader_slot!=ULONG_MAX ) ) {
     start_slot = fd_ulong_max( start_slot, next_window( failover_leader_floor( ctx ) ) );
   }
   return fd_multi_epoch_leaders_get_next_slot( ctx->mleaders, start_slot, &ctx->id_key );
@@ -1454,8 +1456,7 @@ failover_adopt_hist( fd_votor_tile_t *   ctx,
     .vote_bound = ULONG_MAX
   };
   fd_votor_hist_t hist[1];
-  int             empty      = req_sz==FD_VOTOR_ADOPT_EMPTY_SZ;
-  int             new_target = !fd_pubkey_eq( &ctx->adopted_key, target );
+  int             empty = req_sz==FD_VOTOR_ADOPT_EMPTY_SZ;
 
   /* Decode the request. */
   if( FD_UNLIKELY( !empty && ( req_sz>FD_VOTOR_HIST_SER_MAX || fd_votor_hist_de( req, req_sz, hist ) ) ) ) {
@@ -1471,7 +1472,7 @@ failover_adopt_hist( fd_votor_tile_t *   ctx,
   }
   result.result = FD_VOTOR_ADOPT_ERR_INVALID;
 
-  /* An empty request only assigns the vote bound to the given slot. */
+  /* An empty history has a vote bound but no votes. */
   if( FD_UNLIKELY( empty ) ) {
     hist->anchor           = 0UL;
     hist->last_leader_slot = ULONG_MAX;
@@ -1502,31 +1503,32 @@ failover_adopt_hist( fd_votor_tile_t *   ctx,
   }
 
   /* Cover the votes made here before adoption.  Stage the resultant
-     bound with the peer's votes so the reply and leader floor agree. */
+     bound with the peer's votes so the reply and leader floor are consistent. */
   fd_votor_hist_t local;
   fd_votor_loop_failover_hist_export( ctx->votor, ULONG_MAX, &local );
   hist->vote_bound = failover_max_slot( hist->vote_bound, failover_window_bound( fd_votor_hist_tip( &local ) ) );
-  ulong conflicts = fd_votor_loop_failover_stage_hist( ctx->votor, hist, new_target );
+  int   staged     = fd_votor_loop_failover_has_staged_hist( ctx->votor );
+  int   new_target = !fd_pubkey_eq( staged ? &ctx->staged_key : &ctx->failover_key, target );
+  ulong conflicts  = fd_votor_loop_failover_stage_hist( ctx->votor, hist, new_target );
   if( FD_UNLIKELY( conflicts==ULONG_MAX ) ) {
     result.result = FD_VOTOR_ADOPT_ERR_CAPACITY;
     FD_LOG_WARNING(( "failover: vote history exceeds the available slot state capacity, retry as consensus prunes old slots" ));
     return result;
   }
   if( FD_UNLIKELY( conflicts ) ) FD_LOG_WARNING(( "adopted vote history disagrees with %lu of our own notar hashes, theirs were the ones sent", conflicts ));
-  if( new_target || !ctx->failover_hist_adopted ) {
-    ctx->pending_leader_slot = new_target ? ULONG_MAX : ctx->adopted_last_leader_slot;
-    ctx->adopted_tip         = ULONG_MAX;
+  if( new_target || !staged ) {
+    ctx->staged_key              = *target;
+    ctx->staged_last_leader_slot = new_target ? ULONG_MAX : ctx->failover_last_leader_slot;
+    ctx->staged_tip              = ULONG_MAX;
   }
-  ctx->failover_hist_adopted = 1;
-  ctx->adopted_key           = *target;
-  ctx->adopted_tip           = failover_max_slot( ctx->adopted_tip, tip );
+  ctx->staged_tip = failover_max_slot( ctx->staged_tip, tip );
 
   result.result     = FD_VOTOR_ADOPT_SUCCESS;
   result.root       = fd_votor_loop_metrics( ctx->votor ).highest_final_slot;
   result.vote_slot  = tip;
-  result.vote_bound = fd_votor_loop_failover_get_vote_bound( ctx->votor );
+  result.vote_bound = fd_votor_loop_failover_get_staged_vote_bound( ctx->votor );
   ulong floor = failover_max_slot( hist->last_leader_slot, result.vote_bound );
-  if( floor!=ULONG_MAX ) ctx->pending_leader_slot = failover_max_slot( ctx->pending_leader_slot, fd_first_slot_in_window( floor ) );
+  if( floor!=ULONG_MAX ) ctx->staged_last_leader_slot = failover_max_slot( ctx->staged_last_leader_slot, fd_first_slot_in_window( floor ) );
   if( FD_UNLIKELY( empty ) )                           FD_LOG_NOTICE(( "failover: adopted an empty vote history, no vote at or below slot %lu", result.vote_bound ));
   else if( FD_LIKELY( result.vote_bound==ULONG_MAX ) ) FD_LOG_NOTICE(( "failover: adopted a vote history through slot %lu, peer anchor %lu", tip, hist->anchor ));
   else                                                 FD_LOG_NOTICE(( "failover: adopted a vote history through slot %lu, peer anchor %lu, no vote at or below slot %lu", tip, hist->anchor, result.vote_bound ));
@@ -1538,28 +1540,29 @@ failover_adopt_hist( fd_votor_tile_t *   ctx,
 static void
 failover_switched( fd_votor_tile_t * ctx ) {
   int operator = !FD_VOLATILE_CONST( ctx->id_keyswitch->failover );
-  int adopted  = ctx->failover_hist_adopted && fd_pubkey_eq( &ctx->adopted_key, &ctx->id_key );
+  int staged   = fd_votor_loop_failover_has_staged_hist( ctx->votor );
+  int adopted  = staged && fd_pubkey_eq( &ctx->staged_key, &ctx->id_key );
   ctx->vote_authority        = ( operator || adopted );
   ctx->installed_by_failover = !operator;
 
   /* the leader slot bounds need updated BOTH during failover and when the operator explicitly runs set-identity */
   if( FD_UNLIKELY( adopted ) ) {
     fd_votor_loop_failover_finish_hist( ctx->votor, 1 );
-    ctx->adopted_last_leader_slot = ctx->pending_leader_slot;
-    ulong tip = failover_max_slot( ctx->adopted_tip, fd_votor_loop_failover_get_vote_bound( ctx->votor ) );
+    ctx->failover_key              = ctx->staged_key;
+    ctx->failover_last_leader_slot = ctx->staged_last_leader_slot;
+    ulong tip = failover_max_slot( ctx->staged_tip, fd_votor_loop_failover_get_vote_bound( ctx->votor ) );
     tip = failover_max_slot( tip, failover_leader_floor( ctx ) );
     if( tip!=ULONG_MAX ) ctx->highest_vote_or_lead_slot = fd_ulong_max( ctx->highest_vote_or_lead_slot, tip );
-  } else if( operator || ctx->failover_hist_adopted ) {
+  } else if( operator || staged ) {
     fd_votor_loop_failover_finish_hist( ctx->votor, 0 );
-    ctx->adopted_last_leader_slot = ULONG_MAX;
+    fd_memset( &ctx->failover_key, 0, sizeof(fd_pubkey_t) );
+    ctx->failover_last_leader_slot = ULONG_MAX;
   }
   if( FD_UNLIKELY( !operator ) ) {
     FD_BASE58_ENCODE_32_BYTES( ctx->id_key.uc, id_key_b58 );
     FD_LOG_NOTICE(( "failover: switched to identity `%s`, this machine %s", id_key_b58, ctx->vote_authority ? "votes as it" : "does not vote as it" ));
   }
-  ctx->failover_hist_adopted = 0;
-  ctx->adopted_tip           = ULONG_MAX;
-  ctx->id_keyswitch->result  = ctx->hist_seq;
+  ctx->id_keyswitch->result = ctx->hist_seq;
 }
 
 /* Tracks the slot replay completed and its root. */
@@ -1623,15 +1626,13 @@ failover_init( fd_votor_tile_t *      ctx,
   }
 
   ctx->failover_epoch           = 0UL;
-  fd_memset( &ctx->adopted_key, 0, sizeof(fd_pubkey_t) );
+  fd_memset( &ctx->failover_key, 0, sizeof(fd_pubkey_t) );
   ctx->installed_by_failover    = 0;
   ctx->vote_authority           = 1;
   ctx->highest_unsent_slot      = ULONG_MAX;
-  ctx->failover_hist_adopted    = 0;
-  ctx->adopted_tip              = ULONG_MAX;
   ctx->hist_was_truncated       = 0;
   ctx->last_leader_slot         = ULONG_MAX;
-  ctx->adopted_last_leader_slot = ULONG_MAX;
+  ctx->failover_last_leader_slot = ULONG_MAX;
   ctx->last_vote_slot           = ULONG_MAX;
   ctx->root_slot                = ULONG_MAX;
   ctx->adopt_req_sz             = 0UL;

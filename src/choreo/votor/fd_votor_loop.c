@@ -35,11 +35,6 @@ struct slot_state_ele {
 
   struct { ulong prev; ulong next; } pending_dlist;
   struct { ulong prev; ulong next; } timeout_dlist;
-
-  int             failover_reserved;      /* distinguishes between entries reserved exclusively for a pending adoption
-                                             versus used for local consensus */
-  uchar           failover_adopted_flags; /* whether the peer voted, notarized, retired the slot / marked the window bad */
-  fd_block_hash_t failover_adopted_notar_hash; /* the exact block the peer voted for */
 };
 typedef struct slot_state_ele slot_state_ele_t;
 
@@ -68,9 +63,32 @@ typedef struct slot_state_ele slot_state_ele_t;
 #define DLIST_NEXT  timeout_dlist.next
 #include "../../util/tmpl/fd_dlist.c"
 
+struct staged_slot {
+  ulong slot;
+  ulong next;
+
+  int             voted; /* zero for an anchor timer reservation */
+  int             voted_notar;
+  fd_block_hash_t voted_notar_hash;
+  int             bad_window;
+  int             retired;
+};
+typedef struct staged_slot staged_slot_t;
+
+#define MAP_NAME               staged_slot_map
+#define MAP_ELE_T              staged_slot_t
+#define MAP_KEY                slot
+#define MAP_KEY_T              ulong
+#define MAP_KEY_EQ(k0,k1)      ((*(k0))==(*(k1)))
+#define MAP_KEY_HASH(key,seed) (fd_ulong_hash((*(key))^(seed)))
+#define MAP_NEXT               next
+#include "../../util/tmpl/fd_map_chain.c"
+
 struct slot_states {
-  slot_state_ele_t * pool;
-  slot_state_map_t * map;
+  slot_state_ele_t  * pool;
+  slot_state_map_t  * map;
+  staged_slot_t     * staged_pool;
+  staged_slot_map_t * staged_map;
 };
 typedef struct slot_states slot_states_t;
 
@@ -104,10 +122,12 @@ struct __attribute__((aligned(128UL))) fd_votor_loop {
   fd_bls_sign_fn bls_sign_fn;
   void *         bls_sign_ctx;
 
-  ulong          failover_vote_bound;         /* we currently cast no vote at or below this slot, ULONG_MAX when none */
-  ulong          failover_pending_vote_bound; /* upcoming vote bound for the staged history that will be adopted */
-  ulong          failover_pending_anchor;     /* peer anchor to apply on install, ULONG_MAX when none */
-  int            failover_skip_timeouts_enabled; /* stays set when the last timeout fires */
+  ulong failover_vote_bound;            /* no vote at or below this slot, ULONG_MAX when none */
+  int   failover_skip_timeouts_enabled; /* stays set when the last timeout fires */
+  int   failover_has_staged_hist;       /* includes empty histories */
+
+  ulong staged_highest_final_slot;
+  ulong staged_failover_vote_bound;
 
   epoch_bls_key_t prev_epoch;
   epoch_bls_key_t curr_epoch;
@@ -123,32 +143,29 @@ struct __attribute__((aligned(128UL))) fd_votor_loop {
   } scratch;
 };
 
-/* Allocate a slot specifically for adoption when one does not already exist. */
-static slot_state_ele_t *
-reserve_slot( fd_votor_loop_t * self,
-              ulong             slot ) {
-  slot_state_ele_t * ele = slot_state_map_ele_query( self->slot_states->map, &slot, NULL, self->slot_states->pool );
-  if( FD_LIKELY( ele ) ) return ele;
-
-  FD_TEST( slot_state_pool_free( self->slot_states->pool ) );
-
-  ele = slot_state_pool_ele_acquire( self->slot_states->pool );
-  fd_memset( ele, 0, sizeof(slot_state_ele_t) );
-  ele->slot              = slot;
-  ele->timeout           = LONG_MAX;
-  ele->failover_reserved = 1;
-  slot_state_map_ele_insert( self->slot_states->map, ele, self->slot_states->pool );
-  return ele;
+static inline ulong
+acquire_slot( slot_states_t * slots ) {
+  FD_TEST( slot_state_pool_free( slots->pool ) );
+  return slot_state_pool_idx_acquire( slots->pool );
 }
 
-/* Once local consensus uses a reserved slot, clear the reserved flag to discard the peer's
-   history, which must leave the slot in place. */
-static inline slot_state_ele_t *
+static slot_state_ele_t *
 state_mut( fd_votor_loop_t * self,
            ulong             slot ) {
-  slot_state_ele_t * state = reserve_slot( self, slot );
-  state->failover_reserved = 0;
-  return state;
+  slot_states_t    * slots = self->slot_states;
+  slot_state_ele_t * ele   = slot_state_map_ele_query( slots->map, &slot, NULL, slots->pool );
+  if( FD_LIKELY( ele ) ) return ele;
+
+  /* Replay can reach a slot already reserved by the peer. */
+  ulong idx = ULONG_MAX;
+  if( FD_UNLIKELY( self->failover_has_staged_hist ) ) {
+    idx = staged_slot_map_idx_query_const( slots->staged_map, &slot, ULONG_MAX, slots->staged_pool );
+  }
+  if( idx==ULONG_MAX ) idx = acquire_slot( slots );
+  ele = &slots->pool[ idx ];
+  *ele = (slot_state_ele_t){ .slot=slot, .timeout=LONG_MAX };
+  slot_state_map_idx_insert( slots->map, idx, slots->pool );
+  return ele;
 }
 
 static void
@@ -236,7 +253,7 @@ fd_votor_loop_align( void ) {
 
 /* Reserve slot_max entries for local replay while a peer history is
    staged.  An adoption can consume entries that replay would subsequently
-   need.  Only the slot table and its sorting scratch need both sets. */
+   need.  Each slot needs one index even if both maps contain it. */
 #define SLOT_STATE_MAX(slot_max) (2UL*(slot_max))
 
 ulong
@@ -257,11 +274,15 @@ fd_votor_loop_footprint( ulong slot_max ) {
     FD_LAYOUT_APPEND(
     FD_LAYOUT_APPEND(
     FD_LAYOUT_APPEND(
+    FD_LAYOUT_APPEND(
+    FD_LAYOUT_APPEND(
     FD_LAYOUT_INIT,
       alignof(fd_votor_loop_t), sizeof(fd_votor_loop_t)                             ),
       alignof(slot_states_t),   sizeof(slot_states_t)                               ),
       slot_state_pool_align(),  slot_state_pool_footprint( slot_state_max )         ),
       slot_state_map_align(),   slot_state_map_footprint ( slot_state_chain_cnt )   ),
+      alignof(staged_slot_t),   sizeof(staged_slot_t)*slot_state_max               ),
+      staged_slot_map_align(),  staged_slot_map_footprint( slot_state_chain_cnt )  ),
       pending_dlist_align(),    pending_dlist_footprint()                           ),
       timeout_dlist_align(),    timeout_dlist_footprint()*FD_VOTOR_SLOTS_PER_WINDOW ),
       vote_events_align(),      vote_events_footprint( events_max )                 ),
@@ -300,6 +321,8 @@ fd_votor_loop_new( void * mem,
   void *            slot_states      = FD_SCRATCH_ALLOC_APPEND( l, alignof(slot_states_t),   sizeof(slot_states_t)                               );
   void *            slot_state_pool  = FD_SCRATCH_ALLOC_APPEND( l, slot_state_pool_align(),  slot_state_pool_footprint( slot_state_max )         );
   void *            slot_state_map   = FD_SCRATCH_ALLOC_APPEND( l, slot_state_map_align(),   slot_state_map_footprint ( slot_state_chain_cnt )   );
+  void *            staged_pool      = FD_SCRATCH_ALLOC_APPEND( l, alignof(staged_slot_t),   sizeof(staged_slot_t)*slot_state_max               );
+  void *            staged_map       = FD_SCRATCH_ALLOC_APPEND( l, staged_slot_map_align(),  staged_slot_map_footprint( slot_state_chain_cnt )  );
   void *            pending_dlist    = FD_SCRATCH_ALLOC_APPEND( l, pending_dlist_align(),    pending_dlist_footprint()                           );
   uchar *           timeout_dlist    = FD_SCRATCH_ALLOC_APPEND( l, timeout_dlist_align(),    timeout_dlist_footprint()*FD_VOTOR_SLOTS_PER_WINDOW );
   void *            vote_events      = FD_SCRATCH_ALLOC_APPEND( l, vote_events_align(),      vote_events_footprint( events_max )                 );
@@ -315,9 +338,14 @@ fd_votor_loop_new( void * mem,
   votor->ns_per_slot             = 0L;
   votor->bls_sign_fn             = NULL;
   votor->bls_sign_ctx            = NULL;
-  votor->slot_states             = (slot_states_t *)slot_states;
-  votor->slot_states->pool       = slot_state_pool_join( slot_state_pool_new( slot_state_pool, slot_state_max            ) );
-  votor->slot_states->map        = slot_state_map_join ( slot_state_map_new ( slot_state_map,  slot_state_chain_cnt, seed ) );
+
+  votor->slot_states              = (slot_states_t *)slot_states;
+  votor->slot_states->pool        = slot_state_pool_join( slot_state_pool_new( slot_state_pool, slot_state_max             ) );
+  votor->slot_states->map         = slot_state_map_join ( slot_state_map_new ( slot_state_map,  slot_state_chain_cnt, seed ) );
+
+  votor->slot_states->staged_pool = (staged_slot_t *)staged_pool;
+  votor->slot_states->staged_map  = staged_slot_map_join( staged_slot_map_new( staged_map,      slot_state_chain_cnt, seed ) );
+
   votor->highest_final_slot      = ULONG_MAX;
   votor->highest_final_ts        = 0L;
   votor->catchup_vote_slot       = 0UL;
@@ -325,7 +353,6 @@ fd_votor_loop_new( void * mem,
   votor->curr_epoch              = (epoch_bls_key_t){ .start_slot = ULONG_MAX, .rank = USHORT_MAX };
   votor->next_epoch              = (epoch_bls_key_t){ .start_slot = ULONG_MAX, .rank = USHORT_MAX };
   votor->failover_vote_bound     = ULONG_MAX;
-  votor->failover_pending_anchor = ULONG_MAX;
   votor->vote_events             = vote_events_join( vote_events_new( vote_events, events_max ) );
   votor->pending_dlist           = pending_dlist_join( pending_dlist_new( pending_dlist ) );
   for( ulong k=0UL; k<FD_VOTOR_SLOTS_PER_WINDOW; k++ ) votor->timeout_dlist[ k ] = timeout_dlist_join( timeout_dlist_new( timeout_dlist+k*timeout_dlist_footprint() ) );
@@ -580,13 +607,19 @@ check_pending_blocks( fd_votor_loop_t * self,
 
 static void
 prune( fd_votor_loop_t * self ) {
+  slot_states_t * slots = self->slot_states;
   ulong first_unpruned = first_unpruned_slot( self );
   for( ulong slot=self->root; slot<first_unpruned; slot++ ) {
-    slot_state_ele_t * ele = slot_state_map_ele_remove( self->slot_states->map, &slot, NULL, self->slot_states->pool );
+    slot_state_ele_t * ele = slot_state_map_ele_remove( slots->map, &slot, NULL, slots->pool );
+    /* prune corresponding staged slots  */
+    if( FD_UNLIKELY( self->failover_has_staged_hist ) ) {
+      ulong idx = staged_slot_map_idx_remove( slots->staged_map, &slot, ULONG_MAX, slots->staged_pool );
+      if( !ele && idx!=ULONG_MAX ) slot_state_pool_idx_release( slots->pool, idx );
+    }
     if( FD_LIKELY( ele ) ) {
-      if( FD_UNLIKELY( ele->pending_block     ) ) pending_dlist_ele_remove( self->pending_dlist, ele, self->slot_states->pool );
-      if( FD_LIKELY  ( ele->timeout!=LONG_MAX ) ) timeout_dlist_ele_remove( self->timeout_dlist[ slot%FD_VOTOR_SLOTS_PER_WINDOW ], ele, self->slot_states->pool );
-      slot_state_pool_ele_release( self->slot_states->pool, ele );
+      if( FD_UNLIKELY( ele->pending_block     ) ) pending_dlist_ele_remove( self->pending_dlist, ele, slots->pool );
+      if( FD_LIKELY  ( ele->timeout!=LONG_MAX ) ) timeout_dlist_ele_remove( self->timeout_dlist[ slot%FD_VOTOR_SLOTS_PER_WINDOW ], ele, slots->pool );
+      slot_state_pool_ele_release( slots->pool, ele );
     }
   }
   self->root = first_unpruned;
@@ -863,25 +896,32 @@ advance_root( fd_votor_loop_t * self,
   prune( self );
 
   /* The last live timer may expire while the history is staged.  Once
-    timers are enabled, start them again at a newer anchor, even if every
-    previous timer expired. */
+     timers are enabled, start them again at a newer anchor, even if every
+     previous timer expired. */
   if( self->failover_skip_timeouts_enabled ) {
     set_timeouts( self, fd_first_slot_in_window( slot ) );
   }
 }
 
 /* Conditionally get/set the correct corresponding vote bounds during adoptions. */
+static inline ulong
+raise_vote_bound( ulong bound, ulong other ) {
+  if( other==ULONG_MAX ) return bound;
+  return bound==ULONG_MAX ? other : fd_ulong_max( bound, other );
+}
 
 void
 fd_votor_loop_failover_set_vote_bound( fd_votor_loop_t * self,
                                        ulong             bound ) {
-  ulong * current = self->failover_pending_anchor==ULONG_MAX ? &self->failover_vote_bound : &self->failover_pending_vote_bound;
-  *current = *current==ULONG_MAX ? bound : fd_ulong_max( *current, bound );
+  self->failover_vote_bound = raise_vote_bound( self->failover_vote_bound, bound );
 }
 
+ulong fd_votor_loop_failover_get_vote_bound( fd_votor_loop_t const * self )  { return self->failover_vote_bound; }
+int   fd_votor_loop_failover_has_staged_hist( fd_votor_loop_t const * self ) { return self->failover_has_staged_hist; }
+
 ulong
-fd_votor_loop_failover_get_vote_bound( fd_votor_loop_t const * self ) {
-  return self->failover_pending_anchor==ULONG_MAX ? self->failover_vote_bound : self->failover_pending_vote_bound;
+fd_votor_loop_failover_get_staged_vote_bound( fd_votor_loop_t const * self ) {
+  return self->failover_has_staged_hist ? self->staged_failover_vote_bound : ULONG_MAX;
 }
 
 int
@@ -934,12 +974,27 @@ fd_votor_loop_failover_hist_export( fd_votor_loop_t * self,
   return truncated;
 }
 
-/* A retry retains the same target's votes from keep_from on.  Recount
-   timer-only reservations against the new anchor window. */
+static staged_slot_t *
+stage_slot( slot_states_t * slots,
+            ulong           slot ) {
+  staged_slot_t * staged = staged_slot_map_ele_query( slots->staged_map, &slot, NULL, slots->staged_pool );
+  if( staged ) return staged;
+
+  /* check for preexisting live non-staged slot */
+  ulong idx = slot_state_map_idx_query_const( slots->map, &slot, ULONG_MAX, slots->pool );
+  if( idx==ULONG_MAX ) idx = acquire_slot( slots );
+  staged = &slots->staged_pool[ idx ];
+  *staged = (staged_slot_t){ .slot=slot };
+  staged_slot_map_idx_insert( slots->staged_map, idx, slots->staged_pool );
+  return staged;
+}
+
+/* On retry keep this target's votes at or above keep_from.  Rebuild
+   timer reservations for the new anchor even when the target is unchanged. */
 static int
-is_reclaimable( slot_state_ele_t const * state,
-                ulong                    keep_from ) {
-  return state->failover_reserved && ( !state->failover_adopted_flags || state->slot<keep_from );
+keep_staged_slot( staged_slot_t const * staged,
+                  ulong                 keep_from ) {
+  return staged->voted && staged->slot>=keep_from;
 }
 
 /* Perform the actual per-slot merge or clean-up for staged slots */
@@ -947,33 +1002,31 @@ static void
 finish_staged_slots( fd_votor_loop_t * self,
                      ulong             keep_from,
                      int               install ) {
-  if( self->failover_pending_anchor==ULONG_MAX ) return;
-  slot_state_map_t * map  = self->slot_states->map;
-  slot_state_ele_t * pool = self->slot_states->pool;
-  for( slot_state_map_iter_t iter = slot_state_map_iter_init( map, pool );
-       !slot_state_map_iter_done( iter, map, pool ); ) {
-    slot_state_ele_t * state = slot_state_map_iter_ele( iter, map, pool );
-    iter = slot_state_map_iter_next( iter, map, pool ); /* clearing state can free it */
-    uchar flags = state->failover_adopted_flags;
-    if( !flags || !install ) {
-      if( is_reclaimable( state, keep_from ) ) {
-        slot_state_map_ele_remove( map, &state->slot, NULL, pool );
-        slot_state_pool_ele_release( pool, state );
-      } else if( flags && state->slot<keep_from ) state->failover_adopted_flags = 0U;
-      continue;
+  if( !self->failover_has_staged_hist ) return;
+  slot_states_t *     slots = self->slot_states;
+  staged_slot_map_t * map   = slots->staged_map;
+  staged_slot_t *     pool  = slots->staged_pool;
+  for( staged_slot_map_iter_t iter = staged_slot_map_iter_init( map, pool );
+       !staged_slot_map_iter_done( iter, map, pool ); ) {
+    staged_slot_t const * staged = staged_slot_map_iter_ele_const( iter, map, pool );
+    iter = staged_slot_map_iter_next( iter, map, pool );
+    if( keep_staged_slot( staged, keep_from ) ) continue;
+
+    if( install && staged->voted ) {
+      slot_state_ele_t * state = state_mut( self, staged->slot );
+      if( state->pending_block ) pending_dlist_ele_remove( self->pending_dlist, state, slots->pool );
+      state->pending_block = 0;
+      state->voted         = 1;
+      state->bad_window   |= staged->bad_window;
+      state->retired      |= staged->retired;
+      if( staged->voted_notar ) {
+        state->voted_notar      = 1;
+        state->voted_notar_hash = staged->voted_notar_hash;
+      }
     }
-
-    if( state->pending_block ) pending_dlist_ele_remove( self->pending_dlist, state, pool );
-    state->failover_adopted_flags = 0U;
-    state->failover_reserved      = 0;
-
-    state->pending_block = 0;
-    state->voted         = 1;
-    state->bad_window   |= !!( flags & FD_VOTOR_HIST_FLAG_BAD_WINDOW );
-    state->retired      |= !!( flags & FD_VOTOR_HIST_FLAG_RETIRED );
-    if( flags & FD_VOTOR_HIST_FLAG_VOTED_NOTAR ) {
-      state->voted_notar      = 1;
-      state->voted_notar_hash = state->failover_adopted_notar_hash;
+    ulong idx = staged_slot_map_idx_remove( map, &staged->slot, ULONG_MAX, pool );
+    if( !slot_state_map_ele_query_const( slots->map, &staged->slot, NULL, slots->pool ) ) {
+      slot_state_pool_idx_release( slots->pool, idx );
     }
   }
 }
@@ -981,11 +1034,11 @@ finish_staged_slots( fd_votor_loop_t * self,
 void
 fd_votor_loop_failover_finish_hist( fd_votor_loop_t * self,
                                     int               install ) {
-  if( install && self->failover_pending_anchor==ULONG_MAX ) return;
-  self->failover_vote_bound = install ? self->failover_pending_vote_bound : ULONG_MAX;
-  if( install ) advance_root( self, self->failover_pending_anchor );
+  if( install && !self->failover_has_staged_hist ) return;
+  self->failover_vote_bound = install ? self->staged_failover_vote_bound : ULONG_MAX;
+  if( install ) advance_root( self, self->staged_highest_final_slot );
   finish_staged_slots( self, ULONG_MAX, install );
-  self->failover_pending_anchor = ULONG_MAX;
+  self->failover_has_staged_hist = 0;
 }
 
 /* Determines how much additional capacity an adoption requires. */
@@ -993,65 +1046,73 @@ static int
 needs_new_slot( slot_states_t const * slots,
                 ulong                 slot,
                 ulong                 keep_from ) {
-  slot_state_ele_t const * state = slot_state_map_ele_query_const( slots->map, &slot, NULL, slots->pool );
-  return !state || is_reclaimable( state, keep_from );
+  if( slot_state_map_ele_query_const( slots->map, &slot, NULL, slots->pool ) ) return 0;
+  staged_slot_t const * staged = staged_slot_map_ele_query_const( slots->staged_map, &slot, NULL, slots->staged_pool );
+  return !staged || !keep_staged_slot( staged, keep_from );
 }
 
 ulong
 fd_votor_loop_failover_stage_hist( fd_votor_loop_t *       self,
                                    fd_votor_hist_t const * hist,
                                    int                     replace ) {
-  slot_state_map_t * map       = self->slot_states->map;
-  slot_state_ele_t * pool      = self->slot_states->pool;
-  ulong              anchor    = ( replace || self->failover_pending_anchor==ULONG_MAX ) ? hist->anchor : fd_ulong_max( self->failover_pending_anchor, hist->anchor );
-  ulong              first     = fd_votor_hist_first_slot( fd_ulong_max( self->highest_final_slot, anchor ) );
-  ulong              keep_from = replace ? ULONG_MAX : first;
-  ulong              window    = anchor>self->highest_final_slot ? fd_first_slot_in_window( anchor ) : ULONG_MAX;
+  slot_states_t * slots = self->slot_states;
+  int   retry     = !replace && self->failover_has_staged_hist;
+  ulong anchor    = retry ? fd_ulong_max( self->staged_highest_final_slot, hist->anchor ) : hist->anchor;
+  ulong first     = fd_votor_hist_first_slot( fd_ulong_max( self->highest_final_slot, anchor ) );
+  ulong keep_from = retry ? first : ULONG_MAX;
+  ulong window    = anchor>self->highest_final_slot ? fd_first_slot_in_window( anchor ) : ULONG_MAX;
   if( window==fd_first_slot_in_window( ULONG_MAX ) ) window = ULONG_MAX;
 
   /* A retry can reuse its own reservations even when replay has begun
      using the local reserve.  Only new entries must fit outside it. */
-  ulong available = fd_ulong_sat_sub( slot_state_pool_free( pool ), self->slot_max );
-  if( self->failover_pending_anchor!=ULONG_MAX ) {
-    for( slot_state_map_iter_t iter = slot_state_map_iter_init( map, pool );
-         !slot_state_map_iter_done( iter, map, pool );
-         iter = slot_state_map_iter_next( iter, map, pool ) ) {
-      slot_state_ele_t const * state = slot_state_map_iter_ele_const( iter, map, pool );
-      if( is_reclaimable( state, keep_from ) ) available++;
+  ulong available = fd_ulong_sat_sub( slot_state_pool_free( slots->pool ), self->slot_max );
+  if( self->failover_has_staged_hist ) {
+    staged_slot_map_t * map  = slots->staged_map;
+    staged_slot_t *     pool = slots->staged_pool;
+    for( staged_slot_map_iter_t iter = staged_slot_map_iter_init( map, pool );
+         !staged_slot_map_iter_done( iter, map, pool );
+         iter = staged_slot_map_iter_next( iter, map, pool ) ) {
+      staged_slot_t const * staged = staged_slot_map_iter_ele_const( iter, map, pool );
+      if( !keep_staged_slot( staged, keep_from ) &&
+          !slot_state_map_ele_query_const( slots->map, &staged->slot, NULL, slots->pool ) ) available++;
     }
   }
   ulong needed = 0UL;
   for( ulong i=0UL; i<hist->rec_cnt; i++ ) {
     ulong slot = hist->rec[ i ].slot;
     if( slot<first || fd_first_slot_in_window( slot )==window ) continue;
-    needed += (ulong)needs_new_slot( self->slot_states, slot, keep_from );
+    needed += (ulong)needs_new_slot( slots, slot, keep_from );
   }
   if( window!=ULONG_MAX ) {
-    for( ulong i=0UL; i<FD_VOTOR_SLOTS_PER_WINDOW; i++ ) needed += (ulong)needs_new_slot( self->slot_states, window+i, keep_from );
+    for( ulong i=0UL; i<FD_VOTOR_SLOTS_PER_WINDOW; i++ ) needed += (ulong)needs_new_slot( slots, window+i, keep_from );
   }
   if( FD_UNLIKELY( needed>available ) ) return ULONG_MAX;
 
   finish_staged_slots( self, keep_from, 0 );
-  self->failover_pending_vote_bound = replace ? ULONG_MAX : fd_votor_loop_failover_get_vote_bound( self );
-  self->failover_pending_anchor     = anchor;
+  ulong bound = retry ? self->staged_failover_vote_bound : self->failover_vote_bound;
+  self->staged_failover_vote_bound = replace ? hist->vote_bound : raise_vote_bound( bound, hist->vote_bound );
+  self->staged_highest_final_slot  = anchor;
+  self->failover_has_staged_hist   = 1;
   if( window!=ULONG_MAX ) {
-    for( ulong i=0UL; i<FD_VOTOR_SLOTS_PER_WINDOW; i++ ) reserve_slot( self, window+i );
+    for( ulong i=0UL; i<FD_VOTOR_SLOTS_PER_WINDOW; i++ ) stage_slot( slots, window+i );
   }
 
-  /* Take the exporter's vote bound as well. */
-  if( FD_UNLIKELY( hist->vote_bound!=ULONG_MAX ) ) fd_votor_loop_failover_set_vote_bound( self, hist->vote_bound );
   ulong conflicts = 0UL;
   for( ulong i=0UL; i<hist->rec_cnt; i++ ) {
     fd_votor_hist_rec_t const * rec = &hist->rec[ i ];
     if( FD_UNLIKELY( rec->slot<first ) ) continue;
-    slot_state_ele_t * state = reserve_slot( self, rec->slot );
+    staged_slot_t * staged = stage_slot( slots, rec->slot );
+    staged->voted       = 1;
+    staged->bad_window |= !!( rec->flags & FD_VOTOR_HIST_FLAG_BAD_WINDOW );
+    staged->retired    |= !!( rec->flags & FD_VOTOR_HIST_FLAG_RETIRED );
     if( rec->flags & FD_VOTOR_HIST_FLAG_VOTED_NOTAR ) {
-      int has_notar = !!( state->failover_adopted_flags & FD_VOTOR_HIST_FLAG_VOTED_NOTAR );
-      fd_block_hash_t const * hash = has_notar ? &state->failover_adopted_notar_hash : &state->voted_notar_hash;
-      if( FD_UNLIKELY( ( has_notar || state->voted_notar ) && !fd_memeq( hash, &rec->notar_hash, sizeof(*hash) ) ) ) conflicts++;
-      state->failover_adopted_notar_hash = rec->notar_hash;
+      slot_state_ele_t const * state = slot_state_map_ele_query_const( slots->map, &rec->slot, NULL, slots->pool );
+      fd_block_hash_t const * hash = staged->voted_notar ? &staged->voted_notar_hash :
+                                     state && state->voted_notar ? &state->voted_notar_hash : NULL;
+      if( FD_UNLIKELY( hash && !fd_memeq( hash, &rec->notar_hash, sizeof(*hash) ) ) ) conflicts++;
+      staged->voted_notar      = 1;
+      staged->voted_notar_hash = rec->notar_hash;
     }
-    state->failover_adopted_flags |= rec->flags;
   }
   return conflicts;
 }

@@ -317,9 +317,44 @@ test_replay_during_adoption( void ) {
   }
 }
 
+/* A local and a peer notar vote can disagree on the same slot.  A
+   retry compares against the peer vote, while export sees the local one. */
+static void
+test_staged_votes( void ) {
+  for( int install=0; install<=1; install++ ) {
+    fd_votor_loop_t * votor = setup_votor( scratch_a, 0L );
+    fd_block_id_t root = genesis_block_id();
+    fd_vote_t local = send_block_and_expect_notar( votor, 1UL, &root );
+    uint flags = FD_VOTOR_HIST_FLAG_VOTED | FD_VOTOR_HIST_FLAG_VOTED_NOTAR;
+    fd_votor_hist_t peer = { .vote_bound=3UL, .last_leader_slot=ULONG_MAX, .rec_cnt=1UL };
+    peer.rec[0].slot  = 1UL;
+    peer.rec[0].flags = (uchar)( flags | FD_VOTOR_HIST_FLAG_BAD_WINDOW | FD_VOTOR_HIST_FLAG_RETIRED );
+    random_hash( &peer.rec[0].notar_hash );
+    FD_TEST( fd_votor_loop_failover_stage_hist( votor, &peer, 1 )==1UL );
+    FD_TEST( !fd_votor_loop_failover_stage_hist( votor, &peer, 0 ) );
+    FD_TEST( fd_votor_loop_failover_has_staged_hist( votor ) );
+
+    fd_votor_loop_failover_set_vote_bound( votor, 7UL );
+    FD_TEST( fd_votor_loop_failover_get_vote_bound( votor )==7UL );
+    FD_TEST( fd_votor_loop_failover_get_staged_vote_bound( votor )==3UL );
+    fd_votor_hist_t exported;
+    FD_TEST( !fd_votor_loop_failover_hist_export( votor, ULONG_MAX, &exported ) );
+    expect_rec( &exported, 1UL, 1UL, flags, &local.notar.block_hash );
+
+    fd_votor_loop_failover_finish_hist( votor, install );
+    FD_TEST( !fd_votor_loop_failover_has_staged_hist( votor ) );
+    FD_TEST( fd_votor_loop_failover_get_staged_vote_bound( votor )==ULONG_MAX );
+    FD_TEST( !fd_votor_loop_failover_hist_export( votor, ULONG_MAX, &exported ) );
+    FD_TEST( exported.vote_bound==(install ? 3UL : ULONG_MAX) );
+    if( install ) expect_rec( &exported, 1UL, 1UL, peer.rec[0].flags, &peer.rec[0].notar_hash );
+    else          expect_rec( &exported, 1UL, 1UL, flags, &local.notar.block_hash );
+    teardown_votor( votor );
+  }
+}
+
 /* Keep the old votes until the replacement history fits. */
 static void
-test_replace_pending_history( void ) {
+test_replace_staged_history( void ) {
   fd_votor_loop_t * votor = setup_votor( scratch_a, 0L );
   fd_votor_hist_t hist = { .anchor=0UL, .last_leader_slot=ULONG_MAX, .vote_bound=5UL, .rec_cnt=TEST_SLOT_MAX-1UL };
   for( ulong i=0UL; i<hist.rec_cnt; i++ )
@@ -327,28 +362,36 @@ test_replace_pending_history( void ) {
   FD_TEST( !fd_votor_loop_failover_stage_hist( votor, &hist, 0 ) );
   FD_TEST( slot_state_pool_used( votor->slot_states->pool )==TEST_SLOT_MAX );
 
+  slot_states_t * slots = votor->slot_states;
+  ulong slot = 16UL;
+  FD_TEST( !slot_state_map_ele_query_const( slots->map, &slot, NULL, slots->pool ) );
+  FD_TEST( staged_slot_map_ele_query_const( slots->staged_map, &slot, NULL, slots->staged_pool ) );
+
   /* Replay still needs slot 16 after we replace the peer's votes. */
   fd_block_info_t block = { .parent={ .slot=14UL } };
   fd_votor_loop_process_replay( votor, 16UL, &block );
   for( ulong i=0UL; i<hist.rec_cnt; i++ ) hist.rec[ i ].slot = 32UL+i;
   hist.vote_bound = 3UL;
   FD_TEST( fd_votor_loop_failover_stage_hist( votor, &hist, 1 )==ULONG_MAX );
-  FD_TEST( fd_votor_loop_failover_get_vote_bound( votor )==5UL );
-  ulong slot = 16UL;
-  slot_state_ele_t const * shared = slot_state_map_ele_query_const( votor->slot_states->map, &slot, NULL, votor->slot_states->pool );
-  FD_TEST( shared && !shared->failover_reserved && shared->failover_adopted_flags && shared->pending_block );
+  FD_TEST( fd_votor_loop_failover_get_vote_bound( votor )==ULONG_MAX );
+  FD_TEST( fd_votor_loop_failover_get_staged_vote_bound( votor )==5UL );
+  slot_state_ele_t const * local = slot_state_map_ele_query_const( slots->map, &slot, NULL, slots->pool );
+  staged_slot_t const * staged = staged_slot_map_ele_query_const( slots->staged_map, &slot, NULL, slots->staged_pool );
+  FD_TEST( local && local->pending_block && !local->voted && staged && staged->voted );
+  FD_TEST( slot_state_pool_used( slots->pool )==TEST_SLOT_MAX );
 
   hist.rec_cnt--;
   FD_TEST( !fd_votor_loop_failover_stage_hist( votor, &hist, 1 ) );
-  FD_TEST( fd_votor_loop_failover_get_vote_bound( votor )==3UL );
-  FD_TEST( !shared->failover_adopted_flags && shared->pending_block );
+  FD_TEST( fd_votor_loop_failover_get_staged_vote_bound( votor )==3UL );
+  FD_TEST( !staged_slot_map_ele_query_const( slots->staged_map, &slot, NULL, slots->staged_pool ) );
+  FD_TEST( local->pending_block );
   fd_votor_loop_failover_finish_hist( votor, 1 );
   FD_TEST( !has_voted( votor, 16UL ) && has_voted( votor, 32UL ) );
   teardown_votor( votor );
 }
 
 static void
-test_pending_anchor( void ) {
+test_staged_anchor( void ) {
   fd_votor_loop_t * votor = setup_votor( scratch_a, 0L );
   fd_votor_loop_arm_skip_timeouts( votor, 0L );
   long deadline = fd_votor_loop_next_skip_timeout( votor );
@@ -497,8 +540,9 @@ main( int     argc,
   test_adopt_capacity();
   test_adopt_equal_anchor_prunes();
   test_replay_during_adoption();
-  test_replace_pending_history();
-  test_pending_anchor();
+  test_staged_votes();
+  test_replace_staged_history();
+  test_staged_anchor();
   test_adopt_final();
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

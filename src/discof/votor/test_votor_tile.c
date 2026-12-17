@@ -1916,10 +1916,9 @@ hist_setup( fd_votor_tile_t * ctx ) {
   ctx->hist_out_idx             = ULONG_MAX;
   ctx->failov_out_idx           = ULONG_MAX;
   ctx->last_leader_slot         = ULONG_MAX;
-  ctx->adopted_last_leader_slot = ULONG_MAX;
+  ctx->failover_last_leader_slot = ULONG_MAX;
   ctx->last_vote_slot           = ULONG_MAX;
   ctx->highest_unsent_slot      = ULONG_MAX;
-  ctx->adopted_tip              = ULONG_MAX;
   ctx->root_slot                = ULONG_MAX;
 
   ctx->pool  = test_pool( epoch_info, 0UL );
@@ -2994,21 +2993,22 @@ test_history_raises_the_leader_floor( void ) {
   FD_TEST( !fd_votor_hist_ser( &hist, req, sizeof(req), &req_sz ) );
   fd_votor_adopt_result_t result = failover_adopt_hist( &ctx, &ctx.id_key, req, req_sz );
   FD_TEST( result.result==FD_VOTOR_ADOPT_SUCCESS && result.vote_slot==1UL && result.vote_bound==17UL );
-  FD_TEST( fd_votor_loop_failover_get_vote_bound( ctx.votor )==17UL );
-  FD_TEST( ctx.pending_leader_slot==fd_first_slot_in_window( 17UL ) && failover_leader_floor( &ctx )==ULONG_MAX );
+  FD_TEST( fd_votor_loop_failover_get_vote_bound( ctx.votor )==ULONG_MAX );
+  FD_TEST( fd_votor_loop_failover_get_staged_vote_bound( ctx.votor )==17UL );
+  FD_TEST( ctx.staged_last_leader_slot==fd_first_slot_in_window( 17UL ) && failover_leader_floor( &ctx )==ULONG_MAX );
 
   hist.last_leader_slot = 4UL;
   hist.vote_bound       = 6UL;
   FD_TEST( !fd_votor_hist_ser( &hist, req, sizeof(req), &req_sz ) );
   result = failover_adopt_hist( &ctx, &ctx.id_key, req, req_sz );
   FD_TEST( result.result==FD_VOTOR_ADOPT_SUCCESS && result.vote_bound==17UL );
-  FD_TEST( ctx.pending_leader_slot==fd_first_slot_in_window( 17UL ) );
+  FD_TEST( ctx.staged_last_leader_slot==fd_first_slot_in_window( 17UL ) );
 
   uchar empty[ FD_VOTOR_ADOPT_EMPTY_SZ ];
   FD_STORE( ulong, empty, 2UL );
   result = failover_adopt_hist( &ctx, &ctx.id_key, empty, sizeof(empty) );
   FD_TEST( result.result==FD_VOTOR_ADOPT_SUCCESS && result.vote_bound==17UL );
-  FD_TEST( ctx.pending_leader_slot==fd_first_slot_in_window( 17UL ) && ctx.adopted_tip==1UL );
+  FD_TEST( ctx.staged_last_leader_slot==fd_first_slot_in_window( 17UL ) && ctx.staged_tip==1UL );
   failover_switched( &ctx );
   FD_TEST( failover_leader_floor( &ctx )==fd_first_slot_in_window( 17UL ) );
 
@@ -3063,10 +3063,10 @@ test_operator_switch_after_adoption( int install_target ) {
   else                 fd_memset( ctx.id_key.uc, 0x88, sizeof(fd_pubkey_t) );
   ctx.id_keyswitch->failover = 0UL;
   failover_switched( &ctx );
-  FD_TEST( ctx.vote_authority && !ctx.failover_hist_adopted );
+  FD_TEST( ctx.vote_authority && !fd_votor_loop_failover_has_staged_hist( ctx.votor ) );
   FD_TEST( fd_votor_loop_metrics( ctx.votor ).highest_final_slot==(install_target ? 16UL : 0UL) );
   FD_TEST( fd_votor_loop_failover_get_vote_bound( ctx.votor )==(install_target ? 9UL : ULONG_MAX) );
-  FD_TEST( ctx.adopted_last_leader_slot==(install_target ? 8UL : ULONG_MAX) );
+  FD_TEST( ctx.failover_last_leader_slot==(install_target ? 8UL : ULONG_MAX) );
   FD_TEST( ctx.highest_vote_or_lead_slot==(install_target ? 12UL : 0UL) );
   fd_votor_loop_handle_skip_timeout( ctx.votor, 4UL );
   FD_TEST( !fd_votor_loop_poll_vote( ctx.votor, &vote, &reason ) );
@@ -3205,7 +3205,7 @@ operator_switch( int    operator,
 
   memcpy( ctx.id_key.uc, epoch_info->validators[ new_rank ].id_key, sizeof(fd_pubkey_t) );
   failover_switched( &ctx );
-  FD_TEST( ctx.vote_authority==expect_votes && !ctx.failover_hist_adopted );
+  FD_TEST( ctx.vote_authority==expect_votes && !fd_votor_loop_failover_has_staged_hist( ctx.votor ) );
   FD_TEST( ctx.id_keyswitch->result==77UL );
   update_own_rank( &ctx );
   update_own_bls_key( &ctx );
@@ -3251,14 +3251,14 @@ test_switch_runs_the_failover_rule( void ) {
   /* A failover switch back to the key we booted under, as a demotion
      to the junk key, no adoption. */
   fd_votor_loop_failover_set_vote_bound( ctx.votor, 7UL );
-  ctx.adopted_last_leader_slot = 4UL;
+  ctx.failover_last_leader_slot = 4UL;
   memcpy( ctx.id_keyswitch->bytes, ctx.id_key.uc, sizeof(fd_pubkey_t) );
   ctx.id_keyswitch->failover = 1UL;
   fd_keyswitch_state( ctx.id_keyswitch, FD_KEYSWITCH_STATE_SWITCH_PENDING );
   during_housekeeping( &ctx );
   FD_TEST( ctx.id_keyswitch->state==FD_KEYSWITCH_STATE_COMPLETED );
   FD_TEST( !ctx.vote_authority && ctx.id_keyswitch->result==77UL );
-  FD_TEST( fd_votor_loop_failover_get_vote_bound( ctx.votor )==7UL && ctx.adopted_last_leader_slot==4UL );
+  FD_TEST( fd_votor_loop_failover_get_vote_bound( ctx.votor )==7UL && ctx.failover_last_leader_slot==4UL );
 
   /* A promotion with an adopted history. */
   fd_keyswitch_state( ctx.id_keyswitch, FD_KEYSWITCH_STATE_UNLOCKED );
@@ -3368,7 +3368,7 @@ test_adopt_refused_while_voting( void ) {
   after_frag( &ctx, 0UL, 0UL, 901UL, ctx.adopt_req_sz, 0UL, 0UL, stem );
   fd_votor_adopt_result_t const * reply = fd_chunk_to_laddr_const( reply_mem, mcache[0].chunk );
   FD_TEST( seqs[0]==1UL && mcache[0].sig==901UL );
-  FD_TEST( reply->result==FD_VOTOR_ADOPT_ERR_INVALID && !ctx.failover_hist_adopted );
+  FD_TEST( reply->result==FD_VOTOR_ADOPT_ERR_INVALID && !fd_votor_loop_failover_has_staged_hist( ctx.votor ) );
   FD_TEST( fd_votor_loop_failover_get_vote_bound( ctx.votor )==ULONG_MAX );
 
   /* An identity the operator installed that is ranked is refused the
@@ -3379,7 +3379,7 @@ test_adopt_refused_while_voting( void ) {
   after_frag( &ctx, 0UL, 1UL, 904UL, ctx.adopt_req_sz, 0UL, 0UL, stem );
   reply = fd_chunk_to_laddr_const( reply_mem, mcache[1].chunk );
   FD_TEST( seqs[0]==2UL && mcache[1].sig==904UL );
-  FD_TEST( reply->result==FD_VOTOR_ADOPT_ERR_INVALID && !ctx.failover_hist_adopted && ctx.vote_authority );
+  FD_TEST( reply->result==FD_VOTOR_ADOPT_ERR_INVALID && !fd_votor_loop_failover_has_staged_hist( ctx.votor ) && ctx.vote_authority );
   FD_TEST( fd_votor_loop_failover_get_vote_bound( ctx.votor )==ULONG_MAX );
   /* And one is refused while an identity switch is in progress. */
   ctx.vote_authority  = 0;
@@ -3387,7 +3387,7 @@ test_adopt_refused_while_voting( void ) {
   after_frag( &ctx, 0UL, 1UL, 905UL, ctx.adopt_req_sz, 0UL, 0UL, stem );
   reply = fd_chunk_to_laddr_const( reply_mem, mcache[2].chunk );
   FD_TEST( seqs[0]==3UL && mcache[2].sig==905UL );
-  FD_TEST( reply->result==FD_VOTOR_ADOPT_ERR_INVALID && !ctx.failover_hist_adopted );
+  FD_TEST( reply->result==FD_VOTOR_ADOPT_ERR_INVALID && !fd_votor_loop_failover_has_staged_hist( ctx.votor ) );
   ctx.keyswitch_state = FD_KEYSWITCH_STATE_UNLOCKED;
   /* Also while the admin tile's switch request waits for replay to catch
      up, before this tile halted for it. */
@@ -3395,7 +3395,7 @@ test_adopt_refused_while_voting( void ) {
   after_frag( &ctx, 0UL, 1UL, 906UL, ctx.adopt_req_sz, 0UL, 0UL, stem );
   reply = fd_chunk_to_laddr_const( reply_mem, mcache[3].chunk );
   FD_TEST( seqs[0]==4UL && mcache[3].sig==906UL );
-  FD_TEST( reply->result==FD_VOTOR_ADOPT_ERR_INVALID && !ctx.failover_hist_adopted );
+  FD_TEST( reply->result==FD_VOTOR_ADOPT_ERR_INVALID && !fd_votor_loop_failover_has_staged_hist( ctx.votor ) );
   /* And between the switch and its UNHALT, when the operator's key is
      installed with authority that an adoption would take away. */
   ctx.keyswitch_state = FD_KEYSWITCH_STATE_COMPLETED;
@@ -3404,7 +3404,7 @@ test_adopt_refused_while_voting( void ) {
   after_frag( &ctx, 0UL, 1UL, 907UL, ctx.adopt_req_sz, 0UL, 0UL, stem );
   reply = fd_chunk_to_laddr_const( reply_mem, mcache[4].chunk );
   FD_TEST( seqs[0]==5UL && mcache[4].sig==907UL );
-  FD_TEST( reply->result==FD_VOTOR_ADOPT_ERR_INVALID && !ctx.failover_hist_adopted && ctx.vote_authority );
+  FD_TEST( reply->result==FD_VOTOR_ADOPT_ERR_INVALID && !fd_votor_loop_failover_has_staged_hist( ctx.votor ) && ctx.vote_authority );
   ctx.vote_authority  = 0;
   ctx.keyswitch_state = FD_KEYSWITCH_STATE_UNLOCKED;
   fd_keyswitch_state( ctx.id_keyswitch, FD_KEYSWITCH_STATE_UNLOCKED );
@@ -3424,9 +3424,9 @@ test_adopt_refused_while_voting( void ) {
   after_frag( &ctx, 0UL, 1UL, 902UL, ctx.adopt_req_sz, 0UL, 0UL, stem );
   reply = fd_chunk_to_laddr_const( reply_mem, mcache[1].chunk );
   FD_TEST( seqs[0]==2UL && mcache[1].sig==902UL );
-  FD_TEST( reply->result==FD_VOTOR_ADOPT_ERR_CAPACITY && !ctx.failover_hist_adopted );
+  FD_TEST( reply->result==FD_VOTOR_ADOPT_ERR_CAPACITY && !fd_votor_loop_failover_has_staged_hist( ctx.votor ) );
   FD_TEST( !ctx.vote_authority );
-  FD_TEST( ctx.adopted_last_leader_slot==ULONG_MAX );
+  FD_TEST( ctx.failover_last_leader_slot==ULONG_MAX );
   FD_TEST( fd_votor_loop_failover_get_vote_bound( ctx.votor )==ULONG_MAX );
   FD_TEST( fd_votor_loop_metrics( ctx.votor ).highest_final_slot==0UL );
   FD_TEST( fd_votor_loop_metrics( ctx.votor ).slot_state_pool_free==free );
@@ -3437,8 +3437,9 @@ test_adopt_refused_while_voting( void ) {
   after_frag( &ctx, 0UL, 2UL, 903UL, ctx.adopt_req_sz, 0UL, 0UL, stem );
   reply = fd_chunk_to_laddr_const( reply_mem, mcache[2].chunk );
   FD_TEST( seqs[0]==3UL && mcache[2].sig==903UL );
-  FD_TEST( reply->result==FD_VOTOR_ADOPT_SUCCESS && ctx.failover_hist_adopted );
-  FD_TEST( fd_votor_loop_failover_get_vote_bound( ctx.votor )==9UL );
+  FD_TEST( reply->result==FD_VOTOR_ADOPT_SUCCESS && fd_votor_loop_failover_has_staged_hist( ctx.votor ) );
+  FD_TEST( fd_votor_loop_failover_get_vote_bound( ctx.votor )==ULONG_MAX );
+  FD_TEST( fd_votor_loop_failover_get_staged_vote_bound( ctx.votor )==9UL );
 
   /* An old controller request arrives after the new unranked identity
      unhalted. The next operator epoch may already be known on the link. */

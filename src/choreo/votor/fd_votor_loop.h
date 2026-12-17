@@ -135,9 +135,9 @@ fd_votor_loop_poll_vote( fd_votor_loop_t * self,
                          fd_vote_t *       vote,
                          uchar *           reason );
 
-/* fd_votor_loop_failover_set_vote_bound stops us voting at or below
-   bound, which only moves up.  fd_votor_loop_failover_get_vote_bound
-   returns it, ULONG_MAX when none is set. */
+/* These failover accessors always refer to the installed identity.
+   Raising the vote bound prevents voting at or below that slot.
+   ULONG_MAX means there is no bound. */
 
 void
 fd_votor_loop_failover_set_vote_bound( fd_votor_loop_t * self,
@@ -145,6 +145,20 @@ fd_votor_loop_failover_set_vote_bound( fd_votor_loop_t * self,
 
 FD_FN_PURE ulong
 fd_votor_loop_failover_get_vote_bound( fd_votor_loop_t const * self );
+
+/* Failover vote-history state is split across three places, each with
+   live fields for the installed identity and staged_* counterparts for
+   a pending adoption awaiting an identity switch:
+
+   - slot_states is split into live and staged slot states
+   - fd_votor_loop owns highest final slots and vote bounds for both live and staged
+   - fd_votor_tile owns failover keys and leader slots */
+
+FD_FN_PURE int
+fd_votor_loop_failover_has_staged_hist( fd_votor_loop_t const * self );
+
+FD_FN_PURE ulong
+fd_votor_loop_failover_get_staged_vote_bound( fd_votor_loop_t const * self );
 
 /* fd_votor_loop_failover_stage_hist accepts the peer's history and reserves
    the peer's votes and anchor until the identity switch (which happens later).

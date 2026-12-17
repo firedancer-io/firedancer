@@ -1,7 +1,6 @@
 #include "../../disco/keyguard/fd_keyswitch.h"
 #include "fd_adminctl.h"
 
-/* Answer the blocking sign tile preflight inline. */
 static uchar const * authorized_voter;
 
 static void
