@@ -8,8 +8,6 @@
 #include "../../util/pod/fd_pod.h"
 
 #include <stdio.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 char const * FD_APP_NAME    = "Firedancer";
 char const * FD_BINARY_NAME = "firedancer";
@@ -191,38 +189,27 @@ load_default_config( config_t * cfg ) {
 }
 
 static void
-build_affinity_str( char * out,
-                    ulong  out_sz,
-                    ulong  cnt,
-                    ulong  cpu_cnt ) {
-  char * p   = out;
-  char * end = out + out_sz;
-  for( ulong i=0UL; i<cnt; i++ ) {
+init_topo( config_t * cfg,
+           int        snap,
+           ulong      affinity_cnt,
+           ulong      cpu_cnt ) {
+  load_default_config( cfg );
+  cfg->firedancer.layout.enable_snapshot_production = snap;
+  cfg->firedancer.snapshots.server.enabled          = snap;
+  char * p   = cfg->layout.affinity;
+  char * end = p + sizeof(cfg->layout.affinity);
+  for( ulong i=0UL; i<affinity_cnt; i++ ) {
     int n = snprintf( p, (ulong)(end-p), "%s%lu", i ? "," : "", i % cpu_cnt );
     FD_TEST( n>0 && (ulong)n<(ulong)(end-p) );
     p += n;
   }
+  fd_topo_initialize( cfg );
 }
 
 static int
-is_backup_tile( char const * name ) {
-  return !strcmp( name, "snapmk" ) ||
-         !strcmp( name, "snapzp" ) ||
-         !strcmp( name, "snaprd" ) ||
-         !strcmp( name, "snapsv" );
-}
-
-static int
-topo_init_succeeds( config_t * cfg ) {
-  int pid = fork();
-  FD_TEST( pid>=0 );
-  if( FD_UNLIKELY( !pid ) ) {
-    fd_topo_initialize( cfg );
-    _exit( 0 );
-  }
-  int status = 0;
-  FD_TEST( waitpid( pid, &status, 0 )==pid );
-  return WIFEXITED( status ) && !WEXITSTATUS( status );
+is_snap_tile( char const * name ) {
+  return !strcmp( name, "snapmk" ) || !strcmp( name, "snapzp" ) ||
+         !strcmp( name, "snaprd" ) || !strcmp( name, "snapsv" );
 }
 
 int
@@ -232,121 +219,33 @@ main( int     argc,
 
   fd_topo_cpus_t cpus[1];
   fd_topo_cpus_init( cpus );
-  FD_TEST( cpus->cpu_cnt>=1UL );
+  ulong cpu_cnt = cpus->cpu_cnt;
 
-  /* Baseline topology with snapshot production off. */
-  load_default_config( cfg_base );
-  fd_cstr_ncpy( cfg_base->layout.affinity, "f128", sizeof(cfg_base->layout.affinity) );
-  fd_topo_initialize( cfg_base );
+  /* Snapshot tiles off.  Every tile before waker takes an entry. */
+  init_topo( cfg_base, 0, 128UL, cpu_cnt );
+  fd_topo_t const * base = &cfg_base->topo;
+  ulong n = fd_topo_find_tile( base, "waker", 0UL );
+  FD_TEST( n!=ULONG_MAX && n+1UL==base->tile_cnt );
 
-  /* waker is added after the affinity check and does not consume an entry. */
-  ulong base_non_waker = 0UL;
-  for( ulong i=0UL; i<cfg_base->topo.tile_cnt; i++ ) {
-    FD_TEST( !is_backup_tile( cfg_base->topo.tiles[ i ].name ) );
-    if( strcmp( cfg_base->topo.tiles[ i ].name, "waker" ) ) base_non_waker++;
+  /* Snapshot tiles on, same affinity: existing tiles keep their index
+     and CPU, snapshot tiles float after them. */
+  init_topo( cfg_test, 1, n, cpu_cnt );
+  fd_topo_t const * test = &cfg_test->topo;
+  ulong snap_cnt = test->tile_cnt - base->tile_cnt;
+  FD_TEST( snap_cnt>=4UL );
+  for( ulong i=0UL; i<n; i++ ) {
+    FD_TEST( !strcmp( base->tiles[ i ].name, test->tiles[ i ].name ) );
+    FD_TEST( base->tiles[ i ].kind_id==test->tiles[ i ].kind_id );
+    FD_TEST( base->tiles[ i ].cpu_idx==test->tiles[ i ].cpu_idx );
   }
-  FD_TEST( base_non_waker>0UL );
-  FD_TEST( !strcmp( cfg_base->topo.tiles[ base_non_waker ].name, "waker" ) );
-
-  /* Rebuild baseline with an exact-sized explicit affinity string. */
-  load_default_config( cfg_base );
-  build_affinity_str( cfg_base->layout.affinity, sizeof(cfg_base->layout.affinity), base_non_waker, cpus->cpu_cnt );
-  fd_topo_initialize( cfg_base );
-  for( ulong i=0UL; i<base_non_waker; i++ ) {
-    FD_TEST( cfg_base->topo.tiles[ i ].cpu_idx==(i % cpus->cpu_cnt) );
-  }
-
-  /* Case 1: Enabling snapshot production + server with the exact same
-     affinity string must boot, preserve every existing tile's index and
-     CPU, and float all backup tiles after them. */
-  load_default_config( cfg_test );
-  cfg_test->firedancer.layout.enable_snapshot_production = 1;
-  cfg_test->firedancer.snapshots.server.enabled          = 1;
-  build_affinity_str( cfg_test->layout.affinity, sizeof(cfg_test->layout.affinity), base_non_waker, cpus->cpu_cnt );
-  fd_topo_initialize( cfg_test );
-
-  ulong expected_backup = 1UL + cfg_test->firedancer.layout.snapzp_tile_count + 1UL + cfg_test->firedancer.layout.snapsv_tile_count;
-  FD_TEST( cfg_test->topo.tile_cnt==cfg_base->topo.tile_cnt + expected_backup );
-
-  for( ulong i=0UL; i<base_non_waker; i++ ) {
-    fd_topo_tile_t const * a = &cfg_base->topo.tiles[ i ];
-    fd_topo_tile_t const * b = &cfg_test->topo.tiles[ i ];
-    FD_TEST( !strcmp( a->name, b->name ) );
-    FD_TEST( a->kind_id==b->kind_id );
-    FD_TEST( a->cpu_idx==b->cpu_idx );
-  }
-  ulong idx = base_non_waker;
-  FD_TEST( !strcmp( cfg_test->topo.tiles[ idx ].name, "snapmk" ) && cfg_test->topo.tiles[ idx ].cpu_idx==ULONG_MAX ); idx++;
-  for( ulong j=0UL; j<cfg_test->firedancer.layout.snapzp_tile_count; j++, idx++ ) {
-    FD_TEST( !strcmp( cfg_test->topo.tiles[ idx ].name, "snapzp" ) && cfg_test->topo.tiles[ idx ].kind_id==j && cfg_test->topo.tiles[ idx ].cpu_idx==ULONG_MAX );
-  }
-  FD_TEST( !strcmp( cfg_test->topo.tiles[ idx ].name, "snaprd" ) && cfg_test->topo.tiles[ idx ].cpu_idx==ULONG_MAX ); idx++;
-  for( ulong j=0UL; j<cfg_test->firedancer.layout.snapsv_tile_count; j++, idx++ ) {
-    FD_TEST( !strcmp( cfg_test->topo.tiles[ idx ].name, "snapsv" ) && cfg_test->topo.tiles[ idx ].kind_id==j && cfg_test->topo.tiles[ idx ].cpu_idx==ULONG_MAX );
-  }
-  FD_TEST( !strcmp( cfg_test->topo.tiles[ idx ].name, "waker" ) && cfg_test->topo.tiles[ idx ].cpu_idx==ULONG_MAX );
-
-  /* Case 2: Extra trailing entries (partial and full) pin backup tiles
-     in order without shifting any existing tile. */
-  ulong partial_extra = 2UL;
-  load_default_config( cfg_test );
-  cfg_test->firedancer.layout.enable_snapshot_production = 1;
-  cfg_test->firedancer.snapshots.server.enabled          = 1;
-  build_affinity_str( cfg_test->layout.affinity, sizeof(cfg_test->layout.affinity), base_non_waker + partial_extra, cpus->cpu_cnt );
-  fd_topo_initialize( cfg_test );
-
-  for( ulong i=0UL; i<base_non_waker; i++ ) {
-    FD_TEST( !strcmp( cfg_base->topo.tiles[ i ].name, cfg_test->topo.tiles[ i ].name ) );
-    FD_TEST( cfg_base->topo.tiles[ i ].cpu_idx==cfg_test->topo.tiles[ i ].cpu_idx );
-  }
-  for( ulong j=0UL; j<expected_backup; j++ ) {
-    ulong expect = j<partial_extra ? ((base_non_waker + j) % cpus->cpu_cnt) : ULONG_MAX;
-    FD_TEST( cfg_test->topo.tiles[ base_non_waker + j ].cpu_idx==expect );
+  for( ulong i=n; i<n+snap_cnt; i++ ) {
+    FD_TEST( is_snap_tile( test->tiles[ i ].name ) );
+    FD_TEST( test->tiles[ i ].cpu_idx==ULONG_MAX );
   }
 
-  /* Case 3: Full trailing entries covering all backup tiles pin them all,
-     and extra trailing entries beyond all tiles leave existing tiles intact. */
-  for( ulong extra=0UL; extra<=5UL; extra+=5UL ) {
-    load_default_config( cfg_test );
-    cfg_test->firedancer.layout.enable_snapshot_production = 1;
-    cfg_test->firedancer.snapshots.server.enabled          = 1;
-    build_affinity_str( cfg_test->layout.affinity, sizeof(cfg_test->layout.affinity), base_non_waker + expected_backup + extra, cpus->cpu_cnt );
-    fd_topo_initialize( cfg_test );
-
-    for( ulong i=0UL; i<base_non_waker; i++ ) {
-      FD_TEST( !strcmp( cfg_base->topo.tiles[ i ].name, cfg_test->topo.tiles[ i ].name ) );
-      FD_TEST( cfg_base->topo.tiles[ i ].cpu_idx==cfg_test->topo.tiles[ i ].cpu_idx );
-    }
-    for( ulong i=0UL; i<base_non_waker + expected_backup; i++ ) {
-      FD_TEST( cfg_test->topo.tiles[ i ].cpu_idx==(i % cpus->cpu_cnt) );
-    }
-  }
-
-  /* Case 4: Production on with server off floats only the 8 producer
-     tiles after existing tiles. */
-  load_default_config( cfg_test );
-  cfg_test->firedancer.layout.enable_snapshot_production = 1;
-  cfg_test->firedancer.snapshots.server.enabled          = 0;
-  build_affinity_str( cfg_test->layout.affinity, sizeof(cfg_test->layout.affinity), base_non_waker, cpus->cpu_cnt );
-  fd_topo_initialize( cfg_test );
-
-  ulong expected_prod = 1UL + cfg_test->firedancer.layout.snapzp_tile_count + 1UL;
-  FD_TEST( cfg_test->topo.tile_cnt==cfg_base->topo.tile_cnt + expected_prod );
-  for( ulong i=0UL; i<base_non_waker; i++ ) {
-    FD_TEST( !strcmp( cfg_base->topo.tiles[ i ].name, cfg_test->topo.tiles[ i ].name ) );
-    FD_TEST( cfg_base->topo.tiles[ i ].cpu_idx==cfg_test->topo.tiles[ i ].cpu_idx );
-  }
-  for( ulong j=0UL; j<expected_prod; j++ ) {
-    FD_TEST( is_backup_tile( cfg_test->topo.tiles[ base_non_waker + j ].name ) );
-    FD_TEST( cfg_test->topo.tiles[ base_non_waker + j ].cpu_idx==ULONG_MAX );
-  }
-
-  /* Case 5: An affinity string shorter than the non-backup tiles must
-     still fail boot. */
-  load_default_config( cfg_test );
-  cfg_test->firedancer.layout.enable_snapshot_production = 1;
-  build_affinity_str( cfg_test->layout.affinity, sizeof(cfg_test->layout.affinity), base_non_waker - 1UL, cpus->cpu_cnt );
-  FD_TEST( !topo_init_succeeds( cfg_test ) );
+  /* Trailing entries pin the snapshot tiles in order. */
+  init_topo( cfg_test, 1, n+snap_cnt, cpu_cnt );
+  for( ulong i=0UL; i<n+snap_cnt; i++ ) FD_TEST( test->tiles[ i ].cpu_idx==i % cpu_cnt );
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

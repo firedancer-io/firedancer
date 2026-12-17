@@ -1182,11 +1182,9 @@ fd_topo_initialize( config_t * config ) {
     /**/               fd_topob_tile_out(   topo, "failov",  0UL,                       "failov_sign",   0UL                                                );
     /**/               fd_topob_tile_in (   topo, "failov",  0UL,          "metric_in", "sign_failov",   0UL,          FD_TOPOB_UNRELIABLE, FD_TOPOB_UNPOLLED );
   }
-  /* Snapshot production and server tiles are created after every other
-     tile so enabling [layout.enable_snapshot_production] or
-     [snapshots.server.enabled] does not shift manual [layout.affinity]
-     entries for existing tiles.  Trailing affinity entries assign their
-     CPUs if present; omitted entries leave them floating. */
+  /* Snapshot tiles go last so enabling them does not shift manual
+     [layout.affinity] entries.  They float unless the affinity string
+     has trailing entries for them. */
   ulong affinity_req_tile_cnt = topo->tile_cnt;
   if( snapmk_enabled ) {
     /**/                 fd_topob_tile( topo, "snapmk", "snapmk", "metric_in", tile_to_cpu[ topo->tile_cnt ], 0, 0, 0 );
@@ -1215,12 +1213,6 @@ fd_topo_initialize( config_t * config ) {
                    "You should either increase the number of cores dedicated to Firedancer in the affinity string, or decrease the number of cores needed by reducing "
                    "the total tile count. You can reduce the tile count by decreasing individual tile counts in the [layout] section of the configuration file.",
                    affinity_req_tile_cnt, affinity_tile_cnt ));
-    if( FD_UNLIKELY( affinity_tile_cnt<topo->tile_cnt ) )
-      FD_LOG_INFO(( "The CPU affinity specified in [layout.affinity] provides %lu entries for %lu tiles; "
-                    "the remaining %lu snapshot production/server tiles will float.  To pin them, append entries "
-                    "for snapmk, snapzp, snaprd, and snapsv to [layout.affinity], or disable "
-                    "[layout.enable_snapshot_production].",
-                    affinity_tile_cnt, topo->tile_cnt, topo->tile_cnt-affinity_tile_cnt ));
     if( FD_UNLIKELY( affinity_tile_cnt>topo->tile_cnt ) )
       FD_LOG_WARNING(( "The topology you are using has %lu tiles, but the CPU affinity specified in the config tile as [layout.affinity] provides for %lu cores. "
                        "Not all cores in the affinity will be used by Firedancer. You may wish to increase the number of tiles in the system by increasing "
