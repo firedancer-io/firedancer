@@ -237,8 +237,8 @@ fd_feature_id_t const ids[] = {
                                  /* 52oCWo3U9di8LdfjYFfGqg3ZvaCMLo8QFWxCA1uzPrfc */
     .name                      = "libsecp256k1_fail_on_bad_count",
     .implemented               = 1,
-    .cleaned_up                = 1,
-    .hardcode_for_fuzzing      = 1 },
+    .cleaned_up                = 0,
+    .reverted                  = 1 },
 
   { .index                     = offsetof(fd_features_t, libsecp256k1_fail_on_bad_count2)>>3,
     .id                        = {"\x3c\x48\x08\xa9\xa9\x6b\x76\x15\x09\x65\x48\xc5\x3b\x5c\x2d\x94\xac\x24\xba\x3d\xe3\x96\xb4\xda\x47\x43\xf0\xfe\x52\xe3\xdb\x01"},
