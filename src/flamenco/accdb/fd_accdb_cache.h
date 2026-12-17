@@ -69,8 +69,8 @@
    = 3 slots in the largest class for a writable account that already
    exists there, and 2 slots in any other class.
 
-   So worst case (all 96 writable + existing in the same class) gives
-   96 * (1+1+1) = 288 slots in the largest class and 96 * (1+1) = 192
+   So worst case (all 128 writable + existing in the same class) gives
+   128 * (1+1+1) = 384 slots in the largest class and 128 * (1+1) = 256
    slots in any other class per transaction.
 
    A read-only pubkey contributes at most (1)+(3) = 2 in any class (no
@@ -98,11 +98,11 @@
 
    To summarize:
 
-   Bundles disabled: 2 *  96 =  192 slots/class, 288 in the largest (worst case single transaction)
-   Bundles enabled:  5 * 192 =  960 slots/class, 795 in the largest (worst case 5-transaction bundle)
+   Bundles disabled: 2 * 128 =  256 slots/class, 384 in the largest (worst case single transaction)
+   Bundles enabled:  5 * 256 = 1280 slots/class, 955 in the largest (worst case 5-transaction bundle)
 
-   The above works out to ~3.03 GiB minimum cache budget for bundles
-   disabled, and ~8.86 GiB minimum cache budget for bundles enabled. */
+   The above works out to ~4.04 GiB minimum cache budget for bundles
+   disabled, and ~10.79 GiB minimum cache budget for bundles enabled. */
 
 FD_FN_CONST static inline ulong
 fd_accdb_cache_acquire_acct_max( int bundle_enabled ) {

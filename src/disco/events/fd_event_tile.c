@@ -33,10 +33,10 @@
 #include <linux/futex.h>
 #include "generated/fd_event_tile_seccomp.h"
 
-#define GRPC_BUF_MAX (44UL<<20UL) /* 44 MiB */
+#define GRPC_BUF_MAX (45UL<<20UL) /* 45 MiB */
 
 /* The largest event, compressed in the worst case, has to fit the gRPC
-   send buffer.  44 MiB is the smallest whole number of MiB that does.
+   send buffer.  45 MiB is the smallest whole number of MiB that does.
    We keep the buffer tight because the gRPC client allocates two
    buffers of that size.  The event client also refuses a telemetry
    server that accepts fewer bytes on one event stream than a full
