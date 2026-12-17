@@ -48,7 +48,7 @@ snapshot_create_cmd_args( int *    pargc,
 static void
 snapshot_create_cmd_fn( args_t *   args,
                         config_t * config ) {
-  fd_bootinfo_adopt( config );
+  fd_bootinfo_adopt( config, NULL );
   fd_bootinfo_check_layout( config );
   fd_topo_t * topo = &config->topo;
 

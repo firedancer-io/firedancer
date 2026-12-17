@@ -15,6 +15,7 @@
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #define BOOTINFO_NORMAL "\033[0m"
@@ -438,9 +439,30 @@ fd_bootinfo_strip_cmdline_name( int *    pargc,
   (*pargv)[ new_argc ] = NULL;
 }
 
-void
+static int
+bootinfo_pidfd_open( char const *          path,
+                     fd_bootinfo_t const * info ) {
+  pid_t pid = (pid_t)info->pid;
+  if( FD_UNLIKELY( pid<=0 || (ulong)pid!=info->pid ) )
+    FD_LOG_ERR(( "invalid validator pid %lu", info->pid ));
+
+  int pidfd = (int)syscall( SYS_pidfd_open, pid, 0U );
+  if( FD_UNLIKELY( pidfd<0 ) )
+    FD_LOG_ERR(( "pidfd_open(%d) failed (%i-%s); kernel 5.3+ required",
+                 pid, errno, fd_io_strerror( errno ) ));
+
+  fd_bootinfo_t cur;
+  if( FD_UNLIKELY( -1==fd_bootinfo_path_read( path, &cur ) ||
+                   cur.pid!=info->pid || cur.pid_start_time!=info->pid_start_time || !fd_bootinfo_live( &cur ) ) )
+    FD_LOG_ERR(( "validator (pid %d) exited during setup", pid ));
+
+  return pidfd;
+}
+
+pid_t
 fd_bootinfo_adopt_named( config_t *   config,
-                         char const * opt_name ) {
+                         char const * opt_name,
+                         int *        opt_pidfd ) {
   if( FD_LIKELY( config->has_user_config ) ) {
     if( FD_UNLIKELY( opt_name!=NULL && opt_name[ 0 ]!='\0' ) )
       FD_LOG_ERR(( "Cannot use --name together with --config or FIREDANCER_CONFIG_TOML.  "
@@ -456,9 +478,12 @@ fd_bootinfo_adopt_named( config_t *   config,
     config->boot_timestamp_nanos = 0L;
     if( FD_LIKELY( -1!=fd_bootinfo_path_read( path, &info ) && fd_bootinfo_live( &info ) ) ) {
       config->boot_timestamp_nanos = info.boot_wallclock_nanos;
+      if( FD_UNLIKELY( opt_pidfd ) ) *opt_pidfd = bootinfo_pidfd_open( path, &info );
+      return (pid_t)info.pid;
     }
 
-    return; /* fd_bootinfo_check_layout verifies before joining */
+    if( FD_UNLIKELY( opt_pidfd ) ) *opt_pidfd = -1;
+    return 0; /* fd_bootinfo_check_layout verifies before joining */
   }
 
   fd_bootinfo_instance_t instances[ FD_BOOTINFO_INSTANCE_MAX ];
@@ -545,7 +570,13 @@ fd_bootinfo_adopt_named( config_t *   config,
   if( FD_UNLIKELY( -1==setrlimit( RLIMIT_MEMLOCK, &rl ) ) )
     FD_LOG_INFO(( "setrlimit(RLIMIT_MEMLOCK) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
 
+  if( FD_UNLIKELY( opt_pidfd ) ) {
+    bootinfo_path( match->mount_path, info->name, path );
+    *opt_pidfd = bootinfo_pidfd_open( path, info );
+  }
+
   fd_bootinfo_notice( match );
+  return (pid_t)info->pid;
 }
 
 void

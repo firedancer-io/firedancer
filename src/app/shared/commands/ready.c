@@ -14,7 +14,7 @@ ready_cmd_args( int *    pargc,
 void
 ready_cmd_fn( args_t *   args,
               config_t * config ) {
-  fd_bootinfo_adopt( config );
+  fd_bootinfo_adopt( config, NULL );
   ulong wksp_id = fd_topo_find_wksp( &config->topo, "metric_in" );
   FD_TEST( wksp_id!=ULONG_MAX );
 

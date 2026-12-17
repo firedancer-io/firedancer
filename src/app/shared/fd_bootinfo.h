@@ -15,6 +15,8 @@
 
 #include "fd_config.h"
 
+#include <sys/types.h>
+
 #define FD_BOOTINFO_MAGIC   (0xF17EDA2C3B007117UL)
 #define FD_BOOTINFO_VERSION (1UL)
 
@@ -138,17 +140,28 @@ fd_bootinfo_strip_cmdline_name( int *    pargc,
    opt_name, when non-NULL and non-empty, filters auto-discovery to
    the validator whose name matches.  It is an error to pass one
    together with a configuration file, whether that came from
-   --config or FIREDANCER_CONFIG_TOML. */
+   --config or FIREDANCER_CONFIG_TOML.
 
-void
+   opt_pidfd, when non-NULL, opens a pidfd for the validator and stores
+   it in *opt_pidfd (or -1 if --config was given and no live bootinfo
+   was found).
+
+   Returns the running validator's supervisor PID, or 0 if --config
+   was given and no live bootinfo was found. */
+
+pid_t
 fd_bootinfo_adopt_named( config_t *   config,
-                         char const * opt_name );
+                         char const * opt_name,
+                         int *        opt_pidfd );
 
 /* fd_bootinfo_adopt is shorthand for fd_bootinfo_adopt_named with no
    name filter. */
 
-static inline void
-fd_bootinfo_adopt( config_t * config ) { fd_bootinfo_adopt_named( config, NULL ); }
+static inline pid_t
+fd_bootinfo_adopt( config_t * config,
+                   int *      opt_pidfd ) {
+  return fd_bootinfo_adopt_named( config, NULL, opt_pidfd );
+}
 
 FD_PROTOTYPES_END
 

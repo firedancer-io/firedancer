@@ -14,7 +14,7 @@
 void
 netconf_cmd_fn( args_t *   args,
                 config_t * config ) {
-  fd_bootinfo_adopt( config );
+  fd_bootinfo_adopt( config, NULL );
   (void)args;
 
   fd_topo_t * topo = &config->topo;
