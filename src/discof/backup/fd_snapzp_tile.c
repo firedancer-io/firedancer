@@ -645,12 +645,11 @@ msg_acc_delta( fd_snapzp_t *                 ctx,
     ulong            start = ctx->raw_buf.size;
     snap_acc_hdr_t * hdr   = (snap_acc_hdr_t *)( ctx->raw + start );
     memset( hdr, 0, sizeof(snap_acc_hdr_t) );
-    hdr->pubkey = batch->pubkey[ i ];
 
     ulong lamports   = 0UL;
     ulong data_len   = 0UL;
     int   executable = 0;
-    int source = fd_accdb_read_one_snap( ctx->accdb, ctx->root_gen, batch->pubkey[ i ].uc,
+    int source = fd_accdb_snap_read_idx( ctx->accdb, ctx->root_gen, batch->acc_idx[ i ], hdr->pubkey.uc,
                                          &lamports, &executable, hdr->owner.uc,
                                          ctx->raw + start + sizeof(snap_acc_hdr_t), &data_len );
     FD_CHECK_CRIT( data_len<=FD_RUNTIME_ACC_SZ_MAX, "accdb returned oversized account" );

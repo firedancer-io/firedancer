@@ -682,12 +682,11 @@ struct fd_accdb_shmem_private {
 
      snap_gen       root generation of the running snapshot, UINT_MAX
                     when none (set on START, cleared on DONE).
-     incr_ele_total delta entries an incremental holds (entries are
-                    bump allocated: later ones are for the next),
-                    ULONG_MAX for a full (holds every account).
+     snap_incr_cnt  number of accounts at incremental start (read by
+                    snapmk), ULONG_MAX for a full snapshot.
      keep_off       shmem offset of the keep list: the acc_pool index
-                    of every version kept, in keep order.  Holds
-                    delta.ele_max entries.
+                    of every version kept, in keep order.
+     keep_max       entries the keep list holds.
      keep_cnt       entries in the keep list.  The next snapshot
                     starts only once the sweep has freed them all and
                     reset it to 0 (read by replay).
@@ -700,8 +699,9 @@ struct fd_accdb_shmem_private {
                     and DONE. */
 
   uint  snap_gen;
-  ulong incr_ele_total;
+  ulong snap_incr_cnt;
   ulong keep_off;
+  ulong keep_max;
   ulong keep_cnt;
   ulong keep_swept;
   ulong snap_part_sz[ FD_ACCDB_PARTITION_CNT_MAX ] __attribute__((aligned(64)));
@@ -775,27 +775,15 @@ struct fd_accdb_shmem_private {
   fork_pool_shmem_t  fork_pool [1];
   chunk_pool_shmem_t chunk_pool[1];
 
-  /* Track accounts modified since full snapshot.
-
-       ------------++++++++.......                       - pruned blocks
-       ^           ^      ^      ^                       + active blocks
-       full snap   root   head   incremental (future)    . future blocks
-
-     The validator thus needs to track the addresses of all accounts
-     that have changed since the last full snapshot.  accdb forks cannot
-     be used for this as fork information at the full snapshot slot is
-     discarded.
-
-     accdb deltas track this missing information. */
-
+  /* Incremental snapshot state indexed by acc_pool index.  Counts
+     describe the current root, excluding any older versions kept for
+     the running snapshot.  word_cnt is zero when disabled. */
   struct {
-    ulong seed;
-    ulong chain_off;
-    uint  chain_cnt;  /* power of 2 */
-    uint  chain_mask; /* chain_cnt-1, contiguous runs of one bits */
-    ulong ele_off;
-    ulong ele_max;
-    ulong head; /* bump alloc head */
+    ulong bits_off;
+    ulong word_cnt;
+    ulong account_cnt;
+    ulong tombstone_cnt;
+    ulong reset_ticks;
   } delta;
 
   ulong magic; /* ==FD_ACCDB_SHMEM_MAGIC */
@@ -838,12 +826,28 @@ fd_accdb_shmem_keep( fd_accdb_shmem_t const * shmem ) {
   return (uint *)( (ulong)shmem + shmem->keep_off );
 }
 
+static inline ulong *
+fd_accdb_shmem_delta( fd_accdb_shmem_t const * shmem ) {
+  return shmem->delta.word_cnt ? (ulong *)( (ulong)shmem + shmem->delta.bits_off ) : NULL;
+}
+
+/* fd_accdb_shmem_delta_reset clears the incremental bitmap and counts.
+   Call after resetting the account pool or unlinking its tombstones. */
+
+static inline void
+fd_accdb_shmem_delta_reset( fd_accdb_shmem_t * shmem ) {
+  ulong * bits = fd_accdb_shmem_delta( shmem );
+  if( bits ) fd_memset( bits, 0, shmem->delta.word_cnt*sizeof(ulong) );
+  __atomic_store_n( &shmem->delta.account_cnt,   0UL, __ATOMIC_RELAXED );
+  __atomic_store_n( &shmem->delta.tombstone_cnt, 0UL, __ATOMIC_RELAXED );
+}
+
 /* fd_accdb_shmem_snap_reset clears the snapshot keep state. */
 
 static inline void
 fd_accdb_shmem_snap_reset( fd_accdb_shmem_t * shmem ) {
   shmem->snap_gen       = UINT_MAX;
-  shmem->incr_ele_total = ULONG_MAX;
+  shmem->snap_incr_cnt  = ULONG_MAX;
   shmem->keep_cnt       = 0UL;
   shmem->keep_swept     = 0UL;
   memset( shmem->snap_part_sz, 0, sizeof(shmem->snap_part_sz) );

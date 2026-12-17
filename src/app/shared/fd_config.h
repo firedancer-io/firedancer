@@ -83,7 +83,6 @@ struct fd_configf {
     ulong wait_for_peers_timeout_seconds;
     ulong full_snapshot_interval_blocks;
     ulong incremental_snapshot_interval_blocks;
-    ulong max_incremental_snapshot_accounts;
 
     struct {
       int enabled;

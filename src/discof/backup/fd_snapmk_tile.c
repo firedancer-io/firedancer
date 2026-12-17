@@ -218,9 +218,9 @@ struct fd_snapmk {
   ulong base_slot;
 
   struct {
-    fd_accdb_delta_t const * pool;
-    ulong                    ele_cnt;
-    ulong                    ele_total;
+    ulong cursor;
+    ulong progress;
+    ulong expected;
   } delta;
 
   /* replay in link */
@@ -461,10 +461,6 @@ unprivileged_init( fd_topo_t const *      topo,
     ctx->accdb_shfork = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_fork_shmem_t), max_live_slots*sizeof(fd_accdb_fork_shmem_t) );
   }
   ctx->accdb_root_fork = &accdb_shmem_ro->root_fork_id;
-
-  ctx->delta.pool      = (fd_accdb_delta_t const *)( (uchar const *)accdb_shmem_ro + accdb_shmem_ro->delta.ele_off );
-  ctx->delta.ele_cnt   = 0UL;
-  ctx->delta.ele_total = 0UL;
 
   for( ulong i=0UL; i < tile->in_cnt; i++ ) {
     fd_topo_link_t const * link = &topo->links[ tile->in_link_id[ i ] ];
@@ -952,7 +948,6 @@ snapmk_discard( fd_snapmk_t * ctx ) {
 /* Map the pipeline error to the result reported in telemetry. */
 static int
 snapmk_fail_result( fd_backup_err_t err ) {
-  if( err==FD_BACKUP_ERR_TOO_MANY_ACCOUNTS )     return FD_EVENT_SNAPSHOT_CREATED_RESULT_TOO_MANY_INCREMENTAL_ACCOUNTS;
   if( err==FD_BACKUP_ERR_CANCELLED )             return FD_EVENT_SNAPSHOT_CREATED_RESULT_CANCELLED;
   if( err==FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE ) return FD_EVENT_SNAPSHOT_CREATED_RESULT_NOT_ENOUGH_DISK_SPACE;
   return FD_EVENT_SNAPSHOT_CREATED_RESULT_WRITE_FAILED;
@@ -970,20 +965,6 @@ snapshot_sync_transition( fd_snapmk_t * ctx,
   fd_accdb_snapshot_sync_advance( ctx->accdb_snapshot_sync, state_req );
   if( FD_UNLIKELY( ctx->accdb_sleep ) ) fd_sleep_ring( ctx->accdb_sleep, ctx->accdb_tile_id );
   while( FD_UNLIKELY( fd_accdb_snapshot_sync_state( ctx->accdb_snapshot_sync )!=state_to ) ) FD_YIELD();
-}
-
-static ulong
-snapshot_sync_request( fd_snapmk_t * ctx,
-                       ulong         state_from,
-                       ulong         state_req ) {
-  while( FD_UNLIKELY( fd_accdb_snapshot_sync_state( ctx->accdb_snapshot_sync )!=state_from ) ) FD_YIELD();
-  fd_accdb_snapshot_sync_advance( ctx->accdb_snapshot_sync, state_req );
-  if( FD_UNLIKELY( ctx->accdb_sleep ) ) fd_sleep_ring( ctx->accdb_sleep, ctx->accdb_tile_id );
-  for(;;) {
-    ulong state = fd_accdb_snapshot_sync_state( ctx->accdb_snapshot_sync );
-    if( FD_LIKELY( state!=state_req ) ) return state;
-    FD_YIELD();
-  }
 }
 
 static inline void
@@ -1324,22 +1305,24 @@ snapmk_accdb_cache( fd_snapmk_t *       ctx,
   return 1;
 }
 
-/* snapmk_accdb_delta drains a batch of incremental snapshot accounts
-   and passes them to snapzp for a compression job. */
+/* snapmk_accdb_delta scans part of the incremental snapshot bitmap
+   and sends at most one batch of account indices to snapzp.  Returns
+   1 if it sent a batch or more of the bitmap remains to be scanned,
+   0 when the caller can flush snapzp. */
 
 static int
 snapmk_accdb_delta( fd_snapmk_t *       ctx,
                     fd_stem_context_t * stem ) {
-  ulong out_idx = zp_rr_next( ctx );
-
   fd_backup_delta_msg_t batch = {0};
-  while( batch.cnt<FD_BACKUP_CACHE_PARA && ctx->delta.ele_cnt<ctx->delta.ele_total ) {
-    fd_accdb_delta_t const * cur = &ctx->delta.pool[ ctx->delta.ele_cnt++ ];
-    fd_memcpy( &batch.pubkey[ batch.cnt ], cur->pubkey, sizeof(fd_pubkey_t) );
-    batch.cnt++;
+  batch.cnt = (uint)fd_accdb_snap_delta( ctx->accdb, ctx->root_gen, &ctx->delta.cursor, batch.acc_idx, FD_BACKUP_CACHE_PARA );
+  if( !batch.cnt ) {
+    if( ctx->delta.cursor<ctx->accdb_shmem->max_accounts ) return 1;
+    FD_CHECK_CRIT( ctx->delta.progress==ctx->delta.expected, "incremental snapshot account count mismatch" );
+    return 0;
   }
-  if( FD_UNLIKELY( !batch.cnt ) ) return 0;
+  ctx->delta.progress += batch.cnt;
 
+  ulong out_idx = zp_rr_next( ctx );
   ulong chunk;
   void * payload = zp_alloc( ctx, out_idx, sizeof(fd_backup_delta_msg_t), &chunk );
   fd_memcpy( payload, &batch, sizeof(fd_backup_delta_msg_t) );
@@ -1723,16 +1706,14 @@ after_credit( fd_snapmk_t *       ctx,
       snapshot_sync_transition( ctx, FD_ACCDB_SNAPSHOT_SYNC_RUNNING, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
     }
     fd_backup_err_t err = ctx->error;
-    if( err!=FD_BACKUP_ERR_TOO_MANY_ACCOUNTS ) {
-      char const * reason = "write failed";
-      if( err==FD_BACKUP_ERR_CANCELLED )             reason = "cancelled";
-      if( err==FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE ) reason = "not enough disk space";
-      if( err==FD_BACKUP_ERR_SHORT_WRITE )           reason = "short write";
-      if( err==FD_BACKUP_ERR_MISSING_BASE )          reason = "missing full snapshot";
-      if( err==FD_BACKUP_ERR_WRITE_FAILED && ctx->snap_idx==UINT_MAX ) reason = "no usable snapshot file";
-      FD_LOG_WARNING(( "dropped %s snapshot at slot %lu, %s: %s",
-                       ctx->incremental ? "incremental" : "full", ctx->snap.slot, ctx->snap_dir, reason ));
-    }
+    char const * reason = "write failed";
+    if( err==FD_BACKUP_ERR_CANCELLED )             reason = "cancelled";
+    if( err==FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE ) reason = "not enough disk space";
+    if( err==FD_BACKUP_ERR_SHORT_WRITE )           reason = "short write";
+    if( err==FD_BACKUP_ERR_MISSING_BASE )          reason = "missing full snapshot";
+    if( err==FD_BACKUP_ERR_WRITE_FAILED && ctx->snap_idx==UINT_MAX ) reason = "no usable snapshot file";
+    FD_LOG_WARNING(( "dropped %s snapshot at slot %lu, %s: %s",
+                     ctx->incremental ? "incremental" : "full", ctx->snap.slot, ctx->snap_dir, reason ));
     ctx->end_time = fd_log_wallclock();
     ulong type = ctx->incremental ? FD_METRICS_ENUM_SNAP_TYPE_V_INCREMENTAL_IDX : FD_METRICS_ENUM_SNAP_TYPE_V_FULL_IDX;
     ctx->metrics.snapshots_failed[ type ]++;
@@ -1940,17 +1921,7 @@ snap_start( fd_snapmk_t *                  ctx,
   /* wait for accdb to start keeping what the snapshot holds */
   ulong sync_req = incremental ? FD_ACCDB_SNAPSHOT_SYNC_START_INCR
                                : FD_ACCDB_SNAPSHOT_SYNC_START_FULL;
-  ulong sync_ack = snapshot_sync_request( ctx, FD_ACCDB_SNAPSHOT_SYNC_IDLE, sync_req );
-  if( FD_UNLIKELY( sync_ack==FD_ACCDB_SNAPSHOT_SYNC_FAIL ) ) {
-    FD_LOG_WARNING(( "cannot create incremental snapshot, too many accounts changed (increase [snapshots.max_incremental_snapshot_accounts])" ));
-    snapshot_sync_transition( ctx, FD_ACCDB_SNAPSHOT_SYNC_FAIL, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
-    ctx->error = FD_BACKUP_ERR_TOO_MANY_ACCOUNTS;
-    ctx->state = SNAPMK_STATE_FAIL;
-    return -1;
-  }
-  if( FD_UNLIKELY( sync_ack!=FD_ACCDB_SNAPSHOT_SYNC_RUNNING ) ) {
-    FD_LOG_CRIT(( "unexpected accdb snapshot sync state %lu", sync_ack ));
-  }
+  snapshot_sync_transition( ctx, FD_ACCDB_SNAPSHOT_SYNC_IDLE, sync_req, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
   FD_CHECK_CRIT( __atomic_load_n( &ctx->accdb_shmem->snap_gen, __ATOMIC_ACQUIRE )==ctx->root_gen,
                  "accdb keeps a different snapshot generation" );
 
@@ -2005,8 +1976,9 @@ snap_start( fd_snapmk_t *                  ctx,
     .visited_set = ctx->visited_set
   };
 
-  ctx->delta.ele_cnt   = 0UL;
-  ctx->delta.ele_total = incremental ? __atomic_load_n( &ctx->accdb_shmem->incr_ele_total, __ATOMIC_ACQUIRE ) : 0UL;
+  ctx->delta.cursor   = 0UL;
+  ctx->delta.progress = 0UL;
+  ctx->delta.expected = incremental ? ctx->accdb_shmem->snap_incr_cnt : 0UL;
 
   if( FD_LIKELY( !incremental ) ) visited_set_null( ctx->visited_set );
 
@@ -2258,18 +2230,24 @@ metrics_write( fd_snapmk_t * ctx ) {
   FD_MCNT_SET  ( SNAPMK, COMPRESS_CONSUMED_BYTES,     ctx->metrics.bytes_compressed );
   FD_MCNT_SET  ( SNAPMK, DISK_WRITTEN_BYTES,          ctx->metrics.bytes_written    );
 
-  FD_MGAUGE_SET    ( SNAPMK, CACHE_PROGRESS_BYTES,           fd_backup_cache_scanned_bytes( ctx->acc_cache )                );
-  FD_MGAUGE_SET    ( SNAPMK, CACHE_EXPECTED_BYTES,           fd_backup_cache_total_bytes  ( ctx->acc_cache )                );
-  FD_MGAUGE_SET    ( SNAPMK, INCREMENTAL_ACCOUNT_PROGRESS,   ctx->delta.ele_cnt                                             );
-  FD_MGAUGE_SET    ( SNAPMK, INCREMENTAL_ACCOUNT_EXPECTED,   ctx->delta.ele_total                                           );
+  fd_accdb_shmem_t const * shmem = ctx->accdb_shmem;
+  ulong account_cnt   = __atomic_load_n( &shmem->delta.account_cnt,   __ATOMIC_RELAXED );
+  ulong tombstone_cnt = __atomic_load_n( &shmem->delta.tombstone_cnt, __ATOMIC_RELAXED );
+  ulong reset_ticks   = __atomic_load_n( &shmem->delta.reset_ticks,   __ATOMIC_RELAXED );
+
+  FD_MGAUGE_SET    ( SNAPMK, DISK_ALLOCATED_BYTES,            disk_alloc_bytes                                              );
+  FD_MGAUGE_SET    ( SNAPMK, CACHE_PROGRESS_BYTES,            fd_backup_cache_scanned_bytes( ctx->acc_cache )               );
+  FD_MGAUGE_SET    ( SNAPMK, CACHE_EXPECTED_BYTES,            fd_backup_cache_total_bytes  ( ctx->acc_cache )               );
+  FD_MGAUGE_SET    ( SNAPMK, INCREMENTAL_ACCOUNT_PROGRESS,    ctx->delta.progress                                           );
+  FD_MGAUGE_SET    ( SNAPMK, INCREMENTAL_ACCOUNT_EXPECTED,    ctx->delta.expected                                           );
+  FD_MGAUGE_SET    ( SNAPMK, INCREMENTAL_ACCOUNT_USED,        account_cnt                                                   );
+  FD_MGAUGE_SET    ( SNAPMK, INCREMENTAL_ACCOUNT_CAPACITY,    shmem->delta.word_cnt ? shmem->max_accounts : 0UL             );
+  FD_MGAUGE_SET    ( SNAPMK, INCREMENTAL_TOMBSTONE_COUNT,     tombstone_cnt                                                 );
+  FD_MGAUGE_SET    ( SNAPMK, LAST_DELTA_RESET_DURATION_NANOS, fd_metrics_convert_ticks_to_nanoseconds( reset_ticks )        );
 
   FD_MCNT_SET  ( SNAPMK, IO_BLOCKED_DURATION_NANOS,      ctx->metrics.io_blocked_ticks );
   FD_MHIST_COPY( SNAPMK, DISK_WRITE_DURATION_NANOS,      ctx->metrics.disk_write_hist  );
   FD_MCNT_SET  ( SNAPMK, COMPRESS_DURATION_NANOS,        ctx->metrics.compress_ticks   );
-  FD_MGAUGE_SET    ( SNAPMK, DISK_ALLOCATED_BYTES,           disk_alloc_bytes                                               );
-
-  FD_MGAUGE_SET    ( SNAPMK, INCREMENTAL_ACCOUNT_USED,       __atomic_load_n( &ctx->accdb_shmem->delta.head, __ATOMIC_RELAXED ) );
-  FD_MGAUGE_SET    ( SNAPMK, INCREMENTAL_ACCOUNT_CAPACITY,   ctx->accdb_shmem->delta.ele_max                                );
 }
 
 #define STEM_BURST SNAPMK_STEM_BURST

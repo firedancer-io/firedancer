@@ -4,6 +4,7 @@
 #include "fd_accdb_cache.h"
 #include "fd_accdb_private.h"
 #include "../../util/fd_util.h"
+#include "../../util/fd_hash32.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -46,19 +47,23 @@ test_setup_ex( int * out_fd,
                ulong cache_fp,
                ulong acquire_acct_max,
                ulong joiner_cnt,
-               ulong max_incremental_accounts ) {
+               int   snapshot_mode ) {
   int fd = memfd_create( "accdb_test", 0 );
   if( FD_UNLIKELY( fd<0 ) ) FD_LOG_ERR(( "memfd_create failed" ));
   *out_fd = fd;
 
-  ulong shmem_fp = fd_accdb_shmem_footprint( max_accounts, max_live_slots, max_account_writes_per_slot, partition_cnt, cache_fp, acquire_acct_max, joiner_cnt, max_incremental_accounts );
+  ulong shmem_fp = fd_accdb_shmem_footprint( max_accounts, max_live_slots,
+                                             max_account_writes_per_slot, partition_cnt,
+                                             cache_fp, acquire_acct_max,
+                                             joiner_cnt, snapshot_mode );
   FD_TEST( shmem_fp );
   void * shmem_mem = aligned_alloc( fd_accdb_shmem_align(), shmem_fp );
   FD_TEST( shmem_mem );
   fd_accdb_shmem_t * shmem = fd_accdb_shmem_join(
       fd_accdb_shmem_new( shmem_mem, max_accounts, max_live_slots,
                           max_account_writes_per_slot, partition_cnt,
-                          partition_sz, cache_fp, acquire_acct_max, test_bundle_enabled, 42UL, joiner_cnt, max_incremental_accounts ) );
+                          partition_sz, cache_fp, acquire_acct_max, test_bundle_enabled,
+                          42UL, joiner_cnt, snapshot_mode ) );
   FD_TEST( shmem );
   test_shmem_mem = shmem_mem;
 
@@ -1232,13 +1237,15 @@ test_acquire_b_refund_accounting( void ) {
    must zero the gauges (except accounts_capacity), make old accounts
    invisible, and leave the accdb fully operational for new writes. */
 static void
-test_reset( ulong delta_max ) {
+test_reset( int snapshot_mode ) {
   int fd;
   fd_accdb_t * accdb = test_setup_ex( &fd, 1024UL, 64UL, 8192UL, 8192UL, 1UL<<30UL,
-                                      TEST_CACHE_FOOTPRINT, TEST_ACQUIRE_ACCT_MAX, 1UL, delta_max );
+                                      TEST_CACHE_FOOTPRINT, TEST_ACQUIRE_ACCT_MAX, 1UL, snapshot_mode );
 
-  uint * delta_chains = (uint *)( (uchar *)test_shmem_mem+test_shmem_mem->delta.chain_off );
-  fd_accdb_delta_t * delta_pool = (fd_accdb_delta_t *)( (uchar *)test_shmem_mem+test_shmem_mem->delta.ele_off );
+  int     track_incremental_accounts = snapshot_mode==FD_ACCDB_SNAPSHOTS_FULL_AND_INCR;
+  ulong * bits                       = fd_accdb_shmem_delta( test_shmem_mem );
+  FD_TEST( !!bits==track_incremental_accounts );
+  FD_TEST( test_shmem_mem->keep_max==(snapshot_mode ? 1024UL : 0UL) );
 
   ulong lamports;
   uchar d;
@@ -1254,22 +1261,30 @@ test_reset( ulong delta_max ) {
   accdb_write( accdb, root, pk_b, 200UL, NULL, 0UL, owner2 );
 
   fd_accdb_fork_id_t child = fd_accdb_attach_child( accdb, root );
+  accdb_write( accdb, child, pk_a,   0UL, NULL, 0UL, owner2 );
   accdb_write( accdb, child, pk_c, 300UL, NULL, 0UL, owner3 );
 
   fd_accdb_shmem_metrics_t const * shmetrics = fd_accdb_shmetrics( accdb );
   FD_TEST( shmetrics->accounts_total>0UL );
   FD_TEST( shmetrics->accounts_capacity==1024UL );
 
-  if( delta_max ) {
-    FD_TEST( !fd_accdb_snapshot_recover_delta( accdb, root ) );
-    FD_TEST( test_shmem_mem->delta.head==2UL );
+  fd_accdb_advance_root( accdb, child );
+  drain_background( accdb );
+  FD_TEST( test_shmem_mem->delta.account_cnt  ==(track_incremental_accounts ? 2UL : 0UL) );
+  FD_TEST( test_shmem_mem->delta.tombstone_cnt==(track_incremental_accounts ? 1UL : 0UL) );
+  FD_TEST( shmetrics->accounts_total==(track_incremental_accounts ? 3UL : 2UL) );
+  if( bits ) {
+    FD_TEST( bits[ 0 ] );
+    test_shmem_mem->delta.reset_ticks = 123UL; /* Simulate a previous full snapshot. */
   }
 
   /* Reset the accdb. */
   fd_accdb_reset( accdb );
 
-  FD_TEST( !test_shmem_mem->delta.head );
-  for( ulong i=0UL; i<test_shmem_mem->delta.chain_cnt; i++ ) FD_TEST( delta_chains[ i ]==UINT_MAX );
+  FD_TEST( !test_shmem_mem->delta.account_cnt );
+  FD_TEST( !test_shmem_mem->delta.tombstone_cnt );
+  FD_TEST( !test_shmem_mem->delta.reset_ticks );
+  for( ulong i=0UL; i<test_shmem_mem->delta.word_cnt; i++ ) FD_TEST( !bits[ i ] );
 
   /* Post-reset invariants. */
   FD_TEST( shmetrics->accounts_total      == 0UL );
@@ -1292,11 +1307,11 @@ test_reset( ulong delta_max ) {
   FD_TEST( lamports==999UL );
   FD_TEST( !memcmp( owner, owner3, 32UL ) );
 
-  if( delta_max ) {
-    FD_TEST( !fd_accdb_snapshot_recover_delta( accdb, new_root ) );
-    FD_TEST( test_shmem_mem->delta.head==1UL );
-    FD_TEST( !memcmp( delta_pool[ 0 ].pubkey, pk_new, 32UL ) );
-  }
+  child = fd_accdb_attach_child( accdb, new_root );
+  accdb_write( accdb, child, pk_new, 1000UL, NULL, 0UL, owner3 );
+  fd_accdb_advance_root( accdb, child );
+  drain_background( accdb );
+  FD_TEST( test_shmem_mem->delta.account_cnt==(track_incremental_accounts ? 1UL : 0UL) );
 
   test_teardown( accdb, fd );
 }
@@ -1926,14 +1941,16 @@ par_run_threads( par_writer_ctx_t ctxs[ static PAR_THREADS ],
 
 /* Replay the shmem layout to reach the acc pool elements. */
 static fd_accdb_accmeta_t *
-par_acc_ele( ulong max_accounts ) {
+par_acc_ele( ulong   max_accounts,
+             uint ** opt_map ) {
   ulong max_live_slots = test_shmem_mem->max_live_slots;
   ulong chain_cnt      = test_shmem_mem->chain_cnt;
   FD_SCRATCH_ALLOC_INIT( l, test_shmem_mem );
-  FD_SCRATCH_ALLOC_APPEND( l, FD_ACCDB_SHMEM_ALIGN,           sizeof(fd_accdb_shmem_t)                                );
-  FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_fork_shmem_t), max_live_slots*sizeof(fd_accdb_fork_shmem_t)            );
-  FD_SCRATCH_ALLOC_APPEND( l, descends_set_align(),           max_live_slots*descends_set_footprint( max_live_slots ) );
-  FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),                  chain_cnt*sizeof(uint)                                  );
+               FD_SCRATCH_ALLOC_APPEND( l, FD_ACCDB_SHMEM_ALIGN,           sizeof(fd_accdb_shmem_t)                                );
+               FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_fork_shmem_t), max_live_slots*sizeof(fd_accdb_fork_shmem_t)            );
+               FD_SCRATCH_ALLOC_APPEND( l, descends_set_align(),           max_live_slots*descends_set_footprint( max_live_slots ) );
+  uint * map = FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),                  chain_cnt*sizeof(uint)                                  );
+  if( opt_map ) *opt_map = map;
   return FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_accmeta_t), max_accounts*sizeof(fd_accdb_accmeta_t) );
 }
 
@@ -1980,7 +1997,7 @@ test_snapshot_equal_slot_rejected( void ) {
   fd_accdb_snapshot_load_end( accdb );
 
   acc_pool_t pool_join[ 1 ];
-  FD_TEST( acc_pool_join( pool_join, test_shmem_mem->acc_pool, par_acc_ele( max_accounts ), max_accounts ) );
+  FD_TEST( acc_pool_join( pool_join, test_shmem_mem->acc_pool, par_acc_ele( max_accounts, NULL ), max_accounts ) );
   ulong free_cnt = 0UL;
   while( acc_pool_acquire( pool_join ) ) free_cnt++;
   FD_TEST( free_cnt==max_accounts-1UL );
@@ -2148,7 +2165,7 @@ test_snapshot_chain_locked_writers( void ) {
   /* Exactly the live entries are checked out of the shared pool.
      Drains the pool, so this must be the last thing the test does with it. */
   acc_pool_t pool_join[ 1 ];
-  FD_TEST( acc_pool_join( pool_join, test_shmem_mem->acc_pool, par_acc_ele( max_accounts ), max_accounts ) );
+  FD_TEST( acc_pool_join( pool_join, test_shmem_mem->acc_pool, par_acc_ele( max_accounts, NULL ), max_accounts ) );
   ulong free_cnt = 0UL;
   while( acc_pool_acquire( pool_join ) ) free_cnt++;
   FD_TEST( free_cnt==max_accounts-PAR_KEYS );
@@ -2318,12 +2335,9 @@ test_snapshot_chain_locked_writers_incremental( void ) {
 static void
 test_incremental_cross_fork_override( void ) {
   int fd;
-  fd_accdb_t * accdb = test_setup( &fd, 1024UL, 64UL, 8192UL, 8192UL, 1UL<<30UL );
+  fd_accdb_t * accdb = test_setup_ex( &fd, 1024UL, 64UL, 8192UL, 8192UL, 1UL<<30UL,
+                                      TEST_CACHE_FOOTPRINT, TEST_ACQUIRE_ACCT_MAX, 1UL, FD_ACCDB_SNAPSHOTS_FULL_AND_INCR );
   fd_accdb_shmem_metrics_t const * shmetrics = fd_accdb_shmetrics( accdb );
-
-  ulong lamports;
-  ulong data_len;
-  uchar owner[ 32UL ];
 
   uchar pk0[ 32UL ] = { 0xD0 };
   uchar pk1[ 32UL ] = { 0xD1 };
@@ -2364,15 +2378,42 @@ test_incremental_cross_fork_override( void ) {
   /* Revert whead. */
   fd_accdb_snapshot_revert_whead( accdb, &recovery );
 
-  /* Assert prior state restored on root fork. */
-  FD_TEST( accdb_read( accdb, root, pk0, &lamports, NULL, &data_len, owner ) );
-  FD_TEST( lamports==100UL );
-  FD_TEST( accdb_read( accdb, root, pk1, &lamports, NULL, &data_len, owner ) );
-  FD_TEST( lamports==200UL );
-  FD_TEST( accdb_read( accdb, root, pk2, &lamports, NULL, &data_len, owner ) );
-  FD_TEST( lamports==300UL );
+  /* Inspect without caching.  The loader still uses cache_idx for
+     the snapshot slot when deciding which versions a retry replaces. */
+  FD_TEST( fd_accdb_lamports( accdb, root, pk0 )==100UL );
+  FD_TEST( fd_accdb_lamports( accdb, root, pk1 )==200UL );
+  FD_TEST( fd_accdb_lamports( accdb, root, pk2 )==300UL );
 
   /* The cross-fork override entries should be removed by purge. */
+  FD_TEST( shmetrics->accounts_total==3UL );
+  FD_TEST( !test_shmem_mem->delta.account_cnt );
+
+  /* A retry modifies pk0, closes pk1, creates pk3 and supplies a
+     redundant tombstone for pk4.  Only rooting publishes the delta. */
+  uchar pk3[ 32UL ] = { 0xD3 };
+  uchar pk4[ 32UL ] = { 0xD4 };
+  incr_fork = fd_accdb_attach_child( accdb, root );
+  fd_accdb_snapshot_load_begin( accdb );
+  FD_TEST( test_snapshot_write_one( accdb, incr_fork, pk0, 20UL, 123UL, 0UL, 0, &replaced )==2 );
+  FD_TEST( test_snapshot_write_one( accdb, incr_fork, pk1, 20UL,   0UL, 0UL, 0, &replaced )==2 );
+  test_snapshot_write_one( accdb, incr_fork, pk3, 20UL, 321UL, 0UL, 0, &replaced );
+  test_snapshot_write_one( accdb, incr_fork, pk4, 20UL,   0UL, 0UL, 0, &replaced );
+  FD_TEST( !test_shmem_mem->delta.account_cnt );
+  fd_accdb_flush_metrics( accdb );
+  fd_accdb_advance_root( accdb, incr_fork );
+  drain_background( accdb );
+  fd_accdb_snapshot_load_end( accdb );
+  FD_TEST( test_shmem_mem->delta.account_cnt==3UL && test_shmem_mem->delta.tombstone_cnt==1UL );
+  FD_TEST( shmetrics->accounts_total==4UL );
+
+  /* Closing the new key discards it. Reopening the deleted key is
+     still a modification relative to the loaded full. */
+  fd_accdb_fork_id_t child = fd_accdb_attach_child( accdb, incr_fork );
+  accdb_write( accdb, child, pk1, 101UL, NULL, 0UL, owner2 );
+  accdb_write( accdb, child, pk3,   0UL, NULL, 0UL, owner2 );
+  fd_accdb_advance_root( accdb, child );
+  drain_background( accdb );
+  FD_TEST( test_shmem_mem->delta.account_cnt==2UL && !test_shmem_mem->delta.tombstone_cnt );
   FD_TEST( shmetrics->accounts_total==3UL );
 
   test_teardown( accdb, fd );
@@ -3422,7 +3463,17 @@ snap_read_check( fd_accdb_t *  accdb,
   ulong lamports = 0UL;
   ulong data_len = 0UL;
   int   exec     = 0;
-  FD_TEST( fd_accdb_read_one_snap( accdb, gen, key, &lamports, &exec, owner, buf, &data_len )!=FD_ACCDB_READ_ONE_NOCACHE_MISS );
+  /* Inspect the chain directly to find the version pinned at gen. */
+  uint *               map;
+  fd_accdb_accmeta_t * pool = par_acc_ele( test_shmem_mem->max_accounts, &map );
+  uint                 idx  = map[ fd_hash32( key, test_shmem_mem->seed ) & (test_shmem_mem->chain_cnt-1UL) ];
+  while( idx!=UINT_MAX && (pool[ idx ].key.generation>gen || memcmp( pool[ idx ].key.pubkey, key, 32UL )) ) {
+    idx = pool[ idx ].map.next;
+  }
+  FD_TEST( idx!=UINT_MAX );
+  uchar actual[ 32UL ];
+  FD_TEST( fd_accdb_snap_read_idx( accdb, gen, idx, actual, &lamports, &exec, owner, buf, &data_len )!=FD_ACCDB_READ_ONE_NOCACHE_MISS );
+  FD_TEST( !memcmp( key, actual, 32UL ) );
   FD_TEST( lamports==expect_lamports && data_len==KEEP_REC_SZ );
   FD_TEST( buf[ 0 ]==expect_byte && buf[ KEEP_REC_SZ-1UL ]==expect_byte );
 }
@@ -3475,7 +3526,7 @@ snap_held_cnt( fd_accdb_shmem_t const * shmem ) {
 static void
 test_snapshot_keep( void ) {
   int fd;
-  fd_accdb_t * accdb = test_setup_ex( &fd, 1024UL, 64UL, 64UL, 64UL, 12UL<<20, tiny_cache_fp(), 1UL, 1UL, 128UL );
+  fd_accdb_t * accdb = test_setup_ex( &fd, 1024UL, 64UL, 64UL, 64UL, 12UL<<20, tiny_cache_fp(), 1UL, 1UL, FD_ACCDB_SNAPSHOTS_FULL_ONLY );
   fd_accdb_shmem_t * shmem = test_shmem_mem;
 
   uchar keys[ KEEP_ACC_CNT ][ 32UL ];
@@ -3560,6 +3611,7 @@ test_snapshot_keep( void ) {
   FD_TEST( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_IDLE );
   FD_TEST( shmem->snap_gen==UINT_MAX && !snap_held_cnt( shmem ) && !shmem->keep_cnt );
   FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==3UL );
+  FD_TEST( !shmem->delta.account_cnt && !shmem->delta.tombstone_cnt );
   { ulong lamports; ulong dl; uchar o[ 32UL ]; FD_TEST( !accdb_read( accdb, f, keys[ 3 ], &lamports, NULL, &dl, o ) ); }
 
   /* Second full snapshot keeps newly superseded versions cleanly */
@@ -3679,7 +3731,7 @@ reclaim_pending( fd_accdb_shmem_t const * shmem,
 static void
 test_snapshot_capture_reclaim( void ) {
   int fd;
-  fd_accdb_t * accdb = test_setup_ex( &fd, 1024UL, 64UL, 64UL, 64UL, 12UL<<20, tiny_cache_fp(), 1UL, 1UL, 128UL );
+  fd_accdb_t * accdb = test_setup_ex( &fd, 1024UL, 64UL, 64UL, 64UL, 12UL<<20, tiny_cache_fp(), 1UL, 1UL, FD_ACCDB_SNAPSHOTS_FULL_ONLY );
   fd_accdb_shmem_t * shmem = test_shmem_mem;
 
   uchar keys[ KEEP_ACC_CNT ][ 32UL ];
@@ -3737,15 +3789,173 @@ test_snapshot_capture_reclaim( void ) {
   test_teardown( accdb, fd );
 }
 
+/* Load a full with enough accounts to leave the first scan empty.
+   Close enough accounts to span multiple reset batches and create
+   one live account in the last, partial bitmap block. */
+
+static void
+test_snapshot_delta_reset( void ) {
+  enum { CLOSED = 600, CHANGED = CLOSED+1 };
+  ulong const base_cnt = 300000UL;
+  int fd;
+  fd_accdb_t * accdb = test_setup_ex( &fd, base_cnt+CHANGED, 32UL, 1024UL, 64UL, 32UL<<20,
+                                      TEST_CACHE_FOOTPRINT, TEST_ACQUIRE_ACCT_MAX, 1UL, FD_ACCDB_SNAPSHOTS_FULL_AND_INCR );
+  fd_accdb_shmem_t * shmem = test_shmem_mem;
+  fd_accdb_fork_id_t root  = fd_accdb_attach_child( accdb, SENTINEL );
+  ulong key[ 4 ] = {0};
+  ulong replaced;
+  fd_accdb_snapshot_load_begin( accdb );
+  for( ulong i=0UL; i<base_cnt; i++ ) {
+    key[ 0 ] = i;
+    FD_TEST( test_snapshot_write_one( accdb, SENTINEL, (uchar const *)key, 1UL, 1UL, 0UL, 0, &replaced )==1 );
+  }
+  fd_accdb_snapshot_load_end( accdb );
+  FD_TEST( !shmem->delta.account_cnt && !shmem->delta.tombstone_cnt );
+
+  fd_accdb_fork_id_t child = fd_accdb_attach_child( accdb, root );
+  for( ulong i=0UL; i<CLOSED; i++ ) {
+    key[ 0 ] = i;
+    accdb_write( accdb, child, (uchar const *)key, 0UL, NULL, 0UL, owner2 );
+  }
+  key[ 0 ] = base_cnt;
+  accdb_write( accdb, child, (uchar const *)key, 2UL, NULL, 0UL, owner2 );
+  fd_accdb_advance_root( accdb, child );
+  drain_background( accdb );
+  FD_TEST( shmem->delta.account_cnt==CHANGED && shmem->delta.tombstone_cnt==CLOSED );
+
+  fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_START_INCR );
+  drain_background( accdb );
+  ulong cursor = 0UL;
+  uint  idx[ CHANGED ];
+  FD_TEST( !fd_accdb_snap_delta( accdb, shmem->snap_gen, &cursor, idx, CHANGED ) );
+  FD_TEST( cursor && cursor<shmem->max_accounts );
+  FD_TEST( fd_accdb_snap_delta( accdb, shmem->snap_gen, &cursor, idx, CHANGED )==CHANGED );
+  FD_TEST( cursor==shmem->max_accounts && idx[ CHANGED-1 ]==shmem->max_accounts-1UL );
+  fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_DONE );
+  drain_background( accdb );
+
+  fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_START_FULL );
+  drain_background( accdb );
+  FD_TEST( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+  FD_TEST( !shmem->delta.account_cnt && !shmem->delta.tombstone_cnt );
+  ulong const * bits = fd_accdb_shmem_delta( shmem );
+  for( ulong i=0UL; i<shmem->delta.word_cnt; i++ ) FD_TEST( !bits[ i ] );
+  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==base_cnt-CLOSED+1UL );
+  FD_TEST( fd_accdb_lamports( accdb, child, (uchar const *)key )==2UL );
+  fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_DONE );
+  drain_background( accdb );
+  FD_TEST( !shmem->done.retiring );
+  test_teardown( accdb, fd );
+}
+
+/* Compare each snapshot with a per-pubkey model, including rewrites
+   between batches.  The small pool forces frequent index reuse. */
+
+static void
+test_snapshot_delta( void ) {
+  int fd;
+  fd_accdb_t * accdb = test_setup_ex( &fd, 2048UL, 32UL, 512UL, 64UL, 32UL<<20,
+                                      TEST_CACHE_FOOTPRINT, TEST_ACQUIRE_ACCT_MAX, 1UL, FD_ACCDB_SNAPSHOTS_FULL_AND_INCR );
+  fd_accdb_shmem_t * shmem = test_shmem_mem;
+  fd_accdb_fork_id_t root  = fd_accdb_attach_child( accdb, SENTINEL );
+  enum { N = 403 };
+  ulong base   [ N ] = {0};
+  ulong live   [ N ] = {0};
+  ulong changed[ N ] = {0};
+  ulong key    [ 4 ] = {0};
+  for( ulong round=1UL; round<=80UL; round++ ) {
+    int full = (round%8UL)==2UL;
+    fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, full ? FD_ACCDB_SNAPSHOT_SYNC_START_FULL : FD_ACCDB_SNAPSHOT_SYNC_START_INCR );
+    drain_background( accdb );
+    FD_TEST( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+    uint gen = shmem->snap_gen;
+    if( full ) {
+      memcpy( base, live, sizeof(base) );
+      memset( changed, 0, sizeof(changed) );
+      FD_TEST( !shmem->delta.account_cnt && !shmem->delta.tombstone_cnt );
+    }
+
+    ulong want[ N ];
+    uint  idx[ 17 ];
+    ulong cursor   = 0UL;
+    ulong pending  = 0UL;
+    ulong expected = 0UL;
+    for( ulong i=0UL; i<N; i++ ) {
+      want[ i ] = changed[ i ] && (base[ i ] || live[ i ]) ? live[ i ] : ULONG_MAX;
+      expected += (ulong)(want[ i ]!=ULONG_MAX);
+    }
+    if( !full ) {
+      FD_TEST( shmem->snap_incr_cnt==expected );
+      pending = fd_accdb_snap_delta( accdb, gen, &cursor, idx, 17UL );
+    }
+
+    for( ulong j=0UL; j<3UL; j++ ) {
+      fd_accdb_fork_id_t child = fd_accdb_attach_child( accdb, root );
+      for( ulong i=0UL; i<N; i++ ) {
+        ulong h = fd_ulong_hash( (round*3UL+j)*N + i );
+        if( !(h&3UL) ) continue;
+        key[ 0 ] = i;
+        ulong lamports = h&4UL ? h : 0UL;
+        accdb_write( accdb, child, (uchar const *)key, lamports, NULL, 0UL, owner2 );
+        if( j ) {
+          changed[ i ] = 1UL;
+          live[ i ]    = lamports;
+        }
+      }
+      if( !j ) {
+        fd_accdb_purge( accdb, child );
+      } else {
+        fd_accdb_advance_root( accdb, child );
+        root = child;
+      }
+      drain_background( accdb );
+      ulong cnt  = 0UL;
+      ulong tomb = 0UL;
+      for( ulong i=0UL; i<N; i++ ) {
+        cnt  += (ulong)(changed[ i ] && (base[ i ] || live[ i ]));
+        tomb += (ulong)(base[ i ] && !live[ i ]);
+      }
+      FD_TEST( shmem->delta.account_cnt==cnt && shmem->delta.tombstone_cnt==tomb );
+    }
+
+    if( !full ) {
+      for(;;) {
+        for( ulong i=0UL; i<pending; i++ ) {
+          ulong lamports;
+          ulong len;
+          int   exec;
+          uchar owner[ 32UL ];
+          int   src = fd_accdb_snap_read_idx( accdb, gen, idx[ i ], (uchar *)key, &lamports, &exec, owner, NULL, &len );
+          FD_TEST( key[ 0 ]<N && lamports==want[ key[ 0 ] ] );
+          FD_TEST( (src==FD_ACCDB_READ_ONE_NOCACHE_MISS)==(!lamports) );
+          want[ key[ 0 ] ] = ULONG_MAX;
+          expected--;
+        }
+        if( cursor==shmem->max_accounts ) break;
+        pending = fd_accdb_snap_delta( accdb, gen, &cursor, idx, 17UL );
+      }
+      FD_TEST( !expected );
+    }
+    fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_DONE );
+    do {
+      drain_background( accdb );
+    } while( shmem->keep_cnt || shmem->done.retiring );
+    ulong used = 0UL;
+    for( ulong i=0UL; i<N; i++ ) used += (ulong)!!(base[ i ] || live[ i ]);
+    FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==used );
+  }
+  test_teardown( accdb, fd );
+}
+
 /* test_snapshot_incr_keep: an incremental keeps only superseded
-   versions belonging to its delta (0..incr_ele_total-1); compaction
+   versions belonging to its delta; compaction
    runs freely without snap_scanned and relocates kept versions via
    offset_fork CAS; DONE sweeps keeps and shadowing tombstones. */
 
 static void
 test_snapshot_incr_keep( void ) {
   int fd;
-  fd_accdb_t * accdb = test_setup_ex( &fd, 1024UL, 64UL, 64UL, 64UL, 12UL<<20, tiny_cache_fp(), 1UL, 1UL, 128UL );
+  fd_accdb_t * accdb = test_setup_ex( &fd, 1024UL, 64UL, 64UL, 64UL, 12UL<<20, tiny_cache_fp(), 1UL, 1UL, FD_ACCDB_SNAPSHOTS_FULL_AND_INCR );
   fd_accdb_shmem_t * shmem = test_shmem_mem;
 
   uchar keys[ KEEP_ACC_CNT ][ 32UL ];
@@ -3759,17 +3969,17 @@ test_snapshot_incr_keep( void ) {
   drain_background( accdb );
   fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_DONE );
   for( int k=0; k<4; k++ ) drain_background( accdb );
-  FD_TEST( !shmem->delta.head );
+  FD_TEST( !shmem->delta.account_cnt );
 
   /* Modify only accounts 0..2 -> delta has 3 entries; account 3 is not in delta */
   f = snap_level( accdb, f, keys, all, (ulong[]){ 200UL, 201UL, 202UL }, 3UL, 0x20 );
-  FD_TEST( shmem->delta.head==3UL );
+  FD_TEST( shmem->delta.account_cnt==3UL );
 
   /* Start incremental snapshot */
   fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_START_INCR );
   drain_background( accdb );
   FD_TEST( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
-  FD_TEST( shmem->incr_ele_total==3UL );
+  FD_TEST( shmem->snap_incr_cnt==3UL );
   uint gen = shmem->snap_gen;
   fd_accdb_shmem_metrics_t const * m = fd_accdb_shmetrics( accdb );
   ulong done_before = m->compactions_completed;
@@ -3789,29 +3999,37 @@ test_snapshot_incr_keep( void ) {
   for( int k=0; k<256; k++ ) drain_background( accdb );
   FD_TEST( m->compactions_completed>done_before );
 
-  /* read_one_snap still returns the exact pre-snapshot versions */
+  /* All three pinned versions remain readable after compaction. */
   for( ulong i=0UL; i<3UL; i++ ) snap_read_check( accdb, gen, keys[ i ], 200UL+i, (uchar)(0x20+i) );
 
-  /* DONE sweeps keeps and account 2's shadowing tombstone */
+  /* Reopen and close account 2 in one fork between DONE and the
+     sweep.  Only the latest rooted deletion counts. */
   fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_DONE );
+  drain_background( accdb );
+  FD_TEST( shmem->snap_gen==UINT_MAX && shmem->keep_cnt==3UL );
+  f = fd_accdb_attach_child( accdb, f );
+  accdb_write( accdb, f, keys[ 2 ], 602UL, NULL, 0UL, owner2 );
+  accdb_write( accdb, f, keys[ 2 ],   0UL, NULL, 0UL, owner2 );
+  fd_accdb_advance_root( accdb, f );
   for( int k=0; k<8; k++ ) drain_background( accdb );
   FD_TEST( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_IDLE );
   FD_TEST( !shmem->keep_cnt && shmem->snap_gen==UINT_MAX );
-  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==3UL );
-  { ulong lamports; ulong dl; uchar o[ 32UL ]; FD_TEST( !accdb_read( accdb, f, keys[ 2 ], &lamports, NULL, &dl, o ) ); }
+  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==4UL );
+  FD_TEST( shmem->delta.account_cnt==4UL && shmem->delta.tombstone_cnt==1UL );
+  FD_TEST( !accdb_read( accdb, f, keys[ 2 ], NULL, NULL, NULL, NULL ) );
 
   test_teardown( accdb, fd );
 }
 
-/* test_snapshot_keep_room: the keep list is sized like the delta.  A
-   slot that could overflow it (the delta overflowed during a full)
+/* test_snapshot_keep_room: a slot that could overflow the keep list
    waits for DONE to root, then roots without keeping. */
 
 static void
 test_snapshot_keep_room( void ) {
   int fd;
-  fd_accdb_t * accdb = test_setup_ex( &fd, 1024UL, 64UL, 64UL, 64UL, 12UL<<20, tiny_cache_fp(), 1UL, 1UL, 4UL );
+  fd_accdb_t * accdb = test_setup_ex( &fd, 1024UL, 64UL, 64UL, 64UL, 12UL<<20, tiny_cache_fp(), 1UL, 1UL, FD_ACCDB_SNAPSHOTS_FULL_AND_INCR );
   fd_accdb_shmem_t * shmem = test_shmem_mem;
+  shmem->keep_max = 4UL;
   ulong const n = 8UL;
   uchar keys[ 8 ][ 32UL ];
   uchar owner[ 32UL ]; memset( owner, 0x55, 32UL );
@@ -3859,6 +4077,7 @@ test_snapshot_keep_room( void ) {
   for( int k=0; k<8; k++ ) drain_background( accdb );
   FD_TEST( !fd_accdb_requests_pending( accdb ) && !shmem->keep_cnt );
   FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==n );
+  FD_TEST( shmem->delta.account_cnt==n && n>shmem->keep_max );
   for( ulong i=0UL; i<n; i++ ) {
     ulong lamports, dl; uchar o[ 32UL ];
     FD_TEST( accdb_read( accdb, f3, keys[ i ], &lamports, NULL, &dl, o ) && lamports==300UL+i );
@@ -3875,7 +4094,7 @@ test_snapshot_keep_room( void ) {
 static void
 test_snapshot_keep_bounded_sweep( void ) {
   int fd;
-  fd_accdb_t * accdb = test_setup_ex( &fd, 16384UL, 64UL, 1024UL, 16UL, 12UL<<20, tiny_cache_fp(), 1UL, 1UL, 1024UL );
+  fd_accdb_t * accdb = test_setup_ex( &fd, 16384UL, 64UL, 1024UL, 16UL, 12UL<<20, tiny_cache_fp(), 1UL, 1UL, FD_ACCDB_SNAPSHOTS_FULL_ONLY );
   fd_accdb_shmem_t * shmem = test_shmem_mem;
 
   ulong const n = 600UL;
@@ -4056,8 +4275,9 @@ main( int     argc,
   test_sentinel_index_wrap();
 
   FD_LOG_NOTICE(( "test_reset ..." ));
-  test_reset( 0UL );
-  test_reset( 16UL );
+  test_reset( FD_ACCDB_SNAPSHOTS_OFF );
+  test_reset( FD_ACCDB_SNAPSHOTS_FULL_ONLY );
+  test_reset( FD_ACCDB_SNAPSHOTS_FULL_AND_INCR );
 
   FD_LOG_NOTICE(( "test_revert_whead ..." ));
   test_revert_whead();
@@ -4137,6 +4357,10 @@ main( int     argc,
 
   FD_LOG_NOTICE(( "test_snapshot_incr_keep ..." ));
   test_snapshot_incr_keep();
+  FD_LOG_NOTICE(( "test_snapshot_delta ..." ));
+  test_snapshot_delta();
+  FD_LOG_NOTICE(( "test_snapshot_delta_reset ..." ));
+  test_snapshot_delta_reset();
 
   FD_LOG_NOTICE(( "test_snapshot_keep_room ..." ));
   test_snapshot_keep_room();
