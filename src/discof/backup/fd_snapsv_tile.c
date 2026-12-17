@@ -2209,6 +2209,9 @@ msg_snapmk( fd_snapsv_t *           ctx,
   switch( msg_type ) {
   case FD_SNAPMK_MSG_FOUND: {
     FD_CHECK_CRIT( msg_sz==sizeof(fd_snapmk_msg_found_t), "ABI mismatch" );
+    /* snapmk reports an incremental again after a failed recycle of its
+       full, which DELETED only the full here */
+    if( snap_map_query( ctx->snap_map, &(snap_key_t){ msg->found.slot, msg->found.base_slot } ) ) break;
     snap_open( ctx, msg->found.slot, msg->found.base_slot, msg->found.pool_idx, msg->found.sz, msg->found.name );
     break;
   }

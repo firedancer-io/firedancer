@@ -73,7 +73,7 @@ fd_accdb_shmem_footprint( ulong max_accounts,
      invalidity in the offset bits (partition_offset==partition_sz),
      not the index, so it remains distinguishable even when no spare
      index value is left. */
-  if( FD_UNLIKELY( partition_cnt>(1UL<<13) ) ) return 0UL;
+  if( FD_UNLIKELY( partition_cnt>FD_ACCDB_PARTITION_CNT_MAX ) ) return 0UL;
   if( FD_UNLIKELY( !joiner_cnt || joiner_cnt>FD_ACCDB_MAX_JOINERS ) ) return 0UL;
 
   if( FD_UNLIKELY( max_accounts>=UINT_MAX ) ) return 0UL;
@@ -119,6 +119,7 @@ fd_accdb_shmem_footprint( ulong max_accounts,
   }
   l = FD_LAYOUT_APPEND( l, alignof(uint),            delta_chain_cnt*sizeof(uint)                            );
   l = FD_LAYOUT_APPEND( l, alignof(fd_accdb_delta_t),max_incremental_accounts*sizeof(fd_accdb_delta_t)       );
+  l = FD_LAYOUT_APPEND( l, alignof(ulong),           fd_accdb_keep_grp_wcnt( chain_cnt )*sizeof(ulong)       );
   return FD_LAYOUT_FINI( l, FD_ACCDB_SHMEM_ALIGN );
 }
 
@@ -175,8 +176,8 @@ fd_accdb_shmem_new( void * shmem,
     return NULL;
   }
 
-  if( FD_UNLIKELY( partition_cnt>(1UL<<13) ) ) {
-    FD_LOG_WARNING(( "partition_cnt must be at most %lu", 1UL<<13 ));
+  if( FD_UNLIKELY( partition_cnt>FD_ACCDB_PARTITION_CNT_MAX ) ) {
+    FD_LOG_WARNING(( "partition_cnt must be at most %lu", FD_ACCDB_PARTITION_CNT_MAX ));
     return NULL;
   }
 
@@ -297,6 +298,7 @@ fd_accdb_shmem_new( void * shmem,
   }
   void * _delta_map  = FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),             delta_chain_cnt*sizeof(uint)                      );
   void * _delta_pool = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_delta_t), max_incremental_accounts*sizeof(fd_accdb_delta_t) );
+  void * _keep_grp   = FD_SCRATCH_ALLOC_APPEND( l, alignof(ulong),            fd_accdb_keep_grp_wcnt( chain_cnt )*sizeof(ulong) );
 
   fd_memset( _acc_map, 0xFF, chain_cnt*sizeof(uint) );
 
@@ -398,6 +400,9 @@ fd_accdb_shmem_new( void * shmem,
 
   accdb->epoch          = 1UL;
   accdb->snapshot_sync  = FD_ACCDB_SNAPSHOT_SYNC_IDLE;
+  accdb->keep_grp_off   = (ulong)_keep_grp - (ulong)shmem;
+  accdb->keep_grp_wcnt  = fd_accdb_keep_grp_wcnt( chain_cnt );
+  fd_accdb_shmem_snap_reset( accdb );
   accdb->joiner_cnt     = 0UL;
   for( ulong i=0UL; i<FD_ACCDB_MAX_JOINERS; i++ ) accdb->joiner_epochs[ i ].val = ULONG_MAX;
 
@@ -536,6 +541,7 @@ fd_accdb_shmem_partition_info( fd_accdb_shmem_t const *          accdb,
   }
   out->bytes_freed       = FD_VOLATILE_CONST( p->bytes_freed );
   out->compaction_offset = FD_VOLATILE_CONST( p->compaction_offset );
+  out->compaction_epoch  = FD_VOLATILE_CONST( p->compaction_ready_epoch );
   out->read_ops          = FD_VOLATILE_CONST( p->read_ops );
   out->bytes_read        = FD_VOLATILE_CONST( p->bytes_read );
   out->write_ops         = FD_VOLATILE_CONST( p->write_ops );
@@ -546,6 +552,47 @@ fd_accdb_shmem_partition_info( fd_accdb_shmem_t const *          accdb,
   uchar compacting       = FD_VOLATILE_CONST( p->compacting_now );
   uchar queued           = FD_VOLATILE_CONST( p->queued );
   out->compaction_state  = compacting ? 2 : ( queued ? 1 : 0 );
+}
+
+int
+fd_accdb_shmem_snap_capture( fd_accdb_shmem_t * accdb ) {
+  /* The accdb partitions might grow after this, but the scan can
+     ignore any later data: newly rooted accounts were exported from
+     cache, and unrooted ones are ignored regardless. */
+  memset( accdb->snap_held, 0, sizeof(accdb->snap_held) );
+  ulong part_max = accdb->partition_max;
+  ulong part_sz  = accdb->partition_sz;
+  for( ulong i=0UL; i<part_max; i++ ) {
+    fd_accdb_shmem_partition_info_t info[ 1 ];
+    fd_accdb_shmem_partition_info( accdb, i, info );
+    ulong sz = info->write_offset_raw;
+    if( FD_UNLIKELY( info->is_write_head && sz>part_sz ) ) return 0; /* mid-rotation, retry */
+    FD_CHECK_CRIT( sz<=part_sz, "accdb partition write_offset exceeds partition size" );
+    if( !sz || info->compaction_offset>=sz ) continue; /* empty, or compacted away */
+    accdb->snap_part_sz[ i ]   = sz;
+    accdb->snap_held[ i>>6 ] |= 1UL<<(i&63UL);
+  }
+  return 1;
+}
+
+ulong
+fd_accdb_shmem_snap_capture_sz( fd_accdb_shmem_t const * accdb,
+                                ulong                    partition_idx ) {
+  if( FD_UNLIKELY( partition_idx>=FD_ACCDB_PARTITION_CNT_MAX ||
+                   !fd_accdb_shmem_snap_is_held( accdb, partition_idx ) ) ) return 0UL;
+  return accdb->snap_part_sz[ partition_idx ];
+}
+
+int
+fd_accdb_shmem_snap_sweeping( fd_accdb_shmem_t const * accdb ) {
+  return !!FD_VOLATILE_CONST( accdb->keep_cnt );
+}
+
+void
+fd_accdb_shmem_snap_scanned( fd_accdb_shmem_t * accdb,
+                             ulong              partition_idx ) {
+  FD_CHECK_CRIT( partition_idx<FD_ACCDB_PARTITION_CNT_MAX, "partition index out of range" );
+  FD_ATOMIC_FETCH_AND_AND( &accdb->snap_held[ partition_idx>>6 ], ~( 1UL<<(partition_idx&63UL) ) );
 }
 
 FD_STATIC_ASSERT( sizeof(((fd_accdb_shmem_writer_barrier_t *)0)->bits)*8UL==FD_ACCDB_MAX_JOINERS, barrier_width );

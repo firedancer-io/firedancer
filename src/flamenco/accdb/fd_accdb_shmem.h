@@ -14,6 +14,11 @@
    are successively colder compaction tiers: partitions at layer K are
    compacted into layer K+1. */
 
+/* FD_ACCDB_PARTITION_CNT_MAX bounds partition_cnt (partition indices
+   are packed into 13 bits of a file offset). */
+
+#define FD_ACCDB_PARTITION_CNT_MAX (1UL<<13)
+
 #define FD_ACCDB_COMPACTION_LAYER_CNT (3UL)
 
 #define FD_ACCDB_COMPACTION_THRESHOLD_PCT (30UL)
@@ -150,6 +155,7 @@ struct fd_accdb_shmem_partition_info {
   ulong write_offset_raw;   /* active head's reservation tip, may exceed the partition size */
   ulong bytes_freed;        /* bytes marked freed within the partition          */
   ulong compaction_offset;  /* current compaction read offset within partition  */
+  ulong compaction_epoch;   /* enqueue order while queued (lower is earlier)     */
   ulong read_ops;
   ulong bytes_read;
   ulong write_ops;
@@ -196,6 +202,42 @@ fd_accdb_shmem_writer_barrier_poll( fd_accdb_shmem_t const *          accdb,
 ulong const *
 fd_accdb_shmem_snapshot_sync( fd_accdb_shmem_t const * accdb );
 
+/* fd_accdb_shmem_snap_capture picks the partitions a full snapshot's
+   disk scan reads: every partition with data not yet compacted away,
+   up to its current write offset.  It holds each of them from
+   compaction until fd_accdb_shmem_snap_scanned releases it.  Run by the
+   accdb tile between its compaction steps (snapshot_sync CAPTURE), so
+   no compaction or reclaim interleaves with it.  Returns 0 if a write
+   head is mid-rotation (call again), 1 once captured. */
+
+int
+fd_accdb_shmem_snap_capture( fd_accdb_shmem_t * accdb );
+
+/* fd_accdb_shmem_snap_capture_sz returns the number of bytes of
+   partition_idx the disk scan reads (from its start), or 0 if it does
+   not read it (or is done with it).  Valid once snapshot_sync is back
+   to RUNNING after CAPTURE. */
+
+ulong
+fd_accdb_shmem_snap_capture_sz( fd_accdb_shmem_t const * accdb,
+                                ulong                    partition_idx );
+
+/* fd_accdb_shmem_snap_sweeping returns 1 while accdb still sweeps what
+   the last snapshot kept.  accdb starts the next snapshot only after
+   that, so a producer should defer its START until this returns 0. */
+
+int
+fd_accdb_shmem_snap_sweeping( fd_accdb_shmem_t const * accdb );
+
+/* fd_accdb_shmem_snap_scanned tells compaction that the running full
+   snapshot's disk scan is done with partition_idx: every record in it
+   the snapshot holds has been resolved (fd_accdb.c "Snapshot keep").
+   Called by the producer while snapshot_sync is RUNNING. */
+
+void
+fd_accdb_shmem_snap_scanned( fd_accdb_shmem_t * accdb,
+                             ulong              partition_idx );
+
 FD_PROTOTYPES_END
 
 /* fd_accdb_delta tracks account addresses changed since a full snap.
@@ -219,7 +261,8 @@ FD_STATIC_ASSERT( __builtin_offsetof(fd_accdb_delta_t, next)==32UL, delta_ele_ne
    - IDLE -> {START_FULL,START_INCR}
    - START_FULL -> RUNNING
    - START_INCR -> {RUNNING,FAIL}
-   - RUNNING -> DONE
+   - RUNNING -> {CAPTURE,DONE}
+   - CAPTURE -> RUNNING
    - FAIL -> DONE
    - DONE -> IDLE */
 #define FD_ACCDB_SNAPSHOT_SYNC_IDLE       (0UL) /* accdb: steady state */
@@ -228,6 +271,9 @@ FD_STATIC_ASSERT( __builtin_offsetof(fd_accdb_delta_t, next)==32UL, delta_ele_ne
 #define FD_ACCDB_SNAPSHOT_SYNC_RUNNING    (3UL) /* accdb: ack, snapshot creation active */
 #define FD_ACCDB_SNAPSHOT_SYNC_DONE       (4UL) /* client: i am done snapshotting */
 #define FD_ACCDB_SNAPSHOT_SYNC_FAIL       (5UL) /* accdb: error during incremental creation */
+#define FD_ACCDB_SNAPSHOT_SYNC_CAPTURE    (6UL) /* client: full snapshot, capture the disk scan
+                                                   (fd_accdb_shmem_snap_capture); accdb: back to
+                                                   RUNNING once captured */
 
 static inline ulong
 fd_accdb_snapshot_sync_state( ulong const * sync ) {

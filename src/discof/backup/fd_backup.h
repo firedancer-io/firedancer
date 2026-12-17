@@ -14,10 +14,11 @@
 #define FD_BACKUP_ORIG_FLUSH          4  /* mk->zp: flush buffer; zp->mk: flushed */
 #define FD_BACKUP_ORIG_DONE           5  /* mk->zp: stop compressing; zp->mk: done */
 #define FD_BACKUP_ORIG_ACC_DISK_BATCH 6  /* mk->zp: batch of cold accounts within one rd frag */
-#define FD_BACKUP_ORIG_DISK_FRAG      7  /* rd->mk: accdb file frag */
+#define FD_BACKUP_ORIG_DISK_FRAG      7  /* rd->mk: accdb file frag (som/eom: first/last of a partition) */
 #define FD_BACKUP_ORIG_ACC_DELTA      8  /* mk->zp: address of account */
 #define FD_BACKUP_ORIG_FAIL           9  /* rd/zp->mk: reset complete */
 #define FD_BACKUP_ORIG_ERROR         10  /* rd/zp->mk: sig is the backup error */
+#define FD_BACKUP_ORIG_DISK_END      11  /* rd->mk: end of the accdb file frags (empty) */
 
 typedef enum {
   FD_BACKUP_SUCCESS = 0,
@@ -26,7 +27,8 @@ typedef enum {
   FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE,
   FD_BACKUP_ERR_SHORT_WRITE,
   FD_BACKUP_ERR_WRITE_FAILED,
-  FD_BACKUP_ERR_MISSING_BASE
+  FD_BACKUP_ERR_MISSING_BASE,
+  FD_BACKUP_ERR_BUSY          /* the snapshot file to recycle is still being read */
 } fd_backup_err_t;
 
 /* FD_BACKUP_CACHE_PARA controls the batch size of ultra-sparse random
@@ -81,7 +83,7 @@ struct fd_backup_start_msg {
   ulong  slot;      /* slot number */
   ulong  slot_lo;   /* lowest appendvec slot this archive may use */
   uint   snap_idx;  /* identifies file descriptor */
-  ushort fork_id;   /* accdb fork ID */
+  uint   root_gen;  /* accdb generation of the snapshot root */
 };
 typedef struct fd_backup_start_msg fd_backup_start_msg_t;
 

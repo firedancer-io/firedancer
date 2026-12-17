@@ -663,7 +663,10 @@ struct fd_replay_tile {
     uint  supported:1;
     uint  active:1;
     uint  incremental:1;
+    uint  bank_held:1;  /* snapmk still uses bank_idx (and the root) */
+    uint  scheduled_held:1; /* rooting waits at scheduled_at_slot (last try) */
     ulong bank_idx;
+    ulong block_height; /* of the snapshot bank */
     ulong scheduled_at_slot;
     ulong full_interval_blocks;
     ulong next_full_block_height;

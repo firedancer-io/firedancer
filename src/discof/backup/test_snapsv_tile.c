@@ -448,6 +448,22 @@ FD_UNIT_TEST( snap_head ) {
   snapsv_env_destroy( env );
 }
 
+/* After a failed recycle, snapmk reports the full (DELETED here) and
+   its newest incremental (still registered here) as found again. */
+FD_UNIT_TEST( snap_found_again ) {
+  snapsv_env_t * env = snapsv_env_create();
+  fd_snapsv_t *  ctx = env->ctx;
+  uchar hash[ 32 ] = {0};
+  snapsv_env_add_snap( env, 100UL, ULONG_MAX, 1000UL, hash, 1 );
+  snapsv_env_add_snap( env, 110UL, 100UL,     100UL,  hash, 1 );
+  snapsv_env_del_snap( env, 100UL, ULONG_MAX );
+  FD_TEST( ctx->snap_cnt_full==0UL && ctx->snap_cnt_incr==1UL );
+  snapsv_env_add_snap( env, 100UL, ULONG_MAX, 1000UL, hash, 1 );
+  snapsv_env_add_snap( env, 110UL, 100UL,     100UL,  hash, 1 );
+  FD_TEST( ctx->snap_cnt_full==1UL && ctx->snap_cnt_incr==1UL );
+  snapsv_env_destroy( env );
+}
+
 FD_UNIT_TEST( snap_get ) {
   snapsv_env_t * env = snapsv_env_create();
   char res[ 128 ];
