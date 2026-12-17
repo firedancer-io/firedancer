@@ -77,7 +77,7 @@ main( int     argc,
 
   ulong child_a = fd_svm_mini_attach_child( mini, root_idx, 11UL );
   FD_TEST( fd_svm_mini_bank( mini, child_a )->f.slot==11UL );
-  fd_banks_mark_bank_frozen( fd_svm_mini_bank( mini, child_a ) );
+  fd_svm_mini_freeze( mini, child_a );
 
   ulong child_b = fd_svm_mini_attach_child( mini, child_a, 12UL );
   FD_TEST( fd_svm_mini_bank( mini, child_b )->f.slot==12UL );

@@ -219,7 +219,7 @@ test_fork_isolation( fd_svm_mini_t * mini,
   fd_accdb_svm_credit( seed_bank, accdb, NULL, &acct_a, 1000UL, 0 );
 
   /* Freeze and advance root so account is rooted */
-  fd_banks_mark_bank_frozen( seed_bank );
+  fd_svm_mini_freeze( mini, seed_idx );
   fd_svm_mini_advance_root( mini, seed_idx );
 
   /* Create two child forks from the new root */
@@ -337,7 +337,7 @@ test_write_lthash( fd_svm_mini_t * mini,
     }
 
     if( round ) break;
-    fd_banks_mark_bank_frozen( bank );
+    fd_svm_mini_freeze( mini, seed_idx );
     fd_svm_mini_advance_root( mini, seed_idx );
     ulong child_idx = fd_svm_mini_attach_child( mini, seed_idx, 12UL );
     bank    = fd_svm_mini_bank   ( mini, child_idx );
