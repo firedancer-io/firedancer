@@ -8,6 +8,7 @@ fd_compute_budget_details_new( fd_compute_budget_details_t * details ) {
   details->has_requested_heap_size                    = 0;
   details->has_loaded_accounts_data_size_limit_update = 0;
   details->is_v1                                      = 0;
+  details->requested_heap_size_instr_index            = 0;
 
   details->compute_unit_limit              = 200000UL;
   details->compute_unit_price              = 0;
@@ -19,5 +20,5 @@ fd_compute_budget_details_new( fd_compute_budget_details_t * details ) {
   details->num_builtin_instrs              = 0UL;
   details->num_non_builtin_instrs          = 0UL;
 
-  details->requested_heap_size_instr_index = 0;
+  details->depleted_units                  = 0UL;
 }

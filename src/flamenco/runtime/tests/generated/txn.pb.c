@@ -461,6 +461,7 @@ fd_exec_test_txn_result_encode( fd_pb_encoder_t * enc,
     if( FD_UNLIKELY( !fd_pb_enc_submsg( enc, 15U, &fd_exec_test_acct_state_desc, &msg->rollback_accounts[ i ] ) ) ) return 0;
   }
   if( msg->return_data_hash && FD_UNLIKELY( !fd_pb_push_fixed64( enc, 16U, msg->return_data_hash ) ) ) return 0;
+  if( msg->depleted_units && FD_UNLIKELY( !fd_pb_push_uint64( enc, 17U, msg->depleted_units ) ) ) return 0;
   return 1;
 }
 
@@ -493,6 +494,9 @@ fd_exec_test_txn_result_decode( fd_pb_inbuf_t * in,
       break;
     case 11:
       if( FD_UNLIKELY( !fd_pb_dec_uint64( tlv, &msg->executed_units ) ) ) return 0;
+      break;
+    case 17:
+      if( FD_UNLIKELY( !fd_pb_dec_uint64( tlv, &msg->depleted_units ) ) ) return 0;
       break;
     case 12:
       if( FD_UNLIKELY( !fd_pb_dec_submsg( in, tlv, spad, &fd_exec_test_fee_details_desc, &msg->fee_details ) ) ) return 0;

@@ -68,6 +68,7 @@ typedef struct fd_exec_test_syscall_effects {
   fd_exec_test_err_kind_t error_kind;
   ulong r0;
   ulong cu_avail;
+  ulong depleted_units;
   ulong heap_hash;
   ulong stack_hash;
   uint input_data_regions_count;
@@ -150,6 +151,7 @@ typedef struct fd_exec_test_validate_vm_fixture {
 #define FD_EXEC_TEST_SYSCALL_EFFECTS_ERROR_KIND_TAG 12
 #define FD_EXEC_TEST_SYSCALL_EFFECTS_R0_TAG 2
 #define FD_EXEC_TEST_SYSCALL_EFFECTS_CU_AVAIL_TAG 3
+#define FD_EXEC_TEST_SYSCALL_EFFECTS_DEPLETED_UNITS_TAG 16
 #define FD_EXEC_TEST_SYSCALL_EFFECTS_HEAP_HASH_TAG 13
 #define FD_EXEC_TEST_SYSCALL_EFFECTS_STACK_HASH_TAG 14
 #define FD_EXEC_TEST_SYSCALL_EFFECTS_INPUT_DATA_REGIONS_TAG 11

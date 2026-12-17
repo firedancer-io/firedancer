@@ -344,12 +344,14 @@ test_prepare_and_execute_resets_txn_cost( void ) {
 
   fd_txn_in_t txn_in = { .txn = &txnp };
   fd_memset( &txn_out.details.txn_cost, 0xa5, sizeof(txn_out.details.txn_cost) );
+  txn_out.details.compute_budget.depleted_units = 123UL;
 
   fd_runtime_prepare_and_execute_txn( &runtime, &bank, &txn_in, &txn_out );
 
   fd_transaction_cost_t zero_cost = {0};
   FD_TEST( txn_out.err.txn_err==FD_RUNTIME_TXN_ERR_UNSUPPORTED_VERSION );
   FD_TEST( !memcmp( &txn_out.details.txn_cost, &zero_cost, sizeof(zero_cost) ) );
+  FD_TEST( !txn_out.details.compute_budget.depleted_units );
   FD_LOG_NOTICE(( "test_prepare_and_execute_resets_txn_cost: PASSED" ));
 }
 

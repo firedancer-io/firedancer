@@ -270,8 +270,9 @@ fd_solfuzz_pb_syscall_run( fd_solfuzz_runner_t * runner,
       }
     }
   }
-  effects->r0 = instr_end_err ? 0 : vm->reg[0]; // Save only on success
-  effects->cu_avail = (ulong)vm->cu;
+  effects->r0             = instr_end_err ? 0 : vm->reg[0]; // Save only on success
+  effects->cu_avail       = (ulong)vm->cu;
+  effects->depleted_units = ctx->txn_out->details.compute_budget.depleted_units;
 
   effects->heap_hash   = fd_solfuzz_hash( vm->heap, vm->heap_max );
   effects->stack_hash  = fd_solfuzz_hash( vm->stack, FD_VM_STACK_MAX );
