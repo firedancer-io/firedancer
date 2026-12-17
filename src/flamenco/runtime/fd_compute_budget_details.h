@@ -10,11 +10,12 @@ FD_PROTOTYPES_BEGIN
 
    https://github.com/anza-xyz/agave/blob/v4.5.0/compute-budget-instruction/src/compute_budget_instruction_details.rs#L39-L51 */
 struct fd_compute_budget_details {
-  uchar has_compute_units_limit_update;
-  uchar has_compute_units_price_update;
-  uchar has_requested_heap_size;
-  uchar has_loaded_accounts_data_size_limit_update;
-  uchar is_v1; /* 1 if the transaction is a V1 transaction, 0 otherwise */
+  uchar  has_compute_units_limit_update;
+  uchar  has_compute_units_price_update;
+  uchar  has_requested_heap_size;
+  uchar  has_loaded_accounts_data_size_limit_update;
+  uchar  is_v1;                          /* 1 if the transaction is a V1 transaction, 0 otherwise */
+  ushort requested_heap_size_instr_index; /* Index of the instruction that requested a heap size. */
 
   ulong compute_unit_limit;              /* Compute unit limit for this transaction. */
   ulong compute_unit_price;              /* Compute unit price for this transaction. */
@@ -31,7 +32,7 @@ struct fd_compute_budget_details {
   ulong num_builtin_instrs;              /* Number of builtin instructions in this transaction. */
   ulong num_non_builtin_instrs;          /* Number of non-builtin instructions in this transaction. */
 
-  ushort requested_heap_size_instr_index; /* Index of the instruction that requested a heap size. */
+  ulong depleted_units;                  /* Compute units drained on VM failure (SIMD-0182). */
 };
 
 typedef struct fd_compute_budget_details fd_compute_budget_details_t;

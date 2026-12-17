@@ -415,8 +415,9 @@ fd_solfuzz_pb_instr_run( fd_solfuzz_runner_t * runner,
 
   /* Capture error code */
 
-  effects->result   = -exec_result;
-  effects->cu_avail = ctx->txn_out->details.compute_budget.compute_meter;
+  effects->result         = -exec_result;
+  effects->cu_avail       = ctx->txn_out->details.compute_budget.compute_meter;
+  effects->depleted_units = ctx->txn_out->details.compute_budget.depleted_units;
 
   /* Don't capture custom error codes if the program is a precompile */
   if( FD_LIKELY( effects->result ) ) {

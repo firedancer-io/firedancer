@@ -284,6 +284,7 @@ fd_exec_test_syscall_effects_encode( fd_pb_encoder_t * enc,
   if( msg->heap_hash && FD_UNLIKELY( !fd_pb_push_fixed64( enc, 13U, msg->heap_hash ) ) ) return 0;
   if( msg->stack_hash && FD_UNLIKELY( !fd_pb_push_fixed64( enc, 14U, msg->stack_hash ) ) ) return 0;
   if( msg->rodata_hash && FD_UNLIKELY( !fd_pb_push_fixed64( enc, 15U, msg->rodata_hash ) ) ) return 0;
+  if( msg->depleted_units && FD_UNLIKELY( !fd_pb_push_uint64( enc, 16U, msg->depleted_units ) ) ) return 0;
   if( msg->r1 && FD_UNLIKELY( !fd_pb_push_uint64( enc, 107U, msg->r1 ) ) ) return 0;
   if( msg->r2 && FD_UNLIKELY( !fd_pb_push_uint64( enc, 108U, msg->r2 ) ) ) return 0;
   if( msg->r3 && FD_UNLIKELY( !fd_pb_push_uint64( enc, 109U, msg->r3 ) ) ) return 0;
@@ -317,6 +318,9 @@ fd_exec_test_syscall_effects_decode( fd_pb_inbuf_t * in,
       break;
     case 3:
       if( FD_UNLIKELY( !fd_pb_dec_uint64( tlv, &msg->cu_avail ) ) ) return 0;
+      break;
+    case 16:
+      if( FD_UNLIKELY( !fd_pb_dec_uint64( tlv, &msg->depleted_units ) ) ) return 0;
       break;
     case 13:
       if( FD_UNLIKELY( !fd_pb_dec_fixed64( tlv, &msg->heap_hash ) ) ) return 0;

@@ -120,6 +120,7 @@ fd_exec_test_instr_effects_encode( fd_pb_encoder_t * enc,
   }
   if( msg->cu_avail && FD_UNLIKELY( !fd_pb_push_uint64( enc, 4U, msg->cu_avail ) ) ) return 0;
   if( msg->return_data_hash && FD_UNLIKELY( !fd_pb_push_fixed64( enc, 6U, msg->return_data_hash ) ) ) return 0;
+  if( msg->depleted_units && FD_UNLIKELY( !fd_pb_push_uint64( enc, 7U, msg->depleted_units ) ) ) return 0;
   return 1;
 }
 
@@ -147,6 +148,9 @@ fd_exec_test_instr_effects_decode( fd_pb_inbuf_t * in,
       break;
     case 4:
       if( FD_UNLIKELY( !fd_pb_dec_uint64( tlv, &msg->cu_avail ) ) ) return 0;
+      break;
+    case 7:
+      if( FD_UNLIKELY( !fd_pb_dec_uint64( tlv, &msg->depleted_units ) ) ) return 0;
       break;
     case 6:
       if( FD_UNLIKELY( !fd_pb_dec_fixed64( tlv, &msg->return_data_hash ) ) ) return 0;

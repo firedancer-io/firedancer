@@ -1228,6 +1228,7 @@ create_txn_result_protobuf_from_txn( fd_exec_test_txn_result_t ** txn_result_out
   txn_result->fee_details.transaction_fee    = txn_out->details.execution_fee;
   txn_result->fee_details.prioritization_fee = txn_out->details.priority_fee;
   txn_result->executed_units                 = txn_out->details.compute_budget.compute_unit_limit - txn_out->details.compute_budget.compute_meter;
+  txn_result->depleted_units                 = txn_out->details.compute_budget.depleted_units;
 
   /* Return data */
   txn_result->return_data_hash = fd_solfuzz_hash( txn_out->details.return_data.data, txn_out->details.return_data.len );

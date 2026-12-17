@@ -31,6 +31,7 @@ typedef struct fd_exec_test_instr_effects {
   uint modified_accounts_count;
   fd_exec_test_acct_state_t * modified_accounts;
   ulong cu_avail;
+  ulong depleted_units;
   ulong return_data_hash;
 } fd_exec_test_instr_effects_t;
 
@@ -56,6 +57,7 @@ typedef struct fd_exec_test_instr_fixture {
 #define FD_EXEC_TEST_INSTR_EFFECTS_CUSTOM_ERR_TAG 2
 #define FD_EXEC_TEST_INSTR_EFFECTS_MODIFIED_ACCOUNTS_TAG 3
 #define FD_EXEC_TEST_INSTR_EFFECTS_CU_AVAIL_TAG 4
+#define FD_EXEC_TEST_INSTR_EFFECTS_DEPLETED_UNITS_TAG 7
 #define FD_EXEC_TEST_INSTR_EFFECTS_RETURN_DATA_HASH_TAG 6
 #define FD_EXEC_TEST_INSTR_FIXTURE_METADATA_TAG 1
 #define FD_EXEC_TEST_INSTR_FIXTURE_INPUT_TAG 2

@@ -101,6 +101,7 @@ typedef struct fd_exec_test_txn_result {
   uint custom_error;
   ulong return_data_hash;
   ulong executed_units;
+  ulong depleted_units;
   bool has_fee_details;
   fd_exec_test_fee_details_t fee_details;
   ulong loaded_accounts_data_size;
@@ -159,6 +160,7 @@ typedef struct fd_exec_test_txn_fixture {
 #define FD_EXEC_TEST_TXN_RESULT_CUSTOM_ERROR_TAG 9
 #define FD_EXEC_TEST_TXN_RESULT_RETURN_DATA_HASH_TAG 16
 #define FD_EXEC_TEST_TXN_RESULT_EXECUTED_UNITS_TAG 11
+#define FD_EXEC_TEST_TXN_RESULT_DEPLETED_UNITS_TAG 17
 #define FD_EXEC_TEST_TXN_RESULT_FEE_DETAILS_TAG 12
 #define FD_EXEC_TEST_TXN_RESULT_LOADED_ACCOUNTS_DATA_SIZE_TAG 13
 #define FD_EXEC_TEST_TXN_RESULT_MODIFIED_ACCOUNTS_TAG 14

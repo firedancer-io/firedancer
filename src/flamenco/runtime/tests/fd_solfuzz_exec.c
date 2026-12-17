@@ -189,6 +189,12 @@ sol_compat_cmp_txn( fd_exec_test_txn_result_t *  expected,
     return 0;
   }
 
+  /* TxnResult -> depleted_units */
+  if( expected->depleted_units != actual->depleted_units ) {
+    FD_LOG_WARNING(( "Depleted units mismatch: expected=%lu actual=%lu", expected->depleted_units, actual->depleted_units ));
+    return 0;
+  }
+
   /* TxnResult -> fee_details */
   if( expected->has_fee_details != actual->has_fee_details ) {
     FD_LOG_WARNING(( "Has fee details mismatch: expected=%d actual=%d", expected->has_fee_details, actual->has_fee_details ));

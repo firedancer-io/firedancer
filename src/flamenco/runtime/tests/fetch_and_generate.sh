@@ -4,7 +4,7 @@ set -euo pipefail
 PROJECT_ROOT=../../../..
 
 # Set protosol version
-PROTO_VERSION="v18.0.0"
+PROTO_VERSION="v19.0.0"
 
 PYTHON=${PYTHON:-python3}
 PROTOS="block.proto bundle.proto context.proto cost.proto elf.proto gossip.proto instr.proto metadata.proto shred.proto txn.proto vm.proto vm_serialization.proto"

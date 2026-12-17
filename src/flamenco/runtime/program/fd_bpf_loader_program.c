@@ -545,10 +545,10 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
     }
   } else {
     /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L399-L415 */
-    /* (SIMD-182) Consume ALL requested CUs on non-Syscall errors */
-    if( FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, deplete_cu_meter_on_vm_failure ) &&
-        exec_err!=FD_VM_ERR_EBPF_SYSCALL_ERROR ) {
-      instr_ctx->txn_out->details.compute_budget.compute_meter = 0UL;
+    if( exec_err!=FD_VM_ERR_EBPF_SYSCALL_ERROR ) {
+      fd_compute_budget_details_t * budget = &instr_ctx->txn_out->details.compute_budget;
+      budget->depleted_units += budget->compute_meter;
+      budget->compute_meter   = 0UL;
     }
 
     /* Remap load and store access violations to more specific account
