@@ -52,7 +52,8 @@ fd_lookup_ipliteral( struct address buf[ static 1 ],
                      int            family );
 
 __attribute__((__visibility__("hidden"))) int
-fd_get_resolv_conf( fd_resolvconf_t * );
+fd_get_resolv_conf( fd_resolvconf_t * conf,
+                    int               ns_family );
 
 __attribute__((__visibility__("hidden"))) int
 fd_res_msend_rc( int,
@@ -106,18 +107,6 @@ fd_dns_ip4_answer( uchar const * answer,
                    ulong         answer_sz,
                    uint *        addrs,
                    ulong         addr_max );
-
-/* fd_dns_nameservers loads the configured IPv4 nameservers from
-   /etc/resolv.conf (falling back to 127.0.0.1).  Returns the count
-   written to addrs (network byte order), or FD_EAI_SYSTEM.  If
-   opt_timeout/opt_attempts are non-NULL they receive the resolv.conf
-   options (or their defaults). */
-
-__attribute__((__visibility__("hidden"))) int
-fd_dns_nameservers( uint * addrs,
-                    ulong  addr_max,
-                    uint * opt_timeout,
-                    uint * opt_attempts );
 
 /* Firedancer extension: pre-opened file descriptors */
 

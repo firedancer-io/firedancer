@@ -26,8 +26,6 @@ static uchar const opt_rr[ OPT_RR_SZ ] = { 0, 0, 41, (uchar)(ANSWER_MTU>>8), (uc
 
 FD_TL ushort fd_adns_ns_port = 53;
 
-#define NS_MAX (3UL) /* MAXNS */
-
 #define REQ_STATE_IDLE    (0)
 #define REQ_STATE_PENDING (1)
 #define REQ_STATE_DONE    (2)
@@ -47,10 +45,13 @@ typedef struct fd_adns_req fd_adns_req_t;
 struct fd_adns_private {
   int   fd;
 
-  uint  ns[ NS_MAX ];
+  uint  ns[ MAXNS ];
   ulong ns_cnt;
   long  retry_nanos;
   uint  attempts;
+
+  long next_send_warn;
+  long next_recv_warn;
 
   ulong           max;
   ulong           active_cnt;  /* PENDING+DONE */
@@ -101,25 +102,24 @@ fd_adns_new( void * shmem,
   fd_adns_t * adns = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_adns_t),     sizeof(fd_adns_t) );
   adns->reqs       = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_adns_req_t), max_reqs*sizeof(fd_adns_req_t) );
 
-  adns->max         = max_reqs;
-  adns->active_cnt  = 0UL;
-  adns->pending_cnt = 0UL;
+  adns->max            = max_reqs;
+  adns->active_cnt     = 0UL;
+  adns->pending_cnt    = 0UL;
+  adns->next_send_warn = 0L;
+  adns->next_recv_warn = 0L;
   for( ulong i=0UL; i<max_reqs; i++ ) adns->reqs[ i ].state = REQ_STATE_IDLE;
 
   /* resolv.conf: nameservers plus retry cadence (timeout is the total
      budget spread over attempts, like the blocking resolver). */
-  uint ns[ NS_MAX ];
-  uint timeout  = 5U;
-  uint attempts = 2U;
-  int  ns_cnt = fd_dns_nameservers( ns, NS_MAX, &timeout, &attempts );
-  if( FD_UNLIKELY( ns_cnt<=0 ) ) {
+  fd_resolvconf_t conf;
+  if( FD_UNLIKELY( fd_get_resolv_conf( &conf, AF_INET )<0 ) ) {
     FD_LOG_WARNING(( "no usable IPv4 nameservers in /etc/resolv.conf" ));
-    ns_cnt = 0;
+    conf = (fd_resolvconf_t){0};
   }
-  adns->ns_cnt = (ulong)ns_cnt;
-  for( ulong i=0UL; i<adns->ns_cnt; i++ ) adns->ns[ i ] = ns[ i ];
-  adns->attempts    = fd_uint_max( attempts, 1U );
-  adns->retry_nanos = ((long)timeout*1000L*1000L*1000L)/(long)adns->attempts;
+  adns->ns_cnt = conf.nns;
+  for( ulong i=0UL; i<adns->ns_cnt; i++ ) adns->ns[ i ] = FD_LOAD( uint, conf.ns[ i ].addr );
+  adns->attempts    = fd_uint_max( conf.attempts, 1U );
+  adns->retry_nanos = ((long)conf.timeout*1000L*1000L*1000L)/(long)adns->attempts;
 
   adns->fd = socket( AF_INET, SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0 );
   if( FD_UNLIKELY( -1==adns->fd ) ) FD_LOG_ERR(( "socket() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
@@ -230,12 +230,28 @@ fd_adns_resolve( fd_adns_t *  adns,
 }
 
 static void
-drain_answers( fd_adns_t * adns );
+warn_socket_error( long *       next_warn,
+                   long         now,
+                   char const * op,
+                   int          err ) {
+  /* Linux can return EINVAL for a blackhole route. */
+  if( err==EBADF || err==ENOTSOCK || err==EFAULT )
+    FD_LOG_ERR(( "%s() failed (%i-%s)", op, err, fd_io_strerror( err ) ));
+
+  if( err==ECONNREFUSED || err==ENETUNREACH || err==EHOSTUNREACH ) return;
+  if( now<*next_warn ) return;
+  *next_warn = now + (long)60e9;
+  FD_LOG_WARNING(( "%s() failed (%i-%s)", op, err, fd_io_strerror( err ) ));
+}
+
+static void
+drain_answers( fd_adns_t * adns,
+               long        now );
 
 static void
 pending_io( fd_adns_t * adns,
             long        now ) {
-  drain_answers( adns );
+  drain_answers( adns, now );
 
   if( FD_LIKELY( !adns->pending_cnt ) ) return;
 
@@ -264,7 +280,7 @@ pending_io( fd_adns_t * adns,
       pkt_sz += OPT_RR_SZ;
     }
 
-    int sent_any = 0, all_eagain = 1;
+    int all_eagain = 1;
     for( ulong j=0UL; j<adns->ns_cnt; j++ ) {
       struct sockaddr_in ns_addr = {
         .sin_family = AF_INET,
@@ -275,23 +291,22 @@ pending_io( fd_adns_t * adns,
       do sent = sendto( adns->fd, pkt, pkt_sz, MSG_NOSIGNAL, fd_type_pun( &ns_addr ), sizeof(ns_addr) );
       while( FD_UNLIKELY( -1L==sent && errno==EINTR ) ); /* retry before charging the attempt */
       if( FD_UNLIKELY( -1L==sent ) ) {
-        if( FD_UNLIKELY( errno!=EAGAIN && errno!=ECONNREFUSED && errno!=ENETUNREACH && errno!=EHOSTUNREACH ) )
-          FD_LOG_ERR(( "sendto() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
-        if( FD_LIKELY( errno!=EAGAIN ) ) all_eagain = 0;
-      } else {
-        sent_any = 1;
+        if( errno==EAGAIN ) continue;
+        warn_socket_error( &adns->next_send_warn, now, "sendto", errno );
       }
+      all_eagain = 0;
     }
     /* Local socket backpressure put nothing on the wire: stay due and
        retry next advance without consuming the attempt */
-    if( FD_UNLIKELY( !sent_any && all_eagain && adns->ns_cnt ) ) { req->deadline_nanos = now; continue; }
+    if( FD_UNLIKELY( all_eagain ) ) { req->deadline_nanos = now; continue; }
     req->sends_left--;
     req->deadline_nanos = now+adns->retry_nanos;
   }
 }
 
 static void
-drain_answers( fd_adns_t * adns ) {
+drain_answers( fd_adns_t * adns,
+               long        now ) {
   for( ulong burst=0UL; burst<RECV_BURST_MAX; burst++ ) {
     uchar answer[ ANSWER_MTU ];
     struct sockaddr_in sa;
@@ -305,8 +320,9 @@ drain_answers( fd_adns_t * adns ) {
     long rlen = recvmsg( adns->fd, &mh, 0 );
     if( FD_LIKELY( rlen<0L ) ) {
       if( FD_LIKELY( errno==EAGAIN || errno==EWOULDBLOCK ) ) break;
-      if( FD_LIKELY( errno==ECONNREFUSED || errno==EINTR ) ) continue;
-      FD_LOG_ERR(( "recvmsg() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+      if( FD_UNLIKELY( errno==EINTR || errno==ECONNREFUSED || errno==ENETUNREACH || errno==EHOSTUNREACH ) ) continue;
+      warn_socket_error( &adns->next_recv_warn, now, "recvmsg", errno );
+      break; /* Leave pending requests on their normal retry schedule. */
     }
     if( FD_UNLIKELY( rlen<12L ) ) continue;
 
@@ -332,10 +348,14 @@ drain_answers( fd_adns_t * adns ) {
     if( FD_UNLIKELY( answer[ 4 ]!=req->query[ 4 ] || answer[ 5 ]!=req->query[ 5 ] ) ) continue;
     if( FD_UNLIKELY( memcmp( answer+12, req->query+12, (ulong)req->qlen-12UL ) ) ) continue;
 
+    int rcode = answer[ 3 ]&15;
+    if( FD_UNLIKELY( rcode==5 ) ) continue; /* REFUSED applies only to this nameserver. */
+
     /* FORMERR/NOTIMP from an EDNS0-unaware server: resend plain.
        Guarantee a send remains, else attempts:1 expires the request
        at the sends_left check instead of retrying. */
-    if( FD_UNLIKELY( ((answer[ 3 ]&15)==1 || (answer[ 3 ]&15)==4) && !req->no_edns ) ) {
+    if( FD_UNLIKELY( rcode==1 || rcode==4 ) ) {
+      if( req->no_edns ) continue; /* Another server may still be rejecting the original query. */
       req->no_edns        = 1;
       req->sends_left     = fd_uint_max( req->sends_left, 1U );
       req->deadline_nanos = 0L; /* due immediately */

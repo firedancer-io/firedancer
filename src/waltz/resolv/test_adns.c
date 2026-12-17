@@ -10,12 +10,8 @@
 #include "../../util/fd_util.h"
 #include "../../util/net/fd_ip4.h"
 
-/* Deterministic fd_adns coverage: no live nameserver.  resolv.conf
-   and /etc/hosts come from memfds (same hook as test_resolv), the
-   nameserver is a loopback blackhole so pending requests only ever
-   expire, and expiry timing is driven through the caller-supplied
-   now.  Wire-answer acceptance is covered by crafting response
-   packets for fd_dns_ip4_answer directly. */
+/* No live nameserver.  resolv.conf and /etc/hosts come from memfds.
+   Loopback sockets supply DNS replies and the caller controls time. */
 
 #define BLACKHOLE_RESOLVCONF "nameserver 127.255.255.254\n"
 #define HOSTS                "10.0.0.1 twohost\n10.0.0.2 twohost\n"
@@ -162,16 +158,48 @@ test_answer_parse( void ) {
   FD_TEST( FD_EAI_AGAIN ==fd_dns_ip4_answer( pkt, sz-1UL, addrs, FD_ADNS_ADDR_MAX ) );
 }
 
-/* End-to-end network completion through fd_adns_advance, against a
-   mock nameserver on a loopback datagram socket (fd_adns_ns_port test
-   hook).  Exercises the source/id/question validation, truncation
-   handling, and PENDING->DONE transition that the direct parser tests
-   bypass. */
+struct mock_query {
+  struct sockaddr_in cli;
+  uchar              pkt[ 512 ];
+  ulong              sz;
+};
+
+/* Both servers should receive the same "peer" question (22 bytes),
+   with an extra 11 byte OPT record on the first attempt. */
+static void
+recv_query( int                 ns_fd,
+            int                 refused_fd,
+            struct mock_query * query,
+            int                 edns ) {
+  socklen_t len = sizeof(query->cli);
+  long sz = recvfrom( ns_fd, query->pkt, sizeof(query->pkt), 0, fd_type_pun( &query->cli ), &len );
+  FD_TEST( sz==(edns ? 33L : 22L) );
+  FD_TEST( query->pkt[ 11 ]==edns ); /* arcount */
+  if( edns ) FD_TEST( query->pkt[ 24 ]==41 ); /* OPT type */
+  query->sz = (ulong)sz;
+
+  struct sockaddr_in cli;
+  uchar pkt[ 512 ];
+  FD_TEST( sz==recvfrom( refused_fd, pkt, sizeof(pkt), 0, fd_type_pun( &cli ), &len ) );
+  FD_TEST( cli.sin_addr.s_addr==query->cli.sin_addr.s_addr && cli.sin_port==query->cli.sin_port );
+  FD_TEST( !memcmp( pkt, query->pkt, query->sz ) );
+}
 
 static void
+send_error( int                       fd,
+            struct mock_query const * query,
+            uchar                     rcode ) {
+  uchar reply[ 512 ];
+  memcpy( reply, query->pkt, query->sz );
+  reply[ 2 ] = 0x81;
+  reply[ 3 ] = (uchar)(0x80|rcode);
+  FD_TEST( query->sz==(ulong)sendto( fd, reply, query->sz, 0, fd_type_pun_const( &query->cli ), sizeof(query->cli) ) );
+}
+
+/* End-to-end network completion against two loopback nameservers. */
+static void
 test_network_completion( void ) {
-  /* Mock nameserver */
-  int ns_fd = socket( AF_INET, SOCK_DGRAM|SOCK_CLOEXEC, 0 );
+  int ns_fd = socket( AF_INET, SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0 );
   FD_TEST( ns_fd>=0 );
   struct sockaddr_in ns_sa = { .sin_family = AF_INET, .sin_addr = { .s_addr = FD_IP4_ADDR( 127, 0, 0, 1 ) } };
   FD_TEST( !bind( ns_fd, fd_type_pun( &ns_sa ), sizeof(ns_sa) ) );
@@ -179,10 +207,21 @@ test_network_completion( void ) {
   FD_TEST( !getsockname( ns_fd, fd_type_pun( &ns_sa ), &ns_sa_len ) );
   fd_adns_ns_port = fd_ushort_bswap( ns_sa.sin_port );
 
-  /* Point the client at it.  attempts:1 exercises the EDNS0 fallback
-     restoring a send after the only attempt was consumed. */
+  int refused_fd = socket( AF_INET, SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0 );
+  FD_TEST( refused_fd>=0 );
+  ns_sa.sin_addr.s_addr = FD_IP4_ADDR( 127, 0, 0, 2 );
+  FD_TEST( !bind( refused_fd, fd_type_pun( &ns_sa ), sizeof(ns_sa) ) );
+
+  /* IPv6 entries must not consume any of the three server slots.
+     The broadcast send fails, 127.0.0.2 refuses, and 127.0.0.1 answers.
+     attempts:1 exercises EDNS0 fallback on the last attempt. */
   FD_TEST( 0==close( fd_etc_resolv_conf_fd ) );
-  fd_etc_resolv_conf_fd = memfd_with( "nameserver 127.0.0.1\noptions attempts:1\n" );
+  fd_etc_resolv_conf_fd = memfd_with( "nameserver fe80::1%lo\n"
+                                      "nameserver ::1\n"
+                                      "nameserver 127.255.255.255\n"
+                                      "nameserver 127.0.0.2\n"
+                                      "nameserver 127.0.0.1\n"
+                                      "options attempts:1\n" );
 
   fd_adns_t * adns = new_adns( 4UL );
   fd_adns_result_t res[ 1 ];
@@ -190,50 +229,82 @@ test_network_completion( void ) {
   FD_TEST( 0==fd_adns_resolve( adns, "peer", 42UL ) );
   FD_TEST( 0==fd_adns_advance( adns, 0L, res ) ); /* sends the query */
 
-  /* Receive the query at the mock server.  The wire packet is the
-     bare "peer" question (22 bytes) plus the 11 byte EDNS0 OPT RR. */
-  uchar query[ 512 ];
-  struct sockaddr_in cli;
-  socklen_t cli_len = sizeof(cli);
-  long qlen = recvfrom( ns_fd, query, sizeof(query), 0, fd_type_pun( &cli ), &cli_len );
-  FD_TEST( qlen==33L );
-  FD_TEST( query[ 11 ]==1 && query[ (ulong)qlen-9L ]==41 ); /* arcount, OPT type */
-  ulong question_sz = 10UL; /* \x04peer\x00 + type + class */
+  struct mock_query edns, plain;
+  recv_query( ns_fd, refused_fd, &edns, 1 );
 
   /* Reply with a wrong id first: must NOT complete the request */
   uchar reply[ 512 ];
   ulong rsz = craft_answer( reply, 0x8180, 1, FD_IP4_ADDR( 9, 9, 9, 9 ), 0U );
-  reply[ 0 ] = (uchar)(query[ 0 ]^0xFF);
-  reply[ 1 ] = query[ 1 ];
-  memcpy( reply+12UL, query+12UL, question_sz ); /* echo question */
-  FD_TEST( rsz==(ulong)sendto( ns_fd, reply, rsz, 0, fd_type_pun( &cli ), cli_len ) );
+  memcpy( reply, edns.pkt, 2UL ); /* query id */
+  FD_TEST( !memcmp( reply+12, edns.pkt+12, 10UL ) ); /* question */
+  reply[ 0 ] ^= 0xFF;
+  FD_TEST( rsz==(ulong)sendto( ns_fd, reply, rsz, 0, fd_type_pun( &edns.cli ), sizeof(edns.cli) ) );
   FD_TEST( 0==fd_adns_advance( adns, 1L, res ) );
+  reply[ 0 ] ^= 0xFF;
 
   /* Correct id but mangled question: must NOT complete */
-  reply[ 0 ] = query[ 0 ]; reply[ 1 ] = query[ 1 ];
   reply[ 13 ] ^= 0x20;
-  FD_TEST( rsz==(ulong)sendto( ns_fd, reply, rsz, 0, fd_type_pun( &cli ), cli_len ) );
+  FD_TEST( rsz==(ulong)sendto( ns_fd, reply, rsz, 0, fd_type_pun( &edns.cli ), sizeof(edns.cli) ) );
   FD_TEST( 0==fd_adns_advance( adns, 2L, res ) );
   reply[ 13 ] ^= 0x20;
 
-  /* FORMERR (EDNS0-unaware server): must not complete, but must
-     resend the query immediately without the OPT RR */
-  reply[ 3 ] = (uchar)((reply[ 3 ]&0xF0)|1);
-  FD_TEST( rsz==(ulong)sendto( ns_fd, reply, rsz, 0, fd_type_pun( &cli ), cli_len ) );
+  /* FORMERR must trigger an immediate retry without the OPT record. */
+  send_error( ns_fd, &edns, 1 );
   FD_TEST( 0==fd_adns_advance( adns, 3L, res ) );
-  FD_TEST( 0==fd_adns_advance( adns, 4L, res ) ); /* resend fires */
-  uchar query2[ 512 ];
-  long q2len = recvfrom( ns_fd, query2, sizeof(query2), 0, fd_type_pun( &cli ), &cli_len );
-  FD_TEST( q2len==22L && query2[ 11 ]==0 ); /* plain query, no OPT */
-  reply[ 3 ] = (uchar)(reply[ 3 ]&0xF0);
+  recv_query( ns_fd, refused_fd, &plain, 0 );
 
-  /* Valid reply: completes with the answer address */
-  FD_TEST( rsz==(ulong)sendto( ns_fd, reply, rsz, 0, fd_type_pun( &cli ), cli_len ) );
-  FD_TEST( 1==fd_adns_advance( adns, 5L, res ) );
+  /* A late NOTIMP from the other server must neither end the lookup
+     nor restart the plain retry. */
+  long deadline = fd_adns_next_deadline( adns );
+  send_error( refused_fd, &edns, 4 );
+  FD_TEST( 0==fd_adns_advance( adns, 4L, res ) );
+  FD_TEST( fd_adns_next_deadline( adns )==deadline );
+
+  /* REFUSED from one server must not preempt the other's answer. */
+  send_error( refused_fd, &plain, 5 );
+  FD_TEST( 0==fd_adns_advance( adns, 5L, res ) );
+
+  /* A queued answer still wins at the final deadline. */
+  FD_TEST( rsz==(ulong)sendto( ns_fd, reply, rsz, 0, fd_type_pun( &plain.cli ), sizeof(plain.cli) ) );
+  FD_TEST( 1==fd_adns_advance( adns, deadline, res ) );
   FD_TEST( res->req_id==42UL && !res->err && res->addr_cnt==1UL );
   FD_TEST( res->addrs[ 0 ]==FD_IP4_ADDR( 9, 9, 9, 9 ) );
 
   fd_adns_delete( fd_adns_leave( adns ) );
+
+  /* If both servers refuse, the request expires at its original deadline. */
+  FD_TEST( 0==close( fd_etc_resolv_conf_fd ) );
+  fd_etc_resolv_conf_fd = memfd_with( "nameserver 127.0.0.1\n"
+                                      "nameserver 127.0.0.2\n"
+                                      "options attempts:1\n" );
+  adns = new_adns( 1UL );
+  FD_TEST( 0==fd_adns_resolve( adns, "peer", 43UL ) );
+  FD_TEST( 0==fd_adns_advance( adns, 0L, res ) );
+  long expiry = fd_adns_next_deadline( adns );
+  recv_query( ns_fd, refused_fd, &edns, 1 );
+  send_error( ns_fd,      &edns, 5 );
+  send_error( refused_fd, &edns, 5 );
+  FD_TEST( 0==fd_adns_advance( adns, 1L, res ) );
+  FD_TEST( fd_adns_next_deadline( adns )==expiry );
+  FD_TEST( 1==fd_adns_advance( adns, expiry, res ) );
+  FD_TEST( res->req_id==43UL && res->err==FD_EAI_AGAIN && !res->addr_cnt );
+
+  /* Without a valid answer, a late EDNS rejection must not grant
+     another send after the one plain retry. */
+  FD_TEST( 0==fd_adns_resolve( adns, "peer", 44UL ) );
+  FD_TEST( 0==fd_adns_advance( adns, expiry, res ) );
+  recv_query( ns_fd, refused_fd, &edns, 1 );
+  send_error( ns_fd, &edns, 1 ); /* FORMERR */
+  FD_TEST( 0==fd_adns_advance( adns, expiry+1L, res ) );
+  recv_query( ns_fd, refused_fd, &plain, 0 );
+  deadline = fd_adns_next_deadline( adns );
+  send_error( refused_fd, &edns, 4 ); /* NOTIMP */
+  FD_TEST( 0==fd_adns_advance( adns, expiry+2L, res ) );
+  FD_TEST( 1==fd_adns_advance( adns, deadline, res ) );
+  FD_TEST( res->req_id==44UL && res->err==FD_EAI_AGAIN && !res->addr_cnt );
+
+  fd_adns_delete( fd_adns_leave( adns ) );
+  FD_TEST( 0==close( refused_fd ) );
   FD_TEST( 0==close( ns_fd ) );
   fd_adns_ns_port = 53;
 }
@@ -250,6 +321,11 @@ main( int     argc,
   test_expiry_and_requeue();
   test_backpressure();
   test_answer_parse();
+
+  /* If every send fails, the lookup should still expire normally. */
+  FD_TEST( 0==close( fd_etc_resolv_conf_fd ) );
+  fd_etc_resolv_conf_fd = memfd_with( "nameserver 127.255.255.255\n" );
+  test_expiry_and_requeue();
   test_network_completion();
 
   FD_LOG_NOTICE(( "pass" ));
