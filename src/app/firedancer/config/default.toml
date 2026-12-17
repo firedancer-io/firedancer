@@ -1024,6 +1024,11 @@ telemetry = true
     #
     #  snapmk, snaprd, snapsv, snapzp
     #
+    # When [layout.affinity] is specified manually, these tiles are
+    # placed after all other tiles (in the order snapmk, snapzp, snaprd,
+    # snapsv) and float automatically if no trailing affinity entries
+    # are provided for them.
+    #
     # These tiles do not use up CPU cycles while idle but increase
     # memory usage (typically by a few GiB).
     #
