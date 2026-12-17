@@ -71,7 +71,7 @@ test_v5_update_matches_v4( fd_rng_t * rng ) {
         .current_epoch   = epoch,
       };
       fd_acc_t acc4 = { .data = data, .data_len = FD_VOTE_STATE_V4_SZ };
-      vote_update_apply( v4, &acc4, &upd );
+      vote_update_apply( v4, &acc4, &upd, 1 );
       vote_update_apply_v5( v5, &upd );
       convert_copy( v4, scratch, data );
       FD_TEST( fd_memeq( &scratch->v5, v5, sizeof(fd_vote_state_v5_t) ) );
@@ -91,16 +91,16 @@ put_vote_account( fd_svm_mini_t *     mini,
 }
 
 static void
-modify_vote_account( fd_bank_t *           bank,
-                     fd_accdb_t *          accdb,
-                     fd_pubkey_t const *   pk,
-                     vote_update_t const * upd,
-                     fd_vote_queue_t *     q ) {
+modify_vote_account( fd_bank_t *         bank,
+                     fd_accdb_t *        accdb,
+                     fd_pubkey_t const * pk,
+                     vote_update_t *     upd,
+                     fd_vote_queue_t *   q ) {
   static fd_vote_state_versioned_t vs[1];
   fd_acc_t acc;
   if( !vote_account_open( bank, accdb, pk, vs, &acc ) ) return;
-  vote_update_apply( vs, &acc, upd );
-  vote_account_store( bank, accdb, NULL, &acc, vs, NULL, q );
+  vote_update_apply( vs, &acc, upd, fd_bank_report_runtime_diffs( bank ) );
+  vote_account_store( bank, accdb, NULL, &acc, vs, upd, 1UL, NULL, q );
 }
 
 static void
