@@ -48,7 +48,7 @@ bench_setup( ulong writes_per_slot ) {
   int fd = memfd_create( "accdb_cleanup_bench", 0 );
   if( FD_UNLIKELY( fd<0 ) ) FD_LOG_ERR(( "memfd_create failed" ));
 
-  ulong shmem_fp = fd_accdb_shmem_footprint( max_accounts,
+  ulong shmem_fp = fd_accdb_shmem_footprint( max_accounts, 0UL,
                                               BENCH_MAX_LIVE_SLOTS,
                                               max_writes,
                                               BENCH_PARTITION_CNT,
@@ -61,7 +61,7 @@ bench_setup( ulong writes_per_slot ) {
   FD_TEST( shmem_mem );
   fd_accdb_shmem_t * shmem = fd_accdb_shmem_join(
       fd_accdb_shmem_new( shmem_mem,
-                          max_accounts,
+                          max_accounts, 0UL,
                           BENCH_MAX_LIVE_SLOTS,
                           max_writes,
                           BENCH_PARTITION_CNT,
