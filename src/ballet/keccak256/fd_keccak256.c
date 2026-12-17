@@ -77,3 +77,9 @@ fd_keccak256_hash( void const * _data,
 
   return _hash;
 }
+
+void
+fd_keccak256_p1600( ulong state[ 25 ],
+                    ulong round_cnt ) {
+  KeccakP1600_plain64_Permute_Nrounds( (KeccakP1600_plain64_state *)state, (uint)round_cnt );
+}

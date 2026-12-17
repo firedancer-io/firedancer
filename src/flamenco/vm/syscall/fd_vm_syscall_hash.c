@@ -3,7 +3,7 @@
 #include "../../../ballet/keccak256/fd_keccak256.h"
 #include "../../../ballet/sha512/fd_sha512.h"
 
-/* Syscalls for sha256, keccak256, sha512. */
+/* Syscalls for sha256, keccak256, sha512, keccak_p1600. */
 
 /* Agave has a single generic hash syscall:
    https://github.com/anza-xyz/agave/blob/v4.5.0/syscalls/src/lib.rs#L2823-L2893
@@ -171,6 +171,48 @@ fd_vm_syscall_sol_sha512( /**/            void *  _vm,
   }
 
   fd_sha512_fini( sha, hash_result );
+  vm->reg[0] = 0UL;
+  return FD_VM_SUCCESS;
+}
+
+/* https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0579-keccak-p1600-syscall.md */
+
+int
+fd_vm_syscall_sol_keccak_p1600( /**/            void *  _vm,
+                                /**/            ulong   state_addr,
+                                /**/            ulong   rounds,
+                                FD_PARAM_UNUSED ulong   r3,
+                                FD_PARAM_UNUSED ulong   r4,
+                                FD_PARAM_UNUSED ulong   r5 ) {
+  fd_vm_t * vm = (fd_vm_t *)_vm;
+
+  if( FD_UNLIKELY( rounds!=12UL && rounds!=24UL ) ) {
+    FD_VM_ERR_FOR_LOG_SYSCALL( vm, FD_VM_SYSCALL_ERR_INVALID_ATTRIBUTE );
+    return FD_VM_SYSCALL_ERR_INVALID_ATTRIBUTE;
+  }
+
+  FD_VM_CU_UPDATE( vm, FD_VM_KECCAK_P1600_BASE_COST + rounds*FD_VM_KECCAK_P1600_ROUND_COST );
+
+  if( FD_UNLIKELY( !fd_ulong_is_aligned( state_addr, FD_VM_ALIGN_RUST_U64 ) ) ) {
+    FD_VM_ERR_FOR_LOG_SYSCALL( vm, FD_VM_SYSCALL_ERR_UNALIGNED_POINTER );
+    return FD_VM_SYSCALL_ERR_UNALIGNED_POINTER;
+  }
+
+  fd_vm_haddr_query_t state_query = {
+    .vaddr    = state_addr,
+    .align    = FD_VM_ALIGN_RUST_U8,
+    .sz       = 25UL*sizeof(ulong),
+    .is_slice = 0,
+  };
+  fd_vm_haddr_query_t * queries[] = { &state_query };
+  FD_VM_TRANSLATE_MUT( vm, queries );
+
+  /* alignment */
+  ulong state[ 25 ];
+  memcpy( state, state_query.haddr, sizeof(state) );
+  fd_keccak256_p1600( state, rounds );
+  memcpy( state_query.haddr, state, sizeof(state) );
+
   vm->reg[0] = 0UL;
   return FD_VM_SUCCESS;
 }

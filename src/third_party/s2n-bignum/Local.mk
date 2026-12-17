@@ -90,8 +90,7 @@ S2N_BIGNUM_ASMS:=\
   x86/secp256k1/bignum_tomont_p256k1 \
   x86/secp256k1/bignum_tomont_p256k1_alt \
   x86/secp256k1/bignum_triple_p256k1 \
-  x86/secp256k1/bignum_triple_p256k1_alt \
-  x86/sha3/sha3_keccak_f1600
+  x86/secp256k1/bignum_triple_p256k1_alt
 $(call add-asms,$(S2N_BIGNUM_ASMS),fd_ballet)
 endif
 ifdef FD_HAS_ARM
@@ -149,8 +148,7 @@ S2N_BIGNUM_ASMS:=\
   arm/secp256k1/bignum_neg_p256k1 \
   arm/secp256k1/bignum_sub_p256k1 \
   arm/secp256k1/bignum_tomont_p256k1 \
-  arm/secp256k1/bignum_triple_p256k1 \
-  arm/sha3/sha3_keccak_f1600
+  arm/secp256k1/bignum_triple_p256k1
 $(call add-asms,$(S2N_BIGNUM_ASMS),fd_ballet)
 endif
 endif

@@ -2489,6 +2489,13 @@ fd_feature_id_t const ids[] = {
     .implemented               = 1,
     .cleaned_up                = 0 },
 
+  { .index                     = offsetof(fd_features_t, enable_keccak_p1600_syscall)>>3,
+    .id                        = {"\x04\xc6\xfc\x20\xf0\x35\xd1\x59\x4a\x24\x98\xf2\x72\x2f\x24\x8e\x5a\x73\x5d\x68\x2a\x47\xa7\x51\xf1\xa1\xbb\x4e\x00\x00\x00\x00"},
+                                 /* KeccakP16oo11111111111111111111111111111111 */
+    .name                      = "enable_keccak_p1600_syscall",
+    .implemented               = 0,
+    .cleaned_up                = 0 },
+
   { .index = ULONG_MAX }
 };
 
@@ -2822,6 +2829,7 @@ typedef struct fd_feature_id_lookup_entry fd_feature_id_lookup_entry_t;
 #define MAP_PERFECT_314 0xf3c6b09362953438UL, .val = &ids[314]
 #define MAP_PERFECT_315 0xad6e00a42224dd2cUL, .val = &ids[315]
 #define MAP_PERFECT_316 0xd1c6c076ac3fd910UL, .val = &ids[316]
+#define MAP_PERFECT_317 0x59d135f020fcc604UL, .val = &ids[317]
 
 #include "../../util/tmpl/fd_map_perfect.c"
 
@@ -3149,4 +3157,5 @@ FD_STATIC_ASSERT( offsetof( fd_features_t, single_program_runtime_environment   
 FD_STATIC_ASSERT( offsetof( fd_features_t, early_instruction_trace_overflow_detection              )>>3==314UL, layout );
 FD_STATIC_ASSERT( offsetof( fd_features_t, enable_sol_multi3                                       )>>3==315UL, layout );
 FD_STATIC_ASSERT( offsetof( fd_features_t, increase_tx_v1_account_lock_limit_96                    )>>3==316UL, layout );
+FD_STATIC_ASSERT( offsetof( fd_features_t, enable_keccak_p1600_syscall                             )>>3==317UL, layout );
 FD_STATIC_ASSERT( sizeof( fd_features_t )>>3==FD_FEATURE_ID_CNT, layout );

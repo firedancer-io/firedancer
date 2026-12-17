@@ -911,6 +911,38 @@ FD_VM_SYSCALL_DECL( sol_keccak256 );
 FD_VM_SYSCALL_DECL( sol_sha256    );
 FD_VM_SYSCALL_DECL( sol_sha512    );
 
+/* syscall(79644085) "sol_keccak_p1600"
+   See SIMD-0579.
+
+   Applies the Keccak-p[1600,rounds] permutation in place.
+
+   Inputs:
+
+     arg0 - state, ulong VM pointer, indexed [0,25), 8 byte aligned
+     arg1 - rounds, 12 or 24
+     arg2 - ignored
+     arg3 - ignored
+     arg4 - ignored
+
+   Return:
+
+     FD_VM_SYSCALL_ERR_INVALID_ATTRIBUTE: rounds is neither 12 nor 24.
+     vm->reg[0] unchanged.  Compute budget unchanged.
+
+     FD_VM_SYSCALL_ERR_COMPUTE_BUDGET_EXCEEDED: insufficient compute budget.
+     vm->reg[0] unchanged.  Compute budget decremented.
+
+     FD_VM_SYSCALL_ERR_UNALIGNED_POINTER: state not 8 byte aligned.
+     vm->reg[0] unchanged.  Compute budget decremented.
+
+     FD_VM_SYSCALL_ERR_SEGFAULT: bad address range for state.
+     vm->reg[0] unchanged.  Compute budget decremented.
+
+     FD_VM_SUCCESS: success.  vm->reg[0]=0 and state holds the permuted
+     state.  Compute budget decremented. */
+
+FD_VM_SYSCALL_DECL( sol_keccak_p1600 );
+
 /* syscall(c4947c21) sol_poseidon computes the Poseidon hash on an array of input values.
    See SIMD-0129.
 

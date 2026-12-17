@@ -135,7 +135,8 @@ typedef int
 #define FD_SBPF_SYSCALL_SHA512          (0x04U)
 #define FD_SBPF_SYSCALL_BIG_MOD_EXP     (0x08U)
 #define FD_SBPF_SYSCALL_MULTI3          (0x10U)
-#define FD_SBPF_SYSCALL_ALL             (0x1fU)
+#define FD_SBPF_SYSCALL_KECCAK_P1600    (0x20U)
+#define FD_SBPF_SYSCALL_ALL             (0x3fU)
 
 /* FD_SBPF_SYSCALLS lists all syscalls as
    X( murmur3_32(name), name, VM handler, gate ).
@@ -189,6 +190,7 @@ typedef int
   X( 0x334fd5edU, "sol_alt_bn128_compression",             fd_vm_syscall_sol_alt_bn128_compression,             FD_SBPF_SYSCALL_BASE            ) \
   X( 0xc4947c21U, "sol_poseidon",                          fd_vm_syscall_sol_poseidon,                          FD_SBPF_SYSCALL_BASE            ) \
   X( 0xdb0f6d13U, "sol_multi3",                            fd_vm_syscall_sol_multi3,                            FD_SBPF_SYSCALL_MULTI3          ) \
+  X( 0x79644085U, "sol_keccak_p1600",                      fd_vm_syscall_sol_keccak_p1600,                      FD_SBPF_SYSCALL_KECCAK_P1600    ) \
   FD_SBPF_SYSCALLS_BIG_MOD_EXP( X )
 
 /* Syscall tables are perfect hash tables indexed by

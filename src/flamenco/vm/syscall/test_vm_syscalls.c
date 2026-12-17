@@ -348,6 +348,8 @@ test_syscall_set( void ) {
   uint alloc_free_key = fd_murmur3_32( "sol_alloc_free_", 15UL, 0U );
   uint multi3_key     = fd_murmur3_32( "sol_multi3",      10UL, 0U );
   FD_TEST( multi3_key==0xdb0f6d13U );
+  uint p1600_key      = fd_murmur3_32( "sol_keccak_p1600", 16UL, 0U );
+  FD_TEST( p1600_key==0x79644085U );
 
   fd_features_t features[1];
   fd_features_disable_all( features );
@@ -364,11 +366,18 @@ test_syscall_set( void ) {
   FD_TEST( fd_vm_syscall_query( multi3_key, fd_vm_syscall_set( 0UL, features, 0 ) ) );
   FD_TEST( fd_vm_syscall_query( multi3_key, fd_vm_syscall_set( 0UL, features, 1 ) ) );
 
+  FD_TEST( !fd_vm_syscall_query( p1600_key, fd_vm_syscall_set( 0UL, features, 0 ) ) );
+  features->enable_keccak_p1600_syscall = 5UL;
+  FD_TEST( !fd_vm_syscall_query( p1600_key, fd_vm_syscall_set( 4UL, features, 0 ) ) );
+  FD_TEST( fd_vm_syscall_query( p1600_key, fd_vm_syscall_set( 5UL, features, 0 ) )->func==fd_vm_syscall_sol_keccak_p1600 );
+  FD_TEST( fd_vm_syscall_query( p1600_key, fd_vm_syscall_set( 5UL, features, 1 ) ) );
+
   FD_TEST( fd_vm_syscall_set( 0UL, NULL, 0 )==FD_SBPF_SYSCALL_ALL );
   FD_TEST(  fd_vm_syscall_query( alloc_free_key, fd_vm_syscall_set( 0UL, NULL, 0 ) ) );
   FD_TEST( !fd_vm_syscall_query( alloc_free_key, fd_vm_syscall_set( 0UL, NULL, 1 ) ) );
   FD_TEST(  fd_vm_syscall_query( multi3_key,     fd_vm_syscall_set( 0UL, NULL, 0 ) ) );
   FD_TEST(  fd_vm_syscall_query( multi3_key,     fd_vm_syscall_set( 0UL, NULL, 1 ) ) );
+  FD_TEST(  fd_vm_syscall_query( p1600_key,      fd_vm_syscall_set( 0UL, NULL, 0 ) ) );
 }
 
 static void
