@@ -148,9 +148,10 @@ FD_STATIC_ASSERT( FD_PACK_MAX_TXN_COST < (ulong)UINT_MAX, fd_pack_max_cost );
 #define FD_PACK_MAX_COST_PER_BLOCK_LOWER_BOUND      (50000000UL)
 #define FD_PACK_MAX_WRITE_COST_PER_ACCT_LOWER_BOUND (20000000UL)
 
-/* The 200ms slot params (simd 0286, simd 0525).  Clusters with a larger
+/* The largest block cost limit of any slot params regime, including
+   all raise_block_limit_200ms feature gates.  Clusters with a larger
    block cost limit are not supported. */
-#define FD_PACK_MAX_COST_PER_BLOCK_UPPER_BOUND      ( 50000000UL)
+#define FD_PACK_MAX_COST_PER_BLOCK_UPPER_BOUND      (100000000UL)
 #define FD_PACK_MAX_WRITE_COST_PER_ACCT_UPPER_BOUND ( FD_PACK_MAX_COST_PER_BLOCK_UPPER_BOUND * 4UL / 10UL ) /* simd 0306 */
 
 /* https://github.com/anza-xyz/agave/blob/v4.5.0/cost-model/src/block_cost_limits.rs#L35-L37 */

@@ -1,6 +1,7 @@
 #include "fd_cost_tracker.h"
 #include "fd_slot_params.h"
 #include "fd_runtime.h"
+#include "../../disco/pack/fd_pack_cost.h"
 #include <string.h>
 
 /* SIMD-525: verify fd_cost_tracker_init applies the per-regime
@@ -36,6 +37,41 @@ test_cost_tracker_init_reconciliation( fd_cost_tracker_t * ct ) {
   FD_TEST( ct->block_cost_limit  ==50000000UL );
   FD_TEST( ct->account_cost_limit==20000000UL );
   FD_TEST( ct->data_size_limit   ==50000000UL );
+}
+
+static void
+test_cost_tracker_max_block_units( fd_cost_tracker_t * ct ) {
+  fd_slot_params_t params = FD_SLOT_PARAMS_200MS;
+  params.max_block_units = FD_SLOT_PARAMS_MAX_BLOCK_UNITS;
+  fd_cost_tracker_init( ct, &params );
+  FD_TEST( ct->block_cost_limit  ==FD_SLOT_PARAMS_MAX_BLOCK_UNITS );
+  FD_TEST( ct->account_cost_limit==20000000UL );
+  FD_TEST( ct->data_size_limit   ==50000000UL );
+
+  ct->bench_max_cost_per_block = 540000000UL;
+  fd_cost_tracker_init( ct, &params );
+  FD_TEST( ct->block_cost_limit==540000000UL );
+  ct->bench_max_cost_per_block = 0UL;
+  fd_cost_tracker_init( ct, &params );
+
+  static fd_txn_out_t txn_out = {0};
+  for( ulong i=0UL; i<MAX_TX_ACCOUNT_LOCKS; i++ ) txn_out.accounts.is_writable[ i ] = 1;
+  txn_out.details.txn_cost.transaction.signature_cost = FD_PACK_COST_PER_SIGNATURE;
+  ulong writes = 0UL;
+  for(;;) {
+    ulong cnt = fd_ulong_min( MAX_TX_ACCOUNT_LOCKS, FD_RUNTIME_MAX_TXN_ACC_WRITES_PER_SLOT-writes );
+    if( !cnt ) break;
+    txn_out.accounts.cnt = cnt;
+    for( ulong i=0UL; i<cnt; i++ ) FD_STORE( ulong, txn_out.accounts.keys[ i ].uc, writes+i+1UL );
+    txn_out.details.txn_cost.transaction.write_lock_cost = (uint)(FD_WRITE_LOCK_UNITS*cnt);
+    FD_TEST( fd_cost_tracker_try_add_cost( ct, &txn_out )==FD_COST_TRACKER_SUCCESS );
+    writes += cnt;
+  }
+  FD_TEST( ct->block_cost<=FD_SLOT_PARAMS_MAX_BLOCK_UNITS );
+  txn_out.accounts.cnt = 1UL;
+  FD_STORE( ulong, txn_out.accounts.keys[ 0 ].uc, writes+1UL );
+  txn_out.details.txn_cost.transaction.write_lock_cost = FD_WRITE_LOCK_UNITS;
+  FD_TEST( fd_cost_tracker_try_add_cost( ct, &txn_out )==FD_COST_TRACKER_ERROR_WOULD_EXCEED_BLOCK_MAX_LIMIT );
 }
 
 static void
@@ -212,6 +248,7 @@ int main( int argc, char ** argv ) {
   FD_LOG_NOTICE(( "fd_cost_tracker_footprint: %lu", fd_cost_tracker_footprint() ));
 
   test_cost_tracker_init_reconciliation( cost_tracker );
+  test_cost_tracker_max_block_units( cost_tracker );
   test_cost_tracker_block_limit( cost_tracker );
   test_cost_tracker_account_limit( cost_tracker );
   test_cost_tracker_txn_cost_sum( cost_tracker );
