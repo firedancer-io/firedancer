@@ -117,6 +117,17 @@ typedef struct {
   fd_txncache_shmem_t * shmem;
 } test_txncache_t;
 
+static fd_txncache_t *
+join_txncache_sized( fd_wksp_t *           wksp,
+                     fd_txncache_shmem_t * shmem,
+                     ulong                 max_live_slots ) {
+  ulong ljoin_fp = fd_txncache_footprint( max_live_slots );
+  void * ljoin_raw = test_alloc( wksp, fd_txncache_align(), ljoin_fp );
+  fd_txncache_t * tc = fd_txncache_join( fd_txncache_new( ljoin_raw, shmem, spill_test_fd ) );
+  FD_TEST( tc );
+  return tc;
+}
+
 static test_txncache_t
 create_txncache_sized( fd_wksp_t * wksp,
                        ulong       max_live_slots,
@@ -127,10 +138,7 @@ create_txncache_sized( fd_wksp_t * wksp,
   fd_txncache_shmem_t * shmem = fd_txncache_shmem_join( fd_txncache_shmem_new( shmem_raw, max_live_slots, max_txn_per_slot, cache_footprint, 1UL ) );
   FD_TEST( shmem );
 
-  ulong ljoin_fp = fd_txncache_footprint( max_live_slots );
-  void * ljoin_raw = test_alloc( wksp, fd_txncache_align(), ljoin_fp );
-  fd_txncache_t * tc = fd_txncache_join( fd_txncache_new( ljoin_raw, shmem, spill_test_fd ) );
-  FD_TEST( tc );
+  fd_txncache_t * tc = join_txncache_sized( wksp, shmem, max_live_slots );
   return (test_txncache_t){ .tc = tc, .shmem = shmem };
 }
 
@@ -1702,7 +1710,8 @@ stress_txncache_writer_concurrent_cancels( fd_wksp_t * wksp ) {
   FD_TEST( fd_txncache_writer_init( writer, tc, ROOT_SLOT, slot_history, FD_SYSVAR_SLOT_HISTORY_BINCODE_SZ, arena, arena_sz ) );
   ulong   base_sz;
   uchar * base = serialize_all( wksp, writer, FD_TXNCACHE_WRITER_BUF_MIN, &base_sz );
-  struct cancel_mutator m = { .tc = tc, .root = root, .cancel_cnt = 0UL };
+  fd_txncache_t * mutator_tc = join_txncache_sized( wksp, test_tc.shmem, MAX_LIVE_SLOTS );
+  struct cancel_mutator m = { .tc = mutator_tc, .root = root, .cancel_cnt = 0UL };
   memcpy( m.blockhash, blockhashes[ 3 ], 32UL ); /* the root's own blockhash */
   pthread_t thread;
   FD_TEST( !pthread_create( &thread, NULL, cancel_mutator_run, &m ) );
@@ -1765,7 +1774,8 @@ stress_txncache_writer_concurrent_compaction( fd_wksp_t * wksp ) {
   single_bucket_t sb[ 1 ];
   single_bucket_init( sb, wksp );
 
-  struct compact_mutator mutator = { .tc = sb->test_tc.tc, .root = sb->winner, .cycle_cnt = 0UL };
+  fd_txncache_t * mutator_tc = join_txncache_sized( wksp, sb->test_tc.shmem, 1UL );
+  struct compact_mutator mutator = { .tc = mutator_tc, .root = sb->winner, .cycle_cnt = 0UL };
   memcpy( mutator.blockhash, sb->blockhash, 32UL );
   int log_level_stderr = fd_log_level_stderr();
   fd_log_level_stderr_set( 4 );

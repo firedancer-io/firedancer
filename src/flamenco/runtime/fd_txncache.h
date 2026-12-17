@@ -17,13 +17,14 @@
          anything twice.  The replay stage queries to make sure that
          blocks do not contain duplicate transactions.
 
-   Queries and inserts on resident pages run concurrently under the
-   shared lock.  A cache miss takes the exclusive lock only to reserve a
-   frame and reads or writes the spill file without the lock, so it
-   usually does not stall other threads.  After a few failed fetches it
-   falls back to loading under the exclusive lock, which does.
-   Structural operations take the exclusive lock.  Dirty pages are
-   written back on eviction.
+   Queries and inserts on resident pages run lock-free using per-tile
+   QSBR and a seqlock on the blockhash map, with no global lock on the
+   per-transaction hot path.  A cache miss acquires frame_lock briefly
+   to reserve a frame and performs spill I/O without holding any lock,
+   waiting a QSBR grace period before writing back or reusing an evicted
+   frame.  After a few failed fetches it falls back to loading in place
+   under struct_lock and frame_lock.  Structural operations take
+   struct_lock exclusively.  Dirty pages are written back on eviction.
 
    The txn cache is somewhat CPU and memory sensitive.  To store message
    hashes requires 20 bytes (only the first 20 of the 32 bytes of the
@@ -155,7 +156,9 @@ FD_PROTOTYPES_BEGIN
    points to the first byte of the local join region holding the state.
    Returns a local handle to the join on success (this is not
    necessarily a simple cast of the address) and NULL on failure (logs
-   details). */
+   details).  Each concurrent thread/tile must create and use its own
+   local join via fd_txncache_new (joins own per-tile QSBR state and
+   non-atomic join metrics). */
 
 FD_FN_CONST ulong
 fd_txncache_align( void );

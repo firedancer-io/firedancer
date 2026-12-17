@@ -564,7 +564,7 @@ model_pick_stale_txn_query( model_t const * m,
 static void
 check_invariants( model_t const * m ) {
   fd_txncache_t * tc = m->tc;
-  fd_rwlock_write( tc->shmem->lock );
+  fd_rwlock_write( tc->shmem->struct_lock );
   FD_TEST( tc->shmem->txnpages_free_cnt<=tc->shmem->txnpages_max );
   FD_TEST( tc->shmem->frames_max<tc->shmem->txnpages_max );
   FD_TEST( tc->shmem->frames_free_cnt<=tc->shmem->frames_max );
@@ -639,7 +639,7 @@ check_invariants( model_t const * m ) {
     frame_seen[ frame ] = 1U;
   }
   FD_TEST( resident_pages + tc->shmem->frames_free_cnt == tc->shmem->frames_max );
-  fd_rwlock_unwrite( tc->shmem->lock );
+  fd_rwlock_unwrite( tc->shmem->struct_lock );
 
   /* Root history: the real root slist must match the model's live root
      window exactly.  The list length is root_cnt+1: the original root
