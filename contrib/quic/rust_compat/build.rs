@@ -1,17 +1,17 @@
 use std::env;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 fn main() {
-    let firedancer_path = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap())
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let root = manifest_dir
         .parent()
         .and_then(Path::parent)
         .and_then(Path::parent)
         .expect("failed to locate Firedancer root")
         .to_path_buf();
 
-    // build dir is compiler-keyed: take OBJDIR from the env or ask make;
-    // every input to the key (env, compiler binary, make config) must
-    // re-run this script
     for v in [
         "OBJDIR",
         "MACHINE",
@@ -24,13 +24,17 @@ fn main() {
     ] {
         println!("cargo:rerun-if-env-changed={}", v);
     }
-    let root = firedancer_path.to_str().unwrap();
-    println!("cargo:rerun-if-changed={}/Makefile", root);
-    println!("cargo:rerun-if-changed={}/config", root);
-    let out = std::process::Command::new("make")
-        .args(["--silent", "--no-print-directory", "-C", root, "env"])
-        .output()
-        .expect("failed to run make env");
+    println!("cargo:rerun-if-changed=csrc/fd_slow_shim.c");
+    println!("cargo:rerun-if-changed={}/Makefile", root.display());
+
+    let cc_env = env::var("CC").unwrap_or_else(|_| "clang".to_string());
+    let mut make_env_cmd = Command::new("make");
+    make_env_cmd
+        .args(["--silent", "--no-print-directory", "-C"])
+        .arg(&root)
+        .arg(format!("CC={}", cc_env))
+        .arg("env");
+    let out = make_env_cmd.output().expect("failed to run make env");
     assert!(
         out.status.success(),
         "make env failed: {}",
@@ -44,62 +48,79 @@ fn main() {
             .map(|v| v.trim_matches('\'').to_string())
             .expect(k)
     };
-    if let Ok(out) = std::process::Command::new("sh")
-        .args([
-            "-c",
-            &format!(
-                "command -v {}",
-                mk_var("CC").split_whitespace().next().unwrap_or("cc")
-            ),
-        ])
-        .output()
-    {
-        let cc = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if let Ok(cc) = std::fs::canonicalize(&cc) {
-            println!("cargo:rerun-if-changed={}", cc.display());
+
+    let objdir = PathBuf::from(env::var("OBJDIR").unwrap_or_else(|_| mk_var("OBJDIR")));
+    let lib_dir = objdir.join("lib");
+    let libs = ["fd_waltz", "fd_tls", "fd_ballet", "fd_util"];
+
+    // Ensure Firedancer static libraries are built for this OBJDIR.
+    let missing = libs
+        .iter()
+        .any(|l| !lib_dir.join(format!("lib{}.a", l)).exists());
+    if missing {
+        let mut make_lib = Command::new("make");
+        make_lib
+            .args(["-j", "-C"])
+            .arg(&root)
+            .arg(format!("CC={}", cc_env));
+        for l in &libs {
+            make_lib.arg(lib_dir.join(format!("lib{}.a", l)));
         }
-    }
-    let objdir = env::var("OBJDIR").unwrap_or_else(|_| mk_var("OBJDIR"));
-    let build_path = firedancer_path.join(&objdir);
-
-    let mut lib_path = build_path.clone();
-    lib_path.push("lib");
-    println!("cargo:rustc-link-search={}", lib_path.to_str().unwrap());
-
-    for lib in &[
-        "fd_quic",
-        "fd_waltz", // net
-        "fd_tls",
-        "fd_tango",  // spmc queues
-        "fd_ballet", // crypto
-        "fd_util",
-    ] {
-        println!("cargo:rustc-link-lib=static={}", lib);
-        println!(
-            "cargo:rerun-if-changed={}/lib{}.a",
-            lib_path.to_str().unwrap(),
-            lib
-        );
+        let status = make_lib.status().expect("failed to invoke make for libs");
+        assert!(status.success(), "make static libs failed");
     }
 
-    println!("cargo:rustc-link-lib=stdc++");
+    // Parse Firedancer's .flags so the C shim shares exact struct ABI flags
+    // (notably FD_HAS_AESNI, FD_HAS_HOSTED, FD_HAS_THREADS, -march=native).
+    let flags_path = objdir.join(".flags");
+    println!("cargo:rerun-if-changed={}", flags_path.display());
+    let flags_raw = fs::read_to_string(&flags_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {}", flags_path.display(), e));
+    let parts: Vec<&str> = flags_raw.split('|').map(|s| s.trim()).collect();
+    let mut build = cc::Build::new();
+    build.compiler(&cc_env).file("csrc/fd_slow_shim.c");
+    build.include(root.join("src"));
+    if parts.len() >= 5 {
+        for section in [parts[3], parts[4]] {
+            let mut tokens = section.split_whitespace().peekable();
+            while let Some(tok) = tokens.next() {
+                if tok == "-isystem" {
+                    if let Some(dir) = tokens.next() {
+                        build.flag("-isystem").flag(root.join(dir));
+                    }
+                    continue;
+                }
+                if tok.starts_with("-Wl,") || tok.starts_with("-DFD_BUILD_INFO=") {
+                    continue;
+                }
+                if tok == "-Xclang" {
+                    if let Some(next) = tokens.next() {
+                        build.flag("-Xclang").flag(next);
+                    }
+                    continue;
+                }
+                build.flag(tok);
+            }
+        }
+    } else {
+        build
+            .flag("-std=c17")
+            .flag("-march=native")
+            .flag("-DFD_HAS_HOSTED=1")
+            .flag("-DFD_HAS_THREADS=1")
+            .flag("-DFD_HAS_DOUBLE=1")
+            .flag("-DFD_HAS_INT128=1")
+            .flag("-DFD_HAS_ALLOCA=1");
+    }
+    build.compile("fd_slow_shim");
 
-    let mut include_path = build_path.clone();
-    include_path.push("include");
-
-    let bindings = bindgen::Builder::default()
-        .header("wrapper.h")
-        .clang_args(&["-isystem", include_path.to_str().unwrap(), "-std=c17"])
-        .allowlist_type("fd_.*")
-        .allowlist_function("fd_.*")
-        .allowlist_var("FD_.*")
-        .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
-        .generate()
-        .expect("Unable to generate bindings");
-    println!("cargo:rerun-if-changed=wrapper.h");
-
-    let out_path = PathBuf::from(env::var("OUT_DIR").unwrap());
-    bindings
-        .write_to_file(out_path.join("bindings.rs"))
-        .expect("Couldn't write bindings!");
+    println!("cargo:rustc-link-search=native={}", lib_dir.display());
+    for l in &libs {
+        let a_path = lib_dir.join(format!("lib{}.a", l));
+        println!("cargo:rerun-if-changed={}", a_path.display());
+        println!("cargo:rustc-link-lib=static={}", l);
+    }
+    println!("cargo:rustc-link-lib=pthread");
+    println!("cargo:rustc-link-lib=m");
+    println!("cargo:rustc-link-lib=dl");
 }

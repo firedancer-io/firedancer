@@ -4,7 +4,6 @@
 #include "../../ballet/bls/fd_bls.h"
 #include "../../choreo/votor/fd_votor_hist.h"
 #include "../../disco/topo/fd_topo.h"
-#include "../../waltz/quic/tls/fd_quic_tls.h"
 
 #define FD_VOTOR_SIG_CERTED            (0)
 #define FD_VOTOR_SIG_REPAIR            (1)
@@ -15,7 +14,7 @@
 #define FD_VOTOR_SIG_SKIP_TIMEOUT      (6)
 #define FD_VOTOR_SIG_OPTIMISTIC_LEADER (7)
 
-#define FD_VOTOR_NET_BURST (2UL*(1UL+FD_QUIC_TLS_HS_DATA_CNT+3UL)) /* 1 ACK + 1 TLS + 3 1-RTT pkts * 2 for both client and server. EXCLUDES DATAGRAMS. */
+#define FD_VOTOR_NET_BURST (40UL) /* deferred TX burst cap for packets sent outside stem (e.g. during_frag / during_housekeeping). EXCLUDES DATAGRAMS. */
 
 /* QUIC_DGRAM_BURST bounds the number of QUIC DATAGRAME frames that can
    fit in a single net packet.  This can result in a burst of up to 9
@@ -26,7 +25,7 @@
      -   20 B  IPv4 header
      -    8 B  UDP header
      -    1 B  short header flags
-     -    8 B  destination conn id, FD_QUIC_CONN_ID_SZ
+     -    8 B  destination conn id, FD_SLOW_CID_SZ
      -    1 B  packet number, at least
      -   16 B  AEAD tag
      = 1980 B  DATAGRAM frames

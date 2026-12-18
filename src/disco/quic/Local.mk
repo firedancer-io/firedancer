@@ -11,4 +11,8 @@ endif
 ifdef FD_HAS_HOSTED
 $(call add-hdrs,fd_quic_tile.h)
 $(call add-objs,fd_quic_tile,fd_disco)
+ifdef FD_HAS_DOUBLE
+$(call make-unit-test,test_quic_tile,test_quic_tile,fd_disco fd_waltz fd_tls fd_tango fd_ballet fd_util)
+$(call run-unit-test,test_quic_tile)
+endif
 endif
