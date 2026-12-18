@@ -58,7 +58,7 @@ fd_chacha_rng_delete( void * shrng ) {
     FD_LOG_WARNING(( "NULL shrng" ));
     return NULL;
   }
-  memset( shrng, 0, sizeof(fd_chacha_rng_t) );
+  fd_memzero_explicit( shrng, sizeof(fd_chacha_rng_t) );
   return shrng;
 }
 
