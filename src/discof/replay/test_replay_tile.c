@@ -627,10 +627,8 @@ init_root( fd_replay_tile_t * ctx,
 }
 
 static void
-test_txn_completion_publish( fd_wksp_t * wksp ) {
-  static fd_replay_tile_t ctx[ 1 ];
-  setup_ctx( ctx, wksp );
-
+setup_execrp_input( fd_replay_tile_t * ctx,
+                    fd_wksp_t *        wksp ) {
   ulong const depth = 128UL;
   ulong const mtu   = sizeof(fd_execrp_task_done_msg_t);
   ulong dcache_data_sz = fd_dcache_req_data_sz( mtu, depth, 1UL, 1 );
@@ -645,6 +643,14 @@ test_txn_completion_publish( fd_wksp_t * wksp ) {
   ctx->in[ TEST_EXECRP_IN_IDX ].chunk0 = fd_dcache_compact_chunk0( wksp, dcache );
   ctx->in[ TEST_EXECRP_IN_IDX ].wmark  = fd_dcache_compact_wmark ( wksp, dcache, mtu );
   ctx->in[ TEST_EXECRP_IN_IDX ].mtu    = mtu;
+}
+
+static void
+test_txn_completion_publish( fd_wksp_t * wksp ) {
+  static fd_replay_tile_t ctx[ 1 ];
+  setup_ctx( ctx, wksp );
+
+  setup_execrp_input( ctx, wksp );
 
   fd_bank_t * bank = fd_banks_root( ctx->banks );
   FD_TEST( bank );
@@ -777,20 +783,7 @@ test_lthash_oob_routing( fd_wksp_t * wksp ) {
   static fd_replay_tile_t ctx[ 1 ];
   setup_ctx( ctx, wksp );
 
-  ulong const depth = 128UL;
-  ulong const mtu   = sizeof(fd_execrp_task_done_msg_t);
-  ulong dcache_data_sz = fd_dcache_req_data_sz( mtu, depth, 1UL, 1 );
-  void * dcache_mem = fd_wksp_alloc_laddr( wksp, fd_dcache_align(), fd_dcache_footprint( dcache_data_sz, 0UL ), 1UL );
-  FD_TEST( dcache_mem );
-  void * dcache = fd_dcache_join( fd_dcache_new( dcache_mem, dcache_data_sz, 0UL ) );
-  FD_TEST( dcache );
-
-  ctx->in_cnt = fd_ulong_max( ctx->in_cnt, TEST_EXECRP_IN_IDX+1UL );
-  ctx->in_kind[ TEST_EXECRP_IN_IDX ] = IN_KIND_EXECRP;
-  ctx->in[ TEST_EXECRP_IN_IDX ].mem    = wksp;
-  ctx->in[ TEST_EXECRP_IN_IDX ].chunk0 = fd_dcache_compact_chunk0( wksp, dcache );
-  ctx->in[ TEST_EXECRP_IN_IDX ].wmark  = fd_dcache_compact_wmark ( wksp, dcache, mtu );
-  ctx->in[ TEST_EXECRP_IN_IDX ].mtu    = mtu;
+  setup_execrp_input( ctx, wksp );
 
   fd_bank_t * bank = fd_banks_root( ctx->banks );
   FD_TEST( bank );
@@ -2735,6 +2728,7 @@ test_footer_cert_tasks( fd_wksp_t * wksp ) {
   static fd_replay_tile_t ctx[ 1 ];
   fd_hash_t root_id = { .ul = { 100UL } };
   fd_bank_t * root = setup_rooting_ctx( ctx, wksp, &root_id );
+  setup_execrp_input( ctx, wksp );
   fd_blockhash_queues_insert( fd_bank_blockhash_queues( root ), root->blockhash_queues_fork_id, &root_id, 0UL );
 
   fd_vote_stakes_t * vote_stakes = fd_bank_vote_stakes( root );
@@ -2835,12 +2829,20 @@ test_footer_cert_tasks( fd_wksp_t * wksp ) {
             fd_execrp_rewards_msg_t const * msg = fd_chunk_to_laddr_const( wksp, m->chunk );
             FD_TEST( msg->bank_idx==b->idx && msg->slice_idx==0UL && msg->slice_cnt==1UL && msg->plan.has_final && !msg->plan.has_reward && msg->plan.use_memo );
             results[ t ].lthash = *slice_delta;
-            fd_execrp_task_done_msg_t done[1];
+            ulong chunk = ctx->in[ TEST_EXECRP_IN_IDX ].chunk0;
+            fd_execrp_task_done_msg_t * done = fd_chunk_to_laddr( wksp, chunk );
             done->bank_idx                = b->idx;
             done->rewards->err            = (int)bad;
             done->rewards->leader_credits = 7UL;
             ulong task_done0 = mock_sched_task_done_cnt;
-            process_exec_task_done( ctx, test_stem, done, sizeof(fd_execrp_task_done_msg_t), (FD_EXECRP_TT_REWARDS<<32) | t );
+            /* The last footer result would publish SLOT_COMPLETED or
+               SLOT_DEAD past the sequence replay gave votor. */
+            ulong slot_seq = test_stem_seqs[ ctx->slot_out->idx ];
+            ctx->halt_replay = 1;
+            FD_TEST( returnable_frag( ctx, TEST_EXECRP_IN_IDX, 0UL, m->sig, chunk, sizeof(*done), 0UL, 0UL, 0UL, test_stem )==1 );
+            FD_TEST( test_stem_seqs[ ctx->slot_out->idx ]==slot_seq && b->footer_task_cnt==1UL && b->refcnt==refcnt0+1UL );
+            ctx->halt_replay = 0;
+            FD_TEST( !returnable_frag( ctx, TEST_EXECRP_IN_IDX, 0UL, m->sig, chunk, sizeof(*done), 0UL, 0UL, 0UL, test_stem ) );
             FD_TEST( mock_sched_task_done_cnt==task_done0+1UL && mock_sched_task_done_type==FD_SCHED_TT_REWARDS && mock_sched_task_done_exec_idx==t );
             if( bad ) {
               FD_TEST( b->state==FD_BANK_STATE_DEAD );
@@ -4281,10 +4283,25 @@ test_identity_switch_quiesces_replay( fd_wksp_t * wksp ) {
   FD_TEST( poll_in );
   FD_TEST( !charge_busy );
 
+  /* Drain the scheduler's last bank reference, but hold new FECs
+     until replay resumes. */
+  fd_hash_t root_id = { .ul = { 100UL } };
+  fd_hash_t id4     = { .ul = { 401UL } };
+  fd_hash_t mr5     = { .ul = { 501UL } };
+  setup_ag_root( ctx, &root_id );
+  fd_bank_t * bank = add_replayable_block( ctx, fd_banks_root( ctx->banks ), 4UL, &id4 );
+  bank->refcnt = 1UL;
+  mock_sched_ref_q = bank->idx;
+  after_credit( ctx, test_stem, &poll_in, &charge_busy );
+  FD_TEST( !poll_in && charge_busy && mock_sched_ref_q==ULONG_MAX && !bank->refcnt );
+  FD_TEST( deliver_rotor_fec( ctx, 5UL, 0U, 0UL, &root_id, &mr5, 0, 0 )==1 );
+
   fd_keyswitch_state( keyswitch, FD_KEYSWITCH_STATE_UNHALT_PENDING );
   during_housekeeping( ctx );
   FD_TEST( !ctx->halt_replay );
   FD_TEST( fd_keyswitch_state_query( keyswitch )==FD_KEYSWITCH_STATE_COMPLETED );
+
+  FD_TEST( !deliver_rotor_fec( ctx, 5UL, 0U, 0UL, &root_id, &mr5, 0, 0 ) );
 
   FD_LOG_NOTICE(( "pass: test_identity_switch_quiesces_replay" ));
 }
@@ -5499,6 +5516,12 @@ test_wfs_done_idempotency( fd_wksp_t * wksp ) {
 
   ulong out_idx = ctx->replay_out->idx;
   ulong seq0    = test_stem_seqs[ out_idx ];
+
+  /* WFS_DONE would start votor's timers past the keyswitch sequence. */
+  ctx->halt_replay = 1;
+  FD_TEST( returnable_frag( ctx, 1UL, 0UL, FD_GOSSIP_UPDATE_TAG_WFS_DONE, 0UL, 0UL, 0UL, 0UL, 0UL, test_stem )==1 );
+  FD_TEST( !ctx->wfs_complete && test_stem_seqs[ out_idx ]==seq0 );
+  ctx->halt_replay = 0;
 
   /* First WFS_DONE: transitions wfs_complete from 0 to 1 and publishes. */
   returnable_frag( ctx, 1UL, 0UL, FD_GOSSIP_UPDATE_TAG_WFS_DONE,

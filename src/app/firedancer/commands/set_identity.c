@@ -132,6 +132,8 @@ set_identity( args_t *   args,
     case FD_SET_IDENTITY_RESULT_INVALID_VOTE_HISTORY:
       FD_LOG_ERR(( "Failed to set identity: the vote history file is invalid or does not belong to the new identity. "
                    "If you believe the vote history file is valid, please contact the Firedancer team for additional assistance." ));
+    case FD_SET_IDENTITY_RESULT_AUTHORIZED_VOTER:
+      FD_LOG_ERR(( "Key %s is an authorized voter. Use a different key for failover or run `remove-all-authorized-voters` first.", identity_key_base58 ));
     case FD_SET_IDENTITY_RESULT_KEYPAIR_MISMATCH:
       FD_LOG_ERR(( "Failed to set identity: the public key in the keypair does not match the public key derived "
                    "from its private key." ));

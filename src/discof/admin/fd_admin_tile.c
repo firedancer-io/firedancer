@@ -419,6 +419,7 @@ poll_set_identity( fd_admin_tile_ctx_t * ctx,
       memcpy( voter->bytes, keypair+32UL, 32UL );
       /* Votor takes the slot to wait to vote past. */
       FD_STORE( ulong, voter->bytes+32UL, vote_history_slot );
+      FD_STORE( ulong, voter->bytes+40UL, ctx->failover_epoch );
       FD_COMPILER_MFENCE();
       voter->state = FD_KEYSWITCH_STATE_SWITCH_PENDING;
       FD_COMPILER_MFENCE();
@@ -703,23 +704,19 @@ failover_identity_check( fd_admin_tile_ctx_t * ctx,
 
 /* With failover, set-identity still switches the same way. */
 
-static void
+static ulong
 failover_operator_begin( fd_admin_tile_ctx_t * ctx,
                          uchar const *         identity ) {
+  ulong result = failover_identity_check( ctx, identity );
+  if( FD_UNLIKELY( result!=FD_ADMINCTL_RESULT_SUCCESS ) ) return result;
+
   ctx->failover_epoch++;
   fd_memcpy( ctx->failover_pubkey, identity, 32UL );
-  FD_BASE58_ENCODE_32_BYTES( identity,              new_identity );
-  FD_BASE58_ENCODE_32_BYTES( ctx->failover_pubkey, failover_identity );
-  FD_LOG_NOTICE(( "set-identity switches to `%s`, failover restarts on this machine for identity `%s`", new_identity, failover_identity ));
-
-  fd_topo_t const * topo = ctx->topo;
-  for( ulong i=0UL; i<topo->tile_cnt; i++ ) {
-    if( strcmp( topo->tiles[ i ].name, "sign" ) ) continue;
-    fd_keyswitch_t * sign = fd_topo_obj_laddr( topo, topo->tiles[ i ].id_keyswitch_obj_id );
-    sign->param = FD_KEYSWITCH_PARAM_IDENTITY_KEYPAIR;
-  }
+  FD_BASE58_ENCODE_32_BYTES( identity, new_identity );
+  FD_LOG_NOTICE(( "set-identity switches to `%s` and restarts failover on that identity", new_identity ));
   find_identity_keyswitch( ctx, "votor" )->failover = 0UL;
   ctx->failover_pending = 1;
+  return FD_ADMINCTL_RESULT_SUCCESS;
 }
 
 /* Sends a pending OPERATOR once the failover link has room to spare. */
@@ -793,7 +790,15 @@ set_identity( fd_admin_tile_ctx_t * ctx,
     return;
   }
 
-  if( FD_UNLIKELY( ctx->failover_enabled ) ) failover_operator_begin( ctx, req->keypair+32UL );
+  if( FD_UNLIKELY( ctx->failover_enabled ) ) {
+    ulong result = failover_operator_begin( ctx, public_key.uc );
+    if( FD_UNLIKELY( result!=FD_ADMINCTL_RESULT_SUCCESS ) ) {
+      FD_LOG_WARNING(( "set-identity failed: the failover identity cannot be an authorized voter" ));
+      report_admin_command_custom_result( &event, "authorized_voter" );
+      fd_adminctl_complete( adminctl, slot_idx, result );
+      return;
+    }
+  }
 
   ulong state           = FD_SET_IDENTITY_STATE_UNLOCKED;
   ulong identity_outset = (ulong)fd_log_wallclock();

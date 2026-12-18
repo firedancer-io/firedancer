@@ -1046,11 +1046,28 @@ scratch_footprint( fd_topo_tile_t const * tile ) {
   return FD_LAYOUT_FINI( l, scratch_align() );
 }
 
+/* Draining outstanding signatures during an identity switch can deadlock
+   if repair becomes back pressured by unconsumed FECs, preventing the
+   identity switch from proceeding in admin. */
+static inline int
+is_draining_signatures( fd_repair_tile_t const * ctx ) {
+  return ctx->halt_signing && sign_pool_used( ctx->sign_pool );
+}
+
+static inline void
+check_credit( fd_repair_tile_t *  ctx,
+              fd_stem_context_t * stem        FD_PARAM_UNUSED,
+              int *               charge_busy FD_PARAM_UNUSED,
+              int *               is_backpressured ) {
+  if( FD_UNLIKELY( is_draining_signatures( ctx ) ) ) *is_backpressured = 0;
+}
+
 static inline void
 after_credit( fd_repair_tile_t *  ctx,
               fd_stem_context_t * stem,
               int *               opt_poll_in,
               int *               charge_busy ) {
+  if( FD_UNLIKELY( is_draining_signatures( ctx ) ) ) return;
 
   /* Send one reassembled FEC to replay, then repair, which publishes
      only on unreliable links. */
@@ -1309,6 +1326,7 @@ before_frag( fd_repair_tile_t * ctx,
              ulong              in_idx,
              ulong              seq FD_PARAM_UNUSED,
              ulong              sig ) {
+  if( FD_UNLIKELY( is_draining_signatures( ctx ) ) ) return ctx->in_kind[ in_idx ]==IN_KIND_SIGN ? 0 : -1;
   switch( ctx->in_kind[ in_idx  ] ) {
   case IN_KIND_GENESIS:
     return 0;
@@ -1672,6 +1690,7 @@ populate_allowed_fds( fd_topo_t const *      topo FD_PARAM_UNUSED,
 #define STEM_CALLBACK_METRICS_WRITE       metrics_write
 #define STEM_CALLBACK_DURING_HOUSEKEEPING during_housekeeping
 #define STEM_CALLBACK_NEXT_DEADLINE       next_deadline
+#define STEM_CALLBACK_CHECK_CREDIT        check_credit
 #define STEM_CALLBACK_AFTER_CREDIT        after_credit
 #define STEM_CALLBACK_BEFORE_FRAG         before_frag
 #define STEM_CALLBACK_DURING_FRAG         during_frag
