@@ -2252,15 +2252,16 @@ test_d2_leader_first_recent_loss_and_fallback( void ) {
   FD_TEST( drain_sign( ctx, &self_pub, self_priv ) >= 1UL );
   FD_TEST( first_net_tx_dst_ip( FD_REPAIR_SERDE_TAG_WINDOW_INDEX ) == PEER2_IP );
 
-  /* Clear s1, expire its in-flight requests so peer2_pub has out_cnt == 0, then ban leader peer_pub
-     and verify a new recent loss on s2 falls back cleanly to PEER2_IP on attempt 0. */
+  /* Clear s1, expire its in-flight requests so peer2_pub has out_cnt == 0, then bad-proof ban
+     leader peer_pub and verify a new recent loss on s2 falls back cleanly to PEER2_IP on attempt 0. */
   FD_TEST( send_quorum( ctx, FD_VOTOR_QUORUM_KIND_IMPLICITLY_SKIPPED, s1, &root_bid ) == 0 );
   advance_sim_clock( ctx, FD_REPAIR_SCHED_PENDING_TTL_NS + 100000000L );
   tick_tile( ctx );
   drain_sign( ctx, &self_pub, self_priv );
   fd_repair_strat_peer_t * lp = fd_repair_strat_query( ctx->strat, &peer_pub );
-  FD_TEST( lp );
-  lp->ban_ts = fd_clock_tile_now( ctx->clock ) + FD_REPAIR_STRAT_BAN_NS;
+  FD_TEST( lp != NULL );
+  lp->ban_ts           = fd_clock_tile_now( ctx->clock ) + FD_REPAIR_STRAT_BAN_NS;
+  lp->bad_proof_ban_ts = lp->ban_ts;
 
   fd_hash_t mr2 = {{ 0x52 }};
   FD_TEST( send_shred_ex( ctx, s2, 1U, 1U, &mr2, 0U, 0,
@@ -2595,6 +2596,282 @@ test_after_credit_starvation_guards( void ) {
   FD_LOG_NOTICE(( "pass: test_after_credit_starvation_guards" ));
 }
 
+static int
+send_parent_ready( fd_repair_tile_t * ctx,
+                   ulong              slot ) {
+  fd_votor_msg_t m = {
+    .parent_ready = {
+      .slot = slot,
+    },
+  };
+  return feed_frag( ctx, IN_VOTOR, FD_VOTOR_SIG_PARENT_READY, &m, sizeof(fd_votor_parent_ready_t) );
+}
+
+/* 22. Silent-window probe: suppressed cleanly by healthy Turbine (0 probes sent) */
+static void
+test_silent_probe_suppressed_by_healthy_turbine( void ) {
+  fd_repair_tile_t * ctx = setup_tile( 1, 0, 0 );
+  fd_hash_t root_bid = {{ 0x01 }};
+  send_root( ctx, 10UL, &root_bid );
+
+  fd_pubkey_t pks   [ 2 ] = { peer_pub, peer2_pub };
+  ulong       stakes[ 2 ] = { 600000000000UL, 600000000000UL };
+  send_stakes( ctx, 1000UL, pks, stakes, 2UL );
+  send_peer( ctx, &peer_pub,  PEER_IP,  PEER_PORT,  0U );
+  send_peer( ctx, &peer2_pub, PEER2_IP, PEER2_PORT, 0U );
+  tick_tile( ctx );
+  drain_sign( ctx, &self_pub, self_priv );
+  reset_pubs();
+
+  ulong const w        = 12UL;
+  long const  t0       = fd_clock_tile_now( ctx->clock );
+  long const  slot_ns  = 400000000L;
+  ulong const tx_start = fd_repair_sched_metrics( ctx->sched )->pkt_tx;
+  ulong const h_start  = fd_repair_sched_metrics( ctx->sched )->request_tx[ FD_METRICS_ENUM_REPAIR_REQUEST_TYPE_V_HIGHEST_WINDOW_INDEX_IDX ];
+
+  FD_TEST( send_parent_ready( ctx, w ) == 0 );
+  FD_TEST( ctx->silent_probe_cnt == FD_VOTOR_SLOTS_PER_WINDOW );
+  FD_TEST( next_deadline( ctx ) != LONG_MAX );
+
+  /* Deliver normal complete Turbine blocks before each slot's probe deadline. */
+  fd_hash_t cmr0       = {0};
+  fd_hash_t parent_bid = root_bid;
+  ulong     parent_s   = 10UL;
+  for( ulong k=0UL; k<FD_VOTOR_SLOTS_PER_WINDOW; k++ ) {
+    ulong     slot = w + k;
+    fd_hash_t mr   = {0};
+    mr.uc[ 0 ]     = (uchar)(0x90U + k);
+    set_sim_clock( ctx, t0 + (long)(k + 1UL) * slot_ns + 40000000L );
+    FD_TEST( send_fec( ctx, slot, 0U, (ushort)(slot - parent_s), &mr, &cmr0, 1, 1,
+                       1, parent_s, &parent_bid, 0, 0UL, &cmr0, SHRED_SIG_FEC_COMPLETE ) == 0 );
+    tick_tile( ctx );
+    fd_repair_out_fec_t out_f;
+    FD_TEST( find_out_fec( slot, &out_f ) );
+    parent_s = slot;
+    fd_memcpy( parent_bid.uc, out_f.block_id.uc, 32UL );
+  }
+
+  FD_TEST( ctx->silent_probe_cnt == 0UL );
+  FD_TEST( next_deadline( ctx ) == LONG_MAX );
+
+  /* Advance well past all skip deadlines: 0 probes ever sent! */
+  set_sim_clock( ctx, t0 + 5L * slot_ns + FD_VOTOR_DELTA_TIMEOUT_NS );
+  tick_tile( ctx );
+  FD_TEST( drain_sign( ctx, &self_pub, self_priv ) == 0UL );
+  FD_TEST( fd_repair_sched_metrics( ctx->sched )->pkt_tx == tx_start );
+  FD_TEST( fd_repair_sched_metrics( ctx->sched )->request_tx[ FD_METRICS_ENUM_REPAIR_REQUEST_TYPE_V_HIGHEST_WINDOW_INDEX_IDX ] == h_start );
+  FD_TEST( !fd_repair_sched_verify( ctx->sched, ctx->repair ) );
+
+  FD_LOG_NOTICE(( "pass: test_silent_probe_suppressed_by_healthy_turbine" ));
+}
+
+/* 23. Silent-window probe: blackout targets leader, skips own slots, offline creates no block */
+static void
+test_silent_probe_blackout_targets_leader_skips_own_and_offline_no_block( void ) {
+  fd_repair_tile_t * ctx = setup_tile( 1, 0, 0 );
+  fd_hash_t root_bid = {{ 0x01 }};
+  send_root( ctx, 10UL, &root_bid );
+
+  fd_pubkey_t pks   [ 3 ] = { self_pub, peer_pub, peer2_pub };
+  ulong       stakes[ 3 ] = { 400000000000UL, 400000000000UL, 400000000000UL };
+  send_stakes( ctx, 1000UL, pks, stakes, 3UL );
+  send_peer( ctx, &peer_pub,  PEER_IP,  PEER_PORT,  0U );
+  send_peer( ctx, &peer2_pub, PEER2_IP, PEER2_PORT, 0U );
+  tick_tile( ctx );
+  drain_sign( ctx, &self_pub, self_priv );
+  reset_pubs();
+
+  /* Make peer2_pub much faster (5ms) than peer_pub (180ms) so PICK_FIRST prefers peer2_pub. */
+  fd_repair_strat_request_done( ctx->strat, &peer2_pub,   5000000L, 0 );
+  fd_repair_strat_request_done( ctx->strat, &peer_pub,  180000000L, 0 );
+
+  ulong w_self = 0UL;
+  ulong w_peer = 0UL;
+  for( ulong w=12UL; w<60UL; w+=FD_VOTOR_SLOTS_PER_WINDOW ) {
+    fd_pubkey_t const * ldr = fd_multi_epoch_leaders_get_leader_for_slot( ctx->mleaders, w );
+    if( !ldr ) continue;
+    if( !w_self && fd_pubkey_eq( ldr, &self_pub ) ) w_self = w;
+    if( !w_peer && fd_pubkey_eq( ldr, &peer_pub ) ) w_peer = w;
+  }
+  FD_TEST( w_self != 0UL );
+  FD_TEST( w_peer != 0UL );
+
+  /* Part A: Own-leader window is never scheduled or probed. */
+  FD_TEST( send_parent_ready( ctx, w_self ) == 0 );
+  FD_TEST( ctx->silent_probe_cnt == 0UL );
+  FD_TEST( next_deadline( ctx ) == LONG_MAX );
+
+  /* Part B: Silent peer window schedules 4 probes before Votor skip timeout. */
+  long const  t0_pre  = fd_clock_tile_now( ctx->clock );
+  long const  slot_ns = 400000000L;
+  ulong const ev_pre  = count_events( 21UL );
+
+  FD_TEST( send_parent_ready( ctx, w_peer ) == 0 );
+  long const  t0      = fd_clock_tile_now( ctx->clock );
+  FD_TEST( ctx->silent_probe_cnt == FD_VOTOR_SLOTS_PER_WINDOW );
+  FD_TEST( next_deadline( ctx ) != LONG_MAX );
+
+  /* 1ms before Probe #1 deadline (T0 + 400ms + 160ms): 0 probes sent. */
+  set_sim_clock( ctx, t0_pre + slot_ns + FD_REPAIR_SILENT_PROBE_DELAY_NS - 1000000L );
+  tick_tile( ctx );
+  FD_TEST( drain_sign( ctx, &self_pub, self_priv ) == 0UL );
+
+  /* At Probe #1 deadline (T0 + 560ms < skip T0 + 800ms): fires 1 HIGHEST_WINDOW_INDEX to slow leader peer_pub! */
+  set_sim_clock( ctx, t0 + slot_ns + FD_REPAIR_SILENT_PROBE_DELAY_NS );
+  tick_tile( ctx );
+  long const  t_probe1 = fd_clock_tile_now( ctx->clock );
+  FD_TEST( drain_sign( ctx, &self_pub, self_priv ) == 1UL );
+
+  ulong net_cnt = 0UL;
+  for( ulong i=test_pub_head; i<test_pub_tail; i++ ) {
+    test_pub_t const * p = &test_pubs[ i % PUB_CAP ];
+    if( p->out_idx != OUT_REPAIR_NET ) continue;
+    fd_ip4_hdr_t const * ip4 = (fd_ip4_hdr_t const *)(p->data + sizeof(fd_eth_hdr_t));
+    FD_TEST( FD_LOAD( uint, ip4->daddr_c ) == PEER_IP );
+    uchar const *             pl   = p->data + sizeof(fd_ip4_udp_hdrs_t);
+    ulong                     plsz = p->sz - sizeof(fd_ip4_udp_hdrs_t);
+    fd_repair_highest_shred_t hr   = {0};
+    fd_ed25519_sig_t          hs   = {0};
+    fd_pubkey_t               snd  = {0};
+    fd_pubkey_t               rcp  = {0};
+    ulong                     ts   = 0UL;
+    uint                      nc   = 0U;
+    FD_TEST( fd_repair_req_highest_window_index_de( pl, plsz, &hr, hs, &snd, &rcp, &ts, &nc ) == plsz );
+    FD_TEST( hr.slot == w_peer );
+    FD_TEST( hr.shred_idx == 0UL );
+    FD_TEST( fd_pubkey_eq( &rcp, &peer_pub ) );
+    net_cnt++;
+  }
+  FD_TEST( net_cnt == 1UL );
+  reset_pubs();
+
+  /* At Probe #2 retry (T0 + 680ms < skip T0 + 800ms): fires retry #2 for w_peer, then retires w_peer. */
+  set_sim_clock( ctx, t_probe1 + FD_REPAIR_SILENT_PROBE_RETRY_NS );
+  tick_tile( ctx );
+  FD_TEST( drain_sign( ctx, &self_pub, self_priv ) == 1UL );
+  reset_pubs();
+
+  /* Offline leader: advance through remaining 3 slots of the window + pending TTL. */
+  for( ulong step=1UL; step<=80UL; step++ ) {
+    advance_sim_clock( ctx, 40000000L );
+    tick_tile( ctx );
+    (void)drain_sign( ctx, &self_pub, self_priv );
+    reset_pubs();
+  }
+  FD_TEST( ctx->silent_probe_cnt == 0UL );
+  FD_TEST( fd_repair_sched_request_in_flight( ctx->sched ) == 0UL );
+  FD_TEST( fd_repair_sched_metrics( ctx->sched )->request_tx[ FD_METRICS_ENUM_REPAIR_REQUEST_TYPE_V_HIGHEST_WINDOW_INDEX_IDX ] == 2UL * FD_VOTOR_SLOTS_PER_WINDOW );
+  for( ulong k=0UL; k<FD_VOTOR_SLOTS_PER_WINDOW; k++ ) {
+    FD_TEST( fd_repair_blk_query_eager( ctx->repair, w_peer + k ) == NULL );
+  }
+  FD_TEST( count_events( 21UL ) == ev_pre );
+
+  fd_repair_strat_peer_t const * lp = fd_repair_strat_query_const( ctx->strat, &peer_pub );
+  FD_TEST( lp != NULL );
+  FD_TEST( lp->ban_ts == 0L );
+  FD_TEST( lp->expired_cnt == 0U );
+  FD_TEST( !fd_repair_sched_verify( ctx->sched, ctx->repair ) );
+
+  FD_LOG_NOTICE(( "pass: test_silent_probe_blackout_targets_leader_skips_own_and_offline_no_block" ));
+}
+
+/* 24. Silent-window probe reply triggers 0ms-grace leader-first block repair */
+static void
+test_silent_probe_reply_triggers_zero_grace_leader_first_repair( void ) {
+  fd_repair_tile_t * ctx = setup_tile( 1, 0, 0 );
+  fd_hash_t root_bid = {{ 0x01 }};
+  send_root( ctx, 10UL, &root_bid );
+
+  fd_pubkey_t pks   [ 2 ] = { peer_pub, peer2_pub };
+  ulong       stakes[ 2 ] = { 600000000000UL, 600000000000UL };
+  send_stakes( ctx, 1000UL, pks, stakes, 2UL );
+  send_peer( ctx, &peer_pub,  PEER_IP,  PEER_PORT,  0U );
+  send_peer( ctx, &peer2_pub, PEER2_IP, PEER2_PORT, 0U );
+  tick_tile( ctx );
+  drain_sign( ctx, &self_pub, self_priv );
+  reset_pubs();
+
+  /* Make peer2_pub much faster (5ms) than peer_pub (180ms). */
+  fd_repair_strat_request_done( ctx->strat, &peer2_pub,   5000000L, 0 );
+  fd_repair_strat_request_done( ctx->strat, &peer_pub,  180000000L, 0 );
+
+  ulong w_peer = 0UL;
+  for( ulong w=12UL; w<60UL; w+=FD_VOTOR_SLOTS_PER_WINDOW ) {
+    fd_pubkey_t const * ldr = fd_multi_epoch_leaders_get_leader_for_slot( ctx->mleaders, w );
+    if( ldr && fd_pubkey_eq( ldr, &peer_pub ) ) {
+      w_peer = w;
+      break;
+    }
+  }
+  FD_TEST( w_peer != 0UL );
+
+  long const slot_ns = 400000000L;
+  FD_TEST( send_parent_ready( ctx, w_peer ) == 0 );
+  long const t0      = fd_clock_tile_now( ctx->clock );
+
+  /* Fire Probe #1 for w_peer and extract its rnonce. */
+  set_sim_clock( ctx, t0 + slot_ns + FD_REPAIR_SILENT_PROBE_DELAY_NS );
+  tick_tile( ctx );
+  FD_TEST( drain_sign( ctx, &self_pub, self_priv ) == 1UL );
+
+  uint probe_rnonce = 0U;
+  int  found_probe  = 0;
+  for( ulong i=test_pub_head; i<test_pub_tail; i++ ) {
+    test_pub_t const * p = &test_pubs[ i % PUB_CAP ];
+    if( p->out_idx != OUT_REPAIR_NET ) continue;
+    uchar const *             pl   = p->data + sizeof(fd_ip4_udp_hdrs_t);
+    ulong                     plsz = p->sz - sizeof(fd_ip4_udp_hdrs_t);
+    fd_repair_highest_shred_t hr   = {0};
+    fd_ed25519_sig_t          hs   = {0};
+    fd_pubkey_t               snd  = {0};
+    fd_pubkey_t               rcp  = {0};
+    ulong                     ts   = 0UL;
+    FD_TEST( fd_repair_req_highest_window_index_de( pl, plsz, &hr, hs, &snd, &rcp, &ts, &probe_rnonce ) == plsz );
+    FD_TEST( hr.slot == w_peer );
+    found_probe = 1;
+  }
+  FD_TEST( found_probe == 1 );
+  reset_pubs();
+
+  /* Leader replies 5ms later with shred 31 (SLOT_COMPLETE). */
+  advance_sim_clock( ctx, 5000000L );
+  long rx_ns = fd_clock_tile_now( ctx->clock );
+  fd_hash_t mr = {{ 0xD1 }};
+  FD_TEST( send_shred_ex( ctx, w_peer, 31U, (ushort)(w_peer - 10UL), &mr, probe_rnonce, 1,
+                          SHRED_SIG_SRC_REPAIR, SHRED_SIG_RESULT_OKAY, rx_ns ) == 0 );
+
+  /* Probe for w_peer cancelled; positional block created with !is_catchup && eager_ts == 0L. */
+  FD_TEST( ctx->silent_probe_cnt == FD_VOTOR_SLOTS_PER_WINDOW - 1UL );
+  fd_repair_blk_t const * blk = fd_repair_blk_query_eager( ctx->repair, w_peer );
+  FD_TEST( blk != NULL );
+  FD_TEST( blk->is_catchup == 0U );
+  FD_TEST( blk->eager_ts == 0L );
+  FD_TEST( blk->rcvd_fec_cnt == 1U );
+  FD_TEST( blk->cmpl_fec_cnt == 1U );
+
+  /* 0ms elapsed: immediately discovers and fires all 31 WINDOW_INDEX shreds to leader peer_pub! */
+  tick_tile( ctx );
+  FD_TEST( drain_sign( ctx, &self_pub, self_priv ) >= 31UL );
+  FD_TEST( fd_repair_sched_metrics( ctx->sched )->timeout_deferred[ FD_METRICS_ENUM_TIMEOUT_DEFER_REASON_V_TURBINE_ACTIVE_IDX ] == 0UL );
+
+  ulong win_to_leader = 0UL;
+  for( ulong i=test_pub_head; i<test_pub_tail; i++ ) {
+    test_pub_t const * p = &test_pubs[ i % PUB_CAP ];
+    if( p->out_idx != OUT_REPAIR_NET ) continue;
+    fd_ip4_hdr_t const * ip4 = (fd_ip4_hdr_t const *)(p->data + sizeof(fd_eth_hdr_t));
+    uchar const *        pl  = p->data + sizeof(fd_ip4_udp_hdrs_t);
+    uint                 tag = FD_LOAD( uint, pl );
+    if( tag == FD_REPAIR_SERDE_TAG_WINDOW_INDEX ) {
+      FD_TEST( FD_LOAD( uint, ip4->daddr_c ) == PEER_IP );
+      win_to_leader++;
+    }
+  }
+  FD_TEST( win_to_leader == 31UL );
+  FD_TEST( !fd_repair_sched_verify( ctx->sched, ctx->repair ) );
+
+  FD_LOG_NOTICE(( "pass: test_silent_probe_reply_triggers_zero_grace_leader_first_repair" ));
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -2633,6 +2910,9 @@ main( int     argc,
   test_d2_leader_first_recent_loss_and_fallback();
   test_d4_votor_cert_hints_epoch_and_bitmap_contract();
   test_after_credit_starvation_guards();
+  test_silent_probe_suppressed_by_healthy_turbine();
+  test_silent_probe_blackout_targets_leader_skips_own_and_offline_no_block();
+  test_silent_probe_reply_triggers_zero_grace_leader_first_repair();
 
   free( test_scratch_mem );
   FD_LOG_NOTICE(( "pass" ));

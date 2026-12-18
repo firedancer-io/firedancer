@@ -1130,6 +1130,31 @@ test_all_peers_banned_liveness_fallback( void ) {
   FD_TEST( !fd_repair_strat_pick_hint( strat, t0, s2_slot, NULL ) );
   FD_TEST( !fd_repair_strat_pick_hint( strat, t0, u0_slot, NULL ) );
 
+  /* pick_leader_hint bypasses BAN_STREAK (s1) and BAN_BY_ID (s2) without clearing ban_ts,
+     while still rejecting BAD_PROOF (s0, u0), INFLIGHT_MAX, and out-of-range slots. */
+  FD_TEST( !fd_repair_strat_pick_leader_hint( strat, t0, s0_slot, NULL ) );
+  FD_TEST( !fd_repair_strat_pick_leader_hint( strat, t0, u0_slot, NULL ) );
+  FD_TEST( !fd_repair_strat_pick_leader_hint( strat, t0, UINT_MAX, NULL ) );
+
+  uint picked_slot = UINT_MAX;
+  long s1_ban_pre  = strat->cur.peers[ s1_slot ].ban_ts;
+  fd_repair_strat_peer_t const * lp = fd_repair_strat_pick_leader_hint( strat, t0, s1_slot, &picked_slot );
+  FD_TEST( lp == &strat->cur.peers[ s1_slot ] );
+  FD_TEST( picked_slot == s1_slot );
+  FD_TEST( strat->cur.peers[ s1_slot ].ban_ts == s1_ban_pre );
+  fd_repair_strat_request_failed( strat, &s1, 0L );
+
+  long s2_ban_pre = strat->cur.peers[ s2_slot ].ban_ts;
+  lp = fd_repair_strat_pick_leader_hint( strat, t0, s2_slot, &picked_slot );
+  FD_TEST( lp == &strat->cur.peers[ s2_slot ] );
+  FD_TEST( picked_slot == s2_slot );
+  FD_TEST( strat->cur.peers[ s2_slot ].ban_ts == s2_ban_pre );
+  fd_repair_strat_request_failed( strat, &s2, 0L );
+
+  strat->cur.peers[ s1_slot ].out_cnt = FD_REPAIR_STRAT_INFLIGHT_MAX;
+  FD_TEST( !fd_repair_strat_pick_leader_hint( strat, t0, s1_slot, NULL ) );
+  strat->cur.peers[ s1_slot ].out_cnt = 0U;
+
   p = fd_repair_strat_pick_mode( strat, FD_REPAIR_STRAT_PICK_FIRST, t0, ULONG_MAX, 0UL );
   FD_TEST( p == &strat->cur.peers[ s2_slot ] );
   fd_repair_strat_request_failed( strat, &s2, 0L );

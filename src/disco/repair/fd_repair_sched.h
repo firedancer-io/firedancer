@@ -355,6 +355,19 @@ fd_repair_sched_send_catchup_probe( fd_repair_sched_t *    sched,
                                     uint                   shred_idx,
                                     long                   now_ns );
 
+/* fd_repair_sched_send_silent_probe sends a standalone
+   HIGHEST_WINDOW_INDEX(slot, 0) probe targeted first to the slot leader
+   (falling back to PICK_FIRST if unavailable) without creating a block. */
+
+int
+fd_repair_sched_send_silent_probe( fd_repair_sched_t *              sched,
+                                   fd_repair_strat_t *              strat,
+                                   fd_multi_epoch_leaders_t const * opt_mleaders,
+                                   fd_rnonce_ss_t const *           rnonce_ss,
+                                   ulong                            slot,
+                                   uchar                            attempt,
+                                   long                             now_ns );
+
 /* fd_repair_sched_fire_due fires up to max_timers due timers in role
    priority order, submitting bursts and rescheduling retries. */
 

@@ -75,9 +75,23 @@
 #define FD_REPAIR_DISCOVER_PER_TICK   (16UL)
 #define FD_REPAIR_FIRE_PER_TICK       ( 8UL)
 #define FD_REPAIR_DELIVER_STREAK_MAX  (16UL)
-#define FD_REPAIR_DEADLINE_CLAMP_NS   (10000000000L) /* 10s safe bound for tick conversion */
-#define FD_REPAIR_PARK_BACKOFF_NS     (    1000000L) /* 1ms sleep cap when sign-saturated */
-#define REPAIR_VOTOR_EPOCH_CNT        (3UL)          /* prev / curr / next epochs, matching Votor */
+#define FD_REPAIR_DEADLINE_CLAMP_NS      (10000000000L) /* 10s safe bound for tick conversion */
+#define FD_REPAIR_PARK_BACKOFF_NS        (    1000000L) /* 1ms sleep cap when sign-saturated */
+#define REPAIR_VOTOR_EPOCH_CNT           (3UL)          /* prev / curr / next epochs, matching Votor */
+
+/* Silent-window rotation probing: when Votor announces ParentReady(W),
+   slot W+k completes near T0 + (k+1)*ns_per_slot and Votor's skip timer
+   fires at T0 + (k+1)*ns_per_slot + FD_VOTOR_DELTA_TIMEOUT_NS (400ms).
+   Probing at +160ms and retrying once at +280ms sends 0 packets under
+   healthy Turbine while leaving >=240ms (120ms on retry) for repair,
+   replay, and NotarVote under 100% Turbine blackout. */
+#define FD_REPAIR_SILENT_PROBE_MAX_SLOTS (32UL)
+#define FD_REPAIR_SILENT_PROBE_MAX_TRIES ( 2U)
+#define FD_REPAIR_SILENT_PROBE_DELAY_NS  ((FD_VOTOR_DELTA_TIMEOUT_NS * 2L) / 5L)  /* 160ms after slot end */
+#define FD_REPAIR_SILENT_PROBE_RETRY_NS  ((FD_VOTOR_DELTA_TIMEOUT_NS * 3L) / 10L) /* +120ms retry spacing */
+#define FD_REPAIR_NS_PER_SLOT_DEFAULT    ( 400000000L)
+#define FD_REPAIR_NS_PER_SLOT_MIN        (  50000000L)
+#define FD_REPAIR_NS_PER_SLOT_MAX        (2000000000L)
 
 FD_STATIC_ASSERT( FD_VOTOR_VAT_MAX <= FD_BLS_SET_MAX, repair_votor_vat_max );
 
@@ -85,10 +99,19 @@ typedef struct {
   ulong       epoch;
   ulong       start_slot;
   ulong       end_slot; /* exclusive: [start_slot, end_slot) */
+  long        ns_per_slot;
   uint        cnt;      /* ranked validators in [0, FD_VOTOR_VAT_MAX] */
   uchar       valid;
   fd_pubkey_t id_keys[ FD_VOTOR_VAT_MAX ];
 } repair_votor_epoch_t;
+
+typedef struct {
+  ulong slot;
+  long  due_ns;
+  long  expire_ns;
+  uchar tries;
+  uchar active;
+} repair_silent_probe_t;
 
 typedef struct {
   fd_wksp_t * mem;
@@ -166,6 +189,9 @@ struct fd_repair_tile {
   ulong            catchup_slot;
   ulong            deliver_streak;
   int              more_pings_pending;
+  long             ns_per_slot;
+  ulong            silent_probe_cnt;
+  repair_silent_probe_t silent_probes[ FD_REPAIR_SILENT_PROBE_MAX_SLOTS ];
 
   /* Unreliable input staging buffers (copied in during_frag) */
   uchar               net_rx_buf[ FD_REPAIR_NET_FRAME_MAX ] __attribute__((aligned(8)));
@@ -475,11 +501,13 @@ votor_epoch_update( fd_repair_tile_t *          ctx,
   }
 
   repair_votor_epoch_t * ep = &ctx->votor_epochs[ target ];
-  ep->epoch      = msg->epoch;
-  ep->start_slot = msg->start_slot;
-  ep->end_slot   = fd_ulong_sat_add( msg->start_slot, msg->slot_cnt );
-  ep->cnt        = 0U;
-  ep->valid      = 1U;
+  ep->epoch       = msg->epoch;
+  ep->start_slot  = msg->start_slot;
+  ep->end_slot    = fd_ulong_sat_add( msg->start_slot, msg->slot_cnt );
+  ep->ns_per_slot = (msg->ns_per_slot > 0UL && msg->ns_per_slot <= (ulong)LONG_MAX) ? (long)msg->ns_per_slot : 0L;
+  ep->cnt         = 0U;
+  ep->valid       = 1U;
+  if( ep->ns_per_slot > 0L ) ctx->ns_per_slot = ep->ns_per_slot;
 
   fd_vote_stake_weight_t const * vw       = fd_epoch_info_msg_stake_weights( msg );
   ulong                          vote_cnt = msg->staked_vote_cnt;
@@ -521,6 +549,199 @@ votor_epoch_find( fd_repair_tile_t const * ctx,
     }
   }
   return NULL;
+}
+
+static inline long
+tile_add_ns( long a,
+             long b ) {
+  if( b > 0L && a > LONG_MAX - b ) return LONG_MAX;
+  if( b < 0L && a < LONG_MIN - b ) return LONG_MIN;
+  return a + b;
+}
+
+static inline long
+slot_duration_ns( fd_repair_tile_t const * ctx,
+                  ulong                    slot ) {
+  long ns = 0L;
+  for( ulong i=0UL; i<REPAIR_VOTOR_EPOCH_CNT; i++ ) {
+    repair_votor_epoch_t const * ep = &ctx->votor_epochs[ i ];
+    if( ep->valid && ep->ns_per_slot > 0L && slot >= ep->start_slot && slot < ep->end_slot ) {
+      ns = ep->ns_per_slot;
+      break;
+    }
+  }
+  if( ns <= 0L ) ns = (ctx->ns_per_slot > 0L) ? ctx->ns_per_slot : FD_REPAIR_NS_PER_SLOT_DEFAULT;
+  return fd_long_min( fd_long_max( ns, FD_REPAIR_NS_PER_SLOT_MIN ), FD_REPAIR_NS_PER_SLOT_MAX );
+}
+
+static inline int
+slot_needs_silent_probe( fd_repair_tile_t const * ctx,
+                         ulong                    slot ) {
+  fd_repair_t const * r = ctx->repair;
+  if( FD_UNLIKELY( r->root == ULONG_MAX ) ) return 0;
+  if( slot <= r->root || slot >= repair_win_end( r ) ) return 0;
+  if( is_own_leader_slot( ctx, slot ) ) return 0;
+
+  uint                          null_blk = (uint)fd_repair_blk_pool_idx_null( r->blk_pool );
+  fd_repair_slot_meta_t const * meta     = fd_repair_slot_meta_query( r, slot );
+  if( meta ) {
+    if( meta->skipped || meta->invalidated || meta->leader || meta->final_blk_idx != null_blk ) {
+      return 0;
+    }
+    if( meta->eager_blk_idx != null_blk ) {
+      fd_repair_blk_t const * eager = fd_repair_blk_pool_ele_const( r->blk_pool, meta->eager_blk_idx );
+      if( eager->rcvd_fec_cnt > 0U || eager->cmpl_fec_cnt > 0U ||
+          eager->is_catchup || eager->is_leader || eager->has_dmr ) {
+        return 0;
+      }
+    }
+  }
+
+  for( fd_repair_blk_t const * b = fd_repair_blk_map_ele_query_const( r->blk_map, &slot, NULL, r->blk_pool );
+       b;
+       b = fd_repair_blk_map_ele_next_const( b, NULL, r->blk_pool ) ) {
+    if( b->is_by_id || b->rcvd_fec_cnt > 0U || b->cmpl_fec_cnt > 0U ) return 0;
+  }
+  return 1;
+}
+
+static inline void
+silent_probe_remove_idx( fd_repair_tile_t * ctx,
+                         ulong              idx ) {
+  if( FD_LIKELY( ctx->silent_probes[ idx ].active ) ) {
+    ctx->silent_probes[ idx ].active = 0U;
+    if( FD_LIKELY( ctx->silent_probe_cnt > 0UL ) ) ctx->silent_probe_cnt--;
+  }
+}
+
+static inline void
+silent_probe_cancel( fd_repair_tile_t * ctx,
+                     ulong              slot ) {
+  if( FD_LIKELY( !ctx->silent_probe_cnt ) ) return;
+  for( ulong i=0UL; i<FD_REPAIR_SILENT_PROBE_MAX_SLOTS; i++ ) {
+    if( ctx->silent_probes[ i ].active && ctx->silent_probes[ i ].slot == slot ) {
+      silent_probe_remove_idx( ctx, i );
+    }
+  }
+}
+
+static void
+silent_probe_schedule_window( fd_repair_tile_t * ctx,
+                              ulong              window_start,
+                              long               now_ns ) {
+  fd_repair_t const * r = ctx->repair;
+  if( FD_UNLIKELY( r->root == ULONG_MAX ) ) return;
+  ulong win_end = repair_win_end( r );
+  if( FD_UNLIKELY( window_start <= r->root || window_start >= win_end ) ) return;
+
+  /* Prune stale or already-satisfied entries first. */
+  if( ctx->silent_probe_cnt ) {
+    for( ulong i=0UL; i<FD_REPAIR_SILENT_PROBE_MAX_SLOTS; i++ ) {
+      repair_silent_probe_t const * p = &ctx->silent_probes[ i ];
+      if( p->active && (!slot_needs_silent_probe( ctx, p->slot ) || now_ns >= p->expire_ns) ) {
+        silent_probe_remove_idx( ctx, i );
+      }
+    }
+  }
+
+  long ns_per_slot = slot_duration_ns( ctx, window_start );
+  for( ulong k=0UL; k<FD_VOTOR_SLOTS_PER_WINDOW; k++ ) {
+    ulong slot = fd_ulong_sat_add( window_start, k );
+    if( !slot_needs_silent_probe( ctx, slot ) ) continue;
+
+    ulong free_idx   = ULONG_MAX;
+    ulong oldest_idx = ULONG_MAX;
+    int   exists     = 0;
+    for( ulong i=0UL; i<FD_REPAIR_SILENT_PROBE_MAX_SLOTS; i++ ) {
+      repair_silent_probe_t const * p = &ctx->silent_probes[ i ];
+      if( !p->active ) {
+        if( free_idx == ULONG_MAX ) free_idx = i;
+        continue;
+      }
+      if( p->slot == slot ) {
+        exists = 1;
+        break;
+      }
+      if( oldest_idx == ULONG_MAX || p->slot < ctx->silent_probes[ oldest_idx ].slot ) {
+        oldest_idx = i;
+      }
+    }
+    if( exists ) continue;
+
+    ulong idx = free_idx;
+    if( idx == ULONG_MAX ) {
+      if( oldest_idx == ULONG_MAX || ctx->silent_probes[ oldest_idx ].slot >= slot ) continue;
+      silent_probe_remove_idx( ctx, oldest_idx );
+      idx = oldest_idx;
+    }
+
+    long slot_end_ns = tile_add_ns( now_ns, (long)(k + 1UL) * ns_per_slot );
+    ctx->silent_probes[ idx ] = (repair_silent_probe_t){
+      .slot      = slot,
+      .due_ns    = tile_add_ns( slot_end_ns, FD_REPAIR_SILENT_PROBE_DELAY_NS ),
+      .expire_ns = tile_add_ns( slot_end_ns, FD_VOTOR_DELTA_TIMEOUT_NS ),
+      .tries     = 0U,
+      .active    = 1U,
+    };
+    ctx->silent_probe_cnt++;
+  }
+}
+
+static ulong
+drain_silent_probes( fd_repair_tile_t * ctx,
+                     long               now_ns ) {
+  if( FD_LIKELY( !ctx->silent_probe_cnt ) ) return 0UL;
+
+  ulong sent = 0UL;
+  for( ulong i=0UL; i<FD_REPAIR_SILENT_PROBE_MAX_SLOTS; i++ ) {
+    repair_silent_probe_t * p = &ctx->silent_probes[ i ];
+    if( !p->active ) continue;
+
+    if( !slot_needs_silent_probe( ctx, p->slot ) || now_ns >= p->expire_ns ) {
+      silent_probe_remove_idx( ctx, i );
+      continue;
+    }
+    if( now_ns < p->due_ns ) continue;
+    if( FD_UNLIKELY( !fd_repair_sched_has_sign_reserve( ctx->sched ) ) ) break;
+
+    if( fd_repair_sched_send_silent_probe( ctx->sched, ctx->strat, ctx->mleaders,
+                                           ctx->rnonce_ss, p->slot, p->tries, now_ns ) ) {
+      sent++;
+      p->tries++;
+      long next_due = tile_add_ns( now_ns, FD_REPAIR_SILENT_PROBE_RETRY_NS );
+      if( p->tries >= FD_REPAIR_SILENT_PROBE_MAX_TRIES || next_due >= p->expire_ns ) {
+        silent_probe_remove_idx( ctx, i );
+      } else {
+        p->due_ns = next_due;
+      }
+    } else {
+      long defer_ns = tile_add_ns( now_ns, FD_REPAIR_SCHED_NO_PEER_DELAY_NS );
+      if( defer_ns >= p->expire_ns ) silent_probe_remove_idx( ctx, i );
+      else                           p->due_ns = defer_ns;
+    }
+  }
+  return sent;
+}
+
+static long
+silent_probe_next_deadline( fd_repair_tile_t * ctx,
+                            long               now_ns,
+                            long               no_peer_until ) {
+  if( FD_LIKELY( !ctx->silent_probe_cnt ) ) return LONG_MAX;
+
+  long due = LONG_MAX;
+  for( ulong i=0UL; i<FD_REPAIR_SILENT_PROBE_MAX_SLOTS; i++ ) {
+    repair_silent_probe_t const * p = &ctx->silent_probes[ i ];
+    if( !p->active ) continue;
+    if( !slot_needs_silent_probe( ctx, p->slot ) || now_ns >= p->expire_ns ) {
+      silent_probe_remove_idx( ctx, i );
+      continue;
+    }
+    long p_due = p->due_ns;
+    if( no_peer_until > 0L && no_peer_until > p_due ) p_due = no_peer_until;
+    if( p_due < due ) due = p_due;
+  }
+  return due;
 }
 
 static void
@@ -721,6 +942,7 @@ handle_shred_out( fd_repair_tile_t * ctx,
     int is_again  = (src_tag == SHRED_SIG_FEC_COMPLETE_AGAIN);
     if( !is_leader && slot > ctx->highest_received_slot ) ctx->highest_received_slot = slot;
     if( FD_UNLIKELY( slot >= repair_win_end( ctx->repair ) ) ) return;
+    silent_probe_cancel( ctx, slot );
     if( FD_UNLIKELY( (ulong)shred->idx >= ctx->repair->fec_blk_max * FD_FEC_SHRED_CNT ) ) return;
 
     fd_mr_t key;
@@ -756,6 +978,7 @@ handle_shred_out( fd_repair_tile_t * ctx,
     int own_leader = (src_tag == SHRED_SIG_SRC_LEADER) || is_own_leader_slot( ctx, slot );
 
     if( FD_UNLIKELY( own_leader ) ) {
+      silent_probe_cancel( ctx, slot );
       if( is_reply && in_window && res != SHRED_SIG_RESULT_EQVOC &&
           fd_shred_is_data( fd_shred_type( shred->variant ) ) &&
           (ulong)shred->idx < ctx->repair->fec_blk_max * FD_FEC_SHRED_CNT ) {
@@ -777,6 +1000,7 @@ handle_shred_out( fd_repair_tile_t * ctx,
     if( FD_UNLIKELY( !in_window ) ) return;
 
     if( FD_UNLIKELY( res == SHRED_SIG_RESULT_EQVOC ) ) {
+      silent_probe_cancel( ctx, slot );
       if( is_reply ) fd_repair_sched_record_eqvoc_shred( ctx->sched );
       fd_repair_slot_invalidated( ctx->repair, slot, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_MERKLE_ROOT_MISMATCH, now_ns );
       return;
@@ -784,6 +1008,8 @@ handle_shred_out( fd_repair_tile_t * ctx,
 
     if( FD_UNLIKELY( !fd_shred_is_data( fd_shred_type( shred->variant ) ) ) ) return;
     if( FD_UNLIKELY( (ulong)shred->idx >= ctx->repair->fec_blk_max * FD_FEC_SHRED_CNT ) ) return;
+
+    silent_probe_cancel( ctx, slot );
 
     if( is_reply ) {
       (void)fd_repair_sched_on_shred_res( ctx->sched, ctx->repair, ctx->strat, ctx->rnonce_ss,
@@ -887,6 +1113,7 @@ handle_votor( fd_repair_tile_t *     ctx,
     if( FD_UNLIKELY( sz < sizeof(fd_votor_certed_t) ) ) return;
     ulong slot = msg->certed.slot;
     if( FD_UNLIKELY( slot <= root || slot >= win_end ) ) return;
+    silent_probe_cancel( ctx, slot );
 
     fd_mr32_t const * blk_mr = (fd_mr32_t const *)fd_type_pun_const( &msg->certed.block_id );
     switch( msg->certed.kind ) {
@@ -938,6 +1165,7 @@ handle_votor( fd_repair_tile_t *     ctx,
     if( FD_UNLIKELY( sz < sizeof(fd_votor_quorum_t) ) ) return;
     ulong slot = msg->quorum.slot;
     if( FD_UNLIKELY( slot <= root || slot >= win_end ) ) return;
+    silent_probe_cancel( ctx, slot );
 
     fd_mr32_t const * blk_mr = (fd_mr32_t const *)fd_type_pun_const( &msg->quorum.block_id );
     switch( msg->quorum.kind ) {
@@ -957,6 +1185,11 @@ handle_votor( fd_repair_tile_t *     ctx,
     }
     break;
   }
+
+  case FD_VOTOR_SIG_PARENT_READY:
+    if( FD_UNLIKELY( sz < sizeof(fd_votor_parent_ready_t) ) ) return;
+    silent_probe_schedule_window( ctx, msg->parent_ready.slot, now_ns );
+    break;
 
   default:
     break;
@@ -1134,7 +1367,8 @@ before_frag( fd_repair_tile_t * ctx,
   case IN_KIND_VOTOR:
     if( sig != FD_VOTOR_SIG_CERTED &&
         sig != FD_VOTOR_SIG_REPAIR &&
-        sig != FD_VOTOR_SIG_QUORUM ) return 1;
+        sig != FD_VOTOR_SIG_QUORUM &&
+        sig != FD_VOTOR_SIG_PARENT_READY ) return 1;
     if( FD_UNLIKELY( ctx->repair->root == ULONG_MAX ) ) return -1;
     return 0;
 
@@ -1405,6 +1639,9 @@ after_credit( fd_repair_tile_t *  ctx,
                                   now_ns, FD_REPAIR_FIRE_PER_TICK ) ) {
       did_work = 1;
     }
+    if( drain_silent_probes( ctx, now_ns ) ) {
+      did_work = 1;
+    }
   }
 
   if( drain_sign_dispatches( ctx, stem ) ) did_work = 1;
@@ -1428,6 +1665,9 @@ next_deadline( fd_repair_tile_t * ctx ) {
   long now_ns        = fd_clock_tile_now( ctx->clock );
   int  has_reserve   = fd_repair_sched_has_sign_reserve( ctx->sched );
   long no_peer_until = fd_repair_sched_no_peer_until( ctx->sched );
+
+  long probe_due = silent_probe_next_deadline( ctx, now_ns, no_peer_until );
+  if( probe_due < due_ns ) due_ns = probe_due;
 
   if( ctx->repair->root != ULONG_MAX && has_reserve ) {
     int has_treap_work = 0;
@@ -1564,6 +1804,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->timer_per_role         = cfg.timer_per_role;
   ctx->allow_private_address  = tile->repair.allow_private_address;
   ctx->report_repair_requests = tile->repair.report_repair_requests;
+  ctx->ns_per_slot            = FD_REPAIR_NS_PER_SLOT_DEFAULT;
 
   fd_clock_tile_init( ctx->clock );
   FD_TEST( fd_rng_join( fd_rng_new( ctx->rng, ctx->rng_seq, ctx->rng_idx ) ) );

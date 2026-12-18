@@ -288,6 +288,15 @@ fd_repair_strat_pick_hint( fd_repair_strat_t * self,
                            uint                peer_slot,
                            uint *              opt_peer_slot );
 
+/* fd_repair_strat_pick_leader_hint commits a hinted slot-leader peer if
+   eligible and not bad-proof banned, bypassing streak and by-id bans. */
+
+fd_repair_strat_peer_t const *
+fd_repair_strat_pick_leader_hint( fd_repair_strat_t * self,
+                                  long                now,
+                                  uint                peer_slot,
+                                  uint *              opt_peer_slot );
+
 /* fd_repair_strat_request_done records a matched repair response,
    updating the peer's RTT EWMA and latency bucket. */
 
