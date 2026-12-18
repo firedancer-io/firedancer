@@ -34,6 +34,7 @@
 #define FD_TXN_P_FLAGS_EXECUTE_SUCCESS    (16U)
 #define FD_TXN_P_FLAGS_FEES_ONLY          (32U)
 #define FD_TXN_P_FLAGS_DURABLE_NONCE      (64U)
+#define FD_TXN_P_FLAGS_BLOCK_ENGINE       (128U) /* submitted by the slot's block engine */
 
 #define FD_TXN_P_FLAGS_RESULT_MASK  (0xFF000000U)
 
@@ -535,16 +536,24 @@ void         fd_pack_insert_txn_cancel( fd_pack_t * pack, fd_txn_e_t * txn      
    always treated as having a newer nonce (slightly counter-intuitively,
    but keeping in line with the bundle FIFO policy).
 
-   If initializer_bundle is non-zero, this bundle will be inserted at
-   the front of the bundle queue so that it is the next bundle
-   scheduled.  Otherwise, the bundle will be inserted at the back of the
-   bundle queue, and will be scheduled in FIFO order with the rest of
-   the bundles.  If an initializer bundle is already present in pack's
-   pending transactions, that bundle will be deleted.  Additionally, if
-   initializer_bundle is non-zero, the transactions in the bundle will
-   not be checked against the bundle blacklist; otherwise, the check
-   will be performed as normal.  See the section below on initializer
-   bundles for more details.
+   bundle_flags must be one of the following combinations of
+   FD_TXN_P_FLAGS_* bits:
+     * FD_TXN_P_FLAGS_BUNDLE: regular bundle inserted at the back of the
+       bundle queue in FIFO order.
+     * FD_TXN_P_FLAGS_BUNDLE | FD_TXN_P_FLAGS_INITIALIZER_BUNDLE:
+       initializer bundle inserted at the front of the bundle queue so
+       that it is the next bundle scheduled.  If an initializer bundle
+       is already present in pack's pending transactions, that bundle
+       will be deleted.  Transactions in an initializer bundle are not
+       checked against the bundle blacklist; all other bundles are
+       checked as normal.  See the section below on initializer bundles
+       for more details.
+     * FD_TXN_P_FLAGS_BUNDLE | FD_TXN_P_FLAGS_BLOCK_ENGINE: atomic block
+       engine bundle inserted at the back of the bundle queue (never
+       pre-rotation).
+     * FD_TXN_P_FLAGS_BLOCK_ENGINE: non-atomic single block engine
+       transaction (requires txn_cnt==1) inserted at the back of the
+       bundle queue (never pre-rotation).
 
    Other than the blacklist check, transactions in a bundle are subject
    to the same checks as other transactions.  If any transaction in the
@@ -555,9 +564,9 @@ void         fd_pack_insert_txn_cancel( fd_pack_t * pack, fd_txn_e_t * txn      
    If bundle_meta is non-NULL, the contents of the memory will be copied
    to a metadata region associated with this bundle and can be retrieved
    later with fd_pack_peek_bundle_meta.  The contents of bundle_meta is
-   not retrievable if initializer_bundle is non-zero, so you may wish to
-   just pass NULL in that case.  This function does not retain any
-   interest in the contents of bundle_meta after it returns.
+   not retrievable for initializer bundles, so you may wish to just pass
+   NULL in that case.  This function does not retain any interest in the
+   contents of bundle_meta after it returns.
 
    txn_cnt must be in [1, MAX_TXN_PER_BUNDLE].  A txn_cnt of 1 inserts a
    single-transaction bundle which is transaction with extremely high
@@ -574,10 +583,10 @@ void         fd_pack_insert_txn_cancel( fd_pack_t * pack, fd_txn_e_t * txn      
    These functions must not be called if the pack object was initialized
    with bundle_meta_sz==0. */
 
-fd_txn_e_t * const * fd_pack_insert_bundle_init  ( fd_pack_t * pack, fd_txn_e_t *       * bundle, ulong txn_cnt                                        );
+fd_txn_e_t * const * fd_pack_insert_bundle_init  ( fd_pack_t * pack, fd_txn_e_t *       * bundle, ulong txn_cnt                      );
 int                  fd_pack_insert_bundle_fini  ( fd_pack_t * pack, fd_txn_e_t * const * bundle, ulong txn_cnt,
-                                                   ulong expires_at, int initializer_bundle, void const * bundle_meta, ulong * delete_cnt );
-void                 fd_pack_insert_bundle_cancel( fd_pack_t * pack, fd_txn_e_t * const * bundle, ulong txn_cnt                                        );
+                                                   ulong expires_at, uint bundle_flags, void const * bundle_meta, ulong * delete_cnt );
+void                 fd_pack_insert_bundle_cancel( fd_pack_t * pack, fd_txn_e_t * const * bundle, ulong txn_cnt                      );
 
 
 /* =========== More details about initializer bundles ===============
@@ -632,9 +641,10 @@ void                 fd_pack_insert_bundle_cancel( fd_pack_t * pack, fd_txn_e_t 
    scheme, in the rare case that an initializer bundle was inserted but
    never executed, it should be deleted at the end of the slot.
 
-   If at the start of the slot, it is determined that the on-chain state
-   is in good shape, the state machine can transition directly to
-   [Ready] by calling fd_pack_set_initializer_bundles_ready.
+   If the on-chain state already matches the next bundle, the caller
+   can set the state to [Ready] with fd_pack_set_initializer_bundles_ready.
+   If generating or inserting an IB fails, reset the state to
+   [Not Initialized] to block regular bundles until a retry.
 
    Initializer bundles are not exempt from expiration, but it should not
    be a problem if they are always inserted with the most recent
@@ -665,11 +675,10 @@ void                 fd_pack_insert_bundle_cancel( fd_pack_t * pack, fd_txn_e_t 
    have an alignment of at least GCD( 64, bundle_meta_sz ). */
 void const * fd_pack_peek_bundle_meta( fd_pack_t const * pack );
 
-/* fd_pack_set_initializer_bundles_ready sets the IB state machine state
-   (see long initializer bundle comment above) to the [Ready] state.
-   This function makes it easy to use bundles without initializer
-   bundles.  pack must be a valid local join. */
-void fd_pack_set_initializer_bundles_ready( fd_pack_t * pack );
+/* fd_pack_set_initializer_bundles_ready sets the IB state to [Ready]
+   if ready is non-zero or [Not Initialized] otherwise.  pack must be a
+   valid local join. */
+void fd_pack_set_initializer_bundles_ready( fd_pack_t * pack, int ready );
 
 /* fd_pack_set_rotation_end_ns informs pack of the wallclock time when
    the current leader rotation ends, in ns.  Bundles that arrive later
@@ -725,8 +734,8 @@ void fd_pack_set_rotation_end_ns( fd_pack_t * pack, long end_ns );
    requested execution CUs (including cus derived from the requested
    loaded accounts data size), respectively.  The sum of these two
    values is the total cost of the transaction, i.e. what is used for
-   all limits, including the total_cus value.  The bundle and
-   initializer bundle bits of the flags field will be populated.
+   all limits, including the total_cus value.  The bundle, initializer
+   bundle, and block engine bits of the flags field will be populated.
    Inspecting these flags is the proper way to tell which codepath
    executed.
 
@@ -793,6 +802,16 @@ ulong fd_pack_expire_before( fd_pack_t * pack, ulong expire_before );
    transaction was found (and then removed) and 0 if not.  The count
    might be >1 if a bundle was caused to be deleted. */
 ulong fd_pack_delete_transaction( fd_pack_t * pack, fd_ed25519_sig_t const * sig0 );
+
+/* fd_pack_delete_bundles removes all queued pending and pre-rotation
+   bundles.  Regular transactions are left untouched.  Returns the
+   number of transactions deleted. */
+ulong fd_pack_delete_bundles( fd_pack_t * pack );
+
+/* fd_pack_delete_block_engine_bundles removes queued block-engine
+   submissions while leaving Jito bundles and regular transactions
+   untouched.  Returns the number of transactions deleted. */
+ulong fd_pack_delete_block_engine_bundles( fd_pack_t * pack );
 
 /* fd_pack_end_block resets some state to prepare for the next block.
    Specifically, the per-block limits are cleared and transactions in

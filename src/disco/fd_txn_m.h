@@ -56,13 +56,27 @@ struct fd_txn_m {
        the block engine, and the validator will crank the tip payment
        program with these values, if it is not using them already.
        These fields are provided on every transaction in a bundle;
-       pack uses the values from the first transaction. */
+       pack uses the values from the first transaction.
+
+       If is_engine is non-zero, the transaction comes from a block
+       engine and is valid for leader slots in [min_slot, max_slot].
+       Otherwise (is_engine==0), it is a Jito bundle and min_slot and
+       max_slot are ignored.
+
+       atomic determines what happens when the transaction fails.
+       atomic==1 implies that the bundle or transaction has revert
+       protection (and vice versa for atomic==0). */
+
     ulong bundle_id;
     ulong bundle_txn_cnt;
+    ulong min_slot;
+    ulong max_slot;
     uchar commission;
     uchar commission_pubkey[ 32 ];
+    uchar atomic;
+    uchar is_engine;
 
-    /* alignof is 8, so 7 bytes of padding here */
+    /* alignof is 8, so 5 bytes of padding here */
 
   } block_engine;
 

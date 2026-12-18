@@ -33,16 +33,17 @@ main( int     argc,
       char ** argv ) {
   fd_boot( &argc, &argv );
 
-  fd_frag_meta_t   mcache[ 8 ];
+  fd_frag_meta_t   mcache[ 16 ];
   fd_frag_meta_t * mcaches [ 2 ] = { NULL, mcache };
   ulong            seqs    [ 2 ] = { 0UL, 0UL };
-  ulong            depths  [ 2 ] = { 0UL, 8UL };
+  ulong            depths  [ 2 ] = { 0UL, 16UL };
   int              reliable[ 2 ] = { 0, 1 };
-  ulong            credits [ 2 ] = { 0UL, 8UL };
-  ulong            min_credits   = 8UL;
+  ulong            credits [ 2 ] = { 0UL, 16UL };
+  ulong            min_credits   = 16UL;
   fd_stem_context_t stem = { .mcaches=mcaches, .seqs=seqs, .depths=depths, .out_reliable=reliable,
                              .cr_avail=credits, .min_cr_avail=&min_credits, .cr_decrement_amount=1UL };
   ctx.in_kind[ 0 ]  = IN_KIND_ADMIN;
+  ctx.in_kind[ 1 ]  = IN_KIND_BUNDLE;
   ctx.admin_out_idx = 1UL;
   ctx.shredder      = &shredder; /* Unknown shred version must not stall a request. */
 
@@ -55,6 +56,7 @@ main( int     argc,
   request( &stem, other_ip4, 8001, retransmit, 0 );
   FD_TEST( !ctx.adtl_dests_leader_cnt && ctx.adtl_dests_retransmit_cnt==1UL );
   FD_TEST( ctx.adtl_dests_retransmit[ 0 ].ip4==other_ip4 && ctx.adtl_dests_retransmit[ 0 ].port==8001 );
+  FD_TEST( !before_frag( &ctx, 1UL, 0UL, 0UL ) );
   fd_shredder_set_shred_version( ctx.shredder, 1 );
   request( &stem, ip4, 8001, both, 0 );
   request( &stem, ip4, 8001, both, 0 );
@@ -79,6 +81,37 @@ main( int     argc,
   ctx.adtl_dests_retransmit_cnt = FD_TOPO_ADTL_DESTS_MAX;
   request( &stem, ip4, 8003, both, 1 );
   FD_TEST( ctx.adtl_dests_leader_cnt==3UL && ctx.adtl_dests_retransmit_cnt==FD_TOPO_ADTL_DESTS_MAX );
+
+  /* Keep duplicates and destinations already in the leader list. */
+  uint dyn_ip4 = FD_IP4_ADDR( 192, 0, 2, 10 );
+  fd_bundle_shred_dests_t bundle_msg[ 1 ] __attribute__((aligned(FD_CHUNK_ALIGN))) = {{
+    .cnt  = 4UL,
+    .ip4  = { ip4,  dyn_ip4, dyn_ip4, dyn_ip4 },
+    .port = { 8001, 9001,    9001,    9003    },
+  }};
+  ctx.in[ 1 ].mem    = fd_type_pun( bundle_msg );
+  ctx.in[ 1 ].chunk0 = 0UL;
+  ctx.in[ 1 ].wmark  = 1UL;
+  FD_TEST( !before_frag( &ctx, 1UL, 0UL, 0UL ) );
+  during_frag( &ctx, 1UL, 0UL, 0UL, 0UL, sizeof(fd_bundle_shred_dests_t), 0UL );
+  FD_TEST( !ctx.adtl_dests_bundle_cnt );
+  after_frag ( &ctx, 1UL, 0UL, 0UL, sizeof(fd_bundle_shred_dests_t), 0UL, 0UL, &stem );
+  FD_TEST( ctx.adtl_dests_leader_cnt==3UL && ctx.adtl_dests_bundle_cnt==4UL );
+  for( ulong i=0UL; i<bundle_msg->cnt; i++ ) {
+    FD_TEST( ctx.adtl_dests_bundle[ i ].ip4 ==bundle_msg->ip4 [ i ] );
+    FD_TEST( ctx.adtl_dests_bundle[ i ].port==bundle_msg->port[ i ] );
+  }
+
+  /* Adding a leader destination leaves the bundle list alone. */
+  request( &stem, dyn_ip4, 9001, leader, 0 );
+  FD_TEST( ctx.adtl_dests_leader_cnt==4UL && ctx.adtl_dests_bundle_cnt==4UL );
+
+  /* Clearing dynamic destinations keeps the admin-added entry. */
+  *bundle_msg = (fd_bundle_shred_dests_t){0};
+  during_frag( &ctx, 1UL, 1UL, 0UL, 0UL, sizeof(fd_bundle_shred_dests_t), 0UL );
+  after_frag ( &ctx, 1UL, 1UL, 0UL, sizeof(fd_bundle_shred_dests_t), 0UL, 0UL, &stem );
+  FD_TEST( ctx.adtl_dests_leader_cnt==4UL && ctx.adtl_dests_bundle_cnt==0UL );
+  FD_TEST( ctx.adtl_dests_leader[ 3 ].ip4==dyn_ip4 && ctx.adtl_dests_leader[ 3 ].port==9001 );
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

@@ -3,8 +3,11 @@
 
 #include "fd_bundle_auth.h"
 #include "fd_bundle_tile.h"
+#include "fd_bam_registry.h"
 #include "fd_keepalive.h"
 #include "../fd_clock_tile.h"
+#include "../tiles.h"
+#include "../metrics/generated/fd_metrics_enums.h"
 #include "../stem/fd_stem.h"
 #include "../keyguard/fd_keyswitch.h"
 #include "../keyguard/fd_keyguard_client.h"
@@ -59,6 +62,7 @@ struct fd_bundle_metrics {
   ulong transport_fail_cnt;
   ulong missing_builder_info_fail_cnt;
   ulong backpressure_drop_cnt;
+  ulong result_dropped[ FD_METRICS_ENUM_BUNDLE_RESULT_DROP_REASON_CNT ];
 
   fd_histf_t msg_rx_delay[1];
 };
@@ -75,6 +79,23 @@ struct fd_bundle_builder {
   long  valid_until;
 };
 typedef struct fd_bundle_builder fd_bundle_builder_t;
+
+/* Execution feedback is keyed by the local submission ID, not by a
+   transaction signature or a provider's (session-local) request ID. */
+
+#define FD_BUNDLE_RESULT_MAX (256UL) /* power of 2 */
+
+struct fd_bundle_result {
+  ulong seq;                                            /* block builder batch seq_id */
+  ulong bundle_id;                                      /* 0 if unused */
+  uint  cus    [ FD_BUNDLE_CLIENT_MAX_TXN_PER_BUNDLE ]; /* consumed CUs */
+  int   txn_err[ FD_BUNDLE_CLIENT_MAX_TXN_PER_BUNDLE ]; /* FD_RUNTIME_TXN_ERR_*, 0 if it succeeded */
+  uchar txn_cnt;
+  uchar executed;                                       /* bit i set once transaction i executed */
+  uchar landed;                                         /* bit i set if transaction i landed in the block */
+};
+
+typedef struct fd_bundle_result fd_bundle_result_t;
 
 /* fd_bundle_sock_t manages one non-blocking TCP connection, its DNS
    resolution, waker epoll registration, and error backoff. */
@@ -98,6 +119,10 @@ struct fd_bundle_sock {
   uint backoff_iter;
   long backoff_until;
   long backoff_reset;
+
+  /* Connection status logging */
+  uchar status_logged;
+  long  last_status_log_nanos;
 };
 typedef struct fd_bundle_sock fd_bundle_sock_t;
 
@@ -128,6 +153,10 @@ struct fd_bundle_grpc {
 };
 typedef struct fd_bundle_grpc fd_bundle_grpc_t;
 
+#define FD_BUNDLE_SUB_IDLE (0)
+#define FD_BUNDLE_SUB_WAIT (1) /* waiting for response headers */
+#define FD_BUNDLE_SUB_LIVE (2)
+
 /* fd_bundle_client_t holds state for a Jito block engine connection. */
 
 struct fd_bundle_client {
@@ -135,14 +164,96 @@ struct fd_bundle_client {
   fd_bundle_auther_t  auther;
   fd_bundle_builder_t builder; /* refreshed every 5 minutes */
 
-  /* Bundle subscriptions */
-  uchar packet_subscription_live : 1;  /* Want to subscribe to a stream? */
-  uchar packet_subscription_wait : 1;  /* Request already in-flight? */
-  uchar bundle_subscription_live : 1;
-  uchar bundle_subscription_wait : 1;
+  uchar packets; /* FD_BUNDLE_SUB_* */
+  uchar bundles;
 };
 typedef struct fd_bundle_client fd_bundle_client_t;
 
+/* fd_harmonic_client_t is a single-connection Harmonic block builder
+   client (SubscribePackets, SubscribeBundles2, SubscribeBlocks2,
+   SetStrategy, SubmitLeaderWindowInfo, GetBlockEngineEndpoints). */
+
+struct fd_harmonic_client {
+  fd_bundle_grpc_t    grpc;
+  fd_bundle_auther_t  auther;
+  fd_bundle_builder_t builder;
+
+  int   strategy; /* FD_BUNDLE_STRATEGY_*, kept across reconnects */
+  uchar packets;  /* FD_BUNDLE_SUB_* */
+  uchar bundles;
+  uchar blocks;
+  uchar strategy_set   : 1;
+  uchar strategy_wait  : 1;
+  uchar endpoints_sent : 1;
+  uchar leader_pending : 1;
+  uchar block_lost     : 1;
+
+  ushort shred_dns_port;
+  ulong  shred_dns_req_id;
+  fd_bundle_shred_dests_t shreds; /* kept across reconnects */
+};
+
+typedef struct fd_harmonic_client fd_harmonic_client_t;
+
+/* fd_relayer_client_t is a single-connection Harmonic relayer client
+   (relayer.Relayer/{SubscribePackets,GetTpuConfigs}). */
+
+struct fd_relayer_client {
+  fd_bundle_grpc_t   grpc;
+  fd_bundle_auther_t auther;
+
+  uchar packets; /* FD_BUNDLE_SUB_* */
+  uchar tpu_avail : 1;
+  uchar tpu_wait  : 1;
+  long  tpu_next;
+
+  fd_bundle_tpu_t tpu;
+};
+
+typedef struct fd_relayer_client fd_relayer_client_t;
+
+#define FD_BUNDLE_BAM_REPORT_MAX (256UL)
+
+struct fd_bam_report {
+  uchar msg[ 256 ]; /* serialized multiple_atomic_txn_batch_result */
+  ulong msg_sz;
+};
+
+typedef struct fd_bam_report fd_bam_report_t;
+
+/* fd_bam_client_t is a single-connection Jito BAM block builder client
+   (GetAuthChallenge, InitSchedulerStream, GetBuilderConfig). */
+
+struct fd_bam_client {
+  fd_bundle_grpc_t    grpc;
+  fd_bundle_builder_t builder;
+
+  fd_grpc_h2_stream_t * stream;              /* InitSchedulerStream, NULL until opened */
+  uchar                 challenge_wait  : 1; /* GetAuthChallenge in flight */
+  uchar                 stream_accepted : 1; /* the node sent a message on the stream */
+  uchar                 pong_pending    : 1;
+  uchar                 heartbeat_seen  : 1; /* a BuilderHeartBeat arrived on this stream */
+  uchar                 leader_pending  : 1;
+  uint                  pong_id;
+  long                  heartbeat_next;      /* next ValidatorHeartBeat */
+  long                  heartbeat_rx;        /* last BuilderHeartBeat, or stream open */
+  char                  challenge[ FD_KEYGUARD_BAM_CHALLENGE_MAX+1UL ]; /* cstr, empty if none */
+
+  fd_bam_report_t reports[ FD_BUNDLE_BAM_REPORT_MAX ]; /* completed reports for this stream */
+  ulong           report_head;
+  ulong           report_cnt;
+
+  fd_bundle_tpu_t         tpu;    /* kept across reconnects */
+  fd_bundle_shred_dests_t shreds; /* kept across reconnects */
+
+  fd_bam_registry_t * registry;     /* BAM node-list discovery, NULL if unused */
+  long                reg_deadline; /* next registry step deadline */
+};
+
+typedef struct fd_bam_client fd_bam_client_t;
+
+/* fd_bundle_tile_t is the context object provided to callbacks from
+   stem, and owns shared tile resources and client instances. */
 struct fd_bundle_tile {
   fd_keyswitch_t * keyswitch;
 
@@ -153,6 +264,7 @@ struct fd_bundle_tile {
   /* Native TLS, shared by all clients */
   fd_chacha_rng_t    tls_rng[1];
   fd_x509_ca_store_t ca_store[1];
+  uchar              tls_cert_verify;
 
   /* Resolver */
   fd_netdb_fds_t netdb_fds[1];
@@ -175,8 +287,11 @@ struct fd_bundle_tile {
   /* Validator identity, updated on init and keyswitch */
   uchar identity_pubkey[ 32 ];
 
-  /* Client instances */
-  fd_bundle_client_t * jito;
+  /* Client instances (NULL unless configured) */
+  fd_bundle_client_t *   jito;
+  fd_harmonic_client_t * harmonic;
+  fd_relayer_client_t *  relayer;
+  fd_bam_client_t *      bam;
 
   /* Bundle state */
   ulong bundle_seq;
@@ -188,13 +303,32 @@ struct fd_bundle_tile {
   fd_bundle_out_ctx_t verify_out;
   fd_bundle_out_ctx_t plugin_out;
 
+  /* In-flight submissions, indexed by bundle_id % FD_BUNDLE_RESULT_MAX.
+     NULL for providers that do not report execution results. */
+  fd_bundle_result_t * results;
+
   /* App metrics */
   fd_bundle_metrics_t metrics;
 
+  /* Shared with pack: 1 when the block engine is connected, 0 otherwise
+     (NULL if no block engine is configured). */
+  ulong * active_fseq;
+
+  /* TPU to advertise in gossip (zero = use our local TPU).  tpu_dirty
+     is set until after_credit publishes the update on bundle_gossip. */
+  fd_bundle_tpu_t     tpu_advertised;
+  uchar               tpu_dirty;
+  fd_bundle_out_ctx_t tpu_out;
+
+  /* Extra shred destinations to forward to (empty = none).  shred_dirty
+     is set until after_credit publishes the update on bundle_shred. */
+  fd_bundle_shred_dests_t shreds_forwarded;
+  uchar                   shred_dirty;
+  fd_bundle_out_ctx_t     shred_out;
+
   /* Check engine light */
-  uchar bundle_status_recent;  /* most recently observed 'check engine light' */
-  uchar bundle_status_plugin;  /* last 'plugin' update written */
-  uchar bundle_status_logged;
+  uchar bundle_status_check;  /* recheck the named engine on the next output credit */
+  uchar bundle_status_plugin; /* last state published for that engine, UCHAR_MAX if none */
   long  last_bundle_status_log_nanos;
 
   ulong next_leader_slot; /* from replay became leader and next leader messages, or ULONG_MAX */
@@ -202,30 +336,60 @@ struct fd_bundle_tile {
   int   sleep_mode;       /* 1 means sleeping, 0 means connecting/connected */
   long  sleep_check_ns;   /* next wallclock time to re-evaluate sleeping */
 
+  /* Leader state from pack (slot == ULONG_MAX until leader) */
+  fd_pack_leader_state_t leader_state[1];
+  fd_pack_leader_state_t leader_state_staged[1];
+
   fd_clock_tile_t clock[1]; /* fast wallclock-ns source for fd_bundle_now */
   int   halt_signing;     /* 1 means signing is halted, 0 means signing is not halted */
 
   /* Staged values from during_frag, committed in after_frag */
   ulong next_leader_slot_staged;
   ulong reset_slot_staged;
-
-  int   in_kind[ 64 ];
   struct {
+    ulong bundle_id;
+    uint  txn_idx;
+    uint  flags;
+    uint  cus;
+  } execle_txn_staged;
+
+  int has_replay_in;
+  struct {
+    int         kind;
     fd_wksp_t * mem;
     ulong       chunk0;
     ulong       wmark;
-  } replay_in;
+  } in[ 64 ];
 };
 typedef struct fd_bundle_tile fd_bundle_tile_t;
 
-#define FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets       4
-#define FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles       5
-#define FD_BUNDLE_CLIENT_REQ_Bundle_GetBlockBuilderFeeInfo 6
+/* Define 'request_ctx' IDs to identify different types of gRPC calls */
+
+#define FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets            4
+#define FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles            5
+#define FD_BUNDLE_CLIENT_REQ_Bundle_GetBlockBuilderFeeInfo      6
+#define FD_BUNDLE_CLIENT_REQ_Bundle_GetBlockEngineEndpoints     7
+#define FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBlocks             8
+#define FD_BUNDLE_CLIENT_REQ_Bundle_SetStrategy                 9
+#define FD_BUNDLE_CLIENT_REQ_Bundle_SubmitLeaderWindowInfo      10
+#define FD_BUNDLE_CLIENT_REQ_Relayer_SubscribePackets           11
+#define FD_BUNDLE_CLIENT_REQ_Relayer_GetTpuConfigs              12
+#define FD_BUNDLE_CLIENT_REQ_Bam_GetAuthChallenge               13
+#define FD_BUNDLE_CLIENT_REQ_Bam_InitSchedulerStream            14
+#define FD_BUNDLE_CLIENT_REQ_Bam_GetBuilderConfig               15
 
 FD_PROTOTYPES_BEGIN
 
 long
 fd_bundle_now( fd_bundle_tile_t const * ctx );
+
+/* Split host:port at the last colon.  On success return the host length
+   and store the decimal port (1-65535); on failure return 0. */
+
+ulong
+fd_bundle_parse_host_port( char const * addr,
+                           ulong        addr_len,
+                           ushort *     port );
 
 /* fd_bundle_tile_dns_start starts a non-blocking IPv4 DNS lookup for
    host.  Returns a non-zero request ID, or 0 on error. */
@@ -323,29 +487,90 @@ fd_bundle_grpc_start_req( fd_bundle_grpc_t * grpc,
                           int                is_streaming,
                           int                deadline_kind );
 
-/* fd_bundle_handle_bundle_batch decodes a SubscribeBundlesResponse and
-   publishes each bundle's transactions to verify. */
+int
+fd_bundle_grpc_subscribe( fd_bundle_grpc_t *         grpc,
+                          fd_bundle_auther_t const * auther,
+                          uchar *                    state,
+                          ulong                      id,
+                          char const *               path,
+                          void const *               msg,
+                          ulong                      msg_sz );
+
+long
+fd_bundle_grpc_next_deadline_session( fd_bundle_grpc_t const *   grpc,
+                                      fd_bundle_auther_t const * auther,
+                                      long                       refresh_due_ns,
+                                      long                       now );
+
+/* Shared gRPC callbacks for client structs whose fd_bundle_grpc_t sits
+   at offset 0 (asserted in each client's translation unit). */
+
+void fd_bundle_grpc_on_conn_dead  ( void * app_ctx, uint h2_err, int closed_by );
+void fd_bundle_grpc_on_tx_complete( void * app_ctx, ulong request_ctx );
+void fd_bundle_grpc_on_rx_timeout ( void * app_ctx, ulong request_ctx, int deadline_kind );
+void fd_bundle_grpc_on_ping_ack   ( void * app_ctx );
+
+void fd_bundle_grpc_on_auth_msg( fd_bundle_grpc_t * grpc, fd_bundle_auther_t * auther, void const * protobuf, ulong protobuf_sz, ulong request_ctx );
+int  fd_bundle_grpc_on_rx_end  ( fd_bundle_grpc_t * grpc, fd_bundle_auther_t * auther, ulong request_ctx, int is_stream, fd_grpc_resp_hdrs_t * resp );
+
+/* Shared protobuf decoders (fd_bundle_common.c) */
+
+void fd_bundle_handle_bundle_batch    ( fd_bundle_tile_t * ctx, fd_bundle_builder_t const * builder, uint default_ip4, fd_pb_inbuf_t in );
+void fd_bundle_handle_packet_batch    ( fd_bundle_tile_t * ctx, fd_pb_inbuf_t in, uint batch_field );
+void fd_bundle_handle_builder_fee_info( fd_bundle_tile_t * ctx, fd_bundle_builder_t * builder, fd_pb_inbuf_t in );
+int  fd_bundle_pb_varint              ( fd_pb_inbuf_t in, uint field_id, ulong *         out );
+int  fd_bundle_pb_submsg              ( fd_pb_inbuf_t in, uint field_id, fd_pb_inbuf_t * out );
+int  fd_bundle_pb_cstr                ( fd_pb_inbuf_t in, uint field_id, char * out, ulong out_max );
+int  fd_bundle_decode_socket          ( fd_pb_inbuf_t in, uint * ip4, ushort * port );
+int  fd_bundle_decode_tpu             ( fd_pb_inbuf_t tpu_sock, fd_pb_inbuf_t fwd_sock, fd_bundle_tpu_t * out );
 
 void
-fd_bundle_handle_bundle_batch( fd_bundle_tile_t *          ctx,
-                               fd_bundle_builder_t const * builder,
-                               uint                        default_ip4,
-                               fd_pb_inbuf_t               in );
+fd_bundle_tile_txn_executed( fd_bundle_tile_t * ctx,
+                             ulong              bundle_id,
+                             uint               txn_idx,
+                             uint               flags,
+                             uint               cus );
 
-/* fd_bundle_handle_packet_batch decodes a SubscribePacketsResponse and
-   publishes each standalone transaction to verify. */
+struct fd_bundle_batch {
+  ulong txn_cnt; /* transactions seen, including dropped ones */
+  uchar atomic;  /* 1 for revert-protected bundle, 0 for single txn */
+  uchar invalid; /* dropped on publish */
+  struct {
+    void const * data; /* in the message being decoded */
+    ulong        data_sz;
+    uint         source_ipv4;
+  } txn[ FD_BUNDLE_CLIENT_MAX_TXN_PER_BUNDLE ];
+};
+typedef struct fd_bundle_batch fd_bundle_batch_t;
 
 void
-fd_bundle_handle_packet_batch( fd_bundle_tile_t * ctx,
-                               fd_pb_inbuf_t      in );
+fd_bundle_batch_push( fd_bundle_batch_t * batch,
+                      void const *        txn,
+                      ulong               txn_sz,
+                      uint                source_ipv4 );
 
-/* fd_bundle_handle_builder_fee_info decodes a BlockBuilderFeeInfoResponse
-   and updates builder's pubkey, commission, and refresh deadline. */
+/* Returns the bundle ID, or 0 if the batch was dropped. */
+ulong
+fd_bundle_batch_publish( fd_bundle_tile_t *          ctx,
+                         fd_bundle_builder_t const * builder,
+                         fd_bundle_batch_t const *   batch,
+                         int                         is_engine,
+                         ulong                       min_slot,
+                         ulong                       max_slot );
+
+fd_bundle_result_t *
+fd_bundle_result_alloc( fd_bundle_tile_t * ctx,
+                        ulong              bundle_id,
+                        ulong              txn_cnt );
 
 void
-fd_bundle_handle_builder_fee_info( fd_bundle_tile_t *    ctx,
-                                   fd_bundle_builder_t * builder,
-                                   fd_pb_inbuf_t         in );
+fd_bundle_results_reset( fd_bundle_tile_t * ctx );
+
+int
+fd_bundle_client_set_builder( fd_bundle_tile_t *    ctx,
+                              fd_bundle_builder_t * builder,
+                              char const *          pubkey,
+                              ulong                 commission );
 
 /* gRPC callbacks for the Jito client. */
 
@@ -383,6 +608,44 @@ fd_bundle_client_status( fd_bundle_client_t const * client );
 void
 fd_bundle_client_reset( fd_bundle_client_t * client );
 
+/* Harmonic & Relayer client lifecycles (fd_bundle_harmonic.c) */
+
+extern fd_grpc_client_callbacks_t fd_harmonic_client_grpc_callbacks;
+extern fd_grpc_client_callbacks_t fd_relayer_client_grpc_callbacks;
+
+void fd_harmonic_client_step         ( fd_harmonic_client_t * client, int * charge_busy );
+long fd_harmonic_client_next_deadline( fd_harmonic_client_t const * client, long now );
+int  fd_harmonic_client_status       ( fd_harmonic_client_t const * client );
+void fd_harmonic_client_reset        ( fd_harmonic_client_t * client );
+void fd_harmonic_on_shred_dns        ( fd_harmonic_client_t * client, fd_adns_result_t const * res );
+
+void fd_relayer_client_step          ( fd_relayer_client_t * client, int * charge_busy );
+long fd_relayer_client_next_deadline ( fd_relayer_client_t const * client, long now );
+int  fd_relayer_client_status        ( fd_relayer_client_t const * client );
+void fd_relayer_client_reset         ( fd_relayer_client_t * client );
+
+/* BAM client lifecycle (fd_bundle_bam.c) */
+
+extern fd_grpc_client_callbacks_t fd_bam_client_grpc_callbacks;
+
+void fd_bam_client_step         ( fd_bam_client_t * client, int * charge_busy );
+long fd_bam_client_next_deadline( fd_bam_client_t const * client, long now );
+int  fd_bam_client_status       ( fd_bam_client_t const * client );
+void fd_bam_client_reset        ( fd_bam_client_t * client );
+void fd_bam_client_report       ( fd_bam_client_t * client, fd_bundle_result_t const * res );
+
+static inline int
+fd_bundle_tile_builder_active( fd_bundle_tile_t const * ctx ) {
+  return ( ctx->harmonic && fd_harmonic_client_status( ctx->harmonic )==FD_BUNDLE_STATE_CONNECTED ) ||
+         ( ctx->bam      && fd_bam_client_status     ( ctx->bam      )==FD_BUNDLE_STATE_CONNECTED );
+}
+
+/* Credits non-builder clients must keep free for the active builder. */
+
+static inline ulong
+fd_bundle_tile_cr_reserve( fd_bundle_tile_t const * ctx ) {
+  return fd_bundle_tile_builder_active( ctx ) ? ctx->stem->depths[ ctx->verify_out.idx ]/2UL : 0UL;
+}
 /* fd_bundle_request_ctx_cstr returns the gRPC method name for a
    FD_BUNDLE_CLIENT_REQ_* ID.  Returns "unknown" if not recognized. */
 

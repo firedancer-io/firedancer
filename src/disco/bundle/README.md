@@ -1,8 +1,10 @@
 # Bundle tile
 
 The bundle tile (`fd_bundle_tile.c`) owns tile lifecycle, epoll/stem
-scheduling, keyguard/keyswitch integration, sleep-mode gating, and
-publishing received packets/bundles downstream to `verify`.
+scheduling, keyguard/keyswitch integration, sleep-mode gating,
+leader-state tracking, dynamic TPU/shred updates (`bundle_gossip`,
+`bundle_shred`), and publishing received packets/bundles downstream to
+`verify` and `pack`.
 
 Bundle DNS requires an IPv4 nameserver.  The tile reads up to three
 IPv4 nameservers from `/etc/resolv.conf` at startup.  Restart the
@@ -15,3 +17,10 @@ publish, and auth helpers (`fd_bundle_tile_private.h`,
 
 - **Jito** (`fd_bundle_jito.c`): gRPC block-engine client for Jito
   packets, bundles, and builder fee info.
+- **Harmonic** (`fd_bundle_harmonic.c`): gRPC block-builder client
+  (strategy selection, leader window notices, block streaming, shred
+  receiver discovery) and Harmonic relayer client (TPU configs +
+  packet stream).
+- **BAM** (`fd_bundle_bam.c`): bidirectional gRPC scheduler stream
+  with challenge-response auth, heartbeats, builder config/TPU/shred
+  discovery, and per-batch execution result feedback.

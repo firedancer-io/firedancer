@@ -710,7 +710,8 @@ after_frag( fd_gui_ctx_t *      ctx,
       break;
     }
     case IN_KIND_BUNDLE: {
-      fd_gui_handle_block_engine_update( ctx->gui, (fd_bundle_block_engine_update_t *)src );
+      FD_TEST( sz==sizeof(fd_bundle_block_engine_update_t) && sig<=FD_BUNDLE_STATE_SLEEPING );
+      fd_gui_handle_block_engine_update( ctx->gui, (fd_bundle_block_engine_update_t const *)src, (int)sig );
       break;
     }
     case IN_KIND_DIAG: {

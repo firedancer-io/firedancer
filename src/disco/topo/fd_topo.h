@@ -304,6 +304,7 @@ struct fd_topo_tile {
       uint   ip_addr;
       uint   bind_ip_addr;
       ushort expected_shred_version;
+      ushort client_id;
 
       ulong  max_entries;
       ulong  max_purged;
@@ -347,9 +348,11 @@ struct fd_topo_tile {
 
     struct {
       char  url[ FD_URL_MAX ];
-      ulong url_len;
       char  sni[ FD_SNI_BUF_MAX ];
-      ulong sni_len;
+      char  block_engine_url[ FD_URL_MAX ];
+      int   block_engine_protocol; /* FD_BUNDLE_PROTOCOL_* */
+      char  relayer_url[ FD_URL_MAX ];
+      int   strategy; /* FD_BUNDLE_STRATEGY_* */
       char  identity_key_path[ PATH_MAX ];
       char  key_log_path[ PATH_MAX ];
       ulong keepalive_interval_nanos;
@@ -384,12 +387,15 @@ struct fd_topo_tile {
       ulong bench_max_shreds_per_block; /* [development.bench], floors the leader's per-slot shred limit */
       int   use_consumed_cus;
       int   schedule_strategy;
+      ulong block_engine_slot_end_ns;
+      ulong block_engine_slot_end_cus;
       struct {
         int   enabled;
         uchar tip_distribution_program_addr[ 32 ];
         uchar tip_payment_program_addr[ 32 ];
         uchar tip_distribution_authority[ 32 ];
         ulong commission_bps;
+        char  block_engine_memo[ 4 ];
         char  identity_key_path[ PATH_MAX ];
         char  vote_account_path[ PATH_MAX ]; /* or pubkey is okay */
       } bundle;

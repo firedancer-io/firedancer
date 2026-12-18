@@ -56,6 +56,11 @@ FD_STATIC_ASSERT( (ulong)LONG_MAX+TIME_OFFSET==ULONG_MAX, time_offset );
 /* 1.6 M cost units, enough for 1 max size transaction */
 const ulong CUS_PER_MICROBLOCK = 1600000UL;
 
+/* While the block engine is active, pack its bundles in arrival order.
+   Local transactions may also be packed once either threshold is met in
+   the last slot of a leader run.  On disconnect or if no valid bundle
+   is accepted by midpoint, pack normally for the rest of the slot. */
+
 #define EFFECTIVE_TXN_PER_MICROBLOCK 1UL
 
 
@@ -170,6 +175,8 @@ static char const * const schedule_strategy_strings[3] = { "PRF", "BAL", "AUC" }
    chance of being scheduled. */
 #define FD_PACK_AUCTION_FINAL_NS          (10000000L)
 
+/* Minimum spacing between leader state updates to the bundle tile */
+#define FD_PACK_LEADER_STATE_INTERVAL_NS  ( 5000000L)
 
 /* fast leader handover state machine */
 #define FD_PACK_PARENT_SWITCH_NONE     (0) /* not switching parent */
@@ -178,6 +185,7 @@ static char const * const schedule_strategy_strings[3] = { "PRF", "BAL", "AUC" }
 typedef struct {
   fd_acct_addr_t commission_pubkey[1];
   ulong          commission;
+  ulong          bundle_id; /* local submission ID */
 } block_builder_info_t;
 
 typedef struct {
@@ -363,6 +371,27 @@ typedef struct {
 
   fd_pack_out_ctx_t execle_out[ FD_PACK_MAX_EXECLE_TILES ];
   fd_pack_out_ctx_t poh_out;
+  fd_pack_out_ctx_t bundle_out; /* out_idx ULONG_MAX if there is no bundle tile */
+
+  /* Block builder specific state. */
+  struct {
+    /* 1 if active, 0 otherwise, NULL if not configured */
+    ulong const * engine_active_fseq;
+    /* 1 if the builder controls scheduling */
+    int           sched_enabled;
+    /* Deadline to receive the first block engine txn; falls back to
+       normal packing if missed.  LONG_MAX once disarmed. */
+    long          midpoint_tick;
+
+    /* Allow local packing near the end of the last leader slot.  0
+       disables local packing threshold(s). */
+    ulong         local_window_ns;  /* last N ns of the slot */
+    ulong         local_cus;        /* last N CUs of the slot */
+    long          local_start_tick; /* local window start tick */
+    int           leader_next_slot; /* 1 if also leader next slot */
+  } builder[1];
+
+  long leader_state_next_tick; /* Next report to the bundle tile. */
 
   ulong      insert_result[ FD_PACK_INSERT_RETVAL_CNT ];
   fd_histf_t schedule_duration[ 1 ];
@@ -395,6 +424,7 @@ typedef struct {
     ulong txn_cnt;
     ulong txn_received;
     ulong min_blockhash_height;
+    uint  flags;
     fd_txn_e_t * _txn[ FD_PACK_MAX_TXN_PER_BUNDLE ];
     fd_txn_e_t * const * bundle; /* points to _txn when non-NULL */
   } current_bundle[1];
@@ -404,6 +434,7 @@ typedef struct {
   struct {
     int                   enabled;
     int                   ib_inserted; /* in this slot */
+    char                  block_engine_memo[ 4 ];
     fd_acct_addr_t        vote_pubkey[1];
     fd_acct_addr_t        identity_pubkey[1];
     fd_bundle_crank_gen_t gen[1];
@@ -425,8 +456,7 @@ typedef struct {
   union{ fd_pack_rebate_t rebate[1]; uchar footprint[USHORT_MAX]; } rebate[1];
 } fd_pack_ctx_t;
 
-#define BUNDLE_META_SZ 40UL
-FD_STATIC_ASSERT( sizeof(block_builder_info_t)==BUNDLE_META_SZ, blk_engine_cfg );
+#define BUNDLE_META_SZ sizeof(block_builder_info_t)
 
 FD_FN_PURE static inline ulong
 bundle_meta_sz( fd_topo_tile_t const * tile ) {
@@ -466,6 +496,70 @@ remove_ib( fd_pack_ctx_t * ctx ) {
   ctx->crank->ib_inserted = 0;
 }
 
+static inline void
+cancel_partial_bundle( fd_pack_ctx_t * ctx ) {
+  FD_MCNT_INC( PACK, TXN_DROPPED_PARTIAL_BUNDLE, ctx->current_bundle->txn_received );
+  fd_pack_insert_bundle_cancel( ctx->pack, ctx->current_bundle->bundle, ctx->current_bundle->txn_cnt );
+  ctx->current_bundle->bundle = NULL;
+}
+
+static inline void
+begin_bundle( fd_pack_ctx_t *    ctx,
+              fd_txn_m_t const * txnm ) {
+  if( FD_UNLIKELY( ctx->current_bundle->bundle ) ) cancel_partial_bundle( ctx );
+  ctx->current_bundle->id                   = txnm->block_engine.bundle_id;
+  ctx->current_bundle->txn_cnt              = txnm->block_engine.bundle_txn_cnt;
+  ctx->current_bundle->min_blockhash_height = ULONG_MAX;
+  ctx->current_bundle->txn_received         = 0UL;
+
+  int is_engine = !!txnm->block_engine.is_engine;
+  /* If the transaction comes from a block engine, filter out if it
+     falls outside the slot range.  If we get a regular bundle while
+     the block builder is enabled, drop it. */
+  if( is_engine ) {
+    if( FD_UNLIKELY( ctx->leader_slot==ULONG_MAX                  ) ) return;
+    if( FD_UNLIKELY( ctx->leader_slot<txnm->block_engine.min_slot ) ) return;
+    if( FD_UNLIKELY( ctx->leader_slot>txnm->block_engine.max_slot ) ) return;
+  } else if( ctx->builder->sched_enabled ) {
+    return;
+  }
+
+  if( FD_UNLIKELY( ctx->current_bundle->txn_cnt==0UL ) ) {
+    FD_MCNT_INC( PACK, TXN_DROPPED_PARTIAL_BUNDLE, 1UL );
+    ctx->current_bundle->id = 0UL;
+    return;
+  }
+  ctx->blk_engine_cfg->bundle_id  = txnm->block_engine.bundle_id;
+  ctx->blk_engine_cfg->commission = txnm->block_engine.commission;
+  memcpy( ctx->blk_engine_cfg->commission_pubkey->b, txnm->block_engine.commission_pubkey, 32UL );
+  /* Block engine transactions outside a bundle land even if they fail.
+     All block engine transactions come from resolv as bundles even
+     if they are not; adjust the flags accordingly. */
+  ctx->current_bundle->flags = fd_uint_if( txnm->block_engine.atomic, FD_TXN_P_FLAGS_BUNDLE,       0U )
+                             | fd_uint_if( is_engine,                 FD_TXN_P_FLAGS_BLOCK_ENGINE, 0U );
+
+  ctx->current_bundle->bundle = fd_pack_insert_bundle_init( ctx->pack, ctx->current_bundle->_txn, ctx->current_bundle->txn_cnt );
+}
+
+/* builder_schedule_flags adjusts pack's scheduling flags when builder
+   scheduling is enabled. */
+static inline int
+builder_schedule_flags( fd_pack_ctx_t * ctx,
+                        int             execle_idx,
+                        long            now,
+                        int             flags ) {
+  if( FD_LIKELY( !ctx->builder->sched_enabled ) ) return flags;
+
+  /* Allow local txns only near the end of our last leader slot. */
+  ulong cus_remaining = fd_ulong_sat_sub( ctx->limits.slot_max_cost, fd_pack_current_block_cost( ctx->pack ) );
+  int   allow_local   = !ctx->builder->leader_next_slot &&
+                        (now>=ctx->builder->local_start_tick || cus_remaining<ctx->builder->local_cus);
+  if( !allow_local  ) flags &= ~FD_PACK_SCHEDULE_TXN;
+
+  /* Keep bundles on execle 0 to preserve the block engine's order. */
+  if( execle_idx!=0 ) flags &= ~FD_PACK_SCHEDULE_BUNDLE;
+  return flags;
+}
 
 FD_FN_CONST static inline ulong
 scratch_align( void ) {
@@ -501,13 +595,14 @@ log_end_block_metrics( fd_pack_ctx_t * ctx,
                        ulong           cus_consumed_in_block ) {
 #define DELTA( m ) (fd_metrics_tl[ MIDX(COUNTER, PACK, TXN_SCHEDULE_ATTEMPTED_##m) ] - ctx->last_sched_metrics->sched_results[ FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_##m##_IDX ])
 #define AVAIL( m ) (fd_metrics_tl[ MIDX(GAUGE, PACK, TXN_PENDING_USED_##m) ])
-    FD_LOG_INFO(( "pack_end_block(slot=%lu,%s,%lx,ticks_since_last_schedule=%ld,reasons=%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu;remaining=%lu+%lu+%lu+%lu;smallest=%lu;cus=%lu->%lu)",
+    FD_LOG_INFO(( "pack_end_block(slot=%lu,%s,%lx,ticks_since_last_schedule=%ld,reasons=%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu;remaining=%lu+%lu+%lu+%lu;smallest=%lu;cus=%lu->%lu;builder=%d)",
           ctx->leader_slot, reason, ctx->execle_idle_bitset, now-ctx->last_sched_metrics->time,
           DELTA( TAKEN ), DELTA( CU_LIMIT ), DELTA( CONFLICT_FAST ), DELTA( BYTE_LIMIT ), DELTA( ALLOC_LIMIT ), DELTA( WRITE_COST ), DELTA( CONFLICT_SLOW ), DELTA( WRITE_COST_DEFERRED ),
           AVAIL(REGULAR), AVAIL(VOTE), AVAIL(BUNDLE), AVAIL(CONFLICTING),
           (fd_metrics_tl[ MIDX(GAUGE, PACK, TXN_PENDING_SMALLEST_COST) ]),
           (cus_consumed_in_block),
-          (fd_metrics_tl[ MIDX(GAUGE, PACK, BLOCK_COST) ])
+          (fd_metrics_tl[ MIDX(GAUGE, PACK, BLOCK_COST) ]),
+          ctx->builder->sched_enabled
     ));
 #undef AVAIL
 #undef DELTA
@@ -645,7 +740,16 @@ end_slot( fd_pack_ctx_t *     ctx,
   ctx->leader_bank_seq     = ULONG_MAX; /* late rebates for the bank are dropped */
   ctx->slot_microblock_cnt = 0UL;
   ctx->slot_end_held       = 0;
+
+  ctx->builder->sched_enabled = 0;
   remove_ib( ctx );
+  if( FD_UNLIKELY( ctx->builder->engine_active_fseq ) ) {
+    if( FD_UNLIKELY( ctx->current_bundle->bundle && (ctx->current_bundle->flags & FD_TXN_P_FLAGS_BLOCK_ENGINE) ) ) {
+      cancel_partial_bundle( ctx );
+    }
+    ulong deleted = fd_pack_delete_block_engine_bundles( ctx->pack );
+    FD_MCNT_INC( PACK, TXN_DROPPED_EXPIRED, deleted );
+  }
 
   update_metric_state( ctx, now, FD_PACK_METRIC_STATE_LEADER,      0 );
   update_metric_state( ctx, now, FD_PACK_METRIC_STATE_EXECLES,     0 );
@@ -677,11 +781,29 @@ auction_begin( fd_pack_ctx_t * ctx,
   fd_pack_auction_begin( ctx->pack );
 }
 
+static void
+publish_leader_state( fd_pack_ctx_t *     ctx,
+                      fd_stem_context_t * stem,
+                      long                now_tick ) {
+  fd_became_leader_t const * leader = ctx->_became_leader;
+  fd_pack_leader_state_t *   state  = fd_chunk_to_laddr( ctx->bundle_out.mem, ctx->bundle_out.chunk );
+  long elapsed_ns = fd_long_max( fd_clock_tile_tickcount_to_wallclock( ctx->clock, now_tick )-leader->slot_start_ns, 0L );
+  state->slot          = ctx->leader_slot;
+  state->slot_start_ns = leader->slot_start_ns;
+  state->slot_end_ns   = ctx->slot_end_ns;
+  state->tick          = leader->tick_duration_ns ? fd_ulong_min( (ulong)elapsed_ns/leader->tick_duration_ns, leader->ticks_per_slot ) : 0UL;
+  state->cus_remaining = fd_ulong_sat_sub( ctx->limits.slot_max_cost, fd_pack_current_block_cost( ctx->pack ) );
+  fd_stem_publish( stem, ctx->bundle_out.out_idx, state->slot, ctx->bundle_out.chunk, sizeof(fd_pack_leader_state_t), 0UL, 0UL, fd_frag_meta_ts_comp( now_tick ) );
+  ctx->bundle_out.chunk = fd_dcache_compact_next( ctx->bundle_out.chunk, sizeof(fd_pack_leader_state_t), ctx->bundle_out.chunk0, ctx->bundle_out.wmark );
+  ctx->leader_state_next_tick = now_tick + (long)( (double)FD_PACK_LEADER_STATE_INTERVAL_NS*ctx->clock->epoch->w );
+}
+
 static inline long
 next_deadline( fd_pack_ctx_t * ctx ) {
   if( FD_LIKELY( ctx->leader_slot==ULONG_MAX ) ) return LONG_MAX;
   long now      = fd_tickcount();
   long deadline = fd_clock_tile_wallclock_to_tickcount( ctx->clock, ctx->slot_end_ns );
+  if( FD_UNLIKELY( ctx->bundle_out.out_idx!=ULONG_MAX ) ) deadline = fd_long_min( deadline, ctx->leader_state_next_tick );
   if( ctx->strategy==FD_PACK_STRATEGY_AUCTION ) {
     if( now<ctx->auction_final_start_tick ) {
       deadline = fd_long_min( deadline, fd_long_min( ctx->auction_next_tick, ctx->auction_final_start_tick ) );
@@ -698,9 +820,26 @@ after_credit( fd_pack_ctx_t *     ctx,
               fd_stem_context_t * stem,
               int *               opt_poll_in FD_PARAM_UNUSED,
               int *               charge_busy ) {
-  if( FD_UNLIKELY( (ctx->skip_cnt--)>0L ) ) return; /* It would take ages for this to hit LONG_MIN */
-
   long now = fd_tickcount();
+
+  /* Once we fall back, pack locally for the rest of the slot. */
+  if( FD_UNLIKELY( ctx->builder->sched_enabled ) ) {
+    int disconnected = !fd_fseq_query( ctx->builder->engine_active_fseq );
+    if( FD_UNLIKELY( disconnected || now>=ctx->builder->midpoint_tick ) ) {
+      ctx->builder->sched_enabled = 0;
+      FD_LOG_WARNING(( "block engine fallback for slot %lu (%s)", ctx->leader_slot, disconnected ? "disconnected" : "midpoint" ));
+    }
+  }
+
+  /* If we are leader and are due to send a status update to the bundle
+     tile, send one. */
+  if( FD_UNLIKELY( ctx->leader_slot!=ULONG_MAX && ctx->bundle_out.out_idx!=ULONG_MAX && now>=ctx->leader_state_next_tick &&
+                   ctx->parent_switch==FD_PACK_PARENT_SWITCH_NONE && !ctx->slot_end_held ) ) {
+    publish_leader_state( ctx, stem, now );
+    *charge_busy = 1;
+  }
+
+  if( FD_UNLIKELY( (ctx->skip_cnt--)>0L ) ) return; /* It would take ages for this to hit LONG_MIN */
 
   ulong execle_cnt = ctx->execle_cnt;
 
@@ -860,8 +999,9 @@ after_credit( fd_pack_ctx_t *     ctx,
   /* Have I sent the max allowed microblocks? Nothing to do. */
   if( FD_UNLIKELY( ctx->slot_microblock_cnt>=ctx->slot_max_microblocks ) ) return;
 
-  int any_ready     = 0;
-  int any_scheduled = 0;
+  int   any_ready     = 0;
+  int   any_scheduled = 0;
+  ulong bundle_id     = 0UL;
 
   *charge_busy = 1;
 
@@ -869,17 +1009,21 @@ after_credit( fd_pack_ctx_t *     ctx,
     block_builder_info_t const * top_meta = fd_pack_peek_bundle_meta( ctx->pack );
     if( FD_UNLIKELY( top_meta ) ) {
       /* Have bundles, in a reasonable state to crank. */
+      bundle_id = top_meta->bundle_id;
 
       fd_txn_e_t * _bundle[ 1UL ];
       fd_txn_e_t * const * bundle = fd_pack_insert_bundle_init( ctx->pack, _bundle, 1UL );
 
+      if( ctx->crank->block_engine_memo[ 0 ] ) {
+        fd_bundle_crank_gen_set_memo( ctx->crank->gen, ctx->builder->sched_enabled ? ctx->crank->block_engine_memo : schedule_strategy_strings[ ctx->strategy ] );
+      }
       ulong txn_sz = fd_bundle_crank_generate( ctx->crank->gen, ctx->crank->prev_config, top_meta->commission_pubkey,
           ctx->crank->identity_pubkey, ctx->crank->tip_receiver_owner, ctx->crank->epoch, top_meta->commission,
           bundle[0]->txnp->payload, TXN( bundle[0]->txnp ) );
 
       if( FD_LIKELY( txn_sz==0UL ) ) { /* Everything in good shape! */
         fd_pack_insert_bundle_cancel( ctx->pack, bundle, 1UL );
-        fd_pack_set_initializer_bundles_ready( ctx->pack );
+        fd_pack_set_initializer_bundles_ready( ctx->pack, 1 );
         ctx->crank->metrics[ 0 ]++; /* BUNDLE_CRANK_ATTEMPTED_UP_TO_DATE */
       }
       else if( FD_LIKELY( txn_sz<ULONG_MAX ) ) {
@@ -897,10 +1041,11 @@ after_credit( fd_pack_ctx_t *     ctx,
 
         ctx->crank->ib_inserted = 1;
         ulong deleted;
-        int retval = fd_pack_insert_bundle_fini( ctx->pack, bundle, 1UL, ctx->block_height-1UL, 1, NULL, &deleted );
+        int retval = fd_pack_insert_bundle_fini( ctx->pack, bundle, 1UL, ctx->block_height-1UL, FD_TXN_P_FLAGS_BUNDLE | FD_TXN_P_FLAGS_INITIALIZER_BUNDLE, NULL, &deleted );
         FD_MCNT_INC( PACK, TXN_EVICTED, deleted );
         ctx->insert_result[ retval + FD_PACK_INSERT_RETVAL_OFF ]++;
         if( FD_UNLIKELY( retval<0 ) ) {
+          fd_pack_set_initializer_bundles_ready( ctx->pack, 0 );
           ctx->crank->metrics[ 3 ]++; /* BUNDLE_CRANK_ATTEMPTED_INSERTION_FAILED */
           FD_LOG_WARNING(( "inserting initializer bundle returned %i", retval ));
         } else {
@@ -926,6 +1071,7 @@ after_credit( fd_pack_ctx_t *     ctx,
         }
       } else {
         /* Already logged a warning in this case */
+        fd_pack_set_initializer_bundles_ready( ctx->pack, 0 );
         fd_pack_insert_bundle_cancel( ctx->pack, bundle, 1UL );
         ctx->crank->metrics[ 2 ]++; /* BUNDLE_CRANK_ATTEMPTED_CREATION_FAILED */
       }
@@ -960,6 +1106,7 @@ after_credit( fd_pack_ctx_t *     ctx,
         break;
       }
     }
+    flags = builder_schedule_flags( ctx, i, now, flags );
 
     fd_pack_out_ctx_t * execle_out = &ctx->execle_out[ i ];
     fd_txn_e_t * microblock_dst = fd_chunk_to_laddr( execle_out->mem, execle_out->chunk );
@@ -988,7 +1135,9 @@ after_credit( fd_pack_ctx_t *     ctx,
       trailer->microblock_idx = ctx->slot_microblock_cnt;
       trailer->pack_idx = ctx->pack_idx;
       trailer->pack_txn_idx = ctx->pack_txn_cnt;
+      int is_engine = !!(microblock_dst->txnp->flags & FD_TXN_P_FLAGS_BLOCK_ENGINE);
       trailer->is_bundle = !!(microblock_dst->txnp->flags & FD_TXN_P_FLAGS_BUNDLE);
+      trailer->bundle_id = is_engine ? bundle_id : 0UL;
 
       /* When sending MAX_TXN_PER_MICROBLOCK transactions as fd_txn_e_t
          to execle, there must be room for the trailer at the end. */
@@ -1162,31 +1311,12 @@ during_frag( fd_pack_ctx_t * ctx,
       FD_MCNT_INC( PACK, TXN_DROPPED_EXPIRED, exp_cnt );
     }
 
-
     ulong bundle_id = txnm->block_engine.bundle_id;
     if( FD_UNLIKELY( bundle_id ) ) {
       ctx->is_bundle = 1;
-      if( FD_LIKELY( bundle_id!=ctx->current_bundle->id ) ) {
-        if( FD_UNLIKELY( ctx->current_bundle->bundle ) ) {
-          FD_MCNT_INC( PACK, TXN_DROPPED_PARTIAL_BUNDLE, ctx->current_bundle->txn_received );
-          fd_pack_insert_bundle_cancel( ctx->pack, ctx->current_bundle->bundle, ctx->current_bundle->txn_cnt );
-        }
-        ctx->current_bundle->id                   = bundle_id;
-        ctx->current_bundle->txn_cnt              = txnm->block_engine.bundle_txn_cnt;
-        ctx->current_bundle->min_blockhash_height = ULONG_MAX;
-        ctx->current_bundle->txn_received         = 0UL;
-
-        if( FD_UNLIKELY( ctx->current_bundle->txn_cnt==0UL ) ) {
-          FD_MCNT_INC( PACK, TXN_DROPPED_PARTIAL_BUNDLE, 1UL );
-          ctx->current_bundle->id = 0UL;
-          return;
-        }
-        ctx->blk_engine_cfg->commission = txnm->block_engine.commission;
-        memcpy( ctx->blk_engine_cfg->commission_pubkey->b, txnm->block_engine.commission_pubkey, 32UL );
-
-        ctx->current_bundle->bundle = fd_pack_insert_bundle_init( ctx->pack, ctx->current_bundle->_txn, ctx->current_bundle->txn_cnt );
-      }
-      ctx->cur_spot                             = ctx->current_bundle->bundle[ ctx->current_bundle->txn_received ];
+      if( FD_LIKELY( bundle_id!=ctx->current_bundle->id ) ) begin_bundle( ctx, txnm );
+      if( FD_UNLIKELY( !ctx->current_bundle->bundle     ) ) return; /* tail of a rejected or cancelled bundle */
+      ctx->cur_spot = ctx->current_bundle->bundle[ ctx->current_bundle->txn_received ];
       int is_nonce = fd_disco_tpu_is_durable_nonce( txn, fd_txn_m_payload( txnm ) );
       /* If it's a nonce transaction, we don't want to include the slot
          of the nonce in the min calculation, so we use the highest
@@ -1349,6 +1479,24 @@ begin_slot( fd_pack_ctx_t * ctx,
   ctx->leader_slot_end_tick          = end_ticks;
   ctx->auction_final_start_tick      = fd_long_if( ctx->leader_slot%4UL==3UL,
                                                    end_ticks-(long)(tick_per_ns*(double)FD_PACK_AUCTION_FINAL_NS), LONG_MAX );
+  ctx->builder->local_start_tick     = ctx->builder->local_window_ns
+                                     ? end_ticks-(long)(tick_per_ns*(double)ctx->builder->local_window_ns)
+                                     : LONG_MAX;
+  ctx->builder->leader_next_slot     = ctx->_became_leader->leader_next_slot;
+  if( FD_LIKELY( !resume || ctx->builder->midpoint_tick!=LONG_MAX ) ) {
+    ctx->builder->midpoint_tick = ctx->leader_slot_start_tick + (end_ticks-ctx->leader_slot_start_tick)/2L;
+  }
+
+  /* Block builder is active, stop local packing and drop any queued or
+     partial bundles that we have. */
+  if( FD_UNLIKELY( !resume && ctx->builder->engine_active_fseq && fd_fseq_query( ctx->builder->engine_active_fseq ) &&
+                   now_ticks<ctx->builder->midpoint_tick ) ) {
+    ctx->builder->sched_enabled = 1;
+    if( FD_UNLIKELY( ctx->current_bundle->bundle ) ) cancel_partial_bundle( ctx );
+    ulong deleted = fd_pack_delete_bundles( ctx->pack );
+    FD_MCNT_INC( PACK, TXN_EVICTED, deleted );
+  }
+  ctx->leader_state_next_tick        = now_ticks;
   ctx->auction_last_attempt_tick     = now_ticks - ctx->auction_interval_tick;
   ctx->auction_next_tick             = now_ticks;
   fd_pack_limits_t limits[ 1 ];
@@ -1443,14 +1591,18 @@ after_frag( fd_pack_ctx_t *     ctx,
     break;
   }
   case IN_KIND_RESOLV: {
-    /* Normal transaction case */
     if( FD_UNLIKELY( ctx->is_bundle ) ) {
-      if( FD_UNLIKELY( ctx->current_bundle->txn_cnt==0UL ) ) return;
+      /* Handle bundle and block engine transactions */
+      if( FD_UNLIKELY( !ctx->current_bundle->bundle ) ) return;
       if( FD_UNLIKELY( ++(ctx->current_bundle->txn_received)==ctx->current_bundle->txn_cnt ) ) {
         ulong deleted;
         long insert_duration = -fd_tickcount();
-        int result = fd_pack_insert_bundle_fini( ctx->pack, ctx->current_bundle->bundle, ctx->current_bundle->txn_cnt, ctx->current_bundle->min_blockhash_height, 0, ctx->blk_engine_cfg, &deleted );
+        int result = fd_pack_insert_bundle_fini( ctx->pack, ctx->current_bundle->bundle, ctx->current_bundle->txn_cnt, ctx->current_bundle->min_blockhash_height, ctx->current_bundle->flags, ctx->blk_engine_cfg, &deleted );
         insert_duration       += fd_tickcount();
+        /* Disarm midpoint timer if we get a valid engine txn in time */
+        if( FD_UNLIKELY( (ctx->current_bundle->flags & FD_TXN_P_FLAGS_BLOCK_ENGINE) && result>=0 && now<ctx->builder->midpoint_tick ) ) {
+          ctx->builder->midpoint_tick = LONG_MAX;
+        }
         long burst             = fd_long_max( now+ctx->auction_bundle_end_gap_tick, ctx->auction_last_attempt_tick+ctx->auction_spacing_tick );
         long fallback          = ctx->auction_last_attempt_tick+ctx->auction_interval_tick;
         ctx->auction_next_tick = fd_long_min( burst, fallback );
@@ -1460,11 +1612,12 @@ after_frag( fd_pack_ctx_t *     ctx,
         ctx->current_bundle->bundle = NULL;
       }
     } else {
+      /* Normal TPU transaction case */
       ulong blockhash_height = sig;
       ulong deleted;
       long insert_duration = -fd_tickcount();
       int result = fd_pack_insert_txn_fini( ctx->pack, ctx->cur_spot, blockhash_height, &deleted );
-      insert_duration      += fd_tickcount();
+      insert_duration += fd_tickcount();
       FD_MCNT_INC( PACK, TXN_EVICTED, deleted );
       ctx->insert_result[ result + FD_PACK_INSERT_RETVAL_OFF ]++;
       fd_histf_sample( ctx->insert_duration, (ulong)insert_duration );
@@ -1574,6 +1727,7 @@ unprivileged_init( fd_topo_t const *      topo,
   FD_TEST( (tile->pack.schedule_strategy>=0) & (tile->pack.schedule_strategy<=FD_PACK_STRATEGY_AUCTION) );
 
   ctx->crank->enabled = tile->pack.bundle.enabled;
+  fd_cstr_ncpy( ctx->crank->block_engine_memo, tile->pack.bundle.block_engine_memo, sizeof(ctx->crank->block_engine_memo) );
   if( FD_UNLIKELY( tile->pack.bundle.enabled ) ) {
     if( FD_UNLIKELY( !fd_bundle_crank_gen_init( ctx->crank->gen, (fd_acct_addr_t const *)tile->pack.bundle.tip_distribution_program_addr,
             (fd_acct_addr_t const *)tile->pack.bundle.tip_payment_program_addr,
@@ -1629,12 +1783,17 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->cur_spot                      = NULL;
   ctx->is_bundle                     = 0;
   ctx->strategy                      = tile->pack.schedule_strategy;
+  ctx->builder->local_window_ns      = tile->pack.block_engine_slot_end_ns;
+  ctx->builder->local_cus            = tile->pack.block_engine_slot_end_cus;
   ctx->max_pending_transactions      = tile->pack.max_pending_transactions;
   ctx->leader_slot                   = ULONG_MAX;
   ctx->block_height                  = 0UL;
   ctx->auction_last_attempt_tick     = 0L;
   ctx->auction_next_tick             = LONG_MAX;
   ctx->auction_final_start_tick      = LONG_MAX;
+  ctx->builder->local_start_tick     = LONG_MAX;
+  ctx->builder->midpoint_tick        = LONG_MAX;
+  ctx->builder->sched_enabled        = 0;
   ctx->leader_bank_idx               = ULONG_MAX;
   ctx->leader_bank_seq               = ULONG_MAX;
   ctx->parent_switch                 = FD_PACK_PARENT_SWITCH_NONE;
@@ -1713,6 +1872,17 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->poh_out.chunk0 = fd_dcache_compact_chunk0( ctx->poh_out.mem, poh_out_link->dcache );
   ctx->poh_out.wmark  = fd_dcache_compact_wmark ( ctx->poh_out.mem, poh_out_link->dcache, poh_out_link->mtu );
   ctx->poh_out.chunk  = ctx->poh_out.chunk0;
+
+  ctx->bundle_out.out_idx = fd_topo_find_tile_out_link( topo, tile, "pack_bundle", 0UL );
+  if( FD_UNLIKELY( ctx->bundle_out.out_idx!=ULONG_MAX ) ) {
+    fd_topo_link_t const * bundle_out_link = &topo->links[ tile->out_link_id[ ctx->bundle_out.out_idx ] ];
+    ctx->bundle_out.mem    = topo->workspaces[ topo->objs[ bundle_out_link->dcache_obj_id ].wksp_id ].wksp;
+    ctx->bundle_out.chunk0 = fd_dcache_compact_chunk0( ctx->bundle_out.mem, bundle_out_link->dcache );
+    ctx->bundle_out.wmark  = fd_dcache_compact_wmark ( ctx->bundle_out.mem, bundle_out_link->dcache, bundle_out_link->mtu );
+    ctx->bundle_out.chunk  = ctx->bundle_out.chunk0;
+  }
+  ulong active_obj_id = fd_pod_query_ulong( topo->props, "bundle_active", ULONG_MAX );
+  ctx->builder->engine_active_fseq = active_obj_id!=ULONG_MAX ? fd_fseq_join( fd_topo_obj_laddr( topo, active_obj_id ) ) : NULL;
 
   /* Initialize metrics storage */
   memset( ctx->insert_result, '\0', FD_PACK_INSERT_RETVAL_CNT * sizeof(ulong) );
