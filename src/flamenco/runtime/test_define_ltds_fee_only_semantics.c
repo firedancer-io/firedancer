@@ -5,6 +5,7 @@
 #include "fd_runtime_err.h"
 #include "fd_executor.h"
 #include "fd_system_ids.h"
+#include "sysvar/fd_sysvar_instructions.h"
 #include "../features/fd_features.h"
 #include "../../disco/fd_txn_p.h"
 #include "../../ballet/sha256/fd_sha256.h"
@@ -552,6 +553,175 @@ test_on_programdata_limit_exceeded( fd_svm_mini_t * mini ) {
   FD_TEST( txn_out->accounts.executable_skipped_cnt==1 );
 }
 
+/* Build a V1 wire transaction whose instruction account references
+   overflow the u16 instructions-sysvar offsets (7*255 + 192 + 0 = 1977
+   account refs -> offset 65549 > USHORT_MAX).  If has_lads_limit is 0,
+   config_mask is 0 (default loaded_accounts_data_size_limit = 0). */
+static void
+build_v1_overflow_txn( fd_bank_t const *   bank,
+                       fd_pubkey_t const * keys,
+                       uchar               key_cnt,
+                       uchar               ro_unsigned_cnt,
+                       int                 has_lads_limit,
+                       uint                lads_limit,
+                       fd_txn_p_t *        txn_p,
+                       fd_txn_in_t *       txn_in,
+                       fd_txn_out_t *      txn_out ) {
+  fd_memset( txn_p,   0, sizeof(fd_txn_p_t)   );
+  fd_memset( txn_in,  0, sizeof(fd_txn_in_t)  );
+  fd_memset( txn_out, 0, sizeof(fd_txn_out_t) );
+
+  uchar const ix_acct_cnts[ 9 ] = { 255, 255, 255, 255, 255, 255, 255, 192, 0 };
+  uchar *     wire              = txn_p->payload;
+  ulong       off               = 0UL;
+  uint        config_mask       = has_lads_limit ? 0x08U : 0U;
+
+  wire[ off++ ] = (uchar)(0x80U | FD_TXN_V1);
+  wire[ off++ ] = 1U;
+  wire[ off++ ] = 0U;
+  wire[ off++ ] = ro_unsigned_cnt;
+  FD_STORE( uint, wire + off, config_mask ); off += 4UL;
+  fd_memcpy( wire + off,
+             fd_blockhash_queues_peek_last_hash( fd_bank_blockhash_queues( bank ), bank->blockhash_queues_fork_id ),
+             sizeof(fd_hash_t) );
+  off += sizeof(fd_hash_t);
+  wire[ off++ ] = 9U;
+  wire[ off++ ] = key_cnt;
+  for( uchar i=0; i<key_cnt; i++ ) {
+    fd_memcpy( wire + off, &keys[ i ], sizeof(fd_pubkey_t) );
+    off += sizeof(fd_pubkey_t);
+  }
+  if( has_lads_limit ) {
+    FD_STORE( uint, wire + off, lads_limit );
+    off += 4UL;
+  }
+  uchar prog_idx = (uchar)(key_cnt - 1U);
+  for( uchar j=0; j<9U; j++ ) {
+    wire[ off++ ] = prog_idx;
+    wire[ off++ ] = ix_acct_cnts[ j ];
+    FD_STORE( ushort, wire + off, (ushort)0U );
+    off += 2UL;
+  }
+  for( uchar j=0; j<9U; j++ ) {
+    fd_memset( wire + off, 0, ix_acct_cnts[ j ] );
+    off += ix_acct_cnts[ j ];
+  }
+  fd_memset( wire + off, 0xAA, 64UL );
+  off += 64UL;
+
+  txn_p->payload_sz = (ushort)off;
+  FD_TEST( fd_txn_parse( wire, off, TXN( txn_p ), NULL )>0UL );
+  FD_TEST( fd_sysvar_instructions_offsets_overflow( TXN( txn_p ) )==1 );
+  txn_in->txn = txn_p;
+}
+
+/* CASE 9 — V1 transaction with overflowing instructions sysvar offsets
+   and no Sysvar1nstructions account in the key list: fast-fail must
+   still skip acquiring and copying non-payer writable accounts. */
+static void
+test_v1_overflow_without_sysvar_fast_fails( fd_svm_mini_t * mini ) {
+  fd_bank_t * bank; fd_accdb_fork_id_t fork_id; fd_pubkey_t fee_payer;
+  setup_env( mini, /*feature_on=*/1, &bank, &fork_id, &fee_payer );
+  bank->f.features.enable_tx_v1 = 0UL;
+
+  fd_pubkey_t big_acct; fd_memset( &big_acct, 0x66, sizeof(fd_pubkey_t) );
+  uchar big_data[ 50000 ] = {0};
+  put_account( mini, &big_acct, 10000000UL, sizeof(big_data), big_data,
+               &fd_solana_system_program_id, 0 );
+  put_system_program_account( mini );
+
+  fd_pubkey_t keys[ 3 ] = { fee_payer, big_acct, fd_solana_system_program_id };
+  fd_txn_p_t  txn_p[ 1 ];
+  fd_txn_in_t txn_in[ 1 ];
+  build_v1_overflow_txn( bank, keys, 3U, 1U, /*has_lads_limit=*/0, 0U, txn_p, txn_in, txn_out );
+
+  ulong copied_before = fd_accdb_metrics( mini->runtime->accdb )->bytes_copied;
+  fd_runtime_prepare_and_execute_txn( mini->runtime, bank, txn_in, txn_out );
+  ulong copied_after  = fd_accdb_metrics( mini->runtime->accdb )->bytes_copied;
+
+  FD_TEST( txn_out->err.is_fees_only );
+  FD_TEST( txn_out->err.txn_err==FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED );
+  FD_TEST( txn_out->details.loaded_accounts_data_size==0UL );
+  FD_TEST( mini->runtime->accounts.account_cnt==1UL );
+  FD_TEST( copied_after==copied_before );
+  fd_runtime_commit_txn( mini->runtime, bank, txn_in, txn_out );
+}
+
+/* CASE 10 — V1 transaction with overflowing instructions sysvar offsets
+   and Sysvar1nstructions present before the limit is reached: preserves
+   the exact partial loaded size accumulated before Sysvar1nstructions
+   while skipping accounts at/after it and copying 0 bytes. */
+static void
+test_v1_overflow_with_sysvar_under_limit( fd_svm_mini_t * mini ) {
+  fd_bank_t * bank; fd_accdb_fork_id_t fork_id; fd_pubkey_t fee_payer;
+  setup_env( mini, /*feature_on=*/1, &bank, &fork_id, &fee_payer );
+  bank->f.features.enable_tx_v1 = 0UL;
+
+  fd_pubkey_t pre_acct;  fd_memset( &pre_acct,  0x67, sizeof(fd_pubkey_t) );
+  fd_pubkey_t post_acct; fd_memset( &post_acct, 0x68, sizeof(fd_pubkey_t) );
+  uchar pre_data [  5000 ] = {0};
+  uchar post_data[ 50000 ] = {0};
+  put_account( mini, &pre_acct,  10000000UL, sizeof(pre_data),  pre_data,
+               &fd_solana_system_program_id, 0 );
+  put_account( mini, &post_acct, 10000000UL, sizeof(post_data), post_data,
+               &fd_solana_system_program_id, 0 );
+  put_system_program_account( mini );
+
+  fd_pubkey_t keys[ 5 ] = { fee_payer, pre_acct, fd_sysvar_instructions_id, post_acct, fd_solana_system_program_id };
+  fd_txn_p_t  txn_p[ 1 ];
+  fd_txn_in_t txn_in[ 1 ];
+  build_v1_overflow_txn( bank, keys, 5U, 1U, /*has_lads_limit=*/1, 10000U, txn_p, txn_in, txn_out );
+
+  ulong copied_before = fd_accdb_metrics( mini->runtime->accdb )->bytes_copied;
+  fd_runtime_prepare_and_execute_txn( mini->runtime, bank, txn_in, txn_out );
+  ulong copied_after  = fd_accdb_metrics( mini->runtime->accdb )->bytes_copied;
+
+  ulong expected_loaded = FD_TRANSACTION_ACCOUNT_BASE_SIZE + FD_TRANSACTION_ACCOUNT_BASE_SIZE + sizeof(pre_data);
+  FD_TEST( txn_out->err.is_fees_only );
+  FD_TEST( txn_out->err.txn_err==FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED );
+  FD_TEST( txn_out->details.loaded_accounts_data_size==expected_loaded );
+  FD_TEST( mini->runtime->accounts.account_cnt==3UL );
+  FD_TEST( copied_after==copied_before );
+  fd_runtime_commit_txn( mini->runtime, bank, txn_in, txn_out );
+}
+
+/* CASE 11 — V1 transaction with overflowing instructions sysvar offsets
+   and Sysvar1nstructions present, but accounts before it already exceed
+   the limit: fast-fail clamps loaded size to the limit and acquires
+   only the fee payer. */
+static void
+test_v1_overflow_with_sysvar_over_limit( fd_svm_mini_t * mini ) {
+  fd_bank_t * bank; fd_accdb_fork_id_t fork_id; fd_pubkey_t fee_payer;
+  setup_env( mini, /*feature_on=*/1, &bank, &fork_id, &fee_payer );
+  bank->f.features.enable_tx_v1 = 0UL;
+
+  fd_pubkey_t pre_acct;  fd_memset( &pre_acct,  0x69, sizeof(fd_pubkey_t) );
+  fd_pubkey_t post_acct; fd_memset( &post_acct, 0x6A, sizeof(fd_pubkey_t) );
+  uchar pre_data [  5000 ] = {0};
+  uchar post_data[ 50000 ] = {0};
+  put_account( mini, &pre_acct,  10000000UL, sizeof(pre_data),  pre_data,
+               &fd_solana_system_program_id, 0 );
+  put_account( mini, &post_acct, 10000000UL, sizeof(post_data), post_data,
+               &fd_solana_system_program_id, 0 );
+  put_system_program_account( mini );
+
+  fd_pubkey_t keys[ 5 ] = { fee_payer, pre_acct, fd_sysvar_instructions_id, post_acct, fd_solana_system_program_id };
+  fd_txn_p_t  txn_p[ 1 ];
+  fd_txn_in_t txn_in[ 1 ];
+  build_v1_overflow_txn( bank, keys, 5U, 1U, /*has_lads_limit=*/1, 1000U, txn_p, txn_in, txn_out );
+
+  ulong copied_before = fd_accdb_metrics( mini->runtime->accdb )->bytes_copied;
+  fd_runtime_prepare_and_execute_txn( mini->runtime, bank, txn_in, txn_out );
+  ulong copied_after  = fd_accdb_metrics( mini->runtime->accdb )->bytes_copied;
+
+  FD_TEST( txn_out->err.is_fees_only );
+  FD_TEST( txn_out->err.txn_err==FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED );
+  FD_TEST( txn_out->details.loaded_accounts_data_size==1000UL );
+  FD_TEST( mini->runtime->accounts.account_cnt==1UL );
+  FD_TEST( copied_after==copied_before );
+  fd_runtime_commit_txn( mini->runtime, bank, txn_in, txn_out );
+}
+
 int
 main( int argc, char ** argv ) {
   fd_svm_mini_limits_t limits[1];
@@ -566,6 +736,9 @@ main( int argc, char ** argv ) {
   test_off_same_nonce_bad_program      ( mini );
   test_on_separate_nonce_limit_exceeded( mini );
   test_on_programdata_limit_exceeded   ( mini );
+  test_v1_overflow_without_sysvar_fast_fails( mini );
+  test_v1_overflow_with_sysvar_under_limit  ( mini );
+  test_v1_overflow_with_sysvar_over_limit   ( mini );
 
   FD_LOG_NOTICE(( "pass" ));
   fd_svm_test_halt( mini );
