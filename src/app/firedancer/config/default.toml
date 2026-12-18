@@ -1630,14 +1630,11 @@ telemetry = true
         #
         max_concurrent_handshakes = 4096
 
-        # QUIC has a concept of an idle connection, one where neither
-        # the client nor the server has sent any packet to the other for
-        # a period of time.  Once this timeout is reached the connection
-        # will be terminated.
-        #
-        # An idle connection will be terminated if it remains idle
-        # longer than this threshold.
-        idle_timeout_millis = 10000
+        # Optional QUIC protocol idle timeout in milliseconds.  Set to
+        # 0 (the default) to disable protocol idle timeouts per RFC 9000
+        # §10.1 and use LRU cache replacement when the connection table
+        # is full.
+        idle_timeout_millis = 0
 
         # Max delay for outgoing ACKs.
         ack_delay_millis = 10
