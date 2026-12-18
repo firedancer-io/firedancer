@@ -55,7 +55,9 @@ STEM_(STEM_RUN1_NAME)( ulong                        in_cnt,
   ulong  sleep_blocked_in     = ULONG_MAX;
   ulong  sleep_blocked_seq    = 0UL;
 #endif
-  ulong  sleep_idle_streak    = 0UL; /* consecutive polls without a frag */
+  ulong  sleep_idle_streak    = 0UL; /* consecutive idle polls for park eligibility */
+  ulong  in_caught_up_streak  = 0UL; /* empty mcache polls since last delivered frag or after_credit work */
+  (void)in_caught_up_streak;
 
   if( FD_UNLIKELY( !scratch ) ) FD_LOG_ERR(( "NULL scratch" ));
   if( FD_UNLIKELY( !fd_ulong_is_aligned( (ulong)scratch, STEM_(scratch_align)() ) ) ) FD_LOG_ERR(( "misaligned scratch" ));
@@ -324,7 +326,7 @@ STEM_(STEM_RUN1_NAME)( ulong                        in_cnt,
 #if defined(STEM_CALLBACK_BEFORE_CREDIT) || defined(STEM_CALLBACK_AFTER_CREDIT) || defined(STEM_CALLBACK_AFTER_FRAG) || defined(STEM_CALLBACK_RETURNABLE_FRAG)
     stem.now       = now;
     stem.then      = then;
-    stem.caught_up = sleep_idle_streak>=2UL*in_cnt && !metric_in_backp; /* covers a housekeeping shuffle and a sticky re-poll */
+    stem.caught_up = in_caught_up_streak>=in_cnt && !metric_in_backp;
 #endif
 
     int charge_busy_before = 0;
@@ -394,13 +396,15 @@ STEM_(STEM_RUN1_NAME)( ulong                        in_cnt,
 #endif
       continue;
     }
-    sleep_idle_streak = fd_ulong_if( !metric_in_backp, sleep_idle_streak, 0UL ); /* backpressured polls are not caught up */
-    metric_in_backp   = 0UL;
+    sleep_idle_streak   = fd_ulong_if( !metric_in_backp, sleep_idle_streak,   0UL ); /* backpressured polls are not caught up */
+    in_caught_up_streak = fd_ulong_if( !metric_in_backp, in_caught_up_streak, 0UL );
+    metric_in_backp     = 0UL;
 
     int charge_busy_after = 0;
 #ifdef STEM_CALLBACK_AFTER_CREDIT
     int poll_in = 1;
     STEM_CALLBACK_AFTER_CREDIT( ctx, &stem, &poll_in, &charge_busy_after );
+    in_caught_up_streak = fd_ulong_if( !charge_busy_after, in_caught_up_streak, 0UL );
     if( FD_UNLIKELY( !poll_in ) ) {
       metric_regime_ticks[1] += housekeeping_ticks;
       long next = fd_tickcount();
@@ -532,7 +536,8 @@ STEM_(STEM_RUN1_NAME)( ulong                        in_cnt,
       *finish_regime += (ulong)(next - now);
       now = next;
       int idle = diff>=0L && !(charge_busy_before+charge_busy_after);
-      sleep_idle_streak = fd_ulong_if( idle, sleep_idle_streak+1UL, 0UL );
+      sleep_idle_streak   = fd_ulong_if( idle, sleep_idle_streak+1UL, 0UL );
+      in_caught_up_streak = fd_ulong_if( diff>=0L, fd_ulong_min( in_caught_up_streak+1UL, in_cnt ), 0UL );
 #if STEM_SLEEP_PARKS
       if( FD_UNLIKELY( !idle ) ) {
         linger_start = now;
@@ -556,6 +561,7 @@ STEM_(STEM_RUN1_NAME)( ulong                        in_cnt,
     sig = __atomic_load_n( &this_in_mline->sig, __ATOMIC_ACQUIRE );
     ulong seq_confirm = __atomic_load_n( &this_in_mline->seq, __ATOMIC_ACQUIRE );
     if( FD_UNLIKELY( fd_seq_ne( seq_confirm, seq_found ) ) ) {
+      in_caught_up_streak = 0UL;
       metric_regime_ticks[1] += housekeeping_ticks;
       metric_regime_ticks[4] += prefrag_ticks;
       long next = fd_tickcount();
@@ -569,7 +575,8 @@ STEM_(STEM_RUN1_NAME)( ulong                        in_cnt,
 #ifdef STEM_CALLBACK_BEFORE_FRAG
     int filter = STEM_CALLBACK_BEFORE_FRAG( ctx, (ulong)this_in->idx, seq_found, sig );
     if( FD_UNLIKELY( filter<0 ) ) {
-      sleep_idle_streak = 0UL;
+      sleep_idle_streak   = 0UL;
+      in_caught_up_streak = 0UL;
 #if STEM_SLEEP_PARKS
       linger_start = now;
 #endif
@@ -600,7 +607,8 @@ STEM_(STEM_RUN1_NAME)( ulong                        in_cnt,
     }
 #endif
 
-    sleep_idle_streak = 0UL;
+    sleep_idle_streak   = 0UL;
+    in_caught_up_streak = 0UL;
 #if STEM_SLEEP_PARKS
     linger_start = now;
     sleep_blocked_in = ULONG_MAX;
