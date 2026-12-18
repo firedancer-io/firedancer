@@ -666,6 +666,7 @@ struct fd_topo_tile {
 #define FD_TOPO_SNAPSHOTS_SERVERS_MAX_RESOLVED (FD_TOPO_MAX_RESOLVED_ADDRS*FD_TOPO_SNAPSHOTS_SERVERS_MAX)
 
     struct fd_topo_tile_snapct {
+      char  identity_key_path[ PATH_MAX ];
       char  snapshots_path[ PATH_MAX ];
 
       ulong entrypoints_cnt;

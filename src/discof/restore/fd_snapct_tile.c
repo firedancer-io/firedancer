@@ -10,6 +10,7 @@
 #include "utils/fd_wfs.h"
 #include "../backup/fd_snap_pool.h"
 
+#include "../../disco/keyguard/fd_keyload.h"
 #include "../../disco/topo/fd_topo.h"
 #include "../../disco/topo/fd_dns_resolve.h"
 #include "../../disco/metrics/fd_metrics.h"
@@ -190,6 +191,7 @@ struct fd_snapct_tile {
   int           flush_ack_cnt;
   int           start_sent;
   fd_sspeer_t   peer;
+  fd_pubkey_t   identity_pubkey;
 
   struct {
     int dir_fd;
@@ -1746,7 +1748,12 @@ gossip_frag( fd_snapct_tile_t *  ctx,
         FD_TEST( fd_pubkey_check_zero( &entry->pubkey ) );
         entry->pubkey      = *pubkey;
         entry->rpc_addr.l  = 0UL;
-        if( ctx->config.sources.gossip.allow_any ) {
+        /* Skip our own contact info.  The boot identity cannot go stale:
+           replay defers set-identity until the snapshot is loaded, and
+           snapct shuts down then. */
+        if( FD_UNLIKELY( fd_pubkey_eq( pubkey, &ctx->identity_pubkey ) ) ) {
+          entry->allowed = 0;
+        } else if( ctx->config.sources.gossip.allow_any ) {
           entry->allowed = 1;
           for( ulong i=0UL; i<ctx->config.sources.gossip.block_list_cnt; i++ ) {
             if( fd_pubkey_eq( pubkey, &ctx->config.sources.gossip.block_list[ i ] ) ) {
@@ -2266,6 +2273,10 @@ privileged_init( fd_topo_t const *      topo,
   FD_TEST( fd_rng_secure( &ctx->gossip_ci_seed, sizeof(ctx->gossip_ci_seed) ) );
   FD_TEST( fd_rng_secure( &ctx->selector_seed,  sizeof(ctx->selector_seed)  ) );
   FD_TEST( fd_rng_secure( &ctx->blacklist_seed, sizeof(ctx->blacklist_seed) ) );
+
+  uchar const * identity_key = fd_keyload_load( tile->snapct.identity_key_path, /* pubkey only: */ 1 );
+  fd_memcpy( ctx->identity_pubkey.uc, identity_key, 32UL );
+  fd_keyload_unload( identity_key, /* pubkey only: */ 1 );
 
   /* The resolver only needs a trust store if some server is https. */
   int any_https = 0;

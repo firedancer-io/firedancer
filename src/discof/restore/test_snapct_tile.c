@@ -322,6 +322,51 @@ test_block_list_contact_info_insert( void ) {
 }
 
 static void
+test_self_identity_excluded( void ) {
+  void * scratch = aligned_alloc( scratch_align(), scratch_footprint( NULL ) ); FD_TEST( scratch );
+
+  fd_gossip_update_message_t msg[1] __attribute__((aligned(FD_CHUNK_ALIGN)));
+  fd_snapct_tile_t * ctx;
+  setup_gossip_only_snapct( scratch, &ctx, msg );
+
+  fd_pubkey_t self  = test_pubkey( 0x55 );
+  fd_pubkey_t other = test_pubkey( 0x66 );
+  ctx->identity_pubkey = self;
+
+  /* Under allow_any=1, self contact info is never allowed or inserted
+     into ci_map, while other peers are allowed normally. */
+  ctx->config.sources.gossip.allow_any = 1;
+  send_contact_info_with_rpc( ctx, msg, 1UL, &self, test_addr( 0x01020304U, 8899 ) );
+  FD_TEST( fd_pubkey_eq( &ctx->gossip.ci_table[ 1UL ].pubkey, &self ) );
+  FD_TEST( !ctx->gossip.ci_table[ 1UL ].allowed );
+  FD_TEST( ctx->gossip.allowed_cnt==0UL );
+  FD_TEST( ULONG_MAX==gossip_ci_map_idx_query_const( ctx->gossip.ci_map, &self, ULONG_MAX, ctx->gossip.ci_table ) );
+
+  send_contact_info( ctx, msg, 2UL, &other );
+  FD_TEST( ctx->gossip.ci_table[ 2UL ].allowed );
+  FD_TEST( ctx->gossip.allowed_cnt==1UL );
+
+  send_contact_info_remove( ctx, msg, 1UL, &self );
+  FD_TEST( fd_pubkey_check_zero( &ctx->gossip.ci_table[ 1UL ].pubkey ) );
+  FD_TEST( ctx->gossip.allowed_cnt==1UL );
+
+  /* Even if self is listed in allow_list, self is still excluded. */
+  setup_gossip_only_snapct( scratch, &ctx, msg );
+  ctx->identity_pubkey                       = self;
+  ctx->config.sources.gossip.allow_any       = 0;
+  ctx->config.sources.gossip.allow_list_cnt  = 1UL;
+  ctx->config.sources.gossip.allow_list[ 0 ] = self;
+
+  send_contact_info_with_rpc( ctx, msg, 3UL, &self, test_addr( 0x01020304U, 8899 ) );
+  FD_TEST( !ctx->gossip.ci_table[ 3UL ].allowed );
+  FD_TEST( ctx->gossip.allowed_cnt==0UL );
+  FD_TEST( !ctx->gossip.saturated );
+  FD_TEST( ULONG_MAX==gossip_ci_map_idx_query_const( ctx->gossip.ci_map, &self, ULONG_MAX, ctx->gossip.ci_table ) );
+
+  free( scratch );
+}
+
+static void
 test_load_complete_signal( void ) {
   fd_snapct_tile_t ctx[1];
   memset( ctx, 0, sizeof(fd_snapct_tile_t) );
@@ -2139,6 +2184,7 @@ main( int     argc,
   test_allow_any_contact_info_remove();
   test_allow_list_contact_info_insert();
   test_block_list_contact_info_insert();
+  test_self_identity_excluded();
   test_contact_info_slot_reuse_after_unallowed_peer_expires();
   test_load_complete_signal();
   test_snapld_ctrl_frag_matches_ack();
