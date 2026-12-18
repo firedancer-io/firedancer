@@ -54,3 +54,6 @@ $(call make-fuzz-test,fuzz_slow_inflight_wheel,fuzz_slow_inflight_wheel,fd_waltz
 $(call make-fuzz-test,fuzz_slow_wire,fuzz_slow_wire,fd_waltz fd_tls fd_ballet fd_util)
 $(call make-fuzz-test,fuzz_slow_actor,fuzz_slow_actor,fd_waltz fd_tls fd_ballet fd_util)
 endif
+
+# CBMC formal proofs
+$(call make-proof,proof_slow,fd_slow_proofs.c)
