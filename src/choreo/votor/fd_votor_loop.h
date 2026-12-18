@@ -143,6 +143,9 @@ void
 fd_votor_loop_failover_set_vote_bound( fd_votor_loop_t * self,
                                        ulong             bound );
 
+void
+fd_votor_loop_failover_clear_vote_bound( fd_votor_loop_t * self );
+
 FD_FN_PURE ulong
 fd_votor_loop_failover_get_vote_bound( fd_votor_loop_t const * self );
 
@@ -169,8 +172,8 @@ fd_votor_loop_failover_stage_hist( fd_votor_loop_t *       self,
                                    fd_votor_hist_t const * hist,
                                    int                     replace );
 
-/* Apply or discard the history when we know which identity was installed.
-   Install the staged votes and anchor, or discard them and clear the vote bound. */
+/* Apply or discard the staged votes, vote bound and anchor when we know
+   which identity was installed. */
 void
 fd_votor_loop_failover_finish_hist( fd_votor_loop_t * self,
                                     int               install );

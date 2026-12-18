@@ -2195,8 +2195,15 @@ test_park( void ) {
   /* Slot 1's timer skips the rest of the window: three skip votes, one
      per pass, each charging busy though there is no epoch info to
      broadcast them against, so the stem never parks with votes queued.
-     Then the passes go quiet. */
+     While signing is halted, due skip timers wait until unhalt. */
   fd_clock_tile_set( ctx->clock, timeout1 );
+  ctx->keyswitch_state = FD_KEYSWITCH_STATE_COMPLETED;
+  FD_TEST( next_deadline( ctx )>fd_tickcount() );
+  charge_busy = 0;
+  after_credit( ctx, stem, &poll_in, &charge_busy );
+  FD_TEST( !charge_busy && fd_votor_loop_next_skip_timeout( ctx->votor )==timeout1 );
+  ctx->keyswitch_state = FD_KEYSWITCH_STATE_UNLOCKED;
+
   ulong busy_cnt = 0UL;
   for( ulong i=0UL; i<16UL; i++ ) {
     charge_busy = 0;
@@ -3025,6 +3032,26 @@ test_history_raises_the_leader_floor( void ) {
   fd_votor_loop_failover_hist_export( ctx.votor, failover_leader_floor( &ctx ), &exported );
   FD_TEST( exported.vote_bound==17UL && exported.last_leader_slot==fd_first_slot_in_window( 17UL ) );
 
+  /* Staging the installed identity again after staging another identity
+     preserves its retained bounds, and a failover demotion while another
+     identity is staged discards only the staged state. */
+  fd_pubkey_t saved_id = ctx.id_key;
+  hist.rec[ 0 ].slot = 3UL;
+  FD_TEST( !fd_votor_hist_ser( &hist, req, sizeof(req), &req_sz ) );
+  result = failover_adopt_hist( &ctx, &saved_id, req, req_sz );
+  FD_TEST( result.result==FD_VOTOR_ADOPT_SUCCESS && result.vote_bound==17UL );
+  FD_TEST( ctx.staged_last_leader_slot==fd_first_slot_in_window( 17UL ) );
+
+  result = failover_adopt_hist( &ctx, &other, req, req_sz );
+  FD_TEST( result.result==FD_VOTOR_ADOPT_SUCCESS && result.vote_bound==6UL );
+  fd_memset( ctx.id_key.uc, 0x99, 32UL );
+  ctx.id_keyswitch->failover = 1UL;
+  failover_switched( &ctx );
+  FD_TEST( !ctx.vote_authority && !fd_votor_loop_failover_has_staged_hist( ctx.votor ) );
+  FD_TEST( fd_pubkey_eq( &ctx.failover_key, &saved_id ) );
+  FD_TEST( fd_votor_loop_failover_get_vote_bound( ctx.votor )==17UL );
+  FD_TEST( failover_leader_floor( &ctx )==fd_first_slot_in_window( 17UL ) );
+
   hist_teardown( &ctx );
 }
 
@@ -3249,16 +3276,29 @@ test_switch_runs_the_failover_rule( void ) {
   fd_clock_tile_init( ctx.clock );
 
   /* A failover switch back to the key we booted under, as a demotion
-     to the junk key, no adoption. */
+     to the junk key, no adoption.  Entering SWITCH_PENDING on a failover
+     switch disables loop BLS keys before draining votes/pool events. */
+  update_own_bls_key( &ctx );
+  fd_votor_loop_handle_skip_timeout( ctx.votor, 4UL );
+  FD_TEST( fd_votor_loop_metrics( ctx.votor ).vote_events_cnt==4UL );
   fd_votor_loop_failover_set_vote_bound( ctx.votor, 7UL );
   ctx.failover_last_leader_slot = 4UL;
   memcpy( ctx.id_keyswitch->bytes, ctx.id_key.uc, sizeof(fd_pubkey_t) );
   ctx.id_keyswitch->failover = 1UL;
   fd_keyswitch_state( ctx.id_keyswitch, FD_KEYSWITCH_STATE_SWITCH_PENDING );
   during_housekeeping( &ctx );
+  FD_TEST( ctx.id_keyswitch->state==FD_KEYSWITCH_STATE_SWITCH_PENDING );
+  fd_votor_loop_handle_skip_timeout( ctx.votor, 8UL );
+  FD_TEST( fd_votor_loop_metrics( ctx.votor ).vote_events_cnt==4UL );
+  fd_vote_t vote;
+  uchar reason;
+  while( fd_votor_loop_poll_vote( ctx.votor, &vote, &reason ) );
+  during_housekeeping( &ctx );
   FD_TEST( ctx.id_keyswitch->state==FD_KEYSWITCH_STATE_COMPLETED );
   FD_TEST( !ctx.vote_authority && ctx.id_keyswitch->result==77UL );
   FD_TEST( fd_votor_loop_failover_get_vote_bound( ctx.votor )==7UL && ctx.failover_last_leader_slot==4UL );
+  fd_votor_loop_handle_skip_timeout( ctx.votor, 8UL );
+  FD_TEST( !fd_votor_loop_metrics( ctx.votor ).vote_events_cnt );
 
   /* A promotion with an adopted history. */
   fd_keyswitch_state( ctx.id_keyswitch, FD_KEYSWITCH_STATE_UNLOCKED );
@@ -3293,8 +3333,6 @@ test_switch_runs_the_failover_rule( void ) {
   during_housekeeping( &ctx );
   FD_TEST( ctx.id_keyswitch->state==FD_KEYSWITCH_STATE_COMPLETED && ctx.keyswitch_state==FD_KEYSWITCH_STATE_UNLOCKED );
   FD_TEST( ctx.vote_history_slot==0UL );
-  fd_vote_t vote;
-  uchar reason;
   FD_TEST( fd_votor_loop_poll_vote( ctx.votor, &vote, &reason ) && vote.kind==FD_VOTE_KIND_FINAL && fd_vote_slot( &vote )==41UL );
   /* An operator switch keeps the floor past every slot the old identity voted in. */
   ctx.installed_by_failover = 0;

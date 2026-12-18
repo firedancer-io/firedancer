@@ -193,6 +193,7 @@ set_timeouts( fd_votor_loop_t * self,
               ulong             slot ) {
   FD_TEST( fd_is_start_of_window( slot ) );
   self->failover_skip_timeouts_enabled = 1;
+  if( FD_UNLIKELY( slot==fd_first_slot_in_window( ULONG_MAX ) ) ) return;
 
   long ns_per_slot = own_epoch( self, slot )->ns_per_slot; /* the window's own epoch, not the latest one announced */
   if( FD_UNLIKELY( !ns_per_slot ) ) ns_per_slot = self->ns_per_slot;
@@ -252,13 +253,14 @@ fd_votor_loop_align( void ) {
 }
 
 /* Reserve slot_max entries for local replay while a peer history is
-   staged.  An adoption can consume entries that replay would subsequently
-   need.  Each slot needs one index even if both maps contain it. */
-#define SLOT_STATE_MAX(slot_max) (2UL*(slot_max))
+   staged, plus one window so local finality advancing past the staged
+   anchor can still reserve its skip timers.  Each slot needs one index
+   even if both maps contain it. */
+#define SLOT_STATE_MAX(slot_max) (2UL*(slot_max)+FD_VOTOR_SLOTS_PER_WINDOW)
 
 ulong
 fd_votor_loop_footprint( ulong slot_max ) {
-  if( FD_UNLIKELY( slot_max<FD_VOTOR_SLOTS_PER_WINDOW || slot_max>ULONG_MAX/2UL ) ) return 0UL;
+  if( FD_UNLIKELY( slot_max<FD_VOTOR_SLOTS_PER_WINDOW || slot_max>(ULONG_MAX-FD_VOTOR_SLOTS_PER_WINDOW)/2UL ) ) return 0UL;
   ulong events_max           = slot_max*( FD_VOTOR_NOTAR_FALLBACK_CERT_MAX + 1UL /* notar */ + 1UL /* skip */ );
   ulong slot_state_max       = SLOT_STATE_MAX( slot_max );
   ulong slot_state_chain_cnt = slot_state_map_chain_cnt_est( slot_state_max );
@@ -626,6 +628,9 @@ prune( fd_votor_loop_t * self ) {
   fd_parent_ready_tracker_prune( self->parent_ready_tracker, fd_ulong_sat_sub( first_unpruned, FD_VOTOR_SLOTS_PER_WINDOW ) ); /* parents of the window at first_unpruned */
 }
 
+static void
+stage_final_window( fd_votor_loop_t * self );
+
 static fd_cert_t const *
 handle_cert_created( fd_votor_loop_t * self,
                      fd_cert_t const * cert ) {
@@ -640,6 +645,7 @@ handle_cert_created( fd_votor_loop_t * self,
       self->highest_final_ts   = self->now;
     }
     prune( self );
+    stage_final_window( self );
     break;
 
   case FD_CERT_KIND_NOTAR: {
@@ -916,6 +922,7 @@ fd_votor_loop_failover_set_vote_bound( fd_votor_loop_t * self,
   self->failover_vote_bound = raise_vote_bound( self->failover_vote_bound, bound );
 }
 
+void fd_votor_loop_failover_clear_vote_bound( fd_votor_loop_t * self )       { self->failover_vote_bound = ULONG_MAX; }
 ulong fd_votor_loop_failover_get_vote_bound( fd_votor_loop_t const * self )  { return self->failover_vote_bound; }
 int   fd_votor_loop_failover_has_staged_hist( fd_votor_loop_t const * self ) { return self->failover_has_staged_hist; }
 
@@ -989,6 +996,39 @@ stage_slot( slot_states_t * slots,
   return staged;
 }
 
+/* Move the staged timer reservation to the new finality window when
+   local finality advances past the staged anchor. */
+static void
+stage_final_window( fd_votor_loop_t * self ) {
+  if( FD_LIKELY( !self->failover_has_staged_hist || self->highest_final_slot<=self->staged_highest_final_slot ) ) return;
+  slot_states_t *     slots  = self->slot_states;
+  staged_slot_map_t * map    = slots->staged_map;
+  staged_slot_t *     pool   = slots->staged_pool;
+  ulong               window = fd_first_slot_in_window( self->highest_final_slot );
+  if( FD_UNLIKELY( window==fd_first_slot_in_window( ULONG_MAX ) ) ) window = ULONG_MAX;
+
+  for( staged_slot_map_iter_t iter = staged_slot_map_iter_init( map, pool );
+       !staged_slot_map_iter_done( iter, map, pool ); ) {
+    staged_slot_t const * staged = staged_slot_map_iter_ele_const( iter, map, pool );
+    iter = staged_slot_map_iter_next( iter, map, pool );
+    if( staged->voted || fd_first_slot_in_window( staged->slot )==window ) continue;
+    ulong idx = staged_slot_map_idx_remove( map, &staged->slot, ULONG_MAX, pool );
+    if( !slot_state_map_ele_query_const( slots->map, &staged->slot, NULL, slots->pool ) ) {
+      slot_state_pool_idx_release( slots->pool, idx );
+    }
+  }
+  if( window==ULONG_MAX ) return;
+  ulong needed = 0UL;
+  for( ulong i=0UL; i<FD_VOTOR_SLOTS_PER_WINDOW; i++ ) {
+    ulong s = window+i;
+    needed += !slot_state_map_ele_query_const( slots->map, &s, NULL, slots->pool ) &&
+              !staged_slot_map_ele_query_const( map, &s, NULL, pool );
+  }
+  if( FD_LIKELY( needed<=slot_state_pool_free( slots->pool ) ) ) {
+    for( ulong i=0UL; i<FD_VOTOR_SLOTS_PER_WINDOW; i++ ) stage_slot( slots, window+i );
+  }
+}
+
 /* On retry keep this target's votes at or above keep_from.  Rebuild
    timer reservations for the new anchor even when the target is unchanged. */
 static int
@@ -1034,11 +1074,25 @@ finish_staged_slots( fd_votor_loop_t * self,
 void
 fd_votor_loop_failover_finish_hist( fd_votor_loop_t * self,
                                     int               install ) {
-  if( install && !self->failover_has_staged_hist ) return;
-  self->failover_vote_bound = install ? self->staged_failover_vote_bound : ULONG_MAX;
-  if( install ) advance_root( self, self->staged_highest_final_slot );
+  if( !self->failover_has_staged_hist ) return;
+  if( install ) {
+    self->failover_vote_bound = self->staged_failover_vote_bound;
+    advance_root( self, self->staged_highest_final_slot );
+  }
   finish_staged_slots( self, ULONG_MAX, install );
   self->failover_has_staged_hist = 0;
+  if( install && self->failover_skip_timeouts_enabled ) {
+    slot_states_t const * slots  = self->slot_states;
+    ulong                 window = fd_first_slot_in_window( self->highest_final_slot );
+    ulong                 needed = 0UL;
+    if( window!=fd_first_slot_in_window( ULONG_MAX ) ) {
+      for( ulong i=0UL; i<FD_VOTOR_SLOTS_PER_WINDOW; i++ ) {
+        ulong s = window+i;
+        needed += !slot_state_map_ele_query_const( slots->map, &s, NULL, slots->pool );
+      }
+      if( needed<=slot_state_pool_free( slots->pool ) ) set_timeouts( self, window );
+    }
+  }
 }
 
 /* Determines how much additional capacity an adoption requires. */
@@ -1058,14 +1112,16 @@ fd_votor_loop_failover_stage_hist( fd_votor_loop_t *       self,
   slot_states_t * slots = self->slot_states;
   int   retry     = !replace && self->failover_has_staged_hist;
   ulong anchor    = retry ? fd_ulong_max( self->staged_highest_final_slot, hist->anchor ) : hist->anchor;
-  ulong first     = fd_votor_hist_first_slot( fd_ulong_max( self->highest_final_slot, anchor ) );
+  ulong effective = self->highest_final_slot==ULONG_MAX ? anchor : fd_ulong_max( self->highest_final_slot, anchor );
+  ulong first     = fd_votor_hist_first_slot( effective );
   ulong keep_from = retry ? first : ULONG_MAX;
-  ulong window    = anchor>self->highest_final_slot ? fd_first_slot_in_window( anchor ) : ULONG_MAX;
+  ulong window    = ( anchor>self->highest_final_slot || self->failover_skip_timeouts_enabled )
+                  ? fd_first_slot_in_window( effective ) : ULONG_MAX;
   if( window==fd_first_slot_in_window( ULONG_MAX ) ) window = ULONG_MAX;
 
   /* A retry can reuse its own reservations even when replay has begun
      using the local reserve.  Only new entries must fit outside it. */
-  ulong available = fd_ulong_sat_sub( slot_state_pool_free( slots->pool ), self->slot_max );
+  ulong available = fd_ulong_sat_sub( slot_state_pool_free( slots->pool ), self->slot_max+FD_VOTOR_SLOTS_PER_WINDOW );
   if( self->failover_has_staged_hist ) {
     staged_slot_map_t * map  = slots->staged_map;
     staged_slot_t *     pool = slots->staged_pool;

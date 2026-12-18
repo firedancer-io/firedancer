@@ -1208,14 +1208,17 @@ update_own_rank( fd_votor_tile_t * ctx ) {
 
 static void
 update_own_bls_key( fd_votor_tile_t * ctx ) {
-  /* Epoch updates can arrive while we are switching identities, so we shouldn't enable voting just yet, lest we
-     trigger outstanding FINAL votes, so defer until the unhalt sequence in during_housekeeping() finishes!! */
-  if( FD_UNLIKELY( ctx->keyswitch_state ) ) return; /* unhalt retries pending votes once signing resumes */
+  /* Keep loop keys disabled once an identity switch completes until
+     unhalt loads the new signing keys. */
   fd_epoch_info_t const * epoch_infos[3] = { ctx->prev_epoch_info, ctx->curr_epoch_info, ctx->next_epoch_info };
   ulong                   epoch_slots[3] = { ctx->prev_epoch_slot, ctx->curr_epoch_slot, ctx->next_epoch_slot };
   for( ulong i=0UL; i<3UL; i++ ) {
     fd_epoch_info_t const * epoch_info = epoch_infos[ i ];
     if( FD_UNLIKELY( !epoch_info ) ) continue;
+    if( FD_UNLIKELY( ctx->keyswitch_state ) ) {
+      fd_votor_loop_set_bls_key( ctx->votor, epoch_slots[ i ], NULL );
+      continue;
+    }
     ushort own_rank = USHORT_MAX;
     for( ulong rank=0UL; rank<epoch_info->validator_cnt; rank++ ) {
       if( FD_UNLIKELY( !memcmp( epoch_info->validators[ rank ].id_key, ctx->id_key.uc, sizeof(fd_pubkey_t) ) ) ) own_rank = (ushort)rank;
@@ -1394,8 +1397,9 @@ find_next_leader_slot( fd_votor_tile_t const * ctx,
                        ulong                   start_slot ) {
   start_slot = fd_ulong_max( start_slot, ctx->keyswitch_leader_slot );
   start_slot = fd_ulong_max( start_slot, ctx->vote_history_slot );
-  if( FD_UNLIKELY( ctx->failover_enabled && ctx->failover_last_leader_slot!=ULONG_MAX ) ) {
-    start_slot = fd_ulong_max( start_slot, next_window( failover_leader_floor( ctx ) ) );
+  ulong floor = failover_leader_floor( ctx );
+  if( FD_UNLIKELY( ctx->failover_enabled && floor!=ULONG_MAX ) ) {
+    start_slot = fd_ulong_max( start_slot, next_window( floor ) );
   }
   return fd_multi_epoch_leaders_get_next_slot( ctx->mleaders, start_slot, &ctx->id_key );
 }
@@ -1506,19 +1510,20 @@ failover_adopt_hist( fd_votor_tile_t *   ctx,
      bound with the peer's votes so the reply and leader floor are consistent. */
   fd_votor_hist_t local;
   fd_votor_loop_failover_hist_export( ctx->votor, ULONG_MAX, &local );
+  int same_failover = fd_pubkey_eq( &ctx->failover_key, target );
+  int same_staged   = fd_votor_loop_failover_has_staged_hist( ctx->votor ) && fd_pubkey_eq( &ctx->staged_key, target );
   hist->vote_bound = failover_max_slot( hist->vote_bound, failover_window_bound( fd_votor_hist_tip( &local ) ) );
-  int   staged     = fd_votor_loop_failover_has_staged_hist( ctx->votor );
-  int   new_target = !fd_pubkey_eq( staged ? &ctx->staged_key : &ctx->failover_key, target );
-  ulong conflicts  = fd_votor_loop_failover_stage_hist( ctx->votor, hist, new_target );
+  if( same_failover ) hist->vote_bound = failover_max_slot( hist->vote_bound, local.vote_bound );
+  ulong conflicts = fd_votor_loop_failover_stage_hist( ctx->votor, hist, !same_staged );
   if( FD_UNLIKELY( conflicts==ULONG_MAX ) ) {
     result.result = FD_VOTOR_ADOPT_ERR_CAPACITY;
     FD_LOG_WARNING(( "failover: vote history exceeds the available slot state capacity, retry as consensus prunes old slots" ));
     return result;
   }
   if( FD_UNLIKELY( conflicts ) ) FD_LOG_WARNING(( "adopted vote history disagrees with %lu of our own notar hashes, theirs were the ones sent", conflicts ));
-  if( new_target || !staged ) {
+  if( !same_staged ) {
     ctx->staged_key              = *target;
-    ctx->staged_last_leader_slot = new_target ? ULONG_MAX : ctx->failover_last_leader_slot;
+    ctx->staged_last_leader_slot = same_failover ? ctx->failover_last_leader_slot : ULONG_MAX;
     ctx->staged_tip              = ULONG_MAX;
   }
   ctx->staged_tip = failover_max_slot( ctx->staged_tip, tip );
@@ -1553,10 +1558,15 @@ failover_switched( fd_votor_tile_t * ctx ) {
     ulong tip = failover_max_slot( ctx->staged_tip, fd_votor_loop_failover_get_vote_bound( ctx->votor ) );
     tip = failover_max_slot( tip, failover_leader_floor( ctx ) );
     if( tip!=ULONG_MAX ) ctx->highest_vote_or_lead_slot = fd_ulong_max( ctx->highest_vote_or_lead_slot, tip );
-  } else if( operator || staged ) {
-    fd_votor_loop_failover_finish_hist( ctx->votor, 0 );
-    fd_memset( &ctx->failover_key, 0, sizeof(fd_pubkey_t) );
-    ctx->failover_last_leader_slot = ULONG_MAX;
+  } else {
+    if( staged ) {
+      fd_votor_loop_failover_finish_hist( ctx->votor, 0 );
+    }
+    if( operator ) {
+      fd_votor_loop_failover_clear_vote_bound( ctx->votor );
+      fd_memset( &ctx->failover_key, 0, sizeof(fd_pubkey_t) );
+      ctx->failover_last_leader_slot = ULONG_MAX;
+    }
   }
   if( FD_UNLIKELY( !operator ) ) {
     FD_BASE58_ENCODE_32_BYTES( ctx->id_key.uc, id_key_b58 );
@@ -2158,6 +2168,7 @@ during_housekeeping( fd_votor_tile_t * ctx ) {
     /* Halt signing at first. */
 
     ctx->keyswitch_state = FD_KEYSWITCH_STATE_SWITCH_PENDING;
+    if( FD_UNLIKELY( ctx->failover_enabled && FD_VOLATILE_CONST( ctx->id_keyswitch->failover ) ) ) update_own_bls_key( ctx );
 
     /* If votes and pool events drained close quic conns and update
        leader tracking.  The pool queue drains only under ctx->init,
@@ -2257,6 +2268,7 @@ during_housekeeping( fd_votor_tile_t * ctx ) {
       if( FD_UNLIKELY( ctx->failover_enabled ) ) failover_switched( ctx );
       ctx->next_leader_slot = find_next_leader_slot( ctx, ctx->curr_epoch_slot );
       ctx->keyswitch_state  = FD_KEYSWITCH_STATE_COMPLETED;
+      update_own_bls_key( ctx );
       fd_keyswitch_state( ctx->id_keyswitch, FD_KEYSWITCH_STATE_COMPLETED );
     }
   }
@@ -2289,7 +2301,7 @@ next_deadline( fd_votor_tile_t * ctx ) {
   long reconn = reconn_prq_cnt( ctx->reconn_prq ) ? ctx->reconn_prq[ 0 ].timeout : LONG_MAX;
   long next   = fd_long_min( fd_long_min( fd_quic_get_next_wakeup( ctx->quic_client ), fd_quic_get_next_wakeup( ctx->quic_server ) ), reconn );
   if( FD_LIKELY( ctx->init ) ) {
-    next = fd_long_min( next, fd_votor_loop_next_skip_timeout( ctx->votor ) );
+    if( FD_LIKELY( !ctx->keyswitch_state ) ) next = fd_long_min( next, fd_votor_loop_next_skip_timeout( ctx->votor ) );
     next = fd_long_min( next, ctx->standstill_ts );
     for( ulong i=0UL; i<REWARD_VOTE_MAX; i++ ) {
       reward_vote_t const * rv = &ctx->reward_votes[ i ];
@@ -2658,7 +2670,7 @@ after_credit( fd_votor_tile_t *   ctx,
   /* 4c. Poll skip timeouts. */
 
   ulong timeout_slot;
-  if( FD_UNLIKELY( fd_votor_loop_poll_skip_timeout( ctx->votor, now, &timeout_slot ) ) ) { /* a timeout we set on ParentReady */
+  if( FD_UNLIKELY( !ctx->keyswitch_state && fd_votor_loop_poll_skip_timeout( ctx->votor, now, &timeout_slot ) ) ) { /* a timeout we set on ParentReady */
     fd_votor_loop_handle_skip_timeout( ctx->votor, timeout_slot );
     fd_votor_msg_t * chunk = fd_chunk_to_laddr( ctx->votor_out_mem, ctx->votor_out_chunk );
     chunk->skip_timeout = (fd_votor_skip_timeout_t){ .slot = timeout_slot };

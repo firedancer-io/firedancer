@@ -345,9 +345,11 @@ test_staged_votes( void ) {
     FD_TEST( !fd_votor_loop_failover_has_staged_hist( votor ) );
     FD_TEST( fd_votor_loop_failover_get_staged_vote_bound( votor )==ULONG_MAX );
     FD_TEST( !fd_votor_loop_failover_hist_export( votor, ULONG_MAX, &exported ) );
-    FD_TEST( exported.vote_bound==(install ? 3UL : ULONG_MAX) );
+    FD_TEST( exported.vote_bound==(install ? 3UL : 7UL) );
     if( install ) expect_rec( &exported, 1UL, 1UL, peer.rec[0].flags, &peer.rec[0].notar_hash );
     else          expect_rec( &exported, 1UL, 1UL, flags, &local.notar.block_hash );
+    fd_votor_loop_failover_clear_vote_bound( votor );
+    FD_TEST( fd_votor_loop_failover_get_vote_bound( votor )==ULONG_MAX );
     teardown_votor( votor );
   }
 }
@@ -440,6 +442,44 @@ test_staged_anchor( void ) {
   FD_TEST( votor->highest_final_slot==104UL && has_voted( votor, 96UL ) );
   for( ulong s=104UL; s<108UL; s++ )
     FD_TEST( state_mut( votor, s )->timeout!=LONG_MAX && !has_voted( votor, s ) );
+  teardown_votor( votor );
+
+  /* If a FINAL cert reaches the staged anchor while older timers are still
+     live or after they expired, installing still arms the anchor window. */
+  votor = setup_votor_at_root( scratch_a, 0L, 100UL );
+  fd_votor_loop_arm_skip_timeouts( votor, 0L );
+  long old_deadline = fd_votor_loop_next_skip_timeout( votor );
+  FD_TEST( !fd_votor_loop_failover_stage_hist( votor, &hist, 0 ) );
+  fd_votor_pool_event_t final_cert = { .kind = FD_VOTOR_POOL_EVENT_CERT_CREATED,
+                                       .cert_created = { .kind = FD_CERT_KIND_FINAL, .final = { .slot = 104UL } } };
+  fd_votor_loop_handle_pool_event( votor, &final_cert, 0L );
+  FD_TEST( votor->highest_final_slot==104UL && fd_votor_loop_next_skip_timeout( votor )==old_deadline );
+  for( ulong s=128UL; slot_state_pool_free( votor->slot_states->pool ); s++ ) state_mut( votor, s );
+  fd_votor_loop_failover_finish_hist( votor, 1 );
+  FD_TEST( fd_votor_loop_next_skip_timeout( votor )==old_deadline );
+  for( ulong s=104UL; s<108UL; s++ ) FD_TEST( state_mut( votor, s )->timeout!=LONG_MAX );
+  teardown_votor( votor );
+
+  /* If a FINAL cert advances past a staged anchor whose window also holds
+     adopted votes while local replay uses its full reserve, the new finality
+     window still reserves and arms its skip timers on install. */
+  votor = setup_votor_at_root( scratch_a, 0L, 100UL );
+  fd_votor_loop_arm_skip_timeouts( votor, 0L );
+  fd_votor_hist_t full_win = { .anchor=104UL, .last_leader_slot=ULONG_MAX, .vote_bound=ULONG_MAX, .rec_cnt=4UL };
+  for( ulong i=0UL; i<4UL; i++ ) full_win.rec[ i ] = (fd_votor_hist_rec_t){ .slot=104UL+i, .flags=FD_VOTOR_HIST_FLAG_VOTED };
+  FD_TEST( !fd_votor_loop_failover_stage_hist( votor, &full_win, 0 ) );
+  for( ulong s=100UL; s<104UL; s++ ) {
+    ulong slot;
+    FD_TEST( fd_votor_loop_poll_skip_timeout( votor, fd_votor_loop_next_skip_timeout( votor ), &slot ) && slot==s );
+    fd_votor_loop_handle_skip_timeout( votor, slot );
+  }
+  for( ulong s=128UL; s<128UL+TEST_SLOT_MAX-4UL; s++ ) state_mut( votor, s );
+  final_cert.cert_created.final.slot = 108UL;
+  fd_votor_loop_handle_pool_event( votor, &final_cert, 0L );
+  for( ulong s=200UL; slot_state_pool_free( votor->slot_states->pool ); s++ ) state_mut( votor, s );
+  fd_votor_loop_failover_finish_hist( votor, 1 );
+  FD_TEST( votor->highest_final_slot==108UL );
+  for( ulong s=108UL; s<112UL; s++ ) FD_TEST( state_mut( votor, s )->timeout!=LONG_MAX );
   teardown_votor( votor );
 
   /* Local finality prunes shared replay even if the peer history was discarded. */
