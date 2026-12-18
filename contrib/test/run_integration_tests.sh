@@ -57,14 +57,15 @@ declare -A PID2LOG=()
 # Read in list of automatic integration tests to schedule as jobs
 declare -a TEST_LIST=()
 
-if [[ -s "$TESTS" ]]; then
-  while read -r line; do
-    if [[ "$line" =~ ^[[:space:]]*# ]]; then
-      continue
-    fi
-    TEST_LIST+=( "$line" )
-  done < <(grep -v '^#' "$TESTS")
+if [[ ! -f "$TESTS" || ! -r "$TESTS" ]]; then
+  echo "test.sh: Cannot read integration test list: $TESTS" >&2
+  exit 1
 fi
+
+while read -r line || [[ -n "$line" ]]; do
+  if [[ "$line" =~ ^[[:space:]]*(#|$) ]]; then continue; fi
+  TEST_LIST+=( "$line" )
+done < "$TESTS"
 
 echo "test.sh: Scheduling ${#TEST_LIST[@]} tests in sequence" >&2
 
