@@ -3786,13 +3786,12 @@ test_snapshot_capture_reclaim( void ) {
   test_teardown( accdb, fd );
 }
 
-/* Load a full with enough accounts to leave the first scan empty.
-   Close enough accounts to span multiple reset batches and create
-   one live account in the last, partial bitmap block. */
+/* Leave the first scan empty and span multiple tombstone batches.
+   Live changes extend past the last tombstone into a partial block. */
 
 static void
 test_snapshot_delta_reset( void ) {
-  enum { CLOSED = 600, CHANGED = CLOSED+1 };
+  enum { CLOSED = 600, CREATED = 256, CHANGED = CLOSED+CREATED };
   ulong const base_cnt = 300000UL;
   int fd;
   fd_accdb_t * accdb = test_setup_ex( &fd, base_cnt+CHANGED, 32UL, 1024UL, 64UL, 32UL<<20,
@@ -3814,8 +3813,10 @@ test_snapshot_delta_reset( void ) {
     key[ 0 ] = i;
     accdb_write( accdb, child, (uchar const *)key, 0UL, NULL, 0UL, owner2 );
   }
-  key[ 0 ] = base_cnt;
-  accdb_write( accdb, child, (uchar const *)key, 2UL, NULL, 0UL, owner2 );
+  for( ulong i=0UL; i<CREATED; i++ ) {
+    key[ 0 ] = base_cnt+i;
+    accdb_write( accdb, child, (uchar const *)key, 2UL, NULL, 0UL, owner2 );
+  }
   fd_accdb_advance_root( accdb, child );
   drain_background( accdb );
   FD_TEST( shmem->delta.account_cnt==CHANGED && shmem->delta.tombstone_cnt==CLOSED );
@@ -3837,7 +3838,7 @@ test_snapshot_delta_reset( void ) {
   FD_TEST( !shmem->delta.account_cnt && !shmem->delta.tombstone_cnt );
   ulong const * bits = fd_accdb_shmem_delta( shmem );
   for( ulong i=0UL; i<shmem->delta.word_cnt; i++ ) FD_TEST( !bits[ i ] );
-  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==base_cnt-CLOSED+1UL );
+  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==base_cnt-CLOSED+CREATED );
   FD_TEST( fd_accdb_lamports( accdb, child, (uchar const *)key )==2UL );
   fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_DONE );
   drain_background( accdb );

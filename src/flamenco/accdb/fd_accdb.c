@@ -445,7 +445,7 @@ fd_accdb_reset( fd_accdb_t * accdb ) {
   fork_pool_reset( accdb->fork_shmem_pool );
   partition_pool_reset( accdb->partition_pool );
 
-  fd_accdb_shmem_delta_reset( shmem );
+  fd_accdb_shmem_delta_reset( shmem, 0UL );
   __atomic_store_n( &shmem->delta.reset_ticks, 0UL, __ATOMIC_RELAXED );
 
   /* Clear hash chains */
@@ -1618,10 +1618,10 @@ deferred_acc_append( fd_accdb_t * accdb,
   shmem->deferred_acc_head = acc_idx;
 }
 
-/* acc_unlink removes a version from its chain and sets its offset DEAD.
-   Its line, if any, ages out clean.  Only the accdb tile removes, and
-   inserts touch only the head: CAS the head, or else store into the
-   predecessor. */
+/* acc_unlink removes a version from its chain, marks its offset DEAD
+   and defers reuse until readers drain.  Its line ages out clean.
+   Only the accdb tile removes, and inserts touch only the head.
+   CAS the head, or else store into the predecessor. */
 
 static inline void
 acc_unlink( fd_accdb_t * accdb,
@@ -1642,6 +1642,7 @@ acc_unlink( fd_accdb_t * accdb,
   off_swap( accdb, meta, FD_ACCDB_OFF_DEAD, FD_ACCDB_DATA_ES( FD_VOLATILE_CONST( meta->data ) ) );
   FD_ATOMIC_FETCH_AND_SUB( &accdb->shmem->shmetrics->accounts_total, 1UL );
   accdb->metrics->accounts_deleted++;
+  deferred_acc_append( accdb, acc_idx );
 }
 
 /* Snapshot keep.
@@ -1692,7 +1693,6 @@ acc_free( fd_accdb_t * accdb,
           uint         acc_idx ) {
   if( accdb->delta ) fd_accdb_delta_set( accdb->delta, acc_idx, FD_ACCDB_DELTA_UNCHANGED );
   acc_unlink( accdb, map_idx, acc_idx );
-  deferred_acc_append( accdb, acc_idx );
 }
 
 /* keeps_chain_sweep frees, on chain c, every version kept for the
@@ -1970,7 +1970,6 @@ purge_inner( fd_accdb_t *       accdb,
 
         fd_racesan_hook( "accdb_purge:pre_unlink" );
         acc_unlink( accdb, acc_map_idx, acc_idx );
-        deferred_acc_append( accdb, acc_idx );
       }
     }
     list_cnt++;
@@ -4013,9 +4012,8 @@ fini:
 #undef CHAIN_LOCKED
 }
 
-/* delta_start_full unlinks retained tombstones before clearing the
-   bitmap.  START_FULL runs between root passes, after the previous
-   snapshot's sweep, with no bitmap reader active. */
+/* delta_start_full collects tombstone indices and clears each block
+   as it goes.  No bitmap reader or root pass is active during START_FULL. */
 
 static void
 delta_start_full( fd_accdb_t * accdb ) {
@@ -4023,11 +4021,13 @@ delta_start_full( fd_accdb_t * accdb ) {
   long               start = fd_tickcount();
   ulong              left  = shmem->delta.tombstone_cnt;
   ulong              cnt   = 0UL;
+  ulong              word  = 0UL;
 
   /* A partial batch can grow by a full block on the next scan. */
   uint ids[ 2UL*FD_ACCDB_DELTA_BLOCK ];
-  for( ulong base=0UL; left && base<shmem->max_accounts; base+=FD_ACCDB_DELTA_BLOCK ) {
-    cnt += fd_accdb_delta_scan( accdb->delta, base, 1, ids+cnt );
+  for( ; left && word<shmem->delta.word_cnt; word+=FD_ACCDB_DELTA_BLOCK_WORDS ) {
+    cnt += fd_accdb_delta_scan( accdb->delta, word*32UL, 1, ids+cnt );
+    fd_memset( accdb->delta+word, 0, FD_ACCDB_DELTA_BLOCK_WORDS*sizeof(ulong) );
     if( cnt<FD_ACCDB_DELTA_BLOCK && cnt<left ) continue;
 
     /* Batch sparse hits across bitmap blocks for the chain prewalk. */
@@ -4036,13 +4036,13 @@ delta_start_full( fd_accdb_t * accdb ) {
       uint  chains[ CHAIN_PREWALK_W ];
       ulong n = fd_ulong_min( cnt-off, CHAIN_PREWALK_W );
       chain_prewalk( accdb, ids+off, n, 1, chains );
-      for( ulong i=0UL; i<n; i++ ) acc_free( accdb, chains[ i ], ids[ off+i ] );
+      for( ulong i=0UL; i<n; i++ ) acc_unlink( accdb, chains[ i ], ids[ off+i ] );
     }
     left -= cnt;
     cnt = 0UL;
   }
   FD_CHECK_CRIT( !left, "fewer tombstones in bitmap than expected" );
-  if( shmem->delta.account_cnt ) fd_accdb_shmem_delta_reset( shmem );
+  if( shmem->delta.account_cnt ) fd_accdb_shmem_delta_reset( shmem, word );
   __atomic_store_n( &shmem->delta.reset_ticks, (ulong)fd_long_max( fd_tickcount()-start, 0L ), __ATOMIC_RELAXED );
 }
 

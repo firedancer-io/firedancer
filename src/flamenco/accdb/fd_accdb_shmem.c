@@ -400,7 +400,7 @@ fd_accdb_shmem_new( void * shmem,
   accdb->delta.bits_off    = (ulong)_delta - (ulong)shmem;
   accdb->delta.word_cnt    = delta_words;
   accdb->delta.reset_ticks = 0UL;
-  fd_accdb_shmem_delta_reset( accdb );
+  fd_accdb_shmem_delta_reset( accdb, 0UL );
 
   memset( accdb->shmetrics, 0, sizeof( fd_accdb_shmem_metrics_t ) );
   accdb->shmetrics->accounts_capacity = max_accounts;
