@@ -349,6 +349,8 @@ metrics_write( fd_replay_tile_t * ctx ) {
   FD_MCNT_SET( REPLAY, FEC_PARENT_MISSING_DROPPED,           ctx->metrics.parent_unavailable );
   FD_MCNT_SET( REPLAY, LEADER_WINDOW_ALREADY_PRODUCED,       ctx->metrics.leader_slot_already_produced );
   FD_MCNT_SET( REPLAY, LEADER_WINDOW_SUPERSEDED,             ctx->metrics.leader_window_superseded     );
+  FD_MCNT_ENUM_COPY( REPLAY, LEADER_WINDOW_STARTED,       ctx->metrics.leader_window_started      );
+  FD_MCNT_ENUM_COPY( REPLAY, OPTIMISTIC_WINDOW_RESOLVED,  ctx->metrics.optimistic_window_resolved );
   FD_MCNT_SET( REPLAY, FEC_ROOTED_PAST_SKIPPED,              ctx->metrics.fec_rooted_past    );
   FD_MCNT_SET( REPLAY, ROOT_ADVANCE_DEFERRED,               ctx->metrics.storage_root_behind );
 
@@ -1924,6 +1926,10 @@ try_become_leader( fd_replay_tile_t *  ctx,
   publish_replay_out( ctx, stem, REPLAY_SIG_BECAME_LEADER, sizeof(fd_became_leader_t) );
   metrics_trigger( ctx, reason, reason==FD_METRICS_SAMPLE_REASON_LEADER_START ? msg->slot : end_slot );
 
+  if( FD_LIKELY( reason==FD_METRICS_SAMPLE_REASON_LEADER_START ) ) {
+    ctx->metrics.leader_window_started[ ctx->leader_parent_unconfirmed ? FD_METRICS_ENUM_LEADER_START_REASON_V_OPTIMISTIC_IDX : FD_METRICS_ENUM_LEADER_START_REASON_V_PARENT_READY_IDX ]++;
+  }
+
   ctx->leader_window_start_ns = ctx->votor_leader->parent_ready_ns;
   ctx->next_leader_slot       = ULONG_MAX;
 
@@ -2261,6 +2267,7 @@ try_fini_leader( fd_replay_tile_t *  ctx,
     fd_replay_abandon_leader_t * msg = fd_chunk_to_laddr( ctx->replay_out->mem, ctx->replay_out->chunk );
     msg->slot = ctx->leader_bank->f.slot;
     publish_replay_out( ctx, stem, REPLAY_SIG_ABANDON_LEADER, sizeof(fd_replay_abandon_leader_t) );
+    ctx->metrics.optimistic_window_resolved[ FD_METRICS_ENUM_OPTIMISTIC_WINDOW_RESULT_V_ABANDONED_IDX ]++;
     return 1;
   }
 
@@ -2282,6 +2289,7 @@ try_fini_leader( fd_replay_tile_t *  ctx,
     fd_replay_abandon_leader_t * msg = fd_chunk_to_laddr( ctx->replay_out->mem, ctx->replay_out->chunk );
     msg->slot = sw->slot;
     publish_replay_out( ctx, stem, REPLAY_SIG_ABANDON_LEADER, sizeof(fd_replay_abandon_leader_t) );
+    ctx->metrics.optimistic_window_resolved[ FD_METRICS_ENUM_OPTIMISTIC_WINDOW_RESULT_V_ABANDONED_IDX ]++;
     sw->slot = ULONG_MAX;
     return 1;
   }
@@ -2666,6 +2674,7 @@ try_update_parent_bank( fd_replay_tile_t *  ctx,
   prepare_leader_bank( ctx, parent, parent_ele, slot, now_nanos, ctx->leader_window_start_ns, msg );
   msg->slot_start_ns = ctx->leader_stats.leader_slot_start_nanos; /* the slot keeps its start */
   publish_replay_out( ctx, stem, REPLAY_SIG_UPDATE_PARENT_BANK, sizeof(fd_replay_update_parent_bank_t) );
+  ctx->metrics.optimistic_window_resolved[ FD_METRICS_ENUM_OPTIMISTIC_WINDOW_RESULT_V_SWITCHED_IDX ]++;
   ctx->votor_leader_switch->slot = ULONG_MAX;
   return 1;
 }
@@ -4603,6 +4612,7 @@ returnable_frag( fd_replay_tile_t *  ctx,
             fd_replay_confirm_parent_t * msg = fd_chunk_to_laddr( ctx->replay_out->mem, ctx->replay_out->chunk );
             msg->slot = leader->slot;
             publish_replay_out( ctx, stem, REPLAY_SIG_CONFIRM_PARENT, sizeof(fd_replay_confirm_parent_t) );
+            ctx->metrics.optimistic_window_resolved[ FD_METRICS_ENUM_OPTIMISTIC_WINDOW_RESULT_V_CONFIRMED_IDX ]++;
           }
         } else if( FD_UNLIKELY( ctx->highwater_leader_slot!=ULONG_MAX && leader->slot<=ctx->highwater_leader_slot ) ) {
           /* A LEADER for a window we already started, and gave up on

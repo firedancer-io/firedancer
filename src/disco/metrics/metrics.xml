@@ -630,6 +630,17 @@ deliberate exception with lint-allow="<rule id>")
     <int value="2" name="PartialBundle" label="Part of a partial bundle" />
 </enum>
 
+<enum name="LeaderStartReason">
+    <int value="0" name="ParentReady" label="Started on the parent ParentReady named (votor LEADER)" />
+    <int value="1" name="Optimistic" label="Started early on an optimistic parent, before ParentReady (fast leader handover)" />
+</enum>
+
+<enum name="OptimisticWindowResult">
+    <int value="0" name="Confirmed" label="ParentReady named the optimistic parent, the slot went on on it" />
+    <int value="1" name="Switched" label="ParentReady named another parent, the slot went on on a new bank after an UpdateParent" />
+    <int value="2" name="Abandoned" label="The cluster settled past the window before the slot could go on, the slot was given up" />
+</enum>
+
 <enum name="FecPollSkipReason">
     <int value="0" name="SchedFull" label="The scheduler was full" />
     <int value="1" name="ReassemblyEmpty" deprecated="true" label="The reassembly queue was empty" />
@@ -1170,6 +1181,8 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="RootAdvanceDeferred" summary="Times the storage root could not advance to the consensus root yet" />
     <counter name="LeaderWindowAlreadyProduced" summary="Leader windows given up because the cluster already produced one of their slots, eg. our own past slots replayed after a restart (Alpenglow)" />
     <counter name="LeaderWindowSuperseded" summary="Leader windows given up after votor sent them because certificates already let a later window start (Alpenglow)" />
+    <counter name="LeaderWindowStarted" enum="LeaderStartReason" summary="Leader windows, by how they started" />
+    <counter name="OptimisticWindowResolved" enum="OptimisticWindowResult" summary="Leader windows started on an optimistic parent (fast leader handover) whose parent was resolved, by result" />
 
     <counter name="ProgcacheRooted" summary="Program cache entries rooted" />
     <gauge name="ProgcacheClassUsed" enum="ProgcacheClass" summary="Program cache value slots in use, by size class" />

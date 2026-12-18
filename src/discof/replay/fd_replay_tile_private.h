@@ -694,6 +694,8 @@ struct fd_replay_tile {
     ulong parent_unavailable;
     ulong leader_slot_already_produced;
     ulong leader_window_superseded;
+    ulong leader_window_started[ FD_METRICS_ENUM_LEADER_START_REASON_CNT ];
+    ulong optimistic_window_resolved[ FD_METRICS_ENUM_OPTIMISTIC_WINDOW_RESULT_CNT ];
     ulong fec_rooted_past;
     ulong storage_root_behind;
 

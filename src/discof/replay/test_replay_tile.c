@@ -4619,7 +4619,11 @@ test_ag_become_leader_publishes_parent( fd_wksp_t * wksp ) {
   ulong out_idx   = ctx->replay_out->idx;
   ulong seq0      = test_stem_seqs[ out_idx ];
   ulong slot_seq0 = test_stem_seqs[ ctx->slot_out->idx ];
+  ulong pr0 = ctx->metrics.leader_window_started[ FD_METRICS_ENUM_LEADER_START_REASON_V_PARENT_READY_IDX ];
+  ulong op0 = ctx->metrics.leader_window_started[ FD_METRICS_ENUM_LEADER_START_REASON_V_OPTIMISTIC_IDX   ];
   FD_TEST( try_become_leader( ctx, test_stem, FD_METRICS_SAMPLE_REASON_LEADER_START, 0UL ) );
+  FD_TEST( ctx->metrics.leader_window_started[ FD_METRICS_ENUM_LEADER_START_REASON_V_PARENT_READY_IDX ]==pr0+1UL );
+  FD_TEST( ctx->metrics.leader_window_started[ FD_METRICS_ENUM_LEADER_START_REASON_V_OPTIMISTIC_IDX   ]==op0 );
   FD_TEST( test_stem_seqs[ out_idx ]==seq0+1UL );
   FD_TEST( test_stem_seqs[ ctx->slot_out->idx ]==slot_seq0+1UL );
 
@@ -4798,6 +4802,11 @@ deliver_leader( fd_replay_tile_t * ctx,
   FD_TEST( !returnable_frag( ctx, TEST_VOTOR_IN_IDX, 0UL, FD_VOTOR_SIG_LEADER, chunk, sizeof(fd_votor_msg_t), 0UL, 0UL, 0UL, test_stem ) );
 }
 
+/* Leader window metrics, for checking what a step counted. */
+
+#define STARTED( m )  (ctx->metrics.leader_window_started     [ FD_METRICS_ENUM_LEADER_START_REASON_V_##m##_IDX ])
+#define RESOLVED( r ) (ctx->metrics.optimistic_window_resolved[ FD_METRICS_ENUM_OPTIMISTIC_WINDOW_RESULT_V_##r##_IDX ])
+
 /* deliver_optimistic drives votor's OPTIMISTIC_LEADER for the window
    after bank through the votor input, as votor sends it when replay
    completes the last block of the window before ours. */
@@ -4847,9 +4856,11 @@ test_flh_optimistic_start( fd_wksp_t * wksp ) {
   fd_hash_t id3     = { .ul = { 203UL } };
   fd_bank_t * b3 = setup_flh_ctx( ctx, wksp, &root_id, &id3 );
 
+  ulong opt0 = STARTED( OPTIMISTIC ), pr0 = STARTED( PARENT_READY );
   ulong seq0 = test_stem_seqs[ ctx->replay_out->idx ];
   deliver_optimistic( ctx, b3 );
   FD_TEST( ctx->leader_parent_unconfirmed );
+  FD_TEST( STARTED( OPTIMISTIC )==opt0+1UL && STARTED( PARENT_READY )==pr0 );
   FD_TEST( ctx->votor_leader->parent_slot==3UL && fd_hash_eq( &ctx->votor_leader->parent_block_id, &id3 ) );
   FD_TEST( ctx->is_leader && ctx->leader_bank->f.slot==4UL && ctx->reset_slot==3UL );
   fd_became_leader_t const * became = last_sig( ctx, seq0, REPLAY_SIG_BECAME_LEADER );
@@ -4863,11 +4874,14 @@ test_flh_optimistic_start( fd_wksp_t * wksp ) {
   fd_replay_confirm_parent_t const * confirm = last_sig( ctx, seq0, REPLAY_SIG_CONFIRM_PARENT );
   FD_TEST( confirm && confirm->slot==4UL );
   FD_TEST( !count_sig( ctx, seq0, REPLAY_SIG_BECAME_LEADER ) && !count_sig( ctx, seq0, REPLAY_SIG_UPDATE_PARENT ) );
+  FD_TEST( RESOLVED( CONFIRMED )==1UL && !RESOLVED( SWITCHED ) && !RESOLVED( ABANDONED ) );
 
-  /* Pack ends the slot: the footer goes out at once. */
+  /* Pack ends the slot: the footer goes out at once.  The window's next
+     slot is not a new window. */
   seq0 = test_stem_seqs[ ctx->replay_out->idx ];
   end_leader_slot( ctx, 4UL );
   FD_TEST( count_sig( ctx, seq0, REPLAY_SIG_LEADER_FOOTER )==1UL );
+  FD_TEST( STARTED( OPTIMISTIC )==opt0+1UL && STARTED( PARENT_READY )==pr0 );
 
   FD_LOG_NOTICE(( "pass: test_flh_optimistic_start" ));
 }
@@ -4937,9 +4951,11 @@ test_flh_superseded( fd_wksp_t * wksp,
   ctx->consensus_root_slot = 3UL;
   FD_TEST( !try_fini_leader( ctx, test_stem ) );
 
+  ulong ab0 = RESOLVED( ABANDONED );
   ulong seq0 = test_stem_seqs[ ctx->replay_out->idx ];
   settle_past_window( ctx, how );
   FD_TEST( try_fini_leader( ctx, test_stem ) );
+  FD_TEST( RESOLVED( ABANDONED )==ab0+1UL && !RESOLVED( CONFIRMED ) && !RESOLVED( SWITCHED ) );
   FD_TEST( ctx->is_leader && ctx->leader_bank==leader && !ctx->leader_parent_unconfirmed );
   fd_replay_abandon_leader_t const * abandon = last_sig( ctx, seq0, REPLAY_SIG_ABANDON_LEADER );
   FD_TEST( abandon && abandon->slot==4UL );
@@ -5058,6 +5074,7 @@ test_flh_update_parent_bank( fd_wksp_t * wksp,
 
   /* The new parent isn't replayed yet: no new bank. */
   FD_TEST( !try_update_parent_bank( ctx, test_stem ) );
+  ulong sw0 = RESOLVED( SWITCHED );
 
   fd_motor_prefix_drained_t drained = { .slot = 4UL, .bank_idx = old_idx, .bank_seq = old_seq };
   if( drain_first ) {
@@ -5073,6 +5090,7 @@ test_flh_update_parent_bank( fd_wksp_t * wksp,
 
   ulong seq0 = test_stem_seqs[ ctx->replay_out->idx ];
   FD_TEST( try_update_parent_bank( ctx, test_stem ) );
+  FD_TEST( RESOLVED( SWITCHED )==sw0+1UL && !RESOLVED( CONFIRMED ) && !RESOLVED( ABANDONED ) );
   fd_bank_t * nb = ctx->leader_bank;
   FD_TEST( nb && nb->idx!=old_idx && nb->parent_idx==b2->idx && nb->f.slot==4UL && nb->refcnt==1UL );
   FD_TEST( ctx->is_leader && !ctx->leader_parent_unconfirmed );
@@ -5218,9 +5236,11 @@ test_flh_switch_superseded( fd_wksp_t * wksp,
   FD_TEST( ctx->is_leader && !ctx->leader_bank && ctx->votor_leader_switch->slot==4UL );
   FD_TEST( !try_fini_leader( ctx, test_stem ) ); /* our window is not skipped */
 
+  ulong ab0 = RESOLVED( ABANDONED ), sw0 = RESOLVED( SWITCHED );
   ulong seq0 = test_stem_seqs[ ctx->replay_out->idx ];
   settle_past_window( ctx, how );
   FD_TEST( try_fini_leader( ctx, test_stem ) );
+  FD_TEST( RESOLVED( ABANDONED )==ab0+1UL && RESOLVED( SWITCHED )==sw0 ); /* a switch given up before its new bank is abandoned, not switched */
   fd_replay_abandon_leader_t const * abandon = last_sig( ctx, seq0, REPLAY_SIG_ABANDON_LEADER );
   FD_TEST( abandon && abandon->slot==4UL );
   FD_TEST( ctx->votor_leader_switch->slot==ULONG_MAX && ctx->is_leader && !ctx->leader_bank );
@@ -5233,6 +5253,7 @@ test_flh_switch_superseded( fd_wksp_t * wksp,
   fd_blockhash_queues_insert( fd_bank_blockhash_queues( b2 ), b2->blockhash_queues_fork_id, &alpentick2, 0UL );
   FD_TEST( !try_update_parent_bank( ctx, test_stem ) );
   FD_TEST( !count_sig( ctx, seq0, REPLAY_SIG_UPDATE_PARENT_BANK ) );
+  FD_TEST( RESOLVED( SWITCHED )==sw0 );
 
   /* Pack drained the old bank first, then ended the slot aborted. */
   fd_motor_prefix_drained_t drained = { .slot = 4UL, .bank_idx = old_idx, .bank_seq = old_seq };

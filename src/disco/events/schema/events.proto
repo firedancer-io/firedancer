@@ -4172,6 +4172,24 @@ message MetricsAccdbRegimeDurationNanos {
   uint64 backpressure_sleeping = 10;
 }
 
+// Leader windows started on an optimistic parent (fast leader handover) whose parent was resolved, by result
+message MetricsReplayOptimisticWindowResolved {
+  // ParentReady named the optimistic parent, the slot went on on it
+  uint64 confirmed = 1;
+  // ParentReady named another parent, the slot went on on a new bank after an UpdateParent
+  uint64 switched = 2;
+  // The cluster settled past the window before the slot could go on, the slot was given up
+  uint64 abandoned = 3;
+}
+
+// Leader windows, by how they started
+message MetricsReplayLeaderWindowStarted {
+  // Started on the parent ParentReady named (votor LEADER)
+  uint64 parent_ready = 1;
+  // Started early on an optimistic parent, before ParentReady (fast leader handover)
+  uint64 optimistic = 2;
+}
+
 // Duration of one write to the account database file
 message MetricsReplayAccdbDiskWriteDurationNanos {
   // [0, 1000) nanos
@@ -11896,6 +11914,10 @@ message MetricsReplay {
   MetricsReplayAccdbDiskReadDurationNanos accdb_disk_read_duration_nanos = 164;
   // Duration of one write to the account database file
   MetricsReplayAccdbDiskWriteDurationNanos accdb_disk_write_duration_nanos = 165;
+  // Leader windows, by how they started
+  MetricsReplayLeaderWindowStarted leader_window_started = 367065990;
+  // Leader windows started on an optimistic parent (fast leader handover) whose parent was resolved, by result
+  MetricsReplayOptimisticWindowResolved optimistic_window_resolved = 400319933;
 }
 
 // Metrics of one rotor tile instance, one row per sweep

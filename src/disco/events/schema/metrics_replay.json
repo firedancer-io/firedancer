@@ -515,6 +515,31 @@
                 "b15": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "[1000000000, inf) nanos" },
                 "sum": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Sum of samples (nanos)" }
             }
+        },
+        "leader_window_started": {
+            "type": "Tuple",
+            "description": "Leader windows, by how they started",
+            "field_number": 367065990,
+            "aliases": {
+                "all": ["parent_ready", "optimistic"]
+            },
+            "fields": {
+                "parent_ready": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Started on the parent ParentReady named (votor LEADER)" },
+                "optimistic":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Started early on an optimistic parent, before ParentReady (fast leader handover)" }
+            }
+        },
+        "optimistic_window_resolved": {
+            "type": "Tuple",
+            "description": "Leader windows started on an optimistic parent (fast leader handover) whose parent was resolved, by result",
+            "field_number": 400319933,
+            "aliases": {
+                "all": ["confirmed", "switched", "abandoned"]
+            },
+            "fields": {
+                "confirmed": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "ParentReady named the optimistic parent, the slot went on on it" },
+                "switched":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "ParentReady named another parent, the slot went on on a new bank after an UpdateParent" },
+                "abandoned": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "The cluster settled past the window before the slot could go on, the slot was given up" }
+            }
         }
     }
 }
