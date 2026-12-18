@@ -1,5 +1,6 @@
 #include "fd_tls_proto.h"
 #include "../../ballet/hex/fd_hex.h"
+#include "../../ballet/hmac/fd_hkdf.h"
 #include "../../ballet/x509/fd_x509_mock.h"
 #include "../../ballet/x509/fd_x509_verify.h"
 
@@ -1072,7 +1073,7 @@ test_tls_cert_req_rules( fd_rng_t * rng ) {
     uchar hash[32], key[32];
     fd_sha256_t transcript = hs->transcript;
     fd_sha256_fini( &transcript, hash );
-    fd_tls_hkdf_expand_label( key, 32UL, hs->server_hs_secret, "finished", 8UL, NULL, 0UL );
+    fd_hkdf_expand_label_tls( key, 32UL, hs->server_hs_secret, "finished", 8UL, NULL, 0UL );
     fd_hmac_sha256( hash, 32UL, key, 32UL, finished+4 );
     test_record_reset( &test_client_out );
     FD_TEST( fd_tls_client_handshake( client, hs, finished, sizeof(finished), FD_TLS_LEVEL_HANDSHAKE )==36L );
@@ -1104,7 +1105,7 @@ test_tls_client_cert_encode_failure( fd_rng_t * rng ) {
   uchar hash[32], key[32];
   fd_sha256_t transcript = hs->transcript;
   fd_sha256_fini( &transcript, hash );
-  fd_tls_hkdf_expand_label( key, 32UL, hs->server_hs_secret, "finished", 8UL, NULL, 0UL );
+  fd_hkdf_expand_label_tls( key, 32UL, hs->server_hs_secret, "finished", 8UL, NULL, 0UL );
   fd_hmac_sha256( hash, 32UL, key, 32UL, finished+4UL );
   test_record_reset( &test_client_out );
   FD_TEST( fd_tls_client_handshake( client, hs, finished, sizeof(finished), FD_TLS_LEVEL_HANDSHAKE )==-FD_TLS_ALERT_DECODE_ERROR );
