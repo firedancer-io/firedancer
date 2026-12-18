@@ -225,7 +225,6 @@ extern action_t fd_action_metrics;
 extern action_t fd_action_metrics_record;
 extern action_t fd_action_load;
 extern action_t fd_action_pktgen;
-extern action_t fd_action_quic_trace;
 extern action_t fd_action_txn;
 extern action_t fd_action_udpecho;
 extern action_t fd_action_wksp;
@@ -268,7 +267,6 @@ action_t * ACTIONS[] = {
   &fd_action_flame,
   &fd_action_load,
   &fd_action_pktgen,
-  &fd_action_quic_trace,
   &fd_action_txn,
   &fd_action_udpecho,
   &fd_action_wksp,
