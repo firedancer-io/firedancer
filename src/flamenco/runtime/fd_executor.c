@@ -1284,17 +1284,21 @@ fd_executor_setup_accounts_for_txn_bundle( fd_runtime_t *      runtime,
    transaction will fail fee payer validation or exceed its loaded
    accounts data size limit.  It does not load any account data.
    *out_loaded_sz is set to a lower bound of the loaded accounts data
-   size excluding programdata, or 0 if the fee payer is invalid. */
+   size excluding programdata, or 0 if the fee payer is invalid.  If the
+   instructions sysvar will overflow, *out_sysvar_overflow_idx is set to
+   its index (else USHORT_MAX) and *out_loaded_sz stops before it. */
 
 static int
 fd_executor_txn_will_fail( fd_runtime_t *       runtime,
                            fd_bank_t *          bank,
                            fd_txn_in_t const *  txn_in,
                            fd_txn_out_t const * txn_out,
-                           ulong *              out_loaded_sz ) {
+                           ulong *              out_loaded_sz,
+                           ushort *             out_sysvar_overflow_idx ) {
   fd_accdb_t *       accdb   = runtime->accdb;
   fd_accdb_fork_id_t fork_id = bank->accdb_fork_id;
-  *out_loaded_sz = 0UL;
+  *out_loaded_sz           = 0UL;
+  *out_sysvar_overflow_idx = USHORT_MAX;
 
   ulong lamports[ MAX_TX_ACCOUNT_LOCKS ];
   uint  data_len[ MAX_TX_ACCOUNT_LOCKS ];
@@ -1313,22 +1317,28 @@ fd_executor_txn_will_fail( fd_runtime_t *       runtime,
   }
 
   /* Then, validate the loaded accounts data size limit */
-  ulong loaded_sz = fee_payer_dlen;
+  int   sysvar_overflow = fd_sysvar_instructions_offsets_overflow( TXN( txn_in->txn ) );
+  ulong loaded_sz       = fee_payer_dlen;
   for( ushort i=1; i<txn_out->accounts.cnt; i++ ) {
-    if( FD_LIKELY( !fd_pubkey_eq( &txn_out->accounts.keys[ i ], &fd_sysvar_instructions_id ) ) ) {
-      loaded_sz += data_len[ i ];
+    if( FD_UNLIKELY( fd_pubkey_eq( &txn_out->accounts.keys[ i ], &fd_sysvar_instructions_id ) ) ) {
+      if( FD_UNLIKELY( sysvar_overflow ) ) {
+        *out_sysvar_overflow_idx = i;
+        break;
+      }
+      continue;
     }
+    loaded_sz += data_len[ i ];
   }
   *out_loaded_sz = loaded_sz;
-  return loaded_sz>txn_out->details.compute_budget.loaded_accounts_data_size_limit &&
-         !fd_sysvar_instructions_offsets_overflow( TXN( txn_in->txn ) );
+  return loaded_sz>txn_out->details.compute_budget.loaded_accounts_data_size_limit;
 }
 
 int
 fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
                                     fd_bank_t *         bank,
                                     fd_txn_in_t const * txn_in,
-                                    fd_txn_out_t *      txn_out ) {
+                                    fd_txn_out_t *      txn_out,
+                                    int *               out_will_fail ) {
 
   ulong         acquire_idx[ MAX_TX_ACCOUNT_LOCKS ];
   int           acquire_writable[ MAX_TX_ACCOUNT_LOCKS ];
@@ -1353,11 +1363,19 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
   if( FD_UNLIKELY( err!=FD_RUNTIME_EXECUTE_SUCCESS ) ) return err;
 
   /* If the transaction will fail, only acquire the fee payer and the
-     potential nonce account (first account of the first instruction). */
-  fd_txn_t const * txn       = TXN( txn_in->txn );
+     potential nonce account (first account of the first instruction).
+     If the instructions sysvar will overflow, stop at it and acquire
+     earlier accounts read-only. */
+  fd_txn_t const * txn = TXN( txn_in->txn );
   ulong            loaded_sz;
-  int              will_fail = fd_executor_txn_will_fail( runtime, bank, txn_in, txn_out, &loaded_sz );
-  ulong            nonce_idx = (txn->instr_cnt && txn->instr[ 0 ].acct_cnt) ? fd_txn_get_instr_accts( &txn->instr[ 0 ], txn_in->txn->payload )[ 0 ] : 0UL;
+  ushort           sysvar_overflow_idx;
+  int              will_fail = fd_executor_txn_will_fail( runtime, bank, txn_in, txn_out,
+                                                          &loaded_sz, &sysvar_overflow_idx );
+  ushort           nonce_idx = (txn->instr_cnt && txn->instr[ 0 ].acct_cnt)
+                             ? (ushort)fd_txn_get_instr_accts( &txn->instr[ 0 ],
+                                                                txn_in->txn->payload )[ 0 ]
+                             : (ushort)0U;
+  *out_will_fail = will_fail;
 
   /* Resolve all transaction accounts and queue them for acquisition. */
 
@@ -1366,12 +1384,14 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
     txn_out->accounts.account_acquired[ i ] = 0U;
     txn_out->accounts.account[ i ]          = NULL;
     runtime->accounts.refcnt[ i ]           = 0UL;
-    if( FD_UNLIKELY( will_fail && i!=FD_FEE_PAYER_TXN_IDX && i!=nonce_idx ) ) continue;
+    int keep = (i==FD_FEE_PAYER_TXN_IDX) || (i==nonce_idx);
+    if( FD_UNLIKELY( (will_fail || i>sysvar_overflow_idx) && !keep ) ) continue;
 
     FD_TEST( runtime->accounts.account_cnt+acquire_cnt<FD_PACK_MAX_TXN_PER_BUNDLE*MAX_TX_ACCOUNT_LOCKS );
     acquire_idx[ acquire_cnt ]      = i;
     acquire_pubkeys[ acquire_cnt ]  = txn_out->accounts.keys[ i ].uc;
-    acquire_writable[ acquire_cnt ] = (int)txn_out->accounts.is_writable[ i ];
+    acquire_writable[ acquire_cnt ] = (sysvar_overflow_idx==USHORT_MAX || keep)
+                                    ? (int)txn_out->accounts.is_writable[ i ] : 0;
     acquire_cnt++;
   }
 
@@ -1411,6 +1431,7 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
   fd_pubkey_t programdata_keys[ MAX_TX_ACCOUNT_LOCKS ];
   uchar const * pubkeys[ MAX_TX_ACCOUNT_LOCKS ];
   for( ushort i=0; i<txn_out->accounts.cnt; i++ ) {
+    if( FD_UNLIKELY( i>=sysvar_overflow_idx ) ) break;
     fd_acc_t * acc = txn_out->accounts.account[ i ];
     if( FD_UNLIKELY( !acc || memcmp( acc->owner, fd_solana_bpf_loader_upgradeable_program_id.key, 32UL ) ) ) continue;
     fd_bpf_state_t program_loader_state[1];
