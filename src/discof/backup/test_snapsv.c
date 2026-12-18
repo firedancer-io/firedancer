@@ -625,9 +625,20 @@ FD_UNIT_TEST( test_newest_snap ) {
   open_snap( 110UL, 100UL, 0UL, 1UL, 9UL, 1 );
   FD_TEST( !newest_snap( test_ctx, 1 ) );
 
+  /* uncompressed (.tar) snapshots are skipped by newest_snap */
+  ctx_reset( 0xf00dUL );
+  open_snap( 500UL, ULONG_MAX, 0UL, 1024UL, 1UL, 0 );
+  FD_TEST( !newest_snap( test_ctx, 0 ) );
+  open_snap( 400UL, ULONG_MAX, 1UL, 1024UL, 2UL, 1 );
+  FD_TEST( newest_snap( test_ctx, 0 )->key.slot==400UL );
+  open_snap( 450UL, 400UL, 2UL, 512UL, 3UL, 0 );
+  FD_TEST( !newest_snap( test_ctx, 1 ) );
+  open_snap( 440UL, 400UL, 3UL, 512UL, 4UL, 1 );
+  FD_TEST( newest_snap( test_ctx, 1 )->key.slot==440UL );
+
   /* the returned entry is the live map slot, not a copy */
   ctx_reset( 0xf00dUL );
-  open_snap( 700UL, ULONG_MAX, 0UL, 1234UL, 8UL, 0 );
+  open_snap( 700UL, ULONG_MAX, 0UL, 1234UL, 8UL, 1 );
   snap_entry_t * live = newest_snap( test_ctx, 0 );
   FD_TEST( live==snap_map_query( test_ctx->snap_map, &(snap_key_t){ 700UL, ULONG_MAX, 0 } ) );
   FD_TEST( live->sz==1234UL );
@@ -680,6 +691,13 @@ FD_UNIT_TEST( test_build_err_hdr ) {
   HDR_EQ( build_err_hdr( hdr, 404U, ULONG_MAX, 0 ),
           "HTTP/1.1 404 Not Found\r\n"
           "Content-Length: 0\r\n"
+          "\r\n" );
+
+  HDR_EQ( build_err_hdr( hdr, 405U, ULONG_MAX, 1 ),
+          "HTTP/1.1 405 Method Not Allowed\r\n"
+          "Allow: GET, HEAD\r\n"
+          "Content-Length: 0\r\n"
+          "Connection: close\r\n"
           "\r\n" );
 
   /* unknown status codes fall back to 500 */
@@ -821,27 +839,27 @@ FD_UNIT_TEST( test_build_redirect_hdr ) {
 
   /* the all-zero hash encodes as 32 base58 '1's */
   HDR_EQ( build_redirect_hdr( hdr, 0, 100UL, ULONG_MAX, hash, 1, 0 ),
-          "HTTP/1.1 302 Found\r\n"
+          "HTTP/1.1 303 See Other\r\n"
           "Location: /snapshot-100-11111111111111111111111111111111.tar.zst\r\n"
           "Content-Length: 0\r\n"
           "\r\n" );
 
   HDR_EQ( build_redirect_hdr( hdr, 0, 100UL, ULONG_MAX, hash, 0, 0 ),
-          "HTTP/1.1 302 Found\r\n"
+          "HTTP/1.1 303 See Other\r\n"
           "Location: /snapshot-100-11111111111111111111111111111111.tar\r\n"
           "Content-Length: 0\r\n"
           "\r\n" );
 
   /* incremental redirects name the base slot first */
   HDR_EQ( build_redirect_hdr( hdr, 1, 250UL, 100UL, hash, 1, 0 ),
-          "HTTP/1.1 302 Found\r\n"
+          "HTTP/1.1 303 See Other\r\n"
           "Location: /incremental-snapshot-100-250-11111111111111111111111111111111.tar.zst\r\n"
           "Content-Length: 0\r\n"
           "\r\n" );
 
   /* sick conns get a 'Connection: close' */
   HDR_EQ( build_redirect_hdr( hdr, 0, 100UL, ULONG_MAX, hash, 1, 1 ),
-          "HTTP/1.1 302 Found\r\n"
+          "HTTP/1.1 303 See Other\r\n"
           "Location: /snapshot-100-11111111111111111111111111111111.tar.zst\r\n"
           "Content-Length: 0\r\n"
           "Connection: close\r\n"

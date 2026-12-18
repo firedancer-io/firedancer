@@ -1690,7 +1690,15 @@ fd_topo_configure_tile( fd_topo_tile_t * tile,
       int any_loopback     = fd_ip6_addr_is_loopback( rpc_addr.addr ) || fd_ip6_addr_is_loopback( snapsv_addr.addr );
       if( rpc_takes_ip4 && snapsv_takes_ip4 && !any_loopback ) {
         tile->gossip.ports.rpc = (ushort)config->tiles.rpc.rpc_listen_port;
+      } else {
+        FD_LOG_WARNING(( "Not advertising RPC/snapshot server port in gossip: "
+                         "[tiles.rpc.rpc_listen_address] (`%s`) and "
+                         "[snapshots.server.http_listen_address] (`%s`) must both accept "
+                         "non-loopback IPv4 connections",
+                         rpc_address, snapsv_address ));
       }
+    } else if( snapsv_enabled ) {
+      FD_LOG_WARNING(( "Not advertising snapshot server in gossip because [tiles.rpc.enabled] is false" ));
     }
 
     tile->gossip.entrypoints_cnt        = config->gossip.entrypoints_cnt;

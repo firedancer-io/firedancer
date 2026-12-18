@@ -2271,9 +2271,28 @@ deliberate exception with lint-allow="<rule id>")
     </histogram>
 </tile>
 
+<enum name="SnapsvHttpStatusClass">
+    <int value="0" name="Success" label="200 OK" />
+    <int value="1" name="Partial" label="206 Partial Content" />
+    <int value="2" name="Redirect" label="303 See Other" />
+    <int value="3" name="BadRequest" label="400 Bad Request" />
+    <int value="4" name="NotFound" label="404 Not Found" />
+    <int value="5" name="MethodNotAllowed" label="405 Method Not Allowed" />
+    <int value="6" name="RangeNotSatisfiable" label="416 Range Not Satisfiable" />
+    <int value="7" name="InternalError" label="500 Internal Server Error" />
+</enum>
+
+<enum name="SnapsvTransferResult">
+    <int value="0" name="Done" label="Completed" />
+    <int value="1" name="Net" label="Network error" />
+    <int value="2" name="Abort" label="Aborted locally" />
+</enum>
+
 <tile name="snapsv">
     <gauge name="SnapshotAvailable" enum="SnapType" summary="Snapshot files currently available for download" />
     <counter name="HttpRequestServed" summary="HTTP requests served" />
+    <counter name="HttpResponseTx" enum="SnapsvHttpStatusClass" summary="HTTP responses sent, by status class" />
+    <counter name="TransferFinished" enum="SnapsvTransferResult" summary="Snapshot streaming transfers ended, by result" />
     <gauge name="ConnOpen" summary="Open HTTP connections to the snapshot service" />
     <counter name="HttpRxBytes" summary="Bytes received in requests to the snapshot service" />
     <counter name="HttpTxBytes" summary="Bytes sent in responses from the snapshot service" />
