@@ -85,7 +85,6 @@ static ulong test_accdb_advance_root_cnt;
 static ulong test_accdb_load_begin_cnt;
 static ulong test_accdb_load_end_cnt;
 static ulong test_accdb_flush_metrics_cnt;
-static ulong test_accdb_recover_delta_cnt;
 static ulong test_accdb_save_whead_cnt;
 static ulong test_accdb_revert_whead_cnt;
 static ulong test_feature_restore_cnt;
@@ -166,7 +165,6 @@ test_stem_publish( fd_stem_context_t * stem,
 #define fd_accdb_snapshot_load_begin                 mock_accdb_snapshot_load_begin
 #define fd_accdb_snapshot_load_end                   mock_accdb_snapshot_load_end
 #define fd_accdb_flush_metrics                       mock_accdb_flush_metrics
-#define fd_accdb_snapshot_recover_delta              mock_accdb_snapshot_recover_delta
 #define fd_accdb_snapshot_save_whead                 mock_accdb_snapshot_save_whead
 #define fd_accdb_snapshot_revert_whead               mock_accdb_snapshot_revert_whead
 #define fd_accdb_snapshot_reserve_write              mock_accdb_snapshot_reserve_write
@@ -215,7 +213,6 @@ test_padded_sz( ulong used ) {
 #undef fd_accdb_snapshot_reserve_write
 #undef fd_accdb_snapshot_revert_whead
 #undef fd_accdb_snapshot_save_whead
-#undef fd_accdb_snapshot_recover_delta
 #undef fd_accdb_flush_metrics
 #undef fd_accdb_snapshot_load_end
 #undef fd_accdb_snapshot_load_begin
@@ -299,15 +296,6 @@ mock_accdb_advance_root( fd_accdb_t *       accdb,
 }
 
 void mock_accdb_snapshot_load_begin( fd_accdb_t * accdb ) { (void)accdb; test_accdb_load_begin_cnt++; }
-
-int
-mock_accdb_snapshot_recover_delta( fd_accdb_t *       accdb,
-                                   fd_accdb_fork_id_t fork_id ) {
-  (void)accdb;
-  (void)fork_id;
-  test_accdb_recover_delta_cnt++;
-  return 0;
-}
 
 void
 mock_accdb_snapshot_save_whead( fd_accdb_t *                   accdb,
@@ -634,7 +622,6 @@ test_counters_reset( void ) {
   test_accdb_load_begin_cnt     = 0UL;
   test_accdb_load_end_cnt       = 0UL;
   test_accdb_flush_metrics_cnt  = 0UL;
-  test_accdb_recover_delta_cnt  = 0UL;
   test_accdb_save_whead_cnt     = 0UL;
   test_accdb_revert_whead_cnt   = 0UL;
   test_feature_restore_cnt      = 0UL;
@@ -3143,7 +3130,6 @@ test_full_lifecycle_9_tiles( void ) {
 
   ulong pub0 = test_pub_cnt;
   cluster_barrier( cl, FD_SNAPSHOT_MSG_CTRL_DONE );
-  FD_TEST( test_accdb_recover_delta_cnt==1UL );
   FD_TEST( test_accdb_advance_root_cnt==1UL );
   FD_TEST( test_accdb_load_end_cnt==1UL );
   FD_TEST( test_feature_restore_cnt==1UL );

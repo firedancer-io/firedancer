@@ -396,7 +396,7 @@ enum BootCpusetPartition {
 enum SnapshotCreatedResult {
   SNAPSHOT_CREATED_RESULT_UNSPECIFIED = 0;
   SNAPSHOT_CREATED_RESULT_SUCCESS = 1;  // The snapshot was produced and published to the local snapshot directory.
-  SNAPSHOT_CREATED_RESULT_TOO_MANY_INCREMENTAL_ACCOUNTS = 2;  // The incremental snapshot could not be produced because more accounts changed than snapshots.max_incremental_snapshot_accounts permits.
+  SNAPSHOT_CREATED_RESULT_TOO_MANY_INCREMENTAL_ACCOUNTS = 2;  // Legacy result for validators that limited the number of changed accounts.
   SNAPSHOT_CREATED_RESULT_CANCELLED = 3;  // The snapshot producer cancelled the current job.
   SNAPSHOT_CREATED_RESULT_NOT_ENOUGH_DISK_SPACE = 4;  // The snapshot was dropped because writing it ran out of disk space.
   SNAPSHOT_CREATED_RESULT_WRITE_FAILED = 5;  // The snapshot was dropped because a file operation failed or a write was short.
@@ -13837,17 +13837,17 @@ message MetricsSnapmk {
   uint64 cache_progress_bytes = 32;
   // Size of the accounts database cache region a cached accounts phase scans
   uint64 cache_expected_bytes = 33;
-  // Accounts changed since the base snapshot that have been written so far for the incremental snapshot being created. Resets when a snapshot starts, and stays zero for a full snapshot, which has no changed account walk
+  // Account records dispatched for the current incremental snapshot, including tombstones. Zero for a full snapshot
   uint64 incremental_account_progress = 34;
-  // Accounts changed since the base snapshot, sampled when the incremental snapshot started; 0 for a full snapshot. Replay may record more changes while the job runs, so progress can exceed this
+  // Account records required at the start of the incremental snapshot. Zero for a full snapshot
   uint64 incremental_account_expected = 35;
   // Cumulative time blocked on I/O
   uint64 io_blocked_duration_nanos = 36;
   // Cumulative time spent compressing data
   uint64 compress_duration_nanos = 37;
-  // Distinct accounts changed in rooted slots since the last full snapshot job started; saturates at IncrementalAccountCapacity
+  // Account records required for an incremental snapshot of the current root, including tombstones
   uint64 incremental_account_used = 38;
-  // Maximum changed accounts that can be tracked; once reached, no incremental snapshot can be created until the next full snapshot
+  // Account index slots covered by the incremental snapshot bitmap. Zero when disabled
   uint64 incremental_account_capacity = 39;
   // Logical bytes allocated across managed snapshot files, including partial and retained files
   uint64 disk_allocated_bytes = 40;
@@ -13855,6 +13855,10 @@ message MetricsSnapmk {
   MetricsSnapmkDiskWriteDurationNanos disk_write_duration_nanos = 41;
   // Snapshot creation jobs that failed, by snapshot type
   MetricsSnapmkSnapshotFailed snapshot_failed = 42;
+  // Deleted accounts retained at the current root for incremental snapshots
+  uint64 incremental_tombstone_count = 43;
+  // Time spent reclaiming tombstones and resetting the bitmap at the start of the most recent full snapshot, 0 if none
+  uint64 last_delta_reset_duration_nanos = 44;
 }
 
 // Metrics of one snapzp tile instance, one row per sweep

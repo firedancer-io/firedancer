@@ -8,13 +8,14 @@
    and the telemetry user config JSON renders them redacted
    (fd_config_json.c).  X( path ) is invoked once per key. */
 
-#define FD_CONFIG_DEPRECATED_KEYS( X )        \
-  X( development.bundle.ssl_heap_size_mib )   \
-  X( development.bundle.buffer_size_kib )     \
-  X( tiles.tower.write_vote_history_file )    \
-  X( tiles.repair.slot_max )                  \
-  X( tiles.txsend.txsend_src_port )           \
-  X( consensus.alpenglow )                    \
+#define FD_CONFIG_DEPRECATED_KEYS( X )             \
+  X( development.bundle.ssl_heap_size_mib )        \
+  X( development.bundle.buffer_size_kib )          \
+  X( tiles.tower.write_vote_history_file )         \
+  X( tiles.repair.slot_max )                       \
+  X( tiles.txsend.txsend_src_port )                \
+  X( snapshots.max_incremental_snapshot_accounts ) \
+  X( consensus.alpenglow )                         \
   X( consensus.wait_for_vote_to_start_leader )
 
 FD_PROTOTYPES_BEGIN

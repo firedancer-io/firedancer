@@ -100,6 +100,10 @@ FD_PROTOTYPES_BEGIN
 FD_FN_CONST ulong
 fd_accdb_shmem_align( void );
 
+/* fd_accdb_shmem_footprint includes two bits per account index to track
+   changes since the last full snapshot if track_incremental_accounts
+   is set. */
+
 ulong
 fd_accdb_shmem_footprint( ulong max_accounts,
                           ulong max_live_slots,
@@ -108,7 +112,7 @@ fd_accdb_shmem_footprint( ulong max_accounts,
                           ulong cache_footprint,
                           ulong acquire_acct_max,
                           ulong joiner_cnt,
-                          ulong max_incremental_accounts );
+                          int   track_incremental_accounts );
 
 void *
 fd_accdb_shmem_new( void * shmem,
@@ -122,7 +126,7 @@ fd_accdb_shmem_new( void * shmem,
                     int    bundle_enabled,
                     ulong  seed,
                     ulong  joiner_cnt,
-                    ulong  max_incremental_accounts );
+                    int    track_incremental_accounts );
 
 fd_accdb_shmem_t *
 fd_accdb_shmem_join( void * shtc );
@@ -240,38 +244,22 @@ fd_accdb_shmem_snap_scanned( fd_accdb_shmem_t * accdb,
 
 FD_PROTOTYPES_END
 
-/* fd_accdb_delta tracks account addresses changed since a full snap.
-   This is used to determine which accounts should be packed into an
-   incremental snapshot (including tombstones for accounts no longer
-   present in accdb, but present in the full snapshot). */
-
-struct fd_accdb_delta {
-  uchar pubkey[ 32UL ];
-  uint  next;
-};
-typedef struct fd_accdb_delta fd_accdb_delta_t;
-
-FD_STATIC_ASSERT( sizeof(fd_accdb_delta_t)==36UL, delta_ele_sz );
-FD_STATIC_ASSERT( __builtin_offsetof(fd_accdb_delta_t, next)==32UL, delta_ele_next_off );
-
 /* Snapshot sync API */
 
 /* fd_accdb_shmem_private_t::snapshot_sync values
    Legal transitions:
    - IDLE -> {START_FULL,START_INCR}
    - START_FULL -> RUNNING
-   - START_INCR -> {RUNNING,FAIL}
+   - START_INCR -> RUNNING
    - RUNNING -> {CAPTURE,DONE}
    - CAPTURE -> RUNNING
-   - FAIL -> DONE
    - DONE -> IDLE */
 #define FD_ACCDB_SNAPSHOT_SYNC_IDLE       (0UL) /* accdb: steady state */
 #define FD_ACCDB_SNAPSHOT_SYNC_START_FULL (1UL) /* client: i want to create a full snapshot */
 #define FD_ACCDB_SNAPSHOT_SYNC_START_INCR (2UL) /* client: i want to create an incremental snapshot */
 #define FD_ACCDB_SNAPSHOT_SYNC_RUNNING    (3UL) /* accdb: ack, snapshot creation active */
 #define FD_ACCDB_SNAPSHOT_SYNC_DONE       (4UL) /* client: i am done snapshotting */
-#define FD_ACCDB_SNAPSHOT_SYNC_FAIL       (5UL) /* accdb: error during incremental creation */
-#define FD_ACCDB_SNAPSHOT_SYNC_CAPTURE    (6UL) /* client: full snapshot, capture the disk scan
+#define FD_ACCDB_SNAPSHOT_SYNC_CAPTURE    (5UL) /* client: full snapshot, capture the disk scan
                                                    (fd_accdb_shmem_snap_capture); accdb: back to
                                                    RUNNING once captured */
 
