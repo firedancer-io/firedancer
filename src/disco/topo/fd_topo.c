@@ -237,9 +237,9 @@ fd_topo_tile_extra_normal_pages( fd_topo_tile_t const * tile ) {
        key material. */
     key_pages += 5UL;
   }
-  if( FD_UNLIKELY( !strcmp( tile->name, "failov" ) ) ) {
-    /* The failover tile loads one public key at a time at boot and
-       unloads it before the next. */
+  if( FD_UNLIKELY( !strcmp( tile->name, "failov" ) || !strcmp( tile->name, "snapct" ) ) ) {
+    /* These tiles load one public key at a time at boot and unload it
+       before continuing. */
     key_pages += 5UL;
   }
 
