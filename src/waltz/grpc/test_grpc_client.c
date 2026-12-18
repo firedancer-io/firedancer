@@ -15,6 +15,7 @@ main( int     argc,
 
 #include "fd_grpc_client_private.h"
 #include "../h2/fd_hpack.h"
+#include "../../ballet/hmac/fd_hkdf.h"
 #include "../../util/tmpl/fd_unit_test.c"
 
 #include <errno.h>
@@ -774,10 +775,10 @@ test_tls_install_keys( fd_tlsrec_conn_t * conn,
   fd_tlsrec_keys_t * keys = &conn->keys[1];
   fd_memcpy( keys->write_secret, write_secret, 32UL );
   fd_memcpy( keys->read_secret,  read_secret,  32UL );
-  fd_tls_hkdf_expand_label( keys->write_key, 16UL, keys->write_secret, "key", 3UL, NULL, 0UL );
-  fd_tls_hkdf_expand_label( keys->write_iv,  12UL, keys->write_secret, "iv",  2UL, NULL, 0UL );
-  fd_tls_hkdf_expand_label( keys->read_key,  16UL, keys->read_secret,  "key", 3UL, NULL, 0UL );
-  fd_tls_hkdf_expand_label( keys->read_iv,   12UL, keys->read_secret,  "iv",  2UL, NULL, 0UL );
+  fd_hkdf_expand_label_tls( keys->write_key, 16UL, keys->write_secret, "key", 3UL, NULL, 0UL );
+  fd_hkdf_expand_label_tls( keys->write_iv,  12UL, keys->write_secret, "iv",  2UL, NULL, 0UL );
+  fd_hkdf_expand_label_tls( keys->read_key,  16UL, keys->read_secret,  "key", 3UL, NULL, 0UL );
+  fd_hkdf_expand_label_tls( keys->read_iv,   12UL, keys->read_secret,  "iv",  2UL, NULL, 0UL );
   fd_aes_gcm_init( &keys->write_gcm, keys->write_key, 16UL, keys->write_iv );
   fd_aes_gcm_init( &keys->read_gcm,  keys->read_key,  16UL, keys->read_iv  );
   conn->read_seq  = 0UL;
