@@ -2141,6 +2141,9 @@ fd_topo_configure_tile( fd_topo_tile_t * tile,
     tile->snapsv.snap_max      = config->firedancer.snapshots.max_full_snapshots_to_keep +
                                  config->firedancer.snapshots.max_incremental_snapshots_to_keep;
     tile->snapsv.conn_max      = config->firedancer.snapshots.server.max_http_connections;
+    tile->snapsv.max_conns_per_ip       = config->firedancer.snapshots.server.max_connections_per_ip;
+    tile->snapsv.max_reqs_per_conn      = config->firedancer.snapshots.server.max_requests_per_connection;
+    tile->snapsv.max_egress_mbps        = config->firedancer.snapshots.server.max_egress_mbps;
     tile->snapsv.io_worker_cnt = config->firedancer.layout.snapsv_io_worker_count;
     tile->snapsv.idle_timeout_millis = config->firedancer.snapshots.server.idle_timeout_millis;
     tile->snapsv.send_timeout_millis = config->firedancer.snapshots.server.send_timeout_millis;

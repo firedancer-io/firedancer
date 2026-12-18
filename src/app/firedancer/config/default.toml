@@ -651,6 +651,19 @@ telemetry = true
         # The maximum number of concurrent snapshot downloads to allow.
         max_http_connections = 128
 
+        # The maximum number of concurrent connections from a single
+        # peer IP address.  Set to 0 for unlimited.
+        max_connections_per_ip = 4
+
+        # The maximum number of HTTP requests served on a single
+        # keep-alive connection before closing it.  Set to 0 for
+        # unlimited.
+        max_requests_per_connection = 16
+
+        # Maximum aggregate egress bandwidth in megabits per second
+        # (Mbps) per snapsv tile.  Set to 0 for unlimited.
+        max_egress_mbps = 4000
+
         # When no valid snapshot requests are seen on a HTTP connection
         # for longer than the specified duration, the HTTP connection is
         # gracefully closed.  Allowed range: [100,60000).

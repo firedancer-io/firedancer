@@ -79,6 +79,9 @@ fd_config_extract_podf( uchar *        pod,
   CFG_POP      ( cstr,   snapshots.server.http_listen_address                );
   CFG_POP      ( uint,   snapshots.server.http_listen_port                   );
   CFG_POP      ( ulong,  snapshots.server.max_http_connections               );
+  CFG_POP      ( ulong,  snapshots.server.max_connections_per_ip             );
+  CFG_POP      ( ulong,  snapshots.server.max_requests_per_connection        );
+  CFG_POP      ( ulong,  snapshots.server.max_egress_mbps                    );
   CFG_POP      ( ulong,  snapshots.server.idle_timeout_millis                );
   CFG_POP      ( ulong,  snapshots.server.send_timeout_millis                );
   CFG_POP      ( ulong,  snapshots.server.send_buffer_size_kib               );

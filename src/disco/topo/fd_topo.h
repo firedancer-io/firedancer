@@ -796,6 +796,9 @@ struct fd_topo_tile {
     struct {
       ulong         snap_max;
       ulong         conn_max;
+      ulong         max_conns_per_ip;
+      ulong         max_reqs_per_conn;
+      ulong         max_egress_mbps;
       uint          io_worker_cnt;
       ulong         idle_timeout_millis;
       ulong         send_timeout_millis;
