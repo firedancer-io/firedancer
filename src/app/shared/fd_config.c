@@ -522,6 +522,11 @@ fd_config_validatef( fd_configf_t const * config ) {
                    config->snapshots.server.send_timeout_millis>=60000UL ) ) {
     FD_LOG_ERR(( "`snapshots.server.send_timeout_millis` must be in [100,60000)" ));
   }
+  if( FD_UNLIKELY( !config->snapshots.server.send_buffer_size_kib ||
+                   !fd_ulong_is_pow2( config->snapshots.server.send_buffer_size_kib ) ||
+                   config->snapshots.server.send_buffer_size_kib > 2097152UL ) ) {
+    FD_LOG_ERR(( "`snapshots.server.send_buffer_size_kib` must be a power of two in [1, 2097152]" ));
+  }
 
   if( FD_UNLIKELY( config->snapshots.max_full_snapshots_to_keep>FD_SSARCHIVE_MAX_ENTRIES ) ) {
     FD_LOG_ERR(( "`snapshots.max_full_snapshots_to_keep` is %u but must be at most %lu",

@@ -247,6 +247,7 @@ main( int     argc,
   config->firedancer.snapshots.wait_for_peers_timeout_seconds = 1UL;
   config->firedancer.snapshots.server.idle_timeout_millis      = 100UL;
   config->firedancer.snapshots.server.send_timeout_millis      = 100UL;
+  config->firedancer.snapshots.server.send_buffer_size_kib     = 64UL;
   config->firedancer.accounts.max_accounts                     = 1UL;
   config->firedancer.accounts.cache_size_gib                   = 1UL;
   config->firedancer.runtime.program_cache_size_mib            = 32UL;
@@ -280,6 +281,11 @@ main( int     argc,
   FD_TEST(  ulong_config_is_valid( config, &config->firedancer.consensus.max_unfinalized_slots, 32UL ) );
   FD_TEST( !ulong_config_is_valid( config, &config->firedancer.consensus.max_unfinalized_slots, 48UL ) );
   FD_TEST(  ulong_config_is_valid( config, &config->firedancer.consensus.max_unfinalized_slots, 64UL ) );
+
+  FD_TEST( !ulong_config_is_valid( config, &config->firedancer.snapshots.server.send_buffer_size_kib, 0UL ) );
+  FD_TEST( !ulong_config_is_valid( config, &config->firedancer.snapshots.server.send_buffer_size_kib, 48UL ) );
+  FD_TEST(  ulong_config_is_valid( config, &config->firedancer.snapshots.server.send_buffer_size_kib, 64UL ) );
+  FD_TEST( !ulong_config_is_valid( config, &config->firedancer.snapshots.server.send_buffer_size_kib, 4194304UL ) );
 
   FD_TEST(  failover_is_valid( config, 1, 0, "0.0.0.0",   8010, "vote.json" ) );
   FD_TEST(  failover_is_valid( config, 1, 0, "10.0.0.1",  8010, "vote.json" ) );

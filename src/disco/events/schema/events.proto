@@ -8884,6 +8884,36 @@ message MetricsSnaprdRegimeDurationNanos {
   uint64 backpressure_sleeping = 10;
 }
 
+// Snapshot streaming transfers ended, by result
+message MetricsSnapsvTransferFinished {
+  // Completed
+  uint64 done = 1;
+  // Network error
+  uint64 net = 2;
+  // Aborted locally
+  uint64 abort = 3;
+}
+
+// HTTP responses sent, by status class
+message MetricsSnapsvHttpResponseTx {
+  // 200 OK
+  uint64 success = 1;
+  // 206 Partial Content
+  uint64 partial = 2;
+  // 303 See Other
+  uint64 redirect = 3;
+  // 400 Bad Request
+  uint64 bad_request = 4;
+  // 404 Not Found
+  uint64 not_found = 5;
+  // 405 Method Not Allowed
+  uint64 method_not_allowed = 6;
+  // 416 Range Not Satisfiable
+  uint64 range_not_satisfiable = 7;
+  // 500 Internal Server Error
+  uint64 internal_error = 8;
+}
+
 // Duration of one read from a snapshot file, from queueing the read until the tile sees it complete
 message MetricsSnapsvDiskReadDurationNanos {
   // [0, 10000) nanos
@@ -14051,6 +14081,10 @@ message MetricsSnapsv {
   uint64 disk_read_bytes = 30;
   // Duration of one read from a snapshot file, from queueing the read until the tile sees it complete
   MetricsSnapsvDiskReadDurationNanos disk_read_duration_nanos = 31;
+  // HTTP responses sent, by status class
+  MetricsSnapsvHttpResponseTx http_response_tx = 32;
+  // Snapshot streaming transfers ended, by result
+  MetricsSnapsvTransferFinished transfer_finished = 33;
 }
 
 // Input link metrics of one consumer tile instance, one row per link per sweep
