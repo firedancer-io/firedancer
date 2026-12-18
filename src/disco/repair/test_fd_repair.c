@@ -4518,6 +4518,58 @@ test_up_dead_not_window_start( void ) {
   fd_repair_fini( repair );
 }
 
+/* Slot 1 equivocates: turbine's version A and the notarized version B
+   share FEC sets 0 and 1.  A completes as a different blk, then B is
+   finalized while it still needs FEC sets 2 and 3.  Finalization prunes
+   A and invalidates the slot, so a late turbine shred 0 does not
+   rebuild an eager blk, and B delivers the rest of its FEC sets itself
+   rather than being held behind a rebuilt eager blk that can never be
+   repaired and is missing FEC set 1. */
+
+static void
+test_final_not_held_behind_rebuilt_eager( void ) {
+  fd_mr32_t root = hash( 0xEE );
+  fd_mr32_t m10 = hash( 0x10 ), m11 = hash( 0x11 ), mA2 = hash( 0xA2 ), mB2 = hash( 0xB2 ), mB3 = hash( 0xB3 );
+
+  fd_repair_t * pre = setup_in( scratch );
+  shred0  ( pre, 1UL, 0UL, &root, &m10 );
+  complete( pre, 1UL, 0UL, 0U, 0, &m10 );
+  complete( pre, 1UL, 0UL, 1U, 0, &m11 );
+  complete( pre, 1UL, 0UL, 2U, 0, &mB2 );
+  complete( pre, 1UL, 0UL, 3U, 1, &mB3 );
+  ulong     one = 1UL;
+  fd_mr32_t dB  = fd_repair_blk_map_ele_query( pre->blk_map, &one, NULL, pre->blk_pool )->dmr;
+
+  fd_repair_t *     repair = setup();
+  fd_repair_deque_t out[ 16 ];
+  shred0  ( repair, 1UL, 0UL, &root, &m10 );
+  complete( repair, 1UL, 0UL, 0U, 0, &m10 );
+  complete( repair, 1UL, 0UL, 1U, 0, &m11 );
+  fd_repair_blk_t * f = fd_repair_blk_notarized( repair, 1UL, &dB );
+  fd_mr_t k0 = { .mr32 = m10 }, k1 = { .mr32 = m11 }, k2 = { .mr32 = mB2 }, k3 = { .mr32 = mB3 };
+  FD_TEST( fd_repair_fec_notarized( repair, 1UL, &dB, 0U,               &k0, 0L ) );
+  FD_TEST( fd_repair_fec_notarized( repair, 1UL, &dB, FD_FEC_SHRED_CNT, &k1, 0L ) );
+  fd_repair_blk_parented( repair, 1UL, &dB, 0UL, &root, 4U, 0L );
+  complete( repair, 1UL, 0UL, 2U, 1, &mA2 ); /* A completes, a different blk */
+  FD_TEST( drain( repair, out, 16UL )==3UL ); /* A's FEC sets 0..2 */
+
+  FD_TEST( fd_repair_blk_finalized( repair, 1UL, &dB, 0L )==f );
+  expect( repair, f, 0U ); expect( repair, f, 1U );
+  FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) && f->cons_fec_cnt==2U );
+  FD_TEST( invalidated( repair, 1UL ) );
+
+  shred0( repair, 1UL, 0UL, &root, &m10 ); /* a late retransmit of shred 0 */
+  FD_TEST( !eager_of( repair, 1UL ) && fd_repair_deque_empty( repair->reasm_deque ) );
+
+  FD_TEST( fd_repair_fec_notarized( repair, 1UL, &dB, 2U*FD_FEC_SHRED_CNT, &k2, 0L ) );
+  complete( repair, 1UL, 0UL, 2U, 0, &mB2 );
+  FD_TEST( fd_repair_fec_notarized( repair, 1UL, &dB, 3U*FD_FEC_SHRED_CNT, &k3, 0L ) );
+  complete( repair, 1UL, 0UL, 3U, 1, &mB3 );
+  expect( repair, f, 2U ); expect( repair, f, 3U );
+  FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) && f->cons_fec_cnt==4U && f->buff_fec_cnt==4U );
+  fd_repair_fini( repair );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -4595,6 +4647,7 @@ main( int     argc,
   test_up_dead_after_marker();
   test_up_dead_old_stream_late();
   test_up_dead_not_window_start();
+  test_final_not_held_behind_rebuilt_eager();
   test_up_dead_prefix_whole_zero_id();
   test_up_dead_not_window_start_whole_zero_id();
   test_eager_invalidated();
