@@ -20,7 +20,6 @@
 #include "../../disco/shred/fd_shred_tile.h"
 #include "../../disco/store/fd_store.h"
 #include "../../disco/repair/fd_repair_tile.h"
-#include "../../disco/repair/fd_repair.h"
 #include "../../disco/repair/fd_repair_serde.h"
 #include "../../disco/net/fd_net_tile.h"
 #include "../../discof/backup/fd_backup.h"
@@ -625,7 +624,7 @@ fd_topo_initialize( config_t * config ) {
   /**/                 fd_topob_link( topo, "gossip_sign",   "gossip_sign",   128UL,                                    2048UL,                        1UL ); /* TODO: Where does 2048 come from? Depth probably doesn't need to be 128 */
   /**/                 fd_topob_link( topo, "sign_gossip",   "sign_gossip",   128UL,                                    sizeof(fd_ed25519_sig_t),      1UL ); /* TODO: Depth probably doesn't need to be 128 */
 
-  FOR(sign_tile_cnt-1) fd_topob_link( topo, "repair_sign",   "repair_sign",   256UL,                                    FD_REPAIR_SIG_SER_MAX,         1UL ); /* See repair_tile.c for explanation */
+  FOR(sign_tile_cnt-1) fd_topob_link( topo, "repair_sign",   "repair_sign",   256UL,                                    FD_REPAIR_SIG_SER_MAX,         1UL );
   FOR(sign_tile_cnt-1) fd_topob_link( topo, "sign_repair",   "sign_repair",   256UL,                                    sizeof(fd_ed25519_sig_t),      1UL );
 
   if( FD_LIKELY( failover_enabled ) ) {
@@ -1312,8 +1311,7 @@ fd_topo_initialize( config_t * config ) {
       P(V > budget) to z standard deviations needs a budget of
       ~N*(2.2 + 4.8*z/sqrt(N)).
 
-      We size for 2.5*N (the same factor fd_repair_footprint sizes its
-      blk pool with), which leaves 0.3*N of headroom, ie.
+      We size for 2.5*N, which leaves 0.3*N of headroom, ie.
       ~0.0625*sqrt(N) standard deviations.  The probability that a
       window holds more than 2.5*N versions is:
 

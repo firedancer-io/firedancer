@@ -1,65 +1,57 @@
 #ifndef HEADER_fd_src_disco_repair_fd_repair_h
 #define HEADER_fd_src_disco_repair_fd_repair_h
 
-/* fd_repair tracks the root and the blocks of the slots after it as
-   they are received over the network via Turbine and Repair, keeps the
-   blocks that still need repair for the tile to request, and queues
-   their FEC sets for replay on the reasm deque.
+/* fd_repair.h: fork graph and delivery queue for block repair.
 
-   A slot can have more than one block (blk).  The eager blk is built by
-   position from every shred of the slot, before its block id is known,
-   and gets its block id (the double merkle root, dmr) when it
-   completes.  Named blks carry a dmr from a cert, a votor repair event
-   or a child's block header, and are repaired by that id.  When the
-   eager blk completes with the dmr of a named blk, they are the same
-   block and are merged.
+   fd_repair tracks the finalized root and all in-flight and completed
+   blocks in the slot window above it.  Blocks are linked into a fork
+   tree so the repair tile can schedule missing ancestors before
+   descendants and deliver completed FEC sets to Replay in parent order.
 
-   Every blk but the root has a parent (the blk its block header names
-   by parent slot and dmr, known from shred 0 or a ParentAndFecCount
-   response) and children (the blks linked under it).  A blk is linked
-   under its parent once the parent is held.  A named blk creates its
-   parent if it is missing, an eager blk waits unlinked as an orphan.
+   A slot can hold one positional block discovered from Turbine shreds
+   alongside several named blocks identified by their certified block ID
+   from Votor.  Both forms coexist until their Merkle roots conflict or
+   the positional block completes with the same block ID.  When they
+   match, the two entries merge while preserving whichever stream Replay
+   already opened, so Replay never sees a slot switch identity mid-way.
 
-   fd_repair always queues a parent before its child: a blk's first FEC
-   set is queued only after its parent's last (the root counts as
-   delivered), then its complete FEC sets are queued in index order.
-   This guarantees that every fork will be delivered in-order, except
-   that our own leader blk goes to the head of the deque, and so does a
-   chain that replay asks to be delivered again from the root.  Forks
-   are treated as concurrent, and thus fd_repair only provides a partial
-   ordering such that it makes no guarantees about the delivery order of
-   FEC sets across forks, but in general this will be the order in which
-   they become ready.
+   Scheduling priority (finalized, notarized, eager) is distinct from
+   consensus finality.  Verified parents inherit scheduling priority and
+   notarization from their children so ancestors are repaired with the
+   same urgency, but finality only comes from Votor for that specific
+   slot.  If Votor finalizes a block after all of its FEC sets were
+   already delivered, the final FEC set is emitted once more marked
+   finalized.  Blocks we produce as leader skip parent gating and repair
+   scheduling and jump to the head of the delivery queue so Replay never
+   stalls waiting to freeze a leader bank. */
 
-   Forks manifest in fd_repair as a blk with more than one child, and
-   mostly occur across slots due to leader skipping.  For example, the
-   leader for slot 14 forks slot 9 when another leader already built
-   slot 10 from slot 9, so now the blk of slot 9 has two child blks ie.
-   the blk of slot 10 and the blk of slot 14.
-
-   There is a protocol violation called equivocation (also known as
-   "duplicates") that can also cause forks.  Unlike skips, equivocation
-   is not honest behavior and only happens when validators are behaving
-   maliciously or their software has a bug.  Equivocation can result in
-   two or more blks for the _same_ slot.  Moreover, there might be two
-   FEC sets with the same slot and FEC set index but different payloads.
-
-   fd_repair invalidates the slot when the shreds of the eager blk
-   conflict (multiple merkle roots for the same FEC set idx, a parent
-   slot mismatch, a bad block header, or multiple shreds marked
-   slot_complete), when a proven FEC set root disagrees with it, or when
-   replay marks it dead.  The eager blk is then no longer repaired, no
-   more of its FEC sets are queued unless it completed first, and the
-   slot is only reachable by block id. */
-
+#include "fd_repair_tile.h"
 #include "../../disco/fd_disco_base.h"
 #include "../../disco/shred/fd_fec_set.h"
+#include "../../disco/events/generated/fd_event_gen.h"
 #include "../../choreo/votor/fd_votor_base.h"
-#include "../../choreo/fd_choreo_base.h"
 #include "../../flamenco/alpenglow/fd_block_marker.h"
 
+#define FD_REPAIR_ALIGN            (128UL)
+
+#define FD_REPAIR_ROLE_EAGER       (0U)
+#define FD_REPAIR_ROLE_NOTAR       (1U)
+#define FD_REPAIR_ROLE_FINAL       (2U)
+#define FD_REPAIR_ROLE_CNT         (3U)
+
+/* Bounded headroom above `store.fec_max` for incomplete FEC sets in
+   [root+1, root+slot_max); above-root completed FECs are never evicted. */
+#define FD_REPAIR_INC_FEC_PER_SLOT (64UL)
+
+/* Max certificate signer hints (strat peer slots) kept per By-ID block. */
+#define FD_REPAIR_HINT_MAX         (8UL)
+
+/* Capacity of the block report queue and max FEC sets per report. */
+#define FD_REPAIR_REPORT_MAX       (32UL)
+#define FD_REPAIR_REPORT_FEC_MAX   FD_EVENT_BLOCK_RECEIVED_FEC_SETS_MAX
+
 struct fd_mr20 {
-  uchar uc[ 20 ];
+  uchar uc[ FD_SHRED_MERKLE_NODE_SZ ];
 };
 typedef struct fd_mr20 fd_mr20_t;
 
@@ -74,172 +66,222 @@ union fd_mr {
 };
 typedef union fd_mr fd_mr_t;
 
+typedef struct fd_repair     fd_repair_t;
 typedef struct fd_repair_blk fd_repair_blk_t;
 
 struct fd_repair_fec {
   fd_mr_t   mr;
   ulong     slot;
-  uint      fec_idx;
-  uint      next;
-  uint      prev;
-  uint      data_rcvd;     /* bit j set if repair holds data shred j, until it completes.  then the shred tile masks: bit j set if the data shred with in-type index j was received (vs recovered) */
-  uint      parity_rcvd;   /* ... if the parity shred with in-type index j was received */
-  uint      repair_rcvd;   /* ... if the data shred with in-type index j arrived by repair */
+  uint      fec_idx;      /* fec_set_idx / FD_FEC_SHRED_CNT */
+  uint      next;         /* fec_pool next when free, fec_map next when acquired */
+  uint      prev;         /* fec_map prev */
+  uint      data_rcvd;    /* in-flight data shred bits until fec_complete, then shred-tile mask */
+  uint      parity_rcvd;  /* shred-tile parity mask from first real completion */
+  uint      repair_rcvd;  /* shred-tile repair data mask from first real completion */
   uchar     fec_complete     : 1;
   uchar     data_complete    : 1;
+  uchar     slot_complete    : 1;
   uchar     is_leader        : 1;
   uchar     is_notar         : 1;
   uchar     is_update_parent : 1;
   uchar     is_block_header  : 1;
-  ushort    parent_off;    /* the same across the FEC set, valid once it completes or its UpdateParent shred arrives */
+  uchar     masks_set        : 1;
+  uchar     final_shred_src; /* FD_EVENT_BLOCK_RECEIVED_FEC_SETS_FINAL_SHRED_SOURCE_* */
+  ushort    parent_off;
+  ushort    dup_shred_cnt;
+  uint      marker_idx;   /* marker_pool idx of BlockHeader / UpdateParent payload, UINT_MAX if none */
 
-  /* block marker */
-
-  union {
-    fd_block_header_t  block_header;
-    fd_update_parent_t update_parent;
-  };
-
-  /* metrics */
-
-  long      first_ts;      /* when its first shred arrived, 0 if none yet */
-  long      cmpl_ts;       /* when it first completed, 0 if not yet */
+  long      first_ts;     /* network arrival of first shred (ns), 0 if unknown */
+  long      cmpl_ts;      /* network arrival of completing shred (ns), 0 if incomplete */
 };
 typedef struct fd_repair_fec fd_repair_fec_t;
-FD_STATIC_ASSERT( sizeof(fd_repair_fec_t)==128UL, fd_repair_fec );
+FD_STATIC_ASSERT( sizeof(fd_repair_fec_t)<=96UL, fd_repair_fec );
 
 #define POOL_NAME  fd_repair_fec_pool
 #define POOL_T     fd_repair_fec_t
 #define POOL_IDX_T uint
 #include "../../util/tmpl/fd_pool.c"
 
-#define MAP_NAME               fd_repair_fec_map
-#define MAP_ELE_T              fd_repair_fec_t
-#define MAP_IDX_T              uint
-#define MAP_KEY_T              fd_mr_t
-#define MAP_KEY                mr
-#define MAP_KEY_EQ(k0,k1)      (!memcmp((k0)->mr20.uc,(k1)->mr20.uc,sizeof(fd_mr20_t)))
-#define MAP_KEY_HASH(key,seed) fd_ulong_hash((seed)^FD_LOAD(ulong,(key)->mr20.uc))
+#define MAP_NAME                           fd_repair_fec_map
+#define MAP_ELE_T                          fd_repair_fec_t
+#define MAP_IDX_T                          uint
+#define MAP_KEY_T                          fd_mr_t
+#define MAP_KEY                            mr
+#define MAP_KEY_EQ(k0,k1)                  (!memcmp( (k0)->mr20.uc, (k1)->mr20.uc, sizeof(fd_mr20_t) ))
+#define MAP_KEY_HASH(key,seed)             fd_hash( (seed), (key)->mr20.uc, sizeof(fd_mr20_t) )
 #define MAP_OPTIMIZE_RANDOM_ACCESS_REMOVAL 1
 #include "../../util/tmpl/fd_map_chain.c"
 
+/* fd_repair_marker_t holds the block marker payload of a completed FEC
+   set with is_block_header or is_update_parent set.  Owned by exactly
+   one fd_repair_fec_t (fec->marker_idx) and released with it. */
+
+struct fd_repair_marker {
+  union {
+    fd_block_header_t  block_header;
+    fd_update_parent_t update_parent;
+  };
+  uint next;
+};
+typedef struct fd_repair_marker fd_repair_marker_t;
+
+#define POOL_NAME  fd_repair_marker_pool
+#define POOL_T     fd_repair_marker_t
+#define POOL_IDX_T uint
+#include "../../util/tmpl/fd_pool.c"
+
+struct fd_repair_blk_telemetry {
+  uchar   cancelled_reason;  /* 0 if not cancelled, else FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_* */
+  uchar   reported;          /* 1 once queued on the report queue */
+  uchar   eqvoc_shred;       /* 1 if equivocating shred or Merkle root mismatch seen */
+  long    cancelled_ts;
+  long    first_shred_ts;
+  long    last_shred_ts;
+  uint    last_cmpl_fec_idx; /* fec_set_idx (k * 32) most recently completed, UINT_MAX if none */
+  uint    turbine_shred_cnt;
+  uint    parity_shred_cnt;
+  uint    repair_shred_cnt;
+  uint    recovered_shred_cnt;
+
+  /* Outbound repair request counts & timestamps (updated by sched) */
+  uint    req_window_cnt;
+  uint    req_highest_cnt;
+  uint    req_orphan_cnt;
+  uint    req_shred_bid_cnt;
+  uint    req_parent_cnt;
+  uint    req_fec_root_cnt;
+  long    first_req_ts;      /* first specific-shred (window / ShredForBlockId) request ns */
+
+  /* Matched repair response counts & timestamps */
+  uint    shred_res_cnt;
+  uint    parent_res_cnt;
+  uint    fec_root_res_cnt;
+  long    last_shred_res_ts;
+  long    first_meta_res_ts;
+};
+typedef struct fd_repair_blk_telemetry fd_repair_blk_telemetry_t;
+
 struct fd_repair_blk {
   ulong     slot;
-  fd_mr32_t dmr;
+  fd_mr32_t dmr;          /* valid iff has_dmr == 1 */
+  uint      gen;          /* monotonic non-zero generation bumped on acquire/release */
+  uchar     role;         /* FD_REPAIR_ROLE_* scheduling priority (monotonic) */
 
-  /* blk_map */
+  uchar     is_by_id           : 1; /* 0=Turbine ({slot,0}), 1=By-ID ({slot,dmr}), drives out_fec->is_known */
+  uchar     has_dmr            : 1; /* 1 iff dmr is known (always 1 for is_by_id, set on eager completion) */
+  uchar     votor_repaired     : 1; /* 1 for repaired By-ID stream, 0 for Turbine/leader */
+  uchar     is_leader          : 1; /* own-leader fast path, bypasses parent gating and repair */
+  uchar     is_notarized       : 1; /* notarized or verified parent of notarized/finalized block */
+  uchar     is_finalized       : 1; /* explicit Votor per-slot finality ONLY, never inherited */
+  uchar     final_delivered    : 1; /* 1 once slot_complete FEC emitted with is_finalized == 1 */
+  uchar     eager              : 1; /* 1 while positional repair is active on !is_by_id block */
 
-  ulong prev;
-  ulong next;
+  uchar     in_orphan_map      : 1;
+  uchar     in_treap           : 1;
+  uchar     in_deliver_q       : 1;
+  uchar     delivered_any      : 1;
+  uchar     delivered_all      : 1;
+  uchar     leader_first_deliv : 1;
+  uchar     rserve_sent        : 1;
+  uchar     hard_dead          : 1; /* consensus-invalid By-ID block, never repaired or delivered */
 
-  /* blk_orphan_map */
+  uchar     dead               : 1; /* Replay SLOT_DEAD rejected, never repaired or further delivered */
+  uchar     hdr_known          : 1; /* FEC 0 BlockHeader parsed into hdr_parent_{slot,dmr} */
+  uchar     reconsuming        : 1; /* part of active MISSING_FEC ancestry chain */
+  uchar     meta_req           : 1; /* sched: PARENT_AND_FEC_SET_COUNT timer enqueued */
+  uchar     highest_req        : 1; /* sched: HIGHEST_WINDOW_INDEX timer enqueued */
+  uchar     orphan_req         : 1; /* sched: ORPHAN timer enqueued */
+  uchar     is_catchup         : 1; /* created by fd_repair_slot_catchup, cleared on first Turbine shred */
 
-  ulong orphan_prev;
-  ulong orphan_next;
+  /* Pool & map links (UINT_MAX = null) */
+  uint      pool_next;
+  uint      prev;
+  uint      next;
+  uint      orphan_prev;
+  uint      orphan_next;
 
-  /* {eager, notar, final}_treap */
-
+  /* Discovery treap links (shared across disjoint role treaps) */
   struct {
-    ulong parent;
-    ulong left;
-    ulong right;
-    ulong prio;  /* seeded once at pool creation */
+    uint    parent;
+    uint    left;
+    uint    right;
+    uint    prio;
   } treap;
 
-  /* blks form a left-child, right-sibling tree at root. */
+  /* LCRS fork tree links rooted at self->root_blk (UINT_MAX = null) */
+  uint      parent;
+  uint      child;
+  uint      sibling;
 
-  ulong parent;    /* blk_pool idx of the parent blk, null if not linked */
-  ulong child;     /* blk_pool idx of the first child */
-  ulong sibling;   /* blk_pool idx of the next child of the same parent */
+  /* Intrusive block-level delivery queue links */
+  uint      deliver_prev;
+  uint      deliver_next;
 
-  uint cmpl_fec_cnt; /* FEC set count of the slot, 0 if not yet known */
-  uint rcvd_fec_cnt; /* one past the highest FEC set received, there can be gaps below */
-  uint buff_fec_cnt; /* FEC sets [0,buff_fec_cnt) are complete */
-  uint cons_fec_cnt; /* FEC sets [init_fec_cnt,cons_fec_cnt) are consumed by replay, init_fec_cnt until the parent is consumed in full */
-  uint wait_fec_cnt; /* FEC sets [0,wait_fec_cnt) are complete or have a repair req waiting, kept by the tile */
-  uint init_fec_cnt; /* FEC set of its UpdateParent, replay starts there, 0 if none */
+  /* FEC progress & FLH state (FEC indices are 0..fec_blk_max-1) */
+  uint      cmpl_fec_cnt;      /* total FEC sets in block, 0 if unknown */
+  uint      rcvd_fec_cnt;      /* one past highest FEC index seen on positional path */
+  uint      buff_fec_cnt;      /* FEC sets [0, buff_fec_cnt) are complete */
+  uint      cons_fec_cnt;      /* FEC sets [init_fec_cnt, cons_fec_cnt) delivered */
+  uint      wait_fec_cnt;      /* sched discovery cursor, reset on role upgrade */
+  uint      init_fec_cnt;      /* UpdateParent FEC index (0 if none) */
+  uint      completed_fec_cnt; /* count of completed FECs attached in fecs[] */
+  uint      dead_fec_idx;      /* UINT_MAX unless prefix SLOT_DEAD awaits UpdateParent rescue */
 
-  ulong     parent_slot;      /* the parent slot, potentially changed during the block by UpdateParent */
-  fd_mr32_t parent_dmr;       /* the parent dmr */
-  ushort    parent_off;       /* parent_off of its data shreds, 0 until one is seen, every FEC set must repeat it */
+  ulong     parent_slot;       /* ULONG_MAX until known */
+  fd_mr32_t parent_dmr;
+  ulong     hdr_parent_slot;   /* ULONG_MAX until shred 0 BlockHeader parsed */
+  fd_mr32_t hdr_parent_dmr;
+  ushort    parent_off;        /* 0 until first data shred observed */
 
-  /* repair, the treap is the blk's role in its slot_meta */
+  /* Per-FEC arrays in workspace memory (4-byte fec_pool indices, UINT_MAX = null) */
+  uint *    fecs;              /* fec_blk_max entries */
+  ulong *   root_req_bmap;     /* sched 1-to-1 FEC_SET_ROOT timer bits, cleared on role upgrade */
+  ulong *   shred_req_bmap;    /* sched 1-to-1 WINDOW_INDEX[_FOR_BLOCK_ID] bits, cleared on role upgrade */
 
-  uchar eager        : 1; /* the slot's eager blk, and may be repaired by position */
-  uchar meta_req     : 1; /* tile: a META req was made */
-  uchar highest_req  : 1; /* tile: a HIGHEST req was made */
-  uchar orphan_req   : 1; /* tile: an ORPHAN req was made */
-  uchar hard_dead    : 1; /* a notar blk agave rejects, eg. for a bad UpdateParent, never repaired or consumed, unlike an invalidated slot nothing revives it */
-  uchar prefix_dead  : 1; /* the eager blk of a window-start slot died in replay before any UpdateParent: not further consumed until an UpdateParent revives it, invalidated if it completes without one */
+  long      eager_ts;          /* timestamp of latest positional range growth */
 
-  ulong * fecs; /* fec_pool idx of each FEC set, null if none, fec_blk_max of them */
+  /* Certificate signer hints (strat peer slots), valid while hint_epoch
+     matches fd_repair_strat_epoch_gen.  Set by fd_repair_blk_set_hints. */
+  ulong     hint_epoch;
+  uint      hint_peers[ FD_REPAIR_HINT_MAX ];
+  uchar     hint_cnt;
 
-  long eager_ts; /* eager_ts + eager_delta signals when to start eagerly repairing */
-
-  struct {
-    uchar cancelled_reason;     /* FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_*, 0 if never cancelled */
-    uchar reported;             /* given to the report callback, at completion or when freed */
-    long  cancelled_ts;         /* when cancelled_reason was first set, 0 if never cancelled */
-    uint  last_cmpl_fec_idx;    /* fec_set_idx of the FEC set that most recently completed, UINT_MAX if none */
-    long  last_shred_ts;        /* when the blk became contiguous through a FEC set completion, 0 if it has not */
-    uint  turbine_shred_cnt;    /* turbine data and coding shreds of its FEC sets, as counted by the shred tile */
-    uint  repair_shred_cnt;     /* repair shreds of its FEC sets, as counted by the shred tile */
-    uint  recovered_shred_cnt;  /* shreds of its FEC sets recovered from coding shreds */
-
-    /* tile: sent requests, by FD_REPAIR_SERDE_TAG_*, a FEC set req counts once per shred asked for */
-
-    uint  req_window_cnt;
-    uint  req_highest_cnt;
-    uint  req_orphan_cnt;
-    uint  req_shred_bid_cnt;
-    uint  req_parent_cnt;
-    uint  req_fec_root_cnt;
-    long  first_req_ts;         /* tile: when the first req of any kind was sent, 0 if none */
-
-    /* tile: verified responses to its pending requests */
-
-    uint  shred_res_cnt;        /* repair shreds matched to a pending window or ShredForBlockId req */
-    uint  parent_res_cnt;       /* ParentAndFecCount responses */
-    uint  fec_root_res_cnt;     /* FecRoot responses */
-    long  last_shred_res_ts;    /* when the last matched repair shred arrived, 0 if none */
-    long  first_meta_res_ts;    /* when the first ParentAndFecCount or FecRoot response arrived, 0 if none */
-  } telemetry;
+  fd_repair_blk_telemetry_t telemetry;
 };
-typedef struct fd_repair_blk fd_repair_blk_t;
-
-/* blk_map is keyed by slot and holds every blk of a slot. */
 
 #define POOL_NAME  fd_repair_blk_pool
 #define POOL_T     fd_repair_blk_t
 #define POOL_IDX_T uint
+#define POOL_NEXT  pool_next
 #include "../../util/tmpl/fd_pool.c"
 
-#define MAP_NAME  fd_repair_blk_map
-#define MAP_ELE_T fd_repair_blk_t
-#define MAP_KEY   slot
-#define MAP_MULTI 1
+#define MAP_NAME                           fd_repair_blk_map
+#define MAP_ELE_T                          fd_repair_blk_t
+#define MAP_IDX_T                          uint
+#define MAP_KEY                            slot
+#define MAP_MULTI                          1
 #define MAP_OPTIMIZE_RANDOM_ACCESS_REMOVAL 1
 #include "../../util/tmpl/fd_map_chain.c"
 
-/* every unlinked blk but the root waits in the orphan map, keyed by
-   the dmr of the parent it names, null until it names one. */
-
-#define MAP_NAME               fd_repair_blk_orphan_map
-#define MAP_ELE_T              fd_repair_blk_t
-#define MAP_KEY_T              fd_mr32_t
-#define MAP_KEY                parent_dmr
-#define MAP_NEXT               orphan_next
-#define MAP_PREV               orphan_prev
-#define MAP_KEY_EQ(k0,k1)      (!memcmp((k0),(k1),sizeof(fd_mr32_t)))
-#define MAP_KEY_HASH(key,seed) fd_ulong_hash((seed)^FD_LOAD(ulong,(key)->uc))
-#define MAP_MULTI              1
+#define MAP_NAME                           fd_repair_blk_orphan_map
+#define MAP_ELE_T                          fd_repair_blk_t
+#define MAP_IDX_T                          uint
+#define MAP_KEY_T                          fd_mr32_t
+#define MAP_KEY                            parent_dmr
+#define MAP_NEXT                           orphan_next
+#define MAP_PREV                           orphan_prev
+#define MAP_KEY_EQ(k0,k1)                  (!memcmp( (k0), (k1), sizeof(fd_mr32_t) ))
+#define MAP_KEY_HASH(key,seed)             fd_hash( (seed), (key)->uc, sizeof(fd_mr32_t) )
+#define MAP_MULTI                          1
 #define MAP_OPTIMIZE_RANDOM_ACCESS_REMOVAL 1
 #include "../../util/tmpl/fd_map_chain.c"
 
 #define TREAP_NAME      fd_repair_treap
 #define TREAP_T         fd_repair_blk_t
 #define TREAP_QUERY_T   fd_repair_blk_t const *
-#define TREAP_CMP(q,e)  ((int)((q)->slot>(e)->slot || ((q)->slot==(e)->slot && (q)>(e))) - (int)((q)->slot<(e)->slot || ((q)->slot==(e)->slot && (q)<(e))))
+#define TREAP_IDX_T     uint
+#define TREAP_CMP(q,e)  ((int)((q)->slot>(e)->slot || ((q)->slot==(e)->slot && (q)>(e))) - \
+                         (int)((q)->slot<(e)->slot || ((q)->slot==(e)->slot && (q)<(e))))
 #define TREAP_LT(e0,e1) ((e0)->slot<(e1)->slot || ((e0)->slot==(e1)->slot && (e0)<(e1)))
 #define TREAP_PARENT    treap.parent
 #define TREAP_LEFT      treap.left
@@ -247,67 +289,109 @@ typedef struct fd_repair_blk fd_repair_blk_t;
 #define TREAP_PRIO      treap.prio
 #include "../../util/tmpl/fd_treap.c"
 
-/* slot_meta is a circular buffer. */
+#define DLIST_NAME  fd_repair_deliver_dlist
+#define DLIST_ELE_T fd_repair_blk_t
+#define DLIST_IDX_T uint
+#define DLIST_PREV  deliver_prev
+#define DLIST_NEXT  deliver_next
+#include "../../util/tmpl/fd_dlist.c"
 
 struct __attribute__((aligned(32UL))) fd_repair_slot_meta {
-  ulong slot;            /* ULONG_MAX if none */
-  uint  eager_blk_idx;   /* blk_pool idx of the eager blk, null if none */
-  uint  notar_blk_idx;   /* blk_pool idx of the first notar or stronger blk, null if none */
-  uint  final_blk_idx;   /* blk_pool idx of the finalized blk, null if none */
-  uchar invalidated : 1; /* leader misbehaved: equivocated, conflicting parents, bad block header, etc. */
-  uchar skipped     : 1; /* the slot is finalized as skipped */
-  uchar leader      : 1; /* we are the slot's leader */
+  ulong slot;            /* ULONG_MAX if uninitialized */
+  uint  eager_blk_idx;   /* blk_pool idx of positional Turbine/eager block, UINT_MAX if none */
+  uint  final_blk_idx;   /* blk_pool idx of Votor-finalized block, UINT_MAX if none */
+  uchar invalidated : 1; /* positional Turbine path cancelled on this slot */
+  uchar skipped     : 1; /* finalized as IMPLICITLY_SKIPPED */
+  uchar leader      : 1; /* validator is leader for this slot */
 };
 typedef struct fd_repair_slot_meta fd_repair_slot_meta_t;
 FD_STATIC_ASSERT( sizeof(fd_repair_slot_meta_t)==32UL, fd_repair_slot_meta );
 
-struct fd_repair_deque {
-  uint blk_idx;
-  uint fec_idx;
+/* fd_repair_report_t is a self-contained snapshot of a block taken when
+   it completes or is pruned (whichever comes first, once per block).
+   It holds no references into fd_repair state. */
+
+struct fd_repair_report_fec {
+  fd_mr32_t mr;              /* valid iff fec_complete */
+  uint      fec_set_idx;
+  uint      data_rcvd;
+  uint      parity_rcvd;
+  uint      repair_rcvd;
+  ushort    dup_shred_cnt;
+  uchar     final_shred_src;
+  uchar     fec_complete;
+  long      first_ts;
+  long      cmpl_ts;
 };
-typedef struct fd_repair_deque fd_repair_deque_t;
+typedef struct fd_repair_report_fec fd_repair_report_fec_t;
 
-#define DEQUE_NAME fd_repair_deque
-#define DEQUE_T    fd_repair_deque_t
-#include "../../util/tmpl/fd_deque_dynamic.c"
-
-typedef void (* fd_repair_report_fn_t)( void * ctx, struct fd_repair_blk const * blk );
+struct fd_repair_report {
+  ulong                     slot;
+  fd_mr32_t                 dmr;         /* valid iff has_dmr */
+  ulong                     parent_slot; /* ULONG_MAX if unknown */
+  fd_mr32_t                 parent_dmr;
+  uint                      cmpl_fec_cnt;
+  uchar                     has_dmr;
+  uchar                     is_leader;
+  uchar                     is_notarized;
+  fd_repair_blk_telemetry_t telemetry;
+  ulong                     fec_cnt;     /* in [0, FD_REPAIR_REPORT_FEC_MAX] */
+  fd_repair_report_fec_t    fecs[ FD_REPAIR_REPORT_FEC_MAX ];
+};
+typedef struct fd_repair_report fd_repair_report_t;
 
 struct fd_repair {
-  ulong             root;
-  fd_repair_blk_t * root_blk;     /* the root's blk, NULL if not held */
-  ulong             catchup_slot;
-  int               reconsume;    /* replay sent a MISSING_FEC: the next FEC pushed onto reasm_deque goes with its ancestry from the root */
-  ulong             slot_max;
-  ulong             fec_blk_max;  /* FEC sets per blk */
+  ulong                        root;                      /* ULONG_MAX before fd_repair_init */
+  fd_mr32_t                    root_dmr;
+  fd_repair_blk_t *            root_blk;                  /* held root block, or NULL if unheld */
+  ulong                        snap_slot;
+  int                          snap_has_block_id;
+  ulong                        catchup_slot;
+  ulong                        highest_fec_complete_slot; /* network FEC completions only */
+  int                          reconsume;                 /* REPLAY_SIG_MISSING_FEC pending */
 
-  fd_repair_slot_meta_t *      slot_meta;   /* indexed by slot % slot_max */
+  ulong                        slot_max;
+  ulong                        blk_max;
+  ulong                        fec_max;                   /* total fec_pool capacity */
+  ulong                        fec_blk_max;               /* max FEC sets per block */
+  ulong                        fec_bmap_words;            /* (fec_blk_max + 63) / 64 */
+
+  fd_repair_slot_meta_t *      slot_meta;                 /* circular buffer indexed by slot % slot_max */
   fd_repair_blk_t *            blk_pool;
   fd_repair_blk_map_t *        blk_map;
   fd_repair_blk_orphan_map_t * orphan_map;
   fd_repair_fec_t *            fec_pool;
   fd_repair_fec_map_t *        fec_map;
-  fd_repair_deque_t *          reasm_deque;
-  fd_repair_treap_t *          eager_treap;
-  fd_repair_treap_t *          notar_treap;
-  fd_repair_treap_t *          final_treap;
+  fd_repair_deliver_dlist_t *  deliver_q;
+  fd_repair_marker_t *         marker_pool;
+  fd_repair_treap_t *          treaps[ FD_REPAIR_ROLE_CNT ];
 
-  struct {
-    fd_repair_report_fn_t report; /* called once per blk, when it completes or when it is freed incomplete, NULL disables */
-    void *                ctx;
-  } telemetry;
+  /* Block report ring (FD_REPAIR_REPORT_MAX entries, oldest dropped on
+     overflow), drained by fd_repair_report_pop. */
+  fd_repair_report_t *         report_q;
+  ulong                        report_head;
+  ulong                        report_cnt;
+  ulong                        report_drop_cnt;
 };
-typedef struct fd_repair fd_repair_t;
 
 FD_PROTOTYPES_BEGIN
 
+/* fd_repair_align returns the alignment requirement in bytes for
+   fd_repair_t. */
+
 FD_FN_CONST ulong
 fd_repair_align( void );
+
+/* fd_repair_footprint returns the memory footprint in bytes for an
+   fd_repair_t, or 0 if parameters are invalid. */
 
 FD_FN_CONST ulong
 fd_repair_footprint( ulong slot_max,
                      ulong fec_max,
                      ulong fec_blk_max );
+
+/* fd_repair_new formats shmem as an fd_repair_t instance and returns
+   shmem, or NULL on invalid arguments. */
 
 void *
 fd_repair_new( void * shmem,
@@ -316,48 +400,193 @@ fd_repair_new( void * shmem,
                ulong  fec_blk_max,
                ulong  seed );
 
+/* fd_repair_join joins the caller to an fd_repair_t formatted in
+   shrepair, returning a local handle or NULL. */
+
 fd_repair_t *
 fd_repair_join( void * shrepair );
+
+/* fd_repair_leave detaches the caller's local handle from self and
+   returns the underlying shmem pointer. */
 
 void *
 fd_repair_leave( fd_repair_t const * self );
 
+/* fd_repair_delete unformats shrepair and returns the underlying memory
+   region, or NULL on invalid arguments. */
+
 void *
 fd_repair_delete( void * shrepair );
 
+/* fd_repair_init initializes root state on snapshot or genesis boot;
+   snap_has_block_id==0 enables legacy root-slot wildcard matching. */
+
 void
-fd_repair_init( fd_repair_t *          self,
-                ulong                  root,
-                fd_mr32_t const *      root_blk_mr,
-                fd_repair_report_fn_t  report,
-                void *                 report_ctx );
+fd_repair_init( fd_repair_t *     self,
+                ulong             root,
+                fd_mr32_t const * root_blk_mr,
+                int               snap_has_block_id );
+
+/* fd_repair_fini resets all live fork-tree, FEC, treap, delivery, and
+   report state. */
 
 void
 fd_repair_fini( fd_repair_t * self );
 
-/* replay_slot   REPLAY_SIG_SLOT_DEAD
+/* Pure, non-mutating queries. */
 
-   replay rejected the blk.  If it was the eager blk the slot is
-   invalidated so turbine can't rebuild it.  We do not prune the blk. If
-   this blk gets finalized, we want to keep the block data so that if it
-   gets re-delivered, we can notify replay that it is a finalized block
-   so replay can detect a hard fork.
+/* fd_repair_slot_meta_query returns per-slot metadata if slot is in
+   the live window, else NULL. */
 
-   A zero blk_mr names replay's incomplete turbine copy, the slot's
-   eager blk, even if repair has completed it (and computed its dmr)
-   before the death arrives.
+FD_FN_PURE fd_repair_slot_meta_t const *
+fd_repair_slot_meta_query( fd_repair_t const * self,
+                           ulong               slot );
 
-   latest_fec_idx is the highest fec_set_idx the dead bank held, not
-   necessarily the one that failed.  UINT_MAX means the death is final
-   (alpenglow_fast_leader_handover is not active on the dead bank), so
-   the blk is never exempted as an optimistic prefix.
+/* fd_repair_blk_query looks up a block by (slot, blk_mr), falling back
+   to the eager block when blk_mr is zero. */
 
-   The eager blk of a window-start slot that dies before any
-   UpdateParent may be an optimistic prefix, revived by an UpdateParent
-   later in the block.  It is held (prefix_dead): nothing more of it is
-   consumed.  An UpdateParent releases it from there.  If it is
-   complete, or completes, without one, no UpdateParent can come and the
-   slot is invalidated as for any other death. */
+FD_FN_PURE fd_repair_blk_t *
+fd_repair_blk_query( fd_repair_t *     self,
+                     ulong             slot,
+                     fd_mr32_t const * blk_mr );
+
+/* fd_repair_blk_query_eager returns the positional Turbine/eager block
+   for slot, or NULL. */
+
+FD_FN_PURE fd_repair_blk_t *
+fd_repair_blk_query_eager( fd_repair_t * self,
+                           ulong         slot );
+
+/* fd_repair_fec_query looks up an FEC entry by Merkle root matching
+   slot and fec_set_idx, or NULL. */
+
+FD_FN_PURE fd_repair_fec_t *
+fd_repair_fec_query( fd_repair_t *   self,
+                     ulong           slot,
+                     uint            fec_set_idx,
+                     fd_mr_t const * fec_mr );
+
+/* fd_repair_blk_needs_repair returns 1 if blk still has missing
+   metadata or FEC sets to repair, else 0. */
+
+FD_FN_PURE int
+fd_repair_blk_needs_repair( fd_repair_t const *     self,
+                            fd_repair_blk_t const * blk );
+
+/* fd_repair_treap_pending_cnt returns the total number of blocks
+   queued across all discovery role treaps. */
+
+FD_FN_PURE ulong
+fd_repair_treap_pending_cnt( fd_repair_t const * self );
+
+/* fd_repair_has_deliverable returns 1 if the delivery queue contains
+   at least one deliverable block, else 0. */
+
+FD_FN_PURE int
+fd_repair_has_deliverable( fd_repair_t const * self );
+
+/* Per-FEC scheduler timer bitmap helpers (fec_idx in [0, fec_blk_max)). */
+
+/* fd_repair_blk_root_req_test returns 1 if fec_idx has a root timer. */
+
+FD_FN_PURE static inline int
+fd_repair_blk_root_req_test( fd_repair_blk_t const * blk,
+                             uint                    fec_idx ) {
+  return (int)((blk->root_req_bmap[ fec_idx >> 6 ] >> (fec_idx & 63U)) & 1UL);
+}
+
+/* fd_repair_blk_root_req_set marks fec_idx as having a root timer. */
+
+static inline void
+fd_repair_blk_root_req_set( fd_repair_blk_t * blk,
+                            uint              fec_idx ) {
+  blk->root_req_bmap[ fec_idx >> 6 ] |= (1UL << (fec_idx & 63U));
+}
+
+/* fd_repair_blk_root_req_clear clears the root timer bit for fec_idx. */
+
+static inline void
+fd_repair_blk_root_req_clear( fd_repair_blk_t * blk,
+                              uint              fec_idx ) {
+  blk->root_req_bmap[ fec_idx >> 6 ] &= ~(1UL << (fec_idx & 63U));
+}
+
+/* fd_repair_blk_shred_req_test returns 1 if fec_idx has a shred timer. */
+
+FD_FN_PURE static inline int
+fd_repair_blk_shred_req_test( fd_repair_blk_t const * blk,
+                              uint                    fec_idx ) {
+  return (int)((blk->shred_req_bmap[ fec_idx >> 6 ] >> (fec_idx & 63U)) & 1UL);
+}
+
+/* fd_repair_blk_shred_req_set marks fec_idx as having a shred timer. */
+
+static inline void
+fd_repair_blk_shred_req_set( fd_repair_blk_t * blk,
+                             uint              fec_idx ) {
+  blk->shred_req_bmap[ fec_idx >> 6 ] |= (1UL << (fec_idx & 63U));
+}
+
+/* fd_repair_blk_shred_req_clear clears fec_idx's shred timer bit. */
+
+static inline void
+fd_repair_blk_shred_req_clear( fd_repair_blk_t * blk,
+                               uint              fec_idx ) {
+  blk->shred_req_bmap[ fec_idx >> 6 ] &= ~(1UL << (fec_idx & 63U));
+}
+
+/* fd_repair_blk_set_hints records up to FD_REPAIR_HINT_MAX strat peer
+   slots known to hold blk (e.g. certificate signers), tagged with the
+   strat epoch generation they were resolved under.  Replaces any
+   previous hints.  Extra peers beyond the cap are ignored. */
+
+static inline void
+fd_repair_blk_set_hints( fd_repair_blk_t * blk,
+                         ulong             epoch,
+                         uint const *      peers,
+                         ulong             cnt ) {
+  cnt = fd_ulong_min( cnt, FD_REPAIR_HINT_MAX );
+  blk->hint_epoch = epoch;
+  blk->hint_cnt   = (uchar)cnt;
+  for( ulong i=0UL; i<cnt; i++ ) blk->hint_peers[ i ] = peers[ i ];
+}
+
+/* Discovery treap queue / pop operations for fd_repair_sched. */
+
+/* fd_repair_blk_treap_insert queues blk into its role discovery treap
+   if repairable and returns 1 if inserted, else 0. */
+
+int
+fd_repair_blk_treap_insert( fd_repair_t *     self,
+                            fd_repair_blk_t * blk );
+
+/* fd_repair_blk_treap_pop pops the lowest-slot block from the
+   discovery treap for role, or NULL. */
+
+fd_repair_blk_t *
+fd_repair_blk_treap_pop( fd_repair_t * self,
+                         uint          role );
+
+/* Replay, Votor, Shred & Network metadata state transitions.
+   All entry points enforce strict [root+1, root+slot_max) window bounds
+   and gracefully ignore out-of-window or invalid inputs. */
+
+/* fd_repair_root_advanced advances the finalized root and prunes slots
+   and off-chain forks below it. */
+
+void
+fd_repair_root_advanced( fd_repair_t *     self,
+                         ulong             slot,
+                         fd_mr32_t const * blk_mr );
+
+/* fd_repair_missing_fec marks the next deliverable ancestry for
+   re-delivery after Replay MISSING_FEC. */
+
+void
+fd_repair_missing_fec( fd_repair_t * self );
+
+/* fd_repair_blk_dead marks a Replay-rejected block dead and halts
+   further repair and delivery. */
 
 void
 fd_repair_blk_dead( fd_repair_t *     self,
@@ -365,11 +594,8 @@ fd_repair_blk_dead( fd_repair_t *     self,
                     fd_mr32_t const * blk_mr,
                     uint              latest_fec_idx );
 
-/* votor_out     FD_VOTOR_SIG_CERTED FINAL, FAST_FINAL
-   votor_out     FD_VOTOR_SIG_QUORUM IMPLICITLY_FINALIZED
-
-   frees the slot's competing blks, creates the blk if we don't have it
-   yet. */
+/* fd_repair_blk_finalized records Votor finality for (slot, blk_mr),
+   upgrading priority and re-emitting if needed. */
 
 fd_repair_blk_t *
 fd_repair_blk_finalized( fd_repair_t *     self,
@@ -377,22 +603,16 @@ fd_repair_blk_finalized( fd_repair_t *     self,
                          fd_mr32_t const * blk_mr,
                          long              ts );
 
-/* votor_out     FD_VOTOR_SIG_CERTED NOTAR
-   votor_out     FD_VOTOR_SIG_REPAIR
-
-   creates a blk to repair by blk id, NULL if we have it or the slot is
-   settled. */
+/* fd_repair_blk_notarized records Votor notarization for
+   (slot, blk_mr) and propagates priority to ancestors. */
 
 fd_repair_blk_t *
 fd_repair_blk_notarized( fd_repair_t *     self,
                          ulong             slot,
                          fd_mr32_t const * blk_mr );
 
-/* net_repair    ParentAndFecSetCount response
-
-   after its proof verifies against the blk id.  the FEC set count is now
-   trusted, creates the parent blk if we don't have it.  counts the
-   response, arriving at ts, in the blk's telemetry. */
+/* fd_repair_blk_parented links a By-ID block to its verified parent
+   and FEC set count from metadata repair. */
 
 fd_repair_blk_t *
 fd_repair_blk_parented( fd_repair_t *     self,
@@ -403,64 +623,8 @@ fd_repair_blk_parented( fd_repair_t *     self,
                         uint              fec_set_cnt,
                         long              ts );
 
-/* votor_out     FD_VOTOR_SIG_CERTED
-   votor_out     FD_VOTOR_SIG_REPAIR
-
-   before the cert is handled.  seeds an empty eager blk for every slot
-   up to the cert as if turbine showed its first shred, assumes no
-   skips, skipped slots are pruned by finality later. */
-
-void
-fd_repair_slot_catchup( fd_repair_t * self,
-                        ulong         slot );
-
-/* shred_out     SHRED_SIG_FEC_COMPLETE
-   shred_out     SHRED_SIG_FEC_COMPLETE_LEADER
-   shred_out     SHRED_SIG_FEC_COMPLETE_AGAIN
-
-   the shred tile already inserted the FEC set into the store.  computes
-   the eager blk's dmr once it has every FEC set, our leader FECs go to
-   the head of the reasm deque.  {turbine,repair,recovered}_cnt
-   are the FEC set's shred counts from the shred tile, added to the
-   telemetry of each blk holding the FEC set on its first completion.
-   {data,parity,repair}_rcvd are its received-shred masks from the
-   shred tile, kept on the FEC set from its first completion.
-   block_header and _update_parent are the FEC set's block marker, a
-   header or an UpdateParent, NULL if none, so it is known before any of
-   the FEC set is consumed, even if repair never saw the shred holding
-   it. */
-
-fd_repair_fec_t *
-fd_repair_fec_complete( fd_repair_t *              self,
-                        fd_shred_t const *         last_shred,
-                        fd_mr32_t const *          fec_mr,
-                        fd_block_header_t const *  block_header,
-                        fd_update_parent_t const * _update_parent,
-                        int                        is_leader,
-                        uint                       turbine_cnt,
-                        uint                       repair_cnt,
-                        uint                       recovered_cnt,
-                        uint                       data_rcvd,
-                        uint                       parity_rcvd,
-                        uint                       repair_rcvd,
-                        long                       ts );
-
-/* shred_out     SHRED_SIG_FEC_EVICTED
-
-   the resolver dropped an incomplete FEC set, so ask for every shred
-   again. */
-
-void
-fd_repair_fec_evicted( fd_repair_t *     self,
-                       ulong             slot,
-                       uint              fec_set_idx,
-                       fd_mr_t const *   fec_mr );
-
-/* net_repair    FecSetRoot response
-
-   after its proof verifies against the blk id.  fec_mr is the proven
-   20-byte prefix, the FEC set's shreds can be asked for by blk id now.
-   counts the response, arriving at ts, in the blk's telemetry. */
+/* fd_repair_fec_notarized attaches a verified FEC Merkle root to a
+   By-ID block and cancels conflicting eager state. */
 
 fd_repair_fec_t *
 fd_repair_fec_notarized( fd_repair_t *     self,
@@ -470,33 +634,45 @@ fd_repair_fec_notarized( fd_repair_t *     self,
                          fd_mr_t const *   fec_mr,
                          long              ts );
 
-/* replay_slot   REPLAY_SIG_ROOT_ADVANCED
-
-   wait for replay's signal to advance root because of redelivery
-   nonsense.  TODO remove this. */
-
-void
-fd_repair_root_advanced( fd_repair_t *     self,
-                         ulong             slot,
-                         fd_mr32_t const * blk_mr );
-
-/* shred_out     SHRED_SIG_SRC_* data shreds
-
-   special handling for idx 0 and the last shred idx.  also called by
-   fd_repair_fec_complete. */
+/* fd_repair_shred_insert records a data shred arrival, updating
+   positional FEC bitmaps and block markers. */
 
 void
 fd_repair_shred_insert( fd_repair_t *      self,
                         fd_shred_t const * shred,
                         fd_mr32_t const *  fec_mr,
+                        int                is_duplicate,
+                        int                is_repair,
                         long               ts );
 
-/* shred_out     SHRED_SIG_RESULT_EQVOC
+/* fd_repair_fec_complete completes an FEC set from a shred-tile
+   completion message and advances delivery. */
 
-   also called internally on a bad block header or conflicting
-   parents.  the eager blk is never repaired again, the slot is only
-   reachable by blk id.  reason is the eager blk's block_received
-   cancelled_reason, ts its cancelled_time. */
+fd_repair_fec_t *
+fd_repair_fec_complete( fd_repair_t *             self,
+                        fd_fec_complete_t const * complete,
+                        int                       is_leader,
+                        int                       is_again,
+                        long                      ts );
+
+/* fd_repair_fec_evicted clears received shred bits for an evicted
+   incomplete FEC and re-queues affected blocks. */
+
+void
+fd_repair_fec_evicted( fd_repair_t *   self,
+                       ulong           slot,
+                       uint            fec_set_idx,
+                       fd_mr_t const * fec_mr );
+
+/* fd_repair_slot_catchup seeds catch-up eager blocks for unknown slots
+   in [root+1, slot) on unstaked nodes. */
+
+void
+fd_repair_slot_catchup( fd_repair_t * self,
+                        ulong         slot );
+
+/* fd_repair_slot_invalidated cancels the positional eager path on slot
+   with the given cancellation reason. */
 
 void
 fd_repair_slot_invalidated( fd_repair_t * self,
@@ -504,29 +680,44 @@ fd_repair_slot_invalidated( fd_repair_t * self,
                             int           reason,
                             long          ts );
 
-/* slot must be the root or in the window after it, slots congruent mod
-   slot_max share an entry, which is reset for slot first. */
-
-fd_repair_slot_meta_t *
-fd_repair_slot_meta( fd_repair_t * self,
-                     ulong         slot );
-
-/* votor_out     FD_VOTOR_SIG_QUORUM IMPLICITLY_SKIPPED
-
-   SKIP-FINAL, a finalized descendant declares this slot skipped.  frees
-   the slot's blks, a skip cert alone is not final. */
+/* fd_repair_slot_skipped marks slot as implicitly skipped by Votor and
+   cancels any eager block on it. */
 
 void
 fd_repair_slot_skipped( fd_repair_t * self,
                         ulong         slot );
 
-/* fd_repair_blk_treap_insert queues blk in its role's treap for the
-   tile to discover its work.  Returns 0 if already queued, or blk is an
-   eager blk that is never repaired. */
+/* fd_repair_deliver_pop pops one deliverable FEC into *out_fec (1 or
+   0), setting *opt_out_need_rserve on a block's first full delivery. */
 
 int
-fd_repair_blk_treap_insert( fd_repair_t *     self,
-                            fd_repair_blk_t * blk );
+fd_repair_deliver_pop( fd_repair_t *         self,
+                       fd_repair_out_fec_t * out_fec,
+                       fd_repair_blk_t **    opt_out_blk,
+                       int *                 opt_out_need_rserve );
+
+/* fd_repair_fill_rserve_blk serializes a completed block and its FEC
+   Merkle roots for rserve, returning bytes written or 0. */
+
+ulong
+fd_repair_fill_rserve_blk( fd_repair_t const *     self,
+                           fd_repair_blk_t const * blk,
+                           fd_repair_out_blk_t *   out_blk );
+
+/* fd_repair_compute_dmr computes the double Merkle root (block ID) of
+   a completed block, returning 0 on success. */
+
+int
+fd_repair_compute_dmr( fd_repair_t const *     self,
+                       fd_repair_blk_t const * blk,
+                       fd_mr32_t *             out_dmr );
+
+/* fd_repair_report_pop pops the oldest queued block report into *out
+   and returns 1, or 0 if empty; drain after mutating calls. */
+
+int
+fd_repair_report_pop( fd_repair_t *        self,
+                      fd_repair_report_t * out );
 
 FD_PROTOTYPES_END
 
