@@ -12,6 +12,7 @@
    other undefined behavior. */
 
 #include "fd_asan.h"
+#include "fd_cbmc.h"
 #include "fd_msan.h"
 #include "fd_tsa.h"
 
