@@ -37,10 +37,20 @@ $(call run-unit-test,test_slow_inflight)
 $(call make-unit-test,test_slow_loss,test_slow_loss,fd_waltz fd_util)
 $(call run-unit-test,test_slow_loss)
 
+# Composable QUIC primitives (TLS adapter, conn/HS primitives, zero-copy TX)
+$(call add-hdrs,fd_slow_tls.h fd_slow_conn.h fd_slow_tx.h)
+$(call add-objs,fd_slow_tls fd_slow_conn fd_slow_tx,fd_waltz)
+$(call make-unit-test,test_slow,test_slow,fd_waltz fd_tls fd_ballet fd_util)
+$(call run-unit-test,test_slow)
+$(call make-unit-test,test_slow_conformance,test_slow_conformance,fd_waltz fd_tls fd_ballet fd_util)
+$(call run-unit-test,test_slow_conformance)
+
 # Fuzz targets
 ifdef FD_HAS_HOSTED
 $(call make-fuzz-test,fuzz_slow_crypto,fuzz_slow_crypto,fd_waltz fd_ballet fd_util)
 $(call make-fuzz-test,fuzz_slow_pkt_frame,fuzz_slow_pkt_frame,fd_waltz fd_ballet fd_util)
 $(call make-fuzz-test,fuzz_slow_retry,fuzz_slow_retry,fd_waltz fd_ballet fd_util)
 $(call make-fuzz-test,fuzz_slow_inflight_wheel,fuzz_slow_inflight_wheel,fd_waltz fd_util)
+$(call make-fuzz-test,fuzz_slow_wire,fuzz_slow_wire,fd_waltz fd_tls fd_ballet fd_util)
+$(call make-fuzz-test,fuzz_slow_actor,fuzz_slow_actor,fd_waltz fd_tls fd_ballet fd_util)
 endif
