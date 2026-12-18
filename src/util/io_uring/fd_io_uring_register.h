@@ -40,6 +40,13 @@ fd_io_uring_register_files_update( int         ring_fd,
 }
 
 static inline int
+fd_io_uring_register_probe( int                   ring_fd,
+                            fd_io_uring_probe_t * probe,
+                            uint                  op_cnt ) {
+  return fd_io_uring_register( ring_fd, FD_IORING_REGISTER_PROBE, probe, op_cnt );
+}
+
+static inline int
 fd_io_uring_register_restrictions( int                         ring_fd,
                                    fd_io_uring_restriction_t * res,
                                    uint                        res_cnt ) {

@@ -184,6 +184,7 @@ struct fd_snapsv {
   /* io_uring */
   fd_io_uring_t ring[1];
   void *        ring_shmem;
+  uint          no_futex_wait:1; /* kernel lacks IORING_OP_FUTEX_WAIT; poll on wake timeout */
 
   /* I/O buffers */
   uchar *    iobuf0;
@@ -428,7 +429,9 @@ privileged_init( fd_topo_t const *      topo,
   params->flags |= FD_IORING_SETUP_COOP_TASKRUN;
 
   if( FD_UNLIKELY( !fd_io_uring_init_shmem( ctx->ring, params, ctx->ring_shmem, sq_depth, cq_depth ) ) ) {
-    FD_LOG_ERR(( "fd_io_uring_init_shmem failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+    FD_LOG_ERR(( "fd_io_uring_init_shmem failed (%i-%s); [snapshots.server] requires a kernel with "
+                 "io_uring NO_MMAP support (Linux 6.5+), or set [snapshots.server.enabled = false]",
+                 errno, fd_io_strerror( errno ) ));
   }
 
   /* registered buffer to help with DMA */
@@ -458,12 +461,24 @@ privileged_init( fd_topo_t const *      topo,
     FD_LOG_ERR(( "io_uring_register(IORING_REGISTER_IOWQ_MAX_WORKERS) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
   }
 
+  /* IORING_OP_FUTEX_WAIT requires Linux 6.7.  Without it, snapmk
+     frags are picked up on the FD_SNAPSV_WAKE_PERIOD poll instead. */
+  uchar probe_buf[ sizeof(fd_io_uring_probe_t) + (FD_IORING_OP_FUTEX_WAIT+1)*sizeof(fd_io_uring_probe_op_t) ] __attribute__((aligned(8))) = {0};
+  fd_io_uring_probe_t * probe = fd_type_pun( probe_buf );
+  if( FD_UNLIKELY( fd_io_uring_register_probe( ctx->ring->ioring_fd, probe, FD_IORING_OP_FUTEX_WAIT+1 )<0 ) ) {
+    FD_LOG_ERR(( "io_uring_register(IORING_REGISTER_PROBE) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+  }
+  ctx->no_futex_wait = !( FD_IORING_OP_FUTEX_WAIT<probe->ops_len &&
+                          ( probe->ops[ FD_IORING_OP_FUTEX_WAIT ].flags & FD_IO_URING_OP_SUPPORTED ) );
+  if( FD_UNLIKELY( ctx->no_futex_wait ) ) {
+    FD_LOG_WARNING(( "kernel lacks IORING_OP_FUTEX_WAIT (Linux 6.7+), falling back to polling" ));
+  }
+
   fd_io_uring_restriction_t restrictions[] = {
     { .opcode = FD_IORING_RESTRICTION_SQE_OP, .sqe_op = FD_IORING_OP_ACCEPT       },
     { .opcode = FD_IORING_RESTRICTION_SQE_OP, .sqe_op = FD_IORING_OP_RECV         },
     { .opcode = FD_IORING_RESTRICTION_SQE_OP, .sqe_op = FD_IORING_OP_SEND         },
     { .opcode = FD_IORING_RESTRICTION_SQE_OP, .sqe_op = FD_IORING_OP_READ_FIXED   },
-    { .opcode = FD_IORING_RESTRICTION_SQE_OP, .sqe_op = FD_IORING_OP_FUTEX_WAIT   },
     { .opcode = FD_IORING_RESTRICTION_SQE_OP, .sqe_op = FD_IORING_OP_LINK_TIMEOUT },
     { .opcode = FD_IORING_RESTRICTION_SQE_OP, .sqe_op = FD_IORING_OP_SHUTDOWN     },
     { .opcode      = FD_IORING_RESTRICTION_REGISTER_OP, /* deregister files */
@@ -472,10 +487,12 @@ privileged_init( fd_topo_t const *      topo,
       .sqe_flags = FD_IOSQE_IO_LINK },
     { .opcode    = FD_IORING_RESTRICTION_SQE_FLAGS_REQUIRED,
       .sqe_flags = FD_IOSQE_FIXED_FILE },
+    /* must be last (dropped if unsupported) */
+    { .opcode = FD_IORING_RESTRICTION_SQE_OP, .sqe_op = FD_IORING_OP_FUTEX_WAIT   },
   };
   if( FD_UNLIKELY( fd_io_uring_register_restrictions(
         ctx->ring->ioring_fd, restrictions,
-        (uint)( sizeof(restrictions)/sizeof(restrictions[0]) ) )<0 ) ) {
+        (uint)( sizeof(restrictions)/sizeof(restrictions[0]) ) - ctx->no_futex_wait )<0 ) ) {
     FD_LOG_ERR(( "io_uring_register_restrictions failed (%i-%s)", errno, fd_io_strerror( errno ) ));
   }
 
@@ -1882,6 +1899,7 @@ futex_prep( fd_snapsv_t * ctx,
   fd_frag_meta_t const * mline = ctx->in[ in_idx ].mcache + fd_mcache_line_idx( seq_next, ctx->in[ in_idx ].depth );
   if( FD_UNLIKELY( fd_frag_meta_seq_query( mline )==seq_next ) ) return 0;
 
+  if( FD_UNLIKELY( ctx->no_futex_wait ) ) return 1;
   if( FD_LIKELY( ctx->in[ in_idx ].futex_armed ) ) return 1;
   fd_io_uring_t * ring = ctx->ring;
   fd_io_uring_sqe_t * sqe = fd_io_uring_get_sqe( ring->sq );
