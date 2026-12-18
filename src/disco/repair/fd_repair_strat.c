@@ -785,6 +785,18 @@ fd_repair_strat_pick_hint( fd_repair_strat_t * self,
   return commit_pick( self, (ulong)peer_slot, now );
 }
 
+fd_repair_strat_peer_t const *
+fd_repair_strat_pick_leader_hint( fd_repair_strat_t * self,
+                                  long                now,
+                                  uint                peer_slot,
+                                  uint *              opt_peer_slot ) {
+  if( FD_UNLIKELY( !self || (ulong)peer_slot >= self->peer_max ) ) return NULL;
+  fd_repair_strat_peer_t const * peer = &self->cur.peers[ peer_slot ];
+  if( FD_UNLIKELY( !peer_is_eligible( self, peer ) || peer->bad_proof_ban_ts > now ) ) return NULL;
+  if( opt_peer_slot ) *opt_peer_slot = peer_slot;
+  return commit_pick( self, (ulong)peer_slot, now );
+}
+
 void
 fd_repair_strat_request_done( fd_repair_strat_t * self,
                               fd_pubkey_t const * id_key,

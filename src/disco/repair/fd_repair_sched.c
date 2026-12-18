@@ -1377,20 +1377,16 @@ fd_repair_sched_drain_pings( fd_repair_sched_t * sched,
   return sent;
 }
 
-int
-fd_repair_sched_send_catchup_probe( fd_repair_sched_t *    sched,
-                                    fd_repair_strat_t *    strat,
-                                    fd_rnonce_ss_t const * rnonce_ss,
-                                    uchar                  kind,
-                                    ulong                  slot,
-                                    uint                   shred_idx,
-                                    long                   now_ns ) {
-  if( FD_UNLIKELY( kind != FD_REPAIR_TIMER_HIGHEST_WINDOW_INDEX && kind != FD_REPAIR_TIMER_ORPHAN ) ) return 0;
-  if( FD_UNLIKELY( !fd_repair_sched_has_sign_reserve( sched ) ) ) return 0;
-
-  fd_repair_strat_peer_t * peer = fd_repair_strat_pick_mode( strat, FD_REPAIR_STRAT_PICK_FIRST, now_ns, ULONG_MAX, 0UL );
-  if( !peer ) return 0;
-
+static int
+send_standalone_probe( fd_repair_sched_t *            sched,
+                       fd_repair_strat_t *            strat,
+                       fd_rnonce_ss_t const *         rnonce_ss,
+                       fd_repair_strat_peer_t const * peer,
+                       uchar                          kind,
+                       ulong                          slot,
+                       uint                           shred_idx,
+                       uchar                          attempt,
+                       long                           now_ns ) {
   uint      rnonce   = fd_rnonce_ss_compute( rnonce_ss, 0, slot, 0U, now_ns );
   ulong     ts_ms    = (now_ns > 0L) ? ((ulong)now_ns / 1000000UL) : 0UL;
   fd_hash_t zero_bid = {0};
@@ -1425,7 +1421,7 @@ fd_repair_sched_send_catchup_probe( fd_repair_sched_t *    sched,
   pend->peer_port_net = peer->port_net;
   pend->peer_slot     = (peer_slot < FD_REPAIR_STRAT_PEER_MAX) ? (ushort)peer_slot : FD_REPAIR_SCHED_PEER_NULL;
   pend->kind          = kind;
-  pend->attempt       = 0U;
+  pend->attempt       = attempt;
   pend->pick_mode     = FD_REPAIR_STRAT_PICK_FIRST;
   pend->role          = FD_REPAIR_ROLE_EAGER;
   pend->answered      = 0U;
@@ -1437,6 +1433,54 @@ fd_repair_sched_send_catchup_probe( fd_repair_sched_t *    sched,
 
   sched->metrics.request_tx[ timer_kind_to_metric_idx( kind ) ]++;
   return 1;
+}
+
+int
+fd_repair_sched_send_catchup_probe( fd_repair_sched_t *    sched,
+                                    fd_repair_strat_t *    strat,
+                                    fd_rnonce_ss_t const * rnonce_ss,
+                                    uchar                  kind,
+                                    ulong                  slot,
+                                    uint                   shred_idx,
+                                    long                   now_ns ) {
+  if( FD_UNLIKELY( kind != FD_REPAIR_TIMER_HIGHEST_WINDOW_INDEX && kind != FD_REPAIR_TIMER_ORPHAN ) ) return 0;
+  if( FD_UNLIKELY( !fd_repair_sched_has_sign_reserve( sched ) ) ) return 0;
+
+  fd_repair_strat_peer_t const * peer = fd_repair_strat_pick_mode( strat, FD_REPAIR_STRAT_PICK_FIRST, now_ns, ULONG_MAX, 0UL );
+  if( !peer ) return 0;
+
+  return send_standalone_probe( sched, strat, rnonce_ss, peer, kind, slot, shred_idx, 0U, now_ns );
+}
+
+int
+fd_repair_sched_send_silent_probe( fd_repair_sched_t *              sched,
+                                   fd_repair_strat_t *              strat,
+                                   fd_multi_epoch_leaders_t const * opt_mleaders,
+                                   fd_rnonce_ss_t const *           rnonce_ss,
+                                   ulong                            slot,
+                                   uchar                            attempt,
+                                   long                             now_ns ) {
+  if( FD_UNLIKELY( !sched || !strat || !rnonce_ss ) ) return 0;
+  if( FD_UNLIKELY( !fd_repair_sched_has_sign_reserve( sched ) ) ) return 0;
+
+  fd_repair_strat_peer_t const * peer = NULL;
+  if( opt_mleaders ) {
+    fd_pubkey_t const * leader = fd_multi_epoch_leaders_get_leader_for_slot( opt_mleaders, slot );
+    if( leader ) {
+      uint leader_slot = fd_repair_strat_find_peer( strat, leader );
+      if( leader_slot != UINT_MAX ) {
+        uint picked_slot = UINT_MAX;
+        peer = fd_repair_strat_pick_leader_hint( strat, now_ns, leader_slot, &picked_slot );
+      }
+    }
+  }
+  if( !peer ) {
+    peer = fd_repair_strat_pick_mode( strat, FD_REPAIR_STRAT_PICK_FIRST, now_ns, ULONG_MAX, 0UL );
+  }
+  if( !peer ) return 0;
+
+  return send_standalone_probe( sched, strat, rnonce_ss, peer,
+                                FD_REPAIR_TIMER_HIGHEST_WINDOW_INDEX, slot, 0U, attempt, now_ns );
 }
 
 static int
@@ -1596,8 +1640,8 @@ fire_due_gate( fd_repair_sched_t *              sched,
     return 0;
   }
 
-  /* Defer positional EAGER blocks while Turbine is still active, never catchup blocks. */
-  if( t->attempt == 0U && blk->role == FD_REPAIR_ROLE_EAGER && !blk->is_by_id && !blk->is_catchup ) {
+  /* Defer positional EAGER blocks while Turbine is still active, never catchup or repair-only blocks. */
+  if( t->attempt == 0U && blk->role == FD_REPAIR_ROLE_EAGER && !blk->is_by_id && !blk->is_catchup && blk->eager_ts > 0L ) {
     long eager_ns = slot_eager_ns( strat, opt_mleaders, blk->slot );
     long ref_ts   = 0L;
     if( t->kind == FD_REPAIR_TIMER_HIGHEST_WINDOW_INDEX && blk->eager_ts > 0L ) {
@@ -1628,7 +1672,7 @@ try_pick_leader_hint( fd_repair_strat_t *              strat,
                       fd_repair_blk_t const *          blk,
                       long                             now_ns ) {
   if( !opt_mleaders || blk->is_by_id || blk->role != FD_REPAIR_ROLE_EAGER ) return NULL;
-  if( blk->is_catchup || blk->eager_ts <= 0L ) return NULL;
+  if( blk->is_catchup || (blk->eager_ts <= 0L && !blk->rcvd_fec_cnt) ) return NULL;
 
   fd_pubkey_t const * leader = fd_multi_epoch_leaders_get_leader_for_slot( opt_mleaders, blk->slot );
   if( !leader ) return NULL;
@@ -1637,7 +1681,7 @@ try_pick_leader_hint( fd_repair_strat_t *              strat,
   if( leader_slot == UINT_MAX ) return NULL;
 
   uint picked_slot = UINT_MAX;
-  return fd_repair_strat_pick_hint( strat, now_ns, leader_slot, &picked_slot );
+  return fd_repair_strat_pick_leader_hint( strat, now_ns, leader_slot, &picked_slot );
 }
 
 static fd_repair_strat_peer_t const *

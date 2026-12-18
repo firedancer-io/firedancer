@@ -2195,7 +2195,9 @@ test_d2_leader_first_recent_loss_fallback_and_hedge( void ) {
   FD_TEST( fd_repair_sched_fire_due( e.sched, e.repair, e.strat, ml, &e.rnonce_ss, e.rng, now, 8UL ) == 0UL );
   FD_TEST( fd_repair_sched_verify( e.sched, e.repair ) == 0 );
 
-  /* Case B: Leader P2 banned -> attempt == 0 seamlessly falls back to PICK_FIRST (P0/P1). */
+  /* Case B: Leader P2 under BAN_STREAK is STILL picked on attempt == 0 (leader-hint bypasses
+     streak bans so blackout spillover never starves a leader), whereas BAD_PROOF falls back
+     cleanly to PICK_FIRST (P0/P1). */
   p2->ban_ts = now + 10000000000L;
   fd_mr32_t mr106 = hash_to_mr32( &(fd_hash_t){{ 0xA6 }} );
   make_data_shred( shred_buf, 106UL, 0U, 0U, 6U,
@@ -2206,10 +2208,30 @@ test_d2_leader_first_recent_loss_fallback_and_hedge( void ) {
   now += eager_ns;
   FD_TEST( fd_repair_sched_fire_due( e.sched, e.repair, e.strat, ml, &e.rnonce_ss, e.rng, now, 1UL ) == 31UL );
   drain_signs_and_events( &e );
-  FD_TEST( e.tx_cnt == 31UL && e.txs[ 0 ].dst_ip4 != p2->ip4 );
+  FD_TEST( e.tx_cnt == 31UL );
+  FD_TEST( e.txs[ 0 ].dst_ip4 == p2->ip4 );
   clear_captures( &e );
-  p2->ban_ts = 0L;
   fd_repair_slot_invalidated( e.repair, 106UL, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_MERKLE_ROOT_MISMATCH, now );
+  now += FD_REPAIR_STRAT_HEDGE_MAX_NS + 1000L;
+  (void)fd_repair_sched_fire_due( e.sched, e.repair, e.strat, ml, &e.rnonce_ss, e.rng, now, 8UL );
+  p2->out_cnt = 0U;
+
+  p2->bad_proof_ban_ts = now + 10000000000L;
+  fd_mr32_t mr109 = hash_to_mr32( &(fd_hash_t){{ 0xA9 }} );
+  make_data_shred( shred_buf, 109UL, 0U, 0U, 9U,
+                   (uchar)(FD_SHRED_DATA_FLAG_DATA_COMPLETE | FD_SHRED_DATA_FLAG_SLOT_COMPLETE),
+                   &rbid, 100UL, NULL, 0UL );
+  fd_repair_shred_insert( e.repair, (fd_shred_t const *)shred_buf, &mr109, 0, 0, now );
+  FD_TEST( fd_repair_sched_discover( e.sched, e.repair, e.strat, ml, now, 8UL ) == 1UL );
+  now += eager_ns;
+  FD_TEST( fd_repair_sched_fire_due( e.sched, e.repair, e.strat, ml, &e.rnonce_ss, e.rng, now, 1UL ) == 31UL );
+  drain_signs_and_events( &e );
+  FD_TEST( e.tx_cnt == 31UL );
+  FD_TEST( e.txs[ 0 ].dst_ip4 != p2->ip4 );
+  clear_captures( &e );
+  p2->ban_ts           = 0L;
+  p2->bad_proof_ban_ts = 0L;
+  fd_repair_slot_invalidated( e.repair, 109UL, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_MERKLE_ROOT_MISMATCH, now );
   now += FD_REPAIR_STRAT_HEDGE_MAX_NS + 1000L;
   (void)fd_repair_sched_fire_due( e.sched, e.repair, e.strat, ml, &e.rnonce_ss, e.rng, now, 8UL );
 
@@ -2600,6 +2622,203 @@ test_discover_skips_full_prq_in_o1( void ) {
   env_fini( &e );
 }
 
+/* 20. Silent-window probe: leader-first, PICK_FIRST fallback & UNANSWERABLE expiry */
+
+static void
+test_silent_probe_leader_first_fallback_and_unanswerable_expiry( void ) {
+  FD_LOG_NOTICE(( "test_silent_probe_leader_first_fallback_and_unanswerable_expiry" ));
+
+  test_env_t e;
+  env_init( &e, 64UL, 128UL, 8UL, 16UL, 32UL, 64UL, 2UL, 64UL );
+  add_staked_peers( &e, 1U, 3U, 9980U );
+
+  /* P0 (10ms) and P1 (15ms) are fast (bucket 0); P2 (300ms, bucket 4) is leader of [100, 300). */
+  fd_pubkey_t              pk0 = make_pubkey( 1U );
+  fd_pubkey_t              pk1 = make_pubkey( 2U );
+  fd_pubkey_t              pk2 = make_pubkey( 3U );
+  fd_repair_strat_peer_t * p0  = fd_repair_strat_query( e.strat, &pk0 );
+  fd_repair_strat_peer_t * p1  = fd_repair_strat_query( e.strat, &pk1 );
+  fd_repair_strat_peer_t * p2  = fd_repair_strat_query( e.strat, &pk2 );
+  FD_TEST( p0 != NULL );
+  FD_TEST( p1 != NULL );
+  FD_TEST( p2 != NULL );
+  measure_peer_rtt( e.strat, &pk0,  10000000L );
+  measure_peer_rtt( e.strat, &pk1,  15000000L );
+  measure_peer_rtt( e.strat, &pk2, 300000000L );
+
+  void * ml_mem = NULL;
+  fd_multi_epoch_leaders_t * ml = create_single_leader_mleaders( &ml_mem, &pk2, 0UL, 100UL, 200UL );
+
+  long now = 160000000000L;
+  FD_TEST( fd_repair_sched_send_silent_probe( e.sched, e.strat, ml, &e.rnonce_ss, 105UL, 0U, now ) == 1 );
+  drain_signs_and_events( &e );
+  FD_TEST( e.tx_cnt == 1UL );
+  FD_TEST( e.txs[ 0 ].dst_ip4 == p2->ip4 );
+  FD_TEST( e.txs[ 0 ].req_type_metric == FD_METRICS_ENUM_REPAIR_REQUEST_TYPE_V_HIGHEST_WINDOW_INDEX_IDX );
+  FD_TEST( p2->out_cnt == 1U );
+  FD_TEST( fd_repair_blk_query_eager( e.repair, 105UL ) == NULL );
+  FD_TEST( fd_repair_sched_request_in_flight( e.sched ) == 1UL );
+
+  /* Verify wire payload encodes HIGHEST_WINDOW_INDEX(105, 0). */
+  uchar const *             payload    = e.txs[ 0 ].wire;
+  ulong                     payload_sz = e.txs[ 0 ].wire_sz;
+  fd_repair_highest_shred_t hreq       = {0};
+  fd_ed25519_sig_t          hsig       = {0};
+  fd_pubkey_t               hsender    = {0};
+  fd_pubkey_t               hrecip     = {0};
+  ulong                     hts        = 0UL;
+  uint                      hnonce     = 0U;
+  FD_TEST( fd_repair_req_highest_window_index_de( payload, payload_sz, &hreq, hsig, &hsender, &hrecip, &hts, &hnonce ) == payload_sz );
+  FD_TEST( hreq.slot == 105UL );
+  FD_TEST( hreq.shred_idx == 0UL );
+  FD_TEST( fd_pubkey_eq( &hrecip, &pk2 ) );
+
+  /* Offline leader expiry: settles as UNANSWERABLE without banning or incrementing expired_cnt. */
+  clear_captures( &e );
+  now += FD_REPAIR_SCHED_PENDING_TTL_NS + 1000L;
+  FD_TEST( fd_repair_sched_expire_pending( e.sched, e.repair, e.strat, now, 8UL ) == 1UL );
+  drain_signs_and_events( &e );
+  FD_TEST( p2->out_cnt == 0U );
+  FD_TEST( p2->expired_cnt == 0U );
+  FD_TEST( p2->ban_ts == 0L );
+  FD_TEST( e.event_cnt == 1UL );
+  FD_TEST( e.events[ 0 ].outcome == FD_EVENT_REPAIR_REQUEST_OUTCOME_UNANSWERABLE );
+  FD_TEST( e.events[ 0 ].ban == FD_EVENT_REPAIR_REQUEST_BAN_NONE );
+  FD_TEST( fd_repair_blk_query_eager( e.repair, 105UL ) == NULL );
+
+  /* BAN_STREAK on leader MUST still be bypassed by silent probe (without clearing ban_ts). */
+  clear_captures( &e );
+  long streak_ban_ts = now + 10000000000L;
+  p2->ban_ts = streak_ban_ts;
+  FD_TEST( fd_repair_sched_send_silent_probe( e.sched, e.strat, ml, &e.rnonce_ss, 106UL, 0U, now ) == 1 );
+  drain_signs_and_events( &e );
+  FD_TEST( e.tx_cnt == 1UL );
+  FD_TEST( e.txs[ 0 ].dst_ip4 == p2->ip4 );
+  FD_TEST( p2->ban_ts == streak_ban_ts );
+
+  /* BAD_PROOF ban on leader MUST reject leader and fall back cleanly to PICK_FIRST (P0/P1). */
+  clear_captures( &e );
+  p2->bad_proof_ban_ts = now + 10000000000L;
+  FD_TEST( fd_repair_sched_send_silent_probe( e.sched, e.strat, ml, &e.rnonce_ss, 107UL, 1U, now ) == 1 );
+  drain_signs_and_events( &e );
+  FD_TEST( e.tx_cnt == 1UL );
+  FD_TEST( e.txs[ 0 ].dst_ip4 != p2->ip4 );
+  FD_TEST( e.txs[ 0 ].dst_ip4 == p0->ip4 || e.txs[ 0 ].dst_ip4 == p1->ip4 );
+  FD_TEST( fd_repair_sched_verify( e.sched, e.repair ) == 0 );
+
+  destroy_mleaders( ml, ml_mem );
+  env_fini( &e );
+}
+
+/* 21. Silent-probe reply: 0ms grace, no TURBINE_ACTIVE defer, leader-first & tail-chasing */
+
+static void
+test_silent_probe_reply_zero_grace_and_leader_first( void ) {
+  FD_LOG_NOTICE(( "test_silent_probe_reply_zero_grace_and_leader_first" ));
+
+  test_env_t e;
+  env_init( &e, 64UL, 128UL, 8UL, 16UL, 32UL, 64UL, 2UL, 64UL );
+  add_staked_peers( &e, 1U, 3U, 9990U );
+
+  fd_pubkey_t              pk0 = make_pubkey( 1U );
+  fd_pubkey_t              pk1 = make_pubkey( 2U );
+  fd_pubkey_t              pk2 = make_pubkey( 3U );
+  fd_repair_strat_peer_t * p0  = fd_repair_strat_query( e.strat, &pk0 );
+  fd_repair_strat_peer_t * p1  = fd_repair_strat_query( e.strat, &pk1 );
+  fd_repair_strat_peer_t * p2  = fd_repair_strat_query( e.strat, &pk2 );
+  FD_TEST( p0 != NULL );
+  FD_TEST( p1 != NULL );
+  FD_TEST( p2 != NULL );
+  measure_peer_rtt( e.strat, &pk0,  10000000L );
+  measure_peer_rtt( e.strat, &pk1,  15000000L );
+  measure_peer_rtt( e.strat, &pk2, 300000000L );
+
+  void * ml_mem = NULL;
+  fd_multi_epoch_leaders_t * ml = create_single_leader_mleaders( &ml_mem, &pk2, 0UL, 100UL, 200UL );
+
+  long      now  = 170000000000L;
+  fd_hash_t rbid = {{ 0x01 }};
+  uchar     shred_buf[ 1200 ];
+
+  /* Case A: Probe reply with SLOT_COMPLETE arrives via repair (is_repair=1) on unknown slot 105. */
+  fd_mr32_t mr105 = hash_to_mr32( &(fd_hash_t){{ 0xB5 }} );
+  make_data_shred( shred_buf, 105UL, 31U, 0U, 5U,
+                   (uchar)(FD_SHRED_DATA_FLAG_DATA_COMPLETE | FD_SHRED_DATA_FLAG_SLOT_COMPLETE),
+                   NULL, 0UL, NULL, 0UL );
+  fd_repair_shred_insert( e.repair, (fd_shred_t const *)shred_buf, &mr105, 0, 1, now );
+
+  fd_repair_blk_t * blk105 = fd_repair_blk_query_eager( e.repair, 105UL );
+  FD_TEST( blk105 != NULL );
+  FD_TEST( blk105->is_catchup == 0U );
+  FD_TEST( blk105->eager_ts == 0L );
+  FD_TEST( blk105->rcvd_fec_cnt == 1U );
+
+  /* Discover schedules immediately at due_ns == now (0ms grace). */
+  FD_TEST( fd_repair_sched_discover( e.sched, e.repair, e.strat, ml, now, 8UL ) == 1UL );
+  FD_TEST( fd_repair_sched_next_deadline( e.sched ) == now );
+
+  /* Fire at 0ms elapsed: MUST NOT defer as TURBINE_ACTIVE and MUST pick leader P2 on attempt 0! */
+  FD_TEST( fd_repair_sched_fire_due( e.sched, e.repair, e.strat, ml, &e.rnonce_ss, e.rng, now, 1UL ) == 31UL );
+  drain_signs_and_events( &e );
+  FD_TEST( fd_repair_sched_metrics( e.sched )->timeout_deferred[ FD_METRICS_ENUM_TIMEOUT_DEFER_REASON_V_TURBINE_ACTIVE_IDX ] == 0UL );
+  FD_TEST( e.tx_cnt == 31UL );
+  FD_TEST( e.txs[ 0 ].dst_ip4 == p2->ip4 );
+  clear_captures( &e );
+
+  /* Attempt 1 still hedges away from leader P2 to fast peer P0/P1. */
+  now += FD_REPAIR_STRAT_HEDGE_MAX_NS + 1000L;
+  FD_TEST( fd_repair_sched_fire_due( e.sched, e.repair, e.strat, ml, &e.rnonce_ss, e.rng, now, 1UL ) == 31UL );
+  drain_signs_and_events( &e );
+  FD_TEST( e.tx_cnt == 31UL );
+  FD_TEST( e.txs[ 0 ].dst_ip4 != p2->ip4 );
+  FD_TEST( e.txs[ 0 ].dst_ip4 == p0->ip4 || e.txs[ 0 ].dst_ip4 == p1->ip4 );
+  clear_captures( &e );
+
+  /* Case B: Probe reply for still-producing block (FEC 0 without SLOT_COMPLETE) on slot 106
+     enqueues both WINDOW_INDEX(0) and HIGHEST_WINDOW_INDEX(shred_idx=32) at 0ms grace to leader P2. */
+  fd_repair_slot_invalidated( e.repair, 105UL, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_MERKLE_ROOT_MISMATCH, now );
+  now += FD_REPAIR_STRAT_HEDGE_MAX_NS + 1000L;
+  (void)fd_repair_sched_fire_due( e.sched, e.repair, e.strat, ml, &e.rnonce_ss, e.rng, now, 8UL );
+
+  fd_mr32_t mr106 = hash_to_mr32( &(fd_hash_t){{ 0xB6 }} );
+  make_data_shred( shred_buf, 106UL, 0U, 0U, 6U, 0U, &rbid, 100UL, NULL, 0UL );
+  fd_repair_shred_insert( e.repair, (fd_shred_t const *)shred_buf, &mr106, 0, 1, now );
+
+  FD_TEST( fd_repair_sched_discover( e.sched, e.repair, e.strat, ml, now, 8UL ) == 1UL );
+  FD_TEST( fd_repair_sched_next_deadline( e.sched ) == now );
+  FD_TEST( fd_repair_sched_fire_due( e.sched, e.repair, e.strat, ml, &e.rnonce_ss, e.rng, now, 8UL ) == 32UL );
+  drain_signs_and_events( &e );
+  FD_TEST( e.tx_cnt == 32UL );
+
+  ulong highest_cnt = 0UL;
+  ulong window_cnt  = 0UL;
+  for( ulong i=0UL; i<e.tx_cnt; i++ ) {
+    FD_TEST( e.txs[ i ].dst_ip4 == p2->ip4 );
+    if( e.txs[ i ].req_type_metric == FD_METRICS_ENUM_REPAIR_REQUEST_TYPE_V_HIGHEST_WINDOW_INDEX_IDX ) {
+      highest_cnt++;
+      uchar const *             pl   = e.txs[ i ].wire;
+      ulong                     plsz = e.txs[ i ].wire_sz;
+      fd_repair_highest_shred_t hr   = {0};
+      fd_ed25519_sig_t          hs   = {0};
+      fd_pubkey_t               snd  = {0};
+      fd_pubkey_t               rcp  = {0};
+      ulong                     ts   = 0UL;
+      uint                      nc   = 0U;
+      FD_TEST( fd_repair_req_highest_window_index_de( pl, plsz, &hr, hs, &snd, &rcp, &ts, &nc ) == plsz );
+      FD_TEST( hr.slot == 106UL );
+      FD_TEST( hr.shred_idx == 32UL );
+    } else if( e.txs[ i ].req_type_metric == FD_METRICS_ENUM_REPAIR_REQUEST_TYPE_V_WINDOW_INDEX_IDX ) {
+      window_cnt++;
+    }
+  }
+  FD_TEST( highest_cnt == 1UL );
+  FD_TEST( window_cnt == 31UL );
+  FD_TEST( fd_repair_sched_verify( e.sched, e.repair ) == 0 );
+
+  destroy_mleaders( ml, ml_mem );
+  env_fini( &e );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -2623,6 +2842,8 @@ main( int     argc,
   test_d4_by_id_cert_hints_attempts_stale_epoch_and_fallback();
   test_no_peer_cooldown_prevents_heap_thrash();
   test_discover_skips_full_prq_in_o1();
+  test_silent_probe_leader_first_fallback_and_unanswerable_expiry();
+  test_silent_probe_reply_zero_grace_and_leader_first();
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();
   return 0;
