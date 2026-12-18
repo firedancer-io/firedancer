@@ -112,7 +112,7 @@ runner () {
   } > "$rcpath"
 }
 
-# dispatch numa_idx cpu_idx cmdline...
+# dispatch prog cmdline...
 #   Fork task
 dispatch () {
   # Craft command line args
@@ -127,7 +127,7 @@ dispatch () {
   local log; log="$logdir/$(date -u +%Y%m%d-%H%M%S).log"
 
   if [[ "$VERBOSE" == 1 ]]; then
-    echo "test.sh: NUMA $numa_idx: $progname" >&2
+    echo "test.sh: $progname" >&2
   fi
 
   # Dispatch
