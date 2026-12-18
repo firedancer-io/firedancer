@@ -700,6 +700,7 @@ struct fd_topo_tile {
     struct {
       char   snapshots_path[ PATH_MAX ];
       int    incremental_snapshots;
+      int    parallel_downloads;
       uint   min_download_speed_mibs;
       ulong  wfs_slot;
       int    wfs_hash_is_zero;
