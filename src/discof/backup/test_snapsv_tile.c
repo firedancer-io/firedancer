@@ -1435,6 +1435,17 @@ FD_UNIT_TEST( delete_other_snapshot_during_download ) {
   snapsv_env_destroy( env );
 }
 
+FD_UNIT_TEST( futex_wait_fallback ) {
+  snapsv_env_t * env = snapsv_env_create();
+  fd_snapsv_t *  ctx = env->ctx;
+  ctx->no_futex_wait = 1U;
+  uint tail_before = ctx->ring->sq->sqe_tail;
+  FD_TEST( futex_prep( ctx, 0UL )==1 );
+  FD_TEST( ctx->ring->sq->sqe_tail==tail_before );
+  FD_TEST( !ctx->in[ 0 ].futex_armed );
+  snapsv_env_destroy( env );
+}
+
 int
 main( int     argc,
       char ** argv ) {

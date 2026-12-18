@@ -130,9 +130,12 @@ FD_STATIC_ASSERT( __builtin_offsetof( fd_io_uring_sqe_t, addr3     )==48UL, abi 
 #define FD_IORING_REGISTER_BUFFERS           0
 #define FD_IORING_REGISTER_FILES             2
 #define FD_IORING_REGISTER_FILES_UPDATE      6
+#define FD_IORING_REGISTER_PROBE             8
 #define FD_IORING_REGISTER_RESTRICTIONS     11
 #define FD_IORING_REGISTER_ENABLE_RINGS     12
 #define FD_IORING_REGISTER_IOWQ_MAX_WORKERS 19
+
+#define FD_IO_URING_OP_SUPPORTED            (1U<<0)
 
 #define FD_IORING_RESTRICTION_REGISTER_OP        0
 #define FD_IORING_RESTRICTION_SQE_OP             1
@@ -203,6 +206,28 @@ FD_STATIC_ASSERT( __builtin_offsetof( fd_io_uring_sqe_t, addr3     )==48UL, abi 
 #ifndef FUTEX2_SIZE_U32
 #define FUTEX2_SIZE_U32 0x02
 #endif
+
+struct fd_io_uring_probe_op {
+  uchar  op;
+  uchar  resv;
+  ushort flags;
+  uint   resv2;
+};
+
+typedef struct fd_io_uring_probe_op fd_io_uring_probe_op_t;
+
+struct fd_io_uring_probe {
+  uchar  last_op;
+  uchar  ops_len;
+  ushort resv;
+  uint   resv2[3];
+  fd_io_uring_probe_op_t ops[];
+};
+
+typedef struct fd_io_uring_probe fd_io_uring_probe_t;
+
+FD_STATIC_ASSERT( sizeof(fd_io_uring_probe_op_t)== 8UL, abi );
+FD_STATIC_ASSERT( sizeof(fd_io_uring_probe_t)   ==16UL, abi );
 
 struct fd_io_uring_restriction {
   ushort opcode;
