@@ -17,6 +17,7 @@ $(call add-objs,commands/load,fddev_shared)
 $(call add-objs,commands/metrics_record,fddev_shared)
 $(call add-objs,commands/pktgen/pktgen,fddev_shared)
 $(call add-objs,commands/txn,fddev_shared)
+$(OBJDIR)/obj/app/shared_dev/commands/txn.o: src/app/shared_dev/commands/quic_txn.bin
 $(call add-objs,commands/udpecho/udpecho,fddev_shared)
 $(call add-objs,commands/wksp,fddev_shared)
 
