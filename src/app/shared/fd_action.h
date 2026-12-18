@@ -149,13 +149,6 @@ union fdctl_args {
   } load; /* also used by bench */
 
   struct {
-    int event;
-    int dump; /* whether the user requested --dump */
-    int dump_config; /* whether the user requested to dump the quic config */
-    int dump_conns;  /* whether the user requested to dump the quic connections */
-  } quic_trace;
-
-  struct {
     ushort listen_port;
   } udpecho;
 
