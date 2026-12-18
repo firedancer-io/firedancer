@@ -11,6 +11,12 @@ $(call run-unit-test,test_slow_crypto)
 $(call run-unit-test,test_slow_pkt)
 $(call run-unit-test,test_slow_frame)
 
+# timer wheel
+$(call add-hdrs,fd_wheel.h)
+$(call add-objs,fd_wheel,fd_waltz)
+$(call make-unit-test,test_wheel,test_wheel,fd_waltz fd_util)
+$(call run-unit-test,test_wheel)
+
 # DoS defense (stateless Retry, per-IPv4/24 HS guard)
 $(call add-hdrs,fd_slow_retry.h fd_slow_ip_guard.h)
 $(call add-objs,fd_slow_retry fd_slow_ip_guard,fd_waltz)
@@ -19,8 +25,19 @@ $(call make-unit-test,test_slow_ip_guard,test_slow_ip_guard,fd_waltz fd_ballet f
 $(call run-unit-test,test_slow_retry)
 $(call run-unit-test,test_slow_ip_guard)
 
+# QUIC recovery (ACK bitmap, inflight tracker, RFC 9002 loss/CC/pacing)
+$(call add-hdrs,fd_slow_ack.h fd_slow_inflight.h fd_slow_loss.h)
+$(call add-objs,fd_slow_ack fd_slow_inflight fd_slow_loss,fd_waltz)
+$(call make-unit-test,test_slow_ack,test_slow_ack,fd_waltz fd_util)
+$(call run-unit-test,test_slow_ack)
+$(call make-unit-test,test_slow_inflight,test_slow_inflight,fd_waltz fd_util)
+$(call run-unit-test,test_slow_inflight)
+$(call make-unit-test,test_slow_loss,test_slow_loss,fd_waltz fd_util)
+$(call run-unit-test,test_slow_loss)
+
 # Fuzz targets
 ifdef FD_HAS_HOSTED
 $(call make-fuzz-test,fuzz_slow_crypto,fuzz_slow_crypto,fd_waltz fd_ballet fd_util)
 $(call make-fuzz-test,fuzz_slow_pkt_frame,fuzz_slow_pkt_frame,fd_waltz fd_ballet fd_util)
+$(call make-fuzz-test,fuzz_slow_inflight_wheel,fuzz_slow_inflight_wheel,fd_waltz fd_util)
 endif
