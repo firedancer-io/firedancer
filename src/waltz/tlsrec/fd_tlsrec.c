@@ -2,6 +2,7 @@
 #include "../tls/fd_tls.h"
 #include "../tls/fd_tls_proto.h"
 #include "../../ballet/aes/fd_aes_gcm.h"
+#include "../../ballet/hmac/fd_hkdf.h"
 
 FD_FN_PURE char const *
 fd_tlsrec_strerror( int err ) {
@@ -98,8 +99,8 @@ fd_tlsrec_derive_traffic_key( fd_aes_gcm_t * gcm,
                               uchar          key[ static 16 ],
                               uchar          iv[ static 12 ],
                               uchar const    secret[ static 32 ] ) {
-  fd_tls_hkdf_expand_label( key, 16UL, secret, "key", 3UL, NULL, 0UL );
-  fd_tls_hkdf_expand_label( iv,  12UL, secret, "iv",  2UL, NULL, 0UL );
+  fd_hkdf_expand_label_tls( key, 16UL, secret, "key", 3UL, NULL, 0UL );
+  fd_hkdf_expand_label_tls( iv,  12UL, secret, "iv",  2UL, NULL, 0UL );
   fd_aes_gcm_init( gcm, key, 16UL, iv );
 }
 
@@ -109,7 +110,7 @@ fd_tlsrec_update_traffic_secret( fd_aes_gcm_t * gcm,
                                  uchar          key[ static 16 ],
                                  uchar          iv[ static 12 ] ) {
   uchar next_secret[ 32 ];
-  fd_tls_hkdf_expand_label( next_secret, 32UL, secret, "traffic upd", 11UL, NULL, 0UL );
+  fd_hkdf_expand_label_tls( next_secret, 32UL, secret, "traffic upd", 11UL, NULL, 0UL );
   fd_memcpy( secret, next_secret, 32UL );
   fd_memzero_explicit( next_secret, sizeof(next_secret) );
   fd_tlsrec_derive_traffic_key( gcm, key, iv, secret );
