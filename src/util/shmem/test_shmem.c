@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "../fd_util.h"
 
 #if FD_HAS_HOSTED
@@ -5,7 +6,11 @@
 #include <ctype.h> /* For isalnum */
 #include <errno.h>
 #include <unistd.h>
+#include <linux/mempolicy.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include "fd_shmem_private.h"
 
 FD_STATIC_ASSERT( FD_SHMEM_JOIN_MAX>0UL, unit_test );
@@ -445,6 +450,85 @@ main( int     argc,
     FD_TEST(  fd_shmem_join_query_by_addr( page, 1UL, info ) ); FD_TEST( !memcmp( info, nop, sizeof(fd_shmem_join_info_t) ) );
 
     fd_shmem_release( page, psz, pcnt );
+  }
+
+  /* Exercise parallel MADV_POPULATE_WRITE in
+     fd_shmem_private_mlock_threads with an uneven page count (13 pages
+     = 52 KiB, within the default 64 KiB RLIMIT_MEMLOCK) across 4
+     explicit workers (3, 3, 3, 4 pages) so this path runs even when
+     run_unit_tests.sh pins the test to 1 CPU. */
+  {
+    ulong const pcnt = 13UL;
+    ulong const psz  = FD_SHMEM_NORMAL_PAGE_SZ;
+    ulong const sz   = pcnt*psz;
+    ulong       cpu  = fd_log_cpu_id();
+    ulong       numa = fd_shmem_numa_idx( cpu );
+
+    int   orig_mpol;
+    ulong orig_mask[ (FD_SHMEM_NUMA_MAX+63UL)/64UL ];
+    FD_TEST( !fd_numa_get_mempolicy( &orig_mpol, orig_mask, FD_SHMEM_NUMA_MAX, NULL, 0UL ) );
+
+    ulong nodemask[ (FD_SHMEM_NUMA_MAX+63UL)/64UL ];
+    fd_memset( nodemask, 0, sizeof(nodemask) );
+    nodemask[ numa >> 6 ] = 1UL << (numa & 63UL);
+    FD_TEST( !fd_numa_set_mempolicy( MPOL_BIND | MPOL_F_STATIC_NODES, nodemask, FD_SHMEM_NUMA_MAX ) );
+
+    void * mem = mmap( NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, (off_t)0 );
+    FD_TEST( mem!=MAP_FAILED );
+    ulong worker_cnt = 0UL;
+    FD_TEST( !fd_shmem_private_mlock_threads( mem, sz, psz, nodemask, 4UL, &worker_cnt ) );
+#   if FD_HAS_THREADS
+    FD_TEST( worker_cnt==4UL );
+#   endif
+    FD_TEST( !fd_shmem_numa_validate( mem, psz, pcnt, cpu ) );
+    uchar * p = (uchar *)mem;
+    for( ulong i=0UL; i<pcnt; i++ ) {
+      FD_TEST( !p[ i*psz ] );
+      p[ i*psz ] = (uchar)(i+1UL);
+    }
+    FD_TEST( !munmap( mem, sz ) );
+
+    /* Also exercise the affinity-capped production entry point. */
+    mem = mmap( NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, (off_t)0 );
+    FD_TEST( mem!=MAP_FAILED );
+    FD_TEST( !fd_shmem_private_mlock( mem, sz, psz, nodemask, psz ) );
+    FD_TEST( !fd_shmem_numa_validate( mem, psz, pcnt, cpu ) );
+    FD_TEST( !munmap( mem, sz ) );
+
+    /* Verify insufficient RLIMIT_MEMLOCK fails before faulting pages
+       (in a forked child so this process keeps its lock limit). */
+    pid_t pid = fork();
+    FD_TEST( pid>=0 );
+    if( !pid ) {
+      struct rlimit rl = { .rlim_cur = 0UL, .rlim_max = 0UL };
+      if( setrlimit( RLIMIT_MEMLOCK, &rl ) ) _exit( 10 );
+      void * cmem = mmap( NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, (off_t)0 );
+      if( cmem==MAP_FAILED ) _exit( 11 );
+      ulong cworkers = 99UL;
+      int   rc       = fd_shmem_private_mlock_threads( cmem, sz, psz, nodemask, 4UL, &cworkers );
+      if( rc==-1 ) {
+        if( errno!=ENOMEM && errno!=EPERM ) _exit( 12 );
+        if( cworkers!=0UL ) _exit( 13 );
+        uchar vec[ 13 ];
+        if( mincore( cmem, sz, vec ) ) _exit( 14 );
+        for( ulong i=0UL; i<pcnt; i++ ) {
+          if( vec[ i ] & 1U ) _exit( 15 );
+        }
+      } else {
+        /* Caller has CAP_IPC_LOCK (ignores RLIMIT_MEMLOCK). */
+        if( rc!=0 ) _exit( 16 );
+#       if FD_HAS_THREADS
+        if( cworkers!=4UL ) _exit( 17 );
+#       endif
+      }
+      if( munmap( cmem, sz ) ) _exit( 18 );
+      _exit( 0 );
+    }
+    int wstatus = 0;
+    FD_TEST( waitpid( pid, &wstatus, 0 )==pid );
+    FD_TEST( WIFEXITED( wstatus ) && WEXITSTATUS( wstatus )==0 );
+
+    FD_TEST( !fd_numa_set_mempolicy( orig_mpol, orig_mask, FD_SHMEM_NUMA_MAX ) );
   }
 
   fd_rng_delete( fd_rng_leave( rng ) );

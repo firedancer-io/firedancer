@@ -186,12 +186,27 @@ fd_numa_node_idx( ulong cpu_idx ) {
 
    We do option 2 below */
 
+#ifndef MLOCK_ONFAULT
+#define MLOCK_ONFAULT (0x01U)
+#endif
+
 int
 fd_numa_mlock( void const * addr,
                ulong        len ) {
   return (int)syscall( SYS_mlock, addr, len );
 }
 
+int
+fd_numa_mlock_onfault( void const * addr,
+                       ulong        len ) {
+# ifdef SYS_mlock2
+  return (int)syscall( SYS_mlock2, addr, len, MLOCK_ONFAULT );
+# else
+  (void)addr; (void)len;
+  errno = ENOSYS;
+  return -1;
+# endif
+}
 int
 fd_numa_munlock( void const * addr,
                  ulong        len ) {
