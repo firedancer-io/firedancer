@@ -831,13 +831,15 @@ fd_accdb_shmem_delta( fd_accdb_shmem_t const * shmem ) {
   return shmem->delta.word_cnt ? (ulong *)( (ulong)shmem + shmem->delta.bits_off ) : NULL;
 }
 
-/* fd_accdb_shmem_delta_reset clears the incremental bitmap and counts.
-   Call after resetting the account pool or unlinking its tombstones. */
+/* fd_accdb_shmem_delta_reset clears the bitmap from first_word to
+   the end and resets the counts.  The tombstone scan clears the prefix. */
 
 static inline void
-fd_accdb_shmem_delta_reset( fd_accdb_shmem_t * shmem ) {
-  ulong * bits = fd_accdb_shmem_delta( shmem );
-  if( bits ) fd_memset( bits, 0, shmem->delta.word_cnt*sizeof(ulong) );
+fd_accdb_shmem_delta_reset( fd_accdb_shmem_t * shmem,
+                            ulong              first_word ) {
+  if( first_word<shmem->delta.word_cnt ) {
+    fd_memset( fd_accdb_shmem_delta( shmem )+first_word, 0, (shmem->delta.word_cnt-first_word)*sizeof(ulong) );
+  }
   __atomic_store_n( &shmem->delta.account_cnt,   0UL, __ATOMIC_RELAXED );
   __atomic_store_n( &shmem->delta.tombstone_cnt, 0UL, __ATOMIC_RELAXED );
 }

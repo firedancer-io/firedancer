@@ -12,8 +12,9 @@
 #define FD_ACCDB_DELTA_CREATED   (2UL)
 #define FD_ACCDB_DELTA_DELETED   (3UL)
 
-#define FD_ACCDB_DELTA_ALIGN ( 64UL)
-#define FD_ACCDB_DELTA_BLOCK (256UL) /* one cache line, 8 ulongs */
+#define FD_ACCDB_DELTA_ALIGN       ( 64UL)
+#define FD_ACCDB_DELTA_BLOCK       (256UL) /* one cache line */
+#define FD_ACCDB_DELTA_BLOCK_WORDS (FD_ACCDB_DELTA_BLOCK/32UL)
 
 FD_FN_CONST static inline ulong
 fd_accdb_delta_word_cnt( ulong max_accounts ) {
@@ -55,7 +56,7 @@ fd_accdb_delta_scan( ulong const * bits,
   ulong const * src  = bits + base/32UL;
   ulong const   even = 0x5555555555555555UL;
   ulong         cnt  = 0UL;
-  for( ulong i=0UL; i<8UL; i++ ) {
+  for( ulong i=0UL; i<FD_ACCDB_DELTA_BLOCK_WORDS; i++ ) {
     ulong x = __atomic_load_n( src+i, __ATOMIC_ACQUIRE );
     ulong m = ( deleted_only ? (x & (x>>1)) : (x | (x>>1)) ) & even;
     for( ; m; m=fd_ulong_pop_lsb( m ) ) {
