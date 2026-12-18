@@ -120,6 +120,35 @@
                 "b15": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "[10000000000, inf) nanos" },
                 "sum": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Sum of samples (nanos)" }
             }
+        },
+        "http_response_tx": {
+            "type": "Tuple",
+            "description": "HTTP responses sent, by status class",
+            "aliases": {
+                "all": ["success", "partial", "redirect", "bad_request", "not_found", "method_not_allowed", "range_not_satisfiable", "internal_error"]
+            },
+            "fields": {
+                "success":               { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "200 OK" },
+                "partial":               { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "206 Partial Content" },
+                "redirect":              { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "303 See Other" },
+                "bad_request":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "400 Bad Request" },
+                "not_found":             { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "404 Not Found" },
+                "method_not_allowed":    { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "405 Method Not Allowed" },
+                "range_not_satisfiable": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "416 Range Not Satisfiable" },
+                "internal_error":        { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "500 Internal Server Error" }
+            }
+        },
+        "transfer_finished": {
+            "type": "Tuple",
+            "description": "Snapshot streaming transfers ended, by result",
+            "aliases": {
+                "all": ["done", "net", "abort"]
+            },
+            "fields": {
+                "done":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Completed" },
+                "net":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Network error" },
+                "abort": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Aborted locally" }
+            }
         }
     }
 }

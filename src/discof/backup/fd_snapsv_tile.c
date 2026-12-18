@@ -247,6 +247,11 @@ struct fd_snapsv {
     long        next_heartbeat; /* nanos */
   } out;
 
+  struct {
+    ulong http_response_tx[ FD_METRICS_ENUM_SNAPSV_HTTP_STATUS_CLASS_CNT ];
+    ulong transfer_finished[ FD_METRICS_ENUM_SNAPSV_TRANSFER_RESULT_CNT ];
+  } metrics;
+
 };
 
 typedef struct fd_snapsv fd_snapsv_t;
@@ -761,9 +766,9 @@ conn_iobuf( fd_snapsv_t const *   ctx,
 
 static void
 prep_peek( fd_snapsv_t * ctx,
-           uint          conn_idx ) {
+           uint          conn_idx,
+           long          now ) {
   snapsv_conn_t * conn = &ctx->conn0[ conn_idx ];
-  long now = fd_log_wallclock();
   if( FD_UNLIKELY( !conn->active_ts ) ) {
     conn->active_ts = now;
   }
@@ -809,14 +814,15 @@ prep_peek( fd_snapsv_t * ctx,
 
 static void
 conn_req_next( fd_snapsv_t * ctx,
-               uint          conn_idx ) {
+               uint          conn_idx,
+               long          now ) {
   snapsv_conn_t * conn = &ctx->conn0[ conn_idx ];
   memset( &conn->req,  0, sizeof(conn->req ) );
   memset( &conn->res,  0, sizeof(conn->res ) );
   memset( &conn->snap, 0, sizeof(conn->snap) );
   conn->snap.key = (snap_key_t){ ULONG_MAX, ULONG_MAX };
   conn->state = CONN_STATE_REQ_PEEK;
-  prep_peek( ctx, conn_idx );
+  prep_peek( ctx, conn_idx, now );
 }
 
 /* prep_consume consumes previously received (via peek) iobuf bytes. */
@@ -860,6 +866,10 @@ conn_close( fd_snapsv_t *       ctx,
         conn->snap.req_cur < conn->snap.req_off1 ) {
       conn->res.close_kind = FD_SNAPSV_CLOSE_NET;
     }
+    FD_STATIC_ASSERT( FD_SNAPSV_CLOSE_DONE ==FD_METRICS_ENUM_SNAPSV_TRANSFER_RESULT_V_DONE_IDX,  snapsv_close_enum );
+    FD_STATIC_ASSERT( FD_SNAPSV_CLOSE_NET  ==FD_METRICS_ENUM_SNAPSV_TRANSFER_RESULT_V_NET_IDX,   snapsv_close_enum );
+    FD_STATIC_ASSERT( FD_SNAPSV_CLOSE_ABORT==FD_METRICS_ENUM_SNAPSV_TRANSFER_RESULT_V_ABORT_IDX, snapsv_close_enum );
+    ctx->metrics.transfer_finished[ conn->res.close_kind ]++;
     event_snap( ctx, stem, conn_idx, now, 0, /* eom */ 1 );
     conn->req.get_snap = 0;
   }
@@ -901,7 +911,7 @@ conn_req_done( fd_snapsv_t *       ctx,
     return;
   }
   ctx->conn0[ conn_idx ].active_ts = now;
-  conn_req_next( ctx, conn_idx );
+  conn_req_next( ctx, conn_idx, now );
 }
 
 static ulong
@@ -989,9 +999,7 @@ handle_accept( fd_snapsv_t * ctx,
   }
 
   conn->active_ts = now;
-  conn->state = CONN_STATE_REQ_PEEK;
-
-  prep_peek( ctx, conn_idx );
+  conn_req_next( ctx, conn_idx, now );
   if( FD_LIKELY( ctx->conn_cnt<ctx->conn_max ) ) {
     prep_accept( ctx );
   }
@@ -1121,6 +1129,7 @@ shovel( fd_snapsv_t *       ctx,
                    !conn->disk_inflight &&
                    !conn->net_inflight ) ) {
     conn->res.close_kind = FD_SNAPSV_CLOSE_DONE;
+    ctx->metrics.transfer_finished[ FD_METRICS_ENUM_SNAPSV_TRANSFER_RESULT_V_DONE_IDX ]++;
     event_snap( ctx, stem, conn_idx, now, 0, 1 ); /* eom */
     conn->req.get_snap = 0;
     conn_req_done( ctx, stem, conn_idx, now );
@@ -1188,8 +1197,8 @@ shovel_comp_net( fd_snapsv_t *       ctx,
   if( FD_UNLIKELY( res<=0 || (uint)res>conn->res.len-conn->res.sent ) ) {
     FD_IP6_ADDR_CSTR( addr_cstr, &conn->peer_ip );
     if( res<0 ) {
-      FD_LOG_INFO(( "snapshot download peer %s:%u: snapshot data send error (%i-%s)",
-                    addr_cstr, conn->peer_port, -res, fd_io_strerror( -res ) ));
+      FD_LOG_DEBUG(( "snapshot download peer %s:%u: snapshot data send error (%i-%s)",
+                     addr_cstr, conn->peer_port, -res, fd_io_strerror( -res ) ));
     }
     conn->res.close_kind = FD_SNAPSV_CLOSE_NET;
     conn->closing        = 1U;
@@ -1249,10 +1258,14 @@ build_err_hdr( char  out[ static RES_HDR_MAX ], /* not a cstr */
   switch( http_err ) {
   case 400: p = fd_cstr_append_cstr( p, "400 Bad Request"           ); break;
   case 404: p = fd_cstr_append_cstr( p, "404 Not Found"             ); break;
+  case 405: p = fd_cstr_append_cstr( p, "405 Method Not Allowed"    ); break;
   case 416: p = fd_cstr_append_cstr( p, "416 Range Not Satisfiable" ); break;
   default:  p = fd_cstr_append_cstr( p, "500 Internal Server Error" ); break;
   }
   p = fd_cstr_append_cstr( p, "\r\n" );
+  if( http_err==405 ) {
+    p = fd_cstr_append_cstr( p, "Allow: GET, HEAD\r\n" );
+  }
   if( http_err==416 && object_sz!=ULONG_MAX ) {
     p = fd_cstr_append_cstr( p, "Content-Range: bytes */" );
     p = fd_cstr_append_ulong_as_text( p, 0, 0, object_sz, fd_ulong_base10_dig_cnt( object_sz ) );
@@ -1283,6 +1296,13 @@ serve_http_err( fd_snapsv_t * ctx,
       conn->res.status,
       snap ? snap->sz : ULONG_MAX,
       conn->sick );
+  switch( conn->res.status ) {
+  case 400: ctx->metrics.http_response_tx[ FD_METRICS_ENUM_SNAPSV_HTTP_STATUS_CLASS_V_BAD_REQUEST_IDX ]++;           break;
+  case 404: ctx->metrics.http_response_tx[ FD_METRICS_ENUM_SNAPSV_HTTP_STATUS_CLASS_V_NOT_FOUND_IDX ]++;             break;
+  case 405: ctx->metrics.http_response_tx[ FD_METRICS_ENUM_SNAPSV_HTTP_STATUS_CLASS_V_METHOD_NOT_ALLOWED_IDX ]++;    break;
+  case 416: ctx->metrics.http_response_tx[ FD_METRICS_ENUM_SNAPSV_HTTP_STATUS_CLASS_V_RANGE_NOT_SATISFIABLE_IDX ]++; break;
+  default:  ctx->metrics.http_response_tx[ FD_METRICS_ENUM_SNAPSV_HTTP_STATUS_CLASS_V_INTERNAL_ERROR_IDX ]++;        break;
+  }
   prep_write_hdr( ctx, conn_idx );
 }
 
@@ -1363,6 +1383,8 @@ serve_snap_res_hdr( fd_snapsv_t *       ctx,
       snap->sz,
       conn->sick );
   conn->res.hdr_ts = now;
+  if( conn->snap.range ) ctx->metrics.http_response_tx[ FD_METRICS_ENUM_SNAPSV_HTTP_STATUS_CLASS_V_PARTIAL_IDX ]++;
+  else                   ctx->metrics.http_response_tx[ FD_METRICS_ENUM_SNAPSV_HTTP_STATUS_CLASS_V_SUCCESS_IDX ]++;
   prep_write_hdr( ctx, conn_idx );
 }
 
@@ -1385,6 +1407,7 @@ newest_snap( fd_snapsv_t * ctx,
     for( ulong i=0UL; i<ele_max; i++ ) {
       snap_entry_t * e = &entry0[ i ];
       if( snap_map_ele_is_free( e ) ) continue;
+      if( !e->is_zstd ) continue;
       if( e->key.base_slot!=base_slot ) continue;
       if( entry && e->key.slot<=entry->key.slot ) continue;
       entry = e;
@@ -1404,7 +1427,7 @@ build_redirect_hdr( char        out[ static RES_HDR_MAX ], /* not a cstr */
                     int         is_zstd,
                     int         sick ) {
   char * p = fd_cstr_init( out );
-  p = fd_cstr_append_cstr( p, "HTTP/1.1 302 Found\r\n" );
+  p = fd_cstr_append_cstr( p, "HTTP/1.1 303 See Other\r\n" );
   p = fd_cstr_append_cstr( p, "Location: /" );
   if( incremental ) {
     p = fd_cstr_append_cstr( p, "incremental-snapshot-" );
@@ -1456,12 +1479,9 @@ serve_redirect( fd_snapsv_t * ctx,
       snap->hash,
       snap->is_zstd,
       conn->sick );
+  ctx->metrics.http_response_tx[ FD_METRICS_ENUM_SNAPSV_HTTP_STATUS_CLASS_V_REDIRECT_IDX ]++;
   prep_write_hdr( ctx, conn_idx );
 }
-
-static void
-prep_peek( fd_snapsv_t * ctx,
-           uint          conn_idx );
 
 /* handle_write_hdr_comp handles the completion of a header write op. */
 
@@ -1475,8 +1495,8 @@ handle_write_hdr_comp( fd_snapsv_t *       ctx,
   if( FD_UNLIKELY( res<0 ) ) {
     if( res<0 ) {
       FD_IP6_ADDR_CSTR( addr_cstr, &conn->peer_ip );
-      FD_LOG_INFO(( "snapshot download peer %s:%u: response header send error (%i-%s)",
-                    addr_cstr, conn->peer_port, -res, fd_io_strerror( -res ) ));
+      FD_LOG_DEBUG(( "snapshot download peer %s:%u: response header send error (%i-%s)",
+                     addr_cstr, conn->peer_port, -res, fd_io_strerror( -res ) ));
     }
     conn_close( ctx, stem, conn_idx, now );
     return;
@@ -1627,8 +1647,8 @@ handle_peek( fd_snapsv_t *       ctx,
   if( FD_UNLIKELY( res<=0 ) ) {
     if( FD_UNLIKELY( res<0 ) ) {
       FD_IP6_ADDR_CSTR( addr_cstr, &conn->peer_ip );
-      FD_LOG_INFO(( "snapshot download peer %s:%u: receive error (%i-%s)",
-                    addr_cstr, conn->peer_port, -res, fd_io_strerror( -res ) ));
+      FD_LOG_DEBUG(( "snapshot download peer %s:%u: receive error (%i-%s)",
+                     addr_cstr, conn->peer_port, -res, fd_io_strerror( -res ) ));
     }
     conn_close( ctx, stem, conn_idx, now );
     return;
@@ -1691,7 +1711,7 @@ handle_peek( fd_snapsv_t *       ctx,
     conn->req.head = 0;
   } else {
     conn->state      = CONN_STATE_RES_WRITE_ERR;
-    conn->res.status = 500;
+    conn->res.status = 405;
     conn->sick       = 1;
     return;
   }
@@ -1837,7 +1857,7 @@ handle_consume_frag_comp( fd_snapsv_t *       ctx,
   }
   conn->req.len += conn->req.skip_len;
   conn->state = CONN_STATE_REQ_PEEK;
-  prep_peek( ctx, conn_idx );
+  prep_peek( ctx, conn_idx, now );
 }
 
 /* handle_consume_tail_comp handles the completion of a CONSUME_TAIL op. */
@@ -2265,10 +2285,12 @@ during_housekeeping( fd_snapsv_t * ctx ) {
 
 static void
 metrics_write( fd_snapsv_t * ctx ) {
-  FD_MGAUGE_SET( SNAPSV, SNAPSHOT_AVAILABLE_FULL,        ctx->snap_cnt_full  );
-  FD_MGAUGE_SET( SNAPSV, SNAPSHOT_AVAILABLE_INCREMENTAL, ctx->snap_cnt_incr  );
-  FD_MGAUGE_SET( SNAPSV, CONN_OPEN,                      ctx->conn_cnt       );
-  FD_MHIST_COPY( SNAPSV, DISK_READ_DURATION_NANOS,       ctx->disk_read_hist );
+  FD_MGAUGE_SET( SNAPSV, SNAPSHOT_AVAILABLE_FULL,        ctx->snap_cnt_full              );
+  FD_MGAUGE_SET( SNAPSV, SNAPSHOT_AVAILABLE_INCREMENTAL, ctx->snap_cnt_incr              );
+  FD_MGAUGE_SET( SNAPSV, CONN_OPEN,                      ctx->conn_cnt                   );
+  FD_MCNT_ENUM_COPY( SNAPSV, HTTP_RESPONSE_TX,           ctx->metrics.http_response_tx   );
+  FD_MCNT_ENUM_COPY( SNAPSV, TRANSFER_FINISHED,          ctx->metrics.transfer_finished  );
+  FD_MHIST_COPY( SNAPSV, DISK_READ_DURATION_NANOS,       ctx->disk_read_hist             );
 }
 
 /* snapsv uses a custom sleep with io_uring_enter and doesn't currently

@@ -582,7 +582,7 @@ expect_redirect( snapsv_env_t * env,
                  char const *   location ) {
   char   expected[ 256 ];
   char * p = fd_cstr_init( expected );
-  p = fd_cstr_append_cstr( p, "HTTP/1.1 302 Found\r\nLocation: /" );
+  p = fd_cstr_append_cstr( p, "HTTP/1.1 303 See Other\r\nLocation: /" );
   p = fd_cstr_append_cstr( p, location );
   p = fd_cstr_append_cstr( p, "\r\nContent-Length: 0\r\n\r\n" );
   fd_cstr_fini( p );
@@ -965,7 +965,7 @@ expect_redirect_after( char const * method,
   char expected[ 512 ];
   fd_cstr_printf( expected, sizeof(expected), NULL,
       "%s"
-      "HTTP/1.1 302 Found\r\n"
+      "HTTP/1.1 303 See Other\r\n"
       "Location: /%s\r\n"
       "Content-Length: 0\r\n"
       "\r\n",
@@ -1432,6 +1432,31 @@ FD_UNIT_TEST( delete_other_snapshot_during_download ) {
   ulong event_cnt = snapsv_events( env, event, OUT_DEPTH );
   FD_TEST( event_cnt>=2UL && event[ event_cnt-1UL ].eom );
   FD_TEST( event[ event_cnt-1UL ].msg.close_kind==FD_SNAPSV_CLOSE_DONE );
+  FD_TEST( ctx->metrics.http_response_tx[ FD_METRICS_ENUM_SNAPSV_HTTP_STATUS_CLASS_V_SUCCESS_IDX ]==1UL );
+  FD_TEST( ctx->metrics.transfer_finished[ FD_METRICS_ENUM_SNAPSV_TRANSFER_RESULT_V_DONE_IDX ]==1UL );
+  snapsv_env_destroy( env );
+}
+
+FD_UNIT_TEST( req_method_not_allowed ) {
+  snapsv_env_t * env = snapsv_env_create();
+  expect_res_env( env,
+      "POST /snapshot.tar.zst HTTP/1.1\r\n"
+      "\r\n",
+      "HTTP/1.1 405 Method Not Allowed\r\n"
+      "Allow: GET, HEAD\r\n"
+      "Content-Length: 0\r\n"
+      "Connection: close\r\n"
+      "\r\n" );
+  FD_TEST( env->ctx->metrics.http_response_tx[ FD_METRICS_ENUM_SNAPSV_HTTP_STATUS_CLASS_V_METHOD_NOT_ALLOWED_IDX ]==1UL );
+  snapsv_env_destroy( env );
+}
+
+FD_UNIT_TEST( redirect_skips_uncompressed ) {
+  snapsv_env_t * env = snapsv_env_create();
+  uchar hash[ 32 ]; memset( hash, 0xc3, sizeof(hash) );
+  snapsv_env_add_snap( env, 200UL, ULONG_MAX, 4096UL, hash, 0 );
+  expect_res_env( env, "GET /snapshot.tar.zst HTTP/1.1\r\n\r\n", RES_404_KEEPALIVE );
+  FD_TEST( env->ctx->metrics.http_response_tx[ FD_METRICS_ENUM_SNAPSV_HTTP_STATUS_CLASS_V_NOT_FOUND_IDX ]==1UL );
   snapsv_env_destroy( env );
 }
 
