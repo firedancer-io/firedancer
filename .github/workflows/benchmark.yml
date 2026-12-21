@@ -258,8 +258,8 @@ jobs:
         github-token: ${{ inputs.github-token || github.token }}
         script: |
           const { execSync } = require('child_process');
-          execSync(`python3 contrib/ci/bench/benchmark_comment.py rows --job ${process.env.JOB} --bench-dir ${process.env.BENCH_DIR} --head ${process.env.HEAD_SHA} --base ${process.env.BASE_SHA} --run-id ${context.runId} --status ${process.env.STATUS} > ${process.env.BENCH_DIR}/rows.${process.env.JOB}.json`, { stdio: 'inherit' });
-          const upsert = require(`${process.env.GITHUB_WORKSPACE}/contrib/ci/bench/upsert.js`);
+          execSync(`python3 ${process.env.BENCH_DIR}/tools/benchmark_comment.py rows --job ${process.env.JOB} --bench-dir ${process.env.BENCH_DIR} --head ${process.env.HEAD_SHA} --base ${process.env.BASE_SHA} --run-id ${context.runId} --status ${process.env.STATUS} > ${process.env.BENCH_DIR}/rows.${process.env.JOB}.json`, { stdio: 'inherit' });
+          const upsert = require(`${process.env.BENCH_DIR}/tools/upsert.js`);
           await upsert({ github, context, core, exec }, { rowsFile: `${process.env.BENCH_DIR}/rows.${process.env.JOB}.json` });
 
     # always(): a timeout counts as cancelled and its logs matter most.
@@ -362,8 +362,8 @@ jobs:
         github-token: ${{ inputs.github-token || github.token }}
         script: |
           const { execSync } = require('child_process');
-          execSync(`python3 contrib/ci/bench/benchmark_comment.py rows --job ${process.env.JOB} --bench-dir ${process.env.BENCH_DIR} --head ${process.env.HEAD_SHA} --base ${process.env.BASE_SHA} --run-id ${context.runId} --status ${process.env.STATUS} > ${process.env.BENCH_DIR}/rows.${process.env.JOB}.json`, { stdio: 'inherit' });
-          const upsert = require(`${process.env.GITHUB_WORKSPACE}/contrib/ci/bench/upsert.js`);
+          execSync(`python3 ${process.env.BENCH_DIR}/tools/benchmark_comment.py rows --job ${process.env.JOB} --bench-dir ${process.env.BENCH_DIR} --head ${process.env.HEAD_SHA} --base ${process.env.BASE_SHA} --run-id ${context.runId} --status ${process.env.STATUS} > ${process.env.BENCH_DIR}/rows.${process.env.JOB}.json`, { stdio: 'inherit' });
+          const upsert = require(`${process.env.BENCH_DIR}/tools/upsert.js`);
           await upsert({ github, context, core, exec }, { rowsFile: `${process.env.BENCH_DIR}/rows.${process.env.JOB}.json` });
 
     # always(): a timeout counts as cancelled and its logs matter most.
@@ -465,8 +465,8 @@ jobs:
         github-token: ${{ inputs.github-token || github.token }}
         script: |
           const { execSync } = require('child_process');
-          execSync(`python3 contrib/ci/bench/benchmark_comment.py rows --job ${process.env.JOB} --bench-dir ${process.env.BENCH_DIR} --head ${process.env.HEAD_SHA} --base ${process.env.BASE_SHA} --run-id ${context.runId} --status ${process.env.STATUS} > ${process.env.BENCH_DIR}/rows.${process.env.JOB}.json`, { stdio: 'inherit' });
-          const upsert = require(`${process.env.GITHUB_WORKSPACE}/contrib/ci/bench/upsert.js`);
+          execSync(`python3 ${process.env.BENCH_DIR}/tools/benchmark_comment.py rows --job ${process.env.JOB} --bench-dir ${process.env.BENCH_DIR} --head ${process.env.HEAD_SHA} --base ${process.env.BASE_SHA} --run-id ${context.runId} --status ${process.env.STATUS} > ${process.env.BENCH_DIR}/rows.${process.env.JOB}.json`, { stdio: 'inherit' });
+          const upsert = require(`${process.env.BENCH_DIR}/tools/upsert.js`);
           await upsert({ github, context, core, exec }, { rowsFile: `${process.env.BENCH_DIR}/rows.${process.env.JOB}.json` });
 
     # always(): a timeout counts as cancelled and its logs matter most.
