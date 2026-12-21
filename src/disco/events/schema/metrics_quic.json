@@ -117,12 +117,12 @@
             "description": "Connection slots in use, by state; sum + ConnFree = ConnCapacity",
             "fields": {
                 "handshake":          { "type": "UInt64", "compression": "T64, ZSTD", "description": "Handshaking peer" },
-                "handshake_complete": { "type": "UInt64", "compression": "T64, ZSTD", "description": "Handshake complete, confirming with peer" },
+                "handshake_complete": { "type": "UInt64", "compression": "T64, ZSTD", "description": "Handshake complete, confirming with peer", "deprecated": true },
                 "active":             { "type": "UInt64", "compression": "T64, ZSTD", "description": "Active connection" },
-                "peer_close":         { "type": "UInt64", "compression": "T64, ZSTD", "description": "Peer requested close" },
-                "abort":              { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection terminating due to error" },
+                "peer_close":         { "type": "UInt64", "compression": "T64, ZSTD", "description": "Peer requested close", "deprecated": true },
+                "abort":              { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection terminating due to error", "deprecated": true },
                 "close_pending":      { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection is closing", "deprecated": true },
-                "dead":               { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection about to be freed" },
+                "dead":               { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection about to be freed", "deprecated": true },
                 "closing":            { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection is closing" }
             }
         },

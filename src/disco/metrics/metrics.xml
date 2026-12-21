@@ -398,12 +398,12 @@ deliberate exception with lint-allow="<rule id>")
 
 <enum name="QuicConnState">
     <int value="0" name="Handshake" label="Handshaking peer" />
-    <int value="1" name="HandshakeComplete" label="Handshake complete, confirming with peer" />
+    <int value="1" name="HandshakeComplete" deprecated="true" label="Handshake complete, confirming with peer" />
     <int value="2" name="Active" label="Active connection" />
-    <int value="3" name="PeerClose" label="Peer requested close" />
-    <int value="4" name="Abort" label="Connection terminating due to error" />
+    <int value="3" name="PeerClose" deprecated="true" label="Peer requested close" />
+    <int value="4" name="Abort" deprecated="true" label="Connection terminating due to error" />
     <int value="5" name="ClosePending" deprecated="true" label="Connection is closing" />
-    <int value="6" name="Dead" label="Connection about to be freed" />
+    <int value="6" name="Dead" deprecated="true" label="Connection about to be freed" />
     <int value="7" name="Closing" label="Connection is closing" />
 </enum>
 
@@ -2063,17 +2063,19 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="ClientPktDropped" enum="QuicPktDropReason" summary="Received packets dropped, by reason" />
     <counter name="ClientPktNoConnDropped" enum="QuicPktType" summary="Packets with an unknown connection ID, by packet type" />
     <counter name="ClientPktRetransmitted" enum="QuicEncryptionLevel" summary="QUIC packets retransmitted, by encryption level" />
-    <counter name="ClientHandshakeCreated" summary="Handshake flows created" />
-    <counter name="ClientHandshakePoolFullRejected" summary="Handshakes dropped due to alloc fail" />
-    <counter name="ClientHandshakeEvicted" summary="Handshakes dropped due to eviction" />
+    <counter name="ClientHandshakeCreated" deprecated="true" summary="Handshake flows created" />
+    <counter name="ClientHandshakePoolFullRejected" deprecated="true" summary="Handshakes dropped due to alloc fail" />
+    <counter name="ClientHandshakeDropped" enum="QuicHandshakeDropReason" summary="Handshakes refused or cut short to protect the validator from overload, by reason" />
+    <counter name="ClientHandshakeEvicted" deprecated="true" summary="Handshakes dropped due to eviction" />
+    <counter name="ClientPktRateLimitDropped" summary="1-RTT packets dropped after decryption by the per-peer rate limit" />
     <counter name="ClientStreamRx" deprecated="true" summary="Stream receive events" />
     <counter name="ClientStreamRxBytes" deprecated="true" summary="Stream payload bytes received" />
     <counter name="ClientFrameRx" enum="QuicFrameType" summary="QUIC frames received, by frame type" />
     <counter name="ClientFrameParseFailed" summary="QUIC frames that failed to parse" />
-    <counter name="ClientPktMetaAcquireAttempted" enum="PktMetaAcquireResult" summary="Attempts to acquire packet metadata for transmission, by result" />
-    <counter name="ClientPktAckProcessed" enum="AckResult" summary="Received packets processed for acknowledgement, by result" />
+    <counter name="ClientPktMetaAcquireAttempted" enum="PktMetaAcquireResult" deprecated="true" summary="Attempts to acquire packet metadata for transmission, by result" />
+    <counter name="ClientPktAckProcessed" enum="AckResult" deprecated="true" summary="Received packets processed for acknowledgement, by result" />
     <histogram name="ClientServiceDurationNanos" min="10" max="100000000" source="ticks">
-        <summary>Duration of one fd_quic_service call that processed a due connection timer</summary>
+        <summary>Duration of one Votor QUIC client service pass (timers or deferred Long Header processing)</summary>
     </histogram>
     <histogram name="ClientPktRxDurationNanos" min="10" max="100000000" source="ticks">
         <summary>Duration of processing one received packet</summary>
@@ -2092,25 +2094,30 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="ServerConnClosed" summary="Connections gracefully closed" />
     <counter name="ServerConnAborted" summary="Connections aborted" />
     <counter name="ServerConnTimedOut" summary="Connections timed out" />
+    <counter name="ServerConnEvicted" summary="Connections evicted from the server connection table to make room for new peers" />
     <counter name="ServerConnNoSlotRejected" summary="Connections that failed to create due to lack of slots" />
     <counter name="ServerConnRetryRejected" summary="Retries rejected: an invalid or expired token as server, a late or invalid Retry packet as client" />
-    <counter name="ServerConnRetryExpiredRejected" summary="Initials with an expired Retry token, also counted in ServerConnRetryRejected. Each gets an INVALID_TOKEN close so the client reconnects" />
+    <counter name="ServerConnRetryExpiredRejected" summary="Initials with an expired Retry token, also counted in ServerConnRetryRejected; dropped silently" />
+    <counter name="ServerPktAmplificationBlocked" summary="Times sending was held back because the peer address was not yet validated (QUIC anti-amplification limit)" />
     <counter name="ServerPktDecryptFailed" enum="QuicEncryptionLevel" summary="Packets that failed decryption, by encryption level" />
     <counter name="ServerPktNoKeyDropped" enum="QuicEncryptionLevel" summary="Packets dropped because the decryption key was missing, by encryption level" />
     <counter name="ServerPktDropped" enum="QuicPktDropReason" summary="Received packets dropped, by reason" />
     <counter name="ServerPktNoConnDropped" enum="QuicPktType" summary="Packets with an unknown connection ID, by packet type" />
     <counter name="ServerPktRetransmitted" enum="QuicEncryptionLevel" summary="QUIC packets retransmitted, by encryption level" />
-    <counter name="ServerHandshakeCreated" summary="Handshake flows created" />
-    <counter name="ServerHandshakePoolFullRejected" summary="Handshakes dropped due to alloc fail" />
-    <counter name="ServerHandshakeEvicted" summary="Handshakes dropped due to eviction" />
+    <counter name="ServerHandshakeCreated" deprecated="true" summary="Handshake flows created" />
+    <counter name="ServerHandshakePoolFullRejected" deprecated="true" summary="Handshakes dropped due to alloc fail" />
+    <counter name="ServerHandshakeDropped" enum="QuicHandshakeDropReason" summary="Handshakes refused or cut short to protect the validator from overload, by reason" />
+    <counter name="ServerHandshakeEvicted" deprecated="true" summary="Handshakes dropped due to eviction" />
+    <counter name="ServerPktRateLimitDropped" summary="1-RTT packets dropped after decryption by the per-peer rate limit" />
+    <counter name="ServerDatagramRateLimitDropped" summary="DATAGRAM frames dropped by the per-peer rate limit" />
     <counter name="ServerStreamRx" deprecated="true" summary="Stream receive events" />
     <counter name="ServerStreamRxBytes" deprecated="true" summary="Stream payload bytes received" />
     <counter name="ServerFrameRx" enum="QuicFrameType" summary="QUIC frames received, by frame type" />
     <counter name="ServerFrameParseFailed" summary="QUIC frames that failed to parse" />
-    <counter name="ServerPktMetaAcquireAttempted" enum="PktMetaAcquireResult" summary="Attempts to acquire packet metadata for transmission, by result" />
-    <counter name="ServerPktAckProcessed" enum="AckResult" summary="Received packets processed for acknowledgement, by result" />
+    <counter name="ServerPktMetaAcquireAttempted" enum="PktMetaAcquireResult" deprecated="true" summary="Attempts to acquire packet metadata for transmission, by result" />
+    <counter name="ServerPktAckProcessed" enum="AckResult" deprecated="true" summary="Received packets processed for acknowledgement, by result" />
     <histogram name="ServerServiceDurationNanos" min="10" max="100000000" source="ticks">
-        <summary>Duration of one fd_quic_service call that processed a due connection timer</summary>
+        <summary>Duration of one Votor QUIC server service pass (timers or deferred Long Header processing)</summary>
     </histogram>
     <histogram name="ServerPktRxDurationNanos" min="10" max="100000000" source="ticks">
         <summary>Duration of processing one received packet</summary>
