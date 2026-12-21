@@ -158,7 +158,7 @@ typedef struct scenario scenario_t;
 #define F250 OFF( reduce_slot_time_to_250ms )
 #define F200 OFF( reduce_slot_time_to_200ms )
 #define FDD  OFF( double_disinflation_rate  )
-#define FDT  OFF( devnet_and_testnet        )
+#define FIE  OFF( full_inflation_enable     )
 #define E( n ) ( (n)*432000UL )
 
 static scenario_t const scenarios[] = {
@@ -167,14 +167,14 @@ static scenario_t const scenarios[] = {
   {     32UL, 0, 0UL,  0UL, &FD_SLOT_PARAMS_400MS, 5UL, { {F350,40UL}, {F300,70UL}, {F250,100UL}, {F200,130UL}, {FDD,131UL} } },
   {     32UL, 0, 0UL,  0UL, &FD_SLOT_PARAMS_400MS, 5UL, { {F350,40UL}, {F300,70UL}, {F250,100UL}, {F200,130UL}, {FDD,64UL} } },
   {     32UL, 0, 0UL,  0UL, &FD_SLOT_PARAMS_400MS, 4UL, { {F250,40UL}, {F300,70UL}, {F200,200UL}, {FDD,100UL} } },
-  {     32UL, 0, 0UL,  0UL, &FD_SLOT_PARAMS_400MS, 6UL, { {F350,40UL}, {F300,70UL}, {F250,100UL}, {F200,130UL}, {FDT,70UL}, {FDD,150UL} } },
-  {     32UL, 0, 0UL,  0UL, &FD_SLOT_PARAMS_400MS, 2UL, { {FDT,200UL}, {FDD,40UL} } },
+  {     32UL, 0, 0UL,  0UL, &FD_SLOT_PARAMS_400MS, 6UL, { {F350,40UL}, {F300,70UL}, {F250,100UL}, {F200,130UL}, {FIE,70UL}, {FDD,150UL} } },
+  {     32UL, 0, 0UL,  0UL, &FD_SLOT_PARAMS_400MS, 2UL, { {FIE,200UL}, {FDD,40UL} } },
   {     32UL, 0, 0UL,  0UL, &FD_SLOT_PARAMS_250MS, 2UL, { {F250,10UL}, {F200,100UL} } },
   {     32UL, 0, 0UL,  0UL, &FD_SLOT_PARAMS_250MS, 3UL, { {F350,10UL}, {F200,40UL}, {FDD,70UL} } },
   {    128UL, 1, 2UL, 96UL, &FD_SLOT_PARAMS_400MS, 4UL, { {F350,40UL}, {F300,300UL}, {FDD,500UL}, {F200,700UL} } },
   {     32UL, 0, 0UL,  0UL, &FD_SLOT_PARAMS_400MS, 2UL, { {FDD,0UL}, {F200,0UL} } },
-  { 432000UL, 0, 0UL,  0UL, &FD_SLOT_PARAMS_400MS, 1UL, { {FDT,E(150)+5UL} } },
-  { 432000UL, 0, 0UL,  0UL, &FD_SLOT_PARAMS_400MS, 6UL, { {FDT,E(150)+5UL}, {F350,E(900)}, {F300,E(910)+7UL}, {F250,E(920)}, {F200,E(940)+1UL}, {FDD,E(1070)+3UL} } },
+  { 432000UL, 0, 0UL,  0UL, &FD_SLOT_PARAMS_400MS, 1UL, { {FIE,E(150)+5UL} } },
+  { 432000UL, 0, 0UL,  0UL, &FD_SLOT_PARAMS_400MS, 6UL, { {FIE,E(150)+5UL}, {F350,E(900)}, {F300,E(910)+7UL}, {F250,E(920)}, {F200,E(940)+1UL}, {FDD,E(1070)+3UL} } },
 };
 
 struct scenario_vector {

@@ -49,19 +49,14 @@ validator( fd_inflation_t const * inflation, double year) {
 
 /* Calculates the starting slot for inflation from the activation slot. The activation slot is the earliest
     activation slot of the following features:
-    - devnet_and_testnet
     - full_inflation_enable, if full_inflation_vote has been activated
 
     https://github.com/anza-xyz/agave/blob/7117ed9653ce19e8b2dea108eff1f3eb6a3378a7/runtime/src/bank.rs#L2095 */
 static FD_FN_PURE ulong
 get_inflation_start_slot( fd_bank_t const * bank ) {
-  ulong devnet_and_testnet = FD_FEATURE_ACTIVE_BANK( bank, devnet_and_testnet )
-      ? bank->f.features.devnet_and_testnet
+  ulong min_slot = FD_FEATURE_ACTIVE_BANK( bank, full_inflation_enable )
+      ? bank->f.features.full_inflation_enable
       : ULONG_MAX;
-
-  ulong enable = bank->f.features.full_inflation_enable;
-
-  ulong min_slot = fd_ulong_min( enable, devnet_and_testnet );
   if( min_slot == ULONG_MAX ) {
     if( FD_FEATURE_ACTIVE_BANK( bank, pico_inflation ) ) {
       min_slot = bank->f.features.pico_inflation;
