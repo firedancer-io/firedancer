@@ -1,0 +1,208 @@
+#ifndef HEADER_fd_src_waltz_slow_test_slow_enc_h
+#define HEADER_fd_src_waltz_slow_test_slow_enc_h
+
+/* test_slow_enc.h provides QUIC frame encoders for tests. */
+
+#include "fd_slow_frame.h"
+
+FD_PROTOTYPES_BEGIN
+
+/* fd_slow_enc_padding encodes pad_sz PADDING bytes into out[0..out_max).
+   Returns bytes written, or 0 on insufficient space. */
+
+static inline ulong
+fd_slow_enc_padding( uchar * out,
+                     ulong   out_max,
+                     ulong   pad_sz ) {
+  if( FD_UNLIKELY( pad_sz > out_max ) ) return 0UL;
+  if( pad_sz ) fd_memset( out, 0, pad_sz );
+  return pad_sz;
+}
+
+/* fd_slow_enc_ack encodes an ACK frame from range_cnt >= 1 strictly
+   descending, non-adjacent [lo, hi] ranges into out[0..out_max).
+   Returns bytes written, or 0 on error. */
+
+static inline ulong
+fd_slow_enc_ack( uchar *                     out,
+                 ulong                       out_max,
+                 fd_slow_ack_range_t const * ranges,
+                 ulong                       range_cnt,
+                 ulong                       ack_delay ) {
+  if( FD_UNLIKELY( !ranges || !range_cnt ) ) return 0UL;
+  ulong largest_acked = ranges[ 0 ].hi;
+  ulong prev_lo       = ranges[ 0 ].lo;
+  if( FD_UNLIKELY( prev_lo > largest_acked || largest_acked > FD_SLOW_PN_MAX ) ) return 0UL;
+
+  ulong first_range = largest_acked - prev_lo;
+  ulong addl_cnt    = range_cnt - 1UL;
+  if( FD_UNLIKELY( ack_delay > FD_SLOW_VARINT_MAX || addl_cnt > FD_SLOW_VARINT_MAX ) ) return 0UL;
+
+  ulong off = 0UL;
+  ulong hdr_sz = 1UL + fd_slow_varint_sz( largest_acked )
+                     + fd_slow_varint_sz( ack_delay )
+                     + fd_slow_varint_sz( addl_cnt )
+                     + fd_slow_varint_sz( first_range );
+  if( FD_UNLIKELY( hdr_sz > out_max ) ) return 0UL;
+  out[ off++ ] = FD_SLOW_FRAME_ACK;
+  off += fd_slow_varint_enc( out + off, out_max - off, largest_acked );
+  off += fd_slow_varint_enc( out + off, out_max - off, ack_delay );
+  off += fd_slow_varint_enc( out + off, out_max - off, addl_cnt );
+  off += fd_slow_varint_enc( out + off, out_max - off, first_range );
+
+  for( ulong i=1UL; i<range_cnt; i++ ) {
+    ulong lo = ranges[ i ].lo;
+    ulong hi = ranges[ i ].hi;
+    if( FD_UNLIKELY( lo > hi || prev_lo < 2UL || hi > prev_lo - 2UL ) ) return 0UL;
+    ulong gap  = prev_lo - hi - 2UL;
+    ulong rlen = hi - lo;
+
+    if( FD_UNLIKELY( fd_slow_varint_sz( gap ) + fd_slow_varint_sz( rlen ) > out_max - off ) ) return 0UL;
+    off += fd_slow_varint_enc( out + off, out_max - off, gap );
+    off += fd_slow_varint_enc( out + off, out_max - off, rlen );
+    prev_lo = lo;
+  }
+  return off;
+}
+
+/* fd_slow_enc_reset_stream encodes a RESET_STREAM frame into
+   out[0..out_max).  Returns bytes written, or 0 on error. */
+
+static inline ulong
+fd_slow_enc_reset_stream( uchar * out,
+                          ulong   out_max,
+                          ulong   stream_id,
+                          ulong   app_err_code,
+                          ulong   final_size ) {
+  ulong s_sz = fd_slow_varint_sz( stream_id );
+  ulong e_sz = fd_slow_varint_sz( app_err_code );
+  ulong f_sz = fd_slow_varint_sz( final_size );
+  if( FD_UNLIKELY( !s_sz || !e_sz || !f_sz ) ) return 0UL;
+  ulong need = 1UL + s_sz + e_sz + f_sz;
+  if( FD_UNLIKELY( need > out_max ) ) return 0UL;
+
+  ulong off = 0UL;
+  out[ off++ ] = FD_SLOW_FRAME_RESET_STREAM;
+  off += fd_slow_varint_enc( out + off, out_max - off, stream_id );
+  off += fd_slow_varint_enc( out + off, out_max - off, app_err_code );
+  off += fd_slow_varint_enc( out + off, out_max - off, final_size );
+  return off;
+}
+
+/* fd_slow_enc_stop_sending encodes a STOP_SENDING frame into
+   out[0..out_max).  Returns bytes written, or 0 on error. */
+
+static inline ulong
+fd_slow_enc_stop_sending( uchar * out,
+                          ulong   out_max,
+                          ulong   stream_id,
+                          ulong   app_err_code ) {
+  ulong s_sz = fd_slow_varint_sz( stream_id );
+  ulong e_sz = fd_slow_varint_sz( app_err_code );
+  if( FD_UNLIKELY( !s_sz || !e_sz ) ) return 0UL;
+  ulong need = 1UL + s_sz + e_sz;
+  if( FD_UNLIKELY( need > out_max ) ) return 0UL;
+
+  ulong off = 0UL;
+  out[ off++ ] = FD_SLOW_FRAME_STOP_SENDING;
+  off += fd_slow_varint_enc( out + off, out_max - off, stream_id );
+  off += fd_slow_varint_enc( out + off, out_max - off, app_err_code );
+  return off;
+}
+
+/* fd_slow_enc_max_data encodes a MAX_DATA frame into out[0..out_max).
+   Returns bytes written, or 0 on error. */
+
+static inline ulong
+fd_slow_enc_max_data( uchar * out,
+                      ulong   out_max,
+                      ulong   max_data ) {
+  if( FD_UNLIKELY( out_max < 1UL ) ) return 0UL;
+  out[ 0 ] = FD_SLOW_FRAME_MAX_DATA;
+  ulong n = fd_slow_varint_enc( out + 1UL, out_max - 1UL, max_data );
+  return n ? (1UL + n) : 0UL;
+}
+
+/* fd_slow_enc_max_stream_data encodes a MAX_STREAM_DATA frame into
+   out[0..out_max).  Returns bytes written, or 0 on error. */
+
+static inline ulong
+fd_slow_enc_max_stream_data( uchar * out,
+                             ulong   out_max,
+                             ulong   stream_id,
+                             ulong   max_stream_data ) {
+  ulong s_sz = fd_slow_varint_sz( stream_id );
+  ulong m_sz = fd_slow_varint_sz( max_stream_data );
+  if( FD_UNLIKELY( !s_sz || !m_sz ) ) return 0UL;
+  ulong need = 1UL + s_sz + m_sz;
+  if( FD_UNLIKELY( need > out_max ) ) return 0UL;
+
+  ulong off = 0UL;
+  out[ off++ ] = FD_SLOW_FRAME_MAX_STREAM_DATA;
+  off += fd_slow_varint_enc( out + off, out_max - off, stream_id );
+  off += fd_slow_varint_enc( out + off, out_max - off, max_stream_data );
+  return off;
+}
+
+/* fd_slow_enc_max_streams encodes a MAX_STREAMS frame (uni when is_uni
+   is non-zero, else bidi) into out[0..out_max).  Returns bytes written,
+   or 0 on error. */
+
+static inline ulong
+fd_slow_enc_max_streams( uchar * out,
+                         ulong   out_max,
+                         int     is_uni,
+                         ulong   max_streams ) {
+  if( FD_UNLIKELY( out_max < 1UL || max_streams > (1UL<<60) ) ) return 0UL;
+  out[ 0 ] = is_uni ? FD_SLOW_FRAME_MAX_STREAMS_UNI : FD_SLOW_FRAME_MAX_STREAMS_BIDI;
+  ulong n = fd_slow_varint_enc( out + 1UL, out_max - 1UL, max_streams );
+  return n ? (1UL + n) : 0UL;
+}
+
+/* fd_slow_enc_new_cid encodes a NEW_CONNECTION_ID frame into
+   out[0..out_max).  Returns bytes written, or 0 on error. */
+
+static inline ulong
+fd_slow_enc_new_cid( uchar *       out,
+                     ulong         out_max,
+                     ulong         seq,
+                     ulong         retire_prior_to,
+                     uchar const * cid,
+                     ulong         cid_len,
+                     uchar const   reset_token[ 16 ] ) {
+  if( FD_UNLIKELY( retire_prior_to > seq ) ) return 0UL;
+  if( FD_UNLIKELY( cid_len < 1UL || cid_len > FD_SLOW_CID_SZ_MAX || !cid ) ) return 0UL;
+
+  ulong sq_sz = fd_slow_varint_sz( seq );
+  ulong rt_sz = fd_slow_varint_sz( retire_prior_to );
+  if( FD_UNLIKELY( !sq_sz || !rt_sz ) ) return 0UL;
+  ulong need = 1UL + sq_sz + rt_sz + 1UL + cid_len + 16UL;
+  if( FD_UNLIKELY( need > out_max ) ) return 0UL;
+
+  ulong off = 0UL;
+  out[ off++ ] = FD_SLOW_FRAME_NEW_CID;
+  off += fd_slow_varint_enc( out + off, out_max - off, seq );
+  off += fd_slow_varint_enc( out + off, out_max - off, retire_prior_to );
+  out[ off++ ] = (uchar)cid_len;
+  fd_memcpy( out + off, cid, cid_len );
+  off += cid_len;
+  fd_memcpy( out + off, reset_token, 16UL );
+  return off + 16UL;
+}
+
+/* fd_slow_enc_path_challenge encodes a PATH_CHALLENGE frame into
+   out[0..out_max).  Returns bytes written, or 0 on error. */
+
+static inline ulong
+fd_slow_enc_path_challenge( uchar *     out,
+                            ulong       out_max,
+                            uchar const data[ 8 ] ) {
+  if( FD_UNLIKELY( out_max < 9UL ) ) return 0UL;
+  out[ 0 ] = FD_SLOW_FRAME_PATH_CHALLENGE;
+  FD_STORE( ulong, out + 1UL, FD_LOAD( ulong, data ) );
+  return 9UL;
+}
+
+FD_PROTOTYPES_END
+
+#endif /* HEADER_fd_src_waltz_slow_test_slow_enc_h */
