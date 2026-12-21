@@ -7,7 +7,9 @@
 #include "../fd_system_ids.h"
 #include "../fd_runtime_stack_tmpl.h"
 #include "../../stakes/fd_stake_types.h"
+#include "../../stakes/fd_stakes.h"
 #include "../program/vote/fd_vote_codec.h"
+#include "../sysvar/fd_sysvar_epoch_rewards.h"
 #include "../sysvar/fd_sysvar_epoch_schedule.h"
 #include "../sysvar/fd_sysvar_stake_history.h"
 #include "../../progcache/fd_progcache_admin.h"
@@ -596,13 +598,21 @@ fd_solfuzz_pb_collect_stake_delegations( fd_solfuzz_runner_t *             runne
                                    warmup_cooldown_rate_epoch,
                                    bank->stake_delegations_fork_id );
 
+  fd_sysvar_epoch_rewards_t epoch_rewards[1];
+  int in_rewards = fd_sysvar_epoch_rewards_read( runner->accdb, bank->accdb_fork_id, epoch_rewards ) && epoch_rewards->active;
+
   ulong cnt = 0UL;
   fd_stake_delegations_iter_t iter_[1];
   for( fd_stake_delegations_iter_t * iter = fd_stake_delegations_iter_init( iter_, stake_delegations );
        !fd_stake_delegations_iter_done( iter );
        fd_stake_delegations_iter_next( iter ) ) {
+    fd_stake_delegation_t const * d = fd_stake_delegations_iter_ele( iter );
+    if( FD_FEATURE_ACTIVE_BANK( bank, remove_inactive_stakes ) &&
+        fd_stake_delegation_is_inactive( d, bank->f.epoch, stake_history, warmup_cooldown_rate_epoch ) &&
+        ( !in_rewards || fd_stake_delegation_is_inactive( d, fd_ulong_sat_sub( bank->f.epoch, 1UL ), stake_history, warmup_cooldown_rate_epoch ) ) ) {
+      continue;
+    }
     if( FD_UNLIKELY( cnt>=out_max ) ) abort();
-    fd_stake_delegation_t const *     d = fd_stake_delegations_iter_ele( iter );
     fd_exec_test_stake_delegation_t * o = &out[ cnt++ ];
     fd_memcpy( o->stake_account, d->stake_account.uc, sizeof(fd_pubkey_t) );
     fd_memcpy( o->vote_account,  d->vote_account.uc,  sizeof(fd_pubkey_t) );
