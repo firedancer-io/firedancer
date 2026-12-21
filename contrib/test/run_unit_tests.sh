@@ -22,7 +22,6 @@ declare -A TEST_GIGANTIC_PAGES=(
   [test_ssmanifest_parser]=2
   [test_snapin_tile]=2
   [test_replay_tile]=2
-  [test_quic_server]=2
 )
 
 # Read command-line args
