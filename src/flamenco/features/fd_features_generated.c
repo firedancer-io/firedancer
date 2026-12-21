@@ -2316,7 +2316,8 @@ fd_feature_id_t const ids[] = {
                                  /* RMsTKfD6hZnBhhNvgGBeKNrqCNkeoP3DYYxNtcuWtRg */
     .name                      = "remove_inactive_stakes",
     .implemented               = 1,
-    .cleaned_up                = 0 },
+    .cleaned_up                = 0,
+    .hardcode_for_fuzzing      = 1 },
 
   { .index                     = offsetof(fd_features_t, alpenglow)>>3,
     .id                        = {"\x85\xef\x0f\xe4\x19\x36\x51\xb2\xce\x05\xd0\x3e\x6a\xc1\x16\x80\x53\x9b\x0a\x2e\xf6\xba\xa0\xe8\x3a\x98\x02\x13\x0b\xdf\x14\x73"},
