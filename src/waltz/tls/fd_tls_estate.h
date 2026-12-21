@@ -143,7 +143,7 @@ FD_PROTOTYPES_END
 
 struct fd_tls_estate_srv {
   /* TLS base (hs) handles are deliberately placed at the start.
-   Allows for type punning between fd_quic_tls_hs_t and
+   Allows for type punning between fd_tls_estate_base_t and
    fd_tls_estate_{srv,cli}_t.  DO NOT MOVE.
    Type of handshake object depends on is_server. */
   fd_tls_estate_base_t base;
@@ -202,7 +202,7 @@ FD_PROTOTYPES_END
 
 struct fd_tls_estate_cli {
   /* TLS handshake handles are deliberately placed at the start.
-   Allows for type punning between fd_quic_tls_hs_t and
+   Allows for type punning between fd_tls_estate_base_t and
    fd_tls_estate_{srv,cli}_t.  DO NOT MOVE.
    Type of handshake object depends on is_server. */
   fd_tls_estate_base_t base;

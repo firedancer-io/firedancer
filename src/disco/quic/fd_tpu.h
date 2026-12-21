@@ -42,9 +42,9 @@ typedef struct fd_tpu_msg fd_tpu_msg_t;
 #define FD_TPU_REASM_STATE_PUB  ((uchar)2)  /* published */
 
 /* fd_tpu_reasm_t handles incoming data fragments of TPU/QUIC streams.
-   Frags are expected to be provided via fd_quic callback.  Each
-   tpu_reasm object may only serve a single fd_quic object.  Dispatches
-   reassembled messages to an mcache.)  Should not be persisted.
+   Frags are fed by the QUIC tile as STREAM frames arrive.  Each
+   tpu_reasm object serves a single QUIC tile.  Dispatches reassembled
+   messages to an mcache.  Should not be persisted.
 
    ### Flow Control
 
