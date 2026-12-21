@@ -1,7 +1,7 @@
 [
   {"name":"deprecate_rewards_sysvar","implemented":1,"pubkey":"GaBtBJvmS4Arjj5W1NmFcyvPjsHN38UGYDq2MDwbs9Qu","cleaned_up":1,"hardcode_for_fuzzing":1},
   {"name":"pico_inflation","implemented":1,"pubkey":"4RWNif6C2WCNiKVW7otP4G7dkmkHGyKQWRpuZ1pxKU5m","hardcode_for_fuzzing":1},
-  {"name":"devnet_and_testnet","implemented":1,"pubkey":"DT4n6ABDqs6w4bnfwrXT9rsprcPf6cdDga1egctaPkLC"},
+  {"name":"devnet_and_testnet","implemented":1,"pubkey":"DT4n6ABDqs6w4bnfwrXT9rsprcPf6cdDga1egctaPkLC","reverted":1},
   {"name":"full_inflation_vote","implemented":1,"pubkey":"BzBBveUDymEYoYzcMWNQCx3cd4jQs7puaVFHLtsbB6fm","cleaned_up":1,"hardcode_for_fuzzing":1},
   {"name":"full_inflation_enable","implemented":1,"pubkey":"7XRJcS5Ud5vxGB54JbK9N2vBZVwnwdBNeJW1ibRgD9gx","hardcode_for_fuzzing":1},
   {"name":"secp256k1_program_enabled","implemented":1,"pubkey":"E3PHP7w8kB7np3CTQ1qQ2tW3KCtjRSXBQgW9vM2mWv2Y","cleaned_up":1,"hardcode_for_fuzzing":1},

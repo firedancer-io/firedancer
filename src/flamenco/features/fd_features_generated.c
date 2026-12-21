@@ -23,7 +23,8 @@ fd_feature_id_t const ids[] = {
                                  /* DT4n6ABDqs6w4bnfwrXT9rsprcPf6cdDga1egctaPkLC */
     .name                      = "devnet_and_testnet",
     .implemented               = 1,
-    .cleaned_up                = 0 },
+    .cleaned_up                = 0,
+    .reverted                  = 1 },
 
   { .index                     = offsetof(fd_features_t, full_inflation_vote)>>3,
     .id                        = {"\xa3\x3a\x7e\xd2\x59\x88\xe1\x47\x3f\x2d\xd4\xb8\xd8\x11\xea\x38\x4d\xf8\x81\x37\x10\xd2\x32\xe0\xaf\xc1\x60\x43\xf1\xbf\xbf\xac"},
