@@ -2454,6 +2454,9 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
   uint acc     [ FD_ACCDB_MAX_ACQUIRE_CNT ];  /* the version found (UINT_MAX: none) */
   uint map_idx [ FD_ACCDB_MAX_ACQUIRE_CNT ];
   for( ulong i=0UL; i<pubkeys_cnt; i++ ) {
+#if FD_TMPL_USE_HANDHOLDING
+    FD_TEST( writable[ i ]>=FD_ACCDB_ACQUIRE_READ && writable[ i ]<=FD_ACCDB_ACQUIRE_WRITE_LAZY );
+#endif
     map_idx[ i ] = (uint)( fd_hash32( pubkeys[ i ], accdb->shmem->seed )&(accdb->shmem->chain_cnt-1UL) );
     __builtin_prefetch( &accdb->acc_map[ map_idx[ i ] ], 0, 3 );
   }
@@ -2668,7 +2671,9 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
     out->_acc      = acc[ i ];
     out->_cidx     = FD_ACCDB_ACC_CIDX_INVAL;
     out->_staging  = writable[ i ] ? staging[ i ] : FD_ACCDB_ACC_CIDX_INVAL;
-    out->_overwrite = 0;
+    out->_overwrite    = 0;
+    out->_lazy_copied  = 0U;
+    out->_staging_data = writable[ i ] ? (uchar *)( line_at( accdb, staging[ i ] )+1UL ) : NULL;
     if( FD_UNLIKELY( writable[ i ] ) ) {
       out->_fork_id     = fork_id.val;
       out->_generation  = fork->shmem->generation;
@@ -2677,7 +2682,7 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
 
     /* Not found: empty */
     if( FD_UNLIKELY( acc[ i ]==UINT_MAX ) ) {
-      out->data       = writable[ i ] ? (uchar *)( line_at( accdb, staging[ i ] )+1UL ) : NULL;
+      out->data       = out->_staging_data;
       out->data_len   = 0UL;
       out->lamports   = 0UL;
       out->executable = 0;
@@ -2724,11 +2729,12 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
     out->prior_data       = (uchar *)( l+1UL );
     FD_TEST( out->data_len<=(10UL<<20) );
 
-    /* Data: readers use the line, writers a copy in their staging line */
-    if( FD_LIKELY( !writable[ i ] ) ) {
+    /* Data: readers and lazy writers alias the held cache line; eager
+       writers (and zero-length lazy writers) use their staging line. */
+    if( FD_LIKELY( !writable[ i ] || ( writable[ i ]==FD_ACCDB_ACQUIRE_WRITE_LAZY && out->data_len ) ) ) {
       out->data = (uchar *)( l+1UL );
     } else {
-      out->data = (uchar *)( line_at( accdb, staging[ i ] )+1UL );
+      out->data = out->_staging_data;
       fd_memcpy( out->data, l+1UL, out->data_len );
       accdb->metrics->bytes_copied += out->data_len;
     }
@@ -2803,23 +2809,22 @@ commit_dst( fd_accdb_t * accdb,
   return FD_ACCDB_ACC_CIDX_INVAL;
 }
 
-/* commit_disk writes a committed account straight from its staging
-   line to a new disk record and returns the record's offset.  For when
-   commit_dst finds no line: the account is then published unbound. */
+/* commit_disk writes a committed account straight to a new disk record
+   and returns the record's offset.  For when commit_dst finds no line:
+   the account is then published unbound. */
 
 static __attribute__((noinline,cold)) ulong
-commit_disk( fd_accdb_t *                  accdb,
-             fd_acc_t const *              a,
-             uint                          generation,
-             fd_accdb_cache_line_t const * staging ) {
+commit_disk( fd_accdb_t *     accdb,
+             fd_acc_t const * a,
+             uint             generation ) {
   fd_accdb_disk_meta_t hdr;
   fd_memcpy( hdr.pubkey, a->pubkey, 32UL );
   hdr.size       = (uint)a->data_len;
   hdr.generation = generation;
   fd_memcpy( hdr.owner, a->owner, 32UL );
   struct iovec iov[ 2 ] = {
-    { .iov_base = &hdr,                    .iov_len = sizeof(fd_accdb_disk_meta_t) },
-    { .iov_base = (void *)( staging+1UL ), .iov_len = a->data_len                  },
+    { .iov_base = &hdr,    .iov_len = sizeof(fd_accdb_disk_meta_t) },
+    { .iov_base = a->data, .iov_len = a->data_len                  },
   };
   ulong sz  = sizeof(fd_accdb_disk_meta_t)+a->data_len;
   ulong off = allocate_next_write( accdb, sz );
@@ -2827,6 +2832,20 @@ commit_disk( fd_accdb_t *                  accdb,
   FD_ATOMIC_FETCH_AND_ADD( &accdb->shmem->shmetrics->disk_used_bytes, sz );
   fd_racesan_hook( "accdb_commit:post_disk" );
   return off;
+}
+
+/* line_fill writes a committed account's owner and data into line L,
+   skipping the data when it is already L's (an untouched lazy write). */
+
+static inline void
+line_fill( fd_accdb_t *            accdb,
+           fd_accdb_cache_line_t * L,
+           fd_acc_t const *        a ) {
+  fd_memcpy( L->owner, a->owner, 32UL );
+  if( FD_LIKELY( a->data!=(uchar *)( L+1UL ) ) ) {
+    fd_memcpy( L+1UL, a->data, a->data_len );
+    accdb->metrics->bytes_copied += a->data_len;
+  }
 }
 
 /* release_inner commits or discards one group of acquired accounts. */
@@ -2846,6 +2865,7 @@ release_inner( fd_accdb_t * accdb,
 #endif
     /* Discard: free the staging line */
     if( FD_LIKELY( !a->_writable ) ) continue;
+    accdb->metrics->bytes_copied += a->_lazy_copied;
     uint s = a->_staging;
     if( FD_LIKELY( !a->commit ) ) { line_free( accdb, s ); continue; }
 
@@ -2869,23 +2889,23 @@ release_inner( fd_accdb_t * accdb,
       accdb->metrics->accounts_committed_overwrite_per_class[ c ]++;
 
       /* Rewrite the line in place if no evictor has it, else move.  The
-         largest class always moves: its staging line is adopted as is
-         (commit_dst), which saves copying up to 10 MiB. */
+         largest class moves unless its data is still shared: its staging
+         line is adopted as is (commit_dst), which saves copying up to
+         10 MiB. */
       uint                    og = a->_cidx;
       fd_accdb_cache_line_t * L  = line_at( accdb, og );
       uint                    D;
-      if( c!=FD_ACCDB_CACHE_CLASS_CNT-1UL && FD_ACCDB_ACC_CIDX_CLASS( og )==c && FD_VOLATILE_CONST( L->state )==FD_ACCDB_LINE_SHARED ) {
+      if( ( fd_accdb_acc_data_is_shared( a ) || c!=FD_ACCDB_CACHE_CLASS_CNT-1UL ) && FD_ACCDB_ACC_CIDX_CLASS( og )==c && FD_VOLATILE_CONST( L->state )==FD_ACCDB_LINE_SHARED ) {
         D = og;
         line_seq_open( L );
-        fd_memcpy( L->owner, a->owner, 32UL );
-        fd_memcpy( L+1UL, line_at( accdb, s )+1UL, a->data_len );
+        line_fill( accdb, L, a );
         line_seq_close( L );
         line_free( accdb, s );
       } else {
         D = commit_dst( accdb, c, s );
         if( FD_UNLIKELY( D==FD_ACCDB_ACC_CIDX_INVAL ) ) {
           /* No line: commit to disk, then unbind (og is now an orphan) */
-          ulong off = commit_disk( accdb, a, m->key.generation, line_at( accdb, s ) );
+          ulong off = commit_disk( accdb, a, m->key.generation );
           line_free( accdb, s );
           FD_COMPILER_MFENCE();  /* the record before its offset */
           fd_accdb_acc_xchg_offset( m, off );
@@ -2894,12 +2914,11 @@ release_inner( fd_accdb_t * accdb,
           continue;
         }
         fd_accdb_cache_line_t * Ld = line_at( accdb, D );
-        fd_memcpy( Ld->owner, a->owner, 32UL );
-        if( D!=s ) { fd_memcpy( Ld+1UL, line_at( accdb, s )+1UL, a->data_len ); line_free( accdb, s ); }
+        line_fill( accdb, Ld, a );
+        if( D!=s ) line_free( accdb, s );
         Ld->acc_idx = a->_acc;
         line_seq_close( Ld );
       }
-      accdb->metrics->bytes_copied += a->data_len;
 
       /* Point the word at D, then mark it dirty */
       FD_COMPILER_MFENCE();  /* D's bytes before the word: readers that see it read them */
@@ -2917,14 +2936,13 @@ release_inner( fd_accdb_t * accdb,
     ulong                   off = FD_ACCDB_OFF_DIRTY( D );
     fd_accdb_cache_line_t * Ld  = NULL;
     if( FD_UNLIKELY( D==FD_ACCDB_ACC_CIDX_INVAL ) ) {
-      off = commit_disk( accdb, a, a->_generation, line_at( accdb, s ) );
+      off = commit_disk( accdb, a, a->_generation );
       line_free( accdb, s );
       es &= ~FD_ACCDB_SIZE_CACHE_VALID_BIT;
     } else {
       Ld = line_at( accdb, D );
-      fd_memcpy( Ld->owner, a->owner, 32UL );
-      if( D!=s ) { fd_memcpy( Ld+1UL, line_at( accdb, s )+1UL, a->data_len ); line_free( accdb, s ); }
-      accdb->metrics->bytes_copied += a->data_len;
+      line_fill( accdb, Ld, a );
+      if( D!=s ) line_free( accdb, s );
     }
 
     /* Fill a new accmeta (unreachable until the head CAS) */
@@ -3030,7 +3048,16 @@ fd_accdb_write_one( fd_accdb_t *       accdb,
                     fd_accdb_fork_id_t fork_id,
                     uchar const *      pubkey ) {
   fd_acc_t acc;
-  fd_accdb_acquire( accdb, fork_id, 1UL, &pubkey, (int[]){1}, &acc );
+  fd_accdb_acquire( accdb, fork_id, 1UL, &pubkey, (int[]){ FD_ACCDB_ACQUIRE_WRITE }, &acc );
+  return acc;
+}
+
+fd_acc_t
+fd_accdb_write_one_lazy( fd_accdb_t *       accdb,
+                         fd_accdb_fork_id_t fork_id,
+                         uchar const *      pubkey ) {
+  fd_acc_t acc;
+  fd_accdb_acquire( accdb, fork_id, 1UL, &pubkey, (int[]){ FD_ACCDB_ACQUIRE_WRITE_LAZY }, &acc );
   return acc;
 }
 

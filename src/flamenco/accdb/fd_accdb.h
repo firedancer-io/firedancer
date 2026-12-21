@@ -44,16 +44,58 @@ struct fd_accdb_entry {
   uint    _acc_map_idx;
 
   /* _acc is the version acquired (UINT_MAX if none), _cidx the line
-     held for it, and _staging (writable only) the 10 MiB line the
-     account is written in.  Lines are packed cidx (class, index). */
+     held for it, _staging (writable only) the 10 MiB line the account
+     is written in, _staging_data its payload pointer (NULL for read-only
+     acquires), and _lazy_copied the bytes a lazy write copied there.
+     Lines are packed cidx (class, index). */
   uint    _acc;
   uint    _cidx;
   uint    _staging;
+  uint    _lazy_copied;
+  uchar * _staging_data;
 };
 
 typedef struct fd_accdb_entry fd_acc_t;
 
+/* Acquire modes for the writable array of fd_accdb_acquire*.  WRITE
+   copies the account's data into its staging buffer up front.
+   WRITE_LAZY leaves data shared with prior_data, and the caller must
+   call fd_accdb_acc_data_mut before writing to it. */
+
+#define FD_ACCDB_ACQUIRE_READ       (0)
+#define FD_ACCDB_ACQUIRE_WRITE      (1)
+#define FD_ACCDB_ACQUIRE_WRITE_LAZY (2)
+
 FD_PROTOTYPES_BEGIN
+
+/* fd_accdb_acc_data_is_shared returns 1 if acc is a lazy write whose
+   data is still the shared cache line, not its staging buffer. */
+
+static inline int
+fd_accdb_acc_data_is_shared( fd_acc_t const * acc ) {
+  return acc->_staging_data!=NULL && acc->data!=acc->_staging_data;
+}
+
+/* fd_accdb_acc_data_mut makes acc->data writable and returns it.  Data
+   that is still shared moves to the staging buffer, keeping only the
+   first keep_len bytes (at most data_len); the rest is stale until the
+   caller writes it.  Otherwise this is a no-op. */
+
+static inline uchar *
+fd_accdb_acc_data_mut( fd_acc_t * acc,
+                       ulong      keep_len ) {
+  if( FD_UNLIKELY( fd_accdb_acc_data_is_shared( acc ) ) ) {
+#if FD_TMPL_USE_HANDHOLDING
+    FD_TEST( keep_len<=acc->data_len );
+#endif
+    if( keep_len ) {
+      fd_memcpy( acc->_staging_data, acc->data, keep_len );
+      acc->_lazy_copied = (uint)keep_len;
+    }
+    acc->data = acc->_staging_data;
+  }
+  return acc->data;
+}
 
 FD_FN_CONST ulong
 fd_accdb_align( void );
@@ -296,8 +338,8 @@ fd_accdb_purge( fd_accdb_t *       accdb,
    pubkeys_cnt is the number of accounts to acquire, at most
    FD_ACCDB_MAX_TX_ACCOUNT_LOCKS for fd_accdb_acquire, and pubkeys is an
    array of pointers to the 32-byte pubkeys of the accounts to acquire.
-   writable is an array of flags indicating whether each corresponding
-   account in pubkeys is being acquired for read (0) or write (1).
+   writable is an array with the FD_ACCDB_ACQUIRE_* mode of each
+   corresponding account in pubkeys.
    Writes provide a temporary buffer of 10MiB in all cases, which the
    caller can use for staging changes to the data, and this allows
    account resizing, or cancelling of any data written (for example if a
@@ -446,6 +488,14 @@ fd_acc_t
 fd_accdb_write_one( fd_accdb_t *       accdb,
                     fd_accdb_fork_id_t fork_id,
                     uchar const *      pubkey );
+
+/* fd_accdb_write_one_lazy is fd_accdb_write_one with
+   FD_ACCDB_ACQUIRE_WRITE_LAZY. */
+
+fd_acc_t
+fd_accdb_write_one_lazy( fd_accdb_t *       accdb,
+                         fd_accdb_fork_id_t fork_id,
+                         uchar const *      pubkey );
 
 void
 fd_accdb_unwrite_one( fd_accdb_t * accdb,
