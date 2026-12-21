@@ -1,12 +1,107 @@
 #ifndef HEADER_fd_src_waltz_slow_test_slow_enc_h
 #define HEADER_fd_src_waltz_slow_test_slow_enc_h
 
-/* test_slow_enc.h provides QUIC packet and frame encoders for tests. */
+/* test_slow_enc.h provides ACK range extraction and QUIC packet and
+   frame encoders for tests. */
 
+#include "fd_slow_ack.h"
 #include "fd_slow_frame.h"
 #include "fd_slow_pkt.h"
 
 FD_PROTOTYPES_BEGIN
+
+/* fd_slow_ack_extract_ranges extracts up to max_ranges descending
+   contiguous [lo, hi] packet number ranges into out_ranges.  Returns
+   the number of ranges written. */
+
+static inline uint
+fd_slow_ack_extract_ranges( fd_slow_ack_t const * ack,
+                            fd_slow_ack_range_t * out_ranges,
+                            uint                  max_ranges ) {
+  ulong hi_pn = ack->largest_rx_pn;
+  if( FD_UNLIKELY( hi_pn == FD_SLOW_ACK_PN_NONE || !max_ranges ) ) {
+    return 0U;
+  }
+
+  uint cap       = fd_uint_min( max_ranges, FD_SLOW_ACK_RANGE_MAX );
+  uint cnt       = 0U;
+  int  in_run    = 0;
+  uint run_start = 0U;
+
+  /* Single-pass word-by-word register scan: each mask[wi] is loaded
+     once; all-zero and all-one words skip 64 bits in 1 compare. */
+  for( uint wi=0U; wi<FD_SLOW_ACK_WIN_WORDS; wi++ ) {
+    ulong w    = ack->mask[ wi ];
+    uint  base = wi << 6;
+
+    if( w == ~0UL ) {
+      if( !in_run ) {
+        run_start = base;
+        in_run    = 1;
+      }
+      continue;
+    }
+    if( w == 0UL ) {
+      if( in_run ) {
+        out_ranges[ cnt ].hi = hi_pn - (ulong)run_start;
+        out_ranges[ cnt ].lo = hi_pn - (ulong)(base - 1U);
+        cnt++;
+        if( cnt >= cap ) return cnt;
+        in_run = 0;
+      }
+      continue;
+    }
+
+    uint b = 0U;
+    if( in_run ) {
+      if( !(w & 1UL) ) {
+        out_ranges[ cnt ].hi = hi_pn - (ulong)run_start;
+        out_ranges[ cnt ].lo = hi_pn - (ulong)(base - 1U);
+        cnt++;
+        if( cnt >= cap ) return cnt;
+        in_run = 0;
+      } else {
+        /* w != ~0UL and bit 0 is 1 -> first 0-bit is in [1, 63] */
+        uint z = (uint)fd_ulong_find_lsb( ~w );
+        out_ranges[ cnt ].hi = hi_pn - (ulong)run_start;
+        out_ranges[ cnt ].lo = hi_pn - (ulong)(base + z - 1U);
+        cnt++;
+        if( cnt >= cap ) return cnt;
+        in_run = 0;
+        b  = z;
+        w >>= z;
+      }
+    }
+
+    while( w ) {
+      uint s = (uint)fd_ulong_find_lsb( w );
+      b  += s;
+      w >>= s;
+      /* Bit 0 of w is now 1; since w != ~0UL (when b==0) or top b bits
+         are 0 (when b>0), ~w is guaranteed non-zero and run1 <= 64-b. */
+      uint run1 = (uint)fd_ulong_find_lsb( ~w );
+      if( b + run1 == 64U ) {
+        run_start = base + b;
+        in_run    = 1;
+        break;
+      }
+      out_ranges[ cnt ].hi = hi_pn - (ulong)(base + b);
+      out_ranges[ cnt ].lo = hi_pn - (ulong)(base + b + run1 - 1U);
+      cnt++;
+      if( cnt >= cap ) return cnt;
+      b  += run1;
+      w >>= run1;
+    }
+  }
+
+  if( in_run && cnt < cap ) {
+    out_ranges[ cnt ].hi = hi_pn - (ulong)run_start;
+    out_ranges[ cnt ].lo = hi_pn - 255UL;
+    cnt++;
+  }
+
+  return cnt;
+}
 
 /* fd_slow_enc_handshake_hdr encodes an unprotected QUIC v1 Handshake
    header into out[0..out_max).  Returns header bytes written, or 0 on
