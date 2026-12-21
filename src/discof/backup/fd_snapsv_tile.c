@@ -10,8 +10,9 @@
    This tile uses io_uring for network and file I/O.
 
    snapsv is fully cooperatively scheduled using io_uring waits.
-   It wakes on network events, timeouts, file I/O completions, and
-   futex wakes (new tango messages).
+   It wakes on network events, timeouts, and file I/O completions.
+   New tango messages are polled, so they are noticed within
+   FD_SNAPSV_WAKE_PERIOD.
 
    Scheduling is event-driven (lazy).  Completions drive most I/O;
    the heartbeat also submits shutdowns for idle connections. */
@@ -29,7 +30,6 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/types.h>
-#include <linux/futex.h>
 #include "../../util/io_uring/fd_io_uring.h"
 #include "../../util/io_uring/fd_io_uring_setup.h"
 #include "../../util/io_uring/fd_io_uring_register.h"
@@ -230,10 +230,8 @@ struct fd_snapsv {
     ulong  mtu;
 
     fd_frag_meta_t const * mcache;
-    ulong const *          seq_prod; /* mcache->seq[0] */
     ulong                  seq_cons; /* last consumed seq */
     uint                   depth;
-    uint                   futex_armed:1;
   } in[ IN_LINK_MAX ];
 
   /* streaming access logs */
@@ -266,7 +264,6 @@ union snapsv_udata {
 #define UDATA_OP_WRITE_HDR    ((uchar)4) /* write response header */
 #define UDATA_OP_SHOVEL_DISK  ((uchar)5) /* read snapshot data */
 #define UDATA_OP_SHOVEL_NET   ((uchar)6) /* send snapshot data */
-#define UDATA_OP_FUTEX        ((uchar)7) /* wait for tango frag */
 #define UDATA_OP_TIMEOUT      ((uchar)8) /* linked socket op timeout */
 #define UDATA_OP_SHUTDOWN     ((uchar)9) /* idle sweep socket shutdown */
   };
@@ -428,7 +425,9 @@ privileged_init( fd_topo_t const *      topo,
   params->flags |= FD_IORING_SETUP_COOP_TASKRUN;
 
   if( FD_UNLIKELY( !fd_io_uring_init_shmem( ctx->ring, params, ctx->ring_shmem, sq_depth, cq_depth ) ) ) {
-    FD_LOG_ERR(( "fd_io_uring_init_shmem failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+    FD_LOG_ERR(( "fd_io_uring_init_shmem failed (%i-%s); [snapshots.server] requires io_uring "
+                 "NO_MMAP support (Linux 6.5+), or set [snapshots.server.enabled = false]",
+                 errno, fd_io_strerror( errno ) ));
   }
 
   /* registered buffer to help with DMA */
@@ -463,7 +462,6 @@ privileged_init( fd_topo_t const *      topo,
     { .opcode = FD_IORING_RESTRICTION_SQE_OP, .sqe_op = FD_IORING_OP_RECV         },
     { .opcode = FD_IORING_RESTRICTION_SQE_OP, .sqe_op = FD_IORING_OP_SEND         },
     { .opcode = FD_IORING_RESTRICTION_SQE_OP, .sqe_op = FD_IORING_OP_READ_FIXED   },
-    { .opcode = FD_IORING_RESTRICTION_SQE_OP, .sqe_op = FD_IORING_OP_FUTEX_WAIT   },
     { .opcode = FD_IORING_RESTRICTION_SQE_OP, .sqe_op = FD_IORING_OP_LINK_TIMEOUT },
     { .opcode = FD_IORING_RESTRICTION_SQE_OP, .sqe_op = FD_IORING_OP_SHUTDOWN     },
     { .opcode      = FD_IORING_RESTRICTION_REGISTER_OP, /* deregister files */
@@ -538,9 +536,7 @@ unprivileged_init( fd_topo_t const *      topo,
     FD_CHECK_ERR( depth<=UINT_MAX, "input link mcache too deep" );
     ctx->in[ i ].mcache      = link->mcache;
     ctx->in[ i ].depth       = (uint)depth;
-    ctx->in[ i ].seq_prod    = fd_mcache_seq_laddr_const( link->mcache );
     ctx->in[ i ].seq_cons    = ULONG_MAX;
-    ctx->in[ i ].futex_armed = 0;
   }
 
   FD_CHECK_ERR( tile->out_cnt<=1UL, "too many output links" );
@@ -1871,48 +1867,14 @@ handle_consume_tail_comp( fd_snapsv_t *       ctx,
   FD_MCNT_INC( SNAPSV, HTTP_REQUEST_SERVED, 1UL );
 }
 
-/* futex_prep asks the kernel to send a CQE for when a new
-   snapmk_out frag becomes available. */
+/* in_ready returns 1 if a snapmk_out frag is ready to consume. */
 
 static int
-futex_prep( fd_snapsv_t * ctx,
-            ulong         in_idx ) {
-  ulong seq_prod = fd_mcache_seq_query( ctx->in[ in_idx ].seq_prod );
+in_ready( fd_snapsv_t const * ctx,
+          ulong               in_idx ) {
   ulong seq_next = fd_seq_inc( ctx->in[ in_idx ].seq_cons, 1UL );
   fd_frag_meta_t const * mline = ctx->in[ in_idx ].mcache + fd_mcache_line_idx( seq_next, ctx->in[ in_idx ].depth );
-  if( FD_UNLIKELY( fd_frag_meta_seq_query( mline )==seq_next ) ) return 0;
-
-  if( FD_LIKELY( ctx->in[ in_idx ].futex_armed ) ) return 1;
-  fd_io_uring_t * ring = ctx->ring;
-  fd_io_uring_sqe_t * sqe = fd_io_uring_get_sqe( ring->sq );
-  FD_CHECK_ERR( sqe, "io_uring submission queue full" );
-  *sqe = (fd_io_uring_sqe_t) {
-    .opcode = FD_IORING_OP_FUTEX_WAIT,
-    .flags  = FD_IOSQE_FIXED_FILE, /* ignored, required for sandbox (hope no kernel ABI breakage) */
-    .fd     = FUTEX2_SIZE_U32,
-    .addr   = (ulong)ctx->in[ in_idx ].seq_prod,
-    .off    = (ulong)(uint)seq_prod, /* value to compare against */
-    .addr3  = FUTEX_BITSET_MATCH_ANY
-  };
-  snapsv_udata_t udata = { .op = UDATA_OP_FUTEX, .conn_idx = (uint)in_idx };
-  sqe->user_data = udata.user_data;
-  ctx->in[ in_idx ].futex_armed = 1;
-  return 1;
-}
-
-/* futex_comp is called when a snapmk_out frag was detected.  Such
-   frags are also polled by the event loop, but this is required to wake
-   up fast from an io_uring_enter sleep. */
-
-static void
-futex_comp( fd_snapsv_t * ctx,
-            uint          in_idx,
-            int           res ) {
-  FD_CHECK_CRIT( in_idx<IN_LINK_MAX, "io_uring completion has invalid in index" );
-  ctx->in[ in_idx ].futex_armed = 0;
-  if( FD_UNLIKELY( res<0 && res!=-EAGAIN && res!=-ECANCELED && res!=-EINTR ) ) {
-    FD_LOG_ERR(( "IORING_OP_FUTEX_WAIT failed (%i-%s)", -res, fd_io_strerror( -res ) ));
-  }
+  return fd_frag_meta_seq_query( mline )==seq_next;
 }
 
 /* handle_cqe handles a single io_uring completion. */
@@ -1945,9 +1907,6 @@ handle_cqe( fd_snapsv_t *             ctx,
     break;
   case UDATA_OP_SHOVEL_NET:
     shovel_comp_net( ctx, stem, conn_idx, cqe->res, now );
-    break;
-  case UDATA_OP_FUTEX:
-    futex_comp( ctx, conn_idx, cqe->res );
     break;
   case UDATA_OP_TIMEOUT:
   case UDATA_OP_SHUTDOWN:
@@ -2037,7 +1996,7 @@ after_credit_pre( fd_snapsv_t *       ctx,
   }
 
   /* Prepare for sleep */
-  int waiting = !!futex_prep( ctx, 0UL );
+  int waiting = !in_ready( ctx, 0UL );
   stem_in_update( &stem->in[ 0 ] );
   return waiting;
 }

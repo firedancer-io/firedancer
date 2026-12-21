@@ -167,8 +167,6 @@ struct fd_snapmk {
     ulong  chunk;
     ulong  chunk0;
     ulong  wmark;
-
-    ulong * seq_prod;
   } out;
 
   ulong zp_rr_idx; /* round-robin cursor over zp out links */
@@ -524,7 +522,6 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->out.chunk  = ctx->out.chunk0;
 
   FD_TEST( out_link->mcache );
-  ctx->out.seq_prod = fd_mcache_seq_laddr( out_link->mcache );
 
   ctx->zst = ZSTD_initStaticCStream( _zstd, ZSTD_estimateCStreamSize( FD_BACKUP_ZSTD_LEVEL ) );
   FD_TEST( ctx->zst );
@@ -1361,19 +1358,6 @@ snapmk_msg_alloc( fd_snapmk_t * ctx ) {
   return fd_chunk_to_laddr( ctx->out.mem, ctx->out.chunk );
 }
 
-/* wake all reliable consumers by unconditionally waking them (snapsv
-   tiles).  This is inefficient (does a FUTEX_WAKE syscall), but
-   acceptable given the very low frag production rate.  */
-
-static void
-snapmk_out_wake( fd_snapmk_t *       ctx,
-                 fd_stem_context_t * stem ) {
-  fd_mcache_seq_update( ctx->out.seq_prod, stem->seqs[ ctx->out.out_idx ] );
-  if( FD_UNLIKELY( -1==syscall( SYS_futex, (uint *)ctx->out.seq_prod, FUTEX_WAKE, INT_MAX, NULL, NULL, 0 ) ) ) {
-    FD_LOG_ERR(( "FUTEX_WAKE failed (%i-%s)", errno, fd_io_strerror( errno ) ));
-  }
-}
-
 /* snapmk_msg_publish publishes a msg and frag on snapmk_out. */
 
 static void
@@ -1397,7 +1381,6 @@ snapmk_msg_publish( fd_snapmk_t *       ctx,
   ulong tspub = fd_frag_meta_ts_comp( fd_tickcount() );
   fd_stem_publish( stem, ctx->out.out_idx, msg_type, chunk, sz, 0UL, 0UL, tspub );
   ctx->out.chunk = fd_dcache_compact_next( chunk, sz, ctx->out.chunk0, ctx->out.wmark );
-  snapmk_out_wake( ctx, stem );
 }
 
 /* Count the bytes on disk even if a partial file could not be emptied.

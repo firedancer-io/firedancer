@@ -628,7 +628,7 @@ telemetry = true
     # to other nodes.
     [snapshots.server]
         # True if the snapshot server should be enabled.
-        # The snapshot server requires at least Linux 6.7.
+        # The snapshot server requires at least Linux 6.5.
         # Other validators are told over gossip that they can download
         # snapshots from this node.
         enabled = false
