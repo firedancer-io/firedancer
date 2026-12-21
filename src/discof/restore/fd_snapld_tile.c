@@ -366,7 +366,7 @@ check_download_progress( fd_snapld_tile_t *  ctx,
   ulong min_bytes = ctx->fast_boot_stream.active ? 1UL : ctx->min_bytes_in_window;
   if( FD_UNLIKELY( now>ctx->window_deadline ) ) {
     if( FD_UNLIKELY( ctx->bytes_in_window<min_bytes ) ) {
-      if( FD_UNLIKELY( ctx->fast_boot_stream.active && handle_connection_failure( ctx, now ) ) ) return -1;
+      if( FD_UNLIKELY( handle_connection_failure( ctx, now ) ) ) return -1;
       /* cancel the download if the download progress speed in the last
          window is less than the minimum download speed. */
       double download_speed_mibs = (double)ctx->bytes_in_window / (double)(FD_SNAPLD_DOWNLOAD_WINDOW_NS / 1e9) / (double)(1<<20UL);
@@ -374,7 +374,6 @@ check_download_progress( fd_snapld_tile_t *  ctx,
                        "is below the minimum download speed %u MiB/s, cancelling download",
                        download_speed_mibs, FD_SNAPLD_DOWNLOAD_WINDOW_NS / (ulong)1e9,
                        ctx->load_full ? "full" : "incremental", ctx->config.min_download_speed_mibs ));
-      if( FD_UNLIKELY( handle_connection_failure( ctx, now ) ) ) return -1;
       transition_malformed( ctx, stem );
       fd_sshttp_cancel( ctx->sshttp );
       return -1;

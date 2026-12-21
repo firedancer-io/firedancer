@@ -168,7 +168,7 @@ handle_control_frag( fd_snapdc_tile_t *  ctx,
       ctx->full = sig==FD_SNAPSHOT_MSG_CTRL_INIT_FULL;
       ctx->is_zstd = !!msg->zstd;
       reset_stream( ctx );
-      fd_fseq_update( ctx->next_frame_ticket, 0UL );
+      if( !ctx->stream ) fd_fseq_update( ctx->next_frame_ticket, 0UL );
       if( ctx->full ) {
         ctx->metrics.full.compressed_bytes_read      = 0UL;
         ctx->metrics.full.decompressed_bytes_written = 0UL;
@@ -403,7 +403,7 @@ handle_data_frag( fd_snapdc_tile_t *  ctx,
   }
 
   if( FD_UNLIKELY( ctx->claimed_frame==ULONG_MAX ) ) {
-    ctx->claimed_frame = FD_ATOMIC_FETCH_AND_ADD( ctx->next_frame_ticket, 1UL );
+    ctx->claimed_frame = ctx->stream ? ctx->frame_idx : FD_ATOMIC_FETCH_AND_ADD( ctx->next_frame_ticket, 1UL );
   }
 
   if( ctx->frame_idx!=ctx->claimed_frame ) {
@@ -470,11 +470,12 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->tile_idx = tile->kind_id;
   ctx->stream   = !!tile->snapdc.fast_boot_stream;
 
-  char const * ticket_label = tile->snapdc.fast_boot_stream ? "str_ticket" : "frame_ticket";
-  fd_topo_obj_t const * ticket_obj = fd_topo_find_obj( topo, "fseq", ticket_label, ULONG_MAX );
-  FD_TEST( ticket_obj );
-  ctx->next_frame_ticket = fd_fseq_join( fd_topo_obj_laddr( topo, ticket_obj->id ) );
-  FD_TEST( ctx->next_frame_ticket );
+  if( !ctx->stream ) {
+    fd_topo_obj_t const * ticket_obj = fd_topo_find_obj( topo, "fseq", "frame_ticket", ULONG_MAX );
+    FD_TEST( ticket_obj );
+    ctx->next_frame_ticket = fd_fseq_join( fd_topo_obj_laddr( topo, ticket_obj->id ) );
+    FD_TEST( ctx->next_frame_ticket );
+  }
 
   ctx->zstd = ZSTD_initStaticDStream( _zstd, ZSTD_estimateDStreamSize( ZSTD_WINDOW_SZ ) );
   FD_TEST( ctx->zstd );

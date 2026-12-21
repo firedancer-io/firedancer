@@ -305,9 +305,12 @@ FD_UNIT_TEST( txn_keys ) {
   FD_TEST( env->ctx->metrics.key_cnt==11UL && key_stored( env, 11UL ) && !env->ctx->dropped_slot );
 
   /* while this node's own snapshots load, the block's keys count as lost */
+  ((fd_pubkey_t *)payload)[ 2 ].ul[0] = 12UL;
+  ulong reads = test_read_cnt[ 3 ];
   test_loading = 1;
   strmk_store_txn( env->ctx, msg );
   test_loading = 0;
+  FD_TEST( test_read_cnt[ 3 ]==reads && env->ctx->metrics.key_cnt==11UL );
   FD_TEST( env->ctx->dropped_slot==7UL );
   keys_env_destroy( env );
 }

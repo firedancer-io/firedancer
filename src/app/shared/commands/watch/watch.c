@@ -693,36 +693,21 @@ write_snapshots( config_t const * config,
          (parse+write consumption, converted back through the decompress
          ratio), same as snapshot-load, rather than bytes merely
          downloaded by snapct. */
-      ulong consumed, dc_in, dc_out, size_bytes;
-      if( FD_UNLIKELY( incremental ) ) {
-        consumed   = ULONG_MAX;
-        for( ulong i=stream_tile_cnt; i<snapin_tile_cnt; i++ ) {
-          ulong snapin_idx = fd_topo_find_tile( &config->topo, "snapin", i );
-          consumed = fd_ulong_min( consumed, cur_tile[ snapin_idx*FD_METRICS_TOTAL_SZ+MIDX( GAUGE, SNAPIN, PARSE_PROGRESS_BYTES_INCREMENTAL ) ] );
-        }
-        dc_in      = 0UL;
-        dc_out     = 0UL;
-        for( ulong i=stream_tile_cnt; i<snapdc_tile_cnt; i++ ) {
-          ulong snapdc_idx = fd_topo_find_tile( &config->topo, "snapdc", i );
-          dc_in  += cur_tile[ snapdc_idx*FD_METRICS_TOTAL_SZ+MIDX( GAUGE, SNAPDC, COMPRESSED_PROGRESS_BYTES_INCREMENTAL ) ];
-          dc_out += cur_tile[ snapdc_idx*FD_METRICS_TOTAL_SZ+MIDX( GAUGE, SNAPDC, DECOMPRESSED_PROGRESS_BYTES_INCREMENTAL ) ];
-        }
-        size_bytes = cur_tile[ snapct_idx*FD_METRICS_TOTAL_SZ+MIDX( GAUGE, SNAPCT, READ_EXPECTED_BYTES_INCREMENTAL ) ];
-      } else {
-        consumed   = ULONG_MAX;
-        for( ulong i=stream_tile_cnt; i<snapin_tile_cnt; i++ ) {
-          ulong snapin_idx = fd_topo_find_tile( &config->topo, "snapin", i );
-          consumed = fd_ulong_min( consumed, cur_tile[ snapin_idx*FD_METRICS_TOTAL_SZ+MIDX( GAUGE, SNAPIN, PARSE_PROGRESS_BYTES_FULL ) ] );
-        }
-        dc_in      = 0UL;
-        dc_out     = 0UL;
-        for( ulong i=stream_tile_cnt; i<snapdc_tile_cnt; i++ ) {
-          ulong snapdc_idx = fd_topo_find_tile( &config->topo, "snapdc", i );
-          dc_in  += cur_tile[ snapdc_idx*FD_METRICS_TOTAL_SZ+MIDX( GAUGE, SNAPDC, COMPRESSED_PROGRESS_BYTES_FULL ) ];
-          dc_out += cur_tile[ snapdc_idx*FD_METRICS_TOTAL_SZ+MIDX( GAUGE, SNAPDC, DECOMPRESSED_PROGRESS_BYTES_FULL ) ];
-        }
-        size_bytes = cur_tile[ snapct_idx*FD_METRICS_TOTAL_SZ+MIDX( GAUGE, SNAPCT, READ_EXPECTED_BYTES_FULL ) ];
+      ulong snap_type = incremental ? FD_METRICS_ENUM_SNAP_TYPE_V_INCREMENTAL_IDX
+                                    : FD_METRICS_ENUM_SNAP_TYPE_V_FULL_IDX;
+      ulong consumed = ULONG_MAX;
+      for( ulong i=stream_tile_cnt; i<snapin_tile_cnt; i++ ) {
+        ulong snapin_idx = fd_topo_find_tile( &config->topo, "snapin", i );
+        consumed = fd_ulong_min( consumed, cur_tile[ snapin_idx*FD_METRICS_TOTAL_SZ+MIDX( GAUGE, SNAPIN, PARSE_PROGRESS_BYTES )+snap_type ] );
       }
+      ulong dc_in  = 0UL;
+      ulong dc_out = 0UL;
+      for( ulong i=stream_tile_cnt; i<snapdc_tile_cnt; i++ ) {
+        ulong snapdc_idx = fd_topo_find_tile( &config->topo, "snapdc", i );
+        dc_in  += cur_tile[ snapdc_idx*FD_METRICS_TOTAL_SZ+MIDX( GAUGE, SNAPDC, COMPRESSED_PROGRESS_BYTES )+snap_type ];
+        dc_out += cur_tile[ snapdc_idx*FD_METRICS_TOTAL_SZ+MIDX( GAUGE, SNAPDC, DECOMPRESSED_PROGRESS_BYTES )+snap_type ];
+      }
+      ulong size_bytes = cur_tile[ snapct_idx*FD_METRICS_TOTAL_SZ+MIDX( GAUGE, SNAPCT, READ_EXPECTED_BYTES )+snap_type ];
       double done_comp = dc_out ? (double)dc_in*( (double)consumed/(double)dc_out ) : 0.0;
       if( FD_LIKELY( size_bytes ) ) progress = fd_double_if( done_comp>(double)size_bytes, 100.0, 100.0*done_comp/(double)size_bytes );
       break;

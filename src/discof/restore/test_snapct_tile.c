@@ -425,10 +425,10 @@ test_background_snapshot_instance( void ) {
   after_credit( ctx, NULL, NULL, &busy );
   FD_TEST( ctx->state==FD_SNAPCT_STATE_INIT );
 
-  fd_ssctrl_stream_init_t * stream = (fd_ssctrl_stream_init_t *)input;
+  fd_sspeer_t * stream = (fd_sspeer_t *)input;
   ctx->in_kind[ 0 ]  = IN_KIND_STREAM;
   ctx->stream_in_mem = input;
-  test_server( &stream->server, 100UL, 0x22, 150UL, 0x11 );
+  test_server( stream, 100UL, 0x22, 150UL, 0x11 );
   /* The name and scheme are looked up among the listed servers, as
      for any snapshot download. */
   ctx->dns_servers[ 0 ].port     = test_addr( 0x0A000001U, 8899 ).port;
@@ -507,7 +507,7 @@ test_background_snapshot_instance( void ) {
      done without an incremental. */
   ctx->state       = FD_SNAPCT_STATE_INIT;
   ctx->peer.addr.l = 0UL;
-  test_server( &stream->server, 200UL, 0x33, FD_SSPEER_SLOT_UNKNOWN, 0x00 );
+  test_server( stream, 200UL, 0x33, FD_SSPEER_SLOT_UNKNOWN, 0x00 );
   FD_TEST( !returnable_frag( ctx, 0UL, 0UL, FD_SNAPSHOT_MSG_STREAM_INIT, 0UL, sizeof(*stream), 0UL, 0UL, 0UL, NULL ) );
   FD_TEST( !ctx->load_incremental );
   after_credit( ctx, NULL, NULL, &busy );
@@ -567,7 +567,6 @@ test_background_snapshot_full_on_disk( void ) {
   ctx->config.fast_boot             = 1;
   ctx->config.incremental_snapshots = 1;
   ctx->load_incremental             = 1;
-  ctx->resolved_servers_cnt         = 1UL;
   ctx->out_ld.mem                   = (fd_wksp_t *)output;
   ctx->out_ld.wmark                 = 128UL;
   ctx->snapld_in_mem                = input;
@@ -597,10 +596,10 @@ test_background_snapshot_full_on_disk( void ) {
   FD_TEST( ctx->state==FD_SNAPCT_STATE_INIT );
 
   /* A stream on another full: download it by name. */
-  fd_ssctrl_stream_init_t * stream = (fd_ssctrl_stream_init_t *)input;
+  fd_sspeer_t * stream = (fd_sspeer_t *)input;
   ctx->in_kind[ 0 ]  = IN_KIND_STREAM;
   ctx->stream_in_mem = input;
-  test_server( &stream->server, 90UL, 0x22, FD_SSPEER_SLOT_UNKNOWN, 0x00 );
+  test_server( stream, 90UL, 0x22, FD_SSPEER_SLOT_UNKNOWN, 0x00 );
   FD_TEST( !returnable_frag( ctx, 0UL, 0UL, FD_SNAPSHOT_MSG_STREAM_INIT, 0UL, sizeof(*stream), 0UL, 0UL, 0UL, NULL ) );
   after_credit( ctx, NULL, NULL, &busy );
   FD_TEST( ctx->state==FD_SNAPCT_STATE_READING_FULL_HTTP && test_publish_sig==FD_SNAPSHOT_MSG_CTRL_INIT_FULL );
@@ -610,7 +609,7 @@ test_background_snapshot_full_on_disk( void ) {
   /* The same slot with another hash: download. */
   ctx->state       = FD_SNAPCT_STATE_INIT;
   ctx->peer.addr.l = 0UL;
-  test_server( &stream->server, 100UL, 0x33, FD_SSPEER_SLOT_UNKNOWN, 0x00 );
+  test_server( stream, 100UL, 0x33, FD_SSPEER_SLOT_UNKNOWN, 0x00 );
   FD_TEST( !returnable_frag( ctx, 0UL, 0UL, FD_SNAPSHOT_MSG_STREAM_INIT, 0UL, sizeof(*stream), 0UL, 0UL, 0UL, NULL ) );
   after_credit( ctx, NULL, NULL, &busy );
   FD_TEST( ctx->state==FD_SNAPCT_STATE_READING_FULL_HTTP );
@@ -618,7 +617,7 @@ test_background_snapshot_full_on_disk( void ) {
   /* The same full: the incremental first. */
   ctx->state       = FD_SNAPCT_STATE_INIT;
   ctx->peer.addr.l = 0UL;
-  test_server( &stream->server, 100UL, 0x22, 150UL, 0x11 );
+  test_server( stream, 100UL, 0x22, 150UL, 0x11 );
   FD_TEST( !returnable_frag( ctx, 0UL, 0UL, FD_SNAPSHOT_MSG_STREAM_INIT, 0UL, sizeof(*stream), 0UL, 0UL, 0UL, NULL ) );
   after_credit( ctx, NULL, NULL, &busy );
   FD_TEST( ctx->state==FD_SNAPCT_STATE_READING_INCREMENTAL_HTTP );
@@ -637,7 +636,7 @@ test_background_snapshot_full_on_disk( void ) {
      done. */
   ctx->state       = FD_SNAPCT_STATE_INIT;
   ctx->peer.addr.l = 0UL;
-  test_server( &stream->server, 100UL, 0x22, FD_SSPEER_SLOT_UNKNOWN, 0x00 );
+  test_server( stream, 100UL, 0x22, FD_SSPEER_SLOT_UNKNOWN, 0x00 );
   FD_TEST( !returnable_frag( ctx, 0UL, 0UL, FD_SNAPSHOT_MSG_STREAM_INIT, 0UL, sizeof(*stream), 0UL, 0UL, 0UL, NULL ) );
   FD_TEST( !ctx->load_incremental );
   after_credit( ctx, NULL, NULL, &busy );
@@ -681,10 +680,7 @@ test_stream_instance_init( void ) {
   ctx->load_incremental             = 1;
   ctx->deadline_nanos               = LONG_MAX;
   ctx->flush_ack_cnt                = 1;
-  ctx->resolved_servers_cnt         = 1UL;
-  ctx->resolved_servers[ 0 ].addr   = test_addr( 0x0A000001U, 8899 );
-  strcpy( ctx->resolved_servers[ 0 ].hostname, "server" );
-  strcpy( ctx->dns_servers[ 0 ].hostname,      "server" );
+  strcpy( ctx->dns_servers[ 0 ].hostname, "server" );
   ctx->out_ld.mem                   = (fd_wksp_t *)output;
   ctx->out_ld.wmark                 = 128UL;
   ctx->out_ct.mem                   = (fd_wksp_t *)ct_out;
@@ -705,8 +701,8 @@ test_stream_instance_init( void ) {
      keep waiting. */
   fd_sspeer_key_t key = { .is_url = 1 };
   strcpy( key.url.hostname, "server" );
-  key.url.resolved_addr = ctx->resolved_servers[ 0 ].addr;
-  fd_sspeer_selector_add( ctx->selector, &key, ctx->resolved_servers[ 0 ].addr, FD_SSPEER_LATENCY_UNKNOWN, FD_SSPEER_SLOT_UNKNOWN, FD_SSPEER_SLOT_UNKNOWN, NULL, NULL );
+  key.url.resolved_addr = test_addr( 0x0A000001U, 8899 );
+  fd_sspeer_selector_add( ctx->selector, &key, key.url.resolved_addr, FD_SSPEER_LATENCY_UNKNOWN, FD_SSPEER_SLOT_UNKNOWN, FD_SSPEER_SLOT_UNKNOWN, NULL, NULL );
   after_credit( ctx, NULL, NULL, &busy );
   FD_TEST( ctx->state==FD_SNAPCT_STATE_INIT && test_publish_cnt==published );
   ctx->deadline_nanos = 0L;
@@ -719,7 +715,7 @@ test_stream_instance_init( void ) {
   /* The server has a full at slot 100 with an incremental at slot
      150 on it: the stream at 150 is asked for by name, with its slot
      and hash. */
-  fd_sspeer_selector_add( ctx->selector, &key, ctx->resolved_servers[ 0 ].addr, 5000UL, 100UL, 150UL, full_hash, incr_hash );
+  fd_sspeer_selector_add( ctx->selector, &key, key.url.resolved_addr, 5000UL, 100UL, 150UL, full_hash, incr_hash );
   fd_sspeer_selector_process_cluster_slot( ctx->selector );
 
   /* With [consensus.wait_for_supermajority_at_slot] set, a server
@@ -747,7 +743,7 @@ test_stream_instance_init( void ) {
   after_credit( ctx, NULL, NULL, &busy );
   FD_TEST( ctx->state==FD_SNAPCT_STATE_READING_STREAM );
   FD_TEST( ctx->peer.incr_slot==150UL && ctx->peer.incr_hash[ 0 ]==0x11 && ctx->peer.full_slot==100UL && ctx->peer.full_hash[ 0 ]==0x22 );
-  FD_TEST( ctx->peer.addr.l==ctx->resolved_servers[ 0 ].addr.l );
+  FD_TEST( ctx->peer.addr.l==key.url.resolved_addr.l );
   fd_sspeer_selector_remove( ctx->selector, &low );
   ctx->wfs_is_configured = 0;
   fd_ssctrl_init_t const * init = fd_chunk_to_laddr_const( output, test_publish_chunk );
@@ -761,7 +757,6 @@ test_stream_instance_init( void ) {
 
   /* No META yet and nothing failed: the load waits, however long. */
   published = test_publish_cnt;
-  now       = fd_clock_tile_now( ctx->clock );
   ctx->deadline_nanos = 1L;
   after_credit( ctx, NULL, NULL, &busy );
   FD_TEST( ctx->state==FD_SNAPCT_STATE_READING_STREAM && test_publish_cnt==published );
@@ -777,7 +772,7 @@ test_stream_instance_init( void ) {
   FD_TEST( !fd_sspeer_selector_best( ctx->selector, 0, FD_SSPEER_SLOT_UNKNOWN, 0UL ).addr.l && !ctx->malformed );
   FD_TEST( ctx->state==FD_SNAPCT_STATE_FLUSHING_STREAM_RESET && test_publish_cnt==published+1UL && test_publish_sig==FD_SNAPSHOT_MSG_CTRL_FAIL );
   uchar incr_hash2[ FD_HASH_FOOTPRINT ]; memset( incr_hash2, 0x44, FD_HASH_FOOTPRINT );
-  fd_sspeer_selector_add( ctx->selector, &key, ctx->resolved_servers[ 0 ].addr, 5000UL, 100UL, 160UL, full_hash, incr_hash2 );
+  fd_sspeer_selector_add( ctx->selector, &key, key.url.resolved_addr, 5000UL, 100UL, 160UL, full_hash, incr_hash2 );
   fd_sspeer_selector_process_cluster_slot( ctx->selector );
   after_credit( ctx, NULL, NULL, &busy );
   FD_TEST( ctx->state==FD_SNAPCT_STATE_FLUSHING_STREAM_RESET && test_publish_cnt==published+1UL );
@@ -796,7 +791,7 @@ test_stream_instance_init( void ) {
   FD_TEST( ctx->state==FD_SNAPCT_STATE_COLLECTING_PEERS && !ctx->deadline_nanos && test_publish_cnt==published+1UL );
   ctx->flush_ack_cnt = 1;
   after_credit( ctx, NULL, NULL, &busy );
-  FD_TEST( ctx->state==FD_SNAPCT_STATE_READING_STREAM && ctx->deadline_nanos>now && test_publish_cnt==published+2UL );
+  FD_TEST( ctx->state==FD_SNAPCT_STATE_READING_STREAM && !ctx->metrics.full.bytes_total && test_publish_cnt==published+2UL );
   FD_TEST( ctx->peer.incr_slot==160UL && ctx->peer.incr_hash[ 0 ]==0x44 && ctx->peer.full_slot==100UL && ctx->peer.full_hash[ 0 ]==0x22 );
   init = fd_chunk_to_laddr_const( output, test_publish_chunk );
   FD_TEST( test_publish_sig==FD_SNAPSHOT_MSG_CTRL_INIT_FULL && init->fast_boot_stream && init->slot==160UL && init->snapshot_hash[ 0 ]==0x44 );
@@ -818,14 +813,14 @@ test_stream_instance_init( void ) {
   meta->total_sz      = 1000UL;
   meta->resolved_slot = ULONG_MAX;
   snapld_frag( ctx, FD_SNAPSHOT_MSG_META, sizeof(*meta), 0UL, NULL );
-  fd_ssctrl_stream_init_t const * fwd = fd_chunk_to_laddr_const( ct_out, test_publish_chunk );
+  fd_sspeer_t const * fwd = fd_chunk_to_laddr_const( ct_out, test_publish_chunk );
   FD_TEST( test_publish_sig==FD_SNAPSHOT_MSG_STREAM_INIT && test_publish_sz==sizeof(*fwd) );
-  FD_TEST( fwd->server.incr_slot==160UL && fwd->server.incr_hash[ 0 ]==0x44 && fwd->server.full_slot==100UL && fwd->server.full_hash[ 0 ]==0x22 );
-  FD_TEST( fwd->server.addr.l==ctx->resolved_servers[ 0 ].addr.l && fwd->server.key.is_url && !strcmp( fwd->server.key.url.hostname, "server" ) );
-  FD_TEST( ctx->deadline_nanos==LONG_MAX );
+  FD_TEST( fwd->incr_slot==160UL && fwd->incr_hash[ 0 ]==0x44 && fwd->full_slot==100UL && fwd->full_hash[ 0 ]==0x22 );
+  FD_TEST( fwd->addr.l==key.url.resolved_addr.l && fwd->key.is_url && !strcmp( fwd->key.url.hostname, "server" ) );
+  FD_TEST( ctx->metrics.full.bytes_total==1000UL );
   published = test_publish_cnt;
   memset( full_hash, 0x33, FD_HASH_FOOTPRINT );
-  fd_sspeer_selector_add( ctx->selector, &key, ctx->resolved_servers[ 0 ].addr, 5000UL, 200UL, FD_SSPEER_SLOT_UNKNOWN, full_hash, NULL );
+  fd_sspeer_selector_add( ctx->selector, &key, key.url.resolved_addr, 5000UL, 200UL, FD_SSPEER_SLOT_UNKNOWN, full_hash, NULL );
   fd_sspeer_selector_process_cluster_slot( ctx->selector );
   after_credit( ctx, NULL, NULL, &busy );
   FD_TEST( ctx->state==FD_SNAPCT_STATE_READING_STREAM && test_publish_cnt==published );
@@ -854,7 +849,7 @@ test_stream_instance_init( void ) {
   FD_TEST( ctx->peer.full_slot==200UL && ctx->peer.full_hash[ 0 ]==0x33 );
   meta->total_sz = 2000UL;
   snapld_frag( ctx, FD_SNAPSHOT_MSG_META, sizeof(*meta), 0UL, NULL );
-  FD_TEST( ctx->state==FD_SNAPCT_STATE_FLUSHING_STREAM_RESET && ctx->deadline_nanos!=LONG_MAX );
+  FD_TEST( ctx->state==FD_SNAPCT_STATE_FLUSHING_STREAM_RESET && !ctx->metrics.full.bytes_total );
   after_credit( ctx, NULL, NULL, &busy );
   FD_TEST( ctx->state==FD_SNAPCT_STATE_FLUSHING_STREAM_RESET && test_publish_cnt==published+1UL );
 
@@ -937,9 +932,9 @@ test_fast_boot_gossip_server( fd_ssping_t * ssping ) {
   /* The stream opened: the other snapct is told the server. */
   fd_ssctrl_meta_t meta = { .total_sz = 1000UL };
   stream_meta( ctx, NULL, &meta );
-  fd_ssctrl_stream_init_t const * stream = fd_chunk_to_laddr_const( ct_out, test_publish_chunk );
-  FD_TEST( test_publish_sig==FD_SNAPSHOT_MSG_STREAM_INIT && stream->server.incr_slot==150UL && stream->server.full_slot==100UL );
-  FD_TEST( stream->server.addr.l==fast_boot.l && !stream->server.key.is_url && fd_pubkey_eq( stream->server.key.pubkey, &peer ) );
+  fd_sspeer_t const * stream = fd_chunk_to_laddr_const( ct_out, test_publish_chunk );
+  FD_TEST( test_publish_sig==FD_SNAPSHOT_MSG_STREAM_INIT && stream->incr_slot==150UL && stream->full_slot==100UL );
+  FD_TEST( stream->addr.l==fast_boot.l && !stream->key.is_url && fd_pubkey_eq( stream->key.pubkey, &peer ) );
 
   fd_ssping_remove( ctx->ssping, fast_boot );
   free( scratch );
@@ -967,7 +962,7 @@ test_stream_unanswered( void ) {
   fd_sspeer_selector_add( ctx->selector, &ctx->peer.key, ctx->peer.addr, 5000UL, 100UL, 150UL, ctx->peer.full_hash, ctx->peer.incr_hash );
   ctx->state          = FD_SNAPCT_STATE_READING_STREAM;
   ctx->start_sent     = 1;
-  ctx->deadline_nanos = LONG_MAX-1L;
+  ctx->deadline_nanos = LONG_MAX;
   ctrl_ack_frag( ctx, FD_SNAPSHOT_MSG_CTRL_ERROR );
   FD_TEST( ctx->malformed );
   int   busy      = 0;
@@ -977,9 +972,9 @@ test_stream_unanswered( void ) {
   FD_TEST( test_publish_cnt==published+1UL && test_publish_sig==FD_SNAPSHOT_MSG_CTRL_FAIL );
   FD_TEST( 0UL==fd_sspeer_selector_peer_map_by_key_ele_cnt( ctx->selector ) );
 
-  ctx->state          = FD_SNAPCT_STATE_READING_STREAM;
-  ctx->deadline_nanos = LONG_MAX;
-  ctx->malformed      = 1;
+  ctx->state                    = FD_SNAPCT_STATE_READING_STREAM;
+  ctx->metrics.full.bytes_total = 100UL;
+  ctx->malformed                = 1;
   pid_t pid = fork(); FD_TEST( pid>=0 );
   if( !pid ) { after_credit( ctx, NULL, NULL, &busy ); _exit( 0 ); }
   int status; FD_TEST( waitpid( pid, &status, 0 )==pid );

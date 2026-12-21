@@ -220,7 +220,6 @@ struct fd_snapin_lead {
     int manifest_pending;
   } flags;
 
-  /* Fast boot.  The stream itself is written on accdb_full_fork_id. */
   struct {
     int replay_started;    /* replay runs on the stream fork */
     int snapshot_finished; /* the snapshots behind the stream are finished loading */
@@ -267,7 +266,6 @@ struct fd_snapin_lead {
 
   fd_accdb_fork_id_t accdb_root_fork_id;
   fd_accdb_fork_id_t accdb_incr_fork_id; /* child fork for incremental writes (purge on failure) */
-  fd_accdb_fork_id_t accdb_full_fork_id; /* fork the full snapshot is written on, until it is rooted */
   fd_txncache_fork_id_t txncache_root_fork_id;
 
   fd_snapin_out_link_t manifest_out;
@@ -697,7 +695,7 @@ read_sysvar( fd_snapin_tile_t *      ctx,
 static int
 verify_sysvars( fd_snapin_tile_t * ctx ) {
   FD_TEST( !ctx->writer.buf_used );
-  fd_accdb_fork_id_t fork_id = ctx->full ? ctx->lead.accdb_full_fork_id
+  fd_accdb_fork_id_t fork_id = ctx->full ? ctx->lead.accdb_root_fork_id
                                          : ctx->lead.accdb_incr_fork_id;
   fd_sysvar_cache_t * cache = fd_sysvar_cache_join( fd_sysvar_cache_new( ctx->lead.sysvar_cache ) );
 
@@ -1427,7 +1425,7 @@ process_manifest( fd_snapin_tile_t *  ctx,
     }
   }
 
-  manifest->accdb_fork_id    = fd_ushort_if( ctx->full, ctx->lead.accdb_full_fork_id.val, ctx->lead.accdb_incr_fork_id.val );
+  manifest->accdb_fork_id    = fd_ushort_if( ctx->full, ctx->lead.accdb_root_fork_id.val, ctx->lead.accdb_incr_fork_id.val );
   manifest->txncache_fork_id = ctx->lead.txncache_root_fork_id.val;
 
   /* Defer publication until genesis arrives so replay never observes
@@ -1592,7 +1590,8 @@ writer_flush( fd_snapin_tile_t * ctx ) {
       }
 
       int replacing_full_entry = results[ i ]==FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS;
-      if( FD_UNLIKELY( ( replacing_full_entry || results[ i ]==FD_ACCDB_SNAPSHOT_WRITE_REPLACED ) && replaced_sizes[ i ]>=197U ) ) {
+      if( FD_UNLIKELY( ( replacing_full_entry || results[ i ]==FD_ACCDB_SNAPSHOT_WRITE_REPLACED ) &&
+                       replaced_sizes[ i ]>=sizeof(fd_stake_state_t) ) ) {
         stake_ticks -= fd_tickcount();
         fd_stake_delegations_fork_remove( ctx->stake_delegations, stake_fork, slots[ i ], pubkey, replacing_full_entry && !ctx->fast_boot.stream );
         stake_ticks += fd_tickcount();
@@ -1992,7 +1991,7 @@ static void
 start_processing_attempt( fd_snapin_tile_t * ctx ) {
   FD_COMPILER_MFENCE();
   if( FD_LIKELY( !is_lead( ctx ) ) ) ctx->load_fork = FD_VOLATILE_CONST( ctx->shmem->fork_id );
-  else                               ctx->load_fork = ctx->full ? (ulong)ctx->lead.accdb_full_fork_id.val : (ulong)ctx->lead.accdb_incr_fork_id.val;
+  else                               ctx->load_fork = ctx->full ? (ulong)ctx->lead.accdb_root_fork_id.val : (ulong)ctx->lead.accdb_incr_fork_id.val;
   FD_TEST( ctx->load_fork<(ulong)USHORT_MAX );
 
   /* Claim before the first data fragment. */
@@ -2031,16 +2030,6 @@ validate_capitalization( fd_snapin_tile_t * ctx ) {
   return 0;
 }
 
-/* root_fork makes fork_id the accounts database root and clears it. */
-
-static void
-root_fork( fd_snapin_tile_t *   ctx,
-           fd_accdb_fork_id_t * fork_id ) {
-  fd_accdb_advance_root( ctx->accdb, *fork_id );
-  ctx->lead.accdb_root_fork_id = *fork_id;
-  *fork_id = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
-}
-
 static void
 fold_account_counts( fd_snapin_tile_t * ctx ) {
   for( ulong i=0UL; i<FD_TOPO_MAX_TILE_IN_LINKS; i++ ) {
@@ -2049,9 +2038,8 @@ fold_account_counts( fd_snapin_tile_t * ctx ) {
   }
 }
 
-/* finish_load ends the load on the lead tile: root the loaded forks
-   and end snapshot loading.  Behind a fast boot the accounts database
-   does both. */
+/* finish_load ends the load on the lead tile or asks the accounts
+   database to do so during fast boot. */
 
 static void
 finish_load( fd_snapin_tile_t * ctx ) {
@@ -2070,9 +2058,11 @@ finish_load( fd_snapin_tile_t * ctx ) {
     return;
   }
 
-  /* Root the loaded forks, oldest first. */
-  if( FD_LIKELY( ctx->lead.accdb_full_fork_id.val!=USHORT_MAX ) ) root_fork( ctx, &ctx->lead.accdb_full_fork_id );
-  if( FD_LIKELY( ctx->lead.accdb_incr_fork_id.val!=USHORT_MAX ) ) root_fork( ctx, &ctx->lead.accdb_incr_fork_id );
+  if( !ctx->full ) {
+    fd_accdb_advance_root( ctx->accdb, ctx->lead.accdb_incr_fork_id );
+    ctx->lead.accdb_root_fork_id = ctx->lead.accdb_incr_fork_id;
+    ctx->lead.accdb_incr_fork_id = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
+  }
 
   fd_accdb_snapshot_load_end( ctx->accdb );
 }
@@ -2111,17 +2101,16 @@ handle_control_frag( fd_snapin_tile_t *  ctx,
       ctx->metrics.snapshot_bytes_written   = 0UL;
 
       /* Rewind metric counters (no-op unless recovering from a fail) */
-      if( FD_UNLIKELY( ctx->fast_boot.enabled ) ) {
-      } else if( sig==FD_SNAPSHOT_MSG_CTRL_INIT_FULL ) {
-        ctx->metrics.accounts_loaded   = ctx->metrics.full_accounts_loaded   = 0;
-        ctx->metrics.accounts_replaced = ctx->metrics.full_accounts_replaced = 0;
-        ctx->metrics.accounts_ignored  = ctx->metrics.full_accounts_ignored  = 0;
-        ctx->metrics.full_bytes_read   = 0UL;
-        ctx->metrics.incremental_bytes_read = 0UL;
-      } else {
-        ctx->metrics.accounts_loaded   = ctx->metrics.full_accounts_loaded;
-        ctx->metrics.accounts_replaced = ctx->metrics.full_accounts_replaced;
-        ctx->metrics.accounts_ignored  = ctx->metrics.full_accounts_ignored;
+      if( FD_LIKELY( !ctx->fast_boot.enabled ) ) {
+        if( ctx->full ) {
+          ctx->metrics.full_accounts_loaded   = 0UL;
+          ctx->metrics.full_accounts_replaced = 0UL;
+          ctx->metrics.full_accounts_ignored  = 0UL;
+          ctx->metrics.full_bytes_read        = 0UL;
+        }
+        ctx->metrics.accounts_loaded        = ctx->metrics.full_accounts_loaded;
+        ctx->metrics.accounts_replaced      = ctx->metrics.full_accounts_replaced;
+        ctx->metrics.accounts_ignored       = ctx->metrics.full_accounts_ignored;
         ctx->metrics.incremental_bytes_read = 0UL;
       }
 
@@ -2147,7 +2136,8 @@ handle_control_frag( fd_snapin_tile_t *  ctx,
       fd_slot_delta_parser_init( ctx->lead.slot_delta_parser );
       fd_memset( &ctx->lead.flags,    0, sizeof(ctx->lead.flags)    );
 
-      ushort stake_fork = USHORT_MAX;
+      fd_accdb_fork_id_t workers_fork;
+      ushort             stake_fork = USHORT_MAX;
       if( sig==FD_SNAPSHOT_MSG_CTRL_INIT_FULL ) {
         ctx->lead.full_genesis_creation_time_seconds = 0UL;
         ctx->lead.recovery.capitalization            = 0UL;
@@ -2156,16 +2146,13 @@ handle_control_frag( fd_snapin_tile_t *  ctx,
         fd_stake_delegations_reset( ctx->stake_delegations );
         fd_accdb_reset( ctx->accdb );
         fd_accdb_fork_id_t null_fork_id = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
-        ctx->lead.accdb_root_fork_id = fd_accdb_attach_child( ctx->accdb, null_fork_id );
 
-        /* The full snapshot is written on its own fork and rooted when
-           the load ends, so nothing outside that fork sees it until the
-           whole load is complete. */
-        ctx->lead.accdb_full_fork_id = fd_accdb_attach_child( ctx->accdb, ctx->lead.accdb_root_fork_id );
-
-        /* Behind a fast boot that fork is the stream's.  The snapshots
-           load on the root fork, hidden until they are done. */
-        if( FD_UNLIKELY( ctx->fast_boot.enabled ) ) fd_accdb_snapshot_hide_parent( ctx->accdb, ctx->lead.accdb_full_fork_id );
+        workers_fork                 = fd_accdb_attach_child( ctx->accdb, null_fork_id );
+        ctx->lead.accdb_root_fork_id = workers_fork;
+        if( FD_UNLIKELY( ctx->fast_boot.enabled ) ) {
+          ctx->lead.accdb_root_fork_id = fd_accdb_attach_child( ctx->accdb, workers_fork );
+          fd_accdb_snapshot_hide_parent( ctx->accdb, ctx->lead.accdb_root_fork_id );
+        }
 
         fd_accdb_snapshot_load_begin( ctx->accdb );
       } else {
@@ -2173,9 +2160,8 @@ handle_control_frag( fd_snapin_tile_t *  ctx,
            fd_accdb_purge(child) reverts just the incremental changes.
            On success, fd_accdb_advance_root(child) promotes them.  The
            stake delegations get a fork likewise. */
-        fd_accdb_fork_id_t parent = ctx->lead.accdb_full_fork_id.val!=USHORT_MAX ? ctx->lead.accdb_full_fork_id
-                                                                                 : ctx->lead.accdb_root_fork_id;
-        ctx->lead.accdb_incr_fork_id = fd_accdb_attach_child( ctx->accdb, parent );
+        workers_fork                 = fd_accdb_attach_child( ctx->accdb, ctx->lead.accdb_root_fork_id );
+        ctx->lead.accdb_incr_fork_id = workers_fork;
         stake_fork                   = fd_stake_delegations_new_fork( ctx->stake_delegations, USHORT_MAX );
       }
 
@@ -2194,10 +2180,6 @@ handle_control_frag( fd_snapin_tile_t *  ctx,
 
       /* Publish before acknowledging INIT.  Behind a fast boot the
          workers write the snapshots, not the stream. */
-      fd_accdb_fork_id_t workers_fork;
-      if(      FD_UNLIKELY( ctx->fast_boot.enabled ) ) workers_fork = ctx->lead.accdb_root_fork_id;
-      else if( ctx->full )                             workers_fork = ctx->lead.accdb_full_fork_id;
-      else                                             workers_fork = ctx->lead.accdb_incr_fork_id;
       FD_VOLATILE( ctx->shmem->fork_id    ) = (ulong)workers_fork.val;
       FD_VOLATILE( ctx->shmem->stake_fork ) = stake_fork;
       FD_COMPILER_MFENCE();
@@ -2237,7 +2219,7 @@ handle_control_frag( fd_snapin_tile_t *  ctx,
         break;
       }
 
-      fd_features_restore_chunk( &ctx->lead.bank->f.features, ctx->accdb, ctx->lead.accdb_full_fork_id, ctx->lead.bank_slot, &ctx->lead.epoch_schedule, 0UL, 1UL );
+      fd_features_restore_chunk( &ctx->lead.bank->f.features, ctx->accdb, ctx->lead.accdb_root_fork_id, ctx->lead.bank_slot, &ctx->lead.epoch_schedule, 0UL, 1UL );
       fd_stem_publish( stem, ctx->lead.manifest_out.idx, fd_ssmsg_sig( FD_SSMSG_REPLAY_READY ), 0UL, 0UL, 0UL, 0UL, 0UL );
       ctx->lead.fast_boot.replay_started = 1;
       break;
@@ -2370,10 +2352,7 @@ handle_control_frag( fd_snapin_tile_t *  ctx,
           ctx->lead.rollback.pending = 1;
           ctx->lead.rollback.full    = ctx->full;
           ctx->lead.rollback.fork    = ctx->lead.accdb_incr_fork_id;
-          if( ctx->full ) {
-            ctx->lead.accdb_root_fork_id = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
-            ctx->lead.accdb_full_fork_id = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
-          }
+          if( ctx->full ) ctx->lead.accdb_root_fork_id = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
           ctx->lead.accdb_incr_fork_id = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
         }
         ctx->lead.init_completed = 0;
@@ -2744,7 +2723,6 @@ unprivileged_init( fd_topo_t const *      topo,
   fd_memset( &ctx->lead.account_counts, 0, sizeof(ctx->lead.account_counts) );
   ctx->lead.accdb_root_fork_id = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
   ctx->lead.accdb_incr_fork_id = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
-  ctx->lead.accdb_full_fork_id = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
   fd_memset( &ctx->lead.recovery.accdb_metadata, 0, sizeof(ctx->lead.recovery.accdb_metadata) );
   fd_memset( &ctx->lead.flags, 0, sizeof(ctx->lead.flags) );
   fd_memset( &ctx->lead.fast_boot, 0, sizeof(ctx->lead.fast_boot) );

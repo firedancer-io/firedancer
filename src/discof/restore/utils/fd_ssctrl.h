@@ -4,7 +4,6 @@
 #include "../../../util/net/fd_net_headers.h"
 #include "../../../waltz/fd_fqdn.h"
 #include "../../../flamenco/runtime/fd_runtime_const.h"
-#include "fd_sspeer_selector.h"
 
 /* The snapshot tiles have a somewhat involved state machine, which is
    controlled by snapct.  Imagine first the following sequence:
@@ -126,7 +125,7 @@
 #define FD_SNAPSHOT_MSG_CTRL_FINI             (10UL) /* Current snapshot has been fully loaded, finish processing */
 
 /* Fast boot streams and load completion */
-#define FD_SNAPSHOT_MSG_STREAM_INIT           (11UL) /* snapct -> snapct: the fast boot stream being read, a fd_ssctrl_stream_init_t */
+#define FD_SNAPSHOT_MSG_STREAM_INIT           (11UL) /* snapct -> snapct: the fast boot stream being read, an fd_sspeer_t */
 #define FD_SNAPSHOT_MSG_STREAM_CAUGHT_UP      (12UL) /* snapld read the fast boot stream as far as the server had it */
 #define FD_SNAPSHOT_MSG_STREAM_STOP           (13UL) /* snapin -> snapct: the snapshots behind the fast boot stream are done loading, shut the stream pipeline down */
 #define FD_SNAPSHOT_MSG_LOAD_COMPLETE         (14UL) /* snapld finished reading/downloading all data */
@@ -188,13 +187,6 @@ typedef struct fd_ssctrl_meta {
   uchar resolved_hash[ FD_HASH_FOOTPRINT ];
   char  resolved_name[ PATH_MAX ];
 } fd_ssctrl_meta_t;
-
-/* Sent by the snapct reading a fast boot stream to the snapct loading
-   the snapshots behind it: the server, and the snapshots it had when
-   the stream was picked. */
-typedef struct fd_ssctrl_stream_init {
-  fd_sspeer_t server;
-} fd_ssctrl_stream_init_t;
 
 struct fd_snapshot_account_hdr {
   uchar   pubkey[ FD_PUBKEY_FOOTPRINT ];

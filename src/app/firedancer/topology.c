@@ -36,6 +36,7 @@
 #include "../../disco/diag/fd_diag_tile.h"
 #include "../../util/pod/fd_pod_format.h"
 #include "../../discof/restore/utils/fd_ssctrl.h"
+#include "../../discof/restore/utils/fd_sspeer_selector.h"
 #include "../../discof/restore/utils/fd_ssmsg.h"
 #include "../../flamenco/accdb/fd_accdb_cache.h"
 #include "../../flamenco/accdb/fd_accdb_shmem.h"
@@ -586,7 +587,7 @@ fd_topo_initialize( config_t * config ) {
       FOR(snapin_tile_cnt) fd_topob_link( topo, "snapin_gui",    "snapin_gui",    128UL,                                    FD_GUI_CONFIG_PARSE_MAX_VALID_ACCT_SZ, 1UL );
     }
     FOR(snapin_tile_cnt) fd_topob_link( topo, "snapin_ct",     "snapin_ct",     128UL,                                    0UL,                           1UL );
-    if( fast_boot )      fd_topob_link( topo, "snapct_ct",     "snapct_ct",     128UL,                                    sizeof(fd_ssctrl_stream_init_t),1UL );
+    if( fast_boot )      fd_topob_link( topo, "snapct_ct",     "snapct_ct",     128UL,                                    sizeof(fd_sspeer_t),           1UL );
   }
   FOR(snapzp_tile_cnt) fd_topob_link( topo, "snapmk_zp",     "snapmk_zp",     1024UL,                                   sizeof(fd_backup_frag_t),      1UL );
   if( snapmk_enabled ) fd_topob_link( topo, "replay_snapmk", "replay_snapmk", 16UL,                                     sizeof(fd_replay_snap_start_t),1UL );
@@ -1451,13 +1452,9 @@ fd_topo_initialize( config_t * config ) {
     fd_topo_obj_t * dc_ticket_obj = fd_topob_obj_named( topo, "fseq", "snapdc", "frame_ticket" );
     if( fast_boot ) {
       fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "snapld", 0UL ) ], wait_info_obj, FD_SHMEM_JOIN_MODE_READ_ONLY );
-      fd_topo_obj_t * str_ticket_obj = fd_topob_obj_named( topo, "fseq", "snapdc", "str_ticket" );
-      fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "snapdc", 0UL ) ], str_ticket_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
-      for( ulong i=1UL; i<snapdc_tile_cnt; i++ ) {
-        fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "snapdc", i ) ], dc_ticket_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
-      }
-    } else {
-      FOR(snapdc_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "snapdc", i ) ], dc_ticket_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
+    }
+    for( ulong i=fast_boot; i<snapdc_tile_cnt; i++ ) {
+      fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "snapdc", i ) ], dc_ticket_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
     }
 
     FOR(snapin_tile_cnt) {

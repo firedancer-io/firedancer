@@ -220,7 +220,7 @@ begin_load( test_env_t * env,
   FD_TEST( !returnable_frag( env->ctx, 0UL, 0UL, sig, 0UL, sizeof(fd_ssctrl_init_t),
                              0UL, 0UL, 0UL, (fd_stem_context_t *)1UL ) );
   FD_TEST( env->ctx->claimed_frame==ULONG_MAX );
-  FD_TEST( !*env->ctx->next_frame_ticket );
+  FD_TEST( env->ctx->stream || !*env->ctx->next_frame_ticket );
   FD_TEST( test_pub_cnt==pub_cnt+1UL );
   FD_TEST( test_pub[ pub_cnt ].sig==sig );
   FD_TEST( test_pub[ pub_cnt ].sz==sizeof(fd_ssctrl_init_t) );
@@ -580,9 +580,20 @@ test_controls_and_retry( void ) {
 static void
 test_stream_shutdown( void ) {
   test_env_t * env = test_env_new( 0UL, 1UL );
-  env->ctx->stream = 1;
+  env->ctx->stream            = 1;
+  env->ctx->next_frame_ticket = NULL;
   begin_load( env, 1, 1 );
   FD_TEST( env->ctx->state==FD_SNAPSHOT_STATE_PROCESSING );
+
+  static uchar const payload[] = "stream frame";
+  uchar frame[4096];
+  ulong frame_sz = make_frame( frame, sizeof(frame), payload, sizeof(payload)-1UL, 1, 0 );
+  for( ulong i=0UL; i<2UL; i++ ) {
+    ulong pub_off = test_pub_cnt;
+    feed_frame( env, frame, frame_sz, 2UL );
+    assert_output_frame( pub_off, payload, sizeof(payload)-1UL, 1, i );
+  }
+
   send_control( env, FD_SNAPSHOT_MSG_CTRL_SHUTDOWN );
   FD_TEST( env->ctx->state==FD_SNAPSHOT_STATE_SHUTDOWN );
   test_env_delete( env );

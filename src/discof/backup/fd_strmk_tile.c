@@ -586,15 +586,11 @@ strmk_alut_keys( fd_strmk_t *                   ctx,
 static void
 strmk_store_txn( fd_strmk_t *               ctx,
                  fd_strmk_txn_msg_t const * msg ) {
-  if( FD_UNLIKELY( ctx->skip ) ) {
-    ctx->dropped_slot = fd_ulong_max( ctx->dropped_slot, msg->slot );
-    return;
-  }
-
   /* While this node's own snapshots load, a lookup table may not be
      there yet and the keys picked from it are missed. */
-  if( FD_UNLIKELY( fd_accdb_snapshot_still_loading( ctx->accdb ) ) ) {
+  if( FD_UNLIKELY( ctx->skip || fd_accdb_snapshot_still_loading( ctx->accdb ) ) ) {
     ctx->dropped_slot = fd_ulong_max( ctx->dropped_slot, msg->slot );
+    return;
   }
 
   if( ctx->open ) {

@@ -621,9 +621,8 @@ sync_ctx_init( fd_snapin_tile_t * ctx,
   reset_attempt_state( ctx );
   clear_control_barrier( ctx );
 
-  ctx->lead.accdb_root_fork_id         = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
+  ctx->lead.accdb_root_fork_id         = (fd_accdb_fork_id_t){ .val = 7U };
   ctx->lead.accdb_incr_fork_id         = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
-  ctx->lead.accdb_full_fork_id         = (fd_accdb_fork_id_t){ .val = 7U };
   ctx->lead.boot_timestamp             = fd_log_wallclock();
   ctx->lead.txncache_max_groups_per_slot  = TEST_MAX_GROUPS_PER_SLOT;
   ctx->lead.txncache_max_entries_per_slot = TEST_MAX_ENTRIES_PER_SLOT;
@@ -2777,6 +2776,7 @@ test_retry_resets( void ) {
   }
   FD_TEST( cl->ctx[ 0 ].lead.rollback.pending );
   FD_TEST( cl->ctx[ 0 ].lead.rollback.full );
+  FD_TEST( cl->ctx[ 0 ].lead.accdb_root_fork_id.val==USHORT_MAX );
   /* The claim counter is deliberately NOT reset by FAIL: only tile 0's
      next INIT re-zeroes it. */
   FD_TEST( cl->shmem->next_appendvec_ticket==mid_claims );
@@ -2855,7 +2855,7 @@ test_accumulator_fold( void ) {
   /* The full snapshot's totals are saved for the incremental revert. */
   FD_TEST( t0->lead.recovery.capitalization==t0->lead.manifest_capitalization );
   FD_TEST( test_accdb_read_one_cnt==FD_SYSVAR_CACHE_ENTRY_CNT+1UL );
-  FD_TEST( test_accdb_read_one_fork.val==t0->lead.accdb_full_fork_id.val );
+  FD_TEST( test_accdb_read_one_fork.val==t0->lead.accdb_root_fork_id.val );
 
   test_cluster_delete( cl );
 }
@@ -2967,7 +2967,7 @@ test_verify_sysvars_accepts_valid( void ) {
 
   FD_TEST( !verify_sysvars( ctx ) );
   FD_TEST( test_accdb_read_one_cnt==FD_SYSVAR_CACHE_ENTRY_CNT+1UL );
-  FD_TEST( test_accdb_read_one_fork.val==ctx->lead.accdb_full_fork_id.val );
+  FD_TEST( test_accdb_read_one_fork.val==ctx->lead.accdb_root_fork_id.val );
 
   /* An incremental load reads from the incremental fork. */
   ctx->full = 0;
@@ -3191,7 +3191,7 @@ test_verify_sysvars_gates_controls( void ) {
     FD_TEST( !test_accdb_advance_root_cnt );
     FD_TEST( !test_accdb_load_end_cnt );
     FD_TEST( !test_feature_restore_cnt );
-    FD_TEST( test_accdb_read_one_fork.val==(incr ? 7U : cl->ctx[ 0 ].lead.accdb_full_fork_id.val) );
+    FD_TEST( test_accdb_read_one_fork.val==(incr ? 7U : cl->ctx[ 0 ].lead.accdb_root_fork_id.val) );
 
     test_cluster_delete( cl );
   }
@@ -3247,7 +3247,7 @@ test_stream_mode( void ) {
   FD_TEST( !FD_MGAUGE_GET( SNAPIN, INSERTED_ACCOUNT_COUNT_INCREMENTAL ) );
 
   FD_TEST( !test_accdb_advance_root_cnt && test_feature_restore_cnt==1UL && !test_accdb_load_end_cnt ); /* snapin roots nothing here */
-  FD_TEST( test_accdb_read_one_cnt==FD_SYSVAR_CACHE_ENTRY_CNT+1UL && test_accdb_read_one_fork.val==cl->ctx[ 0 ].lead.accdb_full_fork_id.val );
+  FD_TEST( test_accdb_read_one_cnt==FD_SYSVAR_CACHE_ENTRY_CNT+1UL && test_accdb_read_one_fork.val==cl->ctx[ 0 ].lead.accdb_root_fork_id.val );
   FD_TEST( cl->ctx[ 0 ].staged.data[ 0 ]==0xA1 ); /* the half account is intact */
   half->account_data.data = (uchar const *)"\xB2";
   FD_TEST( !process_account_data( &cl->ctx[ 0 ], half ) );
@@ -3318,15 +3318,10 @@ test_stream_late_genesis( void ) {
   ctx->lead.flags.manifest_processed = 1;
   ctx->lead.flags.manifest_pending   = 1;
 
-  int filter = before_frag( ctx, 0UL, 0UL, FD_SNAPSHOT_MSG_STREAM_CAUGHT_UP );
-  FD_LOG_NOTICE(( "late genesis: before_frag( STREAM_CAUGHT_UP ) returns %d (-1 holds the frag, 0 delivers it)", filter ));
-  if( !filter ) {
-    ulong pub0 = test_pub_cnt;
-    send_control( ctx, 0UL, FD_SNAPSHOT_MSG_STREAM_CAUGHT_UP );
-    FD_LOG_NOTICE(( "late genesis: delivered, %lu frag published with sig %lu (REPLAY_READY is %lu) while manifest_pending is %d",
-                    test_pub_cnt-pub0, test_pub_sig[ pub0 ], fd_ssmsg_sig( FD_SSMSG_REPLAY_READY ), ctx->lead.flags.manifest_pending ));
-  }
-  FD_TEST( filter==-1 );
+  FD_TEST( before_frag( ctx, 0UL, 0UL, FD_SNAPSHOT_MSG_STREAM_CAUGHT_UP )==-1 );
+  ctx->lead.has_genesis            = 1;
+  ctx->lead.flags.manifest_pending = 0;
+  FD_TEST( !before_frag( ctx, 0UL, 0UL, FD_SNAPSHOT_MSG_STREAM_CAUGHT_UP ) );
 
   test_cluster_delete( cl );
 }
@@ -3532,6 +3527,7 @@ test_full_lifecycle_9_tiles( void ) {
   cluster_barrier( cl, FD_SNAPSHOT_MSG_CTRL_INIT_FULL );
   FD_TEST( test_accdb_reset_cnt==1UL );
   FD_TEST( test_accdb_load_begin_cnt==1UL );
+  FD_TEST( test_accdb_attach_cnt==1UL && test_accdb_attach_parents[ 0 ]==USHORT_MAX );
   FD_TEST( !cl->shmem->next_appendvec_ticket );
   FD_TEST( cl->ctx[ 0 ].load_fork==ULONG_MAX );
 
@@ -3544,7 +3540,7 @@ test_full_lifecycle_9_tiles( void ) {
   test_stamp_sysvars( cl, bank_slot );
   cluster_barrier( cl, FD_SNAPSHOT_MSG_CTRL_NEXT );
   FD_TEST( test_accdb_read_one_cnt==FD_SYSVAR_CACHE_ENTRY_CNT+1UL );
-  FD_TEST( test_accdb_read_one_fork.val==cl->ctx[ 0 ].lead.accdb_full_fork_id.val );
+  FD_TEST( test_accdb_read_one_fork.val==cl->ctx[ 0 ].lead.accdb_root_fork_id.val );
   FD_TEST( test_accdb_save_whead_cnt==1UL );
   for( ulong t=0UL; t<n; t++ ) FD_TEST( cl->ctx[ t ].state==FD_SNAPSHOT_STATE_IDLE );
   FD_TEST( !cl->ctx[ 0 ].lead.init_completed );
@@ -3596,8 +3592,7 @@ test_full_lifecycle_9_tiles( void ) {
   ulong pub0 = test_pub_cnt;
   cluster_barrier( cl, FD_SNAPSHOT_MSG_CTRL_DONE );
   FD_TEST( test_accdb_recover_delta_cnt==1UL );
-  FD_TEST( test_accdb_advance_root_cnt==2UL ); /* the full snapshot fork, then the incremental fork */
-  FD_TEST( cl->ctx[ 0 ].lead.accdb_full_fork_id.val==USHORT_MAX );
+  FD_TEST( test_accdb_advance_root_cnt==1UL && test_accdb_advance_root_ids[ 0 ]==7U );
   FD_TEST( test_accdb_load_end_cnt==1UL );
   FD_TEST( test_feature_restore_cnt==1UL );
   FD_TEST( test_feature_restore_fork.val==7U );

@@ -164,13 +164,6 @@ struct fd_snapct_tile {
     long   retry_nanos;
   } dns_entrypoints[ FD_TOPO_GOSSIP_ENTRYPOINTS_MAX ];
 
-  ulong resolved_servers_cnt;
-  struct {
-    fd_ip4_port_t addr;
-    char          hostname[ FD_FQDN_BUF_MAX ];
-    int           is_https;
-  } resolved_servers[ FD_TOPO_SNAPSHOTS_SERVERS_MAX_RESOLVED ];
-
   ulong         resolved_entrypoints_cnt;
   fd_ip4_port_t resolved_entrypoints[ FD_TOPO_GOSSIP_ENTRYPOINTS_MAX ];
 
@@ -920,25 +913,19 @@ dns_advance( fd_snapct_tile_t * ctx,
     }
     ctx->dns_servers[ i ].resolved = 1;
 
+    /* The snapct loading the snapshots behind a fast boot stream is
+       told its server, so it tracks none. */
+    if( FD_UNLIKELY( ctx->config.fast_boot && !ctx->config.fast_boot_stream ) ) continue;
+
     ulong addr_cnt = fd_ulong_min( res->addr_cnt, FD_TOPO_MAX_RESOLVED_ADDRS );
     for( ulong j=0UL; j<addr_cnt; j++ ) {
-      ulong k = ctx->resolved_servers_cnt++;
-      ctx->resolved_servers[ k ].addr     = (fd_ip4_port_t){ .addr=res->addrs[ j ], .port=ctx->dns_servers[ i ].port };
-      ctx->resolved_servers[ k ].is_https = ctx->dns_servers[ i ].is_https;
-      fd_cstr_ncpy( ctx->resolved_servers[ k ].hostname, ctx->dns_servers[ i ].hostname, sizeof(ctx->resolved_servers[ k ].hostname) );
-
-      /* The snapct loading the snapshots behind a fast boot stream is
-         told its server, so it tracks none. */
-      if( FD_UNLIKELY( ctx->config.fast_boot && !ctx->config.fast_boot_stream ) ) continue;
+      fd_ip4_port_t addr = { .addr=res->addrs[ j ], .port=ctx->dns_servers[ i ].port };
 
       /* The peer needs to be added to resolver and to selector.
          Only if this succeeds, add the peer to ssping list. */
-      if( FD_LIKELY( !fd_http_resolver_add( ctx->ssresolver,
-                                            ctx->resolved_servers[ k ].addr,
-                                            ctx->resolved_servers[ k ].hostname,
-                                            ctx->resolved_servers[ k ].is_https,
-                                            ctx->selector ) ) ) {
-        fd_ssping_add( ctx->ssping, ctx->resolved_servers[ k ].addr );
+      if( FD_LIKELY( !fd_http_resolver_add( ctx->ssresolver, addr, ctx->dns_servers[ i ].hostname,
+                                            ctx->dns_servers[ i ].is_https, ctx->selector ) ) ) {
+        fd_ssping_add( ctx->ssping, addr );
       }
     }
   }
@@ -1013,12 +1000,11 @@ stream_meta( fd_snapct_tile_t *       ctx,
 
   if( FD_UNLIKELY( !meta->total_sz ) ) FD_LOG_ERR(( "fast boot stream at slot %lu is empty", stream_slot( &ctx->peer ) ));
   ctx->metrics.full.bytes_total = meta->total_sz;
-  ctx->deadline_nanos           = LONG_MAX;
 
-  fd_ssctrl_stream_init_t * out = fd_chunk_to_laddr( ctx->out_ct.mem, ctx->out_ct.chunk );
-  out->server = ctx->peer;
-  fd_stem_publish( stem, ctx->out_ct.idx, FD_SNAPSHOT_MSG_STREAM_INIT, ctx->out_ct.chunk, sizeof(fd_ssctrl_stream_init_t), 0UL, 0UL, 0UL );
-  ctx->out_ct.chunk = fd_dcache_compact_next( ctx->out_ct.chunk, sizeof(fd_ssctrl_stream_init_t), ctx->out_ct.chunk0, ctx->out_ct.wmark );
+  fd_sspeer_t * out = fd_chunk_to_laddr( ctx->out_ct.mem, ctx->out_ct.chunk );
+  *out = ctx->peer;
+  fd_stem_publish( stem, ctx->out_ct.idx, FD_SNAPSHOT_MSG_STREAM_INIT, ctx->out_ct.chunk, sizeof(fd_sspeer_t), 0UL, 0UL, 0UL );
+  ctx->out_ct.chunk = fd_dcache_compact_next( ctx->out_ct.chunk, sizeof(fd_sspeer_t), ctx->out_ct.chunk0, ctx->out_ct.wmark );
 }
 
 /* stream_after_credit runs the snapct instance that reads the fast
@@ -1058,7 +1044,7 @@ stream_after_credit( fd_snapct_tile_t *  ctx,
         set_state( ctx, FD_SNAPCT_STATE_INIT );
         break;
       }
-      ctx->deadline_nanos = now+FD_SNAPCT_STREAM_ABSENT_NS;
+      ctx->metrics.full.bytes_total = 0UL;
       set_state( ctx, FD_SNAPCT_STATE_READING_STREAM );
       init_load( ctx, stem, 1, 0 );
       break;
@@ -1115,7 +1101,7 @@ after_credit( fd_snapct_tile_t *  ctx,
 
   /* Fast boot errors are unrecoverable, except a stream whose server
      never answered: another server is picked. */
-  int unanswered = ctx->state==FD_SNAPCT_STATE_READING_STREAM && ctx->deadline_nanos!=LONG_MAX;
+  int unanswered = ctx->state==FD_SNAPCT_STATE_READING_STREAM && !ctx->metrics.full.bytes_total;
   if( FD_UNLIKELY( ctx->config.fast_boot && ctx->malformed && !unanswered ) ) {
     FD_LOG_ERR(( "the fast boot failed loading %s", ctx->http_incr_snapshot_name[ 0 ] ? ctx->http_incr_snapshot_name : ctx->http_full_snapshot_name ));
   }
@@ -2501,10 +2487,9 @@ returnable_frag( fd_snapct_tile_t *  ctx,
     if( FD_UNLIKELY( ctx->config.fast_boot_stream ) ) stream_ack_frag( ctx, sig, stem );
     else                                              ctrl_ack_frag( ctx, sig );
   } else if( ctx->in_kind[ in_idx ]==IN_KIND_STREAM ) {
-    FD_TEST( sig==FD_SNAPSHOT_MSG_STREAM_INIT && sz==sizeof(fd_ssctrl_stream_init_t) );
+    FD_TEST( sig==FD_SNAPSHOT_MSG_STREAM_INIT && sz==sizeof(fd_sspeer_t) );
     FD_TEST( ctx->state==FD_SNAPCT_STATE_INIT && !ctx->peer.addr.l );
-    fd_ssctrl_stream_init_t const * stream = fd_chunk_to_laddr_const( ctx->stream_in_mem, chunk );
-    ctx->peer                            = stream->server;
+    ctx->peer                            = *(fd_sspeer_t const *)fd_chunk_to_laddr_const( ctx->stream_in_mem, chunk );
     ctx->predicted_incremental.full_slot = ctx->peer.full_slot;
     ctx->predicted_incremental.slot      = ctx->peer.incr_slot;
     ctx->predicted_incremental.committed = 1;
@@ -2554,7 +2539,6 @@ privileged_init( fd_topo_t const *      topo,
   ctx->netdb_fds->etc_resolv_conf = -1;
   if( FD_LIKELY( download_enabled( tile ) ) ) FD_TEST( fd_netdb_open_fds( ctx->netdb_fds ) );
   ctx->resolved_entrypoints_cnt = 0UL;
-  ctx->resolved_servers_cnt     = 0UL;
 
   fd_snap_pool_layout_t layout = fd_snap_pool_layout(
       tile->snapct.max_full_snapshots_to_keep,
