@@ -616,6 +616,8 @@ fd_repair_blk_dead( fd_repair_t *     self,
   }
 
   dead->prefix_dead = 0;
+  dead->telemetry.cancelled_ts     = fd_long_if( !dead->telemetry.cancelled_reason, fd_log_wallclock(), dead->telemetry.cancelled_ts );
+  dead->telemetry.cancelled_reason = (uchar)fd_int_if( !dead->telemetry.cancelled_reason, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_DEAD, dead->telemetry.cancelled_reason );
   blk_treap_remove( self, dead ); /* replay rejected it, no point repairing the rest */
   if( FD_LIKELY( !eager || meta->invalidated ) ) return;
 
@@ -779,6 +781,8 @@ fd_repair_fec_complete( fd_repair_t *              self,
      its death is final, as in fd_repair_blk_dead. */
   if( FD_UNLIKELY( cmpl && eager->prefix_dead && !eager->init_fec_cnt ) ) {
     eager->prefix_dead = 0;
+    eager->telemetry.cancelled_ts     = fd_long_if( !eager->telemetry.cancelled_reason, ts, eager->telemetry.cancelled_ts );
+    eager->telemetry.cancelled_reason = (uchar)fd_int_if( !eager->telemetry.cancelled_reason, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_DEAD, eager->telemetry.cancelled_reason );
     blk_treap_remove( self, eager ); /* replay rejected it */
     if( FD_LIKELY( !meta->invalidated ) ) {
       meta->invalidated = 1; /* turbine must not rebuild it */

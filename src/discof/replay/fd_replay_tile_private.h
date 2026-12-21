@@ -52,6 +52,8 @@ struct fd_block_id_ele {
                                set. */
   fd_block_id_t block_info; /* key for the compound map */
   uint          latest_fec_idx;
+  uint          init_fec_idx;   /* fec_set_idx of the block's UpdateParent, where this bank's
+                                   replay started (fast leader handover), 0 if none */
   ulong         slot;
   ulong         bank_seq;
   ulong         next;
@@ -591,6 +593,13 @@ struct fd_replay_tile {
     long  pack_start_nanos;
     long  pack_end_nanos;
     ulong timing_table_idx;
+
+    /* Fast leader handover */
+    int   optimistic_start;        /* started on an optimistic parent */
+    long  parent_resolved_nanos;   /* LEADER confirmed or switched the parent, 0 if not (yet) */
+    ulong prefix_microblock_count; /* see fd_done_packing_t */
+    ulong prefix_txn_count;
+    ulong prefix_data_bytes;
   } leader_stats;
 
   fd_pubkey_t      identity_pubkey[1];
@@ -694,6 +703,11 @@ struct fd_replay_tile {
     ulong parent_unavailable;
     ulong leader_slot_already_produced;
     ulong leader_window_superseded;
+    ulong block_reparented;
+    ulong prefix_bank_abandoned;
+    ulong prefix_fec_skipped;
+    ulong leader_window_started[ FD_METRICS_ENUM_LEADER_START_REASON_CNT ];
+    ulong optimistic_window_resolved[ FD_METRICS_ENUM_OPTIMISTIC_WINDOW_RESULT_CNT ];
     ulong fec_rooted_past;
     ulong storage_root_behind;
 

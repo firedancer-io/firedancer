@@ -478,6 +478,12 @@ fd_event_block_completed_serialize( fd_circq_t *                       circq,
     ok &= !!fd_pb_submsg_close( encoder );
   }
   FD_TEST( exec_task_timing_nested_off==exec_task_timing_nested_cnt );
+  if( msg->optimistic_start ) ok &= !!fd_pb_push_bool  ( encoder, 80U, msg->optimistic_start );
+  if( msg->parent_resolved_time ) ok &= !!fd_pb_push_uint64( encoder, 81U, (ulong)msg->parent_resolved_time );
+  if( msg->prefix_fec_set_count ) ok &= !!fd_pb_push_uint32( encoder, 82U, (uint)msg->prefix_fec_set_count );
+  if( msg->prefix_microblock_count ) ok &= !!fd_pb_push_uint64( encoder, 83U, (ulong)msg->prefix_microblock_count );
+  if( msg->prefix_txn_count ) ok &= !!fd_pb_push_uint64( encoder, 84U, (ulong)msg->prefix_txn_count );
+  if( msg->prefix_data_bytes ) ok &= !!fd_pb_push_uint64( encoder, 85U, (ulong)msg->prefix_data_bytes );
   ok &= !!fd_pb_submsg_close( encoder );
   ok &= !!fd_pb_submsg_close( encoder );
   FD_TEST( ok );

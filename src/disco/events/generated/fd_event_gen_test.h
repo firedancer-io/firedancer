@@ -289,6 +289,12 @@ fd_event_block_completed_fill_max( fd_event_block_completed_t * msg ) {
     msg->exec_task_timing[ k ].nested_cnt = (uchar)n;
     rem -= n;
   }
+  msg->optimistic_start = 1;
+  msg->parent_resolved_time = ULONG_MAX;
+  msg->prefix_fec_set_count = UINT_MAX;
+  msg->prefix_microblock_count = ULONG_MAX;
+  msg->prefix_txn_count = ULONG_MAX;
+  msg->prefix_data_bytes = ULONG_MAX;
 }
 
 static void

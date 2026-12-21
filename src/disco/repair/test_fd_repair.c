@@ -4331,6 +4331,7 @@ test_up_dead_prefix_held( void ) {
   fd_repair_blk_t const * e4 = up_dead_setup( repair, &d1 );
 
   fd_repair_blk_dead( repair, 4UL, fd_type_pun_const( &hash_null ), 0U );
+  FD_TEST( !e4->telemetry.cancelled_reason ); /* held, not cancelled */
   for( uint k=1U; k<4U; k++ ) {
     fd_mr32_t m = hash( (uchar)( 0x42+k ) );
     repair->reconsume = 1;
@@ -4341,6 +4342,7 @@ test_up_dead_prefix_held( void ) {
   fd_mr32_t m44 = hash( 0x46 );
   complete( repair, 4UL, 3UL, 4U, 1, &m44 );
   FD_TEST( invalidated( repair, 4UL ) && !e4->prefix_dead && !queued( repair, e4 ) );
+  FD_TEST( e4->telemetry.cancelled_reason==FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_DEAD );
   FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) );
   fd_repair_fini( repair );
 }
@@ -4368,6 +4370,7 @@ test_up_dead_prefix_held_then_marker( void ) {
   complete( repair, 4UL, 3UL, 3U, 1, &m43 );
   expect( repair, e4, 3U );
   FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) && !invalidated( repair, 4UL ) );
+  FD_TEST( !e4->telemetry.cancelled_reason ); /* revived, not cancelled */
   fd_repair_fini( repair );
 }
 
@@ -4413,6 +4416,7 @@ test_up_dead_prefix_whole( void ) {
   fd_repair_blk_dead( repair, 4UL, &d4, 1U*FD_FEC_SHRED_CNT );
   FD_TEST( invalidated( repair, 4UL ) && !e4->prefix_dead && !e4->eager && !queued( repair, e4 ) );
   FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) );
+  FD_TEST( e4->telemetry.cancelled_reason==FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_DEAD ); /* recorded, though its row went out at completion */
   fd_repair_fini( repair );
 }
 

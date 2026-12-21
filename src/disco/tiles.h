@@ -184,6 +184,13 @@ struct fd_done_packing {
   ulong bundle_txn_count;
 
   ulong bank_seq; /* The bank seq the slot ended on */
+
+  /* Fast leader handover: what the slot's prefix, packed on its old
+     bank before it switched parent, used.  0 if it did not switch.
+     Used for metrics. */
+  ulong prefix_microblock_count;
+  ulong prefix_txn_count;
+  ulong prefix_data_bytes;       /* pack's estimate, as pack_data_bytes */
 };
 typedef struct fd_done_packing fd_done_packing_t;
 

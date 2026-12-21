@@ -350,6 +350,11 @@ metrics_write( fd_replay_tile_t * ctx ) {
   FD_MCNT_SET( REPLAY, FEC_PARENT_MISSING_DROPPED,           ctx->metrics.parent_unavailable );
   FD_MCNT_SET( REPLAY, LEADER_WINDOW_ALREADY_PRODUCED,       ctx->metrics.leader_slot_already_produced );
   FD_MCNT_SET( REPLAY, LEADER_WINDOW_SUPERSEDED,             ctx->metrics.leader_window_superseded     );
+  FD_MCNT_SET( REPLAY, BLOCK_REPARENTED,                     ctx->metrics.block_reparented             );
+  FD_MCNT_SET( REPLAY, PREFIX_BANK_ABANDONED,                ctx->metrics.prefix_bank_abandoned        );
+  FD_MCNT_SET( REPLAY, PREFIX_FEC_SKIPPED,                   ctx->metrics.prefix_fec_skipped           );
+  FD_MCNT_ENUM_COPY( REPLAY, LEADER_WINDOW_STARTED,       ctx->metrics.leader_window_started      );
+  FD_MCNT_ENUM_COPY( REPLAY, OPTIMISTIC_WINDOW_RESOLVED,  ctx->metrics.optimistic_window_resolved );
   FD_MCNT_SET( REPLAY, FEC_ROOTED_PAST_SKIPPED,              ctx->metrics.fec_rooted_past    );
   FD_MCNT_SET( REPLAY, ROOT_ADVANCE_DEFERRED,               ctx->metrics.storage_root_behind );
 
@@ -929,7 +934,8 @@ block_completed_event_fill_reception( fd_replay_tile_t *           ctx,
     if( FD_UNLIKELY( !bank ) ) return;
 
     fd_block_id_ele_t const * ele = &ctx->block_id_arr[ bank_idx ];
-    ev->fec_set_count = ele->fec_cnt;
+    ev->fec_set_count        = ele->fec_cnt;
+    ev->prefix_fec_set_count = ele->init_fec_idx/FD_FEC_SHRED_CNT;
 
     if( FD_LIKELY( bank->parent_idx!=ULONG_MAX ) ) {
       fd_block_id_ele_t const * parent = &ctx->block_id_arr[ bank->parent_idx ];
@@ -1026,6 +1032,12 @@ block_completed_event_fill_leader( fd_replay_tile_t *           ctx,
   ev->pack_start_time  = (ulong)ctx->leader_stats.pack_start_nanos;
   ev->pack_end_time    = (ulong)ctx->leader_stats.pack_end_nanos;
   ev->pack_end_reason  = pack_end_reason_to_event( ctx->leader_stats.pack_end_reason );
+
+  ev->optimistic_start        = !!ctx->leader_stats.optimistic_start;
+  ev->parent_resolved_time    = (ulong)ctx->leader_stats.parent_resolved_nanos;
+  ev->prefix_microblock_count = ctx->leader_stats.prefix_microblock_count;
+  ev->prefix_txn_count        = ctx->leader_stats.prefix_txn_count;
+  ev->prefix_data_bytes       = ctx->leader_stats.prefix_data_bytes;
 }
 
 static void
@@ -1658,6 +1670,7 @@ prepare_leader_bank( fd_replay_tile_t *        ctx,
   block_id_ele->slot           = slot;
   block_id_ele->bank_seq       = ctx->leader_bank->bank_seq;
   block_id_ele->latest_fec_idx = 0U;
+  block_id_ele->init_fec_idx   = 0U;
   block_id_ele->fec_cnt        = 0U;
   memset( &block_id_ele->latest_mr,  0, sizeof(fd_hash_t) );
   memset( &block_id_ele->dmr,        0, sizeof(fd_hash_t) );
@@ -1912,6 +1925,7 @@ try_become_leader( fd_replay_tile_t *  ctx,
   ctx->leader_stats.slot                = ctx->next_leader_slot;
   ctx->leader_stats.timing_table_idx    = ULONG_MAX;
   ctx->leader_stats.became_leader_nanos = now_nanos;
+  ctx->leader_stats.optimistic_start    = ctx->leader_parent_unconfirmed;
   ctx->leader_stats.leader_slot_start_nanos = now_nanos;
 
   FD_TEST( ctx->highwater_leader_slot==ULONG_MAX || ctx->highwater_leader_slot<ctx->next_leader_slot );
@@ -1924,6 +1938,10 @@ try_become_leader( fd_replay_tile_t *  ctx,
 
   publish_replay_out( ctx, stem, REPLAY_SIG_BECAME_LEADER, sizeof(fd_became_leader_t) );
   metrics_trigger( ctx, reason, reason==FD_METRICS_SAMPLE_REASON_LEADER_START ? msg->slot : end_slot );
+
+  if( FD_LIKELY( reason==FD_METRICS_SAMPLE_REASON_LEADER_START ) ) {
+    ctx->metrics.leader_window_started[ ctx->leader_parent_unconfirmed ? FD_METRICS_ENUM_LEADER_START_REASON_V_OPTIMISTIC_IDX : FD_METRICS_ENUM_LEADER_START_REASON_V_PARENT_READY_IDX ]++;
+  }
 
   ctx->leader_window_start_ns = ctx->votor_leader->parent_ready_ns;
   ctx->next_leader_slot       = ULONG_MAX;
@@ -2262,6 +2280,7 @@ try_fini_leader( fd_replay_tile_t *  ctx,
     fd_replay_abandon_leader_t * msg = fd_chunk_to_laddr( ctx->replay_out->mem, ctx->replay_out->chunk );
     msg->slot = ctx->leader_bank->f.slot;
     publish_replay_out( ctx, stem, REPLAY_SIG_ABANDON_LEADER, sizeof(fd_replay_abandon_leader_t) );
+    ctx->metrics.optimistic_window_resolved[ FD_METRICS_ENUM_OPTIMISTIC_WINDOW_RESULT_V_ABANDONED_IDX ]++;
     return 1;
   }
 
@@ -2283,6 +2302,7 @@ try_fini_leader( fd_replay_tile_t *  ctx,
     fd_replay_abandon_leader_t * msg = fd_chunk_to_laddr( ctx->replay_out->mem, ctx->replay_out->chunk );
     msg->slot = sw->slot;
     publish_replay_out( ctx, stem, REPLAY_SIG_ABANDON_LEADER, sizeof(fd_replay_abandon_leader_t) );
+    ctx->metrics.optimistic_window_resolved[ FD_METRICS_ENUM_OPTIMISTIC_WINDOW_RESULT_V_ABANDONED_IDX ]++;
     sw->slot = ULONG_MAX;
     return 1;
   }
@@ -2633,6 +2653,7 @@ prepare_update_parent( fd_replay_tile_t *        ctx,
   *ctx->votor_leader_switch      =*leader;
   ctx->reset_slot                = leader->parent_slot;
   ctx->leader_stats.pack_end_reason = FD_PACK_END_SLOT_REASON_REPARENTED; /* the old bank's row */
+  ctx->leader_stats.parent_resolved_nanos = now;
   mark_bank_dead( ctx, stem, old->idx, FD_EVENT_BLOCK_COMPLETED_DEAD_REASON_NOT_DEAD, FD_EVENT_BLOCK_COMPLETED_ABANDONED_REASON_REPARENTED, NULL );
 }
 
@@ -2671,6 +2692,7 @@ try_update_parent_bank( fd_replay_tile_t *  ctx,
   prepare_leader_bank( ctx, parent, parent_ele, slot, now_nanos, ctx->leader_window_start_ns, msg );
   msg->slot_start_ns = ctx->leader_stats.leader_slot_start_nanos; /* the slot keeps its start */
   publish_replay_out( ctx, stem, REPLAY_SIG_UPDATE_PARENT_BANK, sizeof(fd_replay_update_parent_bank_t) );
+  ctx->metrics.optimistic_window_resolved[ FD_METRICS_ENUM_OPTIMISTIC_WINDOW_RESULT_V_SWITCHED_IDX ]++;
   ctx->votor_leader_switch->slot = ULONG_MAX;
   return 1;
 }
@@ -2694,6 +2716,9 @@ process_motor_done( fd_replay_tile_t *                 ctx,
     ctx->leader_stats.pack_end_reason  = slot_ended->pack_end_reason;
     ctx->leader_stats.pack_start_nanos = slot_ended->pack_start_ns;
     ctx->leader_stats.pack_end_nanos   = slot_ended->pack_end_ns;
+    ctx->leader_stats.prefix_microblock_count = slot_ended->prefix_microblock_count;
+    ctx->leader_stats.prefix_txn_count        = slot_ended->prefix_txn_count;
+    ctx->leader_stats.prefix_data_bytes       = slot_ended->prefix_data_bytes;
     ctx->leader_stats.timing_table_idx = slot_ended->timing_table_idx;
   }
 
@@ -2848,6 +2873,7 @@ boot_genesis( fd_replay_tile_t *        ctx,
   block_id_ele->bank_seq       = bank->bank_seq;
   block_id_ele->block_id_seen  = 1;
   block_id_ele->latest_fec_idx = 0U;
+  block_id_ele->init_fec_idx   = 0U;
   block_id_ele->block_info     = fd_block_id( 0UL, initial_block_id.uc );
   bank->f.block_id             = initial_block_id;
   FD_TEST( fd_block_id_map_ele_insert( ctx->block_id_map, block_id_ele, ctx->block_id_arr ) );
@@ -3007,6 +3033,7 @@ on_snapshot_message( fd_replay_tile_t *  ctx,
     block_id_ele->bank_seq       = bank->bank_seq;
     block_id_ele->block_id_seen  = 1;
     block_id_ele->latest_fec_idx = 0U;
+    block_id_ele->init_fec_idx   = 0U;
     bank->f.block_id             = manifest_block_id;
 
     block_id_ele->block_info = fd_block_id( snapshot_slot, manifest_block_id.uc );
@@ -3350,6 +3377,7 @@ can_process_rotor_fec( fd_replay_tile_t       * ctx,
      the UpdateParent FEC set onto the new parent. */
   if( FD_UNLIKELY( fec->fec_set_idx<fec->update_parent_fec_idx ) ) {
     FD_LOG_DEBUG(( "skipping FEC set (slot=%lu, fec_set_idx=%u) before the UpdateParent at fec set idx %u", fec->slot, fec->fec_set_idx, fec->update_parent_fec_idx ));
+    ctx->metrics.prefix_fec_skipped++;
     return PROCESS_FEC_SKIP;
   }
 
@@ -4083,6 +4111,7 @@ process_rotor_fec( fd_replay_tile_t       * ctx,
   if( FD_UNLIKELY( fec->is_leader ) ) {
     FD_TEST( fec->slot_complete );
     fd_block_id_ele_t * ele = &ctx->block_id_arr[ ctx->leader_bank->idx ];
+    ele->init_fec_idx   = fec->update_parent_fec_idx; /* repair found our own UpdateParent, if any */
     ele->latest_mr      = fec->mr;
     ele->latest_fec_idx = fec->fec_set_idx;
     ele->fec_cnt        = fec->fec_set_idx/FD_FEC_SHRED_CNT+1U; /* every FEC set of the block, an abandoned prefix included */
@@ -4165,6 +4194,7 @@ process_rotor_fec( fd_replay_tile_t       * ctx,
                                  FD_EVENT_BLOCK_COMPLETED_DEAD_REASON_NOT_DEAD, FD_EVENT_BLOCK_COMPLETED_ABANDONED_REASON_REPARENTED );
       }
       FD_LOG_INFO(( "abandoned optimistic bank (idx=%lu, slot=%lu), replaying the slot from its UpdateParent", opt_idx, fec->slot ));
+      ctx->metrics.prefix_bank_abandoned++;
       try_prune_sched( ctx );
     }
     bank = fd_banks_new_bank( ctx->banks, parent_bank_idx, now, 0 );
@@ -4179,6 +4209,8 @@ process_rotor_fec( fd_replay_tile_t       * ctx,
     block_id_ele->bank_seq       = bank->bank_seq;
     block_id_ele->slot           = fec->slot;
     block_id_ele->latest_fec_idx = fec->fec_set_idx;
+    block_id_ele->init_fec_idx   = fec->update_parent_fec_idx; /* == fec_set_idx, the block's first FEC set */
+    ctx->metrics.block_reparented += !!fec->update_parent_fec_idx;
     block_id_ele->fec_cnt        = 0U;
     block_id_ele->finalized      = 0;
     block_id_ele->block_info     = fec->is_known ? fd_block_id( fec->slot, fec->block_id.uc ) : (fd_block_id_t){ .slot = fec->slot };
@@ -4621,6 +4653,8 @@ returnable_frag( fd_replay_tile_t *  ctx,
             fd_replay_confirm_parent_t * msg = fd_chunk_to_laddr( ctx->replay_out->mem, ctx->replay_out->chunk );
             msg->slot = leader->slot;
             publish_replay_out( ctx, stem, REPLAY_SIG_CONFIRM_PARENT, sizeof(fd_replay_confirm_parent_t) );
+            ctx->metrics.optimistic_window_resolved[ FD_METRICS_ENUM_OPTIMISTIC_WINDOW_RESULT_V_CONFIRMED_IDX ]++;
+            ctx->leader_stats.parent_resolved_nanos = fd_clock_tile_now( ctx->clock );
           }
         } else if( FD_UNLIKELY( ctx->highwater_leader_slot!=ULONG_MAX && leader->slot<=ctx->highwater_leader_slot ) ) {
           /* A LEADER for a window we already started, and gave up on
@@ -5197,6 +5231,7 @@ unprivileged_init( fd_topo_t const *      topo,
   for( ulong i=0UL; i<tile->replay.max_live_slots; i++ ) {
     ctx->block_id_arr[ i ].block_id_seen = 0;
     ctx->block_id_arr[ i ].fec_cnt       = 0U;
+    ctx->block_id_arr[ i ].init_fec_idx  = 0U;
     memset( &ctx->block_id_arr[ i ].block_info, 0, sizeof(fd_block_id_t) );
   }
 
