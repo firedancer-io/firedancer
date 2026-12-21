@@ -2426,6 +2426,66 @@ test_cpi_caller_input_bounds_after_shrink( fd_svm_mini_t * mini ) {
   }
 }
 
+/* When the caller's data region maps an account's shared line (a lazy
+   write) and the callee writes the account, the caller's region follows
+   it to staging, post-CPI loads see the callee's bytes, and the shared
+   bytes never change. */
+static void
+test_cpi_callee_materializes_shared_caller_region( fd_svm_mini_t * mini ) {
+  uint cpi_hashes[2] = {
+    fd_murmur3_32( "sol_invoke_signed_rust", 22UL, 0U ),
+    fd_murmur3_32( "sol_invoke_signed_c",    19UL, 0U ),
+  };
+  static uchar staging[ ACCT_BUF_SZ ] __attribute__((aligned(8)));
+
+  for( int abi=0; abi<2; abi++ ) {
+    cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
+    cfg->accts[0].dlen      = 64UL;
+    cfg->accts[0].data_fill = 0x5AU;
+    cfg->text_sz            = build_write_data_text( cfg->text_buf, 0UL, 0xAB, 8UL );
+    env_build( mini, cfg );
+    fd_vm_t * vm = mini->vm;
+    ulong instr_va, infos_va, n_infos;
+    if( abi==0 ) rust_cpi_build( vm, cfg, &instr_va, &infos_va, &n_infos );
+    else         c_cpi_build   ( vm, cfg, &instr_va, &infos_va, &n_infos );
+
+    fd_acc_t * acc    = g_acct_entries[0];   /* make it a shared lazy write */
+    uchar *    shared = acc->data;
+    acc->prior_data     = shared;
+    acc->prior_data_len = acc->data_len;
+    acc->_staging_data  = staging;
+
+    vm->acc_region_metas[1].region_idx = 0U;  /* [0,88) metadata, data at 88 maps the shared line */
+    input_regs[0] = (fd_vm_input_region_t){ .haddr = (ulong)input_buf, .region_sz = 88U, .address_space_reserved = 88UL,
+                                            .is_writable = 1U, .acc_region_meta_idx = ULONG_MAX }; /* as serialized: only the callee's write unshares */
+    input_regs[1] = (fd_vm_input_region_t){ .vaddr_offset = 88UL, .haddr = (ulong)shared, .region_sz = 64U,
+                                            .address_space_reserved = 64UL + MAX_PERMITTED_DATA_INCREASE,
+                                            .is_writable = 1U, .acc_region_meta_idx = 1UL };
+    vm->input_mem_regions_cnt = 2U;
+
+    ulong caller_prog[] = {
+      fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 6UL, 0UL, 0,  4U  ),
+      fd_vm_instr( FD_SBPF_OP_LSH64_IMM, 6UL, 0UL, 0,  32U ),
+      fd_vm_instr( FD_SBPF_OP_LDXDW,     7UL, 6UL, 88, 0U  ), /* caches the shared mapping */
+      fd_vm_instr( FD_SBPF_OP_CALL_IMM,  0UL, 0UL, 0,  cpi_hashes[abi] ),
+      fd_vm_instr( FD_SBPF_OP_LDXDW,     0UL, 6UL, 88, 0U  ), /* the callee's bytes */
+      fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0,  0U  ),
+    };
+    vm->text = caller_prog; vm->text_cnt = sizeof(caller_prog)/sizeof(ulong); vm->text_sz = sizeof(caller_prog);
+    vm->sbpf_version = FD_SBPF_V3; vm->syscall_set = FD_SBPF_SYSCALL_ALL;
+    vm->pc = 0UL; vm->ic = 0UL; vm->cu = 200000UL; vm->frame_cnt = 0UL;
+    vm->reg[1] = instr_va; vm->reg[2] = infos_va; vm->reg[3] = n_infos; vm->reg[4] = 0UL; vm->reg[5] = 0UL;
+    fd_vm_mem_cfg( vm );
+    vm->region_ld_sz[ FD_VM_HEAP_REGION ] = (uint)vm->heap_max;
+    vm->region_st_sz[ FD_VM_HEAP_REGION ] = (uint)vm->heap_max;
+
+    FD_TEST( fd_vm_exec( vm )==FD_VM_SUCCESS );
+    FD_TEST( vm->reg[7]==0x5A5A5A5A5A5A5A5AUL && vm->reg[0]==0xABABABABABABABABUL );
+    FD_TEST( acc->data==staging && input_regs[1].haddr==(ulong)staging );
+    for( ulong i=0UL; i<64UL; i++ ) FD_TEST( shared[ i ]==0x5A );
+  }
+}
+
 int
 main( int argc, char ** argv ) {
   fd_svm_mini_limits_t limits[1];
@@ -2530,6 +2590,7 @@ main( int argc, char ** argv ) {
   test_cpi_to_authorized_program_restricted( mini );
   test_callee_cu_exhaustion_during         ( mini );
   test_cpi_caller_input_bounds_after_shrink( mini );
+  test_cpi_callee_materializes_shared_caller_region( mini );
 
   FD_LOG_NOTICE(( "pass" ));
   fd_svm_test_halt( mini );

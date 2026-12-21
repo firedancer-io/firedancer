@@ -934,7 +934,8 @@ test_execute_bundles( fd_svm_mini_t * mini ) {
   FD_TEST( pd_idx >= 0 );
   FD_TEST( env->txn_out[0].accounts.is_writable[ pd_idx ] );
 
-  uchar * pd_out_data = env->txn_out[0].accounts.account[ pd_idx ]->data;
+  fd_acc_t * pd_acc      = env->txn_out[0].accounts.account[ pd_idx ];
+  uchar *    pd_out_data = fd_accdb_acc_data_mut( pd_acc, pd_acc->data_len ); /* keep all: edited in place */
   {
     fd_bpf_state_t upgraded;
     fd_memset( &upgraded, 0, sizeof(upgraded) );
@@ -1163,8 +1164,9 @@ test_execute_bundles( fd_svm_mini_t * mini ) {
     FD_TEST( env->txn_out[0].err.txn_err == FD_RUNTIME_EXECUTE_SUCCESS );
     FD_TEST( fd_pubkey_eq( &env->txn_out[0].accounts.keys[1], &nonce_key ) );
     FD_TEST( env->txn_out[0].accounts.is_writable[1] );
-    write_nonce_state_into( env->txn_out[0].accounts.account[1]->data,
-                            env->txn_out[0].accounts.account[1]->data_len,
+    fd_acc_t * nonce_acc = env->txn_out[0].accounts.account[1];
+    write_nonce_state_into( fd_accdb_acc_data_mut( nonce_acc, nonce_acc->data_len ), /* keep all: edited in place */
+                            nonce_acc->data_len,
                             &nonce_fee_payer,
                             &bundle_nonce );
     env->txn_out[0].accounts.touched[ 1 ] = 1;
@@ -1499,6 +1501,39 @@ test_cancel_bundle( fd_svm_mini_t * mini ) {
   FD_LOG_NOTICE(( "test bundle cancel... ok" ));
 }
 
+/* test_lazy_no_copy: a writable account the txn does not modify stays
+   shared and copies no data from acquire through commit. */
+
+static void
+test_lazy_no_copy( fd_svm_mini_t * mini, int is_bundle ) {
+  setup_env( env, mini );
+  fd_pubkey_t keys[2] = { { .ul[0]=0x1A1UL }, { .ul[0]=0x1A2UL } };
+  static uchar data[ 256UL<<10 ];
+  create_test_account( env->runtime->accdb, env->fork_id, &keys[0], 1000000UL, 0UL,          NULL, &fd_solana_system_program_id );
+  create_test_account( env->runtime->accdb, env->fork_id, &keys[1], 1000000UL, sizeof(data), data, &fd_solana_system_program_id );
+
+  fd_txn_p_t     txn[1] = {0};
+  fd_txn_in_t    in [1] = {0};
+  fd_signature_t sig    = {0};
+  fd_hash_t      bh; fd_memset( bh.uc, 0xAB, sizeof(bh) );
+  ulong sz = txn_serialize( txn->payload, 1UL, &sig, 1UL, 0UL, 0UL, 2UL, keys, &bh );
+  txn->payload_sz = (ushort)sz;
+  FD_TEST( fd_txn_parse( txn->payload, sz, TXN( txn ), NULL ) );
+  in->txn              = txn;
+  in->bundle.is_bundle = is_bundle;
+
+  ulong cp = fd_accdb_metrics( env->runtime->accdb )->bytes_copied;
+  if( is_bundle ) FD_TEST( fd_runtime_prepare_bundle_accounts( env->runtime, env->bank, in, env->txn_out, 1UL )==FD_RUNTIME_EXECUTE_SUCCESS );
+  fd_runtime_prepare_and_execute_txn( env->runtime, env->bank, in, &env->txn_out[0] );
+  FD_TEST( env->txn_out[0].err.is_committable && !env->txn_out[0].err.txn_err );
+  FD_TEST( fd_accdb_acc_data_is_shared( env->txn_out[0].accounts.account[1] ) );
+  fd_runtime_commit_txn( env->runtime, env->bank, NULL, &env->txn_out[0] );
+  if( is_bundle ) fd_runtime_fini_bundle( env->runtime );
+  FD_TEST( fd_accdb_metrics( env->runtime->accdb )->bytes_copied==cp );
+
+  FD_LOG_NOTICE(( "test lazy no copy (bundle=%d)... ok", is_bundle ));
+}
+
 static void
 test_inactive_stake_update( fd_svm_mini_t * mini ) {
   struct {
@@ -1726,6 +1761,8 @@ main( int     argc,
 
   test_execute_bundles( mini );
   test_cancel_bundle( mini );
+  test_lazy_no_copy( mini, 0 );
+  test_lazy_no_copy( mini, 1 );
   test_inactive_stake_update( mini );
   test_v1_account_lock_limit( mini );
   test_bundle_largest_class_limit( mini );

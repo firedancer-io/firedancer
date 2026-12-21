@@ -650,6 +650,52 @@ test_input_region_lookup( fd_exec_instr_ctx_t * instr_ctx ) {
   FD_LOG_NOTICE(( "%-20s PASS", "input-tlb-lookup" ));
 }
 
+/* test_input_region_shared: an account region still mapping the shared
+   line of a lazy write (data==prior_data).  The first store moves the
+   account and region to staging even if the account is already touched
+   and a load cached the mapping; growth copies only the old bytes and
+   zeroes the gap in staging.  The shared bytes never change. */
+
+static void
+test_input_region_shared( fd_exec_instr_ctx_t * instr_ctx ) {
+  fd_sha256_t _sha[1]; fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
+  fd_vm_t     _vm [1]; fd_vm_t     * vm  = fd_vm_join    ( fd_vm_new    ( _vm  ) );
+  ulong init_reg[ FD_VM_REG_CNT ] = { 0UL, FD_VM_MEM_MAP_INPUT_REGION_START, 0 };
+  uchar shared [ 64 ] __attribute__((aligned(8)));
+  uchar staging[ 64 ] __attribute__((aligned(8)));
+
+  for( int grow=0; grow<2; grow++ ) {
+    ulong len = grow ? 16UL : 32UL;
+    fd_memset( shared,  0x5A, sizeof(shared)  );
+    fd_memset( staging, 0xEE, sizeof(staging) );
+    fd_acc_t acc[1] = {{ .data = shared, .data_len = len, .prior_data = shared, .prior_data_len = len, ._staging_data = staging }};
+    uchar touched = (uchar)!grow;
+    fd_vm_acc_region_meta_t arm[1] = {{ .acc = acc, .touched = &touched }};
+    fd_vm_input_region_t regs[1] = {{ .haddr = (ulong)shared, .region_sz = (uint)len, .address_space_reserved = 64UL, .is_writable = 1U, .acc_region_meta_idx = 0UL }};
+
+    ulong prog[] = {
+      fd_vm_instr( FD_SBPF_OP_LDXDW,     2UL, 1UL,  0, 0U          ), /* caches the shared mapping */
+      fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 3UL, 0UL,  0, 0x12345678U ),
+      fd_vm_instr( FD_SBPF_OP_STXDW,     1UL, 3UL, 24, 0U          ), /* moves to staging (grow: OOB, grows to 64) */
+      fd_vm_instr( FD_SBPF_OP_LDXDW,     0UL, 1UL, 16, 0U          ),
+      fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL,  0, 0U          ),
+    };
+    instr_ctx->txn_out->details.accounts_resize_delta = 0L;
+    FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 100UL,
+                         (uchar const *)prog, sizeof(prog), prog, sizeof(prog)/8UL, 0UL, sizeof(prog),
+                         0UL, NULL, FD_SBPF_V3, NULL, sha,
+                         regs, 1U, arm, 0, 0, init_reg ) );
+    FD_TEST( fd_vm_exec( vm )==FD_VM_SUCCESS );
+    FD_TEST( acc->data==staging && regs[0].haddr==(ulong)staging );
+    FD_TEST( vm->reg[0]==( grow ? 0UL : 0x5A5A5A5A5A5A5A5AUL ) );   /* grow: zeroed gap */
+    FD_TEST( FD_LOAD( ulong, staging      )==0x5A5A5A5A5A5A5A5AUL ); /* old data kept */
+    FD_TEST( FD_LOAD( ulong, staging + 24 )==0x12345678UL );
+    for( ulong i=0UL; i<sizeof(shared); i++ ) FD_TEST( shared[ i ]==0x5A );
+  }
+  instr_ctx->txn_out->details.accounts_resize_delta = 0L;
+  FD_LOG_NOTICE(( "%-20s PASS", "input-region-shared" ));
+}
+
 static void
 generate_random_alu_instrs( fd_rng_t * rng,
                             ulong *    text,
@@ -2571,6 +2617,7 @@ main( int     argc,
   test_lazy_heap_zeroing( instr_ctx );
   test_trace_notrace_parity( instr_ctx );
   test_input_region_lookup( instr_ctx );
+  test_input_region_shared( instr_ctx );
 
   ulong   text_cnt = 1024UL*1024UL;
   ulong * text     = (ulong *)malloc( sizeof(ulong)*text_cnt ); /* FIXME: gross */

@@ -328,6 +328,27 @@ fd_vm_get_input_mem_region_idx( fd_vm_t const * vm, ulong offset ) {
   return base;
 }
 
+/* fd_vm_input_region_sync points region at acc's data if it still maps
+   acc's prior data (the shared cache line of a lazy write). */
+
+static inline void
+fd_vm_input_region_sync( fd_vm_input_region_t * region,
+                         fd_acc_t const *       acc ) {
+  if( FD_UNLIKELY( acc->prior_data && region->haddr==(ulong)acc->prior_data ) ) region->haddr = (ulong)acc->data;
+}
+
+/* fd_vm_input_region_materialize makes acc's data private before region
+   is written through, keeping region on acc's data. */
+
+static inline void
+fd_vm_input_region_materialize( fd_vm_input_region_t * region,
+                                fd_acc_t *             acc ) {
+  if( FD_UNLIKELY( acc && fd_accdb_acc_data_is_shared( acc ) ) ) {
+    fd_accdb_acc_data_mut( acc, acc->data_len ); /* keep all: the program writes in place */
+    fd_vm_input_region_sync( region, acc );
+  }
+}
+
 /* If the region is an account, handle the resizing logic. This logic
    corresponds to
    solana_transaction_context::TransactionContext::access_violation_handler
@@ -386,9 +407,11 @@ fd_vm_handle_input_mem_region_oob( fd_vm_t const * vm,
       vm->instr_ctx->txn_out->details.accounts_resize_delta = fd_long_sat_add(
         vm->instr_ctx->txn_out->details.accounts_resize_delta, growth );
 
-      ulong memset_sz = fd_ulong_sat_sub( new_region_sz, vm->acc_region_metas[ region->acc_region_meta_idx ].acc->data_len );
-      fd_memset( vm->acc_region_metas[ region->acc_region_meta_idx ].acc->data+vm->acc_region_metas[ region->acc_region_meta_idx ].acc->data_len, 0, memset_sz );
-      vm->acc_region_metas[ region->acc_region_meta_idx ].acc->data_len = new_region_sz;
+      fd_acc_t * acc = vm->acc_region_metas[ region->acc_region_meta_idx ].acc;
+      fd_vm_input_region_materialize( region, acc );
+      ulong memset_sz = fd_ulong_sat_sub( new_region_sz, acc->data_len );
+      fd_memset( acc->data+acc->data_len, 0, memset_sz );
+      acc->data_len = new_region_sz;
       /* https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/transaction.rs#L741-L744 */
       *vm->acc_region_metas[ region->acc_region_meta_idx ].touched = 1;
       region->region_sz = (uint)new_region_sz;
@@ -420,11 +443,14 @@ fd_vm_find_input_mem_region( fd_vm_t * vm,
     if( FD_LIKELY( sz>bytes_in_region ) ) return sentinel;
   }
 
+  fd_vm_acc_region_meta_t * meta = NULL;
+  if( FD_LIKELY( vm->acc_region_metas!=NULL ) && region->acc_region_meta_idx!=ULONG_MAX ) meta = &vm->acc_region_metas[ region->acc_region_meta_idx ];
+
   if( write ) {
     if( FD_UNLIKELY( !region->is_writable ) ) return sentinel;
-    if( FD_LIKELY( vm->acc_region_metas!=NULL ) && region->acc_region_meta_idx!=ULONG_MAX ) {
-      uchar * touched = vm->acc_region_metas[ region->acc_region_meta_idx ].touched;
-      if( FD_LIKELY( touched ) ) *touched = 1;
+    if( meta ) {
+      fd_vm_input_region_materialize( region, meta->acc );
+      if( FD_LIKELY( meta->touched ) ) *meta->touched = 1;
     }
   }
 
@@ -437,10 +463,11 @@ fd_vm_find_input_mem_region( fd_vm_t * vm,
     vm->region_voff [FD_VM_INPUT_REGION] = (uint)region->vaddr_offset;
     vm->region_haddr[FD_VM_INPUT_REGION] = region->haddr - region->vaddr_offset;
     vm->region_ld_sz[FD_VM_INPUT_REGION] = region->region_sz;
-    int fast_st = region->is_writable &&
-      ( write || vm->acc_region_metas==NULL || region->acc_region_meta_idx==ULONG_MAX ||
-        !vm->acc_region_metas[ region->acc_region_meta_idx ].touched ||
-        *vm->acc_region_metas[ region->acc_region_meta_idx ].touched );
+    /* Fast stores skip the write bookkeeping above, so only once the
+       account is marked touched and its data is no longer shared. */
+    int touched = !meta || !meta->touched || *meta->touched;
+    int shared  = meta && meta->acc && fd_accdb_acc_data_is_shared( meta->acc );
+    int fast_st = region->is_writable && ( write || ( touched && !shared ) );
     vm->region_st_sz[FD_VM_INPUT_REGION] = fast_st ? region->region_sz : 0U;
   }
 
