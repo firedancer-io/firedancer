@@ -1107,7 +1107,8 @@ fd_stake_delegations_refresh( fd_stake_delegations_t *   stake_delegations,
                               ulong                      epoch,
                               fd_stake_history_t const * stake_history,
                               ulong *                    warmup_cooldown_rate_epoch,
-                              int                        remove_inactive_stakes ) {
+                              int                        remove_inactive_stakes,
+                              int                        in_epoch_rewards_period ) {
   fd_rwlock_write( &stake_delegations->lock );
 
   stake_delegations->effective_stake    = 0UL;
@@ -1131,7 +1132,8 @@ fd_stake_delegations_refresh( fd_stake_delegations_t *   stake_delegations,
 
     if( FD_UNLIKELY( remove_inactive_stakes &&
                      fd_stake_delegation_is_inactive( delegation, epoch, stake_history, warmup_cooldown_rate_epoch ) &&
-                     fd_stake_delegation_is_inactive( delegation, prev_epoch, stake_history, warmup_cooldown_rate_epoch ) ) ) {
+                     ( !in_epoch_rewards_period ||
+                       fd_stake_delegation_is_inactive( delegation, prev_epoch, stake_history, warmup_cooldown_rate_epoch ) ) ) ) {
       root_remove( stake_delegations, &query );
       continue;
     }
@@ -1155,8 +1157,9 @@ fd_stake_delegations_refresh( fd_stake_delegations_t *   stake_delegations,
 
     int remove = !delegation.lamports;
     if( FD_LIKELY( !remove ) && FD_UNLIKELY( remove_inactive_stakes ) ) {
-      remove = fd_stake_delegation_is_inactive( &delegation, epoch,      stake_history, warmup_cooldown_rate_epoch ) &&
-               fd_stake_delegation_is_inactive( &delegation, prev_epoch, stake_history, warmup_cooldown_rate_epoch );
+      remove = fd_stake_delegation_is_inactive( &delegation, epoch, stake_history, warmup_cooldown_rate_epoch ) &&
+               ( !in_epoch_rewards_period ||
+                 fd_stake_delegation_is_inactive( &delegation, prev_epoch, stake_history, warmup_cooldown_rate_epoch ) );
     }
 
     if( FD_UNLIKELY( remove ) ) {
