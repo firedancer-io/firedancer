@@ -426,7 +426,7 @@ privileged_init( fd_topo_t const *      topo,
 
   if( FD_UNLIKELY( !fd_io_uring_init_shmem( ctx->ring, params, ctx->ring_shmem, sq_depth, cq_depth ) ) ) {
     FD_LOG_ERR(( "fd_io_uring_init_shmem failed (%i-%s); [snapshots.server] requires io_uring "
-                 "NO_MMAP support (Linux 6.5+), or set [snapshots.server.enabled = false]",
+                 "NO_MMAP support (Linux 6.5+), or set [snapshots.server.enabled] to false",
                  errno, fd_io_strerror( errno ) ));
   }
 
