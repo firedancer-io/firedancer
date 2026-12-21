@@ -290,7 +290,7 @@
   {"name":"custom_commission_collector","implemented":1,"pubkey":"3HcSrCTGXTUnrTueHi4DAwNuMxZSsm5xui2Ax3mgxHqf","hardcode_for_fuzzing":1},
   {"name":"enable_tx_v1","implemented":1,"pubkey":"txv1aq4pp281K9um3tnPgkfX8UqtFT6wcVW3hNezGLL","hardcode_for_fuzzing":1},
   {"name":"double_disinflation_rate","implemented":1,"pubkey":"3jcLEDNBGKmoMcr92WadR7ZWKHqX52im2V7vRrrStz7v","old":"55oikhjJ2LUi1xdgJ17ueRyHFURZEw32asT3iAKfh7gg"},
-  {"name":"remove_inactive_stakes","implemented":1,"pubkey":"RMsTKfD6hZnBhhNvgGBeKNrqCNkeoP3DYYxNtcuWtRg"},
+  {"name":"remove_inactive_stakes","implemented":1,"pubkey":"RMsTKfD6hZnBhhNvgGBeKNrqCNkeoP3DYYxNtcuWtRg","hardcode_for_fuzzing":1},
   {"name":"alpenglow","implemented":1,"pubkey":"A1pengvuM6JEcyNuTnMqepBKhwHE3N6PmUrdATGawhJS","old":"A1PeNGc3D8SQmKwdYf4qj1XG7XgWVSuFQaiJSCQj775h","hardcode_for_fuzzing":1,"comment":"the tower to alpenglow migration itself is not supported"},
   {"name":"relax_fee_payer_constraint","implemented":1,"pubkey":"2nMPTaaS3Y2DJAyfMxzYskvn3r16zduat8gHuDfhbgRf"},
   {"name":"alpenglow_fast_leader_handover","implemented":1,"pubkey":"FExvq8oXh3wk3n4vDzLQUFhYWzbyiyhrKSQDmNfucoBN","old":"FastLeaderHandover11111111111111111111111111"},
