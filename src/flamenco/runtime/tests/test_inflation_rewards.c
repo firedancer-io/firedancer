@@ -1479,7 +1479,8 @@ test_snapshot_refresh_prunes_inactive_stakes( fd_svm_mini_t * mini ) {
         root_bank->f.epoch,
         stake_history,
         &root_bank->f.warmup_cooldown_rate_epoch,
-        feature_active );
+        feature_active,
+        0 );
 
     FD_TEST( !!test_stake_delegations_contains(
         stake_delegations, &stake_key )==!feature_active );
@@ -1542,7 +1543,8 @@ test_snapshot_refresh_prunes_inactive_stakes( fd_svm_mini_t * mini ) {
       root_bank->f.epoch,
       stake_history,
       &root_bank->f.warmup_cooldown_rate_epoch,
-      1 );
+      1,
+      0 );
   FD_TEST( !test_stake_delegations_base_cnt( spill_delegations ) );
   FD_TEST( !close( stake_delegations_fd ) );
   free( mem );

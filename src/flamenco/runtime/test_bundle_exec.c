@@ -7,6 +7,7 @@
 #include "../stakes/test_stake_delegations_util.h"
 #include "../stakes/fd_stake_types.h"
 #include "../stakes/fd_stakes.h"
+#include "../rewards/fd_stake_rewards.h"
 #include "sysvar/fd_sysvar_stake_history.h"
 #include "program/fd_system_program.h"
 #include "program/fd_bpf_loader_program.h"
@@ -1505,21 +1506,31 @@ test_inactive_stake_update( fd_svm_mini_t * mini ) {
     ulong activation_epoch;
     ulong deactivation_epoch;
     int   feature_active;
+    int   in_epoch_rewards_period;
     int   retained;
   } const cases[] = {
-    { 4UL, ULONG_MAX, 1, 1 }, /* activating */
-    { ULONG_MAX, ULONG_MAX, 1, 1 }, /* active */
-    { ULONG_MAX, 4UL, 1, 1 }, /* deactivating */
-    { ULONG_MAX, 3UL, 1, 1 }, /* newly inactive */
-    { ULONG_MAX, 2UL, 1, 0 }, /* inactive in current and previous epochs */
-    { 4UL, 4UL, 1, 0 }, /* activated and deactivated together */
-    { ULONG_MAX, 2UL, 0, 1 }, /* feature disabled */
+    { 4UL,       ULONG_MAX, 1, 0, 1 }, /* activating */
+    { ULONG_MAX, ULONG_MAX, 1, 0, 1 }, /* active */
+    { ULONG_MAX, 4UL,       1, 0, 1 }, /* deactivating */
+    { ULONG_MAX, 3UL,       1, 0, 0 }, /* newly inactive outside rewards period */
+    { ULONG_MAX, 3UL,       1, 1, 1 }, /* newly inactive during rewards period */
+    { ULONG_MAX, 2UL,       1, 0, 0 }, /* inactive in current and previous epochs */
+    { ULONG_MAX, 2UL,       1, 1, 0 }, /* inactive in current and previous epochs during rewards period */
+    { 4UL,       4UL,       1, 0, 0 }, /* activated and deactivated together */
+    { 4UL,       4UL,       1, 1, 0 }, /* activated and deactivated together during rewards period */
+    { ULONG_MAX, 2UL,       0, 0, 1 }, /* feature disabled */
   };
 
   for( ulong i=0UL; i<sizeof(cases)/sizeof(cases[0]); i++ ) {
     setup_env( env, mini );
     env->bank->f.features.remove_inactive_stakes =
         cases[i].feature_active ? 0UL : FD_FEATURE_DISABLED;
+    if( cases[i].in_epoch_rewards_period ) {
+      fd_hash_t parent_blockhash = {0};
+      env->bank->stake_rewards_fork_id = fd_stake_rewards_init(
+          fd_bank_stake_rewards_modify( env->bank ), &parent_blockhash, 1UL, 1U, 0U, 0UL );
+      FD_TEST( env->bank->stake_rewards_fork_id!=USHORT_MAX );
+    }
 
     fd_pubkey_t stake_acct = { .ul[0] = 0x494e455254000000UL+i };
     fd_pubkey_t vote_acct  = { .ul[0] = 0x564f5445494e4552UL };
@@ -1569,6 +1580,51 @@ test_inactive_stake_update( fd_svm_mini_t * mini ) {
     fd_stake_delegations_t * frontier =
         test_stake_delegations_frontier_mark( env );
     FD_TEST( !!test_stake_delegations_contains( frontier, &stake_acct )==cases[i].retained );
+    test_stake_delegations_frontier_unmark( env );
+  }
+
+  /* Newly created inactive stake (e.g. Split outside rewards period)
+     must not be retained or insert a tombstone delta. */
+  {
+    setup_env( env, mini );
+    env->bank->f.features.remove_inactive_stakes = 0UL;
+
+    fd_pubkey_t stake_acct = { .ul[0] = 0x53504c4954000001UL };
+    fd_pubkey_t vote_acct  = { .ul[0] = 0x564f5445494e4552UL };
+    uchar data[ FD_STAKE_STATE_SZ ] = {0};
+    FD_STORE( fd_stake_state_t, data, ((fd_stake_state_t){
+      .stake_type = FD_STAKE_STATE_STAKE,
+      .stake = {
+        .meta = { .staker = stake_acct, .withdrawer = stake_acct },
+        .stake = {
+          .delegation = {
+            .voter_pubkey         = vote_acct,
+            .stake                = 1UL,
+            .activation_epoch     = ULONG_MAX,
+            .deactivation_epoch   = 3UL,
+            .warmup_cooldown_rate = 0.25
+          }
+        }
+      }
+    }) );
+
+    fd_acc_t acc = {
+      .lamports       = 2000000000UL,
+      .data_len       = FD_STAKE_STATE_SZ,
+      .data           = data,
+      .prior_lamports = 0UL,
+    };
+    fd_memcpy( acc.owner, fd_solana_stake_program_id.uc, 32UL );
+
+    fd_stakes_update_stake_delegation( &stake_acct, &acc, env->bank, TEST_STAKE_HISTORY( env ), NULL );
+
+    fd_stake_delegations_metrics_t metrics[1];
+    fd_stake_delegations_metrics_snap( fd_banks_stake_delegations_root_query( env->mini->banks ), metrics );
+    FD_TEST( metrics->delta_used==0UL );
+
+    fd_stake_delegations_t * frontier =
+        test_stake_delegations_frontier_mark( env );
+    FD_TEST( !test_stake_delegations_contains( frontier, &stake_acct ) );
     test_stake_delegations_frontier_unmark( env );
   }
 
