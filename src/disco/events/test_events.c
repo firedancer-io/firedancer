@@ -164,7 +164,7 @@ main( int     argc,
       char ** argv ) {
   fd_boot( &argc, &argv );
 
-  ulong  cap = 64UL<<20;
+  ulong  cap = 128UL<<20;
   void * mem = aligned_alloc( FD_CIRCQ_ALIGN, fd_ulong_align_up( fd_circq_footprint( cap ), FD_CIRCQ_ALIGN ) );
   FD_TEST( mem );
   fd_circq_t * circq = fd_circq_join( fd_circq_new( mem, cap ) );

@@ -1597,6 +1597,8 @@ fd_runtime_init_bank_from_genesis( fd_banks_t *         banks,
 
   fd_features_restore( &bank->f.features, accdb, bank->accdb_fork_id, bank->f.slot, &bank->f.epoch_schedule );
 
+  bank->f.slot_params = fd_slot_params_at_slot( bank, bank->f.slot );
+
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/runtime/src/bank.rs#L6287-L6292 */
   if( FD_UNLIKELY( FD_FEATURE_ACTIVE_BANK( bank, remove_runtime_float_ops ) ) ) {
     fd_apply_integer_inflation_initial_rate( bank );

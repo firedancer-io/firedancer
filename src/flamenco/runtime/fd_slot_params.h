@@ -112,7 +112,7 @@ typedef struct fd_slot_params fd_slot_params_t;
   .vat_to_burn_per_epoch              = 1000000000UL,                             \
 })
 
-#define FD_SLOT_PARAMS_200MS_MAX_BLOCK_UNITS (50000000UL)
+#define FD_SLOT_PARAMS_MAX_BLOCK_UNITS (100000000UL)
 
 /* https://github.com/anza-xyz/agave/blob/v4.2/runtime/src/slot_params.rs#L171-L181 */
 #define FD_SLOT_PARAMS_200MS ((fd_slot_params_t){                                 \
@@ -120,7 +120,7 @@ typedef struct fd_slot_params fd_slot_params_t;
   .ns_per_slot_adjusted               = 200000000UL-FD_TARGET_SLOT_ADJUSTMENT_NS, \
   .slots_per_year                     = 157784629.968,                            \
   .hashes_per_tick                    = 31250UL,                                  \
-  .max_block_units                    = FD_SLOT_PARAMS_200MS_MAX_BLOCK_UNITS,     \
+  .max_block_units                    = 50000000UL,                               \
   .max_writable_account_units         = 20000000UL,                               \
   .max_block_accounts_data_size_delta = 50000000UL,                               \
   .max_shred_idx                      = 16384UL,                                  \
@@ -140,6 +140,15 @@ FD_PROTOTYPES_BEGIN
 
 fd_slot_params_t
 fd_slot_params_from_genesis( fd_genesis_t const * genesis );
+
+/* fd_slot_params_raise_block_limit sets params->max_block_units to the
+   limit of the largest raise_block_limit_200ms gate active at slot, if
+   reduce_slot_time_to_200ms is also active. */
+
+void
+fd_slot_params_raise_block_limit(fd_slot_params_t *    params,
+                                  fd_features_t const * features,
+                                  ulong                 slot );
 
 /* fd_slot_params_any_reduction_effective returns 1 if any
    reduce_slot_time gate with a slot time <= ns_per_slot is effective

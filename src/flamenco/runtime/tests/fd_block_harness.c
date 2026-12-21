@@ -252,6 +252,7 @@ fd_solfuzz_pb_block_ctx_create( fd_solfuzz_runner_t *                runner,
   runner->bank->f.slot_params.slots_per_year = (double)SECONDS_PER_YEAR * 1e9 / (double)ns_per_slot;
   bank->f.slot_params.hashes_per_tick        = (slot+1UL)*64UL;
   bank->f.slot_params_default                = bank->f.slot_params;
+  fd_slot_params_raise_block_limit( &bank->f.slot_params, &bank->f.features, slot );
 
   /* Load in accounts, populate stake delegations and vote accounts */
   fd_stake_delegations_t * stake_delegations = fd_banks_stake_delegations_root_query( banks );

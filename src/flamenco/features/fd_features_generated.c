@@ -2202,28 +2202,32 @@ fd_feature_id_t const ids[] = {
                                  /* iBRL5RuWhw4yqaAZu96RUULHckHTZAoe2b77qaV38JZ */
     .name                      = "reduce_slot_time_to_350ms",
     .implemented               = 1,
-    .cleaned_up                = 0 },
+    .cleaned_up                = 0,
+    .hardcode_for_fuzzing      = 1 },
 
   { .index                     = offsetof(fd_features_t, reduce_slot_time_to_300ms)>>3,
     .id                        = {"\x0a\x8c\x98\x36\x88\x99\x6a\x91\x79\x8d\x6b\xfb\x98\x23\x05\x98\x9b\x58\x21\x93\x36\xc0\x9d\x1c\xd4\x30\x18\xff\x7d\x39\x38\xfb"},
                                  /* iBRLL3k18HST852F1Mf3Lv83waTNQmmqvKDxvYGwQFL */
     .name                      = "reduce_slot_time_to_300ms",
     .implemented               = 1,
-    .cleaned_up                = 0 },
+    .cleaned_up                = 0,
+    .hardcode_for_fuzzing      = 1 },
 
   { .index                     = offsetof(fd_features_t, reduce_slot_time_to_250ms)>>3,
     .id                        = {"\x0a\x8c\x98\x37\x20\x1a\xa1\x50\x65\x89\xb6\x6b\xd4\x52\x0e\xa9\xbb\xff\xf2\x1c\xeb\x4d\x1a\x8f\x07\x53\xaa\x97\xae\x36\xc5\xe6"},
                                  /* iBRLMc81UjRa8fn8A6eE8bJTnRbgQoPTynM51akENCV */
     .name                      = "reduce_slot_time_to_250ms",
     .implemented               = 1,
-    .cleaned_up                = 0 },
+    .cleaned_up                = 0,
+    .hardcode_for_fuzzing      = 1 },
 
   { .index                     = offsetof(fd_features_t, reduce_slot_time_to_200ms)>>3,
     .id                        = {"\x0a\x8c\x98\x3f\x83\xc7\xc8\x2b\x9e\x34\xe0\xfa\x90\x4f\xc3\xd3\x31\x94\xe8\x34\x59\x8f\x0c\xe6\xb7\xf2\x29\x10\xb5\x0d\x71\xd7"},
                                  /* iBRLjhJnkmDZgNoZRDMW11d8ZV7HvsL3vAyRjZB5npW */
     .name                      = "reduce_slot_time_to_200ms",
     .implemented               = 1,
-    .cleaned_up                = 0 },
+    .cleaned_up                = 0,
+    .hardcode_for_fuzzing      = 1 },
 
   { .index                     = offsetof(fd_features_t, set_lamports_per_byte_to_6333)>>3,
     .id                        = {"\x35\x0d\x9f\xc4\x1f\x1f\xd7\xf2\xdd\xce\xca\xfa\x8f\x5f\xae\x76\xd4\x93\xdf\xa5\x5c\xf2\x66\x7d\x8b\x31\x01\x35\x9c\x8f\x83\x5b"},
@@ -2490,6 +2494,41 @@ fd_feature_id_t const ids[] = {
     .implemented               = 1,
     .cleaned_up                = 0 },
 
+  { .index                     = offsetof(fd_features_t, raise_block_limit_200ms_60m)>>3,
+    .id                        = {"\x88\x03\x62\x4c\x13\x38\x1b\xba\x32\xde\x1c\x6d\xdc\x72\x65\x16\x52\x59\xaf\xe2\x78\x2b\x5a\x23\xbb\xbb\xdc\x6d\x89\x46\xfb\xcd"},
+                                 /* A9wSW9VPPhixVKrwjz1CdkAxGpcezUCt9BYsj1WUiUu2 */
+    .name                      = "raise_block_limit_200ms_60m",
+    .implemented               = 1,
+    .cleaned_up                = 0 },
+
+  { .index                     = offsetof(fd_features_t, raise_block_limit_200ms_70m)>>3,
+    .id                        = {"\xe1\x16\xf0\xb4\xdf\x2c\x00\x51\xa8\x4f\x99\x91\x62\x38\xf7\xda\x60\x46\x52\xc0\x04\xa9\x46\x6d\x06\x3c\xae\x84\xd6\x1c\xbe\xaa"},
+                                 /* G9f2BtauT3xkt14x8UxHrBwF7meBucbH5qGvvULJt5qK */
+    .name                      = "raise_block_limit_200ms_70m",
+    .implemented               = 1,
+    .cleaned_up                = 0 },
+
+  { .index                     = offsetof(fd_features_t, raise_block_limit_200ms_80m)>>3,
+    .id                        = {"\x9a\x1d\xf8\x1e\x15\x0b\x06\x0b\x3e\xe1\x7f\x30\x5c\x48\xce\x14\x45\x62\x7c\x82\xe9\xf1\x6e\x30\x35\xa0\x67\x2c\x0a\x1c\x12\xa8"},
+                                 /* BNcHqpmTrQj658vkD97NfvjrPALgSSfAasxB3ApiZcM5 */
+    .name                      = "raise_block_limit_200ms_80m",
+    .implemented               = 1,
+    .cleaned_up                = 0 },
+
+  { .index                     = offsetof(fd_features_t, raise_block_limit_200ms_90m)>>3,
+    .id                        = {"\xcb\xaf\xc1\xb4\xc9\x03\x48\x9e\xe5\xf7\x50\x1e\x15\x4a\x7a\x86\x42\x33\x2d\x40\x0a\xc0\x3b\x61\xe9\x5e\xd5\x07\x80\xa1\x38\xb7"},
+                                 /* Ei7CkzE6f6v78ytXNkjQLU5gic2kp8r6M3uyU5PygqAN */
+    .name                      = "raise_block_limit_200ms_90m",
+    .implemented               = 1,
+    .cleaned_up                = 0 },
+
+  { .index                     = offsetof(fd_features_t, raise_block_limit_200ms_100m)>>3,
+    .id                        = {"\x5c\xa1\xfa\x9c\x7d\x64\xd7\xc0\xa0\xaa\xbf\x60\x2d\xd6\x69\xbd\x80\xf5\xdc\xd6\xc9\x03\xbc\x00\x6d\x4c\x9f\x33\x7a\xfb\x3a\x92"},
+                                 /* 7EbmGQFmSqsnyg6be5B48LdDGQDZnjQLPxa6fmV9GmzZ */
+    .name                      = "raise_block_limit_200ms_100m",
+    .implemented               = 1,
+    .cleaned_up                = 0 },
+
   { .index = ULONG_MAX }
 };
 
@@ -2502,7 +2541,9 @@ typedef struct fd_feature_id_lookup_entry fd_feature_id_lookup_entry_t;
 #define MAP_PERFECT_NAME      fd_feature_id_lookup
 #define MAP_PERFECT_LG_TBL_SZ 13
 #define MAP_PERFECT_T         fd_feature_id_lookup_entry_t
-#define MAP_PERFECT_HASH_C    408U
+#define MAP_PERFECT_HASH_C    5551U
+#define MAP_PERFECT_HASH_PP( u ) (((MAP_PERFECT_HASH_C*(((u)^((u)>>32))&UINT_MAX))&UINT_MAX)>>(32-(MAP_PERFECT_LG_TBL_SZ)))
+#define MAP_PERFECT_HASH_R( u )  ((MAP_PERFECT_HASH_C*(uint)((u)^((u)>>32)))>>(32-(MAP_PERFECT_LG_TBL_SZ)))
 #define MAP_PERFECT_KEY_T     ulong
 #define MAP_PERFECT_ZERO_KEY  0UL
 
@@ -2823,6 +2864,11 @@ typedef struct fd_feature_id_lookup_entry fd_feature_id_lookup_entry_t;
 #define MAP_PERFECT_314 0xf3c6b09362953438UL, .val = &ids[314]
 #define MAP_PERFECT_315 0xad6e00a42224dd2cUL, .val = &ids[315]
 #define MAP_PERFECT_316 0xd1c6c076ac3fd910UL, .val = &ids[316]
+#define MAP_PERFECT_317 0xba1b38134c620388UL, .val = &ids[317]
+#define MAP_PERFECT_318 0x51002cdfb4f016e1UL, .val = &ids[318]
+#define MAP_PERFECT_319 0x0b060b151ef81d9aUL, .val = &ids[319]
+#define MAP_PERFECT_320 0x9e4803c9b4c1afcbUL, .val = &ids[320]
+#define MAP_PERFECT_321 0xc0d7647d9cfaa15cUL, .val = &ids[321]
 
 #include "../../util/tmpl/fd_map_perfect.c"
 
@@ -3150,4 +3196,9 @@ FD_STATIC_ASSERT( offsetof( fd_features_t, single_program_runtime_environment   
 FD_STATIC_ASSERT( offsetof( fd_features_t, early_instruction_trace_overflow_detection              )>>3==314UL, layout );
 FD_STATIC_ASSERT( offsetof( fd_features_t, enable_sol_multi3                                       )>>3==315UL, layout );
 FD_STATIC_ASSERT( offsetof( fd_features_t, increase_tx_v1_account_lock_limit_96                    )>>3==316UL, layout );
+FD_STATIC_ASSERT( offsetof( fd_features_t, raise_block_limit_200ms_60m                             )>>3==317UL, layout );
+FD_STATIC_ASSERT( offsetof( fd_features_t, raise_block_limit_200ms_70m                             )>>3==318UL, layout );
+FD_STATIC_ASSERT( offsetof( fd_features_t, raise_block_limit_200ms_80m                             )>>3==319UL, layout );
+FD_STATIC_ASSERT( offsetof( fd_features_t, raise_block_limit_200ms_90m                             )>>3==320UL, layout );
+FD_STATIC_ASSERT( offsetof( fd_features_t, raise_block_limit_200ms_100m                            )>>3==321UL, layout );
 FD_STATIC_ASSERT( sizeof( fd_features_t )>>3==FD_FEATURE_ID_CNT, layout );

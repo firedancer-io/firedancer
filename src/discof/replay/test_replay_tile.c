@@ -5407,6 +5407,38 @@ test_snapshot_boot_bank_migration_slot( fd_wksp_t * wksp ) {
 }
 
 static void
+test_snapshot_boot_raise_block_limit( fd_wksp_t * wksp ) {
+  static fd_replay_tile_t   ctx[1];
+  static fd_runtime_stack_t stack[1];
+
+  for( ulong i=0UL; i<3UL; i++ ) {
+    memset( ctx, 0, sizeof(*ctx) );
+    fd_bank_t * root = setup_snapshot_test_ctx( ctx, wksp, stack, 200UL );
+    mock_migration_slot = 64UL;
+    root->f.features.reduce_slot_time_to_200ms    = 0UL;
+    root->f.features.raise_block_limit_200ms_60m  = 100UL;
+    root->f.features.raise_block_limit_200ms_80m  = fd_ulong_if( i==0UL, 201UL, 200UL );
+    root->f.features.raise_block_limit_200ms_70m  = 150UL;
+    root->f.features.raise_block_limit_200ms_100m = fd_ulong_if( i==2UL, 130UL, FD_FEATURE_DISABLED );
+    root->f.slot_params.ns_per_slot          = FD_SLOT_PARAMS_200MS.ns_per_slot;
+    root->f.slot_params.ns_per_slot_adjusted = FD_SLOT_PARAMS_200MS.ns_per_slot_adjusted;
+    root->f.slot_params.slots_per_year       = FD_SLOT_PARAMS_200MS.slots_per_year;
+    snapshot_done( ctx );
+
+    fd_slot_params_t expected = FD_SLOT_PARAMS_200MS;
+    expected.max_block_units = i==0UL ? 70000000UL : i==1UL ? 80000000UL : 100000000UL;
+    FD_TEST( root->f.slot_params_default.ns_per_slot==FD_SLOT_PARAMS_400MS.ns_per_slot );
+    FD_TEST( root->f.slot_params.ns_per_slot                       ==expected.ns_per_slot                        );
+    FD_TEST( root->f.slot_params.max_block_units                   ==expected.max_block_units                    );
+    FD_TEST( root->f.slot_params.max_writable_account_units        ==expected.max_writable_account_units         );
+    FD_TEST( root->f.slot_params.max_block_accounts_data_size_delta==expected.max_block_accounts_data_size_delta );
+    fd_wksp_reset( wksp, 42U );
+  }
+
+  FD_LOG_NOTICE(( "pass: test_snapshot_boot_raise_block_limit" ));
+}
+
+static void
 test_wfs_error_aborts( fd_wksp_t * wksp ) {
   static fd_replay_tile_t   ctx[1];
   static fd_runtime_stack_t stack[1];
@@ -5728,6 +5760,7 @@ main( int     argc,
   test_wait_info_snapshot_intervals();
   test_wait_info_produced_incr_cnt( wksp );         fd_wksp_reset( wksp, 42U );
   test_snapshot_boot_bank_migration_slot( wksp );   fd_wksp_reset( wksp, 42U );
+  test_snapshot_boot_raise_block_limit( wksp );
   test_wfs_error_aborts( wksp );                    fd_wksp_reset( wksp, 42U );
   test_wfs_bank_hash_mismatch( wksp );              fd_wksp_reset( wksp, 42U );
   test_wfs_done_idempotency( wksp );                fd_wksp_reset( wksp, 42U );

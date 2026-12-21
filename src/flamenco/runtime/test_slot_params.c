@@ -92,6 +92,64 @@ test_default_only( void ) {
 }
 
 static void
+test_raise_block_limit( void ) {
+  fd_epoch_schedule_t es = test_epoch_schedule();
+  fd_slot_params_t const regimes[ 5 ] = { FD_SLOT_PARAMS_400MS, FD_SLOT_PARAMS_350MS, FD_SLOT_PARAMS_300MS, FD_SLOT_PARAMS_250MS, FD_SLOT_PARAMS_200MS };
+  ulong            const limits [ 5 ] = { 60000000UL, 70000000UL, 80000000UL, 90000000UL, 100000000UL };
+
+  for( ulong r=0UL; r<5UL; r++ ) {
+    for( ulong mask=0UL; mask<32UL; mask++ ) {
+      fd_features_t f = no_features();
+      if( mask& 1UL ) f.raise_block_limit_200ms_60m  = 100UL;
+      if( mask& 2UL ) f.raise_block_limit_200ms_70m  = 100UL;
+      if( mask& 4UL ) f.raise_block_limit_200ms_80m  = 100UL;
+      if( mask& 8UL ) f.raise_block_limit_200ms_90m  = 100UL;
+      if( mask&16UL ) f.raise_block_limit_200ms_100m = 100UL;
+
+      fd_slot_params_t exp = regimes[ r ];
+      fd_slot_params_t p   = fd_slot_params_lookup( &regimes[ r ], &f, &es, 99UL );
+      FD_TEST( params_eq( &p, &exp ) );
+      p = fd_slot_params_lookup( &regimes[ r ], &f, &es, 100UL );
+      FD_TEST( params_eq( &p, &exp ) );
+      p = fd_slot_params_lookup( &regimes[ r ], &f, &es, 1000UL );
+      FD_TEST( params_eq( &p, &exp ) );
+
+      f.reduce_slot_time_to_200ms = 1UL;
+      exp = FD_SLOT_PARAMS_200MS;
+      p   = fd_slot_params_lookup( &regimes[ r ], &f, &es, 99UL );
+      FD_TEST( params_eq( &p, &exp ) );
+      if( mask ) exp.max_block_units = limits[ fd_ulong_find_msb( mask ) ];
+      p = fd_slot_params_lookup( &regimes[ r ], &f, &es, 100UL );
+      FD_TEST( params_eq( &p, &exp ) );
+      p = fd_slot_params_lookup( &regimes[ r ], &f, &es, 1000UL );
+      FD_TEST( params_eq( &p, &exp ) );
+
+      f.reduce_slot_time_to_200ms = 500UL;
+      exp = regimes[ r ];
+      p   = fd_slot_params_lookup( &regimes[ r ], &f, &es, 499UL );
+      FD_TEST( params_eq( &p, &exp ) );
+      if( mask ) exp.max_block_units = limits[ fd_ulong_find_msb( mask ) ];
+      p = fd_slot_params_lookup( &regimes[ r ], &f, &es, 500UL );
+      FD_TEST( params_eq( &p, &exp ) );
+    }
+  }
+
+  fd_features_t f = no_features();
+  f.reduce_slot_time_to_200ms   = 1UL;
+  f.raise_block_limit_200ms_80m = 10UL;
+  f.raise_block_limit_200ms_60m = 40UL;
+  fd_slot_params_t exp = FD_SLOT_PARAMS_400MS;
+  EXPECT_REGIME( &f, &es,  9UL, exp );
+  exp.max_block_units = 80000000UL;
+  EXPECT_REGIME( &f, &es, 10UL, exp );
+  EXPECT_REGIME( &f, &es, 31UL, exp );
+  exp = FD_SLOT_PARAMS_200MS;
+  exp.max_block_units = 80000000UL;
+  EXPECT_REGIME( &f, &es, 32UL, exp );
+  EXPECT_REGIME( &f, &es, 40UL, exp );
+}
+
+static void
 test_in_order_activation( void ) {
   fd_epoch_schedule_t es = test_epoch_schedule();
   fd_features_t       f  = no_features();
@@ -339,6 +397,7 @@ main( int     argc,
   fd_boot( &argc, &argv );
 
   test_default_only();
+  test_raise_block_limit();
   test_in_order_activation();
   test_range_integration();
   test_out_of_order_normalization();

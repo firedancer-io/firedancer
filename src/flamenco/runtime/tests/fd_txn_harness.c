@@ -95,6 +95,7 @@ fd_solfuzz_pb_txn_ctx_create( fd_solfuzz_runner_t *              runner,
   runner->bank->f.slot_params                = FD_SLOT_PARAMS_400MS;
   runner->bank->f.slot_params.slots_per_year = SECONDS_PER_YEAR * (1000000000.0 / (double)6250000) / (double)(runner->bank->f.ticks_per_slot);
   runner->bank->f.slot_params_default        = runner->bank->f.slot_params;
+  fd_slot_params_raise_block_limit( &runner->bank->f.slot_params, &runner->bank->f.features, slot );
 
   /* Restore sysvars from account context */
   fd_sysvar_cache_t * sysvar_cache = runner->runtime->sysvar_cache;
