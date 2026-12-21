@@ -45,6 +45,7 @@
 #include "../../flamenco/runtime/fd_runtime_stack_tmpl.h"
 
 #include "../../flamenco/runtime/sysvar/fd_sysvar_cache.h"
+#include "../../flamenco/runtime/sysvar/fd_sysvar_epoch_rewards.h"
 #include "../../flamenco/runtime/sysvar/fd_sysvar_stake_history.h"
 #include "../../flamenco/runtime/sysvar/fd_sysvar_clock.h"
 #include "../../flamenco/runtime/sysvar/fd_sysvar_epoch_schedule.h"
@@ -2529,12 +2530,16 @@ init_after_snapshot( fd_replay_tile_t *  ctx,
   uchar              stake_history_data[ FD_SYSVAR_STAKE_HISTORY_BINCODE_SZ ];
   fd_stake_history_t stake_history_[1];
   fd_stake_history_t const * stake_history = fd_sysvar_stake_history_read( ctx->accdb, bank->accdb_fork_id, stake_history_data, stake_history_ );
+  fd_sysvar_epoch_rewards_t epoch_rewards[1];
+  int in_epoch_rewards_period =
+      !!fd_sysvar_epoch_rewards_read( ctx->accdb, bank->accdb_fork_id, epoch_rewards ) && epoch_rewards->active;
   fd_stake_delegations_refresh(
       root_delegations,
       bank->f.epoch,
       stake_history, /* may be NULL */
       &bank->f.warmup_cooldown_rate_epoch,
-      FD_FEATURE_ACTIVE_BANK( bank, remove_inactive_stakes ) );
+      FD_FEATURE_ACTIVE_BANK( bank, remove_inactive_stakes ),
+      in_epoch_rewards_period );
   fd_stake_history_entry_t totals = fd_stake_delegations_totals( root_delegations );
   bank->f.total_effective_stake    = totals.effective;
   bank->f.total_activating_stake   = totals.activating;

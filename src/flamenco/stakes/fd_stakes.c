@@ -738,9 +738,19 @@ fd_stakes_update_stake_delegation( fd_pubkey_t const *        pubkey,
 
   fd_stake_delegations_t * stake_delegations = fd_bank_stake_delegations_modify( bank );
   if( FD_FEATURE_ACTIVE_BANK( bank, remove_inactive_stakes ) ) {
-    fd_delegation_t const * delegation = &stake_state->stake.stake.delegation;
+    fd_delegation_t const * delegation              = &stake_state->stake.stake.delegation;
+    int                     in_epoch_rewards_period = bank->stake_rewards_fork_id!=USHORT_MAX;
+
+    /* We want to remove any inactive stake delegations from our cache
+       and we can remove any delegation that will not be used at the
+       epoch boundary or stake rewards again.  If an account has no
+       active stake (0 effective and 0 activating stake) AND it has no
+       pending rewards that need to be distributed, then it is safe to
+       prune from the cache. */
     if( FD_UNLIKELY( fd_delegation_is_inactive( delegation, bank->f.epoch, stake_history, &bank->f.warmup_cooldown_rate_epoch ) &&
-                     fd_delegation_is_inactive( delegation, fd_ulong_sat_sub( bank->f.epoch, 1UL ), stake_history, &bank->f.warmup_cooldown_rate_epoch ) ) ) {
+                    (!in_epoch_rewards_period ||
+                     fd_delegation_is_inactive( delegation, fd_ulong_sat_sub( bank->f.epoch, 1UL ), stake_history, &bank->f.warmup_cooldown_rate_epoch )) ) ) {
+      if( FD_LIKELY( !prior_has_delegation ) ) return; /* nothing to remove from */
       fd_stake_delegations_fork_remove( stake_delegations, bank->stake_delegations_fork_id, 0UL, pubkey, 0 );
       if( FD_UNLIKELY( txn_in && fd_bank_report_runtime_diffs( bank ) ) ) fd_event_runtime_stake_delegation_emit( txn_in, bank, pubkey, NULL );
       return;
