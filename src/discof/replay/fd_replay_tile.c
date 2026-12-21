@@ -3786,6 +3786,17 @@ try_prune_bank( fd_replay_tile_t * ctx ) {
   }
 }
 
+/* Processing inputs during an identity switch can publish slot messages
+   _past_ the sequence number that admin tells votor to drain.
+
+   Once the current leader slot ends, replay defers those slot message
+   inputs, but even if we're paused, we still need to release bank references
+   returned by the scheduler. */
+static inline int
+is_replay_paused( fd_replay_tile_t const * ctx ) {
+  return ctx->halt_replay && !ctx->is_leader;
+}
+
 static void
 after_credit( fd_replay_tile_t *  ctx,
               fd_stem_context_t * stem,
@@ -3796,7 +3807,6 @@ after_credit( fd_replay_tile_t *  ctx,
   states->cnt = fd_sched_slot_states_drain( ctx->sched, states->states );
   if( FD_UNLIKELY( states->cnt ) ) publish_replay_out( ctx, stem, REPLAY_SIG_SLOT_STATES, sizeof(fd_replay_slot_states_t) );
 
-  if( FD_UNLIKELY( ctx->halt_replay && !ctx->is_leader ) ) return;
   if( FD_UNLIKELY( !ctx->is_booted || !ctx->wfs_complete ) ) return;
 
   /* The overall priority for the replay tile in order is:
@@ -3819,6 +3829,8 @@ after_credit( fd_replay_tile_t *  ctx,
     *opt_poll_in = 0;
     return;
   }
+
+  if( FD_UNLIKELY( is_replay_paused( ctx ) ) ) return;
 
   if( FD_UNLIKELY( try_notify_consensus_root( ctx, stem ) ) ) {
     *charge_busy = 1;
@@ -4574,6 +4586,7 @@ returnable_frag( fd_replay_tile_t *  ctx,
       break;
     }
     case IN_KIND_EXECRP: {
+      if( FD_UNLIKELY( is_replay_paused( ctx ) ) ) return 1;
       process_exec_task_done( ctx, stem, fd_chunk_to_laddr( ctx->in[ in_idx ].mem, chunk ), sz, sig );
       ctx->execrp_idle_cnt = 0UL;
       break;
@@ -4683,6 +4696,7 @@ returnable_frag( fd_replay_tile_t *  ctx,
       /* process rotor incoming FECs. 1 to keep frag for retry, returning 0 consumes it. */
 
       fd_repair_out_fec_t * fec = fd_chunk_to_laddr( ctx->in[ in_idx ].mem, chunk );
+      if( FD_UNLIKELY( is_replay_paused( ctx ) && !fec->is_leader ) ) return 1;
       if( FD_UNLIKELY( !( ctx->execrp_idle_cnt>=2UL*ctx->in_cnt || ctx->is_leader ) ) ) return 1; /* pace behind exec notifications, retry */
 
       /* Rare case where we replayed a slot completely, but on re-delivery
@@ -4773,6 +4787,7 @@ returnable_frag( fd_replay_tile_t *  ctx,
     case IN_KIND_GOSSIP_OUT: {
       FD_TEST( sig==FD_GOSSIP_UPDATE_TAG_WFS_DONE );
       if( FD_UNLIKELY( ctx->wfs_complete ) ) break;
+      if( FD_UNLIKELY( is_replay_paused( ctx ) ) ) return 1;
       ctx->wfs_complete = 1;
       maybe_verify_shred_version( ctx );
 

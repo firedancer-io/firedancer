@@ -135,16 +135,48 @@ fd_votor_loop_poll_vote( fd_votor_loop_t * self,
                          fd_vote_t *       vote,
                          uchar *           reason );
 
-/* fd_votor_loop_failover_set_vote_bound stops us voting at or below
-   bound, which only moves up.  fd_votor_loop_failover_get_vote_bound
-   returns it, ULONG_MAX when none is set. */
+/* These failover accessors always refer to the installed identity.
+   Raising the vote bound prevents voting at or below that slot.
+   ULONG_MAX means there is no bound. */
 
 void
 fd_votor_loop_failover_set_vote_bound( fd_votor_loop_t * self,
                                        ulong             bound );
 
+void
+fd_votor_loop_failover_clear_vote_bound( fd_votor_loop_t * self );
+
 FD_FN_PURE ulong
 fd_votor_loop_failover_get_vote_bound( fd_votor_loop_t const * self );
+
+/* Failover vote-history state is split across three places, each with
+   live fields for the installed identity and staged_* counterparts for
+   a pending adoption awaiting an identity switch:
+
+   - slot_states is split into live and staged slot states
+   - fd_votor_loop owns highest final slots and vote bounds for both live and staged
+   - fd_votor_tile owns failover keys and leader slots */
+
+FD_FN_PURE int
+fd_votor_loop_failover_has_staged_hist( fd_votor_loop_t const * self );
+
+FD_FN_PURE ulong
+fd_votor_loop_failover_get_staged_vote_bound( fd_votor_loop_t const * self );
+
+/* fd_votor_loop_failover_stage_hist accepts the peer's history and reserves
+   the peer's votes and anchor until the identity switch (which happens later).
+   Set `replace` for a new identity.  Returns the number of conflicting notar
+   hashes or ULONG_MAX if the history won't fit. Failure keeps the old history. */
+ulong
+fd_votor_loop_failover_stage_hist( fd_votor_loop_t *       self,
+                                   fd_votor_hist_t const * hist,
+                                   int                     replace );
+
+/* Apply or discard the staged votes, vote bound and anchor when we know
+   which identity was installed. */
+void
+fd_votor_loop_failover_finish_hist( fd_votor_loop_t * self,
+                                    int               install );
 
 /* fd_votor_loop_failover_hist_export writes our own votes since the
    anchor into out.  Returns 1 if it had to drop old windows to fit. */
@@ -153,15 +185,6 @@ int
 fd_votor_loop_failover_hist_export( fd_votor_loop_t * self,
                                     ulong             last_leader_slot,
                                     fd_votor_hist_t * out );
-
-/* fd_votor_loop_failover_hist_adopt merges a valid history into
-   initialized slot states.  Returns how many notar hashes disagreed
-   with ours, or ULONG_MAX if the retained local and imported slots
-   exceed capacity.  Failure leaves consensus state unchanged. */
-
-ulong
-fd_votor_loop_failover_hist_adopt( fd_votor_loop_t *       self,
-                                   fd_votor_hist_t const * hist );
 
 FD_PROTOTYPES_END
 

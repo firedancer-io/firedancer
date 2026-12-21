@@ -10,6 +10,8 @@ $(call add-hdrs,fd_rserve.h)
 ifdef FD_HAS_HOSTED
 $(call make-unit-test,test_fd_repair,test_fd_repair,fd_disco fd_choreo fd_flamenco fd_tango fd_ballet fd_util)
 $(call run-unit-test,test_fd_repair)
+$(call make-unit-test,test_repair_tile,test_repair_tile,fd_disco fd_choreo fd_flamenco fd_waltz fd_tango fd_ballet fd_util)
+$(call run-unit-test,test_repair_tile)
 $(call make-unit-test,test_fd_repair_serde,test_fd_repair_serde,fd_disco fd_flamenco fd_ballet fd_util)
 $(call run-unit-test,test_fd_repair_serde)
 $(call make-unit-test,test_fd_repair_strat,test_fd_repair_strat,fd_disco fd_flamenco fd_ballet fd_util)

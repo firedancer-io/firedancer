@@ -1230,6 +1230,7 @@ test_promote_flags( void ) {
 static void
 test_adopt_capacity_retry( void ) {
   fd_failover_tile_ctx_t * ctx = controller_init( 0 );
+  ctx->id_switch.epoch = 17UL;
   ctx->own_floor = 99UL;
   make_peer_history( &ctx->peer_history, 90UL, 99UL, 6UL );
   fd_failover_peer_t peer = { .boot_id = 77UL };
@@ -1255,7 +1256,8 @@ test_adopt_capacity_retry( void ) {
   ctx->replay_slot++;
   step_promote_wait_adopt( ctx, stem );
   FD_TEST( !ctx->promotion.retry && ctx->promotion.adopt_id!=id );
-  FD_TEST( fd_memeq( bus_mem, ctx->hello.staked_pubkey, FD_VOTOR_ADOPT_REQ_HDR_SZ ) && fd_memeq( bus_mem+FD_VOTOR_ADOPT_REQ_HDR_SZ, saved.state, saved.sz ) );
+  FD_TEST( fd_memeq( bus_mem, ctx->hello.staked_pubkey, sizeof(fd_pubkey_t) ) && fd_memeq( bus_mem+FD_VOTOR_ADOPT_REQ_HDR_SZ, saved.state, saved.sz ) );
+  FD_TEST( FD_LOAD( ulong, bus_mem+sizeof(fd_pubkey_t) )==17UL );
   ctx->adopt_result = (fd_votor_adopt_result_t){ .result=FD_VOTOR_ADOPT_SUCCESS, .root=90UL, .vote_slot=99UL, .vote_bound=103UL };
   after_frag( ctx, 0UL, 1UL, ctx->promotion.adopt_id, sizeof(ctx->adopt_result), 0UL, 0UL, stem );
   step_promote_wait_adopt( ctx, stem );
