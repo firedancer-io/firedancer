@@ -147,9 +147,6 @@ fake_client_handle_sqe( fake_client_t *     fake,
   case FD_IORING_OP_LINK_TIMEOUT:
     fake_client_post_cqe( cq, sqe->user_data, 0, 0U );
     break;
-  case FD_IORING_OP_FUTEX_WAIT:
-    fake_client_post_cqe( cq, sqe->user_data, -EAGAIN, 0U );
-    break;
   default:
     FD_LOG_CRIT(( "unhandled SQE op type %u", sqe->opcode ));
   }
