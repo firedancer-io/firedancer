@@ -1774,6 +1774,16 @@ message MetricsSockRegimeDurationNanos {
   uint64 backpressure_sleeping = 10;
 }
 
+// Handshakes refused or cut short to protect the validator from overload, by reason
+message MetricsQuicHandshakeDropped {
+  // All handshake slots in use
+  uint64 pool_full = 1;
+  // Too many handshakes from one IP or subnet, or from peers outside gossip
+  uint64 peer_limit = 2;
+  // Evicted to make room for another handshake
+  uint64 evicted = 3;
+}
+
 // QUIC packets retransmitted, by encryption level
 message MetricsQuicPktRetransmitted {
   // Initial
@@ -1848,7 +1858,7 @@ message MetricsQuicPktRxDurationNanos {
   uint64 sum = 17;
 }
 
-// Duration of one fd_quic_service call that processed a due connection timer
+// Duration of one QUIC tile service pass (timers or deferred Initial processing)
 message MetricsQuicServiceDurationNanos {
   // [0, 10) nanos
   uint64 b0 = 1;
@@ -1954,7 +1964,7 @@ message MetricsQuicFrameRx {
 message MetricsQuicInitialPktRx {
   // No token
   uint64 none = 1;
-  // fd_quic retry token
+  // QUIC Retry token
   uint64 retry_token = 2;
   // Token of another length
   uint64 other = 3;
@@ -1998,6 +2008,10 @@ message MetricsQuicPktDropped {
   uint64 version_unsupported = 6;
   // Packet number already received or too old
   uint64 duplicate = 7;
+  // Queue of packets opening new connections full, tile overloaded
+  uint64 initial_queue_full = 8;
+  // Queue of packets completing handshakes full, tile overloaded
+  uint64 handshake_queue_full = 9;
 }
 
 // Connection slots in use, by state; sum + ConnFree = ConnCapacity
@@ -2013,9 +2027,11 @@ message MetricsQuicConnUsed {
   // Connection terminating due to error
   uint64 abort = 5;
   // Connection is closing
-  uint64 close_pending = 6;
+  uint64 close_pending = 6 [deprecated = true];
   // Connection about to be freed
   uint64 dead = 7;
+  // Connection is closing
+  uint64 closing = 8;
 }
 
 // Transactions published to verify, by TPU ingress path; excludes all *Dropped
@@ -7372,6 +7388,10 @@ message MetricsVotorServerPktDropped {
   uint64 version_unsupported = 6;
   // Packet number already received or too old
   uint64 duplicate = 7;
+  // Queue of packets opening new connections full, tile overloaded
+  uint64 initial_queue_full = 8;
+  // Queue of packets completing handshakes full, tile overloaded
+  uint64 handshake_queue_full = 9;
 }
 
 // Packets dropped because the decryption key was missing, by encryption level
@@ -7411,9 +7431,11 @@ message MetricsVotorServerConnUsed {
   // Connection terminating due to error
   uint64 abort = 5;
   // Connection is closing
-  uint64 close_pending = 6;
+  uint64 close_pending = 6 [deprecated = true];
   // Connection about to be freed
   uint64 dead = 7;
+  // Connection is closing
+  uint64 closing = 8;
 }
 
 // Duration of processing one received packet
@@ -7606,6 +7628,10 @@ message MetricsVotorClientPktDropped {
   uint64 version_unsupported = 6;
   // Packet number already received or too old
   uint64 duplicate = 7;
+  // Queue of packets opening new connections full, tile overloaded
+  uint64 initial_queue_full = 8;
+  // Queue of packets completing handshakes full, tile overloaded
+  uint64 handshake_queue_full = 9;
 }
 
 // Packets dropped because the decryption key was missing, by encryption level
@@ -7645,9 +7671,11 @@ message MetricsVotorClientConnUsed {
   // Connection terminating due to error
   uint64 abort = 5;
   // Connection is closing
-  uint64 close_pending = 6;
+  uint64 close_pending = 6 [deprecated = true];
   // Connection about to be freed
   uint64 dead = 7;
+  // Connection is closing
+  uint64 closing = 8;
 }
 
 // Inbound certificates processed, by result
@@ -10883,15 +10911,15 @@ message MetricsQuic {
   // Packets with an unknown connection ID, by packet type
   MetricsQuicPktNoConnDropped pkt_no_conn_dropped = 52;
   // Attempts to acquire packet metadata for transmission, by result
-  MetricsQuicPktMetaAcquireAttempted pkt_meta_acquire_attempted = 53;
+  MetricsQuicPktMetaAcquireAttempted pkt_meta_acquire_attempted = 53 [deprecated = true];
   // Initial packets received, by token type
   MetricsQuicInitialPktRx initial_pkt_rx = 54;
   // Handshake flows created
-  uint64 handshake_created = 55;
+  uint64 handshake_created = 55 [deprecated = true];
   // Handshakes dropped due to alloc fail
-  uint64 handshake_pool_full_rejected = 56;
+  uint64 handshake_pool_full_rejected = 56 [deprecated = true];
   // Handshakes dropped due to eviction
-  uint64 handshake_evicted = 57;
+  uint64 handshake_evicted = 57 [deprecated = true];
   // Stream receive events
   uint64 stream_rx = 58;
   // Stream payload bytes received
@@ -10899,8 +10927,8 @@ message MetricsQuic {
   // QUIC frames received, by frame type
   MetricsQuicFrameRx frame_rx = 60;
   // Received packets processed for acknowledgement, by result
-  MetricsQuicPktAckProcessed pkt_ack_processed = 61;
-  // Duration of one fd_quic_service call that processed a due connection timer
+  MetricsQuicPktAckProcessed pkt_ack_processed = 61 [deprecated = true];
+  // Duration of one QUIC tile service pass (timers or deferred Initial processing)
   MetricsQuicServiceDurationNanos service_duration_nanos = 62;
   // Duration of processing one received packet
   MetricsQuicPktRxDurationNanos pkt_rx_duration_nanos = 63;
@@ -10914,8 +10942,14 @@ message MetricsQuic {
   uint64 retry_pkt_tx = 67;
   // QUIC packets retransmitted, by encryption level
   MetricsQuicPktRetransmitted pkt_retransmitted = 68;
-  // Initials with an expired Retry token, also counted in ConnRetryRejected. Each gets an INVALID_TOKEN close so the client reconnects
+  // Initials with an expired Retry token, also counted in ConnRetryRejected; dropped silently
   uint64 conn_retry_expired_rejected = 69;
+  // Connections evicted from the connection table to make room for new peers
+  uint64 conn_evicted = 70;
+  // Times sending was held back because the peer address was not yet validated (QUIC anti-amplification limit)
+  uint64 pkt_amplification_blocked = 71;
+  // Handshakes refused or cut short to protect the validator from overload, by reason
+  MetricsQuicHandshakeDropped handshake_dropped = 72;
 }
 
 // Metrics of one bundle tile instance, one row per sweep

@@ -171,8 +171,9 @@
                 "active":             { "type": "UInt64", "compression": "T64, ZSTD", "description": "Active connection" },
                 "peer_close":         { "type": "UInt64", "compression": "T64, ZSTD", "description": "Peer requested close" },
                 "abort":              { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection terminating due to error" },
-                "close_pending":      { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection is closing" },
-                "dead":               { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection about to be freed" }
+                "close_pending":      { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection is closing", "deprecated": true },
+                "dead":               { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection about to be freed" },
+                "closing":            { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection is closing" }
             }
         },
         "client_conn_free":                    { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Connection slots free" },
@@ -213,16 +214,18 @@
             "type": "Tuple",
             "description": "Received packets dropped, by reason",
             "aliases": {
-                "all": ["undersize", "oversize", "src_ip_mismatch", "header_invalid", "net_header_invalid", "version_unsupported", "duplicate"]
+                "all": ["undersize", "oversize", "src_ip_mismatch", "header_invalid", "net_header_invalid", "version_unsupported", "duplicate", "initial_queue_full", "handshake_queue_full"]
             },
             "fields": {
-                "undersize":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "QUIC packet too small" },
-                "oversize":            { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "QUIC packet too large" },
-                "src_ip_mismatch":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Wrong source IP" },
-                "header_invalid":      { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Invalid QUIC header" },
-                "net_header_invalid":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Invalid IPv4 or UDP header" },
-                "version_unsupported": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Version negotiation or unsupported version" },
-                "duplicate":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Packet number already received or too old" }
+                "undersize":            { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "QUIC packet too small" },
+                "oversize":             { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "QUIC packet too large" },
+                "src_ip_mismatch":      { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Wrong source IP" },
+                "header_invalid":       { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Invalid QUIC header" },
+                "net_header_invalid":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Invalid IPv4 or UDP header" },
+                "version_unsupported":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Version negotiation or unsupported version" },
+                "duplicate":            { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Packet number already received or too old" },
+                "initial_queue_full":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Queue of packets opening new connections full, tile overloaded" },
+                "handshake_queue_full": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Queue of packets completing handshakes full, tile overloaded" }
             }
         },
         "client_pkt_no_conn_dropped": {
@@ -374,8 +377,9 @@
                 "active":             { "type": "UInt64", "compression": "T64, ZSTD", "description": "Active connection" },
                 "peer_close":         { "type": "UInt64", "compression": "T64, ZSTD", "description": "Peer requested close" },
                 "abort":              { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection terminating due to error" },
-                "close_pending":      { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection is closing" },
-                "dead":               { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection about to be freed" }
+                "close_pending":      { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection is closing", "deprecated": true },
+                "dead":               { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection about to be freed" },
+                "closing":            { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection is closing" }
             }
         },
         "server_conn_free":                    { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Connection slots free" },
@@ -416,16 +420,18 @@
             "type": "Tuple",
             "description": "Received packets dropped, by reason",
             "aliases": {
-                "all": ["undersize", "oversize", "src_ip_mismatch", "header_invalid", "net_header_invalid", "version_unsupported", "duplicate"]
+                "all": ["undersize", "oversize", "src_ip_mismatch", "header_invalid", "net_header_invalid", "version_unsupported", "duplicate", "initial_queue_full", "handshake_queue_full"]
             },
             "fields": {
-                "undersize":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "QUIC packet too small" },
-                "oversize":            { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "QUIC packet too large" },
-                "src_ip_mismatch":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Wrong source IP" },
-                "header_invalid":      { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Invalid QUIC header" },
-                "net_header_invalid":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Invalid IPv4 or UDP header" },
-                "version_unsupported": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Version negotiation or unsupported version" },
-                "duplicate":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Packet number already received or too old" }
+                "undersize":            { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "QUIC packet too small" },
+                "oversize":             { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "QUIC packet too large" },
+                "src_ip_mismatch":      { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Wrong source IP" },
+                "header_invalid":       { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Invalid QUIC header" },
+                "net_header_invalid":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Invalid IPv4 or UDP header" },
+                "version_unsupported":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Version negotiation or unsupported version" },
+                "duplicate":            { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Packet number already received or too old" },
+                "initial_queue_full":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Queue of packets opening new connections full, tile overloaded" },
+                "handshake_queue_full": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Queue of packets completing handshakes full, tile overloaded" }
             }
         },
         "server_pkt_no_conn_dropped": {

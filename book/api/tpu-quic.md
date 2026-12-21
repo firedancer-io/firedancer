@@ -33,7 +33,10 @@ connection using the TLS parameters [below](#tls).
 The Firedancer TPU-QUIC server does not support 0-RTT.
 
 By default, servers require a stateless retry to help with path
-authentication (mitigates source IP spoofing).
+authentication (mitigates source IP spoofing). Even when
+`[tiles.quic.retry]` is `false`, the server automatically issues a
+stateless retry when the connection table is full so unvalidated Initial
+packets cannot evict established peers.
 
 ## TLS
 
@@ -61,9 +64,11 @@ encryption is not a desired property either.
 
 ## Receive acknowledgements
 
-Firedancer's TPU-QUIC server sends periodic ACK frames. ACKs are
-randomized delayed up to `[tiles.quic.ack_delay_millis]`. The ACK delay
-is advertised to clients via QUIC transport parameters.
+Firedancer's TPU-QUIC server sends ACK frames according to RFC 9000
+§13.2 delayed acknowledgement: ACKs are sent immediately on every second
+ack-eliciting packet or out-of-order packet, and otherwise delayed by up
+to `[tiles.quic.ack_delay_millis]`. The ACK delay is advertised to
+clients via QUIC transport parameters.
 
 ACKs merely confirm receipt of network packets. ACKs are useful to
 measure network latency and packet loss rate. ACKs do not imply

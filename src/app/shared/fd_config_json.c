@@ -12,7 +12,7 @@
    or knowingly skipped) before the constant is bumped.  String keys of
    the user's own file are separately forced through the classification
    lists below. */
-FD_STATIC_ASSERT( sizeof(fd_config_t)==24464624UL, update_fd_config_to_json_for_the_layout_change );
+FD_STATIC_ASSERT( sizeof(fd_config_t)==24464616UL, update_fd_config_to_json_for_the_layout_change );
 
 #define REDACTED "[redacted]"
 
@@ -571,7 +571,6 @@ fd_config_to_json( fd_config_t const * config,
       jw_ulong( &w, "txn_reassembly_count",            config->tiles.quic.txn_reassembly_count );
       jw_ulong( &w, "max_concurrent_connections",      config->tiles.quic.max_concurrent_connections );
       jw_ulong( &w, "max_concurrent_handshakes",       config->tiles.quic.max_concurrent_handshakes );
-      jw_ulong( &w, "idle_timeout_millis",             config->tiles.quic.idle_timeout_millis );
       jw_ulong( &w, "ack_delay_millis",                config->tiles.quic.ack_delay_millis );
       jw_bool ( &w, "retry",                           config->tiles.quic.retry );
       jw_path ( &w, "ssl_key_log_file",                config->tiles.quic.ssl_key_log_file );
