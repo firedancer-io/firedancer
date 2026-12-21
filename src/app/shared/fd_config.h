@@ -90,6 +90,9 @@ struct fd_configf {
       char http_listen_address[ 64 ];
       uint http_listen_port;
       ulong max_http_connections;
+      ulong max_connections_per_ip;
+      ulong max_requests_per_connection;
+      ulong max_egress_mbps;
       ulong idle_timeout_millis;
       ulong send_timeout_millis;
       ulong send_buffer_size_kib;

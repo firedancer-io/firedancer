@@ -133,7 +133,9 @@ struct snapsv_conn {
   uint net_inflight:1;  /* tcp send pending completion */
   uint closing:1;       /* close once shovel operations drain? */
   uint shutdown:1;      /* idle sweep issued a socket shutdown? */
+  uint throttled:1;     /* waiting for egress rate-limit tokens? */
   long disk_ts;         /* unix nanos when the file read was submitted */
+  ulong req_cnt;        /* HTTP requests parsed on this conn */
 
   struct {
     ulong req_seq;  /* seq no of this HTTP request */
@@ -202,6 +204,14 @@ struct fd_snapsv {
   uint            conn_free_cnt;
   long            idle_timeout_nanos;
   fd_kernel_timespec_t send_timeout;
+  ulong           max_conns_per_ip;
+  ulong           max_reqs_per_conn;
+  ulong           egress_bytes_per_sec;
+  ulong           egress_burst;
+  ulong           egress_tokens;
+  long            egress_ts;
+  uint            throttle_rr;
+  uint            throttled_cnt;
 
   /* Conn accept */
   uint                    accept_inflight:1;
@@ -564,6 +574,9 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->conn_free     = conn_free;
   ctx->conn_free_cnt = (uint)tile->snapsv.conn_max;
   ctx->idle_timeout_nanos = (long)( tile->snapsv.idle_timeout_millis * ((ulong)1e6) );
+  ctx->max_conns_per_ip        = tile->snapsv.max_conns_per_ip;
+  ctx->max_reqs_per_conn       = tile->snapsv.max_reqs_per_conn;
+  ctx->egress_bytes_per_sec    = tile->snapsv.max_egress_mbps * 125000UL;
   long send_timeout_nanos = (long)( tile->snapsv.send_timeout_millis * ((ulong)1e6) );
   ctx->send_timeout = (fd_kernel_timespec_t) {
     .tv_sec  = send_timeout_nanos / (long)1e9,
@@ -585,6 +598,10 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->iobuf0         = iobuf0;
   ctx->iobuf_free     = iobuf_free;
   ctx->iobuf_free_cnt = (uint)iobuf_cnt;
+  if( ctx->egress_bytes_per_sec ) {
+    ctx->egress_burst  = fd_ulong_max( 2UL*iobuf_sz, ctx->egress_bytes_per_sec/20UL );
+    ctx->egress_tokens = ctx->egress_burst;
+  }
   for( ulong i=0UL; i<iobuf_cnt; i++ ) {
     iobuf_free[ i ] = (uint)iobuf_cnt-1U-(uint)i;
   }
@@ -875,6 +892,11 @@ conn_close( fd_snapsv_t *       ctx,
 #endif
 
   /* conn no longer considered active */
+  if( FD_UNLIKELY( conn->throttled ) ) {
+    FD_CHECK_CRIT( ctx->throttled_cnt, "throttled count underflow" );
+    ctx->throttled_cnt--;
+    conn->throttled = 0U;
+  }
   FD_CHECK_CRIT( ctx->conn_cnt, "conn count underflow" );
   ctx->conn_cnt--;
 
@@ -950,10 +972,11 @@ rlimit_file_cnt( fd_topo_t const *      topo,
 /* handle_accept handles the completion of an accept op. */
 
 static void
-handle_accept( fd_snapsv_t * ctx,
-               uint          conn_idx,
-               int           res,
-               long          now ) {
+handle_accept( fd_snapsv_t *       ctx,
+               fd_stem_context_t * stem,
+               uint                conn_idx,
+               int                 res,
+               long                now ) {
   ctx->accept_inflight = 0;
 
   if( FD_UNLIKELY( res<0 ) ) {
@@ -988,6 +1011,20 @@ handle_accept( fd_snapsv_t * ctx,
     conn->peer_port = 0U;
   }
 
+  if( ctx->max_conns_per_ip ) {
+    ulong same_ip_cnt = 0UL;
+    for( ulong i=0UL; i<ctx->conn_max; i++ ) {
+      if( i==conn_idx ) continue;
+      snapsv_conn_t const * other = &ctx->conn0[ i ];
+      if( other->state<=CONN_STATE_ACCEPT ) continue;
+      if( !memcmp( other->peer_ip.addr, conn->peer_ip.addr, 16UL ) ) same_ip_cnt++;
+    }
+    if( FD_UNLIKELY( same_ip_cnt>=ctx->max_conns_per_ip ) ) {
+      conn_close( ctx, stem, conn_idx, now );
+      return;
+    }
+  }
+
   conn->active_ts = now;
   conn->state = CONN_STATE_REQ_PEEK;
 
@@ -1012,6 +1049,22 @@ conn_snap_entry( fd_snapsv_t *   ctx,
 
 static int
 snap_lock( snap_entry_t * entry );
+
+/* egress_refill adds egress token bucket credits for the time elapsed
+   since the last refill.  At most one second of credits is added at a
+   time, which bounds the arithmetic. */
+
+static void
+egress_refill( fd_snapsv_t * ctx,
+               long          now ) {
+  long dt = fd_long_min( now - ctx->egress_ts, (long)1e9 );
+  if( dt<=0L ) return;
+  ulong add = (ulong)( ((uint128)(ulong)dt * (uint128)ctx->egress_bytes_per_sec) / (uint128)1000000000UL );
+  if( add ) {
+    ctx->egress_tokens = fd_ulong_min( ctx->egress_burst, ctx->egress_tokens + add );
+    ctx->egress_ts     = now;
+  }
+}
 
 /* shovel dispatches snapshot streaming I/O work.
    This forms a 2-job deep pipeline that attempts to concurrently do
@@ -1052,6 +1105,25 @@ shovel( fd_snapsv_t *       ctx,
 
   /* generate net send SQE */
   if( conn->iobuf_idx!=UINT_MAX && conn->res.sent<conn->res.len && !conn->net_inflight ) {
+    uint send_len = conn->res.len - conn->res.sent;
+    if( ctx->egress_bytes_per_sec ) {
+      egress_refill( ctx, now );
+      if( !ctx->egress_tokens ) {
+        if( !conn->throttled ) {
+          conn->throttled = 1U;
+          ctx->throttled_cnt++;
+        }
+        goto disk_read;
+      }
+      if( conn->throttled ) {
+        FD_CHECK_CRIT( ctx->throttled_cnt, "throttled count underflow" );
+        conn->throttled = 0U;
+        ctx->throttled_cnt--;
+      }
+      send_len = (uint)fd_ulong_min( (ulong)send_len, ctx->egress_tokens );
+      ctx->egress_tokens -= (ulong)send_len;
+    }
+
     fd_io_uring_sqe_t * sqe = fd_io_uring_get_sqe( ctx->ring->sq );
     FD_CHECK_ERR( sqe, "io_uring submission queue full" );
     *sqe = (fd_io_uring_sqe_t) {
@@ -1060,7 +1132,7 @@ shovel( fd_snapsv_t *       ctx,
       //.ioprio    = FD_IORING_RECVSEND_FIXED_BUF,
       .fd        = (int)( ctx->conn0_fd_idx + conn_idx ),
       .addr      = (ulong)conn_iobuf( ctx, conn ) + conn->res.sent,
-      .len       = conn->res.len - conn->res.sent,
+      .len       = send_len,
       //.buf_index = 0U,
       .msg_flags = MSG_NOSIGNAL
     };
@@ -1080,6 +1152,7 @@ shovel( fd_snapsv_t *       ctx,
     sqe->user_data = udata.user_data;
   }
 
+disk_read:
   /* generate disk read SQE */
   if( conn->rdbuf_idx==UINT_MAX &&
       !conn->disk_inflight      &&
@@ -1679,6 +1752,10 @@ handle_peek( fd_snapsv_t *       ctx,
   conn->state       = CONN_STATE_REQ_DONE;
   conn->req.len     = (uint)parsed - conn->req.len;
   conn->req.req_seq = ctx->req_seq++;
+  conn->req_cnt++;
+  if( FD_UNLIKELY( ctx->max_reqs_per_conn && conn->req_cnt>=ctx->max_reqs_per_conn ) ) {
+    conn->sick = 1;
+  }
 
   /* must not do any work until CONSUME_TAIL completes,
      so remember what to do for when that happens */
@@ -1926,7 +2003,7 @@ handle_cqe( fd_snapsv_t *             ctx,
   uint conn_idx = udata.conn_idx;
   switch( udata.op ) {
   case UDATA_OP_ACCEPT:
-    handle_accept( ctx, conn_idx, cqe->res, now );
+    handle_accept( ctx, stem, conn_idx, cqe->res, now );
     break;
   case UDATA_OP_PEEK:
     handle_peek( ctx, stem, conn_idx, cqe->res, now );
@@ -2017,6 +2094,22 @@ after_credit_pre( fd_snapsv_t *       ctx,
     *charge_busy = 1;
   }
 
+  /* Resume egress-throttled downloads in round-robin order once tokens refill */
+  if( FD_UNLIKELY( ctx->throttled_cnt ) ) {
+    egress_refill( ctx, now );
+    if( ctx->egress_tokens ) {
+      ulong conn_max = ctx->conn_max;
+      for( ulong k=0UL; k<conn_max && ctx->throttled_cnt && ctx->egress_tokens; k++ ) {
+        uint idx = (uint)( (ctx->throttle_rr + k) % conn_max );
+        snapsv_conn_t * conn = &ctx->conn0[ idx ];
+        if( conn->state==CONN_STATE_RES_SHOVEL && conn->throttled ) {
+          shovel( ctx, stem, idx, now );
+        }
+      }
+      ctx->throttle_rr = (uint)( (ctx->throttle_rr + 1U) % conn_max );
+    }
+  }
+
   /* Periodically send a burst update over all GUI tiles.
      (This is a deep burst, so the link depth should be about 2x larger
      than the conn table size.) */
@@ -2083,7 +2176,8 @@ after_credit( fd_snapsv_t *       ctx,
   ring->sq->sqe_head = head;
   uint to_submit = tail - head;
   FD_STATIC_ASSERT( FD_SNAPSV_WAKE_PERIOD<(long)1e9, bounds );
-  fd_kernel_timespec_t timeout = { .tv_nsec = FD_SNAPSV_WAKE_PERIOD };
+  long wake_ns = ctx->throttled_cnt ? (long)5e6 : FD_SNAPSV_WAKE_PERIOD; /* fast wake to resume throttled conns */
+  fd_kernel_timespec_t timeout = { .tv_nsec = wake_ns };
   fd_io_uring_getevents_arg_t enter_arg = { .ts = (ulong)&timeout };
   int submitted = fd_io_uring_enter(
       ring->ioring_fd, to_submit, !!waiting,

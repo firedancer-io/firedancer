@@ -12,7 +12,7 @@
    or knowingly skipped) before the constant is bumped.  String keys of
    the user's own file are separately forced through the classification
    lists below. */
-FD_STATIC_ASSERT( sizeof(fd_config_t)==24464624UL, update_fd_config_to_json_for_the_layout_change );
+FD_STATIC_ASSERT( sizeof(fd_config_t)==24464648UL, update_fd_config_to_json_for_the_layout_change );
 
 #define REDACTED "[redacted]"
 
@@ -432,6 +432,9 @@ fd_config_to_json( fd_config_t const * config,
       jw_path ( &w, "http_listen_address",  f->snapshots.server.http_listen_address );
       jw_ulong( &w, "http_listen_port",     f->snapshots.server.http_listen_port );
       jw_ulong( &w, "max_http_connections", f->snapshots.server.max_http_connections );
+      jw_ulong( &w, "max_connections_per_ip", f->snapshots.server.max_connections_per_ip );
+      jw_ulong( &w, "max_requests_per_connection", f->snapshots.server.max_requests_per_connection );
+      jw_ulong( &w, "max_egress_mbps",      f->snapshots.server.max_egress_mbps );
       jw_ulong( &w, "idle_timeout_millis",  f->snapshots.server.idle_timeout_millis );
       jw_ulong( &w, "send_timeout_millis",  f->snapshots.server.send_timeout_millis );
       jw_ulong( &w, "send_buffer_size_kib", f->snapshots.server.send_buffer_size_kib );

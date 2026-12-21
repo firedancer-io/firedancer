@@ -1435,6 +1435,100 @@ FD_UNIT_TEST( delete_other_snapshot_during_download ) {
   snapsv_env_destroy( env );
 }
 
+FD_UNIT_TEST( limit_conns_per_ip ) {
+  snapsv_env_t * env = snapsv_env_create();
+  fd_snapsv_t *  ctx = env->ctx;
+  ctx->max_conns_per_ip = 2UL;
+
+  /* Accept two connections from 10.0.0.1; both stay open. */
+  struct sockaddr_in peer = { .sin_family = AF_INET, .sin_port = fd_ushort_bswap( 5000 ), .sin_addr.s_addr = 0x0100000aU };
+  memset( &ctx->accept_addr, 0, sizeof(ctx->accept_addr) );
+  memcpy( &ctx->accept_addr, &peer, sizeof(peer) );
+  ctx->accept_addr_len = sizeof(peer);
+  uint accept_idx = 0U;
+  for( uint i=0U; i<ctx->conn_max; i++ ) {
+    if( ctx->conn0[ i ].state==CONN_STATE_ACCEPT ) { accept_idx = i; break; }
+  }
+  handle_accept( ctx, env->stem, accept_idx, 1, 100L );
+  FD_TEST( ctx->conn_cnt==1UL );
+
+  for( uint i=0U; i<ctx->conn_max; i++ ) {
+    if( ctx->conn0[ i ].state==CONN_STATE_ACCEPT ) { accept_idx = i; break; }
+  }
+  handle_accept( ctx, env->stem, accept_idx, 1, 200L );
+  FD_TEST( ctx->conn_cnt==2UL );
+
+  /* Third connection from same IP is rejected immediately. */
+  for( uint i=0U; i<ctx->conn_max; i++ ) {
+    if( ctx->conn0[ i ].state==CONN_STATE_ACCEPT ) { accept_idx = i; break; }
+  }
+  handle_accept( ctx, env->stem, accept_idx, 1, 300L );
+  FD_TEST( ctx->conn_cnt==2UL );
+
+  /* A different IP (10.0.0.2) is accepted. */
+  peer.sin_addr.s_addr = 0x0200000aU;
+  memcpy( &ctx->accept_addr, &peer, sizeof(peer) );
+  for( uint i=0U; i<ctx->conn_max; i++ ) {
+    if( ctx->conn0[ i ].state==CONN_STATE_ACCEPT ) { accept_idx = i; break; }
+  }
+  handle_accept( ctx, env->stem, accept_idx, 1, 400L );
+  FD_TEST( ctx->conn_cnt==3UL );
+
+  snapsv_env_destroy( env );
+}
+
+FD_UNIT_TEST( limit_reqs_per_conn ) {
+  snapsv_env_t * env = snapsv_env_create();
+  fd_snapsv_t *  ctx = env->ctx;
+  ctx->max_reqs_per_conn = 2UL;
+
+  fake_client_t fake;
+  fake_client_req( &fake,
+      "GET /missing1 HTTP/1.1\r\n\r\n"
+      "GET /missing2 HTTP/1.1\r\n\r\n"
+      "GET /missing3 HTTP/1.1\r\n\r\n" );
+  for( uint iter=0U; iter<64U; iter++ ) snapsv_step( env, &fake, iter );
+  /* Connection closed after 2nd request (with Connection: close), so 3rd was not served. */
+  FD_TEST( fake.req_cur < fake.req_sz );
+  FD_TEST( strstr( (char const *)fake.res, "Connection: close\r\n" )!=NULL );
+  FD_TEST( ctx->conn_cnt==0UL );
+  snapsv_env_destroy( env );
+}
+
+FD_UNIT_TEST( limit_egress_bandwidth ) {
+  char name[ FD_SNAP_NAME_MAX ];
+  snapsv_env_t * env = snap_env( name, 1 );
+  fd_snapsv_t *  ctx = env->ctx;
+  /* Start with an empty bucket (egress_ts already armed) so the first
+     body chunk must wait for tokens to refill on subsequent steps. */
+  ctx->egress_bytes_per_sec = 65536UL;
+  ctx->egress_burst         = 8192UL;
+  ctx->egress_tokens        = 0UL;
+  ctx->egress_ts            = 10L*STEP_NANOS;
+
+  char req[ 256 ];
+  fd_cstr_printf( req, sizeof(req), NULL, "GET /%s HTTP/1.1\r\nConnection: close\r\n\r\n", name );
+  fake_client_t fake;
+  fake_client_req( &fake, req );
+  int saw_throttled = 0;
+  for( uint iter=0U; iter<256U && (ctx->conn_cnt || iter<2U); iter++ ) {
+    snapsv_step( env, &fake, iter );
+    if( ctx->throttled_cnt ) saw_throttled = 1;
+  }
+  FD_TEST( saw_throttled );
+  FD_TEST( ctx->throttled_cnt==0U );
+  FD_TEST( ctx->conn_cnt==0UL );
+
+  static char res[ SNAP_RES_MAX ];
+  ulong res_len = sizeof(res);
+  fake_client_res( &fake, res, &res_len );
+  ulong        body_len;
+  char const * body = res_body( res, res_len, &body_len );
+  FD_TEST( body_len==SNAP_FILE_SZ );
+  FD_TEST( !memcmp( body, snap_file, body_len ) );
+  snapsv_env_destroy( env );
+}
+
 int
 main( int     argc,
       char ** argv ) {
