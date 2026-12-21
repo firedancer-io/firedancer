@@ -290,6 +290,7 @@ fd_vm_cpi_update_caller_account_region( fd_vm_t *                              v
        create_memory_region_of_account reduce to the update below. */
     /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L1366-L1371 */
     /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/serialization.rs#L23-L54 */
+    fd_vm_input_region_sync( region, borrowed_account->acc );
     region->region_sz = (uint)fd_borrowed_account_get_data_len( borrowed_account );
 
     int err;

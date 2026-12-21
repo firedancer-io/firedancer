@@ -1147,7 +1147,7 @@ fd_runtime_lthash_account( fd_runtime_t *      runtime,
                    acc->data_len==acc->prior_data_len &&
                    (!!acc->executable)==(!!acc->prior_executable) &&
                    !memcmp( acc->owner, acc->prior_owner, sizeof(acc->owner) ) &&
-                   !memcmp( acc->data,  acc->prior_data,  acc->data_len ) ) ) {
+                   ( acc->data==acc->prior_data || !memcmp( acc->data, acc->prior_data, acc->data_len ) ) ) ) {
     runtime->metrics.lthash_unchanged_cnt++;
     if( FD_LIKELY( acc->lamports ) ) fd_hashes_capture_account( pubkey->uc, acc->owner, acc->lamports, acc->executable, acc->data, acc->data_len, bank, capture_ctx );
     return;
@@ -1263,6 +1263,7 @@ fd_runtime_commit_txn( fd_runtime_t *      runtime,
        nonce account may be the fee payer (case 2). */
     if( FD_UNLIKELY( txn_out->accounts.nonce_idx_in_txn!=ULONG_MAX ) ) {
       fd_acc_t * nonce_account = txn_out->accounts.account[ txn_out->accounts.nonce_idx_in_txn ];
+      fd_accdb_acc_data_mut( nonce_account, 0UL ); /* keep 0: rollback data replaces it */
       fd_memcpy( nonce_account->data, txn_out->accounts.nonce_rollback_data, txn_out->accounts.nonce_rollback_data_len );
       nonce_account->data_len = txn_out->accounts.nonce_rollback_data_len;
       fd_memcpy( nonce_account->owner, nonce_account->prior_owner, 32UL );
@@ -1280,7 +1281,9 @@ fd_runtime_commit_txn( fd_runtime_t *      runtime,
        the fee payer (because that was already saved above). */
     if( FD_LIKELY( txn_out->accounts.nonce_idx_in_txn!=FD_FEE_PAYER_TXN_IDX ) ) {
       fd_acc_t * fee_payer_account = txn_out->accounts.account[ FD_FEE_PAYER_TXN_IDX ];
-      fd_memcpy( fee_payer_account->data, fee_payer_account->prior_data, fee_payer_account->prior_data_len );
+      if( FD_UNLIKELY( fee_payer_account->data!=fee_payer_account->prior_data && fee_payer_account->prior_data_len ) ) {
+        fd_memcpy( fee_payer_account->data, fee_payer_account->prior_data, fee_payer_account->prior_data_len );
+      }
       fee_payer_account->data_len = fee_payer_account->prior_data_len;
       fd_memcpy( fee_payer_account->owner, fee_payer_account->prior_owner, 32UL );
       fee_payer_account->lamports = txn_out->accounts.fee_payer_rollback_lamports;
@@ -2112,7 +2115,8 @@ fd_runtime_prepare_bundle_accounts( fd_runtime_t *      runtime,
     uint bpf_upgradeable = fd_txn_account_has_bpf_loader_upgradeable( txn_out->accounts.keys, txn_out->accounts.cnt );
     for( ushort j=0; j<txn_out->accounts.cnt; j++ ) {
       fd_pubkey_t const * key = &txn_out->accounts.keys[ j ];
-      int writable = fd_runtime_account_is_writable_idx_flat( j, key, TXN( txn_in->txn ), bpf_upgradeable );
+      int writable = fd_runtime_account_is_writable_idx_flat( j, key, TXN( txn_in->txn ), bpf_upgradeable )
+                   ? FD_ACCDB_ACQUIRE_WRITE_LAZY : FD_ACCDB_ACQUIRE_READ;
       int dup = 0;
       for( ulong k=0UL; k<acquire_cnt; k++ ) if( FD_UNLIKELY( !memcmp( acquire_pubkeys[ k ], key->uc, 32UL ) ) ) { acquire_writable[ k ] |= writable; dup = 1; break; }
       if( FD_UNLIKELY( dup ) ) continue;
