@@ -388,10 +388,11 @@ fd_stake_delegations_prune_inactive_root( fd_stake_delegations_t *   stake_deleg
 
 /* fd_stake_delegations_refresh finalizes the root after a snapshot or
    genesis load, before any slot executes.  Pure in-memory pass: drops
-   tombstones, drops delegations inactive in both epoch and epoch-1
-   when remove_inactive_stakes is set, sets the warmup rate and state
-   tag, accumulates the stake totals and refills the pool from disk
-   roots.  stake_history may be NULL. */
+   tombstones, drops inactive delegations when remove_inactive_stakes is
+   set (requiring inactivity in both epoch and epoch-1 while
+   in_epoch_rewards_period is set, or in epoch alone otherwise), sets
+   the warmup rate and state tag, accumulates the stake totals and
+   refills the pool from disk roots.  stake_history may be NULL. */
 
 void
 fd_stake_delegations_refresh( fd_stake_delegations_t *   stake_delegations,
@@ -399,7 +400,8 @@ fd_stake_delegations_refresh( fd_stake_delegations_t *   stake_delegations,
                               fd_stake_history_t const * stake_history,
                               ulong *                    warmup_cooldown_rate_epoch,
                               int                        use_fixed_point_stake_math,
-                              int                        remove_inactive_stakes );
+                              int                        remove_inactive_stakes,
+                              int                        in_epoch_rewards_period );
 
 /* fd_stake_delegations_vote_account_status sums the root activation
    status of every delegation to vote_account at epoch.  Acquires the
