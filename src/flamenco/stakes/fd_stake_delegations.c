@@ -1130,15 +1130,15 @@ fd_stake_delegations_refresh( fd_stake_delegations_t *   stake_delegations,
       continue;
     }
 
+    fd_stake_history_entry_t history = fd_stake_delegation_activation_status( delegation, epoch, stake_history, warmup_cooldown_rate_epoch );
     if( FD_UNLIKELY( remove_inactive_stakes &&
-                     fd_stake_delegation_is_inactive( delegation, epoch, stake_history, warmup_cooldown_rate_epoch ) &&
+                     !history.effective && !history.activating &&
                      ( !in_epoch_rewards_period ||
                        fd_stake_delegation_is_inactive( delegation, prev_epoch, stake_history, warmup_cooldown_rate_epoch ) ) ) ) {
       root_remove( stake_delegations, &query );
       continue;
     }
 
-    fd_stake_history_entry_t history = fd_stake_delegation_activation_status( delegation, epoch, stake_history, warmup_cooldown_rate_epoch );
     stake_delegations->effective_stake    += history.effective;
     stake_delegations->activating_stake   += history.activating;
     stake_delegations->deactivating_stake += history.deactivating;
@@ -1155,11 +1155,14 @@ fd_stake_delegations_refresh( fd_stake_delegations_t *   stake_delegations,
     fd_stake_delegation_t delegation;
     disk_root_read( stake_delegations, disk_idx, &delegation );
 
+    fd_stake_history_entry_t history = {0};
     int remove = !delegation.lamports;
-    if( FD_LIKELY( !remove ) && FD_UNLIKELY( remove_inactive_stakes ) ) {
-      remove = fd_stake_delegation_is_inactive( &delegation, epoch, stake_history, warmup_cooldown_rate_epoch ) &&
-               ( !in_epoch_rewards_period ||
-                 fd_stake_delegation_is_inactive( &delegation, prev_epoch, stake_history, warmup_cooldown_rate_epoch ) );
+    if( FD_LIKELY( !remove ) ) {
+      history = fd_stake_delegation_activation_status( &delegation, epoch, stake_history, warmup_cooldown_rate_epoch );
+      remove  = remove_inactive_stakes &&
+                !history.effective && !history.activating &&
+                ( !in_epoch_rewards_period ||
+                  fd_stake_delegation_is_inactive( &delegation, prev_epoch, stake_history, warmup_cooldown_rate_epoch ) );
     }
 
     if( FD_UNLIKELY( remove ) ) {
@@ -1172,7 +1175,6 @@ fd_stake_delegations_refresh( fd_stake_delegations_t *   stake_delegations,
       continue;
     }
 
-    fd_stake_history_entry_t history = fd_stake_delegation_activation_status( &delegation, epoch, stake_history, warmup_cooldown_rate_epoch );
     stake_delegations->effective_stake    += history.effective;
     stake_delegations->activating_stake   += history.activating;
     stake_delegations->deactivating_stake += history.deactivating;
