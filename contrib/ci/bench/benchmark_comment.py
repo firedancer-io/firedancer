@@ -87,15 +87,18 @@ def crashed(state, ds):  # rows a failed job never measured: a regression, not n
     return [r for r in ROWS if r[0] not in ds and (r[2] == "*" and pooled_dead and known.get(r[0], {}).get("new") is None
                                                    or state["runs"].get(r[2], {}).get("status") == "failed")]
 
-def measure(value, d, side):
+def measure(value, d, side, status):
     try: return value(d, side)
+    except json.JSONDecodeError:
+        if status != "failed": raise
+        return None  # interrupted mem --json can leave an empty or partial file
     except (FileNotFoundError, LookupError): return None  # not measured, or a binary without the summary lines
 
 def rows(a):
     out = {}
     for rid, _, job, value, *_ in ROWS:
         if job in (a["job"], "*"):
-            m = {side: measure(value, a["bench-dir"], side) for side in ("base", "new")}
+            m = {side: measure(value, a["bench-dir"], side, a["status"]) for side in ("base", "new")}
             if any(v is not None for v in m.values()): out[rid] = m
     json.dump({"job": a["job"], "head": a["head"], "base": a["base"], "run_id": int(a["run-id"]), "status": a["status"], "rows": out}, sys.stdout)
 
