@@ -1432,6 +1432,26 @@ FD_UNIT_TEST( delete_other_snapshot_during_download ) {
   snapsv_env_destroy( env );
 }
 
+/* A queued snapmk_out frag keeps snapsv from sleeping until consumed. */
+
+FD_UNIT_TEST( poll_in_ready ) {
+  snapsv_env_t *   env    = snapsv_env_create();
+  fd_snapsv_t *    ctx    = env->ctx;
+  fd_frag_meta_t * mcache = (fd_frag_meta_t *)ctx->in[ 0 ].mcache;
+  ulong            depth  = ctx->in[ 0 ].depth;
+  int charge_busy = 0;
+
+  FD_TEST( after_credit_pre( ctx, env->stem, &charge_busy, 0L )==1 );
+  fd_mcache_publish( mcache, depth, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL );
+  fd_mcache_publish( mcache, depth, 1UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL );
+  FD_TEST( after_credit_pre( ctx, env->stem, &charge_busy, 0L )==0 );
+  ctx->in[ 0 ].seq_cons = 0UL; /* as returnable_frag does */
+  FD_TEST( after_credit_pre( ctx, env->stem, &charge_busy, 0L )==0 );
+  ctx->in[ 0 ].seq_cons = 1UL;
+  FD_TEST( after_credit_pre( ctx, env->stem, &charge_busy, 0L )==1 );
+  snapsv_env_destroy( env );
+}
+
 int
 main( int     argc,
       char ** argv ) {
