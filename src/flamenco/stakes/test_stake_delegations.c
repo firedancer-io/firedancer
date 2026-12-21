@@ -1452,10 +1452,38 @@ int main( int argc, char ** argv ) {
         4UL,
         stake_history,
         &refresh_warmup_epoch,
-        1 );
+        1,
+        0 );
     FD_TEST( test_stake_delegations_base_cnt( stake_delegations )==max_stake_accounts );
     FD_TEST( !test_stake_delegations_disk_cnt( stake_delegations ) );
     FD_TEST( !test_stake_delegations_contains( stake_delegations, &overflow ) );
+
+    /* Newly inactive entries (active in epoch-1, inactive in epoch)
+       stay during the epoch-rewards period and drop outside it, in
+       both the in-memory and disk root tiers. */
+    for( int in_epoch_rewards_period=0; in_epoch_rewards_period<=1; in_epoch_rewards_period++ ) {
+      fd_stake_delegations_reset( stake_delegations );
+      fd_pubkey_t ram_newly_inactive  = { .ul = { 63000UL, 73000UL } };
+      fd_pubkey_t disk_newly_inactive = { .ul = { 63001UL, 73001UL } };
+      fd_stake_delegations_root_update( stake_delegations, &ram_newly_inactive, &voter_pubkey_0, 1UL, ULONG_MAX, 3UL, 0UL, TEST_STAKE_DELEGATION_LAMPORTS, TEST_STAKE_DELEGATION_ACC_DLEN );
+      for( ulong i=1UL; i<max_stake_accounts; i++ ) {
+        fd_pubkey_t k = { .ul = { 64000UL+i, 74000UL+i } };
+        fd_stake_delegations_root_update( stake_delegations, &k, &voter_pubkey_0, i+1UL, ULONG_MAX, ULONG_MAX, 0UL, TEST_STAKE_DELEGATION_LAMPORTS, TEST_STAKE_DELEGATION_ACC_DLEN );
+      }
+      fd_stake_delegations_root_update( stake_delegations, &disk_newly_inactive, &voter_pubkey_0, 1UL, ULONG_MAX, 3UL, 0UL, TEST_STAKE_DELEGATION_LAMPORTS, TEST_STAKE_DELEGATION_ACC_DLEN );
+      FD_TEST( test_stake_delegations_disk_cnt( stake_delegations )==1UL );
+
+      fd_stake_delegations_refresh(
+          stake_delegations,
+          4UL,
+          stake_history,
+          &refresh_warmup_epoch,
+          1,
+          in_epoch_rewards_period );
+      FD_TEST( !!test_stake_delegations_contains( stake_delegations, &ram_newly_inactive  )==in_epoch_rewards_period );
+      FD_TEST( !!test_stake_delegations_contains( stake_delegations, &disk_newly_inactive )==in_epoch_rewards_period );
+      FD_TEST( test_stake_delegations_disk_cnt( stake_delegations )==(ulong)in_epoch_rewards_period );
+    }
 
     fd_stake_delegations_reset( stake_delegations );
   }
@@ -1784,7 +1812,7 @@ int main( int argc, char ** argv ) {
     FD_TEST( !test_stake_delegations_contains( stake_delegations, &stake_account_4 ) );
     FD_TEST( test_stake_delegations_find_copy( stake_delegations, &stake_account_5, d ) && !d->lamports );
     FD_TEST( test_stake_delegations_base_cnt( stake_delegations )==5UL );
-    fd_stake_delegations_refresh( stake_delegations, snap_epoch, stake_history, &snap_warmup_epoch, 0 );
+    fd_stake_delegations_refresh( stake_delegations, snap_epoch, stake_history, &snap_warmup_epoch, 0, 0 );
     FD_TEST(  test_stake_delegations_contains( stake_delegations, &stake_account_0 ) );
     FD_TEST( !test_stake_delegations_contains( stake_delegations, &stake_account_1 ) );
     FD_TEST( !test_stake_delegations_contains( stake_delegations, &stake_account_2 ) );
@@ -1811,7 +1839,7 @@ int main( int argc, char ** argv ) {
     }
     FD_TEST( test_stake_delegations_base_cnt( stake_delegations )==max_stake_accounts+25UL );
     FD_TEST( test_stake_delegations_disk_cnt( stake_delegations )==25UL );
-    fd_stake_delegations_refresh( stake_delegations, snap_epoch, stake_history, &snap_warmup_epoch, 0 );
+    fd_stake_delegations_refresh( stake_delegations, snap_epoch, stake_history, &snap_warmup_epoch, 0, 0 );
     FD_TEST( test_stake_delegations_base_cnt( stake_delegations )==max_stake_accounts-3UL );
     FD_TEST( !test_stake_delegations_disk_cnt( stake_delegations ) );
     for( fd_stake_delegations_iter_t * iter = fd_stake_delegations_iter_init( iter_, stake_delegations );
@@ -1835,7 +1863,7 @@ int main( int argc, char ** argv ) {
     SNAP_UPD( ROOT, 100UL, &disk_b, &voter_pubkey_0, 1UL );
     FD_TEST( test_stake_delegations_disk_cnt( stake_delegations )==2UL );
     FD_TEST( test_stake_delegations_find_copy( stake_delegations, &disk_a, d ) && d->stake==2UL );
-    fd_stake_delegations_refresh( stake_delegations, snap_epoch, stake_history, &snap_warmup_epoch, 0 );
+    fd_stake_delegations_refresh( stake_delegations, snap_epoch, stake_history, &snap_warmup_epoch, 0, 0 );
     FD_TEST( test_stake_delegations_find_copy( stake_delegations, &disk_a, d ) && d->stake==2UL );
     FD_TEST( !test_stake_delegations_contains( stake_delegations, &disk_b ) );
     FD_TEST( test_stake_delegations_base_cnt( stake_delegations )==max_stake_accounts+1UL );
