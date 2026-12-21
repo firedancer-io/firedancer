@@ -61,7 +61,6 @@ default_enable_features( fd_features_t * features ) {
   features->switch_to_new_elf_parser = 0UL;
   features->require_rent_exempt_split_destination = 0UL;
   features->enable_turbine_fanout_experiments = 0UL;
-  features->devnet_and_testnet = 0UL;
   features->enable_big_mod_exp_syscall = 0UL;
   features->update_hashes_per_tick2 = 0UL;
   features->account_data_direct_mapping = 0UL;
