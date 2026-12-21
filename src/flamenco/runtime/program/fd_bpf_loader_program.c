@@ -102,6 +102,7 @@ deploy_program( fd_exec_instr_ctx_t *     instr_ctx,
                 uchar const *             programdata,
                 ulong                     programdata_size,
                 int                       disable_sbpf_v0_v1_v2_deployment,
+                int                       reject_unregistered_static_syscalls,
                 fd_bpf_deploy_scratch_t * scratch ) {
   int deploy_mode = 1;
 
@@ -174,6 +175,9 @@ deploy_program( fd_exec_instr_ctx_t *     instr_ctx,
     return FD_EXECUTOR_INSTR_ERR_PROGRAM_ENVIRONMENT_SETUP_FAILURE;
   }
 
+  vm->syscall_set                         = syscall_set;
+  vm->reject_unregistered_static_syscalls = reject_unregistered_static_syscalls;
+
   int validate_result = fd_vm_validate( vm );
   if( FD_UNLIKELY( validate_result!=FD_VM_SUCCESS ) ) {
     return FD_EXECUTOR_INSTR_ERR_INVALID_ACC_DATA;
@@ -186,9 +190,10 @@ int
 fd_deploy_program( fd_exec_instr_ctx_t * instr_ctx,
                    uchar const *         programdata,
                    ulong                 programdata_size,
-                   int                   disable_sbpf_v0_v1_v2_deployment ) {
+                   int                   disable_sbpf_v0_v1_v2_deployment,
+                   int                   reject_unregistered_static_syscalls ) {
   fd_bpf_deploy_scratch_t * scratch = fd_bpf_frames_deploy_scratch( instr_ctx->runtime->bpf_frames );
-  return deploy_program( instr_ctx, programdata, programdata_size, disable_sbpf_v0_v1_v2_deployment, scratch );
+  return deploy_program( instr_ctx, programdata, programdata_size, disable_sbpf_v0_v1_v2_deployment, reject_unregistered_static_syscalls, scratch );
 }
 
 /* SIMD-0500 finalize gate: when the feature is active and the ELF
@@ -921,7 +926,9 @@ common_extend_program( fd_exec_instr_ctx_t * instr_ctx,
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L1063-L1073 */
   /* SIMD-0500: extend_program is exempt from the deployment-version gate. */
-  err = fd_deploy_program( instr_ctx, programdata_data, programdata_size, /* disable_sbpf_v0_v1_v2_deployment */ 0 );
+  err = fd_deploy_program( instr_ctx, programdata_data, programdata_size,
+                           /* disable_sbpf_v0_v1_v2_deployment    */ 0,
+                           /* reject_unregistered_static_syscalls */ 0 );
   if( FD_UNLIKELY( err ) ) {
     return err;
   }
@@ -1364,7 +1371,8 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
       const uchar * buffer_data = fd_borrowed_account_get_data( &buffer ) + buffer_data_offset;
 
       err = fd_deploy_program( instr_ctx, buffer_data, buffer_data_len,
-                               FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, disable_sbpf_v0_v1_v2_deployment ) );
+                               FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, disable_sbpf_v0_v1_v2_deployment ),
+                               FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, reject_unregistered_static_syscalls ) );
       if( FD_UNLIKELY( err ) ) {
         return err;
       }
@@ -1667,7 +1675,8 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
 
       const uchar * buffer_data = fd_borrowed_account_get_data( &buffer ) + buffer_data_offset;
       err = fd_deploy_program( instr_ctx, buffer_data, buffer_data_len,
-                               FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, disable_sbpf_v0_v1_v2_deployment ) );
+                               FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, disable_sbpf_v0_v1_v2_deployment ),
+                               FD_FEATURE_ACTIVE_BANK( instr_ctx->bank, reject_unregistered_static_syscalls ) );
       if( FD_UNLIKELY( err ) ) {
         return err;
       }

@@ -299,7 +299,13 @@ FD_VM_SYSCALL_DECL( sol_log_data );
 
    Return:
 
-     All cases return FD_VM_SUCCESS and leave vm->cu unchanged.
+     If reject_unregistered_static_syscalls is active (SIMD-0706),
+     FD_VM_SYSCALL_BASE_COST is charged first.  If vm->cu is
+     insufficient, returns FD_VM_SYSCALL_ERR_COMPUTE_BUDGET_EXCEEDED
+     with vm->cu zeroed and the heap unchanged.  If the feature is not
+     active, vm->cu is unchanged.
+
+     All other cases return FD_VM_SUCCESS.
 
      If free_vaddr is 0, this is "malloc"-like:
 

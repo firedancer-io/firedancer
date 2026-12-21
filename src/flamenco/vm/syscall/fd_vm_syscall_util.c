@@ -292,6 +292,11 @@ fd_vm_syscall_sol_alloc_free( /**/            void *  _vm,
      between different compilations of the Solana validator and the
      below. */
 
+  /* SIMD-0706 */
+  if( FD_FEATURE_ACTIVE_BANK( vm->instr_ctx->bank, reject_unregistered_static_syscalls ) ) {
+    FD_VM_CU_UPDATE( vm, FD_VM_SYSCALL_BASE_COST );
+  }
+
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/syscalls/src/lib.rs#L758-L762 */
 
   ulong align = fd_vm_is_check_align_enabled( vm ) ? 8UL : FD_VM_ALIGN_RUST_U8;

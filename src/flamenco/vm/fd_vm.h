@@ -118,7 +118,8 @@ struct __attribute__((aligned(FD_VM_HOST_REGION_ALIGN))) fd_vm {
   /* FIXME: ADD BIT VECTOR OF FORBIDDEN BRANCH TARGETS (E.G.
      INTO THE MIDDLE OF A MULTIWORD INSTRUCTION) */
 
-  uint syscall_set; /* FD_SBPF_SYSCALL_* bit set */
+  uint syscall_set;                         /* FD_SBPF_SYSCALL_* bit set */
+  int  reject_unregistered_static_syscalls; /* If set, the validator rejects static syscalls not in syscall_set */
 
   fd_vm_trace_t * trace; /* Location to stream traces (no tracing if NULL) */
 

@@ -492,7 +492,8 @@ int
 fd_deploy_program( fd_exec_instr_ctx_t * instr_ctx,
                    uchar const *         programdata,
                    ulong                 programdata_size,
-                   int                   disable_sbpf_v0_v1_v2_deployment );
+                   int                   disable_sbpf_v0_v1_v2_deployment,
+                   int                   reject_unregistered_static_syscalls );
 
 /* SIMD-0500 finalize gate.  Returns
    FD_EXECUTOR_INSTR_ERR_INVALID_ACC_DATA when `feature_active` is

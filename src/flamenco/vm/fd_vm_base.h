@@ -53,6 +53,7 @@
 #define FD_VM_ERR_BAD_TEXT          (-36) /* detected a bad text section (overflow, outside rodata boundary, etc.,)*/
 #define FD_VM_SH_OVERFLOW           (-37) /* detected a shift overflow, equivalent to VeriferError::ShiftWithOverflow */
 #define FD_VM_TEXT_SZ_UNALIGNED     (-38) /* detected a text section that is not a multiple of 8 */
+#define FD_VM_ERR_INVALID_SYSCALL   (-39) /* detected an unregistered static syscall, equivalent to VerifierError::InvalidSyscall */
 
 /* Syscall Errors
    https://github.com/anza-xyz/agave/blob/v4.5.0/syscalls/src/lib.rs#L67 */

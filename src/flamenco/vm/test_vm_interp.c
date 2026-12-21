@@ -106,10 +106,12 @@ test_program_exec( char *                   test_case_name,
 
 
 static int
-test_vm_validate( ulong                 sbpf_version,
-                       ulong const *         text,
-                       ulong                 text_cnt,
-                       fd_exec_instr_ctx_t * instr_ctx ) {
+test_vm_validate_ext( ulong                 sbpf_version,
+                      ulong const *         text,
+                      ulong                 text_cnt,
+                      fd_exec_instr_ctx_t * instr_ctx,
+                      int                   reject_unregistered_static_syscalls,
+                      uint                  syscall_set ) {
   fd_sha256_t _sha[1];
   fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
   fd_vm_t _vm[1];
@@ -127,7 +129,62 @@ test_vm_validate( ulong                 sbpf_version,
   vm->frame_cnt = 0UL;
   vm->heap_sz   = 0UL;
   fd_vm_mem_cfg( vm );
+  if( reject_unregistered_static_syscalls ) {
+    vm->syscall_set                         = syscall_set;
+    vm->reject_unregistered_static_syscalls = 1;
+  }
   return fd_vm_validate( vm );
+}
+
+static int
+test_vm_validate( ulong                 sbpf_version,
+                  ulong const *         text,
+                  ulong                 text_cnt,
+                  fd_exec_instr_ctx_t * instr_ctx ) {
+  return test_vm_validate_ext( sbpf_version, text, text_cnt, instr_ctx, 0, 0U );
+}
+
+static void
+test_static_syscall_validate( fd_exec_instr_ctx_t * instr_ctx ) {
+  uint deploy = fd_vm_syscall_set( 0UL, NULL, 1 );
+  uint exec   = fd_vm_syscall_set( 0UL, NULL, 0 );
+
+  fd_features_t features[1];
+  fd_features_disable_all( features );
+  uint deploy_gated = fd_vm_syscall_set( 0UL, features, 1 );
+
+  uint alloc_free_key = fd_murmur3_32( "sol_alloc_free_", 15UL, 0U );
+  uint sol_log_key    = fd_murmur3_32( "sol_log_",         8UL, 0U );
+  uint sha512_key     = fd_murmur3_32( "sol_sha512",      10UL, 0U );
+  FD_TEST( alloc_free_key==0x83f00e8fU );
+
+  ulong const alloc_free[2] = { fd_vm_instr( FD_SBPF_OP_CALL_IMM, 0, 0, 0, alloc_free_key ), fd_vm_instr( FD_SBPF_OP_EXIT, 0, 0, 0, 0 ) };
+  ulong const unknown   [2] = { fd_vm_instr( FD_SBPF_OP_CALL_IMM, 0, 0, 0, 0xdeadbeefU    ), fd_vm_instr( FD_SBPF_OP_EXIT, 0, 0, 0, 0 ) };
+  ulong const sol_log   [2] = { fd_vm_instr( FD_SBPF_OP_CALL_IMM, 0, 0, 0, sol_log_key    ), fd_vm_instr( FD_SBPF_OP_EXIT, 0, 0, 0, 0 ) };
+  ulong const sha512    [2] = { fd_vm_instr( FD_SBPF_OP_CALL_IMM, 0, 0, 0, sha512_key     ), fd_vm_instr( FD_SBPF_OP_EXIT, 0, 0, 0, 0 ) };
+  ulong const internal  [2] = { fd_vm_instr( FD_SBPF_OP_CALL_IMM, 0, 1, 0, 0xdeadbeefU    ), fd_vm_instr( FD_SBPF_OP_EXIT, 0, 0, 0, 0 ) };
+  ulong const last      [2] = { fd_vm_instr( FD_SBPF_OP_EXIT,     0, 0, 0, 0              ), fd_vm_instr( FD_SBPF_OP_CALL_IMM, 0, 0, 0, 0xdeadbeefU ) };
+
+  FD_TEST( test_vm_validate_ext( FD_SBPF_V3, alloc_free, 2UL, instr_ctx, 0, 0U )==FD_VM_SUCCESS );
+  FD_TEST( test_vm_validate_ext( FD_SBPF_V3, unknown,    2UL, instr_ctx, 0, 0U )==FD_VM_SUCCESS );
+
+  FD_TEST( test_vm_validate_ext( FD_SBPF_V3, alloc_free, 2UL, instr_ctx, 1, deploy )==FD_VM_ERR_INVALID_SYSCALL );
+  FD_TEST( test_vm_validate_ext( FD_SBPF_V3, unknown,    2UL, instr_ctx, 1, deploy )==FD_VM_ERR_INVALID_SYSCALL );
+  FD_TEST( test_vm_validate_ext( FD_SBPF_V3, last,       2UL, instr_ctx, 1, deploy )==FD_VM_ERR_INVALID_SYSCALL );
+  FD_TEST( test_vm_validate_ext( FD_SBPF_V3, sol_log,    2UL, instr_ctx, 1, deploy )==FD_VM_SUCCESS );
+  FD_TEST( test_vm_validate_ext( FD_SBPF_V3, sha512,     2UL, instr_ctx, 1, deploy )==FD_VM_SUCCESS );
+  FD_TEST( test_vm_validate_ext( FD_SBPF_V3, internal,   2UL, instr_ctx, 1, deploy )==FD_VM_SUCCESS );
+
+  FD_TEST( test_vm_validate_ext( FD_SBPF_V3, sha512,     2UL, instr_ctx, 1, deploy_gated )==FD_VM_ERR_INVALID_SYSCALL );
+  FD_TEST( test_vm_validate_ext( FD_SBPF_V3, sol_log,    2UL, instr_ctx, 1, deploy_gated )==FD_VM_SUCCESS );
+
+  FD_TEST( test_vm_validate_ext( FD_SBPF_V3, alloc_free, 2UL, instr_ctx, 1, exec )==FD_VM_SUCCESS );
+  FD_TEST( test_vm_validate_ext( FD_SBPF_V3, unknown,    2UL, instr_ctx, 1, exec )==FD_VM_ERR_INVALID_SYSCALL );
+
+  FD_TEST( test_vm_validate_ext( FD_SBPF_V2, alloc_free, 2UL, instr_ctx, 1, deploy )==FD_VM_SUCCESS );
+  FD_TEST( test_vm_validate_ext( FD_SBPF_V0, unknown,    2UL, instr_ctx, 1, deploy )==FD_VM_SUCCESS );
+
+  FD_LOG_NOTICE(( "%-20s PASS", "static-syscall-vfy" ));
 }
 
 static void
@@ -2564,6 +2621,8 @@ main( int     argc,
     FD_TEST( test_vm_validate( FD_SBPF_V3, vtext_jmp32, 3, instr_ctx )==FD_VM_SUCCESS );
     FD_LOG_NOTICE(( "%-20s PASS", "jmp32-vfy-gate" ));
   }
+
+  test_static_syscall_validate( instr_ctx );
 
   test_sol_multi3( instr_ctx );
   test_stack_configuration( instr_ctx );
