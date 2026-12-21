@@ -160,6 +160,29 @@ test_remove( fd_svm_mini_t * mini,
   FD_LOG_NOTICE(( "test_remove passed" ));
 }
 
+/* test_lazy_no_copy: on the account's own fork, credit and remove copy
+   no data and write copies only its new data, once. */
+
+static void
+test_lazy_no_copy( fd_svm_mini_t * mini,
+                   ulong           bank_idx ) {
+  fd_bank_t *                bank  = fd_svm_mini_bank( mini, bank_idx );
+  fd_accdb_t *               accdb = mini->runtime->accdb;
+  fd_accdb_metrics_t const * m     = fd_accdb_metrics( accdb );
+  static uchar data[ 4096 ];
+  fd_accdb_svm_write( bank, accdb, NULL, &acct_d, &owner1, data, sizeof(data), 1000UL, 0, 0 );
+
+  ulong cp = m->bytes_copied;
+  fd_accdb_svm_credit( bank, accdb, NULL, &acct_d, 500UL, 0 );
+  FD_TEST( m->bytes_copied==cp );
+  fd_accdb_svm_write( bank, accdb, NULL, &acct_d, &owner2, data, sizeof(data), 0UL, 0, 0 );
+  FD_TEST( m->bytes_copied==cp+sizeof(data) );
+  FD_TEST( fd_accdb_svm_remove( bank, accdb, NULL, &acct_d )==1500UL );
+  FD_TEST( m->bytes_copied==cp+sizeof(data) );
+
+  FD_LOG_NOTICE(( "test_lazy_no_copy passed" ));
+}
+
 static void
 test_open_close_rw( fd_svm_mini_t * mini,
                     ulong           bank_idx ) {
@@ -588,6 +611,10 @@ main( int     argc,
   root_idx  = fd_svm_mini_reset( mini, params );
   child_idx = fd_svm_mini_attach_child( mini, root_idx, 11UL );
   test_open_close_rw( mini, child_idx );
+
+  root_idx  = fd_svm_mini_reset( mini, params );
+  child_idx = fd_svm_mini_attach_child( mini, root_idx, 11UL );
+  test_lazy_no_copy( mini, child_idx );
 
   root_idx = fd_svm_mini_reset( mini, params );
   test_fork_isolation( mini, root_idx );
