@@ -232,7 +232,7 @@
                 "sched_full":         { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "The scheduler was full" },
                 "reassembly_empty":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "The reassembly queue was empty", "deprecated": true },
                 "leader_freeze_wait": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Waiting for PoH to end our leader block" },
-                "bank_full":          { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "The bank pool was full" },
+                "bank_full":          { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "No bank could be started: the bank pool was full, or down to its last bank while accdb was behind on rooting" },
                 "lane_wait":          { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "A block's first FEC set waited for a staging lane" }
             }
         },

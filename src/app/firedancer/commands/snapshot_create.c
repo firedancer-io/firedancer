@@ -59,6 +59,9 @@ snapshot_create_cmd_fn( args_t *   args,
       FD_LOG_ERR(( "snapshot creation is not supported by the running Firedancer configuration" ));
     } else if( FD_LIKELY( result==FD_SNAPSHOT_CREATE_RESULT_BUSY && !args->snapshot_create.slot ) ) {
       FD_LOG_NOTICE(( "snapshot creation already in progress, attaching ..." ));
+    } else if( FD_UNLIKELY( result==FD_SNAPSHOT_CREATE_RESULT_NOT_READY ) ) {
+      FD_LOG_ERR(( "not ready to create a snapshot: the validator is still starting, or cleaning up "
+                   "after the last snapshot (see its log). try again later" ));
     } else {
       FD_LOG_ERR(( "failed to request snapshot creation (%lu)", result ));
     }

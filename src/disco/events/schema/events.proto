@@ -4458,7 +4458,7 @@ message MetricsReplayFecPollSkipped {
   uint64 reassembly_empty = 2 [deprecated = true];
   // Waiting for PoH to end our leader block
   uint64 leader_freeze_wait = 3;
-  // The bank pool was full
+  // No bank could be started: the bank pool was full, or down to its last bank while accdb was behind on rooting
   uint64 bank_full = 4;
   // A block's first FEC set waited for a staging lane
   uint64 lane_wait = 5;
@@ -11506,7 +11506,7 @@ message MetricsAccdb {
   uint64 tlb_shootdown = 23;
   // counter: cumulative since tile start, query deltas. Local timer interrupts (LOC) on the tile's dedicated CPU, 0 unless it is the only live tile pinned there
   uint64 timer_irq = 24;
-  // Account versions in the index; every unrooted fork version counts
+  // Account versions in the index; every unrooted fork version and every version kept for a snapshot counts
   uint64 account_used = 25;
   // Account versions the index can hold
   uint64 account_capacity = 26;

@@ -523,9 +523,13 @@ telemetry = true
     incremental_snapshot_interval_blocks = 200
 
     # Maximum number of changed-account pubkeys retained between full
-    # snapshots for incremental snapshot creation.  Each entry uses 36
+    # snapshots for incremental snapshot creation.  Each entry uses 40
     # bytes, plus the hash-chain index.  If this fills, incremental
-    # production pauses until the next full snapshot resets it.
+    # production pauses until the next full snapshot resets it.  Also
+    # limits how many old account versions are kept while a snapshot is
+    # created: at the limit, rooting waits for the snapshot to finish.
+    # Must be nonzero if snapshot production is enabled, even with
+    # incremental snapshots disabled.
     max_incremental_snapshot_accounts = 20_000_000
 
     # At startup we must choose which full/incremental snapshots to use

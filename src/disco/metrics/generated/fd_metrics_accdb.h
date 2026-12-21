@@ -103,7 +103,7 @@ enum {
 
 #define FD_METRICS_GAUGE_ACCDB_ACCOUNT_USED_NAME "accdb_account_used"
 #define FD_METRICS_GAUGE_ACCDB_ACCOUNT_USED_TYPE (FD_METRICS_TYPE_GAUGE)
-#define FD_METRICS_GAUGE_ACCDB_ACCOUNT_USED_DESC "Account versions in the index; every unrooted fork version counts"
+#define FD_METRICS_GAUGE_ACCDB_ACCOUNT_USED_DESC "Account versions in the index; every unrooted fork version and every version kept for a snapshot counts"
 #define FD_METRICS_GAUGE_ACCDB_ACCOUNT_USED_CVT  (FD_METRICS_CONVERTER_NONE)
 
 #define FD_METRICS_GAUGE_ACCDB_ACCOUNT_CAPACITY_NAME "accdb_account_capacity"

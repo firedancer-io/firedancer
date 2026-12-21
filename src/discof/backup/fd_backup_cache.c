@@ -68,8 +68,8 @@ cache_line( fd_backup_cache_t * backup,
    Filter out acc_idx that:
    - are not rooted (generation too new)
    - have been freed since then (not visible in map) -- these are
-     guaranteed to have not been rooted, since rooted acc_idx are stable
-     while compaction and advance_root is disabled */
+     guaranteed to not be held by the snapshot, since accdb keeps those
+     linked until it is done (fd_accdb.c "Snapshot keep") */
 
 #define SET_NAME found_set
 #define SET_MAX  FD_BACKUP_CACHE_PARA

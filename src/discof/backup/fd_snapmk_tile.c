@@ -4,7 +4,7 @@
    for downstream snapzp tiles (load balanced).
 
    snapmk sends READ on snapmk_out to start the disk pass.  The
-   snaprd tile then reads all accdb partitions into a
+   snaprd tile then reads the partitions accdb captured into a
    ring buffer (mcache/dcache).  snaprd is a separate worker thread
    because otherwise, snapmk would be blocked on synchronous I/O and
    waste time copying data.
@@ -175,7 +175,20 @@ struct fd_snapmk {
   ulong zp_ack_pending;   /* compressors yet to acknowledge FLUSH, DONE or FAIL */
 
   fd_banks_t *    banks;
-  fd_bank_t *     bank;
+  fd_bank_t *     bank;     /* snapshot bank, NULL once released to replay */
+  uint            root_gen; /* accdb generation of the snapshot root */
+
+  /* Bank fields needed after the bank is released */
+  struct {
+    ulong     slot;
+    ulong     epoch;
+    ulong     block_height;
+    ulong     capitalization;
+    ulong     transaction_count;
+    fd_hash_t bank_hash;
+    fd_hash_t block_id;
+    uchar     lthash[ sizeof(((fd_bank_t *)0)->f.lthash.bytes) ];
+  } snap;
   fd_pubkey_t     leader; /* slot leader of bank */
   fd_txncache_t * txncache;
   fd_ssmanifest_writer_t manifest_writer[1];
@@ -258,6 +271,10 @@ struct fd_snapmk {
 
   fd_sleep_t * accdb_sleep;
   ulong        accdb_tile_id;
+
+  /* full snapshot disk capture handshake (ACCDB_CACHE_FINISH) */
+  uint                            capture_step;
+  fd_accdb_shmem_writer_barrier_t capture_barrier[1];
 
   /* output buffer */
   ZSTD_CCtx *    zst;
@@ -759,7 +776,6 @@ snapmk_status_cache( fd_snapmk_t * ctx ) {
       zip_append( ctx, zero, pad );
     }
     zip_end_frame( ctx );
-    ctx->state = SNAPMK_STATE_EOF_MARKER;
     return 0;
   }
   ctx->raw_buf.size    += chunk_sz;
@@ -894,14 +910,14 @@ snapmk_done_rename( fd_snapmk_t * ctx ) {
 
   if( FD_UNLIKELY( ctx->incremental ) ) {
     inode->full_slot = ctx->base_slot;
-    inode->incr_slot = ctx->bank->f.slot;
-    ctx->metrics.last_snapshot_slot_finished_incremental = ctx->bank->f.slot;
+    inode->incr_slot = ctx->snap.slot;
+    ctx->metrics.last_snapshot_slot_finished_incremental = ctx->snap.slot;
     ctx->metrics.snapshots_finished[ FD_METRICS_ENUM_SNAP_TYPE_V_INCREMENTAL_IDX ]++;
   } else {
-    inode->full_slot = ctx->bank->f.slot;
+    inode->full_slot = ctx->snap.slot;
     inode->incr_slot = ULONG_MAX;
-    ctx->base_slot   = ctx->bank->f.slot;
-    ctx->metrics.last_snapshot_slot_finished_full = ctx->bank->f.slot;
+    ctx->base_slot   = ctx->snap.slot;
+    ctx->metrics.last_snapshot_slot_finished_full = ctx->snap.slot;
     ctx->metrics.snapshots_finished[ FD_METRICS_ENUM_SNAP_TYPE_V_FULL_IDX ]++;
   }
 
@@ -1035,7 +1051,7 @@ broadcast( fd_snapmk_t *       ctx,
       frag->slot     = ctx->bank->f.slot;
       frag->slot_lo  = ctx->incremental ? ctx->base_slot+1UL : 0UL;
       frag->snap_idx = ctx->snap_idx;
-      frag->fork_id  = ctx->bank->accdb_fork_id.val;
+      frag->root_gen = ctx->root_gen;
       ctx->zp_ready &= ~bit;
     } else {
       ctx->zp_ack_pending |= bit;
@@ -1262,8 +1278,6 @@ snapmk_manifest_chunk( fd_snapmk_t * ctx ) {
     ctx->raw_buf.size += ctx->manifest_pad;
   }
   zip_flush( ctx, ZSTD_e_end );
-  zip_align( ctx );
-  ctx->accounts_start_time = fd_log_wallclock();
   return 0;
 }
 
@@ -1373,7 +1387,8 @@ snapmk_msg_publish( fd_snapmk_t *       ctx,
   case FD_SNAPMK_MSG_FOUND:   sz = sizeof(fd_snapmk_msg_found_t);   break;
   case FD_SNAPMK_MSG_CTRL_READ:
   case FD_SNAPMK_MSG_CTRL_ERROR:
-  case FD_SNAPMK_MSG_CTRL_FAIL: sz = 0UL; break;
+  case FD_SNAPMK_MSG_CTRL_FAIL:
+  case FD_SNAPMK_MSG_RELEASED: sz = 0UL; break;
   default:
     FD_LOG_CRIT(( "invalid msg_type %lu", msg_type ));
   }
@@ -1479,12 +1494,12 @@ snapshot_event_init( fd_snapmk_t const *          ctx,
                      fd_event_snapshot_created_t * ev ) {
   *ev = (fd_event_snapshot_created_t) {
     .result            = result,
-    .slot              = ctx->bank->f.slot,
+    .slot              = ctx->snap.slot,
     .base_slot         = ctx->incremental ? ctx->base_slot : 0UL,
-    .epoch             = ctx->bank->f.epoch,
-    .block_height      = ctx->bank->f.block_height,
-    .capitalization    = ctx->bank->f.capitalization,
-    .transaction_count = ctx->bank->f.parent_txn_count + ctx->bank->f.txn_count,
+    .epoch             = ctx->snap.epoch,
+    .block_height      = ctx->snap.block_height,
+    .capitalization    = ctx->snap.capitalization,
+    .transaction_count = ctx->snap.transaction_count,
     .start_time          = (ulong)ctx->start_time,
     .accounts_start_time = (ulong)ctx->accounts_start_time,
     .end_time            = (ulong)ctx->end_time
@@ -1494,13 +1509,39 @@ snapshot_event_init( fd_snapmk_t const *          ctx,
     fd_memcpy( ev->filename, ctx->final_name, ev->filename_len );
   }
   fd_memcpy( ev->hash,                 ctx->snap_hash,             sizeof(ev->hash)                 );
-  fd_memcpy( ev->bank_hash,            ctx->bank->f.bank_hash.uc, sizeof(ev->bank_hash)            );
-  fd_memcpy( ev->block_id,             ctx->bank->f.block_id.uc,  sizeof(ev->block_id)             );
-  fd_memcpy( ev->bank_accounts_lthash, ctx->bank->f.lthash.bytes, sizeof(ev->bank_accounts_lthash) );
+  fd_memcpy( ev->bank_hash,            ctx->snap.bank_hash.uc, sizeof(ev->bank_hash)            );
+  fd_memcpy( ev->block_id,             ctx->snap.block_id.uc,  sizeof(ev->block_id)             );
+  fd_memcpy( ev->bank_accounts_lthash, ctx->snap.lthash,       sizeof(ev->bank_accounts_lthash) );
   ev->bank_accounts_lthash_len = sizeof(ev->bank_accounts_lthash);
   ZSTD_compressionParameters zstd_params = ZSTD_getCParams( FD_BACKUP_ZSTD_LEVEL, ZSTD_CONTENTSIZE_UNKNOWN, 0UL );
   ev->zstd_window_size = 1UL << zstd_params.windowLog;
   ev->zstd_strategy    = snapshot_zstd_strategy( zstd_params.strategy );
+}
+
+/* snapmk_bank_release hands the snapshot bank back to replay
+   (FD_SNAPMK_MSG_RELEASED), which drops its reference and resumes
+   rooting.  The bank must not be used afterwards. */
+
+static void
+snapmk_bank_release( fd_snapmk_t *       ctx,
+                     fd_stem_context_t * stem ) {
+  FD_TEST( ctx->bank );
+  snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_RELEASED );
+  ctx->bank = NULL;
+}
+
+/* snapmk_status_cache_done moves on to the accounts once the status
+   cache is written.  Accounts are read by snapshot generation, which
+   accdb keeps while rooting moves on (fd_accdb.c "Snapshot keep"), so
+   replay gets its bank back here. */
+
+static void
+snapmk_status_cache_done( fd_snapmk_t *       ctx,
+                          fd_stem_context_t * stem ) {
+  zip_align( ctx );
+  ctx->accounts_start_time = fd_log_wallclock();
+  snapmk_bank_release( ctx, stem );
+  ctx->state = ctx->incremental ? SNAPMK_STATE_ACCDB_DELTA : SNAPMK_STATE_ACCDB_CACHE;
 }
 
 /* after_credit runs every run loop iteration, provided that all out
@@ -1544,7 +1585,10 @@ after_credit( fd_snapmk_t *       ctx,
   case SNAPMK_STATE_MANIFEST:
     *charge_busy = 1;
     if( FD_UNLIKELY( !snapmk_manifest_chunk( ctx ) ) ) {
-      ctx->state = ctx->incremental ? SNAPMK_STATE_ACCDB_DELTA : SNAPMK_STATE_ACCDB_CACHE;
+      /* The status cache goes before the accounts (any TAR order
+         loads), so the bank and the txncache root are released early */
+      snapmk_status_cache_prepare( ctx );
+      ctx->state = SNAPMK_STATE_STATUS_CACHE;
     }
     break;
   case SNAPMK_STATE_ACCDB_CACHE:
@@ -1562,12 +1606,30 @@ after_credit( fd_snapmk_t *       ctx,
     if( broadcast( ctx, stem, FD_BACKUP_ORIG_FLUSH, charge_busy ) ) ctx->state = SNAPMK_STATE_ACCDB_CACHE_FINISH;
     break;
   case SNAPMK_STATE_ACCDB_CACHE_FINISH:
+    /* done snapshotting accdb cache; have accdb capture the partitions
+       to read, then instruct snaprd tile to read them */
     *charge_busy = 1;
-    clean_overruns( ctx );
-    /* done snapshotting accdb cache;
-       now instruct snaprd tile to start reading accdb disk data */
-    ctx->state = SNAPMK_STATE_ACCDB_DISK;
-    snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_CTRL_READ );
+    switch( ctx->capture_step ) {
+    case 0U:
+      clean_overruns( ctx );
+      fd_accdb_shmem_writer_barrier_capture( ctx->accdb_shmem, ctx->capture_barrier );
+      ctx->capture_step = 1U;
+      break;
+    case 1U:
+      /* Lines evicted during the cache pass may still be on their way
+         to disk (not yet reserved): wait, or the capture misses them */
+      if( fd_accdb_shmem_writer_barrier_poll( ctx->accdb_shmem, ctx->capture_barrier ) ) break;
+      fd_accdb_snapshot_sync_advance( ctx->accdb_snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_CAPTURE );
+      if( FD_UNLIKELY( ctx->accdb_sleep ) ) fd_sleep_ring( ctx->accdb_sleep, ctx->accdb_tile_id );
+      ctx->capture_step = 2U;
+      break;
+    default:
+      if( fd_accdb_snapshot_sync_state( ctx->accdb_snapshot_sync )!=FD_ACCDB_SNAPSHOT_SYNC_RUNNING ) break;
+      ctx->capture_step = 0U;
+      ctx->state = SNAPMK_STATE_ACCDB_DISK;
+      snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_CTRL_READ );
+      break;
+    }
     break;
   case SNAPMK_STATE_ACCDB_DISK:
     /* driven by returnable_frag */
@@ -1581,18 +1643,15 @@ after_credit( fd_snapmk_t *       ctx,
     break;
   case SNAPMK_STATE_ACCDB_DISK_FINISH:
   case SNAPMK_STATE_ACCDB_DELTA_FINISH: {
-    /* accounts done, snapzp workers idle; now process status cache */
+    /* accounts done, snapzp workers idle; now the EOF marker */
     if( FD_UNLIKELY( !snapmk_seek( ctx, FD_IO_SEEK_TYPE_END, &ctx->pool_sz[ ctx->snap_idx ] ) ) ) break;
-    snapmk_status_cache_prepare( ctx );
-    ctx->state = SNAPMK_STATE_STATUS_CACHE;
+    ctx->state = SNAPMK_STATE_EOF_MARKER;
     break;
   }
   case SNAPMK_STATE_STATUS_CACHE:
     /* process status cache piece wise */
     *charge_busy = 1;
-    if( FD_UNLIKELY( !snapmk_status_cache( ctx ) ) ) {
-      ctx->state = SNAPMK_STATE_EOF_MARKER;
-    }
+    if( FD_UNLIKELY( !snapmk_status_cache( ctx ) ) ) snapmk_status_cache_done( ctx, stem );
     break;
   case SNAPMK_STATE_EOF_MARKER:
     /* all data written to snapshot, file not yet structurally clean;
@@ -1606,12 +1665,12 @@ after_credit( fd_snapmk_t *       ctx,
     break;
   case SNAPMK_STATE_DONE: {
     /* snapshot file complete; now broadcast "done" signal to all worker
-       tiles, and notify accdb/replay to resume */
+       tiles, and let accdb free what it kept for it */
     if( broadcast( ctx, stem, FD_BACKUP_ORIG_DONE, charge_busy ) ) {
       snapshot_sync_transition( ctx, FD_ACCDB_SNAPSHOT_SYNC_RUNNING, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
       fd_snapmk_msg_created_t * msg = &snapmk_msg_alloc( ctx )->created;
       *msg = (fd_snapmk_msg_created_t) {
-        .slot      = ctx->bank->f.slot,
+        .slot      = ctx->snap.slot,
         .base_slot = ctx->incremental ? ctx->base_slot : ULONG_MAX,
         .sz        = ctx->final_sz,
         .pool_idx  = ctx->snap_idx
@@ -1672,7 +1731,7 @@ after_credit( fd_snapmk_t *       ctx,
       if( err==FD_BACKUP_ERR_MISSING_BASE )          reason = "missing full snapshot";
       if( err==FD_BACKUP_ERR_WRITE_FAILED && ctx->snap_idx==UINT_MAX ) reason = "no usable snapshot file";
       FD_LOG_WARNING(( "dropped %s snapshot at slot %lu, %s: %s",
-                       ctx->incremental ? "incremental" : "full", ctx->bank->f.slot, ctx->snap_dir, reason ));
+                       ctx->incremental ? "incremental" : "full", ctx->snap.slot, ctx->snap_dir, reason ));
     }
     ctx->end_time = fd_log_wallclock();
     ulong type = ctx->incremental ? FD_METRICS_ENUM_SNAP_TYPE_V_INCREMENTAL_IDX : FD_METRICS_ENUM_SNAP_TYPE_V_FULL_IDX;
@@ -1680,18 +1739,20 @@ after_credit( fd_snapmk_t *       ctx,
     fd_event_snapshot_created_t ev[1];
     snapshot_event_init( ctx, snapmk_fail_result( err ), ev );
     snapmk_msg_alloc( ctx )->failed = (fd_snapmk_msg_failed_t) {
-      .slot      = ctx->bank->f.slot,
+      .slot      = ctx->snap.slot,
       .base_slot = ctx->base_slot,
       .err       = err
     };
     snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_FAILED );
     fd_event_report_snapshot_created( ev );
-    ctx->snap_idx   = UINT_MAX;
-    ctx->error      = FD_BACKUP_SUCCESS;
-    ctx->reset_sent = 0;
-    ctx->state      = SNAPMK_STATE_SLEEP;
-    *charge_busy    = 1;
-    *poll_in        = 0;
+    ctx->bank         = NULL;
+    ctx->snap_idx     = UINT_MAX;
+    ctx->error        = FD_BACKUP_SUCCESS;
+    ctx->reset_sent   = 0;
+    ctx->capture_step = 0U;
+    ctx->state        = SNAPMK_STATE_SLEEP;
+    *charge_busy      = 1;
+    *poll_in          = 0;
     break;
   }
   case SNAPMK_STATE_STARTUP: /* wait for startup */
@@ -1815,7 +1876,16 @@ snap_start( fd_snapmk_t *                  ctx,
 
   fd_bank_t * bank = fd_banks_bank_query( ctx->banks, msg->bank_idx );
   FD_TEST( bank );
-  ctx->bank = bank;
+  ctx->bank                   = bank;
+  ctx->snap.slot              = bank->f.slot;
+  ctx->snap.epoch             = bank->f.epoch;
+  ctx->snap.block_height      = bank->f.block_height;
+  ctx->snap.capitalization    = bank->f.capitalization;
+  ctx->snap.transaction_count = bank->f.parent_txn_count + bank->f.txn_count;
+  ctx->snap.bank_hash         = bank->f.bank_hash;
+  ctx->snap.block_id          = bank->f.block_id;
+  FD_STATIC_ASSERT( sizeof(ctx->snap.lthash)==sizeof(bank->f.lthash.bytes), lthash );
+  fd_memcpy( ctx->snap.lthash, bank->f.lthash.bytes, sizeof(ctx->snap.lthash) );
 
   int incremental = msg->slot!=msg->base_slot;
   if( FD_UNLIKELY( incremental ) ) {
@@ -1837,6 +1907,7 @@ snap_start( fd_snapmk_t *                  ctx,
     return 0; /* not ready */
   }
   ulong root_generation = __atomic_load_n( &ctx->accdb_shfork[ root_fork_id.val ].generation, __ATOMIC_ACQUIRE );
+  ctx->root_gen = (uint)root_generation;
 
   if( FD_UNLIKELY( !snap_pool_refresh( ctx, stem, ctx->snap_max ) ) ) return 0;
 
@@ -1866,7 +1937,7 @@ snap_start( fd_snapmk_t *                  ctx,
     return -1;
   }
 
-  /* wait for accdb to disable compaction */
+  /* wait for accdb to start keeping what the snapshot holds */
   ulong sync_req = incremental ? FD_ACCDB_SNAPSHOT_SYNC_START_INCR
                                : FD_ACCDB_SNAPSHOT_SYNC_START_FULL;
   ulong sync_ack = snapshot_sync_request( ctx, FD_ACCDB_SNAPSHOT_SYNC_IDLE, sync_req );
@@ -1880,6 +1951,8 @@ snap_start( fd_snapmk_t *                  ctx,
   if( FD_UNLIKELY( sync_ack!=FD_ACCDB_SNAPSHOT_SYNC_RUNNING ) ) {
     FD_LOG_CRIT(( "unexpected accdb snapshot sync state %lu", sync_ack ));
   }
+  FD_CHECK_CRIT( __atomic_load_n( &ctx->accdb_shmem->snap_gen, __ATOMIC_ACQUIRE )==ctx->root_gen,
+                 "accdb keeps a different snapshot generation" );
 
   atomic_store_explicit( ctx->file_off_p, 0UL, memory_order_relaxed );
   ctx->snap_idx = snap_idx;
@@ -1933,7 +2006,7 @@ snap_start( fd_snapmk_t *                  ctx,
   };
 
   ctx->delta.ele_cnt   = 0UL;
-  ctx->delta.ele_total = incremental ? __atomic_load_n( &ctx->accdb_shmem->delta.head, __ATOMIC_ACQUIRE ) : 0UL;
+  ctx->delta.ele_total = incremental ? __atomic_load_n( &ctx->accdb_shmem->incr_ele_total, __ATOMIC_ACQUIRE ) : 0UL;
 
   if( FD_LIKELY( !incremental ) ) visited_set_null( ctx->visited_set );
 
@@ -1975,12 +2048,19 @@ snaprd_frag( fd_snapmk_t *       ctx,
              ulong               tspub ) {
   ulong frag_sz = tspub;
   FD_CHECK_CRIT( ctx->state==SNAPMK_STATE_ACCDB_DISK, "lifecycle bug" );
-  FD_CHECK_CRIT( fd_frag_meta_ctl_orig( ctl )==FD_BACKUP_ORIG_DISK_FRAG, "unexpected snaprd frag orig" );
-  FD_CHECK_CRIT( frag_sz<=FD_BACKUP_RD_MTU && frag_sz<UINT_MAX, "invalid snaprd frag data size" );
-  FD_CHECK_CRIT( frag_sz || fd_frag_meta_ctl_eom( ctl ), "empty snaprd frag" );
-
   fd_snapmk_accparse_t * parse = ctx->accparse;
   ctx->rd_seq = seq;
+
+  if( FD_UNLIKELY( fd_frag_meta_ctl_orig( ctl )==FD_BACKUP_ORIG_DISK_END ) ) {
+    FD_CHECK_CRIT( !parse->input_active, "snaprd stream ended mid-frag" );
+    ctx->disk_out_idx = -1;
+    ctx->rd_seq = fd_seq_inc( seq, 1UL );
+    broadcast_prepare( ctx );
+    ctx->state = SNAPMK_STATE_ACCDB_DISK_FLUSH;
+    return 0;
+  }
+  FD_CHECK_CRIT( fd_frag_meta_ctl_orig( ctl )==FD_BACKUP_ORIG_DISK_FRAG, "unexpected snaprd frag orig" );
+  FD_CHECK_CRIT( frag_sz && frag_sz<=FD_BACKUP_RD_MTU, "invalid snaprd frag data size" );
   if( FD_LIKELY( !parse->input_active ) ) {
     uchar const * data = fd_chunk_to_laddr_const( ctx->rd_in_mem, chunk );
     parse->data            = data;
@@ -2046,17 +2126,17 @@ snaprd_frag( fd_snapmk_t *       ctx,
           be drained before this frag is released (publish_batch above
           returns 0 only once the prestage is empty). */
       FD_CHECK_ERR( !parse->ps_cnt, "prestaged batch outlived its frag" );
+      /* Last frag of a partition: every record in it has been resolved,
+         so compaction may move it (fd_accdb.c "Snapshot keep").
+         Records do not cross partitions. */
       if( FD_UNLIKELY( fd_frag_meta_ctl_eom( ctl ) ) ) {
         if( FD_UNLIKELY( parse->meta_sz || parse->acc_active || parse->pub_pending ) ) {
-          FD_LOG_CRIT(( "snaprd stream ended mid-account record at accdb offset %lu "
+          FD_LOG_CRIT(( "snaprd partition ended mid-account record at accdb offset %lu "
                         "(meta_sz=%u acc_active=%i acc_off=%u acc_sz=%u pub_pending=%i)",
                         parse->src_off, parse->meta_sz, parse->acc_active,
                         parse->acc_off, parse->acc_sz, parse->pub_pending ));
         }
-        ctx->disk_out_idx = -1;
-        ctx->rd_seq = fd_seq_inc( seq, 1UL );
-        broadcast_prepare( ctx );
-        ctx->state = SNAPMK_STATE_ACCDB_DISK_FLUSH;
+        fd_accdb_shmem_snap_scanned( ctx->accdb_shmem, sig/fd_accdb_shmem_partition_sz( ctx->accdb_shmem ) );
       }
       return 0;
     }

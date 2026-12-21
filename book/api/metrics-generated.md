@@ -1257,7 +1257,7 @@
 | <span class="metrics-name">replay_&#8203;chain_&#8203;txn_&#8203;height</span> | gauge | Transactions from genesis through the last replayed block, 0 if none; drops on a fork switch |
 | <span class="metrics-name">replay_&#8203;fec_&#8203;poll_&#8203;skipped</span><br/>{fec_&#8203;poll_&#8203;skip_&#8203;reason="<span class="metrics-enum">sched_&#8203;full</span>"} | counter | Replay loop iterations that processed no FEC set, by reason (The scheduler was full) |
 | <span class="metrics-name">replay_&#8203;fec_&#8203;poll_&#8203;skipped</span><br/>{fec_&#8203;poll_&#8203;skip_&#8203;reason="<span class="metrics-enum">leader_&#8203;freeze_&#8203;wait</span>"} | counter | Replay loop iterations that processed no FEC set, by reason (Waiting for PoH to end our leader block) |
-| <span class="metrics-name">replay_&#8203;fec_&#8203;poll_&#8203;skipped</span><br/>{fec_&#8203;poll_&#8203;skip_&#8203;reason="<span class="metrics-enum">bank_&#8203;full</span>"} | counter | Replay loop iterations that processed no FEC set, by reason (The bank pool was full) |
+| <span class="metrics-name">replay_&#8203;fec_&#8203;poll_&#8203;skipped</span><br/>{fec_&#8203;poll_&#8203;skip_&#8203;reason="<span class="metrics-enum">bank_&#8203;full</span>"} | counter | Replay loop iterations that processed no FEC set, by reason (No bank could be started: the bank pool was full, or down to its last bank while accdb was behind on rooting) |
 | <span class="metrics-name">replay_&#8203;fec_&#8203;poll_&#8203;skipped</span><br/>{fec_&#8203;poll_&#8203;skip_&#8203;reason="<span class="metrics-enum">lane_&#8203;wait</span>"} | counter | Replay loop iterations that processed no FEC set, by reason (A block's first FEC set waited for a staging lane) |
 | <span class="metrics-name">replay_&#8203;fec_&#8203;parent_&#8203;missing_&#8203;dropped</span> | counter | FEC sets dropped because replay could not resolve the block's parent (Alpenglow), which was dropped on a dead lineage, evicted with its tracking slot reused, or rooted past |
 | <span class="metrics-name">replay_&#8203;fec_&#8203;rooted_&#8203;past_&#8203;skipped</span> | counter | Repair FEC sets of a slot at or below the published root, or of a block whose parent is below it, skipped rather than dropped: no redelivery can replay them |
@@ -1498,7 +1498,7 @@
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| <span class="metrics-name">accdb_&#8203;account_&#8203;used</span> | gauge | Account versions in the index; every unrooted fork version counts |
+| <span class="metrics-name">accdb_&#8203;account_&#8203;used</span> | gauge | Account versions in the index; every unrooted fork version and every version kept for a snapshot counts |
 | <span class="metrics-name">accdb_&#8203;account_&#8203;capacity</span> | gauge | Account versions the index can hold |
 | <span class="metrics-name">accdb_&#8203;chunk_&#8203;used</span> | gauge | Fork list chunks in use |
 | <span class="metrics-name">accdb_&#8203;chunk_&#8203;capacity</span> | gauge | Fork list chunks the pool can hold |

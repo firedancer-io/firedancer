@@ -73,14 +73,14 @@ test_shmem_new_cfg2( ulong cache_fp,
   g_fd = memfd_create( "accdb_racesan", 0 );
   if( FD_UNLIKELY( g_fd<0 ) ) FD_LOG_ERR(( "memfd_create failed" ));
 
-  ulong shmem_fp = fd_accdb_shmem_footprint( T_MAX_ACCOUNTS, T_MAX_LIVE_SLOTS, T_WRITES_PER_SLOT, T_PARTITION_CNT, cache_fp, acquire_acct_max, T_JOINER_CNT, 0UL );
+  ulong shmem_fp = fd_accdb_shmem_footprint( T_MAX_ACCOUNTS, T_MAX_LIVE_SLOTS, T_WRITES_PER_SLOT, T_PARTITION_CNT, cache_fp, acquire_acct_max, T_JOINER_CNT, T_MAX_ACCOUNTS );
   FD_TEST( shmem_fp );
   g_shmem_mem = aligned_alloc( fd_accdb_shmem_align(), shmem_fp );
   FD_TEST( g_shmem_mem );
   g_shmem = fd_accdb_shmem_join(
       fd_accdb_shmem_new( g_shmem_mem, T_MAX_ACCOUNTS, T_MAX_LIVE_SLOTS,
                           T_WRITES_PER_SLOT, T_PARTITION_CNT,
-                          partition_sz, cache_fp, acquire_acct_max, 0, 42UL, T_JOINER_CNT, 0UL ) );
+                          partition_sz, cache_fp, acquire_acct_max, 0, 42UL, T_JOINER_CNT, T_MAX_ACCOUNTS ) );
   FD_TEST( g_shmem );
   return g_shmem;
 }
@@ -3852,6 +3852,109 @@ test_walk_vs_deferred_stack( void ) {
 
 struct test_case { char const * name; void (*fn)( void ); };
 
+/* Fibers that read a closed account on a live fork and assert it is
+   missing (the keep sweep must never expose the version it frees). */
+
+static void
+fiber_acquire_missing_exec( void * _ctx ) {
+  fiber_t * f = _ctx;
+  uchar const * pks[1] = { f->acquire.pubkey };
+  int wr[1] = { (int)f->acquire.expect_lamports }; /* 0: read-only, 1: writable */
+  fd_acc_t acc[1];
+  memset( acc, 0, sizeof(acc) );
+  fd_accdb_acquire( f->accdb, f->acquire.fork_id, 1UL, pks, wr, acc );
+  FD_TEST( !acc[0].lamports );
+  acc[0].commit = 0;
+  fd_accdb_release( f->accdb, 1UL, acc );
+}
+
+static fd_racesan_async_t *
+fiber_acquire_missing( fiber_t *          f,
+                       fd_accdb_t *       accdb,
+                       fd_accdb_fork_id_t fork_id,
+                       uchar const *      pubkey,
+                       int                writable ) {
+  f->accdb                   = accdb;
+  f->acquire.fork_id         = fork_id;
+  f->acquire.expect_lamports = (ulong)!!writable;
+  memcpy( f->acquire.pubkey, pubkey, 32UL );
+  fd_racesan_async_new( f->async, f->stack, FIBER_STACK_MAX, fiber_acquire_missing_exec, f );
+  return f->async;
+}
+
+/* test_keep_sweep_vs_readers: a full snapshot keeps K's version behind
+   the tombstone that closed it.  After DONE the background sweep frees
+   the kept version, then the tombstone.  Read-only and writable
+   acquires on a live fork must see K missing throughout: parked between
+   the two unlinks, then in random weaves. */
+
+static void
+test_keep_sweep_vs_readers( void ) {
+  test_shmem_new();
+  fd_accdb_t * ctl = join_new();
+  fd_accdb_t * jb  = join_new();
+  fd_accdb_t * jr0 = join_new();
+  fd_accdb_t * jr1 = join_new();
+
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( ctl, SENTINEL );
+  uchar owner[ 32 ] = { TAG_A };
+
+  for( ulong iter=0UL; iter<64UL; iter++ ) {
+    uchar K[ 32 ]; mk_key( 91000UL+iter, K );
+    seq_write( ctl, root, K, LAMP_A, owner );
+
+    fd_accdb_snapshot_sync_advance( &g_shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_START_FULL );
+    drain_background( jb );
+    FD_TEST( fd_accdb_snapshot_sync_state( &g_shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+
+    /* Close K on r1 and root r1: K's version is kept behind the tombstone */
+    fd_accdb_fork_id_t r1     = fd_accdb_attach_child( ctl, root );
+    fd_accdb_fork_id_t f_live = fd_accdb_attach_child( ctl, r1 );
+    seq_write( ctl, r1, K, 0UL, owner );
+    fd_accdb_advance_root( ctl, r1 );
+    catch_up( jb );
+    FD_TEST( g_shmem->keep_cnt==1UL );
+
+    fd_accdb_snapshot_sync_advance( &g_shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_DONE );
+    drain_background( jb );
+    FD_TEST( fd_accdb_snapshot_sync_state( &g_shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_IDLE );
+    FD_TEST( g_shmem->keep_cnt==1UL ); /* the sweep runs from the next call */
+
+    if( !iter ) {
+      /* The sweep's first unlink is the kept version (its tombstone goes
+         after): stop right after splicing it out */
+      fd_racesan_async_t * bg = fiber_background( &g_fiber[0], jb );
+      FD_TEST( fd_racesan_async_step_until( bg, "accdb_acc_unlink:post_splice", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+
+      ulong lam = 1UL; uchar o0 = 0xFF;
+      seq_read_check( jr0, f_live, K, &lam, &o0 );
+      FD_TEST( !lam );
+
+      async_finish( bg );
+      fiber_done( &g_fiber[0] );
+    } else {
+      fd_racesan_weave_t w[1];
+      fd_racesan_weave_new( w );
+      fd_racesan_weave_add( w, fiber_background     ( &g_fiber[0], jb ) );
+      fd_racesan_weave_add( w, fiber_acquire_missing( &g_fiber[1], jr0, f_live, K, 0 ) );
+      fd_racesan_weave_add( w, fiber_acquire_missing( &g_fiber[2], jr1, f_live, K, 1 ) );
+      fd_racesan_weave_exec_rand( w, fd_ulong_hash( iter ^ g_seed_base ), STEP_MAX );
+      FD_TEST( !w->rem_cnt );
+      fd_racesan_weave_delete( w );
+      for( ulong k=0UL; k<3UL; k++ ) fiber_done( &g_fiber[ k ] );
+    }
+
+    for( ulong i=0UL; g_shmem->keep_cnt || g_shmem->done.retiring; i++ ) { FD_TEST( i<64UL ); drain_background( jb ); }
+
+    fd_accdb_advance_root( ctl, f_live );
+    catch_up( jb );
+    root = f_live;
+  }
+
+  join_delete( ctl ); join_delete( jb ); join_delete( jr0 ); join_delete( jr1 );
+  test_shmem_delete();
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -3897,6 +4000,7 @@ main( int     argc,
     TEST( test_alloc_reclaim_vs_reader ),
     TEST( test_preevict_batch ),
     TEST( test_reclaim_vs_snapshot_capture ),
+    TEST( test_keep_sweep_vs_readers ),
     TEST( test_tombstone_orphan_ebr_poison ),
     TEST( test_probe_vs_pd_commit ),
     TEST( test_pd_parent_read_vs_child_write ),

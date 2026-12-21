@@ -359,6 +359,8 @@ fd_topo_initialize( config_t * config ) {
     FD_CHECK_ERR( !config->firedancer.snapshots.incremental_snapshot_interval_blocks ||
                   config->firedancer.snapshots.max_incremental_snapshots_to_keep,
                   "[snapshots.max_incremental_snapshots_to_keep] must be nonzero when incremental snapshot production is enabled" );
+    FD_CHECK_ERR( config->firedancer.snapshots.max_incremental_snapshot_accounts,
+                  "[snapshots.max_incremental_snapshot_accounts] must be nonzero when [layout.snapzp_tile_count] is nonzero" );
   }
 
   fd_topo_t * topo = fd_topob_new( &config->topo, config->name );

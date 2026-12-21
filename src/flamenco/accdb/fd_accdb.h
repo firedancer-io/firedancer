@@ -117,10 +117,10 @@ fd_accdb_join( void * shaccdb );
    external_epoch_slots[] pointer and defers partition reclamation
    accordingly, the same way it does for in-shmem joiner_epochs[].
 
-   Only fd_accdb_read_one_nocache, fd_accdb_read_one_meta,
-   fd_accdb_read_batch_meta, fd_accdb_exists, fd_accdb_lamports,
-   fd_accdb_data_len, and fd_accdb_metrics are supported on a readonly
-   join; any other API is undefined behavior. */
+   Only fd_accdb_read_one_nocache, fd_accdb_read_one_snap,
+   fd_accdb_read_one_meta, fd_accdb_read_batch_meta, fd_accdb_exists,
+   fd_accdb_lamports, fd_accdb_data_len, and fd_accdb_metrics are
+   supported on a readonly join; any other API is undefined behavior. */
 
 fd_accdb_t *
 fd_accdb_join_readonly( void *             ljoin,
@@ -210,9 +210,9 @@ fd_accdb_snapshot_revert_whead( fd_accdb_t *                         accdb,
    Forks removed by advance_root or purge hold their pool slot until
    the accdb tile has applied the request and concurrent readers have
    drained.  If the pool is full, this call blocks until the accdb tile
-   has applied all pending requests and released retired slots (which
-   waits on concurrent readers).  It is a fatal error if the pool is
-   still full afterwards. */
+   releases a slot (which waits on concurrent readers, and for a rooted
+   fork possibly on a running snapshot, fd_accdb.c "Snapshot keep").  It
+   is a fatal error if the pool is full with no request pending. */
 
 fd_accdb_fork_id_t
 fd_accdb_attach_child( fd_accdb_t *       accdb,
@@ -231,6 +231,8 @@ fd_accdb_attach_child( fd_accdb_t *       accdb,
    by the accdb tile.  Reads on fork_id and its descendants are correct
    before that work completes.  The old root fork slot is recycled
    after the accdb tile applies the request and reader epochs drain.
+   During a snapshot the request can stay pending until the snapshot
+   ends (fd_accdb.c "Snapshot keep").
 
    IMPORTANT: The caller must guarantee that all outstanding
    acquire/release pairs on every sibling of fork_id (and their entire
@@ -536,6 +538,30 @@ fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
                            uchar *            out_owner,
                            uchar *            out_data,
                            ulong *            out_data_len );
+
+/* fd_accdb_read_one_snap is fd_accdb_read_one_nocache for snapshot
+   producers: reads the version of pubkey that a snapshot of root
+   generation snap_gen holds, even after rooting moved past it.  Only
+   valid while that snapshot runs (fd_accdb.c "Snapshot keep").
+   Read-only joins may call it. */
+
+int
+fd_accdb_read_one_snap( fd_accdb_t *  accdb,
+                        uint          snap_gen,
+                        uchar const * pubkey,
+                        ulong *       out_lamports,
+                        int *         out_executable,
+                        uchar *       out_owner,
+                        uchar *       out_data,
+                        ulong *       out_data_len );
+
+/* fd_accdb_snapshot_sweeping returns 1 while accdb still frees what the
+   last snapshot kept.  accdb starts the next snapshot only after that,
+   so a caller should not pin a snapshot bank (and so the root) until
+   this returns 0. */
+
+int
+fd_accdb_snapshot_sweeping( fd_accdb_t const * accdb );
 
 /* Reads owner (32 bytes) and data length without acquiring account data.
    Uses cache when available, otherwise reads only the owner from disk.
