@@ -5570,6 +5570,18 @@ test_finish_snapshot_load( fd_wksp_t * wksp ) {
   snapshot_done( ctx );
   FD_TEST( ctx->snapshots_loading );
 
+  ctx->snapmk.supported         = 1;
+  ctx->snapmk.scheduled_at_slot = ULONG_MAX;
+  ctx->admin_out_idx            = ctx->replay_out->idx;
+
+  ulong seq = test_stem_seqs[ ctx->admin_out_idx ];
+  admin_snap_create( ctx, test_stem, 101UL );
+  admin_snap_create( ctx, test_stem, 0UL );
+  FD_TEST( test_stem_seqs[ ctx->admin_out_idx ]==seq+2UL );
+  FD_TEST( replay_out_sig( ctx, seq     )==FD_SNAPSHOT_CREATE_RESULT_NOT_READY );
+  FD_TEST( replay_out_sig( ctx, seq+1UL )==FD_SNAPSHOT_CREATE_RESULT_NOT_READY );
+  FD_TEST( ctx->snapmk.scheduled_at_slot==ULONG_MAX && !ctx->snapmk.active );
+
   fd_bank_t * root  = fd_banks_root( ctx->banks );
   fd_bank_t * child = fd_banks_new_bank( ctx->banks, root->idx, 0L, 0 );
   child = fd_banks_clone_from_parent( ctx->banks, child->idx );
@@ -5583,6 +5595,11 @@ test_finish_snapshot_load( fd_wksp_t * wksp ) {
   FD_TEST( !ctx->snapshots_loading );
   FD_TEST( !root->f.total_effective_stake  && !root->f.total_activating_stake  && !root->f.total_deactivating_stake  );
   FD_TEST( !child->f.total_effective_stake && !child->f.total_activating_stake && !child->f.total_deactivating_stake );
+
+  seq = test_stem_seqs[ ctx->admin_out_idx ];
+  admin_snap_create( ctx, test_stem, 101UL );
+  FD_TEST( test_stem_seqs[ ctx->admin_out_idx ]==seq+1UL && replay_out_sig( ctx, seq )==FD_ADMINCTL_RESULT_SUCCESS );
+  FD_TEST( ctx->snapmk.scheduled_at_slot==101UL );
 
   FD_LOG_NOTICE(( "pass: test_finish_snapshot_load" ));
 }

@@ -4594,8 +4594,8 @@ admin_snap_create( fd_replay_tile_t *  ctx,
     return;
   }
 
-  if( FD_UNLIKELY( !ctx->is_booted ) ) {
-    FD_LOG_WARNING(( "admin requested snapshot creation, but client has not yet started" ));
+  if( FD_UNLIKELY( !ctx->is_booted || ctx->snapshots_loading ) ) {
+    FD_LOG_WARNING(( "admin requested snapshot creation before startup completed" ));
     admin_respond( ctx, stem, FD_ADMINCTL_CMD_SNAP_CREATE, FD_SNAPSHOT_CREATE_RESULT_NOT_READY );
     return;
   }
@@ -4623,12 +4623,6 @@ admin_snap_create( fd_replay_tile_t *  ctx,
 
   if( FD_UNLIKELY( ctx->snapmk.active || ctx->strmk.active ) ) {
     FD_LOG_WARNING(( "admin requested snapshot creation, but currently busy creating another snapshot. ignoring ..." ));
-    admin_respond( ctx, stem, FD_ADMINCTL_CMD_SNAP_CREATE, FD_SNAPSHOT_CREATE_RESULT_BUSY );
-    return;
-  }
-
-  if( FD_UNLIKELY( ctx->snapshots_loading ) ) {
-    FD_LOG_WARNING(( "admin requested snapshot creation, but the fast boot stream is still loading. ignoring ..." ));
     admin_respond( ctx, stem, FD_ADMINCTL_CMD_SNAP_CREATE, FD_SNAPSHOT_CREATE_RESULT_BUSY );
     return;
   }
