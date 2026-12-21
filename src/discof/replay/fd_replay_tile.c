@@ -4865,7 +4865,7 @@ returnable_frag( fd_replay_tile_t *  ctx,
         }
         case PROCESS_FEC_WAIT: {
           /* queue an eviction, then retry the frag. */
-          if( FD_UNLIKELY( evict_banks ) ) {
+          if( FD_UNLIKELY( evict_banks && strmk_caught_up( ctx, stem ) ) ) {
             ulong evictable_bank_idx = fd_banks_get_evictable_bank( ctx->banks, ctx->notified_root_bank );
             if( FD_UNLIKELY( evictable_bank_idx==ULONG_MAX ) ) {
               FD_LOG_DEBUG(( "replay has no banks to mark as prunable, it's possible that there is one bank already marked as prunable" ));

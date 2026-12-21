@@ -4247,6 +4247,38 @@ test_rotor_fec_keeps_banks_free_while_loading( fd_wksp_t * wksp ) {
   FD_LOG_NOTICE(( "pass: test_rotor_fec_keeps_banks_free_while_loading" ));
 }
 
+static void
+test_eviction_waits_for_stream( fd_wksp_t * wksp ) {
+  static fd_replay_tile_t ctx[ 1 ];
+  setup_ctx( ctx, wksp );
+  fd_hash_t parent_bid = { .ul = { 0xBEEFUL } };
+  setup_ag_root( ctx, &parent_bid );
+
+  fd_bank_t * tip = fd_banks_root( ctx->banks );
+  while( fd_banks_can_start_bank( ctx->banks ) ) {
+    tip = fd_banks_new_bank( ctx->banks, tip->idx, 0L, 0 );
+    FD_TEST( tip );
+  }
+
+  ulong fseq = 0UL;
+  *ctx->strmk_out = *ctx->slot_out;
+  ctx->strmk.fseq = &fseq;
+  test_stem_seqs[ ctx->strmk_out->idx ] = 1UL;
+
+  fd_hash_t mr  = { .ul = { 501UL } };
+  ulong     seq = test_stem_seqs[ ctx->replay_out->idx ];
+  FD_TEST( deliver_rotor_fec( ctx, 5UL, 0U, 0UL, &parent_bid, &mr, 0, 0 )==1 );
+  FD_TEST( !mock_sched_abandon_cnt && tip->state!=FD_BANK_STATE_PRUNABLE );
+  FD_TEST( test_stem_seqs[ ctx->replay_out->idx ]==seq );
+
+  fseq++;
+  FD_TEST( deliver_rotor_fec( ctx, 5UL, 0U, 0UL, &parent_bid, &mr, 0, 0 )==1 );
+  FD_TEST( mock_sched_abandon_cnt==1UL && mock_sched_abandon_idx==tip->idx );
+  FD_TEST( tip->state==FD_BANK_STATE_PRUNABLE );
+  FD_TEST( test_stem_seqs[ ctx->replay_out->idx ]==seq+1UL && replay_out_sig( ctx, seq )==REPLAY_SIG_DROP_BANK_REF );
+  FD_LOG_NOTICE(( "pass: test_eviction_waits_for_stream" ));
+}
+
 /* test_dead_block_children_drop: what replay does around a block it
    ruled dead, as observed live with a block whose footer cert failed
    verification.  mark_bank_dead publishes SLOT_DEAD; the dead bank is
@@ -5969,6 +6001,7 @@ main( int     argc,
   test_rotor_fec_redelivered_final( wksp );         fd_wksp_reset( wksp, 42U );
   test_rotor_fec_holds_at_epoch_boundary( wksp );   fd_wksp_reset( wksp, 42U );
   test_rotor_fec_keeps_banks_free_while_loading( wksp ); fd_wksp_reset( wksp, 42U );
+  test_eviction_waits_for_stream( wksp );           fd_wksp_reset( wksp, 42U );
   test_ag_set_identity_leader_slot( wksp, 1 );      fd_wksp_reset( wksp, 42U );
   test_ag_set_identity_leader_slot( wksp, 0 );      fd_wksp_reset( wksp, 42U );
   test_dead_block_children_drop( wksp );
