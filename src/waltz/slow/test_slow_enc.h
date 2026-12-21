@@ -1,11 +1,75 @@
 #ifndef HEADER_fd_src_waltz_slow_test_slow_enc_h
 #define HEADER_fd_src_waltz_slow_test_slow_enc_h
 
-/* test_slow_enc.h provides QUIC frame encoders for tests. */
+/* test_slow_enc.h provides QUIC packet and frame encoders for tests. */
 
 #include "fd_slow_frame.h"
+#include "fd_slow_pkt.h"
 
 FD_PROTOTYPES_BEGIN
+
+/* fd_slow_enc_handshake_hdr encodes an unprotected QUIC v1 Handshake
+   header into out[0..out_max).  Returns header bytes written, or 0 on
+   error. */
+
+static inline ulong
+fd_slow_enc_handshake_hdr( uchar *       out,
+                           ulong         out_max,
+                           uchar const * dcid,
+                           ulong         dcid_len,
+                           uchar const * scid,
+                           ulong         scid_len,
+                           ulong         payload_len,
+                           ulong         pktnum,
+                           uint          pn_len ) {
+  if( dcid_len > FD_SLOW_CID_SZ_MAX || scid_len > FD_SLOW_CID_SZ_MAX ) return 0UL;
+  if( (pn_len - 1U) > 3U || pktnum > FD_SLOW_PN_MAX ) return 0UL;
+  ulong len_vsz = fd_slow_varint_sz( payload_len );
+  if( !len_vsz || 7UL + dcid_len + scid_len + len_vsz + (ulong)pn_len > out_max ) return 0UL;
+
+  ulong off = 0UL;
+  out[ off ] = (uchar)( 0xc0U | (FD_SLOW_PKT_HANDSHAKE << 4) | (pn_len - 1U) );
+  off += 1UL;
+  FD_STORE( uint, out + off, fd_uint_bswap( FD_SLOW_QUIC_V1 ) );
+  off += 4UL;
+  out[ off++ ] = (uchar)dcid_len;
+  if( dcid_len ) fd_memcpy( out + off, dcid, dcid_len );
+  off += dcid_len;
+  out[ off++ ] = (uchar)scid_len;
+  if( scid_len ) fd_memcpy( out + off, scid, scid_len );
+  off += scid_len;
+  off += fd_slow_varint_enc( out + off, len_vsz, payload_len );
+  fd_slow_pn_write( out + off, pktnum, pn_len );
+  return off + (ulong)pn_len;
+}
+
+/* fd_slow_enc_1rtt_hdr encodes an unprotected QUIC v1 Short Header into
+   out[0..out_max).  Returns header bytes written, or 0 on error. */
+
+static inline ulong
+fd_slow_enc_1rtt_hdr( uchar *       out,
+                      ulong         out_max,
+                      uchar const * dcid,
+                      ulong         dcid_len,
+                      ulong         pktnum,
+                      uint          pn_len,
+                      int           key_phase,
+                      int           spin ) {
+  if( FD_UNLIKELY( dcid_len > FD_SLOW_CID_SZ_MAX ) ) return 0UL;
+  if( FD_UNLIKELY( (pn_len - 1U) > 3U ) ) return 0UL;
+  if( FD_UNLIKELY( pktnum > FD_SLOW_PN_MAX ) ) return 0UL;
+  ulong need = 1UL + dcid_len + (ulong)pn_len;
+  if( FD_UNLIKELY( out_max < need ) ) return 0UL;
+
+  /* Header Form=0, Fixed Bit=1 (0x40), Spin (0x20), Reserved=00, Key Phase (0x04), PN len */
+  out[ 0 ] = (uchar)( 0x40U
+                    | ( spin      ? 0x20U : 0U )
+                    | ( key_phase ? 0x04U : 0U )
+                    | ( (pn_len - 1U) & 3U ) );
+  if( dcid_len ) fd_memcpy( out + 1UL, dcid, dcid_len );
+  fd_slow_pn_write( out + 1UL + dcid_len, pktnum, pn_len );
+  return need;
+}
 
 /* fd_slow_enc_padding encodes pad_sz PADDING bytes into out[0..out_max).
    Returns bytes written, or 0 on insufficient space. */
