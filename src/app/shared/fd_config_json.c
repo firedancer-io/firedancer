@@ -493,10 +493,6 @@ fd_config_to_json( fd_config_t const * config,
     jw_str ( &w, "core_dump", config->development.core_dump );
     jw_bool( &w, "hard_fork_fatal", f->development.hard_fork_fatal );
     jw_bool( &w, "fixed_fec_sets",  f->development.fixed_fec_sets );
-    jw_obj_open( &w, "votor" );
-      jw_ulong( &w, "quic_client_listen_port", f->development.votor.quic_client_listen_port );
-      jw_ulong( &w, "quic_server_listen_port", f->development.votor.quic_server_listen_port );
-    jw_obj_close( &w );
     jw_obj_open( &w, "gossip" );
       jw_bool( &w, "allow_private_address", config->development.gossip.allow_private_address );
     jw_obj_close( &w );
@@ -645,6 +641,10 @@ fd_config_to_json( fd_config_t const * config,
       jw_bool ( &w, "enabled",                   config->tiles.rserve.enabled );
       jw_ulong( &w, "repair_serve_listen_port",  config->tiles.rserve.repair_serve_listen_port );
       jw_ulong( &w, "shred_storage_limit_gib",   config->tiles.rserve.shred_storage_limit_gib );
+    jw_obj_close( &w );
+    jw_obj_open( &w, "votor" );
+      jw_ulong( &w, "server_udp_port",           config->tiles.votor.server_udp_port );
+      jw_ulong( &w, "client_udp_port",           config->tiles.votor.client_udp_port );
     jw_obj_close( &w );
     jw_obj_open( &w, "replay" );
       jw_ulong( &w, "max_transaction_lookahead_buffer_size", config->tiles.replay.max_transaction_lookahead_buffer_size );

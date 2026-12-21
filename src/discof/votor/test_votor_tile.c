@@ -1140,7 +1140,7 @@ test_id_keyswitch( void ) {
   ctx.quic_client = test_quic( quic_client_scratch, sizeof(quic_client_scratch), FD_QUIC_ROLE_CLIENT, &ctx, aio );
   ctx.quic_server = test_quic( quic_server_scratch, sizeof(quic_server_scratch), FD_QUIC_ROLE_SERVER, &ctx, aio );
   ctx.src_ip_addr             = FD_IP4_ADDR( 127, 0, 0, 1 );
-  ctx.quic_client_listen_port = (ushort)9000;
+  ctx.client_udp_port = (ushort)9000;
 
   /* Votor dials only while its identity is ranked, so both identities
      are peers at their ranks. */

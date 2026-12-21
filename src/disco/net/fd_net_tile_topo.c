@@ -90,8 +90,8 @@ fd_net_rx_protos_list( fd_net_rx_proto_t          out[ FD_NET_RX_PROTO_CNT ],
     { DST_PROTO_GOSSIP,       "net_gossvf", net->gossip_listen_port,             1 },
     { DST_PROTO_REPAIR,       "net_shred",  net->repair_client_listen_port,      1 },
     { DST_PROTO_RSERVE,       "net_rserve", net->repair_serve_listen_port,       0 },
-    { DST_PROTO_VOTOR_CLIENT, "net_votor",  net->votor_quic_client_listen_port,  1 },
-    { DST_PROTO_VOTOR_SERVER, "net_votor",  net->votor_quic_server_listen_port,  1 }
+    { DST_PROTO_VOTOR_CLIENT, "net_votor",  net->votor_client_udp_port,          1 },
+    { DST_PROTO_VOTOR_SERVER, "net_votor",  net->votor_server_udp_port,          1 }
   };
   fd_memcpy( out, protos, sizeof(protos) );
 }

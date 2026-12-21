@@ -111,8 +111,8 @@ struct fd_topo_net_tile {
   ushort gossip_listen_port;
   ushort repair_client_listen_port;
   ushort repair_serve_listen_port;
-  ushort votor_quic_client_listen_port;
-  ushort votor_quic_server_listen_port;
+  ushort votor_client_udp_port;
+  ushort votor_server_udp_port;
 };
 typedef struct fd_topo_net_tile fd_topo_net_tile_t;
 
@@ -632,8 +632,8 @@ struct fd_topo_tile {
       uint   target_gid;
       uint   target_uid;
       ulong  authorized_voter_paths_cnt;
-      ushort quic_client_listen_port;
-      ushort quic_server_listen_port;
+      ushort client_udp_port;
+      ushort server_udp_port;
       uint   ip_addr;
       ulong  slot_max;
       ulong  wait_for_supermajority_at_slot;
