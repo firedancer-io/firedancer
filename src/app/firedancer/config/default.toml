@@ -1940,8 +1940,26 @@ telemetry = true
         # FEC payload spills can consume additional space.
         shred_storage_limit_gib = 50
 
+    # The votor tile runs Alpenglow consensus.
+    #
+    # For staked nodes, this tile also exchanges consensus messages with
+    # peers over the network.
+    [tiles.votor]
+        # This UDP port runs a QUIC server for receiving consensus
+        # messages.  This port number is advertised in gossip.
+        #
+        # If the node has stake, peers will connect to it to send
+        # Alpenglow messages like votes and certificates.
+        server_udp_port = 8004
+
+        # This UDP port is used for outgoing Alpenglow QUIC connections.
+        #
+        # If the node has stake, it will use this port number to connect
+        # to other peers to broadcast its votes and certificates.
+        client_udp_port = 8005
+
     # The metric tile receives metrics updates published from the rest
-    # of the tiles and serves them via. a Prometheus compatible HTTP
+    # of the tiles and serves them via a Prometheus compatible HTTP
     # endpoint.
     [tiles.metric]
         # The address to listen on.  By default, metrics are only
@@ -2195,16 +2213,6 @@ telemetry = true
     # variable-length FEC sets.  This should be left as its default
     # value of true unless attempting to replay old ledgers.
     fixed_fec_sets = true
-
-    [development.votor]
-        # The votor tile makes outgoing QUIC connections from this port
-        # to broadcast the votes it produces.  Peers see it as the
-        # source port; it is never advertised in gossip.
-        quic_client_listen_port = 8005
-
-        # Votes and certs are sent by peer validators via QUIC datagrams
-        # to this port.
-        quic_server_listen_port = 8004
 
     [development.gossip]
         # Under normal operating conditions, a validator should always

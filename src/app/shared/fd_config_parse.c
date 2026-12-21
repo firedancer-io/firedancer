@@ -91,9 +91,6 @@ fd_config_extract_podf( uchar *        pod,
   CFG_POP      ( bool,   development.hard_fork_fatal                         );
   CFG_POP      ( bool,   development.fixed_fec_sets                          );
 
-  CFG_POP      ( ushort, development.votor.quic_client_listen_port           );
-  CFG_POP      ( ushort, development.votor.quic_server_listen_port           );
-
   CFG_POP      ( bool,   development.genesis.validate_genesis_hash           );
   CFG_POP      ( ulong,  development.genesis.max_file_size_mib               );
 
@@ -249,6 +246,9 @@ fd_config_extract_pod( uchar *       pod,
   CFG_POP      ( ushort, tiles.rserve.repair_serve_listen_port            );
   CFG_POP      ( ulong,  tiles.rserve.shred_storage_limit_gib             );
 
+  CFG_POP      ( ushort, tiles.votor.server_udp_port                      );
+  CFG_POP      ( ushort, tiles.votor.client_udp_port                      );
+
   CFG_POP      ( ulong,  capture.capture_start_slot                       );
   CFG_POP      ( cstr,   capture.solcap_capture                           );
   CFG_POP      ( bool,   capture.recent_only                              );
@@ -335,6 +335,9 @@ fd_config_extract_pod( uchar *       pod,
   CFG_RENAMED( development.net.sock_send_buffer_size,    net.socket.send_buffer_size    );
 
   CFG_RENAMED( tiles.repair.repair_intake_listen_port,   tiles.repair.repair_client_listen_port );
+
+  CFG_RENAMED( development.votor.quic_server_listen_port, tiles.votor.server_udp_port );
+  CFG_RENAMED( development.votor.quic_client_listen_port, tiles.votor.client_udp_port );
 
 # undef CFG_RENAMED
 

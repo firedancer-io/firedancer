@@ -101,11 +101,6 @@ struct fd_configf {
     int fixed_fec_sets;
 
     struct {
-      ushort quic_client_listen_port;
-      ushort quic_server_listen_port;
-    } votor;
-
-    struct {
       int   validate_genesis_hash;
       ulong max_file_size_mib;
     } genesis;
@@ -475,6 +470,11 @@ struct fd_config {
       ushort repair_serve_listen_port;
       ulong  shred_storage_limit_gib;
     } rserve;
+
+    struct {
+      ushort server_udp_port;
+      ushort client_udp_port;
+    } votor;
 
     struct {
       ulong max_transaction_lookahead_buffer_size;

@@ -354,7 +354,7 @@ struct fd_votor_tile {
   fd_quic_t *        quic_server;
   fd_clock_tile_t    clock[1];
   fd_aio_t           quic_tx_aio[ 1 ];
-  ushort             quic_client_listen_port;
+  ushort             client_udp_port;
   uint               src_ip_addr;
   fd_ip4_udp_hdrs_t  hdr[ 1 ];
   ushort             net_id;
@@ -719,7 +719,7 @@ quic_client_connect( fd_votor_tile_t *      ctx,
     return;
   }
 
-  fd_quic_conn_t * conn = fd_quic_connect( ctx->quic_client, ci->ip4, ci->port, ctx->src_ip_addr, ctx->quic_client_listen_port, now );
+  fd_quic_conn_t * conn = fd_quic_connect( ctx->quic_client, ci->ip4, ci->port, ctx->src_ip_addr, ctx->client_udp_port, now );
   if( FD_UNLIKELY( !conn ) ) {
     if( FD_LIKELY( !peer->reconn_pending ) ) {
       reconn_t reconn = { .timeout = now+QUIC_CLIENT_CONN_BACKOFF_MIN_NS, .id_key = peer->id_key };
@@ -3077,16 +3077,16 @@ unprivileged_init( fd_topo_t const *      topo,
   memset( ctx->client_peer_id_keys, 0, sizeof(ctx->client_peer_id_keys) );
   memset( ctx->server_peer_id_keys, 0, sizeof(ctx->server_peer_id_keys) );
 
-  if( FD_UNLIKELY( !tile->votor.quic_client_listen_port ) )
-    FD_LOG_ERR(( "[development.votor.quic_client_listen_port] must be non-zero when alpenglow is enabled" ));
-  if( FD_UNLIKELY( tile->votor.quic_client_listen_port==tile->votor.quic_server_listen_port ) )
-    FD_LOG_ERR(( "[development.votor.quic_client_listen_port] %hu must differ from [development.votor.quic_server_listen_port]",
-                 tile->votor.quic_client_listen_port ));
+  if( FD_UNLIKELY( !tile->votor.client_udp_port ) )
+    FD_LOG_ERR(( "[tiles.votor.client_udp_port] must be non-zero when alpenglow is enabled" ));
+  if( FD_UNLIKELY( tile->votor.client_udp_port==tile->votor.server_udp_port ) )
+    FD_LOG_ERR(( "[tiles.votor.client_udp_port] %hu must differ from [tiles.votor.server_udp_port]",
+                 tile->votor.client_udp_port ));
 
-  ctx->quic_client_listen_port = tile->votor.quic_client_listen_port;
+  ctx->client_udp_port = tile->votor.client_udp_port;
   ctx->src_ip_addr             = tile->votor.ip_addr;
   ctx->net_id                  = (ushort)0;
-  fd_ip4_udp_hdr_init( ctx->hdr, FD_NET_MTU, ctx->src_ip_addr, ctx->quic_client_listen_port );
+  fd_ip4_udp_hdr_init( ctx->hdr, FD_NET_MTU, ctx->src_ip_addr, ctx->client_udp_port );
 
 
   ulong peers_seed;         FD_TEST( fd_rng_secure( &peers_seed,         sizeof(ulong) ) );

@@ -1483,8 +1483,8 @@ fd_topo_initialize( config_t * config ) {
     fd_topo_configure_tile( &topo->tiles[ i ], config );
     if( FD_UNLIKELY( !strcmp( topo->tiles[ i ].name, "gui" ) ) ) topo->tiles[ i ].gui.tile_cnt = topo->tile_cnt;
     if( FD_UNLIKELY( ( !strcmp( topo->tiles[ i ].name, "net" ) || !strcmp( topo->tiles[ i ].name, "sock" ) || !strcmp( topo->tiles[ i ].name, "mlx5" ) || !strcmp( topo->tiles[ i ].name, "iavf" ) ) ) ) {
-      topo->tiles[ i ].net.votor_quic_client_listen_port = config->firedancer.development.votor.quic_client_listen_port;
-      topo->tiles[ i ].net.votor_quic_server_listen_port = config->firedancer.development.votor.quic_server_listen_port;
+      topo->tiles[ i ].net.votor_client_udp_port = config->tiles.votor.client_udp_port;
+      topo->tiles[ i ].net.votor_server_udp_port = config->tiles.votor.server_udp_port;
     }
   }
 
@@ -1671,7 +1671,7 @@ fd_topo_configure_tile( fd_topo_tile_t * tile,
     tile->gossip.ports.tpu_quic         = config->tiles.quic.quic_transaction_listen_port;
     tile->gossip.ports.repair           = config->tiles.repair.repair_client_listen_port;
     tile->gossip.ports.rserve           = fd_ushort_if( config->tiles.rserve.enabled, config->tiles.rserve.repair_serve_listen_port, 0 );
-    tile->gossip.ports.votor            = config->firedancer.development.votor.quic_server_listen_port;
+    tile->gossip.ports.votor            = config->tiles.votor.server_udp_port;
 
     /* Peers download snapshots through the rpc port, which redirects
        to the snapshot server.  We advertise an IPv4 address, so both
@@ -1857,8 +1857,8 @@ fd_topo_configure_tile( fd_topo_tile_t * tile,
     tile->execrp.report_runtime_diffs = config->development.event.report_runtime_diffs;
 
   } else if( FD_UNLIKELY( !strcmp( tile->name, "votor" ) ) ) {
-    tile->votor.quic_client_listen_port = config->firedancer.development.votor.quic_client_listen_port;
-    tile->votor.quic_server_listen_port = config->firedancer.development.votor.quic_server_listen_port;
+    tile->votor.client_udp_port         = config->tiles.votor.client_udp_port;
+    tile->votor.server_udp_port         = config->tiles.votor.server_udp_port;
     tile->votor.ip_addr                 = config->net.ip_addr;
     tile->votor.slot_max                = config->firedancer.consensus.max_unfinalized_slots + FD_VOTOR_REWARD_SLOT_DELTA;
     fd_cstr_ncpy( tile->votor.identity_key_path, identity_key_path, sizeof(tile->votor.identity_key_path) );
