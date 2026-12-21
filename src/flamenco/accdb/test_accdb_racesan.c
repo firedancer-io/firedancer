@@ -809,6 +809,25 @@ fiber_write_exec( void * _ctx ) {
   fd_accdb_release( f->accdb, 1UL, acc );
 }
 
+/* fiber_write_lazy_exec: a lazy write that changes only lamports and
+   owner, so its data stays the shared line through the commit. */
+
+static void
+fiber_write_lazy_exec( void * _ctx ) {
+  fiber_t *     f      = _ctx;
+  uchar const * pks[1] = { f->io.pubkey };
+  int           wr [1] = { FD_ACCDB_ACQUIRE_WRITE_LAZY };
+  fd_acc_t      acc[1];
+  memset( acc, 0, sizeof(acc) );
+  fd_accdb_acquire( f->accdb, f->io.fork_id, 1UL, pks, wr, acc );
+  FD_TEST( fd_accdb_acc_data_is_shared( &acc[0] ) );
+  acc[0].lamports = f->io.lamports;
+  memset( acc[0].owner, 0, 32UL );
+  acc[0].owner[ 0 ] = f->io.owner0;
+  acc[0].commit = 1;
+  fd_accdb_release( f->accdb, 1UL, acc );
+}
+
 static fd_racesan_async_t *
 fiber_io( fiber_t *          fiber,
           void (*            exec)( void * ),
@@ -2186,6 +2205,59 @@ test_commit_vs_evict( void ) {
   FD_TEST( acc_off( m )==FD_ACCDB_OFF_DIRTY( cidx ) );
   FD_TEST( evict_line( ctl, cls, idx ) );
   FD_TEST( nocache_check( ctl, root, K, LAMP_B, TAG_B, 100UL, 0xD4 )==FD_ACCDB_READ_ONE_NOCACHE_DISK );
+
+  join_delete( ctl );
+  join_delete( jw );
+  join_delete( je );
+  test_shmem_delete();
+}
+
+/* test_lazy_commit_vs_evict: test_commit_vs_evict with a lazy write
+   that never writes its data.  A: the claim first, the commit moves,
+   copying from the held line.  B: UPDATING first, the commit updates
+   the owner in place with no copy.  Either way the data on disk is the
+   original with the new lamports and owner. */
+
+static void
+test_lazy_commit_vs_evict( void ) {
+  test_shmem_new();
+  fd_accdb_t *       ctl  = join_new();
+  fd_accdb_t *       jw   = join_new();
+  fd_accdb_t *       je   = join_new();
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( ctl, SENTINEL );
+  uchar              K    [ 32UL ]; mk_key( 9250UL, K );
+  uchar              owner[ 32UL ] = { TAG_A };
+
+  for( int updating_first=0; updating_first<2; updating_first++ ) {
+    uchar fill = updating_first ? 0xC3 : 0xA1;
+    seq_write_data( ctl, root, K, LAMP_A, owner, 100UL, fill );
+    ulong cls, idx;
+    FD_TEST( line_find( ctl, K, &cls, &idx ) );
+
+    ulong cp = fd_accdb_metrics( jw )->bytes_copied;
+    fd_racesan_async_t * w = fiber_io( &g_fiber[0], fiber_write_lazy_exec, jw, root, K, LAMP_B, TAG_B, 0UL, 0 );
+    if( updating_first ) {
+      FD_TEST( fd_racesan_async_step_until( w, "accdb_commit:pre_dirty", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+      FD_TEST( !evict_line( je, cls, idx ) );            /* held and UPDATING */
+      async_finish( w );
+      FD_TEST( fd_accdb_metrics( jw )->bytes_copied==cp );
+    } else {
+      FD_TEST( fd_racesan_async_step_until( w, "accdb_commit:pre", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+      fd_racesan_async_t * e = fiber_evict( &g_fiber[1], je, cls, idx );
+      FD_TEST( fd_racesan_async_step_until( e, "accdb_reclaim:post_claim", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+      FD_TEST( fd_racesan_async_step_until( w, "accdb_release:pre_drop", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+      async_finish( e );                                 /* still held: given back */
+      FD_TEST( !g_fiber[1].evict.evicted );
+      async_finish( w );
+      fiber_done( &g_fiber[1] );
+      FD_TEST( fd_accdb_metrics( jw )->bytes_copied==cp+100UL );
+      FD_TEST( evict_line( ctl, cls, idx ) );            /* the orphan */
+    }
+    fiber_done( &g_fiber[0] );
+
+    FD_TEST( line_find( ctl, K, &cls, &idx ) && evict_line( ctl, cls, idx ) );
+    FD_TEST( nocache_check( ctl, root, K, LAMP_B, TAG_B, 100UL, fill )==FD_ACCDB_READ_ONE_NOCACHE_DISK );
+  }
 
   join_delete( ctl );
   join_delete( jw );
@@ -3881,6 +3953,7 @@ main( int     argc,
     TEST( test_compact_vs_coldread ),
     TEST( test_hold_vs_evict ),
     TEST( test_commit_vs_evict ),
+    TEST( test_lazy_commit_vs_evict ),
     TEST( test_writeback_vs_unlink ),
     TEST( test_unbind_vs_unlink ),
     TEST( test_writeback_vs_compact ),

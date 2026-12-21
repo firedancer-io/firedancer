@@ -3474,6 +3474,168 @@ test_largest_class_reservation( void ) {
   test_teardown( accdb, fd );
 }
 
+static void
+test_lazy_write( void ) {
+  int fd;
+  fd_accdb_t * accdb = test_setup_ex( &fd, 1024UL, 64UL, 8192UL, 8192UL, 1UL<<30UL, 256UL<<20UL, 6UL, 1UL, 0UL );
+
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, SENTINEL );
+  fd_accdb_fork_id_t f1   = fd_accdb_attach_child( accdb, root );
+
+  uchar own1[ 32 ]; memset( own1, 0x11, 32UL );
+  uchar own2[ 32 ]; memset( own2, 0x22, 32UL );
+  uchar pk_big  [ 32 ]; memset( pk_big,   0xA1, 32UL );
+  uchar pk_small[ 32 ]; memset( pk_small, 0xA2, 32UL );
+  uchar pk_zero [ 32 ]; memset( pk_zero,  0xA3, 32UL );
+  uchar pk_miss [ 32 ]; memset( pk_miss,  0xA4, 32UL );
+
+  /* Seed a 10 MiB (largest cache class) account, a small account, and a 0-len account */
+  ulong big_sz = 10UL<<20;
+  uchar * big_buf = aligned_alloc( 64UL, big_sz );
+  FD_TEST( big_buf );
+  memset( big_buf, 0x5A, big_sz );
+  uchar small_buf[ 64 ]; memset( small_buf, 0x3C, sizeof(small_buf) );
+
+  accdb_write( accdb, root, pk_big,   1000UL, big_buf,   big_sz,            own1 );
+  accdb_write( accdb, root, pk_small, 500UL,  small_buf, sizeof(small_buf), own1 );
+  accdb_write( accdb, root, pk_zero,  250UL,  NULL,      0UL,               own1 );
+
+  fd_accdb_metrics_t const * m = fd_accdb_metrics( accdb );
+
+  /* 1. Lazy acquire + discard: 0 bytes copied, data aliases prior_data */
+  {
+    uchar const * pks[ 4 ] = { pk_big, pk_small, pk_zero, pk_miss };
+    int           wr [ 4 ] = { FD_ACCDB_ACQUIRE_WRITE_LAZY, FD_ACCDB_ACQUIRE_WRITE_LAZY,
+                               FD_ACCDB_ACQUIRE_WRITE_LAZY, FD_ACCDB_ACQUIRE_WRITE_LAZY };
+    fd_acc_t      accs[ 4 ];
+    ulong         before = m->bytes_copied;
+    fd_accdb_acquire( accdb, root, 4UL, pks, wr, accs );
+    FD_TEST( m->bytes_copied==before );
+    FD_TEST( fd_accdb_acc_data_is_shared( &accs[ 0 ] ) && accs[ 0 ].data==accs[ 0 ].prior_data );
+    FD_TEST( fd_accdb_acc_data_is_shared( &accs[ 1 ] ) && accs[ 1 ].data==accs[ 1 ].prior_data );
+    /* Zero-len and missing accounts start materialized on staging */
+    FD_TEST( !fd_accdb_acc_data_is_shared( &accs[ 2 ] ) && accs[ 2 ].data==accs[ 2 ]._staging_data );
+    FD_TEST( !fd_accdb_acc_data_is_shared( &accs[ 3 ] ) && accs[ 3 ].data==accs[ 3 ]._staging_data );
+    fd_accdb_release( accdb, 4UL, accs );
+    FD_TEST( m->bytes_copied==before );
+  }
+
+  /* 2. Same-fork metadata-only overwrite on 10 MiB & small accounts: 0 bytes copied */
+  {
+    uchar const * pks[ 2 ] = { pk_big, pk_small };
+    int           wr [ 2 ] = { FD_ACCDB_ACQUIRE_WRITE_LAZY, FD_ACCDB_ACQUIRE_WRITE_LAZY };
+    fd_acc_t      accs[ 2 ];
+    ulong         before = m->bytes_copied;
+    fd_accdb_acquire( accdb, root, 2UL, pks, wr, accs );
+    FD_TEST( m->bytes_copied==before );
+    accs[ 0 ].lamports = 1111UL;
+    memcpy( accs[ 0 ].owner, own2, 32UL );
+    accs[ 0 ].commit = 1;
+    accs[ 1 ].lamports = 555UL;
+    accs[ 1 ].commit = 1;
+    fd_accdb_release( accdb, 2UL, accs );
+    FD_TEST( m->bytes_copied==before );
+
+    fd_acc_t r = fd_accdb_read_one( accdb, root, pk_big );
+    FD_TEST( r.lamports==1111UL && r.data_len==big_sz && !memcmp( r.owner, own2, 32UL ) );
+    FD_TEST( r.data[ 0 ]==0x5A && r.data[ big_sz-1UL ]==0x5A );
+    fd_accdb_unread_one( accdb, &r );
+  }
+
+  /* 3. Lazy CoW materialization + discard: prior_data / cache untouched, bytes_copied == data_len */
+  {
+    uchar const * pks[ 1 ] = { pk_small };
+    int           wr [ 1 ] = { FD_ACCDB_ACQUIRE_WRITE_LAZY };
+    fd_acc_t      accs[ 1 ];
+    ulong         before = m->bytes_copied;
+    fd_accdb_acquire( accdb, root, 1UL, pks, wr, accs );
+    FD_TEST( fd_accdb_acc_data_is_shared( &accs[ 0 ] ) );
+    uchar * d = fd_accdb_acc_data_mut( &accs[ 0 ], accs[ 0 ].data_len );
+    FD_TEST( !fd_accdb_acc_data_is_shared( &accs[ 0 ] ) && d==accs[ 0 ]._staging_data && d!=accs[ 0 ].prior_data );
+    memset( d, 0xEE, sizeof(small_buf) );
+    /* Discard (commit == 0) */
+    fd_accdb_release( accdb, 1UL, accs );
+    FD_TEST( m->bytes_copied-before==sizeof(small_buf) );
+
+    fd_acc_t r = fd_accdb_read_one( accdb, root, pk_small );
+    FD_TEST( r.data_len==sizeof(small_buf) && r.data[ 0 ]==0x3C && r.data[ 63 ]==0x3C );
+    fd_accdb_unread_one( accdb, &r );
+  }
+
+  /* 4. Child-fork metadata-only commit on 10 MiB account (new version
+        copies prior_data into adopted staging line on commit) */
+  {
+    fd_accdb_fork_id_t f2 = fd_accdb_attach_child( accdb, root );
+    uchar const * pks[ 1 ] = { pk_big };
+    int           wr [ 1 ] = { FD_ACCDB_ACQUIRE_WRITE_LAZY };
+    fd_acc_t      accs[ 1 ];
+    ulong         before = m->bytes_copied;
+    fd_accdb_acquire( accdb, f2, 1UL, pks, wr, accs );
+    FD_TEST( m->bytes_copied==before && fd_accdb_acc_data_is_shared( &accs[ 0 ] ) );
+    accs[ 0 ].lamports = 1500UL;
+    accs[ 0 ].commit   = 1;
+    fd_accdb_release( accdb, 1UL, accs );
+    FD_TEST( m->bytes_copied-before==big_sz );
+
+    fd_acc_t rc = fd_accdb_read_one( accdb, f2, pk_big );
+    FD_TEST( rc.lamports==1500UL && rc.data_len==big_sz && rc.data[ 0 ]==0x5A && rc.data[ big_sz-1UL ]==0x5A );
+    fd_accdb_unread_one( accdb, &rc );
+    fd_acc_t rp = fd_accdb_read_one( accdb, root, pk_big );
+    FD_TEST( rp.lamports==1111UL && rp.data[ 0 ]==0x5A && rp.data[ big_sz-1UL ]==0x5A );
+    fd_accdb_unread_one( accdb, &rp );
+  }
+
+  /* 5. Lazy CoW materialization + commit on child fork f1 (10 MiB class adopts staging) */
+  {
+    uchar const * pks[ 1 ] = { pk_big };
+    int           wr [ 1 ] = { FD_ACCDB_ACQUIRE_WRITE_LAZY };
+    fd_acc_t      accs[ 1 ];
+    ulong         before = m->bytes_copied;
+    fd_accdb_acquire( accdb, f1, 1UL, pks, wr, accs );
+    FD_TEST( m->bytes_copied==before );
+    uchar * d = fd_accdb_acc_data_mut( &accs[ 0 ], accs[ 0 ].data_len );
+    d[ 0 ] = 0x99;
+    d[ big_sz-1UL ] = 0x88;
+    accs[ 0 ].lamports = 2222UL;
+    accs[ 0 ].commit = 1;
+    fd_accdb_release( accdb, 1UL, accs );
+    /* Copied once on CoW; largest class adopted staging with 0 extra copy on commit */
+    FD_TEST( m->bytes_copied-before==big_sz );
+
+    /* Child sees mutated data; parent root still sees original 0x5A */
+    fd_acc_t rc = fd_accdb_read_one( accdb, f1, pk_big );
+    FD_TEST( rc.lamports==2222UL && rc.data[ 0 ]==0x99 && rc.data[ 1 ]==0x5A && rc.data[ big_sz-1UL ]==0x88 );
+    fd_accdb_unread_one( accdb, &rc );
+    fd_acc_t rp = fd_accdb_read_one( accdb, root, pk_big );
+    FD_TEST( rp.lamports==1111UL && rp.data[ 0 ]==0x5A && rp.data[ big_sz-1UL ]==0x5A );
+    fd_accdb_unread_one( accdb, &rp );
+  }
+
+  /* 6. keep_len == 0 makes the data private without copying it */
+  {
+    uchar const * pks[ 1 ] = { pk_big };
+    int           wr [ 1 ] = { FD_ACCDB_ACQUIRE_WRITE_LAZY };
+    fd_acc_t      accs[ 1 ];
+    ulong         before = m->bytes_copied;
+    fd_accdb_acquire( accdb, f1, 1UL, pks, wr, accs );
+    uchar * d = fd_accdb_acc_data_mut( &accs[ 0 ], 0UL );
+    FD_TEST( !fd_accdb_acc_data_is_shared( &accs[ 0 ] ) && d==accs[ 0 ]._staging_data );
+    d[ 0 ] = 0x77;
+    accs[ 0 ].data_len = 1UL;
+    accs[ 0 ].commit   = 1;
+    fd_accdb_release( accdb, 1UL, accs );
+    /* Only 1 byte copied when moving to class-0 line on commit (no CoW copy) */
+    FD_TEST( m->bytes_copied-before==1UL );
+
+    fd_acc_t rc = fd_accdb_read_one( accdb, f1, pk_big );
+    FD_TEST( rc.data_len==1UL && rc.data[ 0 ]==0x77 );
+    fd_accdb_unread_one( accdb, &rc );
+  }
+
+  free( big_buf );
+  test_teardown( accdb, fd );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -3641,6 +3803,9 @@ main( int     argc,
 
   FD_LOG_NOTICE(( "test_read_batch_meta ..." ));
   test_read_batch_meta();
+
+  FD_LOG_NOTICE(( "test_lazy_write ..." ));
+  test_lazy_write();
 
   FD_LOG_NOTICE(( "success" ));
 
