@@ -84,8 +84,8 @@ def crashed(state, ds):  # rows a failed job never measured: a regression, not n
     st = [state["runs"].get(j, {}).get("status") for j in JOBS]
     pooled_dead = "failed" in st and all(s in ("done", "failed") for s in st)  # "*": once every job is over
     known = known_rows(state)
-    return [r for r in ROWS if r[0] not in ds and (r[2] == "*" and pooled_dead and known.get(r[0], {}).get("new") is None
-                                                   or state["runs"].get(r[2], {}).get("status") == "failed")]
+    return [r for r in ROWS if r[0] not in ds and known.get(r[0], {}).get("new") is None
+            and (pooled_dead if r[2] == "*" else state["runs"].get(r[2], {}).get("status") == "failed")]
 
 def measure(value, d, side, status):
     try: return value(d, side)
