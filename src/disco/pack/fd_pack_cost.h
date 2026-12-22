@@ -83,7 +83,8 @@ typedef struct fd_pack_builtin_prog_cost fd_pack_builtin_prog_cost_t;
    non-signers consume 32 bytes and use 300 CUs.  That's 10.6 CUs/byte
    and 9.4 CUs/byte, respectively, so in general, writable signers are
    more efficient and we want to add as many as we can, up to the
-   limits of 12 signatures and 96 accounts.
+   limit of 12 signatures.  Note that only 96 accounts fit in the
+   payload, fewer than the transaction account lock limit of 128.
 
    Finally, with any bytes that remain, we can add them to one of the
    instruction datas for 0.25 CUs/byte.
