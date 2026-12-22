@@ -565,3 +565,16 @@ https://github.com/madler/zlib
 Copyright (C) 1995-2022 Jean-loup Gailly and Mark Adler
 
 See src/third_party/zlib/LICENSE for the full license text.
+
+=======================================================================
+
+'src/third_party/mlkem-native' contains a subset of the mlkem-native
+library (tag v2.1.0), taken under its Apache-2.0 license option.
+
+https://github.com/pq-code-package/mlkem-native
+
+SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT
+
+Copyright (c) The mlkem-native project authors
+
+See src/third_party/mlkem-native/LICENSE for the full license text.
