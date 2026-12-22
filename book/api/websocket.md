@@ -637,7 +637,7 @@ Some interesting transitions are,
 | wait_for_supermajority_total_peers                                    | `number\|null`  | If the phase is at least `waiting_for_supermajority`, this is the total number of peers with an active stake |
 | wait_for_supermajority_connected_peers                                | `number\|null`  | If the phase is at least `waiting_for_supermajority`, this is the number of peers with an active stake currently active on gossip and waiting for the restart threshold |
 | catching_up_elapsed_seconds                                           | `number`        | If the phase is `catching_up`, this is the duration, in seconds, the validator has spent catching up to the current slot |
-| catching_up_first_replay_slot                                         | `number`        | If the phase is `catching_up`, this is the first slot that exited the replay pipeline after booting |
+| catching_up_first_replay_slot                                         | `number\|null`  | First slot that exited the replay pipeline after booting, or `null` until known. During fast boot this is populated while snapshots are still loading |
 
 
 The `wait_for_supermajority_*` fields will be `null` if the

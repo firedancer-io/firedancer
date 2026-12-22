@@ -11,6 +11,7 @@
 #define ZSTD_STATIC_LINKING_ONLY
 #include <zstd.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 static uint
 crc32_( uchar const * p,
@@ -269,6 +270,46 @@ test_negotiation( fd_gui_ctx_t * ctx ) {
   }
 }
 
+static void
+test_boot_progress_init( void ) {
+  char path[ 128 ];
+  FD_TEST( fd_cstr_printf_check( path, sizeof(path), NULL, "/tmp/test_gui_tile.%i", (int)getpid() ) );
+
+  fd_gui_store_desc_t descs[ FD_GUI_HIST_CNT ];
+  for( ulong i=0UL; i<FD_GUI_HIST_CNT; i++ ) {
+    descs[ i ] = (fd_gui_store_desc_t){ .name = "ts", .kind = FD_GUI_STORE_KIND_TS, .val_sz = 8UL, .base_regions = 1UL };
+  }
+  ulong store_sz = fd_gui_store_min_size( FD_GUI_HIST_CNT, descs );
+  void * db_mem = aligned_alloc( fd_gui_store_align(), fd_ulong_align_up( fd_gui_store_footprint( store_sz, FD_GUI_HIST_CNT, descs ), fd_gui_store_align() ) );
+  FD_TEST( db_mem );
+  fd_gui_store_t * db = fd_gui_store_join( fd_gui_store_new( db_mem, path, store_sz, FD_GUI_HIST_CNT, 1UL, descs ) );
+  FD_TEST( db );
+
+  fd_topo_t * topo = calloc( 1UL, sizeof(fd_topo_t) );
+  FD_TEST( topo );
+  topo->tile_cnt = 1UL;
+  strcpy( topo->tiles[ 0 ].name, "snapct" );
+
+  ulong gui_sz = fd_gui_footprint( 1UL, 16UL, 16UL );
+  void * gui_mem = aligned_alloc( fd_gui_align(), fd_ulong_align_up( gui_sz, fd_gui_align() ) );
+  FD_TEST( gui_mem );
+  uchar id_key[ 32 ] = {0};
+
+  for( int fast_boot=0; fast_boot<=1; fast_boot++ ) {
+    topo->tiles[ 0 ].snapct.fast_boot_stream = fast_boot;
+    memset( gui_mem, 0xA5, gui_sz );
+    fd_gui_t * gui = fd_gui_join( fd_gui_new( gui_mem, NULL, "test", "mainnet-beta", id_key, 0, NULL,
+                                              16UL, 16UL, 1, 0, 0, "", 0, 0UL, "", "", db, topo, NULL, 1000L ) );
+    FD_TEST( gui && gui->summary.boot_progress.fast_boot_stream_tile_cnt==(ulong)fast_boot );
+  }
+
+  free( gui_mem );
+  free( topo );
+  FD_TEST( fd_gui_store_delete( fd_gui_store_leave( db ) )==db_mem );
+  free( db_mem );
+  unlink( path );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -281,6 +322,7 @@ main( int     argc,
 
   test_assets();
   test_negotiation( ctx );
+  test_boot_progress_init();
 
   free( ctx );
 

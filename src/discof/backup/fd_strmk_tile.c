@@ -659,7 +659,12 @@ strmk_leader_fec( fd_strmk_t *               ctx,
 
   ctx->leader.buf_sz = fd_ulong_min( sz-off, FD_TXN_MTU );
   memmove( buf, buf+off, ctx->leader.buf_sz );
-  if( msg->eob ) ctx->leader.sob = 1;
+  if( msg->eob ) {
+    if( FD_UNLIKELY( ctx->leader.buf_sz || ctx->leader.txns_rem || ctx->leader.mblks_rem ) ) {
+      ctx->dropped_slot = fd_ulong_max( ctx->dropped_slot, msg->slot );
+    }
+    ctx->leader.sob = 1;
+  }
 }
 
 /**********************************************************************/

@@ -390,7 +390,7 @@ FD_UNIT_TEST( leader_fec_keys ) {
   msg->eob   = 0;
   memcpy( msg->data, batch, cut );
   frag( ctx, REPLAY_SIG_STREAM_FEC, msg, hdr_sz+cut );
-  FD_TEST( ctx->metrics.key_cnt==6UL );
+  FD_TEST( ctx->metrics.key_cnt==6UL && !ctx->dropped_slot );
 
   /* a block whose transaction does not parse */
   ulong bad_sz = sizeof(ulong)+sizeof(mblk)+4900UL;
@@ -399,16 +399,34 @@ FD_UNIT_TEST( leader_fec_keys ) {
   memcpy( msg->data, batch, sizeof(ulong)+sizeof(mblk) );
   frag( ctx, REPLAY_SIG_STREAM_FEC, msg, hdr_sz+bad_sz );
   msg->first = 0;
+  msg->eob   = 1;
   frag( ctx, REPLAY_SIG_STREAM_FEC, msg, hdr_sz+bad_sz );
-  FD_TEST( ctx->metrics.key_cnt==6UL );
+  FD_TEST( ctx->metrics.key_cnt==6UL && ctx->dropped_slot==9UL );
+
+  /* a short spliced batch (< FD_TXN_MTU) ending at eob marks the slot dropped and blocks streams below it */
+  msg->slot  = 10UL;
+  msg->first = 1;
+  msg->eob   = 0;
+  memcpy( msg->data, batch, cut );
+  frag( ctx, REPLAY_SIG_STREAM_FEC, msg, hdr_sz+cut );
+  FD_TEST( ctx->dropped_slot==9UL );
+  msg->first = 0;
+  msg->eob   = 1;
+  memset( msg->data, 0xFF, 64UL );
+  frag( ctx, REPLAY_SIG_STREAM_FEC, msg, hdr_sz+64UL );
+  FD_TEST( ctx->dropped_slot==10UL );
+  fd_replay_snap_start_t start[ 1 ] = { { .slot = 9UL } };
+  test_publish_cnt = 0UL;
+  frag( ctx, REPLAY_SIG_SNAP_START, start, sizeof(start) );
+  FD_TEST( !test_publish_cnt && !ctx->open && ctx->metrics.stream_skip_cnt==1UL );
 
   /* the next block */
-  msg->slot  = 10UL;
+  msg->slot  = 11UL;
   msg->first = 1;
   msg->eob   = 1;
   memcpy( msg->data, batch, batch_sz );
   frag( ctx, REPLAY_SIG_STREAM_FEC, msg, hdr_sz+batch_sz );
-  FD_TEST( ctx->metrics.key_cnt==10UL );
+  FD_TEST( ctx->metrics.key_cnt==12UL && ctx->dropped_slot==10UL );
   keys_env_destroy( env );
 }
 

@@ -216,6 +216,8 @@ fd_gui_new( void *                   shmem,
     gui->summary.wfs_enabled = !!strcmp( wfs_expected_bank_hash_cstr, "" );
 
     if( FD_UNLIKELY( snapshots_enabled ) ) {
+      fd_topo_tile_t const * stream = &gui->topo->tiles[ fd_topo_find_tile( gui->topo, "snapct", 0UL ) ];
+
       gui->summary.boot_progress.phase = FD_GUI_BOOT_PROGRESS_TYPE_JOINING_GOSSIP;
       gui->summary.boot_progress.joining_gossip_time_nanos = gui->next_sample_200millis;
       memset( gui->summary.boot_progress.loading_snapshot, 0, sizeof(gui->summary.boot_progress.loading_snapshot) );
@@ -225,6 +227,7 @@ fd_gui_new( void *                   shmem,
       }
       gui->summary.boot_progress.catching_up_time_nanos        = 0L;
       gui->summary.boot_progress.catching_up_first_replay_slot = ULONG_MAX;
+      gui->summary.boot_progress.fast_boot_stream_tile_cnt     = (ulong)!!stream->snapct.fast_boot_stream;
       gui->summary.boot_progress.wfs_total_stake     = 0UL;
       gui->summary.boot_progress.wfs_connected_stake = 0UL;
       gui->summary.boot_progress.wfs_total_peers     = 0UL;
@@ -1564,9 +1567,7 @@ fd_gui_sample_snapshot( fd_gui_t *             gui,
 
 static void
 fd_gui_run_boot_progress( fd_gui_t * gui, long now ) {
-  fd_topo_tile_t const * stream = &gui->topo->tiles[ fd_topo_find_tile( gui->topo, "snapct", 0UL ) ];
-  ulong stream_tile_cnt = (ulong)!!stream->snapct.fast_boot_stream;
-  gui->summary.boot_progress.fast_boot_stream_tile_cnt = stream_tile_cnt;
+  ulong stream_tile_cnt = gui->summary.boot_progress.fast_boot_stream_tile_cnt;
   fd_topo_tile_t const * snapct = &gui->topo->tiles[ fd_topo_find_tile( gui->topo, "snapct", stream_tile_cnt ) ];
   volatile ulong * snapct_metrics = fd_metrics_tile( snapct->metrics );
 
