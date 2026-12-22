@@ -262,9 +262,12 @@ is_expected_network_error( int err ) {
     err==ETIMEDOUT ||
     err==ENETRESET ||
     err==ECONNABORTED ||
+    err==ECONNREFUSED || /* ICMP port unreachable */
+    err==EACCES ||       /* ICMPv6 admin prohibited */
     err==ECONNRESET ||
     err==EPIPE ||
     err==EPERM || /* iptables */
+    err==ENOBUFS || /* net stack OOM */
     err==ENOMEM; /* net stack OOM */
 }
 
@@ -328,7 +331,7 @@ accept_conns( fd_ipecho_server_t * server ) {
 
     if( FD_UNLIKELY( -1==fd ) ) {
       if( FD_LIKELY( EAGAIN==errno ) ) break;
-      else if( FD_LIKELY( is_expected_network_error( errno ) ) ) continue;
+      else if( FD_LIKELY( is_expected_network_error( errno ) ) ) break;
       else FD_LOG_ERR(( "accept4() failed (%i-%s)", errno, strerror( errno ) ));
     }
 
