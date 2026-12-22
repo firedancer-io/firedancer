@@ -104,6 +104,7 @@ fd_quic_tls_init( fd_tls_t *        tls,
   tls = fd_tls_new( tls );
   *tls = (fd_tls_t) {
     .quic = 1,
+    .x25519_only = 1, /* fd_quic cannot split a ClientHello across packets */
     .rng  = rng,
     .sign = signer,
     .secrets_fn = fd_quic_tls_secrets,

@@ -160,6 +160,7 @@ LLVMFuzzerTestOneInput( uchar const * input,
   int   cert_verify = !!( state & (1UL<<19) );
   int   no_signer   = !!( state & (1UL<<21) );
   int   cert_empty  = !!( state & (1UL<<22) );
+  int   hrr_hybrid  = !!( state & (1UL<<23) );
 
   fd_tls_t tls[1]; fd_memcpy( tls, tls_tmpl, sizeof(fd_tls_t) );
   fd_chacha_rng_t chacha[1];
@@ -189,6 +190,7 @@ LLVMFuzzerTestOneInput( uchar const * input,
       .base        = base,
       .client_cert = (uchar)(cli_cert&1),
       .hello_retry = (uchar)(hello_retry&1),
+      .hello_retry_hybrid = (uchar)(hrr_hybrid&1),
     }};
     for( ulong b=0; b<32UL; b++ ) hs->client_pubkey[b] = fd_rng_uchar( rng );
     fd_tls_server_handshake( tls, hs, payload, payload_sz, enc_lvl );
@@ -214,6 +216,7 @@ LLVMFuzzerTestOneInput( uchar const * input,
       for( ulong b=0; b<32UL; b++ ) hs->session_id[b] = fd_rng_uchar( rng );
       hs->session_id_sz = 32;
     }
+    for( ulong b=0; b<64UL; b++ ) hs->mlkem_seed[b] = fd_rng_uchar( rng );
     fd_sha256_init( &hs->transcript );
     fd_tls_client_handshake( tls, hs, payload, payload_sz, enc_lvl );
   }

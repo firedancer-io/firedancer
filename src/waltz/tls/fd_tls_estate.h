@@ -150,6 +150,7 @@ struct fd_tls_estate_srv {
 
   uchar client_cert : 1;  /* 0: no client auth  1: client cert */
   uchar hello_retry : 1;
+  uchar hello_retry_hybrid : 1; /* HelloRetryRequest asked for X25519MLKEM768 */
 
   fd_tls_transcript_t transcript;
   uchar               client_hs_secret[32];
@@ -212,6 +213,7 @@ struct fd_tls_estate_cli {
   uchar server_hs_secret[ 32 ];
   uchar client_hs_secret[ 32 ];
   uchar master_secret   [ 32 ];
+  uchar mlkem_seed      [ 64 ]; /* ephemeral ML-KEM-768 key pair, erased after ServerHello */
 
   uchar client_cert       : 1;  /* 0=anon  1=client auth */
   uchar client_cert_empty : 1;  /* no compatible CertificateVerify scheme */
