@@ -1224,8 +1224,9 @@ fd_executor_setup_accounts_for_txn_bundle( fd_runtime_t *      runtime,
   /* The key list was resolved once up-front by
      fd_runtime_prepare_bundle_accounts.  Bind every transaction account
      to the shared pre-acquired pool. */
+  uint bpf_upgradeable = fd_txn_account_has_bpf_loader_upgradeable( txn_out->accounts.keys, txn_out->accounts.cnt );
   for( ushort i=0; i<txn_out->accounts.cnt; i++ ) {
-    txn_out->accounts.is_writable[ i ]      = (uchar)fd_runtime_account_is_writable_idx( txn_in, txn_out, i );
+    txn_out->accounts.is_writable[ i ]      = (uchar)fd_runtime_account_is_writable_idx( txn_in, txn_out, i, bpf_upgradeable );
     txn_out->accounts.account_acquired[ i ] = 0U;
     runtime->accounts.refcnt[ i ]           = 0UL;
 
@@ -1362,8 +1363,9 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
 
   /* Resolve all transaction accounts and queue them for acquisition. */
 
+  uint bpf_upgradeable = fd_txn_account_has_bpf_loader_upgradeable( txn_out->accounts.keys, txn_out->accounts.cnt );
   for( ushort i=0; i<txn_out->accounts.cnt; i++ ) {
-    txn_out->accounts.is_writable[ i ]      = (uchar)fd_runtime_account_is_writable_idx( txn_in, txn_out, i );
+    txn_out->accounts.is_writable[ i ]      = (uchar)fd_runtime_account_is_writable_idx( txn_in, txn_out, i, bpf_upgradeable );
     txn_out->accounts.account_acquired[ i ] = 0U;
     txn_out->accounts.account[ i ]          = NULL;
     runtime->accounts.refcnt[ i ]           = 0UL;

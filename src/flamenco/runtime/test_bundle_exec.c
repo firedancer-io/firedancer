@@ -1712,6 +1712,41 @@ test_v1_account_lock_limit( fd_svm_mini_t * mini ) {
   FD_TEST( fd_executor_validate_account_locks( env->bank, &env->txn_in, txn_out )==FD_RUNTIME_TXN_ERR_ACCOUNT_LOADED_TWICE );
 }
 
+/* test_invoked_program_writable: a program the txn both invokes and
+   requests as writable is demoted to readonly, unless the upgradeable
+   loader (here the last key) is also in the txn. */
+
+static void
+test_invoked_program_writable( fd_svm_mini_t * mini,
+                               int             is_bundle,
+                               int             has_loader ) {
+  setup_env( env, mini );
+  fd_pubkey_t keys[8] = {0};
+  for( ulong i=0UL; i<8UL; i++ ) keys[i].ul[0] = 0x1B1UL+i;
+  if( has_loader ) keys[7] = fd_solana_bpf_loader_upgradeable_program_id;
+
+  fd_txn_p_t     txn[1] = {0};
+  fd_txn_in_t    in [1] = {0};
+  fd_signature_t sig    = {0};
+  fd_hash_t      bh     = {0};
+  txn_instr_t    instr  = { .program_id_idx=1 };
+  ulong sz = txn_serialize_with_instrs( txn->payload, 1UL, &sig, 1UL, 0UL, 0UL, 8UL, keys, &bh, &instr, 1 );
+  FD_TEST( fd_txn_parse( txn->payload, sz, TXN( txn ), NULL ) );
+  txn->payload_sz      = (ushort)sz;
+  in->txn              = txn;
+  in->bundle.is_bundle = is_bundle;
+
+  fd_txn_out_t * out = &env->txn_out[0];
+  if( is_bundle ) FD_TEST( fd_runtime_prepare_bundle_accounts( env->runtime, env->bank, in, out, 1UL )==FD_RUNTIME_EXECUTE_SUCCESS );
+  fd_runtime_prepare_and_execute_txn( env->runtime, env->bank, in, out );
+  FD_TEST( out->accounts.is_setup );
+  FD_TEST( out->accounts.is_writable[0]==1 );
+  FD_TEST( out->accounts.is_writable[1]==has_loader );
+  out->err.is_committable = 0;
+  fd_runtime_cancel_txn( env->runtime, env->bank, in, out );
+  if( is_bundle ) fd_runtime_fini_bundle( env->runtime );
+}
+
 /* The accdb cache reserves for a limited number of accounts of the
    largest class per acquire.  Prepare rejects a bundle that needs more
    and leaves nothing acquired.  Declared accounts are counted before
@@ -1822,6 +1857,7 @@ main( int     argc,
   test_inactive_stake_update( mini );
   test_v1_account_lock_limit( mini );
   test_bundle_largest_class_limit( mini );
+  for( int i=0; i<4; i++ ) test_invoked_program_writable( mini, i&1, i>>1 );
 
   FD_LOG_NOTICE(( "pass" ));
   fd_svm_test_halt( mini );

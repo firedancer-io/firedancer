@@ -1996,8 +1996,8 @@ fd_runtime_account_is_writable_idx_flat( const ushort        idx,
 int
 fd_runtime_account_is_writable_idx( fd_txn_in_t const *  txn_in,
                                     fd_txn_out_t const * txn_out,
-                                    ushort               idx ) {
-  uint bpf_upgradeable = fd_txn_account_has_bpf_loader_upgradeable( txn_out->accounts.keys, txn_out->accounts.cnt );
+                                    ushort               idx,
+                                    uint                 bpf_upgradeable ) {
   return fd_runtime_account_is_writable_idx_flat( idx,
                                                    &txn_out->accounts.keys[idx],
                                                    TXN( txn_in->txn ),

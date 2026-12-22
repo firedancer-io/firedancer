@@ -157,14 +157,19 @@ fd_runtime_get_key_of_account_at_index( fd_txn_out_t *       txn_out,
    passed in by the transaction message. However, the account's writable
    status will be demoted if either of the two conditions are met:
    1. If the account is in the set of reserved pubkeys
-   2. If the account is the program id AND the upgradeable loader account is in
-      the set of transaction accounts. */
+   2. If the account is the program id AND the upgradeable loader account is
+      not in the set of transaction accounts (bpf_upgradeable==0). */
 /* https://github.com/anza-xyz/solana-sdk/blob/message%40v6.0.0/message/src/versions/v0/loaded.rs#L159-L171 */
 
 int
 fd_runtime_account_is_writable_idx( fd_txn_in_t const *  txn_in,
                                     fd_txn_out_t const * txn_out,
-                                    ushort               idx );
+                                    ushort               idx,
+                                    uint                 bpf_upgradeable );
+
+uint
+fd_txn_account_has_bpf_loader_upgradeable( fd_pubkey_t const * account_keys,
+                                           ulong               accounts_cnt );
 
 /* Account pre-condition filtering functions
 
