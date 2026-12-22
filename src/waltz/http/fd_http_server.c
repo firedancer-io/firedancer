@@ -573,6 +573,9 @@ is_expected_network_error( int err ) {
     err==ECONNRESET ||
     err==EPIPE ||
     err==EPERM || /* iptables */
+    err==EMFILE || /* process out of fds */
+    err==ENFILE || /* system out of fds */
+    err==ENOBUFS || /* net stack OOM */
     err==ENOMEM; /* net stack OOM */
 }
 
@@ -583,7 +586,7 @@ accept_conns( fd_http_server_t * http ) {
 
     if( FD_UNLIKELY( -1==fd ) ) {
       if( FD_LIKELY( EAGAIN==errno ) ) break;
-      else if( FD_LIKELY( is_expected_network_error( errno ) ) ) continue;
+      else if( FD_LIKELY( is_expected_network_error( errno ) ) ) break;
       else FD_LOG_ERR(( "accept failed (%i-%s)", errno, strerror( errno ) ));
     }
 
