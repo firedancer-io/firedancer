@@ -6,7 +6,15 @@
 
    The index is a chained hash map keyed by account address.  acc_map is
    an array of (chain_mask+1) chain heads, each an index into acc_pool
-   or UINT_MAX for "end of chain". */
+   or UINT_MAX for "end of chain".
+
+   With a location table (loc enabled: accdb [accounts]
+   index_cache_size_gib below max_accounts), acc_pool is only a cache
+   and loc names every rooted account.  Snapshot production then
+   identifies an account by its loc slot index instead of its acc_pool
+   index: rooting and compaction are frozen while it runs, so a slot's
+   key is fixed and its word only goes from DIRTY (the rooted version
+   is only in a cache line) to clean (its record offset). */
 
 #include "../../flamenco/accdb/fd_accdb_private.h"
 #include "../../util/fd_hash32.h"
@@ -22,11 +30,21 @@ struct fd_backup_accidx {
   ulong const * epoch;      /* accdb global epoch */
 
   uint root_generation;     /* newest generation in the snapshot */
+
+  fd_accdb_loc_t loc;       /* location table, bkt_cnt 0 if none */
 };
 
 typedef struct fd_backup_accidx fd_backup_accidx_t;
 
 FD_PROTOTYPES_BEGIN
+
+/* fd_backup_accidx_loc returns 1 if idx has a location table (accounts
+   are identified by loc slot index), 0 otherwise. */
+
+FD_FN_PURE static inline int
+fd_backup_accidx_loc( fd_backup_accidx_t const * idx ) {
+  return fd_accdb_loc_enabled( &idx->loc );
+}
 
 /* fd_backup_accidx_chain returns the acc_map chain that pubkey hashes
    to. */

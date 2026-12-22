@@ -122,6 +122,7 @@ snapshot_load_topo( config_t * config ) {
   fd_topob_wksp( topo, "accdb" );
   fd_topo_obj_t * accdb_obj = setup_topo_accdb( topo, "accdb",
       config->firedancer.accounts.max_accounts,
+      config->firedancer.accounts.index_cache_size_gib*(1UL<<30UL)/FD_ACCDB_ACCMETA_SZ,
       config->firedancer.runtime.max_live_slots,
       FD_RUNTIME_MAX_ACC_WRITES_PER_SLOT,
       8192UL,
@@ -403,7 +404,7 @@ accounts_hist( accounts_hist_t * hist,
      layout in fd_accdb_shmem_new and fd_accdb_join_readonly. */
 
   ulong max_live_slots              = shmem->max_live_slots;
-  ulong max_accounts                = shmem->max_accounts;
+  ulong max_accounts                = shmem->acc_max;
   ulong chain_cnt                   = shmem->chain_cnt;
 
   FD_SCRATCH_ALLOC_INIT( l, shmem );
