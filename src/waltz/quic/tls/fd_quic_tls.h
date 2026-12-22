@@ -33,7 +33,7 @@
 
 /* number of bytes allocated for queued handshake data
    must be a multiple of FD_QUIC_TLS_HS_DATA_ALIGN */
-#define FD_QUIC_TLS_HS_DATA_SZ  (2048UL)
+#define FD_QUIC_TLS_HS_DATA_SZ  (16384UL)
 
 /* callback function prototypes */
 
@@ -158,7 +158,7 @@ struct fd_quic_tls_hs {
   ushort rx_sz;
   uchar  rx_enc_level;
 
-# define FD_QUIC_TLS_RX_DATA_SZ (2048UL)
+# define FD_QUIC_TLS_RX_DATA_SZ (16384UL)
   uchar rx_hs_buf[ FD_QUIC_TLS_RX_DATA_SZ ];
 
   /* TLS alert code */
