@@ -228,7 +228,7 @@ publish_txn_finalized_msg( fd_execrp_tile_t *  ctx,
   ctx->want_alts = 0;
 
   if( FD_UNLIKELY( !msg->txn_exec->is_committable ) ) {
-    uchar * signature = (uchar *)ctx->txn_in.txn->payload + TXN( ctx->txn_in.txn )->signature_off;
+    uchar const * signature = fd_txn_sig0( TXN( ctx->txn_in.txn ), ctx->txn_in.txn->payload );
     FD_BASE58_ENCODE_64_BYTES( signature, signature_b58 );
     FD_LOG_WARNING(( "block marked dead (slot=%lu) because of invalid transaction (signature=%s) (txn_err=%d)", ctx->slot, signature_b58, ctx->txn_out.err.txn_err ));
   }

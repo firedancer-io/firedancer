@@ -827,6 +827,70 @@ test_assert_txn_ns_dt_ordered( fd_txn_ns_dt_t const * dt ) {
   FD_TEST( dt->commit_end   >= dt->commit_start );
 }
 
+/* The entry hash commits to the signature bytes of every signer in
+   order, 64 for Ed25519 and 2420 for ML-DSA, and not to the scheme,
+   bump or public key of a typed signature. */
+FD_UNIT_TEST( execle_hash_typed_signatures ) {
+  static fd_txn_p_t txns[ 3 ];
+  fd_memset( txns, 0, sizeof(txns) );
+
+  /* txn 0: V2, signers ML-DSA then Ed25519.  txn 1: fails, not hashed.
+     txn 2: V2, one Ed25519 signer. */
+  uchar const schemes[ 3 ][ 2 ] = { { FD_TXN_SIG_SCHEME_MLDSA44, FD_TXN_SIG_SCHEME_ED25519 },
+                                    { FD_TXN_SIG_SCHEME_ED25519, FD_TXN_SIG_SCHEME_ED25519 },
+                                    { FD_TXN_SIG_SCHEME_ED25519, FD_TXN_SIG_SCHEME_ED25519 } };
+  ulong const signer_cnt[ 3 ] = { 2UL, 1UL, 1UL };
+  for( ulong t=0UL; t<3UL; t++ ) {
+    uchar * p = txns[ t ].payload;
+    *p++ = (uchar)0x82;
+    *p++ = (uchar)signer_cnt[ t ];
+    *p++ = (uchar)0;
+    *p++ = (uchar)1;
+    FD_STORE( uint, p, 0U );                             p += 4UL;
+    fd_memset( p, (int)(0xA0UL+t), 32UL );               p += 32UL;
+    *p++ = (uchar)0;
+    *p++ = (uchar)(signer_cnt[ t ]+1UL);
+    for( ulong i=0UL; i<=signer_cnt[ t ]; i++ ) { fd_memset( p, (int)(1UL+i+8UL*t), 32UL ); p += 32UL; }
+    for( ulong i=0UL; i<signer_cnt[ t ]; i++ ) {
+      *p++ = schemes[ t ][ i ];
+      if( schemes[ t ][ i ]==FD_TXN_SIG_SCHEME_MLDSA44 ) {
+        *p++ = (uchar)0xEE;
+        fd_memset( p, 0xDD, FD_MLDSA44_PUBKEY_SZ );      p += FD_MLDSA44_PUBKEY_SZ;
+        for( ulong j=0UL; j<FD_MLDSA44_SIG_SZ; j++ ) *p++ = (uchar)(j*3UL+t);
+      } else {
+        for( ulong j=0UL; j<64UL; j++ ) *p++ = (uchar)(j*5UL+i+t);
+      }
+    }
+    txns[ t ].payload_sz = (ushort)(p-txns[ t ].payload);
+    FD_TEST( fd_txn_parse( txns[ t ].payload, txns[ t ].payload_sz, TXN( txns+t ), NULL ) );
+    txns[ t ].flags = (t==1UL) ? 0U : FD_TXN_P_FLAGS_EXECUTE_SUCCESS;
+  }
+
+  uchar got[ 32 ];
+  uchar bmtree_mem[ FD_BMTREE_COMMIT_FOOTPRINT(0) ] __attribute__((aligned(FD_BMTREE_COMMIT_ALIGN)));
+  hash_transactions( bmtree_mem, txns, 3UL, got );
+
+  /* leaf = sha256( 0x00 || signature ), node = sha256( 0x01 || l || r ),
+     an odd node is paired with itself */
+  static uchar buf[ 1UL+FD_MLDSA44_SIG_SZ ];
+  uchar leaf[ 3 ][ 32 ];
+  buf[ 0 ] = 0;
+  for( ulong j=0UL; j<FD_MLDSA44_SIG_SZ; j++ ) buf[ 1UL+j ] = (uchar)(j*3UL);
+  fd_sha256_hash( buf, 1UL+FD_MLDSA44_SIG_SZ, leaf[ 0 ] );
+  for( ulong j=0UL; j<64UL; j++ ) buf[ 1UL+j ] = (uchar)(j*5UL+1UL);
+  fd_sha256_hash( buf, 65UL, leaf[ 1 ] );
+  for( ulong j=0UL; j<64UL; j++ ) buf[ 1UL+j ] = (uchar)(j*5UL+2UL);
+  fd_sha256_hash( buf, 65UL, leaf[ 2 ] );
+
+  uchar node[ 2 ][ 32 ];
+  uchar want[ 32 ];
+  buf[ 0 ] = 1;
+  fd_memcpy( buf+1UL, leaf[ 0 ], 32UL ); fd_memcpy( buf+33UL, leaf[ 1 ], 32UL ); fd_sha256_hash( buf, 65UL, node[ 0 ] );
+  fd_memcpy( buf+1UL, leaf[ 2 ], 32UL ); fd_memcpy( buf+33UL, leaf[ 2 ], 32UL ); fd_sha256_hash( buf, 65UL, node[ 1 ] );
+  fd_memcpy( buf+1UL, node[ 0 ], 32UL ); fd_memcpy( buf+33UL, node[ 1 ], 32UL ); fd_sha256_hash( buf, 65UL, want );
+  FD_TEST( fd_memeq( got, want, 32UL ) );
+}
+
 FD_UNIT_TEST( execle_seccomp ) {
   int   out_fds[6];
   ulong nfds = populate_allowed_fds( NULL, NULL, 6UL, out_fds );

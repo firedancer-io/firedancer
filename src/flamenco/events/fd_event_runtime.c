@@ -36,7 +36,7 @@ fd_event_runtime_txn_emit( fd_txn_in_t  const * txn_in,
   /* Identity */
   uchar const *    payload = (uchar const *)txn_in->txn->payload;
   fd_txn_t const * txn_d   = TXN( txn_in->txn );
-  fd_memcpy( ev.signature, payload + txn_d->signature_off, 64UL );
+  fd_memcpy( ev.signature, fd_txn_sig0( txn_d, payload ), 64UL );
   fd_memcpy( ev.blockhash,       txn_out->details.blockhash.uc, 32UL );
   fd_memcpy( ev.fec_merkle_root, txn_in->fec_merkle_root,       32UL );
   if( FD_LIKELY( txn_out->accounts.cnt>0UL ) ) {
@@ -174,7 +174,7 @@ fd_event_runtime_stake_delegation_emit( fd_txn_in_t      const * txn_in,
 
   uchar const *    payload = (uchar const *)txn_in->txn->payload;
   fd_txn_t const * txn_d   = TXN( txn_in->txn );
-  fd_memcpy( ev.signature, payload + txn_d->signature_off, 64UL );
+  fd_memcpy( ev.signature, fd_txn_sig0( txn_d, payload ), 64UL );
 
   fd_memcpy( ev.stake_account, pubkey->uc, 32UL );
 

@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include "fd_execrp_tile.c"
 #include "../../ballet/txn/fd_txn_build.h"
+#include "../../ballet/txn/fd_txn_v2.h"
 #include "../../ballet/txn/fd_compact_u16.h"
 #include "../../disco/topo/fd_topob.h"
 #include "../../flamenco/accdb/fd_accdb.h"
@@ -782,6 +783,166 @@ FD_UNIT_TEST( execrp_sigverify_batch ) {
     for( ulong i=0UL; i<cnt; i++ ) FD_TEST( out_msg->txn_sigverify->txn_idx[ i ]==100UL+i );
     FD_TEST( !!out_msg->txn_sigverify->err==(int)round );
     FD_TEST( env->execrp->metrics.sigverify_cnt==(round+1UL)*sig_cnt );
+  }
+
+  test_env_destroy( env );
+}
+
+/* Builds a V2 transaction with no instructions whose signers are
+   Ed25519 keys derived from private_key[i] where schemes[i] is
+   Ed25519, and the ML-DSA public key {0x10+i}*1312 at bump[i]
+   otherwise.  Ed25519 signers sign for real. */
+static void
+test_build_v2_txn( fd_txn_p_t *  out,
+                   uchar const * schemes,
+                   uchar const * bump,
+                   ulong         signer_cnt ) {
+  fd_sha512_t sha_mem[1];
+  fd_sha512_t * sha = fd_sha512_join( fd_sha512_new( sha_mem ) );
+  static uchar mldsa_public_key[ FD_MLDSA44_PUBKEY_SZ ];
+
+  fd_memset( out, 0, sizeof(fd_txn_p_t) );
+  uchar * p = out->payload;
+  *p++ = (uchar)0x82;
+  *p++ = (uchar)signer_cnt;
+  *p++ = (uchar)0;
+  *p++ = (uchar)1;
+  FD_STORE( uint, p, 0U );                 p += 4UL;
+  fd_memset( p, 0xAB, 32UL );              p += 32UL;
+  *p++ = (uchar)0;
+  *p++ = (uchar)(signer_cnt+1UL);
+  uchar * addrs = p;
+  for( ulong i=0UL; i<signer_cnt; i++ ) {
+    if( schemes[ i ]==FD_TXN_SIG_SCHEME_ED25519 ) {
+      uchar private_key[ 32 ]; fd_memset( private_key, (int)(0x41UL+i), 32UL );
+      fd_ed25519_public_from_private( p, private_key, sha );
+    } else {
+      fd_memset( mldsa_public_key, (int)(0x10UL+i), FD_MLDSA44_PUBKEY_SZ );
+      fd_txn_v2_signer_addr( FD_TXN_SIG_SCHEME_MLDSA44, bump[ i ], mldsa_public_key, FD_MLDSA44_PUBKEY_SZ, p );
+    }
+    p += 32UL;
+  }
+  fd_memset( p, 0, 32UL );                 p += 32UL;
+  ulong msg_sz = (ulong)(p-out->payload);
+  for( ulong i=0UL; i<signer_cnt; i++ ) {
+    *p++ = schemes[ i ];
+    if( schemes[ i ]==FD_TXN_SIG_SCHEME_ED25519 ) {
+      uchar private_key[ 32 ]; fd_memset( private_key, (int)(0x41UL+i), 32UL );
+      fd_ed25519_sign( p, out->payload, msg_sz, addrs+32UL*i, private_key, sha );
+      p += 64UL;
+    } else {
+      *p++ = bump[ i ];
+      fd_memset( p, (int)(0x10UL+i), FD_MLDSA44_PUBKEY_SZ ); p += FD_MLDSA44_PUBKEY_SZ;
+      fd_memset( p, (int)(0x60UL+i), FD_MLDSA44_SIG_SZ    ); p += FD_MLDSA44_SIG_SZ;
+    }
+  }
+  out->payload_sz = (ushort)(p-out->payload);
+  FD_TEST( fd_txn_parse( out->payload, out->payload_sz, TXN( out ), NULL ) );
+  FD_TEST( TXN( out )->transaction_version==FD_TXN_V2 );
+  fd_sha512_delete( fd_sha512_leave( sha ) );
+}
+
+static int
+test_sigverify_one( test_env_t * env,
+                    fd_txn_p_t * txn,
+                    ulong        round ) {
+  ulong in_chunk = env->execrp->replay_in->chunk0;
+  fd_execrp_txn_sigverify_msg_t * in_msg = fd_chunk_to_laddr( env->execrp->replay_in->mem, in_chunk );
+  fd_memset( in_msg, 0, sizeof(fd_execrp_txn_sigverify_msg_t) );
+  in_msg->bank_idx     = env->bank_idx;
+  in_msg->cnt          = 1UL;
+  in_msg->txn_idx[ 0 ] = 100UL;
+  fd_memcpy( in_msg->txn, txn, sizeof(fd_txn_p_t) );
+
+  fd_stem_context_t stem[1];
+  test_stem( env->execrp, stem );
+  ulong seq = stem->seqs[ env->execrp->execrp_replay_out->idx ];
+  ulong const sig = (FD_EXECRP_TT_TXN_SIGVERIFY<<32) | env->execrp->tile_idx;
+  FD_TEST( !returnable_frag( env->execrp, env->execrp->replay_in->idx, round, sig, in_chunk, 0UL, 0UL, 0UL, 0UL, stem ) );
+  fd_execrp_task_done_msg_t const * out_msg = test_assert_out_msg( env, seq, FD_EXECRP_TT_TXN_SIGVERIFY );
+  FD_TEST( out_msg->txn_sigverify->cnt==1UL );
+  return !!out_msg->txn_sigverify->err;
+}
+
+FD_UNIT_TEST( execrp_sigverify_v2 ) {
+  test_env_t * env = test_env_create();
+  uchar const E = FD_TXN_SIG_SCHEME_ED25519;
+  uchar const M = FD_TXN_SIG_SCHEME_MLDSA44;
+  ulong round = 0UL;
+  static fd_txn_p_t txn[1];
+
+  /* The ML-DSA public keys {0x10}*1312 and {0x11}*1312 need an off
+     curve bump */
+  static uchar public_key[ FD_MLDSA44_PUBKEY_SZ ];
+  uchar bump[ 2 ];
+  for( ulong i=0UL; i<2UL; i++ ) {
+    uchar addr[ 32 ];
+    fd_memset( public_key, (int)(0x10UL+i), FD_MLDSA44_PUBKEY_SZ );
+    bump[ i ] = 255;
+    while( !fd_txn_v2_signer_addr( M, bump[ i ], public_key, FD_MLDSA44_PUBKEY_SZ, addr ) ) bump[ i ]--;
+  }
+
+  /* Ed25519 only */
+  { uchar schemes[2] = { E, E };
+    test_build_v2_txn( txn, schemes, bump, 2UL );
+    FD_TEST( !test_sigverify_one( env, txn, round++ ) );
+    txn->payload[ TXN( txn )->signature_off+1UL ] ^= (uchar)1;        /* first signature */
+    FD_TEST(  test_sigverify_one( env, txn, round++ ) );
+    txn->payload[ TXN( txn )->signature_off+1UL ] ^= (uchar)1;
+    txn->payload[ TXN( txn )->signature_off+66UL ] ^= (uchar)1;       /* second signature */
+    FD_TEST(  test_sigverify_one( env, txn, round++ ) );
+    txn->payload[ TXN( txn )->signature_off+66UL ] ^= (uchar)1;
+    txn->payload[ 8 ] ^= (uchar)1;                                    /* message */
+    FD_TEST(  test_sigverify_one( env, txn, round++ ) );
+  }
+
+  /* A V1 signature does not verify as V2: the version byte is signed */
+  { uchar schemes[1] = { E };
+    test_build_v2_txn( txn, schemes, bump, 1UL );
+    uchar sig[ 64 ]; fd_memcpy( sig, txn->payload+TXN( txn )->signature_off+1UL, 64UL );
+    ulong msg_sz = TXN( txn )->signature_off;
+    txn->payload[ 0 ] = (uchar)0x81;
+    fd_memcpy( txn->payload+msg_sz, sig, 64UL );
+    txn->payload_sz = (ushort)(msg_sz+64UL);
+    FD_TEST( fd_txn_parse( txn->payload, txn->payload_sz, TXN( txn ), NULL ) );
+    FD_TEST( TXN( txn )->transaction_version==FD_TXN_V1 );
+    FD_TEST(  test_sigverify_one( env, txn, round++ ) );
+  }
+
+  /* Mixed, ML-DSA in either position */
+  for( ulong c=0UL; c<2UL; c++ ) {
+    uchar schemes[2] = { c ? E : M, c ? M : E };
+    ulong m     = c;      /* index of the ML-DSA signer */
+    ulong m_off = m ? 65UL : 0UL;
+    ulong e_off = m ? 0UL  : 3734UL;
+    test_build_v2_txn( txn, schemes, bump, 2UL );
+    FD_TEST( !test_sigverify_one( env, txn, round++ ) );
+
+    txn->payload[ TXN( txn )->signature_off+e_off+1UL ] ^= (uchar)1;  /* Ed25519 signature */
+    FD_TEST(  test_sigverify_one( env, txn, round++ ) );
+    txn->payload[ TXN( txn )->signature_off+e_off+1UL ] ^= (uchar)1;
+
+    txn->payload[ TXN( txn )->signature_off+m_off+1UL ]--;            /* bump */
+    FD_TEST(  test_sigverify_one( env, txn, round++ ) );
+    txn->payload[ TXN( txn )->signature_off+m_off+1UL ]++;
+
+    txn->payload[ TXN( txn )->signature_off+m_off+2UL ] ^= (uchar)1;  /* public key */
+    FD_TEST(  test_sigverify_one( env, txn, round++ ) );
+    txn->payload[ TXN( txn )->signature_off+m_off+2UL ] ^= (uchar)1;
+
+    txn->payload[ TXN( txn )->acct_addr_off+32UL*m ] ^= (uchar)1;     /* signer address */
+    FD_TEST(  test_sigverify_one( env, txn, round++ ) );
+    txn->payload[ TXN( txn )->acct_addr_off+32UL*m ] ^= (uchar)1;
+
+    FD_TEST( !test_sigverify_one( env, txn, round++ ) );
+  }
+
+  /* ML-DSA only: no Ed25519 signature to verify */
+  { uchar schemes[2] = { M, M };
+    test_build_v2_txn( txn, schemes, bump, 2UL );
+    FD_TEST( !test_sigverify_one( env, txn, round++ ) );
+    txn->payload[ TXN( txn )->signature_off+3734UL+2UL ] ^= (uchar)1; /* second public key */
+    FD_TEST(  test_sigverify_one( env, txn, round++ ) );
   }
 
   test_env_destroy( env );

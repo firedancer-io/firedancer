@@ -206,11 +206,15 @@ batch_enqueue( fd_verify_ctx_t *   ctx,
   ulong            lane0   = ctx->batch.lane_tail;
   uchar const *    payload = fd_txn_m_payload( txnm );
   ulong            msg_sz  = fd_txn_msg_sz( txn, (ulong)txnm->payload_sz );
+  uchar const *    cur     = payload + txn->signature_off;
   for( ulong j=0UL; j<txn->signature_cnt; j++ ) {
+    fd_txn_sig_t sig[1];
+    cur = fd_txn_sig_next( txn, cur, sig );
+    if( FD_UNLIKELY( sig->scheme!=FD_TXN_SIG_SCHEME_ED25519 ) ) continue; /* verified in after_frag */
     ulong lane = (ctx->batch.lane_tail++)%FD_VERIFY_BATCH_LANE_CNT;
     ctx->batch.msg   [ lane ] = payload + txn->message_off;
     ctx->batch.msg_sz[ lane ] = msg_sz;
-    ctx->batch.sig   [ lane ] = payload + txn->signature_off + 64UL*j;
+    ctx->batch.sig   [ lane ] = sig->sig;
     ctx->batch.pubkey[ lane ] = payload + txn->acct_addr_off + 32UL*j;
   }
 
@@ -223,11 +227,29 @@ batch_enqueue( fd_verify_ctx_t *   ctx,
   t->bundle_id   = bundle_id;
   t->enq_tick    = stem->now;
   t->lane0       = lane0;
-  t->sig_cnt     = txn->signature_cnt;
+  t->sig_cnt     = (uchar)(ctx->batch.lane_tail-lane0);
   t->out_idx     = (uchar)ctx->cur_out;
   out->chunk = fd_dcache_compact_next( out->chunk, realized_sz, out->chunk0, out->wmark );
 
   batch_flush( ctx, stem, 0 );
+}
+
+/* Verifies the signatures of a V2 transaction that are not Ed25519.
+   Returns 1 if all of them are valid. */
+static inline int
+verify_typed_sigs( fd_txn_m_t *     txnm,
+                   fd_txn_t const * txn ) {
+  if( FD_LIKELY( txn->transaction_version!=FD_TXN_V2 ) ) return 1;
+  uchar const * payload = fd_txn_m_payload( txnm );
+  ulong         msg_sz  = fd_txn_msg_sz( txn, (ulong)txnm->payload_sz );
+  uchar const * cur     = payload + txn->signature_off;
+  for( ulong j=0UL; j<txn->signature_cnt; j++ ) {
+    fd_txn_sig_t sig[1];
+    cur = fd_txn_sig_next( txn, cur, sig );
+    if( FD_LIKELY( sig->scheme==FD_TXN_SIG_SCHEME_ED25519 ) ) continue;
+    if( FD_UNLIKELY( !fd_txn_v2_sig_verify( sig, payload + txn->acct_addr_off + 32UL*j, payload + txn->message_off, msg_sz ) ) ) return 0;
+  }
+  return 1;
 }
 
 static inline void
@@ -275,7 +297,8 @@ after_frag( fd_verify_ctx_t *   ctx,
     return;
   }
 
-  if( FD_UNLIKELY( !txnm->txn_t_sz ) ) {
+  int typed_sig_failed = txnm->txn_t_sz && !verify_typed_sigs( txnm, txnt );
+  if( FD_UNLIKELY( !txnm->txn_t_sz || typed_sig_failed ) ) {
     /* Members queued ahead go out before the bundle is marked failed */
     if( FD_UNLIKELY( bundle_id ) ) {
       batch_flush( ctx, stem, 1 );
@@ -285,7 +308,7 @@ after_frag( fd_verify_ctx_t *   ctx,
       }
       ctx->bundle_failed = 1;
     }
-    ctx->metrics.verify_tile_result[ FD_METRICS_ENUM_VERIFY_RESULT_V_PARSE_FAILED_IDX ]++;
+    ctx->metrics.verify_tile_result[ typed_sig_failed ? FD_METRICS_ENUM_VERIFY_RESULT_V_SIGNATURE_FAILED_IDX : FD_METRICS_ENUM_VERIFY_RESULT_V_PARSE_FAILED_IDX ]++;
     return;
   }
 
@@ -297,7 +320,7 @@ after_frag( fd_verify_ctx_t *   ctx,
      identical bundles. */
   ulong dedup_tag = 0UL;
   if( FD_LIKELY( !bundle_id ) ) {
-    dedup_tag = fd_hash( ctx->hashmap_seed, fd_txn_m_payload( txnm )+txnt->signature_off, 64UL );
+    dedup_tag = fd_hash( ctx->hashmap_seed, fd_txn_sig0( txnt, fd_txn_m_payload( txnm ) ), 64UL );
     int ha_dup;
     FD_FN_UNUSED ulong tcache_map_idx = 0;
     FD_TCACHE_QUERY( ha_dup, tcache_map_idx, ctx->tcache_map, ctx->tcache_map_cnt, dedup_tag );

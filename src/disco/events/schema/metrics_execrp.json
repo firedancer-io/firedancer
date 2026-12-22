@@ -128,12 +128,13 @@
             "type": "Tuple",
             "description": "Transactions processed, by transaction version",
             "aliases": {
-                "all": ["legacy", "v0", "v1"]
+                "all": ["legacy", "v0", "v1", "v2"]
             },
             "fields": {
                 "legacy": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Legacy transaction format" },
                 "v0":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Version 0 transaction format" },
-                "v1":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Version 1 transaction format" }
+                "v1":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Version 1 transaction format" },
+                "v2":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Version 2 transaction format", "field_number": 397492401 }
             }
         },
         "signature_checked":             { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Ed25519 signatures checked, including failures" },

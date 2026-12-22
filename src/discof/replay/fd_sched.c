@@ -4890,9 +4890,12 @@ maybe_mixin( fd_sched_t * sched, fd_sched_block_t * block ) {
   uint next_txn_pool_idx = sched->txn_info_pool[ txn_gidx ].next_idx;
   fd_txn_p_t * _txn = sched->txn_pool+txn_gidx;
   fd_txn_t * txn = TXN(_txn);
+  uchar const * cur = _txn->payload+txn->signature_off;
   for( ulong j=0; j<txn->signature_cnt; j++ ) {
+    fd_txn_sig_t sig[ 1 ];
+    cur = fd_txn_sig_next( txn, cur, sig );
     fd_bmtree_node_t node[ 1 ];
-    fd_bmtree_hash_leaf( node, _txn->payload+txn->signature_off+FD_TXN_SIGNATURE_SZ*j, 64UL, 1UL );
+    fd_bmtree_hash_leaf( node, sig->sig, sig->sig_sz, 1UL );
     fd_bmtree_commit_append( block->bmtree, node, 1UL );
     mblk->curr_sig_cnt++;
   }
