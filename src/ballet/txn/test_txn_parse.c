@@ -476,58 +476,75 @@ void txn_v1_correctness( void ) {
     FD_TEST( ((fd_txn_t *)out_buf)->acct_addr_cnt==MAX_TX_ACCOUNT_LOCKS_V1_96+1UL );
   }
 
-  /* FD_TXN_MTU bounds num_addr below FD_TXN_ACCT_ADDR_MAX */
+  /* every num_addr up to FD_TXN_ACCT_ADDR_MAX fits in FD_TXN_MTU, but
+     only 124 fit in FD_TXN_MTU_V1_4K */
   {
     ulong fit = 0UL;
     for( ulong num_addr=1UL; num_addr<=FD_TXN_ACCT_ADDR_MAX; num_addr++ ) {
       ulong sz = build_v1( v1_buf, 1, 0, 0, 0u, (uchar)num_addr, NULL, 0 );
+      FD_TEST( sz<=FD_TXN_MTU );
       counters = (fd_txn_parse_counters_t){0};
-      ulong ok = fd_txn_parse( v1_buf, sz, out_buf, &counters );
-      FD_TEST( (!!ok)==(sz<=FD_TXN_MTU) );
-      if( ok ) {
-        FD_TEST( ((fd_txn_t *)out_buf)->acct_addr_cnt==num_addr );
-        fit = num_addr;
-      }
+      FD_TEST( fd_txn_parse( v1_buf, sz, out_buf, &counters ) );
+      FD_TEST( ((fd_txn_t *)out_buf)->acct_addr_cnt==num_addr );
+      if( sz<=FD_TXN_MTU_V1_4K ) fit = num_addr;
     }
     FD_TEST( fit==124UL );
   }
 
-  /* every num_addr from 97 to 124 is valid */
-  for( ulong num_addr=MAX_TX_ACCOUNT_LOCKS_V1_96+1UL; num_addr<=124UL; num_addr++ ) {
+  /* every num_addr from 97 to 128 is valid */
+  for( ulong num_addr=MAX_TX_ACCOUNT_LOCKS_V1_96+1UL; num_addr<=FD_TXN_ACCT_ADDR_MAX; num_addr++ ) {
     ulong sz = build_v1( v1_buf, 1, 0, 1, 0u, (uchar)num_addr, ix1, 1 );
     counters = (fd_txn_parse_counters_t){0};
     FD_TEST( fd_txn_parse( v1_buf, sz, out_buf, &counters ) );
     FD_TEST( parsed->acct_addr_cnt==num_addr );
   }
 
-  /* instruction references the last of 124 addresses */
+  /* instruction references the last of 128 addresses */
   {
-    v1_instr_t ix[1] = { { .program_id=1, .acct_cnt=1, .data_sz=0, .accts={123} } };
-    ulong sz = build_v1( v1_buf, 1, 0, 1, 0u, 124, ix, 1 );
+    v1_instr_t ix[1] = { { .program_id=1, .acct_cnt=1, .data_sz=0, .accts={127} } };
+    ulong sz = build_v1( v1_buf, 1, 0, 1, 0u, 128, ix, 1 );
     counters = (fd_txn_parse_counters_t){0};
     FD_TEST( fd_txn_parse( v1_buf, sz, out_buf, &counters ) );
-    FD_TEST( v1_buf[ parsed->instr[0].acct_off ] == 123 );
+    FD_TEST( v1_buf[ parsed->instr[0].acct_off ] == 127 );
   }
 
-  /* account index out of range with 124 addresses */
+  /* account index out of range with 128 addresses */
   {
-    v1_instr_t ix[1] = { { .program_id=1, .acct_cnt=1, .data_sz=0, .accts={124} } };
-    ulong sz = build_v1( v1_buf, 1, 0, 1, 0u, 124, ix, 1 );
+    v1_instr_t ix[1] = { { .program_id=1, .acct_cnt=1, .data_sz=0, .accts={128} } };
+    ulong sz = build_v1( v1_buf, 1, 0, 1, 0u, 128, ix, 1 );
     counters = (fd_txn_parse_counters_t){0};
     FD_TEST( 0UL == fd_txn_parse( v1_buf, sz, out_buf, &counters ) );
   }
 
-  /* 12 signatures leave room for 102 addresses, not 103 */
+  /* 12 signatures and 128 addresses fit */
   {
-    ulong sz = build_v1( v1_buf, 12, 0, 1, 0u, 102, ix1, 1 );
+    ulong sz = build_v1( v1_buf, 12, 0, 1, 0u, 128, ix1, 1 );
+    FD_TEST( (sz>FD_TXN_MTU_V1_4K) & (sz<=FD_TXN_MTU) );
     counters = (fd_txn_parse_counters_t){0};
     FD_TEST( fd_txn_parse( v1_buf, sz, out_buf, &counters ) );
-    FD_TEST( parsed->acct_addr_cnt==102 );
+    FD_TEST( parsed->acct_addr_cnt==128 );
+    FD_TEST( parsed->signature_cnt==12 );
+  }
 
-    sz = build_v1( v1_buf, 12, 0, 1, 0u, 103, ix1, 1 );
-    FD_TEST( sz>FD_TXN_MTU );
-    counters = (fd_txn_parse_counters_t){0};
-    FD_TEST( 0UL == fd_txn_parse( v1_buf, sz, out_buf, &counters ) );
+  /* serialized size limit is FD_TXN_MTU */
+  {
+    v1_instr_t ix[1] = { { .program_id=1, .acct_cnt=0, .data_sz=0, .accts={0} } };
+    ulong sz0 = build_v1( v1_buf, 1, 0, 1, 0u, 2, ix, 1 );
+    ulong const target[4] = { FD_TXN_MTU_V1_4K, FD_TXN_MTU_V1_4K+1UL, FD_TXN_MTU, FD_TXN_MTU+1UL };
+    for( ulong t=0UL; t<4UL; t++ ) {
+      ix[0].data_sz = (ushort)( target[t]-sz0 );
+      ulong sz = build_v1( v1_buf, 1, 0, 1, 0u, 2, ix, 1 );
+      FD_TEST( sz==target[t] );
+      counters = (fd_txn_parse_counters_t){0};
+      ulong out_sz = fd_txn_parse( v1_buf, sz, out_buf, &counters );
+      FD_TEST( (!!out_sz)==(sz<=FD_TXN_MTU) );
+      if( out_sz ) FD_TEST( parsed->instr[0].data_sz==ix[0].data_sz );
+
+      ulong pay_sz = 0UL;
+      out_sz = fd_txn_parse_core( v1_buf, sz+1UL, out_buf, &counters, &pay_sz );
+      FD_TEST( (!!out_sz)==(sz<=FD_TXN_MTU) );
+      if( out_sz ) FD_TEST( pay_sz==sz );
+    }
   }
 
   /* num_addr exceeds FD_TXN_ACCT_ADDR_MAX */

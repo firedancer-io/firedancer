@@ -610,6 +610,7 @@ deliberate exception with lint-allow="<rule id>")
 
 <enum name="PackTxnInsertResult">
     <!-- Keep in sync with FD_PACK_INSERT_* in fd_pack.h -->
+    <int value="-17" name="TooManyBytes" label="Transaction is larger than the current transaction size limit" />
     <int value="-16" name="InstrTooManyAccounts" label="Transaction has an instruction that references too many accounts" />
     <int value="-15" name="NonceConflict" label="Bundle with two conflicting durable nonce transactions" />
     <int value="-14" name="AccountBlocklisted" label="Transaction uses an account on the account blocklist" />
@@ -633,7 +634,7 @@ deliberate exception with lint-allow="<rule id>")
     <int value="4" name="NonceNonvoteAdd" label="Durable nonce transaction added to pending transactions" />
     <int value="5" name="Unused" deprecated="true" label="Never produced" />
     <int value="6" name="NonceNonvoteReplace" label="Durable nonce transaction replaced a lower priority transaction, likely one that uses the same durable nonce" />
-    <group name="Rejected" values="InstrTooManyAccounts NonceConflict AccountBlocklisted BundleBlocklisted InvalidNonce WriteSysvar EstimationFailed DuplicateAccount TooManyAccounts TooManyCu Expired LutUnsupported Unaffordable Duplicate NoncePriorityTooLow PriorityTooLow" />
+    <group name="Rejected" values="TooManyBytes InstrTooManyAccounts NonceConflict AccountBlocklisted BundleBlocklisted InvalidNonce WriteSysvar EstimationFailed DuplicateAccount TooManyAccounts TooManyCu Expired LutUnsupported Unaffordable Duplicate NoncePriorityTooLow PriorityTooLow" />
     <group name="Replaced" values="NonvoteReplace NonceNonvoteReplace" />
 </enum>
 

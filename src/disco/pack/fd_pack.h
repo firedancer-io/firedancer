@@ -112,6 +112,16 @@ struct fd_pack_limits {
      with more than 64 accounts.  Legacy and v0 transactions are always
      limited to MAX_TX_ACCOUNT_LOCKS_V0. */
   ulong max_v1_account_locks;        /* in [MAX_TX_ACCOUNT_LOCKS_V0, MAX_TX_ACCOUNT_LOCKS] */
+
+  /* max_v1_txn_sz is a consensus-critical limit on the serialized size
+     of a V1 transaction.  This is increased from 4096 to 8192 when
+     tx_v1_8k_size_limit_enabled is activated.  Before the feature
+     activation, pack must not pack larger transactions.  Legacy and v0
+     transactions are always limited to FD_TXN_MTU_V0.
+
+     Pack needs to know this so it doesn't reserve block space for
+     transactions bigger than can land yet. */
+  ulong max_v1_txn_sz;               /* in [FD_TXN_MTU_V1_4K, FD_TXN_MTU] */
 };
 typedef struct fd_pack_limits fd_pack_limits_t;
 
@@ -254,7 +264,7 @@ fd_pack_t * fd_pack_join( void * mem );
 
 /* For performance reasons, implement this here.  The offset is STATIC_ASSERTed
    in fd_pack.c. */
-#define FD_PACK_PENDING_TXN_CNT_OFF 80
+#define FD_PACK_PENDING_TXN_CNT_OFF 88
 FD_FN_PURE static inline ulong
 fd_pack_avail_txn_cnt( fd_pack_t const * pack ) {
   return *((ulong const *)((uchar const *)pack + FD_PACK_PENDING_TXN_CNT_OFF));
@@ -413,6 +423,8 @@ void fd_pack_get_pending_smallest( fd_pack_t * pack, fd_pack_smallest_t * opt_pe
       the same durable nonce account and authority.
     * INSTR_ACCT_CNT: the transaction includes an instruction that
       references too many accounts.
+    * TXN_SZ: the transaction is larger than the current transaction
+      size limit.
 
     NOTE: The corresponding enum in metrics.xml must be kept in sync
     with any changes to these return values. */
@@ -436,14 +448,15 @@ void fd_pack_get_pending_smallest( fd_pack_t * pack, fd_pack_smallest_t * opt_pe
 #define FD_PACK_INSERT_REJECT_ACCT_BLOCKLIST        (-14)
 #define FD_PACK_INSERT_REJECT_NONCE_CONFLICT        (-15)
 #define FD_PACK_INSERT_REJECT_INSTR_ACCT_CNT        (-16)
+#define FD_PACK_INSERT_REJECT_TXN_SZ                (-17)
 
 /* The FD_PACK_INSERT_{ACCEPT, REJECT}_* values defined above are in the
    range [-FD_PACK_INSERT_RETVAL_OFF,
    -FD_PACK_INSERT_RETVAL_OFF+FD_PACK_INSERT_RETVAL_CNT ) */
-#define FD_PACK_INSERT_RETVAL_OFF 16
-#define FD_PACK_INSERT_RETVAL_CNT 23
+#define FD_PACK_INSERT_RETVAL_OFF 17
+#define FD_PACK_INSERT_RETVAL_CNT 24
 
-FD_STATIC_ASSERT( FD_PACK_INSERT_REJECT_INSTR_ACCT_CNT>=-FD_PACK_INSERT_RETVAL_OFF, pack_retval );
+FD_STATIC_ASSERT( FD_PACK_INSERT_REJECT_TXN_SZ>=-FD_PACK_INSERT_RETVAL_OFF, pack_retval );
 FD_STATIC_ASSERT( FD_PACK_INSERT_ACCEPT_NONCE_NONVOTE_REPLACE<FD_PACK_INSERT_RETVAL_CNT-FD_PACK_INSERT_RETVAL_OFF, pack_retval );
 
 /* fd_pack_insert_txn_{init,fini,cancel} execute the process of

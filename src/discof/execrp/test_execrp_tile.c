@@ -739,15 +739,15 @@ FD_UNIT_TEST( execrp_sigverify_batch ) {
   test_env_t * env = test_env_create();
   fd_bank_t * bank = fd_svm_mini_bank( env->mini, env->bank_idx );
 
-  /* As many transactions as a task carries, up to 3 */
-  ulong const cnt = fd_ulong_min( 3UL, FD_EXECRP_SIGVERIFY_SIG_PARA );
+  /* As many transactions as a task carries */
+  ulong const cnt = FD_EXECRP_SIGVERIFY_SIG_PARA;
   ulong const bad = cnt/2UL;
 
   fd_pubkey_t data_acct = { .ul = { 0x9393UL } };
-  uchar private_key[ 3 ][ 32 ];
+  uchar private_key[ FD_EXECRP_SIGVERIFY_SIG_PARA ][ 32 ];
   for( ulong i=0UL; i<cnt; i++ ) fd_memset( private_key[ i ], (int)(0x41UL+i), 32UL );
 
-  fd_txn_p_t txn[ 3 ];
+  static fd_txn_p_t txn[ FD_EXECRP_SIGVERIFY_SIG_PARA ];
   for( ulong i=0UL; i<cnt; i++ ) test_build_signed_txn( txn+i, bank, private_key[ i ], data_acct );
   ulong sig_cnt = 0UL;
   for( ulong i=0UL; i<cnt; i++ ) sig_cnt += TXN( txn+i )->signature_cnt;
@@ -772,8 +772,9 @@ FD_UNIT_TEST( execrp_sigverify_batch ) {
     test_stem( env->execrp, stem );
     ulong seq = stem->seqs[ env->execrp->execrp_replay_out->idx ];
     ulong const sig = (FD_EXECRP_TT_TXN_SIGVERIFY<<32) | env->execrp->tile_idx;
-    FD_TEST( !returnable_frag( env->execrp, env->execrp->replay_in->idx, round, sig, in_chunk,
-                               offsetof( fd_execrp_txn_sigverify_msg_t, txn )+cnt*sizeof(fd_txn_p_t), 0UL, 0UL, 0UL, stem ) );
+    ulong in_sz   = offsetof( fd_execrp_txn_sigverify_msg_t, txn )+( cnt*sizeof(fd_txn_p_t) );
+    ulong frag_sz = fd_ulong_if( in_sz<=(ulong)USHORT_MAX, in_sz, 0UL );
+    FD_TEST( !returnable_frag( env->execrp, env->execrp->replay_in->idx, round, sig, in_chunk, frag_sz, 0UL, 0UL, 0UL, stem ) );
 
     fd_execrp_task_done_msg_t const * out_msg = test_assert_out_msg( env, seq, FD_EXECRP_TT_TXN_SIGVERIFY );
     FD_TEST( out_msg->txn_sigverify->cnt==cnt );

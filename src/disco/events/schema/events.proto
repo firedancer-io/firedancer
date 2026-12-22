@@ -2860,6 +2860,8 @@ message MetricsPackTxnInsertAttempted {
   uint64 unused = 22 [deprecated = true];
   // Durable nonce transaction replaced a lower priority transaction, likely one that uses the same durable nonce
   uint64 nonce_nonvote_replace = 23;
+  // Transaction is larger than the current transaction size limit
+  uint64 too_many_bytes = 24;
 }
 
 // Simple vote transactions in a scheduled microblock

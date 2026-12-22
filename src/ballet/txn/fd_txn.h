@@ -136,7 +136,12 @@
 
 /* FD_TXN_MTU: The maximum size (in bytes, inclusive) of a serialized
    transaction, across all transaction version formats. */
-#define FD_TXN_MTU                  (4096UL)
+#define FD_TXN_MTU                  (8192UL)
+
+/* FD_TXN_MTU_V1_4K: The maximum size (in bytes, inclusive) of a
+   serialized V1 transaction before tx_v1_8k_size_limit_enabled is
+   activated. */
+#define FD_TXN_MTU_V1_4K            (4096UL)
 
 /* FD_TXN_MTU_V0: The maximum size (in bytes, inclusive) of a serialized
    legacy or V0 transaction.

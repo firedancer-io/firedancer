@@ -339,6 +339,14 @@ fd_runtime_v1_account_lock_limit( fd_bank_t const * bank ) {
   return MAX_TX_ACCOUNT_LOCKS;
 }
 
+/* fd_runtime_v1_txn_sz_limit returns the maximum serialized size of a
+   V1 transaction in this bank's block, given the bank's feature set. */
+
+static inline ulong
+fd_runtime_v1_txn_sz_limit( fd_bank_t const * bank ) {
+  return fd_ulong_if( FD_FEATURE_ACTIVE_BANK( bank, tx_v1_8k_size_limit_enabled ), FD_TXN_MTU, FD_TXN_MTU_V1_4K );
+}
+
 /* fd_runtime_block_execute_prepare kicks off the execution of a block.
    After this function is called, transactions can be executed and
    committed against the block.  This function handles epoch boundary

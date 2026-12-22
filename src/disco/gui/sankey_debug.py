@@ -89,6 +89,7 @@ def print_sankey(summed: Dict[Tuple[str, str, Optional[str]], int]):
                    get_link_count(summed, metric='pack_txn_insert_attempted_total', link='duplicate_account') + \
                    get_link_count(summed, metric='pack_txn_insert_attempted_total', link='too_many_accounts') + \
                    get_link_count(summed, metric='pack_txn_insert_attempted_total', link='too_many_cu') + \
+                   get_link_count(summed, metric='pack_txn_insert_attempted_total', link='too_many_bytes') + \
                    get_link_count(summed, metric='pack_txn_insert_attempted_total', link='lut_unsupported') + \
                    get_link_count(summed, metric='pack_txn_insert_attempted_total', link='unaffordable') + \
                    get_link_count(summed, metric='pack_txn_insert_attempted_total', link='duplicate') - \

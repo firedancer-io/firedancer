@@ -67,6 +67,7 @@ struct fd_became_leader {
     ulong slot_max_allocated_data_per_block;
     ulong slot_max_data_shreds;
     ulong slot_max_v1_account_locks;
+    ulong slot_max_v1_txn_sz;
   } limits;
 
   /* Information from the accounts database as of the start of the slot

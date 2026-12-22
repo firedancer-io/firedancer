@@ -469,7 +469,7 @@ typedef struct fd_sched_block fd_sched_block_t;
 
 FD_STATIC_ASSERT( sizeof(fd_sched_mblk_t)==104UL, fd_sched_mblk );
 FD_STATIC_ASSERT( sizeof(fd_sched_txn_info_t)==184UL, fd_sched_txn_info );
-FD_STATIC_ASSERT( sizeof(fd_sched_block_t)==9472UL, fd_sched_block );
+FD_STATIC_ASSERT( sizeof(fd_sched_block_t)==13568UL, fd_sched_block );
 FD_STATIC_ASSERT( FD_ALPENGLOW_FOOTER_CERT_MAX<(1UL<<3), fd_sched_block_cert_bits ); /* cert_cnt and cert_next */
 FD_STATIC_ASSERT( sizeof(fd_hash_t)==sizeof(((fd_microblock_hdr_t *)0)->hash), unexpected poh hash size );
 
