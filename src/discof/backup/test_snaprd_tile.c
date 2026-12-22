@@ -68,13 +68,14 @@ test_pread( int    fd,
 /* The fake ring finishes one read per wait, newest first, and only then
    writes to its buffer. */
 
-static fd_io_uring_sqe_t fake_sqes[ SNAPRD_READ_MAX ];
-static fd_io_uring_cqe_t fake_cqes[ SNAPRD_READ_MAX ];
+static fd_io_uring_sqe_t fake_sqes[ SNAPRD_IO_MAX ];
+static fd_io_uring_cqe_t fake_cqes[ SNAPRD_IO_MAX ];
 static atomic_uint       fake_reg[ 4 ]; /* sq head, sq tail, cq head, cq tail */
-static fd_io_uring_sqe_t fake_pending[ SNAPRD_READ_MAX ];
+static fd_io_uring_sqe_t fake_pending[ SNAPRD_IO_MAX ];
 static ulong             fake_pending_cnt;
 static ulong             fake_pending_max;
 static uint              fake_wait_cnt;
+static ulong             fake_read_cnt;
 
 static int
 test_submit( fd_io_uring_sq_t * sq,
@@ -83,9 +84,9 @@ test_submit( fd_io_uring_sq_t * sq,
              uint               flags ) {
   FD_TEST( ring_fd==RING_FD && flags==FD_IORING_ENTER_GETEVENTS && wait_cnt<=1U );
   for( ; fake_reg[0]!=sq->sqe_tail; fake_reg[0]++ ) {
-    fd_io_uring_sqe_t sqe = fake_sqes[ fake_reg[0] & (SNAPRD_READ_MAX-1UL) ];
+    fd_io_uring_sqe_t sqe = fake_sqes[ fake_reg[0] & (SNAPRD_IO_MAX-1UL) ];
     FD_TEST( sqe.opcode==FD_IORING_OP_READ && sqe.flags==FD_IOSQE_FIXED_FILE && !sqe.fd );
-    FD_TEST( fake_pending_cnt<SNAPRD_READ_MAX );
+    FD_TEST( fake_pending_cnt<SNAPRD_IO_MAX );
     fake_pending[ fake_pending_cnt++ ] = sqe;
   }
   atomic_store( sq->ktail, sq->sqe_tail );
@@ -96,10 +97,16 @@ test_submit( fd_io_uring_sq_t * sq,
   FD_TEST( fake_pending_cnt ); /* would hang */
   fd_io_uring_sqe_t sqe = fake_pending[ --fake_pending_cnt ];
   int res;
+  FD_TEST( sqe.len && sqe.len<=SNAPRD_IO_SZ );
+  /* the tile must pread whatever is missing */
   if(      !( fake_wait_cnt% 7U ) ) res = -EAGAIN;
-  else if( !( fake_wait_cnt%11U ) ) res = -ECANCELED; /* the tile must pread instead */
-  else                              res = (int)test_pread( DIRECT_FD, (void *)sqe.addr, sqe.len, (off_t)sqe.off );
-  fake_cqes[ fake_reg[3] & (SNAPRD_READ_MAX-1UL) ] = (fd_io_uring_cqe_t){ .user_data = sqe.user_data, .res = res };
+  else if( !( fake_wait_cnt%11U ) ) res = -ECANCELED;
+  else {
+    ulong len = fake_wait_cnt%13U ? sqe.len : fd_ulong_min( sqe.len, 8192UL );
+    res = (int)test_pread( DIRECT_FD, (void *)sqe.addr, len, (off_t)sqe.off );
+    fake_read_cnt++;
+  }
+  fake_cqes[ fake_reg[3] & (SNAPRD_IO_MAX-1UL) ] = (fd_io_uring_cqe_t){ .user_data = sqe.user_data, .res = res };
   fake_reg[3]++;
   return 0;
 }
@@ -139,8 +146,8 @@ setup( void ) {
 
   ctx->accdb           = shmem;
   ctx->accdb_direct_fd = DIRECT_FD;
-  ctx->ring->sq[0] = (fd_io_uring_sq_t) { .khead = &fake_reg[0], .ktail = &fake_reg[1], .sqes = fake_sqes, .depth = SNAPRD_READ_MAX };
-  ctx->ring->cq[0] = (fd_io_uring_cq_t) { .khead = &fake_reg[2], .ktail = &fake_reg[3], .cqes = fake_cqes, .depth = SNAPRD_READ_MAX };
+  ctx->ring->sq[0] = (fd_io_uring_sq_t) { .khead = &fake_reg[0], .ktail = &fake_reg[1], .sqes = fake_sqes, .depth = SNAPRD_IO_MAX };
+  ctx->ring->cq[0] = (fd_io_uring_cq_t) { .khead = &fake_reg[2], .ktail = &fake_reg[3], .cqes = fake_cqes, .depth = SNAPRD_IO_MAX };
   ctx->out.mem         = mem;
   ctx->out.chunk0      = fd_dcache_compact_chunk0( mem, dcache );
   ctx->out.wmark       = fd_dcache_compact_wmark( mem, dcache, MTU );
@@ -253,8 +260,8 @@ test_read( void ) {
   for( ulong lag=0UL; lag<DEPTH; lag++ ) {
     read_cnt = 0UL;
     FD_TEST( run_read( lag )==9UL );
-    /* 7 full frags take 4 short reads each, the two tails one each */
-    FD_TEST( read_cnt==7UL*4UL+2UL );
+    /* 7 full frags take 4 short preads each, the two tails one each */
+    if( ctx->ring->ioring_fd<0 ) FD_TEST( read_cnt==7UL*4UL+2UL );
   }
 
   /* no data on disk: one empty frag carrying eom, no read */
@@ -307,10 +314,13 @@ test_cancel( void ) {
   cr_avail[0] = DEPTH;
   after_credit( ctx, stem, &poll_in, &busy );
   FD_TEST( seqs[0]==seq && ctx->read_tail-ctx->read_head==SNAPRD_READ_MAX && fake_pending_cnt );
+  read_cnt      = 0UL;
+  fake_read_cnt = 0UL;
 
   after_frag( ctx, 0UL, 0UL, FD_SNAPMK_MSG_CTRL_ERROR, 0UL, 0UL, 0UL, stem );
   FD_TEST( ctx->state==SNAPRD_STATE_ERROR && seqs[0]==seq );
   FD_TEST( !fake_pending_cnt && fake_reg[0]==fake_reg[1] && ctx->read_head==ctx->read_tail && ctx->out.chunk==chunk );
+  FD_TEST( read_cnt==fake_read_cnt ); /* no preads for dropped frags */
   after_frag( ctx, 0UL, 1UL, FD_SNAPMK_MSG_CTRL_FAIL, 0UL, 0UL, 0UL, stem );
   FD_TEST( ctx->state==SNAPRD_STATE_IDLE && seqs[0]==seq+1UL );
 }
@@ -323,13 +333,17 @@ main( int     argc,
 
   /* blocking preads */
   ctx->ring->ioring_fd = -1;
+  ctx->read_max        = 1UL;
+  ctx->io_sz           = MTU;
   test_read();
   test_error();
   FD_TEST( !fake_pending_max );
 
   ctx->ring->ioring_fd = RING_FD;
+  ctx->read_max        = SNAPRD_READ_MAX;
+  ctx->io_sz           = SNAPRD_IO_SZ;
   test_read();
-  FD_TEST( fake_pending_max==SNAPRD_READ_MAX );
+  FD_TEST( fake_pending_max==SNAPRD_IO_MAX );
   test_error();
   test_cancel();
   test_read();

@@ -8798,7 +8798,7 @@ message MetricsSnapzpRegimeDurationNanos {
   uint64 backpressure_sleeping = 10;
 }
 
-// Duration of one read from the account database file
+// Time to read one fragment (up to 16 MiB) of the account database file, including time queued behind other fragments
 message MetricsSnaprdDiskReadDurationNanos {
   // [0, 10000) nanos
   uint64 b0 = 1;
@@ -13983,7 +13983,7 @@ message MetricsSnaprd {
   uint64 export_expected_bytes = 27;
   // Cumulative time blocked on I/O
   uint64 io_blocked_duration_nanos = 28;
-  // Duration of one read from the account database file
+  // Time to read one fragment (up to 16 MiB) of the account database file, including time queued behind other fragments
   MetricsSnaprdDiskReadDurationNanos disk_read_duration_nanos = 29;
 }
 
