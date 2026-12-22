@@ -134,6 +134,7 @@ verify_frames( ulong start_off,
                ulong end_off,
                ulong id_lo,
                ulong id_cnt,
+               ulong id_dead,
                ulong min_frames ) {
   ulong comp_sz = end_off - start_off;
   uchar * comp  = mmap( NULL, fd_ulong_align_up( comp_sz, 4096UL ), PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0 );
@@ -189,10 +190,11 @@ verify_frames( ulong start_off,
       FD_TEST( id >= id_lo && id < id_lo + id_cnt );
       FD_TEST( !seen[ id - id_lo ] );
       seen[ id - id_lo ] = 1;
-      FD_TEST( owner == id % 7UL );
-      FD_TEST( hdr->lamports == 1000UL + id );
-      FD_TEST( hdr->executable == (uchar)(id & 1UL) );
-      ulong want_len = test_acc_len( id );
+      int dead = id>=id_dead;
+      FD_TEST( owner == ( dead ? 0UL : id % 7UL ) );
+      FD_TEST( hdr->lamports == ( dead ? 0UL : 1000UL + id ) );
+      FD_TEST( hdr->executable == ( dead ? 0U : (uchar)(id & 1UL) ) );
+      ulong want_len = dead ? 0UL : test_acc_len( id );
       FD_TEST( hdr->data_len == want_len );
       uchar const * data = decomp + pos + sizeof(snap_acc_hdr_t);
       for( ulong j=0UL; j<want_len; j++ ) {
@@ -260,7 +262,7 @@ check_handlers( void ) {
   send_disk_frag( ctx, snapmk_buf, snaprd_buf, 0U, test_acc_len( 0UL ) );
   zip_flush( ctx );
   FD_TEST( ctx->sort_cnt==0U );
-  verify_frames( single_off, file_off, 0UL, 1UL, 1UL );
+  verify_frames( single_off, file_off, 0UL, 1UL, ULONG_MAX, 1UL );
 
   /* Mixed batched and multi-fragment accounts crossing RAW_BUF_SZ. */
   ulong multi_off = file_off;
@@ -301,13 +303,124 @@ check_handlers( void ) {
   }
   zip_flush( ctx );
   FD_TEST( ctx->sort_cnt==0U );
-  verify_frames( multi_off, file_off, 1UL, acc_cnt - 1UL, 2UL );
+  verify_frames( multi_off, file_off, 1UL, acc_cnt - 1UL, ULONG_MAX, 2UL );
   FD_TEST( ctx->stats.account_cnt==acc_cnt && ctx->stats.disk_account_cnt==acc_cnt );
 
   FD_TEST( 0==munmap( ctx,        fd_ulong_align_up( sizeof(fd_snapzp_t), 4096UL ) ) );
   FD_TEST( 0==munmap( pool,       fd_ulong_align_up( acc_cnt*sizeof(fd_accdb_accmeta_t), 4096UL ) ) );
   FD_TEST( 0==munmap( snaprd_buf, rd_cap ) );
   FD_TEST( 0==munmap( snapmk_buf, 4096UL ) );
+}
+
+static void
+delta_write( fd_accdb_t *       accdb,
+             fd_accdb_fork_id_t fork_id,
+             ulong              id,
+             ulong              lamports,
+             ulong              data_len ) {
+  uchar pubkey[ 32 ] = {0};
+  FD_STORE( ulong, pubkey, id );
+  fd_acc_t acc = fd_accdb_write_one( accdb, fork_id, pubkey );
+  acc.lamports   = lamports;
+  acc.executable = (int)(id & 1UL);
+  acc.data_len   = data_len;
+  acc.commit     = 1;
+  memset( acc.owner, 0, 32UL );
+  FD_STORE( ulong, acc.owner, id % 7UL );
+  for( ulong j=0UL; j<data_len; j++ ) acc.data[ j ] = (uchar)((id + j) & 0xffUL);
+  fd_accdb_unwrite_one( accdb, &acc );
+}
+
+static void
+delta_drain( fd_accdb_t * accdb ) {
+  int busy;
+  do {
+    busy = 0;
+    fd_accdb_background( accdb, &busy );
+  } while( busy );
+}
+
+/* check_delta drives msg_acc_delta through a readonly accdb join.  The
+   batches mix cached, on-disk and closed accounts, and a newer root
+   supersedes all of them before they are read. */
+
+static void
+check_delta( void ) {
+  ulong const id_cnt   = 190UL; /* 1 to 190, with five 3 MiB accounts */
+  ulong const id_dead  = 181UL; /* closed from here on */
+  ulong const cache_fp = 42UL<<20;
+  int   const mode     = FD_ACCDB_SNAPSHOTS_FULL_AND_INCR;
+
+  void * shmem_mem = aligned_alloc( fd_accdb_shmem_align(), fd_accdb_shmem_footprint( 1024UL, 32UL, 256UL, 32UL, cache_fp, 1UL, 1UL, mode ) );
+  FD_TEST( shmem_mem );
+  fd_accdb_shmem_t * shmem = fd_accdb_shmem_join(
+      fd_accdb_shmem_new( shmem_mem, 1024UL, 32UL, 256UL, 32UL, 12UL<<20, cache_fp, 1UL, 0, 77UL, 1UL, mode ) );
+  FD_TEST( shmem );
+  int db_fd = memfd_create( "test_snapzp_accdb", 0U );
+  FD_TEST( db_fd>=0 );
+
+  void * rw_mem = aligned_alloc( fd_accdb_align(), fd_accdb_footprint( 32UL, 1 ) );
+  void * ro_mem = aligned_alloc( fd_accdb_align(), fd_accdb_footprint( 32UL, 0 ) );
+  FD_TEST( rw_mem && ro_mem );
+  fd_accdb_t * accdb = fd_accdb_join( fd_accdb_new( rw_mem, shmem, db_fd, 0UL, NULL, NULL, 0UL, 1 ) );
+  FD_TEST( accdb );
+  fd_accdb_set_preevict_interval( accdb, 0L );
+
+  ulong         ro_epoch = ULONG_MAX;
+  fd_snapzp_t * ctx      = tile_new( 0UL );
+  ctx->accdb = fd_accdb_join_readonly( ro_mem, shmem, &ro_epoch, db_fd );
+  FD_TEST( ctx->accdb );
+
+  /* Only accounts in the full snapshot leave tombstones when closed. */
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, (fd_accdb_fork_id_t){ .val = USHORT_MAX } );
+  for( ulong id=id_dead; id<=id_cnt; id++ ) delta_write( accdb, root, id, 1UL, 0UL );
+  fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_START_FULL );
+  delta_drain( accdb );
+  fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_DONE );
+  delta_drain( accdb );
+
+  /* The 3 MiB accounts exceed their cache class, which evicts some. */
+  fd_accdb_fork_id_t snap = fd_accdb_attach_child( accdb, root );
+  for( ulong id=1UL; id<=id_cnt; id++ ) {
+    int dead = id>=id_dead;
+    delta_write( accdb, snap, id, dead ? 0UL : 1000UL + id, dead ? 0UL : test_acc_len( id ) );
+  }
+  fd_accdb_advance_root( accdb, snap );
+  delta_drain( accdb );
+  fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_START_INCR );
+  delta_drain( accdb );
+  FD_TEST( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+
+  /* Close or replace every account, reopening half of the closed. */
+  fd_accdb_fork_id_t next = fd_accdb_attach_child( accdb, snap );
+  for( ulong id=1UL; id<=id_cnt; id++ ) delta_write( accdb, next, id, id & 1UL, 0UL );
+  fd_accdb_advance_root( accdb, next );
+  delta_drain( accdb );
+
+  appendvec_slot_ticket = 600UL;
+  msg_start( ctx, &(fd_backup_start_msg_t){ .slot = 600UL, .slot_lo = 501UL, .root_gen = shmem->snap_gen } );
+  ctx->snap_fd = snap_fd;
+
+  ulong off    = file_off;
+  ulong cursor = 0UL;
+  while( cursor<shmem->max_accounts ) {
+    fd_backup_delta_msg_t batch = {0};
+    batch.cnt = (uint)fd_accdb_snap_delta( ctx->accdb, ctx->root_gen, &cursor, batch.acc_idx, FD_BACKUP_CACHE_PARA );
+    msg_acc_delta( ctx, &batch );
+  }
+  zip_flush( ctx );
+  verify_frames( off, file_off, 1UL, id_cnt, id_dead, 1UL );
+
+  fd_backup_done_msg_t const * stats = &ctx->stats;
+  FD_TEST( stats->account_cnt==id_cnt && stats->tombstone_cnt==id_cnt+1UL-id_dead );
+  FD_TEST( stats->cached_account_cnt && stats->disk_account_cnt );
+  FD_TEST( stats->cached_account_cnt+stats->disk_account_cnt+stats->tombstone_cnt==id_cnt );
+
+  FD_TEST( 0==munmap( ctx, fd_ulong_align_up( sizeof(fd_snapzp_t), 4096UL ) ) );
+  free( ro_mem );
+  free( rw_mem );
+  free( shmem_mem );
+  FD_TEST( !close( db_fd ) );
 }
 
 static void
@@ -420,6 +533,7 @@ main( int     argc,
   check_names( 100UL, 98UL, incr, 5UL );
 
   check_handlers();
+  check_delta();
   check_cancel( 0 );
   check_cancel( 1 );
   check_short_write();

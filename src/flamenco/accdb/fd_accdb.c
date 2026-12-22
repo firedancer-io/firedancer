@@ -3322,9 +3322,9 @@ fd_accdb_snapshot_sweeping( fd_accdb_t const * accdb ) {
   return !!FD_VOLATILE_CONST( accdb->shmem->keep_cnt );
 }
 
-/* Scan at most 64 KiB per call to keep read epochs short.  The epoch
-   prevents index reuse while we check generations.  The snapshot
-   pins matching versions until DONE. */
+/* Scan at most 64 KiB of bitmap per call to keep read epochs short.
+   The epoch prevents index reuse while we check generations.  The
+   snapshot pins matching versions until DONE. */
 
 #define SNAP_DELTA_BLOCKS_MAX (1024UL)
 

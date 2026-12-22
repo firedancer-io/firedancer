@@ -235,7 +235,10 @@ check_start_error( fd_snapmk_t * ctx,
 
   /* The next full sees the occupied partial name before pausing accdb. */
   start.base_slot = start.slot;
+  ctx->delta.progress = 7UL;
+  ctx->delta.expected = 9UL;
   FD_TEST( snap_start( ctx, stem, &start )==-1 && ctx->state==SNAPMK_STATE_FAIL );
+  FD_TEST( !ctx->delta.progress && !ctx->delta.expected );
   FD_TEST( snap_pool_select( ctx )==UINT_MAX );
   after_credit( ctx, stem, &poll, &busy );
   FD_TEST( seq==5UL && meta[4].sig==FD_SNAPMK_MSG_FAILED );

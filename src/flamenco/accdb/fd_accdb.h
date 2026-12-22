@@ -547,9 +547,10 @@ fd_accdb_snap_delta( fd_accdb_t * accdb,
                      uint *       out,
                      ulong        max );
 
-/* fd_accdb_snap_read_idx reads a version pinned by the current snapshot,
-   including its pubkey (32 bytes).  The other outputs follow
-   fd_accdb_read_one_nocache.  A tombstone returns FD_ACCDB_READ_ONE_NOCACHE_MISS. */
+/* fd_accdb_snap_read_idx reads a version pinned by the current
+   snapshot, including its pubkey (32 bytes).  The other outputs follow
+   fd_accdb_read_one_nocache.  A tombstone returns
+   FD_ACCDB_READ_ONE_NOCACHE_MISS. */
 
 int
 fd_accdb_snap_read_idx( fd_accdb_t * accdb,

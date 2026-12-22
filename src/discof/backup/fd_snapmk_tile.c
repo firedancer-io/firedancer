@@ -1892,6 +1892,10 @@ snap_start( fd_snapmk_t *                  ctx,
 
   if( FD_UNLIKELY( !snap_pool_refresh( ctx, stem, ctx->snap_max ) ) ) return 0;
 
+  ctx->delta.cursor   = 0UL;
+  ctx->delta.progress = 0UL;
+  ctx->delta.expected = 0UL;
+
   if( FD_UNLIKELY( incremental ) ) {
     ctx->metrics.snapshots_started[ FD_METRICS_ENUM_SNAP_TYPE_V_INCREMENTAL_IDX ]++;
     ctx->metrics.last_snapshot_slot_started_incremental = ctx->bank->f.slot;
@@ -1924,6 +1928,7 @@ snap_start( fd_snapmk_t *                  ctx,
   snapshot_sync_transition( ctx, FD_ACCDB_SNAPSHOT_SYNC_IDLE, sync_req, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
   FD_CHECK_CRIT( __atomic_load_n( &ctx->accdb_shmem->snap_gen, __ATOMIC_ACQUIRE )==ctx->root_gen,
                  "accdb keeps a different snapshot generation" );
+  if( FD_UNLIKELY( incremental ) ) ctx->delta.expected = ctx->accdb_shmem->snap_incr_cnt;
 
   atomic_store_explicit( ctx->file_off_p, 0UL, memory_order_relaxed );
   ctx->snap_idx = snap_idx;
@@ -1975,10 +1980,6 @@ snap_start( fd_snapmk_t *                  ctx,
     .acc_keep    = 1U,
     .visited_set = ctx->visited_set
   };
-
-  ctx->delta.cursor   = 0UL;
-  ctx->delta.progress = 0UL;
-  ctx->delta.expected = incremental ? ctx->accdb_shmem->snap_incr_cnt : 0UL;
 
   if( FD_LIKELY( !incremental ) ) visited_set_null( ctx->visited_set );
 
