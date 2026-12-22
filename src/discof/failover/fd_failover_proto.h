@@ -68,7 +68,7 @@ FD_STATIC_ASSERT( sizeof(fd_failover_hello_t)==64UL, wire_layout );
 /* Pre-TLS admission */
 #define FD_FAILOVER_ADMISSION_MAGIC  (0x314d44414c494146UL)
 #define FD_FAILOVER_ADMISSION_MAX    (2048UL)
-#define FD_FAILOVER_CLIENT_HELLO_MAX (1024UL)
+#define FD_FAILOVER_CLIENT_HELLO_MAX (1792UL)
 
 struct __attribute__((packed)) fd_failover_admission_start {
   ulong               magic;
