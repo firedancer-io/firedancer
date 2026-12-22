@@ -10,7 +10,7 @@ main( int     argc,
   /* One-txn microblocks (SMALL_MICROBLOCKS): largest shred-tile entry
      is header + FD_TPU_MTU. */
   ulong const M = sizeof(fd_entry_batch_header_t) + FD_TPU_MTU;
-  FD_TEST( M==4144UL );
+  FD_TEST( M==8240UL );
 
   /* Helper must fail closed on impossible inputs. */
   FD_TEST( !fd_shred_batch_pack_data_max( 0UL, M ) );

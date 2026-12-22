@@ -7,7 +7,7 @@
 struct __attribute__((aligned(64))) fd_txn_p {
   uchar payload[FD_TPU_MTU];
 
-  /* Keep metadata within 40 bytes so fd_txn_p_t fits in 4992 bytes. */
+  /* Keep metadata within 40 bytes so fd_txn_p_t fits in 9088 bytes. */
 
   /* Size of payload in bytes, at most FD_TPU_MTU. */
   ushort payload_sz;
@@ -65,7 +65,8 @@ struct __attribute__((aligned(64))) fd_txn_p {
 typedef struct fd_txn_p fd_txn_p_t;
 
 FD_STATIC_ASSERT( FD_TPU_MTU<=USHORT_MAX, fd_txn_p_payload_sz );
-FD_STATIC_ASSERT( sizeof(fd_txn_p_t)==4992UL, fd_txn_p_layout );
+FD_STATIC_ASSERT( FD_TPU_MTU==FD_TXN_MTU, fd_txn_p_payload_sz );
+FD_STATIC_ASSERT( sizeof(fd_txn_p_t)==9088UL, fd_txn_p_layout );
 
 #define TXN(txn_p) ((fd_txn_t *)( (txn_p)->_ ))
 

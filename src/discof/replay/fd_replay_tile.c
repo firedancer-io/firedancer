@@ -3147,7 +3147,9 @@ dispatch_task( fd_replay_tile_t *  ctx,
         fd_txn_p_copy( exec_msg->txn+i, fd_sched_get_txn( ctx->sched, txn_idx ) );
       }
       ulong exec_msg_sz = offsetof( fd_execrp_txn_sigverify_msg_t, txn )+task->txn_sigverify->cnt*sizeof(fd_txn_p_t);
-      fd_stem_publish( stem, exec_out->idx, (FD_EXECRP_TT_TXN_SIGVERIFY<<32) | task->txn_sigverify->exec_idx, exec_out->chunk, exec_msg_sz, 0UL, 0UL, 0UL );
+      /* exec_msg_sz can exceed USHORT_MAX, consumers derive it from the
+         message */
+      fd_stem_publish( stem, exec_out->idx, (FD_EXECRP_TT_TXN_SIGVERIFY<<32) | task->txn_sigverify->exec_idx, exec_out->chunk, 0UL, 0UL, 0UL, 0UL );
       exec_out->chunk = fd_dcache_compact_next( exec_out->chunk, exec_msg_sz, exec_out->chunk0, exec_out->wmark );
       break;
     };

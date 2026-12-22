@@ -2357,7 +2357,7 @@ test_next_auction( void ) {
 }
 
 /* BUNDLE_N in fd_pack.c */
-#define BUNDLE_ORDINAL_LIMIT (311843UL)
+#define BUNDLE_ORDINAL_LIMIT (309786UL)
 
 /* Inserts a bundle of cnt transactions with ids starting at id, and
    returns the signature of the middle one. */
@@ -2483,6 +2483,55 @@ test_bundle_deferral( void ) {
   FD_TEST( !fd_pack_verify( pack, pack_verify_scratch ) );
 }
 
+/* Builds the most expensive transaction from the derivation of
+   FD_PACK_MAX_TXN_COST in fd_pack_cost.h. */
+static void
+test_max_txn_cost( void ) {
+  static fd_txn_p_t txnp[1];
+  fd_memset( txnp, 0, sizeof(txnp) );
+  uchar const secp256k1[ 32 ] = { KECCAK_SECP_PROG_ID };
+
+  uchar * p = txnp->payload;
+  *p++ = (uchar)0x81;
+  *p++ = (uchar)FD_TXN_SIG_MAX;
+  *p++ = (uchar)0;
+  *p++ = (uchar)0;
+  FD_STORE( uint, p, 0xCU );                   p += 4UL;
+  fd_memset( p, 0xAB, 32UL );                  p += 32UL;
+  *p++ = (uchar)1;
+  *p++ = (uchar)FD_TXN_ACCT_ADDR_MAX;
+  for( ulong i=0UL; i<FD_TXN_ACCT_ADDR_MAX; i++ ) {
+    fd_memset( p, 0, 32UL );
+    FD_STORE( ulong, p, 0xA000UL+i );
+    p += 32UL;
+  }
+  fd_memcpy( p-32UL, secp256k1, 32UL );
+  FD_STORE( uint, p, UINT_MAX );               p += 4UL;
+  FD_STORE( uint, p, UINT_MAX );               p += 4UL;
+  ulong data_sz = FD_TXN_MTU - (ulong)(p-txnp->payload) - 4UL - FD_TXN_SIG_MAX*FD_TXN_SIGNATURE_SZ;
+  FD_TEST( data_sz==3274UL );
+  *p++ = (uchar)(FD_TXN_ACCT_ADDR_MAX-1UL);
+  *p++ = (uchar)0;
+  FD_STORE( ushort, p, (ushort)data_sz );      p += 2UL;
+  fd_memset( p, 0, data_sz );
+  *p = (uchar)16;                              p += data_sz;
+  fd_memset( p, 0x40, FD_TXN_SIG_MAX*FD_TXN_SIGNATURE_SZ );
+  p += FD_TXN_SIG_MAX*FD_TXN_SIGNATURE_SZ;
+
+  ulong sz = (ulong)(p-txnp->payload);
+  FD_TEST( sz==FD_TXN_MTU );
+  FD_TEST( fd_txn_parse( txnp->payload, sz, TXN( txnp ), NULL ) );
+
+  ulong precompile_sig_cnt = 0UL;
+  ulong cost = fd_pack_compute_cost( TXN( txnp ), txnp->payload, NULL, NULL, &precompile_sig_cnt, NULL, NULL );
+  FD_TEST( precompile_sig_cnt==16UL );
+  FD_TEST( cost==FD_PACK_MAX_TXN_COST );
+
+  /* A 17th precompile signature is rejected. */
+  txnp->payload[ TXN( txnp )->instr[ 0 ].data_off ] = (uchar)17;
+  FD_TEST( !fd_pack_compute_cost( TXN( txnp ), txnp->payload, NULL, NULL, NULL, NULL, NULL ) );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -2505,6 +2554,7 @@ main( int     argc,
   test_reject_writes_to_sysvars();
   test_copy_out();
   test_reject();
+  test_max_txn_cost();
   test_reject_blocklist();
   test_duplicate_sig();
   test_nonce();
