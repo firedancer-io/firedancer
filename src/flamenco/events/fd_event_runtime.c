@@ -91,9 +91,11 @@ fd_event_runtime_txn_emit( fd_txn_in_t  const * txn_in,
   ev.cost_loaded_accounts_data_size    = c->loaded_accounts_data_size_cost;
   ev.cost_allocated_accounts_data_size = c->allocated_accounts_data_size;
 
+  ulong acct_cnt = txn_out->accounts.is_setup ? txn_out->accounts.cnt : 0UL;
+
   /* account_diffs: walk per-txn writable accounts, compare prior vs current */
   ulong diff_cnt = 0UL;
-  for( ulong i=0UL; i<txn_out->accounts.cnt; i++ ) {
+  for( ulong i=0UL; i<acct_cnt; i++ ) {
     if( diff_cnt>=FD_EVENT_RUNTIME_TXN_ACCOUNT_DIFFS_MAX ) break;
     fd_acc_t const * acc = txn_out->accounts.account[ i ];
     if( FD_UNLIKELY( !acc ) ) continue;
@@ -127,9 +129,7 @@ fd_event_runtime_txn_emit( fd_txn_in_t  const * txn_in,
 
   /* writable / readonly account lists */
   ulong w_cnt = 0UL, r_cnt = 0UL;
-  for( ulong i=0UL; i<txn_out->accounts.cnt; i++ ) {
-    fd_acc_t const * acc = txn_out->accounts.account[ i ];
-    if( FD_UNLIKELY( !acc ) ) continue;
+  for( ulong i=0UL; i<acct_cnt; i++ ) {
     if( txn_out->accounts.is_writable[ i ] ) {
       if( w_cnt<FD_EVENT_RUNTIME_TXN_WRITABLE_ACCOUNTS_MAX ) fd_memcpy( ev.writable_accounts[ w_cnt++ ], txn_out->accounts.keys[ i ].uc, 32UL );
     } else {
