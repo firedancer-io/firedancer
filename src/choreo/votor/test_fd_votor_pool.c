@@ -1098,6 +1098,21 @@ test_fast_final_suppresses_notar_cert( void ) {
   add_vote_helper( ss, &votes[2], epoch_info, &t );
   FD_TEST( t.ok && t.o.certs_cnt==0UL );
 
+  /* After our skip, a certified parent and 2/5 notar stake still
+     trigger safe-to-notar even though the block is fast-finalized. */
+  ss = make_state( slot, epoch_info );
+  ss->own_rank = 2UL;
+  slot_state_notify_parent_known( ss, &g_states, &hash, t.o.bad );
+  slot_state_notify_parent_certified( ss, &g_states, &hash, t.o.bad );
+  fd_vote_t skip = fd_vote_construct_skip( sec_sign_fn, &g_state_sk[2], test_bls_public_key, slot, 2UL, STATE_SHRED_VERSION );
+  add_vote_helper( ss, &skip, epoch_info, &t );
+  FD_TEST( t.ok && t.o.certs_cnt==0UL && t.o.safe_to_notar_cnt==0UL );
+  slot_state_add_cert( ss, &fast_final );
+  add_vote_helper( ss, &votes[0], epoch_info, &t );
+  FD_TEST( t.ok && t.o.certs_cnt==0UL && t.o.safe_to_notar_cnt==1UL );
+  FD_TEST( t.o.safe_to_notar[0].slot==slot );
+  FD_TEST( !memcmp( &t.o.safe_to_notar[0].hash, &hash, sizeof(fd_block_hash_t) ) );
+
   /* One vote takes the stake from 2/5 to 4/5. */
   ss = make_state( slot, epoch_info );
   add_vote_helper( ss, &votes[0], epoch_info, &t );
