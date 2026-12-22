@@ -268,7 +268,8 @@ test_quic_send_protected_pkt_ex( fd_quic_conn_t * conn,
       .net_dport = FD_QUIC_SANDBOX_SELF_PORT,
     }},
     .rcv_time    = sandbox->wallclock,
-    .datagram_sz = (uint)pkt_sz,
+    /* Model a coalesced Initial in a minimum-sized UDP datagram. */
+    .datagram_sz = enc_level==fd_quic_enc_level_initial_id ? FD_QUIC_INITIAL_PAYLOAD_SZ_MIN : (uint)pkt_sz,
   };
   return fd_quic_process_quic_packet_v1( sandbox->quic, &pkt, pkt_buf, pkt_sz );
 }
@@ -762,6 +763,42 @@ FD_UNIT_TEST( quic_initial_fragments ) {
   FD_TEST( !memcmp( hs->rx_hs_buf, msg, sizeof(msg) ) );
   fd_quic_initial_key_t key = hs->initial_key;
   FD_TEST( fd_quic_initial_map_ele_query( state->initial_map, &key, NULL, state->hs_pool )==hs );
+
+  /* RFC 9000 section 14.1 applies to subsequent Initials too.  Send
+     the same PING on the original route with and without enough padding.
+     Keep the backing buffer the same size for both UDP payloads. */
+  fd_quic_conn_t * server = hs->context;
+  fd_quic_initial_t initial = {
+    .h0              = fd_quic_initial_h0(3),
+    .version         = 1,
+    .dst_conn_id_len = key.dcid.sz,
+    .src_conn_id_len = server->peer_cids[0].sz,
+    .pkt_num         = cnt,
+    .len             = FD_QUIC_INITIAL_PAYLOAD_SZ_MIN
+  };
+  fd_memcpy( initial.dst_conn_id, key.dcid.conn_id, initial.dst_conn_id_len );
+  fd_memcpy( initial.src_conn_id, server->peer_cids[0].conn_id, initial.src_conn_id_len );
+  ulong const before = quic->metrics.frame_rx_cnt[ FD_METRICS_ENUM_QUIC_FRAME_TYPE_V_PING_IDX ];
+  for( ulong sz=1199UL; sz<=1200UL; sz++ ) {
+    uchar packet[ 1500 ] = {0};
+    ulong const off = sizeof(fd_ip4_hdr_t)+sizeof(fd_udp_hdr_t);
+    fd_memcpy( packet, packets[0], off );
+    fd_udp_hdr_t * udp = (fd_udp_hdr_t *)(packet+sizeof(fd_ip4_hdr_t));
+    udp->net_len = fd_ushort_bswap( (ushort)(sizeof(fd_udp_hdr_t)+sz) );
+    uchar * buf = packet+off;
+    ulong hdr_sz = fd_quic_encode_initial( buf, sz, &initial );
+    FD_TEST( hdr_sz!=FD_QUIC_ENCODE_FAIL );
+    initial.len = sz-(hdr_sz-4UL);
+    FD_TEST( fd_quic_encode_initial( buf, sz, &initial )==hdr_sz );
+    uchar ping[ 1200 ] = { 0x01 };
+    ulong pkt_sz = sz;
+    fd_quic_crypto_keys_t * keys = &server->keys[level][0];
+    FD_TEST( fd_quic_crypto_encrypt( buf, &pkt_sz, buf, hdr_sz, ping, sz-hdr_sz-FD_QUIC_CRYPTO_TAG_SZ,
+                                     keys, keys, cnt )==FD_QUIC_SUCCESS );
+    FD_TEST( pkt_sz==sz );
+    fd_quic_process_packet( quic, packet, sizes[0], sandbox->wallclock );
+    FD_TEST( quic->metrics.frame_rx_cnt[ FD_METRICS_ENUM_QUIC_FRAME_TYPE_V_PING_IDX ]==before+(ulong)(sz==1200UL) );
+  }
   fd_quic_conn_free( quic, hs->context );
   FD_TEST( !fd_quic_initial_map_ele_query( state->initial_map, &key, NULL, state->hs_pool ) );
   fd_quic_fini( quic );
@@ -2344,6 +2381,42 @@ FD_UNIT_TEST( quic_initial_full_handshake_pool ) {
     FD_TEST( !quic->metrics.hs_evicted_cnt );
     fd_quic_fini( quic );
   }
+}
+
+static int
+test_quic_backpressure( void *                    ctx,
+                        fd_aio_pkt_info_t const * batch,
+                        ulong                     batch_cnt,
+                        ulong *                   opt_batch_idx,
+                        int                       flush ) {
+  (void)ctx; (void)batch; (void)batch_cnt; (void)flush;
+  if( opt_batch_idx ) *opt_batch_idx = 0UL;
+  return FD_AIO_ERR_AGAIN;
+}
+
+FD_UNIT_TEST( quic_retry_peer_close_buffered ) {
+  FD_TEST( fd_quic_sandbox_init( sandbox, FD_QUIC_ROLE_CLIENT ) );
+  fd_quic_t * quic = sandbox->quic;
+  fd_quic_conn_t * conn = fd_quic_connect(
+      quic, FD_QUIC_SANDBOX_PEER_IP4, FD_QUIC_SANDBOX_PEER_PORT,
+      FD_QUIC_SANDBOX_SELF_IP4, FD_QUIC_SANDBOX_SELF_PORT, sandbox->wallclock );
+  FD_TEST( conn );
+  conn->token_len = 46U;
+  fd_memset( conn->token, 0x41, conn->token_len );
+
+  /* Leave the token Initial queued, then let the peer close before
+     the network becomes writable again. */
+  fd_aio_t saved = quic->aio_tx;
+  quic->aio_tx.send_func = test_quic_backpressure;
+  fd_quic_conn_service( quic, conn, sandbox->wallclock );
+  FD_TEST( conn->tx_ptr!=conn->tx_buf_conn );
+  quic->aio_tx = saved;
+  conn->state = FD_QUIC_CONN_STATE_PEER_CLOSE;
+  fd_quic_conn_service( quic, conn, sandbox->wallclock );
+  FD_TEST( conn->state==FD_QUIC_CONN_STATE_DEAD );
+  FD_TEST( conn->tx_ptr==conn->tx_buf_conn );
+  FD_TEST( !fd_quic_sandbox_next_packet( sandbox ) );
+  fd_quic_fini( quic );
 }
 
 FD_UNIT_TEST( quic_initial_datagram_size ) {

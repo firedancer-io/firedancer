@@ -133,7 +133,7 @@ struct fd_quic_pkt {
   ulong              pkt_number;  /* quic packet number currently being decoded/parsed */
   long               rcv_time;    /* time packet was received */
   uint               enc_level;   /* encryption level */
-  uint               datagram_sz; /* length of the original datagram */
+  uint               datagram_sz; /* UDP payload size before splitting coalesced packets */
   uint               ack_flag   : 2; /* ORed together: 0-don't ack  1-ack  2-cancel ack */
   uint               retry_sent : 1; /* stop processing this datagram after Retry */
 # define ACK_FLAG_RQD     1

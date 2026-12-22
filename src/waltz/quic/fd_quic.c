@@ -1349,14 +1349,6 @@ fd_quic_handle_v1_initial( fd_quic_t *               quic,
       return FD_QUIC_PARSE_FAIL;
     }
 
-    /* According to RFC 9000 Section 14.1, INITIAL packets less than a
-       certain length must be discarded, and the connection may be closed.
-       (Mitigates UDP amplification) */
-    if( pkt->datagram_sz < FD_QUIC_INITIAL_PAYLOAD_SZ_MIN ) {
-      /* can't trust the included values, so can't reply */
-      return FD_QUIC_PARSE_FAIL;
-    }
-
     /* Early check: Is conn free? */
     if( FD_UNLIKELY( state->free_conn_list==UINT_MAX ) ) {
       FD_DEBUG( FD_LOG_DEBUG(( "ignoring conn request: no free conn slots" )) );
@@ -2279,13 +2271,18 @@ fd_quic_process_quic_packet_v1( fd_quic_t *     quic,
       return FD_QUIC_PARSE_FAIL;
     }
 
+    /* RFC 9000 section 14.1 applies before either connection lookup.
+       Count the entire UDP payload, including any coalesced packets. */
+    uchar long_packet_type = fd_quic_h0_long_packet_type( *cur_ptr );
+    if( FD_UNLIKELY( long_packet_type==FD_QUIC_PKT_TYPE_INITIAL &&
+                     quic->config.role==FD_QUIC_ROLE_SERVER &&
+                     pkt->datagram_sz<FD_QUIC_INITIAL_PAYLOAD_SZ_MIN ) ) return FD_QUIC_PARSE_FAIL;
+
     fd_quic_conn_id_t dcid = fd_quic_conn_id_new( long_hdr->dst_conn_id, long_hdr->dst_conn_id_len );
     if( dcid.sz == FD_QUIC_CONN_ID_SZ ) {
       conn = fd_quic_conn_query( state->conn_map, fd_ulong_load_8( dcid.conn_id ) );
     }
     fd_quic_conn_id_t scid = fd_quic_conn_id_new( long_hdr->src_conn_id, long_hdr->src_conn_id_len );
-
-    uchar long_packet_type = fd_quic_h0_long_packet_type( *cur_ptr );
 
     /* Before a server response, each fragment uses the client's
        original DCID.  Never use this route for other packet types. */
@@ -2464,7 +2461,7 @@ fd_quic_process_packet_impl( fd_quic_t * quic,
     return;
   }
 
-  fd_quic_pkt_t pkt = { .datagram_sz = (uint)data_sz };
+  fd_quic_pkt_t pkt = {0};
 
   pkt.rcv_time       = now;
   pkt.rtt_pkt_number = 0;
@@ -2523,6 +2520,7 @@ fd_quic_process_packet_impl( fd_quic_t * quic,
   /* update pointer + size */
   cur_ptr += rc;
   cur_sz   = pkt.udp->net_len - rc; /* replace with udp length */
+  pkt.datagram_sz = (uint)cur_sz;
 
   /* cur_ptr[0..cur_sz-1] should be payload */
 
@@ -3803,6 +3801,10 @@ fd_quic_conn_tx( fd_quic_t      * quic,
   /* max packet size */
   /* TODO probably should be called tx_max_udp_payload_sz */
   ulong tx_max_datagram_sz = conn->tx_max_datagram_sz;
+
+  /* A queued datagram predates the peer close.  Drop it before
+     considering a final close response (RFC 9000 section 10.2.2). */
+  if( FD_UNLIKELY( conn->state==FD_QUIC_CONN_STATE_PEER_CLOSE ) ) conn->tx_ptr = conn->tx_buf_conn;
 
   if( conn->tx_ptr != conn->tx_buf_conn ) {
     fd_quic_tx_buffered( quic, conn );

@@ -91,10 +91,29 @@ test_quic_hs( fd_quic_t * server_quic,
   fd_quic_conn_t * client_conn = fd_quic_connect( client_quic, FD_QUIC_TEST_SERVER_IP4, 0, FD_QUIC_TEST_CLIENT_IP4, 0, now );
   FD_TEST( client_conn );
 
+  /* Save the original Initial route before the server replies. */
+  fd_quic_service( client_quic, now );
+  fd_quic_state_t * state = fd_quic_get_state( server_quic );
+  fd_quic_tls_hs_t * hs = fd_quic_tls_hs_cache_ele_peek_head( &state->hs_cache, state->hs_pool );
+  FD_TEST( hs && hs->initial_mapped );
+  fd_quic_initial_key_t key = hs->initial_key;
+  FD_TEST( fd_quic_initial_map_ele_query( state->initial_map, &key, NULL, state->hs_pool )==hs );
+
+  fd_quic_conn_t * peer = hs->context;
+  int initial_discarded = 0;
   /* do general processing */
   for( ulong j = 0; j < 20; j++ ) {
     FD_LOG_INFO(( "running services" ));
     fd_quic_service( client_quic, now );
+    /* Check Initial key discard before the server confirms the
+       handshake and drops Handshake keys too (RFC 9001 4.9.1). */
+    if( !initial_discarded && !(peer->keys_avail & (1U<<fd_quic_enc_level_initial_id)) ) {
+      FD_TEST( peer->tls_hs==hs );
+      FD_TEST( peer->keys_avail & (1U<<fd_quic_enc_level_handshake_id) );
+      FD_TEST( !hs->initial_mapped );
+      FD_TEST( !fd_quic_initial_map_ele_query( state->initial_map, &key, NULL, state->hs_pool ) );
+      initial_discarded = 1;
+    }
     fd_quic_service( server_quic, now );
     validate_quic_hs_tls_cache( client_quic );
     validate_quic_hs_tls_cache( server_quic );
@@ -107,6 +126,7 @@ test_quic_hs( fd_quic_t * server_quic,
 
   fflush( fd_quic_test_pcap );
   FD_TEST( server_complete && client_complete );
+  FD_TEST( initial_discarded && server_conn==peer );
 
   /* TODO detect missing QUIC transport params */
 
