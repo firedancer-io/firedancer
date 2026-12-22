@@ -1,5 +1,6 @@
 #include "fd_accdb_shmem.h"
 #include "fd_accdb_private.h"
+#include "fd_accdb_delta.h"
 
 #include "../../util/log/fd_log.h"
 
@@ -53,6 +54,11 @@ fd_accdb_shmem_join( void * shtc ) {
   return accdb;
 }
 
+/* Budget up to 80 MB for versions held by a running snapshot.
+   Rooting waits for DONE if the next fork could overflow the list. */
+
+#define FD_ACCDB_KEEP_MAX (20000000UL)
+
 ulong
 fd_accdb_shmem_footprint( ulong max_accounts,
                           ulong max_live_slots,
@@ -61,7 +67,7 @@ fd_accdb_shmem_footprint( ulong max_accounts,
                           ulong cache_footprint,
                           ulong acquire_acct_max,
                           ulong joiner_cnt,
-                          ulong max_incremental_accounts ) {
+                          int   snapshot_mode ) {
   if( FD_UNLIKELY( !max_accounts    ) ) return 0UL;
   if( FD_UNLIKELY( !max_live_slots  ) ) return 0UL;
   if( FD_UNLIKELY( !max_account_writes_per_slot) ) return 0UL;
@@ -98,8 +104,8 @@ fd_accdb_shmem_footprint( ulong max_accounts,
   ulong cache_class_max[ FD_ACCDB_CACHE_CLASS_CNT ];
   if( FD_UNLIKELY( !fd_accdb_cache_class_cnt( cache_footprint, acquire_acct_max, cache_class_max ) ) ) return 0UL;
 
-  if( FD_UNLIKELY( max_incremental_accounts>UINT_MAX ) ) return 0UL;
-  ulong delta_chain_cnt = fd_ulong_pow2_up( (max_incremental_accounts>>1) + (max_incremental_accounts&1UL) );
+  ulong keep_max    = snapshot_mode ? fd_ulong_min( max_accounts, FD_ACCDB_KEEP_MAX ) : 0UL;
+  ulong delta_words = snapshot_mode==FD_ACCDB_SNAPSHOTS_FULL_AND_INCR ? fd_accdb_delta_word_cnt( max_accounts ) : 0UL;
 
   ulong l;
   l = FD_LAYOUT_INIT;
@@ -117,9 +123,8 @@ fd_accdb_shmem_footprint( ulong max_accounts,
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
     l = FD_LAYOUT_APPEND( l, alignof(fd_accdb_cache_line_t), cache_class_max[c]*fd_accdb_cache_slot_sz[c]   );
   }
-  l = FD_LAYOUT_APPEND( l, alignof(uint),            delta_chain_cnt*sizeof(uint)                            );
-  l = FD_LAYOUT_APPEND( l, alignof(fd_accdb_delta_t),max_incremental_accounts*sizeof(fd_accdb_delta_t)       );
-  l = FD_LAYOUT_APPEND( l, alignof(uint),            max_incremental_accounts*sizeof(uint)                   );
+  l = FD_LAYOUT_APPEND( l, FD_ACCDB_DELTA_ALIGN,     delta_words*sizeof(ulong)                               );
+  l = FD_LAYOUT_APPEND( l, alignof(uint),            keep_max*sizeof(uint)                                   );
   return FD_LAYOUT_FINI( l, FD_ACCDB_SHMEM_ALIGN );
 }
 
@@ -135,7 +140,7 @@ fd_accdb_shmem_new( void * shmem,
                     int    bundle_enabled,
                     ulong  seed,
                     ulong  joiner_cnt,
-                    ulong  max_incremental_accounts ) {
+                    int    snapshot_mode ) {
   if( FD_UNLIKELY( !shmem ) ) {
     FD_LOG_WARNING(( "NULL shmem" ));
     return NULL;
@@ -268,16 +273,8 @@ fd_accdb_shmem_new( void * shmem,
      rather than as silent cache corruption at runtime. */
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) FD_TEST( cache_class_max[ c ]<=FD_ACCDB_CACHE_LINE_MAX );
 
-  if( FD_UNLIKELY( max_incremental_accounts>UINT_MAX ) ) {
-    FD_LOG_WARNING(( "max_incremental_accounts must be at most %u", UINT_MAX ));
-    return NULL;
-  }
-
-  ulong delta_chain_cnt = fd_ulong_pow2_up( (max_incremental_accounts>>1) + (max_incremental_accounts&1UL) );
-  if( FD_UNLIKELY( delta_chain_cnt>UINT_MAX ) ) {
-    FD_LOG_WARNING(( "max_incremental_accounts must be at most %u", UINT_MAX ));
-    return NULL;
-  }
+  ulong keep_max    = snapshot_mode ? fd_ulong_min( max_accounts, FD_ACCDB_KEEP_MAX ) : 0UL;
+  ulong delta_words = snapshot_mode==FD_ACCDB_SNAPSHOTS_FULL_AND_INCR ? fd_accdb_delta_word_cnt( max_accounts ) : 0UL;
 
   FD_SCRATCH_ALLOC_INIT( l, shmem );
   fd_accdb_shmem_t * accdb = FD_SCRATCH_ALLOC_APPEND( l, FD_ACCDB_SHMEM_ALIGN,     sizeof(fd_accdb_shmem_t)                                );
@@ -296,9 +293,8 @@ fd_accdb_shmem_new( void * shmem,
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
     _cache_regions[ c ] = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_cache_line_t), cache_class_max[c]*fd_accdb_cache_slot_sz[c]        );
   }
-  void * _delta_map  = FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),             delta_chain_cnt*sizeof(uint)                      );
-  void * _delta_pool = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_delta_t), max_incremental_accounts*sizeof(fd_accdb_delta_t) );
-  void * _keep       = FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),             max_incremental_accounts*sizeof(uint)             );
+  void * _delta      = FD_SCRATCH_ALLOC_APPEND( l, FD_ACCDB_DELTA_ALIGN,      delta_words*sizeof(ulong)                         );
+  void * _keep       = FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),             keep_max*sizeof(uint)                             );
 
   fd_memset( _acc_map, 0xFF, chain_cnt*sizeof(uint) );
 
@@ -339,8 +335,6 @@ fd_accdb_shmem_new( void * shmem,
 
   deferred_free_dlist_t * deferred_free = deferred_free_dlist_join( deferred_free_dlist_new( _deferred_free_dlist ) );
   FD_TEST( deferred_free );
-
-  fd_memset( _delta_map, 0xFF, delta_chain_cnt*sizeof(uint) );
 
   accdb->seed = seed;
   accdb->root_fork_id = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
@@ -401,6 +395,7 @@ fd_accdb_shmem_new( void * shmem,
   accdb->epoch          = 1UL;
   accdb->snapshot_sync  = FD_ACCDB_SNAPSHOT_SYNC_IDLE;
   accdb->keep_off       = (ulong)_keep - (ulong)shmem;
+  accdb->keep_max       = keep_max;
   fd_accdb_shmem_snap_reset( accdb );
   accdb->joiner_cnt     = 0UL;
   for( ulong i=0UL; i<FD_ACCDB_MAX_JOINERS; i++ ) accdb->joiner_epochs[ i ].val = ULONG_MAX;
@@ -409,13 +404,10 @@ fd_accdb_shmem_new( void * shmem,
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) accdb->cache_region_off[ c ] = (ulong)_cache_regions[ c ] - (ulong)shmem;
   fd_accdb_shmem_cache_alloc_reset( accdb );
 
-  accdb->delta.seed       = seed+1UL;
-  accdb->delta.chain_off  = (ulong)_delta_map - (ulong)shmem;
-  accdb->delta.chain_cnt  = (uint)delta_chain_cnt;
-  accdb->delta.chain_mask = (uint)delta_chain_cnt - 1U;
-  accdb->delta.ele_off    = (ulong)_delta_pool - (ulong)shmem;
-  accdb->delta.ele_max    = max_incremental_accounts;
-  accdb->delta.head       = 0UL;
+  accdb->delta.bits_off    = (ulong)_delta - (ulong)shmem;
+  accdb->delta.word_cnt    = delta_words;
+  accdb->delta.reset_ticks = 0UL;
+  fd_accdb_shmem_delta_reset( accdb, 0UL );
 
   memset( accdb->shmetrics, 0, sizeof( fd_accdb_shmem_metrics_t ) );
   accdb->shmetrics->accounts_capacity = max_accounts;

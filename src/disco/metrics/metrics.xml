@@ -2235,17 +2235,19 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="DiskWrittenBytes" summary="Compressed bytes written to snapshot files" />
     <gauge name="CacheProgressBytes" summary="Bytes of the accounts database cache region scanned so far for the snapshot being created. Resets when a snapshot starts and holds at the total once the cached accounts phase finishes. Stays zero for an incremental snapshot, which does not scan the cache" />
     <gauge name="CacheExpectedBytes" summary="Size of the accounts database cache region a cached accounts phase scans" />
-    <gauge name="IncrementalAccountProgress" summary="Accounts changed since the base snapshot that have been written so far for the incremental snapshot being created. Resets when a snapshot starts, and stays zero for a full snapshot, which has no changed account walk" />
-    <gauge name="IncrementalAccountExpected" summary="Accounts changed since the base snapshot, sampled when the incremental snapshot started; 0 for a full snapshot. Replay may record more changes while the job runs, so progress can exceed this" />
+    <gauge name="IncrementalAccountProgress" summary="Account records dispatched for the current incremental snapshot, including tombstones. Zero for a full snapshot" />
+    <gauge name="IncrementalAccountExpected" summary="Account records required at the start of the incremental snapshot. Zero for a full snapshot" />
     <counter name="IoBlockedDurationNanos" source="ticks" summary="Cumulative time blocked on I/O" />
     <histogram name="DiskWriteDurationNanos" min="10000" max="10000000000" source="ticks">
         <summary>Duration of one write to the snapshot file</summary>
     </histogram>
     <counter name="CompressDurationNanos" source="ticks" summary="Cumulative time spent compressing data" />
-    <gauge name="IncrementalAccountUsed" summary="Distinct accounts changed in rooted slots since the last full snapshot job started; saturates at IncrementalAccountCapacity" />
-    <gauge name="IncrementalAccountCapacity" summary="Maximum changed accounts that can be tracked; once reached, no incremental snapshot can be created until the next full snapshot" />
+    <gauge name="IncrementalAccountUsed" summary="Account records required for an incremental snapshot of the current root, including tombstones" />
+    <gauge name="IncrementalAccountCapacity" summary="Account index slots covered by the incremental snapshot bitmap. Zero when disabled" />
     <gauge name="DiskAllocatedBytes" summary="Logical bytes allocated across managed snapshot files, including partial and retained files" />
     <counter name="SnapshotFailed" enum="SnapType" summary="Snapshot creation jobs that failed, by snapshot type" />
+    <gauge name="IncrementalTombstoneCount" summary="Deleted accounts retained at the current root for incremental snapshots" />
+    <gauge name="LastDeltaResetDurationNanos" summary="Time spent reclaiming tombstones and resetting the bitmap at the start of the most recent full snapshot, 0 if none" />
 </tile>
 
 <tile name="snapzp">

@@ -235,7 +235,10 @@ check_start_error( fd_snapmk_t * ctx,
 
   /* The next full sees the occupied partial name before pausing accdb. */
   start.base_slot = start.slot;
+  ctx->delta.progress = 7UL;
+  ctx->delta.expected = 9UL;
   FD_TEST( snap_start( ctx, stem, &start )==-1 && ctx->state==SNAPMK_STATE_FAIL );
+  FD_TEST( !ctx->delta.progress && !ctx->delta.expected );
   FD_TEST( snap_pool_select( ctx )==UINT_MAX );
   after_credit( ctx, stem, &poll, &busy );
   FD_TEST( seq==5UL && meta[4].sig==FD_SNAPMK_MSG_FAILED );
@@ -604,7 +607,7 @@ check_cancel( int             incremental,
   /* Discard late data and keep the first error. */
   ulong data = fd_frag_meta_ctl( FD_BACKUP_ORIG_DISK_FRAG, 0, 0, 0 );
   FD_TEST( !returnable_frag( ctx, 0UL, 0UL, 0UL, 0UL, 32UL, data, 0UL, 32UL, stem ) );
-  FD_TEST( !returnable_frag( ctx, 2UL, 0UL, FD_BACKUP_ERR_TOO_MANY_ACCOUNTS, 0UL, 0UL, error, 0UL, 0UL, stem ) );
+  FD_TEST( !returnable_frag( ctx, 2UL, 0UL, FD_BACKUP_ERR_MISSING_BASE, 0UL, 0UL, error, 0UL, 0UL, stem ) );
   after_credit( ctx, stem, &poll, &busy );
   FD_TEST( seqs[2]==1UL && !ctx->reset_sent );
 
@@ -645,16 +648,16 @@ check_cancel( int             incremental,
   FD_TEST( ctx->metrics.snapshots_failed[ type ]==failed_before+1UL );
   FD_TEST( !close( fd ) && !unlink( path ) );
 
-  /* accdb can reject an incremental before any worker starts. */
+  /* A missing base can reject an incremental before any worker starts. */
   if( incremental ) {
     ctx->state = SNAPMK_STATE_FAIL;
-    ctx->error = FD_BACKUP_ERR_TOO_MANY_ACCOUNTS;
+    ctx->error = FD_BACKUP_ERR_MISSING_BASE;
     fd_event_tl = &reporter;
     after_credit( ctx, stem, &poll, &busy );
     fd_event_tl = NULL;
     FD_TEST( ctx->state==SNAPMK_STATE_SLEEP && !ctx->error );
-    FD_TEST( seqs[2]==4UL && msg->failed.err==FD_BACKUP_ERR_TOO_MANY_ACCOUNTS );
-    FD_TEST( event_seq==2UL && event->result==FD_EVENT_SNAPSHOT_CREATED_RESULT_TOO_MANY_INCREMENTAL_ACCOUNTS );
+    FD_TEST( seqs[2]==4UL && msg->failed.err==FD_BACKUP_ERR_MISSING_BASE );
+    FD_TEST( event_seq==2UL && event->result==FD_EVENT_SNAPSHOT_CREATED_RESULT_WRITE_FAILED );
     FD_TEST( ctx->metrics.snapshots_failed[ type ]==failed_before+2UL );
     FD_TEST( seqs[0]==ack[0] && seqs[1]==ack[1] );
   }

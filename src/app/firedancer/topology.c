@@ -294,7 +294,7 @@ setup_topo_accdb( fd_topo_t *  topo,
                   ulong        cache_footprint,
                   int          bundle_enabled,
                   ulong        joiner_cnt,
-                  ulong        max_incremental_accounts ) {
+                  int          snapshot_mode ) {
   fd_topo_obj_t * obj = fd_topob_obj( topo, "accdb", wksp_name );
 
   ulong seed;
@@ -306,17 +306,17 @@ setup_topo_accdb( fd_topo_t *  topo,
   FD_CHECK_ERR( partition_sz, "invalid [development.accdb.partition_size_gib]: must be non-zero" );
   partition_cnt = fd_ulong_min( partition_cnt, FD_ACCDB_FILE_SZ_MAX/partition_sz );
 
-  FD_TEST( fd_pod_insertf_ulong( topo->props, max_accounts,       "obj.%lu.max_accounts",       obj->id ) );
-  FD_TEST( fd_pod_insertf_ulong( topo->props, max_live_slots,     "obj.%lu.max_live_slots",     obj->id ) );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, max_accounts,                "obj.%lu.max_accounts",                obj->id ) );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, max_live_slots,              "obj.%lu.max_live_slots",              obj->id ) );
   FD_TEST( fd_pod_insertf_ulong( topo->props, max_account_writes_per_slot, "obj.%lu.max_account_writes_per_slot", obj->id ) );
-  FD_TEST( fd_pod_insertf_ulong( topo->props, partition_cnt,      "obj.%lu.partition_cnt",      obj->id ) );
-  FD_TEST( fd_pod_insertf_ulong( topo->props, partition_sz,       "obj.%lu.partition_sz",       obj->id ) );
-  FD_TEST( fd_pod_insertf_ulong( topo->props, cache_footprint,    "obj.%lu.cache_footprint",    obj->id ) );
-  FD_TEST( fd_pod_insertf_ulong( topo->props, acquire_acct_max,   "obj.%lu.acquire_acct_max",   obj->id ) );
-  FD_TEST( fd_pod_insertf_ulong( topo->props, (ulong)!!bundle_enabled, "obj.%lu.bundle_enabled", obj->id ) );
-  FD_TEST( fd_pod_insertf_ulong( topo->props, joiner_cnt,         "obj.%lu.joiner_cnt",         obj->id ) );
-  FD_TEST( fd_pod_insertf_ulong( topo->props, max_incremental_accounts, "obj.%lu.max_incremental_accounts", obj->id ) );
-  FD_TEST( fd_pod_insertf_ulong( topo->props, seed,               "obj.%lu.seed",               obj->id ) );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, partition_cnt,               "obj.%lu.partition_cnt",               obj->id ) );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, partition_sz,                "obj.%lu.partition_sz",                obj->id ) );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, cache_footprint,             "obj.%lu.cache_footprint",             obj->id ) );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, acquire_acct_max,            "obj.%lu.acquire_acct_max",            obj->id ) );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, (ulong)!!bundle_enabled,     "obj.%lu.bundle_enabled",              obj->id ) );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, joiner_cnt,                  "obj.%lu.joiner_cnt",                  obj->id ) );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, (ulong)snapshot_mode,        "obj.%lu.snapshot_mode",               obj->id ) );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, seed,                        "obj.%lu.seed",                        obj->id ) );
 
   return obj;
 }
@@ -359,8 +359,6 @@ fd_topo_initialize( config_t * config ) {
     FD_CHECK_ERR( !config->firedancer.snapshots.incremental_snapshot_interval_blocks ||
                   config->firedancer.snapshots.max_incremental_snapshots_to_keep,
                   "[snapshots.max_incremental_snapshots_to_keep] must be nonzero when incremental snapshot production is enabled" );
-    FD_CHECK_ERR( config->firedancer.snapshots.max_incremental_snapshot_accounts,
-                  "[snapshots.max_incremental_snapshot_accounts] must be nonzero when [layout.snapzp_tile_count] is nonzero" );
   }
 
   fd_topo_t * topo = fd_topob_new( &config->topo, config->name );
@@ -1364,6 +1362,12 @@ fd_topo_initialize( config_t * config ) {
   ulong accdb_joiners = 3UL+execle_tile_cnt+execrp_tile_cnt+resolv_tile_cnt
                       + fd_ulong_if( snapshots_enabled, snapin_tile_cnt, 1UL );
   ulong partition_sz = config->development.accdb.partition_size_gib*(1UL<<30UL);
+  int snapshot_mode = FD_ACCDB_SNAPSHOTS_OFF;
+  if( snapmk_enabled ) {
+    snapshot_mode = config->firedancer.snapshots.incremental_snapshot_interval_blocks
+                  ? FD_ACCDB_SNAPSHOTS_FULL_AND_INCR
+                  : FD_ACCDB_SNAPSHOTS_FULL_ONLY;
+  }
   fd_topo_obj_t * accdb_obj = setup_topo_accdb( topo, "accdb_data",
       config->firedancer.accounts.max_accounts,
       config->firedancer.runtime.max_live_slots,
@@ -1373,7 +1377,7 @@ fd_topo_initialize( config_t * config ) {
       config->firedancer.accounts.cache_size_gib*(1UL<<30UL),
       config->tiles.bundle.enabled,
       accdb_joiners,
-      snapmk_enabled ? config->firedancer.snapshots.max_incremental_snapshot_accounts : 0UL );
+      snapshot_mode );
   fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "accdb", 0UL ) ], accdb_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
   fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "replay", 0UL ) ], accdb_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
   if( FD_UNLIKELY( !snapshots_enabled ) ) {

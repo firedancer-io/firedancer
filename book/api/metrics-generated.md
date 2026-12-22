@@ -2234,16 +2234,18 @@
 | <span class="metrics-name">snapmk_&#8203;disk_&#8203;written_&#8203;bytes</span> | counter | Compressed bytes written to snapshot files |
 | <span class="metrics-name">snapmk_&#8203;cache_&#8203;progress_&#8203;bytes</span> | gauge | Bytes of the accounts database cache region scanned so far for the snapshot being created. Resets when a snapshot starts and holds at the total once the cached accounts phase finishes. Stays zero for an incremental snapshot, which does not scan the cache |
 | <span class="metrics-name">snapmk_&#8203;cache_&#8203;expected_&#8203;bytes</span> | gauge | Size of the accounts database cache region a cached accounts phase scans |
-| <span class="metrics-name">snapmk_&#8203;incremental_&#8203;account_&#8203;progress</span> | gauge | Accounts changed since the base snapshot that have been written so far for the incremental snapshot being created. Resets when a snapshot starts, and stays zero for a full snapshot, which has no changed account walk |
-| <span class="metrics-name">snapmk_&#8203;incremental_&#8203;account_&#8203;expected</span> | gauge | Accounts changed since the base snapshot, sampled when the incremental snapshot started; 0 for a full snapshot. Replay may record more changes while the job runs, so progress can exceed this |
+| <span class="metrics-name">snapmk_&#8203;incremental_&#8203;account_&#8203;progress</span> | gauge | Account records dispatched for the current incremental snapshot, including tombstones. Zero for a full snapshot |
+| <span class="metrics-name">snapmk_&#8203;incremental_&#8203;account_&#8203;expected</span> | gauge | Account records required at the start of the incremental snapshot. Zero for a full snapshot |
 | <span class="metrics-name">snapmk_&#8203;io_&#8203;blocked_&#8203;duration_&#8203;nanos</span> | counter | Cumulative time blocked on I/O |
 | <span class="metrics-name">snapmk_&#8203;disk_&#8203;write_&#8203;duration_&#8203;nanos</span> | histogram | Duration of one write to the snapshot file |
 | <span class="metrics-name">snapmk_&#8203;compress_&#8203;duration_&#8203;nanos</span> | counter | Cumulative time spent compressing data |
-| <span class="metrics-name">snapmk_&#8203;incremental_&#8203;account_&#8203;used</span> | gauge | Distinct accounts changed in rooted slots since the last full snapshot job started; saturates at IncrementalAccountCapacity |
-| <span class="metrics-name">snapmk_&#8203;incremental_&#8203;account_&#8203;capacity</span> | gauge | Maximum changed accounts that can be tracked; once reached, no incremental snapshot can be created until the next full snapshot |
+| <span class="metrics-name">snapmk_&#8203;incremental_&#8203;account_&#8203;used</span> | gauge | Account records required for an incremental snapshot of the current root, including tombstones |
+| <span class="metrics-name">snapmk_&#8203;incremental_&#8203;account_&#8203;capacity</span> | gauge | Account index slots covered by the incremental snapshot bitmap. Zero when disabled |
 | <span class="metrics-name">snapmk_&#8203;disk_&#8203;allocated_&#8203;bytes</span> | gauge | Logical bytes allocated across managed snapshot files, including partial and retained files |
 | <span class="metrics-name">snapmk_&#8203;snapshot_&#8203;failed</span><br/>{snap_&#8203;type="<span class="metrics-enum">full</span>"} | counter | Snapshot creation jobs that failed, by snapshot type (Full snapshot) |
 | <span class="metrics-name">snapmk_&#8203;snapshot_&#8203;failed</span><br/>{snap_&#8203;type="<span class="metrics-enum">incremental</span>"} | counter | Snapshot creation jobs that failed, by snapshot type (Incremental snapshot) |
+| <span class="metrics-name">snapmk_&#8203;incremental_&#8203;tombstone_&#8203;count</span> | gauge | Deleted accounts retained at the current root for incremental snapshots |
+| <span class="metrics-name">snapmk_&#8203;last_&#8203;delta_&#8203;reset_&#8203;duration_&#8203;nanos</span> | gauge | Time spent reclaiming tombstones and resetting the bitmap at the start of the most recent full snapshot, 0 if none |
 
 </div>
 

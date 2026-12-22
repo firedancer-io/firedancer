@@ -46,6 +46,7 @@ static char const * const cfg_str_deprecated[] = {
   "[consensus]\n  wait_for_vote_to_start_leader = false",
   "[consensus]\n  wait_for_vote_to_start_leader = 42",
   "[development.bundle]\n  buffer_size_kib = 2048",
+  "[snapshots]\n  max_incremental_snapshot_accounts = 20000000",
 };
 
 static char const cfg_str_iavf[] =

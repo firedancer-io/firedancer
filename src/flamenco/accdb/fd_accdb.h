@@ -117,10 +117,11 @@ fd_accdb_join( void * shaccdb );
    external_epoch_slots[] pointer and defers partition reclamation
    accordingly, the same way it does for in-shmem joiner_epochs[].
 
-   Only fd_accdb_read_one_nocache, fd_accdb_read_one_snap,
-   fd_accdb_read_one_meta, fd_accdb_read_batch_meta, fd_accdb_exists,
-   fd_accdb_lamports, fd_accdb_data_len, and fd_accdb_metrics are
-   supported on a readonly join; any other API is undefined behavior. */
+   Only fd_accdb_read_one_nocache, fd_accdb_snap_delta,
+   fd_accdb_snap_read_idx, fd_accdb_read_one_meta, fd_accdb_read_batch_meta,
+   fd_accdb_exists, fd_accdb_lamports, fd_accdb_data_len, and
+   fd_accdb_metrics are supported on a readonly join; any other API is
+   undefined behavior. */
 
 fd_accdb_t *
 fd_accdb_join_readonly( void *             ljoin,
@@ -139,19 +140,6 @@ fd_accdb_snapshot_load_begin( fd_accdb_t * accdb );
 
 void
 fd_accdb_snapshot_load_end( fd_accdb_t * accdb );
-
-/* fd_accdb_snapshot_recover_delta appends into the accdb delta set the
-   accounts modified at fork_id.
-
-   This is intended to be used after booting off an incremental snapshot
-   and allows the validator to create additional incremental snaps.
-
-   Not thread safe: assumes no one but the calling thread is accessing
-   accdb deltas.  Returns 0 on success, -1 if the delta map is too small. */
-
-int
-fd_accdb_snapshot_recover_delta( fd_accdb_t *       accdb,
-                                 fd_accdb_fork_id_t fork_id );
 
 /* fd_accdb_snapshot_recovery_t captures layer-0 write head metadata.
    Used by fd_accdb_snapshot_{save,revert}_whead to save and restore
@@ -539,22 +527,6 @@ fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
                            uchar *            out_data,
                            ulong *            out_data_len );
 
-/* fd_accdb_read_one_snap is fd_accdb_read_one_nocache for snapshot
-   producers: reads the version of pubkey that a snapshot of root
-   generation snap_gen holds, even after rooting moved past it.  Only
-   valid while that snapshot runs (fd_accdb.c "Snapshot keep").
-   Read-only joins may call it. */
-
-int
-fd_accdb_read_one_snap( fd_accdb_t *  accdb,
-                        uint          snap_gen,
-                        uchar const * pubkey,
-                        ulong *       out_lamports,
-                        int *         out_executable,
-                        uchar *       out_owner,
-                        uchar *       out_data,
-                        ulong *       out_data_len );
-
 /* fd_accdb_snapshot_sweeping returns 1 while accdb still frees what the
    last snapshot kept.  accdb starts the next snapshot only after that,
    so a caller should not pin a snapshot bank (and so the root) until
@@ -562,6 +534,34 @@ fd_accdb_read_one_snap( fd_accdb_t *  accdb,
 
 int
 fd_accdb_snapshot_sweeping( fd_accdb_t const * accdb );
+
+/* fd_accdb_snap_delta returns up to max marked account indices for
+   the running incremental.  Start *cursor at zero.  Each call scans
+   bounded work and may return zero before *cursor reaches max_accounts.
+   Indices remain valid until snapshot DONE. */
+
+ulong
+fd_accdb_snap_delta( fd_accdb_t * accdb,
+                     uint         snap_gen,
+                     ulong *      cursor,
+                     uint *       out,
+                     ulong        max );
+
+/* fd_accdb_snap_read_idx reads a version pinned by the current
+   snapshot, including its pubkey (32 bytes).  The other outputs follow
+   fd_accdb_read_one_nocache.  A tombstone returns
+   FD_ACCDB_READ_ONE_NOCACHE_MISS. */
+
+int
+fd_accdb_snap_read_idx( fd_accdb_t * accdb,
+                        uint         snap_gen,
+                        uint         idx,
+                        uchar *      out_pubkey,
+                        ulong *      out_lamports,
+                        int *        out_executable,
+                        uchar *      out_owner,
+                        uchar *      out_data,
+                        ulong *      out_data_len );
 
 /* Reads owner (32 bytes) and data length without acquiring account data.
    Uses cache when available, otherwise reads only the owner from disk.

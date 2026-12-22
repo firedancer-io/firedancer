@@ -2,6 +2,9 @@ $(call add-hdrs,fd_accdb.h fd_accdb_base.h fd_accdb_cache.h fd_accdb_shmem.h)
 $(call add-objs,fd_accdb fd_accdb_cache fd_accdb_shmem,fd_flamenco)
 $(call add-objs,fd_accdb_tile,fd_disco) # TODO: MOVE TO DISCOF
 
+$(call make-unit-test,test_accdb_delta,test_accdb_delta,fd_util)
+$(call run-unit-test,test_accdb_delta)
+
 ifdef FD_HAS_HOSTED
 $(call make-unit-test,test_accdb,test_accdb,fd_flamenco fd_ballet fd_util)
 $(call run-unit-test,test_accdb)
