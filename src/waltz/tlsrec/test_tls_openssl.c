@@ -678,12 +678,29 @@ post_handshake_traffic( fd_peer_t *   f,
   exchange_app_data( f, o, 5000UL, frag_sz, rng );
 }
 
-/* check_established asserts the common post-handshake invariants and
-   that both stacks derived identical traffic secrets. */
+/* GROUP_HYBRID is how OpenSSL reports X25519MLKEM768, which has no NID.
+   OpenSSL before 3.5 does not implement it. */
+
+#define GROUP_HYBRID (TLSEXT_nid_unknown|FD_TLS_GROUP_X25519MLKEM768)
+
+static int
+ossl_has_hybrid( void ) {
+  SSL_CTX * ctx = SSL_CTX_new( TLS_method() );
+  OSSL_TEST( ctx );
+  int ok = SSL_CTX_set1_groups_list( ctx, "X25519MLKEM768" )==1;
+  ERR_clear_error();
+  SSL_CTX_free( ctx );
+  return ok;
+}
+
+/* check_established asserts the common post-handshake invariants, that
+   the handshake used the given group, and that both stacks derived
+   identical traffic secrets. */
 
 static void
 check_established( fd_peer_t *   f,
-                   ossl_peer_t * o ) {
+                   ossl_peer_t * o,
+                   int           group ) {
   if( FD_UNLIKELY( f->failed ) )
     FD_LOG_ERR(( "case \"%s\": fd side failed: tlsrec %d-%s, hs state %u, reason %u-%s, openssl alert rx %d tx %d",
                  cur_case, f->err, fd_tlsrec_strerror( f->err ), f->conn->hs.base.state,
@@ -699,7 +716,7 @@ check_established( fd_peer_t *   f,
 
   CASE_TEST( 0==strcmp( SSL_get_version( o->ssl ), "TLSv1.3" ) );
   CASE_TEST( 0==strcmp( SSL_CIPHER_get_name( SSL_get_current_cipher( o->ssl ) ), "TLS_AES_128_GCM_SHA256" ) );
-  CASE_TEST( SSL_get_negotiated_group( o->ssl )==NID_X25519 );
+  CASE_TEST( (int)SSL_get_negotiated_group( o->ssl )==group );
   CASE_TEST( !SSL_session_reused( o->ssl ) );
 
   int fd_is_client = !f->conn->hs.base.server;
@@ -866,7 +883,9 @@ test_fd_client_matrix( pki_t * p, fd_rng_t * rng ) {
 
   cert_t const * trust[] = { &p->root_ed25519 };
   ulong n_cases = 0UL;
+  int   hybrid_max = ossl_has_hybrid();
 
+  for( int hybrid=0; hybrid<=hybrid_max; hybrid++ )
   for( ulong vi=0UL; vi<sizeof(variants)/sizeof(variants[0]); vi++ )
   for( int verify=VERIFY_NONE; verify<=VERIFY_X509; verify++ )
   for( int client_auth=0; client_auth<3; client_auth++ )  /* 0: none  1: cert  2: requested, none installed */
@@ -875,8 +894,8 @@ test_fd_client_matrix( pki_t * p, fd_rng_t * rng ) {
   for( ulong fi=0UL; fi<FRAG_CNT; fi++ ) {
     struct srv_variant const * v = &variants[ vi ];
     char name[ 160 ];
-    snprintf( name, sizeof(name), "fd client: %s verify=%d client_auth=%d alpn=%d small_frag=%d frag=%lu",
-              v->name, verify, client_auth, alpn, small_frag, frag_sizes[fi] );
+    snprintf( name, sizeof(name), "fd client: %s hybrid=%d verify=%d client_auth=%d alpn=%d small_frag=%d frag=%lu",
+              v->name, hybrid, verify, client_auth, alpn, small_frag, frag_sizes[fi] );
     cur_case = name;
     n_cases++;
 
@@ -903,7 +922,7 @@ test_fd_client_matrix( pki_t * p, fd_rng_t * rng ) {
     ossl_peer_init( o, &(ossl_cfg_t){
       .is_server = 1, .cert = v->leaf, .chain = v->chain, .chain_cnt = v->chain_cnt,
       .trust = trust, .trust_cnt = client_auth ? 1UL : 0UL, .require_peer_cert = client_auth==1,
-      .alpn = alpn ? "h2,http/1.1" : NULL,
+      .alpn = alpn ? "h2,http/1.1" : NULL, .groups = hybrid ? "X25519MLKEM768:X25519" : "X25519",
       .max_send_frag = small_frag ? 512L : 0L,
     } );
     fd_peer_init( f, &(fd_cfg_t){
@@ -913,7 +932,7 @@ test_fd_client_matrix( pki_t * p, fd_rng_t * rng ) {
     }, rng );
 
     pump( f, o, frag_sizes[fi] );
-    check_established( f, o );
+    check_established( f, o, hybrid ? GROUP_HYBRID : NID_X25519 );
 
     CASE_TEST( 0==strcmp( SSL_get_servername( o->ssl, TLSEXT_NAMETYPE_host_name ), "www.example.com" ) );
     CASE_TEST( ossl_alpn_selected_is( o, alpn ? "http/1.1" : NULL ) );
@@ -1080,20 +1099,29 @@ test_fd_client_failures( pki_t * p, fd_rng_t * rng ) {
 
 static void
 test_fd_server_matrix( pki_t * p, fd_rng_t * rng ) {
-  char const * const group_lists[] = { "X25519", "P-256:X25519", "X25519:P-256" };
-  int const expect_hrr[]           = { 0,        1,              0              };
+  /* OpenSSL sends a key share for the first group only */
+  struct { char const * list; int group; int hrr; } const groups[] = {
+    { "X25519",                      NID_X25519,   0 },
+    { "P-256:X25519",                NID_X25519,   1 },
+    { "X25519:P-256",                NID_X25519,   0 },
+    { "X25519MLKEM768",              GROUP_HYBRID, 0 },
+    { "X25519MLKEM768:X25519",       GROUP_HYBRID, 0 },
+    { "X25519:X25519MLKEM768",       NID_X25519,   0 },
+    { "P-256:X25519:X25519MLKEM768", GROUP_HYBRID, 1 },
+  };
+  ulong group_cnt = ossl_has_hybrid() ? 7UL : 3UL;
   cert_t const * trust[] = { &p->root_ed25519 };
   ulong n_cases = 0UL;
 
   for( int mock=0; mock<2; mock++ )
-  for( ulong gi=0UL; gi<3UL; gi++ )
+  for( ulong gi=0UL; gi<group_cnt; gi++ )
   for( int no_mb=0; no_mb<2; no_mb++ )
   for( int alpn=0; alpn<2; alpn++ )
   for( int sigalgs_ed=0; sigalgs_ed<2; sigalgs_ed++ )
   for( ulong fi=0UL; fi<FRAG_CNT; fi++ ) {
     char name[ 160 ];
     snprintf( name, sizeof(name), "fd server: mock=%d groups=%s no_middlebox=%d alpn=%d sigalgs_ed25519_only=%d frag=%lu",
-              mock, group_lists[gi], no_mb, alpn, sigalgs_ed, frag_sizes[fi] );
+              mock, groups[gi].list, no_mb, alpn, sigalgs_ed, frag_sizes[fi] );
     cur_case = name;
     n_cases++;
 
@@ -1112,7 +1140,7 @@ test_fd_server_matrix( pki_t * p, fd_rng_t * rng ) {
       .is_server = 0, .cert = &p->cli_ed25519,
       .trust = trust, .trust_cnt = mock ? 0UL : 1UL,  /* mock certs carry a bogus signature */
       .host = "fd.test", .alpn = alpn ? "h2,solana-tpu" : NULL,
-      .groups = group_lists[gi], .sigalgs = sigalgs_ed ? "ed25519" : NULL,
+      .groups = groups[gi].list, .sigalgs = sigalgs_ed ? "ed25519" : NULL,
       .no_middlebox = no_mb,
     } );
     fd_peer_init( f, &(fd_cfg_t){
@@ -1121,9 +1149,9 @@ test_fd_server_matrix( pki_t * p, fd_rng_t * rng ) {
     }, rng );
 
     pump( f, o, frag_sizes[fi] );
-    check_established( f, o );
+    check_established( f, o, groups[gi].group );
 
-    CASE_TEST( f->conn->hs.srv.hello_retry==expect_hrr[gi] );
+    CASE_TEST( f->conn->hs.srv.hello_retry==groups[gi].hrr );
     uchar cli_pub[ 32 ];
     ossl_cert_raw_ed25519( &p->cli_ed25519, cli_pub );
     CASE_TEST( 0==memcmp( f->conn->hs.srv.client_pubkey, cli_pub, 32UL ) );

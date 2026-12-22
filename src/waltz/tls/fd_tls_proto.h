@@ -49,7 +49,8 @@ typedef struct fd_tls_ext_server_name fd_tls_ext_server_name_t;
    Type: FD_TLS_EXT_TYPE_SUPPORTED_GROUPS */
 
 struct fd_tls_ext_supported_groups {
-  uchar x25519 : 1;
+  uchar x25519         : 1;
+  uchar x25519mlkem768 : 1;
 };
 
 typedef struct fd_tls_ext_supported_groups fd_tls_ext_supported_groups_t;
@@ -71,13 +72,6 @@ struct fd_tls_ext_signature_algorithms {
 
 typedef struct fd_tls_ext_signature_algorithms fd_tls_ext_signature_algorithms_t;
 
-struct fd_tls_key_share {
-  uchar has_x25519 : 1;
-  uchar x25519[ 32 ];
-};
-
-typedef struct fd_tls_key_share fd_tls_key_share_t;
-
 /* fd_tls_ext_opaque_t holds a pointer to opaque serialized extension
    data.  Lifetime of buf depends on context -- Look for documentation
    in usages of this structure.
@@ -97,6 +91,24 @@ struct fd_tls_ext_opaque {
 };
 
 typedef struct fd_tls_ext_opaque fd_tls_ext_opaque_t;
+
+/* X25519MLKEM768 key shares (draft-ietf-tls-ecdhe-mlkem)
+   client: ML-KEM-768 public key || X25519 public key
+   server: ML-KEM-768 ciphertext || X25519 public key */
+
+#define FD_TLS_X25519MLKEM768_CLIENT_SHARE_SZ (1216UL)
+#define FD_TLS_X25519MLKEM768_SERVER_SHARE_SZ (1120UL)
+
+/* x25519mlkem768 points to the serialized key share.  When decoding,
+   its lifetime is that of the message. */
+
+struct fd_tls_key_share {
+  uchar               has_x25519 : 1;
+  uchar               x25519[ 32 ];
+  fd_tls_ext_opaque_t x25519mlkem768;
+};
+
+typedef struct fd_tls_key_share fd_tls_key_share_t;
 typedef struct fd_tls_ext_opaque fd_tls_ext_quic_tp_t;
 typedef struct fd_tls_ext_opaque fd_tls_ext_alpn_t;
 
@@ -269,8 +281,9 @@ typedef struct fd_tls_finished fd_tls_finished_t;
 
 /* TLS supported_groups extension */
 
-#define FD_TLS_GROUP_SECP256R1 ((ushort)23)
-#define FD_TLS_GROUP_X25519    ((ushort)29)
+#define FD_TLS_GROUP_SECP256R1      ((ushort)23)
+#define FD_TLS_GROUP_X25519         ((ushort)29)
+#define FD_TLS_GROUP_X25519MLKEM768 ((ushort)0x11ec)
 
 /* TLS supported_versions extension */
 
@@ -429,6 +442,7 @@ fd_tls_encode_server_hello( fd_tls_server_hello_t const * in,
 
 long
 fd_tls_encode_hello_retry_request( fd_tls_server_hello_t const * in,
+                                   ushort                        group,
                                    uchar *                       wire,
                                    ulong                         wire_sz );
 

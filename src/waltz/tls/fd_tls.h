@@ -28,9 +28,11 @@
 
    ### Key Exchange
 
-   Peers exchange symmetric keys using X25519, an Elliptic Curve Diffie-
-   Hellman key exchange scheme using Curve25519.  Pre-shared keys and
-   other key exchange schemes are currently not supported.
+   Peers exchange symmetric keys using X25519MLKEM768, a post-quantum
+   hybrid of ML-KEM-768 and X25519 (an Elliptic Curve Diffie-Hellman key
+   exchange scheme using Curve25519).  Peers that do not support it fall
+   back to X25519.  Clients send key shares for both groups.  Pre-shared
+   keys and other key exchange schemes are currently not supported.
 
    ### Data Confidentiality and Integratity
 
@@ -67,7 +69,10 @@
      https://datatracker.ietf.org/doc/html/rfc7748
 
      RFC 5288: AES Galois Counter Mode (GCM) Cipher Suites for TLS
-     https://datatracker.ietf.org/doc/html/rfc5288 */
+     https://datatracker.ietf.org/doc/html/rfc5288
+
+     Post-quantum hybrid ECDHE-MLKEM Key Agreement for TLSv1.3
+     https://datatracker.ietf.org/doc/draft-ietf-tls-ecdhe-mlkem/ */
 
 /* Constants **********************************************************/
 
@@ -217,7 +222,9 @@ extern char const fd_tls13_srv_sign_prefix[ 98 ];
    across multiple TLS handshakes. */
 
 struct fd_tls {
-  /* CSPRNG, caller-provided.  caller is responsible for reseeding. */
+  /* CSPRNG, caller-provided.  caller is responsible for reseeding.
+     Used to generate ML-KEM secrets, thus must be seeded from
+     cryptographically secure randomness. */
   fd_chacha_rng_t *   rng;
   fd_tls_secrets_fn_t secrets_fn;
   fd_tls_sendmsg_fn_t sendmsg_fn;
@@ -283,7 +290,8 @@ struct fd_tls {
   /* Flags */
   ulong quic            :  1;
   ulong req_client_cert :  1;  /* server: send CertificateRequest */
-  ulong _flags_reserved : 62;
+  ulong x25519_only     :  1;  /* do not negotiate X25519MLKEM768 */
+  ulong _flags_reserved : 61;
 };
 
 typedef struct fd_tls fd_tls_t;
@@ -304,6 +312,7 @@ typedef struct fd_tls fd_tls_t;
 #define FD_TLS_REASON_NO_X509         (10)  /* no X.509 cert installed */
 #define FD_TLS_REASON_WRONG_PUBKEY    (11)  /* peer cert has different pubkey than expected */
 #define FD_TLS_REASON_ED25519_FAIL    (12)  /* Ed25519 signature validation failed */
+#define FD_TLS_REASON_MLKEM_FAIL      (13)  /* invalid ML-KEM-768 public key */
 #define FD_TLS_REASON_SECP256R1_FAIL  (14)  /* ECDSA P-256 signature validation failed */
 #define FD_TLS_REASON_RSA_FAIL        (15)  /* RSA-PSS signature validation failed */
 

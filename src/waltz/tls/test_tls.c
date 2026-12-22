@@ -270,6 +270,18 @@ test_tls_vectors( void ) {
   fd_memcpy( dup_share+38, dup_share+2, 4UL );
   share = (fd_tls_key_share_t){0};
   FD_TEST( fd_tls_decode_key_share_list( &share, dup_share, sizeof(dup_share) )==-FD_TLS_ALERT_ILLEGAL_PARAMETER );
+  uchar dup_hybrid[] = { 0,10, 0x11,0xec,0,1,0, 0x11,0xec,0,1,0 };
+  share = (fd_tls_key_share_t){0};
+  FD_TEST( fd_tls_decode_key_share_list( &share, dup_hybrid, sizeof(dup_hybrid) )==-FD_TLS_ALERT_ILLEGAL_PARAMETER );
+  uchar short_wire[128] = {0};
+  fd_tls_client_hello_t ch = { .signature_algorithms = { .ed25519=1 } };
+  long ch_sz = fd_tls_encode_client_hello( &ch, short_wire, sizeof(short_wire) );
+  FD_TEST( ch_sz>0L );
+  FD_TEST( short_wire[50]==0 && short_wire[51]==FD_TLS_EXT_KEY_SHARE );
+  fd_memset( short_wire+56, 0, 36UL );
+  FD_STORE( ushort, short_wire+56, fd_ushort_bswap( FD_TLS_GROUP_X25519MLKEM768 ) );
+  short_wire[59] = 32;
+  FD_TEST( fd_tls_decode_client_hello( &ch, short_wire, (ulong)ch_sz )==-FD_TLS_ALERT_ILLEGAL_PARAMETER );
   uchar const empty_share[] = { 0,4, 0xfa,0xfa,0,0 };
   FD_TEST( fd_tls_decode_key_share_list( &share, empty_share, sizeof(empty_share) )==-FD_TLS_ALERT_DECODE_ERROR );
   uchar const bad_alpn[][6] = {
@@ -296,6 +308,7 @@ test_tls_vectors( void ) {
 #include "../../ballet/ed25519/fd_ed25519.h"
 #include "../../ballet/ed25519/fd_x25519.h"
 #include "../../ballet/hmac/fd_hmac.h"
+#include "../../ballet/mlkem/fd_mlkem768.h"
 
 static test_record_buf_t test_server_out = {0};
 static test_record_buf_t test_client_out = {0};
@@ -414,6 +427,7 @@ test_tls_pair( fd_rng_t * rng ) {
   fd_tls_client_handshake( client, cli_hs, NULL, 0UL, FD_TLS_LEVEL_INITIAL );
   /* ServerHello, EncryptedExtensions, Certificate, CertificateVerify, Finished */
   test_tls_server_respond( server, srv_hs );
+  FD_TEST( test_server_out.records[ 0 ].cur>FD_TLS_X25519MLKEM768_SERVER_SHARE_SZ );
   /* Finished */
   test_tls_client_respond( client, cli_hs );
   /* Process final Finished */
@@ -494,6 +508,110 @@ test_tls_client_hello_required_extensions( fd_rng_t * rng ) {
   test_record_reset( &test_server_out );
   fd_tls_delete( fd_tls_leave( server ) );
   fd_tls_delete( fd_tls_leave( client ) );
+}
+
+/* test_tls_group_select checks which key exchange group the server picks
+   given the groups (bit 0: X25519MLKEM768, bit 1: X25519) and key
+   shares advertised by the client. */
+
+static void
+test_tls_group_select( fd_rng_t * rng ) {
+  fd_tls_t client[1], server[1];
+  prepare_tls_pair( rng, client, server );
+
+  uchar seed  [ FD_MLKEM768_SEED_SZ ]; for( ulong b=0UL; b<sizeof(seed); b++ ) seed[b] = fd_rng_uchar( rng );
+  uchar sk    [ FD_MLKEM768_PRIVKEY_SZ ];
+  uchar hybrid[ FD_TLS_X25519MLKEM768_CLIENT_SHARE_SZ ];
+  fd_mlkem768_keygen( hybrid, sk, seed );
+  fd_memcpy( hybrid+FD_MLKEM768_PUBKEY_SZ, client->kex_public_key, 32UL );
+
+# define H FD_TLS_GROUP_X25519MLKEM768
+# define X FD_TLS_GROUP_X25519
+  static struct {
+    int    groups;
+    int    shares;
+    int    bad_pk;
+    int    x25519_only;
+    ushort retry;  /* group requested by HelloRetryRequest */
+    int    shares2;
+    ushort select; /* 0 if failed */
+    long   alert;
+  } const cases[] = {
+    { .groups=3, .shares=3,                      .select=H },
+    { .groups=3, .shares=1,                      .select=H },
+    { .groups=3, .shares=2,                      .select=X },
+    { .groups=2, .shares=2,                      .select=X },
+    { .groups=2, .shares=3,                      .select=X },
+    { .groups=1, .shares=1,                      .select=H },
+    { .groups=3, .shares=0, .retry=H, .shares2=1, .select=H },
+    { .groups=1, .shares=2, .retry=H, .shares2=1, .select=H },
+    { .groups=2, .shares=0, .retry=X, .shares2=2, .select=X },
+    { .groups=3, .shares=0, .retry=H, .shares2=2, .alert=FD_TLS_ALERT_ILLEGAL_PARAMETER },
+    { .groups=3, .shares=0, .retry=H, .shares2=0, .alert=FD_TLS_ALERT_ILLEGAL_PARAMETER },
+    { .groups=3, .shares=3, .bad_pk=1,           .alert=FD_TLS_ALERT_ILLEGAL_PARAMETER },
+    { .groups=0, .shares=3,                      .alert=FD_TLS_ALERT_HANDSHAKE_FAILURE },
+    { .groups=3, .shares=3, .x25519_only=1,      .select=X },
+    { .groups=1, .shares=1, .x25519_only=1,      .alert=FD_TLS_ALERT_HANDSHAKE_FAILURE },
+    { .groups=3, .shares=1, .x25519_only=1, .retry=X, .shares2=2, .select=X },
+  };
+
+  for( ulong i=0UL; i<sizeof(cases)/sizeof(cases[0]); i++ ) {
+    fd_tls_estate_srv_t hs[1]; FD_TEST( fd_tls_estate_srv_new( hs ) );
+    test_server_hs = hs;
+    test_record_reset( &test_server_out );
+    uchar pk0[2] = { hybrid[0], hybrid[1] };
+    server->x25519_only = !!cases[i].x25519_only;
+    if( cases[i].bad_pk ) { hybrid[0] = 0xff; hybrid[1] |= 0x0f; }
+
+    for( int retry=0; retry<=!!cases[i].retry; retry++ ) {
+      int   shares = retry ? cases[i].shares2 : cases[i].shares;
+      uchar wire[ 2048 ];
+      ulong sz = 4UL;
+      fd_memset( wire, 0, 39UL ); /* random, empty session ID */
+      wire[4] = 3; wire[5] = 3;
+      sz += 35UL;
+      static uchar const mid[] = { 0,2, 0x13,0x01, 1,0 };
+      fd_memcpy( wire+sz, mid, sizeof(mid) ); sz += sizeof(mid);
+      ulong ext_off = sz; sz += 2UL;
+      static uchar const versions[] = { 2, 3,4 };
+      static uchar const sigalgs [] = { 0,2, 8,7 };
+      sz = test_tls_append_ext( wire, sz, ext_off, FD_TLS_EXT_SUPPORTED_VERSIONS,   versions, sizeof(versions) );
+      sz = test_tls_append_ext( wire, sz, ext_off, FD_TLS_EXT_SIGNATURE_ALGORITHMS, sigalgs,  sizeof(sigalgs)  );
+      uchar groups[] = { 0,6, 0,23, 0,23, 0,23 };
+      if( cases[i].groups&1 ) FD_STORE( ushort, groups+4, fd_ushort_bswap( H ) );
+      if( cases[i].groups&2 ) FD_STORE( ushort, groups+6, fd_ushort_bswap( X ) );
+      sz = test_tls_append_ext( wire, sz, ext_off, FD_TLS_EXT_SUPPORTED_GROUPS, groups, sizeof(groups) );
+      uchar ks[ 1300 ]; ulong ks_sz = 2UL;
+      if( shares&2 ) ks_sz = test_tls_append_ext( ks, ks_sz, 0UL, X, client->kex_public_key, 32 );
+      if( shares&1 ) ks_sz = test_tls_append_ext( ks, ks_sz, 0UL, H, hybrid, sizeof(hybrid) );
+      FD_STORE( ushort, ks, fd_ushort_bswap( (ushort)( ks_sz-2UL ) ) );
+      sz = test_tls_append_ext( wire, sz, ext_off, FD_TLS_EXT_KEY_SHARE, ks, (ushort)ks_sz );
+      fd_tls_msg_hdr_t hdr = { .type=FD_TLS_MSG_CLIENT_HELLO, .sz=fd_uint_to_tls_u24( (uint)(sz-4UL) ) };
+      FD_TEST( fd_tls_encode_msg_hdr( &hdr, wire, 4UL )==4L );
+
+      long res = fd_tls_server_handshake( server, hs, wire, sz, FD_TLS_LEVEL_INITIAL );
+      test_record_t * rec = test_record_recv( &test_server_out );
+      if( cases[i].retry && !retry ) {
+        FD_TEST( res==(long)sz && hs->hello_retry );
+        FD_TEST( rec && fd_ushort_bswap( FD_LOAD( ushort, rec->buf+rec->cur-2UL ) )==cases[i].retry );
+      } else if( cases[i].alert ) {
+        FD_TEST( res==-cases[i].alert && !rec );
+        if( cases[i].bad_pk ) FD_TEST( hs->base.reason==FD_TLS_REASON_MLKEM_FAIL );
+      } else {
+        FD_TEST( res==(long)sz && rec );
+        fd_tls_server_hello_t sh = {0};
+        FD_TEST( fd_tls_decode_server_hello( &sh, rec->buf+4UL, rec->cur-4UL )==(long)( rec->cur-4UL ) );
+        FD_TEST( !!sh.key_share.x25519mlkem768.buf==( cases[i].select==H ) );
+        FD_TEST( sh.key_share.has_x25519          ==( cases[i].select==X ) );
+      }
+    }
+    hybrid[0] = pk0[0]; hybrid[1] = pk0[1];
+    fd_tls_estate_srv_delete( hs );
+  }
+# undef H
+# undef X
+  test_server_hs = NULL;
+  test_record_reset( &test_server_out );
 }
 
 static void
@@ -1741,6 +1859,7 @@ main( int     argc,
   test_tls_vectors();
   test_tls_pair( rng );
   test_tls_client_hello_required_extensions( rng );
+  test_tls_group_select( rng );
   test_tls_client_wrong_ciphersuite( rng );
   test_tls_server_wrong_ciphersuite( rng );
   test_tls_psk_requires_modes( rng );
