@@ -1073,6 +1073,41 @@ test_notar_cert_implies_notar_fallback( void ) {
   free( em );
 }
 
+/* Fast-final takes precedence over notar for the same block. */
+
+static void
+test_fast_final_suppresses_notar_cert( void ) {
+  generate_validators( 3UL );
+  g_state_info[0].stake = 2UL;
+  g_state_info[1].stake = 2UL;
+  void * em; fd_epoch_info_t * epoch_info = make_epoch( 3UL, &em );
+  ulong slot = 1UL;
+  fd_block_hash_t hash; state_random_hash( &hash );
+  fd_vote_t votes[3];
+  for( ulong i=0UL; i<3UL; i++ )
+    votes[i] = fd_vote_construct_notar( sec_sign_fn, &g_state_sk[i], test_bls_public_key, slot, &hash, (ushort)i, STATE_SHRED_VERSION );
+  out_t t;
+
+  /* A fast-final cert arrived before local notar votes reached 3/5. */
+  slot_state_t * ss = make_state( slot, epoch_info );
+  fd_vote_notar_t nv[2] = { votes[0].notar, votes[1].notar };
+  fd_cert_t fast_final = cert_build_fast_final( nv, 2UL, epoch_info );
+  slot_state_add_cert( ss, &fast_final );
+  add_vote_helper( ss, &votes[0], epoch_info, &t );
+  FD_TEST( t.ok && t.o.certs_cnt==0UL );
+  add_vote_helper( ss, &votes[2], epoch_info, &t );
+  FD_TEST( t.ok && t.o.certs_cnt==0UL );
+
+  /* One vote takes the stake from 2/5 to 4/5. */
+  ss = make_state( slot, epoch_info );
+  add_vote_helper( ss, &votes[0], epoch_info, &t );
+  FD_TEST( t.ok && t.o.certs_cnt==0UL );
+  add_vote_helper( ss, &votes[1], epoch_info, &t );
+  FD_TEST( t.ok && t.o.certs_cnt==1UL && t.o.certs[0].kind==FD_CERT_KIND_FAST_FINAL );
+
+  free( em );
+}
+
 /* src/consensus/pool/slot_state.rs::skip_skip_fallback_conflict */
 
 static void
@@ -1413,6 +1448,7 @@ test_slot_state( void ) {
   test_count_finalize_creates_cert_at_quorum();
   test_count_notar_fallback_creates_cert_at_quorum();
   test_notar_cert_implies_notar_fallback();
+  test_fast_final_suppresses_notar_cert();
   test_poisoned_notar_aggregate();
   test_identity_partition();
   test_safe_to_events_verify();

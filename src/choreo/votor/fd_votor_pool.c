@@ -585,6 +585,9 @@ count_notar_stake( slot_state_t *          self,
     notar_stake = vote_stake_pool_ele( notar_hash_stake_pool, notar )->stake;
   }
 
+  /* A fast-final cert already covers this block. */
+  if( FD_UNLIKELY( self->certs.fast_final.slot!=ULONG_MAX && !memcmp( &self->certs.fast_final.block_hash, block_hash, sizeof(fd_block_hash_t) ) ) ) return 1;
+
   vote_stake_ele_t const * nf_ele   = vote_stake_map_ele_query_const( notar_fallback_hash_stake_map, &key, NULL, notar_fallback_hash_stake_pool );
   ulong                    nf_stake = nf_ele ? nf_ele->stake : 0UL;
 
@@ -603,6 +606,15 @@ count_notar_stake( slot_state_t *          self,
     if( FD_UNLIKELY( fd_bls_set_test( bad_notar, rank ) ) ) return 0;
 
     notar_stake = vote_stake_pool_ele( notar_hash_stake_pool, notar )->stake;
+
+    /* One vote can cross both thresholds.  As in Agave, emit only the
+       strongest cert after removing any invalid votes. */
+    if( FD_UNLIKELY( notar_verified && fd_epoch_info_is_strong_quorum( epoch_info, notar_stake ) && self->certs.fast_final.slot==ULONG_MAX ) ) {
+      fd_cert_fast_final_t cert = { .slot = slot, .shred_version = shred_version, .stake = notar_stake, .agg = *notar_agg }; memcpy( &cert.block_hash, block_hash, sizeof(fd_block_hash_t) );
+      out_cert_events[ (*out_cert_event_cnt)++ ] = (fd_cert_t){ .kind = FD_CERT_KIND_FAST_FINAL, .fast_final = cert };
+      return 1;
+    }
+
     newly_notar = notar_verified && fd_epoch_info_is_quorum( epoch_info, notar_stake ) && self->certs.notar.slot==ULONG_MAX;
     if( FD_LIKELY( nf_ele && !newly_notar && !slot_state_is_notar_fallback_or_stronger( self, block_hash ) ) ) {
       fd_bls_set_t bad_nf[ fd_bls_set_word_cnt ];
@@ -630,11 +642,6 @@ count_notar_stake( slot_state_t *          self,
   if( FD_UNLIKELY( newly_notar ) ) {
     fd_cert_notar_t cert = { .slot = slot, .shred_version = shred_version, .stake = notar_stake, .agg = *notar_agg }; memcpy( &cert.block_hash, block_hash, sizeof(fd_block_hash_t) );
     out_cert_events[ (*out_cert_event_cnt)++ ] = (fd_cert_t){ .kind = FD_CERT_KIND_NOTAR, .notar = cert };
-  }
-
-  if( FD_UNLIKELY( notar_verified && fd_epoch_info_is_strong_quorum( epoch_info, notar_stake ) && self->certs.fast_final.slot==ULONG_MAX ) ) {
-    fd_cert_fast_final_t cert = { .slot = slot, .shred_version = shred_version, .stake = notar_stake, .agg = *notar_agg }; memcpy( &cert.block_hash, block_hash, sizeof(fd_block_hash_t) );
-    out_cert_events[ (*out_cert_event_cnt)++ ] = (fd_cert_t){ .kind = FD_CERT_KIND_FAST_FINAL, .fast_final = cert };
   }
 
   return 1;
