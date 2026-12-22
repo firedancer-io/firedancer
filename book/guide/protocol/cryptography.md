@@ -108,6 +108,16 @@ Used for TLS 1.3 and QUIC key establishment.
 - Assembly routines from AWS [s2n-bignum](https://github.com/awslabs/s2n-bignum) on x86-64.
 - A portable constant-time Montgomery ladder reference backend built on `fiat-crypto`.
 
+## ML-KEM-768
+
+A post-quantum key encapsulation mechanism based on module lattices (FIPS 203).
+
+Used together with X25519 for hybrid TLS 1.3 key establishment (`X25519MLKEM768`).
+
+[Implementation](https://github.com/firedancer-io/firedancer/tree/main/src/ballet/mlkem) wraps [mlkem-native](https://github.com/pq-code-package/mlkem-native), which provides:
+- AVX2 assembly routines on x86-64.
+- A portable C backend.
+
 ## Secp256k1
 
 A Koblitz elliptic curve defined in SEC 2.

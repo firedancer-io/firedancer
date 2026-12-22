@@ -27,7 +27,9 @@ parameters.
 
 - Version: **TLS 1.3**
 - Cipher suite: `TLS_AES_128_GCM_SHA256`
-- Key exchange group: `X25519`
+- Key exchange groups:
+  - `X25519MLKEM768` (hybrid post-quantum, preferred)
+  - `X25519` (will be removed in a future version)
 - Signature algorithms:
   - `Ed25519` (modern, fastest)
   - `ECDSA-P256-SHA256`
