@@ -3523,10 +3523,10 @@ fd_quic_gen_handshake_frames( fd_quic_conn_t             * conn,
     uchar const * cur_data    = hs_data->data    + hs_offset;
     ulong         cur_data_sz = hs_data->data_sz - hs_offset;
 
-    /* 9 bytes header + cur_data_sz */
-    if( payload_ptr + 9UL + cur_data_sz > payload_end ) break;
-    /* FIXME reduce cur_data_sz if it doesn't fit in frame
-       Practically don't need to, because fd_tls generates a small amount of data */
+    /* Leave room for the type and two four-byte varints.  A CRYPTO
+       stream can span packets even within one TLS message. */
+    if( payload_end-payload_ptr<=9L ) break;
+    cur_data_sz = fd_ulong_min( cur_data_sz, (ulong)(payload_end-payload_ptr)-9UL );
 
     payload_ptr[0] = 0x06; /* CRYPTO frame */
     uint offset_varint = 0x80U | ( fd_uint_bswap( (uint)offset      & 0x3fffffffU ) );
@@ -3541,9 +3541,9 @@ fd_quic_gen_handshake_frames( fd_quic_conn_t             * conn,
     /* update pkt_meta values */
     offset_hi += cur_data_sz;
 
-    /* move to next hs_data */
-    offset     += cur_data_sz;
-    conn->hs_sent_bytes[enc_level] += cur_data_sz;
+    offset += cur_data_sz;
+    conn->hs_sent_bytes[enc_level] = offset;
+    if( payload_ptr==payload_end ) break;
 
     /* TODO load more hs_data into a crypto frame, if available
        currently tricky, because encode_crypto_frame copies payload */

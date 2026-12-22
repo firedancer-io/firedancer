@@ -637,6 +637,75 @@ FD_UNIT_TEST( quic_application_close_enc_level ) {
   fd_quic_fini( sandbox->quic );
 }
 
+/* A single TLS message can span many CRYPTO frames.  Loop the emitted
+   bytes back into the receive path, acknowledging each packet so the
+   sandbox's small metadata pool is sufficient even for large flights. */
+
+FD_UNIT_TEST( quic_crypto_fragmentation ) {
+  fd_quic_sandbox_init( sandbox, FD_QUIC_ROLE_SERVER );
+  fd_quic_t *       quic  = sandbox->quic;
+  fd_quic_state_t * state = fd_quic_get_state( quic );
+  fd_quic_conn_t *  conn  = fd_quic_sandbox_new_conn_established( sandbox, rng );
+  conn->state = FD_QUIC_CONN_STATE_HANDSHAKE;
+  conn->handshake_complete = 0;
+  fd_quic_transport_params_t tp[1] = {0};
+  conn->tls_hs = fd_quic_tls_hs_new( fd_quic_tls_hs_pool_ele_acquire( state->hs_pool ),
+                                      state->tls, conn, 1, tp, state->now );
+  FD_TEST( conn->tls_hs );
+  fd_quic_tls_hs_cache_ele_push_tail( &state->hs_cache, conn->tls_hs, state->hs_pool );
+
+  /* Advertise a longer body so TLS waits for more bytes throughout. */
+  uchar msg[ FD_QUIC_TLS_HS_DATA_SZ ];
+  for( ulong i=0UL; i<sizeof(msg); i++ ) msg[i] = (uchar)i;
+  msg[0] = FD_TLS_MSG_CLIENT_HELLO;
+  msg[1] = 0;
+  msg[2] = msg[3] = 0xff;
+
+  uint const level = fd_quic_enc_level_initial_id;
+  uint const space = 0U; /* Initial packet number space */
+  FD_TEST( state->tls->tls.sendmsg_fn( conn->tls_hs, msg, sizeof(msg), level, 0 ) );
+  uchar frame[1100];
+  fd_quic_pkt_meta_t meta = { .enc_level=level };
+  fd_quic_pkt_t      pkt  = { .enc_level=level, .rcv_time=sandbox->wallclock };
+  FD_TEST( fd_quic_gen_frames( conn, frame, frame+9, &meta, state->now )==frame );
+  FD_TEST( !conn->hs_sent_bytes[level] );
+
+  ulong off = 0UL;
+  while( off<sizeof(msg) ) {
+    ulong num = conn->pkt_number[space]++;
+    FD_QUIC_PKT_META_SET_PKT_NUM( &meta, num );
+    uchar * end = fd_quic_gen_frames( conn, frame, frame+sizeof(frame), &meta, state->now );
+    ulong   len = fd_ulong_min( sizeof(frame)-9UL, sizeof(msg)-off );
+    FD_TEST( end==frame+9UL+len );
+    FD_TEST( frame[0]==0x06 );
+    FD_TEST( !memcmp( frame+9, msg+off, len ) );
+    off += len;
+    FD_TEST( conn->hs_sent_bytes[level]==off );
+
+    fd_quic_sandbox_send_frame( sandbox, conn, &pkt, frame, (ulong)(end-frame) );
+    FD_TEST( conn->state==FD_QUIC_CONN_STATE_HANDSHAKE );
+    FD_TEST( conn->tls_hs->rx_sz==off );
+
+    fd_quic_ack_frame_t ack = { .type=0x02, .largest_ack=num };
+    ulong sz = fd_quic_encode_ack_frame( frame, sizeof(frame), &ack );
+    FD_TEST( sz!=FD_QUIC_ENCODE_FAIL );
+    fd_quic_sandbox_send_frame( sandbox, conn, &pkt, frame, sz );
+    FD_TEST( conn->hs_ackd_bytes[level]==off );
+  }
+  FD_TEST( off==FD_QUIC_TLS_RX_DATA_SZ );
+  FD_TEST( !memcmp( conn->tls_hs->rx_hs_buf, msg, off ) );
+  FD_TEST( !fd_quic_tls_get_hs_data( conn->tls_hs, level ) );
+
+  fd_quic_crypto_frame_t more = { .type=0x06, .offset=off, .length=1UL };
+  ulong hdr_sz = fd_quic_encode_crypto_frame( frame, sizeof(frame), &more );
+  FD_TEST( hdr_sz<sizeof(frame) );
+  frame[hdr_sz] = 0;
+  fd_quic_sandbox_send_frame( sandbox, conn, &pkt, frame, hdr_sz+1UL );
+  FD_TEST( conn->state==FD_QUIC_CONN_STATE_ABORT );
+  FD_TEST( conn->reason==FD_QUIC_CONN_REASON_CRYPTO_BUFFER_EXCEEDED );
+  fd_quic_fini( quic );
+}
+
 /* RFC 9000 Section 19.6. CRYPTO Frames
 
    > The CRYPTO frame offers the cryptographic protocol an in-order stream

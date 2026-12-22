@@ -31,9 +31,18 @@
    must be a power of 2 */
 #define FD_QUIC_TLS_HS_DATA_ALIGN 32u
 
-/* number of bytes allocated for queued handshake data
-   must be a multiple of FD_QUIC_TLS_HS_DATA_ALIGN */
-#define FD_QUIC_TLS_HS_DATA_SZ  (16384UL)
+/* Keep the default handshake pool footprint unchanged.  For testing
+   larger flights, build all translation units with
+   EXTRA_CPPFLAGS=-DFD_QUIC_TLS_LARGE_HANDSHAKE=1 in a fresh build
+   directory.  This adds 28 KiB per pool slot and changes no TLS
+   algorithms.  TX capacity must be a multiple of HS_DATA_ALIGN. */
+#if defined(FD_QUIC_TLS_LARGE_HANDSHAKE) && FD_QUIC_TLS_LARGE_HANDSHAKE
+# define FD_QUIC_TLS_HS_DATA_SZ (16384UL)
+# define FD_QUIC_TLS_RX_DATA_SZ (16384UL)
+#else
+# define FD_QUIC_TLS_HS_DATA_SZ (2048UL)
+# define FD_QUIC_TLS_RX_DATA_SZ (2048UL)
+#endif
 
 /* callback function prototypes */
 
@@ -158,7 +167,6 @@ struct fd_quic_tls_hs {
   ushort rx_sz;
   uchar  rx_enc_level;
 
-# define FD_QUIC_TLS_RX_DATA_SZ (16384UL)
   uchar rx_hs_buf[ FD_QUIC_TLS_RX_DATA_SZ ];
 
   /* TLS alert code */

@@ -308,6 +308,14 @@ fd_quic_reclaim_pkt_meta( fd_quic_conn_t *     conn,
                           fd_quic_pkt_meta_t * pkt_meta,
                           uint                 enc_level );
 
+/* Append pending frames for the packet's encryption level. */
+uchar *
+fd_quic_gen_frames( fd_quic_conn_t *     conn,
+                    uchar *              payload_ptr,
+                    uchar *              payload_end,
+                    fd_quic_pkt_meta_t * pkt_meta_tmpl,
+                    long                 now );
+
 ulong
 fd_quic_process_quic_packet_v1( fd_quic_t *     quic,
                                 fd_quic_pkt_t * pkt,
