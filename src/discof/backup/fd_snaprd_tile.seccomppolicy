@@ -4,7 +4,10 @@
 # accounts_fd: The read-only file descriptor for the accounts
 #              database.  The snaprd tile streams cold account data
 #              from the database on disk to the snapshot producer.
-uint logfile_fd, uint accounts_fd
+#
+# ring_fd: The io_uring used for those reads, or -1 if io_uring is
+#          unavailable.  It only allows reads of accounts_fd.
+uint logfile_fd, uint accounts_fd, uint ring_fd
 
 # logging: all log messages are written to a file and/or pipe
 #
@@ -22,10 +25,15 @@ write: (or (eq (arg 0) 2)
 fsync: (eq (arg 0) logfile_fd)
 
 # accounts: pread64 to read account data from the accounts database at
-# explicit offsets.
+# explicit offsets, if io_uring is unavailable or cancels a read.
 #
 # arg 0 is the file descriptor to read from.
 pread64: (eq (arg 0) accounts_fd)
+
+# accounts: asynchronous reads from the accounts database.
+#
+# arg 0 is the io_uring file descriptor.
+io_uring_enter: (eq (arg 0) ring_fd)
 
 # idle: yield to scheduler during idle pipeline to save power.
 clock_nanosleep: (eq (arg 0) CLOCK_REALTIME)
