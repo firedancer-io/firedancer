@@ -634,7 +634,7 @@ deliberate exception with lint-allow="<rule id>")
     <int value="0" name="SchedFull" label="The scheduler was full" />
     <int value="1" name="ReassemblyEmpty" deprecated="true" label="The reassembly queue was empty" />
     <int value="2" name="LeaderFreezeWait" label="Waiting for PoH to end our leader block" />
-    <int value="3" name="BankFull" label="The bank pool was full" />
+    <int value="3" name="BankFull" label="No bank could be started: the bank pool was full, or down to its last bank while accdb was behind on rooting" />
     <int value="4" name="LaneWait" label="A block's first FEC set waited for a staging lane" />
 </enum>
 
@@ -927,7 +927,7 @@ deliberate exception with lint-allow="<rule id>")
 </tile>
 
 <tile name="accdb">
-    <gauge name="AccountUsed" summary="Account versions in the index; every unrooted fork version counts" />
+    <gauge name="AccountUsed" summary="Account versions in the index; every unrooted fork version and every version kept for a snapshot counts" />
     <gauge name="AccountCapacity" summary="Account versions the index can hold" />
     <gauge name="ChunkUsed" summary="Fork list chunks in use" />
     <gauge name="ChunkCapacity" summary="Fork list chunks the pool can hold" />

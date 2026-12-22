@@ -57,6 +57,13 @@
 #define FD_SNAPMK_MSG_CTRL_ERROR 7 /* stop work and drain queued data */
 #define FD_SNAPMK_MSG_CTRL_FAIL  8 /* reset and acknowledge */
 
+/* RELEASED (no payload): snapmk no longer uses the snapshot bank (the
+   manifest and status cache are written).  Replay drops its reference
+   and resumes rooting; accdb keeps the account versions the snapshot
+   still needs.  Sent once per snapshot, before CREATED, unless it fails
+   earlier. */
+#define FD_SNAPMK_MSG_RELEASED 9
+
 /* fd_snapmk_msg_found_t signals that a pre-existing snapshot was found
    on the file system.  That snapshot comes from a previous run or was
    just downloaded by the snapshot loading pipeline.

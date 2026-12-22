@@ -673,9 +673,38 @@ struct fd_accdb_shmem_private {
      and never decremented. */
   ulong epoch __attribute__((aligned(64)));
 
-  /* Synchronization with snapshot producer to inhibit compaction
-     Holds one of FD_ACCDB_SNAPSHOT_SYNC_* */
+  /* Synchronization with snapshot producer.  Holds one of
+     FD_ACCDB_SNAPSHOT_SYNC_* */
   ulong snapshot_sync __attribute__((aligned(64)));
+
+  /* Snapshot keep (fd_accdb.c "Snapshot keep").  Accdb tile only
+     unless noted.
+
+     snap_gen       root generation of the running snapshot, UINT_MAX
+                    when none (set on START, cleared on DONE).
+     incr_ele_total delta entries an incremental holds (entries are
+                    bump allocated: later ones are for the next),
+                    ULONG_MAX for a full (holds every account).
+     keep_off       shmem offset of the keep list: the acc_pool index
+                    of every version kept, in keep order.  Holds
+                    delta.ele_max entries.
+     keep_cnt       entries in the keep list.  The next snapshot
+                    starts only once the sweep has freed them all and
+                    reset it to 0 (read by replay).
+     keep_swept     entries the sweep after DONE has freed.
+     snap_part_sz   bytes of partition p the full snapshot's disk scan
+                    still has to read, 0 if none.  Compaction holds p
+                    while nonzero.  Set by the accdb tile at capture
+                    (fd_accdb_shmem_snap_capture), zeroed by the
+                    producer as it finishes p, and all zeroed on START
+                    and DONE. */
+
+  uint  snap_gen;
+  ulong incr_ele_total;
+  ulong keep_off;
+  ulong keep_cnt;
+  ulong keep_swept;
+  ulong snap_part_sz[ FD_ACCDB_PARTITION_CNT_MAX ] __attribute__((aligned(64)));
 
   /* Each joiner epoch is padded to a full cache line to prevent
      false sharing between joiners writing to adjacent slots. */
@@ -802,6 +831,22 @@ fd_accdb_shmem_cache_alloc_reset( fd_accdb_shmem_t * shmem ) {
     }
     shmem->cache_hazard[ j ].cnt = 0UL;
   }
+}
+
+static inline uint *
+fd_accdb_shmem_keep( fd_accdb_shmem_t const * shmem ) {
+  return (uint *)( (ulong)shmem + shmem->keep_off );
+}
+
+/* fd_accdb_shmem_snap_reset clears the snapshot keep state. */
+
+static inline void
+fd_accdb_shmem_snap_reset( fd_accdb_shmem_t * shmem ) {
+  shmem->snap_gen       = UINT_MAX;
+  shmem->incr_ele_total = ULONG_MAX;
+  shmem->keep_cnt       = 0UL;
+  shmem->keep_swept     = 0UL;
+  memset( shmem->snap_part_sz, 0, sizeof(shmem->snap_part_sz) );
 }
 
 FD_PROTOTYPES_BEGIN

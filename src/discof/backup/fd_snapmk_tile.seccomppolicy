@@ -107,9 +107,8 @@ pread64: (or (eq (arg 0) vote_stakes_fd)
 pwrite64: (or (eq (arg 0) vote_stakes_fd)
               (eq (arg 0) txncache_fd))
 
-# snapshot: before reading accounts, the tile parks the accdb
-# compaction epoch and yields while waiting for the accdb tile to
-# acknowledge the pause.
+# snapshot: the tile yields while waiting for the accdb tile to
+# acknowledge the start or end of a snapshot.
 sched_yield
 
 # power saving: sleep briefly after the tile has been idle
