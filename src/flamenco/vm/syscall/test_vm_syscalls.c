@@ -444,6 +444,51 @@ test_vm_syscall_sol_multi3( fd_vm_t * vm ) {
   FD_LOG_NOTICE(( "Passed test program (test_vm_syscall_sol_multi3)" ));
 }
 
+static void
+test_vm_syscall_sol_alloc_free_cu( fd_vm_t * vm ) {
+  fd_features_t * features     = &vm->instr_ctx->bank->f.features;
+  ulong           orig_cu      = vm->cu;
+  ulong           orig_heap_sz = vm->heap_sz;
+  ulong           orig_r0      = vm->reg[0];
+
+  FD_TEST( !FD_FEATURE_ACTIVE_BANK( vm->instr_ctx->bank, reject_unregistered_static_syscalls ) );
+
+  vm->cu      = FD_VM_COMPUTE_UNIT_LIMIT;
+  vm->heap_sz = 0UL;
+  FD_TEST( fd_vm_syscall_sol_alloc_free( vm, 8UL, 0UL, 0UL, 0UL, 0UL )==FD_VM_SUCCESS );
+  FD_TEST( vm->reg[0]==FD_VM_MEM_MAP_HEAP_REGION_START );
+  FD_TEST( vm->cu==FD_VM_COMPUTE_UNIT_LIMIT );
+
+  FD_FEATURE_SET_ACTIVE( features, reject_unregistered_static_syscalls, 0UL );
+
+  vm->cu = FD_VM_COMPUTE_UNIT_LIMIT;
+  FD_TEST( fd_vm_syscall_sol_alloc_free( vm, 8UL, 0UL, 0UL, 0UL, 0UL )==FD_VM_SUCCESS );
+  FD_TEST( vm->reg[0]==FD_VM_MEM_MAP_HEAP_REGION_START+8UL );
+  FD_TEST( vm->cu==FD_VM_COMPUTE_UNIT_LIMIT-FD_VM_SYSCALL_BASE_COST );
+
+  vm->cu = FD_VM_COMPUTE_UNIT_LIMIT;
+  FD_TEST( fd_vm_syscall_sol_alloc_free( vm, 0UL, FD_VM_MEM_MAP_HEAP_REGION_START, 0UL, 0UL, 0UL )==FD_VM_SUCCESS );
+  FD_TEST( vm->reg[0]==0UL );
+  FD_TEST( vm->cu==FD_VM_COMPUTE_UNIT_LIMIT-FD_VM_SYSCALL_BASE_COST );
+
+  vm->cu = FD_VM_SYSCALL_BASE_COST;
+  FD_TEST( fd_vm_syscall_sol_alloc_free( vm, 8UL, 0UL, 0UL, 0UL, 0UL )==FD_VM_SUCCESS );
+  FD_TEST( vm->cu==0UL );
+
+  ulong heap_sz = vm->heap_sz;
+  vm->cu = FD_VM_SYSCALL_BASE_COST-1UL;
+  FD_TEST( fd_vm_syscall_sol_alloc_free( vm, 8UL, 0UL, 0UL, 0UL, 0UL )==FD_VM_SYSCALL_ERR_COMPUTE_BUDGET_EXCEEDED );
+  FD_TEST( vm->cu==0UL );
+  FD_TEST( vm->heap_sz==heap_sz );
+  test_vm_clear_txn_ctx_err( vm->instr_ctx->txn_out );
+
+  FD_FEATURE_SET_ACTIVE( features, reject_unregistered_static_syscalls, FD_FEATURE_DISABLED );
+  vm->cu      = orig_cu;
+  vm->heap_sz = orig_heap_sz;
+  vm->reg[0]  = orig_r0;
+  FD_LOG_NOTICE(( "Passed test program (test_vm_syscall_sol_alloc_free_cu)" ));
+}
+
 #define TEST_VM_U8_SLICE( _vaddr, _sz ) ((fd_vm_haddr_query_t){ .vaddr = (_vaddr), .align = FD_VM_ALIGN_RUST_U8,  .sz = (_sz), .is_slice = 1 })
 #define TEST_VM_U64( _vaddr )           ((fd_vm_haddr_query_t){ .vaddr = (_vaddr), .align = FD_VM_ALIGN_RUST_U64, .sz = 8UL,   .is_slice = 0 })
 
@@ -560,6 +605,7 @@ main( int     argc,
 
   test_vm_syscall_sysvar_errors( vm );
   test_vm_syscall_sol_multi3( vm );
+  test_vm_syscall_sol_alloc_free_cu( vm );
 
 
   test_vm_syscall_sol_memset( "test_vm_syscall_sol_memset: memset at the heap region without offset",

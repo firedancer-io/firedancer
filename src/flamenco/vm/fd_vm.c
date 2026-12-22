@@ -119,6 +119,7 @@ fd_vm_strerror( int err ) {
   case FD_VM_ERR_BAD_TEXT:          return "BAD_TEXT detected a bad text section";
   case FD_VM_SH_OVERFLOW:           return "SH_OVERFLOW detected a shift overflow in an instruction";
   case FD_VM_TEXT_SZ_UNALIGNED:     return "TEXT_SZ_UNALIGNED detected an unaligned text section size (not a multiple of 8)";
+  case FD_VM_ERR_INVALID_SYSCALL:   return "INVALID_SYSCALL detected an unregistered static syscall";
 
   default: break;
   }
@@ -155,6 +156,7 @@ fd_vm_validate( fd_vm_t const * vm ) {
 # define FD_CHECK_CALL_REG_SRC  ((uchar)9)  /* Validation should check that callx has valid register number in src */
 # define FD_CHECK_CALL_REG_DST  ((uchar)13) /* Validation should check that callx has a valid register number in dst */
 # define FD_CHECK_CALL_REG_IMM  ((uchar)10) /* Validation should check that callx has a valid register number in imm */
+# define FD_CHECK_CALL_IMM      ((uchar)11) /* Validation should check that a static syscall is registered */
 
   uchar validation_map[ 256 ] = {
     /* 0x00 */ FD_INVALID,    /* 0x01 */ FD_INVALID,    /* 0x02 */ FD_INVALID,    /* 0x03 */ FD_INVALID,
@@ -270,6 +272,8 @@ fd_vm_validate( fd_vm_t const * vm ) {
   validation_map[ 0x8d ] = FD_VM_SBPF_CALLX_USES_SRC_REG(sbpf_version)  ? FD_CHECK_CALL_REG_SRC
                           : FD_VM_SBPF_CALLX_USES_DST_REG(sbpf_version) ? FD_CHECK_CALL_REG_DST
                           : FD_CHECK_CALL_REG_IMM;
+
+  validation_map[ 0x85 ] = ( FD_VM_SBPF_STATIC_SYSCALLS( sbpf_version ) && vm->reject_unregistered_static_syscalls ) ? FD_CHECK_CALL_IMM : FD_VALID;
 
   /* SIMD-0174: MUL, DIV, MOD */
   validation_map[ 0x24 ] = FD_VM_SBPF_ENABLE_PQR (sbpf_version) ? FD_INVALID : FD_VALID;
@@ -433,6 +437,13 @@ fd_vm_validate( fd_vm_t const * vm ) {
     case FD_CHECK_CALL_REG_DST: {
       if( FD_UNLIKELY( instr.dst_reg > 9 ) ) {
         return FD_VM_ERR_INVALID_REG;
+      }
+      break;
+    }
+
+    case FD_CHECK_CALL_IMM: {
+      if( FD_UNLIKELY( instr.src_reg==0U && !fd_vm_syscall_query( instr.imm, vm->syscall_set ) ) ) {
+        return FD_VM_ERR_INVALID_SYSCALL;
       }
       break;
     }
@@ -635,6 +646,7 @@ fd_vm_init(
       vm->syscall_set &= ~FD_SBPF_SYSCALL_MULTI3;
     }
   }
+  vm->reject_unregistered_static_syscalls    = 0;
   vm->trace                                  = trace;
   vm->sha                                    = sha;
   vm->input_mem_regions                      = mem_regions;

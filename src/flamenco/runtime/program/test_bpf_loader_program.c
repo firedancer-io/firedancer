@@ -9,6 +9,7 @@
 #include "../../../ballet/sbpf/fd_sbpf_loader.h"
 #include "../../../ballet/elf/fd_elf64.h"
 #include "../../../ballet/elf/fd_elf.h"
+#include "../../../ballet/murmur3/fd_murmur3.h"
 #include "../../vm/fd_vm.h"
 
 /* Each instruction stack level puts one fd_bpf_execute frame on the
@@ -37,12 +38,15 @@ FD_IMPORT_BINARY( elf_v0, "src/ballet/sbpf/fixtures/hello_solana_program.so" );
 #define PF_R              (4U)
 
 static ulong
-build_v3_elf( uchar buf[ ELF_V3_MAX ] ) {
+build_v3_elf_text( uchar         buf[ ELF_V3_MAX ],
+                   ulong const * text,
+                   ulong         text_cnt ) {
   fd_memset( buf, 0, ELF_V3_MAX );
 
   ulong phdr_end    = sizeof(fd_elf64_ehdr) + 2UL*sizeof(fd_elf64_phdr);
   ulong rodata_sz   = 8UL;
-  ulong bytecode_sz = 8UL;
+  ulong bytecode_sz = 8UL*text_cnt;
+  FD_TEST( (phdr_end + rodata_sz + bytecode_sz)<=ELF_V3_MAX );
 
   fd_elf64_ehdr ehdr;
   fd_memset( &ehdr, 0, sizeof(ehdr) );
@@ -83,12 +87,19 @@ build_v3_elf( uchar buf[ ELF_V3_MAX ] ) {
   ph1.p_memsz  = bytecode_sz;
   fd_memcpy( buf + sizeof(fd_elf64_ehdr) + sizeof(fd_elf64_phdr), &ph1, sizeof(ph1) );
 
-  /* Single EXIT instruction (opcode 0x95) terminates execution.
-     This passes fd_vm_validate which would otherwise reject the
-     all-zero bytecode used by test_sbpf_strict_elf. */
-  buf[ phdr_end + rodata_sz ] = 0x95;
+  fd_memcpy( buf + phdr_end + rodata_sz, text, bytecode_sz );
 
   return phdr_end + rodata_sz + bytecode_sz;
+}
+
+/* Single EXIT instruction (opcode 0x95) terminates execution.
+   This passes fd_vm_validate which would otherwise reject the
+   all-zero bytecode used by test_sbpf_strict_elf. */
+
+static ulong
+build_v3_elf( uchar buf[ ELF_V3_MAX ] ) {
+  ulong const text[1] = { 0x95UL };
+  return build_v3_elf_text( buf, text, 1UL );
 }
 
 static fd_progcache_t deploy_progcache[1];
@@ -172,7 +183,8 @@ test_deploy_v0_succeeds( fd_wksp_t * wksp ) {
   deploy_env_init( env, wksp );
 
   int err = fd_deploy_program( env->ctx, elf_v0, elf_v0_sz,
-                               /* disable_sbpf_v0_v1_v2_deployment */ 0 );
+                               /* disable_sbpf_v0_v1_v2_deployment    */ 0,
+                               /* reject_unregistered_static_syscalls */ 0 );
   FD_TEST( err==FD_EXECUTOR_INSTR_SUCCESS );
 
   deploy_env_destroy( env );
@@ -187,12 +199,14 @@ test_deploy_v3_succeeds( fd_wksp_t * wksp ) {
   ulong elf_sz = build_v3_elf( elf );
 
   int err = fd_deploy_program( env->ctx, elf, elf_sz,
-                               /* disable_sbpf_v0_v1_v2_deployment */ 0 );
+                               /* disable_sbpf_v0_v1_v2_deployment    */ 0,
+                               /* reject_unregistered_static_syscalls */ 0 );
   FD_TEST( err==FD_EXECUTOR_INSTR_SUCCESS );
 
   /* The gate must NOT block a v3 deploy. */
   err = fd_deploy_program( env->ctx, elf, elf_sz,
-                           /* disable_sbpf_v0_v1_v2_deployment */ 1 );
+                           /* disable_sbpf_v0_v1_v2_deployment    */ 1,
+                           /* reject_unregistered_static_syscalls */ 0 );
   FD_TEST( err==FD_EXECUTOR_INSTR_SUCCESS );
 
   deploy_env_destroy( env );
@@ -208,8 +222,35 @@ test_deploy_v0_rejected_when_gated( fd_wksp_t * wksp ) {
   deploy_env_init( env, wksp );
 
   int err = fd_deploy_program( env->ctx, elf_v0, elf_v0_sz,
-                               /* disable_sbpf_v0_v1_v2_deployment */ 1 );
+                               /* disable_sbpf_v0_v1_v2_deployment    */ 1,
+                               /* reject_unregistered_static_syscalls */ 0 );
   FD_TEST( err==FD_EXECUTOR_INSTR_ERR_INVALID_ACC_DATA );
+
+  deploy_env_destroy( env );
+}
+
+static void
+test_deploy_static_syscalls( fd_wksp_t * wksp ) {
+  deploy_env_t env[1];
+  deploy_env_init( env, wksp );
+
+  uint alloc_free_key = fd_murmur3_32( "sol_alloc_free_", 15UL, 0U );
+  uint sol_log_key    = fd_murmur3_32( "sol_log_",         8UL, 0U );
+  uint keys[3]        = { alloc_free_key, 0xdeadbeefU, sol_log_key };
+  int  expect[3]      = { FD_EXECUTOR_INSTR_ERR_INVALID_ACC_DATA, FD_EXECUTOR_INSTR_ERR_INVALID_ACC_DATA, FD_EXECUTOR_INSTR_SUCCESS };
+
+  for( ulong i=0UL; i<3UL; i++ ) {
+    ulong const text[2] = { 0x85UL | ((ulong)keys[i]<<32), 0x95UL };
+    uchar elf[ ELF_V3_MAX ];
+    ulong elf_sz = build_v3_elf_text( elf, text, 2UL );
+
+    for( int disable_v0_v1_v2=0; disable_v0_v1_v2<2; disable_v0_v1_v2++ ) {
+      FD_TEST( fd_deploy_program( env->ctx, elf, elf_sz, disable_v0_v1_v2, 0 )==FD_EXECUTOR_INSTR_SUCCESS );
+      FD_TEST( fd_deploy_program( env->ctx, elf, elf_sz, disable_v0_v1_v2, 1 )==expect[i] );
+    }
+  }
+
+  FD_TEST( fd_deploy_program( env->ctx, elf_v0, elf_v0_sz, 0, 1 )==FD_EXECUTOR_INSTR_SUCCESS );
 
   deploy_env_destroy( env );
 }
@@ -464,6 +505,7 @@ main( int     argc,
   test_deploy_v0_succeeds( wksp );
   test_deploy_v3_succeeds( wksp );
   test_deploy_v0_rejected_when_gated( wksp );
+  test_deploy_static_syscalls( wksp );
 
   test_finalize_v0_feature_off( );
   test_finalize_v0_feature_on ( );
