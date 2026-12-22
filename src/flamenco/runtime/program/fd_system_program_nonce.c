@@ -844,7 +844,7 @@ fd_check_transaction_age( fd_bank_t *         bank,
      - statically included in the transaction account keys (if SIMD-242
        is active)
      https://github.com/anza-xyz/solana-sdk/blob/svm-transaction%40v8.0.0/svm-transaction/src/svm_message.rs#L169-L174 */
-  if( FD_UNLIKELY( !fd_runtime_account_is_writable_idx( txn_in, txn_out, nonce_idx ) ) ) {
+  if( FD_UNLIKELY( !txn_out->accounts.is_writable[ nonce_idx ] ) ) {
     return FD_RUNTIME_TXN_ERR_BLOCKHASH_FAIL_ADVANCE_NONCE_INSTR;
   }
   if( FD_UNLIKELY( FD_FEATURE_ACTIVE_BANK( bank, require_static_nonce_account ) &&
