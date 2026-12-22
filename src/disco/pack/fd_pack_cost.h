@@ -249,7 +249,7 @@ fd_pack_compute_cost( fd_txn_t const * txn,
 
     /* If the transaction is not a V1 transaction, parse the compute budget instruction.
        Compute budget instructions are silently ignored for V1 transactions. */
-    if( FD_UNLIKELY( txn->transaction_version!=FD_TXN_V1 && in_tbl==compute_budget_row ) ) {
+    if( FD_UNLIKELY( !fd_txn_is_v1_layout( txn ) && in_tbl==compute_budget_row ) ) {
       if( FD_UNLIKELY( 0==fd_compute_budget_program_parse( payload+txn->instr[i].data_off, data_sz, cbp ) ) )
         return 0UL;
     } else if( FD_UNLIKELY( (in_tbl==ed25519_precompile_row) ) ) {
@@ -395,7 +395,7 @@ fd_pack_compute_cost( fd_txn_t const * txn,
 
   /* V1 transactions use the config mask, and silently ignore compute
      budget program instructions. */
-  if( txn->transaction_version==FD_TXN_V1 ) {
+  if( fd_txn_is_v1_layout( txn ) ) {
     ulong v1_priority_fee, v1_cu_limit, v1_loaded, v1_heap;
     uint v1_config_mask = fd_uint_load_4( payload+4 );
     fd_txn_parse_v1_config( v1_config_mask, payload+txn->v1_txn_config_values_off,
@@ -436,7 +436,7 @@ fd_pack_compute_cost( fd_txn_t const * txn,
   fd_ulong_store_if( !!opt_allocated_data,            opt_allocated_data,            allocated_data                );
 
 #if DETAILED_LOGGING
-  FD_BASE58_ENCODE_64_BYTES( (const uchar *)fd_txn_get_signatures(txn, payload), signature_cstr );
+  FD_BASE58_ENCODE_64_BYTES( fd_txn_sig0( txn, payload ), signature_cstr );
   FD_LOG_NOTICE(( "TXN signature[%s] signature_cost[%lu]  writable_cost[%lu]  instr_data_cost[%lu]  non_builtin_cnt[%lu]  loaded_account_data_cost[%lu]  precompile_sig_cnt[%lu]  fee[%lu]",
   signature_cstr, signature_cost, writable_cost, instr_data_cost, non_builtin_cnt, *loaded_account_data_cost, precompile_sig_cnt, *fee));
 #endif

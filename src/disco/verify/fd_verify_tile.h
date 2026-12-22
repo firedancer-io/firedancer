@@ -7,6 +7,7 @@
 
 #include "../topo/fd_topo.h"
 #include "../../ballet/txn/fd_txn.h"
+#include "../../ballet/txn/fd_txn_v2.h"
 #include "../../ballet/ed25519/fd_ed25519_verifier.h"
 #include "../metrics/generated/fd_metrics_enums.h"
 

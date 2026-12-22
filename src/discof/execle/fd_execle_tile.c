@@ -268,9 +268,12 @@ hash_transactions( void *       mem,
     if( FD_UNLIKELY( !(_txn->flags & FD_TXN_P_FLAGS_EXECUTE_SUCCESS) ) ) continue;
 
     fd_txn_t * txn = TXN(_txn);
+    uchar const * cur = _txn->payload+txn->signature_off;
     for( ulong j=0; j<txn->signature_cnt; j++ ) {
+      fd_txn_sig_t sig[1];
+      cur = fd_txn_sig_next( txn, cur, sig );
       fd_bmtree_node_t node[1];
-      fd_bmtree_hash_leaf( node, _txn->payload+txn->signature_off+64UL*j, 64UL, 1UL );
+      fd_bmtree_hash_leaf( node, sig->sig, sig->sig_sz, 1UL );
       fd_bmtree_commit_append( bmtree, node, 1UL );
     }
   }
@@ -437,7 +440,7 @@ handle_microblock( fd_execle_tile_t *  ctx,
          updated the transaction flag with the error code. */
       txn->flags = (txn->flags & 0x00FFFFFFU) | ((uint)(-txn_out->err.txn_err)<<24);
       fd_cost_tracker_t * cost_tracker = fd_cost_tracker_store_peek( fd_bank_cost_tracker( bank ), bank->cost_tracker_fork_id );
-      uchar * signature = (uchar *)txn_in->txn->payload + TXN( txn_in->txn )->signature_off;
+      uchar const * signature = fd_txn_sig0( TXN( txn_in->txn ), txn_in->txn->payload );
       int err = fd_cost_tracker_try_add_cost( cost_tracker, txn_out );
       FD_LOG_HEXDUMP_WARNING(( "txn", txn->payload, txn->payload_sz ));
       FD_BASE58_ENCODE_64_BYTES( signature, signature_b58 );
@@ -458,7 +461,7 @@ handle_microblock( fd_execle_tile_t *  ctx,
        account data than it actually consumes will fail in the account
        loading stage. */
     if( FD_UNLIKELY( actual_execution_cus + actual_acct_data_cus > requested_exec_plus_acct_data_cus ) ) {
-      uchar * _signature = (uchar *)txn->payload + TXN( txn )->signature_off;
+      uchar const * _signature = fd_txn_sig0( TXN( txn ), txn->payload );
       FD_BASE58_ENCODE_64_BYTES( _signature, _signature_b58 );
       fd_cost_tracker_t const * _ct = fd_cost_tracker_store_peek( fd_bank_cost_tracker( bank ), bank->cost_tracker_fork_id );
       FD_LOG_HEXDUMP_WARNING(( "txn", txn->payload, txn->payload_sz ));
@@ -582,7 +585,7 @@ handle_bundle( fd_execle_tile_t *  ctx,
 
       fd_txn_in_t *  txn_in    = &ctx->txn_in[ i ];
       fd_txn_out_t * txn_out   = &ctx->txn_out[ i ];
-      uchar *        signature = (uchar *)txn_in->txn->payload + TXN( txn_in->txn )->signature_off;
+      uchar const *  signature = fd_txn_sig0( TXN( txn_in->txn ), txn_in->txn->payload );
 
       fd_runtime_commit_txn( ctx->runtime, bank, txn_in, txn_out );
 

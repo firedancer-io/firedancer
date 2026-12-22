@@ -597,6 +597,7 @@
 | <span class="metrics-name">execle_&#8203;txn_&#8203;processed_&#8203;by_&#8203;version</span><br/>{txn_&#8203;version="<span class="metrics-enum">legacy</span>"} | counter | Transactions processed, by transaction version (Legacy transaction format) |
 | <span class="metrics-name">execle_&#8203;txn_&#8203;processed_&#8203;by_&#8203;version</span><br/>{txn_&#8203;version="<span class="metrics-enum">v0</span>"} | counter | Transactions processed, by transaction version (Version 0 transaction format) |
 | <span class="metrics-name">execle_&#8203;txn_&#8203;processed_&#8203;by_&#8203;version</span><br/>{txn_&#8203;version="<span class="metrics-enum">v1</span>"} | counter | Transactions processed, by transaction version (Version 1 transaction format) |
+| <span class="metrics-name">execle_&#8203;txn_&#8203;processed_&#8203;by_&#8203;version</span><br/>{txn_&#8203;version="<span class="metrics-enum">v2</span>"} | counter | Transactions processed, by transaction version (Version 2 transaction format) |
 | <span class="metrics-name">execle_&#8203;instruction_&#8203;executed</span> | counter | Top-level instructions executed |
 | <span class="metrics-name">execle_&#8203;cpi_&#8203;executed</span> | counter | Cross-program invocations executed |
 | <span class="metrics-name">execle_&#8203;account_&#8203;lthash_&#8203;skipped</span> | counter | Committed writable accounts left byte-identical by their transaction, so their in-band lthash update was skipped |
@@ -1377,6 +1378,7 @@
 | <span class="metrics-name">execrp_&#8203;txn_&#8203;processed_&#8203;by_&#8203;version</span><br/>{txn_&#8203;version="<span class="metrics-enum">legacy</span>"} | counter | Transactions processed, by transaction version (Legacy transaction format) |
 | <span class="metrics-name">execrp_&#8203;txn_&#8203;processed_&#8203;by_&#8203;version</span><br/>{txn_&#8203;version="<span class="metrics-enum">v0</span>"} | counter | Transactions processed, by transaction version (Version 0 transaction format) |
 | <span class="metrics-name">execrp_&#8203;txn_&#8203;processed_&#8203;by_&#8203;version</span><br/>{txn_&#8203;version="<span class="metrics-enum">v1</span>"} | counter | Transactions processed, by transaction version (Version 1 transaction format) |
+| <span class="metrics-name">execrp_&#8203;txn_&#8203;processed_&#8203;by_&#8203;version</span><br/>{txn_&#8203;version="<span class="metrics-enum">v2</span>"} | counter | Transactions processed, by transaction version (Version 2 transaction format) |
 | <span class="metrics-name">execrp_&#8203;signature_&#8203;checked</span> | counter | Ed25519 signatures checked, including failures |
 | <span class="metrics-name">execrp_&#8203;poh_&#8203;hash_&#8203;computed</span> | counter | PoH SHA-256 iterations computed |
 | <span class="metrics-name">execrp_&#8203;instruction_&#8203;executed</span> | counter | Top-level instructions executed |

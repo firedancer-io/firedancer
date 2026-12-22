@@ -3419,7 +3419,7 @@ fd_gui_microblock_execution_begin( fd_gui_t *   gui,
       .source_tpu              = txn_payload->source_tpu,
       .flags                   = flags
     };
-    fd_memcpy( rec.signature, txn_payload->payload + txn->signature_off, FD_SHA512_HASH_SZ );
+    fd_memcpy( rec.signature, fd_txn_sig0( txn, txn_payload->payload ), FD_SHA512_HASH_SZ );
     if( FD_LIKELY( !fd_gui_hist_ts_append( gui, FD_GUI_HIST_TXN_START, &rec ) ) ) {
       lslot = fd_gui_slot_leader_get( gui, _slot, bank_seq );
       if( FD_LIKELY( lslot ) ) {
@@ -3492,7 +3492,7 @@ fd_gui_record_leader_txn( fd_gui_t *     gui,
     .is_committable           = 1U,
     .is_fees_only             = (uchar)!!(txn_p->flags & FD_TXN_P_FLAGS_FEES_ONLY),
   };
-  fd_memcpy( replay.signature, txn_p->payload+TXN( txn_p )->signature_off, FD_TXN_SIGNATURE_SZ );
+  fd_memcpy( replay.signature, fd_txn_sig0( TXN( txn_p ), txn_p->payload ), FD_TXN_SIGNATURE_SZ );
   fd_gui_record_replay_txn( gui, &replay );
 }
 
