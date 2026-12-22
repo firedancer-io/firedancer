@@ -149,7 +149,7 @@ FD_UNIT_TEST( retry_mtls_pinning_and_alpn ) {
   FD_TEST( cconn );
   slow_test_pump_pair( &cli, &srv, &now, 20UL );
 
-  FD_TEST( srv.ep.metrics.conn_retry_cnt == 1UL );
+  FD_TEST( srv.ep.metrics.conn_retry_cnt == 2UL ); /* one per ClientHello packet */
   FD_TEST( cli.ep.metrics.conn_retry_cnt == 1UL );
   FD_TEST( cli.ep.rec.hs_complete_cnt == 1UL );
   FD_TEST( srv.ep.rec.hs_complete_cnt == 1UL );
@@ -217,8 +217,8 @@ FD_UNIT_TEST( packet_loss_pto_retransmit_and_ooo ) {
   slow_test_owned_ep_create( &srv, &srv_cfg, 401U, now );
   slow_test_owned_ep_create( &cli, &cli_cfg, 402U, now );
 
-  /* Drop client's very first Initial packet (index 0) -> PTO recovers */
-  cli.tx_q.drop_next_mask = (1UL << 0);
+  /* Drop both packets of client's first ClientHello flight -> PTO recovers */
+  cli.tx_q.drop_next_mask = 3UL;
 
   uint srv_ip = slow_test_ip4( 10, 2, 0, 1 );
   uint cli_ip = slow_test_ip4( 10, 2, 0, 2 );
@@ -458,7 +458,7 @@ FD_UNIT_TEST( dos_per_ip_and_subnet_handshake_squatting ) {
 
   FD_TEST( fd_slow_ip_guard_ip_cnt( srv.ep.ip_guard, bad_ip ) == 3U );
   FD_TEST( srv.ep.metrics.hs_active_cnt == 3UL );
-  FD_TEST( srv.ep.metrics.hs_err_ip_limit_cnt == 7UL );
+  FD_TEST( srv.ep.metrics.hs_err_ip_limit_cnt == 14UL ); /* two ClientHello packets per conn */
   FD_TEST( fd_slow_ip_guard_verify( srv.ep.ip_guard ) == 0 );
 
   now += 600000000L;
@@ -481,7 +481,7 @@ FD_UNIT_TEST( dos_per_ip_and_subnet_handshake_squatting ) {
   }
   slow_test_ep_service( &srv.ep, now );
   FD_TEST( fd_slow_ip_guard_slash24_cnt( srv.ep.ip_guard, bad_ip ) == 6U );
-  FD_TEST( srv.ep.metrics.hs_err_subnet_limit_cnt == 3UL );
+  FD_TEST( srv.ep.metrics.hs_err_subnet_limit_cnt == 6UL );
 
   slow_test_tx_q_init( &srv.tx_q );
   fd_slow_conn_t * hc = slow_test_ep_connect( &honest.ep, srv_ip, 8000U, honest_ip, 55000U, NULL, now );
@@ -520,11 +520,12 @@ FD_UNIT_TEST( dos_3x_anti_amplification_enforced ) {
 
   FD_TEST( slow_test_ep_connect( &cli.ep, srv_ip, 8000U, cli_ip, 45000U, NULL, now ) );
   slow_test_pkt_t p;
-  FD_TEST( slow_test_tx_q_pop( &cli.tx_q, &p ) );
-  ulong rx_bytes = p.sz;
-  FD_TEST( rx_bytes == 1200UL );
-
-  slow_test_ep_rx_pkt( &srv.ep, p.src_ip4, p.src_port, p.dst_ip4, p.dst_port, p.buf, p.sz, now );
+  ulong rx_bytes = 0UL;
+  while( slow_test_tx_q_pop( &cli.tx_q, &p ) ) {
+    rx_bytes += p.sz;
+    slow_test_ep_rx_pkt( &srv.ep, p.src_ip4, p.src_port, p.dst_ip4, p.dst_port, p.buf, p.sz, now );
+  }
+  FD_TEST( rx_bytes == 2400UL );
   slow_test_ep_service( &srv.ep, now );
 
   for( uint step=0U; step<16U; step++ ) {
@@ -534,8 +535,14 @@ FD_UNIT_TEST( dos_3x_anti_amplification_enforced ) {
     slow_test_ep_service( &srv.ep, now );
     FD_TEST( srv.tx_q.total_tx_bytes <= 3UL * rx_bytes );
   }
-  FD_TEST( srv.tx_q.total_tx_bytes <= 3600UL );
+  /* Retransmits used up the budget, so further TX is blocked */
+  ulong tx_bytes = srv.tx_q.total_tx_bytes;
+  FD_TEST( tx_bytes + FD_SLOW_HS_AMP_MIN_PKT_SZ > 3UL * rx_bytes );
+  fd_slow_conn_t * sc = &srv.ep.conn_pool[ 0 ];
+  srv.ep.hs_pool[ sc->hs_idx ].send_init_ping = 1U;
+  slow_test_flush_hs_tx( &srv.ep, sc, now );
   FD_TEST( srv.ep.metrics.amplification_blocked_cnt >= 1UL );
+  FD_TEST( srv.tx_q.total_tx_bytes == tx_bytes );
 
   slow_test_owned_ep_destroy( &cli );
   slow_test_owned_ep_destroy( &srv );
@@ -567,8 +574,10 @@ FD_UNIT_TEST( regression_audit_fixes ) {
     slow_test_ep_rx_pkt( &cli.ep, p.src_ip4, p.src_port, p.dst_ip4, p.dst_port, p.buf, p.sz, now );
     slow_test_ep_service( &cli.ep, now );
 
-    FD_TEST( slow_test_tx_q_pop( &cli.tx_q, &p ) );
-    slow_test_ep_rx_pkt( &srv.ep, p.src_ip4, p.src_port, p.dst_ip4, p.dst_port, p.buf, p.sz, now );
+    FD_TEST( slow_test_tx_q_pop( &cli.tx_q, &p ) ); /* unretried ClientHello part 2 */
+    while( slow_test_tx_q_pop( &cli.tx_q, &p ) ) {
+      slow_test_ep_rx_pkt( &srv.ep, p.src_ip4, p.src_port, p.dst_ip4, p.dst_port, p.buf, p.sz, now );
+    }
     slow_test_ep_service( &srv.ep, now );
     slow_test_tx_q_init( &srv.tx_q ); /* drop server Initial+Handshake */
 
@@ -756,12 +765,16 @@ FD_UNIT_TEST( stack_only_minimal_client ) {
         ulong ec = 0UL;
         ulong ft = 0UL;
         if( pt == FD_SLOW_PKT_RETRY ) {
-          /* Corrupted Retry tag must return -1 (validation error) */
-          uchar bad_retry[ FD_SLOW_UDP_PAYLOAD_MAX ];
-          fd_memcpy( bad_retry, work, psz );
-          bad_retry[ psz - 1UL ] ^= 0x01U;
-          FD_TEST( fd_slow_hs_rx_client_retry( &conn, &hs, bad_retry, psz, NULL ) == -1 );
-          FD_TEST( fd_slow_hs_rx_client_retry( &conn, &hs, work, psz, NULL ) == 0 );
+          /* The server answers both ClientHello packets, only the first Retry counts */
+          int first = !hs.retry_token_len;
+          if( first ) {
+            /* Corrupted Retry tag must return -1 (validation error) */
+            uchar bad_retry[ FD_SLOW_UDP_PAYLOAD_MAX ];
+            fd_memcpy( bad_retry, work, psz );
+            bad_retry[ psz - 1UL ] ^= 0x01U;
+            FD_TEST( fd_slow_hs_rx_client_retry( &conn, &hs, bad_retry, psz, NULL ) == -1 );
+          }
+          FD_TEST( fd_slow_hs_rx_client_retry( &conn, &hs, work, psz, NULL ) == (first ? 0 : 1) );
         } else if( pt == FD_SLOW_PKT_INITIAL ) {
           fd_slow_initial_pkt_t ip;
           FD_TEST( fd_slow_parse_initial( &ip, work, psz ) );
@@ -1020,6 +1033,7 @@ FD_UNIT_TEST( retry_distinct_cid_and_retx ) {
   /* 1. Client Initial #1 -> Server emits Retry carrying tok_rscid */
   slow_test_pkt_t p;
   FD_TEST( slow_test_tx_q_pop( &cli.tx_q, &p ) );
+  slow_test_tx_q_init( &cli.tx_q );
   slow_test_ep_rx_pkt( &srv.ep, p.src_ip4, p.src_port, p.dst_ip4, p.dst_port, p.buf, p.sz, now );
   slow_test_ep_service( &srv.ep, now );
 
@@ -1044,6 +1058,9 @@ FD_UNIT_TEST( retry_distinct_cid_and_retx ) {
 
   /* 3. Server verifies Retry token and freshly rejection-samples our_cid != tok_rscid */
   slow_test_ep_rx_pkt( &srv.ep, p.src_ip4, p.src_port, p.dst_ip4, p.dst_port, p.buf, p.sz, now );
+  while( slow_test_tx_q_pop( &cli.tx_q, &p ) ) {
+    slow_test_ep_rx_pkt( &srv.ep, p.src_ip4, p.src_port, p.dst_ip4, p.dst_port, p.buf, p.sz, now );
+  }
   slow_test_ep_service( &srv.ep, now );
   fd_slow_conn_t * sc = srv.ep.rec.last_conn;
   FD_TEST( sc );
@@ -2254,6 +2271,45 @@ FD_UNIT_TEST( rfc9000_peer_cid_reorder_and_dup_inflight ) {
   slow_test_owned_ep_destroy( &srv );
 }
 
+FD_UNIT_TEST( rfc9000_hybrid_retry_dup_ignored_no_error_metric ) {
+  long now = 1000000000L;
+  uint sip = 0x0a000001U;
+  uint cip = 0x0a000002U;
+
+  slow_test_cfg_t srv_cfg = { .is_server = 1, .conn_cnt = 8U, .handshake_cnt = 4U, .retry_enabled = 1 };
+  slow_test_cfg_t cli_cfg = { .is_server = 0, .conn_cnt = 8U, .handshake_cnt = 4U };
+  slow_test_owned_ep_t srv;
+  slow_test_owned_ep_t cli;
+  slow_test_owned_ep_create( &srv, &srv_cfg, 139U, now );
+  slow_test_owned_ep_create( &cli, &cli_cfg, 140U, now );
+
+  fd_slow_conn_t * cc = slow_test_ep_connect( &cli.ep, sip, 8000U, cip, 55005U, NULL, now );
+  FD_TEST( cc != NULL );
+  slow_test_pump_pair( &cli, &srv, &now, 24UL );
+
+  /* 2-packet hybrid ClientHello triggers 2 Retry packets from server; the 2nd is
+     silently ignored (rc==1) and MUST NOT increment conn_err_retry_fail_cnt. */
+  FD_TEST( cc->state == FD_SLOW_CONN_STATE_ACTIVE );
+  FD_TEST( srv.ep.metrics.conn_retry_cnt == 2UL );
+  FD_TEST( cli.ep.metrics.conn_retry_cnt == 1UL );
+  FD_TEST( cli.ep.metrics.conn_err_retry_fail_cnt == 0UL );
+
+  /* Corrupted first Retry on a fresh client conn MUST return -1 and increment conn_err_retry_fail_cnt */
+  fd_slow_conn_t * cc2 = slow_test_ep_connect( &cli.ep, sip, 8000U, cip, 55006U, NULL, now );
+  FD_TEST( cc2 != NULL );
+  slow_test_pkt_t p;
+  FD_TEST( slow_test_tx_q_pop( &cli.tx_q, &p ) );
+  slow_test_ep_rx_pkt( &srv.ep, p.src_ip4, p.src_port, p.dst_ip4, p.dst_port, p.buf, p.sz, now );
+  slow_test_ep_service( &srv.ep, now );
+  FD_TEST( slow_test_tx_q_pop( &srv.tx_q, &p ) );
+  p.buf[ p.sz - 1UL ] ^= 0x01U; /* corrupt Retry integrity tag */
+  slow_test_ep_rx_pkt( &cli.ep, p.src_ip4, p.src_port, p.dst_ip4, p.dst_port, p.buf, p.sz, now );
+  slow_test_ep_service( &cli.ep, now );
+  FD_TEST( cli.ep.metrics.conn_err_retry_fail_cnt == 1UL );
+
+  slow_test_owned_ep_destroy( &cli );
+  slow_test_owned_ep_destroy( &srv );
+}
 
 FD_UNIT_TEST( rfc9002_loss_suppresses_pto_and_preserves_key_discard ) {
   void * pool_mem = aligned_alloc( fd_slow_inflight_pool_align(), fd_slow_inflight_pool_footprint( 16UL ) );
@@ -2852,6 +2908,12 @@ FD_UNIT_TEST( keylog_drain ) {
                      65536UL, 4096UL, 16UL, 0UL, 30000000000L, now );
   FD_TEST( fd_slow_hs_server_init( &srv_conn, &srv_hs, srv_ep.ep.tls, 0U,
                                    &ip, ip.dcid, ip.dcid_len, 0UL, 1, csz, 25000000L, now ) == 0 );
+  FD_TEST( fd_slow_hs_rx_frames( &srv_conn, &srv_hs, FD_SLOW_ENC_INITIAL, pn, pay, pay_sz,
+                                 NULL, now, &ec, &ft ) == FD_SLOW_RX_OK );
+  /* Second half of the ClientHello */
+  csz = fd_slow_hs_tx_pkt( &cli_conn, &cli_hs, work, sizeof(work), NULL, 0U, now, NULL );
+  FD_TEST( fd_slow_parse_initial( &ip, work, csz ) );
+  FD_TEST( fd_slow_hs_server_trial_initial( &ip, work, csz, &pn, &pay, &pay_sz ) == 1 );
   FD_TEST( fd_slow_hs_rx_frames( &srv_conn, &srv_hs, FD_SLOW_ENC_INITIAL, pn, pay, pay_sz,
                                  NULL, now, &ec, &ft ) == FD_SLOW_RX_OK );
   FD_TEST( srv_hs.has_hs_keys == 1U && srv_conn.has_app_keys == 1U );

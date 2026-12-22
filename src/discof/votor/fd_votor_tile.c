@@ -66,6 +66,7 @@
 #define QUIC_CLIENT_CONN_BACKOFF_MAX_NS (1L*1000L*1000L*1000L)       /* 1 s */
 #define QUIC_CLIENT_CONN_AHEAD_NS       (10L*1000L*1000L*1000L)      /* connect to peers this long before our first ranked epoch, spreading the handshakes out (Agave admits next-epoch voters from 30000 slots out) */
 #define QUIC_CLIENT_CONN_MAX            (FD_VOTOR_VAT_MAX * (3 + 1)) /* one conn to every validator of the prev, curr and next epochs, plus an epoch of evicted conns still closing */
+#define QUIC_CLIENT_DIAL_PKT_CNT        (2UL)                        /* Initial packets per ClientHello (hybrid key share exceeds one MTU) */
 #define QUIC_CLIENT_RECONN_PER_TICK_MAX (8UL)                        /* pace reconnect waves across ticks */
 
 #define QUIC_IDLE_TIMEOUT_NS          (5L*1000L*1000L*1000L)                             /* 5 s dead-peer detection on mTLS validator mesh */
@@ -959,8 +960,8 @@ quic_client_connect( fd_votor_tile_t *      ctx,
      up to FD_VOTOR_NET_BURST.  Defer excess peers to reconn_prq so
      after_credit (where stem != NULL and there is no burst cap) dials
      them immediately on the next tick instead of silently dropping
-     their Initial packet and stalling until hs_ttl_ns. */
-  if( FD_UNLIKELY( !ctx->stem && ctx->net_out_mem && ctx->net_tx_cnt>=FD_VOTOR_NET_BURST ) ) {
+     their Initial packets and stalling until hs_ttl_ns. */
+  if( FD_UNLIKELY( !ctx->stem && ctx->net_out_mem && ctx->net_tx_cnt+QUIC_CLIENT_DIAL_PKT_CNT>FD_VOTOR_NET_BURST ) ) {
     if( FD_LIKELY( !peer->reconn_pending && ctx->reconn_prq ) ) {
       reconn_t reconn = { .timeout = now, .id_key = peer->id_key };
       reconn_prq_insert( ctx->reconn_prq, &reconn );

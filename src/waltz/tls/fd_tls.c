@@ -296,8 +296,6 @@ fd_tls_client_kex( fd_tls_t const *           client,
   uchar *       x25519_ikm  = ikm;
 
   if( peer->x25519mlkem768.buf ) {
-    if( FD_UNLIKELY( client->x25519_only ) )
-      return fd_tls_alert( &hs->base, FD_TLS_ALERT_ILLEGAL_PARAMETER, FD_TLS_REASON_SH_PARSE );
     uchar public_key [ FD_MLKEM768_PUBKEY_SZ  ];
     uchar private_key[ FD_MLKEM768_PRIVKEY_SZ ];
     fd_mlkem768_keygen( public_key, private_key, hs->mlkem_seed );
@@ -511,7 +509,6 @@ fd_tls_server_hs_start( fd_tls_t const *      const server,
     return fd_tls_alert( &handshake->base, FD_TLS_ALERT_MISSING_EXTENSION, FD_TLS_REASON_CH_NEG_KX );
   if( FD_UNLIKELY( !ch.has_signature_algorithms ) )
     return fd_tls_alert( &handshake->base, FD_TLS_ALERT_MISSING_EXTENSION, FD_TLS_REASON_CH_NEG_SIG );
-  if( server->x25519_only ) ch.supported_groups.x25519mlkem768 = 0;
   if( FD_UNLIKELY( !ch.supported_groups.x25519 && !ch.supported_groups.x25519mlkem768 ) )
     return fd_tls_alert( &handshake->base, FD_TLS_ALERT_HANDSHAKE_FAILURE, FD_TLS_REASON_CH_NEG_KX );
   if( FD_UNLIKELY( !ch.signature_algorithms.ed25519 ) )
@@ -1319,17 +1316,14 @@ fd_tls_client_hs_start( fd_tls_t const * const      client,
     handshake->session_id_sz = 32;
   }
 
-  int   hybrid = !client->x25519_only;
-  uchar hybrid_share[ FD_TLS_X25519MLKEM768_CLIENT_SHARE_SZ ];
-  if( hybrid ) {
-    fd_chacha_rng_read32( client->rng, handshake->mlkem_seed      );
-    fd_chacha_rng_read32( client->rng, handshake->mlkem_seed+32UL );
+  fd_chacha_rng_read32( client->rng, handshake->mlkem_seed      );
+  fd_chacha_rng_read32( client->rng, handshake->mlkem_seed+32UL );
 
-    uchar mlkem_private_key[ FD_MLKEM768_PRIVKEY_SZ ];
-    fd_mlkem768_keygen( hybrid_share, mlkem_private_key, handshake->mlkem_seed );
-    fd_memzero_explicit( mlkem_private_key, sizeof(mlkem_private_key) );
-    fd_memcpy( hybrid_share+FD_MLKEM768_PUBKEY_SZ, client->kex_public_key, 32UL );
-  }
+  uchar hybrid_share[ FD_TLS_X25519MLKEM768_CLIENT_SHARE_SZ ];
+  uchar mlkem_private_key[ FD_MLKEM768_PRIVKEY_SZ ];
+  fd_mlkem768_keygen( hybrid_share, mlkem_private_key, handshake->mlkem_seed );
+  fd_memzero_explicit( mlkem_private_key, sizeof(mlkem_private_key) );
+  fd_memcpy( hybrid_share+FD_MLKEM768_PUBKEY_SZ, client->kex_public_key, 32UL );
 
   /* Create client hello message */
 
@@ -1349,7 +1343,7 @@ fd_tls_client_hs_start( fd_tls_t const * const      client,
 
     fd_tls_client_hello_t ch = {
       .supported_versions   = { .tls13=1 },
-      .supported_groups     = { .x25519=1, .x25519mlkem768=!!hybrid },
+      .supported_groups     = { .x25519=1, .x25519mlkem768=1 },
       /* TPU/QUIC peers always present Ed25519 identities.  Only the
          TCP-based TLS client talks to CAs issuing ECDSA certs. */
       .signature_algorithms =
@@ -1368,10 +1362,7 @@ fd_tls_client_hs_start( fd_tls_t const * const      client,
       .cipher_suites        = { .aes_128_gcm_sha256=1 },
       .key_share            = {
         .has_x25519     = 1,
-        .x25519mlkem768 = {
-          .buf   = hybrid ? hybrid_share         : NULL,
-          .bufsz = hybrid ? sizeof(hybrid_share) : 0UL
-        }
+        .x25519mlkem768 = { .buf = hybrid_share, .bufsz = sizeof(hybrid_share) }
       },
       .session_id = {
         .buf   = session_id_sz ? session_id_buf : NULL,

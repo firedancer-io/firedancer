@@ -290,8 +290,7 @@ struct fd_tls {
   /* Flags */
   ulong quic            :  1;
   ulong req_client_cert :  1;  /* server: send CertificateRequest */
-  ulong x25519_only     :  1;  /* do not negotiate X25519MLKEM768 */
-  ulong _flags_reserved : 61;
+  ulong _flags_reserved : 62;
 };
 
 typedef struct fd_tls fd_tls_t;

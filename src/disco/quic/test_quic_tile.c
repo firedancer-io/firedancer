@@ -521,8 +521,8 @@ test_e2e_retry_and_tpu_reasm( void ) {
 
     ulong sent = pump_cli_to_tile( &th, &cli );
     if( round == 0UL ) {
-      /* Initial packet must defer into qos during after_frag */
-      FD_TEST( sent == 1UL );
+      /* Both ClientHello packets must defer into qos during after_frag */
+      FD_TEST( sent == 2UL );
       FD_TEST( fd_slow_qos_has_pending_lh( th.ctx->qos ) );
       FD_TEST( th.ctx->metrics.retry_tx_cnt == 0UL );
       FD_TEST( th.ctx->metrics.conn_retry_cnt == 0UL );
@@ -538,7 +538,7 @@ test_e2e_retry_and_tpu_reasm( void ) {
 
   FD_TEST( cli.ep.rec.hs_complete_cnt == 1UL );
   FD_TEST( conn->state == FD_SLOW_CONN_STATE_ACTIVE );
-  FD_TEST( th.ctx->metrics.retry_tx_cnt == 1UL );
+  FD_TEST( th.ctx->metrics.retry_tx_cnt == 2UL ); /* one per ClientHello packet */
   FD_TEST( th.ctx->metrics.conn_retry_cnt == 1UL );
   FD_TEST( th.ctx->conn_cnt - th.ctx->conn_free_cnt == 1UL );
   FD_TEST( th.ctx->ip_guard->active_cnt == 0UL );
@@ -643,12 +643,12 @@ test_e2e_retry_and_tpu_reasm( void ) {
     metrics_write( th.ctx );
     FD_TEST( FD_MCNT_GET( QUIC, PKT_DROPPED_UNDERSIZE      ) == 1UL );
     FD_TEST( FD_MCNT_GET( QUIC, PKT_DROPPED_HEADER_INVALID ) == 0UL );
-    FD_TEST( FD_MCNT_GET( QUIC, INITIAL_PKT_RX_NONE        ) == 1UL );
+    FD_TEST( FD_MCNT_GET( QUIC, INITIAL_PKT_RX_NONE        ) == 2UL );
     FD_TEST( FD_MCNT_GET( QUIC, INITIAL_PKT_RX_RETRY_TOKEN ) >= 1UL );
     FD_TEST( FD_MCNT_GET( QUIC, INITIAL_PKT_RX_OTHER       ) == 0UL );
     FD_TEST( FD_MCNT_GET( QUIC, INITIAL_PKT_RX_NONE ) +
              FD_MCNT_GET( QUIC, INITIAL_PKT_RX_RETRY_TOKEN ) == th.ctx->qos->init_head );
-    FD_TEST( FD_MCNT_GET( QUIC, RETRY_PKT_TX               ) == 1UL );
+    FD_TEST( FD_MCNT_GET( QUIC, RETRY_PKT_TX               ) == 2UL );
     FD_TEST( FD_MCNT_GET( QUIC, CONN_RETRIED               ) == 1UL );
 
     /* Unsupported QUIC version Long Header increments VERSION_UNSUPPORTED, not HEADER_INVALID */
@@ -804,14 +804,15 @@ test_1rtt_priority_and_ip_guard( void ) {
   }
   pump_tile_to_cli( &th, NULL, now );
 
-  /* Per-IPv4 handshake anti-squatting: 6 authentic Initials from one IPv4
-     are capped at FD_SLOW_IP_GUARD_DEFAULT_PER_IP (4), rejecting 2. */
+  /* Per-IPv4 handshake anti-squatting: 6 authentic ClientHellos (2 Initials
+     each) from one IPv4 are capped at FD_SLOW_IP_GUARD_DEFAULT_PER_IP (4),
+     rejecting 2. */
   slow_test_owned_ep_t atk_cli;
   cli_ep_init( &atk_cli, 0x03U, now );
   for( uint i=0U; i<6U; i++ ) {
     FD_TEST( cli_ep_connect( &atk_cli, srv_ip4, srv_port, atk_ip4, (ushort)( 60000U + i ), now ) != NULL );
   }
-  FD_TEST( pump_cli_to_tile( &th, &atk_cli ) == 6UL );
+  FD_TEST( pump_cli_to_tile( &th, &atk_cli ) == 12UL );
   while( fd_slow_qos_has_pending_lh( th.ctx->qos ) ) {
     th.stem.caught_up = 1;
     after_credit( th.ctx, &th.stem, &poll_in, &charge_busy );
@@ -819,7 +820,7 @@ test_1rtt_priority_and_ip_guard( void ) {
   pump_tile_to_cli( &th, NULL, now );
 
   FD_TEST( fd_slow_ip_guard_ip_cnt( th.ctx->ip_guard, atk_ip4 ) == FD_SLOW_IP_GUARD_DEFAULT_PER_IP );
-  FD_TEST( th.ctx->metrics.hs_err_peer_limit_cnt == 2UL );
+  FD_TEST( th.ctx->metrics.hs_err_peer_limit_cnt == 4UL );
 
   /* Established TPU connections are not rate-limited: send 24 1-RTT txns
      back-to-back in the same nanosecond. */
@@ -982,13 +983,15 @@ test_lru_eviction_and_no_default_idle( void ) {
     cli_ep_init( &spoof_cli, 0x22U, now );
     uint spoof_ip = FD_IP4_ADDR( 198, 51, 100, 99 );
     FD_TEST( cli_ep_connect( &spoof_cli, srv_ip4, srv_port, spoof_ip, 49000U, now ) != NULL );
-    FD_TEST( pump_cli_to_tile( &th, &spoof_cli ) == 1UL );
+    FD_TEST( pump_cli_to_tile( &th, &spoof_cli ) == 2UL );
     int charge_busy = 0;
     int poll_in     = 1;
     th.stem.caught_up = 1;
-    after_credit( th.ctx, &th.stem, &poll_in, &charge_busy );
+    while( fd_slow_qos_has_pending_lh( th.ctx->qos ) ) {
+      after_credit( th.ctx, &th.stem, &poll_in, &charge_busy );
+    }
     pump_tile_to_cli( &th, NULL, now );
-    FD_TEST( th.ctx->metrics.retry_tx_cnt == 5UL );
+    FD_TEST( th.ctx->metrics.retry_tx_cnt == 10UL );
     FD_TEST( th.ctx->metrics.conn_retry_cnt == 4UL );
     FD_TEST( th.ctx->metrics.conn_lru_evicted_cnt == 0UL );
     FD_TEST( th.ctx->evict[ FD_QUIC_EVICT_PROB ].cnt == 2U );
@@ -1056,12 +1059,12 @@ test_lru_eviction_and_no_default_idle( void ) {
     slow_test_owned_ep_t cli;
     cli_ep_init( &cli, 0x23U, now );
 
-    /* Send 3 Initials from 3 distinct /24s without completing any handshake */
+    /* Send 3 ClientHellos from 3 distinct /24s without completing any handshake */
     for( uint i=0U; i<3U; i++ ) {
       uint cip = FD_IP4_ADDR( 198, 51, (uchar)( 10U + i ), 1 );
       FD_TEST( cli_ep_connect( &cli, srv_ip4, srv_port, cip, (ushort)( 42000U + i ), now ) != NULL );
     }
-    FD_TEST( pump_cli_to_tile( &th, &cli ) == 3UL );
+    FD_TEST( pump_cli_to_tile( &th, &cli ) == 6UL );
     int charge_busy = 0;
     int poll_in     = 1;
     th.stem.caught_up = 1;
@@ -1075,7 +1078,7 @@ test_lru_eviction_and_no_default_idle( void ) {
     FD_TEST( th.ctx->evict[ FD_QUIC_EVICT_MAIN    ].cnt == 0U );
     FD_TEST( th.ctx->evict[ FD_QUIC_EVICT_CLOSING ].cnt == 0U );
     FD_TEST( th.ctx->metrics.conn_lru_evicted_cnt == 0UL );
-    FD_TEST( th.ctx->metrics.hs_err_pool_full_cnt == 1UL );
+    FD_TEST( th.ctx->metrics.hs_err_pool_full_cnt == 2UL );
 
     cli_ep_fini( &cli );
     tile_harness_fini( &th );
@@ -1112,13 +1115,15 @@ test_lru_eviction_and_no_default_idle( void ) {
     slow_test_owned_ep_t spoof_cli;
     cli_ep_init( &spoof_cli, 0x25U, now );
     FD_TEST( cli_ep_connect( &spoof_cli, srv_ip4, srv_port, FD_IP4_ADDR( 198, 51, 101, 99 ), 49100U, now ) != NULL );
-    FD_TEST( pump_cli_to_tile( &th, &spoof_cli ) == 1UL );
+    FD_TEST( pump_cli_to_tile( &th, &spoof_cli ) == 2UL );
     int charge_busy = 0;
     int poll_in     = 1;
     th.stem.caught_up = 1;
-    after_credit( th.ctx, &th.stem, &poll_in, &charge_busy );
+    while( fd_slow_qos_has_pending_lh( th.ctx->qos ) ) {
+      after_credit( th.ctx, &th.stem, &poll_in, &charge_busy );
+    }
     pump_tile_to_cli( &th, NULL, now );
-    FD_TEST( th.ctx->metrics.retry_tx_cnt == 1UL );
+    FD_TEST( th.ctx->metrics.retry_tx_cnt == 2UL );
     FD_TEST( th.ctx->metrics.conn_retry_cnt == 0UL );
     FD_TEST( th.ctx->metrics.conn_lru_evicted_cnt == 0UL );
     FD_TEST( th.ctx->evict[ FD_QUIC_EVICT_PROB ].cnt == 2U );
@@ -1129,7 +1134,7 @@ test_lru_eviction_and_no_default_idle( void ) {
     FD_TEST( c[ 2 ] != NULL );
     drive_cli_hs( &th, &cli, c[ 2 ], &now );
     FD_TEST( c[ 2 ]->state == FD_SLOW_CONN_STATE_ACTIVE );
-    FD_TEST( th.ctx->metrics.retry_tx_cnt == 2UL );
+    FD_TEST( th.ctx->metrics.retry_tx_cnt == 4UL );
     FD_TEST( th.ctx->metrics.conn_retry_cnt == 1UL );
     FD_TEST( th.ctx->metrics.conn_lru_evicted_cnt == 1UL );
     FD_TEST( th.ctx->evict[ FD_QUIC_EVICT_PROB ].cnt == 2U );
@@ -1162,12 +1167,14 @@ test_inline_hs_reasm_cap_retry_and_bogon( void ) {
     fd_slow_conn_t * conn = cli_ep_connect( &cli, srv_ip4, srv_port, cli_ip4, 44001U, now );
     FD_TEST( conn != NULL );
 
-    /* Drain only the client's Initial so server sends Initial+Handshake */
-    FD_TEST( pump_cli_to_tile( &th, &cli ) == 1UL );
+    /* Drain only the client's ClientHello so server sends Initial+Handshake */
+    FD_TEST( pump_cli_to_tile( &th, &cli ) == 2UL );
     int charge_busy = 0;
     int poll_in     = 1;
     th.stem.caught_up = 1;
-    after_credit( th.ctx, &th.stem, &poll_in, &charge_busy );
+    while( fd_slow_qos_has_pending_lh( th.ctx->qos ) ) {
+      after_credit( th.ctx, &th.stem, &poll_in, &charge_busy );
+    }
     pump_tile_to_cli( &th, &cli, now );
 
     /* Client is now ACTIVE with Handshake(Finished) queued in cli.tx_q */
@@ -1205,9 +1212,11 @@ test_inline_hs_reasm_cap_retry_and_bogon( void ) {
 
     fd_slow_conn_t * conn2 = cli_ep_connect( &cli, srv_ip4, srv_port, FD_IP4_ADDR( 198, 51, 100, 31 ), 44002U, now );
     FD_TEST( conn2 != NULL );
-    FD_TEST( pump_cli_to_tile( &th, &cli ) == 1UL );
+    FD_TEST( pump_cli_to_tile( &th, &cli ) == 2UL );
     th.stem.caught_up = 1;
-    after_credit( th.ctx, &th.stem, &poll_in, &charge_busy );
+    while( fd_slow_qos_has_pending_lh( th.ctx->qos ) ) {
+      after_credit( th.ctx, &th.stem, &poll_in, &charge_busy );
+    }
     pump_tile_to_cli( &th, &cli, now );
     FD_TEST( conn2->state == FD_SLOW_CONN_STATE_ACTIVE );
 
@@ -1253,9 +1262,10 @@ test_inline_hs_reasm_cap_retry_and_bogon( void ) {
 
       fd_slow_conn_t * conn3 = cli_ep_connect( &cli, srv_ip4, srv_port, FD_IP4_ADDR( 198, 51, 100, 32 ), 44003U, now );
       FD_TEST( conn3 != NULL );
-      FD_TEST( cli.tx_q.cnt == 1UL );
+      FD_TEST( cli.tx_q.cnt == 2UL );
       slow_test_pkt_t init_pkt;
       FD_TEST( slow_test_tx_q_pop( &cli.tx_q, &init_pkt ) );
+      slow_test_tx_q_init( &cli.tx_q );
 
       uchar spoof[ FD_SLOW_UDP_PAYLOAD_MAX ];
       FD_TEST( sizeof(fake_hs) + init_pkt.sz <= sizeof(spoof) );
@@ -1442,15 +1452,17 @@ test_inline_hs_reasm_cap_retry_and_bogon( void ) {
     FD_TEST( conn != NULL );
 
     /* Round 1: Initial -> server sends Retry -> client builds Initial with Retry token */
-    FD_TEST( pump_cli_to_tile( &th, &cli ) == 1UL );
+    FD_TEST( pump_cli_to_tile( &th, &cli ) == 2UL );
     int charge_busy = 0;
     int poll_in     = 1;
     th.stem.caught_up = 1;
-    after_credit( th.ctx, &th.stem, &poll_in, &charge_busy );
+    while( fd_slow_qos_has_pending_lh( th.ctx->qos ) ) {
+      after_credit( th.ctx, &th.stem, &poll_in, &charge_busy );
+    }
     pump_tile_to_cli( &th, &cli, now );
-    FD_TEST( th.ctx->metrics.retry_tx_cnt == 1UL );
+    FD_TEST( th.ctx->metrics.retry_tx_cnt == 2UL );
     FD_TEST( th.ctx->metrics.conn_retry_cnt == 0UL );
-    FD_TEST( cli.tx_q.cnt == 1UL );
+    FD_TEST( cli.tx_q.cnt == 2UL );
 
     /* Save the client's valid Retry-token Initial */
     slow_test_pkt_t valid_init = cli.tx_q.pkts[ 0 ];
@@ -1484,20 +1496,24 @@ test_inline_hs_reasm_cap_retry_and_bogon( void ) {
     /* Expired Retry token -> silently dropped with ZERO TX (no INVALID_TOKEN / HKDF) */
     fd_slow_conn_t * conn_exp = cli_ep_connect( &cli, srv_ip4, srv_port, FD_IP4_ADDR( 198, 51, 100, 61 ), 46002U, now );
     FD_TEST( conn_exp != NULL );
-    FD_TEST( pump_cli_to_tile( &th, &cli ) == 1UL );
+    FD_TEST( pump_cli_to_tile( &th, &cli ) == 2UL );
     th.stem.caught_up = 1;
-    after_credit( th.ctx, &th.stem, &poll_in, &charge_busy );
+    while( fd_slow_qos_has_pending_lh( th.ctx->qos ) ) {
+      after_credit( th.ctx, &th.stem, &poll_in, &charge_busy );
+    }
     pump_tile_to_cli( &th, &cli, now );
-    FD_TEST( cli.tx_q.cnt == 1UL );
+    FD_TEST( cli.tx_q.cnt == 2UL );
 
     /* Advance past 30 s token TTL (without exceeding 60 s rotation) */
     now += FD_QUIC_RETRY_TTL_NS + 1000000000L;
     th.ctx->now = now;
     ulong tx_before_exp = th.ctx->metrics.net_tx_pkt_cnt;
-    FD_TEST( pump_cli_to_tile( &th, &cli ) == 1UL );
+    FD_TEST( pump_cli_to_tile( &th, &cli ) == 2UL );
     th.stem.caught_up = 1;
-    after_credit( th.ctx, &th.stem, &poll_in, &charge_busy );
-    FD_TEST( th.ctx->metrics.conn_err_retry_expired_cnt == 1UL );
+    while( fd_slow_qos_has_pending_lh( th.ctx->qos ) ) {
+      after_credit( th.ctx, &th.stem, &poll_in, &charge_busy );
+    }
+    FD_TEST( th.ctx->metrics.conn_err_retry_expired_cnt == 2UL );
     FD_TEST( th.ctx->metrics.net_tx_pkt_cnt == tx_before_exp ); /* silent drop */
 
     cli_ep_fini( &cli );

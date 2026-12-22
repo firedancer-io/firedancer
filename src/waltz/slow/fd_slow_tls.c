@@ -115,7 +115,6 @@ fd_slow_tls_init( fd_slow_tls_t *           self,
     .quic_tp_peer_fn = slow_tls_cb_tp_peer,
     .sign            = cfg->signer,
     .quic            = 1UL,
-    .x25519_only     = 1UL,
     .req_client_cert = (ulong)(!!cfg->req_client_cert)
   };
 

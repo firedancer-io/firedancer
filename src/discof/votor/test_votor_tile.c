@@ -4131,7 +4131,7 @@ test_slow_mtls_dgram_ack_e2e( void ) {
     e2e_pump_round( p, p->now );
     if( p->cli_peer->tx_conn->state == FD_SLOW_CONN_STATE_ACTIVE && p->srv_peers[ 0 ]->rx_conn[ 0 ] ) break;
   }
-  FD_TEST( p->srv_ctx.quic_server->metrics.conn_retry_cnt == 1UL );
+  FD_TEST( p->srv_ctx.quic_server->metrics.conn_retry_cnt == 2UL ); /* one per ClientHello packet */
   FD_TEST( p->cli_peer->tx_conn->state == FD_SLOW_CONN_STATE_ACTIVE );
   FD_TEST( p->srv_peers[ 0 ]->rx_conn[ 0 ] );
   FD_TEST( p->srv_peers[ 0 ]->rx_conn[ 0 ]->state == FD_SLOW_CONN_STATE_ACTIVE );
@@ -4399,9 +4399,9 @@ test_slow_security_regressions( void ) {
     peers_delete( peers_leave( ctx.peers ) );
   }
 
-  /* 2: Dialing > FD_VOTOR_NET_BURST (40) peers while stem==NULL (as in
+  /* 2: Dialing more peers than net_tx[] has room for while stem==NULL (as in
      handle_epoch / keyswitch unhalt) defers overflow peers to reconn_prq,
-     and after_credit dials all of them immediately on the next tick. */
+     and after_credit dials them over the next ticks. */
   {
     static fd_votor_tile_t ctx;
     static uchar           peers_mem_r[ 1UL<<21 ] __attribute__((aligned(128)));
@@ -4449,14 +4449,14 @@ test_slow_security_regressions( void ) {
       contact_info_t * ci = test_ci( &ctx, p, (ushort)( 8000U + i ) );
       quic_client_connect( &ctx, p, ci, now );
     }
-    /* First 40 connected and queued in net_tx[]; overflow 10 deferred in reconn_prq. */
+    /* Dials that fit whole are queued in net_tx[]; the rest are deferred in reconn_prq. */
+    ulong const n_dialed = FD_VOTOR_NET_BURST/QUIC_CLIENT_DIAL_PKT_CNT;
     FD_TEST( ctx.net_tx_cnt == FD_VOTOR_NET_BURST );
-    FD_TEST( reconn_prq_cnt( ctx.reconn_prq ) == 10UL );
+    FD_TEST( reconn_prq_cnt( ctx.reconn_prq ) == n_peers-n_dialed );
     FD_TEST( ctx.quic_client->metrics.pkt_tx_cnt == FD_VOTOR_NET_BURST );
 
-    /* First after_credit flushes the 40 buffered + dials at most
-       QUIC_CLIENT_RECONN_PER_TICK_MAX (8) deferred peers, leaving 2;
-       second after_credit dials the remaining 2. */
+    /* Each after_credit dials at most QUIC_CLIENT_RECONN_PER_TICK_MAX
+       deferred peers; the first also flushes the buffered packets. */
     fd_frag_meta_t * mcs[ 2 ]    = { votor_mc, net_mc };
     ulong            seqs[ 2 ]   = { 0UL, 0UL };
     ulong            depths[ 2 ] = { 128UL, 128UL };
@@ -4466,17 +4466,14 @@ test_slow_security_regressions( void ) {
     fd_stem_context_t stem[ 1 ] = {{ .mcaches=mcs, .seqs=seqs, .depths=depths, .cr_avail=cr, .min_cr_avail=min_cr, .out_reliable=rel }};
     int poll_in = 1;
     int busy    = 0;
-    after_credit( &ctx, stem, &poll_in, &busy );
-    FD_TEST( ctx.net_tx_cnt==0UL );
-    FD_TEST( reconn_prq_cnt( ctx.reconn_prq )==10UL - QUIC_CLIENT_RECONN_PER_TICK_MAX );
-    FD_TEST( seqs[ OUT_IDX_NET ]==FD_VOTOR_NET_BURST + QUIC_CLIENT_RECONN_PER_TICK_MAX );
-    FD_TEST( ctx.quic_client->metrics.pkt_tx_cnt==FD_VOTOR_NET_BURST + QUIC_CLIENT_RECONN_PER_TICK_MAX );
-
-    after_credit( &ctx, stem, &poll_in, &busy );
-    FD_TEST( ctx.net_tx_cnt==0UL );
-    FD_TEST( reconn_prq_cnt( ctx.reconn_prq )==0UL );
-    FD_TEST( seqs[ OUT_IDX_NET ]==n_peers );
-    FD_TEST( ctx.quic_client->metrics.pkt_tx_cnt==n_peers );
+    for( ulong dialed=n_dialed; dialed<n_peers; ) {
+      dialed = fd_ulong_min( dialed+QUIC_CLIENT_RECONN_PER_TICK_MAX, n_peers );
+      after_credit( &ctx, stem, &poll_in, &busy );
+      FD_TEST( ctx.net_tx_cnt==0UL );
+      FD_TEST( reconn_prq_cnt( ctx.reconn_prq )==n_peers-dialed );
+      FD_TEST( seqs[ OUT_IDX_NET ]==dialed*QUIC_CLIENT_DIAL_PKT_CNT );
+      FD_TEST( ctx.quic_client->metrics.pkt_tx_cnt==dialed*QUIC_CLIENT_DIAL_PKT_CNT );
+    }
 
     votor_quic_ep_fini( &ctx, ctx.quic_client );
     fd_votor_pool_delete( fd_votor_pool_leave( ctx.pool ) );
@@ -4927,6 +4924,8 @@ test_votor_keepalive_liveness_and_mtls_protection( void ) {
   fd_tls_sign_t cli2_tls = { .ctx = &p->cli_signer[ 2 ], .sign_fn = test_e2e_ed25519_sign };
   uchar seed1[ 32 ] = { 0xE1 };
   uchar seed2[ 32 ] = { 0xE2 };
+  FD_TEST( votor_quic_ep_footprint( &p->lim, 0 )<=sizeof(cli1_scratch) );
+  FD_TEST( votor_quic_ep_footprint( &p->lim, 0 )<=sizeof(cli2_scratch) );
   votor_quic_ep_t * ep1 = votor_quic_ep_init( cli1_scratch, &p->lim, 0, 0, cli1_tls, p->cli_signer[ 1 ].pub, seed1, 0, now );
   votor_quic_ep_t * ep2 = votor_quic_ep_init( cli2_scratch, &p->lim, 0, 0, cli2_tls, p->cli_signer[ 2 ].pub, seed2, 0, now );
   FD_TEST( ep1 );
@@ -5063,9 +5062,11 @@ test_counting_ed25519_sign( void *      ctx,
   fd_ed25519_sign( sig, msg, FD_TLS_CV_SIGN_SZ, s->pub, s->priv, sha );
 }
 
-static ulong
-test_build_client_initial( uchar *               out,
-                           ulong                 out_max,
+/* test_build_client_initial writes the Initial packets of a ClientHello,
+   each padded to FD_SLOW_MTU_MIN bytes. */
+
+static void
+test_build_client_initial( uchar                 out[ QUIC_CLIENT_DIAL_PKT_CNT ][ FD_SLOW_MTU_MIN ],
                            ulong                 odcid_u,
                            uchar const *         opt_tok,
                            ulong                 opt_tok_len,
@@ -5089,10 +5090,12 @@ test_build_client_initial( uchar *               out,
     FD_STORE( ulong, c.peer_cid.buf, rscid_u );
     fd_slow_hs_derive_init_keys( &h, c.peer_cid.buf, c.peer_cid.len, 0 );
   }
-  ulong sz = fd_slow_hs_tx_pkt( &c, &h, out, out_max, NULL, 0U, now, NULL );
+  for( ulong i=0UL; i<QUIC_CLIENT_DIAL_PKT_CNT; i++ ) {
+    FD_TEST( fd_slow_hs_tx_pkt( &c, &h, out[ i ], FD_SLOW_MTU_MIN, NULL, 0U, now, NULL )==FD_SLOW_MTU_MIN );
+  }
+  FD_TEST( !fd_slow_tls_tx_has_pending( &h.tls, FD_SLOW_ENC_INITIAL ) );
   fd_slow_hs_fini( &h, NULL, &c.cc );
   fd_slow_conn_fini( &c, NULL );
-  return sz;
 }
 
 static void
@@ -5168,23 +5171,25 @@ test_votor_wave3_hardening( void ) {
     FD_TEST( peer_ip_allowlist_contains( &ctx, staked_ip ) ); /* ref_cnt still 1 */
 
     /* Flood QUIC_SERVER_OFFLIST_HS_MAX + 4 distinct off-list IPs */
-    uchar init_buf[ FD_SLOW_UDP_PAYLOAD_MAX ];
+    uchar init_buf[ QUIC_CLIENT_DIAL_PKT_CNT ][ FD_SLOW_MTU_MIN ];
     for( uint i=0U; i<QUIC_SERVER_OFFLIST_HS_MAX + 4U; i++ ) {
       uint  off_ip = FD_IP4_ADDR( 198, 51, 100, (uchar)( 1U + i ) );
-      ulong sz = test_build_client_initial( init_buf, sizeof(init_buf), 0x1000UL + i, NULL, 0UL, 0UL, ctx.quic_client->tls, now );
-      FD_TEST( sz >= FD_SLOW_MTU_MIN );
-      votor_quic_process_lh_dgram( &ctx, ctx.quic_server, off_ip, (ushort)( 50000U + i ), srv_ip, 9400, init_buf, sz, now );
+      test_build_client_initial( init_buf, 0x1000UL + i, NULL, 0UL, 0UL, ctx.quic_client->tls, now );
+      for( ulong j=0UL; j<QUIC_CLIENT_DIAL_PKT_CNT; j++ ) {
+        votor_quic_process_lh_dgram( &ctx, ctx.quic_server, off_ip, (ushort)( 50000U + i ), srv_ip, 9400, init_buf[ j ], FD_SLOW_MTU_MIN, now );
+      }
     }
     FD_TEST( ctx.quic_server->offlist_hs_cnt == QUIC_SERVER_OFFLIST_HS_MAX );
     FD_TEST( ctx.quic_server->metrics.hs_active_cnt == (ulong)QUIC_SERVER_OFFLIST_HS_MAX );
-    FD_TEST( ctx.quic_server->metrics.hs_err_peer_limit_cnt == 4UL );
+    FD_TEST( ctx.quic_server->metrics.hs_err_peer_limit_cnt == 4UL*QUIC_CLIENT_DIAL_PKT_CNT );
     /* Excess off-list Initials never reached quic_sign */
     FD_TEST( srv_sig.sign_cnt == (ulong)QUIC_SERVER_OFFLIST_HS_MAX );
 
     /* Allowlisted staked IP bypasses saturated off-list cap immediately */
-    ulong sz_staked = test_build_client_initial( init_buf, sizeof(init_buf), 0x9999UL, NULL, 0UL, 0UL, ctx.quic_client->tls, now );
-    FD_TEST( sz_staked >= FD_SLOW_MTU_MIN );
-    votor_quic_process_lh_dgram( &ctx, ctx.quic_server, staked_ip, 51000, srv_ip, 9400, init_buf, sz_staked, now );
+    test_build_client_initial( init_buf, 0x9999UL, NULL, 0UL, 0UL, ctx.quic_client->tls, now );
+    for( ulong j=0UL; j<QUIC_CLIENT_DIAL_PKT_CNT; j++ ) {
+      votor_quic_process_lh_dgram( &ctx, ctx.quic_server, staked_ip, 51000, srv_ip, 9400, init_buf[ j ], FD_SLOW_MTU_MIN, now );
+    }
     FD_TEST( ctx.quic_server->offlist_hs_cnt == QUIC_SERVER_OFFLIST_HS_MAX );
     FD_TEST( ctx.quic_server->metrics.hs_active_cnt == (ulong)QUIC_SERVER_OFFLIST_HS_MAX + 1UL );
     FD_TEST( srv_sig.sign_cnt == (ulong)QUIC_SERVER_OFFLIST_HS_MAX + 1UL );
@@ -5209,26 +5214,24 @@ test_votor_wave3_hardening( void ) {
 
     /* Build valid post-Retry Initial, corrupt ciphertext -> trial_initial fails,
        Retry Bloom MUST NOT be committed. */
-    ulong r_sz = test_build_client_initial( init_buf, sizeof(init_buf), odcid, tok, sizeof(tok), rscid, ctx.quic_client->tls, now );
-    FD_TEST( r_sz >= FD_SLOW_MTU_MIN );
-    uchar bad_init[ FD_SLOW_UDP_PAYLOAD_MAX ];
-    fd_memcpy( bad_init, init_buf, r_sz );
-    bad_init[ r_sz - 1UL ] ^= 0xffU;
-    votor_quic_process_lh_dgram( &ctx, ctx.quic_server, c_ip, c_port, srv_ip, 9400, bad_init, r_sz, now );
+    test_build_client_initial( init_buf, odcid, tok, sizeof(tok), rscid, ctx.quic_client->tls, now );
+    uchar bad_init[ FD_SLOW_MTU_MIN ];
+    fd_memcpy( bad_init, init_buf[ 0 ], sizeof(bad_init) );
+    bad_init[ sizeof(bad_init) - 1UL ] ^= 0xffU;
+    votor_quic_process_lh_dgram( &ctx, ctx.quic_server, c_ip, c_port, srv_ip, 9400, bad_init, sizeof(bad_init), now );
     FD_TEST( ctx.quic_server->retry->slots[ ctx.quic_server->retry->cur_slot ].bloom_cnt == 0UL );
 
     /* Genuine Initial with the same token still succeeds and commits Bloom */
-    votor_quic_process_lh_dgram( &ctx, ctx.quic_server, c_ip, c_port, srv_ip, 9400, init_buf, r_sz, now );
+    votor_quic_process_lh_dgram( &ctx, ctx.quic_server, c_ip, c_port, srv_ip, 9400, init_buf[ 0 ], FD_SLOW_MTU_MIN, now );
     FD_TEST( ctx.quic_server->retry->slots[ ctx.quic_server->retry->cur_slot ].bloom_cnt == 1UL );
 
     /* Expired Retry token drops silently with ZERO TX packets */
     uchar exp_tok[ FD_SLOW_RETRY_TOKEN_SZ ];
     ulong rscid2 = 0x2233445566778899UL;
     FD_TEST( fd_slow_retry_token_mint( ctx.quic_server->retry, exp_tok, c_ip, (ushort)( c_port + 1U ), rscid2, odcid_b, FD_SLOW_CID_SZ, now, 1000000L ) == FD_SLOW_RETRY_TOKEN_SZ );
-    ulong exp_sz = test_build_client_initial( init_buf, sizeof(init_buf), odcid, exp_tok, sizeof(exp_tok), rscid2, ctx.quic_client->tls, now );
-    FD_TEST( exp_sz >= FD_SLOW_MTU_MIN );
+    test_build_client_initial( init_buf, odcid, exp_tok, sizeof(exp_tok), rscid2, ctx.quic_client->tls, now );
     ulong tx_before = ctx.quic_server->metrics.pkt_tx_cnt;
-    votor_quic_process_lh_dgram( &ctx, ctx.quic_server, c_ip, (ushort)( c_port + 1U ), srv_ip, 9400, init_buf, exp_sz, now + 2000000L );
+    votor_quic_process_lh_dgram( &ctx, ctx.quic_server, c_ip, (ushort)( c_port + 1U ), srv_ip, 9400, init_buf[ 0 ], FD_SLOW_MTU_MIN, now + 2000000L );
     FD_TEST( ctx.quic_server->metrics.conn_err_retry_expired_cnt == 1UL );
     FD_TEST( ctx.quic_server->metrics.pkt_tx_cnt == tx_before );
 

@@ -689,6 +689,7 @@ rec_sim_connect_multipkt_ch( rec_sim_t * sim,
   rec_wire_ev_t ev;
   FD_TEST( rec_wire_pop_earliest( sim, &ev ) );
   sim->now = ev.deliver_ts;
+  sim->wire_cnt = 0UL; /* drop the rest of the ClientHello */
   rec_deliver_wire_ev( sim, &ev );
   /* Pop Retry packet and apply manually without auto-flushing, then emit 2-pkt CH */
   FD_TEST( rec_wire_pop_earliest( sim, &ev ) );
@@ -913,18 +914,22 @@ impair_drop_rule( rec_sim_t *             sim,
   return 1U;
 }
 
-/* Scenario 1: Drop Client Initial #1 and #1+#2 -> verify PTO backoff + recovery */
+/* A ClientHello with a hybrid key share takes two Initial packets.  Each
+   one lacking a token is answered with a Retry. */
+#define REC_CH_PKT_CNT (2UL)
+
+/* Scenario 1: Drop first one and two ClientHello flights -> verify PTO backoff + recovery */
 
 FD_UNIT_TEST( rec_drop_client_initial ) {
   for( int retry=0; retry<=1; retry++ ) {
     for( int mtls=0; mtls<=1; mtls++ ) {
-      for( ulong mask=1UL; mask<=3UL; mask += 2UL ) { /* 0x1 (drop #1), 0x3 (drop #1+#2) */
+      for( ulong flights=1UL; flights<=2UL; flights++ ) {
         rec_sim_t sim;
-        rec_sim_init( &sim, retry, mtls, 100U + (uint)(retry*4 + mtls*2 + (int)mask),
+        rec_sim_init( &sim, retry, mtls, 100U + (uint)(retry*8 + mtls*4 + (int)flights),
                       10000000000L, 30000000000L );
         sim.keep_tx_log = 1;
 
-        struct drop_rule_ctx rule = { .dir = REC_DIR_C2S, .ptype = REC_PTYPE_INITIAL, .drop_ord_mask = mask };
+        struct drop_rule_ctx rule = { .dir = REC_DIR_C2S, .ptype = REC_PTYPE_INITIAL, .drop_ord_mask = fd_ulong_mask_lsb( (int)(flights*REC_CH_PKT_CNT) ) };
         sim.impair_fn  = impair_drop_rule;
         sim.impair_ctx = &rule;
 
@@ -933,26 +938,27 @@ FD_UNIT_TEST( rec_drop_client_initial ) {
 
         fd_slow_conn_t * sc = sim.srv.ep.rec.last_conn;
         rec_assert_quiescent( &sim, cc, sc, 64UL );
-        FD_TEST( rule.dropped == (mask == 1UL ? 1UL : 2UL) );
+        FD_TEST( rule.dropped == flights*REC_CH_PKT_CNT );
         if( mtls ) {
           FD_TEST( sc->has_peer_pubkey == 1U );
           FD_TEST( memcmp( sc->peer_pubkey, sim.cli.ep.cfg.identity_pubkey, 32UL ) == 0 );
         }
 
-        /* Verify exponential PTO backoff on Client Initial #0 -> #1 -> #2 */
-        long init_ts[ 4 ];
+        /* Verify exponential PTO backoff between ClientHello flights */
+        long init_ts[ 3UL*REC_CH_PKT_CNT ];
         ulong init_n = 0UL;
-        for( ulong i=0UL; i<sim.tx_log_cnt && init_n < 4UL; i++ ) {
+        for( ulong i=0UL; i<sim.tx_log_cnt && init_n < 3UL*REC_CH_PKT_CNT; i++ ) {
           if( sim.tx_log[ i ].dir == REC_DIR_C2S && sim.tx_log[ i ].ptype == REC_PTYPE_INITIAL &&
               !sim.tx_log[ i ].ack_only ) {
             init_ts[ init_n++ ] = sim.tx_log[ i ].sent_ts;
           }
         }
-        FD_TEST( init_n >= (mask == 1UL ? 2UL : 3UL) );
-        long dt0 = init_ts[ 1 ] - init_ts[ 0 ];
+        FD_TEST( init_n >= (flights+1UL)*REC_CH_PKT_CNT );
+        for( ulong i=0UL; i<=flights; i++ ) FD_TEST( init_ts[ 2UL*i ] == init_ts[ 2UL*i+1UL ] );
+        long dt0 = init_ts[ 2 ] - init_ts[ 0 ];
         FD_TEST( dt0 >= 950000000L && dt0 <= 1050000000L ); /* ~999 ms */
-        if( mask == 3UL ) {
-          long dt1 = init_ts[ 2 ] - init_ts[ 1 ];
+        if( flights == 2UL ) {
+          long dt1 = init_ts[ 4 ] - init_ts[ 2 ];
           FD_TEST( dt1 >= 1950000000L && dt1 <= 2050000000L ); /* ~1998 ms = 2x */
         }
 
@@ -963,15 +969,15 @@ FD_UNIT_TEST( rec_drop_client_initial ) {
   }
 }
 
-/* Scenario 2: Drop Server Retry #1 (and #1+#2) -> fresh Retry + recovery */
+/* Scenario 2: Drop Server Retries for one and two ClientHello flights -> fresh Retry + recovery */
 
 FD_UNIT_TEST( rec_drop_server_retry ) {
   for( int mtls=0; mtls<=1; mtls++ ) {
-    for( ulong mask=1UL; mask<=3UL; mask += 2UL ) {
+    for( ulong flights=1UL; flights<=2UL; flights++ ) {
       rec_sim_t sim;
-      rec_sim_init( &sim, 1, mtls, 200U + (uint)(mtls*4 + (int)mask), 10000000000L, 30000000000L );
+      rec_sim_init( &sim, 1, mtls, 200U + (uint)(mtls*4 + (int)flights), 10000000000L, 30000000000L );
 
-      struct drop_rule_ctx rule = { .dir = REC_DIR_S2C, .ptype = REC_PTYPE_RETRY, .drop_ord_mask = mask };
+      struct drop_rule_ctx rule = { .dir = REC_DIR_S2C, .ptype = REC_PTYPE_RETRY, .drop_ord_mask = fd_ulong_mask_lsb( (int)(flights*REC_CH_PKT_CNT) ) };
       sim.impair_fn  = impair_drop_rule;
       sim.impair_ctx = &rule;
 
@@ -980,8 +986,8 @@ FD_UNIT_TEST( rec_drop_server_retry ) {
 
       fd_slow_conn_t * sc = sim.srv.ep.rec.last_conn;
       rec_assert_quiescent( &sim, cc, sc, 64UL );
-      FD_TEST( rule.dropped == (mask == 1UL ? 1UL : 2UL) );
-      FD_TEST( sim.srv.ep.metrics.conn_retry_cnt == (mask == 1UL ? 2UL : 3UL) );
+      FD_TEST( rule.dropped == flights*REC_CH_PKT_CNT );
+      FD_TEST( sim.srv.ep.metrics.conn_retry_cnt == (flights+1UL)*REC_CH_PKT_CNT );
       FD_TEST( sim.cli.ep.metrics.conn_retry_cnt == 1UL );
 
       rec_assert_teardown_clean( &sim );
@@ -1025,7 +1031,7 @@ FD_UNIT_TEST( rec_dup_client_initial ) {
       FD_TEST( sim.srv.ep.metrics.conn_created_cnt == 1UL );
       FD_TEST( sim.srv.ep.metrics.pkt_dup_cnt >= 2UL );
       if( retry ) {
-        FD_TEST( sim.srv.ep.metrics.conn_retry_cnt == 3UL ); /* 3 pre-Retry Initials */
+        FD_TEST( sim.srv.ep.metrics.conn_retry_cnt == 3UL*REC_CH_PKT_CNT ); /* 3 copies of each pre-Retry Initial */
         FD_TEST( sim.cli.ep.metrics.conn_retry_cnt == 1UL ); /* client ignores dup Retries */
         FD_TEST( sim.srv.ep.metrics.conn_err_retry_replay_cnt == 0UL ); /* odcid_map caught post-Retry dups */
       }
@@ -1619,14 +1625,14 @@ FD_UNIT_TEST( rec_rfc9002_pto_exponential_backoff_and_abort ) {
     FD_TEST( sim.cli.ep.metrics.conn_active_cnt  == 0UL );
     FD_TEST( sim.cli.ep.metrics.hs_active_cnt    == 0UL );
 
-    /* Initial packet plus FD_SLOW_PTO_CNT_MAX PTO retransmits before abort */
-    FD_TEST( sim.tx_log_cnt == (ulong)FD_SLOW_PTO_CNT_MAX + 1UL );
+    /* ClientHello flight plus FD_SLOW_PTO_CNT_MAX PTO retransmits before abort */
+    FD_TEST( sim.tx_log_cnt == ((ulong)FD_SLOW_PTO_CNT_MAX + 1UL)*REC_CH_PKT_CNT );
 
     long base_pto = fd_slow_pto_ns( &((fd_slow_rtt_t){ .smoothed_rtt = FD_SLOW_INITIAL_RTT_NS,
                                                        .rttvar = FD_SLOW_INITIAL_RTT_NS / 2L }),
                                     0L, 0, 0U ); /* 999 ms */
     for( uint k=0U; k<FD_SLOW_PTO_CNT_MAX; k++ ) {
-      long actual   = sim.tx_log[ k + 1U ].sent_ts - sim.tx_log[ k ].sent_ts;
+      long actual   = sim.tx_log[ (k + 1UL)*REC_CH_PKT_CNT ].sent_ts - sim.tx_log[ k*REC_CH_PKT_CNT ].sent_ts;
       long expected = base_pto << k;
       /* Within wheel L3 bucket granularity (~8.4 ms) + small rounding margin */
       FD_TEST( actual >= expected - 2000000L );
@@ -1687,11 +1693,13 @@ FD_UNIT_TEST( rec_rfc9002_per_space_independence_and_anti_deadlock ) {
     sim.hs_tx_mtu = 200UL;
 
     fd_slow_conn_t * cc = rec_sim_connect( &sim );
-    /* Deliver Client Initial PN 0 to server */
+    /* Deliver ClientHello to server */
     rec_wire_ev_t ev;
-    FD_TEST( rec_wire_pop_earliest( &sim, &ev ) );
-    sim.now = ev.deliver_ts;
-    rec_deliver_wire_ev( &sim, &ev );
+    for( ulong i=0UL; i<REC_CH_PKT_CNT; i++ ) {
+      FD_TEST( rec_wire_pop_earliest( &sim, &ev ) );
+      sim.now = ev.deliver_ts;
+      rec_deliver_wire_ev( &sim, &ev );
+    }
 
     /* Drop ServerHello and server Handshake flight */
     fd_slow_conn_t * sc  = sim.srv.ep.rec.last_conn;
@@ -1736,21 +1744,23 @@ FD_UNIT_TEST( rec_rfc9002_per_space_independence_and_anti_deadlock ) {
     sim.hs_tx_mtu = 200UL;
 
     fd_slow_conn_t * cc = rec_sim_connect( &sim );
-    /* Deliver Client Initial PN 0 -> Server emits ServerHello + 3-4 HS packets */
+    /* Deliver ClientHello -> Server emits ServerHello + 3-4 HS packets */
     rec_wire_ev_t ev;
-    FD_TEST( rec_wire_pop_earliest( &sim, &ev ) );
-    sim.now = ev.deliver_ts;
-    rec_deliver_wire_ev( &sim, &ev );
+    for( ulong i=0UL; i<REC_CH_PKT_CNT; i++ ) {
+      FD_TEST( rec_wire_pop_earliest( &sim, &ev ) );
+      sim.now = ev.deliver_ts;
+      rec_deliver_wire_ev( &sim, &ev );
+    }
 
     fd_slow_conn_t * sc  = sim.srv.ep.rec.last_conn;
     fd_slow_hs_t *   shs = &sim.srv.ep.hs_pool[ sc->hs_idx ];
 
-    /* Deliver ONLY ServerHello + Handshake pkt 0 to client; drop remaining Server HS pkts */
+    /* Deliver ONLY ServerHello (2 Initials) + Handshake pkt 0 to client; drop remaining Server HS pkts */
     int delivered_sh = 0;
     int delivered_hs0 = 0;
     while( rec_wire_pop_earliest( &sim, &ev ) ) {
       sim.now = ev.deliver_ts;
-      if( ev.meta.dir == REC_DIR_S2C && ev.meta.ptype == REC_PTYPE_INITIAL && !delivered_sh ) {
+      if( ev.meta.dir == REC_DIR_S2C && ev.meta.ptype == REC_PTYPE_INITIAL && !ev.meta.ack_only ) {
         delivered_sh = 1;
         rec_deliver_wire_ev( &sim, &ev );
       } else if( ev.meta.dir == REC_DIR_S2C && ev.meta.ptype == REC_PTYPE_HS && !delivered_hs0 ) {
@@ -1953,14 +1963,15 @@ FD_UNIT_TEST( rec_no_spurious_crypto_retx ) {
     FD_TEST( ths.tx[ 1 ].retx_lo == 100U && ths.tx[ 1 ].retx_hi == 200U );
   }
 
-  /* Subcase B: Dropping Initial 0 and ACKing PTO retransmit 1 does not
-     trigger a spurious third ClientHello. */
+  /* Subcase B: Dropping the first flight and ACKing its PTO retransmit does not
+     trigger a spurious third ClientHello.  The first ACK covers one of the two
+     packets and declares the first flight lost, which resends the other. */
   {
     rec_sim_t sim;
     rec_sim_init( &sim, 0, 0, 1550U, 10000000000L, 30000000000L );
     sim.keep_tx_log = 1;
 
-    struct drop_rule_ctx rule = { .dir = REC_DIR_C2S, .ptype = REC_PTYPE_INITIAL, .drop_ord_mask = 0x1UL };
+    struct drop_rule_ctx rule = { .dir = REC_DIR_C2S, .ptype = REC_PTYPE_INITIAL, .drop_ord_mask = fd_ulong_mask_lsb( (int)REC_CH_PKT_CNT ) };
     sim.impair_fn  = impair_drop_rule;
     sim.impair_ctx = &rule;
 
@@ -1976,7 +1987,7 @@ FD_UNIT_TEST( rec_no_spurious_crypto_retx ) {
         cli_ch_pkts++;
       }
     }
-    FD_TEST( cli_ch_pkts == 2UL );
+    FD_TEST( cli_ch_pkts == 2UL*REC_CH_PKT_CNT + 1UL );
     rec_assert_teardown_clean( &sim );
     rec_sim_fini( &sim );
   }

@@ -49,7 +49,8 @@ Firedancer TPU-QUIC servers support the following TLS parameters.
 - Signature schemes
   - `ed25519` (0x0807)
 - Key exchange groups
-  - `x25519` (29)
+  - `X25519MLKEM768` (0x11EC, preferred)
+  - `x25519` (29, will be removed in a future version)
 
 ### TLS certificate
 

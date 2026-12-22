@@ -532,7 +532,6 @@ test_tls_group_select( fd_rng_t * rng ) {
     int    groups;
     int    shares;
     int    bad_pk;
-    int    x25519_only;
     ushort retry;  /* group requested by HelloRetryRequest */
     int    shares2;
     ushort select; /* 0 if failed */
@@ -551,9 +550,6 @@ test_tls_group_select( fd_rng_t * rng ) {
     { .groups=3, .shares=0, .retry=H, .shares2=0, .alert=FD_TLS_ALERT_ILLEGAL_PARAMETER },
     { .groups=3, .shares=3, .bad_pk=1,           .alert=FD_TLS_ALERT_ILLEGAL_PARAMETER },
     { .groups=0, .shares=3,                      .alert=FD_TLS_ALERT_HANDSHAKE_FAILURE },
-    { .groups=3, .shares=3, .x25519_only=1,      .select=X },
-    { .groups=1, .shares=1, .x25519_only=1,      .alert=FD_TLS_ALERT_HANDSHAKE_FAILURE },
-    { .groups=3, .shares=1, .x25519_only=1, .retry=X, .shares2=2, .select=X },
   };
 
   for( ulong i=0UL; i<sizeof(cases)/sizeof(cases[0]); i++ ) {
@@ -561,7 +557,6 @@ test_tls_group_select( fd_rng_t * rng ) {
     test_server_hs = hs;
     test_record_reset( &test_server_out );
     uchar pk0[2] = { hybrid[0], hybrid[1] };
-    server->x25519_only = !!cases[i].x25519_only;
     if( cases[i].bad_pk ) { hybrid[0] = 0xff; hybrid[1] |= 0x0f; }
 
     for( int retry=0; retry<=!!cases[i].retry; retry++ ) {

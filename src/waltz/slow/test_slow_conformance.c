@@ -99,6 +99,7 @@ FD_UNIT_TEST( conf_initial_min_sz_and_retry_hardening ) {
   FD_TEST( cc );
   slow_test_pkt_t init1;
   FD_TEST( slow_test_tx_q_pop( &cli.tx_q, &init1 ) );
+  slow_test_tx_q_init( &cli.tx_q );
   FD_TEST( init1.sz >= 1200UL );
 
   slow_test_ep_rx_pkt( &srv.ep, init1.src_ip4, init1.src_port, init1.dst_ip4, init1.dst_port, init1.buf, init1.sz, now );
@@ -113,6 +114,7 @@ FD_UNIT_TEST( conf_initial_min_sz_and_retry_hardening ) {
   slow_test_ep_service( &cli.ep, now );
   slow_test_pkt_t retried_init;
   FD_TEST( slow_test_tx_q_pop( &cli.tx_q, &retried_init ) );
+  slow_test_tx_q_init( &cli.tx_q );
 
   /* Late/duplicate Retry MUST be ignored */
   slow_test_ep_rx_pkt( &cli.ep, retry_pkt.src_ip4, retry_pkt.src_port, retry_pkt.dst_ip4, retry_pkt.dst_port, retry_pkt.buf, retry_pkt.sz, now );
@@ -158,6 +160,7 @@ FD_UNIT_TEST( conf_initial_min_sz_and_retry_hardening ) {
   fd_slow_conn_t * cc2 = slow_test_ep_connect( &cli.ep, sip, 8000U, cip, 50002U, NULL, now );
   FD_TEST( cc2 );
   FD_TEST( slow_test_tx_q_pop( &cli.tx_q, &init1 ) );
+  slow_test_tx_q_init( &cli.tx_q );
   slow_test_ep_rx_pkt( &srv.ep, init1.src_ip4, init1.src_port, init1.dst_ip4, init1.dst_port, init1.buf, init1.sz, now );
   slow_test_ep_service( &srv.ep, now );
   FD_TEST( slow_test_tx_q_pop( &srv.tx_q, &retry_pkt ) );
@@ -195,8 +198,9 @@ FD_UNIT_TEST( conf_pre_hs_1rtt_replay_and_ip_pinning ) {
   fd_slow_conn_t * cc = slow_test_ep_connect( &cli.ep, sip, 8000U, cip, 50010U, NULL, now );
   FD_TEST( cc );
   slow_test_pkt_t p;
-  FD_TEST( slow_test_tx_q_pop( &cli.tx_q, &p ) );
-  slow_test_ep_rx_pkt( &srv.ep, p.src_ip4, p.src_port, p.dst_ip4, p.dst_port, p.buf, p.sz, now );
+  while( slow_test_tx_q_pop( &cli.tx_q, &p ) ) {
+    slow_test_ep_rx_pkt( &srv.ep, p.src_ip4, p.src_port, p.dst_ip4, p.dst_port, p.buf, p.sz, now );
+  }
   slow_test_ep_service( &srv.ep, now );
 
   fd_slow_conn_t * sc = &srv.ep.conn_pool[ 0 ];
