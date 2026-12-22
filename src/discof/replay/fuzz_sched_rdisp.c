@@ -364,9 +364,12 @@ merkle_root( fd_hash_t * out,
     uchar txn_meta[ FD_TXN_MAX_SZ ] __attribute__((aligned(alignof(fd_txn_t))));
     fd_txn_t const * parsed = fd_type_pun_const( txn_meta );
     FD_TEST( fd_txn_parse( txn[ i ].payload, txn[ i ].payload_sz, txn_meta, NULL ) );
+    uchar const * cur = txn[ i ].payload + parsed->signature_off;
     for( ulong j=0UL; j<parsed->signature_cnt; j++ ) {
+      fd_txn_sig_t sig[ 1 ];
+      cur = fd_txn_sig_next( parsed, cur, sig );
       fd_bmtree_node_t node[ 1 ];
-      fd_bmtree_hash_leaf( node, txn[ i ].payload + parsed->signature_off + FD_TXN_SIGNATURE_SZ*j, FD_TXN_SIGNATURE_SZ, 1UL );
+      fd_bmtree_hash_leaf( node, sig->sig, sig->sig_sz, 1UL );
       fd_bmtree_commit_append( tree, node, 1UL );
     }
   }

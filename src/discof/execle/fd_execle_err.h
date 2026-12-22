@@ -12,6 +12,7 @@ fd_execle_version_from_txn( fd_txn_t const * txn ) {
     case FD_TXN_VLEGACY: return FD_METRICS_ENUM_TXN_VERSION_V_LEGACY_IDX;
     case FD_TXN_V0:      return FD_METRICS_ENUM_TXN_VERSION_V_V0_IDX;
     case FD_TXN_V1:      return FD_METRICS_ENUM_TXN_VERSION_V_V1_IDX;
+    case FD_TXN_V2:      return FD_METRICS_ENUM_TXN_VERSION_V_V2_IDX;
     default:             return FD_METRICS_ENUM_TXN_VERSION_V_LEGACY_IDX;
   }
 }

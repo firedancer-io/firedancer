@@ -26,3 +26,4 @@ src/flamenco/runtime/tests/run_ledger_backtest.sh -l mainnet-481322000-481322240
 src/flamenco/runtime/tests/run_ledger_backtest.sh -l raise-block-limit-200ms-0373c8d0 -m 2000000 -e 1870
 src/flamenco/runtime/tests/run_ledger_backtest.sh -l increase-tx-v1-account-lock-limit-128-0373c8d0 -m 2000000 -e 3145
 src/flamenco/runtime/tests/run_ledger_backtest.sh -l tx-v1-8k-size-limit-enabled-6f54b247 -m 2000000 -e 2117
+src/flamenco/runtime/tests/run_ledger_backtest.sh -l enable-tx-v2-6f54b247 -m 2000000 -e 3165

@@ -417,7 +417,15 @@ void txn_v1_correctness( void ) {
     FD_TEST( counters.failure_cnt==1UL );
   }
 
-  /* bad version byte (0x82 = version 2) */
+  /* bad version byte (0x83 = version 3) */
+  {
+    ulong sz = build_v1( v1_buf, 1, 0, 1, 0u, 2, ix1, 1 );
+    v1_buf[0] = (uchar)0x83;
+    counters = (fd_txn_parse_counters_t){0};
+    FD_TEST( 0UL == fd_txn_parse( v1_buf, sz, out_buf, &counters ) );
+  }
+
+  /* V1 signatures are not typed (0x82 = version 2) */
   {
     ulong sz = build_v1( v1_buf, 1, 0, 1, 0u, 2, ix1, 1 );
     v1_buf[0] = (uchar)0x82;
@@ -571,6 +579,183 @@ void txn_v1_correctness( void ) {
   FD_LOG_NOTICE(( "v1 parse tests pass" ));
 }
 
+/* build_v2 assembles a V2 transaction: a V1 message with version byte
+   0x82 followed by one typed signature per signer, of the scheme given
+   in schemes.  Returns the serialized size and stores the offset of the
+   typed signatures in opt_sig_off. */
+static ulong
+build_v2( uchar *            buf,
+          uchar const *      schemes,
+          uchar              num_req_sig,
+          uchar              num_addr,
+          v1_instr_t const * instrs,
+          uchar              instr_cnt,
+          ulong *            opt_sig_off ) {
+  ulong o = build_v1( buf, num_req_sig, 0, 1, 0u, num_addr, instrs, instr_cnt ) - 64UL*num_req_sig;
+  buf[ 0 ] = (uchar)0x82;
+  if( opt_sig_off ) *opt_sig_off = o;
+  for( ulong s=0UL; s<num_req_sig; s++ ) {
+    buf[ o++ ] = schemes[ s ];
+    if( schemes[ s ]==FD_TXN_SIG_SCHEME_MLDSA44 ) {
+      buf[ o++ ] = (uchar)(0xF0+s);                                                       /* bump */
+      for( ulong j=0UL; j<FD_MLDSA44_PUBKEY_SZ; j++ ) buf[ o++ ] = (uchar)(0x10+s);       /* public key */
+      for( ulong j=0UL; j<FD_MLDSA44_SIG_SZ;    j++ ) buf[ o++ ] = (uchar)(0x60+s);       /* signature */
+    } else {
+      for( ulong j=0UL; j<64UL;                 j++ ) buf[ o++ ] = (uchar)(0x40+s);
+    }
+  }
+  return o;
+}
+
+void txn_v2_correctness( void ) {
+  fd_txn_parse_counters_t counters = {0};
+  fd_txn_t * parsed = (fd_txn_t *)out_buf;
+  v1_instr_t ix1[1] = { { .program_id=1, .acct_cnt=1, .data_sz=3, .accts={0} } };
+  uchar const E = FD_TXN_SIG_SCHEME_ED25519;
+  uchar const M = FD_TXN_SIG_SCHEME_MLDSA44;
+
+  FD_TEST( FD_TXN_TYPED_SIG_SZ_ED25519==  65UL );
+  FD_TEST( FD_TXN_TYPED_SIG_SZ_MLDSA44==3734UL );
+
+  /* Ed25519 only: identical to V1 except for the scheme bytes */
+  {
+    uchar schemes[2] = { E, E };
+    ulong sig_off;
+    ulong sz    = build_v2( v1_buf, schemes, 2, 3, ix1, 1, &sig_off );
+    ulong v1_sz = build_v1( legacy_buf, 2, 0, 1, 0u, 3, ix1, 1 );
+    FD_TEST( sz==v1_sz+2UL );
+    FD_TEST( fd_txn_parse( v1_buf, sz, out_buf, &counters ) );
+    FD_TEST( parsed->transaction_version==FD_TXN_V2 );
+    FD_TEST( fd_txn_is_v1_layout( parsed ) );
+    FD_TEST( parsed->signature_cnt==2 );
+    FD_TEST( parsed->signature_off==sig_off );
+    FD_TEST( parsed->message_off==0 );
+    FD_TEST( fd_txn_msg_sz( parsed, sz )==sig_off );
+    FD_TEST( parsed->acct_addr_cnt==3 );
+    FD_TEST( parsed->instr_cnt==1 );
+
+    fd_txn_sig_t sig[1];
+    uchar const * cur = v1_buf+parsed->signature_off;
+    cur = fd_txn_sig_next( parsed, cur, sig );
+    FD_TEST( sig->scheme==E && sig->sig==v1_buf+sig_off+1UL && sig->sig_sz==64UL && !sig->public_key );
+    FD_TEST( sig->sig[ 0 ]==0x40 && sig->sig[ 63 ]==0x40 );
+    FD_TEST( fd_txn_sig0( parsed, v1_buf )==sig->sig );
+    cur = fd_txn_sig_next( parsed, cur, sig );
+    FD_TEST( sig->scheme==E && sig->sig==v1_buf+sig_off+66UL && sig->sig[ 0 ]==0x41 );
+    FD_TEST( cur==v1_buf+sz );
+
+    /* The V1 transaction with the same message walks untyped */
+    FD_TEST( fd_txn_parse( legacy_buf, v1_sz, out_buf, &counters ) );
+    FD_TEST( parsed->transaction_version==FD_TXN_V1 );
+    cur = fd_txn_sig_next( parsed, legacy_buf+parsed->signature_off, sig );
+    FD_TEST( sig->scheme==E && sig->sig==legacy_buf+parsed->signature_off && sig->sig_sz==64UL );
+    FD_TEST( cur==legacy_buf+parsed->signature_off+64UL );
+    FD_TEST( fd_txn_sig0( parsed, legacy_buf )==legacy_buf+parsed->signature_off );
+  }
+
+  /* ML-DSA fee payer, mixed with Ed25519 in both orders */
+  {
+    uchar schemes[3][3] = { { M, E, E }, { E, M, E }, { E, E, M } };
+    for( ulong c=0UL; c<3UL; c++ ) {
+      ulong sig_off;
+      ulong sz = build_v2( v1_buf, schemes[c], 3, 4, ix1, 1, &sig_off );
+      FD_TEST( fd_txn_parse( v1_buf, sz, out_buf, &counters ) );
+      FD_TEST( parsed->transaction_version==FD_TXN_V2 );
+      FD_TEST( parsed->signature_cnt==3 );
+      FD_TEST( fd_txn_msg_sz( parsed, sz )==sig_off );
+      uchar const * cur = v1_buf+parsed->signature_off;
+      for( ulong j=0UL; j<3UL; j++ ) {
+        fd_txn_sig_t sig[1];
+        uchar const * entry = cur;
+        cur = fd_txn_sig_next( parsed, cur, sig );
+        FD_TEST( sig->scheme==schemes[c][j] );
+        if( schemes[c][j]==M ) {
+          FD_TEST( sig->bump==(uchar)(0xF0+j) );
+          FD_TEST( sig->public_key==entry+2UL && sig->public_key[ 0 ]==(uchar)(0x10+j) && sig->public_key[ 1311 ]==(uchar)(0x10+j) );
+          FD_TEST( sig->sig==entry+2UL+1312UL && sig->sig_sz==2420UL && sig->sig[ 0 ]==(uchar)(0x60+j) && sig->sig[ 2419 ]==(uchar)(0x60+j) );
+          FD_TEST( cur==entry+3734UL );
+        } else {
+          FD_TEST( sig->sig==entry+1UL && sig->sig_sz==64UL && sig->sig[ 0 ]==(uchar)(0x40+j) );
+          FD_TEST( cur==entry+65UL );
+        }
+      }
+      FD_TEST( cur==v1_buf+sz );
+      FD_TEST( fd_txn_sig0( parsed, v1_buf )[ 0 ]==( schemes[c][0]==M ? 0x60 : 0x40 ) );
+
+      /* entry walk mode finds the end of the transaction */
+      ulong pay_sz = 0UL;
+      FD_TEST( fd_txn_parse_core( v1_buf, sz+100UL, out_buf, &counters, &pay_sz ) );
+      FD_TEST( pay_sz==sz );
+
+      /* short by one byte, one trailing byte */
+      FD_TEST( 0UL == fd_txn_parse( v1_buf, sz-1UL, out_buf, &counters ) );
+      FD_TEST( 0UL == fd_txn_parse( v1_buf, sz+1UL, out_buf, &counters ) );
+    }
+  }
+
+  /* Two ML-DSA signatures fit in FD_TXN_MTU, three do not */
+  {
+    uchar schemes[3] = { M, M, M };
+    ulong sz = build_v2( v1_buf, schemes, 2, 3, ix1, 1, NULL );
+    FD_TEST( (sz>FD_TXN_MTU_V1_4K) & (sz<=FD_TXN_MTU) );
+    FD_TEST( fd_txn_parse( v1_buf, sz, out_buf, &counters ) );
+    FD_TEST( parsed->signature_cnt==2 );
+
+    sz = build_v2( v1_buf, schemes, 3, 3, ix1, 1, NULL );
+    FD_TEST( sz>FD_TXN_MTU );
+    FD_TEST( 0UL == fd_txn_parse( v1_buf, sz, out_buf, &counters ) );
+  }
+
+  /* Unknown scheme, at each position */
+  {
+    for( ulong bad=0UL; bad<2UL; bad++ ) {
+      uchar schemes[2] = { E, E };
+      ulong sig_off;
+      ulong sz = build_v2( v1_buf, schemes, 2, 3, ix1, 1, &sig_off );
+      v1_buf[ sig_off+65UL*bad ] = (uchar)0x02;
+      FD_TEST( 0UL == fd_txn_parse( v1_buf, sz, out_buf, &counters ) );
+      v1_buf[ sig_off+65UL*bad ] = (uchar)0xFF;
+      FD_TEST( 0UL == fd_txn_parse( v1_buf, sz, out_buf, &counters ) );
+    }
+  }
+
+  /* Relabelled scheme: an Ed25519 typed signature marked ML-DSA is
+     truncated, and an ML-DSA one marked Ed25519 leaves trailing bytes */
+  {
+    uchar schemes[1] = { E };
+    ulong sig_off;
+    ulong sz = build_v2( v1_buf, schemes, 1, 2, ix1, 1, &sig_off );
+    v1_buf[ sig_off ] = M;
+    FD_TEST( 0UL == fd_txn_parse( v1_buf, sz, out_buf, &counters ) );
+
+    schemes[0] = M;
+    sz = build_v2( v1_buf, schemes, 1, 2, ix1, 1, &sig_off );
+    v1_buf[ sig_off ] = E;
+    FD_TEST( 0UL == fd_txn_parse( v1_buf, sz, out_buf, &counters ) );
+  }
+
+  /* 12 signatures is the limit, as in V1 */
+  {
+    uchar schemes[13] = { E, E, E, E, E, E, E, E, E, E, E, E, E };
+    ulong sz = build_v2( v1_buf, schemes, 12, 13, ix1, 1, NULL );
+    FD_TEST( fd_txn_parse( v1_buf, sz, out_buf, &counters ) );
+    FD_TEST( parsed->signature_cnt==12 );
+    sz = build_v2( v1_buf, schemes, 13, 14, ix1, 1, NULL );
+    FD_TEST( 0UL == fd_txn_parse( v1_buf, sz, out_buf, &counters ) );
+  }
+
+  /* Minimum size: 139 bytes */
+  {
+    uchar schemes[1] = { E };
+    ulong sz = build_v2( v1_buf, schemes, 1, 1, NULL, 0, NULL );
+    FD_TEST( sz==139UL );
+    v1_buf[ 3 ] = 0; /* no readonly unsigned accounts */
+    FD_TEST( fd_txn_parse( v1_buf, sz, out_buf, &counters ) );
+  }
+
+  FD_LOG_NOTICE(( "v2 parse tests pass" ));
+}
+
 void test_performance( uchar const * payload,
                        ulong sz ) {
   const ulong test_count = 10000000UL;
@@ -592,6 +777,7 @@ main( int     argc,
   txn1_correctness( );
   txn2_correctness( );
   txn_v1_correctness( );
+  txn_v2_correctness( );
 
   test_performance( transaction1, transaction1_sz );
   test_performance( transaction2, transaction2_sz );

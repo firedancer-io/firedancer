@@ -255,7 +255,7 @@ dump_sanitized_transaction( fd_accdb_t *                           accdb,
   fd_exec_test_transaction_message_t * message = &sanitized_transaction->message;
 
   /* Transaction Context -> tx -> message -> version / v1_config */
-  int is_v1     = txn_descriptor->transaction_version==FD_TXN_V1;
+  int is_v1     = fd_txn_is_v1_layout( txn_descriptor ); /* FIXME: V2 is dumped as V1 */
   int is_legacy = txn_descriptor->transaction_version==FD_TXN_VLEGACY;
   message->version       = is_v1     ? FD_EXEC_TEST_TRANSACTION_VERSION_TRANSACTION_VERSION_V1
                          : is_legacy ? FD_EXEC_TEST_TRANSACTION_VERSION_TRANSACTION_VERSION_LEGACY
@@ -368,11 +368,13 @@ dump_sanitized_transaction( fd_accdb_t *                           accdb,
   /* Transaction Context -> tx -> signatures */
   sanitized_transaction->signatures_count = txn_descriptor->signature_cnt;
   sanitized_transaction->signatures = fd_spad_alloc( spad, alignof(fd_pb_bytes_array_t *), FD_PB_BYTES_ARRAY_T_ALLOCSIZE(txn_descriptor->signature_cnt * sizeof(fd_pb_bytes_array_t *)) );
-  fd_ed25519_sig_t const * signatures = fd_txn_get_signatures( txn_descriptor, txn_payload );
+  uchar const * cur = txn_payload + txn_descriptor->signature_off;
   for( uchar i = 0; i < txn_descriptor->signature_cnt; ++i ) {
-    fd_pb_bytes_array_t * signature = fd_spad_alloc( spad, alignof(fd_pb_bytes_array_t), FD_PB_BYTES_ARRAY_T_ALLOCSIZE(sizeof(fd_ed25519_sig_t)) );
-    signature->size = sizeof(fd_ed25519_sig_t);
-    memcpy( signature->bytes, &signatures[i], sizeof(fd_ed25519_sig_t) );
+    fd_txn_sig_t sig[1];
+    cur = fd_txn_sig_next( txn_descriptor, cur, sig );
+    fd_pb_bytes_array_t * signature = fd_spad_alloc( spad, alignof(fd_pb_bytes_array_t), FD_PB_BYTES_ARRAY_T_ALLOCSIZE(sig->sig_sz) );
+    signature->size = (uint)sig->sig_sz;
+    memcpy( signature->bytes, sig->sig, sig->sig_sz );
     sanitized_transaction->signatures[i] = signature;
   }
 }
@@ -1085,9 +1087,9 @@ fd_dump_instr_to_protobuf( fd_runtime_t *      runtime,
 
   FD_SPAD_FRAME_BEGIN( spad ) {
     // Get base58-encoded tx signature
-    const fd_ed25519_sig_t * signatures = fd_txn_get_signatures( TXN( txn_in->txn ), txn_in->txn->payload );
+    uchar const * sig0 = fd_txn_sig0( TXN( txn_in->txn ), txn_in->txn->payload );
     char encoded_signature[FD_BASE58_ENCODED_64_SZ];
-    fd_base58_encode_64( signatures[0], NULL, encoded_signature );
+    fd_base58_encode_64( sig0, NULL, encoded_signature );
 
     fd_exec_test_instr_context_t instr_context = {0};
     create_instr_context_protobuf_from_instructions( &instr_context, runtime, bank, txn_out, instr, spad );
@@ -1309,9 +1311,9 @@ fd_dump_txn_to_protobuf( fd_runtime_t *      runtime,
 
   FD_SPAD_FRAME_BEGIN( spad ) {
     // Get base58-encoded tx signature
-    const fd_ed25519_sig_t * signatures = fd_txn_get_signatures( TXN( txn_in->txn ), txn_in->txn->payload );
+    uchar const * sig0 = fd_txn_sig0( TXN( txn_in->txn ), txn_in->txn->payload );
     char encoded_signature[FD_BASE58_ENCODED_64_SZ];
-    fd_base58_encode_64( signatures[0], NULL, encoded_signature );
+    fd_base58_encode_64( sig0, NULL, encoded_signature );
 
     fd_exec_test_txn_context_t txn_context_msg = {0};
     create_txn_context_protobuf_from_txn( &txn_context_msg, runtime, bank, txn_in, txn_out, spad );
@@ -1371,9 +1373,9 @@ void
 fd_dump_txn_fixture_to_file( fd_txn_dump_ctx_t *         txn_dump_ctx,
                              fd_dump_proto_ctx_t const * dump_proto_ctx,
                              fd_txn_in_t const *         txn_in ) {
-  const fd_ed25519_sig_t * signatures = fd_txn_get_signatures( TXN( txn_in->txn ), txn_in->txn->payload );
+  uchar const * sig0 = fd_txn_sig0( TXN( txn_in->txn ), txn_in->txn->payload );
   char encoded_signature[FD_BASE58_ENCODED_64_SZ];
-  fd_base58_encode_64( signatures[0], NULL, encoded_signature );
+  fd_base58_encode_64( sig0, NULL, encoded_signature );
 
   FD_SPAD_FRAME_BEGIN( txn_dump_ctx->spad ) {
     ulong        out_buf_size = 100UL<<20UL;
@@ -1464,7 +1466,7 @@ fd_dump_vm_syscall_to_protobuf( fd_vm_t const * vm,
   FD_SPAD_FRAME_BEGIN( spad ) {
 
   fd_ed25519_sig_t signature;
-  memcpy( signature, (uchar const *)vm->instr_ctx->txn_in->txn->payload + TXN( vm->instr_ctx->txn_in->txn )->signature_off, sizeof(fd_ed25519_sig_t) );
+  memcpy( signature, fd_txn_sig0( TXN( vm->instr_ctx->txn_in->txn ), vm->instr_ctx->txn_in->txn->payload ), sizeof(fd_ed25519_sig_t) );
   char encoded_signature[FD_BASE58_ENCODED_64_SZ];
   fd_base58_encode_64( signature, NULL, encoded_signature );
 

@@ -129,7 +129,7 @@ fd_solfuzz_pb_txn_ctx_create( fd_solfuzz_runner_t *              runner,
   /* V1 transactions with duplicate addresses fail sanitization in
      Agave, so we should drop these. */
   fd_txn_t const * txn_desc = TXN( txn );
-  if( txn_desc->transaction_version==FD_TXN_V1 ) {
+  if( fd_txn_is_v1_layout( txn_desc ) ) {
     fd_rng_t    rng[1];
     fd_chkdup_t chkdup[1];
     fd_chkdup_t * chk = fd_chkdup_join( fd_chkdup_new( chkdup, fd_rng_join( fd_rng_new( rng, 0U, 0UL ) ) ) );

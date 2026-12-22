@@ -2530,6 +2530,25 @@ test_max_txn_cost( void ) {
   /* A 17th precompile signature is rejected. */
   txnp->payload[ TXN( txnp )->instr[ 0 ].data_off ] = (uchar)17;
   FD_TEST( !fd_pack_compute_cost( TXN( txnp ), txnp->payload, NULL, NULL, NULL, NULL, NULL ) );
+  txnp->payload[ TXN( txnp )->instr[ 0 ].data_off ] = (uchar)16;
+
+  /* The same transaction as V2 is priced identically, but each typed
+     signature takes one more byte, which leaves 12 fewer bytes of
+     instruction data: the V1 transaction stays the most expensive. */
+  ulong msg_sz = TXN( txnp )->signature_off - FD_TXN_SIG_MAX;
+  FD_STORE( ushort, txnp->payload + TXN( txnp )->instr[ 0 ].data_off - 2UL, (ushort)(data_sz-FD_TXN_SIG_MAX) );
+  txnp->payload[ 0 ] = (uchar)0x82;
+  p = txnp->payload + msg_sz;
+  for( ulong i=0UL; i<FD_TXN_SIG_MAX; i++ ) {
+    *p++ = FD_TXN_SIG_SCHEME_ED25519;
+    fd_memset( p, 0x40, FD_TXN_SIGNATURE_SZ ); p += FD_TXN_SIGNATURE_SZ;
+  }
+  FD_TEST( (ulong)(p-txnp->payload)==FD_TXN_MTU );
+  FD_TEST( fd_txn_parse( txnp->payload, FD_TXN_MTU, TXN( txnp ), NULL ) );
+  FD_TEST( TXN( txnp )->transaction_version==FD_TXN_V2 );
+  cost = fd_pack_compute_cost( TXN( txnp ), txnp->payload, NULL, NULL, &precompile_sig_cnt, NULL, NULL );
+  FD_TEST( precompile_sig_cnt==16UL );
+  FD_TEST( cost==FD_PACK_MAX_TXN_COST-3UL );
 }
 
 int

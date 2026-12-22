@@ -132,7 +132,7 @@ during_frag( fd_dedup_ctx_t * ctx,
       fd_replay_txn_executed_t * txn_executed = fd_type_pun( src );
       if( FD_UNLIKELY( !txn_executed->is_committable ) ) return;
       if( FD_UNLIKELY( fd_verify_dedup_route( txn_executed->txn->payload, txn_executed->txn->payload_sz, ctx->route_seed, ctx->route_cnt )!=ctx->route_idx ) ) return;
-      ulong ha_dedup_tag = fd_hash( ctx->hashmap_seed, fd_txn_get_signatures( TXN(txn_executed->txn), txn_executed->txn->payload ), FD_TXN_SIGNATURE_SZ );
+      ulong ha_dedup_tag = fd_hash( ctx->hashmap_seed, fd_txn_sig0( TXN(txn_executed->txn), txn_executed->txn->payload ), FD_TXN_SIGNATURE_SZ );
       int _is_dup;
       FD_TCACHE_INSERT( _is_dup, *ctx->tcache_sync, ctx->tcache_ring, ctx->tcache_depth, ctx->tcache_map, ctx->tcache_map_cnt, ha_dedup_tag );
       (void)_is_dup;
@@ -146,9 +146,13 @@ during_frag( fd_dedup_ctx_t * ctx,
       fd_txn_t const * txn = fd_txn_m_txn_t_const( txnm );
       if( FD_LIKELY( (ulong)((uchar const *)txn-src)+sizeof(fd_txn_t)<=sz &&
                      (ulong)txn->signature_off+FD_TXN_SIGNATURE_SZ<=txnm->payload_sz ) ) {
-        ctx->tag       = fd_hash( ctx->hashmap_seed, fd_txn_m_payload_const( txnm )+txn->signature_off, FD_TXN_SIGNATURE_SZ );
-        ctx->tag_ready = 1;
-        __builtin_prefetch( ctx->tcache_map + fd_tcache_map_start( ctx->tag, ctx->tcache_map_cnt ), 1, 3 );
+        uchar const * payload = fd_txn_m_payload_const( txnm );
+        uchar const * sig0    = fd_txn_sig0( txn, payload );
+        if( FD_LIKELY( (ulong)(sig0-payload)+FD_TXN_SIGNATURE_SZ<=txnm->payload_sz ) ) {
+          ctx->tag       = fd_hash( ctx->hashmap_seed, sig0, FD_TXN_SIGNATURE_SZ );
+          ctx->tag_ready = 1;
+          __builtin_prefetch( ctx->tcache_map + fd_tcache_map_start( ctx->tag, ctx->tcache_map_cnt ), 1, 3 );
+        }
       }
     }
     fd_memcpy( dst, src, sz );
@@ -195,7 +199,7 @@ after_frag( fd_dedup_ctx_t *    ctx,
   int is_dup = 0;
   if( FD_LIKELY( !txnm->block_engine.bundle_id ) ) {
     /* Compute fd_hash(signature) for dedup. */
-    ulong ha_dedup_tag = ctx->tag_ready ? ctx->tag : fd_hash( ctx->hashmap_seed, fd_txn_m_payload( txnm )+txn->signature_off, 64UL );
+    ulong ha_dedup_tag = ctx->tag_ready ? ctx->tag : fd_hash( ctx->hashmap_seed, fd_txn_sig0( txn, fd_txn_m_payload( txnm ) ), 64UL );
 
     FD_TCACHE_INSERT( is_dup, *ctx->tcache_sync, ctx->tcache_ring, ctx->tcache_depth, ctx->tcache_map, ctx->tcache_map_cnt, ha_dedup_tag );
 
@@ -209,14 +213,14 @@ after_frag( fd_dedup_ctx_t *    ctx,
     if( FD_UNLIKELY( ctx->bundle_idx>4UL ) ) FD_LOG_ERR(( "bundle_idx %lu > 4", ctx->bundle_idx ));
 
     for( ulong i=0UL; i<ctx->bundle_idx; i++ ) {
-      if( !memcmp( ctx->bundle_signatures[ i ], fd_txn_m_payload( txnm )+txn->signature_off, 64UL ) ) {
+      if( !memcmp( ctx->bundle_signatures[ i ], fd_txn_sig0( txn, fd_txn_m_payload( txnm ) ), 64UL ) ) {
         is_dup = 1;
         break;
       }
     }
 
     if( FD_UNLIKELY( ctx->bundle_idx==4UL ) ) ctx->bundle_idx++;
-    else fd_memcpy( ctx->bundle_signatures[ ctx->bundle_idx++ ], fd_txn_m_payload( txnm )+txn->signature_off, 64UL );
+    else fd_memcpy( ctx->bundle_signatures[ ctx->bundle_idx++ ], fd_txn_sig0( txn, fd_txn_m_payload( txnm ) ), 64UL );
   }
 
   if( FD_LIKELY( is_dup ) ) {

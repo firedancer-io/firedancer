@@ -278,7 +278,7 @@ typedef struct fd_pack_wcost_ele fd_pack_wcost_ele_t;
 
 #define MAP_KEY_T              fd_txn_e_t
 #define MAP_KEY                _txn_e
-#define TXNE_TO_SIG(ptr)       (__extension__({ fd_txn_p_t const * __p = (ptr)->txnp; __p->payload + TXN(__p)->signature_off;  }))
+#define TXNE_TO_SIG(ptr)       (__extension__({ fd_txn_p_t const * __p = (ptr)->txnp; fd_txn_sig0( TXN(__p), __p->payload ); }))
 #define MAP_KEY_EQ(k0,k1)      (!memcmp( TXNE_TO_SIG(k0), TXNE_TO_SIG(k1), FD_TXN_SIGNATURE_SZ) )
 #define MAP_KEY_HASH(key,seed) fd_hash( (seed), TXNE_TO_SIG(key), 64UL )
 #include "../../util/tmpl/fd_map_chain.c"
@@ -1417,7 +1417,7 @@ validate_transaction( fd_pack_t               * pack,
   /*           ... that are so big they'll never run */
   if( FD_UNLIKELY( ord->compute_est >= pack->lim->max_cost_per_block       ) ) return FD_PACK_INSERT_REJECT_TOO_LARGE;
   /*           ... that load too many accounts */
-  ulong acct_lock_limit = fd_ulong_if( txn->transaction_version==FD_TXN_V1, pack->lim->max_v1_account_locks, MAX_TX_ACCOUNT_LOCKS_V0 );
+  ulong acct_lock_limit = fd_ulong_if( fd_txn_is_v1_layout( txn ), pack->lim->max_v1_account_locks, MAX_TX_ACCOUNT_LOCKS_V0 );
   if( FD_UNLIKELY( fd_txn_account_cnt( txn, FD_TXN_ACCT_CAT_ALL )>acct_lock_limit ) ) return FD_PACK_INSERT_REJECT_ACCOUNT_CNT;
   /*           ... that duplicate an account address */
   if( FD_UNLIKELY( fd_chkdup_check( chkdup, accts, imm_cnt, alt, alt_cnt ) ) ) return FD_PACK_INSERT_REJECT_DUPLICATE_ACCT;
@@ -3537,9 +3537,11 @@ fd_pack_delete_transaction( fd_pack_t              * pack,
   ulong cnt = 0;
   ulong next = ULONG_MAX;
 
-  /* sig2txn reads only the signature offset and signature bytes. */
+  /* sig2txn reads only the version, signature offset and signature
+     bytes. */
   fd_txn_e_t query_e;
-  TXN(query_e.txnp)->signature_off = 0U;
+  TXN(query_e.txnp)->transaction_version = FD_TXN_VLEGACY;
+  TXN(query_e.txnp)->signature_off       = 0U;
   fd_memcpy( query_e.txnp[0].payload, sig0, FD_TXN_SIGNATURE_SZ );
   for( ulong idx = sig2txn_idx_query_const( pack->signature_map, &query_e, ULONG_MAX, pack->pool );
       idx!=ULONG_MAX; idx=next ) {

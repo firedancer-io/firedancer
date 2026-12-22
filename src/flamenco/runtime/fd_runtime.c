@@ -1356,7 +1356,7 @@ fd_runtime_new_txn_out( fd_txn_in_t const * txn_in,
   txn_out->details.signature_count = TXN( txn_in->txn )->signature_cnt;
   if( FD_LIKELY( txn_out->details.signature_count ) ) {
     fd_memcpy( txn_out->details.signature.uc,
-               (uchar const *)txn_in->txn->payload + TXN( txn_in->txn )->signature_off,
+               fd_txn_sig0( TXN( txn_in->txn ), txn_in->txn->payload ),
                sizeof(fd_signature_t) );
   } else {
     fd_memset( txn_out->details.signature.uc, 0, sizeof(fd_signature_t) );

@@ -3434,6 +3434,8 @@ message MetricsExecleTxnProcessedByVersion {
   uint64 v0 = 2;
   // Version 1 transaction format
   uint64 v1 = 3;
+  // Version 2 transaction format
+  uint64 v2 = 4;
 }
 
 // Transactions processed, by whether and how they landed in the block
@@ -7064,6 +7066,8 @@ message MetricsExecrpTxnProcessedByVersion {
   uint64 v0 = 2;
   // Version 1 transaction format
   uint64 v1 = 3;
+  // Version 2 transaction format
+  uint64 v2 = 4;
 }
 
 // Transactions loaded and executed, by result

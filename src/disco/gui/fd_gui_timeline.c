@@ -841,7 +841,7 @@ fd_gui_handle_replay_txn( fd_gui_t *                       gui,
     .is_committable           = (uchar)!!txn->is_committable,
     .is_fees_only             = (uchar)!!txn->is_fees_only,
   };
-  fd_memcpy( rec.signature, txn->txn->payload+TXN( txn->txn )->signature_off, FD_TXN_SIGNATURE_SZ );
+  fd_memcpy( rec.signature, fd_txn_sig0( TXN( txn->txn ), txn->txn->payload ), FD_TXN_SIGNATURE_SZ );
   fd_gui_record_replay_txn( gui, &rec );
 
   /* Execrp kind ids are tile state positions. */

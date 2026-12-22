@@ -1161,7 +1161,7 @@ static fd_metrics_sample_field_t const fields_pack[ 316 ] = {
   { 0, 0U, FD_METRICS_SAMPLE_CLOSE, NULL, 0UL },
 };
 
-static fd_metrics_sample_field_t const fields_execle[ 285 ] = {
+static fd_metrics_sample_field_t const fields_execle[ 286 ] = {
   { FD_METRICS_GAUGE_TILE_PID_OFF, 8U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_GAUGE_TILE_TID_OFF, 9U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_GAUGE_TILE_LAST_CPU_INDEX_OFF, 10U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
@@ -1240,6 +1240,7 @@ static fd_metrics_sample_field_t const fields_execle[ 285 ] = {
   { FD_METRICS_COUNTER_EXECLE_TXN_PROCESSED_BY_VERSION_LEGACY_OFF, 1U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_EXECLE_TXN_PROCESSED_BY_VERSION_V0_OFF, 2U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_EXECLE_TXN_PROCESSED_BY_VERSION_V1_OFF, 3U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
+  { FD_METRICS_COUNTER_EXECLE_TXN_PROCESSED_BY_VERSION_V2_OFF, 4U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { 0, 0U, FD_METRICS_SAMPLE_CLOSE, NULL, 0UL },
   { FD_METRICS_COUNTER_EXECLE_INSTRUCTION_EXECUTED_OFF, 28U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_EXECLE_CPI_EXECUTED_OFF, 29U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
@@ -3687,7 +3688,7 @@ static fd_metrics_sample_field_t const fields_ipecho[ 55 ] = {
   { FD_METRICS_GAUGE_IPECHO_PORT_CHECK_TCP_IN_FLIGHT_OFF, 31U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
 };
 
-static fd_metrics_sample_field_t const fields_execrp[ 282 ] = {
+static fd_metrics_sample_field_t const fields_execrp[ 283 ] = {
   { FD_METRICS_GAUGE_TILE_PID_OFF, 8U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_GAUGE_TILE_TID_OFF, 9U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_GAUGE_TILE_LAST_CPU_INDEX_OFF, 10U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
@@ -3761,6 +3762,7 @@ static fd_metrics_sample_field_t const fields_execrp[ 282 ] = {
   { FD_METRICS_COUNTER_EXECRP_TXN_PROCESSED_BY_VERSION_LEGACY_OFF, 1U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_EXECRP_TXN_PROCESSED_BY_VERSION_V0_OFF, 2U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_EXECRP_TXN_PROCESSED_BY_VERSION_V1_OFF, 3U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
+  { FD_METRICS_COUNTER_EXECRP_TXN_PROCESSED_BY_VERSION_V2_OFF, 4U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { 0, 0U, FD_METRICS_SAMPLE_CLOSE, NULL, 0UL },
   { FD_METRICS_COUNTER_EXECRP_SIGNATURE_CHECKED_OFF, 28U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_EXECRP_POH_HASH_COMPUTED_OFF, 29U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
@@ -5154,7 +5156,7 @@ fd_metrics_sample_schema_t const fd_metrics_sample_tiles[] = {
   { "dedup", 28U, fields_dedup, 43UL, 552UL },
   { "resolv", 29U, fields_resolv, 100UL, 1111UL },
   { "pack", 30U, fields_pack, 316UL, 3355UL },
-  { "execle", 31U, fields_execle, 285UL, 2991UL },
+  { "execle", 31U, fields_execle, 286UL, 3002UL },
   { "shred", 32U, fields_shred, 176UL, 1950UL },
   { "accdb", 33U, fields_accdb, 172UL, 1777UL },
   { "replay", 34U, fields_replay, 345UL, 3688UL },
@@ -5177,7 +5179,7 @@ fd_metrics_sample_schema_t const fd_metrics_sample_tiles[] = {
   { "waker", 50U, fields_waker, 40UL, 536UL },
   { "mwaitx", 51U, fields_mwaitx, 44UL, 564UL },
   { "ipecho", 52U, fields_ipecho, 55UL, 674UL },
-  { "execrp", 53U, fields_execrp, 282UL, 2967UL },
+  { "execrp", 53U, fields_execrp, 283UL, 2978UL },
   { "votor", 54U, fields_votor, 353UL, 3671UL },
   { "gui", 55U, fields_gui, 410UL, 4528UL },
   { "event", 56U, fields_event, 54UL, 699UL },

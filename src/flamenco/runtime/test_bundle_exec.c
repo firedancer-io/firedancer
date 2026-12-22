@@ -1848,6 +1848,103 @@ test_v1_wide_txn( fd_svm_mini_t * mini ) {
   }
 }
 
+/* V2 transactions are gated by enable_tx_v2 and otherwise follow the
+   V1 size and account lock limits. */
+
+static void
+test_v2_txn( fd_svm_mini_t * mini ) {
+  setup_env( env, mini );
+
+  fd_pubkey_t system = {0};
+  fd_hash_t   blockhash;
+  fd_memset( blockhash.uc, 0xAB, FD_HASH_FOOTPRINT );
+
+  static fd_pubkey_t keys[ FD_TXN_ACCT_ADDR_MAX ];
+  for( ulong i=0UL; i<FD_TXN_ACCT_ADDR_MAX; i++ ) keys[ i ] = (fd_pubkey_t){ .ul[0] = 0xB000UL + i };
+  keys[ 1 ] = system;
+  create_test_account( env->mini->runtime->accdb, env->fork_id, &keys[0], 1000000000UL, 0UL, NULL, &system );
+
+  ulong const ON  = 0UL;
+  ulong const OFF = FD_FEATURE_DISABLED;
+  struct {
+    ulong cnt;
+    ulong pad;
+    ulong sz;
+    ulong feature_v1;
+    ulong feature_v2;
+    ulong feature_96;
+    ulong feature_128;
+    ulong feature_8k;
+    int   err;
+  } const cases[] = {
+    {   3UL,    0UL,  229UL, ON,  OFF, ON,  ON,  ON,  FD_RUNTIME_TXN_ERR_UNSUPPORTED_VERSION    },
+    {   3UL,    0UL,  229UL, ON,  ON,  ON,  ON,  ON,  FD_RUNTIME_EXECUTE_SUCCESS                },
+    {   3UL,    0UL,  229UL, OFF, ON,  OFF, OFF, OFF, FD_RUNTIME_EXECUTE_SUCCESS                },
+    {  64UL,    0UL, 2181UL, ON,  ON,  OFF, OFF, OFF, FD_RUNTIME_EXECUTE_SUCCESS                },
+    {  65UL,    0UL, 2213UL, ON,  ON,  OFF, OFF, OFF, FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
+    {  96UL,    0UL, 3205UL, ON,  ON,  ON,  OFF, OFF, FD_RUNTIME_EXECUTE_SUCCESS                },
+    {  97UL,    0UL, 3237UL, ON,  ON,  ON,  OFF, OFF, FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
+    {  97UL,    0UL, 3237UL, ON,  ON,  ON,  ON,  OFF, FD_RUNTIME_EXECUTE_SUCCESS                },
+    { 123UL,   27UL, 4096UL, ON,  ON,  ON,  ON,  OFF, FD_RUNTIME_EXECUTE_SUCCESS                },
+    { 123UL,   28UL, 4097UL, ON,  ON,  ON,  ON,  OFF, FD_RUNTIME_TXN_ERR_SANITIZE_FAILURE       },
+    { 123UL,   28UL, 4097UL, ON,  OFF, ON,  ON,  OFF, FD_RUNTIME_TXN_ERR_UNSUPPORTED_VERSION    },
+    { 123UL,   28UL, 4097UL, ON,  ON,  ON,  ON,  ON,  FD_RUNTIME_EXECUTE_SUCCESS                },
+    { 128UL,    0UL, 4229UL, ON,  ON,  ON,  OFF, ON,  FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
+    { 128UL,    0UL, 4229UL, ON,  ON,  ON,  ON,  ON,  FD_RUNTIME_EXECUTE_SUCCESS                },
+    { 128UL, 3963UL, 8192UL, ON,  ON,  ON,  ON,  OFF, FD_RUNTIME_TXN_ERR_SANITIZE_FAILURE       },
+    { 128UL, 3963UL, 8192UL, ON,  ON,  ON,  ON,  ON,  FD_RUNTIME_EXECUTE_SUCCESS                },
+  };
+
+  ulong const lamports = 1000000UL;
+  static ulong credited[ FD_TXN_ACCT_ADDR_MAX ];
+  fd_memset( credited, 0, sizeof(credited) );
+
+  static fd_txn_p_t txnp[1];
+  for( ulong c=0UL; c<sizeof(cases)/sizeof(cases[0]); c++ ) {
+    env->bank->f.features.enable_tx_v1                          = cases[c].feature_v1;
+    env->bank->f.features.enable_tx_v2                          = cases[c].feature_v2;
+    env->bank->f.features.increase_tx_v1_account_lock_limit_96  = cases[c].feature_96;
+    env->bank->f.features.increase_tx_v1_account_lock_limit_128 = cases[c].feature_128;
+    env->bank->f.features.tx_v1_8k_size_limit_enabled           = cases[c].feature_8k;
+
+    /* The V1 transaction with its signature typed as Ed25519.  Each
+       case transfers a different amount so no two messages are equal. */
+    fd_memset( txnp, 0, sizeof(txnp) );
+    ulong sz = txn_serialize_v1( txnp->payload, keys, cases[c].cnt, &blockhash, lamports+c, cases[c].pad, 100UL+c );
+    txnp->payload[ 0 ] = (uchar)0x82;
+    memmove( txnp->payload+sz-63UL, txnp->payload+sz-64UL, 64UL );
+    txnp->payload[ sz-64UL ] = FD_TXN_SIG_SCHEME_ED25519;
+    sz++;
+    FD_TEST( sz==cases[c].sz );
+    txnp->payload_sz = (ushort)sz;
+    FD_TEST( fd_txn_parse( txnp->payload, sz, TXN( txnp ), NULL ) );
+    FD_TEST( TXN( txnp )->transaction_version==FD_TXN_V2 );
+    FD_TEST( TXN( txnp )->acct_addr_cnt==cases[c].cnt );
+
+    fd_txn_out_t * txn_out = &env->txn_out[0];
+    env->txn_in.txn              = txnp;
+    env->txn_in.bundle.is_bundle = 0;
+    fd_runtime_prepare_and_execute_txn( env->runtime, env->bank, &env->txn_in, txn_out );
+    FD_TEST( txn_out->err.txn_err==cases[c].err );
+
+    if( cases[c].err==FD_RUNTIME_EXECUTE_SUCCESS ) {
+      FD_TEST( txn_out->err.is_committable );
+      FD_TEST( txn_out->accounts.cnt==cases[c].cnt );
+      FD_TEST( txn_out->details.signature_count==1UL );
+      FD_TEST( fd_memeq( txn_out->details.signature.uc, txnp->payload+sz-64UL, 64UL ) );
+      fd_runtime_commit_txn( env->runtime, env->bank, NULL, txn_out );
+      credited[ cases[c].cnt-1UL ] += lamports+c;
+    } else {
+      FD_TEST( !txn_out->err.is_committable );
+      fd_runtime_cancel_txn( env->runtime, NULL, NULL, txn_out );
+    }
+
+    fd_acc_t dst = fd_accdb_read_one( env->runtime->accdb, env->fork_id, keys[ cases[c].cnt-1UL ].uc );
+    FD_TEST( dst.lamports==credited[ cases[c].cnt-1UL ] );
+    fd_accdb_unread_one( env->runtime->accdb, &dst );
+  }
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -1862,6 +1959,7 @@ main( int     argc,
   test_inactive_stake_update( mini );
   test_v1_account_lock_limit( mini );
   test_v1_wide_txn( mini );
+  test_v2_txn( mini );
   test_bundle_largest_class_limit( mini );
 
   FD_LOG_NOTICE(( "pass" ));

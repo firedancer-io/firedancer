@@ -812,6 +812,7 @@ deliberate exception with lint-allow="<rule id>")
     <int value="0" name="Legacy" label="Legacy transaction format" />
     <int value="1" name="V0" label="Version 0 transaction format" />
     <int value="2" name="V1" label="Version 1 transaction format" />
+    <int value="3" name="V2" label="Version 2 transaction format" />
 </enum>
 
 <tile name="execle">

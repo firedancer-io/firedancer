@@ -322,5 +322,6 @@
   {"name":"raise_block_limit_200ms_90m","implemented":1,"pubkey":"Ei7CkzE6f6v78ytXNkjQLU5gic2kp8r6M3uyU5PygqAN"},
   {"name":"raise_block_limit_200ms_100m","implemented":1,"pubkey":"7EbmGQFmSqsnyg6be5B48LdDGQDZnjQLPxa6fmV9GmzZ"},
   {"name":"increase_tx_v1_account_lock_limit_128","implemented":1,"pubkey":"CqijsG1WUeeLRtFNE89UdY7Z1cnhJ4WLgrSS4knP4xSY"},
-  {"name":"tx_v1_8k_size_limit_enabled","implemented":1,"pubkey":"8KTXNkRZFexjDHadwxurDbhuchNWptwkzPxVTgVDCMy9"}
+  {"name":"tx_v1_8k_size_limit_enabled","implemented":1,"pubkey":"8KTXNkRZFexjDHadwxurDbhuchNWptwkzPxVTgVDCMy9"},
+  {"name":"enable_tx_v2","implemented":1,"pubkey":"TxV2Dev111111111111111111111111111111111111"}
 ]
