@@ -101,6 +101,13 @@ fd_quic_footprint_ext( fd_quic_limits_t const * limits,
   if( FD_UNLIKELY( !conn_map_footprint ) ) { FD_LOG_WARNING(( "invalid fd_quic_conn_map_footprint" )); return 0UL; }
   offs                    += conn_map_footprint;
 
+  /* One temporary route per handshake at most. */
+  offs                    = fd_ulong_align_up( offs, fd_quic_initial_map_align() );
+  layout->initial_map_off = offs;
+  ulong initial_map_fp    = fd_quic_initial_map_footprint( fd_quic_initial_map_chain_cnt_est( handshake_cnt ) );
+  if( FD_UNLIKELY( !initial_map_fp ) ) return 0UL;
+  offs += initial_map_fp;
+
   /* allocate space for handshake pool */
   offs                 = fd_ulong_align_up( offs, fd_quic_tls_hs_pool_align() );
   layout->hs_pool_off  = offs;
@@ -465,6 +472,11 @@ fd_quic_init( fd_quic_t * quic ) {
     return NULL;
   }
   state->hs_pool = hs_pool;
+
+  void * initial_mem = (uchar *)quic + layout.initial_map_off;
+  ulong  chain_cnt   = fd_quic_initial_map_chain_cnt_est( limits->handshake_cnt );
+  state->initial_map = fd_quic_initial_map_join( fd_quic_initial_map_new( initial_mem, chain_cnt, (ulong)fd_tickcount() ) );
+  if( FD_UNLIKELY( !state->initial_map ) ) return NULL;
 
   /* State: Initialize TLS handshake cache */
   if( FD_UNLIKELY( !fd_quic_tls_hs_cache_join( fd_quic_tls_hs_cache_new( &state->hs_cache ) ) ) ) {
@@ -942,6 +954,7 @@ fd_quic_fini( fd_quic_t * quic ) {
 
   /* Deinit TLS */
 
+  fd_quic_initial_map_delete( fd_quic_initial_map_leave( state->initial_map ) );
   fd_quic_tls_hs_pool_delete( fd_quic_tls_hs_pool_leave( state->hs_pool ) ); state->hs_pool = NULL;
   fd_quic_tls_delete( state->tls );
   fd_quic_tls_hs_cache_delete( fd_quic_tls_hs_cache_leave( &state->hs_cache ) );
@@ -1061,6 +1074,15 @@ fd_quic_reclaim_pkt_meta_level( fd_quic_conn_t * conn, uint enc_level ) {
 }
 
 
+static inline void
+fd_quic_initial_unmap( fd_quic_conn_t * conn ) {
+  fd_quic_tls_hs_t * hs = conn->tls_hs;
+  if( !hs || !hs->initial_mapped ) return;
+  fd_quic_state_t * state = fd_quic_get_state( conn->quic );
+  fd_quic_initial_map_ele_remove( state->initial_map, &hs->initial_key, NULL, state->hs_pool );
+  hs->initial_mapped = 0;
+}
+
 /* fd_quic_abandon_enc_level frees all resources associated encryption
    levels less or equal to enc_level. Returns the number of freed
    pkt_meta. */
@@ -1071,6 +1093,7 @@ fd_quic_abandon_enc_level( fd_quic_conn_t * conn,
   if( FD_LIKELY( !fd_uint_extract_bit( conn->keys_avail, (int)enc_level ) ) ) return 0UL;
   FD_DEBUG( FD_LOG_DEBUG(( "conn=%p abandoning enc_level=%u", (void *)conn, enc_level )); )
 
+  fd_quic_initial_unmap( conn );
   fd_quic_ack_gen_abandon_enc_level( conn->ack_gen, enc_level );
 
   ulong freed = 0UL;
@@ -1216,6 +1239,16 @@ fd_quic_tls_hs_cache_evict( fd_quic_t       * quic,
   fd_quic_conn_free( quic, hs_to_free->context );
   quic->metrics.hs_evicted_cnt++;
   return 1;
+}
+
+static inline fd_quic_initial_key_t
+fd_quic_initial_key( fd_quic_pkt_t const *     pkt,
+                     fd_quic_conn_id_t const * dcid ) {
+  return (fd_quic_initial_key_t){ .dcid  = *dcid,
+                                  .saddr = pkt->ip4->saddr,
+                                  .daddr = pkt->ip4->daddr,
+                                  .sport = pkt->udp->net_sport,
+                                  .dport = pkt->udp->net_dport };
 }
 
 /* fd_quic_handle_v1_initial handles an "Initial"-type packet.
@@ -1606,6 +1639,11 @@ fd_quic_handle_v1_initial( fd_quic_t *               quic,
     fd_quic_tls_hs_cache_ele_push_tail( &state->hs_cache, tls_hs, state->hs_pool );
 
     conn->tls_hs = tls_hs;
+    if( !quic->config.retry ) {
+      tls_hs->initial_key = fd_quic_initial_key( pkt, dcid );
+      fd_quic_initial_map_ele_insert( state->initial_map, tls_hs, state->hs_pool );
+      tls_hs->initial_mapped = 1;
+    }
     quic->metrics.hs_created_cnt++;
 
     /* copy secrets and rx keys */
@@ -2248,6 +2286,15 @@ fd_quic_process_quic_packet_v1( fd_quic_t *     quic,
     fd_quic_conn_id_t scid = fd_quic_conn_id_new( long_hdr->src_conn_id, long_hdr->src_conn_id_len );
 
     uchar long_packet_type = fd_quic_h0_long_packet_type( *cur_ptr );
+
+    /* Before a server response, each fragment uses the client's
+       original DCID.  Never use this route for other packet types. */
+    if( !conn && long_packet_type==FD_QUIC_PKT_TYPE_INITIAL &&
+        quic->config.role==FD_QUIC_ROLE_SERVER && !quic->config.retry ) {
+      fd_quic_initial_key_t key = fd_quic_initial_key( pkt, &dcid );
+      fd_quic_tls_hs_t * hs = fd_quic_initial_map_ele_query( state->initial_map, &key, NULL, state->hs_pool );
+      if( hs ) conn = hs->context;
+    }
 
     /* encryption level matches that of TLS */
     pkt->enc_level = long_packet_type; /* V2 uses an indirect mapping */
@@ -3779,6 +3826,12 @@ fd_quic_conn_tx( fd_quic_t      * quic,
   /* nothing to send / bad state? */
   if( enc_level == ~0u ) return;
 
+  /* RFC 9000 Section 10.2.2 permits omitting the close response.
+     A client Initial would present the rejected token again. */
+  if( FD_UNLIKELY( conn->state==FD_QUIC_CONN_STATE_PEER_CLOSE &&
+                   !conn->server && conn->token_len &&
+                   enc_level==fd_quic_enc_level_initial_id ) ) return;
+
   int key_phase_upd = (int)conn->key_update;
   uint key_phase    = conn->key_phase;
   int key_phase_tx  = (int)key_phase ^ key_phase_upd;
@@ -3800,8 +3853,6 @@ fd_quic_conn_tx( fd_quic_t      * quic,
     if( FD_UNLIKELY( (quic->config.role==FD_QUIC_ROLE_CLIENT) & (enc_level==fd_quic_enc_level_handshake_id) ) ) {
       fd_quic_abandon_enc_level( conn, fd_quic_enc_level_initial_id );
     }
-
-    uint initial_pkt = 0;    /* is this the first initial packet? */
 
     /* remaining in datagram */
     /* invariant: tx_ptr >= tx_buf */
@@ -3829,10 +3880,6 @@ fd_quic_conn_tx( fd_quic_t      * quic,
        compression. */
     ulong pkt_number = conn->pkt_number[pn_space];
     FD_QUIC_PKT_META_SET_PKT_NUM( pkt_meta_tmpl, pkt_number );
-
-    /* are we the client initial packet? */
-    ulong hs_data_offset = conn->hs_sent_bytes[enc_level];
-    initial_pkt = (uint)( hs_data_offset == 0 ) & (uint)( !conn->server ) & (uint)( enc_level == fd_quic_enc_level_initial_id );
 
     /* current peer endpoint */
     fd_quic_conn_id_t const * peer_conn_id = &conn->peer_cids[0];
@@ -3979,7 +4026,8 @@ fd_quic_conn_tx( fd_quic_t      * quic,
       }
     }
 
-    /* initial padding */
+    /* RFC 9000 Section 14.1 applies to every client Initial datagram. */
+    int initial_pkt = !conn->server && enc_level==fd_quic_enc_level_initial_id;
     uint tot_frame_sz = (uint)( payload_ptr - frame_start );
     uint base_pkt_len = (uint)tot_frame_sz + pkt_num_len + FD_QUIC_CRYPTO_TAG_SZ;
     ulong datagram_sz = (ulong)( conn->tx_ptr - conn->tx_buf_conn ) + hdr_sz + tot_frame_sz + FD_QUIC_CRYPTO_TAG_SZ;
@@ -4176,6 +4224,8 @@ fd_quic_conn_free( fd_quic_t *      quic,
   FD_COMPILER_MFENCE();
 
   fd_quic_state_t * state = fd_quic_get_state( quic );
+
+  fd_quic_initial_unmap( conn );
 
   /* remove connection id from conn_map */
 
@@ -4939,6 +4989,12 @@ fd_quic_handle_ack_frame( fd_quic_frame_ctx_t * context,
   if( acked ) {
     conn->pto_count  = 0U;
     conn->pto_expiry = 0L;
+
+    /* ACK-only packets can unblock a handshake that ran out of
+       packet metadata.  Resume pending output without waiting for PTO. */
+    if( FD_UNLIKELY( conn->tls_hs && fd_quic_tx_enc_level( conn, 0 )!=~0U ) ) {
+      fd_quic_svc_prep_schedule( conn, now );
+    }
   }
 
   /* Process packets declared lost for either:

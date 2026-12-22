@@ -112,6 +112,7 @@ test_retry_token_expired( fd_quic_t * server_quic,
 
   ulong retry_cnt   = server_quic->metrics.retry_tx_cnt;
   ulong fail_cnt    = server_quic->metrics.conn_err_retry_fail_cnt;
+  ulong post_retry  = server_quic->metrics.initial_token_len_cnt[1];
   ulong expired_cnt = server_quic->metrics.conn_err_retry_expired_cnt;
   ulong created_cnt = server_quic->metrics.conn_created_cnt;
   ulong client_closed_cnt = client_quic->metrics.conn_closed_cnt;
@@ -127,6 +128,7 @@ test_retry_token_expired( fd_quic_t * server_quic,
   fd_quic_service( server_quic, now+server_quic->config.retry_ttl ); /* only the server's clock moves */
   for( ulong j=0UL; j<5UL; j++ ) fd_quic_service( client_quic, now );
 
+  FD_TEST( server_quic->metrics.initial_token_len_cnt[1] ==post_retry+1UL ); /* no reuse after close */
   FD_TEST( server_quic->metrics.conn_err_retry_fail_cnt   ==fail_cnt+1UL    );
   FD_TEST( server_quic->metrics.conn_err_retry_expired_cnt==expired_cnt+1UL );
   FD_TEST( server_quic->metrics.conn_created_cnt          ==created_cnt     ); /* no conn for the stale token */
@@ -168,12 +170,15 @@ test_retry_integration( fd_quic_t * server_quic,
   FD_TEST( server_quic->metrics.initial_token_len_cnt[0] == 1 ); /* no token */
   FD_TEST( server_quic->metrics.initial_token_len_cnt[1] == 2 ); /* retry token */
   FD_TEST( server_quic->metrics.initial_token_len_cnt[2] == 0 ); /* other sizes */
-  /* Server: Retry, Initial, Handshake
-     Client: Initial, Initial, Handshake */
+  /* The padded Initial ACK fills the 1200-byte datagram, so the
+     client sends its Handshake in a separate datagram.
+     Server: Retry, Initial, Handshake
+     Client: Initial, token Initial, Initial ACK, Handshake */
   FD_TEST( client_quic->metrics.net_rx_pkt_cnt  == 3 );
-  FD_TEST( client_quic->metrics.net_tx_pkt_cnt  == 3 );
-  FD_TEST( server_quic->metrics.net_rx_pkt_cnt  == 3 );
+  FD_TEST( client_quic->metrics.net_tx_pkt_cnt  == 4 );
+  FD_TEST( server_quic->metrics.net_rx_pkt_cnt  == 4 );
   FD_TEST( server_quic->metrics.net_tx_pkt_cnt  == 3 );
+  FD_TEST( client_quic->metrics.net_tx_byte_cnt >= 3UL*FD_QUIC_INITIAL_PAYLOAD_SZ_MIN );
   FD_TEST( client_quic->metrics.net_tx_byte_cnt > server_quic->metrics.net_tx_byte_cnt );
 
   FD_LOG_NOTICE(( "Sending data over streams" ));

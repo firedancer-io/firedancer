@@ -123,6 +123,7 @@ struct fd_quic_layout {
   ulong conn_footprint;    /* sizeof a conn                    */
   ulong conn_map_off;      /* offset of conn map mem region    */
   int   lg_slot_cnt;       /* see conn_map_new                 */
+  ulong initial_map_off;   /* offset of Initial routing map    */
   ulong hs_pool_off;       /* offset of the handshake pool     */
   ulong svc_timers_off;    /* offset of the service timers     */
   ulong pkt_meta_pool_off; /* offset of the pkt_meta pool      */

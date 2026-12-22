@@ -26,6 +26,17 @@
 #define DLIST_ELE_T fd_quic_tls_hs_t
 #include "../../util/tmpl/fd_dlist.c"
 
+/* No-Retry Initial routing is separate from the server CID map.
+   Only live handshakes with Initial keys appear here. */
+#define MAP_NAME           fd_quic_initial_map
+#define MAP_ELE_T          fd_quic_tls_hs_t
+#define MAP_KEY_T          fd_quic_initial_key_t
+#define MAP_KEY            initial_key
+#define MAP_NEXT           initial_next
+#define MAP_KEY_EQ(a,b)    (!memcmp( (a), (b), sizeof(fd_quic_initial_key_t) ))
+#define MAP_KEY_HASH(k,s)  fd_hash( (s), (k), sizeof(fd_quic_initial_key_t) )
+#include "../../util/tmpl/fd_map_chain.c"
+
 
 /* FD_QUIC_DISABLE_CRYPTO: set to 1 to disable packet protection and
    encryption.  Only intended for testing. */
@@ -79,6 +90,7 @@ struct __attribute__((aligned(16UL))) fd_quic_state_private {
 
   fd_quic_tls_t           tls[1];
   fd_quic_tls_hs_t *      hs_pool;
+  fd_quic_initial_map_t * initial_map;
   fd_quic_tls_hs_cache_t  hs_cache; /* dlist <> dlist_private */
 
   fd_quic_pkt_meta_t    * pkt_meta_pool;

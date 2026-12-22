@@ -3,6 +3,7 @@
 
 #include "../fd_quic_common.h"
 #include "../fd_quic_enum.h"
+#include "../fd_quic_conn_id.h"
 #include "../../tls/fd_tls.h"
 #include "../templ/fd_quic_transport_params.h"
 
@@ -117,6 +118,17 @@ struct fd_quic_tls {
 
 #define FD_QUIC_TLS_HS_DATA_UNUSED ((ushort)~0u)
 
+/* A client can send several Initials before learning the server CID.
+   Scope the original destination CID to the original UDP endpoints. */
+struct fd_quic_initial_key {
+  fd_quic_conn_id_t dcid;
+  uint              saddr;
+  uint              daddr;
+  ushort            sport;
+  ushort            dport;
+};
+typedef struct fd_quic_initial_key fd_quic_initial_key_t;
+
 struct fd_quic_tls_hs {
   /* TLS handshake handles are deliberately placed at the start.
      Allows for type punning between fd_quic_tls_hs_t and
@@ -135,6 +147,10 @@ struct fd_quic_tls_hs {
   ulong           next;      /* alloc pool/cache dlist */
   ulong           prev;      /* cache dlist */
   long            birthtime; /* allocation time, used for cache eviction sanity check */
+
+  fd_quic_initial_key_t initial_key;
+  ulong                 initial_next;
+  int                   initial_mapped;
 
   /* handshake data
      this is data that must be sent to the peer

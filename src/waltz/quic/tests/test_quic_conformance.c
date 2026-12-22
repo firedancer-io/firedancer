@@ -706,6 +706,67 @@ FD_UNIT_TEST( quic_crypto_fragmentation ) {
   fd_quic_fini( quic );
 }
 
+/* RFC 9000 Sections 7.2 and 14.1.  Send the entire client flight
+   before processing a server response.  All its datagrams must be
+   padded and reach the same handshake without Retry. */
+FD_UNIT_TEST( quic_initial_fragments ) {
+  FD_TEST( fd_quic_sandbox_init( sandbox, FD_QUIC_ROLE_CLIENT ) );
+  fd_quic_t *       quic  = sandbox->quic;
+  fd_quic_state_t * state = fd_quic_get_state( quic );
+  fd_quic_conn_t *  conn  = fd_quic_sandbox_new_conn_established( sandbox, rng );
+  FD_TEST( conn );
+  uint const level = fd_quic_enc_level_initial_id;
+  conn->state              = FD_QUIC_CONN_STATE_HANDSHAKE;
+  conn->handshake_complete = 0;
+  conn->keys_avail         = 1U<<level;
+  fd_quic_gen_initial_secrets( &conn->secrets, conn->peer_cids[0].conn_id, conn->peer_cids[0].sz, 0 );
+  fd_quic_gen_keys( &conn->keys[level][1], conn->secrets.secret[level][1] );
+
+  /* Start with an empty send queue instead of an automatic ClientHello.
+     The synthetic message declares a longer body so TLS waits for data. */
+  fd_quic_transport_params_t tp[1] = {0};
+  conn->tls_hs = fd_quic_tls_hs_new( fd_quic_tls_hs_pool_ele_acquire( state->hs_pool ),
+                                      state->tls, conn, 1, tp, state->now );
+  FD_TEST( conn->tls_hs );
+  fd_quic_tls_hs_cache_ele_push_tail( &state->hs_cache, conn->tls_hs, state->hs_pool );
+  uchar msg[ FD_QUIC_TLS_HS_DATA_SZ ] = { FD_TLS_MSG_CLIENT_HELLO, 0, 0xff, 0xff };
+  for( ulong i=4UL; i<sizeof(msg); i++ ) msg[i] = (uchar)i;
+  FD_TEST( state->tls->tls.sendmsg_fn( conn->tls_hs, msg, sizeof(msg), level, 0 ) );
+
+  /* Allow enough metadata for the whole flight without ACKs. */
+  state->max_inflight_frame_cnt_conn = quic->limits.inflight_frame_cnt;
+  fd_quic_conn_service( quic, conn, sandbox->wallclock );
+  FD_TEST( conn->hs_sent_bytes[level]==sizeof(msg) );
+  uchar packets[ 1UL+sizeof(msg)/1024UL ][ 1500 ];
+  ulong sizes[ 1UL+sizeof(msg)/1024UL ];
+  ulong cnt = 0UL;
+  fd_frag_meta_t const * frag;
+  while( (frag=fd_quic_sandbox_next_packet( sandbox )) ) {
+    FD_TEST( cnt<sizeof(packets)/sizeof(packets[0]) );
+    FD_TEST( frag->sz>=sizeof(fd_ip4_hdr_t)+sizeof(fd_udp_hdr_t)+FD_QUIC_INITIAL_PAYLOAD_SZ_MIN );
+    FD_TEST( frag->sz<=sizeof(packets[0]) );
+    sizes[cnt] = frag->sz;
+    fd_memcpy( packets[cnt++], fd_quic_sandbox_packet_data( sandbox, frag ), frag->sz );
+  }
+  FD_TEST( cnt>1UL );
+  fd_quic_fini( quic );
+
+  FD_TEST( fd_quic_sandbox_init( sandbox, FD_QUIC_ROLE_SERVER ) );
+  quic->config.retry = 0;
+  for( ulong i=0UL; i<cnt; i++ ) {
+    fd_quic_process_packet( quic, packets[i], sizes[i], sandbox->wallclock );
+    FD_TEST( quic->metrics.conn_alloc_cnt==1UL );
+  }
+  fd_quic_tls_hs_t * hs = fd_quic_tls_hs_cache_ele_peek_head( &state->hs_cache, state->hs_pool );
+  FD_TEST( hs && hs->rx_sz==sizeof(msg) );
+  FD_TEST( !memcmp( hs->rx_hs_buf, msg, sizeof(msg) ) );
+  fd_quic_initial_key_t key = hs->initial_key;
+  FD_TEST( fd_quic_initial_map_ele_query( state->initial_map, &key, NULL, state->hs_pool )==hs );
+  fd_quic_conn_free( quic, hs->context );
+  FD_TEST( !fd_quic_initial_map_ele_query( state->initial_map, &key, NULL, state->hs_pool ) );
+  fd_quic_fini( quic );
+}
+
 /* RFC 9000 Section 19.6. CRYPTO Frames
 
    > The CRYPTO frame offers the cryptographic protocol an in-order stream

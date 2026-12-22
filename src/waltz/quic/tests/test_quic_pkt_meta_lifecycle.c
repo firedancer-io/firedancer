@@ -179,6 +179,47 @@ test_ack_with_gap( fd_quic_sandbox_t * sandbox,
 
 /* main ****************************************************************/
 
+/* A Handshake ACK can be the only event that frees packet metadata
+   while more CRYPTO data is waiting to be sent. */
+static void
+test_handshake_ack_resume( fd_quic_sandbox_t * sandbox,
+                           fd_rng_t *          rng ) {
+  fd_quic_sandbox_init( sandbox, FD_QUIC_ROLE_SERVER );
+  fd_quic_state_t * state = fd_quic_get_state( sandbox->quic );
+  fd_quic_conn_t *  conn  = fd_quic_sandbox_new_conn_established( sandbox, rng );
+  FD_TEST( conn );
+  uint const level = fd_quic_enc_level_handshake_id;
+  conn->state              = FD_QUIC_CONN_STATE_HANDSHAKE;
+  conn->handshake_complete = 0;
+  conn->keys_avail         = 1U<<level;
+  fd_quic_transport_params_t tp[1] = {0};
+  conn->tls_hs = fd_quic_tls_hs_new( fd_quic_tls_hs_pool_ele_acquire( state->hs_pool ),
+                                      state->tls, conn, 1, tp, state->now );
+  FD_TEST( conn->tls_hs );
+  fd_quic_tls_hs_cache_ele_push_tail( &state->hs_cache, conn->tls_hs, state->hs_pool );
+
+  state->max_inflight_frame_cnt_conn = 1UL;
+  uchar msg[128] = {0};
+  FD_TEST( state->tls->tls.sendmsg_fn( conn->tls_hs, msg, sizeof(msg), level, 0 ) );
+  uchar frame[80];
+  fd_quic_pkt_meta_t meta = { .enc_level=level };
+  FD_QUIC_PKT_META_SET_PKT_NUM( &meta, 0UL );
+  FD_TEST( fd_quic_gen_frames( conn, frame, frame+sizeof(frame), &meta, state->now )==frame+sizeof(frame) );
+  conn->pkt_number[1] = 1UL; /* Handshake packet number space */
+  FD_TEST( count_pkt_metas( conn, level )==1UL );
+  FD_QUIC_PKT_META_SET_PKT_NUM( &meta, 1UL );
+  FD_TEST( fd_quic_gen_frames( conn, frame, frame+sizeof(frame), &meta, state->now )==frame );
+
+  fd_quic_pkt_t pkt = { .enc_level=level, .rcv_time=state->now };
+  uchar ack[] = { 0x02, 0x00, 0x00, 0x00, 0x00 };
+  conn->svc_meta.next_timeout = state->now + (long)5e8;
+  fd_quic_sandbox_send_frame( sandbox, conn, &pkt, ack, sizeof(ack) );
+  FD_TEST( !count_pkt_metas( conn, level ) );
+  FD_TEST( conn->svc_meta.next_timeout==state->now );
+  FD_TEST( fd_quic_gen_frames( conn, frame, frame+sizeof(frame), &meta, state->now )>frame );
+  FD_TEST( conn->hs_sent_bytes[level]==sizeof(msg) );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -220,6 +261,7 @@ main( int     argc,
   test_stream_tx_ack  ( sandbox, rng );
   test_stream_tx_lost ( sandbox, rng );
   test_ack_with_gap   ( sandbox, rng );
+  test_handshake_ack_resume( sandbox, rng );
 
   fd_wksp_free_laddr( fd_quic_sandbox_delete( sandbox ) );
   fd_wksp_delete_anonymous( wksp );
