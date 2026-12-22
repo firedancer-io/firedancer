@@ -61,8 +61,8 @@ delete_sched( fd_sched_t * sched ) {
    Both are pinned as differences, since the absolute footprint moves
    by a cache line or two with the machine target through the duplicate
    account checker. */
-#define TEST_SCHED_PER_SLOT_FOOTPRINT   (9586UL)
-#define TEST_SCHED_DEPTH_STEP_FOOTPRINT (1316225024UL)
+#define TEST_SCHED_PER_SLOT_FOOTPRINT   (13682UL)
+#define TEST_SCHED_DEPTH_STEP_FOOTPRINT (1450442752UL)
 
 static void
 test_sched_footprint( void ) {
@@ -453,7 +453,7 @@ run_unparseable_residual_case( void ) {
   FD_TEST( ingest_ag_component( sched, 2UL, AG_COMP_HEADER, poh, 1, 0 ) );
   fd_sched_set_poh_params( sched, 2UL, TEST_ROOT_TICK_HEIGHT, TEST_ROOT_TICK_HEIGHT+1UL, start_poh );
 
-  static uchar encoded[ 8192 ] __attribute__((aligned(64)));
+  static uchar encoded[ 16384 ] __attribute__((aligned(64)));
   ulong cursor     = encode_txn_batch_header( encoded, 0x2f7a0c6d9e4b1583UL );
   ulong garbage_sz = fd_ulong_max( FD_TXN_MTU, FD_BLOCK_MARKER_SER_MAX )+1UL;
   fd_memset( encoded+cursor, 0xff, garbage_sz );
@@ -5481,7 +5481,7 @@ main( int     argc,
   fd_boot( &argc, &argv );
 
   char const * _page_sz = fd_env_strip_cmdline_cstr ( &argc, &argv, "--page-sz",  NULL, "gigantic"               );
-  ulong        page_cnt = fd_env_strip_cmdline_ulong( &argc, &argv, "--page-cnt", NULL, 3UL                      );
+  ulong        page_cnt = fd_env_strip_cmdline_ulong( &argc, &argv, "--page-cnt", NULL, 4UL                      );
   ulong        numa_idx = fd_env_strip_cmdline_ulong( &argc, &argv, "--numa-idx", NULL, fd_shmem_numa_idx( 0UL ) );
   test_wksp = fd_wksp_new_anonymous( fd_cstr_to_shmem_page_sz( _page_sz ), page_cnt, fd_shmem_cpu_idx( numa_idx ), "wksp", 0UL );
   FD_TEST( test_wksp );

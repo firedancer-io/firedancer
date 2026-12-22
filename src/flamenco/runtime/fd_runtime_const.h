@@ -214,10 +214,11 @@ FD_PROTOTYPES_BEGIN
      - per-acct ref: 33 bytes * 255 = 8415 bytes
      - per-instr fixed: 2 (num_accounts) + 32 (program_id) + 2 (data_len)
        = 36 bytes
-     - instr data: bounded by FD_TXN_MTU (4096 bytes)
+     - instr data: bounded by FD_TXN_MTU (8192 bytes)
      - 2 bytes tail (current_instr_idx)
-   Total: 78084 bytes, rounded up to 81920. */
-#define FD_SYSVAR_INSTRUCTIONS_FOOTPRINT (81920UL)
+   Total: 82180 bytes, rounded up to 86016. */
+#define FD_SYSVAR_INSTRUCTIONS_FOOTPRINT (86016UL)
+FD_STATIC_ASSERT( 65535UL+33UL*FD_TXN_INSTR_ACCT_MAX+36UL+FD_TXN_MTU+2UL<=FD_SYSVAR_INSTRUCTIONS_FOOTPRINT, sysvar_instructions_footprint );
 
 /* FD_BPF_LOADER_INPUT_REGION_FOOTPRINT bounds the bytes a single
    instruction can serialize into one input region.  An instruction

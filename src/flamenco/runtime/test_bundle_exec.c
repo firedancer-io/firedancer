@@ -1734,6 +1734,7 @@ txn_serialize_v1( uchar *             buf,
                   ulong               key_cnt,
                   fd_hash_t const *   blockhash,
                   ulong               lamports,
+                  ulong               pad,
                   ulong               sig ) {
   uchar * p = buf;
   *p++ = (uchar)0x81;
@@ -1749,11 +1750,12 @@ txn_serialize_v1( uchar *             buf,
   FD_STORE( uint, p, 32768U );            p += 4UL;       /* loaded data limit */
   *p++ = (uchar)1;                                        /* program id index */
   *p++ = (uchar)2;                                        /* instruction accounts */
-  FD_STORE( ushort, p, (ushort)12 );      p += 2UL;       /* instruction data size */
+  FD_STORE( ushort, p, (ushort)(12UL+pad) ); p += 2UL;    /* instruction data size */
   *p++ = (uchar)0;
   *p++ = (uchar)(key_cnt-1UL);
   FD_STORE( uint,  p, (uint)FD_SYSTEM_PROGRAM_INSTR_TRANSFER ); p += 4UL;
   FD_STORE( ulong, p, lamports );         p += 8UL;
+  fd_memset( p, 0, pad );                 p += pad;
   fd_memset( p, 0, 64UL );
   FD_STORE( ulong, p, sig );              p += 64UL;
   return (ulong)(p-buf);
@@ -1769,33 +1771,52 @@ test_v1_wide_txn( fd_svm_mini_t * mini ) {
   fd_hash_t   blockhash;
   fd_memset( blockhash.uc, 0xAB, FD_HASH_FOOTPRINT );
 
-  static fd_pubkey_t keys[ 123 ];
-  for( ulong i=0UL; i<123UL; i++ ) keys[ i ] = (fd_pubkey_t){ .ul[0] = 0xA000UL + i };
+  static fd_pubkey_t keys[ FD_TXN_ACCT_ADDR_MAX ];
+  for( ulong i=0UL; i<FD_TXN_ACCT_ADDR_MAX; i++ ) keys[ i ] = (fd_pubkey_t){ .ul[0] = 0xA000UL + i };
   keys[ 1 ] = system;
   create_test_account( env->mini->runtime->accdb, env->fork_id, &keys[0], 1000000000UL, 0UL, NULL, &system );
 
+  /* 123 is the most accounts that fit beside the transfer in
+     FD_TXN_MTU_V1_4K bytes. */
   struct {
     ulong cnt;
+    ulong pad;
+    ulong sz;
     ulong feature_128;
+    ulong feature_8k;
     int   err;
   } const cases[] = {
-    {  96UL, FD_FEATURE_DISABLED, FD_RUNTIME_EXECUTE_SUCCESS                },
-    {  97UL, FD_FEATURE_DISABLED, FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
-    { 123UL, FD_FEATURE_DISABLED, FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
-    {  97UL, 0UL,                 FD_RUNTIME_EXECUTE_SUCCESS                },
-    { 123UL, 0UL,                 FD_RUNTIME_EXECUTE_SUCCESS                },
+    {  96UL,    0UL, 3204UL, FD_FEATURE_DISABLED, FD_FEATURE_DISABLED, FD_RUNTIME_EXECUTE_SUCCESS                },
+    {  97UL,    0UL, 3236UL, FD_FEATURE_DISABLED, FD_FEATURE_DISABLED, FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
+    { 123UL,    0UL, 4068UL, FD_FEATURE_DISABLED, FD_FEATURE_DISABLED, FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
+    {  97UL,    0UL, 3236UL, 0UL,                 FD_FEATURE_DISABLED, FD_RUNTIME_EXECUTE_SUCCESS                },
+    { 123UL,    0UL, 4068UL, 0UL,                 FD_FEATURE_DISABLED, FD_RUNTIME_EXECUTE_SUCCESS                },
+    { 123UL,   28UL, 4096UL, 0UL,                 FD_FEATURE_DISABLED, FD_RUNTIME_EXECUTE_SUCCESS                },
+    { 123UL,   29UL, 4097UL, 0UL,                 FD_FEATURE_DISABLED, FD_RUNTIME_TXN_ERR_SANITIZE_FAILURE       },
+    { 123UL,   29UL, 4097UL, 0UL,                 0UL,                 FD_RUNTIME_EXECUTE_SUCCESS                },
+    { 124UL,    0UL, 4100UL, 0UL,                 FD_FEATURE_DISABLED, FD_RUNTIME_TXN_ERR_SANITIZE_FAILURE       },
+    { 124UL,    0UL, 4100UL, 0UL,                 0UL,                 FD_RUNTIME_EXECUTE_SUCCESS                },
+    { 128UL,    0UL, 4228UL, 0UL,                 FD_FEATURE_DISABLED, FD_RUNTIME_TXN_ERR_SANITIZE_FAILURE       },
+    { 128UL,    0UL, 4228UL, FD_FEATURE_DISABLED, FD_FEATURE_DISABLED, FD_RUNTIME_TXN_ERR_SANITIZE_FAILURE       },
+    { 128UL,    0UL, 4228UL, FD_FEATURE_DISABLED, 0UL,                 FD_RUNTIME_TXN_ERR_TOO_MANY_ACCOUNT_LOCKS },
+    { 128UL,    0UL, 4228UL, 0UL,                 0UL,                 FD_RUNTIME_EXECUTE_SUCCESS                },
+    { 128UL, 3964UL, 8192UL, 0UL,                 FD_FEATURE_DISABLED, FD_RUNTIME_TXN_ERR_SANITIZE_FAILURE       },
+    { 128UL, 3964UL, 8192UL, 0UL,                 0UL,                 FD_RUNTIME_EXECUTE_SUCCESS                },
   };
 
-  /* 123 is the most accounts that fit beside the transfer. */
   ulong const lamports = 1000000UL;
+  static ulong credited[ FD_TXN_ACCT_ADDR_MAX ];
+  fd_memset( credited, 0, sizeof(credited) );
 
   static fd_txn_p_t txnp[1];
   for( ulong c=0UL; c<sizeof(cases)/sizeof(cases[0]); c++ ) {
     env->bank->f.features.increase_tx_v1_account_lock_limit_128 = cases[c].feature_128;
+    env->bank->f.features.tx_v1_8k_size_limit_enabled           = cases[c].feature_8k;
     FD_TEST( fd_runtime_v1_account_lock_limit( env->bank )==( cases[c].feature_128==FD_FEATURE_DISABLED ? MAX_TX_ACCOUNT_LOCKS_V1_96 : MAX_TX_ACCOUNT_LOCKS ) );
 
     fd_memset( txnp, 0, sizeof(txnp) );
-    ulong sz = txn_serialize_v1( txnp->payload, keys, cases[c].cnt, &blockhash, lamports, c+1UL );
+    ulong sz = txn_serialize_v1( txnp->payload, keys, cases[c].cnt, &blockhash, lamports, cases[c].pad, c+1UL );
+    FD_TEST( sz==cases[c].sz );
     FD_TEST( sz<=FD_TXN_MTU );
     txnp->payload_sz = (ushort)sz;
     FD_TEST( fd_txn_parse( txnp->payload, sz, TXN( txnp ), NULL ) );
@@ -1821,7 +1842,8 @@ test_v1_wide_txn( fd_svm_mini_t * mini ) {
     /* The transfer credits the last account only if the transaction
        committed. */
     fd_acc_t dst = fd_accdb_read_one( env->runtime->accdb, env->fork_id, keys[ cases[c].cnt-1UL ].uc );
-    FD_TEST( dst.lamports==( cases[c].err==FD_RUNTIME_EXECUTE_SUCCESS ? lamports : 0UL ) );
+    if( cases[c].err==FD_RUNTIME_EXECUTE_SUCCESS ) credited[ cases[c].cnt-1UL ] += lamports;
+    FD_TEST( dst.lamports==credited[ cases[c].cnt-1UL ] );
     fd_accdb_unread_one( env->runtime->accdb, &dst );
   }
 }

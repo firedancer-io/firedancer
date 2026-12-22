@@ -27,9 +27,9 @@
 
 /* FD_TPU_MTU is the max serialized byte size of a txn sent over TPU.
 
-   As per SIMD-296, this is 4096 bytes. */
+   As per SIMD-742, this is 8192 bytes. */
 
-#define FD_TPU_MTU (4096UL)
+#define FD_TPU_MTU (8192UL)
 
 /* FD_GOSSIP_MTU is the max sz of a gossip packet:
 

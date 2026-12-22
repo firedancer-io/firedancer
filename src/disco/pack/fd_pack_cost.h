@@ -83,8 +83,7 @@ typedef struct fd_pack_builtin_prog_cost fd_pack_builtin_prog_cost_t;
    non-signers consume 32 bytes and use 300 CUs.  That's 10.6 CUs/byte
    and 9.4 CUs/byte, respectively, so in general, writable signers are
    more efficient and we want to add as many as we can, up to the
-   limit of 12 signatures.  Note that only 96 accounts fit in the
-   payload, fewer than the transaction account lock limit of 128.
+   limits of 12 signatures and 128 accounts.
 
    Finally, with any bytes that remain, we can add them to one of the
    instruction datas for 0.25 CUs/byte.
@@ -101,19 +100,19 @@ typedef struct fd_pack_builtin_prog_cost fd_pack_builtin_prog_cost_t;
      Recent blockhash                32                        0
      instr cnt + acct addr cnt        2                        0
      12 signatures                  768                    8,640
-     96 writable pubkeys          3,072                   28,800
+     128 writable pubkeys         4,096                   38,400
      cu limit config value            4                1,400,000
      loaded data config value         4                   16,384
      secp256k1 precompile header      4                        0
      16 secp256k1 sigs              177                  107,040
-     remaining bytes                 25                        0
-     instr data cost                  0                       50
+     remaining bytes              3,097                        0
+     instr data cost                  0                      818
    + ---------------------------------------------------------------
-                                  4,096                1,560,914
+                                  8,192                1,571,282
 
    One of the main take-aways from this is that the cost of a
    transaction easily fits in a uint. */
-#define FD_PACK_MAX_TXN_COST (1560914UL)
+#define FD_PACK_MAX_TXN_COST (1571282UL)
 FD_STATIC_ASSERT( FD_PACK_MAX_TXN_COST < (ulong)UINT_MAX, fd_pack_max_cost );
 
 /* Every transaction has at least a fee payer, a writable signer. */
@@ -388,7 +387,7 @@ fd_pack_compute_cost( fd_txn_t const * txn,
 #undef MAX_ALLOC
 #undef DEFAULT_ALLOC
 
-  ulong instr_data_cost = instr_data_sz / FD_PACK_INV_COST_PER_INSTR_DATA_BYTE; /* < FD_TPU_MTU/FD_PACK_INV_COST_PER_INSTR_DATA_BYTE == 1024 */
+  ulong instr_data_cost = instr_data_sz / FD_PACK_INV_COST_PER_INSTR_DATA_BYTE; /* < FD_TPU_MTU/FD_PACK_INV_COST_PER_INSTR_DATA_BYTE == 2048 */
 
   ulong fee[1];
   uint execution_cost[1];
