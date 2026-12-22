@@ -642,7 +642,8 @@ FD_UNIT_TEST( quic_application_close_enc_level ) {
    bytes back into the receive path, acknowledging each packet so the
    sandbox's small metadata pool is sufficient even for large flights. */
 
-FD_UNIT_TEST( quic_crypto_fragmentation ) {
+static void
+test_crypto_fragmentation( int drop_second ) {
   fd_quic_sandbox_init( sandbox, FD_QUIC_ROLE_SERVER );
   fd_quic_t *       quic  = sandbox->quic;
   fd_quic_state_t * state = fd_quic_get_state( quic );
@@ -671,6 +672,7 @@ FD_UNIT_TEST( quic_crypto_fragmentation ) {
   FD_TEST( fd_quic_gen_frames( conn, frame, frame+9, &meta, state->now )==frame );
   FD_TEST( !conn->hs_sent_bytes[level] );
 
+  ulong const retx_before = quic->metrics.pkt_retransmissions_cnt[level];
   ulong off = 0UL;
   while( off<sizeof(msg) ) {
     ulong num = conn->pkt_number[space]++;
@@ -680,6 +682,23 @@ FD_UNIT_TEST( quic_crypto_fragmentation ) {
     FD_TEST( end==frame+9UL+len );
     FD_TEST( frame[0]==0x06 );
     FD_TEST( !memcmp( frame+9, msg+off, len ) );
+    if( drop_second && off==sizeof(frame)-9UL ) {
+      /* Drop the second CRYPTO frame after the first was ACKed.  Force
+         loss for this packet, then regenerate it under a new number. */
+      uchar lost[ sizeof(frame) ];
+      fd_memcpy( lost, frame, 9UL+len );
+      FD_TEST( conn->hs_ackd_bytes[level]==off );
+      FD_TEST( conn->hs_sent_bytes[level]==off+len );
+      fd_quic_pkt_meta_retry( quic, conn, num+1UL, level );
+      FD_TEST( conn->hs_sent_bytes[level]==off );
+      FD_TEST( !conn->used_pkt_meta );
+
+      num = conn->pkt_number[space]++;
+      FD_QUIC_PKT_META_SET_PKT_NUM( &meta, num );
+      end = fd_quic_gen_frames( conn, frame, frame+sizeof(frame), &meta, state->now );
+      FD_TEST( end==frame+9UL+len );
+      FD_TEST( !memcmp( frame, lost, 9UL+len ) );
+    }
     off += len;
     FD_TEST( conn->hs_sent_bytes[level]==off );
 
@@ -693,6 +712,8 @@ FD_UNIT_TEST( quic_crypto_fragmentation ) {
     fd_quic_sandbox_send_frame( sandbox, conn, &pkt, frame, sz );
     FD_TEST( conn->hs_ackd_bytes[level]==off );
   }
+  FD_TEST( quic->metrics.pkt_retransmissions_cnt[level]==retx_before+(ulong)drop_second );
+  FD_TEST( !conn->used_pkt_meta );
   FD_TEST( off==FD_QUIC_TLS_RX_DATA_SZ );
   FD_TEST( !memcmp( conn->tls_hs->rx_hs_buf, msg, off ) );
   FD_TEST( !fd_quic_tls_get_hs_data( conn->tls_hs, level ) );
@@ -705,6 +726,11 @@ FD_UNIT_TEST( quic_crypto_fragmentation ) {
   FD_TEST( conn->state==FD_QUIC_CONN_STATE_ABORT );
   FD_TEST( conn->reason==FD_QUIC_CONN_REASON_CRYPTO_BUFFER_EXCEEDED );
   fd_quic_fini( quic );
+}
+
+FD_UNIT_TEST( quic_crypto_fragmentation ) {
+  test_crypto_fragmentation( 0 );
+  test_crypto_fragmentation( 1 );
 }
 
 /* RFC 9000 Sections 7.2 and 14.1.  Send the entire client flight
