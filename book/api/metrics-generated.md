@@ -2274,7 +2274,7 @@
 | <span class="metrics-name">snaprd_&#8203;export_&#8203;progress_&#8203;bytes</span> | gauge | Account database bytes read so far for the current snapshot creation job |
 | <span class="metrics-name">snaprd_&#8203;export_&#8203;expected_&#8203;bytes</span> | gauge | Account database bytes to read for the current snapshot creation job |
 | <span class="metrics-name">snaprd_&#8203;io_&#8203;blocked_&#8203;duration_&#8203;nanos</span> | counter | Cumulative time blocked on I/O |
-| <span class="metrics-name">snaprd_&#8203;disk_&#8203;read_&#8203;duration_&#8203;nanos</span> | histogram | Duration of one read from the account database file |
+| <span class="metrics-name">snaprd_&#8203;disk_&#8203;read_&#8203;duration_&#8203;nanos</span> | histogram | Time to read one fragment (up to 16 MiB) of the account database file, including time queued behind other fragments |
 
 </div>
 

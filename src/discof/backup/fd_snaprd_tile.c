@@ -2,12 +2,12 @@
 /* fd_snaprd_tile.c is a worker thread for reading accdb disk data.
    This tile is typically either sleeping or doing iowait.
 
-   Reads go through io_uring, a few at a time, and are published in file
-   order.  On XFS a blocking O_DIRECT read holds the accounts.db inode
-   lock until the data is back, which stalls accdb writeback and then
-   every account read queued behind it.  An io_uring read only holds the
-   lock while it is submitted.  Without io_uring the tile falls back to
-   one blocking pread at a time. */
+   On XFS a blocking O_DIRECT read holds the accounts.db inode lock until
+   the data is back, which stalls accdb writeback and then every account
+   read queued behind it.  An io_uring read only holds the lock while it
+   is submitted, which takes longer the larger the read is.  So each frag
+   is read with many small io_uring reads.  Frags are published in file
+   order.  Without io_uring, each frag is read with one blocking pread. */
 
 #include "fd_backup.h"
 #include "fd_snapmk_tile.h"
@@ -33,7 +33,9 @@
 
 #define STEM_BURST 1UL
 #define SNAPRD_PART_MAX (1UL<<13)
-#define SNAPRD_READ_MAX (4UL) /* reads in flight, power of 2 for the ring */
+#define SNAPRD_READ_MAX (4UL)      /* frags being read */
+#define SNAPRD_IO_MAX   (16UL)     /* io_uring reads in flight, power of 2 */
+#define SNAPRD_IO_SZ    (1UL<<20)  /* size of an io_uring read */
 
 FD_STATIC_ASSERT( (FD_BACKUP_RD_MTU % 4096UL)==0UL, rd_mtu_direct_io );
 
@@ -44,6 +46,7 @@ struct snaprd_read {
   ulong chunk;
   ulong frag_sz;
   ulong read_len; /* frag_sz rounded up to a whole block */
+  ulong sub_sz;   /* bytes submitted so far */
   ulong read_sz;  /* bytes read so far */
   long  start_ticks;
   int   eom;
@@ -75,9 +78,12 @@ struct fd_snaprd {
   snaprd_read_t read[ SNAPRD_READ_MAX ];
   ulong         read_head;
   ulong         read_tail;
+  ulong         read_max;
   int           read_eom;  /* last frag has been started */
 
   fd_io_uring_t ring[1];   /* ioring_fd is -1 if io_uring is unavailable */
+  ulong         io_sz;
+  ulong         io_cnt;    /* io_uring reads in flight */
 
   struct {
     void * mem;
@@ -133,21 +139,31 @@ populate_allowed_seccomp( fd_topo_t const *      topo,
 
 static void
 ring_init( fd_snaprd_t * ctx ) {
+  ctx->read_max = 1UL;
+  ctx->io_sz    = FD_BACKUP_RD_MTU;
+
   fd_io_uring_params_t params[1];
-  fd_io_uring_params_init( params, (uint)SNAPRD_READ_MAX );
+  fd_io_uring_params_init( params, (uint)SNAPRD_IO_MAX );
   params->flags &= ~FD_IORING_SETUP_SINGLE_ISSUER; /* requires Linux 6.0 */
   if( FD_UNLIKELY( !fd_io_uring_init_mmap( ctx->ring, params ) ) ) {
     FD_LOG_WARNING(( "io_uring unavailable (%i-%s), full snapshot creation may slow down replay", errno, fd_io_strerror( errno ) ));
     return;
   }
 
-  int ring_fd = ctx->ring->ioring_fd;
+  ctx->read_max = SNAPRD_READ_MAX;
+  ctx->io_sz    = SNAPRD_IO_SZ;
+
+  int  ring_fd        = ctx->ring->ioring_fd;
+  uint max_workers[2] = { 4U, 4U };
   fd_io_uring_restriction_t restrictions[] = {
     { .opcode = FD_IORING_RESTRICTION_SQE_OP,             .sqe_op    = FD_IORING_OP_READ    },
     { .opcode = FD_IORING_RESTRICTION_SQE_FLAGS_REQUIRED, .sqe_flags = FD_IOSQE_FIXED_FILE },
   };
   if( FD_UNLIKELY( fd_io_uring_register_files( ring_fd, &ctx->accdb_direct_fd, 1UL )<0 ) ) {
     FD_LOG_ERR(( "io_uring_register_files failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+  }
+  if( FD_UNLIKELY( fd_io_uring_register( ring_fd, FD_IORING_REGISTER_IOWQ_MAX_WORKERS, max_workers, 2U )<0 ) ) {
+    FD_LOG_WARNING(( "io_uring_register(IORING_REGISTER_IOWQ_MAX_WORKERS) failed (%i-%s)", errno, fd_io_strerror( errno ) )); /* requires Linux 5.15 */
   }
   if( FD_UNLIKELY( fd_io_uring_register_restrictions( ring_fd, restrictions, 2U )<0 ) ) {
     FD_LOG_ERR(( "io_uring_register_restrictions failed (%i-%s)", errno, fd_io_strerror( errno ) ));
@@ -190,6 +206,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->idle_cnt   = 0UL;
   ctx->read_head  = 0UL;
   ctx->read_tail  = 0UL;
+  ctx->io_cnt     = 0UL;
   memset( &ctx->metrics, 0, sizeof(ctx->metrics) );
   fd_histf_join( fd_metrics_histf_new_ns( ctx->metrics.disk_read_hist, FD_MHIST_EDGES_NS( SNAPRD, DISK_READ_DURATION_NANOS ) ) );
 
@@ -293,89 +310,90 @@ backup_disk_drain( fd_snaprd_t * ctx ) {
   ctx->state    = SNAPRD_STATE_READ;
 }
 
-/* read_submit queues the rest of a read.  read_poll hands it to the
-   kernel. */
-
-static void
-read_submit( fd_snaprd_t * ctx,
-             ulong         seq ) {
-  if( FD_UNLIKELY( ctx->ring->ioring_fd<0 ) ) return; /* read_poll does a pread */
-  snaprd_read_t const * rd = &ctx->read[ seq%SNAPRD_READ_MAX ];
-  FD_TEST( fd_io_uring_sq_space_left( ctx->ring->sq ) );
-  *fd_io_uring_get_sqe( ctx->ring->sq ) = (fd_io_uring_sqe_t) {
-    .opcode    = FD_IORING_OP_READ,
-    .flags     = FD_IOSQE_FIXED_FILE,
-    .fd        = 0, /* accdb_direct_fd */
-    .off       = rd->src_off + rd->read_sz,
-    .addr      = (ulong)fd_chunk_to_laddr( ctx->out.mem, rd->chunk ) + rd->read_sz,
-    .len       = (uint)( rd->read_len - rd->read_sz ),
-    .user_data = seq
-  };
-}
-
-/* read_result handles the io_uring result of a read, a byte count or a
-   negative errno.  ECANCELED means io_uring could not do the read, so
-   do it with a blocking pread. */
+/* read_result handles the result of the read of up to io_sz bytes at
+   offset off of frag seq, where user_data is seq*FD_BACKUP_RD_MTU+off.
+   res is a byte count or a negative errno.  Whatever io_uring did not
+   read is read with a blocking pread. */
 
 static void
 read_result( fd_snaprd_t * ctx,
-             ulong         seq,
-             long          res ) {
-  snaprd_read_t * rd = &ctx->read[ seq%SNAPRD_READ_MAX ];
-  if( FD_UNLIKELY( res==-ECANCELED ) ) {
-    uchar * out = fd_chunk_to_laddr( ctx->out.mem, rd->chunk );
-    res = pread( ctx->accdb_direct_fd, out+rd->read_sz, rd->read_len-rd->read_sz, (long)( rd->src_off+rd->read_sz ) );
-    if( FD_UNLIKELY( res<0L ) ) res = -(long)errno;
+             ulong         user_data,
+             int           res ) {
+  ctx->io_cnt--;
+  if( FD_UNLIKELY( ctx->state==SNAPRD_STATE_ERROR ) ) return;
+
+  snaprd_read_t * rd  = &ctx->read[ (user_data/FD_BACKUP_RD_MTU)%SNAPRD_READ_MAX ];
+  ulong           off = user_data%FD_BACKUP_RD_MTU;
+  ulong           sz  = fd_ulong_min( ctx->io_sz, rd->read_len-off );
+
+  /* ECANCELED: kernel could not start a worker thread */
+  if( FD_UNLIKELY( res<0 && res!=-EINTR && res!=-EAGAIN && res!=-ECANCELED ) ) {
+    FD_LOG_ERR(( "accounts.db read failed (%i-%s)", -res, fd_io_strerror( -res ) ));
   }
-  if( FD_UNLIKELY( !res ) ) FD_LOG_ERR(( "accounts.db read returned EOF at offset %lu", rd->src_off+rd->read_sz ));
-  if( FD_UNLIKELY( res<0L ) ) {
-    if( FD_UNLIKELY( res!=-EINTR && res!=-EAGAIN ) ) FD_LOG_ERR(( "accounts.db read failed (%i-%s)", (int)-res, fd_io_strerror( (int)-res ) ));
-    res = 0L;
+  ulong done = (ulong)fd_int_max( res, 0 );
+  while( FD_UNLIKELY( done<sz ) ) {
+    uchar * out = (uchar *)fd_chunk_to_laddr( ctx->out.mem, rd->chunk )+off+done;
+    long    cnt = pread( ctx->accdb_direct_fd, out, sz-done, (long)( rd->src_off+off+done ) );
+    if( FD_UNLIKELY( cnt<0L && (errno==EINTR || errno==EAGAIN) ) ) continue;
+    if( FD_UNLIKELY( cnt<0L ) ) FD_LOG_ERR(( "accounts.db read failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+    if( FD_UNLIKELY( !cnt   ) ) FD_LOG_ERR(( "accounts.db read returned EOF at offset %lu", rd->src_off+off+done ));
+    done += (ulong)cnt;
   }
-  rd->read_sz             += (ulong)res;
-  ctx->metrics.bytes_read += (ulong)res;
-  if( FD_UNLIKELY( rd->read_sz<rd->read_len ) ) read_submit( ctx, seq );
-  else fd_histf_sample( ctx->metrics.disk_read_hist, (ulong)( fd_tickcount()-rd->start_ticks ) );
+
+  rd->read_sz             += sz;
+  ctx->metrics.bytes_read += sz;
+  if( rd->read_sz==rd->read_len ) fd_histf_sample( ctx->metrics.disk_read_hist, (ulong)( fd_tickcount()-rd->start_ticks ) );
 }
 
-/* read_poll submits queued reads and handles finished ones, sleeping
-   only if the oldest one is not done.  Returns 1 if the oldest read is
-   done. */
+/* read_submit queues reads, oldest frag first.  read_poll hands them to
+   the kernel. */
 
-static int
-read_poll( fd_snaprd_t * ctx ) {
-  fd_io_uring_t *       ring = ctx->ring;
-  snaprd_read_t const * rd   = &ctx->read[ ctx->read_head%SNAPRD_READ_MAX ];
-  int                   wait = rd->read_sz<rd->read_len;
+static void
+read_submit( fd_snaprd_t * ctx ) {
+  for( ulong seq=ctx->read_head; seq<ctx->read_tail; seq++ ) {
+    snaprd_read_t * rd = &ctx->read[ seq%SNAPRD_READ_MAX ];
+    while( rd->sub_sz<rd->read_len && ctx->io_cnt<SNAPRD_IO_MAX ) {
+      ulong off       = rd->sub_sz;
+      ulong sz        = fd_ulong_min( ctx->io_sz, rd->read_len-off );
+      ulong user_data = seq*FD_BACKUP_RD_MTU+off;
+      rd->sub_sz += sz;
+      ctx->io_cnt++;
+      if( FD_UNLIKELY( ctx->ring->ioring_fd<0 ) ) {
+        read_result( ctx, user_data, -ECANCELED );
+        continue;
+      }
+      FD_TEST( fd_io_uring_sq_space_left( ctx->ring->sq ) );
+      *fd_io_uring_get_sqe( ctx->ring->sq ) = (fd_io_uring_sqe_t) {
+        .opcode    = FD_IORING_OP_READ,
+        .flags     = FD_IOSQE_FIXED_FILE,
+        .fd        = 0, /* accdb_direct_fd */
+        .off       = rd->src_off+off,
+        .addr      = (ulong)fd_chunk_to_laddr( ctx->out.mem, rd->chunk )+off,
+        .len       = (uint)sz,
+        .user_data = user_data
+      };
+    }
+  }
+}
 
-  long t0 = fd_tickcount();
-  if( FD_LIKELY( ring->ioring_fd>=0 ) ) {
+/* read_poll hands queued reads to the kernel and handles finished ones.
+   If wait, sleeps until at least one is finished. */
+
+static void
+read_poll( fd_snaprd_t * ctx,
+           int           wait ) {
+  fd_io_uring_t * ring = ctx->ring;
+  if( FD_UNLIKELY( ring->ioring_fd<0 ) ) return;
+  if( wait || fd_io_uring_sq_space_left( ring->sq )<SNAPRD_IO_MAX ) {
     int res = fd_io_uring_submit( ring->sq, ring->ioring_fd, (uint)wait, FD_IORING_ENTER_GETEVENTS );
     if( FD_UNLIKELY( res<0 && errno!=EINTR && errno!=EAGAIN && errno!=EBUSY ) ) {
       FD_LOG_ERR(( "io_uring_enter failed (%i-%s)", errno, fd_io_strerror( errno ) ));
     }
-    while( fd_io_uring_cq_ready( ring->cq ) ) {
-      fd_io_uring_cqe_t cqe = *fd_io_uring_cq_head( ring->cq );
-      fd_io_uring_cq_advance( ring->cq, 1U );
-      read_result( ctx, cqe.user_data, (long)cqe.res );
-    }
-  } else if( wait ) {
-    read_result( ctx, ctx->read_head, -ECANCELED );
   }
-  if( wait ) ctx->metrics.io_blocked_ticks += (ulong)( fd_tickcount()-t0 );
-
-  return rd->read_sz==rd->read_len;
-}
-
-/* read_cancel drops unpublished frags.  Waits for the kernel to finish
-   writing to their buffers, so that these can be reused. */
-
-static void
-read_cancel( fd_snaprd_t * ctx ) {
-  if( ctx->read_head==ctx->read_tail ) return;
-  ctx->out.chunk = ctx->read[ ctx->read_head%SNAPRD_READ_MAX ].chunk;
-  for( ; ctx->read_head<ctx->read_tail; ctx->read_head++ ) {
-    while( !read_poll( ctx ) ) {}
+  while( fd_io_uring_cq_ready( ring->cq ) ) {
+    fd_io_uring_cqe_t cqe = *fd_io_uring_cq_head( ring->cq );
+    fd_io_uring_cq_advance( ring->cq, 1U );
+    read_result( ctx, cqe.user_data, cqe.res );
   }
 }
 
@@ -399,8 +417,12 @@ after_frag( fd_snaprd_t *       ctx,
     ctx->state = SNAPRD_STATE_CAPTURE;
     break;
   case FD_SNAPMK_MSG_CTRL_ERROR:
-    read_cancel( ctx );
     ctx->state = SNAPRD_STATE_ERROR;
+    /* Drop unpublished frags.  Their buffers can only be reused once the
+       kernel stops writing to them. */
+    while( ctx->io_cnt ) read_poll( ctx, 1 );
+    if( ctx->read_head<ctx->read_tail ) ctx->out.chunk = ctx->read[ ctx->read_head%SNAPRD_READ_MAX ].chunk;
+    ctx->read_head = ctx->read_tail;
     break;
   case FD_SNAPMK_MSG_CTRL_FAIL:
     FD_TEST( ctx->state==SNAPRD_STATE_ERROR );
@@ -447,11 +469,9 @@ after_credit( fd_snaprd_t *       ctx,
   *charge_busy  = 1;
 
   /* Without a credit, the consumer may still be using the next buffer. */
-  ulong read_max = ctx->ring->ioring_fd>=0 ? SNAPRD_READ_MAX : 1UL;
-  read_max = fd_ulong_min( read_max, stem->cr_avail[ 0 ] );
+  ulong read_max = fd_ulong_min( ctx->read_max, stem->cr_avail[ 0 ] );
   while( !ctx->read_eom && ctx->read_tail-ctx->read_head<read_max ) {
-    ulong           seq     = ctx->read_tail++;
-    snaprd_read_t * rd      = &ctx->read[ seq%SNAPRD_READ_MAX ];
+    snaprd_read_t * rd      = &ctx->read[ ctx->read_tail++%SNAPRD_READ_MAX ];
     ulong           frag_sz = fd_ulong_min( ctx->out.mtu, ctx->part_sz-ctx->part_cur );
     *rd = (snaprd_read_t) {
       .src_off     = ctx->part_file_off + ctx->part_cur,
@@ -466,12 +486,18 @@ after_credit( fd_snaprd_t *       ctx,
       ctx->read_eom = 1;
     }
     ctx->out.chunk = fd_dcache_compact_next( rd->chunk, rd->read_len, ctx->out.chunk0, ctx->out.wmark );
-    if( FD_LIKELY( rd->read_len ) ) read_submit( ctx, seq );
   }
 
-  if( ctx->read_head==ctx->read_tail || !read_poll( ctx ) ) return;
+  if( FD_UNLIKELY( ctx->read_head==ctx->read_tail ) ) return;
 
-  snaprd_read_t const * rd = &ctx->read[ ctx->read_head++%SNAPRD_READ_MAX ];
+  snaprd_read_t const * rd = &ctx->read[ ctx->read_head%SNAPRD_READ_MAX ];
+  long t0 = fd_tickcount();
+  read_submit( ctx );
+  read_poll( ctx, rd->read_sz<rd->read_len );
+  ctx->metrics.io_blocked_ticks += (ulong)( fd_tickcount()-t0 );
+  if( rd->read_sz<rd->read_len ) return;
+
+  ctx->read_head++;
   ctx->metrics.export_progress_bytes += rd->frag_sz;
   if( FD_UNLIKELY( rd->eom ) ) ctx->state = SNAPRD_STATE_IDLE;
 

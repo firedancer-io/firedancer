@@ -2267,7 +2267,7 @@ deliberate exception with lint-allow="<rule id>")
     <gauge name="ExportExpectedBytes" summary="Account database bytes to read for the current snapshot creation job" />
     <counter name="IoBlockedDurationNanos" source="ticks" summary="Cumulative time blocked on I/O" />
     <histogram name="DiskReadDurationNanos" min="10000" max="10000000000" source="ticks">
-        <summary>Duration of one read from the account database file</summary>
+        <summary>Time to read one fragment (up to 16 MiB) of the account database file, including time queued behind other fragments</summary>
     </histogram>
 </tile>
 

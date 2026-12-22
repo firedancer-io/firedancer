@@ -91,7 +91,7 @@
         "io_blocked_duration_nanos":  { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Cumulative time blocked on I/O" },
         "disk_read_duration_nanos": {
             "type": "Tuple",
-            "description": "Duration of one read from the account database file",
+            "description": "Time to read one fragment (up to 16 MiB) of the account database file, including time queued behind other fragments",
             "fields": {
                 "b0":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "[0, 10000) nanos" },
                 "b1":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "[10000, 26827) nanos" },
