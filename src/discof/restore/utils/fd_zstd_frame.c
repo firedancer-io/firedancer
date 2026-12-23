@@ -3,7 +3,6 @@
 #include "../../../util/bits/fd_bits.h"
 #include "../../../util/log/fd_log.h"
 
-#define ZSTD_STATIC_LINKING_ONLY
 #include <zstd.h>
 
 /* Different states of the ZSTD frame parser state machine */

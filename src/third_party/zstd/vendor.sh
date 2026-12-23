@@ -9,8 +9,8 @@ set -euo pipefail
 
 cd -- "$( dirname -- "${BASH_SOURCE[0]}" )"
 
-readonly ZSTD_TAG="v1.5.7"
-readonly ZSTD_URL="https://github.com/facebook/zstd"
+readonly ZSTD_TAG="v1.6.0"
+readonly ZSTD_URL="https://github.com/meta/zstd"
 
 tmp="$( mktemp -d "${TMPDIR:-/tmp}/fd-zstd-vendor.XXXXXX" )"
 trap 'rm -rf "$tmp"' EXIT
@@ -18,6 +18,7 @@ trap 'rm -rf "$tmp"' EXIT
 git clone --depth=1 --branch "$ZSTD_TAG" "$ZSTD_URL" "$tmp/zstd"
 
 cp "$tmp/zstd/LICENSE" LICENSE
+rm -rf lib
 mkdir -p lib/common lib/compress lib/decompress
 cp "$tmp/zstd/lib/zstd.h" "$tmp/zstd/lib/zstd_errors.h" lib/
 cp "$tmp/zstd/lib/common/"*.c "$tmp/zstd/lib/common/"*.h lib/common/

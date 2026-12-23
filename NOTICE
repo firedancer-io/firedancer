@@ -545,11 +545,11 @@ permissions and limitations under the License.
 =======================================================================
 
 'src/third_party/zstd' contains a subset of the Zstandard library
-(tag v1.5.7), taken under its BSD-3-Clause license option (zstd is
+(tag v1.6.0), taken under its BSD-3-Clause license option (zstd is
 dual-licensed BSD-3-Clause OR GPL-2.0; the GPL option is not used
 and its text is not distributed here).
 
-https://github.com/facebook/zstd
+https://github.com/meta/zstd
 
 Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
 
