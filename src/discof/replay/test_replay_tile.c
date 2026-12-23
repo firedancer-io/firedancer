@@ -1441,6 +1441,57 @@ test_snapshot_intervals_use_block_height( void ) {
   FD_LOG_NOTICE(( "pass: test_snapshot_intervals_use_block_height" ));
 }
 
+static void
+test_snapshot_paused_when_behind( void ) {
+  static fd_replay_tile_t ctx[ 1 ];
+  fd_memset( ctx, 0, sizeof(fd_replay_tile_t) );
+
+  ctx->caught_up                            = 1;
+  ctx->snapmk.supported                     = 1;
+  ctx->snapmk.scheduled_at_slot             = ULONG_MAX;
+  ctx->snapmk.full_interval_blocks          = 100000UL;
+  ctx->snapmk.next_full_block_height        = 100000UL;
+  ctx->snapmk.incremental_interval_blocks   = 200UL;
+  ctx->snapmk.next_incremental_block_height = 400UL;
+  ctx->snapmk.base_slot                     = 100UL;
+
+  /* Healthy (lag == 12): both periodic full and incremental are due. */
+  ctx->reset_slot            = 1000UL;
+  ctx->catch_up_max_fec_slot = 1012UL;
+  int incremental = -1;
+  FD_TEST( snapshot_due_for_root( ctx, 99999UL, 1000UL, 100000UL, 100000UL, &incremental ) );
+  FD_TEST( !incremental );
+
+  ctx->snapmk.next_full_block_height = 200000UL;
+  FD_TEST( snapshot_due_for_root( ctx, 399UL, 1000UL, 400UL, 400UL, &incremental ) );
+  FD_TEST( incremental );
+
+  /* Behind turbine (lag == 13): periodic full and incremental pause,
+     but manual slot scheduling still fires. */
+  ctx->catch_up_max_fec_slot         = 1013UL;
+  ctx->snapmk.next_full_block_height = 100000UL;
+  FD_TEST( !snapshot_due_for_root( ctx, 99999UL, 1000UL, 100000UL, 100000UL, &incremental ) );
+
+  ctx->snapmk.next_full_block_height = 200000UL;
+  FD_TEST( !snapshot_due_for_root( ctx, 399UL, 1000UL, 400UL, 400UL, &incremental ) );
+
+  ctx->snapmk.scheduled_at_slot = 1000UL;
+  FD_TEST( snapshot_due_for_root( ctx, 399UL, 1000UL, 400UL, 400UL, &incremental ) );
+  FD_TEST( !incremental );
+  ctx->snapmk.scheduled_at_slot = ULONG_MAX;
+
+  /* Lag drops back to 12: postponed periodic snapshots become due. */
+  ctx->reset_slot = 1001UL;
+  FD_TEST( snapshot_due_for_root( ctx, 419UL, 1001UL, 420UL, 420UL, &incremental ) );
+  FD_TEST( incremental );
+
+  ctx->snapmk.next_full_block_height = 100000UL;
+  FD_TEST( snapshot_due_for_root( ctx, 100019UL, 1001UL, 100020UL, 100020UL, &incremental ) );
+  FD_TEST( !incremental );
+
+  FD_LOG_NOTICE(( "pass: test_snapshot_paused_when_behind" ));
+}
+
 /* A snapshot can come due on a published-root bank that is still in
    epoch E after the consensus root entered E+1.  By then replay has
    computed E+2's leader schedule into E's parity slot, so looking the
@@ -5778,6 +5829,7 @@ main( int     argc,
   test_task_timing_no_event_link( wksp );           fd_wksp_reset( wksp, 42U );
   test_reward_cert_signer_count( wksp );            fd_wksp_reset( wksp, 42U );
   test_snapshot_intervals_use_block_height();
+  test_snapshot_paused_when_behind();
   test_snapshot_found_deleted_state( wksp );        fd_wksp_reset( wksp, 42U );
   test_next_leader_slot_cache();
   test_wait_info_health_signal();

@@ -3573,7 +3573,7 @@ snapshot_due_for_root( fd_replay_tile_t * ctx,
   *out_incremental = 0;
   if( FD_LIKELY( !ctx->snapmk.supported || ctx->snapmk.active ) ) return 0;
 
-  int   caught_up   = ctx->caught_up; /* suspend periodic snaps until caught up */
+  int   caught_up   = wait_info_healthy( ctx->caught_up, ctx->catch_up_max_fec_slot, ctx->reset_slot );
   ulong full_target = ULONG_MAX;
   ulong interval    = ctx->snapmk.full_interval_blocks;
   if( FD_UNLIKELY( interval && caught_up ) ) {
