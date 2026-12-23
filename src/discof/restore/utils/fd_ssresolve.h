@@ -13,6 +13,7 @@ struct fd_ssresolve_result {
   ulong     slot;                      /* slot of the snapshot */
   ulong     base_slot;                 /* base slot of incremental snapshot or ULONG_MAX */
   uchar     hash[ FD_HASH_FOOTPRINT ]; /* hash of the snapshot */
+  ushort    redirect_port;             /* host order, only set for ADVANCE_REDIRECT */
 };
 
 typedef struct fd_ssresolve_result fd_ssresolve_result_t;
@@ -50,11 +51,12 @@ fd_ssresolve_init_https( fd_ssresolve_t *           ssresolve,
                          fd_tls_t const *           tls,
                          fd_x509_ca_store_t const * ca_store );
 
-#define FD_SSRESOLVE_ADVANCE_ERROR   (-1) /* fatal error */
-#define FD_SSRESOLVE_ADVANCE_AGAIN   ( 0) /* try again */
-#define FD_SSRESOLVE_ADVANCE_SUCCESS ( 1) /* successful advance */
-#define FD_SSRESOLVE_ADVANCE_RESULT  ( 2) /* successful advance with valid resolve result */
-#define FD_SSRESOLVE_ADVANCE_ABSENT  ( 3) /* resolved, but the server has no such snapshot */
+#define FD_SSRESOLVE_ADVANCE_ERROR    (-1) /* fatal error */
+#define FD_SSRESOLVE_ADVANCE_AGAIN    ( 0) /* try again */
+#define FD_SSRESOLVE_ADVANCE_SUCCESS  ( 1) /* successful advance */
+#define FD_SSRESOLVE_ADVANCE_RESULT   ( 2) /* successful advance with valid resolve result */
+#define FD_SSRESOLVE_ADVANCE_ABSENT   ( 3) /* resolved, but the server has no such snapshot */
+#define FD_SSRESOLVE_ADVANCE_REDIRECT ( 4) /* resolve again on redirect_port of the same host */
 
 int
 fd_ssresolve_advance_poll_out( fd_ssresolve_t * ssresolve );

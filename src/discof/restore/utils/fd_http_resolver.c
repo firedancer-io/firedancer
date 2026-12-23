@@ -32,7 +32,7 @@
 
 struct fd_ssresolve_peer {
   fd_sspeer_key_t key;
-  fd_ip4_port_t addr;
+  fd_ip4_port_t addr; /* key.url.resolved_addr, or the port it redirected to */
   int           is_https;
   ulong         full_slot;
   ulong         incr_slot;
@@ -427,6 +427,26 @@ unresolve_peer( fd_http_resolver_t *   resolver,
   deadline_list_ele_push_tail( resolver->invalid, peer, resolver->pool );
 }
 
+/* redirect_peer resolves the peer again on another port.  Only one
+   redirect is followed. */
+
+static inline void
+redirect_peer( fd_http_resolver_t *   resolver,
+               fd_sspeer_selector_t * selector,
+               fd_ssresolve_peer_t *  peer,
+               ushort                 port,
+               long                   now ) {
+  if( FD_UNLIKELY( peer->addr.port!=peer->key.url.resolved_addr.port ) ) {
+    unresolve_peer( resolver, selector, peer, now );
+    return;
+  }
+  peer->addr.port = fd_ushort_bswap( port );
+  remove_peer( resolver, peer->fd.idx );
+  deadline_list_ele_remove( resolver->resolving, peer, resolver->pool );
+  peer->state = PEER_STATE_UNRESOLVED;
+  deadline_list_ele_push_tail( resolver->unresolved, peer, resolver->pool );
+}
+
 /* Only wait for writability while there is something to send,
    otherwise a connected socket is always ready and the tile spins.  A
    finished resolve leaves the set entirely (events==0) since the server
@@ -475,6 +495,9 @@ poll_resolve( fd_http_resolver_t *   resolver,
       return -1;
     } else if( FD_UNLIKELY( res==FD_SSRESOLVE_ADVANCE_AGAIN ) ) {
       update_events( resolver, pfd, ssresolve );
+      return -1;
+    } else if( FD_UNLIKELY( res==FD_SSRESOLVE_ADVANCE_REDIRECT ) ) {
+      redirect_peer( resolver, selector, peer, resolve_result.redirect_port, now );
       return -1;
     } else if( FD_UNLIKELY( res==FD_SSRESOLVE_ADVANCE_ABSENT ) ) {
       /* Nothing to record here, the peer's incr_slot is already FD_SSPEER_SLOT_UNKNOWN. */
@@ -545,7 +568,7 @@ poll_advance( fd_http_resolver_t *   resolver,
       remove_peer( resolver, peer->fd.idx );
 
       int has_incr = peer->incr_slot!=FD_SSPEER_SLOT_UNKNOWN && peer->incr_base_slot==peer->full_slot;
-      resolver->on_resolve_cb( resolver->cb_arg, &peer->key, peer->addr, peer->full_slot,
+      resolver->on_resolve_cb( resolver->cb_arg, &peer->key, peer->key.url.resolved_addr, peer->full_slot,
                                has_incr ? peer->incr_slot : FD_SSPEER_SLOT_UNKNOWN, peer->full_hash,
                                has_incr ? peer->incr_hash : NULL );
     }
@@ -612,6 +635,7 @@ fd_http_resolver_advance( fd_http_resolver_t *   resolver,
 
     deadline_list_ele_pop_head( resolver->invalid, resolver->pool );
 
+    peer->addr           = peer->key.url.resolved_addr;
     peer->state          = PEER_STATE_UNRESOLVED;
     peer->deadline_nanos = 0L;
     deadline_list_ele_push_tail( resolver->unresolved, peer, resolver->pool );

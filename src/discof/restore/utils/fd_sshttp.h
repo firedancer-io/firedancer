@@ -42,6 +42,19 @@ fd_sshttp_resolved_slot( fd_sshttp_t const * http );
 uchar const *
 fd_sshttp_resolved_hash( fd_sshttp_t const * http );
 
+/* fd_sshttp_parse_redirect_url parses an absolute redirect URL, which
+   must keep the scheme and host of the original request (hostname may
+   be NULL) but may change the port.  Returns the path and sets *len to
+   its length and *port to the host order port, or NULL if rejected. */
+
+char const *
+fd_sshttp_parse_redirect_url( char const *  hostname,
+                              fd_ip4_port_t addr,
+                              int           is_https,
+                              char const *  url,
+                              ulong *       len,
+                              ushort *      port );
+
 /* fd_sshttp_init initializes an sshttp connection to the given server.
    addr is the resolved IP address and port.  hostname is a
    null-terminated string used for the Host header and TLS SNI.  The
