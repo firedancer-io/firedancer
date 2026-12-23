@@ -140,6 +140,7 @@ test_absolute_redirect( void ) {
   static struct { int res; char const * url; } const cases[] = {
     { FD_SSRESOLVE_ADVANCE_REDIRECT, "http://localhost:8902/snapshot.tar.bz2" },
     { FD_SSRESOLVE_ADVANCE_RESULT,   "http://localhost:8902/snapshot-100-9NUeyNtZH1uoYsivVTvCHrWeqcMHvxrBCvvwHcwQG1L4.tar.zst" },
+    { FD_SSRESOLVE_ADVANCE_ERROR,    "http://localhost:8902/not-a-snapshot" },
     { FD_SSRESOLVE_ADVANCE_ERROR,    "http://1.2.3.4:8902/snapshot.tar.bz2" },
     { FD_SSRESOLVE_ADVANCE_ERROR,    "https://localhost:8902/snapshot.tar.bz2" },
   };
