@@ -348,6 +348,43 @@ check_pool_loss( void ) {
   FD_TEST( snap_pool_select( ctx )==0U );
   FD_TEST( !unlinkat( dfd, "hl1", 0 ) );
   FD_TEST( snap_pool_select( ctx )==1U );
+
+  /* A link added between selection and recycle must not rename or
+     truncate the file on failure cleanup. */
+  fd_frag_meta_t meta2[4] = {0};
+  fd_frag_meta_t * mcache2 = meta2;
+  ulong depth2 = 4UL, seq2 = 0UL, credits2 = 4UL, min_credits2 = 4UL;
+  fd_stem_context_t stem2[1] = {{
+    .mcaches = &mcache2, .seqs = &seq2, .depths = &depth2,
+    .cr_avail = &credits2, .min_cr_avail = &min_credits2,
+    .cr_decrement_amount = 1UL, .out_reliable = &reliable
+  }};
+  ctx->incremental = 1;
+  ctx->snap_idx    = 2U;
+  ctx->snap_fd     = FD_SNAP_FD( 2U );
+  FD_TEST( !linkat( dfd, names[2], dfd, "hl2_race", 0 ) );
+  FD_TEST( !snap_pool_recycle( ctx, stem2 ) );
+  FD_TEST( ctx->error==FD_BACKUP_ERR_WRITE_FAILED );
+  FD_TEST( seq2==1UL && meta2[0].sig==FD_SNAPMK_MSG_DELETED );
+  FD_TEST( ctx->pool[2].full_slot==40UL && ctx->pool[2].incr_slot==42UL && !strcmp( ctx->pool[2].name, names[2] ) );
+  FD_TEST( snapmk_discard( ctx ) && ctx->snap_fd==-1 );
+  snapmk_report_file( ctx, stem2, 2U );
+  FD_TEST( seq2==2UL && meta2[1].sig==FD_SNAPMK_MSG_FOUND );
+  FD_TEST( lseek( FD_SNAP_FD( 2U ), 0L, SEEK_END )==1L );
+  FD_TEST( !unlinkat( dfd, "hl2_race", 0 ) );
+  ctx->error = FD_BACKUP_SUCCESS;
+
+  ctx->incremental = 0;
+  ctx->snap_idx    = 1U;
+  ctx->snap_fd     = FD_SNAP_FD( 1U );
+  FD_TEST( !linkat( dfd, names[1], dfd, "hl1_race", 0 ) );
+  FD_TEST( !snap_pool_recycle( ctx, stem2 ) );
+  FD_TEST( ctx->error==FD_BACKUP_ERR_WRITE_FAILED );
+  FD_TEST( snapmk_discard( ctx ) && ctx->snap_fd==-1 );
+  FD_TEST( lseek( FD_SNAP_FD( 1U ), 0L, SEEK_END )==1L );
+  FD_TEST( !unlinkat( dfd, "hl1_race", 0 ) );
+  ctx->error       = FD_BACKUP_SUCCESS;
+  ctx->snap_idx    = UINT_MAX;
   ctx->incremental = 1;
   fd_cstr_ncpy( ctx->final_name, "incremental-snapshot-40-45-11111111111111111111111111111111.tar.zst", sizeof(ctx->final_name) );
 

@@ -915,13 +915,30 @@ snapmk_done_rename( fd_snapmk_t * ctx ) {
   ctx->state = SNAPMK_STATE_DONE;
 }
 
+static int
+snap_pool_unshared( fd_snapmk_t const * ctx,
+                    uint                idx,
+                    int                 fd ) {
+  struct stat st;
+  if( FD_UNLIKELY( syscall( SYS_fstat, fd, &st ) ) ) {
+    FD_LOG_WARNING(( "fstat(%s/%s) failed (%i-%s)", ctx->snap_dir, ctx->pool[ idx ].name, errno, fd_io_strerror( errno ) ));
+    return 0;
+  }
+  if( FD_UNLIKELY( st.st_nlink>1UL ) ) {
+    FD_LOG_WARNING(( "snapshot file %s/%s has %lu hard links, skipping reuse", ctx->snap_dir, ctx->pool[ idx ].name, (ulong)st.st_nlink ));
+    return 0;
+  }
+  return 1;
+}
+
 /* Only truncate a partial file.  Return whether the file is still
    available to report. */
 
 static int
 snapmk_discard( fd_snapmk_t * ctx ) {
   int present = snapmk_check_active( ctx );
-  if( present && ctx->pool[ ctx->snap_idx ].full_slot==ULONG_MAX ) {
+  if( present && ctx->pool[ ctx->snap_idx ].full_slot==ULONG_MAX &&
+      snap_pool_unshared( ctx, ctx->snap_idx, ctx->snap_fd ) ) {
     if( FD_UNLIKELY( ftruncate( ctx->snap_fd, 0L ) ) ) {
       snapmk_file_error( ctx, "ftruncate", errno );
     } else {
@@ -1728,15 +1745,7 @@ snap_pool_path_free( fd_snapmk_t const * ctx,
 static int
 snap_pool_can_recycle( fd_snapmk_t const * ctx,
                        uint                idx ) {
-  struct stat st;
-  if( FD_UNLIKELY( syscall( SYS_fstat, FD_SNAP_FD( idx ), &st ) ) ) {
-    FD_LOG_WARNING(( "fstat(%s/%s) failed (%i-%s)", ctx->snap_dir, ctx->pool[ idx ].name, errno, fd_io_strerror( errno ) ));
-    return 0;
-  }
-  if( FD_UNLIKELY( st.st_nlink>1UL ) ) {
-    FD_LOG_WARNING(( "snapshot file %s/%s has %lu hard links, skipping reuse", ctx->snap_dir, ctx->pool[ idx ].name, (ulong)st.st_nlink ));
-    return 0;
-  }
+  if( FD_UNLIKELY( !snap_pool_unshared( ctx, idx, FD_SNAP_FD( idx ) ) ) ) return 0;
   if( ctx->pool[ idx ].full_slot==ULONG_MAX ) return 1;
   char partial[ FD_SNAP_NAME_MAX ];
   return snap_pool_path_free( ctx, fd_snap_pool_partial_name( partial, idx ) );
@@ -1778,7 +1787,14 @@ static int
 snap_pool_recycle( fd_snapmk_t *       ctx,
                    fd_stem_context_t * stem ) {
   fd_backup_inode_t * inode = &ctx->pool[ ctx->snap_idx ];
-  if( inode->full_slot==ULONG_MAX ) return snapmk_check_active( ctx );
+  if( inode->full_slot==ULONG_MAX ) {
+    if( FD_UNLIKELY( !snapmk_check_active( ctx ) ) ) return 0;
+    if( FD_UNLIKELY( !snap_pool_unshared( ctx, ctx->snap_idx, ctx->snap_fd ) ) ) {
+      ctx->error = FD_BACKUP_ERR_WRITE_FAILED;
+      return 0;
+    }
+    return 1;
+  }
 
   /* Ask consumers to unlock before waiting for the file. */
   snapmk_report_deleted( ctx, stem, ctx->snap_idx );
@@ -1790,6 +1806,10 @@ snap_pool_recycle( fd_snapmk_t *       ctx,
   if( FD_UNLIKELY( fcntl( ctx->snap_fd, F_SETLKW, &lock ) ) ) {
     FD_LOG_ERR(( "fcntl(F_SETLKW, %s) failed: %i-%s",
                  inode->name, errno, fd_io_strerror( errno ) ));
+  }
+  if( FD_UNLIKELY( !snap_pool_unshared( ctx, ctx->snap_idx, ctx->snap_fd ) ) ) {
+    ctx->error = FD_BACKUP_ERR_WRITE_FAILED;
+    return 0;
   }
 
   FD_LOG_INFO(( "evicting old snapshot file: %s", inode->name ));
