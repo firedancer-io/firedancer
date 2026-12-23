@@ -289,6 +289,7 @@ fd_event_block_completed_fill_max( fd_event_block_completed_t * msg ) {
     msg->exec_task_timing[ k ].nested_cnt = (uchar)n;
     rem -= n;
   }
+  msg->block_engine_result = INT_MAX;
 }
 
 static void

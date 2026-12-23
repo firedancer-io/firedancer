@@ -478,6 +478,7 @@ fd_event_block_completed_serialize( fd_circq_t *                       circq,
     ok &= !!fd_pb_submsg_close( encoder );
   }
   FD_TEST( exec_task_timing_nested_off==exec_task_timing_nested_cnt );
+  if( msg->block_engine_result ) ok &= !!fd_pb_push_int32 ( encoder, 80U, msg->block_engine_result );
   ok &= !!fd_pb_submsg_close( encoder );
   ok &= !!fd_pb_submsg_close( encoder );
   FD_TEST( ok );

@@ -374,6 +374,9 @@ typedef struct {
     ulong const * engine_active_fseq;
     /* 1 if the builder controls scheduling */
     int           sched_enabled;
+    /* Final outcome for the current leader slot
+       (FD_METRICS_ENUM_PACK_BLOCK_ENGINE_SLOT_RESULT_V_*_IDX). */
+    uchar         slot_result;
     /* Deadline to receive the first block engine txn; falls back to
        normal packing if missed.  LONG_MAX once disarmed. */
     long          midpoint_tick;
@@ -396,8 +399,10 @@ typedef struct {
 
   ulong      auction_started;
   ulong      auction_cancelled;
-  ulong      auction_ended    [ FD_METRICS_ENUM_PACK_AUCTION_END_REASON_CNT   ];
-  fd_histf_t auction_duration [ 1 ];
+  ulong      auction_ended               [ FD_METRICS_ENUM_PACK_AUCTION_END_REASON_CNT        ];
+  ulong      block_engine_slot_attempted [ FD_METRICS_ENUM_PACK_BLOCK_ENGINE_SLOT_RESULT_CNT ];
+  fd_histf_t auction_duration             [ 1 ];
+  fd_histf_t block_engine_first_txn_delay [ 1 ];
 
   struct {
     uint metric_state;
@@ -420,6 +425,7 @@ typedef struct {
     ulong txn_received;
     ulong min_blockhash_height;
     uint  flags;
+    uchar drop_reason; /* 0 = partial bundle, 1 = block engine filter */
     fd_txn_e_t * _txn[ FD_PACK_MAX_TXN_PER_BUNDLE ];
     fd_txn_e_t * const * bundle; /* points to _txn when non-NULL */
   } current_bundle[1];
@@ -495,7 +501,8 @@ static inline void
 cancel_partial_bundle( fd_pack_ctx_t * ctx ) {
   FD_MCNT_INC( PACK, TXN_DROPPED_PARTIAL_BUNDLE, ctx->current_bundle->txn_received );
   fd_pack_insert_bundle_cancel( ctx->pack, ctx->current_bundle->bundle, ctx->current_bundle->txn_cnt );
-  ctx->current_bundle->bundle = NULL;
+  ctx->current_bundle->bundle      = NULL;
+  ctx->current_bundle->drop_reason = 0;
 }
 
 static inline void
@@ -504,22 +511,31 @@ begin_bundle( fd_pack_ctx_t *    ctx,
   if( FD_UNLIKELY( ctx->current_bundle->bundle ) ) cancel_partial_bundle( ctx );
   /* Record bundle_id with bundle==NULL so remaining transactions in a
      rejected bundle are skipped without re-entering begin_bundle. */
-  ctx->current_bundle->id = txnm->block_engine.bundle_id;
+  ctx->current_bundle->id          = txnm->block_engine.bundle_id;
+  ctx->current_bundle->drop_reason = 0;
 
   int is_engine = !!txnm->block_engine.is_engine;
   /* If the transaction comes from a block engine, filter out if it
      falls outside the slot range.  If we get a regular bundle while
      the block builder is enabled, drop it. */
   if( is_engine ) {
-    if( FD_UNLIKELY( ctx->leader_slot==ULONG_MAX                  ) ) return;
-    if( FD_UNLIKELY( ctx->leader_slot<txnm->block_engine.min_slot ) ) return;
-    if( FD_UNLIKELY( ctx->leader_slot>txnm->block_engine.max_slot ) ) return;
+    if( FD_UNLIKELY( ctx->leader_slot==ULONG_MAX ) ) {
+      FD_MCNT_INC( PACK, BLOCK_ENGINE_BUNDLE_DROPPED_NOT_LEADER, 1UL );
+      ctx->current_bundle->drop_reason = 1;
+      return;
+    }
+    if( FD_UNLIKELY( ctx->leader_slot<txnm->block_engine.min_slot ||
+                     ctx->leader_slot>txnm->block_engine.max_slot ) ) {
+      FD_MCNT_INC( PACK, BLOCK_ENGINE_BUNDLE_DROPPED_OUT_OF_SLOT_RANGE, 1UL );
+      ctx->current_bundle->drop_reason = 1;
+      return;
+    }
   } else if( ctx->builder->sched_enabled ) {
+    ctx->current_bundle->drop_reason = 1;
     return;
   }
 
   if( FD_UNLIKELY( txnm->block_engine.bundle_txn_cnt==0UL ) ) {
-    FD_MCNT_INC( PACK, TXN_DROPPED_PARTIAL_BUNDLE, 1UL );
     ctx->current_bundle->id = 0UL;
     return;
   }
@@ -611,9 +627,15 @@ static inline void
 get_done_packing( fd_pack_ctx_t * ctx, fd_done_packing_t * done_packing, int reason ) {
   fd_pack_metrics_write( ctx->pack );
 
+  FD_STATIC_ASSERT( FD_METRICS_ENUM_PACK_BLOCK_ENGINE_SLOT_RESULT_V_COMPLETED_IDX   +1==FD_PACK_BLOCK_ENGINE_RESULT_COMPLETED    &&
+                    FD_METRICS_ENUM_PACK_BLOCK_ENGINE_SLOT_RESULT_V_DISCONNECTED_IDX+1==FD_PACK_BLOCK_ENGINE_RESULT_DISCONNECTED &&
+                    FD_METRICS_ENUM_PACK_BLOCK_ENGINE_SLOT_RESULT_V_MIDPOINT_IDX    +1==FD_PACK_BLOCK_ENGINE_RESULT_MIDPOINT     &&
+                    FD_METRICS_ENUM_PACK_BLOCK_ENGINE_SLOT_RESULT_V_CRANK_FAILED_IDX+1==FD_PACK_BLOCK_ENGINE_RESULT_CRANK_FAILED,
+                    pack_block_engine_result_enum );
   done_packing->microblocks_in_slot = ctx->slot_microblock_cnt;
   done_packing->end_slot_reason     = reason;
   done_packing->max_data_shreds     = ctx->limits.slot_max_data_shreds;
+  done_packing->block_engine_result = ctx->builder->engine_active_fseq ? (int)ctx->builder->slot_result+1 : FD_PACK_BLOCK_ENGINE_RESULT_NONE;
   done_packing->bank_seq            = ctx->leader_bank_seq;
   fd_pack_get_block_limits( ctx->pack, done_packing->limits_usage, done_packing->limits );
 
@@ -659,8 +681,10 @@ metrics_write( fd_pack_ctx_t * ctx ) {
   FD_MHIST_COPY( PACK, MICROBLOCK_COMPLETE_DURATION_NANOS,   ctx->complete_duration );
   FD_MCNT_SET      ( PACK, AUCTION_STARTED,        ctx->auction_started   );
   FD_MCNT_SET      ( PACK, AUCTION_CANCELLED,      ctx->auction_cancelled );
-  FD_MCNT_ENUM_COPY( PACK, AUCTION_ENDED,          ctx->auction_ended     );
-  FD_MHIST_COPY    ( PACK, AUCTION_DURATION_NANOS, ctx->auction_duration  );
+  FD_MCNT_ENUM_COPY( PACK, AUCTION_ENDED,               ctx->auction_ended               );
+  FD_MCNT_ENUM_COPY( PACK, BLOCK_ENGINE_SLOT_ATTEMPTED, ctx->block_engine_slot_attempted );
+  FD_MHIST_COPY    ( PACK, AUCTION_DURATION_NANOS,           ctx->auction_duration             );
+  FD_MHIST_COPY    ( PACK, BLOCK_ENGINE_FIRST_TXN_DELAY_NANOS, ctx->block_engine_first_txn_delay );
 
   fd_pack_metrics_write( ctx->pack );
 }
@@ -728,6 +752,8 @@ end_slot( fd_pack_ctx_t *     ctx,
   log_end_block_metrics( ctx, now, reason_str, done_packing->limits_usage->block_cost ); /* reads gauges fd_pack_end_block resets */
   fd_pack_end_block( ctx->pack );
   fd_pack_get_top_writers( ctx->pack, done_packing->limits_usage->top_writers ); /* needs to be called after fd_pack_end_block */
+
+  if( FD_UNLIKELY( ctx->builder->engine_active_fseq ) ) ctx->block_engine_slot_attempted[ ctx->builder->slot_result ]++;
 
   metrics_write( ctx ); /* final for the slot before poh ends it */
   fd_stem_publish( stem, ctx->poh_out.out_idx, fd_disco_execle_sig( ctx->leader_slot, ctx->pack_idx ), ctx->poh_out.chunk, sizeof(fd_done_packing_t), 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
@@ -829,6 +855,8 @@ after_credit( fd_pack_ctx_t *     ctx,
     int disconnected = !fd_fseq_query( ctx->builder->engine_active_fseq );
     if( FD_UNLIKELY( disconnected || now>=ctx->builder->midpoint_tick ) ) {
       ctx->builder->sched_enabled = 0;
+      ctx->builder->slot_result   = disconnected ? FD_METRICS_ENUM_PACK_BLOCK_ENGINE_SLOT_RESULT_V_DISCONNECTED_IDX
+                                                 : FD_METRICS_ENUM_PACK_BLOCK_ENGINE_SLOT_RESULT_V_MIDPOINT_IDX;
       FD_LOG_WARNING(( "block engine fallback for slot %lu (%s)", ctx->leader_slot, disconnected ? "disconnected" : "midpoint" ));
     }
   }
@@ -1053,7 +1081,10 @@ after_credit( fd_pack_ctx_t *     ctx,
         ctx->insert_result[ retval + FD_PACK_INSERT_RETVAL_OFF ]++;
         if( FD_UNLIKELY( retval<0 ) ) {
           fd_pack_set_initializer_bundles_ready( ctx->pack, 0 );
-          ctx->builder->sched_enabled = 0;
+          if( ctx->builder->sched_enabled ) {
+            ctx->builder->sched_enabled = 0;
+            ctx->builder->slot_result   = FD_METRICS_ENUM_PACK_BLOCK_ENGINE_SLOT_RESULT_V_CRANK_FAILED_IDX;
+          }
           ctx->crank->metrics[ 3 ]++; /* BUNDLE_CRANK_ATTEMPTED_INSERTION_FAILED */
           FD_LOG_WARNING(( "inserting initializer bundle returned %i", retval ));
         } else {
@@ -1080,7 +1111,10 @@ after_credit( fd_pack_ctx_t *     ctx,
       } else {
         /* Already logged a warning in this case */
         fd_pack_set_initializer_bundles_ready( ctx->pack, 0 );
-        ctx->builder->sched_enabled = 0;
+        if( ctx->builder->sched_enabled ) {
+          ctx->builder->sched_enabled = 0;
+          ctx->builder->slot_result   = FD_METRICS_ENUM_PACK_BLOCK_ENGINE_SLOT_RESULT_V_CRANK_FAILED_IDX;
+        }
         fd_pack_insert_bundle_cancel( ctx->pack, bundle, 1UL );
         ctx->crank->metrics[ 2 ]++; /* BUNDLE_CRANK_ATTEMPTED_CREATION_FAILED */
       }
@@ -1324,7 +1358,11 @@ during_frag( fd_pack_ctx_t * ctx,
     if( FD_UNLIKELY( bundle_id ) ) {
       ctx->is_bundle = 1;
       if( FD_LIKELY( bundle_id!=ctx->current_bundle->id ) ) begin_bundle( ctx, txnm );
-      if( FD_UNLIKELY( !ctx->current_bundle->bundle     ) ) return; /* tail of a rejected or cancelled bundle */
+      if( FD_UNLIKELY( !ctx->current_bundle->bundle ) ) {
+        if( ctx->current_bundle->drop_reason ) FD_MCNT_INC( PACK, TXN_DROPPED_BLOCK_ENGINE,   1UL );
+        else                                   FD_MCNT_INC( PACK, TXN_DROPPED_PARTIAL_BUNDLE, 1UL );
+        return; /* rejected or cancelled bundle */
+      }
       ctx->cur_spot = ctx->current_bundle->bundle[ ctx->current_bundle->txn_received ];
       int is_nonce = fd_disco_tpu_is_durable_nonce( txn, fd_txn_m_payload( txnm ) );
       /* If it's a nonce transaction, we don't want to include the slot
@@ -1498,12 +1536,18 @@ begin_slot( fd_pack_ctx_t * ctx,
 
   /* Block builder is active, stop local packing and drop any queued or
      partial bundles that we have. */
-  if( FD_UNLIKELY( !resume && ctx->builder->engine_active_fseq && fd_fseq_query( ctx->builder->engine_active_fseq ) &&
-                   now_ticks<ctx->builder->midpoint_tick ) ) {
-    ctx->builder->sched_enabled = 1;
-    if( FD_UNLIKELY( ctx->current_bundle->bundle ) ) cancel_partial_bundle( ctx );
-    ulong deleted = fd_pack_delete_bundles( ctx->pack );
-    FD_MCNT_INC( PACK, TXN_EVICTED, deleted );
+  if( FD_UNLIKELY( !resume && ctx->builder->engine_active_fseq ) ) {
+    if( FD_UNLIKELY( !fd_fseq_query( ctx->builder->engine_active_fseq ) ) ) {
+      ctx->builder->slot_result = FD_METRICS_ENUM_PACK_BLOCK_ENGINE_SLOT_RESULT_V_DISCONNECTED_IDX;
+    } else if( FD_UNLIKELY( now_ticks>=ctx->builder->midpoint_tick ) ) {
+      ctx->builder->slot_result = FD_METRICS_ENUM_PACK_BLOCK_ENGINE_SLOT_RESULT_V_MIDPOINT_IDX;
+    } else {
+      ctx->builder->sched_enabled = 1;
+      ctx->builder->slot_result   = FD_METRICS_ENUM_PACK_BLOCK_ENGINE_SLOT_RESULT_V_COMPLETED_IDX;
+      if( FD_UNLIKELY( ctx->current_bundle->bundle ) ) cancel_partial_bundle( ctx );
+      ulong deleted = fd_pack_delete_bundles( ctx->pack );
+      FD_MCNT_INC( PACK, TXN_EVICTED, deleted );
+    }
   }
   ctx->skip_cnt                      = 0L;
   ctx->leader_state_next_tick        = now_ticks;
@@ -1597,7 +1641,10 @@ after_frag( fd_pack_ctx_t *     ctx,
     fd_pack_rebate_cus( ctx->pack, ctx->rebate->rebate );
     if( FD_UNLIKELY( ctx->rebate->rebate->ib_result<0 ) ) {
       FD_LOG_WARNING(( "initializer bundle failed in leader slot %lu; no bundles until the slot ends", ctx->leader_slot ));
-      ctx->builder->sched_enabled = 0;
+      if( ctx->builder->sched_enabled ) {
+        ctx->builder->sched_enabled = 0;
+        ctx->builder->slot_result   = FD_METRICS_ENUM_PACK_BLOCK_ENGINE_SLOT_RESULT_V_CRANK_FAILED_IDX;
+      }
     }
     ctx->pending_rebate_sz = 0UL;
     fd_pack_pacing_update_consumed_cus( ctx->pacer, fd_pack_current_block_cost( ctx->pack ), now );
@@ -1613,8 +1660,10 @@ after_frag( fd_pack_ctx_t *     ctx,
         int result = fd_pack_insert_bundle_fini( ctx->pack, ctx->current_bundle->bundle, ctx->current_bundle->txn_cnt, ctx->current_bundle->min_blockhash_height, ctx->current_bundle->flags, ctx->blk_engine_cfg, &deleted );
         insert_duration       += fd_tickcount();
         /* Disarm midpoint timer if we get a valid engine txn in time */
-        if( FD_UNLIKELY( (ctx->current_bundle->flags & FD_TXN_P_FLAGS_BLOCK_ENGINE) && result>=0 && now<ctx->builder->midpoint_tick ) ) {
+        if( FD_UNLIKELY( (ctx->current_bundle->flags & FD_TXN_P_FLAGS_BLOCK_ENGINE) && result>=0 &&
+                         ctx->builder->midpoint_tick!=LONG_MAX && now<ctx->builder->midpoint_tick ) ) {
           ctx->builder->midpoint_tick = LONG_MAX;
+          fd_histf_sample( ctx->block_engine_first_txn_delay, (ulong)fd_long_max( now-ctx->leader_slot_start_tick, 0L ) );
         }
         long burst             = fd_long_max( now+ctx->auction_bundle_end_gap_tick, ctx->auction_last_attempt_tick+ctx->auction_spacing_tick );
         long fallback          = ctx->auction_last_attempt_tick+ctx->auction_interval_tick;
@@ -1907,8 +1956,10 @@ unprivileged_init( fd_topo_t const *      topo,
   fd_histf_join( fd_metrics_histf_new_ns( ctx->complete_duration, FD_MHIST_EDGES_NS( PACK, MICROBLOCK_COMPLETE_DURATION_NANOS ) ) );
   ctx->auction_started   = 0UL;
   ctx->auction_cancelled = 0UL;
-  memset( ctx->auction_ended,   0, sizeof(ctx->auction_ended)   );
-  fd_histf_join( fd_metrics_histf_new_ns( ctx->auction_duration,  FD_MHIST_EDGES_NS( PACK, AUCTION_DURATION_NANOS ) ) );
+  memset( ctx->auction_ended,               0, sizeof(ctx->auction_ended)               );
+  memset( ctx->block_engine_slot_attempted, 0, sizeof(ctx->block_engine_slot_attempted) );
+  fd_histf_join( fd_metrics_histf_new_ns( ctx->auction_duration,             FD_MHIST_EDGES_NS( PACK, AUCTION_DURATION_NANOS             ) ) );
+  fd_histf_join( fd_metrics_histf_new_ns( ctx->block_engine_first_txn_delay, FD_MHIST_EDGES_NS( PACK, BLOCK_ENGINE_FIRST_TXN_DELAY_NANOS ) ) );
   ctx->metric_state = 0;
   ctx->metric_state_begin = fd_tickcount();
   memset( ctx->metric_timing,             '\0', 16*sizeof(long)                        );

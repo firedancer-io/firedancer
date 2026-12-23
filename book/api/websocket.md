@@ -2130,8 +2130,9 @@ tier, after which it is reclaimed.
 Block engines are providers of additional transactions to the validator,
 which are configurable by the operator. The validator may not be
 configured to use any block engines, in which case no update will be
-provided. For now, at most one block engine can be configured, and the
-name and url will not change during the lifetime of the validator.
+provided. If both a block engine (Harmonic or BAM) and a Jito bundle
+server are configured, updates report the primary block engine; its url
+and ip may change if BAM fails over to another node.
 
 #### `block_engine.update`
 | frequency       | type          | example |
@@ -4740,13 +4741,16 @@ explicitly mentioned, skipped slots are not included.
 
 The source tpu for a transaction can be one of the following
 
-| TPU    | Description |
-|--------|-------------|
-| quic   | the primary ingress tpu for user transactions.  Utilizes the quic protocol to receive packets |
-| udp    | ingress transactions received as simple UDP packets |
-| gossip | Tower-only vote transactions received from the gossip network; this value is not emitted under Alpenglow |
-| bundle | bundle transactions received by the bundle tile from a block builder.  Utilizes a grpc connection to receive packets |
-| send   | Tower-only vote transactions produced by this validator and received from the send tile; this value is not emitted under Alpenglow |
+| TPU          | Description |
+|--------------|-------------|
+| quic         | the primary ingress tpu for user transactions.  Utilizes the quic protocol to receive packets |
+| udp          | ingress transactions received as simple UDP packets |
+| gossip       | Tower-only vote transactions received from the gossip network; this value is not emitted under Alpenglow |
+| bundle       | bundle transactions received by the bundle tile from a block builder.  Utilizes a grpc connection to receive packets |
+| send         | Tower-only vote transactions produced by this validator and received from the send tile; this value is not emitted under Alpenglow |
+| harmonic     | ordered block transactions received by the bundle tile from a Harmonic block engine |
+| harmonic_tpu | transactions received by the bundle tile from a Harmonic relayer TPU |
+| bam          | transactions received by the bundle tile from a BAM block engine |
 
 These are the possible error codes that might be included in `txn_error_code` and their meanings.
 

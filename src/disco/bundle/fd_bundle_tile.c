@@ -232,6 +232,7 @@ fd_bundle_tile_step( fd_bundle_tile_t * ctx,
 static inline void
 metrics_write( fd_bundle_tile_t * ctx ) {
   FD_MCNT_SET  ( BUNDLE, TXN_RX,                    ctx->metrics.txn_received_cnt              );
+  FD_MCNT_ENUM_COPY( BUNDLE, TXN_RX_BY_SOURCE,      ctx->metrics.txn_received_by_source        );
   FD_MCNT_SET  ( BUNDLE, BUNDLE_RX,                 ctx->metrics.bundle_received_cnt           );
   FD_MCNT_SET  ( BUNDLE, STANDALONE_TXN_RX,         ctx->metrics.packet_received_cnt           );
   FD_MCNT_SET  ( BUNDLE, PROTOBUF_RX_BYTES,         ctx->metrics.proto_received_bytes          );

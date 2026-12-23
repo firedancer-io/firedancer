@@ -9,6 +9,13 @@ static void *        pack_mem;
 static uchar         resolv_dcache[ 65536 ] __attribute__((aligned(FD_CHUNK_ALIGN)));
 static ulong         active_fseq[ FD_FSEQ_FOOTPRINT/sizeof(ulong) ] __attribute__((aligned(FD_FSEQ_ALIGN)));
 
+static ulong
+test_histf_cnt_tot( fd_histf_t const * hist ) {
+  ulong tot = 0UL;
+  for( ulong b=0UL; b<FD_HISTF_BUCKET_CNT; b++ ) tot += fd_histf_cnt( hist, b );
+  return tot;
+}
+
 static void
 test_pack_tile_init( fd_pack_ctx_t * ctx ) {
   memset( ctx, 0, sizeof(*ctx) );
@@ -34,7 +41,8 @@ test_pack_tile_init( fd_pack_ctx_t * ctx ) {
   ctx->limits.slot_max_cost                     = lim->max_cost_per_block;
   ctx->limits.slot_max_write_cost_per_acct      = lim->max_write_cost_per_acct;
   ctx->limits.slot_max_allocated_data_per_block = lim->max_allocated_data_per_block;
-  fd_histf_join( fd_metrics_histf_new_ns( ctx->insert_duration, FD_MHIST_EDGES_NS( PACK, TXN_INSERT_DURATION_NANOS ) ) );
+  fd_histf_join( fd_metrics_histf_new_ns( ctx->insert_duration,              FD_MHIST_EDGES_NS( PACK, TXN_INSERT_DURATION_NANOS          ) ) );
+  fd_histf_join( fd_metrics_histf_new_ns( ctx->block_engine_first_txn_delay, FD_MHIST_EDGES_NS( PACK, BLOCK_ENGINE_FIRST_TXN_DELAY_NANOS ) ) );
   fd_clock_tile_init( ctx->clock );
   ctx->in_kind[ 0 ] = IN_KIND_RESOLV;
   ctx->in[ 0 ].mem    = (fd_wksp_t *)resolv_dcache;
@@ -240,22 +248,59 @@ test_leader_state( void ) {
   FD_TEST( meta[1].sig==FD_PACK_MSG_DONE_DRAINING );
 
   /* A parent switch must not rearm a cancelled midpoint timeout. */
+  FD_TEST( FD_MCNT_GET( PACK, BLOCK_ENGINE_SLOT_ATTEMPTED_MIDPOINT )==1UL );
   FD_TEST( ctx->builder->midpoint_tick!=LONG_MAX );
+  FD_TEST( test_histf_cnt_tot( ctx->block_engine_first_txn_delay )==0UL );
   ctx->in_kind[ 0 ] = IN_KIND_RESOLV;
   inject_bundle_txn( ctx, 3UL, 1UL, 101UL, 101UL, 1U, 3U );
   FD_TEST( ctx->builder->midpoint_tick==LONG_MAX );
+  FD_TEST( test_histf_cnt_tot( ctx->block_engine_first_txn_delay )==1UL );
   begin_slot( ctx, fd_tickcount(), 1 );
   FD_TEST( ctx->builder->sched_enabled && ctx->builder->midpoint_tick==LONG_MAX );
+  inject_bundle_txn( ctx, 5UL, 1UL, 101UL, 101UL, 1U, 5U );
+  FD_TEST( test_histf_cnt_tot( ctx->block_engine_first_txn_delay )==1UL );
 
-  /* Keep Jito if the engine disconnects before the next slot. */
+  /* Slot 101 ends cleanly on the block engine -> Completed. */
   end_slot( ctx, &stem, fd_tickcount(), FD_PACK_END_SLOT_REASON_TIME, "time" );
   FD_TEST( !ctx->builder->sched_enabled );
+  FD_TEST( poh.done.block_engine_result==FD_PACK_BLOCK_ENGINE_RESULT_COMPLETED );
+  FD_TEST( FD_MCNT_GET( PACK, BLOCK_ENGINE_SLOT_ATTEMPTED_COMPLETED )==1UL );
+
+  /* Keep Jito if the engine disconnects before the next slot -> Disconnected. */
   inject_bundle_txn( ctx, 4UL, 1UL, 0UL, 0UL, 1U, 4U );
   fd_fseq_update( (ulong *)ctx->builder->engine_active_fseq, 0UL );
   ctx->in_kind[ 0 ] = IN_KIND_REPLAY;
   ctx->_became_leader->slot++;
   after_frag( ctx, 0UL, 0UL, REPLAY_SIG_BECAME_LEADER, sizeof(fd_became_leader_t), 0UL, 0UL, &stem );
   FD_TEST( !ctx->builder->sched_enabled && fd_pack_avail_txn_cnt( ctx->pack )==1UL );
+  stem.cr_avail[ 1 ] = 4UL;
+  min_cr             = 4UL;
+  end_slot( ctx, &stem, fd_tickcount(), FD_PACK_END_SLOT_REASON_TIME, "time" );
+  FD_TEST( poh.done.block_engine_result==FD_PACK_BLOCK_ENGINE_RESULT_DISCONNECTED );
+  FD_TEST( FD_MCNT_GET( PACK, BLOCK_ENGINE_SLOT_ATTEMPTED_DISCONNECTED )==1UL );
+
+  /* Starting a slot past its midpoint -> Midpoint. */
+  fd_fseq_update( (ulong *)ctx->builder->engine_active_fseq, 1UL );
+  ctx->_became_leader->slot++;
+  ctx->_became_leader->slot_start_ns = start_ns - 2000000000L;
+  ctx->_became_leader->slot_end_ns   = start_ns - 1000000000L;
+  after_frag( ctx, 0UL, 0UL, REPLAY_SIG_BECAME_LEADER, sizeof(fd_became_leader_t), 0UL, 0UL, &stem );
+  FD_TEST( !ctx->builder->sched_enabled );
+  end_slot( ctx, &stem, fd_tickcount(), FD_PACK_END_SLOT_REASON_TIME, "time" );
+  FD_TEST( poh.done.block_engine_result==FD_PACK_BLOCK_ENGINE_RESULT_MIDPOINT );
+  FD_TEST( FD_MCNT_GET( PACK, BLOCK_ENGINE_SLOT_ATTEMPTED_MIDPOINT )==2UL );
+
+  /* Mid-slot disconnect -> Disconnected. */
+  ctx->_became_leader->slot++;
+  ctx->_became_leader->slot_start_ns = start_ns;
+  ctx->_became_leader->slot_end_ns   = end_ns;
+  after_frag( ctx, 0UL, 0UL, REPLAY_SIG_BECAME_LEADER, sizeof(fd_became_leader_t), 0UL, 0UL, &stem );
+  FD_TEST( ctx->builder->sched_enabled );
+  fd_fseq_update( (ulong *)ctx->builder->engine_active_fseq, 0UL );
+  after_credit( ctx, &stem, &poll_in, &busy );
+  FD_TEST( !ctx->builder->sched_enabled );
+  end_slot( ctx, &stem, fd_tickcount(), FD_PACK_END_SLOT_REASON_TIME, "time" );
+  FD_TEST( FD_MCNT_GET( PACK, BLOCK_ENGINE_SLOT_ATTEMPTED_DISCONNECTED )==2UL );
 }
 
 static void
@@ -274,14 +319,27 @@ test_slot_rollover_admission( void ) {
   ctx->poh_out.mem = fd_type_pun( done );
 
   /* No block-engine work while not leader; exact targets must match. */
+  ulong not_ldr0   = FD_MCNT_GET( PACK, BLOCK_ENGINE_BUNDLE_DROPPED_NOT_LEADER );
+  ulong out_range0 = FD_MCNT_GET( PACK, BLOCK_ENGINE_BUNDLE_DROPPED_OUT_OF_SLOT_RANGE );
+  ulong be_drop0   = FD_MCNT_GET( PACK, TXN_DROPPED_BLOCK_ENGINE );
+  ulong part_drop0 = FD_MCNT_GET( PACK, TXN_DROPPED_PARTIAL_BUNDLE );
   inject_bundle_txn( ctx, 1UL, 2UL, 0UL, ULONG_MAX, 1U, 1U );
   FD_TEST( !ctx->current_bundle->bundle );
+  FD_TEST( FD_MCNT_GET( PACK, BLOCK_ENGINE_BUNDLE_DROPPED_NOT_LEADER )==not_ldr0+1UL );
+  FD_TEST( FD_MCNT_GET( PACK, TXN_DROPPED_BLOCK_ENGINE )==be_drop0+1UL );
   ctx->leader_slot            = 100UL;
   ctx->builder->sched_enabled = 1;
   inject_bundle_txn( ctx, 1UL, 2UL, 0UL, ULONG_MAX, 1U, 2U ); /* tail of rejected bundle */
   FD_TEST( !ctx->current_bundle->bundle && !fd_pack_avail_txn_cnt( ctx->pack ) );
+  FD_TEST( FD_MCNT_GET( PACK, BLOCK_ENGINE_BUNDLE_DROPPED_NOT_LEADER )==not_ldr0+1UL );
+  FD_TEST( FD_MCNT_GET( PACK, TXN_DROPPED_BLOCK_ENGINE )==be_drop0+2UL );
   inject_bundle_txn( ctx, 2UL, 1UL, 101UL, 101UL, 1U, 2U );
   FD_TEST( !fd_pack_avail_txn_cnt( ctx->pack ) && ctx->builder->midpoint_tick!=LONG_MAX );
+  FD_TEST( FD_MCNT_GET( PACK, BLOCK_ENGINE_BUNDLE_DROPPED_OUT_OF_SLOT_RANGE )==out_range0+1UL );
+  FD_TEST( FD_MCNT_GET( PACK, TXN_DROPPED_BLOCK_ENGINE )==be_drop0+3UL );
+  inject_bundle_txn( ctx, 20UL, 1UL, 0UL, 0UL, 1U, 20U ); /* regular Jito bundle while engine active */
+  FD_TEST( !fd_pack_avail_txn_cnt( ctx->pack ) );
+  FD_TEST( FD_MCNT_GET( PACK, TXN_DROPPED_BLOCK_ENGINE )==be_drop0+4UL );
   inject_bundle_txn( ctx, 3UL, 1UL, 100UL, 100UL, 1U, 3U );
   FD_TEST( fd_pack_avail_txn_cnt( ctx->pack )==1UL && ctx->builder->midpoint_tick==LONG_MAX );
 
@@ -298,12 +356,14 @@ test_slot_rollover_admission( void ) {
   end_slot( ctx, &stem, fd_tickcount(), FD_PACK_END_SLOT_REASON_TIME, "time" );
   fd_pack_set_initializer_bundles_ready( ctx->pack, 1 );
   FD_TEST( fd_pack_avail_txn_cnt( ctx->pack )==2UL && !ctx->current_bundle->bundle );
+  FD_TEST( FD_MCNT_GET( PACK, TXN_DROPPED_PARTIAL_BUNDLE )==part_drop0+1UL );
 
   /* Keep the identical block height: it is the leader slot, not a
      change in blockhash age, that expires queued and partial work. */
   ctx->leader_slot            = 101UL;
   ctx->builder->midpoint_tick = LONG_MAX-1L;
   inject_bundle_txn( ctx, 6UL, 2UL,   0UL, 103UL, 1U, 7U ); /* old tail */
+  FD_TEST( FD_MCNT_GET( PACK, TXN_DROPPED_PARTIAL_BUNDLE )==part_drop0+2UL );
   inject_bundle_txn( ctx, 7UL, 1UL, 100UL, 100UL, 1U, 8U ); /* stale exact slot */
   FD_TEST( fd_pack_avail_txn_cnt( ctx->pack )==2UL && ctx->builder->midpoint_tick!=LONG_MAX );
   expect_schedule( ctx, 1UL, 0UL, 4U, FD_TXN_P_FLAGS_BUNDLE );
@@ -327,6 +387,7 @@ test_slot_rollover_admission( void ) {
   inject_bundle_txn( ctx, 11UL, 1UL,  0UL, 103UL, 1U, 12U );
   expect_schedule( ctx, 0UL, 0UL, 0U, 0U );
   FD_TEST( ctx->builder->midpoint_tick!=LONG_MAX );
+  FD_TEST( FD_MCNT_GET( PACK, BLOCK_ENGINE_BUNDLE_DROPPED_OUT_OF_SLOT_RANGE )==out_range0+3UL );
 }
 
 static void
@@ -602,6 +663,7 @@ test_crank_failed_fallback( void ) {
   during_frag( ctx, 1UL, 0UL, 7UL, 0UL, sizeof(fd_pack_rebate_t), 0UL );
   after_frag ( ctx, 1UL, 0UL, 7UL, sizeof(fd_pack_rebate_t), 0UL, 0UL, NULL );
   FD_TEST( !ctx->builder->sched_enabled );
+  FD_TEST( ctx->builder->slot_result==FD_METRICS_ENUM_PACK_BLOCK_ENGINE_SLOT_RESULT_V_CRANK_FAILED_IDX );
   expect_schedule( ctx, 1UL, 0UL, 42U, 0U );
 
   /* Crank creation failure also falls back to local packing. */
@@ -609,12 +671,14 @@ test_crank_failed_fallback( void ) {
   ctx->leader_slot            = 303UL;
   ctx->slot_max_microblocks   = 4096UL;
   ctx->builder->sched_enabled = 1;
+  ctx->builder->slot_result   = FD_METRICS_ENUM_PACK_BLOCK_ENGINE_SLOT_RESULT_V_COMPLETED_IDX;
   ctx->crank->enabled         = 1;
   inject_bundle_txn( ctx, 43UL, 1UL, 303UL, 303UL, 1U, 43U );
   inject_bundle_txn( ctx,  0UL, 0UL,   0UL,   0UL, 0U, 44U );
   int busy = 0;
   after_credit( ctx, NULL, NULL, &busy );
   FD_TEST( ctx->crank->metrics[ 2 ]==1UL && !ctx->builder->sched_enabled );
+  FD_TEST( ctx->builder->slot_result==FD_METRICS_ENUM_PACK_BLOCK_ENGINE_SLOT_RESULT_V_CRANK_FAILED_IDX );
   expect_schedule( ctx, 1UL, 0UL, 44U, 0U );
 }
 

@@ -73,6 +73,7 @@ struct fd_poh_leader_slot_ended {
   ulong pack_data_bytes;
   ulong bundle_txn_count;
   int   pack_end_reason;
+  int   block_engine_result;
   long  pack_start_ns;
   long  pack_end_ns;
 };

@@ -675,13 +675,14 @@ fd_bundle_tile_publish_txn( fd_bundle_tile_t *          ctx,
                             void const *                txn,
                             ulong                       txn_sz,  /* <=FD_TXN_MTU */
                             uint                        source_ipv4,
+                            uchar                       source_tpu,
                             ulong                       bundle_txn_cnt ) {
   int is_bundle = bundle_txn_cnt>0UL;
   fd_txn_m_t * txnm = fd_chunk_to_laddr( ctx->verify_out.mem, ctx->verify_out.chunk );
   *txnm = (fd_txn_m_t) {
     .payload_sz                  = (ushort)txn_sz,
     .source_ipv4                 = source_ipv4,
-    .source_tpu                  = FD_TXN_M_TPU_SOURCE_BUNDLE,
+    .source_tpu                  = source_tpu,
     .first_seen_nanos            = fd_bundle_now( ctx ),
     .block_engine.bundle_txn_cnt = 1UL,
   };
@@ -702,6 +703,13 @@ fd_bundle_tile_publish_txn( fd_bundle_tile_t *          ctx,
   fd_stem_publish( ctx->stem, ctx->verify_out.idx, (ulong)is_bundle, ctx->verify_out.chunk, sz, 0UL, 0UL, tspub );
   ctx->verify_out.chunk = fd_dcache_compact_next( ctx->verify_out.chunk, sz, ctx->verify_out.chunk0, ctx->verify_out.wmark );
   ctx->metrics.txn_received_cnt++;
+  switch( source_tpu ) {
+  case FD_TXN_M_TPU_SOURCE_BUNDLE:       ctx->metrics.txn_received_by_source[ FD_METRICS_ENUM_BUNDLE_TXN_SOURCE_TYPE_V_BUNDLE_IDX       ]++; break;
+  case FD_TXN_M_TPU_SOURCE_HARMONIC:     ctx->metrics.txn_received_by_source[ FD_METRICS_ENUM_BUNDLE_TXN_SOURCE_TYPE_V_HARMONIC_IDX     ]++; break;
+  case FD_TXN_M_TPU_SOURCE_HARMONIC_TPU: ctx->metrics.txn_received_by_source[ FD_METRICS_ENUM_BUNDLE_TXN_SOURCE_TYPE_V_HARMONIC_TPU_IDX ]++; break;
+  case FD_TXN_M_TPU_SOURCE_BAM:          ctx->metrics.txn_received_by_source[ FD_METRICS_ENUM_BUNDLE_TXN_SOURCE_TYPE_V_BAM_IDX          ]++; break;
+  default: break;
+  }
 }
 
 void
@@ -726,7 +734,8 @@ fd_bundle_batch_publish( fd_bundle_tile_t *          ctx,
                          fd_bundle_batch_t const *   batch,
                          int                         is_engine,
                          ulong                       min_slot,
-                         ulong                       max_slot ) {
+                         ulong                       max_slot,
+                         uchar                       source_tpu ) {
   ulong n = batch->txn_cnt;
   if( FD_UNLIKELY( !n ) ) return 0UL;
   if( FD_UNLIKELY( batch->invalid || n>FD_BUNDLE_CLIENT_MAX_TXN_PER_BUNDLE ||
@@ -741,7 +750,7 @@ fd_bundle_batch_publish( fd_bundle_tile_t *          ctx,
   }
   ctx->bundle_seq = fd_ulong_max( ctx->bundle_seq+1UL, 1UL );
   for( ulong i=0UL; i<n; i++ ) {
-    fd_bundle_tile_publish_txn( ctx, builder, is_engine, min_slot, max_slot, batch->atomic, batch->txn[ i ].data, batch->txn[ i ].data_sz, batch->txn[ i ].source_ipv4, n );
+    fd_bundle_tile_publish_txn( ctx, builder, is_engine, min_slot, max_slot, batch->atomic, batch->txn[ i ].data, batch->txn[ i ].data_sz, batch->txn[ i ].source_ipv4, source_tpu, n );
   }
   ctx->metrics.bundle_received_cnt++;
   return ctx->bundle_seq;
@@ -890,7 +899,7 @@ fd_bundle_handle_bundle( fd_bundle_tile_t *          ctx,
     if( FD_UNLIKELY( !fd_pb_tlv_skip( &in, tlv ) ) ) return 0;
   }
 
-  fd_bundle_batch_publish( ctx, builder, &batch, 0, 0UL, 0UL );
+  fd_bundle_batch_publish( ctx, builder, &batch, 0, 0UL, 0UL, FD_TXN_M_TPU_SOURCE_BUNDLE );
   fd_bundle_client_sample_rx_delay( ctx, ts );
   return 1;
 }
@@ -938,7 +947,8 @@ fail:
 
 static void
 fd_bundle_client_handle_packet( fd_bundle_tile_t *         ctx,
-                                fd_bundle_packet_t const * packet ) {
+                                fd_bundle_packet_t const * packet,
+                                uchar                      source_tpu ) {
   if( FD_UNLIKELY( !fd_bundle_txn_sz_valid( packet->data_sz ) ) ) {
     FD_LOG_WARNING(( "Bundle server delivered a %lu byte packet, ignoring", packet->data_sz ));
     return;
@@ -947,7 +957,7 @@ fd_bundle_client_handle_packet( fd_bundle_tile_t *         ctx,
     ctx->metrics.backpressure_drop_cnt++;
     return;
   }
-  fd_bundle_tile_publish_txn( ctx, NULL, 0, 0UL, 0UL, 0, packet->data, packet->data_sz, fd_bundle_packet_ip4( packet, 0U ), 0UL );
+  fd_bundle_tile_publish_txn( ctx, NULL, 0, 0UL, 0UL, 0, packet->data, packet->data_sz, fd_bundle_packet_ip4( packet, 0U ), source_tpu, 0UL );
   ctx->metrics.packet_received_cnt++;
 }
 
@@ -956,7 +966,8 @@ fd_bundle_client_handle_packet( fd_bundle_tile_t *         ctx,
 void
 fd_bundle_handle_packet_batch( fd_bundle_tile_t * ctx,
                                fd_pb_inbuf_t      in,
-                               uint               batch_field ) {
+                               uint               batch_field,
+                               uchar              source_tpu ) {
   long ts = 0L;
   while( fd_pb_inbuf_sz( &in ) ) {
     fd_pb_tlv_t tlv[1];
@@ -977,7 +988,7 @@ fd_bundle_handle_packet_batch( fd_bundle_tile_t * ctx,
           fd_bundle_packet_t packet[1];
           if( FD_UNLIKELY( !fd_pb_tlv_submsg( batch, batch_tlv, sub ) ) ) goto fail;
           if( FD_UNLIKELY( !fd_bundle_client_decode_packet( *sub, packet ) ) ) goto fail;
-          fd_bundle_client_handle_packet( ctx, packet );
+          fd_bundle_client_handle_packet( ctx, packet, source_tpu );
         }
         if( FD_UNLIKELY( !fd_pb_tlv_skip( batch, batch_tlv ) ) ) goto fail;
       }
