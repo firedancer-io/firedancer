@@ -1,8 +1,5 @@
 #include "test_failover_channel.h"
 
-#define V1_CLIENT_HELLO_MAX (1792UL)
-#define V1_ADMISSION_MAX    (2048UL)
-
 static void
 test_negotiation( void ) {
   fd_failover_channel_t * listener = member( 0UL, 2UL );
@@ -137,16 +134,11 @@ test_pair_and_transfer( enum pair_type peer ) {
   FD_TEST( proof_cnt==2UL && tls_cnt==2UL );
   struct candidate const * offer = &a->candidates[ a->paired_idx ];
   FD_TEST( offer->start.hello.version==FD_FAILOVER_ADMISSION_VERSION_DEFAULT );
-  FD_TEST( offer->start.client_hello_sz<=sizeof(fd_tlsrec_hdr_t)+V1_CLIENT_HELLO_MAX );
   FD_TEST( sizeof(offer->start)+offer->start.client_hello_sz<=V1_ADMISSION_MAX );
-  ulong header_sz = sizeof(fd_tlsrec_hdr_t)+sizeof(fd_tls_msg_hdr_t);
-  FD_TEST( offer->start.client_hello_sz>header_sz );
-  ulong body_sz = offer->start.client_hello_sz-header_sz;
   fd_tls_client_hello_t hello = {0};
-  FD_TEST( fd_tls_decode_client_hello( &hello, offer->client_hello+header_sz, body_sz )==(long)body_sz );
+  check_client_offer( &hello, offer->client_hello, offer->start.client_hello_sz, b->tls_ctx.tls.alpn, b->tls_ctx.tls.alpn_sz );
   FD_TEST( hello.supported_groups.x25519mlkem768==(peer!=X25519_DIALER) );
   FD_TEST( hello.key_share.x25519mlkem768.bufsz==(peer==X25519_DIALER ? 0UL : FD_TLS_X25519MLKEM768_CLIENT_SHARE_SZ) );
-  FD_TEST( hello.alpn.bufsz==b->tls_ctx.tls.alpn_sz && fd_memeq( hello.alpn.buf, b->tls_ctx.tls.alpn, hello.alpn.bufsz ) );
   fd_tls_t const * selected = &b->sessions[ OUTBOUND_IDX ].tls.conn.tls;
   FD_TEST( selected->alpn_sz==sizeof(ALPN_V1)-1UL && fd_memeq( selected->alpn, ALPN_V1, selected->alpn_sz ) );
   FD_TEST( a->peer_hello.version==FD_FAILOVER_VERSION_V1 && b->peer_hello.version==FD_FAILOVER_VERSION_V1 );
