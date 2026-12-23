@@ -80,6 +80,16 @@ legacy_io( fd_failover_tls_t * tls, int transmit, void * buf, ulong sz ) {
   }
 }
 
+/* Pin the deployed v1 layouts independently of the current codec. */
+FD_STATIC_ASSERT( sizeof(fd_failover_frame_hdr_t)==8UL, legacy_v1_frame_layout );
+FD_STATIC_ASSERT( __builtin_offsetof( fd_failover_frame_hdr_t, version )==0UL, legacy_v1_frame_layout );
+FD_STATIC_ASSERT( __builtin_offsetof( fd_failover_frame_hdr_t, len     )==2UL, legacy_v1_frame_layout );
+FD_STATIC_ASSERT( __builtin_offsetof( fd_failover_frame_hdr_t, type    )==6UL, legacy_v1_frame_layout );
+FD_STATIC_ASSERT( sizeof(fd_failover_handoff_request_t)==24UL, legacy_v1_request_layout );
+FD_STATIC_ASSERT( __builtin_offsetof( fd_failover_handoff_request_t, handoff_id     )== 0UL, legacy_v1_request_layout );
+FD_STATIC_ASSERT( __builtin_offsetof( fd_failover_handoff_request_t, target_boot_id )== 8UL, legacy_v1_request_layout );
+FD_STATIC_ASSERT( __builtin_offsetof( fd_failover_handoff_request_t, replay_slot    )==16UL, legacy_v1_request_layout );
+
 static void
 legacy_frame( fd_failover_tls_t * tls, int transmit, ushort type, void const * payload, ulong sz ) {
   fd_failover_frame_hdr_t hdr = { .version=1U, .len=(uint)(sizeof(hdr)+sz), .type=type };
