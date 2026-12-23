@@ -35,7 +35,7 @@ fd_instr_info_init_from_txn_instr( fd_instr_info_t *      instr,
                                        acc_idx,
                                        acc_idx,
                                        i,
-                                       (uchar)fd_runtime_account_is_writable_idx( txn_in, txn_out, instr_acc_idxs[i] ),
+                                       txn_out->accounts.is_writable[ acc_idx ],
                                        (uchar)fd_txn_is_signer( txn_descriptor, instr_acc_idxs[i] ) );
 
   }

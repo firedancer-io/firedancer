@@ -1282,7 +1282,7 @@ create_txn_result_protobuf_from_txn( fd_exec_test_txn_result_t ** txn_result_out
   if( !txn_out->err.is_fees_only && !txn_out->err.is_noop ) {
     /* Executed: writable accounts. */
     for( ulong j=0UL; j<txn_out->accounts.cnt; j++ ) {
-      if( !fd_runtime_account_is_writable_idx( txn_in, txn_out, (ushort)j ) ) {
+      if( !txn_out->accounts.is_writable[ j ] ) {
         continue;
       }
 
