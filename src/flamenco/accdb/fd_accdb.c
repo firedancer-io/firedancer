@@ -2636,7 +2636,13 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
   }
 
   // PHASE 5.
-  //   Read cold accounts from disk.
+  //   Read cold accounts from disk.  Start every read first, so the
+  //   disk works on them in parallel.
+
+  for( ulong k=0UL; k<cold_cnt && cold_cnt>1UL; k++ ) {
+    fd_accdb_accmeta_t const * m = &accdb->acc_pool[ acc[ cold[ k ] ] ];
+    readahead( accdb->fd, (long)fd_accdb_acc_offset( m ), rec_sz( m->executable_size ) );
+  }
 
   for( ulong k=0UL; k<cold_cnt; k++ ) {
     ulong                   i = cold[ k ];
