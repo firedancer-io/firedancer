@@ -18,7 +18,7 @@ static void
 ctx_reset( ulong seed ) {
   memset( test_ctx, 0, sizeof(fd_snapsv_t) );
   for( ulong i=0UL; i<TEST_ELE_MAX; i++ ) {
-    test_map_ele[ i ].key = (snap_key_t){ ULONG_MAX, ULONG_MAX };
+    test_map_ele[ i ].key = (snap_key_t){ ULONG_MAX, ULONG_MAX, 0 };
   }
   FD_TEST( snap_map_join( test_ctx->snap_map, test_map_ele, TEST_ELE_MAX, TEST_ELE_MAX, seed ) );
   test_ctx->snap_max = TEST_SNAP_MAX;
@@ -219,12 +219,11 @@ path_matches( char const * path,
               int          is_zstd ) {
   snap_key_t key;
   uchar      hash[ 32 ];
-  int        zstd = -1;
-  if( !match_snapshot_path( path, strlen( path ), &key, hash, &zstd ) ) return 0;
+  if( !match_snapshot_path( path, strlen( path ), &key, hash ) ) return 0;
   FD_TEST( key.slot     ==slot      );
   FD_TEST( key.base_slot==base_slot );
+  FD_TEST( key.is_zstd  ==is_zstd   );
   FD_TEST( 0==memcmp( hash, want_hash, 32UL ) );
-  FD_TEST( zstd==is_zstd );
   return 1;
 }
 
@@ -235,8 +234,7 @@ path_rejected( char const * path,
                ulong        path_len ) {
   snap_key_t key;
   uchar      hash[ 32 ];
-  int        zstd;
-  return !match_snapshot_path( path, path_len, &key, hash, &zstd );
+  return !match_snapshot_path( path, path_len, &key, hash );
 }
 
 FD_UNIT_TEST( test_match_snapshot_path ) {
@@ -322,10 +320,9 @@ map_put( snap_key_t key,
          ulong      sz ) {
   snap_entry_t * ele = snap_map_insert( test_ctx->snap_map, &key );
   FD_TEST( ele );
-  ele->sz      = sz;
-  ele->fd      = -1;
-  ele->locked  = 0;
-  ele->is_zstd = 0;
+  ele->sz     = sz;
+  ele->fd     = -1;
+  ele->locked = 0;
   memset( ele->hash, 0, sizeof(ele->hash) );
   return ele;
 }
@@ -336,52 +333,59 @@ FD_UNIT_TEST( test_snap_map ) {
   /* a fresh map is entirely free and finds nothing */
 
   for( ulong i=0UL; i<TEST_ELE_MAX; i++ ) FD_TEST( snap_map_ele_is_free( &test_map_ele[ i ] ) );
-  FD_TEST( !snap_map_query( test_ctx->snap_map, &(snap_key_t){ 1UL, ULONG_MAX } ) );
+  FD_TEST( !snap_map_query( test_ctx->snap_map, &(snap_key_t){ 1UL, ULONG_MAX, 0 } ) );
   FD_TEST( 0==snap_map_verify( test_ctx->snap_map ) );
 
   /* the free sentinel is exactly {ULONG_MAX,ULONG_MAX}; neither half
      alone marks a slot free */
 
-  FD_TEST(  snap_map_ele_is_free( &(snap_entry_t){ .key = { ULONG_MAX, ULONG_MAX } } ) );
-  FD_TEST( !snap_map_ele_is_free( &(snap_entry_t){ .key = { 0UL,       ULONG_MAX } } ) );
-  FD_TEST( !snap_map_ele_is_free( &(snap_entry_t){ .key = { ULONG_MAX, 0UL       } } ) );
-  FD_TEST( !snap_map_ele_is_free( &(snap_entry_t){ .key = { 0UL,       0UL       } } ) );
+  FD_TEST(  snap_map_ele_is_free( &(snap_entry_t){ .key = { ULONG_MAX, ULONG_MAX, 0 } } ) );
+  FD_TEST( !snap_map_ele_is_free( &(snap_entry_t){ .key = { 0UL,       ULONG_MAX, 0 } } ) );
+  FD_TEST( !snap_map_ele_is_free( &(snap_entry_t){ .key = { ULONG_MAX, 0UL,       0 } } ) );
+  FD_TEST( !snap_map_ele_is_free( &(snap_entry_t){ .key = { 0UL,       0UL,       0 } } ) );
 
-  /* slot and base_slot are distinct key components */
+  /* slot, base_slot, and is_zstd are distinct key components */
 
-  FD_TEST(  snap_map_key_eq( &(snap_key_t){ 5UL, 7UL }, &(snap_key_t){ 5UL, 7UL } ) );
-  FD_TEST( !snap_map_key_eq( &(snap_key_t){ 5UL, 7UL }, &(snap_key_t){ 7UL, 5UL } ) );
-  FD_TEST( !snap_map_key_eq( &(snap_key_t){ 5UL, 7UL }, &(snap_key_t){ 5UL, 8UL } ) );
-  FD_TEST( !snap_map_key_eq( &(snap_key_t){ 5UL, 7UL }, &(snap_key_t){ 6UL, 7UL } ) );
+  FD_TEST(  snap_map_key_eq( &(snap_key_t){ 5UL, 7UL, 1 }, &(snap_key_t){ 5UL, 7UL, 1 } ) );
+  FD_TEST( !snap_map_key_eq( &(snap_key_t){ 5UL, 7UL, 1 }, &(snap_key_t){ 7UL, 5UL, 1 } ) );
+  FD_TEST( !snap_map_key_eq( &(snap_key_t){ 5UL, 7UL, 1 }, &(snap_key_t){ 5UL, 8UL, 1 } ) );
+  FD_TEST( !snap_map_key_eq( &(snap_key_t){ 5UL, 7UL, 1 }, &(snap_key_t){ 6UL, 7UL, 1 } ) );
+  FD_TEST( !snap_map_key_eq( &(snap_key_t){ 5UL, 7UL, 1 }, &(snap_key_t){ 5UL, 7UL, 0 } ) );
 
-  /* ... and the hash mixes both of them */
+  /* ... and the hash mixes all three of them */
 
   ulong seed = snap_map_seed( test_ctx->snap_map );
-  FD_TEST( snap_key_hash( &(snap_key_t){ 5UL, 7UL }, seed )!=
-           snap_key_hash( &(snap_key_t){ 7UL, 5UL }, seed ) );
-  FD_TEST( snap_key_hash( &(snap_key_t){ 5UL, 7UL }, seed )!=
-           snap_key_hash( &(snap_key_t){ 5UL, 8UL }, seed ) );
-  FD_TEST( snap_key_hash( &(snap_key_t){ 5UL, 7UL }, 0UL  )!=
-           snap_key_hash( &(snap_key_t){ 5UL, 7UL }, 1UL  ) ); /* seeded */
+  FD_TEST( snap_key_hash( &(snap_key_t){ 5UL, 7UL, 1 }, seed )!=
+           snap_key_hash( &(snap_key_t){ 7UL, 5UL, 1 }, seed ) );
+  FD_TEST( snap_key_hash( &(snap_key_t){ 5UL, 7UL, 1 }, seed )!=
+           snap_key_hash( &(snap_key_t){ 5UL, 8UL, 1 }, seed ) );
+  FD_TEST( snap_key_hash( &(snap_key_t){ 5UL, 7UL, 1 }, seed )!=
+           snap_key_hash( &(snap_key_t){ 5UL, 7UL, 0 }, seed ) );
+  FD_TEST( snap_key_hash( &(snap_key_t){ 5UL, 7UL, 1 }, 0UL  )!=
+           snap_key_hash( &(snap_key_t){ 5UL, 7UL, 1 }, 1UL  ) ); /* seeded */
 
   /* a full and an incremental snapshot that share a slot number are
      different keys and coexist */
 
-  snap_key_t full = { 1000UL, ULONG_MAX };
-  snap_key_t incr = { 1000UL, 900UL     };
+  snap_key_t full = { 1000UL, ULONG_MAX, 1 };
+  snap_key_t incr = { 1000UL, 900UL,     1 };
+  snap_key_t tar  = { 1000UL, ULONG_MAX, 0 };
   map_put( full, 111UL );
   map_put( incr, 222UL );
+  map_put( tar,  333UL );
   FD_TEST( snap_map_query( test_ctx->snap_map, &full )->sz==111UL );
   FD_TEST( snap_map_query( test_ctx->snap_map, &incr )->sz==222UL );
+  FD_TEST( snap_map_query( test_ctx->snap_map, &tar  )->sz==333UL );
   FD_TEST( 0==snap_map_verify( test_ctx->snap_map ) );
 
   /* duplicate insert fails */
   FD_TEST( !snap_map_insert( test_ctx->snap_map, &full ) );
 
-  /* remove one, the other survives */
+  /* remove one, the others survive */
   snap_map_remove( test_ctx->snap_map, snap_map_update( test_ctx->snap_map, &full ) );
   FD_TEST( !snap_map_query( test_ctx->snap_map, &full ) );
   FD_TEST(  snap_map_query( test_ctx->snap_map, &incr )->sz==222UL );
+  FD_TEST(  snap_map_query( test_ctx->snap_map, &tar  )->sz==333UL );
   FD_TEST( 0==snap_map_verify( test_ctx->snap_map ) );
 
   /* Colliding keys.  Find three keys that share a home slot, then
@@ -392,9 +396,9 @@ FD_UNIT_TEST( test_snap_map ) {
   ctx_reset( 0x5eedUL );
   snap_key_t collide[ 3 ];
   ulong      collide_cnt = 0UL;
-  ulong      home        = map_bucket( &(snap_key_t){ 1UL, ULONG_MAX } );
+  ulong      home        = map_bucket( &(snap_key_t){ 1UL, ULONG_MAX, 1 } );
   for( ulong slot=1UL; slot<1000000UL && collide_cnt<3UL; slot++ ) {
-    snap_key_t key = { slot, ULONG_MAX };
+    snap_key_t key = { slot, ULONG_MAX, 1 };
     if( map_bucket( &key )!=home ) continue;
     collide[ collide_cnt++ ] = key;
   }
@@ -435,7 +439,7 @@ FD_UNIT_TEST( test_snap_map ) {
 
     for( ulong step=0UL; step<512UL; step++ ) {
       ulong      i   = fd_rng_ulong_roll( rng, cand_cnt );
-      snap_key_t key = { i>>1, (i&1UL) ? ULONG_MAX : 1UL+(i>>1) };
+      snap_key_t key = { i>>2, (i&1UL) ? ULONG_MAX : 1UL+(i>>2), (int)((i>>1)&1UL) };
 
       if( live[ i ] ) {
         snap_entry_t * ele = snap_map_update( test_ctx->snap_map, &key );
@@ -450,7 +454,7 @@ FD_UNIT_TEST( test_snap_map ) {
       /* every live key must still be reachable, every dead key must
          not be found */
       for( ulong j=0UL; j<cand_cnt; j++ ) {
-        snap_key_t k = { j>>1, (j&1UL) ? ULONG_MAX : 1UL+(j>>1) };
+        snap_key_t k = { j>>2, (j&1UL) ? ULONG_MAX : 1UL+(j>>2), (int)((j>>1)&1UL) };
         snap_entry_t const * ele = snap_map_query( test_ctx->snap_map, &k );
         if( live[ j ] ) FD_TEST( ele && ele->sz==0xf00UL+j );
         else            FD_TEST( !ele );
@@ -488,18 +492,18 @@ FD_UNIT_TEST( test_snap_open_close ) {
   FD_TEST( test_ctx->snap_cnt_incr==0UL );
 
   /* snap_open fills in everything the response path needs */
-  snap_entry_t const * e = snap_map_query( test_ctx->snap_map, &(snap_key_t){ 100UL, ULONG_MAX } );
+  snap_entry_t const * e = snap_map_query( test_ctx->snap_map, &(snap_key_t){ 100UL, ULONG_MAX, 1 } );
   FD_TEST( e );
-  FD_TEST( e->sz     ==4096UL           );
-  FD_TEST( e->fd     ==FD_SNAP_RO_FD(0) );
-  FD_TEST( e->locked ==0                );
-  FD_TEST( e->is_zstd==1                );
+  FD_TEST( e->sz         ==4096UL           );
+  FD_TEST( e->fd         ==FD_SNAP_RO_FD(0) );
+  FD_TEST( e->locked     ==0                );
+  FD_TEST( e->key.is_zstd==1                );
   FD_TEST( 0==memcmp( e->hash, test_hash( 1UL ), 32UL ) );
 
   /* an uncompressed snapshot */
   open_snap( 200UL, ULONG_MAX, 1UL, 8192UL, 2UL, 0 );
   FD_TEST( test_ctx->snap_cnt_full==2UL );
-  FD_TEST( snap_map_query( test_ctx->snap_map, &(snap_key_t){ 200UL, ULONG_MAX } )->is_zstd==0 );
+  FD_TEST( snap_map_query( test_ctx->snap_map, &(snap_key_t){ 200UL, ULONG_MAX, 0 } )->key.is_zstd==0 );
 
   /* incrementals count separately */
   open_snap( 250UL, 200UL, 2UL, 512UL, 3UL, 1 );
@@ -508,24 +512,54 @@ FD_UNIT_TEST( test_snap_open_close ) {
   FD_TEST( test_ctx->snap_cnt_incr==2UL );
 
   /* closing decrements the matching counter only */
-  snap_close( test_ctx, 250UL, 200UL );
+  snap_close( test_ctx, 250UL, 200UL, 2UL );
   FD_TEST( test_ctx->snap_cnt_full==2UL );
   FD_TEST( test_ctx->snap_cnt_incr==1UL );
-  FD_TEST( !snap_map_query( test_ctx->snap_map, &(snap_key_t){ 250UL, 200UL } ) );
+  FD_TEST( !snap_map_query( test_ctx->snap_map, &(snap_key_t){ 250UL, 200UL, 1 } ) );
 
-  /* closing an unknown snapshot is a no-op, not an underflow */
-  snap_close( test_ctx, 250UL, 200UL );
-  snap_close( test_ctx, 999UL, ULONG_MAX );
-  snap_close( test_ctx, 100UL, 42UL ); /* right slot, wrong base */
+  /* closing an unknown snapshot or mismatched pool_idx is a no-op */
+  snap_close( test_ctx, 250UL, 200UL,     2UL );
+  snap_close( test_ctx, 999UL, ULONG_MAX, 0UL );
+  snap_close( test_ctx, 100UL, 42UL,      0UL ); /* right slot, wrong base */
+  snap_close( test_ctx, 100UL, ULONG_MAX, 5UL ); /* right slot, wrong pool_idx */
   FD_TEST( test_ctx->snap_cnt_full==2UL );
   FD_TEST( test_ctx->snap_cnt_incr==1UL );
 
-  snap_close( test_ctx, 100UL, ULONG_MAX );
-  snap_close( test_ctx, 200UL, ULONG_MAX );
-  snap_close( test_ctx, 260UL, 200UL );
+  snap_close( test_ctx, 100UL, ULONG_MAX, 0UL );
+  snap_close( test_ctx, 200UL, ULONG_MAX, 1UL );
+  snap_close( test_ctx, 260UL, 200UL,     3UL );
   FD_TEST( test_ctx->snap_cnt_full==0UL );
   FD_TEST( test_ctx->snap_cnt_incr==0UL );
   for( ulong i=0UL; i<TEST_ELE_MAX; i++ ) FD_TEST( snap_map_ele_is_free( &test_map_ele[ i ] ) );
+
+  /* .tar and .tar.zst at the same slot coexist for full and incremental */
+  open_snap( 300UL, ULONG_MAX, 0UL, 1000UL, 10UL, 0 );
+  open_snap( 300UL, ULONG_MAX, 1UL, 2000UL, 11UL, 1 );
+  open_snap( 350UL, 300UL,     2UL,  300UL, 12UL, 1 );
+  open_snap( 350UL, 300UL,     3UL,  400UL, 13UL, 0 );
+  FD_TEST( test_ctx->snap_cnt_full==2UL && test_ctx->snap_cnt_incr==2UL );
+
+  /* duplicate same-type with a different hash is ignored even at snap_max */
+  snap_entry_t * winner = snap_map_update( test_ctx->snap_map, &(snap_key_t){ 300UL, ULONG_MAX, 1 } );
+  FD_TEST( snap_lock( winner ) );
+  open_snap( 300UL, ULONG_MAX, 4UL, 9999UL, 99UL, 1 );
+  open_snap( 350UL, 300UL,     5UL, 8888UL, 98UL, 0 );
+  test_ctx->snap_max = 4UL;
+  open_snap( 300UL, ULONG_MAX, 3UL, 9999UL, 97UL, 1 );
+  test_ctx->snap_max = TEST_SNAP_MAX;
+  FD_TEST( test_ctx->snap_cnt_full==2UL && test_ctx->snap_cnt_incr==2UL );
+
+  /* closing an ignored duplicate's pool_idx keeps the winner locked */
+  snap_close( test_ctx, 300UL, ULONG_MAX, 4UL );
+  snap_close( test_ctx, 350UL, 300UL,     5UL );
+  e = snap_map_query( test_ctx->snap_map, &(snap_key_t){ 300UL, ULONG_MAX, 1 } );
+  FD_TEST( e && e->fd==FD_SNAP_RO_FD(1) && e->locked==1 && !memcmp( e->hash, test_hash( 11UL ), 32UL ) );
+
+  /* closing the winner removes only the winner */
+  snap_close( test_ctx, 300UL, ULONG_MAX, 1UL );
+  FD_TEST( !snap_map_query( test_ctx->snap_map, &(snap_key_t){ 300UL, ULONG_MAX, 1 } ) );
+  FD_TEST(  snap_map_query( test_ctx->snap_map, &(snap_key_t){ 300UL, ULONG_MAX, 0 } )->fd==FD_SNAP_RO_FD(0) );
+  FD_TEST( test_ctx->snap_cnt_full==1UL );
 }
 
 FD_UNIT_TEST( test_newest_snap ) {
@@ -563,27 +597,27 @@ FD_UNIT_TEST( test_newest_snap ) {
   FD_TEST( newest_snap( test_ctx, 0 )->key.slot==400UL );
 
   /* removing the newest falls back to the runner up */
-  snap_close( test_ctx, 400UL, ULONG_MAX );
+  snap_close( test_ctx, 400UL, ULONG_MAX, 6UL );
   FD_TEST( newest_snap( test_ctx, 0 )->key.slot==300UL );
   FD_TEST( newest_snap( test_ctx, 1 )->key.slot==320UL );
-  snap_close( test_ctx, 320UL, 300UL );
+  snap_close( test_ctx, 320UL, 300UL, 4UL );
   FD_TEST( newest_snap( test_ctx, 1 )->key.slot==310UL );
   FD_TEST( newest_snap( test_ctx, 0 )->key.slot==300UL );
 
   /* removing a non-newest snapshot keeps the answer stable */
-  snap_close( test_ctx, 50UL, ULONG_MAX );
+  snap_close( test_ctx, 50UL, ULONG_MAX, 1UL );
   FD_TEST( newest_snap( test_ctx, 0 )->key.slot==300UL );
 
   /* drain the incrementals; the full answer must be unaffected */
-  snap_close( test_ctx, 310UL, 300UL );
-  snap_close( test_ctx, 330UL, 100UL );
+  snap_close( test_ctx, 310UL, 300UL, 3UL );
+  snap_close( test_ctx, 330UL, 100UL, 5UL );
   FD_TEST( !newest_snap( test_ctx, 1 ) );
   FD_TEST( newest_snap( test_ctx, 0 )->key.slot==300UL );
 
   /* drain the fulls */
-  snap_close( test_ctx, 300UL, ULONG_MAX );
+  snap_close( test_ctx, 300UL, ULONG_MAX, 2UL );
   FD_TEST( newest_snap( test_ctx, 0 )->key.slot==100UL );
-  snap_close( test_ctx, 100UL, ULONG_MAX );
+  snap_close( test_ctx, 100UL, ULONG_MAX, 0UL );
   FD_TEST( !newest_snap( test_ctx, 0 ) );
   FD_TEST( !newest_snap( test_ctx, 1 ) );
 
@@ -595,8 +629,29 @@ FD_UNIT_TEST( test_newest_snap ) {
   ctx_reset( 0xf00dUL );
   open_snap( 700UL, ULONG_MAX, 0UL, 1234UL, 8UL, 0 );
   snap_entry_t * live = newest_snap( test_ctx, 0 );
-  FD_TEST( live==snap_map_query( test_ctx->snap_map, &(snap_key_t){ 700UL, ULONG_MAX } ) );
+  FD_TEST( live==snap_map_query( test_ctx->snap_map, &(snap_key_t){ 700UL, ULONG_MAX, 0 } ) );
   FD_TEST( live->sz==1234UL );
+
+  /* on equal slot, zstd beats uncompressed regardless of map order */
+  for( ulong seed=0UL; seed<16UL; seed++ ) {
+    int zstd_first = (int)( seed&1UL );
+    ctx_reset( seed );
+    open_snap( 500UL, ULONG_MAX, 0UL, 1UL, 1UL,  zstd_first );
+    open_snap( 500UL, ULONG_MAX, 1UL, 1UL, 2UL, !zstd_first );
+    open_snap( 550UL, 500UL,     2UL, 1UL, 3UL,  zstd_first );
+    open_snap( 550UL, 500UL,     3UL, 1UL, 4UL, !zstd_first );
+    FD_TEST( newest_snap( test_ctx, 0 )->key.is_zstd==1 );
+    FD_TEST( newest_snap( test_ctx, 1 )->key.is_zstd==1 );
+
+    snap_close( test_ctx, 550UL, 500UL,     zstd_first ? 2UL : 3UL );
+    snap_close( test_ctx, 500UL, ULONG_MAX, zstd_first ? 0UL : 1UL );
+    FD_TEST( newest_snap( test_ctx, 1 )->key.is_zstd==0 );
+    FD_TEST( newest_snap( test_ctx, 0 )->key.is_zstd==0 );
+
+    open_snap( 600UL, ULONG_MAX, 4UL, 1UL, 5UL, 0 );
+    open_snap( 500UL, ULONG_MAX, 5UL, 1UL, 6UL, 1 );
+    FD_TEST( newest_snap( test_ctx, 0 )->key.slot==600UL );
+  }
 }
 
 /* Response header generation *****************************************/
