@@ -189,6 +189,11 @@ FD_STATIC_ASSERT( sizeof(fd_failover_handoff_result_t)==16UL, wire_layout );
 
 FD_PROTOTYPES_BEGIN
 
+/* fd_failover_start_hello_check validates a dialer's admission START
+   HELLO.  peer->version must be a supported FD_FAILOVER_ADMISSION_VERSION_*;
+   self->version is ignored.  Other fields are checked as in
+   fd_failover_hello_check.  The session version is negotiated later via
+   ALPN.  Returns FD_FAILOVER_HELLO_OK or the first fatal error. */
 int
 fd_failover_start_hello_check( fd_failover_hello_t const * self,
                                fd_failover_hello_t const * peer );
