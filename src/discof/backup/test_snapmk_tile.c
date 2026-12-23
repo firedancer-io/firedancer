@@ -129,8 +129,8 @@ mock_accdb( void * arg ) {
   long deadline = fd_log_wallclock() + (long)5e9;
   while( fd_accdb_snapshot_sync_state( sync )!=FD_ACCDB_SNAPSHOT_SYNC_DONE ) {
     if( fd_accdb_snapshot_sync_state( sync )==FD_ACCDB_SNAPSHOT_SYNC_START_FULL ) {
-      /* In the recycle test the partial name becomes occupied after
-         file selection, just before snapmk tries the rename. */
+      /* In the recycle test the slot becomes unusable after selection,
+         just before snapmk recycles it. */
       if( ctx->pool[0].full_slot!=ULONG_MAX ) {
         if( link_on_start ) {
           FD_TEST( !linkat( ctx->snap_dir_fd, ctx->pool[0].name, ctx->snap_dir_fd, "linked", 0 ) );
@@ -220,14 +220,14 @@ check_start_error( fd_snapmk_t * ctx,
   failed = fd_chunk_to_laddr_const( out, meta[3].chunk );
   FD_TEST( failed->err==FD_BACKUP_ERR_MISSING_BASE && failed->base_slot==42UL );
 
-  /* The next full sees the occupied partial name before pausing accdb. */
+  /* The next full sees the unusable slot before pausing accdb. */
   start.base_slot = start.slot;
   FD_TEST( snap_start( ctx, stem, &start )==-1 && ctx->state==SNAPMK_STATE_FAIL );
   FD_TEST( snap_pool_select( ctx )==UINT_MAX );
   after_credit( ctx, stem, &poll, &busy );
   FD_TEST( seq==5UL && meta[4].sig==FD_SNAPMK_MSG_FAILED );
   failed = fd_chunk_to_laddr_const( out, meta[4].chunk );
-  FD_TEST( failed->err==FD_BACKUP_ERR_WRITE_FAILED );
+  FD_TEST( failed->err==FD_BACKUP_ERR_NO_USABLE_FILE );
   FD_TEST( sync==FD_ACCDB_SNAPSHOT_SYNC_IDLE && !ctx->error );
 }
 

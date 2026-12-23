@@ -1670,7 +1670,7 @@ after_credit( fd_snapmk_t *       ctx,
       if( err==FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE ) reason = "not enough disk space";
       if( err==FD_BACKUP_ERR_SHORT_WRITE )           reason = "short write";
       if( err==FD_BACKUP_ERR_MISSING_BASE )          reason = "missing full snapshot";
-      if( err==FD_BACKUP_ERR_WRITE_FAILED && ctx->snap_idx==UINT_MAX ) reason = "no usable snapshot file";
+      if( err==FD_BACKUP_ERR_NO_USABLE_FILE )        reason = "no usable snapshot file";
       FD_LOG_WARNING(( "dropped %s snapshot at slot %lu, %s: %s",
                        ctx->incremental ? "incremental" : "full", ctx->bank->f.slot, ctx->snap_dir, reason ));
     }
@@ -1765,7 +1765,10 @@ snap_pool_select( fd_snapmk_t const * ctx ) {
     if( FD_UNLIKELY( !strcmp( inode->name, ctx->final_name ) ) ) {
       return snap_pool_can_recycle( ctx, i ) ? i : UINT_MAX;
     }
-    if( slot_idx==UINT_MAX && inode->full_slot==ULONG_MAX && snap_pool_can_recycle( ctx, i ) ) slot_idx = i;
+    if( slot_idx==UINT_MAX && inode->full_slot==ULONG_MAX &&
+        snap_pool_can_recycle( ctx, i ) ) {
+      slot_idx = i;
+    }
   }
   if( FD_UNLIKELY( !snap_pool_path_free( ctx, ctx->final_name ) ) ) return UINT_MAX;
   if( slot_idx!=UINT_MAX ) return slot_idx;
@@ -1883,7 +1886,7 @@ snap_start( fd_snapmk_t *                  ctx,
 
   uint snap_idx = ctx->error ? UINT_MAX : snap_pool_select( ctx );
   if( FD_UNLIKELY( snap_idx==UINT_MAX ) ) {
-    if( !ctx->error ) ctx->error = FD_BACKUP_ERR_WRITE_FAILED;
+    if( !ctx->error ) ctx->error = FD_BACKUP_ERR_NO_USABLE_FILE;
     ctx->state = SNAPMK_STATE_FAIL;
     return -1;
   }

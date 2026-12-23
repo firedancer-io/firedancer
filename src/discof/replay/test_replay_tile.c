@@ -1788,7 +1788,7 @@ test_wait_info_produced_incr_cnt( fd_wksp_t * wksp ) {
   FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
   ctx->snapmk.active      = 1;
   ctx->snapmk.incremental = 1;
-  snapmk_done( ctx, NULL, 1 );
+  snapmk_done( ctx, NULL, FD_BACKUP_SUCCESS );
   FD_TEST( !ctx->snapmk.epoch_credits_view->credits );
   FD_TEST( ctx->snapmk.snap_finished_incr==700UL );
   FD_TEST( ctx->snapmk.snap_produced_incr_cnt==1UL );
@@ -1799,7 +1799,7 @@ test_wait_info_produced_incr_cnt( fd_wksp_t * wksp ) {
   FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
   ctx->snapmk.active      = 1;
   ctx->snapmk.incremental = 0;
-  snapmk_done( ctx, NULL, 1 );
+  snapmk_done( ctx, NULL, FD_BACKUP_SUCCESS );
   FD_TEST( !ctx->snapmk.epoch_credits_view->credits );
   FD_TEST( ctx->snapmk.snap_finished_full==700UL );
   FD_TEST( ctx->snapmk.snap_produced_incr_cnt==1UL );
@@ -1829,8 +1829,23 @@ test_wait_info_produced_incr_cnt( fd_wksp_t * wksp ) {
   FD_TEST( ctx->snapmk.snap_finished_incr==0UL );
   FD_TEST( ctx->snapmk.snap_produced_incr_cnt==1UL );
 
+  /* A full skipped before starting accdb keeps the existing base. */
+  ctx->snapmk.base_slot          = 600UL;
+  ctx->snapmk.snap_finished_full = 600UL;
+  msg->failed = (fd_snapmk_msg_failed_t){ .base_slot = ULONG_MAX, .err = FD_BACKUP_ERR_NO_USABLE_FILE };
+  root->refcnt++;
+  FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
+  ctx->snapmk.active      = 1;
+  ctx->snapmk.incremental = 0;
+  msg_snapmk( ctx, NULL, FD_SNAPMK_MSG_FAILED, in_idx, chunk0 );
+  FD_TEST( !ctx->snapmk.active && root->refcnt==refcnt );
+  FD_TEST( !ctx->snapmk.epoch_credits_view->credits );
+  FD_TEST( ctx->snapmk.base_slot==600UL );
+  FD_TEST( ctx->snapmk.snap_finished_full==600UL );
+
   /* A failed full invalidates the base for subsequent incrementals. */
-  ctx->snapmk.base_slot = 700UL;
+  ctx->snapmk.base_slot          = 700UL;
+  ctx->snapmk.snap_finished_full = 700UL;
   msg->failed = (fd_snapmk_msg_failed_t){ .base_slot = ULONG_MAX, .err = FD_BACKUP_ERR_WRITE_FAILED };
   root->refcnt++;
   FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );

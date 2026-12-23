@@ -572,8 +572,7 @@ send_expected_slot( fd_snapct_tile_t *  ctx,
 }
 
 /* snapshot_pool_select picks a snapshot file to overwrite with newly
-   downloaded data.  Returns UINT_MAX if all slots are retired or
-   hard-linked. */
+   downloaded data.  Returns UINT_MAX if no file is usable. */
 
 static uint
 snapshot_pool_select( fd_backup_inode_t const * pool,
@@ -620,6 +619,23 @@ snapshot_output_prepare( fd_snapct_tile_t * ctx,
   char partial_name[ FD_SNAP_NAME_MAX ];
   fd_snap_pool_partial_name( partial_name, (uint)(fd-FD_SNAP_FD( 0U )) );
   if( strcmp( name, partial_name ) ) {
+    struct stat st;
+    if( FD_UNLIKELY( syscall( SYS_fstat, fd, &st ) ) ) {
+      int err = errno;
+      FD_LOG_WARNING(( "fstat(%s/%s) failed (%i-%s), skipping save",
+                       ctx->config.snapshots_path, name, err, fd_io_strerror( err ) ));
+      if( full ) ctx->local_out.full_snapshot_fd        = -1;
+      else       ctx->local_out.incremental_snapshot_fd = -1;
+      return;
+    }
+    if( FD_UNLIKELY( st.st_nlink>1UL ) ) {
+      FD_LOG_WARNING(( "snapshot file %s/%s has %lu hard links, skipping save",
+                       ctx->config.snapshots_path, name, (ulong)st.st_nlink ));
+      if( full ) ctx->local_out.full_snapshot_fd        = -1;
+      else       ctx->local_out.incremental_snapshot_fd = -1;
+      return;
+    }
+
     char const * local_path = full ? ctx->local_in.full_snapshot_path : ctx->local_in.incremental_snapshot_path;
     char const * local_name = strrchr( local_path, '/' );
     local_name = local_name ? local_name+1 : local_path;
