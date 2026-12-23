@@ -9829,7 +9829,7 @@ message BlockCompleted {
   uint64 prefix_microblock_count = 83;
   // Transactions pack scheduled into the prefix before the block switched parent, counted whether or not they landed. On the row of the block's final bank only. 0 if the block did not switch parent, and for blocks this validator did not produce.
   uint64 prefix_txn_count = 84;
-  // Bytes pack's cost model reserved for the prefix, as pack_data_bytes, before the block switched parent; pack_data_bytes counts only the new bank's. On the row of the block's final bank only. 0 if the block did not switch parent, and for blocks this validator did not produce.
+  // Bytes that pack reserved for a prefix of a leader block, before the block switched parent. On the row of the block's final bank only. 0 if the block did not switch parent, and for blocks this validator did not produce.
   uint64 prefix_data_bytes = 85;
 }
 

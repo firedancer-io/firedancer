@@ -353,10 +353,10 @@ metrics_write( fd_replay_tile_t * ctx ) {
   FD_MCNT_SET( REPLAY, BLOCK_REPARENTED,                     ctx->metrics.block_reparented             );
   FD_MCNT_SET( REPLAY, PREFIX_BANK_ABANDONED,                ctx->metrics.prefix_bank_abandoned        );
   FD_MCNT_SET( REPLAY, PREFIX_FEC_SKIPPED,                   ctx->metrics.prefix_fec_skipped           );
-  FD_MCNT_ENUM_COPY( REPLAY, LEADER_WINDOW_STARTED,       ctx->metrics.leader_window_started      );
-  FD_MCNT_ENUM_COPY( REPLAY, OPTIMISTIC_WINDOW_RESOLVED,  ctx->metrics.optimistic_window_resolved );
+  FD_MCNT_ENUM_COPY( REPLAY, LEADER_WINDOW_STARTED,          ctx->metrics.leader_window_started      );
+  FD_MCNT_ENUM_COPY( REPLAY, OPTIMISTIC_WINDOW_RESOLVED,     ctx->metrics.optimistic_window_resolved );
   FD_MCNT_SET( REPLAY, FEC_ROOTED_PAST_SKIPPED,              ctx->metrics.fec_rooted_past    );
-  FD_MCNT_SET( REPLAY, ROOT_ADVANCE_DEFERRED,               ctx->metrics.storage_root_behind );
+  FD_MCNT_SET( REPLAY, ROOT_ADVANCE_DEFERRED,                ctx->metrics.storage_root_behind );
 
   fd_progcache_admin_metrics_t const * pcm = &fd_progcache_admin_metrics_g;
   FD_MCNT_SET( REPLAY, PROGCACHE_ROOTED, pcm->root_cnt );
@@ -1929,6 +1929,8 @@ try_become_leader( fd_replay_tile_t *  ctx,
   ctx->leader_stats.leader_slot_start_nanos = now_nanos;
 
   FD_TEST( ctx->highwater_leader_slot==ULONG_MAX || ctx->highwater_leader_slot<ctx->next_leader_slot );
+  int new_window = ctx->highwater_leader_slot==ULONG_MAX ||
+                   ctx->highwater_leader_slot/FD_VOTOR_SLOTS_PER_WINDOW!=ctx->next_leader_slot/FD_VOTOR_SLOTS_PER_WINDOW;
   ctx->highwater_leader_slot = ctx->next_leader_slot;
 
   FD_LOG_INFO(( "becoming leader for slot %lu, parent slot is %lu", ctx->next_leader_slot, ctx->reset_slot ));
@@ -1937,11 +1939,10 @@ try_become_leader( fd_replay_tile_t *  ctx,
   prepare_leader_bank( ctx, reset_bank, block_id_ele, ctx->next_leader_slot, now_nanos, ctx->votor_leader->parent_ready_ns, msg );
 
   publish_replay_out( ctx, stem, REPLAY_SIG_BECAME_LEADER, sizeof(fd_became_leader_t) );
-  metrics_trigger( ctx, reason, reason==FD_METRICS_SAMPLE_REASON_LEADER_START ? msg->slot : end_slot );
-
-  if( FD_LIKELY( reason==FD_METRICS_SAMPLE_REASON_LEADER_START ) ) {
+  if( FD_LIKELY( new_window ) ) {
     ctx->metrics.leader_window_started[ ctx->leader_parent_unconfirmed ? FD_METRICS_ENUM_LEADER_START_REASON_V_OPTIMISTIC_IDX : FD_METRICS_ENUM_LEADER_START_REASON_V_PARENT_READY_IDX ]++;
   }
+  metrics_trigger( ctx, reason, reason==FD_METRICS_SAMPLE_REASON_LEADER_START ? msg->slot : end_slot );
 
   ctx->leader_window_start_ns = ctx->votor_leader->parent_ready_ns;
   ctx->next_leader_slot       = ULONG_MAX;
@@ -2653,7 +2654,7 @@ prepare_update_parent( fd_replay_tile_t *        ctx,
   *ctx->votor_leader_switch      =*leader;
   ctx->reset_slot                = leader->parent_slot;
   ctx->leader_stats.pack_end_reason = FD_PACK_END_SLOT_REASON_REPARENTED; /* the old bank's row */
-  ctx->leader_stats.parent_resolved_nanos = now;
+  ctx->leader_stats.parent_resolved_nanos = leader->parent_ready_ns;
   mark_bank_dead( ctx, stem, old->idx, FD_EVENT_BLOCK_COMPLETED_DEAD_REASON_NOT_DEAD, FD_EVENT_BLOCK_COMPLETED_ABANDONED_REASON_REPARENTED, NULL );
 }
 
@@ -4654,7 +4655,7 @@ returnable_frag( fd_replay_tile_t *  ctx,
             msg->slot = leader->slot;
             publish_replay_out( ctx, stem, REPLAY_SIG_CONFIRM_PARENT, sizeof(fd_replay_confirm_parent_t) );
             ctx->metrics.optimistic_window_resolved[ FD_METRICS_ENUM_OPTIMISTIC_WINDOW_RESULT_V_CONFIRMED_IDX ]++;
-            ctx->leader_stats.parent_resolved_nanos = fd_clock_tile_now( ctx->clock );
+            ctx->leader_stats.parent_resolved_nanos = leader->parent_ready_ns;
           }
         } else if( FD_UNLIKELY( ctx->highwater_leader_slot!=ULONG_MAX && leader->slot<=ctx->highwater_leader_slot ) ) {
           /* A LEADER for a window we already started, and gave up on

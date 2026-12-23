@@ -4905,14 +4905,23 @@ deliver_prefix_drained( fd_replay_tile_t *                ctx,
 /* deliver_leader drives votor's LEADER through the votor input. */
 
 static void
+deliver_leader_at( fd_replay_tile_t * ctx,
+                   ulong              slot,
+                   ulong              parent_slot,
+                   fd_hash_t const *  parent_block_id,
+                   long               parent_ready_ns ) {
+  ulong chunk = ctx->in[ TEST_VOTOR_IN_IDX ].chunk0;
+  fd_votor_leader_t * leader = fd_chunk_to_laddr( ctx->in[ TEST_VOTOR_IN_IDX ].mem, chunk );
+  *leader = (fd_votor_leader_t){ .slot = slot, .parent_slot = parent_slot, .parent_block_id = *parent_block_id, .parent_ready_ns = parent_ready_ns };
+  FD_TEST( !returnable_frag( ctx, TEST_VOTOR_IN_IDX, 0UL, FD_VOTOR_SIG_LEADER, chunk, sizeof(fd_votor_msg_t), 0UL, 0UL, 0UL, test_stem ) );
+}
+
+static void
 deliver_leader( fd_replay_tile_t * ctx,
                 ulong              slot,
                 ulong              parent_slot,
                 fd_hash_t const *  parent_block_id ) {
-  ulong chunk = ctx->in[ TEST_VOTOR_IN_IDX ].chunk0;
-  fd_votor_leader_t * leader = fd_chunk_to_laddr( ctx->in[ TEST_VOTOR_IN_IDX ].mem, chunk );
-  *leader = (fd_votor_leader_t){ .slot = slot, .parent_slot = parent_slot, .parent_block_id = *parent_block_id };
-  FD_TEST( !returnable_frag( ctx, TEST_VOTOR_IN_IDX, 0UL, FD_VOTOR_SIG_LEADER, chunk, sizeof(fd_votor_msg_t), 0UL, 0UL, 0UL, test_stem ) );
+  deliver_leader_at( ctx, slot, parent_slot, parent_block_id, 0L );
 }
 
 /* Leader window metrics, for checking what a step counted. */
@@ -4982,8 +4991,10 @@ test_flh_optimistic_start( fd_wksp_t * wksp ) {
   /* LEADER confirms the parent, and replay does not become leader
      again. */
   seq0 = test_stem_seqs[ ctx->replay_out->idx ];
-  deliver_leader( ctx, 4UL, 3UL, &id3 );
+  long pr_ns = fd_log_wallclock();
+  deliver_leader_at( ctx, 4UL, 3UL, &id3, pr_ns );
   FD_TEST( !ctx->leader_parent_unconfirmed && ctx->is_leader && ctx->leader_bank->f.slot==4UL );
+  FD_TEST( ctx->leader_stats.parent_resolved_nanos==pr_ns ); /* ParentReady's time, from votor */
   fd_replay_confirm_parent_t const * confirm = last_sig( ctx, seq0, REPLAY_SIG_CONFIRM_PARENT );
   FD_TEST( confirm && confirm->slot==4UL );
   FD_TEST( !count_sig( ctx, seq0, REPLAY_SIG_BECAME_LEADER ) && !count_sig( ctx, seq0, REPLAY_SIG_UPDATE_PARENT ) );
@@ -5086,6 +5097,36 @@ test_flh_superseded( fd_wksp_t * wksp,
   FD_LOG_NOTICE(( "pass: test_flh_superseded (how=%d)", how ));
 }
 
+/* A later slot of the window we already started, started on
+   LEADER_START (eg. its LEADER_END_START attempt found no free bank, and
+   after_credit retried it): still the same window, counted once. */
+
+static void
+test_leader_window_counted_once( fd_wksp_t * wksp ) {
+  static fd_replay_tile_t ctx[ 1 ];
+  fd_hash_t root_id = { .ul = { 0xBEEFUL } };
+  fd_hash_t id1     = { .ul = { 201UL } };
+  setup_ag_leader_ctx( ctx, wksp, &root_id, &id1 );
+
+  ulong w0 = STARTED( PARENT_READY ) + STARTED( OPTIMISTIC );
+  FD_TEST( try_become_leader( ctx, test_stem, FD_METRICS_SAMPLE_REASON_LEADER_START, 0UL ) );
+  FD_TEST( STARTED( PARENT_READY ) + STARTED( OPTIMISTIC )==w0+1UL && ctx->highwater_leader_slot==2UL );
+
+  /* Slot 2 ends (aborted, for brevity). */
+  fd_poh_leader_slot_ended_t slot_ended = { .completed = 0, .slot = 2UL };
+  process_motor_done( ctx, test_stem, &slot_ended );
+  FD_TEST( !ctx->is_leader );
+
+  /* Slot 3, the same window, starts on LEADER_START. */
+  *ctx->votor_leader    = (fd_votor_leader_t){ .slot = 3UL, .parent_slot = 1UL, .parent_block_id = id1 };
+  ctx->next_leader_slot = 3UL;
+  FD_TEST( try_become_leader( ctx, test_stem, FD_METRICS_SAMPLE_REASON_LEADER_START, 0UL ) );
+  FD_TEST( ctx->is_leader && ctx->leader_bank->f.slot==3UL );
+  FD_TEST( STARTED( PARENT_READY ) + STARTED( OPTIMISTIC )==w0+1UL );
+
+  FD_LOG_NOTICE(( "pass: test_leader_window_counted_once" ));
+}
+
 /* A finalization or root settles past our optimistic slot while
    votor's LEADER for it is still in flight (a replayed footer advances
    the root without votor).  Replay gives the slot up, then reads the
@@ -5184,8 +5225,9 @@ test_flh_update_parent_bank( fd_wksp_t * wksp,
   ulong       old_idx = old->idx;
   ulong       old_seq = old->bank_seq;
   FD_TEST( ctx->leader_stats.optimistic_start && !ctx->leader_stats.parent_resolved_nanos );
-  deliver_leader( ctx, 4UL, 2UL, &id2 );
-  FD_TEST( ctx->leader_stats.parent_resolved_nanos ); /* the switch resolved it, also on the old bank's row */
+  long pr_ns = fd_log_wallclock();
+  deliver_leader_at( ctx, 4UL, 2UL, &id2, pr_ns );
+  FD_TEST( ctx->leader_stats.parent_resolved_nanos==pr_ns ); /* the switch resolved it, also on the old bank's row */
   FD_TEST( ctx->is_leader && !ctx->leader_bank );
 
   /* The new parent isn't replayed yet: no new bank. */
@@ -5975,6 +6017,7 @@ main( int     argc,
   test_flh_optimistic_gates( wksp );                fd_wksp_reset( wksp, 42U );
   for( int how=0; how<3; how++ ) { test_flh_superseded( wksp, how ); fd_wksp_reset( wksp, 42U ); }
   test_flh_superseded_late_leader( wksp );          fd_wksp_reset( wksp, 42U );
+  test_leader_window_counted_once( wksp );          fd_wksp_reset( wksp, 42U );
   test_flh_prepare_update_parent( wksp );              fd_wksp_reset( wksp, 42U );
   test_flh_update_parent_bank( wksp, 0 );           fd_wksp_reset( wksp, 42U );
   test_flh_update_parent_bank( wksp, 1 );           fd_wksp_reset( wksp, 42U );

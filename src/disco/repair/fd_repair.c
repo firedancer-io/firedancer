@@ -781,7 +781,7 @@ fd_repair_fec_complete( fd_repair_t *              self,
      its death is final, as in fd_repair_blk_dead. */
   if( FD_UNLIKELY( cmpl && eager->prefix_dead && !eager->init_fec_cnt ) ) {
     eager->prefix_dead = 0;
-    eager->telemetry.cancelled_ts     = fd_long_if( !eager->telemetry.cancelled_reason, ts, eager->telemetry.cancelled_ts );
+    eager->telemetry.cancelled_ts     = fd_long_if( !eager->telemetry.cancelled_reason, fd_log_wallclock(), eager->telemetry.cancelled_ts );
     eager->telemetry.cancelled_reason = (uchar)fd_int_if( !eager->telemetry.cancelled_reason, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_DEAD, eager->telemetry.cancelled_reason );
     blk_treap_remove( self, eager ); /* replay rejected it */
     if( FD_LIKELY( !meta->invalidated ) ) {

@@ -887,12 +887,12 @@ enum {
 
 #define FD_METRICS_COUNTER_REPLAY_PREFIX_FEC_SKIPPED_NAME "replay_prefix_fec_skipped"
 #define FD_METRICS_COUNTER_REPLAY_PREFIX_FEC_SKIPPED_TYPE (FD_METRICS_TYPE_COUNTER)
-#define FD_METRICS_COUNTER_REPLAY_PREFIX_FEC_SKIPPED_DESC "FEC sets before a block's update parent marker skipped, not replayed, as the block replays from the marker (fast leader handover)"
+#define FD_METRICS_COUNTER_REPLAY_PREFIX_FEC_SKIPPED_DESC "FEC sets delivered to replay with an index before a block's update parent marker and skipped instead of replayed (fast leader handover)"
 #define FD_METRICS_COUNTER_REPLAY_PREFIX_FEC_SKIPPED_CVT  (FD_METRICS_CONVERTER_NONE)
 
 #define FD_METRICS_COUNTER_REPLAY_OPTIMISTIC_WINDOW_RESOLVED_NAME "replay_optimistic_window_resolved"
 #define FD_METRICS_COUNTER_REPLAY_OPTIMISTIC_WINDOW_RESOLVED_TYPE (FD_METRICS_TYPE_COUNTER)
-#define FD_METRICS_COUNTER_REPLAY_OPTIMISTIC_WINDOW_RESOLVED_DESC "Leader windows started on an optimistic parent (fast leader handover) whose parent was resolved, by result"
+#define FD_METRICS_COUNTER_REPLAY_OPTIMISTIC_WINDOW_RESOLVED_DESC "Leader windows started on an optimistic parent (fast leader handover), by how the optimistic start was resolved"
 #define FD_METRICS_COUNTER_REPLAY_OPTIMISTIC_WINDOW_RESOLVED_CVT  (FD_METRICS_CONVERTER_NONE)
 #define FD_METRICS_COUNTER_REPLAY_OPTIMISTIC_WINDOW_RESOLVED_CNT  (3UL)
 

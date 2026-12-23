@@ -530,10 +530,10 @@
         },
         "block_reparented":                        { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Blocks of other leaders whose replay started at an update parent marker, on the parent it named (fast leader handover)", "field_number": 494983945 },
         "prefix_bank_abandoned":                   { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Banks replaying a block's prefix abandoned because its update parent marker named another parent (fast leader handover)", "field_number": 279430646 },
-        "prefix_fec_skipped":                      { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "FEC sets before a block's update parent marker skipped, not replayed, as the block replays from the marker (fast leader handover)", "field_number": 379710673 },
+        "prefix_fec_skipped":                      { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "FEC sets delivered to replay with an index before a block's update parent marker and skipped instead of replayed (fast leader handover)", "field_number": 379710673 },
         "optimistic_window_resolved": {
             "type": "Tuple",
-            "description": "Leader windows started on an optimistic parent (fast leader handover) whose parent was resolved, by result",
+            "description": "Leader windows started on an optimistic parent (fast leader handover), by how the optimistic start was resolved",
             "field_number": 400319933,
             "aliases": {
                 "all": ["confirmed", "switched", "abandoned"]
