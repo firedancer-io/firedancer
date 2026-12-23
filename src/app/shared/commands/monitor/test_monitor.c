@@ -46,7 +46,7 @@ test_link_snap_unpolled( void ) {
     FD_TEST( topo->links[ i ].mcache );
   }
 
-  /* Two unpolled tiles in link followed by a polled one */
+  /* Two tiles, each with an unpolled input followed by a polled one. */
   topo->tile_cnt = 2UL;
   for( ulong i=0UL; i<2UL; i++ ) {
     fd_topo_tile_t * tile = &topo->tiles[ i ];
