@@ -17,6 +17,7 @@
 #endif
 
 #include "../../fd_bootinfo.h"
+#include "../../fd_wksp_prefault.h"
 #include "../../../platform/fd_sys_util.h"
 #include "../../../platform/fd_file_util.h"
 #include "../../../platform/fd_net_util.h"
@@ -906,6 +907,14 @@ initialize_workspaces( config_t * config ) {
       update_existing = 0;
     } else {
       FD_LOG_ERR(( "stat failed when trying to create workspace `%s` (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+    }
+
+    /* Zeroing the pages of a large new workspace takes long from a
+       single thread, so do that from several ones upfront.  On failure,
+       create the workspace as usual, which reports what is wrong. */
+
+    if( FD_LIKELY( !update_existing && wksp->page_sz!=FD_SHMEM_NORMAL_PAGE_SZ && wksp->page_cnt*wksp->page_sz>=(1UL<<30) ) ) {
+      if( FD_LIKELY( !fd_wksp_prefault( path, wksp->page_sz, wksp->page_cnt, wksp->numa_idx, FD_WKSP_PREFAULT_THREAD_MAX ) ) ) update_existing = 1;
     }
 
     if( FD_UNLIKELY( -1==fd_topo_create_workspace( &config->topo, wksp, update_existing ) ) ) {
