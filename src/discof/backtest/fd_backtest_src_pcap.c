@@ -13,7 +13,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#define ZSTD_STATIC_LINKING_ONLY
 #include <zstd.h>
 #define FD_BACKT_ZSTD_WINDOW_SZ (1UL<<21UL)
 

@@ -1,7 +1,7 @@
 This directory contains a subset of the Zstandard library at
-https://github.com/facebook/zstd
+https://github.com/meta/zstd
 
-Files are copied exactly from tag v1.5.7, with no Firedancer
+Files are copied exactly from tag v1.6.0, with no Firedancer
 specific modifications.  Do not edit vendored files locally; update
 by re-running `vendor.sh` against a new pinned tag.
 

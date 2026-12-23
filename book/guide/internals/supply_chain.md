@@ -91,7 +91,7 @@ Written in assembly language and C.
 
 ### Zstandard
 
-https://github.com/facebook/zstd (`src/third_party/zstd`)
+https://github.com/meta/zstd (`src/third_party/zstd`)
 
 Data compression library by Meta. Written in C.
 
