@@ -500,6 +500,102 @@ FD_UNIT_TEST( resolv_alut ) {
   test_env_destroy( env );
 }
 
+static void
+test_make_legacy_txnm( fd_txn_m_t *      txnm,
+                       fd_hash_t const * recent_blockhash ) {
+  fd_memset( txnm, 0, FD_TPU_PARSED_MTU );
+  uchar * begin = fd_txn_m_payload( txnm );
+  uchar * cur   = begin;
+
+  uchar signature_cnt = 1U;
+  test_add( begin, &cur, &signature_cnt, 1UL );
+  fd_signature_t sig = {0};
+  test_add( begin, &cur, &sig, sizeof(fd_signature_t) );
+
+  uchar req_sigs  = 1U;
+  uchar ro_signed = 0U;
+  uchar ro_unsig  = 1U;
+  test_add( begin, &cur, &req_sigs,  1UL );
+  test_add( begin, &cur, &ro_signed, 1UL );
+  test_add( begin, &cur, &ro_unsig,  1UL );
+
+  fd_pubkey_t keys[2] = { { .ul = { 0x1111UL } }, { { SYS_PROG_ID } } };
+  test_add_cu16( begin, &cur, 2U );
+  test_add( begin, &cur, &keys[0], sizeof(fd_pubkey_t) );
+  test_add( begin, &cur, &keys[1], sizeof(fd_pubkey_t) );
+  test_add( begin, &cur, (void *)recent_blockhash, sizeof(fd_hash_t) );
+  test_add_cu16( begin, &cur, 0U );
+
+  txnm->payload_sz = (ushort)( cur-begin );
+  txnm->txn_t_sz   = (ushort)fd_txn_parse( fd_txn_m_payload( txnm ), txnm->payload_sz, fd_txn_m_txn_t( txnm ), NULL );
+  FD_TEST( txnm->txn_t_sz );
+  FD_TEST( fd_txn_m_txn_t_const( txnm )->transaction_version==FD_TXN_VLEGACY );
+}
+
+FD_UNIT_TEST( resolv_remove_txn_v0 ) {
+  fd_svm_mini_params_t params[1];
+  fd_svm_mini_params_default( params );
+  ulong root_idx  = fd_svm_mini_reset( mini, params );
+  ulong child_idx = fd_svm_mini_attach_child( mini, root_idx, params->root_slot+1UL );
+
+  test_env_t env[1];
+  test_env_create( env );
+  env->ctx->accdb = mini->runtime->accdb;
+  env->ctx->bank  = fd_svm_mini_bank( mini, child_idx );
+  refresh_slot_hashes( env->ctx );
+
+  fd_hash_t hash = { .ul = { 0xb1b1UL } };
+  test_add_blockhash( env, &hash, 125UL );
+
+  /* Stash a V0 txn before feature activates */
+  fd_hash_t future_hash = { .ul = { 0xc2c2UL } };
+  test_ingest_txn( env, &future_hash, 0 );
+  FD_TEST( env->ctx->metrics.stash_inserted==1UL );
+
+  /* Activate remove_transaction_v0 on the rooted bank */
+  env->ctx->bank->f.features.remove_transaction_v0 = 0UL;
+
+  /* Direct V0 txn with ALUT is dropped without reading accdb */
+  fd_pubkey_t full = { .ul = { 0xa3UL } };
+  test_put_alut( env, &full, FD_LOOKUP_TABLE_SZ_MAX );
+  ulong bytes_copied = fd_accdb_metrics( env->ctx->accdb )->bytes_copied;
+  FD_TEST( !test_resolve_alut( env, &hash, &full ) );
+  FD_TEST( fd_accdb_metrics( env->ctx->accdb )->bytes_copied==bytes_copied );
+  FD_TEST( env->ctx->metrics.txn_dropped[ FD_METRICS_ENUM_RESOLV_TXN_DROP_REASON_V_UNSUPPORTED_VERSION_IDX ]==1UL );
+
+  /* Bundle containing a V0 member fails the bundle */
+  fd_txn_m_t * txnm = fd_chunk_to_laddr( env->ctx->out_pack->mem, env->ctx->out_pack->chunk );
+  test_make_txnm( txnm, &hash, 0, 4U, 3U, 3U, NULL );
+  txnm->block_engine.bundle_id = 42UL;
+  after_frag( env->ctx, 0UL, 0UL, 1UL, fd_txn_m_realized_footprint( txnm, 1, 0 ), 0UL, 0UL, env->stem );
+  FD_TEST( env->ctx->metrics.txn_dropped[ FD_METRICS_ENUM_RESOLV_TXN_DROP_REASON_V_UNSUPPORTED_VERSION_IDX ]==2UL );
+
+  txnm = fd_chunk_to_laddr( env->ctx->out_pack->mem, env->ctx->out_pack->chunk );
+  test_make_legacy_txnm( txnm, &hash );
+  txnm->block_engine.bundle_id = 42UL;
+  after_frag( env->ctx, 0UL, 0UL, 1UL, fd_txn_m_realized_footprint( txnm, 1, 0 ), 0UL, 0UL, env->stem );
+  FD_TEST( env->ctx->metrics.txn_dropped[ FD_METRICS_ENUM_RESOLV_TXN_DROP_REASON_V_BUNDLE_PEER_FAILED_IDX ]==1UL );
+
+  /* Stashed V0 txn is dropped on flush once feature is active */
+  env->ctx->_completed_slot_msg.slot         = 250UL;
+  env->ctx->_completed_slot_msg.block_height = 250UL;
+  env->ctx->_completed_slot_msg.block_hash   = future_hash;
+  after_frag( env->ctx, 1UL, 0UL, REPLAY_SIG_SLOT_COMPLETED, sizeof(fd_replay_slot_completed_t), 0UL, 0UL, env->stem );
+  int opt_poll_in = 1, charge_busy = 0;
+  after_credit( env->ctx, env->stem, &opt_poll_in, &charge_busy );
+  FD_TEST( env->stem_seqs[0]==0UL );
+  FD_TEST( env->ctx->metrics.txn_dropped[ FD_METRICS_ENUM_RESOLV_TXN_DROP_REASON_V_UNSUPPORTED_VERSION_IDX ]==3UL );
+  FD_TEST( env->ctx->metrics.stash_removed[ FD_METRICS_ENUM_STASH_REMOVE_REASON_V_FAILED_IDX ]==1UL );
+
+  /* Legacy txn still publishes cleanly */
+  txnm = fd_chunk_to_laddr( env->ctx->out_pack->mem, env->ctx->out_pack->chunk );
+  test_make_legacy_txnm( txnm, &hash );
+  after_frag( env->ctx, 0UL, 0UL, 0UL, fd_txn_m_realized_footprint( txnm, 1, 0 ), 0UL, 0UL, env->stem );
+  FD_TEST( env->stem_seqs[0]==1UL );
+
+  test_env_destroy( env );
+}
+
 int
 main( int     argc,
       char ** argv ) {
