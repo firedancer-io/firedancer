@@ -5,6 +5,7 @@
 #include "fd_bundle_tile.h"
 #include "fd_keepalive.h"
 #include "../fd_clock_tile.h"
+#include "../fd_txn_m.h"
 #include "../tiles.h"
 #include "../metrics/generated/fd_metrics_enums.h"
 #include "../stem/fd_stem.h"
@@ -52,6 +53,7 @@ typedef struct fd_bundle_out_ctx fd_bundle_out_ctx_t;
 
 struct fd_bundle_metrics {
   ulong txn_received_cnt;
+  ulong txn_received_by_source[ FD_METRICS_ENUM_BUNDLE_TXN_SOURCE_TYPE_CNT ];
   ulong bundle_received_cnt;
   ulong packet_received_cnt;
   ulong proto_received_bytes;
@@ -505,7 +507,7 @@ int  fd_bundle_grpc_on_rx_end  ( fd_bundle_grpc_t * grpc, fd_bundle_auther_t * a
 /* Shared protobuf decoders (fd_bundle_common.c) */
 
 void fd_bundle_handle_bundle_batch    ( fd_bundle_tile_t * ctx, fd_bundle_builder_t const * builder, uint default_ip4, fd_pb_inbuf_t in );
-void fd_bundle_handle_packet_batch    ( fd_bundle_tile_t * ctx, fd_pb_inbuf_t in, uint batch_field );
+void fd_bundle_handle_packet_batch    ( fd_bundle_tile_t * ctx, fd_pb_inbuf_t in, uint batch_field, uchar source_tpu );
 void fd_bundle_handle_builder_fee_info( fd_bundle_tile_t * ctx, fd_bundle_builder_t * builder, fd_pb_inbuf_t in );
 int  fd_bundle_pb_varint              ( fd_pb_inbuf_t in, uint field_id, ulong *         out );
 int  fd_bundle_pb_submsg              ( fd_pb_inbuf_t in, uint field_id, fd_pb_inbuf_t * out );
@@ -538,7 +540,8 @@ fd_bundle_batch_publish( fd_bundle_tile_t *          ctx,
                          fd_bundle_batch_t const *   batch,
                          int                         is_engine,
                          ulong                       min_slot,
-                         ulong                       max_slot );
+                         ulong                       max_slot,
+                         uchar                       source_tpu );
 
 int
 fd_bundle_client_set_builder( fd_bundle_tile_t *    ctx,

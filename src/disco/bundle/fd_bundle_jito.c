@@ -135,7 +135,7 @@ fd_bundle_client_grpc_rx_msg( void *       app_ctx,
     fd_bundle_handle_bundle_batch( ctx, &client->builder, client->grpc.sock.server_ip4_addr, *in );
     break;
   case FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets:
-    fd_bundle_handle_packet_batch( ctx, *in, 2U );
+    fd_bundle_handle_packet_batch( ctx, *in, 2U, FD_TXN_M_TPU_SOURCE_BUNDLE );
     break;
   case FD_BUNDLE_CLIENT_REQ_Bundle_GetBlockBuilderFeeInfo:
     fd_bundle_handle_builder_fee_info( ctx, &client->builder, *in );

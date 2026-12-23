@@ -1006,6 +1006,17 @@ pack_end_reason_to_event( int reason ) {
   }
 }
 
+static int
+block_engine_result_to_event( int result ) {
+  switch( result ) {
+    case FD_PACK_BLOCK_ENGINE_RESULT_NONE:         return FD_EVENT_BLOCK_COMPLETED_BLOCK_ENGINE_RESULT_NONE;
+    case FD_PACK_BLOCK_ENGINE_RESULT_COMPLETED:    return FD_EVENT_BLOCK_COMPLETED_BLOCK_ENGINE_RESULT_COMPLETED;
+    case FD_PACK_BLOCK_ENGINE_RESULT_DISCONNECTED: return FD_EVENT_BLOCK_COMPLETED_BLOCK_ENGINE_RESULT_DISCONNECTED;
+    case FD_PACK_BLOCK_ENGINE_RESULT_MIDPOINT:     return FD_EVENT_BLOCK_COMPLETED_BLOCK_ENGINE_RESULT_MIDPOINT;
+    default:                                       FD_LOG_CRIT(( "unmapped block engine result %d", result ));
+  }
+}
+
 static void
 block_completed_event_fill_leader( fd_replay_tile_t *           ctx,
                                    fd_event_block_completed_t * ev,
@@ -1025,7 +1036,8 @@ block_completed_event_fill_leader( fd_replay_tile_t *           ctx,
   ev->bundle_txn_count = ctx->leader_stats.bundle_txn_count;
   ev->pack_start_time  = (ulong)ctx->leader_stats.pack_start_nanos;
   ev->pack_end_time    = (ulong)ctx->leader_stats.pack_end_nanos;
-  ev->pack_end_reason  = pack_end_reason_to_event( ctx->leader_stats.pack_end_reason );
+  ev->pack_end_reason     = pack_end_reason_to_event    ( ctx->leader_stats.pack_end_reason     );
+  ev->block_engine_result = block_engine_result_to_event( ctx->leader_stats.block_engine_result );
 }
 
 static void
@@ -1136,7 +1148,8 @@ report_block_completed( fd_replay_tile_t *                 ctx,
   ev->live_bank_count      = fd_banks_pool_used_cnt( ctx->banks );
   ev->is_leader    = is_leader;
 
-  ev->pack_end_reason = FD_EVENT_BLOCK_COMPLETED_PACK_END_REASON_NOT_LEADER;
+  ev->pack_end_reason     = FD_EVENT_BLOCK_COMPLETED_PACK_END_REASON_NOT_LEADER;
+  ev->block_engine_result = FD_EVENT_BLOCK_COMPLETED_BLOCK_ENGINE_RESULT_NOT_LEADER;
   if( FD_UNLIKELY( is_leader ) ) block_completed_event_fill_leader( ctx, ev, bank );
 
   ev->dead             = 0;
@@ -1505,7 +1518,8 @@ report_block_incomplete( fd_replay_tile_t * ctx,
   ev->abandoned_reason = abandoned_reason;
   ev->abandoned_time   = abandoned ? (ulong)now : 0UL;
 
-  ev->pack_end_reason = FD_EVENT_BLOCK_COMPLETED_PACK_END_REASON_NOT_LEADER;
+  ev->pack_end_reason     = FD_EVENT_BLOCK_COMPLETED_PACK_END_REASON_NOT_LEADER;
+  ev->block_engine_result = FD_EVENT_BLOCK_COMPLETED_BLOCK_ENGINE_RESULT_NOT_LEADER;
   if( FD_UNLIKELY( bank && bank->is_leader ) ) {
     block_completed_event_fill_leader( ctx, ev, bank );
     block_completed_event_fill_leader_txn_timing( ctx, ev, bank );
@@ -2695,7 +2709,8 @@ process_motor_done( fd_replay_tile_t *                 ctx,
     ctx->leader_stats.pack_block_cost  = slot_ended->pack_block_cost;
     ctx->leader_stats.pack_data_bytes  = slot_ended->pack_data_bytes;
     ctx->leader_stats.bundle_txn_count = slot_ended->bundle_txn_count;
-    ctx->leader_stats.pack_end_reason  = slot_ended->pack_end_reason;
+    ctx->leader_stats.pack_end_reason     = slot_ended->pack_end_reason;
+    ctx->leader_stats.block_engine_result = slot_ended->block_engine_result;
     ctx->leader_stats.pack_start_nanos = slot_ended->pack_start_ns;
     ctx->leader_stats.pack_end_nanos   = slot_ended->pack_end_ns;
     ctx->leader_stats.timing_table_idx = slot_ended->timing_table_idx;

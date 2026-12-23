@@ -12,8 +12,11 @@
                 "quic":   { "description": "QUIC" },
                 "udp":    { "description": "UDP" },
                 "gossip": { "description": "Gossip" },
-                "bundle": { "description": "Bundle" },
-                "txsend": { "description": "Internal vote sender", "deprecated": true }
+                "bundle":       { "description": "Bundle" },
+                "txsend":       { "description": "Internal vote sender", "deprecated": true },
+                "harmonic":     { "description": "Harmonic block engine" },
+                "harmonic_tpu": { "description": "Harmonic relayer TPU" },
+                "bam":          { "description": "BAM block engine" }
             }
         },
         "bundle_id":                { "type": "UInt64", "description": "The ID of the bundle this transaction belongs to, if any.  Zero indicates not a bundle transaction" },

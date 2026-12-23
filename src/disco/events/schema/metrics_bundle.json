@@ -141,6 +141,19 @@
             }
         },
         "txn_pending":                { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Transactions buffered and waiting to be published", "deprecated": true },
-        "txn_buffer_full_dropped":    { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Transactions from the block engine dropped because the verify tiles were too slow to keep up" }
+        "txn_buffer_full_dropped":    { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Transactions from the block engine dropped because the verify tiles were too slow to keep up" },
+        "txn_rx_by_source": {
+            "type": "Tuple",
+            "description": "Transactions received, the same as TxnRx, by source stream",
+            "aliases": {
+                "all": ["bundle", "harmonic", "harmonic_tpu", "bam"]
+            },
+            "fields": {
+                "bundle":       { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Jito or Harmonic regular bundle/packet stream" },
+                "harmonic":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Harmonic ordered block stream" },
+                "harmonic_tpu": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Harmonic relayer TPU packet stream" },
+                "bam":          { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "BAM atomic batch stream" }
+            }
+        }
     }
 }

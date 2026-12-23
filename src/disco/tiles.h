@@ -205,6 +205,11 @@ typedef struct fd_pack_resume fd_pack_resume_t;
 #define FD_PACK_END_SLOT_REASON_ABANDONED  (3)
 #define FD_PACK_END_SLOT_REASON_REPARENTED (4)
 
+#define FD_PACK_BLOCK_ENGINE_RESULT_NONE         (0)
+#define FD_PACK_BLOCK_ENGINE_RESULT_COMPLETED    (1)
+#define FD_PACK_BLOCK_ENGINE_RESULT_DISCONNECTED (2)
+#define FD_PACK_BLOCK_ENGINE_RESULT_MIDPOINT     (3)
+
 struct fd_done_packing {
   ulong microblocks_in_slot;
 
@@ -217,6 +222,7 @@ struct fd_done_packing {
   fd_pack_smallest_t pending_smallest[ 1 ];
 
   int end_slot_reason;
+  int block_engine_result;
 
   long  pack_start_ns;
   long  pack_end_ns;

@@ -10,6 +10,9 @@ enum TxnProtocol {
   TXN_PROTOCOL_GOSSIP = 3;  // Gossip
   TXN_PROTOCOL_BUNDLE = 4;  // Bundle
   TXN_PROTOCOL_TXSEND = 5 [deprecated = true];  // Internal vote sender
+  TXN_PROTOCOL_HARMONIC = 6;  // Harmonic block engine
+  TXN_PROTOCOL_HARMONIC_TPU = 7;  // Harmonic relayer TPU
+  TXN_PROTOCOL_BAM = 8;  // BAM block engine
 }
 
 // The protocol used to send the shred
@@ -213,6 +216,16 @@ enum BlockCompletedExecTaskTimingTaskType {
   BLOCK_COMPLETED_EXEC_TASK_TIMING_TASK_TYPE_LTHASH_SPEC = 4;  // A speculative addition of one account whose writers had all completed, hashed while the block was still receiving FEC sets.
   BLOCK_COMPLETED_EXEC_TASK_TIMING_TASK_TYPE_CERT_VERIFY = 5;  // Verified one footer certificate.
   BLOCK_COMPLETED_EXEC_TASK_TIMING_TASK_TYPE_VOTE_REWARDS = 6;  // Applied one slice of the footer's vote rewards.
+}
+
+// Block engine scheduling outcome for this leader slot; not_leader for blocks this validator did not produce.
+enum BlockCompletedBlockEngineResult {
+  BLOCK_COMPLETED_BLOCK_ENGINE_RESULT_UNSPECIFIED = 0;
+  BLOCK_COMPLETED_BLOCK_ENGINE_RESULT_NOT_LEADER = 1;  // Not produced by this validator.
+  BLOCK_COMPLETED_BLOCK_ENGINE_RESULT_NONE = 2;  // No block engine was configured, or the bank was reparented before pack ended the slot.
+  BLOCK_COMPLETED_BLOCK_ENGINE_RESULT_COMPLETED = 3;  // Leader slot completed with block engine scheduling enabled.
+  BLOCK_COMPLETED_BLOCK_ENGINE_RESULT_DISCONNECTED = 4;  // Leader slot fell back to local packing because the block engine was disconnected.
+  BLOCK_COMPLETED_BLOCK_ENGINE_RESULT_MIDPOINT = 5;  // Leader slot fell back to local packing because the slot midpoint passed without a valid block engine transaction.
 }
 
 // Which system C library the validator is running against.
@@ -2068,6 +2081,18 @@ message MetricsQuicRegimeDurationNanos {
   uint64 backpressure_sleeping = 10;
 }
 
+// Transactions received, the same as TxnRx, by source stream
+message MetricsBundleTxnRxBySource {
+  // Jito or Harmonic regular bundle/packet stream
+  uint64 bundle = 1;
+  // Harmonic ordered block stream
+  uint64 harmonic = 2;
+  // Harmonic relayer TPU packet stream
+  uint64 harmonic_tpu = 3;
+  // BAM atomic batch stream
+  uint64 bam = 4;
+}
+
 // Local wall clock minus server timestamp per block engine message; includes clock skew, negative clamped to 0
 message MetricsBundleMessageRxDelayNanos {
   // [0, 100000) nanos
@@ -2444,6 +2469,62 @@ message MetricsResolvRegimeDurationNanos {
   uint64 caught_up_sleeping = 9;
   // Backpressure + Sleeping
   uint64 backpressure_sleeping = 10;
+}
+
+// Time from leader slot start until pack accepted the first valid block engine transaction
+message MetricsPackBlockEngineFirstTxnDelayNanos {
+  // [0, 100000) nanos
+  uint64 b0 = 1;
+  // [100000, 183744) nanos
+  uint64 b1 = 2;
+  // [183744, 337618) nanos
+  uint64 b2 = 3;
+  // [337618, 620351) nanos
+  uint64 b3 = 4;
+  // [620351, 1139855) nanos
+  uint64 b4 = 5;
+  // [1139855, 2094410) nanos
+  uint64 b5 = 6;
+  // [2094410, 3848343) nanos
+  uint64 b6 = 7;
+  // [3848343, 7071081) nanos
+  uint64 b7 = 8;
+  // [7071081, 12992653) nanos
+  uint64 b8 = 9;
+  // [12992653, 23873158) nanos
+  uint64 b9 = 10;
+  // [23873158, 43865380) nanos
+  uint64 b10 = 11;
+  // [43865380, 80599792) nanos
+  uint64 b11 = 12;
+  // [80599792, 148096894) nanos
+  uint64 b12 = 13;
+  // [148096894, 272118443) nanos
+  uint64 b13 = 14;
+  // [272118443, 500000000) nanos
+  uint64 b14 = 15;
+  // [500000000, inf) nanos
+  uint64 b15 = 16;
+  // Sum of samples (nanos)
+  uint64 sum = 17;
+}
+
+// Block engine batches dropped at pack ingress, by reason
+message MetricsPackBlockEngineBundleDropped {
+  // Block engine batch arrived while not leader
+  uint64 not_leader = 1;
+  // Block engine batch targeted a different leader slot
+  uint64 out_of_slot_range = 2;
+}
+
+// Leader slots with a block engine configured, by outcome
+message MetricsPackBlockEngineSlotAttempted {
+  // Leader slot completed with block engine scheduling enabled
+  uint64 completed = 1;
+  // Leader slot fell back to local packing because the block engine was disconnected
+  uint64 disconnected = 2;
+  // Leader slot fell back to local packing because the slot midpoint passed without a valid block engine transaction
+  uint64 midpoint = 3;
 }
 
 // Duration that batch auctions ran for
@@ -9800,6 +9881,8 @@ message BlockCompleted {
   uint32 repair_request_fec_root_count = 78;
   // The exec tile tasks other than transaction execution and signature verification, one entry per task in dispatch order. Together with the tile indices in txn_timing this accounts for every busy interval of every exec tile, with one exception: a block demoted off its scheduler lane redoes its LtHash work once promoted again, and the LtHash tasks from before the demotion are not listed. Durations are as the scheduler sees them, from dispatch to the result landing, so they include the return hop and replay's polling delay. Empty on leader blocks and on dead and abandoned rows, and best-effort like txn_timing when no capture slot was free.
   repeated BlockCompletedExecTaskTiming exec_task_timing = 79;
+  // Block engine scheduling outcome for this leader slot; not_leader for blocks this validator did not produce.
+  BlockCompletedBlockEngineResult block_engine_result = 80;
 }
 
 // Reported once when the validator process starts. A wide fingerprint of the host, operating system, kernel, hardware, network, build, and validator configuration at launch.
@@ -10912,6 +10995,8 @@ message MetricsBundle {
   uint64 txn_pending = 38 [deprecated = true];
   // Transactions from the block engine dropped because the verify tiles were too slow to keep up
   uint64 txn_buffer_full_dropped = 39;
+  // Transactions received, the same as TxnRx, by source stream
+  MetricsBundleTxnRxBySource txn_rx_by_source = 40;
 }
 
 // Metrics of one verify tile instance, one row per sweep
@@ -11216,6 +11301,12 @@ message MetricsPack {
   MetricsPackAuctionEnded auction_ended = 55;
   // Duration that batch auctions ran for
   MetricsPackAuctionDurationNanos auction_duration_nanos = 56;
+  // Leader slots with a block engine configured, by outcome
+  MetricsPackBlockEngineSlotAttempted block_engine_slot_attempted = 57;
+  // Block engine batches dropped at pack ingress, by reason
+  MetricsPackBlockEngineBundleDropped block_engine_bundle_dropped = 58;
+  // Time from leader slot start until pack accepted the first valid block engine transaction
+  MetricsPackBlockEngineFirstTxnDelayNanos block_engine_first_txn_delay_nanos = 59;
 }
 
 // Metrics of one execle tile instance, one row per sweep

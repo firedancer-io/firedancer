@@ -1421,9 +1421,10 @@ FD_UNIT_TEST( harmonic_client_session ) {
   fd_txn_m_t const * m0 = published_txn( env, 0UL, NULL );
   fd_txn_m_t const * m1 = published_txn( env, 1UL, NULL );
   fd_txn_m_t const * m2 = published_txn( env, 2UL, NULL );
-  FD_TEST( m0->block_engine.is_engine && m0->block_engine.min_slot==500UL && m0->block_engine.max_slot==500UL && !m0->block_engine.atomic && m0->block_engine.bundle_txn_cnt==1UL );
-  FD_TEST( m1->block_engine.is_engine && m1->block_engine.min_slot==500UL && m1->block_engine.max_slot==500UL &&  m1->block_engine.atomic && m1->block_engine.bundle_txn_cnt==2UL );
-  FD_TEST( m2->block_engine.bundle_id==m1->block_engine.bundle_id );
+  FD_TEST( m0->source_tpu==FD_TXN_M_TPU_SOURCE_HARMONIC && m0->block_engine.is_engine && m0->block_engine.min_slot==500UL && m0->block_engine.max_slot==500UL && !m0->block_engine.atomic && m0->block_engine.bundle_txn_cnt==1UL );
+  FD_TEST( m1->source_tpu==FD_TXN_M_TPU_SOURCE_HARMONIC && m1->block_engine.is_engine && m1->block_engine.min_slot==500UL && m1->block_engine.max_slot==500UL &&  m1->block_engine.atomic && m1->block_engine.bundle_txn_cnt==2UL );
+  FD_TEST( m2->source_tpu==FD_TXN_M_TPU_SOURCE_HARMONIC && m2->block_engine.bundle_id==m1->block_engine.bundle_id );
+  FD_TEST( state->metrics.txn_received_by_source[ FD_METRICS_ENUM_BUNDLE_TXN_SOURCE_TYPE_V_HARMONIC_IDX ]==3UL );
 
   /* 6. SubscribeBlocks rx_end mid-slot marks block_lost and clears
         leader_pending before clearing the block sub, and keeps
@@ -1468,6 +1469,18 @@ FD_UNIT_TEST( relayer_client_session ) {
   FD_TEST( relayer->packets==FD_BUNDLE_SUB_WAIT );
   fd_relayer_client_grpc_callbacks.rx_start( relayer, FD_BUNDLE_CLIENT_REQ_Relayer_SubscribePackets );
   FD_TEST( fd_relayer_client_status( relayer )==FD_BUNDLE_STATE_CONNECTED );
+
+  uchar pkt[ 64 ];
+  fd_pb_encoder_init( enc, pkt, sizeof(pkt) );
+  FD_TEST( fd_pb_submsg_open( enc, 3U ) ); /* batch */
+  FD_TEST( fd_pb_submsg_open( enc, 1U ) ); /* packets */
+  FD_TEST( fd_pb_push_bytes( enc, 1U, "rtxn", 4UL ) );
+  FD_TEST( fd_pb_submsg_close( enc ) );
+  FD_TEST( fd_pb_submsg_close( enc ) );
+  fd_relayer_client_grpc_callbacks.rx_msg( relayer, pkt, fd_pb_encoder_out_sz( enc ), FD_BUNDLE_CLIENT_REQ_Relayer_SubscribePackets );
+  FD_TEST( published_txn_cnt( env )==1UL );
+  FD_TEST( published_txn( env, 0UL, NULL )->source_tpu==FD_TXN_M_TPU_SOURCE_HARMONIC_TPU );
+  FD_TEST( state->metrics.txn_received_by_source[ FD_METRICS_ENUM_BUNDLE_TXN_SOURCE_TYPE_V_HARMONIC_TPU_IDX ]==1UL );
 
   fd_relayer_client_reset( relayer );
   FD_TEST( 0==close( srv_sock ) );
@@ -1638,6 +1651,9 @@ FD_UNIT_TEST( bam_client_session ) {
   FD_TEST( fd_pb_submsg_close( enc ) );
   fd_bam_client_grpc_callbacks.rx_msg( bam, msg, fd_pb_encoder_out_sz( enc ), FD_BUNDLE_CLIENT_REQ_Bam_InitSchedulerStream );
   FD_TEST( published_txn_cnt( env )==2UL );
+  FD_TEST( published_txn( env, 0UL, NULL )->source_tpu==FD_TXN_M_TPU_SOURCE_BAM );
+  FD_TEST( published_txn( env, 1UL, NULL )->source_tpu==FD_TXN_M_TPU_SOURCE_BAM );
+  FD_TEST( state->metrics.txn_received_by_source[ FD_METRICS_ENUM_BUNDLE_TXN_SOURCE_TYPE_V_BAM_IDX ]==2UL );
   FD_TEST( published_txn( env, 0UL, NULL )->block_engine.is_engine==1U );
   FD_TEST( published_txn( env, 0UL, NULL )->block_engine.min_slot==0UL );
   FD_TEST( published_txn( env, 0UL, NULL )->block_engine.max_slot==600UL );

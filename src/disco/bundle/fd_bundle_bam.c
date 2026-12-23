@@ -507,7 +507,7 @@ fd_bam_handle_batch( fd_bam_client_t * client,
     if( FD_UNLIKELY( !fd_pb_tlv_skip( &in, tlv ) ) ) return 0;
   }
 
-  ulong bundle_id = fd_bundle_batch_publish( client->grpc.ctx, &client->builder, &batch, 1, 0UL, slot );
+  ulong bundle_id = fd_bundle_batch_publish( client->grpc.ctx, &client->builder, &batch, 1, 0UL, slot, FD_TXN_M_TPU_SOURCE_BAM );
   if( FD_LIKELY( bundle_id ) ) {
     client->results[ bundle_id & (FD_BUNDLE_BAM_RESULT_MAX-1UL) ] = (fd_bam_result_t){
       .bundle_id = bundle_id,

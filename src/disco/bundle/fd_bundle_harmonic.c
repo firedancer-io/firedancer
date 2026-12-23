@@ -242,7 +242,7 @@ fd_harmonic_handle_block_txn( fd_harmonic_client_t * client,
   }
 
   if( !bundle_id || bundle_id!=*cur_bundle_id ) {
-    fd_bundle_batch_publish( ctx, &client->builder, batch, 1, slot, slot );
+    fd_bundle_batch_publish( ctx, &client->builder, batch, 1, slot, slot, FD_TXN_M_TPU_SOURCE_HARMONIC );
     *batch = (fd_bundle_batch_t){ .atomic = (uchar)!!bundle_id };
     *cur_bundle_id = bundle_id;
   }
@@ -282,7 +282,7 @@ fd_harmonic_handle_block( fd_harmonic_client_t * client,
     }
     if( FD_UNLIKELY( !fd_pb_tlv_skip( &in, tlv ) ) ) goto decode_fail;
   }
-  fd_bundle_batch_publish( ctx, &client->builder, &batch, 1, slot, slot );
+  fd_bundle_batch_publish( ctx, &client->builder, &batch, 1, slot, slot, FD_TXN_M_TPU_SOURCE_HARMONIC );
   return;
 
 decode_fail:
@@ -387,7 +387,7 @@ fd_harmonic_grpc_rx_msg( void *       app_ctx,
     fd_bundle_handle_bundle_batch( ctx, &client->builder, client->grpc.sock.server_ip4_addr, *in );
     break;
   case FD_BUNDLE_CLIENT_REQ_Bundle_SubscribePackets:
-    fd_bundle_handle_packet_batch( ctx, *in, 2U );
+    fd_bundle_handle_packet_batch( ctx, *in, 2U, FD_TXN_M_TPU_SOURCE_BUNDLE );
     break;
   case FD_BUNDLE_CLIENT_REQ_Bundle_GetBlockBuilderFeeInfo:
     fd_bundle_handle_builder_fee_info( ctx, &client->builder, *in );
@@ -571,7 +571,7 @@ fd_relayer_grpc_rx_msg( void *       app_ctx,
     fd_bundle_grpc_on_auth_msg( &client->grpc, &client->auther, protobuf, protobuf_sz, request_ctx );
     break;
   case FD_BUNDLE_CLIENT_REQ_Relayer_SubscribePackets:
-    fd_bundle_handle_packet_batch( ctx, *in, 3U );
+    fd_bundle_handle_packet_batch( ctx, *in, 3U, FD_TXN_M_TPU_SOURCE_HARMONIC_TPU );
     break;
   case FD_BUNDLE_CLIENT_REQ_Relayer_GetTpuConfigs:
     fd_relayer_handle_tpu_configs( client, *in );
