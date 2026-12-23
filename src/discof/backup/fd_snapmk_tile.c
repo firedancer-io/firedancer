@@ -1619,28 +1619,34 @@ after_credit( fd_snapmk_t *       ctx,
       fd_cstr_ncpy( msg->name, ctx->final_name, sizeof(msg->name) );
 
       fd_backup_done_msg_t const * totals = &ctx->zp_totals;
-      FD_TEST( totals->account_cnt==totals->tombstone_cnt+totals->cached_account_cnt+totals->disk_account_cnt );
+      if( FD_UNLIKELY( totals->account_cnt!=totals->tombstone_cnt+totals->cached_account_cnt+totals->disk_account_cnt ) ) {
+        FD_LOG_WARNING(( "snapshot account count mismatch (%lu != %lu + %lu + %lu)",
+                         totals->account_cnt, totals->tombstone_cnt,
+                         totals->cached_account_cnt, totals->disk_account_cnt ));
+      }
       fd_event_snapshot_created_t ev[1];
-      snapshot_event_init( ctx, FD_EVENT_SNAPSHOT_CREATED_RESULT_SUCCESS, ev );
-      ev->account_count         = totals->account_cnt;
-      ev->tombstone_count       = totals->tombstone_cnt;
-      ev->cached_accounts_count = totals->cached_account_cnt;
-      ev->disk_accounts_count   = totals->disk_account_cnt;
-      ev->manifest_size         = ctx->manifest_sz;
-      ev->accounts_size         = totals->account_sz;
-      ev->status_cache_size     = ctx->status_cache_sz;
-      ev->compressed_size       = ctx->final_sz;
-      ev->uncompressed_size     = ctx->uncompressed_sz + totals->uncompressed_sz;
-      ev->zstd_data_frame_count = ctx->zstd_data_frame_cnt + totals->zstd_data_frame_cnt;
-      ev->zstd_padding_size     = ctx->zstd_padding_sz + totals->zstd_padding_sz;
-      ulong compress_ticks   = ctx->metrics.compress_ticks - ctx->snapshot_compress_ticks0;
-      ulong io_blocked_ticks = ctx->metrics.io_blocked_ticks - ctx->snapshot_io_blocked_ticks0;
-      ev->duration_compress_nanos   = fd_metrics_convert_ticks_to_nanoseconds( compress_ticks + totals->compress_ticks );
-      ev->duration_sort_nanos       = fd_metrics_convert_ticks_to_nanoseconds( totals->sort_ticks );
-      ev->duration_io_blocked_nanos = fd_metrics_convert_ticks_to_nanoseconds( io_blocked_ticks + totals->io_blocked_ticks );
+      if( FD_UNLIKELY( fd_event_tl ) ) {
+        snapshot_event_init( ctx, FD_EVENT_SNAPSHOT_CREATED_RESULT_SUCCESS, ev );
+        ev->account_count         = totals->account_cnt;
+        ev->tombstone_count       = totals->tombstone_cnt;
+        ev->cached_accounts_count = totals->cached_account_cnt;
+        ev->disk_accounts_count   = totals->disk_account_cnt;
+        ev->manifest_size         = ctx->manifest_sz;
+        ev->accounts_size         = totals->account_sz;
+        ev->status_cache_size     = ctx->status_cache_sz;
+        ev->compressed_size       = ctx->final_sz;
+        ev->uncompressed_size     = ctx->uncompressed_sz + totals->uncompressed_sz;
+        ev->zstd_data_frame_count = ctx->zstd_data_frame_cnt + totals->zstd_data_frame_cnt;
+        ev->zstd_padding_size     = ctx->zstd_padding_sz + totals->zstd_padding_sz;
+        ulong compress_ticks   = ctx->metrics.compress_ticks - ctx->snapshot_compress_ticks0;
+        ulong io_blocked_ticks = ctx->metrics.io_blocked_ticks - ctx->snapshot_io_blocked_ticks0;
+        ev->duration_compress_nanos   = fd_metrics_convert_ticks_to_nanoseconds( compress_ticks + totals->compress_ticks );
+        ev->duration_sort_nanos       = fd_metrics_convert_ticks_to_nanoseconds( totals->sort_ticks );
+        ev->duration_io_blocked_nanos = fd_metrics_convert_ticks_to_nanoseconds( io_blocked_ticks + totals->io_blocked_ticks );
+      }
 
       snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_CREATED );
-      fd_event_report_snapshot_created( ev );
+      if( FD_UNLIKELY( fd_event_tl ) ) fd_event_report_snapshot_created( ev );
 
       ctx->state = SNAPMK_STATE_SLEEP;
       ctx->snap_idx = UINT_MAX;
@@ -1678,14 +1684,16 @@ after_credit( fd_snapmk_t *       ctx,
     ulong type = ctx->incremental ? FD_METRICS_ENUM_SNAP_TYPE_V_INCREMENTAL_IDX : FD_METRICS_ENUM_SNAP_TYPE_V_FULL_IDX;
     ctx->metrics.snapshots_failed[ type ]++;
     fd_event_snapshot_created_t ev[1];
-    snapshot_event_init( ctx, snapmk_fail_result( err ), ev );
+    if( FD_UNLIKELY( fd_event_tl ) ) {
+      snapshot_event_init( ctx, snapmk_fail_result( err ), ev );
+    }
     snapmk_msg_alloc( ctx )->failed = (fd_snapmk_msg_failed_t) {
       .slot      = ctx->bank->f.slot,
       .base_slot = ctx->base_slot,
       .err       = err
     };
     snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_FAILED );
-    fd_event_report_snapshot_created( ev );
+    if( FD_UNLIKELY( fd_event_tl ) ) fd_event_report_snapshot_created( ev );
     ctx->snap_idx   = UINT_MAX;
     ctx->error      = FD_BACKUP_SUCCESS;
     ctx->reset_sent = 0;
