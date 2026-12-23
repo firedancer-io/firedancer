@@ -165,7 +165,7 @@ that last ran it.
 | `in_progress` | 2 | A handoff or identity switch is running on the local or the remote validator | Wait for it to finish |
 | `no_holder_address` | 2 | Gossip did not show a validator running the identity | Wait for gossip, or pass `--address` |
 | `not_holder` | 2 | The validator at the given address does not run the identity | Check `--address`, or wait for gossip to show the validator that runs the identity |
-| `no_peer` | 2 | No validator running the identity responded at the given address | Check the address, port and firewall, that failover is enabled there |
+| `no_peer` | 2 | No peer authenticated before the deadline | Check the address, port, firewall and failover settings, then check both logs for identity or protocol version mismatches |
 | `handed_off` | 2 | The local validator handed the identity off and waits for the remote validator's answer | Wait |
 | `no_final_history` | 2 | The remote validator has no vote history for its last vote yet | Wait for the remote validator to vote |
 | `replay_behind` | 2 | The local validator's replay is too far behind the finality anchor of the vote history | Wait for the local validator to catch up |

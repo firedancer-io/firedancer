@@ -4,11 +4,45 @@
 /* Failover protocol messages and pure session transitions */
 
 #include "../../util/fd_util_base.h"
+#include "../../ballet/sha256/fd_sha256.h"
 #include "../../ballet/sha512/fd_sha512.h"
 #include "../../disco/keyguard/fd_keyguard.h"
 
 /* Protocol version */
-#define FD_FAILOVER_VERSION (1U)
+#define FD_FAILOVER_ADMISSION_VERSION_V1      (1U)
+#define FD_FAILOVER_ADMISSION_VERSION_DEFAULT FD_FAILOVER_ADMISSION_VERSION_V1
+
+static inline int
+fd_failover_admission_version_supported( ushort version ) {
+  return version==FD_FAILOVER_ADMISSION_VERSION_V1;
+}
+
+#define FD_FAILOVER_VERSION_V1      (1U)
+#define FD_FAILOVER_VERSION_DEFAULT (fd_failover_versions[0].version)
+
+#define FD_FAILOVER_AUTH_ED25519 (1U)
+
+struct fd_failover_version {
+  ushort       version;
+  ushort       auth;
+  char const * alpn;
+};
+typedef struct fd_failover_version fd_failover_version_t;
+
+extern fd_failover_version_t const fd_failover_versions[];
+extern ulong                 const fd_failover_version_cnt;
+
+static inline fd_failover_version_t const *
+fd_failover_version_query( ushort version ) {
+  for( ulong idx=0UL; idx<fd_failover_version_cnt; idx++ )
+    if( fd_failover_versions[idx].version==version ) return &fd_failover_versions[idx];
+  return NULL;
+}
+
+static inline int
+fd_failover_version_supported( ushort version ) {
+  return !!fd_failover_version_query( version );
+}
 
 /* The default port for a handoff. */
 #define FD_FAILOVER_DEFAULT_PORT ((ushort)8010)
@@ -47,6 +81,9 @@
 #define FD_FAILOVER_HELLO_ERR_BOOT_ID    (6)
 #define FD_FAILOVER_HELLO_ERR_MODE       (7)
 #define FD_FAILOVER_HELLO_ERR_PROOF      (8)
+#define FD_FAILOVER_HELLO_ERR_TLS_PARSE  (9)
+#define FD_FAILOVER_HELLO_ERR_TLS_VER   (10)
+#define FD_FAILOVER_HELLO_ERR_TLS_SIG   (11)
 
 /* Upper bound on the vote history payload in alpenglow mode,
    FD_VOTOR_HIST_SER_MAX is 5274 bytes. */
@@ -55,7 +92,8 @@
 
 /* Wire protocol message bodies. Little endian, packed, fixed layout. */
 struct __attribute__((packed)) fd_failover_hello {
-  ushort version;             /* FD_FAILOVER_VERSION */
+  ushort version;             /* admission start: FD_FAILOVER_ADMISSION_VERSION_*,
+                                 challenge and session HELLO: FD_FAILOVER_VERSION_* */
   uchar  staked_pubkey[ 32 ]; /* the identity this pair hands off */
   uchar  holds;               /* 1 when this host runs staked_pubkey at pairing, else 0 */
   uchar  mode;                /* FD_FAILOVER_MODE_* consensus */
@@ -69,6 +107,8 @@ FD_STATIC_ASSERT( sizeof(fd_failover_hello_t)==64UL, wire_layout );
 #define FD_FAILOVER_ADMISSION_MAGIC  (0x314d44414c494146UL)
 #define FD_FAILOVER_ADMISSION_MAX    (2048UL)
 #define FD_FAILOVER_CLIENT_HELLO_MAX (1792UL)
+#define FD_FAILOVER_TRANSCRIPT_SZ    FD_SHA256_HASH_SZ
+#define FD_FAILOVER_ADMISSION_SIG_SZ (64UL)
 
 struct __attribute__((packed)) fd_failover_admission_start {
   ulong               magic;
@@ -89,7 +129,7 @@ FD_STATIC_ASSERT( sizeof(fd_failover_admission_challenge_t)==104UL, admission_ch
 
 struct __attribute__((packed)) fd_failover_admission_response {
   ushort server_flight_sz;
-  uchar  proof[ 64 ];
+  uchar  proof[ FD_FAILOVER_ADMISSION_SIG_SZ ];
 };
 typedef struct fd_failover_admission_response fd_failover_admission_response_t;
 FD_STATIC_ASSERT( sizeof(fd_failover_admission_response_t)==66UL, admission_response_layout );
@@ -149,6 +189,10 @@ FD_STATIC_ASSERT( sizeof(fd_failover_handoff_result_t)==16UL, wire_layout );
 
 FD_PROTOTYPES_BEGIN
 
+int
+fd_failover_start_hello_check( fd_failover_hello_t const * self,
+                               fd_failover_hello_t const * peer );
+
 /* Checks a peer's HELLO against ours and returns FD_FAILOVER_HELLO_OK or
    the first fatal error.  The checks are symmetric on both nodes. */
 int
@@ -162,19 +206,19 @@ void
 fd_failover_admission_hash( fd_failover_admission_start_t const *     start,
                             uchar const *                             client_hello,
                             fd_failover_admission_challenge_t const * challenge,
-                            uchar                                     out[ 32 ] );
+                            uchar                                     out[ FD_FAILOVER_TRANSCRIPT_SZ ] );
 
 void
-fd_failover_response_hash( uchar const   transcript[ 32 ],
-                           uchar const   client_proof[ 64 ],
+fd_failover_response_hash( uchar const   transcript[ FD_FAILOVER_TRANSCRIPT_SZ ],
+                           uchar const   client_proof[ FD_FAILOVER_ADMISSION_SIG_SZ ],
                            uchar const * server_flight,
                            ushort        server_flight_sz,
-                           uchar         out[ 32 ] );
+                           uchar         out[ FD_FAILOVER_TRANSCRIPT_SZ ] );
 
 void
 fd_failover_proof_msg( uchar       out[ FD_KEYGUARD_FAILOVER_PROOF_SZ ],
                        int         server,
-                       uchar const transcript[ 32 ] );
+                       uchar const transcript[ FD_FAILOVER_TRANSCRIPT_SZ ] );
 
 /* Validate a handoff request or response. */
 int

@@ -1,5 +1,6 @@
 #include "fd_failover_channel.c"
 #include "fd_failover_tile.c"
+#include "test_failover_tls.h"
 #include "../../ballet/ed25519/fd_ed25519.h"
 
 #include <fcntl.h>
@@ -42,6 +43,7 @@ controller_init( int holds ) {
   stem_init();
   fd_failover_tile_ctx_t * ctx = ctl;
   fd_memset( ctx, 0, sizeof(fd_failover_tile_ctx_t) );
+  ctx->hello.version = FD_FAILOVER_VERSION_DEFAULT;
   ctx->hello.holds   = (uchar)holds;
   ctx->hello.mode    = (uchar)FD_FAILOVER_MODE_ALPENGLOW;
   ctx->hello.boot_id = OUR_BOOT_ID;
@@ -1515,6 +1517,43 @@ test_restarted_holder_heard( void ) {
   controller_fini( ctx );
 }
 
+static void
+test_incompatible_offer_preserves_sighting( void ) {
+  int busy = 0;
+  fd_failover_tile_ctx_t * ctx = controller_init( 0 );
+  fd_failover_channel_t * ch = ctx->channel;
+  ctx->target_since = 1000L-FD_FAILOVER_GOSSIP_FRESH_NANOS;
+  pair( ctx, 77UL, 1, 1000L );
+  poll_peer( ctx, 1000L, &busy );
+  FD_TEST( ctx->holder_seen_at==1000L );
+  hang_up( ctx, 1001L );
+
+  fd_tls_sign_t signer = { .ctx=ctx, .sign_fn=sign_ed25519 };
+  FD_TEST( !fd_failover_tls_ctx_init( &ch->tls_ctx, ctx->hello.staked_pubkey, signer ) );
+  fd_failover_admission_start_t offer = { .magic=FD_FAILOVER_ADMISSION_MAGIC, .hello=ctx->hello };
+  offer.hello.version = FD_FAILOVER_ADMISSION_VERSION_DEFAULT;
+  offer.hello.boot_id = 77UL;
+  offer.hello.holds   = 1U;
+  uchar client_hello[ FD_FAILOVER_CLIENT_HELLO_MAX+sizeof(fd_tlsrec_hdr_t) ];
+  offer.client_hello_sz = (ushort)test_client_hello( client_hello, sizeof(client_hello), (uchar const *)ALPN_V2, sizeof(ALPN_V2)-1UL, 1 );
+  int sockets[2];
+  FD_TEST( !socketpair( AF_UNIX, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, sockets ) );
+  start( ch, UNAUTHENTICATED_IDX, sockets[0], FD_IP4_ADDR(10,0,0,2), 2000L, PHASE_START_RECV );
+  FD_TEST( send( sockets[1], &offer, sizeof(offer), MSG_NOSIGNAL )==(long)sizeof(offer) );
+  poll_peer( ctx, 2000L, &busy );
+  FD_TEST( ch->candidates[ UNAUTHENTICATED_IDX ].rx_used==sizeof(offer) );
+  FD_TEST( send( sockets[1], client_hello, offer.client_hello_sz, MSG_NOSIGNAL )==(long)offer.client_hello_sz );
+  poll_peer( ctx, 2001L, &busy );
+  FD_TEST( !ch->live && ch->generation==1UL );
+  close( sockets[1] );
+
+  FD_TEST( ctx->holder_seen_at==1000L );
+  long expires = 1000L+FD_FAILOVER_GOSSIP_FRESH_NANOS;
+  FD_TEST( operator_promote( ctx, FD_ADMINCTL_FAILOVER_FLAG_TAKEOVER, expires-1L )==FD_FAILOVER_CONTROL_RESULT_HOLDER_LIVE );
+  FD_TEST( operator_promote( ctx, FD_ADMINCTL_FAILOVER_FLAG_TAKEOVER, expires    )==FD_FAILOVER_CMD_PENDING );
+  controller_fini( ctx );
+}
+
 /* test_quick_wait_reaches_holder: the quick wait covers a dial nobody
    answers, a demotion under way gets the full deadline. */
 static void
@@ -1632,6 +1671,7 @@ main( int argc, char ** argv ) {
   test_session_wait();
   test_demoter_is_a_sighting();
   test_restarted_holder_heard();
+  test_incompatible_offer_preserves_sighting();
   test_quick_wait_reaches_holder();
   test_listen_slot();
   FD_LOG_NOTICE(( "pass" ));

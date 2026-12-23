@@ -1,4 +1,5 @@
 #include "fd_failover_proto.h"
+#include "../../ballet/hex/fd_hex.h"
 #include "../../choreo/votor/fd_votor_hist.h"
 #include "../../util/fd_util.h"
 
@@ -8,7 +9,7 @@ fill_hello( fd_failover_hello_t * h,
             uchar                 staked,
             uchar                 holds ) {
   fd_memset( h, 0, sizeof(fd_failover_hello_t) );
-  h->version = (ushort)FD_FAILOVER_VERSION;
+  h->version = (ushort)FD_FAILOVER_VERSION_V1;
   fd_memset( h->staked_pubkey, staked, 32UL );
   h->holds   = holds;
   h->mode    = (uchar)FD_FAILOVER_MODE_ALPENGLOW;
@@ -20,10 +21,22 @@ test_hello( void ) {
   fd_failover_hello_t holder, other;
   fill_hello( &holder, 1U, 0xAA, 1 );
   fill_hello( &other,  2U, 0xAA, 0 );
+  FD_TEST( fd_failover_admission_version_supported( FD_FAILOVER_ADMISSION_VERSION_DEFAULT ) );
+  other.version = FD_FAILOVER_ADMISSION_VERSION_V1;
+  holder.version = 0U;
+  FD_TEST( fd_failover_start_hello_check( &holder, &other )==FD_FAILOVER_HELLO_OK );
+  FD_TEST( fd_failover_hello_check( &holder, &other )==FD_FAILOVER_HELLO_ERR_VERSION );
+  holder.version = other.version = FD_FAILOVER_VERSION_V1;
   FD_TEST( fd_failover_hello_check( &holder, &other )==FD_FAILOVER_HELLO_OK );
   FD_TEST( fd_failover_hello_check( &other, &holder )==FD_FAILOVER_HELLO_OK );
   uchar unsupported[] = { 0U, 2U, 255U };
   for( ulong i=0UL; i<sizeof(unsupported); i++ ) {
+    other.version = unsupported[ i ];
+    FD_TEST( fd_failover_start_hello_check( &holder, &other )==FD_FAILOVER_HELLO_ERR_VERSION );
+    FD_TEST( fd_failover_hello_check( &holder, &other )==FD_FAILOVER_HELLO_ERR_VERSION );
+    holder.version = other.version;
+    FD_TEST( fd_failover_hello_check( &holder, &other )==FD_FAILOVER_HELLO_ERR_VERSION );
+    holder.version = other.version = FD_FAILOVER_VERSION_V1;
     other.mode = unsupported[ i ];
     FD_TEST( fd_failover_hello_check( &holder, &other )==FD_FAILOVER_HELLO_ERR_MODE );
     holder.mode = other.mode;
@@ -33,12 +46,39 @@ test_hello( void ) {
   /* A different staked key is refused. */
   fill_hello( &holder, 1U, 0xAA, 1 );
   fill_hello( &other,  2U, 0xAC, 0 );
+  FD_TEST( fd_failover_start_hello_check( &holder, &other )==FD_FAILOVER_HELLO_ERR_STAKED );
   FD_TEST( fd_failover_hello_check( &holder, &other )==FD_FAILOVER_HELLO_ERR_STAKED );
   /* So are our own HELLO, as when we dial ourselves, and two holders. */
   fill_hello( &other,  1U, 0xAA, 0 );
   FD_TEST( fd_failover_hello_check( &holder, &other )==FD_FAILOVER_HELLO_ERR_SELF );
   fill_hello( &other,  2U, 0xAA, 1 );
   FD_TEST( fd_failover_hello_check( &holder, &other )==FD_FAILOVER_HELLO_ERR_BOTH_HOLD );
+}
+
+static void
+test_admission_v1( void ) {
+  fd_failover_admission_start_t start = { .magic=FD_FAILOVER_ADMISSION_MAGIC, .client_hello_sz=3U };
+  fd_failover_admission_challenge_t challenge = { .magic=FD_FAILOVER_ADMISSION_MAGIC };
+  fill_hello( &start.hello,     2U, 0xAA, 0 );
+  fill_hello( &challenge.hello, 1U, 0xAA, 1 );
+  start.hello.version = FD_FAILOVER_ADMISSION_VERSION_V1;
+  fd_memset( start.nonce,     0x11, sizeof(start.nonce) );
+  fd_memset( challenge.nonce, 0x22, sizeof(challenge.nonce) );
+
+  uchar expected[ FD_FAILOVER_TRANSCRIPT_SZ ];
+  uchar transcript[ FD_FAILOVER_TRANSCRIPT_SZ ];
+  uchar msg[ FD_KEYGUARD_FAILOVER_PROOF_SZ ];
+  FD_TEST( fd_hex_decode( expected, "8125289c6201484a820e89e9682d6851ef8419b561588efea04f2fbe4504fad0", sizeof(expected) )==sizeof(expected) );
+  fd_failover_admission_hash( &start, (uchar const *)"abc", &challenge, transcript );
+  fd_failover_proof_msg( msg, 0, transcript );
+  FD_TEST( fd_memeq( msg, "FD_FAILOVER_CLI1", 16UL ) && fd_memeq( msg+16, expected, sizeof(expected) ) );
+
+  uchar proof[ FD_FAILOVER_ADMISSION_SIG_SZ ];
+  fd_memset( proof, 0xA5, sizeof(proof) );
+  FD_TEST( fd_hex_decode( expected, "5f22b1246e8107d2e9db9492eb66e401ad72f91610f517d64ac0b61552d62e62", sizeof(expected) )==sizeof(expected) );
+  fd_failover_response_hash( transcript, proof, (uchar const *)"xyz", 3U, transcript );
+  fd_failover_proof_msg( msg, 1, transcript );
+  FD_TEST( fd_memeq( msg, "FD_FAILOVER_SRV1", 16UL ) && fd_memeq( msg+16, expected, sizeof(expected) ) );
 }
 
 static void
@@ -88,6 +128,7 @@ int
 main( int argc, char ** argv ) {
   fd_boot( &argc, &argv );
   test_hello();
+  test_admission_v1();
   test_demoted_decode();
   test_handoff_decode();
   FD_LOG_NOTICE(( "pass" ));

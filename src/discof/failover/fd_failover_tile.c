@@ -347,7 +347,7 @@ sign_ed25519( void *      signer_ctx,
 /* Pre-admission proof */
 static void
 sign_proof( void *      signer_ctx,
-            uchar       sig[ 64 ],
+            uchar       sig[ FD_FAILOVER_ADMISSION_SIG_SZ  ],
             uchar const msg[ FD_KEYGUARD_FAILOVER_PROOF_SZ ] ) {
   fd_failover_tile_ctx_t * ctx = signer_ctx;
   fd_keyguard_client_sign( ctx->keyguard_client, sig, msg, FD_KEYGUARD_FAILOVER_PROOF_SZ, FD_KEYGUARD_SIGN_TYPE_ED25519 );
@@ -396,7 +396,7 @@ privileged_init( fd_topo_t const *      topo,
   ctx->adopt_anchor     = FD_FAILOVER_SLOT_NULL;
   ctx->empty_vote_after = FD_FAILOVER_SLOT_NULL;
 
-  ctx->hello.version = (ushort)FD_FAILOVER_VERSION;
+  ctx->hello.version = (ushort)FD_FAILOVER_VERSION_DEFAULT;
   ctx->hello.holds   = (uchar)holds_identity( ctx );
   ctx->hello.mode    = (uchar)FD_FAILOVER_MODE_ALPENGLOW;
   while( FD_UNLIKELY( !ctx->hello.boot_id ) ) FD_TEST( fd_rng_secure( &ctx->hello.boot_id, sizeof(ulong) ) );

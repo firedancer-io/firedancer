@@ -43,10 +43,12 @@ FD_STATIC_ASSERT( FD_FAILOVER_CHANNEL_SESSION_MAX>=2UL, session_pool_capacity );
 FD_STATIC_ASSERT( FD_FAILOVER_CHANNEL_KEEPALIVE_NANOS>=2L && FD_FAILOVER_CHANNEL_IDLE_NANOS>0L, keepalive_params );
 
 FD_STATIC_ASSERT( FD_KEYGUARD_FAILOVER_PROOF_SZ<=FD_TLS_CV_SIGN_SZ, admission_sign_mtu );
+FD_STATIC_ASSERT( FD_FAILOVER_ADMISSION_SIG_SZ==FD_ED25519_SIG_SZ, admission_sig_size );
 FD_STATIC_ASSERT( FD_FAILOVER_CLIENT_HELLO_MAX+sizeof(fd_tlsrec_hdr_t)+sizeof(fd_failover_admission_start_t)<=FD_FAILOVER_ADMISSION_MAX, admission_buffer );
 
 /* A HELLO whose identity does not match the key that was TLS authenticated */
-#define HELLO_ERR_TLS_KEY (-1)
+#define HELLO_ERR_TLS_KEY  (-1)
+#define HELLO_ERR_MISMATCH (-2)
 
 /* Logging: What the dialer specifically waits for during each phase. */
 static char const *
@@ -75,8 +77,8 @@ struct candidate {
   fd_failover_admission_start_t     start;
   fd_failover_admission_challenge_t challenge;
   uchar                             client_hello[ FD_FAILOVER_CLIENT_HELLO_MAX+sizeof(fd_tlsrec_hdr_t) ];
-  uchar                             transcript[ 32 ];
-  uchar                             client_proof[ 64 ];
+  uchar                             transcript[ FD_FAILOVER_TRANSCRIPT_SZ ];
+  uchar                             client_proof[ FD_FAILOVER_ADMISSION_SIG_SZ ];
   fd_failover_hello_t               hello;
   uchar                             rx[ FD_FAILOVER_ADMISSION_MAX ];
   uchar                             tx[ FD_FAILOVER_ADMISSION_MAX ];
@@ -287,7 +289,7 @@ fd_failover_channel_set_identity( fd_failover_channel_t *     ch,
                                   fd_tls_sign_t               signer,
                                   fd_failover_proof_signer_t  proof_signer,
                                   fd_failover_hello_t const * hello ) {
-  if( !proof_signer.sign_fn || !signer.sign_fn ) return -1;
+  if( !proof_signer.sign_fn || !signer.sign_fn || !fd_failover_version_supported( hello->version ) ) return -1;
   discard( ch );
   /* An identity change requires a fresh session. */
   ch->known_addr   = 0U;
@@ -521,7 +523,7 @@ decode( fd_failover_channel_t * ch,
   uchar *            rx  = ch->sessions[ c->session ].rx;
   uchar const *      data;
   ulong              frame_sz;
-  int                err = fd_failover_wire_decode( rx, c->rx_used, type, &data, payload_sz, &frame_sz );
+  int                err = fd_failover_wire_decode( rx, c->local_hello.version, c->rx_used, type, &data, payload_sz, &frame_sz );
   if( err==FD_FAILOVER_WIRE_ERR_AGAIN ) return 0;
   if( err ) { lose( ch, idx, now, "it sent a malformed frame" ); return -1; }
   fd_memcpy( payload, data, *payload_sz );
@@ -535,7 +537,11 @@ static char const *
 hello_err_cstr( int err ) {
   switch( err ) {
   case HELLO_ERR_TLS_KEY:                return "the key TLS authenticated is not the failover identity";
-  case FD_FAILOVER_HELLO_ERR_VERSION:    return "the protocol version differs";
+  case HELLO_ERR_MISMATCH:               return "the HELLO inside TLS differs from the admitted HELLO";
+  case FD_FAILOVER_HELLO_ERR_VERSION:    return "the failover protocol versions are incompatible";
+  case FD_FAILOVER_HELLO_ERR_TLS_PARSE:  return "it sent a malformed TLS ClientHello";
+  case FD_FAILOVER_HELLO_ERR_TLS_VER:    return "it did not offer TLS 1.3";
+  case FD_FAILOVER_HELLO_ERR_TLS_SIG:    return "it offered no compatible TLS signature algorithm";
   case FD_FAILOVER_HELLO_ERR_STAKED:     return "the failover identity differs";
   case FD_FAILOVER_HELLO_ERR_SELF:       return "its boot id is ours, this machine dialed itself";
   case FD_FAILOVER_HELLO_ERR_BOTH_HOLD:  return "both machines run the identity";
@@ -554,9 +560,11 @@ refuse_hello( fd_failover_channel_t * ch,
               long                    now ) {
   int proven = c->dialed || c->phase>=PHASE_TLS_START;
   if( !proven && now<ch->refused_log_at ) { ch->refused_cnt++; return; }
-  FD_LOG_WARNING(( "rejected the failover peer at `" FD_IP4_ADDR_FMT "`, %s%s%lu%s",
-                   FD_IP4_ADDR_FMT_ARGS( c->address ), hello_err_cstr( err ),
-                   ch->refused_cnt ? ", and " : "", ch->refused_cnt, ch->refused_cnt ? " more unproven peers since the last such line" : "" ));
+  char suppressed[ 96 ] = "";
+  if( !proven && ch->refused_cnt )
+    fd_cstr_printf( suppressed, sizeof(suppressed), NULL, ", suppressed %lu other unproven peer refusals", ch->refused_cnt );
+  FD_LOG_WARNING(( "rejected the failover peer at `" FD_IP4_ADDR_FMT "`, %s%s",
+                   FD_IP4_ADDR_FMT_ARGS( c->address ), hello_err_cstr( err ), suppressed ));
   if( !proven ) {
     ch->refused_cnt    = 0UL;
     ch->refused_log_at = fd_long_sat_add( now, FD_FAILOVER_LOG_INTERVAL_NANOS );
@@ -642,6 +650,7 @@ connect_candidate( fd_failover_channel_t * ch,
     .hello=c->local_hello,
     .client_hello_sz=(ushort)hello_sz
   };
+  c->start.hello.version = FD_FAILOVER_ADMISSION_VERSION_DEFAULT;
   if( !fd_rng_secure( c->start.nonce, sizeof(c->start.nonce) ) ) {
     drop( ch, idx, now );
     return 0;
@@ -674,7 +683,7 @@ handshake_candidate( fd_failover_channel_t * ch,
   /* TLS authenticated a key, send the HELLO! */
   c->phase = PHASE_HELLO;
   if( c->dialed ) {
-    c->tx_used = fd_failover_wire_encode( s->tx, FD_FAILOVER_MSG_HELLO,
+    c->tx_used = fd_failover_wire_encode( s->tx, c->local_hello.version, FD_FAILOVER_MSG_HELLO,
                                           (uchar const *)&c->local_hello, sizeof(c->local_hello) );
   }
   return 1;
@@ -697,9 +706,10 @@ read_candidate_hello( fd_failover_channel_t * ch,
   }
 
   /* HELLO and TLS must match admission. */
-  int err = fd_memeq( payload, &c->hello, sizeof(c->hello) ) &&
-            fd_memeq( c->hello.staked_pubkey, ch->sessions[ c->session ].tls.peer_pubkey, 32UL )
-          ? fd_failover_hello_check( &c->local_hello, &c->hello ) : HELLO_ERR_TLS_KEY;
+  int err;
+  if( !fd_memeq( payload, &c->hello, sizeof(c->hello) ) ) err = HELLO_ERR_MISMATCH;
+  else if( !fd_memeq( c->hello.staked_pubkey, ch->sessions[ c->session ].tls.peer_pubkey, 32UL ) ) err = HELLO_ERR_TLS_KEY;
+  else err = fd_failover_hello_check( &c->local_hello, &c->hello );
   if( err!=FD_FAILOVER_HELLO_OK ) {
     refuse_hello( ch, c, err, now );
     drop( ch, idx, now );
@@ -709,7 +719,7 @@ read_candidate_hello( fd_failover_channel_t * ch,
   /* The peer is authenticated. */
   c->phase = PHASE_READY;
   if( !c->dialed ) {
-    c->tx_used = fd_failover_wire_encode( ch->sessions[ c->session ].tx, FD_FAILOVER_MSG_HELLO,
+    c->tx_used = fd_failover_wire_encode( ch->sessions[ c->session ].tx, c->local_hello.version, FD_FAILOVER_MSG_HELLO,
                                           (uchar const *)&c->local_hello, sizeof(c->local_hello) );
     if( flush( ch, idx, now, busy )!=0 ) return 0; /* Remain READY until output drains, unless the write fails. */
   }
@@ -739,9 +749,9 @@ pair_candidate( fd_failover_channel_t * ch,
   ch->expected_close = 0;
   *busy = 1;
 
-  FD_LOG_NOTICE(( "paired with the failover peer at `" FD_IP4_ADDR_FMT "` via %s, %s, boot id %016lx",
+  FD_LOG_NOTICE(( "paired with the failover peer at `" FD_IP4_ADDR_FMT "` via %s, protocol v%hu, %s, boot id %016lx",
                   FD_IP4_ADDR_FMT_ARGS( c->address ), c->dialed ? "outbound dial" : "listener",
-                  c->hello.holds ? "it runs the identity" : "it does not run the identity", c->hello.boot_id ));
+                  c->hello.version, c->hello.holds ? "it runs the identity" : "it does not run the identity", c->hello.boot_id ));
 }
 
 static int
@@ -770,7 +780,7 @@ write_admission( struct candidate * c, int * busy ) {
 }
 
 static int
-verify_admission_proof( fd_failover_channel_t * ch, struct candidate * c, int server, uchar const sig[ 64 ] ) {
+verify_admission_proof( fd_failover_channel_t * ch, struct candidate * c, int server, uchar const sig[ FD_FAILOVER_ADMISSION_SIG_SZ ] ) {
   uchar msg[ FD_KEYGUARD_FAILOVER_PROOF_SZ ];
   fd_failover_proof_msg( msg, server, c->transcript );
   return fd_ed25519_verify( msg, sizeof(msg), sig, c->local_hello.staked_pubkey, ch->sha )==FD_ED25519_SUCCESS;
@@ -782,7 +792,7 @@ sign_admission_proof( fd_failover_channel_t * ch, struct candidate * c, int serv
   fd_failover_proof_msg( msg, server, c->transcript );
   ch->proof_signer.sign_fn( ch->proof_signer.ctx, c->tx, msg );
   if( fd_ed25519_verify( msg, sizeof(msg), c->tx, c->local_hello.staked_pubkey, ch->sha )!=FD_ED25519_SUCCESS ) return 0;
-  c->tx_used = 64UL;
+  c->tx_used = FD_FAILOVER_ADMISSION_SIG_SZ;
   c->tx_sent = 0UL;
   return 1;
 }
@@ -799,9 +809,9 @@ verify_credit( fd_failover_channel_t * ch, long now ) {
 static void
 service_admission( fd_failover_channel_t * ch, ulong idx, long now, int * busy ) {
   struct candidate * c = &ch->candidates[idx];
-  int          rc      = 1;
-  int          refused = 0;
-  char const * why     = NULL;
+  int          rc        = 1;
+  int          hello_err = FD_FAILOVER_HELLO_OK;
+  char const * why       = NULL;
   switch( c->phase ) {
   case PHASE_START_SEND:
   case PHASE_CHALLENGE_SEND:
@@ -833,20 +843,19 @@ service_admission( fd_failover_channel_t * ch, ulong idx, long now, int * busy )
     if( !rc ) return;
     if( goal==sizeof(c->start) ) {
       fd_memcpy( &c->start, c->rx, sizeof(c->start) );
-      if( c->start.magic!=FD_FAILOVER_ADMISSION_MAGIC ||
-          c->start.client_hello_sz<=sizeof(fd_tlsrec_hdr_t) ||
-          c->start.client_hello_sz>sizeof(c->client_hello) ) break;
-      int err = fd_failover_hello_check( &c->local_hello, &c->start.hello );
-      if( err ) { refuse_hello( ch, c, err, now ); refused = 1; break; }
+      if( c->start.magic!=FD_FAILOVER_ADMISSION_MAGIC ) break;
+      hello_err = c->start.client_hello_sz<=sizeof(fd_tlsrec_hdr_t) || c->start.client_hello_sz>sizeof(c->client_hello)
+                ? FD_FAILOVER_HELLO_ERR_TLS_PARSE
+                : fd_failover_start_hello_check( &c->local_hello, &c->start.hello );
+      if( hello_err ) break;
       return;
     }
     fd_memcpy( c->client_hello, c->rx+sizeof(c->start), c->start.client_hello_sz );
-    fd_tlsrec_hdr_t hdr;
-    fd_memcpy( &hdr, c->client_hello, sizeof(hdr) );
-    if( hdr.content_type!=FD_TLS_REC_HANDSHAKE ||
-        (ulong)fd_ushort_bswap( hdr.length )+sizeof(hdr)!=c->start.client_hello_sz ||
-        c->client_hello[ sizeof(hdr) ]!=FD_TLS_MSG_CLIENT_HELLO ) break;
+    ushort version;
+    hello_err = fd_failover_tls_negotiate( &ch->tls_ctx, c->client_hello, c->start.client_hello_sz, &version );
+    if( hello_err ) break;
     c->hello = c->start.hello;
+    c->hello.version = c->local_hello.version = version;
     c->challenge = (fd_failover_admission_challenge_t){ .magic=FD_FAILOVER_ADMISSION_MAGIC, .hello=c->local_hello };
     if( !fd_rng_secure( c->challenge.nonce, sizeof(c->challenge.nonce) ) ) break;
     fd_failover_admission_hash( &c->start, c->client_hello, &c->challenge, c->transcript );
@@ -857,20 +866,27 @@ service_admission( fd_failover_channel_t * ch, ulong idx, long now, int * busy )
     c->phase = PHASE_CHALLENGE_SEND;
     return;
   }
-  case PHASE_CHALLENGE_RECV:
+  case PHASE_CHALLENGE_RECV: {
     rc = read_admission( c, sizeof(c->challenge), busy );
     if( rc<0 ) break;
     if( !rc ) return;
     fd_memcpy( &c->challenge, c->rx, sizeof(c->challenge) );
     if( c->challenge.magic!=FD_FAILOVER_ADMISSION_MAGIC ) break;
-    int err = fd_failover_hello_check( &c->local_hello, &c->challenge.hello );
-    if( err ) { refuse_hello( ch, c, err, now ); refused = 1; break; }
+    ushort version = c->challenge.hello.version;
+    if( fd_failover_tls_select( &ch->sessions[ c->session ].tls, version ) ) {
+      why = "it selected a session version we did not offer";
+      break;
+    }
+    c->local_hello.version = version;
+    hello_err = fd_failover_hello_check( &c->local_hello, &c->challenge.hello );
+    if( hello_err ) break;
     c->hello = c->challenge.hello;
     fd_failover_admission_hash( &c->start, c->client_hello, &c->challenge, c->transcript );
     c->rx_used = 0UL;
     c->phase = PHASE_REQUEST_SIGN;
     *busy = 1;
     return;
+  }
   case PHASE_REQUEST_SIGN:
     if( !verify_credit( ch, now ) ) return;
     if( !sign_admission_proof( ch, c, 0 ) ) { why = "this machine could not sign the admission proof"; break; }
@@ -895,8 +911,7 @@ service_admission( fd_failover_channel_t * ch, ulong idx, long now, int * busy )
     fd_failover_response_hash( c->transcript, c->client_proof, c->rx+sizeof(response),
                                response.server_flight_sz, c->transcript );
     if( !verify_admission_proof( ch, c, 1, response.proof ) ) {
-      refuse_hello( ch, c, FD_FAILOVER_HELLO_ERR_PROOF, now );
-      refused = 1;
+      hello_err = FD_FAILOVER_HELLO_ERR_PROOF;
       break;
     }
     if( fd_failover_tls_accept_flight( &ch->sessions[ c->session ].tls, c->rx+sizeof(response), response.server_flight_sz ) ) { why = "its TLS server flight was rejected"; break; }
@@ -906,12 +921,11 @@ service_admission( fd_failover_channel_t * ch, ulong idx, long now, int * busy )
     return;
   }
   case PHASE_REQUEST_RECV:
-    rc = read_admission( c, 64UL, busy );
+    rc = read_admission( c, sizeof(c->client_proof), busy );
     if( rc<0 ) break;
     if( !rc || !verify_credit( ch, now ) ) return;
     if( !verify_admission_proof( ch, c, 0, c->rx ) ) {
-      refuse_hello( ch, c, FD_FAILOVER_HELLO_ERR_PROOF, now );
-      refused = 1;
+      hello_err = FD_FAILOVER_HELLO_ERR_PROOF;
       break;
     }
     fd_memcpy( c->client_proof, c->rx, sizeof(c->client_proof) );
@@ -936,6 +950,7 @@ service_admission( fd_failover_channel_t * ch, ulong idx, long now, int * busy )
     if( !got ) return;
     if( got<0 ) break;
     struct session * s = &ch->sessions[ c->session ];
+    if( fd_failover_tls_select( &s->tls, c->local_hello.version ) ) break;
     if( fd_failover_tls_accept_flight( &s->tls, c->client_hello, c->start.client_hello_sz ) ) break;
     if( !s->tls.sock.tx_sz || s->tls.sock.tx_sz>FD_FAILOVER_SERVER_FLIGHT_MAX ) break;
     fd_failover_response_hash( c->transcript, c->client_proof, s->tls.sock.tx_buf,
@@ -950,7 +965,9 @@ service_admission( fd_failover_channel_t * ch, ulong idx, long now, int * busy )
   default:
     break;
   }
-  if( c->dialed && !refused ) {
+  if( hello_err ) {
+    refuse_hello( ch, c, hello_err, now );
+  } else if( c->dialed ) {
     if( why ) {
       FD_LOG_WARNING(( "the failover peer at `" FD_IP4_ADDR_FMT "` did not complete admission, %s", FD_IP4_ADDR_FMT_ARGS( c->address ), why ));
     } else if( rc<0 ) {
@@ -1147,7 +1164,7 @@ fd_failover_channel_send( fd_failover_channel_t * ch,
   struct candidate * c   = &ch->candidates[idx];
 
   if( c->tx_used ) return -1;
-  c->tx_used = fd_failover_wire_encode( ch->sessions[ c->session ].tx, type, payload, sz );
+  c->tx_used = fd_failover_wire_encode( ch->sessions[ c->session ].tx, c->local_hello.version, type, payload, sz );
   if( !c->tx_used ) {
     lose( ch, idx, now, "we could not encode a frame for it" );
     return -1;

@@ -31,7 +31,7 @@
 
 struct fd_failover_proof_signer {
   void * ctx;
-  void (* sign_fn)( void * ctx, uchar sig[ 64 ], uchar const msg[ FD_KEYGUARD_FAILOVER_PROOF_SZ ] );
+  void (* sign_fn)( void * ctx, uchar sig[ FD_FAILOVER_ADMISSION_SIG_SZ ], uchar const msg[ FD_KEYGUARD_FAILOVER_PROOF_SZ ] );
 };
 typedef struct fd_failover_proof_signer fd_failover_proof_signer_t;
 

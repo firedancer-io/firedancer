@@ -2,13 +2,80 @@
 
 #include "../../ballet/ed25519/fd_x25519.h"
 #include "../../ballet/x509/fd_x509_mock.h"
+#include "../../waltz/tls/fd_tls_proto.h"
 
 #include <string.h>
 
-/* ALPN id, TLS length-prefixed */
-static uchar const ALPN[] = "\x17" "fd-failover/on-demand/1";
+static int
+offers_alpn( uchar const * list, ulong list_sz, char const * alpn ) {
+  ulong name_sz = strlen( alpn );
+  for( ulong off=0UL; off<list_sz; ) {
+    ulong sz = 1UL+list[off];
+    if( FD_UNLIKELY( sz==1UL || sz>list_sz-off ) ) return 0;
+    if( sz==1UL+name_sz && fd_memeq( list+off+1UL, alpn, name_sz ) ) return 1;
+    off += sz;
+  }
+  return 0;
+}
 
-FD_STATIC_ASSERT( sizeof(ALPN)==25UL, alpn_size );
+static int
+append_alpn( fd_tls_t * tls, char const * alpn ) {
+  ulong sz = strlen( alpn );
+  if( FD_UNLIKELY( !sz || sz>UCHAR_MAX || 1UL+sz>sizeof(tls->alpn)-tls->alpn_sz ) ) return -1;
+  tls->alpn[ tls->alpn_sz++ ] = (uchar)sz;
+  fd_memcpy( tls->alpn+tls->alpn_sz, alpn, sz );
+  tls->alpn_sz += sz;
+  return 0;
+}
+
+static int
+decode_client_hello( fd_tls_client_hello_t * offer,
+                     uchar const *           record,
+                     ulong                   record_sz ) {
+  fd_tlsrec_hdr_t hdr;
+  fd_tls_msg_hdr_t msg;
+  if( record_sz<sizeof(hdr)+sizeof(msg) || record_sz>sizeof(hdr)+FD_FAILOVER_CLIENT_HELLO_MAX ) return 0;
+  fd_memcpy( &hdr, record, sizeof(hdr) );
+  if( hdr.content_type!=FD_TLS_REC_HANDSHAKE || fd_ushort_bswap( hdr.length )!=record_sz-sizeof(hdr) ) return 0;
+  if( fd_tls_decode_msg_hdr( &msg, record+sizeof(hdr), record_sz-sizeof(hdr) )<0L ) return 0;
+  ulong body_sz = record_sz-sizeof(hdr)-sizeof(msg);
+  if( msg.type!=FD_TLS_MSG_CLIENT_HELLO || fd_tls_u24_to_uint( msg.sz )!=body_sz ) return 0;
+  return fd_tls_decode_client_hello( offer, record+sizeof(hdr)+sizeof(msg), body_sz )==(long)body_sz;
+}
+
+int
+fd_failover_tls_negotiate( fd_failover_tls_ctx_t const * ctx,
+                           uchar const *                 record,
+                           ulong                         record_sz,
+                           ushort *                      out_version ) {
+  *out_version = 0U;
+  fd_tls_client_hello_t offer = {0};
+  if( !decode_client_hello( &offer, record, record_sz ) ) return FD_FAILOVER_HELLO_ERR_TLS_PARSE;
+  if( !offer.supported_versions.tls13 ) return FD_FAILOVER_HELLO_ERR_TLS_VER;
+  for( ulong idx=0UL; idx<fd_failover_version_cnt; idx++ ) {
+    fd_failover_version_t const * spec = &fd_failover_versions[idx];
+    if( !offers_alpn( ctx->tls.alpn, ctx->tls.alpn_sz, spec->alpn ) ||
+        !offers_alpn( offer.alpn.buf, offer.alpn.bufsz, spec->alpn ) ) continue;
+    switch( spec->auth ) {
+    case FD_FAILOVER_AUTH_ED25519:
+      if( !offer.signature_algorithms.ed25519 ) return FD_FAILOVER_HELLO_ERR_TLS_SIG;
+      *out_version = spec->version;
+      return FD_FAILOVER_HELLO_OK;
+    default: return FD_FAILOVER_HELLO_ERR_VERSION;
+    }
+  }
+  return FD_FAILOVER_HELLO_ERR_VERSION;
+}
+
+int
+fd_failover_tls_select( fd_failover_tls_t * tls,
+                        ushort              version ) {
+  fd_tls_t * cfg = &tls->conn.tls;
+  fd_failover_version_t const * spec = fd_failover_version_query( version );
+  if( !spec || !offers_alpn( cfg->alpn, cfg->alpn_sz, spec->alpn ) ) return -1;
+  cfg->alpn_sz = 0UL;
+  return append_alpn( cfg, spec->alpn );
+}
 
 int
 fd_failover_tls_ctx_init( fd_failover_tls_ctx_t * ctx,
@@ -30,8 +97,14 @@ fd_failover_tls_ctx_init( fd_failover_tls_ctx_t * ctx,
   fd_memcpy( tls->cert_public_key, public_key, 32UL );
   fd_x509_mock_cert( tls->cert_x509, tls->cert_public_key );
   tls->cert_x509_sz = FD_X509_MOCK_CERT_SZ;
-  fd_memcpy( tls->alpn, ALPN, sizeof(ALPN)-1UL );
-  tls->alpn_sz = sizeof(ALPN)-1UL;
+  tls->alpn_sz = 0UL;
+  for( ulong idx=0UL; idx<fd_failover_version_cnt; idx++ ) {
+    fd_failover_version_t const * spec = &fd_failover_versions[idx];
+    if( FD_UNLIKELY( !spec->version || (idx && spec->version>=fd_failover_versions[idx-1UL].version) ) ) return -1;
+    if( FD_UNLIKELY( spec->auth!=FD_FAILOVER_AUTH_ED25519 || !spec->alpn || offers_alpn( tls->alpn, tls->alpn_sz, spec->alpn ) ) ) return -1;
+    if( FD_UNLIKELY( append_alpn( tls, spec->alpn ) ) ) return -1;
+  }
+  if( FD_UNLIKELY( !tls->alpn_sz ) ) return -1;
   tls->quic    = 0;
   tls->req_client_cert = 1;
 

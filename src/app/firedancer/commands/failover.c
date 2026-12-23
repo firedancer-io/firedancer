@@ -170,7 +170,7 @@ static failover_result_t const failover_results[] = {
   { FD_FAILOVER_CONTROL_RESULT_IN_PROGRESS,       "in_progress",       "a handoff or identity switch is running on the local or the remote validator",                    FAILOVER_EXIT_REFUSED, 0 },
   { FD_FAILOVER_CONTROL_RESULT_NO_HOLDER_ADDRESS, "no_holder_address", "gossip did not show a validator running the identity",                                            FAILOVER_EXIT_REFUSED, 1 },
   { FD_FAILOVER_CONTROL_RESULT_NOT_HOLDER,        "not_holder",        "the validator at the address does not run the identity",                                          FAILOVER_EXIT_REFUSED, 1 },
-  { FD_FAILOVER_CONTROL_RESULT_NO_PEER,           "no_peer",           "no validator running the identity answered at the address before the deadline",                   FAILOVER_EXIT_REFUSED, 1 },
+  { FD_FAILOVER_CONTROL_RESULT_NO_PEER,           "no_peer",           "no peer authenticated before the deadline, the other validator may still be signing",             FAILOVER_EXIT_REFUSED, 1 },
   { FD_FAILOVER_CONTROL_RESULT_HANDED_OFF,        "handed_off",        "the local validator handed the identity off and the remote validator has not confirmed",          FAILOVER_EXIT_REFUSED, 1 },
   { FD_FAILOVER_CONTROL_RESULT_NO_FINAL_HISTORY,  "no_final_history",  "the remote validator has no vote history for its last vote yet",                                  FAILOVER_EXIT_REFUSED, 1 },
   { FD_FAILOVER_CONTROL_RESULT_REPLAY_BEHIND,     "replay_behind",     "the local validator's replay is too far behind the finality anchor of the vote history to adopt", FAILOVER_EXIT_REFUSED, 1 },
