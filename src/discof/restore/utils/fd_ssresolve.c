@@ -334,9 +334,10 @@ fd_ssresolve_parse_redirect( fd_ssresolve_t *        ssresolve,
   int err = fd_ssarchive_parse_filename( snapshot_name, &full_entry_slot, &incremental_entry_slot, decoded_hash, &is_zstd );
 
   if( FD_UNLIKELY( err || !is_zstd ) ) {
-    /* The rpc tile sends the generic path on to the snapshot server,
-       which then names the file. */
-    if( port!=fd_ushort_bswap( ssresolve->addr.port ) ) {
+    /* The rpc tile sends the same generic path on to the snapshot
+       server, which then names the file. */
+    char const * generic = ssresolve->full ? "snapshot.tar.bz2" : "incremental-snapshot.tar.bz2";
+    if( port!=fd_ushort_bswap( ssresolve->addr.port ) && !strcmp( snapshot_name, generic ) ) {
       result->redirect_port = port;
       return FD_SSRESOLVE_ADVANCE_REDIRECT;
     }

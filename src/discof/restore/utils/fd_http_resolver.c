@@ -609,6 +609,7 @@ fd_http_resolver_advance( fd_http_resolver_t *   resolver,
       peer->state          = PEER_STATE_INVALID;
       peer->deadline_nanos = now + PEER_DEADLINE_NANOS_INVALID;
       deadline_list_ele_push_tail( resolver->invalid, peer, resolver->pool );
+      fd_sspeer_selector_remove( selector, &peer->key ); /* a redirected refresh is still listed */
     } else {
       peer->state          = PEER_STATE_REFRESHING;
       peer->deadline_nanos = now + PEER_DEADLINE_NANOS_RESOLVE;
@@ -650,6 +651,7 @@ fd_http_resolver_advance( fd_http_resolver_t *   resolver,
     /* Clear stale snapshot data before re-resolving so the peer
        does not carry data from the previous resolve cycle. */
     clear_peer_snapshot_data( peer );
+    peer->addr = peer->key.url.resolved_addr;
     int result = peer_connect( resolver, peer );
     if( FD_UNLIKELY( -1==result ) ) {
       peer->state = PEER_STATE_INVALID;

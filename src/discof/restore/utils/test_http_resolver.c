@@ -328,23 +328,30 @@ test_cross_port_redirect( int loop ) {
   fd_ip4_port_t rpc_addr, snap_addr;
   int rpc_fd  = listen_loopback( &rpc_addr );
   int snap_fd = listen_loopback( &snap_addr );
-  char to_snap[ 256 ], to_rpc[ 256 ];
-  char const * fmt = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:%u/snapshot.tar.bz2\r\nContent-Length: 0\r\n\r\n";
-  FD_TEST( fd_cstr_printf_check( to_snap, sizeof(to_snap), NULL, fmt, (uint)fd_ushort_bswap( snap_addr.port ) ) );
-  FD_TEST( fd_cstr_printf_check( to_rpc,  sizeof(to_rpc),  NULL, fmt, (uint)fd_ushort_bswap( rpc_addr.port  ) ) );
+  char to_snap[ 2 ][ 256 ], to_rpc[ 2 ][ 256 ]; /* full, incremental */
+  for( ulong i=0UL; i<2UL; i++ ) {
+    char const * fmt  = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:%u/%s\r\nContent-Length: 0\r\n\r\n";
+    char const * file = i ? "incremental-snapshot.tar.bz2" : "snapshot.tar.bz2";
+    FD_TEST( fd_cstr_printf_check( to_snap[ i ], sizeof(to_snap[ i ]), NULL, fmt, (uint)fd_ushort_bswap( snap_addr.port ), file ) );
+    FD_TEST( fd_cstr_printf_check( to_rpc [ i ], sizeof(to_rpc [ i ]), NULL, fmt, (uint)fd_ushort_bswap( rpc_addr.port  ), file ) );
+  }
   FD_TEST( 0==fd_http_resolver_add( resolver, rpc_addr, "localhost", 0, selector ) );
 
   conn_t rpc_conns[ 2UL*MAX_PEERS ], snap_conns[ 2UL*MAX_PEERS ];
   ulong  rpc_cnt = 0UL, snap_cnt = 0UL;
   long   now     = fd_log_wallclock();
-  for( ulong i=0UL; i<2048UL && !rec.called; i++ ) {
-    fd_http_resolver_advance( resolver, now, selector );
-    serve( rpc_fd,  rpc_conns,  &rpc_cnt,  to_snap, to_snap );
-    serve( snap_fd, snap_conns, &snap_cnt, loop ? to_rpc : FULL_303, loop ? to_rpc : INCR_303 );
+  /* A refresh starts over at the RPC port. */
+  int rounds = loop ? 1 : 2;
+  for( int r=1; r<=rounds; r++ ) {
+    for( ulong i=0UL; i<2048UL && rec.called<r; i++ ) {
+      fd_http_resolver_advance( resolver, now, selector );
+      serve( rpc_fd,  rpc_conns,  &rpc_cnt,  to_snap[ 0 ], to_snap[ 1 ] );
+      serve( snap_fd, snap_conns, &snap_cnt, loop ? to_rpc[ 0 ] : FULL_303, loop ? to_rpc[ 1 ] : INCR_303 );
+    }
+    FD_TEST( rpc_cnt==2UL*(ulong)r && snap_cnt==2UL*(ulong)r );
+    FD_TEST( rec.called==( loop ? 0 : r ) );
+    now += (long)6e9;
   }
-
-  FD_TEST( rpc_cnt==2UL && snap_cnt==2UL );
-  FD_TEST( rec.called==!loop );
   if( !loop ) {
     FD_TEST( rec.full_slot==100UL && rec.incr_slot==200UL );
     fd_sspeer_selector_process_cluster_slot( selector );
