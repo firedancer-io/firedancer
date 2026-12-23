@@ -94,6 +94,19 @@ send_contact_info_remove( fd_snapct_tile_t *           ctx,
 }
 
 static void
+send_snapshot_hashes( fd_snapct_tile_t *           ctx,
+                      fd_gossip_update_message_t * msg,
+                      fd_pubkey_t const *          pubkey,
+                      ulong                        full_slot ) {
+  fd_memset( msg, 0, sizeof(*msg) );
+  msg->tag = FD_GOSSIP_UPDATE_TAG_SNAPSHOT_HASHES;
+  fd_memcpy( msg->origin, pubkey->uc, sizeof(fd_pubkey_t) );
+  msg->snapshot_hashes->full_slot      = full_slot;
+  msg->snapshot_hashes->full_hash[ 0 ] = 1;
+  gossip_frag( ctx, FD_GOSSIP_UPDATE_TAG_SNAPSHOT_HASHES, FD_GOSSIP_UPDATE_SZ_SNAPSHOT_HASHES, 0UL );
+}
+
+static void
 setup_gossip_only_snapct( void *                       scratch,
                           fd_snapct_tile_t **          ctx_out,
                           fd_gossip_update_message_t * msg ) {
@@ -319,6 +332,162 @@ test_block_list_contact_info_insert( void ) {
   FD_TEST( ULONG_MAX==gossip_ci_map_idx_query_const( ctx->gossip.ci_map, &peer, ULONG_MAX, ctx->gossip.ci_table ) );
 
   free( scratch );
+}
+
+static void
+test_self_identity_excluded( void ) {
+  void * scratch = aligned_alloc( scratch_align(), scratch_footprint( NULL ) );
+  FD_TEST( scratch );
+
+  fd_gossip_update_message_t msg[1] __attribute__((aligned(FD_CHUNK_ALIGN)));
+  fd_snapct_tile_t * ctx;
+  setup_gossip_only_snapct( scratch, &ctx, msg );
+
+  fd_pubkey_t self  = test_pubkey( 0x55 );
+  fd_pubkey_t other = test_pubkey( 0x66 );
+  ctx->identity_pubkey = self;
+
+  /* Under allow_any=1, self contact info is never allowed or inserted
+     into ci_map, while other peers are allowed normally. */
+  ctx->config.sources.gossip.allow_any = 1;
+  send_contact_info_with_rpc( ctx, msg, 1UL, &self, test_addr( 0x01020304U, 8899 ) );
+  FD_TEST( fd_pubkey_eq( &ctx->gossip.ci_table[ 1UL ].pubkey, &self ) );
+  FD_TEST( !ctx->gossip.ci_table[ 1UL ].allowed );
+  FD_TEST( ctx->gossip.allowed_cnt==0UL );
+  FD_TEST( ULONG_MAX==gossip_ci_map_idx_query_const( ctx->gossip.ci_map, &self, ULONG_MAX, ctx->gossip.ci_table ) );
+
+  send_contact_info( ctx, msg, 2UL, &other );
+  FD_TEST( ctx->gossip.ci_table[ 2UL ].allowed );
+  FD_TEST( ctx->gossip.allowed_cnt==1UL );
+
+  send_contact_info_remove( ctx, msg, 1UL, &self );
+  FD_TEST( fd_pubkey_check_zero( &ctx->gossip.ci_table[ 1UL ].pubkey ) );
+  FD_TEST( ctx->gossip.allowed_cnt==1UL );
+
+  /* If allow_list contains only self, removing self disables gossip
+     and download sources and incoming gossip frags are ignored. */
+  setup_gossip_only_snapct( scratch, &ctx, msg );
+  ctx->identity_pubkey                       = self;
+  ctx->config.sources.gossip.allow_any       = 0;
+  ctx->config.sources.gossip.allow_list_cnt  = 1UL;
+  ctx->config.sources.gossip.allow_list[ 0 ] = self;
+  configure_sources( ctx );
+  FD_TEST( ctx->config.sources.gossip.allow_list_cnt==0UL );
+  FD_TEST( !ctx->gossip_enabled );
+  FD_TEST( !ctx->download_enabled );
+
+  send_contact_info_with_rpc( ctx, msg, 3UL, &self, test_addr( 0x01020304U, 8899 ) );
+  send_contact_info( ctx, msg, 4UL, &other );
+  FD_TEST( fd_pubkey_check_zero( &ctx->gossip.ci_table[ 3UL ].pubkey ) );
+  FD_TEST( fd_pubkey_check_zero( &ctx->gossip.ci_table[ 4UL ].pubkey ) );
+  FD_TEST( ctx->gossip.allowed_cnt==0UL );
+  FD_TEST( !ctx->gossip.saturated );
+
+  /* If allow_list contains self plus another peer, discovering the
+     other peer first saturates without waiting for self. */
+  setup_gossip_only_snapct( scratch, &ctx, msg );
+  ctx->identity_pubkey                       = self;
+  ctx->config.sources.gossip.allow_any       = 0;
+  ctx->config.sources.gossip.allow_list_cnt  = 2UL;
+  ctx->config.sources.gossip.allow_list[ 0 ] = self;
+  ctx->config.sources.gossip.allow_list[ 1 ] = other;
+  configure_sources( ctx );
+  FD_TEST( ctx->config.sources.gossip.allow_list_cnt==1UL );
+  FD_TEST( ctx->gossip_enabled );
+  FD_TEST( ctx->download_enabled );
+
+  send_contact_info( ctx, msg, 5UL, &other );
+  FD_TEST( ctx->gossip.ci_table[ 5UL ].allowed );
+  FD_TEST( ctx->gossip.allowed_cnt==1UL );
+  FD_TEST( ctx->gossip.saturated==1 );
+
+  send_contact_info_with_rpc( ctx, msg, 6UL, &self, test_addr( 0x01020304U, 8899 ) );
+  FD_TEST( !ctx->gossip.ci_table[ 6UL ].allowed );
+  FD_TEST( ctx->gossip.allowed_cnt==1UL );
+
+  free( scratch );
+}
+
+static void
+test_self_snapshot_hashes_excluded( fd_ssping_t * ssping ) {
+  void * scratch = aligned_alloc( scratch_align(), scratch_footprint( NULL ) );
+  FD_TEST( scratch );
+
+  fd_gossip_update_message_t msg[1] __attribute__((aligned(FD_CHUNK_ALIGN)));
+  fd_snapct_tile_t * ctx;
+  setup_full_snapct( scratch, ssping, &ctx, msg );
+
+  fd_pubkey_t   self       = test_pubkey( 0x55 );
+  fd_pubkey_t   other      = test_pubkey( 0x66 );
+  fd_ip4_port_t self_addr  = test_addr( 0x01020304U, 8899 );
+  fd_ip4_port_t other_addr = test_addr( 0x01020305U, 8899 );
+  ctx->identity_pubkey = self;
+
+  send_contact_info_with_rpc( ctx, msg, 1UL, &self, self_addr );
+  send_snapshot_hashes( ctx, msg, &self, 100UL );
+  FD_TEST( fd_sspeer_selector_peer_map_by_key_ele_cnt( ctx->selector )==0UL );
+  FD_TEST( fd_sspeer_selector_best( ctx->selector, 0, FD_SSPEER_SLOT_UNKNOWN, 0UL ).score==FD_SSPEER_SCORE_INVALID );
+
+  send_contact_info_with_rpc( ctx, msg, 2UL, &other, other_addr );
+  send_snapshot_hashes( ctx, msg, &other, 100UL );
+  FD_TEST( fd_sspeer_selector_peer_map_by_key_ele_cnt( ctx->selector )==1UL );
+  FD_TEST( fd_sspeer_selector_best( ctx->selector, 0, FD_SSPEER_SLOT_UNKNOWN, 0UL ).addr.l==other_addr.l );
+
+  send_contact_info_remove( ctx, msg, 2UL, &other );
+
+  /* A self-only allow_list with an explicit HTTP server that serves
+     only a full snapshot must allow full_only() instead of waiting
+     for an impossible gossip incremental. */
+  setup_full_snapct( scratch, ssping, &ctx, msg );
+  ctx->identity_pubkey                       = self;
+  ctx->config.sources.gossip.allow_any       = 0;
+  ctx->config.sources.gossip.allow_list_cnt  = 1UL;
+  ctx->config.sources.gossip.allow_list[ 0 ] = self;
+  ctx->config.sources.servers_cnt            = 1UL;
+  configure_sources( ctx );
+  ctx->load_incremental                      = 1;
+  ctx->local_in.full_snapshot_slot           = ULONG_MAX;
+  ctx->local_in.incremental_snapshot_slot    = ULONG_MAX;
+  ctx->predicted_incremental.full_slot       = 100UL;
+  FD_TEST( !ctx->gossip_enabled );
+  FD_TEST( ctx->download_enabled );
+  FD_TEST( full_only( ctx ) );
+
+  free( scratch );
+}
+
+static void
+test_privileged_init_no_gossip_standby( void ) {
+  char dir_path[] = "/tmp/fd-test-snapct-standby-XXXXXX";
+  FD_TEST( mkdtemp( dir_path ) );
+  char snap_path[ PATH_MAX ];
+  FD_TEST( fd_cstr_printf_check( snap_path, sizeof(snap_path), NULL,
+                                 "%s/snapshot-100-11111111111111111111111111111111.tar.zst", dir_path ) );
+  int fd = open( snap_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600 );
+  FD_TEST( fd>=0 );
+  FD_TEST( !close( fd ) );
+
+  ulong align = scratch_align();
+  void * buf  = aligned_alloc( align, align + scratch_footprint( NULL ) );
+  FD_TEST( buf );
+
+  fd_topo_t * topo = calloc( 1UL, sizeof(fd_topo_t) );
+  FD_TEST( topo );
+  topo->workspaces[ 0 ].wksp = buf;
+  topo->objs[ 0 ].offset     = align;
+
+  fd_topo_tile_t * tile = &topo->tiles[ 0 ];
+  fd_cstr_ncpy( tile->snapct.identity_key_path, FD_KEYLOAD_FAILOVER_JUNK, sizeof(tile->snapct.identity_key_path) );
+  fd_cstr_ncpy( tile->snapct.snapshots_path, dir_path, sizeof(tile->snapct.snapshots_path) );
+
+  privileged_init( topo, tile );
+  fd_snapct_tile_t * ctx = (fd_snapct_tile_t *)((uchar *)buf + align);
+  FD_TEST( ctx->local_in.full_snapshot_slot==100UL );
+
+  free( topo );
+  free( buf );
+  FD_TEST( !unlink( snap_path ) );
+  FD_TEST( !rmdir( dir_path ) );
 }
 
 static void
@@ -2129,7 +2298,6 @@ main( int     argc,
   static uchar metrics_scratch[ FD_METRICS_FOOTPRINT( 0UL ) ] __attribute__((aligned(FD_METRICS_ALIGN)));
   fd_metrics_register( (ulong *)fd_metrics_new( metrics_scratch, 0UL ) ); /* set_state runs metrics_write */
 
-  (void)privileged_init;
   (void)unprivileged_init;
   (void)populate_allowed_fds;
   (void)populate_allowed_seccomp;
@@ -2139,6 +2307,8 @@ main( int     argc,
   test_allow_any_contact_info_remove();
   test_allow_list_contact_info_insert();
   test_block_list_contact_info_insert();
+  test_self_identity_excluded();
+  test_privileged_init_no_gossip_standby();
   test_contact_info_slot_reuse_after_unallowed_peer_expires();
   test_load_complete_signal();
   test_snapld_ctrl_frag_matches_ack();
@@ -2162,6 +2332,7 @@ main( int     argc,
   test_contact_info_invalid_rpc_address_cleared( ssping );
   test_contact_info_public_to_invalid_update( ssping );
   test_rpc_flap_to_invalidated_addr_evicts_selector( ssping );
+  test_self_snapshot_hashes_excluded( ssping );
 
   test_blacklist_peer_basic( ssping );
   test_blacklist_forgets_remembered_peer( ssping );

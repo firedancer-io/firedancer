@@ -10,6 +10,7 @@
 #include "utils/fd_wfs.h"
 #include "../backup/fd_snap_pool.h"
 
+#include "../../disco/keyguard/fd_keyload.h"
 #include "../../disco/topo/fd_topo.h"
 #include "../../disco/topo/fd_dns_resolve.h"
 #include "../../disco/metrics/fd_metrics.h"
@@ -190,6 +191,7 @@ struct fd_snapct_tile {
   int           flush_ack_cnt;
   int           start_sent;
   fd_sspeer_t   peer;
+  fd_pubkey_t   identity_pubkey;
 
   struct {
     int dir_fd;
@@ -268,6 +270,19 @@ gossip_enabled( fd_topo_tile_t const * tile ) {
 static int
 download_enabled( fd_topo_tile_t const * tile ) {
   return gossip_enabled( tile ) || tile->snapct.sources.servers_cnt>0UL;
+}
+
+static void
+configure_sources( fd_snapct_tile_t * ctx ) {
+  ulong cnt = 0UL;
+  for( ulong i=0UL; i<ctx->config.sources.gossip.allow_list_cnt; i++ ) {
+    if( FD_LIKELY( !fd_pubkey_eq( &ctx->config.sources.gossip.allow_list[ i ], &ctx->identity_pubkey ) ) ) {
+      ctx->config.sources.gossip.allow_list[ cnt++ ] = ctx->config.sources.gossip.allow_list[ i ];
+    }
+  }
+  ctx->config.sources.gossip.allow_list_cnt = cnt;
+  ctx->gossip_enabled   = ctx->config.sources.gossip.allow_any || ctx->config.sources.gossip.allow_list_cnt>0UL;
+  ctx->download_enabled = ctx->gossip_enabled || ctx->config.sources.servers_cnt>0UL;
 }
 
 static int
@@ -1724,7 +1739,8 @@ gossip_frag( fd_snapct_tile_t *  ctx,
              ulong               sig,
              ulong               sz FD_PARAM_UNUSED,
              ulong               chunk ) {
-  FD_TEST( ctx->gossip_enabled );
+  FD_TEST( ctx->gossip_in_mem );
+  if( FD_UNLIKELY( !ctx->gossip_enabled ) ) return;
 
   if( FD_UNLIKELY( sig==FD_GOSSIP_UPDATE_TAG_PEER_SATURATED ) ) {
     ctx->gossip.saturated = 1;
@@ -1746,7 +1762,9 @@ gossip_frag( fd_snapct_tile_t *  ctx,
         FD_TEST( fd_pubkey_check_zero( &entry->pubkey ) );
         entry->pubkey      = *pubkey;
         entry->rpc_addr.l  = 0UL;
-        if( ctx->config.sources.gossip.allow_any ) {
+        if( FD_UNLIKELY( fd_pubkey_eq( pubkey, &ctx->identity_pubkey ) ) ) {
+          entry->allowed = 0;
+        } else if( ctx->config.sources.gossip.allow_any ) {
           entry->allowed = 1;
           for( ulong i=0UL; i<ctx->config.sources.gossip.block_list_cnt; i++ ) {
             if( fd_pubkey_eq( pubkey, &ctx->config.sources.gossip.block_list[ i ] ) ) {
@@ -2267,6 +2285,12 @@ privileged_init( fd_topo_t const *      topo,
   FD_TEST( fd_rng_secure( &ctx->selector_seed,  sizeof(ctx->selector_seed)  ) );
   FD_TEST( fd_rng_secure( &ctx->blacklist_seed, sizeof(ctx->blacklist_seed) ) );
 
+  if( FD_LIKELY( gossip_enabled( tile ) ) ) {
+    uchar const * identity_key = fd_keyload_load( tile->snapct.identity_key_path, /* pubkey only: */ 1 );
+    fd_memcpy( ctx->identity_pubkey.uc, identity_key, 32UL );
+    fd_keyload_unload( identity_key, /* pubkey only: */ 1 );
+  }
+
   /* The resolver only needs a trust store if some server is https. */
   int any_https = 0;
   for( ulong i=0UL; i<tile->snapct.sources.servers_cnt; i++ ) {
@@ -2448,8 +2472,15 @@ unprivileged_init( fd_topo_t const *      topo,
   void * _adns            = FD_SCRATCH_ALLOC_APPEND( l, fd_adns_align(),            fd_adns_footprint( ADNS_REQS_MAX ) );
 
   ctx->config = tile->snapct;
-  ctx->gossip_enabled    = gossip_enabled( tile );
-  ctx->download_enabled  = download_enabled( tile );
+  configure_sources( ctx );
+  if( FD_UNLIKELY( gossip_enabled( tile ) && !ctx->gossip_enabled ) ) {
+    FD_LOG_WARNING(( "[snapshots.sources.gossip.allow_list] only contains own identity; no gossip peers will be allowed" ));
+  }
+  if( FD_UNLIKELY( !ctx->download_enabled && ctx->local_in.full_snapshot_slot==ULONG_MAX ) ) {
+    FD_LOG_ERR(( "No snapshots found in `%s` and no download sources are enabled. "
+                 "Please enable downloading via [snapshots.sources.gossip] or [snapshots.sources.servers] and restart.",
+                 ctx->config.snapshots_path ));
+  }
   ctx->wfs_is_configured = fd_wfs_configured( ctx->config.wfs_slot, ctx->config.wfs_hash_is_zero, (ulong)ctx->config.wfs_shred_version );
   ctx->load_incremental  = ctx->config.incremental_snapshots;
 
@@ -2525,7 +2556,7 @@ unprivileged_init( fd_topo_t const *      topo,
   }
   FD_TEST( has_snapld_dc && ack_cnt>0 );
   ctx->flush_ack_cnt = ack_cnt + 1; /* +1 for snapld (acks via snapld_dc) */
-  FD_TEST( ctx->gossip_enabled==(ctx->gossip_in_mem!=NULL) );
+  FD_TEST( gossip_enabled( tile )==(ctx->gossip_in_mem!=NULL) );
 
   ctx->predicted_incremental.full_slot = FD_SSPEER_SLOT_UNKNOWN;
   ctx->predicted_incremental.slot      = FD_SSPEER_SLOT_UNKNOWN;

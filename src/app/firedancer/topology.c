@@ -1708,6 +1708,7 @@ fd_topo_configure_tile( fd_topo_tile_t * tile,
 
   } else if( FD_UNLIKELY( !strcmp( tile->name, "snapct" ) ) ) {
 
+    fd_cstr_ncpy( tile->snapct.identity_key_path, identity_key_path, sizeof(tile->snapct.identity_key_path) );
     fd_memcpy( tile->snapct.snapshots_path, config->paths.snapshots, PATH_MAX );
     tile->snapct.entrypoints_cnt = fd_ulong_min( config->gossip.entrypoints_cnt, FD_TOPO_GOSSIP_ENTRYPOINTS_MAX );
     for( ulong i=0UL; i<tile->snapct.entrypoints_cnt; i++ ) {
