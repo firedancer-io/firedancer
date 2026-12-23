@@ -11,6 +11,7 @@
 #define FD_IAVF_PCI_ADDR_SZ     (13UL)
 #define FD_IAVF_DRIVER_NAME_MAX (32UL)
 #define FD_IAVF_MEMBER_MAX      (16UL)
+#define FD_IAVF_MEMBER_DIAG_SZ  (256UL)
 #define FD_IAVF_TILE_MAX        (8UL)
 
 /* fd_iavf_pci_info describes a validated Intel Ethernet Virtual Function. */
@@ -39,14 +40,19 @@ int
 fd_iavf_vfio_api_check( char const ** diagnostic );
 
 /* fd_iavf_member_interfaces lists PFs for VF creation on interface or its
-   802.3ad bond members. Writes names to members and count to member_cnt.
+   802.3ad or active-backup bond members. Writes names to members and count to member_cnt.
    Each PF must use ice or i40e. Returns 0 on success or -1 with errno set.
-   Outputs are valid only on success. Some bond sysfs errors terminate
+   On success, sets opt_active_backup, if non-NULL, to 1 for an
+   active-backup bond and 0 otherwise.
+   On failure, writes the reason to diagnostic if non-NULL. Member names
+   and count are valid only on success. Some bond sysfs errors terminate
    the process. */
 int
 fd_iavf_member_interfaces( char const * interface,
                            char         members[ FD_IAVF_MEMBER_MAX ][ IF_NAMESIZE ],
-                           ulong *      member_cnt );
+                           ulong *      member_cnt,
+                           int *        opt_active_backup,
+                           char         diagnostic[ FD_IAVF_MEMBER_DIAG_SZ ] );
 
 /* fd_iavf_sriov_bios_guide returns a static BIOS setup explanation for the
    detected manufacturer and CPU, with a vendor URL when available.
