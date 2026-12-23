@@ -63,6 +63,7 @@ fd_borrowed_account_get_data_mut( fd_borrowed_account_t * borrowed_acct,
 
   *borrowed_acct->touched = 1;
 
+  fd_accdb_acc_data_mut( borrowed_acct->acc, borrowed_acct->acc->data_len ); /* keep all: caller edits in place */
   if ( data_out != NULL )
     *data_out = borrowed_acct->acc->data;
   if ( dlen_out != NULL )
@@ -157,6 +158,7 @@ fd_borrowed_account_set_data_from_slice( fd_borrowed_account_t * borrowed_acct,
   }
 
   /* AccountSharedData::set_data_from_slice() */
+  fd_accdb_acc_data_mut( borrowed_acct->acc, 0UL ); /* keep 0: replaced by the slice */
   borrowed_acct->acc->data_len = (uint)data_sz;
   fd_memcpy( borrowed_acct->acc->data, data, data_sz );
 
@@ -190,6 +192,7 @@ fd_borrowed_account_set_data_length( fd_borrowed_account_t * borrowed_acct,
 
   /* Resize the account
      https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/instruction_accounts.rs#L204 */
+  fd_accdb_acc_data_mut( borrowed_acct->acc, fd_ulong_min( old_len, new_len ) ); /* keep the bytes that survive the resize */
   ulong memset_sz = fd_ulong_sat_sub( new_len, borrowed_acct->acc->data_len );
   fd_memset( borrowed_acct->acc->data+borrowed_acct->acc->data_len, 0, memset_sz );
   borrowed_acct->acc->data_len = (uint)new_len;

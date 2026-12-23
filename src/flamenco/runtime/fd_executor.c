@@ -1238,6 +1238,7 @@ fd_executor_setup_accounts_for_txn_bundle( fd_runtime_t *      runtime,
        data, non-executable, system owner.
        https://github.com/anza-xyz/agave/blob/v4.5.0/svm/src/account_loader.rs#L297-L314 */
     if( FD_UNLIKELY( !acc->lamports ) ) {
+      fd_accdb_acc_data_mut( acc, 0UL ); /* keep 0: data is cleared */
       acc->data_len   = 0UL;
       acc->executable = 0;
       memset( acc->owner, 0, 32UL );
@@ -1371,7 +1372,7 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
     FD_TEST( runtime->accounts.account_cnt+acquire_cnt<FD_PACK_MAX_TXN_PER_BUNDLE*MAX_TX_ACCOUNT_LOCKS );
     acquire_idx[ acquire_cnt ]      = i;
     acquire_pubkeys[ acquire_cnt ]  = txn_out->accounts.keys[ i ].uc;
-    acquire_writable[ acquire_cnt ] = (int)txn_out->accounts.is_writable[ i ];
+    acquire_writable[ acquire_cnt ] = txn_out->accounts.is_writable[ i ] ? FD_ACCDB_ACQUIRE_WRITE_LAZY : FD_ACCDB_ACQUIRE_READ;
     acquire_cnt++;
   }
 

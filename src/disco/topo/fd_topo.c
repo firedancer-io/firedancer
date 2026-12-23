@@ -243,6 +243,11 @@ fd_topo_tile_extra_normal_pages( fd_topo_tile_t const * tile ) {
     key_pages += 5UL;
   }
 
+  if( FD_UNLIKELY( !strcmp( tile->name, "snaprd" ) ) ) {
+    /* io_uring submission ring, completion ring and SQEs */
+    key_pages += 3UL;
+  }
+
   if( !strcmp( tile->name, "net" ) ) {
       /* net tile uses normal pages to hold xsk rings */
 

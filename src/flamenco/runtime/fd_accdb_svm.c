@@ -93,7 +93,8 @@ fd_accdb_svm_credit( fd_bank_t *         bank,
                      int                 is_vote_reward ) {
   if( FD_UNLIKELY( !lamports_add ) ) return;
 
-  fd_acc_t acc = fd_accdb_write_one( accdb, bank->accdb_fork_id, pubkey->uc );
+  /* Lamports only, data is never written */
+  fd_acc_t acc = fd_accdb_write_one_lazy( accdb, bank->accdb_fork_id, pubkey->uc );
 
   ulong lamports_pre = acc.lamports;
   FD_TEST( !__builtin_uaddl_overflow( acc.lamports, lamports_add, &acc.lamports ) );
@@ -121,7 +122,7 @@ fd_accdb_svm_write( fd_bank_t *         bank,
                     ulong               lamports_min,
                     int                 exec_bit,
                     int                 skip_event_diff ) {
-  fd_acc_t acc = fd_accdb_write_one( accdb, bank->accdb_fork_id, pubkey->uc );
+  fd_acc_t acc = fd_accdb_write_one_lazy( accdb, bank->accdb_fork_id, pubkey->uc );
   ulong lamports_pre = acc.lamports;
   ulong data_len_pre = acc.data_len;
   uchar owner_pre[ 32 ]; fd_memcpy( owner_pre, acc.owner, 32UL );
@@ -135,6 +136,7 @@ fd_accdb_svm_write( fd_bank_t *         bank,
   fd_memcpy( acc.owner, owner, 32UL );
   acc.executable = !!exec_bit;
 
+  fd_accdb_acc_data_mut( &acc, 0UL ); /* keep 0: fully replaced */
   fd_memcpy( acc.data, data, sz );
   acc.data_len = sz;
 
@@ -151,7 +153,8 @@ fd_accdb_svm_remove( fd_bank_t *         bank,
                      fd_accdb_t *        accdb,
                      fd_capture_ctx_t *  capture_ctx,
                      fd_pubkey_t const * pubkey ) {
-  fd_acc_t acc = fd_accdb_write_one( accdb, bank->accdb_fork_id, pubkey->uc );
+  /* Lamports only, data is never written */
+  fd_acc_t acc = fd_accdb_write_one_lazy( accdb, bank->accdb_fork_id, pubkey->uc );
   if( FD_UNLIKELY( !acc.lamports ) ) {
     fd_accdb_unwrite_one( accdb, &acc );
     return 0UL;
