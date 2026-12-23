@@ -224,6 +224,7 @@ fd_io_uring_init_mmap(
   ring->kern_sq_sz  = params->sq_off.array + params->sq_entries * sizeof(uint);
   ring->kern_sqe_sz = /*                  */ params->sq_entries * sizeof(fd_io_uring_sqe_t);
   ring->kern_cq_sz  = params->cq_off.cqes  + params->cq_entries * sizeof(fd_io_uring_cqe_t);
+  ring->kern_cq_sz  = fd_ulong_max( ring->kern_cq_sz, ring->kern_sq_sz ); /* the SQ array is accessed through this mapping */
 
   ring->kern_sq_mem = mmap( NULL, ring->kern_sq_sz, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_POPULATE, ring_fd, FD_IORING_OFF_SQ_RING );
   if( FD_UNLIKELY( ring->kern_sq_mem==MAP_FAILED ) ) {
