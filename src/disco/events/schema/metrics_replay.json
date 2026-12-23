@@ -519,7 +519,6 @@
         "leader_window_started": {
             "type": "Tuple",
             "description": "Leader windows, by how they started",
-            "field_number": 367065990,
             "aliases": {
                 "all": ["parent_ready", "optimistic"]
             },
@@ -528,20 +527,19 @@
                 "optimistic":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Started early on an optimistic parent, before ParentReady (fast leader handover)" }
             }
         },
-        "block_reparented":                        { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Blocks of other leaders whose replay started at an update parent marker, on the parent it named (fast leader handover)", "field_number": 494983945 },
-        "prefix_bank_abandoned":                   { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Banks replaying a block's prefix abandoned because its update parent marker named another parent (fast leader handover)", "field_number": 279430646 },
-        "prefix_fec_skipped":                      { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "FEC sets delivered to replay with an index before a block's update parent marker and skipped instead of replayed (fast leader handover)", "field_number": 379710673 },
+        "block_reparented":                        { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Blocks of other leaders whose replay started at an update parent marker, on the parent it named (fast leader handover)" },
+        "prefix_bank_abandoned":                   { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Banks replaying a block's prefix abandoned because its update parent marker named another parent (fast leader handover)" },
+        "prefix_fec_skipped":                      { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "FEC sets delivered to replay with an index before a block's update parent marker and skipped instead of replayed (fast leader handover)" },
         "optimistic_window_resolved": {
             "type": "Tuple",
             "description": "Leader windows started on an optimistic parent (fast leader handover), by how the optimistic start was resolved",
-            "field_number": 400319933,
             "aliases": {
                 "all": ["confirmed", "switched", "abandoned"]
             },
             "fields": {
-                "confirmed": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "ParentReady named the optimistic parent, the slot went on on it" },
-                "switched":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "ParentReady named another parent, the slot went on on a new bank after an UpdateParent" },
-                "abandoned": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "The cluster settled past the window before the slot could go on, the slot was given up" }
+                "confirmed": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "ParentReady named the optimistic parent; the slot continued on it" },
+                "switched":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "ParentReady named a different parent; the slot continued on a new bank after an UpdateParent marker" },
+                "abandoned": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "The cluster moved past the window before ParentReady resolved it; the slot was given up" }
             }
         }
     }

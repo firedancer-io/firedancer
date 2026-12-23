@@ -636,9 +636,9 @@ deliberate exception with lint-allow="<rule id>")
 </enum>
 
 <enum name="OptimisticWindowResult">
-    <int value="0" name="Confirmed" label="ParentReady named the optimistic parent, the slot went on on it" />
-    <int value="1" name="Switched" label="ParentReady named another parent, the slot went on on a new bank after an UpdateParent" />
-    <int value="2" name="Abandoned" label="The cluster settled past the window before the slot could go on, the slot was given up" />
+    <int value="0" name="Confirmed" label="ParentReady named the optimistic parent; the slot continued on it" />
+    <int value="1" name="Switched" label="ParentReady named a different parent; the slot continued on a new bank after an UpdateParent marker" />
+    <int value="2" name="Abandoned" label="The cluster moved past the window before ParentReady resolved it; the slot was given up" />
 </enum>
 
 <enum name="FecPollSkipReason">

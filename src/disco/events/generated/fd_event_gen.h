@@ -1034,7 +1034,7 @@ fd_event_alpenglow_cert_footprint( fd_event_alpenglow_cert_t const * msg ) {
 #define FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_INVALID_BLOCK_HEADER   (6) /* Shred 0 did not carry a valid block header. */
 #define FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_SLOT_COMPLETE_MISMATCH (7) /* A data shred's slot complete flag disagreed with the slot's other shreds. */
 #define FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_INVALID_UPDATE_PARENT  (8) /* An UpdateParent marker broke a rule: not in the first slot of its leader window, a second UpdateParent, a parent below the root or newer than the header's, a null parent block id, or naming the header's own parent. */
-#define FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_DEAD                   (9) /* Replay rejected the block. For the turbine block of a leader window's first slot that died before any UpdateParent marker, set only once it completed without one, since an UpdateParent could still revive it. Not set when the block was already complete when replay rejected it: its row went out at completion. */
+#define FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_DEAD                   (9) /* Replay found the block invalid. A dead prefix counts only once its block completes without an UpdateParent marker to revive it. */
 
 /* The source of the final shred that completed the FEC set. */
 #define FD_EVENT_BLOCK_RECEIVED_FEC_SETS_FINAL_SHRED_SOURCE_TURBINE (1) /* Received via turbine. */

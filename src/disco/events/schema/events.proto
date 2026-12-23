@@ -531,7 +531,7 @@ enum BlockReceivedCancelledReason {
   BLOCK_RECEIVED_CANCELLED_REASON_INVALID_BLOCK_HEADER = 6;  // Shred 0 did not carry a valid block header.
   BLOCK_RECEIVED_CANCELLED_REASON_SLOT_COMPLETE_MISMATCH = 7;  // A data shred's slot complete flag disagreed with the slot's other shreds.
   BLOCK_RECEIVED_CANCELLED_REASON_INVALID_UPDATE_PARENT = 8;  // An UpdateParent marker broke a rule: not in the first slot of its leader window, a second UpdateParent, a parent below the root or newer than the header's, a null parent block id, or naming the header's own parent.
-  BLOCK_RECEIVED_CANCELLED_REASON_DEAD = 9;  // Replay rejected the block. For the turbine block of a leader window's first slot that died before any UpdateParent marker, set only once it completed without one, since an UpdateParent could still revive it. Not set when the block was already complete when replay rejected it: its row went out at completion.
+  BLOCK_RECEIVED_CANCELLED_REASON_DEAD = 9;  // Replay found the block invalid. A dead prefix counts only once its block completes without an UpdateParent marker to revive it.
 }
 
 // The source of the final shred that completed the FEC set.
@@ -4173,13 +4173,13 @@ message MetricsAccdbRegimeDurationNanos {
   uint64 backpressure_sleeping = 10;
 }
 
-// Leader windows started on an optimistic parent (fast leader handover) whose parent was resolved, by result
+// Leader windows started on an optimistic parent (fast leader handover), by how the optimistic start was resolved
 message MetricsReplayOptimisticWindowResolved {
-  // ParentReady named the optimistic parent, the slot went on on it
+  // ParentReady named the optimistic parent; the slot continued on it
   uint64 confirmed = 1;
-  // ParentReady named another parent, the slot went on on a new bank after an UpdateParent
+  // ParentReady named a different parent; the slot continued on a new bank after an UpdateParent marker
   uint64 switched = 2;
-  // The cluster settled past the window before the slot could go on, the slot was given up
+  // The cluster moved past the window before ParentReady resolved it; the slot was given up
   uint64 abandoned = 3;
 }
 
@@ -11928,15 +11928,15 @@ message MetricsReplay {
   // Duration of one write to the account database file
   MetricsReplayAccdbDiskWriteDurationNanos accdb_disk_write_duration_nanos = 165;
   // Leader windows, by how they started
-  MetricsReplayLeaderWindowStarted leader_window_started = 367065990;
+  MetricsReplayLeaderWindowStarted leader_window_started = 166;
   // Blocks of other leaders whose replay started at an update parent marker, on the parent it named (fast leader handover)
-  uint64 block_reparented = 494983945;
+  uint64 block_reparented = 167;
   // Banks replaying a block's prefix abandoned because its update parent marker named another parent (fast leader handover)
-  uint64 prefix_bank_abandoned = 279430646;
-  // FEC sets before a block's update parent marker skipped, not replayed, as the block replays from the marker (fast leader handover)
-  uint64 prefix_fec_skipped = 379710673;
-  // Leader windows started on an optimistic parent (fast leader handover) whose parent was resolved, by result
-  MetricsReplayOptimisticWindowResolved optimistic_window_resolved = 400319933;
+  uint64 prefix_bank_abandoned = 168;
+  // FEC sets delivered to replay with an index before a block's update parent marker and skipped instead of replayed (fast leader handover)
+  uint64 prefix_fec_skipped = 169;
+  // Leader windows started on an optimistic parent (fast leader handover), by how the optimistic start was resolved
+  MetricsReplayOptimisticWindowResolved optimistic_window_resolved = 170;
 }
 
 // Metrics of one rotor tile instance, one row per sweep
