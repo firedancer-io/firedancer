@@ -14,6 +14,8 @@
 extern action_t * ACTIONS[];
 extern fd_topo_run_tile_t * TILES[];
 
+fd_cpuset_t fd_boot_cpu_set[ fd_cpuset_word_cnt ];
+
 fd_topo_run_tile_t
 fdctl_tile_run( fd_topo_tile_t const * tile ) {
   for( ulong i=0UL; TILES[ i ]; i++ ) {
@@ -246,6 +248,7 @@ fd_main_init( int *                      pargc,
 
   config->log.log_fd = fd_log_private_logfile_fd();
   fd_shmem_private_boot( &argc, &argv );
+  if( FD_UNLIKELY( fd_cpuset_getaffinity( 0UL, fd_boot_cpu_set ) ) ) fd_cpuset_null( fd_boot_cpu_set );
   fd_tile_private_boot( 0, NULL );
 
   fd_log_level_logfile_set( config->log.level_logfile1 );

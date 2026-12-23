@@ -5,7 +5,6 @@
 
 #include <fcntl.h>
 #include <pthread.h>
-#include <sched.h>
 #include <unistd.h>
 #include <linux/mempolicy.h>
 #include <sys/mman.h>
@@ -15,10 +14,6 @@
 #define MADV_POPULATE_WRITE (23)
 #endif
 
-/* Threads take work in chunks of at least CHUNK_MIN bytes */
-
-#define CHUNK_MIN (1UL<<26)
-
 struct prefault {
   uchar * mem;
   ulong   sz;
@@ -27,6 +22,8 @@ struct prefault {
   ulong   next; /* offset of the next chunk, advanced atomically */
   int     go;   /* set once all threads were created */
   int     fail;
+
+  fd_cpuset_t const * cpu_set; /* NULL to keep the affinity */
 };
 
 typedef struct prefault prefault_t;
@@ -40,11 +37,10 @@ prefault_main( void * _ctx ) {
 
   while( !FD_VOLATILE_CONST( ctx->go ) ) FD_SPIN_PAUSE();
 
-  /* The affinity is inherited from the boot thread, which is pinned */
+  /* The thread inherits the affinity of the caller, which is typically
+     pinned to one CPU.  If this fails, it is only slower. */
 
-  cpu_set_t cpu_set[1];
-  memset( cpu_set, 0xff, sizeof(cpu_set_t) );
-  (void)sched_setaffinity( 0, sizeof(cpu_set_t), cpu_set );
+  if( FD_LIKELY( ctx->cpu_set ) ) (void)fd_cpuset_setaffinity( 0UL, ctx->cpu_set );
 
   /* Pages are placed by the memory policy of the faulting thread */
 
@@ -65,13 +61,18 @@ prefault_main( void * _ctx ) {
 }
 
 int
-fd_wksp_prefault( char const * path,
-                  ulong        page_sz,
-                  ulong        page_cnt,
-                  ulong        numa_idx,
-                  ulong        thread_max ) {
+fd_wksp_prefault( char const *        path,
+                  ulong               page_sz,
+                  ulong               page_cnt,
+                  ulong               numa_idx,
+                  ulong               thread_max,
+                  ulong               chunk_sz,
+                  fd_cpuset_t const * cpu_set ) {
+  if( FD_UNLIKELY( !fd_shmem_is_page_sz( page_sz ) ) ) return -1;
   if( FD_UNLIKELY( !page_cnt || page_cnt>(ulong)LONG_MAX/page_sz || numa_idx>=FD_SHMEM_NUMA_MAX ) ) return -1;
   ulong sz = page_cnt*page_sz;
+  chunk_sz = fd_ulong_align_up( fd_ulong_min( fd_ulong_max( chunk_sz, 1UL ), sz ), page_sz );
+  if( FD_UNLIKELY( cpu_set && !fd_cpuset_cnt( cpu_set ) ) ) cpu_set = NULL;
 
   int fd = open( path, O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC, S_IRUSR|S_IWUSR );
   if( FD_UNLIKELY( -1==fd ) ) return -1;
@@ -82,7 +83,7 @@ fd_wksp_prefault( char const * path,
   mem = mmap( NULL, sz, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0L );
   if( FD_UNLIKELY( MAP_FAILED==mem ) ) goto done;
 
-  prefault_t ctx[1] = {{ .mem = (uchar *)mem, .sz = sz, .chunk_sz = fd_ulong_max( page_sz, CHUNK_MIN ), .numa_idx = numa_idx }};
+  prefault_t ctx[1] = {{ .mem = (uchar *)mem, .sz = sz, .chunk_sz = chunk_sz, .numa_idx = numa_idx, .cpu_set = cpu_set }};
 
   ulong chunk_cnt  = (sz+ctx->chunk_sz-1UL)/ctx->chunk_sz;
   ulong thread_cnt = fd_ulong_min( fd_ulong_min( thread_max, FD_WKSP_PREFAULT_THREAD_MAX ), chunk_cnt );

@@ -3,8 +3,15 @@
 
 #include "../fd_config.h"
 #include "../fd_config_file.h"
+#include "../../../util/tile/fd_tile_private.h"
 
 FD_PROTOTYPES_BEGIN
+
+/* fd_boot_cpu_set is the CPU affinity the process was started with
+   (e.g. from taskset or systemd), saved before booting pins the main
+   thread to a single CPU.  Empty if it is not known. */
+
+extern fd_cpuset_t fd_boot_cpu_set[ fd_cpuset_word_cnt ];
 
 int
 fd_main( int                        argc,

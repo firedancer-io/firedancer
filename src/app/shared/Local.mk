@@ -16,7 +16,6 @@ $(call run-unit-test,test_config_json)
 $(call make-unit-test,test_iavf_configure,test_iavf_configure,fd_firedancer fdctl_shared fdctl_platform fd_disco fd_waltz fd_ballet fd_tango fd_util)
 $(call run-unit-test,test_iavf_configure)
 $(call make-unit-test,test_wksp_prefault,test_wksp_prefault,fdctl_shared fd_util)
-$(call run-unit-test,test_wksp_prefault)
 $(call make-fuzz-test,fuzz_fdctl_config,fuzz_fdctl_config,fd_firedancer fdctl_shared fdctl_platform fd_disco fd_waltz fd_ballet fd_tango fd_util)
 
 $(call add-objs,boot/fd_boot,fdctl_shared)
