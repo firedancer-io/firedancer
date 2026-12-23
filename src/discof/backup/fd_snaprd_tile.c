@@ -2,10 +2,11 @@
 /* fd_snaprd_tile.c is a worker thread for reading accdb disk data.
    This tile is typically either sleeping or doing iowait.
 
-   It reads the partitions accdb captured for the scan (holding data
-   when the scan starts), one at a time.  Compaction holds a partition
-   until snapmk has resolved all of its records (fd_accdb.c "Snapshot
-   keep").  The frags of a partition are marked som (first) and eom
+   It reads the partitions accdb marked for a full snapshot's disk scan
+   (fd_accdb.c "Snapshot disk scan"), one at a time.  Compaction skips
+   those not read yet, so the next one is the one it most likely waits
+   for: being compacted, then queued (in queue order), then most bytes
+   freed.  The frags of a partition are marked som (first) and eom
    (last); an empty FD_BACKUP_ORIG_DISK_END frag ends the stream. */
 
 #include "fd_backup.h"
@@ -38,13 +39,12 @@ struct fd_snaprd {
 
   fd_accdb_shmem_t const * accdb;
 
-  /* Partitions to read, captured at scan start */
+  /* Partitions left to read (unordered) */
   struct {
     ulong idx;
     ulong sz;
   } part[ SNAPRD_PART_MAX ];
   ulong part_cnt;
-  ulong part_idx;      /* next in part[] */
   ulong part_cur;      /* cursor in [0,part_sz] */
   ulong part_sz;       /* byte size of partition being read, 0 if none */
   ulong part_file_off; /* accdb file offset of partition */
@@ -149,34 +149,47 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->out.mtu    = out_link->mtu;
 }
 
-/* next_partition moves on to the next partition to read.  part_sz is 0
-   if none is left. */
+/* next_partition takes the partition left to read that compaction
+   most likely waits on (see top).  part_sz is 0 if none is left. */
 
 static void
 next_partition( fd_snaprd_t * ctx ) {
   ctx->part_cur      = 0UL;
   ctx->part_sz       = 0UL;
   ctx->part_file_off = 0UL;
-  if( FD_UNLIKELY( ctx->part_idx>=ctx->part_cnt ) ) return;
-  ctx->part_sz       = ctx->part[ ctx->part_idx ].sz;
-  ctx->part_file_off = ctx->part[ ctx->part_idx ].idx*fd_accdb_shmem_partition_sz( ctx->accdb );
-  ctx->part_idx++;
+  if( FD_UNLIKELY( !ctx->part_cnt ) ) return;
+
+  /* Lowest (rank, key) wins: rank 0 compacting, 1 queued (key: queue
+     order), 2 idle (key: fewest bytes left) */
+  ulong best = 0UL, best_rank = ULONG_MAX, best_key = ULONG_MAX;
+  for( ulong i=0UL; i<ctx->part_cnt; i++ ) {
+    fd_accdb_shmem_partition_info_t info[ 1 ];
+    fd_accdb_shmem_partition_info( ctx->accdb, ctx->part[ i ].idx, info );
+    ulong rank = 2UL - info->compaction_state;
+    ulong key  = rank==1UL ? info->compaction_epoch : ULONG_MAX - info->bytes_freed;
+    if( rank<best_rank || ( rank==best_rank && key<best_key ) ) {
+      best      = i;
+      best_rank = rank;
+      best_key  = key;
+    }
+  }
+
+  ctx->part_sz       = ctx->part[ best ].sz;
+  ctx->part_file_off = ctx->part[ best ].idx*fd_accdb_shmem_partition_sz( ctx->accdb );
+  ctx->part[ best ]  = ctx->part[ --ctx->part_cnt ];
 }
 
-/* backup_disk_capture loads the partitions to read, as captured by
-   accdb (fd_accdb_shmem_snap_capture, requested by snapmk before it
-   starts this job). */
+/* backup_disk_load loads the partitions to scan. */
 
 static void
-backup_disk_capture( fd_snaprd_t * ctx ) {
+backup_disk_load( fd_snaprd_t * ctx ) {
   FD_CHECK_CRIT( fd_accdb_snapshot_sync_state( fd_accdb_shmem_snapshot_sync( ctx->accdb ) )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING,
-                 "backup capture outside snapshot_sync RUNNING" );
+                 "disk scan outside snapshot_sync RUNNING" );
 
   ctx->part_cnt = 0UL;
-  ctx->part_idx = 0UL;
   ulong export_total_bytes = 0UL;
   for( ulong i=0UL; i<SNAPRD_PART_MAX; i++ ) {
-    ulong sz = fd_accdb_shmem_snap_capture_sz( ctx->accdb, i );
+    ulong sz = fd_accdb_shmem_snap_unread_sz( ctx->accdb, i );
     if( !sz ) continue;
     ctx->part[ ctx->part_cnt ].idx = i;
     ctx->part[ ctx->part_cnt ].sz  = sz;
@@ -187,12 +200,12 @@ backup_disk_capture( fd_snaprd_t * ctx ) {
   ctx->metrics.export_total_bytes    = export_total_bytes;
 
   /* Write heads advance on reservation: wait for the writes in flight
-     below the captured offsets to land */
+     below the offsets to scan to land */
   fd_accdb_shmem_writer_barrier_capture( ctx->accdb, ctx->barrier );
 }
 
 /* backup_disk_drain waits out the writes that were in flight when
-   accdb captured the partition bounds. */
+   accdb marked the partitions. */
 
 static void
 backup_disk_drain( fd_snaprd_t * ctx ) {
@@ -218,7 +231,7 @@ after_frag( fd_snaprd_t *       ctx,
   switch( sig ) {
   case FD_SNAPMK_MSG_CTRL_READ:
     FD_TEST( ctx->state==SNAPRD_STATE_IDLE );
-    backup_disk_capture( ctx );
+    backup_disk_load( ctx );
     ctx->state = SNAPRD_STATE_DRAIN;
     break;
   case FD_SNAPMK_MSG_CTRL_ERROR:

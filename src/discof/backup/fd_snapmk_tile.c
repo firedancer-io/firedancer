@@ -4,7 +4,7 @@
    for downstream snapzp tiles (load balanced).
 
    snapmk sends READ on snapmk_out to start the disk pass.  The
-   snaprd tile then reads the partitions accdb captured into a
+   snaprd tile then reads the accdb partitions to scan into a
    ring buffer (mcache/dcache).  snaprd is a separate worker thread
    because otherwise, snapmk would be blocked on synchronous I/O and
    waste time copying data.
@@ -272,9 +272,9 @@ struct fd_snapmk {
   fd_sleep_t * accdb_sleep;
   ulong        accdb_tile_id;
 
-  /* full snapshot disk capture handshake (ACCDB_CACHE_FINISH) */
-  uint                            capture_step;
-  fd_accdb_shmem_writer_barrier_t capture_barrier[1];
+  /* SCAN request to accdb (ACCDB_CACHE_FINISH) */
+  uint                            scan_step;
+  fd_accdb_shmem_writer_barrier_t scan_barrier[1];
 
   /* output buffer */
   ZSTD_CCtx *    zst;
@@ -1606,26 +1606,26 @@ after_credit( fd_snapmk_t *       ctx,
     if( broadcast( ctx, stem, FD_BACKUP_ORIG_FLUSH, charge_busy ) ) ctx->state = SNAPMK_STATE_ACCDB_CACHE_FINISH;
     break;
   case SNAPMK_STATE_ACCDB_CACHE_FINISH:
-    /* done snapshotting accdb cache; have accdb capture the partitions
-       to read, then instruct snaprd tile to read them */
+    /* accdb cache done; have accdb mark the partitions to scan, then
+       have snaprd read them (fd_accdb.c "Snapshot disk scan") */
     *charge_busy = 1;
-    switch( ctx->capture_step ) {
+    switch( ctx->scan_step ) {
     case 0U:
       clean_overruns( ctx );
-      fd_accdb_shmem_writer_barrier_capture( ctx->accdb_shmem, ctx->capture_barrier );
-      ctx->capture_step = 1U;
+      fd_accdb_shmem_writer_barrier_capture( ctx->accdb_shmem, ctx->scan_barrier );
+      ctx->scan_step = 1U;
       break;
     case 1U:
       /* Lines evicted during the cache pass may still be on their way
-         to disk (not yet reserved): wait, or the capture misses them */
-      if( fd_accdb_shmem_writer_barrier_poll( ctx->accdb_shmem, ctx->capture_barrier ) ) break;
-      fd_accdb_snapshot_sync_advance( ctx->accdb_snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_CAPTURE );
+         to disk (not yet reserved): wait, or the scan misses them */
+      if( fd_accdb_shmem_writer_barrier_poll( ctx->accdb_shmem, ctx->scan_barrier ) ) break;
+      fd_accdb_snapshot_sync_advance( ctx->accdb_snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_SCAN );
       if( FD_UNLIKELY( ctx->accdb_sleep ) ) fd_sleep_ring( ctx->accdb_sleep, ctx->accdb_tile_id );
-      ctx->capture_step = 2U;
+      ctx->scan_step = 2U;
       break;
     default:
       if( fd_accdb_snapshot_sync_state( ctx->accdb_snapshot_sync )!=FD_ACCDB_SNAPSHOT_SYNC_RUNNING ) break;
-      ctx->capture_step = 0U;
+      ctx->scan_step = 0U;
       ctx->state = SNAPMK_STATE_ACCDB_DISK;
       snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_CTRL_READ );
       break;
@@ -1651,7 +1651,7 @@ after_credit( fd_snapmk_t *       ctx,
   case SNAPMK_STATE_STATUS_CACHE:
     /* process status cache piece wise */
     *charge_busy = 1;
-    if( FD_UNLIKELY( !snapmk_status_cache( ctx ) ) ) snapmk_status_cache_done( ctx, stem );
+    if( FD_UNLIKELY( !snapmk_status_cache( ctx ) && !ctx->error ) ) snapmk_status_cache_done( ctx, stem );
     break;
   case SNAPMK_STATE_EOF_MARKER:
     /* all data written to snapshot, file not yet structurally clean;
@@ -1749,7 +1749,7 @@ after_credit( fd_snapmk_t *       ctx,
     ctx->snap_idx     = UINT_MAX;
     ctx->error        = FD_BACKUP_SUCCESS;
     ctx->reset_sent   = 0;
-    ctx->capture_step = 0U;
+    ctx->scan_step    = 0U;
     ctx->state        = SNAPMK_STATE_SLEEP;
     *charge_busy      = 1;
     *poll_in          = 0;
@@ -2127,7 +2127,7 @@ snaprd_frag( fd_snapmk_t *       ctx,
           returns 0 only once the prestage is empty). */
       FD_CHECK_ERR( !parse->ps_cnt, "prestaged batch outlived its frag" );
       /* Last frag of a partition: every record in it has been resolved,
-         so compaction may move it (fd_accdb.c "Snapshot keep").
+         so compaction may take it (fd_accdb.c "Snapshot disk scan").
          Records do not cross partitions. */
       if( FD_UNLIKELY( fd_frag_meta_ctl_eom( ctl ) ) ) {
         if( FD_UNLIKELY( parse->meta_sz || parse->acc_active || parse->pub_pending ) ) {

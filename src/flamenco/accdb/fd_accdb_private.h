@@ -692,19 +692,18 @@ struct fd_accdb_shmem_private {
                     starts only once the sweep has freed them all and
                     reset it to 0 (read by replay).
      keep_swept     entries the sweep after DONE has freed.
-     snap_part_sz   bytes of partition p the full snapshot's disk scan
-                    still has to read, 0 if none.  Compaction holds p
-                    while nonzero.  Set by the accdb tile at capture
-                    (fd_accdb_shmem_snap_capture), zeroed by the
-                    producer as it finishes p, and all zeroed on START
-                    and DONE. */
+     snap_unread_sz bytes of partition p the full snapshot's disk scan
+                    has yet to read, 0 if none or done with p.
+                    Compaction skips p while nonzero.  Set by the accdb
+                    tile, zeroed by snapmk (fd_accdb.c "Snapshot disk
+                    scan").  All zeroed on START and DONE. */
 
   uint  snap_gen;
   ulong incr_ele_total;
   ulong keep_off;
   ulong keep_cnt;
   ulong keep_swept;
-  ulong snap_part_sz[ FD_ACCDB_PARTITION_CNT_MAX ] __attribute__((aligned(64)));
+  ulong snap_unread_sz[ FD_ACCDB_PARTITION_CNT_MAX ] __attribute__((aligned(64)));
 
   /* Each joiner epoch is padded to a full cache line to prevent
      false sharing between joiners writing to adjacent slots. */
@@ -846,7 +845,7 @@ fd_accdb_shmem_snap_reset( fd_accdb_shmem_t * shmem ) {
   shmem->incr_ele_total = ULONG_MAX;
   shmem->keep_cnt       = 0UL;
   shmem->keep_swept     = 0UL;
-  memset( shmem->snap_part_sz, 0, sizeof(shmem->snap_part_sz) );
+  memset( shmem->snap_unread_sz, 0, sizeof(shmem->snap_unread_sz) );
 }
 
 FD_PROTOTYPES_BEGIN

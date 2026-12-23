@@ -3448,27 +3448,27 @@ snap_level( fd_accdb_t *       accdb,
   return f;
 }
 
-/* snap_capture requests the full snapshot's disk capture (as snapmk
+/* snap_scan_begin requests the full snapshot's disk scan (as snapmk
    does after the cache pass) and runs the accdb tile through it. */
 
 static void
-snap_capture( fd_accdb_t * accdb ) {
+snap_scan_begin( fd_accdb_t * accdb ) {
   fd_accdb_shmem_t * shmem = test_shmem_mem;
-  fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_CAPTURE );
+  fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_SCAN );
   drain_background( accdb );
   FD_TEST( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
 }
 
 static ulong
-snap_held_cnt( fd_accdb_shmem_t const * shmem ) {
+snap_unread_cnt( fd_accdb_shmem_t const * shmem ) {
   ulong cnt = 0UL;
-  for( ulong p=0UL; p<FD_ACCDB_PARTITION_CNT_MAX; p++ ) cnt += !!fd_accdb_shmem_snap_capture_sz( shmem, p );
+  for( ulong p=0UL; p<FD_ACCDB_PARTITION_CNT_MAX; p++ ) cnt += !!fd_accdb_shmem_snap_unread_sz( shmem, p );
   return cnt;
 }
 
 /* test_snapshot_keep: superseded versions a full snapshot holds stay in
-   the index until DONE, compaction holds the partitions captured for
-   the disk scan until snap_scanned, a rooted tombstone stays while
+   the index until DONE, compaction skips the partitions the disk
+   scan has not read (snap_scanned), a rooted tombstone stays while
    shadowing a kept version, intermediate rewrites free immediately, and
    DONE sweeps keeps and tombstones. */
 
@@ -3508,7 +3508,7 @@ test_snapshot_keep( void ) {
   }
   for( ulong i=0UL; i<KEEP_ACC_CNT; i++ ) snap_read_check( accdb, gen, keys[ i ], 100UL+i, (uchar)(0x10+i) );
 
-  /* Cache pass (before CAPTURE): compaction runs freely */
+  /* Cache pass (before SCAN): compaction runs freely */
   fd_accdb_shmem_metrics_t const * m = fd_accdb_shmetrics( accdb );
   FD_TEST( m->compactions_requested>0UL );
   ulong cache_done = m->compactions_completed;
@@ -3516,18 +3516,18 @@ test_snapshot_keep( void ) {
   FD_TEST( m->compactions_completed>cache_done );
   for( ulong i=0UL; i<KEEP_ACC_CNT; i++ ) snap_read_check( accdb, gen, keys[ i ], 100UL+i, (uchar)(0x10+i) );
 
-  /* Disk scan (after CAPTURE): compaction holds the captured partitions
+  /* Disk scan (after SCAN): compaction skips the unread partitions
      until snap_scanned (including mid-partition with carry) */
   f = snap_level( accdb, f, keys, all, (ulong[]){ 4000UL, 4001UL, 4002UL }, 3UL, 0x64 );
   f = snap_level( accdb, f, keys, all, (ulong[]){ 5000UL, 5001UL, 5002UL }, 3UL, 0x65 );
   drain_background( accdb ); /* start a layer-0 compaction step (leaves carry) */
-  snap_capture( accdb );
-  FD_TEST( snap_held_cnt( shmem ) );
+  snap_scan_begin( accdb );
+  FD_TEST( snap_unread_cnt( shmem ) );
   ulong done_before = m->compactions_completed;
   for( int k=0; k<64; k++ ) drain_background( accdb );
   FD_TEST( m->compactions_completed==done_before );
 
-  /* Superseding versions in captured partitions queues them, held */
+  /* Superseding versions in unread partitions queues them */
   f = snap_level( accdb, f, keys, all, (ulong[]){ 5000UL, 5001UL, 5002UL }, 3UL, 0x65 );
   FD_TEST( m->compactions_completed==done_before );
 
@@ -3539,10 +3539,10 @@ test_snapshot_keep( void ) {
     fd_accdb_shmem_partition_info( shmem, p, info );
     if( !info->compaction_state ) continue;
     queued++;
-    ulong rank = info->compaction_state==2 ? 0UL : 1UL+( (fd_accdb_partition_t const *)( (uchar const *)shmem+shmem->partition_pool_off ) )[ p ].compaction_ready_epoch;
+    ulong rank = info->compaction_state==2 ? 0UL : 1UL+info->compaction_epoch;
     if( rank<head_rank ) { head = p; head_rank = rank; }
   }
-  FD_TEST( queued>=2UL && fd_accdb_shmem_snap_capture_sz( shmem, head ) );
+  FD_TEST( queued>=2UL && fd_accdb_shmem_snap_unread_sz( shmem, head ) );
   for( ulong p=0UL; p<shmem->partition_max; p++ ) if( p!=head ) fd_accdb_shmem_snap_scanned( shmem, p );
   for( int k=0; k<256; k++ ) drain_background( accdb );
   FD_TEST( m->compactions_completed>done_before );
@@ -3558,7 +3558,7 @@ test_snapshot_keep( void ) {
   fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_DONE );
   for( int k=0; k<8; k++ ) drain_background( accdb );
   FD_TEST( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_IDLE );
-  FD_TEST( shmem->snap_gen==UINT_MAX && !snap_held_cnt( shmem ) && !shmem->keep_cnt );
+  FD_TEST( shmem->snap_gen==UINT_MAX && !snap_unread_cnt( shmem ) && !shmem->keep_cnt );
   FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==3UL );
   { ulong lamports; ulong dl; uchar o[ 32UL ]; FD_TEST( !accdb_read( accdb, f, keys[ 3 ], &lamports, NULL, &dl, o ) ); }
 
@@ -3671,13 +3671,12 @@ reclaim_pending( fd_accdb_shmem_t const * shmem,
   return !info->is_write_head && info->write_offset_raw && info->compaction_offset>=info->write_offset_raw;
 }
 
-/* test_snapshot_capture_reclaim: the disk capture skips a partition
-   compacted away but not yet reclaimed, so reclaiming it during the
-   scan is fine, while the partitions it captures stay held until
-   released. */
+/* test_snapshot_scan_reclaim: SCAN does not mark a partition compacted
+   away but not yet reclaimed, so reclaiming it during the scan is fine.
+   Compaction skips the partitions it marks until snap_scanned. */
 
 static void
-test_snapshot_capture_reclaim( void ) {
+test_snapshot_scan_reclaim( void ) {
   int fd;
   fd_accdb_t * accdb = test_setup_ex( &fd, 1024UL, 64UL, 64UL, 64UL, 12UL<<20, tiny_cache_fp(), 1UL, 1UL, 128UL );
   fd_accdb_shmem_t * shmem = test_shmem_mem;
@@ -3710,25 +3709,24 @@ test_snapshot_capture_reclaim( void ) {
   FD_TEST( held!=ULONG_MAX );
   ulong pending = held;
 
-  /* Capture skips it (the scan does not read it), holds the others with
-     data, and the pending partition is reclaimed during the scan */
-  snap_capture( accdb );
-  FD_TEST( !fd_accdb_shmem_snap_capture_sz( shmem, pending ) );
-  FD_TEST( snap_held_cnt( shmem ) );
+  /* SCAN marks the others with data, and the pending partition is
+     reclaimed during the scan */
+  snap_scan_begin( accdb );
+  FD_TEST( !fd_accdb_shmem_snap_unread_sz( shmem, pending ) );
+  FD_TEST( snap_unread_cnt( shmem ) );
   for( ulong p=0UL; p<shmem->partition_max; p++ ) {
     fd_accdb_shmem_partition_info_t info[ 1 ];
     fd_accdb_shmem_partition_info( shmem, p, info );
-    ulong sz = fd_accdb_shmem_snap_capture_sz( shmem, p );
+    ulong sz = fd_accdb_shmem_snap_unread_sz( shmem, p );
     FD_TEST( !sz || sz==info->write_offset_raw );
   }
   for( int k=0; k<64; k++ ) drain_background( accdb );
   FD_TEST( !reclaim_pending( shmem, pending ) );
 
-  /* Captured partitions stay held (not compacted) until released */
-  ulong held_cnt = snap_held_cnt( shmem );
-  FD_TEST( held_cnt );
+  /* The others stay unread until snap_scanned */
+  FD_TEST( snap_unread_cnt( shmem ) );
   for( ulong p=0UL; p<shmem->partition_max; p++ ) fd_accdb_shmem_snap_scanned( shmem, p );
-  FD_TEST( !snap_held_cnt( shmem ) );
+  FD_TEST( !snap_unread_cnt( shmem ) );
 
   fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_DONE );
   for( int k=0; k<8; k++ ) drain_background( accdb );
@@ -3846,8 +3844,8 @@ test_snapshot_keep_room( void ) {
   FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==n+3UL+n ); /* nothing superseded by f3 freed */
 
   /* the rest of the tile's work goes on meanwhile (DONE needs it) */
-  fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_CAPTURE );
-  for( int k=0; k<8 && fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_CAPTURE; k++ ) {
+  fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_SCAN );
+  for( int k=0; k<8 && fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_SCAN; k++ ) {
     int busy = 0;
     fd_accdb_background( accdb, &busy );
   }
@@ -3912,6 +3910,16 @@ test_snapshot_keep_bounded_sweep( void ) {
   for( int k=0; k<4; k++ ) drain_background( accdb );
   FD_TEST( shmem->keep_cnt==n );
 
+  /* Queue compaction, held by the disk scan until DONE */
+  ulong big[ 3 ] = { 2UL, 3UL, 4UL };
+  snap_scan_begin( accdb );
+  for( ulong i=0UL; i<4UL; i++ ) {
+    f2 = snap_level( accdb, f2, keys, big, (ulong[]){ 502UL, 503UL, 504UL }, 3UL, 0x40 );
+    if( i==2UL ) snap_scan_begin( accdb );
+  }
+  FD_TEST( fd_accdb_shmetrics( accdb )->in_compaction );
+  FD_TEST( shmem->keep_cnt==n );
+
   /* DONE ends the snapshot at once, even on a pass that also applies a
      root request, and leaves the keeps to the sweep */
   fd_accdb_fork_id_t f3 = fd_accdb_attach_child( accdb, f2 );
@@ -3940,13 +3948,16 @@ test_snapshot_keep_bounded_sweep( void ) {
     FD_TEST( shmem->snap_gen==UINT_MAX ); /* acked the call after keep_cnt hits 0 */
     busy = 0;
     ulong left = shmem->keep_cnt-shmem->keep_swept;
+    ulong read = fd_accdb_metrics( accdb )->bytes_read;
     fd_accdb_background( accdb, &busy );
     FD_TEST( busy );
+    FD_TEST( !shmem->keep_cnt || fd_accdb_metrics( accdb )->bytes_read==read ); /* compaction waits too */
     FD_TEST( left-( shmem->keep_cnt-shmem->keep_swept )<=256UL );
     passes++;
     FD_TEST( passes<64UL );
   }
   FD_TEST( passes>2UL );
+  FD_TEST( fd_accdb_shmetrics( accdb )->in_compaction );
   FD_TEST( !shmem->keep_cnt && shmem->snap_gen!=UINT_MAX );
   FD_TEST( !shmem->keep_swept );
   FD_TEST( !fd_accdb_requests_pending( accdb ) );
@@ -4132,8 +4143,8 @@ main( int     argc,
   test_read_batch_meta();
   FD_LOG_NOTICE(( "test_snapshot_keep ..." ));
   test_snapshot_keep();
-  FD_LOG_NOTICE(( "test_snapshot_capture_reclaim ..." ));
-  test_snapshot_capture_reclaim();
+  FD_LOG_NOTICE(( "test_snapshot_scan_reclaim ..." ));
+  test_snapshot_scan_reclaim();
 
   FD_LOG_NOTICE(( "test_snapshot_incr_keep ..." ));
   test_snapshot_incr_keep();

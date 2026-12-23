@@ -90,13 +90,13 @@ check_disk_flush( void ) {
   /* Compaction gets partition 2 back once its last frag is consumed */
   static fd_accdb_shmem_t accdb_shmem[1];
   accdb_shmem->partition_sz      = 4096UL;
-  accdb_shmem->snap_part_sz[ 2 ] = 4096UL;
+  accdb_shmem->snap_unread_sz[ 2 ] = 4096UL;
   ctx->accdb_shmem = accdb_shmem;
   for( int eom=0; eom<2; eom++ ) {
     ctx->accparse->input_active = 1; /* and all of its data parsed */
     ulong ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_DISK_FRAG, !eom, eom, 0 );
     FD_TEST( !snaprd_frag( ctx, stem, 13UL+(ulong)eom, 2UL*4096UL+(ulong)eom*2048UL, 0UL, ctl, 2048UL ) );
-    FD_TEST( accdb_shmem->snap_part_sz[ 2 ]==( eom ? 0UL : 4096UL ) );
+    FD_TEST( accdb_shmem->snap_unread_sz[ 2 ]==( eom ? 0UL : 4096UL ) );
   }
 
   ulong end = fd_frag_meta_ctl( FD_BACKUP_ORIG_DISK_END, 0, 0, 0 );
@@ -205,10 +205,10 @@ check_start_error( fd_snapmk_t * ctx,
   ctx->state      = SNAPMK_STATE_FAIL;
   ctx->reset_sent = 1;
   int poll = 1, busy = 0;
-  ctx->capture_step = 2U; /* as if FAIL interrupted the disk capture */
+  ctx->scan_step = 2U; /* as if FAIL interrupted the SCAN request */
   after_credit( ctx, stem, &poll, &busy );
   FD_TEST( !pthread_join( thread, NULL ) );
-  FD_TEST( !ctx->capture_step );
+  FD_TEST( !ctx->scan_step );
 
   FD_TEST( seq==(recycle ? 3UL : 2UL) && meta[seq-1UL].sig==FD_SNAPMK_MSG_FAILED );
   for( ulong i=0UL; i<seq; i++ ) FD_TEST( meta[ i ].sig!=FD_SNAPMK_MSG_RELEASED ); /* failed before the status cache: bank never released by snapmk */
@@ -661,10 +661,10 @@ check_cancel( int             incremental,
 }
 
 /* After the cache pass, snapmk waits for writes still in flight, has
-   accdb capture the disk scan (CAPTURE, acked by RUNNING), and only
+   accdb mark the partitions to scan (SCAN, acked by RUNNING), and only
    then tells snaprd to read. */
 static void
-check_capture_handshake( void ) {
+check_scan_handshake( void ) {
   static fd_snapmk_t          ctx[1];
   static fd_accdb_shmem_t     accdb_shmem[1];
   static fd_backup_overrun_t  overrun[1];
@@ -698,13 +698,13 @@ check_capture_handshake( void ) {
 
   accdb_shmem->joiner_epochs[0].val = ULONG_MAX; /* its write landed */
   after_credit( ctx, stem, &poll, &busy );
-  FD_TEST( sync==FD_ACCDB_SNAPSHOT_SYNC_CAPTURE );
+  FD_TEST( sync==FD_ACCDB_SNAPSHOT_SYNC_SCAN );
   after_credit( ctx, stem, &poll, &busy );
-  FD_TEST( ctx->state==SNAPMK_STATE_ACCDB_CACHE_FINISH && !seq ); /* accdb has not captured yet */
+  FD_TEST( ctx->state==SNAPMK_STATE_ACCDB_CACHE_FINISH && !seq ); /* accdb has not marked them yet */
 
-  sync = FD_ACCDB_SNAPSHOT_SYNC_RUNNING; /* accdb captured */
+  sync = FD_ACCDB_SNAPSHOT_SYNC_RUNNING; /* accdb marked them */
   after_credit( ctx, stem, &poll, &busy );
-  FD_TEST( ctx->state==SNAPMK_STATE_ACCDB_DISK && !ctx->capture_step );
+  FD_TEST( ctx->state==SNAPMK_STATE_ACCDB_DISK && !ctx->scan_step );
   FD_TEST( seq==1UL && meta[0].sig==FD_SNAPMK_MSG_CTRL_READ );
 }
 
@@ -751,7 +751,7 @@ main( int     argc,
       char ** argv ) {
   fd_boot( &argc, &argv );
   check_disk_flush();
-  check_capture_handshake();
+  check_scan_handshake();
   check_status_cache_done();
   check_done_replies();
   check_file_errors();

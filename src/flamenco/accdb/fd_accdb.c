@@ -410,7 +410,7 @@ static void delta_reset( fd_accdb_t * accdb );
 /* wait_idle waits until the accdb tile has applied every published
    root / purge request and released everything they retired.  The
    accdb tile then does not touch the fork, acc or chunk pools until the
-   next request. */
+   next request, except to sweep after a snapshot ("Snapshot keep"). */
 
 static void
 wait_idle( fd_accdb_t * accdb ) {
@@ -443,6 +443,8 @@ fd_accdb_reset( fd_accdb_t * accdb ) {
      compaction once a snapshot load ends, and snapin resets only before
      loading a full snapshot. */
   wait_idle( accdb );
+  FD_CHECK_CRIT( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_IDLE && !FD_VOLATILE_CONST( shmem->keep_cnt ),
+                 "accdb reset during a snapshot or its sweep" );
   for( ulong k=0UL; k<FD_ACCDB_COMPACTION_LAYER_CNT; k++ ) {
     FD_CHECK_CRIT( compaction_dlist_is_empty( accdb->compaction_dlist[ k ], accdb->partition_pool ),
                    "accdb reset while compaction is queued" );
@@ -1746,13 +1748,37 @@ acc_unlink( fd_accdb_t * accdb,
      root fork itself during a snapshot, or after an older version of
      them was rooted.
 
-   Compaction: a full's disk scan reads partitions the accdb tile
-   captures between compaction steps (CAPTURE; partitions compacted
-   away by then are not read), and compaction skips a captured
-   partition until the scan is done with it
-   (fd_accdb_shmem_snap_scanned).  An incremental reads by index
-   (fd_accdb_read_one_snap), so compaction runs normally and moves kept
-   versions like any other (offset_fork CAS). */
+   Compaction runs during snapshots too, see "Snapshot disk scan". */
+
+/* Snapshot disk scan (full snapshots only).
+
+   A full exports the accounts in cache, then reads the rest from disk:
+   snaprd reads whole partitions and snapmk matches each record to its
+   index entry by file offset.  Compaction keeps running meanwhile, or
+   superseded records could fill the disk.
+
+   The rule: compaction does not touch a partition until the scan has
+   read it.  Otherwise it could move a record from a partition not read
+   yet to one already read, and the snapshot would miss the account.
+
+   - After the cache pass, snapmk waits for evictions in flight and
+     requests SCAN.  The accdb tile, between compaction steps, sets
+     snap_unread_sz[p] to the bytes in use of every partition p with
+     records (fd_accdb_shmem_snap_scan_begin).  This is not done at
+     START because accounts evicted before the cache pass gets to them
+     are only on disk.
+   - Compaction skips p while snap_unread_sz[p] is nonzero.  snaprd
+     reads the partitions compaction wants next first, to keep that
+     short.
+   - snapmk zeroes snap_unread_sz[p] once it has parsed all of p
+     (fd_accdb_shmem_snap_scanned).
+
+   Records written after SCAN need no scan: they are newer than the
+   snapshot, were exported from cache, or were moved out of a partition
+   already read.
+
+   Incrementals read by index (fd_accdb_read_one_snap), so compaction
+   is free to move what they read (offset_fork CAS). */
 
 static inline uint
 chain_idx( fd_accdb_t *  accdb,
@@ -1811,7 +1837,7 @@ snap_end( fd_accdb_t * accdb ) {
   FD_LOG_INFO(( "snapshot keep: %lu superseded versions kept in the index", shmem->keep_cnt ));
   FD_VOLATILE( shmem->snap_gen ) = UINT_MAX;
   FD_COMPILER_MFENCE();
-  memset( shmem->snap_part_sz, 0, sizeof(shmem->snap_part_sz) ); /* the scan released them all, unless it failed */
+  memset( shmem->snap_unread_sz, 0, sizeof(shmem->snap_unread_sz) ); /* all read, unless the scan failed */
 }
 
 /* keep_sweep_step frees the next KEEP_SWEEP_MAX listed versions after
@@ -2276,7 +2302,7 @@ background_requests( fd_accdb_t * accdb ) {
     root_level( accdb, root->child_id );
   }
   /* Nothing applied: rooting waits for DONE, which needs the rest of
-     the tile's work (capture, compaction) to go on */
+     the tile's work (SCAN, compaction) to go on */
   if( FD_UNLIKELY( done.root_gen==shmem->done.root_gen && done.purge_seq==shmem->done.purge_seq ) ) return 0;
 
   fd_racesan_hook( "accdb_requests:pre_done" );
@@ -2351,8 +2377,8 @@ background_compact( fd_accdb_t * accdb,
     if( FD_LIKELY( deferred_free_dlist_is_empty( accdb->deferred_free_dlist, accdb->partition_pool ) ) ) break;
     fd_accdb_partition_t * p = deferred_free_dlist_ele_peek_head( accdb->deferred_free_dlist, accdb->partition_pool );
     if( FD_LIKELY( p->epoch_tag>=min_epoch ) ) break;
-    /* a held partition is never compacted to the end ("Snapshot keep") */
-    FD_CHECK_CRIT( !fd_accdb_shmem_snap_capture_sz( accdb->shmem, partition_pool_idx( accdb->partition_pool, p ) ),
+    /* compaction does not touch an unread partition */
+    FD_CHECK_CRIT( !fd_accdb_shmem_snap_unread_sz( accdb->shmem, partition_pool_idx( accdb->partition_pool, p ) ),
                    "reclaiming a partition the snapshot disk scan reads" );
 
     fd_racesan_hook( "accdb_reclaim:pre_free_partition" );
@@ -2371,9 +2397,8 @@ background_compact( fd_accdb_t * accdb,
     return;
   }
   /* Take the first queued partition that is ready and that a full
-     snapshot's disk scan does not hold (the scan matches records by
-     exact file offset, so it holds each partition it reads until done
-     with it), so the queue keeps moving behind a held one.
+     snapshot does not still have to read ("Snapshot disk scan"), so the
+     queue keeps moving behind an unread one.
 
      Ready: all epoch-publishing joiners that were active when the
      partition was queued have exited, so any in-flight pwritev2 to it
@@ -2387,7 +2412,7 @@ background_compact( fd_accdb_t * accdb,
        iter = compaction_dlist_iter_fwd_next( iter, accdb->compaction_dlist[ src_layer ], accdb->partition_pool ) ) {
     fd_accdb_partition_t * cand = compaction_dlist_iter_ele( iter, accdb->compaction_dlist[ src_layer ], accdb->partition_pool );
     if( FD_UNLIKELY( cand->compaction_ready_epoch>=min_epoch ) ) break;
-    if( FD_UNLIKELY( fd_accdb_shmem_snap_capture_sz( accdb->shmem, partition_pool_idx( accdb->partition_pool, cand ) ) ) ) continue;
+    if( FD_UNLIKELY( fd_accdb_shmem_snap_unread_sz( accdb->shmem, partition_pool_idx( accdb->partition_pool, cand ) ) ) ) continue;
     compact = cand;
     break;
   }
@@ -2410,6 +2435,7 @@ background_compact( fd_accdb_t * accdb,
     compact->compaction_accounts_relocated = 0UL;
     compact->compaction_bytes_relocated    = 0UL;
     compact->compaction_dead_records       = 0UL;
+    FD_LOG_INFO(( "compaction of layer %lu partition %lu started", src_layer, partition_pool_idx( accdb->partition_pool, compact ) ));
   }
   FD_VOLATILE( compact->queued )         = 0;
   FD_VOLATILE( compact->compacting_now ) = 1;
@@ -2603,7 +2629,7 @@ background_compact( fd_accdb_t * accdb,
     fd_spinlock_acquire( &accdb->shmem->partition_lock );
 
     accdb->shmem->shmetrics->partitions_freed++;
-    compaction_dlist_ele_remove( accdb->compaction_dlist[ src_layer ], compact, accdb->partition_pool ); /* not the head if one is held */
+    compaction_dlist_ele_remove( accdb->compaction_dlist[ src_layer ], compact, accdb->partition_pool ); /* not the head if that is unread */
     FD_VOLATILE( compact->compacting_now ) = 0;
     FD_VOLATILE( compact->queued )         = 0;
     deferred_free_dlist_ele_push_tail( accdb->deferred_free_dlist, compact, accdb->partition_pool );
@@ -2611,9 +2637,6 @@ background_compact( fd_accdb_t * accdb,
     accdb->shmem->shmetrics->compactions_completed++;
     if( FD_LIKELY( compaction_dlist_is_empty( accdb->compaction_dlist[ src_layer ], accdb->partition_pool ) ) ) {
       accdb->shmem->shmetrics->in_compaction = 0;
-    } else {
-      fd_accdb_partition_t * next = compaction_dlist_ele_peek_head( accdb->compaction_dlist[ src_layer ], accdb->partition_pool );
-      FD_LOG_INFO(( "compaction of layer %lu partition %lu started", src_layer, partition_pool_idx( accdb->partition_pool, next ) ));
     }
 
     fd_spinlock_release( &accdb->shmem->partition_lock );
@@ -4003,13 +4026,13 @@ fd_accdb_background( fd_accdb_t * accdb,
   if( FD_UNLIKELY( snap_sync!=FD_ACCDB_SNAPSHOT_SYNC_IDLE ) ) {
     switch( snap_sync ) {
     case FD_ACCDB_SNAPSHOT_SYNC_RUNNING:
-      /* rooting keeps what the snapshot needs, compaction holds the
-         partitions a full snapshot's disk scan reads (background_compact) */
+      /* rooting keeps what the snapshot needs, compaction skips the
+         partitions a full's disk scan has yet to read */
       break;
-    case FD_ACCDB_SNAPSHOT_SYNC_CAPTURE:
-      /* Between compaction steps, so none interleaves with the capture */
-      FD_CHECK_CRIT( shmem->snap_gen!=UINT_MAX && shmem->incr_ele_total==ULONG_MAX, "disk capture outside a full snapshot" );
-      if( FD_LIKELY( fd_accdb_shmem_snap_capture( shmem ) ) ) {
+    case FD_ACCDB_SNAPSHOT_SYNC_SCAN:
+      /* Between compaction steps, see "Snapshot disk scan" */
+      FD_CHECK_CRIT( shmem->snap_gen!=UINT_MAX && shmem->incr_ele_total==ULONG_MAX, "disk scan outside a full snapshot" );
+      if( FD_LIKELY( fd_accdb_shmem_snap_scan_begin( shmem ) ) ) {
         fd_accdb_snapshot_sync_advance( snap_sync_p, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
       }
       *charge_busy = 1;
@@ -4074,6 +4097,9 @@ fd_accdb_background( fd_accdb_t * accdb,
       return;
     }
   }
+
+  /* The next snapshot waits for the sweep, so compact after it */
+  if( FD_UNLIKELY( shmem->keep_cnt && shmem->snap_gen==UINT_MAX ) ) return;
 
   for( ulong k=0UL; k<FD_ACCDB_COMPACTION_LAYER_CNT; k++ ) {
     if( FD_UNLIKELY( accdb->carry_sz && k!=accdb->carry_layer ) ) continue; /* would overwrite the carried tail */

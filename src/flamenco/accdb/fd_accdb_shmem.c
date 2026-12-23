@@ -463,9 +463,6 @@ fd_accdb_shmem_try_enqueue_compaction( fd_accdb_shmem_t * accdb,
   partition->compaction_offset = 0UL;
   partition->compaction_ready_epoch = FD_ATOMIC_FETCH_AND_ADD( &accdb->epoch, 1UL );
   partition->queued = 1;
-  if( FD_LIKELY( compaction_dlist_is_empty( compaction_dlist, partition_pool ) ) ) {
-    FD_LOG_INFO(( "compaction of layer %u partition %lu started", (uint)layer, partition_pool_idx( partition_pool, partition ) ));
-  }
   FD_COMPILER_MFENCE();  /* partition fields before publishing into dlist */
   compaction_dlist_ele_push_tail( compaction_dlist, partition, partition_pool );
   accdb->shmetrics->in_compaction = 1;
@@ -540,6 +537,7 @@ fd_accdb_shmem_partition_info( fd_accdb_shmem_t const *          accdb,
   }
   out->bytes_freed       = FD_VOLATILE_CONST( p->bytes_freed );
   out->compaction_offset = FD_VOLATILE_CONST( p->compaction_offset );
+  out->compaction_epoch  = FD_VOLATILE_CONST( p->compaction_ready_epoch );
   out->read_ops          = FD_VOLATILE_CONST( p->read_ops );
   out->bytes_read        = FD_VOLATILE_CONST( p->bytes_read );
   out->write_ops         = FD_VOLATILE_CONST( p->write_ops );
@@ -553,11 +551,8 @@ fd_accdb_shmem_partition_info( fd_accdb_shmem_t const *          accdb,
 }
 
 int
-fd_accdb_shmem_snap_capture( fd_accdb_shmem_t * accdb ) {
-  /* The accdb partitions might grow after this, but the scan can
-     ignore any later data: newly rooted accounts were exported from
-     cache, and unrooted ones are ignored regardless. */
-  memset( accdb->snap_part_sz, 0, sizeof(accdb->snap_part_sz) );
+fd_accdb_shmem_snap_scan_begin( fd_accdb_shmem_t * accdb ) {
+  memset( accdb->snap_unread_sz, 0, sizeof(accdb->snap_unread_sz) );
   ulong part_max = accdb->partition_max;
   ulong part_sz  = accdb->partition_sz;
   for( ulong i=0UL; i<part_max; i++ ) {
@@ -567,15 +562,15 @@ fd_accdb_shmem_snap_capture( fd_accdb_shmem_t * accdb ) {
     if( FD_UNLIKELY( info->is_write_head && sz>part_sz ) ) return 0; /* mid-rotation, retry */
     FD_CHECK_CRIT( sz<=part_sz, "accdb partition write_offset exceeds partition size" );
     if( !sz || info->compaction_offset>=sz ) continue; /* empty, or compacted away */
-    accdb->snap_part_sz[ i ] = sz;
+    accdb->snap_unread_sz[ i ] = sz;
   }
   return 1;
 }
 
 ulong
-fd_accdb_shmem_snap_capture_sz( fd_accdb_shmem_t const * accdb,
-                                ulong                    partition_idx ) {
-  return FD_VOLATILE_CONST( accdb->snap_part_sz[ partition_idx ] );
+fd_accdb_shmem_snap_unread_sz( fd_accdb_shmem_t const * accdb,
+                               ulong                    partition_idx ) {
+  return FD_VOLATILE_CONST( accdb->snap_unread_sz[ partition_idx ] );
 }
 
 void
@@ -583,7 +578,7 @@ fd_accdb_shmem_snap_scanned( fd_accdb_shmem_t * accdb,
                              ulong              partition_idx ) {
   FD_CHECK_CRIT( partition_idx<FD_ACCDB_PARTITION_CNT_MAX, "partition index out of range" );
   FD_COMPILER_MFENCE();
-  FD_VOLATILE( accdb->snap_part_sz[ partition_idx ] ) = 0UL;
+  FD_VOLATILE( accdb->snap_unread_sz[ partition_idx ] ) = 0UL;
 }
 
 FD_STATIC_ASSERT( sizeof(((fd_accdb_shmem_writer_barrier_t *)0)->bits)*8UL==FD_ACCDB_MAX_JOINERS, barrier_width );
