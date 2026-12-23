@@ -14,6 +14,10 @@ $(call make-unit-test,test_config_json,test_config_json,fd_firedancer fdctl_shar
 $(call run-unit-test,test_config_json)
 $(call make-unit-test,test_iavf_configure,test_iavf_configure,fd_firedancer fdctl_shared fdctl_platform fd_disco fd_waltz fd_ballet fd_tango fd_util)
 $(call run-unit-test,test_iavf_configure)
+ifdef FD_HAS_ALLOCA
+$(call make-unit-test,test_monitor,commands/monitor/test_monitor,fd_firedancer fdctl_shared fdctl_platform fd_disco fd_waltz fd_ballet fd_tango fd_util)
+$(call run-unit-test,test_monitor)
+endif # FD_HAS_ALLOCA
 $(call make-fuzz-test,fuzz_fdctl_config,fuzz_fdctl_config,fd_firedancer fdctl_shared fdctl_platform fd_disco fd_waltz fd_ballet fd_tango fd_util)
 
 $(call add-objs,boot/fd_boot,fdctl_shared)
