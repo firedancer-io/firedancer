@@ -504,23 +504,25 @@ send_request( fd_sshttp_t * http,
 
 /* Accepts a full URL redirect to another port on the same host. */
 
-static char const *
-parse_redirect_url( fd_sshttp_t const * http,
-                    char const *        url,
-                    ulong *             len,
-                    ushort *            port ) {
+char const *
+fd_sshttp_parse_redirect_url( char const *  hostname,
+                              fd_ip4_port_t addr,
+                              int           is_https,
+                              char const *  url,
+                              ulong *       len,
+                              ushort *      port ) {
   fd_url_t parsed[ 1 ];
   _Bool    is_ssl;
   if( FD_UNLIKELY( fd_url_parse_endpoint( parsed, url, *len, port, &is_ssl, "redirect location" ) ) ) return NULL;
-  if( FD_UNLIKELY( is_ssl!=(_Bool)http->is_https ) ) return NULL;
+  if( FD_UNLIKELY( is_ssl!=(_Bool)is_https ) ) return NULL;
   if( FD_UNLIKELY( !parsed->tail_len || parsed->tail[ 0 ]!='/' ) ) return NULL;
 
   char host[ FD_FQDN_BUF_MAX ];
   fd_memcpy( host, parsed->host, parsed->host_len );
   host[ parsed->host_len ] = '\0';
   uint ip4;
-  int same_ip   = fd_cstr_to_ip4_addr( host, &ip4 ) && ip4==http->addr.addr;
-  int same_name = http->hostname[ 0 ] && !strcasecmp( host, http->hostname );
+  int same_ip   = fd_cstr_to_ip4_addr( host, &ip4 ) && ip4==addr.addr;
+  int same_name = hostname && hostname[ 0 ] && !strcasecmp( host, hostname );
   if( FD_UNLIKELY( !same_ip && !same_name ) ) return NULL;
 
   *len = parsed->tail_len;
@@ -549,7 +551,7 @@ follow_redirect( fd_sshttp_t *        http,
     if( FD_UNLIKELY( headers[ i ].name_len == 8 && !strncasecmp( headers[ i ].name, "location", headers[ i ].name_len ) ) ) {
       location_len = headers[ i ].value_len;
       location     = headers[ i ].value;
-      if( location_len && location[ 0 ]!='/' ) location = parse_redirect_url( http, location, &location_len, &port );
+      if( location_len && location[ 0 ]!='/' ) location = fd_sshttp_parse_redirect_url( http->hostname, http->addr, http->is_https, location, &location_len, &port );
       if( FD_UNLIKELY( !location || !location_len ) ) {
         FD_LOG_WARNING(( "invalid location header `%.*s` from " FD_IP4_ADDR_FMT ":%hu", (int)headers[ i ].value_len, headers[ i ].value,
                          FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));

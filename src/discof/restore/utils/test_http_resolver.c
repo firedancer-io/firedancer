@@ -311,6 +311,54 @@ test_no_incremental_fetch( void ) {
   FD_LOG_NOTICE(( "pass: test_no_incremental_fetch" ));
 }
 
+/* The peer's RPC port redirects to a snapshot server on another port.
+   If loop is set, that server redirects straight back. */
+
+static void
+test_cross_port_redirect( int loop ) {
+  resolve_record_t rec = {0};
+  fd_sspeer_selector_t * selector = fd_sspeer_selector_join( fd_sspeer_selector_new( _selector, MAX_PEERS, 1234UL ) );
+  FD_TEST( selector );
+  rec.selector = selector;
+  int epoll_fd = epoll_create1( 0 );
+  FD_TEST( -1!=epoll_fd );
+  fd_http_resolver_t * resolver = fd_http_resolver_join( fd_http_resolver_new( _resolver, MAX_PEERS, 1, 0, on_resolve, &rec, epoll_fd ) );
+  FD_TEST( resolver );
+
+  fd_ip4_port_t rpc_addr, snap_addr;
+  int rpc_fd  = listen_loopback( &rpc_addr );
+  int snap_fd = listen_loopback( &snap_addr );
+  char to_snap[ 256 ], to_rpc[ 256 ];
+  char const * fmt = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:%u/snapshot.tar.bz2\r\nContent-Length: 0\r\n\r\n";
+  FD_TEST( fd_cstr_printf_check( to_snap, sizeof(to_snap), NULL, fmt, (uint)fd_ushort_bswap( snap_addr.port ) ) );
+  FD_TEST( fd_cstr_printf_check( to_rpc,  sizeof(to_rpc),  NULL, fmt, (uint)fd_ushort_bswap( rpc_addr.port  ) ) );
+  FD_TEST( 0==fd_http_resolver_add( resolver, rpc_addr, "localhost", 0, selector ) );
+
+  conn_t rpc_conns[ 2UL*MAX_PEERS ], snap_conns[ 2UL*MAX_PEERS ];
+  ulong  rpc_cnt = 0UL, snap_cnt = 0UL;
+  long   now     = fd_log_wallclock();
+  for( ulong i=0UL; i<2048UL && !rec.called; i++ ) {
+    fd_http_resolver_advance( resolver, now, selector );
+    serve( rpc_fd,  rpc_conns,  &rpc_cnt,  to_snap, to_snap );
+    serve( snap_fd, snap_conns, &snap_cnt, loop ? to_rpc : FULL_303, loop ? to_rpc : INCR_303 );
+  }
+
+  FD_TEST( rpc_cnt==2UL && snap_cnt==2UL );
+  FD_TEST( rec.called==!loop );
+  if( !loop ) {
+    FD_TEST( rec.full_slot==100UL && rec.incr_slot==200UL );
+    fd_sspeer_selector_process_cluster_slot( selector );
+    FD_TEST( fd_sspeer_selector_best( selector, 0, FD_SSPEER_SLOT_UNKNOWN, 0UL ).addr.l==rpc_addr.l );
+  }
+
+  for( ulong i=0UL; i<rpc_cnt;  i++ ) FD_TEST( 0==close( rpc_conns [ i ].fd ) );
+  for( ulong i=0UL; i<snap_cnt; i++ ) FD_TEST( 0==close( snap_conns[ i ].fd ) );
+  FD_TEST( 0==close( rpc_fd ) );
+  FD_TEST( 0==close( snap_fd ) );
+  FD_TEST( 0==close( epoll_fd ) );
+  FD_LOG_NOTICE(( "pass: test_cross_port_redirect (loop %i)", loop ));
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -321,6 +369,8 @@ main( int     argc,
   test_full_absent_peer_rejected();
   test_incremental_on_older_full();
   test_no_incremental_fetch();
+  test_cross_port_redirect( 0 );
+  test_cross_port_redirect( 1 );
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

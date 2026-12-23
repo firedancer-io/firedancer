@@ -135,6 +135,28 @@ test_incremental_redirect_result( void ) {
   FD_LOG_NOTICE(( "pass: test_incremental_redirect_result" ));
 }
 
+static void
+test_absolute_redirect( void ) {
+  static struct { int res; char const * url; } const cases[] = {
+    { FD_SSRESOLVE_ADVANCE_REDIRECT, "http://localhost:8902/snapshot.tar.bz2" },
+    { FD_SSRESOLVE_ADVANCE_RESULT,   "http://localhost:8902/snapshot-100-9NUeyNtZH1uoYsivVTvCHrWeqcMHvxrBCvvwHcwQG1L4.tar.zst" },
+    { FD_SSRESOLVE_ADVANCE_ERROR,    "http://1.2.3.4:8902/snapshot.tar.bz2" },
+    { FD_SSRESOLVE_ADVANCE_ERROR,    "https://localhost:8902/snapshot.tar.bz2" },
+  };
+  for( ulong i=0UL; i<sizeof(cases)/sizeof(cases[0]); i++ ) {
+    fd_ssresolve_t * ssresolve;
+    int server = connect_pair( &ssresolve, 1 /* full */ );
+    char resp[ 512 ];
+    FD_TEST( fd_cstr_printf_check( resp, sizeof(resp), NULL, "HTTP/1.1 302 Found\r\nLocation: %s\r\n\r\n", cases[ i ].url ) );
+    fd_ssresolve_result_t result;
+    FD_TEST( cases[ i ].res==respond( ssresolve, server, resp, &result ) );
+    if( cases[ i ].res==FD_SSRESOLVE_ADVANCE_REDIRECT ) FD_TEST( result.redirect_port==8902 );
+    FD_TEST( 0==close( server ) );
+    fd_ssresolve_cancel( ssresolve );
+  }
+  FD_LOG_NOTICE(( "pass: test_absolute_redirect" ));
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -144,6 +166,7 @@ main( int     argc,
   test_full_absent_error();
   test_incremental_other_error();
   test_incremental_redirect_result();
+  test_absolute_redirect();
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

@@ -1,6 +1,7 @@
 #include <linux/limits.h>  /* PATH_MAX — needed before fd_ssarchive.h */
 #include "fd_ssresolve.h"
 #include "fd_ssarchive.h"
+#include "fd_sshttp.h"
 
 #include "../../../third_party/picohttpparser/picohttpparser.h"
 #include "../../../waltz/tlsrec/fd_tlsrec_sock.h"
@@ -296,16 +297,19 @@ fd_ssresolve_parse_redirect( fd_ssresolve_t *        ssresolve,
                              fd_ssresolve_result_t * result ) {
   ulong        location_len = 0UL;
   char const * location     = NULL;
+  ushort       port         = fd_ushort_bswap( ssresolve->addr.port );
 
   for( ulong i=0UL; i<header_cnt; i++ ) {
     if( FD_UNLIKELY( headers[ i ].name_len == 8 && !strncasecmp( headers[ i ].name, "location", headers[ i ].name_len ) ) ) {
-      if( FD_UNLIKELY( !headers [ i ].value_len || headers[ i ].value[ 0 ]!='/' ) ) {
+      location_len = headers[ i ].value_len;
+      location     = headers[ i ].value;
+      if( location_len && location[ 0 ]!='/' ) {
+        location = fd_sshttp_parse_redirect_url( ssresolve->hostname, ssresolve->addr, ssresolve->is_https, location, &location_len, &port );
+      }
+      if( FD_UNLIKELY( !location || !location_len ) ) {
         FD_LOG_WARNING(( "invalid location header `%.*s`", (int)headers[ i ].value_len, headers[ i ].value ));
         return FD_SSRESOLVE_ADVANCE_ERROR;
       }
-
-      location_len = headers[ i ].value_len;
-      location = headers[ i ].value;
       break;
     }
   }
@@ -330,6 +334,12 @@ fd_ssresolve_parse_redirect( fd_ssresolve_t *        ssresolve,
   int err = fd_ssarchive_parse_filename( snapshot_name, &full_entry_slot, &incremental_entry_slot, decoded_hash, &is_zstd );
 
   if( FD_UNLIKELY( err || !is_zstd ) ) {
+    /* The rpc tile sends the generic path on to the snapshot server,
+       which then names the file. */
+    if( port!=fd_ushort_bswap( ssresolve->addr.port ) ) {
+      result->redirect_port = port;
+      return FD_SSRESOLVE_ADVANCE_REDIRECT;
+    }
     FD_LOG_WARNING(( "unrecognized snapshot file `%s` in redirect location header", snapshot_name ));
     return FD_SSRESOLVE_ADVANCE_ERROR;
   }
