@@ -549,32 +549,19 @@ fd_http_server_ws_close( fd_http_server_t * http,
   close_conn( http, http->max_conns+ws_conn_id, reason );
 }
 
-/* These are the expected network errors which just mean the connection
-   should be closed.  Any errors from an accept(2), read(2), or send(2)
-   that are not expected here will be considered fatal and terminate the
-   server. */
+/* Any socket error from accept4(2), read(2), or send(2) is treated as
+   an expected network error except for fatal local errors indicating a
+   bug or exhausted file descriptors, which terminate the server. */
 
 static inline int
 is_expected_network_error( int err ) {
   return
-    err==ENETDOWN ||
-    err==EPROTO ||
-    err==ENOPROTOOPT ||
-    err==EHOSTDOWN ||
-    err==ENONET ||
-    err==EHOSTUNREACH ||
-    err==EOPNOTSUPP ||
-    err==ENETUNREACH ||
-    err==ETIMEDOUT ||
-    err==ENETRESET ||
-    err==ECONNABORTED ||
-    err==ECONNREFUSED || /* ICMP port unreachable */
-    err==EACCES ||       /* ICMPv6 admin prohibited */
-    err==ECONNRESET ||
-    err==EPIPE ||
-    err==EPERM || /* iptables */
-    err==ENOBUFS || /* net stack OOM */
-    err==ENOMEM; /* net stack OOM */
+    err!=EBADF    &&
+    err!=ENOTSOCK &&
+    err!=EFAULT   &&
+    err!=EINVAL   &&
+    err!=EMFILE   &&
+    err!=ENFILE;
 }
 
 static void
