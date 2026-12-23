@@ -4172,6 +4172,20 @@ message MetricsAccdbRegimeDurationNanos {
   uint64 backpressure_sleeping = 10;
 }
 
+// Time the storage root was held behind the consensus root, by reason
+message MetricsReplayRootHoldDurationNanos {
+  // Snapshot creation still reads the root bank
+  uint64 snapshot_bank = 1;
+  // accdb has not applied the previous root yet, during a snapshot
+  uint64 accdb_behind = 2;
+  // The next root is due a scheduled snapshot, and the last one is not finished
+  uint64 scheduled_snapshot = 3;
+  // The root bank, or a bank on a fork to prune, is still in use
+  uint64 bank_referenced = 4;
+  // The bank of the consensus root was evicted
+  uint64 bank_missing = 5;
+}
+
 // Duration of one write to the account database file
 message MetricsReplayAccdbDiskWriteDurationNanos {
   // [0, 1000) nanos
@@ -11896,6 +11910,8 @@ message MetricsReplay {
   MetricsReplayAccdbDiskReadDurationNanos accdb_disk_read_duration_nanos = 164;
   // Duration of one write to the account database file
   MetricsReplayAccdbDiskWriteDurationNanos accdb_disk_write_duration_nanos = 165;
+  // Time the storage root was held behind the consensus root, by reason
+  MetricsReplayRootHoldDurationNanos root_hold_duration_nanos = 431101734;
 }
 
 // Metrics of one rotor tile instance, one row per sweep

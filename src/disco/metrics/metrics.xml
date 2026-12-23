@@ -638,6 +638,14 @@ deliberate exception with lint-allow="<rule id>")
     <int value="4" name="LaneWait" label="A block's first FEC set waited for a staging lane" />
 </enum>
 
+<enum name="RootHoldReason">
+    <int value="0" name="SnapshotBank" label="Snapshot creation still reads the root bank" />
+    <int value="1" name="AccdbBehind" label="accdb has not applied the previous root yet, during a snapshot" />
+    <int value="2" name="ScheduledSnapshot" label="The next root is due a scheduled snapshot, and the last one is not finished" />
+    <int value="3" name="BankReferenced" label="The root bank, or a bank on a fork to prune, is still in use" />
+    <int value="4" name="BankMissing" label="The bank of the consensus root was evicted" />
+</enum>
+
 <enum name="PackScheduleRegime">
     <int value="0" name="None" label="No microblock: not leader, no transactions, no available execle" />
     <int value="1" name="Txn" label="No microblock: not leader, transactions available, no available execle" />
@@ -1167,6 +1175,7 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="FecPollSkipped" enum="FecPollSkipReason" summary="Replay loop iterations that processed no FEC set, by reason" />
     <counter name="FecParentMissingDropped" summary="FEC sets dropped because replay could not resolve the block's parent (Alpenglow), which was dropped on a dead lineage, evicted with its tracking slot reused, or rooted past" />
     <counter name="FecRootedPastSkipped" summary="Repair FEC sets of a slot at or below the published root, or of a block whose parent is below it, skipped rather than dropped: no redelivery can replay them" />
+    <counter name="RootHoldDurationNanos" enum="RootHoldReason" source="ticks" summary="Time the storage root was held behind the consensus root, by reason" />
     <counter name="RootAdvanceDeferred" summary="Times the storage root could not advance to the consensus root yet" />
     <counter name="LeaderWindowAlreadyProduced" summary="Leader windows given up because the cluster already produced one of their slots, eg. our own past slots replayed after a restart (Alpenglow)" />
     <counter name="LeaderWindowSuperseded" summary="Leader windows given up after votor sent them because certificates already let a later window start (Alpenglow)" />

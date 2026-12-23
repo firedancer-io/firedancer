@@ -2109,6 +2109,7 @@ setup_rooting_ctx( fd_replay_tile_t * ctx,
                    fd_wksp_t *        wksp,
                    fd_hash_t const *  root_id ) {
   memset( ctx, 0, sizeof(*ctx) );
+  ctx->metrics.root_hold_reason = ROOT_NOT_HELD;
   setup_timing( ctx, wksp );
   setup_node_info( ctx );
   setup_stem( ctx, wksp );
@@ -2376,6 +2377,14 @@ test_snapmk_release_before_completion( fd_wksp_t * wksp ) {
   FD_TEST( ctx->snapmk.active==1 && ctx->snapmk.bank_held==1 );
   FD_TEST( ctx->snapmk.scheduled_at_slot==ULONG_MAX );
   FD_TEST( b4->refcnt==1UL );
+
+  /* Each hold above was timed under its reason, and none is open */
+  FD_TEST( ctx->metrics.root_hold_ticks[ FD_METRICS_ENUM_ROOT_HOLD_REASON_V_SNAPSHOT_BANK_IDX ] );
+  FD_TEST( ctx->metrics.root_hold_ticks[ FD_METRICS_ENUM_ROOT_HOLD_REASON_V_ACCDB_BEHIND_IDX ] );
+  FD_TEST( ctx->metrics.root_hold_ticks[ FD_METRICS_ENUM_ROOT_HOLD_REASON_V_SCHEDULED_SNAPSHOT_IDX ] );
+  FD_TEST( !ctx->metrics.root_hold_ticks[ FD_METRICS_ENUM_ROOT_HOLD_REASON_V_BANK_MISSING_IDX ] );
+  FD_TEST( !ctx->metrics.root_hold_ticks[ FD_METRICS_ENUM_ROOT_HOLD_REASON_V_BANK_REFERENCED_IDX ] );
+  FD_TEST( ctx->metrics.root_hold_reason==ROOT_NOT_HELD );
 
   FD_LOG_NOTICE(( "pass: test_snapmk_release_before_completion" ));
 }

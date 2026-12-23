@@ -698,6 +698,10 @@ struct fd_replay_tile {
     ulong leader_window_superseded;
     ulong fec_rooted_past;
     ulong storage_root_behind;
+#   define ROOT_NOT_HELD FD_METRICS_ENUM_ROOT_HOLD_REASON_CNT /* not exported */
+    ulong root_hold_ticks[ FD_METRICS_ENUM_ROOT_HOLD_REASON_CNT+1UL ];
+    ulong root_hold_reason; /* as of root_hold_ts */
+    long  root_hold_ts;
 
     ulong voted_slot; /* monotone, ULONG_MAX if none */
   } metrics;

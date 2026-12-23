@@ -372,6 +372,7 @@ metrics_write( fd_replay_tile_t * ctx ) {
   FD_MCNT_SET( REPLAY, LEADER_WINDOW_SUPERSEDED,             ctx->metrics.leader_window_superseded     );
   FD_MCNT_SET( REPLAY, FEC_ROOTED_PAST_SKIPPED,              ctx->metrics.fec_rooted_past    );
   FD_MCNT_SET( REPLAY, ROOT_ADVANCE_DEFERRED,               ctx->metrics.storage_root_behind );
+  FD_MCNT_ENUM_COPY( REPLAY, ROOT_HOLD_DURATION_NANOS,      ctx->metrics.root_hold_ticks );
 
   fd_progcache_admin_metrics_t const * pcm = &fd_progcache_admin_metrics_g;
   FD_MCNT_SET( REPLAY, PROGCACHE_ROOTED, pcm->root_cnt );
@@ -3660,24 +3661,41 @@ static int
 try_advance_published_root( fd_replay_tile_t *  ctx,
                             fd_stem_context_t * stem ) {
 
+  /* Charge the time since the last call to what held the root then */
+  long now = fd_tickcount();
+  ctx->metrics.root_hold_ticks[ ctx->metrics.root_hold_reason ] += (ulong)( now-ctx->metrics.root_hold_ts );
+  ctx->metrics.root_hold_ts     = now;
+  ctx->metrics.root_hold_reason = ROOT_NOT_HELD;
+
   ctx->snapmk.scheduled_held = 0;
   if( FD_LIKELY( ctx->published_root_slot==ctx->consensus_root_slot ) ) return 0;
 
   /* snapmk holds the root bank (and so the root) until it has written
      the manifest and status cache.  accdb serves the accounts after. */
-  if( FD_UNLIKELY( ctx->snapmk.bank_held || accdb_behind( ctx ) ) ) return 0;
+  if( FD_UNLIKELY( ctx->snapmk.bank_held ) ) {
+    ctx->metrics.root_hold_reason = FD_METRICS_ENUM_ROOT_HOLD_REASON_V_SNAPSHOT_BANK_IDX;
+    return 0;
+  }
+  if( FD_UNLIKELY( accdb_behind( ctx ) ) ) {
+    ctx->metrics.root_hold_reason = FD_METRICS_ENUM_ROOT_HOLD_REASON_V_ACCDB_BEHIND_IDX;
+    return 0;
+  }
 
   /* If the new root is not available because the bank is/has been
      evicted, we can't advance the root.  Try again later. */
 
   fd_block_id_t consensus_root_key = fd_block_id( ctx->consensus_root_slot, ctx->consensus_root.uc );
   fd_block_id_ele_t * block_id_ele = fd_block_id_map_ele_query( ctx->block_id_map, &consensus_root_key, NULL, ctx->block_id_arr );
-  if( FD_UNLIKELY( !block_id_ele ) ) return 0;
+  if( FD_UNLIKELY( !block_id_ele ) ) {
+    ctx->metrics.root_hold_reason = FD_METRICS_ENUM_ROOT_HOLD_REASON_V_BANK_MISSING_IDX;
+    return 0;
+  }
   fd_bank_t * target_bank = fd_banks_bank_query( ctx->banks, fd_block_id_ele_get_idx( ctx->block_id_arr, block_id_ele ) );
   if( FD_UNLIKELY( !target_bank ||
                    target_bank->bank_seq!=block_id_ele->bank_seq ||
                    !fd_hash_eq( &target_bank->f.block_id, &ctx->consensus_root ) ||
                    target_bank->state==FD_BANK_STATE_PRUNABLE ) ) {
+    ctx->metrics.root_hold_reason = FD_METRICS_ENUM_ROOT_HOLD_REASON_V_BANK_MISSING_IDX;
     return 0;
   }
 
@@ -3689,6 +3707,7 @@ try_advance_published_root( fd_replay_tile_t *  ctx,
   ulong advanceable_root_idx = ULONG_MAX;
   if( FD_UNLIKELY( !fd_banks_advance_root_prepare( ctx->banks, target_bank->idx, &advanceable_root_idx ) ) ) {
     ctx->metrics.storage_root_behind++;
+    ctx->metrics.root_hold_reason = FD_METRICS_ENUM_ROOT_HOLD_REASON_V_BANK_REFERENCED_IDX;
     return 0;
   }
 
@@ -3699,6 +3718,7 @@ try_advance_published_root( fd_replay_tile_t *  ctx,
      is active (or accdb still sweeps it) so rooting does not skip past it. */
   if( FD_UNLIKELY( snapmk_scheduled_hold( ctx ) && bank->f.slot>=ctx->snapmk.scheduled_at_slot ) ) {
     ctx->snapmk.scheduled_held = 1;
+    ctx->metrics.root_hold_reason = FD_METRICS_ENUM_ROOT_HOLD_REASON_V_SCHEDULED_SNAPSHOT_IDX;
     return 0;
   }
 
@@ -5360,6 +5380,7 @@ unprivileged_init( fd_topo_t const *      topo,
   }
 
   fd_memset( &ctx->metrics, 0, sizeof(ctx->metrics) );
+  ctx->metrics.root_hold_reason = ROOT_NOT_HELD;
 
   fd_histf_join( fd_metrics_histf_new_ns( ctx->metrics.store_query_work,   FD_MHIST_EDGES_NS( REPLAY, STORE_QUERY_DURATION_NANOS ) ) );
 

@@ -515,6 +515,21 @@
                 "b15": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "[1000000000, inf) nanos" },
                 "sum": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Sum of samples (nanos)" }
             }
+        },
+        "root_hold_duration_nanos": {
+            "type": "Tuple",
+            "description": "Time the storage root was held behind the consensus root, by reason",
+            "field_number": 431101734,
+            "aliases": {
+                "all": ["snapshot_bank", "accdb_behind", "scheduled_snapshot", "bank_referenced", "bank_missing"]
+            },
+            "fields": {
+                "snapshot_bank":      { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Snapshot creation still reads the root bank" },
+                "accdb_behind":       { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "accdb has not applied the previous root yet, during a snapshot" },
+                "scheduled_snapshot": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "The next root is due a scheduled snapshot, and the last one is not finished" },
+                "bank_referenced":    { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "The root bank, or a bank on a fork to prune, is still in use" },
+                "bank_missing":       { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "The bank of the consensus root was evicted" }
+            }
         }
     }
 }
