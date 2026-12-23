@@ -325,6 +325,32 @@ check_pool_loss( void ) {
   }
   FD_TEST( snap_pool_select( ctx )==2U );
 
+  /* Hard-linked pool files are skipped without retiring them, and
+     become reusable again once the extra link is removed. */
+  FD_TEST( !linkat( dfd, names[2], dfd, "hl2", 0 ) );
+  FD_TEST( snap_pool_select( ctx )==3U && ctx->pool[2].name[0] );
+  FD_TEST( !linkat( dfd, names[3], dfd, "hl3", 0 ) );
+  FD_TEST( !linkat( dfd, names[4], dfd, "hl4", 0 ) );
+  FD_TEST( snap_pool_select( ctx )==UINT_MAX );
+  FD_TEST( !unlinkat( dfd, "hl2", 0 ) );
+  FD_TEST( snap_pool_select( ctx )==2U );
+  FD_TEST( !unlinkat( dfd, "hl3", 0 ) && !unlinkat( dfd, "hl4", 0 ) );
+
+  /* Same-name reuse and free partial slots also skip hard links. */
+  ctx->incremental = 0;
+  fd_cstr_ncpy( ctx->final_name, names[0], sizeof(ctx->final_name) );
+  FD_TEST( !linkat( dfd, names[0], dfd, "hl0", 0 ) );
+  FD_TEST( snap_pool_select( ctx )==UINT_MAX && ctx->pool[0].name[0] );
+  FD_TEST( !unlinkat( dfd, "hl0", 0 ) );
+  FD_TEST( snap_pool_select( ctx )==0U );
+  fd_cstr_ncpy( ctx->final_name, "snapshot-45-11111111111111111111111111111111.tar.zst", sizeof(ctx->final_name) );
+  FD_TEST( !linkat( dfd, names[1], dfd, "hl1", 0 ) );
+  FD_TEST( snap_pool_select( ctx )==0U );
+  FD_TEST( !unlinkat( dfd, "hl1", 0 ) );
+  FD_TEST( snap_pool_select( ctx )==1U );
+  ctx->incremental = 1;
+  fd_cstr_ncpy( ctx->final_name, "incremental-snapshot-40-45-11111111111111111111111111111111.tar.zst", sizeof(ctx->final_name) );
+
   /* An incremental needs its own base even if another full remains. */
   ctx->base_slot = 39UL;
   ctx->state     = SNAPMK_STATE_EOF_MARKER;

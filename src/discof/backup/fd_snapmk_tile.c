@@ -1728,6 +1728,16 @@ snap_pool_path_free( fd_snapmk_t const * ctx,
 static int
 snap_pool_can_recycle( fd_snapmk_t const * ctx,
                        uint                idx ) {
+  struct stat st;
+  if( FD_UNLIKELY( syscall( SYS_fstat, FD_SNAP_FD( idx ), &st ) ) ) {
+    FD_LOG_WARNING(( "fstat(%s/%s) failed (%i-%s)", ctx->snap_dir, ctx->pool[ idx ].name, errno, fd_io_strerror( errno ) ));
+    return 0;
+  }
+  if( FD_UNLIKELY( st.st_nlink>1UL ) ) {
+    FD_LOG_WARNING(( "snapshot file %s/%s has %lu hard links, skipping reuse", ctx->snap_dir, ctx->pool[ idx ].name, (ulong)st.st_nlink ));
+    return 0;
+  }
+  if( ctx->pool[ idx ].full_slot==ULONG_MAX ) return 1;
   char partial[ FD_SNAP_NAME_MAX ];
   return snap_pool_path_free( ctx, fd_snap_pool_partial_name( partial, idx ) );
 }
@@ -1747,7 +1757,7 @@ snap_pool_select( fd_snapmk_t const * ctx ) {
     if( FD_UNLIKELY( !strcmp( inode->name, ctx->final_name ) ) ) {
       return snap_pool_can_recycle( ctx, i ) ? i : UINT_MAX;
     }
-    if( slot_idx==UINT_MAX && inode->full_slot==ULONG_MAX ) slot_idx = i;
+    if( slot_idx==UINT_MAX && inode->full_slot==ULONG_MAX && snap_pool_can_recycle( ctx, i ) ) slot_idx = i;
   }
   if( FD_UNLIKELY( !snap_pool_path_free( ctx, ctx->final_name ) ) ) return UINT_MAX;
   if( slot_idx!=UINT_MAX ) return slot_idx;
