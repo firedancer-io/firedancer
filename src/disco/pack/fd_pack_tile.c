@@ -267,6 +267,13 @@ typedef struct {
 
   long  slot_pack_start_ns;  /* wallclock ns production began for leader_slot */
   ulong slot_bundle_txn_cnt; /* bundled txns scheduled into leader_slot */
+  ulong slot_txn_start;      /* pack_txn_cnt when leader_slot began */
+
+  /* What leader_slot's prefix used, if it switched parent (see
+     fd_done_packing_t), else 0. */
+  ulong slot_prefix_microblock_cnt;
+  ulong slot_prefix_txn_cnt;
+  ulong slot_prefix_data;
 
   /* The maximum number of microblocks that can be packed in this slot.
      Provided by the PoH tile when we become leader.*/
@@ -547,6 +554,10 @@ get_done_packing( fd_pack_ctx_t * ctx, fd_done_packing_t * done_packing, int rea
   done_packing->bundle_txn_count = ctx->slot_bundle_txn_cnt;
   done_packing->pack_start_ns    = ctx->slot_pack_start_ns;
   done_packing->pack_end_ns      = fd_clock_tile_now( ctx->clock );
+
+  done_packing->prefix_microblock_count = ctx->slot_prefix_microblock_cnt;
+  done_packing->prefix_txn_count        = ctx->slot_prefix_txn_cnt;
+  done_packing->prefix_data_bytes       = ctx->slot_prefix_data;
 }
 
 static inline void
@@ -1269,8 +1280,12 @@ begin_slot( fd_pack_ctx_t * ctx,
 
   ulong prefix_data = 0UL;
   if( FD_LIKELY( !resume ) ) {
-    ctx->slot_pack_start_ns  = now_ns;
-    ctx->slot_bundle_txn_cnt = 0UL;
+    ctx->slot_pack_start_ns         = now_ns;
+    ctx->slot_bundle_txn_cnt        = 0UL;
+    ctx->slot_txn_start             = ctx->pack_txn_cnt;
+    ctx->slot_prefix_microblock_cnt = 0UL;
+    ctx->slot_prefix_txn_cnt        = 0UL;
+    ctx->slot_prefix_data           = 0UL;
   } else {
     /* The old bank's block accounting is not the new bank's.  A slot
        start does not need this, the last slot's end cleared it.  The
@@ -1280,7 +1295,10 @@ begin_slot( fd_pack_ctx_t * ctx,
     fd_pack_get_block_limits( ctx->pack, usage, NULL );
     prefix_data = usage->block_data_bytes;
     fd_pack_end_block( ctx->pack );
-    ctx->slot_microblock_cnt = 0UL;
+    ctx->slot_prefix_microblock_cnt = ctx->slot_microblock_cnt;
+    ctx->slot_prefix_txn_cnt        = ctx->pack_txn_cnt - ctx->slot_txn_start;
+    ctx->slot_prefix_data           = prefix_data;
+    ctx->slot_microblock_cnt        = 0UL;
   }
 
   ulong exp_cnt = fd_pack_expire_before( ctx->pack, fd_ulong_max( ctx->block_height, TRANSACTION_LIFETIME_SLOTS )-TRANSACTION_LIFETIME_SLOTS );

@@ -515,6 +515,32 @@
                 "b15": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "[1000000000, inf) nanos" },
                 "sum": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Sum of samples (nanos)" }
             }
+        },
+        "leader_window_started": {
+            "type": "Tuple",
+            "description": "Leader windows, by how they started",
+            "aliases": {
+                "all": ["parent_ready", "optimistic"]
+            },
+            "fields": {
+                "parent_ready": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Started on the parent ParentReady named (votor LEADER)" },
+                "optimistic":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Started early on an optimistic parent, before ParentReady (fast leader handover)" }
+            }
+        },
+        "block_reparented":                        { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Blocks of other leaders whose replay started at an update parent marker, on the parent it named (fast leader handover)" },
+        "prefix_bank_abandoned":                   { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Banks replaying a block's prefix abandoned because its update parent marker named another parent (fast leader handover)" },
+        "prefix_fec_skipped":                      { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "FEC sets delivered to replay with an index before a block's update parent marker and skipped instead of replayed (fast leader handover)" },
+        "optimistic_window_resolved": {
+            "type": "Tuple",
+            "description": "Leader windows started on an optimistic parent (fast leader handover), by how the optimistic start was resolved",
+            "aliases": {
+                "all": ["confirmed", "switched", "abandoned"]
+            },
+            "fields": {
+                "confirmed": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "ParentReady named the optimistic parent; the slot continued on it" },
+                "switched":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "ParentReady named a different parent; the slot continued on a new bank after an UpdateParent marker" },
+                "abandoned": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "The cluster moved past the window before ParentReady resolved it; the slot was given up" }
+            }
         }
     }
 }
