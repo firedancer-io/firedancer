@@ -1452,6 +1452,37 @@ FD_UNIT_TEST( poll_in_ready ) {
   snapsv_env_destroy( env );
 }
 
+/* A conn that closes with an idle shutdown in flight keeps its slot
+   until the shutdown completes. */
+
+FD_UNIT_TEST( idle_shutdown_reuse_race ) {
+  snapsv_env_t * env = snapsv_env_create();
+  fd_snapsv_t *  ctx = env->ctx;
+  fake_client_t  fake;
+  fake_client_init( &fake );
+  fake.recv_hold = 1;
+  snapsv_step( env, &fake, 0U );
+  snapsv_step( env, &fake, 1U );
+  FD_TEST( fake.recv_held );
+  uint            conn_idx = (snapsv_udata_t){ .user_data = fake.held_recv }.conn_idx;
+  snapsv_conn_t * conn     = &ctx->conn0[ conn_idx ];
+
+  /* peer closes before the shutdown completes */
+  int charge_busy = 0;
+  prep_shutdown( ctx, conn_idx );
+  fake_client_post_cqe( ctx->ring->cq, fake.held_recv, 0, 0U );
+  fake.recv_held = 0;
+  after_credit_post( ctx, env->stem, &charge_busy, STEP_NANOS );
+  FD_TEST( conn->state==CONN_STATE_CLOSING );
+  FD_TEST( ctx->conn_cnt==1UL );
+
+  /* shutdown completes */
+  snapsv_step( env, &fake, 2U );
+  FD_TEST( conn->state==CONN_STATE_FREE );
+  FD_TEST( ctx->conn_cnt==0UL );
+  snapsv_env_destroy( env );
+}
+
 int
 main( int     argc,
       char ** argv ) {

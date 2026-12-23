@@ -121,6 +121,7 @@ snap_key_hash( snap_key_t const * key,
 #define CONN_STATE_RES_WRITE_HDR (7U) /* writing response header */
 #define CONN_STATE_RES_REDIRECT  (8U) /* writing snap redirect */
 #define CONN_STATE_RES_SHOVEL    (9U) /* pipelinined snap data RX & TX */
+#define CONN_STATE_CLOSING      (10U) /* waiting for idle shutdown CQE */
 
 struct snapsv_conn {
   uint state;     /* CONN_STATE_{...} */
@@ -128,11 +129,12 @@ struct snapsv_conn {
   uint rdbuf_idx; /* iobuf for disk read, UINT_MAX if none */
   uint rdbuf_len; /* completed bytes in rdbuf */
 
-  uint sick:1;          /* force close after current request? */
-  uint disk_inflight:1; /* file read pending completion */
-  uint net_inflight:1;  /* tcp send pending completion */
-  uint closing:1;       /* close once shovel operations drain? */
-  uint shutdown:1;      /* idle sweep issued a socket shutdown? */
+  uint sick:1;              /* force close after current request? */
+  uint disk_inflight:1;     /* file read pending completion */
+  uint net_inflight:1;      /* tcp send pending completion */
+  uint closing:1;           /* close once shovel operations drain? */
+  uint shutdown:1;          /* idle sweep issued a socket shutdown? */
+  uint shutdown_inflight:1; /* idle shutdown SQE pending completion? */
   long disk_ts;         /* unix nanos when the file read was submitted */
 
   struct {
@@ -838,8 +840,29 @@ prep_consume( fd_snapsv_t * ctx,
   sqe->user_data = udata.user_data;
 }
 
-/* conn_close destroys a conn object.  If no accept op is in-flight,
-   enqueues one. */
+/* conn_finish_close releases a conn slot back to the free pool once no
+   io_uring op references its fixed-file index. */
+
+static void
+conn_finish_close( fd_snapsv_t * ctx,
+                   uint          conn_idx ) {
+  /* conn no longer considered active */
+  FD_CHECK_CRIT( ctx->conn_cnt, "conn count underflow" );
+  ctx->conn_cnt--;
+
+  /* return dead conn object */
+  conn_free( ctx, conn_idx );
+
+  /* allocate a new conn object, and schedule an accept() for it */
+  if( FD_UNLIKELY( !ctx->accept_inflight ) ) {
+    prep_accept( ctx );
+  }
+}
+
+/* conn_close destroys a conn object.  If an idle-sweep shutdown SQE is
+   still in flight on this fixed-file slot, keep the slot reserved in
+   CONN_STATE_CLOSING until that CQE arrives so a newly accepted socket
+   cannot inherit the slot and be shut down by the stale SQE. */
 
 static void
 conn_close( fd_snapsv_t *       ctx,
@@ -870,17 +893,14 @@ conn_close( fd_snapsv_t *       ctx,
   }
 #endif
 
-  /* conn no longer considered active */
-  FD_CHECK_CRIT( ctx->conn_cnt, "conn count underflow" );
-  ctx->conn_cnt--;
-
-  /* return dead conn object */
-  conn_free( ctx, conn_idx );
-
-  /* allocate a new conn object, and schedule an accept() for it */
-  if( FD_UNLIKELY( !ctx->accept_inflight ) ) {
-    prep_accept( ctx );
+  if( FD_UNLIKELY( conn->shutdown_inflight ) ) {
+    iobuf_free( ctx, &conn->iobuf_idx );
+    iobuf_free( ctx, &conn->rdbuf_idx );
+    conn->state = CONN_STATE_CLOSING;
+    return;
   }
+
+  conn_finish_close( ctx, conn_idx );
 }
 
 /* conn_req_done finishes a response that has no more bytes to send.
@@ -1877,6 +1897,18 @@ in_ready( fd_snapsv_t const * ctx,
   return fd_frag_meta_seq_query( mline )==seq_next;
 }
 
+static void
+handle_shutdown_comp( fd_snapsv_t * ctx,
+                      uint          conn_idx ) {
+  FD_CHECK_CRIT( conn_idx < ctx->conn_max, "invalid conn_idx" );
+  snapsv_conn_t * conn = &ctx->conn0[ conn_idx ];
+  FD_CHECK_CRIT( conn->shutdown_inflight, "unexpected shutdown completion" );
+  conn->shutdown_inflight = 0U;
+  if( FD_UNLIKELY( conn->state==CONN_STATE_CLOSING ) ) {
+    conn_finish_close( ctx, conn_idx );
+  }
+}
+
 /* handle_cqe handles a single io_uring completion. */
 
 static void
@@ -1909,7 +1941,9 @@ handle_cqe( fd_snapsv_t *             ctx,
     shovel_comp_net( ctx, stem, conn_idx, cqe->res, now );
     break;
   case UDATA_OP_TIMEOUT:
+    break;
   case UDATA_OP_SHUTDOWN:
+    handle_shutdown_comp( ctx, conn_idx );
     break;
   default:
     FD_LOG_CRIT(( "io_uring completion has invalid user_data 0x%016lx", (ulong)cqe->user_data ));
@@ -1933,7 +1967,8 @@ prep_shutdown( fd_snapsv_t * ctx,
   };
   snapsv_udata_t udata = { .op = UDATA_OP_SHUTDOWN, .conn_idx = conn_idx };
   sqe->user_data = udata.user_data;
-  ctx->conn0[ conn_idx ].shutdown = 1;
+  ctx->conn0[ conn_idx ].shutdown          = 1U;
+  ctx->conn0[ conn_idx ].shutdown_inflight = 1U;
 }
 
 /* idle_sweep shuts down conns that are waiting for a request past the
