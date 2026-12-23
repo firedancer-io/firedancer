@@ -554,12 +554,12 @@ struct fd_event_snapshot_created {
   ulong zstd_padding_size;              /* Total compressed-file bytes occupied by Zstandard skippable frames used for alignment padding, including their 8-byte frame headers. */
   ulong zstd_window_size;               /* Zstandard compression window size in bytes. */
   int   zstd_strategy;                  /* Zstandard compression strategy. */
-  ulong duration_compress_nanos;        /* Aggregate CPU time spent in Zstandard compression calls across snapshot producer threads, in nanoseconds. */
+  ulong duration_compress_nanos;        /* Aggregate wall-clock time spent in Zstandard compression calls across snapshot producer threads, in nanoseconds. */
   ulong duration_io_blocked_nanos;      /* Aggregate time snapshot producer threads spent blocked on snapshot file writes, in nanoseconds. */
   ulong start_time;                     /* Wall-clock time at which snapshot production began, in nanoseconds since the Unix epoch. */
   ulong accounts_start_time;            /* Wall-clock time at which writing snapshot account records began, in nanoseconds since the Unix epoch. */
   ulong end_time;                       /* Wall-clock time at which snapshot production ended, in nanoseconds since the Unix epoch. */
-  ulong duration_sort_nanos;            /* Aggregate CPU time spent sorting buffered accounts before compression across snapshot producer threads, in nanoseconds. */
+  ulong duration_sort_nanos;            /* Aggregate wall-clock time spent sorting buffered accounts before compression across snapshot producer threads, in nanoseconds. */
 };
 typedef struct fd_event_snapshot_created fd_event_snapshot_created_t;
 
