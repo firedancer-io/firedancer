@@ -4376,8 +4376,9 @@ snapmk_start( fd_replay_tile_t *  ctx,
 static void
 snapmk_done( fd_replay_tile_t *  ctx,
              fd_stem_context_t * stem,
-             int                 success ) {
+             fd_backup_err_t     err ) {
   (void)stem;
+  int success = err==FD_BACKUP_SUCCESS;
 
   FD_CHECK_CRIT( ctx->snapmk.active, "spurious snap complete msg (not creating snapshot)" );
 
@@ -4386,9 +4387,11 @@ snapmk_done( fd_replay_tile_t *  ctx,
   FD_CHECK_CRIT( bank, "invalid snapmk.bank_idx" );
   FD_CHECK_CRIT( bank->refcnt > 0UL, "invalid snapmk.bank_idx refcnt" );
 
-  /* A completed full snapshot becomes the base of later incrementals. */
+  /* A completed full snapshot becomes the base of later incrementals.
+     A full skipped before accdb resets its delta keeps the old base. */
   if( FD_LIKELY( !ctx->snapmk.incremental ) ) {
-    ctx->snapmk.base_slot = success ? bank->f.slot : ULONG_MAX;
+    if( FD_LIKELY( success ) )                                ctx->snapmk.base_slot = bank->f.slot;
+    else if( FD_LIKELY( err!=FD_BACKUP_ERR_NO_USABLE_FILE ) ) ctx->snapmk.base_slot = ULONG_MAX;
   }
 
   if( FD_LIKELY( success ) ) {
@@ -4433,7 +4436,7 @@ msg_snapmk( fd_replay_tile_t *  ctx,
     break;
   }
   case FD_SNAPMK_MSG_CREATED:
-    snapmk_done( ctx, stem, 1 );
+    snapmk_done( ctx, stem, FD_BACKUP_SUCCESS );
     break;
   case FD_SNAPMK_MSG_FAILED: {
     fd_snapmk_msg_failed_t const * failed = fd_chunk_to_laddr( ctx->in[ in_idx ].mem, chunk );
@@ -4441,7 +4444,7 @@ msg_snapmk( fd_replay_tile_t *  ctx,
       ctx->snapmk.base_slot          = ULONG_MAX;
       ctx->snapmk.snap_finished_incr = 0UL;
     }
-    snapmk_done( ctx, stem, 0 );
+    snapmk_done( ctx, stem, failed->err );
     break;
   }
   default:

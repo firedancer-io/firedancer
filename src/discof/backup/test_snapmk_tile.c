@@ -12,6 +12,7 @@ static int pool_fds[ FD_SNAP_MAX ];
 static fd_bank_t    test_bank[1];
 static int          fsync_err;
 static int          seek_err;
+static int          link_on_start;
 static char const * replace_source;
 
 /* Replace the source between its last stat and the rename. */
@@ -128,11 +129,15 @@ mock_accdb( void * arg ) {
   long deadline = fd_log_wallclock() + (long)5e9;
   while( fd_accdb_snapshot_sync_state( sync )!=FD_ACCDB_SNAPSHOT_SYNC_DONE ) {
     if( fd_accdb_snapshot_sync_state( sync )==FD_ACCDB_SNAPSHOT_SYNC_START_FULL ) {
-      /* In the recycle test the partial name becomes occupied after
-         file selection, just before snapmk tries the rename. */
+      /* In the recycle test the slot becomes unusable after selection,
+         just before snapmk recycles it. */
       if( ctx->pool[0].full_slot!=ULONG_MAX ) {
-        int other = openat( ctx->snap_dir_fd, ".snapshot-x0.partial", O_CREAT|O_EXCL|O_RDWR, 0600 );
-        FD_TEST( other>=0 && !close( other ) );
+        if( link_on_start ) {
+          FD_TEST( !linkat( ctx->snap_dir_fd, ctx->pool[0].name, ctx->snap_dir_fd, "linked", 0 ) );
+        } else {
+          int other = openat( ctx->snap_dir_fd, ".snapshot-x0.partial", O_CREAT|O_EXCL|O_RDWR, 0600 );
+          FD_TEST( other>=0 && !close( other ) );
+        }
       }
       fd_accdb_snapshot_sync_advance( sync, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
     }
@@ -215,14 +220,14 @@ check_start_error( fd_snapmk_t * ctx,
   failed = fd_chunk_to_laddr_const( out, meta[3].chunk );
   FD_TEST( failed->err==FD_BACKUP_ERR_MISSING_BASE && failed->base_slot==42UL );
 
-  /* The next full sees the occupied partial name before pausing accdb. */
+  /* The next full sees the unusable slot before pausing accdb. */
   start.base_slot = start.slot;
   FD_TEST( snap_start( ctx, stem, &start )==-1 && ctx->state==SNAPMK_STATE_FAIL );
   FD_TEST( snap_pool_select( ctx )==UINT_MAX );
   after_credit( ctx, stem, &poll, &busy );
   FD_TEST( seq==5UL && meta[4].sig==FD_SNAPMK_MSG_FAILED );
   failed = fd_chunk_to_laddr_const( out, meta[4].chunk );
-  FD_TEST( failed->err==FD_BACKUP_ERR_WRITE_FAILED );
+  FD_TEST( failed->err==FD_BACKUP_ERR_NO_USABLE_FILE );
   FD_TEST( sync==FD_ACCDB_SNAPSHOT_SYNC_IDLE && !ctx->error );
 }
 
@@ -324,6 +329,32 @@ check_pool_loss( void ) {
     FD_TEST( !unlinkat( dfd, fd_snap_pool_partial_name( partial, i ), 0 ) );
   }
   FD_TEST( snap_pool_select( ctx )==2U );
+
+  /* Hard-linked pool files are skipped without retiring them, and
+     become reusable again once the extra link is removed. */
+  FD_TEST( !linkat( dfd, names[2], dfd, "hl2", 0 ) );
+  FD_TEST( snap_pool_select( ctx )==3U && ctx->pool[2].name[0] );
+  FD_TEST( !linkat( dfd, names[3], dfd, "hl3", 0 ) );
+  FD_TEST( !linkat( dfd, names[4], dfd, "hl4", 0 ) );
+  FD_TEST( snap_pool_select( ctx )==UINT_MAX );
+  FD_TEST( !unlinkat( dfd, "hl2", 0 ) );
+  FD_TEST( snap_pool_select( ctx )==2U );
+  FD_TEST( !unlinkat( dfd, "hl3", 0 ) && !unlinkat( dfd, "hl4", 0 ) );
+
+  /* Same-name reuse and free partial slots also skip hard links. */
+  ctx->incremental = 0;
+  fd_cstr_ncpy( ctx->final_name, names[0], sizeof(ctx->final_name) );
+  FD_TEST( !linkat( dfd, names[0], dfd, "hl0", 0 ) );
+  FD_TEST( snap_pool_select( ctx )==UINT_MAX && ctx->pool[0].name[0] );
+  FD_TEST( !unlinkat( dfd, "hl0", 0 ) );
+  FD_TEST( snap_pool_select( ctx )==0U );
+  fd_cstr_ncpy( ctx->final_name, "snapshot-45-11111111111111111111111111111111.tar.zst", sizeof(ctx->final_name) );
+  FD_TEST( !linkat( dfd, names[1], dfd, "hl1", 0 ) );
+  FD_TEST( snap_pool_select( ctx )==0U );
+  FD_TEST( !unlinkat( dfd, "hl1", 0 ) );
+  FD_TEST( snap_pool_select( ctx )==1U );
+  ctx->incremental = 1;
+  fd_cstr_ncpy( ctx->final_name, "incremental-snapshot-40-45-11111111111111111111111111111111.tar.zst", sizeof(ctx->final_name) );
 
   /* An incremental needs its own base even if another full remains. */
   ctx->base_slot = 39UL;
@@ -471,6 +502,13 @@ check_file_errors( void ) {
   /* The blocked rename must leave the old full and the other file in place. */
   check_start_error( ctx, fd, 0 );
   FD_TEST( !unlinkat( dfd, ".snapshot-x0.partial", 0 ) );
+  FD_TEST( snap_pool_select( ctx )==0U );
+
+  /* A hard link added between selection and recycle must do the same. */
+  link_on_start = 1;
+  check_start_error( ctx, fd, 0 );
+  link_on_start = 0;
+  FD_TEST( !unlinkat( dfd, "linked", 0 ) );
   FD_TEST( snap_pool_select( ctx )==0U );
   FD_TEST( !unlinkat( dfd, ctx->pool[0].name, 0 ) );
   FD_TEST( !close( fd ) );

@@ -29,6 +29,10 @@ test_stem_publish( fd_stem_context_t * stem FD_PARAM_UNUSED,
   return 0UL;
 }
 
+#include "../backup/fd_backup.h"
+#undef FD_SNAP_FD_BASE
+#define FD_SNAP_FD_BASE (1000)
+
 #define fd_stem_publish test_stem_publish
 #define FD_TILE_TEST    1
 #include "fd_snapct_tile.c"
@@ -2076,13 +2080,6 @@ test_log_download_peer_churn( fd_ssping_t * ssping ) {
 
 static void
 test_keep_zero_skips_archive_writes( void ) {
-  /* An empty name marks a retired descriptor, even in a nonempty pool. */
-  fd_backup_inode_t pool[2] = {0};
-  FD_TEST( snapshot_pool_select( pool, 0U, 2U )==UINT_MAX );
-  fd_snap_pool_partial_name( pool[1].name, 1U );
-  pool[1].full_slot = ULONG_MAX;
-  FD_TEST( snapshot_pool_select( pool, 0U, 2U )==1U );
-
   fd_snap_pool_layout_t l00 = fd_snap_pool_layout( 0UL, 0UL );
   FD_TEST( l00.full_max==0UL && l00.incr_max==0UL && l00.max==0UL );
   fd_snap_pool_layout_t l01 = fd_snap_pool_layout( 0UL, 1UL );
@@ -2187,15 +2184,9 @@ test_keep_zero_skips_archive_writes( void ) {
     int raw_fd = openat( dir_fd, partial_name, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600 );
     FD_TEST( raw_fd>=0 );
 
-    /* Move the retained file onto FD_SNAP_FD( 0U ) when RLIMIT_NOFILE
-       permits so snapshot_output_prepare runs end-to-end too. */
-    int out_fd      = raw_fd;
-    int has_snap_fd = 0;
-    if( FD_LIKELY( dup2( raw_fd, FD_SNAP_FD( 0U ) )==FD_SNAP_FD( 0U ) ) ) {
-      FD_TEST( !close( raw_fd ) );
-      out_fd      = FD_SNAP_FD( 0U );
-      has_snap_fd = 1;
-    }
+    FD_TEST( dup2( raw_fd, FD_SNAP_FD( 0U ) )==FD_SNAP_FD( 0U ) );
+    FD_TEST( !close( raw_fd ) );
+    int out_fd = FD_SNAP_FD( 0U );
 
     fd_memset( ctx, 0, sizeof(*ctx) );
     test_ctx_wake_init( ctx );
@@ -2213,12 +2204,7 @@ test_keep_zero_skips_archive_writes( void ) {
     /* Full HTTP download. */
     ctx->predicted_incremental.full_slot = 100UL;
     ctx->state = FD_SNAPCT_STATE_READING_FULL_HTTP;
-    if( !retain_full || has_snap_fd ) {
-      init_load( ctx, NULL, 1, 0 );
-    } else {
-      ctx->load_complete = 0;
-      FD_TEST( fd_cstr_printf_check( ctx->http_full_snapshot_name, PATH_MAX, NULL, "snapshot.tar.bz2" ) );
-    }
+    init_load( ctx, NULL, 1, 0 );
 
     fd_memset( meta, 0, sizeof(*meta) );
     meta->total_sz      = sizeof(expected_full);
@@ -2250,11 +2236,7 @@ test_keep_zero_skips_archive_writes( void ) {
     /* Incremental HTTP download. */
     ctx->predicted_incremental.slot = 200UL;
     ctx->state = FD_SNAPCT_STATE_READING_INCREMENTAL_HTTP;
-    if( !retain_incr || has_snap_fd ) {
-      init_load( ctx, NULL, 0, 0 );
-    } else {
-      ctx->load_complete = 0;
-    }
+    init_load( ctx, NULL, 0, 0 );
     fd_cstr_ncpy( ctx->http_incr_snapshot_name, incr_name, sizeof(ctx->http_incr_snapshot_name) );
 
     fd_memset( meta, 0, sizeof(*meta) );
@@ -2288,6 +2270,92 @@ test_keep_zero_skips_archive_writes( void ) {
   }
 
   free( scratch );
+}
+
+static void
+test_snapshot_pool_select_skips_hardlinks( void ) {
+  char dir_path[] = "/tmp/fd-test-snapct-hl-XXXXXX";
+  FD_TEST( mkdtemp( dir_path ) );
+  int dir_fd = open( dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC );
+  FD_TEST( dir_fd>=0 );
+
+  char const * names[ 3 ] = {
+    "snapshot-100-11111111111111111111111111111111.tar.zst",
+    "snapshot-200-11111111111111111111111111111111.tar.zst",
+    ".snapshot-x2.partial"
+  };
+  fd_backup_inode_t pool[ 3 ] = {
+    { .full_slot = 100UL,     .incr_slot = ULONG_MAX },
+    { .full_slot = 200UL,     .incr_slot = ULONG_MAX },
+    { .full_slot = ULONG_MAX, .incr_slot = ULONG_MAX }
+  };
+
+  uint opened = 0U;
+  for( uint i=0U; i<3U; i++ ) {
+    fd_cstr_ncpy( pool[ i ].name, names[ i ], FD_SNAP_NAME_MAX );
+    int raw_fd = openat( dir_fd, names[ i ], O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600 );
+    FD_TEST( raw_fd>=0 );
+    FD_TEST( dup2( raw_fd, FD_SNAP_FD( i ) )==FD_SNAP_FD( i ) );
+    FD_TEST( !close( raw_fd ) );
+    opened++;
+  }
+  FD_TEST( opened==3U );
+
+  /* An empty name marks a retired descriptor, even in a nonempty pool. */
+  fd_backup_inode_t empty_pool[ 3 ] = {0};
+  FD_TEST( snapshot_pool_select( empty_pool, dir_path, 0U, 3U )==UINT_MAX );
+  fd_snap_pool_partial_name( empty_pool[ 2 ].name, 2U );
+  empty_pool[ 2 ].full_slot = ULONG_MAX;
+  FD_TEST( snapshot_pool_select( empty_pool, dir_path, 0U, 3U )==2U );
+
+  FD_TEST( snapshot_pool_select( pool, dir_path, 0U, 3U )==2U );
+
+  FD_TEST( !linkat( dir_fd, names[ 2 ], dir_fd, "hl2", 0 ) );
+  FD_TEST( snapshot_pool_select( pool, dir_path, 0U, 3U )==0U );
+  FD_TEST( snapshot_pool_select( pool, dir_path, 1U, 3U )==1U );
+
+  FD_TEST( !linkat( dir_fd, names[ 0 ], dir_fd, "hl0", 0 ) );
+  FD_TEST( snapshot_pool_select( pool, dir_path, 0U, 3U )==1U );
+
+  FD_TEST( !linkat( dir_fd, names[ 1 ], dir_fd, "hl1", 0 ) );
+  FD_TEST( snapshot_pool_select( pool, dir_path, 0U, 3U )==UINT_MAX );
+
+  FD_TEST( !unlinkat( dir_fd, "hl0", 0 ) );
+  FD_TEST( snapshot_pool_select( pool, dir_path, 0U, 3U )==0U );
+
+  /* A hard link added after boot selection stops snapshot_output_prepare
+     from renaming or truncating the file or clearing local_in. */
+  void * scratch = aligned_alloc( scratch_align(), scratch_footprint( NULL ) );
+  FD_TEST( scratch );
+  fd_snapct_tile_t * ctx = scratch;
+  fd_memset( ctx, 0, sizeof(*ctx) );
+  fd_cstr_ncpy( ctx->config.snapshots_path, dir_path, sizeof(ctx->config.snapshots_path) );
+  ctx->local_out.dir_fd                  = dir_fd;
+  ctx->local_out.full_snapshot_fd        = FD_SNAP_FD( 0U );
+  ctx->local_out.incremental_snapshot_fd = -1;
+  fd_cstr_ncpy( ctx->local_out.full_snapshot_name, names[ 0 ], FD_SNAP_NAME_MAX );
+  ctx->local_in.full_snapshot_slot = 100UL;
+  FD_TEST( fd_cstr_printf_check( ctx->local_in.full_snapshot_path, PATH_MAX, NULL, "%s/%s", dir_path, names[ 0 ] ) );
+
+  FD_TEST( write( FD_SNAP_FD( 0U ), "saved", 5UL )==5L );
+  FD_TEST( !linkat( dir_fd, names[ 0 ], dir_fd, "hl0_prep", 0 ) );
+  snapshot_output_prepare( ctx, 1 );
+  FD_TEST( ctx->local_out.full_snapshot_fd==-1 );
+  FD_TEST( ctx->local_in.full_snapshot_slot==100UL );
+  struct stat st;
+  FD_TEST( !fstatat( dir_fd, names[ 0 ], &st, AT_SYMLINK_NOFOLLOW ) && st.st_size==5L );
+  char partial_name[ FD_SNAP_NAME_MAX ];
+  FD_TEST( -1==fstatat( dir_fd, fd_snap_pool_partial_name( partial_name, 0U ), &st, AT_SYMLINK_NOFOLLOW ) && errno==ENOENT );
+  char got[ 5 ];
+  FD_TEST( pread( FD_SNAP_FD( 0U ), got, 5UL, 0L )==5L && !memcmp( got, "saved", 5UL ) );
+  FD_TEST( !unlinkat( dir_fd, "hl0_prep", 0 ) );
+  free( scratch );
+
+  FD_TEST( !unlinkat( dir_fd, "hl1", 0 ) && !unlinkat( dir_fd, "hl2", 0 ) );
+
+  for( uint i=0U; i<opened; i++ ) FD_TEST( !close( FD_SNAP_FD( i ) ) );
+  for( uint i=0U; i<3U; i++ )     FD_TEST( !unlinkat( dir_fd, names[ i ], 0 ) );
+  FD_TEST( !close( dir_fd ) && !rmdir( dir_path ) );
 }
 
 int
@@ -2351,6 +2419,7 @@ main( int     argc,
   test_incremental_selection_wfs_floor();
   test_collecting_peers_wfs_selection();
   test_keep_zero_skips_archive_writes();
+  test_snapshot_pool_select_skips_hardlinks();
 
   fd_ssping_delete( fd_ssping_leave( ssping ) );
   free( _ssping_mem );
