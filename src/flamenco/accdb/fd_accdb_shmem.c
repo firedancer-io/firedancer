@@ -53,6 +53,14 @@ fd_accdb_shmem_join( void * shtc ) {
   return accdb;
 }
 
+/* keep_map has a chain per 64 acc_map chains.  Only accounts changed
+   while a snapshot is produced are in it. */
+
+static inline ulong
+keep_chain_cnt_est( ulong chain_cnt ) {
+  return fd_ulong_max( chain_cnt>>6, 1UL );
+}
+
 ulong
 fd_accdb_shmem_footprint( ulong max_accounts,
                           ulong max_live_slots,
@@ -119,6 +127,7 @@ fd_accdb_shmem_footprint( ulong max_accounts,
   }
   l = FD_LAYOUT_APPEND( l, alignof(uint),            delta_chain_cnt*sizeof(uint)                            );
   l = FD_LAYOUT_APPEND( l, alignof(fd_accdb_delta_t),max_incremental_accounts*sizeof(fd_accdb_delta_t)       );
+  l = FD_LAYOUT_APPEND( l, alignof(uint),            keep_chain_cnt_est( chain_cnt )*sizeof(uint)            );
   return FD_LAYOUT_FINI( l, FD_ACCDB_SHMEM_ALIGN );
 }
 
@@ -297,8 +306,11 @@ fd_accdb_shmem_new( void * shmem,
   }
   void * _delta_map  = FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),             delta_chain_cnt*sizeof(uint)                      );
   void * _delta_pool = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_delta_t), max_incremental_accounts*sizeof(fd_accdb_delta_t) );
+  ulong  keep_chain_cnt = keep_chain_cnt_est( chain_cnt );
+  void * _keep_map   = FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),             keep_chain_cnt*sizeof(uint)                       );
 
-  fd_memset( _acc_map, 0xFF, chain_cnt*sizeof(uint) );
+  fd_memset( _acc_map,  0xFF, chain_cnt*sizeof(uint)      );
+  fd_memset( _keep_map, 0xFF, keep_chain_cnt*sizeof(uint) );
 
   FD_TEST( acc_pool_new( accdb->acc_pool ) );
   acc_pool_t _acc_pool_join[1];
@@ -398,6 +410,12 @@ fd_accdb_shmem_new( void * shmem,
 
   accdb->epoch          = 1UL;
   accdb->snapshot_sync  = FD_ACCDB_SNAPSHOT_SYNC_IDLE;
+  accdb->snap_gen       = UINT_MAX;
+  accdb->keep_moving    = UINT_MAX;
+  accdb->keep_cnt       = 0UL;
+  accdb->keep_sweep     = 0UL;
+  accdb->keep_map_off   = (ulong)_keep_map - (ulong)shmem;
+  accdb->keep_chain_cnt = keep_chain_cnt;
   accdb->joiner_cnt     = 0UL;
   for( ulong i=0UL; i<FD_ACCDB_MAX_JOINERS; i++ ) accdb->joiner_epochs[ i ].val = ULONG_MAX;
 
