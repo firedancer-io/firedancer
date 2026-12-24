@@ -285,6 +285,10 @@ mock_runtime_block_execute_prepare_fn( fd_banks_t *         banks FD_PARAM_UNUSE
 #define fd_txncache_cancel_fork(tc,f)        ((void)(tc),(void)(f))
 #define fd_progcache_cancel_fork(c,f)        ((void)(c),(void)(f))
 #define fd_accdb_purge(a,f)                  ((void)(a),(void)(f))
+#define fd_txncache_advance_root(tc,f)       do { if( (tc) ) (fd_txncache_advance_root)(tc,f); } while(0)
+#define fd_progcache_advance_root(c,f)       do { if( (c)->shmem ) (fd_progcache_advance_root)(c,f); } while(0)
+#define fd_accdb_advance_root(a,f)           do { if( (a) ) (fd_accdb_advance_root)(a,f); } while(0)
+#define fd_sched_advance_root(s,b)           do { if( (s) ) (fd_sched_advance_root)(s,b); } while(0)
 #define fd_accdb_flush_metrics(a)            do { if( a ) (fd_accdb_flush_metrics)(a); } while(0)
 #define fd_txncache_metrics_snap(t,o)        do { if( t ) (fd_txncache_metrics_snap)(t,o); else memset( (o), 0, sizeof(*(o)) ); } while(0)
 #define fd_accdb_metrics(a)                  ( (a) ? (fd_accdb_metrics)(a) : &mock_accdb_metrics )
@@ -300,7 +304,7 @@ mock_runtime_block_execute_prepare_fn( fd_banks_t *         banks FD_PARAM_UNUSE
 #define fd_multi_epoch_leaders_epoch_msg_init(m,msg) do { if( !mock_snapshot_boot ) (fd_multi_epoch_leaders_epoch_msg_init)(m,msg); } while(0)
 #define fd_multi_epoch_leaders_epoch_msg_fini(m)     do { if( !mock_snapshot_boot ) (fd_multi_epoch_leaders_epoch_msg_fini)(m); } while(0)
 #define fd_progcache_reset(cache)                    do { if( !mock_snapshot_boot ) (fd_progcache_reset)(cache); } while(0)
-#define fd_sysvar_stake_history_read(a,f,d,v)         (mock_snapshot_boot ? NULL : (fd_sysvar_stake_history_read)(a,f,d,v))
+#define fd_sysvar_stake_history_read(a,f,d,v)         ((mock_snapshot_boot || !(a)) ? NULL : (fd_sysvar_stake_history_read)(a,f,d,v))
 #define fd_sysvar_epoch_rewards_read(a,f,o)           (mock_snapshot_boot ? NULL : (fd_sysvar_epoch_rewards_read)(a,f,o))
 #define fd_stake_delegations_refresh(d,e,h,w,r,p)     do { if( !mock_snapshot_boot ) (fd_stake_delegations_refresh)(d,e,h,w,r,p); } while(0)
 #define fd_vote_stakes_refresh(v,f,a,i)              do { if( !mock_snapshot_boot ) (fd_vote_stakes_refresh)(v,f,a,i); } while(0)
@@ -1839,19 +1843,22 @@ test_wait_info_produced_incr_cnt( fd_wksp_t * wksp ) {
   FD_TEST( ctx->snapmk.snap_produced_incr_cnt==1UL );
 
   /* A full skipped before starting accdb keeps the existing base. */
-  ctx->snapmk.base_slot          = 600UL;
-  ctx->snapmk.snap_finished_full = 600UL;
-  msg->failed = (fd_snapmk_msg_failed_t){ .base_slot = ULONG_MAX, .err = FD_BACKUP_ERR_NO_USABLE_FILE };
-  root->refcnt++;
-  FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
-  ctx->snapmk.active      = 1;
-  ctx->snapmk.bank_held   = 1;
-  ctx->snapmk.incremental = 0;
-  msg_snapmk( ctx, NULL, FD_SNAPMK_MSG_FAILED, in_idx, chunk0 );
-  FD_TEST( !ctx->snapmk.active && root->refcnt==refcnt );
-  FD_TEST( !ctx->snapmk.epoch_credits_view->credits );
-  FD_TEST( ctx->snapmk.base_slot==600UL );
-  FD_TEST( ctx->snapmk.snap_finished_full==600UL );
+  fd_backup_err_t const skipped[] = { FD_BACKUP_ERR_NO_USABLE_FILE, FD_BACKUP_ERR_NO_ACCOUNT_SPACE };
+  for( ulong i=0UL; i<2UL; i++ ) {
+    ctx->snapmk.base_slot          = 600UL;
+    ctx->snapmk.snap_finished_full = 600UL;
+    msg->failed = (fd_snapmk_msg_failed_t){ .base_slot = ULONG_MAX, .err = skipped[ i ] };
+    root->refcnt++;
+    FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
+    ctx->snapmk.active      = 1;
+    ctx->snapmk.bank_held   = 1;
+    ctx->snapmk.incremental = 0;
+    msg_snapmk( ctx, NULL, FD_SNAPMK_MSG_FAILED, in_idx, chunk0 );
+    FD_TEST( !ctx->snapmk.active && root->refcnt==refcnt );
+    FD_TEST( !ctx->snapmk.epoch_credits_view->credits );
+    FD_TEST( ctx->snapmk.base_slot==600UL );
+    FD_TEST( ctx->snapmk.snap_finished_full==600UL );
+  }
 
   /* A failed full invalidates the base for subsequent incrementals. */
   ctx->snapmk.base_slot          = 700UL;
@@ -2316,6 +2323,109 @@ test_root_from_votor_cert( fd_wksp_t * wksp ) {
   FD_TEST( test_stem_seqs[ out_idx ]==seq0+1UL );
 
   FD_LOG_NOTICE(( "pass: test_root_from_votor_cert" ));
+}
+
+/* test_snapmk_release_before_completion exercises the async snapshot
+   lifecycle: FD_SNAPMK_MSG_RELEASED drops the snapshot's bank reference
+   and lets rooting resume while snapmk.active remains set; the snapshot
+   bank is then recycled before FD_SNAPMK_MSG_CREATED or
+   FD_SNAPMK_MSG_FAILED arrives.  The bank reference must be released
+   exactly once and completion must use the message's slot. */
+
+static void
+test_snapmk_release_before_completion( fd_wksp_t * wksp ) {
+  static fd_replay_tile_t ctx[ 1 ];
+  fd_hash_t id0 = { .ul = { 100UL } };
+  fd_hash_t id1 = { .ul = { 101UL } };
+  fd_hash_t id2 = { .ul = { 102UL } };
+  fd_hash_t id3 = { .ul = { 103UL } };
+  fd_hash_t id4 = { .ul = { 104UL } };
+  fd_bank_t * root0 = setup_rooting_ctx( ctx, wksp, &id0 );
+  root0->f.slot = 100UL;
+  ctx->block_id_arr[ root0->idx ].block_info = fd_block_id( 100UL, id0.uc );
+  ctx->consensus_root_slot = 100UL;
+  ctx->notified_root_slot  = 100UL;
+  ctx->published_root_slot = 100UL;
+
+  ulong  data_sz = fd_dcache_req_data_sz( sizeof(fd_snapmk_msg_t), 4UL, 1UL, 1 );
+  void * dcache  = fd_dcache_join( fd_dcache_new( fd_wksp_alloc_laddr( wksp,
+                     fd_dcache_align(), fd_dcache_footprint( data_sz, 0UL ), 1UL ), data_sz, 0UL ) );
+  FD_TEST( dcache );
+  ulong in_idx = 0UL;
+  ctx->in[ in_idx ].mem = fd_wksp_containing( dcache );
+  ulong chunk0 = fd_dcache_compact_chunk0( ctx->in[ in_idx ].mem, dcache );
+  fd_snapmk_msg_t * msg = fd_chunk_to_laddr( ctx->in[ in_idx ].mem, chunk0 );
+
+  ctx->snapmk.supported         = 1;
+  ctx->snapmk.scheduled_at_slot = ULONG_MAX;
+  ctx->snapmk.base_slot         = ULONG_MAX;
+
+  /* RELEASED lets the root advance past the snapshot bank, whose slot is
+     then reused before CREATED (k==0) or FAILED (k==1) arrives */
+  fd_hash_t const * id[ 5 ] = { &id0, &id1, &id2, &id3, &id4 };
+  fd_bank_t *       b [ 5 ] = { root0, add_block( ctx, root0, 101UL, &id1 ) };
+  for( ulong k=0UL; k<2UL; k++ ) {
+    ulong snap_idx = b[ k ]->idx;
+    ctx->consensus_root      = *id[ k+1UL ];
+    ctx->consensus_root_slot = 101UL+k;
+    b[ k ]->refcnt++;
+    FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( b[ k ] ), b[ k ]->epoch_credits_fork_id ) );
+    ctx->snapmk.bank_idx    = snap_idx;
+    ctx->snapmk.active      = 1;
+    ctx->snapmk.bank_held   = 1;
+    ctx->snapmk.incremental = 0;
+    FD_TEST( !try_advance_published_root( ctx, test_stem ) );
+
+    /* The reference is dropped once, even if RELEASED is repeated */
+    for( int i=0; i<2; i++ ) msg_snapmk( ctx, test_stem, FD_SNAPMK_MSG_RELEASED, in_idx, chunk0 );
+    FD_TEST( ctx->snapmk.active && !ctx->snapmk.bank_held && !b[ k ]->refcnt );
+    FD_TEST( !ctx->snapmk.epoch_credits_view->credits );
+
+    FD_TEST( try_advance_published_root( ctx, test_stem ) );
+    FD_TEST( ctx->published_root_slot==101UL+k && !fd_banks_bank_query( ctx->banks, snap_idx ) );
+
+    /* Completion uses the message's slot and leaves the reused bank alone */
+    b[ k+2UL ] = add_block( ctx, b[ k+1UL ], 102UL+k, id[ k+2UL ] );
+    FD_TEST( b[ k+2UL ]->idx==snap_idx );
+    b[ k+2UL ]->refcnt = 1UL;
+    if( !k ) msg->created.slot = 100UL;
+    else     msg->failed       = (fd_snapmk_msg_failed_t){ .slot = 101UL, .err = FD_BACKUP_ERR_WRITE_FAILED };
+    msg_snapmk( ctx, test_stem, k ? FD_SNAPMK_MSG_FAILED : FD_SNAPMK_MSG_CREATED, in_idx, chunk0 );
+    FD_TEST( !ctx->snapmk.active && !ctx->snapmk.bank_held );
+    FD_TEST( ctx->snapmk.snap_finished_full==100UL );
+    FD_TEST( ctx->snapmk.base_slot==( k ? ULONG_MAX : 100UL ) ); /* a failed full drops the base */
+    FD_TEST( b[ k+2UL ]->refcnt==1UL );
+    b[ k+2UL ]->refcnt = 0UL;
+  }
+  fd_bank_t * b4 = add_block( ctx, b[ 3 ], 104UL, &id4 );
+
+  /* scheduled_at_slot holds rooting while a snapshot is active */
+  *ctx->snapmk_out = *ctx->slot_out;
+  ctx->consensus_root           = id4;
+  ctx->consensus_root_slot      = 104UL;
+  ctx->snapmk.active            = 1;
+  ctx->snapmk.bank_held         = 0;
+  ctx->snapmk.scheduled_at_slot = 104UL;
+
+  /* Slot 103 (< 104) still roots while active==1, then 104 holds.
+     Eviction is suppressed only while the hold blocks rooting. */
+  FD_TEST( try_advance_published_root( ctx, test_stem ) );
+  FD_TEST( ctx->published_root_slot==103UL );
+  FD_TEST( !ctx->snapmk.scheduled_held );
+  FD_TEST( !try_advance_published_root( ctx, test_stem ) );
+  FD_TEST( ctx->published_root_slot==103UL );
+  FD_TEST( ctx->snapmk.scheduled_held );
+
+  /* Once it is done, 104 roots and triggers snapmk. */
+  ctx->snapmk.active = 0;
+  FD_TEST( try_advance_published_root( ctx, test_stem ) );
+  FD_TEST( ctx->published_root_slot==104UL );
+  FD_TEST( !ctx->snapmk.scheduled_held );
+  FD_TEST( ctx->snapmk.active==1 && ctx->snapmk.bank_held==1 );
+  FD_TEST( ctx->snapmk.scheduled_at_slot==ULONG_MAX );
+  FD_TEST( b4->refcnt==1UL );
+
+  FD_LOG_NOTICE(( "pass: test_snapmk_release_before_completion" ));
 }
 
 static void
@@ -5921,6 +6031,8 @@ main( int     argc,
   test_ag_leader_fec_not_gated( wksp );
   fd_wksp_reset( wksp, 42U );
   test_snapmk_start_leader_after_epoch_rollover( wksp );
+  fd_wksp_reset( wksp, 42U );
+  test_snapmk_release_before_completion( wksp );
 
   FD_TEST( mock_store_view_success_cnt==mock_store_view_release_cnt );
 

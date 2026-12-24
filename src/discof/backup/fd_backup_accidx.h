@@ -6,7 +6,9 @@
 
    The index is a chained hash map keyed by account address.  acc_map is
    an array of (chain_mask+1) chain heads, each an index into acc_pool
-   or UINT_MAX for "end of chain". */
+   or UINT_MAX for "end of chain".  While a snapshot is produced, some
+   of its accounts may have moved to keep_map (fd_accdb.c "Snapshot
+   keep"), so look there after acc_map. */
 
 #include "../../flamenco/accdb/fd_accdb_private.h"
 #include "../../util/fd_hash32.h"
@@ -20,6 +22,8 @@ struct fd_backup_accidx {
 
   ulong *       epoch_slot; /* epoch announced by this reader */
   ulong const * epoch;      /* accdb global epoch */
+
+  fd_accdb_shmem_t const * shmem; /* for keep_map */
 
   uint root_generation;     /* newest generation in the snapshot */
 };
@@ -57,6 +61,15 @@ fd_backup_accidx_rooted( fd_backup_accidx_t const * idx,
                          uint                       generation,
                          ulong                      lamports ) {
   return ( generation<=idx->root_generation ) & ( lamports!=0UL );
+}
+
+/* fd_backup_accidx_kept returns 1 if ele is in keep_map (or about to
+   be), 0 otherwise.  Check after not finding it in acc_map. */
+
+static inline int
+fd_backup_accidx_kept( fd_backup_accidx_t const * idx,
+                       uint                       ele ) {
+  return FD_ACCDB_SIZE_KEPT( FD_VOLATILE_CONST( idx->acc_pool[ ele ].executable_size ) );
 }
 
 FD_PROTOTYPES_END

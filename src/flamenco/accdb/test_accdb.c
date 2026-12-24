@@ -3636,6 +3636,126 @@ test_lazy_write( void ) {
   test_teardown( accdb, fd );
 }
 
+/* test_snapshot_keep: while a snapshot is produced, rooting goes on, and
+   the snapshot still reads the accounts of the root it started from. */
+
+static uint
+snap_begin( fd_accdb_t * accdb,
+            ulong        start ) {
+  fd_accdb_shmem_t * shmem = test_shmem_mem;
+  fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, start );
+  drain_background( accdb );
+  FD_TEST( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+  return shmem->snap_gen;
+}
+
+static void
+snap_end( fd_accdb_t * accdb ) {
+  fd_accdb_shmem_t * shmem = test_shmem_mem;
+  fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_DONE );
+  for( ulong i=0UL; fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )!=FD_ACCDB_SNAPSHOT_SYNC_IDLE; i++ ) {
+    FD_TEST( i<64UL );
+    ulong before = shmem->keep_cnt;
+    drain_background( accdb );
+    FD_TEST( before-shmem->keep_cnt<=256UL ); /* a few per pass */
+  }
+  FD_TEST( !shmem->keep_cnt && shmem->snap_gen==UINT_MAX );
+}
+
+/* snap_level roots a new fork that writes lamports+i to keys i in
+   [lo,hi), closing the first closed of them. */
+
+static fd_accdb_fork_id_t
+snap_level( fd_accdb_t *       accdb,
+            fd_accdb_fork_id_t parent,
+            ulong              lo,
+            ulong              hi,
+            ulong              closed,
+            ulong              lamports ) {
+  uchar owner[ 32UL ]; memset( owner, 0x55, 32UL );
+  fd_accdb_fork_id_t f = fd_accdb_attach_child( accdb, parent );
+  for( ulong i=lo; i<hi; i++ ) {
+    uchar key[ 32UL ] = {0}; FD_STORE( ulong, key, i+1UL );
+    accdb_write( accdb, f, key, i<lo+closed ? 0UL : lamports+i, (uchar const *)&i, sizeof(ulong), owner );
+  }
+  fd_accdb_advance_root( accdb, f );
+  for( int k=0; k<4; k++ ) drain_background( accdb );
+  return f;
+}
+
+static ulong
+snap_read( fd_accdb_t * accdb,
+           uint         gen,
+           ulong        i ) {
+  uchar key[ 32UL ] = {0}; FD_STORE( ulong, key, i+1UL );
+  ulong lamports, data, data_len; int exec; uchar owner[ 32UL ];
+  if( fd_accdb_read_one_snap( accdb, gen, key, &lamports, &exec, owner, (uchar *)&data, &data_len )==FD_ACCDB_READ_ONE_NOCACHE_MISS ) return 0UL;
+  FD_TEST( data_len==sizeof(ulong) && data==i );
+  return lamports;
+}
+
+/* kept_bit_cnt counts the accmetas marked as kept. */
+
+static ulong
+kept_bit_cnt( fd_accdb_shmem_t * shmem ) {
+  FD_SCRATCH_ALLOC_INIT( l, shmem );
+  /*          */ FD_SCRATCH_ALLOC_APPEND( l, FD_ACCDB_SHMEM_ALIGN,           sizeof(fd_accdb_shmem_t)                                              );
+  /*          */ FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_fork_shmem_t), shmem->max_live_slots*sizeof(fd_accdb_fork_shmem_t)                   );
+  /*          */ FD_SCRATCH_ALLOC_APPEND( l, descends_set_align(),           shmem->max_live_slots*descends_set_footprint( shmem->max_live_slots ) );
+  /*          */ FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),                  shmem->chain_cnt*sizeof(uint)                                         );
+  fd_accdb_accmeta_t const * pool = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_accmeta_t), shmem->max_accounts*sizeof(fd_accdb_accmeta_t)       );
+  ulong cnt = 0UL;
+  for( ulong i=0UL; i<shmem->max_accounts; i++ ) cnt += (ulong)FD_ACCDB_SIZE_KEPT( pool[ i ].executable_size );
+  return cnt;
+}
+
+static void
+test_snapshot_keep( void ) {
+  int fd;
+  fd_accdb_t * accdb = test_setup_ex( &fd, 4096UL, 16UL, 1024UL, 16UL, 1UL<<30UL, TEST_CACHE_FOOTPRINT, TEST_ACQUIRE_ACCT_MAX, 1UL, 4096UL );
+  fd_accdb_shmem_t *               shmem = test_shmem_mem;
+  fd_accdb_shmem_metrics_t const * m     = fd_accdb_shmetrics( accdb );
+  uchar owner[ 32UL ]; memset( owner, 0x55, 32UL );
+  uchar key0[ 32UL ] = {0}; FD_STORE( ulong, key0, 1UL );
+
+  ulong const n = 600UL;
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, SENTINEL );
+  fd_accdb_fork_id_t f    = snap_level( accdb, root, 0UL, n, 0UL, 1000UL );
+
+  for( ulong r=0UL; r<3UL; r++ ) {
+    /* Account 0 has two rooted versions: the older one is not kept */
+    f = snap_level( accdb, f, n, n+1UL, 0UL, 1000UL );
+    ulong zero = 0UL;
+    accdb_write( accdb, f, key0, 1000UL, (uchar const *)&zero, sizeof(ulong), owner );
+    FD_TEST( m->accounts_total==n+2UL );
+
+    uint gen = snap_begin( accdb, r==1UL ? FD_ACCDB_SNAPSHOT_SYNC_START_INCR : FD_ACCDB_SNAPSHOT_SYNC_START_FULL );
+
+    /* Change every account twice (then close 5), and add one */
+    f = snap_level( accdb, f, 0UL, n,     0UL, 2000UL );
+    f = snap_level( accdb, f, 0UL, n,     5UL, 3000UL );
+    f = snap_level( accdb, f, n+1UL, n+2UL, 0UL, 3000UL );
+    FD_TEST( shmem->keep_cnt==n && kept_bit_cnt( shmem )==n );
+    FD_TEST( m->accounts_total==n+(n-5UL)+2UL );
+
+    for( ulong i=0UL; i<n; i++ ) {
+      uchar key[ 32UL ] = {0}; FD_STORE( ulong, key, i+1UL );
+      ulong lamports = 0UL;
+      accdb_read( accdb, f, key, &lamports, NULL, NULL, NULL );
+      FD_TEST( lamports==( i<5UL ? 0UL : 3000UL+i ) );
+      FD_TEST( snap_read( accdb, gen, i )==1000UL+i );
+    }
+    FD_TEST( snap_read( accdb, gen, n     )==1000UL+n );
+    FD_TEST( snap_read( accdb, gen, n+1UL )==0UL      );
+
+    snap_end( accdb );
+    FD_TEST( m->accounts_total==(n-5UL)+2UL && !kept_bit_cnt( shmem ) );
+    f = snap_level( accdb, f, 0UL,   n,     0UL, 1000UL );
+    f = snap_level( accdb, f, n+1UL, n+2UL, 1UL, 0UL    ); /* gone again */
+  }
+  test_teardown( accdb, fd );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -3806,6 +3926,9 @@ main( int     argc,
 
   FD_LOG_NOTICE(( "test_lazy_write ..." ));
   test_lazy_write();
+
+  FD_LOG_NOTICE(( "test_snapshot_keep ..." ));
+  test_snapshot_keep();
 
   FD_LOG_NOTICE(( "success" ));
 
