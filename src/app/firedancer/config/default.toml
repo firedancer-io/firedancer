@@ -635,11 +635,10 @@ telemetry = true
     # Configures the embedded HTTP file server used to serve snapshots
     # to other nodes.
     [snapshots.server]
-        # True if the snapshot server should be enabled.
-        # The snapshot server requires at least Linux 6.5.
-        # To advertise the snapshot server on gossip, enable RPC in
-        # [tiles.rpc] and set both http_listen_address and
-        # rpc_listen_address to a non-loopback IPv4 address.
+        # True if the snapshot server should be enabled.  Requires
+        # [layout].enable_snapshot_production = true and Linux 6.5+.
+        # Advertised on gossip only when RPC is enabled and both servers
+        # accept non-loopback IPv4 connections.
         enabled = false
 
         # The IP address to listen on.  By default, this is the same as
