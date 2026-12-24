@@ -975,8 +975,9 @@ struct fd_gui_accounts_stats {
   ulong committed_new_per_class      [ FD_ACCDB_CACHE_CLASS_CNT ];
   ulong committed_overwrite_per_class[ FD_ACCDB_CACHE_CLASS_CNT ];
 
-  /* IO counters.  bytes_written/read_ops/write_ops are summed across
-     all consumer tiles; bytes_written_accdb is the bytes written by
+  /* IO counters.  bytes_read/bytes_written/write_ops are summed across
+     all consumer tiles and the accdb tile, read_ops across consumer
+     tiles only; bytes_written_accdb is the bytes written by
      the accdb tile itself (background preevict + compaction), used to
      compute the prewrite ratio. */
   ulong bytes_read;

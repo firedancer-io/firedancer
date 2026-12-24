@@ -1020,12 +1020,14 @@ fd_gui_accounts_stats_snap( fd_gui_t *                gui,
   cur->accounts_relocated_bytes = am[ MIDX( COUNTER, ACCDB, ACCOUNT_RELOCATED_BYTES ) ];
   cur->bytes_written_accdb      = am[ MIDX( COUNTER, ACCDB, DISK_WRITTEN_BYTES      ) ];
 
-  /* The accdb tile owns the prewrite and compaction writes; include
-     those in the aggregate bytes_written / write_ops so the IO panel
-     reflects all on-disk write activity, not just consumer-driven
+  /* The accdb tile owns the writeback and compaction IO; include it
+     in the aggregate bytes_read / bytes_written / write_ops so the IO
+     panel reflects all on-disk activity, not just consumer-driven
      commits. */
+  cur->bytes_read    += am[ MIDX( COUNTER, ACCDB, DISK_READ_BYTES     ) ];
   cur->bytes_written += am[ MIDX( COUNTER, ACCDB, DISK_WRITTEN_BYTES  ) ];
-  cur->write_ops     += am[ MIDX( COUNTER, ACCDB, WRITEBACK_WRITTEN   ) ];
+  cur->write_ops     += am[ MIDX( COUNTER, ACCDB, WRITEBACK_WRITTEN   ) ] +
+                        am[ MIDX( COUNTER, ACCDB, COMPACTION_WRITTEN  ) ];
 
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
     cur->cache_class_used         [ c ] = am[ MIDX( GAUGE, ACCDB, CACHE_CLASS_USED            ) + c ];
@@ -1123,18 +1125,19 @@ fd_gui_accounts_stats_snap( fd_gui_t *                gui,
         break;
 
       case FD_GUI_ACCDB_TILE_KIND_ACCDB:
-        /* The accdb tile owns prewrite and compaction writes.  Its own
-           bytes_written/write_ops were already folded into the aggregate
-           above (see ACCDB_DISK_WRITTEN_BYTES / ACCDB_WRITE_OPS reads).  Here
-           we only stash per-slot values so the per-tile row reflects
-           them; do not re-add to cur->* or we'd double-count.  The accdb
-           tile does not expose acquired/not_found/committed (no account
-           joiner) or read_ops/bytes_copied.  Preevicts are owned by the
-           accdb tile's background preevict pass, so map them to the
-           per-tile evicted column for this row. */
+        /* The accdb tile owns writeback and compaction IO.  Its own
+           bytes_read/bytes_written/write_ops were already folded into
+           the aggregate above.  Here we only stash per-slot values so
+           the per-tile row reflects them; do not re-add to cur->* or
+           we'd double-count.  The accdb tile does not expose
+           acquired/not_found/committed (no account joiner) or
+           read_ops/bytes_copied.  Preevicts are owned by the accdb
+           tile's background preevict pass, so map them to the per-tile
+           evicted column for this row. */
         t_bytes_read    = m[ MIDX( COUNTER, ACCDB, DISK_READ_BYTES    ) ];
         t_bytes_written = m[ MIDX( COUNTER, ACCDB, DISK_WRITTEN_BYTES ) ];
-        t_write_ops     = m[ MIDX( COUNTER, ACCDB, WRITEBACK_WRITTEN  ) ];
+        t_write_ops     = m[ MIDX( COUNTER, ACCDB, WRITEBACK_WRITTEN  ) ] +
+                          m[ MIDX( COUNTER, ACCDB, COMPACTION_WRITTEN ) ];
         for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
           t_evicted += m[ MIDX( COUNTER, ACCDB, ACCOUNT_PREEVICTED ) + c ];
         }
