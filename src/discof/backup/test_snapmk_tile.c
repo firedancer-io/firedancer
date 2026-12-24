@@ -467,7 +467,7 @@ check_file_errors( void ) {
   ctx->snap_idx     = 0U;
   ctx->snap_fd      = fd;
   ctx->state        = SNAPMK_STATE_EOF_MARKER;
-  ctx->bank->f.slot = 43UL;
+  ctx->bank->slot = 43UL;
   char const * name = "snapshot-43-11111111111111111111111111111111.tar.zst";
   FD_TEST( snapmk_write( ctx, "data", 4UL )==4UL );
   fd_cstr_ncpy( ctx->final_name, name, sizeof(ctx->final_name) );
@@ -560,7 +560,7 @@ check_cancel( int             incremental,
   ctx->in_kind[2] = IN_KIND_SNAPZP+1;
   overrun->slot[0].seq = UINT_MAX;
   ctx->overrun = overrun;
-  ctx->bank->f.slot = 42UL;
+  ctx->bank->slot = 42UL;
   ctx->incremental = incremental;
   ctx->base_slot = incremental ? 40UL : ULONG_MAX;
   ctx->snap_idx = 0U;
