@@ -50,7 +50,8 @@ fd_backup_cache_join( fd_backup_cache_t * backup,
     .seed         = accdb->seed,
     .chain_mask   = (uint)( chain_cnt-1UL ),
     .epoch_slot   = epoch_fseq,
-    .epoch        = &accdb->epoch
+    .epoch        = &accdb->epoch,
+    .shmem        = accdb
   };
 
   return fd_backup_cache_init( backup, cache, accdb->cache_class_max, &idx );
@@ -67,9 +68,8 @@ cache_line( fd_backup_cache_t * backup,
 /* filter_batch is called with arbitrary acc_idx found in cache.
    Filter out acc_idx that:
    - are not rooted (generation too new)
-   - have been freed since then (not visible in map) -- these are
-     guaranteed to have not been rooted, since rooted acc_idx are stable
-     while compaction and advance_root is disabled */
+   - have been freed since then (not in acc_map or keep_map) -- the
+     snapshot does not hold these, accdb keeps those it does */
 
 #define SET_NAME found_set
 #define SET_MAX  FD_BACKUP_CACHE_PARA
@@ -153,7 +153,8 @@ filter_batch( fd_backup_cache_t * backup,
     int rooted = fd_backup_accidx_rooted( idx,
                                           FD_VOLATILE_CONST( m->key.generation ),
                                           FD_VOLATILE_CONST( m->lamports       ) );
-    if( FD_UNLIKELY( !found_set_test( found, i ) || !rooted ) ) {
+    int linked = found_set_test( found, i ) || ( acc_idx!=UINT_MAX && fd_backup_accidx_kept( idx, acc_idx ) );
+    if( FD_UNLIKELY( !linked || !rooted ) ) {
       frag->acc_idx[ i ] = UINT_MAX;
       memset( frag->pubkey[ i ].uc, 0, sizeof(fd_pubkey_t) );
     }
@@ -265,7 +266,8 @@ fd_backup_cache_read( fd_backup_cache_t * ctx,
   }
 
   /// STEP 1.
-  ///   Walk acc_map[hash(pubkey)] to check that acc_idx is still linked.
+  ///   Walk acc_map[hash(pubkey)] to check that acc_idx is still linked
+  ///   (or was moved to keep_map).
   ulong chain_idx = fd_backup_accidx_chain( accidx, pubkey->uc );
   uint acc_idx2 = FD_VOLATILE_CONST( accidx->acc_map[ chain_idx ] );
   _Bool found = 0;
@@ -282,7 +284,7 @@ fd_backup_cache_read( fd_backup_cache_t * ctx,
     }
     acc_idx2 = next;
   }
-  if( !found ) return FD_BACKUP_CACHE_ERR_MISS;
+  if( !found && !fd_backup_accidx_kept( accidx, acc_idx ) ) return FD_BACKUP_CACHE_ERR_MISS;
 
   /// STEP 2.
   ///   Snapshot acc fields.  The acc element's metadata is effectively

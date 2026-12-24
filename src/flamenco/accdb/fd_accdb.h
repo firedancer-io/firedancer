@@ -159,10 +159,10 @@ fd_accdb_join( void * shaccdb );
    external_epoch_slots[] pointer and defers partition reclamation
    accordingly, the same way it does for in-shmem joiner_epochs[].
 
-   Only fd_accdb_read_one_nocache, fd_accdb_read_one_meta,
-   fd_accdb_read_batch_meta, fd_accdb_exists, fd_accdb_lamports,
-   fd_accdb_data_len, and fd_accdb_metrics are supported on a readonly
-   join; any other API is undefined behavior. */
+   Only fd_accdb_read_one_nocache, fd_accdb_read_one_snap,
+   fd_accdb_read_one_meta, fd_accdb_read_batch_meta, fd_accdb_exists,
+   fd_accdb_lamports, fd_accdb_data_len, and fd_accdb_metrics are
+   supported on a readonly join; any other API is undefined behavior. */
 
 fd_accdb_t *
 fd_accdb_join_readonly( void *             ljoin,
@@ -509,6 +509,21 @@ int
 fd_accdb_exists( fd_accdb_t *       accdb,
                  fd_accdb_fork_id_t fork_id,
                  uchar const *      pubkey );
+
+/* fd_accdb_read_one_snap is fd_accdb_read_one_nocache for the version
+   of pubkey in the running snapshot, whose root has generation
+   snap_gen.  Only valid while that snapshot is produced (accdb keeps
+   its versions until DONE).  Returns MISS if it has none. */
+
+int
+fd_accdb_read_one_snap( fd_accdb_t *  accdb,
+                        uint          snap_gen,
+                        uchar const * pubkey,
+                        ulong *       out_lamports,
+                        int *         out_executable,
+                        uchar *       out_owner,
+                        uchar *       out_data,
+                        ulong *       out_data_len );
 
 /* fd_accdb_probe_pd_this_fork checks whether the newest version of
    pubkey visible on fork_id was committed on fork_id itself.  If so,

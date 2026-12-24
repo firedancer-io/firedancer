@@ -14,7 +14,8 @@
 #define SNAPZP_TILE_MAX 64
 
 /* fd_backup_cache_t scans accdb caches for rooted accounts.
-   Assumes compaction and rooting is disabled during the scan.
+   Assumes a full snapshot is running, so accdb keeps the versions it
+   holds and does not compact.
    Concurrent access (e.g. cache eviction) during the scan is fine.
    May produce duplicates.
    Usage like:

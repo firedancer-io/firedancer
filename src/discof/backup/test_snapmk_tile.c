@@ -64,6 +64,8 @@ test_seek( int     fd,
 #include <stdlib.h>
 #include <sys/resource.h>
 
+static fd_accdb_shmem_t test_accdb_shmem[1];
+
 /* The last snaprd buffer stays live until the compressor flushes and
    returns its data credits.  No further disk pass is needed to free it. */
 static void
@@ -85,6 +87,7 @@ check_disk_flush( void ) {
   ctx->zp_cnt = 1UL;
   ctx->zp_ready = 1UL;
   ctx->in_kind[0] = IN_KIND_SNAPZP;
+  ctx->accdb_shmem = test_accdb_shmem;
   ctx->state = SNAPMK_STATE_ACCDB_DISK;
   ctx->accparse->input_active = 1;
   int busy = 0, poll = 1;
@@ -177,6 +180,7 @@ check_start_error( fd_snapmk_t * ctx,
   ctx->accdb_root_fork     = &test_bank->accdb_fork_id;
   ctx->accdb_shfork        = fork;
   ctx->accdb_snapshot_sync = &sync;
+  ctx->accdb_shmem         = test_accdb_shmem;
   pthread_t thread;
   FD_TEST( !pthread_create( &thread, NULL, mock_accdb, ctx ) );
 
@@ -231,6 +235,15 @@ check_start_error( fd_snapmk_t * ctx,
   failed = fd_chunk_to_laddr_const( out, meta[4].chunk );
   FD_TEST( failed->err==FD_BACKUP_ERR_NO_USABLE_FILE );
   FD_TEST( sync==FD_ACCDB_SNAPSHOT_SYNC_IDLE && !ctx->error );
+
+  /* So does one with accdb nearly full, keeping the old file. */
+  static fd_accdb_shmem_t full_shmem[1] = {{ .max_accounts = 1000UL, .shmetrics = {{ .accounts_total = 991UL }} }};
+  ctx->accdb_shmem = full_shmem;
+  FD_TEST( snap_start( ctx, stem, &start )==-1 && ctx->error==FD_BACKUP_ERR_NO_ACCOUNT_SPACE );
+  after_credit( ctx, stem, &poll, &busy );
+  FD_TEST( seq==6UL && meta[5].sig==FD_SNAPMK_MSG_FAILED );
+  FD_TEST( sync==FD_ACCDB_SNAPSHOT_SYNC_IDLE && !ctx->error );
+  ctx->accdb_shmem = test_accdb_shmem;
 }
 
 /* Let the first write succeed partially and the next fail with EFBIG. */
@@ -255,6 +268,7 @@ check_partial_write( fd_snapmk_t * ctx ) {
 static void
 check_pool_loss( void ) {
   static fd_snapmk_t ctx[1];
+  ctx->accdb_shmem = test_accdb_shmem;
   char dir[] = "/tmp/test_snapmk_tile.XXXXXX";
   FD_TEST( mkdtemp( dir ) );
   int dfd = open( dir, O_RDONLY|O_DIRECTORY );
@@ -612,9 +626,15 @@ check_cancel( int             incremental,
   check_credit( ctx, stem, &busy, &blocked );
   FD_TEST( !blocked );
 
-  /* An error must get through even when a work link has no credit. */
+  /* An error must get through even when a work link has no credit.
+     snapmk cancels by itself if accdb is almost full. */
+  static fd_accdb_shmem_t accdb_shmem[1];
+  accdb_shmem->max_accounts              = 1000UL;
+  accdb_shmem->shmetrics->accounts_total = 990UL;
+  ctx->accdb_shmem = accdb_shmem;
   ulong error = fd_frag_meta_ctl( FD_BACKUP_ORIG_ERROR, 0, 0, 0 );
-  FD_TEST( !returnable_frag( ctx, 1UL, 0UL, (ulong)err, 0UL, 0UL, error, 0UL, 0UL, stem ) );
+  if( err==FD_BACKUP_ERR_CANCELLED ) accdb_shmem->shmetrics->accounts_total = 991UL;
+  else FD_TEST( !returnable_frag( ctx, 1UL, 0UL, (ulong)err, 0UL, 0UL, error, 0UL, 0UL, stem ) );
   after_credit( ctx, stem, &poll, &busy );
   FD_TEST( seqs[2]==1UL && meta[2][0].sig==FD_SNAPMK_MSG_CTRL_ERROR );
   FD_TEST( !snapmk_write( ctx, "more", 4UL ) );

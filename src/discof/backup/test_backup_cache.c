@@ -87,7 +87,8 @@ scan_all( uint * out ) {
 }
 
 /* The scan yields a rooted account.  It skips one that is not rooted,
-   one with no lamports and one that is not in the map. */
+   one with no lamports and one that is not in the map, unless it was
+   kept for the snapshot. */
 
 static void
 test_scan_rooted( void ) {
@@ -100,10 +101,20 @@ test_scan_rooted( void ) {
   acc_link( 2U );
   acc_link( 3U );
 
+  acc_fill( 5U, pubkey_n( 5UL ), ROOT_GEN,    1UL, 4U );
+  acc_pool[ 5U ].data |= FD_ACCDB_DATA( 0U, FD_ACCDB_SIZE_KEPT_BIT );
+
   uint  out[ MAX_ACCOUNTS ];
   ulong cnt = scan_all( out );
-  FD_TEST( cnt==1UL     );
-  FD_TEST( out[ 0 ]==1U );
+  FD_TEST( cnt==2UL     );
+  FD_TEST( out[ 0 ]==1U && out[ 1 ]==5U );
+
+  static uchar raw[ 4096 ];
+  ulong        raw_sz = 0UL;
+  FD_VOLATILE( *scan->idx.epoch_slot ) = 0UL;
+  FD_TEST( fd_backup_cache_read( scan, fd_type_pun_const( pubkey_n( 5UL ) ), 5U, raw, &raw_sz, sizeof(raw) )==FD_BACKUP_CACHE_SUCCESS  );
+  FD_TEST( fd_backup_cache_read( scan, fd_type_pun_const( pubkey_n( 4UL ) ), 4U, raw, &raw_sz, sizeof(raw) )==FD_BACKUP_CACHE_ERR_MISS );
+  FD_VOLATILE( *scan->idx.epoch_slot ) = ULONG_MAX;
 }
 
 #if FD_HAS_RACESAN
@@ -151,6 +162,42 @@ test_scan_reused_entry( void ) {
   FD_TEST( out[ 0 ]==2U );
 }
 
+/* keep_entry moves index entry 1 to keep_map, as rooting does. */
+
+static void
+keep_entry( void * ctx,
+            ulong  name_hash ) {
+  (void)name_hash;
+  *(int *)ctx = 1;
+  acc_pool[ 1U ].data |= FD_ACCDB_DATA( 0U, FD_ACCDB_SIZE_KEPT_BIT|FD_ACCDB_SIZE_UNLINKED_BIT );
+  acc_map[ fd_backup_accidx_chain( &scan->idx, pubkey_n( 1UL ) ) ] = UINT_MAX;
+}
+
+/* An account kept while it is copied is not an evicted one: nothing
+   would evict it for the caller to wait on. */
+
+static void
+test_read_vs_keep( void ) {
+  env_reset();
+  acc_fill( 1U, pubkey_n( 1UL ), ROOT_GEN, 1UL, 0U );
+  acc_link( 1U );
+
+  int done = 0;
+  fd_racesan_t racesan[ 1 ];
+  FD_TEST( fd_racesan_new( racesan, &done ) );
+  fd_racesan_inject( racesan, "accdb_nocache:post_copy", keep_entry );
+  static uchar raw[ 4096 ];
+  ulong        raw_sz = 0UL;
+  int          err    = 0;
+  FD_VOLATILE( *scan->idx.epoch_slot ) = 0UL;
+  FD_RACESAN_INJECT_BEGIN( racesan ) {
+    err = fd_backup_cache_read( scan, fd_type_pun_const( pubkey_n( 1UL ) ), 1U, raw, &raw_sz, sizeof(raw) );
+  } FD_RACESAN_INJECT_END;
+  FD_VOLATILE( *scan->idx.epoch_slot ) = ULONG_MAX;
+  fd_racesan_delete( racesan );
+  FD_TEST( done && err==FD_BACKUP_CACHE_SUCCESS );
+}
+
 #endif /* FD_HAS_RACESAN */
 
 int
@@ -163,6 +210,7 @@ main( int     argc,
   static ulong epoch      = 42UL;
   static ulong epoch_slot = ULONG_MAX;
 
+  static fd_accdb_shmem_t shmem[1];
   fd_backup_accidx_t idx = {
     .acc_map      = acc_map,
     .acc_pool     = acc_pool,
@@ -170,7 +218,8 @@ main( int     argc,
     .seed         = 0x1234abcdUL,
     .chain_mask   = (uint)( CHAIN_CNT-1UL ),
     .epoch_slot   = &epoch_slot,
-    .epoch        = &epoch
+    .epoch        = &epoch,
+    .shmem        = shmem
   };
   uchar const * cache    [ FD_ACCDB_CACHE_CLASS_CNT ] = { lines    };
   ulong         cache_max[ FD_ACCDB_CACHE_CLASS_CNT ] = { LINE_CNT };
@@ -179,6 +228,7 @@ main( int     argc,
   test_scan_rooted();
 # if FD_HAS_RACESAN
   test_scan_reused_entry();
+  test_read_vs_keep();
 # endif
 
   FD_TEST( epoch_slot==ULONG_MAX );

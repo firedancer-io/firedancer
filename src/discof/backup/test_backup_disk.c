@@ -484,6 +484,23 @@ test_padding_record_skipped( void ) {
   FD_TEST( !parse->data_sz );
 }
 
+/* A version rooting moved to keep_map is still found by its offset. */
+
+static fd_accdb_shmem_t shmem[1];
+static uint             keep_map[ 1 ];
+
+static void
+test_kept( void ) {
+  env_reset();
+  uint ele = index_add( 7U, 3UL, pubkey_n( 1UL ), 5U, 1000UL, 0x1000UL );
+  acc_map[ 3UL ] = UINT_MAX;
+  keep_map[ 0 ]  = ele;
+  FD_TEST( lookup1( 3UL, 0x2000UL )==UINT_MAX ); /* superseded */
+  FD_TEST( lookup1( 3UL, 0x1000UL )==ele );
+  FD_TEST( lookup1( 3UL, 0x1000UL )==UINT_MAX ); /* only once */
+  keep_map[ 0 ] = UINT_MAX;
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -491,6 +508,11 @@ main( int     argc,
 
   FD_TEST( visited_set_footprint( MAX_ACCOUNTS )<=sizeof(visited_mem) );
   FD_TEST( visited_set_align()<=128UL );
+
+  shmem->keep_moving    = UINT_MAX;
+  shmem->keep_chain_cnt = 1UL;
+  shmem->keep_map_off   = (ulong)keep_map-(ulong)shmem;
+  keep_map[ 0 ]         = UINT_MAX;
 
   static ulong epoch      = 42UL;
   static ulong epoch_slot = ULONG_MAX;
@@ -503,6 +525,7 @@ main( int     argc,
     .chain_mask      = (uint)( CHAIN_CNT-1UL ),
     .epoch_slot      = &epoch_slot,
     .epoch           = &epoch,
+    .shmem           = shmem,
     .root_generation = ROOT_GEN
   };
 
@@ -513,6 +536,7 @@ main( int     argc,
   test_generation_above_root();
   test_tombstone();
   test_empty_chain();
+  test_kept();
   test_visited_dedup();
   test_full_batch();
   test_keep_derives_chain();

@@ -945,8 +945,19 @@ static int
 snapmk_fail_result( fd_backup_err_t err ) {
   if( err==FD_BACKUP_ERR_TOO_MANY_ACCOUNTS )     return FD_EVENT_SNAPSHOT_CREATED_RESULT_TOO_MANY_INCREMENTAL_ACCOUNTS;
   if( err==FD_BACKUP_ERR_CANCELLED )             return FD_EVENT_SNAPSHOT_CREATED_RESULT_CANCELLED;
+  if( err==FD_BACKUP_ERR_NO_ACCOUNT_SPACE )      return FD_EVENT_SNAPSHOT_CREATED_RESULT_CANCELLED;
   if( err==FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE ) return FD_EVENT_SNAPSHOT_CREATED_RESULT_NOT_ENOUGH_DISK_SPACE;
   return FD_EVENT_SNAPSHOT_CREATED_RESULT_WRITE_FAILED;
+}
+
+/* accdb_nearly_full returns 1 if the accdb index is running out of
+   entries.  Unrooted account versions and those kept for a snapshot
+   share it, so give up the snapshot rather than the validator. */
+
+static int
+accdb_nearly_full( fd_snapmk_t const * ctx ) {
+  fd_accdb_shmem_t const * accdb = ctx->accdb_shmem;
+  return accdb->max_accounts-FD_VOLATILE_CONST( accdb->shmetrics->accounts_total )<accdb->max_accounts/100UL;
 }
 
 /* snapshot_sync_transition requests accdb to advance the snapshot sync
@@ -1042,7 +1053,7 @@ broadcast( fd_snapmk_t *       ctx,
       frag->slot     = ctx->bank->slot;
       frag->slot_lo  = ctx->incremental ? ctx->base_slot+1UL : 0UL;
       frag->snap_idx = ctx->snap_idx;
-      frag->fork_id  = ctx->bank->accdb_fork_id.val;
+      frag->snap_gen = ctx->acc_cache->idx.root_generation;
       ctx->zp_ready &= ~bit;
     } else {
       ctx->zp_ack_pending |= bit;
@@ -1530,6 +1541,10 @@ after_credit( fd_snapmk_t *       ctx,
               fd_stem_context_t * stem,
               int *               poll_in,
               int *               charge_busy ) {
+  if( FD_UNLIKELY( ctx->snap_idx!=UINT_MAX && !ctx->error && ctx->state!=SNAPMK_STATE_DONE && accdb_nearly_full( ctx ) ) ) {
+    FD_LOG_WARNING(( "dropping snapshot at slot %lu, accounts database is almost out of space (increase [accounts.max_accounts])", ctx->bank->f.slot ));
+    ctx->error = FD_BACKUP_ERR_CANCELLED;
+  }
   if( FD_UNLIKELY( ctx->error && ctx->state!=SNAPMK_STATE_FAIL ) ) {
     if( !stem->cr_avail[ ctx->out.out_idx ] ) return;
     snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_CTRL_ERROR );
@@ -1622,7 +1637,7 @@ after_credit( fd_snapmk_t *       ctx,
     break;
   case SNAPMK_STATE_DONE: {
     /* snapshot file complete; now broadcast "done" signal to all worker
-       tiles, and notify accdb/replay to resume */
+       tiles, and have accdb free what it kept */
     if( broadcast( ctx, stem, FD_BACKUP_ORIG_DONE, charge_busy ) ) {
       snapshot_sync_transition( ctx, FD_ACCDB_SNAPSHOT_SYNC_RUNNING, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
       fd_snapmk_msg_created_t * msg = &snapmk_msg_alloc( ctx )->created;
@@ -1693,6 +1708,7 @@ after_credit( fd_snapmk_t *       ctx,
       if( err==FD_BACKUP_ERR_SHORT_WRITE )           reason = "short write";
       if( err==FD_BACKUP_ERR_MISSING_BASE )          reason = "missing full snapshot";
       if( err==FD_BACKUP_ERR_NO_USABLE_FILE )        reason = "no usable snapshot file";
+      if( err==FD_BACKUP_ERR_NO_ACCOUNT_SPACE )      reason = "accounts database is almost out of space (increase [accounts.max_accounts])";
       FD_LOG_WARNING(( "dropped %s snapshot at slot %lu, %s: %s",
                        ctx->incremental ? "incremental" : "full", ctx->bank->slot, ctx->snap_dir, reason ));
     }
@@ -1916,6 +1932,8 @@ snap_start( fd_snapmk_t *                  ctx,
              "snapshot-%lu-%s.tar.zst", ctx->bank->slot, encoded_hash ) );
   }
 
+  if( FD_UNLIKELY( !ctx->error && accdb_nearly_full( ctx ) ) ) ctx->error = FD_BACKUP_ERR_NO_ACCOUNT_SPACE;
+
   uint snap_idx = ctx->error ? UINT_MAX : snap_pool_select( ctx );
   if( FD_UNLIKELY( snap_idx==UINT_MAX ) ) {
     if( !ctx->error ) ctx->error = FD_BACKUP_ERR_NO_USABLE_FILE;
@@ -1923,7 +1941,8 @@ snap_start( fd_snapmk_t *                  ctx,
     return -1;
   }
 
-  /* wait for accdb to disable compaction */
+  /* wait for accdb to disable compaction and keep the accounts of the
+     current root */
   ulong sync_req = incremental ? FD_ACCDB_SNAPSHOT_SYNC_START_INCR
                                : FD_ACCDB_SNAPSHOT_SYNC_START_FULL;
   ulong sync_ack = snapshot_sync_request( ctx, FD_ACCDB_SNAPSHOT_SYNC_IDLE, sync_req );

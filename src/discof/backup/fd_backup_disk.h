@@ -140,6 +140,14 @@ fd_snapmk_accparse_lookup( fd_snapmk_accparse_t * parse,
     }
   } while( any );
 
+  /* Not in acc_map: a kept version, or superseded */
+  for( ulong i=0UL; i<cnt; i++ ) {
+    if( acc_idx[ i ]!=UINT_MAX ) continue;
+    for( uint ele=fd_accdb_keep_head( idx->shmem, chain_idx[ i ] ); ele!=UINT_MAX; ele=FD_VOLATILE_CONST( acc_pool[ ele ].map.next ) ) {
+      if( ( FD_VOLATILE_CONST( acc_pool[ ele ].offset_fork ) & FD_ACCDB_OFF_MASK )==file_off[ i ] ) { acc_idx[ i ] = ele; break; }
+    }
+  }
+
   FD_COMPILER_MFENCE();
   FD_VOLATILE( *idx->epoch_slot ) = ULONG_MAX;
 

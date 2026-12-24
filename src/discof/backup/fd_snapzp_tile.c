@@ -47,7 +47,7 @@ struct fd_snapzp {
 
   fd_backup_overrun_t * overrun;
   fd_accdb_t *       accdb;
-  fd_accdb_fork_id_t fork_id;
+  uint               snap_gen;
 
   /* compression buffer */
   ZSTD_CCtx *   zst;
@@ -316,7 +316,7 @@ msg_start( fd_snapzp_t *                 ctx,
   FD_CHECK_CRIT( frag->snap_idx < ctx->snap_fd_cnt, "invalid snapshot pool slot" );
   ctx->snap_fd       = FD_SNAP_DIO_FD( frag->snap_idx );
   ctx->snap_idx      = frag->snap_idx;
-  ctx->fork_id       = (fd_accdb_fork_id_t){ .val = frag->fork_id };
+  ctx->snap_gen      = frag->snap_gen;
   ctx->snapshot_slot = frag->slot;
   ctx->slot_lo       = frag->slot_lo;
 
@@ -650,9 +650,9 @@ msg_acc_delta( fd_snapzp_t *                 ctx,
     ulong lamports   = 0UL;
     ulong data_len   = 0UL;
     int   executable = 0;
-    int source = fd_accdb_read_one_nocache( ctx->accdb, ctx->fork_id, batch->pubkey[ i ].uc,
-                                            &lamports, &executable, hdr->owner.uc,
-                                            ctx->raw + start + sizeof(snap_acc_hdr_t), &data_len );
+    int source = fd_accdb_read_one_snap( ctx->accdb, ctx->snap_gen, batch->pubkey[ i ].uc,
+                                         &lamports, &executable, hdr->owner.uc,
+                                         ctx->raw + start + sizeof(snap_acc_hdr_t), &data_len );
     FD_CHECK_CRIT( data_len<=FD_RUNTIME_ACC_SZ_MAX, "accdb returned oversized account" );
     hdr->lamports   = lamports;
     hdr->executable = (uchar)!!executable;
@@ -673,8 +673,8 @@ msg_acc_delta( fd_snapzp_t *                 ctx,
 
 /* accmeta_disk validates that an index entry (at acc_idx with given
    pubkey) is an on-disk rooted account.
-   (Safe while compaction and rooting are disabled, as on-disk rooted
-   accounts are pinned in the index and on-disk under these conditions.
+   (Safe while a snapshot is produced, as accdb keeps its accounts in
+   the index and on disk.)
 
    Returns a pointer to the index entry if a matching record is found,
    NULL otherwise.  (Never returns NULL under correct usage.) */
