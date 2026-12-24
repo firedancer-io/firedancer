@@ -136,11 +136,11 @@ telemetry = true
     authorized_voter_paths = []
 
     # Absolute directory path for storing snapshots.  If no path is
-    # provided, it defaults to the `snapshot` subdirectory of the
+    # provided, it defaults to the `snapshots` subdirectory of the
     # base directory above.
     #
     # Snapshots are stored in a specially named format so that their
-    # contents can be determined from the filename along.  This looks
+    # contents can be determined from the filename alone.  This looks
     # like:
     #
     #  - snapshot-368327930-E5ZsnTCNX7WToyrP4ZQYJj7pPii6Ssa7UnNcV7HZ3iAf.tar.zst
@@ -450,6 +450,10 @@ telemetry = true
     # snapshot.  Note that during wait for supermajority this option
     # may be overridden: if a full snapshot falls short of the WFS
     # slot, the validator may attempt to load an incremental.
+    #
+    # This setting only affects snapshot loading.  To stop creating
+    # incremental snapshots, set incremental_snapshot_interval_blocks
+    # to 0.
     incremental_snapshots = true
 
     # Whether to allow downloading a new genesis file from a peer when
@@ -512,6 +516,9 @@ telemetry = true
     # incremental snapshot peers.
     wait_for_peers_timeout_seconds = 30
 
+    # These intervals apply when [layout.enable_snapshot_production]
+    # is true.
+    #
     # Target interval in blocks between full snapshot creations.
     # 0 disables full snapshot production.  Snapshots may be skipped
     # if production cannot keep up with the schedule.
@@ -628,10 +635,10 @@ telemetry = true
     # Configures the embedded HTTP file server used to serve snapshots
     # to other nodes.
     [snapshots.server]
-        # True if the snapshot server should be enabled.
-        # The snapshot server requires at least Linux 6.5.
-        # Other validators are told over gossip that they can download
-        # snapshots from this node.
+        # True if the snapshot server should be enabled.  Requires
+        # [layout].enable_snapshot_production = true and Linux 6.5+.
+        # Advertised on gossip only when RPC is enabled and both servers
+        # accept non-loopback IPv4 connections.
         enabled = false
 
         # The IP address to listen on.  By default, this is the same as
@@ -1170,9 +1177,9 @@ telemetry = true
     # NVMe, but may occur if using a RAM disk.
     snapin_tile_count = 5
 
-    # How many snapshot compressor tiles to run.  These tiles do not
-    # consume CPU when idle.  If set to 0, snapshot creation and all
-    # associated tiles are disabled.
+    # How many snapshot compressor tiles to run.  Must be at least 1.
+    # To disable snapshot production, set enable_snapshot_production
+    # to false instead.
     snapzp_tile_count = 6
 
     # How many snapshot server tiles to run.  These tiles do not consume
