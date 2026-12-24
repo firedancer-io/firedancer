@@ -1813,7 +1813,9 @@ static ulong links[ 2UL*4096UL*8UL*FD_METRICS_ALL_LINK_IN_TOTAL ];
 
 static void
 run( config_t const * config,
-     int              drain_output_fd ) {
+     int              drain_output_fd,
+     int              pidfd,
+     pid_t            target_pid ) {
   (void)config;
   (void)drain_output_fd;
 
@@ -1853,17 +1855,23 @@ run( config_t const * config,
   ulong backt_idx = fd_topo_find_tile( &config->topo, "backt", 0UL );
   volatile ulong const * backt_metrics = backt_idx==ULONG_MAX || drain_output_fd<0 ? NULL : fd_metrics_tile( config->topo.tiles[ backt_idx ].metrics );
 
+  int watch_fd = drain_output_fd>=0 ? drain_output_fd : pidfd;
   long next = fd_log_wallclock()+(long)1e7;
   for(;;) {
     int done = backt_metrics && backt_metrics[ FD_METRICS_GAUGE_TILE_STATE_OFF ]==2UL;
     long timeout_ns = done ? 0L : next-fd_log_wallclock();
-    if( FD_LIKELY( timeout_ns>0L ) ) {
+    if( FD_LIKELY( timeout_ns>0L || pidfd>=0 ) ) {
       fd_set rfds;
       FD_ZERO( &rfds );
-      if( FD_LIKELY( drain_output_fd>=0 ) ) FD_SET( drain_output_fd, &rfds );
-      struct timeval tv = { .tv_sec = timeout_ns/(long)1e9, .tv_usec = (timeout_ns%(long)1e9)/1000L+1L };
-      if( FD_UNLIKELY( -1==select( drain_output_fd>=0 ? drain_output_fd+1 : 0, drain_output_fd>=0 ? &rfds : NULL, NULL, NULL, &tv ) && errno!=EINTR ) )
+      FD_SET( watch_fd, &rfds );
+      struct timeval tv = timeout_ns>0L ? (struct timeval){ .tv_sec = timeout_ns/(long)1e9, .tv_usec = (timeout_ns%(long)1e9)/1000L+1L } : (struct timeval){ 0 };
+      int ret = select( watch_fd+1, &rfds, NULL, NULL, &tv );
+      if( FD_UNLIKELY( -1==ret && errno!=EINTR ) )
         FD_LOG_ERR(( "select() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+      if( FD_UNLIKELY( pidfd>=0 && ret>0 ) ) {
+        FD_LOG_NOTICE(( "validator (pid %d) exited", target_pid ));
+        fd_sys_util_exit_group( 0 );
+      }
     }
     if( FD_UNLIKELY( drain_output_fd>=0 ) ) {
       if( FD_UNLIKELY( drain( drain_output_fd ) ) ) {
@@ -2007,8 +2015,16 @@ watch_cmd_fn( args_t *   args,
               config_t * config ) {
   /* Development commands spawn watch internally with the validator's
      own config, only discover when invoked standalone. */
-  if( FD_LIKELY( args->watch.drain_output_fd==-1 ) ) fd_bootinfo_adopt( config );
+  int   pidfd      = -1;
+  pid_t target_pid = 0;
+  if( FD_LIKELY( args->watch.drain_output_fd==-1 ) ) {
+    target_pid = fd_bootinfo_adopt( config, &pidfd );
+    if( FD_UNLIKELY( pidfd<0 ) )
+      FD_LOG_ERR(( "validator is no longer running" ));
+    FD_TEST( pidfd<FD_SETSIZE );
+  }
 
+  int watch_fd = args->watch.drain_output_fd!=-1 ? args->watch.drain_output_fd : pidfd;
   int allow_fds[ 5 ];
   ulong allow_fds_cnt = 0;
   allow_fds[ allow_fds_cnt++ ] = 0; /* stdin */
@@ -2016,15 +2032,13 @@ watch_cmd_fn( args_t *   args,
   allow_fds[ allow_fds_cnt++ ] = 2; /* stderr */
   if( FD_LIKELY( fd_log_private_logfile_fd()!=-1 ) )
     allow_fds[ allow_fds_cnt++ ] = fd_log_private_logfile_fd(); /* logfile */
-  if( FD_UNLIKELY( args->watch.drain_output_fd!=-1 ) )
-    allow_fds[ allow_fds_cnt++ ] = args->watch.drain_output_fd; /* maybe we are interposing firedancer log output with the monitor */
+  allow_fds[ allow_fds_cnt++ ] = watch_fd; /* log pipe or validator pidfd */
 
   if( FD_LIKELY( args->watch.drain_output_fd==-1 ) ) fd_bootinfo_check_layout( config );
   fd_topo_join_workspaces( &config->topo, FD_SHMEM_JOIN_MODE_READ_ONLY, FD_TOPO_CORE_DUMP_LEVEL_DISABLED );
 
   struct sock_filter seccomp_filter[ 128UL ];
-  uint drain_output_fd = args->watch.drain_output_fd >= 0 ? (uint)args->watch.drain_output_fd : (uint)-1;
-  populate_sock_filter_policy_watch( 128UL, seccomp_filter, (uint)fd_log_private_logfile_fd(), drain_output_fd );
+  populate_sock_filter_policy_watch( 128UL, seccomp_filter, (uint)fd_log_private_logfile_fd(), (uint)watch_fd );
 
   if( FD_LIKELY( config->development.sandbox ) ) {
     fd_sandbox_enter( config->uid,
@@ -2049,7 +2063,7 @@ watch_cmd_fn( args_t *   args,
   fd_topo_fill( &config->topo );
 
   watch_full = args->watch.full;
-  run( config, args->watch.drain_output_fd );
+  run( config, args->watch.drain_output_fd, pidfd, target_pid );
 }
 
 static void

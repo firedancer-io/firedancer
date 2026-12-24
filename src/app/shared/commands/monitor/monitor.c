@@ -526,7 +526,7 @@ reconstruct_topo( config_t *   config,
 void
 monitor_cmd_fn( args_t *   args,
                 config_t * config ) {
-  if( FD_LIKELY( args->monitor.drain_output_fd==-1 ) ) fd_bootinfo_adopt( config );
+  if( FD_LIKELY( args->monitor.drain_output_fd==-1 ) ) fd_bootinfo_adopt( config, NULL );
   reconstruct_topo( config, args->monitor.topo );
 
   if( FD_UNLIKELY( args->monitor.with_bench ) ) {

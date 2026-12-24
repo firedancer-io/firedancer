@@ -45,7 +45,7 @@ reconstruct_topo( config_t *   config,
 static void
 metrics_cmd_fn( args_t *   args,
                 config_t * config ) {
-  fd_bootinfo_adopt( config );
+  fd_bootinfo_adopt( config, NULL );
   reconstruct_topo( config, args->metrics.topo );
 
   fd_http_server_params_t params = {
