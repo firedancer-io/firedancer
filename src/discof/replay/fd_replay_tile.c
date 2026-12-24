@@ -3507,7 +3507,7 @@ can_process_rotor_fec( fd_replay_tile_t       * ctx,
     int is_new_block = fec->fec_set_idx==fec->update_parent_fec_idx;
     if( FD_UNLIKELY( is_new_block ) ) {
       ctx->metrics.banks_full++;
-      if( FD_UNLIKELY( fd_sched_is_drained( ctx->sched ) && !ctx->snapmk.active ) ) *evict_banks_out = 1; /* see can_process_rotor_fec */
+      if( FD_UNLIKELY( fd_sched_is_drained( ctx->sched ) && !ctx->snapmk.bank_held && !ctx->snapmk.scheduled_held ) ) *evict_banks_out = 1; /* see can_process_rotor_fec */
       return PROCESS_FEC_WAIT;
     }
   }
@@ -3621,10 +3621,11 @@ static int
 try_advance_published_root( fd_replay_tile_t *  ctx,
                             fd_stem_context_t * stem ) {
 
+  ctx->snapmk.scheduled_held = 0;
   if( FD_LIKELY( ctx->published_root_slot==ctx->consensus_root_slot ) ) return 0;
 
-  /* accdb does not root while producing a snapshot. */
-  if( FD_UNLIKELY( ctx->snapmk.active ) ) return 0;
+  /* The snapshot bank must stay the root while snapmk reads it. */
+  if( FD_UNLIKELY( ctx->snapmk.bank_held ) ) return 0;
 
   /* If the new root is not available because the bank is/has been
      evicted, we can't advance the root.  Try again later. */
@@ -3653,6 +3654,12 @@ try_advance_published_root( fd_replay_tile_t *  ctx,
 
   fd_bank_t * bank = fd_banks_bank_query( ctx->banks, advanceable_root_idx );
   FD_TEST( bank );
+
+  /* Do not root past a scheduled snapshot while another is running. */
+  if( FD_UNLIKELY( ctx->snapmk.active && bank->f.slot>=ctx->snapmk.scheduled_at_slot ) ) {
+    ctx->snapmk.scheduled_held = 1;
+    return 0;
+  }
 
   if( FD_UNLIKELY( advanceable_root_idx>=ctx->block_id_len ) ) {
     FD_LOG_CRIT(( "invariant violation: advanceable root ele out of bounds [0, %lu) index %lu", ctx->block_id_len, advanceable_root_idx ));
@@ -3705,6 +3712,17 @@ try_advance_published_root( fd_replay_tile_t *  ctx,
                                         bank->f.block_height,
                                         consensus_root_block_height,
                                         &snap_incremental );
+
+  /* With the accounts index almost full, snapmk would drop the snapshot.
+     A periodic one stays due until there is space.  One scheduled at a
+     slot must be of this root, so let it fail. */
+  if( FD_UNLIKELY( snap_due && advanceable_root_slot<ctx->snapmk.scheduled_at_slot ) ) {
+    snap_due = !fd_accdb_shmem_nearly_full( ctx->accdb_shmem );
+    if( FD_UNLIKELY( !snap_due && !ctx->snapmk.space_low ) ) {
+      FD_LOG_WARNING(( "no snapshots until the accounts database has more space (increase [accounts.max_accounts])" ));
+    }
+    ctx->snapmk.space_low = !snap_due;
+  }
 
   ctx->published_root_slot     = advanceable_root_slot;
   ctx->published_root_bank_idx = advanceable_root_idx;
@@ -4404,8 +4422,9 @@ snapmk_done( fd_replay_tile_t *  ctx,
   /* A completed full snapshot becomes the base of later incrementals.
      A full skipped before accdb resets its delta keeps the old base. */
   if( FD_LIKELY( !ctx->snapmk.incremental ) ) {
-    if( FD_LIKELY( success ) )                                ctx->snapmk.base_slot = slot;
-    else if( FD_LIKELY( err!=FD_BACKUP_ERR_NO_USABLE_FILE ) ) ctx->snapmk.base_slot = ULONG_MAX;
+    if( FD_LIKELY( success ) )                                  ctx->snapmk.base_slot = slot;
+    else if( FD_LIKELY( err!=FD_BACKUP_ERR_NO_USABLE_FILE &&
+                        err!=FD_BACKUP_ERR_NO_ACCOUNT_SPACE ) ) ctx->snapmk.base_slot = ULONG_MAX;
   }
 
   if( FD_LIKELY( success ) ) {
@@ -5079,6 +5098,7 @@ unprivileged_init( fd_topo_t const *      topo,
   fd_accdb_shmem_t * accdb_shmem = fd_accdb_shmem_join( _accdb_shmem );
   FD_TEST( accdb_shmem );
   fd_sleep_t * accdb_sleep = topo->sleep_obj_id!=ULONG_MAX ? fd_sleep_join( fd_topo_obj_laddr( topo, topo->sleep_obj_id ) ) : NULL;
+  ctx->accdb_shmem = accdb_shmem;
   ctx->accdb = fd_accdb_join( fd_accdb_new( _accdb, accdb_shmem, FD_ACCDB_FD_RW, 0UL, NULL, accdb_sleep, fd_topo_find_tile( topo, "accdb", 0UL ), 0 ) );
   FD_TEST( ctx->accdb );
 
@@ -5164,6 +5184,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->supports_leader       = fd_topo_find_tile( topo, "pack", 0UL )!=ULONG_MAX;
   ctx->snapmk.active                        = 0;
   ctx->snapmk.bank_held                     = 0;
+  ctx->snapmk.space_low                     = 0;
   ctx->snapmk.supported                     = fd_topo_find_tile( topo, "snapmk", 0UL )!=ULONG_MAX;
   ctx->snapmk.scheduled_at_slot             = ULONG_MAX;
   ctx->snapmk.full_interval_blocks          = tile->replay.full_snapshot_interval_blocks;

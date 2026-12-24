@@ -246,6 +246,7 @@ struct fd_replay_tile {
   fd_progcache_join_t progcache[1];
 
   fd_accdb_t *    accdb;
+  fd_accdb_shmem_t const * accdb_shmem;
   fd_txncache_t * txncache;
   fd_store_t *    store;
   fd_store_map_t  map_join[1];
@@ -664,6 +665,8 @@ struct fd_replay_tile {
     uint  active:1;
     uint  incremental:1;
     uint  bank_held:1; /* snapmk still reads bank_idx */
+    uint  scheduled_held:1; /* rooting waits at scheduled_at_slot */
+    uint  space_low:1; /* a due snapshot waits for account space */
     ulong bank_idx;
     ulong scheduled_at_slot;
     ulong full_interval_blocks;

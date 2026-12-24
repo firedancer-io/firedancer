@@ -63,6 +63,9 @@ test_seek( int     fd,
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
+
+static fd_accdb_shmem_t test_accdb_shmem[1] = {{ .max_accounts = 1000UL }};
 
 /* The last snaprd buffer stays live until the compressor flushes and
    returns its data credits.  No further disk pass is needed to free it. */
@@ -85,6 +88,7 @@ check_disk_flush( void ) {
   ctx->zp_cnt = 1UL;
   ctx->zp_ready = 1UL;
   ctx->in_kind[0] = IN_KIND_SNAPZP;
+  ctx->accdb_shmem = test_accdb_shmem;
   ctx->state = SNAPMK_STATE_ACCDB_DISK;
   ctx->accparse->input_active = 1;
   int busy = 0, poll = 1;
@@ -149,6 +153,27 @@ mock_accdb( void * arg ) {
   return NULL;
 }
 
+/* lock_holder starts a process that keeps a read lock on fd until *quit
+   is closed.  Returns its pid. */
+static int
+lock_holder( int   fd,
+             int * quit ) {
+  int ready[2], stop[2];
+  FD_TEST( !pipe( ready ) && !pipe( stop ) );
+  int pid = fork();
+  FD_TEST( pid>=0 );
+  char c = 0;
+  if( !pid ) {
+    struct flock lock = { .l_type = F_RDLCK, .l_whence = SEEK_SET };
+    close( stop[1] );
+    _exit( fcntl( fd, F_SETLK, &lock ) || write( ready[1], &c, 1UL )!=1L || read( stop[0], &c, 1UL ) );
+  }
+  FD_TEST( read( ready[0], &c, 1UL )==1L );
+  FD_TEST( !close( ready[0] ) && !close( ready[1] ) && !close( stop[0] ) );
+  *quit = stop[1];
+  return pid;
+}
+
 /* A failed recycle must stop before truncation.  A failed truncate
    must stop before the initial seek. */
 static void
@@ -177,6 +202,7 @@ check_start_error( fd_snapmk_t * ctx,
   ctx->accdb_root_fork     = &test_bank->accdb_fork_id;
   ctx->accdb_shfork        = fork;
   ctx->accdb_snapshot_sync = &sync;
+  ctx->accdb_shmem         = test_accdb_shmem;
   pthread_t thread;
   FD_TEST( !pthread_create( &thread, NULL, mock_accdb, ctx ) );
 
@@ -214,6 +240,29 @@ check_start_error( fd_snapmk_t * ctx,
   char data[5];
   FD_TEST( pread( fd, data, sizeof(data), 0L )==5L && !memcmp( data, "retry", 5UL ) );
 
+  /* A file another program keeps locked is not reused.  The snapshot is
+     dropped before accdb starts, and the file reported again. */
+  if( !link_on_start ) {
+    char partial[ FD_SNAP_NAME_MAX ];
+    fd_snap_pool_partial_name( partial, 0U );
+    FD_TEST( !unlinkat( ctx->snap_dir_fd, partial, 0 ) );
+    int   quit;
+    int   pid  = lock_holder( fd, &quit );
+    ulong seq0 = seq;
+    FD_TEST( snap_start( ctx, stem, &start )==-1 && ctx->error==FD_BACKUP_ERR_NO_USABLE_FILE );
+    FD_TEST( ctx->snap_idx==UINT_MAX && sync==FD_ACCDB_SNAPSHOT_SYNC_IDLE );
+    FD_TEST( seq==seq0+2UL && meta[ seq0 ].sig==FD_SNAPMK_MSG_DELETED && meta[ seq0+1UL ].sig==FD_SNAPMK_MSG_FOUND );
+    int status;
+    FD_TEST( !close( quit ) && waitpid( pid, &status, 0 )==pid && !status );
+    FD_TEST( snap_pool_lock( ctx, stem, 0U ) ); /* free again */
+    snap_pool_unlock( ctx, 0U );
+    ctx->state = SNAPMK_STATE_IDLE;
+    ctx->error = FD_BACKUP_SUCCESS;
+    seq        = seq0;
+    int other  = openat( ctx->snap_dir_fd, partial, O_CREAT|O_EXCL|O_RDWR, 0600 );
+    FD_TEST( other>=0 && !close( other ) );
+  }
+
   /* The manifest's full was absent at startup.  Only full 43 is in the pool. */
   start.base_slot = 42UL;
   FD_TEST( snap_start( ctx, stem, &start )==-1 && ctx->state==SNAPMK_STATE_FAIL );
@@ -231,6 +280,15 @@ check_start_error( fd_snapmk_t * ctx,
   failed = fd_chunk_to_laddr_const( out, meta[4].chunk );
   FD_TEST( failed->err==FD_BACKUP_ERR_NO_USABLE_FILE );
   FD_TEST( sync==FD_ACCDB_SNAPSHOT_SYNC_IDLE && !ctx->error );
+
+  /* With accdb nearly full, it touches neither the files nor accdb. */
+  static fd_accdb_shmem_t full_shmem[1] = {{ .max_accounts = 1000UL, .shmetrics = {{ .accounts_total = 990UL }} }};
+  ctx->accdb_shmem = full_shmem;
+  FD_TEST( snap_start( ctx, stem, &start )==-1 && ctx->error==FD_BACKUP_ERR_NO_ACCOUNT_SPACE );
+  FD_TEST( seq==5UL && sync==FD_ACCDB_SNAPSHOT_SYNC_IDLE && ctx->pool[0].full_slot==43UL );
+  after_credit( ctx, stem, &poll, &busy );
+  FD_TEST( seq==6UL && meta[5].sig==FD_SNAPMK_MSG_FAILED && !ctx->error );
+  ctx->accdb_shmem = test_accdb_shmem;
 }
 
 /* Let the first write succeed partially and the next fail with EFBIG. */
@@ -255,6 +313,7 @@ check_partial_write( fd_snapmk_t * ctx ) {
 static void
 check_pool_loss( void ) {
   static fd_snapmk_t ctx[1];
+  ctx->accdb_shmem = test_accdb_shmem;
   char dir[] = "/tmp/test_snapmk_tile.XXXXXX";
   FD_TEST( mkdtemp( dir ) );
   int dfd = open( dir, O_RDONLY|O_DIRECTORY );
@@ -612,9 +671,15 @@ check_cancel( int             incremental,
   check_credit( ctx, stem, &busy, &blocked );
   FD_TEST( !blocked );
 
-  /* An error must get through even when a work link has no credit. */
+  /* An error must get through even when a work link has no credit.
+     snapmk cancels by itself if accdb is almost full. */
+  static fd_accdb_shmem_t accdb_shmem[1];
+  accdb_shmem->max_accounts              = 1000UL;
+  accdb_shmem->shmetrics->accounts_total = 989UL;
+  ctx->accdb_shmem = accdb_shmem;
   ulong error = fd_frag_meta_ctl( FD_BACKUP_ORIG_ERROR, 0, 0, 0 );
-  FD_TEST( !returnable_frag( ctx, 1UL, 0UL, (ulong)err, 0UL, 0UL, error, 0UL, 0UL, stem ) );
+  if( err==FD_BACKUP_ERR_CANCELLED ) accdb_shmem->deferred_acc_cnt = 1UL; /* nearly full */
+  else FD_TEST( !returnable_frag( ctx, 1UL, 0UL, (ulong)err, 0UL, 0UL, error, 0UL, 0UL, stem ) );
   after_credit( ctx, stem, &poll, &busy );
   FD_TEST( seqs[2]==1UL && meta[2][0].sig==FD_SNAPMK_MSG_CTRL_ERROR );
   FD_TEST( !snapmk_write( ctx, "more", 4UL ) );

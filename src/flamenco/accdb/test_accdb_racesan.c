@@ -3451,12 +3451,12 @@ test_pd_parent_hold_vs_advance_root( void ) {
     fiber_done( &g_fiber[0] );
     fiber_done( &g_fiber[1] );
 
-    /* P is root; leave its version of D as the superseded rooted
-       version for the next iteration and collapse onto C. */
+    /* P is root; collapse onto C, whose version of D is the superseded
+       rooted version for the next iteration. */
+    seq_write( ctl, c, key_d, LAMP_B, owner );
     fd_accdb_advance_root( ctl, c );
     drain_background( ctl );
     root = c;
-    seq_write( ctl, root, key_d, LAMP_B, owner );
   }
 
   join_delete( ctl );
@@ -3924,6 +3924,84 @@ test_walk_vs_deferred_stack( void ) {
 
 struct test_case { char const * name; void (*fn)( void ); };
 
+/* test_snap_read_vs_keep: rooting moves the old versions of two accounts
+   on one chain from acc_map to keep_map while a snapshot reads them and
+   a live fork reads a third account further down the chain.  All must
+   be found. */
+
+static void
+fiber_snap_read_exec( void * _ctx ) {
+  fiber_t * f = _ctx;
+  ulong lamports, data_len; int executable; uchar owner[ 32UL ];
+  fd_accdb_read_one_snap( f->accdb, g_shmem->snap_gen, f->acquire.pubkey, &lamports, &executable, owner, NULL, &data_len );
+  FD_TEST( lamports==LAMP_A && owner[0]==TAG_A );
+}
+
+static fd_racesan_async_t *
+fiber_snap_read( fiber_t *     f,
+                 fd_accdb_t *  accdb,
+                 uchar const * pubkey ) {
+  f->accdb = accdb;
+  memcpy( f->acquire.pubkey, pubkey, 32UL );
+  fd_racesan_async_new( f->async, f->stack, FIBER_STACK_MAX, fiber_snap_read_exec, f );
+  return f->async;
+}
+
+static void
+test_snap_read_vs_keep( void ) {
+  test_shmem_new();
+  fd_accdb_t * ctl = join_new();
+  fd_accdb_t * jb  = join_new();
+  fd_accdb_t * jr0 = join_new();
+  fd_accdb_t * jr1 = join_new();
+  fd_accdb_t * jr2 = join_new();
+  uchar owner[ 32 ] = { TAG_A };
+
+  /* Three keys on one chain */
+  uchar K[ 3 ][ 32 ];
+  mk_key( 1UL, K[0] );
+  ulong mask = g_shmem->chain_cnt-1UL;
+  for( ulong i=2UL, k=1UL; k<3UL; i++ ) {
+    mk_key( i, K[k] );
+    k += ((fd_hash32( K[0], g_shmem->seed )^fd_hash32( K[k], g_shmem->seed ))&mask)==0UL;
+  }
+
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( ctl, SENTINEL );
+  seq_write( ctl, root, K[2], LAMP_A, owner );
+  for( ulong iter=0UL; iter<1024UL; iter++ ) {
+    fd_accdb_fork_id_t f = fd_accdb_attach_child( ctl, root );
+    for( ulong i=0UL; i<2UL; i++ ) seq_write( ctl, f, K[ i ], LAMP_A, owner );
+    fd_accdb_advance_root( ctl, f );
+    catch_up( jb );
+    fd_accdb_snapshot_sync_advance( &g_shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_START_FULL );
+    drain_background( jb );
+
+    root = fd_accdb_attach_child( ctl, f );
+    for( ulong i=0UL; i<2UL; i++ ) seq_write( ctl, root, K[ i ], (iter&1UL) ? LAMP_B : 0UL, owner );
+    fd_accdb_advance_root( ctl, root );
+
+    fd_racesan_weave_t w[1];
+    fd_racesan_weave_new( w );
+    fd_racesan_weave_add( w, fiber_background( &g_fiber[0], jb ) );
+    fd_racesan_weave_add( w, fiber_snap_read ( &g_fiber[1], jr0, K[0] ) );
+    fd_racesan_weave_add( w, fiber_snap_read ( &g_fiber[2], jr1, K[1] ) );
+    fd_racesan_weave_add( w, fiber_acquire   ( &g_fiber[3], jr2, root, K[2] ) );
+    g_fiber[3].acquire.expect_lamports = LAMP_A;
+    fd_racesan_weave_exec_rand( w, fd_ulong_hash( iter ^ g_seed_base ), STEP_MAX );
+    FD_TEST( !w->rem_cnt );
+    fd_racesan_weave_delete( w );
+    for( ulong k=0UL; k<4UL; k++ ) fiber_done( &g_fiber[ k ] );
+    catch_up( jb );
+    FD_TEST( g_shmem->keep_cnt==2UL );
+
+    fd_accdb_snapshot_sync_advance( &g_shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_DONE );
+    while( fd_accdb_snapshot_sync_state( &g_shmem->snapshot_sync )!=FD_ACCDB_SNAPSHOT_SYNC_IDLE ) drain_background( jb );
+  }
+
+  join_delete( ctl ); join_delete( jb ); join_delete( jr0 ); join_delete( jr1 ); join_delete( jr2 );
+  test_shmem_delete();
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -3970,6 +4048,7 @@ main( int     argc,
     TEST( test_alloc_reclaim_vs_reader ),
     TEST( test_preevict_batch ),
     TEST( test_reclaim_vs_snapshot_capture ),
+    TEST( test_snap_read_vs_keep ),
     TEST( test_tombstone_orphan_ebr_poison ),
     TEST( test_probe_vs_pd_commit ),
     TEST( test_pd_parent_read_vs_child_write ),

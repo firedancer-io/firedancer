@@ -217,11 +217,11 @@ struct __attribute__((aligned(64))) fd_accdb_accmeta {
   fd_accdb_cache_key_t key;
 
   /* map.next links the accmeta into exactly one list at a time: its
-     acc_map hash chain while linked, the deferred free stack after
-     acc_unlink (FD_ACCDB_SIZE_UNLINKED_BIT set first), and the acc_pool
-     free list once released (acc_pool's POOL_NEXT).  Chain walkers load
-     map.next, then check the unlinked bit (fd_accdb_acc_unlinked), then
-     follow map.next. */
+     acc_map hash chain while linked, a keep_map chain or the deferred
+     free stack after that (FD_ACCDB_SIZE_UNLINKED_BIT set first), and
+     the acc_pool free list once released (acc_pool's POOL_NEXT).  Chain
+     walkers load map.next, then check the unlinked bit
+     (fd_accdb_acc_unlinked), then follow map.next. */
   struct {
     uint next;
   } map;
@@ -281,10 +281,11 @@ FD_STATIC_ASSERT( offsetof(fd_accdb_accmeta_t, data)==offsetof(fd_accdb_accmeta_
 #define FD_ACCDB_OFF_CLEAN(o)  ( !( (o) & FD_ACCDB_OFF_DIRTY_BIT ) )
 
 /* The in-memory executable_size field in fd_accdb_accmeta_t packs
-   five things into 32 bits:
+   six things into 32 bits:
 
      bit  31     executable flag                       (FD_ACCDB_SIZE_EXEC_BIT)
      bit  30     cache_valid flag, in-memory only      (FD_ACCDB_SIZE_CACHE_VALID_BIT)
+     bit  29     kept in keep_map, in-memory only      (FD_ACCDB_SIZE_KEPT_BIT)
      bit  28     pd_write flag,    in-memory only      (FD_ACCDB_SIZE_PD_WRITE_BIT)
      bit  27     unlinked flag,    in-memory only      (FD_ACCDB_SIZE_UNLINKED_BIT)
      bits 26..0  data length in bytes                  (FD_ACCDB_SIZE_MASK)
@@ -320,6 +321,7 @@ FD_STATIC_ASSERT( offsetof(fd_accdb_accmeta_t, data)==offsetof(fd_accdb_accmeta_
 
 #define FD_ACCDB_SIZE_EXEC_BIT        (1U<<31)
 #define FD_ACCDB_SIZE_CACHE_VALID_BIT (1U<<30)
+#define FD_ACCDB_SIZE_KEPT_BIT        (1U<<29)
 #define FD_ACCDB_SIZE_PD_WRITE_BIT    (1U<<28)
 #define FD_ACCDB_SIZE_UNLINKED_BIT    (1U<<27)
 #define FD_ACCDB_SIZE_MASK            ((1U<<27)-1U)
@@ -329,6 +331,7 @@ FD_STATIC_ASSERT( offsetof(fd_accdb_accmeta_t, data)==offsetof(fd_accdb_accmeta_
 #define FD_ACCDB_SIZE_CACHE_VALID(p)  (!!((p) & FD_ACCDB_SIZE_CACHE_VALID_BIT))
 #define FD_ACCDB_SIZE_PD_WRITE(p)     (!!((p) & FD_ACCDB_SIZE_PD_WRITE_BIT))
 #define FD_ACCDB_SIZE_UNLINKED(p)     (!!((p) & FD_ACCDB_SIZE_UNLINKED_BIT))
+#define FD_ACCDB_SIZE_KEPT(p)         (!!((p) & FD_ACCDB_SIZE_KEPT_BIT))
 
 FD_STATIC_ASSERT( (10UL<<20) < (1UL<<27), unlinked_bit_collides_with_len );
 
@@ -466,7 +469,9 @@ fd_accdb_line_read_unheld( fd_accdb_cache_line_t const * line,
   fd_racesan_hook( "accdb_nocache:post_copy" );
 
   FD_COMPILER_MFENCE();                      /* the copy before the rechecks */
-  if( FD_UNLIKELY( FD_VOLATILE_CONST( *data_word )!=d ) ) return 0;
+  /* Moving the account to keep_map does not unbind it */
+  ulong moved = FD_ACCDB_DATA( 0U, FD_ACCDB_SIZE_KEPT_BIT|FD_ACCDB_SIZE_UNLINKED_BIT );
+  if( FD_UNLIKELY( ( FD_VOLATILE_CONST( *data_word )^d )&~moved ) ) return 0;
   fd_racesan_hook( "accdb_nocache:mid_recheck" );
   FD_COMPILER_MFENCE();                      /* the word before seq */
   return FD_VOLATILE_CONST( line->seq )==s;
@@ -677,6 +682,21 @@ struct fd_accdb_shmem_private {
      Holds one of FD_ACCDB_SNAPSHOT_SYNC_* */
   ulong snapshot_sync __attribute__((aligned(64)));
 
+  /* Old account versions kept for the running snapshot (fd_accdb.c
+     "Snapshot keep").  Written by T2 only, off the line every write
+     reads.
+
+     snap_gen     generation of the snapshot's root, UINT_MAX if none
+     keep_moving  keep_map chain being moved to, UINT_MAX if none
+     keep_cnt     versions in keep_map
+     keep_sweep   next keep_map chain to free */
+  uint  snap_gen __attribute__((aligned(64)));
+  uint  keep_moving;
+  ulong keep_cnt;
+  ulong keep_sweep;
+  ulong keep_map_off;
+  ulong keep_chain_cnt; /* power of 2, <=chain_cnt */
+
   /* Each joiner epoch is padded to a full cache line to prevent
      false sharing between joiners writing to adjacent slots. */
   struct __attribute__((aligned(64))) { ulong val; } joiner_epochs[ FD_ACCDB_MAX_JOINERS ];
@@ -717,7 +737,8 @@ struct fd_accdb_shmem_private {
      set while T2 holds a batch of retired accounts / fork slots it
      will release to the pools once concurrent readers drain.  When
      done matches req and retiring is clear, T2 does not touch the
-     fork, acc or chunk pools until the next request. */
+     fork, acc or chunk pools until the next request, except to free
+     what a snapshot kept (fd_accdb.c "Snapshot keep"). */
 
   fd_accdb_req_t  req  __attribute__((aligned(64)));
   fd_accdb_done_t done __attribute__((aligned(64)));
@@ -733,6 +754,7 @@ struct fd_accdb_shmem_private {
 
   uint  deferred_acc_head;
   uint  deferred_acc_tail;
+  ulong deferred_acc_cnt; /* freed, but not back in acc_pool yet */
   ulong deferred_epoch; /* epoch tag of the retired batch (accs and fork slots) */
 
   /* T2-only chain (through pool.next) of fork pool slots retired with
@@ -771,6 +793,46 @@ struct fd_accdb_shmem_private {
 
   ulong magic; /* ==FD_ACCDB_SHMEM_MAGIC */
 };
+
+/* fd_accdb_shmem_acc_used returns the number of acc_pool entries in use.
+   Freed ones count until no reader can hold them.  An entry being freed
+   may count twice, but is never missed. */
+
+static inline ulong
+fd_accdb_shmem_acc_used( fd_accdb_shmem_t const * shmem ) {
+  ulong used = FD_VOLATILE_CONST( shmem->shmetrics->accounts_total );
+  FD_COMPILER_MFENCE();
+  return used + FD_VOLATILE_CONST( shmem->deferred_acc_cnt );
+}
+
+/* fd_accdb_shmem_acc_open_max bounds the entries that writes acquired
+   but not released yet can still take: a join has one bracket open. */
+
+static inline ulong
+fd_accdb_shmem_acc_open_max( fd_accdb_shmem_t const * shmem ) {
+  return shmem->joiner_cnt_max*( shmem->bundle_enabled ? FD_ACCDB_MAX_ACQUIRE_CNT : FD_ACCDB_MAX_TX_ACCOUNT_LOCKS );
+}
+
+static inline uint *
+fd_accdb_shmem_keep_map( fd_accdb_shmem_t const * shmem ) {
+  return (uint *)( (ulong)shmem + shmem->keep_map_off );
+}
+
+/* fd_accdb_keep_head returns the first accmeta of the keep_map chain for
+   an account hash (or its acc_map chain index).  Call after missing the
+   version in acc_map: if it is on its way over, waits until it is in. */
+
+static inline uint
+fd_accdb_keep_head( fd_accdb_shmem_t const * shmem,
+                    ulong                    hash ) {
+  ulong chain = hash & ( shmem->keep_chain_cnt-1UL );
+  while( FD_UNLIKELY( FD_VOLATILE_CONST( shmem->keep_moving )==(uint)chain ) ) {
+    fd_racesan_hook( "accdb_keep_head:spin" );
+    FD_SPIN_PAUSE();
+  }
+  FD_COMPILER_MFENCE();
+  return FD_VOLATILE_CONST( fd_accdb_shmem_keep_map( shmem )[ chain ] );
+}
 
 /* fd_accdb_shmem_cache_alloc_reset makes every cache line FREE and
    empty, with no hints, holds or idle reservation credits.

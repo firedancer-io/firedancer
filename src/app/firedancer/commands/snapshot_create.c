@@ -71,9 +71,9 @@ static void
 snapshot_create_args_help( fd_action_help_t * help ) {
   fd_action_help_arg( help, "--slot", "<slot>",
       "Schedule snapshot creation at a slot in the future rather than\n"
-      "creating one immediately.  Rooting stops at the first rooted slot at\n"
-      "or after <slot> and a snapshot of it is created (default 0, which\n"
-      "snapshots the current root immediately)" );
+      "creating one immediately.  The snapshot is of the first rooted slot\n"
+      "at or after <slot> (default 0, which snapshots the current root\n"
+      "immediately)" );
 }
 
 action_t fd_action_snapshot_create = {
