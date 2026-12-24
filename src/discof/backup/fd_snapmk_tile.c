@@ -1553,7 +1553,7 @@ after_credit( fd_snapmk_t *       ctx,
     break;
   case SNAPMK_STATE_MANIFEST:
     *charge_busy = 1;
-    if( FD_UNLIKELY( !snapmk_manifest_chunk( ctx ) ) ) {
+    if( FD_UNLIKELY( !snapmk_manifest_chunk( ctx ) && !ctx->error ) ) {
       snapmk_status_cache_prepare( ctx );
       ctx->state = SNAPMK_STATE_STATUS_CACHE;
     }

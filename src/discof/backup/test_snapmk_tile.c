@@ -701,14 +701,14 @@ check_status_cache_done( void ) {
     atomic_ulong file_off = 0UL;
     ctx->file_off_p  = &file_off;
     ctx->snap_fd     = memfd_create( "status_cache_done", 0U );
-    FD_TEST( ctx->snap_fd>=0 );
+    FD_TEST( ctx->snap_fd>=0 && write( ctx->snap_fd, "x", 1UL )==1L );
     ctx->incremental = incremental;
     ctx->state       = SNAPMK_STATE_STATUS_CACHE;
 
     snapmk_status_cache_done( ctx, stem );
     FD_TEST( seq==1UL && meta[0].sig==FD_SNAPMK_MSG_RELEASED );
     FD_TEST( ctx->state==( incremental ? SNAPMK_STATE_ACCDB_DELTA : SNAPMK_STATE_ACCDB_CACHE ) );
-    FD_TEST( !ctx->error && !(atomic_load( &file_off )%4096UL) );
+    FD_TEST( !ctx->error && atomic_load( &file_off )==4096UL );
     FD_TEST( !close( ctx->snap_fd ) );
   }
 }
