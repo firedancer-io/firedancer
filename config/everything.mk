@@ -739,9 +739,12 @@ endif
 > $@
 
 # llvm-cov step 2.1
-# Merge multiple lcov files together
+# Merge multiple lcov files together.  Uses the profiles selected by
+# OBJDIRS, or every profile under BASEDIR if OBJDIRS is not set.  Always
+# rerun, since narrowing OBJDIRS does not touch any input.
 ifneq ($(filter dist-cov-report $(BASEDIR)/cov/%,$(MAKECMDGOALS)),)
-$(BASEDIR)/cov/cov.lcov: $(shell $(FIND) $(BASEDIR) -name 'cov.lcov' -print)
+.PHONY: $(BASEDIR)/cov/cov.lcov
+$(BASEDIR)/cov/cov.lcov: $(if $(OBJDIRS),$(addsuffix /cov/cov.lcov,$(OBJDIRS)),$(shell $(FIND) $(BASEDIR) -name 'cov.lcov' -print))
 	$(MKDIR) $(BASEDIR)/cov && $(LCOV) -o $@ $(addprefix -a ,$^)
 endif
 
