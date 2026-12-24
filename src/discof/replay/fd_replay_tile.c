@@ -798,6 +798,7 @@ pfetch_send( fd_replay_tile_t *  ctx,
     out->chunk = fd_dcache_compact_next( out->chunk, sz, out->chunk0, out->wmark );
   }
 
+  if( FD_UNLIKELY( stem->sleep ) ) return; /* the publish woke it */
   FD_HW_MFENCE(); /* publish before checking if it is parked */
   if( FD_UNLIKELY( !FD_VOLATILE_CONST( *ctx->pfetch_word ) ) ) fd_sleep_wake_one( ctx->pfetch_word, FD_SLEEP_UNPARK_RING );
 }
@@ -3318,9 +3319,9 @@ try_replay( fd_replay_tile_t *  ctx,
   switch( task->task_type ) {
     case FD_SCHED_TT_BLOCK_START: {
       replay_block_start( ctx, task->block_start->bank_idx, task->block_start->parent_bank_idx, task->block_start->slot, task->block_start->lthash_inband );
-      pfetch_payout( ctx, stem, fd_banks_bank_query( ctx->banks, task->block_start->bank_idx ) );
       int res = fd_sched_task_done( ctx->sched, FD_SCHED_TT_BLOCK_START, ULONG_MAX, ULONG_MAX, NULL );
       if( FD_UNLIKELY( res ) ) mark_bank_dead( ctx, stem, task->block_start->bank_idx, sched_dead_reason_to_event( res ), FD_EVENT_BLOCK_COMPLETED_ABANDONED_REASON_NOT_ABANDONED, NULL );
+      else                     pfetch_payout( ctx, stem, fd_banks_bank_query( ctx->banks, task->block_start->bank_idx ) );
       break;
     }
     case FD_SCHED_TT_BLOCK_END: {

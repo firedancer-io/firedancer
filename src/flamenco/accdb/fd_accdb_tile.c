@@ -21,8 +21,8 @@
 
 /* Maximum number of read-only accdb consumer fseqs the accdb tile can
    bind external_epoch_slots[] to.  Bumped as new RO consumers are
-   added.  Today: resolv tiles, rpc tile (optional), snapmk/zp tiles
-   (optional). */
+   added.  Today: pfetch tile, resolv tiles, rpc tile (optional),
+   snapmk/zp tiles (optional). */
 #define FD_ACCDB_TILE_MAX_EXTERNAL_EPOCHS (128UL)
 
 struct fd_accdb_tile_ctx {

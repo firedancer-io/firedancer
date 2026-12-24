@@ -12,18 +12,17 @@
 #include "../../disco/sleep/fd_sleep.h"
 #include "../../flamenco/accdb/fd_accdb.h"
 
-#define PARK_MAX_NS (1e7) /* longest park, for housekeeping */
-
 struct fd_pfetch_tile {
   fd_accdb_t * accdb;
 
-  fd_wksp_t * in_mem;
-  ulong       in_chunk0;
-  ulong       in_wmark;
+  fd_wksp_t *            in_mem;
+  fd_frag_meta_t const * in_mcache;
+  ulong                  in_chunk0;
+  ulong                  in_wmark;
+  ulong                  in_seq; /* next expected */
 
-  ulong * word;           /* 0 if parked, see fd_sleep.h */
-  long    park_max_ticks;
-  double  tick_per_ns;
+  int     efficient;
+  ulong * word; /* 0 if parked, see fd_sleep.h */
 
   fd_pubkey_t key[ FD_PFETCH_KEY_MAX ];
 
@@ -49,19 +48,23 @@ metrics_write( fd_pfetch_tile_t * ctx ) {
   FD_MCNT_SET( PFETCH, KEY_RECEIVED, ctx->key_cnt );
 }
 
-static inline void
-after_credit( fd_pfetch_tile_t *  ctx,
-              fd_stem_context_t * stem,
-              int *               opt_poll_in FD_PARAM_UNUSED,
-              int *               charge_busy FD_PARAM_UNUSED ) {
-  if( FD_LIKELY( stem->sleep || !stem->caught_up ) ) return; /* stem parks if it can */
+/* park_wait blocks until replay sends keys, or deadline.  In efficient
+   mode a publish wakes the stem's word.  Otherwise replay wakes ours. */
 
+static int
+park_wait( fd_pfetch_tile_t * ctx,
+           ulong *            word,
+           long               deadline,
+           double             tick_per_ns ) {
+  if( FD_UNLIKELY( ctx->efficient ) ) return fd_sleep_park_wait( word, deadline, tick_per_ns );
+
+  int cause = FD_SLEEP_UNPARK_RING;
   FD_VOLATILE( *ctx->word ) = 0UL;
   FD_HW_MFENCE(); /* parked before checking for keys, so that replay wakes us or we see them */
-  if( FD_LIKELY( fd_seq_gt( stem->in->seq, fd_frag_meta_seq_query( stem->in->mline ) ) ) ) {
-    fd_sleep_park_wait( ctx->word, fd_tickcount()+ctx->park_max_ticks, ctx->tick_per_ns );
-  }
+  fd_frag_meta_t const * mline = ctx->in_mcache+fd_mcache_line_idx( ctx->in_seq, fd_mcache_depth( ctx->in_mcache ) );
+  if( FD_LIKELY( fd_seq_gt( ctx->in_seq, fd_frag_meta_seq_query( mline ) ) ) ) cause = fd_sleep_park_wait( ctx->word, deadline, tick_per_ns );
   FD_VOLATILE( *ctx->word ) = 1UL;
+  return cause;
 }
 
 static inline void
@@ -81,12 +84,14 @@ during_frag( fd_pfetch_tile_t * ctx,
 static inline void
 after_frag( fd_pfetch_tile_t *  ctx,
             ulong               in_idx FD_PARAM_UNUSED,
-            ulong               seq    FD_PARAM_UNUSED,
+            ulong               seq,
             ulong               sig    FD_PARAM_UNUSED,
             ulong               sz,
             ulong               tsorig FD_PARAM_UNUSED,
             ulong               tspub  FD_PARAM_UNUSED,
             fd_stem_context_t * stem   FD_PARAM_UNUSED ) {
+  ctx->in_seq = fd_seq_inc( seq, 1UL );
+
   ulong key_cnt = sz/sizeof(fd_pubkey_t);
   fd_accdb_readahead( ctx->accdb, key_cnt, ctx->key );
   ctx->key_cnt += key_cnt;
@@ -112,13 +117,13 @@ unprivileged_init( fd_topo_t const *      topo,
   fd_topo_link_t const * in = &topo->links[ tile->in_link_id[ 0 ] ];
   FD_TEST( !strcmp( in->name, "replay_pfetch" ) && in->mtu==FD_PFETCH_MTU );
   ctx->in_mem    = topo->workspaces[ topo->objs[ in->dcache_obj_id ].wksp_id ].wksp;
+  ctx->in_mcache = in->mcache;
   ctx->in_chunk0 = fd_dcache_compact_chunk0( ctx->in_mem, in->dcache );
   ctx->in_wmark  = fd_dcache_compact_wmark( ctx->in_mem, in->dcache, in->mtu );
 
   ctx->word = fd_fseq_join( fd_topo_obj_laddr( topo, fd_pod_query_ulong( topo->props, "pfetch_word", ULONG_MAX ) ) );
   FD_TEST( ctx->word );
-  ctx->tick_per_ns    = fd_tempo_tick_per_ns( NULL );
-  ctx->park_max_ticks = (long)( PARK_MAX_NS*ctx->tick_per_ns );
+  ctx->efficient = topo->sleep_obj_id!=ULONG_MAX;
 
   ulong scratch_top = FD_SCRATCH_ALLOC_FINI( l, scratch_align() );
   if( FD_UNLIKELY( scratch_top > (ulong)scratch + scratch_footprint( tile ) ) )
@@ -151,12 +156,13 @@ populate_allowed_fds( fd_topo_t const *      topo FD_PARAM_UNUSED,
 
 #define STEM_BURST (1UL)
 #define STEM_LAZY  (128000L)
+#define STEM_ALWAYS_PARK 1
 
 #define STEM_CALLBACK_CONTEXT_TYPE  fd_pfetch_tile_t
 #define STEM_CALLBACK_CONTEXT_ALIGN alignof(fd_pfetch_tile_t)
 
 #define STEM_CALLBACK_METRICS_WRITE metrics_write
-#define STEM_CALLBACK_AFTER_CREDIT  after_credit
+#define STEM_CALLBACK_PARK_WAIT     park_wait
 #define STEM_CALLBACK_DURING_FRAG   during_frag
 #define STEM_CALLBACK_AFTER_FRAG    after_frag
 
