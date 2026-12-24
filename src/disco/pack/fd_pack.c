@@ -645,9 +645,11 @@ struct fd_pack_private {
   treap_t pending[1];
   treap_t pending_bundles[1];
   /* bundle_scan_head is the first element of pending_bundles that is
-     not deferred for the current slot (see skip), so scheduling skips
-     the deferred prefix without walking it.  Members of a bundle share
-     skip, so it is the first member of a bundle or done. */
+     either not deferred for the current slot (see skip) or a deferred
+     block engine / initializer bundle that blocks everything behind it,
+     so scheduling and peeking skip the deferred Jito prefix without
+     walking it.  Members of a bundle share skip, so it is the first
+     member of a bundle or done. */
   treap_rev_iter_t bundle_scan_head;
 
   /* Bundles that arrived before our leader rotation has started are
@@ -814,12 +816,17 @@ typedef struct fd_pack_private fd_pack_t;
 
 /* fd_pack_bundle_skip_deferred returns an iterator to the first element
    of pending_bundles at or after start, in reverse iteration order,
-   that is not deferred for the current slot.  If there is none,
-   treap_rev_iter_done returns non-zero for the returned iterator. */
+   that is either not deferred for the current slot or a deferred block
+   engine / initializer bundle (which nothing behind it may pass).  If
+   there is none, treap_rev_iter_done returns non-zero for the returned
+   iterator. */
 static inline treap_rev_iter_t
 fd_pack_bundle_skip_deferred( fd_pack_t const * pack,
                               treap_rev_iter_t  start ) {
-  while( !treap_rev_iter_done( start ) && treap_rev_iter_ele_const( start, pack->pool )->skip==pack->compressed_slot_number ) {
+  while( !treap_rev_iter_done( start ) ) {
+    fd_pack_ord_txn_t const * txn = treap_rev_iter_ele_const( start, pack->pool );
+    if( FD_LIKELY( txn->skip!=pack->compressed_slot_number ) ) break;
+    if( txn->txn->flags & (FD_TXN_P_FLAGS_BLOCK_ENGINE | FD_TXN_P_FLAGS_INITIALIZER_BUNDLE) ) break;
     start = treap_rev_iter_next( start, pack->pool );
   }
   return start;
@@ -1202,6 +1209,7 @@ fd_pack_can_fee_payer_afford( fd_acct_addr_t const * acct_addr,
 fd_txn_e_t *
 fd_pack_insert_txn_init( fd_pack_t * pack ) {
   fd_pack_ord_txn_t * ord = trp_pool_ele_acquire( pack->pool );
+  ord->txn_e->txnp->flags = 0U;
   /* fini clears the bitsets; nothing on the way there touches those
      lines and a just-evicted element has them cold.  The two sets are
      adjacent and span at most two lines, whatever the bitset mode. */
@@ -1646,7 +1654,7 @@ fd_pack_insert_txn_fini( fd_pack_t  * pack,
     replaces = 1;
   }
 
-  ord->txn->flags &= ~(FD_TXN_P_FLAGS_BUNDLE | FD_TXN_P_FLAGS_INITIALIZER_BUNDLE);
+  ord->txn->flags &= ~(FD_TXN_P_FLAGS_BUNDLE | FD_TXN_P_FLAGS_INITIALIZER_BUNDLE | FD_TXN_P_FLAGS_BLOCK_ENGINE);
   ord->skip = FD_PACK_SKIP_CNT;
 
   /* At this point, we know we have space to insert the transaction and
@@ -1673,7 +1681,10 @@ fd_pack_insert_bundle_init( fd_pack_t          * pack,
                             ulong                txn_cnt ) {
   FD_TEST( txn_cnt<=FD_PACK_MAX_TXN_PER_BUNDLE  );
   FD_TEST( trp_pool_free( pack->pool )>=txn_cnt );
-  for( ulong i=0UL; i<txn_cnt; i++ ) bundle[ i ] = trp_pool_ele_acquire( pack->pool )->txn_e;
+  for( ulong i=0UL; i<txn_cnt; i++ ) {
+    bundle[ i ] = trp_pool_ele_acquire( pack->pool )->txn_e;
+    bundle[ i ]->txnp->flags = 0U;
+  }
   return bundle;
 }
 
@@ -1724,6 +1735,7 @@ pre_rotation_bundle_worse( fd_pack_pre_rotation_bundle_t const * x,
 
 static inline ulong
 pre_rotation_best_bundle_idx( fd_pack_t const * pack ) {
+  if( !pack->pre_rotation_bundle_cnt ) return ULONG_MAX;
   ulong best = ULONG_MAX;
   for( ulong i=0UL; i<FD_PACK_PRE_ROTATION_BUNDLE_CAPACITY; i++ ) {
     if( !treap_ele_cnt( pack->pre_rotation_bundles[ i ].treap ) ) continue;
@@ -1761,15 +1773,22 @@ fd_pack_insert_bundle_fini( fd_pack_t          * pack,
                             fd_txn_e_t * const * bundle,
                             ulong                txn_cnt,
                             ulong                expires_at,
-                            int                  initializer_bundle,
+                            uint                 bundle_flags,
                             void         const * bundle_meta,
                             ulong              * delete_cnt ) {
+
+  FD_TEST( bundle_flags==FD_TXN_P_FLAGS_BUNDLE ||
+           bundle_flags==(FD_TXN_P_FLAGS_BUNDLE | FD_TXN_P_FLAGS_INITIALIZER_BUNDLE) ||
+           bundle_flags==(FD_TXN_P_FLAGS_BUNDLE | FD_TXN_P_FLAGS_BLOCK_ENGINE) ||
+           (bundle_flags==FD_TXN_P_FLAGS_BLOCK_ENGINE && txn_cnt==1UL) );
+  int initializer_bundle = !!(bundle_flags & FD_TXN_P_FLAGS_INITIALIZER_BUNDLE);
+  int is_block_engine    = !!(bundle_flags & FD_TXN_P_FLAGS_BLOCK_ENGINE);
 
   int err = 0;
   *delete_cnt = 0UL;
 
   ulong pending_b_txn_cnt = treap_ele_cnt( pack->pending_bundles );
-  int is_pre_rotation     = (bundle[ 0 ]->txnp->scheduler_arrival_time_nanos>=pack->rotation_end_ns) & (!initializer_bundle);
+  int is_pre_rotation     = (bundle[ 0 ]->txnp->scheduler_arrival_time_nanos>=pack->rotation_end_ns) & !initializer_bundle & !is_block_engine;
     /* We want to prevent bundles from consuming the whole treap, but in
        general, we assume bundles are lucrative.  We'll set the policy
        on capping bundles at half of the pack depth.  We assume that the
@@ -1844,10 +1863,8 @@ fd_pack_insert_bundle_fini( fd_pack_t          * pack,
     int is_durable_nonce = nonce_result==2;
     nonce_txn_cnt += !!is_durable_nonce;
 
-    bundle[ i ]->txnp->flags |= FD_TXN_P_FLAGS_BUNDLE;
-    bundle[ i ]->txnp->flags &= ~(FD_TXN_P_FLAGS_INITIALIZER_BUNDLE | FD_TXN_P_FLAGS_DURABLE_NONCE);
-    bundle[ i ]->txnp->flags |= fd_uint_if( initializer_bundle, FD_TXN_P_FLAGS_INITIALIZER_BUNDLE, 0U );
-    bundle[ i ]->txnp->flags |= fd_uint_if( is_durable_nonce,   FD_TXN_P_FLAGS_DURABLE_NONCE,      0U );
+    bundle[ i ]->txnp->flags &= ~(FD_TXN_P_FLAGS_BUNDLE | FD_TXN_P_FLAGS_INITIALIZER_BUNDLE | FD_TXN_P_FLAGS_BLOCK_ENGINE | FD_TXN_P_FLAGS_DURABLE_NONCE);
+    bundle[ i ]->txnp->flags |= bundle_flags | fd_uint_if( is_durable_nonce, FD_TXN_P_FLAGS_DURABLE_NONCE, 0U );
     ord->skip       = FD_PACK_SKIP_CNT;
     ord->expires_at = expires_at;
 
@@ -2179,7 +2196,9 @@ fd_pack_peek_bundle_meta( fd_pack_t const * pack ) {
   int ib_state = pack->initializer_bundle_state;
   if( FD_UNLIKELY( (ib_state==FD_PACK_IB_STATE_PENDING) | (ib_state==FD_PACK_IB_STATE_FAILED) ) ) return NULL;
 
-  treap_rev_iter_t _cur=treap_rev_iter_init( pack->pending_bundles, pack->pool );
+  treap_rev_iter_t _cur = pack->bundle_scan_head;
+  if( FD_UNLIKELY( !treap_rev_iter_done( _cur ) &&
+                   treap_rev_iter_ele_const( _cur, pack->pool )->skip==pack->compressed_slot_number ) ) return NULL;
   /* If there are no normal bundles, the pre-rotation bundles will
      be scheduled. */
   if( FD_UNLIKELY( treap_rev_iter_done( _cur ) ) ) {
@@ -2197,8 +2216,9 @@ fd_pack_peek_bundle_meta( fd_pack_t const * pack ) {
 }
 
 void
-fd_pack_set_initializer_bundles_ready( fd_pack_t * pack ) {
-  pack->initializer_bundle_state = FD_PACK_IB_STATE_READY;
+fd_pack_set_initializer_bundles_ready( fd_pack_t * pack,
+                                       int         ready ) {
+  pack->initializer_bundle_state = fd_int_if( ready, FD_PACK_IB_STATE_READY, FD_PACK_IB_STATE_NOT_INITIALIZED );
 }
 
 void
@@ -2705,6 +2725,8 @@ fd_pack_try_schedule_bundle( fd_pack_t  * pack,
   /* Skip any that we've marked as won't fit in this block */
   treap_rev_iter_t _cur  = pack->bundle_scan_head;
   ulong bundle_idx = ULONG_MAX;
+  if( FD_UNLIKELY( !treap_rev_iter_done( _cur ) &&
+                   treap_rev_iter_ele_const( _cur, pool )->skip==pack->compressed_slot_number ) ) return TRY_BUNDLE_NO_READY_BUNDLES;
 
   /* If there are no normal bundles to run, then fall back to the
      pre-rotation treap. This is because fresh bundles usually don't
@@ -3529,6 +3551,45 @@ delete_transaction( fd_pack_t         * pack,
   }
 
   return delete_cnt;
+}
+
+ulong
+fd_pack_delete_bundles( fd_pack_t * pack ) {
+  ulong deleted = 0UL;
+  treap_fwd_iter_t next;
+  for( treap_fwd_iter_t cur=treap_fwd_iter_init( pack->pending_bundles, pack->pool );
+       !treap_fwd_iter_done( cur ); cur=next ) {
+    next = treap_fwd_iter_next( cur, pack->pool );
+    fd_pack_ord_txn_t * txn = treap_fwd_iter_ele( cur, pack->pool );
+    /* Pass delete_full_bundle=0 so next stays valid; the loop visits
+       every transaction in pending_bundles. */
+    deleted += delete_transaction( pack, txn, 0, 0 );
+  }
+  for( ulong i=0UL; i<FD_PACK_PRE_ROTATION_BUNDLE_CAPACITY; i++ ) {
+    treap_t * treap = pack->pre_rotation_bundles[ i ].treap;
+    while( treap_ele_cnt( treap ) ) {
+      fd_pack_ord_txn_t * cur = treap_fwd_iter_ele( treap_fwd_iter_init( treap, pack->pool ), pack->pool );
+      deleted += delete_transaction( pack, cur, 0, 0 );
+    }
+  }
+  return deleted;
+}
+
+ulong
+fd_pack_delete_block_engine_bundles( fd_pack_t * pack ) {
+  ulong deleted = 0UL;
+  treap_fwd_iter_t next;
+  for( treap_fwd_iter_t cur=treap_fwd_iter_init( pack->pending_bundles, pack->pool );
+       !treap_fwd_iter_done( cur ); cur=next ) {
+    next = treap_fwd_iter_next( cur, pack->pool );
+    fd_pack_ord_txn_t * txn = treap_fwd_iter_ele( cur, pack->pool );
+    /* Pass delete_full_bundle=0 so next stays valid; every transaction
+       in a block-engine bundle shares FD_TXN_P_FLAGS_BLOCK_ENGINE. */
+    if( txn->txn->flags & FD_TXN_P_FLAGS_BLOCK_ENGINE ) {
+      deleted += delete_transaction( pack, txn, 0, 0 );
+    }
+  }
+  return deleted;
 }
 
 ulong

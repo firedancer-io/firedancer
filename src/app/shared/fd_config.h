@@ -410,6 +410,20 @@ struct fd_config {
       uint commission_bps;
       ulong keepalive_interval_millis;
       int   tls_cert_verify;
+      struct {
+        char  url[ FD_URL_MAX ];
+        char  protocol[ 16 ];
+        int   protocol_enum;
+        int   advertise_tpu;
+        int   forward_shreds;
+        ulong pack_local_remaining_millis;
+        ulong pack_local_remaining_cus;
+        struct {
+          char relayer_url[ FD_URL_MAX ];
+          char strategy[ 8 ];
+          int  strategy_enum;
+        } harmonic;
+      } block_engine;
     } bundle;
 
     struct {

@@ -4716,13 +4716,16 @@ explicitly mentioned, skipped slots are not included.
 
 The source tpu for a transaction can be one of the following
 
-| TPU    | Description |
-|--------|-------------|
-| quic   | the primary ingress tpu for user transactions.  Utilizes the quic protocol to receive packets |
-| udp    | ingress transactions received as simple UDP packets |
-| gossip | Tower-only vote transactions received from the gossip network; this value is not emitted under Alpenglow |
-| bundle | bundle transactions received by the bundle tile from a block builder.  Utilizes a grpc connection to receive packets |
-| send   | Tower-only vote transactions produced by this validator and received from the send tile; this value is not emitted under Alpenglow |
+| TPU          | Description |
+|--------------|-------------|
+| quic         | the primary ingress tpu for user transactions.  Utilizes the quic protocol to receive packets |
+| udp          | ingress transactions received as simple UDP packets |
+| gossip       | Tower-only vote transactions received from the gossip network; this value is not emitted under Alpenglow |
+| bundle       | bundle transactions received by the bundle tile from a block builder.  Utilizes a grpc connection to receive packets |
+| send         | Tower-only vote transactions produced by this validator and received from the send tile; this value is not emitted under Alpenglow |
+| harmonic     | ordered block transactions received by the bundle tile from a Harmonic block engine |
+| harmonic_tpu | transactions received by the bundle tile from a Harmonic relayer TPU |
+| bam          | transactions received by the bundle tile from a BAM block engine |
 
 These are the possible error codes that might be included in `txn_error_code` and their meanings.
 

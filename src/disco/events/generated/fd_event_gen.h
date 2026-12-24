@@ -360,6 +360,13 @@ typedef struct fd_event_runtime_txn fd_event_runtime_txn_t;
 #define FD_EVENT_BLOCK_COMPLETED_EXEC_TASK_TIMING_TASK_TYPE_CERT_VERIFY  (5) /* Verified one footer certificate. */
 #define FD_EVENT_BLOCK_COMPLETED_EXEC_TASK_TIMING_TASK_TYPE_VOTE_REWARDS (6) /* Applied one slice of the footer's vote rewards. */
 
+/* Block engine scheduling outcome for this leader slot; not_leader for blocks this validator did not produce. */
+#define FD_EVENT_BLOCK_COMPLETED_BLOCK_ENGINE_RESULT_NOT_LEADER   (1) /* Not produced by this validator. */
+#define FD_EVENT_BLOCK_COMPLETED_BLOCK_ENGINE_RESULT_NONE         (2) /* No block engine was configured, or the bank was reparented before pack ended the slot. */
+#define FD_EVENT_BLOCK_COMPLETED_BLOCK_ENGINE_RESULT_COMPLETED    (3) /* Leader slot completed with block engine scheduling enabled. */
+#define FD_EVENT_BLOCK_COMPLETED_BLOCK_ENGINE_RESULT_DISCONNECTED (4) /* Leader slot fell back to local packing because the block engine was disconnected. */
+#define FD_EVENT_BLOCK_COMPLETED_BLOCK_ENGINE_RESULT_MIDPOINT     (5) /* Leader slot fell back to local packing because the slot midpoint passed without a valid block engine transaction. */
+
 /* Timestamps for one transaction. A zero timestamp means the stage did not occur on this path, was never reached, or its stamp was unavailable. */
 struct fd_event_block_completed_txn_timing {
   ulong received_time;             /* Earliest time attributable to the transaction. Replayed blocks: network arrival of the shred completing the FEC set carrying the transaction; gap to parsed_time is the internal latency to parse. Leader blocks: entry into this validator — TPU network arrival, block engine receipt (bundles), gossip receipt (votes), or creation time (self-originated). */
@@ -474,6 +481,7 @@ struct fd_event_block_completed {
   uint                                               repair_request_fec_root_count;             /* Alpenglow FecRoot requests: asks a peer for a FEC set's merkle root for a specified FEC set index. Always 0 before alpenglow and for leader blocks. */
   ulong                                              exec_task_timing_cnt;                      /* Number of exec_task_timing entries (<= 781107) */
   ulong                                              exec_task_timing_nested_cnt;               /* Number of exec_task_timing_nested entries (<= 682998) */
+  int                                                block_engine_result;                       /* Block engine scheduling outcome for this leader slot; not_leader for blocks this validator did not produce. */
   fd_event_block_completed_txn_timing_t              txn_timing[ 98039UL ];                     /* Per-transaction timestamps, one entry per transaction in block order. Replayed blocks: stamped by the replay scheduler. Leader blocks: stamped by the production pipeline. Columns exclusive to the other path are 0. Empty on dead and abandoned replay rows; an abandoned leader block reports the transactions mixed into the block before production was abandoned. Otherwise best-effort: empty when no capture slot was free (more than 16 blocks replaying at once) or the production timing table was unavailable. Empty does not mean the block had no transactions. (dynamic: stored at end, shipped at used length) */
   fd_event_block_completed_exec_task_timing_t        exec_task_timing[ 781107UL ];              /* The exec tile tasks other than transaction execution and signature verification, one entry per task in dispatch order. Together with the tile indices in txn_timing this accounts for every busy interval of every exec tile, with one exception: a block demoted off its scheduler lane redoes its LtHash work once promoted again, and the LtHash tasks from before the demotion are not listed. Durations are as the scheduler sees them, from dispatch to the result landing, so they include the return hop and replay's polling delay. Empty on leader blocks and on dead and abandoned rows, and best-effort like txn_timing when no capture slot was free. (dynamic: stored at end, shipped at used length) */
   fd_event_block_completed_exec_task_timing_nested_t exec_task_timing_nested[ 682998UL ];       /* Entries of the arrays nested in exec_task_timing elements, in element order (dynamic: stored at end, shipped at used length) */
@@ -505,7 +513,7 @@ fd_event_block_completed_footprint( fd_event_block_completed_t const * msg ) {
 
 /* Worst-case encoded size of a block_completed event (envelope + Event
    submsg + inner submsg + all fields, padded for encoder slack). */
-#define FD_EVENT_BLOCK_COMPLETED_BUF_MAX (88403833UL)
+#define FD_EVENT_BLOCK_COMPLETED_BUF_MAX (88403843UL)
 
 /* Snapshot production result. */
 #define FD_EVENT_SNAPSHOT_CREATED_RESULT_SUCCESS                       (1) /* The snapshot was produced and published to the local snapshot directory. */

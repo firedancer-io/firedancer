@@ -492,6 +492,13 @@ deliberate exception with lint-allow="<rule id>")
     <int value="2" name="NoFeeInfo" label="Bundle dropped due to missing fee info" />
 </enum>
 
+<enum name="BundleTxnSourceType">
+    <int value="0" name="Bundle" label="Jito or Harmonic regular bundle/packet stream" />
+    <int value="1" name="Harmonic" label="Harmonic ordered block stream" />
+    <int value="2" name="HarmonicTpu" label="Harmonic relayer TPU packet stream" />
+    <int value="3" name="Bam" label="BAM atomic batch stream" />
+</enum>
+
 <enum name="BundleConnState">
     <int value="0" name="Disconnected" label="Disconnected" />
     <int value="1" name="Connecting" label="Connecting" />
@@ -501,6 +508,7 @@ deliberate exception with lint-allow="<rule id>")
 
 <tile name="bundle">
     <counter name="TxnRx" summary="Transactions received, including transactions within bundles" />
+    <counter name="TxnRxBySource" enum="BundleTxnSourceType" summary="Transactions received, the same as TxnRx, by source stream" />
     <counter name="StandaloneTxnRx" summary="Transactions received outside of a bundle" />
     <counter name="ProtobufRxBytes" summary="Bytes from received gRPC protobuf payloads" />
     <counter name="BundleRx" summary="Bundles received" lint-allow="tile-prefix" />
@@ -683,6 +691,17 @@ deliberate exception with lint-allow="<rule id>")
     <int value="3" name="SlotEnd" label="An auction ended because the leader slot ended" />
 </enum>
 
+<enum name="PackBlockEngineSlotResult">
+    <int value="0" name="Completed" label="Leader slot completed with block engine scheduling enabled" />
+    <int value="1" name="Disconnected" label="Leader slot fell back to local packing because the block engine was disconnected" />
+    <int value="2" name="Midpoint" label="Leader slot fell back to local packing because the slot midpoint passed without a valid block engine transaction" />
+</enum>
+
+<enum name="PackBlockEngineDropReason">
+    <int value="0" name="NotLeader" label="Block engine batch arrived while not leader" />
+    <int value="1" name="OutOfSlotRange" label="Block engine batch targeted a different leader slot" />
+</enum>
+
 <tile name="pack">
     <histogram name="MicroblockScheduleDurationNanos" min="10" max="100000000" source="ticks">
         <summary>Duration of scheduling one microblock</summary>
@@ -719,6 +738,11 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="TxnScheduleAttempted" enum="PackTxnScheduleResult" summary="Times a pending transaction was considered for a microblock, by outcome; one transaction may be considered many times" />
 
     <counter name="BundleCrankAttempted" enum="BundleCrankResult" summary="Times pack checked whether the bundle tip state needed cranking, by outcome" />
+    <counter name="BlockEngineSlotAttempted" enum="PackBlockEngineSlotResult" summary="Leader slots with a block engine configured, by outcome" />
+    <counter name="BlockEngineBundleDropped" enum="PackBlockEngineDropReason" summary="Block engine batches dropped at pack ingress, by reason" />
+    <histogram name="BlockEngineFirstTxnDelayNanos" min="100000" max="500000000" source="ticks">
+        <summary>Time from leader slot start until pack accepted the first valid block engine transaction</summary>
+    </histogram>
 
     <gauge name="PreRotationBundlePending" summary="Bundles that arrived while not leader that pack is holding" />
     <counter name="PreRotationBundleInserted" summary="Bundles that arrived while not leader that pack kept" />

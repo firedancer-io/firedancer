@@ -207,6 +207,17 @@
                     }
                 }
             }
+        },
+        "block_engine_result": {
+            "type": "LowCardinality(String)",
+            "description": "Block engine scheduling outcome for this leader slot; not_leader for blocks this validator did not produce.",
+            "variants": {
+                "not_leader":   { "description": "Not produced by this validator." },
+                "none":         { "description": "No block engine was configured, or the bank was reparented before pack ended the slot." },
+                "completed":    { "description": "Leader slot completed with block engine scheduling enabled." },
+                "disconnected": { "description": "Leader slot fell back to local packing because the block engine was disconnected." },
+                "midpoint":     { "description": "Leader slot fell back to local packing because the slot midpoint passed without a valid block engine transaction." }
+            }
         }
     }
 }

@@ -2279,6 +2279,18 @@ fd_gui_printf_slot_transactions_request( fd_gui_t *            gui,
                   jsonp_string( gui->http, NULL, "bundle");
                   break;
                 }
+                case FD_TXN_M_TPU_SOURCE_HARMONIC: {
+                  jsonp_string( gui->http, NULL, "harmonic");
+                  break;
+                }
+                case FD_TXN_M_TPU_SOURCE_HARMONIC_TPU: {
+                  jsonp_string( gui->http, NULL, "harmonic_tpu");
+                  break;
+                }
+                case FD_TXN_M_TPU_SOURCE_BAM: {
+                  jsonp_string( gui->http, NULL, "bam");
+                  break;
+                }
                 default: FD_LOG_ERR(("unknown tpu"));
               }
             }

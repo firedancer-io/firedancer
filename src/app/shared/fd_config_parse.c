@@ -194,15 +194,23 @@ fd_config_extract_pod( uchar *       pod,
 
   CFG_POP      ( uint,   tiles.dedup.signature_cache_size                 );
 
-  CFG_POP      ( bool,   tiles.bundle.enabled                             );
-  CFG_POP      ( cstr,   tiles.bundle.url                                 );
-  CFG_POP      ( cstr,   tiles.bundle.tls_domain_name                     );
-  CFG_POP      ( cstr,   tiles.bundle.tip_distribution_program_addr       );
-  CFG_POP      ( cstr,   tiles.bundle.tip_payment_program_addr            );
-  CFG_POP      ( cstr,   tiles.bundle.tip_distribution_authority          );
-  CFG_POP      ( uint,   tiles.bundle.commission_bps                      );
-  CFG_POP      ( ulong,  tiles.bundle.keepalive_interval_millis           );
-  CFG_POP      ( bool,   tiles.bundle.tls_cert_verify                     );
+  CFG_POP      ( bool,   tiles.bundle.enabled                                  );
+  CFG_POP      ( cstr,   tiles.bundle.url                                      );
+  CFG_POP      ( cstr,   tiles.bundle.tls_domain_name                          );
+  CFG_POP      ( cstr,   tiles.bundle.tip_distribution_program_addr            );
+  CFG_POP      ( cstr,   tiles.bundle.tip_payment_program_addr                 );
+  CFG_POP      ( cstr,   tiles.bundle.tip_distribution_authority               );
+  CFG_POP      ( uint,   tiles.bundle.commission_bps                           );
+  CFG_POP      ( ulong,  tiles.bundle.keepalive_interval_millis                );
+  CFG_POP      ( bool,   tiles.bundle.tls_cert_verify                          );
+  CFG_POP      ( cstr,   tiles.bundle.block_engine.url                         );
+  CFG_POP      ( cstr,   tiles.bundle.block_engine.protocol                    );
+  CFG_POP      ( bool,   tiles.bundle.block_engine.advertise_tpu               );
+  CFG_POP      ( bool,   tiles.bundle.block_engine.forward_shreds              );
+  CFG_POP      ( ulong,  tiles.bundle.block_engine.pack_local_remaining_millis );
+  CFG_POP      ( ulong,  tiles.bundle.block_engine.pack_local_remaining_cus    );
+  CFG_POP      ( cstr,   tiles.bundle.block_engine.harmonic.relayer_url        );
+  CFG_POP      ( cstr,   tiles.bundle.block_engine.harmonic.strategy           );
 
   CFG_POP      ( uint,   tiles.pack.max_pending_transactions              );
   CFG_POP      ( ulong,  tiles.pack.max_block_size_kib                    );
