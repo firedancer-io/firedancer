@@ -1583,6 +1583,16 @@
 
 </div>
 
+## Pfetch Tile
+
+<div class="metrics">
+
+| Metric | Type | Description |
+|--------|------|-------------|
+| <span class="metrics-name">pfetch_&#8203;key_&#8203;received</span> | counter | Account keys received to read ahead (duplicates counted) |
+
+</div>
+
 ## Diag Tile
 
 <div class="metrics">

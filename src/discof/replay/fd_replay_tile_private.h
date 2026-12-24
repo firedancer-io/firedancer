@@ -642,6 +642,13 @@ struct fd_replay_tile {
 
   fd_replay_out_link_t epoch_out[1];
 
+  /* Account keys to send to the pfetch tile.  A FEC set or a rewards
+     partition rarely has more, and those are dropped. */
+# define REPLAY_PFETCH_KEY_MAX (4096UL)
+  fd_replay_out_link_t pfetch_out[1];
+  fd_pubkey_t          pfetch_key[ REPLAY_PFETCH_KEY_MAX ];
+  ulong *              pfetch_word; /* 0 if the pfetch tile is parked, see fd_sleep.h */
+
   /* The rpc tile needs to occasionally own a reference to a live bank.
      Replay needs to know if the rpc as a consumer is enabled so it can
      increment the bank's refcnt before publishing bank_idx. */

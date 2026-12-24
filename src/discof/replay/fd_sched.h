@@ -114,6 +114,12 @@ struct fd_sched_fec {
   long             completed_ns;        /* Network arrival (wallclock ns) of the shred that completed this FEC set; 0 if unavailable. */
 
   fd_sched_alut_ctx_t alut_ctx[ 1 ];
+
+  /* Ingest appends the account keys of the transactions it parses to
+     key[ key_cnt++ ], and drops those past key_max. */
+  fd_pubkey_t * key;
+  ulong         key_cnt;
+  ulong         key_max;
 };
 typedef struct fd_sched_fec fd_sched_fec_t;
 

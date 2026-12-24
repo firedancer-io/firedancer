@@ -3363,10 +3363,11 @@ fd_accdb_read_batch_meta( fd_accdb_t *        accdb,
   FD_VOLATILE( *accdb->my_epoch_slot ) = FD_VOLATILE_CONST( accdb->shmem->epoch );
   FD_HW_MFENCE();
 
-  uint              root_generation = accdb->fork_pool[ accdb->shmem->root_fork_id.val ].shmem->generation;
-  fd_accdb_fork_t * fork            = &accdb->fork_pool[ fork_id.val ];
-  ulong             seed            = accdb->shmem->seed;
-  ulong             mask            = accdb->shmem->chain_cnt-1UL;
+  uint root_generation = accdb->fork_pool[ FD_VOLATILE_CONST( accdb->shmem->root_fork_id.val ) ].shmem->generation;
+  FD_COMPILER_MFENCE();  /* the root before the chain */
+  fd_accdb_fork_t * fork = &accdb->fork_pool[ fork_id.val ];
+  ulong             seed = accdb->shmem->seed;
+  ulong             mask = accdb->shmem->chain_cnt-1UL;
 
   uint map_idx[ FD_ACCDB_MAX_ACQUIRE_CNT ];
   uint acc    [ FD_ACCDB_MAX_ACQUIRE_CNT ];
@@ -3412,6 +3413,60 @@ fd_accdb_read_batch_meta( fd_accdb_t *        accdb,
 
   FD_COMPILER_MFENCE();
   FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
+}
+
+void
+fd_accdb_readahead( fd_accdb_t *        accdb,
+                    ulong               cnt,
+                    fd_pubkey_t const * pubkeys ) {
+  ulong seed = accdb->shmem->seed;
+  ulong mask = accdb->shmem->chain_cnt-1UL;
+
+  uint  map_idx[ FD_ACCDB_MAX_ACQUIRE_CNT ];
+  uint  acc    [ FD_ACCDB_MAX_ACQUIRE_CNT ];
+  ulong rec_off[ FD_ACCDB_MAX_ACQUIRE_CNT ];
+  ulong rec_len[ FD_ACCDB_MAX_ACQUIRE_CNT ];
+
+  for( ulong off=0UL; off<cnt; off+=FD_ACCDB_MAX_ACQUIRE_CNT ) {
+    ulong n       = fd_ulong_min( cnt-off, FD_ACCDB_MAX_ACQUIRE_CNT );
+    ulong rec_cnt = 0UL;
+
+    FD_COMPILER_MFENCE();
+    FD_VOLATILE( *accdb->my_epoch_slot ) = FD_VOLATILE_CONST( accdb->shmem->epoch );
+    FD_HW_MFENCE();
+
+    for( ulong i=0UL; i<n; i++ ) {
+      map_idx[ i ] = (uint)( fd_hash32( pubkeys[ off+i ].uc, seed ) & mask );
+      __builtin_prefetch( &accdb->acc_map[ map_idx[ i ] ], 0, 3 );
+    }
+    for( ulong i=0UL; i<n; i++ ) {
+      acc[ i ] = FD_VOLATILE_CONST( accdb->acc_map[ map_idx[ i ] ] );
+      if( FD_LIKELY( acc[ i ]!=UINT_MAX ) ) __builtin_prefetch( &accdb->acc_pool[ acc[ i ] ], 0, 3 );
+    }
+    for( ulong i=0UL; i<n; i++ ) {
+      for( uint a=acc[ i ]; a!=UINT_MAX; ) {
+        fd_accdb_accmeta_t const * m    = &accdb->acc_pool[ a ];
+        uint                       next = FD_VOLATILE_CONST( m->map.next );
+        if( FD_LIKELY( !memcmp( pubkeys[ off+i ].uc, m->key.pubkey, 32UL ) ) ) {
+          uint  es       = FD_ACCDB_DATA_ES( FD_VOLATILE_CONST( m->data ) );
+          ulong file_off = fd_accdb_acc_offset( m );
+          if( FD_UNLIKELY( !FD_ACCDB_SIZE_CACHE_VALID( es ) && FD_ACCDB_OFF_CLEAN( file_off ) && FD_VOLATILE_CONST( m->lamports ) ) ) {
+            rec_off[ rec_cnt   ] = file_off;
+            rec_len[ rec_cnt++ ] = rec_sz( es );
+          }
+          break;
+        }
+        a = FD_UNLIKELY( fd_accdb_acc_unlinked( m ) ) ? FD_VOLATILE_CONST( accdb->acc_map[ map_idx[ i ] ] ) : next;
+      }
+    }
+
+    FD_COMPILER_MFENCE();
+    FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
+
+    /* readahead() can block, so not in the epoch.  A record may move
+       meanwhile, which only wastes the hint. */
+    for( ulong i=0UL; i<rec_cnt; i++ ) read_start( accdb, rec_off[ i ], rec_len[ i ] );
+  }
 }
 
 /* background_preevict (the accdb tile) refills a class's free lines up

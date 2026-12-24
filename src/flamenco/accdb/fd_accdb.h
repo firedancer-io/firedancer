@@ -633,6 +633,16 @@ fd_accdb_read_batch_meta( fd_accdb_t *        accdb,
                           ulong *             out_lamports,
                           uint *              out_data_len );
 
+/* fd_accdb_readahead starts reading cnt accounts that are not cached
+   from disk, so that acquiring them later is fast.  Only a hint: it
+   takes no fork and reads the newest version of each, which may be from
+   another fork.  Acquire still finds the right one. */
+
+void
+fd_accdb_readahead( fd_accdb_t *        accdb,
+                    ulong               cnt,
+                    fd_pubkey_t const * pubkeys );
+
 /* fd_accdb_reset clears in-memory index state and re-establishes pool
    joins.  Generation and request/completion counters are preserved.
    The on-disk file is not truncated.

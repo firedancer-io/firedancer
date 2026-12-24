@@ -21,8 +21,8 @@
 
 /* Maximum number of read-only accdb consumer fseqs the accdb tile can
    bind external_epoch_slots[] to.  Bumped as new RO consumers are
-   added.  Today: resolv tiles, rpc tile (optional), snapmk/zp tiles
-   (optional). */
+   added.  Today: pfetch tile, resolv tiles, rpc tile (optional),
+   snapmk/zp tiles (optional). */
 #define FD_ACCDB_TILE_MAX_EXTERNAL_EPOCHS (128UL)
 
 struct fd_accdb_tile_ctx {
@@ -155,6 +155,12 @@ unprivileged_init( fd_topo_t const *      topo,
   ulong external_epoch_cnt = 0UL;
   if( FD_LIKELY( tile->accdb.rpc_epoch_obj_id!=ULONG_MAX ) ) {
     ulong * fseq = fd_fseq_join( fd_topo_obj_laddr( topo, tile->accdb.rpc_epoch_obj_id ) );
+    FD_TEST( fseq );
+    FD_TEST( external_epoch_cnt<FD_ACCDB_TILE_MAX_EXTERNAL_EPOCHS );
+    external_epoch_slots[ external_epoch_cnt++ ] = fseq;
+  }
+  if( FD_LIKELY( tile->accdb.pfetch_epoch_obj_id!=ULONG_MAX ) ) {
+    ulong * fseq = fd_fseq_join( fd_topo_obj_laddr( topo, tile->accdb.pfetch_epoch_obj_id ) );
     FD_TEST( fseq );
     FD_TEST( external_epoch_cnt<FD_ACCDB_TILE_MAX_EXTERNAL_EPOCHS );
     external_epoch_slots[ external_epoch_cnt++ ] = fseq;

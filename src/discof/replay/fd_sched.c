@@ -711,10 +711,10 @@ add_block( fd_sched_t * sched,
            ulong        parent_bank_idx );
 
 FD_WARN_UNUSED static int
-fd_sched_parse( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_ctx_t * alut_ctx );
+fd_sched_parse( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_fec_t * fec );
 
 FD_WARN_UNUSED static int
-fd_sched_parse_txn( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_ctx_t * alut_ctx );
+fd_sched_parse_txn( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_fec_t * fec );
 
 static int
 dispatch_sigverify( fd_sched_t * sched, fd_sched_block_t * block, ulong bank_idx, int exec_tile_idx, fd_sched_task_t * out );
@@ -2667,7 +2667,7 @@ fd_sched_fec_ingest( fd_sched_t *     sched,
 
   block->fec_completed_ns = fec->completed_ns;
 
-  int err = fd_sched_parse( sched, block, fec->alut_ctx );
+  int err = fd_sched_parse( sched, block, fec );
 
   if( FD_UNLIKELY( err!=FD_SCHED_DEAD_REASON_NONE ) ) {
     handle_bad_block( sched, block, err );
@@ -4337,10 +4337,10 @@ fd_sched_block_verify_ticks( fd_sched_t * sched,
    Trailing bytes within a batch are dropped immediately.  These
    trailing bytes can span arbitrarily many FEC sets. */
 FD_WARN_UNUSED static int
-fd_sched_parse( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_ctx_t * alut_ctx ) {
+fd_sched_parse( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_fec_t * fec ) {
   while( 1 ) {
     while( block->txns_rem>0UL ) {
-      int err = fd_sched_parse_txn( sched, block, alut_ctx );
+      int err = fd_sched_parse_txn( sched, block, fec );
       if( FD_UNLIKELY( -1==err ) ) return FD_SCHED_DEAD_REASON_NONE;
       else if( FD_UNLIKELY( err ) ) return err;
     }
@@ -4483,8 +4483,18 @@ get_acct( fd_txn_t const * txn, fd_acct_addr_t const * imms, fd_acct_addr_t cons
   return alts+(idx-txn->acct_addr_cnt);
 }
 
+static void
+append_keys( fd_sched_fec_t *       fec,
+             ulong                  cnt,
+             fd_acct_addr_t const * keys ) {
+  cnt = fd_ulong_min( cnt, fec->key_max-fec->key_cnt );
+  if( FD_LIKELY( cnt ) ) fd_memcpy( fec->key+fec->key_cnt, keys, cnt*sizeof(fd_pubkey_t) );
+  fec->key_cnt += cnt;
+}
+
 FD_WARN_UNUSED static int
-fd_sched_parse_txn( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_ctx_t * alut_ctx ) {
+fd_sched_parse_txn( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_fec_t * fec ) {
+  fd_sched_alut_ctx_t * alut_ctx = fec->alut_ctx;
   fd_txn_t * txn = fd_type_pun( sched->txn );
 
   uchar * payload   = sched->fec_buf+sched->fec_buf_soff;
@@ -4582,6 +4592,9 @@ fd_sched_parse_txn( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_
     FD_LOG_INFO(( "bad block: TOO_MANY_WRITABLE_ACCOUNTS, slot %lu, parent slot %lu, txn_parsed_cnt %u, lthash_writable_cnt %u, writable_cnt %lu", block->slot, block->parent_slot, block->txn_parsed_cnt, block->lthash_writable_cnt, writable_cnt ));
     return FD_SCHED_DEAD_REASON_TOO_MANY_WRITABLE_ACCOUNTS;
   }
+
+  append_keys( fec, imm_cnt, imms );
+  append_keys( fec, alt_cnt, alts );
 
   ulong bank_idx = (ulong)(block-sched->block_pool);
   fd_rdisp_neww_t neww[ fd_rdisp_neww_word_cnt ];
