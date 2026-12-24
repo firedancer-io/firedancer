@@ -63,8 +63,7 @@
    Snapshot production is either periodically scheduled (driven by
    replay tile) or externally requested (through admin tile).  The
    replay tile holds the root until snapmk no longer reads its bank
-   (FD_SNAPMK_MSG_RELEASED).  Compaction stops until the snapshot is
-   created (via snapshot_sync).
+   (FD_SNAPMK_MSG_RELEASED).
 
    ALPENGLOW
 

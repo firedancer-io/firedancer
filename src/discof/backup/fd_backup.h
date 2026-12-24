@@ -14,10 +14,11 @@
 #define FD_BACKUP_ORIG_FLUSH          4  /* mk->zp: flush buffer; zp->mk: flushed */
 #define FD_BACKUP_ORIG_DONE           5  /* mk->zp: stop compressing; zp->mk: done */
 #define FD_BACKUP_ORIG_ACC_DISK_BATCH 6  /* mk->zp: batch of cold accounts within one rd frag */
-#define FD_BACKUP_ORIG_DISK_FRAG      7  /* rd->mk: accdb file frag */
+#define FD_BACKUP_ORIG_DISK_FRAG      7  /* rd->mk: accdb file frag (eom: last of a partition) */
 #define FD_BACKUP_ORIG_ACC_DELTA      8  /* mk->zp: address of account */
 #define FD_BACKUP_ORIG_FAIL           9  /* rd/zp->mk: reset complete */
 #define FD_BACKUP_ORIG_ERROR         10  /* rd/zp->mk: sig is the backup error */
+#define FD_BACKUP_ORIG_DISK_END      11  /* rd->mk: end of the accdb file frags (empty) */
 
 typedef enum {
   FD_BACKUP_SUCCESS = 0,

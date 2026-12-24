@@ -7,7 +7,14 @@
    read queued behind it.  An io_uring read only holds the lock while it
    is submitted, which takes longer the larger the read is.  So each frag
    is read with many small io_uring reads.  Frags are published in file
-   order.  Without io_uring, each frag is read with one blocking pread. */
+   order.  Without io_uring, each frag is read with one blocking pread.
+
+   It reads the partitions accdb marked for a full snapshot (fd_accdb.c
+   "Snapshot disk scan"), one at a time.  Compaction skips those not read
+   yet, so the next one is the one it most likely waits for: being
+   compacted, then queued (in queue order), then most bytes freed.  The
+   last frag of a partition has eom set.  An empty
+   FD_BACKUP_ORIG_DISK_END frag ends the stream. */
 
 #include "fd_backup.h"
 #include "fd_snapmk_tile.h"
@@ -28,11 +35,9 @@
 #define SNAPRD_STATE_IDLE    0
 #define SNAPRD_STATE_READ    1
 #define SNAPRD_STATE_ERROR   2
-#define SNAPRD_STATE_CAPTURE 3 /* sampling accdb partition bounds */
-#define SNAPRD_STATE_DRAIN   4 /* waiting for in-flight accdb writes to land */
+#define SNAPRD_STATE_DRAIN   3 /* waiting for in-flight accdb writes to land */
 
 #define STEM_BURST 1UL
-#define SNAPRD_PART_MAX (1UL<<13)
 #define SNAPRD_READ_MAX (4UL)      /* frags being read */
 #define SNAPRD_IO_MAX   (16UL)     /* io_uring reads in flight, power of 2 */
 #define SNAPRD_IO_SZ    (1UL<<20)  /* size of an io_uring read */
@@ -61,15 +66,14 @@ struct fd_snaprd {
 
   fd_accdb_shmem_t const * accdb;
 
-  /* these are valid while reading a snapshot of accdb partition bounds */
+  /* Partitions left to read (unordered) */
   struct {
-    ulong file_off;
+    ulong idx;
     ulong sz;
-  } part[ SNAPRD_PART_MAX ];
+  } part[ FD_ACCDB_PARTITION_CNT_MAX ];
   ulong part_cnt;
-  ulong part_idx;
   ulong part_cur;      /* cursor in [0,part_sz] */
-  ulong part_sz;       /* byte size of partition */
+  ulong part_sz;       /* byte size of partition being read, 0 if none */
   ulong part_file_off; /* accdb file offset of partition */
 
   fd_accdb_shmem_writer_barrier_t barrier[ 1 ]; /* writers whose pwritev2 has yet to land */
@@ -79,7 +83,6 @@ struct fd_snaprd {
   ulong         read_head;
   ulong         read_tail;
   ulong         read_max;
-  int           read_eom;  /* last frag has been started */
 
   fd_io_uring_t ring[1];   /* ioring_fd is -1 if io_uring is unavailable */
   ulong         io_sz;
@@ -229,85 +232,70 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->out.mtu    = out_link->mtu;
 }
 
-static int
-next_partition( fd_snaprd_t * ctx ) {
-  while( ctx->part_idx<ctx->part_cnt ) {
-    ulong part_idx = ctx->part_idx++;
-    if( FD_UNLIKELY( !ctx->part[ part_idx ].sz ) ) continue;
-    ctx->part_cur      = 0UL;
-    ctx->part_sz       = ctx->part[ part_idx ].sz;
-    ctx->part_file_off = ctx->part[ part_idx ].file_off;
-    return 1;
-  }
+/* next_partition takes the partition left to read that compaction
+   most likely waits on (see top).  part_sz is 0 if none is left. */
 
+static void
+next_partition( fd_snaprd_t * ctx ) {
   ctx->part_cur      = 0UL;
   ctx->part_sz       = 0UL;
   ctx->part_file_off = 0UL;
-  return 0;
-}
+  if( FD_UNLIKELY( !ctx->part_cnt ) ) return;
 
-/* backup_disk_capture determines which accdb partition ranges must be
-   read to produce a snapshot. */
-
-static int
-backup_disk_capture( fd_snaprd_t * ctx ) {
-  FD_CHECK_CRIT( fd_accdb_snapshot_sync_state( fd_accdb_shmem_snapshot_sync( ctx->accdb ) )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING,
-                 "backup capture outside snapshot_sync RUNNING" );
-
-  /* Accounts evicted during the cache pass may still be on their way
-     to disk, so wait for those writers before sampling the bounds. */
-  if( FD_UNLIKELY( fd_accdb_shmem_writer_barrier_poll( ctx->accdb, ctx->barrier ) ) ) return 0;
-
-  ulong part_max = fd_accdb_shmem_partition_max( ctx->accdb );
-  if( FD_UNLIKELY( part_max>SNAPRD_PART_MAX ) ) {
-    FD_LOG_ERR(( "accdb partition count %lu exceeds snaprd capacity %lu", part_max, SNAPRD_PART_MAX ));
+  /* Lowest key wins.  Epochs are far below ULONG_MAX-bytes_freed. */
+  ulong best     = 0UL;
+  ulong best_key = ULONG_MAX;
+  for( ulong i=0UL; i<ctx->part_cnt; i++ ) {
+    fd_accdb_shmem_partition_info_t info[ 1 ];
+    fd_accdb_shmem_partition_info( ctx->accdb, ctx->part[ i ].idx, info );
+    ulong key = ULONG_MAX - info->bytes_freed;
+    if( info->compaction_state==1 ) key = info->compaction_epoch;
+    if( info->compaction_state==2 ) key = 0UL;
+    if( key<best_key ) {
+      best     = i;
+      best_key = key;
+    }
   }
 
-  ulong part_sz = fd_accdb_shmem_partition_sz( ctx->accdb );
+  ctx->part_sz       = ctx->part[ best ].sz;
+  ctx->part_file_off = ctx->part[ best ].idx*fd_accdb_shmem_partition_sz( ctx->accdb );
+  ctx->part[ best ]  = ctx->part[ --ctx->part_cnt ];
+}
+
+/* backup_disk_load loads the partitions to scan. */
+
+static void
+backup_disk_load( fd_snaprd_t * ctx ) {
+  FD_CHECK_CRIT( fd_accdb_snapshot_sync_state( fd_accdb_shmem_snapshot_sync( ctx->accdb ) )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING,
+                 "disk scan without a running snapshot" );
 
   ctx->part_cnt = 0UL;
   ulong export_total_bytes = 0UL;
-  for( ulong i=0UL; i<part_max; i++ ) {
-    /* the accdb partitions might grow after we save offsets into
-       ctx->part, but we can safely ignore any future data (newly added
-       rooted accounts will have been saved from cache, and non-rooted
-       accounts are ignored regardless) */
-
-    fd_accdb_shmem_partition_info_t info[ 1 ];
-    fd_accdb_shmem_partition_info( ctx->accdb, i, info );
-
-    ulong sz = info->write_offset_raw;
-    if( FD_UNLIKELY( info->is_write_head && sz>part_sz ) ) return 0; /* mid-rotation, retry */
-    FD_CHECK_CRIT( sz<=part_sz, "accdb partition write_offset exceeds partition size" );
-
+  for( ulong i=0UL; i<FD_ACCDB_PARTITION_CNT_MAX; i++ ) {
+    ulong sz = fd_accdb_shmem_snap_unread_sz( ctx->accdb, i );
     if( !sz ) continue;
-    if( FD_UNLIKELY( info->compaction_offset>=sz ) ) continue; /* already compacted, partition effectively dead */
-    ctx->part[ ctx->part_cnt ].file_off = i*part_sz;
-    ctx->part[ ctx->part_cnt ].sz       = sz;
+    ctx->part[ ctx->part_cnt ].idx = i;
+    ctx->part[ ctx->part_cnt ].sz  = sz;
     ctx->part_cnt++;
     export_total_bytes += sz;
   }
   ctx->metrics.export_progress_bytes = 0UL;
   ctx->metrics.export_total_bytes    = export_total_bytes;
 
-  /* need to wait for these writers to complete */
+  /* Write heads advance on reservation: wait for the writes in flight
+     below the offsets to scan to land */
   fd_accdb_shmem_writer_barrier_capture( ctx->accdb, ctx->barrier );
-  return 1;
 }
 
 /* backup_disk_drain waits out the writes that were in flight when
-   backup_disk_capture sampled the partition bounds. */
+   accdb marked the partitions. */
 
 static void
 backup_disk_drain( fd_snaprd_t * ctx ) {
   if( FD_UNLIKELY( fd_accdb_shmem_writer_barrier_poll( ctx->accdb, ctx->barrier ) ) ) return;
 
-  /* An accdb with no data on disk yields an empty stream, which snapmk
-     still has to see terminated (a zero size frag carrying eom). */
-  ctx->part_idx = 0UL;
   next_partition( ctx );
-  ctx->read_eom = 0;
-  ctx->state    = SNAPRD_STATE_READ;
+  ctx->state = SNAPRD_STATE_READ;
 }
 
 /* read_result handles the result of the read of up to io_sz bytes at
@@ -413,8 +401,8 @@ after_frag( fd_snaprd_t *       ctx,
   switch( sig ) {
   case FD_SNAPMK_MSG_CTRL_READ:
     FD_TEST( ctx->state==SNAPRD_STATE_IDLE );
-    fd_accdb_shmem_writer_barrier_capture( ctx->accdb, ctx->barrier );
-    ctx->state = SNAPRD_STATE_CAPTURE;
+    backup_disk_load( ctx );
+    ctx->state = SNAPRD_STATE_DRAIN;
     break;
   case FD_SNAPMK_MSG_CTRL_ERROR:
     ctx->state = SNAPRD_STATE_ERROR;
@@ -445,13 +433,6 @@ after_credit( fd_snaprd_t *       ctx,
     return;
   }
 
-  if( FD_UNLIKELY( ctx->state==SNAPRD_STATE_CAPTURE ) ) {
-    *charge_busy = 1;
-    if( FD_UNLIKELY( !backup_disk_capture( ctx ) ) ) return;
-    ctx->state = SNAPRD_STATE_DRAIN;
-    return;
-  }
-
   if( FD_UNLIKELY( ctx->state==SNAPRD_STATE_DRAIN ) ) {
     *charge_busy = 1;
     backup_disk_drain( ctx );
@@ -463,14 +444,14 @@ after_credit( fd_snaprd_t *       ctx,
   FD_CHECK_CRIT( *stem->cr_avail <= UINT_MAX, "cr_avail underflow" );
   FD_CHECK_CRIT( ctx->part_cur <= ctx->part_sz, "partition cursor overflow" );
   FD_CHECK_CRIT( fd_accdb_snapshot_sync_state( fd_accdb_shmem_snapshot_sync( ctx->accdb ) )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING,
-                 "accdb resumed compaction while backup read in progress" );
+                 "accdb ended the snapshot while backup read in progress" );
 
   ctx->idle_cnt = 0UL;
   *charge_busy  = 1;
 
   /* Without a credit, the consumer may still be using the next buffer. */
   ulong read_max = fd_ulong_min( ctx->read_max, stem->cr_avail[ 0 ] );
-  while( !ctx->read_eom && ctx->read_tail-ctx->read_head<read_max ) {
+  while( ctx->part_sz && ctx->read_tail-ctx->read_head<read_max ) {
     snaprd_read_t * rd      = &ctx->read[ ctx->read_tail++%SNAPRD_READ_MAX ];
     ulong           frag_sz = fd_ulong_min( ctx->out.mtu, ctx->part_sz-ctx->part_cur );
     *rd = (snaprd_read_t) {
@@ -481,14 +462,20 @@ after_credit( fd_snaprd_t *       ctx,
       .start_ticks = fd_tickcount()
     };
     ctx->part_cur += frag_sz;
-    if( FD_UNLIKELY( ctx->part_cur==ctx->part_sz && !next_partition( ctx ) ) ) {
-      rd->eom       = 1;
-      ctx->read_eom = 1;
+    if( FD_UNLIKELY( ctx->part_cur==ctx->part_sz ) ) {
+      rd->eom = 1;
+      next_partition( ctx );
     }
     ctx->out.chunk = fd_dcache_compact_next( rd->chunk, rd->read_len, ctx->out.chunk0, ctx->out.wmark );
   }
 
-  if( FD_UNLIKELY( ctx->read_head==ctx->read_tail ) ) return;
+  if( FD_UNLIKELY( ctx->read_head==ctx->read_tail ) ) {
+    if( ctx->part_sz || !stem->cr_avail[ 0 ] ) return;
+    ulong ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_DISK_END, 0, 0, 0 );
+    fd_stem_publish( stem, 0UL, 0UL, ctx->out.chunk, 0UL, ctl, 0UL, 0UL );
+    ctx->state = SNAPRD_STATE_IDLE;
+    return;
+  }
 
   snaprd_read_t const * rd = &ctx->read[ ctx->read_head%SNAPRD_READ_MAX ];
   long t0 = fd_tickcount();
@@ -499,7 +486,6 @@ after_credit( fd_snaprd_t *       ctx,
 
   ctx->read_head++;
   ctx->metrics.export_progress_bytes += rd->frag_sz;
-  if( FD_UNLIKELY( rd->eom ) ) ctx->state = SNAPRD_STATE_IDLE;
 
   ulong sz    = fd_ulong_min( rd->frag_sz, (ulong)USHORT_MAX );
   ulong ctl   = fd_frag_meta_ctl( FD_BACKUP_ORIG_DISK_FRAG, 0, rd->eom, 0 );

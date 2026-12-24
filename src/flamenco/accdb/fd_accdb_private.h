@@ -678,8 +678,8 @@ struct fd_accdb_shmem_private {
      and never decremented. */
   ulong epoch __attribute__((aligned(64)));
 
-  /* Synchronization with snapshot producer to inhibit compaction
-     Holds one of FD_ACCDB_SNAPSHOT_SYNC_* */
+  /* Synchronization with snapshot producer.  Holds one of
+     FD_ACCDB_SNAPSHOT_SYNC_* */
   ulong snapshot_sync __attribute__((aligned(64)));
 
   /* Old account versions kept for the running snapshot (fd_accdb.c
@@ -695,6 +695,10 @@ struct fd_accdb_shmem_private {
   ulong keep_sweep;
   ulong keep_map_off;
   ulong keep_chain_cnt; /* power of 2, <=chain_cnt */
+
+  /* Bytes of each partition a full snapshot has yet to read ("Snapshot
+     disk scan").  Set by T2, cleared by the snapshot producer. */
+  ulong snap_unread_sz[ FD_ACCDB_PARTITION_CNT_MAX ];
 
   /* Each joiner epoch is padded to a full cache line to prevent
      false sharing between joiners writing to adjacent slots. */

@@ -15,7 +15,7 @@
 
 /* fd_backup_cache_t scans accdb caches for rooted accounts.
    Assumes a full snapshot is running, so accdb keeps the versions it
-   holds and does not compact.
+   holds.
    Concurrent access (e.g. cache eviction) during the scan is fine.
    May produce duplicates.
    Usage like:

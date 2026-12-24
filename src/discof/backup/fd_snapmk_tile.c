@@ -4,7 +4,7 @@
    for downstream snapzp tiles (load balanced).
 
    snapmk sends READ on snapmk_out to start the disk pass.  The
-   snaprd tile then reads all accdb partitions into a
+   snaprd tile then reads the accdb partitions to scan into a
    ring buffer (mcache/dcache).  snaprd is a separate worker thread
    because otherwise, snapmk would be blocked on synchronous I/O and
    waste time copying data.
@@ -268,6 +268,8 @@ struct fd_snapmk {
 
   fd_sleep_t * accdb_sleep;
   ulong        accdb_tile_id;
+
+  fd_accdb_shmem_writer_barrier_t scan_barrier[1]; /* evictions in flight after the cache pass */
 
   /* output buffer */
   ZSTD_CCtx *    zst;
@@ -1593,13 +1595,20 @@ after_credit( fd_snapmk_t *       ctx,
     break;
   }
   case SNAPMK_STATE_ACCDB_CACHE_FLUSH:
-    if( broadcast( ctx, stem, FD_BACKUP_ORIG_FLUSH, charge_busy ) ) ctx->state = SNAPMK_STATE_ACCDB_CACHE_FINISH;
+    if( broadcast( ctx, stem, FD_BACKUP_ORIG_FLUSH, charge_busy ) ) {
+      fd_accdb_shmem_writer_barrier_capture( ctx->accdb_shmem, ctx->scan_barrier );
+      ctx->state = SNAPMK_STATE_ACCDB_CACHE_FINISH;
+    }
     break;
   case SNAPMK_STATE_ACCDB_CACHE_FINISH:
     *charge_busy = 1;
     clean_overruns( ctx );
-    /* done snapshotting accdb cache;
-       now instruct snaprd tile to start reading accdb disk data */
+    /* Lines evicted during the cache pass may still be on their way to
+       disk (not yet reserved): wait, or the scan misses them */
+    if( FD_UNLIKELY( fd_accdb_shmem_writer_barrier_poll( ctx->accdb_shmem, ctx->scan_barrier ) ) ) break;
+    /* have accdb mark the partitions to scan, then have snaprd read
+       them (fd_accdb.c "Snapshot disk scan") */
+    snapshot_sync_transition( ctx, FD_ACCDB_SNAPSHOT_SYNC_RUNNING, FD_ACCDB_SNAPSHOT_SYNC_SCAN, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
     ctx->state = SNAPMK_STATE_ACCDB_DISK;
     snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_CTRL_READ );
     break;
@@ -1941,8 +1950,7 @@ snap_start( fd_snapmk_t *                  ctx,
     return -1;
   }
 
-  /* wait for accdb to disable compaction and keep the accounts of the
-     current root */
+  /* wait for accdb to keep the accounts of the current root */
   ulong sync_req = incremental ? FD_ACCDB_SNAPSHOT_SYNC_START_INCR
                                : FD_ACCDB_SNAPSHOT_SYNC_START_FULL;
   ulong sync_ack = snapshot_sync_request( ctx, FD_ACCDB_SNAPSHOT_SYNC_IDLE, sync_req );
@@ -2051,12 +2059,19 @@ snaprd_frag( fd_snapmk_t *       ctx,
              ulong               tspub ) {
   ulong frag_sz = tspub;
   FD_CHECK_CRIT( ctx->state==SNAPMK_STATE_ACCDB_DISK, "lifecycle bug" );
-  FD_CHECK_CRIT( fd_frag_meta_ctl_orig( ctl )==FD_BACKUP_ORIG_DISK_FRAG, "unexpected snaprd frag orig" );
-  FD_CHECK_CRIT( frag_sz<=FD_BACKUP_RD_MTU && frag_sz<UINT_MAX, "invalid snaprd frag data size" );
-  FD_CHECK_CRIT( frag_sz || fd_frag_meta_ctl_eom( ctl ), "empty snaprd frag" );
-
   fd_snapmk_accparse_t * parse = ctx->accparse;
   ctx->rd_seq = seq;
+
+  if( FD_UNLIKELY( fd_frag_meta_ctl_orig( ctl )==FD_BACKUP_ORIG_DISK_END ) ) {
+    FD_CHECK_CRIT( !parse->input_active, "snaprd stream ended mid-frag" );
+    ctx->disk_out_idx = -1;
+    ctx->rd_seq = fd_seq_inc( seq, 1UL );
+    broadcast_prepare( ctx );
+    ctx->state = SNAPMK_STATE_ACCDB_DISK_FLUSH;
+    return 0;
+  }
+  FD_CHECK_CRIT( fd_frag_meta_ctl_orig( ctl )==FD_BACKUP_ORIG_DISK_FRAG, "unexpected snaprd frag orig" );
+  FD_CHECK_CRIT( frag_sz && frag_sz<=FD_BACKUP_RD_MTU, "invalid snaprd frag data size" );
   if( FD_LIKELY( !parse->input_active ) ) {
     uchar const * data = fd_chunk_to_laddr_const( ctx->rd_in_mem, chunk );
     parse->data            = data;
@@ -2122,17 +2137,17 @@ snaprd_frag( fd_snapmk_t *       ctx,
           be drained before this frag is released (publish_batch above
           returns 0 only once the prestage is empty). */
       FD_CHECK_ERR( !parse->ps_cnt, "prestaged batch outlived its frag" );
+      /* Last frag of a partition: every record in it has been resolved,
+         so compaction may take it (fd_accdb.c "Snapshot disk scan").
+         Records do not cross partitions. */
       if( FD_UNLIKELY( fd_frag_meta_ctl_eom( ctl ) ) ) {
         if( FD_UNLIKELY( parse->meta_sz || parse->acc_active || parse->pub_pending ) ) {
-          FD_LOG_CRIT(( "snaprd stream ended mid-account record at accdb offset %lu "
+          FD_LOG_CRIT(( "snaprd partition ended mid-account record at accdb offset %lu "
                         "(meta_sz=%u acc_active=%i acc_off=%u acc_sz=%u pub_pending=%i)",
                         parse->src_off, parse->meta_sz, parse->acc_active,
                         parse->acc_off, parse->acc_sz, parse->pub_pending ));
         }
-        ctx->disk_out_idx = -1;
-        ctx->rd_seq = fd_seq_inc( seq, 1UL );
-        broadcast_prepare( ctx );
-        ctx->state = SNAPMK_STATE_ACCDB_DISK_FLUSH;
+        fd_accdb_shmem_snap_scanned( ctx->accdb_shmem, sig/fd_accdb_shmem_partition_sz( ctx->accdb_shmem ) );
       }
       return 0;
     }

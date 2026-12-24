@@ -87,11 +87,22 @@ check_disk_flush( void ) {
   ctx->zp_cnt = 1UL;
   ctx->zp_ready = 1UL;
   ctx->in_kind[0] = IN_KIND_SNAPZP;
-  ctx->accdb_shmem = test_accdb_shmem;
   ctx->state = SNAPMK_STATE_ACCDB_DISK;
-  ctx->accparse->input_active = 1;
   int busy = 0, poll = 1;
-  ulong end = fd_frag_meta_ctl( FD_BACKUP_ORIG_DISK_FRAG, 0, 1, 0 );
+
+  /* Compaction gets partition 2 back once its last frag is consumed */
+  static fd_accdb_shmem_t accdb_shmem[1];
+  accdb_shmem->partition_sz        = 4096UL;
+  accdb_shmem->snap_unread_sz[ 2 ] = 4096UL;
+  ctx->accdb_shmem = accdb_shmem;
+  for( int eom=0; eom<2; eom++ ) {
+    ctx->accparse->input_active = 1; /* and all of its data parsed */
+    ulong ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_DISK_FRAG, 0, eom, 0 );
+    FD_TEST( !snaprd_frag( ctx, stem, 13UL+(ulong)eom, 2UL*4096UL+(ulong)eom*2048UL, 0UL, ctl, 2048UL ) );
+    FD_TEST( accdb_shmem->snap_unread_sz[ 2 ]==( eom ? 0UL : 4096UL ) );
+  }
+
+  ulong end = fd_frag_meta_ctl( FD_BACKUP_ORIG_DISK_END, 0, 0, 0 );
   FD_TEST( !snaprd_frag( ctx, stem, 15UL, 0UL, 0UL, end, 0UL ) );
   after_credit( ctx, stem, &poll, &busy );
   FD_TEST( ctx->state==SNAPMK_STATE_ACCDB_DISK_FLUSH && seq==1UL && !rd_fseq );
@@ -125,7 +136,7 @@ check_done_replies( void ) {
   FD_TEST( ctx->zp_totals.compress_ticks==12UL );
 }
 
-/* Acknowledge requests to pause and resume compaction. */
+/* Acknowledge snapshot_sync requests until the snapshot is done. */
 static void *
 mock_accdb( void * arg ) {
   fd_snapmk_t * ctx = arg;
@@ -149,6 +160,20 @@ mock_accdb( void * arg ) {
     FD_YIELD();
   }
   fd_accdb_snapshot_sync_advance( sync, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
+  return NULL;
+}
+
+/* Acknowledge one SCAN request, unless snaprd was told to read before. */
+static void *
+mock_accdb_scan( void * arg ) {
+  fd_snapmk_t * ctx = arg;
+  long deadline = fd_log_wallclock() + (long)5e9;
+  while( fd_accdb_snapshot_sync_state( ctx->accdb_snapshot_sync )!=FD_ACCDB_SNAPSHOT_SYNC_SCAN ) {
+    FD_TEST( fd_log_wallclock()<deadline );
+    FD_YIELD();
+  }
+  FD_TEST( ctx->state==SNAPMK_STATE_ACCDB_CACHE_FINISH );
+  fd_accdb_snapshot_sync_advance( ctx->accdb_snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
   return NULL;
 }
 
@@ -699,6 +724,51 @@ check_cancel( int             incremental,
   }
 }
 
+/* After the cache pass, snapmk waits for writes still in flight, has
+   accdb mark the partitions to scan (SCAN, acked by RUNNING), and only
+   then tells snaprd to read. */
+static void
+check_scan_handshake( void ) {
+  static fd_snapmk_t          ctx[1];
+  static fd_accdb_shmem_t     accdb_shmem[1];
+  static fd_backup_overrun_t  overrun[1];
+  fd_frag_meta_t meta[16] = {0};
+  fd_frag_meta_t * mcache = meta;
+  ulong depth = 16UL, seq = 0UL, credits = 16UL, min_credits = 16UL;
+  int reliable = 1;
+  fd_stem_context_t stem[1] = {{
+    .mcaches = &mcache, .seqs = &seq, .depths = &depth,
+    .cr_avail = &credits, .min_cr_avail = &min_credits,
+    .cr_decrement_amount = 1UL, .out_reliable = &reliable
+  }};
+  uchar out[4096] __attribute__((aligned(FD_CHUNK_ALIGN)));
+  ctx->out.mem      = out;
+  ctx->out.chunk    = 0UL;
+  ctx->out.wmark    = (sizeof(out)-sizeof(fd_snapmk_msg_t))/FD_CHUNK_SZ;
+
+  overrun->slot[0].seq = UINT_MAX; /* empty */
+  ctx->overrun = overrun;
+  accdb_shmem->joiner_cnt           = 1UL;
+  accdb_shmem->joiner_epochs[0].val = 5UL; /* an eviction mid-write */
+  ulong sync = FD_ACCDB_SNAPSHOT_SYNC_RUNNING;
+  ctx->accdb_shmem         = accdb_shmem;
+  ctx->accdb_snapshot_sync = &sync;
+  ctx->state               = SNAPMK_STATE_ACCDB_CACHE_FLUSH;
+
+  int poll = 1, busy = 0;
+  after_credit( ctx, stem, &poll, &busy ); /* captures the writers */
+  after_credit( ctx, stem, &poll, &busy );
+  FD_TEST( ctx->state==SNAPMK_STATE_ACCDB_CACHE_FINISH && sync==FD_ACCDB_SNAPSHOT_SYNC_RUNNING && !seq );
+
+  accdb_shmem->joiner_epochs[0].val = ULONG_MAX; /* its write landed */
+  pthread_t thread;
+  FD_TEST( !pthread_create( &thread, NULL, mock_accdb_scan, ctx ) );
+  after_credit( ctx, stem, &poll, &busy );
+  FD_TEST( !pthread_join( thread, NULL ) );
+  FD_TEST( ctx->state==SNAPMK_STATE_ACCDB_DISK && sync==FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+  FD_TEST( seq==1UL && meta[0].sig==FD_SNAPMK_MSG_CTRL_READ );
+}
+
 /* snapmk releases the bank once the status cache is written, then moves
    on to the accounts. */
 static void
@@ -738,6 +808,7 @@ main( int     argc,
       char ** argv ) {
   fd_boot( &argc, &argv );
   check_disk_flush();
+  check_scan_handshake();
   check_status_cache_done();
   check_done_replies();
   check_file_errors();
