@@ -1426,7 +1426,7 @@ fd_topo_initialize( config_t * config ) {
   FOR(execrp_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execrp", i ) ], accdb_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
   /**/                 fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "pfetch", 0UL ) ], accdb_obj, FD_SHMEM_JOIN_MODE_READ_ONLY );
 
-  fd_topo_obj_t * pfetch_word_obj = fd_topob_obj( topo, "fseq", "replay_pfetch" );
+  fd_topo_obj_t * pfetch_word_obj = fd_topob_obj( topo, "fseq", "metric" ); /* not replay_pfetch: pfetch would map the link writable */
   fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "replay", 0UL ) ], pfetch_word_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
   fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "pfetch", 0UL ) ], pfetch_word_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
   FD_TEST( fd_pod_insertf_ulong( topo->props, pfetch_word_obj->id, "pfetch_word" ) );

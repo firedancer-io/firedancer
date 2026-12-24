@@ -1986,9 +1986,9 @@ try_become_leader( fd_replay_tile_t *  ctx,
 
   fd_became_leader_t * msg = fd_chunk_to_laddr( ctx->replay_out->mem, ctx->replay_out->chunk );
   prepare_leader_bank( ctx, reset_bank, block_id_ele, ctx->next_leader_slot, now_nanos, ctx->votor_leader->parent_ready_ns, msg );
-  pfetch_payout( ctx, stem, ctx->leader_bank );
 
   publish_replay_out( ctx, stem, REPLAY_SIG_BECAME_LEADER, sizeof(fd_became_leader_t) );
+  pfetch_payout( ctx, stem, ctx->leader_bank );
   metrics_trigger( ctx, reason, reason==FD_METRICS_SAMPLE_REASON_LEADER_START ? msg->slot : end_slot );
 
   ctx->leader_window_start_ns = ctx->votor_leader->parent_ready_ns;
@@ -2735,9 +2735,9 @@ try_update_parent_bank( fd_replay_tile_t *  ctx,
   /* Pack takes the prefix's bytes off the new bank's byte budget. */
   fd_replay_update_parent_bank_t * msg = fd_chunk_to_laddr( ctx->replay_out->mem, ctx->replay_out->chunk );
   prepare_leader_bank( ctx, parent, parent_ele, slot, now_nanos, ctx->leader_window_start_ns, msg );
-  pfetch_payout( ctx, stem, ctx->leader_bank );
   msg->slot_start_ns = ctx->leader_stats.leader_slot_start_nanos; /* the slot keeps its start */
   publish_replay_out( ctx, stem, REPLAY_SIG_UPDATE_PARENT_BANK, sizeof(fd_replay_update_parent_bank_t) );
+  pfetch_payout( ctx, stem, ctx->leader_bank );
   ctx->votor_leader_switch->slot = ULONG_MAX;
   return 1;
 }

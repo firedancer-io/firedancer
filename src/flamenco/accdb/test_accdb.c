@@ -3318,6 +3318,16 @@ test_read_batch_meta( void ) {
   FD_TEST( lam[ 2 ]==0UL   && len[ 2 ]==0U                 );
   FD_TEST( lam[ 3 ]==0UL   && len[ 3 ]==0U                 );
   FD_TEST( ro_epoch==ULONG_MAX );
+
+  /* fd_accdb_readahead only hints: it reads nothing itself, and leaves
+     its epoch */
+  static fd_pubkey_t many[ FD_ACCDB_MAX_ACQUIRE_CNT+4UL ];
+  for( ulong i=0UL; i<FD_ACCDB_MAX_ACQUIRE_CNT+4UL; i++ ) many[ i ] = pks[ i&3UL ];
+  fd_accdb_readahead( ro, 0UL,                          many );
+  fd_accdb_readahead( ro, FD_ACCDB_MAX_ACQUIRE_CNT+4UL, many );
+  FD_TEST( ro_epoch==ULONG_MAX );
+  FD_TEST( !fd_accdb_metrics( ro )->bytes_read );
+
   free( ro_mem );
   free( big_data );
 
