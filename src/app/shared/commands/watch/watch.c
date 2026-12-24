@@ -1670,7 +1670,9 @@ write_backup( config_t const * config,
   int   incremental = incr_slot>full_slot;
 
   double progress = 0.0;
-  if( FD_LIKELY( !incremental && state==SNAPMK_STATE_ACCDB_DISK ) ) {
+  if( FD_UNLIKELY( state==SNAPMK_STATE_STATUS_CACHE ) ) {
+    progress = 0.0; /* written before the accounts */
+  } else if( FD_LIKELY( !incremental && state==SNAPMK_STATE_ACCDB_DISK ) ) {
     ulong snaprd_idx = fd_topo_find_tile( &config->topo, "snaprd", 0UL );
     if( FD_LIKELY( snaprd_idx!=ULONG_MAX ) ) {
       ulong snaprd_off = snaprd_idx*FD_METRICS_TOTAL_SZ;
