@@ -114,6 +114,12 @@ struct fd_sched_fec {
   long             completed_ns;        /* Network arrival (wallclock ns) of the shred that completed this FEC set; 0 if unavailable. */
 
   fd_sched_alut_ctx_t alut_ctx[ 1 ];
+
+  /* Ingest appends the account keys of the transactions it parses to
+     key[ key_cnt++ ], and drops those past key_max. */
+  fd_pubkey_t * key;
+  ulong         key_cnt;
+  ulong         key_max;
 };
 typedef struct fd_sched_fec fd_sched_fec_t;
 
@@ -690,15 +696,6 @@ fd_sched_set_bypass_alut_resolution( fd_sched_t * sched, int bypass_alut_resolut
    footers ingested afterwards. */
 void
 fd_sched_set_cert_dispatch( fd_sched_t * sched, int cert_dispatch );
-
-/* fd_sched_set_parse_cb sets a function that is called with the account
-   keys of each parsed transaction: its static keys, then those from its
-   lookup tables.  keys is only valid during the call. */
-
-typedef void (fd_sched_parse_cb_t)( void * cb_ctx, ulong key_cnt, fd_pubkey_t const * keys );
-
-void
-fd_sched_set_parse_cb( fd_sched_t * sched, fd_sched_parse_cb_t * cb, void * cb_ctx );
 
 /* fd_sched_set_sigverify_group sets the signature count a sigverify
    task collects before it goes out, in [1,FD_SCHED_SIGVERIFY_SIG_PARA],

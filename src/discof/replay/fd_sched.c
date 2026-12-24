@@ -642,8 +642,6 @@ struct fd_sched {
   uint                  bypass_poh_verify:1;      /* Test/fuzz: skip the PoH end_hash compare in maybe_mixin. */
   uint                  bypass_alut_resolution:1; /* Test/fuzz: skip ALUT resolution (no accdb). */
   uint                  cert_dispatch:1;          /* Set if footer certs can go out as tasks ahead of BLOCK_END.  Off when replay verifies them all at block end. */
-  fd_sched_parse_cb_t * parse_cb;        /* Called with the keys of each parsed txn, NULL if none */
-  void *                parse_cb_ctx;
   ulong                 sigverify_group; /* Signature count a sigverify task collects, FD_ED25519_VERIFIER_GROUP in production */
   long                  txn_in_flight_last_tick;
   long                  next_ready_last_tick;
@@ -713,10 +711,10 @@ add_block( fd_sched_t * sched,
            ulong        parent_bank_idx );
 
 FD_WARN_UNUSED static int
-fd_sched_parse( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_ctx_t * alut_ctx );
+fd_sched_parse( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_fec_t * fec );
 
 FD_WARN_UNUSED static int
-fd_sched_parse_txn( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_ctx_t * alut_ctx );
+fd_sched_parse_txn( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_fec_t * fec );
 
 static int
 dispatch_sigverify( fd_sched_t * sched, fd_sched_block_t * block, ulong bank_idx, int exec_tile_idx, fd_sched_task_t * out );
@@ -2303,8 +2301,6 @@ fd_sched_new( void *     mem,
   sched->exec_cnt               = exec_cnt;
   sched->bypass_poh_verify      = 0;
   sched->bypass_alut_resolution = 0;
-  sched->parse_cb               = NULL;
-  sched->parse_cb_ctx           = NULL;
   sched->cert_dispatch          = 1;
   sched->sigverify_group        = FD_ED25519_VERIFIER_GROUP;
   sched->lthash_txn_writers_max = FD_SCHED_LTHASH_TXN_WRITERS_MAX;
@@ -2671,7 +2667,7 @@ fd_sched_fec_ingest( fd_sched_t *     sched,
 
   block->fec_completed_ns = fec->completed_ns;
 
-  int err = fd_sched_parse( sched, block, fec->alut_ctx );
+  int err = fd_sched_parse( sched, block, fec );
 
   if( FD_UNLIKELY( err!=FD_SCHED_DEAD_REASON_NONE ) ) {
     handle_bad_block( sched, block, err );
@@ -3792,12 +3788,6 @@ fd_sched_set_bypass_poh_verify( fd_sched_t * sched, int bypass_poh_verify ) {
 }
 
 void
-fd_sched_set_parse_cb( fd_sched_t * sched, fd_sched_parse_cb_t * cb, void * cb_ctx ) {
-  sched->parse_cb     = cb;
-  sched->parse_cb_ctx = cb_ctx;
-}
-
-void
 fd_sched_set_bypass_alut_resolution( fd_sched_t * sched, int bypass_alut_resolution ) {
   FD_TEST( sched->canary==FD_SCHED_MAGIC );
   sched->bypass_alut_resolution = !!bypass_alut_resolution;
@@ -4347,10 +4337,10 @@ fd_sched_block_verify_ticks( fd_sched_t * sched,
    Trailing bytes within a batch are dropped immediately.  These
    trailing bytes can span arbitrarily many FEC sets. */
 FD_WARN_UNUSED static int
-fd_sched_parse( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_ctx_t * alut_ctx ) {
+fd_sched_parse( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_fec_t * fec ) {
   while( 1 ) {
     while( block->txns_rem>0UL ) {
-      int err = fd_sched_parse_txn( sched, block, alut_ctx );
+      int err = fd_sched_parse_txn( sched, block, fec );
       if( FD_UNLIKELY( -1==err ) ) return FD_SCHED_DEAD_REASON_NONE;
       else if( FD_UNLIKELY( err ) ) return err;
     }
@@ -4493,8 +4483,18 @@ get_acct( fd_txn_t const * txn, fd_acct_addr_t const * imms, fd_acct_addr_t cons
   return alts+(idx-txn->acct_addr_cnt);
 }
 
+static void
+append_keys( fd_sched_fec_t *       fec,
+             ulong                  cnt,
+             fd_acct_addr_t const * keys ) {
+  cnt = fd_ulong_min( cnt, fec->key_max-fec->key_cnt );
+  if( FD_LIKELY( cnt ) ) fd_memcpy( fec->key+fec->key_cnt, keys, cnt*sizeof(fd_pubkey_t) );
+  fec->key_cnt += cnt;
+}
+
 FD_WARN_UNUSED static int
-fd_sched_parse_txn( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_ctx_t * alut_ctx ) {
+fd_sched_parse_txn( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_fec_t * fec ) {
+  fd_sched_alut_ctx_t * alut_ctx = fec->alut_ctx;
   fd_txn_t * txn = fd_type_pun( sched->txn );
 
   uchar * payload   = sched->fec_buf+sched->fec_buf_soff;
@@ -4593,10 +4593,8 @@ fd_sched_parse_txn( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_
     return FD_SCHED_DEAD_REASON_TOO_MANY_WRITABLE_ACCOUNTS;
   }
 
-  if( FD_LIKELY( sched->parse_cb ) ) {
-    sched->parse_cb( sched->parse_cb_ctx, imm_cnt, fd_type_pun_const( imms ) );
-    sched->parse_cb( sched->parse_cb_ctx, alt_cnt, fd_type_pun_const( alts ) );
-  }
+  append_keys( fec, imm_cnt, imms );
+  append_keys( fec, alt_cnt, alts );
 
   ulong bank_idx = (ulong)(block-sched->block_pool);
   fd_rdisp_neww_t neww[ fd_rdisp_neww_word_cnt ];
