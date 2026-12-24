@@ -502,6 +502,7 @@ fd_accdb_reset( fd_accdb_t * accdb ) {
   /* Deferred acc stack. */
   shmem->deferred_acc_head    = UINT_MAX;
   shmem->deferred_acc_tail    = UINT_MAX;
+  shmem->deferred_acc_cnt     = 0UL;
   shmem->deferred_epoch       = 0UL;
   shmem->deferred_fork_head   = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
   shmem->deferred_fork_tail   = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
@@ -1651,6 +1652,7 @@ drain_deferred_frees( fd_accdb_t * accdb ) {
   acc_pool_release_chain( accdb->acc_pool_join, &accdb->acc_pool[ head_idx ], &accdb->acc_pool[ tail_idx ] );
   shmem->deferred_acc_head = UINT_MAX;
   shmem->deferred_acc_tail = UINT_MAX;
+  shmem->deferred_acc_cnt  = 0UL;
 }
 
 /* deferred_acc_append pushes an acc that acc_unlink spliced out of its
@@ -1684,6 +1686,7 @@ deferred_acc_append( fd_accdb_t * accdb,
   FD_VOLATILE( accmeta->map.next ) = shmem->deferred_acc_head;
   if( shmem->deferred_acc_head==UINT_MAX ) shmem->deferred_acc_tail = acc_idx;
   shmem->deferred_acc_head = acc_idx;
+  shmem->deferred_acc_cnt++;
 }
 
 /* acc_splice removes a version from its acc_map chain.  Only the accdb
@@ -1733,6 +1736,9 @@ acc_unlink( fd_accdb_t * accdb,
    Instead it moves the version from acc_map to keep_map, a smaller hash
    map of the same accmetas.  Everything else is freed as usual, so at
    most one version per account is kept, no matter how often it changes.
+   (Rooting a fork frees the older versions of what it wrote, and forks
+   are not written once rooted, so an account has at most one version
+   with key.generation<=snap_gen when a snapshot starts.)
 
    Snapshot readers look in acc_map, then in keep_map.  acc_keep never
    lets them miss a version in both:
@@ -1992,16 +1998,13 @@ root_level( fd_accdb_t *       accdb,
         }
         FD_TEST( chk==new_acc_idx );
 #endif
-        int  in_snap = 0; /* passed the version the snapshot holds */
-        uint acc     = FD_VOLATILE_CONST( new_acc->map.next );
+        uint acc = FD_VOLATILE_CONST( new_acc->map.next );
         while( acc!=UINT_MAX ) {
           fd_accdb_accmeta_t const * cur_acc = &accdb->acc_pool[ acc ];
           uint next = FD_VOLATILE_CONST( cur_acc->map.next );
           if( FD_LIKELY( (cur_acc->key.generation<=parent_fork->shmem->generation || descends_set_test( fork->descends, fd_accdb_acc_fork_id(cur_acc) ) ) && !memcmp( new_acc->key.pubkey, cur_acc->key.pubkey, 32UL ) ) ) {
             fd_racesan_hook( "accdb_advance:pre_unlink" );
-            int held = snap_gen!=UINT_MAX && cur_acc->key.generation<=snap_gen && !in_snap;
-            in_snap |= held;
-            if( FD_UNLIKELY( held && cur_acc->lamports ) ) {
+            if( FD_UNLIKELY( snap_gen!=UINT_MAX && cur_acc->key.generation<=snap_gen && cur_acc->lamports ) ) {
               acc_keep( accdb, acc_map_idx, acc );
             } else {
               acc_unlink( accdb, acc_map_idx, acc );
@@ -3907,6 +3910,9 @@ fd_accdb_background( fd_accdb_t * accdb,
   ulong * snap_sync_p = &shmem->snapshot_sync;
   ulong   snap_sync   = fd_accdb_snapshot_sync_state( snap_sync_p );
 
+  /* Before the requests below, so that they keep nothing more */
+  if( FD_UNLIKELY( snap_sync==FD_ACCDB_SNAPSHOT_SYNC_DONE ) ) shmem->snap_gen = UINT_MAX;
+
   /* The batch a pass retires is usually free to release right away
      (no reader mid-epoch).  A held batch keeps the tile busy, so it
      does not park with it.  A call that applies requests does nothing
@@ -3926,7 +3932,6 @@ fd_accdb_background( fd_accdb_t * accdb,
       background_preevict( accdb, charge_busy, 0 );
       return;
     case FD_ACCDB_SNAPSHOT_SYNC_DONE:
-      shmem->snap_gen = UINT_MAX;
       if( FD_LIKELY( !shmem->done.retiring ) ) {
         keep_sweep( accdb );
         retire_batch( accdb, shmem->done );

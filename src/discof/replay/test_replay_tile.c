@@ -1843,22 +1843,19 @@ test_wait_info_produced_incr_cnt( fd_wksp_t * wksp ) {
   FD_TEST( ctx->snapmk.snap_produced_incr_cnt==1UL );
 
   /* A full skipped before starting accdb keeps the existing base. */
-  fd_backup_err_t const skipped[] = { FD_BACKUP_ERR_NO_USABLE_FILE, FD_BACKUP_ERR_NO_ACCOUNT_SPACE };
-  for( ulong i=0UL; i<2UL; i++ ) {
-    ctx->snapmk.base_slot          = 600UL;
-    ctx->snapmk.snap_finished_full = 600UL;
-    msg->failed = (fd_snapmk_msg_failed_t){ .base_slot = ULONG_MAX, .err = skipped[ i ] };
-    root->refcnt++;
-    FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
-    ctx->snapmk.active      = 1;
-    ctx->snapmk.bank_held   = 1;
-    ctx->snapmk.incremental = 0;
-    msg_snapmk( ctx, NULL, FD_SNAPMK_MSG_FAILED, in_idx, chunk0 );
-    FD_TEST( !ctx->snapmk.active && root->refcnt==refcnt );
-    FD_TEST( !ctx->snapmk.epoch_credits_view->credits );
-    FD_TEST( ctx->snapmk.base_slot==600UL );
-    FD_TEST( ctx->snapmk.snap_finished_full==600UL );
-  }
+  ctx->snapmk.base_slot          = 600UL;
+  ctx->snapmk.snap_finished_full = 600UL;
+  msg->failed = (fd_snapmk_msg_failed_t){ .base_slot = ULONG_MAX, .err = FD_BACKUP_ERR_NO_USABLE_FILE };
+  root->refcnt++;
+  FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
+  ctx->snapmk.active      = 1;
+  ctx->snapmk.bank_held   = 1;
+  ctx->snapmk.incremental = 0;
+  msg_snapmk( ctx, NULL, FD_SNAPMK_MSG_FAILED, in_idx, chunk0 );
+  FD_TEST( !ctx->snapmk.active && root->refcnt==refcnt );
+  FD_TEST( !ctx->snapmk.epoch_credits_view->credits );
+  FD_TEST( ctx->snapmk.base_slot==600UL );
+  FD_TEST( ctx->snapmk.snap_finished_full==600UL );
 
   /* A failed full invalidates the base for subsequent incrementals. */
   ctx->snapmk.base_slot          = 700UL;

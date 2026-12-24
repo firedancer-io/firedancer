@@ -4409,11 +4409,10 @@ snapmk_done( fd_replay_tile_t *  ctx,
   snapmk_bank_release( ctx ); /* if snapmk failed before releasing it */
 
   /* A completed full snapshot becomes the base of later incrementals.
-     A full skipped before accdb resets its delta keeps the old base. */
+     A full skipped for lack of a usable file keeps the old base. */
   if( FD_LIKELY( !ctx->snapmk.incremental ) ) {
-    if( FD_LIKELY( success ) )                                  ctx->snapmk.base_slot = slot;
-    else if( FD_LIKELY( err!=FD_BACKUP_ERR_NO_USABLE_FILE &&
-                        err!=FD_BACKUP_ERR_NO_ACCOUNT_SPACE ) ) ctx->snapmk.base_slot = ULONG_MAX;
+    if( FD_LIKELY( success ) )                                ctx->snapmk.base_slot = slot;
+    else if( FD_LIKELY( err!=FD_BACKUP_ERR_NO_USABLE_FILE ) ) ctx->snapmk.base_slot = ULONG_MAX;
   }
 
   if( FD_LIKELY( success ) ) {
