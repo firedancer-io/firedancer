@@ -4284,10 +4284,10 @@ maybe_verify_shred_version( fd_replay_tile_t * ctx ) {
     }
   }
 
-  /* The configured shred version is the post-restart one.  Compare it
-     only on the boot bank: before boot the hard forks are the full
-     snapshot's, predating the restart. */
-  if( FD_UNLIKELY( ctx->wfs_enabled && !ctx->is_booted && ctx->expected_shred_version ) ) return;
+  /* Compare only on the boot bank.  Before boot the hard forks may be
+     from a full snapshot that predates a hard fork in the incremental
+     snapshot. */
+  if( FD_UNLIKELY( !ctx->is_booted ) ) return;
 
   if( FD_LIKELY( ctx->shred_version && (ctx->expected_shred_version || ctx->ipecho_shred_version) ) ) {
     ushort expected_shred_version = ctx->expected_shred_version ? ctx->expected_shred_version : ctx->ipecho_shred_version;

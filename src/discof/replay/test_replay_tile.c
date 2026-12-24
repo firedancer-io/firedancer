@@ -5805,6 +5805,19 @@ test_wfs_done_before_boot( fd_wksp_t * wksp ) {
   FD_LOG_NOTICE(( "pass: test_wfs_done_before_boot" ));
 }
 
+static int
+shred_version_verify_aborts( fd_replay_tile_t * ctx ) {
+  pid_t pid = fork();
+  FD_TEST( pid>=0 );
+  if( !pid ) {
+    maybe_verify_shred_version( ctx );
+    _exit( 0 );
+  }
+  int status;
+  FD_TEST( waitpid( pid, &status, 0 )==pid );
+  return WIFEXITED( status ) && WEXITSTATUS( status )==1;
+}
+
 static void
 test_wfs_shred_version_deferral( void ) {
   static fd_replay_tile_t ctx[1];
@@ -5819,15 +5832,35 @@ test_wfs_shred_version_deferral( void ) {
   ctx->is_booted   = 0;
   maybe_verify_shred_version( ctx );
 
-  /* WFS disabled, matching versions: completes normally. */
-  ctx->wfs_enabled            = 0;
+  /* Non-WFS, not booted: deferral fires for both expected and ipecho. */
+  ctx->wfs_enabled = 0;
+  maybe_verify_shred_version( ctx );
+
+  ctx->expected_shred_version = 0;
+  ctx->ipecho_shred_version   = 1234;
+  maybe_verify_shred_version( ctx );
+
+  /* Config vs ipecho mismatch stays fatal even before boot. */
+  ctx->expected_shred_version = 4321;
+  FD_TEST( shred_version_verify_aborts( ctx ) );
+
+  /* Booted: mismatch against expected or ipecho is fatal. */
+  ctx->is_booted              = 1;
+  ctx->ipecho_shred_version   = 0;
+  ctx->expected_shred_version = 1234;
+  FD_TEST( shred_version_verify_aborts( ctx ) );
+
+  ctx->expected_shred_version = 0;
+  ctx->ipecho_shred_version   = 1234;
+  FD_TEST( shred_version_verify_aborts( ctx ) );
+
+  /* Matching versions after boot complete normally (WFS off and on). */
+  ctx->ipecho_shred_version   = 0;
   ctx->expected_shred_version = 9999;
   ctx->shred_version          = 9999;
   maybe_verify_shred_version( ctx );
 
-  /* WFS active and booted: the comparison runs, and matches. */
   ctx->wfs_enabled = 1;
-  ctx->is_booted   = 1;
   maybe_verify_shred_version( ctx );
 
   FD_LOG_NOTICE(( "pass: test_wfs_shred_version_deferral" ));
