@@ -120,13 +120,14 @@
             "type": "Tuple",
             "description": "Time this tile spent flushing the account write buffer, by phase; subset of the tile's Busy regime",
             "aliases": {
-                "all": ["disk_reserve", "disk_write", "index_insert", "stake_delegation"]
+                "all": ["disk_reserve", "disk_write", "index_insert", "stake_delegation", "lthash"]
             },
             "fields": {
                 "disk_reserve":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Reserving space in the accounts database file, including partition growth" },
                 "disk_write":       { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Writing the account write buffer to the accounts database file" },
                 "index_insert":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Inserting written accounts into the accounts database index" },
-                "stake_delegation": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Updating stake delegations" }
+                "stake_delegation": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Updating stake delegations" },
+                "lthash":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Computing accounts LtHash for snapshot verification" }
             }
         },
         "disk_write_duration_nanos": {

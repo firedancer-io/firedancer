@@ -66,6 +66,7 @@ fd_config_extract_podf( uchar *        pod,
   CFG_POP_ARRAY( cstr,   snapshots.sources.servers                           );
   CFG_POP      ( bool,   snapshots.incremental_snapshots                     );
   CFG_POP      ( bool,   snapshots.genesis_download                          );
+  CFG_POP      ( bool,   snapshots.enable_lthash_verification                );
   CFG_POP      ( uint,   snapshots.max_full_snapshots_to_keep                );
   CFG_POP      ( uint,   snapshots.max_incremental_snapshots_to_keep         );
   CFG_POP      ( uint,   snapshots.max_retry_abort                           );

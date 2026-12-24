@@ -1626,6 +1626,7 @@ deliberate exception with lint-allow="<rule id>")
     <int value="1" name="DiskWrite" label="Writing the account write buffer to the accounts database file" />
     <int value="2" name="IndexInsert" label="Inserting written accounts into the accounts database index" />
     <int value="3" name="StakeDelegation" label="Updating stake delegations" />
+    <int value="4" name="Lthash" label="Computing accounts LtHash for snapshot verification" />
 </enum>
 
 <enum name="SnapshotStreamState">

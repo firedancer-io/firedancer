@@ -475,6 +475,10 @@ telemetry = true
     # will exit with an error.
     genesis_download = true
 
+    # If true, compute the accounts LtHash while loading a snapshot and
+    # reject the snapshot if it does not match the manifest.
+    enable_lthash_verification = false
+
     # Controls how many snapshots are allowed to be kept in the
     # snapshots directory on disk.
     #

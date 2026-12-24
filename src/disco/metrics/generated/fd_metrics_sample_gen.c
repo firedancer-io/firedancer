@@ -3044,7 +3044,7 @@ static fd_metrics_sample_field_t const fields_snapdc[ 47 ] = {
   { 0, 0U, FD_METRICS_SAMPLE_CLOSE, NULL, 0UL },
 };
 
-static fd_metrics_sample_field_t const fields_snapin[ 76 ] = {
+static fd_metrics_sample_field_t const fields_snapin[ 77 ] = {
   { FD_METRICS_GAUGE_TILE_PID_OFF, 8U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_GAUGE_TILE_TID_OFF, 9U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_GAUGE_TILE_LAST_CPU_INDEX_OFF, 10U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
@@ -3101,6 +3101,7 @@ static fd_metrics_sample_field_t const fields_snapin[ 76 ] = {
   { FD_METRICS_COUNTER_SNAPIN_FLUSH_REGIME_DURATION_NANOS_DISK_WRITE_OFF, 2U, FD_METRICS_SAMPLE_NS, NULL, 0UL },
   { FD_METRICS_COUNTER_SNAPIN_FLUSH_REGIME_DURATION_NANOS_INDEX_INSERT_OFF, 3U, FD_METRICS_SAMPLE_NS, NULL, 0UL },
   { FD_METRICS_COUNTER_SNAPIN_FLUSH_REGIME_DURATION_NANOS_STAKE_DELEGATION_OFF, 4U, FD_METRICS_SAMPLE_NS, NULL, 0UL },
+  { FD_METRICS_COUNTER_SNAPIN_FLUSH_REGIME_DURATION_NANOS_LTHASH_OFF, 5U, FD_METRICS_SAMPLE_NS, NULL, 0UL },
   { 0, 0U, FD_METRICS_SAMPLE_CLOSE, NULL, 0UL },
   { FD_METRICS_HISTOGRAM_SNAPIN_DISK_WRITE_DURATION_NANOS_OFF, 32U, FD_METRICS_SAMPLE_OPEN, NULL, 0UL },
   { FD_METRICS_HISTOGRAM_SNAPIN_DISK_WRITE_DURATION_NANOS_OFF+0, 1U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
@@ -5167,7 +5168,7 @@ fd_metrics_sample_schema_t const fd_metrics_sample_tiles[] = {
   { "snapct", 41U, fields_snapct, 56UL, 647UL },
   { "snapld", 42U, fields_snapld, 39UL, 519UL },
   { "snapdc", 43U, fields_snapdc, 47UL, 577UL },
-  { "snapin", 44U, fields_snapin, 76UL, 871UL },
+  { "snapin", 44U, fields_snapin, 77UL, 882UL },
   { "metric", 45U, fields_metric, 42UL, 560UL },
   { "rpc", 46U, fields_rpc, 148UL, 1629UL },
   { "diag", 47U, fields_diag, 94UL, 1076UL },

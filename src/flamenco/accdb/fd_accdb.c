@@ -3549,6 +3549,10 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
                                ulong *             accounts_loaded,
                                ulong *             out_replaced_lamports,
                                ulong *             out_ignored_lamports,
+                               ulong *             old_offsets,
+                               ulong *             old_lamports,
+                               uint *              old_sizes,
+                               uchar *             old_execs,
                                uchar *             results ) {
 #define CHAIN_LOCKED (UINT_MAX-1U)
 
@@ -3695,6 +3699,13 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
     else if( cross_existing )      results[ i ] = FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS;
     else                           results[ i ] = FD_ACCDB_SNAPSHOT_WRITE_REPLACED;
 
+    if( FD_UNLIKELY( prev && prev->lamports ) ) {
+      if( old_offsets  ) old_offsets [ i ] = fd_accdb_acc_offset( prev );
+      if( old_lamports ) old_lamports[ i ] = prev->lamports;
+      if( old_sizes    ) old_sizes   [ i ] = FD_ACCDB_SIZE_DATA( prev->executable_size );
+      if( old_execs    ) old_execs   [ i ] = (uchar)FD_ACCDB_SIZE_EXEC( prev->executable_size );
+    }
+
     if( FD_UNLIKELY( existing ) ) {
       accmeta = existing;
       ulong old_sz = sizeof(fd_accdb_disk_meta_t) + FD_ACCDB_SIZE_DATA( accmeta->executable_size );
@@ -3755,6 +3766,21 @@ fini:
   return result;
 
 #undef CHAIN_LOCKED
+}
+
+void
+fd_accdb_snapshot_read( fd_accdb_t * accdb,
+                        ulong        off,
+                        void *       buf,
+                        ulong        sz ) {
+  read_full( accdb, off, buf, sz );
+}
+
+void
+fd_accdb_snapshot_readahead( fd_accdb_t * accdb,
+                             ulong        off,
+                             ulong        sz ) {
+  read_start( accdb, off, sz );
 }
 
 static void

@@ -76,6 +76,7 @@ struct fd_configf {
 
     int  incremental_snapshots;
     int  genesis_download;
+    int  enable_lthash_verification;
     uint max_full_snapshots_to_keep;
     uint max_incremental_snapshots_to_keep;
     uint max_retry_abort;

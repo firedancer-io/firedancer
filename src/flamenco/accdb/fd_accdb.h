@@ -688,6 +688,11 @@ fd_accdb_snapshot_reserve_write( fd_accdb_t * accdb,
    results receives one FD_ACCDB_SNAPSHOT_WRITE_* code per account.
    Not meaningful when -1 is returned.
 
+   When non-NULL, old_offsets, old_lamports, old_sizes (data length in
+   bytes) and old_execs (0 or 1) receive the superseded version's
+   metadata for each REPLACED or REPLACED_CROSS entry, captured under
+   the chain lock before any in-place overwrite.
+
    fork_id controls recovery behavior:
 
      USHORT_MAX, full-snapshot mode.  Existing entries with the same
@@ -720,7 +725,29 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
                                ulong *             accounts_loaded,
                                ulong *             out_replaced_lamports,
                                ulong *             out_ignored_lamports,
+                               ulong *             old_offsets,
+                               ulong *             old_lamports,
+                               uint *              old_sizes,
+                               uchar *             old_execs,
                                uchar *             results );
+
+/* fd_accdb_snapshot_read reads sz bytes at file offset off from the
+   accounts file into buf.  Intended for reading replaced snapshot
+   records while compaction is disabled during snapshot loading. */
+
+void
+fd_accdb_snapshot_read( fd_accdb_t * accdb,
+                        ulong        off,
+                        void *       buf,
+                        ulong        sz );
+
+/* fd_accdb_snapshot_readahead starts reading sz bytes at file offset
+   off from the accounts file without waiting. */
+
+void
+fd_accdb_snapshot_readahead( fd_accdb_t * accdb,
+                             ulong        off,
+                             ulong        sz );
 
 /* fd_accdb_background performs one unit of background work.
 
