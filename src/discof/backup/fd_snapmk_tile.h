@@ -57,6 +57,11 @@
 #define FD_SNAPMK_MSG_CTRL_ERROR 7 /* stop work and drain queued data */
 #define FD_SNAPMK_MSG_CTRL_FAIL  8 /* reset and acknowledge */
 
+/* RELEASED (no payload): snapmk no longer reads the snapshot bank (the
+   manifest and status cache are written).  Sent once per snapshot,
+   before CREATED or FAILED, unless it fails earlier. */
+#define FD_SNAPMK_MSG_RELEASED 9
+
 /* fd_snapmk_msg_found_t signals that a pre-existing snapshot was found
    on the file system.  That snapshot comes from a previous run or was
    just downloaded by the snapshot loading pipeline.

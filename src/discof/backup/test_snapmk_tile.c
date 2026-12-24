@@ -59,6 +59,7 @@ test_seek( int     fd,
 #undef fd_banks_bank_query
 
 #include <pthread.h>
+#include <sys/mman.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/resource.h>
@@ -199,6 +200,7 @@ check_start_error( fd_snapmk_t * ctx,
   FD_TEST( !pthread_join( thread, NULL ) );
 
   FD_TEST( seq==(recycle ? 3UL : 2UL) && meta[seq-1UL].sig==FD_SNAPMK_MSG_FAILED );
+  for( ulong i=0UL; i<seq; i++ ) FD_TEST( meta[ i ].sig!=FD_SNAPMK_MSG_RELEASED );
   fd_snapmk_msg_failed_t const * failed = fd_chunk_to_laddr_const( out, meta[seq-1UL].chunk );
   FD_TEST( failed->slot==44UL && failed->err==FD_BACKUP_ERR_WRITE_FAILED );
   FD_TEST( ctx->metrics.snapshots_failed[ FD_METRICS_ENUM_SNAP_TYPE_V_FULL_IDX ]==failed_before+1UL );
@@ -551,7 +553,6 @@ check_cancel( int             incremental,
               fd_backup_err_t err,
               int             expected_result ) {
   static fd_snapmk_t ctx[1];
-  static fd_bank_t bank[1];
   static fd_backup_overrun_t overrun[1];
   FD_TEST( !ctx->error );
   ctx->in_kind[0] = IN_KIND_SNAPRD;
@@ -559,7 +560,6 @@ check_cancel( int             incremental,
   ctx->in_kind[2] = IN_KIND_SNAPZP+1;
   overrun->slot[0].seq = UINT_MAX;
   ctx->overrun = overrun;
-  ctx->bank    = bank;
   ctx->bank->f.slot = 42UL;
   ctx->incremental = incremental;
   ctx->base_slot = incremental ? 40UL : ULONG_MAX;
@@ -679,11 +679,46 @@ check_cancel( int             incremental,
   }
 }
 
+/* snapmk releases the bank once the status cache is written, then moves
+   on to the accounts. */
+static void
+check_status_cache_done( void ) {
+  for( int incremental=0; incremental<2; incremental++ ) {
+    static fd_snapmk_t ctx[1];
+    memset( ctx, 0, sizeof(fd_snapmk_t) );
+    fd_frag_meta_t meta[16] = {0};
+    fd_frag_meta_t * mcache = meta;
+    ulong depth = 16UL, seq = 0UL, credits = 16UL, min_credits = 16UL;
+    int reliable = 1;
+    fd_stem_context_t stem[1] = {{
+      .mcaches = &mcache, .seqs = &seq, .depths = &depth,
+      .cr_avail = &credits, .min_cr_avail = &min_credits,
+      .cr_decrement_amount = 1UL, .out_reliable = &reliable
+    }};
+    uchar out[4096] __attribute__((aligned(FD_CHUNK_ALIGN)));
+    ctx->out.mem     = out;
+    ctx->out.wmark   = (sizeof(out)-sizeof(fd_snapmk_msg_t))/FD_CHUNK_SZ;
+    atomic_ulong file_off = 0UL;
+    ctx->file_off_p  = &file_off;
+    ctx->snap_fd     = memfd_create( "status_cache_done", 0U );
+    FD_TEST( ctx->snap_fd>=0 );
+    ctx->incremental = incremental;
+    ctx->state       = SNAPMK_STATE_STATUS_CACHE;
+
+    snapmk_status_cache_done( ctx, stem );
+    FD_TEST( seq==1UL && meta[0].sig==FD_SNAPMK_MSG_RELEASED );
+    FD_TEST( ctx->state==( incremental ? SNAPMK_STATE_ACCDB_DELTA : SNAPMK_STATE_ACCDB_CACHE ) );
+    FD_TEST( !ctx->error && !(atomic_load( &file_off )%4096UL) );
+    FD_TEST( !close( ctx->snap_fd ) );
+  }
+}
+
 int
 main( int     argc,
       char ** argv ) {
   fd_boot( &argc, &argv );
   check_disk_flush();
+  check_status_cache_done();
   check_done_replies();
   check_file_errors();
   check_pool_loss();

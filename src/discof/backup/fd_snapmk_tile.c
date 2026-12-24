@@ -175,8 +175,8 @@ struct fd_snapmk {
   ulong zp_ack_pending;   /* compressors yet to acknowledge FLUSH, DONE or FAIL */
 
   fd_banks_t *    banks;
-  fd_bank_t *     bank;
-  fd_pubkey_t     leader; /* slot leader of bank */
+  fd_bank_t       bank[1]; /* copy, plain fields only (outlives the bank) */
+  fd_pubkey_t     leader;  /* slot leader of bank */
   fd_txncache_t * txncache;
   fd_ssmanifest_writer_t manifest_writer[1];
   fd_txncache_writer_t   txncache_writer[1];
@@ -759,7 +759,6 @@ snapmk_status_cache( fd_snapmk_t * ctx ) {
       zip_append( ctx, zero, pad );
     }
     zip_end_frame( ctx );
-    ctx->state = SNAPMK_STATE_EOF_MARKER;
     return 0;
   }
   ctx->raw_buf.size    += chunk_sz;
@@ -1262,8 +1261,6 @@ snapmk_manifest_chunk( fd_snapmk_t * ctx ) {
     ctx->raw_buf.size += ctx->manifest_pad;
   }
   zip_flush( ctx, ZSTD_e_end );
-  zip_align( ctx );
-  ctx->accounts_start_time = fd_log_wallclock();
   return 0;
 }
 
@@ -1373,7 +1370,8 @@ snapmk_msg_publish( fd_snapmk_t *       ctx,
   case FD_SNAPMK_MSG_FOUND:   sz = sizeof(fd_snapmk_msg_found_t);   break;
   case FD_SNAPMK_MSG_CTRL_READ:
   case FD_SNAPMK_MSG_CTRL_ERROR:
-  case FD_SNAPMK_MSG_CTRL_FAIL: sz = 0UL; break;
+  case FD_SNAPMK_MSG_CTRL_FAIL:
+  case FD_SNAPMK_MSG_RELEASED: sz = 0UL; break;
   default:
     FD_LOG_CRIT(( "invalid msg_type %lu", msg_type ));
   }
@@ -1503,6 +1501,18 @@ snapshot_event_init( fd_snapmk_t const *          ctx,
   ev->zstd_strategy    = snapshot_zstd_strategy( zstd_params.strategy );
 }
 
+/* snapmk_status_cache_done moves on to the accounts.  Nothing after
+   this reads replay's bank, so replay gets it back. */
+
+static void
+snapmk_status_cache_done( fd_snapmk_t *       ctx,
+                          fd_stem_context_t * stem ) {
+  zip_align( ctx );
+  ctx->accounts_start_time = fd_log_wallclock();
+  snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_RELEASED );
+  ctx->state = ctx->incremental ? SNAPMK_STATE_ACCDB_DELTA : SNAPMK_STATE_ACCDB_CACHE;
+}
+
 /* after_credit runs every run loop iteration, provided that all out
    links have at least STEM_BURST credit available, or check_credit
    passed. */
@@ -1544,7 +1554,8 @@ after_credit( fd_snapmk_t *       ctx,
   case SNAPMK_STATE_MANIFEST:
     *charge_busy = 1;
     if( FD_UNLIKELY( !snapmk_manifest_chunk( ctx ) ) ) {
-      ctx->state = ctx->incremental ? SNAPMK_STATE_ACCDB_DELTA : SNAPMK_STATE_ACCDB_CACHE;
+      snapmk_status_cache_prepare( ctx );
+      ctx->state = SNAPMK_STATE_STATUS_CACHE;
     }
     break;
   case SNAPMK_STATE_ACCDB_CACHE:
@@ -1581,18 +1592,15 @@ after_credit( fd_snapmk_t *       ctx,
     break;
   case SNAPMK_STATE_ACCDB_DISK_FINISH:
   case SNAPMK_STATE_ACCDB_DELTA_FINISH: {
-    /* accounts done, snapzp workers idle; now process status cache */
+    /* accounts done, snapzp workers idle */
     if( FD_UNLIKELY( !snapmk_seek( ctx, FD_IO_SEEK_TYPE_END, &ctx->pool_sz[ ctx->snap_idx ] ) ) ) break;
-    snapmk_status_cache_prepare( ctx );
-    ctx->state = SNAPMK_STATE_STATUS_CACHE;
+    ctx->state = SNAPMK_STATE_EOF_MARKER;
     break;
   }
   case SNAPMK_STATE_STATUS_CACHE:
     /* process status cache piece wise */
     *charge_busy = 1;
-    if( FD_UNLIKELY( !snapmk_status_cache( ctx ) ) ) {
-      ctx->state = SNAPMK_STATE_EOF_MARKER;
-    }
+    if( FD_UNLIKELY( !snapmk_status_cache( ctx ) && !ctx->error ) ) snapmk_status_cache_done( ctx, stem );
     break;
   case SNAPMK_STATE_EOF_MARKER:
     /* all data written to snapshot, file not yet structurally clean;
@@ -1848,7 +1856,7 @@ snap_start( fd_snapmk_t *                  ctx,
 
   fd_bank_t * bank = fd_banks_bank_query( ctx->banks, msg->bank_idx );
   FD_TEST( bank );
-  ctx->bank = bank;
+  fd_memcpy( ctx->bank, bank, sizeof(fd_bank_t) );
 
   int incremental = msg->slot!=msg->base_slot;
   if( FD_UNLIKELY( incremental ) ) {

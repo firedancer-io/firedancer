@@ -4339,7 +4339,7 @@ snapmk_start( fd_replay_tile_t *  ctx,
   ctx->snapmk.incremental = !!incremental;
 
   /* Snapmk reads the bank's epoch credits in place, so they stay
-     pinned in memory until snapmk_done. */
+     pinned in memory until snapmk_bank_release. */
   FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( bank ), bank->epoch_credits_fork_id ) );
 
   /* Send SNAP_START message to snapmk. */
@@ -4368,43 +4368,55 @@ snapmk_start( fd_replay_tile_t *  ctx,
   }
 
   /* update internal state */
-  ctx->snapmk.active = 1;
+  ctx->snapmk.active    = 1;
+  ctx->snapmk.bank_held = 1;
 }
 
-/* snapmk_done reacts to the snapmk tile reporting completion. */
+/* snapmk_bank_release drops the snapshot bank reference, if still
+   held. */
+
+static void
+snapmk_bank_release( fd_replay_tile_t * ctx ) {
+  if( !ctx->snapmk.bank_held ) return;
+  fd_bank_t * bank = fd_banks_bank_query( ctx->banks, ctx->snapmk.bank_idx );
+  FD_CHECK_CRIT( bank, "invalid snapmk.bank_idx" );
+  FD_CHECK_CRIT( bank->refcnt > 0UL, "invalid snapmk.bank_idx refcnt" );
+  fd_epoch_credits_view_fini( ctx->snapmk.epoch_credits_view );
+  bank->refcnt--;
+  ctx->snapmk.bank_held = 0;
+}
+
+/* snapmk_done reacts to the snapmk tile reporting completion of the
+   snapshot at slot. */
 
 static void
 snapmk_done( fd_replay_tile_t *  ctx,
              fd_stem_context_t * stem,
-             fd_backup_err_t     err ) {
+             fd_backup_err_t     err,
+             ulong               slot ) {
   (void)stem;
   int success = err==FD_BACKUP_SUCCESS;
 
   FD_CHECK_CRIT( ctx->snapmk.active, "spurious snap complete msg (not creating snapshot)" );
 
-  /* release bank */
-  fd_bank_t * bank = fd_banks_bank_query( ctx->banks, ctx->snapmk.bank_idx );
-  FD_CHECK_CRIT( bank, "invalid snapmk.bank_idx" );
-  FD_CHECK_CRIT( bank->refcnt > 0UL, "invalid snapmk.bank_idx refcnt" );
+  snapmk_bank_release( ctx ); /* if snapmk failed before releasing it */
 
   /* A completed full snapshot becomes the base of later incrementals.
      A full skipped before accdb resets its delta keeps the old base. */
   if( FD_LIKELY( !ctx->snapmk.incremental ) ) {
-    if( FD_LIKELY( success ) )                                ctx->snapmk.base_slot = bank->f.slot;
+    if( FD_LIKELY( success ) )                                ctx->snapmk.base_slot = slot;
     else if( FD_LIKELY( err!=FD_BACKUP_ERR_NO_USABLE_FILE ) ) ctx->snapmk.base_slot = ULONG_MAX;
   }
 
   if( FD_LIKELY( success ) ) {
     if( FD_UNLIKELY( ctx->snapmk.incremental ) ) {
-      ctx->snapmk.snap_finished_incr = bank->f.slot;
+      ctx->snapmk.snap_finished_incr = slot;
       ctx->snapmk.snap_produced_incr_cnt++;
     } else {
-      ctx->snapmk.snap_finished_full = bank->f.slot;
+      ctx->snapmk.snap_finished_full = slot;
     }
   }
 
-  fd_epoch_credits_view_fini( ctx->snapmk.epoch_credits_view );
-  bank->refcnt--;
   ctx->snapmk.active = 0;
 }
 
@@ -4435,16 +4447,21 @@ msg_snapmk( fd_replay_tile_t *  ctx,
     }
     break;
   }
-  case FD_SNAPMK_MSG_CREATED:
-    snapmk_done( ctx, stem, FD_BACKUP_SUCCESS );
+  case FD_SNAPMK_MSG_RELEASED:
+    snapmk_bank_release( ctx );
     break;
+  case FD_SNAPMK_MSG_CREATED: {
+    fd_snapmk_msg_created_t const * created = fd_chunk_to_laddr( ctx->in[ in_idx ].mem, chunk );
+    snapmk_done( ctx, stem, FD_BACKUP_SUCCESS, created->slot );
+    break;
+  }
   case FD_SNAPMK_MSG_FAILED: {
     fd_snapmk_msg_failed_t const * failed = fd_chunk_to_laddr( ctx->in[ in_idx ].mem, chunk );
     if( failed->err==FD_BACKUP_ERR_MISSING_BASE && failed->base_slot==ctx->snapmk.base_slot ) {
       ctx->snapmk.base_slot          = ULONG_MAX;
       ctx->snapmk.snap_finished_incr = 0UL;
     }
-    snapmk_done( ctx, stem, failed->err );
+    snapmk_done( ctx, stem, failed->err, failed->slot );
     break;
   }
   default:
@@ -5146,6 +5163,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->drain_rotor_fecs      = 0;
   ctx->supports_leader       = fd_topo_find_tile( topo, "pack", 0UL )!=ULONG_MAX;
   ctx->snapmk.active                        = 0;
+  ctx->snapmk.bank_held                     = 0;
   ctx->snapmk.supported                     = fd_topo_find_tile( topo, "snapmk", 0UL )!=ULONG_MAX;
   ctx->snapmk.scheduled_at_slot             = ULONG_MAX;
   ctx->snapmk.full_interval_blocks          = tile->replay.full_snapshot_interval_blocks;

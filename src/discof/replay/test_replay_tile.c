@@ -1787,9 +1787,15 @@ test_wait_info_produced_incr_cnt( fd_wksp_t * wksp ) {
   root->refcnt++;
   FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
   ctx->snapmk.active      = 1;
+  ctx->snapmk.bank_held   = 1;
   ctx->snapmk.incremental = 1;
-  snapmk_done( ctx, NULL, FD_BACKUP_SUCCESS );
+  ulong held = root->refcnt;
+  for( int i=0; i<2; i++ ) msg_snapmk( ctx, NULL, FD_SNAPMK_MSG_RELEASED, in_idx, chunk0 ); /* dropped once */
+  FD_TEST( ctx->snapmk.active && root->refcnt==held-1UL );
   FD_TEST( !ctx->snapmk.epoch_credits_view->credits );
+  msg->created.slot = 700UL;
+  msg_snapmk( ctx, NULL, FD_SNAPMK_MSG_CREATED, in_idx, chunk0 );
+  FD_TEST( !ctx->snapmk.active && root->refcnt==held-1UL );
   FD_TEST( ctx->snapmk.snap_finished_incr==700UL );
   FD_TEST( ctx->snapmk.snap_produced_incr_cnt==1UL );
 
@@ -1798,8 +1804,9 @@ test_wait_info_produced_incr_cnt( fd_wksp_t * wksp ) {
   root->refcnt++;
   FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
   ctx->snapmk.active      = 1;
+  ctx->snapmk.bank_held   = 1;
   ctx->snapmk.incremental = 0;
-  snapmk_done( ctx, NULL, FD_BACKUP_SUCCESS );
+  snapmk_done( ctx, NULL, FD_BACKUP_SUCCESS, 700UL );
   FD_TEST( !ctx->snapmk.epoch_credits_view->credits );
   FD_TEST( ctx->snapmk.snap_finished_full==700UL );
   FD_TEST( ctx->snapmk.snap_produced_incr_cnt==1UL );
@@ -1810,6 +1817,7 @@ test_wait_info_produced_incr_cnt( fd_wksp_t * wksp ) {
   root->refcnt++;
   FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
   ctx->snapmk.active      = 1;
+  ctx->snapmk.bank_held   = 1;
   ctx->snapmk.incremental = 1;
   msg_snapmk( ctx, NULL, FD_SNAPMK_MSG_FAILED, in_idx, chunk0 );
   FD_TEST( !ctx->snapmk.epoch_credits_view->credits );
@@ -1823,6 +1831,7 @@ test_wait_info_produced_incr_cnt( fd_wksp_t * wksp ) {
   root->refcnt++;
   FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
   ctx->snapmk.active      = 1;
+  ctx->snapmk.bank_held   = 1;
   ctx->snapmk.incremental = 1;
   msg_snapmk( ctx, NULL, FD_SNAPMK_MSG_FAILED, in_idx, chunk0 );
   FD_TEST( !ctx->snapmk.active && root->refcnt==refcnt && ctx->snapmk.base_slot==ULONG_MAX );
@@ -1836,6 +1845,7 @@ test_wait_info_produced_incr_cnt( fd_wksp_t * wksp ) {
   root->refcnt++;
   FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
   ctx->snapmk.active      = 1;
+  ctx->snapmk.bank_held   = 1;
   ctx->snapmk.incremental = 0;
   msg_snapmk( ctx, NULL, FD_SNAPMK_MSG_FAILED, in_idx, chunk0 );
   FD_TEST( !ctx->snapmk.active && root->refcnt==refcnt );
@@ -1850,6 +1860,7 @@ test_wait_info_produced_incr_cnt( fd_wksp_t * wksp ) {
   root->refcnt++;
   FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
   ctx->snapmk.active      = 1;
+  ctx->snapmk.bank_held   = 1;
   ctx->snapmk.incremental = 0;
   msg_snapmk( ctx, NULL, FD_SNAPMK_MSG_FAILED, in_idx, chunk0 );
   FD_TEST( !ctx->snapmk.active && root->refcnt==refcnt );
