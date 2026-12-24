@@ -1117,6 +1117,19 @@ write_iov( fd_accdb_t *   accdb,
   }
 }
 
+/* read_start starts reading sz bytes at off from disk, without waiting.
+   One readahead() may load as little as the disk's read_ahead_kb
+   (128 KiB by default), so longer reads are split. */
+
+#define READAHEAD_MAX (128UL<<10)
+
+static void
+read_start( fd_accdb_t * accdb,
+            ulong        off,
+            ulong        sz ) {
+  for( ulong o=0UL; o<sz; o+=READAHEAD_MAX ) readahead( accdb->fd, (long)( off+o ), fd_ulong_min( sz-o, READAHEAD_MAX ) );
+}
+
 /* read_full reads sz bytes at file offset off into buf.  preadv2, not
    pread: callers such as exec tiles allow only preadv2 on the accounts fd. */
 
@@ -2641,7 +2654,7 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
 
   for( ulong k=0UL; k<cold_cnt && cold_cnt>1UL; k++ ) {
     fd_accdb_accmeta_t const * m = &accdb->acc_pool[ acc[ cold[ k ] ] ];
-    readahead( accdb->fd, (long)fd_accdb_acc_offset( m ), rec_sz( m->executable_size ) );
+    if( FD_LIKELY( m->lamports ) ) read_start( accdb, fd_accdb_acc_offset( m ), rec_sz( m->executable_size ) );
   }
 
   for( ulong k=0UL; k<cold_cnt; k++ ) {
