@@ -569,9 +569,9 @@ fd_accdb_shmem_partition_info( fd_accdb_shmem_t const *          accdb,
 
 int
 fd_accdb_shmem_nearly_full( fd_accdb_shmem_t const * accdb ) {
-  ulong used    = FD_VOLATILE_CONST( accdb->shmetrics->accounts_total ) + FD_VOLATILE_CONST( accdb->deferred_acc_cnt );
-  ulong reserve = fd_ulong_max( accdb->max_accounts/100UL, 1UL );
-  return used+reserve>=accdb->max_accounts;
+  /* no later than writes start to wait (fd_accdb.c wait_acc_space) */
+  ulong reserve = fd_ulong_max( accdb->max_accounts/100UL, fd_accdb_shmem_acc_open_max( accdb ) );
+  return fd_accdb_shmem_acc_used( accdb )+reserve>=accdb->max_accounts;
 }
 
 FD_STATIC_ASSERT( sizeof(((fd_accdb_shmem_writer_barrier_t *)0)->bits)*8UL==FD_ACCDB_MAX_JOINERS, barrier_width );

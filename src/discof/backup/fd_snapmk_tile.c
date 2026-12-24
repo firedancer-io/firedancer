@@ -59,6 +59,7 @@
 #include <stdatomic.h>
 
 #include "fd_snapmk_tile.h"
+#include "fd_snapsv_tile.h" /* FD_SNAPSV_WAKE_PERIOD */
 
 #include "fd_backup.h"
 #include "fd_snap_pool.h"
@@ -787,15 +788,21 @@ snapmk_eof_marker( fd_snapmk_t * ctx ) {
 }
 
 static void
-snapmk_unlock( fd_snapmk_t * ctx ) {
+snap_pool_unlock( fd_snapmk_t const * ctx,
+                  uint                idx ) {
   struct flock lock = {
     .l_type   = F_UNLCK,
     .l_whence = SEEK_SET
   };
-  if( FD_UNLIKELY( fcntl( ctx->snap_fd, F_SETLK, &lock ) ) ) {
+  if( FD_UNLIKELY( fcntl( FD_SNAP_FD( idx ), F_SETLK, &lock ) ) ) {
     FD_LOG_ERR(( "fcntl(F_UNLCK, %s) failed: %i-%s",
-                 ctx->pool[ ctx->snap_idx ].name, errno, fd_io_strerror( errno ) ));
+                 ctx->pool[ idx ].name, errno, fd_io_strerror( errno ) ));
   }
+}
+
+static void
+snapmk_unlock( fd_snapmk_t * ctx ) {
+  snap_pool_unlock( ctx, ctx->snap_idx );
   ctx->snap_fd = -1;
 }
 
@@ -945,6 +952,7 @@ static int
 snapmk_fail_result( fd_backup_err_t err ) {
   if( err==FD_BACKUP_ERR_TOO_MANY_ACCOUNTS )     return FD_EVENT_SNAPSHOT_CREATED_RESULT_TOO_MANY_INCREMENTAL_ACCOUNTS;
   if( err==FD_BACKUP_ERR_CANCELLED )             return FD_EVENT_SNAPSHOT_CREATED_RESULT_CANCELLED;
+  if( err==FD_BACKUP_ERR_NO_ACCOUNT_SPACE )      return FD_EVENT_SNAPSHOT_CREATED_RESULT_CANCELLED;
   if( err==FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE ) return FD_EVENT_SNAPSHOT_CREATED_RESULT_NOT_ENOUGH_DISK_SPACE;
   return FD_EVENT_SNAPSHOT_CREATED_RESULT_WRITE_FAILED;
 }
@@ -1690,7 +1698,8 @@ after_credit( fd_snapmk_t *       ctx,
     fd_backup_err_t err = ctx->error;
     if( err!=FD_BACKUP_ERR_TOO_MANY_ACCOUNTS ) {
       char const * reason = "write failed";
-      if( err==FD_BACKUP_ERR_CANCELLED )             reason = "accounts database is almost out of space (increase [accounts.max_accounts])";
+      if( err==FD_BACKUP_ERR_CANCELLED ||
+          err==FD_BACKUP_ERR_NO_ACCOUNT_SPACE )      reason = "accounts database is almost out of space (increase [accounts.max_accounts])";
       if( err==FD_BACKUP_ERR_NOT_ENOUGH_DISK_SPACE ) reason = "not enough disk space";
       if( err==FD_BACKUP_ERR_SHORT_WRITE )           reason = "short write";
       if( err==FD_BACKUP_ERR_MISSING_BASE )          reason = "missing full snapshot";
@@ -1811,23 +1820,44 @@ snap_pool_select( fd_snapmk_t const * ctx ) {
   return slot_idx;
 }
 
-static int
-snap_pool_recycle( fd_snapmk_t *       ctx,
-                   fd_stem_context_t * stem ) {
-  fd_backup_inode_t * inode = &ctx->pool[ ctx->snap_idx ];
-  if( inode->full_slot==ULONG_MAX ) return snapmk_check_active( ctx );
+/* snap_pool_lock takes a completed snapshot file before it is recycled.
+   It asks consumers to unlock it first (snapsv does right away).
+   Returns 0 if another program keeps it locked, after reporting it to
+   consumers again.  Waiting for it would hold up rooting. */
 
-  /* Ask consumers to unlock before waiting for the file. */
-  snapmk_report_deleted( ctx, stem, ctx->snap_idx );
+#define SNAP_LOCK_TRIES (1000UL)
+#define SNAP_LOCK_WAIT  ((long)1e5) /* nanoseconds */
+FD_STATIC_ASSERT( (long)SNAP_LOCK_TRIES*SNAP_LOCK_WAIT>FD_SNAPSV_WAKE_PERIOD, lock_wait );
+
+static int
+snap_pool_lock( fd_snapmk_t *       ctx,
+                fd_stem_context_t * stem,
+                uint                idx ) {
+  if( ctx->pool[ idx ].full_slot==ULONG_MAX ) return 1;
+  snapmk_report_deleted( ctx, stem, idx );
 
   struct flock lock = {
     .l_type   = F_WRLCK,
     .l_whence = SEEK_SET
   };
-  if( FD_UNLIKELY( fcntl( ctx->snap_fd, F_SETLKW, &lock ) ) ) {
-    FD_LOG_ERR(( "fcntl(F_SETLKW, %s) failed: %i-%s",
-                 inode->name, errno, fd_io_strerror( errno ) ));
+  for( ulong i=0UL; i<SNAP_LOCK_TRIES; i++ ) {
+    if( FD_LIKELY( !fcntl( FD_SNAP_FD( idx ), F_SETLK, &lock ) ) ) return 1;
+    if( FD_UNLIKELY( errno!=EAGAIN && errno!=EACCES ) ) {
+      FD_LOG_ERR(( "fcntl(F_SETLK, %s) failed: %i-%s",
+                   ctx->pool[ idx ].name, errno, fd_io_strerror( errno ) ));
+    }
+    fd_log_sleep( SNAP_LOCK_WAIT );
   }
+  FD_LOG_WARNING(( "snapshot file %s/%s is locked by another program, skipping reuse", ctx->snap_dir, ctx->pool[ idx ].name ));
+  snapmk_report_file( ctx, stem, idx );
+  return 0;
+}
+
+static int
+snap_pool_recycle( fd_snapmk_t * ctx ) {
+  fd_backup_inode_t * inode = &ctx->pool[ ctx->snap_idx ];
+  if( inode->full_slot==ULONG_MAX ) return snapmk_check_active( ctx );
+
   if( FD_UNLIKELY( !snap_pool_unshared( ctx, ctx->snap_idx ) ) ) {
     ctx->error = FD_BACKUP_ERR_WRITE_FAILED;
     return 0;
@@ -1918,8 +1948,12 @@ snap_start( fd_snapmk_t *                  ctx,
              "snapshot-%lu-%s.tar.zst", ctx->bank->slot, encoded_hash ) );
   }
 
+  /* It would only be given up, after taking an old snapshot's file and
+     resetting accdb's delta. */
+  if( FD_UNLIKELY( !ctx->error && fd_accdb_shmem_nearly_full( ctx->accdb_shmem ) ) ) ctx->error = FD_BACKUP_ERR_NO_ACCOUNT_SPACE;
+
   uint snap_idx = ctx->error ? UINT_MAX : snap_pool_select( ctx );
-  if( FD_UNLIKELY( snap_idx==UINT_MAX ) ) {
+  if( FD_UNLIKELY( snap_idx==UINT_MAX || !snap_pool_lock( ctx, stem, snap_idx ) ) ) {
     if( !ctx->error ) ctx->error = FD_BACKUP_ERR_NO_USABLE_FILE;
     ctx->state = SNAPMK_STATE_FAIL;
     return -1;
@@ -1933,6 +1967,8 @@ snap_start( fd_snapmk_t *                  ctx,
   if( FD_UNLIKELY( sync_ack==FD_ACCDB_SNAPSHOT_SYNC_FAIL ) ) {
     FD_LOG_WARNING(( "cannot create incremental snapshot, too many accounts changed (increase [snapshots.max_incremental_snapshot_accounts])" ));
     snapshot_sync_transition( ctx, FD_ACCDB_SNAPSHOT_SYNC_FAIL, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
+    snap_pool_unlock( ctx, snap_idx );
+    snapmk_report_file( ctx, stem, snap_idx );
     ctx->error = FD_BACKUP_ERR_TOO_MANY_ACCOUNTS;
     ctx->state = SNAPMK_STATE_FAIL;
     return -1;
@@ -1944,7 +1980,7 @@ snap_start( fd_snapmk_t *                  ctx,
   atomic_store_explicit( ctx->file_off_p, 0UL, memory_order_relaxed );
   ctx->snap_idx = snap_idx;
   ctx->snap_fd  = FD_SNAP_FD( snap_idx );
-  if( FD_UNLIKELY( !snap_pool_recycle( ctx, stem ) ) ) return -1;
+  if( FD_UNLIKELY( !snap_pool_recycle( ctx ) ) ) return -1;
 
   snapmk_msg_alloc( ctx )->started = (fd_snapmk_msg_started_t) {
     .slot      = ctx->bank->slot,
