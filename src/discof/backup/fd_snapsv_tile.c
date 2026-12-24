@@ -1426,12 +1426,9 @@ newest_snap( fd_snapsv_t * ctx,
     for( ulong i=0UL; i<ele_max; i++ ) {
       snap_entry_t * e = &entry0[ i ];
       if( snap_map_ele_is_free( e ) ) continue;
-      if( !e->is_zstd ) continue;
+      if( !e->key.is_zstd ) continue;
       if( e->key.base_slot!=base_slot ) continue;
-      if( entry ) {
-        if( e->key.slot<entry->key.slot ) continue;
-        if( e->key.slot==entry->key.slot && ( !e->key.is_zstd || entry->key.is_zstd ) ) continue;
-      }
+      if( entry && e->key.slot<=entry->key.slot ) continue;
       entry = e;
     }
   }

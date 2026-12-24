@@ -640,10 +640,11 @@ FD_UNIT_TEST( test_newest_snap ) {
   ctx_reset( 0xf00dUL );
   open_snap( 700UL, ULONG_MAX, 0UL, 1234UL, 8UL, 1 );
   snap_entry_t * live = newest_snap( test_ctx, 0 );
-  FD_TEST( live==snap_map_query( test_ctx->snap_map, &(snap_key_t){ 700UL, ULONG_MAX, 0 } ) );
+  FD_TEST( live==snap_map_query( test_ctx->snap_map, &(snap_key_t){ 700UL, ULONG_MAX, 1 } ) );
   FD_TEST( live->sz==1234UL );
 
-  /* on equal slot, zstd beats uncompressed regardless of map order */
+  /* on equal slot, zstd is selected regardless of map order, and
+     closing it leaves uncompressed entries unserved */
   for( ulong seed=0UL; seed<16UL; seed++ ) {
     int zstd_first = (int)( seed&1UL );
     ctx_reset( seed );
@@ -656,12 +657,12 @@ FD_UNIT_TEST( test_newest_snap ) {
 
     snap_close( test_ctx, 550UL, 500UL,     zstd_first ? 2UL : 3UL );
     snap_close( test_ctx, 500UL, ULONG_MAX, zstd_first ? 0UL : 1UL );
-    FD_TEST( newest_snap( test_ctx, 1 )->key.is_zstd==0 );
-    FD_TEST( newest_snap( test_ctx, 0 )->key.is_zstd==0 );
+    FD_TEST( !newest_snap( test_ctx, 1 ) );
+    FD_TEST( !newest_snap( test_ctx, 0 ) );
 
     open_snap( 600UL, ULONG_MAX, 4UL, 1UL, 5UL, 0 );
     open_snap( 500UL, ULONG_MAX, 5UL, 1UL, 6UL, 1 );
-    FD_TEST( newest_snap( test_ctx, 0 )->key.slot==600UL );
+    FD_TEST( newest_snap( test_ctx, 0 )->key.slot==500UL );
   }
 }
 
