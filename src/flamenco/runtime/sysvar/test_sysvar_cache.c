@@ -69,7 +69,7 @@ test_sysvar_cache_env_create( test_sysvar_cache_env_t * env,
   ulong l = FD_LAYOUT_INIT;
   l = FD_LAYOUT_APPEND( l, fd_banks_align(),            sizeof(fd_banks_t) );
   l = FD_LAYOUT_APPEND( l, alignof(fd_bank_t),          sizeof(fd_bank_t) );
-  l = FD_LAYOUT_APPEND( l, fd_blockhash_queues_align(), fd_blockhash_queues_footprint( 2UL, 1UL ) );
+  l = FD_LAYOUT_APPEND( l, fd_blockhash_queues_align(), fd_blockhash_queues_footprint( 2UL ) );
   ulong bank_mem_sz = FD_LAYOUT_FINI( l, fd_banks_align() );
 
   void * bank_mem = fd_wksp_alloc_laddr( wksp, fd_banks_align(), bank_mem_sz, wksp_tag );
@@ -79,10 +79,10 @@ test_sysvar_cache_env_create( test_sysvar_cache_env_t * env,
   FD_SCRATCH_ALLOC_INIT( alloc, bank_mem );
   fd_banks_t * banks = FD_SCRATCH_ALLOC_APPEND( alloc, fd_banks_align(),            sizeof(fd_banks_t) );
   fd_bank_t *  bank  = FD_SCRATCH_ALLOC_APPEND( alloc, alignof(fd_bank_t),          sizeof(fd_bank_t) );
-  void *       bhq_m = FD_SCRATCH_ALLOC_APPEND( alloc, fd_blockhash_queues_align(), fd_blockhash_queues_footprint( 2UL, 1UL ) );
+  void *       bhq_m = FD_SCRATCH_ALLOC_APPEND( alloc, fd_blockhash_queues_align(), fd_blockhash_queues_footprint( 2UL ) );
   FD_TEST( FD_SCRATCH_ALLOC_FINI( alloc, fd_banks_align() )==(ulong)bank_mem+bank_mem_sz );
 
-  fd_blockhash_queues_t * bhqs = fd_blockhash_queues_join( fd_blockhash_queues_new( bhq_m, 2UL, 1UL, 0UL ) );
+  fd_blockhash_queues_t * bhqs = fd_blockhash_queues_join( fd_blockhash_queues_new( bhq_m, 2UL, 0UL ) );
   FD_TEST( bhqs );
   banks->blockhash_queues_offset = (ulong)bhqs - (ulong)banks;
   bank->banks_data_offset        = (ulong)bank - (ulong)banks;

@@ -776,17 +776,12 @@ fd_check_transaction_age( fd_bank_t *         bank,
                           fd_txn_out_t *      txn_out ) {
 
   fd_blockhash_queues_t *     bhqs             = fd_bank_blockhash_queues( bank );
-  fd_blockhashes_t const *    block_hash_queue = fd_blockhash_queues_query( bhqs, bank->blockhash_queues_fork_id );
+  fd_blockhashes_t const *    block_hash_queue = fd_blockhash_queues_peek( bhqs, bank->blockhash_queues_fork_id );
   fd_blockhash_info_t const * last_bhash_info  = block_hash_queue ? fd_blockhashes_peek_last( block_hash_queue ) : NULL;
   if( FD_UNLIKELY( !last_bhash_info ) ) {
     FD_LOG_CRIT(( "blockhash queue is %s", block_hash_queue ? "empty" : "unavailable" ));
   }
-  fd_hash_t last_blockhash        = last_bhash_info->hash;
-  ulong     last_lamports_per_sig = last_bhash_info->lamports_per_signature;
 
-  /* check_transaction_age */
-  fd_hash_t   next_durable_nonce   = {0};
-  fd_durable_nonce_from_blockhash( &next_durable_nonce, &last_blockhash );
   ushort      recent_blockhash_off = TXN( txn_in->txn )->recent_blockhash_off;
   fd_hash_t * recent_blockhash     = (fd_hash_t *)((uchar *)txn_in->txn->payload + recent_blockhash_off);
 
@@ -795,10 +790,15 @@ fd_check_transaction_age( fd_bank_t *         bank,
      age to see if it is valid. */
 
   int age_valid = fd_blockhashes_check_age( block_hash_queue, recent_blockhash, FD_SYSVAR_RECENT_HASHES_CAP );
-  fd_blockhash_queues_query_fini( bhqs );
-  if( age_valid ) {
+  if( FD_LIKELY( age_valid ) ) {
     return FD_RUNTIME_EXECUTE_SUCCESS;
   }
+
+  /* check_transaction_age */
+  fd_hash_t last_blockhash        = last_bhash_info->hash;
+  ulong     last_lamports_per_sig = last_bhash_info->lamports_per_signature;
+  fd_hash_t next_durable_nonce    = {0};
+  fd_durable_nonce_from_blockhash( &next_durable_nonce, &last_blockhash );
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/runtime/src/bank/check_transactions.rs#L225-L237 */
   /* check_and_load_message_nonce_account */
