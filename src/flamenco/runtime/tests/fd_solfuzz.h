@@ -41,6 +41,10 @@ struct fd_solfuzz_runner {
   fd_solcap_writer_t * solcap;
   void *               solcap_file; /* FILE * */
 
+  void *               events_sink;
+  void *               events_slot_diffs;
+  int                  events_fd;
+
   fd_runtime_stack_t * runtime_stack;
 
   int enable_vm_tracing;

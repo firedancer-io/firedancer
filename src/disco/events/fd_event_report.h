@@ -22,6 +22,24 @@
 #include "../../tango/mcache/fd_mcache.h"
 #include "../../tango/dcache/fd_dcache.h"
 
+struct fd_event_report_iov {
+  void const * base;
+  ulong        sz;
+};
+
+typedef struct fd_event_report_iov fd_event_report_iov_t;
+
+/* Optional synchronous sink callback for single-threaded / offline
+   runners (e.g. fixture harnesses) without an event tile or tango link.
+   NULL on all production tiles. */
+struct fd_event_reporter;
+typedef struct fd_event_reporter fd_event_reporter_t;
+
+typedef void (* fd_event_emit_fn_t)( fd_event_reporter_t *         r,
+                                     ulong                         type,
+                                     fd_event_report_iov_t const * iov,
+                                     ulong                         iov_cnt );
+
 struct fd_event_reporter {
   fd_frag_meta_t * mcache;  /* mcache of the event link (joined) */
   ulong            depth;   /* mcache depth */
@@ -38,9 +56,9 @@ struct fd_event_reporter {
   ulong            link_id;
   fd_sleep_wake_t  wake[ FD_SLEEP_BITS_CNT ];
   ulong            wake_cnt;
-};
 
-typedef struct fd_event_reporter fd_event_reporter_t;
+  fd_event_emit_fn_t emit_fn;
+};
 
 /* The thread-local reporter for the currently running tile, or NULL if the
    tile has no event link. */
@@ -71,13 +89,6 @@ fd_event_reporter_join( fd_event_reporter_t * r,
 #define FD_EVENT_SIG_TYPE( sig ) ( (ulong)(sig)&0xFFUL )
 #define FD_EVENT_SIG_SZ( sig )   ( (ulong)(sig)>>8 )
 
-struct fd_event_report_iov {
-  void const * base;
-  ulong        sz;
-};
-
-typedef struct fd_event_report_iov fd_event_report_iov_t;
-
 /* fd_event_report_ publishes a single event of sz bytes (the serialized
    fd_event_<name>_t struct) to the event link.  type is the event schema
    id, carried with the byte size in the frag sig (see FD_EVENT_SIG) so the
@@ -101,6 +112,11 @@ fd_event_report_( ulong        type,
   if( FD_UNLIKELY( !r ) ) return; /* no event link / telemetry off */
 
   FD_TEST( type<=0xFFUL );
+  if( FD_UNLIKELY( r->emit_fn ) ) {
+    fd_event_report_iov_t iov = { .base = event, .sz = sz };
+    r->emit_fn( r, type, &iov, 1UL );
+    return;
+  }
   FD_TEST( sz<=r->mtu );
 
   ulong tspub = fd_frag_meta_ts_comp( fd_tickcount() );
@@ -121,6 +137,10 @@ fd_event_report_gather_( ulong                         type,
   if( FD_UNLIKELY( !r ) ) return; /* no event link / telemetry off */
 
   FD_TEST( type<=0xFFUL );
+  if( FD_UNLIKELY( r->emit_fn ) ) {
+    r->emit_fn( r, type, iov, iov_cnt );
+    return;
+  }
   ulong sz = 0UL;
   for( ulong i=0UL; i<iov_cnt; i++ ) {
     FD_TEST( iov[ i ].sz<=r->mtu-sz );
