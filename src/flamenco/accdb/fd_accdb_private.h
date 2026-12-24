@@ -683,13 +683,14 @@ struct fd_accdb_shmem_private {
   ulong snapshot_sync __attribute__((aligned(64)));
 
   /* Old account versions kept for the running snapshot (fd_accdb.c
-     "Snapshot keep").  Written by T2 only.
+     "Snapshot keep").  Written by T2 only, off the line every write
+     reads.
 
      snap_gen     generation of the snapshot's root, UINT_MAX if none
      keep_moving  keep_map chain being moved to, UINT_MAX if none
      keep_cnt     versions in keep_map
      keep_sweep   next keep_map chain to free */
-  uint  snap_gen;
+  uint  snap_gen __attribute__((aligned(64)));
   uint  keep_moving;
   ulong keep_cnt;
   ulong keep_sweep;
@@ -753,7 +754,7 @@ struct fd_accdb_shmem_private {
 
   uint  deferred_acc_head;
   uint  deferred_acc_tail;
-  ulong deferred_acc_cnt; /* unlinked, but not back in acc_pool yet */
+  ulong deferred_acc_cnt; /* freed, but not back in acc_pool yet */
   ulong deferred_epoch; /* epoch tag of the retired batch (accs and fork slots) */
 
   /* T2-only chain (through pool.next) of fork pool slots retired with
@@ -792,6 +793,25 @@ struct fd_accdb_shmem_private {
 
   ulong magic; /* ==FD_ACCDB_SHMEM_MAGIC */
 };
+
+/* fd_accdb_shmem_acc_used returns the number of acc_pool entries in use.
+   Freed ones count until no reader can hold them.  An entry being freed
+   may count twice, but is never missed. */
+
+static inline ulong
+fd_accdb_shmem_acc_used( fd_accdb_shmem_t const * shmem ) {
+  ulong used = FD_VOLATILE_CONST( shmem->shmetrics->accounts_total );
+  FD_COMPILER_MFENCE();
+  return used + FD_VOLATILE_CONST( shmem->deferred_acc_cnt );
+}
+
+/* fd_accdb_shmem_acc_open_max bounds the entries that writes acquired
+   but not released yet can still take: a join has one bracket open. */
+
+static inline ulong
+fd_accdb_shmem_acc_open_max( fd_accdb_shmem_t const * shmem ) {
+  return shmem->joiner_cnt_max*( shmem->bundle_enabled ? FD_ACCDB_MAX_ACQUIRE_CNT : FD_ACCDB_MAX_TX_ACCOUNT_LOCKS );
+}
 
 static inline uint *
 fd_accdb_shmem_keep_map( fd_accdb_shmem_t const * shmem ) {

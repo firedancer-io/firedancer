@@ -1845,19 +1845,22 @@ test_wait_info_produced_incr_cnt( fd_wksp_t * wksp ) {
   FD_TEST( ctx->snapmk.snap_produced_incr_cnt==1UL );
 
   /* A full skipped before starting accdb keeps the existing base. */
-  ctx->snapmk.base_slot          = 600UL;
-  ctx->snapmk.snap_finished_full = 600UL;
-  msg->failed = (fd_snapmk_msg_failed_t){ .base_slot = ULONG_MAX, .err = FD_BACKUP_ERR_NO_USABLE_FILE };
-  root->refcnt++;
-  FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
-  ctx->snapmk.active      = 1;
-  ctx->snapmk.bank_held   = 1;
-  ctx->snapmk.incremental = 0;
-  msg_snapmk( ctx, NULL, FD_SNAPMK_MSG_FAILED, in_idx, chunk0 );
-  FD_TEST( !ctx->snapmk.active && root->refcnt==refcnt );
-  FD_TEST( !ctx->snapmk.epoch_credits_view->credits );
-  FD_TEST( ctx->snapmk.base_slot==600UL );
-  FD_TEST( ctx->snapmk.snap_finished_full==600UL );
+  fd_backup_err_t const skipped[] = { FD_BACKUP_ERR_NO_USABLE_FILE, FD_BACKUP_ERR_NO_ACCOUNT_SPACE };
+  for( ulong i=0UL; i<2UL; i++ ) {
+    ctx->snapmk.base_slot          = 600UL;
+    ctx->snapmk.snap_finished_full = 600UL;
+    msg->failed = (fd_snapmk_msg_failed_t){ .base_slot = ULONG_MAX, .err = skipped[ i ] };
+    root->refcnt++;
+    FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
+    ctx->snapmk.active      = 1;
+    ctx->snapmk.bank_held   = 1;
+    ctx->snapmk.incremental = 0;
+    msg_snapmk( ctx, NULL, FD_SNAPMK_MSG_FAILED, in_idx, chunk0 );
+    FD_TEST( !ctx->snapmk.active && root->refcnt==refcnt );
+    FD_TEST( !ctx->snapmk.epoch_credits_view->credits );
+    FD_TEST( ctx->snapmk.base_slot==600UL );
+    FD_TEST( ctx->snapmk.snap_finished_full==600UL );
+  }
 
   /* A failed full invalidates the base for subsequent incrementals. */
   ctx->snapmk.base_slot          = 700UL;
@@ -2415,24 +2418,37 @@ test_snapmk_release_before_completion( fd_wksp_t * wksp ) {
   FD_TEST( ctx->published_root_slot==103UL );
   FD_TEST( ctx->snapmk.scheduled_held );
 
-  /* Once it is done, 104 roots.  The snapshot waits for account space,
-     then the next root triggers snapmk. */
+  /* Once it is done, 104 roots.  Its snapshot starts even with little
+     account space (snapmk gives it up then), as it must be of 104. */
   ctx->snapmk.active     = 0;
   mock_accdb_nearly_full = 1;
   FD_TEST( try_advance_published_root( ctx, test_stem ) );
   FD_TEST( ctx->published_root_slot==104UL );
-  FD_TEST( !ctx->snapmk.active && ctx->snapmk.scheduled_at_slot==104UL && !b4->refcnt );
-  mock_accdb_nearly_full = 0;
+  FD_TEST( !ctx->snapmk.scheduled_held );
+  FD_TEST( ctx->snapmk.active==1 && ctx->snapmk.bank_held==1 );
+  FD_TEST( ctx->snapmk.scheduled_at_slot==ULONG_MAX );
+  FD_TEST( b4->refcnt==1UL );
+  msg->failed = (fd_snapmk_msg_failed_t){ .slot = 104UL, .err = FD_BACKUP_ERR_CANCELLED };
+  msg_snapmk( ctx, test_stem, FD_SNAPMK_MSG_FAILED, in_idx, chunk0 );
+  FD_TEST( !b4->refcnt );
+
+  /* A periodic one waits for account space instead */
+  ctx->caught_up                     = 1;
+  ctx->snapmk.full_interval_blocks   = 1UL;
+  ctx->snapmk.next_full_block_height = 0UL;
   fd_hash_t id5 = { .ul = { 105UL } };
   fd_bank_t * b5 = add_block( ctx, b4, 105UL, &id5 );
   ctx->consensus_root      = id5;
   ctx->consensus_root_slot = 105UL;
   FD_TEST( try_advance_published_root( ctx, test_stem ) );
-  FD_TEST( ctx->published_root_slot==105UL );
-  FD_TEST( !ctx->snapmk.scheduled_held );
-  FD_TEST( ctx->snapmk.active==1 && ctx->snapmk.bank_held==1 );
-  FD_TEST( ctx->snapmk.scheduled_at_slot==ULONG_MAX );
-  FD_TEST( b5->refcnt==1UL );
+  FD_TEST( ctx->published_root_slot==105UL && !ctx->snapmk.active && !b5->refcnt );
+  mock_accdb_nearly_full = 0;
+  fd_hash_t id6 = { .ul = { 106UL } };
+  fd_bank_t * b6 = add_block( ctx, b5, 106UL, &id6 );
+  ctx->consensus_root      = id6;
+  ctx->consensus_root_slot = 106UL;
+  FD_TEST( try_advance_published_root( ctx, test_stem ) );
+  FD_TEST( ctx->published_root_slot==106UL && ctx->snapmk.active && b6->refcnt==1UL );
 
   FD_LOG_NOTICE(( "pass: test_snapmk_release_before_completion" ));
 }
@@ -5461,37 +5477,6 @@ test_flh_switch_superseded( fd_wksp_t * wksp,
   FD_LOG_NOTICE(( "pass: test_flh_switch_superseded (how=%d)", how ));
 }
 
-/* While a snapshot is given up for lack of account space, no block
-   starts, except ours.  Those already started go on. */
-
-static void
-test_wait_snapshot( fd_wksp_t * wksp ) {
-  static fd_replay_tile_t ctx[ 1 ];
-  fd_hash_t root_id = { .ul = { 0xBEEFUL } };
-  fd_hash_t id1     = { .ul = { 201UL } };
-  fd_hash_t mr9[ 2 ] = { { .ul = { 9001UL } }, { .ul = { 9002UL } } };
-  fd_hash_t mr10    = { .ul = { 10001UL } };
-  setup_ag_leader_ctx( ctx, wksp, &root_id, &id1 );
-  mock_sched_capacity  = ULONG_MAX;
-  mock_sched_drained   = 1;
-  mock_sched_lane_wait = 0;
-  FD_TEST( !deliver_rotor_fec( ctx, 9UL, 0U, 1UL, &id1, &mr9[ 0 ], 0, 0 ) );
-
-  ulong used = fd_banks_pool_used_cnt( ctx->banks );
-  mock_accdb_nearly_full = 1;
-  ctx->snapmk.active     = 1;
-  FD_TEST( deliver_rotor_fec( ctx, 10UL, 0U, 1UL, &id1, &mr10, 0, 0 )==1 );
-  FD_TEST( fd_banks_pool_used_cnt( ctx->banks )==used );
-  FD_TEST( !deliver_rotor_fec( ctx, 9UL, FD_FEC_SHRED_CNT, 1UL, &id1, &mr9[ 1 ], 0, 0 ) );
-  FD_TEST( try_become_leader( ctx, test_stem, FD_METRICS_SAMPLE_REASON_LEADER_START, 0UL ) );
-
-  ctx->snapmk.active = 0; /* given up: nothing left to wait for */
-  FD_TEST( !deliver_rotor_fec( ctx, 10UL, 0U, 1UL, &id1, &mr10, 0, 0 ) );
-  FD_TEST( fd_banks_pool_used_cnt( ctx->banks )==used+2UL );
-  mock_accdb_nearly_full = 0;
-  FD_LOG_NOTICE(( "pass: test_wait_snapshot" ));
-}
-
 /* Our leader FECs bind to the existing leader bank and never enter
    sched, so a full sched or a full bank pool must not hold them back
    the way it holds back other FECs. */
@@ -6069,8 +6054,6 @@ main( int     argc,
   for( int how=0; how<3; how++ ) { test_flh_switch_superseded( wksp, how ); fd_wksp_reset( wksp, 42U ); }
   for( int how=0; how<3; how++ ) { test_flh_switch_superseded_parent_frozen( wksp, how ); fd_wksp_reset( wksp, 42U ); }
   test_ag_leader_fec_not_gated( wksp );
-  fd_wksp_reset( wksp, 42U );
-  test_wait_snapshot( wksp );
   fd_wksp_reset( wksp, 42U );
   test_snapmk_start_leader_after_epoch_rollover( wksp );
   fd_wksp_reset( wksp, 42U );

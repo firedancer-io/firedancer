@@ -197,9 +197,9 @@ ulong const *
 fd_accdb_shmem_snapshot_sync( fd_accdb_shmem_t const * accdb );
 
 /* fd_accdb_shmem_nearly_full returns 1 if the index is running out of
-   entries (<1% left).  Unrooted account versions and those kept for a
-   snapshot share it, so give up the snapshot rather than the validator.
-   Freed entries count as used until no reader can hold them. */
+   entries (about 1% left).  Unrooted account versions and those kept for
+   a snapshot share it, so give up the snapshot.  Writes wait for that
+   once no more than those already open still fit. */
 
 int
 fd_accdb_shmem_nearly_full( fd_accdb_shmem_t const * accdb );

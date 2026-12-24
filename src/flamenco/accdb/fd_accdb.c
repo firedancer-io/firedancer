@@ -1688,7 +1688,6 @@ deferred_acc_append( fd_accdb_t * accdb,
   FD_VOLATILE( accmeta->map.next ) = shmem->deferred_acc_head;
   if( shmem->deferred_acc_head==UINT_MAX ) shmem->deferred_acc_tail = acc_idx;
   shmem->deferred_acc_head = acc_idx;
-  shmem->deferred_acc_cnt++;
 }
 
 /* acc_splice removes a version from its acc_map chain.  Only the accdb
@@ -1718,6 +1717,7 @@ acc_retire( fd_accdb_t * accdb,
             uint         acc_idx ) {
   fd_accdb_accmeta_t * meta = &accdb->acc_pool[ acc_idx ];
   off_swap( accdb, meta, FD_ACCDB_OFF_DEAD, FD_ACCDB_DATA_ES( FD_VOLATILE_CONST( meta->data ) ) );
+  FD_VOLATILE( accdb->shmem->deferred_acc_cnt ) = accdb->shmem->deferred_acc_cnt+1UL;  /* first, see fd_accdb_shmem_acc_used */
   FD_ATOMIC_FETCH_AND_SUB( &accdb->shmem->shmetrics->accounts_total, 1UL );
   accdb->metrics->accounts_deleted++;
 }
@@ -1739,8 +1739,8 @@ acc_unlink( fd_accdb_t * accdb,
    map of the same accmetas.  Everything else is freed as usual, so at
    most one version per account is kept, no matter how often it changes.
    (Rooting a fork frees the older versions of what it wrote, and
-   release does not add one to the root, so an account has at most one
-   version with key.generation<=snap_gen when a snapshot starts.)
+   release checks writes to rooted forks, so the versions with
+   key.generation<=snap_gen are one per account and do not change.)
 
    Snapshot readers look in acc_map, then in keep_map.  acc_keep never
    lets them miss a version in both:
@@ -1748,9 +1748,10 @@ acc_unlink( fd_accdb_t * accdb,
      neither map (fd_accdb_keep_head waits)
    - by accmeta index: the KEPT bit is set before it leaves acc_map
 
-   Kept versions are freed when the snapshot is done (DONE), a few per
-   background pass, before the producer gets IDLE back.  The producer
-   gives up if the index is nearly full (fd_snapmk_tile.c). */
+   Kept versions are freed when the snapshot is done (DONE), a few with
+   each batch the background retires.  The producer gets IDLE back once
+   their entries can be used again.  It gives up if the index is nearly
+   full (fd_snapmk_tile.c), and writes wait for that (wait_acc_space). */
 
 static void
 acc_keep( fd_accdb_t * accdb,
@@ -2142,27 +2143,9 @@ background_release( fd_accdb_t * accdb ) {
   return 1;
 }
 
-/* retire_batch publishes done and gives everything unlinked or retired
-   since the last batch one grace period. */
-
-static void
-retire_batch( fd_accdb_t *    accdb,
-              fd_accdb_done_t done ) {
-  fd_accdb_shmem_t * shmem = accdb->shmem;
-  if( FD_LIKELY( shmem->deferred_acc_head!=UINT_MAX || shmem->deferred_fork_head.val!=USHORT_MAX ) ) {
-    shmem->deferred_epoch = FD_ATOMIC_FETCH_AND_ADD( &shmem->epoch, 1UL );
-    done.retiring         = 1U;
-  }
-
-  fd_racesan_hook( "accdb_requests:pre_done" );
-  FD_COMPILER_MFENCE();
-  FD_VOLATILE( shmem->done.u ) = done.u;
-  FD_COMPILER_MFENCE();
-}
-
 /* background_requests applies the root and purge requests published
    since the last pass, then retires everything they unlinked as one
-   batch.  Returns 1 if it did any work.
+   batch.  Returns 1 if it applied any request.
 
    A request's purges are applied before its root, and fd_accdb_advance_root
    requests a level's sibling purges together with the level, so no
@@ -2176,9 +2159,20 @@ background_requests( fd_accdb_t * accdb ) {
      and the tile keeps doing other work. */
   if( FD_UNLIKELY( !background_release( accdb ) ) ) return 0;
 
+  /* The snapshot is done: free some of what it kept with this batch,
+     even if there are always new requests.  Once nothing is left, the
+     last of it was released above. */
+  int sweep = 0;
+  if( FD_UNLIKELY( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_DONE ) ) {
+    shmem->snap_gen = UINT_MAX;
+    sweep           = !!shmem->keep_cnt;
+    if( FD_LIKELY( !sweep ) ) fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
+  }
+
   fd_accdb_req_t  req  = { .u = FD_VOLATILE_CONST( shmem->req.u ) };
   fd_accdb_done_t done = shmem->done;
-  if( FD_LIKELY( done.root_gen==req.root_gen && done.purge_seq==req.purge_seq ) ) return 0;
+  int requests = done.root_gen!=req.root_gen || done.purge_seq!=req.purge_seq;
+  if( FD_LIKELY( !requests && !sweep ) ) return 0;
   FD_COMPILER_MFENCE();
 
   /* The newest purge_cnt forks of the chain are the ones not yet
@@ -2200,8 +2194,19 @@ background_requests( fd_accdb_t * accdb ) {
     root_level( accdb, root->child_id );
   }
 
-  retire_batch( accdb, done );
-  return 1;
+  if( FD_UNLIKELY( sweep ) ) keep_sweep( accdb );
+
+  /* One grace period for everything unlinked or retired in this pass. */
+  if( FD_LIKELY( shmem->deferred_acc_head!=UINT_MAX || shmem->deferred_fork_head.val!=USHORT_MAX ) ) {
+    shmem->deferred_epoch = FD_ATOMIC_FETCH_AND_ADD( &shmem->epoch, 1UL );
+    done.retiring         = 1U;
+  }
+
+  fd_racesan_hook( "accdb_requests:pre_done" );
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( shmem->done.u ) = done.u;
+  FD_COMPILER_MFENCE();
+  return requests;
 }
 
 ulong
@@ -2527,6 +2532,22 @@ background_compact( fd_accdb_t * accdb,
   FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
 }
 
+/* wait_acc_space holds back a new write while a snapshot is produced and
+   the free entries may not cover it on top of the writes already open.
+   The producer sees the index nearly full and gives up, which frees what
+   was kept.  Called before the write holds anything (an epoch, lines,
+   reservations), so neither that nor other tiles wait on it. */
+
+static inline void
+wait_acc_space( fd_accdb_t const * accdb ) {
+  fd_accdb_shmem_t const * shmem = accdb->shmem;
+  while( FD_UNLIKELY( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )!=FD_ACCDB_SNAPSHOT_SYNC_IDLE &&
+                      fd_accdb_shmem_acc_used( shmem )+fd_accdb_shmem_acc_open_max( shmem )>shmem->max_accounts ) ) {
+    fd_racesan_hook( "accdb_acquire:wait_acc_space" );
+    FD_SPIN_PAUSE();
+  }
+}
+
 #define RESERVATION_TYPE_SIMPLE            (0)
 #define RESERVATION_TYPE_MAYBE_PROGRAMDATA (1)
 #define RESERVATION_TYPE_ALREADY_RESERVED  (2)
@@ -2545,6 +2566,10 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
 
   ulong max_acquire_cnt = accdb->shmem->bundle_enabled ? FD_ACCDB_MAX_ACQUIRE_CNT : FD_ACCDB_MAX_TX_ACCOUNT_LOCKS;
   FD_TEST( pubkeys_cnt<=max_acquire_cnt );
+
+  int writes = 0;
+  for( ulong i=0UL; i<pubkeys_cnt; i++ ) writes |= writable[ i ];
+  if( FD_LIKELY( writes ) ) wait_acc_space( accdb );
 
   FD_TEST( FD_VOLATILE_CONST( *accdb->my_epoch_slot )==ULONG_MAX );
   FD_COMPILER_MFENCE();
@@ -2979,6 +3004,13 @@ release_inner( fd_accdb_t * accdb,
     uint s = a->_staging;
     if( FD_LIKELY( !a->commit ) ) { line_free( accdb, s ); continue; }
 
+    /* A fork is frozen once its rooting is requested.  It can only be
+       filled in place while there is no snapshot, and not with a second
+       version of an account ("Snapshot keep" relies on both). */
+    FD_CHECK_CRIT( a->_generation>FD_VOLATILE_CONST( accdb->shmem->req.root_gen ) ||
+                   ( FD_VOLATILE_CONST( accdb->shmem->snap_gen )==UINT_MAX && ( a->_acc==UINT_MAX || a->_overwrite ) ),
+                   "account written on a fork after it was rooted" );
+
     /* A zero-lamport account is stored without data */
     if( FD_UNLIKELY( !a->lamports ) ) a->data_len = 0UL;
 
@@ -3040,10 +3072,7 @@ release_inner( fd_accdb_t * accdb,
       continue;
     }
 
-    /* New version: fill its line, or write it to disk if there is none.
-       On the root, nothing would free the older one ("Snapshot keep"). */
-    FD_CHECK_CRIT( a->_acc==UINT_MAX || a->_fork_id!=FD_VOLATILE_CONST( accdb->shmem->root_fork_id.val ),
-                   "account written on a fork after it was rooted" );
+    /* New version: fill its line, or write it to disk if there is none */
     accdb->metrics->accounts_committed_new_per_class[ c ]++;
     uint                    D   = commit_dst( accdb, c, s );
     ulong                   off = FD_ACCDB_OFF_DIRTY( D );
@@ -3915,18 +3944,14 @@ fd_accdb_background( fd_accdb_t * accdb,
   ulong * snap_sync_p = &shmem->snapshot_sync;
   ulong   snap_sync   = fd_accdb_snapshot_sync_state( snap_sync_p );
 
-  /* Before the requests below, so that they keep nothing more */
-  if( FD_UNLIKELY( snap_sync==FD_ACCDB_SNAPSHOT_SYNC_DONE ) ) shmem->snap_gen = UINT_MAX;
-
   /* The batch a pass retires is usually free to release right away
      (no reader mid-epoch).  A held batch keeps the tile busy, so it
      does not park with it.  A call that applies requests does nothing
      else, as before: single-threaded joins without a compaction buffer
-     call it once after a purge.  Except DONE, or a steady stream of
-     requests would hold up the snapshot producer. */
+     call it once after a purge. */
   int requests = background_requests( accdb );
   if( FD_UNLIKELY( !background_release( accdb ) ) ) *charge_busy = 1;
-  if( FD_UNLIKELY( requests && snap_sync!=FD_ACCDB_SNAPSHOT_SYNC_DONE ) ) {
+  if( FD_UNLIKELY( requests ) ) {
     *charge_busy = 1;
     return;
   }
@@ -3938,11 +3963,7 @@ fd_accdb_background( fd_accdb_t * accdb,
       background_preevict( accdb, charge_busy, 0 );
       return;
     case FD_ACCDB_SNAPSHOT_SYNC_DONE:
-      if( FD_LIKELY( !shmem->done.retiring ) ) {
-        keep_sweep( accdb );
-        retire_batch( accdb, shmem->done );
-      }
-      if( FD_LIKELY( !shmem->keep_cnt ) ) fd_accdb_snapshot_sync_advance( snap_sync_p, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
+      /* freeing what it kept, see background_requests */
       background_preevict( accdb, charge_busy, 0 );
       *charge_busy = 1;
       return;

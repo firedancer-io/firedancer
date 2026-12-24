@@ -77,8 +77,7 @@ ftruncate: (and (>= (arg 0) pool_min_fd)
 # use co-operative locking to avoid rugging a user.
 fcntl: (and (>= (arg 0) pool_min_fd)
             (<= (arg 0) pool_max_fd)
-            (or (eq (arg 1) "F_SETLK")
-                (eq (arg 1) "F_SETLKW")))
+            (eq (arg 1) "F_SETLK"))
 
 # snapshot: a completed snapshot is renamed from its
 # ".snapshot-x<i>.partial" placeholder name to the final snapshot name,

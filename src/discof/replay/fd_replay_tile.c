@@ -3503,14 +3503,8 @@ can_process_rotor_fec( fd_replay_tile_t       * ctx,
     return PROCESS_FEC_SKIP; // context for slot exists, but this is an earlier or non-contiguous FEC. Safe to skip.
   }
 
-  int is_new_block = fec->fec_set_idx==fec->update_parent_fec_idx;
-  /* With the accounts index almost full, snapmk is giving up the running
-     snapshot, which frees what accdb kept for it.  Do not start blocks
-     until then, as running out of entries would stop the validator.
-     Our own leader blocks go on, they fit in what is left. */
-  if( FD_UNLIKELY( is_new_block && ctx->snapmk.active && fd_accdb_shmem_nearly_full( ctx->accdb_shmem ) ) ) return PROCESS_FEC_WAIT;
-
   if( FD_UNLIKELY( !fd_banks_can_start_bank( ctx->banks ) ) ) {
+    int is_new_block = fec->fec_set_idx==fec->update_parent_fec_idx;
     if( FD_UNLIKELY( is_new_block ) ) {
       ctx->metrics.banks_full++;
       if( FD_UNLIKELY( fd_sched_is_drained( ctx->sched ) && !ctx->snapmk.bank_held && !ctx->snapmk.scheduled_held ) ) *evict_banks_out = 1; /* see can_process_rotor_fec */
@@ -3719,9 +3713,10 @@ try_advance_published_root( fd_replay_tile_t *  ctx,
                                         consensus_root_block_height,
                                         &snap_incremental );
 
-  /* With the accounts index almost full, snapmk would only give the
-     snapshot up.  It stays due until there is space. */
-  if( FD_UNLIKELY( snap_due ) ) {
+  /* With the accounts index almost full, snapmk would drop the snapshot.
+     A periodic one stays due until there is space.  One scheduled at a
+     slot must be of this root, so let it fail. */
+  if( FD_UNLIKELY( snap_due && advanceable_root_slot<ctx->snapmk.scheduled_at_slot ) ) {
     snap_due = !fd_accdb_shmem_nearly_full( ctx->accdb_shmem );
     if( FD_UNLIKELY( !snap_due && !ctx->snapmk.space_low ) ) {
       FD_LOG_WARNING(( "no snapshots until the accounts database has more space (increase [accounts.max_accounts])" ));
@@ -4427,8 +4422,9 @@ snapmk_done( fd_replay_tile_t *  ctx,
   /* A completed full snapshot becomes the base of later incrementals.
      A full skipped before accdb resets its delta keeps the old base. */
   if( FD_LIKELY( !ctx->snapmk.incremental ) ) {
-    if( FD_LIKELY( success ) )                                ctx->snapmk.base_slot = slot;
-    else if( FD_LIKELY( err!=FD_BACKUP_ERR_NO_USABLE_FILE ) ) ctx->snapmk.base_slot = ULONG_MAX;
+    if( FD_LIKELY( success ) )                                  ctx->snapmk.base_slot = slot;
+    else if( FD_LIKELY( err!=FD_BACKUP_ERR_NO_USABLE_FILE &&
+                        err!=FD_BACKUP_ERR_NO_ACCOUNT_SPACE ) ) ctx->snapmk.base_slot = ULONG_MAX;
   }
 
   if( FD_LIKELY( success ) ) {
