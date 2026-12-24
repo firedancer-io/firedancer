@@ -18,6 +18,7 @@
 #include "../../ballet/shred/fd_shred.h"
 #include "../../ballet/txn/fd_txn.h"
 #include "../../discof/restore/utils/fd_ssarchive.h"
+#include "../../discof/backup/fd_snapsv_tile.h"
 #include "../../flamenco/accdb/fd_accdb_shmem.h"
 
 #include <unistd.h>
@@ -512,6 +513,12 @@ fd_config_validatef( fd_configf_t const * config ) {
   if( FD_UNLIKELY( config->snapshots.server.enabled && !config->layout.enable_snapshot_production ) ) {
     FD_LOG_ERR(( "[snapshots.server].enabled=true requires [layout].enable_snapshot_production=true" ));
   }
+  if( FD_UNLIKELY( config->snapshots.server.enabled &&
+                   ( !config->snapshots.server.max_http_connections ||
+                     config->snapshots.server.max_http_connections>FD_SNAPSV_CONN_MAX ) ) ) {
+    FD_LOG_ERR(( "`snapshots.server.max_http_connections` is %lu but must be in [1,%lu]",
+                 config->snapshots.server.max_http_connections, FD_SNAPSV_CONN_MAX ));
+  }
 
   CFG_HAS_NON_ZERO( snapshots.wait_for_peers_timeout_seconds );
   if( FD_UNLIKELY( config->snapshots.server.idle_timeout_millis<100UL ||
@@ -530,6 +537,34 @@ fd_config_validatef( fd_configf_t const * config ) {
   if( FD_UNLIKELY( config->snapshots.max_incremental_snapshots_to_keep>FD_SSARCHIVE_MAX_ENTRIES ) ) {
     FD_LOG_ERR(( "`snapshots.max_incremental_snapshots_to_keep` is %u but must be at most %lu",
                  config->snapshots.max_incremental_snapshots_to_keep, FD_SSARCHIVE_MAX_ENTRIES ));
+  }
+
+  if( config->layout.enable_snapshot_production ) {
+    /* snapmk has one out-link per snapzp tile plus snapmk_out. */
+    if( FD_UNLIKELY( config->layout.snapzp_tile_count>FD_TOPO_MAX_TILE_OUT_LINKS-1UL ) ) {
+      FD_LOG_ERR(( "`layout.snapzp_tile_count` is %u but must be at most %lu",
+                   config->layout.snapzp_tile_count, FD_TOPO_MAX_TILE_OUT_LINKS-1UL ));
+    }
+    if( FD_UNLIKELY( !config->snapshots.max_full_snapshots_to_keep ) ) {
+      FD_LOG_ERR(( "`snapshots.max_full_snapshots_to_keep` must be nonzero when `layout.enable_snapshot_production` is true" ));
+    }
+    if( config->snapshots.incremental_snapshot_interval_blocks ) {
+      if( FD_UNLIKELY( config->snapshots.incremental_snapshot_interval_blocks>=config->snapshots.full_snapshot_interval_blocks ) ) {
+        FD_LOG_ERR(( "`snapshots.incremental_snapshot_interval_blocks` (%lu) must be less than `snapshots.full_snapshot_interval_blocks` (%lu)",
+                     config->snapshots.incremental_snapshot_interval_blocks,
+                     config->snapshots.full_snapshot_interval_blocks ));
+      }
+      if( FD_UNLIKELY( !config->snapshots.max_incremental_snapshots_to_keep ) ) {
+        FD_LOG_ERR(( "`snapshots.max_incremental_snapshots_to_keep` must be nonzero when incremental snapshot production is enabled" ));
+      }
+      if( FD_UNLIKELY( !config->snapshots.max_incremental_snapshot_accounts ) ) {
+        FD_LOG_ERR(( "`snapshots.max_incremental_snapshot_accounts` must be nonzero when incremental snapshot production is enabled" ));
+      }
+    }
+    if( FD_UNLIKELY( config->snapshots.max_incremental_snapshot_accounts>UINT_MAX ) ) {
+      FD_LOG_ERR(( "`snapshots.max_incremental_snapshot_accounts` is %lu but must be at most %u",
+                   config->snapshots.max_incremental_snapshot_accounts, UINT_MAX ));
+    }
   }
 
   CFG_HAS_NON_ZERO( accounts.max_accounts   );

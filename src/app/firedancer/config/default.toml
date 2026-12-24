@@ -518,7 +518,8 @@ telemetry = true
     full_snapshot_interval_blocks = 100000
 
     # Interval in blocks between periodic incremental snapshot
-    # creations.  0 disables incremental snapshot production.
+    # creations.  0 disables incremental snapshot production.  When
+    # nonzero, must be less than full_snapshot_interval_blocks.
     # Snapshots may be skipped if production cannot keep up with the
     # schedule or max_incremental_snapshot_accounts is exceeded.
     incremental_snapshot_interval_blocks = 200

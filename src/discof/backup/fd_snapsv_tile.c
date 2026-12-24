@@ -94,6 +94,7 @@ snap_key_hash( snap_key_t const * key,
    to fixed depth pipelining. */
 #define SQE_PER_CONN (8UL)
 #define CQE_PER_CONN (8UL)
+FD_STATIC_ASSERT( FD_SNAPSV_CONN_MAX*SQE_PER_CONN<=32768UL, conn_max );
 
 /* io_uring fixed file indices */
 
