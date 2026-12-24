@@ -208,12 +208,24 @@ test_legacy_handoff( int legacy_dials ) {
     FD_TEST( ctl->id_switch.pending_key==FD_FAILOVER_SWITCH_KEY_JUNK );
     switch_ok( ctl, 0UL );
   }
-  uchar state[ FD_VOTOR_HIST_SER_MAX ];
-  ulong state_sz;
-  FD_TEST( !fd_votor_hist_ser( &hist, state, sizeof(state), &state_sz ) );
-  uchar demoted[ FD_FAILOVER_DEMOTED_PAYLOAD_MAX ];
-  ulong sz = fd_failover_demoted_encode( demoted, id, taker.boot_id, 99UL, state, state_sz );
-  FD_TEST( sz );
+  /* Hardcode the serialized v1 layout. */
+  uchar const state[] = {
+    99U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,                  /* anchor */
+    255U, 255U, 255U, 255U, 255U, 255U, 255U, 255U,   /* last_leader_slot */
+    255U, 255U, 255U, 255U, 255U, 255U, 255U, 255U,   /* vote_bound */
+    1U, 0U,                                           /* rec_cnt */
+    99U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,                  /* rec[0].slot */
+    1U                                                /* VOTED */
+  };
+  ulong state_sz = sizeof(state);
+  uchar demoted[ 27UL+sizeof(state) ];
+  FD_STORE( ulong,  demoted,      id );
+  FD_STORE( ulong,  demoted+8UL,  taker.boot_id );
+  FD_STORE( ulong,  demoted+16UL, 99UL );
+  demoted[ 24 ] = 1U; /* v1 ALPENGLOW mode */
+  FD_STORE( ushort, demoted+25UL, (ushort)state_sz );
+  fd_memcpy( demoted+27UL, state, state_sz );
+  ulong sz = sizeof(demoted);
   legacy_frame( tls, !legacy_dials, FD_FAILOVER_MSG_DEMOTED, demoted, sz );
   FD_TEST( !holds_identity( ctl ) );
   if( !legacy_dials ) {
