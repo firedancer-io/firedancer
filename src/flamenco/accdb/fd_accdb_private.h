@@ -753,6 +753,7 @@ struct fd_accdb_shmem_private {
 
   uint  deferred_acc_head;
   uint  deferred_acc_tail;
+  ulong deferred_acc_cnt; /* unlinked, but not back in acc_pool yet */
   ulong deferred_epoch; /* epoch tag of the retired batch (accs and fork slots) */
 
   /* T2-only chain (through pool.next) of fork pool slots retired with

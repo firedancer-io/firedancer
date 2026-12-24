@@ -27,8 +27,7 @@ typedef enum {
   FD_BACKUP_ERR_SHORT_WRITE,
   FD_BACKUP_ERR_WRITE_FAILED,
   FD_BACKUP_ERR_MISSING_BASE,
-  FD_BACKUP_ERR_NO_USABLE_FILE,
-  FD_BACKUP_ERR_NO_ACCOUNT_SPACE
+  FD_BACKUP_ERR_NO_USABLE_FILE
 } fd_backup_err_t;
 
 /* FD_BACKUP_CACHE_PARA controls the batch size of ultra-sparse random
