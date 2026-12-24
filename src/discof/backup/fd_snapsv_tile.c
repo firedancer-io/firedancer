@@ -41,6 +41,7 @@
 struct snap_key {
   ulong slot;
   ulong base_slot; /* ULONG_MAX if full snap */
+  int   is_zstd;
 };
 typedef struct snap_key snap_key_t;
 
@@ -50,7 +51,6 @@ struct snap_entry {
   ulong sz;
   int   fd;
   uint  locked:1;
-  uint  is_zstd:1;
 };
 typedef struct snap_entry snap_entry_t;
 
@@ -60,6 +60,7 @@ snap_key_hash( snap_key_t const * key,
   /* xxHash3 adapted */
   ulong k0 = key->base_slot;
   ulong k1 = key->slot;
+  seed    ^= (ulong)key->is_zstd * 0x9e3779b97f4a7c15UL;
 
   ulong lo = k0 ^ (0x6782737bea4239b9UL + seed);
   ulong hi = k1 ^ (0xaf56bc3b0996523aUL - seed);
@@ -77,11 +78,12 @@ snap_key_hash( snap_key_t const * key,
 #define MAP_NAME            snap_map
 #define MAP_ELE_T           snap_entry_t
 #define MAP_KEY_T           snap_key_t
-#define MAP_KEY_EQ(k0,k1)   (((k0)->slot==(k1)->slot) & ((k0)->base_slot==(k1)->base_slot))
+#define MAP_KEY_EQ(k0,k1)   (((k0)->slot==(k1)->slot) & ((k0)->base_slot==(k1)->base_slot) & \
+                             ((k0)->is_zstd==(k1)->is_zstd))
 #define MAP_KEY_HASH(k,s)   snap_key_hash( (k), (s) )
 #define MAP_ELE_IS_FREE(e)  (((e)->key.slot==ULONG_MAX) & ((e)->key.base_slot==ULONG_MAX))
-#define MAP_ELE_FREE(c,e)   ((e)->key=(snap_key_t){ULONG_MAX,ULONG_MAX})
-#define MAP_ELE_MOVE(c,d,s) do { MAP_ELE_T * _src = (s); (*(d)) = *_src; _src->key = (snap_key_t){ULONG_MAX,ULONG_MAX}; } while(0)
+#define MAP_ELE_FREE(c,e)   ((e)->key=(snap_key_t){ULONG_MAX,ULONG_MAX,0})
+#define MAP_ELE_MOVE(c,d,s) do { MAP_ELE_T * _src = (s); (*(d)) = *_src; _src->key = (snap_key_t){ULONG_MAX,ULONG_MAX,0}; } while(0)
 #include "../../util/tmpl/fd_map_slot.c"
 
 /* Tile state */
@@ -514,7 +516,7 @@ unprivileged_init( fd_topo_t const *      topo,
   snap_entry_t * slots = snap_map_new( map_mem, map_ele_max, 0 );
   FD_TEST( slots );
   for( ulong i=0UL; i<map_ele_max; i++ ) {
-    slots[ i ].key = (snap_key_t){ ULONG_MAX,ULONG_MAX };
+    slots[ i ].key = (snap_key_t){ ULONG_MAX, ULONG_MAX, 0 };
   }
   ulong map_seed = ctx->snap_map->seed;
   FD_TEST( snap_map_join( ctx->snap_map, slots, map_ele_max, map_ele_max, map_seed ) );
@@ -812,7 +814,7 @@ conn_req_next( fd_snapsv_t * ctx,
   memset( &conn->req,  0, sizeof(conn->req ) );
   memset( &conn->res,  0, sizeof(conn->res ) );
   memset( &conn->snap, 0, sizeof(conn->snap) );
-  conn->snap.key = (snap_key_t){ ULONG_MAX, ULONG_MAX };
+  conn->snap.key = (snap_key_t){ ULONG_MAX, ULONG_MAX, 0 };
   conn->state = CONN_STATE_REQ_PEEK;
   prep_peek( ctx, conn_idx );
 }
@@ -1374,7 +1376,7 @@ serve_snap_res_hdr( fd_snapsv_t *       ctx,
   conn->res.len    = (uint)build_snap_res_hdr(
       (char *)iobuf,
       conn->snap.range,
-      snap->is_zstd,
+      snap->key.is_zstd,
       conn->snap.req_off0, conn->snap.req_off1,
       snap->sz,
       conn->sick );
@@ -1402,7 +1404,10 @@ newest_snap( fd_snapsv_t * ctx,
       snap_entry_t * e = &entry0[ i ];
       if( snap_map_ele_is_free( e ) ) continue;
       if( e->key.base_slot!=base_slot ) continue;
-      if( entry && e->key.slot<=entry->key.slot ) continue;
+      if( entry ) {
+        if( e->key.slot<entry->key.slot ) continue;
+        if( e->key.slot==entry->key.slot && ( !e->key.is_zstd || entry->key.is_zstd ) ) continue;
+      }
       entry = e;
     }
   }
@@ -1470,7 +1475,7 @@ serve_redirect( fd_snapsv_t * ctx,
       conn->req.incremental,
       snap->key.slot, snap->key.base_slot,
       snap->hash,
-      snap->is_zstd,
+      snap->key.is_zstd,
       conn->sick );
   prep_write_hdr( ctx, conn_idx );
 }
@@ -1533,8 +1538,7 @@ static snap_key_t *
 match_snapshot_path( char const * path,
                      ulong        path_len,
                      snap_key_t * out,
-                     uchar        out_hash[ 32 ],
-                     int *        out_is_zstd ) {
+                     uchar        out_hash[ 32 ] ) {
   if( path_len<9 ) return NULL;
 
   /* ugly: copy to cstr */
@@ -1543,11 +1547,13 @@ match_snapshot_path( char const * path,
   fd_cstr_fini( fd_cstr_append_text( fd_cstr_init( cstr ), path, path_len ) );
 
   ulong full_slot, incremental_slot;
-  int res = fd_ssarchive_parse_filename( cstr, &full_slot, &incremental_slot, out_hash, out_is_zstd );
+  int   is_zstd;
+  int   res = fd_ssarchive_parse_filename( cstr, &full_slot, &incremental_slot, out_hash, &is_zstd );
   if( FD_UNLIKELY( res!=0 ) ) return NULL;
   *out = (snap_key_t) {
     .slot      = incremental_slot!=ULONG_MAX ? incremental_slot : full_slot,
-    .base_slot = incremental_slot!=ULONG_MAX ? full_slot : ULONG_MAX
+    .base_slot = incremental_slot!=ULONG_MAX ? full_slot : ULONG_MAX,
+    .is_zstd   = is_zstd
   };
   return out;
 }
@@ -1700,7 +1706,6 @@ handle_peek( fd_snapsv_t *       ctx,
      so remember what to do for when that happens */
   snap_key_t query;
   uchar      query_hash[ 32 ];
-  int        query_is_zstd;
   if( method_len==4UL && !memcmp( method, "HEAD", method_len ) ) {
     conn->req.head = 1;
   } else if( method_len==3UL && !memcmp( method, "GET", method_len ) ) {
@@ -1795,11 +1800,10 @@ handle_peek( fd_snapsv_t *       ctx,
   }
 
   /* found a snapshot? */
-  if( match_snapshot_path( path, path_len, &query, query_hash, &query_is_zstd ) ) {
+  if( match_snapshot_path( path, path_len, &query, query_hash ) ) {
     snap_entry_t * entry = snap_map_update( ctx->snap_map, &query );
     if( FD_UNLIKELY( !entry ) ) goto not_found;
     if( FD_UNLIKELY( 0!=memcmp( entry->hash, query_hash, 32UL ) ) ) goto not_found;
-    if( FD_UNLIKELY( entry->is_zstd!=query_is_zstd ) ) goto not_found;
     conn->state           = CONN_STATE_RES_WRITE_HDR;
     conn->snap.key        = query;
     conn->snap.file_sz    = entry->sz;
@@ -2110,7 +2114,6 @@ snap_open( fd_snapsv_t * ctx,
            ulong         pool_idx,
            ulong         sz,
            char const *  name ) {
-  FD_CHECK_ERR( ctx->snap_cnt_full + ctx->snap_cnt_incr < ctx->snap_max, "too many snapshot files (snapmk_out desync?)" );
   FD_CHECK_CRIT( pool_idx < ctx->snap_max, "invalid snapshot pool index" );
 
   ulong parsed_full_slot;
@@ -2120,14 +2123,21 @@ snap_open( fd_snapsv_t * ctx,
   FD_CHECK_ERR( !fd_ssarchive_parse_filename( name, &parsed_full_slot, &parsed_incremental_slot, hash, &is_zstd ),
                 "invalid snapshot filename" );
 
-  snap_entry_t * entry = snap_map_insert( ctx->snap_map, &(snap_key_t){slot, base_slot} );
+  snap_key_t key = { slot, base_slot, is_zstd };
+  if( FD_UNLIKELY( snap_map_query( ctx->snap_map, &key ) ) ) {
+    FD_LOG_WARNING(( "ignoring duplicate snapshot %s (slot=%lu base_slot=%lu)", name, slot, base_slot ));
+    return;
+  }
+
+  FD_CHECK_ERR( ctx->snap_cnt_full + ctx->snap_cnt_incr < ctx->snap_max, "too many snapshot files (snapmk_out desync?)" );
+
+  snap_entry_t * entry = snap_map_insert( ctx->snap_map, &key );
   FD_CHECK_ERR( !!entry, "snap_map_insert failed (snapmk_out desync?)" );
 
   memcpy( entry->hash, hash, sizeof(entry->hash) );
   entry->sz     = sz;
   entry->fd     = FD_SNAP_RO_FD( pool_idx );
   entry->locked = 0;
-  entry->is_zstd = !!is_zstd;
   ctx->newest_incr = NULL;
   if( base_slot==ULONG_MAX ) {
     ctx->snap_cnt_full++;
@@ -2164,8 +2174,19 @@ snap_lock( snap_entry_t * entry ) {
 static void
 snap_close( fd_snapsv_t * ctx,
             ulong         slot,
-            ulong         base_slot ) {
-  snap_entry_t * entry = snap_map_update( ctx->snap_map, &(snap_key_t){slot, base_slot} );
+            ulong         base_slot,
+            ulong         pool_idx ) {
+  FD_CHECK_CRIT( pool_idx < ctx->snap_max, "invalid snapshot pool index" );
+  int target_fd = FD_SNAP_RO_FD( pool_idx );
+
+  snap_entry_t * entry = NULL;
+  for( int is_zstd=0; is_zstd<2; is_zstd++ ) {
+    snap_entry_t * e = snap_map_update( ctx->snap_map, &(snap_key_t){ slot, base_slot, is_zstd } );
+    if( e && e->fd==target_fd ) {
+      entry = e;
+      break;
+    }
+  }
   if( FD_UNLIKELY( !entry ) ) return; /* ignore */
 
   if( entry->locked ) {
@@ -2213,7 +2234,7 @@ msg_snapmk( fd_snapsv_t *           ctx,
   }
   case FD_SNAPMK_MSG_DELETED: {
     FD_CHECK_CRIT( msg_sz==sizeof(fd_snapmk_msg_deleted_t), "ABI mismatch" );
-    snap_close( ctx, msg->deleted.slot, msg->deleted.base_slot );
+    snap_close( ctx, msg->deleted.slot, msg->deleted.base_slot, msg->deleted.pool_idx );
     break;
   }
   default:

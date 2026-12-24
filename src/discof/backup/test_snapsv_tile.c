@@ -28,6 +28,7 @@ struct fake_client {
 
   /* fault injection: if non-zero, the result of the next consume */
   int   consume_res;
+  int   last_read_fd;
 
   /* if set, a receive with no data pending stays in flight (held_recv)
      until a shutdown, instead of failing */
@@ -51,6 +52,7 @@ fake_client_init( fake_client_t * fake ) {
   fake->defer_sqe_cnt = 0;
   fake->req_cnt       = 0;
   fake->consume_res   = 0;
+  fake->last_read_fd  = -1;
   fake->recv_hold     = 0;
   fake->recv_held     = 0;
   fake->held_recv     = 0UL;
@@ -137,7 +139,8 @@ fake_client_handle_sqe( fake_client_t *     fake,
   }
   case FD_IORING_OP_READ_FIXED: {
     FD_TEST( sqe->flags & FD_IOSQE_FIXED_FILE );
-    FD_TEST( sqe->fd==(int)FIXED_FD_CNT ); /* pool_idx 0 */
+    FD_TEST( sqe->fd>=(int)FIXED_FD_CNT && sqe->fd<(int)(FIXED_FD_CNT+SNAP_MAX) );
+    fake->last_read_fd = sqe->fd;
     ulong off = fd_ulong_min( sqe->off, SNAP_FILE_SZ );
     ulong len = fd_ulong_min( sqe->len, SNAP_FILE_SZ-off );
     memcpy( (void *)sqe->addr, snap_file+off, len );
@@ -380,41 +383,55 @@ snapsv_env_create( void ) {
 }
 
 static void
+snapsv_env_snap_msg( snapsv_env_t * env,
+                     ulong          sig,
+                     ulong          slot,
+                     ulong          base_slot,
+                     uint           pool_idx,
+                     ulong          sz,
+                     uchar const *  hash,
+                     int            is_zstd ) {
+  fd_snapsv_t *     ctx   = env->ctx;
+  ulong             chunk = ctx->in[ 0 ].chunk0;
+  fd_snapmk_msg_t * msg   = fd_chunk_to_laddr( ctx->in[ 0 ].mem, chunk );
+  ulong             msg_sz;
+  if( sig==FD_SNAPMK_MSG_DELETED ) {
+    msg->deleted = (fd_snapmk_msg_deleted_t) {
+      .slot = slot, .base_slot = base_slot, .pool_idx = pool_idx
+    };
+    msg_sz = sizeof(fd_snapmk_msg_deleted_t);
+  } else if( sig==FD_SNAPMK_MSG_CREATED ) {
+    msg->created = (fd_snapmk_msg_created_t) {
+      .slot = slot, .base_slot = base_slot, .sz = sz, .pool_idx = pool_idx
+    };
+    snap_name( msg->created.name, slot, base_slot, hash, is_zstd );
+    msg_sz = sizeof(fd_snapmk_msg_created_t);
+  } else {
+    msg->found = (fd_snapmk_msg_found_t) {
+      .slot = slot, .base_slot = base_slot, .sz = sz, .pool_idx = pool_idx,
+      .fs_timestamp = LONG_MAX
+    };
+    snap_name( msg->found.name, slot, base_slot, hash, is_zstd );
+    msg_sz = sizeof(fd_snapmk_msg_found_t);
+  }
+  returnable_frag( ctx, 0UL, 0UL, sig, chunk, msg_sz, 0UL, 0UL, 0UL, NULL );
+}
+
+static void
 snapsv_env_add_snap( snapsv_env_t * env,
                      ulong          slot,
                      ulong          base_slot,
                      ulong          sz,
                      uchar const    hash[ static 32 ],
                      int            is_zstd ) {
-  fd_snapsv_t *     ctx   = env->ctx;
-  ulong             chunk = ctx->in[ 0 ].chunk0;
-  fd_snapmk_msg_t * msg   = fd_chunk_to_laddr( ctx->in[ 0 ].mem, chunk );
-  msg->found = (fd_snapmk_msg_found_t) {
-    .slot         = slot,
-    .base_slot    = base_slot,
-    .sz           = sz,
-    .pool_idx     = 0U,
-    .fs_timestamp = LONG_MAX
-  };
-  snap_name( msg->found.name, slot, base_slot, hash, is_zstd );
-  returnable_frag( ctx, 0UL, 0UL, FD_SNAPMK_MSG_FOUND, chunk,
-                   sizeof(fd_snapmk_msg_found_t), 0UL, 0UL, 0UL, NULL );
+  snapsv_env_snap_msg( env, FD_SNAPMK_MSG_FOUND, slot, base_slot, 0U, sz, hash, is_zstd );
 }
 
 static void
 snapsv_env_del_snap( snapsv_env_t * env,
                      ulong          slot,
                      ulong          base_slot ) {
-  fd_snapsv_t *     ctx   = env->ctx;
-  ulong             chunk = ctx->in[ 0 ].chunk0;
-  fd_snapmk_msg_t * msg   = fd_chunk_to_laddr( ctx->in[ 0 ].mem, chunk );
-  msg->deleted = (fd_snapmk_msg_deleted_t) {
-    .slot      = slot,
-    .base_slot = base_slot,
-    .pool_idx  = 0U
-  };
-  returnable_frag( ctx, 0UL, 0UL, FD_SNAPMK_MSG_DELETED, chunk,
-                   sizeof(fd_snapmk_msg_deleted_t), 0UL, 0UL, 0UL, NULL );
+  snapsv_env_snap_msg( env, FD_SNAPMK_MSG_DELETED, slot, base_slot, 0U, 0UL, NULL, 0 );
 }
 
 static void
@@ -1398,11 +1415,17 @@ FD_UNIT_TEST( delete_other_snapshot_during_download ) {
   char name_a[ FD_SNAP_NAME_MAX ];
   snapsv_env_t * env = snap_env( name_a, 1 );
   fd_snapsv_t *  ctx = env->ctx;
+  /* Pick a slot that shares slot 100's bucket, so deleting 100 moves it. */
+  ulong mask = snap_map_ele_max( ctx->snap_map ) - 1UL;
+  ulong seed = snap_map_seed( ctx->snap_map );
+  ulong home = snap_key_hash( &(snap_key_t){ 100UL, ULONG_MAX, 1 }, seed ) & mask;
+  ulong slot_b = 101UL;
+  while( (snap_key_hash( &(snap_key_t){ slot_b, ULONG_MAX, 1 }, seed ) & mask)!=home ) slot_b++;
   uchar hash_b[ 32 ]; memset( hash_b, 0xb2, sizeof(hash_b) );
-  snapsv_env_add_snap( env, 148UL, ULONG_MAX, SNAP_FILE_SZ, hash_b, 1 );
+  snapsv_env_snap_msg( env, FD_SNAPMK_MSG_FOUND, slot_b, ULONG_MAX, 1U, SNAP_FILE_SZ, hash_b, 1 );
   char name_b[ FD_SNAP_NAME_MAX ];
-  snap_name( name_b, 148UL, ULONG_MAX, hash_b, 1 );
-  snap_key_t key_b = { 148UL, ULONG_MAX };
+  snap_name( name_b, slot_b, ULONG_MAX, hash_b, 1 );
+  snap_key_t key_b = { slot_b, ULONG_MAX, 1 };
   snap_entry_t const * before = snap_map_query( ctx->snap_map, &key_b );
   FD_TEST( before );
 
@@ -1481,6 +1504,85 @@ FD_UNIT_TEST( idle_shutdown_reuse_race ) {
   FD_TEST( conn->state==CONN_STATE_FREE );
   FD_TEST( ctx->conn_cnt==0UL );
   snapsv_env_destroy( env );
+}
+
+/* .tar and .tar.zst at the same slot serve from distinct pool fds. */
+
+FD_UNIT_TEST( same_slot_tar_and_zstd ) {
+  uchar hash_tar[ 32 ]; memset( hash_tar, 0xa1, sizeof(hash_tar) );
+  uchar hash_zst[ 32 ]; memset( hash_zst, 0xa2, sizeof(hash_zst) );
+  char name_tar[ FD_SNAP_NAME_MAX ], name_zst[ FD_SNAP_NAME_MAX ];
+  snap_name( name_tar, 100UL, ULONG_MAX, hash_tar, 0 );
+  snap_name( name_zst, 100UL, ULONG_MAX, hash_zst, 1 );
+
+  for( int zstd=0; zstd<2; zstd++ ) {
+    snapsv_env_t * env = snapsv_env_create();
+    snapsv_env_snap_msg( env, FD_SNAPMK_MSG_FOUND, 100UL, ULONG_MAX, 0U, SNAP_FILE_SZ, hash_tar, 0 );
+    snapsv_env_snap_msg( env, FD_SNAPMK_MSG_FOUND, 100UL, ULONG_MAX, 1U, SNAP_FILE_SZ, hash_zst, 1 );
+
+    char req[ 256 ], hdr[ 256 ];
+    fd_cstr_printf( req, sizeof(req), NULL, "GET /%s HTTP/1.1\r\n\r\n", zstd ? name_zst : name_tar );
+    fd_cstr_printf( hdr, sizeof(hdr), NULL,
+        "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nAccept-Ranges: bytes\r\nContent-Length: %lu\r\n\r\n",
+        zstd ? "application/zstd" : "application/x-tar", SNAP_FILE_SZ );
+    fake_client_t fake;
+    fake_client_req( &fake, req );
+    for( uint iter=0U; iter<256U; iter++ ) snapsv_step( env, &fake, iter );
+    FD_TEST( fake.last_read_fd==(int)FIXED_FD_CNT + zstd );
+    ulong hdr_len = strlen( hdr );
+    FD_TEST( fake.res_sz==hdr_len+SNAP_FILE_SZ );
+    FD_TEST( !memcmp( fake.res, hdr, hdr_len ) );
+    FD_TEST( !memcmp( fake.res+hdr_len, snap_file, SNAP_FILE_SZ ) );
+    snapsv_env_destroy( env );
+  }
+}
+
+/* Duplicate FOUND/CREATED with different hashes keeps the first entry;
+   deleting an ignored duplicate leaves the served entry intact. */
+
+FD_UNIT_TEST( duplicate_same_type_keeps_first ) {
+  uchar ha[ 32 ], hb[ 32 ], hc[ 32 ];
+  memset( ha, 0xb1, 32UL );
+  memset( hb, 0xb2, 32UL );
+  memset( hc, 0xb3, 32UL );
+  char na[ FD_SNAP_NAME_MAX ], nb[ FD_SNAP_NAME_MAX ], nc[ FD_SNAP_NAME_MAX ];
+  snap_name( na, 100UL, ULONG_MAX, ha, 1 );
+  snap_name( nb, 100UL, ULONG_MAX, hb, 1 );
+  snap_name( nc, 100UL, ULONG_MAX, hc, 1 );
+
+  char ok_hdr[ 256 ];
+  fd_cstr_printf( ok_hdr, sizeof(ok_hdr), NULL,
+      "HTTP/1.1 200 OK\r\nContent-Type: application/zstd\r\nAccept-Ranges: bytes\r\nContent-Length: %lu\r\n\r\n",
+      SNAP_FILE_SZ );
+
+  for( int phase=0; phase<3; phase++ ) {
+    snapsv_env_t * env = snapsv_env_create();
+    snapsv_env_snap_msg( env, FD_SNAPMK_MSG_FOUND,   100UL, ULONG_MAX, 0U, SNAP_FILE_SZ, ha, 1 );
+    snapsv_env_snap_msg( env, FD_SNAPMK_MSG_FOUND,   100UL, ULONG_MAX, 1U, SNAP_FILE_SZ, hb, 1 );
+    snapsv_env_snap_msg( env, FD_SNAPMK_MSG_CREATED, 100UL, ULONG_MAX, 2U, SNAP_FILE_SZ, hc, 1 );
+    if( phase==1 ) {
+      snapsv_env_snap_msg( env, FD_SNAPMK_MSG_DELETED, 100UL, ULONG_MAX, 1U, 0UL, NULL, 0 );
+      snapsv_env_snap_msg( env, FD_SNAPMK_MSG_DELETED, 100UL, ULONG_MAX, 2U, 0UL, NULL, 0 );
+    } else if( phase==2 ) {
+      snapsv_env_snap_msg( env, FD_SNAPMK_MSG_DELETED, 100UL, ULONG_MAX, 0U, 0UL, NULL, 0 );
+    }
+    char req[ 512 ], exp[ 512 ];
+    if( phase==0 ) {
+      fd_cstr_printf( req, sizeof(req), NULL,
+          "HEAD /%s HTTP/1.1\r\n\r\n"
+          "HEAD /%s HTTP/1.1\r\n\r\n"
+          "HEAD /%s HTTP/1.1\r\n\r\n", na, nb, nc );
+      fd_cstr_printf( exp, sizeof(exp), NULL, "%s" RES_404_KEEPALIVE RES_404_KEEPALIVE, ok_hdr );
+    } else {
+      fd_cstr_printf( req, sizeof(req), NULL, "HEAD /%s HTTP/1.1\r\n\r\n", na );
+      fd_cstr_printf( exp, sizeof(exp), NULL, "%s", phase==1 ? ok_hdr : RES_404_KEEPALIVE );
+    }
+    static char res[ SNAP_RES_MAX ];
+    ulong res_len = sizeof(res);
+    curl_session( env, res, &res_len, req );
+    FD_TEST( res_len==strlen( exp ) && !memcmp( res, exp, res_len ) );
+    snapsv_env_destroy( env );
+  }
 }
 
 int

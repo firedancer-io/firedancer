@@ -258,11 +258,21 @@ snapmk_msg( ulong        kind,
             ulong        slot,
             ulong        base_slot,
             char const * name ) {
-  fd_snapmk_msg_created_t * msg = (fd_snapmk_msg_created_t *)snapmk_mem;
+  fd_snapmk_msg_t * msg = (fd_snapmk_msg_t *)snapmk_mem;
   memset( msg, 0, sizeof(fd_snapmk_msg_t) );
-  msg->slot      = slot;
-  msg->base_slot = base_slot;
-  fd_cstr_ncpy( msg->name, name, sizeof(msg->name) );
+  if( kind==FD_SNAPMK_MSG_DELETED ) {
+    msg->deleted.slot      = slot;
+    msg->deleted.base_slot = base_slot;
+    fd_cstr_ncpy( msg->deleted.name, name, sizeof(msg->deleted.name) );
+  } else if( kind==FD_SNAPMK_MSG_FOUND ) {
+    msg->found.slot      = slot;
+    msg->found.base_slot = base_slot;
+    fd_cstr_ncpy( msg->found.name, name, sizeof(msg->found.name) );
+  } else {
+    msg->created.slot      = slot;
+    msg->created.base_slot = base_slot;
+    fd_cstr_ncpy( msg->created.name, name, sizeof(msg->created.name) );
+  }
   FD_TEST( !returnable_frag( &ctx, 3UL, 0UL, kind, 0UL, sizeof(fd_snapmk_msg_t), 0UL, 0UL, 0UL, NULL ) );
   if( ctx.snap_publish ) publish_snap( &ctx, fd_clock_tile_now( ctx.clock ) );
   FD_TEST( !ctx.snap_publish );
@@ -338,10 +348,14 @@ test_snapshot_hashes( void ) {
   check_pushed( 100UL, 2, 120UL, 5 );
 
   /* An incremental on another full snapshot is ignored.  So is the
-     delete of an incremental we do not advertise. */
+     delete of an incremental we do not advertise, including a .tar or
+     different-hash .tar.zst at the advertised slot. */
   snapmk_msg( FD_SNAPMK_MSG_FOUND,   310UL, 300UL, "incremental-snapshot-300-310-11111111111111111111111111111118.tar.zst" );
   snapmk_msg( FD_SNAPMK_MSG_DELETED, 110UL, 100UL, "incremental-snapshot-100-110-11111111111111111111111111111112.tar.zst" );
+  snapmk_msg( FD_SNAPMK_MSG_DELETED, 120UL, 100UL, "incremental-snapshot-100-120-11111111111111111111111111111116.tar"     );
+  snapmk_msg( FD_SNAPMK_MSG_DELETED, 120UL, 100UL, "incremental-snapshot-100-120-11111111111111111111111111111119.tar.zst" );
   FD_TEST( sign_cnt==3UL );
+  FD_TEST( ctx.snap->incremental_len==1UL && ctx.snap->incremental[ 0 ].slot==120UL );
 
   /* The advertised incremental is deleted.  The full snapshot is
      advertised alone until the next incremental on it. */
@@ -358,12 +372,17 @@ test_snapshot_hashes( void ) {
   check_pushed( 200UL, 6, 0UL, 0 );
 
   /* Other deletes, bad names and uncompressed snapshots change
-     nothing. */
+     nothing, including .tar or different-hash deletes at the advertised
+     full slot. */
   snapmk_msg( FD_SNAPMK_MSG_DELETED, 100UL, ULONG_MAX, "snapshot-100-11111111111111111111111111111113.tar.zst" );
   snapmk_msg( FD_SNAPMK_MSG_DELETED, 105UL, 100UL,     "incremental-snapshot-100-105-11111111111111111111111111111115.tar.zst" );
+  snapmk_msg( FD_SNAPMK_MSG_DELETED, 200UL, ULONG_MAX, "snapshot-200-11111111111111111111111111111117.tar"     );
+  snapmk_msg( FD_SNAPMK_MSG_DELETED, 200UL, ULONG_MAX, "snapshot-200-11111111111111111111111111111118.tar.zst" );
+  snapmk_msg( FD_SNAPMK_MSG_DELETED, 200UL, ULONG_MAX, "garbage" );
   snapmk_msg( FD_SNAPMK_MSG_CREATED, 300UL, ULONG_MAX, "garbage" );
   snapmk_msg( FD_SNAPMK_MSG_FOUND,   300UL, ULONG_MAX, "snapshot-300-11111111111111111111111111111117.tar" );
   FD_TEST( sign_cnt==6UL );
+  FD_TEST( ctx.snap->full_slot==200UL );
 
   /* The full disappears before the next incremental is published. */
   fd_snapmk_msg_t pending = { .created = {

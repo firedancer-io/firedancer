@@ -424,10 +424,33 @@ static void
 handle_snapmk( fd_gossip_tile_ctx_t *  ctx,
                ulong                   sig,
                fd_snapmk_msg_t const * msg ) {
-  fd_gossip_snapshot_hashes_t * snap = ctx->snap;
+  char const * name;
+  if(      sig==FD_SNAPMK_MSG_FOUND   ) name = msg->found.name;
+  else if( sig==FD_SNAPMK_MSG_CREATED ) name = msg->created.name;
+  else if( sig==FD_SNAPMK_MSG_DELETED ) name = msg->deleted.name;
+  else                                  return;
+
+  /* The file name holds the slots and the hash, for example
+       snapshot-100-<hash>.tar.zst
+       incremental-snapshot-100-110-<hash>.tar.zst */
+  ulong full_slot; /* slot of the full snapshot, or the base of an incremental */
+  ulong incr_slot; /* slot of the incremental, ULONG_MAX for a full snapshot */
+  uchar hash[ 32 ];
+  int   is_zstd;
+  if( FD_UNLIKELY( fd_ssarchive_parse_filename( name, &full_slot, &incr_slot, hash, &is_zstd ) ) ) {
+    FD_LOG_WARNING(( "ignoring snapshot with unexpected name %s", name ));
+    return;
+  }
+
+  /* Peers only ask for zstd snapshots. */
+  if( FD_UNLIKELY( !is_zstd ) ) return;
+
+  fd_gossip_snapshot_hashes_t * snap    = ctx->snap;
+  int                           is_full = incr_slot==ULONG_MAX;
 
   if( sig==FD_SNAPMK_MSG_DELETED ) {
-    if( msg->deleted.base_slot==ULONG_MAX && msg->deleted.slot==snap->full_slot ) {
+    if( is_full ) {
+      if( !snap->full_slot || full_slot!=snap->full_slot || memcmp( hash, snap->full_hash, 32UL ) ) return;
       fd_memset( snap, 0, sizeof(*snap) );
       ctx->snap_publish = 0;
       return;
@@ -435,46 +458,31 @@ handle_snapmk( fd_gossip_tile_ctx_t *  ctx,
 
     /* The incremental we advertise is being deleted.  Advertise the
        full snapshot alone. */
-    if( !snap->incremental_len                              ) return;
-    if( msg->deleted.base_slot!=snap->full_slot             ) return;
-    if( msg->deleted.slot     !=snap->incremental[ 0 ].slot ) return;
+    if( !snap->incremental_len                            ) return;
+    if( full_slot!=snap->full_slot                        ) return;
+    if( incr_slot!=snap->incremental[ 0 ].slot            ) return;
+    if( memcmp( hash, snap->incremental[ 0 ].hash, 32UL ) ) return;
     snap->incremental_len = 0UL;
     ctx->snap_publish     = 1;
-  } else if( sig==FD_SNAPMK_MSG_FOUND || sig==FD_SNAPMK_MSG_CREATED ) {
-    /* The file name holds the slots and the hash, for example
-         snapshot-100-<hash>.tar.zst
-         incremental-snapshot-100-110-<hash>.tar.zst */
-    char const * name = sig==FD_SNAPMK_MSG_FOUND ? msg->found.name : msg->created.name;
-    ulong full_slot; /* slot of the full snapshot, or the base of an incremental */
-    ulong incr_slot; /* slot of the incremental, ULONG_MAX for a full snapshot */
-    uchar hash[ 32 ];
-    int   is_zstd;
-    if( FD_UNLIKELY( fd_ssarchive_parse_filename( name, &full_slot, &incr_slot, hash, &is_zstd ) ) ) {
-      FD_LOG_WARNING(( "ignoring snapshot with unexpected name %s", name ));
-      return;
-    }
+    return;
+  }
 
-    /* Peers only ask for zstd snapshots. */
-    if( FD_UNLIKELY( !is_zstd ) ) return;
-
-    int is_full = incr_slot==ULONG_MAX;
-    if( is_full ) {
-      /* A newer full snapshot replaces ours.  Nothing is built on it
-         yet. */
-      if( full_slot<=snap->full_slot ) return;
-      fd_memcpy( snap->full_hash, hash, 32UL );
-      snap->full_slot       = full_slot;
-      snap->incremental_len = 0UL;
-      ctx->snap_publish     = 1;
-    } else {
-      /* A newer incremental on our full replaces the one we have. */
-      if( !snap->full_slot || full_slot!=snap->full_slot ) return;
-      if( snap->incremental_len && incr_slot<=snap->incremental[ 0 ].slot ) return;
-      fd_memcpy( snap->incremental[ 0 ].hash, hash, 32UL );
-      snap->incremental[ 0 ].slot = incr_slot;
-      snap->incremental_len       = 1UL;
-      ctx->snap_publish           = 1;
-    }
+  if( is_full ) {
+    /* A newer full snapshot replaces ours.  Nothing is built on it
+       yet. */
+    if( full_slot<=snap->full_slot ) return;
+    fd_memcpy( snap->full_hash, hash, 32UL );
+    snap->full_slot       = full_slot;
+    snap->incremental_len = 0UL;
+    ctx->snap_publish     = 1;
+  } else {
+    /* A newer incremental on our full replaces the one we have. */
+    if( !snap->full_slot || full_slot!=snap->full_slot ) return;
+    if( snap->incremental_len && incr_slot<=snap->incremental[ 0 ].slot ) return;
+    fd_memcpy( snap->incremental[ 0 ].hash, hash, 32UL );
+    snap->incremental[ 0 ].slot = incr_slot;
+    snap->incremental_len       = 1UL;
+    ctx->snap_publish           = 1;
   }
 }
 
