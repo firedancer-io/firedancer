@@ -34,6 +34,11 @@
    and snapsv reserves 8 SQEs per connection (32768 / 8 = 4096). */
 #define FD_SNAPSV_CONN_MAX (4096UL)
 
+/* Linux 6.5, the oldest kernel snapsv supports, limits a registered
+   io_uring buffer to 1 GiB.  snapsv allocates 2 buffers of
+   send_buffer_size_kib KiB per connection. */
+#define FD_SNAPSV_IOBUF_MAX_SZ (1UL<<30)
+
 /* FD_SNAPSV_MSG_* give message types */
 
 #define FD_SNAPSV_MSG_SNAP 1 /* fd_snapsv_msg_snap_t */

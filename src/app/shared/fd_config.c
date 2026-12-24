@@ -519,6 +519,13 @@ fd_config_validatef( fd_configf_t const * config ) {
     FD_LOG_ERR(( "`snapshots.server.max_http_connections` is %lu but must be in [1,%lu]",
                  config->snapshots.server.max_http_connections, FD_SNAPSV_CONN_MAX ));
   }
+  if( FD_UNLIKELY( config->snapshots.server.enabled &&
+                   config->snapshots.server.send_buffer_size_kib>(FD_SNAPSV_IOBUF_MAX_SZ>>11)/config->snapshots.server.max_http_connections ) ) {
+    FD_LOG_ERR(( "`snapshots.server.max_http_connections` (%lu) * 2 * `snapshots.server.send_buffer_size_kib` (%lu KiB) exceeds the %lu GiB registered buffer limit",
+                 config->snapshots.server.max_http_connections,
+                 config->snapshots.server.send_buffer_size_kib,
+                 FD_SNAPSV_IOBUF_MAX_SZ>>30 ));
+  }
 
   CFG_HAS_NON_ZERO( snapshots.wait_for_peers_timeout_seconds );
   if( FD_UNLIKELY( config->snapshots.server.idle_timeout_millis<100UL ||
@@ -549,6 +556,9 @@ fd_config_validatef( fd_configf_t const * config ) {
       FD_LOG_ERR(( "`snapshots.max_full_snapshots_to_keep` must be nonzero when `layout.enable_snapshot_production` is true" ));
     }
     if( config->snapshots.incremental_snapshot_interval_blocks ) {
+      if( FD_UNLIKELY( !config->snapshots.full_snapshot_interval_blocks ) ) {
+        FD_LOG_ERR(( "`snapshots.incremental_snapshot_interval_blocks` requires nonzero `snapshots.full_snapshot_interval_blocks`" ));
+      }
       if( FD_UNLIKELY( config->snapshots.incremental_snapshot_interval_blocks>=config->snapshots.full_snapshot_interval_blocks ) ) {
         FD_LOG_ERR(( "`snapshots.incremental_snapshot_interval_blocks` (%lu) must be less than `snapshots.full_snapshot_interval_blocks` (%lu)",
                      config->snapshots.incremental_snapshot_interval_blocks,

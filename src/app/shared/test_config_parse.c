@@ -160,7 +160,8 @@ snapshots_is_valid( config_t * config,
                     uint       keep_incr,
                     ulong      max_incr_accts,
                     int        server_enabled,
-                    ulong      max_http_conns ) {
+                    ulong      max_http_conns,
+                    ulong      send_buf_kib ) {
   int pid = fork();
   FD_TEST( pid>=0 );
   if( FD_UNLIKELY( !pid ) ) {
@@ -173,6 +174,7 @@ snapshots_is_valid( config_t * config,
     config->firedancer.snapshots.max_incremental_snapshot_accounts    = max_incr_accts;
     config->firedancer.snapshots.server.enabled                       = server_enabled;
     config->firedancer.snapshots.server.max_http_connections          = max_http_conns;
+    config->firedancer.snapshots.server.send_buffer_size_kib          = send_buf_kib;
     fd_config_validate( config );
     _exit( 0 );
   }
@@ -332,33 +334,38 @@ main( int     argc,
   /* Snapshot production and server validation. */
   /* Production off: production/server-specific values ignored, while
      server-requires-production still applies. */
-  FD_TEST(  snapshots_is_valid( config, 0, FD_TOPO_MAX_TILE_OUT_LINKS,    0UL,   200UL, 0U, 0U, (ulong)UINT_MAX+1UL,   0, 0UL                    ) );
-  FD_TEST( !snapshots_is_valid( config, 0, 1U,                            0UL,   0UL,   0U, 0U, 0UL,                   1, 128UL                  ) );
+  FD_TEST(  snapshots_is_valid( config, 0, FD_TOPO_MAX_TILE_OUT_LINKS,    0UL,   200UL, 0U, 0U, (ulong)UINT_MAX+1UL,   0, 1UL,                    1048576UL ) );
+  FD_TEST( !snapshots_is_valid( config, 0, 1U,                            0UL,   0UL,   0U, 0U, 0UL,                   1, 128UL,                  64UL      ) );
 
   /* Production on: snapzp_tile_count, manual-only, full-only, and full+incremental. */
-  FD_TEST(  snapshots_is_valid( config, 1, FD_TOPO_MAX_TILE_OUT_LINKS-1U, 0UL,   0UL,   1U, 0U, 0UL,                   0, 0UL                    ) );
-  FD_TEST( !snapshots_is_valid( config, 1, FD_TOPO_MAX_TILE_OUT_LINKS,    0UL,   0UL,   1U, 0U, 0UL,                   0, 0UL                    ) );
-  FD_TEST(  snapshots_is_valid( config, 1, 1U,                            100UL, 0UL,   1U, 0U, 0UL,                   0, 0UL                    ) );
-  FD_TEST(  snapshots_is_valid( config, 1, 1U,                            100UL, 99UL,  1U, 1U, 1UL,                   0, 0UL                    ) );
-  FD_TEST(  snapshots_is_valid( config, 1, 1U,                            100UL, 0UL,   1U, 0U, (ulong)UINT_MAX,       0, 0UL                    ) );
-  FD_TEST(  snapshots_is_valid( config, 1, 1U,                            100UL, 50UL,  1U, 1U, (ulong)UINT_MAX,       0, 0UL                    ) );
+  FD_TEST(  snapshots_is_valid( config, 1, FD_TOPO_MAX_TILE_OUT_LINKS-1U, 0UL,   0UL,   1U, 0U, 0UL,                   0, 0UL,                    64UL      ) );
+  FD_TEST( !snapshots_is_valid( config, 1, FD_TOPO_MAX_TILE_OUT_LINKS,    0UL,   0UL,   1U, 0U, 0UL,                   0, 0UL,                    64UL      ) );
+  FD_TEST(  snapshots_is_valid( config, 1, 1U,                            100UL, 0UL,   1U, 0U, 0UL,                   0, 0UL,                    64UL      ) );
+  FD_TEST(  snapshots_is_valid( config, 1, 1U,                            100UL, 99UL,  1U, 1U, 1UL,                   0, 0UL,                    64UL      ) );
+  FD_TEST(  snapshots_is_valid( config, 1, 1U,                            100UL, 0UL,   1U, 0U, (ulong)UINT_MAX,       0, 0UL,                    64UL      ) );
+  FD_TEST(  snapshots_is_valid( config, 1, 1U,                            100UL, 50UL,  1U, 1U, (ulong)UINT_MAX,       0, 0UL,                    64UL      ) );
 
   /* Production on: invalid intervals, retention, and incremental tracker bounds. */
-  FD_TEST( !snapshots_is_valid( config, 1, 1U,                            100UL, 50UL,  0U, 1U, 1UL,                   0, 0UL                    ) );
-  FD_TEST( !snapshots_is_valid( config, 1, 1U,                            0UL,   0UL,   0U, 0U, 0UL,                   0, 0UL                    ) );
-  FD_TEST( !snapshots_is_valid( config, 1, 1U,                            0UL,   50UL,  1U, 1U, 1UL,                   0, 0UL                    ) );
-  FD_TEST( !snapshots_is_valid( config, 1, 1U,                            100UL, 100UL, 1U, 1U, 1UL,                   0, 0UL                    ) );
-  FD_TEST( !snapshots_is_valid( config, 1, 1U,                            100UL, 200UL, 1U, 1U, 1UL,                   0, 0UL                    ) );
-  FD_TEST( !snapshots_is_valid( config, 1, 1U,                            100UL, 50UL,  1U, 0U, 1UL,                   0, 0UL                    ) );
-  FD_TEST( !snapshots_is_valid( config, 1, 1U,                            100UL, 50UL,  1U, 1U, 0UL,                   0, 0UL                    ) );
-  FD_TEST( !snapshots_is_valid( config, 1, 1U,                            100UL, 50UL,  1U, 1U, (ulong)UINT_MAX+1UL,   0, 0UL                    ) );
-  FD_TEST( !snapshots_is_valid( config, 1, 1U,                            100UL, 0UL,   1U, 0U, (ulong)UINT_MAX+1UL,   0, 0UL                    ) );
+  FD_TEST( !snapshots_is_valid( config, 1, 1U,                            100UL, 50UL,  0U, 1U, 1UL,                   0, 0UL,                    64UL      ) );
+  FD_TEST( !snapshots_is_valid( config, 1, 1U,                            0UL,   0UL,   0U, 0U, 0UL,                   0, 0UL,                    64UL      ) );
+  FD_TEST( !snapshots_is_valid( config, 1, 1U,                            0UL,   200UL, 1U, 1U, 1UL,                   0, 0UL,                    64UL      ) );
+  FD_TEST( !snapshots_is_valid( config, 1, 1U,                            100UL, 100UL, 1U, 1U, 1UL,                   0, 0UL,                    64UL      ) );
+  FD_TEST( !snapshots_is_valid( config, 1, 1U,                            100UL, 200UL, 1U, 1U, 1UL,                   0, 0UL,                    64UL      ) );
+  FD_TEST( !snapshots_is_valid( config, 1, 1U,                            100UL, 50UL,  1U, 0U, 1UL,                   0, 0UL,                    64UL      ) );
+  FD_TEST( !snapshots_is_valid( config, 1, 1U,                            100UL, 50UL,  1U, 1U, 0UL,                   0, 0UL,                    64UL      ) );
+  FD_TEST( !snapshots_is_valid( config, 1, 1U,                            100UL, 50UL,  1U, 1U, (ulong)UINT_MAX+1UL,   0, 0UL,                    64UL      ) );
+  FD_TEST( !snapshots_is_valid( config, 1, 1U,                            100UL, 0UL,   1U, 0U, (ulong)UINT_MAX+1UL,   0, 0UL,                    64UL      ) );
 
-  /* Snapshot server: max_http_connections in [1, FD_SNAPSV_CONN_MAX]. */
-  FD_TEST( !snapshots_is_valid( config, 1, 1U,                            100UL, 50UL,  1U, 1U, 1UL,                   1, 0UL                    ) );
-  FD_TEST(  snapshots_is_valid( config, 1, 1U,                            100UL, 50UL,  1U, 1U, 1UL,                   1, 1UL                    ) );
-  FD_TEST(  snapshots_is_valid( config, 1, 1U,                            100UL, 50UL,  1U, 1U, 1UL,                   1, FD_SNAPSV_CONN_MAX     ) );
-  FD_TEST( !snapshots_is_valid( config, 1, 1U,                            100UL, 50UL,  1U, 1U, 1UL,                   1, FD_SNAPSV_CONN_MAX+1UL ) );
+  /* Snapshot server: max_http_connections in [1, FD_SNAPSV_CONN_MAX]
+     and total registered iobuf at most FD_SNAPSV_IOBUF_MAX_SZ (1 GiB). */
+  FD_TEST( !snapshots_is_valid( config, 1, 1U,                            100UL, 50UL,  1U, 1U, 1UL,                   1, 0UL,                    64UL      ) );
+  FD_TEST(  snapshots_is_valid( config, 1, 1U,                            100UL, 50UL,  1U, 1U, 1UL,                   1, 1UL,                    64UL      ) );
+  FD_TEST(  snapshots_is_valid( config, 1, 1U,                            100UL, 50UL,  1U, 1U, 1UL,                   1, FD_SNAPSV_CONN_MAX,     128UL     ) );
+  FD_TEST( !snapshots_is_valid( config, 1, 1U,                            100UL, 50UL,  1U, 1U, 1UL,                   1, FD_SNAPSV_CONN_MAX,     256UL     ) );
+  FD_TEST( !snapshots_is_valid( config, 1, 1U,                            100UL, 50UL,  1U, 1U, 1UL,                   1, FD_SNAPSV_CONN_MAX+1UL, 64UL      ) );
+  FD_TEST(  snapshots_is_valid( config, 1, 1U,                            100UL, 50UL,  1U, 1U, 1UL,                   1, 1UL,                    524288UL  ) );
+  FD_TEST( !snapshots_is_valid( config, 1, 1U,                            100UL, 50UL,  1U, 1U, 1UL,                   1, 1UL,                    524289UL  ) );
+  FD_TEST( !snapshots_is_valid( config, 1, 1U,                            100UL, 50UL,  1U, 1U, 1UL,                   1, 1UL,                    ULONG_MAX ) );
 
   /* Ensure we can selectively override a field */
 

@@ -513,8 +513,10 @@ telemetry = true
     wait_for_peers_timeout_seconds = 30
 
     # Target interval in blocks between full snapshot creations.
-    # 0 disables full snapshot production.  Snapshots may be skipped
-    # if production cannot keep up with the schedule.
+    # 0 disables periodic full snapshots.  If set to 0,
+    # incremental_snapshot_interval_blocks must also be 0.
+    # Snapshots may be skipped if production cannot keep up with the
+    # schedule.
     full_snapshot_interval_blocks = 100000
 
     # Interval in blocks between periodic incremental snapshot
