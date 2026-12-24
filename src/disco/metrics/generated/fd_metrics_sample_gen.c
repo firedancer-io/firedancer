@@ -5214,7 +5214,7 @@ fd_metrics_sample_schema_t const fd_metrics_sample_tiles[] = {
   { "metric", 45U, fields_metric, 42UL, 560UL },
   { "rpc", 46U, fields_rpc, 148UL, 1629UL },
   { "diag", 47U, fields_diag, 94UL, 1076UL },
-  { "pfetch", 399716576U, fields_pfetch, 39UL, 527UL },
+  { "pfetch", 67U, fields_pfetch, 39UL, 524UL },
   { "genesi", 48U, fields_genesi, 38UL, 512UL },
   { "admin", 49U, fields_admin, 38UL, 512UL },
   { "failov", 65U, fields_failov, 38UL, 512UL },

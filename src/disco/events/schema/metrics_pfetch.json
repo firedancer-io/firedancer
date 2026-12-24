@@ -1,6 +1,6 @@
 {
     "name": "metrics_pfetch",
-    "id": 399716576,
+    "id": 67,
     "description": "Metrics of one pfetch tile instance, one row per sweep",
     "local": true,
     "fields": {

@@ -224,14 +224,15 @@ main( int     argc,
   fd_topo_cpus_init( cpus );
   ulong cpu_cnt = cpus->cpu_cnt;
 
-  /* Snapshot tiles off.  Every tile before waker takes an entry. */
+  /* Snapshot tiles off.  Every tile before pfetch and waker takes an
+     entry. */
   init_topo( cfg_base, 0, 128UL, cpu_cnt );
   fd_topo_t const * base = &cfg_base->topo;
-  ulong n = fd_topo_find_tile( base, "waker", 0UL );
-  FD_TEST( n!=ULONG_MAX && n+1UL==base->tile_cnt );
+  ulong n = fd_topo_find_tile( base, "pfetch", 0UL );
+  FD_TEST( n!=ULONG_MAX && n+2UL==base->tile_cnt );
 
   /* Snapshot tiles on, same affinity: existing tiles keep their index
-     and CPU, snapshot tiles float after them. */
+     and CPU, snapshot tiles and pfetch float after them. */
   init_topo( cfg_test, 1, n, cpu_cnt );
   fd_topo_t const * test = &cfg_test->topo;
   ulong snap_cnt = test->tile_cnt - base->tile_cnt;
@@ -245,10 +246,11 @@ main( int     argc,
     FD_TEST( is_snap_tile( test->tiles[ i ].name ) );
     FD_TEST( test->tiles[ i ].cpu_idx==ULONG_MAX );
   }
+  FD_TEST( !strcmp( test->tiles[ n+snap_cnt ].name, "pfetch" ) && test->tiles[ n+snap_cnt ].cpu_idx==ULONG_MAX );
 
-  /* Trailing entries pin the snapshot tiles in order. */
-  init_topo( cfg_test, 1, n+snap_cnt, cpu_cnt );
-  for( ulong i=0UL; i<n+snap_cnt; i++ ) FD_TEST( test->tiles[ i ].cpu_idx==i % cpu_cnt );
+  /* Trailing entries pin the snapshot tiles and pfetch in order. */
+  init_topo( cfg_test, 1, n+snap_cnt+1UL, cpu_cnt );
+  for( ulong i=0UL; i<=n+snap_cnt; i++ ) FD_TEST( test->tiles[ i ].cpu_idx==i % cpu_cnt );
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

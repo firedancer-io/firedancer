@@ -3447,7 +3447,9 @@ fd_accdb_readahead( fd_accdb_t *        accdb,
         if( FD_LIKELY( !memcmp( pubkeys[ off+i ].uc, m->key.pubkey, 32UL ) ) ) {
           uint  es       = FD_ACCDB_DATA_ES( FD_VOLATILE_CONST( m->data ) );
           ulong file_off = fd_accdb_acc_offset( m );
-          if( FD_UNLIKELY( !FD_ACCDB_SIZE_CACHE_VALID( es ) && FD_ACCDB_OFF_CLEAN( file_off ) ) ) readahead( accdb->fd, (long)file_off, rec_sz( es ) );
+          if( FD_UNLIKELY( !FD_ACCDB_SIZE_CACHE_VALID( es ) && FD_ACCDB_OFF_CLEAN( file_off ) && FD_VOLATILE_CONST( m->lamports ) ) ) {
+            read_start( accdb, file_off, rec_sz( es ) );
+          }
           break;
         }
         a = FD_UNLIKELY( fd_accdb_acc_unlinked( m ) ) ? FD_VOLATILE_CONST( accdb->acc_map[ map_idx[ i ] ] ) : next;

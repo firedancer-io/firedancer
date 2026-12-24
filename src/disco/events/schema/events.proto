@@ -14642,6 +14642,6 @@ message Event {
     MetricsIavf metrics_iavf = 64;
     MetricsFailov metrics_failov = 65;
     MetricsRepair metrics_repair = 66;
-    MetricsPfetch metrics_pfetch = 399716576;
+    MetricsPfetch metrics_pfetch = 67;
   }
 }

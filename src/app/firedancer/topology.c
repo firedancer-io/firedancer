@@ -711,7 +711,6 @@ fd_topo_initialize( config_t * config ) {
   /**/                 fd_topob_tile( topo, "replay",  "replay",  "metric_in",  tile_to_cpu[ topo->tile_cnt ], 1,                 0,                 0 );
   /**/                 fd_topob_tile( topo, "accdb",   "accdb",   "metric_in",  tile_to_cpu[ topo->tile_cnt ], 0,                 0,                 0 );
   FOR(execrp_tile_cnt) fd_topob_tile( topo, "execrp",  "execrp",  "metric_in",  tile_to_cpu[ topo->tile_cnt ], 0,                 0,                 0 );
-  /**/                 fd_topob_tile( topo, "pfetch",  "pfetch",  "metric_in",  tile_to_cpu[ topo->tile_cnt ], 0,                 0,                 0 );
   /**/                 fd_topob_tile( topo, "votor",   "votor",   "metric_in",  tile_to_cpu[ topo->tile_cnt ], 1,                 1,                 0 );
 
   if( leader_enabled ) {
@@ -847,7 +846,6 @@ fd_topo_initialize( config_t * config ) {
   /**/                 fd_topob_tile_out(   topo, "replay",  0UL,                       "replay_epoch",  0UL                                                );
   FOR(execrp_tile_cnt) fd_topob_tile_out(   topo, "replay",  0UL,                       "replay_execrp", i                                                  );
   /**/                 fd_topob_tile_out(   topo, "replay",  0UL,                       "replay_pfetch", 0UL                                                );
-  /**/                 fd_topob_tile_in (   topo, "pfetch",  0UL,          "metric_in", "replay_pfetch", 0UL,          FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED );
   FOR(execrp_tile_cnt) fd_topob_tile_in (   topo, "replay",  0UL,          "metric_in", "execrp_replay", i,            FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED );
   if(leader_enabled)  {fd_topob_tile_in (   topo, "replay",  0UL,          "metric_in", "poh_replay",    0UL,          FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED );}
   FOR(resolv_tile_cnt) fd_topob_tile_in (   topo, "replay",  0UL,          "metric_in", "resolv_replay", i,            FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED );
@@ -1189,9 +1187,9 @@ fd_topo_initialize( config_t * config ) {
     /**/               fd_topob_tile_out(   topo, "failov",  0UL,                       "failov_sign",   0UL                                                );
     /**/               fd_topob_tile_in (   topo, "failov",  0UL,          "metric_in", "sign_failov",   0UL,          FD_TOPOB_UNRELIABLE, FD_TOPOB_UNPOLLED );
   }
-  /* Snapshot tiles go last so enabling them does not shift manual
-     [layout.affinity] entries.  They float unless the affinity string
-     has trailing entries for them. */
+  /* Snapshot tiles and pfetch go last so adding them does not shift
+     manual [layout.affinity] entries.  They float unless the affinity
+     string has trailing entries for them. */
   ulong affinity_req_tile_cnt = topo->tile_cnt;
   if( snapmk_enabled ) {
     /**/                 fd_topob_tile( topo, "snapmk", "snapmk", "metric_in", tile_to_cpu[ topo->tile_cnt ], 0, 0, 0 );
@@ -1214,6 +1212,8 @@ fd_topo_initialize( config_t * config ) {
 
     fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "snapmk", 0UL ) ], banks_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
   }
+  /**/                 fd_topob_tile( topo, "pfetch",  "pfetch",  "metric_in",  tile_to_cpu[ topo->tile_cnt ], 0,                 0,                 0 );
+  /**/                 fd_topob_tile_in (   topo, "pfetch",  0UL,          "metric_in", "replay_pfetch", 0UL,          FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED );
   if( FD_LIKELY( !is_auto_affinity ) ) {
     if( FD_UNLIKELY( affinity_tile_cnt<affinity_req_tile_cnt ) )
       FD_LOG_ERR(( "The topology you are using has %lu tiles, but the CPU affinity specified in the config tile as [layout.affinity] only provides for %lu cores. "
