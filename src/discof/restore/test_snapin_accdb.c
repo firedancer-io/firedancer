@@ -159,6 +159,7 @@ test_env_init( test_env_t * env,
     ctx->incr_fork         = (ulong)USHORT_MAX;
     ctx->shmem             = env->snapin_shmem;
     ctx->stake_delegations = stake_delegations;
+    fd_lthash_adder_new( ctx->lthash_adder );
 
     /* Same reopen as privileged_init.  Direct IO on a memfd needs
        kernel support; fall back to the buffered fd where it is missing
@@ -381,7 +382,7 @@ cap_full_then_begin_incr( test_env_t * env ) {
   cap_flush( env );
 
   ulong full_cap = TEST_CAP_BIG + 3UL*TEST_CAP_SMALL;
-  lead->lead.manifest_capitalization = full_cap;
+  lead->lead.manifest.capitalization = full_cap;
   FD_TEST( !validate_capitalization( lead ) );
   lead->lead.recovery.capitalization = full_cap;
 
@@ -413,9 +414,9 @@ test_capitalization_versions_past_2_64( void ) {
   cap_flush( env );
   FD_TEST( TEST_CAP_BIG>ULONG_MAX/TEST_CAP_VERSIONS );
 
-  lead->lead.manifest_capitalization = full_cap+7UL; FD_TEST( !validate_capitalization( lead ) );
-  lead->lead.manifest_capitalization = full_cap+6UL; FD_TEST(  validate_capitalization( lead ) );
-  lead->lead.manifest_capitalization = full_cap+8UL; FD_TEST(  validate_capitalization( lead ) );
+  lead->lead.manifest.capitalization = full_cap+7UL; FD_TEST( !validate_capitalization( lead ) );
+  lead->lead.manifest.capitalization = full_cap+6UL; FD_TEST(  validate_capitalization( lead ) );
+  lead->lead.manifest.capitalization = full_cap+8UL; FD_TEST(  validate_capitalization( lead ) );
 
   fd_accdb_snapshot_load_end( lead->accdb );
   test_env_free( env );
@@ -438,8 +439,8 @@ test_capitalization_crafted_mismatch( void ) {
   cap_stage( &env->worker[1], 5UL, TEST_CAP_FULL_SLOT+2UL, 0UL );
   cap_flush( env );
 
-  lead->lead.manifest_capitalization = full_cap;     FD_TEST(  validate_capitalization( lead ) );
-  lead->lead.manifest_capitalization = full_cap+7UL; FD_TEST( !validate_capitalization( lead ) );
+  lead->lead.manifest.capitalization = full_cap;     FD_TEST(  validate_capitalization( lead ) );
+  lead->lead.manifest.capitalization = full_cap+7UL; FD_TEST( !validate_capitalization( lead ) );
 
   fd_accdb_snapshot_load_end( lead->accdb );
   test_env_free( env );
@@ -474,6 +475,282 @@ test_zero_lamport_data_dropped( void ) {
   test_env_free( env );
 }
 
+/* LtHash verification across full, incremental, multi-worker duplicates,
+   large (>16 KiB) replaced accounts, zero-lamport deletions and retry. */
+
+static void
+lthash_stage( fd_snapin_tile_t * ctx,
+              ulong              id,
+              ulong              slot,
+              ulong              lamports,
+              uchar              owner_tag,
+              uchar const *      data,
+              ulong              data_len,
+              int                executable ) {
+  uchar pubkey[ 32UL ] = {0};
+  uchar owner [ 32UL ] = { owner_tag };
+  FD_STORE( ulong, pubkey, id );
+  pubkey[ 31 ] = 0xC3U;
+  FD_TEST( !writer_append_account( ctx, pubkey, owner, data, slot, lamports, data_len, executable ) );
+}
+
+static void
+lthash_add_expected( fd_lthash_value_t * sum,
+                     ulong               id,
+                     ulong               lamports,
+                     uchar               owner_tag,
+                     uchar const *       data,
+                     ulong               data_len,
+                     int                 executable ) {
+  uchar pubkey[ 32UL ] = {0};
+  uchar owner [ 32UL ] = { owner_tag };
+  FD_STORE( ulong, pubkey, id );
+  pubkey[ 31 ] = 0xC3U;
+  fd_lthash_value_t h[1];
+  fd_hashes_account_lthash_simple( pubkey, owner, lamports, executable, data, data_len, h );
+  fd_lthash_add( sum, h );
+}
+
+static void
+lthash_enable( test_env_t * env ) {
+  for( ulong i=0UL; i<env->worker_cnt; i++ ) {
+    env->worker[ i ].enable_lthash_verification = 1;
+  }
+}
+
+static void
+lthash_flush( test_env_t * env ) {
+  for( ulong i=0UL; i<env->worker_cnt; i++ ) {
+    fd_snapin_tile_t * ctx = &env->worker[ i ];
+    FD_TEST( !writer_flush( ctx ) );
+    fd_lthash_adder_flush( ctx->lthash_adder, ctx->shmem->values[ i ].lthash );
+  }
+}
+
+static fd_accdb_fork_id_t
+lthash_begin_incr( test_env_t * env ) {
+  fd_accdb_fork_id_t incr = fd_accdb_attach_child( env->worker[ 0 ].accdb, env->root );
+  fd_memset( &env->snapin_shmem->values, 0, sizeof(env->snapin_shmem->values) );
+  for( ulong i=0UL; i<env->worker_cnt; i++ ) {
+    env->worker[ i ].full      = 0;
+    env->worker[ i ].incr_fork = (ulong)incr.val;
+    fd_lthash_adder_new( env->worker[ i ].lthash_adder );
+  }
+  return incr;
+}
+
+static void
+test_lthash_detects_content_mutations( void ) {
+  test_env_t env[1];
+  test_env_init( env, 9UL );
+  lthash_enable( env );
+  fd_snapin_tile_t * lead = &env->worker[ 0 ];
+
+  uchar data[ 128UL ];
+  for( ulong i=0UL; i<sizeof(data); i++ ) data[ i ] = (uchar)(i*3UL+1UL);
+
+  lthash_stage( lead,            1UL, TEST_CAP_FULL_SLOT, 5000UL, 0x11U, data, sizeof(data), 0 );
+  lthash_stage( &env->worker[1], 2UL, TEST_CAP_FULL_SLOT, 7000UL, 0x22U, data, 37UL,         2 /* non-canonical truthy */ );
+  lthash_stage( &env->worker[2], 3UL, TEST_CAP_FULL_SLOT,    0UL, 0x33U, data, 16UL,         1 );
+  lthash_flush( env );
+
+  fd_lthash_value_t expected[1];
+  fd_lthash_zero( expected );
+  lthash_add_expected( expected, 1UL, 5000UL, 0x11U, data, sizeof(data), 0 );
+  lthash_add_expected( expected, 2UL, 7000UL, 0x22U, data, 37UL,         1 );
+
+  lead->lead.manifest.capitalization = 12000UL;
+  fd_memcpy( lead->lead.manifest.lthash, expected, sizeof(fd_lthash_value_t) );
+  FD_TEST( !validate_capitalization( lead ) );
+  FD_TEST( !validate_lthash( lead ) );
+
+  /* Flip one data byte with lamports unchanged. */
+  uchar bad_data[ 128UL ];
+  fd_memcpy( bad_data, data, sizeof(data) );
+  bad_data[ 63 ] ^= 0x01U;
+  fd_lthash_zero( lead->lead.manifest.lthash );
+  lthash_add_expected( lead->lead.manifest.lthash, 1UL, 5000UL, 0x11U, bad_data, sizeof(data), 0 );
+  lthash_add_expected( lead->lead.manifest.lthash, 2UL, 7000UL, 0x22U, data,     37UL,         1 );
+  FD_TEST( !validate_capitalization( lead ) );
+  FD_TEST(  validate_lthash( lead )==-1 );
+
+  fd_accdb_snapshot_load_end( lead->accdb );
+  test_env_free( env );
+}
+
+/* Exercises the 16-lane SIMD adder path, the 439/440 B batch threshold,
+   and a 33+ account single flush crossing the 32-entry write_batch
+   boundary with an earlier key replaced in the second sub-batch. */
+static void
+test_lthash_simd_and_multibatch( void ) {
+  test_env_t env[1];
+  test_env_init( env, 1UL );
+  lthash_enable( env );
+  fd_snapin_tile_t * lead = &env->worker[ 0 ];
+
+  uchar buf[ 440UL ];
+  for( ulong i=0UL; i<sizeof(buf); i++ ) buf[ i ] = (uchar)(i*17UL+3UL);
+
+  ulong const n = 35UL;
+  ulong total_lamports = 0UL;
+  fd_lthash_value_t expected[1];
+  fd_lthash_zero( expected );
+
+  for( ulong i=0UL; i<n; i++ ) {
+    ulong id       = 100UL+i;
+    ulong lamports = 1000UL+i;
+    ulong len      = (i==10UL) ? 439UL : (i==11UL) ? 440UL : (i%32UL);
+    int   exec     = (int)(i&1UL);
+    uchar tag      = (uchar)(0x50UL+i);
+    lthash_stage( lead, id, TEST_CAP_FULL_SLOT, lamports, tag, buf, len, exec );
+    if( i!=2UL ) {
+      total_lamports += lamports;
+      lthash_add_expected( expected, id, lamports, tag, buf, len, exec );
+    }
+  }
+  /* Entry 35 lands in sub-batch 2 (>32) and replaces entry 2 from sub-batch 1. */
+  lthash_stage( lead, 102UL, TEST_CAP_FULL_SLOT+3UL, 9999UL, 0x99U, buf, 439UL, 1 );
+  total_lamports += 9999UL;
+  lthash_add_expected( expected, 102UL, 9999UL, 0x99U, buf, 439UL, 1 );
+
+  lthash_flush( env );
+
+  lead->lead.manifest.capitalization = total_lamports;
+  fd_memcpy( lead->lead.manifest.lthash, expected, sizeof(fd_lthash_value_t) );
+  FD_TEST( !validate_capitalization( lead ) );
+  FD_TEST( !validate_lthash( lead ) );
+
+  fd_accdb_snapshot_load_end( lead->accdb );
+  test_env_free( env );
+}
+
+static void
+test_lthash_duplicates_and_large_replaced( void ) {
+  test_env_t env[1];
+  test_env_init( env, 9UL );
+  lthash_enable( env );
+  fd_snapin_tile_t * lead = &env->worker[ 0 ];
+  fd_snapin_tile_t * w1   = &env->worker[ 1 ];
+
+  static uchar big_old[ 40000UL ]; /* >16 KiB to exercise multi-chunk disk read */
+  static uchar big_new[ 20000UL ];
+  for( ulong i=0UL; i<sizeof(big_old); i++ ) big_old[ i ] = (uchar)(i*7UL+3UL);
+  for( ulong i=0UL; i<sizeof(big_new); i++ ) big_new[ i ] = (uchar)(i*11UL+5UL);
+  uchar small_a[ 64UL ] = { 0xAAU };
+  uchar small_b[ 64UL ] = { 0xBBU };
+
+  /* Account 1: older large version on tile 0, replaced by newer on tile 1. */
+  lthash_stage( lead, 1UL, TEST_CAP_FULL_SLOT,     1000UL, 0x10U, big_old, sizeof(big_old), 1 );
+  FD_TEST( !writer_flush( lead ) );
+  lthash_stage( w1,   1UL, TEST_CAP_FULL_SLOT+5UL, 2000UL, 0x11U, big_new, sizeof(big_new), 0 );
+
+  /* Account 2: newer version on tile 1 first, older version on tile 0 ignored. */
+  lthash_stage( w1,   2UL, TEST_CAP_FULL_SLOT+9UL, 3000UL, 0x20U, small_b, sizeof(small_b), 1 );
+  FD_TEST( !writer_flush( w1 ) );
+  lthash_stage( lead, 2UL, TEST_CAP_FULL_SLOT+1UL, 4000UL, 0x21U, small_a, sizeof(small_a), 0 );
+
+  /* Account 3: two slots in the same batch (older then newer -> REPLACED). */
+  lthash_stage( lead, 3UL, TEST_CAP_FULL_SLOT+1UL, 500UL, 0x30U, small_a, 16UL, 0 );
+  lthash_stage( lead, 3UL, TEST_CAP_FULL_SLOT+4UL, 600UL, 0x31U, small_b, 24UL, 1 );
+
+  /* Account 4: two slots in the same batch (newer then older -> IGNORED). */
+  lthash_stage( lead, 4UL, TEST_CAP_FULL_SLOT+8UL, 700UL, 0x40U, small_b, 20UL, 1 );
+  lthash_stage( lead, 4UL, TEST_CAP_FULL_SLOT+2UL, 800UL, 0x41U, small_a, 12UL, 0 );
+
+  lthash_flush( env );
+
+  fd_lthash_zero( lead->lead.manifest.lthash );
+  lthash_add_expected( lead->lead.manifest.lthash, 1UL, 2000UL, 0x11U, big_new, sizeof(big_new), 0 );
+  lthash_add_expected( lead->lead.manifest.lthash, 2UL, 3000UL, 0x20U, small_b, sizeof(small_b), 1 );
+  lthash_add_expected( lead->lead.manifest.lthash, 3UL,  600UL, 0x31U, small_b, 24UL,            1 );
+  lthash_add_expected( lead->lead.manifest.lthash, 4UL,  700UL, 0x40U, small_b, 20UL,            1 );
+
+  lead->lead.manifest.capitalization = 6300UL;
+  FD_TEST( !validate_capitalization( lead ) );
+  FD_TEST( !validate_lthash( lead ) );
+
+  fd_accdb_snapshot_load_end( lead->accdb );
+  test_env_free( env );
+}
+
+static void
+test_lthash_full_incr_delete_and_retry( void ) {
+  test_env_t env[1];
+  test_env_init( env, 9UL );
+  lthash_enable( env );
+  fd_snapin_tile_t * lead = &env->worker[ 0 ];
+  fd_snapin_tile_t * w1   = &env->worker[ 1 ];
+
+  static uchar big[ 36000UL ];
+  for( ulong i=0UL; i<sizeof(big); i++ ) big[ i ] = (uchar)(i*5UL+9UL);
+  uchar d1[ 32UL ] = { 0x11U };
+  uchar d2[ 48UL ] = { 0x22U };
+  uchar d3[ 24UL ] = { 0x33U };
+
+  /* Full snapshot: accounts 1 (large), 2, 3. */
+  lthash_stage( lead, 1UL, TEST_CAP_FULL_SLOT, 10000UL, 0x01U, big, sizeof(big), 0 );
+  lthash_stage( lead, 2UL, TEST_CAP_FULL_SLOT, 20000UL, 0x02U, d1,  sizeof(d1),  1 );
+  lthash_stage( w1,   3UL, TEST_CAP_FULL_SLOT, 30000UL, 0x03U, d2,  sizeof(d2),  0 );
+  lthash_flush( env );
+
+  fd_lthash_value_t full_hash[1];
+  fd_lthash_zero( full_hash );
+  lthash_add_expected( full_hash, 1UL, 10000UL, 0x01U, big, sizeof(big), 0 );
+  lthash_add_expected( full_hash, 2UL, 20000UL, 0x02U, d1,  sizeof(d1),  1 );
+  lthash_add_expected( full_hash, 3UL, 30000UL, 0x03U, d2,  sizeof(d2),  0 );
+
+  lead->lead.manifest.capitalization = 60000UL;
+  fd_memcpy( lead->lead.manifest.lthash, full_hash, sizeof(fd_lthash_value_t) );
+  FD_TEST( !validate_capitalization( lead ) );
+  FD_TEST( !validate_lthash( lead ) );
+  lead->lead.recovery.capitalization = 60000UL;
+  fd_memcpy( lead->lead.recovery.lthash, full_hash, sizeof(fd_lthash_value_t) );
+  fd_accdb_snapshot_save_whead( lead->accdb, &lead->lead.recovery.accdb_metadata );
+
+  /* First incremental attempt: fails LtHash check, then rolled back. */
+  fd_accdb_fork_id_t incr1 = lthash_begin_incr( env );
+  lthash_stage( w1, 1UL, TEST_CAP_FULL_SLOT+10UL, 0UL, 0x01U, NULL, 0UL, 0 );
+  lthash_flush( env );
+  lead->lead.manifest.capitalization = 50000UL;
+  fd_memcpy( lead->lead.manifest.lthash, full_hash, sizeof(fd_lthash_value_t) ); /* stale hash */
+  FD_TEST( !validate_capitalization( lead ) );
+  FD_TEST(  validate_lthash( lead )==-1 );
+
+  /* Roll back failed incremental and retry on a fresh child fork. */
+  fd_accdb_purge( lead->accdb, incr1 );
+  int busy = 0;
+  while( fd_accdb_requests_pending( lead->accdb ) ) fd_accdb_background( lead->accdb, &busy );
+  fd_accdb_snapshot_revert_whead( lead->accdb, &lead->lead.recovery.accdb_metadata );
+  FD_TEST( fd_lthash_eq( lead->lead.recovery.lthash, full_hash ) );
+
+  (void)lthash_begin_incr( env );
+
+  /* Delete funded >16 KiB full account 1; replace full account 2 twice
+     in incr across tiles (exercises packed offset_fork strip on the
+     second replace); add 4; zero-lamport 5 then fund 5. */
+  lthash_stage( w1,   1UL, TEST_CAP_FULL_SLOT+10UL,     0UL, 0x01U, NULL, 0UL,        0 );
+  lthash_stage( w1,   2UL, TEST_CAP_FULL_SLOT+11UL, 22000UL, 0x08U, d2,   sizeof(d2), 1 );
+  FD_TEST( !writer_flush( w1 ) );
+  lthash_stage( lead, 2UL, TEST_CAP_FULL_SLOT+14UL, 25000UL, 0x09U, d3,   sizeof(d3), 0 );
+  lthash_stage( w1,   4UL, TEST_CAP_FULL_SLOT+12UL,  4000UL, 0x04U, d1,   sizeof(d1), 1 );
+  lthash_stage( lead, 5UL, TEST_CAP_FULL_SLOT+10UL,     0UL, 0x05U, NULL, 0UL,        0 );
+  lthash_stage( lead, 5UL, TEST_CAP_FULL_SLOT+13UL,  1500UL, 0x05U, d3,   sizeof(d3), 0 );
+  lthash_flush( env );
+
+  fd_lthash_zero( lead->lead.manifest.lthash );
+  lthash_add_expected( lead->lead.manifest.lthash, 2UL, 25000UL, 0x09U, d3, sizeof(d3), 0 );
+  lthash_add_expected( lead->lead.manifest.lthash, 3UL, 30000UL, 0x03U, d2, sizeof(d2), 0 );
+  lthash_add_expected( lead->lead.manifest.lthash, 4UL,  4000UL, 0x04U, d1, sizeof(d1), 1 );
+  lthash_add_expected( lead->lead.manifest.lthash, 5UL,  1500UL, 0x05U, d3, sizeof(d3), 0 );
+
+  lead->lead.manifest.capitalization = 60500UL;
+  FD_TEST( !validate_capitalization( lead ) );
+  FD_TEST( !validate_lthash( lead ) );
+
+  fd_accdb_snapshot_load_end( lead->accdb );
+  test_env_free( env );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -484,6 +761,10 @@ main( int     argc,
   test_capitalization_versions_past_2_64();
   test_capitalization_crafted_mismatch();
   test_zero_lamport_data_dropped();
+  test_lthash_detects_content_mutations();
+  test_lthash_simd_and_multibatch();
+  test_lthash_duplicates_and_large_replaced();
+  test_lthash_full_incr_delete_and_retry();
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

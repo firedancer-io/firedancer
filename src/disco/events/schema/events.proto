@@ -5956,6 +5956,8 @@ message MetricsSnapinFlushRegimeDurationNanos {
   uint64 index_insert = 3;
   // Updating stake delegations
   uint64 stake_delegation = 4;
+  // Computing accounts LtHash for snapshot verification
+  uint64 lthash = 5;
 }
 
 // Accounts this tile processed in the current load, by result (Ignored accounts are not inserted); sum across tiles, rewinds on retry

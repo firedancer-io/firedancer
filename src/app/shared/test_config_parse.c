@@ -223,6 +223,7 @@ main( int     argc,
   FD_TEST( fd_toml_parse( firedancer_default_config, firedancer_default_config_sz, pod, scratch, sizeof(scratch), NULL ) == FD_TOML_SUCCESS );
   FD_TEST( fd_config_extract_pod( pod, config ) == config );
   fd_config_validate( config );  /* exits process with code 1 on failure */
+  FD_TEST( !config->firedancer.snapshots.enable_lthash_verification );
   FD_TEST( config->tiles.pack.max_block_size_kib==8000UL );
   FD_TEST(  ulong_config_is_valid( config, &config->tiles.pack.max_block_size_kib,   0UL ) );
   FD_TEST( !ulong_config_is_valid( config, &config->tiles.pack.max_block_size_kib, 300UL ) );
@@ -402,6 +403,15 @@ main( int     argc,
     FD_TEST( fd_toml_parse( cfg_str_deprecated[ i ], strlen( cfg_str_deprecated[ i ] ), pod, scratch, sizeof(scratch), NULL ) == FD_TOML_SUCCESS );
     FD_TEST( fd_config_extract_pod( pod, config ) == config );
   }
+
+  /* Parse snapshot LtHash verification option */
+
+  static char const cfg_str_lthash[] = "[snapshots]\n  enable_lthash_verification = true";
+  fd_memset( config, 0, sizeof(config_t) );
+  pod = fd_pod_join( fd_pod_new( pod_mem, sizeof(pod_mem) ) );
+  FD_TEST( fd_toml_parse( cfg_str_lthash, sizeof(cfg_str_lthash)-1UL, pod, scratch, sizeof(scratch), NULL )==FD_TOML_SUCCESS );
+  FD_TEST( fd_config_extract_pod( pod, config )==config );
+  FD_TEST( config->firedancer.snapshots.enable_lthash_verification );
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

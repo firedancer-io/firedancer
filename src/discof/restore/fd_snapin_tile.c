@@ -13,6 +13,7 @@
 #include "../../disco/topo/fd_topo.h"
 #include "../../disco/metrics/fd_metrics.h"
 #include "../../disco/gui/fd_gui_config_parse.h"
+#include "../../ballet/lthash/fd_lthash_adder.h"
 #include "../../flamenco/runtime/fd_txncache.h"
 #include "../../flamenco/runtime/fd_system_ids.h"
 #include "../../flamenco/runtime/fd_hashes.h"
@@ -231,7 +232,10 @@ struct fd_snapin_lead {
   ulong genesis_creation_time_seconds; /* from the local genesis */
   uchar advertised_hash[ FD_HASH_FOOTPRINT ];
 
-  ulong manifest_capitalization; /* capitalization according to the current snapshot manifest */
+  struct {
+    ulong             capitalization;
+    fd_lthash_value_t lthash[1];
+  } manifest; /* values from the current snapshot manifest */
 
   struct {
     ulong loaded;
@@ -240,6 +244,7 @@ struct fd_snapin_lead {
 
   struct {
     ulong                        capitalization;
+    fd_lthash_value_t            lthash[1];
     fd_accdb_snapshot_recovery_t accdb_metadata;
   } recovery; /* stores state from the last full snapshot for incremental revert */
 
@@ -286,12 +291,13 @@ struct fd_snapin_shmem {
   /* Per-tile attempt values.  Lamport totals are 128-bit <*_hi,*>:
      they count every account version, which can pass 2^64. */
   struct __attribute__((aligned(128))) {
-    ulong loaded;
-    ulong duplicates;
-    ulong input_lamports;
-    ulong duplicate_lamports;
-    ulong input_lamports_hi;
-    ulong duplicate_lamports_hi;
+    ulong             loaded;
+    ulong             duplicates;
+    ulong             input_lamports;
+    ulong             duplicate_lamports;
+    ulong             input_lamports_hi;
+    ulong             duplicate_lamports_hi;
+    fd_lthash_value_t lthash[1];
   } values[ FD_TOPO_MAX_TILE_IN_LINKS ];
 
   /* Atomic index of the next unclaimed appendvec. */
@@ -356,6 +362,9 @@ struct fd_snapin_tile {
 
   /* Shared snapshot state. */
   fd_snapin_shmem_t * shmem;
+
+  int               enable_lthash_verification;
+  fd_lthash_adder_t lthash_adder[1];
 
   /* Parse state for one attempt. */
   ulong appendvec_seq;      /* next appendvec number */
@@ -1293,12 +1302,13 @@ process_manifest( fd_snapin_tile_t *  ctx,
     return;
   }
 
-  ctx->lead.bank_slot = manifest->slot;
-  ctx->lead.manifest_capitalization = manifest->capitalization;
-  if( FD_UNLIKELY( ctx->lead.manifest_capitalization>LONG_MAX ) ) {
+  ctx->lead.bank_slot               = manifest->slot;
+  ctx->lead.manifest.capitalization = manifest->capitalization;
+  fd_memcpy( ctx->lead.manifest.lthash, manifest->accounts_lthash, sizeof(fd_lthash_value_t) );
+  if( FD_UNLIKELY( ctx->lead.manifest.capitalization>LONG_MAX ) ) {
     /* Calculations downstream require capitalization to be treated
        as long (to handle addition and subtraction). */
-    FD_LOG_WARNING(( "snapshot manifest capitalization %lu exceeds LONG_MAX", ctx->lead.manifest_capitalization ));
+    FD_LOG_WARNING(( "snapshot manifest capitalization %lu exceeds LONG_MAX", ctx->lead.manifest.capitalization ));
     transition_malformed( ctx, stem );
     return;
   }
@@ -1450,6 +1460,52 @@ writer_pwrite( fd_snapin_tile_t * ctx,
   }
 }
 
+/* Subtracts the LtHash of the replaced record at off from sum. */
+
+static void
+lthash_sub_disk_account( fd_snapin_tile_t *  ctx,
+                         fd_lthash_value_t * sum,
+                         uchar const         pubkey[ static 32UL ],
+                         ulong               off,
+                         ulong               lamports,
+                         uint                data_len,
+                         uchar               executable ) {
+  uchar chunk[ 16384UL ];
+  ulong total_sz   = sizeof(fd_accdb_disk_meta_t)+data_len;
+  ulong first_read = fd_ulong_min( total_sz, sizeof(chunk) );
+  fd_accdb_snapshot_read( ctx->accdb, off, chunk, first_read );
+
+  fd_accdb_disk_meta_t meta;
+  fd_memcpy( meta.b, chunk, sizeof(meta) );
+  if( FD_UNLIKELY( meta.size!=data_len || !fd_memeq( meta.pubkey, pubkey, 32UL ) ) ) {
+    FD_BASE58_ENCODE_32_BYTES( meta.pubkey, disk_pubkey_enc );
+    FD_BASE58_ENCODE_32_BYTES( pubkey,      exp_pubkey_enc  );
+    FD_LOG_CRIT(( "record at offset %lu does not match index (disk pubkey %s size %u, expected pubkey %s size %u)",
+                  off, disk_pubkey_enc, meta.size, exp_pubkey_enc, data_len ));
+  }
+
+  fd_blake3_t blake[1];
+  fd_blake3_init( blake );
+  fd_blake3_append( blake, &lamports, sizeof(ulong) );
+
+  ulong data_done = first_read-sizeof(meta);
+  if( data_done ) fd_blake3_append( blake, chunk+sizeof(meta), data_done );
+  while( data_done<data_len ) {
+    ulong n = fd_ulong_min( sizeof(chunk), data_len-data_done );
+    fd_accdb_snapshot_read( ctx->accdb, off+sizeof(meta)+data_done, chunk, n );
+    fd_blake3_append( blake, chunk, n );
+    data_done += n;
+  }
+
+  fd_blake3_append( blake, &executable, sizeof(uchar) );
+  fd_blake3_append( blake, meta.owner,  32UL );
+  fd_blake3_append( blake, pubkey,      32UL );
+
+  fd_lthash_value_t old_hash[1];
+  fd_lthash_fini( blake, old_hash );
+  fd_lthash_sub( sum, old_hash );
+}
+
 static int
 writer_flush( fd_snapin_tile_t * ctx ) {
   if( FD_UNLIKELY( !ctx->writer.buf_used ) ) return 0;
@@ -1489,9 +1545,14 @@ writer_flush( fd_snapin_tile_t * ctx ) {
   ulong slots          [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
   ulong data_lens      [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
   ulong file_offsets   [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
+  ulong old_offsets    [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
+  ulong old_lamports   [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
+  uint  old_sizes      [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
+  uchar old_execs      [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
   uchar results        [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
-  ulong buf_off     = 0UL;
-  long  stake_ticks = 0L;
+  ulong buf_off      = 0UL;
+  long  stake_ticks  = 0L;
+  long  lthash_ticks = 0L;
 
   /* Flush accounts in batches of FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX */
   for( ulong batch_off=0UL; batch_off<batch->cnt; batch_off+=FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ) {
@@ -1516,11 +1577,52 @@ writer_flush( fd_snapin_tile_t * ctx ) {
                                                     slots, batch->lamports+batch_off,
                                                     data_lens, batch->executables+batch_off,
                                                     file_offsets, &accounts_ignored, &accounts_replaced,
-                                                    &accounts_loaded, &replaced_lamports, &ignored_lamports, results ) ) ) {
+                                                    &accounts_loaded, &replaced_lamports, &ignored_lamports,
+                                                    old_offsets, old_lamports, old_sizes, old_execs,
+                                                    results ) ) ) {
       long flush_end = fd_tickcount();
-      flush_ticks[ FD_METRICS_ENUM_SNAPIN_FLUSH_REGIME_V_INDEX_INSERT_IDX     ] += (ulong)(flush_end-insert_start-stake_ticks);
+      flush_ticks[ FD_METRICS_ENUM_SNAPIN_FLUSH_REGIME_V_INDEX_INSERT_IDX     ] += (ulong)(flush_end-insert_start-stake_ticks-lthash_ticks);
       flush_ticks[ FD_METRICS_ENUM_SNAPIN_FLUSH_REGIME_V_STAKE_DELEGATION_IDX ] += (ulong)stake_ticks;
+      flush_ticks[ FD_METRICS_ENUM_SNAPIN_FLUSH_REGIME_V_LTHASH_IDX           ] += (ulong)lthash_ticks;
       return 1;
+    }
+
+    if( FD_UNLIKELY( ctx->enable_lthash_verification ) ) {
+      lthash_ticks -= fd_tickcount();
+      fd_lthash_value_t * tile_lthash = ctx->shmem->values[ tile_idx ].lthash;
+      /* Start reading replaced accounts before hashing the new ones. */
+      if( FD_UNLIKELY( accounts_replaced ) ) {
+        for( ulong i=0UL; i<cnt; i++ ) {
+          uchar r = results[ i ];
+          if( FD_UNLIKELY( r==FD_ACCDB_SNAPSHOT_WRITE_REPLACED || r==FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS ) ) {
+            fd_accdb_snapshot_readahead( ctx->accdb, old_offsets[ i ], sizeof(fd_accdb_disk_meta_t)+old_sizes[ i ] );
+          }
+        }
+      }
+      for( ulong i=0UL; i<cnt; i++ ) {
+        if( FD_UNLIKELY( results[ i ]==FD_ACCDB_SNAPSHOT_WRITE_IGNORED ) ) continue;
+
+        ulong idx      = batch_off+i;
+        ulong lamports = batch->lamports[ idx ];
+        if( FD_LIKELY( lamports ) ) {
+          uchar const * owner = pubkeys[ i ]+offsetof(fd_accdb_disk_meta_t, owner);
+          uchar const * data  = pubkeys[ i ]+sizeof(fd_accdb_disk_meta_t);
+          fd_lthash_adder_push_solana_account( ctx->lthash_adder, tile_lthash,
+                                               pubkeys[ i ], data, data_lens[ i ],
+                                               lamports, (uchar)!!batch->executables[ idx ], owner );
+        }
+      }
+      if( FD_UNLIKELY( accounts_replaced ) ) {
+        for( ulong i=0UL; i<cnt; i++ ) {
+          uchar r = results[ i ];
+          if( FD_UNLIKELY( r==FD_ACCDB_SNAPSHOT_WRITE_REPLACED || r==FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS ) ) {
+            lthash_sub_disk_account( ctx, tile_lthash, pubkeys[ i ],
+                                     old_offsets[ i ], old_lamports[ i ],
+                                     old_sizes[ i ], old_execs[ i ] );
+          }
+        }
+      }
+      lthash_ticks += fd_tickcount();
     }
 
     /* Update the snooped stake delegations.  Anything that is not a
@@ -1566,8 +1668,9 @@ writer_flush( fd_snapin_tile_t * ctx ) {
   }
 
   long flush_end = fd_tickcount();
-  flush_ticks[ FD_METRICS_ENUM_SNAPIN_FLUSH_REGIME_V_INDEX_INSERT_IDX     ] += (ulong)(flush_end-insert_start-stake_ticks);
+  flush_ticks[ FD_METRICS_ENUM_SNAPIN_FLUSH_REGIME_V_INDEX_INSERT_IDX     ] += (ulong)(flush_end-insert_start-stake_ticks-lthash_ticks);
   flush_ticks[ FD_METRICS_ENUM_SNAPIN_FLUSH_REGIME_V_STAKE_DELEGATION_IDX ] += (ulong)stake_ticks;
+  flush_ticks[ FD_METRICS_ENUM_SNAPIN_FLUSH_REGIME_V_LTHASH_IDX           ] += (ulong)lthash_ticks;
 
   FD_TEST( buf_off==ctx->writer.buf_used );
   ctx->writer.buf_used  = 0UL;
@@ -1902,6 +2005,7 @@ reset_attempt_state( fd_snapin_tile_t * ctx ) {
 
   fd_ssparse_init( ctx->ssparse );
   fd_ssparse_batch_enable( ctx->ssparse, 1 );
+  fd_lthash_adder_new( ctx->lthash_adder );
 }
 
 static void
@@ -1930,17 +2034,42 @@ validate_capitalization( fd_snapin_tile_t * ctx ) {
   ulong cap_lo = fd_ulong_if( ctx->full, 0UL, ctx->lead.recovery.capitalization );
   fd_uwide_add( &cap_hi, &cap_lo, cap_hi, cap_lo, input_hi, input_lo, 0UL );
   ulong borrow = fd_uwide_sub( &cap_hi, &cap_lo, cap_hi, cap_lo, dup_hi, dup_lo, 0UL );
-  if( FD_UNLIKELY( borrow || cap_hi || cap_lo!=ctx->lead.manifest_capitalization ) ) {
+  if( FD_UNLIKELY( borrow || cap_hi || cap_lo!=ctx->lead.manifest.capitalization ) ) {
     /* SnapshotError::MismatchedCapitalization
         https://github.com/anza-xyz/agave/blob/v4.0.0-beta.2/runtime/src/snapshot_bank_utils.rs#L217 */
     if( FD_LIKELY( !borrow && !cap_hi ) ) {
       FD_LOG_WARNING(( "%s snapshot manifest capitalization %lu does not match computed capitalization %lu",
-                       ctx->full?"full":"incr", ctx->lead.manifest_capitalization, cap_lo ));
+                       ctx->full?"full":"incr", ctx->lead.manifest.capitalization, cap_lo ));
     } else {
       FD_LOG_WARNING(( "%s snapshot manifest capitalization %lu does not match computed capitalization, which is out of range "
                        "(input lamports %lu*2^64+%lu, duplicate lamports %lu*2^64+%lu)",
-                       ctx->full?"full":"incr", ctx->lead.manifest_capitalization, input_hi, input_lo, dup_hi, dup_lo ));
+                       ctx->full?"full":"incr", ctx->lead.manifest.capitalization, input_hi, input_lo, dup_hi, dup_lo ));
     }
+    return -1;
+  }
+  return 0;
+}
+
+static int
+validate_lthash( fd_snapin_tile_t const * ctx ) {
+  if( FD_LIKELY( !ctx->enable_lthash_verification ) ) return 0;
+
+  fd_lthash_value_t computed[1];
+  if( ctx->full ) fd_lthash_zero( computed );
+  else            fd_memcpy( computed, ctx->lead.recovery.lthash, sizeof(fd_lthash_value_t) );
+
+  for( ulong i=0UL; i<FD_TOPO_MAX_TILE_IN_LINKS; i++ ) {
+    fd_lthash_add( computed, ctx->shmem->values[ i ].lthash );
+  }
+
+  if( FD_UNLIKELY( !fd_lthash_eq( computed, ctx->lead.manifest.lthash ) ) ) {
+    uchar expected_h[ 32UL ], computed_h[ 32UL ];
+    fd_blake3_hash( ctx->lead.manifest.lthash->bytes, FD_LTHASH_LEN_BYTES, expected_h );
+    fd_blake3_hash( computed->bytes,                  FD_LTHASH_LEN_BYTES, computed_h );
+    FD_BASE58_ENCODE_32_BYTES( expected_h, expected_enc );
+    FD_BASE58_ENCODE_32_BYTES( computed_h, computed_enc );
+    FD_LOG_WARNING(( "%s snapshot manifest accounts lthash %s does not match computed accounts lthash %s",
+                     ctx->full?"full":"incr", expected_enc, computed_enc ));
     return -1;
   }
   return 0;
@@ -2007,7 +2136,7 @@ handle_control_frag( fd_snapin_tile_t *  ctx,
         }
       }
 
-      ctx->lead.manifest_capitalization = 0UL;
+      ctx->lead.manifest.capitalization = 0UL;
 
       fd_txncache_reset( ctx->lead.txncache );
       txncache_staging_reset( ctx );
@@ -2019,6 +2148,7 @@ handle_control_frag( fd_snapin_tile_t *  ctx,
       if( sig==FD_SNAPSHOT_MSG_CTRL_INIT_FULL ) {
         ctx->lead.full_genesis_creation_time_seconds = 0UL;
         ctx->lead.recovery.capitalization            = 0UL;
+        fd_lthash_zero( ctx->lead.recovery.lthash );
         fd_memset( &ctx->lead.account_counts, 0, sizeof(ctx->lead.account_counts) );
 
         fd_stake_delegations_reset( ctx->stake_delegations );
@@ -2095,6 +2225,10 @@ handle_control_frag( fd_snapin_tile_t *  ctx,
         break;
       }
 
+      if( FD_UNLIKELY( ctx->enable_lthash_verification ) ) {
+        fd_lthash_adder_flush( ctx->lthash_adder, ctx->shmem->values[ ctx->tile_idx ].lthash );
+      }
+
       fd_accdb_flush_metrics( ctx->accdb );
 
       /* Publish prior total updates before the FINI ack. */
@@ -2126,14 +2260,15 @@ handle_control_frag( fd_snapin_tile_t *  ctx,
         break;
       }
 
-      if( FD_UNLIKELY( validate_capitalization( ctx ) ) ) {
+      if( FD_UNLIKELY( validate_capitalization( ctx ) || validate_lthash( ctx ) ) ) {
         transition_malformed( ctx, stem );
         forward_msg = 0;
         break;
       }
 
       fold_account_counts( ctx );
-      ctx->lead.recovery.capitalization    = ctx->lead.manifest_capitalization;
+      ctx->lead.recovery.capitalization = ctx->lead.manifest.capitalization;
+      fd_memcpy( ctx->lead.recovery.lthash, ctx->lead.manifest.lthash, sizeof(fd_lthash_value_t) );
       fd_accdb_snapshot_save_whead( ctx->accdb, &ctx->lead.recovery.accdb_metadata );
       ctx->lead.init_completed = 0;
       break;
@@ -2154,7 +2289,7 @@ handle_control_frag( fd_snapin_tile_t *  ctx,
         break;
       }
 
-      if( FD_UNLIKELY( validate_capitalization( ctx ) ) ) {
+      if( FD_UNLIKELY( validate_capitalization( ctx ) || validate_lthash( ctx ) ) ) {
         transition_malformed( ctx, stem );
         forward_msg = 0;
         break;
@@ -2477,7 +2612,8 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->accdb = fd_accdb_join( fd_accdb_new( _accdb, accdb_shmem, FD_ACCDB_FD_RW, 0UL, NULL, accdb_sleep, fd_topo_find_tile( topo, "accdb", 0UL ), 0 ) );
   FD_TEST( ctx->accdb );
 
-  ctx->shmem = fd_topo_obj_laddr( topo, tile->snapin.shmem_obj_id );
+  ctx->shmem                      = fd_topo_obj_laddr( topo, tile->snapin.shmem_obj_id );
+  ctx->enable_lthash_verification = tile->snapin.enable_lthash_verification;
 
   /* Every tile updates stakes. Only tile 0 owns the bank. */
   fd_banks_t * banks = fd_banks_join( fd_topo_obj_laddr( topo, tile->snapin.banks_obj_id ) );
@@ -2547,7 +2683,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->lead.bank_slot       = 0UL;
   ctx->lead.epoch           = 0UL;
   ctx->lead.full_genesis_creation_time_seconds = 0UL;
-  ctx->lead.manifest_capitalization            = 0UL;
+  ctx->lead.manifest.capitalization            = 0UL;
   ctx->lead.recovery.capitalization            = 0UL;
   fd_memset( &ctx->lead.account_counts, 0, sizeof(ctx->lead.account_counts) );
   ctx->lead.accdb_root_fork_id = (fd_accdb_fork_id_t){ .val = USHORT_MAX };

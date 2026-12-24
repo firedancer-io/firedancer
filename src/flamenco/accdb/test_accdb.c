@@ -1323,7 +1323,7 @@ test_snapshot_write_one( fd_accdb_t *       accdb,
   int result = fd_accdb_snapshot_write_batch( accdb, fork_id, 1UL, pubkeys, slots, lamports_arr,
                                                data_lens, executables, file_offsets, &ignored,
                                                &replaced, &loaded, out_replaced_lamports,
-                                               &ignored_lamports, results );
+                                               &ignored_lamports, NULL, NULL, NULL, NULL, results );
   FD_TEST( !result );
   if( ignored ) return -1;
   if( replaced ) return 2;
@@ -1793,7 +1793,7 @@ test_write_batch( fd_accdb_t *                         accdb,
   result.err = fd_accdb_snapshot_write_batch( accdb, fork_id, cnt, pubkeys, slots, lamports, data_lens,
                                                executables, file_offsets, &result.ignored, &result.replaced,
                                                &result.loaded, &result.replaced_lamports, &result.ignored_lamports,
-                                               result.results );
+                                               NULL, NULL, NULL, NULL, result.results );
   return result;
 }
 

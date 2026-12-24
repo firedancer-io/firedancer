@@ -77,6 +77,7 @@ telemetry = false
     enable_snapshot_production = true
     affinity = "f128"
 [snapshots]
+    enable_lthash_verification = true
     full_snapshot_interval_blocks = 64
     incremental_snapshot_interval_blocks = 16
 [snapshots.sources]

@@ -171,6 +171,8 @@ test_stem_publish( fd_stem_context_t * stem,
 #define fd_accdb_snapshot_revert_whead               mock_accdb_snapshot_revert_whead
 #define fd_accdb_snapshot_reserve_write              mock_accdb_snapshot_reserve_write
 #define fd_accdb_snapshot_write_batch                mock_accdb_snapshot_write_batch
+#define fd_accdb_snapshot_read                       mock_accdb_snapshot_read
+#define fd_accdb_snapshot_readahead                  mock_accdb_snapshot_readahead
 #define fd_accdb_read_one_nocache                    mock_accdb_read_one_nocache
 #define fd_txncache_reset                            mock_txncache_reset
 #define fd_txncache_snapin_stage                     mock_txncache_snapin_stage
@@ -211,6 +213,8 @@ test_padded_sz( ulong used ) {
 #undef fd_txncache_snapin_stage
 #undef fd_txncache_reset
 #undef fd_accdb_read_one_nocache
+#undef fd_accdb_snapshot_readahead
+#undef fd_accdb_snapshot_read
 #undef fd_accdb_snapshot_write_batch
 #undef fd_accdb_snapshot_reserve_write
 #undef fd_accdb_snapshot_revert_whead
@@ -379,6 +383,10 @@ mock_accdb_snapshot_write_batch( fd_accdb_t *                         accdb,
                                  ulong *                              accounts_loaded,
                                  ulong *                              out_replaced_lamports,
                                  ulong *                              out_ignored_lamports,
+                                 ulong *                              old_offsets,
+                                 ulong *                              old_lamports,
+                                 uint *                               old_sizes,
+                                 uchar *                              old_execs,
                                  uchar *                              results ) {
   (void)accdb;
   (void)fork_id;
@@ -388,6 +396,10 @@ mock_accdb_snapshot_write_batch( fd_accdb_t *                         accdb,
   (void)data_lens;
   (void)executables;
   (void)file_offsets;
+  (void)old_offsets;
+  (void)old_lamports;
+  (void)old_sizes;
+  (void)old_execs;
   *accounts_ignored      = 0UL;
   *accounts_replaced     = 0UL;
   *accounts_loaded       = cnt;
@@ -395,6 +407,23 @@ mock_accdb_snapshot_write_batch( fd_accdb_t *                         accdb,
   *out_ignored_lamports  = 0UL;
   fd_memset( results, test_write_result, cnt );
   return 0;
+}
+
+void
+mock_accdb_snapshot_read( fd_accdb_t * accdb,
+                          ulong        off,
+                          void *       buf,
+                          ulong        sz ) {
+  (void)accdb; (void)off; (void)buf; (void)sz;
+  FD_TEST( 0 );
+}
+
+void
+mock_accdb_snapshot_readahead( fd_accdb_t * accdb,
+                               ulong        off,
+                               ulong        sz ) {
+  (void)accdb; (void)off; (void)sz;
+  FD_TEST( 0 );
 }
 
 void mock_txncache_reset( fd_txncache_t * tc ) { (void)tc; }
@@ -2726,7 +2755,7 @@ test_accumulator_fold( void ) {
 
   /* Tile 0 reads the fold at NEXT. */
   test_stamp_sysvars( cl, bank_slot );
-  cl->ctx[ 0 ].lead.manifest_capitalization = exp_input-exp_duplicate_lamports;
+  cl->ctx[ 0 ].lead.manifest.capitalization = exp_input-exp_duplicate_lamports;
 
   cluster_barrier( cl, FD_SNAPSHOT_MSG_CTRL_NEXT );
 
@@ -2736,7 +2765,7 @@ test_accumulator_fold( void ) {
   FD_TEST( t0->lead.account_counts.loaded    ==exp_loaded     );
   FD_TEST( t0->lead.account_counts.duplicates==exp_duplicates );
   /* The full snapshot's totals are saved for the incremental revert. */
-  FD_TEST( t0->lead.recovery.capitalization==t0->lead.manifest_capitalization );
+  FD_TEST( t0->lead.recovery.capitalization==t0->lead.manifest.capitalization );
   FD_TEST( test_accdb_read_one_cnt==FD_SYSVAR_CACHE_ENTRY_CNT+1UL );
   FD_TEST( test_accdb_read_one_fork.val==t0->lead.accdb_root_fork_id.val );
 
@@ -2771,7 +2800,7 @@ test_gauge_sum_continuity( void ) {
   FD_TEST( test_loaded_sum( cl )==full_share*n );   /* was ~0 before: every tile zeroed here */
 
   test_stamp_sysvars( cl, bank_slot );
-  cl->ctx[ 0 ].lead.manifest_capitalization = 0UL;
+  cl->ctx[ 0 ].lead.manifest.capitalization = 0UL;
   cluster_barrier( cl, FD_SNAPSHOT_MSG_CTRL_NEXT );
   FD_TEST( test_loaded_sum( cl )==full_share*n );   /* was full_share*n + the fold: double counted */
 
@@ -2801,7 +2830,7 @@ test_gauge_sum_continuity( void ) {
   FD_TEST( test_loaded_sum( cl )==(full_share+incr_share)*n );
 
   test_stamp_sysvars( cl, bank_slot );
-  cl->ctx[ 0 ].lead.manifest_capitalization = cl->ctx[ 0 ].lead.recovery.capitalization;
+  cl->ctx[ 0 ].lead.manifest.capitalization = cl->ctx[ 0 ].lead.recovery.capitalization;
   cluster_barrier( cl, FD_SNAPSHOT_MSG_CTRL_DONE );
   FD_TEST( test_loaded_sum( cl )==(full_share+incr_share)*n );
 
@@ -3028,7 +3057,7 @@ test_verify_sysvars_gates_controls( void ) {
 
     if( incr ) {
       test_stamp_sysvars( cl, TEST_SYSVAR_BANK_SLOT );
-      cl->ctx[ 0 ].lead.manifest_capitalization = 0UL;
+      cl->ctx[ 0 ].lead.manifest.capitalization = 0UL;
       cluster_barrier( cl, FD_SNAPSHOT_MSG_CTRL_NEXT );
       FD_TEST( cl->ctx[ 0 ].state==FD_SNAPSHOT_STATE_IDLE );
 
@@ -3041,7 +3070,7 @@ test_verify_sysvars_gates_controls( void ) {
 
     test_stamp_sysvars( cl, TEST_SYSVAR_BANK_SLOT );
     test_sysvars[ FD_SYSVAR_rent_IDX ].lamports = 0UL;
-    cl->ctx[ 0 ].lead.manifest_capitalization = 0UL;
+    cl->ctx[ 0 ].lead.manifest.capitalization = 0UL;
 
     ulong pub0 = test_pub_cnt;
     cluster_barrier( cl, sig );
@@ -3139,7 +3168,7 @@ test_full_lifecycle_9_tiles( void ) {
      snapshot's saved total; nothing was inserted here, so it is
      unchanged. */
   test_stamp_sysvars( cl, bank_slot );
-  cl->ctx[ 0 ].lead.manifest_capitalization = cl->ctx[ 0 ].lead.recovery.capitalization;
+  cl->ctx[ 0 ].lead.manifest.capitalization = cl->ctx[ 0 ].lead.recovery.capitalization;
 
   ulong pub0 = test_pub_cnt;
   cluster_barrier( cl, FD_SNAPSHOT_MSG_CTRL_DONE );
@@ -3577,6 +3606,125 @@ test_genesis_mismatch( fd_wksp_t * wksp ) {
   FD_LOG_NOTICE(( "pass: test_genesis_mismatch" ));
 }
 
+/* Enabled-mode LtHash protocol: manifest copy, FINI adder flush,
+   NEXT/DONE malform gates, and FAIL->INIT_INCR recovery.lthash. */
+static void
+test_lthash_control_protocol( void ) {
+  /* process_manifest copies accounts_lthash into lead.manifest.lthash. */
+  static uchar manifest_mem[ sizeof(fd_snapshot_manifest_t) ] __attribute__((aligned(FD_CHUNK_ALIGN)));
+  static fd_snapin_tile_t mctx[1];
+  fd_snapshot_manifest_t * m = wfs_manifest_setup( mctx, manifest_mem, 50UL, 0 );
+  for( ulong i=0UL; i<FD_LTHASH_LEN_BYTES; i++ ) m->accounts_lthash[ i ] = (uchar)(i*13UL+7UL);
+  fd_lthash_value_t expected_m[1];
+  fd_memcpy( expected_m, m->accounts_lthash, sizeof(fd_lthash_value_t) );
+  fd_hash_t parent_bh = {0}, last_bh = {0}, computed_bh[1];
+  fd_hashes_hash_bank( expected_m, &parent_bh, &last_bh, 0UL, computed_bh );
+  fd_memcpy( m->bank_hash, computed_bh->hash, FD_HASH_FOOTPRINT );
+  fd_blake3_hash( m->accounts_lthash, FD_LTHASH_LEN_BYTES, mctx->lead.advertised_hash );
+  mctx->wfs_slot          = 100UL;
+  mctx->wfs_hash_is_zero  = 0;
+  mctx->wfs_shred_version = 1234;
+  fd_memset( mctx->wfs_bank_hash.uc, 0xAA, FD_HASH_FOOTPRINT );
+  process_manifest( mctx, (fd_stem_context_t *)1UL );
+  FD_TEST( fd_lthash_eq( mctx->lead.manifest.lthash, expected_m ) );
+
+  /* Cluster tests: FINI flush, NEXT/DONE gates, and FAIL->INIT_INCR retry. */
+  ulong const n = 2UL;
+  ulong const T = 3UL;
+  ulong owner[ TEST_AV_MAX ];
+  uchar pk1[ 32UL ] = { 0x01U };
+  uchar pk2[ 32UL ] = { 0x02U };
+  uchar ow [ 32UL ] = { 0x42U };
+  uchar d1 [ 16UL ] = { 0xAAU };
+  uchar d2 [ 16UL ] = { 0xBBU };
+
+  fd_lthash_value_t h1[1], h2[1], h_both[1];
+  fd_hashes_account_lthash_simple( pk1, ow, 100UL, 0, d1, sizeof(d1), h1 );
+  fd_hashes_account_lthash_simple( pk2, ow, 200UL, 1, d2, sizeof(d2), h2 );
+  fd_memcpy( h_both, h1, sizeof(fd_lthash_value_t) );
+  fd_lthash_add( h_both, h2 );
+
+  /* NEXT rejects an LtHash mismatch without calling save_whead. */
+  test_cluster_t * cl = test_cluster_new( n, 1UL );
+  for( ulong t=0UL; t<n; t++ ) cl->ctx[ t ].enable_lthash_verification = 1;
+  test_counters_reset();
+  test_stream_init( T );
+  cluster_barrier( cl, FD_SNAPSHOT_MSG_CTRL_INIT_FULL );
+  cluster_stream( cl, TEST_ORDER_ROUND_ROBIN, owner );
+  FD_TEST( !writer_append_account( &cl->ctx[ 1 ], pk1, ow, d1, 100UL, 100UL, sizeof(d1), 0 ) );
+  cluster_barrier( cl, FD_SNAPSHOT_MSG_CTRL_FINI );
+  /* FINI flushed tile 1's single queued account into shmem. */
+  FD_TEST( fd_lthash_eq( cl->shmem->values[ 1 ].lthash, h1 ) );
+
+  test_stamp_sysvars( cl, TEST_SYSVAR_BANK_SLOT );
+  cl->ctx[ 0 ].lead.manifest.capitalization = 100UL;
+  fd_lthash_zero( cl->ctx[ 0 ].lead.manifest.lthash ); /* mismatch */
+  ulong pub0 = test_pub_cnt;
+  cluster_barrier( cl, FD_SNAPSHOT_MSG_CTRL_NEXT );
+  FD_TEST( cl->ctx[ 0 ].state==FD_SNAPSHOT_STATE_ERROR );
+  FD_TEST( test_pub_sig[ pub0 ]==FD_SNAPSHOT_MSG_CTRL_ERROR );
+  FD_TEST( !test_accdb_save_whead_cnt );
+
+  /* Retry full with matching LtHash: INIT_FULL clears prior recovery.lthash,
+     NEXT passes and saves recovery.lthash. */
+  cluster_barrier( cl, FD_SNAPSHOT_MSG_CTRL_FAIL );
+  fd_memcpy( cl->ctx[ 0 ].lead.recovery.lthash, h2, sizeof(fd_lthash_value_t) );
+  test_counters_reset();
+  test_stream_init( T );
+  cluster_barrier( cl, FD_SNAPSHOT_MSG_CTRL_INIT_FULL );
+  FD_TEST( fd_lthash_is_zero( cl->ctx[ 0 ].lead.recovery.lthash ) );
+  cluster_stream( cl, TEST_ORDER_ROUND_ROBIN, owner );
+  FD_TEST( !writer_append_account( &cl->ctx[ 1 ], pk1, ow, d1, 100UL, 100UL, sizeof(d1), 0 ) );
+  cluster_barrier( cl, FD_SNAPSHOT_MSG_CTRL_FINI );
+
+  test_stamp_sysvars( cl, TEST_SYSVAR_BANK_SLOT );
+  cl->ctx[ 0 ].lead.manifest.capitalization = 100UL;
+  fd_memcpy( cl->ctx[ 0 ].lead.manifest.lthash, h1, sizeof(fd_lthash_value_t) );
+  cluster_barrier( cl, FD_SNAPSHOT_MSG_CTRL_NEXT );
+  FD_TEST( cl->ctx[ 0 ].state==FD_SNAPSHOT_STATE_IDLE );
+  FD_TEST( test_accdb_save_whead_cnt==1UL );
+  FD_TEST( fd_lthash_eq( cl->ctx[ 0 ].lead.recovery.lthash, h1 ) );
+
+  /* Incremental attempt fails on DONE LtHash mismatch; FAIL->INIT_INCR
+     preserves recovery.lthash and retry succeeds on DONE. */
+  test_counters_reset();
+  test_stream_init( T );
+  cluster_barrier( cl, FD_SNAPSHOT_MSG_CTRL_INIT_INCR );
+  cluster_stream( cl, TEST_ORDER_ROUND_ROBIN, owner );
+  FD_TEST( !writer_append_account( &cl->ctx[ 0 ], pk2, ow, d2, 101UL, 200UL, sizeof(d2), 1 ) );
+  cluster_barrier( cl, FD_SNAPSHOT_MSG_CTRL_FINI );
+  test_stamp_sysvars( cl, TEST_SYSVAR_BANK_SLOT );
+  cl->ctx[ 0 ].lead.manifest.capitalization = 300UL;
+  fd_memcpy( cl->ctx[ 0 ].lead.manifest.lthash, h1, sizeof(fd_lthash_value_t) ); /* missing h2 */
+  pub0 = test_pub_cnt;
+  cluster_barrier( cl, FD_SNAPSHOT_MSG_CTRL_DONE );
+  FD_TEST( cl->ctx[ 0 ].state==FD_SNAPSHOT_STATE_ERROR );
+  FD_TEST( test_pub_sig[ pub0 ]==FD_SNAPSHOT_MSG_CTRL_ERROR );
+  FD_TEST( !test_accdb_advance_root_cnt );
+  FD_TEST( !test_accdb_load_end_cnt );
+
+  cluster_barrier( cl, FD_SNAPSHOT_MSG_CTRL_FAIL );
+  FD_TEST( fd_lthash_eq( cl->ctx[ 0 ].lead.recovery.lthash, h1 ) );
+
+  test_counters_reset();
+  test_stream_init( T );
+  cluster_barrier( cl, FD_SNAPSHOT_MSG_CTRL_INIT_INCR );
+  FD_TEST( fd_lthash_eq( cl->ctx[ 0 ].lead.recovery.lthash, h1 ) );
+  cluster_stream( cl, TEST_ORDER_ROUND_ROBIN, owner );
+  FD_TEST( !writer_append_account( &cl->ctx[ 0 ], pk2, ow, d2, 101UL, 200UL, sizeof(d2), 1 ) );
+  cluster_barrier( cl, FD_SNAPSHOT_MSG_CTRL_FINI );
+  test_stamp_sysvars( cl, TEST_SYSVAR_BANK_SLOT );
+  cl->ctx[ 0 ].lead.manifest.capitalization = 300UL;
+  fd_memcpy( cl->ctx[ 0 ].lead.manifest.lthash, h_both, sizeof(fd_lthash_value_t) );
+  cluster_barrier( cl, FD_SNAPSHOT_MSG_CTRL_DONE );
+  FD_TEST( cl->ctx[ 0 ].state==FD_SNAPSHOT_STATE_IDLE );
+  FD_TEST( test_accdb_advance_root_cnt==1UL );
+  FD_TEST( test_accdb_load_end_cnt==1UL );
+
+  test_cluster_delete( cl );
+  FD_LOG_NOTICE(( "pass: test_lthash_control_protocol" ));
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -3659,6 +3807,7 @@ main( int     argc,
   test_verify_sysvars_rent_bounds();
   test_verify_sysvars_epoch_rewards();
   test_verify_sysvars_gates_controls();
+  test_lthash_control_protocol();
 
   free( test_ctx );
   FD_LOG_NOTICE(( "pass" ));
