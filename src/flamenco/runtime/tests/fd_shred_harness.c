@@ -17,13 +17,11 @@
    results synchronously, so partial/complete queue depth has no
    consumer-lag to absorb.  See fd_fec_resolver.h for the precise
    semantics of each depth parameter:
-     - DEPTH:          max in-flight FEC sets before spill
      - PARTIAL_DEPTH:  out_shred pointer-lifetime guarantee
      - COMPLETE_DEPTH: out_fec_set pointer-lifetime guarantee
      - DONE_DEPTH:     memory of completed (slot, fec_set_idx)
                        pairs used for duplicate detection
      - SLOT_MAX:       max slots tracked by the resolver */
-static ulong const RESOLVER_DEPTH          = 32UL;
 static ulong const RESOLVER_PARTIAL_DEPTH  = 8UL;
 static ulong const RESOLVER_COMPLETE_DEPTH = 8UL;
 static ulong const RESOLVER_DONE_DEPTH     = 256UL;
@@ -285,25 +283,26 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
   static FD_TL uchar harness_metrics[ FD_METRICS_FOOTPRINT( 0 ) ] __attribute__((aligned(FD_METRICS_ALIGN)));
   fd_metrics_register( (ulong *)fd_metrics_new( harness_metrics, 0UL ) );
 
-  /* Build a resolver configured for the fixture's shred version/root
-     context. */
-  ulong const resolver_set_cnt = RESOLVER_DEPTH + RESOLVER_PARTIAL_DEPTH + RESOLVER_COMPLETE_DEPTH;
+  ulong full_cnt = 0UL;
+  for( ulong i=0UL; i<shred_cnt; i++ ) {
+    full_cnt += ( input->shreds[ i ] && input->shreds[ i ]->size>=FD_SHRED_MIN_SZ );
+  }
+  FD_TEST( full_cnt<=4096UL );
+  ulong const resolver_depth   = fd_ulong_max( full_cnt, 1UL );
+  ulong const resolver_set_cnt = resolver_depth + RESOLVER_PARTIAL_DEPTH + RESOLVER_COMPLETE_DEPTH;
 
   fd_fec_set_t * resolver_sets =
       fd_spad_alloc( runner->spad, alignof(fd_fec_set_t), sizeof(fd_fec_set_t)*resolver_set_cnt );
 
-  ulong  resolver_footprint = fd_fec_resolver_footprint( RESOLVER_DEPTH,
+  ulong  resolver_footprint = fd_fec_resolver_footprint( resolver_depth,
                                                          RESOLVER_PARTIAL_DEPTH,
                                                          RESOLVER_COMPLETE_DEPTH,
                                                          RESOLVER_DONE_DEPTH );
   void * resolver_mem       = fd_spad_alloc( runner->spad, fd_fec_resolver_align(), resolver_footprint );
 
-  /* Resolver/repair/sched construction parameters are all compile-time
-     constants or sourced from the trusted runner spad -- a NULL return
-     from any of these constructors is a harness setup bug. */
   fd_fec_resolver_t * resolver = fd_fec_resolver_join( fd_fec_resolver_new(
       resolver_mem,
-      RESOLVER_DEPTH,
+      resolver_depth,
       RESOLVER_PARTIAL_DEPTH,
       RESOLVER_COMPLETE_DEPTH,
       RESOLVER_DONE_DEPTH,
