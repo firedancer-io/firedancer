@@ -241,7 +241,6 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
   for( ulong i=0UL; i<shred_cnt; i++ ) {
     fd_pb_bytes_array_t const * shred_msg = input->shreds[ i ];
     FD_TEST( shred_msg );
-    FD_TEST( shred_msg->size>=FD_SHRED_MIN_SZ && shred_msg->size<=FD_SHRED_MAX_SZ );
 
     /* Step 1: fd_shred_parse() */
     fd_shred_t const * shred = fd_shred_parse( shred_msg->bytes, shred_msg->size, FD_SHRED_PROTOCOL_BLK_MAX );
@@ -323,8 +322,9 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
   /* One result per completed FEC set, as both validators complete sets
      whether or not the slot is connected: per slot, the contiguous run
      from index 0 in which every set chains to the previous one's
-     Merkle root.  Only these sets are given to repair below, which
-     drives the block verdict. */
+     Merkle root.  Only these sets are ingested by the scheduler below.
+     If the next set has the wrong chained Merkle root, the block is
+     rejected. */
   for( ulong k=0UL; k<completed_cnt; k++ ) {
     fd_shred_completed_fec_t * rec = &completed[ k ];
     int first_in_slot = ( k==0UL ) || ( completed[ k-1UL ].slot!=rec->slot );
@@ -332,7 +332,12 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
       rec->chained = rec->fec_set_idx==0U;
     } else {
       fd_shred_completed_fec_t * prev = &completed[ k-1UL ];
-      rec->chained = prev->chained && rec->fec_set_idx==prev->fec_set_idx+FD_FEC_SHRED_CNT && !memcmp( rec->cmr.hash, prev->mr.hash, sizeof(fd_hash_t) );
+      if( prev->chained && rec->fec_set_idx==prev->fec_set_idx+FD_FEC_SHRED_CNT ) {
+        rec->chained = !memcmp( rec->cmr.hash, prev->mr.hash, sizeof(fd_hash_t) );
+        if( !rec->chained ) {
+          effects->block_parse_result = FD_EXEC_TEST_BLOCK_PARSE_RESULT_REJECTED_INVALID_HEADER;
+        }
+      }
     }
     if( !rec->chained ) continue;
     FD_TEST( effects->fec_set_results_count<max_fec_results );
