@@ -3757,6 +3757,25 @@ test_snapshot_keep( void ) {
   FD_TEST( !shmem->keep_cnt && m->accounts_total==n+1UL );
   FD_TEST( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_IDLE );
 
+  /* A root on every pass does not hold up the cleanup */
+  snap_begin( accdb, FD_ACCDB_SNAPSHOT_SYNC_START_FULL );
+  f = snap_level( accdb, f, 0UL, n, 0UL, 1000UL );
+  FD_TEST( shmem->keep_cnt==n );
+  fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_DONE );
+  for( ulong i=0UL; fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )!=FD_ACCDB_SNAPSHOT_SYNC_IDLE; i++ ) {
+    FD_TEST( i<8UL );
+    f = fd_accdb_attach_child( accdb, f );
+    fd_accdb_advance_root( accdb, f );
+    drain_background( accdb );
+  }
+  FD_TEST( !shmem->keep_cnt );
+  drain_background( accdb );
+
+  /* Nearly full: under 1% left, or none of a tiny index */
+  static fd_accdb_shmem_t small[ 1 ] = {{ .max_accounts = 50UL }};
+  small->shmetrics->accounts_total = 48UL; FD_TEST( !fd_accdb_shmem_nearly_full( small ) );
+  small->shmetrics->accounts_total = 49UL; FD_TEST(  fd_accdb_shmem_nearly_full( small ) );
+
   /* Freed versions stay counted while a reader may hold them */
   FD_TEST( !shmem->deferred_acc_cnt );
   f = fd_accdb_attach_child( accdb, f );

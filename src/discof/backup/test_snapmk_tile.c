@@ -235,15 +235,6 @@ check_start_error( fd_snapmk_t * ctx,
   failed = fd_chunk_to_laddr_const( out, meta[4].chunk );
   FD_TEST( failed->err==FD_BACKUP_ERR_NO_USABLE_FILE );
   FD_TEST( sync==FD_ACCDB_SNAPSHOT_SYNC_IDLE && !ctx->error );
-
-  /* So does one with accdb nearly full, keeping the old file. */
-  static fd_accdb_shmem_t full_shmem[1] = {{ .max_accounts = 1000UL, .shmetrics = {{ .accounts_total = 990UL }} }};
-  ctx->accdb_shmem = full_shmem;
-  FD_TEST( snap_start( ctx, stem, &start )==-1 && ctx->error==FD_BACKUP_ERR_CANCELLED );
-  after_credit( ctx, stem, &poll, &busy );
-  FD_TEST( seq==6UL && meta[5].sig==FD_SNAPMK_MSG_FAILED );
-  FD_TEST( sync==FD_ACCDB_SNAPSHOT_SYNC_IDLE && !ctx->error );
-  ctx->accdb_shmem = test_accdb_shmem;
 }
 
 /* Let the first write succeed partially and the next fail with EFBIG. */

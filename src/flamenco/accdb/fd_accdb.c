@@ -442,6 +442,8 @@ fd_accdb_reset( fd_accdb_t * accdb ) {
      it must not be running either.  Partitions are only queued for
      compaction once a snapshot load ends, and snapin resets only before
      loading a full snapshot. */
+  FD_CHECK_CRIT( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_IDLE,
+                 "accdb reset during snapshot production" );
   wait_idle( accdb );
   for( ulong k=0UL; k<FD_ACCDB_COMPACTION_LAYER_CNT; k++ ) {
     FD_CHECK_CRIT( compaction_dlist_is_empty( accdb->compaction_dlist[ k ], accdb->partition_pool ),
@@ -1736,9 +1738,9 @@ acc_unlink( fd_accdb_t * accdb,
    Instead it moves the version from acc_map to keep_map, a smaller hash
    map of the same accmetas.  Everything else is freed as usual, so at
    most one version per account is kept, no matter how often it changes.
-   (Rooting a fork frees the older versions of what it wrote, and forks
-   are not written once rooted, so an account has at most one version
-   with key.generation<=snap_gen when a snapshot starts.)
+   (Rooting a fork frees the older versions of what it wrote, and
+   release does not add one to the root, so an account has at most one
+   version with key.generation<=snap_gen when a snapshot starts.)
 
    Snapshot readers look in acc_map, then in keep_map.  acc_keep never
    lets them miss a version in both:
@@ -3038,7 +3040,10 @@ release_inner( fd_accdb_t * accdb,
       continue;
     }
 
-    /* New version: fill its line, or write it to disk if there is none */
+    /* New version: fill its line, or write it to disk if there is none.
+       On the root, nothing would free the older one ("Snapshot keep"). */
+    FD_CHECK_CRIT( a->_acc==UINT_MAX || a->_fork_id!=FD_VOLATILE_CONST( accdb->shmem->root_fork_id.val ),
+                   "account written on a fork after it was rooted" );
     accdb->metrics->accounts_committed_new_per_class[ c ]++;
     uint                    D   = commit_dst( accdb, c, s );
     ulong                   off = FD_ACCDB_OFF_DIRTY( D );
@@ -3917,10 +3922,11 @@ fd_accdb_background( fd_accdb_t * accdb,
      (no reader mid-epoch).  A held batch keeps the tile busy, so it
      does not park with it.  A call that applies requests does nothing
      else, as before: single-threaded joins without a compaction buffer
-     call it once after a purge. */
+     call it once after a purge.  Except DONE, or a steady stream of
+     requests would hold up the snapshot producer. */
   int requests = background_requests( accdb );
   if( FD_UNLIKELY( !background_release( accdb ) ) ) *charge_busy = 1;
-  if( FD_UNLIKELY( requests ) ) {
+  if( FD_UNLIKELY( requests && snap_sync!=FD_ACCDB_SNAPSHOT_SYNC_DONE ) ) {
     *charge_busy = 1;
     return;
   }

@@ -567,6 +567,13 @@ fd_accdb_shmem_partition_info( fd_accdb_shmem_t const *          accdb,
   out->compaction_state  = compacting ? 2 : ( queued ? 1 : 0 );
 }
 
+int
+fd_accdb_shmem_nearly_full( fd_accdb_shmem_t const * accdb ) {
+  ulong used    = FD_VOLATILE_CONST( accdb->shmetrics->accounts_total ) + FD_VOLATILE_CONST( accdb->deferred_acc_cnt );
+  ulong reserve = fd_ulong_max( accdb->max_accounts/100UL, 1UL );
+  return used+reserve>=accdb->max_accounts;
+}
+
 FD_STATIC_ASSERT( sizeof(((fd_accdb_shmem_writer_barrier_t *)0)->bits)*8UL==FD_ACCDB_MAX_JOINERS, barrier_width );
 
 void

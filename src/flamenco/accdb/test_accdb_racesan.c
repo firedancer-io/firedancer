@@ -3451,12 +3451,12 @@ test_pd_parent_hold_vs_advance_root( void ) {
     fiber_done( &g_fiber[0] );
     fiber_done( &g_fiber[1] );
 
-    /* P is root; leave its version of D as the superseded rooted
-       version for the next iteration and collapse onto C. */
+    /* P is root; collapse onto C, whose version of D is the superseded
+       rooted version for the next iteration. */
+    seq_write( ctl, c, key_d, LAMP_B, owner );
     fd_accdb_advance_root( ctl, c );
     drain_background( ctl );
     root = c;
-    seq_write( ctl, root, key_d, LAMP_B, owner );
   }
 
   join_delete( ctl );

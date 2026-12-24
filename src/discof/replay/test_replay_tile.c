@@ -205,6 +205,7 @@ static ulong mock_next_leader_slot_calls;
 static ulong mock_txncache_fork_id_next;
 static ulong mock_progcache_fork_id_next;
 static ushort mock_accdb_fork_id_next;
+static int mock_accdb_nearly_full;
 static fd_accdb_metrics_t mock_accdb_metrics; /* metrics_write without an accdb */
 static int   mock_epoch_boundary_enabled;
 static int   mock_snapshot_boot;
@@ -291,6 +292,7 @@ mock_runtime_block_execute_prepare_fn( fd_banks_t *         banks FD_PARAM_UNUSE
 #define fd_sched_advance_root(s,b)           do { if( (s) ) (fd_sched_advance_root)(s,b); } while(0)
 #define fd_accdb_flush_metrics(a)            do { if( a ) (fd_accdb_flush_metrics)(a); } while(0)
 #define fd_txncache_metrics_snap(t,o)        do { if( t ) (fd_txncache_metrics_snap)(t,o); else memset( (o), 0, sizeof(*(o)) ); } while(0)
+#define fd_accdb_shmem_nearly_full(s)        ((void)(s),mock_accdb_nearly_full)
 #define fd_accdb_metrics(a)                  ( (a) ? (fd_accdb_metrics)(a) : &mock_accdb_metrics )
 #define fd_progcache_cache_class_occupancy(c,u,m) do { if( (c)->shmem ) (fd_progcache_cache_class_occupancy)(c,u,m); else { memset( u, 0, FD_PROGCACHE_CACHE_CLASS_CNT*sizeof(ulong) ); memset( m, 0, FD_PROGCACHE_CACHE_CLASS_CNT*sizeof(ulong) ); } } while(0)
 #define fd_sched_fec_waits_for_lane(s,p,f)  ( (s) ? (fd_sched_fec_waits_for_lane)(s,p,f) : mock_sched_lane_wait )
@@ -2413,14 +2415,24 @@ test_snapmk_release_before_completion( fd_wksp_t * wksp ) {
   FD_TEST( ctx->published_root_slot==103UL );
   FD_TEST( ctx->snapmk.scheduled_held );
 
-  /* Once it is done, 104 roots and triggers snapmk. */
-  ctx->snapmk.active = 0;
+  /* Once it is done, 104 roots.  The snapshot waits for account space,
+     then the next root triggers snapmk. */
+  ctx->snapmk.active     = 0;
+  mock_accdb_nearly_full = 1;
   FD_TEST( try_advance_published_root( ctx, test_stem ) );
   FD_TEST( ctx->published_root_slot==104UL );
+  FD_TEST( !ctx->snapmk.active && ctx->snapmk.scheduled_at_slot==104UL && !b4->refcnt );
+  mock_accdb_nearly_full = 0;
+  fd_hash_t id5 = { .ul = { 105UL } };
+  fd_bank_t * b5 = add_block( ctx, b4, 105UL, &id5 );
+  ctx->consensus_root      = id5;
+  ctx->consensus_root_slot = 105UL;
+  FD_TEST( try_advance_published_root( ctx, test_stem ) );
+  FD_TEST( ctx->published_root_slot==105UL );
   FD_TEST( !ctx->snapmk.scheduled_held );
   FD_TEST( ctx->snapmk.active==1 && ctx->snapmk.bank_held==1 );
   FD_TEST( ctx->snapmk.scheduled_at_slot==ULONG_MAX );
-  FD_TEST( b4->refcnt==1UL );
+  FD_TEST( b5->refcnt==1UL );
 
   FD_LOG_NOTICE(( "pass: test_snapmk_release_before_completion" ));
 }
@@ -5449,6 +5461,37 @@ test_flh_switch_superseded( fd_wksp_t * wksp,
   FD_LOG_NOTICE(( "pass: test_flh_switch_superseded (how=%d)", how ));
 }
 
+/* While a snapshot is given up for lack of account space, no block
+   starts, except ours.  Those already started go on. */
+
+static void
+test_wait_snapshot( fd_wksp_t * wksp ) {
+  static fd_replay_tile_t ctx[ 1 ];
+  fd_hash_t root_id = { .ul = { 0xBEEFUL } };
+  fd_hash_t id1     = { .ul = { 201UL } };
+  fd_hash_t mr9[ 2 ] = { { .ul = { 9001UL } }, { .ul = { 9002UL } } };
+  fd_hash_t mr10    = { .ul = { 10001UL } };
+  setup_ag_leader_ctx( ctx, wksp, &root_id, &id1 );
+  mock_sched_capacity  = ULONG_MAX;
+  mock_sched_drained   = 1;
+  mock_sched_lane_wait = 0;
+  FD_TEST( !deliver_rotor_fec( ctx, 9UL, 0U, 1UL, &id1, &mr9[ 0 ], 0, 0 ) );
+
+  ulong used = fd_banks_pool_used_cnt( ctx->banks );
+  mock_accdb_nearly_full = 1;
+  ctx->snapmk.active     = 1;
+  FD_TEST( deliver_rotor_fec( ctx, 10UL, 0U, 1UL, &id1, &mr10, 0, 0 )==1 );
+  FD_TEST( fd_banks_pool_used_cnt( ctx->banks )==used );
+  FD_TEST( !deliver_rotor_fec( ctx, 9UL, FD_FEC_SHRED_CNT, 1UL, &id1, &mr9[ 1 ], 0, 0 ) );
+  FD_TEST( try_become_leader( ctx, test_stem, FD_METRICS_SAMPLE_REASON_LEADER_START, 0UL ) );
+
+  ctx->snapmk.active = 0; /* given up: nothing left to wait for */
+  FD_TEST( !deliver_rotor_fec( ctx, 10UL, 0U, 1UL, &id1, &mr10, 0, 0 ) );
+  FD_TEST( fd_banks_pool_used_cnt( ctx->banks )==used+2UL );
+  mock_accdb_nearly_full = 0;
+  FD_LOG_NOTICE(( "pass: test_wait_snapshot" ));
+}
+
 /* Our leader FECs bind to the existing leader bank and never enter
    sched, so a full sched or a full bank pool must not hold them back
    the way it holds back other FECs. */
@@ -6026,6 +6069,8 @@ main( int     argc,
   for( int how=0; how<3; how++ ) { test_flh_switch_superseded( wksp, how ); fd_wksp_reset( wksp, 42U ); }
   for( int how=0; how<3; how++ ) { test_flh_switch_superseded_parent_frozen( wksp, how ); fd_wksp_reset( wksp, 42U ); }
   test_ag_leader_fec_not_gated( wksp );
+  fd_wksp_reset( wksp, 42U );
+  test_wait_snapshot( wksp );
   fd_wksp_reset( wksp, 42U );
   test_snapmk_start_leader_after_epoch_rollover( wksp );
   fd_wksp_reset( wksp, 42U );

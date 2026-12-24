@@ -3503,8 +3503,14 @@ can_process_rotor_fec( fd_replay_tile_t       * ctx,
     return PROCESS_FEC_SKIP; // context for slot exists, but this is an earlier or non-contiguous FEC. Safe to skip.
   }
 
+  int is_new_block = fec->fec_set_idx==fec->update_parent_fec_idx;
+  /* With the accounts index almost full, snapmk is giving up the running
+     snapshot, which frees what accdb kept for it.  Do not start blocks
+     until then, as running out of entries would stop the validator.
+     Our own leader blocks go on, they fit in what is left. */
+  if( FD_UNLIKELY( is_new_block && ctx->snapmk.active && fd_accdb_shmem_nearly_full( ctx->accdb_shmem ) ) ) return PROCESS_FEC_WAIT;
+
   if( FD_UNLIKELY( !fd_banks_can_start_bank( ctx->banks ) ) ) {
-    int is_new_block = fec->fec_set_idx==fec->update_parent_fec_idx;
     if( FD_UNLIKELY( is_new_block ) ) {
       ctx->metrics.banks_full++;
       if( FD_UNLIKELY( fd_sched_is_drained( ctx->sched ) && !ctx->snapmk.bank_held && !ctx->snapmk.scheduled_held ) ) *evict_banks_out = 1; /* see can_process_rotor_fec */
@@ -3712,6 +3718,16 @@ try_advance_published_root( fd_replay_tile_t *  ctx,
                                         bank->f.block_height,
                                         consensus_root_block_height,
                                         &snap_incremental );
+
+  /* With the accounts index almost full, snapmk would only give the
+     snapshot up.  It stays due until there is space. */
+  if( FD_UNLIKELY( snap_due ) ) {
+    snap_due = !fd_accdb_shmem_nearly_full( ctx->accdb_shmem );
+    if( FD_UNLIKELY( !snap_due && !ctx->snapmk.space_low ) ) {
+      FD_LOG_WARNING(( "no snapshots until the accounts database has more space (increase [accounts.max_accounts])" ));
+    }
+    ctx->snapmk.space_low = !snap_due;
+  }
 
   ctx->published_root_slot     = advanceable_root_slot;
   ctx->published_root_bank_idx = advanceable_root_idx;
@@ -4409,7 +4425,7 @@ snapmk_done( fd_replay_tile_t *  ctx,
   snapmk_bank_release( ctx ); /* if snapmk failed before releasing it */
 
   /* A completed full snapshot becomes the base of later incrementals.
-     A full skipped for lack of a usable file keeps the old base. */
+     A full skipped before accdb resets its delta keeps the old base. */
   if( FD_LIKELY( !ctx->snapmk.incremental ) ) {
     if( FD_LIKELY( success ) )                                ctx->snapmk.base_slot = slot;
     else if( FD_LIKELY( err!=FD_BACKUP_ERR_NO_USABLE_FILE ) ) ctx->snapmk.base_slot = ULONG_MAX;
@@ -5086,6 +5102,7 @@ unprivileged_init( fd_topo_t const *      topo,
   fd_accdb_shmem_t * accdb_shmem = fd_accdb_shmem_join( _accdb_shmem );
   FD_TEST( accdb_shmem );
   fd_sleep_t * accdb_sleep = topo->sleep_obj_id!=ULONG_MAX ? fd_sleep_join( fd_topo_obj_laddr( topo, topo->sleep_obj_id ) ) : NULL;
+  ctx->accdb_shmem = accdb_shmem;
   ctx->accdb = fd_accdb_join( fd_accdb_new( _accdb, accdb_shmem, FD_ACCDB_FD_RW, 0UL, NULL, accdb_sleep, fd_topo_find_tile( topo, "accdb", 0UL ), 0 ) );
   FD_TEST( ctx->accdb );
 
@@ -5171,6 +5188,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->supports_leader       = fd_topo_find_tile( topo, "pack", 0UL )!=ULONG_MAX;
   ctx->snapmk.active                        = 0;
   ctx->snapmk.bank_held                     = 0;
+  ctx->snapmk.space_low                     = 0;
   ctx->snapmk.supported                     = fd_topo_find_tile( topo, "snapmk", 0UL )!=ULONG_MAX;
   ctx->snapmk.scheduled_at_slot             = ULONG_MAX;
   ctx->snapmk.full_interval_blocks          = tile->replay.full_snapshot_interval_blocks;
