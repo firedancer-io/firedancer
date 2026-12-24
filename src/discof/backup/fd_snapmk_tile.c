@@ -949,18 +949,6 @@ snapmk_fail_result( fd_backup_err_t err ) {
   return FD_EVENT_SNAPSHOT_CREATED_RESULT_WRITE_FAILED;
 }
 
-/* accdb_nearly_full returns 1 if the accdb index is running out of
-   entries.  Unrooted account versions and those kept for a snapshot
-   share it, so give up the snapshot rather than the validator.  Freed
-   entries count as used until no reader can hold them. */
-
-static int
-accdb_nearly_full( fd_snapmk_t const * ctx ) {
-  fd_accdb_shmem_t const * accdb = ctx->accdb_shmem;
-  ulong used = FD_VOLATILE_CONST( accdb->shmetrics->accounts_total ) + FD_VOLATILE_CONST( accdb->deferred_acc_cnt );
-  return used+accdb->max_accounts/100UL>=accdb->max_accounts;
-}
-
 /* snapshot_sync_transition requests accdb to advance the snapshot sync
    state machine. */
 
@@ -1542,7 +1530,7 @@ after_credit( fd_snapmk_t *       ctx,
               fd_stem_context_t * stem,
               int *               poll_in,
               int *               charge_busy ) {
-  if( FD_UNLIKELY( ctx->snap_idx!=UINT_MAX && !ctx->error && ctx->state!=SNAPMK_STATE_DONE && accdb_nearly_full( ctx ) ) ) ctx->error = FD_BACKUP_ERR_CANCELLED;
+  if( FD_UNLIKELY( ctx->snap_idx!=UINT_MAX && !ctx->error && ctx->state!=SNAPMK_STATE_DONE && fd_accdb_shmem_nearly_full( ctx->accdb_shmem ) ) ) ctx->error = FD_BACKUP_ERR_CANCELLED;
   if( FD_UNLIKELY( ctx->error && ctx->state!=SNAPMK_STATE_FAIL ) ) {
     if( !stem->cr_avail[ ctx->out.out_idx ] ) return;
     snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_CTRL_ERROR );
@@ -1929,8 +1917,6 @@ snap_start( fd_snapmk_t *                  ctx,
     FD_TEST( fd_cstr_printf_check( ctx->final_name, FD_SNAP_NAME_MAX, NULL,
              "snapshot-%lu-%s.tar.zst", ctx->bank->slot, encoded_hash ) );
   }
-
-  if( FD_UNLIKELY( !ctx->error && accdb_nearly_full( ctx ) ) ) ctx->error = FD_BACKUP_ERR_CANCELLED;
 
   uint snap_idx = ctx->error ? UINT_MAX : snap_pool_select( ctx );
   if( FD_UNLIKELY( snap_idx==UINT_MAX ) ) {
