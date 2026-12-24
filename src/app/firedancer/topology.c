@@ -4,6 +4,7 @@
 
 #include "../../discof/poh/fd_poh.h"
 #include "../../discof/replay/fd_execrp.h"
+#include "../../discof/pfetch/fd_pfetch_tile.h"
 #include "../../discof/genesis/fd_genesi_tile.h"
 #include "../../discof/gossip/fd_gossip_tile.h"
 #include "../../discof/resolv/fd_resolv_tile.h"
@@ -381,6 +382,7 @@ fd_topo_initialize( config_t * config ) {
   fd_topob_wksp( topo, "replay" );
   fd_topob_wksp( topo, "accdb"  );
   fd_topob_wksp( topo, "execrp" );
+  fd_topob_wksp( topo, "pfetch" );
   fd_topob_wksp( topo, "votor" );
   fd_topob_wksp( topo, "sign"   )->core_dump_level = FD_TOPO_CORE_DUMP_LEVEL_NEVER;
   fd_topob_wksp( topo, "admin"  )->core_dump_level = FD_TOPO_CORE_DUMP_LEVEL_NEVER;
@@ -428,6 +430,7 @@ fd_topo_initialize( config_t * config ) {
   fd_topob_wksp( topo, "repair_out" );
   fd_topob_wksp( topo, "replay_epoch"  );
   fd_topob_wksp( topo, "replay_execrp" );
+  fd_topob_wksp( topo, "replay_pfetch" );
   fd_topob_wksp( topo, "replay_out"    );
   fd_topob_wksp( topo, "replay_slot"   );
   fd_topob_wksp( topo, "votor_out" );
@@ -594,6 +597,7 @@ fd_topo_initialize( config_t * config ) {
   /**/                 fd_topob_link( topo, "replay_slot",   "replay_slot",   4096UL,                                   sizeof(fd_replay_message_t),   1UL );
   /**/                 fd_topob_link( topo, "replay_repair", "replay_slot",   16UL,                                     sizeof(fd_replay_message_t),   1UL ); /* REPLAY_SIG_MISSING_FEC; depth >= replay's STEM_BURST */
   FOR(execrp_tile_cnt) fd_topob_link( topo, "replay_execrp", "replay_execrp", 64UL,                                     sizeof(fd_execrp_task_msg_t),  1UL ); /* one task in flight per tile; depth >= replay's STEM_BURST plus slack for credits refreshed only at housekeeping */
+  /**/                 fd_topob_link( topo, "replay_pfetch", "replay_pfetch", 1024UL,                                   FD_PFETCH_MTU,                 1UL ); /* unreliable: replay never waits for it */
   /**/                 fd_topob_link( topo, "admin_replay",  "admin_replay",  32UL,                                     0UL,                           1UL );
   /**/                 fd_topob_link( topo, "replay_admin",  "admin_replay",  32UL,                                     0UL,                           1UL );
   /**/                 fd_topob_link( topo, "admin_shred",   "admin_shred",   32UL,                                     0UL,                           1UL );
@@ -707,6 +711,7 @@ fd_topo_initialize( config_t * config ) {
   /**/                 fd_topob_tile( topo, "replay",  "replay",  "metric_in",  tile_to_cpu[ topo->tile_cnt ], 1,                 0,                 0 );
   /**/                 fd_topob_tile( topo, "accdb",   "accdb",   "metric_in",  tile_to_cpu[ topo->tile_cnt ], 0,                 0,                 0 );
   FOR(execrp_tile_cnt) fd_topob_tile( topo, "execrp",  "execrp",  "metric_in",  tile_to_cpu[ topo->tile_cnt ], 0,                 0,                 0 );
+  /**/                 fd_topob_tile( topo, "pfetch",  "pfetch",  "metric_in",  tile_to_cpu[ topo->tile_cnt ], 0,                 0,                 0 );
   /**/                 fd_topob_tile( topo, "votor",   "votor",   "metric_in",  tile_to_cpu[ topo->tile_cnt ], 1,                 1,                 0 );
 
   if( leader_enabled ) {
@@ -841,6 +846,8 @@ fd_topo_initialize( config_t * config ) {
   /**/                 fd_topob_tile_out(   topo, "replay",  0UL,                       "replay_repair", 0UL                                                );
   /**/                 fd_topob_tile_out(   topo, "replay",  0UL,                       "replay_epoch",  0UL                                                );
   FOR(execrp_tile_cnt) fd_topob_tile_out(   topo, "replay",  0UL,                       "replay_execrp", i                                                  );
+  /**/                 fd_topob_tile_out(   topo, "replay",  0UL,                       "replay_pfetch", 0UL                                                );
+  /**/                 fd_topob_tile_in (   topo, "pfetch",  0UL,          "metric_in", "replay_pfetch", 0UL,          FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED );
   FOR(execrp_tile_cnt) fd_topob_tile_in (   topo, "replay",  0UL,          "metric_in", "execrp_replay", i,            FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED );
   if(leader_enabled)  {fd_topob_tile_in (   topo, "replay",  0UL,          "metric_in", "poh_replay",    0UL,          FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED );}
   FOR(resolv_tile_cnt) fd_topob_tile_in (   topo, "replay",  0UL,          "metric_in", "resolv_replay", i,            FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED );
@@ -1417,6 +1424,13 @@ fd_topo_initialize( config_t * config ) {
 
   FOR(execle_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execle", i ) ], accdb_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
   FOR(execrp_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execrp", i ) ], accdb_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
+  /**/                 fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "pfetch", 0UL ) ], accdb_obj, FD_SHMEM_JOIN_MODE_READ_ONLY );
+
+  fd_topo_obj_t * pfetch_word_obj = fd_topob_obj( topo, "fseq", "replay_pfetch" );
+  fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "replay", 0UL ) ], pfetch_word_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
+  fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "pfetch", 0UL ) ], pfetch_word_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, pfetch_word_obj->id, "pfetch_word" ) );
+
   if( FD_UNLIKELY( rpc_enabled ) ) {
     fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "rpc", 0UL ) ], accdb_obj, FD_SHMEM_JOIN_MODE_READ_ONLY );
   }
@@ -1451,6 +1465,14 @@ fd_topo_initialize( config_t * config ) {
     fd_topob_tile_uses( topo, rpc_tile,   fseq_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
     fd_topob_tile_uses( topo, accdb_tile, fseq_obj, FD_SHMEM_JOIN_MODE_READ_ONLY  );
     FD_TEST( fd_pod_insertf_ulong( topo->props, fseq_obj->id, "accdb_epoch.rpc" ) );
+  }
+  {
+    fd_topo_obj_t * fseq_obj = fd_topob_obj( topo, "fseq", "metric" );
+    fd_topo_tile_t * pfetch_tile = &topo->tiles[ fd_topo_find_tile( topo, "pfetch", 0UL ) ];
+    fd_topo_tile_t * accdb_tile  = &topo->tiles[ fd_topo_find_tile( topo, "accdb",  0UL ) ];
+    fd_topob_tile_uses( topo, pfetch_tile, fseq_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
+    fd_topob_tile_uses( topo, accdb_tile,  fseq_obj, FD_SHMEM_JOIN_MODE_READ_ONLY  );
+    FD_TEST( fd_pod_insertf_ulong( topo->props, fseq_obj->id, "accdb_epoch.pfetch" ) );
   }
   for( ulong i=0UL; i<resolv_tile_cnt; i++ ) {
     fd_topo_obj_t * fseq_obj = fd_topob_obj( topo, "fseq", "metric" );
@@ -1841,6 +1863,12 @@ fd_topo_configure_tile( fd_topo_tile_t * tile,
       fd_memset( &tile->replay.bundle, '\0', sizeof(tile->replay.bundle) );
     }
 
+  } else if( FD_UNLIKELY( !strcmp( tile->name, "pfetch" ) ) ) {
+
+    tile->pfetch.accdb_obj_id   = fd_pod_query_ulong( config->topo.props, "accdb", ULONG_MAX ); FD_TEST( tile->pfetch.accdb_obj_id!=ULONG_MAX );
+    tile->pfetch.max_live_slots = config->firedancer.runtime.max_live_slots;
+    tile->pfetch.accdb_epoch_fseq_obj_id = fd_pod_query_ulong( config->topo.props, "accdb_epoch.pfetch", ULONG_MAX ); FD_TEST( tile->pfetch.accdb_epoch_fseq_obj_id!=ULONG_MAX );
+
   } else if( FD_UNLIKELY( !strcmp( tile->name, "execrp" ) ) ) {
 
     tile->execrp.txncache_obj_id  = fd_pod_query_ulong( config->topo.props, "txncache",  ULONG_MAX ); FD_TEST( tile->execrp.txncache_obj_id !=ULONG_MAX );
@@ -1881,6 +1909,8 @@ fd_topo_configure_tile( fd_topo_tile_t * tile,
     tile->accdb.max_live_slots = config->firedancer.runtime.max_live_slots;
 
     tile->accdb.rpc_epoch_obj_id = fd_pod_query_ulong( config->topo.props, "accdb_epoch.rpc", ULONG_MAX );
+
+    tile->accdb.pfetch_epoch_obj_id = fd_pod_query_ulong( config->topo.props, "accdb_epoch.pfetch", ULONG_MAX );
 
     tile->accdb.resolv_epoch_obj_cnt = config->firedancer.layout.enable_block_production ? config->firedancer.layout.resolv_tile_count : 0UL;
     FD_TEST( tile->accdb.resolv_epoch_obj_cnt<=sizeof(tile->accdb.resolv_epoch_obj_ids)/sizeof(tile->accdb.resolv_epoch_obj_ids[0]) );

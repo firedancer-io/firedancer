@@ -573,6 +573,12 @@ struct fd_topo_tile {
     } execrp;
 
     struct {
+      ulong accdb_obj_id;
+      ulong max_live_slots;
+      ulong accdb_epoch_fseq_obj_id;
+    } pfetch;
+
+    struct {
       ushort send_to_port;
       uint   send_to_ip_addr;
       ulong  conn_cnt;
@@ -646,6 +652,7 @@ struct fd_topo_tile {
       ulong max_live_slots;
 
       ulong rpc_epoch_obj_id;
+      ulong pfetch_epoch_obj_id;
       ulong resolv_epoch_obj_ids[ 16 ];
       ulong resolv_epoch_obj_cnt;
       ulong snapmk_epoch_obj_id;

@@ -120,6 +120,7 @@ extern fd_topo_run_tile_t fd_tile_repair;
 extern fd_topo_run_tile_t fd_tile_rserve;
 extern fd_topo_run_tile_t fd_tile_replay;
 extern fd_topo_run_tile_t fd_tile_execrp;
+extern fd_topo_run_tile_t fd_tile_pfetch;
 extern fd_topo_run_tile_t fd_tile_votor;
 extern fd_topo_run_tile_t fd_tile_accdb;
 extern fd_topo_run_tile_t fd_tile_solcap;
@@ -161,6 +162,7 @@ fd_topo_run_tile_t * TILES[] = {
   &fd_tile_rserve,
   &fd_tile_replay,
   &fd_tile_execrp,
+  &fd_tile_pfetch,
   &fd_tile_motor,
   &fd_tile_votor,
   &fd_tile_accdb,

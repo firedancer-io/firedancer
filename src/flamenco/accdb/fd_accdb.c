@@ -3363,10 +3363,11 @@ fd_accdb_read_batch_meta( fd_accdb_t *        accdb,
   FD_VOLATILE( *accdb->my_epoch_slot ) = FD_VOLATILE_CONST( accdb->shmem->epoch );
   FD_HW_MFENCE();
 
-  uint              root_generation = accdb->fork_pool[ accdb->shmem->root_fork_id.val ].shmem->generation;
-  fd_accdb_fork_t * fork            = &accdb->fork_pool[ fork_id.val ];
-  ulong             seed            = accdb->shmem->seed;
-  ulong             mask            = accdb->shmem->chain_cnt-1UL;
+  uint root_generation = accdb->fork_pool[ FD_VOLATILE_CONST( accdb->shmem->root_fork_id.val ) ].shmem->generation;
+  FD_COMPILER_MFENCE();  /* the root before the chain */
+  fd_accdb_fork_t * fork = &accdb->fork_pool[ fork_id.val ];
+  ulong             seed = accdb->shmem->seed;
+  ulong             mask = accdb->shmem->chain_cnt-1UL;
 
   uint map_idx[ FD_ACCDB_MAX_ACQUIRE_CNT ];
   uint acc    [ FD_ACCDB_MAX_ACQUIRE_CNT ];
@@ -3407,6 +3408,50 @@ fd_accdb_read_batch_meta( fd_accdb_t *        accdb,
       }
       out_lamports[ off+i ] = lamports;
       out_data_len[ off+i ] = data_len;
+    }
+  }
+
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
+}
+
+void
+fd_accdb_readahead( fd_accdb_t *        accdb,
+                    ulong               cnt,
+                    fd_pubkey_t const * pubkeys ) {
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( *accdb->my_epoch_slot ) = FD_VOLATILE_CONST( accdb->shmem->epoch );
+  FD_HW_MFENCE();
+
+  ulong seed = accdb->shmem->seed;
+  ulong mask = accdb->shmem->chain_cnt-1UL;
+
+  uint map_idx[ FD_ACCDB_MAX_ACQUIRE_CNT ];
+  uint acc    [ FD_ACCDB_MAX_ACQUIRE_CNT ];
+
+  for( ulong off=0UL; off<cnt; off+=FD_ACCDB_MAX_ACQUIRE_CNT ) {
+    ulong n = fd_ulong_min( cnt-off, FD_ACCDB_MAX_ACQUIRE_CNT );
+
+    for( ulong i=0UL; i<n; i++ ) {
+      map_idx[ i ] = (uint)( fd_hash32( pubkeys[ off+i ].uc, seed ) & mask );
+      __builtin_prefetch( &accdb->acc_map[ map_idx[ i ] ], 0, 3 );
+    }
+    for( ulong i=0UL; i<n; i++ ) {
+      acc[ i ] = FD_VOLATILE_CONST( accdb->acc_map[ map_idx[ i ] ] );
+      if( FD_LIKELY( acc[ i ]!=UINT_MAX ) ) __builtin_prefetch( &accdb->acc_pool[ acc[ i ] ], 0, 3 );
+    }
+    for( ulong i=0UL; i<n; i++ ) {
+      for( uint a=acc[ i ]; a!=UINT_MAX; ) {
+        fd_accdb_accmeta_t const * m    = &accdb->acc_pool[ a ];
+        uint                       next = FD_VOLATILE_CONST( m->map.next );
+        if( FD_LIKELY( !memcmp( pubkeys[ off+i ].uc, m->key.pubkey, 32UL ) ) ) {
+          uint  es       = FD_ACCDB_DATA_ES( FD_VOLATILE_CONST( m->data ) );
+          ulong file_off = fd_accdb_acc_offset( m );
+          if( FD_UNLIKELY( !FD_ACCDB_SIZE_CACHE_VALID( es ) && FD_ACCDB_OFF_CLEAN( file_off ) ) ) readahead( accdb->fd, (long)file_off, rec_sz( es ) );
+          break;
+        }
+        a = FD_UNLIKELY( fd_accdb_acc_unlinked( m ) ) ? FD_VOLATILE_CONST( accdb->acc_map[ map_idx[ i ] ] ) : next;
+      }
     }
   }
 

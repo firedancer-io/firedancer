@@ -642,6 +642,8 @@ struct fd_sched {
   uint                  bypass_poh_verify:1;      /* Test/fuzz: skip the PoH end_hash compare in maybe_mixin. */
   uint                  bypass_alut_resolution:1; /* Test/fuzz: skip ALUT resolution (no accdb). */
   uint                  cert_dispatch:1;          /* Set if footer certs can go out as tasks ahead of BLOCK_END.  Off when replay verifies them all at block end. */
+  fd_sched_parse_cb_t * parse_cb;        /* Called with the keys of each parsed txn, NULL if none */
+  void *                parse_cb_ctx;
   ulong                 sigverify_group; /* Signature count a sigverify task collects, FD_ED25519_VERIFIER_GROUP in production */
   long                  txn_in_flight_last_tick;
   long                  next_ready_last_tick;
@@ -2301,6 +2303,8 @@ fd_sched_new( void *     mem,
   sched->exec_cnt               = exec_cnt;
   sched->bypass_poh_verify      = 0;
   sched->bypass_alut_resolution = 0;
+  sched->parse_cb               = NULL;
+  sched->parse_cb_ctx           = NULL;
   sched->cert_dispatch          = 1;
   sched->sigverify_group        = FD_ED25519_VERIFIER_GROUP;
   sched->lthash_txn_writers_max = FD_SCHED_LTHASH_TXN_WRITERS_MAX;
@@ -3788,6 +3792,12 @@ fd_sched_set_bypass_poh_verify( fd_sched_t * sched, int bypass_poh_verify ) {
 }
 
 void
+fd_sched_set_parse_cb( fd_sched_t * sched, fd_sched_parse_cb_t * cb, void * cb_ctx ) {
+  sched->parse_cb     = cb;
+  sched->parse_cb_ctx = cb_ctx;
+}
+
+void
 fd_sched_set_bypass_alut_resolution( fd_sched_t * sched, int bypass_alut_resolution ) {
   FD_TEST( sched->canary==FD_SCHED_MAGIC );
   sched->bypass_alut_resolution = !!bypass_alut_resolution;
@@ -4581,6 +4591,11 @@ fd_sched_parse_txn( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_
   if( FD_UNLIKELY( block->lthash_writable_cnt+writable_cnt>sched->lthash_txn_writers_max ) ) {
     FD_LOG_INFO(( "bad block: TOO_MANY_WRITABLE_ACCOUNTS, slot %lu, parent slot %lu, txn_parsed_cnt %u, lthash_writable_cnt %u, writable_cnt %lu", block->slot, block->parent_slot, block->txn_parsed_cnt, block->lthash_writable_cnt, writable_cnt ));
     return FD_SCHED_DEAD_REASON_TOO_MANY_WRITABLE_ACCOUNTS;
+  }
+
+  if( FD_LIKELY( sched->parse_cb ) ) {
+    sched->parse_cb( sched->parse_cb_ctx, imm_cnt, fd_type_pun_const( imms ) );
+    sched->parse_cb( sched->parse_cb_ctx, alt_cnt, fd_type_pun_const( alts ) );
   }
 
   ulong bank_idx = (ulong)(block-sched->block_pool);

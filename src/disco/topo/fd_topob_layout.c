@@ -78,6 +78,7 @@ static struct { char const * name; uint flags; } const TILE_CLASS[] = {
   { "snapmk", FLOATING                     },
   { "snapzp", FLOATING                     },
   { "snaprd", FLOATING                     },
+  { "pfetch", FLOATING                     },
 };
 
 #undef ALWAYS

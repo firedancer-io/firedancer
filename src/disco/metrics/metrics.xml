@@ -1833,6 +1833,10 @@ deliberate exception with lint-allow="<rule id>")
     <gauge name="AccountsDiskRequestInFlight" summary="Requests the accounts disk had in flight at the last sample (/sys/block stat in_flight), 0 if not on a block device" lint-allow="plural" />
 </tile>
 
+<tile name="pfetch">
+    <counter name="KeyReceived" summary="Account keys received to read ahead (duplicates counted)" />
+</tile>
+
 <tile name="genesi">
 </tile>
 

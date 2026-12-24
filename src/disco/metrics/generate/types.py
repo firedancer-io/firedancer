@@ -36,6 +36,7 @@ class Tile(Enum):
     REPLAY = 31
     EXECRP = 32
     ACCDB = 33
+    PFETCH = 34
 
     DIAG = 36
     EVENT = 37

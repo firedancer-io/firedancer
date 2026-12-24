@@ -33,6 +33,7 @@
 #include "../../discof/genesis/genesis_hash.h"
 #include "../../util/pod/fd_pod.h"
 #include "../../flamenco/rewards/fd_rewards.h"
+#include "../../flamenco/rewards/fd_stake_rewards.h"
 #include "../../flamenco/leaders/fd_multi_epoch_leaders.h"
 #include "../../flamenco/stakes/fd_stakes.h"
 #include "../../flamenco/progcache/fd_progcache_admin.h"
@@ -41,6 +42,8 @@
 #include "../../flamenco/events/fd_event_runtime.h"
 #include "../../disco/events/generated/fd_event_gen.h"
 #include "../../disco/repair/fd_repair_tile.h"
+#include "../../disco/sleep/fd_sleep.h"
+#include "../pfetch/fd_pfetch_tile.h"
 #include "../../flamenco/runtime/fd_runtime.h"
 #include "../../flamenco/runtime/fd_runtime_stack_tmpl.h"
 
@@ -777,6 +780,68 @@ task_timing_done( fd_replay_tile_t * ctx,
      outlives its tasks in flight.  So the capture here is the one the
      note points into. */
   ctx->task_rec[ tslot*FD_REPLAY_TASK_TIMING_MAX+pending->task_idx ].done_ticks = fd_tickcount();
+}
+
+/* pfetch_flush sends the queued keys to the pfetch tile, and wakes it if
+   it is parked. */
+
+static void
+pfetch_flush( fd_replay_tile_t * ctx ) {
+  if( FD_UNLIKELY( !ctx->pfetch_key_cnt ) ) return;
+  fd_replay_out_link_t * out = ctx->pfetch_out;
+  ulong                  sz  = ctx->pfetch_key_cnt*sizeof(fd_pubkey_t);
+  fd_stem_publish( ctx->pfetch_stem, out->idx, 0UL, out->chunk, sz, 0UL, 0UL, 0UL );
+  out->chunk = fd_dcache_compact_next( out->chunk, sz, out->chunk0, out->wmark );
+  ctx->pfetch_key_cnt = 0UL;
+
+  FD_HW_MFENCE(); /* publish before checking if it is parked */
+  if( FD_UNLIKELY( !FD_VOLATILE_CONST( *ctx->pfetch_word ) ) ) fd_sleep_wake_one( ctx->pfetch_word, FD_SLEEP_UNPARK_RING );
+}
+
+/* pfetch_keys queues account keys for the pfetch tile, to be sent by
+   pfetch_flush.  (fd_sched_parse_cb_t) */
+
+static void
+pfetch_keys( void *              _ctx,
+             ulong               key_cnt,
+             fd_pubkey_t const * keys ) {
+  fd_replay_tile_t * ctx = _ctx;
+  for( ulong i=0UL; i<key_cnt; i++ ) {
+    fd_pubkey_t * out = fd_chunk_to_laddr( ctx->pfetch_out->mem, ctx->pfetch_out->chunk );
+    out[ ctx->pfetch_key_cnt++ ] = keys[ i ];
+    if( FD_UNLIKELY( ctx->pfetch_key_cnt==FD_PFETCH_KEY_MAX ) ) pfetch_flush( ctx );
+  }
+}
+
+/* pfetch_payout sends the stake accounts that the block after bank pays
+   epoch rewards to, if any. */
+
+static void
+pfetch_payout( fd_replay_tile_t *  ctx,
+               fd_stem_context_t * stem,
+               fd_bank_t *         bank ) {
+  ushort fork_id = bank->stake_rewards_fork_id;
+  if( FD_LIKELY( fork_id==USHORT_MAX || ctx->pfetch_out->idx==ULONG_MAX ) ) return;
+
+  fd_stake_rewards_t * rewards = fd_bank_stake_rewards_modify( bank );
+  ulong                height  = bank->f.block_height+1UL;
+  ulong                start   = fd_stake_rewards_starting_block_height( rewards, fork_id );
+  if( FD_UNLIKELY( height<start || height>=fd_stake_rewards_exclusive_ending_block_height( rewards, fork_id ) ) ) return;
+
+  ulong partition_idx = height-start;
+  if( FD_UNLIKELY( partition_idx<fd_stake_rewards_window_lo( rewards, fork_id ) ||
+                   partition_idx>fd_stake_rewards_window_hi( rewards, fork_id ) ) ) return;
+
+  ctx->pfetch_stem = stem;
+  for( fd_stake_rewards_iter_init( rewards, fork_id, (uint)partition_idx );
+       !fd_stake_rewards_iter_done( rewards );
+       fd_stake_rewards_iter_next( rewards, fork_id ) ) {
+    fd_pubkey_t pubkey;
+    ulong       lamports, credits_observed, block_reward;
+    fd_stake_rewards_iter_ele( rewards, fork_id, &pubkey, &lamports, &credits_observed, &block_reward );
+    pfetch_keys( ctx, 1UL, &pubkey );
+  }
+  pfetch_flush( ctx );
 }
 
 static void
@@ -1921,6 +1986,7 @@ try_become_leader( fd_replay_tile_t *  ctx,
 
   fd_became_leader_t * msg = fd_chunk_to_laddr( ctx->replay_out->mem, ctx->replay_out->chunk );
   prepare_leader_bank( ctx, reset_bank, block_id_ele, ctx->next_leader_slot, now_nanos, ctx->votor_leader->parent_ready_ns, msg );
+  pfetch_payout( ctx, stem, ctx->leader_bank );
 
   publish_replay_out( ctx, stem, REPLAY_SIG_BECAME_LEADER, sizeof(fd_became_leader_t) );
   metrics_trigger( ctx, reason, reason==FD_METRICS_SAMPLE_REASON_LEADER_START ? msg->slot : end_slot );
@@ -2669,6 +2735,7 @@ try_update_parent_bank( fd_replay_tile_t *  ctx,
   /* Pack takes the prefix's bytes off the new bank's byte budget. */
   fd_replay_update_parent_bank_t * msg = fd_chunk_to_laddr( ctx->replay_out->mem, ctx->replay_out->chunk );
   prepare_leader_bank( ctx, parent, parent_ele, slot, now_nanos, ctx->leader_window_start_ns, msg );
+  pfetch_payout( ctx, stem, ctx->leader_bank );
   msg->slot_start_ns = ctx->leader_stats.leader_slot_start_nanos; /* the slot keeps its start */
   publish_replay_out( ctx, stem, REPLAY_SIG_UPDATE_PARENT_BANK, sizeof(fd_replay_update_parent_bank_t) );
   ctx->votor_leader_switch->slot = ULONG_MAX;
@@ -3264,6 +3331,7 @@ try_replay( fd_replay_tile_t *  ctx,
   switch( task->task_type ) {
     case FD_SCHED_TT_BLOCK_START: {
       replay_block_start( ctx, task->block_start->bank_idx, task->block_start->parent_bank_idx, task->block_start->slot, task->block_start->lthash_inband );
+      pfetch_payout( ctx, stem, fd_banks_bank_query( ctx->banks, task->block_start->bank_idx ) );
       int res = fd_sched_task_done( ctx->sched, FD_SCHED_TT_BLOCK_START, ULONG_MAX, ULONG_MAX, NULL );
       if( FD_UNLIKELY( res ) ) mark_bank_dead( ctx, stem, task->block_start->bank_idx, sched_dead_reason_to_event( res ), FD_EVENT_BLOCK_COMPLETED_ABANDONED_REASON_NOT_ABANDONED, NULL );
       break;
@@ -4248,7 +4316,9 @@ process_rotor_fec( fd_replay_tile_t       * ctx,
     FD_LOG_DEBUG(( "bank (idx=%lu, slot=%lu) refcnt incremented to %lu for sched", bank->idx, sched_fec->slot, bank->refcnt ));
   }
 
+  ctx->pfetch_stem = stem;
   int ingested = fd_sched_fec_ingest( ctx->sched, sched_fec );
+  pfetch_flush( ctx );
   fd_store_fec_data_view_release( ctx->store, data_view );
 
   if( FD_UNLIKELY( !ingested ) ) {
@@ -5264,6 +5334,13 @@ unprivileged_init( fd_topo_t const *      topo,
   *ctx->slot_out   = out1( topo, tile, "replay_slot"  ); FD_TEST( ctx->slot_out->idx!=ULONG_MAX );
   *ctx->rotor_out  = out1( topo, tile, "replay_repair" );
   *ctx->snapmk_out = out1( topo, tile, "replay_snapmk" ); FD_TEST( ctx->snapmk.supported == (ctx->snapmk_out->idx!=ULONG_MAX) );
+  *ctx->pfetch_out = out1( topo, tile, "replay_pfetch" );
+  ctx->pfetch_key_cnt = 0UL;
+  if( FD_LIKELY( ctx->pfetch_out->idx!=ULONG_MAX ) ) {
+    ctx->pfetch_word = fd_fseq_join( fd_topo_obj_laddr( topo, fd_pod_query_ulong( topo->props, "pfetch_word", ULONG_MAX ) ) );
+    FD_TEST( ctx->pfetch_word );
+    fd_sched_set_parse_cb( ctx->sched, pfetch_keys, ctx );
+  }
 
   ctx->exec_cnt = 0UL;
   for( ulong i=0UL; i<FD_SCHED_MAX_EXEC_TILE_CNT; i++ ) ctx->exec_out[ i ].idx = ULONG_MAX;
