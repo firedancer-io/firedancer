@@ -766,10 +766,8 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
    BEHAVIOR
 
    Applies pending root / purge requests and snapshot state changes
-   first.  During
-   snapshot production, pre-evicts cache lines without compacting.  Otherwise
-   pre-evicts, grows the file if needed, and attempts compaction at each
-   layer.  Sets *charge_busy when work is done. */
+   first.  Then pre-evicts, grows the file if needed, and attempts
+   compaction at each layer.  Sets *charge_busy when work is done. */
 
 void
 fd_accdb_background( fd_accdb_t * accdb,

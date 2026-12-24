@@ -16,6 +16,11 @@
 
 #define FD_ACCDB_COMPACTION_LAYER_CNT (3UL)
 
+/* FD_ACCDB_PARTITION_CNT_MAX bounds partition_cnt (partition indices
+   are packed into 13 bits of a file offset). */
+
+#define FD_ACCDB_PARTITION_CNT_MAX (1UL<<13)
+
 #define FD_ACCDB_COMPACTION_THRESHOLD_PCT (30UL)
 
 /* FD_ACCDB_FILE_SZ_MAX bounds partition_cnt*partition_sz: a record
@@ -150,6 +155,7 @@ struct fd_accdb_shmem_partition_info {
   ulong write_offset_raw;   /* active head's reservation tip, may exceed the partition size */
   ulong bytes_freed;        /* bytes marked freed within the partition          */
   ulong compaction_offset;  /* current compaction read offset within partition  */
+  ulong compaction_epoch;   /* enqueue order while queued (lower is earlier)    */
   ulong read_ops;
   ulong bytes_read;
   ulong write_ops;
@@ -196,6 +202,32 @@ fd_accdb_shmem_writer_barrier_poll( fd_accdb_shmem_t const *          accdb,
 ulong const *
 fd_accdb_shmem_snapshot_sync( fd_accdb_shmem_t const * accdb );
 
+/* Full snapshot disk scan (fd_accdb.c "Snapshot disk scan").
+
+   fd_accdb_shmem_snap_scan_begin marks every partition with records as
+   unread, up to its current write offset.  Run by the accdb tile on
+   snapshot_sync SCAN.  Returns 0 if a write head is mid-rotation (call
+   again), 1 on success. */
+
+int
+fd_accdb_shmem_snap_scan_begin( fd_accdb_shmem_t * accdb );
+
+/* fd_accdb_shmem_snap_unread_sz returns the number of bytes (from its
+   start) of partition_idx (<FD_ACCDB_PARTITION_CNT_MAX) to scan, or 0
+   if there are none or the scan is done with it.  Compaction skips the
+   partition while this is nonzero. */
+
+ulong
+fd_accdb_shmem_snap_unread_sz( fd_accdb_shmem_t const * accdb,
+                               ulong                    partition_idx );
+
+/* fd_accdb_shmem_snap_scanned marks partition_idx as read: snapmk has
+   parsed all of its records, so compaction may move them. */
+
+void
+fd_accdb_shmem_snap_scanned( fd_accdb_shmem_t * accdb,
+                             ulong              partition_idx );
+
 FD_PROTOTYPES_END
 
 /* fd_accdb_delta tracks account addresses changed since a full snap.
@@ -219,7 +251,8 @@ FD_STATIC_ASSERT( __builtin_offsetof(fd_accdb_delta_t, next)==32UL, delta_ele_ne
    - IDLE -> {START_FULL,START_INCR}
    - START_FULL -> RUNNING
    - START_INCR -> {RUNNING,FAIL}
-   - RUNNING -> DONE
+   - RUNNING -> {SCAN,DONE}
+   - SCAN -> RUNNING
    - FAIL -> DONE
    - DONE -> IDLE */
 #define FD_ACCDB_SNAPSHOT_SYNC_IDLE       (0UL) /* accdb: steady state */
@@ -228,6 +261,8 @@ FD_STATIC_ASSERT( __builtin_offsetof(fd_accdb_delta_t, next)==32UL, delta_ele_ne
 #define FD_ACCDB_SNAPSHOT_SYNC_RUNNING    (3UL) /* accdb: ack, snapshot creation active */
 #define FD_ACCDB_SNAPSHOT_SYNC_DONE       (4UL) /* client: i am done snapshotting */
 #define FD_ACCDB_SNAPSHOT_SYNC_FAIL       (5UL) /* accdb: error during incremental creation */
+#define FD_ACCDB_SNAPSHOT_SYNC_SCAN       (6UL) /* client: full snapshot, mark the partitions to
+                                                   scan; accdb: back to RUNNING once marked */
 
 static inline ulong
 fd_accdb_snapshot_sync_state( ulong const * sync ) {

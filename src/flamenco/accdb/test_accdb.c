@@ -3756,6 +3756,156 @@ test_snapshot_keep( void ) {
   test_teardown( accdb, fd );
 }
 
+/* test_snapshot_compact: compaction goes on while a snapshot is
+   produced.  It moves kept versions too, skips the partitions a full has
+   yet to read, and gets to them once read. */
+
+#define BIG_CNT (3UL)
+#define BIG_SZ  (4UL<<20) /* 5 fit a partition, 3 a compaction step */
+
+static ulong
+tiny_cache_fp( void ) {
+  ulong const data[ FD_ACCDB_CACHE_CLASS_CNT ] =
+    { 128UL, 512UL, 2048UL, 8192UL, 32768UL, 131072UL, 1048576UL, 10485760UL };
+  ulong fp = 0UL;
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) fp += fd_accdb_cache_class_min_reserved( 1UL, c )*( data[ c ] + FD_ACCDB_CACHE_META_SZ );
+  return fp;
+}
+
+static fd_accdb_fork_id_t
+big_level( fd_accdb_t *       accdb,
+           fd_accdb_fork_id_t parent,
+           ulong              lamports ) {
+  static uchar data[ BIG_SZ ];
+  uchar owner[ 32UL ]; memset( owner, 0x55, 32UL );
+  fd_accdb_fork_id_t f = fd_accdb_attach_child( accdb, parent );
+  for( ulong i=0UL; i<BIG_CNT; i++ ) {
+    uchar key[ 32UL ] = {0}; FD_STORE( ulong, key, i+1UL );
+    memset( data, (uchar)( lamports/1000UL+i ), BIG_SZ );
+    accdb_write( accdb, f, key, lamports+i, data, BIG_SZ, owner );
+  }
+  fd_accdb_advance_root( accdb, f );
+  return f;
+}
+
+static ulong
+big_snap_read( fd_accdb_t * accdb,
+               uint         gen,
+               ulong        i ) {
+  static uchar data[ BIG_SZ ];
+  uchar key[ 32UL ] = {0}; FD_STORE( ulong, key, i+1UL );
+  ulong lamports, data_len; int exec; uchar owner[ 32UL ];
+  FD_TEST( fd_accdb_read_one_snap( accdb, gen, key, &lamports, &exec, owner, data, &data_len )==FD_ACCDB_READ_ONE_NOCACHE_DISK );
+  FD_TEST( data_len==BIG_SZ && data[ 0 ]==(uchar)( lamports/1000UL+i ) && data[ BIG_SZ-1UL ]==data[ 0 ] );
+  return lamports;
+}
+
+static void
+test_snapshot_compact( void ) {
+  int fd;
+  fd_accdb_t * accdb = test_setup_ex( &fd, 1024UL, 64UL, 64UL, 64UL, 24UL<<20, tiny_cache_fp(), 1UL, 1UL, 128UL );
+  fd_accdb_shmem_t *               shmem = test_shmem_mem;
+  fd_accdb_shmem_metrics_t const * m     = fd_accdb_shmetrics( accdb );
+
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, SENTINEL );
+  fd_accdb_fork_id_t f    = big_level( accdb, root, 1000UL );
+  for( int k=0; k<4; k++ ) drain_background( accdb );
+  uint gen = snap_begin( accdb, FD_ACCDB_SNAPSHOT_SYNC_START_FULL );
+
+  /* Before the scan, kept versions are moved along */
+  ulong moved = m->accounts_relocated;
+  for( ulong l=0UL; l<4UL; l++ ) {
+    f = big_level( accdb, f, 2000UL );
+    for( int k=0; k<16; k++ ) drain_background( accdb );
+  }
+  FD_TEST( shmem->keep_cnt==BIG_CNT && m->accounts_relocated>=moved+BIG_CNT );
+  for( ulong i=0UL; i<BIG_CNT; i++ ) FD_TEST( big_snap_read( accdb, gen, i )==1000UL+i );
+
+  /* Start the scan with a cold partition half compacted, and so a
+     cut-off record carried to the next step */
+  int partial = 0;
+  for( ulong l=0UL; l<64UL && !partial; l++ ) {
+    f = big_level( accdb, f, 2000UL );
+    for( int k=0; k<4 && !partial; k++ ) {
+      drain_background( accdb );
+      for( ulong p=0UL; p<shmem->partition_max; p++ ) {
+        fd_accdb_shmem_partition_info_t info[ 1 ];
+        fd_accdb_shmem_partition_info( shmem, p, info );
+        partial |= info->layer && info->compaction_state==2 && info->compaction_offset;
+      }
+    }
+  }
+  FD_TEST( partial );
+  accdb_offset_t whead = shmem->whead[ 0 ];
+  shmem->whead[ 0 ] = accdb_offset( packed_partition_idx( &whead ), shmem->partition_sz+1UL ); /* mid-rotation */
+  fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_SCAN );
+  drain_background( accdb );
+  FD_TEST( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_SCAN );
+  shmem->whead[ 0 ] = whead;
+  drain_background( accdb );
+  FD_TEST( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+  ulong done_before = m->compactions_completed;
+  for( int k=0; k<64; k++ ) drain_background( accdb );
+  FD_TEST( m->compactions_completed==done_before );
+
+  /* Superseding versions in unread partitions queues them.  Garbage
+     written since the scan began is compacted right away: the carried
+     record does not hold up the other layers. */
+  for( ulong l=0UL; l<4UL; l++ ) {
+    f = big_level( accdb, f, 3000UL );
+    for( int k=0; k<16; k++ ) drain_background( accdb );
+  }
+  FD_TEST( m->compactions_completed>done_before );
+
+  /* Release all but one queued hot partition, and stop with one queued
+     behind it half compacted.  Once released, the held one goes first.
+     It must not use the record carried from the other, which is read
+     again. */
+  ulong held = ULONG_MAX;
+  for( ulong p=0UL; p<shmem->partition_max; p++ ) {
+    fd_accdb_shmem_partition_info_t info[ 1 ];
+    fd_accdb_shmem_partition_info( shmem, p, info );
+    if( held==ULONG_MAX && !info->layer && info->compaction_state && fd_accdb_shmem_snap_unread_sz( shmem, p ) ) held = p;
+    else fd_accdb_shmem_snap_scanned( shmem, p );
+  }
+  FD_TEST( held!=ULONG_MAX );
+  ulong left = 0UL, queued = 0UL;
+  partial = 0;
+  for( ulong k=0UL; k<256UL && !partial; k++ ) {
+    if( !( k%4UL ) ) f = big_level( accdb, f, 3000UL );
+    drain_background( accdb );
+    left   = 0UL;
+    queued = 0UL;
+    for( ulong p=0UL; p<shmem->partition_max; p++ ) {
+      fd_accdb_shmem_partition_info_t info[ 1 ];
+      fd_accdb_shmem_partition_info( shmem, p, info );
+      if( !info->compaction_state ) continue;
+      queued++;
+      left    += info->write_offset-info->compaction_offset;
+      partial |= p!=held && !info->layer && info->compaction_state==2 && info->compaction_offset;
+    }
+  }
+  FD_TEST( partial && queued>=2UL );
+  done_before = m->compactions_completed;
+  ulong read  = fd_accdb_metrics( accdb )->bytes_read;
+  fd_accdb_shmem_snap_scanned( shmem, held );
+  for( int k=0; k<256; k++ ) drain_background( accdb );
+  FD_TEST( m->compactions_completed==done_before+queued );
+  FD_TEST( fd_accdb_metrics( accdb )->bytes_read-read==left );
+  for( ulong i=0UL; i<BIG_CNT; i++ ) FD_TEST( big_snap_read( accdb, gen, i )==1000UL+i );
+
+  snap_end( accdb );
+  FD_TEST( m->accounts_total==BIG_CNT );
+
+  /* One that stops early leaves nothing marked */
+  snap_begin( accdb, FD_ACCDB_SNAPSHOT_SYNC_START_FULL );
+  fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_SCAN );
+  drain_background( accdb );
+  snap_end( accdb );
+  for( ulong p=0UL; p<shmem->partition_max; p++ ) FD_TEST( !fd_accdb_shmem_snap_unread_sz( shmem, p ) );
+  test_teardown( accdb, fd );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -3929,6 +4079,9 @@ main( int     argc,
 
   FD_LOG_NOTICE(( "test_snapshot_keep ..." ));
   test_snapshot_keep();
+
+  FD_LOG_NOTICE(( "test_snapshot_compact ..." ));
+  test_snapshot_compact();
 
   FD_LOG_NOTICE(( "success" ));
 
