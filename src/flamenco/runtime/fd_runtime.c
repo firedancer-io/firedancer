@@ -2091,6 +2091,14 @@ fd_runtime_prepare_bundle_accounts( fd_runtime_t *      runtime,
     fd_txn_in_t const * txn_in  = &txn_ins [ i ];
     fd_txn_out_t *      txn_out = &txn_outs[ i ];
 
+    if( FD_UNLIKELY( (TXN( txn_in->txn )->transaction_version==FD_TXN_V1 &&
+                      !FD_FEATURE_ACTIVE_BANK( bank, enable_tx_v1 )) ||
+                     (TXN( txn_in->txn )->transaction_version==FD_TXN_V0 &&
+                      FD_FEATURE_ACTIVE_BANK( bank, remove_transaction_v0 )) ) ) {
+      txn_out->err.txn_err = FD_RUNTIME_TXN_ERR_UNSUPPORTED_VERSION;
+      return FD_RUNTIME_TXN_ERR_UNSUPPORTED_VERSION;
+    }
+
     txn_out->accounts.cnt = (uchar)TXN( txn_in->txn )->acct_addr_cnt;
     fd_pubkey_t * tx_accs = (fd_pubkey_t *)((uchar *)txn_in->txn->payload + TXN( txn_in->txn )->acct_addr_off);
     for( ulong j=0UL; j<TXN( txn_in->txn )->acct_addr_cnt; j++ ) {

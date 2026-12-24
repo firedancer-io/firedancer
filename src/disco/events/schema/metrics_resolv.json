@@ -89,12 +89,13 @@
             "type": "Tuple",
             "description": "Transactions dropped, by reason",
             "aliases": {
-                "all": ["no_bank", "blockhash_expired", "bundle_peer_failed"]
+                "all": ["no_bank", "blockhash_expired", "bundle_peer_failed", "unsupported_version"]
             },
             "fields": {
-                "no_bank":            { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "No bank was available" },
-                "blockhash_expired":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Blockhash expired" },
-                "bundle_peer_failed": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Another transaction in the bundle failed" }
+                "no_bank":             { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "No bank was available" },
+                "blockhash_expired":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Blockhash expired" },
+                "bundle_peer_failed":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Another transaction in the bundle failed" },
+                "unsupported_version": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Transaction version is unsupported" }
             }
         },
         "stash_txn_inserted":         { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Transactions with an unknown blockhash added to the stash" },

@@ -739,7 +739,7 @@ static fd_metrics_sample_field_t const fields_dedup[ 43 ] = {
   { 0, 0U, FD_METRICS_SAMPLE_CLOSE, NULL, 0UL },
 };
 
-static fd_metrics_sample_field_t const fields_resolv[ 100 ] = {
+static fd_metrics_sample_field_t const fields_resolv[ 101 ] = {
   { FD_METRICS_GAUGE_TILE_PID_OFF, 8U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_GAUGE_TILE_TID_OFF, 9U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_GAUGE_TILE_LAST_CPU_INDEX_OFF, 10U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
@@ -782,6 +782,7 @@ static fd_metrics_sample_field_t const fields_resolv[ 100 ] = {
   { FD_METRICS_COUNTER_RESOLV_TXN_DROPPED_NO_BANK_OFF, 1U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_RESOLV_TXN_DROPPED_BLOCKHASH_EXPIRED_OFF, 2U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_RESOLV_TXN_DROPPED_BUNDLE_PEER_FAILED_OFF, 3U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
+  { FD_METRICS_COUNTER_RESOLV_TXN_DROPPED_UNSUPPORTED_VERSION_OFF, 4U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { 0, 0U, FD_METRICS_SAMPLE_CLOSE, NULL, 0UL },
   { FD_METRICS_COUNTER_RESOLV_STASH_TXN_INSERTED_OFF, 26U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_RESOLV_STASH_TXN_REMOVED_OFF, 27U, FD_METRICS_SAMPLE_OPEN, NULL, 0UL },
@@ -5152,7 +5153,7 @@ fd_metrics_sample_schema_t const fd_metrics_sample_tiles[] = {
   { "bundle", 26U, fields_bundle, 74UL, 887UL },
   { "verify", 27U, fields_verify, 45UL, 574UL },
   { "dedup", 28U, fields_dedup, 43UL, 552UL },
-  { "resolv", 29U, fields_resolv, 100UL, 1111UL },
+  { "resolv", 29U, fields_resolv, 101UL, 1122UL },
   { "pack", 30U, fields_pack, 316UL, 3355UL },
   { "execle", 31U, fields_execle, 285UL, 2991UL },
   { "shred", 32U, fields_shred, 176UL, 1950UL },

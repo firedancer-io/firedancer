@@ -2396,6 +2396,8 @@ message MetricsResolvTxnDropped {
   uint64 blockhash_expired = 2;
   // Another transaction in the bundle failed
   uint64 bundle_peer_failed = 3;
+  // Transaction version is unsupported
+  uint64 unsupported_version = 4;
 }
 
 // Times the tile tried to park while idle (efficient mode), by result

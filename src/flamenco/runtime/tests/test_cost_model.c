@@ -328,6 +328,55 @@ test_v1_feature_gate( void ) {
 }
 
 static void
+test_remove_v0_feature_gate( void ) {
+  static fd_bank_t    bank;
+  static fd_runtime_t runtime;
+  static fd_txn_p_t   txnp;
+  static fd_txn_out_t txn_out;
+
+  fd_memset( &bank, 0, sizeof(bank) );
+  bank.f.slot = 1UL;
+  fd_features_enable_all( &bank.f.features );
+
+  fd_memset( &txnp, 0, sizeof(txnp) );
+  fd_txn_t * txn = TXN( &txnp );
+  txn->transaction_version = FD_TXN_V0;
+  txn->instr_cnt           = 0;
+  txn->signature_cnt       = 0;
+
+  fd_txn_in_t txn_in = { .txn = &txnp };
+
+  /* Feature active: V0 rejected with UNSUPPORTED_VERSION and zeroed cost */
+  fd_memset( &txn_out, 0, sizeof(txn_out) );
+  fd_compute_budget_details_new( &txn_out.details.compute_budget );
+  FD_TEST( fd_executor_verify_transaction( &bank, &txn_in, &txn_out )==FD_RUNTIME_TXN_ERR_UNSUPPORTED_VERSION );
+
+  fd_memset( &txn_out.details.txn_cost, 0xa5, sizeof(txn_out.details.txn_cost) );
+  txn_out.details.compute_budget.depleted_units = 123UL;
+  fd_runtime_prepare_and_execute_txn( &runtime, &bank, &txn_in, &txn_out );
+  fd_transaction_cost_t zero_cost = {0};
+  FD_TEST( !txn_out.err.is_committable );
+  FD_TEST( txn_out.err.txn_err==FD_RUNTIME_TXN_ERR_UNSUPPORTED_VERSION );
+  FD_TEST( !memcmp( &txn_out.details.txn_cost, &zero_cost, sizeof(zero_cost) ) );
+  FD_TEST( !txn_out.details.compute_budget.depleted_units );
+
+  /* Legacy still passes verify_transaction when remove_transaction_v0 is active */
+  txn->transaction_version = FD_TXN_VLEGACY;
+  fd_memset( &txn_out, 0, sizeof(txn_out) );
+  fd_compute_budget_details_new( &txn_out.details.compute_budget );
+  FD_TEST( fd_executor_verify_transaction( &bank, &txn_in, &txn_out )==FD_RUNTIME_EXECUTE_SUCCESS );
+
+  /* Feature disabled: V0 passes verify_transaction */
+  bank.f.features.remove_transaction_v0 = FD_FEATURE_DISABLED;
+  txn->transaction_version = FD_TXN_V0;
+  fd_memset( &txn_out, 0, sizeof(txn_out) );
+  fd_compute_budget_details_new( &txn_out.details.compute_budget );
+  FD_TEST( fd_executor_verify_transaction( &bank, &txn_in, &txn_out )==FD_RUNTIME_EXECUTE_SUCCESS );
+
+  FD_LOG_NOTICE(( "test_remove_v0_feature_gate: PASSED" ));
+}
+
+static void
 test_prepare_and_execute_resets_txn_cost( void ) {
   static fd_bank_t    bank;
   static fd_runtime_t runtime;
@@ -398,6 +447,7 @@ main( int     argc,
   test_sanitize_compute_unit_limits_heap_size();
   test_sanitize_txn_v1_config_heap_size( &bank );
   test_v1_feature_gate();
+  test_remove_v0_feature_gate();
   test_prepare_and_execute_resets_txn_cost();
   test_sysvar_instructions_overflow();
 

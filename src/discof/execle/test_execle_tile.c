@@ -351,6 +351,56 @@ test_build_empty_txn( fd_txn_p_t *    out,
   out->pack_cu.requested_exec_plus_acct_data_cus = 300000U;
 }
 
+/* Serializes a V0 transaction containing a single system transfer with
+   no address lookup tables. */
+
+static void
+test_build_v0_transfer_txn( fd_txn_p_t * out,
+                            fd_bank_t *  bank,
+                            fd_pubkey_t  from,
+                            fd_pubkey_t  to,
+                            ulong        lamports ) {
+  fd_system_program_instruction_t instr = {
+    .discriminant   = FD_SYSTEM_PROGRAM_INSTR_TRANSFER,
+    .inner.transfer = lamports
+  };
+  uchar instr_data[ 16 ];
+  ulong instr_data_sz = 0UL;
+  FD_TEST( !fd_system_program_instruction_encode( &instr, instr_data, sizeof(instr_data), &instr_data_sz ) );
+
+  fd_hash_t const * recent_blockhash = fd_blockhash_queues_peek_last_hash( fd_bank_blockhash_queues( bank ), bank->blockhash_queues_fork_id );
+  FD_TEST( recent_blockhash );
+
+  fd_memset( out, 0, sizeof(fd_txn_p_t) );
+  uchar * p = out->payload;
+  *p++ = (uchar)1;                  /* signature_cnt */
+  fd_memset( p, 0, FD_TXN_SIGNATURE_SZ ); p += FD_TXN_SIGNATURE_SZ;
+  *p++ = (uchar)(0x80U | FD_TXN_V0);
+  *p++ = (uchar)1;                  /* num_required_signatures */
+  *p++ = (uchar)0;                  /* num_readonly_signed_accounts */
+  *p++ = (uchar)1;                  /* num_readonly_unsigned_accounts */
+  *p++ = (uchar)3;                  /* acct_addr_cnt */
+  fd_memcpy( p, &from,                        sizeof(fd_pubkey_t) ); p += sizeof(fd_pubkey_t);
+  fd_memcpy( p, &to,                          sizeof(fd_pubkey_t) ); p += sizeof(fd_pubkey_t);
+  fd_memcpy( p, &fd_solana_system_program_id, sizeof(fd_pubkey_t) ); p += sizeof(fd_pubkey_t);
+  fd_memcpy( p, recent_blockhash,             sizeof(fd_hash_t)   ); p += sizeof(fd_hash_t);
+  *p++ = (uchar)1;                  /* instr_cnt */
+  *p++ = (uchar)2;                  /* program_id */
+  *p++ = (uchar)2;                  /* acct_cnt */
+  *p++ = (uchar)0;
+  *p++ = (uchar)1;
+  *p++ = (uchar)instr_data_sz;
+  fd_memcpy( p, instr_data, instr_data_sz ); p += instr_data_sz;
+  *p++ = (uchar)0;                  /* addr_table_lookup_cnt */
+
+  ulong sz = (ulong)( p - out->payload );
+  FD_TEST( fd_txn_parse( out->payload, sz, TXN( out ), NULL ) );
+  FD_TEST( TXN( out )->transaction_version==FD_TXN_V0 );
+  out->payload_sz = (ushort)sz;
+  out->pack_cu.non_execution_cus                 = 1000U;
+  out->pack_cu.requested_exec_plus_acct_data_cus = 300000U;
+}
+
 /* Serializes a V1 (SIMD-0385) transaction containing a single system
    transfer.  The message comes first and the signature last. */
 
@@ -2119,6 +2169,60 @@ FD_UNIT_TEST( execle_v1_unsupported ) {
   FD_TEST( fd_metrics_tl[ MIDX( COUNTER, EXECLE, TXN_PROCESSED_BY_VERSION )+FD_METRICS_ENUM_TXN_VERSION_V_V1_IDX ]==1UL );
   FD_TEST( env->execle->runtime->metrics.instr_cum==0UL );
   FD_TEST( env->execle->runtime->metrics.cpi_cum==0UL );
+
+  test_env_destroy( env );
+}
+
+FD_UNIT_TEST( execle_v0_removed ) {
+  /* V0 transaction rejected once remove_transaction_v0 is active,
+     counted under V0 and UNSUPPORTED_VERSION, and still executes when
+     inactive. */
+  test_env_t * env = test_env_create();
+  fd_bank_t * bank = fd_svm_mini_bank( env->mini, env->bank_idx );
+
+  fd_pubkey_t fee_payer = { .ul = { 0x5555UL } };
+  fd_pubkey_t recipient = { .ul = { 0x5656UL } };
+  ulong const payer_start     = 1000000000UL;
+  ulong const recipient_start = 1UL;
+  ulong const transfer        = 7654321UL;
+  ulong const fee             = 5000UL;
+  test_bank_set_last_fee( env, bank, fee );
+  test_fund_account( env, &fee_payer, payer_start );
+  test_fund_account( env, &recipient, recipient_start );
+
+  /* Active: rejected with UNSUPPORTED_VERSION */
+  bank->f.features.remove_transaction_v0 = 0UL;
+  fd_txn_p_t txn[1];
+  test_build_v0_transfer_txn( txn, bank, fee_payer, recipient, transfer );
+  test_execle_run( env, txn, 1UL, 3U, 53UL, 0 );
+
+  test_assert_nonbundle_out( env, 1UL, 3U );
+  FD_TEST( !env->execle->txn_out[0].err.is_committable );
+  FD_TEST( env->execle->txn_out[0].err.txn_err==FD_RUNTIME_TXN_ERR_UNSUPPORTED_VERSION );
+  FD_TEST( test_read_lamports( env, &fee_payer )==payer_start     );
+  FD_TEST( test_read_lamports( env, &recipient )==recipient_start );
+  FD_TEST( fd_metrics_tl[ MIDX( COUNTER, EXECLE, TXN_PROCESSED_BY_LANDING )+FD_METRICS_ENUM_TXN_LANDING_RESULT_V_DROPPED_IDX ]==1UL );
+  FD_TEST( fd_metrics_tl[ MIDX( COUNTER, EXECLE, TXN_PROCESSED )+FD_METRICS_ENUM_TXN_RESULT_V_UNSUPPORTED_VERSION_IDX ]==1UL );
+  FD_TEST( fd_metrics_tl[ MIDX( COUNTER, EXECLE, TXN_PROCESSED_BY_VERSION )+FD_METRICS_ENUM_TXN_VERSION_V_V0_IDX ]==1UL );
+
+  /* Bundle containing a V0 txn: rejected in bundle preparation with UNSUPPORTED_VERSION */
+  fd_txn_p_t bundle[2];
+  test_build_system_transfer_txn( &bundle[0], bank, fee_payer, recipient, transfer );
+  test_build_v0_transfer_txn    ( &bundle[1], bank, fee_payer, recipient, transfer );
+  test_execle_run( env, bundle, 2UL, 4U, 54UL, 1 );
+  FD_TEST( !env->execle->txn_out[0].err.is_committable );
+  FD_TEST( !env->execle->txn_out[1].err.is_committable );
+  FD_TEST( env->execle->txn_out[1].err.txn_err==FD_RUNTIME_TXN_ERR_UNSUPPORTED_VERSION );
+  FD_TEST( test_read_lamports( env, &fee_payer )==payer_start     );
+  FD_TEST( test_read_lamports( env, &recipient )==recipient_start );
+
+  /* Inactive: V0 executes normally */
+  bank->f.features.remove_transaction_v0 = FD_FEATURE_DISABLED;
+  test_execle_run( env, txn, 1UL, 6U, 56UL, 0 );
+  FD_TEST( env->execle->txn_out[0].err.is_committable );
+  FD_TEST( env->execle->txn_out[0].err.txn_err==FD_RUNTIME_EXECUTE_SUCCESS );
+  FD_TEST( test_read_lamports( env, &fee_payer )==payer_start-fee-transfer );
+  FD_TEST( test_read_lamports( env, &recipient )==recipient_start+transfer );
 
   test_env_destroy( env );
 }

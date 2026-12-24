@@ -1114,6 +1114,16 @@ test_execute_bundles( fd_svm_mini_t * mini ) {
     FD_TEST( prep_err == FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_INDEX );
     FD_TEST( env->txn_out[1].err.txn_err==prep_err );
 
+    /* When remove_transaction_v0 is active, version rejection takes
+       precedence over ALT resolution in bundle preparation. */
+    env->bank->f.features.remove_transaction_v0 = 0UL;
+    env->txn_out[0].err.txn_err = FD_RUNTIME_EXECUTE_SUCCESS;
+    env->txn_out[1].err.txn_err = FD_RUNTIME_EXECUTE_SUCCESS;
+    prep_err = fd_runtime_prepare_bundle_accounts( env->runtime, env->bank, &alut_bundle_in[1], env->txn_out, 1UL );
+    FD_TEST( prep_err == FD_RUNTIME_TXN_ERR_UNSUPPORTED_VERSION );
+    FD_TEST( env->txn_out[0].err.txn_err==FD_RUNTIME_TXN_ERR_UNSUPPORTED_VERSION );
+    env->bank->f.features.remove_transaction_v0 = FD_FEATURE_DISABLED;
+
     FD_LOG_NOTICE(( "test bundle ALT peer isolation... ok" ));
   }
 

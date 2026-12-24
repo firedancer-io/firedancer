@@ -383,6 +383,13 @@ publish_txn( fd_resolv_ctx_t *          ctx,
 
   fd_txn_t const * txnt = fd_txn_m_txn_t( txnm );
 
+  if( FD_UNLIKELY( txnt->transaction_version==FD_TXN_V0 &&
+                   ctx->bank &&
+                   FD_FEATURE_ACTIVE_BANK( ctx->bank, remove_transaction_v0 ) ) ) {
+    ctx->metrics.txn_dropped[ FD_METRICS_ENUM_RESOLV_TXN_DROP_REASON_V_UNSUPPORTED_VERSION_IDX ]++;
+    return 0;
+  }
+
   txnm->reference_block_height = ctx->flushing_block_height;
 
   if( FD_UNLIKELY( txnt->addr_table_adtl_cnt ) ) {
@@ -546,6 +553,14 @@ after_frag( fd_resolv_ctx_t *   ctx,
 
   if( FD_UNLIKELY( txnm->block_engine.bundle_id && ctx->bundle_failed ) ) {
     ctx->metrics.txn_dropped[ FD_METRICS_ENUM_RESOLV_TXN_DROP_REASON_V_BUNDLE_PEER_FAILED_IDX ]++;
+    return;
+  }
+
+  if( FD_UNLIKELY( txnt->transaction_version==FD_TXN_V0 &&
+                   ctx->bank &&
+                   FD_FEATURE_ACTIVE_BANK( ctx->bank, remove_transaction_v0 ) ) ) {
+    if( FD_UNLIKELY( txnm->block_engine.bundle_id ) ) ctx->bundle_failed = 1;
+    ctx->metrics.txn_dropped[ FD_METRICS_ENUM_RESOLV_TXN_DROP_REASON_V_UNSUPPORTED_VERSION_IDX ]++;
     return;
   }
 
