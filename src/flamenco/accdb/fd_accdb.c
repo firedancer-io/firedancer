@@ -509,6 +509,7 @@ fd_accdb_reset( fd_accdb_t * accdb ) {
   shmem->deferred_fork_head   = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
   shmem->deferred_fork_tail   = (fd_accdb_fork_id_t){ .val = USHORT_MAX };
   shmem->snap_gen             = UINT_MAX;
+  memset( shmem->snap_unread_sz, 0, sizeof(shmem->snap_unread_sz) );
   shmem->kept_cnt             = 0UL;
   shmem->kept_overflow        = 0;
   shmem->kept_scan            = 0UL;
@@ -2164,8 +2165,11 @@ background_requests( fd_accdb_t * accdb ) {
      last retired batch was released above. */
   int sweep = 0;
   if( FD_UNLIKELY( fd_accdb_snapshot_sync_state( &shmem->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_DONE ) ) {
-    shmem->snap_gen = UINT_MAX;
-    sweep           = shmem->kept_cnt || shmem->kept_overflow;
+    if( FD_LIKELY( shmem->snap_gen!=UINT_MAX ) ) {
+      shmem->snap_gen = UINT_MAX;
+      memset( shmem->snap_unread_sz, 0, sizeof(shmem->snap_unread_sz) ); /* all read, unless it failed */
+    }
+    sweep = shmem->kept_cnt || shmem->kept_overflow;
     if( FD_LIKELY( !sweep ) ) fd_accdb_snapshot_sync_advance( &shmem->snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
   }
 
@@ -2240,6 +2244,36 @@ allocate_next_compaction_write( fd_accdb_t * accdb,
   return file_offset;
 }
 
+/* Snapshot disk scan (full snapshots only).
+
+   A full exports the accounts in cache, then reads the rest from disk:
+   snaprd reads whole partitions and snapmk matches each record to its
+   index entry by file offset.  Compaction keeps running meanwhile, or
+   superseded records could fill the disk.
+
+   The rule: compaction does not touch a partition until the scan has
+   read it.  Otherwise it could move a record from a partition not read
+   yet to one already read, and the snapshot would miss the account.
+
+   - After the cache pass, snapmk waits for evictions in flight and
+     requests SCAN.  The accdb tile, between compaction steps, sets
+     snap_unread_sz[p] to the bytes in use of every partition p with
+     records (fd_accdb_shmem_snap_scan_begin).  This is not done at
+     START because accounts evicted before the cache pass gets to them
+     are only on disk.
+   - Compaction skips p while snap_unread_sz[p] is nonzero.  snaprd
+     reads the partitions compaction wants next first, to keep that
+     short.
+   - snapmk zeroes snap_unread_sz[p] once it has parsed all of p
+     (fd_accdb_shmem_snap_scanned).
+
+   Records written after SCAN need no scan: they are newer than the
+   snapshot, were exported from cache, or were moved out of a partition
+   already read.
+
+   Incrementals read by index (fd_accdb_read_one_snap), so compaction
+   is free to move what they read. */
+
 /* background_compact relocates batches of records from src_layer
    into the next colder tier (or the same tier for the deepest layer)
    and reclaims retired partitions.  Sets *charge_busy if work is done.
@@ -2276,6 +2310,9 @@ background_compact( fd_accdb_t * accdb,
     if( FD_LIKELY( deferred_free_dlist_is_empty( accdb->deferred_free_dlist, accdb->partition_pool ) ) ) break;
     fd_accdb_partition_t * p = deferred_free_dlist_ele_peek_head( accdb->deferred_free_dlist, accdb->partition_pool );
     if( FD_LIKELY( p->epoch_tag>=min_epoch ) ) break;
+    /* compaction does not touch an unread partition */
+    FD_CHECK_CRIT( !fd_accdb_shmem_snap_unread_sz( accdb->shmem, partition_pool_idx( accdb->partition_pool, p ) ),
+                   "reclaiming a partition the snapshot disk scan reads" );
 
     fd_racesan_hook( "accdb_reclaim:pre_free_partition" );
 
@@ -2292,18 +2329,36 @@ background_compact( fd_accdb_t * accdb,
     FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
     return;
   }
-  fd_accdb_partition_t * compact = compaction_dlist_ele_peek_head( accdb->compaction_dlist[ src_layer ], accdb->partition_pool );
-  if( FD_UNLIKELY( !compact ) ) {
-    FD_COMPILER_MFENCE();
-    FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
-    return;
-  }
+  /* Take the first queued partition that is ready and that a full
+     snapshot does not still have to read ("Snapshot disk scan"), so the
+     queue keeps moving behind an unread one.
 
-  /* Wait until all epoch-publishing joiners that were active when this
-     partition was enqueued for compaction have exited, ensuring any
-     in-flight pwritev2 to this partition has completed before we start
-     reading from it. */
-  if( FD_UNLIKELY( compact->compaction_ready_epoch>=min_epoch ) ) {
+     Ready: all epoch-publishing joiners that were active when the
+     partition was queued have exited, so any in-flight pwritev2 to it
+     has completed.  Partitions are queued in epoch order, so none after
+     an unready one is ready.  The dlist is walked under partition_lock
+     (concurrent push_tail in fd_accdb_shmem_bytes_freed). */
+  compaction_dlist_t *   queue   = accdb->compaction_dlist[ src_layer ];
+  fd_accdb_partition_t * pool    = accdb->partition_pool;
+  fd_accdb_partition_t * compact = NULL;
+  fd_spinlock_acquire( &accdb->shmem->partition_lock );
+  for( compaction_dlist_iter_t iter = compaction_dlist_iter_fwd_init( queue, pool );
+       !compaction_dlist_iter_done( iter, queue, pool );
+       iter = compaction_dlist_iter_fwd_next( iter, queue, pool ) ) {
+    fd_accdb_partition_t * cand = compaction_dlist_iter_ele( iter, queue, pool );
+    if( FD_UNLIKELY( cand->compaction_ready_epoch>=min_epoch ) ) break;
+    if( FD_LIKELY( !fd_accdb_shmem_snap_unread_sz( accdb->shmem, partition_pool_idx( pool, cand ) ) ) ) {
+      compact = cand;
+      break;
+    }
+  }
+  fd_spinlock_release( &accdb->shmem->partition_lock );
+
+  /* A partial-record carry only applies to the partition it was read
+     from (checked below).  With nothing to compact, drop this layer's so
+     other layers are not blocked behind it. */
+  if( FD_UNLIKELY( !compact ) ) {
+    if( FD_UNLIKELY( accdb->carry_sz && accdb->carry_layer==src_layer ) ) accdb->carry_sz = 0UL;
     FD_COMPILER_MFENCE();
     FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
     return;
@@ -2316,6 +2371,7 @@ background_compact( fd_accdb_t * accdb,
     compact->compaction_accounts_relocated = 0UL;
     compact->compaction_bytes_relocated    = 0UL;
     compact->compaction_dead_records       = 0UL;
+    FD_LOG_INFO(( "compaction of layer %lu partition %lu started", src_layer, partition_pool_idx( accdb->partition_pool, compact ) ));
   }
   FD_VOLATILE( compact->queued )         = 0;
   FD_VOLATILE( compact->compacting_now ) = 1;
@@ -2509,7 +2565,7 @@ background_compact( fd_accdb_t * accdb,
     fd_spinlock_acquire( &accdb->shmem->partition_lock );
 
     accdb->shmem->shmetrics->partitions_freed++;
-    compaction_dlist_ele_pop_head( accdb->compaction_dlist[ src_layer ], accdb->partition_pool );
+    compaction_dlist_ele_remove( accdb->compaction_dlist[ src_layer ], compact, accdb->partition_pool ); /* not the head if that is unread */
     FD_VOLATILE( compact->compacting_now ) = 0;
     FD_VOLATILE( compact->queued )         = 0;
     deferred_free_dlist_ele_push_tail( accdb->deferred_free_dlist, compact, accdb->partition_pool );
@@ -2517,9 +2573,6 @@ background_compact( fd_accdb_t * accdb,
     accdb->shmem->shmetrics->compactions_completed++;
     if( FD_LIKELY( compaction_dlist_is_empty( accdb->compaction_dlist[ src_layer ], accdb->partition_pool ) ) ) {
       accdb->shmem->shmetrics->in_compaction = 0;
-    } else {
-      fd_accdb_partition_t * next = compaction_dlist_ele_peek_head( accdb->compaction_dlist[ src_layer ], accdb->partition_pool );
-      FD_LOG_INFO(( "compaction of layer %lu partition %lu started", src_layer, partition_pool_idx( accdb->partition_pool, next ) ));
     }
 
     fd_spinlock_release( &accdb->shmem->partition_lock );
@@ -3945,6 +3998,12 @@ fd_accdb_background( fd_accdb_t * accdb,
     switch( snap_sync ) {
     case FD_ACCDB_SNAPSHOT_SYNC_RUNNING:
       break;
+    case FD_ACCDB_SNAPSHOT_SYNC_SCAN:
+      if( FD_LIKELY( fd_accdb_shmem_snap_scan_begin( shmem ) ) ) {
+        fd_accdb_snapshot_sync_advance( snap_sync_p, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+      }
+      *charge_busy = 1;
+      return;
     case FD_ACCDB_SNAPSHOT_SYNC_DONE:
       /* freeing what it kept, see background_requests */
       *charge_busy = 1;
@@ -3995,9 +4054,6 @@ fd_accdb_background( fd_accdb_t * accdb,
       return;
     }
   }
-
-  /* While producing or cleaning up a snapshot, skip compaction. */
-  if( FD_UNLIKELY( snap_sync==FD_ACCDB_SNAPSHOT_SYNC_RUNNING || snap_sync==FD_ACCDB_SNAPSHOT_SYNC_DONE ) ) return;
 
   for( ulong k=0UL; k<FD_ACCDB_COMPACTION_LAYER_CNT; k++ ) {
     if( FD_UNLIKELY( accdb->carry_sz && k!=accdb->carry_layer ) ) continue; /* would overwrite the carried tail */

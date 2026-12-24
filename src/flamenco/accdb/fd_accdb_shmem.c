@@ -73,7 +73,7 @@ fd_accdb_shmem_footprint( ulong max_accounts,
      invalidity in the offset bits (partition_offset==partition_sz),
      not the index, so it remains distinguishable even when no spare
      index value is left. */
-  if( FD_UNLIKELY( partition_cnt>(1UL<<13) ) ) return 0UL;
+  if( FD_UNLIKELY( partition_cnt>FD_ACCDB_PARTITION_CNT_MAX ) ) return 0UL;
   if( FD_UNLIKELY( !joiner_cnt || joiner_cnt>FD_ACCDB_MAX_JOINERS ) ) return 0UL;
 
   if( FD_UNLIKELY( max_accounts>=UINT_MAX ) ) return 0UL;
@@ -178,8 +178,8 @@ fd_accdb_shmem_new( void * shmem,
     return NULL;
   }
 
-  if( FD_UNLIKELY( partition_cnt>(1UL<<13) ) ) {
-    FD_LOG_WARNING(( "partition_cnt must be at most %lu", 1UL<<13 ));
+  if( FD_UNLIKELY( partition_cnt>FD_ACCDB_PARTITION_CNT_MAX ) ) {
+    FD_LOG_WARNING(( "partition_cnt must be at most %lu", FD_ACCDB_PARTITION_CNT_MAX ));
     return NULL;
   }
 
@@ -406,6 +406,7 @@ fd_accdb_shmem_new( void * shmem,
   accdb->epoch         = 1UL;
   accdb->snapshot_sync = FD_ACCDB_SNAPSHOT_SYNC_IDLE;
   accdb->snap_gen      = UINT_MAX;
+  memset( accdb->snap_unread_sz, 0, sizeof(accdb->snap_unread_sz) );
   accdb->kept_off      = (ulong)_kept_idx - (ulong)shmem;
   accdb->kept_cap      = kept_cap;
   accdb->kept_cnt      = 0UL;
@@ -472,9 +473,6 @@ fd_accdb_shmem_try_enqueue_compaction( fd_accdb_shmem_t * accdb,
   partition->compaction_offset = 0UL;
   partition->compaction_ready_epoch = FD_ATOMIC_FETCH_AND_ADD( &accdb->epoch, 1UL );
   partition->queued = 1;
-  if( FD_LIKELY( compaction_dlist_is_empty( compaction_dlist, partition_pool ) ) ) {
-    FD_LOG_INFO(( "compaction of layer %u partition %lu started", (uint)layer, partition_pool_idx( partition_pool, partition ) ));
-  }
   FD_COMPILER_MFENCE();  /* partition fields before publishing into dlist */
   compaction_dlist_ele_push_tail( compaction_dlist, partition, partition_pool );
   accdb->shmetrics->in_compaction = 1;
@@ -549,6 +547,7 @@ fd_accdb_shmem_partition_info( fd_accdb_shmem_t const *          accdb,
   }
   out->bytes_freed       = FD_VOLATILE_CONST( p->bytes_freed );
   out->compaction_offset = FD_VOLATILE_CONST( p->compaction_offset );
+  out->compaction_epoch  = FD_VOLATILE_CONST( p->compaction_ready_epoch );
   out->read_ops          = FD_VOLATILE_CONST( p->read_ops );
   out->bytes_read        = FD_VOLATILE_CONST( p->bytes_read );
   out->write_ops         = FD_VOLATILE_CONST( p->write_ops );
@@ -566,6 +565,37 @@ fd_accdb_shmem_nearly_full( fd_accdb_shmem_t const * accdb,
                             int                      start ) {
   ulong reserve = fd_ulong_max( accdb->max_accounts/100UL, 1UL ) * ( start ? 2UL : 1UL );
   return fd_accdb_shmem_acc_used( accdb )+reserve>=accdb->max_accounts;
+}
+
+int
+fd_accdb_shmem_snap_scan_begin( fd_accdb_shmem_t * accdb ) {
+  ulong part_sz = accdb->partition_sz;
+  int   ok      = 1;
+  fd_spinlock_acquire( &accdb->partition_lock ); /* no partition is reused meanwhile */
+  for( ulong i=0UL; i<accdb->partition_max; i++ ) {
+    fd_accdb_shmem_partition_info_t info[ 1 ];
+    fd_accdb_shmem_partition_info( accdb, i, info );
+    ulong sz = info->write_offset_raw;
+    if( FD_UNLIKELY( info->is_write_head && sz>part_sz ) ) { ok = 0; break; } /* mid-rotation, retry */
+    FD_CHECK_CRIT( sz<=part_sz, "accdb partition write_offset exceeds partition size" );
+    if( info->compaction_offset<sz ) accdb->snap_unread_sz[ i ] = sz; /* else empty, or compacted away */
+  }
+  fd_spinlock_release( &accdb->partition_lock );
+  return ok;
+}
+
+ulong
+fd_accdb_shmem_snap_unread_sz( fd_accdb_shmem_t const * accdb,
+                               ulong                    partition_idx ) {
+  return FD_VOLATILE_CONST( accdb->snap_unread_sz[ partition_idx ] );
+}
+
+void
+fd_accdb_shmem_snap_scanned( fd_accdb_shmem_t * accdb,
+                             ulong              partition_idx ) {
+  FD_CHECK_CRIT( partition_idx<FD_ACCDB_PARTITION_CNT_MAX, "partition index out of range" );
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( accdb->snap_unread_sz[ partition_idx ] ) = 0UL;
 }
 
 FD_STATIC_ASSERT( sizeof(((fd_accdb_shmem_writer_barrier_t *)0)->bits)*8UL==FD_ACCDB_MAX_JOINERS, barrier_width );
