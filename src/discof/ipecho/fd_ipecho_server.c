@@ -248,27 +248,19 @@ fd_ipecho_server_set_shred_version( fd_ipecho_server_t * server,
   epoll_maybe_add_listener( server );
 }
 
+/* Any socket error from accept4(2), read(2), or sendto(2) is treated as
+   an expected network error except for fatal local errors indicating a
+   bug or exhausted file descriptors, which terminate the server. */
+
 static inline int
 is_expected_network_error( int err ) {
   return
-    err==ENETDOWN ||
-    err==EPROTO ||
-    err==ENOPROTOOPT ||
-    err==EHOSTDOWN ||
-    err==ENONET ||
-    err==EHOSTUNREACH ||
-    err==EOPNOTSUPP ||
-    err==ENETUNREACH ||
-    err==ETIMEDOUT ||
-    err==ENETRESET ||
-    err==ECONNABORTED ||
-    err==ECONNREFUSED || /* ICMP port unreachable */
-    err==EACCES ||       /* ICMPv6 admin prohibited */
-    err==ECONNRESET ||
-    err==EPIPE ||
-    err==EPERM || /* iptables */
-    err==ENOBUFS || /* net stack OOM */
-    err==ENOMEM; /* net stack OOM */
+    err!=EBADF    &&
+    err!=ENOTSOCK &&
+    err!=EFAULT   &&
+    err!=EINVAL   &&
+    err!=EMFILE   &&
+    err!=ENFILE;
 }
 
 static void
