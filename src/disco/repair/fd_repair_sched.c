@@ -1,6 +1,7 @@
 #include "fd_repair_sched.h"
 #include "../metrics/generated/fd_metrics_repair.h"
 #include "../../ballet/sha256/fd_sha256.h"
+#include "../../ballet/siphash13/fd_siphash13.h"
 
 static inline int
 timer_after( fd_repair_timer_t const * a,
@@ -33,8 +34,6 @@ timer_after( fd_repair_timer_t const * a,
 #define MAP_PREV                           map_prev
 #define MAP_MULTI                          1
 #define MAP_OPTIMIZE_RANDOM_ACCESS_REMOVAL 1
-#define MAP_MEMOIZE                        0
-#define MAP_MOVE_TO_FRONT                  0
 #define MAP_KEY_EQ(k0,k1)                  (*(k0) == *(k1))
 #define MAP_KEY_HASH(key,seed)             fd_ulong_hash( (*(key)) ^ (seed) )
 #include "../../util/tmpl/fd_map_chain.c"
@@ -48,10 +47,8 @@ timer_after( fd_repair_timer_t const * a,
 
 #define FD_REPAIR_SCHED_MAGIC (0xF17EDA2C5C4ED002UL)
 
-/* Key namespaces in pend_map (top 2 bits of 64-bit key):
-   0 = normal shred FEC burst (WINDOW_INDEX / WINDOW_INDEX_FOR_BLOCK_ID)
-   1 = metadata request (PARENT_AND_FEC_SET_COUNT / FEC_SET_ROOT)
-   2 = non-normal shred request (HIGHEST_WINDOW_INDEX / ORPHAN) */
+/* The high two key bits distinguish shred bursts, metadata requests
+   and highest-index or orphan probes. */
 #define PEND_KEY_NS_SHRED   (0UL << 62)
 #define PEND_KEY_NS_META    (1UL << 62)
 #define PEND_KEY_NS_SPECIAL (2UL << 62)
@@ -121,7 +118,7 @@ struct __attribute__((aligned(FD_REPAIR_SCHED_ALIGN))) fd_repair_sched {
   long                      no_peer_until_ns;
   long                      no_staked_peer_until_ns;
 
-  fd_repair_timer_t *       timeout_prq[ FD_REPAIR_SCHED_ROLE_CNT ];
+  fd_repair_timer_t *       timeout_prq[ FD_REPAIR_ROLE_CNT ];
   fd_repair_pending_t *     pend_pool;
   pend_map_t *              pend_map;
   pend_dlist_t *            pend_dlist;
@@ -314,7 +311,7 @@ emit_mask_events( fd_repair_sched_t *         sched,
                    pend->kind == FD_REPAIR_TIMER_WINDOW_INDEX_FOR_BLOCK_ID);
   uint m = pend->mask;
   while( m ) {
-    uint bit          = (uint)__builtin_ctz( m );
+    uint bit          = (uint)fd_uint_find_lsb( m );
     uint ev_shred_idx = is_window ? (pend->fec_idx * (uint)FD_FEC_SHRED_CNT + bit) : pend->shred_idx;
     push_request_event( sched, strat, pend, ev_shred_idx, outcome, ev_ban, res_ns );
     m &= (m - 1U);
@@ -324,10 +321,8 @@ emit_mask_events( fd_repair_sched_t *         sched,
 static void
 release_pending_entry( fd_repair_sched_t * sched,
                        uint                pend_idx ) {
-  fd_repair_pending_t * pend = &sched->pend_pool[ pend_idx ];
   pend_map_idx_remove_fast( sched->pend_map, (ulong)pend_idx, sched->pend_pool );
   pend_dlist_idx_remove( sched->pend_dlist, (ulong)pend_idx, sched->pend_pool );
-  pend->in_use = 0U;
   pend_pool_idx_release( sched->pend_pool, (ulong)pend_idx );
 }
 
@@ -402,7 +397,7 @@ try_enqueue_timer( fd_repair_sched_t * sched,
                    uint                blk_gen,
                    uint                fec_idx,
                    long                due_ns ) {
-  if( FD_UNLIKELY( role >= FD_REPAIR_SCHED_ROLE_CNT ) ) return 0;
+  if( FD_UNLIKELY( role >= FD_REPAIR_ROLE_CNT ) ) return 0;
   fd_repair_timer_t * prq = sched->timeout_prq[ role ];
   if( FD_UNLIKELY( timeout_prq_cnt( prq ) >= sched->timer_per_role ) ) return 0;
 
@@ -424,23 +419,13 @@ try_enqueue_timer( fd_repair_sched_t * sched,
 }
 
 static void
-repush_or_drop_timer( fd_repair_sched_t *       sched,
-                      fd_repair_t *             repair,
-                      fd_repair_blk_t *         blk,
-                      fd_repair_timer_t const * t ) {
-  if( FD_LIKELY( t->role < FD_REPAIR_SCHED_ROLE_CNT &&
-                 timeout_prq_cnt( sched->timeout_prq[ t->role ] ) < sched->timer_per_role ) ) {
-    timeout_prq_insert( sched->timeout_prq[ t->role ], t );
-    return;
-  }
-  sched->metrics.timeout_queue_full_dropped++;
-  clear_timer_enq_flag( repair, blk, t->kind, t->fec_idx );
-  if( t->kind == FD_REPAIR_TIMER_FEC_SET_ROOT ||
-      t->kind == FD_REPAIR_TIMER_WINDOW_INDEX ||
-      t->kind == FD_REPAIR_TIMER_WINDOW_INDEX_FOR_BLOCK_ID ) {
-    blk->wait_fec_cnt = fd_uint_min( blk->wait_fec_cnt, t->fec_idx );
-  }
-  (void)fd_repair_blk_treap_insert( repair, blk );
+repush_timer( fd_repair_sched_t *       sched,
+              fd_repair_timer_t const * t ) {
+  /* Popping this timer freed a slot in the same queue. */
+  FD_TEST( t->role < FD_REPAIR_ROLE_CNT );
+  fd_repair_timer_t * prq = sched->timeout_prq[ t->role ];
+  FD_TEST( timeout_prq_cnt( prq ) < sched->timer_per_role );
+  timeout_prq_insert( prq, t );
 }
 
 static inline int
@@ -474,8 +459,6 @@ slot_eager_ns( fd_repair_strat_t const *        strat,
   return fd_repair_strat_eager_ns( strat, leader );
 }
 
-/* Lifecycle **********************************************************/
-
 FD_FN_CONST ulong
 fd_repair_sched_align( void ) {
   return FD_REPAIR_SCHED_ALIGN;
@@ -496,7 +479,7 @@ fd_repair_sched_footprint( ulong timer_per_role,
 
   ulong l = FD_LAYOUT_INIT;
   l = FD_LAYOUT_APPEND( l, alignof(fd_repair_sched_t),    sizeof(fd_repair_sched_t) );
-  for( ulong r=0UL; r<(ulong)FD_REPAIR_SCHED_ROLE_CNT; r++ ) {
+  for( ulong r=0UL; r<(ulong)FD_REPAIR_ROLE_CNT; r++ ) {
     l = FD_LAYOUT_APPEND( l, timeout_prq_align(), timeout_prq_footprint( timer_per_role ) );
   }
   l = FD_LAYOUT_APPEND( l, pend_pool_align(),       pend_pool_footprint( pend_max ) );
@@ -538,8 +521,8 @@ fd_repair_sched_new( void *              shmem,
 
   FD_SCRATCH_ALLOC_INIT( l, shmem );
   fd_repair_sched_t * sched = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_repair_sched_t), sizeof(fd_repair_sched_t) );
-  void * prq_mem[ FD_REPAIR_SCHED_ROLE_CNT ];
-  for( ulong r=0UL; r<(ulong)FD_REPAIR_SCHED_ROLE_CNT; r++ ) {
+  void * prq_mem[ FD_REPAIR_ROLE_CNT ];
+  for( ulong r=0UL; r<(ulong)FD_REPAIR_ROLE_CNT; r++ ) {
     prq_mem[ r ] = FD_SCRATCH_ALLOC_APPEND( l, timeout_prq_align(), timeout_prq_footprint( timer_per_role ) );
   }
   void * pend_pool_mem  = FD_SCRATCH_ALLOC_APPEND( l, pend_pool_align(),       pend_pool_footprint( pend_max ) );
@@ -565,7 +548,7 @@ fd_repair_sched_new( void *              shmem,
   sched->no_staked_peer_until_ns = 0L;
   fd_ip4_udp_hdr_init( &sched->tx_hdr, FD_REPAIR_SER_MAX, 0U, src_port_host );
 
-  for( ulong r=0UL; r<(ulong)FD_REPAIR_SCHED_ROLE_CNT; r++ ) {
+  for( ulong r=0UL; r<(ulong)FD_REPAIR_ROLE_CNT; r++ ) {
     if( FD_UNLIKELY( !timeout_prq_new( prq_mem[ r ], timer_per_role ) ) ) return NULL;
   }
   if( FD_UNLIKELY( !pend_pool_new      ( pend_pool_mem,  pend_max       ) ) ) return NULL;
@@ -604,8 +587,8 @@ fd_repair_sched_join( void * shsched ) {
 
   FD_SCRATCH_ALLOC_INIT( l, shsched );
   (void)FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_repair_sched_t), sizeof(fd_repair_sched_t) );
-  void * prq_mem[ FD_REPAIR_SCHED_ROLE_CNT ];
-  for( ulong r=0UL; r<(ulong)FD_REPAIR_SCHED_ROLE_CNT; r++ ) {
+  void * prq_mem[ FD_REPAIR_ROLE_CNT ];
+  for( ulong r=0UL; r<(ulong)FD_REPAIR_ROLE_CNT; r++ ) {
     prq_mem[ r ] = FD_SCRATCH_ALLOC_APPEND( l, timeout_prq_align(), timeout_prq_footprint( sched->timer_per_role ) );
   }
   void * pend_pool_mem  = FD_SCRATCH_ALLOC_APPEND( l, pend_pool_align(),       pend_pool_footprint( sched->pend_max ) );
@@ -615,7 +598,7 @@ fd_repair_sched_join( void * shsched ) {
   void * sign_disp_mem  = FD_SCRATCH_ALLOC_APPEND( l, sign_disp_dlist_align(), sign_disp_dlist_footprint() );
   FD_SCRATCH_ALLOC_FINI( l, fd_repair_sched_align() );
 
-  for( ulong r=0UL; r<(ulong)FD_REPAIR_SCHED_ROLE_CNT; r++ ) {
+  for( ulong r=0UL; r<(ulong)FD_REPAIR_ROLE_CNT; r++ ) {
     sched->timeout_prq[ r ] = timeout_prq_join( prq_mem[ r ] );
     if( FD_UNLIKELY( !sched->timeout_prq[ r ] ) ) return NULL;
   }
@@ -633,7 +616,7 @@ fd_repair_sched_join( void * shsched ) {
 void *
 fd_repair_sched_leave( fd_repair_sched_t * sched ) {
   if( FD_UNLIKELY( !sched ) ) return NULL;
-  for( ulong r=0UL; r<(ulong)FD_REPAIR_SCHED_ROLE_CNT; r++ ) {
+  for( ulong r=0UL; r<(ulong)FD_REPAIR_ROLE_CNT; r++ ) {
     if( sched->timeout_prq[ r ] ) timeout_prq_leave( sched->timeout_prq[ r ] );
   }
   if( sched->pend_pool   ) pend_pool_leave      ( sched->pend_pool   );
@@ -660,8 +643,6 @@ fd_repair_sched_set_report_events( fd_repair_sched_t * sched,
                                    int                 report_events ) {
   sched->report_events = report_events ? 1 : 0;
 }
-
-/* Output queues & Sign / Keyguard Choke Point ************************/
 
 int
 fd_repair_sched_pop_sign( fd_repair_sched_t *         sched,
@@ -729,7 +710,7 @@ fd_repair_sched_submit_req( fd_repair_sched_t *         sched,
     return FD_REPAIR_SIGN_ERR_INVALID;
   }
 
-  /* Strict keyguard choke point mirroring fd_keyguard_authorize_repair. */
+  /* Match fd_keyguard_authorize_repair. */
   uchar preimage[ FD_REPAIR_SIGN_PREIMAGE_MAX_SZ ];
   ulong preimage_sz = fd_repair_req_sig_ser( wire_buf, wire_sz, preimage );
   if( FD_UNLIKELY( preimage_sz < FD_REPAIR_SIGN_PREIMAGE_MIN_SZ ||
@@ -871,20 +852,14 @@ fd_repair_sched_complete_sign( fd_repair_sched_t *   sched,
                                ulong                 pkt_out_max,
                                fd_repair_sign_tx_t * out_tx ) {
   if( FD_UNLIKELY( !sched || !ed25519_sig || !pkt_out || !out_tx ) ) return FD_REPAIR_SIGN_ERR_INVALID;
-  if( FD_UNLIKELY( ed25519_sig_sz != FD_ED25519_SIG_SZ ) ) {
-    sched->metrics.stale_sign_resp++;
-    return FD_REPAIR_SIGN_ERR_INVALID;
-  }
+  if( FD_UNLIKELY( ed25519_sig_sz != FD_ED25519_SIG_SZ ) ) return FD_REPAIR_SIGN_ERR_INVALID;
 
   uint   req_id    = (uint)(frag_sig >> 32);
   int    sign_type = (int)(uint)(frag_sig & 0xFFFFFFFFUL);
   uint   idx       = req_id & 0xFFFFU;
   ushort gen       = (ushort)(req_id >> 16);
 
-  if( FD_UNLIKELY( (ulong)idx >= sched->sign_max ) ) {
-    sched->metrics.stale_sign_resp++;
-    return FD_REPAIR_SIGN_ERR_STALE;
-  }
+  if( FD_UNLIKELY( (ulong)idx >= sched->sign_max ) ) return FD_REPAIR_SIGN_ERR_STALE;
 
   fd_repair_sign_req_t * req = &sched->sign_pool[ idx ];
   int expected_type = req->is_pong ? FD_KEYGUARD_SIGN_TYPE_SHA256_ED25519 : FD_KEYGUARD_SIGN_TYPE_ED25519;
@@ -894,7 +869,6 @@ fd_repair_sched_complete_sign( fd_repair_sched_t *   sched,
                    req->req_id != req_id ||
                    sign_type != expected_type ||
                    (sign_tile_idx != ULONG_MAX && (ulong)req->sign_tile_idx != sign_tile_idx) ) ) {
-    sched->metrics.stale_sign_resp++;
     return FD_REPAIR_SIGN_ERR_STALE;
   }
 
@@ -959,8 +933,6 @@ fd_repair_sched_poll_keyswitch( fd_repair_sched_t * sched,
 
   return FD_REPAIR_KEYSWITCH_NONE;
 }
-
-/* RX Wire Parsing & Tag-0 132B Disambiguation ************************/
 
 int
 fd_repair_rx_parse_payload( uchar const *        payload,
@@ -1048,8 +1020,6 @@ fd_repair_rx_parse( uchar const *        frame,
   out->dst_port_net = FD_LOAD( ushort, &udp->net_dport );
   return fd_repair_rx_parse_payload( payload, payload_sz, out );
 }
-
-/* Expiry, Discovery, Probes & Timer Firing ***************************/
 
 ulong
 fd_repair_sched_expire_pending( fd_repair_sched_t * sched,
@@ -1142,11 +1112,7 @@ discover_single_block( fd_repair_sched_t *              sched,
     long due_ns = safe_add_ns( now_ns, eager_delay );
     if( blk->parent_slot == ULONG_MAX || !blk->cmpl_fec_cnt ) {
       if( !blk->meta_req ) {
-        if( !try_enqueue_timer( sched, role, FD_REPAIR_TIMER_PARENT_AND_FEC_SET_COUNT, blk_idx, blk->gen, 0U, due_ns ) ) {
-          sched->metrics.timeout_queue_full_paused++;
-          (void)fd_repair_blk_treap_insert( repair, blk );
-          return 1;
-        }
+        if( !try_enqueue_timer( sched, role, FD_REPAIR_TIMER_PARENT_AND_FEC_SET_COUNT, blk_idx, blk->gen, 0U, due_ns ) ) goto paused;
         blk->meta_req = 1U;
       }
       return 0;
@@ -1157,49 +1123,32 @@ discover_single_block( fd_repair_sched_t *              sched,
                       blk->parent_slot > repair->root &&
                       !is_zero32( blk->parent_dmr.uc );
     if( need_orphan ) {
-      if( !try_enqueue_timer( sched, role, FD_REPAIR_TIMER_ORPHAN, blk_idx, blk->gen, 0U, due_ns ) ) {
-        sched->metrics.timeout_queue_full_paused++;
-        (void)fd_repair_blk_treap_insert( repair, blk );
-        return 1;
-      }
+      if( !try_enqueue_timer( sched, role, FD_REPAIR_TIMER_ORPHAN, blk_idx, blk->gen, 0U, due_ns ) ) goto paused;
       blk->orphan_req = 1U;
     }
 
     uint fec_cnt = fd_uint_min( blk->cmpl_fec_cnt, (uint)repair->fec_blk_max );
-    if( blk->wait_fec_cnt > fec_cnt ) blk->wait_fec_cnt = 0U;
 
-    for( uint k = blk->wait_fec_cnt; k < fec_cnt; k++ ) {
+    for( uint k=0U; k<fec_cnt; k++ ) {
       uint fidx = blk->fecs[ k ];
       if( fidx == null_fec ) {
         if( !fd_repair_blk_root_req_test( blk, k ) ) {
-          if( !try_enqueue_timer( sched, role, FD_REPAIR_TIMER_FEC_SET_ROOT, blk_idx, blk->gen, k, due_ns ) ) {
-            blk->wait_fec_cnt = k;
-            sched->metrics.timeout_queue_full_paused++;
-            (void)fd_repair_blk_treap_insert( repair, blk );
-            return 1;
-          }
+          if( !try_enqueue_timer( sched, role, FD_REPAIR_TIMER_FEC_SET_ROOT, blk_idx, blk->gen, k, due_ns ) ) goto paused;
           fd_repair_blk_root_req_set( blk, k );
         }
       } else {
         fd_repair_fec_t const * fec = &repair->fec_pool[ fidx ];
         if( !fec->fec_complete && !fd_repair_blk_shred_req_test( blk, k ) ) {
-          if( !try_enqueue_timer( sched, role, FD_REPAIR_TIMER_WINDOW_INDEX_FOR_BLOCK_ID, blk_idx, blk->gen, k, due_ns ) ) {
-            blk->wait_fec_cnt = k;
-            sched->metrics.timeout_queue_full_paused++;
-            (void)fd_repair_blk_treap_insert( repair, blk );
-            return 1;
-          }
+          if( !try_enqueue_timer( sched, role, FD_REPAIR_TIMER_WINDOW_INDEX_FOR_BLOCK_ID, blk_idx, blk->gen, k, due_ns ) ) goto paused;
           fd_repair_blk_shred_req_set( blk, k );
         }
       }
     }
 
-    blk->wait_fec_cnt = 0U;
     return 0;
   }
 
-  /* Positional Turbine / eager block (!blk->is_by_id).
-     Catchup blocks (is_catchup || eager_ts == 0) pay 0ms Turbine grace. */
+  /* Catchup and repair-only blocks skip the Turbine grace period. */
   int  no_grace = (blk->is_catchup || blk->eager_ts == 0L);
   long base_ts  = (blk->eager_ts > 0L) ? blk->eager_ts : now_ns;
   long base_due = (!no_grace && role == FD_REPAIR_ROLE_EAGER) ? safe_add_ns( base_ts, eager_ns ) : now_ns;
@@ -1208,20 +1157,12 @@ discover_single_block( fd_repair_sched_t *              sched,
                     blk_is_orphan_root( repair, blk ) &&
                     (blk->parent_slot == ULONG_MAX || blk->parent_slot > repair->root);
   if( need_orphan ) {
-    if( !try_enqueue_timer( sched, role, FD_REPAIR_TIMER_ORPHAN, blk_idx, blk->gen, 0U, base_due ) ) {
-      sched->metrics.timeout_queue_full_paused++;
-      (void)fd_repair_blk_treap_insert( repair, blk );
-      return 1;
-    }
+    if( !try_enqueue_timer( sched, role, FD_REPAIR_TIMER_ORPHAN, blk_idx, blk->gen, 0U, base_due ) ) goto paused;
     blk->orphan_req = 1U;
   }
 
   if( !blk->cmpl_fec_cnt && !blk->highest_req ) {
-    if( !try_enqueue_timer( sched, role, FD_REPAIR_TIMER_HIGHEST_WINDOW_INDEX, blk_idx, blk->gen, 0U, base_due ) ) {
-      sched->metrics.timeout_queue_full_paused++;
-      (void)fd_repair_blk_treap_insert( repair, blk );
-      return 1;
-    }
+    if( !try_enqueue_timer( sched, role, FD_REPAIR_TIMER_HIGHEST_WINDOW_INDEX, blk_idx, blk->gen, 0U, base_due ) ) goto paused;
     blk->highest_req = 1U;
   }
 
@@ -1230,9 +1171,8 @@ discover_single_block( fd_repair_sched_t *              sched,
                    : (blk->rcvd_fec_cnt > 0U
                       ? fd_uint_min( blk->rcvd_fec_cnt, (uint)repair->fec_blk_max )
                       : 1U);
-  if( blk->wait_fec_cnt > target_fecs ) blk->wait_fec_cnt = 0U;
 
-  for( uint k = blk->wait_fec_cnt; k < target_fecs; k++ ) {
+  for( uint k=0U; k<target_fecs; k++ ) {
     uint                    fidx = blk->fecs[ k ];
     fd_repair_fec_t const * fec  = (fidx != null_fec) ? &repair->fec_pool[ fidx ] : NULL;
     if( (fec && fec->fec_complete) || fd_repair_blk_shred_req_test( blk, k ) ) continue;
@@ -1242,17 +1182,16 @@ discover_single_block( fd_repair_sched_t *              sched,
       long fec_ts = (fec && fec->first_ts > 0L) ? fec->first_ts : base_ts;
       due_ns = safe_add_ns( fec_ts, eager_ns );
     }
-    if( !try_enqueue_timer( sched, role, FD_REPAIR_TIMER_WINDOW_INDEX, blk_idx, blk->gen, k, due_ns ) ) {
-      blk->wait_fec_cnt = k;
-      sched->metrics.timeout_queue_full_paused++;
-      (void)fd_repair_blk_treap_insert( repair, blk );
-      return 1;
-    }
+    if( !try_enqueue_timer( sched, role, FD_REPAIR_TIMER_WINDOW_INDEX, blk_idx, blk->gen, k, due_ns ) ) goto paused;
     fd_repair_blk_shred_req_set( blk, k );
   }
 
-  blk->wait_fec_cnt = 0U;
   return 0;
+
+paused:
+  sched->metrics.timeout_queue_full_paused++;
+  (void)fd_repair_blk_treap_insert( repair, blk );
+  return 1;
 }
 
 ulong
@@ -1400,7 +1339,6 @@ send_standalone_probe( fd_repair_sched_t *            sched,
     return 0;
   }
 
-  ulong peer_slot = fd_repair_strat_peer_slot( strat, peer );
   if( FD_UNLIKELY( !pend_pool_free( sched->pend_pool ) ) ) evict_oldest_pending( sched, strat );
 
   uint                  pend_idx = (uint)pend_pool_idx_acquire( sched->pend_pool );
@@ -1410,7 +1348,6 @@ send_standalone_probe( fd_repair_sched_t *            sched,
   pend->req_ts        = now_ns;
   fd_memset( &pend->block_id, 0, sizeof(pend->block_id) );
   pend->peer_pubkey   = peer->id_key;
-  pend->nonce         = rnonce;
   pend->shred_idx     = wire_idx;
   pend->fec_idx       = 0U;
   pend->fec_set_cnt   = 0U;
@@ -1419,14 +1356,12 @@ send_standalone_probe( fd_repair_sched_t *            sched,
   pend->mask          = 1U;
   pend->peer_ip4      = peer->ip4;
   pend->peer_port_net = peer->port_net;
-  pend->peer_slot     = (peer_slot < FD_REPAIR_STRAT_PEER_MAX) ? (ushort)peer_slot : FD_REPAIR_SCHED_PEER_NULL;
   pend->kind          = kind;
   pend->attempt       = attempt;
   pend->pick_mode     = FD_REPAIR_STRAT_PICK_FIRST;
   pend->role          = FD_REPAIR_ROLE_EAGER;
   pend->answered      = 0U;
   pend->has_root20    = 0U;
-  pend->in_use        = 1U;
 
   pend_map_idx_insert( sched->pend_map, (ulong)pend_idx, sched->pend_pool );
   pend_dlist_idx_push_tail( sched->pend_dlist, (ulong)pend_idx, sched->pend_pool );
@@ -1522,25 +1457,19 @@ timer_work_is_done( fd_repair_t const *       repair,
 }
 
 static inline int
-timer_needs_staked_peer( fd_repair_t const *       repair,
-                         fd_repair_timer_t const * t ) {
-  if( t->attempt == 0U ) return 0;
-  if( t->role != FD_REPAIR_ROLE_EAGER ) return 1;
-  if( FD_UNLIKELY( (ulong)t->blk_idx >= repair->blk_max ) ) return 0;
-  fd_repair_blk_t const * blk = &repair->blk_pool[ t->blk_idx ];
-  return (blk->gen == t->blk_gen && blk->is_by_id) ? 1 : 0;
+timer_needs_staked_peer( fd_repair_timer_t const * t ) {
+  return t->attempt && t->role != FD_REPAIR_ROLE_EAGER;
 }
 
 static int
 pop_next_due_timer( fd_repair_sched_t * sched,
-                    fd_repair_t const * repair,
                     long                now_ns,
                     fd_repair_timer_t * out_t ) {
   int staked_paused = (now_ns < sched->no_staked_peer_until_ns);
   for( int ri = (int)FD_REPAIR_ROLE_FINAL; ri >= (int)FD_REPAIR_ROLE_EAGER; ri-- ) {
     fd_repair_timer_t * prq = sched->timeout_prq[ ri ];
     if( timeout_prq_cnt( prq ) > 0UL && prq[ 0 ].timeout <= now_ns ) {
-      if( FD_UNLIKELY( staked_paused && timer_needs_staked_peer( repair, &prq[ 0 ] ) ) ) {
+      if( FD_UNLIKELY( staked_paused && timer_needs_staked_peer( &prq[ 0 ] ) ) ) {
         continue;
       }
       *out_t = prq[ 0 ];
@@ -1584,15 +1513,23 @@ bump_blk_req_telemetry( fd_repair_blk_t * blk,
 
 static uint
 generate_unique_meta_nonce( fd_repair_sched_t const * sched,
+                            fd_rnonce_ss_t const *    rnonce_ss,
                             uchar                     kind,
+                            ulong                     slot,
+                            uint                      fec_idx,
+                            long                      now_ns,
                             fd_rng_t *                rng ) {
-  uint nonce = fd_rng_uint( rng );
+  ulong k0 = rnonce_ss ? rnonce_ss->private.ss0[ 0 ] : 0UL;
+  ulong k1 = rnonce_ss ? rnonce_ss->private.ss0[ 1 ] : 0UL;
+  ulong msg[ 4 ] = { slot, ((ulong)fec_idx << 32) | (ulong)kind, (ulong)now_ns, fd_rng_ulong( rng ) };
+  uint  nonce    = (uint)fd_siphash13_hash( msg, sizeof(msg), k0, k1 );
   for( ulong guard=0UL; guard<64UL; guard++ ) {
     ulong key = make_pend_key_meta( kind, nonce );
     if( pend_map_idx_query_const( sched->pend_map, &key, (ulong)FD_REPAIR_SCHED_IDX_NULL, sched->pend_pool ) == (ulong)FD_REPAIR_SCHED_IDX_NULL ) {
       break;
     }
-    nonce = fd_rng_uint( rng );
+    msg[ 3 ] = fd_rng_ulong( rng );
+    nonce    = (uint)fd_siphash13_hash( msg, sizeof(msg), k0, k1 );
   }
   return nonce;
 }
@@ -1636,11 +1573,11 @@ fire_due_gate( fd_repair_sched_t *              sched,
   if( is_window && missing_mask == 0U ) {
     sched->metrics.timeout_deferred[ FD_METRICS_ENUM_TIMEOUT_DEFER_REASON_V_ALL_RECEIVED_IDX ]++;
     t->timeout = safe_add_ns( now_ns, FD_REPAIR_STRAT_HEDGE_MIN_NS );
-    repush_or_drop_timer( sched, repair, blk, t );
+    repush_timer( sched, t );
     return 0;
   }
 
-  /* Defer positional EAGER blocks while Turbine is still active, never catchup or repair-only blocks. */
+  /* Turbine activity can extend the initial grace period. */
   if( t->attempt == 0U && blk->role == FD_REPAIR_ROLE_EAGER && !blk->is_by_id && !blk->is_catchup && blk->eager_ts > 0L ) {
     long eager_ns = slot_eager_ns( strat, opt_mleaders, blk->slot );
     long ref_ts   = 0L;
@@ -1654,7 +1591,7 @@ fire_due_gate( fd_repair_sched_t *              sched,
       if( now_ns < active_until ) {
         sched->metrics.timeout_deferred[ FD_METRICS_ENUM_TIMEOUT_DEFER_REASON_V_TURBINE_ACTIVE_IDX ]++;
         t->timeout = active_until;
-        repush_or_drop_timer( sched, repair, blk, t );
+        repush_timer( sched, t );
         return 0;
       }
     }
@@ -1704,7 +1641,6 @@ try_pick_by_id_hint( fd_repair_strat_t *     strat,
 
 static fd_repair_strat_peer_t const *
 fire_due_pick( fd_repair_sched_t *              sched,
-               fd_repair_t *                    repair,
                fd_repair_strat_t *              strat,
                fd_multi_epoch_leaders_t const * opt_mleaders,
                fd_rng_t *                       rng,
@@ -1724,7 +1660,7 @@ fire_due_pick( fd_repair_sched_t *              sched,
     next_stuck = made_progress ? 0U : (uchar)fd_uint_min( (uint)t->stuck_cnt + 1U, 255U );
   }
 
-  int                            staked_retry = (blk->is_by_id || blk->role != FD_REPAIR_ROLE_EAGER) ? 1 : 0;
+  int                            staked_retry = timer_needs_staked_peer( t );
   ulong                          avoid        = (t->last_peer != FD_REPAIR_SCHED_PEER_NULL) ? (ulong)t->last_peer : ULONG_MAX;
   int                            pick_mode    = FD_REPAIR_STRAT_PICK_FIRST;
   fd_repair_strat_peer_t const * peer         = NULL;
@@ -1750,16 +1686,15 @@ fire_due_pick( fd_repair_sched_t *              sched,
   }
 
   if( !peer ) {
-    int staked_only = (t->attempt > 0U && staked_retry);
     sched->metrics.timeout_no_peer_deferred++;
-    if( staked_only ) {
+    if( staked_retry ) {
       sched->metrics.timeout_no_staked_peer_deferred++;
       sched->no_staked_peer_until_ns = safe_add_ns( now_ns, FD_REPAIR_SCHED_NO_PEER_COOLDOWN_NS );
     } else {
       sched->no_peer_until_ns = safe_add_ns( now_ns, FD_REPAIR_SCHED_NO_PEER_COOLDOWN_NS );
     }
     t->timeout = safe_add_ns( now_ns, FD_REPAIR_SCHED_NO_PEER_DELAY_NS );
-    repush_or_drop_timer( sched, repair, blk, t );
+    repush_timer( sched, t );
     return NULL;
   }
 
@@ -1779,7 +1714,6 @@ fire_due_emit( fd_repair_sched_t *            sched,
                fd_repair_fec_t const *        fec,
                fd_repair_timer_t *            t,
                fd_repair_strat_peer_t const * peer,
-               ulong                          peer_slot,
                int                            pick_mode,
                uint                           missing_mask,
                long                           now_ns,
@@ -1799,7 +1733,7 @@ fire_due_emit( fd_repair_sched_t *            sched,
   else               fd_memset( blk_id.uc, 0,           32UL );
 
   if( is_meta ) {
-    one_nonce = generate_unique_meta_nonce( sched, t->kind, rng );
+    one_nonce = generate_unique_meta_nonce( sched, rnonce_ss, t->kind, blk->slot, t->fec_idx, now_ns, rng );
     base_idx  = (t->kind == FD_REPAIR_TIMER_FEC_SET_ROOT) ? (t->fec_idx * (uint)FD_FEC_SHRED_CNT) : 0U;
   } else if( t->kind == FD_REPAIR_TIMER_HIGHEST_WINDOW_INDEX ) {
     one_nonce = fd_rnonce_ss_compute( rnonce_ss, 0, blk->slot, 0U, now_ns );
@@ -1815,7 +1749,7 @@ fire_due_emit( fd_repair_sched_t *            sched,
   uint sent_cnt  = 0U;
   uint iter_mask = missing_mask;
   while( iter_mask ) {
-    uint bit       = (uint)__builtin_ctz( iter_mask );
+    uint bit       = (uint)fd_uint_find_lsb( iter_mask );
     uint shred_idx = is_window ? (base_idx + bit) : base_idx;
     uint nonce     = is_window ? fd_rnonce_ss_compute( rnonce_ss, 1, blk->slot, shred_idx, now_ns ) : one_nonce;
 
@@ -1834,11 +1768,11 @@ fire_due_emit( fd_repair_sched_t *            sched,
   if( FD_UNLIKELY( !sent_cnt ) ) {
     (void)fd_repair_strat_request_failed( strat, &peer_pubkey, 0L );
     t->timeout = safe_add_ns( now_ns, FD_REPAIR_STRAT_HEDGE_MIN_NS );
-    repush_or_drop_timer( sched, repair, blk, t );
+    repush_timer( sched, t );
     return 0U;
   }
 
-  /* Track the entire burst in ONE bitmasked fd_repair_pending_t. */
+  /* All shreds in a burst share one pending entry. */
   if( FD_UNLIKELY( !pend_pool_free( sched->pend_pool ) ) ) evict_oldest_pending( sched, strat );
 
   uint                  pend_idx = (uint)pend_pool_idx_acquire( sched->pend_pool );
@@ -1851,7 +1785,6 @@ fire_due_emit( fd_repair_sched_t *            sched,
   pend->req_ts        = now_ns;
   pend->block_id      = blk_id;
   pend->peer_pubkey   = peer_pubkey;
-  pend->nonce         = one_nonce;
   pend->shred_idx     = base_idx;
   pend->fec_idx       = t->fec_idx;
   pend->fec_set_cnt   = blk->cmpl_fec_cnt;
@@ -1860,13 +1793,11 @@ fire_due_emit( fd_repair_sched_t *            sched,
   pend->mask          = sent_mask;
   pend->peer_ip4      = peer_ip4;
   pend->peer_port_net = peer_port_net;
-  pend->peer_slot     = (peer_slot < FD_REPAIR_STRAT_PEER_MAX) ? (ushort)peer_slot : FD_REPAIR_SCHED_PEER_NULL;
   pend->kind          = t->kind;
   pend->attempt       = t->attempt;
   pend->pick_mode     = (uchar)pick_mode;
   pend->role          = t->role;
   pend->answered      = 0U;
-  pend->in_use        = 1U;
   if( t->kind == FD_REPAIR_TIMER_WINDOW_INDEX_FOR_BLOCK_ID && fec ) {
     pend->has_root20 = 1U;
     fd_memcpy( pend->expected_root20, fec->mr.mr20.uc, FD_SHRED_MERKLE_NODE_SZ );
@@ -1885,8 +1816,6 @@ fire_due_emit( fd_repair_sched_t *            sched,
 
 static void
 fire_due_reschedule( fd_repair_sched_t * sched,
-                     fd_repair_t *       repair,
-                     fd_repair_blk_t *   blk,
                      fd_repair_timer_t * t,
                      ulong               peer_slot,
                      long                peer_hedge_ns,
@@ -1915,7 +1844,7 @@ fire_due_reschedule( fd_repair_sched_t * sched,
   if( is_window ) t->last_rcvd_mask = cur_rcvd;
   t->attempt   = (uchar)fd_uint_min( (uint)t->attempt + 1U, 255U );
 
-  repush_or_drop_timer( sched, repair, blk, t );
+  repush_timer( sched, t );
 }
 
 ulong
@@ -1943,7 +1872,7 @@ fd_repair_sched_fire_due( fd_repair_sched_t *              sched,
     if( FD_UNLIKELY( !fd_repair_sched_has_sign_reserve( sched ) ) ) break;
 
     fd_repair_timer_t t;
-    if( !pop_next_due_timer( sched, repair, now_ns, &t ) ) break;
+    if( !pop_next_due_timer( sched, now_ns, &t ) ) break;
     timers_processed++;
 
     fd_repair_blk_t *       blk          = NULL;
@@ -1954,7 +1883,7 @@ fd_repair_sched_fire_due( fd_repair_sched_t *              sched,
     int                            pick_mode  = FD_REPAIR_STRAT_PICK_FIRST;
     uchar                          next_stuck = 0U;
     uint                           cur_rcvd   = 0U;
-    fd_repair_strat_peer_t const * peer       = fire_due_pick( sched, repair, strat, opt_mleaders, rng,
+    fd_repair_strat_peer_t const * peer       = fire_due_pick( sched, strat, opt_mleaders, rng,
                                                                blk, fec, &t, now_ns,
                                                                &pick_mode, &next_stuck, &cur_rcvd );
     if( !peer ) break;
@@ -1964,12 +1893,12 @@ fd_repair_sched_fire_due( fd_repair_sched_t *              sched,
     long  peer_uncap_ns = fd_repair_strat_uncapped_hedge_ns( peer );
 
     uint sent_cnt = fire_due_emit( sched, repair, strat, rnonce_ss, rng,
-                                   blk, fec, &t, peer, peer_slot, pick_mode,
+                                   blk, fec, &t, peer, pick_mode,
                                    missing_mask, now_ns, ts_ms );
     if( FD_UNLIKELY( !sent_cnt ) ) break;
 
     total_emitted += (ulong)sent_cnt;
-    fire_due_reschedule( sched, repair, blk, &t, peer_slot, peer_hedge_ns, peer_uncap_ns,
+    fire_due_reschedule( sched, &t, peer_slot, peer_hedge_ns, peer_uncap_ns,
                          pick_mode, next_stuck, cur_rcvd, now_ns );
   }
 
@@ -1980,7 +1909,7 @@ void
 fd_repair_sched_on_epoch_advanced( fd_repair_sched_t *       sched,
                                    fd_repair_strat_t const * strat ) {
 
-  for( ulong r=0UL; r<(ulong)FD_REPAIR_SCHED_ROLE_CNT; r++ ) {
+  for( ulong r=0UL; r<(ulong)FD_REPAIR_ROLE_CNT; r++ ) {
     fd_repair_timer_t * prq = sched->timeout_prq[ r ];
     ulong               cnt = timeout_prq_cnt( prq );
     for( ulong i=0UL; i<cnt; i++ ) {
@@ -1991,19 +1920,8 @@ fd_repair_sched_on_epoch_advanced( fd_repair_sched_t *       sched,
     }
   }
 
-  for( pend_dlist_iter_t it = pend_dlist_iter_fwd_init( sched->pend_dlist, sched->pend_pool );
-       !pend_dlist_iter_done( it, sched->pend_dlist, sched->pend_pool );
-       it = pend_dlist_iter_fwd_next( it, sched->pend_dlist, sched->pend_pool ) ) {
-    fd_repair_pending_t * pend = pend_dlist_iter_ele( it, sched->pend_dlist, sched->pend_pool );
-    if( pend->peer_slot != FD_REPAIR_SCHED_PEER_NULL ) {
-      ulong mapped = fd_repair_strat_slot_remap( strat, (ulong)pend->peer_slot );
-      pend->peer_slot = (mapped < FD_REPAIR_STRAT_PEER_MAX) ? (ushort)mapped : FD_REPAIR_SCHED_PEER_NULL;
-    }
-  }
   clear_no_peer_cooldown( sched );
 }
-
-/* RX Shred & Metadata Settlement *************************************/
 
 int
 fd_repair_sched_on_shred_res( fd_repair_sched_t *    sched,
@@ -2071,7 +1989,7 @@ fd_repair_sched_on_shred_res( fd_repair_sched_t *    sched,
   int                   is_by_id = (pend->kind == FD_REPAIR_TIMER_WINDOW_INDEX_FOR_BLOCK_ID);
   sched->metrics.shred_rx[ matched_result ]++;
 
-  /* Settle RTT and strat out_cnt/ban streaks ONCE on the first answered shred of the burst. */
+  /* Only the first reply in a burst updates RTT and peer state. */
   if( !pend->answered ) {
     long rtt_ns = sample_rtt_ns( rx_ns, pend->req_ts );
     if( rtt_ns >= 0L ) {
@@ -2123,6 +2041,40 @@ fd_repair_sched_record_malformed_meta( fd_repair_sched_t * sched ) {
   sched->metrics.meta_malformed_rejected++;
 }
 
+static void
+meta_settle( fd_repair_sched_t *        sched,
+             fd_repair_strat_t *        strat,
+             uint                       pend_idx,
+             fd_repair_rx_msg_t const * rx,
+             int                        valid,
+             long                       rx_ns,
+             long                       now_ns ) {
+  fd_repair_pending_t * pend      = &sched->pend_pool[ pend_idx ];
+  int                   is_parent = pend->kind == FD_REPAIR_TIMER_PARENT_AND_FEC_SET_COUNT;
+  if( !valid ) {
+    if( is_parent ) sched->metrics.parent_fec_set_count_failed++;
+    else            sched->metrics.fec_set_root_failed++;
+
+    /* An invalid proof from another address leaves the request live. */
+    if( rx->src_ip4 != pend->peer_ip4 || rx->src_port_net != pend->peer_port_net ) return;
+    if( strat ) (void)fd_repair_strat_request_failed( strat, &pend->peer_pubkey, fd_repair_strat_ban_until( now_ns ) );
+    push_request_event( sched, strat, pend, pend->shred_idx,
+                        FD_EVENT_REPAIR_REQUEST_OUTCOME_BAD, FD_EVENT_REPAIR_REQUEST_BAN_BAD_PROOF, rx_ns );
+  } else {
+    if( is_parent ) sched->metrics.parent_fec_set_count_accepted++;
+    else            sched->metrics.fec_set_root_accepted++;
+
+    long rtt_ns = sample_rtt_ns( rx_ns, pend->req_ts );
+    if( rtt_ns >= 0L ) fd_histf_sample( &sched->metrics.response_latency_nanos, (ulong)rtt_ns );
+    if( strat ) fd_repair_strat_request_done( strat, &pend->peer_pubkey, rtt_ns, 0 );
+    clear_no_peer_cooldown( sched );
+    pend->answered = 1U;
+    push_request_event( sched, strat, pend, pend->shred_idx,
+                        FD_EVENT_REPAIR_REQUEST_OUTCOME_ANSWERED, FD_EVENT_REPAIR_REQUEST_BAN_NONE, rx_ns );
+  }
+  release_pending_entry( sched, pend_idx );
+}
+
 int
 fd_repair_sched_on_parent_fec_res( fd_repair_sched_t *        sched,
                                    fd_repair_t *              repair,
@@ -2152,40 +2104,13 @@ fd_repair_sched_on_parent_fec_res( fd_repair_sched_t *        sched,
   fd_repair_pending_t * pend      = &sched->pend_pool[ pend_idx ];
   ulong                 slot      = pend->slot;
   fd_hash_t             block_id  = pend->block_id;
-  int                   from_peer = (rx->src_ip4 == pend->peer_ip4 && rx->src_port_net == pend->peer_port_net);
 
   int valid = (proof_sz <= FD_REPAIR_PROOF_MAX &&
                fd_repair_res_parent_fec_set_count_verify( fec_set_cnt, parent_slot, parent_block_id,
                                                           proof, proof_sz, &block_id ) == 0);
 
-  if( !valid ) {
-    sched->metrics.parent_fec_set_count_failed++;
-    /* Ignore off-path spoofed bad proofs so the real peer's request stays live and unbanned. */
-    if( !from_peer ) return FD_REPAIR_SCHED_META_FAILED;
-
-    if( strat ) {
-      (void)fd_repair_strat_request_failed( strat, &pend->peer_pubkey, fd_repair_strat_ban_until( now_ns ) );
-    }
-    push_request_event( sched, strat, pend, 0U,
-                        FD_EVENT_REPAIR_REQUEST_OUTCOME_BAD, FD_EVENT_REPAIR_REQUEST_BAN_BAD_PROOF, rx_ns );
-    release_pending_entry( sched, (uint)pend_idx );
-    return FD_REPAIR_SCHED_META_FAILED;
-  }
-
-  /* Valid cryptographic proof against block_id: accept even across multi-homed peer IPs. */
-  sched->metrics.parent_fec_set_count_accepted++;
-  long rtt_ns = sample_rtt_ns( rx_ns, pend->req_ts );
-  if( rtt_ns >= 0L ) {
-    fd_histf_sample( &sched->metrics.response_latency_nanos, (ulong)rtt_ns );
-  }
-  if( strat ) {
-    fd_repair_strat_request_done( strat, &pend->peer_pubkey, rtt_ns, 0 );
-  }
-  clear_no_peer_cooldown( sched );
-  pend->answered = 1U;
-  push_request_event( sched, strat, pend, 0U,
-                      FD_EVENT_REPAIR_REQUEST_OUTCOME_ANSWERED, FD_EVENT_REPAIR_REQUEST_BAN_NONE, rx_ns );
-  release_pending_entry( sched, (uint)pend_idx );
+  meta_settle( sched, strat, (uint)pend_idx, rx, valid, rx_ns, now_ns );
+  if( !valid ) return FD_REPAIR_SCHED_META_FAILED;
 
   if( repair && parent_slot < slot ) {
     fd_mr32_t blk_mr;
@@ -2228,38 +2153,13 @@ fd_repair_sched_on_fec_root_res( fd_repair_sched_t *        sched,
   fd_hash_t             block_id    = pend->block_id;
   uint                  fec_set_idx = pend->shred_idx;
   uint                  fec_idx     = pend->fec_idx;
-  int                   from_peer   = (rx->src_ip4 == pend->peer_ip4 && rx->src_port_net == pend->peer_port_net);
 
   int valid = (proof_sz <= FD_REPAIR_PROOF_MAX &&
                fd_repair_res_fec_set_root_verify( fec_set_root, proof, proof_sz,
                                                   &block_id, fec_set_idx, pend->fec_set_cnt ) == 0);
 
-  if( !valid ) {
-    sched->metrics.fec_set_root_failed++;
-    if( !from_peer ) return FD_REPAIR_SCHED_META_FAILED;
-
-    if( strat ) {
-      (void)fd_repair_strat_request_failed( strat, &pend->peer_pubkey, fd_repair_strat_ban_until( now_ns ) );
-    }
-    push_request_event( sched, strat, pend, fec_set_idx,
-                        FD_EVENT_REPAIR_REQUEST_OUTCOME_BAD, FD_EVENT_REPAIR_REQUEST_BAN_BAD_PROOF, rx_ns );
-    release_pending_entry( sched, (uint)pend_idx );
-    return FD_REPAIR_SCHED_META_FAILED;
-  }
-
-  sched->metrics.fec_set_root_accepted++;
-  long rtt_ns = sample_rtt_ns( rx_ns, pend->req_ts );
-  if( rtt_ns >= 0L ) {
-    fd_histf_sample( &sched->metrics.response_latency_nanos, (ulong)rtt_ns );
-  }
-  if( strat ) {
-    fd_repair_strat_request_done( strat, &pend->peer_pubkey, rtt_ns, 0 );
-  }
-  clear_no_peer_cooldown( sched );
-  pend->answered = 1U;
-  push_request_event( sched, strat, pend, fec_set_idx,
-                      FD_EVENT_REPAIR_REQUEST_OUTCOME_ANSWERED, FD_EVENT_REPAIR_REQUEST_BAN_NONE, rx_ns );
-  release_pending_entry( sched, (uint)pend_idx );
+  meta_settle( sched, strat, (uint)pend_idx, rx, valid, rx_ns, now_ns );
+  if( !valid ) return FD_REPAIR_SCHED_META_FAILED;
 
   if( repair ) {
     fd_mr32_t blk_mr;
@@ -2271,8 +2171,7 @@ fd_repair_sched_on_fec_root_res( fd_repair_sched_t *        sched,
                                                      (rx_ns > 0L) ? rx_ns : now_ns );
     fd_repair_blk_t * blk = fd_repair_blk_query( repair, slot, &blk_mr );
 
-    /* Immediately enqueue WINDOW_INDEX_FOR_BLOCK_ID at due_ns = now_ns
-       with attempt = 0 and last_peer = PEER_NULL (0ms stall). */
+    /* Start fetching shreds without waiting for discovery. */
     if( fec && !fec->fec_complete && blk &&
         fd_repair_blk_needs_repair( repair, blk ) &&
         fec_idx < (uint)repair->fec_blk_max &&
@@ -2282,7 +2181,6 @@ fd_repair_sched_on_fec_root_res( fd_repair_sched_t *        sched,
                              blk_idx, blk->gen, fec_idx, now_ns ) ) {
         fd_repair_blk_shred_req_set( blk, fec_idx );
       } else {
-        blk->wait_fec_cnt = fd_uint_min( blk->wait_fec_cnt, fec_idx );
         sched->metrics.timeout_queue_full_paused++;
         (void)fd_repair_blk_treap_insert( repair, blk );
       }
@@ -2292,12 +2190,10 @@ fd_repair_sched_on_fec_root_res( fd_repair_sched_t *        sched,
   return FD_REPAIR_SCHED_META_ACCEPTED;
 }
 
-/* NEXT_DEADLINE, Observability & 1-to-1 Invariant Verifiers **********/
-
 FD_FN_PURE long
 fd_repair_sched_next_deadline( fd_repair_sched_t const * sched ) {
   long due = LONG_MAX;
-  for( ulong r=0UL; r<(ulong)FD_REPAIR_SCHED_ROLE_CNT; r++ ) {
+  for( ulong r=0UL; r<(ulong)FD_REPAIR_ROLE_CNT; r++ ) {
     fd_repair_timer_t const * prq = sched->timeout_prq[ r ];
     if( timeout_prq_cnt( prq ) > 0UL ) {
       long t_due = prq[ 0 ].timeout;
@@ -2305,11 +2201,7 @@ fd_repair_sched_next_deadline( fd_repair_sched_t const * sched ) {
         t_due = sched->no_peer_until_ns;
       }
       if( sched->no_staked_peer_until_ns > 0L &&
-          prq[ 0 ].attempt > 0U &&
-          (r != (ulong)FD_REPAIR_ROLE_EAGER ||
-           prq[ 0 ].kind == FD_REPAIR_TIMER_PARENT_AND_FEC_SET_COUNT ||
-           prq[ 0 ].kind == FD_REPAIR_TIMER_FEC_SET_ROOT ||
-           prq[ 0 ].kind == FD_REPAIR_TIMER_WINDOW_INDEX_FOR_BLOCK_ID) &&
+          timer_needs_staked_peer( &prq[ 0 ] ) &&
           sched->no_staked_peer_until_ns > t_due ) {
         t_due = sched->no_staked_peer_until_ns;
       }
@@ -2369,20 +2261,21 @@ fd_repair_sched_is_halted( fd_repair_sched_t const * sched ) {
 
 FD_FN_PURE int
 fd_repair_sched_has_sign_reserve( fd_repair_sched_t const * sched ) {
-  return !sched->halt_signing && sign_pool_free( sched->sign_pool ) >= FD_REPAIR_SIGN_RESERVE;
+  ulong reserve = fd_ulong_min( sched->sign_max, FD_REPAIR_SIGN_RESERVE );
+  return !sched->halt_signing && sign_pool_free( sched->sign_pool ) >= reserve;
 }
 
 FD_FN_PURE ulong
 fd_repair_sched_timeout_pending_role( fd_repair_sched_t const * sched,
                                       uint                      role ) {
-  if( FD_UNLIKELY( role >= FD_REPAIR_SCHED_ROLE_CNT ) ) return 0UL;
+  if( FD_UNLIKELY( role >= FD_REPAIR_ROLE_CNT ) ) return 0UL;
   return timeout_prq_cnt( sched->timeout_prq[ role ] );
 }
 
 FD_FN_PURE ulong
 fd_repair_sched_timeout_pending( fd_repair_sched_t const * sched ) {
   ulong tot = 0UL;
-  for( ulong r=0UL; r<(ulong)FD_REPAIR_SCHED_ROLE_CNT; r++ ) {
+  for( ulong r=0UL; r<(ulong)FD_REPAIR_ROLE_CNT; r++ ) {
     tot += timeout_prq_cnt( sched->timeout_prq[ r ] );
   }
   return tot;
@@ -2398,7 +2291,7 @@ fd_repair_sched_timeout_overdue_nanos( fd_repair_sched_t const * sched,
                                        long                      now_ns ) {
   long earliest_due = LONG_MAX;
   int  has_any      = 0;
-  for( ulong r=0UL; r<(ulong)FD_REPAIR_SCHED_ROLE_CNT; r++ ) {
+  for( ulong r=0UL; r<(ulong)FD_REPAIR_ROLE_CNT; r++ ) {
     fd_repair_timer_t const * prq = sched->timeout_prq[ r ];
     if( timeout_prq_cnt( prq ) > 0UL ) {
       long due = prq[ 0 ].timeout;
@@ -2418,17 +2311,17 @@ fd_repair_sched_verify_blk_timers( fd_repair_sched_t const * sched,
                                    fd_repair_blk_t const *   blk ) {
   if( FD_UNLIKELY( !sched || !repair || !blk ) ) return -1;
   if( blk == repair->root_blk ) return 0;
-  if( FD_UNLIKELY( blk->role >= FD_REPAIR_SCHED_ROLE_CNT ) ) return -2;
+  if( FD_UNLIKELY( blk->role >= FD_REPAIR_ROLE_CNT ) ) return -2;
 
   ulong blk_idx = (ulong)(blk - repair->blk_pool);
   if( FD_UNLIKELY( blk_idx >= repair->blk_max ) ) return -3;
-  if( FD_UNLIKELY( repair->fec_blk_max > 1024UL ) ) return -4;
+  if( FD_UNLIKELY( repair->fec_blk_max > FD_FEC_BLK_MAX ) ) return -4;
 
   uint  meta_cnt    = 0U;
   uint  orphan_cnt  = 0U;
   uint  highest_cnt = 0U;
-  uchar root_cnt [ 1024 ];
-  uchar shred_cnt[ 1024 ];
+  uchar root_cnt [ FD_FEC_BLK_MAX ];
+  uchar shred_cnt[ FD_FEC_BLK_MAX ];
   fd_memset( root_cnt,  0, repair->fec_blk_max );
   fd_memset( shred_cnt, 0, repair->fec_blk_max );
 
@@ -2493,7 +2386,7 @@ fd_repair_sched_verify( fd_repair_sched_t const * sched,
   if( sign_disp_dlist_verify( sched->sign_disp_q, sched->sign_max, sched->sign_pool ) != 0 ) return -18;
 
   /* Verify min-heap order and timer -> flag direction across all 3 role queues. */
-  for( ulong r=0UL; r<(ulong)FD_REPAIR_SCHED_ROLE_CNT; r++ ) {
+  for( ulong r=0UL; r<(ulong)FD_REPAIR_ROLE_CNT; r++ ) {
     fd_repair_timer_t const * prq = sched->timeout_prq[ r ];
     ulong                     cnt = timeout_prq_cnt( prq );
     if( cnt > sched->timer_per_role ) return -4;

@@ -313,7 +313,7 @@ add_staked_peers( test_env_t * e,
                   uchar        first_tag,
                   uchar        cnt,
                   ushort       port_base ) {
-  fd_stake_weight_t sw[ 16 ];
+  fd_stake_weight_t sw[ 16 ] = {0};
   FD_TEST( cnt >= 1U && cnt <= 16U );
   for( uchar i=0U; i<cnt; i++ ) {
     uchar tag = (uchar)(first_tag + i);
@@ -552,8 +552,6 @@ make_fec_root_rx( uint          src_ip4,
   return rx;
 }
 
-/* 1. Lifecycle & next_deadline ***************************************/
-
 static void
 test_lifecycle_and_next_deadline( void ) {
   FD_LOG_NOTICE(( "test_lifecycle_and_next_deadline" ));
@@ -603,7 +601,7 @@ test_lifecycle_and_next_deadline( void ) {
   FD_TEST( fd_repair_sched_delete( sh ) == NULL );
   free( mem );
 
-  /* Verify next_deadline tracks earliest timer AND pending TTL without overflow near LONG_MAX. */
+  /* Check timer and pending deadlines near LONG_MAX. */
   test_env_t e;
   env_init( &e, 32UL, 64UL, 8UL, 16UL, 16UL, 32UL, 2UL, 32UL );
   add_staked_peers( &e, 1U, 1U, 9000U );
@@ -619,8 +617,6 @@ test_lifecycle_and_next_deadline( void ) {
   FD_TEST( fd_repair_sched_verify( e.sched, e.repair ) == 0 );
   env_fini( &e );
 }
-
-/* 2. All 7 wire types, keyguard choke point & Ed25519 verify *********/
 
 static void
 test_all_seven_wire_types_keyguard_and_ed25519( void ) {
@@ -687,7 +683,7 @@ test_all_seven_wire_types_keyguard_and_ed25519( void ) {
     fd_ed25519_sig_t sig;
     mock_sign_tile( &e.auth, e.self_priv, e.self_pub.uc, &d, e.sha512, sig );
 
-    /* Wrong sign_tile_idx must be rejected as STALE without freeing the slot! */
+    /* A reply from the wrong tile leaves the slot occupied. */
     fd_repair_sign_tx_t tx;
     ulong wrong_tile = (d.sign_tile_idx + 1UL) % 3UL;
     FD_TEST( fd_repair_sched_complete_sign( e.sched, wrong_tile, d.frag_sig,
@@ -708,7 +704,8 @@ test_all_seven_wire_types_keyguard_and_ed25519( void ) {
                                 e.self_pub.uc, e.sha512 ) == FD_ED25519_SUCCESS );
   }
 
-  /* 7th wire type: PONG (tag 7, 48B "SOLANA_PING_PONG" || token, SHA256_ED25519, saddr preserved). */
+  /* Pongs sign the 48-byte prefix and token and retain the source
+     address. */
   fd_hash_t const           tok   = make_hash( 0x99U );
   uint const                saddr = FD_IP4_ADDR( 192, 0, 2, 77 );
   fd_repair_sign_dispatch_t pd;
@@ -747,7 +744,7 @@ test_all_seven_wire_types_keyguard_and_ed25519( void ) {
   FD_TEST( fd_repair_sched_complete_sign( e.sched, pd.sign_tile_idx, pd.frag_sig,
                                           psig, FD_ED25519_SIG_SZ, pkt, sizeof(pkt), &ptx ) == FD_REPAIR_SIGN_ERR_STALE );
 
-  /* Choke-point rejections: tag 11 (ANCESTOR_HASHES), other invalid tags, wrong sizes, wrong sender. */
+  /* Reject unsupported tags, wrong sizes and a mismatched sender. */
   uint bad_tags[] = { 0U, 1U, 7U, 11U, 15U, 999U };
   for( ulong i=0UL; i<sizeof(bad_tags)/sizeof(bad_tags[ 0 ]); i++ ) {
     fd_memcpy( wire, wires[ 2 ], cases[ 2 ].wire_sz );
@@ -765,13 +762,11 @@ test_all_seven_wire_types_keyguard_and_ed25519( void ) {
   env_fini( &e );
 }
 
-/* 3. Per-sign-tile credit routing & FD_REPAIR_SIGN_RESERVE ************/
-
 static void
 test_per_sign_tile_credit_routing_and_pong_reserve( void ) {
   FD_LOG_NOTICE(( "test_per_sign_tile_credit_routing_and_pong_reserve" ));
 
-  /* 3 sign tiles * depth 16 = 48 total slots (40 request slots + 8 PONG reserve). */
+  /* Three tiles provide 40 request slots and eight reserved pongs. */
   test_env_t e;
   env_init( &e, 32UL, 64UL, 8UL, 16UL, 16UL, 32UL, 3UL, 16UL );
 
@@ -788,14 +783,13 @@ test_per_sign_tile_credit_routing_and_pong_reserve( void ) {
     FD_TEST( fd_repair_sched_has_sign_reserve( e.sched ) == expect_res );
     FD_TEST( fd_repair_sched_submit_req( e.sched, wire, wsz, TEST_DST_IP4, dport, 1000L, &disps[ i ] ) == FD_REPAIR_SIGN_OK );
 
-    /* Credit invariant: every sign tile stays in [0, 16], never exceeding depth! */
     for( ulong s=0UL; s<3UL; s++ ) {
       FD_TEST( fd_repair_sched_sign_free_tile( e.sched, s ) <= 16UL );
     }
     FD_TEST( fd_repair_sched_verify( e.sched, e.repair ) == 0 );
   }
 
-  /* 40 requests used across 3 tiles of depth 16 => free counts are balanced (2, 3, 3), sum == 8! */
+  /* The remaining credits are split 2, 3, 3 across tiles. */
   FD_TEST( fd_repair_sched_sign_free( e.sched ) == FD_REPAIR_SIGN_PONG_RESERVE );
   FD_TEST( fd_repair_sched_has_sign_reserve( e.sched ) == 0 );
   for( ulong s=0UL; s<3UL; s++ ) {
@@ -803,10 +797,9 @@ test_per_sign_tile_credit_routing_and_pong_reserve( void ) {
     FD_TEST( f == 2UL || f == 3UL );
   }
 
-  /* 41st request must fail because remaining 8 slots are reserved for PONGs. */
+  /* Only pongs can use the remaining credits. */
   FD_TEST( fd_repair_sched_submit_req( e.sched, wire, wsz, TEST_DST_IP4, dport, 1000L, NULL ) == FD_REPAIR_SIGN_ERR_FULL );
 
-  /* All 8 PONG reserve slots succeed without overrunning any sign tile! */
   fd_hash_t tok = make_hash( 0x55U );
   for( ulong i=40UL; i<48UL; i++ ) {
     FD_TEST( fd_repair_sched_submit_pong( e.sched, &tok, 0U, TEST_DST_IP4, dport, 1000L, &disps[ i ] ) == FD_REPAIR_SIGN_OK );
@@ -818,7 +811,7 @@ test_per_sign_tile_credit_routing_and_pong_reserve( void ) {
   }
   FD_TEST( fd_repair_sched_submit_pong( e.sched, &tok, 0U, TEST_DST_IP4, dport, 1000L, NULL ) == FD_REPAIR_SIGN_ERR_FULL );
 
-  /* Free 10 slots specifically on sign tile 2 -> verify argmax routing picks tile 2! */
+  /* Free ten slots on tile 2 so the next request goes there. */
   ulong freed_t2 = 0UL;
   uchar pkt[ FD_REPAIR_SIGN_TX_PKT_MAX ];
   for( ulong i=0UL; i<48UL && freed_t2 < 10UL; i++ ) {
@@ -842,8 +835,6 @@ test_per_sign_tile_credit_routing_and_pong_reserve( void ) {
 
   env_fini( &e );
 }
-
-/* 4. Two-phase admin keyswitch drain & strat ping rewarm *************/
 
 static void
 test_two_phase_keyswitch_drain_and_strat_rewarm( void ) {
@@ -876,7 +867,7 @@ test_two_phase_keyswitch_drain_and_strat_rewarm( void ) {
   FD_TEST( fd_repair_sched_submit_req( e.sched, wire, wsz, TEST_DST_IP4, p0->port_net, 2000L, &d1 ) == FD_REPAIR_SIGN_OK );
   FD_TEST( fd_repair_sched_sign_used( e.sched ) == 2UL );
 
-  /* Phase 1: SWITCH_PENDING -> halt + drain until sign_used == 0 -> COMPLETED. */
+  /* Drain outstanding signatures before completing the halt. */
   fd_keyswitch_state( ks, FD_KEYSWITCH_STATE_SWITCH_PENDING );
   FD_TEST( fd_repair_sched_poll_keyswitch( e.sched, ks, e.strat ) == FD_REPAIR_KEYSWITCH_HALTED );
   FD_TEST( fd_repair_sched_is_halted( e.sched ) == 1 );
@@ -899,7 +890,7 @@ test_two_phase_keyswitch_drain_and_strat_rewarm( void ) {
   FD_TEST( fd_keyswitch_state_query( ks ) == FD_KEYSWITCH_STATE_COMPLETED );
   FD_TEST( fd_repair_sched_is_halted( e.sched ) == 1 );
 
-  /* Phase 2: UNHALT_PENDING -> install new identity, unhalt, rewarm strat pings -> COMPLETED. */
+  /* Install the new identity before resuming signing. */
   make_keypair( 0xB7U, e.self_priv, &e.self_pub, &e.auth, e.sha512 );
   fd_memcpy( ks->bytes, e.self_pub.uc, 32UL );
   fd_keyswitch_state( ks, FD_KEYSWITCH_STATE_UNHALT_PENDING );
@@ -910,7 +901,7 @@ test_two_phase_keyswitch_drain_and_strat_rewarm( void ) {
   FD_TEST( fd_pubkey_eq( fd_repair_sched_identity_pubkey( e.sched ), &e.self_pub ) );
   FD_TEST( fd_pubkey_eq( &e.strat->identity_key, &e.self_pub ) );
 
-  /* Verify strat ping_q was rewarmed and probes sign cleanly under the new identity! */
+  /* Check that probes use the new identity. */
   FD_TEST( fd_repair_sched_drain_pings( e.sched, e.strat, e.rng, 5000000L, 8UL ) == 2UL );
   FD_TEST( drain_signs_and_events( &e ) == 2UL );
   FD_TEST( fd_repair_sched_metrics( e.sched )->signing_halted == 1UL );
@@ -918,8 +909,6 @@ test_two_phase_keyswitch_drain_and_strat_rewarm( void ) {
   fd_keyswitch_delete( fd_keyswitch_leave( ks ) );
   env_fini( &e );
 }
-
-/* 5. RX wire parsing: Tag-0 132B disambiguation, IP opts, L2 pad *****/
 
 static void
 test_rx_parse_tag0_disambiguation_ip_opts_l2_pad_and_odd_align( void ) {
@@ -934,7 +923,8 @@ test_rx_parse_tag0_disambiguation_ip_opts_l2_pad_and_odd_align( void ) {
   uchar              raw    [ FD_REPAIR_NET_FRAME_MAX + 128UL ] __attribute__((aligned(8)));
   fd_repair_rx_msg_t msg;
 
-  /* Tag 0 (132B) = PING vs Tag 2 (132B) = BLOCK_ID_PING, tested with IPv4 options, L2 padding & odd alignment. */
+  /* Both ping variants are 132 bytes.  Include IPv4 options and
+     link-layer padding. */
   fd_pubkey_t pk  = make_pubkey( 0x61U );
   fd_hash_t   tok = make_hash( 0x62U );
   for( uint is_bid=0U; is_bid<=1U; is_bid++ ) {
@@ -955,7 +945,7 @@ test_rx_parse_tag0_disambiguation_ip_opts_l2_pad_and_odd_align( void ) {
     FD_TEST( fd_memeq( msg.ping.token.uc, tok.uc, 32UL ) );
   }
 
-  /* Tag 0 (60 + 20*k, never 132B) = PARENT_FEC_SET_COUNT_RES (k=3 -> 120B, k=4 -> 140B). */
+  /* Parent responses share tag zero with pings but differ in length. */
   uchar     proof_buf[ 200 ];
   fd_hash_t pbid = make_hash( 0x63U );
   for( ulong i=0UL; i<sizeof(proof_buf); i++ ) proof_buf[ i ] = (uchar)(i * 3UL + 1UL);
@@ -979,7 +969,7 @@ test_rx_parse_tag0_disambiguation_ip_opts_l2_pad_and_odd_align( void ) {
     FD_TEST( fd_repair_rx_parse( raw, fsz_minus, &msg ) == FD_REPAIR_RX_ERR_MALFORMED_META );
   }
 
-  /* Tag 1 at proof_sz=96 hits exact 132B payload_sz and must still parse as FEC_SET_ROOT_RES! */
+  /* A root response can have the same length as a ping. */
   uchar root20[ FD_SHRED_MERKLE_NODE_SZ ] = { 0xB1, 0xB2, 0xB3 };
   ulong rpsz = fd_repair_res_fec_set_root_ser( root20, proof_buf, 96UL, 0xCAFEBABEU, payload, sizeof(payload) );
   FD_TEST( rpsz == FD_REPAIR_PING_DE_SZ );
@@ -996,13 +986,10 @@ test_rx_parse_tag0_disambiguation_ip_opts_l2_pad_and_odd_align( void ) {
   FD_TEST( fd_repair_rx_parse( raw,  FD_REPAIR_NET_FRAME_MAX + 1UL, &msg ) == FD_REPAIR_RX_ERR_MALFORMED_FRAME );
 }
 
-/* 6. 3-role isolation, strict priority & overflow rewind *************/
-
 static void
-test_role_isolation_priority_and_overflow_rewind( void ) {
-  FD_LOG_NOTICE(( "test_role_isolation_priority_and_overflow_rewind" ));
+test_role_priority_and_queue_pause( void ) {
+  FD_LOG_NOTICE(( "test_role_priority_and_queue_pause" ));
 
-  /* Tiny timer_per_role = 3 to exercise overflow pause & drop rewinds cleanly. */
   test_env_t e;
   env_init( &e, 64UL, 256UL, 8UL, 16UL, 3UL, 64UL, 2UL, 64UL );
   add_staked_peers( &e, 1U, 2U, 9200U );
@@ -1010,7 +997,8 @@ test_role_isolation_priority_and_overflow_rewind( void ) {
   long const now = 10000000000L;
   fd_hash_t  rbid = {{ 0x01 }};
 
-  /* Fill EAGER's 3-slot heap using positional Turbine blocks at slots 110, 111. */
+  /* Two positional blocks need four timers but the eager queue holds
+     three. */
   uchar shred_buf[ 1200 ];
   fd_mr32_t mr110 = hash_to_mr32( &(fd_hash_t){{ 0x10 }} );
   fd_mr32_t mr111 = hash_to_mr32( &(fd_hash_t){{ 0x11 }} );
@@ -1019,7 +1007,6 @@ test_role_isolation_priority_and_overflow_rewind( void ) {
   make_data_shred( shred_buf, 111UL, 0U, 0U, 11U, 0U, &rbid, 100UL, NULL, 0UL );
   fd_repair_shred_insert( e.repair, (fd_shred_t const *)shred_buf, &mr111, 0, 0, now );
 
-  /* Also insert a NOTAR block (slot 102) and FINAL block (slot 101). */
   fd_mr32_t bid102 = hash_to_mr32( &(fd_hash_t){{ 0xA2 }} );
   fd_mr32_t bid101 = hash_to_mr32( &(fd_hash_t){{ 0xA1 }} );
   FD_TEST( fd_repair_blk_notarized( e.repair, 102UL, &bid102 ) != NULL );
@@ -1028,30 +1015,29 @@ test_role_isolation_priority_and_overflow_rewind( void ) {
   fd_repair_sched_discover( e.sched, e.repair, e.strat, NULL, now, 16UL );
   FD_TEST( fd_repair_sched_verify( e.sched, e.repair ) == 0 );
 
-  /* EAGER overflowed and paused back into treaps[FD_REPAIR_ROLE_EAGER], while NOTAR and FINAL succeeded! */
+  /* A full eager queue leaves both higher priority queues available. */
   FD_TEST( fd_repair_sched_metrics( e.sched )->timeout_queue_full_paused >= 1UL );
   FD_TEST( fd_repair_sched_timeout_pending_role( e.sched, FD_REPAIR_ROLE_FINAL ) == 1UL );
   FD_TEST( fd_repair_sched_timeout_pending_role( e.sched, FD_REPAIR_ROLE_NOTAR ) == 1UL );
   FD_TEST( fd_repair_sched_timeout_pending_role( e.sched, FD_REPAIR_ROLE_EAGER ) == 3UL );
 
-  /* Advance past eager_ns so all 3 roles are due; fire 1 timer at a time -> FINAL, then NOTAR, then EAGER! */
+  /* All three roles are due.  Serve finalized, notarized, then eager. */
   long const fire_ts = now + FD_REPAIR_STRAT_EAGER_MAX_NS + 1000L;
   FD_TEST( fd_repair_sched_fire_due( e.sched, e.repair, e.strat, NULL, &e.rnonce_ss, e.rng, fire_ts, 1UL ) == 1UL );
   drain_signs_and_events( &e );
-  FD_TEST( e.tx_cnt == 1UL && e.txs[ 0 ].slot == 101UL ); /* FINAL first! */
+  FD_TEST( e.tx_cnt == 1UL && e.txs[ 0 ].slot == 101UL );
   clear_captures( &e );
 
   FD_TEST( fd_repair_sched_fire_due( e.sched, e.repair, e.strat, NULL, &e.rnonce_ss, e.rng, fire_ts, 1UL ) == 1UL );
   drain_signs_and_events( &e );
-  FD_TEST( e.tx_cnt == 1UL && e.txs[ 0 ].slot == 102UL ); /* NOTAR second! */
+  FD_TEST( e.tx_cnt == 1UL && e.txs[ 0 ].slot == 102UL );
   clear_captures( &e );
 
   FD_TEST( fd_repair_sched_fire_due( e.sched, e.repair, e.strat, NULL, &e.rnonce_ss, e.rng, fire_ts, 1UL ) >= 1UL );
   drain_signs_and_events( &e );
-  FD_TEST( e.tx_cnt >= 1UL && (e.txs[ 0 ].slot == 110UL || e.txs[ 0 ].slot == 111UL) ); /* EAGER third! */
+  FD_TEST( e.tx_cnt >= 1UL && (e.txs[ 0 ].slot == 110UL || e.txs[ 0 ].slot == 111UL) );
   clear_captures( &e );
 
-  /* Exercise cursor rewind on By-ID 5-FEC block when NOTAR's 3-slot heap fills mid-scan. */
   uchar     roots5[ 5 ][ FD_SHRED_MERKLE_NODE_SZ ] = { {1}, {2}, {3}, {4}, {5} };
   fd_hash_t bid105;
   uchar     pproof[ FD_REPAIR_PROOF_MAX ];
@@ -1065,9 +1051,9 @@ test_role_isolation_priority_and_overflow_rewind( void ) {
   FD_TEST( fd_repair_blk_parented( e.repair, 105UL, &mr105, 100UL, &mr100, 5U, fire_ts ) == NULL );
   FD_TEST( blk105->cmpl_fec_cnt == 5U );
 
-  /* NOTAR already has 1 timer (slot 102), so only 2 of slot 105's 5 FEC_SET_ROOT timers fit! */
+  /* Only two of the five root requests fit alongside slot 102. */
   fd_repair_sched_discover( e.sched, e.repair, e.strat, NULL, fire_ts, 8UL );
-  FD_TEST( blk105->wait_fec_cnt == 2U );
+  FD_TEST( fd_repair_sched_timeout_pending_role( e.sched, FD_REPAIR_ROLE_NOTAR ) == 3UL );
   FD_TEST( blk105->in_treap == 1U );
   FD_TEST( fd_repair_blk_root_req_test( blk105, 0U ) == 1 );
   FD_TEST( fd_repair_blk_root_req_test( blk105, 1U ) == 1 );
@@ -1077,15 +1063,14 @@ test_role_isolation_priority_and_overflow_rewind( void ) {
   env_fini( &e );
 }
 
-/* 7. 0ms FecSetRoot -> WindowIndexForBlockId transition **************/
-
 static void
 test_zero_ms_fec_set_root_to_window_index_for_block_id( void ) {
   FD_LOG_NOTICE(( "test_zero_ms_fec_set_root_to_window_index_for_block_id" ));
 
   test_env_t e;
   env_init( &e, 32UL, 128UL, 8UL, 16UL, 32UL, 64UL, 2UL, 64UL );
-  /* Single staked peer P0: verifies P0 is NOT excluded after answering FecSetRoot! */
+  /* The peer that answered the root request remains eligible for
+     shreds. */
   fd_repair_strat_peer_t * p0 = add_staked_peers( &e, 1U, 1U, 9300U );
   FD_TEST( p0 != NULL );
 
@@ -1102,7 +1087,6 @@ test_zero_ms_fec_set_root_to_window_index_for_block_id( void ) {
   fd_mr32_t mr101 = hash_to_mr32( &bid101 );
   FD_TEST( fd_repair_blk_notarized( e.repair, 101UL, &mr101 ) != NULL );
 
-  /* Phase 1: PARENT_AND_FEC_SET_COUNT. */
   FD_TEST( fd_repair_sched_discover( e.sched, e.repair, e.strat, NULL, now, 8UL ) == 1UL );
   FD_TEST( fd_repair_sched_fire_due( e.sched, e.repair, e.strat, NULL, &e.rnonce_ss, e.rng, now, 8UL ) == 1UL );
   drain_signs_and_events( &e );
@@ -1110,7 +1094,7 @@ test_zero_ms_fec_set_root_to_window_index_for_block_id( void ) {
   uint p_nonce = e.txs[ 0 ].nonce;
   clear_captures( &e );
 
-  /* Phase 2: ParentAndFecSetCount arrives -> discover + fire emits FEC_SET_ROOT[0, 1]. */
+  /* Discover both FEC roots after learning the count. */
   now += 2000000L;
   fd_repair_rx_msg_t parent_rx = make_parent_fec_rx( p0->ip4, p0->port_net,
                                                      2U, 100UL, &rbid, pproof, ppsz, p_nonce );
@@ -1125,8 +1109,8 @@ test_zero_ms_fec_set_root_to_window_index_for_block_id( void ) {
   uint root0_nonce = e.txs[ 0 ].nonce;
   clear_captures( &e );
 
-  /* Phase 3: FecSetRoot[0] arrives at `now + 2ms` -> IMMEDIATELY enqueues
-     WINDOW_INDEX_FOR_BLOCK_ID at `due_ns == now` (0ms stall, NO discover call needed!). */
+  /* The first root queues its shred request without another discovery
+     pass. */
   now += 2000000L;
   fd_repair_rx_msg_t root0_rx = make_fec_root_rx( p0->ip4, p0->port_net,
                                                   roots2[ 0 ], fproofs[ 0 ], fpsz, root0_nonce );
@@ -1135,7 +1119,7 @@ test_zero_ms_fec_set_root_to_window_index_for_block_id( void ) {
   FD_TEST( fd_repair_sched_verify( e.sched, e.repair ) == 0 );
   FD_TEST( fd_repair_sched_next_deadline( e.sched ) <= now );
 
-  /* Fire at the EXACT same nanosecond `now` (0ns elapsed!) -> 32 shreds emitted to P0! */
+  /* Fire at the same timestamp as the root reply. */
   FD_TEST( fd_repair_sched_fire_due( e.sched, e.repair, e.strat, NULL, &e.rnonce_ss, e.rng, now, 8UL ) == 32UL );
   drain_signs_and_events( &e );
   FD_TEST( e.tx_cnt == 32UL );
@@ -1144,14 +1128,12 @@ test_zero_ms_fec_set_root_to_window_index_for_block_id( void ) {
     FD_TEST( e.txs[ b ].shred_idx == b );
     FD_TEST( e.txs[ b ].dst_ip4 == p0->ip4 );
   }
-  /* 1 pending for unanswered FEC_SET_ROOT[1] + 1 bitmasked pending for the 32-shred burst == 2UL! */
+  /* The other root and the shred burst each occupy one pending entry. */
   FD_TEST( fd_repair_sched_request_in_flight( e.sched ) == 2UL );
   FD_TEST( fd_repair_sched_verify( e.sched, e.repair ) == 0 );
 
   env_fini( &e );
 }
-
-/* 8. 1-to-1 timer/flag bijection across role upgrades, cancel & FLH **/
 
 static void
 test_timer_flag_bijection_across_cancel_upgrade_and_eviction( void ) {
@@ -1164,8 +1146,6 @@ test_timer_flag_bijection_across_cancel_upgrade_and_eviction( void ) {
   long      now  = 30000000000L;
   fd_hash_t rbid = {{ 0x01 }};
 
-  /* Role upgrade EAGER -> NOTAR -> FINAL on By-ID block (via ancestor promotion)
-     and NOTAR -> FINAL direct upgrade: ghost timers must never duplicate or clear new flags! */
   fd_mr32_t bid103 = hash_to_mr32( &(fd_hash_t){{ 0xB3 }} );
   fd_repair_blk_t * b103 = fd_repair_blk_notarized( e.repair, 103UL, &bid103 );
   FD_TEST( b103 != NULL && b103->role == FD_REPAIR_ROLE_NOTAR );
@@ -1175,7 +1155,7 @@ test_timer_flag_bijection_across_cancel_upgrade_and_eviction( void ) {
   drain_signs_and_events( &e );
   clear_captures( &e );
 
-  /* Upgrade slot 103 NOTAR -> FINAL while NOTAR retry timer is live in timeout_prq[NOTAR]! */
+  /* Finalize slot 103 with a notarized retry still queued. */
   FD_TEST( fd_repair_blk_finalized( e.repair, 103UL, &bid103, now ) == b103 );
   FD_TEST( b103->role == FD_REPAIR_ROLE_FINAL );
   FD_TEST( fd_repair_sched_verify( e.sched, e.repair ) == 0 );
@@ -1185,17 +1165,17 @@ test_timer_flag_bijection_across_cancel_upgrade_and_eviction( void ) {
   FD_TEST( fd_repair_sched_timeout_pending_role( e.sched, FD_REPAIR_ROLE_FINAL ) == 1UL );
   FD_TEST( fd_repair_sched_timeout_pending_role( e.sched, FD_REPAIR_ROLE_NOTAR ) == 1UL ); /* ghost */
 
-  /* Advance past retry delay -> ghost timer in NOTAR cancels cleanly without clearing FINAL's flag! */
+  /* Cancelling the old retry leaves the finalized timer intact. */
   now += FD_REPAIR_STRAT_HEDGE_MAX_NS + 1000L;
   FD_TEST( fd_repair_sched_fire_due( e.sched, e.repair, e.strat, NULL, &e.rnonce_ss, e.rng, now, 8UL ) == 1UL );
   drain_signs_and_events( &e );
-  FD_TEST( e.tx_cnt == 1UL ); /* ONLY 1 request emitted (from FINAL), NOT 2! */
+  FD_TEST( e.tx_cnt == 1UL );
   FD_TEST( fd_repair_sched_timeout_pending_role( e.sched, FD_REPAIR_ROLE_NOTAR ) == 0UL );
   FD_TEST( fd_repair_sched_timeout_pending_role( e.sched, FD_REPAIR_ROLE_FINAL ) == 1UL );
   FD_TEST( fd_repair_sched_verify( e.sched, e.repair ) == 0 );
   clear_captures( &e );
 
-  /* Positional Turbine block at start-of-window slot 104: test fec_evicted, UpdateParent, and slot_invalidated. */
+  /* Slot 104 starts a leader window. */
   uchar     shred_buf[ 1200 ];
   fd_hash_t hdr_pbid = make_hash( 0xC1U );
   fd_hash_t upd_pbid = make_hash( 0xC2U );
@@ -1207,19 +1187,18 @@ test_timer_flag_bijection_across_cancel_upgrade_and_eviction( void ) {
   fd_repair_sched_discover( e.sched, e.repair, e.strat, NULL, now, 8UL );
   FD_TEST( fd_repair_sched_verify( e.sched, e.repair ) == 0 );
 
-  /* Evict incomplete FEC 0 -> verify invariant holds. */
   fd_mr_t fmr0 = {{{0}}};
   fd_memcpy( fmr0.mr32.uc, mr104_0.uc, 32UL );
   fd_repair_fec_evicted( e.repair, 104UL, 0U, &fmr0 );
   FD_TEST( fd_repair_sched_verify( e.sched, e.repair ) == 0 );
 
-  /* UpdateParent on FEC 1 while ORPHAN timer is already enqueued on slot 104! */
+  /* Change the parent while an orphan timer is pending. */
   make_data_shred( shred_buf, 104UL, 32U, 32U, 2U, 0U, NULL, 0UL, &upd_pbid, 101UL );
   fd_repair_shred_insert( e.repair, (fd_shred_t const *)shred_buf, &mr104_1, 0, 0, now );
   fd_repair_sched_discover( e.sched, e.repair, e.strat, NULL, now, 8UL );
   FD_TEST( fd_repair_sched_verify( e.sched, e.repair ) == 0 );
 
-  /* Invalidate slot 104 -> lazy cancel on fire_due clears all flags cleanly. */
+  /* Invalidation cancels timers when they next fire. */
   fd_repair_slot_invalidated( e.repair, 104UL, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_MERKLE_ROOT_MISMATCH, now );
   FD_TEST( fd_repair_sched_verify( e.sched, e.repair ) == 0 );
   now += FD_REPAIR_STRAT_EAGER_MAX_NS + 1000L;
@@ -1227,7 +1206,7 @@ test_timer_flag_bijection_across_cancel_upgrade_and_eviction( void ) {
   drain_signs_and_events( &e );
   FD_TEST( fd_repair_sched_verify( e.sched, e.repair ) == 0 );
 
-  /* Advance root past all blocks -> stale blk_gen timers cancel cleanly. */
+  /* Advancing the root invalidates the remaining timers. */
   fd_mr32_t root110 = hash_to_mr32( &rbid );
   fd_repair_root_advanced( e.repair, 110UL, &root110 );
   FD_TEST( fd_repair_sched_verify( e.sched, e.repair ) == 0 );
@@ -1239,7 +1218,49 @@ test_timer_flag_bijection_across_cancel_upgrade_and_eviction( void ) {
   env_fini( &e );
 }
 
-/* 9. 1-struct bitmasked pending_t, By-ID eqvoc & ORPHAN matching *****/
+static void
+test_fully_buffered_orphan( void ) {
+  FD_LOG_NOTICE(( "test_fully_buffered_orphan" ));
+
+  test_env_t e;
+  env_init( &e, 32UL, 128UL, 8UL, 16UL, 32UL, 64UL, 2UL, 64UL );
+  add_staked_peers( &e, 1U, 2U, 9400U );
+
+  /* Slot 105 is complete, but its parent at slot 104 is missing. */
+  long  now = 30000000000L;
+  uchar shred_buf[ 1200 ];
+  uchar flags = (uchar)(FD_SHRED_DATA_FLAG_DATA_COMPLETE | FD_SHRED_DATA_FLAG_SLOT_COMPLETE);
+  make_data_shred( shred_buf, 105UL, 31U, 0U, 1U, flags, NULL, 0UL, NULL, 0UL );
+  fd_fec_complete_t cmpl = {0};
+  cmpl.merkle_root                               = make_hash( 0x55U );
+  cmpl.last_shred_hdr                            = *(fd_shred_t const *)shred_buf;
+  cmpl.turbine_shred_cnt                         = 32UL;
+  cmpl.data_shred_rcvd                           = UINT_MAX;
+  cmpl.is_block_header                           = 1U;
+  cmpl.block_marker.block_header.parent_slot     = 104UL;
+  cmpl.block_marker.block_header.parent_block_id = make_hash( 0x54U );
+  FD_TEST( fd_repair_fec_complete( e.repair, &cmpl, 0, 0, now ) );
+  fd_repair_blk_t const * blk = fd_repair_blk_query_eager( e.repair, 105UL );
+  FD_TEST( blk && blk->cmpl_fec_cnt == 1U && blk->buff_fec_cnt == 1U );
+
+  fd_repair_sched_discover( e.sched, e.repair, e.strat, NULL, now, 8UL );
+  FD_TEST( blk->orphan_req );
+  now += FD_REPAIR_STRAT_EAGER_MAX_NS;
+  fd_repair_sched_fire_due( e.sched, e.repair, e.strat, NULL, &e.rnonce_ss, e.rng, now, 8UL );
+  drain_signs_and_events( &e );
+
+  /* The missing parent can have requests of its own. */
+  FD_TEST( e.tx_cnt <= MAX_CAPTURED_REQS );
+  ulong orphan_cnt = 0UL;
+  for( ulong i=0UL; i<e.tx_cnt; i++ ) {
+    if( e.txs[ i ].slot != 105UL ) continue;
+    FD_TEST( e.txs[ i ].tag == FD_REPAIR_SERDE_TAG_ORPHAN );
+    orphan_cnt++;
+  }
+  FD_TEST( orphan_cnt == 1UL && blk->orphan_req );
+  FD_TEST( fd_repair_sched_verify( e.sched, e.repair ) == 0 );
+  env_fini( &e );
+}
 
 static void
 test_bitmasked_pending_equivocation_and_orphan_matching( void ) {
@@ -1276,11 +1297,11 @@ test_bitmasked_pending_equivocation_and_orphan_matching( void ) {
   drain_signs_and_events( &e );
   FD_TEST( e.tx_cnt == 32UL );
 
-  /* 32-shred burst occupies ONE pending_t and increments peer->out_cnt by 1! */
+  /* A 32-shred burst counts as one outstanding request. */
   FD_TEST( fd_repair_sched_request_in_flight( e.sched ) == 1UL );
   FD_TEST( p0->out_cnt == 1U );
 
-  /* Equivocating shred (valid rnonce, wrong expected_root20) MUST be rejected as EQVOC_IDX! */
+  /* A matching nonce with the wrong Merkle root indicates equivocation. */
   uint rnonce0 = e.txs[ 0 ].nonce;
   FD_TEST( fd_repair_sched_on_shred_res( e.sched, e.repair, e.strat, &e.rnonce_ss,
                                          101UL, 0U, rnonce0, evil_root20, now + 500000L ) ==
@@ -1288,7 +1309,8 @@ test_bitmasked_pending_equivocation_and_orphan_matching( void ) {
   FD_TEST( p0->out_cnt == 1U );
   FD_TEST( fd_repair_sched_request_in_flight( e.sched ) == 1UL );
 
-  /* Matching shred 0 settles RTT & out_cnt ONCE, shreds 1..30 clear bits, shred 31 frees pending_t! */
+  /* The first reply settles RTT and peer load.  The last frees the
+     entry. */
   for( uint b=0U; b<32U; b++ ) {
     int mres = fd_repair_sched_on_shred_res( e.sched, e.repair, e.strat, &e.rnonce_ss,
                                              101UL, b, e.txs[ b ].nonce, roots1[ 0 ], now + 1000000L );
@@ -1297,7 +1319,7 @@ test_bitmasked_pending_equivocation_and_orphan_matching( void ) {
     FD_TEST( histf_sample_cnt( &fd_repair_sched_metrics( e.sched )->response_latency_nanos ) == 1UL );
     FD_TEST( fd_repair_sched_request_in_flight( e.sched ) == (b < 31U ? 1UL : 0UL) );
   }
-  /* Replaying shred 5 after bit cleared -> UNMATCHED_IDX. */
+  /* A second reply for a cleared bit no longer matches. */
   FD_TEST( fd_repair_sched_on_shred_res( e.sched, e.repair, e.strat, &e.rnonce_ss,
                                          101UL, 5U, e.txs[ 5 ].nonce, roots1[ 0 ], now + 1000000L ) ==
            FD_METRICS_ENUM_SHRED_RESPONSE_MATCH_RESULT_V_UNMATCHED_IDX );
@@ -1305,7 +1327,7 @@ test_bitmasked_pending_equivocation_and_orphan_matching( void ) {
   FD_TEST( e.event_cnt == 32UL );
   clear_captures( &e );
 
-  /* Cross-128-slot ORPHAN matching via catchup probe: Orphan(260) matches ancestor at 150 (diff 110 <= 128), rejects 131 (diff 129). */
+  /* An orphan probe matches ancestors up to 128 slots back. */
   FD_TEST( fd_repair_sched_send_catchup_probe( e.sched, e.strat, &e.rnonce_ss,
                                                FD_REPAIR_TIMER_ORPHAN, 260UL, 0U, now ) == 1 );
   drain_signs_and_events( &e );
@@ -1321,7 +1343,7 @@ test_bitmasked_pending_equivocation_and_orphan_matching( void ) {
            FD_METRICS_ENUM_SHRED_RESPONSE_MATCH_RESULT_V_SLOT_INDEX_IDX );
   FD_TEST( fd_repair_sched_request_in_flight( e.sched ) == 0UL );
 
-  /* HIGHEST_WINDOW_INDEX shred_idx clamp when rcvd_fec_cnt == fec_blk_max (4 * 32 - 1 == 127). */
+  /* Clamp the highest shred index to the last shred in the block. */
   uchar     shred_buf[ 1200 ];
   fd_mr32_t mr_hi = hash_to_mr32( &(fd_hash_t){{ 0x7F }} );
   make_data_shred( shred_buf, 200UL, 127U, 96U, 50U, 0U, NULL, 0UL, NULL, 0UL );
@@ -1345,8 +1367,6 @@ test_bitmasked_pending_equivocation_and_orphan_matching( void ) {
 
   env_fini( &e );
 }
-
-/* 10. Multi-homed valid proof accept vs off-path spoof non-ban *******/
 
 static void
 test_multihomed_valid_proof_vs_off_path_spoof_non_ban( void ) {
@@ -1374,7 +1394,7 @@ test_multihomed_valid_proof_vs_off_path_spoof_non_ban( void ) {
   uint p_nonce = e.txs[ 0 ].nonce;
   clear_captures( &e );
 
-  /* 1. Off-path attacker spoofs bad ParentAndFecSetCount proof with real nonce -> peer NOT banned, pending stays live! */
+  /* An invalid proof from another address leaves the request pending. */
   uchar bad_proof[ 20 ] = { 0xFF };
   uint  spoof_ip        = FD_IP4_ADDR( 203, 0, 113, 250 );
   fd_repair_rx_msg_t spoof_parent_rx = make_parent_fec_rx( spoof_ip, p0->port_net,
@@ -1388,7 +1408,7 @@ test_multihomed_valid_proof_vs_off_path_spoof_non_ban( void ) {
   FD_TEST( p0->ban_ts == 0L && p0->out_cnt == 1U );
   FD_TEST( fd_repair_sched_request_in_flight( e.sched ) == 1UL );
 
-  /* 2. Multi-homed peer replies from alternate IP with VALID proof -> ACCEPTED! */
+  /* Accept a valid proof from a different address. */
   uint multihome_ip = FD_IP4_ADDR( 198, 51, 100, 42 );
   fd_repair_rx_msg_t valid_parent_rx = make_parent_fec_rx( multihome_ip, p0->port_net,
                                                            1U, 100UL, &rbid, pproof, ppsz, p_nonce );
@@ -1399,7 +1419,6 @@ test_multihomed_valid_proof_vs_off_path_spoof_non_ban( void ) {
   drain_signs_and_events( &e );
   clear_captures( &e );
 
-  /* 3. Exact (peer_ip4, peer_port_net) sends BAD FecSetRoot proof -> peer IS banned for 10s (BAN_BAD_PROOF)! */
   now += 5000000L;
   fd_repair_sched_discover( e.sched, e.repair, e.strat, NULL, now, 8UL );
   fd_repair_sched_fire_due( e.sched, e.repair, e.strat, NULL, &e.rnonce_ss, e.rng, now, 8UL );
@@ -1407,14 +1426,14 @@ test_multihomed_valid_proof_vs_off_path_spoof_non_ban( void ) {
   uint r_nonce = e.txs[ 0 ].nonce;
   clear_captures( &e );
 
-  /* Off-path wrong port first -> ignored without ban. */
+  /* The port also has to match for the peer to be banned. */
   fd_repair_rx_msg_t spoof_root_rx = make_fec_root_rx( p0->ip4, (ushort)(p0->port_net ^ 0x0100U),
                                                        roots1[ 0 ], bad_proof, 20UL, r_nonce );
   FD_TEST( fd_repair_sched_on_fec_root_res( e.sched, e.repair, e.strat,
                                             &spoof_root_rx, now + 1000L, now + 1000L ) == FD_REPAIR_SCHED_META_FAILED );
   FD_TEST( p0->ban_ts == 0L && p0->out_cnt == 1U );
 
-  /* Exact peer IP & port -> BAN_BAD_PROOF! */
+  /* A bad proof from the queried peer triggers a ban. */
   fd_repair_rx_msg_t bad_root_rx = make_fec_root_rx( p0->ip4, p0->port_net,
                                                      roots1[ 0 ], bad_proof, 20UL, r_nonce );
   FD_TEST( fd_repair_sched_on_fec_root_res( e.sched, e.repair, e.strat,
@@ -1429,13 +1448,10 @@ test_multihomed_valid_proof_vs_off_path_spoof_non_ban( void ) {
   env_fini( &e );
 }
 
-/* 11. Deferrals, escape, streak/by-id bans, expiry & pool eviction ***/
-
 static void
 test_deferrals_escape_bans_expiry_and_pool_eviction( void ) {
   FD_LOG_NOTICE(( "test_deferrals_escape_bans_expiry_and_pool_eviction" ));
 
-  /* Part A: ALL_RECEIVED deferral, stuck progress -> PICK_ESCAPE -> reset, and BAN_BY_ID (4 expiries). */
   test_env_t e;
   env_init( &e, 32UL, 64UL, 8UL, 16UL, 16UL, 64UL, 2UL, 64UL );
   fd_repair_strat_peer_t * p0 = add_staked_peers( &e, 1U, 2U, 9700U );
@@ -1464,12 +1480,12 @@ test_deferrals_escape_bans_expiry_and_pool_eviction( void ) {
   FD_TEST( fec0 != NULL );
   fd_repair_sched_discover( e.sched, e.repair, e.strat, NULL, now, 8UL );
 
-  /* ALL_RECEIVED deferral when data_rcvd == 0xFFFFFFFFU while !fec_complete. */
+  /* All data shreds arrived but the FEC set is still incomplete. */
   fec0->data_rcvd = UINT_MAX;
   FD_TEST( fd_repair_sched_fire_due( e.sched, e.repair, e.strat, NULL, &e.rnonce_ss, e.rng, now, 8UL ) == 0UL );
   FD_TEST( fd_repair_sched_metrics( e.sched )->timeout_deferred[ FD_METRICS_ENUM_TIMEOUT_DEFER_REASON_V_ALL_RECEIVED_IDX ] == 1UL );
 
-  /* Clear data_rcvd -> fire attempt 0, then 3 stuck retries -> PICK_ESCAPE! */
+  /* Three retries without progress trigger an escape pick. */
   fec0->data_rcvd = 0U;
   for( uint att=0U; att<=FD_REPAIR_SCHED_ESCAPE_THRESHOLD; att++ ) {
     now += FD_REPAIR_STRAT_HEDGE_MAX_NS + 1000L;
@@ -1480,7 +1496,7 @@ test_deferrals_escape_bans_expiry_and_pool_eviction( void ) {
   FD_TEST( fd_repair_sched_metrics( e.sched )->request_stuck_escaped == 1UL );
   FD_TEST( fd_repair_sched_metrics( e.sched )->request_late_retried >= 1UL );
 
-  /* Ban p1 temporarily and let 4 By-ID bursts to p0 expire -> BAN_BY_ID! */
+  /* Four expired block-ID bursts ban the remaining peer. */
   now += FD_REPAIR_SCHED_PENDING_TTL_NS + 1000L;
   (void)fd_repair_sched_expire_pending( e.sched, e.repair, e.strat, now, 64UL );
   drain_signs_and_events( &e );
@@ -1503,7 +1519,7 @@ test_deferrals_escape_bans_expiry_and_pool_eviction( void ) {
   FD_TEST( p0->ban_ts > now );
   env_fini( &e );
 
-  /* Part B: Tiny pend_max = 2 self-eviction & out_cnt conservation. */
+  /* Use a pending pool with room for two requests. */
   test_env_t e2;
   env_init( &e2, 32UL, 64UL, 8UL, 16UL, 16UL, 2UL, 2UL, 64UL );
   fd_repair_strat_peer_t * q0 = add_staked_peers( &e2, 1U, 1U, 9750U );
@@ -1514,7 +1530,7 @@ test_deferrals_escape_bans_expiry_and_pool_eviction( void ) {
                                                  FD_REPAIR_TIMER_ORPHAN, 150UL + i, 0U, t2 + (long)i * 1000L ) == 1 );
     drain_signs_and_events( &e2 );
   }
-  /* Only 2 remain in flight; 2 evicted with OUTCOME_EVICTED, BAN_NONE, and q0->out_cnt == 2! */
+  /* Eviction releases peer load without banning the peer. */
   FD_TEST( fd_repair_sched_request_in_flight( e2.sched ) == 2UL );
   FD_TEST( q0->out_cnt == 2U );
   FD_TEST( q0->ban_ts == 0L );
@@ -1524,8 +1540,6 @@ test_deferrals_escape_bans_expiry_and_pool_eviction( void ) {
   env_fini( &e2 );
 }
 
-/* 12. Epoch slot_remap forwarding ************************************/
-
 static void
 test_epoch_advanced_slot_remap( void ) {
   FD_LOG_NOTICE(( "test_epoch_advanced_slot_remap" ));
@@ -1533,7 +1547,6 @@ test_epoch_advanced_slot_remap( void ) {
   test_env_t e;
   env_init( &e, 32UL, 64UL, 8UL, 16UL, 16UL, 32UL, 2UL, 64UL );
 
-  /* Epoch 1: P_A (tag 1, stake 200 -> slot 0), P_B (tag 2, stake 100 -> slot 1). */
   fd_pubkey_t pk_a = make_pubkey( 1U );
   fd_pubkey_t pk_b = make_pubkey( 2U );
   fd_pubkey_t pk_c = make_pubkey( 3U );
@@ -1548,7 +1561,7 @@ test_epoch_advanced_slot_remap( void ) {
   FD_TEST( fd_repair_strat_peer_slot( e.strat, pa ) == 0UL );
   FD_TEST( fd_repair_strat_peer_slot( e.strat, pb ) == 1UL );
 
-  /* Ban P_B temporarily so attempt 0 deterministically picks P_A (slot 0 -> t.last_peer == 0). */
+  /* Force the first request to peer A in slot 0. */
   long now = 80000000000L;
   pb->ban_ts = now + 1000000L;
 
@@ -1557,12 +1570,11 @@ test_epoch_advanced_slot_remap( void ) {
   fd_repair_sched_discover( e.sched, e.repair, e.strat, NULL, now, 8UL );
   FD_TEST( fd_repair_sched_fire_due( e.sched, e.repair, e.strat, NULL, &e.rnonce_ss, e.rng, now, 8UL ) == 1UL );
   drain_signs_and_events( &e );
-  FD_TEST( e.txs[ 0 ].dst_ip4 == make_ip4( 1U ) ); /* picked P_A (slot 0) */
+  FD_TEST( e.txs[ 0 ].dst_ip4 == make_ip4( 1U ) );
   clear_captures( &e );
 
-  /* Epoch 2: P_C (stake 500 -> slot 0, inactive ip4=0), P_B (stake 300 -> slot 1), P_A (stake 100 -> slot 2)!
-     Without slot_remap, t.last_peer == 0 would fail to avoid P_A (now at slot 2).
-     With on_epoch_advanced, t.last_peer remaps 0 -> 2, so retry MUST avoid P_A and pick P_B! */
+  /* Peer A moves from slot 0 to slot 2.  The retry should still avoid
+     A. */
   fd_stake_weight_t sw2[ 3 ] = {
     { .key = pk_c, .stake = 5000000UL },
     { .key = pk_b, .stake = 3000000UL },
@@ -1580,21 +1592,18 @@ test_epoch_advanced_slot_remap( void ) {
   now += FD_REPAIR_STRAT_HEDGE_MAX_NS + 1000L;
   FD_TEST( fd_repair_sched_fire_due( e.sched, e.repair, e.strat, NULL, &e.rnonce_ss, e.rng, now, 8UL ) == 1UL );
   drain_signs_and_events( &e );
-  FD_TEST( e.txs[ 0 ].dst_ip4 == make_ip4( 2U ) ); /* avoided remapped P_A (slot 2), picked P_B! */
+  FD_TEST( e.txs[ 0 ].dst_ip4 == make_ip4( 2U ) );
   FD_TEST( fd_repair_sched_verify( e.sched, e.repair ) == 0 );
 
   env_fini( &e );
 }
-
-/* 13. 2,500-step randomized stress harness & exact invariants ********/
 
 static void
 test_randomized_2500_steps_invariants( void ) {
   FD_LOG_NOTICE(( "test_randomized_2500_steps_invariants" ));
 
   test_env_t e;
-  /* Tight capacities (timer_per_role=8, pend_max=16, 3 sign tiles * depth 16 = 48)
-     so overflows, evictions, role upgrades, keyswitches, and remaps all collide! */
+  /* Small pools exercise queue limits and eviction during rotation. */
   env_init( &e, 32UL, 128UL, 8UL, 32UL, 8UL, 16UL, 3UL, 16UL );
   add_staked_peers( &e, 1U, 6U, 9900U );
 
@@ -1736,7 +1745,7 @@ test_randomized_2500_steps_invariants( void ) {
     }
 
     case 11U:
-    case 12U: { /* Pop sign dispatches and complete out-of-order! */
+    case 12U: { /* Complete signatures out of order. */
       fd_repair_sign_dispatch_t d;
       while( held_cnt < 48UL && fd_repair_sched_pop_sign( e.sched, &d ) ) {
         held_disps[ held_cnt++ ] = d;
@@ -1820,7 +1829,6 @@ test_randomized_2500_steps_invariants( void ) {
     }
     }
 
-    /* Global structural, credit, min-heap, and 1-to-1 timer/flag invariants MUST hold at EVERY step! */
     int vrc = fd_repair_sched_verify( e.sched, e.repair );
     if( FD_UNLIKELY( vrc != 0 ) ) {
       FD_LOG_ERR(( "fd_repair_sched_verify failed at step=%lu rc=%d", step, vrc ));
@@ -1835,7 +1843,7 @@ test_randomized_2500_steps_invariants( void ) {
     FD_TEST( out_sum <= fd_repair_sched_request_in_flight( e.sched ) );
   }
 
-  /* Drain all remaining sign dispatches and expire all remaining pending entries -> out_sum == 0! */
+  /* Drain the remaining requests and check peer load. */
   fd_repair_sign_dispatch_t d;
   while( held_cnt < 48UL && fd_repair_sched_pop_sign( e.sched, &d ) ) {
     held_disps[ held_cnt++ ] = d;
@@ -1864,8 +1872,6 @@ test_randomized_2500_steps_invariants( void ) {
   env_fini( &e );
 }
 
-/* 14. Turbine deferral, streak ban, superseded/preroot & gen wrap ***/
-
 static void
 test_turbine_deferral_streak_ban_superseded_and_gen_wrap( void ) {
   FD_LOG_NOTICE(( "test_turbine_deferral_streak_ban_superseded_and_gen_wrap" ));
@@ -1878,9 +1884,8 @@ test_turbine_deferral_streak_ban_superseded_and_gen_wrap( void ) {
   fd_hash_t rbid = {{ 0x01 }};
   uchar     shred_buf[ 1200 ];
 
-  /* Seed Turbine slot 105 at now, discover at now (due = now + eager_ns),
-     then insert a new shred in FEC 1 at now + 200ms (range grows -> eager_ts = now + 200ms)
-     so firing at now + 250ms triggers TURBINE_ACTIVE deferral on HIGHEST_WINDOW_INDEX! */
+  /* A second FEC set extends the grace period for the highest-index
+     request. */
   fd_mr32_t mr0 = hash_to_mr32( &(fd_hash_t){{ 0x80 }} );
   fd_mr32_t mr1 = hash_to_mr32( &(fd_hash_t){{ 0x81 }} );
   make_data_shred( shred_buf, 105UL, 0U, 0U, 5U, 0U, &rbid, 100UL, NULL, 0UL );
@@ -1895,7 +1900,7 @@ test_turbine_deferral_streak_ban_superseded_and_gen_wrap( void ) {
   drain_signs_and_events( &e );
   FD_TEST( fd_repair_sched_metrics( e.sched )->timeout_deferred[ FD_METRICS_ENUM_TIMEOUT_DEFER_REASON_V_TURBINE_ACTIVE_IDX ] >= 1UL );
 
-  /* Partial answer (1 of 31 missing shreds) on WINDOW_INDEX burst: remaining 30 bits expire WITHOUT banning! */
+  /* One answer prevents a ban when the rest of the burst expires. */
   uint wi_nonce1 = 0U;
   int  found_wi  = 0;
   for( ulong i=0UL; i<e.tx_cnt; i++ ) {
@@ -1911,13 +1916,13 @@ test_turbine_deferral_streak_ban_superseded_and_gen_wrap( void ) {
            FD_METRICS_ENUM_SHRED_RESPONSE_MATCH_RESULT_V_SLOT_INDEX_IDX );
   clear_captures( &e );
 
-  /* Now advance past eager_ts + eager_ns so deferred HIGHEST_WINDOW_INDEX fires! */
+  /* The deferred highest-index request is now due. */
   now += 250000000L;
   (void)fd_repair_sched_fire_due( e.sched, e.repair, e.strat, NULL, &e.rnonce_ss, e.rng, now, 8UL );
   drain_signs_and_events( &e );
   clear_captures( &e );
 
-  /* Complete slot 105's slot_complete shred so pending HIGHEST_WINDOW_INDEX expires as SUPERSEDED! */
+  /* Learning the final shred supersedes the highest-index request. */
   make_data_shred( shred_buf, 105UL, 63U, 32U, 5U,
                    (uchar)(FD_SHRED_DATA_FLAG_DATA_COMPLETE | FD_SHRED_DATA_FLAG_SLOT_COMPLETE),
                    NULL, 0UL, NULL, 0UL );
@@ -1938,7 +1943,7 @@ test_turbine_deferral_streak_ban_superseded_and_gen_wrap( void ) {
   FD_TEST( p0->ban_ts == 0L );
   clear_captures( &e );
 
-  /* Pre-root expiry -> UNANSWERABLE (no ban). */
+  /* Requests below the root expire without a ban. */
   FD_TEST( fd_repair_sched_send_catchup_probe( e.sched, e.strat, &e.rnonce_ss,
                                                FD_REPAIR_TIMER_ORPHAN, 108UL, 0U, now ) == 1 );
   drain_signs_and_events( &e );
@@ -1952,7 +1957,7 @@ test_turbine_deferral_streak_ban_superseded_and_gen_wrap( void ) {
   FD_TEST( p0->ban_ts == 0L );
   clear_captures( &e );
 
-  /* 32 unanswered WINDOW_INDEX bursts -> BAN_STREAK! */
+  /* A streak of 32 unanswered bursts triggers a ban. */
   p0->expired_cnt      = 0U;
   p0->byid_expired_cnt = 0U;
   fd_mr32_t mr120 = hash_to_mr32( &(fd_hash_t){{ 0x88 }} );
@@ -1969,7 +1974,7 @@ test_turbine_deferral_streak_ban_superseded_and_gen_wrap( void ) {
     FD_TEST( fd_repair_sched_fire_due( e.sched, e.repair, e.strat, NULL, &e.rnonce_ss, e.rng, now, 8UL ) == 31UL );
     drain_signs_and_events( &e );
     clear_captures( &e );
-    /* Expire each burst before INFLIGHT_MAX (8) saturates p0! */
+    /* Expire each burst before the peer reaches its limit. */
     now += FD_REPAIR_SCHED_PENDING_TTL_NS + 1000L;
     FD_TEST( fd_repair_sched_expire_pending( e.sched, e.repair, e.strat, now, 8UL ) == 1UL );
     drain_signs_and_events( &e );
@@ -1994,7 +1999,9 @@ test_turbine_deferral_streak_ban_superseded_and_gen_wrap( void ) {
   for( ulong c=0UL; c<33000UL; c++ ) {
     fd_repair_sign_dispatch_t d;
     fd_repair_sign_tx_t       tx;
+    FD_TEST( fd_repair_sched_has_sign_reserve( s1 ) );
     FD_TEST( fd_repair_sched_submit_pong( s1, &tok, 0U, TEST_DST_IP4, fd_ushort_bswap( 8900U ), 1000L, &d ) == FD_REPAIR_SIGN_OK );
+    FD_TEST( !fd_repair_sched_has_sign_reserve( s1 ) );
     FD_TEST( (d.req_id >> 16) != 0U );
     FD_TEST( fd_repair_sched_complete_sign( s1, 0UL, d.frag_sig, z, 64UL, pkt, sizeof(pkt), &tx ) == FD_REPAIR_SIGN_OK );
   }
@@ -2003,8 +2010,6 @@ test_turbine_deferral_streak_ban_superseded_and_gen_wrap( void ) {
 
   env_fini( &e );
 }
-
-/* 15. H3 + D3: Catchup 0ms grace, no TURBINE_ACTIVE defer & no leader hint */
 
 static fd_multi_epoch_leaders_t *
 create_single_leader_mleaders( void **             out_mem,
@@ -2054,15 +2059,14 @@ measure_peer_rtt( fd_repair_strat_t * strat,
 }
 
 static void
-test_h3_catchup_zero_ms_grace_no_defer_and_no_leader_hint( void ) {
-  FD_LOG_NOTICE(( "test_h3_catchup_zero_ms_grace_no_defer_and_no_leader_hint" ));
+test_catchup_skips_grace_and_leader_hint( void ) {
+  FD_LOG_NOTICE(( "test_catchup_skips_grace_and_leader_hint" ));
 
   test_env_t e;
   env_init( &e, 64UL, 128UL, 8UL, 16UL, 32UL, 64UL, 2UL, 64UL );
   add_staked_peers( &e, 1U, 3U, 9960U );
 
-  /* P0 is fast (bucket 0 -> normal PICK_FIRST winner); P1 & P2 are slow (bucket 4).
-     P2 is configured as slot leader for [100, 300) so any leader-first attempt would hit P2. */
+  /* The leader is slower than the peer a normal pick would choose. */
   fd_pubkey_t              pk0 = make_pubkey( 1U );
   fd_pubkey_t              pk1 = make_pubkey( 2U );
   fd_pubkey_t              pk2 = make_pubkey( 3U );
@@ -2077,20 +2081,19 @@ test_h3_catchup_zero_ms_grace_no_defer_and_no_leader_hint( void ) {
   fd_multi_epoch_leaders_t * ml = create_single_leader_mleaders( &ml_mem, &pk2, 0UL, 100UL, 200UL );
 
   long const now = 100000000000L;
-  /* fd_repair_slot_catchup creates [max(root+1, catchup_slot), slot) -> slot 101 only. */
+  /* Only slot 101 is below the catchup target. */
   fd_repair_slot_catchup( e.repair, 102UL );
   fd_repair_blk_t * blk = fd_repair_blk_query_eager( e.repair, 101UL );
   FD_TEST( blk != NULL );
   FD_TEST( blk->is_catchup == 1U );
   FD_TEST( blk->eager_ts == 0L );
 
-  /* H3: discover enqueues catchup timers at due_ns == now (0ms Turbine grace). */
+  /* Catchup timers are due immediately. */
   FD_TEST( fd_repair_sched_discover( e.sched, e.repair, e.strat, ml, now, 8UL ) == 1UL );
   FD_TEST( fd_repair_sched_next_deadline( e.sched ) == now );
   FD_TEST( fd_repair_sched_verify( e.sched, e.repair ) == 0 );
 
-  /* Even when a repair shred arrives and sets fec->first_ts = now, is_catchup stays 1
-     (B1), so fire_due MUST NOT defer as TURBINE_ACTIVE and MUST NOT route to slow leader P2! */
+  /* A repair shred updates first_ts without ending catchup. */
   uchar     shred_buf[ 1200 ];
   fd_mr32_t mr0 = hash_to_mr32( &(fd_hash_t){{ 0x51 }} );
   make_data_shred( shred_buf, 101UL, 1U, 0U, 1U, 0U, NULL, 0UL, NULL, 0UL );
@@ -2101,14 +2104,14 @@ test_h3_catchup_zero_ms_grace_no_defer_and_no_leader_hint( void ) {
   drain_signs_and_events( &e );
   FD_TEST( fd_repair_sched_metrics( e.sched )->timeout_deferred[ FD_METRICS_ENUM_TIMEOUT_DEFER_REASON_V_TURBINE_ACTIVE_IDX ] == 0UL );
   FD_TEST( e.tx_cnt > 0UL );
-  /* All catchup requests must go to fast P0 (normal PICK_FIRST), NOT slow leader P2! */
+  /* Catchup uses the fastest peer rather than the leader. */
   for( ulong i=0UL; i<e.tx_cnt; i++ ) {
     FD_TEST( e.txs[ i ].dst_ip4 == p0->ip4 );
   }
   FD_TEST( fd_repair_sched_verify( e.sched, e.repair ) == 0 );
   clear_captures( &e );
 
-  /* Also verify positional block with is_catchup == 0 and eager_ts == 0L gets 0ms grace. */
+  /* An unset eager timestamp also skips the grace period. */
   fd_repair_slot_invalidated( e.repair, 101UL, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_MERKLE_ROOT_MISMATCH, now );
   fd_repair_slot_catchup( e.repair, 103UL );
   fd_repair_blk_t * blk102 = fd_repair_blk_query_eager( e.repair, 102UL );
@@ -2126,17 +2129,15 @@ test_h3_catchup_zero_ms_grace_no_defer_and_no_leader_hint( void ) {
   env_fini( &e );
 }
 
-/* 16. D2: Leader-first on recent positional EAGER loss, fallback & hedge */
-
 static void
-test_d2_leader_first_recent_loss_fallback_and_hedge( void ) {
-  FD_LOG_NOTICE(( "test_d2_leader_first_recent_loss_fallback_and_hedge" ));
+test_leader_hint_fallback_and_hedge( void ) {
+  FD_LOG_NOTICE(( "test_leader_hint_fallback_and_hedge" ));
 
   test_env_t e;
   env_init( &e, 64UL, 128UL, 8UL, 16UL, 32UL, 64UL, 2UL, 64UL );
   add_staked_peers( &e, 1U, 3U, 9970U );
 
-  /* P0 (10ms) and P1 (15ms) are in bucket 0; P2 (300ms) is in bucket 4 and is slot leader. */
+  /* The leader is slower than the two other peers. */
   fd_pubkey_t              pk0 = make_pubkey( 1U );
   fd_pubkey_t              pk1 = make_pubkey( 2U );
   fd_pubkey_t              pk2 = make_pubkey( 3U );
@@ -2155,7 +2156,7 @@ test_d2_leader_first_recent_loss_fallback_and_hedge( void ) {
   fd_hash_t rbid = {{ 0x01 }};
   uchar     shred_buf[ 1200 ];
 
-  /* Case A: Recent Turbine block (slot 105, parent = root 100, slot_complete so only WINDOW_INDEX timer). */
+  /* The final shred leaves only a window request pending. */
   fd_mr32_t mr105 = hash_to_mr32( &(fd_hash_t){{ 0xA5 }} );
   make_data_shred( shred_buf, 105UL, 0U, 0U, 5U,
                    (uchar)(FD_SHRED_DATA_FLAG_DATA_COMPLETE | FD_SHRED_DATA_FLAG_SLOT_COMPLETE),
@@ -2168,10 +2169,9 @@ test_d2_leader_first_recent_loss_fallback_and_hedge( void ) {
   long eager_ns = fd_repair_strat_eager_ns( e.strat, &pk2 );
   FD_TEST( fd_repair_sched_next_deadline( e.sched ) == now + eager_ns );
 
-  /* Still inside Turbine grace -> 0 emitted. */
   FD_TEST( fd_repair_sched_fire_due( e.sched, e.repair, e.strat, ml, &e.rnonce_ss, e.rng, now + eager_ns - 1L, 8UL ) == 0UL );
 
-  /* After grace passes -> attempt == 0 picks slot leader P2! */
+  /* The first request after the grace period goes to the leader. */
   now += eager_ns;
   FD_TEST( fd_repair_sched_fire_due( e.sched, e.repair, e.strat, ml, &e.rnonce_ss, e.rng, now, 1UL ) == 31UL );
   drain_signs_and_events( &e );
@@ -2180,7 +2180,7 @@ test_d2_leader_first_recent_loss_fallback_and_hedge( void ) {
   FD_TEST( p2->out_cnt == 1U );
   clear_captures( &e );
 
-  /* On attempt == 1 -> MUST hedge away from leader P2 to fast peer P0/P1! */
+  /* The hedge should avoid the leader. */
   now += FD_REPAIR_STRAT_HEDGE_MAX_NS + 1000L;
   FD_TEST( fd_repair_sched_fire_due( e.sched, e.repair, e.strat, ml, &e.rnonce_ss, e.rng, now, 1UL ) == 31UL );
   drain_signs_and_events( &e );
@@ -2189,15 +2189,12 @@ test_d2_leader_first_recent_loss_fallback_and_hedge( void ) {
   FD_TEST( e.txs[ 0 ].dst_ip4 == p0->ip4 || e.txs[ 0 ].dst_ip4 == p1->ip4 );
   clear_captures( &e );
 
-  /* Invalidate slot 105 so its timer cancels cleanly before Case B. */
   fd_repair_slot_invalidated( e.repair, 105UL, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_MERKLE_ROOT_MISMATCH, now );
   now += FD_REPAIR_STRAT_HEDGE_MAX_NS + 1000L;
   FD_TEST( fd_repair_sched_fire_due( e.sched, e.repair, e.strat, ml, &e.rnonce_ss, e.rng, now, 8UL ) == 0UL );
   FD_TEST( fd_repair_sched_verify( e.sched, e.repair ) == 0 );
 
-  /* Case B: Leader P2 under BAN_STREAK is STILL picked on attempt == 0 (leader-hint bypasses
-     streak bans so blackout spillover never starves a leader), whereas BAD_PROOF falls back
-     cleanly to PICK_FIRST (P0/P1). */
+  /* Leader hints bypass streak bans but respect bad-proof bans. */
   p2->ban_ts = now + 10000000000L;
   fd_mr32_t mr106 = hash_to_mr32( &(fd_hash_t){{ 0xA6 }} );
   make_data_shred( shred_buf, 106UL, 0U, 0U, 6U,
@@ -2235,7 +2232,7 @@ test_d2_leader_first_recent_loss_fallback_and_hedge( void ) {
   now += FD_REPAIR_STRAT_HEDGE_MAX_NS + 1000L;
   (void)fd_repair_sched_fire_due( e.sched, e.repair, e.strat, ml, &e.rnonce_ss, e.rng, now, 8UL );
 
-  /* Case C: Leader P2 at INFLIGHT_MAX -> attempt == 0 seamlessly falls back without mutating P2. */
+  /* A saturated leader falls back to a regular pick. */
   p2->out_cnt = FD_REPAIR_STRAT_INFLIGHT_MAX;
   fd_mr32_t mr107 = hash_to_mr32( &(fd_hash_t){{ 0xA7 }} );
   make_data_shred( shred_buf, 107UL, 0U, 0U, 7U,
@@ -2251,7 +2248,7 @@ test_d2_leader_first_recent_loss_fallback_and_hedge( void ) {
   clear_captures( &e );
   p2->out_cnt = 0U;
 
-  /* Case D: Self as leader -> seamlessly falls back to PICK_FIRST. */
+  /* Use a regular pick when we are the leader. */
   void * self_ml_mem = NULL;
   fd_multi_epoch_leaders_t * self_ml = create_single_leader_mleaders( &self_ml_mem, &e.self_pub, 0UL, 100UL, 200UL );
   fd_repair_slot_invalidated( e.repair, 107UL, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_MERKLE_ROOT_MISMATCH, now );
@@ -2275,18 +2272,16 @@ test_d2_leader_first_recent_loss_fallback_and_hedge( void ) {
   env_fini( &e );
 }
 
-/* 17. D4: Exact-block Votor cert hints for By-ID blocks */
-
 static void
-test_d4_by_id_cert_hints_attempts_stale_epoch_and_fallback( void ) {
-  FD_LOG_NOTICE(( "test_d4_by_id_cert_hints_attempts_stale_epoch_and_fallback" ));
+test_by_id_certificate_hints_and_fallback( void ) {
+  FD_LOG_NOTICE(( "test_by_id_certificate_hints_and_fallback" ));
 
   test_env_t e;
   env_init( &e, 64UL, 128UL, 8UL, 16UL, 32UL, 64UL, 2UL, 64UL );
   add_staked_peers( &e, 1U, 4U, 9980U );
 
-  /* P0 (10ms) and P1 (15ms) sit in bucket 0; P2 (300ms) and P3 (350ms) sit in bucket 4
-     so normal PICK_FIRST / PICK_STAKED_HEDGE always prefer P0/P1, whereas D4 hints route to P2/P3. */
+  /* The certificate hints name slower peers than a regular pick would
+     choose. */
   fd_pubkey_t              pk0 = make_pubkey( 1U );
   fd_pubkey_t              pk1 = make_pubkey( 2U );
   fd_pubkey_t              pk2 = make_pubkey( 3U );
@@ -2310,7 +2305,7 @@ test_d4_by_id_cert_hints_attempts_stale_epoch_and_fallback( void ) {
   fd_hash_t rbid = {{ 0x01 }};
   fd_mr32_t mr0  = hash_to_mr32( &rbid );
 
-  /* Case A: First 2 attempts use hints [s2, s3]; attempt 2 falls through to normal PICK_STAKED_HEDGE (P0/P1). */
+  /* Use hints for the first two attempts, then a regular staked hedge. */
   fd_mr32_t         bid101 = hash_to_mr32( &(fd_hash_t){{ 0xD1 }} );
   fd_repair_blk_t * blk101 = fd_repair_blk_notarized( e.repair, 101UL, &bid101 );
   FD_TEST( blk101 != NULL );
@@ -2320,25 +2315,25 @@ test_d4_by_id_cert_hints_attempts_stale_epoch_and_fallback( void ) {
   FD_TEST( fd_repair_sched_discover( e.sched, e.repair, e.strat, NULL, now, 8UL ) == 1UL );
   FD_TEST( fd_repair_sched_fire_due( e.sched, e.repair, e.strat, NULL, &e.rnonce_ss, e.rng, now, 1UL ) == 1UL );
   drain_signs_and_events( &e );
-  FD_TEST( e.tx_cnt == 1UL && e.txs[ 0 ].dst_ip4 == p2->ip4 ); /* attempt 0 -> hints[0] = P2 */
+  FD_TEST( e.tx_cnt == 1UL && e.txs[ 0 ].dst_ip4 == p2->ip4 );
   clear_captures( &e );
 
   now += FD_REPAIR_STRAT_HEDGE_MAX_NS + 1000L;
   FD_TEST( fd_repair_sched_fire_due( e.sched, e.repair, e.strat, NULL, &e.rnonce_ss, e.rng, now, 1UL ) == 1UL );
   drain_signs_and_events( &e );
-  FD_TEST( e.tx_cnt == 1UL && e.txs[ 0 ].dst_ip4 == p3->ip4 ); /* attempt 1 -> hints[1] = P3 */
+  FD_TEST( e.tx_cnt == 1UL && e.txs[ 0 ].dst_ip4 == p3->ip4 );
   clear_captures( &e );
 
   now += FD_REPAIR_STRAT_HEDGE_MAX_NS + 1000L;
   FD_TEST( fd_repair_sched_fire_due( e.sched, e.repair, e.strat, NULL, &e.rnonce_ss, e.rng, now, 1UL ) == 1UL );
   drain_signs_and_events( &e );
-  FD_TEST( e.tx_cnt == 1UL && (e.txs[ 0 ].dst_ip4 == p0->ip4 || e.txs[ 0 ].dst_ip4 == p1->ip4) ); /* attempt 2 -> normal */
+  FD_TEST( e.tx_cnt == 1UL && (e.txs[ 0 ].dst_ip4 == p0->ip4 || e.txs[ 0 ].dst_ip4 == p1->ip4) );
   clear_captures( &e );
   fd_repair_blk_dead( e.repair, 101UL, &bid101, UINT_MAX );
   now += FD_REPAIR_STRAT_HEDGE_MAX_NS + 1000L;
   (void)fd_repair_sched_fire_due( e.sched, e.repair, e.strat, NULL, &e.rnonce_ss, e.rng, now, 8UL );
 
-  /* Case B: FEC index spread ((attempt + fec_idx) % hint_cnt) sends FEC 0 -> P2 and FEC 1 -> P3. */
+  /* Spread FEC sets across hinted peers. */
   fd_mr32_t         bid102 = hash_to_mr32( &(fd_hash_t){{ 0xD2 }} );
   fd_repair_blk_t * blk102 = fd_repair_blk_notarized( e.repair, 102UL, &bid102 );
   FD_TEST( blk102 != NULL );
@@ -2355,7 +2350,7 @@ test_d4_by_id_cert_hints_attempts_stale_epoch_and_fallback( void ) {
   now += FD_REPAIR_STRAT_HEDGE_MAX_NS + 1000L;
   (void)fd_repair_sched_fire_due( e.sched, e.repair, e.strat, NULL, &e.rnonce_ss, e.rng, now, 8UL );
 
-  /* Case C: Hinted peer banned (P2) / at INFLIGHT_MAX (P3) -> seamless fallback on both attempts. */
+  /* Fall back when the hinted peers are banned or saturated. */
   p2->ban_ts  = now + 10000000000L;
   p3->out_cnt = FD_REPAIR_STRAT_INFLIGHT_MAX;
   fd_mr32_t         bid103 = hash_to_mr32( &(fd_hash_t){{ 0xD3 }} );
@@ -2382,7 +2377,7 @@ test_d4_by_id_cert_hints_attempts_stale_epoch_and_fallback( void ) {
   now += FD_REPAIR_STRAT_HEDGE_MAX_NS + 1000L;
   (void)fd_repair_sched_fire_due( e.sched, e.repair, e.strat, NULL, &e.rnonce_ss, e.rng, now, 8UL );
 
-  /* Case D: Single hint skips cand == last_peer on attempt 1 and hedges cleanly. */
+  /* A single hint cannot override avoidance of the last peer. */
   fd_mr32_t         bid104 = hash_to_mr32( &(fd_hash_t){{ 0xD4 }} );
   fd_repair_blk_t * blk104 = fd_repair_blk_notarized( e.repair, 104UL, &bid104 );
   FD_TEST( blk104 != NULL );
@@ -2403,7 +2398,7 @@ test_d4_by_id_cert_hints_attempts_stale_epoch_and_fallback( void ) {
   now += FD_REPAIR_STRAT_HEDGE_MAX_NS + 1000L;
   (void)fd_repair_sched_fire_due( e.sched, e.repair, e.strat, NULL, &e.rnonce_ss, e.rng, now, 8UL );
 
-  /* Case E: Stale epoch hints are ignored after epoch_advanced! */
+  /* Ignore hints from a previous epoch. */
   fd_mr32_t         bid105 = hash_to_mr32( &(fd_hash_t){{ 0xD5 }} );
   fd_repair_blk_t * blk105 = fd_repair_blk_notarized( e.repair, 105UL, &bid105 );
   FD_TEST( blk105 != NULL );
@@ -2428,14 +2423,11 @@ test_d4_by_id_cert_hints_attempts_stale_epoch_and_fallback( void ) {
   env_fini( &e );
 }
 
-/* 18. O(1) no_peer cooldown prevents heap thrash & wakes instantly ***/
-
 static void
 test_no_peer_cooldown_prevents_heap_thrash( void ) {
   FD_LOG_NOTICE(( "test_no_peer_cooldown_prevents_heap_thrash" ));
 
-  /* Part A: All-peer cooldown prevents heap thrash over 1,000 ticks and
-     resumes immediately at now+100us when on_shred_res frees a peer slot. */
+  /* A reply can end the cooldown before its deadline. */
   test_env_t e;
   env_init( &e, 1024UL, 1024UL, 8UL, 16UL, 1024UL, 1024UL, 4UL, 128UL );
   fd_repair_strat_peer_t * p0 = add_staked_peers( &e, 1U, 2U, 10100U );
@@ -2446,7 +2438,7 @@ test_no_peer_cooldown_prevents_heap_thrash( void ) {
   long const now    = 130000000000L;
   long const t_sent = now - 500000L;
 
-  /* Send one real catchup probe so we have a live pending entry to match later. */
+  /* Keep a pending probe to answer during cooldown. */
   FD_TEST( fd_repair_sched_send_catchup_probe( e.sched, e.strat, &e.rnonce_ss,
                                                FD_REPAIR_TIMER_ORPHAN, 900UL, 0U, t_sent ) == 1 );
   drain_signs_and_events( &e );
@@ -2454,12 +2446,11 @@ test_no_peer_cooldown_prevents_heap_thrash( void ) {
   uint probe_nonce = e.txs[ 0 ].nonce;
   clear_captures( &e );
 
-  /* Saturate all peers to FD_REPAIR_STRAT_INFLIGHT_MAX via strat pick_mode. */
+  /* Saturate all peers. */
   while( fd_repair_strat_pick_mode( e.strat, FD_REPAIR_STRAT_PICK_FIRST, now, ULONG_MAX, 0UL ) != NULL ) {}
   FD_TEST( p0->out_cnt == FD_REPAIR_STRAT_INFLIGHT_MAX );
   FD_TEST( p1->out_cnt == FD_REPAIR_STRAT_INFLIGHT_MAX );
 
-  /* Enqueue 500 due timers (500 notarized blocks -> 500 PARENT_AND_FEC_SET_COUNT timers). */
   for( ulong s=0UL; s<500UL; s++ ) {
     fd_hash_t h = {{ 0xA0U, (uchar)(s & 0xFFU), (uchar)(s >> 8) }};
     fd_mr32_t m = hash_to_mr32( &h );
@@ -2479,7 +2470,7 @@ test_no_peer_cooldown_prevents_heap_thrash( void ) {
   FD_TEST( fd_repair_sched_next_deadline( e.sched ) == now + FD_REPAIR_SCHED_NO_PEER_COOLDOWN_NS );
   FD_TEST( fd_repair_sched_verify( e.sched, e.repair ) == 0 );
 
-  /* Instant wakeup at now+100us (well before the 2ms cooldown!) via on_shred_res. */
+  /* The reply frees a peer 100 us into the cooldown. */
   long const wake_ns = now + 100000L;
   FD_TEST( fd_repair_sched_on_shred_res( e.sched, e.repair, e.strat, &e.rnonce_ss,
                                          900UL, 0U, probe_nonce, NULL, wake_ns ) ==
@@ -2495,8 +2486,7 @@ test_no_peer_cooldown_prevents_heap_thrash( void ) {
   clear_captures( &e );
   env_fini( &e );
 
-  /* Part B: Staked-only (attempt==1) cooldown prevents heap thrash, wakes
-     instantly on expire_pending, and !has_sign_reserve short-circuits in O(1). */
+  /* Repeat with retries that require a staked peer. */
   test_env_t e2;
   env_init( &e2, 256UL, 256UL, 8UL, 16UL, 256UL, 256UL, 2UL, 64UL );
   fd_repair_strat_peer_t * q0 = add_staked_peers( &e2, 1U, 1U, 10200U );
@@ -2506,7 +2496,7 @@ test_no_peer_cooldown_prevents_heap_thrash( void ) {
   long const t_exp  = t0 + FD_REPAIR_SCHED_PENDING_TTL_NS + 1000L;
   long const t_trig = t_exp - 100000L; /* 100us before expiry, inside 2ms cooldown */
 
-  /* Enqueue 20 notarized blocks and fire all 20 once at t0 so ALL timers are attempt==1 (staked-only). */
+  /* Fire each timer once so the next attempt requires a staked peer. */
   for( ulong s=0UL; s<20UL; s++ ) {
     fd_hash_t h = {{ 0xB0U, (uchar)s }};
     fd_mr32_t m = hash_to_mr32( &h );
@@ -2518,12 +2508,11 @@ test_no_peer_cooldown_prevents_heap_thrash( void ) {
   drain_signs_and_events( &e2 );
   clear_captures( &e2 );
 
-  /* Saturate q0 to FD_REPAIR_STRAT_INFLIGHT_MAX. */
   while( fd_repair_strat_pick_mode( e2.strat, FD_REPAIR_STRAT_PICK_FIRST, t_trig, ULONG_MAX, 0UL ) != NULL ) {}
   FD_TEST( q0->out_cnt == FD_REPAIR_STRAT_INFLIGHT_MAX );
 
-  /* At t_trig (>> t0 + HEDGE_MAX_NS), all 20 attempt==1 timers are due.
-     1,000 ticks over 50us must defer ONLY 1 staked-only timer (zero heap thrash!). */
+  /* All retries are due, but only one should be deferred during
+     cooldown. */
   for( ulong i=0UL; i<1000UL; i++ ) {
     long ts = t_trig + (long)i * 50L;
     FD_TEST( fd_repair_sched_fire_due( e2.sched, e2.repair, e2.strat, NULL,
@@ -2531,10 +2520,10 @@ test_no_peer_cooldown_prevents_heap_thrash( void ) {
   }
   FD_TEST( fd_repair_sched_metrics( e2.sched )->timeout_no_peer_deferred == 1UL );
   FD_TEST( fd_repair_sched_metrics( e2.sched )->timeout_no_staked_peer_deferred == 1UL );
-  /* Next deadline must wake on time for pending TTL expiry at t0 + PENDING_TTL_NS (not spin before it!). */
+  /* Pending expiry precedes the end of cooldown. */
   FD_TEST( fd_repair_sched_next_deadline( e2.sched ) == t0 + FD_REPAIR_SCHED_PENDING_TTL_NS );
 
-  /* Expire 1 pending entry at t_exp (100us into cooldown) -> instant wakeup! */
+  /* Expiring one request frees a staked peer. */
   FD_TEST( fd_repair_sched_expire_pending( e2.sched, e2.repair, e2.strat, t_exp, 1UL ) == 1UL );
   FD_TEST( fd_repair_sched_fire_due( e2.sched, e2.repair, e2.strat, NULL,
                                      &e2.rnonce_ss, e2.rng, t_exp, 8UL ) == 1UL );
@@ -2542,7 +2531,7 @@ test_no_peer_cooldown_prevents_heap_thrash( void ) {
   FD_TEST( e2.tx_cnt == 1UL );
   clear_captures( &e2 );
 
-  /* Verify !has_sign_reserve short-circuits in O(1) without touching heap or defer counters. */
+  /* Without signing credits, leave timers and deferral counters intact. */
   ulong def_before = fd_repair_sched_metrics( e2.sched )->timeout_no_peer_deferred;
   fd_ed25519_sig_t   z   = {0};
   fd_repair_orphan_t r10 = { 500UL };
@@ -2558,14 +2547,11 @@ test_no_peer_cooldown_prevents_heap_thrash( void ) {
   env_fini( &e2 );
 }
 
-/* 19. O(1) queue_full short-circuit in fd_repair_sched_discover ******/
-
 static void
 test_discover_skips_full_prq_in_o1( void ) {
   FD_LOG_NOTICE(( "test_discover_skips_full_prq_in_o1" ));
 
   test_env_t e;
-  /* timer_per_role = 16 so EAGER fills quickly while 50+ blocks remain in treap. */
   env_init( &e, 128UL, 256UL, 8UL, 16UL, 16UL, 64UL, 2UL, 64UL );
   add_staked_peers( &e, 1U, 2U, 10300U );
 
@@ -2573,7 +2559,7 @@ test_discover_skips_full_prq_in_o1( void ) {
   fd_hash_t rbid = {{ 0x01 }};
   uchar     shred_buf[ 1200 ];
 
-  /* Insert 60 positional EAGER blocks (each needs 2 timers -> 120 timers > cap 16). */
+  /* Each block needs two timers.  The queue holds sixteen. */
   for( ulong s=0UL; s<60UL; s++ ) {
     ulong     slot = 101UL + s;
     fd_hash_t h    = {{ 0xC0U, (uchar)s }};
@@ -2582,7 +2568,6 @@ test_discover_skips_full_prq_in_o1( void ) {
     fd_repair_shred_insert( e.repair, (fd_shred_t const *)shred_buf, &mr, 0, 0, now );
   }
 
-  /* Initial discovery fills timeout_prq[EAGER] to capacity (16) leaving >= 50 blocks waiting. */
   FD_TEST( fd_repair_sched_discover( e.sched, e.repair, e.strat, NULL, now, 64UL ) > 0UL );
   FD_TEST( fd_repair_sched_timeout_pending_role( e.sched, FD_REPAIR_ROLE_EAGER ) == 16UL );
   ulong treap_cnt_before = fd_repair_treap_ele_cnt( e.repair->treaps[ FD_REPAIR_ROLE_EAGER ] );
@@ -2590,7 +2575,7 @@ test_discover_skips_full_prq_in_o1( void ) {
   ulong paused_before = fd_repair_sched_metrics( e.sched )->timeout_queue_full_paused;
   FD_TEST( paused_before <= 1UL );
 
-  /* Call discover 1,000 times while EAGER prq is full -> O(1) skip, 0 treap churn, 0 extra pauses! */
+  /* A full queue leaves the treap and pause counter unchanged. */
   for( ulong i=0UL; i<1000UL; i++ ) {
     FD_TEST( fd_repair_sched_discover( e.sched, e.repair, e.strat, NULL, now, 64UL ) == 0UL );
   }
@@ -2598,22 +2583,21 @@ test_discover_skips_full_prq_in_o1( void ) {
   FD_TEST( fd_repair_treap_ele_cnt( e.repair->treaps[ FD_REPAIR_ROLE_EAGER ] ) == treap_cnt_before );
   FD_TEST( fd_repair_sched_verify( e.sched, e.repair ) == 0 );
 
-  /* Full EAGER must never block higher-priority NOTAR discovery! */
+  /* Notarized discovery is independent of eager capacity. */
   fd_mr32_t bid_notar = hash_to_mr32( &(fd_hash_t){{ 0xEE }} );
   FD_TEST( fd_repair_blk_notarized( e.repair, 170UL, &bid_notar ) != NULL );
   FD_TEST( fd_repair_sched_discover( e.sched, e.repair, e.strat, NULL, now, 64UL ) == 1UL );
   FD_TEST( fd_repair_sched_timeout_pending_role( e.sched, FD_REPAIR_ROLE_NOTAR ) == 1UL );
   FD_TEST( fd_repair_sched_metrics( e.sched )->timeout_queue_full_paused == paused_before );
 
-  /* Free 2 timer slots in EAGER by invalidating slot 101 and firing its 2 due timers to cancel them. */
+  /* Invalidate slot 101 to free two eager timers on the next poll. */
   fd_repair_slot_invalidated( e.repair, 101UL, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_MERKLE_ROOT_MISMATCH, now );
   now += FD_REPAIR_STRAT_EAGER_MAX_NS + 1000L;
-  /* Fire 1 NOTAR + 2 cancelled EAGER timers -> EAGER drops from 16 to 14. */
   (void)fd_repair_sched_fire_due( e.sched, e.repair, e.strat, NULL, &e.rnonce_ss, e.rng, now, 3UL );
   drain_signs_and_events( &e );
   FD_TEST( fd_repair_sched_timeout_pending_role( e.sched, FD_REPAIR_ROLE_EAGER ) == 14UL );
 
-  /* Clean resume as soon as slots free: discovers the next waiting EAGER block and refills to 16! */
+  /* Discovery can now queue the next block. */
   FD_TEST( fd_repair_sched_discover( e.sched, e.repair, e.strat, NULL, now, 64UL ) >= 1UL );
   FD_TEST( fd_repair_sched_timeout_pending_role( e.sched, FD_REPAIR_ROLE_EAGER ) == 16UL );
   FD_TEST( fd_repair_treap_ele_cnt( e.repair->treaps[ FD_REPAIR_ROLE_EAGER ] ) < treap_cnt_before );
@@ -2621,8 +2605,6 @@ test_discover_skips_full_prq_in_o1( void ) {
 
   env_fini( &e );
 }
-
-/* 20. Silent-window probe: leader-first, PICK_FIRST fallback & UNANSWERABLE expiry */
 
 static void
 test_silent_probe_leader_first_fallback_and_unanswerable_expiry( void ) {
@@ -2632,7 +2614,7 @@ test_silent_probe_leader_first_fallback_and_unanswerable_expiry( void ) {
   env_init( &e, 64UL, 128UL, 8UL, 16UL, 32UL, 64UL, 2UL, 64UL );
   add_staked_peers( &e, 1U, 3U, 9980U );
 
-  /* P0 (10ms) and P1 (15ms) are fast (bucket 0); P2 (300ms, bucket 4) is leader of [100, 300). */
+  /* Peer 2 is the slow leader for slots 100 through 299. */
   fd_pubkey_t              pk0 = make_pubkey( 1U );
   fd_pubkey_t              pk1 = make_pubkey( 2U );
   fd_pubkey_t              pk2 = make_pubkey( 3U );
@@ -2659,7 +2641,6 @@ test_silent_probe_leader_first_fallback_and_unanswerable_expiry( void ) {
   FD_TEST( fd_repair_blk_query_eager( e.repair, 105UL ) == NULL );
   FD_TEST( fd_repair_sched_request_in_flight( e.sched ) == 1UL );
 
-  /* Verify wire payload encodes HIGHEST_WINDOW_INDEX(105, 0). */
   uchar const *             payload    = e.txs[ 0 ].wire;
   ulong                     payload_sz = e.txs[ 0 ].wire_sz;
   fd_repair_highest_shred_t hreq       = {0};
@@ -2673,7 +2654,7 @@ test_silent_probe_leader_first_fallback_and_unanswerable_expiry( void ) {
   FD_TEST( hreq.shred_idx == 0UL );
   FD_TEST( fd_pubkey_eq( &hrecip, &pk2 ) );
 
-  /* Offline leader expiry: settles as UNANSWERABLE without banning or incrementing expired_cnt. */
+  /* An unanswered probe does not count against the leader. */
   clear_captures( &e );
   now += FD_REPAIR_SCHED_PENDING_TTL_NS + 1000L;
   FD_TEST( fd_repair_sched_expire_pending( e.sched, e.repair, e.strat, now, 8UL ) == 1UL );
@@ -2686,7 +2667,7 @@ test_silent_probe_leader_first_fallback_and_unanswerable_expiry( void ) {
   FD_TEST( e.events[ 0 ].ban == FD_EVENT_REPAIR_REQUEST_BAN_NONE );
   FD_TEST( fd_repair_blk_query_eager( e.repair, 105UL ) == NULL );
 
-  /* BAN_STREAK on leader MUST still be bypassed by silent probe (without clearing ban_ts). */
+  /* Probes bypass a streak ban without clearing it. */
   clear_captures( &e );
   long streak_ban_ts = now + 10000000000L;
   p2->ban_ts = streak_ban_ts;
@@ -2696,7 +2677,7 @@ test_silent_probe_leader_first_fallback_and_unanswerable_expiry( void ) {
   FD_TEST( e.txs[ 0 ].dst_ip4 == p2->ip4 );
   FD_TEST( p2->ban_ts == streak_ban_ts );
 
-  /* BAD_PROOF ban on leader MUST reject leader and fall back cleanly to PICK_FIRST (P0/P1). */
+  /* A bad-proof ban forces a regular pick. */
   clear_captures( &e );
   p2->bad_proof_ban_ts = now + 10000000000L;
   FD_TEST( fd_repair_sched_send_silent_probe( e.sched, e.strat, ml, &e.rnonce_ss, 107UL, 1U, now ) == 1 );
@@ -2709,8 +2690,6 @@ test_silent_probe_leader_first_fallback_and_unanswerable_expiry( void ) {
   destroy_mleaders( ml, ml_mem );
   env_fini( &e );
 }
-
-/* 21. Silent-probe reply: 0ms grace, no TURBINE_ACTIVE defer, leader-first & tail-chasing */
 
 static void
 test_silent_probe_reply_zero_grace_and_leader_first( void ) {
@@ -2740,7 +2719,7 @@ test_silent_probe_reply_zero_grace_and_leader_first( void ) {
   fd_hash_t rbid = {{ 0x01 }};
   uchar     shred_buf[ 1200 ];
 
-  /* Case A: Probe reply with SLOT_COMPLETE arrives via repair (is_repair=1) on unknown slot 105. */
+  /* The probe reply supplies the last shred of an unknown slot. */
   fd_mr32_t mr105 = hash_to_mr32( &(fd_hash_t){{ 0xB5 }} );
   make_data_shred( shred_buf, 105UL, 31U, 0U, 5U,
                    (uchar)(FD_SHRED_DATA_FLAG_DATA_COMPLETE | FD_SHRED_DATA_FLAG_SLOT_COMPLETE),
@@ -2753,11 +2732,10 @@ test_silent_probe_reply_zero_grace_and_leader_first( void ) {
   FD_TEST( blk105->eager_ts == 0L );
   FD_TEST( blk105->rcvd_fec_cnt == 1U );
 
-  /* Discover schedules immediately at due_ns == now (0ms grace). */
   FD_TEST( fd_repair_sched_discover( e.sched, e.repair, e.strat, ml, now, 8UL ) == 1UL );
   FD_TEST( fd_repair_sched_next_deadline( e.sched ) == now );
 
-  /* Fire at 0ms elapsed: MUST NOT defer as TURBINE_ACTIVE and MUST pick leader P2 on attempt 0! */
+  /* The first request goes to the leader without a grace period. */
   FD_TEST( fd_repair_sched_fire_due( e.sched, e.repair, e.strat, ml, &e.rnonce_ss, e.rng, now, 1UL ) == 31UL );
   drain_signs_and_events( &e );
   FD_TEST( fd_repair_sched_metrics( e.sched )->timeout_deferred[ FD_METRICS_ENUM_TIMEOUT_DEFER_REASON_V_TURBINE_ACTIVE_IDX ] == 0UL );
@@ -2765,7 +2743,7 @@ test_silent_probe_reply_zero_grace_and_leader_first( void ) {
   FD_TEST( e.txs[ 0 ].dst_ip4 == p2->ip4 );
   clear_captures( &e );
 
-  /* Attempt 1 still hedges away from leader P2 to fast peer P0/P1. */
+  /* Hedge away from the leader. */
   now += FD_REPAIR_STRAT_HEDGE_MAX_NS + 1000L;
   FD_TEST( fd_repair_sched_fire_due( e.sched, e.repair, e.strat, ml, &e.rnonce_ss, e.rng, now, 1UL ) == 31UL );
   drain_signs_and_events( &e );
@@ -2774,8 +2752,8 @@ test_silent_probe_reply_zero_grace_and_leader_first( void ) {
   FD_TEST( e.txs[ 0 ].dst_ip4 == p0->ip4 || e.txs[ 0 ].dst_ip4 == p1->ip4 );
   clear_captures( &e );
 
-  /* Case B: Probe reply for still-producing block (FEC 0 without SLOT_COMPLETE) on slot 106
-     enqueues both WINDOW_INDEX(0) and HIGHEST_WINDOW_INDEX(shred_idx=32) at 0ms grace to leader P2. */
+  /* Without a final shred, request both the missing shreds and the next
+     window from the leader. */
   fd_repair_slot_invalidated( e.repair, 105UL, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_MERKLE_ROOT_MISMATCH, now );
   now += FD_REPAIR_STRAT_HEDGE_MAX_NS + 1000L;
   (void)fd_repair_sched_fire_due( e.sched, e.repair, e.strat, ml, &e.rnonce_ss, e.rng, now, 8UL );
@@ -2828,18 +2806,19 @@ main( int     argc,
   test_per_sign_tile_credit_routing_and_pong_reserve();
   test_two_phase_keyswitch_drain_and_strat_rewarm();
   test_rx_parse_tag0_disambiguation_ip_opts_l2_pad_and_odd_align();
-  test_role_isolation_priority_and_overflow_rewind();
+  test_role_priority_and_queue_pause();
   test_zero_ms_fec_set_root_to_window_index_for_block_id();
   test_timer_flag_bijection_across_cancel_upgrade_and_eviction();
+  test_fully_buffered_orphan();
   test_bitmasked_pending_equivocation_and_orphan_matching();
   test_multihomed_valid_proof_vs_off_path_spoof_non_ban();
   test_deferrals_escape_bans_expiry_and_pool_eviction();
   test_epoch_advanced_slot_remap();
   test_randomized_2500_steps_invariants();
   test_turbine_deferral_streak_ban_superseded_and_gen_wrap();
-  test_h3_catchup_zero_ms_grace_no_defer_and_no_leader_hint();
-  test_d2_leader_first_recent_loss_fallback_and_hedge();
-  test_d4_by_id_cert_hints_attempts_stale_epoch_and_fallback();
+  test_catchup_skips_grace_and_leader_hint();
+  test_leader_hint_fallback_and_hedge();
+  test_by_id_certificate_hints_and_fallback();
   test_no_peer_cooldown_prevents_heap_thrash();
   test_discover_skips_full_prq_in_o1();
   test_silent_probe_leader_first_fallback_and_unanswerable_expiry();

@@ -1,6 +1,7 @@
 #include "fd_solfuzz_private.h"
 #include "generated/shred.pb.h"
 
+#include "../../../ballet/sha256/fd_sha256.h"
 #include "../../../ballet/shred/fd_shred.h"
 #include "../../../disco/shred/fd_fec_resolver.h"
 #include "../../../disco/metrics/fd_metrics.h"
@@ -48,6 +49,7 @@ typedef struct {
   int       data_complete;
   int       slot_complete;
   int       chained; /* in its slot's contiguous chain from FEC set 0 */
+  ulong     shred_idx; /* input shred that completed it */
   ulong     payload_sz;
   uchar *   payload;
 } fd_shred_completed_fec_t;
@@ -57,8 +59,36 @@ typedef struct {
   ulong     slot;
   uint      fec_set_idx;
   uchar     sig[ FD_SHRED_SIGNATURE_SZ ];
-  int       spilled; /* the resolver evicted the set unfinished */
+  fd_hash_t mr;
+  ulong     spill_shred_idx; /* input shred idx when resolver evicted set unfinished, or ULONG_MAX */
 } fd_shred_set_first_t;
+
+/* Per-slot validation state tracked in shred arrival order. */
+typedef struct {
+  ulong     whole_shred_idx; /* input shred idx when slot became whole, or ULONG_MAX */
+  ushort    parent_off;
+  uint      cmpl_fec_cnt;
+  uint      rcvd_fec_cnt;
+  uint      init_fec_cnt;
+  int       hdr_known;
+  int       invalidated;
+  ulong     hdr_parent_slot;
+  fd_hash_t hdr_parent_id;
+  ulong     upd_parent_slot;
+  fd_hash_t upd_parent_id;
+} fd_shred_slot_state_t;
+
+/* Per-FEC marker/root state tracked for accepted shreds before completion. */
+typedef struct {
+  ulong              slot;
+  uint               fec_idx;
+  fd_hash_t          mr;
+  ulong              spill_shred_idx;
+  ushort             parent_off;
+  int                data_complete;
+  int                is_update_parent;
+  fd_update_parent_t update_parent;
+} fd_shred_fec_seen_t;
 
 #define SORT_NAME                sort_completed_fec
 #define SORT_KEY_T               fd_shred_completed_fec_t
@@ -114,6 +144,182 @@ capture_completed_fec( fd_spad_t *                spad,
 
   /* Shreds are always chained, so the chained root is present. */
   memcpy( out->cmr.hash, (uchar const *)base_data + fd_shred_chain_off( base_data->variant ), FD_SHRED_MERKLE_ROOT_SZ );
+}
+
+static fd_shred_fec_seen_t *
+find_seen_fec( fd_shred_fec_seen_t * seen_fecs,
+               ulong                 seen_fec_cnt,
+               ulong                 slot,
+               uint                  fec_idx ) {
+  for( ulong j=0UL; j<seen_fec_cnt; j++ ) {
+    if( seen_fecs[ j ].slot==slot && seen_fecs[ j ].fec_idx==fec_idx ) return &seen_fecs[ j ];
+  }
+  return NULL;
+}
+
+/* Validates an UpdateParent marker at the batch boundary between
+   fec_idx-1 (DATA_COMPLETE) and fec_idx (UPDATE_PARENT).  Returns 1 if
+   invalid (marking st->invalidated), 0 otherwise. */
+static int
+validate_update_parent( fd_shred_slot_state_t *    st,
+                        ulong                      slot,
+                        ulong                      root_slot,
+                        uint                       fec_idx,
+                        ushort                     parent_off,
+                        fd_update_parent_t const * upd ) {
+  if( st->init_fec_cnt==fec_idx ) return 0;
+  int bad = !fd_is_start_of_window( slot )
+         || st->init_fec_cnt!=0U
+         || upd->new_parent_slot<root_slot
+         || upd->new_parent_slot>=slot
+         || upd->new_parent_slot>slot-(ulong)parent_off
+         || ( upd->new_parent_slot!=0UL && fd_hash_eq( &upd->new_parent_block_id, &(fd_hash_t){0} ) )
+         || ( st->hdr_known && ( upd->new_parent_slot>st->hdr_parent_slot ||
+                                 ( upd->new_parent_slot==st->hdr_parent_slot && fd_hash_eq( &upd->new_parent_block_id, &st->hdr_parent_id ) ) ) );
+  if( bad ) {
+    st->invalidated = 1;
+    return 1;
+  }
+  st->init_fec_cnt    = fec_idx;
+  st->upd_parent_slot = upd->new_parent_slot;
+  st->upd_parent_id   = upd->new_parent_block_id;
+  return 0;
+}
+
+/* Validates an accepted data shred (or completed FEC summary) in
+   arrival order, matching fd_repair_shred_insert.  Returns 1 if the
+   slot was invalidated, 0 otherwise. */
+static int
+validate_data_shred( fd_shred_slot_state_t * st,
+                     fd_shred_fec_seen_t *   seen_fecs,
+                     ulong *                 seen_fec_cnt,
+                     ulong                   seen_fec_max,
+                     ulong                   slot,
+                     ulong                   root_slot,
+                     uint                    fec_idx,
+                     uint                    in_fec,
+                     ushort                  parent_off,
+                     int                     data_complete,
+                     int                     slot_complete,
+                     uchar const *           payload,
+                     ulong                   payload_sz,
+                     fd_hash_t const *       mr,
+                     ulong                   shred_idx,
+                     ulong                   set_spill_idx ) {
+  if( st->invalidated ) return 0;
+
+  ulong parent_slot = slot-(ulong)parent_off;
+  if( !st->parent_off ) st->parent_off = parent_off;
+
+  fd_shred_fec_seen_t * seen  = find_seen_fec( seen_fecs, *seen_fec_cnt, slot, fec_idx );
+  if( seen && seen->spill_shred_idx!=ULONG_MAX && seen->spill_shred_idx<shred_idx &&
+      !seen->is_update_parent && !(fec_idx==0U && st->hdr_known) ) {
+    seen->mr              = *mr;
+    seen->spill_shred_idx = set_spill_idx;
+    seen->data_complete   = 0;
+  }
+  int                   eqvoc = seen && !fd_hash_eq( &seen->mr, mr );
+
+  fd_block_marker_t         marker[1];
+  fd_block_header_t const * hdr       = NULL;
+  int                       no_header = 0;
+  if( fec_idx==0U && in_fec==0U ) {
+    if( !fd_block_marker_de( marker, payload, payload_sz ) && marker->kind==FD_BLOCK_MARKER_KIND_HEADER ) {
+      hdr = &marker->header;
+    } else {
+      no_header = 1;
+    }
+  }
+  int bad_header = no_header || ( hdr && ( hdr->parent_slot!=parent_slot ||
+                                           ( parent_slot!=0UL && fd_hash_eq( &hdr->parent_block_id, &(fd_hash_t){0} ) ) ) );
+
+  int parent_conflict = ( bad_header && !( no_header && fd_is_start_of_window( slot ) ) ) ||
+                        ( st->parent_off!=parent_off );
+  int cmpl_conflict   = ( st->cmpl_fec_cnt!=0U && fec_idx>=st->cmpl_fec_cnt ) ||
+                        ( slot_complete && fec_idx+1U<st->rcvd_fec_cnt ) ||
+                        ( slot_complete && st->cmpl_fec_cnt!=0U && st->cmpl_fec_cnt!=fec_idx+1U );
+
+  if( eqvoc || parent_conflict || cmpl_conflict ) {
+    st->invalidated = 1;
+    return 1;
+  }
+
+  if( hdr && !bad_header ) {
+    st->hdr_known       = 1;
+    st->hdr_parent_slot = hdr->parent_slot;
+    st->hdr_parent_id   = hdr->parent_block_id;
+    if( st->init_fec_cnt &&
+        ( st->upd_parent_slot>hdr->parent_slot ||
+          ( st->upd_parent_slot==hdr->parent_slot && fd_hash_eq( &st->upd_parent_id, &hdr->parent_block_id ) ) ) ) {
+      st->invalidated = 1;
+      return 1;
+    }
+  }
+
+  if( slot_complete ) st->cmpl_fec_cnt = fec_idx+1U;
+  st->rcvd_fec_cnt = fd_uint_max( st->rcvd_fec_cnt, fec_idx+1U );
+
+  if( !seen ) {
+    FD_TEST( *seen_fec_cnt<seen_fec_max );
+    seen = &seen_fecs[ (*seen_fec_cnt)++ ];
+    fd_memset( seen, 0, sizeof(*seen) );
+    seen->slot            = slot;
+    seen->fec_idx         = fec_idx;
+    seen->mr              = *mr;
+    seen->spill_shred_idx = set_spill_idx;
+  }
+
+  if( in_fec==0U && fec_idx>0U ) {
+    fd_block_marker_t upd[1];
+    if( !fd_block_marker_de( upd, payload, payload_sz ) && upd->kind==FD_BLOCK_MARKER_KIND_UPDATE_PARENT ) {
+      seen->is_update_parent = 1;
+      seen->update_parent    = upd->update_parent;
+      seen->parent_off       = parent_off;
+      fd_shred_fec_seen_t const * prev = find_seen_fec( seen_fecs, *seen_fec_cnt, slot, fec_idx-1U );
+      if( prev && prev->data_complete ) {
+        if( validate_update_parent( st, slot, root_slot, fec_idx, parent_off, &seen->update_parent ) ) return 1;
+      }
+    }
+  }
+
+  if( data_complete ) {
+    seen->data_complete = 1;
+    fd_shred_fec_seen_t const * next = find_seen_fec( seen_fecs, *seen_fec_cnt, slot, fec_idx+1U );
+    if( next && next->is_update_parent ) {
+      if( validate_update_parent( st, slot, root_slot, fec_idx+1U, next->parent_off, &next->update_parent ) ) return 1;
+    }
+  }
+
+  return 0;
+}
+
+/* Computes the double Merkle root (block ID) matching fd_repair_compute_dmr. */
+static fd_hash_t
+compute_block_id( fd_shred_completed_fec_t const * fecs,
+                  uint                             fec_cnt,
+                  ulong                            parent_slot,
+                  fd_hash_t const *                parent_block_id ) {
+  uchar tree_mem[ FD_BMTREE_COMMIT_FOOTPRINT( 0UL ) ] __attribute__((aligned(FD_BMTREE_COMMIT_ALIGN)));
+  fd_bmtree_commit_t * tree = fd_bmtree_commit_init( tree_mem, FD_SHRED_MERKLE_NODE_SZ, FD_BMTREE_LONG_PREFIX_SZ, 0UL );
+
+  fd_bmtree_node_t leaf[1];
+  fd_memset( leaf, 0, sizeof(leaf) );
+  for( uint k=0U; k<fec_cnt; k++ ) {
+    memcpy( leaf->hash, fecs[ k ].mr.hash, FD_SHRED_MERKLE_NODE_SZ );
+    fd_bmtree_commit_append( tree, leaf, 1UL );
+  }
+
+  fd_sha256_t sha[1];
+  fd_sha256_init  ( sha );
+  fd_sha256_append( sha, &parent_slot,        sizeof(ulong)     );
+  fd_sha256_append( sha, parent_block_id->uc, sizeof(fd_hash_t) );
+  fd_sha256_append( sha, &fec_cnt,            sizeof(uint)      );
+  fd_sha256_fini  ( sha, leaf->hash );
+  fd_bmtree_commit_append( tree, leaf, 1UL );
+
+  fd_hash_t block_id;
+  memcpy( block_id.uc, fd_bmtree_commit_fini( tree ), sizeof(fd_hash_t) );
+  return block_id;
 }
 
 ulong
@@ -210,8 +416,13 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
     fd_spad_alloc( runner->spad, alignof(fd_shred_completed_fec_t), sizeof(fd_shred_completed_fec_t)*max_fec_results );
   ulong completed_cnt = 0UL;
 
-  fd_shred_set_first_t * sets    = fd_spad_alloc( runner->spad, alignof(fd_shred_set_first_t), sizeof(fd_shred_set_first_t)*shred_cnt );
-  ulong                  set_cnt = 0UL;
+  /* What the shred tile forwards per input shred: nothing (0), the
+     accepted shred (1), or a signature conflict for the FEC set (2). */
+  uchar *                to_repair = fd_spad_alloc( runner->spad, 1UL, shred_cnt );
+  uint *                 set_of    = fd_spad_alloc( runner->spad, alignof(uint), sizeof(uint)*shred_cnt );
+  fd_shred_set_first_t * sets      = fd_spad_alloc( runner->spad, alignof(fd_shred_set_first_t), sizeof(fd_shred_set_first_t)*shred_cnt );
+  ulong                  set_cnt   = 0UL;
+  fd_memset( to_repair, 0, shred_cnt );
 
   /* Parse each shred, feed resolver, and only continue when an FEC
      completes. */
@@ -237,9 +448,10 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
        root, which it does not check here.  The fuzzer signs each
        version differently, so compare the signature. */
     ulong s = 0UL;
-    while( s<set_cnt && ( sets[ s ].spilled || sets[ s ].slot!=shred->slot || sets[ s ].fec_set_idx!=shred->fec_set_idx ) ) s++;
+    while( s<set_cnt && ( sets[ s ].spill_shred_idx!=ULONG_MAX || sets[ s ].slot!=shred->slot || sets[ s ].fec_set_idx!=shred->fec_set_idx ) ) s++;
+    set_of[ i ] = (uint)s;
     if( s<set_cnt && memcmp( sets[ s ].sig, shred->signature, FD_SHRED_SIGNATURE_SZ ) ) {
-      if( shred->slot>input->root_slot ) effects->block_parse_result = FD_EXEC_TEST_BLOCK_PARSE_RESULT_REJECTED_INVALID_HEADER;
+      to_repair[ i ] = 2;
       continue;
     }
 
@@ -265,16 +477,20 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
     /* The resolver forgot an unfinished FEC set.  A later shred for it
        starts a new set. */
     for( ulong j=0UL; spilled.slot && j<set_cnt; j++ ) {
-      if( sets[ j ].slot==spilled.slot && sets[ j ].fec_set_idx==spilled.fec_set_idx ) sets[ j ].spilled = 1;
+      if( sets[ j ].spill_shred_idx==ULONG_MAX && sets[ j ].slot==spilled.slot && sets[ j ].fec_set_idx==spilled.fec_set_idx ) {
+        sets[ j ].spill_shred_idx = i;
+      }
     }
 
     if( s==set_cnt && ( rc==FD_FEC_RESOLVER_SHRED_OKAY || rc==FD_FEC_RESOLVER_SHRED_COMPLETES ) ) {
-      sets[ s ].slot        = shred->slot;
-      sets[ s ].fec_set_idx = shred->fec_set_idx;
-      memcpy( sets[ s ].sig, shred->signature, FD_SHRED_SIGNATURE_SZ );
-      sets[ s ].spilled     = 0;
+      sets[ s ].slot            = shred->slot;
+      sets[ s ].fec_set_idx     = shred->fec_set_idx;
+      memcpy( sets[ s ].sig,     shred->signature,      FD_SHRED_SIGNATURE_SZ );
+      memcpy( sets[ s ].mr.hash, out_merkle_root->hash, sizeof(fd_hash_t)     );
+      sets[ s ].spill_shred_idx = ULONG_MAX;
       set_cnt++;
     }
+    to_repair[ i ] = (uchar)( s<set_cnt && ( rc==FD_FEC_RESOLVER_SHRED_OKAY || rc==FD_FEC_RESOLVER_SHRED_COMPLETES ) );
 
     /* We only want to replay the FEC set once it's complete. */
     if( rc!=FD_FEC_RESOLVER_SHRED_COMPLETES ) continue;
@@ -283,7 +499,9 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
        on completion count, so overflow here is a harness sizing bug. */
     FD_TEST( completed_cnt<max_fec_results );
 
-    capture_completed_fec( runner->spad, out_fec_set, out_merkle_root, &completed[ completed_cnt++ ] );
+    fd_shred_completed_fec_t * rec = &completed[ completed_cnt++ ];
+    capture_completed_fec( runner->spad, out_fec_set, out_merkle_root, rec );
+    rec->shred_idx = i;
   }
 
   /* Sort by (slot, fec_set_idx) to find each slot's chain of FEC sets. */
@@ -318,57 +536,150 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
     out_fec->payload_hash = fd_solfuzz_hash( rec->payload, rec->payload_sz );
   }
 
+  ulong slot_max = 1UL;
+  for( ulong s=0UL; s<set_cnt; s++ ) {
+    if( sets[ s ].slot>input->root_slot ) slot_max = fd_ulong_max( slot_max, sets[ s ].slot-input->root_slot+1UL );
+  }
+  FD_TEST( slot_max<=RESOLVER_SLOT_MAX );
+
+  fd_shred_slot_state_t * slots = fd_spad_alloc( runner->spad, alignof(fd_shred_slot_state_t), sizeof(fd_shred_slot_state_t)*slot_max );
+  fd_memset( slots, 0, sizeof(fd_shred_slot_state_t)*slot_max );
+  for( ulong s=0UL; s<slot_max; s++ ) slots[ s ].whole_shred_idx = ULONG_MAX;
+
+  for( ulong begin=0UL, end; begin<completed_cnt; begin=end ) {
+    ulong slot = completed[ begin ].slot;
+    end = begin+1UL;
+    while( end<completed_cnt && completed[ end ].slot==slot ) end++;
+    if( slot<=input->root_slot || slot>=input->root_slot+slot_max ) continue;
+    ulong whole = 0UL;
+    for( ulong k=begin; k<end && completed[ k ].chained; k++ ) {
+      fd_shred_completed_fec_t const * rec = &completed[ k ];
+      if( (ulong)rec->fec_set_idx+rec->num_data_shreds>FD_SHRED_PROTOCOL_BLK_MAX ||
+          !rec->parent_off || rec->parent_off>slot-input->root_slot ) break;
+      whole = fd_ulong_max( whole, rec->shred_idx );
+      if( rec->slot_complete ) {
+        slots[ slot-input->root_slot ].whole_shred_idx = whole;
+        break;
+      }
+    }
+  }
+
+  ulong * rec_of = fd_spad_alloc( runner->spad, alignof(ulong), sizeof(ulong)*shred_cnt );
+  for( ulong n=0UL; n<shred_cnt;     n++ ) rec_of[ n ] = ULONG_MAX;
+  for( ulong k=0UL; k<completed_cnt; k++ ) rec_of[ completed[ k ].shred_idx ] = k;
+
+  fd_shred_fec_seen_t * seen_fecs    = fd_spad_alloc( runner->spad, alignof(fd_shred_fec_seen_t), sizeof(fd_shred_fec_seen_t)*set_cnt );
+  ulong                 seen_fec_cnt = 0UL;
+
+  /* Validate accepted shreds and completed FEC sets in arrival order,
+     ignoring post-completion arrivals once a slot's chained run became
+     whole. */
+  for( ulong n=0UL; n<shred_cnt; n++ ) {
+    if( !to_repair[ n ] ) continue;
+    fd_shred_set_first_t const * set = &sets[ set_of[ n ] ];
+    if( set->slot<=input->root_slot || set->slot>=input->root_slot+slot_max ) continue;
+
+    fd_shred_slot_state_t * st = &slots[ set->slot-input->root_slot ];
+    if( n>st->whole_shred_idx || st->invalidated ) continue;
+
+    if( to_repair[ n ]==2 ) {
+      st->invalidated = 1;
+      effects->block_parse_result = FD_EXEC_TEST_BLOCK_PARSE_RESULT_REJECTED_INVALID_HEADER;
+      continue;
+    }
+
+    fd_shred_t const * in = (fd_shred_t const *)input->shreds[ n ]->bytes;
+    if( fd_shred_is_data( fd_shred_type( in->variant ) ) &&
+        in->idx<FD_SHRED_PROTOCOL_BLK_MAX &&
+        in->data.parent_off && in->data.parent_off<=in->slot-input->root_slot ) {
+      uint fec_idx = in->idx / FD_FEC_SHRED_CNT;
+      uint in_fec  = in->idx % FD_FEC_SHRED_CNT;
+      if( validate_data_shred( st, seen_fecs, &seen_fec_cnt, set_cnt,
+                               in->slot, input->root_slot,
+                               fec_idx, in_fec, in->data.parent_off,
+                               !!(in->data.flags & FD_SHRED_DATA_FLAG_DATA_COMPLETE),
+                               !!(in->data.flags & FD_SHRED_DATA_FLAG_SLOT_COMPLETE),
+                               fd_shred_data_payload( in ), fd_shred_payload_sz( in ),
+                               &set->mr, n, set->spill_shred_idx ) ) {
+        effects->block_parse_result = FD_EXEC_TEST_BLOCK_PARSE_RESULT_REJECTED_INVALID_HEADER;
+        continue;
+      }
+    }
+
+    fd_shred_completed_fec_t const * rec = rec_of[ n ]==ULONG_MAX ? NULL : &completed[ rec_of[ n ] ];
+    if( rec && (ulong)rec->fec_set_idx+rec->num_data_shreds<=FD_SHRED_PROTOCOL_BLK_MAX &&
+        rec->parent_off && rec->parent_off<=rec->slot-input->root_slot ) {
+      if( validate_data_shred( st, seen_fecs, &seen_fec_cnt, set_cnt,
+                               rec->slot, input->root_slot,
+                               rec->fec_set_idx / FD_FEC_SHRED_CNT, 0U, rec->parent_off,
+                               rec->data_complete, rec->slot_complete,
+                               rec->payload, rec->shred_sz[ 0 ],
+                               &rec->mr, n, ULONG_MAX ) ) {
+        effects->block_parse_result = FD_EXEC_TEST_BLOCK_PARSE_RESULT_REJECTED_INVALID_HEADER;
+      }
+    }
+  }
+
   /* Sorting puts parents before children.  Only a complete slot can
      supply a parent bank.  Stop at the last DATA_COMPLETE in each
      contiguous chain: a trailing partial batch cannot be parsed. */
-  uint * banks = fd_spad_alloc( runner->spad, alignof(uint), RESOLVER_SLOT_MAX*sizeof(uint) );
-  for( ulong i=0UL; i<RESOLVER_SLOT_MAX; i++ ) banks[ i ] = UINT_MAX;
+  uint *      banks    = fd_spad_alloc( runner->spad, alignof(uint),      slot_max*sizeof(uint)      );
+  fd_hash_t * bank_ids = fd_spad_alloc( runner->spad, alignof(fd_hash_t), slot_max*sizeof(fd_hash_t) );
+  for( ulong i=0UL; i<slot_max; i++ ) banks[ i ] = UINT_MAX;
+  fd_memset( bank_ids, 0, slot_max*sizeof(fd_hash_t) );
   banks[ 0 ] = 0U;
+  for( ulong k=0UL; k<completed_cnt; k++ ) {
+    fd_shred_completed_fec_t const * rec = &completed[ k ];
+    if( rec->fec_set_idx!=0U || !rec->parent_off || rec->slot<rec->parent_off || rec->slot-rec->parent_off!=input->root_slot ) continue;
+    fd_block_marker_t marker[1];
+    if( fd_block_marker_de( marker, rec->payload, rec->shred_sz[ 0 ] ) || marker->kind!=FD_BLOCK_MARKER_KIND_HEADER ) continue;
+    bank_ids[ 0 ] = marker->header.parent_block_id;
+    break;
+  }
   uint next_bank_idx = 1U;
   for( ulong begin=0UL, end; begin<completed_cnt; begin=end ) {
     fd_shred_completed_fec_t const * first = &completed[ begin ];
     ulong slot = first->slot;
     end = begin+1UL;
     while( end<completed_cnt && completed[ end ].slot==slot ) end++;
-    if( slot<=input->root_slot || slot-input->root_slot>=RESOLVER_SLOT_MAX || !first->chained ) continue;
+    if( slot<=input->root_slot || slot>=input->root_slot+slot_max || !first->chained ) continue;
+    if( slots[ slot-input->root_slot ].invalidated ) continue;
     if( !first->parent_off || first->parent_off>slot-input->root_slot ) continue;
 
     ulong parent_slot = slot-first->parent_off;
     fd_block_marker_t header[1];
     if( fd_block_marker_de( header, first->payload, first->shred_sz[ 0 ] ) ||
-        header->kind!=FD_BLOCK_MARKER_KIND_HEADER || header->header.parent_slot!=parent_slot ) {
+        header->kind!=FD_BLOCK_MARKER_KIND_HEADER ||
+        header->header.parent_slot!=parent_slot ||
+        ( parent_slot!=0UL && fd_hash_eq( &header->header.parent_block_id, &(fd_hash_t){0} ) ) ) {
       effects->block_parse_result = FD_EXEC_TEST_BLOCK_PARSE_RESULT_REJECTED_INVALID_HEADER;
       continue;
     }
+    fd_hash_t parent_block_id = header->header.parent_block_id;
 
     ulong start = begin;
     ulong limit = begin;
     for( ulong k=begin; k<end && completed[ k ].chained; k++ ) {
       fd_shred_completed_fec_t const * rec = &completed[ k ];
-      if( rec->parent_off!=first->parent_off || ( k>begin && completed[ k-1UL ].slot_complete ) ) {
-        effects->block_parse_result = FD_EXEC_TEST_BLOCK_PARSE_RESULT_REJECTED_INVALID_HEADER;
-        break;
-      }
+      if( (ulong)rec->fec_set_idx+rec->num_data_shreds>FD_SHRED_PROTOCOL_BLK_MAX ||
+          !rec->parent_off || rec->parent_off>slot-input->root_slot ) break;
       if( rec->data_complete ) limit = k+1UL;
 
       /* A new parent at a batch boundary supersedes the prefix. */
-      if( k==begin || !completed[ k-1UL ].data_complete ) continue;
-      fd_block_marker_t marker[1];
-      if( fd_block_marker_de( marker, rec->payload, rec->shred_sz[ 0 ] ) || marker->kind!=FD_BLOCK_MARKER_KIND_UPDATE_PARENT ) continue;
-      fd_update_parent_t const * update = &marker->update_parent;
-      if( start!=begin || !fd_is_start_of_window( slot ) ||
-          update->new_parent_slot<input->root_slot || update->new_parent_slot>parent_slot ||
-          fd_hash_eq( &update->new_parent_block_id, &(fd_hash_t){0} ) ||
-          ( update->new_parent_slot==parent_slot && fd_hash_eq( &update->new_parent_block_id, &header->header.parent_block_id ) ) ) {
-        effects->block_parse_result = FD_EXEC_TEST_BLOCK_PARSE_RESULT_REJECTED_INVALID_HEADER;
-        break;
+      if( k>begin && completed[ k-1UL ].data_complete ) {
+        fd_block_marker_t marker[1];
+        if( !fd_block_marker_de( marker, rec->payload, rec->shred_sz[ 0 ] ) && marker->kind==FD_BLOCK_MARKER_KIND_UPDATE_PARENT ) {
+          start           = k;
+          parent_slot     = marker->update_parent.new_parent_slot;
+          parent_block_id = marker->update_parent.new_parent_block_id;
+        }
       }
-      start = k;
-      parent_slot = update->new_parent_slot;
+      if( rec->slot_complete ) break;
     }
 
-    uint parent_bank_idx = banks[ parent_slot-input->root_slot ];
-    if( start>=limit || parent_bank_idx==UINT_MAX ) continue;
+    ulong parent_off_root = parent_slot - input->root_slot;
+    uint  parent_bank_idx = banks[ parent_off_root ];
+    if( start>=limit || parent_bank_idx==UINT_MAX || !fd_hash_eq( &parent_block_id, &bank_ids[ parent_off_root ] ) ) continue;
     FD_TEST( next_bank_idx<SCHED_BLOCK_CNT_MAX );
     uint bank_idx = next_bank_idx++;
     for( ulong k=start; k<limit; k++ ) {
@@ -400,7 +711,10 @@ fd_solfuzz_pb_shred_run( fd_solfuzz_runner_t * runner,
         effects->block_parse_result = FD_EXEC_TEST_BLOCK_PARSE_RESULT_REJECTED_INVALID_HEADER;
         break;
       }
-      if( rec->slot_complete ) banks[ slot-input->root_slot ] = bank_idx;
+      if( rec->slot_complete ) {
+        banks   [ slot-input->root_slot ] = bank_idx;
+        bank_ids[ slot-input->root_slot ] = compute_block_id( &completed[ begin ], (uint)(k-begin+1UL), parent_slot, &parent_block_id );
+      }
     }
   }
 

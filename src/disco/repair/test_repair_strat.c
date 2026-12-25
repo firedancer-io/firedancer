@@ -248,7 +248,7 @@ test_buckets_jitter_and_inflight_cap( void ) {
   FD_TEST( fd_repair_strat_pick( strat, 2000L, 0, ULONG_MAX ) == up );
   fd_repair_strat_request_done( strat, &u, 5L*1000000L, 0 );
 
-  /* High jitter demotes peer to 200ms / SLOW; consistent fast replies restore <25ms. */
+  /* High jitter demotes a peer until its replies stabilize. */
   for( ulong i=0UL; i<32UL; i++ ) {
     long sample = ( i & 1UL ) ? 190L*1000000L : 10L*1000000L;
     fd_repair_strat_request_done( strat, &u, sample, 0 );
@@ -264,7 +264,8 @@ test_buckets_jitter_and_inflight_cap( void ) {
   }
   FD_TEST( up->bucket == FD_REPAIR_STRAT_BUCKET_25MS );
 
-  /* INFLIGHT_MAX cap removes peer from bucket at 64 in-flight, restores on completion. */
+  /* Reaching the in-flight cap removes the peer until a request
+     settles. */
   FD_TEST( FD_REPAIR_STRAT_INFLIGHT_MAX == 64U );
   fd_repair_strat_contact_info_removed( strat, &a );
   fd_repair_strat_contact_info_removed( strat, &b );
@@ -298,7 +299,7 @@ test_shifting_cursor_load_balancing_and_explore( void ) {
     fd_repair_strat_request_done( strat, &ids[ i ].key, 10L*1000000L, 0 );
   }
 
-  /* Concurrent bursts spread across peers via (srtt+1)*(out_cnt+1) rather than herding onto peer 0. */
+  /* Concurrent bursts spread across peers according to RTT and load. */
   for( ulong i=0UL; i<8UL; i++ ) {
     FD_TEST( fd_repair_strat_pick_mode( strat, FD_REPAIR_STRAT_PICK_FIRST, 1000L, ULONG_MAX, 0UL ) );
   }
@@ -343,7 +344,7 @@ test_shifting_cursor_load_balancing_and_explore( void ) {
   }
   FD_TEST( fd_ulong_popcnt( seen ) >= 3 );
 
-  /* 1-in-16 PICK_FIRST explores an unmeasured peer; PICK_HEDGE stays on fastest measured. */
+  /* Every sixteenth first pick explores.  Hedges prefer measured peers. */
   fd_pubkey_t unmeas = mk_pk( 99UL );
   FD_TEST( fd_repair_strat_contact_info_set( strat, &unmeas, pub_ip( 2, 1 ), net_port( 8701 ), 100U ) );
   strat->pick_cnt = 0UL;
@@ -401,7 +402,8 @@ test_pick_escape_stake_weighting_and_fallback( void ) {
   }
   FD_TEST( hi > lo * 4UL );
 
-  /* Ban top-100 -> escape falls back to staked ranks 100..139, never unstaked. */
+  /* Escape can use lower-ranked staked peers when the top 100 are
+     banned. */
   for( ulong i=0UL; i<100UL; i++ ) {
     fd_repair_strat_request_failed( strat, &ws[ i ].key, 5000L );
   }
@@ -417,13 +419,13 @@ test_pick_escape_stake_weighting_and_fallback( void ) {
   fd_repair_strat_peer_t * fb = fd_repair_strat_pick_mode( strat, FD_REPAIR_STRAT_PICK_ESCAPE, 1000L, 139UL, 9UL );
   FD_TEST( fb == &strat->cur.peers[ 139 ] );
 
-  /* Ban 139 with earlier expiry (4000L < 5000L) -> all-staked-banned fallback picks 139 (never unstaked!). */
+  /* With all staked peers banned, prefer the earliest expiry. */
   fd_repair_strat_request_failed( strat, &ws[ 139 ].key, 4000L );
   fd_repair_strat_peer_t * bfb = fd_repair_strat_pick_mode( strat, FD_REPAIR_STRAT_PICK_ESCAPE, 1000L, ULONG_MAX, 9UL );
   FD_TEST( bfb == &strat->cur.peers[ 139 ] );
   fd_repair_strat_request_failed( strat, &ws[ 139 ].key, 0L );
 
-  /* Deactivate all staked peers -> escape returns NULL even with active unstaked peer. */
+  /* Escape cannot use unstaked peers. */
   for( ulong i=0UL; i<140UL; i++ ) {
     fd_repair_strat_contact_info_removed( strat, &ws[ i ].key );
   }
@@ -447,21 +449,21 @@ test_turbine_dispersion_isolation( void ) {
   FD_TEST( fd_repair_strat_eager_ns( strat, &a   ) == FD_REPAIR_STRAT_EAGER_MAX_NS );
   FD_TEST( fd_repair_strat_eager_ns( strat, NULL ) == FD_REPAIR_STRAT_EAGER_MAX_NS );
 
-  /* Fast unicast repair RTTs MUST NEVER pollute eager_ns! */
+  /* Unicast RTT does not affect Turbine grace. */
   for( ulong i=0UL; i<128UL; i++ ) {
     fd_repair_strat_request_done( strat, &a, 2L*1000000L, 0 );
   }
   FD_TEST( fd_repair_strat_eager_ns( strat, &a   ) == FD_REPAIR_STRAT_EAGER_MAX_NS );
   FD_TEST( fd_repair_strat_eager_ns( strat, NULL ) == FD_REPAIR_STRAT_EAGER_MAX_NS );
 
-  /* Until leader a has TURBINE_MIN (8) samples, eager_ns uses global Turbine EWMA. */
+  /* Use the global estimate until the leader has eight samples. */
   for( ulong i=0UL; i<FD_REPAIR_STRAT_TURBINE_MIN - 1UL; i++ ) {
     fd_repair_strat_turbine_done( strat, &a, 80L*1000000L );
   }
   fd_repair_strat_turbine_done( strat, &b, 180L*1000000L );
   FD_TEST( fd_repair_strat_eager_ns( strat, &a ) == fd_repair_strat_eager_ns( strat, NULL ) );
 
-  /* 8th sample activates leader a's own dispersion estimate, surviving addr & epoch updates. */
+  /* The leader estimate survives address and epoch changes. */
   fd_repair_strat_turbine_done( strat, &a, 80L*1000000L );
   long own = fd_repair_strat_eager_ns( strat, &a );
   FD_TEST( own < fd_repair_strat_eager_ns( strat, NULL ) );
@@ -469,7 +471,7 @@ test_turbine_dispersion_isolation( void ) {
   fd_repair_strat_epoch_advanced( strat, ids, 2UL );
   FD_TEST( fd_repair_strat_eager_ns( strat, &a ) == own );
 
-  /* 0ns and negative (out-of-order clock) dispersion clamp cleanly to EAGER_MIN_NS; huge clamps to MAX. */
+  /* Clamp nonpositive and very large dispersion samples. */
   for( ulong i=0UL; i<64UL; i++ ) {
     fd_repair_strat_turbine_done( strat, &a, ( i & 1UL ) ? 0L : -5000L );
   }
@@ -488,7 +490,6 @@ test_epoch_rotation_sort_and_slot_remap( void ) {
   fd_pubkey_t self = mk_pk( 600UL );
   fd_repair_strat_t * strat = open_strat( 8UL, 55UL, &self, 0 );
 
-  /* Pre-epoch slot_remap returns ULONG_MAX cleanly. */
   FD_TEST( fd_repair_strat_slot_remap( strat, 0UL )       == ULONG_MAX );
   FD_TEST( fd_repair_strat_slot_remap( strat, ULONG_MAX ) == ULONG_MAX );
 
@@ -498,7 +499,7 @@ test_epoch_rotation_sort_and_slot_remap( void ) {
     FD_TEST( fd_repair_strat_contact_info_set( strat, &pk[ i ], pub_ip( 6, (uchar)(i + 1UL) ), net_port( 8701 ), 100U ) );
   }
 
-  /* Unsorted stakes + additive multi-vote duplicates (pk[2]=500+250=750 > pk[3]=650) + zero-stake + true cluster rank when self is staked at rank 0. */
+  /* Duplicate votes for pk[2] sum to more stake than pk[3]. */
   fd_stake_weight_t ws[ 7 ] = {
     { pk[ 0 ], 100UL },
     { self,    999UL },
@@ -520,7 +521,7 @@ test_epoch_rotation_sort_and_slot_remap( void ) {
   FD_TEST( !fd_repair_strat_query( strat, &pk[ 5 ] ) );
   check_invariants( strat );
 
-  /* Next epoch: swap pk[2] and pk[3], drop pk[0] (has addr -> unstaked) and pk[1] (remove addr -> gone). */
+  /* Swap the top two peers and drop two others, one with an address. */
   fd_repair_strat_contact_info_removed( strat, &pk[ 1 ] );
   fd_stake_weight_t ws2[ 2 ] = {
     { pk[ 3 ], 800UL },
@@ -566,7 +567,7 @@ test_gossip_filtering_and_shred_version_pruning( void ) {
   fd_gossip_contact_info_t ci6 = mk_ci( pub_ip( 7, 1 ), 8701, 500U, 1U );
   FD_TEST( !fd_repair_strat_contact_info( strat, &pks[ 0 ], &ci6 ) );
 
-  /* Staked + unstaked peers accepted at boot (expected_shred_version == 0), then pruned on set_shred_version. */
+  /* Prune incompatible peers once the shred version is known. */
   fd_stake_weight_t ws[ 2 ] = { { pks[ 0 ], 500UL }, { pks[ 3 ], 300UL } };
   fd_repair_strat_epoch_advanced( strat, ws, 2UL );
   for( ulong i=0UL; i<6UL; i++ ) {
@@ -614,7 +615,8 @@ test_unstaked_lru_eviction( void ) {
   FD_TEST( fd_repair_strat_contact_info_set( strat, &spk[ 0 ], pub_ip( 8, 1 ), net_port( 8701 ), 1U ) );
   FD_TEST( fd_repair_strat_contact_info_set( strat, &spk[ 1 ], pub_ip( 8, 2 ), net_port( 8702 ), 1U ) );
 
-  /* Fill all 6 unstaked slots: 3 measured (mpk[0..2]) + 3 unmeasured (upk[0..2]). */
+  /* Fill the unstaked slots with three measured and three unmeasured
+     peers. */
   fd_pubkey_t mpk[ 3 ];
   fd_pubkey_t upk[ 3 ];
   for( ulong i=0UL; i<3UL; i++ ) {
@@ -628,7 +630,7 @@ test_unstaked_lru_eviction( void ) {
   }
   FD_TEST( strat->free_cnt == 0UL );
 
-  /* 3 new unstaked peers evict unmeasured upk[0..2] in FIFO order, preserving mpk[0..2] and staked! */
+  /* Evict the oldest unmeasured peers first. */
   for( ulong i=0UL; i<3UL; i++ ) {
     fd_pubkey_t npk = mk_pk( 830UL + i );
     FD_TEST( fd_repair_strat_contact_info_set( strat, &npk, pub_ip( 11, (uchar)(i + 1UL) ), net_port( 8701 ), 1U ) );
@@ -639,17 +641,18 @@ test_unstaked_lru_eviction( void ) {
     FD_TEST( fd_repair_strat_query( strat, &mpk[ i ] ) != NULL );
   }
 
-  /* Touch mpk[0] via request_done so mpk[1] becomes oldest measured idle peer and gets evicted next. */
+  /* Refreshing mpk[0] makes mpk[1] the oldest idle measured peer. */
   fd_repair_strat_request_done( strat, &mpk[ 0 ], 15L*1000000L, 0 );
   fd_pubkey_t fresh = mk_pk( 840UL );
   FD_TEST( fd_repair_strat_contact_info_set( strat, &fresh, pub_ip( 12, 1 ), net_port( 8701 ), 1U ) );
   FD_TEST(  fd_repair_strat_query( strat, &mpk[ 0 ] ) != NULL );
   FD_TEST( !fd_repair_strat_query( strat, &mpk[ 1 ] ) );
 
-  /* Mark every unstaked peer in-flight (out_cnt > 0) -> newcomer rejected, never evicting staked or in-flight! */
+  /* A newcomer cannot displace staked or busy peers. */
   for( ulong idx=strat->staked_cnt; idx<strat->peer_max; idx++ ) {
     strat->cur.peers[ idx ].out_cnt = 1U;
-    /* Re-sync via dummy failed(0) after bumping to 2 so out_cnt lands at 1 and leaves LRU. */
+    /* Leave one request outstanding to remove the peer from the idle
+       list. */
     strat->cur.peers[ idx ].out_cnt = 2U;
     fd_repair_strat_request_failed( strat, &strat->cur.peers[ idx ].id_key, 0L );
     FD_TEST( strat->cur.peers[ idx ].out_cnt == 1U );
@@ -659,7 +662,7 @@ test_unstaked_lru_eviction( void ) {
   FD_TEST( fd_repair_strat_peer_rank( strat, &spk[ 0 ] ) == 0U );
   FD_TEST( fd_repair_strat_peer_rank( strat, &spk[ 1 ] ) == 1U );
 
-  /* Drain one unstaked peer's out_cnt -> newcomer now succeeds! */
+  /* Settling one peer makes room for a newcomer. */
   fd_pubkey_t drain_key = strat->cur.peers[ strat->staked_cnt ].id_key;
   fd_repair_strat_request_failed( strat, &drain_key, 0L );
   FD_TEST( fd_repair_strat_contact_info_set( strat, &blocked, pub_ip( 13, 1 ), net_port( 8701 ), 1U ) );
@@ -681,7 +684,7 @@ test_self_exclusion_keyswitch_and_ping_rewarm( void ) {
   fd_stake_weight_t ws[ 2 ] = { { s1, 500UL }, { s2, 300UL } };
   fd_repair_strat_epoch_advanced( strat, ws, 2UL );
 
-  /* Staked address updates push once onto ping_q (flapping same peer does not duplicate); unstaked does not. */
+  /* Only staked peers queue a ping, at most once per peer. */
   FD_TEST( fd_repair_strat_contact_info_set( strat, &s1, pub_ip( 14, 2 ), net_port( 8701 ), 1U ) );
   FD_TEST( fd_repair_strat_contact_info_set( strat, &s1, pub_ip( 14, 3 ), net_port( 8702 ), 1U ) );
   FD_TEST( fd_repair_strat_contact_info_set( strat, &s2, pub_ip( 14, 4 ), net_port( 8701 ), 1U ) );
@@ -706,14 +709,14 @@ test_self_exclusion_keyswitch_and_ping_rewarm( void ) {
   FD_TEST( p && fd_pubkey_eq( &p->id_key, &u1 ) && p->ping_ts == 9000L );
   FD_TEST( !fd_repair_strat_ping_pop( strat, 9000L ) );
 
-  /* Keyswitch failover to unstaked u1 frees u1's slot, clears self_staked, AND re-enables s1 at staked rank 0! */
+  /* Switching to u1 frees its slot and restores s1 at staked rank zero. */
   fd_repair_strat_set_identity( strat, &u1 );
   FD_TEST( fd_repair_strat_self_staked( strat ) == 0 );
   FD_TEST( !fd_repair_strat_query( strat, &u1 ) );
   FD_TEST( fd_repair_strat_query( strat, &s1 ) == &strat->cur.peers[ 0 ] );
   FD_TEST( fd_repair_strat_peer_rank( strat, &s1 ) == 0U );
 
-  /* While on spare u1, s1's ContactInfo lands at staked rank 0 (NOT unstaked!) and queues onto ping_q. */
+  /* The old identity is now a staked peer eligible for ping. */
   FD_TEST( fd_repair_strat_contact_info_set( strat, &s1, pub_ip( 14, 9 ), net_port( 8709 ), 1U ) == &strat->cur.peers[ 0 ] );
   FD_TEST( fd_repair_strat_peer_rank( strat, &s1 ) == 0U );
   p = fd_repair_strat_ping_pop( strat, 12000L );
@@ -723,14 +726,14 @@ test_self_exclusion_keyswitch_and_ping_rewarm( void ) {
   }
   long s1_eager = fd_repair_strat_eager_ns( strat, &s1 );
 
-  /* Hot-spare failback (u1 -> s1) within the same epoch restores self_staked == 1 and excludes s1! */
+  /* Switching back excludes s1 again. */
   fd_repair_strat_set_identity( strat, &s1 );
   FD_TEST( fd_repair_strat_self_staked( strat ) == 1 );
   FD_TEST( strat->self_staked_slot == 0U );
   FD_TEST( !fd_repair_strat_query( strat, &s1 ) );
   check_invariants( strat );
 
-  /* Direct staked-to-staked keyswitch (s1 -> s2 -> u1) preserves s1's Turbine stats across epochs. */
+  /* Switching between staked identities preserves Turbine history. */
   fd_repair_strat_set_identity( strat, &s2 );
   FD_TEST( fd_repair_strat_self_staked( strat ) == 1 );
   FD_TEST( strat->self_staked_slot == 1U );
@@ -762,7 +765,7 @@ test_ban_policies_and_backward_clock_guard( void ) {
   long t0     = 1000000000L;
   long ban_until = fd_repair_strat_ban_until( t0 );
 
-  /* 1. BAN_STREAK at 32 unanswered; unanswerable request_failed(..., 0) does not reset streak. */
+  /* Unanswerable requests leave the expiration streak unchanged. */
   for( uint i=0U; i<FD_REPAIR_STRAT_EXPIRED_MAX - 1U; i++ ) {
     FD_TEST( fd_repair_strat_request_expired( strat, &p1, ban_until, 0 ) == FD_REPAIR_STRAT_BAN_NONE );
   }
@@ -770,7 +773,7 @@ test_ban_policies_and_backward_clock_guard( void ) {
   FD_TEST( fd_repair_strat_request_expired( strat, &p1, ban_until, 1 ) == FD_REPAIR_STRAT_BAN_STREAK );
   FD_TEST( fd_repair_strat_query( strat, &p1 )->ban_ts == ban_until );
 
-  /* 2. BAN_BY_ID at 4 even when positional replies clear expired_cnt; by-id reply clears byid_expired_cnt. */
+  /* Only a block-ID reply clears the block-ID expiration count. */
   for( uint i=0U; i<FD_REPAIR_STRAT_BYID_MAX - 1U; i++ ) {
     FD_TEST( fd_repair_strat_request_expired( strat, &p2, ban_until, 1 ) == FD_REPAIR_STRAT_BAN_NONE );
     fd_repair_strat_request_done( strat, &p2, 20L*1000000L, 0 );
@@ -789,12 +792,13 @@ test_ban_policies_and_backward_clock_guard( void ) {
   FD_TEST( unb && fd_pubkey_eq( &unb->id_key, &p3 ) );
   fd_repair_strat_request_failed( strat, &p3, 0L );
 
-  /* 3. BAN_BAD_PROOF immediate ban, monotonic ban_ts. */
+  /* A bad proof bans immediately without shortening an existing ban. */
   FD_TEST( fd_repair_strat_request_failed( strat, &p3, ban_until + 1000L ) == FD_REPAIR_STRAT_BAN_BAD_PROOF );
   FD_TEST( fd_repair_strat_request_failed( strat, &p3, ban_until         ) == FD_REPAIR_STRAT_BAN_BAD_PROOF );
   FD_TEST( fd_repair_strat_query( strat, &p3 )->ban_ts == ban_until + 1000L );
 
-  /* All 3 banned: pick_hint rejects banned peers, while pick falls back to non-BAD_PROOF (p1/p2, never p3). */
+  /* Hints reject banned peers.  Regular picks prefer timeout bans to
+     bad proofs. */
   FD_TEST( !fd_repair_strat_pick_hint( strat, ban_until - 1L, fd_repair_strat_find_peer( strat, &p1 ), NULL ) );
   FD_TEST( !fd_repair_strat_pick_hint( strat, ban_until - 1L, fd_repair_strat_find_peer( strat, &p2 ), NULL ) );
   FD_TEST( !fd_repair_strat_pick_hint( strat, ban_until - 1L, fd_repair_strat_find_peer( strat, &p3 ), NULL ) );
@@ -806,7 +810,7 @@ test_ban_policies_and_backward_clock_guard( void ) {
   FD_TEST( apick && !fd_pubkey_eq( &apick->id_key, &p3 ) );
   fd_repair_strat_request_failed( strat, &apick->id_key, 0L );
 
-  /* Backward clock guard: negative rtt_ns skips EWMA corruption while clearing expired_cnt; dt_ns/ban_until safe. */
+  /* A negative RTT clears the streak without changing the estimate. */
   long saved_srtt = fd_repair_strat_query( strat, &p2 )->srtt_ns;
   fd_repair_strat_request_expired( strat, &p2, ban_until, 0 );
   FD_TEST( fd_repair_strat_query( strat, &p2 )->expired_cnt == 1U );
@@ -864,7 +868,7 @@ test_ping_anti_dos_500ms_one_verify( void ) {
   fd_memcpy( bad_sig, ping, FD_REPAIR_PING_DE_SZ );
   bad_sig[ 90 ] ^= 1U;
 
-  /* Reject malformed, unknown/self, address/port mismatch, and unprobed even at small boot clock (now=2000 < 500ms)! */
+  /* Reject invalid or unsolicited pings even near startup. */
   FD_TEST( fd_repair_strat_validate_ping( strat, NULL,     132UL, ip, port_n, 2000L, 1, sha, NULL ) == FD_METRICS_ENUM_PING_REJECT_REASON_V_MALFORMED_IDX        );
   FD_TEST( fd_repair_strat_validate_ping( strat, ping,     131UL, ip, port_n, 2000L, 1, sha, NULL ) == FD_METRICS_ENUM_PING_REJECT_REASON_V_MALFORMED_IDX        );
   FD_TEST( fd_repair_strat_validate_ping( strat, bad_tag,  132UL, ip, port_n, 2000L, 1, sha, NULL ) == FD_METRICS_ENUM_PING_REJECT_REASON_V_MALFORMED_IDX        );
@@ -874,24 +878,24 @@ test_ping_anti_dos_500ms_one_verify( void ) {
   FD_TEST( fd_repair_strat_validate_ping( strat, ping,     132UL, ip, port_h, 2000L, 1, sha, NULL ) == FD_METRICS_ENUM_PING_REJECT_REASON_V_ADDRESS_MISMATCH_IDX );
   FD_TEST( fd_repair_strat_validate_ping( strat, ping,     132UL, ip, port_n, 2000L, 1, sha, NULL ) == FD_METRICS_ENUM_PING_REJECT_REASON_V_UNSOLICITED_IDX      );
 
-  /* Arm via pick at tx_t = 5000L: >500ms rejected as UNSOLICITED. */
+  /* The ping window closes after 500 ms. */
   fd_repair_strat_peer_t * picked = fd_repair_strat_pick( strat, 5000L, 0, ULONG_MAX );
   FD_TEST( picked != NULL );
   FD_TEST( fd_repair_strat_validate_ping( strat, ping, 132UL, ip, port_n, 5000L + FD_REPAIR_STRAT_PING_TTL_NS + 1L, 1, sha, NULL )
            == FD_METRICS_ENUM_PING_REJECT_REASON_V_UNSOLICITED_IDX );
 
-  /* Re-arm: sign_available==0 returns SIGN_UNAVAILABLE without burning the 1-verify budget. */
+  /* An unavailable signer leaves the verification budget intact. */
   fd_repair_strat_arm_ping( picked, 10000L );
   FD_TEST( fd_repair_strat_validate_ping( strat, ping, 132UL, ip, port_n, 11000L, 0, sha, NULL )
            == FD_METRICS_ENUM_PING_REJECT_REASON_V_SIGN_UNAVAILABLE_IDX );
 
-  /* Bad signature burns the 1-verify budget -> immediate follow-up ping is dropped UNSOLICITED! */
+  /* A bad signature consumes the single verification attempt. */
   FD_TEST( fd_repair_strat_validate_ping( strat, bad_sig, 132UL, ip, port_n, 11000L, 1, sha, NULL )
            == FD_METRICS_ENUM_PING_REJECT_REASON_V_SIGNATURE_FAILED_IDX );
   FD_TEST( fd_repair_strat_validate_ping( strat, ping, 132UL, ip, port_n, 11001L, 1, sha, NULL )
            == FD_METRICS_ENUM_PING_REJECT_REASON_V_UNSOLICITED_IDX );
 
-  /* Re-arm: valid PING accepted at boundary (tx_t + 500ms), then 2nd replay rejected UNSOLICITED! */
+  /* Accept one ping at the 500 ms boundary. */
   fd_repair_strat_arm_ping( picked, 20000L );
   fd_hash_t out_tok;
   FD_TEST( fd_repair_strat_validate_ping( strat, ping, 132UL, ip, port_n, 20000L + FD_REPAIR_STRAT_PING_TTL_NS, 1, sha, &out_tok )
@@ -900,7 +904,7 @@ test_ping_anti_dos_500ms_one_verify( void ) {
   FD_TEST( fd_repair_strat_validate_ping( strat, ping, 132UL, ip, port_n, 20001L, 1, sha, NULL )
            == FD_METRICS_ENUM_PING_REJECT_REASON_V_UNSOLICITED_IDX );
 
-  /* Re-arm: valid BLOCK_ID_PING also accepted once. */
+  /* Block-ID pings also consume one attempt. */
   fd_repair_strat_arm_ping( picked, 30000L );
   fd_memset( &out_tok, 0, sizeof(out_tok) );
   FD_TEST( fd_repair_strat_validate_ping( strat, bid_ping, 132UL, ip, port_n, 35000L, 1, sha, &out_tok )
@@ -943,7 +947,7 @@ test_pick_hint_find_peer_and_epoch_gen( void ) {
   FD_TEST( fd_repair_strat_epoch_gen( strat ) == 1U );
   FD_TEST( strat->self_staked_slot == 0U );
 
-  /* Staked peers with no ContactInfo are inactive: find_peer == UINT_MAX, pick_hint == NULL. */
+  /* Staked peers need contact information before they can be picked. */
   FD_TEST( fd_repair_strat_find_peer( strat, &self ) == UINT_MAX );
   FD_TEST( fd_repair_strat_find_peer( strat, &s1   ) == UINT_MAX );
   uint out_slot = 0xCAFEU;
@@ -954,7 +958,7 @@ test_pick_hint_find_peer_and_epoch_gen( void ) {
   FD_TEST( !fd_repair_strat_pick_hint( strat, 1000L, UINT_MAX, &out_slot ) );
   FD_TEST( out_slot == 0xCAFEU );
 
-  /* Activate s1 (ver 100), s2 (ver 200), u1 (ver 100); leave s3 without ContactInfo. */
+  /* Leave s3 without contact information. */
   FD_TEST( fd_repair_strat_contact_info_set( strat, &s1, pub_ip( 17, 1 ), net_port( 8701 ), 100U ) );
   FD_TEST( fd_repair_strat_contact_info_set( strat, &s2, pub_ip( 17, 2 ), net_port( 8702 ), 200U ) );
   FD_TEST( fd_repair_strat_contact_info_set( strat, &u1, pub_ip( 17, 3 ), net_port( 8703 ), 100U ) );
@@ -967,7 +971,7 @@ test_pick_hint_find_peer_and_epoch_gen( void ) {
   FD_TEST( u1_slot >= strat->staked_cnt && u1_slot < strat->peer_max );
   FD_TEST( fd_repair_strat_find_peer( strat, &s3 ) == UINT_MAX );
 
-  /* Eligible pick_hint commits out_cnt++, arms 500ms ping_ts, sets *opt_peer_slot, leaves pick_cnt/cursors intact. */
+  /* A hint arms the ping window without advancing the pick cursor. */
   ulong saved_pick_cnt = strat->pick_cnt;
   ulong saved_cursor[ FD_REPAIR_STRAT_BUCKET_CNT ];
   fd_memcpy( saved_cursor, strat->cursor, sizeof(saved_cursor) );
@@ -983,7 +987,7 @@ test_pick_hint_find_peer_and_epoch_gen( void ) {
   FD_TEST( !memcmp( strat->cursor, saved_cursor, sizeof(saved_cursor) ) );
   check_invariants( strat );
 
-  /* Unstaked pick_hint with NULL opt_peer_slot commits and unlinks from idle LRU cleanly. */
+  /* An unstaked pick leaves the idle list even without a slot output. */
   fd_repair_strat_peer_t const * up = fd_repair_strat_pick_hint( strat, t0 + 10L, u1_slot, NULL );
   FD_TEST( up == &strat->cur.peers[ u1_slot ] );
   FD_TEST( up->out_cnt == 1U && up->ping_ts == t0 + 10L && up->lru_kind == 0U );
@@ -991,7 +995,7 @@ test_pick_hint_find_peer_and_epoch_gen( void ) {
   fd_repair_strat_request_done( strat, &u1, 12L*1000000L, 0 );
   check_invariants( strat );
 
-  /* INFLIGHT_MAX rejection: fill s1 to cap (currently out_cnt == 1 -> 64), then 65th fails with zero mutation. */
+  /* A failed pick at capacity leaves the peer unchanged. */
   for( uint i=1U; i<FD_REPAIR_STRAT_INFLIGHT_MAX; i++ ) {
     FD_TEST( fd_repair_strat_pick_hint( strat, t0 + (long)i, s1_slot, &out_slot ) == hp );
     FD_TEST( out_slot == s1_slot );
@@ -1014,7 +1018,7 @@ test_pick_hint_find_peer_and_epoch_gen( void ) {
   }
   FD_TEST( hp->out_cnt == 0U );
 
-  /* Banned peer rejection: mutates nothing while now < ban_ts, succeeds at now == ban_ts. */
+  /* A hint becomes eligible at the ban deadline. */
   long ban_ts = fd_repair_strat_ban_until( t0 + 2000L );
   FD_TEST( fd_repair_strat_request_failed( strat, &s1, ban_ts ) == FD_REPAIR_STRAT_BAN_BAD_PROOF );
   last_ping_ts = hp->ping_ts;
@@ -1025,7 +1029,7 @@ test_pick_hint_find_peer_and_epoch_gen( void ) {
   FD_TEST( out_slot == s1_slot && hp->out_cnt == 1U && hp->ping_ts == ban_ts );
   fd_repair_strat_request_failed( strat, &s1, 0L );
 
-  /* Stale shred_version rejection: set_shred_version deactivates s2 (ver 200); defensive guard also rejects in-place mismatch. */
+  /* Reject both pruned and mismatched shred versions. */
   fd_repair_strat_set_shred_version( strat, 100U );
   FD_TEST( fd_repair_strat_find_peer( strat, &s2 ) == UINT_MAX );
   out_slot = 0x5678U;
@@ -1039,7 +1043,7 @@ test_pick_hint_find_peer_and_epoch_gen( void ) {
   strat->cur.peers[ s1_slot ].shred_version = 100U;
   FD_TEST( fd_repair_strat_find_peer( strat, &s1 ) == s1_slot );
 
-  /* Epoch 2 rotation increments epoch_gen and remaps s1/u1 slots; survives leave/join. */
+  /* Epoch rotation remaps peer slots and survives a rejoin. */
   fd_stake_weight_t ws2[ 2 ] = {
     { .key = u1, .stake = 800UL },
     { .key = s1, .stake = 600UL },
@@ -1088,10 +1092,7 @@ test_all_peers_banned_liveness_fallback( void ) {
 
   long t0 = 10L * 1000000000L;
 
-  /* Ban all 3 staked peers:
-     - s0: BAD_PROOF until t0 + 2s (earliest expiry, but BAD_PROOF!)
-     - s1: STREAK    until t0 + 8s
-     - s2: BY_ID     until t0 + 5s (earliest non-BAD_PROOF!) */
+  /* Peer s0 has the earliest expiry but is banned for a bad proof. */
   FD_TEST( fd_repair_strat_request_failed( strat, &s0, t0 + 2L*1000000000L ) == FD_REPAIR_STRAT_BAN_BAD_PROOF );
   for( uint i=0U; i<FD_REPAIR_STRAT_EXPIRED_MAX - 1U; i++ ) {
     FD_TEST( fd_repair_strat_request_expired( strat, &s1, t0 + 8L*1000000000L, 0 ) == FD_REPAIR_STRAT_BAN_NONE );
@@ -1102,7 +1103,7 @@ test_all_peers_banned_liveness_fallback( void ) {
   }
   FD_TEST( fd_repair_strat_request_expired( strat, &s2, t0 + 5L*1000000000L, 1 ) == FD_REPAIR_STRAT_BAN_BY_ID );
 
-  /* 1. u0 is unbanned: PICK_FIRST & PICK_HEDGE (even with avoid==u0) strictly prefer unbanned u0. */
+  /* Prefer the only unbanned peer even when asked to avoid it. */
   fd_repair_strat_peer_t * p = fd_repair_strat_pick_mode( strat, FD_REPAIR_STRAT_PICK_FIRST, t0, ULONG_MAX, 0UL );
   FD_TEST( p == &strat->cur.peers[ u0_slot ] );
   fd_repair_strat_request_failed( strat, &u0, 0L );
@@ -1111,7 +1112,7 @@ test_all_peers_banned_liveness_fallback( void ) {
   FD_TEST( p == &strat->cur.peers[ u0_slot ] );
   fd_repair_strat_request_failed( strat, &u0, 0L );
 
-  /* Staked-only modes have zero unbanned staked peers: fall back to earliest non-BAD_PROOF staked (s2), never u0! */
+  /* Staked picks fall back to s2, the earliest expiring timeout ban. */
   p = fd_repair_strat_pick_mode( strat, FD_REPAIR_STRAT_PICK_STAKED_HEDGE, t0, ULONG_MAX, 0UL );
   FD_TEST( p == &strat->cur.peers[ s2_slot ] );
   fd_repair_strat_request_failed( strat, &s2, 0L );
@@ -1120,18 +1121,17 @@ test_all_peers_banned_liveness_fallback( void ) {
   FD_TEST( p == &strat->cur.peers[ s2_slot ] );
   fd_repair_strat_request_failed( strat, &s2, 0L );
 
-  /* 2. Ban u0 with BAD_PROOF until t0 + 1s (earliest overall, but BAD_PROOF):
-        non-BAD_PROOF s2 (t0+5s) strictly beats BAD_PROOF u0 (t0+1s) and s0 (t0+2s) and later s1 (t0+8s). */
+  /* An earlier bad-proof expiry does not outrank a timeout ban. */
   FD_TEST( fd_repair_strat_request_failed( strat, &u0, t0 + 1L*1000000000L ) == FD_REPAIR_STRAT_BAN_BAD_PROOF );
 
-  /* pick_hint MUST still reject every banned peer even when all peers are banned. */
+  /* Hints still reject banned peers. */
   FD_TEST( !fd_repair_strat_pick_hint( strat, t0, s0_slot, NULL ) );
   FD_TEST( !fd_repair_strat_pick_hint( strat, t0, s1_slot, NULL ) );
   FD_TEST( !fd_repair_strat_pick_hint( strat, t0, s2_slot, NULL ) );
   FD_TEST( !fd_repair_strat_pick_hint( strat, t0, u0_slot, NULL ) );
 
-  /* pick_leader_hint bypasses BAN_STREAK (s1) and BAN_BY_ID (s2) without clearing ban_ts,
-     while still rejecting BAD_PROOF (s0, u0), INFLIGHT_MAX, and out-of-range slots. */
+  /* Leader hints bypass timeout bans without clearing them, but reject
+     bad proofs and saturated peers. */
   FD_TEST( !fd_repair_strat_pick_leader_hint( strat, t0, s0_slot, NULL ) );
   FD_TEST( !fd_repair_strat_pick_leader_hint( strat, t0, u0_slot, NULL ) );
   FD_TEST( !fd_repair_strat_pick_leader_hint( strat, t0, UINT_MAX, NULL ) );
@@ -1159,7 +1159,7 @@ test_all_peers_banned_liveness_fallback( void ) {
   FD_TEST( p == &strat->cur.peers[ s2_slot ] );
   fd_repair_strat_request_failed( strat, &s2, 0L );
 
-  /* With avoid==s2, hedge picks the other non-BAD_PROOF peer s1 rather than BAD_PROOF u0/s0. */
+  /* Avoiding s2 leaves s1 as the preferred timeout ban. */
   p = fd_repair_strat_pick_mode( strat, FD_REPAIR_STRAT_PICK_HEDGE, t0, (ulong)s2_slot, 0UL );
   FD_TEST( p == &strat->cur.peers[ s1_slot ] );
   fd_repair_strat_request_failed( strat, &s1, 0L );
@@ -1168,7 +1168,7 @@ test_all_peers_banned_liveness_fallback( void ) {
   FD_TEST( p == &strat->cur.peers[ s1_slot ] );
   fd_repair_strat_request_failed( strat, &s1, 0L );
 
-  /* 3. Saturate non-BAD_PROOF peers s2 and s1 to INFLIGHT_MAX -> falls back to earliest BAD_PROOF (u0 for FIRST, s0 for ESCAPE). */
+  /* Saturating s1 and s2 leaves only peers banned for bad proofs. */
   for( uint i=0U; i<FD_REPAIR_STRAT_INFLIGHT_MAX; i++ ) {
     FD_TEST( fd_repair_strat_pick_mode( strat, FD_REPAIR_STRAT_PICK_FIRST, t0, ULONG_MAX, 0UL ) == &strat->cur.peers[ s2_slot ] );
   }
@@ -1180,7 +1180,7 @@ test_all_peers_banned_liveness_fallback( void ) {
   p = fd_repair_strat_pick_mode( strat, FD_REPAIR_STRAT_PICK_ESCAPE, t0, ULONG_MAX, 99UL );
   FD_TEST( p == &strat->cur.peers[ s0_slot ] );
 
-  /* 4. Saturate remaining peers u0 and s0 to INFLIGHT_MAX -> ALL modes return NULL! */
+  /* No pick mode can use a saturated peer. */
   for( uint i=1U; i<FD_REPAIR_STRAT_INFLIGHT_MAX; i++ ) {
     FD_TEST( fd_repair_strat_pick_mode( strat, FD_REPAIR_STRAT_PICK_FIRST, t0, ULONG_MAX, 0UL ) == &strat->cur.peers[ u0_slot ] );
   }
@@ -1192,7 +1192,6 @@ test_all_peers_banned_liveness_fallback( void ) {
   FD_TEST( !fd_repair_strat_pick_mode( strat, FD_REPAIR_STRAT_PICK_STAKED_HEDGE, t0, ULONG_MAX, 0UL ) );
   FD_TEST( !fd_repair_strat_pick_mode( strat, FD_REPAIR_STRAT_PICK_ESCAPE,       t0, ULONG_MAX, 0UL ) );
 
-  /* Drain all in-flight slots cleanly. */
   for( uint i=0U; i<FD_REPAIR_STRAT_INFLIGHT_MAX; i++ ) {
     fd_repair_strat_request_failed( strat, &s0, 0L );
     fd_repair_strat_request_failed( strat, &s1, 0L );
@@ -1200,9 +1199,7 @@ test_all_peers_banned_liveness_fallback( void ) {
     fd_repair_strat_request_failed( strat, &u0, 0L );
   }
 
-  /* 5. BAD_PROOF expiry hygiene: at t1 = t0 + 3s, s0's BAD_PROOF (t0+2s) has expired.
-        Applying a fresh STREAK ban to s0 until t0+15s must NOT inherit BAD_PROOF status,
-        so s0 (non-BAD_PROOF, t0+15s) strictly beats s1/s2/u0 once they are BAD_PROOF banned! */
+  /* A new timeout ban does not inherit an expired bad-proof ban. */
   long t1 = t0 + 3L*1000000000L;
   FD_TEST( fd_repair_strat_request_failed( strat, &u0, t0 + 10L*1000000000L ) == FD_REPAIR_STRAT_BAN_BAD_PROOF );
   FD_TEST( fd_repair_strat_request_failed( strat, &s1, t0 + 11L*1000000000L ) == FD_REPAIR_STRAT_BAN_BAD_PROOF );
@@ -1289,7 +1286,8 @@ test_randomized_stress( void ) {
           FD_TEST( p->in_use && p->ip4 && p->out_cnt <= FD_REPAIR_STRAT_INFLIGHT_MAX );
           if( staked ) FD_TEST( slot < strat->staked_cnt );
           if( p->ban_ts > now ) {
-            /* Banned fallback is ONLY allowed when zero unbanned eligible peers existed. */
+            /* Only fall back to a banned peer if no unbanned peer is
+               eligible. */
             for( ulong k=0UL; k<end; k++ ) {
               if( k == slot ) continue;
               fd_repair_strat_peer_t const * q = &strat->cur.peers[ k ];
@@ -1297,7 +1295,7 @@ test_randomized_stress( void ) {
             }
           }
         } else {
-          /* NULL is ONLY allowed when zero eligible peers (banned or unbanned) existed. */
+          /* No eligible peer remains, including banned peers. */
           for( ulong k=0UL; k<end; k++ ) {
             fd_repair_strat_peer_t const * q = &strat->cur.peers[ k ];
             FD_TEST( !q->in_use || !q->ip4 || q->out_cnt >= FD_REPAIR_STRAT_INFLIGHT_MAX );

@@ -1,3 +1,4 @@
+#define _GNU_SOURCE /* MAP_ANONYMOUS */
 #include "fd_repair.h"
 #include "fd_repair_serde.h"
 #include "fd_rserve.h"
@@ -290,7 +291,7 @@ check_invariants( fd_repair_t const * self ) {
     }
     FD_TEST( ref );
     FD_TEST( !(fec->is_block_header && fec->is_update_parent) );
-    if( fec->is_block_header || fec->is_update_parent ) {
+    if( fec->is_block_header || (fec->is_update_parent && fd_is_start_of_window( fec->slot )) ) {
       FD_TEST( fec->marker_idx != null_marker );
       FD_TEST( (ulong)fec->marker_idx < fd_repair_marker_pool_max( self->marker_pool ) );
       marker_ref_cnt++;
@@ -302,7 +303,7 @@ check_invariants( fd_repair_t const * self ) {
   FD_TEST( marker_ref_cnt == fd_repair_marker_pool_used( self->marker_pool ) );
 }
 
-/* Shred & FEC construction helpers. */
+/* Shred and FEC construction helpers. */
 
 static void
 insert_shred_hdr( fd_repair_t *     self,
@@ -544,7 +545,7 @@ setup_repair( uchar *           buf,
   return r;
 }
 
-/* Test 1: Lifecycle, footprint sizing, 4-byte fecs[], and bitmap helpers. */
+/* Lifecycle, footprint sizing, 4-byte fecs[], and bitmap helpers. */
 
 static void
 test_lifecycle_and_sizing( void ) {
@@ -617,7 +618,7 @@ test_lifecycle_and_sizing( void ) {
   FD_TEST( fd_repair_delete( test_mem ) == test_mem );
 }
 
-/* Test 2: Non-mutating slot_meta query, strict [root+1, root+slot_max)
+/* Non-mutating slot_meta query, strict [root+1, root+slot_max)
    bounds, >7 equivocation cap, and zero-abort pool exhaustion safety. */
 
 static void
@@ -647,7 +648,7 @@ test_non_mutating_queries_and_window_bounds( void ) {
   fd_repair_init( r, 100UL, &root, 1 );
 
   /* Non-mutating slot_meta_query regression: querying uninitialized or
-     aliasing (slot + slot_max) MUST NOT overwrite live slot_meta! */
+     aliasing (slot + slot_max) must not overwrite live slot_meta. */
   FD_TEST( !fd_repair_slot_meta_query( r, 105UL ) );
   FD_TEST( r->slot_meta[ 105UL % TEST_SLOT_MAX ].slot == ULONG_MAX );
 
@@ -693,18 +694,18 @@ test_non_mutating_queries_and_window_bounds( void ) {
   }
   check_invariants( r );
 
-  /* Finalizing an 8th unseen block_id prunes the 7 notarized competitors and succeeds! */
+  /* Finalizing an 8th unseen block_id prunes the 7 notarized competitors and succeeds. */
   fd_mr32_t win_id = mk_mr32( 103UL, 999UL );
   fd_repair_blk_t * win = fd_repair_blk_finalized( r, 103UL, &win_id, 50L );
   FD_TEST( win && win->is_finalized && win->role == FD_REPAIR_ROLE_FINAL );
-  FD_TEST( fd_repair_blk_query_eager( r, 103UL ) != NULL ); /* Honest incomplete Turbine stays alive! */
+  FD_TEST( fd_repair_blk_query_eager( r, 103UL ) != NULL ); /* Honest incomplete Turbine stays alive. */
   check_invariants( r );
 
-  /* fec_pool exhaustion safety: tiny fec_max=4, slot_max=2 (fec_total=132) flooded with incomplete FECs
-     never aborts and never evicts completed above-root FECs. */
-  ulong tiny_fp = fd_repair_footprint( 2UL, 4UL, 256UL );
-  FD_TEST( tiny_fp <= sizeof(scratch_mem) );
-  fd_repair_t * tiny = fd_repair_join( fd_repair_new( scratch_mem, 2UL, 4UL, 256UL, 55UL ) );
+  /* fec_pool exhaustion safety: tiny fec_max=4, slot_max=3 (fec_total=196, window [11, 13)) flooded with
+     incomplete FECs never aborts and never evicts completed above-root FECs. */
+  ulong tiny_fp = fd_repair_footprint( 3UL, 4UL, 256UL );
+  FD_TEST( tiny_fp && tiny_fp <= sizeof(scratch_mem) );
+  fd_repair_t * tiny = fd_repair_join( fd_repair_new( scratch_mem, 3UL, 4UL, 256UL, 55UL ) );
   fd_repair_init( tiny, 10UL, &root, 1 );
 
   fd_mr32_t cmpl_mr = mk_mr32( 11UL, 0UL );
@@ -714,22 +715,31 @@ test_non_mutating_queries_and_window_bounds( void ) {
     fd_mr32_t flood_mr = mk_mr32( 12UL, 1000UL + k );
     insert_shred_data( tiny, 12UL, 10UL, k, 1U, 0, 0, &flood_mr, 0, 2L );
   }
+  FD_TEST( fd_repair_fec_pool_free( tiny->fec_pool ) == 0UL );
   FD_TEST( fd_repair_fec_query( tiny, 11UL, 0U, &cmpl_key ) != NULL );
+  FD_TEST( fd_repair_fec_query( tiny, 11UL, 0U, &cmpl_key )->fec_complete );
+  check_invariants( tiny );
+
+  /* Evicting an incomplete FEC returns its fec_pool element. */
+  fd_mr_t flood_key = { .mr32 = mk_mr32( 12UL, 1000UL ) };
+  fd_repair_fec_evicted( tiny, 12UL, 0U, &flood_key );
+  FD_TEST( fd_repair_fec_pool_free( tiny->fec_pool ) == 1UL );
+  FD_TEST( !fd_repair_fec_query( tiny, 12UL, 0U, &flood_key ) );
   FD_TEST( fd_repair_fec_query( tiny, 11UL, 0U, &cmpl_key )->fec_complete );
   check_invariants( tiny );
   fd_repair_fini( tiny );
   fd_repair_fini( r );
 }
 
-/* Test 3: Explicit blk->role, 3 role treaps, multi-NOTAR equivocation
-   (fixing 1cbc2 single-notar_blk_idx demotion), and promotion flag reset. */
+/* Explicit blk->role, 3 role treaps, multi-NOTAR equivocation, and
+   promotion flag reset. */
 
 static void
 test_roles_treaps_and_equivocation( void ) {
   fd_mr32_t root = mk_mr32( 0UL, 0xEEUL );
   fd_repair_t * r = setup_repair( test_mem, 0UL, &root, 1 );
 
-  /* Insert 7 NOTAR equivocations in slot 5: ALL 7 stay ROLE_NOTAR in treaps[ROLE_NOTAR]! */
+  /* Insert 7 NOTAR equivocations in slot 5: all 7 stay ROLE_NOTAR in treaps[ROLE_NOTAR]. */
   fd_repair_blk_t * eq_blks[ FD_VOTOR_EQVOC_MAX ];
   for( ulong i=0UL; i<FD_VOTOR_EQVOC_MAX; i++ ) {
     fd_mr32_t id = mk_mr32( 5UL, i + 1UL );
@@ -759,12 +769,11 @@ test_roles_treaps_and_equivocation( void ) {
   FD_TEST( e4 && e4->slot == 4UL );
 
   /* Set scheduler request flags on eq_blks[2], then promote NOTAR -> FINAL:
-     all scheduler bitmaps & flags must reset and eq_blks[2] must enter final_treap. */
+     all scheduler bitmaps and flags must reset and eq_blks[2] must enter final_treap. */
   fd_repair_blk_t * target = eq_blks[ 2 ];
-  target->wait_fec_cnt = 5U;
-  target->meta_req     = 1;
-  target->highest_req  = 1;
-  target->orphan_req   = 1;
+  target->meta_req    = 1;
+  target->highest_req = 1;
+  target->orphan_req  = 1;
   fd_repair_blk_root_req_set( target, 3U );
   fd_repair_blk_shred_req_set( target, 7U );
 
@@ -772,8 +781,8 @@ test_roles_treaps_and_equivocation( void ) {
   FD_TEST( fd_repair_blk_finalized( r, 5UL, &target_id, 10L ) == target );
   FD_TEST( target->role == FD_REPAIR_ROLE_FINAL );
   FD_TEST( target->in_treap && fd_repair_treap_ele_cnt( r->treaps[ FD_REPAIR_ROLE_FINAL ] ) == 1UL );
-  FD_TEST( fd_repair_treap_ele_cnt( r->treaps[ FD_REPAIR_ROLE_NOTAR ] ) == 0UL ); /* Competitors pruned! */
-  FD_TEST( target->wait_fec_cnt == 0U && !target->meta_req && !target->highest_req && !target->orphan_req );
+  FD_TEST( fd_repair_treap_ele_cnt( r->treaps[ FD_REPAIR_ROLE_NOTAR ] ) == 0UL ); /* Competitors pruned. */
+  FD_TEST( !target->meta_req && !target->highest_req && !target->orphan_req );
   FD_TEST( !fd_repair_blk_root_req_test( target, 3U ) );
   FD_TEST( !fd_repair_blk_shred_req_test( target, 7U ) );
 
@@ -784,8 +793,8 @@ test_roles_treaps_and_equivocation( void ) {
   fd_repair_fini( r );
 }
 
-/* Test 4: Centralized parent inheritance — role & is_notarized inherited,
-   is_finalized NEVER propagated to parents, identical regardless of order! */
+/* Parent inheritance: role and is_notarized are inherited, is_finalized
+   is never propagated to parents, identical regardless of order. */
 
 static void
 test_parent_inheritance_order_independence( void ) {
@@ -804,13 +813,13 @@ test_parent_inheritance_order_independence( void ) {
     fd_repair_slot_invalidated( r, 3UL, 1, 0L );
 
     if( final_first ) {
-      /* FINAL on slot 3 BEFORE parent metadata arrives. */
+      /* FINAL on slot 3 before parent metadata arrives. */
       FD_TEST( fd_repair_blk_finalized( r, 3UL, &id3, 10L ) );
       FD_TEST( fd_repair_blk_parented( r, 3UL, &id3, 2UL, &id2, 1U, 11L ) );
       FD_TEST( fd_repair_blk_parented( r, 2UL, &id2, 1UL, &id1, 1U, 12L ) );
       FD_TEST( !fd_repair_blk_parented( r, 1UL, &id1, 0UL, &root, 1U, 13L ) );
     } else {
-      /* NOTAR + parent metadata FIRST, THEN FINAL on slot 3. */
+      /* NOTAR + parent metadata first, then FINAL on slot 3. */
       FD_TEST( fd_repair_blk_notarized( r, 3UL, &id3 ) );
       FD_TEST( fd_repair_blk_parented( r, 3UL, &id3, 2UL, &id2, 1U, 11L ) );
       FD_TEST( fd_repair_blk_parented( r, 2UL, &id2, 1UL, &id1, 1U, 12L ) );
@@ -824,7 +833,7 @@ test_parent_inheritance_order_independence( void ) {
     FD_TEST( b1 && b2 && b3 );
 
     /* Scheduling priority role == FINAL on all three, is_notarized == 1 on all three,
-       but is_finalized == 1 ONLY on b3! */
+       but is_finalized == 1 only on b3. */
     FD_TEST( b1->role == FD_REPAIR_ROLE_FINAL && b1->is_notarized && !b1->is_finalized );
     FD_TEST( b2->role == FD_REPAIR_ROLE_FINAL && b2->is_notarized && !b2->is_finalized );
     FD_TEST( b3->role == FD_REPAIR_ROLE_FINAL && b3->is_notarized &&  b3->is_finalized );
@@ -853,11 +862,11 @@ test_parent_inheritance_order_independence( void ) {
   }
 }
 
-/* Test 5: Intrusive deliver_q O(1) unlink regressions (eliminating 1cbc2's
-   value-tuple reasm_deque UAF on prune, skip, finalize, and root_advanced). */
+/* Intrusive deliver_q O(1) unlink on prune, skip, finalize, and
+   root_advanced while the block is queued. */
 
 static void
-test_intrusive_deliver_q_uaf_regressions( void ) {
+test_deliver_q_unlink_on_prune( void ) {
   fd_mr32_t root = mk_mr32( 0UL, 0xEEUL );
   fd_repair_t * r = setup_repair( test_mem, 0UL, &root, 1 );
 
@@ -877,7 +886,7 @@ test_intrusive_deliver_q_uaf_regressions( void ) {
   FD_TEST( a->in_deliver_q );
 
   /* Finalize competing block B on slot 1 -> prunes A while A is in deliver_q,
-     then reallocate A's blk_pool slot for slot 2! */
+     then reallocate A's blk_pool slot for slot 2. */
   uint a_idx    = (uint)fd_repair_blk_pool_idx( r->blk_pool, a );
   uint a_gen    = a->gen;
   fd_mr32_t idB = mk_mr32( 1UL, 0xB0UL );
@@ -913,7 +922,7 @@ test_intrusive_deliver_q_uaf_regressions( void ) {
   fd_repair_fini( r );
 }
 
-/* Test 6: 1-FEC post-delivery is_finalized redelivery, including dead-then-
+/* 1-FEC post-delivery is_finalized redelivery, including dead-then-
    finalized hard-fork detection for Replay's bhm_map. */
 
 static void
@@ -943,7 +952,7 @@ test_post_delivery_finalized_redelivery_and_hard_fork( void ) {
   FD_TEST( blk->delivered_all && !blk->final_delivered );
   FD_TEST( !fd_repair_deliver_pop( r, &out, NULL, &need_rserve ) );
 
-  /* Votor finalizes slot 1 AFTER all 3 FECs were delivered -> re-emits ONLY FEC 2 with is_finalized==1! */
+  /* Votor finalizes slot 1 after all 3 FECs were delivered -> re-emits only FEC 2 with is_finalized==1. */
   FD_TEST( fd_repair_blk_finalized( r, 1UL, &dmr, 50L ) == blk );
   FD_TEST( fd_repair_deliver_pop( r, &out, NULL, &need_rserve ) );
   FD_TEST( out.slot == 1UL && out.fec_set_idx == 2U * FD_FEC_SHRED_CNT );
@@ -956,7 +965,7 @@ test_post_delivery_finalized_redelivery_and_hard_fork( void ) {
   FD_TEST( fd_repair_blk_finalized( r, 1UL, &dmr, 60L ) == blk );
   FD_TEST( !fd_repair_deliver_pop( r, &out, NULL, &need_rserve ) );
 
-  /* Dead-then-finalized hard-fork case on slot 2: still emits 1-FEC is_finalized notification! */
+  /* Dead-then-finalized hard-fork case on slot 2: still emits 1-FEC is_finalized notification. */
   fd_mr32_t n0 = mk_mr32( 2UL, 0UL );
   insert_shred_hdr( r, 2UL, 1UL, 1UL, &dmr, &n0, 1, 70L );
   complete_hdr_fec( r, 2UL, 1UL, &dmr, 1, &n0, 0, 71L );
@@ -971,7 +980,7 @@ test_post_delivery_finalized_redelivery_and_hard_fork( void ) {
   fd_repair_fini( r );
 }
 
-/* Test 7: Parent-independent leader fast-path, out-of-order first FEC,
+/* Parent-independent leader fast-path, out-of-order first FEC,
    0->1 leader promotion, conflicting pre-leader FEC cleanup, and AGAIN backfill. */
 
 static void
@@ -986,8 +995,8 @@ test_leader_fast_path_and_promotion( void ) {
   complete_hdr_fec( r, 1UL, 0UL, &root, 1, &m1, 0, 2L );
   r->reconsume = 1;
 
-  /* Leader slot 5 whose parent (slot 4, unheld_p4) is NOT in blk_map!
-     Out-of-order FEC 1 (!slot_complete) arrives first -> delivered at HEAD immediately! */
+  /* Leader slot 5 whose parent (slot 4, unheld_p4) is not in blk_map.
+     Out-of-order FEC 1 (!slot_complete) arrives first -> delivered at head immediately. */
   fd_mr32_t unheld_p4 = mk_mr32( 4UL, 99UL );
   fd_mr32_t l0 = mk_mr32( 5UL, 0UL ), l1 = mk_mr32( 5UL, 1UL ), l2 = mk_mr32( 5UL, 2UL );
   complete_fec( r, 5UL, 4UL, 1U, 1, 0, &l1, NULL, NULL, 1, 0, 10L );
@@ -1000,9 +1009,9 @@ test_leader_fast_path_and_promotion( void ) {
   int need_rserve = 0;
   FD_TEST( fd_repair_deliver_pop( r, &out, NULL, &need_rserve ) );
   FD_TEST( out.slot == 5UL && out.fec_set_idx == FD_FEC_SHRED_CNT && out.is_leader && !out.slot_complete );
-  FD_TEST( r->reconsume == 1 ); /* Leader MUST NOT clear pending reconsume! */
+  FD_TEST( r->reconsume == 1 ); /* Leader must not clear pending reconsume. */
 
-  /* Complete FEC 0 (header) and FEC 2 (slot_complete) -> delivers 0, 1, 2 with computed DMR & rserve! */
+  /* Complete FEC 0 (header) and FEC 2 (slot_complete) -> delivers 0, 1, 2 with computed DMR and rserve. */
   complete_hdr_fec( r, 5UL, 4UL, &unheld_p4, 0, &l0, 1, 11L );
   complete_fec    ( r, 5UL, 4UL, 2U, 1, 1,   &l2, NULL, NULL, 1, 0, 12L );
   FD_TEST( lblk->has_dmr && !memcmp( lblk->dmr.uc, compute_ref_dmr( 4UL, &unheld_p4, (fd_mr32_t[]){ l0, l1, l2 }, 3U ).uc, 32UL ) );
@@ -1012,12 +1021,12 @@ test_leader_fast_path_and_promotion( void ) {
   FD_TEST( fd_repair_deliver_pop( r, &out, NULL, &need_rserve ) && out.slot == 5UL && out.fec_set_idx == 64U && out.slot_complete && need_rserve );
   FD_TEST( r->reconsume == 1 );
 
-  /* Now slot 1 pops and consumes reconsume! */
+  /* Now slot 1 pops and consumes reconsume. */
   FD_TEST( fd_repair_deliver_pop( r, &out, NULL, NULL ) && out.slot == 1UL && !out.is_leader );
   FD_TEST( r->reconsume == 0 );
 
   /* 0 -> 1 leader promotion after bogus/conflicting Turbine shred + invalidation + AGAIN mask backfill:
-     verify zero fec_pool leak! */
+     verify zero fec_pool leak. */
   fd_mr32_t stale_mr = mk_mr32( 6UL, 88UL ), real_mr = mk_mr32( 6UL, 1UL );
   insert_shred_hdr( r, 6UL, 0UL, 0UL, &root, &stale_mr, 0, 20L );
   fd_repair_slot_invalidated( r, 6UL, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_MERKLE_ROOT_MISMATCH, 21L );
@@ -1027,11 +1036,11 @@ test_leader_fast_path_and_promotion( void ) {
   fd_repair_blk_t * b6 = fd_repair_blk_query_eager( r, 6UL );
   FD_TEST( b6 && b6->is_leader && b6->has_dmr && !fd_repair_slot_meta_query( r, 6UL )->invalidated );
 
-  /* Conflicting non-leader shred on active leader slot 6 is ignored without leaking fec_pool! */
+  /* Conflicting non-leader shred on active leader slot 6 is ignored without leaking fec_pool. */
   fd_mr32_t byz_mr = mk_mr32( 6UL, 99UL );
   insert_shred_data( r, 6UL, 0UL, 0U, 5U, 0, 0, &byz_mr, 0, 23L );
 
-  /* FEC_COMPLETE_AGAIN does not set masks, then real FEC_COMPLETE backfills masks once! */
+  /* FEC_COMPLETE_AGAIN does not set masks, then real FEC_COMPLETE backfills masks once. */
   fd_mr_t real_key = { .mr32 = real_mr };
   fd_repair_fec_t * f6 = fd_repair_fec_query( r, 6UL, 0U, &real_key );
   FD_TEST( f6 && !f6->masks_set && f6->data_rcvd == 0U );
@@ -1046,7 +1055,7 @@ test_leader_fast_path_and_promotion( void ) {
   fd_repair_fini( r );
 }
 
-/* Test 8: Honest Turbine + Cert coexistence and bidirectional stream-preserving
+/* Honest Turbine + Cert coexistence and bidirectional stream-preserving
    dedup() across all (eager->delivered_any, notar->delivered_any) combinations. */
 
 static void
@@ -1057,7 +1066,7 @@ test_honest_coexistence_and_bidirectional_dedup( void ) {
   fd_mr32_t dmr1 = compute_ref_dmr( 0UL, &root, (fd_mr32_t[]){ m0, m1 }, 2U );
 
   /* Case A (eager->delivered_any == 1, notar->delivered_any == 0):
-     Replay opened {slot=1, 0} -> dedup keeps eager (is_known == 0)! */
+     Replay opened {slot=1, 0} -> dedup keeps eager (is_known == 0). */
   {
     report_spy_t spy = { 0 };
     fd_repair_t * r  = setup_repair( test_mem, 0UL, &root, 1 );
@@ -1065,7 +1074,7 @@ test_honest_coexistence_and_bidirectional_dedup( void ) {
     insert_shred_hdr( r, 1UL, 0UL, 0UL, &root, &m0, 0, 10L );
     complete_hdr_fec( r, 1UL, 0UL, &root, 0, &m0, 0, 11L );
 
-    /* NOTAR arrives while Turbine is mid-flight -> MUST NOT cancel honest Turbine! */
+    /* NOTAR arrives while Turbine is mid-flight -> must not cancel honest Turbine. */
     fd_repair_blk_t * notar = fd_repair_blk_notarized( r, 1UL, &dmr1 );
     fd_repair_blk_t * eager = fd_repair_blk_query_eager( r, 1UL );
     FD_TEST( notar && eager && notar != eager && !fd_repair_slot_meta_query( r, 1UL )->invalidated );
@@ -1090,7 +1099,7 @@ test_honest_coexistence_and_bidirectional_dedup( void ) {
      Window-start slot 4 where eager's prefix bank is stalled on dead_fec_idx
      before delivering, so notar opens {slot=4, dmr4} (is_known == 1); when
      Turbine finishes FEC 1 (completing dmr4), dedup keeps notar (is_known == 1)
-     and donates FEC 1 without switching Replay's stream key mid-slot! */
+     and donates FEC 1 without switching Replay's stream key mid-slot. */
   {
     report_spy_t spy = { 0 };
     fd_repair_t * r  = setup_repair( test_mem, 0UL, &root, 1 );
@@ -1108,15 +1117,15 @@ test_honest_coexistence_and_bidirectional_dedup( void ) {
     fd_repair_blk_t * eager = fd_repair_blk_query_eager( r, 4UL );
     FD_TEST( eager && !eager->delivered_any );
 
-    /* Prefix SLOT_DEAD stalls eager before eager pops -> wakes notar to deliver FEC 0! */
+    /* Prefix SLOT_DEAD stalls eager before eager pops -> wakes notar to deliver FEC 0. */
     fd_repair_blk_dead( r, 4UL, &mr32_null, 0U );
     fd_repair_out_fec_t out;
     FD_TEST( fd_repair_deliver_pop( r, &out, NULL, NULL ) );
     FD_TEST( out.slot == 4UL && out.fec_set_idx == 0U && out.is_known == 1 );
     FD_TEST( notar->delivered_any && !eager->delivered_any );
 
-    /* Turbine completes FEC 1 BEFORE notar even got FecSetRoot(FEC 1) ->
-       dedup keeps notar (is_known == 1), donates FEC 1, and delivers FEC 1 on {4, dmr4}! */
+    /* Turbine completes FEC 1 before notar even got FecSetRoot(FEC 1) ->
+       dedup keeps notar (is_known == 1), donates FEC 1, and delivers FEC 1 on {4, dmr4}. */
     complete_fec( r, 4UL, 0UL, 1U, 1, 1, &f1, NULL, NULL, 0, 0, 13L );
     drain_reports( r, &spy );
     FD_TEST( fd_repair_blk_query( r, 4UL, &dmr4 ) == notar );
@@ -1129,7 +1138,7 @@ test_honest_coexistence_and_bidirectional_dedup( void ) {
   }
 
   /* Case C (0, 0): Both eager and notar complete on slot 2 while parent slot 1 is unheld ->
-     dedup keeps notar (is_known == 1) and transfers eager's children! */
+     dedup keeps notar (is_known == 1) and transfers eager's children. */
   {
     report_spy_t spy = { 0 };
     fd_repair_t * r  = setup_repair( test_mem, 0UL, &root, 1 );
@@ -1147,7 +1156,7 @@ test_honest_coexistence_and_bidirectional_dedup( void ) {
     complete_hdr_fec( r, 3UL, 2UL, &dmr2, 1, &s3_m0, 0, 13L );
     FD_TEST( !fd_repair_has_deliverable( r ) );
 
-    /* Complete slot 1 -> cascades through n2 (is_known == 1) then slot 3 (is_known == 0)! */
+    /* Complete slot 1 -> cascades through n2 (is_known == 1) then slot 3 (is_known == 0). */
     insert_shred_hdr( r, 1UL, 0UL, 0UL, &root, &m0, 0, 14L );
     complete_hdr_fec( r, 1UL, 0UL, &root, 0, &m0, 0, 15L );
     complete_fec    ( r, 1UL, 0UL, 1U, 1, 1, &m1, NULL, NULL, 0, 0, 16L );
@@ -1163,7 +1172,7 @@ test_honest_coexistence_and_bidirectional_dedup( void ) {
   }
 }
 
-/* Test 9: O(depth) LCRS ancestry walk on REPLAY_SIG_MISSING_FEC, fork
+/* O(depth) LCRS ancestry walk on REPLAY_SIG_MISSING_FEC, fork
    isolation, contiguous reconsumption, and evicted past-leader replay. */
 
 static void
@@ -1191,22 +1200,22 @@ test_missing_fec_lcrs_reconsume( void ) {
   FD_TEST( b4->delivered_all && b4->cons_fec_cnt == 1U );
 
   /* Queue FEC 0 of slot 3 (parent d2) on deliver_q, then fire fd_repair_missing_fec()
-     with NO new network packets! */
+     with no new network packets. */
   fd_mr32_t m30 = mk_mr32( 3UL, 0UL ), m31 = mk_mr32( 3UL, 1UL );
   complete_hdr_fec( r, 3UL, 2UL, &d2, 0, &m30, 0, 14L );
   FD_TEST( fd_repair_has_deliverable( r ) );
 
   fd_repair_missing_fec( r );
-  FD_TEST( r->reconsume == 0 ); /* Immediately triggered on deliver_q head! */
-  FD_TEST( b4->delivered_all && b4->cons_fec_cnt == 1U ); /* Unrelated fork 2 untouched! */
+  FD_TEST( r->reconsume == 0 ); /* Immediately triggered on deliver_q head. */
+  FD_TEST( b4->delivered_all && b4->cons_fec_cnt == 1U ); /* Unrelated fork 2 untouched. */
 
   /* Also queue fork 2's child slot 5 while reconsume is active: reconsumed chain
-     (1 -> 2 -> 3) MUST stay contiguous ahead of slot 5! */
+     (1 -> 2 -> 3) must stay contiguous ahead of slot 5. */
   fd_mr32_t m5 = mk_mr32( 5UL, 0UL );
   complete_hdr_fec( r, 5UL, 4UL, &b4->dmr, 1, &m5, 0, 15L );
 
   /* Past leader slot 1 reconsumes with is_leader == 0 and non-zero block_id so Replay
-     can rebuild an evicted bank without hitting PROCESS_FEC_SKIP! */
+     can rebuild an evicted bank without hitting PROCESS_FEC_SKIP. */
   FD_TEST( fd_repair_deliver_pop( r, &out, NULL, NULL ) && out.slot == 1UL && !out.is_leader && !memcmp( out.block_id.uc, d1.uc, 32UL ) );
   FD_TEST( fd_repair_deliver_pop( r, &out, NULL, NULL ) && out.slot == 2UL && out.fec_set_idx == 0U );
   FD_TEST( fd_repair_deliver_pop( r, &out, NULL, NULL ) && out.slot == 2UL && out.fec_set_idx == 32U );
@@ -1214,7 +1223,7 @@ test_missing_fec_lcrs_reconsume( void ) {
   FD_TEST( fd_repair_deliver_pop( r, &out, NULL, NULL ) && out.slot == 5UL && out.fec_set_idx == 0U );
   FD_TEST( !fd_repair_deliver_pop( r, &out, NULL, NULL ) );
 
-  /* Empty deliver_q when fd_repair_missing_fec() arrives: arms reconsume = 1 until FEC 1 of slot 3 arrives! */
+  /* Empty deliver_q when fd_repair_missing_fec() arrives: arms reconsume = 1 until FEC 1 of slot 3 arrives. */
   fd_repair_missing_fec( r );
   FD_TEST( r->reconsume == 1 );
   complete_fec( r, 3UL, 2UL, 1U, 1, 1, &m31, NULL, NULL, 0, 0, 16L );
@@ -1230,15 +1239,15 @@ test_missing_fec_lcrs_reconsume( void ) {
   fd_repair_fini( r );
 }
 
-/* Test 10: Full 6-rule Turbine UpdateParent, all 6 arrival orders,
+/* Full 6-rule Turbine UpdateParent, all 6 arrival orders,
    SLOT_DEAD prefix rescue, and By-ID FLH UpdateParent prefix-skip. */
 
 static void
 test_update_parent_turbine_and_by_id_flh( void ) {
   fd_mr32_t root = mk_mr32( 0UL, 0xEEUL );
 
-  /* 10a: All 6 arrival orders of (shred_up 32k, last_dc k-1, complete k-1, complete k)
-     guarantee FEC k is NEVER delivered on the old parent! */
+  /* All 6 arrival orders of (shred_up 32k, last_dc k-1, complete k-1, complete k)
+     guarantee FEC k is never delivered on the old parent. */
   static int const orders[ 6 ][ 4 ] = {
     { 0, 1, 2, 3 }, { 0, 1, 3, 2 }, { 0, 3, 1, 2 },
     { 1, 0, 2, 3 }, { 1, 0, 3, 2 }, { 1, 2, 0, 3 }
@@ -1287,7 +1296,7 @@ test_update_parent_turbine_and_by_id_flh( void ) {
     fd_repair_fini( r );
   }
 
-  /* 10b: SLOT_DEAD prefix rescue vs post-marker death! */
+  /* SLOT_DEAD prefix rescue vs post-marker death. */
   {
     fd_repair_t * r = setup_repair( test_mem, 0UL, &root, 1 );
     fd_mr32_t m1 = mk_mr32( 1UL, 0UL ), m3 = mk_mr32( 3UL, 0UL );
@@ -1303,24 +1312,24 @@ test_update_parent_turbine_and_by_id_flh( void ) {
     complete_hdr_fec( r, 4UL, 3UL, &d3, 0, &m40, 0, 4L );
     FD_TEST( fd_repair_deliver_pop( r, &out, NULL, NULL ) && out.slot == 4UL && out.fec_set_idx == 0U );
 
-    /* Optimistic prefix dies at FEC 0 BEFORE UpdateParent is known -> held, NOT invalidated! */
+    /* Optimistic prefix dies at FEC 0 before UpdateParent is known -> held, not invalidated. */
     fd_repair_blk_dead( r, 4UL, &mr32_null, 0U );
     FD_TEST( !fd_repair_slot_meta_query( r, 4UL )->invalidated );
     complete_fec( r, 4UL, 3UL, 1U, 1, 0, &m41, NULL, NULL, 0, 0, 5L );
-    FD_TEST( !fd_repair_deliver_pop( r, &out, NULL, NULL ) ); /* FEC 1 held while dead_fec_idx != UINT_MAX! */
+    FD_TEST( !fd_repair_deliver_pop( r, &out, NULL, NULL ) ); /* FEC 1 held while dead_fec_idx != UINT_MAX. */
 
-    /* UpdateParent at FEC 2 rescues slot 4 onto slot 1 (preserving blk->orphan_req bijection)! */
+    /* UpdateParent at FEC 2 rescues slot 4 onto slot 1 (preserving blk->orphan_req bijection). */
     fd_repair_blk_query_eager( r, 4UL )->orphan_req = 1;
     fd_update_parent_t upd = { .new_parent_slot = 1UL, .new_parent_block_id = hash_of( &d1 ) };
     complete_fec( r, 4UL, 3UL, 2U, 1, 0, &m42, NULL, &upd, 0, 0, 6L );
     FD_TEST( fd_repair_blk_query_eager( r, 4UL )->orphan_req == 1 );
     FD_TEST( fd_repair_deliver_pop( r, &out, NULL, NULL ) && out.slot == 4UL && out.fec_set_idx == 64U && out.parent_slot == 1UL );
 
-    /* Late SLOT_DEAD for old prefix (latest_fec_idx = 32 < 64) is ignored! */
+    /* Late SLOT_DEAD for old prefix (latest_fec_idx = 32 < 64) is ignored. */
     fd_repair_blk_dead( r, 4UL, &mr32_null, 32U );
     FD_TEST( !fd_repair_slot_meta_query( r, 4UL )->invalidated );
 
-    /* SLOT_DEAD at/after UpdateParent (latest_fec_idx = 64 >= 64) kills the block! */
+    /* SLOT_DEAD at/after UpdateParent (latest_fec_idx = 64 >= 64) kills the block. */
     fd_repair_blk_dead( r, 4UL, &mr32_null, 64U );
     FD_TEST( fd_repair_slot_meta_query( r, 4UL )->invalidated );
     complete_fec( r, 4UL, 3UL, 3U, 1, 1, &m43, NULL, NULL, 0, 0, 7L );
@@ -1329,7 +1338,7 @@ test_update_parent_turbine_and_by_id_flh( void ) {
     fd_repair_fini( r );
   }
 
-  /* 10c: By-ID FLH UpdateParent prefix-skip (up_first=0 and up_first=1) + bad header last -> hard_dead! */
+  /* By-ID FLH UpdateParent prefix-skip (up_first=0 and up_first=1) + bad header last -> hard_dead. */
   for( int up_first=0; up_first<2; up_first++ ) {
     fd_repair_t * r = setup_repair( test_mem, 0UL, &root, 1 );
     fd_repair_slot_invalidated( r, 4UL, 1, 0L );
@@ -1354,7 +1363,7 @@ test_update_parent_turbine_and_by_id_flh( void ) {
     complete_fec( r, 4UL, 3UL, 0U, 0, 0, &f0, &bh,  NULL, 0, 0, 3L );
     complete_fec( r, 4UL, 3UL, 1U, 1, 0, &f1, NULL, NULL, 0, 0, 4L );
     if( !up_first ) {
-      FD_TEST( !fd_repair_deliver_pop( r, &out, NULL, NULL ) ); /* Prefix held! */
+      FD_TEST( !fd_repair_deliver_pop( r, &out, NULL, NULL ) ); /* Prefix held. */
       complete_fec( r, 4UL, 3UL, 2U, 1, 1, &f2, NULL, &upd, 0, 0, 5L );
     }
 
@@ -1366,7 +1375,7 @@ test_update_parent_turbine_and_by_id_flh( void ) {
     fd_repair_fini( r );
   }
 
-  /* Bad By-ID header arriving LAST (hdr == upd -> rule violation) marks hard_dead! */
+  /* Bad By-ID header arriving last (hdr == upd -> rule violation) marks hard_dead. */
   {
     fd_repair_t * r = setup_repair( test_mem, 0UL, &root, 1 );
     fd_repair_slot_invalidated( r, 4UL, 1, 0L );
@@ -1392,28 +1401,28 @@ test_update_parent_turbine_and_by_id_flh( void ) {
   }
 }
 
-/* Test 11: Genesis parent_slot==0 ({0} block_id) and legacy !snap_has_block_id
+/* Genesis parent_slot==0 ({0} block_id) and legacy !snap_has_block_id
    root wildcard + parent_block_id remapping. */
 
 static void
 test_genesis_and_legacy_snapshot_wildcard( void ) {
-  /* 11a: Genesis root == 0, root_dmr == {0}. */
+  /* Genesis root == 0, root_dmr == {0}. */
   {
     fd_repair_t * r = setup_repair( test_mem, 0UL, &mr32_null, 1 );
     fd_mr32_t m1 = mk_mr32( 1UL, 0UL ), id2 = mk_mr32( 2UL, 0x20UL ), m2 = mk_mr32( 2UL, 1UL );
 
-    /* Headerless entry-batch shred 0 on window-start slot 4 naming parent_off=4 (slot 0) MUST NOT link! */
+    /* Headerless entry-batch shred 0 on window-start slot 4 naming parent_off=4 (slot 0) must not link. */
     fd_mr32_t m4 = mk_mr32( 4UL, 0UL );
     insert_shred_up( r, 4UL, 0UL, 0U, 0, 0UL, &mr32_null, &m4, 1L );
     FD_TEST( fd_repair_blk_query_eager( r, 4UL )->parent == fd_repair_blk_pool_idx_null( r->blk_pool ) );
 
-    /* Valid BlockHeader naming (0, {0}) links, computes non-zero DMR, and delivers! */
+    /* Valid BlockHeader naming (0, {0}) links, computes non-zero DMR, and delivers. */
     insert_shred_hdr( r, 1UL, 0UL, 0UL, &mr32_null, &m1, 1, 2L );
     complete_hdr_fec( r, 1UL, 0UL, &mr32_null, 1, &m1, 0, 3L );
     fd_repair_blk_t * b1 = fd_repair_blk_query_eager( r, 1UL );
     FD_TEST( b1 && b1->has_dmr && memcmp( b1->dmr.uc, mr32_null.uc, 32UL ) != 0 );
 
-    /* By-ID block naming (0, {0}) also links and delivers! */
+    /* By-ID block naming (0, {0}) also links and delivers. */
     fd_repair_slot_invalidated( r, 2UL, 1, 0L );
     fd_repair_blk_notarized( r, 2UL, &id2 );
     fd_repair_blk_parented( r, 2UL, &id2, 0UL, &mr32_null, 1U, 4L );
@@ -1425,7 +1434,7 @@ test_genesis_and_legacy_snapshot_wildcard( void ) {
     FD_TEST( fd_repair_deliver_pop( r, &out, NULL, NULL ) && out.slot == 1UL );
     FD_TEST( fd_repair_deliver_pop( r, &out, NULL, NULL ) && out.slot == 2UL );
 
-    /* Once root advances to 1, zero parent_dmr on parent_slot == 1 is rejected! */
+    /* Once root advances to 1, zero parent_dmr on parent_slot == 1 is rejected. */
     fd_repair_root_advanced( r, 1UL, &b1->dmr );
     fd_mr32_t m3 = mk_mr32( 3UL, 0UL );
     insert_shred_hdr( r, 3UL, 1UL, 1UL, &mr32_null, &m3, 1, 6L );
@@ -1434,7 +1443,7 @@ test_genesis_and_legacy_snapshot_wildcard( void ) {
     fd_repair_fini( r );
   }
 
-  /* 11b: Legacy snapshot (!snap_has_block_id) at slot 100. */
+  /* Legacy snapshot (!snap_has_block_id) at slot 100. */
   {
     fd_mr32_t real_snap_dmr  = mk_mr32( 100UL, 0xAAUL );
     fd_mr32_t replay_init_id = mk_mr32( 100UL, 0xBBUL );
@@ -1444,14 +1453,14 @@ test_genesis_and_legacy_snapshot_wildcard( void ) {
     fd_repair_root_advanced( r, 100UL, &replay_init_id );
     FD_TEST( !memcmp( r->root_dmr.uc, replay_init_id.uc, 32UL ) );
 
-    /* Direct child slot 101 carries real_snap_dmr in BlockHeader -> matches via wildcard! */
+    /* Direct child slot 101 carries real_snap_dmr in BlockHeader -> matches via wildcard. */
     fd_mr32_t m101 = mk_mr32( 101UL, 0UL );
     insert_shred_hdr( r, 101UL, 100UL, 100UL, &real_snap_dmr, &m101, 1, 10L );
     complete_hdr_fec( r, 101UL, 100UL, &real_snap_dmr, 1, &m101, 0, 11L );
 
     fd_repair_blk_t * b101 = fd_repair_blk_query_eager( r, 101UL );
     FD_TEST( b101 && b101->has_dmr );
-    /* Cryptographic DMR & rserve_blk preserve real_snap_dmr, while out_fec remaps to replay_init_id! */
+    /* Cryptographic DMR and rserve_blk preserve real_snap_dmr, while out_fec remaps to replay_init_id. */
     fd_mr32_t expected_dmr = compute_ref_dmr( 100UL, &real_snap_dmr, &m101, 1U );
     FD_TEST( !memcmp( b101->dmr.uc, expected_dmr.uc, 32UL ) );
 
@@ -1463,7 +1472,7 @@ test_genesis_and_legacy_snapshot_wildcard( void ) {
     FD_TEST( fd_repair_deliver_pop( r, &out, NULL, NULL ) && out.slot == 101UL );
     FD_TEST( !memcmp( out.parent_block_id.uc, replay_init_id.uc, 32UL ) );
 
-    /* Once root advances to 101, wildcard is permanently disabled! */
+    /* Once root advances to 101, wildcard is permanently disabled. */
     fd_repair_root_advanced( r, 101UL, &expected_dmr );
     fd_mr32_t wrong_p = mk_mr32( 101UL, 0xFFUL ), m102 = mk_mr32( 102UL, 0UL );
     insert_shred_hdr( r, 102UL, 101UL, 101UL, &wrong_p, &m102, 1, 12L );
@@ -1474,16 +1483,17 @@ test_genesis_and_legacy_snapshot_wildcard( void ) {
   }
 }
 
-/* Test 12: 88B header-only fd_fec_complete_t guard-page OOB regression,
+/* Header-only fd_fec_complete_t guard-page out-of-bounds check,
    cold missing-header invalidation, bit-exact fd_blockdb DMR/rserve proofs,
    FEC eviction, duplicate shreds, and O(slot_max) root jump. */
 
 static void
-test_88b_guard_dmr_rserve_and_eviction( void ) {
+test_hdr_only_fec_complete_dmr_rserve_and_eviction( void ) {
   report_spy_t spy = { 0 };
   fd_mr32_t root   = mk_mr32( 100UL, 0UL );
 
-  /* 12a: Guard-page fd_fec_complete_t test (regression for 1cbc2 OOB payload read on 1-shred FEC)! */
+  /* Guard-page fd_fec_complete_t test: the payload of a 1-shred FEC must
+     not be read. */
   ulong page_sz = (ulong)sysconf( _SC_PAGESIZE );
   uchar * pages = mmap( NULL, 2UL * page_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0 );
   FD_TEST( pages != MAP_FAILED );
@@ -1495,11 +1505,11 @@ test_88b_guard_dmr_rserve_and_eviction( void ) {
   fd_shred_t * guard_hdr     = &guard_cmpl->last_shred_hdr;
   guard_hdr->variant         = fd_shred_variant( FD_SHRED_TYPE_MERKLE_DATA_CHAINED, 6U );
   guard_hdr->slot            = 101UL;
-  guard_hdr->idx             = 0U; /* 1-shred FEC! */
+  guard_hdr->idx             = 0U; /* 1-shred FEC. */
   guard_hdr->fec_set_idx     = 0U;
   guard_hdr->data.parent_off = 1U;
   guard_hdr->data.flags      = FD_SHRED_DATA_FLAG_DATA_COMPLETE | FD_SHRED_DATA_FLAG_SLOT_COMPLETE;
-  guard_hdr->data.size       = 1000U; /* Would read into PROT_NONE page if payload were touched! */
+  guard_hdr->data.size       = 1000U; /* Would read into PROT_NONE page if payload were touched. */
   guard_cmpl->turbine_shred_cnt = 1UL;
   guard_cmpl->data_shred_rcvd   = 1U;
   guard_cmpl->parity_shred_rcvd = 1U;
@@ -1513,7 +1523,7 @@ test_88b_guard_dmr_rserve_and_eviction( void ) {
   drain_reports( r, &spy );
   FD_TEST( spy.cnt == 1UL && spy.last_slot == 101UL );
 
-  /* Cold FEC_COMPLETE on non-window-start slot 102 with block_header == NULL -> INVALID_BLOCK_HEADER! */
+  /* Cold FEC_COMPLETE on non-window-start slot 102 with block_header == NULL -> INVALID_BLOCK_HEADER. */
   guard_hdr->slot = 102UL;
   guard_hdr->data.parent_off = 2U;
   fd_mr32_t m102 = mk_mr32( 102UL, 0UL );
@@ -1524,7 +1534,7 @@ test_88b_guard_dmr_rserve_and_eviction( void ) {
   FD_TEST( fd_repair_blk_query_eager( r, 102UL )->telemetry.cancelled_reason == FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_INVALID_BLOCK_HEADER );
   FD_TEST( munmap( pages, 2UL * page_sz ) == 0 );
 
-  /* 12b: FEC eviction + duplicate shred count + O(slot_max) huge root jump + unheld root orphan linking. */
+  /* FEC eviction + duplicate shred count + O(slot_max) huge root jump + unheld root orphan linking. */
   fd_mr32_t m103 = mk_mr32( 103UL, 0UL );
   fd_mr_t   k103 = { .mr32 = m103 };
   insert_shred_hdr( r, 103UL, 100UL, 100UL, &root, &m103, 0, 110L );
@@ -1535,12 +1545,19 @@ test_88b_guard_dmr_rserve_and_eviction( void ) {
 
   fd_repair_blk_t * b103 = fd_repair_blk_query_eager( r, 103UL );
   fd_repair_blk_treap_pop( r, FD_REPAIR_ROLE_EAGER );
-  b103->wait_fec_cnt = 4U;
+  /* FEC 0 already pinned hdr_known, so eviction keeps its root and clears data_rcvd. */
   fd_repair_fec_evicted( r, 103UL, 0U, &k103 );
-  FD_TEST( f103->data_rcvd == 0U && b103->wait_fec_cnt == 0U && b103->in_treap );
+  FD_TEST( fd_repair_fec_query( r, 103UL, 0U, &k103 ) == f103 && f103->data_rcvd == 0U && b103->in_treap );
+  /* Non-header incomplete FEC 1 is reclaimed on eviction. */
+  fd_mr32_t m103_1 = mk_mr32( 103UL, 1UL );
+  fd_mr_t   k103_1 = { .mr32 = m103_1 };
+  insert_shred_data( r, 103UL, 100UL, 1U, 3U, 0, 0, &m103_1, 0, 113L );
+  FD_TEST( fd_repair_fec_query( r, 103UL, 32U, &k103_1 ) != NULL );
+  fd_repair_fec_evicted( r, 103UL, 32U, &k103_1 );
+  FD_TEST( !fd_repair_fec_query( r, 103UL, 32U, &k103_1 ) );
 
   /* Huge root jump (100 -> 1,000,000) finishes instantaneously in O(slot_max),
-     and unheld root advance links waiting orphans! */
+     and unheld root advance links waiting orphans. */
   fd_mr32_t root_1m = mk_mr32( 1000000UL, 1UL );
   fd_repair_root_advanced( r, 1000000UL, &root_1m );
   FD_TEST( r->root == 1000000UL && fd_repair_blk_pool_used( r->blk_pool ) == 1UL );
@@ -1555,7 +1572,7 @@ test_88b_guard_dmr_rserve_and_eviction( void ) {
   check_invariants( r );
   fd_repair_fini( r );
 
-  /* 12c: Bit-exact fd_repair_compute_dmr + fd_repair_fill_rserve_blk against fd_blockdb + serde proofs! */
+  /* Bit-exact fd_repair_compute_dmr + fd_repair_fill_rserve_blk against fd_blockdb + serde proofs. */
   ulong fp512 = fd_repair_footprint( 32UL, 2048UL, FD_FEC_BLK_MAX );
   FD_TEST( fp512 <= sizeof(test_mem) );
   fd_repair_t * r512 = fd_repair_join( fd_repair_new( test_mem, 32UL, 2048UL, FD_FEC_BLK_MAX, 0xABCDUL ) );
@@ -1605,7 +1622,7 @@ test_88b_guard_dmr_rserve_and_eviction( void ) {
   fd_repair_fini( r512 );
 }
 
-/* Test 13: Exhaustive 7! = 5,040 arrival-order permutations + multi-seed
+/* Exhaustive 7! = 5,040 arrival-order permutations + multi-seed
    Byzantine randomized state-machine fuzzer checking invariants at every step. */
 
 static int
@@ -1629,7 +1646,7 @@ next_perm( uint * p,
 
 static void
 test_exhaustive_permutations_and_byzantine_stress( void ) {
-  /* 13a: All 5,040 permutations of 3 ParentAndFecSetCount + 4 FEC completions. */
+  /* All 5,040 permutations of 3 ParentAndFecSetCount + 4 FEC completions. */
   fd_mr32_t root = mk_mr32( 0UL, 0xEEUL );
   fd_mr32_t id1  = mk_mr32( 1UL, 0x10UL ), id2 = mk_mr32( 2UL, 0x20UL ), id3 = mk_mr32( 3UL, 0x30UL );
   fd_mr32_t m10  = mk_mr32( 1UL, 0UL ), m11 = mk_mr32( 1UL, 1UL ), m20 = mk_mr32( 2UL, 0UL ), m30 = mk_mr32( 3UL, 0UL );
@@ -1693,7 +1710,7 @@ test_exhaustive_permutations_and_byzantine_stress( void ) {
   check_invariants( r );
   fd_repair_fini( r );
 
-  /* 13b: Multi-seed Byzantine randomized fuzzer verifying check_invariants() every step! */
+  /* Multi-seed Byzantine randomized fuzzer verifying check_invariants() every step. */
   for( ulong seed=1UL; seed<=4UL; seed++ ) {
     fd_rng_t _rng[1];
     fd_rng_t * rng  = fd_rng_join( fd_rng_new( _rng, (uint)seed, 0UL ) );
@@ -1824,16 +1841,16 @@ test_exhaustive_permutations_and_byzantine_stress( void ) {
   }
 }
 
-/* Test 14 (H1): SLOT_DEAD with zero block_id after eager completion still
+/* SLOT_DEAD with zero block_id after eager completion still
    marks the completed eager block dead, invalidates the slot, removes it from
    treap/deliver_q, and wakes any coexisting By-ID block. */
 
 static void
-test_h1_slot_dead_after_eager_completion( void ) {
+test_slot_dead_after_eager_completion( void ) {
   fd_mr32_t root = mk_mr32( 0UL, 0xEEUL );
 
-  /* 14a: Non-window-start slot 1 completes eager (has_dmr == 1), then Replay
-     publishes SLOT_DEAD {slot=1, 0} -> must mark dead & invalidate slot! */
+  /* Non-window-start slot 1 completes eager (has_dmr == 1), then Replay
+     publishes SLOT_DEAD {slot=1, 0} -> must mark dead and invalidate slot. */
   {
     fd_repair_t * r = setup_repair( test_mem, 0UL, &root, 1 );
     fd_mr32_t m1 = mk_mr32( 1UL, 0UL );
@@ -1854,7 +1871,7 @@ test_h1_slot_dead_after_eager_completion( void ) {
     fd_repair_fec_notarized( r, 1UL, &bid, 0U, &bk0, 12L );
     complete_hdr_fec( r, 1UL, 0UL, &root, 1, &bm0, 0, 13L );
 
-    /* Send SLOT_DEAD {slot=1, 0}: must hit completed eager block! */
+    /* Send SLOT_DEAD {slot=1, 0}: must hit completed eager block. */
     fd_repair_blk_dead( r, 1UL, &mr32_null, 0U );
     FD_TEST( eager->dead );
     FD_TEST( !eager->eager );
@@ -1870,8 +1887,8 @@ test_h1_slot_dead_after_eager_completion( void ) {
     fd_repair_fini( r );
   }
 
-  /* 14b: Window-start slot 4 completes eager WITHOUT UpdateParent (has_dmr == 1,
-     init_fec_cnt == 0): SLOT_DEAD {4, 0, 0} MUST kill it immediately (no future
+  /* Window-start slot 4 completes eager without UpdateParent (has_dmr == 1,
+     init_fec_cnt == 0): SLOT_DEAD {4, 0, 0} must kill it immediately (no future
      UpdateParent can rescue an already-complete block). */
   {
     fd_repair_t * r = setup_repair( test_mem, 0UL, &root, 1 );
@@ -1889,9 +1906,9 @@ test_h1_slot_dead_after_eager_completion( void ) {
     fd_repair_fini( r );
   }
 
-  /* 14c: Window-start slot 4 completes eager WITH UpdateParent at FEC 1:
-     stale prefix SLOT_DEAD {4, 0, 0} (< 32) is STILL ignored, while
-     post-marker SLOT_DEAD {4, 0, 32} kills it! */
+  /* Window-start slot 4 completes eager with UpdateParent at FEC 1:
+     stale prefix SLOT_DEAD {4, 0, 0} (< 32) is still ignored, while
+     post-marker SLOT_DEAD {4, 0, 32} kills it. */
   {
     fd_repair_t * r = setup_repair( test_mem, 0UL, &root, 1 );
     fd_mr32_t m1 = mk_mr32( 1UL, 0UL );
@@ -1916,25 +1933,25 @@ test_h1_slot_dead_after_eager_completion( void ) {
   }
 }
 
-/* Test 15 (H2): Advancing root recursively prunes dead-fork LCRS subtrees
+/* Advancing root recursively prunes dead-fork LCRS subtrees
    above new_root (treaps, deliver_q, maps, pools, marker_pool, report_q)
    while leaving new_root's own surviving subtree and unheld orphans intact. */
 
 static void
-test_h2_dead_fork_subtree_pruning_on_root_advance( void ) {
+test_dead_fork_subtree_pruning_on_root_advance( void ) {
   fd_mr32_t root = mk_mr32( 10UL, 0UL );
   fd_repair_t * r = setup_repair( test_mem, 10UL, &root, 1 );
 
   /* Build tree:
      10 (old_root)
-       ├── 11A (ancestor of new_root 12)
-       │     ├── 12 (new_root)
-       │     │     └── 13A (surviving child) -> 14A (surviving grandchild)
-       │     └── 13B (dead fork above new_root, By-ID NOTAR in treap!)
-       │           └── 15B (dead fork grandchild, By-ID FINAL in treap!)
-       └── 11B (dead fork at <= new_root)
-             └── 13C (dead fork above new_root, complete By-ID in deliver_q!)
-                   └── 14C (dead fork grandchild, incomplete By-ID in treap!) */
+       +-- 11A (ancestor of new_root 12)
+       |     +-- 12 (new_root)
+       |     |     +-- 13A (surviving child) -> 14A (surviving grandchild)
+       |     +-- 13B (dead fork above new_root, By-ID NOTAR in treap)
+       |           +-- 15B (dead fork grandchild, By-ID FINAL in treap)
+       +-- 11B (dead fork at <= new_root)
+             +-- 13C (dead fork above new_root, complete By-ID in deliver_q)
+                   +-- 14C (dead fork grandchild, incomplete By-ID in treap) */
 
   /* 11A -> 12 -> 13A -> 14A (surviving chain) */
   fd_mr32_t m11a = mk_mr32( 11UL, 1UL );
@@ -1953,7 +1970,7 @@ test_h2_dead_fork_subtree_pruning_on_root_advance( void ) {
   complete_hdr_fec( r, 14UL, 13UL, &d13a, 1, &m14a, 0, 4L );
   fd_mr32_t d14a = fd_repair_blk_query_eager( r, 14UL )->dmr;
 
-  /* 13B -> 15B: dead By-ID fork off 11A, both incomplete & sitting in NOTAR/FINAL treaps! */
+  /* 13B -> 15B: dead By-ID fork off 11A, both incomplete and sitting in NOTAR/FINAL treaps. */
   fd_mr32_t id13b = mk_mr32( 13UL, 0xB0UL );
   fd_mr32_t id15b = mk_mr32( 15UL, 0xB0UL );
   fd_repair_blk_t * b13b = fd_repair_blk_notarized( r, 13UL, &id13b );
@@ -1963,7 +1980,7 @@ test_h2_dead_fork_subtree_pruning_on_root_advance( void ) {
   fd_repair_blk_parented( r, 15UL, &id15b, 13UL, &id13b, 2U, 7L );
   FD_TEST( b13b->in_treap && b15b->in_treap );
 
-  /* 11B -> 13C -> 14C: dead fork off old_root 10, with 13C complete & 14C incomplete! */
+  /* 11B -> 13C -> 14C: dead fork off old_root 10, with 13C complete and 14C incomplete. */
   fd_mr32_t id11b = mk_mr32( 11UL, 0xC0UL );
   fd_mr32_t m11b  = mk_mr32( 11UL, 0xC1UL );
   fd_mr_t   k11b  = { .mr32 = m11b };
@@ -1991,30 +2008,30 @@ test_h2_dead_fork_subtree_pruning_on_root_advance( void ) {
   drain_reports( r, NULL );
   check_invariants( r );
 
-  /* Advance root to 12 (d12)! */
+  /* Advance root to 12 (d12). */
   fd_repair_root_advanced( r, 12UL, &d12 );
   check_invariants( r );
 
-  /* All 4 dead-fork blocks above new_root (13B, 15B, 13C, 14C) MUST be gone! */
+  /* All 4 dead-fork blocks above new_root (13B, 15B, 13C, 14C) must be gone. */
   FD_TEST( !fd_repair_blk_query( r, 13UL, &id13b ) );
   FD_TEST( !fd_repair_blk_query( r, 15UL, &id15b ) );
   FD_TEST( !fd_repair_blk_query( r, 13UL, &id13c ) );
   FD_TEST( !fd_repair_blk_query( r, 14UL, &id14c ) );
   FD_TEST( fd_repair_treap_pending_cnt( r ) == 0UL );
 
-  /* Surviving blocks: root(12), 13A, 14A = exactly 3 blocks and 2 FECs! */
+  /* Surviving blocks: root(12), 13A, 14A = exactly 3 blocks and 2 FECs. */
   FD_TEST( fd_repair_blk_pool_used( r->blk_pool ) == 3UL );
   FD_TEST( fd_repair_fec_pool_used( r->fec_pool ) == 2UL );
   FD_TEST( fd_repair_marker_pool_used( r->marker_pool ) == 2UL );
   FD_TEST( fd_repair_blk_query( r, 13UL, &d13a ) != NULL );
   FD_TEST( fd_repair_blk_query( r, 14UL, &d14a ) != NULL );
 
-  /* Unreported dead-fork blocks (13B, 15B, 14C) must have pushed report snapshots! */
+  /* Unreported dead-fork blocks (13B, 15B, 14C) must have pushed report snapshots. */
   report_spy_t spy = { 0 };
   drain_reports( r, &spy );
   FD_TEST( spy.cnt == 3UL );
 
-  /* Surviving subtree 13A -> 14A delivers cleanly! */
+  /* Surviving subtree 13A -> 14A delivers cleanly. */
   fd_repair_out_fec_t out;
   FD_TEST( fd_repair_deliver_pop( r, &out, NULL, NULL ) && out.slot == 13UL && !memcmp( out.block_id.uc, d13a.uc, 32UL ) );
   FD_TEST( fd_repair_deliver_pop( r, &out, NULL, NULL ) && out.slot == 14UL && !memcmp( out.block_id.uc, d14a.uc, 32UL ) );
@@ -2023,11 +2040,11 @@ test_h2_dead_fork_subtree_pruning_on_root_advance( void ) {
   fd_repair_fini( r );
 }
 
-/* Test 16 (H4): Complete window-start eager block with no BlockHeader and no
+/* Complete window-start eager block with no BlockHeader and no
    UpdateParent invalidates the slot instead of parking forever. */
 
 static void
-test_h4_complete_eager_without_header_invalidates( void ) {
+test_complete_eager_without_header_invalidates( void ) {
   fd_mr32_t root = mk_mr32( 0UL, 0xEEUL );
   fd_repair_t * r = setup_repair( test_mem, 0UL, &root, 1 );
 
@@ -2040,8 +2057,8 @@ test_h4_complete_eager_without_header_invalidates( void ) {
   fd_repair_blk_parented( r, 4UL, &bid4, 0UL, &root, 1U, 1L );
   fd_repair_fec_notarized( r, 4UL, &bid4, 0U, &bk40, 1L );
 
-  /* Eager block on window-start slot 4: FEC 0 has NO BlockHeader, FEC 1 has
-     slot_complete and NO UpdateParent! */
+  /* Eager block on window-start slot 4: FEC 0 has no BlockHeader, FEC 1 has
+     slot_complete and no UpdateParent. */
   fd_mr32_t em40 = mk_mr32( 4UL, 0x10UL );
   fd_mr32_t em41 = mk_mr32( 4UL, 0x11UL );
   complete_fec( r, 4UL, 0UL, 0U, 1, 0, &em40, NULL, NULL, 0, 0, 10L );
@@ -2060,7 +2077,7 @@ test_h4_complete_eager_without_header_invalidates( void ) {
   FD_TEST( spy.cnt == 1UL && spy.last_slot == 4UL &&
            spy.last_reason == FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_INVALID_BLOCK_HEADER );
 
-  /* Coexisting By-ID block completes and delivers cleanly without being held up! */
+  /* Coexisting By-ID block completes and delivers cleanly without being held up. */
   complete_hdr_fec( r, 4UL, 0UL, &root, 1, &bm40, 0, 12L );
   fd_repair_out_fec_t out;
   FD_TEST( fd_repair_deliver_pop( r, &out, NULL, NULL ) );
@@ -2069,16 +2086,16 @@ test_h4_complete_eager_without_header_invalidates( void ) {
   fd_repair_fini( r );
 }
 
-/* Test 17 (H5): Promoting a completed non-by-id (eager) orphan block via
-   promote_role MUST NOT strand it with needs_repair == 0. */
+/* Promoting a completed non-by-id (eager) orphan block via promote_role
+   must not strand it with needs_repair == 0. */
 
 static void
-test_h5_promote_role_does_not_strand_orphan_eager( void ) {
+test_promote_role_keeps_orphan_eager_repairable( void ) {
   fd_mr32_t root = mk_mr32( 0UL, 0xEEUL );
   fd_repair_t * r = setup_repair( test_mem, 0UL, &root, 1 );
 
   /* Fill slot 1 with FD_VOTOR_EQVOC_MAX (7) competing By-ID blocks so
-     ensure_by_id_parent cannot auto-create slot 1's missing real parent! */
+     ensure_by_id_parent cannot auto-create slot 1's missing real parent. */
   for( ulong i=0UL; i<FD_VOTOR_EQVOC_MAX; i++ ) {
     fd_mr32_t eq = mk_mr32( 1UL, 100UL + i );
     FD_TEST( fd_repair_blk_notarized( r, 1UL, &eq ) != NULL );
@@ -2092,7 +2109,7 @@ test_h5_promote_role_does_not_strand_orphan_eager( void ) {
 
   fd_repair_blk_t * b2 = fd_repair_blk_query_eager( r, 2UL );
   FD_TEST( b2 && !b2->is_by_id && b2->has_dmr && b2->parent == fd_repair_blk_pool_idx_null( r->blk_pool ) );
-  FD_TEST( fd_repair_blk_needs_repair( r, b2 ) ); /* Needs ORPHAN repair! */
+  FD_TEST( fd_repair_blk_needs_repair( r, b2 ) ); /* Needs ORPHAN repair. */
 
   /* Promote b2 from EAGER -> NOTAR, then NOTAR -> FINAL via Votor. */
   fd_mr32_t dmr2 = b2->dmr;
@@ -2106,7 +2123,7 @@ test_h5_promote_role_does_not_strand_orphan_eager( void ) {
   FD_TEST( fd_repair_blk_needs_repair( r, b2 ) );
   FD_TEST( b2->in_treap && fd_repair_treap_ele_cnt( r->treaps[ FD_REPAIR_ROLE_FINAL ] ) == 1UL );
 
-  /* Once real_p1 is finalized and delivered on slot 1, b2 links and delivers! */
+  /* Once real_p1 is finalized and delivered on slot 1, b2 links and delivers. */
   fd_mr32_t m1 = mk_mr32( 1UL, 0UL );
   fd_mr_t   k1 = { .mr32 = m1 };
   FD_TEST( fd_repair_blk_finalized( r, 1UL, &real_p1, 30L ) != NULL );
@@ -2122,11 +2139,11 @@ test_h5_promote_role_does_not_strand_orphan_eager( void ) {
   fd_repair_fini( r );
 }
 
-/* Test 18 (H6): report_q zero-callback ring buffer: snapshot accuracy after
+/* report_q zero-callback ring buffer: snapshot accuracy after
    prune/reuse, FIFO ordering, and oldest-drop overflow accounting. */
 
 static void
-test_h6_report_q_ring_and_overflow( void ) {
+test_report_q_ring_and_overflow( void ) {
   fd_mr32_t root = mk_mr32( 100UL, 0UL );
   fd_repair_t * r = setup_repair( test_mem, 100UL, &root, 1 );
 
@@ -2134,8 +2151,8 @@ test_h6_report_q_ring_and_overflow( void ) {
   FD_TEST( !fd_repair_report_pop( r, &test_report_buf ) );
   FD_TEST( r->report_cnt == 0UL && r->report_drop_cnt == 0UL );
 
-  /* Complete a 2-FEC block at slot 101, then IMMEDIATELY prune it via root_advanced
-     BEFORE popping the report: snapshot must remain 100% self-contained! */
+  /* Complete a 2-FEC block at slot 101, then immediately prune it via root_advanced
+     before popping the report: snapshot must remain 100% self-contained. */
   fd_mr32_t m0 = mk_mr32( 101UL, 0UL ), m1 = mk_mr32( 101UL, 1UL );
   insert_shred_hdr( r, 101UL, 100UL, 100UL, &root, &m0, 0, 1000L );
   complete_hdr_fec( r, 101UL, 100UL, &root, 0, &m0, 0, 1010L );
@@ -2161,7 +2178,7 @@ test_h6_report_q_ring_and_overflow( void ) {
   FD_TEST( test_report_buf.telemetry.turbine_shred_cnt == 40U );
   FD_TEST( !fd_repair_report_pop( r, &test_report_buf ) );
 
-  /* Overflow test: push 40 reports without draining (cap == 32 -> 8 oldest dropped!). */
+  /* Overflow test: push 40 reports without draining (cap == 32 -> 8 oldest dropped). */
   ulong cur_root = 102UL;
   fd_mr32_t cur_dmr = r102;
   for( ulong i=0UL; i<40UL; i++ ) {
@@ -2185,11 +2202,11 @@ test_h6_report_q_ring_and_overflow( void ) {
   fd_repair_fini( r );
 }
 
-/* Test 19 (S1): marker_pool zero-leak across shared FECs, competing By-ID
+/* marker_pool zero-leak across shared FECs, competing By-ID
    candidates, repeated marker overwrites, leader FEC replacement, and prune. */
 
 static void
-test_s1_marker_pool_shared_and_competing_lifetime( void ) {
+test_marker_pool_shared_and_competing_lifetime( void ) {
   fd_mr32_t root = mk_mr32( 0UL, 0xEEUL );
   fd_repair_t * r = setup_repair( test_mem, 0UL, &root, 1 );
   FD_TEST( fd_repair_marker_pool_used( r->marker_pool ) == 0UL );
@@ -2200,8 +2217,8 @@ test_s1_marker_pool_shared_and_competing_lifetime( void ) {
   fd_mr32_t d1 = fd_repair_blk_query_eager( r, 1UL )->dmr;
   FD_TEST( fd_repair_marker_pool_used( r->marker_pool ) == 1UL );
 
-  /* Two competing By-ID blocks (A, B) AND eager all share FEC 0 (BlockHeader)
-     and FEC 1 (UpdateParent) on window-start slot 4! */
+  /* Two competing By-ID blocks (A, B) and eager all share FEC 0 (BlockHeader)
+     and FEC 1 (UpdateParent) on window-start slot 4. */
   fd_mr32_t idA = mk_mr32( 4UL, 0xA0UL ), idB = mk_mr32( 4UL, 0xB0UL );
   fd_mr32_t f0  = mk_mr32( 4UL, 0UL ),    f1  = mk_mr32( 4UL, 1UL );
   fd_mr_t   k0  = { .mr32 = f0 },         k1  = { .mr32 = f1 };
@@ -2215,25 +2232,25 @@ test_s1_marker_pool_shared_and_competing_lifetime( void ) {
   fd_repair_fec_notarized( r, 4UL, &idB, 0U,  &k0, 2L );
   fd_repair_fec_notarized( r, 4UL, &idB, 32U, &k1, 2L );
 
-  /* Insert shred-level UpdateParent FIRST, then fec_complete with UpdateParent:
-     must reuse the SAME marker slot without leaking! */
+  /* Insert shred-level UpdateParent first, then fec_complete with UpdateParent:
+     must reuse the same marker slot without leaking. */
   insert_shred_hdr( r, 4UL, 1UL, 1UL, &d1, &f0, 0, 3L );
   insert_shred_up ( r, 4UL, 1UL, 1U, 1, 0UL, &root, &f1, 4L );
-  FD_TEST( fd_repair_marker_pool_used( r->marker_pool ) == 2UL ); /* slot 1 hdr + slot 4 upd */
+  FD_TEST( fd_repair_marker_pool_used( r->marker_pool ) == 2UL ); /* Slot 1 hdr + slot 4 upd */
 
   fd_update_parent_t upd = { .new_parent_slot = 0UL, .new_parent_block_id = hash_of( &root ) };
   complete_hdr_fec( r, 4UL, 1UL, &d1, 0, &f0, 0, 5L );
   complete_fec    ( r, 4UL, 1UL, 1U, 1, 1, &f1, NULL, &upd, 0, 0, 6L );
-  FD_TEST( fd_repair_marker_pool_used( r->marker_pool ) == 3UL ); /* slot 1 hdr + slot 4 hdr + slot 4 upd */
+  FD_TEST( fd_repair_marker_pool_used( r->marker_pool ) == 3UL ); /* Slot 1 hdr + slot 4 hdr + slot 4 upd */
   check_invariants( r );
 
-  /* Finalize A (pruning B and eager): shared FECs & their markers MUST survive for A! */
+  /* Finalize A (pruning B and eager): shared FECs and their markers must survive for A. */
   FD_TEST( fd_repair_blk_finalized( r, 4UL, &idA, 7L ) != NULL );
   FD_TEST( fd_repair_marker_pool_used( r->marker_pool ) == 3UL );
   check_invariants( r );
 
   /* Leader FEC replacement on slot 5: replacing FEC 0 with a new Merkle root
-     must release the old FEC's BlockHeader marker cleanly! */
+     must release the old FEC's BlockHeader marker cleanly. */
   fd_mr32_t old5 = mk_mr32( 5UL, 0UL ), new5 = mk_mr32( 5UL, 1UL );
   complete_hdr_fec( r, 5UL, 0UL, &root, 0, &old5, 1, 8L );
   FD_TEST( fd_repair_marker_pool_used( r->marker_pool ) == 4UL );
@@ -2241,21 +2258,21 @@ test_s1_marker_pool_shared_and_competing_lifetime( void ) {
   FD_TEST( fd_repair_marker_pool_used( r->marker_pool ) == 4UL );
   check_invariants( r );
 
-  /* Advance root past everything -> 0 markers leaked! */
+  /* Advance root past everything -> 0 markers leaked. */
   fd_mr32_t root6 = mk_mr32( 6UL, 0UL );
   fd_repair_root_advanced( r, 6UL, &root6 );
   FD_TEST( fd_repair_fec_pool_used( r->fec_pool ) == 0UL );
   FD_TEST( fd_repair_marker_pool_used( r->marker_pool ) == 0UL );
   check_invariants( r );
 
-  /* B2 regression 1: Non-window-start slots NEVER allocate UpdateParent markers! */
+  /* Non-window-start slots never allocate UpdateParent markers. */
   fd_mr32_t m70 = mk_mr32( 7UL, 0UL ), m71 = mk_mr32( 7UL, 1UL );
   insert_shred_hdr( r, 7UL, 6UL, 6UL, &root6, &m70, 0, 20L );
   insert_shred_up ( r, 7UL, 6UL, 1U, 1, 6UL, &root6, &m71, 21L );
   FD_TEST( fd_repair_marker_pool_used( r->marker_pool ) == 0UL );
 
-  /* B2 regression 2: Flooding window-start slots with UpdateParent markers MUST
-     stop at the header reserve (free <= blk_max), leaving room for BlockHeaders! */
+  /* Flooding window-start slots with UpdateParent markers must
+     stop at the header reserve (free <= blk_max), leaving room for BlockHeaders. */
   ulong flood_fp = fd_repair_footprint( 16UL, 64UL, 64UL );
   FD_TEST( flood_fp <= sizeof(scratch_mem) );
   fd_repair_t * rf = fd_repair_join( fd_repair_new( scratch_mem, 16UL, 64UL, 64UL, 0xBEEFUL ) );
@@ -2270,7 +2287,7 @@ test_s1_marker_pool_shared_and_competing_lifetime( void ) {
   FD_TEST( fd_repair_marker_pool_free( rf->marker_pool ) > rf->blk_max );
 
   /* Drain marker_pool down to free == blk_max: UpdateParent must refuse further
-     allocations while BlockHeader STILL succeeds from the reserve! */
+     allocations while BlockHeader still succeeds from the reserve. */
   uint  held_markers[ 1024 ];
   ulong held_cnt = 0UL;
   while( fd_repair_marker_pool_free( rf->marker_pool ) > rf->blk_max ) {
@@ -2287,6 +2304,13 @@ test_s1_marker_pool_shared_and_competing_lifetime( void ) {
   insert_shred_up( rf, 8UL, 0UL, 1U, 1, 0UL, &root, &f8_1, 201L );
   FD_TEST( fd_repair_marker_pool_free( rf->marker_pool ) == rf->blk_max );
 
+  /* fd_repair_fec_complete with an UpdateParent at the reserve must leave the FEC
+     incomplete (retried below once markers free up). */
+  fd_update_parent_t upd8 = { .new_parent_slot = 0UL, .new_parent_block_id = hash_of( &root ) };
+  FD_TEST( complete_fec( rf, 8UL, 0UL, 1U, 1, 1, &f8_1, NULL, &upd8, 0, 0, 202L ) == NULL );
+  FD_TEST( !fd_repair_fec_query( rf, 8UL, 32U, &k8_1 )->fec_complete );
+  FD_TEST( fd_repair_marker_pool_free( rf->marker_pool ) == rf->blk_max );
+
   fd_mr32_t id5 = mk_mr32( 5UL, 0x50UL ), f5_0 = mk_mr32( 5UL, 0UL );
   fd_mr_t   k5_0 = { .mr32 = f5_0 };
   fd_repair_blk_t * b5 = fd_repair_blk_notarized( rf, 5UL, &id5 );
@@ -2296,10 +2320,10 @@ test_s1_marker_pool_shared_and_competing_lifetime( void ) {
   FD_TEST( complete_hdr_fec( rf, 5UL, 0UL, &root, 1, &f5_0, 0, 203L ) != NULL );
   FD_TEST( !b5->hard_dead && b5->completed_fec_cnt == 1U );
 
-  /* B2 regression 3: Even if marker_pool is 100% exhausted (free == 0),
-     fd_repair_fec_complete with a BlockHeader MUST fail non-fatally (return NULL,
-     leave fec_complete == 0, NEVER hard_kill the By-ID block!), and succeed once
-     markers free up! */
+  /* Even if marker_pool is 100% exhausted (free == 0),
+     fd_repair_fec_complete with a BlockHeader must fail non-fatally (return NULL,
+     leave fec_complete == 0, never hard_kill the By-ID block), and succeed once
+     markers free up. */
   while( fd_repair_marker_pool_free( rf->marker_pool ) > 0UL ) {
     held_markers[ held_cnt++ ] = (uint)fd_repair_marker_pool_idx_acquire( rf->marker_pool );
   }
@@ -2320,6 +2344,9 @@ test_s1_marker_pool_shared_and_competing_lifetime( void ) {
   }
   FD_TEST( complete_hdr_fec( rf, 6UL, 0UL, &root, 1, &f6_0, 0, 212L ) != NULL );
   FD_TEST( !b6->hard_dead && b6->completed_fec_cnt == 1U );
+
+  fd_repair_fec_t * f8 = complete_fec( rf, 8UL, 0UL, 1U, 1, 1, &f8_1, NULL, &upd8, 0, 0, 213L );
+  FD_TEST( f8 && f8->fec_complete && f8->is_update_parent );
   check_invariants( rf );
   fd_repair_fini( rf );
 
@@ -2327,14 +2354,14 @@ test_s1_marker_pool_shared_and_competing_lifetime( void ) {
   fd_repair_fini( r );
 }
 
-/* Test 20 (D3 & D4): is_catchup flag transitions and cert_hints lifecycle. */
+/* is_catchup flag transitions and cert_hints lifecycle. */
 
 static void
-test_d3_is_catchup_and_d4_cert_hints( void ) {
+test_is_catchup_and_cert_hints( void ) {
   fd_mr32_t root = mk_mr32( 100UL, 0UL );
   fd_repair_t * r = setup_repair( test_mem, 100UL, &root, 1 );
 
-  /* D3: fd_repair_slot_catchup creates [101, 104) with is_catchup == 1 and eager_ts == 0. */
+  /* fd_repair_slot_catchup creates [101, 104) with is_catchup == 1 and eager_ts == 0. */
   fd_repair_slot_catchup( r, 104UL );
   fd_repair_blk_t * c101 = fd_repair_blk_query_eager( r, 101UL );
   fd_repair_blk_t * c102 = fd_repair_blk_query_eager( r, 102UL );
@@ -2344,12 +2371,12 @@ test_d3_is_catchup_and_d4_cert_hints( void ) {
   FD_TEST( c103 && c103->is_catchup && c103->eager_ts == 0L );
   FD_TEST( !fd_repair_blk_query_eager( r, 104UL ) );
 
-  /* Repair shred (is_repair == 1) on c101 MUST keep is_catchup == 1 and eager_ts == 0L! */
+  /* Repair shred (is_repair == 1) on c101 must keep is_catchup == 1 and eager_ts == 0L. */
   fd_mr32_t m101 = mk_mr32( 101UL, 0UL );
   insert_shred_hdr_repair( r, 101UL, 100UL, 100UL, &root, &m101, 0, 5L );
   FD_TEST( c101->is_catchup == 1U && c101->eager_ts == 0L );
 
-  /* Repair-only fec_complete (turbine_cnt == 0) preserves is_catchup == 1 and eager_ts == 0L! */
+  /* Repair-only fec_complete (turbine_cnt == 0) preserves is_catchup == 1 and eager_ts == 0L. */
   fd_fec_complete_t cmpl[1];
   memset( cmpl, 0, sizeof(cmpl) );
   memcpy( cmpl->merkle_root.uc, m101.uc, sizeof(fd_mr32_t) );
@@ -2367,12 +2394,12 @@ test_d3_is_catchup_and_d4_cert_hints( void ) {
   FD_TEST( fd_repair_fec_complete( r, cmpl, 0, 0, 10L ) );
   FD_TEST( c101->is_catchup == 1U && c101->eager_ts == 0L );
 
-  /* Turbine shred (is_repair == 0) on c102 clears is_catchup = 0 and sets eager_ts! */
+  /* Turbine shred (is_repair == 0) on c102 clears is_catchup = 0 and sets eager_ts. */
   fd_mr32_t m102 = mk_mr32( 102UL, 0UL );
   insert_shred_hdr( r, 102UL, 100UL, 100UL, &root, &m102, 0, 20L );
   FD_TEST( c102->is_catchup == 0U && c102->eager_ts == 20L );
 
-  /* fec_complete with turbine_cnt > 0 on c103 clears is_catchup = 0! */
+  /* fec_complete with turbine_cnt > 0 on c103 clears is_catchup = 0. */
   fd_mr32_t m103 = mk_mr32( 103UL, 0UL );
   complete_hdr_fec( r, 103UL, 100UL, &root, 0, &m103, 0, 30L );
   FD_TEST( c103->is_catchup == 0U );
@@ -2383,8 +2410,8 @@ test_d3_is_catchup_and_d4_cert_hints( void ) {
   fd_repair_blk_t * b105 = fd_repair_blk_query_eager( r, 105UL );
   FD_TEST( b105 && !b105->is_catchup );
 
-  /* D4: cert_hints zeroed on acquire, set/clamped/replaced via fd_repair_blk_set_hints,
-     and re-zeroed after prune + pool reuse! */
+  /* cert_hints zeroed on acquire, set/clamped/replaced via fd_repair_blk_set_hints,
+     and re-zeroed after prune + pool reuse. */
   fd_mr32_t bid = mk_mr32( 106UL, 1UL );
   fd_repair_blk_t * b106 = fd_repair_blk_notarized( r, 106UL, &bid );
   FD_TEST( b106 && b106->hint_epoch == 0UL && b106->hint_cnt == 0U );
@@ -2401,7 +2428,7 @@ test_d3_is_catchup_and_d4_cert_hints( void ) {
   FD_TEST( b106->hint_epoch == 8UL && b106->hint_cnt == 2U );
   FD_TEST( b106->hint_peers[ 0 ] == 42U && b106->hint_peers[ 1 ] == 99U );
 
-  /* Prune b106 via slot_skipped, then re-acquire the same blk_pool slot: hints must be zeroed! */
+  /* Prune b106 via slot_skipped, then re-acquire the same blk_pool slot: hints must be zeroed. */
   uint idx106 = (uint)fd_repair_blk_pool_idx( r->blk_pool, b106 );
   fd_repair_slot_skipped( r, 106UL );
   fd_mr32_t bid107 = mk_mr32( 107UL, 1UL );
@@ -2409,6 +2436,214 @@ test_d3_is_catchup_and_d4_cert_hints( void ) {
   FD_TEST( b107 && (uint)fd_repair_blk_pool_idx( r->blk_pool, b107 ) == idx106 );
   FD_TEST( b107->hint_epoch == 0UL && b107->hint_cnt == 0U );
 
+  check_invariants( r );
+  fd_repair_fini( r );
+}
+
+/* A fully buffered orphan keeps needing repair while its ORPHAN timer
+   is queued, and stops once its ancestry is known. */
+
+static void
+test_buffered_orphan_keeps_orphan_timer( void ) {
+  fd_mr32_t root = mk_mr32( 0UL, 0xEEUL );
+  fd_mr32_t m1   = mk_mr32( 1UL, 0UL );
+  fd_mr32_t m2   = mk_mr32( 2UL, 0UL );
+  fd_mr32_t d1   = compute_ref_dmr( 0UL, &root, &m1, 1U );
+  fd_repair_t * r = setup_repair( test_mem, 0UL, &root, 1 );
+
+  /* Slot 2 completes while its parent (slot 1, d1) has no known
+     ancestry. */
+  insert_shred_hdr( r, 2UL, 1UL, 1UL, &d1, &m2, 1, 10L );
+  complete_hdr_fec( r, 2UL, 1UL, &d1, 1, &m2, 0, 11L );
+  fd_repair_blk_t * b2 = fd_repair_blk_query_eager( r, 2UL );
+  FD_TEST( b2 && b2->has_dmr && b2->buff_fec_cnt == b2->cmpl_fec_cnt );
+  FD_TEST( b2->parent == fd_repair_blk_pool_idx_null( r->blk_pool ) );
+  FD_TEST( fd_repair_blk_needs_repair( r, b2 ) );
+
+  /* A queued ORPHAN timer does not cancel the need for orphan repair,
+     so the block can be re-queued for discovery. */
+  b2->orphan_req = 1;
+  FD_TEST( fd_repair_blk_needs_repair( r, b2 ) );
+  while( fd_repair_blk_treap_pop( r, FD_REPAIR_ROLE_EAGER ) ) {}
+  FD_TEST( !b2->in_treap );
+  FD_TEST( fd_repair_blk_treap_insert( r, b2 ) );
+  FD_TEST( b2->in_treap && b2->orphan_req );
+  check_invariants( r );
+
+  /* Slot 1 completes and links to the root: slot 2 is no longer an
+     orphan. */
+  complete_hdr_fec( r, 1UL, 0UL, &root, 1, &m1, 0, 12L );
+  FD_TEST( b2->parent != fd_repair_blk_pool_idx_null( r->blk_pool ) );
+  FD_TEST( !fd_repair_blk_needs_repair( r, b2 ) );
+
+  fd_repair_out_fec_t out;
+  FD_TEST( fd_repair_deliver_pop( r, &out, NULL, NULL ) && out.slot == 1UL );
+  FD_TEST( fd_repair_deliver_pop( r, &out, NULL, NULL ) && out.slot == 2UL );
+  FD_TEST( !fd_repair_deliver_pop( r, &out, NULL, NULL ) );
+  check_invariants( r );
+  fd_repair_fini( r );
+}
+
+/* MISSING_FEC redelivers a dead ancestor so Replay can rebuild the
+   chain below it, but never redelivers a dead block as the target. */
+
+static void
+test_missing_fec_redelivers_dead_ancestor( void ) {
+  fd_mr32_t root = mk_mr32( 0UL, 0xEEUL );
+  fd_repair_t * r = setup_repair( test_mem, 0UL, &root, 1 );
+
+  fd_mr32_t m1 = mk_mr32( 1UL, 0UL );
+  complete_hdr_fec( r, 1UL, 0UL, &root, 1, &m1, 0, 10L );
+  fd_repair_blk_t * b1 = fd_repair_blk_query_eager( r, 1UL );
+  FD_TEST( b1 && b1->has_dmr );
+  fd_mr32_t d1 = b1->dmr;
+
+  fd_repair_out_fec_t out;
+  FD_TEST( fd_repair_deliver_pop( r, &out, NULL, NULL ) && out.slot == 1UL && out.slot_complete );
+
+  /* Slot 2 FEC 0 is queued, then slot 1 dies after full delivery. */
+  fd_mr32_t m20 = mk_mr32( 2UL, 0UL ), m21 = mk_mr32( 2UL, 1UL );
+  complete_hdr_fec( r, 2UL, 1UL, &d1, 0, &m20, 0, 11L );
+  fd_repair_blk_t * b2 = fd_repair_blk_query_eager( r, 2UL );
+  FD_TEST( b2 && b2->in_deliver_q );
+  fd_repair_blk_dead( r, 1UL, &mr32_null, 0U );
+  FD_TEST( b1->dead && b1->dead_fec_idx == UINT_MAX && !b1->in_deliver_q );
+
+  /* The ancestry walk passes through dead slot 1 and redelivers it
+     ahead of slot 2. */
+  fd_repair_missing_fec( r );
+  FD_TEST( r->reconsume == 0 );
+  FD_TEST( b1->reconsuming && b2->reconsuming );
+  FD_TEST( fd_repair_deliver_pop( r, &out, NULL, NULL ) && out.slot == 1UL && out.slot_complete );
+  FD_TEST( b1->dead && !b1->reconsuming );
+  FD_TEST( fd_repair_deliver_pop( r, &out, NULL, NULL ) && out.slot == 2UL && out.fec_set_idx == 0U );
+  FD_TEST( !fd_repair_deliver_pop( r, &out, NULL, NULL ) );
+  check_invariants( r );
+
+  /* Arm another reconsume, trigger it with FEC 1 of slot 2, then kill
+     slot 2 mid-reconsume: slot 1 is redelivered, slot 2 is not. */
+  fd_repair_missing_fec( r );
+  FD_TEST( r->reconsume == 1 );
+  complete_fec( r, 2UL, 1UL, 1U, 1, 1, &m21, NULL, NULL, 0, 0, 12L );
+  FD_TEST( r->reconsume == 0 );
+  FD_TEST( b1->reconsuming && b2->reconsuming );
+  fd_repair_blk_dead( r, 2UL, &mr32_null, 0U );
+  FD_TEST( b2->dead && !b2->reconsuming && b2->dead_fec_idx == UINT_MAX );
+  FD_TEST( fd_repair_deliver_pop( r, &out, NULL, NULL ) && out.slot == 1UL );
+  FD_TEST( !fd_repair_deliver_pop( r, &out, NULL, NULL ) );
+
+  /* With an empty deliver_q the reconsume stays armed. */
+  fd_repair_missing_fec( r );
+  FD_TEST( r->reconsume == 1 && !b1->reconsuming && !b2->reconsuming );
+  FD_TEST( !fd_repair_deliver_pop( r, &out, NULL, NULL ) );
+
+  /* Finalizing dead slot 1 queues its is_finalized redelivery.  A dead
+     block at the head of the walk is not reconsumed. */
+  FD_TEST( fd_repair_blk_finalized( r, 1UL, &d1, 13L ) == b1 );
+  FD_TEST( b1->in_deliver_q );
+  fd_repair_missing_fec( r );
+  FD_TEST( r->reconsume == 1 && !b1->reconsuming && b1->delivered_all );
+  FD_TEST( fd_repair_deliver_pop( r, &out, NULL, NULL ) );
+  FD_TEST( out.slot == 1UL && out.slot_complete && out.is_finalized );
+  FD_TEST( r->reconsume == 1 && !b1->reconsuming );
+  FD_TEST( !fd_repair_deliver_pop( r, &out, NULL, NULL ) );
+  check_invariants( r );
+  fd_repair_fini( r );
+}
+
+/* A window-start eager block whose prefix Replay already consumed and
+   marked dead completes without an UpdateParent: the block is dead and
+   is not merged into the By-ID block Replay switched to. */
+
+static void
+test_unrescued_dead_prefix_dies_on_completion( void ) {
+  fd_mr32_t root = mk_mr32( 0UL, 0xEEUL );
+  fd_mr32_t f0   = mk_mr32( 4UL, 0UL );
+  fd_mr32_t f1   = mk_mr32( 4UL, 1UL );
+  fd_mr_t   k0   = { .mr32 = f0 };
+  fd_mr_t   k1   = { .mr32 = f1 };
+  fd_mr32_t dmr4 = compute_ref_dmr( 0UL, &root, (fd_mr32_t[]){ f0, f1 }, 2U );
+  fd_repair_t * r = setup_repair( test_mem, 0UL, &root, 1 );
+
+  fd_repair_blk_t * notar = fd_repair_blk_notarized( r, 4UL, &dmr4 );
+  FD_TEST( notar );
+  fd_repair_blk_parented( r, 4UL, &dmr4, 0UL, &root, 2U, 10L );
+  FD_TEST( fd_repair_fec_notarized( r, 4UL, &dmr4, 0U,               &k0, 10L ) );
+  FD_TEST( fd_repair_fec_notarized( r, 4UL, &dmr4, FD_FEC_SHRED_CNT, &k1, 10L ) );
+
+  /* Replay opens {4, 0} with FEC 0 of the eager block. */
+  insert_shred_hdr( r, 4UL, 0UL, 0UL, &root, &f0, 0, 11L );
+  complete_hdr_fec( r, 4UL, 0UL, &root, 0, &f0, 0, 12L );
+  fd_repair_blk_t * eager = fd_repair_blk_query_eager( r, 4UL );
+  FD_TEST( eager && eager != notar );
+
+  fd_repair_out_fec_t out;
+  FD_TEST( fd_repair_deliver_pop( r, &out, NULL, NULL ) );
+  FD_TEST( out.slot == 4UL && out.fec_set_idx == 0U && out.is_known == 0 && out.votor_repaired == 0 );
+  FD_TEST( eager->delivered_any );
+  FD_TEST( !fd_repair_deliver_pop( r, &out, NULL, NULL ) );
+
+  /* Prefix SLOT_DEAD holds the eager stream and wakes the By-ID block. */
+  fd_repair_blk_dead( r, 4UL, &mr32_null, 0U );
+  FD_TEST( !eager->dead && eager->dead_fec_idx == 0U );
+  FD_TEST( !fd_repair_slot_meta_query( r, 4UL )->invalidated );
+  FD_TEST( fd_repair_deliver_pop( r, &out, NULL, NULL ) );
+  FD_TEST( out.slot == 4UL && out.fec_set_idx == 0U && out.is_known == 1 && out.votor_repaired == 1 );
+
+  /* The last FEC set arrives without UpdateParent. */
+  complete_fec( r, 4UL, 0UL, 1U, 1, 1, &f1, NULL, NULL, 0, 0, 13L );
+  FD_TEST( fd_repair_blk_query_eager( r, 4UL ) == eager );
+  FD_TEST( eager->dead && !eager->has_dmr && eager->dead_fec_idx == UINT_MAX );
+  FD_TEST( !eager->in_treap && !eager->in_deliver_q );
+  FD_TEST( fd_repair_slot_meta_query( r, 4UL )->invalidated );
+  FD_TEST( fd_repair_blk_query( r, 4UL, &dmr4 ) == notar && notar->is_by_id );
+
+  FD_TEST( fd_repair_deliver_pop( r, &out, NULL, NULL ) );
+  FD_TEST( out.slot == 4UL && out.fec_set_idx == FD_FEC_SHRED_CNT && out.is_known == 1 && out.slot_complete );
+  FD_TEST( !memcmp( out.block_id.uc, dmr4.uc, 32UL ) );
+  FD_TEST( !fd_repair_deliver_pop( r, &out, NULL, NULL ) );
+  check_invariants( r );
+  fd_repair_fini( r );
+}
+
+/* A SLOT_COMPLETE flag on a FEC set before the last one of a By-ID
+   block does not end the block: the verified FEC set count decides. */
+
+static void
+test_by_id_early_slot_complete_flag( void ) {
+  fd_mr32_t root = mk_mr32( 0UL, 0xEEUL );
+  fd_mr32_t id1  = mk_mr32( 1UL, 0x10UL );
+  fd_mr32_t f0   = mk_mr32( 1UL, 0UL );
+  fd_mr32_t f1   = mk_mr32( 1UL, 1UL );
+  fd_mr_t   k0   = { .mr32 = f0 };
+  fd_mr_t   k1   = { .mr32 = f1 };
+  fd_repair_t * r = setup_repair( test_mem, 0UL, &root, 1 );
+  fd_repair_slot_invalidated( r, 1UL, 1, 0L );
+
+  fd_repair_blk_t * b1 = fd_repair_blk_notarized( r, 1UL, &id1 );
+  FD_TEST( b1 );
+  fd_repair_blk_parented( r, 1UL, &id1, 0UL, &root, 2U, 1L );
+  FD_TEST( fd_repair_fec_notarized( r, 1UL, &id1, 0U, &k0, 1L ) );
+
+  /* FEC 0 of 2 carries SLOT_COMPLETE. */
+  fd_repair_fec_t * fec0 = complete_hdr_fec( r, 1UL, 0UL, &root, 1, &f0, 0, 2L );
+  FD_TEST( fec0 && fec0->slot_complete );
+
+  fd_repair_out_fec_t out;
+  int need_rserve = 0;
+  FD_TEST( fd_repair_deliver_pop( r, &out, NULL, &need_rserve ) );
+  FD_TEST( out.slot == 1UL && out.fec_set_idx == 0U && !out.slot_complete && !need_rserve );
+  FD_TEST( out.is_known == 1 && out.votor_repaired == 1 );
+  FD_TEST( out.highest_fec_complete_slot == 1UL );
+  FD_TEST( b1->delivered_any && !b1->delivered_all );
+  FD_TEST( !fd_repair_deliver_pop( r, &out, NULL, &need_rserve ) );
+
+  FD_TEST( fd_repair_fec_notarized( r, 1UL, &id1, FD_FEC_SHRED_CNT, &k1, 3L ) );
+  complete_fec( r, 1UL, 0UL, 1U, 1, 1, &f1, NULL, NULL, 0, 0, 4L );
+  FD_TEST( fd_repair_deliver_pop( r, &out, NULL, &need_rserve ) );
+  FD_TEST( out.slot == 1UL && out.fec_set_idx == FD_FEC_SHRED_CNT && out.slot_complete && need_rserve );
+  FD_TEST( b1->delivered_all );
+  FD_TEST( !fd_repair_deliver_pop( r, &out, NULL, &need_rserve ) );
   check_invariants( r );
   fd_repair_fini( r );
 }
@@ -2422,22 +2657,26 @@ main( int     argc,
   test_non_mutating_queries_and_window_bounds();
   test_roles_treaps_and_equivocation();
   test_parent_inheritance_order_independence();
-  test_intrusive_deliver_q_uaf_regressions();
+  test_deliver_q_unlink_on_prune();
   test_post_delivery_finalized_redelivery_and_hard_fork();
   test_leader_fast_path_and_promotion();
   test_honest_coexistence_and_bidirectional_dedup();
   test_missing_fec_lcrs_reconsume();
   test_update_parent_turbine_and_by_id_flh();
   test_genesis_and_legacy_snapshot_wildcard();
-  test_88b_guard_dmr_rserve_and_eviction();
+  test_hdr_only_fec_complete_dmr_rserve_and_eviction();
   test_exhaustive_permutations_and_byzantine_stress();
-  test_h1_slot_dead_after_eager_completion();
-  test_h2_dead_fork_subtree_pruning_on_root_advance();
-  test_h4_complete_eager_without_header_invalidates();
-  test_h5_promote_role_does_not_strand_orphan_eager();
-  test_h6_report_q_ring_and_overflow();
-  test_s1_marker_pool_shared_and_competing_lifetime();
-  test_d3_is_catchup_and_d4_cert_hints();
+  test_slot_dead_after_eager_completion();
+  test_dead_fork_subtree_pruning_on_root_advance();
+  test_complete_eager_without_header_invalidates();
+  test_promote_role_keeps_orphan_eager_repairable();
+  test_report_q_ring_and_overflow();
+  test_marker_pool_shared_and_competing_lifetime();
+  test_is_catchup_and_cert_hints();
+  test_buffered_orphan_keeps_orphan_timer();
+  test_missing_fec_redelivers_dead_ancestor();
+  test_unrescued_dead_prefix_dies_on_completion();
+  test_by_id_early_slot_complete_flag();
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

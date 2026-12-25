@@ -211,7 +211,10 @@ ewma_sample( long * srtt,
   *srtt     = ( 7L * (*srtt)   + s    ) / 8L;
 }
 
-FD_FN_CONST ulong fd_repair_strat_align( void ) { return 128UL; }
+FD_FN_CONST ulong
+fd_repair_strat_align( void ) {
+  return 128UL;
+}
 
 FD_FN_CONST ulong
 fd_repair_strat_footprint( ulong peer_max ) {
