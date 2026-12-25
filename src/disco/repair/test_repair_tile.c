@@ -1,4 +1,6 @@
-/* Stem-level end-to-end integration & Byzantine chaos tests for fd_repair_tile.c. */
+#define _GNU_SOURCE
+
+/* Stem-level integration and chaos tests for fd_repair_tile.c. */
 
 #include <stdlib.h>
 
@@ -455,7 +457,7 @@ static fd_hash_t
 compute_dmr( ulong             pslot,
              fd_hash_t const * pbid,
              uint              cnt,
-             uchar const       roots[][ FD_SHRED_MERKLE_NODE_SZ ] ) {
+             uchar             roots[][ FD_SHRED_MERKLE_NODE_SZ ] ) {
   static uchar tmem[ FD_BMTREE_COMMIT_FOOTPRINT( 11UL ) ] __attribute__((aligned(FD_BMTREE_COMMIT_ALIGN)));
   fd_bmtree_commit_t * t = fd_bmtree_commit_init( tmem, FD_SHRED_MERKLE_NODE_SZ, FD_BMTREE_LONG_PREFIX_SZ, 11UL );
   fd_bmtree_node_t leaf[ 1 ];
@@ -730,7 +732,7 @@ send_shred( fd_repair_tile_t * ctx,
                         SHRED_SIG_SRC_REPAIR, SHRED_SIG_RESULT_OKAY, fd_clock_tile_now( ctx->clock ) );
 }
 
-/* 1. Reliable boot backpressure, deferred shred_version & ping probes */
+/* Reliable boot backpressure, deferred shred_version, and ping probes. */
 static void
 test_boot_backpressure_and_shred_version( void ) {
   fd_repair_tile_t * ctx = setup_tile( 1, 1, 1 );
@@ -789,7 +791,7 @@ test_boot_backpressure_and_shred_version( void ) {
   FD_LOG_NOTICE(( "pass: test_boot_backpressure_and_shred_version" ));
 }
 
-/* 2. Legacy !snap_has_block_id wildcard boot, root_dmr remapping & catchup */
+/* Legacy !snap_has_block_id wildcard boot, root_dmr remapping, and catchup. */
 static void
 test_legacy_snapshot_boot_wildcard_and_root_remapping( void ) {
   fd_repair_tile_t * ctx = setup_tile( 1, 0, 1 );
@@ -841,7 +843,7 @@ test_legacy_snapshot_boot_wildcard_and_root_remapping( void ) {
   FD_LOG_NOTICE(( "pass: test_legacy_snapshot_boot_wildcard_and_root_remapping" ));
 }
 
-/* 3. Genesis bootstrap & non-bootstrap joiners (parent_slot == 0) */
+/* Genesis bootstrap and non-bootstrap joiners (parent_slot == 0). */
 static void
 test_genesis_bootstrap_and_non_bootstrap_join( void ) {
   /* Bootstrap node initializes root 0 and caught_up == 1 immediately. */
@@ -876,7 +878,8 @@ test_genesis_bootstrap_and_non_bootstrap_join( void ) {
   FD_LOG_NOTICE(( "pass: test_genesis_bootstrap_and_non_bootstrap_join" ));
 }
 
-/* 4. Real rserve/blockdb roundtrip, 0ms FecSetRoot -> WindowIndexForBlockId & ancestor recursion */
+/* Real rserve/blockdb roundtrip, 0ms FecSetRoot -> WindowIndexForBlockId,
+   and ancestor recursion. */
 static void
 test_rserve_roundtrip_zero_stall_by_id_and_ancestor_recursion( void ) {
   fd_repair_tile_t * ctx = setup_tile( 1, 1, 0 );
@@ -1060,7 +1063,7 @@ test_rserve_roundtrip_zero_stall_by_id_and_ancestor_recursion( void ) {
   FD_LOG_NOTICE(( "pass: test_rserve_roundtrip_zero_stall_by_id_and_ancestor_recursion" ));
 }
 
-/* 5. Honest Turbine + Cert Coexistence & Bidirectional Stream-Preserving dedup */
+/* Honest Turbine and cert coexistence and bidirectional dedup. */
 static void
 test_turbine_cert_coexistence_and_bidirectional_dedup( void ) {
   fd_repair_tile_t * ctx = setup_tile( 1, 0, 0 );
@@ -1166,7 +1169,7 @@ test_turbine_cert_coexistence_and_bidirectional_dedup( void ) {
   FD_LOG_NOTICE(( "pass: test_turbine_cert_coexistence_and_bidirectional_dedup" ));
 }
 
-/* 6. Parent finality order independence & 1-FEC post-delivery is_finalized redelivery */
+/* Parent finality order independence and 1-FEC post-delivery is_finalized redelivery. */
 static void
 test_parent_finality_order_independence_and_final_redelivery( void ) {
   fd_hash_t root_bid = {{ 0x01 }};
@@ -1230,7 +1233,7 @@ test_parent_finality_order_independence_and_final_redelivery( void ) {
   FD_LOG_NOTICE(( "pass: test_parent_finality_order_independence_and_final_redelivery" ));
 }
 
-/* 7. Prune mid-delivery (IMPLICITLY_SKIPPED, competing FINAL, ROOT_ADVANCED) with zero UAF */
+/* Prune mid-delivery (IMPLICITLY_SKIPPED, competing FINAL, ROOT_ADVANCED). */
 static void
 test_prune_mid_delivery_and_implicitly_skipped_no_uaf( void ) {
   fd_repair_tile_t * ctx = setup_tile( 1, 0, 0 );
@@ -1284,7 +1287,7 @@ test_prune_mid_delivery_and_implicitly_skipped_no_uaf( void ) {
   FD_LOG_NOTICE(( "pass: test_prune_mid_delivery_and_implicitly_skipped_no_uaf" ));
 }
 
-/* 8. FLH Turbine SLOT_DEAD prefix rescue & By-ID UpdateParent prefix-skip */
+/* FLH Turbine SLOT_DEAD prefix rescue and By-ID UpdateParent prefix-skip. */
 static void
 test_flh_turbine_slot_dead_rescue_and_by_id_prefix_skip( void ) {
   fd_repair_tile_t * ctx = setup_tile( 1, 0, 0 );
@@ -1352,7 +1355,7 @@ test_flh_turbine_slot_dead_rescue_and_by_id_prefix_skip( void ) {
   FD_LOG_NOTICE(( "pass: test_flh_turbine_slot_dead_rescue_and_by_id_prefix_skip" ));
 }
 
-/* 9. Parent-independent leader fast-path & FEC_COMPLETE_AGAIN race */
+/* Parent-independent leader fast-path and FEC_COMPLETE_AGAIN race. */
 static void
 test_leader_fast_path_unlinked_parent_and_complete_again( void ) {
   fd_repair_tile_t * ctx = setup_tile( 1, 0, 0 );
@@ -1387,7 +1390,7 @@ test_leader_fast_path_unlinked_parent_and_complete_again( void ) {
   FD_LOG_NOTICE(( "pass: test_leader_fast_path_unlinked_parent_and_complete_again" ));
 }
 
-/* 10. MISSING_FEC O(depth) LCRS ancestry cascade (without full-forest reset) & bounded burst */
+/* MISSING_FEC LCRS ancestry cascade and bounded delivery burst. */
 static void
 test_missing_fec_lcrs_ancestry_cascade_and_deliver_streak( void ) {
   fd_repair_tile_t * ctx = setup_tile( 1, 0, 0 );
@@ -1453,7 +1456,7 @@ test_missing_fec_lcrs_ancestry_cascade_and_deliver_streak( void ) {
   FD_LOG_NOTICE(( "pass: test_missing_fec_lcrs_ancestry_cascade_and_deliver_streak" ));
 }
 
-/* 11. 2-Phase Keyswitch drain, per-sign-tile credit balancing, failback & ping re-warm */
+/* Two-phase keyswitch drain, per-sign-tile credit balancing, failback, and ping re-warm. */
 static void
 test_keyswitch_two_phase_drain_failback_and_ping_rewarm( void ) {
   fd_repair_tile_t * ctx = setup_tile( 1, 0, 0 );
@@ -1483,22 +1486,44 @@ test_keyswitch_two_phase_drain_failback_and_ping_rewarm( void ) {
   FD_TEST( fd_repair_sched_sign_free_tile( ctx->sched, 0UL ) == 127UL );
   FD_TEST( fd_repair_sched_sign_free_tile( ctx->sched, 1UL ) == 127UL );
 
-  /* Phase 1: SWITCH_PENDING halts signing, rejects pings with SIGN_UNAVAILABLE, and does not busy-spin. */
+  int busy    = 0;
+  int blocked = 1;
+  int poll_in = 1;
+  check_credit( ctx, dummy_stem, &busy, &blocked );
+  FD_TEST( blocked );
+
+  /* Phase 1: SWITCH_PENDING halts signing, bypasses output backpressure
+     while draining in-flight sign requests, and blocks non-sign inputs. */
   fd_keyswitch_state( test_ks, FD_KEYSWITCH_STATE_SWITCH_PENDING );
   during_housekeeping( ctx );
   FD_TEST( fd_repair_sched_is_halted( ctx->sched ) );
   FD_TEST( fd_keyswitch_state_query( test_ks ) == FD_KEYSWITCH_STATE_SWITCH_PENDING );
   FD_TEST( next_deadline( ctx ) > fd_tickcount() );
 
-  send_ping( ctx, &peer_pub, peer_priv, PEER_IP, PEER_PORT, &tok, 0, 0, 0UL );
-  FD_TEST( ctx->metrics.ping_rejected[ FD_METRICS_ENUM_PING_REJECT_REASON_V_SIGN_UNAVAILABLE_IDX ] == 1UL );
+  check_credit( ctx, dummy_stem, &busy, &blocked );
+  FD_TEST( !blocked );
+  ulong pubs_before = test_pub_tail;
+  after_credit( ctx, dummy_stem, &poll_in, &busy );
+  FD_TEST( poll_in && !busy && test_pub_tail == pubs_before );
+  FD_TEST( before_frag( ctx, IN_SHRED_REPAIR, 0UL, 0UL ) == -1 );
+  FD_TEST( before_frag( ctx, IN_SIGN_0,       0UL, 0UL ) ==  0 );
 
   FD_TEST( drain_sign( ctx, &self_pub, self_priv ) == 2UL );
   FD_TEST( fd_repair_sched_sign_used( ctx->sched ) == 0UL );
+
+  blocked = 1;
+  check_credit( ctx, dummy_stem, &busy, &blocked );
+  FD_TEST( blocked );
+
+  /* Once signs drain, non-sign inputs resume while signing remains halted. */
+  send_ping( ctx, &peer_pub, peer_priv, PEER_IP, PEER_PORT, &tok, 0, 0, 0UL );
+  FD_TEST( ctx->metrics.ping_rejected[ FD_METRICS_ENUM_PING_REJECT_REASON_V_SIGN_UNAVAILABLE_IDX ] == 1UL );
+
   during_housekeeping( ctx );
   FD_TEST( fd_keyswitch_state_query( test_ks ) == FD_KEYSWITCH_STATE_COMPLETED );
 
-  /* Phase 2: UNHALT_PENDING switches to self_pub2 (unstaked spare), excludes self_pub2, and re-warms pings! */
+  /* Phase 2: UNHALT_PENDING switches to self_pub2 (unstaked spare),
+     excludes self_pub2, and re-warms pings. */
   ulong probes_before = fd_repair_sched_metrics( ctx->sched )->ping_probe_tx;
   fd_memcpy( test_ks->bytes, self_pub2.uc, 32UL );
   fd_keyswitch_state( test_ks, FD_KEYSWITCH_STATE_UNHALT_PENDING );
@@ -1525,7 +1550,7 @@ test_keyswitch_two_phase_drain_failback_and_ping_rewarm( void ) {
   FD_LOG_NOTICE(( "pass: test_keyswitch_two_phase_drain_failback_and_ping_rewarm" ));
 }
 
-/* 12. RDTSC clock tsorig/tspub RTT, per-leader Turbine dispersion & epoch slot_remap */
+/* RDTSC clock RTT, per-leader Turbine dispersion, and epoch slot_remap. */
 static void
 test_epoch_rotation_slot_remap_and_rdtsc_clock_rtt( void ) {
   fd_repair_tile_t * ctx = setup_tile( 1, 0, 0 );
@@ -1579,7 +1604,7 @@ test_epoch_rotation_slot_remap_and_rdtsc_clock_rtt( void ) {
   FD_LOG_NOTICE(( "pass: test_epoch_rotation_slot_remap_and_rdtsc_clock_rtt" ));
 }
 
-/* 13. Adversarial RX: malformed, 500ms 1-verify Ping DoS, off-path spoof vs multi-homed valid, root20 */
+/* Adversarial RX: malformed, ping rate-limiting, spoofed vs multi-homed proof, root20. */
 static void
 test_adversarial_rx_ping_dos_spoof_and_by_id_root20( void ) {
   fd_repair_tile_t * ctx = setup_tile( 1, 1, 0 );
@@ -1763,7 +1788,7 @@ test_adversarial_rx_ping_dos_spoof_and_by_id_root20( void ) {
   FD_LOG_NOTICE(( "pass: test_adversarial_rx_ping_dos_spoof_and_by_id_root20" ));
 }
 
-/* 14. 3,000-step Byzantine chaos simulation with per-step 1-to-1 invariant checks */
+/* Randomized 3,000-step chaos simulation with per-step invariant checks. */
 static void
 test_byzantine_chaos_simulation( void ) {
   fd_repair_tile_t * ctx = setup_tile( 1, 1, 0 );
@@ -1926,9 +1951,10 @@ test_byzantine_chaos_simulation( void ) {
   FD_LOG_NOTICE(( "pass: test_byzantine_chaos_simulation (%lu steps)", STEPS ));
 }
 
-/* 15. Auditor regressions: own-leader non-self-repair, ULONG_MAX overflow, SAFE_TO_NOTAR catchup, odd-aligned PING */
+/* Own-leader non-self-repair, ULONG_MAX overflow, SAFE_TO_NOTAR catchup,
+   and odd-aligned ping handling. */
 static void
-test_auditor_regressions_leader_overflow_catchup_and_odd_align( void ) {
+test_leader_self_repair_overflow_catchup_and_odd_align( void ) {
   /* (a) Own-leader SHRED_SIG_SRC_LEADER & echoed TURBINE shreds must NEVER self-repair or advance highest_received_slot. */
   fd_repair_tile_t * ctx = setup_tile( 1, 1, 0 );
   fd_hash_t root_bid = {{ 0x01 }};
@@ -2035,7 +2061,7 @@ test_auditor_regressions_leader_overflow_catchup_and_odd_align( void ) {
   long skew_ns = decomp_rx_ts( ctx->clock, fd_frag_meta_ts_comp( fd_tickcount() + 50L ) );
   FD_TEST( skew_ns >= base_ns - 1000000L && skew_ns <= base_ns + 50000000L );
 
-  FD_LOG_NOTICE(( "pass: test_auditor_regressions_leader_overflow_catchup_and_odd_align" ));
+  FD_LOG_NOTICE(( "pass: test_leader_self_repair_overflow_catchup_and_odd_align" ));
 }
 
 static uint
@@ -2054,9 +2080,9 @@ first_net_tx_dst_ip( uint expected_tag ) {
   return 0U;
 }
 
-/* 16. H1 (SLOT_DEAD {slot, 0} after eager DMR completion) & H6 (drained report_q) */
+/* SLOT_DEAD with zero block_id after eager DMR completion and report_q drain. */
 static void
-test_h1_slot_dead_after_eager_dmr_and_h6_report_drain( void ) {
+test_slot_dead_after_eager_dmr_and_report_drain( void ) {
   fd_repair_tile_t * ctx = setup_tile( 1, 0, 0 );
   fd_hash_t root_bid = {{ 0x01 }};
   fd_hash_t mr11     = {{ 0x11 }};
@@ -2065,14 +2091,14 @@ test_h1_slot_dead_after_eager_dmr_and_h6_report_drain( void ) {
 
   ulong ev_before = count_events( 21UL );
   FD_TEST( send_fec( ctx, 11UL, 0U, 1U, &mr11, &cmr0, 1, 1, 1, 10UL, &root_bid, 0, 0UL, &cmr0, SHRED_SIG_FEC_COMPLETE ) == 0 );
-  /* H6: report_q was drained cleanly in after_frag without mid-mutation callbacks. */
+  /* report_q is drained in after_frag. */
   FD_TEST( count_events( 21UL ) == ev_before + 1UL );
   FD_TEST( ctx->repair->report_cnt == 0UL );
 
   fd_repair_blk_t const * e11 = fd_repair_blk_query_eager( ctx->repair, 11UL );
   FD_TEST( e11 && !e11->is_by_id && e11->has_dmr && !e11->dead );
 
-  /* H1: Replay sends SLOT_DEAD with {slot=11, block_id=0} after eager already computed DMR. */
+  /* Replay sends SLOT_DEAD with {slot=11, block_id=0} after eager already computed DMR. */
   fd_replay_message_t dm = {
     .slot_dead = {
       .slot           = 11UL,
@@ -2088,12 +2114,12 @@ test_h1_slot_dead_after_eager_dmr_and_h6_report_drain( void ) {
   FD_TEST( sm11 && sm11->invalidated == 1U );
   FD_TEST( !fd_repair_sched_verify( ctx->sched, ctx->repair ) );
 
-  FD_LOG_NOTICE(( "pass: test_h1_slot_dead_after_eager_dmr_and_h6_report_drain" ));
+  FD_LOG_NOTICE(( "pass: test_slot_dead_after_eager_dmr_and_report_drain" ));
 }
 
-/* 17. H2: Dead-fork subtree above new root pruned recursively on ROOT_ADVANCED */
+/* Dead-fork subtree above new root pruned recursively on ROOT_ADVANCED. */
 static void
-test_h2_dead_fork_subtree_pruned_on_root_advanced( void ) {
+test_dead_fork_subtree_pruned_on_root_advanced( void ) {
   fd_repair_tile_t * ctx = setup_tile( 1, 0, 0 );
   fd_hash_t root_bid = {{ 0x01 }};
   fd_hash_t cmr0     = {0};
@@ -2135,7 +2161,7 @@ test_h2_dead_fork_subtree_pruned_on_root_advanced( void ) {
   FD_TEST( b14 && b14->parent != UINT_MAX );
   FD_TEST( b15 && b15->parent != UINT_MAX );
 
-  /* Advance root to 13: dead fork 12 AND its entire above-root subtree (14, 15) must be pruned! */
+  /* Advance root to 13: dead fork 12 and its above-root subtree (14, 15) must be pruned. */
   send_root( ctx, 13UL, &bid13 );
 
   FD_TEST( !fd_repair_blk_query( ctx->repair, 14UL, (fd_mr32_t const *)fd_type_pun_const( &bid14 ) ) );
@@ -2145,12 +2171,12 @@ test_h2_dead_fork_subtree_pruned_on_root_advanced( void ) {
   FD_TEST(  ctx->repair->report_cnt == 0UL );
   FD_TEST( !fd_repair_sched_verify( ctx->sched, ctx->repair ) );
 
-  FD_LOG_NOTICE(( "pass: test_h2_dead_fork_subtree_pruned_on_root_advanced" ));
+  FD_LOG_NOTICE(( "pass: test_dead_fork_subtree_pruned_on_root_advanced" ));
 }
 
-/* 18. H3 + D3: Catchup blocks fire at 0ms without paying Turbine eager_ns grace */
+/* Catchup blocks fire at 0ms without paying Turbine eager_ns grace. */
 static void
-test_h3_catchup_zero_ms_fire( void ) {
+test_catchup_zero_ms_fire( void ) {
   fd_repair_tile_t * ctx = setup_tile( 1, 0, 0 );
   fd_hash_t root_bid = {{ 0x01 }};
   send_root( ctx, 10UL, &root_bid );
@@ -2162,7 +2188,7 @@ test_h3_catchup_zero_ms_fire( void ) {
   drain_sign( ctx, &self_pub, self_priv );
   reset_pubs();
 
-  /* Default eager_ns is 250ms; catchup blocks must NOT pay that grace! */
+  /* Default eager_ns is 250ms; catchup blocks must not pay that grace. */
   FD_TEST( fd_repair_strat_eager_ns( ctx->strat, NULL ) == FD_REPAIR_STRAT_EAGER_MAX_NS );
 
   fd_votor_msg_t vm = { .repair = { .slot = 15UL } };
@@ -2171,14 +2197,15 @@ test_h3_catchup_zero_ms_fire( void ) {
   fd_repair_blk_t const * c11 = fd_repair_blk_query_eager( ctx->repair, 11UL );
   FD_TEST( c11 && c11->is_catchup == 1U );
 
-  /* Do NOT advance clock: 0ms elapsed! */
+  /* Do not advance clock: 0ms elapsed. */
   ulong tx_before = fd_repair_sched_metrics( ctx->sched )->pkt_tx;
   tick_tile( ctx );
   FD_TEST( drain_sign( ctx, &self_pub, self_priv ) >= 1UL );
   FD_TEST( fd_repair_sched_metrics( ctx->sched )->pkt_tx > tx_before );
 
-  /* B1: Repair reply shred on catchup block 11 MUST preserve is_catchup == 1 and eager_ts == 0;
-     a Turbine shred on catchup block 12 clears is_catchup == 0 and stamps eager_ts > 0. */
+  /* Repair reply shred on catchup block 11 preserves is_catchup == 1 and
+     eager_ts == 0; a Turbine shred on catchup block 12 clears is_catchup
+     and stamps eager_ts > 0. */
   fd_hash_t mr11 = {{ 0x11 }};
   fd_hash_t mr12 = {{ 0x12 }};
   FD_TEST( send_shred_ex( ctx, 11UL, 1U, 1U, &mr11, 0U, 0,
@@ -2192,12 +2219,12 @@ test_h3_catchup_zero_ms_fire( void ) {
   FD_TEST( c12 && c12->is_catchup == 0U && c12->eager_ts > 0L );
   FD_TEST( !fd_repair_sched_verify( ctx->sched, ctx->repair ) );
 
-  FD_LOG_NOTICE(( "pass: test_h3_catchup_zero_ms_fire" ));
+  FD_LOG_NOTICE(( "pass: test_catchup_zero_ms_fire" ));
 }
 
-/* 19. D2: Leader-first on recent short-term loss after grace, hedge & ban fallback */
+/* Leader-first on recent short-term loss after grace, hedge and ban fallback. */
 static void
-test_d2_leader_first_recent_loss_and_fallback( void ) {
+test_leader_first_recent_loss_and_fallback( void ) {
   fd_repair_tile_t * ctx = setup_tile( 1, 0, 0 );
   fd_hash_t root_bid = {{ 0x01 }};
   send_root( ctx, 10UL, &root_bid );
@@ -2273,13 +2300,13 @@ test_d2_leader_first_recent_loss_and_fallback( void ) {
   FD_TEST( first_net_tx_dst_ip( FD_REPAIR_SERDE_TAG_WINDOW_INDEX ) == PEER2_IP );
   FD_TEST( !fd_repair_sched_verify( ctx->sched, ctx->repair ) );
 
-  FD_LOG_NOTICE(( "pass: test_d2_leader_first_recent_loss_and_fallback" ));
+  FD_LOG_NOTICE(( "pass: test_leader_first_recent_loss_and_fallback" ));
 }
 
-/* 20. D4: Votor cert hints in cert's epoch (NOTAR/FAST_FINAL agg, FINAL agg2,
-           NOTAR_FALLBACK ordinary agg only, SKIP/missing-epoch fallback, >8 sampling) */
+/* Votor cert hints in cert's epoch (NOTAR/FAST_FINAL agg, FINAL agg2,
+   NOTAR_FALLBACK ordinary agg only, missing-epoch fallback, >8 sampling). */
 static void
-test_d4_votor_cert_hints_epoch_and_bitmap_contract( void ) {
+test_votor_cert_hints_epoch_and_bitmap_contract( void ) {
   fd_repair_tile_t * ctx = setup_tile( 1, 0, 0 );
   fd_hash_t root_bid = {{ 0x01 }};
   send_root( ctx, 990UL, &root_bid );
@@ -2320,11 +2347,12 @@ test_d4_votor_cert_hints_epoch_and_bitmap_contract( void ) {
   };
   send_epoch_ranked( ctx, 0UL, 0UL, 1000UL, vw0, 13UL, iw0, 12UL );
 
-  /* Epoch 1 [1000, 2000): SWAPPED ranks — rank 0 = pks[1] (B), rank 1 = pks[0] (A)! */
-  fd_vote_stake_weight_t vw1[ 4 ];
-  fd_stake_weight_t      iw1[ 4 ];
-  ulong const perm1[ 4 ] = { 1UL, 0UL, 2UL, 3UL };
-  for( ulong i=0UL; i<4UL; i++ ) {
+  /* Epoch 1 [1000, 2000): swapped ranks 0 and 1 (rank 0 = pks[1],
+     rank 1 = pks[0]); pks[0..9] remain staked, pks[10..11] become unstaked. */
+  fd_vote_stake_weight_t vw1[ 10 ];
+  fd_stake_weight_t      iw1[ 10 ];
+  ulong const perm1[ 10 ] = { 1UL, 0UL, 2UL, 3UL, 4UL, 5UL, 6UL, 7UL, 8UL, 9UL };
+  for( ulong i=0UL; i<10UL; i++ ) {
     ulong idx = perm1[ i ];
     vw1[ i ] = (fd_vote_stake_weight_t){
       .vote_key = pks[ idx ],
@@ -2337,7 +2365,7 @@ test_d4_votor_cert_hints_epoch_and_bitmap_contract( void ) {
       .stake = (20UL - i) * 100000000000UL,
     };
   }
-  send_epoch_ranked( ctx, 1UL, 1000UL, 1000UL, vw1, 4UL, iw1, 4UL );
+  send_epoch_ranked( ctx, 1UL, 1000UL, 1000UL, vw1, 10UL, iw1, 10UL );
   for( ulong p=0UL; p<4UL; p++ ) {
     tick_tile( ctx );
     drain_sign( ctx, &self_pub, self_priv );
@@ -2424,7 +2452,8 @@ test_d4_votor_cert_hints_epoch_and_bitmap_contract( void ) {
   FD_TEST( drain_sign( ctx, &self_pub, self_priv ) >= 1UL );
   FD_TEST( first_net_tx_dst_ip( FD_REPAIR_SERDE_TAG_PARENT_AND_FEC_SET_COUNT ) == ips[ 3 ] );
 
-  /* (e) Sampling > FD_REPAIR_HINT_MAX (12 notarizers in epoch 0, slot 997): caps at 8 distinct hints. */
+  /* (e) Sampling > FD_REPAIR_HINT_MAX (12 notarizers in epoch 0, slot 997):
+         skips unstaked peers and caps at 8 distinct staked hints. */
   fd_bls_set_null( set_agg );
   for( ulong r=0UL; r<12UL; r++ ) fd_bls_set_insert( set_agg, r );
   fd_hash_t bid_e = {{ 0xE5 }};
@@ -2432,7 +2461,7 @@ test_d4_votor_cert_hints_epoch_and_bitmap_contract( void ) {
   fd_repair_blk_t const * be = fd_repair_blk_query( ctx->repair, 997UL, (fd_mr32_t const *)fd_type_pun_const( &bid_e ) );
   FD_TEST( be && be->hint_cnt == FD_REPAIR_HINT_MAX );
   for( ulong i=0UL; i<be->hint_cnt; i++ ) {
-    FD_TEST( be->hint_peers[ i ] < ctx->strat->peer_max );
+    FD_TEST( be->hint_peers[ i ] < ctx->strat->staked_cnt );
     for( ulong j=i+1UL; j<be->hint_cnt; j++ ) {
       FD_TEST( be->hint_peers[ i ] != be->hint_peers[ j ] );
     }
@@ -2465,11 +2494,11 @@ test_d4_votor_cert_hints_epoch_and_bitmap_contract( void ) {
   FD_TEST( first_net_tx_dst_ip( FD_REPAIR_SERDE_TAG_PARENT_AND_FEC_SET_COUNT ) == ips[ 3 ] );
   FD_TEST( !fd_repair_sched_verify( ctx->sched, ctx->repair ) );
 
-  FD_LOG_NOTICE(( "pass: test_d4_votor_cert_hints_epoch_and_bitmap_contract" ));
+  FD_LOG_NOTICE(( "pass: test_votor_cert_hints_epoch_and_bitmap_contract" ));
 }
 
-/* 21. after_credit() shred_out starvation guards: bounded discover, no_peer cooldown,
-       !has_sign_reserve gating, and deliver_streak fast-path */
+/* after_credit() shred_out starvation guards: bounded discover, no_peer cooldown,
+   !has_sign_reserve gating, and deliver_streak fast-path. */
 static void
 test_after_credit_starvation_guards( void ) {
   fd_repair_tile_t * ctx = setup_tile( 1, 0, 0 );
@@ -2607,7 +2636,7 @@ send_parent_ready( fd_repair_tile_t * ctx,
   return feed_frag( ctx, IN_VOTOR, FD_VOTOR_SIG_PARENT_READY, &m, sizeof(fd_votor_parent_ready_t) );
 }
 
-/* 22. Silent-window probe: suppressed cleanly by healthy Turbine (0 probes sent) */
+/* Silent-window probe: suppressed by healthy Turbine (0 probes sent). */
 static void
 test_silent_probe_suppressed_by_healthy_turbine( void ) {
   fd_repair_tile_t * ctx = setup_tile( 1, 0, 0 );
@@ -2665,7 +2694,7 @@ test_silent_probe_suppressed_by_healthy_turbine( void ) {
   FD_LOG_NOTICE(( "pass: test_silent_probe_suppressed_by_healthy_turbine" ));
 }
 
-/* 23. Silent-window probe: blackout targets leader, skips own slots, offline creates no block */
+/* Silent-window probe: blackout targets leader, skips own slots, offline creates no block. */
 static void
 test_silent_probe_blackout_targets_leader_skips_own_and_offline_no_block( void ) {
   fd_repair_tile_t * ctx = setup_tile( 1, 0, 0 );
@@ -2775,7 +2804,7 @@ test_silent_probe_blackout_targets_leader_skips_own_and_offline_no_block( void )
   FD_LOG_NOTICE(( "pass: test_silent_probe_blackout_targets_leader_skips_own_and_offline_no_block" ));
 }
 
-/* 24. Silent-window probe reply triggers 0ms-grace leader-first block repair */
+/* Silent-window probe reply triggers 0ms-grace leader-first block repair. */
 static void
 test_silent_probe_reply_triggers_zero_grace_leader_first_repair( void ) {
   fd_repair_tile_t * ctx = setup_tile( 1, 0, 0 );
@@ -2903,12 +2932,12 @@ main( int     argc,
   test_epoch_rotation_slot_remap_and_rdtsc_clock_rtt();
   test_adversarial_rx_ping_dos_spoof_and_by_id_root20();
   test_byzantine_chaos_simulation();
-  test_auditor_regressions_leader_overflow_catchup_and_odd_align();
-  test_h1_slot_dead_after_eager_dmr_and_h6_report_drain();
-  test_h2_dead_fork_subtree_pruned_on_root_advanced();
-  test_h3_catchup_zero_ms_fire();
-  test_d2_leader_first_recent_loss_and_fallback();
-  test_d4_votor_cert_hints_epoch_and_bitmap_contract();
+  test_leader_self_repair_overflow_catchup_and_odd_align();
+  test_slot_dead_after_eager_dmr_and_report_drain();
+  test_dead_fork_subtree_pruned_on_root_advanced();
+  test_catchup_zero_ms_fire();
+  test_leader_first_recent_loss_and_fallback();
+  test_votor_cert_hints_epoch_and_bitmap_contract();
   test_after_credit_starvation_guards();
   test_silent_probe_suppressed_by_healthy_turbine();
   test_silent_probe_blackout_targets_leader_skips_own_and_offline_no_block();

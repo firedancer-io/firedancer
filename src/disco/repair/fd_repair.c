@@ -200,9 +200,16 @@ fec_set_block_header( fd_repair_t *             self,
 static int
 fec_set_update_parent( fd_repair_t *              self,
                        fd_repair_fec_t *          fec,
-                       fd_update_parent_t const * upd ) {
-  if( FD_UNLIKELY( !fd_is_start_of_window( fec->slot ) ) ) return 0;
-  if( fec->marker_idx == marker_idx_null( self ) &&
+                       fd_update_parent_t const * upd,
+                       int                        allow_reserve ) {
+  if( FD_UNLIKELY( !fd_is_start_of_window( fec->slot ) ) ) {
+    /* Non-window-start UpdateParent is always invalid; record the flag
+       without allocating from marker_pool. */
+    fec->is_update_parent = 1;
+    fec->is_block_header  = 0;
+    return 1;
+  }
+  if( !allow_reserve && fec->marker_idx == marker_idx_null( self ) &&
       FD_UNLIKELY( fd_repair_marker_pool_free( self->marker_pool ) <= self->blk_max ) ) {
     return 0;
   }
@@ -273,7 +280,7 @@ blk_release_fecs( fd_repair_t *     self,
   blk->completed_fec_cnt = 0U;
 }
 
-/* Report snapshot ring (zero callbacks; drained via fd_repair_report_pop). */
+/* Report snapshot ring, drained via fd_repair_report_pop. */
 
 static void
 report_push( fd_repair_t *     self,
@@ -343,10 +350,9 @@ fd_repair_report_pop( fd_repair_t *        self,
 static void
 blk_clear_sched_flags( fd_repair_t *     self,
                        fd_repair_blk_t * blk ) {
-  blk->wait_fec_cnt = 0U;
-  blk->meta_req     = 0;
-  blk->highest_req  = 0;
-  blk->orphan_req   = 0;
+  blk->meta_req    = 0;
+  blk->highest_req = 0;
+  blk->orphan_req  = 0;
   memset( blk->root_req_bmap,  0, self->fec_bmap_words * sizeof(ulong) );
   memset( blk->shred_req_bmap, 0, self->fec_bmap_words * sizeof(ulong) );
 }
@@ -365,7 +371,7 @@ fd_repair_blk_needs_repair( fd_repair_t const *     self,
   int  orphan_root = (blk->parent == null_idx) ||
                      (self->blk_pool[ blk->parent ].parent_slot == ULONG_MAX &&
                       &self->blk_pool[ blk->parent ] != self->root_blk);
-  if( orphan_root && !blk->orphan_req && blk->parent_slot != ULONG_MAX &&
+  if( orphan_root && blk->parent_slot != ULONG_MAX &&
       blk->parent_slot > self->root && !mr32_is_zero( &blk->parent_dmr ) ) {
     return 1;
   }
@@ -534,6 +540,7 @@ blk_insert( fd_repair_t *     self,
             uchar             role,
             int               is_notarized,
             int               is_finalized ) {
+  FD_TEST( !is_by_id || role != FD_REPAIR_ROLE_EAGER );
   if( FD_UNLIKELY( !fd_repair_blk_pool_free( self->blk_pool ) ) ) return NULL;
 
   fd_repair_slot_meta_t * meta             = slot_meta_upsert( self, slot );
@@ -558,7 +565,6 @@ blk_insert( fd_repair_t *     self,
   blk->role                     = role;
   blk->is_by_id                 = (uchar)(is_by_id ? 1 : 0);
   blk->has_dmr                  = (uchar)(is_by_id ? 1 : 0);
-  blk->votor_repaired           = (uchar)(is_by_id ? 1 : 0);
   blk->is_notarized             = (uchar)(is_notarized ? 1 : 0);
   blk->is_finalized             = (uchar)(is_finalized ? 1 : 0);
   blk->eager                    = (uchar)((!is_by_id && !meta->invalidated &&
@@ -710,7 +716,14 @@ by_id_check_markers( fd_repair_t *     self,
     return 0;
   }
 
-  if( upd ) return 1;
+  if( upd ) {
+    fd_mr32_t upd_dmr = mr32_from_hash( &upd->new_parent_block_id );
+    if( !parents_match( self, upd->new_parent_slot, &upd_dmr, blk->parent_slot, &blk->parent_dmr ) ) {
+      blk_hard_kill( self, blk, FD_EVENT_BLOCK_RECEIVED_CANCELLED_REASON_INVALID_UPDATE_PARENT, 0L );
+      return 0;
+    }
+    return 1;
+  }
 
   if( !hdr ) return 0;
   fd_mr32_t hdr_dmr = mr32_from_hash( &hdr->parent_block_id );
@@ -735,8 +748,9 @@ blk_check_deliverable( fd_repair_t *       self,
   uint null_fec = fec_idx_null( self );
   uint null_blk = blk_idx_null( self );
 
-  /* 1-FEC post-delivery is_finalized redelivery (allowed even if dead so
-     Replay's bhm_map hard-fork detector fires). */
+  /* Post-delivery redelivery of the last FEC set with is_finalized
+     (allowed even if dead so Replay's bhm_map hard-fork detector
+     fires). */
   if( blk->delivered_all ) {
     if( blk->is_finalized && !blk->final_delivered && blk->has_dmr &&
         blk->cmpl_fec_cnt > 0U && blk->fecs[ blk->cmpl_fec_cnt - 1U ] != null_fec ) {
@@ -745,7 +759,7 @@ blk_check_deliverable( fd_repair_t *       self,
     return 0;
   }
 
-  if( blk->dead ) return 0;
+  if( blk->dead && !blk->reconsuming ) return 0;
 
   /* Parent-independent leader fast-path. */
   if( blk->is_leader && !blk->reconsuming ) {
@@ -769,7 +783,8 @@ blk_check_deliverable( fd_repair_t *       self,
   if( FD_UNLIKELY( !meta ) ) return 0;
   if( !blk->is_by_id && !blk->has_dmr && meta->invalidated ) return 0;
 
-  /* Hold optimistic prefix stream after prefix SLOT_DEAD until FLH UpdateParent rescues it. */
+  /* Hold optimistic prefix stream after prefix SLOT_DEAD until FLH
+     UpdateParent rescues it. */
   if( blk->dead_fec_idx != UINT_MAX && blk->init_fec_cnt == 0U ) return 0;
 
   if( blk->parent == null_blk ) return 0;
@@ -811,14 +826,15 @@ blk_check_deliverable( fd_repair_t *       self,
   }
 
   if( blk->cons_fec_cnt >= blk->buff_fec_cnt ) return 0;
-  uint                    k       = blk->cons_fec_cnt;
-  fd_repair_fec_t const * fec     = fd_repair_fec_pool_ele_const( self->fec_pool, blk->fecs[ k ] );
-  int                     is_last = (blk->cmpl_fec_cnt != 0U && k + 1U == blk->cmpl_fec_cnt) || fec->slot_complete;
+  uint k       = blk->cons_fec_cnt;
+  int  is_last = (blk->cmpl_fec_cnt != 0U && k + 1U == blk->cmpl_fec_cnt);
   if( is_last && !blk->has_dmr ) return 0;
   return 1;
 }
 
-/* O(depth) LCRS ancestry walk from blk to root_blk on REPLAY_SIG_MISSING_FEC. */
+/* O(depth) LCRS ancestry walk from blk to root_blk on
+   REPLAY_SIG_MISSING_FEC.  Dead ancestors are redelivered so Replay can
+   rebuild the chain, but a dead blk itself is not. */
 
 static int
 reconsume_ancestry( fd_repair_t *     self,
@@ -828,7 +844,7 @@ reconsume_ancestry( fd_repair_t *     self,
   for( ulong hops=0UL; hops<=self->blk_max; hops++ ) {
     if( chk == self->root_blk ) break;
     if( !chk || chk->parent == null_blk ) return 0;
-    if( chk->dead || chk->hard_dead ) return 0;
+    if( chk->hard_dead || (chk == blk && chk->dead) ) return 0;
     if( chk != blk && (!chk->cmpl_fec_cnt || chk->buff_fec_cnt < chk->cmpl_fec_cnt) ) return 0;
     chk = fd_repair_blk_pool_ele( self->blk_pool, chk->parent );
   }
@@ -1011,7 +1027,7 @@ ensure_eager_parent( fd_repair_t * self,
 }
 
 /* Links blk upward along verified ancestry and propagates scheduling
-   priority `role` and `is_notarized` ONLY (NEVER `is_finalized`). */
+   priority (role) and is_notarized.  is_finalized is never inherited. */
 
 static void
 link_ancestors( fd_repair_t *     self,
@@ -1083,7 +1099,7 @@ link_orphans( fd_repair_t *     self,
   }
 }
 
-/* Releases a single already-leaf block (child == null_blk, parent == null_blk). */
+/* Releases a single unlinked leaf block (child and parent are null). */
 
 static void
 prune_single( fd_repair_t *     self,
@@ -1179,10 +1195,11 @@ transfer_children( fd_repair_t *     self,
   src->child = null_blk;
 }
 
-/* Stream-preserving bidirectional twin merge when eager completes its DMR:
+/* Stream-preserving bidirectional twin merge when eager completes its
+   DMR:
    - If eager->delivered_any (or eager->is_leader), Replay already opened
-     {slot, 0}: keep eager (`is_by_id == 0`) and absorb notar.
-   - Otherwise, keep notar (`is_by_id == 1`, preserving any {slot, dmr}
+     {slot, 0}: keep eager (is_by_id==0) and absorb notar.
+   - Otherwise, keep notar (is_by_id==1, preserving any {slot, dmr}
      stream Replay already opened) and absorb eager's completed FECs. */
 
 static fd_repair_blk_t *
@@ -1212,10 +1229,10 @@ dedup( fd_repair_t *     self,
       lcrs_link( self, fd_repair_blk_pool_ele( pool, notar->parent ), eager );
     }
 
-    eager->is_notarized       |= notar->is_notarized;
-    eager->is_finalized       |= notar->is_finalized;
-    eager->rserve_sent        |= notar->rserve_sent;
-    eager->telemetry.reported |= notar->telemetry.reported;
+    if( notar->is_notarized       ) eager->is_notarized       = 1;
+    if( notar->is_finalized       ) eager->is_finalized       = 1;
+    if( notar->rserve_sent        ) eager->rserve_sent        = 1;
+    if( notar->telemetry.reported ) eager->telemetry.reported = 1;
     if( !eager->hint_cnt && notar->hint_cnt ) {
       fd_repair_blk_set_hints( eager, notar->hint_epoch, notar->hint_peers, notar->hint_cnt );
     }
@@ -1232,7 +1249,8 @@ dedup( fd_repair_t *     self,
     return eager;
   }
 
-  /* Keep notar (`is_by_id == 1`) and transfer eager's completed state into notar. */
+  /* Keep notar (is_by_id==1) and transfer eager's completed state into
+     notar. */
   if( notar->parent_slot == ULONG_MAX ) {
     orphan_map_remove( self, notar );
     notar->parent_slot = eager->parent_slot;
@@ -1271,8 +1289,8 @@ dedup( fd_repair_t *     self,
   notar->telemetry.parity_shred_cnt    = fd_uint_max( notar->telemetry.parity_shred_cnt,    eager->telemetry.parity_shred_cnt    );
   notar->telemetry.repair_shred_cnt    = fd_uint_max( notar->telemetry.repair_shred_cnt,    eager->telemetry.repair_shred_cnt    );
   notar->telemetry.recovered_shred_cnt = fd_uint_max( notar->telemetry.recovered_shred_cnt, eager->telemetry.recovered_shred_cnt );
-  notar->rserve_sent        |= eager->rserve_sent;
-  notar->telemetry.reported |= eager->telemetry.reported;
+  if( eager->rserve_sent        ) notar->rserve_sent        = 1;
+  if( eager->telemetry.reported ) notar->telemetry.reported = 1;
 
   meta->invalidated         = 1;
   eager->telemetry.reported = 1;
@@ -1282,7 +1300,8 @@ dedup( fd_repair_t *     self,
   return notar;
 }
 
-/* 6-rule Turbine & By-ID UpdateParent validation + parent switch. */
+/* Validates the UpdateParent marker at fec_idx on every Turbine and
+   By-ID block of slot and switches parent when valid. */
 
 static void
 update_parent( fd_repair_t * self,
@@ -1307,28 +1326,32 @@ update_parent( fd_repair_t * self,
     fd_repair_fec_t const * prev_fec = fd_repair_fec_pool_ele_const( self->fec_pool, blk->fecs[ fec_idx - 1U ] );
     fd_repair_fec_t const * next_fec = fd_repair_fec_pool_ele_const( self->fec_pool, blk->fecs[ fec_idx      ] );
     if( !prev_fec->data_complete ) continue;
-    fd_update_parent_t const * upd = fec_update_parent( self, next_fec );
-    if( !upd ) continue;
+    if( !next_fec->is_update_parent ) continue;
     if( blk->init_fec_cnt == fec_idx ) continue;
 
-    fd_mr32_t upd_dmr  = mr32_from_hash( &upd->new_parent_block_id );
-    int       is_eager = !blk->is_by_id;
+    int is_eager = !blk->is_by_id;
     if( is_eager && meta->invalidated && !blk->is_leader ) continue;
 
-    int bad = 0;
-    if( !fd_is_start_of_window( slot ) ) bad = 1;
-    if( blk->init_fec_cnt != 0U ) bad = 1;
-    if( upd->new_parent_slot < self->root ) bad = 1;
-    if( upd->new_parent_slot >= slot ) bad = 1;
-    if( upd->new_parent_slot > slot - (ulong)next_fec->parent_off ) bad = 1;
-    if( mr32_is_zero( &upd_dmr ) && !zero_parent_dmr_allowed( upd->new_parent_slot ) ) bad = 1;
-    if( blk->hdr_known ) {
-      if( upd->new_parent_slot > blk->hdr_parent_slot ) bad = 1;
-      if( upd->new_parent_slot == blk->hdr_parent_slot && mr32_eq( &upd_dmr, &blk->hdr_parent_dmr ) ) bad = 1;
-    }
-    if( !is_eager && blk->parent_slot != ULONG_MAX ) {
-      if( !parents_match( self, upd->new_parent_slot, &upd_dmr, blk->parent_slot, &blk->parent_dmr ) ) {
-        bad = 1;
+    int                        bad     = !fd_is_start_of_window( slot );
+    fd_update_parent_t const * upd     = bad ? NULL : fec_update_parent( self, next_fec );
+    if( !bad && !upd ) continue;
+    fd_mr32_t                  upd_dmr = {0};
+
+    if( !bad ) {
+      upd_dmr = mr32_from_hash( &upd->new_parent_block_id );
+      if( blk->init_fec_cnt != 0U ) bad = 1;
+      if( upd->new_parent_slot < self->root ) bad = 1;
+      if( upd->new_parent_slot >= slot ) bad = 1;
+      if( upd->new_parent_slot > slot - (ulong)next_fec->parent_off ) bad = 1;
+      if( mr32_is_zero( &upd_dmr ) && !zero_parent_dmr_allowed( upd->new_parent_slot ) ) bad = 1;
+      if( blk->hdr_known ) {
+        if( upd->new_parent_slot > blk->hdr_parent_slot ) bad = 1;
+        if( upd->new_parent_slot == blk->hdr_parent_slot && mr32_eq( &upd_dmr, &blk->hdr_parent_dmr ) ) bad = 1;
+      }
+      if( !is_eager && blk->parent_slot != ULONG_MAX ) {
+        if( !parents_match( self, upd->new_parent_slot, &upd_dmr, blk->parent_slot, &blk->parent_dmr ) ) {
+          bad = 1;
+        }
       }
     }
 
@@ -1350,7 +1373,8 @@ update_parent( fd_repair_t * self,
       continue;
     }
 
-    /* Positional Turbine UpdateParent: re-link parent & rescue prefix SLOT_DEAD. */
+    /* Positional Turbine UpdateParent: re-link parent and rescue prefix
+       SLOT_DEAD. */
     if( blk->parent != null_blk ) lcrs_unlink( self, blk );
     else                          orphan_map_remove( self, blk );
 
@@ -1629,7 +1653,9 @@ fd_repair_blk_dead( fd_repair_t *     self,
     }
   }
 
-  dead->dead = 1;
+  dead->dead         = 1;
+  dead->dead_fec_idx = UINT_MAX;
+  dead->reconsuming  = 0;
   blk_treap_remove( self, dead );
   if( !(dead->delivered_all && dead->is_finalized && !dead->final_delivered) ) {
     deliver_q_remove( self, dead );
@@ -1693,8 +1719,9 @@ fd_repair_blk_finalized( fd_repair_t *     self,
 
   fd_repair_blk_t * final = blk_query_dmr( self, slot, blk_mr, NULL );
 
-  /* Prune competing By-ID and invalidated/mismatched eager blocks FIRST so
-     finalization always has blk_pool space even if the slot had 7 equivocations. */
+  /* Prune competing By-ID and invalidated/mismatched eager blocks first
+     so finalization always has blk_pool space even if the slot is full
+     of equivocations. */
   for(;;) {
     fd_repair_blk_t * victim = NULL;
     for( fd_repair_blk_t * blk = fd_repair_blk_map_ele_query( self->blk_map, &slot, NULL, pool );
@@ -1787,7 +1814,8 @@ fd_repair_blk_parented( fd_repair_t *     self,
   blk_advance_buff( self, blk );
   fd_repair_blk_treap_insert( self, blk );
 
-  /* Validate any UpdateParent marker that arrived before ParentAndFecSetCount. */
+  /* Validate any UpdateParent marker that arrived before
+     ParentAndFecSetCount. */
   if( fd_is_start_of_window( slot ) ) {
     uint null_fec = fec_idx_null( self );
     for( uint j=1U; j<fec_set_cnt; j++ ) {
@@ -1801,10 +1829,9 @@ fd_repair_blk_parented( fd_repair_t *     self,
   fd_repair_blk_t * parent  = link_parent( self, blk );
   fd_repair_blk_t * created = NULL;
   if( !parent && parent_slot > self->root ) {
-    uchar             p_role   = blk->role > FD_REPAIR_ROLE_NOTAR ? blk->role : FD_REPAIR_ROLE_NOTAR;
-    fd_repair_blk_t * existing = blk_query_dmr( self, parent_slot, parent_dmr, NULL );
-    parent = ensure_by_id_parent( self, parent_slot, parent_dmr, p_role, blk->is_notarized );
-    if( !existing ) created = parent;
+    uchar p_role = blk->role > FD_REPAIR_ROLE_NOTAR ? blk->role : FD_REPAIR_ROLE_NOTAR;
+    parent  = ensure_by_id_parent( self, parent_slot, parent_dmr, p_role, blk->is_notarized );
+    created = parent;
   }
 
   if( parent ) {
@@ -1857,7 +1884,7 @@ fec_apply_markers( fd_repair_t *              self,
                    int                        data_complete,
                    long                       ts ) {
   if( upd && fec_idx > 0U ) {
-    if( fec_set_update_parent( self, fec, upd ) ) {
+    if( fec_set_update_parent( self, fec, upd, 0 ) ) {
       fec->parent_off = parent_off;
       update_parent( self, slot, fec_idx, ts );
     }
@@ -1971,7 +1998,7 @@ shred_insert_internal( fd_repair_t *              self,
   if( !blk->parent_off ) blk->parent_off = shred->data.parent_off;
   if( !blk->telemetry.first_shred_ts && ts > 0L ) blk->telemetry.first_shred_ts = ts;
 
-  /* Resolve & validate shred-0 BlockHeader once. */
+  /* Resolve and validate shred-0 BlockHeader once. */
   fd_block_marker_t parsed_hdr[1];
   fd_block_header_t const * hdr = (fec_idx == 0U) ? opt_hdr : NULL;
   int no_header = 0;
@@ -2128,7 +2155,7 @@ fd_repair_fec_complete( fd_repair_t *             self,
     self->highest_fec_complete_slot = slot;
   }
 
-  /* last_shred in fd_fec_complete_t is header-only (88B): pass has_payload=0! */
+  /* last_shred in fd_fec_complete_t is header-only, so has_payload=0. */
   int is_repair_fec = (!is_leader && turbine_cnt == 0U);
   shred_insert_internal( self, last_shred, fec_mr, 0, is_leader, 0, is_repair_fec, block_header, _update_parent, ts );
 
@@ -2140,11 +2167,20 @@ fd_repair_fec_complete( fd_repair_t *             self,
   uint fec_k = last_shred->idx / FD_FEC_SHRED_CNT;
   if( FD_UNLIKELY( fec->slot != slot || fec->fec_idx != fec_k ) ) return NULL;
 
-  /* Store FEC-0 BlockHeader BEFORE marking fec_complete so marker_pool
+  /* Store FEC-0 BlockHeader before marking fec_complete so marker_pool
      exhaustion is non-fatal (FEC stays incomplete for retry rather than
      hard-killing a valid block as header-less). */
   if( block_header && fec_k == 0U ) {
     if( FD_UNLIKELY( !fec_set_block_header( self, fec, block_header ) ) ) {
+      return NULL;
+    }
+  }
+
+  /* Likewise for UpdateParent: completing without the marker would
+     deliver the block on its stale parent. */
+  if( _update_parent && fec_k > 0U ) {
+    if( FD_UNLIKELY( !fec_set_update_parent( self, fec, _update_parent, is_leader ) ) ) {
+      fec->data_rcvd = 0U;
       return NULL;
     }
   }
@@ -2198,7 +2234,8 @@ fd_repair_fec_complete( fd_repair_t *             self,
   fd_repair_blk_t *       eager = meta->eager_blk_idx != null_blk ? fd_repair_blk_pool_ele( self->blk_pool, meta->eager_blk_idx ) : NULL;
   if( eager && turbine_cnt > 0U ) eager->is_catchup = 0;
 
-  /* Eager DMR completion + twin merge.  Never read `eager` pointer after dedup! */
+  /* Eager DMR completion and twin merge.  dedup may release eager, so
+     eager is not read after it. */
   if( eager && (!meta->invalidated || eager->is_leader) && !eager->has_dmr &&
       eager->cmpl_fec_cnt != 0U && eager->completed_fec_cnt >= eager->cmpl_fec_cnt &&
       eager->parent_slot != ULONG_MAX ) {
@@ -2207,7 +2244,12 @@ fd_repair_fec_complete( fd_repair_t *             self,
       all_cmpl = (eager->fecs[ k ] != null_fec && self->fec_pool[ eager->fecs[ k ] ].fec_complete);
     }
     if( all_cmpl ) {
-      if( eager->is_leader || eager->hdr_known || eager->init_fec_cnt != 0U ) {
+      if( eager->delivered_any && !eager->is_leader &&
+          eager->dead_fec_idx != UINT_MAX && eager->init_fec_cnt == 0U ) {
+        /* Complete block has no UpdateParent to rescue the dead prefix
+           Replay already consumed. */
+        fd_repair_blk_dead( self, slot, &mr32_zero, UINT_MAX );
+      } else if( eager->is_leader || eager->hdr_known || eager->init_fec_cnt != 0U ) {
         if( fd_repair_compute_dmr( self, eager, &eager->dmr ) == 0 ) {
           eager->has_dmr = 1;
           link_orphans( self, eager );
@@ -2258,15 +2300,18 @@ fd_repair_fec_evicted( fd_repair_t *   self,
   fd_repair_fec_t * fec = fd_repair_fec_map_ele_query( self->fec_map, fec_mr, NULL, self->fec_pool );
   if( !fec || fec->fec_complete || fec->slot != slot || fec->fec_idx != k ) return;
 
-  fec->data_rcvd = 0U;
+  /* Certified Merkle roots and stored markers outlive the eviction.
+     Everything else is released with its last block reference so
+     evicted FECs do not pin fec_pool. */
+  int  keep = fec->is_notar || fec->marker_idx != marker_idx_null( self );
   uint fidx = (uint)fd_repair_fec_pool_idx( self->fec_pool, fec );
+  fec->data_rcvd = 0U;
   for( fd_repair_blk_t * blk = fd_repair_blk_map_ele_query( self->blk_map, &slot, NULL, self->blk_pool );
        blk;
        blk = (fd_repair_blk_t *)fd_repair_blk_map_ele_next_const( blk, NULL, self->blk_pool ) ) {
-    if( blk->fecs[ k ] == fidx ) {
-      blk->wait_fec_cnt = fd_uint_min( blk->wait_fec_cnt, k );
-      fd_repair_blk_treap_insert( self, blk );
-    }
+    if( blk->fecs[ k ] != fidx ) continue;
+    if( !keep && !(k == 0U && blk->hdr_known) ) blk_detach_fec( self, blk, k );
+    fd_repair_blk_treap_insert( self, blk );
   }
 }
 
@@ -2295,7 +2340,8 @@ fd_repair_fec_notarized( fd_repair_t *     self,
   uint null_fec = fec_idx_null( self );
   if( blk->fecs[ fec_idx ] != null_fec ) return NULL;
 
-  /* Cancel positional eager block if its FEC at fec_idx has a conflicting Merkle root. */
+  /* Cancel positional eager block if its FEC at fec_idx has a
+     conflicting Merkle root. */
   fd_repair_blk_t * eager = fd_repair_blk_query_eager( self, slot );
   if( eager && !eager->is_leader && eager->fecs[ fec_idx ] != null_fec ) {
     fd_repair_fec_t const * efec = fd_repair_fec_pool_ele_const( self->fec_pool, eager->fecs[ fec_idx ] );
@@ -2345,7 +2391,8 @@ fd_repair_root_advanced( fd_repair_t *     self,
 
   if( slot < self->root ) return;
 
-  /* Replay initial_block_id update for legacy !snap_has_block_id snapshot root. */
+  /* Replay initial_block_id update for legacy snapshot root without
+     block ID. */
   if( slot == self->root ) {
     if( !self->snap_has_block_id && slot == self->snap_slot ) {
       self->root_dmr = *blk_mr;
@@ -2361,7 +2408,7 @@ fd_repair_root_advanced( fd_repair_t *     self,
     FD_CHECK_CRIT( mr32_eq( &existing_final->dmr, blk_mr ), "consensus safety violation" );
   }
 
-  /* Detach the surviving new_root_blk and its subtree FIRST so pruning
+  /* Detach the surviving new_root_blk and its subtree first so pruning
      [old_root, slot] recursively tears down all dead-fork subtrees above
      new_root without touching new_root's own descendants. */
   fd_repair_blk_t * new_root_blk = blk_query_dmr( self, slot, blk_mr, NULL );
@@ -2374,8 +2421,9 @@ fd_repair_root_advanced( fd_repair_t *     self,
 
   self->root_blk = NULL;
 
-  /* Bound scan to [old_root, min(slot, old_root + slot_max)): no block can
-     exist at >= old_root + slot_max, so a large root jump remains O(slot_max). */
+  /* Bound scan to [old_root, min(slot, old_root + slot_max)): no block
+     can exist at >= old_root + slot_max, so a large root jump remains
+     O(slot_max). */
   ulong old_root = self->root;
   ulong max_held = (old_root <= ULONG_MAX - self->slot_max) ? (old_root + self->slot_max) : ULONG_MAX;
   ulong scan_end = fd_ulong_min( slot, max_held );
@@ -2528,8 +2576,7 @@ fd_repair_deliver_pop( fd_repair_t *         self,
         deliver_q_remove( self, blk );
         continue;
       }
-      fd_repair_fec_t const * f = fd_repair_fec_pool_ele_const( self->fec_pool, blk->fecs[ k ] );
-      slot_complete     = (blk->cmpl_fec_cnt != 0U && k + 1U == blk->cmpl_fec_cnt) || f->slot_complete;
+      slot_complete     = (blk->cmpl_fec_cnt != 0U && k + 1U == blk->cmpl_fec_cnt);
       blk->cons_fec_cnt = k + 1U;
       if( blk->is_leader ) blk->leader_first_deliv = 1;
     }
@@ -2554,9 +2601,9 @@ fd_repair_deliver_pop( fd_repair_t *         self,
     out_fec->is_leader                 = (uchar)((!blk->reconsuming && (blk->is_leader || fec->is_leader)) ? 1 : 0);
     out_fec->is_known                  = blk->is_by_id;
     out_fec->is_finalized              = (uchar)((slot_complete && blk->is_finalized) ? 1 : 0);
-    out_fec->votor_repaired            = blk->votor_repaired;
+    out_fec->votor_repaired            = blk->is_by_id;
     out_fec->fec_completed_ts_nanos    = fec->cmpl_ts;
-    out_fec->highest_fec_complete_slot = fd_ulong_max( self->highest_fec_complete_slot, self->catchup_slot );
+    out_fec->highest_fec_complete_slot = self->highest_fec_complete_slot;
 
     blk->delivered_any = 1;
     if( is_final_redeliv ) {

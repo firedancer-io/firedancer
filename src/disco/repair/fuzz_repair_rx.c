@@ -4,7 +4,6 @@
 
 #include <assert.h>
 #include <stdlib.h>
-#include <string.h>
 
 #include "../../util/fd_util.h"
 #include "../../util/sanitize/fd_fuzz.h"
@@ -40,31 +39,12 @@ static fd_hash_t   const fuzz_bid     = {{ 0x55, 0x66, 0x77, 0x88 }};
 static uint        const fuzz_peer_ip = 0x0A000002U;
 static ushort      const fuzz_peer_pt = 0x2329U;
 
-int
-LLVMFuzzerInitialize( int *    argc,
-                      char *** argv ) {
-  putenv( "FD_LOG_BACKTRACE=0" );
-  setenv( "FD_LOG_PATH", "", 0 );
-  fd_boot( argc, argv );
-  atexit( fd_halt );
-  fd_log_level_core_set( 3 ); /* crash on warning log */
-
-  fd_sha512_new( fuzz_sha512 );
+static void
+fuzz_reset( void ) {
   fd_rng_join( fd_rng_new( fuzz_rng, 0xF022UL, 0UL ) );
   for( ulong i=0UL; i<sizeof(fuzz_rnonce_ss->bytes); i++ ) {
     fuzz_rnonce_ss->bytes[ i ] = fd_rng_uchar( fuzz_rng );
   }
-
-  ulong strat_fp  = fd_repair_strat_footprint( FUZZ_PEER_MAX );
-  ulong repair_fp = fd_repair_footprint( FUZZ_SLOT_MAX, FUZZ_FEC_MAX, FUZZ_FEC_BLK_MAX );
-  ulong sched_fp  = fd_repair_sched_footprint( FUZZ_TIMER_PER_ROLE, FUZZ_PEND_MAX, FUZZ_SIGN_TILES, FUZZ_SIGN_DEPTH );
-
-  fuzz_strat_mem  = aligned_alloc( fd_repair_strat_align(),  fd_ulong_align_up( strat_fp,  fd_repair_strat_align()  ) );
-  fuzz_repair_mem = aligned_alloc( fd_repair_align(),        fd_ulong_align_up( repair_fp, fd_repair_align()        ) );
-  fuzz_sched_mem  = aligned_alloc( fd_repair_sched_align(),  fd_ulong_align_up( sched_fp,  fd_repair_sched_align()  ) );
-  assert( fuzz_strat_mem  );
-  assert( fuzz_repair_mem );
-  assert( fuzz_sched_mem  );
 
   fuzz_strat  = fd_repair_strat_join( fd_repair_strat_new( fuzz_strat_mem, FUZZ_PEER_MAX, 1UL, &fuzz_self_pk, 1 ) );
   fuzz_repair = fd_repair_join( fd_repair_new( fuzz_repair_mem, FUZZ_SLOT_MAX, FUZZ_FEC_MAX, FUZZ_FEC_BLK_MAX, 2UL ) );
@@ -86,11 +66,36 @@ LLVMFuzzerInitialize( int *    argc,
 
   fd_mr32_t root_mr = {{ 0x01 }};
   fd_repair_init( fuzz_repair, 10UL, &root_mr, 1 );
+}
+
+int
+LLVMFuzzerInitialize( int *    argc,
+                      char *** argv ) {
+  putenv( "FD_LOG_BACKTRACE=0" );
+  setenv( "FD_LOG_PATH", "", 0 );
+  fd_boot( argc, argv );
+  atexit( fd_halt );
+  fd_log_level_core_set( 3 ); /* crash on warning log */
+
+  fd_sha512_new( fuzz_sha512 );
+
+  ulong strat_fp  = fd_repair_strat_footprint( FUZZ_PEER_MAX );
+  ulong repair_fp = fd_repair_footprint( FUZZ_SLOT_MAX, FUZZ_FEC_MAX, FUZZ_FEC_BLK_MAX );
+  ulong sched_fp  = fd_repair_sched_footprint( FUZZ_TIMER_PER_ROLE, FUZZ_PEND_MAX, FUZZ_SIGN_TILES, FUZZ_SIGN_DEPTH );
+
+  fuzz_strat_mem  = aligned_alloc( fd_repair_strat_align(),  fd_ulong_align_up( strat_fp,  fd_repair_strat_align()  ) );
+  fuzz_repair_mem = aligned_alloc( fd_repair_align(),        fd_ulong_align_up( repair_fp, fd_repair_align()        ) );
+  fuzz_sched_mem  = aligned_alloc( fd_repair_sched_align(),  fd_ulong_align_up( sched_fp,  fd_repair_sched_align()  ) );
+  assert( fuzz_strat_mem  );
+  assert( fuzz_repair_mem );
+  assert( fuzz_sched_mem  );
+
+  fuzz_reset();
   return 0;
 }
 
 static void
-drain_sign_dispatches( long now_ns ) {
+drain_sign_dispatches( void ) {
   fd_repair_sign_dispatch_t disp;
   uchar                     sig[ FD_ED25519_SIG_SZ ] = {0};
   uchar                     pkt[ FD_REPAIR_SIGN_TX_PKT_MAX ];
@@ -100,7 +105,6 @@ drain_sign_dispatches( long now_ns ) {
                                             sig, sizeof(sig), pkt, sizeof(pkt), &tx );
     assert( rc == FD_REPAIR_SIGN_OK );
   }
-  (void)now_ns;
 }
 
 static void
@@ -165,6 +169,7 @@ int
 LLVMFuzzerTestOneInput( uchar const * data,
                         ulong         data_sz ) {
   if( !data_sz ) return 0;
+  fuzz_reset();
 
   long const now_ns = 1000000000L;
   uint       mode   = data[ 0 ] & 3U;
@@ -213,11 +218,12 @@ LLVMFuzzerTestOneInput( uchar const * data,
     (void)fd_repair_sched_fire_due( fuzz_sched, fuzz_repair, fuzz_strat, NULL, fuzz_rnonce_ss, fuzz_rng, now_ns, 4UL );
 
     fd_repair_sign_dispatch_t disp;
-    uint live_nonce = 0U;
-    int  have_nonce = 0;
+    uint        live_nonce = 0U;
+    int         have_nonce = 0;
+    ulong const hdr_sz     = FD_REPAIR_HEADER_SER_SZ - FD_ED25519_SIG_SZ;
     while( fd_repair_sched_pop_sign( fuzz_sched, &disp ) ) {
-      if( !disp.sign_type && disp.preimage_sz >= sizeof(uint) ) {
-        live_nonce = FD_LOAD( uint, disp.preimage + disp.preimage_sz - sizeof(uint) );
+      if( disp.sign_type == FD_KEYGUARD_SIGN_TYPE_ED25519 && disp.preimage_sz >= hdr_sz ) {
+        live_nonce = FD_LOAD( uint, disp.preimage + hdr_sz - sizeof(uint) );
         have_nonce = 1;
       }
       uchar               sig[ FD_ED25519_SIG_SZ ] = {0};
@@ -253,7 +259,7 @@ LLVMFuzzerTestOneInput( uchar const * data,
     assert( rx->src_port_net == src_pt );
     assert( rx->payload_sz   == payload_sz );
     exercise_rx_msg( rx, payload_buf, now_ns );
-    drain_sign_dispatches( now_ns );
+    drain_sign_dispatches();
   } else {
     int prc = fd_repair_rx_parse_payload( payload_buf, payload_sz, rx );
     assert( prc == rc );

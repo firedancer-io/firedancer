@@ -22,7 +22,9 @@
    link before requesting shreds by block ID, and deliver through the
    same parent-ordered queue. */
 
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <limits.h>
 #include <string.h>
 
@@ -791,7 +793,7 @@ attach_cert_hints( fd_repair_tile_t *        ctx,
     ushort rank   = ranks[ pick ];
     ranks[ pick ] = ranks[ --rcnt ];
     uint   pslot  = fd_repair_strat_find_peer( ctx->strat, &ep->id_keys[ rank ] );
-    if( pslot != UINT_MAX ) {
+    if( pslot != UINT_MAX && (ulong)pslot < ctx->strat->staked_cnt ) {
       peers[ peer_cnt++ ] = pslot;
     }
   }
@@ -880,6 +882,8 @@ drain_delivery_one( fd_repair_tile_t *  ctx,
 
   if( !fd_repair_deliver_pop( ctx->repair, dst, &blk, &need_rserve ) ) return 0;
 
+  dst->highest_fec_complete_slot = fd_ulong_max( dst->highest_fec_complete_slot, ctx->catchup_slot );
+
   ulong ts = fd_frag_meta_ts_comp( fd_tickcount() );
   fd_stem_publish( stem, out->idx, REPAIR_SIG_FEC, out->chunk, sizeof(fd_repair_out_fec_t), 0UL, ts, ts );
   out->chunk = fd_dcache_compact_next( out->chunk, sizeof(fd_repair_out_fec_t), out->chunk0, out->wmark );
@@ -938,8 +942,8 @@ handle_shred_out( fd_repair_tile_t * ctx,
     ulong                     slot     = shred->slot;
 
     if( FD_UNLIKELY( slot <= ctx->repair->root ) ) return;
-    int is_leader = (src_tag == SHRED_SIG_FEC_COMPLETE_LEADER) || is_own_leader_slot( ctx, slot );
     int is_again  = (src_tag == SHRED_SIG_FEC_COMPLETE_AGAIN);
+    int is_leader = (src_tag == SHRED_SIG_FEC_COMPLETE_LEADER) || (is_again && is_own_leader_slot( ctx, slot ));
     if( !is_leader && slot > ctx->highest_received_slot ) ctx->highest_received_slot = slot;
     if( FD_UNLIKELY( slot >= repair_win_end( ctx->repair ) ) ) return;
     silent_probe_cancel( ctx, slot );
@@ -975,17 +979,10 @@ handle_shred_out( fd_repair_tile_t * ctx,
     int in_window  = (slot < repair_win_end( ctx->repair ));
     int res        = fd_shred_sig_res( sig );
     int is_reply   = (src_tag == SHRED_SIG_SRC_REPAIR || src_tag == SHRED_SIG_SRC_BAD_REPAIR);
-    int own_leader = (src_tag == SHRED_SIG_SRC_LEADER) || is_own_leader_slot( ctx, slot );
+    int own_leader = (src_tag == SHRED_SIG_SRC_LEADER) || (!is_reply && is_own_leader_slot( ctx, slot ));
 
     if( FD_UNLIKELY( own_leader ) ) {
       silent_probe_cancel( ctx, slot );
-      if( is_reply && in_window && res != SHRED_SIG_RESULT_EQVOC &&
-          fd_shred_is_data( fd_shred_type( shred->variant ) ) &&
-          (ulong)shred->idx < ctx->repair->fec_blk_max * FD_FEC_SHRED_CNT ) {
-        (void)fd_repair_sched_on_shred_res( ctx->sched, ctx->repair, ctx->strat, ctx->rnonce_ss,
-                                            slot, shred->idx, msg->rnonce, msg->merkle_root.uc, rx_ts );
-        drain_sched_events( ctx );
-      }
       return;
     }
 
@@ -1401,8 +1398,6 @@ before_frag( fd_repair_tile_t * ctx,
   default:
     FD_LOG_ERR(( "unexpected in_kind %u", ctx->in_kind[ in_idx ] ));
   }
-
-  drain_repair_reports( ctx );
 }
 
 static inline void
@@ -1634,12 +1629,12 @@ after_credit( fd_repair_tile_t *  ctx,
   if( pings_sent ) did_work = 1;
 
   if( FD_LIKELY( can_schedule ) ) {
+    if( drain_silent_probes( ctx, now_ns ) ) {
+      did_work = 1;
+    }
     if( fd_repair_sched_fire_due( ctx->sched, ctx->repair, ctx->strat, ctx->mleaders,
                                   ctx->rnonce_ss, ctx->rng,
                                   now_ns, FD_REPAIR_FIRE_PER_TICK ) ) {
-      did_work = 1;
-    }
-    if( drain_silent_probes( ctx, now_ns ) ) {
       did_work = 1;
     }
   }

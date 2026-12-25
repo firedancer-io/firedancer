@@ -42,7 +42,6 @@
 #include "../../util/rng/fd_rng.h"
 
 #define FD_REPAIR_SCHED_ALIGN                  (128UL)
-#define FD_REPAIR_SCHED_ROLE_CNT               FD_REPAIR_ROLE_CNT /* 3U */
 
 #define FD_REPAIR_SCHED_TIMER_PER_ROLE_DEFAULT (16384UL)
 #define FD_REPAIR_SCHED_PEND_MAX_DEFAULT       (16384UL)
@@ -57,8 +56,7 @@
 #define FD_REPAIR_SCHED_IDX_NULL               (UINT_MAX)
 #define FD_REPAIR_SCHED_PEER_NULL              (USHORT_MAX)
 
-/* Single source of truth for repair signing reserve: 32-shred FEC burst
-   plus 8 slots reserved exclusively for PONGs. */
+/* Reserve one 32-shred burst and eight pongs. */
 #define FD_REPAIR_SIGN_RESERVE                 (40UL)
 #define FD_REPAIR_SIGN_PONG_RESERVE            ( 8UL)
 #define FD_REPAIR_SIGN_TILE_MAX                (64UL)
@@ -129,7 +127,6 @@ struct fd_repair_pending {
   long        req_ts;         /* send timestamp (ns) */
   fd_hash_t   block_id;       /* target block DMR, zero for positional until known */
   fd_pubkey_t peer_pubkey;    /* identity of peer asked */
-  uint        nonce;          /* wire nonce (meta / special rnonce) */
   uint        shred_idx;      /* base shred_idx (fec_idx*32, highest idx, or 0) */
   uint        fec_idx;        /* FEC index 0..fec_blk_max-1 */
   uint        fec_set_cnt;    /* blk->cmpl_fec_cnt when sent */
@@ -138,14 +135,12 @@ struct fd_repair_pending {
   uint        mask;           /* bit b set while shred b (0..31) is unanswered */
   uint        peer_ip4;       /* network byte order */
   ushort      peer_port_net;  /* network byte order */
-  ushort      peer_slot;      /* strat peer slot when picked, remapped across epochs */
   uchar       kind;           /* FD_REPAIR_TIMER_* */
   uchar       attempt;
   uchar       pick_mode;      /* FD_REPAIR_STRAT_PICK_* */
   uchar       role;           /* FD_REPAIR_ROLE_* */
   uchar       answered   : 1; /* 1 once >= 1 reply verified (settles strat out_cnt/RTT once) */
   uchar       has_root20 : 1; /* 1 when expected_root20 holds proven 20B FEC Merkle root */
-  uchar       in_use     : 1;
   uchar       expected_root20[ FD_SHRED_MERKLE_NODE_SZ ];
 
   uint        map_next;
@@ -238,7 +233,6 @@ struct fd_repair_sched_metrics {
   ulong request_stuck_escaped;
   ulong request_late_retried;
   ulong peer_by_id_banned;
-  ulong stale_sign_resp;
 
   fd_histf_t response_latency_nanos;
   fd_histf_t retry_delay_nanos;
@@ -301,8 +295,6 @@ void
 fd_repair_sched_set_report_events( fd_repair_sched_t * sched,
                                    int                 report_events );
 
-/* Core request scheduling, expiry, probes & epoch remapping. */
-
 /* fd_repair_sched_expire_pending expires up to max_expire timed-out
    requests, settling peer stats and emitting expiry events. */
 
@@ -344,7 +336,7 @@ fd_repair_sched_send_ping_probe( fd_repair_sched_t *      sched,
                                  long                     now_ns );
 
 /* fd_repair_sched_send_catchup_probe sends a standalone
-   HIGHEST_WINDOW_INDEX or ORPHAN probe and tracks it as pending. */
+   highest-index or orphan probe and tracks it as pending. */
 
 int
 fd_repair_sched_send_catchup_probe( fd_repair_sched_t *    sched,
@@ -382,13 +374,11 @@ fd_repair_sched_fire_due( fd_repair_sched_t *              sched,
                           ulong                            max_timers );
 
 /* fd_repair_sched_on_epoch_advanced remaps cached peer slot indices in
-   live timers and pending requests after a strategy epoch rotation. */
+   live timers after a strategy epoch rotation. */
 
 void
 fd_repair_sched_on_epoch_advanced( fd_repair_sched_t *       sched,
                                    fd_repair_strat_t const * strat );
-
-/* Inbound shred & metadata response matching and verification. */
 
 /* fd_repair_sched_on_shred_res matches an inbound repair shred by
    rnonce and optional Merkle root, settling RTT and emitting events. */
@@ -437,8 +427,6 @@ fd_repair_sched_on_fec_root_res( fd_repair_sched_t *        sched,
                                  fd_repair_rx_msg_t const * rx,
                                  long                       rx_ns,
                                  long                       now_ns );
-
-/* Zero-callback output queues, keyguard choke point, keyswitch & wire I/O. */
 
 /* fd_repair_sched_pop_sign pops the next queued signing dispatch into
    out_disp, returning 1 on success or 0 if empty. */
@@ -541,8 +529,6 @@ fd_repair_rx_parse( uchar const *        frame,
                     ulong                frame_sz,
                     fd_repair_rx_msg_t * out );
 
-/* NEXT_DEADLINE, observability & 1-to-1 invariant verifiers. */
-
 /* fd_repair_sched_next_deadline returns the earliest timer due time or
    pending-TTL expiry in nanoseconds, or LONG_MAX when idle. */
 
@@ -600,7 +586,8 @@ FD_FN_PURE int
 fd_repair_sched_is_halted( fd_repair_sched_t const * sched );
 
 /* fd_repair_sched_has_sign_reserve returns 1 if signing is unhalted and
-   at least FD_REPAIR_SIGN_RESERVE slots are free, else 0. */
+   at least FD_REPAIR_SIGN_RESERVE slots are free (all slots for smaller
+   pools), else 0. */
 
 FD_FN_PURE int
 fd_repair_sched_has_sign_reserve( fd_repair_sched_t const * sched );

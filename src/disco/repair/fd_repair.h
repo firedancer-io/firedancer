@@ -39,7 +39,7 @@
 #define FD_REPAIR_ROLE_FINAL       (2U)
 #define FD_REPAIR_ROLE_CNT         (3U)
 
-/* Bounded headroom above `store.fec_max` for incomplete FEC sets in
+/* Bounded headroom above store.fec_max for incomplete FEC sets in
    [root+1, root+slot_max); above-root completed FECs are never evicted. */
 #define FD_REPAIR_INC_FEC_PER_SLOT (64UL)
 
@@ -143,7 +143,7 @@ struct fd_repair_blk_telemetry {
   uint    repair_shred_cnt;
   uint    recovered_shred_cnt;
 
-  /* Outbound repair request counts & timestamps (updated by sched) */
+  /* Outbound repair request counts and timestamps (updated by sched) */
   uint    req_window_cnt;
   uint    req_highest_cnt;
   uint    req_orphan_cnt;
@@ -152,7 +152,7 @@ struct fd_repair_blk_telemetry {
   uint    req_fec_root_cnt;
   long    first_req_ts;      /* first specific-shred (window / ShredForBlockId) request ns */
 
-  /* Matched repair response counts & timestamps */
+  /* Matched repair response counts and timestamps */
   uint    shred_res_cnt;
   uint    parent_res_cnt;
   uint    fec_root_res_cnt;
@@ -169,10 +169,9 @@ struct fd_repair_blk {
 
   uchar     is_by_id           : 1; /* 0=Turbine ({slot,0}), 1=By-ID ({slot,dmr}), drives out_fec->is_known */
   uchar     has_dmr            : 1; /* 1 iff dmr is known (always 1 for is_by_id, set on eager completion) */
-  uchar     votor_repaired     : 1; /* 1 for repaired By-ID stream, 0 for Turbine/leader */
   uchar     is_leader          : 1; /* own-leader fast path, bypasses parent gating and repair */
   uchar     is_notarized       : 1; /* notarized or verified parent of notarized/finalized block */
-  uchar     is_finalized       : 1; /* explicit Votor per-slot finality ONLY, never inherited */
+  uchar     is_finalized       : 1; /* explicit Votor per-slot finality, never inherited */
   uchar     final_delivered    : 1; /* 1 once slot_complete FEC emitted with is_finalized == 1 */
   uchar     eager              : 1; /* 1 while positional repair is active on !is_by_id block */
 
@@ -193,7 +192,7 @@ struct fd_repair_blk {
   uchar     orphan_req         : 1; /* sched: ORPHAN timer enqueued */
   uchar     is_catchup         : 1; /* created by fd_repair_slot_catchup, cleared on first Turbine shred */
 
-  /* Pool & map links (UINT_MAX = null) */
+  /* Pool and map links (UINT_MAX = null) */
   uint      pool_next;
   uint      prev;
   uint      next;
@@ -217,12 +216,11 @@ struct fd_repair_blk {
   uint      deliver_prev;
   uint      deliver_next;
 
-  /* FEC progress & FLH state (FEC indices are 0..fec_blk_max-1) */
+  /* FEC progress and FLH state (FEC indices are 0..fec_blk_max-1) */
   uint      cmpl_fec_cnt;      /* total FEC sets in block, 0 if unknown */
   uint      rcvd_fec_cnt;      /* one past highest FEC index seen on positional path */
   uint      buff_fec_cnt;      /* FEC sets [0, buff_fec_cnt) are complete */
   uint      cons_fec_cnt;      /* FEC sets [init_fec_cnt, cons_fec_cnt) delivered */
-  uint      wait_fec_cnt;      /* sched discovery cursor, reset on role upgrade */
   uint      init_fec_cnt;      /* UpdateParent FEC index (0 if none) */
   uint      completed_fec_cnt; /* count of completed FECs attached in fecs[] */
   uint      dead_fec_idx;      /* UINT_MAX unless prefix SLOT_DEAD awaits UpdateParent rescue */
@@ -567,7 +565,7 @@ fd_repair_blk_t *
 fd_repair_blk_treap_pop( fd_repair_t * self,
                          uint          role );
 
-/* Replay, Votor, Shred & Network metadata state transitions.
+/* Replay, Votor, Shred and Network metadata state transitions.
    All entry points enforce strict [root+1, root+slot_max) window bounds
    and gracefully ignore out-of-window or invalid inputs. */
 
@@ -655,8 +653,10 @@ fd_repair_fec_complete( fd_repair_t *             self,
                         int                       is_again,
                         long                      ts );
 
-/* fd_repair_fec_evicted clears received shred bits for an evicted
-   incomplete FEC and re-queues affected blocks. */
+/* fd_repair_fec_evicted re-queues the blocks holding an evicted
+   incomplete FEC.  The FEC is released unless it is certified
+   (is_notar) or holds a marker, in which case only its received shred
+   bits are cleared. */
 
 void
 fd_repair_fec_evicted( fd_repair_t *   self,
