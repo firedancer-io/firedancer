@@ -3,7 +3,6 @@
 use agave_votor_messages::{
     consensus_message::ConsensusMessage, vote::Vote, wire::VersionedWireConsensusMessage,
 };
-use libc::{in_addr, sockaddr_in, socket, strlen, AF_INET, FILE, IPPROTO_UDP, SOCK_DGRAM};
 use rand::RngExt;
 use solana_bls_signatures::{Signature as BLSSignature, BLS_SIGNATURE_AFFINE_SIZE};
 use solana_keypair::Keypair;
@@ -35,36 +34,32 @@ mod bindings {
 }
 
 use crate::bindings::{
-    fd_aio_pcapng_get_aio, fd_aio_pcapng_join, fd_aio_pcapng_start_l3, fd_aio_pcapng_t, fd_boot,
-    fd_halt, fd_log_wallclock, fd_pcapng_fwrite_tls_key_log, fd_quic_conn_t, fd_quic_connect,
-    fd_quic_get_aio_net_rx, fd_quic_init, fd_quic_limits_t, fd_quic_new_anonymous,
-    fd_quic_new_anonymous_small, fd_quic_service, fd_quic_set_aio_net_tx, fd_quic_t,
-    fd_quic_test_stream_send, fd_rng_t, fd_udpsock_align, fd_udpsock_footprint, fd_udpsock_get_tx,
-    fd_udpsock_join, fd_udpsock_new, fd_udpsock_service, fd_udpsock_set_layer, fd_udpsock_set_rx,
-    fd_udpsock_t, fd_wksp_new_anon, fd_wksp_t, FD_QUIC_CONN_STATE_ACTIVE, FD_QUIC_CONN_STATE_DEAD,
-    FD_QUIC_ROLE_CLIENT, FD_QUIC_ROLE_SERVER, FD_QUIC_STREAM_TYPE_UNI_CLIENT, FD_UDPSOCK_LAYER_IP,
+    fd_boot, fd_halt, fd_log_wallclock, fd_slow_udp_cfg_t, fd_slow_udp_conn_state,
+    fd_slow_udp_connect, fd_slow_udp_create, fd_slow_udp_destroy, fd_slow_udp_identity_pubkey,
+    fd_slow_udp_local_port, fd_slow_udp_metrics, fd_slow_udp_metrics_t,
+    fd_slow_udp_send_uni_stream, fd_slow_udp_service, fd_slow_udp_t, FD_SLOW_UDP_CONN_ACTIVE,
+    FD_SLOW_UDP_CONN_DEAD, FD_SLOW_UDP_CONN_INVALID, FD_SLOW_UDP_IDX_NULL, FD_SLOW_UDP_ROLE_CLIENT,
+    FD_SLOW_UDP_ROLE_SERVER,
 };
-use libc::{fflush, fopen};
 
 struct StreamRxState {
     buf: Vec<u8>,
     fin: bool,
 }
 
-static mut FD_STREAM_RX_STATE: *const Mutex<StreamRxState> = std::ptr::null();
-
 unsafe extern "C" fn fd_stream_rx_collect(
-    _conn: *mut fd_quic_conn_t,
+    ctx: *mut c_void,
+    _conn_idx: u32,
     _stream_id: u64,
     offset: u64,
     data: *const u8,
     data_sz: u64,
     fin: i32,
-) -> i32 {
-    if FD_STREAM_RX_STATE.is_null() {
-        return -1;
+) {
+    if ctx.is_null() {
+        return;
     }
-    let state = &*FD_STREAM_RX_STATE;
+    let state = &*(ctx as *const Mutex<StreamRxState>);
     let mut state = state.lock().unwrap();
     let offset = offset as usize;
     let data_sz = data_sz as usize;
@@ -72,11 +67,12 @@ unsafe extern "C" fn fd_stream_rx_collect(
     if state.buf.len() < end {
         state.buf.resize(end, 0);
     }
-    state.buf[offset..end].copy_from_slice(std::slice::from_raw_parts(data, data_sz));
+    if data_sz > 0 {
+        state.buf[offset..end].copy_from_slice(std::slice::from_raw_parts(data, data_sz));
+    }
     if fin != 0 {
         state.fin = true;
     }
-    0
 }
 
 fn alpenglow_test_message() -> ConsensusMessage {
@@ -96,61 +92,6 @@ fn alpenglow_test_wire() -> Vec<u8> {
         .expect("failed to serialize Alpenglow message")
 }
 
-unsafe fn fd_wksp_new_anonymous(
-    page_sz: u64,
-    page_cnt: u64,
-    cpu_idx: u64,
-    name: *const c_char,
-    opt_part_max: u64,
-) -> *mut fd_wksp_t {
-    let sub_page_cnt = [page_cnt];
-    let sub_cpu_idx = [cpu_idx];
-    fd_wksp_new_anon(
-        name,
-        page_sz,
-        1,
-        sub_page_cnt.as_ptr(),
-        sub_cpu_idx.as_ptr(),
-        0,
-        opt_part_max,
-    )
-}
-
-unsafe fn new_udp_socket() -> (i32, u16) {
-    new_udp_socket_at(Ipv4Addr::new(127, 0, 0, 1), 0)
-}
-
-unsafe fn new_udp_socket_at(ip: Ipv4Addr, port: u16) -> (i32, u16) {
-    let udp_sock_fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    assert!(udp_sock_fd > 0);
-
-    let mut listen_addr: sockaddr_in = std::mem::zeroed();
-    listen_addr.sin_family = AF_INET as u16;
-    listen_addr.sin_addr = in_addr {
-        s_addr: u32::from(ip).to_be(),
-    };
-    listen_addr.sin_port = port.to_be();
-    assert!(
-        0 == libc::bind(
-            udp_sock_fd,
-            &listen_addr as *const sockaddr_in as *const libc::sockaddr,
-            std::mem::size_of_val(&listen_addr) as u32
-        )
-    );
-
-    let mut listen_addr_size = std::mem::size_of_val(&listen_addr) as u32;
-    assert!(
-        0 == libc::getsockname(
-            udp_sock_fd,
-            &mut listen_addr as *mut sockaddr_in as *mut libc::sockaddr,
-            &mut listen_addr_size
-        )
-    );
-    assert!(listen_addr_size == std::mem::size_of_val(&listen_addr) as u32);
-    let listen_port = u16::from_be(listen_addr.sin_port);
-    (udp_sock_fd, listen_port)
-}
-
 fn fd_ip4(ip: Ipv4Addr) -> u32 {
     u32::from_ne_bytes(ip.octets())
 }
@@ -164,81 +105,48 @@ fn local_ipv4_for(dst: SocketAddrV4) -> Ipv4Addr {
     }
 }
 
-unsafe fn agave_to_fdquic() {
-    // Set up Firedancer components
-
-    let (udp_sock_fd, listen_port) = new_udp_socket();
-
-    let wksp = fd_wksp_new_anonymous(4096, 16384, 0, b"test\0".as_ptr() as *const c_char, 0);
-    assert!(!wksp.is_null(), "Failed to create workspace");
-
-    let mut rng = fd_rng_t {
-        idx: 0,
-        seq: 0x172046447c516741,
-    };
-
-    let udpsock_mem = std::alloc::alloc(std::alloc::Layout::from_size_align_unchecked(
-        fd_udpsock_footprint(2048, 256, 256) as usize,
-        fd_udpsock_align() as usize,
-    )) as *mut c_void;
-    let udpsock = fd_udpsock_join(fd_udpsock_new(udpsock_mem, 2048, 256, 256), udp_sock_fd);
-    assert!(!udpsock.is_null(), "Failed to create fd_udpsock_t");
-    fd_udpsock_set_layer(udpsock, FD_UDPSOCK_LAYER_IP);
-
-    let quic = fd_quic_new_anonymous_small(wksp, FD_QUIC_ROLE_SERVER as i32, &mut rng);
-    assert!(!quic.is_null(), "Failed to create fd_quic_t");
-    (*quic).config.retry = 1;
-    (*quic).config.idle_timeout = 10_000_000_000; // 10s
-
+unsafe fn agave_to_fdslow() {
     let rx_state = Box::leak(Box::new(Mutex::new(StreamRxState {
         buf: Vec::new(),
         fin: false,
     })));
-    FD_STREAM_RX_STATE = rx_state as *const Mutex<StreamRxState>;
-    (*quic).cb.stream_rx = Some(fd_stream_rx_collect);
 
-    fd_quic_set_aio_net_tx(quic, fd_udpsock_get_tx(udpsock));
-    fd_udpsock_set_rx(udpsock, fd_quic_get_aio_net_rx(quic));
+    let mut cfg: fd_slow_udp_cfg_t = MaybeUninit::zeroed().assume_init();
+    cfg.role = FD_SLOW_UDP_ROLE_SERVER as i32;
+    cfg.retry = 1;
+    cfg.idle_timeout_ns = 10_000_000_000;
+    cfg.alpn = b"solana-tpu\0".as_ptr() as *const c_char;
+    cfg.stream_rx_fn = Some(fd_stream_rx_collect);
+    cfg.stream_rx_ctx = rx_state as *const Mutex<StreamRxState> as *mut c_void;
 
-    assert!(!fd_quic_init(quic).is_null(), "fd_quic_init failed");
+    let ep = fd_slow_udp_create(&cfg, fd_log_wallclock());
+    assert!(!ep.is_null(), "fd_slow_udp_create failed");
+    let listen_port = fd_slow_udp_local_port(ep);
 
-    // Rust's type system prevents us from passing raw pointers to a
-    // thread even with appropriate synchronization barriers and unsafe.
-    // To escape this hostage situation, we indirect via usize ... sigh
-    let udpsock2 = udpsock as usize;
-    let quic2 = quic as usize;
+    let ep2 = ep as usize;
     let stop_ptr = Box::leak(Box::new(AtomicU32::new(0))) as *mut AtomicU32 as usize;
-    let fd_quic_thread = std::thread::spawn(move || {
+    let fd_slow_thread = std::thread::spawn(move || {
         let stop = stop_ptr as *mut AtomicU32;
-        let udpsock3: *mut fd_udpsock_t = udpsock2 as *mut fd_udpsock_t;
-        let quic3: *mut fd_quic_t = quic2 as *mut fd_quic_t;
+        let ep3 = ep2 as *mut fd_slow_udp_t;
         while (*stop).load(Ordering::Relaxed) == 0 {
-            fd_udpsock_service(udpsock3);
-            fd_quic_service(quic3, fd_log_wallclock());
+            fd_slow_udp_service(ep3, fd_log_wallclock());
         }
-        let metrics = &(*quic3).metrics.__bindgen_anon_1;
-        // Limit packet counts to reasonable numbers
-        println!("fd_quic server received {} packets", metrics.net_rx_pkt_cnt);
-        println!(
-            "fd_quic server transmitted {} packets",
-            metrics.net_tx_pkt_cnt
-        );
-        assert!(metrics.net_rx_pkt_cnt < 64);
-        assert!(metrics.net_tx_pkt_cnt < metrics.net_rx_pkt_cnt);
-        assert!(metrics.net_tx_byte_cnt < metrics.net_rx_byte_cnt);
-        assert!(metrics.conn_alloc_cnt <= 1);
+        let mut metrics: fd_slow_udp_metrics_t = MaybeUninit::zeroed().assume_init();
+        fd_slow_udp_metrics(ep3, &mut metrics);
+        println!("fd_slow server received {} packets", metrics.pkt_rx_cnt);
+        println!("fd_slow server transmitted {} packets", metrics.pkt_tx_cnt);
+        assert!(metrics.pkt_rx_cnt > 0 && metrics.pkt_rx_cnt < 64);
+        assert!(metrics.pkt_tx_cnt <= metrics.pkt_rx_cnt);
+        assert!(metrics.pkt_tx_bytes < metrics.pkt_rx_bytes);
+        assert!(metrics.conn_active_cnt <= 1);
         assert!(metrics.conn_created_cnt == 1);
         assert!(metrics.conn_closed_cnt <= 1);
-        assert!(metrics.conn_aborted_cnt <= 1);
         assert!(metrics.conn_retry_cnt == 1);
-        assert!(metrics.conn_err_no_slots_cnt == 0);
         assert!(metrics.conn_err_retry_fail_cnt == 0);
         assert!(metrics.hs_created_cnt == 1);
         assert!(metrics.hs_err_alloc_fail_cnt == 0);
-        eprintln!("Shutting down fd_quic");
+        eprintln!("Shutting down fd_slow");
     });
-
-    // Set up Agave components
 
     let client = TpuClient::new(SocketAddr::new(
         IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
@@ -262,65 +170,45 @@ unsafe fn agave_to_fdquic() {
 
     let stop = stop_ptr as *mut AtomicU32;
     (*stop).store(1, Ordering::Relaxed);
-    fd_quic_thread.join().unwrap();
-    FD_STREAM_RX_STATE = std::ptr::null();
+    fd_slow_thread.join().unwrap();
+    fd_slow_udp_destroy(ep);
     fd_halt();
 }
 
-unsafe fn agave_alpenglow_to_fdquic() {
-    let (udp_sock_fd, listen_port) = new_udp_socket();
-
-    let wksp = fd_wksp_new_anonymous(4096, 16384, 0, b"test\0".as_ptr() as *const c_char, 0);
-    assert!(!wksp.is_null(), "Failed to create workspace");
-
-    let mut rng = fd_rng_t {
-        idx: 0,
-        seq: 0x172046447c516741,
-    };
-
-    let udpsock_mem = std::alloc::alloc(std::alloc::Layout::from_size_align_unchecked(
-        fd_udpsock_footprint(2048, 256, 256) as usize,
-        fd_udpsock_align() as usize,
-    )) as *mut c_void;
-    let udpsock = fd_udpsock_join(fd_udpsock_new(udpsock_mem, 2048, 256, 256), udp_sock_fd);
-    assert!(!udpsock.is_null(), "Failed to create fd_udpsock_t");
-    fd_udpsock_set_layer(udpsock, FD_UDPSOCK_LAYER_IP);
-
-    let quic = fd_quic_new_anonymous_small(wksp, FD_QUIC_ROLE_SERVER as i32, &mut rng);
-    assert!(!quic.is_null(), "Failed to create fd_quic_t");
-    (*quic).config.retry = 1;
-    (*quic).config.idle_timeout = 10_000_000_000; // 10s
-
+unsafe fn agave_alpenglow_to_fdslow() {
     let rx_state = Box::leak(Box::new(Mutex::new(StreamRxState {
         buf: Vec::new(),
         fin: false,
     })));
-    FD_STREAM_RX_STATE = rx_state as *const Mutex<StreamRxState>;
-    (*quic).cb.stream_rx = Some(fd_stream_rx_collect);
 
-    fd_quic_set_aio_net_tx(quic, fd_udpsock_get_tx(udpsock));
-    fd_udpsock_set_rx(udpsock, fd_quic_get_aio_net_rx(quic));
+    let mut cfg: fd_slow_udp_cfg_t = MaybeUninit::zeroed().assume_init();
+    cfg.role = FD_SLOW_UDP_ROLE_SERVER as i32;
+    cfg.retry = 1;
+    cfg.idle_timeout_ns = 10_000_000_000;
+    cfg.alpn = b"solana-tpu\0".as_ptr() as *const c_char;
+    cfg.stream_rx_fn = Some(fd_stream_rx_collect);
+    cfg.stream_rx_ctx = rx_state as *const Mutex<StreamRxState> as *mut c_void;
 
-    assert!(!fd_quic_init(quic).is_null(), "fd_quic_init failed");
+    let ep = fd_slow_udp_create(&cfg, fd_log_wallclock());
+    assert!(!ep.is_null(), "fd_slow_udp_create failed");
+    let listen_port = fd_slow_udp_local_port(ep);
 
-    let udpsock2 = udpsock as usize;
-    let quic2 = quic as usize;
+    let ep2 = ep as usize;
     let stop_ptr = Box::leak(Box::new(AtomicU32::new(0))) as *mut AtomicU32 as usize;
-    let fd_quic_thread = std::thread::spawn(move || {
+    let fd_slow_thread = std::thread::spawn(move || {
         let stop = stop_ptr as *mut AtomicU32;
-        let udpsock3: *mut fd_udpsock_t = udpsock2 as *mut fd_udpsock_t;
-        let quic3: *mut fd_quic_t = quic2 as *mut fd_quic_t;
+        let ep3 = ep2 as *mut fd_slow_udp_t;
         while (*stop).load(Ordering::Relaxed) == 0 {
-            fd_udpsock_service(udpsock3);
-            fd_quic_service(quic3, fd_log_wallclock());
+            fd_slow_udp_service(ep3, fd_log_wallclock());
         }
-        let metrics = &(*quic3).metrics.__bindgen_anon_1;
-        println!("fd_quic server received {} packets", metrics.net_rx_pkt_cnt);
+        let mut metrics: fd_slow_udp_metrics_t = MaybeUninit::zeroed().assume_init();
+        fd_slow_udp_metrics(ep3, &mut metrics);
+        println!("fd_slow server received {} packets", metrics.pkt_rx_cnt);
         println!(
-            "fd_quic server received {} stream bytes",
-            metrics.stream_rx_byte_cnt
+            "fd_slow server received {} stream bytes",
+            metrics.stream_rx_bytes
         );
-        assert!(metrics.stream_rx_byte_cnt > 0);
+        assert!(metrics.stream_rx_bytes > 0);
     });
 
     let expected = alpenglow_test_wire_message();
@@ -338,7 +226,7 @@ unsafe fn agave_alpenglow_to_fdquic() {
         }
         assert!(
             start.elapsed() < Duration::from_secs(3),
-            "timed out waiting for fd_quic Alpenglow stream"
+            "timed out waiting for fd_slow Alpenglow stream"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -347,142 +235,71 @@ unsafe fn agave_alpenglow_to_fdquic() {
     let actual: VersionedWireConsensusMessage =
         wincode::deserialize_exact(&received).expect("failed to deserialize Alpenglow message");
     assert_eq!(actual, expected);
-    println!("fd_quic server received valid Alpenglow message");
+    println!("fd_slow server received valid Alpenglow message");
     client.shutdown();
 
     let stop = stop_ptr as *mut AtomicU32;
     (*stop).store(1, Ordering::Relaxed);
-    fd_quic_thread.join().unwrap();
-    FD_STREAM_RX_STATE = std::ptr::null();
+    fd_slow_thread.join().unwrap();
+    fd_slow_udp_destroy(ep);
     fd_halt();
 }
 
-unsafe fn agave_to_fdquic_bench() {
-    // Set up Firedancer components
-
-    let (udp_sock_fd, listen_port) = new_udp_socket();
-
-    let wksp = fd_wksp_new_anonymous(4096, 16384, 0, b"test\0".as_ptr() as *const c_char, 0);
-    assert!(!wksp.is_null(), "Failed to create workspace");
-
-    let mut rng = fd_rng_t {
-        idx: 0,
-        seq: 0x172046447c516741,
+unsafe fn agave_to_fdslow_bench() {
+    let pcap = std::env::var("PCAP").unwrap_or_default();
+    let pcap_cstr = if pcap.is_empty() {
+        None
+    } else {
+        Some(CString::new(pcap).unwrap())
     };
 
-    let quic_limits = fd_quic_limits_t {
-        conn_cnt: 1,
-        handshake_cnt: 1,
-        conn_id_cnt: 4,
-        inflight_frame_cnt: 1024,
-        min_inflight_frame_cnt_conn: 128,
-        log_depth: 128,
-    };
-    let quic = fd_quic_new_anonymous(wksp, &quic_limits, FD_QUIC_ROLE_SERVER as i32, &mut rng);
-    assert!(!quic.is_null(), "Failed to create fd_quic_t");
-    (*quic).config.retry = 1;
+    let mut cfg: fd_slow_udp_cfg_t = MaybeUninit::zeroed().assume_init();
+    cfg.role = FD_SLOW_UDP_ROLE_SERVER as i32;
+    cfg.retry = 1;
+    cfg.conn_cnt = 4;
+    cfg.handshake_cnt = 4;
+    cfg.inflight_page_cnt = 512;
+    cfg.alpn = b"solana-tpu\0".as_ptr() as *const c_char;
+    cfg.pcap_path = pcap_cstr.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
 
-    // Rust's type system prevents us from passing raw pointers to a
-    // thread even with appropriate synchronization barriers and unsafe.
-    // To escape this hostage situation, we indirect via usize ... sigh
-    let quic2 = quic as usize;
+    let ep = fd_slow_udp_create(&cfg, fd_log_wallclock());
+    assert!(!ep.is_null(), "fd_slow_udp_create failed");
+    let listen_port = fd_slow_udp_local_port(ep);
+
+    let ep2 = ep as usize;
     std::thread::spawn(move || {
-        let quic3: *mut fd_quic_t = quic2 as *mut fd_quic_t;
-
-        let udpsock_mem = std::alloc::alloc(std::alloc::Layout::from_size_align_unchecked(
-            fd_udpsock_footprint(2048, 1024, 1024) as usize,
-            fd_udpsock_align() as usize,
-        )) as *mut c_void;
-        let udpsock = fd_udpsock_join(fd_udpsock_new(udpsock_mem, 2048, 1024, 1024), udp_sock_fd);
-        assert!(!udpsock.is_null(), "Failed to create fd_udpsock_t");
-        fd_udpsock_set_layer(udpsock, FD_UDPSOCK_LAYER_IP);
-
-        let pcap = std::env::var("PCAP").unwrap_or_default();
-        if !pcap.is_empty() {
-            let pcap_path_cstr = CString::new(pcap).unwrap();
-            let pcap_file = fopen(
-                pcap_path_cstr.as_ptr() as *const c_char,
-                "wb\x00".as_ptr() as *const c_char,
-            );
-            assert!(!pcap_file.is_null());
-            fd_aio_pcapng_start_l3(pcap_file as *mut c_void);
-            fflush(pcap_file);
-
-            static mut PCAP_FILE_GLOB: *mut FILE = std::ptr::null_mut();
-            PCAP_FILE_GLOB = pcap_file;
-
-            let aio_pcapng1_mem: &mut fd_aio_pcapng_t = Box::leak(Box::new(
-                MaybeUninit::<fd_aio_pcapng_t>::zeroed().assume_init(),
-            ));
-            let aio_pcapng2_mem: &mut fd_aio_pcapng_t = Box::leak(Box::new(
-                MaybeUninit::<fd_aio_pcapng_t>::zeroed().assume_init(),
-            ));
-            let aio_pcapng1 = fd_aio_pcapng_join(
-                aio_pcapng1_mem as *mut fd_aio_pcapng_t as *mut c_void,
-                fd_udpsock_get_tx(udpsock),
-                pcap_file as *mut c_void,
-            );
-            let aio_pcapng2 = fd_aio_pcapng_join(
-                aio_pcapng2_mem as *mut fd_aio_pcapng_t as *mut c_void,
-                fd_quic_get_aio_net_rx(quic3),
-                pcap_file as *mut c_void,
-            );
-            assert!(!aio_pcapng1.is_null());
-            assert!(!aio_pcapng2.is_null());
-
-            fd_quic_set_aio_net_tx(quic3, fd_aio_pcapng_get_aio(aio_pcapng1));
-            fd_udpsock_set_rx(udpsock, fd_aio_pcapng_get_aio(aio_pcapng2));
-
-            unsafe extern "C" fn tls_keylog_cb(_ctx: *mut c_void, line: *const c_char) {
-                fd_pcapng_fwrite_tls_key_log(
-                    line as *const u8,
-                    strlen(line) as u32,
-                    PCAP_FILE_GLOB as *mut c_void,
-                );
-            }
-            (*quic3).cb.tls_keylog = Some(tls_keylog_cb);
-        } else {
-            fd_quic_set_aio_net_tx(quic3, fd_udpsock_get_tx(udpsock));
-            fd_udpsock_set_rx(udpsock, fd_quic_get_aio_net_rx(quic3));
-        }
-
-        assert!(!fd_quic_init(quic3).is_null(), "fd_quic_init failed");
-
+        let ep3 = ep2 as *mut fd_slow_udp_t;
         std::thread::spawn(move || {
-            let quic4: *mut fd_quic_t = quic2 as *mut fd_quic_t;
-            let metrics = &(*quic4).metrics.__bindgen_anon_1;
-            let mut last_net_rx_pkt_cnt = 0u64;
-            let mut last_net_rx_byte_cnt = 0u64;
-            let mut last_stream_rx_byte_cnt = 0u64;
+            let ep4 = ep2 as *mut fd_slow_udp_t;
+            let mut last_rx_pkts = 0u64;
+            let mut last_rx_bytes = 0u64;
+            let mut last_stream_bytes = 0u64;
             loop {
-                let net_rx_pkt_d = metrics.net_rx_pkt_cnt - last_net_rx_pkt_cnt;
-                let net_rx_byte_d = metrics.net_rx_byte_cnt - last_net_rx_byte_cnt;
-                let stream_rx_byte_d = metrics.stream_rx_byte_cnt - last_stream_rx_byte_cnt;
+                let mut metrics: fd_slow_udp_metrics_t = MaybeUninit::zeroed().assume_init();
+                fd_slow_udp_metrics(ep4, &mut metrics);
+                let net_rx_pkt_d = metrics.pkt_rx_cnt.saturating_sub(last_rx_pkts);
+                let net_rx_byte_d = metrics.pkt_rx_bytes.saturating_sub(last_rx_bytes);
+                let stream_rx_byte_d = metrics.stream_rx_bytes.saturating_sub(last_stream_bytes);
                 let net_rx_gbps = ((8 * net_rx_byte_d) as f64) / 1e9f64;
                 let net_rx_mpps = (net_rx_pkt_d as f64) / 1e6f64;
                 let stream_rx_gbps = ((8 * stream_rx_byte_d) as f64) / 1e9f64;
-                last_net_rx_pkt_cnt = metrics.net_rx_pkt_cnt;
-                last_net_rx_byte_cnt = metrics.net_rx_byte_cnt;
-                last_stream_rx_byte_cnt = metrics.stream_rx_byte_cnt;
+                last_rx_pkts = metrics.pkt_rx_cnt;
+                last_rx_bytes = metrics.pkt_rx_bytes;
+                last_stream_bytes = metrics.stream_rx_bytes;
                 std::thread::sleep(Duration::from_secs(1));
                 println!(
                     "data={:.3} Gbps  net_rx=({:.3} Gbps {:.3} Mpps)",
-                    net_rx_gbps, net_rx_mpps, stream_rx_gbps
+                    stream_rx_gbps, net_rx_gbps, net_rx_mpps
                 );
             }
         });
 
         loop {
-            (*quic3).cb.stream_rx = None;
-            fd_udpsock_service(udpsock);
-            fd_quic_service(quic3, fd_log_wallclock());
+            fd_slow_udp_service(ep3, fd_log_wallclock());
         }
     });
 
-    // Set up Agave components
-
     const BUF: [u8; 1232] = [0u8; 1232];
-
     let client = TpuClient::new(SocketAddr::new(
         IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
         listen_port,
@@ -498,7 +315,7 @@ unsafe fn agave_to_fdquic_bench() {
     }
 }
 
-unsafe fn fdquic_to_agave() {
+unsafe fn fdslow_to_agave() {
     let udp_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let listen_port = udp_socket.local_addr().unwrap().port();
     let keypair = Keypair::new();
@@ -518,61 +335,44 @@ unsafe fn fdquic_to_agave() {
     .unwrap();
     std::thread::sleep(Duration::from_millis(500));
 
-    let (udp_sock_fd, client_port) = new_udp_socket();
-
-    let wksp = fd_wksp_new_anonymous(4096, 16384, 0, b"test\0".as_ptr() as *const c_char, 0);
-    assert!(!wksp.is_null(), "Failed to create workspace");
-
-    let mut rng = fd_rng_t {
-        idx: 0,
-        seq: 0x172046447c516741,
-    };
-
-    let udpsock_mem = std::alloc::alloc(std::alloc::Layout::from_size_align_unchecked(
-        fd_udpsock_footprint(2048, 256, 256) as usize,
-        fd_udpsock_align() as usize,
-    )) as *mut c_void;
-    let udpsock = fd_udpsock_join(fd_udpsock_new(udpsock_mem, 2048, 256, 256), udp_sock_fd);
-    assert!(!udpsock.is_null(), "Failed to create fd_udpsock_t");
-    fd_udpsock_set_layer(udpsock, FD_UDPSOCK_LAYER_IP);
-
-    let quic = fd_quic_new_anonymous_small(wksp, FD_QUIC_ROLE_CLIENT as i32, &mut rng);
-    assert!(!quic.is_null(), "Failed to create fd_quic_t");
-
-    fd_quic_set_aio_net_tx(quic, fd_udpsock_get_tx(udpsock));
-    fd_udpsock_set_rx(udpsock, fd_quic_get_aio_net_rx(quic));
-
-    assert!(!fd_quic_init(quic).is_null(), "fd_quic_init failed");
+    let mut cfg: fd_slow_udp_cfg_t = MaybeUninit::zeroed().assume_init();
+    cfg.role = FD_SLOW_UDP_ROLE_CLIENT as i32;
+    cfg.alpn = b"solana-tpu\0".as_ptr() as *const c_char;
+    let ep = fd_slow_udp_create(&cfg, fd_log_wallclock());
+    assert!(!ep.is_null(), "fd_slow_udp_create failed");
+    let client_port = fd_slow_udp_local_port(ep);
 
     eprintln!(
         "Connecting from 127.0.0.1:{} to 127.0.0.1:{}",
         client_port, listen_port
     );
-    let conn = fd_quic_connect(
-        quic,
-        0x0100007f,
+    let conn = fd_slow_udp_connect(
+        ep,
+        fd_ip4(Ipv4Addr::new(127, 0, 0, 1)),
         listen_port,
-        0x0100007f,
-        client_port,
         fd_log_wallclock(),
     );
-    assert!(!conn.is_null());
+    assert_ne!(conn, FD_SLOW_UDP_IDX_NULL);
     let conn_start = Instant::now();
     loop {
-        fd_quic_service(quic, fd_log_wallclock());
-        fd_udpsock_service(udpsock);
-        if (*conn).state == FD_QUIC_CONN_STATE_ACTIVE || (*conn).state == FD_QUIC_CONN_STATE_DEAD {
+        fd_slow_udp_service(ep, fd_log_wallclock());
+        let st = fd_slow_udp_conn_state(ep, conn);
+        if st == FD_SLOW_UDP_CONN_ACTIVE
+            || st == FD_SLOW_UDP_CONN_DEAD
+            || st == FD_SLOW_UDP_CONN_INVALID
+        {
             break;
         }
         assert!(conn_start.elapsed() < Duration::from_secs(3));
     }
 
+    fd_slow_udp_destroy(ep);
     fd_halt();
     cancel.cancel();
     agave_server_handle.thread.join().unwrap();
 }
 
-unsafe fn fdquic_to_agave_alpenglow() {
+unsafe fn fdslow_to_agave_alpenglow() {
     let udp_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let listen_port = udp_socket.local_addr().unwrap().port();
     let keypair = Keypair::new();
@@ -593,93 +393,68 @@ unsafe fn fdquic_to_agave_alpenglow() {
     .unwrap();
     std::thread::sleep(Duration::from_millis(500));
 
-    let (udp_sock_fd, client_port) = new_udp_socket();
+    let mut cfg: fd_slow_udp_cfg_t = MaybeUninit::zeroed().assume_init();
+    cfg.role = FD_SLOW_UDP_ROLE_CLIENT as i32;
+    cfg.alpn = b"solana-tpu\0".as_ptr() as *const c_char;
+    let ep = fd_slow_udp_create(&cfg, fd_log_wallclock());
+    assert!(!ep.is_null(), "fd_slow_udp_create failed");
+    let client_port = fd_slow_udp_local_port(ep);
 
-    let wksp = fd_wksp_new_anonymous(4096, 16384, 0, b"test\0".as_ptr() as *const c_char, 0);
-    assert!(!wksp.is_null(), "Failed to create workspace");
-
-    let mut rng = fd_rng_t {
-        idx: 0,
-        seq: 0x172046447c516741,
-    };
-
-    let udpsock_mem = std::alloc::alloc(std::alloc::Layout::from_size_align_unchecked(
-        fd_udpsock_footprint(2048, 256, 256) as usize,
-        fd_udpsock_align() as usize,
-    )) as *mut c_void;
-    let udpsock = fd_udpsock_join(fd_udpsock_new(udpsock_mem, 2048, 256, 256), udp_sock_fd);
-    assert!(!udpsock.is_null(), "Failed to create fd_udpsock_t");
-    fd_udpsock_set_layer(udpsock, FD_UDPSOCK_LAYER_IP);
-
-    let quic_limits = fd_quic_limits_t {
-        conn_cnt: 1,
-        handshake_cnt: 1,
-        conn_id_cnt: 4,
-        inflight_frame_cnt: 1024,
-        min_inflight_frame_cnt_conn: 128,
-        log_depth: 128,
-    };
-    let quic = fd_quic_new_anonymous(wksp, &quic_limits, FD_QUIC_ROLE_CLIENT as i32, &mut rng);
-    assert!(!quic.is_null(), "Failed to create fd_quic_t");
-    let client_pubkey = Pubkey::from((*quic).config.identity_public_key);
+    let mut pubkey_bytes = [0u8; 32];
+    fd_slow_udp_identity_pubkey(ep, pubkey_bytes.as_mut_ptr());
+    let client_pubkey = Pubkey::from(pubkey_bytes);
     *staked_nodes.write().unwrap() = StakedNodes::new(
         Arc::new(HashMap::from([(client_pubkey, 1_000_000u64)])),
         HashMap::default(),
     );
 
-    fd_quic_set_aio_net_tx(quic, fd_udpsock_get_tx(udpsock));
-    fd_udpsock_set_rx(udpsock, fd_quic_get_aio_net_rx(quic));
-
-    assert!(!fd_quic_init(quic).is_null(), "fd_quic_init failed");
-
     eprintln!(
         "Connecting from 127.0.0.1:{} to 127.0.0.1:{}",
         client_port, listen_port
     );
-    let conn = fd_quic_connect(
-        quic,
-        0x0100007f,
+    let conn = fd_slow_udp_connect(
+        ep,
+        fd_ip4(Ipv4Addr::new(127, 0, 0, 1)),
         listen_port,
-        0x0100007f,
-        client_port,
         fd_log_wallclock(),
     );
-    assert!(!conn.is_null());
+    assert_ne!(conn, FD_SLOW_UDP_IDX_NULL);
     let conn_start = Instant::now();
     loop {
-        fd_quic_service(quic, fd_log_wallclock());
-        fd_udpsock_service(udpsock);
-        if (*conn).state == FD_QUIC_CONN_STATE_ACTIVE || (*conn).state == FD_QUIC_CONN_STATE_DEAD {
+        fd_slow_udp_service(ep, fd_log_wallclock());
+        let st = fd_slow_udp_conn_state(ep, conn);
+        if st == FD_SLOW_UDP_CONN_ACTIVE
+            || st == FD_SLOW_UDP_CONN_DEAD
+            || st == FD_SLOW_UDP_CONN_INVALID
+        {
             break;
         }
         assert!(conn_start.elapsed() < Duration::from_secs(3));
     }
-    assert_eq!((*conn).state, FD_QUIC_CONN_STATE_ACTIVE);
+    assert_eq!(fd_slow_udp_conn_state(ep, conn), FD_SLOW_UDP_CONN_ACTIVE);
 
     let wire = alpenglow_test_wire();
     let stream_start = Instant::now();
-    while fd_quic_test_stream_send(
+    while fd_slow_udp_send_uni_stream(
+        ep,
         conn,
-        FD_QUIC_STREAM_TYPE_UNI_CLIENT as u64,
-        wire.as_ptr() as *const c_void,
+        wire.as_ptr(),
         wire.len() as u64,
-        std::ptr::null_mut(),
-    ) == 0
+        1,
+        fd_log_wallclock(),
+    ) != 0
     {
-        fd_quic_service(quic, fd_log_wallclock());
-        fd_udpsock_service(udpsock);
+        fd_slow_udp_service(ep, fd_log_wallclock());
         assert!(
             stream_start.elapsed() < Duration::from_secs(3),
-            "fd_quic_test_stream_send failed: state={} tx_sup={}",
-            (*conn).state,
-            (*conn).tx_sup_stream_id
+            "fd_slow_udp_send_uni_stream failed: state={}",
+            fd_slow_udp_conn_state(ep, conn)
         );
     }
 
     let receive_start = Instant::now();
     let received = loop {
-        fd_quic_service(quic, fd_log_wallclock());
-        fd_udpsock_service(udpsock);
+        fd_slow_udp_service(ep, fd_log_wallclock());
         if let Ok(packets) = agave_rx.try_recv() {
             if let Some(packet) = packets.iter().next() {
                 break packet.data(..).expect("discarded packet").to_vec();
@@ -695,95 +470,67 @@ unsafe fn fdquic_to_agave_alpenglow() {
     let actual: VersionedWireConsensusMessage =
         wincode::deserialize_exact(&received).expect("failed to deserialize Alpenglow message");
     assert_eq!(actual, expected);
-    println!("Agave Alpenglow server received valid fd_quic message");
+    println!("Agave Alpenglow server received valid fd_slow message");
 
+    fd_slow_udp_destroy(ep);
     fd_halt();
     cancel.cancel();
     agave_server_handle.thread.join().unwrap();
 }
 
-unsafe fn fdquic_to_remote_agave_alpenglow(dst: SocketAddrV4, requested_local_port: u16) {
+unsafe fn fdslow_to_remote_agave_alpenglow(dst: SocketAddrV4, requested_local_port: u16) {
     let local_ip = local_ipv4_for(dst);
-    let (udp_sock_fd, client_port) = new_udp_socket_at(local_ip, requested_local_port);
 
-    let wksp = fd_wksp_new_anonymous(4096, 16384, 0, b"test\0".as_ptr() as *const c_char, 0);
-    assert!(!wksp.is_null(), "Failed to create workspace");
-
-    let mut rng = fd_rng_t {
-        idx: 0,
-        seq: 0x172046447c516741,
-    };
-
-    let udpsock_mem = std::alloc::alloc(std::alloc::Layout::from_size_align_unchecked(
-        fd_udpsock_footprint(2048, 256, 256) as usize,
-        fd_udpsock_align() as usize,
-    )) as *mut c_void;
-    let udpsock = fd_udpsock_join(fd_udpsock_new(udpsock_mem, 2048, 256, 256), udp_sock_fd);
-    assert!(!udpsock.is_null(), "Failed to create fd_udpsock_t");
-    fd_udpsock_set_layer(udpsock, FD_UDPSOCK_LAYER_IP);
-
-    let quic_limits = fd_quic_limits_t {
-        conn_cnt: 1,
-        handshake_cnt: 1,
-        conn_id_cnt: 4,
-        inflight_frame_cnt: 1024,
-        min_inflight_frame_cnt_conn: 128,
-        log_depth: 128,
-    };
-    let quic = fd_quic_new_anonymous(wksp, &quic_limits, FD_QUIC_ROLE_CLIENT as i32, &mut rng);
-    assert!(!quic.is_null(), "Failed to create fd_quic_t");
-
-    fd_quic_set_aio_net_tx(quic, fd_udpsock_get_tx(udpsock));
-    fd_udpsock_set_rx(udpsock, fd_quic_get_aio_net_rx(quic));
-
-    assert!(!fd_quic_init(quic).is_null(), "fd_quic_init failed");
+    let mut cfg: fd_slow_udp_cfg_t = MaybeUninit::zeroed().assume_init();
+    cfg.role = FD_SLOW_UDP_ROLE_CLIENT as i32;
+    cfg.bind_ip4 = fd_ip4(local_ip);
+    cfg.bind_port = requested_local_port;
+    cfg.alpn = b"solana-tpu\0".as_ptr() as *const c_char;
+    let ep = fd_slow_udp_create(&cfg, fd_log_wallclock());
+    assert!(!ep.is_null(), "fd_slow_udp_create failed");
+    let client_port = fd_slow_udp_local_port(ep);
 
     eprintln!("Connecting from {}:{} to {}", local_ip, client_port, dst);
-    let conn = fd_quic_connect(
-        quic,
-        fd_ip4(*dst.ip()),
-        dst.port(),
-        fd_ip4(local_ip),
-        client_port,
-        fd_log_wallclock(),
-    );
-    assert!(!conn.is_null());
+    let conn = fd_slow_udp_connect(ep, fd_ip4(*dst.ip()), dst.port(), fd_log_wallclock());
+    assert_ne!(conn, FD_SLOW_UDP_IDX_NULL);
 
     let wire = alpenglow_test_wire();
     let mut next_send = Instant::now();
     let mut sent = 0u64;
     let start = Instant::now();
     loop {
-        fd_quic_service(quic, fd_log_wallclock());
-        fd_udpsock_service(udpsock);
+        fd_slow_udp_service(ep, fd_log_wallclock());
+        let st = fd_slow_udp_conn_state(ep, conn);
 
-        if (*conn).state == FD_QUIC_CONN_STATE_ACTIVE && Instant::now() >= next_send {
-            if fd_quic_test_stream_send(
+        if st == FD_SLOW_UDP_CONN_ACTIVE && Instant::now() >= next_send {
+            if fd_slow_udp_send_uni_stream(
+                ep,
                 conn,
-                FD_QUIC_STREAM_TYPE_UNI_CLIENT as u64 + 4 * sent,
-                wire.as_ptr() as *const c_void,
+                wire.as_ptr(),
                 wire.len() as u64,
-                std::ptr::null_mut(),
-            ) != 0
+                1,
+                fd_log_wallclock(),
+            ) == 0
             {
                 sent += 1;
                 eprintln!("Sent Alpenglow message {}", sent);
             } else {
-                eprintln!("fd_quic_test_stream_send failed");
+                eprintln!("fd_slow_udp_send_uni_stream failed");
             }
             next_send += Duration::from_millis(200);
         }
 
-        if (*conn).state == FD_QUIC_CONN_STATE_DEAD {
+        if st == FD_SLOW_UDP_CONN_DEAD || st == FD_SLOW_UDP_CONN_INVALID {
             eprintln!("Connection died after sending {} messages", sent);
             break;
         }
         if start.elapsed() > Duration::from_secs(20) {
-            eprintln!("Timed out after 20s: state={} sent={}", (*conn).state, sent);
+            eprintln!("Timed out after 20s: state={} sent={}", st, sent);
             break;
         }
     }
 
+    fd_slow_udp_destroy(ep);
     fd_halt();
 }
 
@@ -811,13 +558,13 @@ static USAGE: &str = r"Usage: ./firedancer-agave-quic-test <command>
 
 Available commands are:
 
-  blast:       Flood target with MTU-size QUIC streams
-  ping-server: Ping tpu-client-next to fd_quic server
-  ping-client: Ping fd_quic client to solana_streamer server
-  spam-server: Benchmark single tpu-client-next client to fd_quic server
-  alpenglow-ping-server: Ping tpu-client-next Alpenglow client to fd_quic server
-  alpenglow-ping-client: Ping fd_quic client to Agave Alpenglow server
-  alpenglow-remote-client: Ping remote QUIC endpoint with fd_quic Alpenglow payload
+  blast:                     Flood target with MTU-size QUIC streams
+  ping-server:               Ping tpu-client-next to fd_slow server
+  ping-client:               Ping fd_slow client to solana_streamer server
+  spam-server:               Benchmark single tpu-client-next client to fd_slow server
+  alpenglow-ping-server:     Ping tpu-client-next Alpenglow client to fd_slow server
+  alpenglow-ping-client:     Ping fd_slow client to Agave Alpenglow server
+  alpenglow-remote-client:   Ping remote QUIC endpoint with fd_slow Alpenglow payload
   agave-votor-remote-client: Ping remote QUIC endpoint with Agave votor send path";
 
 fn main() {
@@ -849,11 +596,11 @@ fn main() {
             };
             blaster::blast(arg);
         }
-        "ping-server" => unsafe { agave_to_fdquic() },
-        "ping-client" => unsafe { fdquic_to_agave() },
-        "spam-server" => unsafe { agave_to_fdquic_bench() },
-        "alpenglow-ping-server" => unsafe { agave_alpenglow_to_fdquic() },
-        "alpenglow-ping-client" => unsafe { fdquic_to_agave_alpenglow() },
+        "ping-server" => unsafe { agave_to_fdslow() },
+        "ping-client" => unsafe { fdslow_to_agave() },
+        "spam-server" => unsafe { agave_to_fdslow_bench() },
+        "alpenglow-ping-server" => unsafe { agave_alpenglow_to_fdslow() },
+        "alpenglow-ping-client" => unsafe { fdslow_to_agave_alpenglow() },
         "alpenglow-remote-client" => {
             let endpoint = std::env::args()
                 .nth(2)
@@ -865,7 +612,7 @@ fn main() {
                 .nth(3)
                 .map(|arg| arg.parse().expect("local port must be u16"))
                 .unwrap_or(0);
-            unsafe { fdquic_to_remote_agave_alpenglow(dst, local_port) }
+            unsafe { fdslow_to_remote_agave_alpenglow(dst, local_port) }
         }
         "agave-votor-remote-client" => {
             let endpoint = std::env::args()

@@ -14,6 +14,7 @@
 
 #include "../fd_txn_m.h"
 #include "../../tango/fd_tango_base.h"
+#include "../../ballet/siphash13/fd_siphash13.h"
 
 /* fd_tpu_msg_t is the payload of a quic_verify frag. */
 
@@ -41,9 +42,9 @@ typedef struct fd_tpu_msg fd_tpu_msg_t;
 #define FD_TPU_REASM_STATE_PUB  ((uchar)2)  /* published */
 
 /* fd_tpu_reasm_t handles incoming data fragments of TPU/QUIC streams.
-   Frags are expected to be provided via fd_quic callback.  Each
-   tpu_reasm object may only serve a single fd_quic object.  Dispatches
-   reassembled messages to an mcache.)  Should not be persisted.
+   Frags are fed by the QUIC tile as STREAM frames arrive.  Each
+   tpu_reasm object serves a single QUIC tile.  Dispatches reassembled
+   messages to an mcache.  Should not be persisted.
 
    ### Flow Control
 
@@ -323,40 +324,15 @@ void
 fd_tpu_reasm_cancel( fd_tpu_reasm_t *      reasm,
                      fd_tpu_reasm_slot_t * slot );
 
-/* fd_tpu_reasm_key_hash is an unrolled version of fd_hash (xxhash-r39) */
-
-#define C1 (11400714785074694791UL)
-#define C2 (14029467366897019727UL)
-#define C3 ( 1609587929392839161UL)
-#define C4 ( 9650029242287828579UL)
-#define C5 ( 2870177450012600261UL)
+/* fd_tpu_reasm_key_hash computes keyed SipHash-1-3 over (conn_uid,
+   stream_id), excluding mutable sz and state metadata in the key. */
 
 FD_FN_PURE static inline ulong
 fd_tpu_reasm_key_hash( fd_tpu_reasm_key_t const * k,
                        ulong                      seed ) {
-
-  ulong h  = seed + C5 + 16UL;
-  ulong w0 = k->conn_uid;
-  ulong w1 = k->stream_id;
-
-  w0 *= C2; w0 = fd_ulong_rotate_left( w0, 31 ); w0 *= C1; h ^= w0; h = fd_ulong_rotate_left( h, 27 )*C1 + C4;
-  w1 *= C2; w1 = fd_ulong_rotate_left( w1, 31 ); w1 *= C1; h ^= w1; h = fd_ulong_rotate_left( h, 27 )*C1 + C4;
-
-  /* Final avalanche */
-  h ^= h >> 33;
-  h *= C2;
-  h ^= h >> 29;
-  h *= C3;
-  h ^= h >> 32;
-
-  return h;
+  ulong msg[ 2 ] = { k->conn_uid, k->stream_id };
+  return fd_siphash13_hash( msg, sizeof(msg), seed, seed ^ 0x9e3779b97f4a7c15UL );
 }
-
-#undef C1
-#undef C2
-#undef C3
-#undef C4
-#undef C5
 
 FD_PROTOTYPES_END
 

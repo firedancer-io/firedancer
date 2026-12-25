@@ -167,12 +167,13 @@
             "description": "Connection slots in use, by state; sum + ConnFree = ConnCapacity",
             "fields": {
                 "handshake":          { "type": "UInt64", "compression": "T64, ZSTD", "description": "Handshaking peer" },
-                "handshake_complete": { "type": "UInt64", "compression": "T64, ZSTD", "description": "Handshake complete, confirming with peer" },
+                "handshake_complete": { "type": "UInt64", "compression": "T64, ZSTD", "description": "Handshake complete, confirming with peer", "deprecated": true },
                 "active":             { "type": "UInt64", "compression": "T64, ZSTD", "description": "Active connection" },
-                "peer_close":         { "type": "UInt64", "compression": "T64, ZSTD", "description": "Peer requested close" },
-                "abort":              { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection terminating due to error" },
-                "close_pending":      { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection is closing" },
-                "dead":               { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection about to be freed" }
+                "peer_close":         { "type": "UInt64", "compression": "T64, ZSTD", "description": "Peer requested close", "deprecated": true },
+                "abort":              { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection terminating due to error", "deprecated": true },
+                "close_pending":      { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection is closing", "deprecated": true },
+                "dead":               { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection about to be freed", "deprecated": true },
+                "closing":            { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection is closing" }
             }
         },
         "client_conn_free":                    { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Connection slots free" },
@@ -213,16 +214,18 @@
             "type": "Tuple",
             "description": "Received packets dropped, by reason",
             "aliases": {
-                "all": ["undersize", "oversize", "src_ip_mismatch", "header_invalid", "net_header_invalid", "version_unsupported", "duplicate"]
+                "all": ["undersize", "oversize", "src_ip_mismatch", "header_invalid", "net_header_invalid", "version_unsupported", "duplicate", "initial_queue_full", "handshake_queue_full"]
             },
             "fields": {
-                "undersize":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "QUIC packet too small" },
-                "oversize":            { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "QUIC packet too large" },
-                "src_ip_mismatch":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Wrong source IP" },
-                "header_invalid":      { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Invalid QUIC header" },
-                "net_header_invalid":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Invalid IPv4 or UDP header" },
-                "version_unsupported": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Version negotiation or unsupported version" },
-                "duplicate":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Packet number already received or too old" }
+                "undersize":            { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "QUIC packet too small" },
+                "oversize":             { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "QUIC packet too large" },
+                "src_ip_mismatch":      { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Wrong source IP" },
+                "header_invalid":       { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Invalid QUIC header" },
+                "net_header_invalid":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Invalid IPv4 or UDP header" },
+                "version_unsupported":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Version negotiation or unsupported version" },
+                "duplicate":            { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Packet number already received or too old" },
+                "initial_queue_full":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Queue of packets opening new connections full, tile overloaded" },
+                "handshake_queue_full": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Queue of packets completing handshakes full, tile overloaded" }
             }
         },
         "client_pkt_no_conn_dropped": {
@@ -251,9 +254,9 @@
                 "app":       { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "App data" }
             }
         },
-        "client_handshake_created":            { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Handshake flows created" },
-        "client_handshake_pool_full_rejected": { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Handshakes dropped due to alloc fail" },
-        "client_handshake_evicted":            { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Handshakes dropped due to eviction" },
+        "client_handshake_created":            { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Handshake flows created", "deprecated": true },
+        "client_handshake_pool_full_rejected": { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Handshakes dropped due to alloc fail", "deprecated": true },
+        "client_handshake_evicted":            { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Handshakes dropped due to eviction", "deprecated": true },
         "client_stream_rx":                    { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Stream receive events", "deprecated": true },
         "client_stream_rx_bytes":              { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Stream payload bytes received", "deprecated": true },
         "client_frame_rx": {
@@ -292,6 +295,7 @@
         "client_pkt_meta_acquire_attempted": {
             "type": "Tuple",
             "description": "Attempts to acquire packet metadata for transmission, by result",
+            "deprecated": true,
             "aliases": {
                 "all": ["success", "pool_empty", "conn_limit"]
             },
@@ -304,6 +308,7 @@
         "client_pkt_ack_processed": {
             "type": "Tuple",
             "description": "Received packets processed for acknowledgement, by result",
+            "deprecated": true,
             "aliases": {
                 "all": ["no_pkt_number", "new_range", "merged", "queue_full", "cancelled"]
             },
@@ -317,7 +322,7 @@
         },
         "client_service_duration_nanos": {
             "type": "Tuple",
-            "description": "Duration of one fd_quic_service call that processed a due connection timer",
+            "description": "Duration of one Votor QUIC client service pass (timers or deferred Long Header processing)",
             "fields": {
                 "b0":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "[0, 10) nanos" },
                 "b1":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "[10, 32) nanos" },
@@ -370,12 +375,13 @@
             "description": "Connection slots in use, by state; sum + ConnFree = ConnCapacity",
             "fields": {
                 "handshake":          { "type": "UInt64", "compression": "T64, ZSTD", "description": "Handshaking peer" },
-                "handshake_complete": { "type": "UInt64", "compression": "T64, ZSTD", "description": "Handshake complete, confirming with peer" },
+                "handshake_complete": { "type": "UInt64", "compression": "T64, ZSTD", "description": "Handshake complete, confirming with peer", "deprecated": true },
                 "active":             { "type": "UInt64", "compression": "T64, ZSTD", "description": "Active connection" },
-                "peer_close":         { "type": "UInt64", "compression": "T64, ZSTD", "description": "Peer requested close" },
-                "abort":              { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection terminating due to error" },
-                "close_pending":      { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection is closing" },
-                "dead":               { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection about to be freed" }
+                "peer_close":         { "type": "UInt64", "compression": "T64, ZSTD", "description": "Peer requested close", "deprecated": true },
+                "abort":              { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection terminating due to error", "deprecated": true },
+                "close_pending":      { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection is closing", "deprecated": true },
+                "dead":               { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection about to be freed", "deprecated": true },
+                "closing":            { "type": "UInt64", "compression": "T64, ZSTD", "description": "Connection is closing" }
             }
         },
         "server_conn_free":                    { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Connection slots free" },
@@ -416,16 +422,18 @@
             "type": "Tuple",
             "description": "Received packets dropped, by reason",
             "aliases": {
-                "all": ["undersize", "oversize", "src_ip_mismatch", "header_invalid", "net_header_invalid", "version_unsupported", "duplicate"]
+                "all": ["undersize", "oversize", "src_ip_mismatch", "header_invalid", "net_header_invalid", "version_unsupported", "duplicate", "initial_queue_full", "handshake_queue_full"]
             },
             "fields": {
-                "undersize":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "QUIC packet too small" },
-                "oversize":            { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "QUIC packet too large" },
-                "src_ip_mismatch":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Wrong source IP" },
-                "header_invalid":      { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Invalid QUIC header" },
-                "net_header_invalid":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Invalid IPv4 or UDP header" },
-                "version_unsupported": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Version negotiation or unsupported version" },
-                "duplicate":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Packet number already received or too old" }
+                "undersize":            { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "QUIC packet too small" },
+                "oversize":             { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "QUIC packet too large" },
+                "src_ip_mismatch":      { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Wrong source IP" },
+                "header_invalid":       { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Invalid QUIC header" },
+                "net_header_invalid":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Invalid IPv4 or UDP header" },
+                "version_unsupported":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Version negotiation or unsupported version" },
+                "duplicate":            { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Packet number already received or too old" },
+                "initial_queue_full":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Queue of packets opening new connections full, tile overloaded" },
+                "handshake_queue_full": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Queue of packets completing handshakes full, tile overloaded" }
             }
         },
         "server_pkt_no_conn_dropped": {
@@ -454,9 +462,9 @@
                 "app":       { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "App data" }
             }
         },
-        "server_handshake_created":            { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Handshake flows created" },
-        "server_handshake_pool_full_rejected": { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Handshakes dropped due to alloc fail" },
-        "server_handshake_evicted":            { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Handshakes dropped due to eviction" },
+        "server_handshake_created":            { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Handshake flows created", "deprecated": true },
+        "server_handshake_pool_full_rejected": { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Handshakes dropped due to alloc fail", "deprecated": true },
+        "server_handshake_evicted":            { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Handshakes dropped due to eviction", "deprecated": true },
         "server_stream_rx":                    { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Stream receive events", "deprecated": true },
         "server_stream_rx_bytes":              { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Stream payload bytes received", "deprecated": true },
         "server_frame_rx": {
@@ -495,6 +503,7 @@
         "server_pkt_meta_acquire_attempted": {
             "type": "Tuple",
             "description": "Attempts to acquire packet metadata for transmission, by result",
+            "deprecated": true,
             "aliases": {
                 "all": ["success", "pool_empty", "conn_limit"]
             },
@@ -507,6 +516,7 @@
         "server_pkt_ack_processed": {
             "type": "Tuple",
             "description": "Received packets processed for acknowledgement, by result",
+            "deprecated": true,
             "aliases": {
                 "all": ["no_pkt_number", "new_range", "merged", "queue_full", "cancelled"]
             },
@@ -520,7 +530,7 @@
         },
         "server_service_duration_nanos": {
             "type": "Tuple",
-            "description": "Duration of one fd_quic_service call that processed a due connection timer",
+            "description": "Duration of one Votor QUIC server service pass (timers or deferred Long Header processing)",
             "fields": {
                 "b0":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "[0, 10) nanos" },
                 "b1":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "[10, 32) nanos" },
@@ -564,6 +574,35 @@
                 "sum": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Sum of samples (nanos)" }
             }
         },
-        "server_conn_retry_expired_rejected":  { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Initials with an expired Retry token, also counted in ServerConnRetryRejected. Each gets an INVALID_TOKEN close so the client reconnects" }
+        "server_conn_retry_expired_rejected":  { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Initials with an expired Retry token, also counted in ServerConnRetryRejected; dropped silently" },
+        "client_handshake_dropped": {
+            "type": "Tuple",
+            "description": "Handshakes refused or cut short to protect the validator from overload, by reason",
+            "aliases": {
+                "all": ["pool_full", "peer_limit", "evicted"]
+            },
+            "fields": {
+                "pool_full":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "All handshake slots in use" },
+                "peer_limit": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Too many handshakes from one IP or subnet, or from peers outside gossip" },
+                "evicted":    { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Evicted to make room for another handshake" }
+            }
+        },
+        "client_pkt_rate_limit_dropped":       { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "1-RTT packets dropped after decryption by the per-peer rate limit" },
+        "server_conn_evicted":                 { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Connections evicted from the server connection table to make room for new peers" },
+        "server_pkt_amplification_blocked":    { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Times sending was held back because the peer address was not yet validated (QUIC anti-amplification limit)" },
+        "server_handshake_dropped": {
+            "type": "Tuple",
+            "description": "Handshakes refused or cut short to protect the validator from overload, by reason",
+            "aliases": {
+                "all": ["pool_full", "peer_limit", "evicted"]
+            },
+            "fields": {
+                "pool_full":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "All handshake slots in use" },
+                "peer_limit": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Too many handshakes from one IP or subnet, or from peers outside gossip" },
+                "evicted":    { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Evicted to make room for another handshake" }
+            }
+        },
+        "server_pkt_rate_limit_dropped":       { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "1-RTT packets dropped after decryption by the per-peer rate limit" },
+        "server_datagram_rate_limit_dropped":  { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "DATAGRAM frames dropped by the per-peer rate limit" }
     }
 }

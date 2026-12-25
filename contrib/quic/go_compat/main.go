@@ -1,27 +1,29 @@
 package main
 
 // Build dir is compiler-keyed; from this directory (cgo needs absolute paths):
-//   O=$(cd ../../.. && pwd)/$(make --silent --no-print-directory -C ../../.. objdir)
-//   CGO_CFLAGS=-I$O/include CGO_LDFLAGS=-L$O/lib go build
+//   R=$(cd ../../.. && pwd)
+//   O=$R/$(make --silent --no-print-directory -C ../../.. CC=clang objdir)
+//   F=$(grep -oE '(-DFD_HAS_[A-Z0-9_]+=[^ ]+|-march=[^ ]+)' "$O/.flags" | tr '\n' ' ')
+//   CC=clang CGO_CFLAGS="$F -isystem $O/include" CGO_LDFLAGS="-L$O/lib" go build
 
-// #cgo LDFLAGS: -lfd_quic
+// #cgo CFLAGS: -std=gnu17
+
 // #cgo LDFLAGS: -lfd_waltz
 // #cgo LDFLAGS: -lfd_tls
-// #cgo LDFLAGS: -lfd_tango
 // #cgo LDFLAGS: -lfd_ballet
+// #cgo LDFLAGS: -lfd_util_extra
 // #cgo LDFLAGS: -lfd_util
-// #cgo LDFLAGS: -lstdc++
+// #cgo LDFLAGS: -lpthread
+// #cgo LDFLAGS: -lm
+// #cgo LDFLAGS: -ldl
 // #include <stdlib.h>
-// #include <stdio.h>
-// #include <firedancer/waltz/quic/fd_quic.h>
-// #include <firedancer/waltz/quic/tests/fd_quic_test_helpers.h>
-// #include <firedancer/util/net/fd_pcapng.h>
-/* extern int fdSendCallback(void *, fd_aio_pkt_info_t *, ulong, ulong *, int); */
+// #include <firedancer/util/fd_util.h>
+// #include "../fd_slow_udp.h"
+// extern void fd_slow_udp_go_tx_trampoline(void *, uint, ushort, uint, ushort, uchar const *, ulong);
 import "C"
 import (
 	"context"
 	"crypto/tls"
-	"encoding/binary"
 	"errors"
 	"flag"
 	"io"
@@ -36,7 +38,6 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/qlog"
-	"golang.org/x/net/ipv4"
 )
 
 var enableQlog bool
@@ -57,88 +58,57 @@ func (qlogWriter) Close() error {
 
 var globFdToGo chan []byte
 
-// wrapDatagram wraps a UDP payload in fake Ethernet, IPv4, and UDP headers.
-func wrapDatagram(payload []byte, src *net.UDPAddr, dst *net.UDPAddr, seq *int) []byte {
-	buf := make([]byte, 0, 20+8+len(payload))
-
-	// IPv4 header
-	buf = buf[:len(buf)+20]
-	l3 := buf[len(buf)-20:]
-	hdr := ipv4.Header{
-		Version:  ipv4.Version,
-		Len:      ipv4.HeaderLen,
-		TotalLen: ipv4.HeaderLen + 8 + len(payload),
-		ID:       *seq,
-		TTL:      64,
-		Protocol: 17, // UDP
-		Src:      src.IP,
-		Dst:      dst.IP,
-	}
-	(*seq)++
-	l3Copy, err := hdr.Marshal()
-	if err != nil {
-		panic(err)
-	}
-	copy(l3, l3Copy)
-
-	// UDP header
-	buf = buf[:len(buf)+8]
-	l4 := buf[len(buf)-8:]
-	binary.BigEndian.PutUint16(l4[0:2], uint16(src.Port))
-	binary.BigEndian.PutUint16(l4[2:4], uint16(dst.Port))
-	binary.BigEndian.PutUint16(l4[4:6], uint16(8+len(payload)))
-	binary.BigEndian.PutUint16(l4[6:8], 0) // checksum
-
-	// Payload
-	buf = append(buf, payload...)
-	return buf
-}
-
-// unwrapDatagram undoes fd_quic's Ethernet, IPv4, and UDP headers.
-func unwrapDatagram(buf []byte) []byte {
-	// FIXME doesn't handle variable-size IPv4 headers
-	return buf[20+8:]
-}
-
-//export fdSendCallback
-func fdSendCallback(
+//export fdSlowTxCallback
+func fdSlowTxCallback(
 	_ctx unsafe.Pointer,
-	batchPtr *C.fd_aio_pkt_info_t,
-	batchCnt C.ulong,
-	_optBatchIdx *C.ulong,
-	_flush C.int,
-) C.int {
-	batch := unsafe.Slice(batchPtr, batchCnt)
-	for _, pkt := range batch {
-		buf := unsafe.Slice((*byte)(pkt.buf), int(pkt.buf_sz))
-		if C.fd_quic_test_pcap != nil {
-			C.fd_pcapng_fwrite_pkt(C.fd_log_wallclock(), unsafe.Pointer(pkt.buf), (C.ulong)(pkt.buf_sz), unsafe.Pointer(C.fd_quic_test_pcap))
-		}
-		select {
-		case globFdToGo <- unwrapDatagram(buf):
-		default:
-		}
+	_srcIP4 C.uint,
+	_srcPort C.ushort,
+	_dstIP4 C.uint,
+	_dstPort C.ushort,
+	data *C.uchar,
+	dataSz C.ulong,
+) {
+	pkt := C.GoBytes(unsafe.Pointer(data), C.int(dataSz))
+	select {
+	case globFdToGo <- pkt:
+	default:
 	}
-	return C.FD_AIO_SUCCESS
 }
 
-func clientTest(fdQuic *C.fd_quic_t) {
-	log.Print("Testing fd_quic client => quic-go server")
+func clientTest(pcapPath string) {
+	log.Print("Testing fd_slow client => quic-go server")
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx, cancel = context.WithTimeout(ctx, 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	C.fd_quic_config_anonymous(fdQuic, C.FD_QUIC_ROLE_CLIENT)
-	C.fd_quic_init(fdQuic)
+	addrFd := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8000}
+	addrGo := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8001}
+
+	var cfg C.fd_slow_udp_cfg_t
+	cfg.role = C.FD_SLOW_UDP_ROLE_CLIENT
+	cfg.bind_ip4 = 0x0100007f
+	cfg.bind_port = C.ushort(addrFd.Port)
+	cfg.conn_cnt = 4
+	cfg.handshake_cnt = 4
+	cfg.inflight_page_cnt = 64
+	cfg.tx_fn = (C.fd_slow_udp_tx_fn)(C.fd_slow_udp_go_tx_trampoline)
+	var pcapCStr *C.char
+	if pcapPath != "" {
+		pcapCStr = C.CString(pcapPath + ".client")
+		defer C.free(unsafe.Pointer(pcapCStr))
+		cfg.pcap_path = pcapCStr
+	}
+
+	ep := C.fd_slow_udp_create(&cfg, C.fd_log_wallclock())
+	if ep == nil {
+		log.Fatal("fd_slow_udp_create failed")
+	}
+	defer C.fd_slow_udp_destroy(ep)
 
 	netFdToGo := make(chan []byte, 128)
 	netGoToFd := make(chan []byte, 128)
 	defer close(netFdToGo)
 
-	addrFd := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8000}
-	addrGo := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8001}
 	_, udpConnGo := makeLoopbackPacketConnPair(addrFd, addrGo, netFdToGo, netGoToFd)
 	udpConnGo.log = true
 
@@ -201,109 +171,129 @@ func clientTest(fdQuic *C.fd_quic_t) {
 		service := func(cond func() bool) bool {
 			for !cond() {
 				ts := C.fd_log_wallclock()
-				var seq int
 				select {
 				case pkt, ok := <-netGoToFd:
 					if !ok {
 						return false
 					}
-					buf := wrapDatagram(pkt, addrGo, addrFd, &seq)
-					if C.fd_quic_test_pcap != nil {
-						C.fd_pcapng_fwrite_pkt(ts, unsafe.Pointer(unsafe.SliceData(buf)), C.ulong(len(buf)), unsafe.Pointer(C.fd_quic_test_pcap))
-					}
-					C.fd_quic_process_packet(fdQuic, (*C.uchar)(unsafe.SliceData(buf)), C.ulong(len(buf)), ts)
+					var pin runtime.Pinner
+					pin.Pin(&pkt[0])
+					C.fd_slow_udp_rx_pkt(
+						ep, 0x0100007f, C.ushort(addrGo.Port),
+						0x0100007f, C.ushort(addrFd.Port),
+						(*C.uchar)(unsafe.SliceData(pkt)), C.ulong(len(pkt)), ts,
+					)
+					pin.Unpin()
 				case <-ctx.Done():
 					return false
 				default:
+					time.Sleep(100 * time.Microsecond)
 				}
 
-				C.fd_quic_service(fdQuic, ts)
+				C.fd_slow_udp_service(ep, C.fd_log_wallclock())
 			}
 			return true
 		}
 
-		quicConn := C.fd_quic_connect(fdQuic, 0x0100007f, C.ushort(addrGo.Port), 0x0100007f, C.ushort(addrFd.Port), C.fd_log_wallclock())
-		if quicConn == nil {
-			log.Fatal("fd_quic_connect failed")
+		connIdx := C.fd_slow_udp_connect(ep, 0x0100007f, C.ushort(addrGo.Port), C.fd_log_wallclock())
+		if connIdx == C.FD_SLOW_UDP_IDX_NULL {
+			log.Fatal("fd_slow_udp_connect failed")
 		}
 		if !service(func() bool {
-			return quicConn.state != C.FD_QUIC_CONN_STATE_HANDSHAKE && quicConn.state != C.FD_QUIC_CONN_STATE_HANDSHAKE_COMPLETE
+			return C.fd_slow_udp_conn_state(ep, connIdx) != C.FD_SLOW_UDP_CONN_HANDSHAKING
 		}) {
 			log.Fatal("Timed out waiting for connection")
 		}
-		if quicConn.state != C.FD_QUIC_CONN_STATE_ACTIVE {
-			log.Fatal("fd_quic_connect failed")
+		if C.fd_slow_udp_conn_state(ep, connIdx) != C.FD_SLOW_UDP_CONN_ACTIVE {
+			log.Fatal("fd_slow_udp_connect failed")
 		}
-		log.Print("fd_quic client: connected")
-		data := []byte("hello")
+		log.Print("fd_slow client: connected")
 
-		if C.fd_quic_test_stream_send(quicConn, C.FD_QUIC_STREAM_TYPE_UNI_CLIENT, unsafe.Pointer(unsafe.SliceData(data)), C.ulong(len(data)), nil) == 0 {
-			log.Fatal("fd_quic_test_stream_send failed")
+		data := []byte("hello")
+		var pin runtime.Pinner
+		pin.Pin(&data[0])
+		rc := C.fd_slow_udp_send_uni_stream(ep, connIdx, (*C.uchar)(unsafe.SliceData(data)), C.ulong(len(data)), 1, C.fd_log_wallclock())
+		pin.Unpin()
+		if rc != 0 {
+			log.Fatal("fd_slow_udp_send_uni_stream failed: ", rc)
 		}
-		// FIXME this is required because fd_quic sends a CONN_CLOSE before a STREAM frame
 		service(func() bool {
 			return atomic.LoadUint32(&streamRcvd) == 1
 		})
-		C.fd_quic_conn_close(quicConn, 0)
+		C.fd_slow_udp_close_conn(ep, connIdx, 0, 1, C.fd_log_wallclock())
 		service(func() bool {
-			return quicConn.state == C.FD_QUIC_CONN_STATE_INVALID
+			return C.fd_slow_udp_conn_state(ep, connIdx) == C.FD_SLOW_UDP_CONN_INVALID
 		})
 	}()
 }
 
-func serverTest(fdQuic *C.fd_quic_t) {
-	log.Print("Testing quic-go client => fd_quic server")
+func serverTest(pcapPath string) {
+	log.Print("Testing quic-go client => fd_slow server")
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx, cancel = context.WithTimeout(ctx, 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	C.fd_quic_config_anonymous(fdQuic, C.FD_QUIC_ROLE_SERVER)
-	fdQuic.config.retry = 1
-	fdQuic.config.idle_timeout = 1e9
-	C.fd_quic_init(fdQuic)
+	addrFd := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8000}
+	addrGo := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8001}
+
+	var cfg C.fd_slow_udp_cfg_t
+	cfg.role = C.FD_SLOW_UDP_ROLE_SERVER
+	cfg.retry = 1
+	cfg.idle_timeout_ns = 1e9
+	cfg.bind_ip4 = 0x0100007f
+	cfg.bind_port = C.ushort(addrFd.Port)
+	cfg.conn_cnt = 4
+	cfg.handshake_cnt = 4
+	cfg.inflight_page_cnt = 64
+	cfg.tx_fn = (C.fd_slow_udp_tx_fn)(C.fd_slow_udp_go_tx_trampoline)
+	var pcapCStr *C.char
+	if pcapPath != "" {
+		pcapCStr = C.CString(pcapPath)
+		defer C.free(unsafe.Pointer(pcapCStr))
+		cfg.pcap_path = pcapCStr
+	}
+
+	ep := C.fd_slow_udp_create(&cfg, C.fd_log_wallclock())
+	if ep == nil {
+		log.Fatal("fd_slow_udp_create failed")
+	}
+	defer C.fd_slow_udp_destroy(ep)
 
 	netFdToGo := make(chan []byte, 128)
 	netGoToFd := make(chan []byte, 128)
 
-	addrFd := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8000}
-	addrGo := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8001}
 	_, udpConnGo := makeLoopbackPacketConnPair(addrFd, addrGo, netFdToGo, netGoToFd)
 	udpConnGo.log = true
 
 	var wg sync.WaitGroup
 	wg.Add(2)
-	defer wg.Wait()
 
 	globFdToGo = netFdToGo
 	go func() {
 		defer wg.Done()
 		defer close(netFdToGo)
-		// Busy poll RX and TX
-		// FIXME this could be rewritten blocking style
 		for {
 			ts := C.fd_log_wallclock()
-			var seq int
 			select {
 			case pkt, ok := <-netGoToFd:
 				if !ok {
 					return
 				}
-				buf := wrapDatagram(pkt, addrGo, addrFd, &seq)
 				var pin runtime.Pinner
-				pin.Pin(&buf[0])
-				if C.fd_quic_test_pcap != nil {
-					C.fd_pcapng_fwrite_pkt(C.fd_log_wallclock(), unsafe.Pointer(unsafe.SliceData(buf)), C.ulong(len(buf)), unsafe.Pointer(C.fd_quic_test_pcap))
-				}
-				C.fd_quic_process_packet(fdQuic, (*C.uchar)(unsafe.SliceData(buf)), C.ulong(len(buf)), ts)
+				pin.Pin(&pkt[0])
+				C.fd_slow_udp_rx_pkt(
+					ep, 0x0100007f, C.ushort(addrGo.Port),
+					0x0100007f, C.ushort(addrFd.Port),
+					(*C.uchar)(unsafe.SliceData(pkt)), C.ulong(len(pkt)), ts,
+				)
 				pin.Unpin()
 			case <-ctx.Done():
 				return
 			default:
+				time.Sleep(100 * time.Microsecond)
 			}
 
-			C.fd_quic_service(fdQuic, ts)
+			C.fd_slow_udp_service(ep, C.fd_log_wallclock())
 		}
 	}()
 
@@ -335,13 +325,20 @@ func serverTest(fdQuic *C.fd_quic_t) {
 		if err := stream.Close(); err != nil {
 			panic(err)
 		}
-		// FIXME this is a cheap way to wait for ACKs to go
 		time.Sleep(100 * time.Millisecond)
 		quicConn.CloseWithError(0, "bye")
-		// FIXME this is a cheap way to wait for ACKs to go
 		time.Sleep(100 * time.Millisecond)
 		log.Print("quic-go client: done")
 	}()
+
+	wg.Wait()
+	var m C.fd_slow_udp_metrics_t
+	C.fd_slow_udp_metrics(ep, &m)
+	log.Printf("fd_slow server metrics: rx_pkts=%d tx_pkts=%d conn=%d retry=%d stream_bytes=%d",
+		m.pkt_rx_cnt, m.pkt_tx_cnt, m.conn_created_cnt, m.conn_retry_cnt, m.stream_rx_bytes)
+	if m.conn_created_cnt != 1 || m.conn_retry_cnt < 1 || m.conn_err_retry_fail_cnt != 0 || m.stream_rx_bytes != 5 {
+		log.Fatalf("unexpected server metrics: %+v", m)
+	}
 }
 
 func main() {
@@ -349,9 +346,8 @@ func main() {
 	pcapPath := flag.String("pcap", "", "write pcap file")
 	flag.Parse()
 
-	// Call fd_boot
 	var argc C.int = 1
-	argv0 := C.CString("hello")
+	argv0 := C.CString("go_compat")
 	defer C.free(unsafe.Pointer(argv0))
 	var argvArr = []*C.char{argv0, nil}
 	var argv **C.char = (**C.char)(unsafe.Pointer(&argvArr[0]))
@@ -364,48 +360,7 @@ func main() {
 	C.fd_log_level_logfile_set(0)
 	C.fd_log_level_stderr_set(0)
 
-	rng := &C.fd_rng_t{
-		idx: 0,
-		seq: 0x172046447c516741,
-	}
-
-	quic_limits := C.fd_quic_limits_t{
-		conn_cnt:           4,
-		handshake_cnt:      4,
-		conn_id_cnt:        4,
-		inflight_frame_cnt: 64,
-	}
-	quic_mem := C.aligned_alloc(C.fd_quic_align(), C.fd_quic_footprint(&quic_limits))
-	fdQuic := C.fd_quic_join(C.fd_quic_new(quic_mem, &quic_limits))
-	if fdQuic == nil {
-		panic("aligned_alloc failed")
-	}
-
-	sign_ctx := (*C.fd_tls_test_sign_ctx_t)(C.aligned_alloc(128, C.sizeof_fd_tls_test_sign_ctx_t))
-	C.fd_tls_test_sign_ctx(sign_ctx, rng)
-	C.fd_quic_config_test_signer(fdQuic, sign_ctx)
-	aio_tx := &C.fd_aio_t{
-		send_func: (C.fd_aio_send_func_t)(C.fdSendCallback),
-	}
-
-	pinner.Pin(aio_tx)
-	C.fd_quic_set_aio_net_tx(fdQuic, aio_tx)
-	if *pcapPath != "" {
-		C.fd_quic_test_pcap = C.fopen(C.CString(*pcapPath), C.CString("wb"))
-		if C.fd_quic_test_pcap == nil {
-			log.Fatal("fopen failed")
-		}
-		C.fd_aio_pcapng_start_l3(unsafe.Pointer(C.fd_quic_test_pcap))
-	}
-
-	clientTest(fdQuic)
-	serverTest(fdQuic)
-	time.Sleep(100 * time.Millisecond)
-
-	C.free(C.fd_quic_delete((*C.fd_quic_t)(C.fd_quic_leave(fdQuic))))
-	C.free(unsafe.Pointer(sign_ctx))
-
-	if C.fd_quic_test_pcap != nil {
-		C.fclose(C.fd_quic_test_pcap)
-	}
+	clientTest(*pcapPath)
+	serverTest(*pcapPath)
+	C.fd_halt()
 }

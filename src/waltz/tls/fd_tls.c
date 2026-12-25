@@ -4,6 +4,7 @@
 #include "../../ballet/ed25519/fd_ed25519.h"
 #include "../../ballet/ed25519/fd_x25519.h"
 #include "../../ballet/hmac/fd_hmac.h"
+#include "../../ballet/hmac/fd_hkdf.h"
 #include "../../ballet/mlkem/fd_mlkem768.h"
 #include "../../ballet/secp256r1/fd_secp256r1.h"
 #include "../../ballet/x509/fd_x509.h"
@@ -41,7 +42,7 @@ static uchar const empty_hash[ 32 ] =
 //    0xe1, 0xb2, 0x2e, 0x10, 0xf1, 0x70, 0xf9, 0x2a };
 
 //uchar handshake_derived[ 32 ];
-//fd_tls_hkdf_expand_label( handshake_derived,
+//fd_hkdf_expand_label_tls( handshake_derived,
 //                          early_secret,
 //                          "derived",   7UL,
 //                          empty_hash, 32UL );
@@ -125,59 +126,6 @@ fd_tls_estate_cli_new( void * mem ) {
 static void
 fd_tls_clear_secret( uchar (*secret)[ 32 ] ) {
   fd_memzero_explicit( *secret, 32UL );
-}
-
-void *
-fd_tls_hkdf_expand_label( uchar *       out,
-                          ulong         out_sz,
-                          uchar const   secret[ 32 ],
-                          char const *  label,
-                          ulong         label_sz,
-                          uchar const * context,
-                          ulong         context_sz ) {
-
-# define LABEL_BUFSZ (64UL)
-  FD_TEST( label_sz  <=LABEL_BUFSZ );
-  FD_TEST( context_sz<=LABEL_BUFSZ );
-  FD_TEST( out_sz    <=32UL        );
-
-  /* Create HKDF info */
-  uchar info[ 2+1+6+LABEL_BUFSZ+1+LABEL_BUFSZ+1 ];
-  ulong info_sz = 0UL;
-
-  /* Length of hash output */
-  info[0]=0; info[1]=(uchar)out_sz;
-  info_sz += 2UL;
-
-  /* Length prefix of label */
-  info[ info_sz ] = (uchar)( 6UL + label_sz );
-  info_sz += 1UL;
-
-  /* Label */
-  memcpy( info+info_sz, "tls13 ", 6UL );
-  info_sz += 6UL;
-  memcpy( info+info_sz, label, label_sz );
-  info_sz += label_sz;
-
-  /* Length prefix of context */
-  info[ info_sz ] = (uchar)( context_sz );
-  info_sz += 1UL;
-
-  /* Context */
-  fd_memcpy( info+info_sz, context, context_sz );
-  info_sz += context_sz;
-
-  /* HKDF-Expand suffix */
-  info[ info_sz ] = 0x01;
-  info_sz += 1UL;
-
-  /* Compute result of HKDF-Expand-Label */
-  uchar hash[ 32 ] __attribute__((cleanup(fd_tls_clear_secret)));
-  fd_msan_unpoison( info, info_sz );
-  fd_hmac_sha256( info, info_sz, secret, 32UL, hash );
-  fd_memcpy( out, hash, out_sz );
-  return out;
-# undef LABEL_BUFSZ
 }
 
 static void
@@ -348,8 +296,6 @@ fd_tls_client_kex( fd_tls_t const *           client,
   uchar *       x25519_ikm  = ikm;
 
   if( peer->x25519mlkem768.buf ) {
-    if( FD_UNLIKELY( client->x25519_only ) )
-      return fd_tls_alert( &hs->base, FD_TLS_ALERT_ILLEGAL_PARAMETER, FD_TLS_REASON_SH_PARSE );
     uchar public_key [ FD_MLKEM768_PUBKEY_SZ  ];
     uchar private_key[ FD_MLKEM768_PRIVKEY_SZ ];
     fd_mlkem768_keygen( public_key, private_key, hs->mlkem_seed );
@@ -563,7 +509,6 @@ fd_tls_server_hs_start( fd_tls_t const *      const server,
     return fd_tls_alert( &handshake->base, FD_TLS_ALERT_MISSING_EXTENSION, FD_TLS_REASON_CH_NEG_KX );
   if( FD_UNLIKELY( !ch.has_signature_algorithms ) )
     return fd_tls_alert( &handshake->base, FD_TLS_ALERT_MISSING_EXTENSION, FD_TLS_REASON_CH_NEG_SIG );
-  if( server->x25519_only ) ch.supported_groups.x25519mlkem768 = 0;
   if( FD_UNLIKELY( !ch.supported_groups.x25519 && !ch.supported_groups.x25519mlkem768 ) )
     return fd_tls_alert( &handshake->base, FD_TLS_ALERT_HANDSHAKE_FAILURE, FD_TLS_REASON_CH_NEG_KX );
   if( FD_UNLIKELY( !ch.signature_algorithms.ed25519 ) )
@@ -713,7 +658,7 @@ fd_tls_server_hs_start( fd_tls_t const *      const server,
                      ClientHello...ServerHello) */
 
   uchar client_hs_secret[ 32UL ] __attribute__((cleanup(fd_tls_clear_secret)));
-  fd_tls_hkdf_expand_label( client_hs_secret, 32UL,
+  fd_hkdf_expand_label_tls( client_hs_secret, 32UL,
                             handshake_secret,
                             "c hs traffic",  12UL,
                             transcript_hash, 32UL );
@@ -724,7 +669,7 @@ fd_tls_server_hs_start( fd_tls_t const *      const server,
                      ClientHello...ServerHello) */
 
   uchar server_hs_secret[ 32UL ] __attribute__((cleanup(fd_tls_clear_secret)));
-  fd_tls_hkdf_expand_label( server_hs_secret, 32UL,
+  fd_hkdf_expand_label_tls( server_hs_secret, 32UL,
                             handshake_secret,
                             "s hs traffic",  12UL,
                             transcript_hash, 32UL );
@@ -739,7 +684,7 @@ fd_tls_server_hs_start( fd_tls_t const *      const server,
   /* Derive master secret */
 
   uchar master_derive[ 32 ] __attribute__((cleanup(fd_tls_clear_secret)));
-  fd_tls_hkdf_expand_label( master_derive, 32UL,
+  fd_hkdf_expand_label_tls( master_derive, 32UL,
                             handshake_secret,
                             "derived",   7UL,
                             empty_hash, 32UL );
@@ -890,7 +835,7 @@ fd_tls_server_hs_start( fd_tls_t const *      const server,
                        Handshake Context, Certificate*, CertificateVerify*)) */
 
   uchar finished_key[ 32 ] __attribute__((cleanup(fd_tls_clear_secret)));
-  fd_tls_hkdf_expand_label( finished_key, 32UL,
+  fd_hkdf_expand_label_tls( finished_key, 32UL,
                             server_hs_secret,
                             "finished", 8UL,
                             NULL,       0UL );
@@ -925,7 +870,7 @@ fd_tls_server_hs_start( fd_tls_t const *      const server,
                        ClientHello...server Finished) */
 
   uchar client_app_secret[ 32UL ] __attribute__((cleanup(fd_tls_clear_secret)));
-  fd_tls_hkdf_expand_label( client_app_secret, 32UL,
+  fd_hkdf_expand_label_tls( client_app_secret, 32UL,
                             master_secret,
                             "c ap traffic",  12UL,
                             transcript_hash, 32UL );
@@ -936,7 +881,7 @@ fd_tls_server_hs_start( fd_tls_t const *      const server,
                        ClientHello...server Finished) */
 
   uchar server_app_secret[ 32UL ] __attribute__((cleanup(fd_tls_clear_secret)));
-  fd_tls_hkdf_expand_label( server_app_secret, 32UL,
+  fd_hkdf_expand_label_tls( server_app_secret, 32UL,
                             master_secret,
                             "s ap traffic",  12UL,
                             transcript_hash, 32UL );
@@ -1264,7 +1209,7 @@ fd_tls_server_hs_wait_finished( fd_tls_t const *      server,
                        Handshake Context, Certificate*, CertificateVerify*)) */
 
   uchar finished_key[ 32 ] __attribute__((cleanup(fd_tls_clear_secret)));
-  fd_tls_hkdf_expand_label( finished_key, 32UL,
+  fd_hkdf_expand_label_tls( finished_key, 32UL,
                             handshake->client_hs_secret,
                             "finished", 8UL,
                             NULL,       0UL );
@@ -1371,17 +1316,14 @@ fd_tls_client_hs_start( fd_tls_t const * const      client,
     handshake->session_id_sz = 32;
   }
 
-  int   hybrid = !client->x25519_only;
-  uchar hybrid_share[ FD_TLS_X25519MLKEM768_CLIENT_SHARE_SZ ];
-  if( hybrid ) {
-    fd_chacha_rng_read32( client->rng, handshake->mlkem_seed      );
-    fd_chacha_rng_read32( client->rng, handshake->mlkem_seed+32UL );
+  fd_chacha_rng_read32( client->rng, handshake->mlkem_seed      );
+  fd_chacha_rng_read32( client->rng, handshake->mlkem_seed+32UL );
 
-    uchar mlkem_private_key[ FD_MLKEM768_PRIVKEY_SZ ];
-    fd_mlkem768_keygen( hybrid_share, mlkem_private_key, handshake->mlkem_seed );
-    fd_memzero_explicit( mlkem_private_key, sizeof(mlkem_private_key) );
-    fd_memcpy( hybrid_share+FD_MLKEM768_PUBKEY_SZ, client->kex_public_key, 32UL );
-  }
+  uchar hybrid_share[ FD_TLS_X25519MLKEM768_CLIENT_SHARE_SZ ];
+  uchar mlkem_private_key[ FD_MLKEM768_PRIVKEY_SZ ];
+  fd_mlkem768_keygen( hybrid_share, mlkem_private_key, handshake->mlkem_seed );
+  fd_memzero_explicit( mlkem_private_key, sizeof(mlkem_private_key) );
+  fd_memcpy( hybrid_share+FD_MLKEM768_PUBKEY_SZ, client->kex_public_key, 32UL );
 
   /* Create client hello message */
 
@@ -1401,7 +1343,7 @@ fd_tls_client_hs_start( fd_tls_t const * const      client,
 
     fd_tls_client_hello_t ch = {
       .supported_versions   = { .tls13=1 },
-      .supported_groups     = { .x25519=1, .x25519mlkem768=!!hybrid },
+      .supported_groups     = { .x25519=1, .x25519mlkem768=1 },
       /* TPU/QUIC peers always present Ed25519 identities.  Only the
          TCP-based TLS client talks to CAs issuing ECDSA certs. */
       .signature_algorithms =
@@ -1420,10 +1362,7 @@ fd_tls_client_hs_start( fd_tls_t const * const      client,
       .cipher_suites        = { .aes_128_gcm_sha256=1 },
       .key_share            = {
         .has_x25519     = 1,
-        .x25519mlkem768 = {
-          .buf   = hybrid ? hybrid_share         : NULL,
-          .bufsz = hybrid ? sizeof(hybrid_share) : 0UL
-        }
+        .x25519mlkem768 = { .buf = hybrid_share, .bufsz = sizeof(hybrid_share) }
       },
       .session_id = {
         .buf   = session_id_sz ? session_id_buf : NULL,
@@ -1570,7 +1509,7 @@ fd_tls_client_hs_wait_sh( fd_tls_t const *      const client,
        Derive-Secret(Handshake Secret, "c hs traffic",
                      ClientHello...ServerHello) */
 
-  fd_tls_hkdf_expand_label( handshake->client_hs_secret, 32UL,
+  fd_hkdf_expand_label_tls( handshake->client_hs_secret, 32UL,
                             handshake_secret,
                             "c hs traffic",  12UL,
                             transcript_hash, 32UL );
@@ -1579,7 +1518,7 @@ fd_tls_client_hs_wait_sh( fd_tls_t const *      const client,
        Derive-Secret(Handshake Secret, "s hs traffic",
                      ClientHello...ServerHello) */
 
-  fd_tls_hkdf_expand_label( handshake->server_hs_secret, 32UL,
+  fd_hkdf_expand_label_tls( handshake->server_hs_secret, 32UL,
                             handshake_secret,
                             "s hs traffic",  12UL,
                             transcript_hash, 32UL );
@@ -1594,7 +1533,7 @@ fd_tls_client_hs_wait_sh( fd_tls_t const *      const client,
   /* Derive master secret */
 
   uchar master_derive[ 32 ] __attribute__((cleanup(fd_tls_clear_secret)));
-  fd_tls_hkdf_expand_label( master_derive, 32UL,
+  fd_hkdf_expand_label_tls( master_derive, 32UL,
                             handshake_secret,
                             "derived",  7UL,
                             empty_hash, 32UL );
@@ -1934,7 +1873,7 @@ fd_tls_client_hs_wait_finished( fd_tls_t const *      const client,
                        Handshake Context, Certificate*, CertificateVerify*)) */
 
   uchar server_finished_key[ 32 ] __attribute__((cleanup(fd_tls_clear_secret)));
-  fd_tls_hkdf_expand_label( server_finished_key, 32UL,
+  fd_hkdf_expand_label_tls( server_finished_key, 32UL,
                             hs->server_hs_secret,
                             "finished", 8UL,
                             NULL,       0UL );
@@ -2003,7 +1942,7 @@ fd_tls_client_hs_wait_finished( fd_tls_t const *      const client,
                        ClientHello...server Finished) */
 
   uchar client_app_secret[ 32UL ] __attribute__((cleanup(fd_tls_clear_secret)));
-  fd_tls_hkdf_expand_label( client_app_secret, 32UL,
+  fd_hkdf_expand_label_tls( client_app_secret, 32UL,
                             hs->master_secret,
                             "c ap traffic",  12UL,
                             transcript_hash, 32UL );
@@ -2014,10 +1953,10 @@ fd_tls_client_hs_wait_finished( fd_tls_t const *      const client,
                        ClientHello...server Finished) */
 
   uchar server_app_secret[ 32UL ] __attribute__((cleanup(fd_tls_clear_secret)));
-  fd_tls_hkdf_expand_label( server_app_secret, 32UL,
-                               hs->master_secret,
-                               "s ap traffic",  12UL,
-                               transcript_hash, 32UL );
+  fd_hkdf_expand_label_tls( server_app_secret, 32UL,
+                            hs->master_secret,
+                            "s ap traffic",  12UL,
+                            transcript_hash, 32UL );
 
   /* Call back with application secrets */
 
@@ -2102,7 +2041,7 @@ fd_tls_client_hs_wait_finished( fd_tls_t const *      const client,
                        Handshake Context, Certificate*, CertificateVerify*)) */
 
   uchar client_finished_key[ 32 ] __attribute__((cleanup(fd_tls_clear_secret)));
-  fd_tls_hkdf_expand_label( client_finished_key, 32UL,
+  fd_hkdf_expand_label_tls( client_finished_key, 32UL,
                             hs->client_hs_secret,
                             "finished", 8UL,
                             NULL,       0UL );

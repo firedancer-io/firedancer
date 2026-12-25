@@ -7,6 +7,32 @@
 
 #define TEST_VOTER_MAX (4UL)
 
+/* votor_quic_ep_fini finalizes all conns and releases ep resources. */
+
+static void
+votor_quic_ep_fini( fd_votor_tile_t * ctx,
+                    votor_quic_ep_t * ep ) {
+  if( !ep ) return;
+  if( ep->conn_pool ) {
+    for( uint i=0U; i<ep->limits.conn_cnt; i++ ) {
+      if( ep->conn_pool[ i ].state != FD_SLOW_CONN_STATE_INVALID ) {
+        votor_quic_finalize_conn( ctx, ep, &ep->conn_pool[ i ], 0 );
+      }
+    }
+  }
+  fd_wheel_delete( &ep->wheel );
+  fd_slow_cid_map_fini( &ep->cid_map );
+  if( ep->is_server ) {
+    fd_slow_odcid_map_fini( &ep->odcid_map );
+    fd_slow_retry_fini( ep->retry );
+  }
+  fd_slow_tls_fini( ep->tls );
+  fd_chacha_rng_delete( fd_chacha_rng_leave( ep->rng ) );
+  if( ep->inflight_pool ) fd_slow_inflight_pool_delete( fd_slow_inflight_pool_leave( ep->inflight_pool ) );
+  if( ep->ip_guard )      fd_slow_ip_guard_delete( ep->ip_guard );
+  if( ep->qos )           fd_slow_qos_delete( ep->qos );
+}
+
 /* An fd_epoch_info_t is nearly 300 KiB, too big for the stack. */
 
 static fd_epoch_info_t epoch_info_mem;
@@ -52,7 +78,7 @@ static fd_epoch_info_t *
 test_epoch( fd_vote_stake_weight_t const * stakes,
             ulong                          cnt,
             int                            fresh ) {
-  static uchar peers_mem        [ 1UL<<20 ] __attribute__((aligned(128)));
+  static uchar peers_mem        [ 1UL<<21 ] __attribute__((aligned(128)));
   static uchar contact_infos_mem[ 1UL<<22 ] __attribute__((aligned(128)));
   static uchar mleaders_mem     [ FD_MULTI_EPOCH_LEADERS_FOOTPRINT ] __attribute__((aligned(FD_MULTI_EPOCH_LEADERS_ALIGN)));
   static uchar votor_mem        [ 1UL<<21 ] __attribute__((aligned(128)));
@@ -106,7 +132,7 @@ test_epoch_resets_total_stake( void ) {
 }
 
 static fd_votor_tile_t ack_ctx;
-static fd_quic_conn_t  ack_conn[ 2 ];
+static fd_slow_conn_t  ack_conn[ 2 ];
 
 static void
 test_quic_client_ack_range( void ) {
@@ -124,16 +150,16 @@ test_quic_client_ack_range( void ) {
   rv->pkt_num[ 2 ] = ULONG_MAX;
   rv->pkt_num[ 3 ] = ULONG_MAX;
 
-  quic_client_ack_range( &ack_conn[ 1 ], 0UL, 20UL, ctx );
+  quic_client_ack_range( ctx, &ack_conn[ 1 ], 0UL, 20UL );
   FD_TEST( rv->slot==100UL );
 
-  quic_client_ack_range( &ack_conn[ 0 ], 8UL, 11UL, ctx );
+  quic_client_ack_range( ctx, &ack_conn[ 0 ], 8UL, 11UL );
   FD_TEST( rv->slot==100UL );
 
-  quic_client_ack_range( &ack_conn[ 0 ], 7UL, 7UL, ctx );
+  quic_client_ack_range( ctx, &ack_conn[ 0 ], 7UL, 7UL );
   FD_TEST( rv->slot==ULONG_MAX );
 
-  quic_client_ack_range( &ack_conn[ 0 ], 0UL, 20UL, ctx );
+  quic_client_ack_range( ctx, &ack_conn[ 0 ], 0UL, 20UL );
   FD_TEST( rv->slot==ULONG_MAX );
 
   /* Every send is matched, the first as well as the last of a full
@@ -144,7 +170,7 @@ test_quic_client_ack_range( void ) {
     rv->tx_cnt = REWARD_VOTE_TX_MAX;
     for( ulong j=0UL; j<REWARD_VOTE_TX_MAX; j++ ) rv->pkt_num[ j ] = 100UL+j;
     ulong acked = k ? 100UL+REWARD_VOTE_TX_MAX-1UL : 100UL;
-    quic_client_ack_range( &ack_conn[ 0 ], acked, acked, ctx );
+    quic_client_ack_range( ctx, &ack_conn[ 0 ], acked, acked );
     FD_TEST( rv->slot==ULONG_MAX );
   }
 
@@ -152,14 +178,14 @@ test_quic_client_ack_range( void ) {
 
   rv->slot   = 100UL+REWARD_VOTE_MAX;
   rv->tx_cnt = 0UL;
-  quic_client_ack_range( &ack_conn[ 0 ], 0UL, 20UL, ctx );
+  quic_client_ack_range( ctx, &ack_conn[ 0 ], 0UL, 20UL );
   FD_TEST( rv->slot==100UL+REWARD_VOTE_MAX );
 
   /* An entry whose conn was cleared on reconnect is ignored. */
 
   rv->tx_cnt = 1UL;
   rv->conn   = NULL;
-  quic_client_ack_range( &ack_conn[ 0 ], 0UL, 20UL, ctx );
+  quic_client_ack_range( ctx, &ack_conn[ 0 ], 0UL, 20UL );
   FD_TEST( rv->slot==100UL+REWARD_VOTE_MAX );
 }
 
@@ -539,60 +565,98 @@ test_auth_vtr_keyswitch_clear( void ) {
   fd_votor_loop_delete( fd_votor_loop_leave( ctx.votor ) );
 }
 
-static fd_quic_limits_t const test_quic_limits = {
-  .conn_cnt                    = 3UL,
-  .handshake_cnt               = 3UL,
-  .conn_id_cnt                 = FD_QUIC_MIN_CONN_ID_CNT,
-  .inflight_frame_cnt          = 16UL,
-  .min_inflight_frame_cnt_conn = 4UL,
+static votor_quic_limits_t const test_slow_limits = {
+  .conn_cnt                    = 4U,
+  .handshake_cnt               = 4U,
+  .max_hs_per_ip               = 4U,
+  .max_hs_per_slash24          = 32U,
+  .inflight_page_cnt           = 16U,
+  .max_inflight_pages_per_conn = 4U,
+  .rx_hs_ring_cnt              = 32UL,
+  .rx_init_ring_cnt            = 32UL,
 };
 
-static uchar quic_client_scratch[ 8UL<<20 ] __attribute__((aligned(FD_QUIC_ALIGN)));
-static uchar quic_server_scratch[ 8UL<<20 ] __attribute__((aligned(FD_QUIC_ALIGN)));
+static uchar quic_client_scratch[ 8UL<<20 ] __attribute__((aligned(4096)));
+static uchar quic_server_scratch[ 8UL<<20 ] __attribute__((aligned(4096)));
 
-static int
-drop_aio_send( void *                    ctx,
-               fd_aio_pkt_info_t const * batch,
-               ulong                     batch_cnt,
-               ulong *                   opt_batch_idx,
-               int                       flush ) {
-  (void)ctx; (void)batch; (void)batch_cnt; (void)opt_batch_idx; (void)flush;
-  return FD_AIO_SUCCESS;
+static votor_quic_ep_t *
+test_slow_with_limits( uchar *                     mem,
+                       ulong                       mem_sz,
+                       votor_quic_limits_t const * limits,
+                       int                         is_server,
+                       fd_votor_tile_t *           ctx,
+                       int                         tx_discard ) {
+  FD_TEST( votor_quic_ep_footprint( limits, is_server )<=mem_sz );
+  uchar pub[ 32 ];
+  if( ctx ) memcpy( pub, ctx->id_key.uc, sizeof(fd_pubkey_t) );
+  else      memset( pub, 1, sizeof(fd_pubkey_t) );
+  uchar seed[ 32 ] = { 1, 2, 3, 4 };
+  fd_tls_sign_t signer = { .ctx = ctx, .sign_fn = quic_sign };
+  long now = ctx ? fd_clock_tile_now( ctx->clock ) : 1000L;
+  votor_quic_ep_t * ep = votor_quic_ep_init(
+      mem, limits, is_server, 0 /* retry_enabled */,
+      signer, pub, seed, tx_discard, now );
+  FD_TEST( ep );
+  return ep;
 }
 
-static fd_quic_t *
-test_quic( uchar *           mem,
+static votor_quic_ep_t *
+test_slow( uchar *           mem,
            ulong             mem_sz,
-           int               role,
-           fd_votor_tile_t * ctx,
-           fd_aio_t const *  aio ) {
-  FD_TEST( fd_quic_footprint( &test_quic_limits )<=mem_sz );
-  fd_quic_t * quic = fd_quic_join( fd_quic_new( mem, &test_quic_limits ) );
-  FD_TEST( quic );
-  fd_quic_set_aio_net_tx( quic, aio );
-  quic->config.role         = role;
-  quic->config.idle_timeout = 5L*1000L*1000L*1000L;
-  quic->config.ack_delay    = 2L*1000L*1000L;
-  quic->config.sign         = quic_sign;
-  quic->config.sign_ctx     = ctx;
-  memcpy( quic->config.identity_public_key, ctx->id_key.uc, sizeof(fd_pubkey_t) );
-  FD_TEST( fd_quic_init( quic ) );
-  return quic;
+           int               is_server,
+           fd_votor_tile_t * ctx ) {
+  return test_slow_with_limits( mem, mem_sz, &test_slow_limits, is_server, ctx, 1 );
+}
+
+/* Fabricates a connection slot directly inside ep->conn_pool
+   for unit tests that inspect admission / keyswitch / datagram RX
+   without running a full wire handshake. */
+
+static fd_slow_conn_t *
+test_slow_conn_create( votor_quic_ep_t * ep,
+                       ulong             our_cid_unused,
+                       uint              peer_ip4,
+                       ushort            peer_port,
+                       uint              self_ip4,
+                       ushort            self_port,
+                       uchar             state,
+                       long              now ) {
+  (void)our_cid_unused;
+  FD_TEST( ep->conn_free_head!=FD_SLOW_IDX_NULL );
+  uint idx = ep->conn_free_head;
+  fd_slow_conn_t * conn = &ep->conn_pool[ idx ];
+  ep->conn_free_head = conn->free_next;
+  ep->conn_free_cnt--;
+  ulong our_cid = 0UL;
+  FD_TEST( fd_slow_cid_map_alloc( &ep->cid_map, ep->rng, idx, &our_cid ) == 0 );
+  fd_slow_conn_init( conn, idx, our_cid, peer_ip4, peer_port, self_ip4, self_port,
+                     (int)ep->is_server,
+                     0UL, 0UL, 0UL,
+                     ep->max_dgram_frame_sz,
+                     ep->idle_timeout_ns,
+                     now );
+  conn->in_cid_map = 1U;
+  fd_memset( &ep->meta_pool[ idx ], 0, sizeof(votor_conn_meta_t) );
+  votor_rx_rl_init( &ep->meta_pool[ idx ].dgram_rl, VOTOR_RX_DGRAM_RL_BURST, now );
+  votor_rx_rl_init( &ep->meta_pool[ idx ].pkt_rl,   VOTOR_RX_PKT_RL_BURST,   now );
+  conn->peer_cid.len = (uchar)FD_SLOW_CID_SZ;
+  FD_STORE( ulong, conn->peer_cid.buf, our_cid );
+  conn->state = (uchar)(state & 0x7U);
+  ep->metrics.conn_created_cnt++;
+  return conn;
 }
 
 static void
 test_net_rx_proto( void ) {
   static fd_votor_tile_t ctx;
-  static fd_aio_t        aio_mem[1];
+  memset( &ctx, 0, sizeof(ctx) );
   ctx.id_key.uc[ 0 ] = 1;
   ctx.in_kind[ 0 ] = IN_KIND_NET;
   ctx.curr_epoch_info = &epoch_info_mem;
   fd_clock_tile_init( ctx.clock );
 
-  fd_aio_t * aio = fd_aio_join( fd_aio_new( aio_mem, NULL, drop_aio_send ) );
-  FD_TEST( aio );
-  ctx.quic_client = test_quic( quic_client_scratch, sizeof(quic_client_scratch), FD_QUIC_ROLE_CLIENT, &ctx, aio );
-  ctx.quic_server = test_quic( quic_server_scratch, sizeof(quic_server_scratch), FD_QUIC_ROLE_SERVER, &ctx, aio );
+  ctx.quic_client = test_slow( quic_client_scratch, sizeof(quic_client_scratch), 0, &ctx );
+  ctx.quic_server = test_slow( quic_server_scratch, sizeof(quic_server_scratch), 1, &ctx );
 
   ulong client_sig = fd_disco_netmux_sig( 0U, (ushort)0, 0U, DST_PROTO_VOTOR_CLIENT, FD_NETMUX_SIG_MIN_HDR_SZ );
   ulong server_sig = fd_disco_netmux_sig( 0U, (ushort)0, 0U, DST_PROTO_VOTOR_SERVER, FD_NETMUX_SIG_MIN_HDR_SZ );
@@ -601,18 +665,34 @@ test_net_rx_proto( void ) {
   FD_TEST( !before_frag( &ctx, 0UL, 0UL, server_sig ) );
   FD_TEST(  before_frag( &ctx, 0UL, 0UL, other_sig  ) );
 
-  /* The signature selects the QUIC instance without consulting UDP ports. */
+  /* Frames below the 71B Ethernet floor (42B hdr + 29B QUIC min) drop
+     early in after_frag before touching IPv4/UDP/qos. */
   fd_ip4_udp_hdrs_t * hdr = fd_type_pun( ctx.net_buf );
-  fd_ip4_udp_hdr_init( hdr, 0UL, FD_IP4_ADDR( 127, 0, 0, 1 ), (ushort)9000 );
+  fd_ip4_udp_hdr_init( hdr, FD_SLOW_QOS_1RTT_MIN_SZ - 1UL, FD_IP4_ADDR( 127, 0, 0, 1 ), (ushort)9000 );
   hdr->ip4->daddr     = FD_IP4_ADDR( 127, 0, 0, 2 );
   hdr->udp->net_dport = fd_ushort_bswap( (ushort)9001 );
-  after_frag( &ctx, 0UL, 0UL, client_sig, sizeof(fd_ip4_udp_hdrs_t), 0UL, 0UL, NULL );
-  FD_TEST( ctx.quic_client->metrics.net_rx_pkt_cnt==1UL );
-  FD_TEST( ctx.quic_server->metrics.net_rx_pkt_cnt==0UL );
-  after_frag( &ctx, 0UL, 0UL, server_sig, sizeof(fd_ip4_udp_hdrs_t), 0UL, 0UL, NULL );
-  FD_TEST( ctx.quic_client->metrics.net_rx_pkt_cnt==1UL );
-  FD_TEST( ctx.quic_server->metrics.net_rx_pkt_cnt==1UL );
+  memset( ctx.net_buf + sizeof(fd_ip4_udp_hdrs_t), 0, FD_SLOW_QOS_1RTT_MIN_SZ );
+  after_frag( &ctx, 0UL, 0UL, client_sig, sizeof(fd_ip4_udp_hdrs_t) + FD_SLOW_QOS_1RTT_MIN_SZ - 1UL, 0UL, 0UL, NULL );
+  FD_TEST( ctx.metrics.client_net_hdr_err_cnt == 1UL );
+  FD_TEST( ctx.quic_client->qos->metrics.filter_drop_cnt == 0UL );
 
+  /* The signature selects the QUIC instance without consulting UDP ports. */
+  fd_ip4_udp_hdr_init( hdr, FD_SLOW_QOS_1RTT_MIN_SZ, FD_IP4_ADDR( 127, 0, 0, 1 ), (ushort)9000 );
+  hdr->ip4->daddr     = FD_IP4_ADDR( 127, 0, 0, 2 );
+  hdr->udp->net_dport = fd_ushort_bswap( (ushort)9001 );
+  after_frag( &ctx, 0UL, 1UL, client_sig, sizeof(fd_ip4_udp_hdrs_t) + FD_SLOW_QOS_1RTT_MIN_SZ, 0UL, 0UL, NULL );
+  FD_TEST( ctx.metrics.client_net_rx_pkt_cnt == 2UL );
+  FD_TEST( ctx.quic_client->qos->metrics.filter_drop_cnt == 1UL );
+  FD_TEST( ctx.metrics.server_net_rx_pkt_cnt == 0UL );
+  FD_TEST( ctx.quic_server->qos->metrics.filter_drop_cnt == 0UL );
+  after_frag( &ctx, 0UL, 2UL, server_sig, sizeof(fd_ip4_udp_hdrs_t) + FD_SLOW_QOS_1RTT_MIN_SZ, 0UL, 0UL, NULL );
+  FD_TEST( ctx.metrics.client_net_rx_pkt_cnt == 2UL );
+  FD_TEST( ctx.quic_client->qos->metrics.filter_drop_cnt == 1UL );
+  FD_TEST( ctx.metrics.server_net_rx_pkt_cnt == 1UL );
+  FD_TEST( ctx.quic_server->qos->metrics.filter_drop_cnt == 1UL );
+
+  votor_quic_ep_fini( &ctx, ctx.quic_client );
+  votor_quic_ep_fini( &ctx, ctx.quic_server );
   FD_LOG_NOTICE(( "pass, test_net_rx_proto" ));
 }
 
@@ -872,11 +952,10 @@ test_votor_wfs_done_before_epoch( void ) {
 static void
 test_votor_wfs_keyswitch_during_wait( void ) {
   static fd_votor_tile_t ctx;
-  static uchar           peers_mem        [ 1UL<<20 ] __attribute__((aligned(128)));
+  static uchar           peers_mem        [ 1UL<<21 ] __attribute__((aligned(128)));
   static uchar           contact_infos_mem[ 1UL<<22 ] __attribute__((aligned(128)));
   static uchar           mleaders_mem[ FD_MULTI_EPOCH_LEADERS_FOOTPRINT ] __attribute__((aligned(FD_MULTI_EPOCH_LEADERS_ALIGN)));
   static fd_keyswitch_t  av_keyswitch_mem[1];
-  static fd_aio_t        aio_mem[1];
   static auth_vtr_t      auth_vtr_mem[ 1UL<<AUTH_VTR_LG_SLOT_CNT ];
 
   /* A boot slot that is the last of its window, which is what makes
@@ -895,10 +974,8 @@ test_votor_wfs_keyswitch_during_wait( void ) {
   ctx.contact_infos = contact_infos_join( contact_infos_new( contact_infos_mem, CONTACT_INFOS_LG_SLOT_CNT, 42UL ) );
   FD_TEST( ctx.mleaders && ctx.peers && ctx.contact_infos );
 
-  fd_aio_t * aio = fd_aio_join( fd_aio_new( aio_mem, NULL, drop_aio_send ) );
-  FD_TEST( aio );
-  ctx.quic_client = test_quic( quic_client_scratch, sizeof(quic_client_scratch), FD_QUIC_ROLE_CLIENT, &ctx, aio );
-  ctx.quic_server = test_quic( quic_server_scratch, sizeof(quic_server_scratch), FD_QUIC_ROLE_SERVER, &ctx, aio );
+  ctx.quic_client = test_slow( quic_client_scratch, sizeof(quic_client_scratch), 0, &ctx );
+  ctx.quic_server = test_slow( quic_server_scratch, sizeof(quic_server_scratch), 1, &ctx );
 
   ctx.auth_vtr_keyswitch = fd_keyswitch_join( fd_keyswitch_new( av_keyswitch_mem, FD_KEYSWITCH_STATE_UNLOCKED ) );
   ctx.id_keyswitch       = fd_keyswitch_join( fd_keyswitch_new( id_keyswitch_mem, FD_KEYSWITCH_STATE_LOCKED   ) );
@@ -943,9 +1020,8 @@ static uchar reward_mcache_mem[ FD_MCACHE_FOOTPRINT( 128UL, 0UL ) ] __attribute_
 static void
 test_votor_wfs_parent_ready_survives_wait( void ) {
   static fd_votor_tile_t ctx;
-  static uchar           peers_mem        [ 1UL<<20 ] __attribute__((aligned(128)));
+  static uchar           peers_mem        [ 1UL<<21 ] __attribute__((aligned(128)));
   static uchar           contact_infos_mem[ 1UL<<22 ] __attribute__((aligned(128)));
-  static fd_aio_t        aio_mem[1];
   static uchar           reconn_mem[ 1UL<<19 ] __attribute__((aligned(128)));
   static uchar           mleaders_mem2[ FD_MULTI_EPOCH_LEADERS_FOOTPRINT ] __attribute__((aligned(FD_MULTI_EPOCH_LEADERS_ALIGN)));
 
@@ -960,10 +1036,8 @@ test_votor_wfs_parent_ready_survives_wait( void ) {
   ctx.reconn_prq    = reconn_prq_join   ( reconn_prq_new   ( reconn_mem, RECONN_MAX ) );
   FD_TEST( ctx.peers && ctx.contact_infos && ctx.reconn_prq );
 
-  fd_aio_t * aio = fd_aio_join( fd_aio_new( aio_mem, NULL, drop_aio_send ) );
-  FD_TEST( aio );
-  ctx.quic_client = test_quic( quic_client_scratch, sizeof(quic_client_scratch), FD_QUIC_ROLE_CLIENT, &ctx, aio );
-  ctx.quic_server = test_quic( quic_server_scratch, sizeof(quic_server_scratch), FD_QUIC_ROLE_SERVER, &ctx, aio );
+  ctx.quic_client = test_slow( quic_client_scratch, sizeof(quic_client_scratch), 0, &ctx );
+  ctx.quic_server = test_slow( quic_server_scratch, sizeof(quic_server_scratch), 1, &ctx );
 
   votor_wfs_test_slot_completed( &ctx, boot_slot );
   votor_wfs_test_ipecho( &ctx );
@@ -1009,11 +1083,10 @@ test_votor_wfs_parent_ready_survives_wait( void ) {
 static void
 test_votor_wfs_standstill_from_resume( int ipecho_first ) {
   static fd_votor_tile_t ctx;
-  static uchar           peers_mem        [ 1UL<<20 ] __attribute__((aligned(128)));
+  static uchar           peers_mem        [ 1UL<<21 ] __attribute__((aligned(128)));
   static uchar           contact_infos_mem[ 1UL<<22 ] __attribute__((aligned(128)));
   static uchar           reconn_mem[ 1UL<<19 ] __attribute__((aligned(128)));
   static uchar           mleaders_mem[ FD_MULTI_EPOCH_LEADERS_FOOTPRINT ] __attribute__((aligned(FD_MULTI_EPOCH_LEADERS_ALIGN)));
-  static fd_aio_t        aio_mem[1];
 
   votor_wfs_test_ctx_new( &ctx, VOTOR_WFS_TEST_BOOT_SLOT );
 
@@ -1031,10 +1104,8 @@ test_votor_wfs_standstill_from_resume( int ipecho_first ) {
   self->next_rank = 0;
   self->tx_conn   = NULL;
 
-  fd_aio_t * aio = fd_aio_join( fd_aio_new( aio_mem, NULL, drop_aio_send ) );
-  FD_TEST( aio );
-  ctx.quic_client = test_quic( quic_client_scratch, sizeof(quic_client_scratch), FD_QUIC_ROLE_CLIENT, &ctx, aio );
-  ctx.quic_server = test_quic( quic_server_scratch, sizeof(quic_server_scratch), FD_QUIC_ROLE_SERVER, &ctx, aio );
+  ctx.quic_client = test_slow( quic_client_scratch, sizeof(quic_client_scratch), 0, &ctx );
+  ctx.quic_server = test_slow( quic_server_scratch, sizeof(quic_server_scratch), 1, &ctx );
 
   long boot = fd_clock_tile_now( ctx.clock );
   votor_wfs_test_slot_completed( &ctx, VOTOR_WFS_TEST_BOOT_SLOT );
@@ -1078,11 +1149,10 @@ static void
 test_id_keyswitch( void ) {
   static fd_votor_tile_t ctx;
   static auth_vtr_t      auth_vtr_mem     [ 1UL<<AUTH_VTR_LG_SLOT_CNT      ];
-  static uchar           peers_mem        [ 1UL<<20 ] __attribute__((aligned(128)));
+  static uchar           peers_mem        [ 1UL<<21 ] __attribute__((aligned(128)));
   static uchar           contact_infos_mem[ 1UL<<22 ] __attribute__((aligned(128)));
   static uchar           mleaders_mem[ FD_MULTI_EPOCH_LEADERS_FOOTPRINT ] __attribute__((aligned(FD_MULTI_EPOCH_LEADERS_ALIGN)));
   static fd_keyswitch_t  av_keyswitch_mem[1];
-  static fd_aio_t        aio_mem[1];
 
   /* We switch from rank 0 to rank 1, and peer with rank 2. */
 
@@ -1135,10 +1205,8 @@ test_id_keyswitch( void ) {
   fd_multi_epoch_leaders_stake_msg_init( ctx.mleaders, stake_msg );
   fd_multi_epoch_leaders_stake_msg_fini( ctx.mleaders );
   ctx.highest_parent_ready_slot = 4UL;
-  fd_aio_t * aio = fd_aio_join( fd_aio_new( aio_mem, NULL, drop_aio_send ) );
-  FD_TEST( aio );
-  ctx.quic_client = test_quic( quic_client_scratch, sizeof(quic_client_scratch), FD_QUIC_ROLE_CLIENT, &ctx, aio );
-  ctx.quic_server = test_quic( quic_server_scratch, sizeof(quic_server_scratch), FD_QUIC_ROLE_SERVER, &ctx, aio );
+  ctx.quic_client = test_slow( quic_client_scratch, sizeof(quic_client_scratch), 0, &ctx );
+  ctx.quic_server = test_slow( quic_server_scratch, sizeof(quic_server_scratch), 1, &ctx );
   ctx.src_ip_addr             = FD_IP4_ADDR( 127, 0, 0, 1 );
   ctx.client_udp_port = (ushort)9000;
 
@@ -1166,7 +1234,7 @@ test_id_keyswitch( void ) {
     contact_info_t const * ci = contact_infos_query( ctx.contact_infos, peer->id_key, NULL );
     if( FD_LIKELY( ci ) ) quic_client_connect( &ctx, peer, ci, fd_clock_tile_now( ctx.clock ) );
   }
-  fd_quic_conn_t * old_conn = peer->tx_conn;
+  fd_slow_conn_t * old_conn = peer->tx_conn;
   FD_TEST( old_conn );
   ctx.reward_votes[ 1UL ].slot = 1UL;
 
@@ -1175,19 +1243,10 @@ test_id_keyswitch( void ) {
      state are not rx_conns until they go active, and would complete as
      the old identity. */
 
-  fd_quic_get_state( ctx.quic_server )->now = fd_clock_tile_now( ctx.clock );
-  ulong             rx_conn_id  = 1UL;
-  ulong             hs_conn_id  = 2UL;
-  ulong             hc_conn_id  = 3UL;
-  fd_quic_conn_id_t rx_peer_cid = fd_quic_conn_id_new( &rx_conn_id, 8UL );
-  fd_quic_conn_id_t hs_peer_cid = fd_quic_conn_id_new( &hs_conn_id, 8UL );
-  fd_quic_conn_id_t hc_peer_cid = fd_quic_conn_id_new( &hc_conn_id, 8UL );
-  fd_quic_conn_t *  rx_conn     = fd_quic_conn_create( ctx.quic_server, rx_conn_id, &rx_peer_cid, ci->ip4, (ushort)9002, ctx.src_ip_addr, (ushort)9001, 1 );
-  fd_quic_conn_t *  hs_conn     = fd_quic_conn_create( ctx.quic_server, hs_conn_id, &hs_peer_cid, ci->ip4, (ushort)9003, ctx.src_ip_addr, (ushort)9001, 1 );
-  fd_quic_conn_t *  hc_conn     = fd_quic_conn_create( ctx.quic_server, hc_conn_id, &hc_peer_cid, ci->ip4, (ushort)9004, ctx.src_ip_addr, (ushort)9001, 1 );
-  FD_TEST( rx_conn && hs_conn && hc_conn );
-  rx_conn->state = FD_QUIC_CONN_STATE_ACTIVE;
-  hc_conn->state = FD_QUIC_CONN_STATE_HANDSHAKE_COMPLETE;
+  long ks_init_now = fd_clock_tile_now( ctx.clock );
+  fd_slow_conn_t * rx_conn = test_slow_conn_create( ctx.quic_server, 1UL, ci->ip4, (ushort)9002, ctx.src_ip_addr, (ushort)9001, FD_SLOW_CONN_STATE_ACTIVE,      ks_init_now );
+  fd_slow_conn_t * hs_conn = test_slow_conn_create( ctx.quic_server, 2UL, ci->ip4, (ushort)9003, ctx.src_ip_addr, (ushort)9001, FD_SLOW_CONN_STATE_HANDSHAKING, ks_init_now );
+  FD_TEST( rx_conn && hs_conn );
   peer->rx_conn[ 0 ] = rx_conn;
 
   ctx.in_kind[ 0 ] = IN_KIND_NET;
@@ -1250,7 +1309,9 @@ test_id_keyswitch( void ) {
   during_housekeeping( &ctx );
   FD_TEST( ctx.id_keyswitch->state==FD_KEYSWITCH_STATE_SWITCH_PENDING );
   FD_TEST( fd_pubkey_eq( &ctx.id_key, &old_id ) && peer->tx_conn==old_conn );
-  FD_TEST( before_frag( &ctx, 0UL, 0UL, net_sig ) );
+  /* before_frag keeps IN_KIND_NET open during keyswitch so 1-RTT votes/certs
+     on surviving conns are preserved; after_frag drops Long Headers only. */
+  FD_TEST( !before_frag( &ctx, 0UL, 0UL, net_sig ) );
 
   /* Halted, the tile signs nothing more, so block 2's vote carries the
      identity signature the send path drops, and the queued vote goes
@@ -1309,12 +1370,16 @@ test_id_keyswitch( void ) {
   FD_TEST( ctx.vote_history_slot==4UL );
   FD_TEST( ctx.failover_epoch==7UL );
   FD_TEST( ctx.next_leader_slot==8UL );
-  FD_TEST( !memcmp( ctx.quic_client->config.identity_public_key, new_id.uc, sizeof(fd_pubkey_t) ) );
-  FD_TEST( !memcmp( ctx.quic_server->config.identity_public_key, new_id.uc, sizeof(fd_pubkey_t) ) );
+  FD_TEST( !memcmp( ctx.quic_client->identity_pubkey, new_id.uc, sizeof(fd_pubkey_t) ) );
+  FD_TEST( !memcmp( ctx.quic_server->identity_pubkey, new_id.uc, sizeof(fd_pubkey_t) ) );
+  FD_TEST( !memcmp( ctx.quic_client->tls->tls.cert_public_key, new_id.uc, sizeof(fd_pubkey_t) ) );
+  FD_TEST( !memcmp( ctx.quic_server->tls->tls.cert_public_key, new_id.uc, sizeof(fd_pubkey_t) ) );
   FD_TEST( !peer->tx_conn && peer->rx_conn[ 0 ]==rx_conn && ctx.reward_votes[ 1UL ].slot==ULONG_MAX );
-  FD_TEST( rx_conn->state==FD_QUIC_CONN_STATE_ACTIVE );
-  FD_TEST( hs_conn->state==FD_QUIC_CONN_STATE_CLOSE_PENDING && hc_conn->state==FD_QUIC_CONN_STATE_CLOSE_PENDING );
-  FD_TEST( before_frag( &ctx, 0UL, 0UL, net_sig ) );
+  FD_TEST( rx_conn->state==FD_SLOW_CONN_STATE_ACTIVE );
+  FD_TEST( hs_conn->state==FD_SLOW_CONN_STATE_CLOSING );
+  /* 1-RTT packets remain admitted by before_frag during keyswitch;
+     Long Header packets are filtered in after_frag. */
+  FD_TEST( !before_frag( &ctx, 0UL, 0UL, net_sig ) );
 
   /* The old identity's file was written once, at the switch, and saved
      as its .bak.  The new identity has the spare, untouched, as its staging
@@ -1361,7 +1426,7 @@ test_id_keyswitch( void ) {
   FD_TEST( paths_idx_of( &ctx, bls_keys[1] )==ULONG_MAX && paths_idx_of( &ctx, bls_keys[0] )==(ulong)LONG_MAX );
   FD_TEST( slot_state_query( ctx.pool, 1UL )->own_rank==1UL );
   FD_TEST( peer->tx_conn && peer->tx_conn!=old_conn );
-  FD_TEST( fd_pubkey_eq( fd_quic_conn_get_context( peer->tx_conn ), &peer_id ) );
+  FD_TEST( fd_pubkey_eq( peer->tx_conn->app_ctx, &peer_id ) );
 
   /* Votes now carry the new identity's rank and key.  Block 2 arrived
      while votor was halted, so its vote is never sent. */
@@ -1526,10 +1591,28 @@ test_sign_bls_request( void ) {
   }
 }
 
-static uchar          peers_mem        [ 1UL<<20 ] __attribute__((aligned(128)));
+static uchar          peers_mem        [ 1UL<<21 ] __attribute__((aligned(128)));
+static uchar          peer_ips_mem     [ 1UL<<18 ] __attribute__((aligned(128)));
 static uchar          contact_infos_mem[ 1UL<<22 ] __attribute__((aligned(128)));
 static uchar          reconn_prq_mem   [ 1UL<<19 ] __attribute__((aligned(128)));
-static uchar          quic_mem         [ 1UL<<24 ] __attribute__((aligned(FD_QUIC_ALIGN)));
+static uchar          quic_mem         [ 1UL<<24 ] __attribute__((aligned(4096)));
+
+static void
+test_peer_reset( peer_t * peer,
+                 ushort   curr_rank,
+                 ushort   next_rank ) {
+  peer->prev_rank      = USHORT_MAX;
+  peer->curr_rank      = curr_rank;
+  peer->next_rank      = next_rank;
+  peer->allowed_ip4    = 0U;
+  peer->tx_conn        = NULL;
+  memset( peer->rx_conn, 0, sizeof(peer->rx_conn) );
+  peer->rl_init        = 0;
+  peer->ban_ts         = 0L;
+  peer->conn_ts        = 0L;
+  peer->conn_backoff   = 0L;
+  peer->reconn_pending = 0;
+}
 
 static peer_t *
 test_peer( fd_votor_tile_t * ctx,
@@ -1537,15 +1620,7 @@ test_peer( fd_votor_tile_t * ctx,
            ushort            curr_rank ) {
   fd_pubkey_t id_key = {0}; id_key.uc[ 0 ] = id;
   peer_t * peer = peers_insert( ctx->peers, id_key );
-  peer->prev_rank      = USHORT_MAX;
-  peer->curr_rank      = curr_rank;
-  peer->next_rank      = USHORT_MAX;
-  peer->tx_conn        = NULL;
-  memset( peer->rx_conn, 0, sizeof(peer->rx_conn) );
-  peer->ban_ts         = 0L;
-  peer->conn_ts        = 0L;
-  peer->conn_backoff   = 0L;
-  peer->reconn_pending = 0;
+  test_peer_reset( peer, curr_rank, USHORT_MAX );
   return peer;
 }
 
@@ -1560,53 +1635,47 @@ test_ci( fd_votor_tile_t * ctx,
   return ci;
 }
 
-static int
-test_aio_drop( void *                    ctx,
-               fd_aio_pkt_info_t const * batch,
-               ulong                     batch_cnt,
-               ulong *                   opt_batch_idx,
-               int                       flush ) {
-  (void)ctx; (void)batch; (void)batch_cnt; (void)opt_batch_idx; (void)flush;
-  return FD_AIO_SUCCESS;
-}
-
 /* test_ctx_new sets up the peer, contact info and reconnect state of ctx,
-   with us (id 1) ranked, and a client quic with conn_cnt conns. */
+   with us (id 1) ranked, and a client slow with conn_cnt conns. */
 
 static void
 test_ctx_new( fd_votor_tile_t * ctx,
               ulong             conn_cnt ) {
-  static fd_aio_t aio;
+  memset( ctx, 0, sizeof(fd_votor_tile_t) );
   ctx->peers         = peers_join( peers_new( peers_mem, PEERS_LG_SLOT_CNT, 42UL ) );
+  FD_TEST( peer_ips_footprint( PEER_IPS_LG_SLOT_CNT )<=sizeof(peer_ips_mem) );
+  ctx->peer_ips      = peer_ips_join( peer_ips_new( peer_ips_mem, PEER_IPS_LG_SLOT_CNT, 42UL ) );
   ctx->contact_infos = contact_infos_join( contact_infos_new( contact_infos_mem, CONTACT_INFOS_LG_SLOT_CNT, 42UL ) );
   FD_TEST( reconn_prq_footprint( RECONN_MAX )<=sizeof(reconn_prq_mem) );
   ctx->reconn_prq    = reconn_prq_join( reconn_prq_new( reconn_prq_mem, RECONN_MAX ) );
   FD_TEST( fd_votor_pool_footprint( FD_VOTOR_SLOTS_PER_WINDOW+FD_VOTOR_REWARD_SLOT_DELTA, QUIC_DGRAM_BURST )<=sizeof(pool_scratch) );
   ctx->pool          = fd_votor_pool_join( fd_votor_pool_new( pool_scratch, FD_VOTOR_SLOTS_PER_WINDOW+FD_VOTOR_REWARD_SLOT_DELTA, QUIC_DGRAM_BURST, 42UL ) );
-  FD_TEST( ctx->peers && ctx->contact_infos && ctx->reconn_prq && ctx->pool );
+  FD_TEST( ctx->peers && ctx->peer_ips && ctx->contact_infos && ctx->reconn_prq && ctx->pool );
   fd_votor_pool_from_genesis( ctx->pool, &(fd_block_id_t){ .slot = 0UL } );
   fd_clock_tile_init( ctx->clock );
   memset( &ctx->id_key, 0, sizeof(fd_pubkey_t) ); ctx->id_key.uc[ 0 ] = 1;
   test_peer( ctx, 1, 0 );
 
-  fd_quic_limits_t limits = { .conn_cnt=conn_cnt, .handshake_cnt=conn_cnt, .conn_id_cnt=FD_QUIC_MIN_CONN_ID_CNT, .inflight_frame_cnt=16UL, .min_inflight_frame_cnt_conn=4UL };
-  FD_TEST( fd_quic_footprint( &limits )<=sizeof(quic_mem) );
-  ctx->quic_client = fd_quic_join( fd_quic_new( quic_mem, &limits ) );
-  FD_TEST( ctx->quic_client );
-  ctx->quic_client->config.role         = FD_QUIC_ROLE_CLIENT;
-  ctx->quic_client->config.idle_timeout = 5L*1000L*1000L*1000L;
-  ctx->quic_client->config.ack_delay    = 2L*1000L*1000L;
-  memcpy( ctx->quic_client->config.identity_public_key, ctx->id_key.uc, 32UL );
-  fd_quic_set_aio_net_tx( ctx->quic_client, fd_aio_join( fd_aio_new( &aio, NULL, test_aio_drop ) ) );
-  FD_TEST( fd_quic_init( ctx->quic_client ) );
+  votor_quic_limits_t limits = {
+    .conn_cnt                    = (uint)conn_cnt,
+    .handshake_cnt               = (uint)conn_cnt,
+    .max_hs_per_ip               = 4U,
+    .max_hs_per_slash24          = 32U,
+    .inflight_page_cnt           = 16U,
+    .max_inflight_pages_per_conn = 4U,
+    .rx_hs_ring_cnt              = 32UL,
+    .rx_init_ring_cnt            = 32UL,
+  };
+  ctx->quic_client = test_slow_with_limits( quic_mem, sizeof(quic_mem), &limits, 0, ctx, 1 );
 }
 
 static void
 test_ctx_delete( fd_votor_tile_t * ctx ) {
-  fd_quic_delete( fd_quic_leave( fd_quic_fini( ctx->quic_client ) ) );
+  votor_quic_ep_fini( ctx, ctx->quic_client );
   fd_votor_pool_delete( fd_votor_pool_leave( ctx->pool ) );
   reconn_prq_delete( reconn_prq_leave( ctx->reconn_prq ) );
   contact_infos_delete( contact_infos_leave( ctx->contact_infos ) );
+  peer_ips_delete( peer_ips_leave( ctx->peer_ips ) );
   peers_delete( peers_leave( ctx->peers ) );
 }
 
@@ -1614,7 +1683,7 @@ test_ctx_delete( fd_votor_tile_t * ctx ) {
 
 static void
 test_drop_conn( peer_t * peer ) {
-  fd_quic_conn_set_context( peer->tx_conn, NULL );
+  peer->tx_conn->app_ctx = NULL;
   peer->tx_conn = NULL;
 }
 
@@ -1669,72 +1738,79 @@ test_connect_peer( void ) {
 
   /* The handshake fails at a server certificate that is not the peer's,
      before we authenticate to it. */
-  fd_tls_estate_cli_t const * hs = &other->tx_conn->tls_hs->hs.cli;
+  FD_TEST( other->tx_conn->hs_idx!=FD_SLOW_IDX_NULL );
+  fd_tls_estate_cli_t const * hs = &ctx.quic_client->hs_pool[ other->tx_conn->hs_idx ].tls.estate.cli;
   FD_TEST( hs->server_pubkey_pin && hs->server_pubkey_len==32UL && fd_memeq( hs->server_pubkey, other->id_key.uc, 32UL ) );
 
   /* An existing conn holds off a second connect. */
-  fd_quic_conn_t * conn = other->tx_conn;
+  fd_slow_conn_t * conn = other->tx_conn;
   quic_client_connect( &ctx, other, ci, now+1L ); FD_TEST( other->tx_conn==conn && other->conn_ts==now );
 
   test_ctx_delete( &ctx );
 }
 
-/* A new inbound conn from a peer takes a free slot.  With both taken it
-   is refused, and the incumbents, which may carry the peer's votes, stay
-   open.  A closed incumbent frees its slot. */
+/* A new inbound conn from an authenticated peer takes a free slot.
+   When both slots are taken, it replaces the same peer's oldest
+   rx_conn (smallest last_rx_ts) instead of rejecting with
+   TOO_MANY_CONNECTIONS.  A closed incumbent frees its slot. */
 
 static void
 test_server_conn_slots( void ) {
   static fd_votor_tile_t ctx;
-  static fd_aio_t        aio;
   test_ctx_new( &ctx, 4UL );
-  ctx.quic_server = test_quic( quic_server_scratch, sizeof(quic_server_scratch), FD_QUIC_ROLE_SERVER, &ctx, fd_aio_join( fd_aio_new( &aio, NULL, drop_aio_send ) ) );
-  fd_quic_get_state( ctx.quic_server )->now = fd_clock_tile_now( ctx.clock );
+  ctx.quic_server = test_slow( quic_server_scratch, sizeof(quic_server_scratch), 1, &ctx );
+  long now = fd_clock_tile_now( ctx.clock );
   peer_t * peer = test_peer( &ctx, 2, 0 );
 
-  static fd_quic_tls_hs_t hs;
-  memcpy( hs.hs.srv.client_pubkey, peer->id_key.uc, 32UL );
-  fd_quic_conn_t * conn[ 3 ];
-  for( ulong i=0UL; i<3UL; i++ ) {
-    ulong             conn_id  = i+1UL;
-    fd_quic_conn_id_t peer_cid = fd_quic_conn_id_new( &conn_id, 8UL );
-    conn[ i ] = fd_quic_conn_create( ctx.quic_server, conn_id, &peer_cid, FD_IP4_ADDR( 10, 0, 0, 2 ), (ushort)( 9000+i ), FD_IP4_ADDR( 127, 0, 0, 1 ), (ushort)8000, 1 );
+  fd_slow_conn_t * conn[ 4 ];
+  for( ulong i=0UL; i<4UL; i++ ) {
+    conn[ i ] = test_slow_conn_create( ctx.quic_server, i+1UL, FD_IP4_ADDR( 10, 0, 0, 2 ), (ushort)( 9000+i ), FD_IP4_ADDR( 127, 0, 0, 1 ), (ushort)8000, FD_SLOW_CONN_STATE_ACTIVE, now );
     FD_TEST( conn[ i ] );
-    conn[ i ]->state  = FD_QUIC_CONN_STATE_ACTIVE;
-    conn[ i ]->tls_hs = &hs;
   }
 
   /* Before epoch information arrives an unknown peer is kept.  Once
      admission is known, reject it with the protocol's close code. */
-  memset( hs.hs.srv.client_pubkey, 0xff, 32UL );
+  uchar unknown_pk[ 32 ]; memset( unknown_pk, 0xff, 32UL );
   ctx.curr_epoch_info = NULL;
-  quic_server_conn_new( conn[ 2 ], &ctx );
-  FD_TEST( conn[ 2 ]->state==FD_QUIC_CONN_STATE_ACTIVE && fd_quic_conn_get_context( conn[ 2 ] ) );
-  quic_server_conn_final( conn[ 2 ], &ctx );
+  quic_server_conn_hs_complete( &ctx, conn[ 2 ], unknown_pk, 1 );
+  FD_TEST( conn[ 2 ]->state==FD_SLOW_CONN_STATE_ACTIVE && conn[ 2 ]->app_ctx );
+  quic_server_conn_final( &ctx, conn[ 2 ] );
   ctx.curr_epoch_info = &epoch_info_mem;
-  quic_server_conn_new( conn[ 2 ], &ctx );
-  FD_TEST( conn[ 2 ]->state==FD_QUIC_CONN_STATE_CLOSE_PENDING && !fd_quic_conn_get_context( conn[ 2 ] ) );
-  FD_TEST( conn[ 2 ]->app_reason==QUIC_CLOSE_CODE_NOT_ADMITTED );
+  quic_server_conn_hs_complete( &ctx, conn[ 2 ], unknown_pk, 1 );
+  FD_TEST( conn[ 2 ]->state==FD_SLOW_CONN_STATE_CLOSING && !conn[ 2 ]->app_ctx );
+  FD_TEST( conn[ 2 ]->close_err_code==QUIC_CLOSE_CODE_NOT_ADMITTED && conn[ 2 ]->close_is_app );
   FD_TEST( !peer->rx_conn[ 0 ] && !peer->rx_conn[ 1 ] );
-  conn[ 2 ]->state = FD_QUIC_CONN_STATE_ACTIVE;
-  memcpy( hs.hs.srv.client_pubkey, peer->id_key.uc, 32UL );
+  conn[ 2 ]->state = FD_SLOW_CONN_STATE_ACTIVE;
 
-  quic_server_conn_new( conn[ 0 ], &ctx );
-  quic_server_conn_new( conn[ 1 ], &ctx );
+  /* Fill both slots: conn[0] is older than conn[1]. */
+  conn[ 0 ]->last_rx_ts = now;
+  conn[ 1 ]->last_rx_ts = now + 1000L;
+  conn[ 2 ]->last_rx_ts = now + 2000L;
+  quic_server_conn_hs_complete( &ctx, conn[ 0 ], peer->id_key.uc, 1 );
+  quic_server_conn_hs_complete( &ctx, conn[ 1 ], peer->id_key.uc, 1 );
   FD_TEST( peer->rx_conn[ 0 ]==conn[ 0 ] && peer->rx_conn[ 1 ]==conn[ 1 ] );
-  quic_server_conn_new( conn[ 2 ], &ctx );
-  FD_TEST( peer->rx_conn[ 0 ]==conn[ 0 ] && peer->rx_conn[ 1 ]==conn[ 1 ] );
-  FD_TEST( conn[ 0 ]->state==FD_QUIC_CONN_STATE_ACTIVE && conn[ 1 ]->state==FD_QUIC_CONN_STATE_ACTIVE );
-  FD_TEST( conn[ 2 ]->state==FD_QUIC_CONN_STATE_CLOSE_PENDING && !fd_quic_conn_get_context( conn[ 2 ] ) );
 
-  quic_server_conn_final( conn[ 0 ], &ctx );
-  FD_TEST( !peer->rx_conn[ 0 ] && peer->rx_conn[ 1 ]==conn[ 1 ] );
-  conn[ 2 ]->state = FD_QUIC_CONN_STATE_ACTIVE; /* the peer's retry */
-  quic_server_conn_new( conn[ 2 ], &ctx );
+  /* Third mTLS conn from same peer replaces oldest incumbent (conn[0]). */
+  quic_server_conn_hs_complete( &ctx, conn[ 2 ], peer->id_key.uc, 1 );
   FD_TEST( peer->rx_conn[ 0 ]==conn[ 2 ] && peer->rx_conn[ 1 ]==conn[ 1 ] );
+  FD_TEST( conn[ 0 ]->state==FD_SLOW_CONN_STATE_CLOSING && !conn[ 0 ]->app_ctx );
+  FD_TEST( conn[ 0 ]->close_err_code==QUIC_CLOSE_CODE_TOO_MANY_CONNECTIONS && conn[ 0 ]->close_is_app );
+  FD_TEST( conn[ 1 ]->state==FD_SLOW_CONN_STATE_ACTIVE && conn[ 2 ]->state==FD_SLOW_CONN_STATE_ACTIVE );
 
-  for( ulong i=0UL; i<3UL; i++ ) conn[ i ]->tls_hs = NULL;
-  fd_quic_delete( fd_quic_leave( fd_quic_fini( ctx.quic_server ) ) );
+  /* Fourth conn when slot 1 (conn[1]) is oldest replaces slot 1. */
+  conn[ 3 ]->last_rx_ts = now + 3000L;
+  quic_server_conn_hs_complete( &ctx, conn[ 3 ], peer->id_key.uc, 1 );
+  FD_TEST( peer->rx_conn[ 0 ]==conn[ 2 ] && peer->rx_conn[ 1 ]==conn[ 3 ] );
+  FD_TEST( conn[ 1 ]->state==FD_SLOW_CONN_STATE_CLOSING && !conn[ 1 ]->app_ctx );
+  FD_TEST( conn[ 2 ]->state==FD_SLOW_CONN_STATE_ACTIVE && conn[ 3 ]->state==FD_SLOW_CONN_STATE_ACTIVE );
+
+  /* Closing conn[2] frees slot 0; finalizing already-replaced conn[0] is a no-op. */
+  quic_server_conn_final( &ctx, conn[ 0 ] );
+  FD_TEST( peer->rx_conn[ 0 ]==conn[ 2 ] && peer->rx_conn[ 1 ]==conn[ 3 ] );
+  quic_server_conn_final( &ctx, conn[ 2 ] );
+  FD_TEST( !peer->rx_conn[ 0 ] && peer->rx_conn[ 1 ]==conn[ 3 ] );
+
+  votor_quic_ep_fini( &ctx, ctx.quic_server );
   test_ctx_delete( &ctx );
 }
 
@@ -1747,19 +1823,19 @@ test_conn_final_backoff( void ) {
   static fd_votor_tile_t ctx;
   test_ctx_new( &ctx, 1UL );
   peer_t *       other = test_peer( &ctx, 2, 0 );
-  fd_quic_conn_t conn[1];
+  fd_slow_conn_t conn[1];
   memset( conn, 0, sizeof(conn) );
-  fd_quic_conn_set_context( conn, &other->id_key );
-  conn->rtt->smoothed_rtt     = 50e6f;
-  conn->rtt->var_rtt          = 5e6f;
-  conn->peer_max_ack_delay_ns = 25e6f;
+  conn->app_ctx               = &other->id_key;
+  conn->rtt.smoothed_rtt      = 50000000L;
+  conn->rtt.rttvar            =  5000000L;
+  conn->peer_max_ack_delay_ns = 25000000L;
   long pto = 95000000L; /* 50 ms + 4*5 ms + 25 ms */
 
   long t      = fd_clock_tile_now( ctx.clock );
   long expect = pto;
   for( ulong i=0UL; i<16UL; i++ ) {
     other->tx_conn = conn; other->conn_ts = t;
-    quic_client_conn_final( conn, &ctx );
+    quic_client_conn_final( &ctx, conn );
     FD_TEST( !other->tx_conn && other->conn_backoff==expect );
     FD_TEST( other->reconn_pending && reconn_prq_cnt( ctx.reconn_prq )==1UL );
     FD_TEST( ctx.reconn_prq[ 0 ].timeout==other->conn_ts+expect );
@@ -1772,28 +1848,24 @@ test_conn_final_backoff( void ) {
      keeps the (capped) backoff; a completed handshake clears it, so the
      next close backs off from one PTO again. */
   other->tx_conn = conn; other->conn_ts = fd_clock_tile_now( ctx.clock )-QUIC_CLIENT_CONN_BACKOFF_MAX_NS;
-  quic_client_conn_final( conn, &ctx );
+  quic_client_conn_final( &ctx, conn );
   FD_TEST( other->conn_backoff==QUIC_CLIENT_CONN_BACKOFF_MAX_NS );
   reconn_prq_remove_min( ctx.reconn_prq ); other->reconn_pending = 0;
-  static fd_quic_tls_hs_t hs;
-  memcpy( hs.hs.cli.server_pubkey, other->id_key.uc, sizeof(fd_pubkey_t) );
-  conn->tls_hs = &hs;
   other->tx_conn = conn;
-  quic_client_conn_hs_complete( conn, &ctx );
+  quic_client_conn_hs_complete( &ctx, conn, other->id_key.uc, 1 );
   FD_TEST( other->tx_conn==conn && other->conn_backoff==0L );
-  conn->tls_hs = NULL;
-  quic_client_conn_final( conn, &ctx );
+  quic_client_conn_final( &ctx, conn );
   FD_TEST( other->conn_backoff==pto && ctx.reconn_prq[ 0 ].timeout==other->conn_ts+pto );
 
   /* A second close while a reconnect is queued does not queue another. */
   other->tx_conn = conn;
-  quic_client_conn_final( conn, &ctx );
+  quic_client_conn_final( &ctx, conn );
   FD_TEST( reconn_prq_cnt( ctx.reconn_prq )==1UL );
 
   /* A conn we closed ourselves (context cleared) queues nothing. */
   reconn_prq_remove_all( ctx.reconn_prq ); other->reconn_pending = 0;
-  fd_quic_conn_set_context( conn, NULL );
-  quic_client_conn_final( conn, &ctx );
+  conn->app_ctx = NULL;
+  quic_client_conn_final( &ctx, conn );
   FD_TEST( !reconn_prq_cnt( ctx.reconn_prq ) );
 
   test_ctx_delete( &ctx );
@@ -1827,16 +1899,19 @@ test_gossip_connects_new_address( void ) {
   static fd_votor_tile_t            ctx;
   static fd_gossip_update_message_t msg;
   test_ctx_new( &ctx, 4UL );
+  long t0 = fd_clock_tile_now( ctx.clock ) + 10L*1000L*1000L*1000L;
+  fd_clock_tile_set( ctx.clock, t0 );
   peer_t * other = test_peer( &ctx, 2, 0 );
   memcpy( msg.origin, other->id_key.uc, sizeof(fd_pubkey_t) );
   fd_gossip_socket_t * sock = &msg.contact_info->value->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_ALPENGLOW ];
   sock->ip4  = FD_IP4_ADDR( 10, 0, 0, 1 );
   sock->port = fd_ushort_bswap( 8000 );
 
-  /* A new address connects at once with a fresh backoff. */
+  /* First address (conn_ts == 0) connects at once and updates allowlist. */
   other->conn_backoff = QUIC_CLIENT_CONN_BACKOFF_MAX_NS;
   handle_gossip( &ctx, FD_GOSSIP_UPDATE_TAG_CONTACT_INFO, &msg );
   FD_TEST( contact_infos_query( ctx.contact_infos, other->id_key, NULL ) );
+  FD_TEST( peer_ip_allowlist_contains( &ctx, FD_IP4_ADDR( 10, 0, 0, 1 ) ) );
   FD_TEST( other->tx_conn && other->conn_backoff==0L );
 
   /* A refresh of the same address connects nothing, even without a conn,
@@ -1846,24 +1921,47 @@ test_gossip_connects_new_address( void ) {
   handle_gossip( &ctx, FD_GOSSIP_UPDATE_TAG_CONTACT_INFO, &msg );
   FD_TEST( !other->tx_conn && other->conn_backoff==QUIC_CLIENT_CONN_BACKOFF_MAX_NS );
 
-  /* A changed address, in place or after a removal, connects at once with
-     a fresh backoff. */
+  /* Rapid address flip within QUIC_CLIENT_CONN_BACKOFF_MIN_NS defers via
+     reconn_prq instead of dialing immediately and leaking CLOSING conns. */
+  ulong created_before = ctx.quic_client->metrics.conn_created_cnt;
   sock->port = fd_ushort_bswap( 8001 );
+  handle_gossip( &ctx, FD_GOSSIP_UPDATE_TAG_CONTACT_INFO, &msg );
+  FD_TEST( !other->tx_conn && other->reconn_pending && reconn_prq_cnt( ctx.reconn_prq )==1UL );
+  FD_TEST( other->conn_backoff >= QUIC_CLIENT_CONN_BACKOFF_MIN_NS );
+  FD_TEST( ctx.quic_client->metrics.conn_created_cnt==created_before );
+  /* Additional rapid flips within the same 1s window do not create conns or queue duplicates. */
+  for( ushort p=8002; p<8010; p++ ) {
+    sock->port = fd_ushort_bswap( p );
+    handle_gossip( &ctx, FD_GOSSIP_UPDATE_TAG_CONTACT_INFO, &msg );
+  }
+  FD_TEST( !other->tx_conn && reconn_prq_cnt( ctx.reconn_prq )==1UL );
+  FD_TEST( ctx.quic_client->metrics.conn_created_cnt==created_before );
+
+  /* Once QUIC_CLIENT_CONN_BACKOFF_MIN_NS elapses, a changed address connects immediately. */
+  t0 = other->conn_ts + QUIC_CLIENT_CONN_BACKOFF_MIN_NS + 10L*1000L*1000L;
+  fd_clock_tile_set( ctx.clock, t0 );
+  reconn_prq_remove_all( ctx.reconn_prq ); other->reconn_pending = 0;
+  sock->port = fd_ushort_bswap( 8011 );
   handle_gossip( &ctx, FD_GOSSIP_UPDATE_TAG_CONTACT_INFO, &msg );
   FD_TEST( other->tx_conn && other->conn_backoff==0L );
 
   /* A removal keeps a peer's address and leaves the conn up. */
   handle_gossip( &ctx, FD_GOSSIP_UPDATE_TAG_CONTACT_INFO_REMOVE, &msg );
   FD_TEST( contact_infos_query( ctx.contact_infos, other->id_key, NULL )->removed && other->tx_conn );
+  t0 = other->conn_ts + QUIC_CLIENT_CONN_BACKOFF_MIN_NS + 10L*1000L*1000L;
+  fd_clock_tile_set( ctx.clock, t0 );
   other->conn_backoff = QUIC_CLIENT_CONN_BACKOFF_MAX_NS;
   sock->ip4 = FD_IP4_ADDR( 10, 0, 0, 2 );
   handle_gossip( &ctx, FD_GOSSIP_UPDATE_TAG_CONTACT_INFO, &msg );
   FD_TEST( other->tx_conn && other->conn_backoff==0L );
+  FD_TEST( !peer_ip_allowlist_contains( &ctx, FD_IP4_ADDR( 10, 0, 0, 1 ) ) );
+  FD_TEST(  peer_ip_allowlist_contains( &ctx, FD_IP4_ADDR( 10, 0, 0, 2 ) ) );
 
-  /* 0.0.0.0 is unreachable, like port 0, so it is a removal. */
+  /* 0.0.0.0 is unreachable, like port 0, so it is a removal and drops allowlist IP. */
   sock->ip4 = 0U;
   handle_gossip( &ctx, FD_GOSSIP_UPDATE_TAG_CONTACT_INFO, &msg );
   FD_TEST( other->tx_conn && !contact_infos_query( ctx.contact_infos, other->id_key, NULL ) );
+  FD_TEST( !peer_ip_allowlist_contains( &ctx, FD_IP4_ADDR( 10, 0, 0, 2 ) ) );
 
   test_ctx_delete( &ctx );
 }
@@ -2038,9 +2136,9 @@ test_conn_ahead( void ) {
 
 #define PARK_SLOT_MAX (FD_VOTOR_SLOTS_PER_WINDOW+FD_VOTOR_REWARD_SLOT_DELTA)
 
-static uchar park_quic_mem [ 2 ][ 1UL<<20 ] __attribute__((aligned(FD_QUIC_ALIGN)));
+static uchar park_quic_mem [ 2 ][ 1UL<<20 ] __attribute__((aligned(4096)));
 static uchar park_votor_mem[ 1UL<<20 ] __attribute__((aligned(128)));
-static uchar park_peers_mem[ 1UL<<20 ] __attribute__((aligned(128)));
+static uchar park_peers_mem[ 1UL<<21 ] __attribute__((aligned(128)));
 
 static void
 park_sign( void *         ctx,
@@ -2052,33 +2150,10 @@ park_sign( void *         ctx,
   memset( sig, 0, sizeof(fd_bls_sig_t) );
 }
 
-static int
-park_aio_tx( void *                    ctx,
-             fd_aio_pkt_info_t const * batch,
-             ulong                     batch_cnt,
-             ulong *                   opt_batch_idx,
-             int                       flush ) {
-  (void)ctx; (void)batch; (void)flush;
-  if( opt_batch_idx ) *opt_batch_idx = batch_cnt;
-  return FD_AIO_SUCCESS;
-}
-
-static fd_quic_t *
-park_quic( void * mem,
-           int    role ) {
-  fd_quic_limits_t limits = { .conn_cnt = 4UL, .handshake_cnt = 4UL, .conn_id_cnt = FD_QUIC_MIN_CONN_ID_CNT,
-                              .inflight_frame_cnt = 64UL, .min_inflight_frame_cnt_conn = 8UL };
-  FD_TEST( fd_quic_footprint( &limits )<=sizeof(park_quic_mem[0]) );
-  fd_quic_t * quic = fd_quic_join( fd_quic_new( mem, &limits ) );
-  FD_TEST( quic );
-  static fd_aio_t aio[ 2 ];
-  fd_quic_set_aio_net_tx( quic, fd_aio_join( fd_aio_new( &aio[ role==FD_QUIC_ROLE_SERVER ], NULL, park_aio_tx ) ) );
-  quic->config.role         = role;
-  quic->config.idle_timeout = (long)5e9;
-  quic->config.ack_delay    = (long)2e6;
-  memset( quic->config.identity_public_key, 1, 32UL );
-  FD_TEST( fd_quic_init( quic ) );
-  return quic;
+static votor_quic_ep_t *
+park_slow( void * mem,
+           int    is_server ) {
+  return test_slow( mem, sizeof(park_quic_mem[0]), is_server, NULL );
 }
 
 static void
@@ -2096,8 +2171,8 @@ test_park( void ) {
   ctx->votor       = fd_votor_loop_join( fd_votor_loop_new( park_votor_mem, PARK_SLOT_MAX, 42UL ) );
   ctx->peers       = peers_join( peers_new( park_peers_mem, PEERS_LG_SLOT_CNT, 42UL ) );
   ctx->reconn_prq  = reconn_prq_join( reconn_prq_new( reconn_prq_mem, RECONN_MAX ) );
-  ctx->quic_client = park_quic( park_quic_mem[ 0 ], FD_QUIC_ROLE_CLIENT );
-  ctx->quic_server = park_quic( park_quic_mem[ 1 ], FD_QUIC_ROLE_SERVER );
+  ctx->quic_client = park_slow( park_quic_mem[ 0 ], 0 );
+  ctx->quic_server = park_slow( park_quic_mem[ 1 ], 1 );
   static uchar mleaders_mem[ FD_MULTI_EPOCH_LEADERS_FOOTPRINT ] __attribute__((aligned(FD_MULTI_EPOCH_LEADERS_ALIGN)));
   ctx->mleaders    = fd_multi_epoch_leaders_join( fd_multi_epoch_leaders_new( mleaders_mem ) );
   FD_TEST( ctx->pool && ctx->votor && ctx->peers && ctx->reconn_prq && ctx->mleaders );
@@ -2311,8 +2386,8 @@ test_standstill( void ) {
   ctx->votor       = fd_votor_loop_join( fd_votor_loop_new( park_votor_mem, PARK_SLOT_MAX, 42UL ) );
   ctx->peers       = peers_join( peers_new( park_peers_mem, PEERS_LG_SLOT_CNT, 42UL ) );
   ctx->reconn_prq  = reconn_prq_join( reconn_prq_new( reconn_prq_mem, RECONN_MAX ) );
-  ctx->quic_client = park_quic( park_quic_mem[ 0 ], FD_QUIC_ROLE_CLIENT );
-  ctx->quic_server = park_quic( park_quic_mem[ 1 ], FD_QUIC_ROLE_SERVER );
+  ctx->quic_client = park_slow( park_quic_mem[ 0 ], 0 );
+  ctx->quic_server = park_slow( park_quic_mem[ 1 ], 1 );
   static uchar mleaders_mem[ FD_MULTI_EPOCH_LEADERS_FOOTPRINT ] __attribute__((aligned(FD_MULTI_EPOCH_LEADERS_ALIGN)));
   ctx->mleaders    = fd_multi_epoch_leaders_join( fd_multi_epoch_leaders_new( mleaders_mem ) );
   FD_TEST( ctx->pool && ctx->votor && ctx->peers && ctx->reconn_prq && ctx->mleaders );
@@ -2710,8 +2785,8 @@ test_leader_window_superseded( void ) {
   ctx->votor       = fd_votor_loop_join( fd_votor_loop_new( votor_mem, slot_max, 42UL ) );
   ctx->peers       = peers_join( peers_new( park_peers_mem, PEERS_LG_SLOT_CNT, 42UL ) );
   ctx->reconn_prq  = reconn_prq_join( reconn_prq_new( reconn_prq_mem, RECONN_MAX ) );
-  ctx->quic_client = park_quic( park_quic_mem[ 0 ], FD_QUIC_ROLE_CLIENT );
-  ctx->quic_server = park_quic( park_quic_mem[ 1 ], FD_QUIC_ROLE_SERVER );
+  ctx->quic_client = park_slow( park_quic_mem[ 0 ], 0 );
+  ctx->quic_server = park_slow( park_quic_mem[ 1 ], 1 );
   static uchar mleaders_mem[ FD_MULTI_EPOCH_LEADERS_FOOTPRINT ] __attribute__((aligned(FD_MULTI_EPOCH_LEADERS_ALIGN)));
   ctx->mleaders    = fd_multi_epoch_leaders_join( fd_multi_epoch_leaders_new( mleaders_mem ) );
   FD_TEST( ctx->pool && ctx->votor && ctx->peers && ctx->reconn_prq && ctx->mleaders );
@@ -3112,10 +3187,9 @@ test_failover_off( void ) {
   static fd_topo_t       topo[1];
   static fd_topo_tile_t  tile[1];
   static auth_vtr_t      auth_vtr_mem[ 1UL<<AUTH_VTR_LG_SLOT_CNT ];
-  static uchar           peers_mem[ 1UL<<20 ] __attribute__((aligned(128)));
+  static uchar           peers_mem[ 1UL<<21 ] __attribute__((aligned(128)));
   static uchar           mleaders_mem[ FD_MULTI_EPOCH_LEADERS_FOOTPRINT ] __attribute__((aligned(FD_MULTI_EPOCH_LEADERS_ALIGN)));
   static fd_keyswitch_t  av_keyswitch_mem[1];
-  static fd_aio_t        aio_mem[1];
   memset( &ctx, 0, sizeof(fd_votor_tile_t) );
   memset( topo, 0, sizeof(fd_topo_t)       );
   memset( tile, 0, sizeof(fd_topo_tile_t)  );
@@ -3154,9 +3228,8 @@ test_failover_off( void ) {
   *(fd_vote_stake_weight_t *)fd_type_pun( stake_msg+1 ) = (fd_vote_stake_weight_t){ .vote_key = ctx.id_key, .id_key = ctx.id_key, .stake = 10UL };
   fd_multi_epoch_leaders_stake_msg_init( ctx.mleaders, stake_msg );
   fd_multi_epoch_leaders_stake_msg_fini( ctx.mleaders );
-  fd_aio_t * aio = fd_aio_join( fd_aio_new( aio_mem, NULL, drop_aio_send ) );
-  ctx.quic_client = test_quic( quic_client_scratch, sizeof(quic_client_scratch), FD_QUIC_ROLE_CLIENT, &ctx, aio );
-  ctx.quic_server = test_quic( quic_server_scratch, sizeof(quic_server_scratch), FD_QUIC_ROLE_SERVER, &ctx, aio );
+  ctx.quic_client = test_slow( quic_client_scratch, sizeof(quic_client_scratch), 0, &ctx );
+  ctx.quic_server = test_slow( quic_server_scratch, sizeof(quic_server_scratch), 1, &ctx );
   ctx.auth_vtr_keyswitch = fd_keyswitch_join( fd_keyswitch_new( av_keyswitch_mem, FD_KEYSWITCH_STATE_UNLOCKED ) );
   ctx.id_keyswitch       = fd_keyswitch_join( fd_keyswitch_new( id_keyswitch_mem, FD_KEYSWITCH_STATE_UNLOCKED ) );
   FD_TEST( ctx.auth_vtr_keyswitch && ctx.id_keyswitch );
@@ -3207,8 +3280,8 @@ test_failover_off( void ) {
   FD_TEST( ctx.next_leader_slot==8UL && ctx.vote_authority );
   FD_TEST( ctx.id_keyswitch->result==77UL );
 
-  fd_quic_delete( fd_quic_leave( fd_quic_fini( ctx.quic_client ) ) );
-  fd_quic_delete( fd_quic_leave( fd_quic_fini( ctx.quic_server ) ) );
+  votor_quic_ep_fini( &ctx, ctx.quic_client );
+  votor_quic_ep_fini( &ctx, ctx.quic_server );
   reconn_prq_delete( reconn_prq_leave( ctx.reconn_prq ) );
   hist_teardown( &ctx );
 }
@@ -3255,10 +3328,9 @@ static void
 test_switch_runs_the_failover_rule( void ) {
   static fd_votor_tile_t ctx;
   static auth_vtr_t      auth_vtr_mem[ 1UL<<AUTH_VTR_LG_SLOT_CNT ];
-  static uchar           peers_mem[ 1UL<<20 ] __attribute__((aligned(128)));
+  static uchar           peers_mem[ 1UL<<21 ] __attribute__((aligned(128)));
   static uchar           mleaders_mem[ FD_MULTI_EPOCH_LEADERS_FOOTPRINT ] __attribute__((aligned(FD_MULTI_EPOCH_LEADERS_ALIGN)));
   static fd_keyswitch_t  av_keyswitch_mem[1];
-  static fd_aio_t        aio_mem[1];
   fd_epoch_info_t * epoch_info = hist_setup( &ctx );
   uchar bls_key[ FD_BLS_PUB_COMPRESSED_SZ ]; memcpy( bls_key, epoch_info->validators[0].bls_key, FD_BLS_PUB_COMPRESSED_SZ );
   init_keys( &ctx, auth_vtr_mem, &bls_key, 1UL );
@@ -3267,9 +3339,8 @@ test_switch_runs_the_failover_rule( void ) {
   ctx.mleaders = fd_multi_epoch_leaders_join( fd_multi_epoch_leaders_new( mleaders_mem ) );
   ctx.peers    = peers_join( peers_new( peers_mem, PEERS_LG_SLOT_CNT, 42UL ) );
   FD_TEST( ctx.mleaders && ctx.peers );
-  fd_aio_t * aio = fd_aio_join( fd_aio_new( aio_mem, NULL, drop_aio_send ) );
-  ctx.quic_client = test_quic( quic_client_scratch, sizeof(quic_client_scratch), FD_QUIC_ROLE_CLIENT, &ctx, aio );
-  ctx.quic_server = test_quic( quic_server_scratch, sizeof(quic_server_scratch), FD_QUIC_ROLE_SERVER, &ctx, aio );
+  ctx.quic_client = test_slow( quic_client_scratch, sizeof(quic_client_scratch), 0, &ctx );
+  ctx.quic_server = test_slow( quic_server_scratch, sizeof(quic_server_scratch), 1, &ctx );
   ctx.auth_vtr_keyswitch = fd_keyswitch_join( fd_keyswitch_new( av_keyswitch_mem, FD_KEYSWITCH_STATE_UNLOCKED ) );
   ctx.id_keyswitch       = fd_keyswitch_join( fd_keyswitch_new( id_keyswitch_mem, FD_KEYSWITCH_STATE_UNLOCKED ) );
   FD_TEST( ctx.auth_vtr_keyswitch && ctx.id_keyswitch );
@@ -3675,24 +3746,18 @@ test_catchup_publishes_history( void ) {
   ulong cert_sz = fd_cert_ser( &cert, cert_buf );
 
   /* Loop the certificate through the tile's normal packet receive path. */
-  fd_aio_t aio;
-  ctx.quic_server = test_quic( quic_server_scratch, sizeof(quic_server_scratch), FD_QUIC_ROLE_SERVER, &ctx, fd_aio_join( fd_aio_new( &aio, NULL, drop_aio_send ) ) );
-  ctx.quic_server->config.max_datagram_frame_size = 1280UL;
-  ctx.quic_server->cb.datagram_rx = quic_server_datagram_rx;
-  ctx.quic_server->cb.quic_ctx    = &ctx;
-  fd_quic_get_state( ctx.quic_server )->now = fd_clock_tile_now( ctx.clock );
+  ctx.quic_server = test_slow_with_limits( quic_server_scratch, sizeof(quic_server_scratch), &test_slow_limits, 1, &ctx, 1 );
+  long now = fd_clock_tile_now( ctx.clock );
   ulong conn_id = 1UL;
-  fd_quic_conn_id_t cid = fd_quic_conn_id_new( &conn_id, sizeof(conn_id) );
   uint ip = FD_IP4_ADDR( 127, 0, 0, 1 );
-  fd_quic_conn_t * conn = fd_quic_conn_create( ctx.quic_server, conn_id, &cid, ip, (ushort)9000, ip, (ushort)9001, 1 );
+  fd_slow_conn_t * conn = test_slow_conn_create( ctx.quic_server, conn_id, ip, (ushort)9000, ip, (ushort)9001, FD_SLOW_CONN_STATE_ACTIVE, now );
   FD_TEST( conn );
-  conn->state                    = FD_QUIC_CONN_STATE_ACTIVE;
-  conn->handshake_complete       = 1;
-  conn->established              = 1;
-  conn->keys_avail               = 1U<<fd_quic_enc_level_appdata_id;
-  conn->tx_max_datagram_sz       = 1280U;
-  conn->tx_max_datagram_frame_sz = 1280UL;
-  fd_quic_conn_set_context( conn, epoch_info->validators[1].id_key );
+  uchar test_secret[ 32 ] = { 0x42 };
+  fd_slow_conn_set_app_keys( conn, test_secret, test_secret );
+  conn->hs_confirmed    = 1U;
+  conn->rx_max_dgram_sz = 1280UL;
+  conn->tx_max_dgram_sz = 1280UL;
+  conn->app_ctx         = epoch_info->validators[1].id_key;
 
   static fd_votor_hist_msg_t hist __attribute__((aligned(FD_CHUNK_SZ)));
   static fd_frag_meta_t mcache[ 8 ];
@@ -3705,7 +3770,10 @@ test_catchup_publishes_history( void ) {
   ulong sig = fd_disco_netmux_sig( 0U, (ushort)0, 0U, DST_PROTO_VOTOR_SERVER, FD_NETMUX_SIG_MIN_HDR_SZ );
   fd_ip4_udp_hdrs_t * hdr = fd_type_pun( ctx.net_buf );
   for( ulong i=0UL; i<2UL; i++ ) {
-    ulong pkt_sz = fd_quic_conn_tx_dgram( conn, ctx.net_buf+sizeof(*hdr), sizeof(ctx.net_buf)-sizeof(*hdr), cert_buf, cert_sz, NULL );
+    fd_slow_tx_pkt_t txp;
+    FD_TEST( fd_slow_tx_pkt_begin( &txp, ctx.net_buf+sizeof(*hdr), sizeof(ctx.net_buf)-sizeof(*hdr), conn, NULL, FD_SLOW_ENC_APP ) );
+    FD_TEST( fd_slow_tx_pkt_dgram( &txp, cert_buf, cert_sz, 0 ) );
+    ulong pkt_sz = fd_slow_tx_pkt_finish( &txp, 0UL );
     FD_TEST( pkt_sz );
     fd_ip4_udp_hdr_init( hdr, pkt_sz, ip, (ushort)9000 );
     hdr->ip4->daddr     = ip;
@@ -3718,16 +3786,15 @@ test_catchup_publishes_history( void ) {
   ctx.id_keyswitch->failover = 1;
   failover_switched( &ctx );
   FD_TEST( !ctx.vote_authority && ctx.id_keyswitch->result==seq );
-  fd_quic_delete( fd_quic_leave( fd_quic_fini( ctx.quic_server ) ) );
+  votor_quic_ep_fini( &ctx, ctx.quic_server );
   hist_teardown( &ctx );
 }
 
 static void
 test_pruned_vote_not_sent( int failover ) {
   static fd_votor_tile_t ctx;
-  static uchar           peers_mem   [ 1UL<<20 ] __attribute__((aligned(128)));
+  static uchar           peers_mem   [ 1UL<<21 ] __attribute__((aligned(128)));
   static uchar           mleaders_mem[ FD_MULTI_EPOCH_LEADERS_FOOTPRINT ] __attribute__((aligned(FD_MULTI_EPOCH_LEADERS_ALIGN)));
-  static fd_aio_t        aio_mem[1];
   static uchar           hist_mem[ 64UL*(sizeof(fd_votor_hist_msg_t)+FD_CHUNK_SZ) ] __attribute__((aligned(FD_CHUNK_ALIGN)));
   static fd_frag_meta_t  net_mcache [ 128 ];
   static fd_frag_meta_t  hist_mcache[ 128 ];
@@ -3756,9 +3823,8 @@ test_pruned_vote_not_sent( int failover ) {
   ctx.peers      = peers_join( peers_new( peers_mem, PEERS_LG_SLOT_CNT, 42UL ) );
   ctx.reconn_prq = reconn_prq_join( reconn_prq_new( reconn_prq_mem, RECONN_MAX ) );
   FD_TEST( ctx.mleaders && ctx.peers && ctx.reconn_prq );
-  fd_aio_t * aio = fd_aio_join( fd_aio_new( aio_mem, NULL, drop_aio_send ) );
-  ctx.quic_client = test_quic( quic_client_scratch, sizeof(quic_client_scratch), FD_QUIC_ROLE_CLIENT, &ctx, aio );
-  ctx.quic_server = test_quic( quic_server_scratch, sizeof(quic_server_scratch), FD_QUIC_ROLE_SERVER, &ctx, aio );
+  ctx.quic_client = test_slow( quic_client_scratch, sizeof(quic_client_scratch), 0, &ctx );
+  ctx.quic_server = test_slow( quic_server_scratch, sizeof(quic_server_scratch), 1, &ctx );
   fd_clock_tile_init( ctx.clock );
 
   fd_frag_meta_t * votor_mcache = fd_mcache_join( fd_mcache_new( reward_mcache_mem, 128UL, 0UL, 0UL ) );
@@ -3823,11 +3889,1511 @@ test_pruned_vote_not_sent( int failover ) {
     FD_TEST( !seqs[ 2 ] );
   }
 
-  fd_quic_delete( fd_quic_leave( fd_quic_fini( ctx.quic_client ) ) );
-  fd_quic_delete( fd_quic_leave( fd_quic_fini( ctx.quic_server ) ) );
+  votor_quic_ep_fini( &ctx, ctx.quic_client );
+  votor_quic_ep_fini( &ctx, ctx.quic_server );
   reconn_prq_delete( reconn_prq_leave( ctx.reconn_prq ) );
   peers_delete( peers_leave( ctx.peers ) );
   hist_teardown( &ctx );
+}
+
+/* End-to-end fd_slow Votor tests:
+   1. Full Retry + mutual TLS ("alpenglow-v1", req_client_cert=1,
+      server_pubkey_pin=1) + zero-copy Tango dcache TX sink
+      (votor_slow_tx_acquire/commit) + RFC 9221 DATAGRAM vote TX/RX +
+      tx_ack_range reward-vote ACK clearing.
+   2. Two-tier 1-RTT-first RX scheduling under Initial flood + O(1)
+      per-IPv4 HS anti-squatting (fd_slow_ip_guard). */
+
+struct test_e2e_signer {
+  uchar priv[ 32 ];
+  uchar pub [ 32 ];
+};
+
+static void
+test_e2e_ed25519_sign( void *      ctx,
+                       uchar       sig[ FD_ED25519_SIG_SZ ],
+                       uchar const msg[ FD_TLS_CV_SIGN_SZ ] ) {
+  struct test_e2e_signer const * s = ctx;
+  fd_sha512_t sha[1];
+  fd_ed25519_sign( sig, msg, FD_TLS_CV_SIGN_SZ, s->pub, s->priv, sha );
+}
+
+static void
+test_votor_tx_flush( fd_votor_tile_t *   ctx,
+                     fd_stem_context_t * stem ) {
+  ctx->stem = stem;
+  votor_net_tx_flush( ctx, stem );
+  ctx->stem = NULL;
+}
+
+static void
+test_votor_service_and_flush( fd_votor_tile_t *   ctx,
+                              votor_quic_ep_t *   ep,
+                              fd_stem_context_t * stem,
+                              int                 do_lh,
+                              int                 do_timers,
+                              long                now ) {
+  ctx->stem = stem;
+  if( do_lh     ) votor_quic_ep_service_lh( ctx, ep, ep->max_long_hdr_per_tick, now );
+  if( do_timers ) votor_quic_ep_service_timers( ctx, ep, now );
+  votor_net_tx_flush( ctx, stem );
+  ctx->stem = NULL;
+}
+
+struct e2e_pair {
+  fd_votor_tile_t        cli_ctx;
+  fd_votor_tile_t        srv_ctx;
+  uchar                  cli_peers_mem [ 1UL<<21 ] __attribute__((aligned(128)));
+  uchar                  srv_peers_mem [ 1UL<<21 ] __attribute__((aligned(128)));
+  uchar                  cli_reconn_mem[ 1UL<<19 ] __attribute__((aligned(128)));
+  uchar                  srv_reconn_mem[ 1UL<<19 ] __attribute__((aligned(128)));
+  uchar                  cli_net_mem   [ 1UL<<19 ] __attribute__((aligned(FD_CHUNK_ALIGN)));
+  uchar                  srv_net_mem   [ 1UL<<19 ] __attribute__((aligned(FD_CHUNK_ALIGN)));
+  fd_frag_meta_t         cli_votor_mc  [ 128 ]     __attribute__((aligned(128)));
+  fd_frag_meta_t         cli_net_mc    [ 128 ]     __attribute__((aligned(128)));
+  fd_frag_meta_t         srv_votor_mc  [ 128 ]     __attribute__((aligned(128)));
+  fd_frag_meta_t         srv_net_mc    [ 128 ]     __attribute__((aligned(128)));
+
+  struct test_e2e_signer cli_signer[ 3 ];
+  struct test_e2e_signer srv_signer;
+  fd_epoch_info_t *      epoch_info;
+  peer_t *               cli_peer;
+  peer_t *               srv_peers[ 3 ];
+  votor_quic_limits_t    lim;
+
+  uint                   cli_ip;
+  uint                   srv_ip;
+  ushort                 cli_port;
+  ushort                 srv_port;
+
+  fd_frag_meta_t *       cli_mcs[ 2 ];
+  fd_frag_meta_t *       srv_mcs[ 2 ];
+  ulong                  cli_seqs[ 2 ];
+  ulong                  srv_seqs[ 2 ];
+  ulong                  depths[ 2 ];
+  ulong                  cr[ 2 ];
+  ulong                  min_cr[ 2 ];
+  int                    rel[ 2 ];
+  fd_stem_context_t      cli_stem[ 1 ];
+  fd_stem_context_t      srv_stem[ 1 ];
+
+  ulong                  cli_rd;
+  ulong                  srv_rd;
+  ulong                  cli_sig;
+  ulong                  srv_sig;
+  long                   now;
+};
+
+static struct e2e_pair g_e2e;
+
+static void
+e2e_pair_init( struct e2e_pair * p,
+               uint              n_cli_signers,
+               uint              conn_cnt,
+               int               retry ) {
+  FD_TEST( n_cli_signers >= 1U );
+  FD_TEST( n_cli_signers <= 3U );
+  memset( p, 0, sizeof(*p) );
+  fd_clock_tile_init( p->cli_ctx.clock );
+  fd_clock_tile_init( p->srv_ctx.clock );
+  p->now = fd_clock_tile_now( p->cli_ctx.clock );
+
+  fd_sha512_t sha[ 1 ];
+  uchar srv_priv = retry ? 0x22U : 0x71U;
+  uchar cli_base = retry ? 0x11U : 0x81U;
+  memset( p->srv_signer.priv, (int)srv_priv, 32UL );
+  fd_ed25519_public_from_private( p->srv_signer.pub, p->srv_signer.priv, sha );
+  for( uint i=0U; i<n_cli_signers; i++ ) {
+    memset( p->cli_signer[ i ].priv, (int)( cli_base + i ), 32UL );
+    fd_ed25519_public_from_private( p->cli_signer[ i ].pub, p->cli_signer[ i ].priv, sha );
+  }
+  memcpy( p->cli_ctx.id_key.uc, p->cli_signer[ 0 ].pub, 32UL );
+  memcpy( p->srv_ctx.id_key.uc, p->srv_signer.pub,      32UL );
+
+  ulong n_voters = 1UL + (ulong)n_cli_signers;
+  fd_vote_stake_weight_t stakes[ 4 ];
+  build_stakes( stakes, n_voters, 10UL );
+  for( uint i=0U; i<n_cli_signers; i++ ) {
+    memcpy( stakes[ n_cli_signers - 1U - i ].id_key.uc, p->cli_signer[ i ].pub, 32UL );
+  }
+  memcpy( stakes[ n_cli_signers ].id_key.uc, p->srv_signer.pub, 32UL );
+  p->epoch_info = test_epoch( stakes, n_voters, 1 );
+
+  p->cli_ctx.curr_epoch_info = p->srv_ctx.curr_epoch_info = p->epoch_info;
+  p->cli_ctx.next_epoch_info = p->srv_ctx.next_epoch_info = p->epoch_info;
+  p->cli_ctx.curr_epoch_slot = p->srv_ctx.curr_epoch_slot = 0UL;
+  p->cli_ctx.next_epoch_slot = p->srv_ctx.next_epoch_slot = 64UL;
+  p->cli_ctx.epoch_slot_cnt  = p->srv_ctx.epoch_slot_cnt  = 64UL;
+  p->cli_ctx.shred_version   = p->srv_ctx.shred_version   = 7;
+  p->cli_ctx.ns_per_slot     = p->srv_ctx.ns_per_slot     = 400000000L;
+  p->cli_ctx.init            = p->srv_ctx.init            = 1;
+  p->cli_ctx.in_kind[ 0 ]    = p->srv_ctx.in_kind[ 0 ]    = IN_KIND_NET;
+
+  ulong seed = retry ? 42UL : 77UL;
+  p->cli_ctx.peers      = peers_join( peers_new( p->cli_peers_mem, PEERS_LG_SLOT_CNT, seed ) );
+  p->srv_ctx.peers      = peers_join( peers_new( p->srv_peers_mem, PEERS_LG_SLOT_CNT, seed ) );
+  p->cli_ctx.reconn_prq = reconn_prq_join( reconn_prq_new( p->cli_reconn_mem, RECONN_MAX ) );
+  p->srv_ctx.reconn_prq = reconn_prq_join( reconn_prq_new( p->srv_reconn_mem, RECONN_MAX ) );
+  p->srv_ctx.pool       = test_pool( p->epoch_info, 0UL );
+  for( ulong i=0UL; i<REWARD_VOTE_MAX; i++ ) {
+    p->cli_ctx.reward_votes[ i ].slot = ULONG_MAX;
+    p->srv_ctx.reward_votes[ i ].slot = ULONG_MAX;
+  }
+  for( ulong i=0UL; i<FD_VOTOR_SLOTS_PER_WINDOW; i++ ) {
+    p->cli_ctx.reward_certs[ i ].slot = ULONG_MAX;
+    p->srv_ctx.reward_certs[ i ].slot = ULONG_MAX;
+  }
+
+  peer_t * cli_self = peers_insert( p->cli_ctx.peers, p->cli_ctx.id_key );
+  test_peer_reset( cli_self, 1, 1 );
+  p->cli_peer = peers_insert( p->cli_ctx.peers, p->srv_ctx.id_key );
+  test_peer_reset( p->cli_peer, 0, 0 );
+  peer_t * srv_self = peers_insert( p->srv_ctx.peers, p->srv_ctx.id_key );
+  test_peer_reset( srv_self, 0, 0 );
+  for( uint i=0U; i<n_cli_signers; i++ ) {
+    fd_pubkey_t pk;
+    memcpy( pk.uc, p->cli_signer[ i ].pub, 32UL );
+    p->srv_peers[ i ] = peers_insert( p->srv_ctx.peers, pk );
+    test_peer_reset( p->srv_peers[ i ], (ushort)( 1U + i ), (ushort)( 1U + i ) );
+  }
+
+  p->cli_ip   = retry ? FD_IP4_ADDR( 10,  0, 0, 1 ) : FD_IP4_ADDR( 10, 88, 0, 1 );
+  p->srv_ip   = retry ? FD_IP4_ADDR( 10,  0, 0, 2 ) : FD_IP4_ADDR( 10, 88, 0, 2 );
+  p->cli_port = retry ? 9100 : 9300;
+  p->srv_port = retry ? 9200 : 9400;
+  p->cli_ctx.src_ip_addr             = p->cli_ip;
+  p->cli_ctx.client_udp_port = p->cli_port;
+  p->srv_ctx.src_ip_addr             = p->srv_ip;
+  p->srv_ctx.server_udp_port = p->srv_port;
+  fd_ip4_udp_hdr_init( p->cli_ctx.hdr, FD_NET_MTU, p->cli_ip, p->cli_port );
+  fd_ip4_udp_hdr_init( p->srv_ctx.hdr, FD_NET_MTU, p->srv_ip, p->srv_port );
+
+  ulong net_wmark = ( sizeof(p->cli_net_mem) - FD_NET_MTU ) >> FD_CHUNK_LG_SZ;
+  p->cli_ctx.net_out_mem   = p->cli_net_mem;
+  p->cli_ctx.net_out_wmark = net_wmark;
+  p->srv_ctx.net_out_mem   = p->srv_net_mem;
+  p->srv_ctx.net_out_wmark = net_wmark;
+
+  p->cli_mcs[ 0 ] = p->cli_votor_mc;
+  p->cli_mcs[ 1 ] = p->cli_net_mc;
+  p->srv_mcs[ 0 ] = p->srv_votor_mc;
+  p->srv_mcs[ 1 ] = p->srv_net_mc;
+  p->depths [ 0 ] = 128UL;
+  p->depths [ 1 ] = 128UL;
+  p->cr     [ 0 ] = ULONG_MAX;
+  p->cr     [ 1 ] = ULONG_MAX;
+  p->min_cr [ 0 ] = ULONG_MAX;
+  p->min_cr [ 1 ] = ULONG_MAX;
+  *p->cli_stem = (fd_stem_context_t){ .mcaches=p->cli_mcs, .seqs=p->cli_seqs, .depths=p->depths, .cr_avail=p->cr, .min_cr_avail=p->min_cr, .out_reliable=p->rel };
+  *p->srv_stem = (fd_stem_context_t){ .mcaches=p->srv_mcs, .seqs=p->srv_seqs, .depths=p->depths, .cr_avail=p->cr, .min_cr_avail=p->min_cr, .out_reliable=p->rel };
+
+  p->lim                    = test_slow_limits;
+  p->lim.conn_cnt           = conn_cnt;
+  p->lim.handshake_cnt      = conn_cnt;
+  p->lim.max_hs_per_ip      = 4U;
+  p->lim.max_hs_per_slash24 = 32U;
+
+  uchar cli_seed[ 32 ] = { retry ? 0xA1U : 0xC1U };
+  uchar srv_seed[ 32 ] = { retry ? 0xB2U : 0xD2U };
+  fd_tls_sign_t cli_tls_signer = { .ctx = &p->cli_signer[ 0 ], .sign_fn = test_e2e_ed25519_sign };
+  fd_tls_sign_t srv_tls_signer = { .ctx = &p->srv_signer,      .sign_fn = test_e2e_ed25519_sign };
+
+  FD_TEST( votor_quic_ep_footprint( &p->lim, 0 ) <= sizeof(quic_client_scratch) );
+  FD_TEST( votor_quic_ep_footprint( &p->lim, 1 ) <= sizeof(quic_server_scratch) );
+  p->cli_ctx.quic_client = votor_quic_ep_init( quic_client_scratch, &p->lim, 0, 0,     cli_tls_signer, p->cli_signer[ 0 ].pub, cli_seed, 0, p->now );
+  p->srv_ctx.quic_server = votor_quic_ep_init( quic_server_scratch, &p->lim, 1, retry, srv_tls_signer, p->srv_signer.pub,      srv_seed, 0, p->now );
+  FD_TEST( p->cli_ctx.quic_client );
+  FD_TEST( p->srv_ctx.quic_server );
+
+  p->cli_sig = fd_disco_netmux_sig( 0U, (ushort)0, 0U, DST_PROTO_VOTOR_CLIENT, FD_NETMUX_SIG_MIN_HDR_SZ );
+  p->srv_sig = fd_disco_netmux_sig( 0U, (ushort)0, 0U, DST_PROTO_VOTOR_SERVER, FD_NETMUX_SIG_MIN_HDR_SZ );
+}
+
+static void
+e2e_pair_fini( struct e2e_pair * p ) {
+  votor_quic_ep_fini( &p->cli_ctx, p->cli_ctx.quic_client );
+  votor_quic_ep_fini( &p->srv_ctx, p->srv_ctx.quic_server );
+  fd_votor_pool_delete( fd_votor_pool_leave( p->srv_ctx.pool ) );
+  reconn_prq_delete( reconn_prq_leave( p->cli_ctx.reconn_prq ) );
+  reconn_prq_delete( reconn_prq_leave( p->srv_ctx.reconn_prq ) );
+  peers_delete( peers_leave( p->cli_ctx.peers ) );
+  peers_delete( peers_leave( p->srv_ctx.peers ) );
+}
+
+static void
+e2e_pump_round( struct e2e_pair * p,
+                long              now ) {
+  while( p->cli_rd < p->cli_seqs[ OUT_IDX_NET ] ) {
+    fd_frag_meta_t const * m = &p->cli_net_mc[ p->cli_rd & 127UL ];
+    fd_memcpy( p->srv_ctx.net_buf, fd_chunk_to_laddr_const( p->cli_net_mem, m->chunk ), m->sz );
+    after_frag( &p->srv_ctx, 0UL, p->cli_rd++, p->srv_sig, m->sz, 0UL, 0UL, p->srv_stem );
+  }
+  test_votor_service_and_flush( &p->srv_ctx, p->srv_ctx.quic_server, p->srv_stem, 1, 1, now );
+
+  while( p->srv_rd < p->srv_seqs[ OUT_IDX_NET ] ) {
+    fd_frag_meta_t const * m = &p->srv_net_mc[ p->srv_rd & 127UL ];
+    fd_memcpy( p->cli_ctx.net_buf, fd_chunk_to_laddr_const( p->srv_net_mem, m->chunk ), m->sz );
+    after_frag( &p->cli_ctx, 0UL, p->srv_rd++, p->cli_sig, m->sz, 0UL, 0UL, p->cli_stem );
+  }
+  test_votor_service_and_flush( &p->cli_ctx, p->cli_ctx.quic_client, p->cli_stem, 1, 1, now );
+}
+
+static void
+test_slow_mtls_dgram_ack_e2e( void ) {
+  struct e2e_pair * p = &g_e2e;
+  e2e_pair_init( p, 1U, 16U, 1 );
+
+  /* Connect client to server via quic_client_connect with server pubkey pin. */
+  contact_info_t ci = { .id_key = p->srv_ctx.id_key, .ip4 = p->srv_ip, .port = p->srv_port };
+  p->cli_ctx.stem = p->cli_stem;
+  quic_client_connect( &p->cli_ctx, p->cli_peer, &ci, p->now );
+  test_votor_tx_flush( &p->cli_ctx, p->cli_stem );
+  FD_TEST( p->cli_peer->tx_conn );
+  FD_TEST( p->cli_seqs[ OUT_IDX_NET ] > 0UL );
+
+  /* Pump packets between cli_net_mc -> srv after_frag and srv_net_mc -> cli after_frag
+     until Retry + mTLS handshake completes. */
+  for( ulong iter=0UL; iter<32UL; iter++ ) {
+    e2e_pump_round( p, p->now );
+    if( p->cli_peer->tx_conn->state == FD_SLOW_CONN_STATE_ACTIVE && p->srv_peers[ 0 ]->rx_conn[ 0 ] ) break;
+  }
+  FD_TEST( p->srv_ctx.quic_server->metrics.conn_retry_cnt == 2UL ); /* one per ClientHello packet */
+  FD_TEST( p->cli_peer->tx_conn->state == FD_SLOW_CONN_STATE_ACTIVE );
+  FD_TEST( p->srv_peers[ 0 ]->rx_conn[ 0 ] );
+  FD_TEST( p->srv_peers[ 0 ]->rx_conn[ 0 ]->state == FD_SLOW_CONN_STATE_ACTIVE );
+  FD_TEST( fd_pubkey_eq( p->srv_peers[ 0 ]->rx_conn[ 0 ]->app_ctx, &p->cli_ctx.id_key ) );
+  FD_TEST( p->cli_peer->conn_backoff == 0L );
+
+  /* Send a real BLS-signed vote via quic_client_datagram_tx and track it
+     in reward_votes. */
+  fd_bls_sec_t cli_bls_sec;
+  voter_sec( &cli_bls_sec, 0UL ); /* stakes[0] is rank 1 */
+  fd_block_hash_t bhash;
+  memset( &bhash, 0x55, sizeof(bhash) );
+  fd_vote_t vote = fd_vote_construct_notar( sec_sign_bls, &cli_bls_sec, p->epoch_info->validators[ 1 ].bls_key, 1UL, &bhash, 1, 7 );
+  uchar vote_ser[ FD_VOTE_SER_MAX ];
+  ulong vote_sz = fd_vote_ser( &vote, vote_ser );
+
+  ulong pkt_num = quic_client_datagram_tx( &p->cli_ctx, p->cli_stem, p->cli_peer->tx_conn, vote_ser, vote_sz, p->now );
+  FD_TEST( pkt_num!=ULONG_MAX );
+  reward_vote_t * rv = &p->cli_ctx.reward_votes[ 1UL%REWARD_VOTE_MAX ];
+  rv->slot         = 1UL;
+  rv->conn         = p->cli_peer->tx_conn;
+  rv->tx_cnt       = 1UL;
+  rv->pkt_num[ 0 ] = pkt_num;
+  rv->vote         = vote;
+
+  /* Deliver the 1-RTT vote datagram to server: executes immediately
+     inline inside after_frag without calling votor_quic_ep_service_lh. */
+  FD_TEST( p->cli_rd < p->cli_seqs[ OUT_IDX_NET ] );
+  fd_frag_meta_t const * vm = &p->cli_net_mc[ p->cli_rd & 127UL ];
+  fd_memcpy( p->srv_ctx.net_buf, fd_chunk_to_laddr_const( p->cli_net_mem, vm->chunk ), vm->sz );
+  after_frag( &p->srv_ctx, 0UL, p->cli_rd++, p->srv_sig, vm->sz, 0UL, 0UL, p->srv_stem );
+  FD_TEST( p->srv_ctx.metrics.datagram_rx[ FD_METRICS_ENUM_DATAGRAM_RX_RESULT_V_VOTE_IDX ]==1UL );
+  FD_TEST( p->srv_ctx.metrics.vote_rx[ FD_METRICS_ENUM_VOTE_RX_RESULT_V_SUCCESS_IDX ]==1UL );
+
+  /* Advance server past ack_delay_ns (2 ms) so server transmits ACK, then
+     deliver ACK to client and verify quic_client_ack_range clears rv! */
+  long ack_now = fd_clock_tile_now( p->srv_ctx.clock ) + 10L*1000L*1000L;
+  test_votor_service_and_flush( &p->srv_ctx, p->srv_ctx.quic_server, p->srv_stem, 0, 1, ack_now );
+  FD_TEST( p->srv_rd < p->srv_seqs[ OUT_IDX_NET ] );
+  while( p->srv_rd < p->srv_seqs[ OUT_IDX_NET ] ) {
+    fd_frag_meta_t const * am = &p->srv_net_mc[ p->srv_rd & 127UL ];
+    fd_memcpy( p->cli_ctx.net_buf, fd_chunk_to_laddr_const( p->srv_net_mem, am->chunk ), am->sz );
+    after_frag( &p->cli_ctx, 0UL, p->srv_rd++, p->cli_sig, am->sz, 0UL, 0UL, p->cli_stem );
+  }
+  FD_TEST( rv->slot==ULONG_MAX ); /* reward vote ACKed via pull-iterated ACK ranges */
+
+  /* Two-tier 1-RTT-first RX priority + O(1) per-IPv4 HS anti-squatting:
+     Flood server with 16 bogus 1200B Initial packets from ONE rogue IPv4,
+     then send a 1-RTT consensus vote datagram from our established peer.
+     Verify:
+     (a) All 16 Initials are deferred to init_ring (NOT processed inline),
+     (b) The 1-RTT vote executes IMMEDIATELY inline in after_frag BEFORE
+         any Initial is drained, and
+     (c) After draining all 16 Initials, ip_guard caps the rogue IPv4 at
+         max_hs_per_ip (4) without exhausting the 16-slot HS pool! */
+  uchar bogus_init[ 1200 ];
+  memset( bogus_init, 0, sizeof(bogus_init) );
+  bogus_init[ 0 ] = 0xc3U; /* Long Header, Fixed Bit=1, Initial */
+  bogus_init[ 4 ] = 0x01U; /* QUIC v1 */
+  bogus_init[ 5 ] = 0x08U; /* 8B DCID */
+  bogus_init[ 14 ] = 0x08U; /* 8B SCID */
+  uint rogue_ip = FD_IP4_ADDR( 198, 51, 100, 99 );
+
+  /* Disable Retry for the ip_guard squatting check so Initials hit ip_guard directly */
+  p->srv_ctx.quic_server->retry_enabled = 0U;
+  for( ulong k=0UL; k<16UL; k++ ) {
+    FD_STORE( ulong, bogus_init + 6, 0x1000UL + k );
+    FD_STORE( ulong, bogus_init + 15, 0x2000UL + k );
+    fd_ip4_udp_hdrs_t * h = fd_type_pun( p->srv_ctx.net_buf );
+    fd_ip4_udp_hdr_init( h, sizeof(bogus_init), rogue_ip, (ushort)( 40000U + k ) );
+    h->ip4->daddr     = p->srv_ip;
+    h->udp->net_dport = fd_ushort_bswap( p->srv_port );
+    fd_memcpy( p->srv_ctx.net_buf + sizeof(*h), bogus_init, sizeof(bogus_init) );
+    after_frag( &p->srv_ctx, 0UL, 100UL + k, p->srv_sig, sizeof(*h) + sizeof(bogus_init), 0UL, 0UL, p->srv_stem );
+  }
+  FD_TEST( fd_slow_qos_init_cnt( p->srv_ctx.quic_server->qos )==16UL );
+
+  /* Now send a second 1-RTT vote datagram (slot 2) while 16 Initials sit in init_ring! */
+  fd_vote_t vote2 = fd_vote_construct_notar( sec_sign_bls, &cli_bls_sec, p->epoch_info->validators[ 1 ].bls_key, 2UL, &bhash, 1, 7 );
+  ulong vote2_sz = fd_vote_ser( &vote2, vote_ser );
+  ulong pkt_num2 = quic_client_datagram_tx( &p->cli_ctx, p->cli_stem, p->cli_peer->tx_conn, vote_ser, vote2_sz, ack_now );
+  FD_TEST( pkt_num2!=ULONG_MAX );
+  fd_frag_meta_t const * vm2 = &p->cli_net_mc[ p->cli_rd & 127UL ];
+  fd_memcpy( p->srv_ctx.net_buf, fd_chunk_to_laddr_const( p->cli_net_mem, vm2->chunk ), vm2->sz );
+  after_frag( &p->srv_ctx, 0UL, p->cli_rd++, p->srv_sig, vm2->sz, 0UL, 0UL, p->srv_stem );
+  /* 1-RTT vote processed IMMEDIATELY inline while all 16 Initials are STILL parked! */
+  FD_TEST( p->srv_ctx.metrics.vote_rx[ FD_METRICS_ENUM_VOTE_RX_RESULT_V_SUCCESS_IDX ]==2UL );
+  FD_TEST( fd_slow_qos_init_cnt( p->srv_ctx.quic_server->qos )==16UL );
+
+  /* Drain the 16 Initials; verify O(1) ip_guard prevents the rogue IP from exceeding max_hs_per_ip! */
+  p->srv_ctx.stem = p->srv_stem;
+  votor_quic_ep_service_lh( &p->srv_ctx, p->srv_ctx.quic_server, 16UL, ack_now );
+  p->srv_ctx.stem = NULL;
+  FD_TEST( fd_slow_ip_guard_ip_cnt( p->srv_ctx.quic_server->ip_guard, rogue_ip ) <= p->lim.max_hs_per_ip );
+
+  e2e_pair_fini( p );
+  FD_LOG_NOTICE(( "pass, test_slow_mtls_dgram_ack_e2e" ));
+}
+
+/* Targeted security regression tests for fd_votor_tile QUIC endpoints:
+   1. Parked Long Headers are NEVER drained during keyswitch or before
+      curr_epoch_info, and next_deadline handles the 0L pending-LH
+      sentinel cleanly without calling wallclock_to_tickcount(0L) or
+      busy-spinning while halted.
+   2. Dialing > FD_VOTOR_NET_BURST (40) peers with stem==NULL defers
+      overflow peers to reconn_prq so after_credit dials them on the
+      very next tick without stalling until hs_ttl_ns.
+   3. Fragmented IPv4 packets, wrong EtherType, and zero src/dst IP or
+      UDP port are rejected in after_frag before votor_quic_ep_rx_pkt.
+   4. quic_server_conn_hs_complete closes unauthenticated conns with
+      QUIC_CLOSE_CODE_NOT_ADMITTED instead of leaking an active slot. */
+
+static void
+test_slow_security_regressions( void ) {
+  /* 1 & 3 & 4: Keyswitch parked-LH suppression, next_deadline 0L guard,
+     fragmented IPv4 / zero dst_port / wrong EtherType drops, and
+     unauthenticated server conn close. */
+  {
+    static fd_votor_tile_t ctx;
+    static uchar           peers_mem_r[ 1UL<<21 ] __attribute__((aligned(128)));
+    static uchar           reconn_mem_r[ 1UL<<19 ] __attribute__((aligned(128)));
+    memset( &ctx, 0, sizeof(ctx) );
+    fd_clock_tile_init( ctx.clock );
+    ctx.id_key.uc[ 0 ] = 1;
+    ctx.in_kind[ 0 ]   = IN_KIND_NET;
+    ctx.peers          = peers_join( peers_new( peers_mem_r, PEERS_LG_SLOT_CNT, 42UL ) );
+    ctx.reconn_prq     = reconn_prq_join( reconn_prq_new( reconn_mem_r, RECONN_MAX ) );
+    ctx.quic_client    = test_slow( quic_client_scratch, sizeof(quic_client_scratch), 0, &ctx );
+    ctx.quic_server    = test_slow( quic_server_scratch, sizeof(quic_server_scratch), 1, &ctx );
+    ctx.curr_epoch_info = &epoch_info_mem;
+    ulong srv_sig = fd_disco_netmux_sig( 0U, (ushort)0, 0U, DST_PROTO_VOTOR_SERVER, FD_NETMUX_SIG_MIN_HDR_SZ );
+
+    /* Prepare a valid 1200B Initial datagram */
+    uchar init_pay[ 1200 ];
+    memset( init_pay, 0, sizeof(init_pay) );
+    init_pay[ 0 ]  = 0xc3U; /* Long Header, Fixed Bit=1, Initial */
+    init_pay[ 4 ]  = 0x01U; /* QUIC v1 */
+    init_pay[ 5 ]  = 0x08U;
+    init_pay[ 14 ] = 0x08U;
+    fd_ip4_udp_hdrs_t * hdr = fd_type_pun( ctx.net_buf );
+
+    /* (3a) Fragmented IPv4 (MF bit set) must be dropped in after_frag */
+    fd_ip4_udp_hdr_init( hdr, sizeof(init_pay), FD_IP4_ADDR( 10, 0, 0, 2 ), 9000 );
+    hdr->ip4->daddr        = FD_IP4_ADDR( 10, 0, 0, 1 );
+    hdr->ip4->net_frag_off = fd_ushort_bswap( FD_IP4_HDR_FRAG_OFF_MF );
+    hdr->udp->net_dport    = fd_ushort_bswap( (ushort)9001 );
+    fd_memcpy( ctx.net_buf + sizeof(*hdr), init_pay, sizeof(init_pay) );
+    after_frag( &ctx, 0UL, 0UL, srv_sig, sizeof(*hdr) + sizeof(init_pay), 0UL, 0UL, NULL );
+    FD_TEST( ctx.metrics.server_net_hdr_err_cnt==1UL );
+    FD_TEST( fd_slow_qos_init_cnt( ctx.quic_server->qos )==0UL );
+
+    /* (3b) Non-zero fragment offset must be dropped */
+    hdr->ip4->net_frag_off = fd_ushort_bswap( (ushort)1 );
+    after_frag( &ctx, 0UL, 1UL, srv_sig, sizeof(*hdr) + sizeof(init_pay), 0UL, 0UL, NULL );
+    FD_TEST( ctx.metrics.server_net_hdr_err_cnt==2UL );
+    FD_TEST( fd_slow_qos_init_cnt( ctx.quic_server->qos )==0UL );
+
+    /* (3c) Zero dst_port must be dropped */
+    fd_ip4_udp_hdr_init( hdr, sizeof(init_pay), FD_IP4_ADDR( 10, 0, 0, 2 ), 9000 );
+    hdr->ip4->daddr     = FD_IP4_ADDR( 10, 0, 0, 1 );
+    hdr->udp->net_dport = 0;
+    after_frag( &ctx, 0UL, 2UL, srv_sig, sizeof(*hdr) + sizeof(init_pay), 0UL, 0UL, NULL );
+    FD_TEST( ctx.metrics.server_net_hdr_err_cnt==3UL );
+    FD_TEST( fd_slow_qos_init_cnt( ctx.quic_server->qos )==0UL );
+
+    /* (3d) Zero dst_ip4 must be dropped */
+    hdr->ip4->daddr     = 0U;
+    hdr->udp->net_dport = fd_ushort_bswap( (ushort)9001 );
+    after_frag( &ctx, 0UL, 3UL, srv_sig, sizeof(*hdr) + sizeof(init_pay), 0UL, 0UL, NULL );
+    FD_TEST( ctx.metrics.server_net_hdr_err_cnt==4UL );
+    FD_TEST( fd_slow_qos_init_cnt( ctx.quic_server->qos )==0UL );
+
+    /* (3e) Wrong EtherType must be dropped */
+    hdr->ip4->daddr    = FD_IP4_ADDR( 10, 0, 0, 1 );
+    hdr->eth->net_type = fd_ushort_bswap( (ushort)0x0806 );
+    after_frag( &ctx, 0UL, 4UL, srv_sig, sizeof(*hdr) + sizeof(init_pay), 0UL, 0UL, NULL );
+    FD_TEST( ctx.metrics.server_net_hdr_err_cnt==5UL );
+    FD_TEST( fd_slow_qos_init_cnt( ctx.quic_server->qos )==0UL );
+
+    /* (3f) Bogon source IPv4s: 0/8, 224/3, saddr == daddr, 127/8 -> non-127/8 */
+    uint const bogon_src[ 4 ] = {
+      FD_IP4_ADDR(   0, 1, 2, 3 ),
+      FD_IP4_ADDR( 224, 0, 0, 1 ),
+      FD_IP4_ADDR(  10, 0, 0, 1 ),
+      FD_IP4_ADDR( 127, 0, 0, 2 ),
+    };
+    for( ulong bi=0UL; bi<4UL; bi++ ) {
+      fd_ip4_udp_hdr_init( hdr, sizeof(init_pay), bogon_src[ bi ], 9000 );
+      hdr->ip4->daddr     = FD_IP4_ADDR( 10, 0, 0, 1 );
+      hdr->udp->net_dport = fd_ushort_bswap( (ushort)9001 );
+      fd_memcpy( ctx.net_buf + sizeof(*hdr), init_pay, sizeof(init_pay) );
+      after_frag( &ctx, 0UL, 100UL + bi, srv_sig, sizeof(*hdr) + sizeof(init_pay), 0UL, 0UL, NULL );
+      FD_TEST( ctx.metrics.server_net_hdr_err_cnt==6UL + bi );
+      FD_TEST( fd_slow_qos_init_cnt( ctx.quic_server->qos )==0UL );
+    }
+
+    /* Now enqueue a valid Initial packet into server qos */
+    fd_ip4_udp_hdr_init( hdr, sizeof(init_pay), FD_IP4_ADDR( 10, 0, 0, 2 ), 9000 );
+    hdr->ip4->daddr     = FD_IP4_ADDR( 10, 0, 0, 1 );
+    hdr->udp->net_dport = fd_ushort_bswap( (ushort)9001 );
+    fd_memcpy( ctx.net_buf + sizeof(*hdr), init_pay, sizeof(init_pay) );
+    after_frag( &ctx, 0UL, 5UL, srv_sig, sizeof(*hdr) + sizeof(init_pay), 0UL, 0UL, NULL );
+    FD_TEST( ctx.metrics.server_net_hdr_err_cnt==9UL );
+    FD_TEST( fd_slow_qos_init_cnt( ctx.quic_server->qos )==1UL );
+
+    /* (1a) Active tile with parked LH: next_deadline returns immediate
+       tickcount (near fd_tickcount(), NOT bogus wallclock_to_tickcount(0L)) */
+    long t_before = fd_tickcount();
+    long dl_active = next_deadline( &ctx );
+    long t_after  = fd_tickcount();
+    FD_TEST( dl_active >= t_before );
+    FD_TEST( dl_active <= t_after );
+
+    /* (1b) Halted for keyswitch: next_deadline ignores parked LH (returns
+       LONG_MAX, no busy spin) and after_credit must not drain it even
+       when stem->caught_up == 1. */
+    fd_stem_context_t lh_stem = { .caught_up = 1 };
+    ctx.keyswitch_state = FD_KEYSWITCH_STATE_SWITCH_PENDING;
+    FD_TEST( next_deadline( &ctx ) == LONG_MAX );
+    int poll_in = 1;
+    int busy    = 0;
+    after_credit( &ctx, &lh_stem, &poll_in, &busy );
+    FD_TEST( fd_slow_qos_init_cnt( ctx.quic_server->qos )==1UL );
+
+    /* (1c) Before curr_epoch_info: parked LH also not drained & no spin */
+    ctx.keyswitch_state = FD_KEYSWITCH_STATE_UNLOCKED;
+    ctx.curr_epoch_info = NULL;
+    FD_TEST( next_deadline( &ctx )==LONG_MAX );
+    after_credit( &ctx, &lh_stem, &poll_in, &busy );
+    FD_TEST( fd_slow_qos_init_cnt( ctx.quic_server->qos )==1UL );
+
+    /* (1c2) While stem->caught_up == 0, even after 100+ incoming packets,
+       after_credit drains zero Long Header packets (overflow drop-tails
+       at init_cap == 32). */
+    ctx.curr_epoch_info = &epoch_info_mem;
+    lh_stem.caught_up   = 0;
+    for( ulong k=0UL; k<104UL; k++ ) {
+      after_frag( &ctx, 0UL, 6UL + k, srv_sig, sizeof(*hdr) + sizeof(init_pay), 0UL, 0UL, NULL );
+      after_credit( &ctx, &lh_stem, &poll_in, &busy );
+    }
+    ulong init_cap = ctx.quic_server->qos->init_cap;
+    FD_TEST( fd_slow_qos_init_cnt( ctx.quic_server->qos )==init_cap );
+    FD_TEST( ctx.quic_server->qos->metrics.init_drop_cnt==105UL - init_cap );
+
+    /* (1d) Once stem->caught_up == 1, after_credit drains exactly 1 LH
+       packet per call. */
+    lh_stem.caught_up = 1;
+    after_credit( &ctx, &lh_stem, &poll_in, &busy );
+    FD_TEST( fd_slow_qos_init_cnt( ctx.quic_server->qos )==init_cap - 1UL );
+
+    after_credit( &ctx, &lh_stem, &poll_in, &busy );
+    FD_TEST( fd_slow_qos_init_cnt( ctx.quic_server->qos )==init_cap - 2UL );
+
+    /* (4) Unauthenticated server conn_hs_complete closes with NOT_ADMITTED */
+    fd_slow_conn_t * unauth = test_slow_conn_create( ctx.quic_server, 99UL, FD_IP4_ADDR( 10, 0, 0, 2 ), 9002, FD_IP4_ADDR( 10, 0, 0, 1 ), 9001, FD_SLOW_CONN_STATE_ACTIVE, fd_clock_tile_now( ctx.clock ) );
+    quic_server_conn_hs_complete( &ctx, unauth, NULL, 0 );
+    FD_TEST( unauth->state == FD_SLOW_CONN_STATE_CLOSING );
+    FD_TEST( unauth->close_err_code == QUIC_CLOSE_CODE_NOT_ADMITTED );
+    FD_TEST( unauth->close_is_app );
+    FD_TEST( !unauth->app_ctx );
+
+    votor_quic_ep_fini( &ctx, ctx.quic_client );
+    votor_quic_ep_fini( &ctx, ctx.quic_server );
+    reconn_prq_delete( reconn_prq_leave( ctx.reconn_prq ) );
+    peers_delete( peers_leave( ctx.peers ) );
+  }
+
+  /* 2: Dialing more peers than net_tx[] has room for while stem==NULL (as in
+     handle_epoch / keyswitch unhalt) defers overflow peers to reconn_prq,
+     and after_credit dials them over the next ticks. */
+  {
+    static fd_votor_tile_t ctx;
+    static uchar           peers_mem_r[ 1UL<<21 ] __attribute__((aligned(128)));
+    static uchar           ci_mem_r   [ 1UL<<22 ] __attribute__((aligned(128)));
+    static uchar           reconn_mem_r[ 1UL<<19 ] __attribute__((aligned(128)));
+    static uchar           net_mem_r  [ 128UL * FD_NET_MTU ] __attribute__((aligned(FD_CHUNK_ALIGN)));
+    static fd_frag_meta_t  votor_mc[ 128 ];
+    static fd_frag_meta_t  net_mc  [ 128 ];
+
+    memset( &ctx, 0, sizeof(ctx) );
+    fd_clock_tile_init( ctx.clock );
+    ctx.peers         = peers_join( peers_new( peers_mem_r, PEERS_LG_SLOT_CNT, 42UL ) );
+    ctx.contact_infos = contact_infos_join( contact_infos_new( ci_mem_r, CONTACT_INFOS_LG_SLOT_CNT, 42UL ) );
+    ctx.reconn_prq    = reconn_prq_join( reconn_prq_new( reconn_mem_r, RECONN_MAX ) );
+    ctx.pool          = fd_votor_pool_join( fd_votor_pool_new( pool_scratch, FD_VOTOR_SLOTS_PER_WINDOW+FD_VOTOR_REWARD_SLOT_DELTA, QUIC_DGRAM_BURST, 42UL ) );
+    fd_votor_pool_from_genesis( ctx.pool, &(fd_block_id_t){ .slot = 0UL } );
+    ctx.id_key.uc[ 0 ]          = 1;
+    ctx.src_ip_addr             = FD_IP4_ADDR( 10, 0, 0, 1 );
+    ctx.client_udp_port = 9100;
+    fd_ip4_udp_hdr_init( ctx.hdr, FD_NET_MTU, ctx.src_ip_addr, ctx.client_udp_port );
+    ctx.net_out_mem    = net_mem_r;
+    ctx.net_out_chunk0 = 0UL;
+    ctx.net_out_chunk  = 0UL;
+    ctx.net_out_wmark  = ( sizeof(net_mem_r) - FD_NET_MTU ) >> FD_CHUNK_LG_SZ;
+
+    ulong const n_peers = FD_VOTOR_NET_BURST + 10UL; /* 50 peers */
+    votor_quic_limits_t lim = {
+      .conn_cnt                    = 64U,
+      .handshake_cnt               = 64U,
+      .max_hs_per_ip               = 4U,
+      .max_hs_per_slash24          = 0U,
+      .inflight_page_cnt           = 128U,
+      .max_inflight_pages_per_conn = 4U,
+      .rx_hs_ring_cnt              = 32UL,
+      .rx_init_ring_cnt            = 32UL,
+    };
+    ctx.quic_client = test_slow_with_limits( quic_mem, sizeof(quic_mem), &lim, 0, &ctx, 0 );
+    ctx.quic_server = ctx.quic_client;
+
+    test_peer( &ctx, 1, 0 ); /* self */
+    long now = fd_clock_tile_now( ctx.clock );
+    ctx.stem = NULL; /* simulate handle_epoch during_frag / keyswitch unhalt */
+    for( ulong i=0UL; i<n_peers; i++ ) {
+      peer_t * p = test_peer( &ctx, (uchar)( 2UL + i ), (ushort)( 1UL + i ) );
+      contact_info_t * ci = test_ci( &ctx, p, (ushort)( 8000U + i ) );
+      quic_client_connect( &ctx, p, ci, now );
+    }
+    /* Dials that fit whole are queued in net_tx[]; the rest are deferred in reconn_prq. */
+    ulong const n_dialed = FD_VOTOR_NET_BURST/QUIC_CLIENT_DIAL_PKT_CNT;
+    FD_TEST( ctx.net_tx_cnt == FD_VOTOR_NET_BURST );
+    FD_TEST( reconn_prq_cnt( ctx.reconn_prq ) == n_peers-n_dialed );
+    FD_TEST( ctx.quic_client->metrics.pkt_tx_cnt == FD_VOTOR_NET_BURST );
+
+    /* Each after_credit dials at most QUIC_CLIENT_RECONN_PER_TICK_MAX
+       deferred peers; the first also flushes the buffered packets. */
+    fd_frag_meta_t * mcs[ 2 ]    = { votor_mc, net_mc };
+    ulong            seqs[ 2 ]   = { 0UL, 0UL };
+    ulong            depths[ 2 ] = { 128UL, 128UL };
+    ulong            cr[ 2 ]     = { ULONG_MAX, ULONG_MAX };
+    ulong            min_cr[ 2 ] = { ULONG_MAX, ULONG_MAX };
+    int              rel[ 2 ]    = { 0, 0 };
+    fd_stem_context_t stem[ 1 ] = {{ .mcaches=mcs, .seqs=seqs, .depths=depths, .cr_avail=cr, .min_cr_avail=min_cr, .out_reliable=rel }};
+    int poll_in = 1;
+    int busy    = 0;
+    for( ulong dialed=n_dialed; dialed<n_peers; ) {
+      dialed = fd_ulong_min( dialed+QUIC_CLIENT_RECONN_PER_TICK_MAX, n_peers );
+      after_credit( &ctx, stem, &poll_in, &busy );
+      FD_TEST( ctx.net_tx_cnt==0UL );
+      FD_TEST( reconn_prq_cnt( ctx.reconn_prq )==n_peers-dialed );
+      FD_TEST( seqs[ OUT_IDX_NET ]==dialed*QUIC_CLIENT_DIAL_PKT_CNT );
+      FD_TEST( ctx.quic_client->metrics.pkt_tx_cnt==dialed*QUIC_CLIENT_DIAL_PKT_CNT );
+    }
+
+    votor_quic_ep_fini( &ctx, ctx.quic_client );
+    fd_votor_pool_delete( fd_votor_pool_leave( ctx.pool ) );
+    reconn_prq_delete( reconn_prq_leave( ctx.reconn_prq ) );
+    contact_infos_delete( contact_infos_leave( ctx.contact_infos ) );
+    peers_delete( peers_leave( ctx.peers ) );
+  }
+
+  FD_LOG_NOTICE(( "pass, test_slow_security_regressions" ));
+}
+
+/* Helper to encrypt and deliver a 1-RTT packet containing 1 DATAGRAM
+   (or 1 PING when data == NULL) to srv_ctx via after_frag. */
+static void
+test_rl_deliver_1rtt( fd_votor_tile_t * srv_ctx,
+                      fd_slow_conn_t *  tx_conn,
+                      uint              src_ip,
+                      ushort            src_port,
+                      uint              dst_ip,
+                      ushort            dst_port,
+                      uchar const *     data,
+                      ulong             data_sz,
+                      int               corrupt_tag,
+                      ulong             seq ) {
+  fd_ip4_udp_hdrs_t * hdr = fd_type_pun( srv_ctx->net_buf );
+  fd_slow_tx_pkt_t txp;
+  FD_TEST( fd_slow_tx_pkt_begin( &txp, srv_ctx->net_buf+sizeof(*hdr), sizeof(srv_ctx->net_buf)-sizeof(*hdr), tx_conn, NULL, FD_SLOW_ENC_APP ) );
+  if( data ) FD_TEST( fd_slow_tx_pkt_dgram( &txp, data, data_sz, 0 ) );
+  else       FD_TEST( fd_slow_tx_pkt_ping( &txp ) );
+  ulong pkt_sz = fd_slow_tx_pkt_finish( &txp, 0UL );
+  FD_TEST( pkt_sz );
+  if( corrupt_tag ) srv_ctx->net_buf[ sizeof(*hdr) + pkt_sz - 1UL ] ^= 0xffU;
+
+  fd_ip4_udp_hdr_init( hdr, pkt_sz, src_ip, src_port );
+  hdr->ip4->daddr     = dst_ip;
+  hdr->udp->net_dport = fd_ushort_bswap( dst_port );
+  ulong srv_sig = fd_disco_netmux_sig( 0U, (ushort)0, 0U, DST_PROTO_VOTOR_SERVER, FD_NETMUX_SIG_MIN_HDR_SZ );
+  after_frag( srv_ctx, 0UL, seq, srv_sig, sizeof(*hdr)+pkt_sz, 0UL, 0UL, NULL );
+}
+
+/* Post-AEAD per-connection incoming message rate limiter tests:
+   (a) A spamming authenticated validator hits the post-AEAD DATAGRAM
+       rate limit after VOTOR_RX_DGRAM_RL_BURST (128) and excess
+       datagrams (valid votes and BAD_SIZE/BAD_ENCODING junk) are
+       dropped before fd_vote_de, while sub-quantum 100 us steps refill
+       at 2 ms without starving.
+   (b) An honest validator on a separate connection delivers all of its
+       votes unthrottled while the spammer is exhausted at 0 tokens.
+   (c) Spoofed / unauthenticated packets bearing the honest validator's
+       exact 8-byte DCID (both off-path wrong IP/port and same IP/port
+       with forged ciphertext/tag failing AEAD) do not drain the honest
+       validator's token bucket.
+   (d) An authenticated 1-RTT PING flood hits the per-conn packet rate
+       limit (VOTOR_RX_PKT_RL_BURST) and drops excess packets before
+       frame parsing. */
+
+static void
+test_votor_rx_rate_limit( void ) {
+  static fd_votor_tile_t srv_ctx;
+  static uchar           srv_peers_mem[ 1UL<<21 ] __attribute__((aligned(128)));
+  static uchar           srv_reconn_mem[ 1UL<<19 ] __attribute__((aligned(128)));
+
+  memset( &srv_ctx, 0, sizeof(srv_ctx) );
+  fd_clock_tile_init( srv_ctx.clock );
+  long t0 = fd_clock_tile_now( srv_ctx.clock ) + 10L*1000L*1000L*1000L; /* +10s forward anchor */
+  fd_clock_tile_set( srv_ctx.clock, t0 );
+
+  /* 3 voters: stakes[2]=rank 0 (server), stakes[1]=rank 1 (honest), stakes[0]=rank 2 (spammer) */
+  fd_vote_stake_weight_t stakes[ 3 ];
+  build_stakes( stakes, 3UL, 10UL );
+  fd_epoch_info_t * epoch_info = test_epoch( stakes, 3UL, 1 );
+  memcpy( srv_ctx.id_key.uc, epoch_info->validators[ 0 ].id_key, sizeof(fd_pubkey_t) );
+
+  srv_ctx.curr_epoch_info = epoch_info;
+  srv_ctx.next_epoch_info = epoch_info;
+  srv_ctx.curr_epoch_slot = 0UL;
+  srv_ctx.next_epoch_slot = 64UL;
+  srv_ctx.epoch_slot_cnt  = 64UL;
+  srv_ctx.shred_version   = 7;
+  srv_ctx.ns_per_slot     = 400000000L;
+  srv_ctx.init            = 1;
+  srv_ctx.in_kind[ 0 ]    = IN_KIND_NET;
+  srv_ctx.peers           = peers_join( peers_new( srv_peers_mem, PEERS_LG_SLOT_CNT, 42UL ) );
+  srv_ctx.reconn_prq      = reconn_prq_join( reconn_prq_new( srv_reconn_mem, RECONN_MAX ) );
+  ulong rl_slot_max = 16UL + FD_VOTOR_REWARD_SLOT_DELTA;
+  FD_TEST( fd_votor_pool_footprint( rl_slot_max, QUIC_DGRAM_BURST )<=sizeof(pool_scratch) );
+  srv_ctx.pool            = fd_votor_pool_join( fd_votor_pool_new( pool_scratch, rl_slot_max, QUIC_DGRAM_BURST, 42UL ) );
+  FD_TEST( srv_ctx.pool );
+  fd_votor_pool_from_genesis( srv_ctx.pool, &(fd_block_id_t){ .slot = 0UL } );
+  fd_votor_pool_advance_epoch( srv_ctx.pool, epoch_info, 0UL, 0UL );
+  for( ulong i=0UL; i<REWARD_VOTE_MAX; i++ ) srv_ctx.reward_votes[ i ].slot = ULONG_MAX;
+  for( ulong i=0UL; i<FD_VOTOR_SLOTS_PER_WINDOW; i++ ) srv_ctx.reward_certs[ i ].slot = ULONG_MAX;
+
+  for( ushort rank=0; rank<3; rank++ ) {
+    fd_pubkey_t pk;
+    memcpy( pk.uc, epoch_info->validators[ rank ].id_key, sizeof(fd_pubkey_t) );
+    peer_t * p = peers_insert( srv_ctx.peers, pk );
+    test_peer_reset( p, rank, rank );
+  }
+
+  srv_ctx.quic_server = test_slow( quic_server_scratch, sizeof(quic_server_scratch), 1, &srv_ctx );
+
+  uint   srv_ip    = FD_IP4_ADDR( 10, 0, 0, 1 );
+  uint   spam_ip   = FD_IP4_ADDR( 10, 0, 0, 10 );
+  uint   honest_ip = FD_IP4_ADDR( 10, 0, 0, 11 );
+  ushort srv_port  = 9200;
+  ushort peer_port = 9100;
+  ulong  spam_cid  = 0x1111222233334444UL;
+  ulong  honest_cid = 0x5555666677778888UL;
+
+  uchar spam_sec[ 32 ]   = { 0xAA };
+  uchar honest_sec[ 32 ] = { 0xBB };
+
+  fd_slow_conn_t * spam_conn = test_slow_conn_create(
+      srv_ctx.quic_server, spam_cid, spam_ip, peer_port, srv_ip, srv_port, FD_SLOW_CONN_STATE_ACTIVE, t0 );
+  fd_slow_conn_t * honest_conn = test_slow_conn_create(
+      srv_ctx.quic_server, honest_cid, honest_ip, peer_port, srv_ip, srv_port, FD_SLOW_CONN_STATE_ACTIVE, t0 );
+  fd_slow_conn_set_app_keys( spam_conn,   spam_sec,   spam_sec   );
+  fd_slow_conn_set_app_keys( honest_conn, honest_sec, honest_sec );
+  spam_conn->hs_confirmed   = 1U;
+  honest_conn->hs_confirmed = 1U;
+  quic_server_conn_hs_complete( &srv_ctx, spam_conn,   epoch_info->validators[ 2 ].id_key, 1 );
+  quic_server_conn_hs_complete( &srv_ctx, honest_conn, epoch_info->validators[ 1 ].id_key, 1 );
+  FD_TEST( spam_conn->app_ctx );
+  FD_TEST( honest_conn->app_ctx );
+
+  /* Separate client-side TX conn structs to encrypt valid 1-RTT packets */
+  fd_slow_conn_t spam_tx[ 1 ];
+  fd_slow_conn_t honest_tx[ 1 ];
+  fd_slow_conn_init( spam_tx,   0U, 1UL, srv_ip, srv_port, spam_ip,   peer_port, 0, 0UL, 0UL, 0UL, 1280UL, 5000000000L, t0 );
+  fd_slow_conn_init( honest_tx, 1U, 2UL, srv_ip, srv_port, honest_ip, peer_port, 0, 0UL, 0UL, 0UL, 1280UL, 5000000000L, t0 );
+  spam_tx->peer_cid.len = FD_SLOW_CID_SZ;
+  FD_STORE( ulong, spam_tx->peer_cid.buf, spam_conn->our_cid );
+  honest_tx->peer_cid.len = FD_SLOW_CID_SZ;
+  FD_STORE( ulong, honest_tx->peer_cid.buf, honest_conn->our_cid );
+  spam_tx->state          = FD_SLOW_CONN_STATE_ACTIVE;
+  spam_tx->hs_confirmed   = 1U;
+  honest_tx->state        = FD_SLOW_CONN_STATE_ACTIVE;
+  honest_tx->hs_confirmed = 1U;
+  fd_slow_conn_set_app_keys( spam_tx,   spam_sec,   spam_sec   );
+  fd_slow_conn_set_app_keys( honest_tx, honest_sec, honest_sec );
+
+  /* Build real BLS-signed votes for spammer (rank 2 = stakes[0]) and honest (rank 1 = stakes[1]) */
+  fd_bls_sec_t spam_bls;
+  fd_bls_sec_t honest_bls;
+  voter_sec( &spam_bls,   0UL );
+  voter_sec( &honest_bls, 1UL );
+  fd_block_hash_t bhash;
+  memset( &bhash, 0x33, sizeof(bhash) );
+
+  fd_vote_t spam_v1 = fd_vote_construct_notar( sec_sign_bls, &spam_bls, epoch_info->validators[ 2 ].bls_key, 1UL, &bhash, 2, 7 );
+  uchar spam_v1_ser[ FD_VOTE_SER_MAX ];
+  ulong spam_v1_sz = fd_vote_ser( &spam_v1, spam_v1_ser );
+
+  fd_vote_t spam_v2 = fd_vote_construct_notar( sec_sign_bls, &spam_bls, epoch_info->validators[ 2 ].bls_key, 2UL, &bhash, 2, 7 );
+  uchar spam_v2_ser[ FD_VOTE_SER_MAX ];
+  ulong spam_v2_sz = fd_vote_ser( &spam_v2, spam_v2_ser );
+
+  uchar bad_sz_vote [ 4 ] = { 0x01, FD_VOTE_SERDE_TAG_NOTAR, 0xde, 0xad };
+  uchar bad_enc_vote[ 4 ] = { 0x00, FD_VOTE_SERDE_TAG_NOTAR, 0xde, 0xad };
+
+  /* (a) Spammer sends VOTOR_RX_DGRAM_RL_BURST (512) + 32 = 544 authenticated
+     DATAGRAMs in one burst (484 valid votes + 14 BAD_SIZE + 14 BAD_ENCODING
+     junk + 32 excess valid slot-2 votes).  First 512 pass; final 32 are
+     dropped before fd_vote_de. */
+  FD_TEST( VOTOR_RX_DGRAM_RL_BURST == 512U );
+  FD_TEST( VOTOR_RX_PKT_RL_BURST   == 512U );
+  fd_pubkey_t spam_pk;
+  fd_pubkey_t honest_pk;
+  memcpy( spam_pk.uc,   epoch_info->validators[ 2 ].id_key, sizeof(fd_pubkey_t) );
+  memcpy( honest_pk.uc, epoch_info->validators[ 1 ].id_key, sizeof(fd_pubkey_t) );
+  peer_t * spam_peer   = peers_query( srv_ctx.peers, spam_pk,   NULL );
+  peer_t * honest_peer = peers_query( srv_ctx.peers, honest_pk, NULL );
+  FD_TEST( spam_peer );
+  FD_TEST( honest_peer );
+
+  ulong seq = 0UL;
+  for( ulong i=0UL; i<484UL; i++ ) {
+    fd_clock_tile_set( srv_ctx.clock, t0 );
+    test_rl_deliver_1rtt( &srv_ctx, spam_tx, spam_ip, peer_port, srv_ip, srv_port, spam_v1_ser, spam_v1_sz, 0, seq++ );
+  }
+  for( ulong i=0UL; i<14UL; i++ ) {
+    fd_clock_tile_set( srv_ctx.clock, t0 );
+    test_rl_deliver_1rtt( &srv_ctx, spam_tx, spam_ip, peer_port, srv_ip, srv_port, bad_sz_vote, sizeof(bad_sz_vote), 0, seq++ );
+    test_rl_deliver_1rtt( &srv_ctx, spam_tx, spam_ip, peer_port, srv_ip, srv_port, bad_enc_vote, sizeof(bad_enc_vote), 0, seq++ );
+  }
+  FD_TEST( srv_ctx.metrics.datagram_rx[ FD_METRICS_ENUM_DATAGRAM_RX_RESULT_V_VOTE_IDX ]==512UL );
+  FD_TEST( srv_ctx.metrics.vote_rx[ FD_METRICS_ENUM_VOTE_RX_RESULT_V_SUCCESS_IDX ]==1UL );
+  FD_TEST( srv_ctx.metrics.vote_rx[ FD_METRICS_ENUM_VOTE_RX_RESULT_V_BAD_SIZE_IDX ]==14UL );
+  FD_TEST( srv_ctx.metrics.vote_rx[ FD_METRICS_ENUM_VOTE_RX_RESULT_V_BAD_ENCODING_IDX ]==14UL );
+  FD_TEST( srv_ctx.quic_server->metrics.dgram_rx_rl_drop_cnt==0UL );
+
+  /* Refill pkt_rl so DATAGRAM drops are isolated from pkt_rl */
+  spam_peer->pkt_rl.tokens = VOTOR_RX_PKT_RL_BURST;
+  for( ulong i=0UL; i<32UL; i++ ) {
+    fd_clock_tile_set( srv_ctx.clock, t0 );
+    test_rl_deliver_1rtt( &srv_ctx, spam_tx, spam_ip, peer_port, srv_ip, srv_port, spam_v2_ser, spam_v2_sz, 0, seq++ );
+  }
+  FD_TEST( srv_ctx.quic_server->metrics.dgram_rx_rl_drop_cnt==32UL );
+  FD_TEST( srv_ctx.metrics.datagram_rx[ FD_METRICS_ENUM_DATAGRAM_RX_RESULT_V_VOTE_IDX ]==512UL ); /* dropped before quic_server_datagram_rx / fd_vote_de */
+  FD_TEST( srv_ctx.metrics.vote_rx[ FD_METRICS_ENUM_VOTE_RX_RESULT_V_SUCCESS_IDX ]==1UL );
+
+  /* Verify tight-polling refill accuracy: sub-quantum 100 us steps before
+     VOTOR_RX_DGRAM_RL_NS_PER_TOKEN all drop; crossing 2.0 ms refills 1
+     token and succeeds. */
+  long rl_base = spam_peer->dgram_rl.ts;
+  long cur_t   = fd_clock_tile_now( srv_ctx.clock );
+  ulong sub_drops = 0UL;
+  while( cur_t + 150000L < rl_base + VOTOR_RX_DGRAM_RL_NS_PER_TOKEN ) {
+    cur_t += 100000L; /* 100 us forward step */
+    fd_clock_tile_set( srv_ctx.clock, cur_t );
+    test_rl_deliver_1rtt( &srv_ctx, spam_tx, spam_ip, peer_port, srv_ip, srv_port, spam_v2_ser, spam_v2_sz, 0, seq++ );
+    sub_drops++;
+  }
+  FD_TEST( sub_drops>=5UL );
+  FD_TEST( srv_ctx.quic_server->metrics.dgram_rx_rl_drop_cnt==32UL+sub_drops );
+  FD_TEST( srv_ctx.metrics.vote_rx[ FD_METRICS_ENUM_VOTE_RX_RESULT_V_SUCCESS_IDX ]==1UL );
+
+  cur_t = rl_base + VOTOR_RX_DGRAM_RL_NS_PER_TOKEN;
+  fd_clock_tile_set( srv_ctx.clock, cur_t );
+  test_rl_deliver_1rtt( &srv_ctx, spam_tx, spam_ip, peer_port, srv_ip, srv_port, spam_v2_ser, spam_v2_sz, 0, seq++ );
+  FD_TEST( srv_ctx.quic_server->metrics.dgram_rx_rl_drop_cnt==32UL+sub_drops );
+  FD_TEST( srv_ctx.metrics.datagram_rx[ FD_METRICS_ENUM_DATAGRAM_RX_RESULT_V_VOTE_IDX ]==513UL );
+  FD_TEST( srv_ctx.metrics.vote_rx[ FD_METRICS_ENUM_VOTE_RX_RESULT_V_SUCCESS_IDX ]==2UL );
+
+  /* (b) Honest validator B on a separate conn delivers all of its votes
+     unthrottled while spammer A sits at 0 tokens. */
+  FD_TEST( spam_peer->dgram_rl.tokens==0U );
+  for( ulong s=1UL; s<=10UL; s++ ) {
+    fd_vote_t hv = fd_vote_construct_notar( sec_sign_bls, &honest_bls, epoch_info->validators[ 1 ].bls_key, s, &bhash, 1, 7 );
+    uchar hv_ser[ FD_VOTE_SER_MAX ];
+    ulong hv_sz = fd_vote_ser( &hv, hv_ser );
+    test_rl_deliver_1rtt( &srv_ctx, honest_tx, honest_ip, peer_port, srv_ip, srv_port, hv_ser, hv_sz, 0, seq++ );
+  }
+  FD_TEST( srv_ctx.metrics.vote_rx[ FD_METRICS_ENUM_VOTE_RX_RESULT_V_SUCCESS_IDX ]==2UL+10UL );
+  FD_TEST( srv_ctx.quic_server->metrics.dgram_rx_rl_drop_cnt==32UL+sub_drops );
+  FD_TEST( honest_peer->dgram_rl.tokens >= VOTOR_RX_DGRAM_RL_BURST - 10U );
+  FD_TEST( honest_peer->dgram_rl.tokens <  VOTOR_RX_DGRAM_RL_BURST );
+
+  /* (c) Spoofed / unauthenticated packets bearing honest validator B's
+     exact 8-byte DCID must not drain honest validator B's token bucket
+     (neither off-path wrong IP/port nor same IP/port forged ciphertext
+     failing AEAD). */
+  uint save_dgram_tok = honest_peer->dgram_rl.tokens;
+  long save_dgram_ts  = honest_peer->dgram_rl.ts;
+  uint save_pkt_tok   = honest_peer->pkt_rl.tokens;
+  long save_pkt_ts    = honest_peer->pkt_rl.ts;
+  uint attacker_ip    = FD_IP4_ADDR( 198, 51, 100, 77 );
+
+  for( ulong i=0UL; i<250UL; i++ ) {
+    /* Off-path spoofed IP/port with honest_cid */
+    test_rl_deliver_1rtt( &srv_ctx, honest_tx, attacker_ip, 55555, srv_ip, srv_port, spam_v1_ser, spam_v1_sz, 1, seq++ );
+    /* Same IP/port forged AEAD tag with honest_cid */
+    test_rl_deliver_1rtt( &srv_ctx, honest_tx, honest_ip, peer_port, srv_ip, srv_port, spam_v1_ser, spam_v1_sz, 1, seq++ );
+  }
+  FD_TEST( srv_ctx.quic_server->metrics.pkt_wrong_src_cnt==250UL );
+  FD_TEST( srv_ctx.quic_server->metrics.pkt_decrypt_fail_cnt[ FD_SLOW_ENC_APP ]==250UL );
+  FD_TEST( honest_peer->dgram_rl.tokens == save_dgram_tok );
+  FD_TEST( honest_peer->dgram_rl.ts     == save_dgram_ts );
+  FD_TEST( honest_peer->pkt_rl.tokens   == save_pkt_tok );
+  FD_TEST( honest_peer->pkt_rl.ts       == save_pkt_ts );
+
+  /* Honest validator's next real vote still succeeds unthrottled. */
+  fd_vote_t hv11 = fd_vote_construct_notar( sec_sign_bls, &honest_bls, epoch_info->validators[ 1 ].bls_key, 11UL, &bhash, 1, 7 );
+  uchar hv11_ser[ FD_VOTE_SER_MAX ];
+  ulong hv11_sz = fd_vote_ser( &hv11, hv11_ser );
+  test_rl_deliver_1rtt( &srv_ctx, honest_tx, honest_ip, peer_port, srv_ip, srv_port, hv11_ser, hv11_sz, 0, seq++ );
+  FD_TEST( srv_ctx.metrics.vote_rx[ FD_METRICS_ENUM_VOTE_RX_RESULT_V_SUCCESS_IDX ]==2UL+11UL );
+  FD_TEST( srv_ctx.quic_server->metrics.dgram_rx_rl_drop_cnt==32UL+sub_drops );
+
+  /* (d) Authenticated 1-RTT PING flood hits per-peer packet rate limit
+     (VOTOR_RX_PKT_RL_BURST) and drops excess packets before frame parsing. */
+  uint  rem_pkts     = spam_peer->pkt_rl.tokens;
+  ulong pings_before = srv_ctx.quic_server->metrics.frame_rx_cnt[ FD_SLOW_FRAME_PING ];
+  ulong ping_total   = (ulong)rem_pkts + 64UL;
+  for( ulong i=0UL; i<ping_total; i++ ) {
+    fd_clock_tile_set( srv_ctx.clock, cur_t );
+    test_rl_deliver_1rtt( &srv_ctx, spam_tx, spam_ip, peer_port, srv_ip, srv_port, NULL, 0UL, 0, seq++ );
+  }
+  ulong ping_accepted = srv_ctx.quic_server->metrics.frame_rx_cnt[ FD_SLOW_FRAME_PING ] - pings_before;
+  ulong ping_dropped  = srv_ctx.quic_server->metrics.pkt_rx_rl_drop_cnt;
+  FD_TEST( ping_accepted + ping_dropped == ping_total );
+  FD_TEST( ping_dropped >= 32UL );
+
+  /* (e) Opening a 2nd concurrent rx_conn for the same peer shares peer->pkt_rl
+     and peer->dgram_rl (cannot double rate or reset exhausted tokens). */
+  fd_slow_conn_t * spam_conn2 = test_slow_conn_create(
+      srv_ctx.quic_server, 0x9999UL, spam_ip, (ushort)( peer_port + 1U ), srv_ip, srv_port, FD_SLOW_CONN_STATE_ACTIVE, cur_t );
+  fd_slow_conn_set_app_keys( spam_conn2, spam_sec, spam_sec );
+  spam_conn2->hs_confirmed = 1U;
+  quic_server_conn_hs_complete( &srv_ctx, spam_conn2, epoch_info->validators[ 2 ].id_key, 1 );
+  FD_TEST( spam_peer->rx_conn[ 0 ] == spam_conn );
+  FD_TEST( spam_peer->rx_conn[ 1 ] == spam_conn2 );
+  FD_TEST( spam_peer->pkt_rl.tokens   == 0U );
+  FD_TEST( spam_peer->dgram_rl.tokens == 0U );
+
+  fd_slow_conn_t spam_tx2[ 1 ];
+  fd_slow_conn_init( spam_tx2, 2U, 3UL, srv_ip, srv_port, spam_ip, (ushort)( peer_port + 1U ), 0, 0UL, 0UL, 0UL, 1280UL, 5000000000L, cur_t );
+  spam_tx2->peer_cid.len = FD_SLOW_CID_SZ;
+  FD_STORE( ulong, spam_tx2->peer_cid.buf, spam_conn2->our_cid );
+  spam_tx2->state        = FD_SLOW_CONN_STATE_ACTIVE;
+  spam_tx2->hs_confirmed = 1U;
+  fd_slow_conn_set_app_keys( spam_tx2, spam_sec, spam_sec );
+
+  ulong drops_before_c2 = srv_ctx.quic_server->metrics.pkt_rx_rl_drop_cnt;
+  for( ulong i=0UL; i<16UL; i++ ) {
+    fd_clock_tile_set( srv_ctx.clock, cur_t );
+    test_rl_deliver_1rtt( &srv_ctx, spam_tx2, spam_ip, (ushort)( peer_port + 1U ), srv_ip, srv_port, spam_v2_ser, spam_v2_sz, 0, seq++ );
+  }
+  FD_TEST( srv_ctx.quic_server->metrics.pkt_rx_rl_drop_cnt == drops_before_c2 + 16UL );
+
+  /* (f) quic_client outbound conns are also protected by pkt_rl against
+     1-RTT control floods. */
+  srv_ctx.quic_client = test_slow( quic_client_scratch, sizeof(quic_client_scratch), 0, &srv_ctx );
+  fd_slow_conn_t * cli_conn = test_slow_conn_create(
+      srv_ctx.quic_client, 0xAAAAUL, spam_ip, srv_port, srv_ip, peer_port, FD_SLOW_CONN_STATE_ACTIVE, cur_t );
+  fd_slow_conn_set_app_keys( cli_conn, spam_sec, spam_sec );
+  cli_conn->hs_confirmed = 1U;
+  srv_ctx.quic_client->meta_pool[ cli_conn->conn_idx ].peer_id     = spam_pk;
+  srv_ctx.quic_client->meta_pool[ cli_conn->conn_idx ].has_peer_id = 1U;
+  cli_conn->app_ctx = &srv_ctx.quic_client->meta_pool[ cli_conn->conn_idx ].peer_id;
+
+  fd_slow_conn_t cli_peer_tx[ 1 ];
+  fd_slow_conn_init( cli_peer_tx, 3U, 4UL, srv_ip, peer_port, spam_ip, srv_port, 1, 0UL, 0UL, 0UL, 1280UL, 5000000000L, cur_t );
+  cli_peer_tx->peer_cid.len = FD_SLOW_CID_SZ;
+  FD_STORE( ulong, cli_peer_tx->peer_cid.buf, cli_conn->our_cid );
+  cli_peer_tx->state        = FD_SLOW_CONN_STATE_ACTIVE;
+  cli_peer_tx->hs_confirmed = 1U;
+  fd_slow_conn_set_app_keys( cli_peer_tx, spam_sec, spam_sec );
+
+  ulong cli_sig = fd_disco_netmux_sig( 0U, (ushort)0, 0U, DST_PROTO_VOTOR_CLIENT, FD_NETMUX_SIG_MIN_HDR_SZ );
+  for( ulong i=0UL; i<16UL; i++ ) {
+    fd_clock_tile_set( srv_ctx.clock, cur_t );
+    fd_ip4_udp_hdrs_t * hdr = fd_type_pun( srv_ctx.net_buf );
+    fd_slow_tx_pkt_t txp;
+    FD_TEST( fd_slow_tx_pkt_begin( &txp, srv_ctx.net_buf+sizeof(*hdr), sizeof(srv_ctx.net_buf)-sizeof(*hdr), cli_peer_tx, NULL, FD_SLOW_ENC_APP ) );
+    FD_TEST( fd_slow_tx_pkt_ping( &txp ) );
+    ulong pkt_sz = fd_slow_tx_pkt_finish( &txp, 0UL );
+    FD_TEST( pkt_sz );
+    fd_ip4_udp_hdr_init( hdr, pkt_sz, spam_ip, srv_port );
+    hdr->ip4->daddr     = srv_ip;
+    hdr->udp->net_dport = fd_ushort_bswap( peer_port );
+    after_frag( &srv_ctx, 0UL, seq++, cli_sig, sizeof(*hdr)+pkt_sz, 0UL, 0UL, NULL );
+  }
+  FD_TEST( srv_ctx.quic_client->metrics.pkt_rx_rl_drop_cnt == 16UL );
+  FD_TEST( srv_ctx.quic_client->metrics.frame_rx_cnt[ FD_SLOW_FRAME_PING ] == 0UL );
+
+  votor_quic_ep_fini( &srv_ctx, srv_ctx.quic_client );
+  votor_quic_ep_fini( &srv_ctx, srv_ctx.quic_server );
+  fd_votor_pool_delete( fd_votor_pool_leave( srv_ctx.pool ) );
+  reconn_prq_delete( reconn_prq_leave( srv_ctx.reconn_prq ) );
+  peers_delete( peers_leave( srv_ctx.peers ) );
+  FD_LOG_NOTICE(( "pass, test_votor_rx_rate_limit" ));
+}
+
+/* Verify votor_quic_ep dead-peer detection, client 1-RTT PING keepalive
+   liveness, dedicated server handshake headroom, and protection against
+   evicting mTLS-authenticated staked validators or live client tx_conns. */
+static void
+test_votor_keepalive_liveness_and_mtls_protection( void ) {
+  FD_TEST( QUIC_SERVER_CONN_MAX == FD_VOTOR_VAT_MAX * QUIC_SERVER_CONN_PER_PEER_MAX + QUIC_SERVER_HANDSHAKE_MAX );
+  FD_TEST( quic_server_limits.conn_cnt == (uint)QUIC_SERVER_CONN_MAX );
+  FD_TEST( quic_server_limits.handshake_cnt == (uint)QUIC_SERVER_HANDSHAKE_MAX );
+
+  struct e2e_pair * p = &g_e2e;
+  e2e_pair_init( p, 3U, 2U, 0 );
+  long now = p->now;
+
+  /* Default votor mesh uses 5 s idle timeout + 2 s client PING keepalive */
+  FD_TEST( p->cli_ctx.quic_client->idle_timeout_ns == QUIC_IDLE_TIMEOUT_NS );
+  FD_TEST( p->cli_ctx.quic_client->keepalive_ns    == QUIC_CLIENT_KEEPALIVE_NS );
+  FD_TEST( p->srv_ctx.quic_server->idle_timeout_ns == QUIC_IDLE_TIMEOUT_NS );
+  FD_TEST( p->srv_ctx.quic_server->keepalive_ns    == 0L );
+
+  fd_slow_conn_t * c0 = votor_quic_ep_connect( &p->cli_ctx, p->cli_ctx.quic_client, p->srv_ip, p->srv_port, p->cli_ip, p->cli_port, p->srv_signer.pub, now );
+  FD_TEST( c0 != NULL );
+  p->cli_ctx.quic_client->meta_pool[ c0->conn_idx ].peer_id     = p->cli_peer->id_key;
+  p->cli_ctx.quic_client->meta_pool[ c0->conn_idx ].has_peer_id = 1U;
+  c0->app_ctx          = &p->cli_ctx.quic_client->meta_pool[ c0->conn_idx ].peer_id;
+  p->cli_peer->tx_conn = c0;
+  test_votor_tx_flush( &p->cli_ctx, p->cli_stem );
+
+  for( ulong iter=0UL; iter<24UL; iter++ ) {
+    e2e_pump_round( p, now );
+    if( c0->state == FD_SLOW_CONN_STATE_ACTIVE && c0->hs_confirmed && p->srv_peers[ 0 ]->rx_conn[ 0 ] ) break;
+  }
+
+  FD_TEST( c0->state == FD_SLOW_CONN_STATE_ACTIVE );
+  FD_TEST( c0->idle_timeout_ns == QUIC_IDLE_TIMEOUT_NS );
+  FD_TEST( c0->peer_idle_timeout_ns == QUIC_IDLE_TIMEOUT_NS );
+  FD_TEST( fd_slow_conn_keepalive_interval_ns( c0 ) == QUIC_CLIENT_KEEPALIVE_NS );
+  FD_TEST( p->srv_peers[ 0 ]->rx_conn[ 0 ] );
+  FD_TEST( p->srv_peers[ 0 ]->rx_conn[ 0 ]->state == FD_SLOW_CONN_STATE_ACTIVE );
+
+  /* Advance 12 s in 250 ms steps: client keepalive PINGs keep live idle
+     validator connection alive well past the 5 s idle timeout. */
+  for( uint step=0U; step<48U; step++ ) {
+    now += 250000000L;
+    test_votor_service_and_flush( &p->cli_ctx, p->cli_ctx.quic_client, p->cli_stem, 0, 1, now );
+
+    while( p->cli_rd < p->cli_seqs[ OUT_IDX_NET ] ) {
+      fd_frag_meta_t const * m = &p->cli_net_mc[ p->cli_rd & 127UL ];
+      uchar const * l2 = fd_chunk_to_laddr_const( p->cli_net_mem, m->chunk );
+      fd_ip4_udp_hdrs_t const * h = (fd_ip4_udp_hdrs_t const *)l2;
+      ulong hdr_sz = sizeof(fd_ip4_udp_hdrs_t);
+      ulong pay_sz = m->sz - hdr_sz;
+      uchar rx_buf[ FD_NET_MTU + FD_SLOW_BUF_PAD ];
+      FD_TEST( pay_sz <= FD_NET_MTU );
+      fd_memcpy( rx_buf, l2 + hdr_sz, pay_sz );
+      fd_memset( rx_buf + pay_sz, 0, FD_SLOW_BUF_PAD );
+      votor_quic_ep_rx_pkt( &p->srv_ctx, p->srv_ctx.quic_server,
+                            h->ip4->saddr, fd_ushort_bswap( h->udp->net_sport ),
+                            h->ip4->daddr, fd_ushort_bswap( h->udp->net_dport ),
+                            rx_buf, pay_sz, now );
+      p->cli_rd++;
+    }
+    test_votor_service_and_flush( &p->srv_ctx, p->srv_ctx.quic_server, p->srv_stem, 0, 1, now );
+
+    while( p->srv_rd < p->srv_seqs[ OUT_IDX_NET ] ) {
+      fd_frag_meta_t const * m = &p->srv_net_mc[ p->srv_rd & 127UL ];
+      uchar const * l2 = fd_chunk_to_laddr_const( p->srv_net_mem, m->chunk );
+      fd_ip4_udp_hdrs_t const * h = (fd_ip4_udp_hdrs_t const *)l2;
+      ulong hdr_sz = sizeof(fd_ip4_udp_hdrs_t);
+      ulong pay_sz = m->sz - hdr_sz;
+      uchar rx_buf[ FD_NET_MTU + FD_SLOW_BUF_PAD ];
+      FD_TEST( pay_sz <= FD_NET_MTU );
+      fd_memcpy( rx_buf, l2 + hdr_sz, pay_sz );
+      fd_memset( rx_buf + pay_sz, 0, FD_SLOW_BUF_PAD );
+      votor_quic_ep_rx_pkt( &p->cli_ctx, p->cli_ctx.quic_client,
+                            h->ip4->saddr, fd_ushort_bswap( h->udp->net_sport ),
+                            h->ip4->daddr, fd_ushort_bswap( h->udp->net_dport ),
+                            rx_buf, pay_sz, now );
+      p->srv_rd++;
+    }
+  }
+
+  FD_TEST( c0->state == FD_SLOW_CONN_STATE_ACTIVE );
+  FD_TEST( p->srv_peers[ 0 ]->rx_conn[ 0 ] );
+  FD_TEST( p->srv_peers[ 0 ]->rx_conn[ 0 ]->state == FD_SLOW_CONN_STATE_ACTIVE );
+  FD_TEST( p->cli_ctx.quic_client->metrics.conn_timeout_cnt == 0UL );
+  FD_TEST( p->srv_ctx.quic_server->metrics.conn_timeout_cnt == 0UL );
+  FD_TEST( p->srv_ctx.quic_server->metrics.frame_rx_cnt[ FD_SLOW_FRAME_PING ] >= 4UL );
+
+  /* Connect second staked client c1 to fill the 2-slot mTLS server pool */
+  static uchar cli1_scratch[ 1UL<<20 ] __attribute__((aligned(128)));
+  static uchar cli2_scratch[ 1UL<<20 ] __attribute__((aligned(128)));
+  fd_tls_sign_t cli1_tls = { .ctx = &p->cli_signer[ 1 ], .sign_fn = test_e2e_ed25519_sign };
+  fd_tls_sign_t cli2_tls = { .ctx = &p->cli_signer[ 2 ], .sign_fn = test_e2e_ed25519_sign };
+  uchar seed1[ 32 ] = { 0xE1 };
+  uchar seed2[ 32 ] = { 0xE2 };
+  FD_TEST( votor_quic_ep_footprint( &p->lim, 0 )<=sizeof(cli1_scratch) );
+  FD_TEST( votor_quic_ep_footprint( &p->lim, 0 )<=sizeof(cli2_scratch) );
+  votor_quic_ep_t * ep1 = votor_quic_ep_init( cli1_scratch, &p->lim, 0, 0, cli1_tls, p->cli_signer[ 1 ].pub, seed1, 0, now );
+  votor_quic_ep_t * ep2 = votor_quic_ep_init( cli2_scratch, &p->lim, 0, 0, cli2_tls, p->cli_signer[ 2 ].pub, seed2, 0, now );
+  FD_TEST( ep1 );
+  FD_TEST( ep2 );
+
+  fd_slow_conn_t * c1 = votor_quic_ep_connect( &p->cli_ctx, ep1, p->srv_ip, p->srv_port, p->cli_ip, (ushort)( p->cli_port + 1U ), p->srv_signer.pub, now );
+  FD_TEST( c1 != NULL );
+  test_votor_tx_flush( &p->cli_ctx, p->cli_stem );
+  for( ulong iter=0UL; iter<24UL; iter++ ) {
+    while( p->cli_rd < p->cli_seqs[ OUT_IDX_NET ] ) {
+      fd_frag_meta_t const * m = &p->cli_net_mc[ p->cli_rd & 127UL ];
+      uchar const * l2 = fd_chunk_to_laddr_const( p->cli_net_mem, m->chunk );
+      fd_ip4_udp_hdrs_t const * h = (fd_ip4_udp_hdrs_t const *)l2;
+      ulong hdr_sz = sizeof(fd_ip4_udp_hdrs_t);
+      ulong pay_sz = m->sz - hdr_sz;
+      uchar rx_buf[ FD_NET_MTU + FD_SLOW_BUF_PAD ];
+      FD_TEST( pay_sz <= FD_NET_MTU );
+      fd_memcpy( rx_buf, l2 + hdr_sz, pay_sz );
+      fd_memset( rx_buf + pay_sz, 0, FD_SLOW_BUF_PAD );
+      votor_quic_ep_rx_pkt( &p->srv_ctx, p->srv_ctx.quic_server,
+                            h->ip4->saddr, fd_ushort_bswap( h->udp->net_sport ),
+                            h->ip4->daddr, fd_ushort_bswap( h->udp->net_dport ),
+                            rx_buf, pay_sz, now );
+      p->cli_rd++;
+    }
+    test_votor_service_and_flush( &p->srv_ctx, p->srv_ctx.quic_server, p->srv_stem, 1, 1, now );
+
+    while( p->srv_rd < p->srv_seqs[ OUT_IDX_NET ] ) {
+      fd_frag_meta_t const * m = &p->srv_net_mc[ p->srv_rd & 127UL ];
+      uchar const * l2 = fd_chunk_to_laddr_const( p->srv_net_mem, m->chunk );
+      fd_ip4_udp_hdrs_t const * h = (fd_ip4_udp_hdrs_t const *)l2;
+      ulong hdr_sz = sizeof(fd_ip4_udp_hdrs_t);
+      ulong pay_sz = m->sz - hdr_sz;
+      uchar rx_buf[ FD_NET_MTU + FD_SLOW_BUF_PAD ];
+      FD_TEST( pay_sz <= FD_NET_MTU );
+      fd_memcpy( rx_buf, l2 + hdr_sz, pay_sz );
+      fd_memset( rx_buf + pay_sz, 0, FD_SLOW_BUF_PAD );
+      votor_quic_ep_rx_pkt( &p->cli_ctx, ep1,
+                            h->ip4->saddr, fd_ushort_bswap( h->udp->net_sport ),
+                            h->ip4->daddr, fd_ushort_bswap( h->udp->net_dport ),
+                            rx_buf, pay_sz, now );
+      p->srv_rd++;
+    }
+    test_votor_service_and_flush( &p->cli_ctx, ep1, p->cli_stem, 1, 1, now );
+    if( c1->state == FD_SLOW_CONN_STATE_ACTIVE && p->srv_peers[ 1 ]->rx_conn[ 0 ] ) break;
+  }
+
+  FD_TEST( p->srv_ctx.quic_server->conn_free_cnt == 0U );
+  FD_TEST( p->srv_ctx.quic_server->lru_cnt == 0U );
+
+  /* Third Initial arriving at a full mTLS quic_server MUST NOT evict
+     either established staked validator. */
+  fd_slow_conn_t * c2 = votor_quic_ep_connect( &p->cli_ctx, ep2, p->srv_ip, p->srv_port, p->cli_ip, (ushort)( p->cli_port + 2U ), p->srv_signer.pub, now );
+  FD_TEST( c2 != NULL );
+  test_votor_tx_flush( &p->cli_ctx, p->cli_stem );
+  while( p->cli_rd < p->cli_seqs[ OUT_IDX_NET ] ) {
+    fd_frag_meta_t const * m = &p->cli_net_mc[ p->cli_rd & 127UL ];
+    uchar const * l2 = fd_chunk_to_laddr_const( p->cli_net_mem, m->chunk );
+    fd_ip4_udp_hdrs_t const * h = (fd_ip4_udp_hdrs_t const *)l2;
+    ulong hdr_sz = sizeof(fd_ip4_udp_hdrs_t);
+    ulong pay_sz = m->sz - hdr_sz;
+    uchar rx_buf[ FD_NET_MTU + FD_SLOW_BUF_PAD ];
+    FD_TEST( pay_sz <= FD_NET_MTU );
+    fd_memcpy( rx_buf, l2 + hdr_sz, pay_sz );
+    fd_memset( rx_buf + pay_sz, 0, FD_SLOW_BUF_PAD );
+    votor_quic_ep_rx_pkt( &p->srv_ctx, p->srv_ctx.quic_server,
+                          h->ip4->saddr, fd_ushort_bswap( h->udp->net_sport ),
+                          h->ip4->daddr, fd_ushort_bswap( h->udp->net_dport ),
+                          rx_buf, pay_sz, now );
+    p->cli_rd++;
+  }
+  test_votor_service_and_flush( &p->srv_ctx, p->srv_ctx.quic_server, p->srv_stem, 1, 0, now );
+
+  FD_TEST( p->srv_ctx.quic_server->metrics.conn_lru_evicted_cnt == 0UL );
+  FD_TEST( p->srv_ctx.quic_server->metrics.conn_err_no_slots_cnt >= 1UL );
+  FD_TEST( p->srv_peers[ 0 ]->rx_conn[ 0 ] != NULL );
+  FD_TEST( p->srv_peers[ 0 ]->rx_conn[ 0 ]->state == FD_SLOW_CONN_STATE_ACTIVE );
+  FD_TEST( p->srv_peers[ 1 ]->rx_conn[ 0 ] != NULL );
+  FD_TEST( p->srv_peers[ 1 ]->rx_conn[ 0 ]->state == FD_SLOW_CONN_STATE_ACTIVE );
+  FD_TEST( p->srv_peers[ 2 ]->rx_conn[ 0 ] == NULL );
+
+  /* Full quic_client pool MUST NOT evict live staked tx_conns */
+  fd_slow_conn_t * c_extra = votor_quic_ep_connect( &p->cli_ctx, p->cli_ctx.quic_client, p->srv_ip, (ushort)( p->srv_port + 1U ), p->cli_ip, p->cli_port, p->srv_signer.pub, now );
+  FD_TEST( c_extra != NULL );
+  FD_TEST( p->cli_ctx.quic_client->conn_free_cnt == 0U );
+  FD_TEST( votor_quic_ep_connect( &p->cli_ctx, p->cli_ctx.quic_client, p->srv_ip, (ushort)( p->srv_port + 2U ), p->cli_ip, p->cli_port, p->srv_signer.pub, now ) == NULL );
+  FD_TEST( p->cli_ctx.quic_client->metrics.conn_lru_evicted_cnt == 0UL );
+  FD_TEST( p->cli_ctx.quic_client->metrics.conn_err_no_slots_cnt >= 1UL );
+  FD_TEST( c0->state == FD_SLOW_CONN_STATE_ACTIVE );
+
+  /* Dead/partitioned peer detection: stop forwarding packets and advance
+     past 5 s idle timeout -> client finalizes tx_conn and schedules
+     reconn_prq, and server reaps zombie rx_conn slots. */
+  now += QUIC_IDLE_TIMEOUT_NS + 1000000000L;
+  test_votor_service_and_flush( &p->cli_ctx, p->cli_ctx.quic_client, p->cli_stem, 0, 1, now );
+  test_votor_service_and_flush( &p->srv_ctx, p->srv_ctx.quic_server, p->srv_stem, 0, 1, now );
+
+  FD_TEST( p->cli_ctx.quic_client->metrics.conn_timeout_cnt >= 1UL );
+  FD_TEST( p->cli_peer->tx_conn == NULL );
+  FD_TEST( p->cli_peer->reconn_pending == 1 );
+  FD_TEST( reconn_prq_cnt( p->cli_ctx.reconn_prq ) >= 1UL );
+  FD_TEST( p->srv_ctx.quic_server->metrics.conn_timeout_cnt >= 2UL );
+  FD_TEST( p->srv_peers[ 0 ]->rx_conn[ 0 ] == NULL );
+  FD_TEST( p->srv_peers[ 1 ]->rx_conn[ 0 ] == NULL );
+
+  votor_quic_ep_fini( &p->cli_ctx, ep2 );
+  votor_quic_ep_fini( &p->cli_ctx, ep1 );
+  e2e_pair_fini( p );
+  FD_LOG_NOTICE(( "pass, test_votor_keepalive_liveness_and_mtls_protection" ));
+}
+
+/* Wave 3 Votor consensus hardening tests:
+   (a) Staked gossip-IP allowlist + QUIC_SERVER_OFFLIST_HS_MAX (8) cap
+       protects quic_sign under off-list floods while allowlisted IPs bypass.
+   (b) Two-phase Retry Bloom avoids poisoning on bad-AEAD Initials, and
+       FD_SLOW_RETRY_ERR_EXPIRED drops silently with zero TX reflection.
+   (c) Keyswitch preserves 1-RTT consensus votes on surviving rx_conns
+       while dropping Long Headers in after_frag and flushing parked LH
+       qos rings on SWITCH_PENDING. */
+
+struct test_counting_signer {
+  uchar priv[ 32 ];
+  uchar pub [ 32 ];
+  ulong sign_cnt;
+};
+
+static void
+test_counting_ed25519_sign( void *      ctx,
+                            uchar       sig[ FD_ED25519_SIG_SZ ],
+                            uchar const msg[ FD_TLS_CV_SIGN_SZ ] ) {
+  struct test_counting_signer * s = ctx;
+  s->sign_cnt++;
+  fd_sha512_t sha[ 1 ];
+  fd_ed25519_sign( sig, msg, FD_TLS_CV_SIGN_SZ, s->pub, s->priv, sha );
+}
+
+/* test_build_client_initial writes the Initial packets of a ClientHello,
+   each padded to FD_SLOW_MTU_MIN bytes. */
+
+static void
+test_build_client_initial( uchar                 out[ QUIC_CLIENT_DIAL_PKT_CNT ][ FD_SLOW_MTU_MIN ],
+                           ulong                 odcid_u,
+                           uchar const *         opt_tok,
+                           ulong                 opt_tok_len,
+                           ulong                 rscid_u,
+                           fd_slow_tls_t const * cli_tls,
+                           long                  now ) {
+  fd_slow_conn_t c;
+  fd_slow_hs_t   h;
+  fd_memset( &c, 0, sizeof(c) );
+  fd_memset( &h, 0, sizeof(h) );
+  fd_slow_conn_init( &c, 0U, odcid_u ^ 0x55555555UL, 0x0a000001U, 9400, 0x0a000002U, 9300,
+                     0, 0UL, 0UL, 0UL, 1280UL, 5000000000L, now );
+  uchar odcid[ FD_SLOW_CID_SZ ];
+  FD_STORE( ulong, odcid, odcid_u );
+  FD_TEST( fd_slow_hs_client_init( &c, &h, cli_tls, 0U, odcid, NULL, 2000000L, now ) == 0 );
+  if( opt_tok && opt_tok_len ) {
+    FD_TEST( opt_tok_len <= FD_SLOW_RETRY_TOKEN_CAP );
+    fd_memcpy( h.retry_token, opt_tok, opt_tok_len );
+    h.retry_token_len = (ushort)(opt_tok_len & 0x3ffUL);
+    c.peer_cid.len    = FD_SLOW_CID_SZ;
+    FD_STORE( ulong, c.peer_cid.buf, rscid_u );
+    fd_slow_hs_derive_init_keys( &h, c.peer_cid.buf, c.peer_cid.len, 0 );
+  }
+  for( ulong i=0UL; i<QUIC_CLIENT_DIAL_PKT_CNT; i++ ) {
+    FD_TEST( fd_slow_hs_tx_pkt( &c, &h, out[ i ], FD_SLOW_MTU_MIN, NULL, 0U, now, NULL )==FD_SLOW_MTU_MIN );
+  }
+  FD_TEST( !fd_slow_tls_tx_has_pending( &h.tls, FD_SLOW_ENC_INITIAL ) );
+  fd_slow_hs_fini( &h, NULL, &c.cc );
+  fd_slow_conn_fini( &c, NULL );
+}
+
+static void
+test_votor_wave3_hardening( void ) {
+  /* Verify raised production handshake and QoS ring capacities */
+  FD_TEST( quic_client_limits.handshake_cnt   == 2048U  );
+  FD_TEST( quic_client_limits.rx_hs_ring_cnt  == 2048UL );
+  FD_TEST( quic_client_limits.rx_init_ring_cnt== 2048UL );
+  FD_TEST( quic_server_limits.rx_hs_ring_cnt  == 2048UL );
+  FD_TEST( quic_server_limits.rx_init_ring_cnt== 2048UL );
+
+  /* (a) & (b): Off-list HS cap + allowlist bypass + 2-phase Retry + silent ERR_EXPIRED */
+  {
+    static fd_votor_tile_t ctx;
+    static uchar           srv_scratch[ 1UL<<22 ] __attribute__((aligned(4096)));
+    static uchar           cli_scratch[ 1UL<<21 ] __attribute__((aligned(4096)));
+    static uchar           peers_m    [ 1UL<<21 ] __attribute__((aligned(128)));
+    static uchar           pips_m     [ 1UL<<18 ] __attribute__((aligned(128)));
+    static uchar           ci_m       [ 1UL<<22 ] __attribute__((aligned(128)));
+    static uchar           reconn_m   [ 1UL<<18 ] __attribute__((aligned(128)));
+
+    memset( &ctx, 0, sizeof(ctx) );
+    fd_clock_tile_init( ctx.clock );
+    long now = fd_clock_tile_now( ctx.clock ) + 10L*1000L*1000L*1000L;
+    fd_clock_tile_set( ctx.clock, now );
+
+    ctx.peers         = peers_join( peers_new( peers_m, PEERS_LG_SLOT_CNT, 42UL ) );
+    ctx.peer_ips      = peer_ips_join( peer_ips_new( pips_m, PEER_IPS_LG_SLOT_CNT, 42UL ) );
+    ctx.contact_infos = contact_infos_join( contact_infos_new( ci_m, CONTACT_INFOS_LG_SLOT_CNT, 42UL ) );
+    ctx.reconn_prq    = reconn_prq_join( reconn_prq_new( reconn_m, RECONN_MAX ) );
+    ctx.curr_epoch_info = &epoch_info_mem;
+
+    struct test_counting_signer srv_sig = {0};
+    struct test_counting_signer cli_sig = {0};
+    fd_sha512_t sha[ 1 ];
+    memset( srv_sig.priv, 0x41, 32UL );
+    fd_ed25519_public_from_private( srv_sig.pub, srv_sig.priv, sha );
+    memset( cli_sig.priv, 0x42, 32UL );
+    fd_ed25519_public_from_private( cli_sig.pub, cli_sig.priv, sha );
+    memcpy( ctx.id_key.uc, srv_sig.pub, 32UL );
+
+    votor_quic_limits_t lim = {
+      .conn_cnt                    = 64U,
+      .handshake_cnt               = 32U,
+      .max_hs_per_ip               = 4U,
+      .max_hs_per_slash24          = 32U,
+      .inflight_page_cnt           = 128U,
+      .max_inflight_pages_per_conn = 4U,
+      .rx_hs_ring_cnt              = 32UL,
+      .rx_init_ring_cnt            = 32UL,
+    };
+    uchar seed_s[ 32 ] = { 0x31 };
+    uchar seed_c[ 32 ] = { 0x32 };
+    fd_tls_sign_t s_fn = { .ctx = &srv_sig, .sign_fn = test_counting_ed25519_sign };
+    fd_tls_sign_t c_fn = { .ctx = &cli_sig, .sign_fn = test_counting_ed25519_sign };
+
+    FD_TEST( votor_quic_ep_footprint( &lim, 1 )<=sizeof(srv_scratch) );
+    FD_TEST( votor_quic_ep_footprint( &lim, 0 )<=sizeof(cli_scratch) );
+    ctx.quic_server = votor_quic_ep_init( srv_scratch, &lim, 1, 0 /* retry off for (a) */, s_fn, srv_sig.pub, seed_s, 1, now );
+    ctx.quic_client = votor_quic_ep_init( cli_scratch, &lim, 0, 0, c_fn, cli_sig.pub, seed_c, 1, now );
+    FD_TEST( ctx.quic_server );
+    FD_TEST( ctx.quic_client );
+
+    /* Add two ranked staked peers sharing staked_ip to test refcount allowlist */
+    uint staked_ip = FD_IP4_ADDR( 10, 77, 0, 100 );
+    uint srv_ip    = FD_IP4_ADDR( 10, 77, 0, 1 );
+    peer_t * p1 = test_peer( &ctx, 10, 1 );
+    peer_t * p2 = test_peer( &ctx, 11, 2 );
+    peer_ip_allowlist_set( &ctx, p1, staked_ip );
+    peer_ip_allowlist_set( &ctx, p2, staked_ip );
+    FD_TEST( peer_ip_allowlist_contains( &ctx, staked_ip ) );
+    peer_ip_allowlist_set( &ctx, p2, 0U );
+    FD_TEST( peer_ip_allowlist_contains( &ctx, staked_ip ) ); /* ref_cnt still 1 */
+
+    /* Flood QUIC_SERVER_OFFLIST_HS_MAX + 4 distinct off-list IPs */
+    uchar init_buf[ QUIC_CLIENT_DIAL_PKT_CNT ][ FD_SLOW_MTU_MIN ];
+    for( uint i=0U; i<QUIC_SERVER_OFFLIST_HS_MAX + 4U; i++ ) {
+      uint  off_ip = FD_IP4_ADDR( 198, 51, 100, (uchar)( 1U + i ) );
+      test_build_client_initial( init_buf, 0x1000UL + i, NULL, 0UL, 0UL, ctx.quic_client->tls, now );
+      for( ulong j=0UL; j<QUIC_CLIENT_DIAL_PKT_CNT; j++ ) {
+        votor_quic_process_lh_dgram( &ctx, ctx.quic_server, off_ip, (ushort)( 50000U + i ), srv_ip, 9400, init_buf[ j ], FD_SLOW_MTU_MIN, now );
+      }
+    }
+    FD_TEST( ctx.quic_server->offlist_hs_cnt == QUIC_SERVER_OFFLIST_HS_MAX );
+    FD_TEST( ctx.quic_server->metrics.hs_active_cnt == (ulong)QUIC_SERVER_OFFLIST_HS_MAX );
+    FD_TEST( ctx.quic_server->metrics.hs_err_peer_limit_cnt == 4UL*QUIC_CLIENT_DIAL_PKT_CNT );
+    /* Excess off-list Initials never reached quic_sign */
+    FD_TEST( srv_sig.sign_cnt == (ulong)QUIC_SERVER_OFFLIST_HS_MAX );
+
+    /* Allowlisted staked IP bypasses saturated off-list cap immediately */
+    test_build_client_initial( init_buf, 0x9999UL, NULL, 0UL, 0UL, ctx.quic_client->tls, now );
+    for( ulong j=0UL; j<QUIC_CLIENT_DIAL_PKT_CNT; j++ ) {
+      votor_quic_process_lh_dgram( &ctx, ctx.quic_server, staked_ip, 51000, srv_ip, 9400, init_buf[ j ], FD_SLOW_MTU_MIN, now );
+    }
+    FD_TEST( ctx.quic_server->offlist_hs_cnt == QUIC_SERVER_OFFLIST_HS_MAX );
+    FD_TEST( ctx.quic_server->metrics.hs_active_cnt == (ulong)QUIC_SERVER_OFFLIST_HS_MAX + 1UL );
+    FD_TEST( srv_sig.sign_cnt == (ulong)QUIC_SERVER_OFFLIST_HS_MAX + 1UL );
+
+    /* Advance past hs_ttl_ns so all handshakes time out and offlist_hs_cnt returns to 0 */
+    now += ctx.quic_server->hs_ttl_ns + 1000000000L;
+    fd_clock_tile_set( ctx.clock, now );
+    votor_quic_ep_service_timers( &ctx, ctx.quic_server, now );
+    FD_TEST( ctx.quic_server->offlist_hs_cnt == 0U );
+    FD_TEST( ctx.quic_server->metrics.hs_active_cnt == 0UL );
+
+    /* (b) Two-phase Retry Bloom + silent ERR_EXPIRED */
+    ctx.quic_server->retry_enabled = 1U;
+    uint   c_ip   = staked_ip;
+    ushort c_port = 52000;
+    ulong  odcid  = 0xabcdef0123456789UL;
+    ulong  rscid  = 0x1122334455667788UL;
+    uchar  odcid_b[ FD_SLOW_CID_SZ ];
+    FD_STORE( ulong, odcid_b, odcid );
+    uchar  tok[ FD_SLOW_RETRY_TOKEN_SZ ];
+    FD_TEST( fd_slow_retry_token_mint( ctx.quic_server->retry, tok, c_ip, c_port, rscid, odcid_b, FD_SLOW_CID_SZ, now, ctx.quic_server->retry_ttl_ns ) == FD_SLOW_RETRY_TOKEN_SZ );
+
+    /* Build valid post-Retry Initial, corrupt ciphertext -> trial_initial fails,
+       Retry Bloom MUST NOT be committed. */
+    test_build_client_initial( init_buf, odcid, tok, sizeof(tok), rscid, ctx.quic_client->tls, now );
+    uchar bad_init[ FD_SLOW_MTU_MIN ];
+    fd_memcpy( bad_init, init_buf[ 0 ], sizeof(bad_init) );
+    bad_init[ sizeof(bad_init) - 1UL ] ^= 0xffU;
+    votor_quic_process_lh_dgram( &ctx, ctx.quic_server, c_ip, c_port, srv_ip, 9400, bad_init, sizeof(bad_init), now );
+    FD_TEST( ctx.quic_server->retry->slots[ ctx.quic_server->retry->cur_slot ].bloom_cnt == 0UL );
+
+    /* Genuine Initial with the same token still succeeds and commits Bloom */
+    votor_quic_process_lh_dgram( &ctx, ctx.quic_server, c_ip, c_port, srv_ip, 9400, init_buf[ 0 ], FD_SLOW_MTU_MIN, now );
+    FD_TEST( ctx.quic_server->retry->slots[ ctx.quic_server->retry->cur_slot ].bloom_cnt == 1UL );
+
+    /* Expired Retry token drops silently with ZERO TX packets */
+    uchar exp_tok[ FD_SLOW_RETRY_TOKEN_SZ ];
+    ulong rscid2 = 0x2233445566778899UL;
+    FD_TEST( fd_slow_retry_token_mint( ctx.quic_server->retry, exp_tok, c_ip, (ushort)( c_port + 1U ), rscid2, odcid_b, FD_SLOW_CID_SZ, now, 1000000L ) == FD_SLOW_RETRY_TOKEN_SZ );
+    test_build_client_initial( init_buf, odcid, exp_tok, sizeof(exp_tok), rscid2, ctx.quic_client->tls, now );
+    ulong tx_before = ctx.quic_server->metrics.pkt_tx_cnt;
+    votor_quic_process_lh_dgram( &ctx, ctx.quic_server, c_ip, (ushort)( c_port + 1U ), srv_ip, 9400, init_buf[ 0 ], FD_SLOW_MTU_MIN, now + 2000000L );
+    FD_TEST( ctx.quic_server->metrics.conn_err_retry_expired_cnt == 1UL );
+    FD_TEST( ctx.quic_server->metrics.pkt_tx_cnt == tx_before );
+
+    votor_quic_ep_fini( &ctx, ctx.quic_client );
+    votor_quic_ep_fini( &ctx, ctx.quic_server );
+    reconn_prq_delete( reconn_prq_leave( ctx.reconn_prq ) );
+    contact_infos_delete( contact_infos_leave( ctx.contact_infos ) );
+    peer_ips_delete( peer_ips_leave( ctx.peer_ips ) );
+    peers_delete( peers_leave( ctx.peers ) );
+  }
+
+  /* (c) Keyswitch 1-RTT preservation & parked LH qos flush on SWITCH_PENDING */
+  {
+    static fd_votor_tile_t ctx;
+    static uchar           peers_m[ 1UL<<21 ] __attribute__((aligned(128)));
+    static uchar           reconn_m[ 1UL<<18 ] __attribute__((aligned(128)));
+    static uchar           mleaders_m[ FD_MULTI_EPOCH_LEADERS_FOOTPRINT ] __attribute__((aligned(FD_MULTI_EPOCH_LEADERS_ALIGN)));
+    static fd_keyswitch_t  av_ks[ 1 ];
+    memset( &ctx, 0, sizeof(ctx) );
+    fd_clock_tile_init( ctx.clock );
+    long now = fd_clock_tile_now( ctx.clock ) + 10L*1000L*1000L*1000L;
+    fd_clock_tile_set( ctx.clock, now );
+
+    fd_vote_stake_weight_t stakes[ 3 ];
+    build_stakes( stakes, 3UL, 10UL );
+    fd_epoch_info_t * epoch_info = test_epoch( stakes, 3UL, 1 );
+    memcpy( ctx.id_key.uc, epoch_info->validators[ 0 ].id_key, sizeof(fd_pubkey_t) );
+    ctx.curr_epoch_info = epoch_info;
+    ctx.next_epoch_info = epoch_info;
+    ctx.curr_epoch_slot = 0UL;
+    ctx.next_epoch_slot = 64UL;
+    ctx.epoch_slot_cnt  = 64UL;
+    ctx.shred_version   = 7;
+    ctx.ns_per_slot     = 400000000L;
+    ctx.init            = 1;
+    ctx.in_kind[ 0 ]    = IN_KIND_NET;
+    ctx.peers           = peers_join( peers_new( peers_m, PEERS_LG_SLOT_CNT, 42UL ) );
+    ctx.reconn_prq      = reconn_prq_join( reconn_prq_new( reconn_m, RECONN_MAX ) );
+    ctx.mleaders        = fd_multi_epoch_leaders_join( fd_multi_epoch_leaders_new( mleaders_m ) );
+    ulong smax = 16UL + FD_VOTOR_REWARD_SLOT_DELTA;
+    ctx.pool            = fd_votor_pool_join( fd_votor_pool_new( pool_scratch, smax, QUIC_DGRAM_BURST, 42UL ) );
+    ctx.votor           = fd_votor_loop_join( fd_votor_loop_new( votor_scratch, smax, 42UL ) );
+    fd_votor_pool_from_genesis( ctx.pool, &(fd_block_id_t){ .slot = 0UL } );
+    fd_votor_pool_advance_epoch( ctx.pool, epoch_info, 0UL, 0UL );
+    fd_votor_loop_init( ctx.votor, &(fd_block_id_t){ .slot = 0UL }, now, ctx.ns_per_slot, 7, capture_sign_bls, NULL );
+    fd_votor_loop_advance_epoch( ctx.votor, ctx.ns_per_slot, 0UL,  0UL, NULL );
+    fd_votor_loop_advance_epoch( ctx.votor, ctx.ns_per_slot, 0UL, 64UL, NULL );
+    ctx.auth_vtr_keyswitch = fd_keyswitch_join( fd_keyswitch_new( av_ks, FD_KEYSWITCH_STATE_UNLOCKED ) );
+    ctx.id_keyswitch       = fd_keyswitch_join( fd_keyswitch_new( id_keyswitch_mem, FD_KEYSWITCH_STATE_LOCKED ) );
+    for( ulong i=0UL; i<REWARD_VOTE_MAX; i++ ) ctx.reward_votes[ i ].slot = ULONG_MAX;
+    for( ulong i=0UL; i<FD_VOTOR_SLOTS_PER_WINDOW; i++ ) ctx.reward_certs[ i ].slot = ULONG_MAX;
+    for( ushort r=0; r<3; r++ ) {
+      fd_pubkey_t pk;
+      memcpy( pk.uc, epoch_info->validators[ r ].id_key, sizeof(fd_pubkey_t) );
+      peer_t * p = peers_insert( ctx.peers, pk );
+      test_peer_reset( p, r, r );
+    }
+
+    ctx.quic_client = test_slow( quic_client_scratch, sizeof(quic_client_scratch), 0, &ctx );
+    ctx.quic_server = test_slow( quic_server_scratch, sizeof(quic_server_scratch), 1, &ctx );
+
+    uint srv_ip = FD_IP4_ADDR( 10, 99, 0, 1 );
+    uint peer_ip = FD_IP4_ADDR( 10, 99, 0, 2 );
+    uchar app_sec[ 32 ] = { 0xCC };
+    fd_slow_conn_t * rx_c = test_slow_conn_create( ctx.quic_server, 0x7777UL, peer_ip, 9100, srv_ip, 9200, FD_SLOW_CONN_STATE_ACTIVE, now );
+    fd_slow_conn_set_app_keys( rx_c, app_sec, app_sec );
+    rx_c->hs_confirmed = 1U;
+    quic_server_conn_hs_complete( &ctx, rx_c, epoch_info->validators[ 1 ].id_key, 1 );
+
+    fd_slow_conn_t tx_c[ 1 ];
+    fd_slow_conn_init( tx_c, 0U, 1UL, srv_ip, 9200, peer_ip, 9100, 0, 0UL, 0UL, 0UL, 1280UL, 5000000000L, now );
+    tx_c->peer_cid.len = FD_SLOW_CID_SZ;
+    FD_STORE( ulong, tx_c->peer_cid.buf, rx_c->our_cid );
+    tx_c->state        = FD_SLOW_CONN_STATE_ACTIVE;
+    tx_c->hs_confirmed = 1U;
+    fd_slow_conn_set_app_keys( tx_c, app_sec, app_sec );
+
+    /* Park a Long Header Initial before SWITCH_PENDING */
+    uchar init_pay[ 1200 ];
+    memset( init_pay, 0, sizeof(init_pay) );
+    init_pay[  0 ] = 0xc3U;
+    init_pay[  4 ] = 0x01U;
+    init_pay[  5 ] = 0x08U;
+    init_pay[ 14 ] = 0x08U;
+    ulong srv_sig_net = fd_disco_netmux_sig( 0U, (ushort)0, 0U, DST_PROTO_VOTOR_SERVER, FD_NETMUX_SIG_MIN_HDR_SZ );
+    fd_ip4_udp_hdrs_t * hdr = fd_type_pun( ctx.net_buf );
+    fd_ip4_udp_hdr_init( hdr, sizeof(init_pay), peer_ip, 9101 );
+    hdr->ip4->daddr     = srv_ip;
+    hdr->udp->net_dport = fd_ushort_bswap( 9200 );
+    fd_memcpy( ctx.net_buf + sizeof(*hdr), init_pay, sizeof(init_pay) );
+    after_frag( &ctx, 0UL, 0UL, srv_sig_net, sizeof(*hdr) + sizeof(init_pay), 0UL, 0UL, NULL );
+    FD_TEST( fd_slow_qos_init_cnt( ctx.quic_server->qos ) == 1UL );
+
+    /* Enter SWITCH_PENDING -> COMPLETED (halted until UNHALT_PENDING) */
+    ctx.vote_history_fd_dir = -1;
+    ctx.replay_in_seq = 1UL;
+    ctx.id_keyswitch->param = 1UL;
+    memcpy( ctx.id_keyswitch->bytes, epoch_info->validators[ 2 ].id_key, sizeof(fd_pubkey_t) );
+    fd_keyswitch_state( ctx.id_keyswitch, FD_KEYSWITCH_STATE_SWITCH_PENDING );
+    during_housekeeping( &ctx );
+    FD_TEST( ctx.keyswitch_state == FD_KEYSWITCH_STATE_COMPLETED );
+    FD_TEST( rx_c->state == FD_SLOW_CONN_STATE_ACTIVE );
+    /* Parked LH qos ring was flushed on SWITCH_PENDING */
+    FD_TEST( fd_slow_qos_init_cnt( ctx.quic_server->qos ) == 0UL );
+    /* before_frag keeps IN_KIND_NET open during keyswitch */
+    FD_TEST( !before_frag( &ctx, 0UL, 1UL, srv_sig_net ) );
+
+    /* New Long Header Initial arriving during keyswitch is dropped in after_frag */
+    fd_ip4_udp_hdr_init( hdr, sizeof(init_pay), peer_ip, 9102 );
+    hdr->ip4->daddr     = srv_ip;
+    hdr->udp->net_dport = fd_ushort_bswap( 9200 );
+    fd_memcpy( ctx.net_buf + sizeof(*hdr), init_pay, sizeof(init_pay) );
+    after_frag( &ctx, 0UL, 1UL, srv_sig_net, sizeof(*hdr) + sizeof(init_pay), 0UL, 0UL, NULL );
+    FD_TEST( fd_slow_qos_init_cnt( ctx.quic_server->qos ) == 0UL );
+
+    /* Valid 1-RTT consensus vote on surviving rx_conn is still delivered */
+    fd_bls_sec_t p1_bls;
+    voter_sec( &p1_bls, 1UL );
+    fd_block_hash_t bh;
+    memset( &bh, 0x55, sizeof(bh) );
+    fd_vote_t v = fd_vote_construct_notar( sec_sign_bls, &p1_bls, epoch_info->validators[ 1 ].bls_key, 1UL, &bh, 1, 7 );
+    uchar v_ser[ FD_VOTE_SER_MAX ];
+    ulong v_sz = fd_vote_ser( &v, v_ser );
+    test_rl_deliver_1rtt( &ctx, tx_c, peer_ip, 9100, srv_ip, 9200, v_ser, v_sz, 0, 2UL );
+    FD_TEST( ctx.metrics.vote_rx[ FD_METRICS_ENUM_VOTE_RX_RESULT_V_SUCCESS_IDX ] == 1UL );
+
+    votor_quic_ep_fini( &ctx, ctx.quic_client );
+    votor_quic_ep_fini( &ctx, ctx.quic_server );
+    fd_votor_loop_delete( fd_votor_loop_leave( ctx.votor ) );
+    fd_votor_pool_delete( fd_votor_pool_leave( ctx.pool ) );
+    fd_multi_epoch_leaders_delete( fd_multi_epoch_leaders_leave( ctx.mleaders ) );
+    reconn_prq_delete( reconn_prq_leave( ctx.reconn_prq ) );
+    peers_delete( peers_leave( ctx.peers ) );
+  }
+
+  FD_LOG_NOTICE(( "pass, test_votor_wave3_hardening" ));
 }
 
 int
@@ -3888,6 +5454,11 @@ main( int     argc,
   test_catchup_publishes_history();
   test_pruned_vote_not_sent( 1 );
   test_pruned_vote_not_sent( 0 );
+  test_slow_mtls_dgram_ack_e2e();
+  test_slow_security_regressions();
+  test_votor_rx_rate_limit();
+  test_votor_keepalive_liveness_and_mtls_protection();
+  test_votor_wave3_hardening();
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();
