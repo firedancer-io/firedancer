@@ -73,9 +73,8 @@ fd_executor_check_static_account_rent_state_transition( ulong             pre_ex
    instruction processing.  Returns an error code in
    FD_EXECUTOR_INSTR_{ERR_{...},SUCCESS}.
 
-   instr_info must remain valid for the transaction.  The caller allocates
-   it from runtime->instr.trace and increments runtime->instr.trace_length
-   before calling fd_execute_instr. */
+   instr_info must be &runtime->instr.trace[ runtime->instr.trace_length ].
+   fd_execute_instr increments trace_length on stack push. */
 
 int
 fd_execute_instr( fd_runtime_t *      runtime,

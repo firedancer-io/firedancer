@@ -104,7 +104,7 @@ fd_solfuzz_pb_instr_ctx_create( fd_solfuzz_runner_t *                runner,
   runtime->log.dump_proto_ctx = NULL;
   runtime->log.txn_dump_ctx   = NULL;
 
-  runtime->instr.trace_length = 1UL;
+  runtime->instr.trace_length = 0UL;
 
   txn_out->err.exec_err       = 0;
   txn_out->err.exec_err_kind  = FD_EXECUTOR_ERR_KIND_NONE;
