@@ -835,6 +835,101 @@ test_ready_pseudo_txn( fd_rng_t * rng ) {
   fd_rdisp_delete( fd_rdisp_leave( disp ) );
 }
 
+/* Demotion resets a block's counts.  Without the reset, the 2^17
+   pseudo-transactions below would count toward the integer part of the
+   scores behind the serializing transaction.  That is large enough for
+   a transaction and a pseudo-transaction to round to the same score.
+   See FD_RDISP_PTXN_SCORE.  With the same score, the one inserted first
+   is handed out first.  So the test inserts the pseudo-transaction
+   first, and the transaction is handed out first only if the counts
+   were reset. */
+static void
+test_demote_resets_counts( fd_rng_t * rng ) {
+  ulong depth = 16UL;
+  FD_TEST( fd_rdisp_footprint( depth, 4UL, TEST_ACCT_EXTRA )<=TEST_FOOTPRINT );
+  fd_rdisp_t * disp = fd_rdisp_join( fd_rdisp_new( footprint, depth, 4UL, TEST_ACCT_EXTRA, SEED ) );
+  FD_TEST( disp );
+  FD_TEST( 0==fd_rdisp_add_block( disp, tag( 0UL ), 0UL ) );
+
+  fd_acct_addr_t acct[1]; memset( acct->b, 'A', 32UL );
+  for( ulong i=0UL; i<(1UL<<17); i++ ) {
+    FD_TEST( 1==fd_rdisp_add_writable( disp, tag( 0UL ), acct ) );
+    ulong p = fd_rdisp_add_pseudo_txn( disp, tag( 0UL ) ); FD_TEST( p & FD_RDISP_LTHASH_PSEUDO_TXN );
+    FD_TEST( p==fd_rdisp_get_next_ready( disp, tag( 0UL ) ) );
+    fd_rdisp_complete_txn( disp, p, 1 );
+  }
+  FD_TEST( 0==fd_rdisp_demote_block ( disp, tag( 0UL ) ) );
+  FD_TEST( 0==fd_rdisp_promote_block( disp, tag( 0UL ), 1UL ) );
+
+  /* S is serializing, so the pseudo-transaction and T are both in the
+     class behind it. */
+  ulong s = add_txn3( disp, rng, tag( 0UL ), 'G', "", "", 1, NULL ); FD_TEST( s );
+  FD_TEST( s==fd_rdisp_get_next_ready( disp, tag( 0UL ) ) ); fd_rdisp_complete_txn( disp, s, 1 );
+  FD_TEST( 1==fd_rdisp_add_writable( disp, tag( 0UL ), acct ) );
+  ulong p = fd_rdisp_add_pseudo_txn( disp, tag( 0UL ) );             FD_TEST( p & FD_RDISP_LTHASH_PSEUDO_TXN );
+  ulong t = add_txn3( disp, rng, tag( 0UL ), 'H', "", "", 0, NULL ); FD_TEST( t );
+  FD_TEST( t==fd_rdisp_get_next_ready( disp, tag( 0UL ) ) ); /* real transactions go first */
+  FD_TEST( p==fd_rdisp_get_next_ready( disp, tag( 0UL ) ) );
+  fd_rdisp_complete_txn( disp, t, 1 );
+  fd_rdisp_complete_txn( disp, p, 1 );
+
+  /* The demotion also resets last_serializing, so a transaction
+     inserted after it does not wait in the class behind S. */
+  FD_TEST( 0==fd_rdisp_demote_block ( disp, tag( 0UL ) ) );
+  FD_TEST( 0==fd_rdisp_promote_block( disp, tag( 0UL ), 2UL ) );
+  t = add_txn3( disp, rng, tag( 0UL ), 'I', "", "", 0, NULL ); FD_TEST( t );
+  FD_TEST( t==fd_rdisp_get_next_ready( disp, tag( 0UL ) ) ); fd_rdisp_complete_txn( disp, t, 1 );
+  fd_rdisp_verify( disp, verify_scratch );
+
+  FD_TEST( 0==fd_rdisp_remove_block( disp, tag( 0UL ) ) );
+  fd_rdisp_delete( fd_rdisp_leave( disp ) );
+}
+
+/* The fallback of fd_rdisp_add_extra_pseudo_txn gates the first
+   pseudo-transaction it creates for a block behind everything inserted
+   in the block so far, and later ones reuse that gate.  A demotion
+   resets the gate along with the counts.  Otherwise the fallback extra
+   for B, created after a round of demotion and promotion, would not
+   wait for U, a writer of B inserted after the promotion. */
+static void
+test_demote_resets_extra_gate( fd_rng_t * rng ) {
+  ulong depth = 16UL;
+  FD_TEST( fd_rdisp_footprint( depth, 4UL, TEST_ACCT_EXTRA )<=TEST_FOOTPRINT );
+  fd_rdisp_t * disp = fd_rdisp_join( fd_rdisp_new( footprint, depth, 4UL, TEST_ACCT_EXTRA, SEED ) );
+  FD_TEST( disp );
+
+  /* A's last reference is in block 1, so the extra for A in block 0
+     takes the fallback. */
+  FD_TEST( 0==fd_rdisp_add_block( disp, tag( 0UL ), 1UL ) );
+  FD_TEST( 0==fd_rdisp_add_block( disp, tag( 1UL ), 1UL ) );
+  ulong child1 = add_txn3( disp, rng, tag( 1UL ), 'F', "A", "", 0, NULL ); FD_TEST( child1 );
+  fd_acct_addr_t acct[1]; memset( acct->b, 'A', 32UL );
+  ulong extra = fd_rdisp_add_extra_pseudo_txn( disp, tag( 0UL ), acct ); FD_TEST( extra & FD_RDISP_LTHASH_PSEUDO_TXN );
+  FD_TEST( extra==fd_rdisp_get_next_ready( disp, tag( 0UL ) ) ); fd_rdisp_complete_txn( disp, extra, 1 );
+
+  /* Same again for B after the round, with U ahead of the extra. */
+  FD_TEST( 0==fd_rdisp_demote_block ( disp, tag( 0UL ) ) );
+  FD_TEST( 0==fd_rdisp_promote_block( disp, tag( 0UL ), 2UL ) );
+  ulong u      = add_txn3( disp, rng, tag( 0UL ), 'H', "B", "", 0, NULL ); FD_TEST( u );
+  FD_TEST( 0==fd_rdisp_add_block( disp, tag( 2UL ), 2UL ) );
+  ulong child2 = add_txn3( disp, rng, tag( 2UL ), 'G', "B", "", 0, NULL ); FD_TEST( child2 );
+  memset( acct->b, 'B', 32UL );
+  extra = fd_rdisp_add_extra_pseudo_txn( disp, tag( 0UL ), acct ); FD_TEST( extra & FD_RDISP_LTHASH_PSEUDO_TXN );
+  FD_TEST( u    ==fd_rdisp_get_next_ready( disp, tag( 0UL ) ) );
+  FD_TEST( 0UL  ==fd_rdisp_get_next_ready( disp, tag( 0UL ) ) );
+  fd_rdisp_complete_txn( disp, u, 1 );
+  FD_TEST( extra==fd_rdisp_get_next_ready( disp, tag( 0UL ) ) );
+  fd_rdisp_complete_txn( disp, extra, 1 );
+  fd_rdisp_verify( disp, verify_scratch );
+
+  FD_TEST( 0==fd_rdisp_remove_block( disp, tag( 0UL ) ) );
+  FD_TEST( child1==fd_rdisp_get_next_ready( disp, tag( 1UL ) ) ); fd_rdisp_complete_txn( disp, child1, 1 );
+  FD_TEST( child2==fd_rdisp_get_next_ready( disp, tag( 2UL ) ) ); fd_rdisp_complete_txn( disp, child2, 1 );
+  FD_TEST( 0==fd_rdisp_remove_block( disp, tag( 1UL ) ) );
+  FD_TEST( 0==fd_rdisp_remove_block( disp, tag( 2UL ) ) );
+  fd_rdisp_delete( fd_rdisp_leave( disp ) );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -1494,6 +1589,8 @@ main( int     argc,
   test_acct_extra();
   test_clear_writable_set( rng );
   test_ready_pseudo_txn( rng );
+  test_demote_resets_counts( rng );
+  test_demote_resets_extra_gate( rng );
 
   FD_TEST( fd_rdisp_footprint( FD_RDISP_MAX_BLOCK_DEPTH, FD_RDISP_MAX_BLOCK_DEPTH, 0UL )<=TEST_FOOTPRINT && fd_rdisp_align()<=128UL ); /* if this fails, update the test */
 
