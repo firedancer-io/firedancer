@@ -146,7 +146,6 @@ struct __attribute__((aligned(64))) fd_slow_conn {
   uint hs_done_acked                 : 1;
   uint has_peer_pubkey               : 1;
 
-  uint close_pending                 : 1;
   uint close_is_app                  : 1;
 
   uint established_notified          : 1;
@@ -169,6 +168,7 @@ struct __attribute__((aligned(64))) fd_slow_conn {
 
   uint peer_cid_cur_off              : 3; /* offset 0..7 of installed peer_cid from peer_cid_base */
   uint peer_cid_rpt_off              : 3; /* offset 0..7 of highest retire_prior_to from peer_cid_base */
+  uint pto_probe_budget              : 2; /* remaining cwnd-exempt PTO probes (0..2 per RFC 9002) */
 
   uint                    inflight_page_cnt;
   long                    last_rx_ts;
@@ -178,11 +178,11 @@ struct __attribute__((aligned(64))) fd_slow_conn {
 
   /* CL3 (192..255): 1-RTT RX flow control, idle timeout, app ctx & largest ACKed */
   ulong                   rx_max_data;
-  ulong                   rx_data_consumed;
+  ulong                   ctrl_bytes;         /* cc bytes in flight held by ctrl_pn (0 if none) */
   ulong                   rx_init_max_stream_data_uni;
   ulong                   rx_max_streams_uni;
   ulong                   rx_max_dgram_sz;
-  long                    idle_timeout_ns;    /* local idle timeout (0 = disabled per RFC 9000 §10.1) */
+  long                    idle_timeout_ns;    /* local idle timeout (0 = disabled; peer TP ignored to avoid timer churn) */
   void *                  app_ctx;
   ulong                   largest_acked_pn;
 
@@ -756,7 +756,8 @@ fd_slow_conn_set_app_keys( fd_slow_conn_t * conn,
 
 /* fd_slow_conn_initiate_key_update initiates an RFC 9001 Section 6
    local 1-RTT Key Update at timestamp now.  Returns 0 on success, -1 if
-   a key update is already in flight or keys are unavailable. */
+   a key update is already in flight, keys are unavailable, or the
+   handshake is not confirmed. */
 
 int
 fd_slow_conn_initiate_key_update( fd_slow_conn_t * conn,
@@ -902,6 +903,19 @@ fd_slow_conn_next_idle_deadline( fd_slow_conn_t const * conn,
   return idl;
 }
 
+/* fd_slow_conn_refresh_idle recomputes conn->idle_deadline from now
+   if an idle timeout is in effect. */
+
+static inline void
+fd_slow_conn_refresh_idle( fd_slow_conn_t * conn,
+                           long             now ) {
+  if( conn->idle_timeout_ns > 0L ) {
+    conn->idle_deadline = ( now <= LONG_MAX - conn->idle_timeout_ns )
+                          ? ( now + conn->idle_timeout_ns )
+                          : LONG_MAX;
+  }
+}
+
 /* fd_slow_conn_ctrl_pending returns 1 if conn has an ACK or control
    frames that fd_slow_tx_1rtt_ctrl should send right away. */
 
@@ -924,11 +938,7 @@ fd_slow_conn_rx_ack_record( fd_slow_conn_t * conn,
                             long             ack_delay_ns ) {
   fd_slow_ack_recv( &conn->ack_rx, pn, now, ack_eliciting, ack_delay_ns );
   conn->last_rx_ts = now;
-  if( conn->idle_timeout_ns > 0L ) {
-    conn->idle_deadline = ( now <= LONG_MAX - conn->idle_timeout_ns )
-                          ? ( now + conn->idle_timeout_ns )
-                          : LONG_MAX;
-  }
+  fd_slow_conn_refresh_idle( conn, now );
   if( !conn->is_server && conn->state == FD_SLOW_CONN_STATE_ACTIVE ) {
     fd_slow_conn_refresh_keepalive( conn, now );
   }
@@ -966,7 +976,8 @@ fd_slow_conn_loss_finish( fd_slow_conn_t *                    conn,
                           long                                now );
 
 /* fd_slow_conn_detect_ctrl_loss re-queues HANDSHAKE_DONE and
-   RETIRE_CONNECTION_ID if lost.  Returns lost packet count. */
+   RETIRE_CONNECTION_ID if lost and releases conn->ctrl_bytes from
+   congestion control.  Returns lost packet count. */
 
 ulong
 fd_slow_conn_detect_ctrl_loss( fd_slow_conn_t * conn,
@@ -1054,14 +1065,13 @@ fd_slow_conn_uid_gen( ulong uid ) {
 
 /* Flow-control helpers ***********************************************/
 
-/* fd_slow_conn_rx_stream_check validates an incoming STREAM frame
-   against the flow-control limits advertised at handshake. */
+/* fd_slow_conn_rx_stream_id_check validates the stream ID of an
+   incoming STREAM or RESET_STREAM frame against stream direction and
+   the stream limit advertised at handshake. */
 
-static inline uint
-fd_slow_conn_rx_stream_check( fd_slow_conn_t * conn,
-                              ulong            stream_id,
-                              ulong            off,
-                              ulong            sz ) {
+FD_FN_PURE static inline uint
+fd_slow_conn_rx_stream_id_check( fd_slow_conn_t const * conn,
+                                 ulong                  stream_id ) {
   uint is_srv_init = (uint)( stream_id & 1UL );
   uint is_uni      = (uint)( (stream_id >> 1) & 1UL );
 
@@ -1073,21 +1083,29 @@ fd_slow_conn_rx_stream_check( fd_slow_conn_t * conn,
     return FD_SLOW_ERR_STREAM_LIMIT_ERROR;
   }
 
-  ulong stream_seq = stream_id >> 2;
-  if( FD_UNLIKELY( stream_seq >= conn->rx_max_streams_uni ) ) {
+  if( FD_UNLIKELY( (stream_id >> 2) >= conn->rx_max_streams_uni ) ) {
     return FD_SLOW_ERR_STREAM_LIMIT_ERROR;
   }
+
+  return FD_SLOW_ERR_NO_ERROR;
+}
+
+/* fd_slow_conn_rx_stream_check validates an incoming STREAM frame
+   against the stream and flow-control limits advertised at handshake. */
+
+static inline uint
+fd_slow_conn_rx_stream_check( fd_slow_conn_t const * conn,
+                              ulong                  stream_id,
+                              ulong                  off,
+                              ulong                  sz ) {
+  uint err = fd_slow_conn_rx_stream_id_check( conn, stream_id );
+  if( FD_UNLIKELY( err != FD_SLOW_ERR_NO_ERROR ) ) return err;
 
   if( FD_UNLIKELY( off > conn->rx_init_max_stream_data_uni ||
                    sz  > conn->rx_init_max_stream_data_uni - off ) ) {
     return FD_SLOW_ERR_FLOW_CONTROL_ERROR;
   }
 
-  if( FD_UNLIKELY( sz > conn->rx_max_data - conn->rx_data_consumed ) ) {
-    return FD_SLOW_ERR_FLOW_CONTROL_ERROR;
-  }
-
-  conn->rx_data_consumed += sz;
   return FD_SLOW_ERR_NO_ERROR;
 }
 

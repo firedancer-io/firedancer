@@ -481,15 +481,17 @@ FD_UNIT_TEST( conf_crypto_overflow_illegal_frames_idle_and_aead_intg ) {
              FD_SLOW_ERR_CRYPTO_BASE + FD_TLS_ALERT_UNEXPECTED_MESSAGE );
   }
 
-  /* Subcase C2: static RX stream and data limits */
+  /* Subcase C2: static RX stream ID and per-stream data limits */
   {
     fd_slow_conn_t c;
     fd_slow_conn_init( &c, 0U, 1UL, cip, 1000U, sip, 8000U, 1, 6000UL, 4096UL, 8UL, 0UL, 30000000000L, now );
     FD_TEST( fd_slow_conn_rx_stream_check( &c, (7UL << 2) | 2UL, 0UL, 4096UL ) == FD_SLOW_ERR_NO_ERROR );
     FD_TEST( fd_slow_conn_rx_stream_check( &c, (8UL << 2) | 2UL, 0UL,    1UL ) == FD_SLOW_ERR_STREAM_LIMIT_ERROR );
     FD_TEST( fd_slow_conn_rx_stream_check( &c, (6UL << 2) | 2UL, 0UL, 4097UL ) == FD_SLOW_ERR_FLOW_CONTROL_ERROR );
-    FD_TEST( fd_slow_conn_rx_stream_check( &c, (6UL << 2) | 2UL, 0UL, 1905UL ) == FD_SLOW_ERR_FLOW_CONTROL_ERROR );
-    FD_TEST( fd_slow_conn_rx_stream_check( &c, (6UL << 2) | 2UL, 0UL, 1904UL ) == FD_SLOW_ERR_NO_ERROR );
+    FD_TEST( fd_slow_conn_rx_stream_check( &c, (6UL << 2) | 2UL, 4096UL, 1UL ) == FD_SLOW_ERR_FLOW_CONTROL_ERROR );
+    FD_TEST( fd_slow_conn_rx_stream_check( &c, (6UL << 2) | 2UL, 4095UL, 1UL ) == FD_SLOW_ERR_NO_ERROR );
+    FD_TEST( fd_slow_conn_rx_stream_check( &c, (6UL << 2) | 3UL, 0UL,    1UL ) == FD_SLOW_ERR_STREAM_STATE_ERROR );
+    FD_TEST( fd_slow_conn_rx_stream_check( &c, (6UL << 2) | 0UL, 0UL,    1UL ) == FD_SLOW_ERR_STREAM_LIMIT_ERROR );
   }
 
   /* Subcase D: Idle timeout & connection-wide 2^52 RX AEAD integrity limit */

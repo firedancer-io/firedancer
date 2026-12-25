@@ -139,7 +139,8 @@ fd_slow_retry_integrity_tag( uchar         tag_out[ FD_SLOW_RETRY_TAG_SZ ],
                              ulong         pseudo_pkt_sz );
 
 /* fd_slow_retry_integrity_tag_verify verifies tag against pseudo_pkt
-   in constant time.  Returns 1 if valid, 0 otherwise. */
+   in constant time.  Returns FD_SLOW_RETRY_OK if valid,
+   FD_SLOW_RETRY_ERR_INVALID otherwise. */
 
 int
 fd_slow_retry_integrity_tag_verify( uchar const   tag[ FD_SLOW_RETRY_TAG_SZ ],
@@ -227,7 +228,8 @@ fd_slow_retry_pkt_create( fd_slow_retry_t * retry,
 
 /* fd_slow_retry_pkt_client_verify verifies a received Retry packet's
    RFC 9001 Section 5.8 integrity tag against odcid and extracts the
-   Retry SCID and token.  Returns 1 if valid, 0 otherwise. */
+   Retry SCID and token.  Returns FD_SLOW_RETRY_OK if valid,
+   FD_SLOW_RETRY_ERR_INVALID otherwise. */
 
 int
 fd_slow_retry_pkt_client_verify( uchar const *  retry_pkt,

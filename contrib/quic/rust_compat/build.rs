@@ -48,7 +48,8 @@ fn main() {
             .expect(k)
     };
     let cc_cmd = mk_var("CC");
-    let cc_bin = cc_cmd.split_whitespace().next().unwrap_or("cc").to_string();
+    let mut cc_words = cc_cmd.split_whitespace();
+    let cc_bin = cc_words.next().unwrap_or("cc").to_string();
     if let Ok(out) = Command::new("sh")
         .args(["-c", &format!("command -v {}", cc_bin)])
         .output()
@@ -76,6 +77,7 @@ fn main() {
     let obj_file = out_path.join("fd_slow_udp.o");
     let lib_file = out_path.join("libfd_slow_udp.a");
     let mut compile = Command::new(&cc_bin);
+    compile.args(cc_words);
     if let Ok(flags_raw) = fs::read_to_string(&flags_path) {
         let parts: Vec<&str> = flags_raw.split('|').map(|s| s.trim()).collect();
         if parts.len() >= 5 {

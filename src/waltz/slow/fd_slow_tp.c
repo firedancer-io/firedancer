@@ -171,10 +171,10 @@ fd_slow_tp_dec( fd_slow_tp_t * out,
       if( FD_UNLIKELY( !peer_is_server ) ) return (int)FD_SLOW_ERR_TRANSPORT_PARAMETER_ERROR;
       bit = FD_SLOW_TP_BIT_PREFERRED_ADDRESS;
       if( FD_UNLIKELY( out->present_mask & bit ) ) return (int)FD_SLOW_ERR_TRANSPORT_PARAMETER_ERROR;
-      /* IPv4(4) + Port(2) + IPv6(16) + Port(2) + CID Len(1) + CID(0..20) + Reset Token(16) */
+      /* IPv4(4) + Port(2) + IPv6(16) + Port(2) + CID Len(1) + CID(1..20) + Reset Token(16) */
       if( FD_UNLIKELY( val_len < 41UL ) ) return (int)FD_SLOW_ERR_TRANSPORT_PARAMETER_ERROR;
       uchar cid_len = val[ 24 ];
-      if( FD_UNLIKELY( cid_len > FD_SLOW_CID_SZ_MAX || val_len != 41UL + (ulong)cid_len ) ) {
+      if( FD_UNLIKELY( !cid_len || cid_len > FD_SLOW_CID_SZ_MAX || val_len != 41UL + (ulong)cid_len ) ) {
         return (int)FD_SLOW_ERR_TRANSPORT_PARAMETER_ERROR;
       }
       out->present_mask |= bit;

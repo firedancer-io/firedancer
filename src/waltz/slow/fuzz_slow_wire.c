@@ -44,7 +44,7 @@ build_structured_frame( uchar *      out,
     return fd_slow_enc_crypto( out, out_max, off, raw_buf, raw_sz );
   }
   case 1U: {
-    fd_slow_ack_range_t ranges[ 4 ];
+    fd_slow_ack_range_t ranges[ 4 ] = {0};
     ulong la = max_tx_pn ? (fuzz_cur_u8( cur ) % max_tx_pn) : (ulong)fuzz_cur_u8( cur );
     ulong lo0 = la > (ulong)(fuzz_cur_u8( cur ) & 3U) ? (la - (ulong)(fuzz_cur_u8( cur ) & 3U)) : 0UL;
     ranges[ 0 ].lo = lo0;

@@ -134,7 +134,6 @@ fd_slow_tx_pkt_begin( fd_slow_tx_pkt_t * pkt,
     .pn_len        = pn_len & 7U,
     .enc_level     = enc_level & 3U,
     .ack_eliciting       = 0U,
-    .in_flight           = 0U,
     .has_unbounded_frame = 0U,
     .key           = key,
     .tx_pn_ptr     = tx_pn_ptr
@@ -195,7 +194,6 @@ fd_slow_tx_1rtt_begin( fd_slow_tx_pkt_t * pkt,
     .pn_len              = pn_len & 7U,
     .enc_level           = FD_SLOW_ENC_APP & 3U,
     .ack_eliciting       = 0U,
-    .in_flight           = 0U,
     .has_unbounded_frame = 0U,
     .key                 = &conn->tx_key,
     .tx_pn_ptr           = &conn->tx_pktnum
@@ -229,7 +227,6 @@ fd_slow_tx_pkt_crypto( fd_slow_tx_pkt_t * pkt,
   if( n ) {
     pkt->payload_off  += n;
     pkt->ack_eliciting = 1U;
-    pkt->in_flight     = 1U;
   }
   return n;
 }
@@ -249,7 +246,6 @@ fd_slow_tx_pkt_stream( fd_slow_tx_pkt_t * pkt,
   if( n ) {
     pkt->payload_off  += n;
     pkt->ack_eliciting = 1U;
-    pkt->in_flight     = 1U;
     if( !with_len ) pkt->has_unbounded_frame = 1U;
   }
   return n;
@@ -266,7 +262,6 @@ fd_slow_tx_pkt_dgram( fd_slow_tx_pkt_t * pkt,
   if( n ) {
     pkt->payload_off  += n;
     pkt->ack_eliciting = 1U;
-    pkt->in_flight     = 1U;
     if( !with_len ) pkt->has_unbounded_frame = 1U;
   }
   return n;
@@ -281,7 +276,6 @@ fd_slow_tx_pkt_retire_cid( fd_slow_tx_pkt_t * pkt,
   if( n ) {
     pkt->payload_off  += n;
     pkt->ack_eliciting = 1U;
-    pkt->in_flight     = 1U;
   }
   return n;
 }
@@ -294,7 +288,6 @@ fd_slow_tx_pkt_hs_done( fd_slow_tx_pkt_t * pkt ) {
   if( n ) {
     pkt->payload_off  += n;
     pkt->ack_eliciting = 1U;
-    pkt->in_flight     = 1U;
   }
   return n;
 }
@@ -307,7 +300,6 @@ fd_slow_tx_pkt_ping( fd_slow_tx_pkt_t * pkt ) {
   if( n ) {
     pkt->payload_off  += n;
     pkt->ack_eliciting = 1U;
-    pkt->in_flight     = 1U;
   }
   return n;
 }
@@ -321,7 +313,6 @@ fd_slow_tx_pkt_path_response( fd_slow_tx_pkt_t * pkt,
   if( n ) {
     pkt->payload_off  += n;
     pkt->ack_eliciting = 1U;
-    pkt->in_flight     = 1U;
   }
   return n;
 }
@@ -374,12 +365,11 @@ fd_slow_tx_pkt_finish( fd_slow_tx_pkt_t * pkt,
     if( FD_UNLIKELY( !slow_tx_pkt_pad( pkt, 4UL - pn_plus_pay ) ) ) return 0UL;
   }
 
-  /* Optional minimum total encrypted size (e.g. 1200B client Initial) */
+  /* Optional minimum total encrypted size (e.g. 1200B Initial) */
   if( min_total_sz > 0UL ) {
     ulong cur_total = pkt->payload_off + FD_SLOW_TAG_SZ;
     if( cur_total < min_total_sz ) {
       if( FD_UNLIKELY( !slow_tx_pkt_pad( pkt, min_total_sz - cur_total ) ) ) return 0UL;
-      pkt->in_flight = 1U;
     }
   }
 
@@ -422,14 +412,24 @@ fd_slow_hs_tx_pkt( fd_slow_conn_t *          conn,
       continue;
     }
 
-    int want_crypto = fd_slow_tls_tx_has_pending( &hs->tls, lvl );
-    int want_ack    = fd_slow_ack_should_send( &hs->ack_rx[ lvl ], now );
-    int want_ping   = (lvl == 0U) ? (int)hs->send_init_ping : (int)hs->send_hs_ping;
+    int want_crypto     = fd_slow_tls_tx_has_pending( &hs->tls, lvl );
+    int want_ack        = fd_slow_ack_should_send( &hs->ack_rx[ lvl ], now );
+    int want_ping       = (lvl == 0U) ? (int)hs->send_init_ping : (int)hs->send_hs_ping;
+    int padded_ack_only = (!conn->is_server && lvl == 0U);
     if( inflight_pool &&
         !fd_slow_inflight_avail( &hs->inflight[ lvl ], inflight_pool, hs->inflight_page_cnt[ lvl ],
                                  max_inflight_pages, hs->tx_pn[ lvl ] ) ) {
       want_crypto = 0;
       want_ping   = 0;
+      if( padded_ack_only ) want_ack = 0;
+    }
+    /* RFC 9002 Section 7: cwnd gates in-flight packets; unpadded ACK-only
+       and up to two PTO probes per expiry are exempt */
+    int cwnd_ok = fd_slow_cc_can_send( &conn->cc, FD_SLOW_MTU_MIN );
+    if( !cwnd_ok && !conn->pto_probe_budget ) {
+      want_crypto = 0;
+      want_ping   = 0;
+      if( padded_ack_only ) want_ack = 0;
     }
     if( !want_crypto && !want_ack && !want_ping ) continue;
 
@@ -441,7 +441,15 @@ fd_slow_hs_tx_pkt( fd_slow_conn_t *          conn,
       if( conn->is_server && budget < FD_SLOW_HS_AMP_MIN_PKT_SZ && out_amp_blocked ) *out_amp_blocked = 1;
       return 0UL;
     }
-    if( !conn->is_server && lvl == 0U && cap < FD_SLOW_MTU_MIN ) return 0UL;
+    if( lvl == 0U && cap < FD_SLOW_MTU_MIN ) {
+      if( !conn->is_server ) return 0UL;
+      /* RFC 9000 §14.1: ack-eliciting server Initial needs room for
+         1200 B; an ACK-only Initial may still go out unpadded */
+      if( (want_crypto || want_ping) && budget < FD_SLOW_MTU_MIN && out_amp_blocked ) *out_amp_blocked = 1;
+      want_crypto = 0;
+      want_ping   = 0;
+      if( !want_ack ) continue;
+    }
 
     uint enc_level = (lvl == 0U) ? FD_SLOW_ENC_INITIAL : FD_SLOW_ENC_HANDSHAKE;
     fd_slow_tx_pkt_t pkt;
@@ -477,7 +485,8 @@ fd_slow_hs_tx_pkt( fd_slow_conn_t *          conn,
       sent_ping = fd_slow_tx_pkt_ping( &pkt ) > 0UL;
     }
 
-    ulong min_sz = (!conn->is_server && lvl == 0U) ? FD_SLOW_MTU_MIN : 0UL;
+    /* RFC 9000 §14.1: pad client Initials and ack-eliciting server Initials */
+    ulong min_sz = (lvl == 0U && (!conn->is_server || pkt.ack_eliciting)) ? FD_SLOW_MTU_MIN : 0UL;
     ulong enc_sz = fd_slow_tx_pkt_finish( &pkt, min_sz );
     if( !enc_sz ) return 0UL;
 
@@ -492,32 +501,27 @@ fd_slow_hs_tx_pkt( fd_slow_conn_t *          conn,
       if( lvl == 0U ) hs->send_init_ping = 0U;
       else            hs->send_hs_ping   = 0U;
     }
-    if( sent_crypto ) {
-      fd_slow_tls_tx_advance( &hs->tls, lvl, c_off, c_sz );
-      if( inflight_pool ) {
-        uchar flags = FD_SLOW_INFLIGHT_FLAG_IN_FLIGHT | FD_SLOW_INFLIGHT_FLAG_ACK_ELICITING;
-        fd_slow_inflight_t * ele = fd_slow_inflight_insert(
-            &hs->inflight[ lvl ], inflight_pool,
-            &hs->inflight_page_cnt[ lvl ], max_inflight_pages,
-            pkt.pktnum, now, (ushort)enc_sz, FD_SLOW_INFLIGHT_TYPE_CRYPTO, flags );
-        if( ele ) {
+    if( sent_crypto ) fd_slow_tls_tx_advance( &hs->tls, lvl, c_off, c_sz );
+    int is_padded_ack = (padded_ack_only && sent_ack && !sent_crypto && !sent_ping);
+    int is_in_flight  = (sent_crypto || sent_ping || is_padded_ack);
+    if( is_in_flight && !cwnd_ok && conn->pto_probe_budget ) {
+      conn->pto_probe_budget--;
+    }
+    if( is_in_flight && inflight_pool ) {
+      uchar type  = (uchar)( sent_crypto ? FD_SLOW_INFLIGHT_TYPE_CRYPTO : FD_SLOW_INFLIGHT_TYPE_PING );
+      uchar flags = (uchar)( FD_SLOW_INFLIGHT_FLAG_IN_FLIGHT |
+                             ( is_padded_ack ? 0U : FD_SLOW_INFLIGHT_FLAG_ACK_ELICITING ) );
+      fd_slow_inflight_t * ele = fd_slow_inflight_insert(
+          &hs->inflight[ lvl ], inflight_pool,
+          &hs->inflight_page_cnt[ lvl ], max_inflight_pages,
+          pkt.pktnum, now, (ushort)enc_sz, type, flags );
+      if( ele ) {
+        if( sent_crypto ) {
           ele->crypto.off = (uint)c_off;
           ele->crypto.sz  = (uint)c_sz;
-          hs->inflight_bytes[ lvl ] += enc_sz;
-          fd_slow_cc_on_sent( &conn->cc, enc_sz );
         }
-      }
-    } else if( sent_ping ) {
-      if( inflight_pool ) {
-        uchar flags = FD_SLOW_INFLIGHT_FLAG_IN_FLIGHT | FD_SLOW_INFLIGHT_FLAG_ACK_ELICITING;
-        fd_slow_inflight_t * ele = fd_slow_inflight_insert(
-            &hs->inflight[ lvl ], inflight_pool,
-            &hs->inflight_page_cnt[ lvl ], max_inflight_pages,
-            pkt.pktnum, now, (ushort)enc_sz, FD_SLOW_INFLIGHT_TYPE_PING, flags );
-        if( ele ) {
-          hs->inflight_bytes[ lvl ] += enc_sz;
-          fd_slow_cc_on_sent( &conn->cc, enc_sz );
-        }
+        hs->inflight_bytes[ lvl ] += enc_sz;
+        fd_slow_cc_on_sent( &conn->cc, enc_sz );
       }
     }
 
@@ -553,6 +557,21 @@ fd_slow_tx_1rtt_ctrl( fd_slow_conn_t *          conn,
   }
   int want_pr     = (int)conn->send_path_response;
   int want_ping   = (int)conn->send_ping;
+
+  /* RFC 9002 Section 7: cwnd gates ack-eliciting control; ACK-only and
+     bounded PTO probes are exempt */
+  int cwnd_ok = fd_slow_cc_can_send( &conn->cc, FD_SLOW_MTU_MIN );
+  if( !cwnd_ok && !conn->pto_probe_budget ) {
+    want_hsdone = 0;
+    want_rc     = 0;
+    want_pr     = 0;
+    want_ping   = 0;
+  }
+  if( want_ping && !want_hsdone && !want_rc && inflight_pool &&
+      !fd_slow_inflight_avail( &conn->inflight, inflight_pool, conn->inflight_page_cnt,
+                               max_inflight_pages, conn->tx_pktnum ) ) {
+    want_ping = 0;
+  }
 
   if( !want_ack && !want_hsdone && !want_rc && !want_pr && !want_ping ) {
     return 0UL;
@@ -593,7 +612,10 @@ fd_slow_tx_1rtt_ctrl( fd_slow_conn_t *          conn,
   if( !enc_sz ) return 0UL;
 
   fd_slow_conn_on_1rtt_tx( conn, now );
-  if( pkt.ack_eliciting ) conn->last_ae_tx_ts = now;
+  if( pkt.ack_eliciting ) {
+    conn->last_ae_tx_ts = now;
+    if( !cwnd_ok && conn->pto_probe_budget ) conn->pto_probe_budget--;
+  }
 
   if( sent_ack ) {
     fd_slow_ack_on_ack_sent( &conn->ack_rx );
@@ -602,8 +624,8 @@ fd_slow_tx_1rtt_ctrl( fd_slow_conn_t *          conn,
   if( sent_pr     ) conn->send_path_response = 0U;
   if( sent_ping   ) conn->send_ping          = 0U;
 
-  /* HANDSHAKE_DONE and RETIRE_CONNECTION_ID are tracked in conn, so
-     peers cannot exhaust the inflight pool */
+  /* HANDSHAKE_DONE and RETIRE_CONNECTION_ID are tracked in conn, and
+     PATH_RESPONSE is unretried, so peers cannot exhaust the inflight pool */
   if( sent_ping && !sent_hsdone && !sent_mask && inflight_pool ) {
     uchar flags = FD_SLOW_INFLIGHT_FLAG_IN_FLIGHT | FD_SLOW_INFLIGHT_FLAG_ACK_ELICITING;
     fd_slow_inflight_t * ele = fd_slow_inflight_insert(
@@ -613,6 +635,10 @@ fd_slow_tx_1rtt_ctrl( fd_slow_conn_t *          conn,
     if( ele ) fd_slow_cc_on_sent( &conn->cc, enc_sz );
   }
   if( sent_hsdone || sent_mask ) {
+    /* Release bytes of a superseded control packet before replacing it */
+    conn->cc.bytes_in_flight -= fd_ulong_min( conn->cc.bytes_in_flight, conn->ctrl_bytes );
+    conn->ctrl_bytes       = enc_sz;
+    fd_slow_cc_on_sent( &conn->cc, enc_sz );
     conn->ctrl_pn          = pkt.pktnum;
     conn->ctrl_sent_ts     = now;
     conn->ctrl_has_hs_done = sent_hsdone ? 1U : 0U;

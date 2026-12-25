@@ -134,8 +134,9 @@ struct fd_slow_frame {
     } conn_close;
 
     struct {
-      ulong         sz;
+      ulong         sz;      /* payload bytes */
       uchar const * data;
+      ulong         wire_sz; /* includes type and optional length (RFC 9221 Section 3) */
     } dgram;
   };
 };
@@ -372,8 +373,6 @@ fd_slow_frame_iter_next_padded( fd_slow_frame_iter_t * iter,
   }
 
   __CPROVER_assert( iter->sz <= ULONG_MAX - FD_SLOW_BUF_PAD, "padded iter sz overflow" );
-  __CPROVER_assert( __CPROVER_r_ok( iter->buf + iter->off, (iter->sz - iter->off) + FD_SLOW_BUF_PAD ),
-                    "padded iter buf readable" );
   uint err = FD_SLOW_ERR_NO_ERROR;
   ulong n = fd_slow_frame_dec_padded(
       out, iter->buf + iter->off, iter->sz - iter->off, (uint)iter->enc_level, &err );

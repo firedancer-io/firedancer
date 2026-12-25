@@ -669,8 +669,9 @@ slow_test_flush_hs_tx( slow_test_ep_t * ep,
                           hs->send_init_ping);
         if( !init_ready ) tx_cap = ep->hs_tx_mtu;
       }
-      ulong inf_before[ 2 ] = { hs->inflight_bytes[ 0 ], hs->inflight_bytes[ 1 ] };
-      uint  png_before[ 2 ] = { hs->send_init_ping,      hs->send_hs_ping      };
+      uint sent_before[ 2 ] = { hs->tls.tx[ 0 ].sent_off, hs->tls.tx[ 1 ].sent_off };
+      uint retx_before[ 2 ] = { hs->tls.tx[ 0 ].retx_lo,  hs->tls.tx[ 1 ].retx_lo  };
+      uint png_before [ 2 ] = { hs->send_init_ping,       hs->send_hs_ping         };
       int amp_blocked = 0;
       ulong sz = fd_slow_hs_tx_pkt( conn, hs, buf, tx_cap,
                                     ep->inflight_pool, ep->cfg.max_inflight_pages_per_conn,
@@ -678,7 +679,8 @@ slow_test_flush_hs_tx( slow_test_ep_t * ep,
       if( amp_blocked ) ep->metrics.amplification_blocked_cnt++;
       if( !sz ) break;
       uint lvl = (((buf[ 0 ] >> 4) & 3U) == 0U) ? 0U : 1U;
-      int ack_only = (hs->inflight_bytes[ lvl ] == inf_before[ lvl ]) &&
+      int ack_only = (hs->tls.tx[ lvl ].sent_off == sent_before[ lvl ]) &&
+                     (hs->tls.tx[ lvl ].retx_lo  == retx_before[ lvl ]) &&
                      (png_before[ lvl ] == ((lvl == 0U) ? hs->send_init_ping : hs->send_hs_ping));
       slow_test_emit_tx_ex( ep, conn->self_ip4, conn->self_port, conn->peer_ip4, conn->peer_port,
                             buf, sz, ack_only, 0 );
@@ -823,7 +825,7 @@ slow_test_rx_1rtt( slow_test_ep_t * ep,
     }
 
     case FD_SLOW_FRAME_DATAGRAM: {
-      if( conn->rx_max_dgram_sz == 0UL || f.dgram.sz > conn->rx_max_dgram_sz ) {
+      if( conn->rx_max_dgram_sz == 0UL || f.dgram.wire_sz > conn->rx_max_dgram_sz ) {
         slow_test_ep_close_conn( ep, conn, FD_SLOW_ERR_PROTOCOL_VIOLATION, 0, now );
         return;
       }

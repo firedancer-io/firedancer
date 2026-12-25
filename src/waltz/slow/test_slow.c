@@ -1613,6 +1613,8 @@ FD_UNIT_TEST( no_default_idle_and_keepalive_ping ) {
     /* Client did NOT overwrite local idle_timeout_ns with peer's TP */
     FD_TEST( cc->idle_timeout_ns == 0L );
     FD_TEST( cc->peer_idle_timeout_ns == 1000000000L );
+    FD_TEST( sc->idle_timeout_ns == 1000000000L );
+    FD_TEST( sc->peer_idle_timeout_ns == 0L );
     FD_TEST( fd_slow_conn_keepalive_interval_ns( cc ) == 500000000L );
     /* Server never arms client keepalive */
     FD_TEST( fd_slow_conn_keepalive_interval_ns( sc ) == 0L );
@@ -2930,6 +2932,289 @@ FD_UNIT_TEST( keylog_drain ) {
   fd_slow_conn_fini( &srv_conn, NULL );
   slow_test_owned_ep_destroy( &cli_ep );
   slow_test_owned_ep_destroy( &srv_ep );
+}
+
+/* test_long_type returns the long header packet type of buf. */
+
+static inline uint
+test_long_type( uchar const * buf ) {
+  return ((uint)buf[ 0 ] >> 4) & 3U;
+}
+
+FD_UNIT_TEST( rfc9000_server_initial_pad_hs_cwnd_idle_and_scid ) {
+  long now = 13000000000L;
+  uint sip = slow_test_ip4( 10, 15, 0, 1 );
+  uint cip = slow_test_ip4( 10, 15, 0, 2 );
+
+  slow_test_cfg_t srv_cfg = { .is_server = 1, .conn_cnt = 4U, .handshake_cnt = 4U };
+  slow_test_cfg_t cli_cfg = { .is_server = 0, .conn_cnt = 4U, .handshake_cnt = 4U };
+  slow_test_owned_ep_t srv_ep;
+  slow_test_owned_ep_t cli_ep;
+  slow_test_owned_ep_create( &srv_ep, &srv_cfg, 1501U, now );
+  slow_test_owned_ep_create( &cli_ep, &cli_cfg, 1502U, now );
+
+  fd_slow_conn_t cli_conn, srv_conn;
+  fd_slow_hs_t   cli_hs,   srv_hs;
+  fd_memset( &cli_conn, 0, sizeof(cli_conn) );
+  fd_memset( &srv_conn, 0, sizeof(srv_conn) );
+  fd_memset( &cli_hs,   0, sizeof(cli_hs)   );
+  fd_memset( &srv_hs,   0, sizeof(srv_hs)   );
+
+  uchar tx_buf[ FD_SLOW_UDP_PAYLOAD_MAX ];
+  uchar work  [ FD_SLOW_UDP_PAYLOAD_MAX ];
+
+  /* Client idles after 5 s, server after 2 s */
+  uchar odcid[ FD_SLOW_CID_SZ ] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
+  fd_slow_conn_init( &cli_conn, 0U, 0x1111222233334444UL, sip, 9007U, cip, 41000U, 0,
+                     65536UL, 4096UL, 16UL, 0UL, 5000000000L, now );
+  FD_TEST( fd_slow_hs_client_init( &cli_conn, &cli_hs, cli_ep.ep.tls, 0U, odcid, NULL, 25000000L, now ) == 0 );
+
+  /* RFC 9002 Section 7: exhausted cwnd holds back CRYPTO; bounded PTO
+     probe budget allows at most the budgeted probes */
+  cli_conn.cc.bytes_in_flight = cli_conn.cc.cwnd;
+  FD_TEST( !fd_slow_hs_tx_pkt( &cli_conn, &cli_hs, tx_buf, sizeof(tx_buf), NULL, 0U, now, NULL ) );
+  FD_TEST( fd_slow_tls_tx_has_pending( &cli_hs.tls, FD_SLOW_ENC_INITIAL ) );
+  FD_TEST( cli_hs.tx_pn[ 0 ] == 0UL );
+  cli_conn.pto_probe_budget = 1U;
+  ulong csz = fd_slow_hs_tx_pkt( &cli_conn, &cli_hs, tx_buf, sizeof(tx_buf), NULL, 0U, now, NULL );
+  FD_TEST( csz == FD_SLOW_MTU_MIN && cli_conn.pto_probe_budget == 0U );
+  /* Second packet is blocked once probe budget is consumed */
+  FD_TEST( !fd_slow_hs_tx_pkt( &cli_conn, &cli_hs, work, sizeof(work), NULL, 0U, now, NULL ) );
+  cli_conn.cc.bytes_in_flight = 0UL;
+
+  /* Server takes both halves of the ClientHello */
+  fd_memcpy( work, tx_buf, csz );
+  fd_slow_initial_pkt_t ip;
+  FD_TEST( fd_slow_parse_initial( &ip, work, csz ) );
+  ulong pn = 0UL, pay_sz = 0UL, ec = 0UL, ft = 0UL;
+  uchar const * pay = NULL;
+  FD_TEST( fd_slow_hs_server_trial_initial( &ip, work, csz, &pn, &pay, &pay_sz ) == 1 );
+  fd_slow_conn_init( &srv_conn, 0U, 0x5555666677778888UL, cip, 41000U, sip, 9007U, 1,
+                     65536UL, 4096UL, 16UL, 0UL, 2000000000L, now );
+  FD_TEST( fd_slow_hs_server_init( &srv_conn, &srv_hs, srv_ep.ep.tls, 0U,
+                                   &ip, ip.dcid, ip.dcid_len, 0UL, 1, csz, 25000000L, now ) == 0 );
+  FD_TEST( fd_slow_hs_rx_frames( &srv_conn, &srv_hs, FD_SLOW_ENC_INITIAL, pn, pay, pay_sz,
+                                 NULL, now, &ec, &ft ) == FD_SLOW_RX_OK );
+  csz = fd_slow_hs_tx_pkt( &cli_conn, &cli_hs, work, sizeof(work), NULL, 0U, now, NULL );
+  FD_TEST( fd_slow_parse_initial( &ip, work, csz ) );
+  FD_TEST( fd_slow_hs_server_trial_initial( &ip, work, csz, &pn, &pay, &pay_sz ) == 1 );
+  FD_TEST( fd_slow_hs_rx_frames( &srv_conn, &srv_hs, FD_SLOW_ENC_INITIAL, pn, pay, pay_sz,
+                                 NULL, now, &ec, &ft ) == FD_SLOW_RX_OK );
+  FD_TEST( srv_hs.has_hs_keys == 1U );
+
+  /* RFC 9000 §10.1: server keeps its own lower idle timeout */
+  FD_TEST( srv_conn.peer_idle_timeout_ns == 5000000000L );
+  FD_TEST( srv_conn.idle_timeout_ns      == 2000000000L );
+  FD_TEST( srv_conn.idle_deadline        == now + 2000000000L );
+
+  /* ACK-only Initial is exempt from cwnd and from 1200 B padding */
+  srv_conn.cc.bytes_in_flight = srv_conn.cc.cwnd;
+  ulong ssz = fd_slow_hs_tx_pkt( &srv_conn, &srv_hs, tx_buf, sizeof(tx_buf), NULL, 0U, now, NULL );
+  FD_TEST( ssz > 0UL && ssz < FD_SLOW_MTU_MIN );
+  FD_TEST( test_long_type( tx_buf ) == 0U );
+  FD_TEST( srv_hs.tx_pn[ 0 ] == 1UL );
+  FD_TEST( fd_slow_tls_tx_has_pending( &srv_hs.tls, FD_SLOW_ENC_INITIAL ) );
+  srv_conn.cc.bytes_in_flight = 0UL;
+
+  /* Budget below 1200 B blocks the ack-eliciting Initial but not Handshake */
+  srv_hs.addr_validated = 0U;
+  srv_hs.rx_bytes_unval = 200UL;
+  srv_hs.tx_bytes_unval = 0UL;
+  int   amp_blocked = 0;
+  uchar hs0[ 600 ];
+  ulong hs0_sz = fd_slow_hs_tx_pkt( &srv_conn, &srv_hs, hs0, sizeof(hs0), NULL, 0U, now, &amp_blocked );
+  FD_TEST( amp_blocked == 1 );
+  FD_TEST( hs0_sz > 0UL && hs0_sz <= 600UL );
+  FD_TEST( test_long_type( hs0 ) == 2U );
+  FD_TEST( srv_hs.tx_bytes_unval == hs0_sz );
+  FD_TEST( srv_hs.tx_pn[ 0 ] == 1UL );
+  FD_TEST( fd_slow_tls_tx_has_pending( &srv_hs.tls, FD_SLOW_ENC_INITIAL ) );
+  srv_hs.addr_validated = 1U;
+
+  /* RFC 9000 §14.1: ack-eliciting server Initials are padded to 1200 B */
+  ulong init_cnt = 0UL;
+  while( fd_slow_tls_tx_has_pending( &srv_hs.tls, FD_SLOW_ENC_INITIAL ) ) {
+    ssz = fd_slow_hs_tx_pkt( &srv_conn, &srv_hs, tx_buf, sizeof(tx_buf), NULL, 0U, now, &amp_blocked );
+    FD_TEST( ssz == FD_SLOW_MTU_MIN && !amp_blocked );
+    FD_TEST( test_long_type( tx_buf ) == 0U );
+    int cnt_rx = 0;
+    fd_memcpy( work, tx_buf, ssz );
+    FD_TEST( fd_slow_parse_initial( &ip, work, ssz ) );
+    FD_TEST( fd_slow_hs_rx_initial( &cli_conn, &cli_hs, &ip, work, ssz, ssz, &cnt_rx,
+                                    NULL, now, &ec, &ft ) == FD_SLOW_RX_OK );
+    init_cnt++;
+  }
+  FD_TEST( init_cnt >= 1UL );
+  FD_TEST( cli_hs.has_peer_scid == 1U && cli_hs.has_hs_keys == 1U );
+
+  /* RFC 9000 §7.2: Handshake packet with a changed SCID is discarded */
+  fd_slow_handshake_pkt_t hp;
+  fd_memcpy( work, hs0, hs0_sz );
+  FD_TEST( fd_slow_parse_handshake( &hp, work, hs0_sz ) );
+  FD_TEST( (ulong)hp.scid_len == FD_SLOW_CID_SZ );
+  fd_slow_handshake_pkt_t bad = hp;
+  bad.scid[ 0 ] ^= 0x01U;
+  FD_TEST( fd_slow_hs_rx_handshake( &cli_conn, &cli_hs, &bad, work, hs0_sz,
+                                    NULL, now, &ec, &ft ) == FD_SLOW_RX_DROP_HDR );
+  bad = hp;
+  bad.scid_len = 0U;
+  FD_TEST( fd_slow_hs_rx_handshake( &cli_conn, &cli_hs, &bad, work, hs0_sz,
+                                    NULL, now, &ec, &ft ) == FD_SLOW_RX_DROP_HDR );
+  FD_TEST( cli_hs.ack_rx[ 1 ].largest_rx_pn == FD_SLOW_ACK_PN_NONE );
+  FD_TEST( fd_slow_hs_rx_handshake( &cli_conn, &cli_hs, &hp, work, hs0_sz,
+                                    NULL, now, &ec, &ft ) == FD_SLOW_RX_OK );
+
+  /* Remaining server Handshake flight */
+  while( (ssz = fd_slow_hs_tx_pkt( &srv_conn, &srv_hs, tx_buf, sizeof(tx_buf), NULL, 0U, now, NULL )) > 0UL ) {
+    FD_TEST( test_long_type( tx_buf ) == 2U );
+    fd_memcpy( work, tx_buf, ssz );
+    FD_TEST( fd_slow_parse_handshake( &hp, work, ssz ) );
+    FD_TEST( fd_slow_hs_rx_handshake( &cli_conn, &cli_hs, &hp, work, ssz,
+                                      NULL, now, &ec, &ft ) == FD_SLOW_RX_OK );
+  }
+
+  /* Client keeps its local idle timeout while recording peer's TP for keepalive */
+  FD_TEST( cli_conn.peer_idle_timeout_ns == 2000000000L );
+  FD_TEST( cli_conn.idle_timeout_ns      == 5000000000L );
+  FD_TEST( cli_conn.idle_deadline        == now + 5000000000L );
+
+  fd_slow_hs_fini( &cli_hs, NULL, &cli_conn.cc );
+  fd_slow_hs_fini( &srv_hs, NULL, &srv_conn.cc );
+  fd_slow_conn_fini( &cli_conn, NULL );
+  fd_slow_conn_fini( &srv_conn, NULL );
+  slow_test_owned_ep_destroy( &cli_ep );
+  slow_test_owned_ep_destroy( &srv_ep );
+}
+
+FD_UNIT_TEST( rfc9002_ctrl_cwnd_gate_and_ctrl_bytes ) {
+  long now = 14000000000L;
+  uint sip = slow_test_ip4( 10, 16, 0, 1 );
+  uint cip = slow_test_ip4( 10, 16, 0, 2 );
+
+  slow_test_cfg_t srv_cfg = { .is_server = 1, .conn_cnt = 8U, .handshake_cnt = 4U };
+  slow_test_cfg_t cli_cfg = { .is_server = 0, .conn_cnt = 8U, .handshake_cnt = 4U };
+  slow_test_owned_ep_t srv;
+  slow_test_owned_ep_t cli;
+  slow_test_owned_ep_create( &srv, &srv_cfg, 1601U, now );
+  slow_test_owned_ep_create( &cli, &cli_cfg, 1602U, now );
+
+  fd_slow_conn_t * cc = slow_test_ep_connect( &cli.ep, sip, 8000U, cip, 56001U, NULL, now );
+  FD_TEST( cc != NULL );
+  slow_test_pump_pair( &cli, &srv, &now, 24UL );
+  fd_slow_conn_t * sc = srv.ep.rec.last_conn;
+  FD_TEST( cc->state == FD_SLOW_CONN_STATE_ACTIVE );
+  FD_TEST( sc->state == FD_SLOW_CONN_STATE_ACTIVE );
+
+  /* Client ACK of HANDSHAKE_DONE releases its congestion charge */
+  now += 30000000L;
+  slow_test_ep_service( &cli.ep, now );
+  slow_test_pump_pair( &cli, &srv, &now, 8UL );
+  FD_TEST( sc->hs_done_acked == 1U && sc->ctrl_pn == FD_SLOW_PN_NONE );
+  FD_TEST( sc->ctrl_bytes == 0UL && sc->cc.bytes_in_flight == 0UL );
+
+  uchar tx_buf[ 256 ];
+  ulong cwnd = sc->cc.cwnd;
+
+  /* RFC 9002 §7: exhausted cwnd holds back HANDSHAKE_DONE */
+  sc->hs_done_acked      = 0U;
+  sc->hs_done_queued     = 1U;
+  sc->cc.bytes_in_flight = cwnd;
+  (void)fd_slow_tx_1rtt_ctrl( sc, tx_buf, sizeof(tx_buf), srv.ep.inflight_pool, 8U, now );
+  FD_TEST( sc->hs_done_queued == 1U && sc->ctrl_pn == FD_SLOW_PN_NONE );
+  FD_TEST( sc->ctrl_bytes == 0UL && sc->cc.bytes_in_flight == cwnd );
+
+  /* Bounded PTO probe budget (2) bypasses cwnd and charges ctrl_bytes */
+  sc->pto_probe_budget = 2U;
+  ulong sz1 = fd_slow_tx_1rtt_ctrl( sc, tx_buf, sizeof(tx_buf), srv.ep.inflight_pool, 8U, now );
+  FD_TEST( sz1 > 0UL && sc->hs_done_queued == 0U && sc->ctrl_pn != FD_SLOW_PN_NONE );
+  FD_TEST( sc->pto_probe_budget == 1U );
+  FD_TEST( sc->ctrl_bytes == sz1 );
+  FD_TEST( sc->cc.bytes_in_flight == cwnd + sz1 );
+  FD_TEST( sc->inflight_page_cnt == 0U );
+
+  /* Resend consumes second probe and replaces the charge instead of adding to it */
+  sc->hs_done_queued = 1U;
+  ulong sz2 = fd_slow_tx_1rtt_ctrl( sc, tx_buf, sizeof(tx_buf), srv.ep.inflight_pool, 8U, now + 1000000L );
+  FD_TEST( sz2 > 0UL && sc->pto_probe_budget == 0U );
+  FD_TEST( sc->ctrl_bytes == sz2 );
+  FD_TEST( sc->cc.bytes_in_flight == cwnd + sz2 );
+
+  /* Third send while cwnd is full and probe budget exhausted is blocked */
+  sc->hs_done_queued = 1U;
+  FD_TEST( !fd_slow_tx_1rtt_ctrl( sc, tx_buf, sizeof(tx_buf), srv.ep.inflight_pool, 8U, now + 1500000L ) );
+  FD_TEST( sc->hs_done_queued == 1U );
+  sc->hs_done_queued = 0U;
+
+  /* ACK releases the charge */
+  sc->cc.bytes_in_flight = sz2;
+  fd_slow_frame_ack_t ack = { .largest_acked = sc->ctrl_pn, .first_range = 0UL };
+  fd_slow_conn_ack_finish( sc, &ack, NULL, now + 2000000L );
+  FD_TEST( sc->hs_done_acked == 1U && sc->ctrl_pn == FD_SLOW_PN_NONE );
+  FD_TEST( sc->ctrl_bytes == 0UL && sc->cc.bytes_in_flight == 0UL );
+
+  /* PING-only probe is held when inflight capacity is exhausted */
+  sc->send_ping = 1U;
+  FD_TEST( !fd_slow_tx_1rtt_ctrl( sc, tx_buf, sizeof(tx_buf), srv.ep.inflight_pool, 0U, now + 2500000L ) );
+  FD_TEST( sc->send_ping == 1U );
+  ulong ping_sz = fd_slow_tx_1rtt_ctrl( sc, tx_buf, sizeof(tx_buf), srv.ep.inflight_pool, 8U, now + 2600000L );
+  FD_TEST( ping_sz > 0UL && sc->send_ping == 0U && sc->cc.bytes_in_flight == ping_sz );
+  fd_slow_frame_ack_t ping_ack = { .largest_acked = sc->tx_pktnum - 1UL, .first_range = 0UL };
+  fd_slow_conn_on_ack( sc, &ping_ack, srv.ep.inflight_pool, now + 2700000L, NULL );
+  FD_TEST( sc->cc.bytes_in_flight == 0UL );
+
+  /* Loss releases the charge and halves cwnd */
+  sc->hs_done_acked  = 0U;
+  sc->hs_done_queued = 1U;
+  ulong sz3 = fd_slow_tx_1rtt_ctrl( sc, tx_buf, sizeof(tx_buf), srv.ep.inflight_pool, 8U, now + 3000000L );
+  FD_TEST( sz3 > 0UL );
+  FD_TEST( sc->ctrl_bytes == sz3 && sc->cc.bytes_in_flight == sz3 );
+  cwnd = sc->cc.cwnd;
+  sc->largest_acked_pn = sc->ctrl_pn + FD_SLOW_INFLIGHT_PKT_THRESHOLD;
+  FD_TEST( fd_slow_conn_detect_ctrl_loss( sc, now + 4000000L ) == 1UL );
+  FD_TEST( sc->hs_done_queued == 1U && sc->ctrl_pn == FD_SLOW_PN_NONE );
+  FD_TEST( sc->ctrl_bytes == 0UL && sc->cc.bytes_in_flight == 0UL );
+  FD_TEST( sc->cc.cwnd == fd_ulong_max( cwnd >> 1, sc->cc.min_cwnd ) );
+
+  slow_test_owned_ep_destroy( &cli );
+  slow_test_owned_ep_destroy( &srv );
+}
+
+static uint
+rx_reset_stream( fd_slow_conn_t * conn,
+                 ulong            stream_id,
+                 ulong            final_size,
+                 long             now ) {
+  fd_slow_frame_t f = { .type = FD_SLOW_FRAME_RESET_STREAM };
+  f.reset_stream.stream_id  = stream_id;
+  f.reset_stream.final_size = final_size;
+  return fd_slow_conn_rx_ctrl_frame( conn, &f, now, NULL );
+}
+
+FD_UNIT_TEST( rfc9000_reset_stream_limits ) {
+  long now = 15000000000L;
+
+  /* Server: 8 peer uni streams of up to 4096 B each */
+  fd_slow_conn_t conn;
+  fd_memset( &conn, 0, sizeof(conn) );
+  fd_slow_conn_init( &conn, 0U, 0x7777UL, 0x0a000001U, 40000U, 0x0a000002U, 8000U,
+                     1, 65536UL, 4096UL, 8UL, 0UL, 0L, now );
+  conn.state = FD_SLOW_CONN_STATE_ACTIVE;
+  FD_TEST( rx_reset_stream( &conn, (7UL << 2) | 2UL, 4096UL, now ) == FD_SLOW_ERR_NO_ERROR );
+  FD_TEST( rx_reset_stream( &conn, (8UL << 2) | 2UL,    0UL, now ) == FD_SLOW_ERR_STREAM_LIMIT_ERROR );
+  FD_TEST( rx_reset_stream( &conn, (7UL << 2) | 2UL, 4097UL, now ) == FD_SLOW_ERR_FLOW_CONTROL_ERROR );
+  FD_TEST( rx_reset_stream( &conn, (0UL << 2) | 3UL,    0UL, now ) == FD_SLOW_ERR_STREAM_STATE_ERROR );
+  FD_TEST( rx_reset_stream( &conn, (0UL << 2) | 0UL,    0UL, now ) == FD_SLOW_ERR_STREAM_LIMIT_ERROR );
+  FD_TEST( conn.state == FD_SLOW_CONN_STATE_ACTIVE );
+  fd_slow_conn_fini( &conn, NULL );
+
+  /* Client: peer uni streams are server-initiated */
+  fd_slow_conn_init( &conn, 0U, 0x8888UL, 0x0a000002U, 8000U, 0x0a000001U, 40000U,
+                     0, 65536UL, 4096UL, 8UL, 0UL, 0L, now );
+  conn.state = FD_SLOW_CONN_STATE_ACTIVE;
+  FD_TEST( rx_reset_stream( &conn, (7UL << 2) | 3UL, 4096UL, now ) == FD_SLOW_ERR_NO_ERROR );
+  FD_TEST( rx_reset_stream( &conn, (8UL << 2) | 3UL,    0UL, now ) == FD_SLOW_ERR_STREAM_LIMIT_ERROR );
+  FD_TEST( rx_reset_stream( &conn, (0UL << 2) | 2UL,    0UL, now ) == FD_SLOW_ERR_STREAM_STATE_ERROR );
+  fd_slow_conn_fini( &conn, NULL );
 }
 
 int

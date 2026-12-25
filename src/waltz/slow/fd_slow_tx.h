@@ -24,7 +24,6 @@ struct fd_slow_tx_pkt {
   uint            pn_len              : 3; /* 1..4 */
   uint            enc_level           : 2; /* FD_SLOW_ENC_{INITIAL,HANDSHAKE,APP} */
   uint            ack_eliciting       : 1;
-  uint            in_flight           : 1;
   uint            has_unbounded_frame : 1; /* with_len==0 STREAM/DATAGRAM at end */
   fd_slow_key_t * key;
   ulong *         tx_pn_ptr;      /* incremented on successful finish */
@@ -163,7 +162,8 @@ fd_slow_tx_1rtt_finish( fd_slow_tx_pkt_t * pkt ) {
 
 /* fd_slow_hs_tx_pkt builds one pending Initial or Handshake packet into
    buf, enforcing anti-amplification and padding.  CRYPTO and PING stay
-   pending while no inflight slot is available.  Returns bytes or 0. */
+   pending while no inflight slot or cwnd credit is available (PTO
+   probes are exempt from cwnd).  Returns bytes or 0. */
 
 ulong
 fd_slow_hs_tx_pkt( fd_slow_conn_t *          conn,
@@ -176,7 +176,9 @@ fd_slow_hs_tx_pkt( fd_slow_conn_t *          conn,
                    int *                     out_amp_blocked );
 
 /* fd_slow_tx_1rtt_ctrl builds a 1-RTT control packet into buf when any
-   control frames are pending.  Returns encrypted bytes written, or 0. */
+   control frames are pending.  Ack-eliciting frames stay pending while
+   cwnd is exhausted (PTO probes are exempt).  Returns encrypted bytes
+   written, or 0. */
 
 ulong
 fd_slow_tx_1rtt_ctrl( fd_slow_conn_t *          conn,

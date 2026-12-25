@@ -180,7 +180,8 @@ fuzz_slow_verify_ep_invariants( slow_test_ep_t const * ep ) {
       }
     }
 
-    FD_TEST( live_bytes == c->cc.bytes_in_flight );
+    FD_TEST( (c->ctrl_pn == FD_SLOW_PN_NONE) == (c->ctrl_bytes == 0UL) );
+    FD_TEST( live_bytes + c->ctrl_bytes == c->cc.bytes_in_flight );
   }
 
   FD_TEST( (ulong)active_conns == ep->metrics.conn_active_cnt );

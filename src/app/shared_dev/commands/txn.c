@@ -24,6 +24,7 @@ FD_IMPORT_BINARY(sample_transaction, "src/app/shared_dev/commands/quic_txn.bin")
 #define TXN_ACK_DELAY_NS    (25000000L)
 #define TXN_IDLE_TIMEOUT_NS (0L)               /* disabled per RFC 9000 §10.1 */
 #define TXN_HS_TTL_NS       (5000L * 1000000L) /* 5 s handshake timeout */
+#define TXN_SEND_WAIT_NS    (5000L * 1000000L) /* 5 s no-progress send bound */
 #define TXN_ACK_WAIT_NS     (5000L * 1000000L) /* 5 s CLI ACK wait bound */
 
 struct txn_payload {
@@ -226,7 +227,7 @@ txn_rx_1rtt( struct txn_client * cli,
     }
 
     case FD_SLOW_FRAME_DATAGRAM: {
-      if( FD_UNLIKELY( conn->rx_max_dgram_sz == 0UL || f.dgram.sz > conn->rx_max_dgram_sz ) ) {
+      if( FD_UNLIKELY( conn->rx_max_dgram_sz == 0UL || f.dgram.wire_sz > conn->rx_max_dgram_sz ) ) {
         txn_close_conn( cli, FD_SLOW_ERR_PROTOCOL_VIOLATION, FD_SLOW_FRAME_DATAGRAM, 0, now );
         return;
       }
@@ -241,6 +242,7 @@ txn_rx_1rtt( struct txn_client * cli,
         return;
       }
       if( frame_skip ) skip_ack = 1;
+      if( FD_UNLIKELY( conn->state == FD_SLOW_CONN_STATE_DRAINING ) ) return;
       break;
     }
     }
@@ -250,8 +252,6 @@ txn_rx_1rtt( struct txn_client * cli,
     txn_close_conn( cli, it.err ? it.err : FD_SLOW_ERR_PROTOCOL_VIOLATION, 0UL, 0, now );
     return;
   }
-
-  if( conn->state == FD_SLOW_CONN_STATE_DRAINING ) return;
 
   if( !skip_ack ) {
     fd_slow_conn_rx_ack_record( conn, pn, now, ack_eliciting, TXN_ACK_DELAY_NS );
@@ -412,9 +412,12 @@ txn_send_uni_stream( struct txn_client * cli,
   fd_slow_conn_t * conn = cli->conn;
   if( FD_UNLIKELY( conn->state != FD_SLOW_CONN_STATE_ACTIVE || !conn->has_app_keys ) ) return -1;
 
+  if( FD_UNLIKELY( sz > conn->tx_init_max_stream_data_uni || conn->tx_max_streams_uni == 0UL ) ) {
+    return -1;
+  }
+
   ulong sid = conn->tx_next_uni_stream_id;
   if( (sid >> 2) >= conn->tx_max_streams_uni ||
-      sz > conn->tx_init_max_stream_data_uni ||
       conn->tx_data_sent > conn->tx_max_data ||
       sz > conn->tx_max_data - conn->tx_data_sent ) {
     return 1;
@@ -528,10 +531,15 @@ send_quic_transactions( struct txn_client *        cli,
     struct txn_payload const * chunk = pkt + sent;
     ulong pkt_num = 0UL;
 
+    long send_deadline = fd_log_wallclock() + TXN_SEND_WAIT_NS;
     for(;;) {
-      int rc = txn_send_uni_stream( cli, chunk->buf, chunk->buf_sz, &pkt_num, fd_log_wallclock() );
+      long ts = fd_log_wallclock();
+      int  rc = txn_send_uni_stream( cli, chunk->buf, chunk->buf_sz, &pkt_num, ts );
       if( FD_LIKELY( rc == 0 ) ) break;
       if( rc > 0 ) {
+        if( FD_UNLIKELY( ts >= send_deadline ) ) {
+          FD_LOG_ERR(( "timed out waiting to send transaction (%lu bytes)", chunk->buf_sz ));
+        }
         /* Wait for peer ACKs / MAX_STREAMS / MAX_DATA */
         txn_client_step( cli, 1 );
         if( FD_UNLIKELY( cli->conn_final ) ) break;

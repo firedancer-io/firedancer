@@ -7,6 +7,32 @@
 
 #define TEST_VOTER_MAX (4UL)
 
+/* votor_quic_ep_fini finalizes all conns and releases ep resources. */
+
+static void
+votor_quic_ep_fini( fd_votor_tile_t * ctx,
+                    votor_quic_ep_t * ep ) {
+  if( !ep ) return;
+  if( ep->conn_pool ) {
+    for( uint i=0U; i<ep->limits.conn_cnt; i++ ) {
+      if( ep->conn_pool[ i ].state != FD_SLOW_CONN_STATE_INVALID ) {
+        votor_quic_finalize_conn( ctx, ep, &ep->conn_pool[ i ], 0 );
+      }
+    }
+  }
+  fd_wheel_delete( &ep->wheel );
+  fd_slow_cid_map_fini( &ep->cid_map );
+  if( ep->is_server ) {
+    fd_slow_odcid_map_fini( &ep->odcid_map );
+    fd_slow_retry_fini( ep->retry );
+  }
+  fd_slow_tls_fini( ep->tls );
+  fd_chacha_rng_delete( fd_chacha_rng_leave( ep->rng ) );
+  if( ep->inflight_pool ) fd_slow_inflight_pool_delete( fd_slow_inflight_pool_leave( ep->inflight_pool ) );
+  if( ep->ip_guard )      fd_slow_ip_guard_delete( ep->ip_guard );
+  if( ep->qos )           fd_slow_qos_delete( ep->qos );
+}
+
 /* An fd_epoch_info_t is nearly 300 KiB, too big for the stack. */
 
 static fd_epoch_info_t epoch_info_mem;

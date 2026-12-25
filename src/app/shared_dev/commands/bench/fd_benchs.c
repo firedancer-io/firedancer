@@ -267,7 +267,7 @@ benchs_rx_1rtt( fd_benchs_ctx_t * ctx,
     }
 
     case FD_SLOW_FRAME_DATAGRAM: {
-      if( FD_UNLIKELY( conn->rx_max_dgram_sz == 0UL || f.dgram.sz > conn->rx_max_dgram_sz ) ) {
+      if( FD_UNLIKELY( conn->rx_max_dgram_sz == 0UL || f.dgram.wire_sz > conn->rx_max_dgram_sz ) ) {
         benchs_close_conn( ctx, FD_SLOW_ERR_PROTOCOL_VIOLATION, FD_SLOW_FRAME_DATAGRAM, 0, now );
         return;
       }
@@ -282,6 +282,7 @@ benchs_rx_1rtt( fd_benchs_ctx_t * ctx,
         return;
       }
       if( frame_skip ) skip_ack = 1;
+      if( FD_UNLIKELY( conn->state == FD_SLOW_CONN_STATE_DRAINING ) ) return;
       break;
     }
     }
@@ -291,8 +292,6 @@ benchs_rx_1rtt( fd_benchs_ctx_t * ctx,
     benchs_close_conn( ctx, it.err ? it.err : FD_SLOW_ERR_PROTOCOL_VIOLATION, 0UL, 0, now );
     return;
   }
-
-  if( conn->state == FD_SLOW_CONN_STATE_DRAINING ) return;
 
   if( !skip_ack ) {
     fd_slow_conn_rx_ack_record( conn, pn, now, ack_eliciting, BENCHS_ACK_DELAY_NS );
@@ -403,6 +402,10 @@ benchs_service_timers( fd_benchs_ctx_t * ctx,
     long pto_dl = fd_slow_conn_next_pto_deadline( conn, hs, ctx->inflight_pool, now );
     if( pto_dl != LONG_MAX && now >= pto_dl ) {
       (void)fd_slow_conn_on_pto( conn, hs, ctx->inflight_pool, now );
+      if( FD_UNLIKELY( conn->cc.pto_cnt > FD_SLOW_PTO_CNT_MAX ) ) {
+        benchs_reset_conn( ctx );
+        return;
+      }
       benchs_flush_ctrl_tx( ctx, now );
     } else if( conn->state == FD_SLOW_CONN_STATE_ACTIVE &&
                fd_slow_ack_should_send( &conn->ack_rx, now ) ) {
@@ -556,7 +559,6 @@ benchs_tx_stream_seal( fd_benchs_ctx_t * ctx ) {
   fd_memcpy( pkt.buf + pkt.payload_off, ctx->stream_pkt, frame_sz );
   pkt.payload_off  += frame_sz;
   pkt.ack_eliciting = 1U;
-  pkt.in_flight     = 1U;
 
   /* Piggyback pending ACK in whatever space remains (writes 0B if full) */
   int sent_ack = 0;

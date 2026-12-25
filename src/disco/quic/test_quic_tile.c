@@ -155,7 +155,6 @@ cli_ep_send_reset_stream( slow_test_owned_ep_t * cli,
   FD_TEST( n > 0UL );
   pkt.payload_off  += n;
   pkt.ack_eliciting = 1U;
-  pkt.in_flight     = 1U;
   ulong pkt_sz = fd_slow_tx_1rtt_finish( &pkt );
   FD_TEST( pkt_sz > 0UL );
   slow_test_emit_tx( &cli->ep, conn->self_ip4, conn->self_port, conn->peer_ip4, conn->peer_port, buf, pkt_sz );
@@ -335,6 +334,39 @@ static void
 tile_harness_init( struct tile_harness * th,
                    int                   retry ) {
   tile_harness_init_ex( th, retry, (uint)TEST_CONN_CNT, (uint)TEST_HS_CNT );
+}
+
+static void
+quic_ctx_fini( fd_quic_ctx_t * ctx ) {
+  if( !ctx ) return;
+  if( ctx->conn_pool ) {
+    for( uint i=0U; i<ctx->conn_cnt; i++ ) {
+      if( ctx->conn_pool[ i ].conn->state != FD_SLOW_CONN_STATE_INVALID ) {
+        quic_finalize_conn( ctx, &ctx->conn_pool[ i ], 0 );
+      }
+    }
+  }
+  fd_wheel_delete( ctx->wheel );
+  fd_slow_cid_map_fini( ctx->cid_map );
+  fd_slow_odcid_map_fini( ctx->odcid_map );
+  fd_slow_retry_fini( ctx->retry );
+  fd_slow_tls_fini( ctx->tls );
+  fd_chacha_rng_delete( fd_chacha_rng_leave( ctx->rng ) );
+  if( ctx->inflight_pool ) fd_slow_inflight_pool_delete( fd_slow_inflight_pool_leave( ctx->inflight_pool ) );
+  if( ctx->ip_guard )      fd_slow_ip_guard_delete( ctx->ip_guard );
+  if( ctx->qos )           fd_slow_qos_delete( ctx->qos );
+  if( ctx->keylog_stream.wbuf ) {
+    (void)fd_io_buffered_ostream_flush( &ctx->keylog_stream );
+    fd_io_buffered_ostream_fini( &ctx->keylog_stream );
+    ctx->keylog_stream.wbuf = NULL;
+  }
+  if( ctx->keylog_fd >= 0 ) {
+    close( ctx->keylog_fd );
+    ctx->keylog_fd = -1;
+  }
+  fd_memzero_explicit( ctx->keylog_buf,   sizeof(ctx->keylog_buf)   );
+  fd_memzero_explicit( ctx->tls_priv_key, sizeof(ctx->tls_priv_key) );
+  fd_memzero_explicit( ctx->slow_seed,    sizeof(ctx->slow_seed)    );
 }
 
 static void
@@ -1639,6 +1671,112 @@ test_ssl_key_log_file( void ) {
   FD_TEST( (long)(p - buf) == nread );
 }
 
+static void
+test_gap_skip_ack_and_conn_close_drain( void ) {
+  FD_LOG_NOTICE(( "test_gap_skip_ack_and_conn_close_drain" ));
+
+  struct tile_harness th;
+  tile_harness_init( &th, 0 /* retry=0 */ );
+
+  long   now      = th.ctx->now;
+  uint   srv_ip4  = FD_IP4_ADDR( 203, 0, 113, 44 );
+  ushort srv_port = 8009U;
+
+  slow_test_owned_ep_t cli;
+  cli_ep_init( &cli, 0x61U, now );
+  fd_slow_conn_t * c = cli_ep_connect( &cli, srv_ip4, srv_port, FD_IP4_ADDR( 198, 51, 100, 77 ), 48001U, now );
+  FD_TEST( c != NULL );
+  drive_cli_hs( &th, &cli, c, &now );
+  FD_TEST( c->state == FD_SLOW_CONN_STATE_ACTIVE );
+
+  /* Flush delayed ACK for HANDSHAKE_DONE */
+  now += 100000000L;
+  th.ctx->now = now;
+  if( fd_slow_ack_should_send( &c->ack_rx, now ) ) {
+    slow_test_tx_1rtt_ctrl( &cli.ep, c, now );
+  }
+  pump_cli_to_tile( &th, &cli );
+  quic_service_timers( th.ctx, now );
+  pump_tile_to_cli( &th, &cli, now );
+
+  fd_tpu_conn_t * srv_c = tpu_cid_map_query( th.ctx->cid_map, th.ctx->conn_pool, FD_LOAD( ulong, c->peer_cid.buf ) );
+  FD_TEST( srv_c != NULL );
+
+  /* 1. Out-of-order stream fragment (FD_TPU_REASM_ERR_SKIP) suppresses ACK */
+  uchar payload[ 900 ];
+  for( ulong i=0UL; i<sizeof(payload); i++ ) payload[ i ] = (uchar)( (i * 3UL + 1UL) & 0xffUL );
+
+  ulong sid = cli_ep_send_uni_stream( &cli, c, payload, 300UL, 0, now );
+  FD_TEST( pump_cli_to_tile( &th, &cli ) == 1UL );
+
+  now += 100000000L;
+  th.ctx->now = now;
+  quic_service_timers( th.ctx, now );
+  pump_tile_to_cli( &th, &cli, now );
+  FD_TEST( srv_c->conn->ack_rx.ack_needed == FD_SLOW_ACK_NONE );
+
+  ulong pn_before  = srv_c->conn->ack_rx.largest_rx_pn;
+  ulong gap_before = th.ctx->metrics.frag_gap_cnt;
+  ulong ver_before = th.out_seqs[ OUT_IDX_VERIFY ];
+  ulong tx_before  = th.ctx->metrics.net_tx_pkt_cnt;
+
+  cli_ep_send_stream( &cli, c, sid, 600UL, payload + 600UL, 300UL, 1, now );
+  FD_TEST( pump_cli_to_tile( &th, &cli ) == 1UL );
+  FD_TEST( th.ctx->metrics.frag_gap_cnt == gap_before + 1UL );
+  FD_TEST( srv_c->conn->ack_rx.largest_rx_pn == pn_before );
+  FD_TEST( srv_c->conn->ack_rx.ack_needed == FD_SLOW_ACK_NONE );
+  FD_TEST( th.ctx->metrics.net_tx_pkt_cnt == tx_before );
+  FD_TEST( th.out_seqs[ OUT_IDX_VERIFY ] == ver_before );
+
+  /* Fill missing middle fragment and retransmit tail fragment -> publishes */
+  cli_ep_send_stream( &cli, c, sid, 300UL, payload + 300UL, 300UL, 0, now );
+  cli_ep_send_stream( &cli, c, sid, 600UL, payload + 600UL, 300UL, 1, now );
+  FD_TEST( pump_cli_to_tile( &th, &cli ) == 2UL );
+  FD_TEST( th.out_seqs[ OUT_IDX_VERIFY ] == ver_before + 1UL );
+  FD_TEST( srv_c->conn->ack_rx.largest_rx_pn > pn_before );
+  {
+    fd_frag_meta_t const * m = &th.verify_out_mcache[ fd_mcache_line_idx( ver_before, TEST_LINK_DEPTH ) ];
+    fd_tpu_msg_t const * msg = fd_chunk_to_laddr_const( th.ctx->verify_out_mem, m->chunk );
+    FD_TEST( msg->hdr.payload_sz == sizeof(payload) );
+    FD_TEST( fd_memeq( msg->payload, payload, sizeof(payload) ) );
+  }
+
+  /* 2. CONNECTION_CLOSE enters DRAINING immediately and skips trailing frames */
+  uchar trail_txn[ 200 ];
+  fd_memset( trail_txn, 0x9E, sizeof(trail_txn) );
+  ulong ver_before_cc  = th.out_seqs[ OUT_IDX_VERIFY ];
+  ulong fast_before_cc = th.ctx->metrics.txns_received_quic_fast;
+  ulong srx_before_cc  = th.ctx->metrics.stream_rx_event_cnt;
+  ulong closed_before  = th.ctx->metrics.conn_closed_cnt;
+  ulong aborted_before = th.ctx->metrics.conn_aborted_cnt;
+
+  uchar            cc_buf[ FD_SLOW_UDP_PAYLOAD_MAX ];
+  fd_slow_tx_pkt_t cc_pkt;
+  FD_TEST( fd_slow_tx_1rtt_begin( &cc_pkt, cc_buf, sizeof(cc_buf), c, now ) );
+  FD_TEST( fd_slow_tx_pkt_conn_close( &cc_pkt, FD_SLOW_ERR_NO_ERROR, 0UL, 0 ) > 0UL );
+  FD_TEST( fd_slow_tx_pkt_stream( &cc_pkt, c->tx_next_uni_stream_id, 0UL, trail_txn, sizeof(trail_txn), 1, 1 ) > 0UL );
+  ulong cc_sz = fd_slow_tx_1rtt_finish( &cc_pkt );
+  FD_TEST( cc_sz > 0UL );
+  slow_test_emit_tx( &cli.ep, c->self_ip4, c->self_port, c->peer_ip4, c->peer_port, cc_buf, cc_sz );
+
+  FD_TEST( pump_cli_to_tile( &th, &cli ) == 1UL );
+  FD_TEST( srv_c->conn->state == FD_SLOW_CONN_STATE_DRAINING );
+  FD_TEST( th.ctx->evict[ FD_QUIC_EVICT_CLOSING ].cnt == 1U );
+  FD_TEST( th.out_seqs[ OUT_IDX_VERIFY ] == ver_before_cc );
+  FD_TEST( th.ctx->metrics.txns_received_quic_fast == fast_before_cc );
+  FD_TEST( th.ctx->metrics.stream_rx_event_cnt == srx_before_cc );
+
+  now += 5000000000L;
+  th.ctx->now = now;
+  quic_service_timers( th.ctx, now );
+  FD_TEST( th.ctx->metrics.conn_closed_cnt  == closed_before + 1UL );
+  FD_TEST( th.ctx->metrics.conn_aborted_cnt == aborted_before );
+  FD_TEST( th.ctx->conn_free_cnt == th.ctx->conn_cnt );
+
+  cli_ep_fini( &cli );
+  tile_harness_fini( &th );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -1650,6 +1788,7 @@ main( int     argc,
   test_lru_eviction_and_no_default_idle();
   test_inline_hs_reasm_cap_retry_and_bogon();
   test_ssl_key_log_file();
+  test_gap_skip_ack_and_conn_close_drain();
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

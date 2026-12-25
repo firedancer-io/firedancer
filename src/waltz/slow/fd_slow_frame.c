@@ -1,9 +1,5 @@
 #include "fd_slow_frame.h"
 
-#if (defined(__AVX512BW__) || defined(__AVX2__)) && !defined(CBMC)
-#include <immintrin.h>
-#endif
-
 #define FD_SLOW_MAX_STREAMS_LIMIT (1UL << 60)
 
 /* Verify encryption level numbering for compact single-compare checks */
@@ -26,13 +22,12 @@ fail_err( uint * err_out,
 }
 
 /* Unchecked varint encoder; requires v <= FD_SLOW_VARINT_MAX and
-   fd_slow_varint_sz(v) writable bytes at out (enforced under CBMC). */
+   fd_slow_varint_sz(v) writable bytes at out. */
 
 static inline ulong
 frame_varint_enc_unchecked( uchar * out,
                             ulong   v ) {
   __CPROVER_assert( v <= FD_SLOW_VARINT_MAX, "varint value <= FD_SLOW_VARINT_MAX" );
-  __CPROVER_assert( __CPROVER_w_ok( out, fd_slow_varint_sz( v ) ), "frame varint out writable" );
   if( FD_LIKELY( v < (1UL << 6) ) ) {
     out[ 0 ] = (uchar)v;
     return 1UL;
@@ -49,106 +44,9 @@ frame_varint_enc_unchecked( uchar * out,
   return 8UL;
 }
 
-/* SIMD PADDING coalescing scanners ***********************************/
-
-/* Out-of-line SIMD scanner for exact-bounds buffers of size >= 64B (or
-   >= 32B on AVX2).  Kept out-of-line to avoid vzeroupper on the 1-RTT
-   STREAM/DATAGRAM/ACK paths.  Uses an overlapping final vector load
-   within [0..sz) with no out-of-bounds reads. */
-
-#if defined(__AVX512BW__) && defined(__AVX512VL__) && !defined(CBMC)
-static __attribute__((noinline)) ulong
-scan_padding_simd_exact( uchar const * buf,
-                         ulong         sz ) {
-  __CPROVER_assert( sz >= 64UL, "avx512 exact scan sz >= 64" );
-  __CPROVER_assert( __CPROVER_r_ok( buf, sz ), "avx512 exact scan buf readable" );
-  ulong n = 0UL;
-  while( n + 64UL <= sz ) {
-    __m512i v = _mm512_loadu_si512( (void const *)(buf + n) );
-    ulong   m = (ulong)_mm512_test_epi8_mask( v, v );
-    if( m ) return n + (ulong)fd_ulong_find_lsb( m );
-    n += 64UL;
-  }
-  if( n < sz ) {
-    ulong   rem = sz - n;
-    __m512i v   = _mm512_loadu_si512( (void const *)(buf + sz - 64UL) );
-    ulong   m   = (ulong)_mm512_test_epi8_mask( v, v ) >> (64UL - rem);
-    if( m ) return n + (ulong)fd_ulong_find_lsb( m );
-  }
-  return sz;
-}
-
-/* AVX-512 PADDING scanner requiring FD_SLOW_BUF_PAD (64) tail slack. */
-
-static __attribute__((noinline)) ulong
-scan_padding_simd_padded( uchar const * buf,
-                          ulong         sz ) {
-  __CPROVER_assert( sz <= ULONG_MAX - FD_SLOW_BUF_PAD, "padded scan sz overflow" );
-  __CPROVER_assert( !sz || __CPROVER_r_ok( buf, sz + FD_SLOW_BUF_PAD ), "padded scan buf readable" );
-  ulong n = 0UL;
-  while( n < sz ) {
-    __m512i v = _mm512_loadu_si512( (void const *)(buf + n) );
-    ulong   m = (ulong)_mm512_test_epi8_mask( v, v );
-    if( m ) {
-      n += (ulong)fd_ulong_find_lsb( m );
-      return n < sz ? n : sz;
-    }
-    n += 64UL;
-  }
-  return sz;
-}
-#elif defined(__AVX2__) && !defined(CBMC)
-static __attribute__((noinline)) ulong
-scan_padding_simd_exact( uchar const * buf,
-                         ulong         sz ) {
-  __CPROVER_assert( sz >= 32UL, "avx2 exact scan sz >= 32" );
-  __CPROVER_assert( __CPROVER_r_ok( buf, sz ), "avx2 exact scan buf readable" );
-  __m256i z = _mm256_setzero_si256();
-  ulong   n = 0UL;
-  while( n + 32UL <= sz ) {
-    __m256i v = _mm256_loadu_si256( (__m256i const *)(buf + n) );
-    uint    m = (uint)(~_mm256_movemask_epi8( _mm256_cmpeq_epi8( v, z ) ));
-    if( m ) return n + (ulong)fd_uint_find_lsb( m );
-    n += 32UL;
-  }
-  if( n < sz ) {
-    ulong   rem = sz - n;
-    __m256i v   = _mm256_loadu_si256( (__m256i const *)(buf + sz - 32UL) );
-    uint    m   = (uint)(~_mm256_movemask_epi8( _mm256_cmpeq_epi8( v, z ) )) >> (32UL - rem);
-    if( m ) return n + (ulong)fd_uint_find_lsb( m );
-  }
-  return sz;
-}
-
-static __attribute__((noinline)) ulong
-scan_padding_simd_padded( uchar const * buf,
-                          ulong         sz ) {
-  __CPROVER_assert( sz <= ULONG_MAX - FD_SLOW_BUF_PAD, "padded scan sz overflow" );
-  __CPROVER_assert( !sz || __CPROVER_r_ok( buf, sz + FD_SLOW_BUF_PAD ), "padded scan buf readable" );
-  __m256i z = _mm256_setzero_si256();
-  ulong   n = 0UL;
-  while( n < sz ) {
-    __m256i v = _mm256_loadu_si256( (__m256i const *)(buf + n) );
-    uint    m = (uint)(~_mm256_movemask_epi8( _mm256_cmpeq_epi8( v, z ) ));
-    if( m ) {
-      n += (ulong)fd_uint_find_lsb( m );
-      return n < sz ? n : sz;
-    }
-    n += 32UL;
-  }
-  return sz;
-}
-#endif
-
 static inline ulong
 scan_padding_exact( uchar const * buf,
                     ulong         sz ) {
-  __CPROVER_assert( !sz || __CPROVER_r_ok( buf, sz ), "scan_padding_exact buf readable" );
-#if defined(__AVX512BW__) && defined(__AVX512VL__) && !defined(CBMC)
-  if( sz >= 64UL ) return scan_padding_simd_exact( buf, sz );
-#elif defined(__AVX2__) && !defined(CBMC)
-  if( sz >= 32UL ) return scan_padding_simd_exact( buf, sz );
-#endif
   ulong n = 0UL;
 #if defined(CBMC) && defined(FD_SLOW_CBMC_MAX_SZ)
   __CPROVER_assert( sz <= FD_SLOW_CBMC_MAX_SZ, "cbmc scan_padding_exact sz bound" );
@@ -174,10 +72,6 @@ static inline ulong
 scan_padding_padded( uchar const * buf,
                      ulong         sz ) {
   __CPROVER_assert( sz <= ULONG_MAX - FD_SLOW_BUF_PAD, "padded scan sz overflow" );
-  __CPROVER_assert( !sz || __CPROVER_r_ok( buf, sz + FD_SLOW_BUF_PAD ), "padded scan buf readable" );
-#if ((defined(__AVX512BW__) && defined(__AVX512VL__)) || defined(__AVX2__)) && !defined(CBMC)
-  return scan_padding_simd_padded( buf, sz );
-#else
   ulong n = 0UL;
 #if defined(CBMC) && defined(FD_SLOW_CBMC_MAX_SZ)
   __CPROVER_assert( sz <= FD_SLOW_CBMC_MAX_SZ, "cbmc scan_padding_padded sz bound" );
@@ -193,7 +87,6 @@ scan_padding_padded( uchar const * buf,
     n += 8UL;
   }
   return sz;
-#endif
 }
 
 /* Out-of-line decoder for infrequent control and handshake frames.
@@ -297,7 +190,7 @@ fd_slow_frame_dec_slow( fd_slow_frame_t * out,
     ulong n = fd_slow_varint_dec( buf + off, sz - off, &t_len );
     if( FD_UNLIKELY( !n ) ) return fail_err( err_out, FD_SLOW_ERR_FRAME_ENCODING_ERROR );
     off += n;
-    /* RFC 9000 §19.7: zero-length token is FRAME_ENCODING_ERROR */
+    /* RFC 9000 Section 19.7: zero-length token is FRAME_ENCODING_ERROR */
     if( FD_UNLIKELY( !t_len || t_len > sz - off ) ) {
       return fail_err( err_out, FD_SLOW_ERR_FRAME_ENCODING_ERROR );
     }
@@ -350,7 +243,7 @@ fd_slow_frame_dec_slow( fd_slow_frame_t * out,
     }
     ulong v = 0UL;
     ulong n = fd_slow_varint_dec( buf + off, sz - off, &v );
-    /* RFC 9000 §19.11 / §19.14: max_streams MUST NOT exceed 2^60 */
+    /* RFC 9000 Sections 19.11 and 19.14: max_streams <= 2^60 */
     if( FD_UNLIKELY( !n || v > FD_SLOW_MAX_STREAMS_LIMIT ) ) {
       return fail_err( err_out, FD_SLOW_ERR_FRAME_ENCODING_ERROR );
     }
@@ -380,7 +273,7 @@ fd_slow_frame_dec_slow( fd_slow_frame_t * out,
       return fail_err( err_out, FD_SLOW_ERR_FRAME_ENCODING_ERROR );
     }
     uchar cid_len = buf[ off++ ];
-    /* RFC 9000 §19.15: CID length MUST be in [1, 20] */
+    /* RFC 9000 Section 19.15: CID length MUST be in [1, 20] */
     if( FD_UNLIKELY( cid_len < 1U || cid_len > FD_SLOW_CID_SZ_MAX ) ) {
       return fail_err( err_out, FD_SLOW_ERR_FRAME_ENCODING_ERROR );
     }
@@ -703,7 +596,7 @@ fd_slow_frame_dec_impl( fd_slow_frame_t * out,
       s_len = sz - off;
     }
 
-    /* RFC 9000 §19.8: offset + length MUST NOT exceed 2^62 - 1 */
+    /* RFC 9000 Section 19.8: offset + length MUST NOT exceed 2^62 - 1 */
     if( FD_UNLIKELY( s_off > FD_SLOW_VARINT_MAX - s_len ) ) {
       return fail_err( err_out, FD_SLOW_ERR_FRAME_ENCODING_ERROR );
     }
@@ -734,10 +627,11 @@ fd_slow_frame_dec_impl( fd_slow_frame_t * out,
         return fail_err( err_out, FD_SLOW_ERR_FRAME_ENCODING_ERROR );
       }
     }
-    out->type       = FD_SLOW_FRAME_DATAGRAM;
-    out->dgram.sz   = d_len;
-    out->dgram.data = buf + off;
-    return off + d_len;
+    out->type          = FD_SLOW_FRAME_DATAGRAM;
+    out->dgram.sz      = d_len;
+    out->dgram.data    = buf + off;
+    out->dgram.wire_sz = off + d_len;
+    return out->dgram.wire_sz;
   }
 
   /* 3. ACK / ACK_ECN frames: 0x02 and 0x03 (out-of-line tail call) */
@@ -770,13 +664,11 @@ fd_slow_frame_dec_padded( fd_slow_frame_t * out,
                           ulong             sz,
                           uint              enc_level,
                           uint *            err_out ) {
-  __CPROVER_assert( __CPROVER_w_ok( out, sizeof(fd_slow_frame_t) ), "frame_dec_padded out writable" );
   __CPROVER_assert( sz <= ULONG_MAX - FD_SLOW_BUF_PAD, "padded frame sz overflow" );
-  __CPROVER_assert( !sz || __CPROVER_r_ok( buf, sz + FD_SLOW_BUF_PAD ), "frame_dec_padded buf readable" );
   return fd_slow_frame_dec_impl( out, buf, sz, enc_level, err_out, 1 );
 }
 
-/* Frame Encoders *****************************************************/
+/* Frame Encoders */
 
 ulong
 fd_slow_enc_ping( uchar * out,

@@ -17,7 +17,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/random.h>
-#include <unistd.h>
 
 #define OUT_IDX_VERIFY 0
 #define OUT_IDX_NET    1
@@ -81,14 +80,7 @@ struct quic_tile_limits {
   ulong odcid_ele_max;
 };
 
-FD_FN_CONST static inline uint
-quic_pow2_u32( uint v ) {
-  uint p = 8U;
-  while( p < v && p < (1U << 28) ) p <<= 1;
-  return p;
-}
-
-static inline struct quic_tile_limits
+static struct quic_tile_limits
 quic_limits( fd_topo_tile_t const * tile ) {
   ulong conn_cnt_ul = tile->quic.max_concurrent_connections;
   ulong hs_cnt_ul   = tile->quic.max_concurrent_handshakes;
@@ -106,7 +98,7 @@ quic_limits( fd_topo_tile_t const * tile ) {
     .hs_cnt                      = hs_cnt,
     .inflight_page_cnt           = inf_pages,
     .max_inflight_pages_per_conn = FD_QUIC_HS_INFLIGHT_PAGES,
-    .cid_tbl_cnt                 = quic_pow2_u32( conn_cnt * 2U ),
+    .cid_tbl_cnt                 = fd_uint_max( fd_uint_pow2_up( conn_cnt * 2U ), 8U ),
     .odcid_ele_max               = fd_slow_odcid_map_ele_max_est( hs_cnt ),
   };
   if( FD_UNLIKELY( !fd_slow_inflight_pool_footprint( lim.inflight_page_cnt ) ||
@@ -173,7 +165,7 @@ quic_tx_buf( fd_quic_ctx_t * ctx,
   return packet_l2 + FD_QUIC_TX_HDR_SZ;
 }
 
-static inline void
+static void
 quic_tx_publish( fd_quic_ctx_t * ctx,
                  uint            peer_ip4,
                  ushort          peer_port,
@@ -230,7 +222,7 @@ quic_tx_publish( fd_quic_ctx_t * ctx,
 
 /* O(1) intrusive eviction lists: Closing -> Probation FIFO -> Main LRU */
 
-static inline void
+static void
 quic_evict_remove( fd_quic_ctx_t * ctx,
                    uint            idx ) {
   fd_tpu_conn_t * tc      = &ctx->conn_pool[ idx ];
@@ -249,7 +241,7 @@ quic_evict_remove( fd_quic_ctx_t * ctx,
   ctx->evict[ list_id ].cnt--;
 }
 
-static inline void
+static void
 quic_evict_push_head( fd_quic_ctx_t * ctx,
                       uint            idx,
                       uchar           list_id ) {
@@ -264,7 +256,7 @@ quic_evict_push_head( fd_quic_ctx_t * ctx,
   ctx->evict[ list_id ].cnt++;
 }
 
-static inline void
+static void
 quic_evict_enter_prob( fd_quic_ctx_t * ctx,
                        fd_tpu_conn_t * tpu_conn ) {
   fd_slow_conn_t const * conn = tpu_conn->conn;
@@ -300,7 +292,7 @@ quic_evict_touch_main( fd_quic_ctx_t * ctx,
   tpu_conn->lru_touch_ts = now;
 }
 
-static inline void
+static void
 quic_evict_enter_closing( fd_quic_ctx_t * ctx,
                           fd_tpu_conn_t * tpu_conn ) {
   uint idx = tpu_conn->conn->conn_idx;
@@ -309,7 +301,7 @@ quic_evict_enter_closing( fd_quic_ctx_t * ctx,
   quic_evict_push_head( ctx, idx, FD_QUIC_EVICT_CLOSING );
 }
 
-static inline uint
+static uint
 quic_evict_pick_victim( fd_quic_ctx_t const * ctx ) {
   if( ctx->evict[ FD_QUIC_EVICT_CLOSING ].tail != FD_SLOW_IDX_NULL ) return ctx->evict[ FD_QUIC_EVICT_CLOSING ].tail;
   if( ctx->evict[ FD_QUIC_EVICT_PROB    ].tail != FD_SLOW_IDX_NULL ) return ctx->evict[ FD_QUIC_EVICT_PROB    ].tail;
@@ -341,7 +333,7 @@ tpu_conn_reasm_pop_oldest( fd_tpu_conn_t * tc ) {
   return slot_idx;
 }
 
-static inline int
+static int
 tpu_conn_reasm_remove( fd_tpu_conn_t * tc,
                        uint            slot_idx ) {
   for( uint k=0U; k<(uint)tc->reasm_cnt; k++ ) {
@@ -373,7 +365,7 @@ quic_timer_slot( fd_quic_ctx_t * ctx,
   return &ctx->timer_pool[ (ulong)conn_idx * FD_SLOW_TIMER_PER_CONN + kind ];
 }
 
-static inline void
+static void
 quic_arm_timer( fd_quic_ctx_t *  ctx,
                 fd_slow_conn_t * conn,
                 uint             kind,
@@ -401,7 +393,7 @@ quic_arm_timer( fd_quic_ctx_t *  ctx,
   else                                      conn->timer_idle_armed = 1U;
 }
 
-static inline void
+static void
 quic_disarm_all_timers( fd_quic_ctx_t *  ctx,
                         fd_slow_conn_t * conn ) {
   quic_arm_timer( ctx, conn, FD_SLOW_TIMER_PTO_LOSS, LONG_MAX );
@@ -409,7 +401,7 @@ quic_disarm_all_timers( fd_quic_ctx_t *  ctx,
   quic_arm_timer( ctx, conn, FD_SLOW_TIMER_IDLE,     LONG_MAX );
 }
 
-static inline void
+static void
 quic_sync_timers( fd_quic_ctx_t *  ctx,
                   fd_slow_conn_t * conn,
                   long             now ) {
@@ -426,7 +418,7 @@ quic_sync_timers( fd_quic_ctx_t *  ctx,
 
   fd_slow_hs_t * hs = (conn->hs_idx != FD_SLOW_IDX_NULL) ? &ctx->hs_pool[ conn->hs_idx ] : NULL;
 
-  /* IDLE / HS TTL deadline (disarmed for established server conns; idle_timeout_ns is always 0) */
+  /* IDLE / HS TTL deadline (disarmed when both endpoints disable idle timeout) */
   long idl = fd_slow_conn_next_idle_deadline( conn, hs, FD_SLOW_IP_GUARD_DEFAULT_HS_TTL_NS );
   quic_arm_timer( ctx, conn, FD_SLOW_TIMER_IDLE, idl );
 
@@ -445,7 +437,7 @@ quic_sync_timers( fd_quic_ctx_t *  ctx,
 
 /* Handshake & connection lifecycle ***********************************/
 
-static inline void
+static void
 quic_release_hs( fd_quic_ctx_t *  ctx,
                  fd_slow_conn_t * conn,
                  int              skip_ip_guard_release ) {
@@ -462,7 +454,7 @@ quic_release_hs( fd_quic_ctx_t *  ctx,
   }
 }
 
-static inline void
+static void
 quic_finalize_conn( fd_quic_ctx_t * ctx,
                     fd_tpu_conn_t * tpu_conn,
                     int             skip_ip_guard_release ) {
@@ -493,8 +485,12 @@ quic_finalize_conn( fd_quic_ctx_t * ctx,
   }
   tpu_conn->reasm_head = 0U;
 
-  if( err_code != 0UL ) ctx->metrics.conn_aborted_cnt++;
-  else                  ctx->metrics.conn_closed_cnt++;
+  if( err_code != 0UL ) {
+    ctx->metrics.conn_aborted_cnt++;
+  } else if( conn->state == FD_SLOW_CONN_STATE_CLOSING ||
+             conn->state == FD_SLOW_CONN_STATE_DRAINING ) {
+    ctx->metrics.conn_closed_cnt++;
+  }
 
   fd_slow_conn_fini( conn, ctx->inflight_pool );
   tpu_conn->lru_touch_ts = 0L;
@@ -503,7 +499,7 @@ quic_finalize_conn( fd_quic_ctx_t * ctx,
   ctx->conn_free_cnt++;
 }
 
-static inline void
+static void
 quic_close_conn( fd_quic_ctx_t * ctx,
                  fd_tpu_conn_t * tpu_conn,
                  ulong           err_code,
@@ -530,7 +526,7 @@ quic_close_conn( fd_quic_ctx_t * ctx,
   quic_sync_timers( ctx, conn, now );
 }
 
-static inline void
+static void
 quic_evict_victim( fd_quic_ctx_t * ctx,
                    uint            victim_idx ) {
   fd_tpu_conn_t *  v_tpu = &ctx->conn_pool[ victim_idx ];
@@ -551,7 +547,7 @@ quic_evict_victim( fd_quic_ctx_t * ctx,
   ctx->metrics.conn_lru_evicted_cnt++;
 }
 
-static inline void
+static void
 quic_tx_1rtt_ctrl( fd_quic_ctx_t *  ctx,
                    fd_slow_conn_t * conn,
                    long             now ) {
@@ -565,7 +561,7 @@ quic_tx_1rtt_ctrl( fd_quic_ctx_t *  ctx,
   }
 }
 
-static inline void
+static void
 quic_flush_hs_tx( fd_quic_ctx_t * ctx,
                   fd_tpu_conn_t * tpu_conn,
                   long            now ) {
@@ -660,7 +656,10 @@ legacy_stream_notify( fd_quic_ctx_t * ctx,
   }
 }
 
-static inline void
+/* Returns 1 to suppress ACK when a fragment is dropped due to an
+   out-of-order gap (FD_TPU_REASM_ERR_SKIP), 0 otherwise. */
+
+static inline int
 tpu_stream_rx( fd_quic_ctx_t * ctx,
                fd_tpu_conn_t * tpu_conn,
                ulong           stream_id,
@@ -684,11 +683,11 @@ tpu_stream_rx( fd_quic_ctx_t * ctx,
     /* Fast path: single-packet complete transaction */
     if( FD_UNLIKELY( data_sz<FD_TXN_MIN_SERIALIZED_SZ ) ) {
       ctx->metrics.quic_txn_too_small++;
-      return;
+      return 0;
     }
     if( FD_UNLIKELY( oversz ) ) {
       ctx->metrics.quic_txn_too_large++;
-      return;
+      return 0;
     }
     reasm_evict_tail( ctx );
     int err = fd_tpu_reasm_publish_fast( reasm, data, data_sz, mcache, base, seq, tspub, conn->peer_ip4, FD_TXN_M_TPU_SOURCE_QUIC );
@@ -697,22 +696,22 @@ tpu_stream_rx( fd_quic_ctx_t * ctx,
       ctx->metrics.txns_received_quic_fast++;
       quic_evict_touch_main( ctx, tpu_conn, tspub );
     }
-    return;
+    return 0;
   }
 
-  if( data_sz==0UL && !fin ) return; /* noop */
+  if( data_sz==0UL && !fin ) return 0; /* noop */
 
   fd_tpu_reasm_slot_t * slot = fd_tpu_reasm_query( reasm, conn_uid, stream_id );
 
   if( !slot ) { /* start a new reassembly */
     if( offset>0UL ) {
       ctx->metrics.frag_gap_cnt++;
-      return;
+      return 1;
     }
-    if( data_sz==0UL ) return; /* ignore empty */
+    if( data_sz==0UL ) return 0; /* ignore empty */
     if( FD_UNLIKELY( oversz ) ) {
       ctx->metrics.quic_txn_too_large++;
-      return;
+      return 0;
     }
 
     if( FD_UNLIKELY( tpu_conn->reasm_cnt >= FD_QUIC_REASM_PER_CONN_MAX ) ) {
@@ -733,7 +732,7 @@ tpu_stream_rx( fd_quic_ctx_t * ctx,
     ctx->metrics.reasm_active++;
   } else if( slot->k.state != FD_TPU_REASM_STATE_BUSY ) {
     ctx->metrics.frag_dup_cnt++;
-    return;
+    return 0;
   }
 
   int reasm_res = fd_tpu_reasm_frag( reasm, slot, data, data_sz, offset );
@@ -746,7 +745,7 @@ tpu_stream_rx( fd_quic_ctx_t * ctx,
       tpu_conn_reasm_remove( tpu_conn, quic_reasm_slot_idx( reasm, slot ) );
       ctx->metrics.reasm_active--;
     }
-    return;
+    return is_gap;
   }
   ctx->metrics.frag_ok_cnt++;
 
@@ -757,10 +756,10 @@ tpu_stream_rx( fd_quic_ctx_t * ctx,
       fd_tpu_reasm_cancel( reasm, slot );
       tpu_conn_reasm_remove( tpu_conn, sidx );
       ctx->metrics.reasm_active--;
-      return;
+      return 0;
     }
     int pub_err = fd_tpu_reasm_publish( reasm, slot, mcache, base, seq, tspub, conn->peer_ip4, FD_TXN_M_TPU_SOURCE_QUIC );
-    if( FD_UNLIKELY( pub_err!=FD_TPU_REASM_SUCCESS ) ) return; /* unreachable */
+    if( FD_UNLIKELY( pub_err!=FD_TPU_REASM_SUCCESS ) ) return 0; /* unreachable */
     ulong * rcv_cnt = (offset==0UL && fin) ? &ctx->metrics.txns_received_quic_fast : &ctx->metrics.txns_received_quic_frag;
     (*rcv_cnt)++;
     tpu_conn_reasm_remove( tpu_conn, sidx );
@@ -769,6 +768,8 @@ tpu_stream_rx( fd_quic_ctx_t * ctx,
 
     fd_stem_advance( stem, 0UL );
   }
+
+  return 0;
 }
 
 /* 1-RTT RX ***********************************************************/
@@ -849,7 +850,10 @@ quic_rx_1rtt( fd_quic_ctx_t * ctx,
       }
       ctx->metrics.stream_rx_event_cnt++;
       ctx->metrics.stream_rx_byte_cnt += f.stream.sz;
-      tpu_stream_rx( ctx, tpu_conn, f.stream.stream_id, f.stream.off, f.stream.data, f.stream.sz, (int)f.stream.fin );
+      if( FD_UNLIKELY( tpu_stream_rx( ctx, tpu_conn, f.stream.stream_id, f.stream.off,
+                                      f.stream.data, f.stream.sz, (int)f.stream.fin ) ) ) {
+        skip_ack = 1;
+      }
       break;
     }
 
@@ -896,7 +900,11 @@ quic_rx_1rtt( fd_quic_ctx_t * ctx,
         return;
       }
       if( frame_skip ) skip_ack = 1;
-      if( conn->state == FD_SLOW_CONN_STATE_DRAINING ) break;
+      if( FD_UNLIKELY( conn->state == FD_SLOW_CONN_STATE_DRAINING ) ) {
+        quic_evict_enter_closing( ctx, tpu_conn );
+        quic_sync_timers( ctx, conn, now );
+        return;
+      }
       break;
     }
     }
@@ -905,12 +913,6 @@ quic_rx_1rtt( fd_quic_ctx_t * ctx,
   if( FD_UNLIKELY( fr < 0 || it.err ) ) {
     ctx->metrics.frame_rx_err_cnt++;
     quic_close_conn( ctx, tpu_conn, it.err ? it.err : FD_SLOW_ERR_PROTOCOL_VIOLATION, 0UL, 0, now );
-    return;
-  }
-
-  if( conn->state == FD_SLOW_CONN_STATE_DRAINING ) {
-    quic_evict_enter_closing( ctx, tpu_conn );
-    quic_sync_timers( ctx, conn, now );
     return;
   }
 
@@ -928,7 +930,7 @@ quic_rx_1rtt( fd_quic_ctx_t * ctx,
 
 /* Long-Header datagram processing ************************************/
 
-static inline void
+static void
 quic_coalesce_flush( fd_quic_ctx_t *  ctx,
                      fd_tpu_conn_t ** flush_conn,
                      int *            want_tx,
@@ -940,7 +942,7 @@ quic_coalesce_flush( fd_quic_ctx_t *  ctx,
   *want_tx    = 0;
 }
 
-static inline void
+static void
 quic_coalesce_mark( fd_quic_ctx_t *  ctx,
                     fd_tpu_conn_t ** flush_conn,
                     int *            want_tx,
@@ -983,7 +985,7 @@ quic_keylog_drain( fd_quic_ctx_t *        ctx,
   fd_memzero_explicit( tmp, sizeof(tmp) );
 }
 
-static inline void
+static void
 quic_rx_hs_pkt( fd_quic_ctx_t *  ctx,
                 uint             src_ip4,
                 ushort           src_port,
@@ -1065,7 +1067,7 @@ quic_rx_hs_pkt( fd_quic_ctx_t *  ctx,
    zero asymmetric crypto).  Never admits Initial packets so the Initial
    QoS ring budget cannot be bypassed by prepending a Handshake header. */
 
-static inline void
+static void
 quic_rx_hs_dgram( fd_quic_ctx_t * ctx,
                   uint            src_ip4,
                   ushort          src_port,
@@ -1463,7 +1465,7 @@ quic_process_lh_dgram( fd_quic_ctx_t * ctx,
   }
 }
 
-static inline ulong
+static ulong
 quic_service_lh( fd_quic_ctx_t * ctx,
                  ulong           max_pkts,
                  long            now ) {
@@ -1472,29 +1474,23 @@ quic_service_lh( fd_quic_ctx_t * ctx,
     fd_slow_qos_slot_t const * sl = fd_slow_qos_peek_lh( ctx->qos );
     if( !sl ) break;
 
-    uint   tier = (uint)sl->tier;
-    uint   sip  = sl->src_ip4;
-    ushort sp   = sl->src_port;
-    uint   dip  = sl->dst_ip4;
-    ushort dp   = sl->dst_port;
-    ulong  sz   = (ulong)sl->sz;
-    uchar  tmp[ FD_SLOW_UDP_PAYLOAD_MAX ];
-    if( FD_UNLIKELY( sz > sizeof(tmp) ) ) {
+    uint  tier = (uint)sl->tier;
+    ulong sz   = (ulong)sl->sz;
+    if( FD_UNLIKELY( sz > FD_SLOW_UDP_PAYLOAD_MAX ) ) {
       fd_slow_qos_consume_lh( ctx->qos, tier );
       ctx->metrics.pkt_oversz_cnt++;
       done++;
       continue;
     }
-    fd_memcpy( tmp, sl->buf, sz );
-    fd_slow_qos_consume_lh( ctx->qos, tier );
 
-    quic_process_lh_dgram( ctx, sip, sp, dip, dp, tmp, sz, now );
+    quic_process_lh_dgram( ctx, sl->src_ip4, sl->src_port, sl->dst_ip4, sl->dst_port, sl->buf, sz, now );
+    fd_slow_qos_consume_lh( ctx->qos, tier );
     done++;
   }
   return done;
 }
 
-static inline uint
+static uint
 quic_service_timers( fd_quic_ctx_t * ctx,
                      long            now ) {
   /* Rotate Retry token key on periodic schedule or Bloom/counter threshold */
@@ -1574,39 +1570,6 @@ quic_service_timers( fd_quic_ctx_t * ctx,
     }
   }
   return fired;
-}
-
-FD_FN_UNUSED static inline void
-quic_ctx_fini( fd_quic_ctx_t * ctx ) {
-  if( !ctx ) return;
-  if( ctx->conn_pool ) {
-    for( uint i=0U; i<ctx->conn_cnt; i++ ) {
-      if( ctx->conn_pool[ i ].conn->state != FD_SLOW_CONN_STATE_INVALID ) {
-        quic_finalize_conn( ctx, &ctx->conn_pool[ i ], 0 );
-      }
-    }
-  }
-  fd_wheel_delete( ctx->wheel );
-  fd_slow_cid_map_fini( ctx->cid_map );
-  fd_slow_odcid_map_fini( ctx->odcid_map );
-  fd_slow_retry_fini( ctx->retry );
-  fd_slow_tls_fini( ctx->tls );
-  fd_chacha_rng_delete( fd_chacha_rng_leave( ctx->rng ) );
-  if( ctx->inflight_pool ) fd_slow_inflight_pool_delete( fd_slow_inflight_pool_leave( ctx->inflight_pool ) );
-  if( ctx->ip_guard )      fd_slow_ip_guard_delete( ctx->ip_guard );
-  if( ctx->qos )           fd_slow_qos_delete( ctx->qos );
-  if( ctx->keylog_stream.wbuf ) {
-    (void)fd_io_buffered_ostream_flush( &ctx->keylog_stream );
-    fd_io_buffered_ostream_fini( &ctx->keylog_stream );
-    ctx->keylog_stream.wbuf = NULL;
-  }
-  if( ctx->keylog_fd >= 0 ) {
-    close( ctx->keylog_fd );
-    ctx->keylog_fd = -1;
-  }
-  fd_memzero_explicit( ctx->keylog_buf,   sizeof(ctx->keylog_buf)   );
-  fd_memzero_explicit( ctx->tls_priv_key, sizeof(ctx->tls_priv_key) );
-  fd_memzero_explicit( ctx->slow_seed,    sizeof(ctx->slow_seed)    );
 }
 
 /* This tile always publishes messages downstream, even if there are

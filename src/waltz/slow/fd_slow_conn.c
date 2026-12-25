@@ -482,6 +482,7 @@ slow_hs_sync_tls( fd_slow_conn_t * conn,
     conn->state           = FD_SLOW_CONN_STATE_ACTIVE;
     conn->has_peer_pubkey = fd_slow_tls_hs_peer_pubkey( &hs->tls, conn->peer_pubkey ) ? 1U : 0U;
     conn->last_rx_ts      = now;
+    fd_slow_conn_refresh_idle( conn, now );
     if( conn->is_server ) {
       conn->hs_confirmed   = 1U;
       conn->hs_done_queued = 1U;
@@ -724,6 +725,7 @@ slow_hs_handle_ack( fd_slow_conn_t *            conn,
         : 0UL;
     uint saved_pto_cnt = conn->cc.pto_cnt;
     fd_slow_cc_on_acked( &conn->cc, res.acked_bytes, res.largest_acked_sent_ts, 0 );
+    if( !conn->cc.pto_cnt ) conn->pto_probe_budget = 0U;
     /* RFC 9002 Section 6.2.1: preserve client PTO backoff until address validated */
     if( !conn->is_server && enc_level == FD_SLOW_ENC_INITIAL &&
         !slow_peer_addr_validated( conn, hs ) ) {
@@ -829,6 +831,7 @@ fd_slow_hs_rx_frames( fd_slow_conn_t *          conn,
     fd_slow_ack_recv( &hs->ack_rx[ enc_level ], pn, now, ack_eliciting, 0L );
   }
   conn->last_rx_ts = now;
+  fd_slow_conn_refresh_idle( conn, now );
   return FD_SLOW_RX_OK;
 }
 
@@ -929,6 +932,13 @@ fd_slow_hs_rx_handshake( fd_slow_conn_t *                conn,
                    !hs->has_hs_keys || hs->hs_discarded ||
                    conn->state >= FD_SLOW_CONN_STATE_CLOSING ) ) {
     return FD_SLOW_RX_DROP_STATE;
+  }
+
+  /* RFC 9000 §7.2: discard Handshake packets with changed peer SCID */
+  if( hs->has_peer_scid &&
+      (hpkt->scid_len != conn->peer_cid.len ||
+       (hpkt->scid_len && memcmp( hpkt->scid, conn->peer_cid.buf, hpkt->scid_len ) != 0)) ) {
+    return FD_SLOW_RX_DROP_HDR;
   }
 
   ulong hdr_sz = fd_slow_pkt_decrypt_hdr( work, pkt_sz, hpkt->pktnum_off, hs->hs_rx.hp );
@@ -1072,6 +1082,7 @@ fd_slow_conn_init( fd_slow_conn_t * conn,
   conn->tx_pktnum        = 0UL;
   conn->largest_acked_pn = FD_SLOW_PN_NONE;
   conn->ctrl_pn          = FD_SLOW_PN_NONE;
+  conn->ctrl_bytes       = 0UL;
   conn->ctrl_sent_ts     = -1L;
   conn->last_ae_tx_ts    = -1L;
   fd_slow_ack_init( &conn->ack_rx );
@@ -1085,7 +1096,6 @@ fd_slow_conn_init( fd_slow_conn_t * conn,
   conn->peer_max_udp_payload  = FD_SLOW_MTU_MIN;
 
   conn->rx_max_data                 = rx_max_data;
-  conn->rx_data_consumed            = 0UL;
   conn->rx_init_max_stream_data_uni = rx_max_stream_data_uni;
   conn->rx_max_streams_uni          = rx_max_streams_uni;
   conn->rx_max_dgram_sz             = rx_max_dgram_sz;
@@ -1155,19 +1165,15 @@ slow_conn_arm_rx_prev_discard( fd_slow_conn_t * conn,
   conn->rx_prev_discard_ts = ( now <= LONG_MAX - grace ) ? ( now + grace ) : LONG_MAX;
 }
 
-int
-fd_slow_conn_initiate_key_update( fd_slow_conn_t * conn,
-                                  long             now ) {
-  (void)now;
-  if( FD_UNLIKELY( !conn || !conn->has_app_keys ) ) return -1;
-  if( FD_UNLIKELY( conn->key_update_in_flight ) )   return -1;
+/* slow_conn_rotate_keys retains the current RX key as previous and
+   advances the 1-RTT RX and TX keys to the next key phase. */
 
+static void
+slow_conn_rotate_keys( fd_slow_conn_t * conn,
+                       ulong            first_rx_pn ) {
   fd_memcpy( conn->rx_prev_pkt, conn->rx_key.pkt, FD_SLOW_KEY_SZ );
   fd_memcpy( conn->rx_prev_iv,  conn->rx_key.iv,  FD_SLOW_IV_SZ  );
-  conn->has_rx_prev        = 1U;
-  /* RFC 9001 §6.5: defer 3*PTO discard timer until we authenticate the
-     first packet encrypted with the new key phase. */
-  conn->rx_prev_discard_ts = LONG_MAX;
+  conn->has_rx_prev = 1U;
 
   /* Rotate RX key (preserving HP key) and pre-derive next RX key */
   fd_memcpy( conn->rx_secret, conn->rx_secret_next, FD_SLOW_SECRET_SZ );
@@ -1187,7 +1193,21 @@ fd_slow_conn_initiate_key_update( fd_slow_conn_t * conn,
   conn->key_phase_updated     = 1U;
   conn->key_phase_ack_sent    = 0U;
   conn->key_phase_first_tx_pn = conn->tx_pktnum;
-  conn->key_phase_first_rx_pn = FD_SLOW_PN_NONE;
+  conn->key_phase_first_rx_pn = first_rx_pn;
+}
+
+int
+fd_slow_conn_initiate_key_update( fd_slow_conn_t * conn,
+                                  long             now ) {
+  (void)now;
+  /* RFC 9001 §6.1: no key update before the handshake is confirmed */
+  if( FD_UNLIKELY( !conn || !conn->has_app_keys || !conn->hs_confirmed ) ) return -1;
+  if( FD_UNLIKELY( conn->key_update_in_flight ) )                          return -1;
+
+  slow_conn_rotate_keys( conn, FD_SLOW_PN_NONE );
+  /* RFC 9001 §6.5: defer 3*PTO discard timer until we authenticate the
+     first packet encrypted with the new key phase. */
+  conn->rx_prev_discard_ts = LONG_MAX;
   return 0;
 }
 
@@ -1195,30 +1215,9 @@ void
 fd_slow_conn_commit_peer_key_update( fd_slow_conn_t * conn,
                                      ulong            triggering_rx_pn,
                                      long             now ) {
-  fd_memcpy( conn->rx_prev_pkt, conn->rx_key.pkt, FD_SLOW_KEY_SZ );
-  fd_memcpy( conn->rx_prev_iv,  conn->rx_key.iv,  FD_SLOW_IV_SZ  );
-  conn->has_rx_prev = 1U;
+  /* TX key rotates immediately so our ACK of this packet uses the new phase */
+  slow_conn_rotate_keys( conn, triggering_rx_pn );
   slow_conn_arm_rx_prev_discard( conn, now );
-
-  /* Promote rx_secret_next -> rx_secret and pre-derive next generation */
-  fd_memcpy( conn->rx_secret, conn->rx_secret_next, FD_SLOW_SECRET_SZ );
-  fd_slow_key_update_pkt( &conn->rx_key, conn->rx_secret, NULL );
-  fd_slow_secret_update( conn->rx_secret_next, conn->rx_secret );
-  fd_slow_key_derive_update( conn->rx_next_pkt, conn->rx_next_iv, conn->rx_secret_next );
-
-  /* Rotate TX key immediately so our ACK of this packet uses the new phase */
-  uchar next_tx[ FD_SLOW_SECRET_SZ ];
-  fd_slow_secret_update( next_tx, conn->tx_secret );
-  fd_memcpy( conn->tx_secret, next_tx, FD_SLOW_SECRET_SZ );
-  fd_slow_key_zero( next_tx, sizeof(next_tx) );
-  fd_slow_key_update_pkt( &conn->tx_key, conn->tx_secret, NULL );
-
-  conn->key_phase             = (conn->key_phase ^ 1U) & 1U;
-  conn->key_update_in_flight  = 1U;
-  conn->key_phase_updated     = 1U;
-  conn->key_phase_ack_sent    = 0U;
-  conn->key_phase_first_tx_pn = conn->tx_pktnum;
-  conn->key_phase_first_rx_pn = triggering_rx_pn;
 }
 
 void
@@ -1471,10 +1470,10 @@ fd_slow_conn_rx_ctrl_frame( fd_slow_conn_t *        conn,
     return FD_SLOW_ERR_NO_ERROR;
 
   case FD_SLOW_FRAME_RESET_STREAM: {
-    uint is_srv = (uint)( f->reset_stream.stream_id & 1UL );
-    uint is_uni = (uint)( (f->reset_stream.stream_id >> 1) & 1UL );
-    if( is_uni && (is_srv == conn->is_server) ) {
-      return FD_SLOW_ERR_STREAM_STATE_ERROR;
+    uint err = fd_slow_conn_rx_stream_id_check( conn, f->reset_stream.stream_id );
+    if( FD_UNLIKELY( err != FD_SLOW_ERR_NO_ERROR ) ) return err;
+    if( FD_UNLIKELY( f->reset_stream.final_size > conn->rx_init_max_stream_data_uni ) ) {
+      return FD_SLOW_ERR_FLOW_CONTROL_ERROR;
     }
     return FD_SLOW_ERR_NO_ERROR;
   }
@@ -1569,6 +1568,8 @@ slow_conn_ack_ctrl( fd_slow_conn_t *             conn,
 
   res->acked_cnt++;
   res->ack_eliciting_cnt++;
+  res->acked_bytes += conn->ctrl_bytes;
+  conn->ctrl_bytes  = 0UL;
   if( res->largest_acked_pn == ULONG_MAX || pn > res->largest_acked_pn ) {
     res->largest_acked_pn      = pn;
     res->largest_acked_sent_ts = conn->ctrl_sent_ts;
@@ -1616,6 +1617,7 @@ fd_slow_conn_ack_finish( fd_slow_conn_t *             conn,
   }
 
   fd_slow_cc_on_acked( &conn->cc, res->acked_bytes, res->largest_acked_sent_ts, 0 );
+  conn->pto_probe_budget = 0U;
 }
 
 int
@@ -1681,6 +1683,10 @@ fd_slow_conn_detect_ctrl_loss( fd_slow_conn_t * conn,
   }
   if( conn->cid_retire_mask != 0U ) {
     conn->send_retire_cid = 1U;
+  }
+  if( conn->ctrl_bytes ) {
+    fd_slow_cc_on_lost( &conn->cc, conn->ctrl_bytes, conn->ctrl_sent_ts, now );
+    conn->ctrl_bytes = 0UL;
   }
   conn->ctrl_pn          = FD_SLOW_PN_NONE;
   conn->ctrl_has_hs_done = 0U;
@@ -1852,15 +1858,13 @@ slow_hs_on_pto_ex( fd_slow_conn_t *          conn,
   if( out_pto_fired ) *out_pto_fired = 0;
   if( !conn || !hs || !inflight_pool ) return 0UL;
 
-  long loss_delay  = fd_slow_loss_delay( &conn->rtt );
-  int  has_loss_dl = slow_hs_has_loss_dl( hs, inflight_pool, loss_delay );
-  ulong retx_cnt   = slow_hs_detect_loss( conn, hs, inflight_pool, now, loss_delay, opt_retx_by_lvl );
-
-  /* RFC 9002 §6.2.1: any active time-loss deadline suppresses PTO */
-  if( has_loss_dl ) return retx_cnt;
+  /* Caller ran loss detection instead if any time-loss deadline is set */
+  ulong retx_cnt = 0UL;
 
   /* RFC 9002 §6.2.1: server blocked by anti-amplification MUST NOT fire PTO */
   if( slow_hs_server_amp_blocked( conn, hs ) ) return retx_cnt;
+
+  long loss_delay = fd_slow_loss_delay( &conn->rtt );
 
   long pto_hs = fd_slow_pto_ns( &conn->rtt, 0L, 0, conn->cc.pto_cnt );
   int  any_inflight = 0;
@@ -1957,6 +1961,7 @@ fd_slow_conn_on_pto_ex( fd_slow_conn_t *          conn,
 
   if( triggered_pto ) {
     fd_slow_cc_on_pto( &conn->cc );
+    conn->pto_probe_budget = 2U;
   }
 
   return retx_cnt;
