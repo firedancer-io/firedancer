@@ -129,6 +129,7 @@ link_snap( link_snap_t *     snap_cur,
            fd_topo_t const * topo ) {
   ulong link_idx = 0UL;
   for( ulong tile_idx=0UL; tile_idx<topo->tile_cnt; tile_idx++ ) {
+    ulong polled_in_idx = 0UL;
     for( ulong in_idx=0UL; in_idx<topo->tiles[ tile_idx ].in_cnt; in_idx++ ) {
       link_snap_t * snap = &snap_cur[ link_idx ];
       fd_frag_meta_t const * mcache = topo->links[ topo->tiles[ tile_idx ].in_link_id[ in_idx  ] ].mcache;
@@ -140,7 +141,8 @@ link_snap( link_snap_t *     snap_cur,
 
       ulong const * in_metrics = NULL;
       if( FD_LIKELY( topo->tiles[ tile_idx ].in_link_poll[ in_idx ] ) ) {
-        in_metrics = (ulong const *)fd_metrics_link_in( topo->tiles[ tile_idx ].metrics, in_idx );
+        in_metrics = (ulong const *)fd_metrics_link_in( topo->tiles[ tile_idx ].metrics, polled_in_idx );
+        polled_in_idx++;
       }
 
       FD_COMPILER_MFENCE();
