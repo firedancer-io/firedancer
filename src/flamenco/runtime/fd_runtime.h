@@ -87,16 +87,11 @@ struct fd_runtime {
     fd_exec_instr_ctx_t stack[ FD_MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268 ]; /* Instruction execution stack. */
     /* The memory for all of the instructions in the transaction
        (including CPI instructions) is preallocated.  trace[] records
-       instructions in invocation order.  We add a +1 to allow any
-       instructions past the max instr trace limit to be safely allocated, so that we can fail
-       out like Agave does later at the stack push step within
-       fd_execute_instr.
-
-       The caller is responsible for updating the trace_length for the
-       callee. For CPI, the trace length is updated when preparing a
-       new instruction within cpi_common. For top-level instructions,
-       the trace length is updated within fd_execute_txn when preparing
-       an instruction for execution. */
+       instructions in invocation order.  trace[ trace_length ] is scratch
+       space for the next instruction, hence the +1.  trace_length is
+       incremented on stack push, after the trace length check and
+       before the call depth check.  CPIs rejected earlier are not
+       recorded, those exceeding call depth are. */
     fd_instr_info_t trace[ FD_MAX_INSTRUCTION_TRACE_LENGTH+1UL ];
     ulong           trace_length;
     /* The current instruction index being executed */

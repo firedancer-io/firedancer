@@ -6,6 +6,7 @@
 #include "../../runtime/fd_pubkey_utils.h"
 #include "../../runtime/fd_borrowed_account.h"
 #include "../../runtime/context/fd_exec_instr_ctx.h"
+#include "../../runtime/program/fd_native_cpi.h"
 #include "../../runtime/tests/fd_svm_mini.h"
 #include "../../runtime/tests/fd_svm_elfgen.h"
 #include "../../../ballet/murmur3/fd_murmur3.h"
@@ -2154,6 +2155,229 @@ test_trace_overflow_early( fd_svm_mini_t * mini ) {
   }
 }
 
+/* Test which failed CPIs are recorded in the instruction trace */
+
+#define TRACE_COMMIT_SETUP_NONE            (0)
+#define TRACE_COMMIT_SETUP_UNKNOWN_PROGRAM (1) /* callee program not in the txn */
+#define TRACE_COMMIT_SETUP_UNAUTH_PROGRAM  (2) /* callee program is a precompile */
+#define TRACE_COMMIT_SETUP_INFOS_IN_INPUT  (3) /* account_infos in the input region */
+#define TRACE_COMMIT_SETUP_ACCT_DATA_CU    (4) /* out of CUs on the account data charge */
+#define TRACE_COMMIT_SETUP_REENTRANCY      (5)
+#define TRACE_COMMIT_SETUP_TRACE_FULL      (6)
+#define TRACE_COMMIT_SETUP_TRACE_LAST      (7) /* fills the last trace entry */
+#define TRACE_COMMIT_SETUP_CALL_DEPTH      (8)
+#define TRACE_COMMIT_SETUP_FULL_AND_DEPTH  (9) /* trace length is checked first */
+
+typedef struct {
+  char const *   name;
+  int            setup;
+  int            want_err;      /* INT_MAX: any error */
+  int            want_recorded;
+  pre_cpi_hook_t hook;
+  uchar          readonly_outer : 1;
+  uchar          readonly_cpi   : 1;
+  uchar          signer_cpi     : 1;
+  uchar          omit_info      : 1;
+  uchar          bad_owner      : 1;
+  uchar          bad_seeds      : 1;
+  uchar          callee_fails   : 1;
+} trace_commit_t;
+
+static void
+trace_commit_set_program( fd_vm_t *           vm,
+                          int                 rust_abi,
+                          ulong               instr_va,
+                          fd_pubkey_t const * program_id ) {
+  uchar * instr = vm->heap + ( instr_va - HEAP_VA( 0 ) );
+  if( rust_abi ) memcpy( ((fd_vm_rust_instruction_t *)instr)->pubkey, program_id, 32UL );
+  else           memcpy( vm->heap + ( ((fd_vm_c_instruction_t *)instr)->program_id_addr - HEAP_VA( 0 ) ), program_id, 32UL );
+}
+
+static void
+push_mock_frames( fd_vm_t * vm,
+                  ulong     depth,
+                  uchar     program_idx ) {
+  fd_runtime_t * rt = vm->instr_ctx->runtime;
+  for( ulong lvl=1UL; lvl<depth; lvl++ ) {
+    fd_instr_info_t * fi = &rt->instr.trace[ rt->instr.trace_length++ ];
+    memset( fi, 0, sizeof(*fi) );
+    fi->program_id   = program_idx;
+    fi->stack_height = (uchar)( lvl+1UL );
+    rt->instr.stack[ lvl ] = (fd_exec_instr_ctx_t){
+      .instr   = fi,
+      .runtime = rt,
+      .txn_out = vm->instr_ctx->txn_out,
+      .bank    = vm->instr_ctx->bank,
+    };
+  }
+  rt->instr.stack_sz = (uchar)depth;
+}
+
+static void
+test_trace_commit( fd_svm_mini_t * mini ) {
+  static trace_commit_t const cases[] = {
+    { .name="bad signer seeds",     .bad_seeds=1,                                 .want_err=FD_VM_SYSCALL_ERR_BAD_SEEDS },
+    { .name="unauthorized program", .setup=TRACE_COMMIT_SETUP_UNAUTH_PROGRAM,     .want_err=FD_VM_SYSCALL_ERR_PROGRAM_NOT_SUPPORTED },
+    { .name="unknown program",      .setup=TRACE_COMMIT_SETUP_UNKNOWN_PROGRAM,    .want_err=FD_EXECUTOR_INSTR_ERR_MISSING_ACC },
+    { .name="writable escalation",  .readonly_outer=1,                            .want_err=FD_EXECUTOR_INSTR_ERR_PRIVILEGE_ESCALATION },
+    { .name="signer escalation",    .signer_cpi=1,                                .want_err=FD_EXECUTOR_INSTR_ERR_PRIVILEGE_ESCALATION },
+    { .name="infos in input",       .setup=TRACE_COMMIT_SETUP_INFOS_IN_INPUT,     .want_err=FD_VM_SYSCALL_ERR_INVALID_POINTER },
+    { .name="missing account info", .omit_info=1,                                 .want_err=FD_EXECUTOR_INSTR_ERR_MISSING_ACC },
+    { .name="bad account info",     .bad_owner=1,                                 .want_err=FD_VM_SYSCALL_ERR_INVALID_POINTER },
+    { .name="account data CUs",     .setup=TRACE_COMMIT_SETUP_ACCT_DATA_CU,       .want_err=FD_VM_SYSCALL_ERR_COMPUTE_BUDGET_EXCEEDED },
+    { .name="callee acct update",   .hook=hook_lamports_plus1000, .readonly_outer=1, .readonly_cpi=1, .want_err=INT_MAX },
+    { .name="reentrancy",           .setup=TRACE_COMMIT_SETUP_REENTRANCY,         .want_err=FD_EXECUTOR_INSTR_ERR_REENTRANCY_NOT_ALLOWED },
+    { .name="unbalanced lamports",  .hook=hook_lamports_plus1000,                 .want_err=FD_EXECUTOR_INSTR_ERR_UNBALANCED_INSTR },
+    { .name="trace full",           .setup=TRACE_COMMIT_SETUP_TRACE_FULL,         .want_err=FD_EXECUTOR_INSTR_ERR_MAX_INSN_TRACE_LENS_EXCEEDED },
+    { .name="trace full and depth", .setup=TRACE_COMMIT_SETUP_FULL_AND_DEPTH,     .want_err=FD_EXECUTOR_INSTR_ERR_MAX_INSN_TRACE_LENS_EXCEEDED },
+    { .name="call depth",           .setup=TRACE_COMMIT_SETUP_CALL_DEPTH,         .want_err=FD_EXECUTOR_INSTR_ERR_CALL_DEPTH, .want_recorded=1 },
+    { .name="callee fails",         .callee_fails=1,                              .want_err=INT_MAX,       .want_recorded=1 },
+    { .name="last trace entry",     .setup=TRACE_COMMIT_SETUP_TRACE_LAST,         .want_err=FD_VM_SUCCESS, .want_recorded=1 },
+    { .name="success",                                                            .want_err=FD_VM_SUCCESS, .want_recorded=1 },
+  };
+
+  for( ulong i=0UL; i<sizeof(cases)/sizeof(cases[0]); i++ ) {
+    trace_commit_t const * c = &cases[i];
+    for( int rust_abi=0; rust_abi<2; rust_abi++ ) {
+      cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
+      if( c->setup==TRACE_COMMIT_SETUP_ACCT_DATA_CU ) cfg->accts[0].dlen = 1000UL; /* 4 CUs */
+      if( c->callee_fails ) cfg->text_sz = build_error_return_text( cfg->text_buf, 42UL );
+      cfg->outer[0].is_writable = !c->readonly_outer;
+      cfg->cpi_meta_writable[0] = !c->readonly_cpi;
+      cfg->cpi_meta_signer  [0] = c->signer_cpi;
+      cfg->infos[0].omit        = c->omit_info;
+      cfg->infos[0].bad_owner   = c->bad_owner;
+      env_build( mini, cfg );
+
+      fd_vm_t *        vm = mini->vm;
+      fd_runtime_t *   rt = mini->runtime;
+      cpi_syscall_fn_t fn = rust_abi ? fd_vm_syscall_cpi_rust : fd_vm_syscall_cpi_c;
+
+      ulong instr_va, infos_va, n_infos;
+      if( rust_abi ) rust_cpi_build( vm, cfg, &instr_va, &infos_va, &n_infos );
+      else           c_cpi_build   ( vm, cfg, &instr_va, &infos_va, &n_infos );
+
+      ulong signers_va = 0UL;
+      if( c->bad_seeds ) {
+        /* Find seeds { seed, 255 } that derive an on-curve address */
+        uchar seed = 0;
+        for(;;) {
+          fd_pubkey_t pda; uchar bump;
+          find_pda_two_seeds( &seed, 1UL, &pda, &bump );
+          if( bump!=255 ) break;
+          seed++;
+        }
+        cfg->n_signers               = 1UL;
+        cfg->signers[0].num_seeds    = 2;
+        cfg->signers[0].seed_lens[0] = 1; cfg->signers[0].seed_data[0][0] = seed;
+        cfg->signers[0].seed_lens[1] = 1; cfg->signers[0].seed_data[1][0] = 255;
+        ulong h = 4096UL; ulong cnt;
+        signers_va = build_signers_in_heap( vm, cfg, &h, &cnt );
+      }
+      if( c->hook ) c->hook( cfg );
+
+      switch( c->setup ) {
+      case TRACE_COMMIT_SETUP_UNKNOWN_PROGRAM: trace_commit_set_program( vm, rust_abi, instr_va, &acct7_pubkey ); break;
+      case TRACE_COMMIT_SETUP_UNAUTH_PROGRAM:  trace_commit_set_program( vm, rust_abi, instr_va, &fd_solana_ed25519_sig_verify_program_id ); break;
+      case TRACE_COMMIT_SETUP_INFOS_IN_INPUT:  infos_va = FD_VM_MEM_MAP_INPUT_REGION_START; break;
+      case TRACE_COMMIT_SETUP_ACCT_DATA_CU:    vm->cu = FD_VM_INVOKE_UNITS + 3UL; break;
+      case TRACE_COMMIT_SETUP_REENTRANCY:      push_mock_frames( vm, 2UL, 1U ); break;
+      case TRACE_COMMIT_SETUP_CALL_DEPTH:      push_mock_frames( vm, FD_MAX_INSTRUCTION_STACK_DEPTH, 0U ); break;
+      case TRACE_COMMIT_SETUP_FULL_AND_DEPTH:  push_mock_frames( vm, FD_MAX_INSTRUCTION_STACK_DEPTH, 0U );
+                                               rt->instr.trace_length = FD_MAX_INSTRUCTION_TRACE_LENGTH; break;
+      case TRACE_COMMIT_SETUP_TRACE_FULL:      rt->instr.trace_length = FD_MAX_INSTRUCTION_TRACE_LENGTH;     break;
+      case TRACE_COMMIT_SETUP_TRACE_LAST:      rt->instr.trace_length = FD_MAX_INSTRUCTION_TRACE_LENGTH-1UL; break;
+      default: break;
+      }
+
+      ulong len0   = rt->instr.trace_length;
+      ulong cpi0   = rt->metrics.cpi_cum;
+      ulong instr0 = rt->metrics.instr_cum;
+      uchar height = (uchar)( rt->instr.stack_sz+1 );
+
+      int   got = fn( vm, instr_va, infos_va, n_infos, signers_va, cfg->n_signers );
+      int   err_ok = c->want_err==INT_MAX ? got!=FD_VM_SUCCESS : got==c->want_err;
+      ulong added  = rt->instr.trace_length - len0;
+      if( FD_UNLIKELY( !err_ok || added!=(ulong)c->want_recorded ) ) {
+        FD_LOG_ERR(( "test_trace_commit: %s abi=%s got=%d want=%d recorded=%lu want_recorded=%d",
+                     c->name, rust_abi?"rust":"c", got, c->want_err, added, c->want_recorded ));
+      }
+      FD_TEST( rt->metrics.cpi_cum  ==cpi0+added );
+      FD_TEST( rt->metrics.instr_cum==instr0     );
+      if( added ) {
+        fd_instr_info_t const * rec = &rt->instr.trace[ len0 ];
+        FD_TEST( rec->program_id==0U      );
+        FD_TEST( rec->stack_height==height );
+        FD_TEST( rec->acct_cnt==1U        );
+        FD_TEST( rec->data_sz==1U         );
+      }
+    }
+  }
+}
+
+static void
+test_trace_commit_sequence( fd_svm_mini_t * mini ) {
+  for( int rust_abi=0; rust_abi<2; rust_abi++ ) {
+    cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
+    env_build( mini, cfg );
+    fd_vm_t *        vm = mini->vm;
+    fd_runtime_t *   rt = mini->runtime;
+    cpi_syscall_fn_t fn = rust_abi ? fd_vm_syscall_cpi_rust : fd_vm_syscall_cpi_c;
+
+    for( ulong i=0UL; i<3UL; i++ ) {
+      ulong instr_va, infos_va, n_infos;
+      if( rust_abi ) rust_cpi_build( vm, cfg, &instr_va, &infos_va, &n_infos );
+      else           c_cpi_build   ( vm, cfg, &instr_va, &infos_va, &n_infos );
+      if( i==2UL ) trace_commit_set_program( vm, rust_abi, instr_va, &acct7_pubkey );
+      int got = fn( vm, instr_va, infos_va, n_infos, 0UL, 0UL );
+      FD_TEST( got==( i==2UL ? FD_EXECUTOR_INSTR_ERR_MISSING_ACC : FD_VM_SUCCESS ) );
+    }
+
+    FD_TEST( rt->instr.trace_length==3UL ); /* caller, two CPIs */
+    for( ulong i=1UL; i<3UL; i++ ) {
+      FD_TEST( rt->instr.trace[ i ].program_id  ==0U );
+      FD_TEST( rt->instr.trace[ i ].stack_height==2U );
+    }
+  }
+}
+
+static void
+test_trace_commit_native( fd_svm_mini_t * mini ) {
+  static const struct {
+    fd_pubkey_t const * program;
+    uchar               is_signer;
+    ulong               trace_length;
+    int                 want_err;
+    ulong               want_recorded;
+  } cases[] = {
+    { &callee_program_pubkey, 0,  1UL, FD_EXECUTOR_INSTR_SUCCESS,                          1UL },
+    { &callee_program_pubkey, 0, 63UL, FD_EXECUTOR_INSTR_SUCCESS,                          1UL },
+    { &callee_program_pubkey, 0, 64UL, FD_EXECUTOR_INSTR_ERR_MAX_INSN_TRACE_LENS_EXCEEDED, 0UL },
+    { &callee_program_pubkey, 1,  1UL, FD_EXECUTOR_INSTR_ERR_PRIVILEGE_ESCALATION,         0UL },
+    { &acct7_pubkey,          0,  1UL, FD_EXECUTOR_INSTR_ERR_MISSING_ACC,                  0UL },
+  };
+  for( ulong i=0UL; i<sizeof(cases)/sizeof(cases[0]); i++ ) {
+    cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
+    env_build( mini, cfg );
+    fd_exec_instr_ctx_t * ctx = mini->vm->instr_ctx;
+    fd_runtime_t *        rt  = mini->runtime;
+    ctx->txn_out->details.compute_budget.compute_meter = FD_VM_COMPUTE_UNIT_LIMIT;
+    rt->instr.trace_length = cases[i].trace_length;
+    ulong cpi0 = rt->metrics.cpi_cum;
+
+    uchar data[1] = {0};
+    fd_vm_rust_account_meta_t meta[1];
+    fd_native_cpi_create_account_meta( &acct1_pubkey, cases[i].is_signer, 1, meta );
+    int got = fd_native_cpi_native_invoke( ctx, cases[i].program, data, 1UL, meta, 1UL, NULL, 0UL );
+    ulong added = rt->instr.trace_length - cases[i].trace_length;
+    if( FD_UNLIKELY( got!=cases[i].want_err || added!=cases[i].want_recorded ) ) {
+      FD_LOG_ERR(( "test_trace_commit_native: case=%lu got=%d want=%d recorded=%lu want_recorded=%lu",
+                   i, got, cases[i].want_err, added, cases[i].want_recorded ));
+    }
+    FD_TEST( rt->metrics.cpi_cum==cpi0+added );
+  }
+}
+
 static void
 test_sequential_cpis( fd_svm_mini_t * mini ) {
   cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
@@ -2581,6 +2805,9 @@ main( int argc, char ** argv ) {
   /* ===== Stack depth / sequential ===== */
   test_stack_depth_limit                  ( mini );
   test_trace_overflow_early               ( mini );
+  test_trace_commit                       ( mini );
+  test_trace_commit_sequence              ( mini );
+  test_trace_commit_native                ( mini );
   test_sequential_cpis                    ( mini );
   test_sequential_cpis_state_visible      ( mini );
   test_sequential_cpis_modify_same_account( mini );

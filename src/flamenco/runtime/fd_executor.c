@@ -962,11 +962,9 @@ fd_txn_ctx_push( fd_runtime_t *      runtime,
     }
   }
 
-  /* Note that we don't update the trace length here - since the caller
-     allocates out of the trace array, they are also responsible for
-     incrementing the trace length variable.
-     https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/transaction.rs#L561-L566 */
-  ulong trace_length = runtime->instr.trace_length;
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/transaction.rs#L561-L566 */
+  FD_DCHECK_CRIT( instr==&runtime->instr.trace[ runtime->instr.trace_length ], "instr is not the next trace entry" );
+  ulong trace_length = runtime->instr.trace_length + 1UL;
   if( detect_overflow_early ) {
     /* https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/transaction.rs#L567-L582 */
     trace_length += (ulong)TXN( txn_in->txn )->instr_cnt - (ulong)runtime->instr.current_idx - 1UL;
@@ -974,6 +972,12 @@ fd_txn_ctx_push( fd_runtime_t *      runtime,
   if( FD_UNLIKELY( trace_length>FD_MAX_INSTRUCTION_TRACE_LENGTH ) ) {
     return FD_EXECUTOR_INSTR_ERR_MAX_INSN_TRACE_LENS_EXCEEDED;
   }
+
+  /* Must come before the call depth check to match Agave's trace
+     https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/transaction.rs#L584-L600 */
+  runtime->instr.trace_length++;
+  if( FD_UNLIKELY( runtime->instr.stack_sz ) ) runtime->metrics.cpi_cum++;
+  else                                         runtime->metrics.instr_cum++;
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/transaction.rs#L602-L604 */
   if( FD_UNLIKELY( runtime->instr.stack_sz>=stack_depth_max ) ) {
@@ -1116,9 +1120,6 @@ fd_execute_instr( fd_runtime_t *      runtime,
                   fd_txn_in_t const * txn_in,
                   fd_txn_out_t *      txn_out,
                   fd_instr_info_t *   instr ) {
-  if( FD_UNLIKELY( runtime->instr.stack_sz ) ) runtime->metrics.cpi_cum++;
-  else                                         runtime->metrics.instr_cum++;
-
   fd_sysvar_cache_t const * sysvar_cache = runtime->sysvar_cache;
   int instr_exec_result = fd_instr_stack_push( runtime, bank, txn_in, txn_out, instr );
   if( FD_UNLIKELY( instr_exec_result ) ) {
@@ -1646,7 +1647,7 @@ fd_execute_txn( fd_runtime_t *      runtime,
   fd_txn_t const * txn = TXN( txn_in->txn );
   for( ushort i=0; i<txn->instr_cnt; i++ ) {
     /* Set up the instr info for the current instruction */
-    fd_instr_info_t * instr_info = &runtime->instr.trace[ runtime->instr.trace_length++ ];
+    fd_instr_info_t * instr_info = &runtime->instr.trace[ runtime->instr.trace_length ];
     fd_instr_info_init_from_txn_instr( instr_info, txn_in, txn_out, &txn->instr[ i ] );
 
     if( FD_UNLIKELY( dump_insn ) ) {

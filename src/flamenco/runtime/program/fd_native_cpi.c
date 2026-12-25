@@ -14,7 +14,7 @@ fd_native_cpi_native_invoke( fd_exec_instr_ctx_t *             ctx,
                              fd_pubkey_t const *               signers,
                              ulong                             signers_cnt ) {
   /* Set up the instr info */
-  fd_instr_info_t *        instr_info = &ctx->runtime->instr.trace[ ctx->runtime->instr.trace_length++ ];
+  fd_instr_info_t *        instr_info = &ctx->runtime->instr.trace[ ctx->runtime->instr.trace_length ];
   fd_instruction_account_t instruction_accounts[ FD_TXN_INSTR_ACCT_MAX ];
   ulong                    instruction_accounts_cnt;
 
