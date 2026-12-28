@@ -1420,6 +1420,27 @@ snapmk_report_file( fd_snapmk_t *       ctx,
   snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_FOUND );
 }
 
+/* Re-report a snapshot whose reuse was abandoned after DELETED.  For a
+   full snapshot, DELETED also clears its incremental from gossip, so
+   re-report the newest surviving zstd incremental built on it too. */
+static void
+snapmk_restore_file( fd_snapmk_t *       ctx,
+                     fd_stem_context_t * stem,
+                     uint                idx ) {
+  snapmk_report_file( ctx, stem, idx );
+  fd_backup_inode_t const * inode = &ctx->pool[ idx ];
+  if( FD_UNLIKELY( inode->full_slot==ULONG_MAX || inode->incr_slot!=ULONG_MAX ) ) return;
+  uint best = UINT_MAX;
+  for( uint i=ctx->snap_full_max; i<ctx->snap_max; i++ ) {
+    fd_backup_inode_t const * inc = &ctx->pool[ i ];
+    ulong len = strlen( inc->name );
+    if( len<8UL || memcmp( inc->name+len-8UL, ".tar.zst", 8UL ) ) continue;
+    if( inc->full_slot==inode->full_slot && inc->incr_slot!=ULONG_MAX &&
+        ( best==UINT_MAX || inc->incr_slot>ctx->pool[ best ].incr_slot ) ) best = i;
+  }
+  if( best!=UINT_MAX ) snapmk_report_file( ctx, stem, best );
+}
+
 static void
 snapmk_report_deleted( fd_snapmk_t *       ctx,
                        fd_stem_context_t * stem,
@@ -1538,7 +1559,7 @@ after_credit( fd_snapmk_t *       ctx,
               fd_stem_context_t * stem,
               int *               poll_in,
               int *               charge_busy ) {
-  if( FD_UNLIKELY( ctx->snap_idx!=UINT_MAX && !ctx->error && ctx->state!=SNAPMK_STATE_DONE && fd_accdb_shmem_nearly_full( ctx->accdb_shmem ) ) ) ctx->error = FD_BACKUP_ERR_CANCELLED;
+  if( FD_UNLIKELY( ctx->snap_idx!=UINT_MAX && !ctx->error && ctx->state!=SNAPMK_STATE_DONE && fd_accdb_shmem_nearly_full( ctx->accdb_shmem, 0 ) ) ) ctx->error = FD_BACKUP_ERR_CANCELLED;
   if( FD_UNLIKELY( ctx->error && ctx->state!=SNAPMK_STATE_FAIL ) ) {
     if( !stem->cr_avail[ ctx->out.out_idx ] ) return;
     snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_CTRL_ERROR );
@@ -1673,8 +1694,9 @@ after_credit( fd_snapmk_t *       ctx,
       snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_CREATED );
       if( FD_UNLIKELY( fd_event_tl ) ) fd_event_report_snapshot_created( ev );
 
-      ctx->state = SNAPMK_STATE_SLEEP;
+      ctx->state    = SNAPMK_STATE_SLEEP;
       ctx->snap_idx = UINT_MAX;
+      *poll_in      = 0;
     }
     break;
   }
@@ -1693,7 +1715,7 @@ after_credit( fd_snapmk_t *       ctx,
       if( ctx->rd_reset_pending || ctx->zp_ack_pending || stem->cr_avail[ ctx->out.out_idx ]<SNAPMK_STEM_BURST ) break;
       /* accdb first: truncating a large file can take a while */
       snapshot_sync_transition( ctx, FD_ACCDB_SNAPSHOT_SYNC_RUNNING, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
-      if( snapmk_discard( ctx ) ) snapmk_report_file( ctx, stem, ctx->snap_idx );
+      if( snapmk_discard( ctx ) ) snapmk_restore_file( ctx, stem, ctx->snap_idx );
     }
     fd_backup_err_t err = ctx->error;
     if( err!=FD_BACKUP_ERR_TOO_MANY_ACCOUNTS ) {
@@ -1706,6 +1728,8 @@ after_credit( fd_snapmk_t *       ctx,
       if( err==FD_BACKUP_ERR_NO_USABLE_FILE )        reason = "no usable snapshot file";
       FD_LOG_WARNING(( "dropped %s snapshot at slot %lu, %s: %s",
                        ctx->incremental ? "incremental" : "full", ctx->bank->slot, ctx->snap_dir, reason ));
+    } else {
+      FD_LOG_WARNING(( "cannot create incremental snapshot, too many accounts changed (increase [snapshots.max_incremental_snapshot_accounts])" ));
     }
     ctx->end_time = fd_log_wallclock();
     ulong type = ctx->incremental ? FD_METRICS_ENUM_SNAP_TYPE_V_INCREMENTAL_IDX : FD_METRICS_ENUM_SNAP_TYPE_V_FULL_IDX;
@@ -1722,6 +1746,7 @@ after_credit( fd_snapmk_t *       ctx,
     snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_FAILED );
     if( FD_UNLIKELY( fd_event_tl ) ) fd_event_report_snapshot_created( ev );
     ctx->snap_idx   = UINT_MAX;
+    ctx->pool_idx   = 0U;
     ctx->error      = FD_BACKUP_SUCCESS;
     ctx->reset_sent = 0;
     ctx->state      = SNAPMK_STATE_SLEEP;
@@ -1849,7 +1874,7 @@ snap_pool_lock( fd_snapmk_t *       ctx,
     fd_log_sleep( SNAP_LOCK_WAIT );
   }
   FD_LOG_WARNING(( "snapshot file %s/%s is locked by another program, skipping reuse", ctx->snap_dir, ctx->pool[ idx ].name ));
-  snapmk_report_file( ctx, stem, idx );
+  snapmk_restore_file( ctx, stem, idx );
   return 0;
 }
 
@@ -1948,9 +1973,13 @@ snap_start( fd_snapmk_t *                  ctx,
              "snapshot-%lu-%s.tar.zst", ctx->bank->slot, encoded_hash ) );
   }
 
-  /* It would only be given up, after taking an old snapshot's file and
-     resetting accdb's delta. */
-  if( FD_UNLIKELY( !ctx->error && fd_accdb_shmem_nearly_full( ctx->accdb_shmem ) ) ) ctx->error = FD_BACKUP_ERR_NO_ACCOUNT_SPACE;
+  /* Check before locking a pool file (which publishes DELETED and would
+     abort active snapsv downloads) or resetting accdb's delta. */
+  if( FD_UNLIKELY( !ctx->error && fd_accdb_shmem_nearly_full( ctx->accdb_shmem, 1 ) ) ) ctx->error = FD_BACKUP_ERR_NO_ACCOUNT_SPACE;
+  if( FD_UNLIKELY( !ctx->error && incremental &&
+                   __atomic_load_n( &ctx->accdb_shmem->delta.head, __ATOMIC_ACQUIRE )>=ctx->accdb_shmem->delta.ele_max ) ) {
+    ctx->error = FD_BACKUP_ERR_TOO_MANY_ACCOUNTS;
+  }
 
   uint snap_idx = ctx->error ? UINT_MAX : snap_pool_select( ctx );
   if( FD_UNLIKELY( snap_idx==UINT_MAX || !snap_pool_lock( ctx, stem, snap_idx ) ) ) {
@@ -1965,7 +1994,6 @@ snap_start( fd_snapmk_t *                  ctx,
                                : FD_ACCDB_SNAPSHOT_SYNC_START_FULL;
   ulong sync_ack = snapshot_sync_request( ctx, FD_ACCDB_SNAPSHOT_SYNC_IDLE, sync_req );
   if( FD_UNLIKELY( sync_ack==FD_ACCDB_SNAPSHOT_SYNC_FAIL ) ) {
-    FD_LOG_WARNING(( "cannot create incremental snapshot, too many accounts changed (increase [snapshots.max_incremental_snapshot_accounts])" ));
     snapshot_sync_transition( ctx, FD_ACCDB_SNAPSHOT_SYNC_FAIL, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
     snap_pool_unlock( ctx, snap_idx );
     snapmk_report_file( ctx, stem, snap_idx );
@@ -1976,6 +2004,8 @@ snap_start( fd_snapmk_t *                  ctx,
   if( FD_UNLIKELY( sync_ack!=FD_ACCDB_SNAPSHOT_SYNC_RUNNING ) ) {
     FD_LOG_CRIT(( "unexpected accdb snapshot sync state %lu", sync_ack ));
   }
+  FD_CHECK_CRIT( FD_VOLATILE_CONST( ctx->accdb_shmem->snap_gen )==(uint)root_generation,
+                 "accdb snap_gen mismatch" );
 
   atomic_store_explicit( ctx->file_off_p, 0UL, memory_order_relaxed );
   ctx->snap_idx = snap_idx;

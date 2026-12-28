@@ -3677,8 +3677,8 @@ static int
 try_advance_published_root( fd_replay_tile_t *  ctx,
                             fd_stem_context_t * stem ) {
 
-  ctx->snapmk.scheduled_held = 0;
-  if( FD_LIKELY( ctx->published_root_slot==ctx->consensus_root_slot ) ) return 0;
+  if( FD_LIKELY( !ctx->snapmk.active ) ) ctx->snapmk.scheduled_held = 0;
+  if( FD_LIKELY( ctx->published_root_slot==ctx->consensus_root_slot ) ) { ctx->snapmk.scheduled_held = 0; return 0; }
 
   /* The snapshot bank must stay the root while snapmk reads it. */
   if( FD_UNLIKELY( ctx->snapmk.bank_held ) ) return 0;
@@ -3716,6 +3716,7 @@ try_advance_published_root( fd_replay_tile_t *  ctx,
     ctx->snapmk.scheduled_held = 1;
     return 0;
   }
+  ctx->snapmk.scheduled_held = 0;
 
   if( FD_UNLIKELY( advanceable_root_idx>=ctx->block_id_len ) ) {
     FD_LOG_CRIT(( "invariant violation: advanceable root ele out of bounds [0, %lu) index %lu", ctx->block_id_len, advanceable_root_idx ));
@@ -3773,7 +3774,7 @@ try_advance_published_root( fd_replay_tile_t *  ctx,
      A periodic one stays due until there is space.  One scheduled at a
      slot must be of this root, so let it fail. */
   if( FD_UNLIKELY( snap_due && advanceable_root_slot<ctx->snapmk.scheduled_at_slot ) ) {
-    snap_due = !fd_accdb_shmem_nearly_full( ctx->accdb_shmem );
+    snap_due = !fd_accdb_shmem_nearly_full( ctx->accdb_shmem, 1 );
     if( FD_UNLIKELY( !snap_due && !ctx->snapmk.space_low ) ) {
       FD_LOG_WARNING(( "no snapshots until the accounts database has more space (increase [accounts.max_accounts])" ));
     }
@@ -3785,11 +3786,13 @@ try_advance_published_root( fd_replay_tile_t *  ctx,
 
   if( FD_UNLIKELY( snap_due ) ) {
     snapmk_start( ctx, stem, snap_incremental );
+    ctx->snapmk.full_periodic = 0;
     if( FD_UNLIKELY( !snap_incremental ) ) {
       if( FD_UNLIKELY( ctx->snapmk.full_interval_blocks &&
                        bank->f.block_height>=ctx->snapmk.next_full_block_height ) ) {
         ulong interval = ctx->snapmk.full_interval_blocks;
         ctx->snapmk.next_full_block_height = ((bank->f.block_height/interval)+1UL)*interval;
+        ctx->snapmk.full_periodic          = 1;
       }
       if( FD_UNLIKELY( advanceable_root_slot>=ctx->snapmk.scheduled_at_slot ) ) {
         ctx->snapmk.scheduled_at_slot = ULONG_MAX;
@@ -4486,6 +4489,14 @@ snapmk_done( fd_replay_tile_t *  ctx,
     if( FD_LIKELY( success ) )                                  ctx->snapmk.base_slot = slot;
     else if( FD_LIKELY( err!=FD_BACKUP_ERR_NO_USABLE_FILE &&
                         err!=FD_BACKUP_ERR_NO_ACCOUNT_SPACE ) ) ctx->snapmk.base_slot = ULONG_MAX;
+    if( FD_UNLIKELY( ctx->snapmk.full_periodic &&
+                     ( err==FD_BACKUP_ERR_CANCELLED ||
+                       err==FD_BACKUP_ERR_NO_ACCOUNT_SPACE ||
+                       err==FD_BACKUP_ERR_NO_USABLE_FILE ) ) ) {
+      fd_bank_t * root_bank = fd_banks_bank_query( ctx->banks, ctx->published_root_bank_idx );
+      ulong backoff = fd_ulong_min( ctx->snapmk.full_interval_blocks, 200UL );
+      if( FD_LIKELY( root_bank ) ) ctx->snapmk.next_full_block_height = fd_ulong_min( ctx->snapmk.next_full_block_height, root_bank->f.block_height + backoff );
+    }
   }
 
   if( FD_LIKELY( success ) ) {
@@ -4497,7 +4508,9 @@ snapmk_done( fd_replay_tile_t *  ctx,
     }
   }
 
-  ctx->snapmk.active = 0;
+  ctx->snapmk.active         = 0;
+  ctx->snapmk.full_periodic  = 0;
+  ctx->snapmk.scheduled_held = 0;
 }
 
 static void
@@ -5244,7 +5257,9 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->drain_rotor_fecs      = 0;
   ctx->supports_leader       = fd_topo_find_tile( topo, "pack", 0UL )!=ULONG_MAX;
   ctx->snapmk.active                        = 0;
+  ctx->snapmk.full_periodic                 = 0;
   ctx->snapmk.bank_held                     = 0;
+  ctx->snapmk.scheduled_held                = 0;
   ctx->snapmk.space_low                     = 0;
   ctx->snapmk.supported                     = fd_topo_find_tile( topo, "snapmk", 0UL )!=ULONG_MAX;
   ctx->snapmk.scheduled_at_slot             = ULONG_MAX;

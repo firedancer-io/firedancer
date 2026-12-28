@@ -1745,26 +1745,14 @@ acc_unlink( fd_accdb_t * accdb,
 
 /* Snapshot keep.
 
-   A snapshot of root generation snap_gen holds, per account, the newest
-   version with key.generation<=snap_gen.  Rooting goes on while it is
-   produced, and would free such a version once a newer one is rooted.
-   Instead it moves the version from acc_map to keep_map, a smaller hash
-   map of the same accmetas.  Everything else is freed as usual, so at
-   most one version per account is kept, no matter how often it changes.
-   (Rooting a fork frees the older versions of what it wrote, and
-   release checks writes to rooted forks, so the versions with
-   key.generation<=snap_gen are one per account and do not change.)
-
-   Snapshot readers look in acc_map, then in keep_map.  acc_keep never
-   lets them miss a version in both:
-   - by pubkey or offset: keep_moving is set while the version is in
-     neither map (fd_accdb_keep_head waits)
-   - by accmeta index: the KEPT bit is set before it leaves acc_map
-
-   Kept versions are freed when the snapshot is done (DONE), a few with
-   each batch the background retires.  The producer gets IDLE back once
-   their entries can be used again.  It gives up if the index is nearly
-   full (fd_snapmk_tile.c), and writes wait for that (wait_acc_space). */
+   While a snapshot of root generation snap_gen runs, rooting moves any
+   superseded version with key.generation<=snap_gen from acc_map to
+   keep_map instead of freeing it.  (At most one such version exists per
+   account; release_inner forbids duplicate rooted versions.)  Snapshot
+   readers check acc_map then keep_map; keep_moving bridges hash lookups
+   (fd_accdb_keep_head waits), and KEPT_BIT marks index lookups before
+   the splice.  On DONE, keep_sweep frees kept versions in batches and
+   publishes IDLE once their pool slots are reusable. */
 
 static void
 acc_keep( fd_accdb_t * accdb,
@@ -4033,14 +4021,11 @@ fd_accdb_background( fd_accdb_t * accdb,
   if( FD_UNLIKELY( snap_sync!=FD_ACCDB_SNAPSHOT_SYNC_IDLE ) ) {
     switch( snap_sync ) {
     case FD_ACCDB_SNAPSHOT_SYNC_RUNNING:
-      /* while producing a snapshot, don't do compaction work */
-      background_preevict( accdb, charge_busy, 0 );
-      return;
+      break;
     case FD_ACCDB_SNAPSHOT_SYNC_DONE:
       /* freeing what it kept, see background_requests */
-      background_preevict( accdb, charge_busy, 0 );
       *charge_busy = 1;
-      return;
+      break;
     case FD_ACCDB_SNAPSHOT_SYNC_START_FULL:
       FD_CHECK_CRIT( !FD_VOLATILE_CONST( shmem->snapshot_loading ),
                      "snapshot production requested during snapshot load" );
@@ -4091,6 +4076,9 @@ fd_accdb_background( fd_accdb_t * accdb,
       return;
     }
   }
+
+  /* While producing or cleaning up a snapshot, skip compaction. */
+  if( FD_UNLIKELY( snap_sync==FD_ACCDB_SNAPSHOT_SYNC_RUNNING || snap_sync==FD_ACCDB_SNAPSHOT_SYNC_DONE ) ) return;
 
   for( ulong k=0UL; k<FD_ACCDB_COMPACTION_LAYER_CNT; k++ ) {
     if( FD_UNLIKELY( accdb->carry_sz && k!=accdb->carry_layer ) ) continue; /* would overwrite the carried tail */

@@ -3737,25 +3737,26 @@ test_snapshot_keep( void ) {
 
     uint gen = snap_begin( accdb, r==1UL ? FD_ACCDB_SNAPSHOT_SYNC_START_INCR : FD_ACCDB_SNAPSHOT_SYNC_START_FULL );
 
-    /* Change every account twice (then close 5), and add one */
+    /* Change every account twice (then close 5, recreate 2 of them), and add one */
     f = snap_level( accdb, f, 0UL, n,     0UL, 2000UL );
     f = snap_level( accdb, f, 0UL, n,     5UL, 3000UL );
+    f = snap_level( accdb, f, 0UL, 2UL,   0UL, 4000UL );
     f = snap_level( accdb, f, n+1UL, n+2UL, 0UL, 3000UL );
     FD_TEST( shmem->keep_cnt==n && kept_bit_cnt( shmem )==n );
-    FD_TEST( m->accounts_total==n+(n-5UL)+2UL );
+    FD_TEST( m->accounts_total==n+(n-3UL)+2UL );
 
     for( ulong i=0UL; i<n; i++ ) {
       uchar key[ 32UL ] = {0}; FD_STORE( ulong, key, i+1UL );
       ulong lamports = 0UL;
       accdb_read( accdb, f, key, &lamports, NULL, NULL, NULL );
-      FD_TEST( lamports==( i<5UL ? 0UL : 3000UL+i ) );
+      FD_TEST( lamports==( i<2UL ? 4000UL+i : i<5UL ? 0UL : 3000UL+i ) );
       FD_TEST( snap_read( accdb, gen, i )==1000UL+i );
     }
     FD_TEST( snap_read( accdb, gen, n     )==1000UL+n );
     FD_TEST( snap_read( accdb, gen, n+1UL )==0UL      );
 
     snap_end( accdb );
-    FD_TEST( m->accounts_total==(n-5UL)+2UL && !kept_bit_cnt( shmem ) );
+    FD_TEST( m->accounts_total==(n-3UL)+2UL && !kept_bit_cnt( shmem ) );
     f = snap_level( accdb, f, 0UL,   n,     0UL, 1000UL );
     f = snap_level( accdb, f, n+1UL, n+2UL, 1UL, 0UL    ); /* gone again */
   }
@@ -3781,13 +3782,19 @@ test_snapshot_keep( void ) {
   FD_TEST( !shmem->keep_cnt );
   drain_background( accdb );
 
-  /* Nearly full: under 1% left, or what open writes can take */
+  /* Nearly full: under 1% left to cancel, under 2% to start (or 1x/2x
+     what open writes can take). */
   static fd_accdb_shmem_t mock[ 1 ] = {{ .max_accounts = 1000000UL, .joiner_cnt_max = 2UL }};
-  mock->shmetrics->accounts_total = 989999UL; FD_TEST( !fd_accdb_shmem_nearly_full( mock ) );
-  mock->shmetrics->accounts_total = 990000UL; FD_TEST(  fd_accdb_shmem_nearly_full( mock ) );
-  mock->max_accounts              = fd_accdb_shmem_acc_open_max( mock )+100UL;
-  mock->shmetrics->accounts_total =  99UL;    FD_TEST( !fd_accdb_shmem_nearly_full( mock ) );
-  mock->shmetrics->accounts_total = 100UL;    FD_TEST(  fd_accdb_shmem_nearly_full( mock ) );
+  mock->shmetrics->accounts_total = 979999UL; FD_TEST( !fd_accdb_shmem_nearly_full( mock, 1 ) );
+  mock->shmetrics->accounts_total = 980000UL; FD_TEST(  fd_accdb_shmem_nearly_full( mock, 1 ) && !fd_accdb_shmem_nearly_full( mock, 0 ) );
+  mock->shmetrics->accounts_total = 989999UL; FD_TEST( !fd_accdb_shmem_nearly_full( mock, 0 ) );
+  mock->shmetrics->accounts_total = 990000UL; FD_TEST(  fd_accdb_shmem_nearly_full( mock, 0 ) );
+  ulong om = fd_accdb_shmem_acc_open_max( mock );
+  mock->max_accounts              = 2UL*om+100UL;
+  mock->shmetrics->accounts_total =  99UL;    FD_TEST( !fd_accdb_shmem_nearly_full( mock, 1 ) );
+  mock->shmetrics->accounts_total = 100UL;    FD_TEST(  fd_accdb_shmem_nearly_full( mock, 1 ) && !fd_accdb_shmem_nearly_full( mock, 0 ) );
+  mock->shmetrics->accounts_total = om+99UL;  FD_TEST( !fd_accdb_shmem_nearly_full( mock, 0 ) );
+  mock->shmetrics->accounts_total = om+100UL; FD_TEST(  fd_accdb_shmem_nearly_full( mock, 0 ) );
 
   /* Freed versions stay counted while a reader may hold them */
   FD_TEST( !shmem->deferred_acc_cnt );
@@ -3864,7 +3871,7 @@ test_snapshot_full_index( void ) {
   /* As if the entries the snapshot kept were the last ones */
   ulong max_accounts  = shmem->max_accounts;
   shmem->max_accounts = 2UL*n+open_max-1UL;
-  FD_TEST( fd_accdb_shmem_nearly_full( shmem ) );
+  FD_TEST( fd_accdb_shmem_nearly_full( shmem, 0 ) );
   pthread_t thread;
   FD_TEST( !pthread_create( &thread, NULL, full_index_write, &w ) );
   while( !FD_VOLATILE_CONST( w.started ) ) FD_YIELD();

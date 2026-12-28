@@ -65,7 +65,7 @@ test_seek( int     fd,
 #include <sys/resource.h>
 #include <sys/wait.h>
 
-static fd_accdb_shmem_t test_accdb_shmem[1] = {{ .max_accounts = 1000UL }};
+static fd_accdb_shmem_t test_accdb_shmem[1] = {{ .max_accounts = 1000UL, .delta = { .ele_max = 1000UL } }};
 
 /* The last snaprd buffer stays live until the compressor flushes and
    returns its data credits.  No further disk pass is needed to free it. */
@@ -144,6 +144,9 @@ mock_accdb( void * arg ) {
           FD_TEST( other>=0 && !close( other ) );
         }
       }
+      if( ctx->accdb_shfork && ctx->accdb_root_fork ) {
+        ((fd_accdb_shmem_t *)ctx->accdb_shmem)->snap_gen = ctx->accdb_shfork[ ctx->accdb_root_fork->val ].generation;
+      }
       fd_accdb_snapshot_sync_advance( sync, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
     }
     FD_TEST( fd_log_wallclock()<deadline );
@@ -165,11 +168,13 @@ lock_holder( int   fd,
   char c = 0;
   if( !pid ) {
     struct flock lock = { .l_type = F_RDLCK, .l_whence = SEEK_SET };
+    close( ready[0] );
     close( stop[1] );
     _exit( fcntl( fd, F_SETLK, &lock ) || write( ready[1], &c, 1UL )!=1L || read( stop[0], &c, 1UL ) );
   }
+  FD_TEST( !close( ready[1] ) && !close( stop[0] ) );
   FD_TEST( read( ready[0], &c, 1UL )==1L );
-  FD_TEST( !close( ready[0] ) && !close( ready[1] ) && !close( stop[0] ) );
+  FD_TEST( !close( ready[0] ) );
   *quit = stop[1];
   return pid;
 }
@@ -241,21 +246,42 @@ check_start_error( fd_snapmk_t * ctx,
   FD_TEST( pread( fd, data, sizeof(data), 0L )==5L && !memcmp( data, "retry", 5UL ) );
 
   /* A file another program keeps locked is not reused.  The snapshot is
-     dropped before accdb starts, and the file reported again. */
+     dropped before accdb starts, and the file (plus any incremental
+     built on it) is reported again. */
   if( !link_on_start ) {
     char partial[ FD_SNAP_NAME_MAX ];
     fd_snap_pool_partial_name( partial, 0U );
     FD_TEST( !unlinkat( ctx->snap_dir_fd, partial, 0 ) );
+    char const * incs[2] = {
+      "incremental-snapshot-43-45-11111111111111111111111111111111.tar.zst",
+      "incremental-snapshot-43-46-11111111111111111111111111111111.tar"
+    };
+    ctx->snap_max = 3U;
+    for( uint i=0U; i<2U; i++ ) {
+      pool_fds[ 1U+i ] = openat( ctx->snap_dir_fd, incs[ i ], O_CREAT|O_EXCL|O_RDWR, 0600 );
+      FD_TEST( pool_fds[ 1U+i ]>=0 );
+      ctx->pool[ 1U+i ].full_slot = 43UL;
+      ctx->pool[ 1U+i ].incr_slot = 45UL+i;
+      fd_cstr_ncpy( ctx->pool[ 1U+i ].name, incs[ i ], sizeof(ctx->pool[ 1U+i ].name) );
+    }
     int   quit;
     int   pid  = lock_holder( fd, &quit );
     ulong seq0 = seq;
     FD_TEST( snap_start( ctx, stem, &start )==-1 && ctx->error==FD_BACKUP_ERR_NO_USABLE_FILE );
     FD_TEST( ctx->snap_idx==UINT_MAX && sync==FD_ACCDB_SNAPSHOT_SYNC_IDLE );
-    FD_TEST( seq==seq0+2UL && meta[ seq0 ].sig==FD_SNAPMK_MSG_DELETED && meta[ seq0+1UL ].sig==FD_SNAPMK_MSG_FOUND );
+    FD_TEST( seq==seq0+3UL && meta[ seq0 ].sig==FD_SNAPMK_MSG_DELETED &&
+             meta[ seq0+1UL ].sig==FD_SNAPMK_MSG_FOUND && meta[ seq0+2UL ].sig==FD_SNAPMK_MSG_FOUND );
+    fd_snapmk_msg_found_t const * inc_found = fd_chunk_to_laddr_const( out, meta[ seq0+2UL ].chunk );
+    FD_TEST( inc_found->slot==45UL && inc_found->base_slot==43UL );
     int status;
     FD_TEST( !close( quit ) && waitpid( pid, &status, 0 )==pid && !status );
     FD_TEST( snap_pool_lock( ctx, stem, 0U ) ); /* free again */
     snap_pool_unlock( ctx, 0U );
+    ctx->snap_max = 1U;
+    for( uint i=0U; i<2U; i++ ) {
+      ctx->pool[ 1U+i ] = (fd_backup_inode_t){0};
+      FD_TEST( !close( pool_fds[ 1U+i ] ) && !unlinkat( ctx->snap_dir_fd, incs[ i ], 0 ) );
+    }
     ctx->state = SNAPMK_STATE_IDLE;
     ctx->error = FD_BACKUP_SUCCESS;
     seq        = seq0;
@@ -282,12 +308,24 @@ check_start_error( fd_snapmk_t * ctx,
   FD_TEST( sync==FD_ACCDB_SNAPSHOT_SYNC_IDLE && !ctx->error );
 
   /* With accdb nearly full, it touches neither the files nor accdb. */
-  static fd_accdb_shmem_t full_shmem[1] = {{ .max_accounts = 1000UL, .shmetrics = {{ .accounts_total = 990UL }} }};
+  static fd_accdb_shmem_t full_shmem[1] = {{ .max_accounts = 1000UL, .shmetrics = {{ .accounts_total = 990UL }}, .delta = { .ele_max = 1000UL } }};
   ctx->accdb_shmem = full_shmem;
   FD_TEST( snap_start( ctx, stem, &start )==-1 && ctx->error==FD_BACKUP_ERR_NO_ACCOUNT_SPACE );
   FD_TEST( seq==5UL && sync==FD_ACCDB_SNAPSHOT_SYNC_IDLE && ctx->pool[0].full_slot==43UL );
+  ctx->pool_idx = 1U; /* stale index from an interrupted refresh */
   after_credit( ctx, stem, &poll, &busy );
-  FD_TEST( seq==6UL && meta[5].sig==FD_SNAPMK_MSG_FAILED && !ctx->error );
+  FD_TEST( seq==6UL && meta[5].sig==FD_SNAPMK_MSG_FAILED && !ctx->error && !ctx->pool_idx );
+
+  /* An incremental with an overflowed delta fails without locking or
+     emitting DELETED. */
+  static fd_accdb_shmem_t delta_full[1] = {{ .max_accounts = 1000UL, .delta = { .head = 10UL, .ele_max = 10UL } }};
+  ctx->accdb_shmem = delta_full;
+  start.base_slot  = 43UL;
+  FD_TEST( snap_start( ctx, stem, &start )==-1 && ctx->error==FD_BACKUP_ERR_TOO_MANY_ACCOUNTS );
+  FD_TEST( seq==6UL && ctx->snap_idx==UINT_MAX && sync==FD_ACCDB_SNAPSHOT_SYNC_IDLE );
+  after_credit( ctx, stem, &poll, &busy );
+  FD_TEST( seq==7UL && meta[6].sig==FD_SNAPMK_MSG_FAILED && !ctx->error );
+  ctx->incremental = 0;
   ctx->accdb_shmem = test_accdb_shmem;
 }
 
@@ -676,6 +714,7 @@ check_cancel( int             incremental,
   static fd_accdb_shmem_t accdb_shmem[1];
   accdb_shmem->max_accounts              = 1000UL;
   accdb_shmem->shmetrics->accounts_total = 989UL;
+  accdb_shmem->deferred_acc_cnt          = 0UL;
   ctx->accdb_shmem = accdb_shmem;
   ulong error = fd_frag_meta_ctl( FD_BACKUP_ORIG_ERROR, 0, 0, 0 );
   if( err==FD_BACKUP_ERR_CANCELLED ) accdb_shmem->deferred_acc_cnt = 1UL; /* nearly full */

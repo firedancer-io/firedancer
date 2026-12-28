@@ -568,9 +568,12 @@ fd_accdb_shmem_partition_info( fd_accdb_shmem_t const *          accdb,
 }
 
 int
-fd_accdb_shmem_nearly_full( fd_accdb_shmem_t const * accdb ) {
-  /* no later than writes start to wait (fd_accdb.c wait_acc_space) */
-  ulong reserve = fd_ulong_max( accdb->max_accounts/100UL, fd_accdb_shmem_acc_open_max( accdb ) );
+fd_accdb_shmem_nearly_full( fd_accdb_shmem_t const * accdb,
+                            int                      start ) {
+  /* Cancel no later than writes start to wait (fd_accdb.c
+     wait_acc_space).  Require twice the headroom to start a snapshot so
+     it does not immediately cancel as rooting populates keep_map. */
+  ulong reserve = ( start ? 2UL : 1UL ) * fd_ulong_max( accdb->max_accounts/100UL, fd_accdb_shmem_acc_open_max( accdb ) );
   return fd_accdb_shmem_acc_used( accdb )+reserve>=accdb->max_accounts;
 }
 

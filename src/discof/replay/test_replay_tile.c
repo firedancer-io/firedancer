@@ -292,7 +292,7 @@ mock_runtime_block_execute_prepare_fn( fd_banks_t *         banks FD_PARAM_UNUSE
 #define fd_sched_advance_root(s,b)           do { if( (s) ) (fd_sched_advance_root)(s,b); } while(0)
 #define fd_accdb_flush_metrics(a)            do { if( a ) (fd_accdb_flush_metrics)(a); } while(0)
 #define fd_txncache_metrics_snap(t,o)        do { if( t ) (fd_txncache_metrics_snap)(t,o); else memset( (o), 0, sizeof(*(o)) ); } while(0)
-#define fd_accdb_shmem_nearly_full(s)        ((void)(s),mock_accdb_nearly_full)
+#define fd_accdb_shmem_nearly_full(s,start)  ((void)(s),(void)(start),mock_accdb_nearly_full)
 #define fd_accdb_metrics(a)                  ( (a) ? (fd_accdb_metrics)(a) : &mock_accdb_metrics )
 #define fd_progcache_cache_class_occupancy(c,u,m) do { if( (c)->shmem ) (fd_progcache_cache_class_occupancy)(c,u,m); else { memset( u, 0, FD_PROGCACHE_CACHE_CLASS_CNT*sizeof(ulong) ); memset( m, 0, FD_PROGCACHE_CACHE_CLASS_CNT*sizeof(ulong) ); } } while(0)
 #define fd_sched_fec_waits_for_lane(s,p,f)  ( (s) ? (fd_sched_fec_waits_for_lane)(s,p,f) : mock_sched_lane_wait )
@@ -2254,6 +2254,7 @@ add_replayable_block( fd_replay_tile_t * ctx,
   bank->lthash_mode   = FD_BANK_LTHASH_MODE_OOB_SKIP; /* as block start leaves it */
 
   fd_block_id_ele_t * ele = &ctx->block_id_arr[ bank->idx ];
+  if( ele->block_id_seen ) fd_block_id_map_ele_remove( ctx->block_id_map, &ele->block_info, NULL, ctx->block_id_arr );
   ele->dmr           = *block_id;
   ele->block_info    = fd_block_id( slot, block_id->uc );
   ele->slot          = slot;
@@ -2410,7 +2411,8 @@ test_snapmk_release_before_completion( fd_wksp_t * wksp ) {
   ctx->snapmk.scheduled_at_slot = 104UL;
 
   /* Slot 103 (< 104) still roots while active==1, then 104 holds.
-     Eviction is suppressed only while the hold blocks rooting. */
+     Eviction is suppressed only while the hold blocks rooting, and
+     stays suppressed even if consensus_root advances past the pool. */
   FD_TEST( try_advance_published_root( ctx, test_stem ) );
   FD_TEST( ctx->published_root_slot==103UL );
   FD_TEST( !ctx->snapmk.scheduled_held );
@@ -2418,9 +2420,18 @@ test_snapmk_release_before_completion( fd_wksp_t * wksp ) {
   FD_TEST( ctx->published_root_slot==103UL );
   FD_TEST( ctx->snapmk.scheduled_held );
 
+  ctx->consensus_root      = (fd_hash_t){ .ul = { 999UL } };
+  ctx->consensus_root_slot = 999UL;
+  FD_TEST( !try_advance_published_root( ctx, test_stem ) );
+  FD_TEST( ctx->snapmk.scheduled_held );
+  ctx->consensus_root      = id4;
+  ctx->consensus_root_slot = 104UL;
+
   /* Once it is done, 104 roots.  Its snapshot starts even with little
-     account space (snapmk gives it up then), as it must be of 104. */
+     account space (snapmk gives it up then), as it must be of 104.
+     NO_ACCOUNT_SPACE preserves the prior full base_slot. */
   ctx->snapmk.active     = 0;
+  ctx->snapmk.base_slot  = 100UL;
   mock_accdb_nearly_full = 1;
   FD_TEST( try_advance_published_root( ctx, test_stem ) );
   FD_TEST( ctx->published_root_slot==104UL );
@@ -2428,13 +2439,14 @@ test_snapmk_release_before_completion( fd_wksp_t * wksp ) {
   FD_TEST( ctx->snapmk.active==1 && ctx->snapmk.bank_held==1 );
   FD_TEST( ctx->snapmk.scheduled_at_slot==ULONG_MAX );
   FD_TEST( b4->refcnt==1UL );
-  msg->failed = (fd_snapmk_msg_failed_t){ .slot = 104UL, .err = FD_BACKUP_ERR_CANCELLED };
+  msg->failed = (fd_snapmk_msg_failed_t){ .slot = 104UL, .err = FD_BACKUP_ERR_NO_ACCOUNT_SPACE };
   msg_snapmk( ctx, test_stem, FD_SNAPMK_MSG_FAILED, in_idx, chunk0 );
-  FD_TEST( !b4->refcnt );
+  FD_TEST( !b4->refcnt && ctx->snapmk.base_slot==100UL );
 
-  /* A periodic one waits for account space instead */
+  /* A periodic one waits for account space instead, and if cancelled
+     or blocked on a locked file, re-arms sooner than a full interval. */
   ctx->caught_up                     = 1;
-  ctx->snapmk.full_interval_blocks   = 1UL;
+  ctx->snapmk.full_interval_blocks   = 10000UL;
   ctx->snapmk.next_full_block_height = 0UL;
   fd_hash_t id5 = { .ul = { 105UL } };
   fd_bank_t * b5 = add_block( ctx, b4, 105UL, &id5 );
@@ -2449,6 +2461,34 @@ test_snapmk_release_before_completion( fd_wksp_t * wksp ) {
   ctx->consensus_root_slot = 106UL;
   FD_TEST( try_advance_published_root( ctx, test_stem ) );
   FD_TEST( ctx->published_root_slot==106UL && ctx->snapmk.active && b6->refcnt==1UL );
+  FD_TEST( ctx->snapmk.next_full_block_height==10000UL );
+  msg->failed = (fd_snapmk_msg_failed_t){ .slot = 106UL, .err = FD_BACKUP_ERR_NO_USABLE_FILE };
+  msg_snapmk( ctx, test_stem, FD_SNAPMK_MSG_FAILED, in_idx, chunk0 );
+  FD_TEST( !ctx->snapmk.active && ctx->snapmk.base_slot==100UL );
+  FD_TEST( ctx->snapmk.next_full_block_height==b6->f.block_height+200UL );
+
+  /* A periodic full cancelled after RELEASED and root advancement
+     re-arms relative to the new published root bank. */
+  ctx->snapmk.next_full_block_height = 0UL;
+  fd_hash_t id7 = { .ul = { 107UL } };
+  fd_bank_t * b7 = add_block( ctx, b6, 107UL, &id7 );
+  ctx->consensus_root      = id7;
+  ctx->consensus_root_slot = 107UL;
+  FD_TEST( try_advance_published_root( ctx, test_stem ) );
+  FD_TEST( ctx->published_root_slot==107UL && ctx->snapmk.active && b7->refcnt==1UL );
+  msg_snapmk( ctx, test_stem, FD_SNAPMK_MSG_RELEASED, in_idx, chunk0 );
+  FD_TEST( !ctx->snapmk.bank_held && !b7->refcnt );
+  fd_hash_t id8 = { .ul = { 108UL } };
+  fd_bank_t * b8 = add_block( ctx, b7, 108UL, &id8 );
+  b8->f.block_height = b7->f.block_height + 5UL;
+  ctx->consensus_root      = id8;
+  ctx->consensus_root_slot = 108UL;
+  FD_TEST( try_advance_published_root( ctx, test_stem ) );
+  FD_TEST( ctx->published_root_slot==108UL );
+  msg->failed = (fd_snapmk_msg_failed_t){ .slot = 107UL, .err = FD_BACKUP_ERR_CANCELLED };
+  msg_snapmk( ctx, test_stem, FD_SNAPMK_MSG_FAILED, in_idx, chunk0 );
+  FD_TEST( !ctx->snapmk.active && ctx->snapmk.base_slot==ULONG_MAX );
+  FD_TEST( ctx->snapmk.next_full_block_height==b8->f.block_height+200UL );
 
   FD_LOG_NOTICE(( "pass: test_snapmk_release_before_completion" ));
 }
