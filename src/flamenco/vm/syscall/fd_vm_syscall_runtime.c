@@ -405,6 +405,51 @@ fd_vm_syscall_sol_get_epoch_stake( /**/            void *  _vm,
   return FD_VM_SUCCESS;
 }
 
+/* https://github.com/anza-xyz/agave/blob/9ac7020799afa45ca670da4f76d334ba94afeb3b/syscalls/src/lib.rs#L2827-L2887 */
+int
+fd_vm_syscall_sol_get_leaders( /**/            void *  _vm,
+                               /**/            ulong   out_vaddr,
+                               /**/            ulong   max_len,
+                               FD_PARAM_UNUSED ulong   r3,
+                               FD_PARAM_UNUSED ulong   r4,
+                               FD_PARAM_UNUSED ulong   r5 ) {
+  fd_vm_t * vm = _vm;
+  fd_exec_instr_ctx_t const * instr_ctx = vm->instr_ctx;
+  if( FD_UNLIKELY( !instr_ctx ) ) return FD_VM_SYSCALL_ERR_OUTSIDE_RUNTIME;
+
+  /* SIMD-0558 fixes the number of leaders per slot at one */
+  ulong leader_cnt = 1UL;
+  ulong write_sz   = fd_ulong_min( max_len, leader_cnt )*sizeof(fd_leader_info_t);
+
+  FD_VM_CU_UPDATE( vm, fd_ulong_sat_add( FD_VM_SYSVAR_BASE_COST, fd_ulong_max( write_sz / FD_VM_CPI_BYTES_PER_UNIT, FD_VM_MEM_OP_BASE_COST ) ) );
+
+  if( FD_UNLIKELY( vm->is_deprecated ) ) {
+    FD_VM_ERR_FOR_LOG_SYSCALL( vm, FD_VM_SYSCALL_ERR_UNALIGNED_POINTER );
+    return FD_VM_SYSCALL_ERR_UNALIGNED_POINTER;
+  }
+
+  /* Applies even if nothing will be written */
+  if( FD_UNLIKELY( out_vaddr>=FD_VM_MEM_MAP_INPUT_REGION_START ) ) {
+    FD_VM_ERR_FOR_LOG_SYSCALL( vm, FD_VM_SYSCALL_ERR_INVALID_POINTER );
+    return FD_VM_SYSCALL_ERR_INVALID_POINTER;
+  }
+
+  fd_vm_haddr_query_t var_query = {
+    .vaddr    = out_vaddr,
+    .align    = FD_VM_ALIGN_RUST_PUBKEY,
+    .sz       = write_sz,
+    .is_slice = 1,
+  };
+
+  fd_vm_haddr_query_t * queries[] = { &var_query };
+  FD_VM_TRANSLATE_MUT( vm, queries );
+
+  if( FD_LIKELY( write_sz ) ) memcpy( var_query.haddr, &instr_ctx->bank->f.leader_info, write_sz );
+
+  vm->reg[0] = leader_cnt;
+  return FD_VM_SUCCESS;
+}
+
 int
 fd_vm_syscall_sol_get_stack_height( /**/            void *  _vm,
                                     FD_PARAM_UNUSED ulong   r1,

@@ -575,6 +575,43 @@ FD_VM_SYSCALL_DECL( sol_get_sysvar );
 
 FD_VM_SYSCALL_DECL( sol_get_epoch_stake );
 
+/* syscall(9c98d679) "sol_get_leaders" (SIMD-0558)
+
+   Get the leaders of the current slot as an array of fd_leader_info_t.
+   There is currently always exactly one.
+
+   Inputs:
+
+     r1 - out_vaddr, fd_leader_info_t VM pointer (no alignment required)
+     r2 - max_len, number of entries that fit at out_vaddr
+     r3 - ignored
+     r4 - ignored
+     r5 - ignored
+
+   Return (checks run in this order):
+
+     FD_VM_SYSCALL_ERR_COMPUTE_BUDGET_EXCEEDED: insufficient compute
+     budget.  vm->reg[0] unchanged.  vm->cu==0.
+
+     FD_VM_SYSCALL_ERR_UNALIGNED_POINTER: program is owned by the
+     deprecated loader.  vm->reg[0] unchanged.  vm->cu decremented and
+     vm->cu>=0.
+
+     FD_VM_SYSCALL_ERR_INVALID_POINTER: out_vaddr is at or above the
+     input region, even if max_len==0.  vm->reg[0] unchanged.  vm->cu
+     decremented and vm->cu>=0.
+
+     FD_VM_SYSCALL_ERR_SEGFAULT: bad out_vaddr.  Not checked if
+     max_len==0.  vm->reg[0] unchanged.  vm->cu decremented and
+     vm->cu>=0.
+
+     FD_VM_SUCCESS: success.  vm->cu decremented and vm->cu>=0.
+     vm->reg[0] is the number of leaders, regardless of max_len.  On
+     return, the first min(max_len,vm->reg[0]) entries at out_vaddr are
+     written. */
+
+FD_VM_SYSCALL_DECL( sol_get_leaders );
+
 /* syscall(85532d94) "sol_get_stack_height"
 
    Inputs:

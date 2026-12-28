@@ -307,6 +307,106 @@ test_vm_syscall_sol_log_data( char const *            test_case_name,
   FD_LOG_NOTICE(( "Passed test program (%s)", test_case_name ));
 }
 
+static void
+test_vm_syscall_sol_get_leaders( fd_vm_t * vm ) {
+  ulong const heap_va   = FD_VM_MEM_MAP_HEAP_REGION_START;
+  ulong const input_va  = FD_VM_MEM_MAP_INPUT_REGION_START;
+  ulong const info_sz   = sizeof(fd_leader_info_t);
+  ulong const cost      = 110UL; /* quoted by SIMD-0558 */
+  ulong const r0        = 12345UL;
+
+  fd_bank_t *      bank       = vm->instr_ctx->bank;
+  fd_leader_info_t saved_info = bank->f.leader_info;
+  uchar            saved_depr = vm->is_deprecated;
+  ulong            saved_cu   = vm->cu;
+  memset( bank->f.leader_info.identity.uc, 0x11, 32UL );
+  memset( bank->f.leader_info.vote.uc,     0x22, 32UL );
+
+  uchar expected[ 64 ];
+  memset( expected,      0x11, 32UL );
+  memset( expected+32UL, 0x22, 32UL );
+
+  /* exec_err_kind is 0 (FD_EXECUTOR_ERR_KIND_NONE) on success */
+# define SYSCALL FD_EXECUTOR_ERR_KIND_SYSCALL
+# define EBPF    FD_EXECUTOR_ERR_KIND_EBPF
+# define INSTR   FD_EXECUTOR_ERR_KIND_INSTR
+  struct {
+    ulong va; ulong max_len; ulong cu; uchar deprecated; int err; int err_kind;
+  } const cases[] = {
+    /* The count is returned regardless of max_len, never more than one
+       entry is written, and a huge max_len does not overflow */
+    { heap_va,     0UL,       cost, 0, FD_VM_SUCCESS, 0 },
+    { heap_va,     1UL,       cost, 0, FD_VM_SUCCESS, 0 },
+    { heap_va,     2UL,       cost, 0, FD_VM_SUCCESS, 0 },
+    { heap_va,     1UL<<58,   cost, 0, FD_VM_SUCCESS, 0 },
+    { heap_va,     ULONG_MAX, cost, 0, FD_VM_SUCCESS, 0 },
+    /* No alignment requirement */
+    { heap_va+1UL, 1UL,       cost, 0, FD_VM_SUCCESS, 0 },
+    /* Only the bytes written need to be mapped */
+    { heap_va+vm->heap_max-info_sz, ULONG_MAX, cost, 0, FD_VM_SUCCESS, 0 },
+
+    /* CUs are consumed before anything else is checked */
+    { heap_va,  1UL, cost-1UL, 0, FD_VM_SYSCALL_ERR_COMPUTE_BUDGET_EXCEEDED, INSTR },
+    { heap_va,  0UL, cost-1UL, 0, FD_VM_SYSCALL_ERR_COMPUTE_BUDGET_EXCEEDED, INSTR },
+    { input_va, 1UL, cost-1UL, 1, FD_VM_SYSCALL_ERR_COMPUTE_BUDGET_EXCEEDED, INSTR },
+
+    /* The deprecated loader is rejected before the address is checked */
+    { heap_va,  1UL, 1000UL, 1, FD_VM_SYSCALL_ERR_UNALIGNED_POINTER, SYSCALL },
+    { input_va, 1UL, 1000UL, 1, FD_VM_SYSCALL_ERR_UNALIGNED_POINTER, SYSCALL },
+    { 0UL,      0UL, 1000UL, 1, FD_VM_SYSCALL_ERR_UNALIGNED_POINTER, SYSCALL },
+
+    /* The input region is rejected even if nothing would be written */
+    { input_va,  0UL, 1000UL, 0, FD_VM_SYSCALL_ERR_INVALID_POINTER, SYSCALL },
+    { input_va,  1UL, 1000UL, 0, FD_VM_SYSCALL_ERR_INVALID_POINTER, SYSCALL },
+    { ULONG_MAX, 1UL, 1000UL, 0, FD_VM_SYSCALL_ERR_INVALID_POINTER, SYSCALL },
+
+    /* Null, unmapped, read-only, off the end of a region, and just below
+       the input region.  None of these are accessed if max_len is 0. */
+    { 0UL,                                 1UL, 1000UL, 0, FD_VM_SYSCALL_ERR_SEGFAULT, EBPF },
+    { 0x1000UL,                            1UL, 1000UL, 0, FD_VM_SYSCALL_ERR_SEGFAULT, EBPF },
+    { FD_VM_MEM_MAP_PROGRAM_REGION_START,  1UL, 1000UL, 0, FD_VM_SYSCALL_ERR_SEGFAULT, EBPF },
+    { heap_va+vm->heap_max-info_sz+1UL,    1UL, 1000UL, 0, FD_VM_SYSCALL_ERR_SEGFAULT, EBPF },
+    { input_va-1UL,                        1UL, 1000UL, 0, FD_VM_SYSCALL_ERR_SEGFAULT, EBPF },
+    { 0UL,                                 0UL, 1000UL, 0, FD_VM_SUCCESS, 0 },
+    { 0x1000UL,                            0UL, 1000UL, 0, FD_VM_SUCCESS, 0 },
+    { FD_VM_MEM_MAP_PROGRAM_REGION_START,  0UL, 1000UL, 0, FD_VM_SUCCESS, 0 },
+    { heap_va+vm->heap_max-info_sz+1UL,    0UL, 1000UL, 0, FD_VM_SUCCESS, 0 },
+    { input_va-1UL,                        0UL, 1000UL, 0, FD_VM_SUCCESS, 0 },
+  };
+# undef SYSCALL
+# undef EBPF
+# undef INSTR
+
+  for( ulong i=0UL; i<sizeof(cases)/sizeof(cases[0]); i++ ) {
+    test_vm_clear_txn_ctx_err( vm->instr_ctx->txn_out );
+    memset( vm->heap, 0xaa, vm->heap_max );
+    vm->cu            = cases[i].cu;
+    vm->reg[0]        = r0;
+    vm->is_deprecated = cases[i].deprecated;
+
+    int err = fd_vm_syscall_sol_get_leaders( vm, cases[i].va, cases[i].max_len, 0UL, 0UL, 0UL );
+    int ok  = err==FD_VM_SUCCESS;
+    if( FD_UNLIKELY( err!=cases[i].err ) ) FD_LOG_ERR(( "case %lu: expected %i got %i", i, cases[i].err, err ));
+    FD_TEST( vm->instr_ctx->txn_out->err.exec_err_kind==cases[i].err_kind );
+    FD_TEST( vm->cu==fd_ulong_sat_sub( cases[i].cu, cost ) );
+    FD_TEST( vm->reg[0]==fd_ulong_if( ok, 1UL, r0 ) );
+
+    /* Everything outside of the one entry is untouched */
+    ulong off = ( ok && cases[i].max_len ) ? cases[i].va-heap_va : ULONG_MAX;
+    if( off!=ULONG_MAX ) {
+      FD_TEST( !memcmp( vm->heap+off, expected, info_sz ) );
+      memset( vm->heap+off, 0xaa, info_sz );
+    }
+    for( ulong j=0UL; j<vm->heap_max; j++ ) FD_TEST( vm->heap[j]==0xaa );
+  }
+
+  test_vm_clear_txn_ctx_err( vm->instr_ctx->txn_out );
+  bank->f.leader_info = saved_info;
+  vm->is_deprecated   = saved_depr;
+  vm->cu              = saved_cu;
+  FD_LOG_NOTICE(( "Passed test_vm_syscall_sol_get_leaders" ));
+}
+
 /* Every table entry sits in its hash slot under murmur3_32(name) and
    the loader's table agrees with the VM's. */
 
@@ -347,7 +447,9 @@ test_syscall_set( void ) {
   uint sha512_key     = fd_murmur3_32( "sol_sha512",      10UL, 0U );
   uint alloc_free_key = fd_murmur3_32( "sol_alloc_free_", 15UL, 0U );
   uint multi3_key     = fd_murmur3_32( "sol_multi3",      10UL, 0U );
+  uint get_leaders_key = fd_murmur3_32( "sol_get_leaders", 15UL, 0U );
   FD_TEST( multi3_key==0xdb0f6d13U );
+  FD_TEST( get_leaders_key==0x9c98d679U );
 
   fd_features_t features[1];
   fd_features_disable_all( features );
@@ -363,6 +465,14 @@ test_syscall_set( void ) {
   features->enable_sol_multi3 = 0UL;
   FD_TEST( fd_vm_syscall_query( multi3_key, fd_vm_syscall_set( 0UL, features, 0 ) ) );
   FD_TEST( fd_vm_syscall_query( multi3_key, fd_vm_syscall_set( 0UL, features, 1 ) ) );
+
+  /* Available from the activation slot on, also when deploying */
+  FD_TEST( !fd_vm_syscall_query( get_leaders_key, fd_vm_syscall_set( 0UL, features, 0 ) ) );
+  features->enable_get_leaders_syscall = 32UL;
+  for( int is_deploy=0; is_deploy<2; is_deploy++ ) {
+    FD_TEST( !fd_vm_syscall_query( get_leaders_key, fd_vm_syscall_set( 31UL, features, is_deploy ) ) );
+    FD_TEST(  fd_vm_syscall_query( get_leaders_key, fd_vm_syscall_set( 32UL, features, is_deploy ) ) );
+  }
 
   FD_TEST( fd_vm_syscall_set( 0UL, NULL, 0 )==FD_SBPF_SYSCALL_ALL );
   FD_TEST(  fd_vm_syscall_query( alloc_free_key, fd_vm_syscall_set( 0UL, NULL, 0 ) ) );
@@ -605,6 +715,7 @@ main( int     argc,
 
   test_vm_syscall_sysvar_errors( vm );
   test_vm_syscall_sol_multi3( vm );
+  test_vm_syscall_sol_get_leaders( vm );
   test_vm_syscall_sol_alloc_free_cu( vm );
 
 
