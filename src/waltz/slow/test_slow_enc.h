@@ -1,14 +1,76 @@
 #ifndef HEADER_fd_src_waltz_slow_test_slow_enc_h
 #define HEADER_fd_src_waltz_slow_test_slow_enc_h
 
-/* test_slow_enc.h provides QUIC frame encoders for tests. */
+/* test_slow_enc.h -- QUIC packet and frame encoders for unit tests */
 
 #include "fd_slow_frame.h"
+#include "fd_slow_pkt.h"
 
 FD_PROTOTYPES_BEGIN
 
-/* fd_slow_enc_padding encodes pad_sz PADDING bytes into out[0..out_max).
-   Returns bytes written, or 0 on insufficient space. */
+/* fd_slow_enc_handshake_hdr encodes an unprotected QUIC v1 Handshake
+   header into out.  Returns header bytes written, or 0 on error. */
+
+static inline ulong
+fd_slow_enc_handshake_hdr( uchar *       out,
+                           ulong         out_max,
+                           uchar const * dcid,
+                           ulong         dcid_len,
+                           uchar const * scid,
+                           ulong         scid_len,
+                           ulong         payload_len,
+                           ulong         pktnum,
+                           uint          pn_len ) {
+  if( dcid_len > FD_SLOW_CID_SZ_MAX || scid_len > FD_SLOW_CID_SZ_MAX ) return 0UL;
+  if( (pn_len - 1U) > 3U || pktnum > FD_SLOW_PN_MAX ) return 0UL;
+  ulong len_vsz = fd_slow_varint_sz( payload_len );
+  if( !len_vsz || 7UL + dcid_len + scid_len + len_vsz + (ulong)pn_len > out_max ) return 0UL;
+
+  ulong off = 0UL;
+  out[ off ] = (uchar)( 0xc0U | (FD_SLOW_PKT_HANDSHAKE << 4) | (pn_len - 1U) );
+  off += 1UL;
+  FD_STORE( uint, out + off, fd_uint_bswap( FD_SLOW_QUIC_V1 ) );
+  off += 4UL;
+  out[ off++ ] = (uchar)dcid_len;
+  if( dcid_len ) fd_memcpy( out + off, dcid, dcid_len );
+  off += dcid_len;
+  out[ off++ ] = (uchar)scid_len;
+  if( scid_len ) fd_memcpy( out + off, scid, scid_len );
+  off += scid_len;
+  off += fd_slow_varint_enc( out + off, len_vsz, payload_len );
+  fd_slow_pn_write( out + off, pktnum, pn_len );
+  return off + (ulong)pn_len;
+}
+
+/* fd_slow_enc_1rtt_hdr encodes an unprotected QUIC v1 Short Header
+   into out.  Returns header bytes written, or 0 on error. */
+
+static inline ulong
+fd_slow_enc_1rtt_hdr( uchar *       out,
+                      ulong         out_max,
+                      uchar const * dcid,
+                      ulong         dcid_len,
+                      ulong         pktnum,
+                      uint          pn_len,
+                      int           key_phase,
+                      int           spin ) {
+  if( FD_UNLIKELY( dcid_len > FD_SLOW_CID_SZ_MAX ) ) return 0UL;
+  if( FD_UNLIKELY( (pn_len - 1U) > 3U ) ) return 0UL;
+  if( FD_UNLIKELY( pktnum > FD_SLOW_PN_MAX ) ) return 0UL;
+  ulong need = 1UL + dcid_len + (ulong)pn_len;
+  if( FD_UNLIKELY( out_max < need ) ) return 0UL;
+
+  out[ 0 ] = (uchar)( 0x40U
+                    | ( spin      ? 0x20U : 0U )
+                    | ( key_phase ? 0x04U : 0U )
+                    | ( (pn_len - 1U) & 3U ) );
+  if( dcid_len ) fd_memcpy( out + 1UL, dcid, dcid_len );
+  fd_slow_pn_write( out + 1UL + dcid_len, pktnum, pn_len );
+  return need;
+}
+
+/* fd_slow_enc_padding encodes pad_sz PADDING bytes into out.  Returns
+   bytes written, or 0 on insufficient space. */
 
 static inline ulong
 fd_slow_enc_padding( uchar * out,
@@ -19,9 +81,8 @@ fd_slow_enc_padding( uchar * out,
   return pad_sz;
 }
 
-/* fd_slow_enc_ack encodes an ACK frame from range_cnt >= 1 strictly
-   descending, non-adjacent [lo, hi] ranges into out[0..out_max).
-   Returns bytes written, or 0 on error. */
+/* fd_slow_enc_ack encodes an ACK frame from strictly descending,
+   non-adjacent ranges into out.  Returns bytes written, or 0 on error. */
 
 static inline ulong
 fd_slow_enc_ack( uchar *                     out,
@@ -65,8 +126,8 @@ fd_slow_enc_ack( uchar *                     out,
   return off;
 }
 
-/* fd_slow_enc_reset_stream encodes a RESET_STREAM frame into
-   out[0..out_max).  Returns bytes written, or 0 on error. */
+/* fd_slow_enc_reset_stream encodes a RESET_STREAM frame into out.
+   Returns bytes written, or 0 on error. */
 
 static inline ulong
 fd_slow_enc_reset_stream( uchar * out,
@@ -89,8 +150,8 @@ fd_slow_enc_reset_stream( uchar * out,
   return off;
 }
 
-/* fd_slow_enc_stop_sending encodes a STOP_SENDING frame into
-   out[0..out_max).  Returns bytes written, or 0 on error. */
+/* fd_slow_enc_stop_sending encodes a STOP_SENDING frame into out.
+   Returns bytes written, or 0 on error. */
 
 static inline ulong
 fd_slow_enc_stop_sending( uchar * out,
@@ -110,8 +171,8 @@ fd_slow_enc_stop_sending( uchar * out,
   return off;
 }
 
-/* fd_slow_enc_max_data encodes a MAX_DATA frame into out[0..out_max).
-   Returns bytes written, or 0 on error. */
+/* fd_slow_enc_max_data encodes a MAX_DATA frame into out.  Returns
+   bytes written, or 0 on error. */
 
 static inline ulong
 fd_slow_enc_max_data( uchar * out,
@@ -123,8 +184,8 @@ fd_slow_enc_max_data( uchar * out,
   return n ? (1UL + n) : 0UL;
 }
 
-/* fd_slow_enc_max_stream_data encodes a MAX_STREAM_DATA frame into
-   out[0..out_max).  Returns bytes written, or 0 on error. */
+/* fd_slow_enc_max_stream_data encodes a MAX_STREAM_DATA frame into out.
+   Returns bytes written, or 0 on error. */
 
 static inline ulong
 fd_slow_enc_max_stream_data( uchar * out,
@@ -144,9 +205,8 @@ fd_slow_enc_max_stream_data( uchar * out,
   return off;
 }
 
-/* fd_slow_enc_max_streams encodes a MAX_STREAMS frame (uni when is_uni
-   is non-zero, else bidi) into out[0..out_max).  Returns bytes written,
-   or 0 on error. */
+/* fd_slow_enc_max_streams encodes a unidirectional or bidirectional
+   MAX_STREAMS frame into out.  Returns bytes written, or 0 on error. */
 
 static inline ulong
 fd_slow_enc_max_streams( uchar * out,
@@ -159,8 +219,8 @@ fd_slow_enc_max_streams( uchar * out,
   return n ? (1UL + n) : 0UL;
 }
 
-/* fd_slow_enc_new_cid encodes a NEW_CONNECTION_ID frame into
-   out[0..out_max).  Returns bytes written, or 0 on error. */
+/* fd_slow_enc_new_cid encodes a NEW_CONNECTION_ID frame into out.
+   Returns bytes written, or 0 on error. */
 
 static inline ulong
 fd_slow_enc_new_cid( uchar *       out,
@@ -190,8 +250,8 @@ fd_slow_enc_new_cid( uchar *       out,
   return off + 16UL;
 }
 
-/* fd_slow_enc_path_challenge encodes a PATH_CHALLENGE frame into
-   out[0..out_max).  Returns bytes written, or 0 on error. */
+/* fd_slow_enc_path_challenge encodes a PATH_CHALLENGE frame into out.
+   Returns bytes written, or 0 on error. */
 
 static inline ulong
 fd_slow_enc_path_challenge( uchar *     out,
