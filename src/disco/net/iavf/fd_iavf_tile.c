@@ -18,9 +18,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
-#include <linux/rtnetlink.h>
 
-#include "../../../util/pod/fd_pod_format.h"
 #define FD_SOCKADDR_IN_SZ sizeof(struct sockaddr_in)
 #include "generated/fd_iavf_tile_seccomp.h"
 
@@ -498,27 +496,7 @@ after_frag( fd_iavf_tile_t *    ctx,
             fd_stem_context_t * stem ) {
   (void)seq; (void)sig; (void)tsorig; (void)tspub;
 
-  if( FD_UNLIKELY( ctx->net.in_kind[ in_idx ]==FD_NET_IN_KIND_IPROUTE ) ) {
-    fd_iproute_msg_t const * msg = &ctx->net.iproute_msg;
-    if( msg->op==FD_IPROUTE_OP_FLUSH ) {
-      fd_fib4_clear( ctx->net.router.fib_local );
-      fd_fib4_clear( ctx->net.router.fib_main );
-      return;
-    }
-
-    fd_fib4_t * fib;
-    if( msg->table_id==RT_TABLE_LOCAL )     fib = ctx->net.router.fib_local;
-    else if( msg->table_id==RT_TABLE_MAIN ) fib = ctx->net.router.fib_main;
-    else return;
-
-    if( msg->op==FD_IPROUTE_OP_UPSERT && FD_UNLIKELY( !fd_fib4_insert( fib, msg->dst_addr, msg->prefix, msg->prio, &msg->hop ) ) ) {
-      FD_LOG_WARNING(( "route update dropped: route table full (increase [tiles.netlink].max_routes or [tiles.netlink].max_peer_routes)" ));
-      fd_stem_publish( stem, ctx->net.router.netlnk_out_idx, FD_NETLINK_ROUTE4_SYNC_SIG, 0UL, 0UL, 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
-    } else if( msg->op==FD_IPROUTE_OP_DELETE ) {
-      fd_fib4_remove( fib, msg->dst_addr, msg->prefix, msg->prio );
-    }
-    return;
-  }
+  if( FD_UNLIKELY( fd_net_iproute_msg_apply( &ctx->net, in_idx, stem ) ) ) return;
 
   ulong               chunk    = fd_iavf_tile_tx_chunk( ctx, ctx->vfs[ ctx->tx_vf_idx ].tx_queue.prod );
   uchar *             frame    = fd_chunk_to_laddr( ctx->net.pkt_buf_wksp_base, chunk );
@@ -1033,33 +1011,11 @@ unprivileged_init( fd_topo_t const *      topo,
     ctx->net.in_dcache_ctx[ i ].wmark     = fd_dcache_compact_wmark(  ctx->net.in_dcache_ctx[ i ].wksp_base, link->dcache, link->mtu );
   }
 
-  /* Join fib4 tables */
-  FD_TEST( NULL!=fd_fib4_join( ctx->net.router.fib_local, fd_fib4_new( fib_local_mem, tile->iavf.route_max, tile->iavf.route_peer_max, tile->iavf.route_peer_seed ) ) );
-  FD_TEST( NULL!=fd_fib4_join( ctx->net.router.fib_main,  fd_fib4_new( fib_main_mem,  tile->iavf.route_max, tile->iavf.route_peer_max, tile->iavf.route_peer_seed ) ) );
-
-  /* Join shared netdev table */
-  FD_TEST( NULL!=fd_netdev_tbl_join( &ctx->net.router.netdev_shared, fd_topo_obj_laddr( topo, tile->iavf.netdev_tbl_obj_id ) )                                    );
-
-  /* Create and join local netdev table */
-  FD_TEST( NULL!=fd_netdev_tbl_new( netdev_tbl_local, NETDEV_MAX, BOND_MASTER_MAX )                                                                               );
-  FD_TEST( NULL!=fd_netdev_tbl_join( &ctx->net.router.netdev_tbl, netdev_tbl_local )                                                                              );
-
-  /* Copy a consistent interface table for routing */
-  ctx->netdev_seq = fd_netdev_tbl_copy( &ctx->net.router.netdev_tbl, &ctx->net.router.netdev_shared );
-  fd_net_gre_tunnels_refresh( &ctx->net, &ctx->net.router.netdev_tbl );
+  fd_net_router_init_fib4( &ctx->net.router, fib_local_mem, fib_main_mem, tile->iavf.route_max, tile->iavf.route_peer_max, tile->iavf.route_peer_seed );
+  ctx->netdev_seq = fd_net_tile_init_netdev( &ctx->net, fd_topo_obj_laddr( topo, tile->iavf.netdev_tbl_obj_id ), netdev_tbl_local );
   ctx->net.bind_address = tile->iavf.net.bind_address;
 
-  /* Join shared neighbor table */
-  ulong neigh4_obj_id = tile->iavf.neigh4_obj_id;
-  ulong ele_max       = fd_pod_queryf_ulong( topo->props, ULONG_MAX, "obj.%lu.ele_max",   neigh4_obj_id );
-  ulong probe_max     = fd_pod_queryf_ulong( topo->props, ULONG_MAX, "obj.%lu.probe_max", neigh4_obj_id );
-  ulong seed          = fd_pod_queryf_ulong( topo->props, ULONG_MAX, "obj.%lu.seed",      neigh4_obj_id );
-  if( FD_UNLIKELY( (ele_max==ULONG_MAX) | (probe_max==ULONG_MAX) | (seed==ULONG_MAX) ) ) {
-    FD_LOG_ERR(( "neigh4 hmap properties not set" ));
-  }
-  if( FD_UNLIKELY( NULL==fd_neigh4_hmap_join( ctx->net.router.neigh4, fd_topo_obj_laddr( topo, neigh4_obj_id ), ele_max, probe_max, seed ) ) ) {
-    FD_LOG_ERR(( "fd_neigh4_hmap_join failed" ));
-  }
+  fd_net_router_join_neigh4( &ctx->net.router, topo, tile->iavf.neigh4_obj_id );
 
   /* Netlink requests for missing neighbors */
   ctx->net.router.netlnk_out_idx = fd_topo_find_tile_out_link( topo, tile, "net_netlnk", tile->kind_id );

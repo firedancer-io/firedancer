@@ -940,7 +940,7 @@ main( int     argc,
   ctx->free_tx.queue  = FD_SCRATCH_ALLOC_APPEND( l, alignof(ulong), topo_tile->xdp.free_ring_depth * sizeof(ulong) );
   ctx->free_tx.depth  = topo_tile->xdp.free_ring_depth;
   void * netdev_tbl_local = FD_SCRATCH_ALLOC_APPEND( l, fd_netdev_tbl_align(), fd_netdev_tbl_footprint( NETDEV_MAX, BOND_MASTER_MAX ) );
-  init_device_table( ctx, netdev_tbl_mem, netdev_tbl_local );
+  ctx->netdev_seq = fd_net_tile_init_netdev( &ctx->net, netdev_tbl_mem, netdev_tbl_local );
   for( ulong i=0UL; i<2UL; i++ ) (void)FD_SCRATCH_ALLOC_APPEND( l, fd_fib4_align(), fd_fib4_footprint( 16UL, 16UL ) );
 
   FD_TEST( fd_topo_obj_laddr( topo, topo_tile->net.umem_dcache_obj_id )==umem_dcache_mem );

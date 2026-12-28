@@ -7,6 +7,7 @@
 
 #include <net/if.h>
 #include <linux/if_arp.h>
+#include <linux/rtnetlink.h>
 
 #include "../metrics/fd_metrics.h"
 #include "../netlink/fd_netlink_tile.h"
@@ -21,6 +22,7 @@
 #include "../../util/net/fd_gre.h"
 #include "../../util/net/fd_ip4.h"
 #include "../../util/net/fd_udp.h"
+#include "../../util/pod/fd_pod_format.h"
 #include "fd_net_sock.h"
 
 #define FD_NET_IN_KIND_TX      (0U)
@@ -349,6 +351,45 @@ fd_net_gre_tunnels_refresh( fd_net_tile_t *              ctx,
   }
 }
 
+static inline void
+fd_net_router_init_fib4( fd_net_router_t * router,
+                         void *            fib_local_mem,
+                         void *            fib_main_mem,
+                         ulong             route_max,
+                         ulong             route_peer_max,
+                         ulong             route_peer_seed ) {
+  FD_TEST( fd_fib4_join( router->fib_local, fd_fib4_new( fib_local_mem, route_max, route_peer_max, route_peer_seed ) ) );
+  FD_TEST( fd_fib4_join( router->fib_main,  fd_fib4_new( fib_main_mem,  route_max, route_peer_max, route_peer_seed ) ) );
+}
+
+static inline void
+fd_net_router_join_neigh4( fd_net_router_t * router,
+                           fd_topo_t const * topo,
+                           ulong             obj_id ) {
+  ulong ele_max   = fd_pod_queryf_ulong( topo->props, ULONG_MAX, "obj.%lu.ele_max",   obj_id );
+  ulong probe_max = fd_pod_queryf_ulong( topo->props, ULONG_MAX, "obj.%lu.probe_max", obj_id );
+  ulong seed      = fd_pod_queryf_ulong( topo->props, ULONG_MAX, "obj.%lu.seed",      obj_id );
+  if( FD_UNLIKELY( (ele_max==ULONG_MAX) | (probe_max==ULONG_MAX) | (seed==ULONG_MAX) ) ) {
+    FD_LOG_ERR(( "neigh4 hmap properties not set" ));
+  }
+  if( FD_UNLIKELY( !fd_neigh4_hmap_join( router->neigh4, fd_topo_obj_laddr( topo, obj_id ), ele_max, probe_max, seed ) ) ) {
+    FD_LOG_ERR(( "fd_neigh4_hmap_join failed" ));
+  }
+}
+
+static inline ulong
+fd_net_tile_init_netdev( fd_net_tile_t * net,
+                         void *          netdev_tbl_shm,
+                         void *          netdev_tbl_local ) {
+  fd_net_router_t * router = &net->router;
+  FD_TEST( fd_netdev_tbl_join( &router->netdev_shared, netdev_tbl_shm ) );
+  FD_TEST( fd_netdev_tbl_new( netdev_tbl_local, NETDEV_MAX, BOND_MASTER_MAX ) );
+  FD_TEST( fd_netdev_tbl_join( &router->netdev_tbl, netdev_tbl_local ) );
+  ulong seq = fd_netdev_tbl_copy( &router->netdev_tbl, &router->netdev_shared );
+  fd_net_gre_tunnels_refresh( net, &router->netdev_tbl );
+  return seq;
+}
+
 /* fd_net_tx_route_result_increment counts a transmit job this tile
    accepted after route resolution.  Packets that failed userland routing
    take the slow path through the kernel, all others take the fast path
@@ -395,6 +436,36 @@ fd_net_iproute_msg_stage( fd_net_tile_t * ctx,
     FD_LOG_ERR(( "invalid iproute message size %lu", frame_sz ));
   }
   fd_memcpy( &ctx->iproute_msg, fd_chunk_to_laddr_const( ctx->in_dcache_ctx[ in_idx ].wksp_base, chunk ), sizeof(fd_iproute_msg_t) );
+  return 1;
+}
+
+/* fd_net_iproute_msg_apply returns 1 for route messages.  Pass opt_stem
+   on tiles that request a route dump after a failed insert. */
+static inline int
+fd_net_iproute_msg_apply( fd_net_tile_t *     ctx,
+                          ulong               in_idx,
+                          fd_stem_context_t * opt_stem ) {
+  if( ctx->in_kind[ in_idx ]!=FD_NET_IN_KIND_IPROUTE ) return 0;
+
+  fd_net_router_t *        router = &ctx->router;
+  fd_iproute_msg_t const * msg    = &ctx->iproute_msg;
+  if( msg->op==FD_IPROUTE_OP_FLUSH ) {
+    fd_fib4_clear( router->fib_local );
+    fd_fib4_clear( router->fib_main );
+    return 1;
+  }
+
+  fd_fib4_t * fib;
+  if(      msg->table_id==RT_TABLE_LOCAL ) fib = router->fib_local;
+  else if( msg->table_id==RT_TABLE_MAIN  ) fib = router->fib_main;
+  else return 1;
+
+  if( msg->op==FD_IPROUTE_OP_UPSERT && FD_UNLIKELY( !fd_fib4_insert( fib, msg->dst_addr, msg->prefix, msg->prio, &msg->hop ) ) ) {
+    FD_LOG_WARNING(( "route update dropped: route table full (increase [tiles.netlink].max_routes or [tiles.netlink].max_peer_routes)" ));
+    if( opt_stem ) fd_stem_publish( opt_stem, router->netlnk_out_idx, FD_NETLINK_ROUTE4_SYNC_SIG, 0UL, 0UL, 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
+  } else if( msg->op==FD_IPROUTE_OP_DELETE ) {
+    fd_fib4_remove( fib, msg->dst_addr, msg->prefix, msg->prio );
+  }
   return 1;
 }
 
