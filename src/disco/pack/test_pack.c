@@ -2084,6 +2084,9 @@ test_pre_rotation_bundles( void ) {
   FD_TEST( fd_pack_schedule_next_microblock( pack, FD_PACK_TEST_MAX_COST_PER_BLOCK, 0UL, FD_PACK_SCHEDULE_BUNDLE, outcome.results )==2UL );
   FD_TEST( result_id( outcome.results+0 )==41UL );
   FD_TEST( result_id( outcome.results+1 )==42UL );
+  ulong sched_results[ FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_CNT ];
+  fd_pack_get_sched_metrics( pack, sched_results );
+  FD_TEST( sched_results[ FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_TAKEN_IDX ]==2UL );
   fd_pack_microblock_complete( pack, 0UL );
   FD_TEST( pre_rotation_bundle_cnt( pack )==1UL );
   FD_TEST( schedule_bundle_id( pack )==40UL );

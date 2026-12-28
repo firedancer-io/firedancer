@@ -2907,6 +2907,7 @@ fd_pack_try_schedule_bundle( fd_pack_t  * pack,
   /* This bundle passed validation, so now we'll take it! */
   pack->outstanding_microblock_mask |= bank_tile_mask;
   FD_MCNT_INC( PACK, PRE_ROTATION_BUNDLE_SCHEDULED, (ulong)is_pre_rotation );
+  pack->sched_results[ FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_TAKEN_IDX ] += txn_cnt;
 
   treap_rev_iter_t   _end  = _cur;
   treap_rev_iter_t   _next;
