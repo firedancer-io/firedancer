@@ -84,7 +84,8 @@ typedef struct fd_pack_builtin_prog_cost fd_pack_builtin_prog_cost_t;
    and 9.4 CUs/byte, respectively, so in general, writable signers are
    more efficient and we want to add as many as we can, up to the
    limit of 12 signatures.  Note that only 96 accounts fit in the
-   payload, fewer than the transaction account lock limit of 128.
+   remaining space after the instruction data, the signatures and the
+   config bits - fewer than the transaction account lock limit of 128.
 
    Finally, with any bytes that remain, we can add them to one of the
    instruction datas for 0.25 CUs/byte.
