@@ -4,9 +4,7 @@
 #include "../../../../disco/metrics/fd_metrics.h"
 #include "../../../../disco/fd_clock_tile.h"
 #include "../../../../disco/topo/fd_topo.h"
-#include "../../../../waltz/quic/fd_quic.h"
-#include "../../../../waltz/quic/tests/fd_quic_test_helpers.h"
-#include "../../../../waltz/tls/test_tls_helper.h"
+#include "../fd_slow_cli.h"
 
 #include <errno.h>
 #include <sys/types.h>
@@ -26,13 +24,6 @@
 /* longest time a transaction waits for its QUIC packet to fill */
 #define QUIC_COALESCE_NS (100000L)
 
-static int
-quic_tx_aio_send( void *                    _ctx,
-                  fd_aio_pkt_info_t const * batch,
-                  ulong                     batch_cnt,
-                  ulong *                   opt_batch_idx,
-                  int                       flush );
-
 typedef struct {
   ulong round_robin_cnt;
   ulong round_robin_id;
@@ -43,19 +34,17 @@ typedef struct {
   int           conn_fd[ 128UL ];
   struct pollfd poll_fd[ 128UL ];
 
-  fd_tls_test_sign_ctx_t test_signer[1];
   int              no_quic;
-  fd_quic_t *      quic;
   uint             quic_ip;
   ushort           quic_port;
-  fd_quic_conn_t * quic_conn;
-  ulong            stream_id;   /* stream of the next transaction */
+  fd_slow_cli_t    cli[1];
+  int              hs_complete; /* logged handshake completion? */
   long             flush_ts;    /* seal the packet being filled at this time */
-  uchar            stream_pkt[ 2048 ]; /* packet being filled with transactions */
-  ulong            stream_used;
+  uchar            stream_buf[ FD_SLOW_UDP_PAYLOAD_MAX ]; /* STREAM frames of the packet being filled */
+  ulong            stream_buf_used;
+  ulong            stream_data_sz; /* transaction bytes in stream_buf */
   ulong            dropped_cnt;
   uint             service_ratio_idx;
-  fd_aio_t         tx_aio;
 
   long            now;  /* current time in ns */
   fd_clock_tile_t clock[1];
@@ -65,7 +54,7 @@ typedef struct {
   struct mmsghdr tx_msgs[IO_VEC_CNT];
   struct iovec   rx_iovecs[IO_VEC_CNT];
   struct iovec   tx_iovecs[IO_VEC_CNT];
-  uchar          rx_bufs[IO_VEC_CNT][2048];
+  uchar          rx_bufs[IO_VEC_CNT][ 2048UL + FD_SLOW_BUF_PAD ];
   uchar          tx_bufs[IO_VEC_CNT][2048];
 
   ulong tx_idx;
@@ -74,17 +63,17 @@ typedef struct {
 } fd_benchs_ctx_t;
 
 static void
+quic_tx_service( fd_benchs_ctx_t * ctx,
+                 long              now );
+
+static void
 service_quic( fd_benchs_ctx_t * ctx,
               long              now ) {
 
   if( !ctx->no_quic ) {
-    /* Publishes to mcache via callbacks */
-
     /* receive from socket, and pass to quic */
     int poll_rc = poll( ctx->poll_fd, ctx->conn_cnt, 0 );
-    if( FD_LIKELY( poll_rc == 0 ) ) {
-      return;
-    } if( FD_UNLIKELY( poll_rc == -1 ) ) {
+    if( FD_UNLIKELY( poll_rc == -1 ) ) {
       if( FD_UNLIKELY( errno == EINTR ) ) return; /* will try later */
       FD_LOG_ERR(( "Error occurred during poll: %d %s", errno,
             strerror( errno ) ));
@@ -101,34 +90,7 @@ service_quic( fd_benchs_ctx_t * ctx,
         }
         /* pass buffers to QUIC */
         for( ulong k = 0; k < (ulong)retval; k++ ) {
-          uchar * buf = ctx->rx_bufs[k];
-
-          /* set some required values */
-          uint payload_len = ctx->rx_msgs[k].msg_len;
-          uint udp_len     = payload_len + 8;
-          uint ip_len      = udp_len + 20;
-
-          /* set ver and len */
-          buf[0] = 0x45;
-
-          /* set protocol */
-          buf[9] = 17;
-
-          /* set udp length */
-          buf[20 + 4] = (uchar)( udp_len >> 8 );
-          buf[20 + 5] = (uchar)( udp_len      );
-
-          /* set ip length */
-          buf[2] = (uchar)( ip_len >> 8 );
-          buf[3] = (uchar)( ip_len      );
-
-          /* set src ip addr */
-          buf[12] = (uchar)( ctx->quic_ip       );
-          buf[13] = (uchar)( ctx->quic_ip >>  8 );
-          buf[14] = (uchar)( ctx->quic_ip >> 16 );
-          buf[15] = (uchar)( ctx->quic_ip >> 24 );
-
-          fd_quic_process_packet( ctx->quic, buf, ip_len, now );
+          fd_slow_cli_rx( ctx->cli, ctx->rx_bufs[k], ctx->rx_msgs[k].msg_len, now );
         }
       } else if( FD_UNLIKELY( revents & POLLERR ) ) {
         int error = 0;
@@ -141,70 +103,21 @@ service_quic( fd_benchs_ctx_t * ctx,
         }
       }
     }
-  }
-}
 
-/* quic_conn_new is invoked by the QUIC engine whenever a new connection
-   is being established. */
-static void
-quic_conn_new( fd_quic_conn_t * conn,
-               void *           _ctx ) {
-  (void)conn;
-  (void)_ctx;
-}
-
-
-static void
-handshake_complete( fd_quic_conn_t * conn,
-                    void *           _ctx ) {
-  (void)conn;
-  (void)_ctx;
-  FD_LOG_NOTICE(( "client handshake complete" ));
-}
-
-static void
-conn_final( fd_quic_conn_t * conn,
-            void *           _ctx ) {
-  (void)conn;
-
-  fd_benchs_ctx_t * ctx = (fd_benchs_ctx_t *)_ctx;
-
-  if( ctx ) {
-    ctx->quic_conn = NULL;
+    quic_tx_service( ctx, now );
   }
 }
 
 FD_FN_CONST static inline ulong
 scratch_align( void ) {
-  return fd_ulong_max( fd_quic_align(), alignof( fd_benchs_ctx_t ) );
-}
-
-static void
-populate_quic_limits( fd_quic_limits_t * limits ) {
-  limits->conn_cnt = 2;
-  limits->handshake_cnt = limits->conn_cnt;
-  limits->conn_id_cnt = 16;
-  limits->inflight_frame_cnt = 1UL<<14;
-}
-
-static void
-populate_quic_config( fd_quic_config_t * config ) {
-  config->role = FD_QUIC_ROLE_CLIENT;
-  config->retry = 0;
-  config->initial_rx_max_stream_data = 0; /* we don't expect the server to initiate streams */
-  config->net.dscp = 0;
+  return alignof( fd_benchs_ctx_t );
 }
 
 static inline ulong
 scratch_footprint( fd_topo_tile_t const * tile ) {
+  (void)tile;
   ulong l = FD_LAYOUT_INIT;
   l = FD_LAYOUT_APPEND( l, alignof( fd_benchs_ctx_t ), sizeof( fd_benchs_ctx_t ) );
-  if( !tile->benchs.no_quic ) {
-    fd_quic_limits_t quic_limits = {0};
-    populate_quic_limits( &quic_limits );
-    ulong quic_fp = fd_quic_footprint( &quic_limits );
-    l = FD_LAYOUT_APPEND( l, fd_quic_align(), quic_fp );
-  }
   return FD_LAYOUT_FINI( l, scratch_align() );
 }
 
@@ -246,15 +159,79 @@ quic_tx_push( fd_benchs_ctx_t * ctx,
   ctx->tx_idx = tx_idx+1UL;
 }
 
-/* quic_tx_push_sealed queues the sealed packet in stream_pkt for
+/* quic_tx_buf returns the buffer that the next quic_tx_push sends.  Its
+   size is at least FD_SLOW_UDP_PAYLOAD_MAX. */
+
+static uchar *
+quic_tx_buf( fd_benchs_ctx_t * ctx ) {
+  if( FD_UNLIKELY( ctx->tx_idx==IO_VEC_CNT ) ) quic_tx_send( ctx );
+  return ctx->tx_bufs[ ctx->tx_idx ];
+}
+
+/* stream_buf_reset discards the packet being filled. */
+
+static void
+stream_buf_reset( fd_benchs_ctx_t * ctx ) {
+  ctx->stream_buf_used = 0UL;
+  ctx->stream_data_sz  = 0UL;
+  ctx->flush_ts        = LONG_MAX;
+}
+
+/* stream_buf_append adds a fragment of the next transaction to the
+   packet being filled.  Returns 1 on success, or 0 if out of space. */
+
+static int
+stream_buf_append( fd_benchs_ctx_t * ctx,
+                   uchar const *     txn,
+                   ulong             off,
+                   ulong             sz,
+                   int               fin ) {
+  ulong stream_id = ctx->cli->conn->tx_next_uni_stream_id;
+  ulong free_sz   = fd_ulong_sat_sub( fd_slow_cli_frame_max( ctx->cli ), ctx->stream_buf_used );
+  ulong frame_sz  = fd_slow_enc_stream( ctx->stream_buf + ctx->stream_buf_used, free_sz,
+                                        stream_id, off, txn + off, sz, fin, 1 );
+  if( FD_UNLIKELY( !frame_sz ) ) return 0;
+
+  ctx->stream_buf_used += frame_sz;
+  ctx->stream_data_sz  += sz;
+  if( ctx->flush_ts==LONG_MAX ) ctx->flush_ts = ctx->now + QUIC_COALESCE_NS;
+  return 1;
+}
+
+/* stream_buf_seal encrypts the packet being filled and queues it for
    sending. */
 
 static void
-quic_tx_push_sealed( fd_benchs_ctx_t * ctx,
-                     ulong             pkt_sz ) {
-  if( FD_UNLIKELY( ctx->tx_idx==IO_VEC_CNT ) ) quic_tx_send( ctx );
-  fd_memcpy( ctx->tx_bufs[ ctx->tx_idx ], ctx->stream_pkt, pkt_sz );
-  quic_tx_push( ctx, pkt_sz );
+stream_buf_seal( fd_benchs_ctx_t * ctx ) {
+  if( FD_UNLIKELY( !ctx->stream_buf_used ) ) return;
+  ulong pkt_sz = fd_slow_cli_tx_stream( ctx->cli, ctx->stream_buf, ctx->stream_buf_used, ctx->stream_data_sz,
+                                        quic_tx_buf( ctx ), FD_SLOW_UDP_PAYLOAD_MAX, ctx->now );
+  if( FD_LIKELY( pkt_sz ) ) quic_tx_push( ctx, pkt_sz );
+  stream_buf_reset( ctx );
+}
+
+/* quic_tx_service services QUIC timers and sends all pending handshake
+   and control packets. */
+
+static void
+quic_tx_service( fd_benchs_ctx_t * ctx,
+                 long              now ) {
+  for(;;) {
+    ulong pkt_sz = fd_slow_cli_tx_next( ctx->cli, quic_tx_buf( ctx ), FD_SLOW_UDP_PAYLOAD_MAX, now );
+    if( !pkt_sz ) break;
+    quic_tx_push( ctx, pkt_sz );
+  }
+  quic_tx_send( ctx );
+
+  uint state = ctx->cli->conn->state;
+  if( FD_UNLIKELY( state==FD_SLOW_CONN_STATE_ACTIVE && !ctx->hs_complete ) ) {
+    ctx->hs_complete = 1;
+    FD_LOG_NOTICE(( "client handshake complete" ));
+  }
+  if( FD_UNLIKELY( state==FD_SLOW_CONN_STATE_INVALID ) ) {
+    ctx->hs_complete = 0;
+    stream_buf_reset( ctx );
+  }
 }
 
 /* quic_tx_flush seals the packet of coalesced transactions and sends
@@ -262,12 +239,8 @@ quic_tx_push_sealed( fd_benchs_ctx_t * ctx,
 
 static void
 quic_tx_flush( fd_benchs_ctx_t * ctx ) {
-  if( FD_LIKELY( ctx->quic_conn ) ) {
-    ulong pkt_sz = fd_quic_conn_tx_stream( ctx->quic_conn, ctx->stream_pkt, sizeof(ctx->stream_pkt), &ctx->stream_used, ULONG_MAX, NULL, 0UL, NULL );
-    if( FD_LIKELY( pkt_sz && pkt_sz!=ULONG_MAX ) ) quic_tx_push_sealed( ctx, pkt_sz );
-  }
+  stream_buf_seal( ctx );
   quic_tx_send( ctx );
-  ctx->flush_ts = LONG_MAX;
 }
 
 static inline int
@@ -304,61 +277,48 @@ during_frag( fd_benchs_ctx_t * ctx,
       ctx->service_ratio_idx = 0;
       quic_tx_send( ctx );
       service_quic( ctx, ctx->now );
-      fd_quic_service( ctx->quic, ctx->now );
     }
 
-    if( FD_UNLIKELY( !ctx->quic_conn ) ) {
+    fd_slow_conn_t * conn = ctx->cli->conn;
+    if( FD_UNLIKELY( conn->state==FD_SLOW_CONN_STATE_INVALID ) ) {
       ctx->dropped_cnt++;
 
-      /* try to connect */
-      uint   dest_ip   = ctx->quic_ip;
-      ushort dest_port = fd_ushort_bswap( ctx->quic_port );
-
-      ctx->quic_conn = fd_quic_connect( ctx->quic, dest_ip, dest_port, 0U, 12000, ctx->now );
-
-      /* failed? try later */
-      if( FD_UNLIKELY( !ctx->quic_conn ) ) {
-        service_quic( ctx, ctx->now );
-        fd_quic_service( ctx->quic, ctx->now );
-        return;
+      /* try to connect, or try later if that fails */
+      if( FD_LIKELY( !fd_slow_cli_connect( ctx->cli, ctx->quic_ip, ctx->quic_port, ctx->now ) ) ) {
+        FD_LOG_NOTICE(( "connection created on port %hu", ctx->quic_port ));
       }
-
-      FD_LOG_NOTICE(( "connection created on port %d", (int)dest_port ));
-      ctx->stream_id   = FD_QUIC_STREAM_TYPE_UNI_CLIENT;
-      ctx->stream_used = 0UL;
-
-      /* set the context to point to the location
-         of the quic_conn pointer
-         this allows the notification to NULL the value when
-         a connection dies */
-      fd_quic_conn_set_context( ctx->quic_conn, ctx );
-
       service_quic( ctx, ctx->now );
-      fd_quic_service( ctx->quic, ctx->now );
-
-      /* conn may be invalidated by fd_quic_service */
-
       return;
     }
 
-    if( FD_UNLIKELY( sz>FD_QUIC_STREAM_TX_MAX ) ) FD_LOG_ERR(( "transaction too large for one QUIC packet (%lu bytes, max %lu)", sz, FD_QUIC_STREAM_TX_MAX ));
-    uchar const * txn = fd_chunk_to_laddr( ctx->mem, chunk );
-    ulong pkt_sz = fd_quic_conn_tx_stream( ctx->quic_conn, ctx->stream_pkt, sizeof(ctx->stream_pkt), &ctx->stream_used, ctx->stream_id, txn, sz, NULL );
-    if( pkt_sz && pkt_sz!=ULONG_MAX ) {
-      quic_tx_push_sealed( ctx, pkt_sz );
-      ctx->flush_ts = LONG_MAX;
-      pkt_sz = fd_quic_conn_tx_stream( ctx->quic_conn, ctx->stream_pkt, sizeof(ctx->stream_pkt), &ctx->stream_used, ctx->stream_id, txn, sz, NULL );
-    }
-    if( FD_LIKELY( !pkt_sz ) ) {
-      if( ctx->flush_ts==LONG_MAX ) ctx->flush_ts = ctx->now + QUIC_COALESCE_NS;
-      ctx->stream_id += 4UL;
-      ctx->packet_cnt++;
-    } else {
+    /* drop if the peer has not granted enough stream credit */
+    ulong data_sz = conn->tx_data_sent + ctx->stream_data_sz + sz;
+    if( FD_UNLIKELY( conn->state!=FD_SLOW_CONN_STATE_ACTIVE ||
+                     (conn->tx_next_uni_stream_id>>2)>=conn->tx_max_streams_uni ||
+                     sz>conn->tx_init_max_stream_data_uni ||
+                     data_sz>conn->tx_max_data ) ) {
       ctx->dropped_cnt++;
       quic_tx_flush( ctx );
       service_quic( ctx, ctx->now );
-      fd_quic_service( ctx->quic, ctx->now );
+      return;
     }
+
+    uchar const * txn = fd_chunk_to_laddr( ctx->mem, chunk );
+    if( !stream_buf_append( ctx, txn, 0UL, sz, 1 ) ) {
+      stream_buf_seal( ctx );
+
+      /* split the transaction if it is too large for one packet */
+      ulong frag_max = fd_slow_cli_frame_max( ctx->cli ) - FD_SLOW_CLI_STREAM_HDR_MAX;
+      ulong off      = 0UL;
+      while( FD_UNLIKELY( sz-off>frag_max ) ) {
+        stream_buf_append( ctx, txn, off, frag_max, 0 );
+        stream_buf_seal( ctx );
+        off += frag_max;
+      }
+      stream_buf_append( ctx, txn, off, sz-off, 1 );
+    }
+    conn->tx_next_uni_stream_id += 4UL;
+    ctx->packet_cnt++;
   }
 }
 
@@ -450,49 +410,17 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->mem = topo->workspaces[ topo->objs[ topo->links[ tile->in_link_id[ 0UL ] ].dcache_obj_id ].wksp_id ].wksp;
 
   if( !ctx->no_quic ) {
-    fd_quic_limits_t quic_limits = {0};
-    populate_quic_limits( &quic_limits );
+    if( FD_UNLIKELY( !fd_slow_cli_init( ctx->cli, "solana-tpu" ) ) ) {
+      FD_LOG_ERR(( "fd_slow_cli_init failed" ));
+    }
+    ctx->tx_idx = 0UL;
+    stream_buf_reset( ctx );
 
-    ulong quic_fp = fd_quic_footprint( &quic_limits );
-    if( FD_UNLIKELY( !quic_fp ) ) FD_LOG_ERR(( "invalid QUIC parameters" ));
-    void * quic_mem = FD_SCRATCH_ALLOC_APPEND( l, fd_quic_align(), quic_fp );
-    fd_quic_t * quic = fd_quic_join( fd_quic_new( quic_mem, &quic_limits ) );
-
-    populate_quic_config( &quic->config );
-
-    /* FIXME this always results in the same private key */
-    fd_rng_t _rng[1];
-    fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 4242424242, 0UL ) );
-    fd_tls_test_sign_ctx( ctx->test_signer, rng );
-    fd_quic_config_test_signer( quic, ctx->test_signer );
-
-    ctx->quic      = quic;
-    ctx->tx_idx    = 0UL;
-    ctx->flush_ts  = LONG_MAX;
-
-    fd_aio_t * quic_tx_aio = fd_aio_join( fd_aio_new( &ctx->tx_aio, ctx, quic_tx_aio_send ) );
-    if( FD_UNLIKELY( !quic_tx_aio ) ) FD_LOG_ERR(( "fd_aio_join failed" ));
-
-    ulong quic_idle_timeout_millis = 10000;  /* idle timeout in milliseconds */
-    quic->config.role                       = FD_QUIC_ROLE_CLIENT;
-    quic->config.idle_timeout               = (long)( quic_idle_timeout_millis * 1000000L );
-    quic->config.initial_rx_max_stream_data = 0;
-    quic->config.retry                      = 0; /* unused on clients */
-
-    quic->cb.conn_new         = quic_conn_new;
-    quic->cb.conn_hs_complete = handshake_complete;
-    quic->cb.conn_final       = conn_final;
-    quic->cb.quic_ctx         = ctx;
-
-    fd_quic_set_aio_net_tx( quic, quic_tx_aio );
-    if( FD_UNLIKELY( !fd_quic_init( quic ) ) ) FD_LOG_ERR(( "fd_quic_init failed" ));
-
-    ulong hdr_sz = 20 + 8;
     for( ulong i = 0; i < IO_VEC_CNT; i++ ) {
-      /* leave space for headers */
+      /* leave space for padding */
       ctx->rx_iovecs[i] = (struct iovec) {
-        .iov_base = ctx->rx_bufs[i]         + hdr_sz,
-        .iov_len  = sizeof(ctx->rx_bufs[i]) - hdr_sz
+        .iov_base = ctx->rx_bufs[i],
+        .iov_len  = sizeof(ctx->rx_bufs[i]) - FD_SLOW_BUF_PAD
       };
       ctx->rx_msgs[i] = (struct mmsghdr) {
         .msg_hdr = {
@@ -512,37 +440,14 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->now = fd_clock_tile_now( clock );
 }
 
-static int
-quic_tx_aio_send( void *                    _ctx,
-                  fd_aio_pkt_info_t const * batch,
-                  ulong                     batch_cnt,
-                  ulong *                   opt_batch_idx,
-                  int                       flush ) {
-  fd_benchs_ctx_t * ctx = _ctx;
-
-  /* quic adds ip and udp headers which we don't need */
-  /* assume 20 + 8 for those */
-  ulong hdr_sz = 20+8;
-
-  for( ulong j = 0; j < batch_cnt; ++j ) {
-    if( FD_UNLIKELY( batch[j].buf_sz < hdr_sz ) ) continue;
-    if( FD_UNLIKELY( ctx->tx_idx == IO_VEC_CNT ) ) quic_tx_send( ctx );
-
-    /* copy, stripping the header */
-    fd_memcpy( ctx->tx_bufs[ ctx->tx_idx ], (uchar*)batch[j].buf + hdr_sz, batch[j].buf_sz - hdr_sz );
-    quic_tx_push( ctx, batch[j].buf_sz - hdr_sz );
-  }
-
-  if( FD_UNLIKELY( flush ) ) quic_tx_send( ctx );
-
-  if( FD_LIKELY( opt_batch_idx ) ) *opt_batch_idx = batch_cnt;
-
-  return 0;
-}
-
 static void
 during_housekeeping( fd_benchs_ctx_t * ctx ) {
-  if( !ctx->no_quic && fd_clock_tile_now( ctx->clock )>=ctx->flush_ts ) quic_tx_flush( ctx );
+  if( !ctx->no_quic ) {
+    long now = fd_clock_tile_now( ctx->clock );
+    ctx->now = now;
+    if( now >= ctx->flush_ts ) quic_tx_flush( ctx );
+    service_quic( ctx, now );
+  }
   if( FD_UNLIKELY( fd_clock_tile_recal_due( ctx->clock ) ) ) {
     fd_clock_tile_recal( ctx->clock );
   }
