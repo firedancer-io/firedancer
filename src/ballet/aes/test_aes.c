@@ -359,8 +359,8 @@ test_aes_128_gcm_bounds( fd_rng_t * rng ) {
 # if defined(__linux__)
 
   /* Execute AES-GCM ops just before unmapped memory to trap
-     out-of-bounds accesses.  ASan is uneffective here because memory
-     accesses occur from uninstrumented assembly blobs. */
+     out-of-bounds accesses (including SIMD over-reads/over-writes
+     at page boundaries). */
 
   ulong region_sz = (1UL<<30);
   uchar * ptr_p     = mmap( NULL, region_sz, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0 );
@@ -406,6 +406,38 @@ test_aes_128_gcm_bounds( fd_rng_t * rng ) {
     fd_aes_128_gcm_init( aes_gcm, key, iv );
     int rc = fd_aes_gcm_decrypt( aes_gcm, c, p, sz, p, sz, tag );
     FD_TEST( rc==FD_AES_GCM_DECRYPT_OK );
+  }
+  for( uchar const * p=ptr_p; p<ptr_p_end; p++ ) FD_TEST( *p==0 );
+
+  /* Also check AES-192 and AES-256 at key page-boundary sizes */
+  static ulong const extra_key_szs[] = { FD_AES_192_KEY_SZ, FD_AES_256_KEY_SZ };
+  static ulong const extra_szs[]     = {
+    0UL, 1UL, 15UL, 16UL, 17UL, 63UL, 64UL, 65UL,
+    127UL, 128UL, 129UL, 255UL, 256UL, 257UL,
+    511UL, 512UL, 513UL, 1024UL, 1536UL, FD_SHMEM_NORMAL_PAGE_SZ
+  };
+  uchar const key256[ FD_AES_256_KEY_SZ ] = {0};
+  for( ulong ki=0UL; ki<sizeof(extra_key_szs)/sizeof(extra_key_szs[0]); ki++ ) {
+    ulong ksz = extra_key_szs[ ki ];
+    for( ulong si=0UL; si<sizeof(extra_szs)/sizeof(extra_szs[0]); si++ ) {
+      ulong sz = extra_szs[ si ];
+      uchar * p = ptr_p_end - sz;
+      uchar * c = ptr_c_end - sz;
+      uchar tag[ 16 ];
+
+      for( ulong laddr=(ulong)aes_gcm; laddr<(ulong)state_end; laddr+=sizeof(ulong) ) {
+        FD_STORE( ulong, laddr, fd_rng_ulong( rng ) );
+      }
+      fd_aes_gcm_init( aes_gcm, key256, ksz, iv );
+      fd_aes_gcm_encrypt( aes_gcm, c, p, sz, p, sz, tag );
+
+      for( ulong laddr=(ulong)aes_gcm; laddr<(ulong)state_end; laddr+=sizeof(ulong) ) {
+        FD_STORE( ulong, laddr, fd_rng_ulong( rng ) );
+      }
+      fd_aes_gcm_init( aes_gcm, key256, ksz, iv );
+      int rc = fd_aes_gcm_decrypt( aes_gcm, c, p, sz, p, sz, tag );
+      FD_TEST( rc==FD_AES_GCM_DECRYPT_OK );
+    }
   }
   for( uchar const * p=ptr_p; p<ptr_p_end; p++ ) FD_TEST( *p==0 );
 
@@ -692,6 +724,446 @@ test_aes_128_gcm_unroll( void ) {
   }
 }
 
+/* Comprehensive AES-GCM cross-check & edge-case tests ****************/
+
+static void
+test_aes_gcm_fill_rng( fd_rng_t * rng,
+                       uchar *    buf,
+                       ulong      sz ) {
+  for( ulong i=0UL; i<sz; i++ ) buf[ i ] = fd_rng_uchar( rng );
+}
+
+static void
+test_aes_gcm_ref_crosscheck( fd_rng_t * rng ) {
+  static ulong const key_szs[] = {
+    FD_AES_128_KEY_SZ, FD_AES_192_KEY_SZ, FD_AES_256_KEY_SZ
+  };
+  static ulong const pt_szs[] = {
+    0UL, 1UL, 2UL, 3UL, 4UL, 7UL, 8UL, 9UL, 15UL, 16UL, 17UL,
+    31UL, 32UL, 33UL, 48UL, 63UL, 64UL, 65UL,
+    95UL, 96UL, 111UL, 112UL, 127UL, 128UL, 129UL,
+    143UL, 144UL, 191UL, 192UL, 255UL, 256UL, 257UL,
+    383UL, 384UL, 385UL, 511UL, 512UL, 513UL,
+    527UL, 528UL, 575UL, 576UL, 639UL, 640UL,
+    767UL, 768UL, 769UL, 1023UL, 1024UL, 1025UL,
+    1162UL, 1535UL, 1536UL, 1537UL, 2048UL, 2049UL,
+    4200UL /* crosses 8-bit counter carry 0xff -> 0x100 */
+  };
+  static ulong const aad_szs[] = {
+    0UL, 1UL, 2UL, 3UL, 7UL, 8UL, 15UL, 16UL, 17UL, 22UL,
+    31UL, 32UL, 33UL, 47UL, 48UL, 63UL, 64UL, 65UL,
+    79UL, 80UL, 95UL, 96UL, 127UL, 128UL, 129UL,
+    191UL, 192UL, 255UL, 256UL, 257UL, 300UL
+  };
+  static ulong const aad_sweep_pt_szs[] = { 0UL, 37UL, 145UL, 577UL };
+
+  enum { MAX_PT_SZ = 4200, MAX_AAD_SZ = 300, MAX_OFF = 16, CANARY_SZ = 8 };
+  static uchar key_buf   [ 32 + MAX_OFF ];
+  static uchar iv_buf    [ 12 + MAX_OFF ];
+  static uchar pt_buf    [ MAX_PT_SZ  + MAX_OFF ];
+  static uchar aad_buf   [ MAX_AAD_SZ + MAX_OFF ];
+  static uchar ct_buf    [ CANARY_SZ + MAX_PT_SZ + MAX_OFF + CANARY_SZ ];
+  static uchar dec_buf   [ CANARY_SZ + MAX_PT_SZ + MAX_OFF + CANARY_SZ ];
+  static uchar ref_ct    [ MAX_PT_SZ ];
+  static uchar tag_buf   [ 16 + MAX_OFF ];
+  static uchar ref_tag   [ 16 ];
+
+  ulong const canary_lo = 0x5a3c96e71248f0abUL;
+  ulong const canary_hi = 0xdb04fb2a65323a97UL;
+
+  fd_aes_gcm_t     gcm[1];
+  fd_aes_gcm_ref_t ref[1];
+
+  for( ulong ki=0UL; ki<sizeof(key_szs)/sizeof(key_szs[0]); ki++ ) {
+    ulong key_sz = key_szs[ ki ];
+
+    /* Part A: Sweep payload sizes across tail, AES-NI bulk, AVX10 bulk,
+       and counter byte-carry with misaligned buffers and varied AAD. */
+    for( ulong pi=0UL; pi<sizeof(pt_szs)/sizeof(pt_szs[0]); pi++ ) {
+      ulong sz     = pt_szs[ pi ];
+      ulong aad_sz = aad_szs[ (pi * 3UL + ki) % (sizeof(aad_szs)/sizeof(aad_szs[0])) ];
+      ulong off_k  = (pi + ki)      & 15UL;
+      ulong off_iv = (pi * 3UL)     & 15UL;
+      ulong off_p  = (pi * 5UL + 1) & 15UL;
+      ulong off_c  = (pi * 7UL + 3) & 15UL;
+      ulong off_a  = (pi * 11UL)    & 15UL;
+      ulong off_t  = (pi * 13UL)    & 15UL;
+
+      uchar * key = key_buf + off_k;
+      uchar * iv  = iv_buf  + off_iv;
+      uchar * pt  = pt_buf  + off_p;
+      uchar * aad = aad_buf + off_a;
+      uchar * ct  = ct_buf  + CANARY_SZ + off_c;
+      uchar * dec = dec_buf + CANARY_SZ + off_c;
+      uchar * tag = tag_buf + off_t;
+
+      test_aes_gcm_fill_rng( rng, key, key_sz );
+      test_aes_gcm_fill_rng( rng, iv,  12UL   );
+      test_aes_gcm_fill_rng( rng, pt,  sz     );
+      test_aes_gcm_fill_rng( rng, aad, aad_sz );
+
+      FD_STORE( ulong, ct  - CANARY_SZ, canary_lo );
+      FD_STORE( ulong, ct  + sz,        canary_hi );
+      FD_STORE( ulong, dec - CANARY_SZ, canary_lo );
+      FD_STORE( ulong, dec + sz,        canary_hi );
+
+      fd_aes_gcm_init( gcm, key, key_sz, iv );
+      fd_aes_gcm_encrypt( gcm, ct, pt, sz, aad, aad_sz, tag );
+
+      FD_TEST( FD_LOAD( ulong, ct - CANARY_SZ )==canary_lo );
+      FD_TEST( FD_LOAD( ulong, ct + sz        )==canary_hi );
+
+      fd_aes_gcm_init_ref( ref, key, key_sz, iv );
+      fd_aes_gcm_encrypt_ref( ref, ref_ct, pt, sz, aad, aad_sz, ref_tag );
+
+      if( sz ) FD_TEST( 0==memcmp( ct, ref_ct, sz ) );
+      FD_TEST( 0==memcmp( tag, ref_tag, 16UL ) );
+
+      fd_aes_gcm_init( gcm, key, key_sz, iv );
+      FD_TEST( FD_AES_GCM_DECRYPT_OK==fd_aes_gcm_decrypt( gcm, ct, dec, sz, aad, aad_sz, tag ) );
+      FD_TEST( FD_LOAD( ulong, dec - CANARY_SZ )==canary_lo );
+      FD_TEST( FD_LOAD( ulong, dec + sz        )==canary_hi );
+      if( sz ) FD_TEST( 0==memcmp( dec, pt, sz ) );
+
+      /* Tampered tag must fail */
+      tag[ (pi + ki) & 15UL ] ^= (uchar)(1U << (pi & 7UL));
+      FD_TEST( FD_AES_GCM_DECRYPT_FAIL==fd_aes_gcm_decrypt_iv( gcm, iv, ct, dec, sz, aad, aad_sz, tag ) );
+      tag[ (pi + ki) & 15UL ] ^= (uchar)(1U << (pi & 7UL));
+
+      /* Tampered ciphertext (start, middle, end) must fail */
+      if( sz ) {
+        ulong idxs[3] = { 0UL, sz >> 1, sz - 1UL };
+        for( ulong j=0UL; j<3UL; j++ ) {
+          ulong pos = idxs[ j ];
+          ct[ pos ] ^= 0x80U;
+          FD_TEST( FD_AES_GCM_DECRYPT_FAIL==fd_aes_gcm_decrypt_iv( gcm, iv, ct, dec, sz, aad, aad_sz, tag ) );
+          ct[ pos ] ^= 0x80U;
+        }
+      }
+
+      /* Tampered AAD (start, middle, end) must fail */
+      if( aad_sz ) {
+        ulong idxs[3] = { 0UL, aad_sz >> 1, aad_sz - 1UL };
+        for( ulong j=0UL; j<3UL; j++ ) {
+          ulong pos = idxs[ j ];
+          aad[ pos ] ^= 0x01U;
+          FD_TEST( FD_AES_GCM_DECRYPT_FAIL==fd_aes_gcm_decrypt_iv( gcm, iv, ct, dec, sz, aad, aad_sz, tag ) );
+          aad[ pos ] ^= 0x01U;
+        }
+      }
+    }
+
+    /* Part B: Exhaustive AAD-size sweep (including >32 B and >=64 B) */
+    for( ulong ai=0UL; ai<sizeof(aad_szs)/sizeof(aad_szs[0]); ai++ ) {
+      ulong aad_sz = aad_szs[ ai ];
+      for( ulong pi=0UL; pi<sizeof(aad_sweep_pt_szs)/sizeof(aad_sweep_pt_szs[0]); pi++ ) {
+        ulong sz = aad_sweep_pt_szs[ pi ];
+        uchar * key = key_buf + (ai & 7UL);
+        uchar * iv  = iv_buf  + (pi & 7UL);
+        uchar * pt  = pt_buf  + ((ai + pi) & 15UL);
+        uchar * aad = aad_buf + (ai & 15UL);
+        uchar * ct  = ct_buf  + CANARY_SZ + (pi & 15UL);
+        uchar * dec = dec_buf + CANARY_SZ + (pi & 15UL);
+        uchar * tag = tag_buf + (ai & 7UL);
+
+        test_aes_gcm_fill_rng( rng, key, key_sz );
+        test_aes_gcm_fill_rng( rng, iv,  12UL   );
+        test_aes_gcm_fill_rng( rng, pt,  sz     );
+        test_aes_gcm_fill_rng( rng, aad, aad_sz );
+
+        fd_aes_gcm_init( gcm, key, key_sz, iv );
+        fd_aes_gcm_encrypt( gcm, ct, pt, sz, aad, aad_sz, tag );
+
+        fd_aes_gcm_init_ref( ref, key, key_sz, iv );
+        fd_aes_gcm_encrypt_ref( ref, ref_ct, pt, sz, aad, aad_sz, ref_tag );
+
+        if( sz ) FD_TEST( 0==memcmp( ct, ref_ct, sz ) );
+        FD_TEST( 0==memcmp( tag, ref_tag, 16UL ) );
+
+        FD_TEST( FD_AES_GCM_DECRYPT_OK==fd_aes_gcm_decrypt_iv( gcm, iv, ct, dec, sz, aad, aad_sz, tag ) );
+        if( sz ) FD_TEST( 0==memcmp( dec, pt, sz ) );
+
+        if( aad_sz ) {
+          aad[ aad_sz - 1UL ] ^= 0x40U;
+          FD_TEST( FD_AES_GCM_DECRYPT_FAIL==fd_aes_gcm_decrypt_iv( gcm, iv, ct, dec, sz, aad, aad_sz, tag ) );
+          aad[ aad_sz - 1UL ] ^= 0x40U;
+        }
+      }
+    }
+
+    FD_LOG_INFO(( "OK: AES-%lu-GCM cross-check vs ref (bulk/tail/AAD/tamper)", key_sz<<3 ));
+  }
+}
+
+static void
+test_aes_gcm_iv_reuse( fd_rng_t * rng ) {
+  static ulong const key_szs[] = {
+    FD_AES_128_KEY_SZ, FD_AES_192_KEY_SZ, FD_AES_256_KEY_SZ
+  };
+  static ulong const pt_szs[] = {
+    0UL, 1UL, 15UL, 16UL, 33UL, 128UL, 257UL, 512UL, 600UL, 1162UL
+  };
+  static ulong const aad_szs[] = {
+    0UL, 16UL, 22UL, 64UL, 129UL
+  };
+
+  static uchar pt    [ 1162 ];
+  static uchar ct    [ 1162 ];
+  static uchar dec   [ 1162 ];
+  static uchar ref_ct[ 1162 ];
+  static uchar ref_pt[ 1162 ];
+  static uchar aad   [  129 ];
+
+  fd_aes_gcm_t     gcm[1];
+  fd_aes_gcm_t     gcm_snap[1];
+  fd_aes_gcm_ref_t ref[1];
+  fd_aes_gcm_ref_t ref_snap[1];
+  fd_aes_gcm_ref_t ref_fresh[1];
+
+  for( ulong ki=0UL; ki<sizeof(key_szs)/sizeof(key_szs[0]); ki++ ) {
+    ulong key_sz = key_szs[ ki ];
+    uchar key[ 32 ], iv[ 12 ], bad_iv[ 12 ];
+    test_aes_gcm_fill_rng( rng, key, key_sz );
+    test_aes_gcm_fill_rng( rng, iv,  12UL   );
+
+    /* Initialize once and reuse read-only across many IVs */
+    fd_memset( gcm, 0, sizeof(fd_aes_gcm_t) );
+    fd_aes_gcm_init    ( gcm, key, key_sz, iv );
+    fd_aes_gcm_init_ref( ref, key, key_sz, iv );
+
+    fd_aes_gcm_t     const * gcm_ro = gcm;
+    fd_aes_gcm_ref_t const * ref_ro = ref;
+    fd_memcpy( gcm_snap, gcm_ro, sizeof(fd_aes_gcm_t)     );
+    fd_memcpy( ref_snap, ref_ro, sizeof(fd_aes_gcm_ref_t) );
+
+    for( ulong iter=0UL; iter<16UL; iter++ ) {
+      ulong sz     = pt_szs [ iter % (sizeof(pt_szs) /sizeof(pt_szs[0]))  ];
+      ulong aad_sz = aad_szs[ iter % (sizeof(aad_szs)/sizeof(aad_szs[0])) ];
+      test_aes_gcm_fill_rng( rng, iv,  12UL   );
+      test_aes_gcm_fill_rng( rng, pt,  sz     );
+      test_aes_gcm_fill_rng( rng, aad, aad_sz );
+
+      uchar tag[ 16 ], ref_tag[ 16 ], fresh_tag[ 16 ];
+      fd_aes_gcm_encrypt_iv    ( gcm_ro, iv, ct,     pt, sz, aad, aad_sz, tag     );
+      fd_aes_gcm_encrypt_iv_ref( ref_ro, iv, ref_ct, pt, sz, aad, aad_sz, ref_tag );
+
+      /* Verify *gcm_ro and *ref_ro were not mutated */
+      FD_TEST( 0==memcmp( gcm_ro, gcm_snap, sizeof(fd_aes_gcm_t)     ) );
+      FD_TEST( 0==memcmp( ref_ro, ref_snap, sizeof(fd_aes_gcm_ref_t) ) );
+
+      if( sz ) FD_TEST( 0==memcmp( ct, ref_ct, sz ) );
+      FD_TEST( 0==memcmp( tag, ref_tag, 16UL ) );
+
+      /* Cross-check against freshly initialized reference context */
+      fd_aes_gcm_init_ref( ref_fresh, key, key_sz, iv );
+      fd_aes_gcm_encrypt_ref( ref_fresh, ref_ct, pt, sz, aad, aad_sz, fresh_tag );
+      FD_TEST( 0==memcmp( tag, fresh_tag, 16UL ) );
+
+      FD_TEST( FD_AES_GCM_DECRYPT_OK==fd_aes_gcm_decrypt_iv    ( gcm_ro, iv, ct, dec,    sz, aad, aad_sz, tag ) );
+      FD_TEST( FD_AES_GCM_DECRYPT_OK==fd_aes_gcm_decrypt_iv_ref( ref_ro, iv, ct, ref_pt, sz, aad, aad_sz, tag ) );
+      FD_TEST( 0==memcmp( gcm_ro, gcm_snap, sizeof(fd_aes_gcm_t)     ) );
+      FD_TEST( 0==memcmp( ref_ro, ref_snap, sizeof(fd_aes_gcm_ref_t) ) );
+      if( sz ) {
+        FD_TEST( 0==memcmp( dec,    pt, sz ) );
+        FD_TEST( 0==memcmp( ref_pt, pt, sz ) );
+      }
+
+      /* Wrong IV must fail authentication */
+      fd_memcpy( bad_iv, iv, 12UL );
+      bad_iv[ iter % 12UL ] ^= 0x04U;
+      FD_TEST( FD_AES_GCM_DECRYPT_FAIL==fd_aes_gcm_decrypt_iv    ( gcm_ro, bad_iv, ct, dec,    sz, aad, aad_sz, tag ) );
+      FD_TEST( FD_AES_GCM_DECRYPT_FAIL==fd_aes_gcm_decrypt_iv_ref( ref_ro, bad_iv, ct, ref_pt, sz, aad, aad_sz, tag ) );
+      FD_TEST( 0==memcmp( gcm_ro, gcm_snap, sizeof(fd_aes_gcm_t)     ) );
+      FD_TEST( 0==memcmp( ref_ro, ref_snap, sizeof(fd_aes_gcm_ref_t) ) );
+    }
+
+    /* Also verify mutable fd_aes_gcm_set_iv across IVs */
+    for( ulong iter=0UL; iter<4UL; iter++ ) {
+      ulong sz     = pt_szs [ iter * 2UL ];
+      ulong aad_sz = aad_szs[ iter % (sizeof(aad_szs)/sizeof(aad_szs[0])) ];
+      test_aes_gcm_fill_rng( rng, iv,  12UL   );
+      test_aes_gcm_fill_rng( rng, pt,  sz     );
+      test_aes_gcm_fill_rng( rng, aad, aad_sz );
+
+      uchar tag[ 16 ], ref_tag[ 16 ];
+      fd_aes_gcm_set_iv    ( gcm, iv );
+      fd_aes_gcm_encrypt   ( gcm, ct,     pt, sz, aad, aad_sz, tag     );
+      fd_aes_gcm_set_iv_ref( ref, iv );
+      fd_aes_gcm_encrypt_ref( ref, ref_ct, pt, sz, aad, aad_sz, ref_tag );
+      if( sz ) FD_TEST( 0==memcmp( ct, ref_ct, sz ) );
+      FD_TEST( 0==memcmp( tag, ref_tag, 16UL ) );
+
+      fd_aes_gcm_set_iv( gcm, iv );
+      FD_TEST( FD_AES_GCM_DECRYPT_OK==fd_aes_gcm_decrypt( gcm, ct, dec, sz, aad, aad_sz, tag ) );
+      if( sz ) FD_TEST( 0==memcmp( dec, pt, sz ) );
+    }
+  }
+
+  FD_LOG_INFO(( "OK: AES-GCM const-key encrypt_iv/decrypt_iv & set_iv reuse (128/192/256)" ));
+}
+
+static void
+test_aes_gcm_inplace( fd_rng_t * rng ) {
+  static ulong const key_szs[] = {
+    FD_AES_128_KEY_SZ, FD_AES_192_KEY_SZ, FD_AES_256_KEY_SZ
+  };
+  static ulong const szs[] = {
+    0UL, 1UL, 7UL, 15UL, 16UL, 17UL, 63UL, 64UL, 65UL,
+    127UL, 128UL, 129UL, 255UL, 256UL, 257UL,
+    511UL, 512UL, 513UL, 1024UL, 1039UL, 1536UL, 1600UL
+  };
+
+  enum { MAX_SZ = 1600, AAD_SZ = 65, MAX_OFF = 16, CANARY_SZ = 8 };
+  static uchar orig  [ MAX_SZ ];
+  static uchar ref_ct[ MAX_SZ ];
+  static uchar buf_bg[ CANARY_SZ + MAX_SZ + MAX_OFF + CANARY_SZ ];
+  static uchar aad   [ AAD_SZ ];
+
+  ulong const canary_lo = 0x1122334455667788UL;
+  ulong const canary_hi = 0x8877665544332211UL;
+
+  fd_aes_gcm_t     gcm[1];
+  fd_aes_gcm_ref_t ref[1];
+
+  for( ulong ki=0UL; ki<sizeof(key_szs)/sizeof(key_szs[0]); ki++ ) {
+    ulong key_sz = key_szs[ ki ];
+    uchar key[ 32 ], iv[ 12 ];
+    test_aes_gcm_fill_rng( rng, key, key_sz );
+
+    for( ulong si=0UL; si<sizeof(szs)/sizeof(szs[0]); si++ ) {
+      ulong sz  = szs[ si ];
+      ulong off = (si + ki) & 15UL;
+      uchar * buf = buf_bg + CANARY_SZ + off;
+
+      test_aes_gcm_fill_rng( rng, iv,   12UL   );
+      test_aes_gcm_fill_rng( rng, orig, sz     );
+      test_aes_gcm_fill_rng( rng, aad,  AAD_SZ );
+
+      uchar tag[ 16 ], ref_tag[ 16 ];
+      fd_aes_gcm_init_ref( ref, key, key_sz, iv );
+      fd_aes_gcm_encrypt_ref( ref, ref_ct, orig, sz, aad, AAD_SZ, ref_tag );
+
+      FD_STORE( ulong, buf - CANARY_SZ, canary_lo );
+      FD_STORE( ulong, buf + sz,        canary_hi );
+      if( sz ) fd_memcpy( buf, orig, sz );
+
+      fd_aes_gcm_init( gcm, key, key_sz, iv );
+      fd_aes_gcm_encrypt( gcm, buf, buf, sz, aad, AAD_SZ, tag );
+      FD_TEST( FD_LOAD( ulong, buf - CANARY_SZ )==canary_lo );
+      FD_TEST( FD_LOAD( ulong, buf + sz        )==canary_hi );
+      if( sz ) FD_TEST( 0==memcmp( buf, ref_ct, sz ) );
+      FD_TEST( 0==memcmp( tag, ref_tag, 16UL ) );
+
+      FD_TEST( FD_AES_GCM_DECRYPT_OK==fd_aes_gcm_decrypt_iv( gcm, iv, buf, buf, sz, aad, AAD_SZ, tag ) );
+      FD_TEST( FD_LOAD( ulong, buf - CANARY_SZ )==canary_lo );
+      FD_TEST( FD_LOAD( ulong, buf + sz        )==canary_hi );
+      if( sz ) FD_TEST( 0==memcmp( buf, orig, sz ) );
+
+      /* Also test in-place encrypt_iv + legacy decrypt */
+      fd_aes_gcm_encrypt_iv( gcm, iv, buf, buf, sz, aad, AAD_SZ, tag );
+      if( sz ) FD_TEST( 0==memcmp( buf, ref_ct, sz ) );
+      FD_TEST( 0==memcmp( tag, ref_tag, 16UL ) );
+
+      fd_aes_gcm_init( gcm, key, key_sz, iv );
+      FD_TEST( FD_AES_GCM_DECRYPT_OK==fd_aes_gcm_decrypt( gcm, buf, buf, sz, aad, AAD_SZ, tag ) );
+      if( sz ) FD_TEST( 0==memcmp( buf, orig, sz ) );
+    }
+  }
+
+  FD_LOG_INFO(( "OK: AES-GCM in-place encrypt/decrypt (128/192/256)" ));
+}
+
+static void
+test_aes_gcm_empty_null( fd_rng_t * rng ) {
+  /* Exercises sz == 0 with p == NULL / c == NULL and non-empty AAD
+     (as used by QUIC Retry integrity tag & token MAC in fd_quic_retry.h). */
+  static ulong const key_szs[] = {
+    FD_AES_128_KEY_SZ, FD_AES_192_KEY_SZ, FD_AES_256_KEY_SZ
+  };
+  static ulong const aad_szs[] = {
+    0UL, 1UL, 15UL, 16UL, 17UL, 22UL, 32UL, 33UL, 64UL, 65UL, 128UL, 129UL, 256UL
+  };
+
+  static uchar aad[ 256 ];
+
+  fd_aes_gcm_t     gcm[1];
+  fd_aes_gcm_ref_t ref[1];
+
+  for( ulong ki=0UL; ki<sizeof(key_szs)/sizeof(key_szs[0]); ki++ ) {
+    ulong key_sz = key_szs[ ki ];
+    uchar key[ 32 ], iv[ 12 ];
+    test_aes_gcm_fill_rng( rng, key, key_sz );
+
+    for( ulong ai=0UL; ai<sizeof(aad_szs)/sizeof(aad_szs[0]); ai++ ) {
+      ulong aad_sz = aad_szs[ ai ];
+      test_aes_gcm_fill_rng( rng, iv,  12UL   );
+      test_aes_gcm_fill_rng( rng, aad, aad_sz );
+      uchar const * aad_ptr = aad_sz ? aad : NULL;
+
+      uchar tag[ 16 ], tag_iv[ 16 ], ref_tag[ 16 ];
+      fd_aes_gcm_init( gcm, key, key_sz, iv );
+      fd_aes_gcm_encrypt( gcm, NULL, NULL, 0UL, aad_ptr, aad_sz, tag );
+
+      fd_aes_gcm_init_ref( ref, key, key_sz, iv );
+      fd_aes_gcm_encrypt_ref( ref, NULL, NULL, 0UL, aad_ptr, aad_sz, ref_tag );
+      FD_TEST( 0==memcmp( tag, ref_tag, 16UL ) );
+
+      fd_aes_gcm_encrypt_iv( gcm, iv, NULL, NULL, 0UL, aad_ptr, aad_sz, tag_iv );
+      FD_TEST( 0==memcmp( tag_iv, ref_tag, 16UL ) );
+
+      fd_aes_gcm_init( gcm, key, key_sz, iv );
+      FD_TEST( FD_AES_GCM_DECRYPT_OK==fd_aes_gcm_decrypt( gcm, NULL, NULL, 0UL, aad_ptr, aad_sz, tag ) );
+      FD_TEST( FD_AES_GCM_DECRYPT_OK==fd_aes_gcm_decrypt_iv( gcm, iv, NULL, NULL, 0UL, aad_ptr, aad_sz, tag ) );
+
+      tag[ ai & 15UL ] ^= 0x01U;
+      FD_TEST( FD_AES_GCM_DECRYPT_FAIL==fd_aes_gcm_decrypt_iv( gcm, iv, NULL, NULL, 0UL, aad_ptr, aad_sz, tag ) );
+      tag[ ai & 15UL ] ^= 0x01U;
+
+      if( aad_sz ) {
+        aad[ aad_sz - 1UL ] ^= 0x80U;
+        FD_TEST( FD_AES_GCM_DECRYPT_FAIL==fd_aes_gcm_decrypt_iv( gcm, iv, NULL, NULL, 0UL, aad_ptr, aad_sz, tag ) );
+        aad[ aad_sz - 1UL ] ^= 0x80U;
+      }
+    }
+  }
+
+  FD_LOG_INFO(( "OK: AES-GCM sz==0 NULL p/c + AAD (128/192/256)" ));
+}
+
+static void
+test_aes_gcm_oversized( fd_rng_t * rng ) {
+  /* Verify NIST SP 800-38D payload and AAD length limits are enforced
+     before reading or writing any buffers (NULL buffers prove zero
+     dereference). */
+  uchar key[ 16 ], iv[ 12 ];
+  test_aes_gcm_fill_rng( rng, key, sizeof(key) );
+  test_aes_gcm_fill_rng( rng, iv,  sizeof(iv)  );
+
+  fd_aes_gcm_t     gcm[1];
+  fd_aes_gcm_ref_t ref[1];
+  fd_aes_gcm_init    ( gcm, key, sizeof(key), iv );
+  fd_aes_gcm_init_ref( ref, key, sizeof(key), iv );
+
+  static struct { ulong sz; ulong aad_sz; } const bad_lens[] = {
+    { FD_AES_GCM_MSG_MAX + 1UL, 0UL                      },
+    { ULONG_MAX,                0UL                      },
+    { 0UL,                      FD_AES_GCM_AAD_MAX + 1UL },
+    { 0UL,                      ULONG_MAX                },
+    { FD_AES_GCM_MSG_MAX + 1UL, FD_AES_GCM_AAD_MAX + 1UL },
+  };
+
+  for( ulong i=0UL; i<sizeof(bad_lens)/sizeof(bad_lens[0]); i++ ) {
+    ulong sz     = bad_lens[ i ].sz;
+    ulong aad_sz = bad_lens[ i ].aad_sz;
+    FD_TEST( FD_AES_GCM_DECRYPT_FAIL==fd_aes_gcm_decrypt       ( gcm,     NULL, NULL, sz, NULL, aad_sz, NULL ) );
+    FD_TEST( FD_AES_GCM_DECRYPT_FAIL==fd_aes_gcm_decrypt_iv    ( gcm, NULL, NULL, NULL, sz, NULL, aad_sz, NULL ) );
+    FD_TEST( FD_AES_GCM_DECRYPT_FAIL==fd_aes_gcm_decrypt_ref   ( ref,     NULL, NULL, sz, NULL, aad_sz, NULL ) );
+    FD_TEST( FD_AES_GCM_DECRYPT_FAIL==fd_aes_gcm_decrypt_iv_ref( ref, NULL, NULL, NULL, sz, NULL, aad_sz, NULL ) );
+  }
+
+  FD_LOG_INFO(( "OK: AES-GCM oversized sz/aad_sz rejected without dereference" ));
+}
+
 /* Main ***************************************************************/
 
 int
@@ -730,6 +1202,11 @@ main( int     argc,
   test_aes_192_gcm();
   test_aes_256_gcm();
   test_aes_128_gcm_unroll();
+  test_aes_gcm_ref_crosscheck( rng );
+  test_aes_gcm_iv_reuse( rng );
+  test_aes_gcm_inplace( rng );
+  test_aes_gcm_empty_null( rng );
+  test_aes_gcm_oversized( rng );
 
   fd_rng_delete( fd_rng_leave( rng ) );
   FD_LOG_NOTICE(( "pass" ));

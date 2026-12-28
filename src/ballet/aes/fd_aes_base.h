@@ -10,8 +10,7 @@
 #define FD_AES_256_KEY_SZ   (32UL)
 #define FD_AES_MAX_RKEY_CNT (15UL) /* AES-128: 11, AES-192: 13, AES-256: 15 */
 
-/* fd_aes_key_t is an expanded AES key.
-   Keep layout in sync with asm blobs. */
+/* fd_aes_key_t is an expanded AES key. */
 
 struct fd_aes_key {
   uchar rd_key[ FD_AES_MAX_RKEY_CNT ][ FD_AES_BLOCK_SZ ];
