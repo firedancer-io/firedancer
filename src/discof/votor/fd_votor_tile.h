@@ -149,8 +149,8 @@ typedef union fd_votor_msg fd_votor_msg_t;
 
 struct fd_votor_hist_msg {
   fd_pubkey_t     identity;    /* identity installed when this history was published */
-  ulong           replay_slot; /* highest slot replay completed, ULONG_MAX before any */
-  ulong           root_slot;   /* replay's root at the last completed slot, ULONG_MAX before any */
+  ulong           replay_slot; /* highest consensus-backed slot replay completed, ULONG_MAX before any */
+  ulong           root_slot;   /* latest replay root, ULONG_MAX before any */
   ulong           vote_slot;   /* the history's tip, ULONG_MAX while it is empty */
   int             has_vote;    /* we sent a vote just before this frame, so vote_slot is a vote we signed */
   int             truncated;   /* the export dropped old windows and lifted the anchor */

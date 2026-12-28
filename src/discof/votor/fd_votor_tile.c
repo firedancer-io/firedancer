@@ -133,7 +133,9 @@ struct peer {
   long             ban_ts;
   long             conn_ts;
   long             conn_backoff;
-  int              reconn_pending; /* 1 if the peer has an entry in reconn_prq */
+  ulong            last_replayed_slot; /* the highest slot > boot_block_id.slot that Replay
+                                          saw from that validator as the scheduled leader */
+  int              reconn_pending;     /* 1 if the peer has an entry in reconn_prq */
 };
 typedef struct peer peer_t;
 
@@ -437,8 +439,9 @@ struct fd_votor_tile {
   ulong       failover_last_leader_slot; /* window of the adopted last LEADER or vote bound, ULONG_MAX when none */
   ulong       last_vote_slot;           /* highest slot we broadcast a vote for, ULONG_MAX before any */
   fd_pubkey_t last_vote_key;            /* the identity that vote went out as */
-  ulong       root_slot;                /* replay's root at the last completed slot, ULONG_MAX before any */
-  ulong       highest_completed_slot;   /* highest slot replay completed, 0 before any */
+  ulong       root_slot;                /* latest replay root, ULONG_MAX before any */
+  ulong       highest_completed_slot;   /* highest consensus-backed slot replay completed, ULONG_MAX before any */
+  ulong       reward_bound;             /* end of the latest completed block's window with a reward-vote quorum, 0 before any */
 
   /* Valid while the loop has a staged history. */
   fd_pubkey_t staged_key;
@@ -1420,6 +1423,20 @@ failover_unsent_bound( fd_votor_tile_t const * ctx ) {
   return failover_window_bound( failover_max_slot( first ? first-1UL : ULONG_MAX, ctx->highest_unsent_slot ) );
 }
 
+/* The highest 4-slot window end that real cluster consensus has established exists. */
+static ulong
+failover_consensus_bound( fd_votor_tile_t const * ctx ) {
+  ulong pool_final = fd_votor_pool_finalized_slot( ctx->pool );
+  ulong slot       = failover_max_slot( ctx->root_slot, pool_final );
+  slot = failover_max_slot( slot, fd_votor_loop_metrics( ctx->votor ).highest_final_slot );
+  if( FD_LIKELY( pool_final!=ULONG_MAX ) ) {
+    slot = failover_max_slot( slot, fd_votor_pool_highest_parent_ready( ctx->pool ) );
+  }
+  if( ctx->catchup_slot ) slot = failover_max_slot( slot, ctx->catchup_slot );
+  ulong bound = failover_window_bound( slot );
+  return ctx->reward_bound ? failover_max_slot( bound, ctx->reward_bound ) : bound;
+}
+
 /* Publishes a votor_hist snapshot message to the failover tile, see
    fd_votor_hist_msg. */
 static void
@@ -1429,7 +1446,7 @@ failover_publish_hist( fd_votor_tile_t *   ctx,
   if( FD_UNLIKELY( ctx->hist_out_idx==ULONG_MAX ) ) return;
   fd_votor_hist_msg_t * msg = fd_chunk_to_laddr( ctx->hist_out_mem, ctx->hist_out_chunk );
   msg->identity    = ctx->id_key;
-  msg->replay_slot = ctx->highest_completed_slot ? ctx->highest_completed_slot : ULONG_MAX;
+  msg->replay_slot = ctx->highest_completed_slot;
   msg->root_slot   = ctx->root_slot;
   msg->has_vote    = has_vote;
   msg->ranked      = ctx->vote_authority && failover_is_ranked( ctx );
@@ -1470,17 +1487,21 @@ failover_adopt_hist( fd_votor_tile_t *   ctx,
 
   /* Consensus must be up to adopt. */
   result.result = FD_VOTOR_ADOPT_ERR_UNREPLAYED;
-  if( FD_UNLIKELY( !ctx->init ) ) {
+  if( FD_UNLIKELY( !ctx->init || ctx->highest_completed_slot==ULONG_MAX ) ) {
     FD_LOG_WARNING(( "failover: not adopting the vote history, consensus is not up yet" ));
     return result;
   }
   result.result = FD_VOTOR_ADOPT_ERR_INVALID;
 
+  peer_t const * peer     = ctx->peers ? peers_query( ctx->peers, *target, NULL ) : NULL;
+  ulong          replayed = peer && peer->last_replayed_slot ? peer->last_replayed_slot : ULONG_MAX;
+
   /* An empty history has a vote bound but no votes. */
   if( FD_UNLIKELY( empty ) ) {
+    ulong bound            = failover_max_slot( failover_window_bound( FD_LOAD( ulong, req ) ), failover_window_bound( replayed ) );
     hist->anchor           = 0UL;
     hist->last_leader_slot = ULONG_MAX;
-    hist->vote_bound       = FD_LOAD( ulong, req );
+    hist->vote_bound       = failover_max_slot( bound, failover_consensus_bound( ctx ) );
     hist->rec_cnt          = 0UL;
     if( FD_UNLIKELY( hist->vote_bound==ULONG_MAX ) ) {
       FD_LOG_WARNING(( "failover: refusing an empty vote history that has no bound slot" ));
@@ -1501,7 +1522,7 @@ failover_adopt_hist( fd_votor_tile_t *   ctx,
 
   /* Reject a finality anchor past the blocks we replayed. */
   result.result = FD_VOTOR_ADOPT_ERR_UNREPLAYED_ROOT;
-  if( FD_UNLIKELY( ctx->highest_completed_slot && hist->anchor>ctx->highest_completed_slot ) ) {
+  if( FD_UNLIKELY( hist->anchor>ctx->highest_completed_slot ) ) {
     FD_LOG_WARNING(( "failover: refusing a vote history on anchor %lu, replay has only reached slot %lu, retry the promotion once replay passes the anchor", hist->anchor, ctx->highest_completed_slot ));
     return result;
   }
@@ -1510,9 +1531,12 @@ failover_adopt_hist( fd_votor_tile_t *   ctx,
      bound with the peer's votes so the reply and leader floor are consistent. */
   fd_votor_hist_t local;
   fd_votor_loop_failover_hist_export( ctx->votor, ULONG_MAX, &local );
-  int same_failover = fd_pubkey_eq( &ctx->failover_key, target );
-  int same_staged   = fd_votor_loop_failover_has_staged_hist( ctx->votor ) && fd_pubkey_eq( &ctx->staged_key, target );
-  hist->vote_bound = failover_max_slot( hist->vote_bound, failover_window_bound( fd_votor_hist_tip( &local ) ) );
+  int   same_failover = fd_pubkey_eq( &ctx->failover_key, target );
+  int   same_staged   = fd_votor_loop_failover_has_staged_hist( ctx->votor ) && fd_pubkey_eq( &ctx->staged_key, target );
+  ulong local_tip     = fd_votor_hist_tip( &local );
+  if( local_tip!=ULONG_MAX && ( ctx->boot_block_id.slot==ULONG_MAX || local_tip>ctx->boot_block_id.slot ) ) {
+    hist->vote_bound = failover_max_slot( hist->vote_bound, failover_window_bound( local_tip ) );
+  }
   if( same_failover ) hist->vote_bound = failover_max_slot( hist->vote_bound, local.vote_bound );
   ulong conflicts = fd_votor_loop_failover_stage_hist( ctx->votor, hist, !same_staged );
   if( FD_UNLIKELY( conflicts==ULONG_MAX ) ) {
@@ -1532,7 +1556,7 @@ failover_adopt_hist( fd_votor_tile_t *   ctx,
   result.root       = fd_votor_loop_metrics( ctx->votor ).highest_final_slot;
   result.vote_slot  = tip;
   result.vote_bound = fd_votor_loop_failover_get_staged_vote_bound( ctx->votor );
-  ulong floor = failover_max_slot( hist->last_leader_slot, result.vote_bound );
+  ulong floor = failover_max_slot( failover_max_slot( hist->last_leader_slot, replayed ), result.vote_bound );
   if( floor!=ULONG_MAX ) ctx->staged_last_leader_slot = failover_max_slot( ctx->staged_last_leader_slot, fd_first_slot_in_window( floor ) );
   if( FD_UNLIKELY( empty ) )                           FD_LOG_NOTICE(( "failover: adopted an empty vote history, no vote at or below slot %lu", result.vote_bound ));
   else if( FD_LIKELY( result.vote_bound==ULONG_MAX ) ) FD_LOG_NOTICE(( "failover: adopted a vote history through slot %lu, peer anchor %lu", tip, hist->anchor ));
@@ -1575,12 +1599,81 @@ failover_switched( fd_votor_tile_t * ctx ) {
   ctx->id_keyswitch->result = ctx->hist_seq;
 }
 
-/* Tracks the slot replay completed and its root. */
+/* Replay verifies the reward slot and signatures, but requires no
+   minimum stake.  Count each signer once and require strictly >20%. */
+static int
+failover_reward_quorum( fd_votor_tile_t const *            ctx,
+                        fd_replay_slot_completed_t const * slot_completed ) {
+  fd_block_footer_t const * footer = &slot_completed->footer;
+  if( FD_UNLIKELY( slot_completed->slot<FD_VOTOR_REWARD_SLOT_DELTA ) ) return 0;
+  ulong reward_slot = slot_completed->slot-FD_VOTOR_REWARD_SLOT_DELTA;
+  int   skip        = footer->has_skip_reward_cert  && footer->skip_reward_cert.slot ==reward_slot;
+  int   notar       = footer->has_notar_reward_cert && footer->notar_reward_cert.slot==reward_slot;
+  if( !skip && !notar ) return 0;
+
+  ulong latest_epoch_slot = ctx->next_epoch_slot==ULONG_MAX ? ctx->curr_epoch_slot : ctx->next_epoch_slot;
+  if( FD_UNLIKELY( reward_slot>=fd_ulong_sat_add( latest_epoch_slot, ctx->epoch_slot_cnt ) ) ) return 0;
+  if( FD_UNLIKELY( reward_slot<ctx->curr_epoch_slot && reward_slot<ctx->prev_epoch_slot ) ) return 0;
+  fd_epoch_info_t const * epoch_info = fd_ptr_if( reward_slot>=ctx->next_epoch_slot, ctx->next_epoch_info,
+                                       fd_ptr_if( reward_slot>=ctx->curr_epoch_slot, ctx->curr_epoch_info, ctx->prev_epoch_info ) );
+  if( FD_UNLIKELY( !epoch_info ) ) return 0;
+
+  ulong threshold = (ulong)( (uint128)epoch_info->total_stake * FD_VOTOR_WEAKEST_QUORUM_THRESHOLD_NUMER / FD_VOTOR_QUORUM_THRESHOLD_DENOM );
+  ulong stake     = 0UL;
+  for( ulong rank=0UL; rank<epoch_info->validator_cnt; rank++ ) {
+    if( ( skip  && fd_bls_set_test( footer->skip_reward_cert.signer_set,  rank ) ) ||
+        ( notar && fd_bls_set_test( footer->notar_reward_cert.signer_set, rank ) ) ) {
+      stake += epoch_info->validators[ rank ].stake;
+      if( stake>threshold ) return 1;
+    }
+  }
+  return 0;
+}
+
+static void
+failover_store_leader_slot( fd_votor_tile_t * ctx,
+                             ulong             slot ) {
+  if( slot>ctx->boot_block_id.slot && ctx->mleaders && ctx->peers ) {
+    fd_pubkey_t const * leader = fd_multi_epoch_leaders_get_leader_for_slot( ctx->mleaders, slot );
+    peer_t *            peer   = leader ? peers_query( ctx->peers, *leader, NULL ) : NULL;
+    if( peer ) peer->last_replayed_slot = fd_ulong_max( peer->last_replayed_slot, slot );
+  }
+}
+
+/* Tracks consensus-backed replay progress and root. */
 static void
 failover_slot_completed( fd_votor_tile_t *                  ctx,
                          fd_replay_slot_completed_t const * slot_completed ) {
-  ctx->highest_completed_slot = fd_ulong_max( ctx->highest_completed_slot, slot_completed->slot );
-  if( FD_LIKELY( slot_completed->root_slot!=ULONG_MAX ) ) ctx->root_slot = slot_completed->root_slot;
+  /* Advance root and highest_completed_slot to finalized slot */
+  ctx->root_slot              = failover_max_slot( ctx->root_slot, slot_completed->root_slot );
+  ctx->highest_completed_slot = failover_max_slot( ctx->highest_completed_slot, ctx->root_slot );
+
+  /* Store last_replayed_slot for the block's leader */
+  ulong slot        = slot_completed->slot;
+  ulong parent_slot = slot_completed->parent_slot;
+  failover_store_leader_slot( ctx, slot );
+
+  /* Highest completed slot has to be monotonic */
+  if( FD_UNLIKELY( ctx->highest_completed_slot!=ULONG_MAX && slot<=ctx->highest_completed_slot ) ) return;
+
+  /* Do not advance dead fork / pre-finalized parents */
+  ulong pool_final = fd_votor_pool_finalized_slot( ctx->pool );
+  ulong finalized  = failover_max_slot( ctx->root_slot, pool_final );
+  if( FD_UNLIKELY( slot>finalized && parent_slot<finalized ) ) return;
+  if( FD_UNLIKELY( ctx->root_slot!=ULONG_MAX && slot>ctx->boot_block_id.slot && parent_slot<ctx->root_slot ) ) return;
+  if( FD_UNLIKELY( slot==pool_final && slot>ctx->boot_block_id.slot &&
+                   !fd_memeq( slot_completed->block_id.uc, fd_votor_pool_finalized_block_hash( ctx->pool )->uc, sizeof(fd_block_hash_t) ) ) ) return;
+
+  /* Mid-window parent continuity */
+  if( FD_UNLIKELY( !fd_is_start_of_window( slot ) && parent_slot!=slot-1UL ) ) return;
+
+  /* Consensus / reward-quorum window */
+  ulong consensus = failover_consensus_bound( ctx );
+  if( consensus==ULONG_MAX || slot>consensus ) {
+    if( !failover_reward_quorum( ctx, slot_completed ) ) return;
+    ctx->reward_bound = failover_window_bound( slot );
+  }
+  ctx->highest_completed_slot = slot;
 }
 
 /* Tracks a vote we built, sent or not, and publishes the history. */
@@ -1647,7 +1740,8 @@ failover_init( fd_votor_tile_t *      ctx,
   ctx->root_slot                = ULONG_MAX;
   ctx->adopt_req_sz             = 0UL;
   ctx->hist_seq                 = 0UL;
-  ctx->highest_completed_slot   = 0UL;
+  ctx->highest_completed_slot   = ULONG_MAX;
+  ctx->reward_bound             = 0UL;
 }
 
 /* Copies an adoption request from the failover tile. */
@@ -1794,15 +1888,16 @@ handle_epoch( fd_votor_tile_t *           ctx,
 
     peer_t * peer = peers_query( ctx->peers, id_key, NULL );
     if( FD_UNLIKELY( !peer ) ) {
-      peer                 = peers_insert( ctx->peers, id_key );
-      peer->curr_rank      = USHORT_MAX;
-      peer->next_rank      = USHORT_MAX;
-      peer->tx_conn        = NULL;
+      peer                     = peers_insert( ctx->peers, id_key );
+      peer->curr_rank          = USHORT_MAX;
+      peer->next_rank          = USHORT_MAX;
+      peer->tx_conn            = NULL;
       memset( peer->rx_conn, 0, sizeof(peer->rx_conn) );
-      peer->ban_ts         = 0L;
-      peer->conn_ts        = 0L;
-      peer->conn_backoff   = 0L;
-      peer->reconn_pending = 0;
+      peer->ban_ts             = 0L;
+      peer->conn_ts            = 0L;
+      peer->conn_backoff       = 0L;
+      peer->last_replayed_slot = 0UL;
+      peer->reconn_pending     = 0;
     }
     peer->prev_rank = (ushort)rank;
   }
@@ -1817,15 +1912,16 @@ handle_epoch( fd_votor_tile_t *           ctx,
 
     peer_t * peer = peers_query( ctx->peers, id_key, NULL );
     if( FD_UNLIKELY( !peer ) ) {
-      peer                 = peers_insert( ctx->peers, id_key );
-      peer->prev_rank      = USHORT_MAX;
-      peer->next_rank      = USHORT_MAX;
-      peer->tx_conn        = NULL;
+      peer                     = peers_insert( ctx->peers, id_key );
+      peer->prev_rank          = USHORT_MAX;
+      peer->next_rank          = USHORT_MAX;
+      peer->tx_conn            = NULL;
       memset( peer->rx_conn, 0, sizeof(peer->rx_conn) );
-      peer->ban_ts         = 0L;
-      peer->conn_ts        = 0L;
-      peer->conn_backoff   = 0L;
-      peer->reconn_pending = 0;
+      peer->ban_ts             = 0L;
+      peer->conn_ts            = 0L;
+      peer->conn_backoff       = 0L;
+      peer->last_replayed_slot = 0UL;
+      peer->reconn_pending     = 0;
     }
     peer->curr_rank = (ushort)rank;
   }
@@ -1840,15 +1936,16 @@ handle_epoch( fd_votor_tile_t *           ctx,
 
     peer_t * peer = peers_query( ctx->peers, id_key, NULL );
     if( FD_UNLIKELY( !peer ) ) {
-      peer                 = peers_insert( ctx->peers, id_key );
-      peer->prev_rank      = USHORT_MAX;
-      peer->curr_rank      = USHORT_MAX;
-      peer->tx_conn        = NULL;
+      peer                     = peers_insert( ctx->peers, id_key );
+      peer->prev_rank          = USHORT_MAX;
+      peer->curr_rank          = USHORT_MAX;
+      peer->tx_conn            = NULL;
       memset( peer->rx_conn, 0, sizeof(peer->rx_conn) );
-      peer->ban_ts         = 0L;
-      peer->conn_ts        = 0L;
-      peer->conn_backoff   = 0L;
-      peer->reconn_pending = 0;
+      peer->ban_ts             = 0L;
+      peer->conn_ts            = 0L;
+      peer->conn_backoff       = 0L;
+      peer->last_replayed_slot = 0UL;
+      peer->reconn_pending     = 0;
     }
     peer->next_rank = (ushort)rank;
   }
@@ -1986,7 +2083,6 @@ handle_replay( fd_votor_tile_t *           ctx,
     fd_replay_slot_completed_t const * slot_completed  = &replay->slot_completed;
     fd_block_id_t                      block_id        = fd_block_id( slot_completed->slot,        slot_completed->block_id.uc        );
     fd_block_id_t                      parent_block_id = fd_block_id( slot_completed->parent_slot, slot_completed->parent_block_id.uc );
-    if( FD_UNLIKELY( ctx->failover_enabled ) ) failover_slot_completed( ctx, slot_completed );
     ctx->completed_block = block_id;
     if( FD_UNLIKELY( fd_votor_pool_finalized_slot( ctx->pool )==ULONG_MAX ) ) {
       ctx->boot_block_id = block_id;
@@ -2032,23 +2128,24 @@ handle_replay( fd_votor_tile_t *           ctx,
   case REPLAY_SIG_SLOT_DEAD:
     footer = &replay->slot_dead.footer;
     break;
+  case REPLAY_SIG_ROOT_ADVANCED:
+    ctx->root_slot = failover_max_slot( ctx->root_slot, replay->root_advanced.slot );
+    return;
   default:
     FD_LOG_ERR(( "unexpected replay sig %lu", sig ));
   }
 
-  if( FD_UNLIKELY( !ctx->init ) ) return;
-
   /* Replay verified these certs before publishing the footer (or, as
      leader, built them from ours), so skip re-verifying them. */
   fd_cert_t * cert = &ctx->scratch.cert;
-  if( FD_LIKELY( footer->has_fast_final_cert ) ) {
+  if( FD_LIKELY( ctx->init && footer->has_fast_final_cert ) ) {
     *cert = (fd_cert_t){ .kind = FD_CERT_KIND_FAST_FINAL, .fast_final = { .slot = footer->fast_final_cert.slot, .shred_version = ctx->shred_version } };
     memcpy( &cert->fast_final.block_hash, footer->fast_final_cert.block_id.uc, sizeof(fd_block_hash_t) );
     fd_bls_set_copy( cert->fast_final.agg.set, footer->fast_final_cert.signer_set );
     FD_TEST( !fd_bls_sig_de_compressed( &cert->fast_final.agg.sig, footer->fast_final_cert.sig ) );
     fd_votor_pool_add_cert( ctx->pool, cert, 1, ctx->scratch.bad );
     if( FD_UNLIKELY( !fd_bls_set_is_null( ctx->scratch.bad ) ) ) ban_bad_ranks( ctx, ctx->scratch.bad, cert->fast_final.slot );
-  } else if( FD_LIKELY( footer->has_final_cert ) ) {
+  } else if( FD_LIKELY( ctx->init && footer->has_final_cert ) ) {
     *cert = (fd_cert_t){ .kind = FD_CERT_KIND_FINAL, .final = { .slot = footer->final_cert.slot, .shred_version = ctx->shred_version } };
     fd_bls_set_copy( cert->final.agg.set, footer->final_cert.signer_set );
     FD_TEST( !fd_bls_sig_de_compressed( &cert->final.agg.sig, footer->final_cert.sig ) );
@@ -2062,6 +2159,8 @@ handle_replay( fd_votor_tile_t *           ctx,
     fd_votor_pool_add_cert( ctx->pool, cert, 1, ctx->scratch.bad );
     if( FD_UNLIKELY( !fd_bls_set_is_null( ctx->scratch.bad ) ) ) ban_bad_ranks( ctx, ctx->scratch.bad, cert->notar.slot );
   }
+  if( FD_UNLIKELY( ctx->failover_enabled && sig==REPLAY_SIG_SLOT_COMPLETED ) ) failover_slot_completed( ctx, &replay->slot_completed );
+  if( FD_UNLIKELY( ctx->failover_enabled && sig==REPLAY_SIG_SLOT_DEAD      ) ) failover_store_leader_slot( ctx, replay->slot_dead.slot );
 }
 
 FD_FN_CONST static inline ulong
@@ -2812,6 +2911,7 @@ before_frag( fd_votor_tile_t * ctx,
     }
     /* Handled here, not accepted: do not backpressure replay_slot. */
     ctx->replay_in_seq = seq+1UL;
+    if( sig==REPLAY_SIG_ROOT_ADVANCED ) return !ctx->failover_enabled;
     if( FD_LIKELY( sig!=REPLAY_SIG_WFS_DONE || ctx->wfs_signalled ) ) return 1;
     ctx->wfs_signalled = 1;
     FD_LOG_NOTICE(( "wait for supermajority complete, resuming" ));
@@ -2908,6 +3008,13 @@ after_frag( fd_votor_tile_t *   ctx,
   }
   case IN_KIND_REPLAY: {
     /* reliable link, handled in during_frag */
+    if( FD_UNLIKELY( sig==REPLAY_SIG_ROOT_ADVANCED ) ) {
+      ulong slot = failover_max_slot( ctx->highest_completed_slot, ctx->root_slot );
+      if( slot==ctx->highest_completed_slot ) break;
+      ctx->highest_completed_slot = slot;
+      failover_publish_hist( ctx, stem, 0 );
+      break;
+    }
     if( FD_UNLIKELY( ctx->failover_enabled && sig==REPLAY_SIG_SLOT_COMPLETED ) ) failover_publish_hist( ctx, stem, 0 ); /* keeps the failover deadlines ticking */
     if( FD_UNLIKELY( sig!=REPLAY_SIG_SLOT_COMPLETED || !ctx->init || ctx->keyswitch_state ) ) break;
 

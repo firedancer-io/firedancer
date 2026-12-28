@@ -1536,16 +1536,17 @@ test_peer( fd_votor_tile_t * ctx,
            uchar             id,
            ushort            curr_rank ) {
   fd_pubkey_t id_key = {0}; id_key.uc[ 0 ] = id;
-  peer_t * peer = peers_insert( ctx->peers, id_key );
-  peer->prev_rank      = USHORT_MAX;
-  peer->curr_rank      = curr_rank;
-  peer->next_rank      = USHORT_MAX;
-  peer->tx_conn        = NULL;
+  peer_t * peer            = peers_insert( ctx->peers, id_key );
+  peer->prev_rank          = USHORT_MAX;
+  peer->curr_rank          = curr_rank;
+  peer->next_rank          = USHORT_MAX;
+  peer->tx_conn            = NULL;
   memset( peer->rx_conn, 0, sizeof(peer->rx_conn) );
-  peer->ban_ts         = 0L;
-  peer->conn_ts        = 0L;
-  peer->conn_backoff   = 0L;
-  peer->reconn_pending = 0;
+  peer->ban_ts             = 0L;
+  peer->conn_ts            = 0L;
+  peer->conn_backoff       = 0L;
+  peer->last_replayed_slot = 0UL;
+  peer->reconn_pending     = 0;
   return peer;
 }
 
@@ -3174,7 +3175,7 @@ test_failover_off( void ) {
   replay.slot_completed.parent_slot = 0UL;
   memset( replay.slot_completed.block_id.uc, 1, sizeof(fd_hash_t) );
   handle_replay( &ctx, REPLAY_SIG_SLOT_COMPLETED, &replay );
-  FD_TEST( !ctx.highest_completed_slot && ctx.root_slot==ULONG_MAX );
+  FD_TEST( ctx.highest_completed_slot==ULONG_MAX && ctx.root_slot==ULONG_MAX );
   FD_TEST( fd_votor_loop_metrics( ctx.votor ).vote_events_cnt==1UL );
 
   /* With no epoch info for its slot the notar is not sent, and the slot
@@ -3451,6 +3452,7 @@ test_adopt_refused_while_voting( void ) {
   /* A client that stands by keeps the rank it would get back if the
      imported slots cannot fit. */
   fd_votor_hist_t hist = { .anchor = 12UL, .last_leader_slot = 80UL, .vote_bound = 83UL, .rec_cnt = FD_VOTOR_HIST_MAX };
+  ctx.highest_completed_slot = hist.anchor;
   for( ulong i=0UL; i<hist.rec_cnt; i++ ) {
     hist.rec[ i ].slot  = 32UL+i;
     hist.rec[ i ].flags = FD_VOTOR_HIST_FLAG_VOTED;
@@ -3477,7 +3479,7 @@ test_adopt_refused_while_voting( void ) {
   FD_TEST( seqs[0]==3UL && mcache[2].sig==903UL );
   FD_TEST( reply->result==FD_VOTOR_ADOPT_SUCCESS && fd_votor_loop_failover_has_staged_hist( ctx.votor ) );
   FD_TEST( fd_votor_loop_failover_get_vote_bound( ctx.votor )==ULONG_MAX );
-  FD_TEST( fd_votor_loop_failover_get_staged_vote_bound( ctx.votor )==9UL );
+  FD_TEST( reply->vote_bound==11UL && fd_votor_loop_failover_get_staged_vote_bound( ctx.votor )==11UL );
 
   /* An old controller request arrives after the new unranked identity
      unhalted. The next operator epoch may already be known on the link. */
@@ -3544,6 +3546,7 @@ test_export_leaves_consensus_alone( void ) {
   failover_after_vote( &ctx, stem, 1UL, 1 );
   fd_votor_hist_msg_t const * msg = fd_chunk_to_laddr_const( hist_mem, mcache[ 0 ].chunk );
   FD_TEST( seqs[0]==1UL && msg->has_vote && msg->vote_slot==1UL && msg->hist.rec_cnt==2UL );
+  FD_TEST( msg->replay_slot==0UL );
   FD_TEST( msg->hist.vote_bound==ULONG_MAX && fd_votor_loop_failover_get_vote_bound( ctx.votor )==ULONG_MAX );
   FD_TEST( ctx.last_vote_slot==1UL && ctx.highest_unsent_slot==ULONG_MAX );
 
@@ -3578,6 +3581,19 @@ test_export_leaves_consensus_alone( void ) {
   uchar req[ FD_VOTOR_HIST_SER_MAX ];
   ulong sz;
   FD_TEST( !fd_votor_hist_ser( &msg->hist, req, sizeof(req), &sz ) );
+  static fd_replay_message_t replay;
+  replay.root_advanced.slot = 1UL;
+  ctx.in_kind[ 0 ] = IN_KIND_REPLAY;
+  ctx.in[ 0 ].mem  = (fd_wksp_t *)fd_type_pun( &replay );
+  for( ulong seq=0UL; seq<2UL; seq++ ) {
+    FD_TEST( !before_frag( &ctx, 0UL, seq, REPLAY_SIG_ROOT_ADVANCED ) );
+    during_frag( &ctx, 0UL, seq, REPLAY_SIG_ROOT_ADVANCED, 0UL, sizeof(replay.root_advanced), 0UL );
+    after_frag( &ctx, 0UL, seq, REPLAY_SIG_ROOT_ADVANCED, sizeof(replay.root_advanced), 0UL, 0UL, stem );
+    FD_TEST( seqs[0]==6UL && ctx.replay_in_seq==seq+1UL );
+  }
+  msg = fd_chunk_to_laddr_const( hist_mem, mcache[ 5 ].chunk );
+  FD_TEST( !msg->has_vote && msg->replay_slot==1UL && msg->root_slot==1UL );
+
   hist_teardown( &ctx );
   hist_setup( &ctx );
   fd_votor_adopt_result_t reply = failover_adopt_hist( &ctx, &ctx.id_key, req, sz );
@@ -3830,6 +3846,221 @@ test_pruned_vote_not_sent( int failover ) {
   hist_teardown( &ctx );
 }
 
+static void
+test_takeover_bound( void ) {
+  static fd_votor_tile_t ctx;
+  fd_epoch_info_t * epoch = hist_setup( &ctx );
+  fd_votor_pool_delete( fd_votor_pool_leave( ctx.pool ) );
+  ctx.pool = fd_votor_pool_join( fd_votor_pool_new( pool_scratch, 24UL, QUIC_DGRAM_BURST, 42UL ) );
+  FD_TEST( ctx.pool );
+  fd_votor_pool_from_genesis( ctx.pool, &(fd_block_id_t){ .slot = 0UL } );
+  fd_votor_pool_advance_epoch( ctx.pool, epoch, 0UL, 0UL );
+  epoch->validators[ 1 ].stake = 4UL;
+  epoch->validators[ 2 ].stake = 4UL;
+  epoch->total_stake           = 20UL;
+  ctx.peers                  = epoch_ctx.peers;
+  ctx.mleaders               = epoch_ctx.mleaders;
+  ctx.next_epoch_slot        = ULONG_MAX;
+  ctx.epoch_slot_cnt         = 64UL;
+  ctx.shred_version          = 1;
+  ctx.highest_completed_slot = ULONG_MAX;
+  fd_votor_loop_set_bls_key( ctx.votor, 0UL, NULL );
+
+  uchar req[ FD_VOTOR_HIST_SER_MAX ];
+  FD_STORE( ulong, req, ULONG_MAX );
+  FD_TEST( failover_adopt_hist( &ctx, &ctx.id_key, req, FD_VOTOR_ADOPT_EMPTY_SZ ).result==FD_VOTOR_ADOPT_ERR_UNREPLAYED );
+  static fd_replay_message_t replay;
+  fd_replay_slot_completed_t * block = &replay.slot_completed;
+  handle_replay( &ctx, REPLAY_SIG_SLOT_COMPLETED, &replay );
+  FD_TEST( ctx.highest_completed_slot==0UL && failover_consensus_bound( &ctx )==3UL );
+
+  block->slot                       = 4UL;
+  block->parent_slot                = 2UL;
+  block->block_id.uc[ 0 ]           = 0xd4;
+  block->footer.has_fast_final_cert = 1;
+  fd_bls_agg_t agg = {0};
+  for( ulong rank=0UL; rank<3UL; rank++ ) {
+    fd_bls_sig_t sig = reward_vote_sig( epoch, rank, FD_VOTE_KIND_NOTAR, 3UL, &fd_block_hash_null );
+    agg_add( &agg, rank, &sig );
+  }
+  FD_TEST( fd_block_footer_cert_from_agg( &block->footer.fast_final_cert, 3UL, fd_block_hash_null.uc, &agg ) );
+  handle_replay( &ctx, REPLAY_SIG_SLOT_COMPLETED, &replay );
+  FD_TEST( ctx.highest_completed_slot==0UL && fd_votor_pool_highest_parent_ready( ctx.pool )==4UL );
+
+  block->parent_slot                = 3UL;
+  block->block_id                   = (fd_hash_t){0};
+  block->footer.has_fast_final_cert = 0;
+  handle_replay( &ctx, REPLAY_SIG_SLOT_COMPLETED, &replay );
+  FD_TEST( ctx.highest_completed_slot==4UL );
+
+  fd_pubkey_t small_id;
+  memcpy( small_id.uc, epoch->validators[ 2 ].id_key, sizeof(fd_pubkey_t) );
+  ulong far    = fd_multi_epoch_leaders_get_next_slot( ctx.mleaders, 36UL, &small_id );
+  ulong uncert = fd_multi_epoch_leaders_get_next_slot( ctx.mleaders,  8UL, &small_id );
+  FD_TEST( far!=ULONG_MAX && uncert!=ULONG_MAX );
+  block->root_slot                     = 3UL;
+  block->footer                        = (fd_block_footer_t){ .has_skip_reward_cert=1, .has_notar_reward_cert=1 };
+  block->footer.skip_reward_cert.slot  = far-FD_VOTOR_REWARD_SLOT_DELTA;
+  block->footer.notar_reward_cert.slot = far-FD_VOTOR_REWARD_SLOT_DELTA;
+  fd_bls_set_insert( block->footer.skip_reward_cert.signer_set,  2UL );
+  fd_bls_set_insert( block->footer.notar_reward_cert.signer_set, 2UL );
+  struct { ulong slot; ulong parent; } const ignored[] = {
+    { far, 4UL }, { far+1UL, far }, { uncert, 4UL }, { 5UL, 2UL }, { 6UL, 4UL }
+  };
+  for( ulong idx=0UL; idx<sizeof(ignored)/sizeof(ignored[0]); idx++ ) {
+    block->slot        = ignored[ idx ].slot;
+    block->parent_slot = ignored[ idx ].parent;
+    handle_replay( &ctx, REPLAY_SIG_SLOT_COMPLETED, &replay );
+    FD_TEST( ctx.highest_completed_slot==4UL && ctx.root_slot==3UL );
+    memset( &block->footer, 0, sizeof(block->footer) );
+  }
+
+  fd_votor_hist_t hist = { .anchor=20UL, .last_leader_slot=ULONG_MAX, .vote_bound=ULONG_MAX, .rec_cnt=1UL,
+                           .rec={{ .slot=20UL, .flags=FD_VOTOR_HIST_FLAG_VOTED }} };
+  ulong sz;
+  FD_TEST( !fd_votor_hist_ser( &hist, req, sizeof(req), &sz ) );
+  FD_TEST( failover_adopt_hist( &ctx, &ctx.id_key, req, sz ).result==FD_VOTOR_ADOPT_ERR_UNREPLAYED_ROOT );
+
+  FD_STORE( ulong, req, ctx.highest_completed_slot );
+  fd_votor_adopt_result_t result = failover_adopt_hist( &ctx, &ctx.id_key, req, FD_VOTOR_ADOPT_EMPTY_SZ );
+  FD_TEST( result.result==FD_VOTOR_ADOPT_SUCCESS && result.vote_bound==7UL );
+  ctx.id_keyswitch->failover = 1UL;
+  failover_switched( &ctx );
+  FD_TEST( ctx.vote_authority && next_window( failover_leader_floor( &ctx ) )==8UL );
+  fd_votor_loop_set_bls_key( ctx.votor, 0UL, epoch->validators[ 0 ].bls_key );
+  fd_vote_t vote;
+  uchar reason;
+  fd_votor_loop_handle_skip_timeout( ctx.votor, 4UL );
+  FD_TEST( !fd_votor_loop_poll_vote( ctx.votor, &vote, &reason ) );
+  fd_votor_loop_handle_skip_timeout( ctx.votor, 8UL );
+  FD_TEST( fd_votor_loop_poll_vote( ctx.votor, &vote, &reason ) && fd_vote_slot( &vote )==8UL );
+
+  /* Pool finality ahead of Replay's root still rejects dead-fork parents
+     below root_slot and hash mismatches at the finalized slot itself. */
+  fd_block_hash_t hash_12;
+  memset( hash_12.uc, 0x12, sizeof(hash_12) );
+  agg = (fd_bls_agg_t){0};
+  for( ulong rank=0UL; rank<3UL; rank++ ) {
+    fd_bls_sig_t sig = reward_vote_sig( epoch, rank, FD_VOTE_KIND_NOTAR, 12UL, &hash_12 );
+    agg_add( &agg, rank, &sig );
+  }
+  memset( &replay, 0, sizeof(replay) );
+  replay.slot_dead.footer.has_fast_final_cert = 1;
+  FD_TEST( fd_block_footer_cert_from_agg( &replay.slot_dead.footer.fast_final_cert, 12UL, hash_12.uc, &agg ) );
+  handle_replay( &ctx, REPLAY_SIG_SLOT_DEAD, &replay );
+  FD_TEST( fd_votor_pool_finalized_slot( ctx.pool )==12UL && ctx.highest_completed_slot==4UL );
+
+  memset( &replay, 0, sizeof(replay) );
+  block->slot             = 8UL;
+  block->parent_slot      = 2UL;
+  block->root_slot        = 3UL;
+  block->block_id.uc[ 0 ] = 0xd8;
+  handle_replay( &ctx, REPLAY_SIG_SLOT_COMPLETED, &replay );
+  FD_TEST( ctx.highest_completed_slot==4UL );
+
+  block->slot             = 12UL;
+  block->parent_slot      = 4UL;
+  block->block_id.uc[ 0 ] = 0xdc;
+  handle_replay( &ctx, REPLAY_SIG_SLOT_COMPLETED, &replay );
+  FD_TEST( ctx.highest_completed_slot==4UL );
+
+  memcpy( block->block_id.uc, hash_12.uc, sizeof(hash_12) );
+  handle_replay( &ctx, REPLAY_SIG_SLOT_COMPLETED, &replay );
+  FD_TEST( ctx.highest_completed_slot==12UL );
+
+  memset( &replay, 0, sizeof(replay) );
+  block->root_slot                     = 3UL;
+  block->slot                          = 24UL;
+  block->parent_slot                   = 12UL;
+  block->footer                        = (fd_block_footer_t){ .has_skip_reward_cert=1, .has_notar_reward_cert=1 };
+  block->footer.skip_reward_cert.slot  = 16UL;
+  block->footer.notar_reward_cert.slot = 16UL;
+  fd_bls_set_insert( block->footer.skip_reward_cert.signer_set,  1UL );
+  fd_bls_set_insert( block->footer.notar_reward_cert.signer_set, 2UL );
+  ctx.epoch_slot_cnt = 16UL;
+  FD_TEST( !failover_reward_quorum( &ctx, block ) );
+  ctx.epoch_slot_cnt = 17UL;
+  FD_TEST( failover_reward_quorum( &ctx, block ) );
+  ctx.next_epoch_slot = 16UL;
+  FD_TEST( !failover_reward_quorum( &ctx, block ) );
+  ctx.next_epoch_slot = 20UL;
+  handle_replay( &ctx, REPLAY_SIG_SLOT_COMPLETED, &replay );
+  FD_TEST( ctx.highest_completed_slot==24UL );
+  FD_STORE( ulong, req, ULONG_MAX );
+  result = failover_adopt_hist( &ctx, &ctx.id_key, req, FD_VOTOR_ADOPT_EMPTY_SZ );
+  FD_TEST( result.result==FD_VOTOR_ADOPT_SUCCESS && result.vote_bound==27UL );
+  ctx.catchup_slot = 32UL;
+  result = failover_adopt_hist( &ctx, &ctx.id_key, req, FD_VOTOR_ADOPT_EMPTY_SZ );
+  FD_TEST( result.result==FD_VOTOR_ADOPT_SUCCESS && result.vote_bound==35UL && ctx.highest_completed_slot==24UL );
+
+  ulong own = fd_multi_epoch_leaders_get_next_slot( ctx.mleaders, 36UL, &ctx.id_key );
+  FD_TEST( own!=ULONG_MAX );
+  memset( &replay, 0, sizeof(replay) );
+  block->slot        = own;
+  block->parent_slot = own-1UL;
+  block->root_slot   = 3UL;
+  handle_replay( &ctx, REPLAY_SIG_SLOT_COMPLETED, &replay );
+  FD_TEST( ctx.highest_completed_slot==24UL );
+  result = failover_adopt_hist( &ctx, &ctx.id_key, req, FD_VOTOR_ADOPT_EMPTY_SZ );
+  FD_TEST( result.result==FD_VOTOR_ADOPT_SUCCESS && result.vote_bound==failover_window_bound( own ) );
+  failover_switched( &ctx );
+  FD_TEST( find_next_leader_slot( &ctx, 0UL )>=next_window( own ) );
+
+  ulong dead_own = fd_multi_epoch_leaders_get_next_slot( ctx.mleaders, next_window( own ), &ctx.id_key );
+  FD_TEST( dead_own!=ULONG_MAX );
+  memset( &replay, 0, sizeof(replay) );
+  replay.slot_dead.slot = dead_own;
+  handle_replay( &ctx, REPLAY_SIG_SLOT_DEAD, &replay );
+  result = failover_adopt_hist( &ctx, &ctx.id_key, req, FD_VOTOR_ADOPT_EMPTY_SZ );
+  FD_TEST( result.result==FD_VOTOR_ADOPT_SUCCESS && result.vote_bound==failover_window_bound( dead_own ) );
+  failover_switched( &ctx );
+  FD_TEST( find_next_leader_slot( &ctx, 0UL )>=next_window( dead_own ) );
+  hist_teardown( &ctx );
+
+  /* A standby that has not voted past its boot root adopts a cooperative
+     history without silencing the rest of its boot window, while real
+     local votes past the boot root still fence the window. */
+  epoch = hist_setup( &ctx );
+  fd_votor_pool_delete( fd_votor_pool_leave( ctx.pool ) );
+  fd_votor_loop_delete( fd_votor_loop_leave( ctx.votor ) );
+  ctx.pool  = fd_votor_pool_join( fd_votor_pool_new( pool_scratch, TEST_POOL_SLOT_MAX, QUIC_DGRAM_BURST, 42UL ) );
+  ctx.votor = fd_votor_loop_join( fd_votor_loop_new( votor_scratch, 64UL, 42UL ) );
+  FD_TEST( ctx.pool && ctx.votor );
+  fd_votor_pool_advance_epoch( ctx.pool, epoch, 0UL, 0UL );
+  fd_votor_loop_advance_epoch( ctx.votor, 400000000L, 0UL, 0UL, NULL );
+  ctx.boot_block_id          = (fd_block_id_t){ .slot = ULONG_MAX };
+  ctx.highest_completed_slot = ULONG_MAX;
+  ctx.shred_version          = 0;
+  FD_TEST( failover_consensus_bound( &ctx )==ULONG_MAX );
+  memset( &replay, 0, sizeof(replay) );
+  block->slot        = 101UL;
+  block->parent_slot = 100UL;
+  handle_replay( &ctx, REPLAY_SIG_SLOT_COMPLETED, &replay );
+  FD_TEST( ctx.boot_block_id.slot==101UL && ctx.highest_completed_slot==101UL );
+  fd_votor_loop_init( ctx.votor, &ctx.boot_block_id, 0L, 400000000L, (ushort)1, capture_sign_bls, NULL );
+  ctx.init = 1;
+
+  hist = (fd_votor_hist_t){ .anchor=101UL, .last_leader_slot=ULONG_MAX, .vote_bound=ULONG_MAX, .rec_cnt=1UL,
+                            .rec={{ .slot=102UL, .flags=FD_VOTOR_HIST_FLAG_VOTED | FD_VOTOR_HIST_FLAG_VOTED_NOTAR }} };
+  FD_TEST( !fd_votor_hist_ser( &hist, req, sizeof(req), &sz ) );
+  result = failover_adopt_hist( &ctx, &ctx.id_key, req, sz );
+  FD_TEST( result.result==FD_VOTOR_ADOPT_SUCCESS && result.vote_bound==ULONG_MAX );
+  ctx.id_keyswitch->failover = 1UL;
+  failover_switched( &ctx );
+  fd_votor_loop_set_bls_key( ctx.votor, 0UL, epoch->validators[ 0 ].bls_key );
+  fd_votor_pool_event_t notar_102 = { .kind = FD_VOTOR_POOL_EVENT_CERT_CREATED,
+                                      .cert_created = { .kind = FD_CERT_KIND_NOTAR, .notar = { .slot=102UL } } };
+  fd_votor_loop_handle_pool_event( ctx.votor, &notar_102, 0L );
+  FD_TEST( fd_votor_loop_poll_vote( ctx.votor, &vote, &reason ) && vote.kind==FD_VOTE_KIND_FINAL && fd_vote_slot( &vote )==102UL );
+  fd_votor_loop_handle_skip_timeout( ctx.votor, 103UL );
+  FD_TEST( fd_votor_loop_poll_vote( ctx.votor, &vote, &reason ) && vote.kind==FD_VOTE_KIND_SKIP && fd_vote_slot( &vote )==103UL );
+
+  fd_pubkey_t other = { .ul = { 9UL } };
+  result = failover_adopt_hist( &ctx, &other, req, sz );
+  FD_TEST( result.result==FD_VOTOR_ADOPT_SUCCESS && result.vote_bound==103UL );
+  hist_teardown( &ctx );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -3885,6 +4116,7 @@ main( int     argc,
   test_operator_switch_votes();
   test_adopt_refused_while_voting();
   test_export_leaves_consensus_alone();
+  test_takeover_bound();
   test_catchup_publishes_history();
   test_pruned_vote_not_sent( 1 );
   test_pruned_vote_not_sent( 0 );
