@@ -38,8 +38,8 @@ $(call make-unit-test,test_slow_loss,test_slow_loss,fd_waltz fd_util)
 $(call run-unit-test,test_slow_loss)
 
 # Composable QUIC primitives (TLS adapter, conn/HS primitives, zero-copy TX)
-$(call add-hdrs,fd_slow_tls.h)
-$(call add-objs,fd_slow_tls,fd_waltz)
+$(call add-hdrs,fd_slow_tls.h fd_slow_conn.h)
+$(call add-objs,fd_slow_tls fd_slow_conn,fd_waltz)
 
 # Fuzz targets
 ifdef FD_HAS_HOSTED
