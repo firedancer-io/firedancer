@@ -104,6 +104,18 @@ struct fd_epoch_leaders {
 };
 typedef struct fd_epoch_leaders fd_epoch_leaders_t;
 
+/* fd_leader_info_t identifies the leader of a slot.  sol_get_leaders
+   copies it to VM memory as is, so the layout is fixed by SIMD-0558. */
+
+struct fd_leader_info {
+  fd_pubkey_t identity;
+  fd_pubkey_t vote;
+};
+typedef struct fd_leader_info fd_leader_info_t;
+
+FD_STATIC_ASSERT( sizeof(fd_leader_info_t)==64UL,           "leader info size mismatch"   );
+FD_STATIC_ASSERT( offsetof(fd_leader_info_t, vote)==32UL,   "leader info layout mismatch" );
+
 FD_PROTOTYPES_BEGIN
 
 /* fd_epoch_leaders_{align,footprint} describe the required footprint

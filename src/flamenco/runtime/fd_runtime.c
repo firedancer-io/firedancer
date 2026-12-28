@@ -867,6 +867,25 @@ fd_features_prepopulate_upcoming( fd_bank_t *  bank,
   fd_features_restore( &bank->f.features, accdb, bank->accdb_fork_id, slot, epoch_schedule );
 }
 
+/* Cache the leader of the bank's slot for sol_get_leaders.  Executor
+   tiles cannot read fd_epoch_leaders_t themselves: it holds pointers
+   into the address space of the tile that built it. */
+static void
+fd_runtime_cache_leader_info( fd_bank_t * bank ) {
+  fd_epoch_leaders_t const * leaders  = fd_bank_epoch_leaders_query( bank, bank->f.epoch );
+  fd_pubkey_t const *        identity = fd_epoch_leaders_get     ( leaders, bank->f.slot );
+  fd_pubkey_t const *        vote     = fd_epoch_leaders_get_vote( leaders, bank->f.slot );
+  if( FD_UNLIKELY( !identity || !vote ) ) {
+    /* Only tests run without a leader schedule */
+    if( FD_UNLIKELY( FD_FEATURE_ACTIVE_BANK( bank, enable_get_leaders_syscall ) ) ) {
+      FD_LOG_CRIT(( "no leader for slot %lu", bank->f.slot ));
+    }
+    bank->f.leader_info = (fd_leader_info_t){0};
+    return;
+  }
+  bank->f.leader_info = (fd_leader_info_t){ .identity = *identity, .vote = *vote };
+}
+
 void
 fd_runtime_block_execute_prepare( fd_banks_t *         banks,
                                   fd_bank_t *          bank,
@@ -903,6 +922,7 @@ fd_runtime_block_execute_prepare( fd_banks_t *         banks,
   }
   fd_runtime_block_sysvar_update_pre_execute( bank, accdb, capture_ctx );
   FD_TEST( fd_sysvar_cache_validate( bank, accdb ) );
+  fd_runtime_cache_leader_info( bank );
 }
 
 static void

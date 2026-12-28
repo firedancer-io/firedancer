@@ -114,6 +114,8 @@ $(call make-unit-test,test_cost_model,tests/test_cost_model,fd_flamenco_test fd_
 $(call run-unit-test,test_cost_model)
 $(call make-unit-test,test_feature_activation,tests/test_feature_activation,fd_flamenco_test fd_flamenco fd_ballet fd_util)
 $(call run-unit-test,test_feature_activation)
+$(call make-unit-test,test_leader_info,tests/test_leader_info,fd_flamenco_test fd_flamenco fd_ballet fd_util)
+$(call run-unit-test,test_leader_info)
 endif
 
 $(call add-hdrs,fd_system_ids.h)
