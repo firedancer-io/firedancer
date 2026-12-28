@@ -1550,6 +1550,36 @@ test_reject( void ) {
   make_transaction( i, 1000001U, 500U, 11.0, sixty_two, "", NULL, NULL );
   FD_TEST( insert( i, pack )==FD_PACK_INSERT_REJECT_ACCOUNT_CNT );
 
+  /* 94 listed + fee payer + 2 programs = 97 accounts, one over the V1
+     limit before increase_tx_v1_account_lock_limit_128. */
+  char ninety_four[ 95 ];
+  for( ulong c=0UL; c<94UL; c++ ) ninety_four[ c ] = (char)('!'+c);
+  ninety_four[ 94 ] = '\0';
+
+  v1_limits->max_v1_account_locks = MAX_TX_ACCOUNT_LOCKS_V1_96;
+  fd_pack_set_block_limits( pack, v1_limits );
+
+  i++;
+  make_transaction( i, 1000001U, 500U, 11.0, ninety_four, "", NULL, NULL );
+  txn = TXN( &txnp_scratch[ i ] );
+  txn->transaction_version = FD_TXN_V1;
+  FD_TEST( insert( i, pack )==FD_PACK_INSERT_REJECT_ACCOUNT_CNT );
+
+  i++;
+  make_transaction( i, 1000001U, 500U, 11.0, ninety_four+1, "", NULL, NULL );
+  txn = TXN( &txnp_scratch[ i ] );
+  txn->transaction_version = FD_TXN_V1;
+  FD_TEST( insert( i, pack )==FD_PACK_INSERT_ACCEPT_NONVOTE_ADD );
+
+  v1_limits->max_v1_account_locks = MAX_TX_ACCOUNT_LOCKS;
+  fd_pack_set_block_limits( pack, v1_limits );
+
+  i++;
+  make_transaction( i, 1000001U, 500U, 11.0, ninety_four, "", NULL, NULL );
+  txn = TXN( &txnp_scratch[ i ] );
+  txn->transaction_version = FD_TXN_V1;
+  FD_TEST( insert( i, pack )==FD_PACK_INSERT_ACCEPT_NONVOTE_ADD );
+
   v1_limits->max_v1_account_locks = MAX_TX_ACCOUNT_LOCKS_V0;
   fd_pack_set_block_limits( pack, v1_limits );
 

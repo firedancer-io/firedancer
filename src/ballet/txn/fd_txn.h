@@ -77,7 +77,7 @@
    addresses loaded from address lookup tables.  Before
    increase_tx_v1_account_lock_limit_96 is activated V1 transaction are
    also limited to this. */
-#define FD_TXN_ACCT_ADDR_MAX    (96UL)
+#define FD_TXN_ACCT_ADDR_MAX    (128UL)
 #define FD_TXN_ACCT_ADDR_MAX_V0 (64UL)
 
 /* FD_TXN_ALT_ADDR_MAX: The (inclusive) maximum number of account
@@ -156,7 +156,11 @@
 /* BEGIN Agave limits */
 
 /* Maximum number of accounts that a transaction may lock. */
-#define MAX_TX_ACCOUNT_LOCKS         (96UL)
+#define MAX_TX_ACCOUNT_LOCKS         (128UL)
+/* Maximum number of accounts that a v1 transaction may lock after
+   increase_tx_v1_account_lock_limit_96 is activated and before
+   increase_tx_v1_account_lock_limit_128 is activated. */
+#define MAX_TX_ACCOUNT_LOCKS_V1_96   (96UL)
 /* Maximum number of accounts that a v0 or legacy transaction may
    lock. */
 #define MAX_TX_ACCOUNT_LOCKS_V0      (64UL)

@@ -105,7 +105,9 @@ struct fd_pack_limits {
 
   /* max_v1_account_locks is a consensus-critical limit on the number
      of accounts a V1 transaction may lock.  This is increased from 64
-     to 96 when increase_tx_v1_account_lock_limit_96 is activated.
+     to 96 when increase_tx_v1_account_lock_limit_96 is activated, and
+     from 96 to 128 when increase_tx_v1_account_lock_limit_128 is also
+     activated.
      Before the feature activation, pack must not pack transactions
      with more than 64 accounts.  Legacy and v0 transactions are always
      limited to MAX_TX_ACCOUNT_LOCKS_V0. */

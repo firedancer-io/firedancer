@@ -240,61 +240,61 @@ typedef struct fd_event_runtime_txn_account_diffs fd_event_runtime_txn_account_d
 
 /* One row per dispatched transaction (committable or not), with the execution results */
 struct fd_event_runtime_txn {
-  ulong                                bank_seq;                          /* Bank sequence number, counting from 1 within a run; the join key to block_completed. Not meaningful across restarts: scope by the stream's instance id from the connection's authentication metadata. 0 if unavailable. */
-  ulong                                slot;                              /* Bank slot in which this transaction was executed */
-  ulong                                index_in_slot;                     /* 0-indexed position of this transaction within its block */
-  ulong                                commit_index_in_slot;              /* 0-indexed commit-completion order within this slot */
-  uchar                                fec_merkle_root[ 32UL ];           /* FEC merkle root that was the current block_id of the bank when this txn was dispatched. All-zero on the leader path, which executes without FEC context. */
-  ulong                                epoch;                             /* Epoch the transaction was executed in */
-  uchar                                signature[ 64UL ];                 /* First signature of the transaction (64 bytes) */
-  uchar                                blockhash[ 32UL ];                 /* Blockhash referenced by the transaction */
-  uchar                                fee_payer[ 32UL ];                 /* Fee-payer pubkey */
-  int                                  is_bundle;                         /* True if the transaction is part of a bundle, false otherwise */
-  int                                  is_committable;                    /* True if the transaction was committable (landed on-chain) */
-  int                                  is_fees_only;                      /* True if the transaction landed but only fees were charged (e.g. account loading failure) */
-  int                                  txn_err;                           /* Transaction execution error */
-  int                                  exec_err;                          /* Instruction execution error; success unless txn_err = instruction_error */
-  int                                  exec_err_kind;                     /* Source kind of exec_err; none unless txn_err = instruction_error */
-  uint                                 exec_err_idx;                      /* Instruction index that failed (UINT_MAX if not applicable) */
-  uint                                 custom_err;                        /* Custom error code returned by the program (UINT_MAX if not applicable) */
-  ulong                                compute_unit_limit;                /* Compute unit limit requested by the transaction */
-  ulong                                compute_unit_price;                /* Compute unit price (micro-lamports per CU) requested by the transaction */
-  ulong                                compute_units_consumed;            /* compute_unit_limit minus the remaining compute meter at commit */
-  ulong                                heap_size;                         /* Requested heap size for the VM */
-  ulong                                num_builtin_instrs;                /* Number of builtin program instructions in the transaction */
-  ulong                                num_non_builtin_instrs;            /* Number of BPF (non-builtin) program instructions */
-  ulong                                loaded_accounts_data_size;         /* Total bytes of account data loaded for this transaction */
-  ulong                                loaded_accounts_data_size_limit;   /* Configured loaded-accounts-data-size limit for this transaction */
-  long                                 accounts_resize_delta;             /* Net delta in writable account data sizes during execution (negative when the writable account data net shrunk) */
-  ulong                                execution_fee;                     /* Execution (base) fee charged to the fee payer, pre-burn (50% is burned at settlement) */
-  ulong                                priority_fee;                      /* Priority fee charged to the fee payer, pre-burn (priority fees are not burned) */
-  ulong                                tips;                              /* Gross tips credited to tip accounts by this transaction, before the block-level tip commission */
-  ulong                                signature_count;                   /* Number of signatures in the transaction */
-  uint                                 cost_signature;                    /* Cost-tracker signature cost */
-  uint                                 cost_write_lock;                   /* Cost-tracker write-lock cost */
-  uint                                 cost_data_bytes;                   /* Cost-tracker data-bytes cost */
-  uint                                 cost_programs_execution;           /* Cost-tracker programs-execution cost */
-  uint                                 cost_loaded_accounts_data_size;    /* Cost-tracker loaded-accounts-data-size cost */
-  ulong                                cost_allocated_accounts_data_size; /* Allocated accounts data size from the cost tracker */
-  fd_event_runtime_txn_account_diffs_t account_diffs[ 96UL ];             /* Per-account diffs for writable accounts that were modified */
-  ulong                                account_diffs_cnt;                 /* Number of account_diffs entries (<= 96) */
-  uchar                                writable_accounts[ 96UL ][ 32UL ]; /* Every account the transaction locked as writable */
-  ulong                                writable_accounts_cnt;             /* Number of writable_accounts entries (<= 96) */
-  uchar                                readonly_accounts[ 96UL ][ 32UL ]; /* Every account the transaction locked as readonly, in account-order */
-  ulong                                readonly_accounts_cnt;             /* Number of readonly_accounts entries (<= 96) */
-  uchar                                program_ids[ 64UL ][ 32UL ];       /* Distinct program pubkeys invoked at the top level of this transaction */
-  ulong                                program_ids_cnt;                   /* Number of program_ids entries (<= 64) */
+  ulong                                bank_seq;                           /* Bank sequence number, counting from 1 within a run; the join key to block_completed. Not meaningful across restarts: scope by the stream's instance id from the connection's authentication metadata. 0 if unavailable. */
+  ulong                                slot;                               /* Bank slot in which this transaction was executed */
+  ulong                                index_in_slot;                      /* 0-indexed position of this transaction within its block */
+  ulong                                commit_index_in_slot;               /* 0-indexed commit-completion order within this slot */
+  uchar                                fec_merkle_root[ 32UL ];            /* FEC merkle root that was the current block_id of the bank when this txn was dispatched. All-zero on the leader path, which executes without FEC context. */
+  ulong                                epoch;                              /* Epoch the transaction was executed in */
+  uchar                                signature[ 64UL ];                  /* First signature of the transaction (64 bytes) */
+  uchar                                blockhash[ 32UL ];                  /* Blockhash referenced by the transaction */
+  uchar                                fee_payer[ 32UL ];                  /* Fee-payer pubkey */
+  int                                  is_bundle;                          /* True if the transaction is part of a bundle, false otherwise */
+  int                                  is_committable;                     /* True if the transaction was committable (landed on-chain) */
+  int                                  is_fees_only;                       /* True if the transaction landed but only fees were charged (e.g. account loading failure) */
+  int                                  txn_err;                            /* Transaction execution error */
+  int                                  exec_err;                           /* Instruction execution error; success unless txn_err = instruction_error */
+  int                                  exec_err_kind;                      /* Source kind of exec_err; none unless txn_err = instruction_error */
+  uint                                 exec_err_idx;                       /* Instruction index that failed (UINT_MAX if not applicable) */
+  uint                                 custom_err;                         /* Custom error code returned by the program (UINT_MAX if not applicable) */
+  ulong                                compute_unit_limit;                 /* Compute unit limit requested by the transaction */
+  ulong                                compute_unit_price;                 /* Compute unit price (micro-lamports per CU) requested by the transaction */
+  ulong                                compute_units_consumed;             /* compute_unit_limit minus the remaining compute meter at commit */
+  ulong                                heap_size;                          /* Requested heap size for the VM */
+  ulong                                num_builtin_instrs;                 /* Number of builtin program instructions in the transaction */
+  ulong                                num_non_builtin_instrs;             /* Number of BPF (non-builtin) program instructions */
+  ulong                                loaded_accounts_data_size;          /* Total bytes of account data loaded for this transaction */
+  ulong                                loaded_accounts_data_size_limit;    /* Configured loaded-accounts-data-size limit for this transaction */
+  long                                 accounts_resize_delta;              /* Net delta in writable account data sizes during execution (negative when the writable account data net shrunk) */
+  ulong                                execution_fee;                      /* Execution (base) fee charged to the fee payer, pre-burn (50% is burned at settlement) */
+  ulong                                priority_fee;                       /* Priority fee charged to the fee payer, pre-burn (priority fees are not burned) */
+  ulong                                tips;                               /* Gross tips credited to tip accounts by this transaction, before the block-level tip commission */
+  ulong                                signature_count;                    /* Number of signatures in the transaction */
+  uint                                 cost_signature;                     /* Cost-tracker signature cost */
+  uint                                 cost_write_lock;                    /* Cost-tracker write-lock cost */
+  uint                                 cost_data_bytes;                    /* Cost-tracker data-bytes cost */
+  uint                                 cost_programs_execution;            /* Cost-tracker programs-execution cost */
+  uint                                 cost_loaded_accounts_data_size;     /* Cost-tracker loaded-accounts-data-size cost */
+  ulong                                cost_allocated_accounts_data_size;  /* Allocated accounts data size from the cost tracker */
+  fd_event_runtime_txn_account_diffs_t account_diffs[ 128UL ];             /* Per-account diffs for writable accounts that were modified */
+  ulong                                account_diffs_cnt;                  /* Number of account_diffs entries (<= 128) */
+  uchar                                writable_accounts[ 128UL ][ 32UL ]; /* Every account the transaction locked as writable */
+  ulong                                writable_accounts_cnt;              /* Number of writable_accounts entries (<= 128) */
+  uchar                                readonly_accounts[ 128UL ][ 32UL ]; /* Every account the transaction locked as readonly, in account-order */
+  ulong                                readonly_accounts_cnt;              /* Number of readonly_accounts entries (<= 128) */
+  uchar                                program_ids[ 64UL ][ 32UL ];        /* Distinct program pubkeys invoked at the top level of this transaction */
+  ulong                                program_ids_cnt;                    /* Number of program_ids entries (<= 64) */
 };
 typedef struct fd_event_runtime_txn fd_event_runtime_txn_t;
 
-#define FD_EVENT_RUNTIME_TXN_ACCOUNT_DIFFS_MAX (96UL)
-#define FD_EVENT_RUNTIME_TXN_WRITABLE_ACCOUNTS_MAX (96UL)
-#define FD_EVENT_RUNTIME_TXN_READONLY_ACCOUNTS_MAX (96UL)
+#define FD_EVENT_RUNTIME_TXN_ACCOUNT_DIFFS_MAX (128UL)
+#define FD_EVENT_RUNTIME_TXN_WRITABLE_ACCOUNTS_MAX (128UL)
+#define FD_EVENT_RUNTIME_TXN_READONLY_ACCOUNTS_MAX (128UL)
 #define FD_EVENT_RUNTIME_TXN_PROGRAM_IDS_MAX (64UL)
 
 /* Worst-case encoded size of a runtime_txn event (envelope + Event
    submsg + inner submsg + all fields, padded for encoder slack). */
-#define FD_EVENT_RUNTIME_TXN_BUF_MAX (33163UL)
+#define FD_EVENT_RUNTIME_TXN_BUF_MAX (43083UL)
 
 /* Why the block was ruled invalid; not_dead otherwise. Blocks this validator produced are never dead: they do not go through replay's block checks. A block invalid for several independent reasons records the first one detected locally, which can differ across validators for the same block. */
 #define FD_EVENT_BLOCK_COMPLETED_DEAD_REASON_NOT_DEAD                    (1) /* Not ruled invalid. */
@@ -472,19 +472,19 @@ struct fd_event_block_completed {
   uint                                               repair_request_shred_block_id_count;       /* Alpenglow ShredForBlockId requests, analogous to legacy window requests. Asks a peer for a specific missing shred, addressed by the block id it belongs to. Always 0 before alpenglow and for leader blocks. */
   uint                                               repair_request_parent_count;               /* Alpenglow ParentAndFecCount requests, analogous to legacy orphan requests. Asks a peer for the block's parent and its FEC set count. Always 0 before alpenglow and for leader blocks. */
   uint                                               repair_request_fec_root_count;             /* Alpenglow FecRoot requests: asks a peer for a FEC set's merkle root for a specified FEC set index. Always 0 before alpenglow and for leader blocks. */
-  ulong                                              exec_task_timing_cnt;                      /* Number of exec_task_timing entries (<= 781107) */
-  ulong                                              exec_task_timing_nested_cnt;               /* Number of exec_task_timing_nested entries (<= 682998) */
+  ulong                                              exec_task_timing_cnt;                      /* Number of exec_task_timing entries (<= 785095) */
+  ulong                                              exec_task_timing_nested_cnt;               /* Number of exec_task_timing_nested entries (<= 686986) */
   fd_event_block_completed_txn_timing_t              txn_timing[ 98039UL ];                     /* Per-transaction timestamps, one entry per transaction in block order. Replayed blocks: stamped by the replay scheduler. Leader blocks: stamped by the production pipeline. Columns exclusive to the other path are 0. Empty on dead and abandoned replay rows; an abandoned leader block reports the transactions mixed into the block before production was abandoned. Otherwise best-effort: empty when no capture slot was free (more than 16 blocks replaying at once) or the production timing table was unavailable. Empty does not mean the block had no transactions. (dynamic: stored at end, shipped at used length) */
-  fd_event_block_completed_exec_task_timing_t        exec_task_timing[ 781107UL ];              /* The exec tile tasks other than transaction execution and signature verification, one entry per task in dispatch order. Together with the tile indices in txn_timing this accounts for every busy interval of every exec tile, with one exception: a block demoted off its scheduler lane redoes its LtHash work once promoted again, and the LtHash tasks from before the demotion are not listed. Durations are as the scheduler sees them, from dispatch to the result landing, so they include the return hop and replay's polling delay. Empty on leader blocks and on dead and abandoned rows, and best-effort like txn_timing when no capture slot was free. (dynamic: stored at end, shipped at used length) */
-  fd_event_block_completed_exec_task_timing_nested_t exec_task_timing_nested[ 682998UL ];       /* Entries of the arrays nested in exec_task_timing elements, in element order (dynamic: stored at end, shipped at used length) */
+  fd_event_block_completed_exec_task_timing_t        exec_task_timing[ 785095UL ];              /* The exec tile tasks other than transaction execution and signature verification, one entry per task in dispatch order. Together with the tile indices in txn_timing this accounts for every busy interval of every exec tile, with one exception: a block demoted off its scheduler lane redoes its LtHash work once promoted again, and the LtHash tasks from before the demotion are not listed. Durations are as the scheduler sees them, from dispatch to the result landing, so they include the return hop and replay's polling delay. Empty on leader blocks and on dead and abandoned rows, and best-effort like txn_timing when no capture slot was free. (dynamic: stored at end, shipped at used length) */
+  fd_event_block_completed_exec_task_timing_nested_t exec_task_timing_nested[ 686986UL ];       /* Entries of the arrays nested in exec_task_timing elements, in element order (dynamic: stored at end, shipped at used length) */
 };
 typedef struct fd_event_block_completed fd_event_block_completed_t;
 
 #define FD_EVENT_BLOCK_COMPLETED_PREFIX_SZ (offsetof(fd_event_block_completed_t, txn_timing))
 
 #define FD_EVENT_BLOCK_COMPLETED_TXN_TIMING_MAX (98039UL)
-#define FD_EVENT_BLOCK_COMPLETED_EXEC_TASK_TIMING_MAX (781107UL)
-#define FD_EVENT_BLOCK_COMPLETED_EXEC_TASK_TIMING_NESTED_MAX (682998UL)
+#define FD_EVENT_BLOCK_COMPLETED_EXEC_TASK_TIMING_MAX (785095UL)
+#define FD_EVENT_BLOCK_COMPLETED_EXEC_TASK_TIMING_NESTED_MAX (686986UL)
 #define FD_EVENT_BLOCK_COMPLETED_EXEC_TASK_TIMING_NESTED_ELEM_MAX (32UL)
 
 FD_STATIC_ASSERT( sizeof(((fd_event_block_completed_t *)0)->txn_timing[0])%8UL==0UL, block_completed_txn_timing_align );
@@ -505,7 +505,7 @@ fd_event_block_completed_footprint( fd_event_block_completed_t const * msg ) {
 
 /* Worst-case encoded size of a block_completed event (envelope + Event
    submsg + inner submsg + all fields, padded for encoder slack). */
-#define FD_EVENT_BLOCK_COMPLETED_BUF_MAX (88403833UL)
+#define FD_EVENT_BLOCK_COMPLETED_BUF_MAX (88802633UL)
 
 /* Snapshot production result. */
 #define FD_EVENT_SNAPSHOT_CREATED_RESULT_SUCCESS                       (1) /* The snapshot was produced and published to the local snapshot directory. */
@@ -1422,8 +1422,8 @@ fd_event_report_runtime_txn( fd_event_runtime_txn_t const * msg ) {
 static inline void
 fd_event_report_block_completed( fd_event_block_completed_t const * msg ) {
   FD_TEST( msg->txn_timing_cnt<=98039UL );
-  FD_TEST( msg->exec_task_timing_cnt<=781107UL );
-  FD_TEST( msg->exec_task_timing_nested_cnt<=682998UL );
+  FD_TEST( msg->exec_task_timing_cnt<=785095UL );
+  FD_TEST( msg->exec_task_timing_nested_cnt<=686986UL );
   fd_event_report_iov_t iov[] = {
     { (void const *)msg, FD_EVENT_BLOCK_COMPLETED_PREFIX_SZ },
     { (void const *)msg->txn_timing, msg->txn_timing_cnt*sizeof(msg->txn_timing[0]) },

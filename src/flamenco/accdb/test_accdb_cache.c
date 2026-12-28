@@ -87,13 +87,13 @@ main( int     argc,
   }
   FD_LOG_NOTICE(( "1 MiB edge case: correctly returned failure" ));
 
-  /* The class minimums, written out.  A transaction acquires up to 96
-     accounts and a bundle up to 480. */
+  /* The class minimums, written out.  A transaction acquires up to 128
+     accounts and a bundle up to 640. */
 
   for( int bundle=0; bundle<2; bundle++ ) {
     ulong acct_max = fd_accdb_cache_acquire_acct_max( bundle );
-    ulong small    = bundle ? 960UL : 192UL;
-    ulong large    = bundle ? 795UL : 288UL;
+    ulong small    = bundle ? 1280UL : 256UL;
+    ulong large    = bundle ? 955UL : 384UL;
 
     ulong minimum = 0UL;
     for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
