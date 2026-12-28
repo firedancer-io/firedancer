@@ -934,7 +934,7 @@ fd_toml_parse_inline_table( fd_toml_parser_t * parser ) {
   parser->key[ parser->key_len++ ] = '.';
   parser->key[ parser->key_len   ] = '\x00';
 
-  while( SUB_PARSE( fd_toml_parse_inline_table_keyvals( parser ) ) ) {}
+  SUB_PARSE( fd_toml_parse_inline_table_keyvals( parser ) );
 
   fd_toml_parse_ws( parser );
   EXPECT_CHAR( '}' );
