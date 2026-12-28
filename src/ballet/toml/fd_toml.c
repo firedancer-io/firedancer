@@ -1029,8 +1029,11 @@ static int
 fd_toml_parse_dec_int( fd_toml_parser_t * parser ) {
   fd_toml_dec_t dec = {0};
   if( FD_UNLIKELY( !fd_toml_parse_dec_int_( parser, &dec ) ) ) return 0;
-  long val = (long)dec.res;
-       val = fd_long_if( dec.neg, -val, val );
+  if( FD_UNLIKELY( dec.res>(ulong)LONG_MAX+(ulong)dec.neg ) ) {
+    parser->error = FD_TOML_ERR_RANGE;
+    return 0;
+  }
+  long val = (long)fd_ulong_if( dec.neg, -dec.res, dec.res );
   if( FD_UNLIKELY( !fd_pod_insert_long( parser->pod, parser->key, val ) ) ) {
     parser->error = FD_TOML_ERR_POD;
     return 0;
@@ -1059,7 +1062,7 @@ fd_toml_parse_hex_int( fd_toml_parser_t * parser ) {
       if( FD_UNLIKELY( !fd_isxdigit( parser->c.data[0] ) ) ) return 0;
     } else {
       if( !fd_isxdigit( digit ) ) break;
-      if( FD_UNLIKELY( res>>60 ) ) {
+      if( FD_UNLIKELY( res>>59 ) ) {
         parser->error = FD_TOML_ERR_RANGE;
         return 0;
       }
@@ -1105,7 +1108,7 @@ fd_toml_parse_oct_int( fd_toml_parser_t * parser ) {
       if( FD_UNLIKELY( !fd_toml_is_odigit( parser->c.data[0] ) ) ) return 0;
     } else {
       if( !fd_toml_is_odigit( digit ) ) break;
-      if( FD_UNLIKELY( res>>61 ) ) {
+      if( FD_UNLIKELY( res>>60 ) ) {
         parser->error = FD_TOML_ERR_RANGE;
         return 0;
       }
@@ -1153,7 +1156,7 @@ fd_toml_parse_bin_int( fd_toml_parser_t * parser ) {
       if( FD_UNLIKELY( !fd_toml_is_bdigit( parser->c.data[0] ) ) ) return 0;
     } else {
       if( !fd_toml_is_bdigit( digit ) ) break;
-      if( FD_UNLIKELY( res>>63 ) ) {
+      if( FD_UNLIKELY( res>>62 ) ) {
         parser->error = FD_TOML_ERR_RANGE;
         return 0;
       }
