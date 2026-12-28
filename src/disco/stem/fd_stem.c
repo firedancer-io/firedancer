@@ -216,6 +216,10 @@
 #define STEM_NEVER_PARK 0
 #endif
 
+#ifndef FD_SLEEP_LINGER_NS
+#define FD_SLEEP_LINGER_NS (0L)
+#endif
+
 #if STEM_ALWAYS_PARK && STEM_NEVER_PARK
 #error "STEM_ALWAYS_PARK and STEM_NEVER_PARK are exclusive"
 #endif
