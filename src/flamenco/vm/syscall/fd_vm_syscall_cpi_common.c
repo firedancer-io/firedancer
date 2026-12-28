@@ -1,8 +1,8 @@
-/* This file contains all the logic that is common to both the C and Rust
-   CPI syscalls (sol_invoke_signed_{rust/c}). As such, all of the functions in
-   here are templated and will be instantiated for both the C and Rust CPI ABIs.
+/* This file contains all the logic that is common to the C, Rust, and v2
+   CPI syscalls (sol_invoke_signed_{rust/c/v2}). As such, all of the functions in
+   here are templated and will be instantiated for each CPI ABI.
 
-   The only difference between the C and Rust CPI syscalls is the ABI data layout
+   The only difference between the CPI syscalls is the ABI data layout
    of the parameters to these calls - all the logic is identical. As such, we have
    defined a series of macros to abstract away the ABI differences from the CPI implementation.
 
@@ -273,6 +273,23 @@ VM_SYSCALL_CPI_TRANSLATE_AND_UPDATE_ACCOUNTS_FUNC(
       ////// BEGIN from_account_info
 
       fd_vm_acc_region_meta_t * acc_region_meta = &vm->acc_region_metas[index_in_caller];
+
+      #ifdef VM_SYSCALL_CPI_ACC_INFO_ACCOUNT_VADDR
+      /* v2 ABI
+         https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L567-L627 */
+      (void)acct_infos_va;
+      ulong account_vaddr = VM_SYSCALL_CPI_ACC_INFO_ACCOUNT_VADDR( vm, (account_infos + j) );
+      /* Max msg_sz: 44 + 18 + 18 = 80 < 127 */
+      VM_SYSCALL_CPI_CHECK_ACCOUNT_INFO_POINTER_FIELD_MAX_54( vm, account_vaddr, acc_region_meta->vm_addr, "account" );
+
+      fd_vm_runtime_account_t * runtime_account =
+        FD_VM_MEM_HADDR_ST( vm, account_vaddr, FD_VM_RUNTIME_ACCOUNT_ALIGN, FD_VM_RUNTIME_ACCOUNT_SIZE );
+      void * data_len = (uchar *)runtime_account + offsetof(fd_vm_runtime_account_t, data_len);
+      caller_account->lamports         = (uchar *)runtime_account + offsetof(fd_vm_runtime_account_t, lamports);
+      caller_account->owner            = fd_type_pun( runtime_account->owner );
+      caller_account->vm_data_vaddr    = acc_region_meta->vm_data_addr;
+      caller_account->ref_to_len_in_vm = data_len;
+      #else
       /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L377-L388 */
       /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L377-L382 */
       ulong expected_pubkey_vaddr = acc_region_meta->vm_key_addr;
@@ -351,6 +368,7 @@ VM_SYSCALL_CPI_TRANSLATE_AND_UPDATE_ACCOUNTS_FUNC(
          C ABI:    https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L542-L543 */
       void * data_len = FD_VM_MEM_HADDR_ST( vm, data_len_vaddr, 1UL, sizeof(ulong) );
       caller_account->ref_to_len_in_vm = data_len;
+      #endif
 
       /* Rust ABI: https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L447-L457
          C ABI:    https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L544-L554
@@ -459,7 +477,7 @@ VM_SYSCALL_CPI_UPDATE_CALLER_ACC_FUNC( fd_vm_t *                          vm,
   return FD_VM_SUCCESS;
 }
 
-/* fd_vm_syscall_cpi_{rust/c} is the entrypoint for the sol_invoke_signed_{rust/c} syscalls.
+/* fd_vm_syscall_cpi_{rust/c/v2} is the entrypoint for the sol_invoke_signed_{rust/c/v2} syscalls.
 
 The bulk of the high-level logic mirrors Solana's cpi_common entrypoint function at
 https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L981-L1093
@@ -671,7 +689,7 @@ VM_SYSCALL_CPI_ENTRYPOINT( void *  _vm,
     /* Translate each pubkey address specified in account_infos.
        Failed translation should lead to an access violation and
        implies that obviously bad account_info has been supplied. */
-      acct_info_keys[ acct_idx ] = FD_VM_MEM_HADDR_LD( vm, acc_infos[ acct_idx ].pubkey_addr, alignof(uchar), sizeof(fd_pubkey_t) );
+      acct_info_keys[ acct_idx ] = FD_VM_MEM_HADDR_LD( vm, VM_SYSCALL_CPI_ACC_INFO_PUBKEY_VADDR( vm, (acc_infos + acct_idx) ), alignof(uchar), sizeof(fd_pubkey_t) );
   }
 
   /* translate_accounts_common ***************************************************************
