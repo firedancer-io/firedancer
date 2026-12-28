@@ -2552,6 +2552,13 @@ fd_feature_id_t const ids[] = {
     .implemented               = 1,
     .cleaned_up                = 0 },
 
+  { .index                     = offsetof(fd_features_t, invoke_signed_v2)>>3,
+    .id                        = {"\xed\x91\x60\x69\x3d\x3b\xa0\x0a\xda\xbc\x4f\xbe\x86\xbd\x1d\x29\x66\x02\x3d\x88\x12\xb0\xb8\x94\x41\xcf\xe4\x8f\x1a\x43\x54\xd2"},
+                                 /* GzNCNwQRTZdmHuhgfQ7PYFYX57Sd6Y2is1f5JeDDJTeZ */
+    .name                      = "invoke_signed_v2",
+    .implemented               = 1,
+    .cleaned_up                = 0 },
+
   { .index = ULONG_MAX }
 };
 
@@ -2564,7 +2571,7 @@ typedef struct fd_feature_id_lookup_entry fd_feature_id_lookup_entry_t;
 #define MAP_PERFECT_NAME      fd_feature_id_lookup
 #define MAP_PERFECT_LG_TBL_SZ 13
 #define MAP_PERFECT_T         fd_feature_id_lookup_entry_t
-#define MAP_PERFECT_HASH_C    5551U
+#define MAP_PERFECT_HASH_C    6245U
 #define MAP_PERFECT_HASH_PP( u ) (((MAP_PERFECT_HASH_C*(((u)^((u)>>32))&UINT_MAX))&UINT_MAX)>>(32-(MAP_PERFECT_LG_TBL_SZ)))
 #define MAP_PERFECT_HASH_R( u )  ((MAP_PERFECT_HASH_C*(uint)((u)^((u)>>32)))>>(32-(MAP_PERFECT_LG_TBL_SZ)))
 #define MAP_PERFECT_KEY_T     ulong
@@ -2895,6 +2902,7 @@ typedef struct fd_feature_id_lookup_entry fd_feature_id_lookup_entry_t;
 #define MAP_PERFECT_322 0x1226bf62f32a775dUL, .val = &ids[322]
 #define MAP_PERFECT_323 0xeadf7c4a2aa1ebafUL, .val = &ids[323]
 #define MAP_PERFECT_324 0x23762ccdb0899b06UL, .val = &ids[324]
+#define MAP_PERFECT_325 0x0aa03b3d696091edUL, .val = &ids[325]
 
 #include "../../util/tmpl/fd_map_perfect.c"
 
@@ -3230,4 +3238,5 @@ FD_STATIC_ASSERT( offsetof( fd_features_t, raise_block_limit_200ms_100m         
 FD_STATIC_ASSERT( offsetof( fd_features_t, reject_unregistered_static_syscalls                     )>>3==322UL, layout );
 FD_STATIC_ASSERT( offsetof( fd_features_t, increase_tx_v1_account_lock_limit_128                   )>>3==323UL, layout );
 FD_STATIC_ASSERT( offsetof( fd_features_t, enable_get_leaders_syscall                              )>>3==324UL, layout );
+FD_STATIC_ASSERT( offsetof( fd_features_t, invoke_signed_v2                                        )>>3==325UL, layout );
 FD_STATIC_ASSERT( sizeof( fd_features_t )>>3==FD_FEATURE_ID_CNT, layout );
