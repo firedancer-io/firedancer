@@ -181,16 +181,25 @@ init( config_t const * config ) {
 }
 
 static void
-cmdline( char * buf,
+cmdline( ulong  pid,
+         char * buf,
          ulong  buf_sz ) {
-  FILE * fp = fopen( "/proc/self/cmdline", "r" );
-  if( FD_UNLIKELY( !fp ) ) FD_LOG_ERR(( "error opening `/proc/self/cmdline` (%i-%s)", errno, fd_io_strerror( errno ) ));
+  fd_cstr_ncpy( buf, "<unknown>", buf_sz );
 
-  ulong read = fread( buf, 1UL, buf_sz - 1UL, fp );
-  if( FD_UNLIKELY( ferror( fp ) ) ) FD_LOG_ERR(( "error reading `/proc/self/cmdline` (%i-%s)", errno, fd_io_strerror( errno ) ));
-  if( FD_UNLIKELY( fclose( fp ) ) ) FD_LOG_ERR(( "error closing `/proc/self/cmdline` (%i-%s)", errno, fd_io_strerror( errno ) ));
+  char path[ PATH_MAX ];
+  FD_TEST( fd_cstr_printf_check( path, PATH_MAX, NULL, "/proc/%lu/cmdline", pid ) );
+  FILE * fp = fopen( path, "r" );
+  if( FD_UNLIKELY( !fp ) ) {
+    if( FD_LIKELY( errno==ENOENT || errno==ESRCH ) ) return; /* process exited */
+    FD_LOG_ERR(( "error opening `%s` (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+  }
 
-  buf[ read ] = '\0';
+  ulong read     = fread( buf, 1UL, buf_sz - 1UL, fp );
+  int   read_err = ferror( fp ) ? errno : 0;
+  if( FD_UNLIKELY( fclose( fp ) ) ) FD_LOG_ERR(( "error closing `%s` (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+  if( FD_UNLIKELY( read_err && read_err!=ESRCH ) ) FD_LOG_ERR(( "error reading `%s` (%i-%s)", path, read_err, fd_io_strerror( read_err ) ));
+
+  if( FD_LIKELY( read ) ) buf[ read ] = '\0';
 }
 
 static void
@@ -216,14 +225,13 @@ warn_mount_users( char const * mount_path ) {
       FD_LOG_ERR(( "error opening `%s` (%i-%s)", path, errno, fd_io_strerror( errno ) ));
     }
 
-    char self_cmdline[ PATH_MAX ];
-    cmdline( self_cmdline, PATH_MAX );
-
     char line[ 4096 ];
     while( FD_LIKELY( fgets( line, 4096, fp ) ) ) {
       if( FD_UNLIKELY( strlen( line )==4095 ) ) FD_LOG_ERR(( "line too long in `%s`", path ));
       if( FD_UNLIKELY( strstr( line, mount_path ) ) ) {
-        FD_LOG_WARNING(( "process `%lu`:`%s` has a file descriptor open in `%s`", pid, self_cmdline, mount_path ));
+        char proc_cmdline[ PATH_MAX ];
+        cmdline( pid, proc_cmdline, PATH_MAX );
+        FD_LOG_WARNING(( "process `%lu`:`%s` has a file mapped in `%s`", pid, proc_cmdline, mount_path ));
         break;
       }
     }
