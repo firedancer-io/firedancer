@@ -64,6 +64,15 @@ typedef struct fd_stake_accum fd_stake_accum_t;
 struct fd_stake_accum_map_private;
 typedef struct fd_stake_accum_map_private fd_stake_accum_map_t;
 
+/* Scratch for loading and validating one program during deployment or
+   migration. */
+struct fd_bpf_deploy_scratch {
+  uchar rodata        [ FD_RUNTIME_ACC_SZ_MAX     ] __attribute__((aligned(FD_SBPF_PROG_RODATA_ALIGN)));
+  uchar sbpf_footprint[ FD_SBPF_PROGRAM_FOOTPRINT ] __attribute__((aligned(alignof(fd_sbpf_program_t))));
+  uchar programdata   [ FD_RUNTIME_ACC_SZ_MAX     ] __attribute__((aligned(FD_ACCOUNT_REC_ALIGN)));
+};
+typedef struct fd_bpf_deploy_scratch fd_bpf_deploy_scratch_t;
+
 /* Staging memory for bpf migration.  This is used to store and stage
    various accounts which is required for deploying a new BPF program at
    the epoch boundary.
@@ -79,13 +88,7 @@ struct fd_runtime_stack_bpf_migration {
   fd_tmp_account_t new_target_program_data;
   fd_tmp_account_t empty;
 
-  /* Staging memory for ELF validation during BPF program
-     migrations. */
-  struct {
-    uchar rodata        [ FD_RUNTIME_ACC_SZ_MAX     ] __attribute__((aligned(FD_SBPF_PROG_RODATA_ALIGN)));
-    uchar sbpf_footprint[ FD_SBPF_PROGRAM_FOOTPRINT ] __attribute__((aligned(alignof(fd_sbpf_program_t))));
-    uchar programdata   [ FD_RUNTIME_ACC_SZ_MAX     ] __attribute__((aligned(FD_ACCOUNT_REC_ALIGN)));
-  } progcache_validate;
+  fd_bpf_deploy_scratch_t progcache_validate;
 };
 typedef struct fd_runtime_stack_bpf_migration fd_runtime_stack_bpf_migration_t;
 

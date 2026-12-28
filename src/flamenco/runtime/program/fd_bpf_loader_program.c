@@ -97,13 +97,12 @@ calculate_heap_cost( ulong heap_size, ulong heap_cost ) {
   #undef KIBIBYTE_MUL_PAGES_SUB_1
 }
 
-static int
-deploy_program( fd_exec_instr_ctx_t *     instr_ctx,
-                uchar const *             programdata,
-                ulong                     programdata_size,
-                int                       disable_sbpf_v0_v1_v2_deployment,
-                int                       reject_unregistered_static_syscalls,
-                fd_bpf_deploy_scratch_t * scratch ) {
+int
+fd_deploy_program( fd_exec_instr_ctx_t * instr_ctx,
+                   uchar const *         programdata,
+                   ulong                 programdata_size,
+                   int                   disable_sbpf_v0_v1_v2_deployment,
+                   int                   reject_unregistered_static_syscalls ) {
   int deploy_mode = 1;
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/runtime/src/bank.rs#L2102-L2112 */
@@ -133,7 +132,8 @@ deploy_program( fd_exec_instr_ctx_t *     instr_ctx,
     return FD_EXECUTOR_INSTR_ERR_INVALID_ACC_DATA;
   }
 
-  fd_sbpf_program_t * prog = fd_sbpf_program_new( scratch->sbpf_footprint, elf_info, scratch->rodata );
+  fd_bpf_deploy_scratch_t * scratch = instr_ctx->runtime->bpf_deploy;
+  fd_sbpf_program_t *       prog    = fd_sbpf_program_new( scratch->sbpf_footprint, elf_info, scratch->rodata );
   if( FD_UNLIKELY( !prog ) ) {
     FD_LOG_ERR(( "fd_sbpf_program_new() failed" ));
   }
@@ -184,16 +184,6 @@ deploy_program( fd_exec_instr_ctx_t *     instr_ctx,
   }
 
   return FD_EXECUTOR_INSTR_SUCCESS;
-}
-
-int
-fd_deploy_program( fd_exec_instr_ctx_t * instr_ctx,
-                   uchar const *         programdata,
-                   ulong                 programdata_size,
-                   int                   disable_sbpf_v0_v1_v2_deployment,
-                   int                   reject_unregistered_static_syscalls ) {
-  fd_bpf_deploy_scratch_t * scratch = fd_bpf_frames_deploy_scratch( instr_ctx->runtime->bpf_frames );
-  return deploy_program( instr_ctx, programdata, programdata_size, disable_sbpf_v0_v1_v2_deployment, reject_unregistered_static_syscalls, scratch );
 }
 
 /* SIMD-0500 finalize gate: when the feature is active and the ELF
@@ -398,10 +388,10 @@ common_close_account( fd_pubkey_t *         authority_address,
 /* Every loader-owned BPF program goes through this function, which goes into the VM.
 
    https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L185-L526 */
-static int
-bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
-             fd_progcache_rec_t const * cache_entry,
-             uchar                      is_deprecated ) {
+int
+fd_bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
+                fd_progcache_rec_t const * cache_entry,
+                uchar                      is_deprecated ) {
   long const regime0 = fd_tickcount();
 
   int err = FD_EXECUTOR_INSTR_SUCCESS;
@@ -663,20 +653,6 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
     instr_ctx->runtime->metrics.cpi_commit_cum_ticks  += (ulong)( regime3-regime2 );
   }
 
-  return err;
-}
-
-int
-fd_bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
-                fd_progcache_rec_t const * cache_entry,
-                uchar                      is_deprecated ) {
-  /* Tiles holding frames can wait on the program cache spill lock, so
-     its holder must never wait for a frame. */
-  fd_runtime_t * runtime = instr_ctx->runtime;
-  uchar *        frame   = fd_bpf_frames_acquire( runtime->bpf_frames, fd_progcache_spill_held( runtime->progcache ) );
-  runtime->bpf_loader_serialization.frame[ runtime->instr.stack_sz-1UL ] = frame;
-  int err = bpf_execute( instr_ctx, cache_entry, is_deprecated );
-  fd_bpf_frames_release( runtime->bpf_frames, frame );
   return err;
 }
 

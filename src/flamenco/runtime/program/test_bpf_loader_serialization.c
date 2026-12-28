@@ -520,12 +520,8 @@ setup_instr_ctx( fixture_input_t const * in,
                                        in->instr_accounts[i].is_signer );
   }
 
-  /* This test calls fd_bpf_loader_input_serialize_parameters directly,
-     bypassing fd_instr_stack_push and fd_bpf_execute.  The serializer
-     writes into the frame of the current stack level, so set stack_sz to
-     1 and take that frame. */
+  /* These tests call the serializer without fd_instr_stack_push. */
   runtime->instr.stack_sz = 1;
-  runtime->bpf_loader_serialization.frame[ 0 ] = fd_bpf_frames_acquire( runtime->bpf_frames, 0 );
 
   fd_memset( instr_ctx, 0, sizeof(fd_exec_instr_ctx_t) );
   instr_ctx->instr   = g_info;
@@ -647,7 +643,6 @@ run_fixture( fd_svm_mini_t * mini,
     }
   }
 
-  fd_bpf_frames_release( ctx->runtime->bpf_frames, ctx->runtime->bpf_loader_serialization.frame[ 0 ] );
   cleanup_instr_ctx( in, alloc, storage );
 
   return ok ? 0 : -1;
@@ -714,7 +709,7 @@ test_touched_case( fd_svm_mini_t * mini,
 
   ulong                   pre_lens[ FD_TXN_INSTR_ACCT_MAX ];
   static fd_vm_input_region_t regions[ 1000 ];
-  uint                    region_cnt = 0U;
+  uint                    region_cnt;
   fd_vm_acc_region_meta_t metas[ FD_TXN_INSTR_ACCT_MAX ];
   ulong                   idata_off = 0UL;
   ulong                   aptr_off  = 0UL;
@@ -722,7 +717,15 @@ test_touched_case( fd_svm_mini_t * mini,
   fd_memset( pre_lens, 0xA5, sizeof(pre_lens) ); /* not zeroed in fd_bpf_execute either */
   fd_memset( regions,  0xA5, sizeof(regions)  );
   fd_memset( metas,    0xA5, sizeof(metas)    );
-  FD_TEST( !fd_bpf_loader_input_serialize_parameters( ctx, pre_lens, regions, &region_cnt, metas, 0, 0, &idata_off, &aptr_off, &ser_sz ) );
+
+  /* Check each CPI depth, then use the top-level input below. */
+  for( uchar depth=FD_MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268; depth; depth-- ) {
+    ctx->runtime->instr.stack_sz = depth;
+    region_cnt = 0U;
+    FD_TEST( !fd_bpf_loader_input_serialize_parameters( ctx, pre_lens, regions, &region_cnt, metas, 0, 0, &idata_off, &aptr_off, &ser_sz ) );
+    FD_TEST( regions[0].haddr==(ulong)ctx->runtime->bpf_loader_serialization.frame[ depth-1UL ] );
+    FD_TEST( fd_ulong_is_aligned( regions[0].haddr, FD_RUNTIME_EBPF_HOST_ALIGN ) );
+  }
   uchar * ser = ctx->runtime->bpf_loader_serialization.frame[ ctx->runtime->instr.stack_sz-1UL ];
 
   for( ulong i=0UL; i<4UL; i++ ) FD_TEST( !ctx->txn_out->accounts.touched[ i ] );
@@ -759,7 +762,6 @@ test_touched_case( fd_svm_mini_t * mini,
       FD_LOG_ERR(( "action=%d: account %lu touched=%d, expected %d", action, i, got, expect[ i ] ));
     }
   }
-  fd_bpf_frames_release( ctx->runtime->bpf_frames, ctx->runtime->bpf_loader_serialization.frame[ 0 ] );
   cleanup_instr_ctx( &in, alloc, storage );
 }
 

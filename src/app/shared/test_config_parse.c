@@ -47,6 +47,7 @@ static char const * const cfg_str_deprecated[] = {
   "[consensus]\n  wait_for_vote_to_start_leader = false",
   "[consensus]\n  wait_for_vote_to_start_leader = 42",
   "[development.bundle]\n  buffer_size_kib = 2048",
+  "[runtime]\n  bpf_shared_frames = 20\n  bpf_local_frames = 2",
 };
 
 static char const cfg_str_iavf[] =
@@ -329,8 +330,6 @@ main( int     argc,
   config->firedancer.accounts.cache_size_gib                   = 1UL;
   config->firedancer.runtime.program_cache_size_mib            = 32UL;
   config->firedancer.runtime.transaction_cache_size_mib        = 640UL;
-  config->firedancer.runtime.bpf_shared_frames                 = 20UL;
-  config->firedancer.runtime.bpf_local_frames                  = 2UL;
   config->firedancer.development.genesis.max_file_size_mib     = 33UL;
   config->firedancer.consensus.max_unfinalized_slots           = 32UL;
   strcpy( config->firedancer.layout.mode, "performance" );
