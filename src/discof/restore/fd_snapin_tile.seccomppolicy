@@ -25,12 +25,21 @@ fsync: (eq (arg 0) logfile_fd)
 # shutdown: exit is called on shutdown
 exit: (eq (arg 0) 0)
 
-# accounts database: read accounts after workers finish
+# accounts database: read accounts during and after snapshot loading
 #
-# Tile 0 reads SlotHistory and feature accounts from the database.
+# Worker tiles read replaced accounts when LtHash verification is
+# enabled, and tile 0 reads sysvar and feature accounts after workers
+# finish.
 #
 # arg 0 is the file descriptor to read from.
 preadv2: (eq (arg 0) accounts_fd)
+
+# accounts database: start reads early
+#
+# Replaced accounts are read ahead in parallel before hashing them.
+#
+# arg 0 is the file descriptor to read from.
+readahead: (eq (arg 0) accounts_fd)
 
 # accounts database: allocate more space from the disk
 #
