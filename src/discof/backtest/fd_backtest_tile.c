@@ -351,6 +351,60 @@ publish_shred_version( fd_backt_tile_t *   ctx,
 /* Log the run summary, drain telemetry and stop the tile. */
 
 static void
+drain_events( fd_backt_tile_t * ctx ) {
+  if( FD_LIKELY( !ctx->event_metrics ) ) return;
+
+  /* Drain the event tile before exiting:
+     1. Wait up to 3s for the initial collector connection (short
+        replays can finish before the handshake completes).
+     2. Wait for all input links to catch up, then for two heartbeat
+        ticks so metrics_write has refreshed EVENT_QUEUE_USED.
+     3. Wait for EVENT_QUEUE_USED to hit zero (all events acked). */
+  long  start            = fd_log_wallclock();
+  long  connect_deadline = start + (long)3e9;
+  long  deadline         = start + (long)120e9;
+  int   was_connected    = 0;
+  ulong last_hb     = 0UL;
+  ulong hb_advances = 0UL;
+
+  for(;;) {
+    int caught_up = 1;
+    for( ulong i=0UL; i<ctx->event_in_cnt; i++ ) {
+      if( FD_UNLIKELY( fd_seq_lt( fd_fseq_query( ctx->event_in_cons[ i ] ),
+                                  fd_mcache_seq_query( ctx->event_in_prod[ i ] ) ) ) ) {
+        caught_up = 0;
+        break;
+      }
+    }
+
+    ulong hb = ctx->event_metrics[ FD_METRICS_GAUGE_TILE_HEARTBEAT_TIME_OFF ];
+    if( !caught_up ) {
+      last_hb     = 0UL;
+      hb_advances = 0UL;
+    } else if( !last_hb ) {
+      last_hb = hb;
+    } else if( hb>last_hb ) {
+      last_hb = hb;
+      hb_advances++;
+    }
+
+    long now = fd_log_wallclock();
+    if( ctx->event_metrics[ FD_METRICS_GAUGE_EVENT_CONN_STATE_OFF ]==FD_EVENT_CLIENT_STATE_CONNECTED ) {
+      was_connected = 1;
+      if( hb_advances>=2UL && !ctx->event_metrics[ FD_METRICS_GAUGE_EVENT_QUEUE_USED_OFF ] ) break;
+    } else if( was_connected || now>=connect_deadline ) {
+      FD_LOG_WARNING(( "exiting with %lu events unsent (event collector not connected)", ctx->event_metrics[ FD_METRICS_GAUGE_EVENT_QUEUE_UNSENT_COUNT_OFF ] ));
+      break;
+    }
+    if( FD_UNLIKELY( now>=deadline ) ) {
+      FD_LOG_WARNING(( "exiting with %lu events unsent (drain timed out)", ctx->event_metrics[ FD_METRICS_GAUGE_EVENT_QUEUE_UNSENT_COUNT_OFF ] ));
+      break;
+    }
+    FD_SPIN_PAUSE();
+  }
+}
+
+static void
 finish( fd_backt_tile_t * ctx,
         ulong             last_slot,
         long              completion_nanos ) {
@@ -375,26 +429,7 @@ finish( fd_backt_tile_t * ctx,
     fd_backtest_src_destroy( ctx->src );
     ctx->src = NULL;
   }
-  if( FD_UNLIKELY( ctx->event_metrics ) ) {
-    long deadline = fd_log_wallclock() + (long)120e9;
-    for(;;) {
-      int drained = 1;
-      for( ulong i=0UL; i<ctx->event_in_cnt; i++ ) {
-        if( FD_UNLIKELY( fd_seq_lt( fd_fseq_query( ctx->event_in_cons[ i ] ), fd_mcache_seq_query( ctx->event_in_prod[ i ] ) ) ) ) { drained = 0; break; }
-      }
-      drained = drained && !ctx->event_metrics[ FD_METRICS_GAUGE_EVENT_QUEUE_UNSENT_COUNT_OFF ];
-      if( FD_LIKELY( drained ) ) break;
-      if( FD_UNLIKELY( ctx->event_metrics[ FD_METRICS_GAUGE_EVENT_CONN_STATE_OFF ]!=FD_EVENT_CLIENT_STATE_CONNECTED ) ) {
-        FD_LOG_WARNING(( "exiting with %lu events unsent (event collector not connected)", ctx->event_metrics[ FD_METRICS_GAUGE_EVENT_QUEUE_UNSENT_COUNT_OFF ] ));
-        break;
-      }
-      if( FD_UNLIKELY( fd_log_wallclock()>deadline ) ) {
-        FD_LOG_WARNING(( "exiting with %lu events unsent (drain timed out)", ctx->event_metrics[ FD_METRICS_GAUGE_EVENT_QUEUE_UNSENT_COUNT_OFF ] ));
-        break;
-      }
-      FD_SPIN_PAUSE();
-    }
-  }
+  drain_events( ctx );
 
   ctx->finished = 1;
 }
@@ -518,8 +553,13 @@ returnable_frag( fd_backt_tile_t *   ctx,
           (double)(msg->last_transaction_finished_nanos-msg->first_transaction_scheduled_nanos)/1e6,
           (double)(msg->completion_time_nanos-msg->last_transaction_finished_nanos)/1e6 ));
       } else {
-        /* Do not change this log as it is used in offline replay */
         FD_BASE58_ENCODE_32_BYTES( slot_info.bank_hash.uc, bh_exp_b58 );
+        if( FD_UNLIKELY( ctx->event_metrics ) ) {
+          FD_LOG_WARNING(( "bank hash mismatch at slot %lu (expected %s, got %s), draining runtime events before exiting", msg->slot, bh_exp_b58, bh_got_b58 ));
+        }
+        /* Slots already queued in replay may also finish and upload during drain. */
+        drain_events( ctx );
+        /* Do not change this log as it is used in offline replay */
         FD_LOG_ERR(( "Bank hash mismatch! slot=%lu expected=%s, got=%s", msg->slot, bh_exp_b58, bh_got_b58 ));
       }
       if( slot_info.rooted ) {
