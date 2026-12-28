@@ -1223,9 +1223,7 @@ deser_vote_init_v2( fd_vote_init_v2_t * out,
   READ_BYTES( out->authorized_voter_bls_proof_of_possession, FD_BLS_PROOF_OF_POSSESSION_COMPRESSED_SZ, data, sz );
   READ_PUBKEY( out->authorized_withdrawer, data, sz );
   READ_U16( out->inflation_rewards_commission_bps, data, sz );
-  READ_PUBKEY( out->inflation_rewards_collector, data, sz );
   READ_U16( out->block_revenue_commission_bps, data, sz );
-  READ_PUBKEY( out->block_revenue_collector, data, sz );
   return 0;
 }
 

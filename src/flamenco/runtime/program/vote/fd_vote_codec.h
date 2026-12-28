@@ -245,9 +245,7 @@ struct fd_vote_init_v2 {
   uchar       authorized_voter_bls_proof_of_possession[FD_BLS_PROOF_OF_POSSESSION_COMPRESSED_SZ];
   fd_pubkey_t authorized_withdrawer;
   ushort      inflation_rewards_commission_bps;
-  fd_pubkey_t inflation_rewards_collector;
   ushort      block_revenue_commission_bps;
-  fd_pubkey_t block_revenue_collector;
 };
 typedef struct fd_vote_init_v2 fd_vote_init_v2_t;
 #define FD_VOTE_INIT_V2_ALIGN alignof(fd_vote_init_v2_t)

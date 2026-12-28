@@ -97,10 +97,12 @@ init_vote_account_state_v2( fd_exec_instr_ctx_t *         ctx,
                             fd_borrowed_account_t *       vote_account,
                             fd_vote_state_versioned_t *   versioned,
                             int                           target_version,
-                            fd_vote_init_v2_t *           vote_init_v2,
+                            fd_vote_init_v2_t const *     vote_init_v2,
+                            fd_pubkey_t const *           inflation_rewards_collector,
+                            fd_pubkey_t const *           block_revenue_collector,
                             fd_sol_sysvar_clock_t const * clock ) {
   (void)target_version;
-  fd_vote_state_v4_create_new( vote_init_v2, clock, versioned );
+  fd_vote_state_v4_create_new( vote_init_v2, inflation_rewards_collector, block_revenue_collector, clock, versioned );
   return fd_vote_state_v4_set_vote_account_state( ctx, vote_account, versioned );
 }
 
@@ -433,15 +435,49 @@ update_commission_bps( fd_exec_instr_ctx_t *                    ctx,
   return fd_vsv_set_vote_account_state( ctx, vote_account, vote_state_versioned );
 }
 
+/* The collector must either be the vote account itself, or be system
+   program owned, rent-exempt, and not reserved (checked via the
+   writable flag).
+   https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L854-L895 */
+static int
+validate_and_resolve_collector_key( fd_exec_instr_ctx_t *         ctx,
+                                    fd_borrowed_account_t const * vote_account,
+                                    ushort                        collector_idx,
+                                    fd_rent_t const *             rent,
+                                    fd_pubkey_t *                 collector_key /* out */ ) {
+  fd_pubkey_t const * key = NULL;
+  int rc = fd_exec_instr_ctx_get_key_of_account_at_index( ctx, collector_idx, &key );
+  if( FD_UNLIKELY( rc ) ) return rc;
+
+  if( !fd_pubkey_eq( key, (fd_pubkey_t const *)vote_account->acc->pubkey ) ) {
+    fd_guarded_borrowed_account_t collector = {0};
+    FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( ctx, collector_idx, &collector );
+
+    if( FD_UNLIKELY( !fd_pubkey_eq( fd_borrowed_account_get_owner( &collector ), &fd_solana_system_program_id ) ) ) {
+      return FD_EXECUTOR_INSTR_ERR_INVALID_ACC_OWNER;
+    }
+
+    if( FD_UNLIKELY( fd_borrowed_account_get_lamports( &collector ) <
+                     fd_rent_exempt_minimum_balance( rent, fd_borrowed_account_get_data_len( &collector ) ) ) ) {
+      return FD_EXECUTOR_INSTR_ERR_INSUFFICIENT_FUNDS;
+    }
+
+    if( FD_UNLIKELY( !fd_borrowed_account_is_writable( &collector ) ) ) {
+      return FD_EXECUTOR_INSTR_ERR_INVALID_ARG;
+    }
+  }
+
+  *collector_key = *key;
+  return FD_EXECUTOR_INSTR_SUCCESS;
+}
+
 /* Updates the vote account's commission collector (SIMD-0232).
-   collector_account==NULL means the collector is the vote account
-   itself, which is exempt from the collector constraints.
    https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L897-L931 */
 static int
 update_commission_collector( fd_exec_instr_ctx_t *         ctx,
                              fd_borrowed_account_t *       vote_account,
                              int                           target_version,
-                             fd_borrowed_account_t const * collector_account,
+                             ushort                        new_collector_idx,
                              fd_commission_kind_t const *  kind,
                              fd_pubkey_t const *           signers[static FD_INSTR_SIGNERS_MAX],
                              ulong                         signers_cnt,
@@ -460,28 +496,9 @@ update_commission_collector( fd_exec_instr_ctx_t *         ctx,
   );
   if( FD_UNLIKELY( rc ) ) return rc;
 
-  /* An external collector must be system program owned, rent-exempt,
-     and not reserved (checked via the writable flag).
-     https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L854-L895 */
-  fd_pubkey_t const * new_collector_key;
-  if( !collector_account ) {
-    new_collector_key = (fd_pubkey_t const *)vote_account->acc->pubkey;
-  } else {
-    if( FD_UNLIKELY( !fd_pubkey_eq( fd_borrowed_account_get_owner( collector_account ), &fd_solana_system_program_id ) ) ) {
-      return FD_EXECUTOR_INSTR_ERR_INVALID_ACC_OWNER;
-    }
-
-    if( FD_UNLIKELY( fd_borrowed_account_get_lamports( collector_account ) <
-                     fd_rent_exempt_minimum_balance( rent, fd_borrowed_account_get_data_len( collector_account ) ) ) ) {
-      return FD_EXECUTOR_INSTR_ERR_INSUFFICIENT_FUNDS;
-    }
-
-    if( FD_UNLIKELY( !fd_borrowed_account_is_writable( collector_account ) ) ) {
-      return FD_EXECUTOR_INSTR_ERR_INVALID_ARG;
-    }
-
-    new_collector_key = (fd_pubkey_t const *)collector_account->acc->pubkey;
-  }
+  fd_pubkey_t new_collector_key[1];
+  rc = validate_and_resolve_collector_key( ctx, vote_account, new_collector_idx, rent, new_collector_key );
+  if( FD_UNLIKELY( rc ) ) return rc;
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L921-L928 */
   switch( kind->discriminant ) {
@@ -685,15 +702,19 @@ initialize_account( fd_exec_instr_ctx_t *         ctx,
 }
 
 /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L1129-L1196
-   Note: this is very similar to initialize_account() but also does verify_bls_proof_of_possession() */
+   Note: this is very similar to initialize_account() but also validates
+   the collectors and does verify_bls_proof_of_possession() */
 static int
 initialize_account_v2( fd_exec_instr_ctx_t *         ctx,
                        fd_borrowed_account_t *       vote_account,
                        int                           target_version,
-                       fd_vote_init_v2_t *           vote_init_v2,
+                       fd_vote_init_v2_t const *     vote_init_v2,
+                       ushort                        inflation_rewards_collector_idx,
+                       ushort                        block_revenue_collector_idx,
                        fd_pubkey_t const *           signers[static FD_INSTR_SIGNERS_MAX],
                        ulong                         signers_cnt,
-                       fd_sol_sysvar_clock_t const * clock ) {
+                       fd_sol_sysvar_clock_t const * clock,
+                       fd_rent_t const *             rent ) {
   int rc;
   fd_vote_state_versioned_t * versioned = &ctx->runtime->vote_program.init_account.vote_state;
 
@@ -713,6 +734,14 @@ initialize_account_v2( fd_exec_instr_ctx_t *         ctx,
     return rc;
   }
 
+  fd_pubkey_t inflation_rewards_collector[1];
+  rc = validate_and_resolve_collector_key( ctx, vote_account, inflation_rewards_collector_idx, rent, inflation_rewards_collector );
+  if( FD_UNLIKELY( rc ) ) return rc;
+
+  fd_pubkey_t block_revenue_collector[1];
+  rc = validate_and_resolve_collector_key( ctx, vote_account, block_revenue_collector_idx, rent, block_revenue_collector );
+  if( FD_UNLIKELY( rc ) ) return rc;
+
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L1181-L1186 */
   rc = fd_vote_verify_bls_proof_of_possession(
     ctx,
@@ -725,7 +754,16 @@ initialize_account_v2( fd_exec_instr_ctx_t *         ctx,
   }
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L1188-L1195 */
-  return init_vote_account_state_v2( ctx, vote_account, versioned, target_version, vote_init_v2, clock );
+  return init_vote_account_state_v2(
+      ctx,
+      vote_account,
+      versioned,
+      target_version,
+      vote_init_v2,
+      inflation_rewards_collector,
+      block_revenue_collector,
+      clock
+  );
 }
 
 /**********************************************************************/
@@ -826,16 +864,14 @@ fd_vote_program_execute( fd_exec_instr_ctx_t * ctx ) {
   int custom_commission_collector           = FD_FEATURE_ACTIVE_BANK( ctx->bank, custom_commission_collector );
   int block_revenue_sharing                 = FD_FEATURE_ACTIVE_BANK( ctx->bank, block_revenue_sharing );
   int validator_location_registration       = FD_FEATURE_ACTIVE_BANK( ctx->bank, validator_location_registration );
-  int vote_account_initialize_v2            = 0;
+  int vote_account_initialize_v2            = FD_FEATURE_ACTIVE_BANK( ctx->bank, vote_account_initialize_v2 );
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L71-L75 */
   int is_vote_authorize_with_bls_enabled = bls_pubkey_management_in_vote_account;
 
-  /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L63-L69 */
+  /* https://github.com/anza-xyz/agave/blob/f38fae5875/programs/vote/src/vote_processor.rs#L59-L64 */
   int is_init_account_v2_enabled =
       bls_pubkey_management_in_vote_account &&
-      commission_rate_in_basis_points &&
-      custom_commission_collector &&
       block_revenue_sharing &&
       vote_account_initialize_v2;
 
@@ -1174,7 +1210,6 @@ fd_vote_program_execute( fd_exec_instr_ctx_t * ctx ) {
    * https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L303-L327
    *
    * Notes:
-   * - The code is identical to InitializeAccount, except calling the actual initialize_account_v2
    * - Feature gated.
    */
   case fd_vote_instruction_enum_initialize_account_v2: {
@@ -1183,23 +1218,19 @@ fd_vote_program_execute( fd_exec_instr_ctx_t * ctx ) {
       return FD_EXECUTOR_INSTR_ERR_INVALID_INSTR_DATA;
     }
 
-    rc = fd_sysvar_instr_acct_check( ctx, 1, &fd_sysvar_rent_id );
-    if( FD_UNLIKELY( rc ) ) return rc;
+    if( FD_UNLIKELY( ctx->instr->acct_cnt < 4 ) ) {
+      rc = FD_EXECUTOR_INSTR_ERR_MISSING_ACC;
+      break;
+    }
+
+    fd_sol_sysvar_clock_t clock_;
+    fd_sol_sysvar_clock_t const * clock = fd_sysvar_cache_clock_read( ctx->sysvar_cache, &clock_ );
+    if( FD_UNLIKELY( !clock ) ) return FD_EXECUTOR_INSTR_ERR_UNSUPPORTED_SYSVAR;
     fd_rent_t rent_;
     fd_rent_t const * rent = fd_sysvar_cache_rent_read( ctx->sysvar_cache, &rent_ );
     if( FD_UNLIKELY( !rent ) ) return FD_EXECUTOR_INSTR_ERR_UNSUPPORTED_SYSVAR;
 
-    if( FD_UNLIKELY( fd_borrowed_account_get_lamports( &me ) <
-                     fd_rent_exempt_minimum_balance( rent, fd_borrowed_account_get_data_len( &me ) ) ) )
-      return FD_EXECUTOR_INSTR_ERR_INSUFFICIENT_FUNDS;
-
-    rc = fd_sysvar_instr_acct_check( ctx, 2, &fd_sysvar_clock_id );
-    if( FD_UNLIKELY( rc ) ) return rc;
-    fd_sol_sysvar_clock_t clock_;
-    fd_sol_sysvar_clock_t const * clock = fd_sysvar_cache_clock_read( ctx->sysvar_cache, &clock_ );
-    if( FD_UNLIKELY( !clock ) ) return FD_EXECUTOR_INSTR_ERR_UNSUPPORTED_SYSVAR;
-
-    rc = initialize_account_v2( ctx, &me, target_version, &instruction->initialize_account_v2, signers, signers_cnt, clock );
+    rc = initialize_account_v2( ctx, &me, target_version, &instruction->initialize_account_v2, 2, 3, signers, signers_cnt, clock, rent );
 
     if( FD_LIKELY( !rc ) ) {
       ctx->txn_out->accounts.new_vote[ ctx->instr->accounts[0].index_in_transaction ] = 1;
@@ -1252,20 +1283,6 @@ fd_vote_program_execute( fd_exec_instr_ctx_t * ctx ) {
       break;
     }
 
-    /* If instruction account 1 is the vote account itself, no account
-       is borrowed.
-       https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L868-L874 */
-    fd_pubkey_t const * collector_key = NULL;
-    rc = fd_exec_instr_ctx_get_key_of_account_at_index( ctx, 1, &collector_key );
-    if( FD_UNLIKELY( rc ) ) return rc;
-
-    fd_guarded_borrowed_account_t collector = {0};
-    fd_borrowed_account_t const * collector_account = NULL;
-    if( !fd_pubkey_eq( collector_key, (fd_pubkey_t const *)me.acc->pubkey ) ) {
-      FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( ctx, 1, &collector );
-      collector_account = &collector;
-    }
-
     /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_processor.rs#L350-L353 */
     fd_rent_t rent_;
     fd_rent_t const * rent = fd_sysvar_cache_rent_read( ctx->sysvar_cache, &rent_ );
@@ -1275,7 +1292,7 @@ fd_vote_program_execute( fd_exec_instr_ctx_t * ctx ) {
         ctx,
         &me,
         target_version,
-        collector_account,
+        1,
         &instruction->update_commission_collector,
         signers,
         signers_cnt,

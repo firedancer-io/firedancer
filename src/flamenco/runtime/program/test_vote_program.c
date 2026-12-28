@@ -312,19 +312,17 @@ setup_account_initialize_v2_txn( test_env_t * env ) {
     "070005"
     "02e5860100"
     /* ix header for vote.initialize_account_v2 */
-    "060401050402"
-    "B802"
+    "060401020100" /* vote account, node, inflation collector (vote account), block collector (signer) */
+    "F801"
     /* vote.initialize_account_v2 */
     "10000000"
     "0aa9bcc27d093d38fa5d85cedb7136a5f3ba615782b8c036a7a778563c3796a8"
     "0aa9bcc27d093d38fa5d85cedb7136a5f3ba615782b8c036a7a778563c3796a8"
-    /* bls pubkey */ "8160635a65d58a24c1b50ea84d957f16f54f4ff7deab3cc8b1858cd18f6ad72c479886092b9d53ebc47deb2660aea3d6"
-    /* bls proof  */ "89905944ac6a5e7bf605e1fe69a9602f9bb4c67aa0b41f759497edbed0047a51bd6f9301430433ecbf1eed7b1a3b91351152875251560f859c77444ce342dc322d704a4192c721f5c456a2936dc9eee947750bf18b2b925fd556bff732866231"
+    /* bls pubkey */ "a6ceb0760781082c1954d2a4ec868c82e81d0b2bfb6d95b28bfcae30842fc58387da58dcfed367f74d878739285cae92"
+    /* bls proof  */ "b27c71560d7fc77ea79477f3631b2f7d45752feaada2b4d642be33a4cb38f1152319eb0b33f6bb544bcc9fb1afabccbd0f459e5bcf87e5f03eb19ee3026b45b4fda19212770f07186bc2b0b07092f0b300f12bbb01fb116cbebd5c92ad9f2bd6"
     "0880dc185717ce96239eb7bb7260938b79c9e8e00a79f8891f5ed1227f24cd2b"
-    "0000"
-    "ad2277e4f7c1fc98173bfe282470eccbf78c50451f9d9a9aecc0fbe67915af7a"
-    "0000"
-    "0aa9bcc27d093d38fa5d85cedb7136a5f3ba615782b8c036a7a778563c3796a8"
+    "E803" /* inflation_rewards_commission_bps=1000 */
+    "D007" /* block_revenue_commission_bps=2000 */
   ;
 
   /* decode and parse txn */
@@ -435,19 +433,53 @@ test_account_initialize_simd_0387( fd_svm_mini_t * mini ) {
 }
 
 static void
+enable_initialize_v2_features( test_env_t * env ) {
+  FD_FEATURE_SET_ACTIVE( &env->bank->f.features, bls_pubkey_management_in_vote_account, 0UL );
+  FD_FEATURE_SET_ACTIVE( &env->bank->f.features, block_revenue_sharing,                 0UL );
+  FD_FEATURE_SET_ACTIVE( &env->bank->f.features, vote_account_initialize_v2,            0UL );
+}
+
+static void
+test_account_initialize_v2( fd_svm_mini_t * mini ) {
+  setup_test( env, mini );
+  setup_account_initialize_v2_txn( env );
+  enable_initialize_v2_features( env );
+
+  fd_runtime_prepare_and_execute_txn( env->mini->runtime, env->bank, env->txn_in, env->txn_out );
+  FD_TEST( txn_succeeded( env ) );
+  FD_TEST( env->txn_out->accounts.new_vote[1] );
+  FD_TEST( !env->txn_out->accounts.rm_vote[1] );
+
+  static fd_vote_state_versioned_t vsv[1];
+  FD_TEST( !fd_vsv_deserialize( env->txn_out->accounts.account[1], vsv ) );
+  FD_TEST( vsv->kind==fd_vote_state_versioned_enum_v4 );
+  uchar const * payload = env->txn_p->payload;
+  fd_pubkey_t const * keys = fd_type_pun_const( payload + TXN(env->txn_p)->acct_addr_off );
+  FD_TEST( fd_pubkey_eq( &vsv->v4.node_pubkey,                 &keys[2] ) );
+  FD_TEST( fd_pubkey_eq( &vsv->v4.authorized_withdrawer,       &keys[0] ) );
+  FD_TEST( fd_pubkey_eq( &vsv->v4.inflation_rewards_collector, &keys[1] ) );
+  FD_TEST( fd_pubkey_eq( &vsv->v4.block_revenue_collector,     &keys[0] ) );
+  FD_TEST( vsv->v4.inflation_rewards_commission_bps==1000 );
+  FD_TEST( vsv->v4.block_revenue_commission_bps    ==2000 );
+  FD_TEST( vsv->v4.has_bls_pubkey_compressed );
+  FD_TEST( fd_memeq( vsv->v4.bls_pubkey_compressed, payload + env->txn_p->payload_sz - 2-2 - 32 - 96 - 48, 48UL ) );
+
+  FD_LOG_NOTICE(( "test_account_initialize_v2... ok" ));
+}
+
+static void
 test_account_initialize_v2_invalid_proof( fd_svm_mini_t * mini ) {
   setup_test( env, mini );
   setup_account_initialize_v2_txn( env );
+  enable_initialize_v2_features( env );
 
   /* Invalidate proof */
-  ulong proof_off = env->txn_p->payload_sz - 32-2 - 32-2 - 32 - 96;
+  ulong proof_off = env->txn_p->payload_sz - 2-2 - 32 - 96;
   env->txn_p->payload[ proof_off ] = 0xFF;
-
-  FD_FEATURE_SET_ACTIVE( &env->bank->f.features, vote_state_v4, 0UL );
-  FD_FEATURE_SET_ACTIVE( &env->bank->f.features, bls_pubkey_management_in_vote_account, 0UL );
 
   fd_runtime_prepare_and_execute_txn( env->mini->runtime, env->bank, env->txn_in, env->txn_out );
   FD_TEST( !txn_succeeded( env ) );
+  FD_TEST( env->txn_out->err.exec_err==FD_EXECUTOR_INSTR_ERR_INVALID_ARG );
 
   FD_LOG_NOTICE(( "test_account_initialize_v2_invalid_proof... ok" ));
 }
@@ -1657,6 +1689,7 @@ main( int     argc,
 
   test_account_initialize( mini );
   test_account_initialize_simd_0387( mini );
+  test_account_initialize_v2( mini );
   test_account_initialize_v2_invalid_proof( mini );
   test_account_initialize_v2_no_simd_0387( mini );
   test_update_commission_collector_feature_gate( mini );

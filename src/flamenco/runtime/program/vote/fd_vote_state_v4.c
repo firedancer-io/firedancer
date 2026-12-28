@@ -40,6 +40,8 @@ fd_vote_state_v4_create_new_with_defaults( fd_pubkey_t const *           vote_pu
 /* https://github.com/anza-xyz/solana-sdk/blob/vote-interface%40v7.3.0/vote-interface/src/state/vote_state_v4.rs#L102 */
 void
 fd_vote_state_v4_create_new( fd_vote_init_v2_t const *     vote_init_v2,
+                             fd_pubkey_t const *           inflation_rewards_collector,
+                             fd_pubkey_t const *           block_revenue_collector,
                              fd_sol_sysvar_clock_t const * clock,
                              fd_vote_state_versioned_t *   versioned /* out */ ) {
   fd_vote_state_versioned_new( versioned, fd_vote_state_versioned_enum_v4 );
@@ -53,9 +55,9 @@ fd_vote_state_v4_create_new( fd_vote_init_v2_t const *     vote_init_v2,
 
   vote_state->authorized_withdrawer            = vote_init_v2->authorized_withdrawer;
   vote_state->inflation_rewards_commission_bps = vote_init_v2->inflation_rewards_commission_bps;
-  vote_state->inflation_rewards_collector      = vote_init_v2->inflation_rewards_collector;
+  vote_state->inflation_rewards_collector      = *inflation_rewards_collector;
   vote_state->block_revenue_commission_bps     = vote_init_v2->block_revenue_commission_bps;
-  vote_state->block_revenue_collector          = vote_init_v2->block_revenue_collector;
+  vote_state->block_revenue_collector          = *block_revenue_collector;
 
   init_authorized_voters( &vote_state->authorized_voters, clock->epoch, &vote_init_v2->authorized_voter );
 }
