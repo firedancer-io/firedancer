@@ -277,7 +277,9 @@ struct fd_repair {
   ulong             root;
   fd_repair_blk_t * root_blk;     /* the root's blk, NULL if not held */
   ulong             catchup_slot;
-  int               reconsume;    /* replay sent a MISSING_FEC: the next FEC pushed onto reasm_deque goes with its ancestry from the root */
+  int               reconsume;    /* replay sent a MISSING_FEC: the next FEC pushed onto reasm_deque on a chain replay can use goes with its ancestry from the root */
+  ulong             reconsume_root_slot; /* the root replay had notified when it sent the MISSING_FEC: the chain must descend from it, 0 if none */
+  fd_mr32_t         reconsume_root;      /* its block id */
   ulong             slot_max;
   ulong             fec_blk_max;  /* FEC sets per blk */
 

@@ -862,6 +862,128 @@ test_fec_reconsume_incomplete( void ) {
   orphan_cnt( repair );
 }
 
+/* A skip prunes slot 1 after slot 2 and part of slot 3 under it went
+   out, cutting 2 and 3 off from the root.  Replay then loses a bank and
+   3's next FEC set completes first: replay has no ancestry for that
+   chain, so the reconsume is not spent on it.  3's FEC set goes out
+   alone and the reconsume waits for the main chain, which then goes out
+   whole from the root. */
+
+static void
+test_fec_reconsume_cut_off( void ) {
+  fd_mr32_t     root   = hash( 0xEE ), m10 = hash( 0x11 ), m20 = hash( 0x21 ), m30 = hash( 0x31 ), m31 = hash( 0x32 );
+  fd_mr32_t     m40    = hash( 0x41 ), m50 = hash( 0x51 );
+  ulong         one    = 1UL, two = 2UL, three = 3UL, four = 4UL, five = 5UL;
+  fd_repair_t * repair = setup();
+
+  shred0  ( repair, 1UL, 0UL, &root, &m10 );
+  complete( repair, 1UL, 0UL, 0U, 1, &m10 );
+  fd_repair_blk_t * e1 = fd_repair_blk_map_ele_query( repair->blk_map, &one, NULL, repair->blk_pool );
+  fd_mr32_t         d1 = e1->dmr;
+  expect( repair, e1, 0U );
+  shred0  ( repair, 2UL, 1UL, &d1, &m20 );
+  complete( repair, 2UL, 1UL, 0U, 1, &m20 );
+  fd_repair_blk_t * e2 = fd_repair_blk_map_ele_query( repair->blk_map, &two, NULL, repair->blk_pool );
+  fd_mr32_t         d2 = e2->dmr;
+  expect( repair, e2, 0U );
+  shred0  ( repair, 3UL, 2UL, &d2, &m30 );
+  complete( repair, 3UL, 2UL, 0U, 0, &m30 );
+  fd_repair_blk_t * e3 = fd_repair_blk_map_ele_query( repair->blk_map, &three, NULL, repair->blk_pool );
+  expect( repair, e3, 0U );
+
+  shred0  ( repair, 4UL, 0UL, &root, &m40 ); /* the main chain, a sibling of 1 */
+  complete( repair, 4UL, 0UL, 0U, 1, &m40 );
+  fd_repair_blk_t * e4 = fd_repair_blk_map_ele_query( repair->blk_map, &four, NULL, repair->blk_pool );
+  fd_mr32_t         d4 = e4->dmr;
+  expect( repair, e4, 0U );
+  FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) );
+
+  fd_repair_slot_skipped( repair, 1UL );
+  FD_TEST( !fd_repair_blk_map_ele_query( repair->blk_map, &one, NULL, repair->blk_pool ) );
+  FD_TEST( e2->parent==fd_repair_blk_pool_idx_null( repair->blk_pool ) && e2->cons_fec_cnt==1U );
+  FD_TEST( e3->parent==fd_repair_blk_pool_idx( repair->blk_pool, e2 ) && !rooted( repair, e3 ) );
+
+  repair->reconsume = 1;
+  complete( repair, 3UL, 2UL, 1U, 1, &m31 );
+  expect( repair, e3, 1U ); /* plain push, nothing of 2 */
+  FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) && repair->reconsume );
+
+  shred0  ( repair, 5UL, 4UL, &d4, &m50 );
+  complete( repair, 5UL, 4UL, 0U, 1, &m50 );
+  fd_repair_blk_t * e5 = fd_repair_blk_map_ele_query( repair->blk_map, &five, NULL, repair->blk_pool );
+  expect( repair, e4, 0U ); expect( repair, e5, 0U );
+  FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) && !repair->reconsume );
+}
+
+/* Repair's root lags the root replay notified: replay rooted slot 2 and
+   abandoned fork 3, which branches off slot 1 below it, but repair still
+   has the root at slot 0.  The MISSING_FEC names slot 2, so a push on
+   fork 3 leaves the reconsume pending, and the next push on the chain
+   through 2 redelivers it from repair's root.  Once repair's root
+   reaches slot 2 any rooted chain qualifies. */
+
+static void
+test_fec_reconsume_notified_root( void ) {
+  fd_mr32_t     root   = hash( 0xEE ), m10 = hash( 0x11 ), m20 = hash( 0x21 ), m30 = hash( 0x31 );
+  fd_mr32_t     m40    = hash( 0x41 ), m50 = hash( 0x51 ), m60 = hash( 0x61 ), m70 = hash( 0x71 );
+  ulong         one    = 1UL, two = 2UL, three = 3UL, four = 4UL, five = 5UL, six = 6UL, seven = 7UL;
+  fd_repair_t * repair = setup();
+
+  shred0  ( repair, 1UL, 0UL, &root, &m10 );
+  complete( repair, 1UL, 0UL, 0U, 1, &m10 );
+  fd_repair_blk_t * e1 = fd_repair_blk_map_ele_query( repair->blk_map, &one, NULL, repair->blk_pool );
+  fd_mr32_t         d1 = e1->dmr;
+  expect( repair, e1, 0U );
+  shred0  ( repair, 2UL, 1UL, &d1, &m20 );
+  complete( repair, 2UL, 1UL, 0U, 1, &m20 );
+  fd_repair_blk_t * e2 = fd_repair_blk_map_ele_query( repair->blk_map, &two, NULL, repair->blk_pool );
+  fd_mr32_t         d2 = e2->dmr;
+  expect( repair, e2, 0U );
+  shred0  ( repair, 3UL, 1UL, &d1, &m30 ); /* the fork off 1 */
+  complete( repair, 3UL, 1UL, 0U, 1, &m30 );
+  fd_repair_blk_t * e3 = fd_repair_blk_map_ele_query( repair->blk_map, &three, NULL, repair->blk_pool );
+  fd_mr32_t         d3 = e3->dmr;
+  expect( repair, e3, 0U );
+  FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) );
+
+  repair->reconsume           = 1; /* MISSING_FEC under slot 2 */
+  repair->reconsume_root_slot = 2UL;
+  repair->reconsume_root      = d2;
+
+  shred0  ( repair, 4UL, 3UL, &d3, &m40 );
+  complete( repair, 4UL, 3UL, 0U, 1, &m40 );
+  fd_repair_blk_t * e4 = fd_repair_blk_map_ele_query( repair->blk_map, &four, NULL, repair->blk_pool );
+  expect( repair, e4, 0U ); /* rooted, but not under slot 2 */
+  FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) && repair->reconsume );
+
+  shred0  ( repair, 5UL, 2UL, &d2, &m50 );
+  complete( repair, 5UL, 2UL, 0U, 1, &m50 );
+  fd_repair_blk_t * e5 = fd_repair_blk_map_ele_query( repair->blk_map, &five, NULL, repair->blk_pool );
+  fd_mr32_t         d5 = e5->dmr;
+  expect( repair, e1, 0U ); expect( repair, e2, 0U ); expect( repair, e5, 0U );
+  FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) && !repair->reconsume );
+
+  fd_repair_root_advanced( repair, 2UL, &d2 ); /* repair catches up, fork 3 loses slot 1 and is cut off */
+  FD_TEST( repair->root_blk==e2 && !rooted( repair, e3 ) && !rooted( repair, e4 ) );
+  repair->reconsume = 1; /* same notified root, now repair's own */
+  shred0  ( repair, 6UL, 5UL, &d5, &m60 );
+  complete( repair, 6UL, 5UL, 0U, 1, &m60 );
+  fd_repair_blk_t * e6 = fd_repair_blk_map_ele_query( repair->blk_map, &six, NULL, repair->blk_pool );
+  fd_mr32_t         d6 = e6->dmr;
+  expect( repair, e5, 0U ); expect( repair, e6, 0U );
+  FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) && !repair->reconsume );
+
+  repair->reconsume           = 1; /* an older notified root than repair's: anything rooted qualifies */
+  repair->reconsume_root_slot = 1UL;
+  repair->reconsume_root      = d1;
+  shred0  ( repair, 7UL, 6UL, &d6, &m70 );
+  complete( repair, 7UL, 6UL, 0U, 1, &m70 );
+  fd_repair_blk_t * e7 = fd_repair_blk_map_ele_query( repair->blk_map, &seven, NULL, repair->blk_pool );
+  expect( repair, e5, 0U ); expect( repair, e6, 0U ); expect( repair, e7, 0U );
+  FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) && !repair->reconsume );
+  orphan_cnt( repair );
+}
+
 /* Replay reports slot 1 dead: it is held with its FEC sets and slot 2
    under it, the slot is invalidated so turbine does not rebuild it, and
    the eager blk is never repaired again.  A reconsume still redelivers
@@ -4532,6 +4654,8 @@ main( int     argc,
   test_orphan_adopted();
   test_fec_reconsume();
   test_fec_reconsume_incomplete();
+  test_fec_reconsume_cut_off();
+  test_fec_reconsume_notified_root();
   test_blk_dead();
   test_blk_dead_renamed();
   test_blk_dead_minority_fork();

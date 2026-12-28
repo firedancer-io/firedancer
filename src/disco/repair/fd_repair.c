@@ -138,9 +138,25 @@ consume( fd_repair_t *     self,
   }
 
   if( FD_UNLIKELY( self->reconsume && blk->cons_fec_cnt<blk->buff_fec_cnt ) ) { /* replay evicted, need to specially redeliver from the root */
-    self->reconsume = 0;
-    for( fd_repair_blk_t * anc = blk; anc && anc!=self->root_blk; anc = fd_repair_blk_pool_ele( self->blk_pool, anc->parent ) ) {
-      for( uint k=anc->cons_fec_cnt; k>anc->init_fec_cnt; k-- ) fd_repair_deque_push_head( self->reasm_deque, (fd_repair_deque_t){ .blk_idx = (uint)fd_repair_blk_pool_idx( self->blk_pool, anc ), .fec_idx = k-1U } );
+
+    /* We have to be careful to clear reconsume only when we can be sure
+       we deliver replay something replayable.
+       It's ancestry reaches the root,
+       and it descends from the root replay had notified when it asked,
+       which repair may not have advanced to yet.  Otherwise (it hangs
+       off a pruned blk, or replay abandoned it at a root repair has not
+       seen) the reconsume waits for the next push. */
+
+    int                     under = self->root_blk && self->root_blk->slot>=self->reconsume_root_slot; /* repair is at or past replay's root */
+    fd_repair_blk_t const * top   = blk;
+    for( ; top && top!=self->root_blk; top = fd_repair_blk_pool_ele_const( self->blk_pool, top->parent ) ) {
+      under |= top->slot==self->reconsume_root_slot && !memcmp( &top->dmr, &self->reconsume_root, sizeof(fd_mr32_t) );
+    }
+    if( FD_LIKELY( top && under ) ) {
+      self->reconsume = 0;
+      for( fd_repair_blk_t * anc = blk; anc && anc!=self->root_blk; anc = fd_repair_blk_pool_ele( self->blk_pool, anc->parent ) ) {
+        for( uint k=anc->cons_fec_cnt; k>anc->init_fec_cnt; k-- ) fd_repair_deque_push_head( self->reasm_deque, (fd_repair_deque_t){ .blk_idx = (uint)fd_repair_blk_pool_idx( self->blk_pool, anc ), .fec_idx = k-1U } );
+      }
     }
   }
   if( FD_UNLIKELY( meta->leader && meta->eager_blk_idx==idx ) ) { /* our leader blk goes first, in FEC order */
@@ -584,6 +600,8 @@ fd_repair_fini( fd_repair_t * self ) {
   self->root_blk     = NULL;
   self->catchup_slot = 0UL;
   self->reconsume    = 0;
+  self->reconsume_root_slot = 0UL;
+  memset( &self->reconsume_root, 0, sizeof(fd_mr32_t) );
 }
 
 void

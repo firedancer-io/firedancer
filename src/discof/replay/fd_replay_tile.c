@@ -3613,6 +3613,15 @@ try_notify_consensus_root( fd_replay_tile_t *  ctx,
   ctx->notified_root      = ctx->consensus_root;
   ctx->notified_root_slot = ctx->consensus_root_slot;
   ctx->notified_root_bank = bank;
+
+  /* While draining, repair may have spent the last MISSING_FEC on a fork
+     this root just abandoned, so ask again under it. */
+  if( FD_UNLIKELY( ctx->drain_rotor_fecs ) ) {
+    fd_replay_missing_fec_t * msg = fd_chunk_to_laddr( ctx->replay_out->mem, ctx->replay_out->chunk );
+    msg->root_slot     = ctx->notified_root_slot;
+    msg->root_block_id = ctx->notified_root;
+    publish_replay_out( ctx, stem, REPLAY_SIG_MISSING_FEC, sizeof(fd_replay_missing_fec_t) );
+  }
   return 1;
 }
 
@@ -4820,7 +4829,10 @@ returnable_frag( fd_replay_tile_t *  ctx,
         case PROCESS_FEC_DROP: {
           /* enter drain state */
           ctx->drain_rotor_fecs = 1;
-          publish_replay_out( ctx, stem, REPLAY_SIG_MISSING_FEC, 0 );
+          fd_replay_missing_fec_t * msg = fd_chunk_to_laddr( ctx->replay_out->mem, ctx->replay_out->chunk );
+          msg->root_slot     = ctx->notified_root_slot;
+          msg->root_block_id = ctx->notified_root;
+          publish_replay_out( ctx, stem, REPLAY_SIG_MISSING_FEC, sizeof(fd_replay_missing_fec_t) );
           return 0;
         }
         case PROCESS_FEC_SKIP: { return 0; }
@@ -5222,7 +5234,7 @@ unprivileged_init( fd_topo_t const *      topo,
 
   ctx->is_leader             = 0;
   ctx->drain_rotor_fecs      = 0;
-  ctx->supports_leader       = fd_topo_find_tile( topo, "pack", 0UL )!=ULONG_MAX;
+  ctx->supports_leader      = fd_topo_find_tile( topo, "pack", 0UL )!=ULONG_MAX;
   ctx->snapmk.active                        = 0;
   ctx->snapmk.bank_held                     = 0;
   ctx->snapmk.supported                     = fd_topo_find_tile( topo, "snapmk", 0UL )!=ULONG_MAX;
