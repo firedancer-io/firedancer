@@ -555,7 +555,6 @@ struct fd_topo_tile {
       ulong txncache_obj_id;
       ulong progcache_obj_id;
       ulong accdb_obj_id;
-      ulong bpf_frames_obj_id;
 
       ulong max_live_slots;
 
@@ -740,7 +739,6 @@ struct fd_topo_tile {
       ulong txncache_obj_id;
       ulong progcache_obj_id;
       ulong accdb_obj_id;
-      ulong bpf_frames_obj_id;
       int   report_runtime_diffs;
     } execle;
 

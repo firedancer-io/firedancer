@@ -15,6 +15,8 @@
   X( tiles.quic.idle_timeout_millis )         \
   X( tiles.repair.slot_max )                  \
   X( tiles.txsend.txsend_src_port )           \
+  X( runtime.bpf_shared_frames )              \
+  X( runtime.bpf_local_frames )               \
   X( consensus.alpenglow )                    \
   X( consensus.wait_for_vote_to_start_leader )
 
