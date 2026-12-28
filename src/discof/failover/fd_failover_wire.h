@@ -20,7 +20,7 @@
 #define FD_FAILOVER_WIRE_ERR_TYPE    (-4)
 
 struct __attribute__((packed)) fd_failover_frame_hdr {
-  ushort version; /* FD_FAILOVER_VERSION */
+  ushort version; /* negotiated FD_FAILOVER_VERSION_* */
   uint   len;     /* total frame length in bytes */
   ushort type;    /* FD_FAILOVER_MSG_* */
 };
@@ -35,6 +35,7 @@ FD_PROTOTYPES_BEGIN
    FD_FAILOVER_FRAME_MAX bytes. */
 ulong
 fd_failover_wire_encode( uchar *       out,
+                         ushort        version,
                          ushort        type,
                          uchar const * payload,
                          ulong         payload_sz );
@@ -43,6 +44,7 @@ fd_failover_wire_encode( uchar *       out,
    *out_payload and *out_payload_sz into buf. */
 int
 fd_failover_wire_decode( uchar const *  buf,
+                         ushort         version,
                          ulong          buf_sz,
                          ushort *       out_type,
                          uchar const ** out_payload,

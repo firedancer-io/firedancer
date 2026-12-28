@@ -14,16 +14,17 @@ static ulong const payload_max[ FD_FAILOVER_MSG_CNT ] = {
 
 ulong
 fd_failover_wire_encode( uchar *       out,
+                         ushort        version,
                          ushort        type,
                          uchar const * payload,
                          ulong         payload_sz ) {
-  if( FD_UNLIKELY( type>=FD_FAILOVER_MSG_CNT ||
+  if( FD_UNLIKELY( !fd_failover_version_supported( version ) || type>=FD_FAILOVER_MSG_CNT ||
                    payload_sz>payload_max[type] ) ) return 0UL;
 
   ulong frame_sz = FD_FAILOVER_FRAME_HDR_SZ+payload_sz;
 
   fd_failover_frame_hdr_t hdr = {
-    .version = (ushort)FD_FAILOVER_VERSION,
+    .version = version,
     .len     = (uint)frame_sz,
     .type    = type,
   };
@@ -35,6 +36,7 @@ fd_failover_wire_encode( uchar *       out,
 
 int
 fd_failover_wire_decode( uchar const *  buf,
+                         ushort         version,
                          ulong          buf_sz,
                          ushort *       out_type,
                          uchar const ** out_payload,
@@ -51,7 +53,7 @@ fd_failover_wire_decode( uchar const *  buf,
 
   ulong payload_sz = frame_sz-FD_FAILOVER_FRAME_HDR_SZ;
 
-  if( FD_UNLIKELY( hdr.version!=(ushort)FD_FAILOVER_VERSION ) ) return FD_FAILOVER_WIRE_ERR_VERSION;
+  if( FD_UNLIKELY( hdr.version!=version || !fd_failover_version_supported( version ) ) ) return FD_FAILOVER_WIRE_ERR_VERSION;
   if( FD_UNLIKELY( hdr.type>=FD_FAILOVER_MSG_CNT ) ) return FD_FAILOVER_WIRE_ERR_TYPE;
 
   if( FD_UNLIKELY( payload_sz>payload_max[hdr.type] ) ) return FD_FAILOVER_WIRE_ERR_SZ;

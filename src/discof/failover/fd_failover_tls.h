@@ -7,6 +7,7 @@
    checks its TLS key against the admitted HELLO.  The caller owns the
    socket. */
 
+#include "fd_failover_proto.h"
 #include "../../waltz/tlsrec/fd_tlsrec_sock.h"
 #include "../../ballet/chacha/fd_chacha_rng.h"
 
@@ -38,6 +39,16 @@ struct fd_failover_tls {
 typedef struct fd_failover_tls fd_failover_tls_t;
 
 FD_PROTOTYPES_BEGIN
+
+int
+fd_failover_tls_negotiate( fd_failover_tls_ctx_t const * ctx,
+                           uchar const *                 record,
+                           ulong                         record_sz,
+                           ushort *                      out_version );
+
+int
+fd_failover_tls_select( fd_failover_tls_t * tls,
+                        ushort              version );
 
 /* fd_failover_tls_ctx_init sets the public key of our cert and the
    signer for CertificateVerify and seeds the RNG.  It and every new

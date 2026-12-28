@@ -1,16 +1,15 @@
 #include "fd_failover_proto.h"
 
 #include "../../ballet/ed25519/fd_ed25519.h"
-#include "../../ballet/sha256/fd_sha256.h"
 #include "../../disco/keyguard/fd_keyguard.h"
 
 FD_STATIC_ASSERT( sizeof(FD_KEYGUARD_FAILOVER_CLIENT_DOMAIN)-1UL==FD_KEYGUARD_FAILOVER_DOMAIN_SZ, client_proof_domain );
 FD_STATIC_ASSERT( sizeof(FD_KEYGUARD_FAILOVER_SERVER_DOMAIN)-1UL==FD_KEYGUARD_FAILOVER_DOMAIN_SZ, server_proof_domain );
+FD_STATIC_ASSERT( FD_KEYGUARD_FAILOVER_DOMAIN_SZ+FD_FAILOVER_TRANSCRIPT_SZ==FD_KEYGUARD_FAILOVER_PROOF_SZ, proof_layout );
 
-int
-fd_failover_hello_check( fd_failover_hello_t const * self,
-                         fd_failover_hello_t const * peer ) {
-  if( FD_UNLIKELY( self->version!=peer->version ) )                                return FD_FAILOVER_HELLO_ERR_VERSION;
+static int
+hello_fields_check( fd_failover_hello_t const * self,
+                    fd_failover_hello_t const * peer ) {
   if( FD_UNLIKELY( self->holds>1 || peer->holds>1 ) )                              return FD_FAILOVER_HELLO_ERR_HOLDS;
   if( FD_UNLIKELY( self->mode!=FD_FAILOVER_MODE_ALPENGLOW ||
                    self->mode!=peer->mode ) )                                      return FD_FAILOVER_HELLO_ERR_MODE;
@@ -21,11 +20,25 @@ fd_failover_hello_check( fd_failover_hello_t const * self,
   return FD_FAILOVER_HELLO_OK;
 }
 
+int
+fd_failover_start_hello_check( fd_failover_hello_t const * self,
+                               fd_failover_hello_t const * peer ) {
+  if( FD_UNLIKELY( !fd_failover_admission_version_supported( peer->version ) ) ) return FD_FAILOVER_HELLO_ERR_VERSION;
+  return hello_fields_check( self, peer );
+}
+
+int
+fd_failover_hello_check( fd_failover_hello_t const * self,
+                         fd_failover_hello_t const * peer ) {
+  if( FD_UNLIKELY( self->version!=peer->version || !fd_failover_version_supported( peer->version ) ) ) return FD_FAILOVER_HELLO_ERR_VERSION;
+  return hello_fields_check( self, peer );
+}
+
 void
 fd_failover_admission_hash( fd_failover_admission_start_t const *     start,
                             uchar const *                            client_hello,
                             fd_failover_admission_challenge_t const * challenge,
-                            uchar                                    out[ 32 ] ) {
+                            uchar                                     out[ FD_FAILOVER_TRANSCRIPT_SZ ] ) {
   fd_sha256_t sha[1];
   fd_sha256_init( sha );
   fd_sha256_append( sha, start,        sizeof(*start)       );
@@ -35,27 +48,27 @@ fd_failover_admission_hash( fd_failover_admission_start_t const *     start,
 }
 
 void
-fd_failover_response_hash( uchar const   transcript[ 32 ],
-                           uchar const   client_proof[ 64 ],
+fd_failover_response_hash( uchar const   transcript[ FD_FAILOVER_TRANSCRIPT_SZ ],
+                           uchar const   client_proof[ FD_FAILOVER_ADMISSION_SIG_SZ ],
                            uchar const * server_flight,
                            ushort        server_flight_sz,
-                           uchar         out[ 32 ] ) {
+                           uchar         out[ FD_FAILOVER_TRANSCRIPT_SZ ] ) {
   fd_sha256_t sha[1];
   fd_sha256_init( sha );
-  fd_sha256_append( sha, transcript,        32UL                     );
-  fd_sha256_append( sha, client_proof,      64UL                     );
-  fd_sha256_append( sha, &server_flight_sz, sizeof(server_flight_sz) );
-  fd_sha256_append( sha, server_flight,     server_flight_sz         );
+  fd_sha256_append( sha, transcript,        FD_FAILOVER_TRANSCRIPT_SZ    );
+  fd_sha256_append( sha, client_proof,      FD_FAILOVER_ADMISSION_SIG_SZ );
+  fd_sha256_append( sha, &server_flight_sz, sizeof(server_flight_sz)     );
+  fd_sha256_append( sha, server_flight,     server_flight_sz             );
   fd_sha256_fini( sha, out );
 }
 
 void
 fd_failover_proof_msg( uchar       out[ FD_KEYGUARD_FAILOVER_PROOF_SZ ],
                        int         server,
-                       uchar const transcript[ 32 ] ) {
+                       uchar const transcript[ FD_FAILOVER_TRANSCRIPT_SZ ] ) {
   fd_memcpy( out, server ? FD_KEYGUARD_FAILOVER_SERVER_DOMAIN : FD_KEYGUARD_FAILOVER_CLIENT_DOMAIN,
              FD_KEYGUARD_FAILOVER_DOMAIN_SZ );
-  fd_memcpy( out+FD_KEYGUARD_FAILOVER_DOMAIN_SZ, transcript, 32UL );
+  fd_memcpy( out+FD_KEYGUARD_FAILOVER_DOMAIN_SZ, transcript, FD_FAILOVER_TRANSCRIPT_SZ );
 }
 
 int
