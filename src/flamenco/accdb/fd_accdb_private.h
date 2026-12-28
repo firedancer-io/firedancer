@@ -229,9 +229,10 @@ struct __attribute__((aligned(64))) fd_accdb_accmeta {
   /* The account's data word: the line its bytes are cached in (cidx,
      meaningful while VALID is set) and its size word es (length, exec,
      pd_write, VALID, unlinked).  Changed only by a single store, CAS,
-     swap or OR of the whole word (fd_accdb.c "Data word").  While a
-     snapshot loads, cidx holds the record's snapshot slot (VALID
-     clear). */
+     swap or OR of the whole word (fd_accdb.c "Data word"), except
+     while a snapshot loads: then VALID is clear, cidx holds the
+     record's snapshot slot (or SLOT_BUSY during an in-place duplicate
+     update), and cache_idx/executable_size are updated individually. */
   union {
     struct {
       uint cache_idx;

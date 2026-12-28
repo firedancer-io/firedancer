@@ -3233,7 +3233,9 @@ test_writer_flush( void ) {
   sync_ctx_init( ctx, 1UL, FD_SNAPSHOT_STATE_IDLE );
   test_io_reset();
 
-  FD_TEST( !test_writer_append( ctx, pubkey, owner, data, 42UL, 7UL, sizeof(data), 1 ) );
+  FD_TEST(  test_writer_append( ctx, pubkey, owner, data, (ulong)UINT_MAX, 7UL, sizeof(data), 1 )==1 );
+  FD_TEST( !ctx->writer.batch.cnt );
+  FD_TEST( !test_writer_append( ctx, pubkey, owner, data, (ulong)(UINT_MAX-1U), 7UL, sizeof(data), 1 ) );
   FD_TEST( ctx->writer.batch.cnt==1UL );
   FD_TEST( !ctx->metrics.accounts_loaded );
   FD_TEST( ctx->metrics.total_accounts_processed==1UL );

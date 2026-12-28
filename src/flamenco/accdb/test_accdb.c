@@ -1865,6 +1865,7 @@ typedef struct {
   ulong ignored;
   ulong replaced;
   ulong loaded;
+  ulong res_cnt[ 4 ];
   ulong input_lamports;
   ulong replaced_lamports;
   ulong ignored_lamports;
@@ -1907,6 +1908,50 @@ par_writer_main( void * _ctx ) {
     ctx->ignored_lamports  += result.ignored_lamports;
     k += batch;
   }
+  return NULL;
+}
+
+typedef struct {
+  fd_accdb_t *        accdb;
+  fd_accdb_fork_id_t  fork;
+  uchar             (*pks)[ 32UL ];
+  pthread_barrier_t * start;
+  ulong volatile *    stop;
+  ulong               iters;
+} par_aux_ctx_t;
+
+static void *
+par_bg_main( void * _ctx ) {
+  par_aux_ctx_t * ctx = _ctx;
+  int r = pthread_barrier_wait( ctx->start );
+  FD_TEST( !r || r==PTHREAD_BARRIER_SERIAL_THREAD );
+  do {
+    int busy = 0;
+    fd_accdb_background( ctx->accdb, &busy );
+    ctx->iters++;
+  } while( !FD_VOLATILE_CONST( *ctx->stop ) );
+  return NULL;
+}
+
+static void *
+par_ro_main( void * _ctx ) {
+  par_aux_ctx_t * ctx = _ctx;
+  fd_pubkey_t pks[ 16 ];
+  ulong       lam[ 16 ];
+  uint        len[ 16 ];
+  int r = pthread_barrier_wait( ctx->start );
+  FD_TEST( !r || r==PTHREAD_BARRIER_SERIAL_THREAD );
+  do {
+    for( ulong base=0UL; base<PAR_KEYS; base+=16UL ) {
+      for( ulong j=0UL; j<16UL; j++ ) fd_memcpy( pks[ j ].uc, ctx->pks[ base+j ], 32UL );
+      fd_accdb_read_batch_meta( ctx->accdb, ctx->fork, 16UL, pks, lam, len );
+      for( ulong j=0UL; j<16UL; j++ ) {
+        FD_TEST( lam[ j ]==PAR_LAMPORTS( PAR_THREADS-1UL, base+j ) );
+        FD_TEST( len[ j ]==PAR_DATA_LEN( PAR_THREADS-1UL, base+j ) );
+      }
+    }
+    ctx->iters++;
+  } while( !FD_VOLATILE_CONST( *ctx->stop ) );
   return NULL;
 }
 
@@ -2069,7 +2114,7 @@ test_snapshot_write_batch_max( void ) {
 }
 
 static void
-test_snapshot_chain_locked_writers( void ) {
+test_snapshot_concurrent_writers( void ) {
   int fd;
   ulong psz = 11UL<<20UL;
   ulong max_accounts = 16384UL;
@@ -2157,7 +2202,7 @@ test_snapshot_chain_locked_writers( void ) {
   test_teardown( accdb, fd );
 }
 
-/* Incremental extension of the chain-lock contract. */
+/* Incremental extension of concurrent snapshot writes. */
 
 #define PAR_INCR_KEYS     (PAR_KEYS+16UL) /* 16 brand-new keys in the incr phase */
 #define PAR_INCR_LAMPORTS( t, k ) ( 2000000UL + (t)*1000UL + (k) )
@@ -2165,7 +2210,8 @@ test_snapshot_chain_locked_writers( void ) {
 
 /* Threads race on the same keys.  Groups 0/3 override the root, group 1
    is stale, group 2 is untouched, and trailing keys are new.  The
-   highest per-thread slot wins. */
+   highest per-thread slot wins (k==0 on the winning thread also exercises
+   the maximum valid slot UINT_MAX-1). */
 static void *
 par_incr_writer_main( void * _ctx ) {
   par_writer_ctx_t * ctx = _ctx;
@@ -2176,14 +2222,19 @@ par_incr_writer_main( void * _ctx ) {
   for( ulong k=0UL; k<PAR_INCR_KEYS; k++ ) {
     if( k<PAR_KEYS && k%4UL==2UL ) continue; /* group 2 untouched */
 
+    ulong slot = ( k<PAR_KEYS && k%4UL==1UL ) ? 50UL
+               : ( k==0UL && t==PAR_THREADS-1UL ) ? (ulong)(UINT_MAX-1U)
+               : 200UL+t;
     uchar const * pubkeys  [ 1 ] = { ctx->pks[ k ] };
-    ulong         slots    [ 1 ] = { ( k<PAR_KEYS && k%4UL==1UL ) ? 50UL : 200UL+t };
+    ulong         slots    [ 1 ] = { slot };
     ulong         lamports [ 1 ] = { k%4UL==1UL && k<PAR_KEYS ? 9000000UL+k : PAR_INCR_LAMPORTS( t, k ) };
     ulong         data_lens[ 1 ] = { PAR_INCR_DLEN( t, k ) };
     int           execs    [ 1 ] = { 0 };
     test_batch_result_t result = test_write_batch( ctx->accdb, ctx->fork, 1UL, pubkeys, slots,
                                                     lamports, data_lens, execs, &ctx->store );
-    FD_TEST( !result.err );
+    FD_TEST( !result.err && result.results[ 0 ]<4U );
+    if( k<PAR_KEYS && k%4UL==1UL ) FD_TEST( result.results[ 0 ]==FD_ACCDB_SNAPSHOT_WRITE_IGNORED );
+    ctx->res_cnt[ result.results[ 0 ] ]++;
     ctx->ignored           += result.ignored;
     ctx->replaced          += result.replaced;
     ctx->loaded            += result.loaded;
@@ -2194,15 +2245,16 @@ par_incr_writer_main( void * _ctx ) {
   return NULL;
 }
 
-/* Test concurrent incremental snapshot writes and rollback. */
+/* Test concurrent incremental snapshot writes (alongside accdb
+   background work and a frozen-root reader) and rollback. */
 static void
-test_snapshot_chain_locked_writers_incremental( void ) {
+test_snapshot_concurrent_writers_incremental( void ) {
   int fd;
   ulong psz = 11UL<<20UL;
   ulong max_accounts = 4096UL;
   fd_accdb_t * reader = test_setup_ex( &fd, max_accounts, 64UL, 1024UL, 64UL, psz,
                                       TEST_CACHE_FOOTPRINT, TEST_ACQUIRE_ACCT_MAX,
-                                      PAR_THREADS+1UL, 0UL );
+                                      PAR_THREADS+3UL, 0UL );
   fd_accdb_shmem_metrics_t const * shmetrics = fd_accdb_shmetrics( reader );
 
   fd_accdb_fork_id_t root = fd_accdb_attach_child( reader, SENTINEL );
@@ -2229,8 +2281,19 @@ test_snapshot_chain_locked_writers_incremental( void ) {
 
   fd_accdb_t * joins[ PAR_THREADS ];
   for( ulong t=0UL; t<PAR_THREADS; t++ ) joins[ t ] = test_join_writer( fd );
+  fd_accdb_t * bg_join = test_join_writer( fd );
+  fd_accdb_t * ro_join = test_join_writer( fd );
 
   fd_accdb_fork_id_t incr = fd_accdb_attach_child( reader, root );
+  pthread_barrier_t start;
+  FD_TEST( !pthread_barrier_init( &start, NULL, (uint)(PAR_THREADS+2UL) ) );
+  ulong volatile stop = 0UL;
+  par_aux_ctx_t bg_ctx = { .accdb=bg_join, .start=&start, .stop=&stop };
+  par_aux_ctx_t ro_ctx = { .accdb=ro_join, .fork=root, .pks=pks, .start=&start, .stop=&stop };
+  pthread_t bg_th, ro_th, w_th[ PAR_THREADS ];
+  FD_TEST( !pthread_create( &bg_th, NULL, par_bg_main, &bg_ctx ) );
+  FD_TEST( !pthread_create( &ro_th, NULL, par_ro_main, &ro_ctx ) );
+
   par_writer_ctx_t ctxs[ PAR_THREADS ];
   memset( ctxs, 0, sizeof(ctxs) );
   for( ulong t=0UL; t<PAR_THREADS; t++ ) {
@@ -2239,15 +2302,23 @@ test_snapshot_chain_locked_writers_incremental( void ) {
     ctxs[ t ].thread_idx = t;
     ctxs[ t ].fork       = incr;
     ctxs[ t ].pks        = pks;
+    ctxs[ t ].start      = &start;
+    FD_TEST( !pthread_create( &w_th[ t ], NULL, par_incr_writer_main, &ctxs[ t ] ) );
   }
-  par_run_threads( ctxs, par_incr_writer_main );
+  for( ulong t=0UL; t<PAR_THREADS; t++ ) FD_TEST( !pthread_join( w_th[ t ], NULL ) );
+  FD_VOLATILE( stop ) = 1UL;
+  FD_TEST( !pthread_join( ro_th, NULL ) );
+  FD_TEST( !pthread_join( bg_th, NULL ) );
+  FD_TEST( !pthread_barrier_destroy( &start ) );
+  FD_TEST( bg_ctx.iters>0UL && ro_ctx.iters>0UL );
 
-  ulong loaded=0UL, replaced=0UL, ignored=0UL;
+  ulong loaded=0UL, replaced=0UL, ignored=0UL, res_tot[ 4 ]={0};
   ulong input_lamports=0UL, replaced_lamports_sum=0UL, ignored_lamports=0UL;
   for( ulong t=0UL; t<PAR_THREADS; t++ ) {
     loaded                += ctxs[ t ].loaded;
     replaced              += ctxs[ t ].replaced;
     ignored               += ctxs[ t ].ignored;
+    for( ulong r=0UL; r<4UL; r++ ) res_tot[ r ] += ctxs[ t ].res_cnt[ r ];
     input_lamports        += ctxs[ t ].input_lamports;
     replaced_lamports_sum += ctxs[ t ].replaced_lamports;
     ignored_lamports      += ctxs[ t ].ignored_lamports;
@@ -2259,6 +2330,9 @@ test_snapshot_chain_locked_writers_incremental( void ) {
   ulong const write_cnt = PAR_THREADS*(cross_cnt+PAR_KEYS/4UL+new_cnt);
   FD_TEST( loaded==new_cnt );
   FD_TEST( loaded+replaced+ignored==write_cnt );
+  FD_TEST( res_tot[ FD_ACCDB_SNAPSHOT_WRITE_LOADED         ]==new_cnt   );
+  FD_TEST( res_tot[ FD_ACCDB_SNAPSHOT_WRITE_REPLACED_CROSS ]==cross_cnt );
+  FD_TEST( res_tot[ FD_ACCDB_SNAPSHOT_WRITE_REPLACED ]+res_tot[ FD_ACCDB_SNAPSHOT_WRITE_IGNORED ]==write_cnt-new_cnt-cross_cnt );
 
   ulong expected_lamports = 0UL;
   for( ulong k=0UL; k<PAR_KEYS; k++ ) {
@@ -2268,13 +2342,16 @@ test_snapshot_chain_locked_writers_incremental( void ) {
   FD_TEST( input_lamports-ignored_lamports-replaced_lamports_sum==expected_lamports );
 
   for( ulong k=0UL; k<PAR_KEYS; k++ ) {
-    ulong full_win = PAR_LAMPORTS( PAR_THREADS-1UL, k );
-    ulong incr_win = ( k%4UL==0UL || k%4UL==3UL ) ? PAR_INCR_LAMPORTS( PAR_THREADS-1UL, k ) : full_win;
+    ulong full_win  = PAR_LAMPORTS( PAR_THREADS-1UL, k );
+    ulong incr_win  = ( k%4UL==0UL || k%4UL==3UL ) ? PAR_INCR_LAMPORTS( PAR_THREADS-1UL, k ) : full_win;
+    ulong incr_dlen = ( k%4UL==0UL || k%4UL==3UL ) ? PAR_INCR_DLEN    ( PAR_THREADS-1UL, k ) : PAR_DATA_LEN( PAR_THREADS-1UL, k );
     FD_TEST( fd_accdb_lamports( reader, incr, pks[ k ] )==incr_win );
+    FD_TEST( fd_accdb_data_len( reader, incr, pks[ k ] )==incr_dlen );
     FD_TEST( fd_accdb_lamports( reader, root, pks[ k ] )==full_win );
   }
   for( ulong k=PAR_KEYS; k<PAR_INCR_KEYS; k++ ) {
     FD_TEST( fd_accdb_lamports( reader, incr, pks[ k ] )==PAR_INCR_LAMPORTS( PAR_THREADS-1UL, k ) );
+    FD_TEST( fd_accdb_data_len( reader, incr, pks[ k ] )==PAR_INCR_DLEN    ( PAR_THREADS-1UL, k ) );
     FD_TEST( fd_accdb_lamports( reader, root, pks[ k ] )==0UL );
   }
   FD_TEST( shmetrics->accounts_total==PAR_KEYS+PAR_KEYS/2UL+16UL );
@@ -2299,6 +2376,8 @@ test_snapshot_chain_locked_writers_incremental( void ) {
   fd_accdb_snapshot_load_end( reader );
 
   for( ulong t=0UL; t<PAR_THREADS; t++ ) free( joins[ t ] );
+  free( bg_join );
+  free( ro_join );
   test_teardown( reader, fd );
 }
 
@@ -3757,8 +3836,8 @@ main( int     argc,
   FD_LOG_NOTICE(( "test_deferred_write_stats_two_joiners ..." ));
   test_deferred_write_stats_two_joiners();
 
-  FD_LOG_NOTICE(( "test_snapshot_chain_locked_writers ..." ));
-  test_snapshot_chain_locked_writers();
+  FD_LOG_NOTICE(( "test_snapshot_concurrent_writers ..." ));
+  test_snapshot_concurrent_writers();
 
   FD_LOG_NOTICE(( "test_snapshot_equal_slot_rejected ..." ));
   test_snapshot_equal_slot_rejected();
@@ -3766,8 +3845,8 @@ main( int     argc,
   FD_LOG_NOTICE(( "test_snapshot_write_batch_max ..." ));
   test_snapshot_write_batch_max();
 
-  FD_LOG_NOTICE(( "test_snapshot_chain_locked_writers_incremental ..." ));
-  test_snapshot_chain_locked_writers_incremental();
+  FD_LOG_NOTICE(( "test_snapshot_concurrent_writers_incremental ..." ));
+  test_snapshot_concurrent_writers_incremental();
 
   FD_LOG_NOTICE(( "test_incremental_cross_fork_override ..." ));
   test_incremental_cross_fork_override();

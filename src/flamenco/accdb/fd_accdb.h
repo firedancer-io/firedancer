@@ -673,9 +673,14 @@ fd_accdb_snapshot_reserve_write( fd_accdb_t * accdb,
 /* fd_accdb_snapshot_write_batch processes up to
    FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX accounts at once, using software
    prefetching to overlap hash chain memory latency with useful work.
-   It is thread safe across distinct joins and locks each
-   pubkey's hash chain across lookup and commit.  Snapshot loading
-   excludes non-snapshot accdb operations while these locks are held.
+   It is thread safe across distinct joins: new versions prepend via
+   head CAS without locking chains (so acc_map stays walkable for the
+   accdb tile and readers of already-frozen forks), and same-load
+   duplicate updates serialize per-accmeta on cache_idx.  Only one
+   snapshot load (generation) may run at a time; drain prior root/purge
+   work before loading, issue no cache-binding acquires across the full
+   and incremental load sequence (they overwrite cache_idx), and do not
+   read the loading fork until loading finishes.
    Each pubkey[i] points to a 32-byte public key.
    *out_replaced_lamports is set to the sum of the lamports of all
    accounts replaced by this batch (i.e. the previous lamports value
@@ -684,14 +689,15 @@ fd_accdb_snapshot_reserve_write( fd_accdb_t * accdb,
    batch (i.e. the lamports of each input account whose write was
    dropped because an acc with a higher slot already exists).
    Returns 0 on success, -1 if a pubkey appears more than once at the
-   same slot, either in this batch or an earlier one (a corrupt-snapshot
-   signal — the caller should flag the snapshot malformed).  Output
-   counters are not meaningful when -1 is returned.
+   same slot, either in this batch or matching the current winning slot
+   from an earlier one (a corrupt-snapshot signal — the caller should
+   flag the snapshot malformed).  Output counters are not meaningful
+   when -1 is returned.
 
-   Each slots[i] must be <= UINT_MAX.  Slots are held in a 32-bit
-   scratch field during snapshot loading; the accdb format must be
-   widened before Solana reaches slot 2^32.  Passing a larger slot
-   crashes the process.
+   Each slots[i] must be < UINT_MAX (UINT_MAX is reserved as a busy
+   sentinel).  Slots are held in a 32-bit scratch field during snapshot
+   loading; the accdb format must be widened before Solana reaches slot
+   2^32-1.  Passing a larger slot crashes the process.
 
    file_offsets[i] is the pre-reserved on-disk location for pubkeys[i].
 

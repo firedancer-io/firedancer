@@ -1584,7 +1584,10 @@ writer_append_account( fd_snapin_tile_t * ctx,
                        ulong              lamports,
                        ulong              data_len,
                        int                executable ) {
-  FD_TEST( slot<=UINT_MAX );
+  if( FD_UNLIKELY( slot>=UINT_MAX ) ) {
+    FD_LOG_WARNING(( "snapshot slot %lu exceeds 2^32-2", slot ));
+    return 1;
+  }
   /* An account with no lamports has no data.  The accdb sizes an
      account by the length stored here, even if it has no lamports. */
   if( FD_UNLIKELY( !lamports ) ) data_len = 0UL;
