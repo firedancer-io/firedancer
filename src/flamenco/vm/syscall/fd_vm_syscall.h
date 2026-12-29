@@ -867,6 +867,14 @@ FD_VM_SYSCALL_DECL( cpi_c );
 
 FD_VM_SYSCALL_DECL( cpi_rust );
 
+/* syscall(a2437f44) "sol_invoke_signed_v2"
+   Dispatch a cross program invocation using the V2 CPI ABI, from
+   SIMD-0670.
+
+   https://github.com/anza-xyz/agave/blob/v4.5.0/syscalls/src/lib.rs#L453-L458 */
+
+FD_VM_SYSCALL_DECL( sol_invoke_signed_v2 );
+
 /* fd_vm_syscall_crypto ***********************************************/
 
 /* FD_VM_SYSCALL_SOL_ALT_BN128_{ADD,SUB,MUL,PAIRING} specifies the curve operation. */

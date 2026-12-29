@@ -63,6 +63,42 @@ struct __attribute__((packed)) fd_vm_c_account_info {
 
 typedef struct fd_vm_c_account_info fd_vm_c_account_info_t;
 
+/* CPI V2 ABI
+   https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L108-L113 */
+
+#define FD_VM_V2_ACCOUNT_META_ALIGN (2UL)
+#define FD_VM_V2_ACCOUNT_META_SIZE  (4UL)
+
+struct __attribute__((packed)) fd_vm_v2_account_meta {
+  ushort account_index;
+  uchar  is_writable;
+  uchar  is_signer;
+};
+
+typedef struct fd_vm_v2_account_meta fd_vm_v2_account_meta_t;
+
+/* https://github.com/anza-xyz/solana-sdk/blob/account-view@v3.0.0/account-view/src/lib.rs#L34-L77 */
+
+#define FD_VM_RUNTIME_ACCOUNT_ALIGN (8UL)
+#define FD_VM_RUNTIME_ACCOUNT_SIZE  (88UL)
+
+struct __attribute__((packed)) fd_vm_runtime_account {
+  uchar borrow_state;
+  uchar is_signer;
+  uchar is_writable;
+  uchar executable;
+  uchar _padding_0[4];
+  uchar address[32];
+  uchar owner[32];
+  ulong lamports;
+  ulong data_len;
+};
+
+typedef struct fd_vm_runtime_account fd_vm_runtime_account_t;
+
+FD_STATIC_ASSERT( sizeof(fd_vm_v2_account_meta_t)==FD_VM_V2_ACCOUNT_META_SIZE, layout );
+FD_STATIC_ASSERT( sizeof(fd_vm_runtime_account_t)==FD_VM_RUNTIME_ACCOUNT_SIZE, layout );
+
 /* Structs fd_vm_rust_{...}_t are part of the Rust ABI for the
    cross-program-invocation syscall API. */
 

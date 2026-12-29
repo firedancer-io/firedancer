@@ -26,3 +26,4 @@ src/flamenco/runtime/tests/run_ledger_backtest.sh -l mainnet-481322000-481322240
 src/flamenco/runtime/tests/run_ledger_backtest.sh -l raise-block-limit-200ms-0373c8d0 -m 2000000 -e 1870
 src/flamenco/runtime/tests/run_ledger_backtest.sh -l reject-unregistered-static-syscalls-0373c8d0 -m 2000000 -e 602
 src/flamenco/runtime/tests/run_ledger_backtest.sh -l increase-tx-v1-account-lock-limit-128-0373c8d0 -m 2000000 -e 3145
+src/flamenco/runtime/tests/run_ledger_backtest.sh -l invoke-signed-v2-f38fae58 -m 2000000 -e 677

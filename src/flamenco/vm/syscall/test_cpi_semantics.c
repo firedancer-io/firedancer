@@ -313,6 +313,7 @@ env_build( fd_svm_mini_t *        mini,
     arm[ 1UL + i ].acc             = g_acct_entries[ cfg->outer[i].acct_idx ];
     arm[ 1UL + i ].touched           = &txn_out->accounts.touched[ 1UL + cfg->outer[i].acct_idx ];
     arm[ 1UL + i ].original_data_len = cfg->accts[ cfg->outer[i].acct_idx ].dlen;
+    arm[ 1UL + i ].vm_addr           = FD_VM_MEM_MAP_INPUT_REGION_START + block;
     arm[ 1UL + i ].vm_key_addr       = FD_VM_MEM_MAP_INPUT_REGION_START + block + 8UL;
     arm[ 1UL + i ].vm_owner_addr     = FD_VM_MEM_MAP_INPUT_REGION_START + block + 40UL;
     arm[ 1UL + i ].vm_lamports_addr  = FD_VM_MEM_MAP_INPUT_REGION_START + block + 72UL;
@@ -668,11 +669,81 @@ run_one( fd_svm_mini_t *  mini,
   return fn( mini->vm, instr_va, infos_va, n_infos, signers_va, signers_cnt );
 }
 
+static fd_vm_v2_account_meta_t * g_v2_metas;
+
+static ulong
+v2_cpi_build( fd_vm_t *              vm,
+              cpi_test_cfg_t const * cfg ) {
+  ulong h = 0UL;
+
+  fd_vm_c_instruction_t * instr = (fd_vm_c_instruction_t *)&vm->heap[h];
+  h += sizeof(fd_vm_c_instruction_t);
+
+  ulong metas_off = h;
+  g_v2_metas = (fd_vm_v2_account_meta_t *)&vm->heap[h];
+  for( ulong i=0UL; i<cfg->n_infos; i++ ) {
+    g_v2_metas[i] = (fd_vm_v2_account_meta_t){
+      .account_index = (ushort)( 1UL + i ),
+      .is_writable   = cfg->cpi_meta_writable[i],
+      .is_signer     = cfg->cpi_meta_signer  [i],
+    };
+    h += sizeof(fd_vm_v2_account_meta_t);
+  }
+
+  h = fd_ulong_align_up( h, 8UL );
+  ulong prog_off = h;
+  memcpy( &vm->heap[h], callee_program_pubkey.uc, 32 ); h += 32;
+
+  ulong data_off = h;
+  vm->heap[ data_off ] = 0;
+
+  instr->program_id_addr = HEAP_VA( prog_off );
+  instr->accounts_addr   = HEAP_VA( metas_off );
+  instr->accounts_len    = cfg->n_infos;
+  instr->data_addr       = HEAP_VA( data_off );
+  instr->data_len        = 1UL;
+
+  setup_input_region_for_cfg( vm, cfg );
+  return HEAP_VA( 0UL );
+}
+
+typedef void (* v2_mut_fn_t)( fd_vm_t * vm );
+
+static int
+run_one_v2( fd_svm_mini_t *  mini,
+            cpi_test_cfg_t * cfg,
+            v2_mut_fn_t      mut ) {
+  env_build( mini, cfg );
+  fd_vm_t * vm = mini->vm;
+
+  ulong instr_va    = v2_cpi_build( vm, cfg );
+  ulong signers_h   = 4096UL;
+  ulong signers_cnt = 0UL;
+  ulong signers_va  = build_signers_in_heap( vm, cfg, &signers_h, &signers_cnt );
+
+  if( cfg->pre_cpi_hook ) cfg->pre_cpi_hook( cfg );
+  if( mut ) mut( vm );
+
+  return fd_vm_syscall_sol_invoke_signed_v2( vm, instr_va, signers_va, signers_cnt, 0UL, 0UL );
+}
+
 static void
 run_matrix( fd_svm_mini_t *  mini,
             cpi_test_cfg_t * cfg,
             char const *     name,
             int              expected_err[2][2] ) {
+  int has_v2 = 1;
+  for( ulong i=0UL; i<cfg->n_infos; i++ ) {
+    info_spec_t const * info = &cfg->infos[i];
+    if( info->omit | info->bad_key | info->bad_owner | info->bad_lamports | info->bad_data ) has_v2 = 0;
+  }
+  for( int dep=0; dep<(2*has_v2); dep++ ) {
+    cfg->is_deprecated = dep;
+    int want = dep ? FD_VM_SYSCALL_ERR_SEGFAULT : expected_err[0][1];
+    int got  = run_one_v2( mini, cfg, NULL );
+    if( FD_UNLIKELY( got!=want ) ) FD_LOG_ERR(( "%s: dep=%d abi=v2 expected=%d got=%d", name, dep, want, got ));
+  }
+
   for( int dep=0; dep<2; dep++ ) {
     for( int abi=0; abi<2; abi++ ) {
       cfg->is_deprecated = dep;
@@ -2656,22 +2727,24 @@ test_cpi_caller_input_bounds_after_shrink( fd_svm_mini_t * mini ) {
    bytes never change. */
 static void
 test_cpi_callee_materializes_shared_caller_region( fd_svm_mini_t * mini ) {
-  uint cpi_hashes[2] = {
+  uint cpi_hashes[3] = {
     fd_murmur3_32( "sol_invoke_signed_rust", 22UL, 0U ),
     fd_murmur3_32( "sol_invoke_signed_c",    19UL, 0U ),
+    fd_murmur3_32( "sol_invoke_signed_v2",   20UL, 0U ),
   };
   static uchar staging[ ACCT_BUF_SZ ] __attribute__((aligned(8)));
 
-  for( int abi=0; abi<2; abi++ ) {
+  for( int abi=0; abi<3; abi++ ) {
     cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
     cfg->accts[0].dlen      = 64UL;
     cfg->accts[0].data_fill = 0x5AU;
     cfg->text_sz            = build_write_data_text( cfg->text_buf, 0UL, 0xAB, 8UL );
     env_build( mini, cfg );
     fd_vm_t * vm = mini->vm;
-    ulong instr_va, infos_va, n_infos;
-    if( abi==0 ) rust_cpi_build( vm, cfg, &instr_va, &infos_va, &n_infos );
-    else         c_cpi_build   ( vm, cfg, &instr_va, &infos_va, &n_infos );
+    ulong instr_va, infos_va=0UL, n_infos=0UL;
+    if(      abi==0 ) rust_cpi_build( vm, cfg, &instr_va, &infos_va, &n_infos );
+    else if( abi==1 ) c_cpi_build   ( vm, cfg, &instr_va, &infos_va, &n_infos );
+    else              instr_va = v2_cpi_build( vm, cfg );
 
     fd_acc_t * acc    = g_acct_entries[0];   /* make it a shared lazy write */
     uchar *    shared = acc->data;
@@ -2708,6 +2781,247 @@ test_cpi_callee_materializes_shared_caller_region( fd_svm_mini_t * mini ) {
     FD_TEST( acc->data==staging && input_regs[1].haddr==(ulong)staging );
     for( ulong i=0UL; i<64UL; i++ ) FD_TEST( shared[ i ]==0x5A );
   }
+}
+
+/* -------------------------------------------------------------------------- *
+ * ===== sol_invoke_signed_v2 =====                                           *
+ * -------------------------------------------------------------------------- */
+
+static void
+run_matrix_v2( fd_svm_mini_t *  mini,
+               cpi_test_cfg_t * cfg,
+               v2_mut_fn_t      mut,
+               char const *     name,
+               int              want ) {
+  cfg->is_deprecated = 0;
+  int got = run_one_v2( mini, cfg, mut );
+  if( FD_UNLIKELY( got!=want ) ) {
+    fd_txn_out_t * txo = mini->vm->instr_ctx->txn_out;
+    FD_LOG_ERR(( "%s: expected=%d got=%d (txn.err.exec_err=%d idx=%u)",
+                 name, want, got, txo->err.exec_err, txo->err.exec_err_idx ));
+  }
+}
+
+static void
+test_v2_basic( fd_svm_mini_t * mini ) {
+  cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
+  run_matrix_v2( mini, cfg, NULL, "test_v2_basic", FD_VM_SUCCESS );
+
+  cfg->is_deprecated=0;
+  FD_TEST( run_one_v2( mini, cfg, NULL )==FD_VM_SUCCESS );
+  ulong expected_cu = FD_VM_COMPUTE_UNIT_LIMIT
+                    - FD_VM_INVOKE_UNITS
+                    - ( ( 1UL*FD_VM_RUST_ACCOUNT_META_SIZE )/FD_VM_CPI_BYTES_PER_UNIT )
+                    - ( ( 1UL*FD_VM_ACCOUNT_INFO_BYTE_SIZE )/FD_VM_CPI_BYTES_PER_UNIT )
+                    - ( INIT_DLEN/FD_VM_CPI_BYTES_PER_UNIT )
+                    - 2UL;
+  FD_TEST( mini->vm->cu==expected_cu );
+}
+
+static void
+test_v2_requires_abi_v1( fd_svm_mini_t * mini ) {
+  cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
+  cfg->is_deprecated=1;
+  FD_TEST( run_one_v2( mini, cfg, NULL )==FD_VM_SYSCALL_ERR_SEGFAULT );
+  FD_TEST( mini->vm->instr_ctx->txn_out->err.exec_err==FD_VM_SYSCALL_ERR_UNALIGNED_POINTER );
+  FD_TEST( mini->vm->cu==FD_VM_COMPUTE_UNIT_LIMIT );
+}
+
+static void
+test_v2_bad_instruction_addr( fd_svm_mini_t * mini ) {
+  cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
+  env_build( mini, cfg );
+  fd_vm_t * vm = mini->vm;
+  ulong instr_va = v2_cpi_build( vm, cfg );
+  FD_TEST( fd_vm_syscall_sol_invoke_signed_v2( vm, instr_va+1UL, 0UL, 0UL, 0UL, 0UL )==FD_VM_SYSCALL_ERR_SEGFAULT );
+  FD_TEST( vm->cu==FD_VM_COMPUTE_UNIT_LIMIT );
+  test_vm_clear_txn_ctx_err( vm->instr_ctx->txn_out );
+  FD_TEST( fd_vm_syscall_sol_invoke_signed_v2( vm, 0UL, 0UL, 0UL, 0UL, 0UL )==FD_VM_SYSCALL_ERR_SEGFAULT );
+  FD_TEST( vm->cu==FD_VM_COMPUTE_UNIT_LIMIT );
+}
+
+static void mut_v2_bad_signer  ( fd_vm_t * vm ) { (void)vm; g_v2_metas[0].is_signer     = 2; }
+static void mut_v2_bad_writable( fd_vm_t * vm ) { (void)vm; g_v2_metas[0].is_writable   = 2; }
+static void mut_v2_index_oob   ( fd_vm_t * vm ) { (void)vm; g_v2_metas[0].account_index = 2; }
+static void mut_v2_index_max   ( fd_vm_t * vm ) { (void)vm; g_v2_metas[0].account_index = USHORT_MAX; }
+static void mut_v2_index_dup   ( fd_vm_t * vm ) { (void)vm; g_v2_metas[0].account_index = 2; }
+
+static void
+test_v2_invalid_meta( fd_svm_mini_t * mini ) {
+  cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
+  run_matrix_v2( mini, cfg, mut_v2_bad_signer,   "test_v2_bad_signer",   FD_EXECUTOR_INSTR_ERR_INVALID_ARG );
+  run_matrix_v2( mini, cfg, mut_v2_bad_writable, "test_v2_bad_writable", FD_EXECUTOR_INSTR_ERR_INVALID_ARG );
+  run_matrix_v2( mini, cfg, mut_v2_index_oob,    "test_v2_index_oob",    FD_EXECUTOR_INSTR_ERR_MISSING_ACC );
+  run_matrix_v2( mini, cfg, mut_v2_index_max,    "test_v2_index_max",    FD_EXECUTOR_INSTR_ERR_MISSING_ACC );
+}
+
+static void
+test_v2_privilege_escalation( fd_svm_mini_t * mini ) {
+  cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
+  cfg->outer[0].is_writable = 0;
+  run_matrix_v2( mini, cfg, NULL, "test_v2_escalation_writable", FD_EXECUTOR_INSTR_ERR_PRIVILEGE_ESCALATION );
+
+  simple_writable_cfg( cfg );
+  cfg->cpi_meta_signer[0] = 1;
+  run_matrix_v2( mini, cfg, NULL, "test_v2_escalation_signer", FD_EXECUTOR_INSTR_ERR_PRIVILEGE_ESCALATION );
+}
+
+static void
+test_v2_duplicate_metas( fd_svm_mini_t * mini ) {
+  cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
+  cfg->n_infos = 2;
+  cfg->infos[1] = (info_spec_t){ .acct_idx=0 };
+  cfg->cpi_meta_writable[0] = 0;
+  cfg->cpi_meta_writable[1] = 1;
+  cfg->text_sz = build_set_data_len_text( cfg->text_buf, 0UL, 100UL );
+  /* v2_cpi_build numbers metas 1,2; point both at caller account 1 */
+  run_matrix_v2( mini, cfg, NULL, "test_v2_duplicate_metas_oob", FD_EXECUTOR_INSTR_ERR_MISSING_ACC );
+
+  cfg->is_deprecated=0;
+  env_build( mini, cfg );
+  fd_vm_t * vm = mini->vm;
+  ulong instr_va = v2_cpi_build( vm, cfg );
+  g_v2_metas[1].account_index = 1;
+  FD_TEST( fd_vm_syscall_sol_invoke_signed_v2( vm, instr_va, 0UL, 0UL, 0UL, 0UL )==FD_VM_SUCCESS );
+  FD_TEST( g_acct_entries[0]->data_len==100UL );
+  FD_TEST( *(ulong *)( input_buf + canonical_dlen_off( 0UL ) )==100UL );
+}
+
+static void
+test_v2_account_pointer_mismatch( fd_svm_mini_t * mini ) {
+  /* The harness gives each duplicate caller slot its own serialized
+     block, so referencing the second slot yields a vm_addr that differs
+     from the first slot's metadata. */
+  cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
+  cfg->n_outer  = 2;
+  cfg->outer[1] = (outer_acct_spec_t){ .acct_idx=0, .is_writable=1 };
+  run_matrix_v2( mini, cfg, mut_v2_index_dup, "test_v2_account_pointer_mismatch", FD_VM_SYSCALL_ERR_INVALID_POINTER );
+  run_matrix_v2( mini, cfg, NULL,             "test_v2_account_pointer_match",    FD_VM_SUCCESS );
+}
+
+static void
+test_v2_metas_in_input_region( fd_svm_mini_t * mini ) {
+  cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
+  cfg->n_infos = 0;
+  env_build( mini, cfg );
+  fd_vm_t * vm = mini->vm;
+  ulong instr_va = v2_cpi_build( vm, cfg );
+  FD_TEST( fd_vm_syscall_sol_invoke_signed_v2( vm, instr_va, 0UL, 0UL, 0UL, 0UL )==FD_VM_SUCCESS );
+
+  env_build( mini, cfg );
+  instr_va = v2_cpi_build( vm, cfg );
+  ((fd_vm_c_instruction_t *)vm->heap)->accounts_addr = FD_VM_MEM_MAP_INPUT_REGION_START;
+  FD_TEST( fd_vm_syscall_sol_invoke_signed_v2( vm, instr_va, 0UL, 0UL, 0UL, 0UL )==FD_VM_SYSCALL_ERR_INVALID_POINTER );
+}
+
+static void
+test_v2_exceed_max_instruction_accounts( fd_svm_mini_t * mini ) {
+  cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
+  env_build( mini, cfg );
+  fd_vm_t * vm = mini->vm;
+  ulong instr_va = v2_cpi_build( vm, cfg );
+  ((fd_vm_c_instruction_t *)vm->heap)->accounts_len = 256UL;
+  FD_TEST( fd_vm_syscall_sol_invoke_signed_v2( vm, instr_va, 0UL, 0UL, 0UL, 0UL )==FD_VM_SYSCALL_ERR_MAX_INSTRUCTION_ACCOUNTS_EXCEEDED );
+}
+
+static void
+test_v2_caller_changes_propagate( fd_svm_mini_t * mini ) {
+  cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
+  cfg->pre_cpi_hook = hook_owner_system_program;
+  run_matrix_v2( mini, cfg, NULL, "test_v2_owner_change", FD_VM_SUCCESS );
+  FD_TEST( !memcmp( g_acct_entries[0]->owner, fd_solana_system_program_id.uc, 32 ) );
+
+  simple_writable_cfg( cfg );
+  cfg->pre_cpi_hook = hook_lamports_plus1000;
+  run_matrix_v2( mini, cfg, NULL, "test_v2_lamports_change", FD_EXECUTOR_INSTR_ERR_UNBALANCED_INSTR );
+  FD_TEST( g_acct_entries[0]->lamports==LAMPORTS + 1000UL );
+
+  simple_writable_cfg( cfg );
+  cfg->pre_cpi_hook = hook_dlen_to_100;
+  run_matrix_v2( mini, cfg, NULL, "test_v2_dlen_change", FD_VM_SUCCESS );
+  FD_TEST( g_acct_entries[0]->data_len==100UL );
+}
+
+static void
+hook_dlen_over_cap( cpi_test_cfg_t const * cfg ) {
+  (void)cfg;
+  *(ulong *)( input_buf + canonical_dlen_off( 0UL ) ) = INIT_DLEN + MAX_PERMITTED_DATA_INCREASE + 1UL;
+}
+
+static void
+test_v2_caller_realloc_over_cap( fd_svm_mini_t * mini ) {
+  cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
+  cfg->pre_cpi_hook = hook_dlen_over_cap;
+  cfg->is_deprecated = 0;
+  FD_TEST( run_one_v2( mini, cfg, NULL )!=FD_VM_SUCCESS );
+  FD_TEST( mini->vm->instr_ctx->txn_out->err.exec_err==FD_EXECUTOR_INSTR_ERR_INVALID_REALLOC );
+}
+
+static void
+test_v2_callee_changes_propagate( fd_svm_mini_t * mini ) {
+  cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
+  cfg->text_sz = build_set_data_len_text( cfg->text_buf, 0UL, 100UL );
+  cfg->accts[0].data_fill = 0xAA;
+  run_matrix_v2( mini, cfg, NULL, "test_v2_length_grow", FD_VM_SUCCESS );
+  FD_TEST( g_acct_entries[0]->data_len==100UL );
+  FD_TEST( *(ulong *)( input_buf + canonical_dlen_off( 0UL ) )==100UL );
+
+  simple_writable_cfg( cfg );
+  cfg->text_sz = build_set_data_len_text( cfg->text_buf, 0UL, 4UL );
+  cfg->accts[0].dlen      = 16UL;
+  cfg->accts[0].data_fill = 0xBB;
+  run_matrix_v2( mini, cfg, NULL, "test_v2_length_shrink", FD_VM_SUCCESS );
+  FD_TEST( g_acct_entries[0]->data_len==4UL );
+  FD_TEST( *(ulong *)( input_buf + canonical_dlen_off( 0UL ) )==4UL );
+
+  simple_writable_cfg( cfg );
+  cfg->text_sz = build_set_data_len_text( cfg->text_buf, 0UL, INIT_DLEN + MAX_PERMITTED_DATA_INCREASE + 1UL );
+  run_matrix_v2( mini, cfg, NULL, "test_v2_realloc_cap_exceeded", FD_EXECUTOR_INSTR_ERR_INVALID_REALLOC );
+
+  simple_writable_cfg( cfg );
+  cfg->text_sz = build_write_data_text( cfg->text_buf, 0UL, 0xCC, 4UL );
+  cfg->accts[0].data_fill = 0xAA;
+  cfg->is_deprecated=0;
+  FD_TEST( run_one_v2( mini, cfg, NULL )==FD_VM_SUCCESS );
+  for( ulong i=0UL; i<4UL; i++ ) FD_TEST( g_acct_entries[0]->data[i]==0xCC );
+}
+
+static void
+test_v2_pda_signer( fd_svm_mini_t * mini ) {
+  static uchar const seed[] = { 'v','2' };
+  fd_pubkey_t pda; uchar bump;
+  find_pda_two_seeds( seed, sizeof(seed), &pda, &bump );
+
+  cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
+  cfg->accts[0].pubkey    = &pda;
+  cfg->cpi_meta_signer[0] = 1;
+  cfg->n_signers = 1;
+  cfg->signers[0].num_seeds    = 2;
+  cfg->signers[0].seed_lens[0] = (uchar)sizeof(seed);
+  memcpy( cfg->signers[0].seed_data[0], seed, sizeof(seed) );
+  cfg->signers[0].seed_lens[1] = 1;
+  cfg->signers[0].seed_data[1][0] = bump;
+  run_matrix_v2( mini, cfg, NULL, "test_v2_pda_signer", FD_VM_SUCCESS );
+}
+
+static void
+test_v2_registration( void ) {
+  uint const key = fd_murmur3_32( "sol_invoke_signed_v2", 20UL, 0U );
+  FD_TEST( key==0xa2437f44U );
+
+  fd_features_t features[1];
+  fd_features_disable_all( features );
+  FD_TEST( !fd_vm_syscall_query( key, fd_vm_syscall_set( 10UL, features, 0 ) ) );
+  FD_TEST( !fd_vm_syscall_query( key, fd_vm_syscall_set( 10UL, features, 1 ) ) );
+
+  features->invoke_signed_v2 = 11UL;
+  FD_TEST( !fd_vm_syscall_query( key, fd_vm_syscall_set( 10UL, features, 0 ) ) );
+
+  features->invoke_signed_v2 = 5UL;
+  fd_vm_syscall_t const * entry = fd_vm_syscall_query( key, fd_vm_syscall_set( 10UL, features, 0 ) );
+  FD_TEST( entry && entry->func==fd_vm_syscall_sol_invoke_signed_v2 );
+  FD_TEST( fd_vm_syscall_query( key, fd_vm_syscall_set( 10UL, features, 1 ) ) );
+  FD_TEST( fd_vm_syscall_query( key, fd_vm_syscall_set( 0UL, NULL, 0 ) ) );
 }
 
 int
@@ -2818,6 +3132,22 @@ main( int argc, char ** argv ) {
   test_callee_cu_exhaustion_during         ( mini );
   test_cpi_caller_input_bounds_after_shrink( mini );
   test_cpi_callee_materializes_shared_caller_region( mini );
+
+  /* ===== sol_invoke_signed_v2 ===== */
+  test_v2_registration                   ();
+  test_v2_basic                          ( mini );
+  test_v2_requires_abi_v1                ( mini );
+  test_v2_bad_instruction_addr           ( mini );
+  test_v2_invalid_meta                   ( mini );
+  test_v2_privilege_escalation           ( mini );
+  test_v2_duplicate_metas                ( mini );
+  test_v2_account_pointer_mismatch       ( mini );
+  test_v2_metas_in_input_region          ( mini );
+  test_v2_exceed_max_instruction_accounts( mini );
+  test_v2_caller_changes_propagate       ( mini );
+  test_v2_caller_realloc_over_cap        ( mini );
+  test_v2_callee_changes_propagate       ( mini );
+  test_v2_pda_signer                     ( mini );
 
   FD_LOG_NOTICE(( "pass" ));
   fd_svm_test_halt( mini );
