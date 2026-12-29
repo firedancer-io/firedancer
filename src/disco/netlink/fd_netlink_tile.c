@@ -19,6 +19,8 @@
 #include <sys/time.h> /* struct timeval */
 #include <time.h> /* CLOCK_REALTIME for seccomp filter */
 #include <linux/rtnetlink.h> /* RTM_{...} */
+#include <linux/if_arp.h> /* ARPHRD_ETHER */
+#include <linux/if_bonding.h>
 
 #define FD_SOCKADDR_IN_SZ sizeof(struct sockaddr_in)
 #include <linux/futex.h>
@@ -116,6 +118,28 @@ populate_allowed_fds( fd_topo_t const *      topo,
 }
 
 static void
+bond_request( fd_netlink_tile_ctx_t * ctx ) {
+  struct {
+    struct nlmsghdr  nlh;
+    struct ifinfomsg ifi;
+  } req[ 1UL+FD_TOPO_BOND_MEMBER_MAX ] = {0};
+  uint cnt = 1U+ctx->bond.member_cnt;
+  ctx->nl_monitor->seq += 1U+(uint)FD_TOPO_BOND_MEMBER_MAX;
+  for( uint i=0U; i<cnt; i++ ) {
+    req[i].nlh = (struct nlmsghdr){ .nlmsg_len=sizeof(req[i]), .nlmsg_type=RTM_GETLINK,
+                                    .nlmsg_flags=NLM_F_REQUEST, .nlmsg_seq=ctx->nl_monitor->seq+i };
+    req[i].ifi.ifi_index = (int)ctx->bond.links[i].ifindex;
+  }
+  ulong sz = cnt*sizeof(req[0]);
+  long n;
+  do { n = sendto( ctx->nl_monitor->fd, req, sz, 0, NULL, 0 ); } while( n<0 && errno==EINTR );
+  if( FD_UNLIKELY( n!=(long)sz ) ) FD_LOG_ERR(( "Querying bond ifindex %u failed (%i-%s)", ctx->bond.links[0].ifindex, errno, fd_io_strerror( errno ) ));
+  ctx->bond.pending_reply_mask  = (1U<<cnt)-1U;
+  ctx->bond.query_needed        = 0;
+  ctx->bond.query_deadline_tick = fd_tickcount()+ctx->bond.query_timeout_ticks;
+}
+
+static void
 privileged_init( fd_topo_t const *      topo,
                  fd_topo_tile_t const * tile ) {
   if( FD_UNLIKELY( tile->kind_id!=0 ) ) {
@@ -160,6 +184,22 @@ privileged_init( fd_topo_t const *      topo,
   struct epoll_event ev = { .events = EPOLLIN, .data.fd = ctx->nl_monitor->fd };
   if( FD_UNLIKELY( -1==epoll_ctl( FD_WAKER_INNER_FD( ctx->waker_client_idx ), EPOLL_CTL_ADD, ctx->nl_monitor->fd, &ev ) ) )
     FD_LOG_ERR(( "epoll_ctl(ADD,nl_monitor) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+
+  if( tile->netlink.bond_member_cnt ) {
+    FD_TEST( tile->netlink.bond_member_cnt<=FD_TOPO_BOND_MEMBER_MAX );
+    ctx->bond.member_cnt       = (uint)tile->netlink.bond_member_cnt;
+    ctx->bond.links[0].ifindex = neigh_if_idx;
+    for( uint i=0U; i<ctx->bond.member_cnt; i++ ) {
+      char const * name = tile->netlink.bond_members[i];
+      ctx->bond.links[i+1U].ifindex = if_nametoindex( name );
+      if( FD_UNLIKELY( !ctx->bond.links[i+1U].ifindex ) ) FD_LOG_ERR(( "Looking up bond member %s failed (%i-%s)", name, errno, fd_io_strerror( errno ) ));
+    }
+    ctx->bond.query_timeout_ticks = (long)(100e6*fd_tempo_tick_per_ns( NULL ));
+    socklen_t addr_sz = sizeof(sa.sanl);
+    FD_TEST( !getsockname( ctx->nl_monitor->fd, &sa.sa, &addr_sz ) );
+    ctx->bond.nl_port_id = sa.sanl.nl_pid;
+    bond_request( ctx );
+  }
 }
 
 static void
@@ -327,25 +367,171 @@ iproute_dump_next( fd_netlink_tile_ctx_t * ctx,
   return ctx->dump_overflow ? FD_NETLINK_DUMP_NEXT_PROGRESS : FD_NETLINK_DUMP_NEXT_ROUTE;
 }
 
+/* Net tiles receive TX eligibility over iproute_out.  The TX path
+   still reads the bond's MAC address and MTU from the netdev table. */
+
+static int
+netdev_dump_needed( fd_netlink_tile_ctx_t * ctx,
+                    struct nlmsghdr const * nlh ) {
+  if( !ctx->bond.member_cnt || nlh->nlmsg_type==RTM_DELLINK ) return 1;
+  if( nlh->nlmsg_len<NLMSG_LENGTH( sizeof(struct ifinfomsg) ) ) return 1;
+  struct ifinfomsg const * ifi = NLMSG_DATA( nlh );
+  if( ifi->ifi_family!=AF_UNSPEC || ifi->ifi_type!=ARPHRD_ETHER ) return 1;
+
+  fd_netdev_t const * dev = fd_netdev_tbl_query( ctx->netdev_tbl, (uint)ifi->ifi_index );
+  if( !dev || dev->dev_type!=ifi->ifi_type ) return 1;
+
+  uint bond     = ctx->bond.links[0].ifindex;
+  uint master   = 0U;
+  int  same_mac = 0;
+  int  same_mtu = 0;
+  long sz = (long)IFLA_PAYLOAD( nlh );
+  for( struct rtattr const * a=IFLA_RTA( ifi ); RTA_OK( a, sz ); a=RTA_NEXT( a, sz ) ) {
+    void const * data = RTA_DATA( a );
+    ulong len = RTA_PAYLOAD( a );
+    switch( a->rta_type ) {
+    case IFLA_MASTER:
+      if( len!=sizeof(uint) ) return 1;
+      master = FD_LOAD( uint, data );
+      break;
+    case IFLA_ADDRESS:
+      same_mac = len==sizeof(dev->mac_addr) && !memcmp( data, dev->mac_addr, len );
+      break;
+    case IFLA_MTU:
+      same_mtu = len==sizeof(uint) && fd_uint_min( FD_LOAD( uint, data ), USHORT_MAX )==dev->mtu;
+      break;
+    case IFLA_IFNAME:
+      if( len!=strlen( dev->name )+1UL || memcmp( data, dev->name, len ) ) return 1;
+      break;
+    }
+  }
+  if( sz ) return 1;
+  if( dev->if_idx==bond ) return !same_mac || !same_mtu;
+
+  /* Linux omits IFLA_MASTER when a member leaves the bond. */
+  if( master ) return master!=bond;
+  return (uint)dev->master_idx!=bond;
+}
+
+/* bond_sig sets a bit for each bond member eligible to transmit. */
+static ulong
+bond_sig( fd_netlink_tile_ctx_t const * ctx ) {
+  fd_netdev_bond_link_t const * bond = &ctx->bond.links[0].state;
+  if( !bond->bond_up ) return fd_netlink_bond_sig( 0U );
+  ushort tx = 0U;
+  for( uint i=0U; i<ctx->bond.member_cnt; i++ ) {
+    ushort bit = (ushort)(1U<<i);
+    if( bond->mode==BOND_MODE_ACTIVEBACKUP ) {
+      if( ctx->bond.links[i+1U].ifindex==bond->active_ifindex ) return fd_netlink_bond_sig( bit );
+      continue;
+    }
+    fd_netdev_bond_link_t const * member = &ctx->bond.links[i+1U].state;
+    /* Linux bond_xmit_broadcast checks link status even for backup members.
+       The other modes use bond_slave_can_tx, which also requires ACTIVE. */
+    if( !member->member_up ) continue;
+    if( bond->mode!=BOND_MODE_BROADCAST && !member->active ) continue;
+    if( bond->mode==BOND_MODE_8023AD &&
+        (!bond->has_aggregator || !member->has_aggregator || member->aggregator_id!=bond->aggregator_id) ) continue;
+    tx |= bit;
+  }
+  return fd_netlink_bond_sig( tx );
+}
+
+static int
+bond_notify( fd_netlink_tile_ctx_t * ctx,
+             struct nlmsghdr const * nlh ) {
+  if( nlh->nlmsg_len<NLMSG_LENGTH( sizeof(struct ifinfomsg) ) ) return -1;
+  struct ifinfomsg const * ifi = NLMSG_DATA( nlh );
+  if( ifi->ifi_family!=AF_UNSPEC ) return 0;
+
+  uint slot = 0U;
+  while( slot<=ctx->bond.member_cnt && ctx->bond.links[slot].ifindex!=(uint)ifi->ifi_index ) slot++;
+  if( slot>ctx->bond.member_cnt ) return 0;
+
+  uint ifindex = ctx->bond.links[slot].ifindex;
+  fd_netdev_bond_link_t * bond = &ctx->bond.links[0].state;
+  fd_netdev_bond_link_t * link = &ctx->bond.links[slot].state;
+  fd_netdev_bond_link_t prev = *link;
+  if( nlh->nlmsg_type==RTM_DELLINK ) {
+    *link = (fd_netdev_bond_link_t){0};
+  } else if( fd_netdev_netlink_bond_link( nlh, ifindex, ctx->bond.links[0].ifindex, link )<0 ) {
+    return -1;
+  }
+
+  /* Linux may reassign an ACTIVE port during LACP negotiation without
+     sending RTM_NEWLINK. Recheck its aggregator ID two seconds after link-up. */
+  if( bond->mode==BOND_MODE_8023AD && link->member_up!=prev.member_up ) {
+    ctx->bond.links[slot].lacp_recheck_tick = link->member_up ? fd_tickcount()+(long)(2e9*fd_tempo_tick_per_ns( NULL )) : 0L;
+  }
+
+  /* A reply still in flight could overwrite this change. */
+  if( ctx->bond.pending_reply_mask ) return -1;
+
+  if( !slot ) {
+    /* When the member that owns the aggregator leaves, bond_3ad_unbind_slave
+       moves the remaining ports without sending RTM_NEWLINK for them. */
+    if( prev.has_aggregator && bond->has_aggregator && prev.aggregator_id!=bond->aggregator_id ) ctx->bond.query_needed = 1;
+    return 1;
+  }
+  if( !bond->bond_up ) return 1;
+  if( bond->mode==BOND_MODE_8023AD ) {
+    /* Linux can enable a member in a new aggregator without notifying the bond. */
+    if( link->has_aggregator && (!prev.has_aggregator || prev.aggregator_id!=link->aggregator_id) ) {
+      bond->aggregator_id  = link->aggregator_id;
+      bond->has_aggregator = 1;
+    }
+  } else if( bond->mode==BOND_MODE_ACTIVEBACKUP && (link->active || bond->active_ifindex==ifindex) ) {
+    bond->active_ifindex = link->active ? ifindex : 0U;
+  }
+  return 1;
+}
+
+static int
+bond_reply( fd_netlink_tile_ctx_t * ctx,
+            struct nlmsghdr const * nlh ) {
+  uint slot = nlh->nlmsg_seq-ctx->nl_monitor->seq;
+  if( slot>ctx->bond.member_cnt || !(ctx->bond.pending_reply_mask & (1U<<slot)) ) return 0;
+
+  fd_netdev_bond_link_t * link = &ctx->bond.links[slot].state;
+  if( nlh->nlmsg_type==NLMSG_ERROR ) {
+    if( nlh->nlmsg_len<NLMSG_LENGTH( sizeof(struct nlmsgerr) ) ) return -1;
+    struct nlmsgerr const * err = NLMSG_DATA( nlh );
+    if( err->error!=-ENODEV ) return -1;
+    *link = (fd_netdev_bond_link_t){0};
+  } else if( fd_netdev_netlink_bond_link( nlh, ctx->bond.links[slot].ifindex, ctx->bond.links[0].ifindex, link )<0 ) {
+    return -1;
+  }
+  ctx->bond.pending_reply_mask &= ~(1U<<slot);
+  return 1;
+}
+
+static void
+bond_resync( fd_netlink_tile_ctx_t * ctx ) {
+  ctx->bond.pending_reply_mask = 0U;
+  ctx->bond.query_needed       = !!ctx->bond.member_cnt;
+}
+
 /* netlink_monitor_read processes at most one netlink message.  Returns
-   2 if it published a route, 1 if it processed a non-route message, and
-   0 if no message was available. */
+   2 if it published a route or bond update, 1 if it consumed a message
+   without publishing, and 0 if the socket was empty. */
 
 static int
 netlink_monitor_read( fd_netlink_tile_ctx_t * ctx,
-                      fd_stem_context_t *     stem,
-                      int                     flags ) {
-
+                      fd_stem_context_t *     stem ) {
   if( ctx->monitor_buf_off>=ctx->monitor_buf_sz ) {
-    long msg_sz = recvfrom( ctx->nl_monitor->fd, ctx->monitor_buf, sizeof(ctx->monitor_buf), flags, NULL, NULL );
-    if( msg_sz<=0L ) {
-      if( FD_LIKELY( errno==EAGAIN || errno==EINTR ) ) return 0;
-      if( errno==ENOBUFS ) {
-        fd_netlink_enobufs_cnt++;
-        ctx->action |= FD_NET_TILE_ACTION_ROUTE4_UPDATE;
+    long msg_sz = recvfrom( ctx->nl_monitor->fd, ctx->monitor_buf, sizeof(ctx->monitor_buf), MSG_DONTWAIT, NULL, NULL );
+    if( msg_sz<0L ) {
+      if( errno==EINTR ) return 1;
+      if( errno==EAGAIN ) {
+        /* Drain queued notifications before retrying a bond query. */
+        if( ctx->bond.query_needed ) bond_request( ctx );
         return 0;
       }
-      FD_LOG_ERR(( "recvfrom(nl_monitor) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+      if( errno!=ENOBUFS ) FD_LOG_ERR(( "recvfrom(nl_monitor) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+      fd_netlink_enobufs_cnt++;
+      ctx->action |= FD_NET_TILE_ACTION_ROUTE4_UPDATE;
+      bond_resync( ctx );
+      return 0;
     }
     ctx->monitor_buf_sz  = msg_sz;
     ctx->monitor_buf_off = 0L;
@@ -356,16 +542,37 @@ netlink_monitor_read( fd_netlink_tile_ctx_t * ctx,
   if( FD_UNLIKELY( !NLMSG_OK( nlh, rem ) ) ) {
     FD_LOG_WARNING(( "malformed netlink monitor message" ));
     ctx->monitor_buf_off = ctx->monitor_buf_sz;
+    bond_resync( ctx );
     return 1;
   }
   ctx->monitor_buf_off += (long)NLMSG_ALIGN( nlh->nlmsg_len );
   FD_DTRACE_PROBE_4( netlink_update, nlh->nlmsg_seq, nlh->nlmsg_type, nlh->nlmsg_len, nlh->nlmsg_flags );
   switch( nlh->nlmsg_type ) {
-    case RTM_NEWLINK:
-    case RTM_DELLINK:
-      ctx->action |= FD_NET_TILE_ACTION_LINK_UPDATE;
-      ctx->metrics.update_cnt[ FD_METRICS_ENUM_NETLINK_MESSAGE_TYPE_V_LINK_IDX ]++;
+    case NLMSG_OVERRUN:
+      ctx->action |= FD_NET_TILE_ACTION_ROUTE4_UPDATE;
+      bond_resync( ctx );
       break;
+    case NLMSG_ERROR:
+    case RTM_NEWLINK:
+    case RTM_DELLINK: {
+      int updated;
+      if( ctx->bond.member_cnt && nlh->nlmsg_pid==ctx->bond.nl_port_id ) {
+        updated = bond_reply( ctx, nlh );
+      } else {
+        if( nlh->nlmsg_type==NLMSG_ERROR ) break;
+        if( netdev_dump_needed( ctx, nlh ) ) ctx->action |= FD_NET_TILE_ACTION_LINK_UPDATE;
+        ctx->metrics.update_cnt[ FD_METRICS_ENUM_NETLINK_MESSAGE_TYPE_V_LINK_IDX ]++;
+        if( !ctx->bond.member_cnt ) break;
+        updated = bond_notify( ctx, nlh );
+      }
+      if( FD_UNLIKELY( updated<0 ) ) bond_resync( ctx );
+      if( !updated || ctx->bond.pending_reply_mask || ctx->bond.query_needed ) break;
+      ulong sig = bond_sig( ctx );
+      if( sig==ctx->bond.last_published_sig ) break;
+      fd_stem_publish( stem, 0UL, sig, 0UL, 0UL, 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
+      ctx->bond.last_published_sig = sig;
+      return 2;
+    }
     case RTM_NEWROUTE:
     case RTM_DELROUTE: {
       fd_iproute_msg_t route;
@@ -394,6 +601,16 @@ netlink_monitor_read( fd_netlink_tile_ctx_t * ctx,
 static void
 during_housekeeping( fd_netlink_tile_ctx_t * ctx ) {
   long now = fd_tickcount();
+  if( ctx->bond.pending_reply_mask && now>=ctx->bond.query_deadline_tick ) {
+    ctx->bond.query_needed = 1;
+  }
+  for( uint i=1U; i<=ctx->bond.member_cnt; i++ ) {
+    long deadline = ctx->bond.links[i].lacp_recheck_tick;
+    if( deadline && now>=deadline ) {
+      ctx->bond.links[i].lacp_recheck_tick = 0L;
+      ctx->bond.query_needed = 1;
+    }
+  }
   if( !ctx->dump_table_id && (ctx->action & FD_NET_TILE_ACTION_LINK_UPDATE) ) {
     if( now < ctx->link_update_ts ) return;
     ctx->action &= ~FD_NET_TILE_ACTION_LINK_UPDATE;
@@ -485,10 +702,11 @@ after_credit( fd_netlink_tile_ctx_t * ctx,
   }
 
   int published = 0;
-  if( FD_UNLIKELY( fd_fseq_query( ctx->waker_fseq )==1UL ) ) {
-    fd_fseq_update( ctx->waker_fseq, 0UL );
+  int woke = fd_fseq_query( ctx->waker_fseq )==1UL;
+  if( FD_UNLIKELY( woke || ctx->monitor_buf_off<ctx->monitor_buf_sz || ctx->bond.query_needed ) ) {
+    if( woke ) fd_fseq_update( ctx->waker_fseq, 0UL );
     for(;;) {
-      int read_res = netlink_monitor_read( ctx, stem, MSG_DONTWAIT );
+      int read_res = netlink_monitor_read( ctx, stem );
       if( !read_res ) break;
       *charge_busy = 1;
       if( read_res==2 ) {
@@ -496,7 +714,7 @@ after_credit( fd_netlink_tile_ctx_t * ctx,
         break;
       }
     }
-    fd_waker_client_rearm( ctx->waker_client_idx );
+    if( woke ) fd_waker_client_rearm( ctx->waker_client_idx );
     ctx->idle_cnt = -1L;
   }
 

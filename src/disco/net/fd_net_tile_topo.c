@@ -111,6 +111,28 @@ fd_net_tile_name( char const * provider ) {
 }
 
 static void
+setup_bond_members( fd_topo_tile_t * netlink_tile,
+                    char const *     interface,
+                    int              native_bond ) {
+  if( !fd_bonding_is_master( interface ) ) return;
+
+  fd_bonding_slave_iter_t iter[1];
+  ulong cnt = 0UL;
+  for( fd_bonding_slave_iter_init( iter, interface );
+       !fd_bonding_slave_iter_done( iter );
+       fd_bonding_slave_iter_next( iter ) ) {
+    if( FD_UNLIKELY( cnt>=FD_TOPO_BOND_MEMBER_MAX ) ) {
+      if( native_bond ) FD_LOG_ERR(( "Bond %s exceeds the native XDP limit of %lu members.", interface, FD_TOPO_BOND_MEMBER_MAX ));
+      FD_LOG_WARNING(( "Bond %s has more than %lu members. Disabling TX mask updates.", interface, FD_TOPO_BOND_MEMBER_MAX ));
+      return;
+    }
+    fd_cstr_ncpy( netlink_tile->netlink.bond_members[cnt++], fd_bonding_slave_iter_ele( iter ), IF_NAMESIZE );
+  }
+  if( FD_UNLIKELY( native_bond && !cnt ) ) FD_LOG_ERR(( "Bond %s has no members.", interface ));
+  netlink_tile->netlink.bond_member_cnt = cnt;
+}
+
+static void
 setup_mlx5_tile( fd_topo_t *             topo,
                  ulong                   tile_kind_id,
                  fd_topo_tile_t *        netlink_tile,
@@ -295,28 +317,18 @@ fd_topos_net_tiles( fd_topo_t *             topo,
     fd_topob_tile_out( topo, "netlnk", 0UL, "iproute_out", 0UL );
     fd_netlink_topo_create( netlink_tile, topo, netlnk_max_routes, netlnk_max_peer_routes, netlnk_max_neighbors, net_cfg->interface );
 
+    setup_bond_members( netlink_tile, net_cfg->interface, net_cfg->xdp.native_bond );
     /* Enumerate network devices to attach to */
+    FD_STATIC_ASSERT( FD_NET_BOND_SLAVE_MAX==FD_TOPO_BOND_MEMBER_MAX, member_cnt );
     uint devices[ FD_NET_BOND_SLAVE_MAX ] = {0};
     uint device_cnt = 1U;
-    if( net_cfg->xdp.native_bond && fd_bonding_is_master( net_cfg->interface ) ) {
-      fd_bonding_slave_iter_t iter_[1];
-      fd_bonding_slave_iter_t * iter = fd_bonding_slave_iter_init( iter_, net_cfg->interface );
-      uint slave_cnt;
-      for( slave_cnt=0U;
-           /*         */ !fd_bonding_slave_iter_done( iter );
-           slave_cnt++,  fd_bonding_slave_iter_next( iter ) ) {
-        if( FD_UNLIKELY( slave_cnt>=FD_NET_BOND_SLAVE_MAX ) ) {
-          FD_LOG_ERR(( "bond interface %s has too many slave devices; max is %u (see [net.xdp.native_bond])",
-                       net_cfg->interface, FD_NET_BOND_SLAVE_MAX ));
-        }
-        uint if_idx = if_nametoindex( fd_bonding_slave_iter_ele( iter ) );
-        if( FD_UNLIKELY( !if_idx ) ) FD_LOG_ERR(( "if_nametoindex(%s) failed", fd_bonding_slave_iter_ele( iter ) ));
-        devices[ slave_cnt ] = if_idx;
+    if( net_cfg->xdp.native_bond && netlink_tile->netlink.bond_member_cnt ) {
+      device_cnt = (uint)netlink_tile->netlink.bond_member_cnt;
+      for( uint i=0U; i<device_cnt; i++ ) {
+        char const * name = netlink_tile->netlink.bond_members[i];
+        devices[i] = if_nametoindex( name );
+        if( FD_UNLIKELY( !devices[i] ) ) FD_LOG_ERR(( "if_nametoindex(%s) failed", name ));
       }
-      if( slave_cnt==0 ) {
-        FD_LOG_ERR(( "no bond slave devices detected on interface %s (see [net.xdp.native_bond])", net_cfg->interface ));
-      }
-      device_cnt = (uint)slave_cnt;
     } else {
       devices[ 0 ] = if_nametoindex( net_cfg->interface );
       if( FD_UNLIKELY( !devices[ 0 ] ) ) FD_LOG_ERR(( "unsupported [net.interface]: `%s`", net_cfg->interface ));
@@ -368,6 +380,7 @@ fd_topos_net_tiles( fd_topo_t *             topo,
     fd_topob_tile_out( topo, "netlnk", 0UL, "iproute_out", 0UL );
     fd_netlink_topo_create( netlink_tile, topo, netlnk_max_routes, netlnk_max_peer_routes, netlnk_max_neighbors, net_cfg->interface );
 
+    setup_bond_members( netlink_tile, net_cfg->interface, 0 );
     for( ulong i=0UL; i<net_tile_cnt; i++ ) {
       setup_mlx5_tile( topo, i, netlink_tile, tile_to_cpu, net_cfg, netlnk_max_routes, netlnk_max_peer_routes );
     }

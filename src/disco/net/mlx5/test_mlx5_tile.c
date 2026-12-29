@@ -1760,6 +1760,10 @@ main( int     argc,
   fd_memcpy( tx_route_fail_before, tile->net.metrics.tx_slow_path_reason_cnt, sizeof(tx_route_fail_before) );
   ulong const tx_neigh_fail_before = tile->net.metrics.tx_slow_path_reason_cnt[ FD_METRICS_ENUM_PKT_TX_SLOW_PATH_REASON_V_NO_NEIGHBOR_IDX ];
 
+  tile->net.in_kind[1] = FD_NET_IN_KIND_IPROUTE;
+  FD_TEST(  before_frag( tile, 1UL, tx_seq, fd_netlink_bond_sig( 3U ) ) );
+  FD_TEST( !before_frag( tile, 1UL, tx_seq, 0UL ) );
+
   /* TX packet with invalid sig */
   FD_TEST( 1==before_frag( tile, 0UL, tx_seq,
            fd_disco_netmux_sig( 0U, 0, 0U, DST_PROTO_SHRED, 0UL ) ) );
