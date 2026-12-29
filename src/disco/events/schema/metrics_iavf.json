@@ -126,7 +126,7 @@
                 "socket_send_failure":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Socket send failed or failed to send the entire packet" }
             }
         },
-        "pkt_tx_no_link_dropped":     { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Transmit jobs dropped because no configured VF or bond member can send traffic" },
+        "pkt_tx_no_link_dropped":     { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Transmit jobs dropped because no configured VF or bond member can send traffic", "deprecated": true },
         "pkt_tx_loopback_failed":     { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Loopback transmit jobs dropped because the socket send failed or accepted only part of a batch" },
         "gre_pkt_tx_submitted":       { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "GRE transmit jobs submitted to the NIC or a kernel socket" },
         "tx_buffer_used":             { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "TX buffers pending or submitted to the NIC" },
@@ -141,21 +141,22 @@
             },
             "fields": {
                 "fast_path": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Userland routing succeeded and selected the configured provider" },
-                "slow_path": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Failed userland routing and selected the kernel fallback" }
+                "slow_path": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Selected the kernel fallback" }
             }
         },
         "pkt_tx_slow_path_routed": {
             "type": "Tuple",
-            "description": "Transmit jobs that failed userland routing and selected the kernel fallback, by reason",
+            "description": "Transmit jobs that selected the kernel fallback, by reason",
             "aliases": {
-                "all": ["no_route", "unsupported_route", "interface_missing", "unsupported_interface", "no_neighbor"]
+                "all": ["no_route", "unsupported_route", "interface_missing", "unsupported_interface", "no_neighbor", "no_usable_tx_member"]
             },
             "fields": {
                 "no_route":              { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "No matching route" },
                 "unsupported_route":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Unsupported route type" },
                 "interface_missing":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Interface not available" },
                 "unsupported_interface": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Interface type not supported" },
-                "no_neighbor":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Next-hop neighbor unresolved or inactive" }
+                "no_neighbor":           { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Next-hop neighbor unresolved or inactive" },
+                "no_usable_tx_member":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "No usable TX member" }
             }
         },
         "pkt_tx_slow_path_submitted": { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Packets submitted to a kernel socket on the slow path" }
