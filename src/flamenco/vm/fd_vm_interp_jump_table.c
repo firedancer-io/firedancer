@@ -160,6 +160,9 @@
                                                                                                                        \
     /* SIMD-0178: Static syscalls */                                                                                   \
     OVERRIDE(v, 0x85, FD_VM_SBPF_STATIC_SYSCALLS, &&OPCODE(0x85_static), &&OPCODE(0x85)),                              \
+    /* Pre-resolved virtual call / syscall opcodes (sBPFv3+ only, emitted by progcache) */                             \
+    OVERRIDE(v, 0x88, FD_VM_SBPF_STATIC_SYSCALLS, &&OPCODE(0x88), &&sigill),                                           \
+    OVERRIDE(v, 0x89, FD_VM_SBPF_STATIC_SYSCALLS, &&OPCODE(0x89), &&sigill),                                           \
                                                                                                                        \
     /* SIMD-0174: PQR (SBPF V2) / SIMD-0377: JMP32 (SBPF V3)
        These opcodes conflict in SBPF V2 and SBPF V3, so we use

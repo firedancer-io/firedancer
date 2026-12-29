@@ -8,6 +8,10 @@
 #include "../runtime/program/fd_bpf_loader_program.h"
 #include "../runtime/fd_bank.h"
 #include "../features/fd_features.h"
+#include "../vm/fd_vm.h"
+#include "../vm/fd_vm_private.h"
+#include "../../ballet/sbpf/fd_sbpf_opcodes.h"
+#include "../../ballet/murmur3/fd_murmur3.h"
 #include "../../util/tmpl/fd_unit_test.c"
 #include <stdlib.h>
 #include <regex.h>
@@ -374,6 +378,152 @@ FD_UNIT_TEST( epoch_boundary2 ) {
   FD_TEST( query_rec_exact( env, fork_c, &prog_key )==rec3 );
 
   fd_progcache_cancel_fork( env->progcache->join, fork_c );
+  fd_progcache_cancel_fork( env->progcache->join, fork_b );
+  fd_progcache_cancel_fork( env->progcache->join, fork_a );
+  test_env_destroy( env );
+}
+
+/* Build a minimal valid sBPFv3 ELF (single PF_X PT_LOAD segment at
+   0x100000000) containing the supplied bytecode instructions. */
+
+static ulong
+build_sbpf_v3_elf( uchar *       buf,
+                   ulong         buf_max,
+                   ulong const * text,
+                   ulong         text_cnt ) {
+  ulong phdr_end = sizeof(fd_elf64_ehdr) + sizeof(fd_elf64_phdr);
+  ulong text_sz  = text_cnt * sizeof(ulong);
+  FD_TEST( phdr_end + text_sz <= buf_max );
+  memset( buf, 0, phdr_end + text_sz );
+
+  fd_elf64_ehdr ehdr = {0};
+  ehdr.e_ident[0] = 0x7f;
+  ehdr.e_ident[1] = 'E';
+  ehdr.e_ident[2] = 'L';
+  ehdr.e_ident[3] = 'F';
+  ehdr.e_ident[ FD_ELF_EI_CLASS   ] = FD_ELF_CLASS_64;
+  ehdr.e_ident[ FD_ELF_EI_DATA    ] = FD_ELF_DATA_LE;
+  ehdr.e_ident[ FD_ELF_EI_VERSION ] = 1;
+  ehdr.e_machine   = FD_ELF_EM_BPF;
+  ehdr.e_version   = 1;
+  ehdr.e_entry     = 0x100000000UL;
+  ehdr.e_phoff     = sizeof(fd_elf64_ehdr);
+  ehdr.e_flags     = FD_SBPF_V3;
+  ehdr.e_ehsize    = sizeof(fd_elf64_ehdr);
+  ehdr.e_phentsize = sizeof(fd_elf64_phdr);
+  ehdr.e_phnum     = 1;
+  memcpy( buf, &ehdr, sizeof(ehdr) );
+
+  fd_elf64_phdr ph = {0};
+  ph.p_type   = FD_ELF_PT_LOAD;
+  ph.p_flags  = 1U; /* PF_X */
+  ph.p_offset = phdr_end;
+  ph.p_vaddr  = 0x100000000UL;
+  ph.p_paddr  = 0x100000000UL;
+  ph.p_filesz = text_sz;
+  ph.p_memsz  = text_sz;
+  memcpy( buf + sizeof(fd_elf64_ehdr), &ph, sizeof(ph) );
+
+  memcpy( buf + phdr_end, text, text_sz );
+  return phdr_end + text_sz;
+}
+
+/* sbpf_v3_call_rewrite verifies that fd_progcache_rec_load rewrites
+   valid sBPFv3 CALL_IMM instructions to virtual opcodes 0x88 (internal
+   call) and 0x89 (syscall), respects feature-gated syscalls, leaves
+   invalid/OOB CALL_IMM and LDDW untouched, and never mutates sBPFv0
+   bytecode. */
+
+FD_UNIT_TEST( sbpf_v3_call_rewrite ) {
+  test_env_t * env = test_env_create( wksp );
+  for( ulong i=0UL; i<FD_FEATURE_ID_CNT; i++ ) env->features->f[ i ] = FD_FEATURE_DISABLED;
+
+  uint stack_height_hash = fd_murmur3_32( "sol_get_stack_height", 20UL, 0U );
+  uint sha512_hash       = fd_murmur3_32( "sol_sha512",           10UL, 0U );
+
+  ulong text[] = {
+    fd_vm_instr( FD_SBPF_OP_LDDW,      1UL, 0UL, 0, 0x11223344U       ), /* pc=0: LDDW lo */
+    fd_vm_instr( FD_SBPF_OP_ADDL_IMM,  0UL, 0UL, 0, 0x00000085U       ), /* pc=1: LDDW hi (untouched) */
+    fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 6UL, 0UL, 0, 100U              ), /* pc=2 */
+    fd_vm_instr( FD_SBPF_OP_CALL_IMM,  0UL, 1UL, 0, 4U                ), /* pc=3: fwd call -> pc=8 */
+    fd_vm_instr( FD_SBPF_OP_ADD64_REG, 0UL, 6UL, 0, 0U                ), /* pc=4 */
+    fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U                ), /* pc=5 */
+    fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 0UL, 0UL, 0, 5U                ), /* pc=6: bwd target */
+    fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U                ), /* pc=7 */
+    fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 6UL, 0UL, 0, 999U              ), /* pc=8: fwd target */
+    fd_vm_instr( FD_SBPF_OP_CALL_IMM,  0UL, 1UL, 0, (uint)(int)-4     ), /* pc=9: bwd call -> pc=6 */
+    fd_vm_instr( FD_SBPF_OP_MOV64_REG, 7UL, 0UL, 0, 0U                ), /* pc=10 */
+    fd_vm_instr( FD_SBPF_OP_CALL_IMM,  0UL, 0UL, 0, stack_height_hash ), /* pc=11: base syscall */
+    fd_vm_instr( FD_SBPF_OP_ADD64_REG, 0UL, 7UL, 0, 0U                ), /* pc=12 */
+    fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U                ), /* pc=13 */
+    fd_vm_instr( FD_SBPF_OP_CALL_IMM,  0UL, 1UL, 0, 100U              ), /* pc=14: OOB hi -> stays 0x85 */
+    fd_vm_instr( FD_SBPF_OP_CALL_IMM,  0UL, 1UL, 0, (uint)(int)-100   ), /* pc=15: OOB lo -> stays 0x85 */
+    fd_vm_instr( FD_SBPF_OP_CALL_IMM,  0UL, 0UL, 0, 0xDEADBEEFU       ), /* pc=16: unknown syscall -> stays 0x85 */
+    fd_vm_instr( FD_SBPF_OP_CALL_IMM,  0UL, 2UL, 0, 0U                ), /* pc=17: invalid src -> stays 0x85 */
+    fd_vm_instr( FD_SBPF_OP_CALL_IMM,  0UL, 0UL, 0, sha512_hash       ), /* pc=18: gated syscall */
+    fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U                ), /* pc=19 */
+  };
+  ulong text_cnt = sizeof(text)/sizeof(ulong);
+
+  uchar elf_buf[ 1024 ];
+  ulong elf_sz = build_sbpf_v3_elf( elf_buf, sizeof(elf_buf), text, text_cnt );
+
+  fd_pubkey_t prog_key = test_key( 9001UL );
+  test_account_t acc;
+  test_account_init( &acc, &prog_key, &fd_solana_bpf_loader_program_id, 1, elf_buf, elf_sz );
+
+  /* 1. Load with enable_sha512_syscall disabled */
+  fd_progcache_fork_id_t fork_a = fd_progcache_attach_child( env->progcache->join, fd_progcache_fork_id_initial() );
+  fd_prog_load_env_t load_env_disabled = { .features = env->features, .feature_slot = 0UL };
+  fd_progcache_rec_t const * rec = test_pull( env->progcache, acc.entry, fork_a, &prog_key, &load_env_disabled );
+  FD_TEST( rec );
+  FD_TEST( rec->sbpf_version==FD_SBPF_V3 );
+  FD_TEST( rec->text_cnt==text_cnt );
+
+  uchar const * loaded_text = (uchar const *)fd_progcache_rec_rodata( rec, env->progcache->join->data_base ) + rec->text_off;
+  FD_TEST( FD_LOAD( ulong, loaded_text +  1UL*8UL ) == text[ 1 ] );
+
+  ulong ins3  = FD_LOAD( ulong, loaded_text +  3UL*8UL );
+  FD_TEST( (ins3 & 0xffUL)==0x88UL && fd_vm_instr_imm( ins3 )==8U );
+
+  ulong ins9  = FD_LOAD( ulong, loaded_text +  9UL*8UL );
+  FD_TEST( (ins9 & 0xffUL)==0x88UL && fd_vm_instr_imm( ins9 )==6U );
+
+  ulong ins11 = FD_LOAD( ulong, loaded_text + 11UL*8UL );
+  FD_TEST( (ins11 & 0xffUL)==0x89UL && fd_vm_instr_imm( ins11 )==FD_SBPF_SYSCALL_SLOT( stack_height_hash ) );
+
+  FD_TEST( FD_LOAD( ulong, loaded_text + 14UL*8UL ) == text[ 14 ] );
+  FD_TEST( FD_LOAD( ulong, loaded_text + 15UL*8UL ) == text[ 15 ] );
+  FD_TEST( FD_LOAD( ulong, loaded_text + 16UL*8UL ) == text[ 16 ] );
+  FD_TEST( FD_LOAD( ulong, loaded_text + 17UL*8UL ) == text[ 17 ] );
+  FD_TEST( FD_LOAD( ulong, loaded_text + 18UL*8UL ) == text[ 18 ] ); /* gated syscall disabled */
+
+  /* 2. Load on child fork with enable_sha512_syscall active: pc=18 rewrites to 0x89 */
+  env->features->enable_sha512_syscall = 100UL;
+  fd_progcache_fork_id_t fork_b = fd_progcache_attach_child( env->progcache->join, fork_a );
+  fd_prog_load_env_t load_env_enabled = { .features = env->features, .feature_slot = 100UL };
+  fd_progcache_rec_t const * rec2 = test_pull( env->progcache, acc.entry, fork_b, &prog_key, &load_env_enabled );
+  FD_TEST( rec2 && rec2!=rec );
+  uchar const * loaded_text2 = (uchar const *)fd_progcache_rec_rodata( rec2, env->progcache->join->data_base ) + rec2->text_off;
+  ulong ins18 = FD_LOAD( ulong, loaded_text2 + 18UL*8UL );
+  FD_TEST( (ins18 & 0xffUL)==0x89UL && fd_vm_instr_imm( ins18 )==FD_SBPF_SYSCALL_SLOT( sha512_hash ) );
+
+  /* 3. sBPFv0 program must NOT have any instructions rewritten to 0x88 or 0x89 */
+  fd_pubkey_t v0_key = test_key( 9002UL );
+  test_account_t v0_acc;
+  test_account_init( &v0_acc, &v0_key, &fd_solana_bpf_loader_program_id, 1,
+                     bigger_valid_program_data, bigger_valid_program_data_sz );
+  fd_progcache_rec_t const * v0_rec = test_pull( env->progcache, v0_acc.entry, fork_b, &v0_key, &load_env_enabled );
+  FD_TEST( v0_rec );
+  FD_TEST( v0_rec->sbpf_version==FD_SBPF_V0 );
+  uchar const * v0_text = (uchar const *)fd_progcache_rec_rodata( v0_rec, env->progcache->join->data_base ) + v0_rec->text_off;
+  for( ulong i=0UL; i<v0_rec->text_cnt; i++ ) {
+    ulong ins = FD_LOAD( ulong, v0_text + i*8UL );
+    ulong opc = ins & 0xffUL;
+    if( opc==0x18UL ) { i++; continue; }
+    FD_TEST( opc!=0x88UL && opc!=0x89UL );
+  }
+
   fd_progcache_cancel_fork( env->progcache->join, fork_b );
   fd_progcache_cancel_fork( env->progcache->join, fork_a );
   test_env_destroy( env );
