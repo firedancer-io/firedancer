@@ -145,12 +145,12 @@ consume( fd_repair_t *     self,
        off a pruned blk, or replay abandoned it at a root repair has not
        seen) the reconsume waits for the next push. */
 
-    int                     under = self->root_blk && self->root_blk->slot>=self->reconsume_root.slot; /* repair is at or past replay's root */
-    fd_repair_blk_t const * top   = blk;
+    int                     under_replay_root = self->root_blk && self->root_blk->slot>=self->reconsume_root.slot; /* repair is at or past replay's root */
+    fd_repair_blk_t const * top               = blk; /* where the walk stops: the root, or NULL past the top of a cut-off chain */
     for( ; top && top!=self->root_blk; top = fd_repair_blk_pool_ele_const( self->blk_pool, top->parent ) ) {
-      under |= top->slot==self->reconsume_root.slot && !memcmp( &top->dmr, &self->reconsume_root.hash, sizeof(fd_mr32_t) );
+      under_replay_root |= top->slot==self->reconsume_root.slot && !memcmp( &top->dmr, &self->reconsume_root.hash, sizeof(fd_mr32_t) );
     }
-    if( FD_LIKELY( top && under ) ) {
+    if( FD_LIKELY( top && under_replay_root ) ) {
       self->reconsume = 0;
       for( fd_repair_blk_t * anc = blk; anc && anc!=self->root_blk; anc = fd_repair_blk_pool_ele( self->blk_pool, anc->parent ) ) {
         for( uint k=anc->cons_fec_cnt; k>anc->init_fec_cnt; k-- ) fd_repair_deque_push_head( self->reasm_deque, (fd_repair_deque_t){ .blk_idx = (uint)fd_repair_blk_pool_idx( self->blk_pool, anc ), .fec_idx = k-1U } );
