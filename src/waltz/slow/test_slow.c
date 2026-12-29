@@ -419,9 +419,9 @@ FD_UNIT_TEST( dos_1rtt_priority_under_initial_flood ) {
   slow_test_owned_ep_destroy( &srv );
 }
 
-/* Test 6: DoS: Single IPv4 & /24 cannot squat handshake slots ********/
+/* Test 6: DoS: Single IPv4 cannot squat handshake slots **************/
 
-FD_UNIT_TEST( dos_per_ip_and_subnet_handshake_squatting ) {
+FD_UNIT_TEST( dos_per_ip_handshake_squatting ) {
   long now = 6000000000L;
 
   slow_test_cfg_t srv_cfg = {
@@ -430,7 +430,6 @@ FD_UNIT_TEST( dos_per_ip_and_subnet_handshake_squatting ) {
     .conn_cnt                = 32U,
     .handshake_cnt           = 24U,
     .max_hs_per_ip           = 3U,
-    .max_hs_per_slash24      = 6U,
     .per_ip_evict_min_age_ns = 500000000L,
     .max_long_hdr_per_tick   = 64UL
   };
@@ -471,17 +470,6 @@ FD_UNIT_TEST( dos_per_ip_and_subnet_handshake_squatting ) {
   FD_TEST( srv.ep.metrics.hs_evicted_cnt == 1UL );
   FD_TEST( srv.ep.metrics.hs_active_cnt == 3UL );
   FD_TEST( fd_slow_ip_guard_verify( srv.ep.ip_guard ) == 0 );
-
-  for( uint i=0U; i<6U; i++ ) {
-    uint bot_ip = slow_test_ip4( 203, 0, 113, (uchar)(20U + i) );
-    FD_TEST( slow_test_ep_connect( &attacker.ep, srv_ip, 8000U, bot_ip, (ushort)(31000U + i), NULL, now ) );
-  }
-  while( slow_test_tx_q_pop( &attacker.tx_q, &p ) ) {
-    slow_test_ep_rx_pkt( &srv.ep, p.src_ip4, p.src_port, p.dst_ip4, p.dst_port, p.buf, p.sz, now );
-  }
-  slow_test_ep_service( &srv.ep, now );
-  FD_TEST( fd_slow_ip_guard_slash24_cnt( srv.ep.ip_guard, bad_ip ) == 6U );
-  FD_TEST( srv.ep.metrics.hs_err_subnet_limit_cnt == 6UL );
 
   slow_test_tx_q_init( &srv.tx_q );
   fd_slow_conn_t * hc = slow_test_ep_connect( &honest.ep, srv_ip, 8000U, honest_ip, 55000U, NULL, now );

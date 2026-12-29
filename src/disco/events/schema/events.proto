@@ -1816,7 +1816,7 @@ message MetricsQuicIngestDelayNanos {
 message MetricsQuicHandshakeDropped {
   // All handshake slots busy (max_concurrent_handshakes)
   uint64 pool_full = 1;
-  // Too many handshakes from one IP or /24 subnet
+  // Too many handshakes from one IP
   uint64 peer_limit = 2;
   // Unfinished handshake replaced by a newer one
   uint64 evicted = 3;

@@ -17,7 +17,7 @@ $(call add-objs,fd_wheel,fd_waltz)
 $(call make-unit-test,test_wheel,test_wheel,fd_waltz fd_util)
 $(call run-unit-test,test_wheel)
 
-# DoS defense (stateless Retry, per-IPv4/24 HS guard, three-tier RX QoS)
+# DoS defense (stateless Retry, per-IPv4 HS guard, three-tier RX QoS)
 $(call add-hdrs,fd_slow_retry.h fd_slow_ip_guard.h fd_slow_qos.h)
 $(call add-objs,fd_slow_retry fd_slow_ip_guard fd_slow_qos,fd_waltz)
 $(call make-unit-test,test_slow_retry,test_slow_retry,fd_waltz fd_ballet fd_util)

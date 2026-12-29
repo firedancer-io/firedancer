@@ -236,7 +236,6 @@ fuzz_ip_guard( uchar const * data,
   fd_slow_ip_guard_cfg_t cfg = {
     .max_hs                  = max_hs,
     .max_hs_per_ip           = data[ 1 ] % 9U,  /* 0 uses default */
-    .max_hs_per_slash24      = data[ 2 ] % 17U, /* 0 disables subnet cap */
     .per_ip_evict_min_age_ns = (long)(data[ 4 ] & 15U) * 10000000L,
     .unverified_ttl_ns       = (long)(data[ 5 ] & 15U) * 10000000L,
     .hs_ttl_ns               = (long)(data[ 6 ] & 15U) * 20000000L,
@@ -327,9 +326,6 @@ fuzz_ip_guard( uchar const * data,
       }
 
       FD_TEST( fd_slow_ip_guard_ip_cnt( guard, ip4 ) <= eff_per_ip );
-      if( cfg.max_hs_per_slash24 ) {
-        FD_TEST( fd_slow_ip_guard_slash24_cnt( guard, ip4 ) <= cfg.max_hs_per_slash24 );
-      }
       FD_TEST( fd_slow_ip_guard_active_cnt( guard ) == sh_cnt );
       break;
     }

@@ -159,9 +159,6 @@ fuzz_slow_verify_ep_invariants( slow_test_ep_t const * ep ) {
           FD_TEST( hs->tx_bytes_unval <= max_tx );
         }
         FD_TEST( fd_slow_ip_guard_ip_cnt( ep->ip_guard, c->peer_ip4 ) <= ep->cfg.max_hs_per_ip );
-        if( ep->cfg.max_hs_per_slash24 ) {
-          FD_TEST( fd_slow_ip_guard_slash24_cnt( ep->ip_guard, c->peer_ip4 ) <= ep->cfg.max_hs_per_slash24 );
-        }
       }
     }
 

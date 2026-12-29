@@ -119,7 +119,6 @@ struct slow_test_cfg {
   uint          conn_cnt;
   uint          handshake_cnt;
   uint          max_hs_per_ip;
-  uint          max_hs_per_slash24;
   uint          inflight_page_cnt;
   uint          max_inflight_pages_per_conn;
   ulong         rx_hs_ring_cnt;
@@ -164,7 +163,6 @@ struct slow_test_metrics {
   ulong hs_active_cnt;
   ulong hs_evicted_cnt;
   ulong hs_err_ip_limit_cnt;
-  ulong hs_err_subnet_limit_cnt;
   ulong hs_err_full_cnt;
 
   ulong pkt_rx_byte_cnt;
@@ -266,7 +264,6 @@ slow_test_cfg_defaults( slow_test_cfg_t * cfg ) {
   if( !cfg->conn_cnt )                    cfg->conn_cnt                    = 8U;
   if( !cfg->handshake_cnt )               cfg->handshake_cnt               = 4U;
   if( !cfg->max_hs_per_ip )               cfg->max_hs_per_ip               = 4U;
-  if( !cfg->max_hs_per_slash24 )          cfg->max_hs_per_slash24          = 8U;
   if( !cfg->inflight_page_cnt )           cfg->inflight_page_cnt           = 64U;
   if( !cfg->max_inflight_pages_per_conn ) cfg->max_inflight_pages_per_conn = 32U;
   if( !cfg->rx_hs_ring_cnt )              cfg->rx_hs_ring_cnt              = 64UL;
@@ -388,7 +385,6 @@ slow_test_ep_init_mem( slow_test_ep_t *        ep,
   fd_slow_ip_guard_cfg_t ipg_cfg = {
     .max_hs                  = ep->cfg.handshake_cnt,
     .max_hs_per_ip           = ep->cfg.max_hs_per_ip,
-    .max_hs_per_slash24      = ep->cfg.max_hs_per_slash24,
     .per_ip_evict_min_age_ns = ep->cfg.per_ip_evict_min_age_ns,
     .unverified_ttl_ns       = ep->cfg.unverified_ttl_ns,
     .hs_ttl_ns               = ep->cfg.hs_ttl_ns
@@ -1005,9 +1001,8 @@ slow_test_process_lh_dgram( slow_test_ep_t * ep,
       uint evicted_idx = FD_SLOW_IP_GUARD_IDX_NULL;
       int  admit = fd_slow_ip_guard_admit( ep->ip_guard, src_ip4, addr_validated, now, &hs_idx, &evicted_idx );
       if( admit != FD_SLOW_IP_GUARD_OK ) {
-        if( admit == FD_SLOW_IP_GUARD_ERR_IP_LIMIT )          ep->metrics.hs_err_ip_limit_cnt++;
-        else if( admit == FD_SLOW_IP_GUARD_ERR_SUBNET_LIMIT ) ep->metrics.hs_err_subnet_limit_cnt++;
-        else                                                  ep->metrics.hs_err_full_cnt++;
+        if( admit == FD_SLOW_IP_GUARD_ERR_IP_LIMIT ) ep->metrics.hs_err_ip_limit_cnt++;
+        else                                         ep->metrics.hs_err_full_cnt++;
         continue;
       }
 
