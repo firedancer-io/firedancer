@@ -215,11 +215,14 @@ fd_accdb_shmem_new( void * shmem,
     return NULL;
   }
 
-  /* partition_sz must be large enough to hold at least one worst-case
-     account write (disk metadata header + largest cache class payload).
-     Without this, allocate_next_write can never fit the entry in a
-     single partition. */
-  ulong min_partition_sz = sizeof(fd_accdb_disk_meta_t) + fd_accdb_cache_slot_sz[ FD_ACCDB_CACHE_CLASS_CNT-1UL ] - FD_ACCDB_CACHE_META_SZ;
+  /* partition_sz must be 4 KiB-aligned for O_DIRECT and hold at least
+     one worst-case padded account write. */
+  if( FD_UNLIKELY( !fd_ulong_is_aligned( partition_sz, 4096UL ) ) ) {
+    FD_LOG_WARNING(( "partition_sz must be 4096-byte aligned" ));
+    return NULL;
+  }
+  ulong max_rec_sz       = sizeof(fd_accdb_disk_meta_t) + fd_accdb_cache_slot_sz[ FD_ACCDB_CACHE_CLASS_CNT-1UL ] - FD_ACCDB_CACHE_META_SZ;
+  ulong min_partition_sz = fd_ulong_align_up( max_rec_sz + sizeof(fd_accdb_disk_meta_t), 4096UL );
   if( FD_UNLIKELY( partition_sz<min_partition_sz ) ) {
     FD_LOG_WARNING(( "partition_sz must be at least %lu to fit worst-case account write", min_partition_sz ));
     return NULL;
@@ -478,11 +481,12 @@ fd_accdb_shmem_bytes_freed( fd_accdb_shmem_t * accdb,
      believes __builtin_object_size( &partition->bytes_freed )==0, which
      trips a spurious -Wstringop-overflow on the atomic add below. */
   FD_COMPILER_FORGET( partition );
-  FD_ATOMIC_FETCH_AND_ADD( &partition->bytes_freed, sz );
+  ulong thresh = accdb->partition_sz*FD_ACCDB_COMPACTION_THRESHOLD_PCT/100UL;
+  ulong prev   = FD_ATOMIC_FETCH_AND_ADD( &partition->bytes_freed, sz );
 
-  /* Fast-path exit: skip the lock if clearly below threshold or
-     already enqueued. */
-  if( FD_LIKELY( partition->bytes_freed<(accdb->partition_sz*FD_ACCDB_COMPACTION_THRESHOLD_PCT/100UL) ) ) return;
+  /* Only lock on the threshold crossing; active heads and snapshot-load
+     partitions are re-checked on close / snapshot_load_end. */
+  if( FD_LIKELY( prev>=thresh || prev+sz<thresh ) ) return;
   if( FD_UNLIKELY( partition->marked_compaction ) ) return;
 
   fd_spinlock_acquire( &accdb->partition_lock );

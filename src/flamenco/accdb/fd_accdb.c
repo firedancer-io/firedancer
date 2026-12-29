@@ -23,6 +23,17 @@ FD_STATIC_ASSERT( sizeof(fd_accdb_cache_line_t)==FD_ACCDB_CACHE_META_SZ, cache_m
 #define FD_ACCDB_BOUNCE_SZ (16UL<<20)
 FD_STATIC_ASSERT( FD_ACCDB_BOUNCE_SZ>=FD_RUNTIME_ACC_SZ_MAX+sizeof(fd_accdb_disk_meta_t), bounce_fits_any_record );
 
+/* Record writes use O_DIRECT (taking the inode lock shared and avoiding
+   page-cache pollution from evicted accounts), streamed through wbuf in
+   4 KiB blocks with any unaligned tail padded by a zero-key dead record
+   matching snapin. */
+
+#define FD_ACCDB_DIRECT_ALIGN    (4096UL)
+#define FD_ACCDB_WBUF_SZ         (1UL<<20)
+#define FD_ACCDB_COMPACT_WBUF_SZ (4UL<<20)
+FD_STATIC_ASSERT( !( FD_ACCDB_WBUF_SZ         % FD_ACCDB_DIRECT_ALIGN ), wbuf_aligned         );
+FD_STATIC_ASSERT( !( FD_ACCDB_COMPACT_WBUF_SZ % FD_ACCDB_DIRECT_ALIGN ), compact_wbuf_aligned );
+
 /* Minimum ticks (tens of microseconds) between a join's wakeups of the
    accdb tile (cache_free_ring), and the default between its
    background_preevict watermark scans. */
@@ -132,6 +143,11 @@ struct __attribute__((aligned(FD_ACCDB_ALIGN))) fd_accdb_private {
   fd_accdb_metrics_t metrics[1];
 
   ulong prealloc_failed_at;
+
+  /* O_DIRECT write fd and 4 KiB-aligned staging buffer (NULL for RO). */
+  int     write_fd;
+  uchar * wbuf;
+  ulong   wbuf_sz;
 
   /* Compaction bounce buffer. */
   uchar * bounce;
@@ -271,12 +287,18 @@ fd_accdb_align( void ) {
 
 FD_FN_CONST ulong
 fd_accdb_footprint( ulong max_live_slots,
-                    int   compaction ) {
+                    int   mode ) {
+  FD_TEST( mode==FD_ACCDB_JOIN_READONLY || mode==FD_ACCDB_JOIN_WRITER || mode==FD_ACCDB_JOIN_COMPACT );
   ulong l;
   l = FD_LAYOUT_INIT;
   l = FD_LAYOUT_APPEND( l, FD_ACCDB_ALIGN,           sizeof(fd_accdb_t)                     );
   l = FD_LAYOUT_APPEND( l, alignof(fd_accdb_fork_t), max_live_slots*sizeof(fd_accdb_fork_t) );
-  if( compaction ) l = FD_LAYOUT_APPEND( l, FD_ACCDB_ALIGN, FD_ACCDB_BOUNCE_SZ );
+  if( mode==FD_ACCDB_JOIN_WRITER ) {
+    l = FD_LAYOUT_APPEND( l, FD_ACCDB_ALIGN, FD_ACCDB_WBUF_SZ+FD_ACCDB_DIRECT_ALIGN /* aligned by hand: ljoin is only FD_ACCDB_ALIGN */ );
+  } else if( mode==FD_ACCDB_JOIN_COMPACT ) {
+    l = FD_LAYOUT_APPEND( l, FD_ACCDB_ALIGN, FD_ACCDB_COMPACT_WBUF_SZ+FD_ACCDB_DIRECT_ALIGN );
+    l = FD_LAYOUT_APPEND( l, FD_ACCDB_ALIGN, FD_ACCDB_BOUNCE_SZ );
+  }
   return FD_LAYOUT_FINI( l, FD_ACCDB_ALIGN );
 }
 
@@ -284,11 +306,12 @@ void *
 fd_accdb_new( void *              ljoin,
               fd_accdb_shmem_t *  shmem,
               int                 fd,
+              int                 write_fd,
               ulong               external_epoch_cnt,
               ulong const **      external_epoch_slots,
               fd_sleep_t *        sleep,
               ulong               sleep_tile_id,
-              int                 compaction ) {
+              int                 mode ) {
   if( FD_UNLIKELY( !ljoin ) ) {
     FD_LOG_WARNING(( "NULL ljoin" ));
     return NULL;
@@ -299,8 +322,13 @@ fd_accdb_new( void *              ljoin,
     return NULL;
   }
 
-  if( FD_UNLIKELY( fd<0 ) ) {
-    FD_LOG_WARNING(( "fd must be a valid file descriptor" ));
+  if( FD_UNLIKELY( fd<0 || write_fd<0 ) ) {
+    FD_LOG_WARNING(( "fd and write_fd must be valid file descriptors" ));
+    return NULL;
+  }
+
+  if( FD_UNLIKELY( mode!=FD_ACCDB_JOIN_WRITER && mode!=FD_ACCDB_JOIN_COMPACT ) ) {
+    FD_LOG_WARNING(( "invalid join mode %d", mode ));
     return NULL;
   }
 
@@ -325,12 +353,19 @@ fd_accdb_new( void *              ljoin,
   }
   void * _deferred_free_dlist = FD_SCRATCH_ALLOC_APPEND( l, deferred_free_dlist_align(), deferred_free_dlist_footprint()                         );
 
+  int   compaction = ( mode==FD_ACCDB_JOIN_COMPACT );
+  ulong wbuf_sz    = compaction ? FD_ACCDB_COMPACT_WBUF_SZ : FD_ACCDB_WBUF_SZ;
   FD_SCRATCH_ALLOC_INIT( l2, ljoin );
   fd_accdb_t * accdb      = FD_SCRATCH_ALLOC_APPEND( l2, fd_accdb_align(),           sizeof(fd_accdb_t)                     );
   void * _local_fork_pool = FD_SCRATCH_ALLOC_APPEND( l2, alignof(fd_accdb_fork_t),   max_live_slots*sizeof(fd_accdb_fork_t) );
+  uchar * _wbuf_raw       = FD_SCRATCH_ALLOC_APPEND( l2, FD_ACCDB_ALIGN,             wbuf_sz+FD_ACCDB_DIRECT_ALIGN );
+  uchar * _wbuf           = (uchar *)fd_ulong_align_up( (ulong)_wbuf_raw, FD_ACCDB_DIRECT_ALIGN );
   uchar * _bounce         = compaction ? FD_SCRATCH_ALLOC_APPEND( l2, FD_ACCDB_ALIGN, FD_ACCDB_BOUNCE_SZ ) : NULL;
 
-  accdb->fd = fd;
+  accdb->fd       = fd;
+  accdb->write_fd = write_fd;
+  accdb->wbuf     = _wbuf;
+  accdb->wbuf_sz  = wbuf_sz;
   accdb->acquire_state = FD_ACCDB_ACQUIRE_STATE_IDLE;
   accdb->sleep         = sleep;
   accdb->sleep_tile_id = sleep_tile_id;
@@ -549,9 +584,10 @@ fd_accdb_snapshot_load_end( fd_accdb_t * accdb ) {
      layer 0 head to a new hot partition. */
   ulong const cold = FD_ACCDB_COMPACTION_LAYER_CNT-1UL;
   if( FD_LIKELY( accdb->shmem->has_partition[ 0 ] ) ) {
-    if( FD_LIKELY( !accdb->shmem->has_partition[ cold ] ) ) {
-      accdb_offset_t snap_head = accdb->shmem->whead[ 0 ];
-      int            no_head   = 0;
+    accdb_offset_t snap_head = accdb->shmem->whead[ 0 ];
+    if( FD_LIKELY( !accdb->shmem->has_partition[ cold ] &&
+                   fd_ulong_is_aligned( packed_partition_offset( &snap_head ), FD_ACCDB_DIRECT_ALIGN ) ) ) {
+      int no_head = 0;
       change_partition( accdb, &snap_head, &accdb->shmem->whead[ 0 ], &no_head, 0 );
       fd_spinlock_acquire( &accdb->shmem->partition_lock );
       accdb->shmem->whead[ cold ]         = snap_head;
@@ -786,7 +822,10 @@ fd_accdb_join_readonly( void *             ljoin,
   fd_accdb_t * accdb      = FD_SCRATCH_ALLOC_APPEND( l2, fd_accdb_align(),         sizeof(fd_accdb_t)                     );
   void * _local_fork_pool = FD_SCRATCH_ALLOC_APPEND( l2, alignof(fd_accdb_fork_t), max_live_slots*sizeof(fd_accdb_fork_t) );
 
-  accdb->fd    = fd_ro;
+  accdb->fd       = fd_ro;
+  accdb->write_fd = -1;
+  accdb->wbuf     = NULL;
+  accdb->wbuf_sz  = 0UL;
   accdb->acquire_state = FD_ACCDB_ACQUIRE_STATE_IDLE;
   accdb->shmem = shmem;
   FD_TEST( acc_pool_join( accdb->acc_pool_join, shmem->acc_pool, _acc_pool_ele, max_accounts ) );
@@ -1087,30 +1126,96 @@ allocate_next_write( fd_accdb_t * accdb,
   return file_offset;
 }
 
-/* write_iov writes iov[0,n) (sz bytes in all) at file offset off,
-   retrying partial writes.  n<=IOV_MAX. */
+/* Block-aligned reservation for sz bytes (already aligned needs no pad;
+   otherwise leave room for a dead pad header and round up). */
+
+static inline ulong
+direct_pad_sz( ulong sz ) {
+  if( FD_UNLIKELY( !( sz % FD_ACCDB_DIRECT_ALIGN ) ) ) return sz;
+  return fd_ulong_align_up( sz+sizeof(fd_accdb_disk_meta_t), FD_ACCDB_DIRECT_ALIGN );
+}
+
+/* pwrite_full writes sz bytes to accdb->write_fd at off. */
 
 static void
-write_iov( fd_accdb_t *   accdb,
-           ulong          off,
-           struct iovec * iov,
-           ulong          n,
-           ulong          sz ) {
-  ulong i0 = 0UL;
+pwrite_full( fd_accdb_t *  accdb,
+             uchar const * buf,
+             ulong         sz,
+             ulong         off,
+             int           copy ) {
   for( ulong done=0UL; done<sz; ) {
+    struct iovec iov = { .iov_base = (void *)( buf+done ), .iov_len = sz-done };
     long before = fd_log_wallclock();
-    long r      = pwritev2( accdb->fd, iov+i0, (int)( n-i0 ), (long)( off+done ), 0 );
+    long r      = pwritev2( accdb->write_fd, &iov, 1, (long)( off+done ), 0 );
     if( FD_UNLIKELY( -1==r && ( errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK ) ) ) continue;
-    else if( FD_UNLIKELY( -1==r ) ) FD_LOG_ERR(( "pwritev2() failed (%d-%s)", errno, fd_io_strerror( errno ) ));
+    else if( FD_UNLIKELY( -1==r ) ) FD_LOG_ERR(( "pwritev2() failed (%d-%s) at offset %lu size %lu", errno, fd_io_strerror( errno ), off+done, sz-done ));
     else if( FD_UNLIKELY( !r ) ) FD_LOG_ERR(( "accounts database is corrupt, pwritev2() returned 0 at offset %lu", off+done ));
+    if( FD_UNLIKELY( (ulong)r<sz-done && !fd_ulong_is_aligned( (ulong)r, FD_ACCDB_DIRECT_ALIGN ) ) )
+      FD_LOG_ERR(( "short unaligned O_DIRECT write (%ld of %lu bytes) at offset %lu", r, sz-done, off+done ));
     fd_histf_sample( accdb->metrics->disk_write_duration, (ulong)fd_long_max( fd_log_wallclock()-before, 0L ) );
     done += (ulong)r;
     accdb->metrics->bytes_written += (ulong)r;
-    accdb->metrics->write_ops++;
-    for( ulong u=(ulong)r; u; ) {
-      if( u>=iov[ i0 ].iov_len ) { u -= iov[ i0 ].iov_len; iov[ i0 ].iov_len = 0UL; i0++; }
-      else { iov[ i0 ].iov_base = (uchar *)iov[ i0 ].iov_base + u; iov[ i0 ].iov_len -= u; u = 0UL; }
+    if( copy ) accdb->metrics->copy_ops++;
+    else       accdb->metrics->write_ops++;
+  }
+}
+
+static void
+wbuf_append( fd_accdb_t *  accdb,
+             ulong *       off,
+             ulong *       fill,
+             uchar const * src,
+             ulong         len,
+             int           copy ) {
+  ulong wbuf_sz = accdb->wbuf_sz;
+  while( len ) {
+    ulong take = fd_ulong_min( len, wbuf_sz-*fill );
+    fd_memcpy( accdb->wbuf+*fill, src, take );
+    src   += take;
+    *fill += take;
+    len   -= take;
+    if( *fill==wbuf_sz ) {
+      pwrite_full( accdb, accdb->wbuf, wbuf_sz, *off, copy );
+      *off += wbuf_sz;
+      *fill = 0UL;
     }
+  }
+}
+
+/* write_records streams iov[0,n) plus any dead tail pad through wbuf
+   to accdb->write_fd at off and marks the pad freed. */
+
+static void
+write_records( fd_accdb_t *         accdb,
+               ulong                off,
+               struct iovec const * iov,
+               ulong                n,
+               ulong                sz,
+               ulong                padded,
+               int                  copy ) {
+  FD_TEST( fd_ulong_is_aligned( off,    FD_ACCDB_DIRECT_ALIGN ) );
+  FD_TEST( fd_ulong_is_aligned( padded, FD_ACCDB_DIRECT_ALIGN ) );
+  FD_TEST( padded==direct_pad_sz( sz ) );
+
+  ulong cur_off = off, fill = 0UL;
+  for( ulong i=0UL; i<n; i++ )
+    wbuf_append( accdb, &cur_off, &fill, iov[ i ].iov_base, iov[ i ].iov_len, copy );
+
+  ulong pad_bytes = padded-sz;
+  if( FD_LIKELY( pad_bytes ) ) {
+    static uchar const zero[ FD_ACCDB_DIRECT_ALIGN ];
+    FD_TEST( pad_bytes>=sizeof(fd_accdb_disk_meta_t) );
+    fd_accdb_disk_meta_t pad;
+    memset( &pad, 0, sizeof(pad) );
+    pad.size = (uint)( pad_bytes-sizeof(fd_accdb_disk_meta_t) );
+    FD_TEST( pad.size<sizeof(zero) );
+    wbuf_append( accdb, &cur_off, &fill, pad.b, sizeof(pad), copy );
+    wbuf_append( accdb, &cur_off, &fill, zero,  pad.size,    copy );
+  }
+  if( fill ) pwrite_full( accdb, accdb->wbuf, fill, cur_off, copy );
+  if( FD_LIKELY( pad_bytes ) ) {
+    fd_accdb_shmem_bytes_freed( accdb->shmem, off+sz, pad_bytes );
+    accdb->metrics->direct_pad_bytes += pad_bytes;
   }
 }
 
@@ -1321,8 +1426,7 @@ line_scan( fd_accdb_t * accdb,
   }
 }
 
-/* line_writeback writes back the lines with dirty[k] set, one pwritev2
-   per partition-sized chunk, and publishes their offsets. */
+/* line_writeback writes dirty[k] lines and publishes their offsets. */
 
 static void
 line_writeback( fd_accdb_t *             accdb,
@@ -1345,9 +1449,10 @@ line_writeback( fd_accdb_t *             accdb,
     }
 
     /* Flush the chunk at the end, or when it would overflow a partition */
-    if( n && ( k==cnt || sz+esz>accdb->shmem->partition_sz ) ) {
-      ulong off = allocate_next_write( accdb, sz );
-      write_iov( accdb, off, iov, 2UL*n, sz );
+    if( n && ( k==cnt || direct_pad_sz( sz+esz )>accdb->shmem->partition_sz ) ) {
+      ulong padded = direct_pad_sz( sz );
+      ulong off    = allocate_next_write( accdb, padded );
+      write_records( accdb, off, iov, 2UL*n, sz, padded, 0 );
       FD_ATOMIC_FETCH_AND_ADD( &accdb->shmem->shmetrics->disk_used_bytes, sz );
       fd_racesan_hook( "accdb_writeback:post_write" );
       FD_COMPILER_MFENCE();  /* the records before their offsets */
@@ -2274,6 +2379,10 @@ background_compact( fd_accdb_t * accdb,
     }
 
     ulong record_sz = sizeof(fd_accdb_disk_meta_t) + (ulong)meta->size;
+    if( FD_UNLIKELY( accmeta && live_cnt && direct_pad_sz( live_bytes+record_sz )>accdb->shmem->partition_sz ) ) {
+      span = off;
+      break;
+    }
     if( FD_UNLIKELY( !accmeta ) ) compact->compaction_dead_records++; /* index entry gone, extent is garbage */
     else {
       live_accmeta[ live_cnt ] = accmeta;
@@ -2292,34 +2401,13 @@ background_compact( fd_accdb_t * accdb,
   }
 
   if( FD_LIKELY( live_cnt ) ) {
-    ulong dest_base = allocate_next_compaction_write( accdb, live_bytes, dest_layer );
+    ulong padded    = direct_pad_sz( live_bytes );
+    ulong dest_base = allocate_next_compaction_write( accdb, padded, dest_layer );
     ulong dst = dest_base;
     for( ulong i=0UL; i<live_cnt; i++ ) { live_dst[ i ] = dst; dst += live_sz[ i ]; }
 
     for( ulong i=0UL; i<live_cnt; i++ ) iov[ i ] = (struct iovec){ .iov_base = accdb->bounce+live_src[ i ], .iov_len = live_sz[ i ] };
-    ulong written = 0UL; ulong iov_idx = 0UL;
-    while( written<live_bytes ) {
-      long before = fd_log_wallclock();
-      long result = pwritev2( accdb->fd, iov+iov_idx, (int)(live_cnt-iov_idx), (long)(dest_base+written), 0 );
-      if( FD_UNLIKELY( -1==result && (errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK ) ) ) continue;
-      else if( FD_UNLIKELY( -1==result ) ) FD_LOG_ERR(( "pwritev2() failed (%d-%s)", errno, fd_io_strerror( errno ) ));
-      else if( FD_UNLIKELY( !result ) ) FD_LOG_ERR(( "accounts database is corrupt, pwritev2() returned 0 at offset %lu", dest_base+written ));
-      fd_histf_sample( accdb->metrics->disk_write_duration, (ulong)fd_long_max( fd_log_wallclock()-before, 0L ) );
-      written += (ulong)result;
-      accdb->metrics->copy_ops++;
-      ulong adv = (ulong)result;
-      while( adv && iov_idx<live_cnt ) {
-        if( adv>=iov[ iov_idx ].iov_len ) {
-          adv -= iov[ iov_idx ].iov_len;
-          iov_idx++;
-        }
-        else {
-          iov[ iov_idx ].iov_base = (uchar *)iov[ iov_idx ].iov_base+adv;
-          iov[ iov_idx ].iov_len -= adv;
-          adv = 0UL;
-        }
-      }
-    }
+    write_records( accdb, dest_base, iov, live_cnt, live_bytes, padded, 1 );
 
     accdb->shmem->shmetrics->accounts_relocated       += live_cnt;
     accdb->shmem->shmetrics->accounts_relocated_bytes += live_bytes;
@@ -2421,7 +2509,6 @@ background_compact( fd_accdb_t * accdb,
   }
 
   accdb->metrics->bytes_read += bytes_read-carry;
-  accdb->metrics->bytes_written += live_bytes;
 
   FD_COMPILER_MFENCE();
   FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
@@ -2832,9 +2919,10 @@ commit_disk( fd_accdb_t *     accdb,
     { .iov_base = &hdr,    .iov_len = sizeof(fd_accdb_disk_meta_t) },
     { .iov_base = a->data, .iov_len = a->data_len                  },
   };
-  ulong sz  = sizeof(fd_accdb_disk_meta_t)+a->data_len;
-  ulong off = allocate_next_write( accdb, sz );
-  write_iov( accdb, off, iov, 2UL, sz );
+  ulong sz     = sizeof(fd_accdb_disk_meta_t)+a->data_len;
+  ulong padded = direct_pad_sz( sz );
+  ulong off    = allocate_next_write( accdb, padded );
+  write_records( accdb, off, iov, 2UL, sz, padded, 0 );
   FD_ATOMIC_FETCH_AND_ADD( &accdb->shmem->shmetrics->disk_used_bytes, sz );
   fd_racesan_hook( "accdb_commit:post_disk" );
   return off;

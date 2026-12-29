@@ -10,13 +10,20 @@
 
 #define FD_ACCDB_ALIGN (128UL)
 
+/* Join modes for fd_accdb_footprint / fd_accdb_new. */
+
+#define FD_ACCDB_JOIN_READONLY (0)
+#define FD_ACCDB_JOIN_WRITER   (1)
+#define FD_ACCDB_JOIN_COMPACT  (2)
+
 /* Well-known file descriptor numbers for the accounts database backing
    file.  Tiles inherit these from the parent process which dups the
    accounts file to these fds before fork+exec, so seccomp filters can
    pin syscalls to a fixed fd.  fd 123462 is reserved by XDP. */
 
-#define FD_ACCDB_FD_RW (123461)
-#define FD_ACCDB_FD_RO (123460)
+#define FD_ACCDB_FD_RW     (123461)
+#define FD_ACCDB_FD_RO     (123460)
+#define FD_ACCDB_FD_DIRECT (123452) /* O_WRONLY|O_DIRECT; 123453-123459 are spill/store fds */
 
 struct fd_accdb_entry {
   uchar   pubkey[ 32UL ];
@@ -102,10 +109,12 @@ fd_accdb_align( void );
 
 FD_FN_CONST ulong
 fd_accdb_footprint( ulong max_live_slots,
-                    int   compaction );
+                    int   mode );
 
 /* fd_accdb_new constructs the local joiner state for an accdb writer
-   (or compaction tile).  fd is an O_RDWR fd of the on-disk file.
+   (or compaction tile).  fd is an O_RDWR fd used for buffered reads,
+   readahead, and fallocate; write_fd is used for 4 KiB-padded record
+   writes (O_WRONLY|O_DIRECT in production, or fd in memfd tests).
 
    external_epoch_cnt and external_epoch_slots provide a list of
    additional epoch publish slots to scan during compaction's
@@ -128,7 +137,7 @@ fd_accdb_footprint( ulong max_live_slots,
    the tile work (a command, or a size class running out of free line
    hints for this join).  NULL when the accdb tile spins.
 
-   compaction must match the value given to fd_accdb_footprint. */
+   mode must match fd_accdb_footprint (WRITER or COMPACT). */
 
 struct fd_sleep_private;
 
@@ -136,11 +145,12 @@ void *
 fd_accdb_new( void *                    ljoin,
               fd_accdb_shmem_t *        shmem,
               int                       fd,
+              int                       write_fd,
               ulong                     external_epoch_cnt,
               ulong const **            external_epoch_slots,
               struct fd_sleep_private * sleep,
               ulong                     sleep_tile_id,
-              int                       compaction );
+              int                       mode );
 
 fd_accdb_t *
 fd_accdb_join( void * shaccdb );
@@ -646,8 +656,8 @@ void
 fd_accdb_reset( fd_accdb_t * accdb );
 
 /* Reserves one contiguous range of sz bytes in the layer-0 account
-   log.  The last dead_tail_sz bytes are padding with no live record
-   and are counted as freed. */
+   log (4 KiB-aligned for O_DIRECT reuse as the Cold head).  The last
+   dead_tail_sz bytes are padding counted as freed. */
 
 ulong
 fd_accdb_snapshot_reserve_write( fd_accdb_t * accdb,

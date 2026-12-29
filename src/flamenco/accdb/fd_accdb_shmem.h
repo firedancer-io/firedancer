@@ -66,6 +66,7 @@ struct fd_accdb_metrics {
   ulong      copy_ops;
 
   ulong      bytes_copied;
+  ulong      direct_pad_bytes;    /* dead padding written by O_DIRECT writes */
 
   fd_histf_t disk_read_duration[1];
   fd_histf_t disk_write_duration[1];

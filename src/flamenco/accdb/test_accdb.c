@@ -3,12 +3,16 @@
 #include "fd_accdb.h"
 #include "fd_accdb_cache.h"
 #include "fd_accdb_private.h"
+#include "../runtime/fd_runtime_const.h"
 #include "../../util/fd_util.h"
 
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <stdio.h>
 #include <sys/mman.h>
 
 static uchar pubkey0[ 32UL ]  = { 0 };
@@ -61,11 +65,11 @@ test_setup_ex( int * out_fd,
   FD_TEST( shmem );
   test_shmem_mem = shmem_mem;
 
-  ulong accdb_fp = fd_accdb_footprint( max_live_slots, 1 );
+  ulong accdb_fp = fd_accdb_footprint( max_live_slots, FD_ACCDB_JOIN_COMPACT );
   FD_TEST( accdb_fp );
   void * accdb_mem = aligned_alloc( fd_accdb_align(), accdb_fp );
   FD_TEST( accdb_mem );
-  fd_accdb_t * accdb = fd_accdb_join( fd_accdb_new( accdb_mem, shmem, fd, 0UL, NULL, NULL, 0UL, 1 ) );
+  fd_accdb_t * accdb = fd_accdb_join( fd_accdb_new( accdb_mem, shmem, fd, fd, 0UL, NULL, NULL, 0UL, FD_ACCDB_JOIN_COMPACT ) );
   FD_TEST( accdb );
   fd_accdb_set_preevict_interval( accdb, 0L ); /* drain_background pre-evicts every call */
   return accdb;
@@ -84,10 +88,10 @@ test_setup( int * out_fd,
 
 static fd_accdb_t *
 test_join_writer( int fd ) {
-  ulong fp = fd_accdb_footprint( test_shmem_mem->max_live_slots, 1 );
+  ulong fp = fd_accdb_footprint( test_shmem_mem->max_live_slots, FD_ACCDB_JOIN_COMPACT );
   void * mem = aligned_alloc( fd_accdb_align(), fp );
   FD_TEST( mem );
-  fd_accdb_t * accdb = fd_accdb_join( fd_accdb_new( mem, test_shmem_mem, fd, 0UL, NULL, NULL, 0UL, 1 ) );
+  fd_accdb_t * accdb = fd_accdb_join( fd_accdb_new( mem, test_shmem_mem, fd, fd, 0UL, NULL, NULL, 0UL, FD_ACCDB_JOIN_COMPACT ) );
   FD_TEST( accdb );
   fd_accdb_set_preevict_interval( accdb, 0L );
   return accdb;
@@ -1036,7 +1040,7 @@ test_mainnet_footprint( void ) {
   ulong shmem_fp = fd_accdb_shmem_footprint( max_accounts, max_live_slots, max_account_writes_per_slot, partition_cnt, cache_footprint, 320UL, 1UL, 0UL );
   FD_TEST( shmem_fp );
 
-  ulong accdb_fp = fd_accdb_footprint( max_live_slots, 1 );
+  ulong accdb_fp = fd_accdb_footprint( max_live_slots, FD_ACCDB_JOIN_COMPACT );
   FD_TEST( accdb_fp );
 
   /* Derived values for component breakdown */
@@ -3307,7 +3311,7 @@ test_read_batch_meta( void ) {
 
   /* Readonly join supports fd_accdb_read_batch_meta */
   ulong ro_epoch = ULONG_MAX;
-  void * ro_mem = aligned_alloc( fd_accdb_align(), fd_accdb_footprint( 64UL, 0 ) );
+  void * ro_mem = aligned_alloc( fd_accdb_align(), fd_accdb_footprint( 64UL, FD_ACCDB_JOIN_READONLY ) );
   FD_TEST( ro_mem );
   fd_accdb_t * ro = fd_accdb_join_readonly( ro_mem, test_shmem_mem, &ro_epoch, fd );
   FD_TEST( ro );
@@ -3562,6 +3566,295 @@ test_lazy_write( void ) {
   test_teardown( accdb, fd );
 }
 
+/* Open a real backing file for O_DIRECT tests.  Tries the current
+   directory first (typically a real filesystem like XFS/ext4), then
+   /tmp.  When the filesystem does not support O_DIRECT (e.g. tmpfs),
+   falls back to a plain O_WRONLY dup so padding, streaming, compaction,
+   and fallback logic are still exercised. */
+
+static void
+open_direct_test_file( int * out_rw,
+                       int * out_direct,
+                       int * out_is_odirect ) {
+  char const * dirs[ 2 ] = { ".", "/tmp" };
+  int fallback_rw = -1;
+  for( ulong i=0UL; i<2UL; i++ ) {
+    char path[ 128 ];
+    FD_TEST( fd_cstr_printf_check( path, sizeof(path), NULL, "%s/.test_accdb_direct.XXXXXX", dirs[ i ] ) );
+    int rw = mkstemp( path );
+    if( rw<0 ) continue;
+
+    char proc_path[ 64 ];
+    FD_TEST( fd_cstr_printf_check( proc_path, sizeof(proc_path), NULL, "/proc/self/fd/%d", rw ) );
+    int dfd = open( proc_path, O_WRONLY|O_DIRECT );
+    if( dfd>=0 ) {
+      FD_TEST( !unlink( path ) );
+      if( fallback_rw>=0 ) close( fallback_rw );
+      *out_rw         = rw;
+      *out_direct     = dfd;
+      *out_is_odirect = 1;
+      return;
+    }
+    if( errno!=EINVAL && errno!=EOPNOTSUPP ) {
+      int err = errno;
+      unlink( path );
+      FD_LOG_ERR(( "open(%s, O_DIRECT) failed unexpectedly (%i-%s)", path, err, fd_io_strerror( err ) ));
+    }
+    FD_TEST( !unlink( path ) );
+    if( fallback_rw<0 ) fallback_rw = rw;
+    else                close( rw );
+  }
+  FD_TEST( fallback_rw>=0 );
+  char proc_path[ 64 ];
+  FD_TEST( fd_cstr_printf_check( proc_path, sizeof(proc_path), NULL, "/proc/self/fd/%d", fallback_rw ) );
+  int dfd = open( proc_path, O_WRONLY );
+  FD_TEST( dfd>=0 );
+  *out_rw         = fallback_rw;
+  *out_direct     = dfd;
+  *out_is_odirect = 0;
+}
+
+typedef struct {
+  int                rw_fd;
+  int                direct_fd;
+  int                is_odirect;
+  void *             shmem_mem;
+  fd_accdb_shmem_t * shmem;
+  fd_accdb_t *       compact;
+  fd_accdb_t *       writer[ 2 ];
+  fd_accdb_fork_id_t root;
+} direct_env_t;
+
+static void
+direct_env_init( direct_env_t * e,
+                 ulong          acq_max ) {
+  memset( e, 0, sizeof(*e) );
+  open_direct_test_file( &e->rw_fd, &e->direct_fd, &e->is_odirect );
+
+  /* Minimal cache (so CLOCK eviction triggers immediately) and 12 MiB
+     partitions (so rollovers and compaction trigger quickly). */
+  ulong const cls_data[ FD_ACCDB_CACHE_CLASS_CNT ] =
+    { 128UL, 512UL, 2048UL, 8192UL, 32768UL, 131072UL, 1048576UL, 10485760UL };
+  ulong tiny_fp = 0UL;
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ )
+    tiny_fp += fd_accdb_cache_class_min_reserved( acq_max, c )*( cls_data[ c ] + FD_ACCDB_CACHE_META_SZ );
+
+  ulong sfp = fd_accdb_shmem_footprint( 2048UL, 32UL, 2048UL, 64UL, tiny_fp, acq_max, 4UL, 0UL );
+  e->shmem_mem = aligned_alloc( fd_accdb_shmem_align(), sfp );
+  FD_TEST( e->shmem_mem );
+  e->shmem = fd_accdb_shmem_join(
+      fd_accdb_shmem_new( e->shmem_mem, 2048UL, 32UL, 2048UL, 64UL,
+                          12UL<<20, tiny_fp, acq_max, 0, 99UL, 4UL, 0UL ) );
+  FD_TEST( e->shmem );
+
+  void * mc = aligned_alloc( fd_accdb_align(), fd_accdb_footprint( 32UL, FD_ACCDB_JOIN_COMPACT ) );
+  FD_TEST( mc );
+  e->compact = fd_accdb_join( fd_accdb_new( mc, e->shmem, e->rw_fd, e->direct_fd, 0UL, NULL, NULL, 0UL, FD_ACCDB_JOIN_COMPACT ) );
+  FD_TEST( e->compact );
+  fd_accdb_set_preevict_interval( e->compact, 0L );
+
+  for( ulong i=0UL; i<2UL; i++ ) {
+    void * mw = aligned_alloc( fd_accdb_align(), fd_accdb_footprint( 32UL, FD_ACCDB_JOIN_WRITER ) );
+    FD_TEST( mw );
+    e->writer[ i ] = fd_accdb_join( fd_accdb_new( mw, e->shmem, e->rw_fd, e->direct_fd, 0UL, NULL, NULL, 0UL, FD_ACCDB_JOIN_WRITER ) );
+    FD_TEST( e->writer[ i ] );
+  }
+  e->root = fd_accdb_attach_child( e->compact, SENTINEL );
+}
+
+static void
+direct_env_fini( direct_env_t * e ) {
+  free( e->writer[ 0 ] );
+  free( e->writer[ 1 ] );
+  free( e->compact );
+  free( e->shmem_mem );
+  close( e->direct_fd );
+  close( e->rw_fd );
+}
+
+/* Boundary pad sizes via CLOCK eviction, plus WRITER 1 MiB multi-flush. */
+
+static void
+test_direct_writeback( void ) {
+  direct_env_t e;
+  direct_env_init( &e, 2UL );
+  FD_LOG_NOTICE(( "  test_direct_writeback: O_DIRECT=%d", e.is_odirect ));
+
+  uchar * big_buf = malloc( FD_RUNTIME_ACC_SZ_MAX );
+  uchar * rd_buf  = malloc( FD_RUNTIME_ACC_SZ_MAX );
+  FD_TEST( big_buf && rd_buf );
+
+  /* Small, zero-byte pad payload (sz=4024), +1 over boundary (sz=4025),
+     exact 4 KiB multiple (0 pad), >1 MiB, and max 10 MiB. */
+  ulong const exact_4k = 4096UL - sizeof(fd_accdb_disk_meta_t);
+  ulong const lens[]   = {
+    100UL,
+    exact_4k - sizeof(fd_accdb_disk_meta_t),
+    exact_4k - sizeof(fd_accdb_disk_meta_t) + 1UL,
+    exact_4k,
+    (2UL<<20) + 12345UL,
+    FD_RUNTIME_ACC_SZ_MAX
+  };
+  fd_accdb_metrics_t const * m = fd_accdb_metrics( e.compact );
+
+  for( ulong i=0UL; i<sizeof(lens)/sizeof(lens[0]); i++ ) {
+    ulong dlen   = lens[ i ];
+    ulong c      = fd_accdb_cache_class( dlen );
+    ulong n_fill = e.shmem->cache_class_max[ c ] + 4UL;
+
+    /* For exact 4 KiB, flush prior dirty lines of class c first so only
+       exact-4 KiB records are evicted during the measured round. */
+    if( dlen==exact_4k ) {
+      memset( big_buf, 0x11, dlen );
+      for( ulong f=0UL; f<n_fill; f++ ) {
+        uchar pk[ 32UL ] = { 0xD8, (uchar)f };
+        accdb_write( e.compact, e.root, pk, 1UL, big_buf, dlen, owner2 );
+      }
+    }
+
+    ulong pad0 = m->direct_pad_bytes;
+    ulong wr0  = m->write_ops;
+    for( ulong k=0UL; k<n_fill; k++ ) {
+      uchar pk [ 32UL ] = { 0xD0, (uchar)i, (uchar)k };
+      uchar own[ 32UL ] = { (uchar)( 0x20 + i ), (uchar)k };
+      for( ulong b=0UL; b<dlen; b++ ) big_buf[ b ] = (uchar)( (b*31UL + i*7UL + k) & 0xFFUL );
+      accdb_write( e.compact, e.root, pk, 10000UL + i*100UL + k, big_buf, dlen, own );
+    }
+
+    FD_TEST( m->write_ops > wr0 );
+    FD_TEST( dlen==exact_4k ? m->direct_pad_bytes==pad0 : m->direct_pad_bytes>pad0 );
+
+    /* Earliest key was evicted to disk; check exact bytes. */
+    uchar pk0 [ 32UL ] = { 0xD0, (uchar)i, 0 };
+    uchar own0[ 32UL ] = { (uchar)( 0x20 + i ), 0 };
+    for( ulong b=0UL; b<dlen; b++ ) big_buf[ b ] = (uchar)( (b*31UL + i*7UL) & 0xFFUL );
+    ulong lam = 0UL, rlen = 0UL; int exec = 0; uchar rown[ 32UL ];
+    FD_TEST( fd_accdb_read_one_nocache( e.compact, e.root, pk0, &lam, &exec, rown, rd_buf, &rlen )==FD_ACCDB_READ_ONE_NOCACHE_DISK );
+    FD_TEST( lam==10000UL+i*100UL && rlen==dlen && !memcmp( rown, own0, 32UL ) && !memcmp( rd_buf, big_buf, dlen ) );
+  }
+
+  /* WRITER join (1 MiB wbuf) streaming a >2 MiB record across >=3 flushes. */
+  {
+    ulong dlen   = (2UL<<20) + 12345UL;
+    ulong n_fill = e.shmem->cache_class_max[ fd_accdb_cache_class( dlen ) ] + 2UL;
+    ulong wr0    = fd_accdb_metrics( e.writer[ 0 ] )->write_ops;
+    for( ulong k=0UL; k<n_fill; k++ ) {
+      uchar pk[ 32UL ] = { 0xD9, (uchar)k };
+      for( ulong b=0UL; b<dlen; b++ ) big_buf[ b ] = (uchar)( (b*17UL + k) & 0xFFUL );
+      accdb_write( e.writer[ 0 ], e.root, pk, 20000UL + k, big_buf, dlen, owner2 );
+    }
+    FD_TEST( fd_accdb_metrics( e.writer[ 0 ] )->write_ops >= wr0 + 3UL );
+
+    uchar pk0[ 32UL ] = { 0xD9, 0 };
+    ulong lam = 0UL, rlen = 0UL; int exec = 0; uchar rown[ 32UL ];
+    FD_TEST( fd_accdb_read_one_nocache( e.writer[ 0 ], e.root, pk0, &lam, &exec, rown, rd_buf, &rlen )==FD_ACCDB_READ_ONE_NOCACHE_DISK );
+    FD_TEST( lam==20000UL && rlen==dlen && rd_buf[ 0 ]==0 && rd_buf[ dlen-1UL ]==(uchar)( ((dlen-1UL)*17UL) & 0xFFUL ) );
+  }
+
+  free( rd_buf );
+  free( big_buf );
+  direct_env_fini( &e );
+}
+
+/* Compaction skips dead pad records and counts physical bytes written. */
+
+static void
+test_direct_compact( void ) {
+  direct_env_t e;
+  direct_env_init( &e, 2UL );
+
+  ulong const rec_data = (2UL<<20) + 333UL;
+  uchar * buf = malloc( rec_data );
+  uchar * rd  = malloc( FD_RUNTIME_ACC_SZ_MAX );
+  FD_TEST( buf && rd );
+
+  uchar pks[ 10 ][ 32 ];
+  for( ulong i=0UL; i<10UL; i++ ) {
+    memset( pks[ i ], 0, 32UL );
+    pks[ i ][ 0 ] = 0xC0; pks[ i ][ 1 ] = (uchar)i;
+    memset( buf, (int)( 0x40 + i ), rec_data );
+    accdb_write( e.compact, e.root, pks[ i ], 5000UL + i, buf, rec_data, owner2 );
+  }
+
+  /* Overwrite 6 of 10 on a rooted child fork to cross the 30% threshold. */
+  fd_accdb_fork_id_t f1 = fd_accdb_attach_child( e.compact, e.root );
+  for( ulong i=0UL; i<6UL; i++ ) {
+    memset( buf, (int)( 0x80 + i ), rec_data );
+    accdb_write( e.compact, f1, pks[ i ], 9000UL + i, buf, rec_data, owner3 );
+  }
+  fd_accdb_advance_root( e.compact, f1 );
+
+  fd_accdb_metrics_t const *       m  = fd_accdb_metrics( e.compact );
+  fd_accdb_shmem_metrics_t const * sm = fd_accdb_shmetrics( e.compact );
+  ulong comp0 = sm->compactions_completed, copy0 = m->copy_ops;
+  ulong wr0   = m->bytes_written, pad0 = m->direct_pad_bytes, reloc0 = sm->accounts_relocated_bytes;
+
+  for( ulong iter=0UL; iter<256UL; iter++ ) {
+    int busy = 0;
+    fd_accdb_background( e.compact, &busy );
+    if( sm->compactions_completed > comp0 && !busy ) break;
+  }
+  FD_TEST( sm->compactions_completed > comp0 );
+  FD_TEST( m->copy_ops > copy0 );
+  FD_TEST( m->bytes_written - wr0 >= (sm->accounts_relocated_bytes - reloc0) + (m->direct_pad_bytes - pad0) );
+
+  for( ulong i=0UL; i<10UL; i++ ) {
+    ulong lam = 0UL, rlen = 0UL; int exec = 0; uchar rown[ 32UL ];
+    FD_TEST( fd_accdb_read_one_nocache( e.compact, f1, pks[ i ], &lam, &exec, rown, rd, &rlen )!=FD_ACCDB_READ_ONE_NOCACHE_MISS );
+    uchar expect = (uchar)( i<6UL ? 0x80+i : 0x40+i );
+    FD_TEST( lam==(i<6UL ? 9000UL+i : 5000UL+i) && rlen==rec_data && rd[ 0 ]==expect && rd[ rec_data-1UL ]==expect );
+  }
+
+  free( rd );
+  free( buf );
+  direct_env_fini( &e );
+}
+
+/* commit_disk direct write when every class-0 line is held by readers. */
+
+static void
+test_direct_commit_disk( void ) {
+  ulong const acq_max = 4UL;
+  direct_env_t e;
+  direct_env_init( &e, acq_max );
+
+  ulong c0_max = e.shmem->cache_class_max[ 0 ];
+  FD_TEST( c0_max==2UL*acq_max );
+
+  uchar keys[ 16 ][ 32 ], payload[ 128 ];
+  uchar const * pk_ptrs[ 16 ];
+  int wr_ro[ 16 ] = { 0 };
+  for( ulong i=0UL; i<c0_max; i++ ) {
+    memset( keys[ i ], 0, 32UL );
+    keys[ i ][ 0 ] = 0xF0; keys[ i ][ 1 ] = (uchar)i;
+    pk_ptrs[ i ]   = keys[ i ];
+    memset( payload, (int)( 0x10 + i ), 64UL );
+    accdb_write( e.compact, e.root, keys[ i ], 100UL + i, payload, 64UL, owner2 );
+  }
+
+  fd_acc_t held0[ 8 ], held1[ 8 ];
+  fd_accdb_acquire( e.writer[ 0 ], e.root, acq_max, pk_ptrs,         wr_ro, held0 );
+  fd_accdb_acquire( e.writer[ 1 ], e.root, acq_max, pk_ptrs+acq_max, wr_ro, held1 );
+
+  uchar pk_cd[ 32UL ] = { 0xFA };
+  memset( payload, 0x5E, 77UL );
+  ulong wr0  = fd_accdb_metrics( e.compact )->write_ops;
+  ulong pad0 = fd_accdb_metrics( e.compact )->direct_pad_bytes;
+  accdb_write( e.compact, e.root, pk_cd, 4242UL, payload, 77UL, owner2 );
+  FD_TEST( fd_accdb_metrics( e.compact )->write_ops > wr0 );
+  FD_TEST( fd_accdb_metrics( e.compact )->direct_pad_bytes > pad0 );
+
+  fd_accdb_release( e.writer[ 0 ], acq_max, held0 );
+  fd_accdb_release( e.writer[ 1 ], acq_max, held1 );
+
+  uchar rd[ 128 ], rown[ 32 ];
+  ulong lam = 0UL, rlen = 0UL; int exec = 0;
+  FD_TEST( fd_accdb_read_one_nocache( e.compact, e.root, pk_cd, &lam, &exec, rown, rd, &rlen )==FD_ACCDB_READ_ONE_NOCACHE_DISK );
+  FD_TEST( lam==4242UL && rlen==77UL && !memcmp( rown, owner2, 32UL ) && rd[ 0 ]==0x5E && rd[ 76 ]==0x5E );
+
+  direct_env_fini( &e );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -3729,6 +4022,15 @@ main( int     argc,
 
   FD_LOG_NOTICE(( "test_lazy_write ..." ));
   test_lazy_write();
+
+  FD_LOG_NOTICE(( "test_direct_writeback ..." ));
+  test_direct_writeback();
+
+  FD_LOG_NOTICE(( "test_direct_compact ..." ));
+  test_direct_compact();
+
+  FD_LOG_NOTICE(( "test_direct_commit_disk ..." ));
+  test_direct_commit_disk();
 
   FD_LOG_NOTICE(( "success" ));
 

@@ -33,6 +33,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <sys/mman.h>
 
 #define SENTINEL ((fd_accdb_fork_id_t){ .val = USHORT_MAX })
@@ -65,13 +66,38 @@
 static void *             g_shmem_mem;
 static fd_accdb_shmem_t * g_shmem;
 static int                g_fd;
+static int                g_direct_fd   = -1;
+static int                g_use_direct  = 0;
+static char const *       g_direct_dir  = ".";
 
 static fd_accdb_shmem_t *
 test_shmem_new_cfg2( ulong cache_fp,
                      ulong acquire_acct_max,
                      ulong partition_sz ) {
-  g_fd = memfd_create( "accdb_racesan", 0 );
-  if( FD_UNLIKELY( g_fd<0 ) ) FD_LOG_ERR(( "memfd_create failed" ));
+  g_direct_fd = -1;
+  if( g_use_direct ) {
+    char path[ 256 ];
+    FD_TEST( fd_cstr_printf_check( path, sizeof(path), NULL, "%s/.accdb_racesan_direct.XXXXXX", g_direct_dir ) );
+    g_fd = mkstemp( path );
+    if( FD_UNLIKELY( g_fd<0 ) ) FD_LOG_ERR(( "mkstemp(%s) failed (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+    char proc_path[ 64 ];
+    FD_TEST( fd_cstr_printf_check( proc_path, sizeof(proc_path), NULL, "/proc/self/fd/%d", g_fd ) );
+    g_direct_fd = open( proc_path, O_WRONLY|O_DIRECT );
+    if( g_direct_fd<0 ) {
+      if( errno!=EINVAL && errno!=EOPNOTSUPP ) {
+        int err = errno;
+        unlink( path );
+        FD_LOG_ERR(( "open(%s, O_DIRECT) failed (%i-%s)", path, err, fd_io_strerror( err ) ));
+      }
+      FD_LOG_WARNING(( "%s does not support O_DIRECT (%i-%s); emulating direct write path buffered", g_direct_dir, errno, fd_io_strerror( errno ) ));
+      g_direct_fd = open( proc_path, O_WRONLY );
+      FD_TEST( g_direct_fd>=0 );
+    }
+    FD_TEST( !unlink( path ) );
+  } else {
+    g_fd = memfd_create( "accdb_racesan", 0 );
+    if( FD_UNLIKELY( g_fd<0 ) ) FD_LOG_ERR(( "memfd_create failed" ));
+  }
 
   ulong shmem_fp = fd_accdb_shmem_footprint( T_MAX_ACCOUNTS, T_MAX_LIVE_SLOTS, T_WRITES_PER_SLOT, T_PARTITION_CNT, cache_fp, acquire_acct_max, T_JOINER_CNT, 0UL );
   FD_TEST( shmem_fp );
@@ -142,6 +168,7 @@ test_shmem_delete( void ) {
   free( g_shmem_mem );
   g_shmem_mem = NULL;
   g_shmem     = NULL;
+  if( g_direct_fd>=0 ) { close( g_direct_fd ); g_direct_fd = -1; }
   close( g_fd );
   g_fd = -1;
 }
@@ -151,11 +178,11 @@ test_shmem_delete( void ) {
 
 static fd_accdb_t *
 join_new( void ) {
-  ulong accdb_fp = fd_accdb_footprint( T_MAX_LIVE_SLOTS, 1 );
+  ulong accdb_fp = fd_accdb_footprint( T_MAX_LIVE_SLOTS, FD_ACCDB_JOIN_COMPACT );
   FD_TEST( accdb_fp );
   void * mem = aligned_alloc( fd_accdb_align(), accdb_fp );
   FD_TEST( mem );
-  fd_accdb_t * accdb = fd_accdb_join( fd_accdb_new( mem, g_shmem, g_fd, 0UL, NULL, NULL, 0UL, 1 ) );
+  fd_accdb_t * accdb = fd_accdb_join( fd_accdb_new( mem, g_shmem, g_fd, g_direct_fd>=0 ? g_direct_fd : g_fd, 0UL, NULL, NULL, 0UL, FD_ACCDB_JOIN_COMPACT ) );
   FD_TEST( accdb );
   fd_accdb_set_preevict_interval( accdb, 0L ); /* background steps pre-evict every call */
   return accdb;
@@ -1718,7 +1745,7 @@ test_compact_reloc_integrity( void ) {
    checked byte for byte. */
 
 #define BATCH_REC_CNT  (7UL)
-#define BATCH_REC_DATA (3UL<<20)
+#define BATCH_REC_DATA ((3UL<<20) - sizeof(fd_accdb_disk_meta_t))
 
 static void
 test_compact_batch( void ) {
@@ -1760,7 +1787,7 @@ test_compact_batch( void ) {
   FD_TEST( m->compactions_completed>before_cmp );
   FD_TEST( fd_accdb_metrics( jc )->bytes_read-before_rd==fd_accdb_dbg_compact_scanned-before_scn );
   FD_LOG_NOTICE(( "  test_compact_batch: %lu records relocated by %lu pwritev2 calls in %lu compactions", relocated, writes, m->compactions_completed ));
-  FD_TEST( writes<relocated ); /* batched: fewer writes than records */
+  FD_TEST( writes<relocated ); /* batched: 4 x 3 MiB = 12 MiB packs into 3 x 4 MiB flushes */
 
   /* evict again, then cold read every record from wherever it lives */
   for( ulong e=0UL; e<32UL; e++ ) {
@@ -2292,6 +2319,7 @@ test_writeback_vs_unlink( void ) {
   fd_accdb_accmeta_t * m      = accmeta_at( ctl, line->acc_idx );
   ulong                used0  = g_shmem->shmetrics->disk_used_bytes;
   ulong                freed0 = freed_total();
+  ulong                pad0   = fd_accdb_metrics( je )->direct_pad_bytes;
 
   fd_racesan_async_t * e = fiber_force_preevict( &g_fiber[0], je );
   FD_TEST( fd_racesan_async_step_until( e, "accdb_writeback:post_write", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
@@ -2305,7 +2333,7 @@ test_writeback_vs_unlink( void ) {
   fiber_done( &g_fiber[0] );
   FD_TEST( acc_off( m )==FD_ACCDB_OFF_DEAD );
   FD_TEST( g_shmem->shmetrics->disk_used_bytes==used0 );
-  FD_TEST( freed_total()==freed0+rec );
+  FD_TEST( freed_total()==freed0+rec+(fd_accdb_metrics( je )->direct_pad_bytes-pad0) );
   drain_background( ctl );
   FD_TEST( !fd_accdb_requests_pending( ctl ) );
   FD_TEST( fd_accdb_lamports( ctl, root, K )==0UL );
@@ -2323,6 +2351,7 @@ test_writeback_vs_unlink( void ) {
   FD_TEST( !m->lamports );
   used0  = g_shmem->shmetrics->disk_used_bytes;
   freed0 = freed_total();
+  pad0   = fd_accdb_metrics( je )->direct_pad_bytes;
   ulong rec_t = sizeof(fd_accdb_disk_meta_t);
 
   e = fiber_force_preevict( &g_fiber[0], je );
@@ -2336,7 +2365,7 @@ test_writeback_vs_unlink( void ) {
   fiber_done( &g_fiber[0] );
   FD_TEST( acc_off( m )==FD_ACCDB_OFF_DEAD );
   FD_TEST( g_shmem->shmetrics->disk_used_bytes==used0-rec );  /* the root version went too */
-  FD_TEST( freed_total()==freed0+rec+rec_t );
+  FD_TEST( freed_total()==freed0+rec+rec_t+(fd_accdb_metrics( je )->direct_pad_bytes-pad0) );
   drain_background( ctl );
   FD_TEST( !fd_accdb_requests_pending( ctl ) );
   FD_TEST( fd_accdb_lamports( ctl, f2, K2 )==0UL );
@@ -3150,6 +3179,7 @@ test_preevict_batch( void ) {
   }
 
   ulong                written0 = fd_accdb_metrics( ctl )->bytes_written;
+  ulong                pad0     = fd_accdb_metrics( ctl )->direct_pad_bytes;
   fd_racesan_async_t * s        = fiber_force_preevict( &g_fiber[0], ctl );
   ulong                flushes  = 0UL;
   for(;;) {
@@ -3161,7 +3191,7 @@ test_preevict_batch( void ) {
   fiber_done( &g_fiber[0] );
   FD_LOG_NOTICE(( "  test_preevict_batch: %lu records in %lu writes", cnt, flushes ));
   FD_TEST( flushes*64UL>=cnt && flushes<cnt );
-  FD_TEST( fd_accdb_metrics( ctl )->bytes_written-written0==sz );
+  FD_TEST( (fd_accdb_metrics( ctl )->bytes_written-written0)-(fd_accdb_metrics( ctl )->direct_pad_bytes-pad0)==sz );
 
   for( ulong i=0UL; i<cnt; i++ ) {
     uchar key[ 32UL ] = { 'B', (uchar)( i>>8 ), (uchar)i };
@@ -3929,8 +3959,10 @@ main( int     argc,
       char ** argv ) {
   fd_boot( &argc, &argv );
 
-  g_seed_base = fd_env_strip_cmdline_ulong( &argc, &argv, "--seed-base", NULL, 0UL );
-  g_explicit  = (argc>1); /* any test named on the command line */
+  g_seed_base  = fd_env_strip_cmdline_ulong( &argc, &argv, "--seed-base", NULL, 0UL );
+  g_use_direct = fd_env_strip_cmdline_contains( &argc, &argv, "--direct" );
+  g_direct_dir = fd_env_strip_cmdline_cstr( &argc, &argv, "--direct-dir", NULL, "." );
+  g_explicit   = (argc>1); /* any test named on the command line */
 
 # define TEST( name ) { #name, name }
   struct test_case cases[] = {

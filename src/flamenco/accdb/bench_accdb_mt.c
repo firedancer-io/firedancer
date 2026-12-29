@@ -329,9 +329,10 @@ main( int     argc,
   fd_accdb_t * joins[ BENCH_MAX_THREADS+1UL ];
   for( ulong i=0UL; i<=max_threads; i++ ) {
     int    compaction = i==max_threads;
-    void * mem        = aligned_alloc( fd_accdb_align(), fd_accdb_footprint( BENCH_MAX_LIVE_SLOTS, compaction ) );
+    int mode          = compaction ? FD_ACCDB_JOIN_COMPACT : FD_ACCDB_JOIN_WRITER;
+    void * mem        = aligned_alloc( fd_accdb_align(), fd_accdb_footprint( BENCH_MAX_LIVE_SLOTS, mode ) );
     FD_TEST( mem );
-    joins[ i ] = fd_accdb_join( fd_accdb_new( mem, shmem, fd, 0UL, NULL, NULL, 0UL, compaction ) );
+    joins[ i ] = fd_accdb_join( fd_accdb_new( mem, shmem, fd, fd, 0UL, NULL, NULL, 0UL, mode ) );
     FD_TEST( joins[ i ] );
   }
   fd_accdb_t * bg = joins[ max_threads ];
