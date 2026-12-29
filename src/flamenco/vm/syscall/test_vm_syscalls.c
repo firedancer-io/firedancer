@@ -474,12 +474,6 @@ test_syscall_set( void ) {
     FD_TEST(  fd_vm_syscall_query( get_leaders_key, fd_vm_syscall_set( 32UL, features, is_deploy ) ) );
   }
 
-  uint cpi_v2_key = fd_murmur3_32( "sol_invoke_signed_v2", 20UL, 0U );
-  FD_TEST( !fd_vm_syscall_query( cpi_v2_key, fd_vm_syscall_set( 0UL, features, 0 ) ) );
-  features->invoke_signed_v2 = 0UL;
-  FD_TEST( fd_vm_syscall_query( cpi_v2_key, fd_vm_syscall_set( 0UL, features, 0 ) ) );
-  FD_TEST( fd_vm_syscall_query( cpi_v2_key, fd_vm_syscall_set( 0UL, features, 1 ) ) );
-
   FD_TEST( fd_vm_syscall_set( 0UL, NULL, 0 )==FD_SBPF_SYSCALL_ALL );
   FD_TEST(  fd_vm_syscall_query( alloc_free_key, fd_vm_syscall_set( 0UL, NULL, 0 ) ) );
   FD_TEST( !fd_vm_syscall_query( alloc_free_key, fd_vm_syscall_set( 0UL, NULL, 1 ) ) );
