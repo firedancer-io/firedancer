@@ -178,7 +178,7 @@ put_vote_account_v4( test_env_t *        env,
 
   int v5 = voter0_is_v5 && fd_pubkey_eq( vote_account, &(fd_pubkey_t){ .ul[ 0 ] = 0x100UL } );
   if( v5 ) {
-    FD_TEST( !fd_vsv_try_convert_to_v5( versioned, env->bank->f.epoch ) );
+    FD_TEST( !fd_vsv_try_convert_to_v5( versioned ) );
     versioned->v5.location = LOC_FRA;
   }
 

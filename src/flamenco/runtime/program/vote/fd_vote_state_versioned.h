@@ -125,20 +125,17 @@ fd_vsv_set_inflation_rewards_collector( fd_vote_state_versioned_t * self,
 /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/handler.rs#L197-L204 */
 void
 fd_vsv_set_commission( fd_vote_state_versioned_t * self,
-                        uchar                      commission,
-                        ulong                      current_epoch );
+                       uchar                       commission );
 
 /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/handler.rs#L207-L211 */
 void
 fd_vsv_set_inflation_rewards_commission_bps( fd_vote_state_versioned_t * self,
-                                             ushort                      commission_bps,
-                                             ulong                       current_epoch );
+                                             ushort                      commission_bps );
 
 /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/handler.rs#L213-L217 */
 void
 fd_vsv_set_block_revenue_commission_bps( fd_vote_state_versioned_t * self,
-                                         ushort                      commission_bps,
-                                         ulong                       current_epoch );
+                                         ushort                      commission_bps );
 
 /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/handler.rs#L308-L312 */
 void
@@ -191,8 +188,7 @@ int
 fd_vsv_has_tower_votes( fd_vote_state_versioned_t const * self );
 
 int
-fd_vsv_try_convert_to_v5( fd_vote_state_versioned_t * self,
-                          ulong                       current_epoch );
+fd_vsv_try_convert_to_v5( fd_vote_state_versioned_t * self );
 
 /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/handler.rs#L419-L430 */
 int

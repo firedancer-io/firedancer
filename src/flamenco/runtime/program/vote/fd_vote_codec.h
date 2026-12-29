@@ -54,9 +54,6 @@
 #define FD_VOTE_STATE_V4_SZ (3762UL)
 #define FD_VOTE_STATE_V5_SZ (951UL)
 
-/* Maximum number of entries in a V5 commission schedule */
-#define FD_VOTE_STATE_V5_COMMISSION_MAX (4UL)
-
 #define FD_VOTE_STATE_V5_ACCUMULATED_LAMPORTS_MAX (5UL)
 
 /**********************************************************************/
@@ -357,57 +354,34 @@ struct __attribute__((packed,aligned(4))) fd_vote_state_v5 {
   fd_pubkey_t                         block_revenue_collector;
   fd_validator_location_t             location;
   ulong                               pending_delegator_rewards;
-  uint                                inflation_rewards_commission_bps_len;
-  uint                                block_revenue_commission_bps_len;
-  ulong                               inflation_rewards_commission_bps_epochs[ FD_VOTE_STATE_V5_COMMISSION_MAX ];
-  ushort                              inflation_rewards_commission_bps[ FD_VOTE_STATE_V5_COMMISSION_MAX ];
-  ulong                               block_revenue_commission_bps_epochs[ FD_VOTE_STATE_V5_COMMISSION_MAX ];
-  ushort                              block_revenue_commission_bps[ FD_VOTE_STATE_V5_COMMISSION_MAX ];
   uchar                               bls_pubkey_compressed[ FD_BLS_PUBKEY_COMPRESSED_SZ ];
   ulong                               latest_vote;
   ulong                               root_slot;
-  uint                                authorized_voters_len;
-  uint                                accumulated_lamports_len;
-  fd_vote_state_v5_authorized_voter_t authorized_voters[ MAX_AUTHORIZED_VOTERS ];
-  fd_vote_epoch_credits_t             accumulated_lamports[ FD_VOTE_STATE_V5_ACCUMULATED_LAMPORTS_MAX ];
   fd_vote_block_timestamp_t           last_timestamp;
-  ulong                               rank_epoch;
-  ushort                              rank;
-  uchar                               _pad[ 2 ];
+  fd_vote_state_v5_authorized_voter_t authorized_voter;
+  ushort                              inflation_rewards_commission_bps;
+  ushort                              block_revenue_commission_bps;
+  uint                                accumulated_lamports_len;
+  fd_vote_epoch_credits_t             accumulated_lamports[ FD_VOTE_STATE_V5_ACCUMULATED_LAMPORTS_MAX ];
 };
 typedef struct fd_vote_state_v5 fd_vote_state_v5_t;
 
-FD_STATIC_ASSERT( offsetof( fd_vote_state_v5_t, location                                )==128UL,  v5_layout );
-FD_STATIC_ASSERT( offsetof( fd_vote_state_v5_t, pending_delegator_rewards               )==140UL,  v5_layout );
-FD_STATIC_ASSERT( offsetof( fd_vote_state_v5_t, inflation_rewards_commission_bps_len    )==148UL,  v5_layout );
-FD_STATIC_ASSERT( offsetof( fd_vote_state_v5_t, block_revenue_commission_bps_len        )==152UL,  v5_layout );
-FD_STATIC_ASSERT( offsetof( fd_vote_state_v5_t, inflation_rewards_commission_bps_epochs )==156UL,  v5_layout );
-FD_STATIC_ASSERT( offsetof( fd_vote_state_v5_t, inflation_rewards_commission_bps        )==188UL,  v5_layout );
-FD_STATIC_ASSERT( offsetof( fd_vote_state_v5_t, block_revenue_commission_bps_epochs     )==196UL,  v5_layout );
-FD_STATIC_ASSERT( offsetof( fd_vote_state_v5_t, block_revenue_commission_bps            )==228UL,  v5_layout );
-FD_STATIC_ASSERT( offsetof( fd_vote_state_v5_t, bls_pubkey_compressed                   )==236UL,  v5_layout );
-FD_STATIC_ASSERT( offsetof( fd_vote_state_v5_t, latest_vote                             )==284UL,  v5_layout );
-FD_STATIC_ASSERT( offsetof( fd_vote_state_v5_t, root_slot                               )==292UL,  v5_layout );
-FD_STATIC_ASSERT( offsetof( fd_vote_state_v5_t, authorized_voters_len                   )==300UL,  v5_layout );
-FD_STATIC_ASSERT( offsetof( fd_vote_state_v5_t, accumulated_lamports_len                )==304UL,  v5_layout );
-FD_STATIC_ASSERT( offsetof( fd_vote_state_v5_t, authorized_voters                       )==308UL,  v5_layout );
-FD_STATIC_ASSERT( offsetof( fd_vote_state_v5_t, accumulated_lamports                    )==468UL,  v5_layout );
-FD_STATIC_ASSERT( offsetof( fd_vote_state_v5_t, last_timestamp                          )==588UL,  v5_layout );
-FD_STATIC_ASSERT( offsetof( fd_vote_state_v5_t, rank_epoch                              )==604UL,  v5_layout );
-FD_STATIC_ASSERT( offsetof( fd_vote_state_v5_t, rank                                    )==612UL,  v5_layout );
-FD_STATIC_ASSERT( offsetof( fd_vote_state_v5_t, _pad                                    )==614UL,  v5_layout );
-FD_STATIC_ASSERT( sizeof(fd_vote_state_v5_t)==616UL,                                               v5_layout );
-FD_STATIC_ASSERT( alignof(fd_vote_state_v5_t)==4UL,                                                v5_layout );
+FD_STATIC_ASSERT( offsetof( fd_vote_state_v5_t, location                         )==128UL, v5_layout );
+FD_STATIC_ASSERT( offsetof( fd_vote_state_v5_t, pending_delegator_rewards        )==140UL, v5_layout );
+FD_STATIC_ASSERT( offsetof( fd_vote_state_v5_t, bls_pubkey_compressed            )==148UL, v5_layout );
+FD_STATIC_ASSERT( offsetof( fd_vote_state_v5_t, latest_vote                      )==196UL, v5_layout );
+FD_STATIC_ASSERT( offsetof( fd_vote_state_v5_t, root_slot                        )==204UL, v5_layout );
+FD_STATIC_ASSERT( offsetof( fd_vote_state_v5_t, last_timestamp                   )==212UL, v5_layout );
+FD_STATIC_ASSERT( offsetof( fd_vote_state_v5_t, authorized_voter                 )==228UL, v5_layout );
+FD_STATIC_ASSERT( offsetof( fd_vote_state_v5_t, inflation_rewards_commission_bps )==268UL, v5_layout );
+FD_STATIC_ASSERT( offsetof( fd_vote_state_v5_t, block_revenue_commission_bps     )==270UL, v5_layout );
+FD_STATIC_ASSERT( offsetof( fd_vote_state_v5_t, accumulated_lamports_len         )==272UL, v5_layout );
+FD_STATIC_ASSERT( offsetof( fd_vote_state_v5_t, accumulated_lamports             )==276UL, v5_layout );
+FD_STATIC_ASSERT( sizeof(fd_vote_state_v5_t)==396UL,                                       v5_layout );
+FD_STATIC_ASSERT( alignof(fd_vote_state_v5_t)==4UL,                                        v5_layout );
 
-#define FD_VOTE_STATE_V5_PAD_OFF (sizeof(uint)+offsetof( fd_vote_state_v5_t, _pad ))
+#define FD_VOTE_STATE_V5_PAD_OFF (sizeof(uint)+sizeof(fd_vote_state_v5_t))
 #define FD_VOTE_STATE_V5_PAD_SZ  (FD_VOTE_STATE_V5_SZ-FD_VOTE_STATE_V5_PAD_OFF)
-
-struct fd_vote_state_v5_commission {
-  ulong  len;
-  ulong  epoch[ FD_VOTE_STATE_V5_COMMISSION_MAX ];
-  ushort bps  [ FD_VOTE_STATE_V5_COMMISSION_MAX ];
-};
-typedef struct fd_vote_state_v5_commission fd_vote_state_v5_commission_t;
 
 /**********************************************************************/
 /* Versioned vote state (discriminated union)                         */
@@ -805,71 +779,6 @@ fd_vote_account_v5( uchar * data ) {
 fd_validator_location_t
 fd_vote_account_location( uchar const * data,
                           ulong         data_sz );
-
-static inline void
-fd_vote_state_v5_commission_get( fd_vote_state_v5_t const *      self,
-                                 uint                            kind,
-                                 fd_vote_state_v5_commission_t * out ) {
-  int block = kind==fd_commission_kind_enum_block_revenue;
-  out->len  = block ? self->block_revenue_commission_bps_len : self->inflation_rewards_commission_bps_len;
-  for( ulong i=0UL; i<FD_VOTE_STATE_V5_COMMISSION_MAX; i++ ) {
-    out->epoch[ i ] = block ? self->block_revenue_commission_bps_epochs[ i ] : self->inflation_rewards_commission_bps_epochs[ i ];
-    out->bps  [ i ] = block ? self->block_revenue_commission_bps       [ i ] : self->inflation_rewards_commission_bps       [ i ];
-  }
-}
-
-static inline void
-fd_vote_state_v5_commission_set( fd_vote_state_v5_t *                  self,
-                                 uint                                  kind,
-                                 fd_vote_state_v5_commission_t const * in ) {
-  if( kind==fd_commission_kind_enum_block_revenue ) {
-    self->block_revenue_commission_bps_len = (uint)in->len;
-    for( ulong i=0UL; i<FD_VOTE_STATE_V5_COMMISSION_MAX; i++ ) {
-      self->block_revenue_commission_bps_epochs[ i ] = in->epoch[ i ];
-      self->block_revenue_commission_bps       [ i ] = in->bps  [ i ];
-    }
-  } else {
-    self->inflation_rewards_commission_bps_len = (uint)in->len;
-    for( ulong i=0UL; i<FD_VOTE_STATE_V5_COMMISSION_MAX; i++ ) {
-      self->inflation_rewards_commission_bps_epochs[ i ] = in->epoch[ i ];
-      self->inflation_rewards_commission_bps       [ i ] = in->bps  [ i ];
-    }
-  }
-}
-
-FD_FN_PURE static inline int
-fd_vote_state_v5_commission_is_valid( fd_vote_state_v5_commission_t const * c ) {
-  if( FD_UNLIKELY( c->len<1UL || c->len>FD_VOTE_STATE_V5_COMMISSION_MAX ) ) return 0;
-  for( ulong i=c->len; i<FD_VOTE_STATE_V5_COMMISSION_MAX; i++ ) {
-    if( FD_UNLIKELY( c->epoch[ i ] || c->bps[ i ] ) ) return 0;
-  }
-  return 1;
-}
-
-FD_FN_PURE static inline ushort
-fd_vote_state_v5_commission_latest( fd_vote_state_v5_commission_t const * c ) {
-  return c->len ? c->bps[ c->len-1UL ] : (ushort)0;
-}
-
-static inline void
-fd_vote_state_v5_commission_schedule( fd_vote_state_v5_commission_t * c,
-                                      ulong                           epoch,
-                                      ushort                          bps ) {
-  if( c->len && c->epoch[ c->len-1UL ]==epoch ) {
-    c->bps[ c->len-1UL ] = bps;
-    return;
-  }
-  if( c->len==FD_VOTE_STATE_V5_COMMISSION_MAX ) {
-    for( ulong i=1UL; i<c->len; i++ ) {
-      c->epoch[ i-1UL ] = c->epoch[ i ];
-      c->bps  [ i-1UL ] = c->bps  [ i ];
-    }
-    c->len--;
-  }
-  c->epoch[ c->len ] = epoch;
-  c->bps  [ c->len ] = bps;
-  c->len++;
-}
 
 /* fd_vote_instruction_deserialize deserializes a vote instruction from
    bincode-encoded data into the provided instruction struct.  Dynamic

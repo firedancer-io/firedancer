@@ -13,6 +13,10 @@ random_v4( fd_vote_state_versioned_t * vsv,
   s->root_slot                 = fd_rng_ulong_roll( rng, 1000UL );
   s->last_timestamp            = (fd_vote_block_timestamp_t){ .slot=fd_rng_ulong_roll( rng, 1000UL ), .timestamp=(long)fd_rng_ulong_roll( rng, 1000UL ) };
 
+  fd_vote_authorized_voter_t * voter = fd_vote_authorized_voters_pool_ele_acquire( s->authorized_voters.pool );
+  fd_memset( voter, 0, sizeof(fd_vote_authorized_voter_t) );
+  fd_vote_authorized_voters_treap_ele_insert( s->authorized_voters.treap, voter, s->authorized_voters.pool );
+
   ulong vote_cnt = fd_rng_ulong_roll( rng, MAX_LOCKOUT_HISTORY+1UL );
   ulong slot     = fd_rng_ulong_roll( rng, 1000UL );
   for( ulong i=0UL; i<vote_cnt; i++ ) {
@@ -41,7 +45,7 @@ convert_copy( fd_vote_state_versioned_t const * src,
               uchar *                           data ) {
   FD_TEST( !fd_vote_state_versioned_serialize( src, data, FD_VOTE_STATE_V4_SZ ) );
   FD_TEST( fd_vote_state_versioned_deserialize( dst, data, FD_VOTE_STATE_V4_SZ ) );
-  FD_TEST( !fd_vsv_try_convert_to_v5( dst, 0UL ) );
+  FD_TEST( !fd_vsv_try_convert_to_v5( dst ) );
   dst->v5.location = LOC_FRA;
 }
 
@@ -151,7 +155,7 @@ test_v5_in_place( fd_svm_mini_t * mini,
   fd_acc_t acc = fd_accdb_read_one( accdb, bank->accdb_fork_id, key4.uc );
   FD_TEST( fd_vote_state_versioned_deserialize( scratch, acc.data, acc.data_len ) );
   fd_accdb_unread_one( accdb, &acc );
-  FD_TEST( !fd_vsv_try_convert_to_v5( scratch, 0UL ) );
+  FD_TEST( !fd_vsv_try_convert_to_v5( scratch ) );
   scratch->v5.location = LOC_FRA;
   FD_TEST( !fd_vote_state_versioned_serialize( scratch, expect, sizeof(expect) ) );
   FD_TEST( !fd_memeq( expect, data5, sizeof(expect) ) );

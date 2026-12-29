@@ -373,7 +373,7 @@ update_commission( fd_exec_instr_ctx_t *         ctx,
   if( FD_UNLIKELY( rc ) ) return rc;
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L815 */
-  fd_vsv_set_commission( vote_state_versioned, commission, clock->epoch );
+  fd_vsv_set_commission( vote_state_versioned, commission );
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L817 */
   return fd_vsv_set_vote_account_state( ctx, vote_account, vote_state_versioned );
@@ -407,22 +407,14 @@ update_commission_bps( fd_exec_instr_ctx_t *                    ctx,
   );
   if( FD_UNLIKELY( rc ) ) return rc;
 
-  ulong current_epoch = 0UL;
-  if( vote_state_versioned->kind==fd_vote_state_versioned_enum_v5 ) {
-    fd_sol_sysvar_clock_t         clock_;
-    fd_sol_sysvar_clock_t const * clock = fd_sysvar_cache_clock_read( ctx->sysvar_cache, &clock_ );
-    if( FD_UNLIKELY( !clock ) ) return FD_EXECUTOR_INSTR_ERR_UNSUPPORTED_SYSVAR;
-    current_epoch = clock->epoch;
-  }
-
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/vote/src/vote_state/mod.rs#L842-L849 */
   switch( args->kind.discriminant ) {
     case fd_commission_kind_enum_inflation_rewards: {
-      fd_vsv_set_inflation_rewards_commission_bps( vote_state_versioned, args->commission_bps, current_epoch );
+      fd_vsv_set_inflation_rewards_commission_bps( vote_state_versioned, args->commission_bps );
       break;
     }
     case fd_commission_kind_enum_block_revenue: {
-      fd_vsv_set_block_revenue_commission_bps( vote_state_versioned, args->commission_bps, current_epoch );
+      fd_vsv_set_block_revenue_commission_bps( vote_state_versioned, args->commission_bps );
       break;
     }
     default: {
@@ -505,35 +497,30 @@ update_commission_collector( fd_exec_instr_ctx_t *         ctx,
 /* SIMD-0674 UpdateLocation: sets the location of a V5 vote account,
    converting a V4 account to V5. */
 
-/*  */
 static int
 update_location( fd_exec_instr_ctx_t *           ctx,
                  fd_borrowed_account_t *         vote_account,
-                 int                             target_version,
                  fd_validator_location_t const * location,
                  fd_pubkey_t const *             signers[static FD_INSTR_SIGNERS_MAX],
-                 ulong                           signers_cnt,
-                 fd_sol_sysvar_clock_t const *   clock ) {
+                 ulong                           signers_cnt ) {
   fd_vote_state_versioned_t * versioned = &ctx->runtime->vote_program.update_location.vote_state;
 
-  int rc = get_vote_state_handler_checked( vote_account, target_version, 0, versioned );
-  if( FD_UNLIKELY( rc ) ) return rc;
+  int rc = fd_vsv_deserialize( vote_account->acc, versioned );
+  if( FD_UNLIKELY( rc ) ) return FD_EXECUTOR_INSTR_ERR_INVALID_ACC_DATA;
 
-  /* The current epoch's authorized voter must sign */
-  fd_pubkey_t * authorized_voter = NULL;
-  rc = fd_authorized_voters_get_and_update_authorized_voter( versioned, clock->epoch, &authorized_voter );
-  if( FD_UNLIKELY( rc ) ) return rc;
+  int is_v4 = versioned->kind==fd_vote_state_versioned_enum_v4 && fd_borrowed_account_get_data_len( vote_account )==FD_VOTE_STATE_V4_SZ;
+  int is_v5 = versioned->kind==fd_vote_state_versioned_enum_v5;
+  if( FD_UNLIKELY( !is_v4 && !is_v5 ) ) return FD_EXECUTOR_INSTR_ERR_INVALID_ACC_DATA;
 
-  rc = fd_vote_verify_authorized_signer( authorized_voter, signers, signers_cnt );
+  rc = fd_vote_verify_authorized_signer( fd_vsv_get_authorized_withdrawer( versioned ), signers, signers_cnt );
   if( FD_UNLIKELY( rc ) ) return rc;
 
   /* The validator location must be within the allowed bounds */
   if( FD_UNLIKELY( !fd_validator_location_is_valid( location ) ) ) return FD_EXECUTOR_INSTR_ERR_INVALID_ARG;
 
   /* Convert the vote state account to a V5 vote account if it isn't already */
-  if( versioned->kind!=fd_vote_state_versioned_enum_v5 ) {
-    if( FD_UNLIKELY( fd_borrowed_account_get_data_len( vote_account )!=FD_VOTE_STATE_V4_SZ ) ) return FD_EXECUTOR_INSTR_ERR_INVALID_ACC_DATA;
-    rc = fd_vsv_try_convert_to_v5( versioned, clock->epoch );
+  if( is_v4 ) {
+    rc = fd_vsv_try_convert_to_v5( versioned );
     if( FD_UNLIKELY( rc ) ) return rc;
     rc = fd_borrowed_account_set_data_length( vote_account, FD_VOTE_STATE_V5_SZ );
     if( FD_UNLIKELY( rc ) ) return rc;
@@ -1313,13 +1300,12 @@ fd_vote_program_execute( fd_exec_instr_ctx_t * ctx ) {
       return FD_EXECUTOR_INSTR_ERR_INVALID_INSTR_DATA;
     }
 
-    fd_sol_sysvar_clock_t clock_;
-    fd_sol_sysvar_clock_t const * clock = fd_sysvar_cache_clock_read( ctx->sysvar_cache, &clock_ );
-    if( FD_UNLIKELY( !clock ) ) {
-      return FD_EXECUTOR_INSTR_ERR_UNSUPPORTED_SYSVAR;
+    if( FD_UNLIKELY( ctx->instr->acct_cnt<2 ) ) {
+      rc = FD_EXECUTOR_INSTR_ERR_MISSING_ACC;
+      break;
     }
 
-    rc = update_location( ctx, &me, target_version, &instruction->update_location, signers, signers_cnt, clock );
+    rc = update_location( ctx, &me, &instruction->update_location, signers, signers_cnt );
     break;
   }
 
