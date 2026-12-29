@@ -205,6 +205,10 @@ setup_iavf_tile( fd_topo_t *             topo,
     fd_memcpy( tile->iavf.members, first_tile->iavf.members, sizeof(tile->iavf.members) );
   } else if( FD_UNLIKELY( -1==fd_iavf_member_interfaces( net_cfg->interface, tile->iavf.members, &tile->iavf.member_cnt ) ) ) {
     FD_LOG_ERR(( "IAVF member discovery failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+  } else if( 0!=strcmp( net_cfg->interface, tile->iavf.members[0] ) ) {
+    FD_STATIC_ASSERT( FD_IAVF_MEMBER_MAX==FD_TOPO_BOND_MEMBER_MAX, member_cnt );
+    fd_memcpy( netlink_tile->netlink.bond_members, tile->iavf.members, sizeof(tile->iavf.members) );
+    netlink_tile->netlink.bond_member_cnt = tile->iavf.member_cnt;
   }
 
   tile->iavf.net.bind_address = net_cfg->bind_address_parsed;

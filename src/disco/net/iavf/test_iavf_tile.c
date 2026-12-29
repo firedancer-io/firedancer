@@ -320,6 +320,7 @@ test_vfs_init( void ) {
   test_tile.net.router.if_virt    = 4U;
   test_tile.net.tile_cnt          = 1UL;
   test_tile.vf_cnt                = 2UL;
+  test_tile.tx_eligible_vfs       = 3U;
   test_netdevs[0]                 = (fd_netdev_t) {
     .if_idx=4U, .dev_type=ARPHRD_ETHER, .oper_status=FD_OPER_STATUS_UP, .mtu=1500U, .mac_addr={ 2,3,4,5,6,7 }
   };
@@ -348,6 +349,16 @@ test_vf_selection( void ) {
   FD_TEST( 0==fd_iavf_tile_select_tx_vf( &test_tile, 0UL ) );
   test_tile.vfs[0].vf_info.link_usable = 0;
   FD_TEST( fd_iavf_tile_select_tx_vf( &test_tile, 0UL )==ULONG_MAX );
+
+  test_vfs_init();
+  test_tile.vf_cnt = FD_IAVF_MEMBER_MAX;
+  test_tile.vfs[15].vf_info.link_usable = 1;
+  fd_iavf_tile_set_tx_mask( &test_tile, 0x8003U );
+  test_tile.vfs[1].tx_queue.prod = test_tile.vfs[15].tx_queue.prod = 3UL;
+  fd_iavf_tile_set_tx_mask( &test_tile, 0x8002U );
+  FD_TEST( test_tile.vfs[1].tx_queue.prod==3UL && test_tile.vfs[15].tx_queue.prod==3UL );
+  FD_TEST( fd_iavf_tile_select_tx_vf( &test_tile, 0UL )==1UL );
+  FD_TEST( fd_iavf_tile_select_tx_vf( &test_tile, 1UL )==15UL );
 }
 
 static void
@@ -493,6 +504,55 @@ static fd_net_sock_ops_t const mock_sock_ops = {
   .socket = mock_socket,
   .sendto = mock_sendto
 };
+
+static void
+test_bond_tx_fallback( void ) {
+  static uchar frames[ 4 ][ FD_NET_MTU ] __attribute__((aligned(FD_CHUNK_ALIGN)));
+  fd_iavf_tx_desc_t desc[4] = {0};
+  ulong  endpoints[4] = {0};
+  uint   chunks[4];
+  ushort sizes[4];
+  uint   tail = 2U;
+  test_vfs_init();
+  memset( &mock_sock, 0, sizeof(mock_sock) );
+  FD_TEST( fd_net_sock_init_ops( &test_tile.net.sock, &mock_sock_ops ) );
+  test_tile.net.pkt_buf_wksp_base = frames;
+  fd_iavf_tile_vf_t * vf = &test_tile.vfs[0];
+  vf->tx_desc_buf_chunk = chunks;
+  vf->tx_desc_frame_sz  = sizes;
+  vf->tx_queue = (fd_iavf_queue_t) {
+    .ring=desc, .comp_ring=endpoints, .depth=4U, .tail=&tail, .prod=2UL, .posted=2UL, .cons=2UL
+  };
+  fd_iavf_queue_t * queue = &vf->tx_queue;
+  for( ulong i=0UL; i<4UL; i++ ) chunks[i] = (uint)fd_laddr_to_chunk( frames, frames[i] );
+
+  /* Descriptor 2 belongs to the NIC.  Descriptors 3 and 0 are pending. */
+  fd_iavf_hw_tx_enqueue( vf, 60UL );
+  fd_iavf_hw_tx_flush( queue );
+  fd_iavf_hw_tx_enqueue( vf, 61UL );
+  fd_iavf_hw_tx_enqueue( vf, 62UL );
+  fd_iavf_tile_set_tx_mask( &test_tile, 2U );
+  FD_TEST( mock_sock.sendto_cnt==2UL && mock_sock.buf==frames[0]+sizeof(fd_eth_hdr_t) );
+  FD_TEST( mock_sock.len==62UL-sizeof(fd_eth_hdr_t) );
+  FD_TEST( test_tile.net.metrics.tx_bytes_total==123UL );
+  FD_TEST( queue->prod==3UL && queue->posted==3UL && queue->cons==2UL && tail==3U );
+
+  fd_iavf_tile_set_tx_mask( &test_tile, 3U );
+  fd_iavf_hw_tx_flush( queue );
+  FD_TEST( tail==3U && queue->comp_prod==1UL );
+  fd_iavf_hw_tx_enqueue( vf, 70UL );
+  fd_iavf_hw_tx_flush( queue );
+  FD_TEST( tail==0U && queue->posted==4UL && endpoints[1]==4UL && sizes[3]==70U );
+
+  mock_sock.short_write = 1;
+  fd_iavf_hw_tx_enqueue( vf, 71UL );
+  fd_iavf_tile_set_tx_mask( &test_tile, 0U );
+  fd_iavf_tile_set_tx_mask( &test_tile, 3U );
+  fd_iavf_hw_tx_flush( queue );
+  FD_TEST( mock_sock.sendto_cnt==3UL && test_tile.net.metrics.tx_slow_path_submit_cnt==2UL );
+  FD_TEST( test_tile.net.metrics.tx_drop_cnt[ FD_METRICS_ENUM_PKT_TX_DROP_REASON_V_SOCKET_SEND_FAILURE_IDX ]==1UL );
+  FD_TEST( queue->prod==4UL && queue->posted==4UL && tail==0U && queue->comp_prod==2UL );
+}
 
 #define FB_PKT_MEM_SZ  (64UL*FD_NET_MTU)
 #define FB_IN_CHUNK    (1UL)
@@ -691,6 +751,7 @@ test_tx_sock_fallback( void ) {
      and all usable TX descriptors posted. */
   {
     test_tile.vf_cnt = 2UL;
+    test_tile.tx_eligible_vfs = 0U;
     test_tile.vfs[0].vf_info.link_usable = 0;
     test_tile.vfs[1].vf_info.link_usable = 0;
     vf->tx_queue.prod = vf->tx_queue.cons+vf->tx_queue.depth-1UL;
@@ -700,7 +761,11 @@ test_tx_sock_fallback( void ) {
     FD_TEST( entry );
     fd_neigh4_entry_t neighbor = { .ip4_addr=neigh1_ip4_addr, .state=FD_NEIGH4_STATE_ACTIVE, .mac_addr={ 2,7,6,5,4,3 } };
     fd_neigh4_entry_atomic_st( entry, &neighbor );
-    /* The route and neighbor resolve with both links down. */
+    /* The route and neighbor resolve in both cases. */
+    test_tile.tx_eligible_vfs = 3U;
+    send_fallback_pkt( neigh1_ip4_addr, site_ip4_addr, 0 );
+    test_tile.tx_eligible_vfs = 0U;
+    test_tile.vfs[0].vf_info.link_usable = test_tile.vfs[1].vf_info.link_usable = 1;
     send_fallback_pkt( neigh1_ip4_addr, site_ip4_addr, 0 );
     FD_TEST( !test_tile.metrics.tx_no_buffer_cnt );
   }
@@ -817,8 +882,8 @@ test_tx_sock_fallback( void ) {
            test_tile.net.metrics.tx_route_result_cnt[ FD_METRICS_ENUM_PKT_TX_ROUTE_RESULT_V_SLOW_PATH_IDX ] );
   FD_TEST( fd_metrics_tl[ FD_METRICS_COUNTER_IAVF_PKT_TX_ROUTED_FAST_PATH_OFF ]==
            test_tile.net.metrics.tx_route_result_cnt[ FD_METRICS_ENUM_PKT_TX_ROUTE_RESULT_V_FAST_PATH_IDX ] );
-  FD_TEST( test_tile.net.metrics.tx_slow_path_submit_cnt==9UL );
-  FD_TEST( fd_metrics_tl[ FD_METRICS_COUNTER_IAVF_PKT_TX_SLOW_PATH_ROUTED_NO_USABLE_TX_MEMBER_OFF ]==1UL );
+  FD_TEST( test_tile.net.metrics.tx_slow_path_submit_cnt==10UL );
+  FD_TEST( fd_metrics_tl[ FD_METRICS_COUNTER_IAVF_PKT_TX_SLOW_PATH_ROUTED_NO_USABLE_TX_MEMBER_OFF ]==2UL );
   FD_TEST( fd_metrics_tl[ FD_METRICS_COUNTER_IAVF_PKT_TX_DROPPED_SOCKET_SEND_FAILURE_OFF ]==
            test_tile.net.metrics.tx_drop_cnt[ FD_METRICS_ENUM_PKT_TX_DROP_REASON_V_SOCKET_SEND_FAILURE_IDX ] );
 
@@ -1482,6 +1547,7 @@ main( int argc, char ** argv ) {
   test_rx_ring();
   test_vf_selection();
   test_bond_route();
+  test_bond_tx_fallback();
   test_tx_sock_fallback();
   test_inactive_rx();
   test_rx_non_fd_packets();
