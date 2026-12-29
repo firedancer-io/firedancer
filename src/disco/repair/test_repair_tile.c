@@ -84,8 +84,8 @@ test_missing_fec_overrun( fd_wksp_t * wksp ) {
   ulong       chunk   = ctx->in[ in ].chunk0;
   for( ulong i=0UL; i<pub_cnt; i++ ) {
     fd_replay_missing_fec_t * msg = fd_chunk_to_laddr( wksp, chunk );
-    msg->root_slot = 100UL+i;
-    memset( msg->root_block_id.uc, (int)( 1UL+i ), sizeof(fd_hash_t) );
+    msg->root.slot = 100UL+i;
+    memset( msg->root.hash.uc, (int)( 1UL+i ), sizeof(fd_block_hash_t) );
     fd_mcache_publish( mcache, depth, i, REPLAY_SIG_MISSING_FEC, chunk, sizeof(fd_replay_missing_fec_t), 0UL, 0UL, 0UL );
     chunk = fd_dcache_compact_next( chunk, sizeof(fd_replay_missing_fec_t), ctx->in[ in ].chunk0, ctx->in[ in ].wmark );
   }
@@ -115,9 +115,9 @@ test_missing_fec_overrun( fd_wksp_t * wksp ) {
 
   FD_TEST( first_seq==depth && read_cnt==pub_cnt-depth && seq==pub_cnt );
   FD_TEST( ctx->metrics->replay_missing_fec==pub_cnt-depth );
-  FD_TEST( repair->reconsume && repair->reconsume_root_slot==100UL+pub_cnt-1UL );
-  uchar newest[ sizeof(fd_mr32_t) ]; memset( newest, (int)pub_cnt, sizeof(newest) );
-  FD_TEST( !memcmp( repair->reconsume_root.uc, newest, sizeof(fd_mr32_t) ) );
+  FD_TEST( repair->reconsume && repair->reconsume_root.slot==100UL+pub_cnt-1UL );
+  uchar newest[ sizeof(fd_block_hash_t) ]; memset( newest, (int)pub_cnt, sizeof(newest) );
+  FD_TEST( !memcmp( repair->reconsume_root.hash.uc, newest, sizeof(newest) ) );
 
   fd_wksp_free_laddr( fd_dcache_delete( fd_dcache_leave( dcache ) ) );
   fd_wksp_free_laddr( fd_mcache_delete( fd_mcache_leave( mcache ) ) );

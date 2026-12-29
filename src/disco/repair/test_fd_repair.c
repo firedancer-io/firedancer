@@ -947,8 +947,7 @@ test_fec_reconsume_notified_root( void ) {
   FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) );
 
   repair->reconsume           = 1; /* MISSING_FEC under slot 2 */
-  repair->reconsume_root_slot = 2UL;
-  repair->reconsume_root      = d2;
+  repair->reconsume_root      = fd_block_id( 2UL, d2.uc );
 
   shred0  ( repair, 4UL, 3UL, &d3, &m40 );
   complete( repair, 4UL, 3UL, 0U, 1, &m40 );
@@ -974,8 +973,7 @@ test_fec_reconsume_notified_root( void ) {
   FD_TEST( fd_repair_deque_empty( repair->reasm_deque ) && !repair->reconsume );
 
   repair->reconsume           = 1; /* an older notified root than repair's: anything rooted qualifies */
-  repair->reconsume_root_slot = 1UL;
-  repair->reconsume_root      = d1;
+  repair->reconsume_root      = fd_block_id( 1UL, d1.uc );
   shred0  ( repair, 7UL, 6UL, &d6, &m70 );
   complete( repair, 7UL, 6UL, 0U, 1, &m70 );
   fd_repair_blk_t * e7 = fd_repair_blk_map_ele_query( repair->blk_map, &seven, NULL, repair->blk_pool );

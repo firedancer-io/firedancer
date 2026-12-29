@@ -723,9 +723,8 @@ handle_replay( fd_repair_tile_t * ctx,
   case REPLAY_SIG_MISSING_FEC: {
     fd_replay_missing_fec_t const * missing = (fd_replay_missing_fec_t const *)fd_type_pun_const( chunk );
     ctx->metrics->replay_missing_fec++;
-    ctx->repair->reconsume           = 1;
-    ctx->repair->reconsume_root_slot = missing->root_slot;
-    memcpy( ctx->repair->reconsume_root.uc, missing->root_block_id.uc, sizeof(fd_mr32_t) );
+    ctx->repair->reconsume      = 1;
+    ctx->repair->reconsume_root = missing->root;
     break;
   }
   default: FD_LOG_ERR(( "unhandled replay sig %lu", sig ));

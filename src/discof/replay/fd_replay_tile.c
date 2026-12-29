@@ -3618,8 +3618,7 @@ try_notify_consensus_root( fd_replay_tile_t *  ctx,
      this root just abandoned, so ask again under it. */
   if( FD_UNLIKELY( ctx->drain_rotor_fecs ) ) {
     fd_replay_missing_fec_t * msg = fd_chunk_to_laddr( ctx->replay_out->mem, ctx->replay_out->chunk );
-    msg->root_slot     = ctx->notified_root_slot;
-    msg->root_block_id = ctx->notified_root;
+    msg->root = fd_block_id( ctx->notified_root_slot, ctx->notified_root.uc );
     publish_replay_out( ctx, stem, REPLAY_SIG_MISSING_FEC, sizeof(fd_replay_missing_fec_t) );
   }
   return 1;
@@ -4830,8 +4829,7 @@ returnable_frag( fd_replay_tile_t *  ctx,
           /* enter drain state */
           ctx->drain_rotor_fecs = 1;
           fd_replay_missing_fec_t * msg = fd_chunk_to_laddr( ctx->replay_out->mem, ctx->replay_out->chunk );
-          msg->root_slot     = ctx->notified_root_slot;
-          msg->root_block_id = ctx->notified_root;
+          msg->root = fd_block_id( ctx->notified_root_slot, ctx->notified_root.uc );
           publish_replay_out( ctx, stem, REPLAY_SIG_MISSING_FEC, sizeof(fd_replay_missing_fec_t) );
           return 0;
         }

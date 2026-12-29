@@ -3706,7 +3706,7 @@ check_missing_fec( fd_replay_tile_t * ctx,
   fd_frag_meta_t const * m       = test_stem_mcaches[ out_idx ] + fd_mcache_line_idx( seq, test_stem_depths[ out_idx ] );
   FD_TEST( m->sig==REPLAY_SIG_MISSING_FEC && m->sz==sizeof(fd_replay_missing_fec_t) );
   fd_replay_missing_fec_t const * msg = fd_chunk_to_laddr_const( ctx->replay_out->mem, m->chunk );
-  FD_TEST( msg->root_slot==root_slot && fd_hash_eq( &msg->root_block_id, root ) );
+  FD_TEST( msg->root.slot==root_slot && !memcmp( msg->root.hash.uc, root->uc, sizeof(fd_hash_t) ) );
 }
 
 /* Exercises the drain_rotor_fecs gate in the REPAIR_SIG_FEC

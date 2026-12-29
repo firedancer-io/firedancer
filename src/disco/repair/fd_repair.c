@@ -147,10 +147,10 @@ consume( fd_repair_t *     self,
        off a pruned blk, or replay abandoned it at a root repair has not
        seen) the reconsume waits for the next push. */
 
-    int                     under = self->root_blk && self->root_blk->slot>=self->reconsume_root_slot; /* repair is at or past replay's root */
+    int                     under = self->root_blk && self->root_blk->slot>=self->reconsume_root.slot; /* repair is at or past replay's root */
     fd_repair_blk_t const * top   = blk;
     for( ; top && top!=self->root_blk; top = fd_repair_blk_pool_ele_const( self->blk_pool, top->parent ) ) {
-      under |= top->slot==self->reconsume_root_slot && !memcmp( &top->dmr, &self->reconsume_root, sizeof(fd_mr32_t) );
+      under |= top->slot==self->reconsume_root.slot && !memcmp( &top->dmr, &self->reconsume_root.hash, sizeof(fd_mr32_t) );
     }
     if( FD_LIKELY( top && under ) ) {
       self->reconsume = 0;
@@ -600,8 +600,7 @@ fd_repair_fini( fd_repair_t * self ) {
   self->root_blk     = NULL;
   self->catchup_slot = 0UL;
   self->reconsume    = 0;
-  self->reconsume_root_slot = 0UL;
-  memset( &self->reconsume_root, 0, sizeof(fd_mr32_t) );
+  memset( &self->reconsume_root, 0, sizeof(fd_block_id_t) );
 }
 
 void

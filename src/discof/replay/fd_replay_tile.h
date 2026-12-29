@@ -359,16 +359,15 @@ typedef fd_became_leader_t fd_replay_update_parent_bank_t;
    could not be replayed because its ancestry is missing (an evicted
    bank), so repair redelivers the next chain that makes progress from
    its root.  It does not name the lost block: an attacker forking wide
-   must not be able to choose what gets rebuilt.  root_{slot,block_id}
-   is the root replay last notified: sched abandoned every fork that
+   must not be able to choose what gets rebuilt.  root is the root
+   replay last notified: sched abandoned every fork that
    does not descend from it, and its bank is held, so a chain under it
    is one replay can rebuild.  Repair may not have read the matching
    REPLAY_SIG_ROOT_ADVANCED yet.  Replay sends it again each time it
    notifies a new root while draining. */
 
 struct fd_replay_missing_fec {
-  ulong     root_slot;
-  fd_hash_t root_block_id;
+  fd_block_id_t root;
 };
 typedef struct fd_replay_missing_fec fd_replay_missing_fec_t;
 
