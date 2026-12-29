@@ -270,6 +270,14 @@ main( int     argc,
     }
   }
 
+  FD_LOG_INFO(( "Test fd_tpu_reasm_publish_fast and ULONG_MAX smap_remove guard" ));
+  for( ulong j=0UL; j<burst+8UL; j++ ) {
+    FD_TEST( fd_tpu_reasm_publish_fast( reasm, transaction4, transaction4_sz, mcache, base, seq, (long)j, 0U, FD_TXN_M_TPU_SOURCE_QUIC )
+             == FD_TPU_REASM_SUCCESS );
+    seq = fd_seq_inc( seq, 1UL );
+    verify_state( reasm, mcache );
+  }
+
   /* Clean up */
 
   fd_tpu_reasm_delete( fd_tpu_reasm_leave( reasm  ) );

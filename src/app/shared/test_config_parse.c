@@ -57,6 +57,23 @@ extern uchar const firedancer_default_config[];
 extern ulong const firedancer_default_config_sz;
 
 static int
+uint_config_is_valid( config_t * config,
+                      uint *     field,
+                      uint       value ) {
+  int pid = fork();
+  FD_TEST( pid>=0 );
+  if( FD_UNLIKELY( !pid ) ) {
+    *field = value;
+    fd_config_validate( config );
+    _exit( 0 );
+  }
+
+  int status = 0;
+  FD_TEST( waitpid( pid, &status, 0 )==pid );
+  return WIFEXITED( status ) && !WEXITSTATUS( status );
+}
+
+static int
 ulong_config_is_valid( config_t * config,
                        ulong *    field,
                        ulong      value ) {
@@ -265,6 +282,28 @@ main( int     argc,
   FD_TEST(  ulong_config_is_valid( config, &config->tiles.pack.max_block_size_kib,   0UL ) );
   FD_TEST( !ulong_config_is_valid( config, &config->tiles.pack.max_block_size_kib, 300UL ) );
   FD_TEST(  ulong_config_is_valid( config, &config->tiles.pack.max_block_size_kib, 301UL ) );
+
+  FD_TEST( !uint_config_is_valid( config, &config->tiles.quic.max_concurrent_connections, 0U            ) );
+  FD_TEST(  uint_config_is_valid( config, &config->tiles.quic.max_concurrent_connections, 1U            ) );
+  FD_TEST(  uint_config_is_valid( config, &config->tiles.quic.max_concurrent_connections, 1U<<20        ) );
+  FD_TEST( !uint_config_is_valid( config, &config->tiles.quic.max_concurrent_connections, (1U<<20) + 1U ) );
+
+  FD_TEST( !uint_config_is_valid( config, &config->tiles.quic.ack_delay_millis, 0U     ) );
+  FD_TEST(  uint_config_is_valid( config, &config->tiles.quic.ack_delay_millis, 1U     ) );
+  FD_TEST(  uint_config_is_valid( config, &config->tiles.quic.ack_delay_millis, 16383U ) );
+  FD_TEST( !uint_config_is_valid( config, &config->tiles.quic.ack_delay_millis, 16384U ) );
+  FD_TEST( 0==strcmp( config->tiles.quic.ssl_key_log_file, "" ) );
+
+  {
+    static char const cfg_str_keylog[] =
+      "[tiles.quic]\n"
+      "  ssl_key_log_file = \"/tmp/quic.keylog\"\n";
+    uchar * kl_pod = fd_pod_join( fd_pod_new( pod_mem, sizeof(pod_mem) ) );
+    FD_TEST( fd_toml_parse( cfg_str_keylog, sizeof(cfg_str_keylog)-1UL, kl_pod, scratch, sizeof(scratch), NULL )==FD_TOML_SUCCESS );
+    FD_TEST( fd_config_extract_pod( kl_pod, config )==config );
+    FD_TEST( 0==strcmp( config->tiles.quic.ssl_key_log_file, "/tmp/quic.keylog" ) );
+    config->tiles.quic.ssl_key_log_file[ 0 ] = '\0';
+  }
 
   strcpy( config->net.provider, "auto" );
   fd_config_validate( config );

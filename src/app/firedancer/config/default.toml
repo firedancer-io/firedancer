@@ -1605,12 +1605,8 @@ telemetry = true
         # evicted.
         max_entries = 524_288
 
-    # QUIC tiles are responsible for serving network traffic, including
-    # parsing and responding to packets and managing connection timeouts
-    # and state machines.  These tiles implement the QUIC protocol,
-    # along with receiving regular (non-QUIC) UDP transactions, and
-    # forward well-formed (but not necessarily valid) ones to verify
-    # tiles.
+    # "quic" tiles run TPU servers that accept transactions for block
+    # packing from arbitrary users on the network.
     [tiles.quic]
         # Which port to listen on for incoming, regular UDP transactions
         # that are not over QUIC.  These could be votes, user
@@ -1624,10 +1620,10 @@ telemetry = true
         quic_transaction_listen_port = 9007
 
         # Maximum number of simultaneous QUIC connections which can be
-        # open.  New connections which would exceed this limit will not
-        # be accepted.
+        # open.  When there are no more free connection slots, the
+        # server may prune old connections and reject new ones.
         #
-        # This must be >= 2 and also a power of 2.
+        # Valid range is 1 to 1,048,576.
         max_concurrent_connections = 131072
 
         # Controls how many transactions coming in via TPU can be
@@ -1649,21 +1645,12 @@ telemetry = true
         #
         max_concurrent_handshakes = 4096
 
-        # QUIC has a concept of an idle connection, one where neither
-        # the client nor the server has sent any packet to the other for
-        # a period of time.  Once this timeout is reached the connection
-        # will be terminated.
-        #
-        # An idle connection will be terminated if it remains idle
-        # longer than this threshold.
-        idle_timeout_millis = 10000
-
         # Max delay for outgoing ACKs.
         ack_delay_millis = 10
 
-        # QUIC retry is a feature to combat new connection request
-        # spamming.  See rfc9000 8.1.2 for more details.  This flag
-        # determines whether the feature is enabled in the validator.
+        # QUIC Retries help the server defend against connection spam
+        # through a mechanism similar to TCP SYN cookies.  Essentially,
+        # this is a speedbump for connection creation.
         retry = true
 
         # Log TLS encryption keys to decrypt QUIC traffic to this file

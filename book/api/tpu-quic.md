@@ -32,9 +32,6 @@ connection using the TLS parameters [below](#tls).
 
 The Firedancer TPU-QUIC server does not support 0-RTT.
 
-By default, servers require a stateless retry to help with path
-authentication (mitigates source IP spoofing).
-
 ## TLS
 
 Firedancer TPU-QUIC servers support the following TLS parameters.
@@ -46,6 +43,7 @@ Firedancer TPU-QUIC servers support the following TLS parameters.
 - Signature schemes
   - `ed25519` (0x0807)
 - Key exchange groups
+  - `X25519MLKEM768` (0x11EC, preferred)
   - `x25519` (29)
 
 ### TLS certificate

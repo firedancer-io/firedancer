@@ -731,10 +731,16 @@ fd_config_validate( fd_config_t const * config ) {
   CFG_HAS_NON_ZERO( tiles.netlink.max_peer_routes      );
   CFG_HAS_NON_ZERO( tiles.netlink.max_neighbors        );
 
-  CFG_HAS_NON_ZERO( tiles.quic.max_concurrent_connections );
+  if( FD_UNLIKELY( !config->tiles.quic.max_concurrent_connections ||
+                   config->tiles.quic.max_concurrent_connections > (1U<<20) ) ) {
+    FD_LOG_ERR(( "`tiles.quic.max_concurrent_connections` must be in range [1, 1048576]" ));
+  }
   CFG_HAS_NON_ZERO( tiles.quic.txn_reassembly_count );
   CFG_HAS_NON_ZERO( tiles.quic.max_concurrent_handshakes );
-  CFG_HAS_NON_ZERO( tiles.quic.idle_timeout_millis );
+  if( FD_UNLIKELY( !config->tiles.quic.ack_delay_millis ||
+                   config->tiles.quic.ack_delay_millis > 16383U ) ) {
+    FD_LOG_ERR(( "`tiles.quic.ack_delay_millis` must be in range [1, 16383]" ));
+  }
 
   CFG_HAS_NON_ZERO( tiles.verify.signature_cache_size );
   CFG_HAS_NON_ZERO( tiles.verify.receive_buffer_size );
