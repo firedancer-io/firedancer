@@ -35,7 +35,7 @@
 
 static const uint sock_filter_policy_fd_replay_tile_instr_cnt = 79;
 
-static void populate_sock_filter_policy_fd_replay_tile( ulong out_cnt, struct sock_filter out[ static 79 ], uint logfile_fd, uint accounts_fd, uint store_fd, uint stake_spill_fd, uint epoch_credits_fd, uint cost_tracker_fd, uint vote_stakes_fd, uint txncache_fd ) {
+static void populate_sock_filter_policy_fd_replay_tile( ulong out_cnt, struct sock_filter out[ static 79 ], uint logfile_fd, uint accounts_fd, uint store_fd, uint stake_spill_fd, uint epoch_credits_fd, uint cost_tracker_fd, uint vote_stakes_fd, uint txncache_fd, uint accounts_direct_fd ) {
   FD_TEST( out_cnt >= 79 );
   struct sock_filter filter[79] = {
     /* validate architecture */
@@ -92,7 +92,7 @@ static void populate_sock_filter_policy_fd_replay_tile( ulong out_cnt, struct so
 //  check_pwritev2:
     /* arg 0 low 32 bits */
     BPF_STMT( BPF_LD | BPF_W | BPF_ABS, FD_SECCOMP_ARG_LO_OFFSET(0)),
-    BPF_JUMP( BPF_JMP | BPF_JEQ | BPF_K, ((uint)(accounts_fd)), /* pwritev2_ALLOW */ 1, /* pwritev2_KILL */ 0 ),
+    BPF_JUMP( BPF_JMP | BPF_JEQ | BPF_K, ((uint)(accounts_direct_fd)), /* pwritev2_ALLOW */ 1, /* pwritev2_KILL */ 0 ),
 //  pwritev2_KILL:
     BPF_STMT( BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS ),
 //  pwritev2_ALLOW:

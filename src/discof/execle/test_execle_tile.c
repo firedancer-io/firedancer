@@ -138,8 +138,10 @@ test_env_create( void ) {
 
   /* Share mini's accounts DB with the tile.  The tile re-joins the same
      accdb shmem (a second writer joiner) and opens it via the well-known
-     FD_ACCDB_FD_RW fd, so we dup mini's backing memfd onto it. */
-  FD_TEST( dup2( env->mini->accdb_fd, FD_ACCDB_FD_RW )==FD_ACCDB_FD_RW );
+     FD_ACCDB_FD_RW / FD_ACCDB_FD_DIRECT fds, so we dup mini's backing
+     memfd onto both. */
+  FD_TEST( dup2( env->mini->accdb_fd, FD_ACCDB_FD_RW     )==FD_ACCDB_FD_RW     );
+  FD_TEST( dup2( env->mini->accdb_fd, FD_ACCDB_FD_DIRECT )==FD_ACCDB_FD_DIRECT );
 
   fd_topo_obj_t * accdb_obj     = test_topo_obj_laddr( topo, "accdb_shmem", "execle", env->mini->accdb_shmem_mem );
   fd_topo_obj_t * progcache_obj = test_topo_obj_laddr( topo, "progcache",   "execle", env->mini->progcache->join->shmem );
@@ -826,16 +828,17 @@ test_assert_txn_ns_dt_ordered( fd_txn_ns_dt_t const * dt ) {
 }
 
 FD_UNIT_TEST( execle_seccomp ) {
-  int   out_fds[6];
-  ulong nfds = populate_allowed_fds( NULL, NULL, 6UL, out_fds );
-  FD_TEST( nfds>=5 && nfds<=6 );
+  int   out_fds[7];
+  ulong nfds = populate_allowed_fds( NULL, NULL, 7UL, out_fds );
+  FD_TEST( nfds>=6 && nfds<=7 );
   FD_TEST( out_fds[0]==STDERR_FILENO );
-  /* logfile fd is optional; the spill fds are always last */
-  FD_TEST( out_fds[ nfds-4UL ]==FD_ACCDB_FD_RW );
+  /* logfile fd is optional; the accounts and spill fds are always last */
+  FD_TEST( out_fds[ nfds-5UL ]==FD_ACCDB_FD_RW );
+  FD_TEST( out_fds[ nfds-4UL ]==FD_ACCDB_FD_DIRECT );
   FD_TEST( out_fds[ nfds-3UL ]==FD_STAKE_DELEGATIONS_FD );
   FD_TEST( out_fds[ nfds-2UL ]==FD_VOTE_STAKES_FD );
   FD_TEST( out_fds[ nfds-1UL ]==FD_TXNCACHE_FD );
-  if( nfds==6 ) FD_TEST( out_fds[1]==fd_log_private_logfile_fd() );
+  if( nfds==7 ) FD_TEST( out_fds[1]==fd_log_private_logfile_fd() );
 
   struct sock_filter filter[ sock_filter_policy_fd_execle_tile_instr_cnt ];
   populate_allowed_seccomp( NULL, NULL, sock_filter_policy_fd_execle_tile_instr_cnt, filter );

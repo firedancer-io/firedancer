@@ -12,7 +12,7 @@
 #
 # txncache_fd: Disk backing for transaction cache pages beyond the
 #              in-memory cache.
-uint logfile_fd, uint accounts_fd, uint stake_spill_fd, uint vote_stakes_fd, uint txncache_fd
+uint logfile_fd, uint accounts_fd, uint stake_spill_fd, uint vote_stakes_fd, uint txncache_fd, uint accounts_direct_fd
 
 # logging: all log messages are written to a file and/or pipe
 #
@@ -38,7 +38,7 @@ clock_nanosleep: (eq (arg 0) CLOCK_REALTIME)
 # storage if the cache is full (to complete an eviction).
 #
 # arg 0 is the file descriptor to write to.
-pwritev2: (eq (arg 0) accounts_fd)
+pwritev2: (eq (arg 0) accounts_direct_fd)
 
 # accounts database: read from the accounts database
 #
