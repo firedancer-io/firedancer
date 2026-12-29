@@ -1,7 +1,5 @@
-use libc::{in_addr, sockaddr_in, socket, AF_INET, IPPROTO_UDP, SOCK_DGRAM};
 use std::ffi::c_char;
 use std::io::Write;
-use std::net::Ipv4Addr;
 use std::sync::Mutex;
 
 mod quiche;
@@ -16,65 +14,14 @@ pub(crate) mod bindings {
     include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 }
 
-use crate::bindings::{fd_boot, fd_wksp_new_anon, fd_wksp_t};
+use crate::bindings::fd_boot;
 
-pub(crate) unsafe fn fd_wksp_new_anonymous(
-    page_sz: u64,
-    page_cnt: u64,
-    cpu_idx: u64,
-    name: *const c_char,
-    opt_part_max: u64,
-) -> *mut fd_wksp_t {
-    let sub_page_cnt = [page_cnt];
-    let sub_cpu_idx = [cpu_idx];
-    fd_wksp_new_anon(
-        name,
-        page_sz,
-        1,
-        sub_page_cnt.as_ptr(),
-        sub_cpu_idx.as_ptr(),
-        0,
-        opt_part_max,
-    )
-}
-
-pub(crate) unsafe fn new_udp_socket() -> (i32, u16) {
-    let udp_sock_fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    assert!(udp_sock_fd > 0);
-
-    let mut listen_addr: sockaddr_in = std::mem::zeroed();
-    listen_addr.sin_family = AF_INET as u16;
-    listen_addr.sin_addr = in_addr {
-        s_addr: u32::from(Ipv4Addr::new(127, 0, 0, 1)).to_be(),
-    };
-    listen_addr.sin_port = 0;
-    assert!(
-        0 == libc::bind(
-            udp_sock_fd,
-            &listen_addr as *const sockaddr_in as *const libc::sockaddr,
-            std::mem::size_of_val(&listen_addr) as u32
-        )
-    );
-
-    let mut listen_addr_size = std::mem::size_of_val(&listen_addr) as u32;
-    assert!(
-        0 == libc::getsockname(
-            udp_sock_fd,
-            &mut listen_addr as *mut sockaddr_in as *mut libc::sockaddr,
-            &mut listen_addr_size
-        )
-    );
-    assert!(listen_addr_size == std::mem::size_of_val(&listen_addr) as u32);
-    let listen_port = u16::from_be(listen_addr.sin_port);
-    (udp_sock_fd, listen_port)
-}
-
-struct StdoutWriter {
+pub(crate) struct StdoutWriter {
     lock: Mutex<()>,
 }
 
 impl StdoutWriter {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             lock: Mutex::new(()),
         }
@@ -94,14 +41,14 @@ impl Write for StdoutWriter {
     }
 }
 
-static USAGE: &str = r"Usage: ./firedancer-quiche-quic-test <command>
+static USAGE: &str = r"Usage: ./firedancer-rust-quic-test <command>
 
 Available commands are:
 
-  quiche-fd:       Ping quiche client (BoringSSL) to fd_quic server
-  quinn-awslc-fd:  Ping quinn client (rustls aws-ls-rc) to fd_quic server
-  quinn-pq-fd:     Ping quinn client (rustls aws-ls-rc post quantum) to fd_quic server
-  quinn-ring-fd:   Ping quinn client (rustls ring) to fd_quic server";
+  quiche-fd:       Ping quiche client (BoringSSL) to fd_slow server
+  quinn-awslc-fd:  Ping quinn client (rustls aws-lc-rs) to fd_slow server
+  quinn-pq-fd:     Ping quinn client (rustls aws-lc-rs post quantum) to fd_slow server
+  quinn-ring-fd:   Ping quinn client (rustls ring) to fd_slow server";
 
 fn main() {
     env_logger::init();
@@ -123,13 +70,13 @@ fn main() {
     }
 
     match arg.as_str() {
-        "quiche-fd" => unsafe { crate::quiche::quiche_to_fdquic() },
+        "quiche-fd" => unsafe { crate::quiche::quiche_to_fdslow() },
         "quinn-awslc-fd" => unsafe {
-            crate::quinn::quinn_to_fdquic(rustls::crypto::aws_lc_rs::default_provider())
+            crate::quinn::quinn_to_fdslow(rustls::crypto::aws_lc_rs::default_provider())
         },
-        "quinn-pq-fd" => unsafe { crate::quinn::quinn_to_fdquic(rustls_post_quantum::provider()) },
+        "quinn-pq-fd" => unsafe { crate::quinn::quinn_to_fdslow(rustls_post_quantum::provider()) },
         "quinn-ring-fd" => unsafe {
-            crate::quinn::quinn_to_fdquic(rustls::crypto::ring::default_provider())
+            crate::quinn::quinn_to_fdslow(rustls::crypto::ring::default_provider())
         },
         _ => panic!("Unknown arg"),
     }
