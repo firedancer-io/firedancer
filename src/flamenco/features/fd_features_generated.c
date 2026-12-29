@@ -2359,7 +2359,7 @@ fd_feature_id_t const ids[] = {
     .id                        = {"\x07\x61\x48\x20\xdc\x33\x19\x35\xca\x5c\x63\x9e\xf8\x0a\xa2\x9f\xa9\x31\x44\xc8\x14\xc1\x96\x39\xbb\x9f\x8d\xc9\x11\x50\x00\x00"},
                                  /* VoteAccount1nitia1izeV211111111111111111111 */
     .name                      = "vote_account_initialize_v2",
-    .implemented               = 1,
+    .implemented               = 0,
     .cleaned_up                = 0 },
 
   { .index                     = offsetof(fd_features_t, raise_cpi_nesting_limit_to_8)>>3,

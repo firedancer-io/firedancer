@@ -18,8 +18,6 @@ fd_vote_state_v4_create_new_with_defaults( fd_pubkey_t const *           vote_pu
 /* https://github.com/anza-xyz/solana-sdk/blob/vote-interface%40v7.3.0/vote-interface/src/state/vote_state_v4.rs#L102 */
 void
 fd_vote_state_v4_create_new( fd_vote_init_v2_t const *     vote_init_v2,
-                             fd_pubkey_t const *           inflation_rewards_collector,
-                             fd_pubkey_t const *           block_revenue_collector,
                              fd_sol_sysvar_clock_t const * clock,
                              fd_vote_state_versioned_t *   versioned /* out */ );
 

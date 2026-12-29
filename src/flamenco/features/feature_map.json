@@ -296,7 +296,7 @@
   {"name":"alpenglow_fast_leader_handover","implemented":1,"pubkey":"FExvq8oXh3wk3n4vDzLQUFhYWzbyiyhrKSQDmNfucoBN","old":"FastLeaderHandover11111111111111111111111111"},
   {"name":"enforce_correct_proof_size","implemented":1,"pubkey":"turbzzBJLGMJJikLvgCCJu9e1hTmfxwarrbLndYAsK5","comment":"no-op for firedancer"},
   {"name":"block_revenue_sharing","implemented":1,"pubkey":"BSJU9mabq6RAZb9cYsunqts1LfZ4Fp9GDAZxFWwevumX"},
-  {"name":"vote_account_initialize_v2","implemented":1,"pubkey":"VoteAccount1nitia1izeV211111111111111111111"},
+  {"name":"vote_account_initialize_v2","implemented":0,"pubkey":"VoteAccount1nitia1izeV211111111111111111111"},
   {"name":"raise_cpi_nesting_limit_to_8","implemented":1,"pubkey":"5mT3JqdhEGvkwQWJo7ZhdDyBybq4tQ4paVuy88EQbXUG"},
   {"name":"loader_v3_set_program_data_to_elf_length","implemented":1,"pubkey":"EhisBfVtGvEA8bVCVN5VMaYEaX6iTfoUrmcDi8LY7Kxy"},
   {"name":"validator_location_registration","implemented":1,"pubkey":"J3m2merEKoHdqJCqgg3cNZvMoBV7hrv6yew5S8hBaXGc"},
