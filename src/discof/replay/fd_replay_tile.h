@@ -357,14 +357,20 @@ typedef fd_became_leader_t fd_replay_update_parent_bank_t;
 
 /* fd_replay_missing_fec (REPLAY_SIG_MISSING_FEC) tells repair a FEC
    could not be replayed because its ancestry is missing (an evicted
-   bank), so repair redelivers the next chain that makes progress from
-   its root.  It does not name the lost block: an attacker forking wide
-   must not be able to choose what gets rebuilt.  root is the root
-   replay last notified: sched abandoned every fork that
-   does not descend from it, and its bank is held, so a chain under it
-   is one replay can rebuild.  Repair may not have read the matching
-   REPLAY_SIG_ROOT_ADVANCED yet.  Replay sends it again each time it
-   notifies a new root while draining. */
+   bank). Repair should redeliver the next chain that makes progress
+   from its root.
+   This message purposefully does not name the FEC that we could not
+   replay. The idea is that repair should redeliver any chain that makes
+   forward progress -- not specific FECs that we have evicted / couldn't
+   replay.  This is to prevent an attacker from forking-wide and causing
+   us to get stuck in an evict-re-replay loop.
+   The message only names the root replay last notified: its bank is
+   held, so a chain under it is one replay can rebuild.  Repair may not
+   have read the matching REPLAY_SIG_ROOT_ADVANCED yet.  Replay sends a
+   missing_fec again each time it notifies a new root while draining.
+   This message travels on its own link between replay and repair, and
+   is unreliable.  It is fine if earlier messages are lost; the root
+   updates can be skipped and repair only needs to read at least one. */
 
 struct fd_replay_missing_fec {
   fd_block_id_t root;

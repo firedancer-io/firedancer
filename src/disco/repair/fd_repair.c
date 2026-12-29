@@ -140,10 +140,8 @@ consume( fd_repair_t *     self,
   if( FD_UNLIKELY( self->reconsume && blk->cons_fec_cnt<blk->buff_fec_cnt ) ) { /* replay evicted, need to specially redeliver from the root */
 
     /* We have to be careful to clear reconsume only when we can be sure
-       we deliver replay something replayable.
-       It's ancestry reaches the root,
-       and it descends from the root replay had notified when it asked,
-       which repair may not have advanced to yet.  Otherwise (it hangs
+       we deliver replay something replayable: current blk's ancestry
+       reaches the root replay had notified us of.  Otherwise (it hangs
        off a pruned blk, or replay abandoned it at a root repair has not
        seen) the reconsume waits for the next push. */
 
