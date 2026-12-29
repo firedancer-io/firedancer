@@ -2,6 +2,7 @@
 #include "fd_sock_tile_private.h"
 #include "../fd_net_tile.h"
 #include "../../fd_disco_base.h"
+#include "../../sleep/fd_sleep.h"
 #include "../../topo/fd_topo.h"
 #include "../../../util/net/fd_eth.h"
 #include "../../../util/net/fd_ip4.h"
@@ -12,6 +13,7 @@
 #include <netinet/in.h> /* sockaddr_in */
 #include <net/if.h> /* if_nametoindex */
 #include <linux/filter.h> /* SO_ATTACH_FILTER */
+#include <sys/epoll.h>
 #include <sys/socket.h> /* socket */
 #include "../../metrics/fd_metrics.h"
 
@@ -21,6 +23,8 @@
    FIXME make configurable in the future?
    FIXME keep in sync with fd_net_tile_topo.c */
 #define STEM_BURST (64UL)
+
+#define FD_SOCK_TX_IDLE_LIMIT (512U)
 
 FD_STATIC_ASSERT( FD_SOCK_TILE_MAX_SOCKETS==9, seccomp_rx_fd_cnt );
 
@@ -51,7 +55,8 @@ populate_allowed_seccomp( fd_topo_t const *      topo,
   populate_sock_filter_policy_fd_sock_tile( out_cnt, out, (uint)fd_log_private_logfile_fd(), (uint)ctx->tx_sock,
                                             (uint)ctx->pollfd[ 0 ].fd, (uint)ctx->pollfd[ 1 ].fd, (uint)ctx->pollfd[ 2 ].fd,
                                             (uint)ctx->pollfd[ 3 ].fd, (uint)ctx->pollfd[ 4 ].fd, (uint)ctx->pollfd[ 5 ].fd,
-                                            (uint)ctx->pollfd[ 6 ].fd, (uint)ctx->pollfd[ 7 ].fd, (uint)ctx->pollfd[ 8 ].fd );
+                                            (uint)ctx->pollfd[ 6 ].fd, (uint)ctx->pollfd[ 7 ].fd, (uint)ctx->pollfd[ 8 ].fd,
+                                            (uint)ctx->epoll_fd );
   return sock_filter_policy_fd_sock_tile_instr_cnt;
 }
 
@@ -65,7 +70,7 @@ populate_allowed_fds( fd_topo_t const *      topo,
   fd_sock_tile_t * ctx = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_sock_tile_t), sizeof(fd_sock_tile_t) );
 
   ulong sock_cnt = ctx->sock_cnt;
-  if( FD_UNLIKELY( out_fds_cnt<sock_cnt+3UL ) ) {
+  if( FD_UNLIKELY( out_fds_cnt<sock_cnt+3UL+(tile->sleep_eventfd ? 2UL : 0UL) ) ) {
     FD_LOG_ERR(( "out_fds_cnt %lu", out_fds_cnt ));
   }
 
@@ -78,6 +83,10 @@ populate_allowed_fds( fd_topo_t const *      topo,
   if( -1!=ctx->tx_sock ) out_fds[ out_cnt++ ] = ctx->tx_sock;
   for( ulong j=0UL; j<sock_cnt; j++ ) {
     out_fds[ out_cnt++ ] = ctx->pollfd[ j ].fd;
+  }
+  if( tile->sleep_eventfd ) {
+    out_fds[ out_cnt++ ] = ctx->epoll_fd;
+    out_fds[ out_cnt++ ] = FD_SLEEP_EVENTFD( tile->id );
   }
   return out_cnt;
 }
@@ -191,6 +200,7 @@ privileged_init( fd_topo_t const *      topo,
   ctx->tx_scratch1 = tx_scratch + tx_sz;
   ctx->tx_ptr      = tx_scratch;
   ctx->tx_sock = -1;
+  ctx->epoll_fd = -1;
   ctx->bind_address = tile->sock.net.bind_address;
   ctx->tick_per_ns  = fd_tempo_tick_per_ns( NULL );
   if( tile->sock.only_recv_lo ) {
@@ -230,6 +240,24 @@ privileged_init( fd_topo_t const *      topo,
   }
 
   if( tile->sock.only_recv_lo ) return;
+
+  if( tile->sleep_eventfd ) {
+    ctx->epoll_fd = epoll_create1( EPOLL_CLOEXEC );
+    if( FD_UNLIKELY( ctx->epoll_fd<0 ) ) {
+      FD_LOG_ERR(( "epoll_create1() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+    }
+    struct epoll_event doorbell_ev = { .events = EPOLLIN|EPOLLET, .data.u64 = FD_SLEEP_EPOLL_DOORBELL };
+    if( FD_UNLIKELY( -1==epoll_ctl( ctx->epoll_fd, EPOLL_CTL_ADD, FD_SLEEP_EVENTFD( tile->id ), &doorbell_ev ) ) ) {
+      FD_LOG_ERR(( "epoll_ctl(ADD,sleep_eventfd) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+    }
+    for( uint j=0U; j<ctx->sock_cnt; j++ ) {
+      int fd = ctx->pollfd[ j ].fd;
+      struct epoll_event rx_ev = { .events = EPOLLIN, .data.u64 = (ulong)fd };
+      if( FD_UNLIKELY( -1==epoll_ctl( ctx->epoll_fd, EPOLL_CTL_ADD, fd, &rx_ev ) ) ) {
+        FD_LOG_ERR(( "epoll_ctl(ADD,%d) failed (%i-%s)", fd, errno, fd_io_strerror( errno ) ));
+      }
+    }
+  }
 
   /* Create transmit socket */
 
@@ -698,7 +726,7 @@ after_credit( fd_sock_tile_t *    ctx,
     *charge_busy |= poll_rx( ctx, stem )!=0UL;
     return;
   }
-  if( ctx->tx_idle_cnt > 512 ) {
+  if( ctx->tx_idle_cnt>FD_SOCK_TX_IDLE_LIMIT ) {
     if( ctx->batch_cnt ) {
       flush_tx_batch( ctx );
     }
@@ -708,6 +736,29 @@ after_credit( fd_sock_tile_t *    ctx,
   ctx->tx_idle_cnt++;
 }
 
+static inline int
+prevent_park( fd_sock_tile_t * ctx ) {
+  if( ctx->lo_ifindex ) return 1; /* The loopback tile already waits in ppoll. */
+  if( ctx->batch_cnt ) flush_tx_batch( ctx );
+  return 0;
+}
+
+static inline int
+park_wait( fd_sock_tile_t * ctx,
+           ulong *          word,
+           long             deadline,
+           double           tick_per_ns ) {
+  /* One ready socket alongside the doorbell is enough.  poll_rx checks
+     all sockets on the next iteration. */
+  struct epoll_event evs[ 2 ];
+  int ev_cnt;
+  int cause = fd_sleep_park_wait_epoll( ctx->epoll_fd, word, evs, 2, &ev_cnt, deadline, tick_per_ns );
+  for( int i=0; i<ev_cnt; i++ ) {
+    if( evs[ i ].data.u64!=FD_SLEEP_EPOLL_DOORBELL ) ctx->tx_idle_cnt = FD_SOCK_TX_IDLE_LIMIT+1U;
+  }
+  return cause;
+}
+
 static ulong
 rlimit_file_cnt( fd_topo_t const *      topo,
                  fd_topo_tile_t const * tile ) {
@@ -715,7 +766,6 @@ rlimit_file_cnt( fd_topo_t const *      topo,
   return ctx->sock_cnt;
 }
 
-#define STEM_NEVER_PARK             1
 #define STEM_CALLBACK_CONTEXT_TYPE  fd_sock_tile_t
 #define STEM_CALLBACK_CONTEXT_ALIGN alignof(fd_sock_tile_t)
 
@@ -726,6 +776,8 @@ rlimit_file_cnt( fd_topo_t const *      topo,
 #define STEM_CALLBACK_BEFORE_FRAG         before_frag
 #define STEM_CALLBACK_DURING_FRAG         during_frag
 #define STEM_CALLBACK_AFTER_FRAG          after_frag
+#define STEM_CALLBACK_PREVENT_PARK        prevent_park
+#define STEM_CALLBACK_PARK_WAIT           park_wait
 
 #include "../../stem/fd_stem.c"
 
