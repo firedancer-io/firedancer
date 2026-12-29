@@ -28,7 +28,7 @@
 /* Structures *********************************************************/
 
 struct __attribute__((aligned(64))) fd_slow_qos_slot {
-  long   rx_ts;       /* receive timestamp (ns) */
+  long   rx_ts;       /* receive timestamp (clock chosen by caller) */
   uint   src_ip4;     /* peer IPv4 (network byte order) */
   uint   dst_ip4;     /* local IPv4 (network byte order) */
   ushort src_port;    /* peer UDP port (host byte order) */
