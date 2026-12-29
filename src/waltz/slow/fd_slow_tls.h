@@ -26,11 +26,9 @@ struct fd_slow_tls_cfg {
   fd_chacha_rng_t * rng;
   fd_tls_sign_t     signer;
   uchar             cert_public_key[ 32 ];
-  uchar const *     cert_x509;           /* optional DER; falls back to mock X.509 */
-  ulong             cert_x509_sz;
   uchar const *     alpn;                /* length-prefixed wire ALPN */
   ulong             alpn_sz;
-  uint              has_cert        : 1; /* install certificate (always set on server) */
+  uint              has_cert        : 1; /* install a mock X.509 certificate (required for servers) */
   uint              req_client_cert : 1; /* server requires mTLS client certificate */
   uint              keylog_enabled  : 1; /* retain staging secrets for keylog drain */
 };
@@ -44,15 +42,25 @@ struct fd_slow_tls {
 
 typedef struct fd_slow_tls fd_slow_tls_t;
 
+/* fd_slow_crypto_ranges_t is the set of CRYPTO stream bytes received or
+   acknowledged: [0,end) and up to FD_SLOW_CRYPTO_OOO_MAX ranges after it.
+   Ranges neither overlap nor touch. */
+
+struct fd_slow_crypto_ranges {
+  ushort end;
+  ushort lo[ FD_SLOW_CRYPTO_OOO_MAX ];
+  ushort hi[ FD_SLOW_CRYPTO_OOO_MAX ];
+  uint   cnt : 4;
+};
+
+typedef struct fd_slow_crypto_ranges fd_slow_crypto_ranges_t;
+
 /* Per-level CRYPTO stream RX reassembler */
 
 struct fd_slow_crypto_rx_buf {
-  uchar  buf[ FD_SLOW_CRYPTO_RX_MAX ];
-  ushort read_off;
-  ushort contig_end;
-  ushort ooo_lo[ FD_SLOW_CRYPTO_OOO_MAX ];
-  ushort ooo_hi[ FD_SLOW_CRYPTO_OOO_MAX ];
-  uint   ooo_cnt : 4;
+  uchar                   buf[ FD_SLOW_CRYPTO_RX_MAX ];
+  ushort                  read_off;
+  fd_slow_crypto_ranges_t rcvd;
 };
 
 typedef struct fd_slow_crypto_rx_buf fd_slow_crypto_rx_buf_t;
@@ -60,15 +68,12 @@ typedef struct fd_slow_crypto_rx_buf fd_slow_crypto_rx_buf_t;
 /* Per-level CRYPTO stream TX and retransmit buffer */
 
 struct fd_slow_crypto_tx_buf {
-  uchar  buf[ FD_SLOW_CRYPTO_TX_MAX ];
-  ushort len;
-  ushort sent_off;
-  ushort retx_lo;
-  ushort retx_hi;
-  ushort acked_end;
-  ushort ack_ooo_lo[ FD_SLOW_CRYPTO_OOO_MAX ];
-  ushort ack_ooo_hi[ FD_SLOW_CRYPTO_OOO_MAX ];
-  uint   ack_ooo_cnt : 4;
+  uchar                   buf[ FD_SLOW_CRYPTO_TX_MAX ];
+  ushort                  len;
+  ushort                  sent_off;
+  ushort                  retx_lo;
+  ushort                  retx_hi;
+  fd_slow_crypto_ranges_t acked;
 };
 
 typedef struct fd_slow_crypto_tx_buf fd_slow_crypto_tx_buf_t;
@@ -82,19 +87,16 @@ struct fd_slow_tls_hs {
   fd_slow_tp_t            self_tp;
   fd_slow_tp_t            peer_tp;
 
-  uint                    err_code;          /* FD_SLOW_ERR_* on failure */
+  uint                    err_code;          /* FD_SLOW_ERR_*, nonzero once the handshake failed */
   uint                    is_server       : 1;
-  uint                    has_peer_tp     : 1;
-  uint                    tp_err          : 1;
+  uint                    has_peer_tp     : 1; /* peer_tp waits to be applied */
   uint                    hs_complete     : 1;
-  uint                    hs_failed       : 1;
-  uint                    has_hs_secrets  : 1; /* pending HS secrets ready to install */
-  uint                    has_app_secrets : 1; /* pending 1-RTT secrets ready to install */
 
-  uchar                   hs_rx_secret [ FD_SLOW_SECRET_SZ ];
-  uchar                   hs_tx_secret [ FD_SLOW_SECRET_SZ ];
-  uchar                   app_rx_secret[ FD_SLOW_SECRET_SZ ];
-  uchar                   app_tx_secret[ FD_SLOW_SECRET_SZ ];
+  /* Traffic secrets waiting to be installed, indexed by encryption level
+     (none for Initial).  Bit i of has_secrets is set for level i. */
+  uint                    has_secrets;
+  uchar                   rx_secret[ FD_SLOW_ENC_CNT ][ FD_SLOW_SECRET_SZ ];
+  uchar                   tx_secret[ FD_SLOW_ENC_CNT ][ FD_SLOW_SECRET_SZ ];
 
   fd_slow_crypto_rx_buf_t rx[ 2 ];     /* Initial, Handshake */
   fd_slow_crypto_tx_buf_t tx[ 2 ];     /* Initial, Handshake */
@@ -124,7 +126,8 @@ fd_slow_alpn_from_cstr( uchar *      out,
 }
 
 /* fd_slow_tls_init initializes a shared TLS endpoint configuration and
-   generates its X25519 key pair.  Returns self on success, or NULL. */
+   generates its X25519 key pair.  cfg->alpn is required.  Returns self
+   on success, or NULL. */
 
 fd_slow_tls_t *
 fd_slow_tls_init( fd_slow_tls_t *           self,
@@ -159,8 +162,17 @@ fd_slow_tls_hs_init( fd_slow_tls_hs_t *    hs,
 void
 fd_slow_tls_hs_fini( fd_slow_tls_hs_t * hs );
 
+/* fd_slow_tls_hs_fail fails the handshake with err_code and zeroizes the
+   traffic secrets in hs.  Returns -1. */
+
+int
+fd_slow_tls_hs_fail( fd_slow_tls_hs_t * hs,
+                     uint               err_code );
+
 /* fd_slow_tls_hs_rx feeds an Initial or Handshake CRYPTO slice into TLS
-   and latches derived secrets and peer parameters.  Returns a status. */
+   and latches derived secrets and peer parameters.  Returns 0 on
+   success, FD_SLOW_TLS_RX_SKIP_ACK if the data was dropped, or -1 if the
+   handshake failed with hs->err_code. */
 
 int
 fd_slow_tls_hs_rx( fd_slow_tls_hs_t * hs,
@@ -173,9 +185,9 @@ fd_slow_tls_hs_rx( fd_slow_tls_hs_t * hs,
 
 struct fd_slow_post_hs {
   ulong rx_off;
-  uint  length;
-  uint  remaining;
-  uint  hdr_used : 3;
+  uint  hdr;          /* message header bytes received so far */
+  uint  hdr_used : 2; /* number of header bytes in hdr */
+  uint  remaining;    /* message body bytes still to skip */
 };
 
 typedef struct fd_slow_post_hs fd_slow_post_hs_t;
@@ -261,8 +273,8 @@ fd_slow_tls_tx_reset_for_retry( fd_slow_tls_hs_t * hs ) {
   hs->tx[ FD_SLOW_ENC_INITIAL ].sent_off    = 0U;
   hs->tx[ FD_SLOW_ENC_INITIAL ].retx_lo     = 0U;
   hs->tx[ FD_SLOW_ENC_INITIAL ].retx_hi     = 0U;
-  hs->tx[ FD_SLOW_ENC_INITIAL ].acked_end   = 0U;
-  hs->tx[ FD_SLOW_ENC_INITIAL ].ack_ooo_cnt = 0U;
+  hs->tx[ FD_SLOW_ENC_INITIAL ].acked.end   = 0U;
+  hs->tx[ FD_SLOW_ENC_INITIAL ].acked.cnt   = 0U;
 }
 
 /* fd_slow_tls_hs_peer_pubkey copies the verified peer Ed25519 public

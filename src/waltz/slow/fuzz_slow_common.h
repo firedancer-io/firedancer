@@ -34,27 +34,6 @@ LLVMFuzzerInitialize( int *    pargc,
 }
 #endif
 
-static inline ushort
-read_u16_le( uchar const * p ) {
-  ushort v;
-  fd_memcpy( &v, p, sizeof(ushort) );
-  return v;
-}
-
-static inline uint
-read_u32_le( uchar const * p ) {
-  uint v;
-  fd_memcpy( &v, p, sizeof(uint) );
-  return v;
-}
-
-static inline ulong
-read_u64_le( uchar const * p ) {
-  ulong v;
-  fd_memcpy( &v, p, sizeof(ulong) );
-  return v;
-}
-
 /* Fuzzer byte cursor *************************************************/
 
 struct fuzz_cur {
@@ -113,13 +92,25 @@ fuzz_slow_sum_inflight_bytes( fd_slow_inflight_list_t const * list,
       uint bit = (uint)fd_uint_find_lsb( live );
       live &= live - 1U;
       FD_TEST( bit < pg->used_cnt );
-      if( pg->ele[ bit ].flags & FD_SLOW_INFLIGHT_FLAG_IN_FLIGHT ) {
-        total += (ulong)pg->ele[ bit ].pkt_bytes;
-      }
+      total += (ulong)pg->ele[ bit ].pkt_bytes;
     }
     idx = pg->next;
   }
   return total;
+}
+
+/* fuzz_slow_verify_free_stack checks that a stack of cnt free slots holds
+   distinct indices in [0,max). */
+
+static inline void
+fuzz_slow_verify_free_stack( uint const * stack,
+                             uint         cnt,
+                             uint         max ) {
+  FD_TEST( cnt <= max );
+  for( uint i=0U; i<cnt; i++ ) {
+    FD_TEST( stack[ i ] < max );
+    for( uint j=0U; j<i; j++ ) FD_TEST( stack[ j ] != stack[ i ] );
+  }
 }
 
 static inline void
@@ -136,33 +127,28 @@ fuzz_slow_verify_ep_invariants( slow_test_ep_t const * ep ) {
     FD_TEST( c->conn_idx == i );
     if( c->state == FD_SLOW_CONN_STATE_INVALID ) {
       FD_TEST( c->hs_idx == FD_SLOW_IDX_NULL );
-      FD_TEST( !c->in_cid_map );
       FD_TEST( c->inflight_page_cnt == 0U );
-      FD_TEST( !c->timer_pto_armed  );
-      FD_TEST( !c->timer_ack_armed  );
-      FD_TEST( !c->timer_idle_armed );
+      FD_TEST( !c->timer_armed );
       continue;
     }
 
     active_conns++;
+    FD_TEST( fd_slow_cid_map_query( &ep->cid_map, ep->conn_pool, c->our_cid ) == c );
     FD_TEST( fd_slow_inflight_verify( &c->inflight, ep->inflight_pool, c->inflight_page_cnt ) == 0 );
     total_pages += (ulong)c->inflight_page_cnt;
 
     ulong live_bytes = fuzz_slow_sum_inflight_bytes( &c->inflight, ep->inflight_pool );
-    armed_timers += (ulong)c->timer_pto_armed + (ulong)c->timer_ack_armed + (ulong)c->timer_idle_armed;
+    armed_timers += (ulong)fd_uint_popcnt( c->timer_armed );
 
     if( c->hs_idx != FD_SLOW_IDX_NULL ) {
       FD_TEST( c->hs_idx < ep->cfg.handshake_cnt );
       fd_slow_hs_t const * hs = &ep->hs_pool[ c->hs_idx ];
-      FD_TEST( hs->active == 1U );
       FD_TEST( hs->conn_idx == i );
 
       for( uint lvl=0U; lvl<2U; lvl++ ) {
         FD_TEST( fd_slow_inflight_verify( &hs->inflight[ lvl ], ep->inflight_pool, hs->inflight_page_cnt[ lvl ] ) == 0 );
         total_pages += (ulong)hs->inflight_page_cnt[ lvl ];
-        ulong lb = fuzz_slow_sum_inflight_bytes( &hs->inflight[ lvl ], ep->inflight_pool );
-        FD_TEST( lb == hs->inflight_bytes[ lvl ] );
-        live_bytes += lb;
+        live_bytes += fuzz_slow_sum_inflight_bytes( &hs->inflight[ lvl ], ep->inflight_pool );
       }
 
       if( ep->cfg.is_server ) {
@@ -186,21 +172,18 @@ fuzz_slow_verify_ep_invariants( slow_test_ep_t const * ep ) {
   FD_TEST( (ulong)active_conns == ep->metrics.conn_active_cnt );
   FD_TEST( active_conns + ep->conn_free_cnt == ep->cfg.conn_cnt );
 
-  uint fcnt = 0U;
-  uint fidx = ep->conn_free_head;
-  while( fidx != FD_SLOW_IDX_NULL ) {
-    FD_TEST( fidx < ep->cfg.conn_cnt );
-    FD_TEST( ep->conn_pool[ fidx ].state == FD_SLOW_CONN_STATE_INVALID );
-    fcnt++;
-    FD_TEST( fcnt <= ep->cfg.conn_cnt );
-    fidx = ep->conn_pool[ fidx ].free_next;
+  uint cid_cnt = 0U;
+  for( uint i=0U; i<ep->cid_tbl_cnt; i++ ) cid_cnt += ep->cid_map.tbl[ i ].idx != FD_SLOW_IDX_NULL;
+  FD_TEST( cid_cnt == active_conns );
+
+  fuzz_slow_verify_free_stack( ep->conn_free, ep->conn_free_cnt, ep->cfg.conn_cnt );
+  for( uint i=0U; i<ep->conn_free_cnt; i++ ) {
+    FD_TEST( ep->conn_pool[ ep->conn_free[ i ] ].state == FD_SLOW_CONN_STATE_INVALID );
   }
-  FD_TEST( fcnt == ep->conn_free_cnt );
 
   for( uint i=0U; i<ep->cfg.handshake_cnt; i++ ) {
     fd_slow_hs_t const * h = &ep->hs_pool[ i ];
-    FD_TEST( h->hs_idx == i );
-    if( h->active ) {
+    if( h->conn_idx != FD_SLOW_IDX_NULL ) {
       active_hs++;
       FD_TEST( h->conn_idx < ep->cfg.conn_cnt );
       FD_TEST( ep->conn_pool[ h->conn_idx ].hs_idx == i );
@@ -209,18 +192,11 @@ fuzz_slow_verify_ep_invariants( slow_test_ep_t const * ep ) {
   FD_TEST( (ulong)active_hs == ep->metrics.hs_active_cnt );
   if( ep->cfg.is_server ) {
     FD_TEST( fd_slow_ip_guard_active_cnt( ep->ip_guard ) == active_hs );
-    FD_TEST( fd_slow_odcid_map_verify( &ep->odcid_map ) == 0 );
+    FD_TEST( fd_slow_odcid_map_verify( ep->odcid_map, ep->cfg.handshake_cnt, ep->hs_pool ) == 0 );
   } else {
-    uint hfcnt = 0U;
-    uint hfidx = ep->hs_free_head;
-    while( hfidx != FD_SLOW_IDX_NULL ) {
-      FD_TEST( hfidx < ep->cfg.handshake_cnt );
-      FD_TEST( ep->hs_pool[ hfidx ].active == 0U );
-      hfcnt++;
-      FD_TEST( hfcnt <= ep->cfg.handshake_cnt );
-      hfidx = ep->hs_pool[ hfidx ].free_next;
-    }
-    FD_TEST( active_hs + hfcnt == ep->cfg.handshake_cnt );
+    fuzz_slow_verify_free_stack( ep->hs_free, ep->hs_free_cnt, ep->cfg.handshake_cnt );
+    for( uint i=0U; i<ep->hs_free_cnt; i++ ) FD_TEST( ep->hs_pool[ ep->hs_free[ i ] ].conn_idx == FD_SLOW_IDX_NULL );
+    FD_TEST( active_hs + ep->hs_free_cnt == ep->cfg.handshake_cnt );
   }
 
   FD_TEST( total_pages + fd_slow_inflight_pool_free( ep->inflight_pool ) == (ulong)ep->cfg.inflight_page_cnt );

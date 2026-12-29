@@ -18,6 +18,7 @@
 #define REC_DGRAM_MAX      (16UL)
 #define REC_DGRAM_CAP      (128UL)
 #define REC_TX_LOG_CAP     (512UL)
+#define REC_STREAM_PKT_MAX (2048UL)
 
 /* Sideband metadata attached to each emitted packet by the simulator so
    deterministic impairment rules can match exact packet classes without
@@ -64,6 +65,17 @@ struct rec_tx_stream {
 };
 
 typedef struct rec_tx_stream rec_tx_stream_t;
+
+/* The STREAM frame carried by one client packet */
+
+struct rec_stream_pkt {
+  ulong sid;
+  ulong off;
+  ulong sz;
+  int   fin;
+};
+
+typedef struct rec_stream_pkt rec_stream_pkt_t;
 
 struct rec_rx_stream {
   ulong sid;
@@ -117,6 +129,7 @@ struct rec_sim {
   long            default_lat_ns;
 
   /* Reliable stream & datagram tracking */
+  rec_stream_pkt_t stream_pkts[ REC_STREAM_PKT_MAX ]; /* indexed by packet number */
   rec_tx_stream_t tx_streams[ REC_STREAM_MAX ];
   ulong           tx_stream_cnt;
   rec_rx_stream_t rx_streams[ REC_STREAM_MAX ];
@@ -225,7 +238,7 @@ rec_enqueue_wire_pkt( rec_sim_t *   sim,
   if( dir == REC_DIR_S2C ) {
     for( uint i=0U; i<sim->srv.ep.cfg.handshake_cnt; i++ ) {
       fd_slow_hs_t const * shs = &sim->srv.ep.hs_pool[ i ];
-      if( shs->active && !shs->addr_validated ) {
+      if( shs->conn_idx != FD_SLOW_IDX_NULL && !shs->addr_validated ) {
         if( shs->tx_bytes_unval > 3UL * shs->rx_bytes_unval ) {
           sim->max_unval_tx_excess = shs->tx_bytes_unval - 3UL * shs->rx_bytes_unval;
         }
@@ -335,6 +348,26 @@ rec_tx_stream_mark_lost( rec_tx_stream_t * ts,
 
 /* Simulator hooks wired onto test_slow_harness.h endpoints ***********/
 
+/* rec_send_stream sends sz bytes of ts at off and remembers which packet
+   carried them. */
+
+static int
+rec_send_stream( rec_sim_t *             sim,
+                 fd_slow_conn_t *        cc,
+                 rec_tx_stream_t const * ts,
+                 ulong                   off,
+                 ulong                   sz,
+                 int                     fin,
+                 int                     is_retx ) {
+  ulong pn;
+  int rc = slow_test_ep_send_stream_frame(
+      &sim->cli.ep, cc, ts->sid, off, ts->data + off, sz, fin, is_retx, &pn, sim->now );
+  if( rc != SLOW_TEST_SEND_OK ) return rc;
+  FD_TEST( pn < REC_STREAM_PKT_MAX );
+  sim->stream_pkts[ pn ] = (rec_stream_pkt_t){ .sid = ts->sid, .off = off, .sz = sz, .fin = fin };
+  return rc;
+}
+
 static void
 rec_flush_client_streams( rec_sim_t *      sim,
                           fd_slow_conn_t * cc ) {
@@ -349,9 +382,7 @@ rec_flush_client_streams( rec_sim_t *      sim,
       ulong rem = hi - lo;
       ulong ch  = rem > 180UL ? 180UL : rem;
       int   fin = (lo + ch == hi) ? (int)ts->retx_fin : 0;
-      int rc = slow_test_ep_send_stream_frame_ex(
-          &sim->cli.ep, cc, ts->sid, lo, ts->data + lo, ch, fin, 1, NULL, sim->now );
-      if( rc != SLOW_TEST_SEND_OK ) return;
+      if( rec_send_stream( sim, cc, ts, lo, ch, fin, 1 ) != SLOW_TEST_SEND_OK ) return;
       ts->retx_lo += ch;
       if( ts->retx_lo >= ts->retx_hi ) {
         ts->has_retx = 0U;
@@ -363,10 +394,7 @@ rec_flush_client_streams( rec_sim_t *      sim,
       ulong rem = ts->len - ts->next_off;
       ulong ch  = rem > 180UL ? 180UL : rem;
       int   fin = (ts->next_off + ch == ts->len) ? 1 : 0;
-      int rc = slow_test_ep_send_stream_frame_ex(
-          &sim->cli.ep, cc, ts->sid, ts->next_off, ts->data + ts->next_off,
-          ch, fin, 0, NULL, sim->now );
-      if( rc != SLOW_TEST_SEND_OK ) return;
+      if( rec_send_stream( sim, cc, ts, ts->next_off, ch, fin, 0 ) != SLOW_TEST_SEND_OK ) return;
       ts->next_off += ch;
       if( fin ) ts->fin_sent = 1U;
     }
@@ -453,8 +481,8 @@ rec_on_1rtt_acked( void *                     ctx,
   (void)conn;
   if( ele->type != FD_SLOW_INFLIGHT_TYPE_STREAM ) return;
   rec_sim_t * sim = (rec_sim_t *)ctx;
-  rec_tx_stream_t * ts = rec_find_tx_stream( sim, ele->stream.stream_id );
-  rec_tx_stream_mark_acked( ts, ele->stream.off, ele->stream.sz, (int)ele->stream.fin );
+  rec_stream_pkt_t const * p = &sim->stream_pkts[ ele->pktnum ];
+  rec_tx_stream_mark_acked( rec_find_tx_stream( sim, p->sid ), p->off, p->sz, p->fin );
 }
 
 static void
@@ -466,8 +494,8 @@ rec_on_1rtt_lost( void *                     ctx,
   (void)conn;
   if( ele->type != FD_SLOW_INFLIGHT_TYPE_STREAM ) return;
   rec_sim_t * sim = (rec_sim_t *)ctx;
-  rec_tx_stream_t * ts = rec_find_tx_stream( sim, ele->stream.stream_id );
-  rec_tx_stream_mark_lost( ts, ele->stream.off, ele->stream.sz, (int)ele->stream.fin );
+  rec_stream_pkt_t const * p = &sim->stream_pkts[ ele->pktnum ];
+  rec_tx_stream_mark_lost( rec_find_tx_stream( sim, p->sid ), p->off, p->sz, p->fin );
 }
 
 static void
@@ -622,17 +650,15 @@ rec_emit_2pkt_ch( rec_sim_t *      sim,
     fd_slow_inflight_t * ele = fd_slow_inflight_insert(
         &hs->inflight[ 0 ], ep->inflight_pool,
         &hs->inflight_page_cnt[ 0 ], ep->cfg.max_inflight_pages_per_conn,
-        pkt.pktnum, sim->now, (ushort)enc_sz, FD_SLOW_INFLIGHT_TYPE_CRYPTO,
-        FD_SLOW_INFLIGHT_FLAG_IN_FLIGHT | FD_SLOW_INFLIGHT_FLAG_ACK_ELICITING );
+        pkt.pktnum, sim->now, (ushort)enc_sz, FD_SLOW_INFLIGHT_TYPE_CRYPTO );
     FD_TEST( ele != NULL );
     ele->crypto.off = (uint)offs[ k ];
     ele->crypto.sz  = (uint)szs[ k ];
-    hs->inflight_bytes[ 0 ] += enc_sz;
     fd_slow_cc_on_sent( &conn->cc, enc_sz );
     slow_test_emit_tx(
         ep, conn->self_ip4, conn->self_port, conn->peer_ip4, conn->peer_port, buf, enc_sz );
   }
-  slow_test_sync_timers( ep, conn, sim->now );
+  slow_test_sync_timers( ep, conn );
 }
 
 /* Split ClientHello across 2 padded-to-1200B Initial packets */
@@ -643,34 +669,17 @@ rec_sim_connect_multipkt_ch( rec_sim_t * sim,
   rec_sim_sync_opts( sim );
   if( !retry_first ) {
     slow_test_ep_t * ep = &sim->cli.ep;
-    uint cidx = ep->conn_free_head;
-    FD_TEST( cidx != FD_SLOW_IDX_NULL );
-    fd_slow_conn_t * conn = &ep->conn_pool[ cidx ];
-    ep->conn_free_head = conn->free_next;
-    ep->conn_free_cnt--;
-    conn->free_next = FD_SLOW_IDX_NULL;
-
-    uint hidx = ep->hs_free_head;
-    FD_TEST( hidx != FD_SLOW_IDX_NULL );
+    fd_slow_conn_t * conn = slow_test_conn_acquire( ep, sim->sip, sim->sport, sim->cip, sim->cport, sim->now );
+    FD_TEST( conn );
+    FD_TEST( ep->hs_free_cnt );
+    uint hidx = ep->hs_free[ --ep->hs_free_cnt ];
     fd_slow_hs_t * hs = &ep->hs_pool[ hidx ];
-    ep->hs_free_head = hs->free_next;
-    hs->free_next = FD_SLOW_IDX_NULL;
 
-    ulong our_cid = 0UL;
-    FD_TEST( fd_slow_cid_map_alloc( &ep->cid_map, ep->rng, cidx, &our_cid ) == 0 );
     uchar odcid[ FD_SLOW_CID_SZ ];
     for( ulong i=0UL; i<FD_SLOW_CID_SZ; i++ ) odcid[ i ] = (uchar)fd_chacha_rng_ulong( ep->rng );
-
-    fd_slow_conn_init(
-        conn, cidx, our_cid, sim->sip, sim->sport, sim->cip, sim->cport, 0,
-        ep->cfg.initial_max_data, ep->cfg.initial_max_stream_data_uni,
-        ep->cfg.initial_max_streams_uni, ep->cfg.max_dgram_frame_sz,
-        ep->cfg.idle_timeout_ns, sim->now );
-    conn->in_cid_map = 1U;
-    ep->metrics.conn_created_cnt++;
-    ep->metrics.conn_active_cnt++;
     FD_TEST( fd_slow_hs_client_init(
-        conn, hs, ep->tls, hidx, odcid, NULL, ep->cfg.ack_delay_ns, sim->now ) == 0 );
+        conn, hs, ep->tls, odcid, NULL, ep->cfg.ack_delay_ns, sim->now ) == 0 );
+    conn->hs_idx = hidx;
     ep->metrics.hs_created_cnt++;
     ep->metrics.hs_active_cnt++;
 
@@ -774,12 +783,12 @@ rec_sim_run_until( rec_sim_t * sim,
 /* Strict resource & RFC 9002 invariant verification */
 
 static ulong
-rec_odcid_map_used( fd_slow_odcid_map_t const * map,
-                    ulong                       ele_max ) {
-  fd_slow_odcid_ele_t const * ele0 = fd_slow_odcid_map_ele0_const( map );
+rec_odcid_map_used( slow_test_ep_t const * ep ) {
   ulong cnt = 0UL;
-  for( ulong i=0UL; i<ele_max; i++ ) {
-    if( ele0[ i ].occupied ) cnt++;
+  for( fd_slow_odcid_map_iter_t iter = fd_slow_odcid_map_iter_init( ep->odcid_map, ep->hs_pool );
+       !fd_slow_odcid_map_iter_done( iter, ep->odcid_map, ep->hs_pool );
+       iter = fd_slow_odcid_map_iter_next( iter, ep->odcid_map, ep->hs_pool ) ) {
+    cnt++;
   }
   return cnt;
 }
@@ -787,7 +796,7 @@ rec_odcid_map_used( fd_slow_odcid_map_t const * map,
 static ulong
 rec_cid_map_used( fd_slow_cid_map_t const * map ) {
   ulong cnt = 0UL;
-  for( uint i=0U; i<map->tbl_cnt; i++ ) {
+  for( uint i=0U; i<=map->tbl_mask; i++ ) {
     if( map->tbl[ i ].idx != FD_SLOW_IDX_NULL ) cnt++;
   }
   return cnt;
@@ -821,14 +830,14 @@ rec_assert_quiescent( rec_sim_t *      sim,
   FD_TEST( fd_slow_inflight_pool_used( sim->cli.ep.inflight_pool ) == 0UL );
   FD_TEST( fd_slow_inflight_pool_used( sim->srv.ep.inflight_pool ) == 0UL );
 
-  FD_TEST( fd_slow_conn_next_pto_deadline( cc, NULL, sim->cli.ep.inflight_pool, sim->now ) == LONG_MAX );
-  FD_TEST( fd_slow_conn_next_pto_deadline( sc, NULL, sim->srv.ep.inflight_pool, sim->now ) == LONG_MAX );
+  FD_TEST( fd_slow_conn_next_pto_deadline( cc, NULL, sim->cli.ep.inflight_pool ) == LONG_MAX );
+  FD_TEST( fd_slow_conn_next_pto_deadline( sc, NULL, sim->srv.ep.inflight_pool ) == LONG_MAX );
 
   FD_TEST( sim->cli.ep.metrics.hs_active_cnt == 0UL );
   FD_TEST( sim->srv.ep.metrics.hs_active_cnt == 0UL );
   FD_TEST( fd_slow_ip_guard_active_cnt( sim->srv.ep.ip_guard ) == 0U );
   FD_TEST( fd_slow_ip_guard_verify( sim->srv.ep.ip_guard ) == 0 );
-  FD_TEST( rec_odcid_map_used( &sim->srv.ep.odcid_map, sim->srv.ep.odcid_ele_max ) == 0UL );
+  FD_TEST( rec_odcid_map_used( &sim->srv.ep ) == 0UL );
 }
 
 static void
@@ -865,8 +874,8 @@ rec_assert_teardown_clean( rec_sim_t * sim ) {
       slow_test_finalize_conn( &sim->srv.ep, &sim->srv.ep.conn_pool[ i ], 0 );
     }
   }
-  FD_TEST( fd_wheel_is_empty( &sim->cli.ep.wheel ) );
-  FD_TEST( fd_wheel_is_empty( &sim->srv.ep.wheel ) );
+  FD_TEST( fd_wheel_cnt( &sim->cli.ep.wheel ) == 0UL );
+  FD_TEST( fd_wheel_cnt( &sim->srv.ep.wheel ) == 0UL );
   FD_TEST( sim->cli.ep.conn_free_cnt == sim->cli.ep.cfg.conn_cnt );
   FD_TEST( sim->srv.ep.conn_free_cnt == sim->srv.ep.cfg.conn_cnt );
   FD_TEST( sim->cli.ep.metrics.hs_active_cnt == 0UL );
@@ -875,7 +884,7 @@ rec_assert_teardown_clean( rec_sim_t * sim ) {
   FD_TEST( fd_slow_inflight_pool_used( sim->srv.ep.inflight_pool ) == 0UL );
   FD_TEST( fd_slow_ip_guard_active_cnt( sim->srv.ep.ip_guard ) == 0U );
   FD_TEST( fd_slow_ip_guard_verify( sim->srv.ep.ip_guard ) == 0 );
-  FD_TEST( rec_odcid_map_used( &sim->srv.ep.odcid_map, sim->srv.ep.odcid_ele_max ) == 0UL );
+  FD_TEST( rec_odcid_map_used( &sim->srv.ep ) == 0UL );
   FD_TEST( rec_cid_map_used( &sim->cli.ep.cid_map ) == 0UL );
   FD_TEST( rec_cid_map_used( &sim->srv.ep.cid_map ) == 0UL );
 }
@@ -1554,7 +1563,7 @@ FD_UNIT_TEST( rec_rfc9002_pkt_and_time_loss_threshold ) {
     rec_queue_client_stream( &sim, cc, m1, sizeof(m1) ); /* delivered & ACKed -> gap of 1 < 3 */
 
     long expected_loss_delay = fd_slow_loss_delay( &cc->rtt );
-    long expected_pto        = fd_slow_pto_ns( &cc->rtt, cc->peer_max_ack_delay_ns, 1, 0U );
+    long expected_pto        = fd_slow_pto_ns( &cc->rtt, cc->peer_max_ack_delay_ns, 0U );
     FD_TEST( expected_loss_delay < expected_pto );
 
     rec_sim_run_until( &sim, send_ts + 2000000000L, 2000UL );
@@ -1630,7 +1639,7 @@ FD_UNIT_TEST( rec_rfc9002_pto_exponential_backoff_and_abort ) {
 
     long base_pto = fd_slow_pto_ns( &((fd_slow_rtt_t){ .smoothed_rtt = FD_SLOW_INITIAL_RTT_NS,
                                                        .rttvar = FD_SLOW_INITIAL_RTT_NS / 2L }),
-                                    0L, 0, 0U ); /* 999 ms */
+                                    0L, 0U ); /* 999 ms */
     for( uint k=0U; k<FD_SLOW_PTO_CNT_MAX; k++ ) {
       long actual   = sim.tx_log[ (k + 1UL)*REC_CH_PKT_CNT ].sent_ts - sim.tx_log[ k*REC_CH_PKT_CNT ].sent_ts;
       long expected = base_pto << k;
@@ -1655,7 +1664,7 @@ FD_UNIT_TEST( rec_rfc9002_pto_exponential_backoff_and_abort ) {
     fd_slow_conn_t * sc = sim.srv.ep.rec.last_conn;
     rec_assert_quiescent( &sim, cc, sc, 64UL );
 
-    long base_pto = fd_slow_pto_ns( &cc->rtt, cc->peer_max_ack_delay_ns, 1, 0U );
+    long base_pto = fd_slow_pto_ns( &cc->rtt, cc->peer_max_ack_delay_ns, 0U );
     sim.keep_tx_log = 1;
     sim.tx_log_cnt  = 0UL;
     sim.impair_fn   = impair_blackhole_all;
@@ -1704,28 +1713,27 @@ FD_UNIT_TEST( rec_rfc9002_per_space_independence_and_anti_deadlock ) {
     /* Drop ServerHello and server Handshake flight */
     fd_slow_conn_t * sc  = sim.srv.ep.rec.last_conn;
     fd_slow_hs_t *   shs = &sim.srv.ep.hs_pool[ sc->hs_idx ];
-    FD_TEST( sc != NULL && shs->active && !shs->addr_validated );
+    FD_TEST( sc != NULL && !shs->addr_validated );
     sim.wire_cnt = 0UL;
 
     /* Exhaust unvalidated server 3x amplification budget */
     shs->tx_bytes_unval = 3UL * shs->rx_bytes_unval;
     FD_TEST( fd_slow_hs_tx_budget( shs ) == 0UL );
-    slow_test_sync_timers( &sim.srv.ep, sc, sim.now );
+    slow_test_sync_timers( &sim.srv.ep, sc );
 
     /* RFC 9002 Section 6.2.1: amp-blocked server does not arm PTO */
-    FD_TEST( fd_slow_conn_next_pto_deadline( sc, shs, sim.srv.ep.inflight_pool, sim.now ) == LONG_MAX );
+    FD_TEST( fd_slow_conn_next_pto_deadline( sc, shs, sim.srv.ep.inflight_pool ) == LONG_MAX );
 
     /* Simulate client Initial ACK so client has zero packets in flight */
     fd_slow_hs_t * chs = &sim.cli.ep.hs_pool[ cc->hs_idx ];
     fd_slow_inflight_remove_all(
         &chs->inflight[ 0 ], sim.cli.ep.inflight_pool, &chs->inflight_page_cnt[ 0 ] );
-    cc->cc.bytes_in_flight  = 0UL;
-    chs->inflight_bytes[ 0 ] = 0UL;
+    cc->cc.bytes_in_flight = 0UL;
     chs->largest_acked_pn[ 0 ] = 0UL;
-    slow_test_sync_timers( &sim.cli.ep, cc, sim.now );
+    slow_test_sync_timers( &sim.cli.ep, cc );
 
     /* RFC 9002 Section 6.2.2.1: client arms Initial anti-deadlock PTO */
-    long cli_pto = fd_slow_conn_next_pto_deadline( cc, chs, sim.cli.ep.inflight_pool, sim.now );
+    long cli_pto = fd_slow_conn_next_pto_deadline( cc, chs, sim.cli.ep.inflight_pool );
     FD_TEST( cli_pto != LONG_MAX && cli_pto > sim.now );
 
     /* Client anti-deadlock Initial PTO unblocks server and completes handshake */
@@ -1772,8 +1780,7 @@ FD_UNIT_TEST( rec_rfc9002_per_space_independence_and_anti_deadlock ) {
     FD_TEST( delivered_sh && delivered_hs0 );
 
     fd_slow_hs_t * chs = &sim.cli.ep.hs_pool[ cc->hs_idx ];
-    FD_TEST( chs->init_discarded == 1U );
-    FD_TEST( chs->has_hs_keys == 1U );
+    FD_TEST( chs->has_keys == (1U<<FD_SLOW_ENC_HANDSHAKE) );
     FD_TEST( chs->tls.tx[ 1 ].len == 0U );
     FD_TEST( chs->inflight_page_cnt[ 1 ] == 0U );
     FD_TEST( cc->cc.bytes_in_flight == 0UL );
@@ -1782,11 +1789,11 @@ FD_UNIT_TEST( rec_rfc9002_per_space_independence_and_anti_deadlock ) {
     FD_TEST( !shs->addr_validated );
     shs->tx_bytes_unval = 3UL * shs->rx_bytes_unval;
     FD_TEST( fd_slow_hs_tx_budget( shs ) == 0UL );
-    slow_test_sync_timers( &sim.srv.ep, sc, sim.now );
-    FD_TEST( fd_slow_conn_next_pto_deadline( sc, shs, sim.srv.ep.inflight_pool, sim.now ) == LONG_MAX );
+    slow_test_sync_timers( &sim.srv.ep, sc );
+    FD_TEST( fd_slow_conn_next_pto_deadline( sc, shs, sim.srv.ep.inflight_pool ) == LONG_MAX );
 
     /* Client arms Handshake anti-deadlock PTO */
-    long cli_pto = fd_slow_conn_next_pto_deadline( cc, chs, sim.cli.ep.inflight_pool, sim.now );
+    long cli_pto = fd_slow_conn_next_pto_deadline( cc, chs, sim.cli.ep.inflight_pool );
     FD_TEST( cli_pto != LONG_MAX && cli_pto > sim.now );
 
     /* Client Handshake PING validates address and completes the handshake */
@@ -1807,36 +1814,34 @@ FD_UNIT_TEST( rec_rfc9002_per_space_independence_and_anti_deadlock ) {
     FD_TEST( pool != NULL );
 
     long t0 = 1000000000L;
-    fd_slow_conn_t conn;
-    fd_slow_conn_init( &conn, 0U, 0x1111UL, 0x0a000001U, 8000U, 0x0a000002U, 40000U,
-                       0, 65536UL, 65536UL, 16UL, 0UL, 0L, t0 );
+    fd_slow_conn_t conn = {0};
+    fd_slow_conn_init( &conn, 0x1111UL, 0x0a000001U, 8000U, 0x0a000002U, 40000U,
+                       &(fd_slow_conn_cfg_t){ 0, 65536UL, 65536UL, 16UL, 0UL, 0L, 3000000000L }, t0 );
     conn.state        = FD_SLOW_CONN_STATE_ACTIVE;
     conn.hs_confirmed = 0U;
-    uchar ae = FD_SLOW_INFLIGHT_FLAG_IN_FLIGHT | FD_SLOW_INFLIGHT_FLAG_ACK_ELICITING;
     FD_TEST( fd_slow_inflight_insert( &conn.inflight, pool, &conn.inflight_page_cnt, 8U,
-                                      0UL, t0, 200U, FD_SLOW_INFLIGHT_TYPE_STREAM, ae ) != NULL );
+                                      0UL, t0, 200U, FD_SLOW_INFLIGHT_TYPE_STREAM ) != NULL );
     conn.tx_pktnum     = 1UL;
     conn.last_ae_tx_ts = t0;
 
     /* 1-RTT PTO stays disarmed until handshake confirmation */
-    FD_TEST( fd_slow_conn_next_pto_deadline( &conn, NULL, pool, t0 ) == LONG_MAX );
+    FD_TEST( fd_slow_conn_next_pto_deadline( &conn, NULL, pool ) == LONG_MAX );
     FD_TEST( fd_slow_conn_on_pto( &conn, NULL, pool, t0 + 10000000000L ) == 0UL );
     FD_TEST( conn.send_ping == 0U );
 
     /* Arm 1-RTT PTO once handshake is confirmed */
     conn.hs_confirmed = 1U;
-    FD_TEST( fd_slow_conn_next_pto_deadline( &conn, NULL, pool, t0 ) != LONG_MAX );
+    FD_TEST( fd_slow_conn_next_pto_deadline( &conn, NULL, pool ) != LONG_MAX );
 
     /* Client receiving Initial ACK MUST NOT reset cc.pto_cnt */
     fd_slow_hs_t hs;
     uchar odcid[ 8 ] = { 1,2,3,4,5,6,7,8 };
-    fd_slow_hs_init( &hs, 0U, 0U, odcid, 8UL, 1, t0 );
+    fd_slow_hs_init( &hs, 0U, odcid, 8UL, 1, t0 );
     conn.hs_confirmed = 0U;
     conn.state        = FD_SLOW_CONN_STATE_HANDSHAKING;
     FD_TEST( fd_slow_inflight_insert( &hs.inflight[ 0 ], pool, &hs.inflight_page_cnt[ 0 ], 8U,
-                                      0UL, t0, 1200U, FD_SLOW_INFLIGHT_TYPE_CRYPTO, ae ) != NULL );
+                                      0UL, t0, 1200U, FD_SLOW_INFLIGHT_TYPE_CRYPTO ) != NULL );
     hs.tx_pn[ 0 ]          = 1UL;
-    hs.inflight_bytes[ 0 ] = 1200UL;
     conn.cc.bytes_in_flight = 1200UL;
     conn.cc.pto_cnt        = 3U;
 
@@ -1844,20 +1849,19 @@ FD_UNIT_TEST( rec_rfc9002_per_space_independence_and_anti_deadlock ) {
     uchar ack_buf[ 32 ];
     ulong ack_sz = fd_slow_enc_ack( ack_buf, sizeof(ack_buf), &r0, 1UL, 0UL );
     FD_TEST( ack_sz > 0UL );
-    ulong err_c = 0UL;
-    ulong err_f = 0UL;
-    FD_TEST( fd_slow_hs_rx_frames( &conn, &hs, FD_SLOW_ENC_INITIAL, 0UL,
-                                   ack_buf, ack_sz, pool, t0 + 10000000L, &err_c, &err_f ) == FD_SLOW_RX_OK );
+    fd_slow_rx_pkt_t ack_pkt = { .pn = 0UL, .payload = ack_buf, .payload_sz = ack_sz };
+    fd_slow_rx_err_t err = {0};
+    FD_TEST( fd_slow_hs_rx_frames( &conn, &hs, FD_SLOW_ENC_INITIAL, &ack_pkt,
+                                   pool, t0 + 10000000L, &err ) == FD_SLOW_RX_OK );
     FD_TEST( conn.cc.pto_cnt == 3U );
 
     /* Receiving Handshake ACK DOES reset cc.pto_cnt */
     FD_TEST( fd_slow_inflight_insert( &hs.inflight[ 1 ], pool, &hs.inflight_page_cnt[ 1 ], 8U,
-                                      0UL, t0 + 20000000L, 200U, FD_SLOW_INFLIGHT_TYPE_CRYPTO, ae ) != NULL );
+                                      0UL, t0 + 20000000L, 200U, FD_SLOW_INFLIGHT_TYPE_CRYPTO ) != NULL );
     hs.tx_pn[ 1 ]          = 1UL;
-    hs.inflight_bytes[ 1 ] = 200UL;
     conn.cc.bytes_in_flight = 200UL;
-    FD_TEST( fd_slow_hs_rx_frames( &conn, &hs, FD_SLOW_ENC_HANDSHAKE, 0UL,
-                                   ack_buf, ack_sz, pool, t0 + 30000000L, &err_c, &err_f ) == FD_SLOW_RX_OK );
+    FD_TEST( fd_slow_hs_rx_frames( &conn, &hs, FD_SLOW_ENC_HANDSHAKE, &ack_pkt,
+                                   pool, t0 + 30000000L, &err ) == FD_SLOW_RX_OK );
     FD_TEST( conn.cc.pto_cnt == 0U );
 
     fd_slow_hs_fini( &hs, pool, &conn.cc );
@@ -1878,23 +1882,21 @@ FD_UNIT_TEST( rec_hs_pkt_loss_on_non_inflight_ack ) {
     FD_TEST( pool != NULL );
 
     long t0 = 1000000000L;
-    fd_slow_conn_t conn;
-    fd_slow_conn_init( &conn, 0U, 0x4444UL, 0x0a000001U, 40000U, 0x0a000002U, 8000U,
-                       1, 65536UL, 65536UL, 16UL, 0UL, 0L, t0 );
+    fd_slow_conn_t conn = {0};
+    fd_slow_conn_init( &conn, 0x4444UL, 0x0a000001U, 40000U, 0x0a000002U, 8000U,
+                       &(fd_slow_conn_cfg_t){ 1, 65536UL, 65536UL, 16UL, 0UL, 0L, 3000000000L }, t0 );
     fd_slow_hs_t hs;
     uchar odcid[ 8 ] = { 9,8,7,6,5,4,3,2 };
-    fd_slow_hs_init( &hs, 0U, 0U, odcid, 8UL, 1, t0 );
+    fd_slow_hs_init( &hs, 0U, odcid, 8UL, 1, t0 );
     hs.tls.tx[ 1 ].len      = 200U;
     hs.tls.tx[ 1 ].sent_off = 100U;
-    uchar ae = FD_SLOW_INFLIGHT_FLAG_IN_FLIGHT | FD_SLOW_INFLIGHT_FLAG_ACK_ELICITING;
     fd_slow_inflight_t * ele = fd_slow_inflight_insert(
         &hs.inflight[ 1 ], pool, &hs.inflight_page_cnt[ 1 ], 8U,
-        0UL, t0, 140U, FD_SLOW_INFLIGHT_TYPE_CRYPTO, ae );
+        0UL, t0, 140U, FD_SLOW_INFLIGHT_TYPE_CRYPTO );
     FD_TEST( ele != NULL );
     ele->crypto.off = 0U;
     ele->crypto.sz  = 100U;
     hs.tx_pn[ 1 ]          = 4UL; /* PNs 1, 2, 3 were ACK-only (not in inflight) */
-    hs.inflight_bytes[ 1 ] = 140UL;
     conn.cc.bytes_in_flight = 140UL;
 
     /* ACK covering non-inflight PNs 1..3 triggers packet-threshold loss on PN 0 */
@@ -1902,12 +1904,11 @@ FD_UNIT_TEST( rec_hs_pkt_loss_on_non_inflight_ack ) {
     uchar ack_buf[ 32 ];
     ulong ack_sz = fd_slow_enc_ack( ack_buf, sizeof(ack_buf), &r13, 1UL, 0UL );
     FD_TEST( ack_sz > 0UL );
-    ulong err_c = 0UL;
-    ulong err_f = 0UL;
-    FD_TEST( fd_slow_hs_rx_frames( &conn, &hs, FD_SLOW_ENC_HANDSHAKE, 0UL,
-                                   ack_buf, ack_sz, pool, t0 + 1000000L, &err_c, &err_f ) == FD_SLOW_RX_OK );
+    fd_slow_rx_pkt_t ack_pkt = { .pn = 0UL, .payload = ack_buf, .payload_sz = ack_sz };
+    fd_slow_rx_err_t err = {0};
+    FD_TEST( fd_slow_hs_rx_frames( &conn, &hs, FD_SLOW_ENC_HANDSHAKE, &ack_pkt,
+                                   pool, t0 + 1000000L, &err ) == FD_SLOW_RX_OK );
     FD_TEST( hs.inflight_page_cnt[ 1 ] == 0U );
-    FD_TEST( hs.inflight_bytes[ 1 ]    == 0UL );
     FD_TEST( conn.cc.bytes_in_flight   == 0UL );
     FD_TEST( hs.tls.tx[ 1 ].retx_lo    == 0U );
     FD_TEST( hs.tls.tx[ 1 ].retx_hi    == 100U );
@@ -1932,8 +1933,8 @@ FD_UNIT_TEST( rec_no_spurious_crypto_retx ) {
     /* OOO ACK [150, 300) and [300, 450) -> coalesced to [150, 450) */
     fd_slow_tls_tx_mark_acked( &ths, 1U, 300UL, 150UL );
     fd_slow_tls_tx_mark_acked( &ths, 1U, 150UL, 150UL );
-    FD_TEST( ths.tx[ 1 ].acked_end == 0U );
-    FD_TEST( ths.tx[ 1 ].ack_ooo_cnt == 1U );
+    FD_TEST( ths.tx[ 1 ].acked.end == 0U );
+    FD_TEST( ths.tx[ 1 ].acked.cnt == 1U );
 
     /* Marking a wider range lost clamps to sent_off and skips ACKed bytes */
     fd_slow_tls_tx_mark_lost( &ths, 1U, 0UL, 600UL );
@@ -1942,14 +1943,13 @@ FD_UNIT_TEST( rec_no_spurious_crypto_retx ) {
 
     /* ACKing the leading gap advances acked_end and clears pending retx */
     fd_slow_tls_tx_mark_acked( &ths, 1U, 0UL, 150UL );
-    FD_TEST( ths.tx[ 1 ].acked_end   == 450U );
-    FD_TEST( ths.tx[ 1 ].ack_ooo_cnt == 0U );
-    FD_TEST( ths.tx[ 1 ].retx_lo     == 0U );
-    FD_TEST( ths.tx[ 1 ].retx_hi     == 0U );
+    FD_TEST( ths.tx[ 1 ].acked.end   == 450U );
+    FD_TEST( ths.tx[ 1 ].acked.cnt == 0U );
+    FD_TEST( ths.tx[ 1 ].retx_lo >= ths.tx[ 1 ].retx_hi );
 
     /* Late loss report on already-ACKed bytes is a no-op */
     fd_slow_tls_tx_mark_lost( &ths, 1U, 0UL, 150UL );
-    FD_TEST( ths.tx[ 1 ].retx_lo == 0U && ths.tx[ 1 ].retx_hi == 0U );
+    FD_TEST( ths.tx[ 1 ].retx_lo >= ths.tx[ 1 ].retx_hi );
 
     /* Overflow guard: off + sz wraparound clamps cleanly to len / sent_off */
     fd_memset( &ths, 0, sizeof(ths) );
@@ -1958,8 +1958,8 @@ FD_UNIT_TEST( rec_no_spurious_crypto_retx ) {
     fd_slow_tls_tx_mark_lost( &ths, 1U, 100UL, ULONG_MAX );
     FD_TEST( ths.tx[ 1 ].retx_lo == 100U && ths.tx[ 1 ].retx_hi == 450U );
     fd_slow_tls_tx_mark_acked( &ths, 1U, 200UL, ULONG_MAX );
-    FD_TEST( ths.tx[ 1 ].ack_ooo_cnt == 1U );
-    FD_TEST( ths.tx[ 1 ].ack_ooo_lo[ 0 ] == 200U && ths.tx[ 1 ].ack_ooo_hi[ 0 ] == 600U );
+    FD_TEST( ths.tx[ 1 ].acked.cnt == 1U );
+    FD_TEST( ths.tx[ 1 ].acked.lo[ 0 ] == 200U && ths.tx[ 1 ].acked.hi[ 0 ] == 600U );
     FD_TEST( ths.tx[ 1 ].retx_lo == 100U && ths.tx[ 1 ].retx_hi == 200U );
   }
 
@@ -2103,7 +2103,7 @@ FD_UNIT_TEST( rec_key_update_under_impairment ) {
       rec_queue_client_stream( &sim, cc, buf, sizeof(buf) );
     }
     /* Initiate 1-RTT Key Update while phase-0 packets are in flight */
-    FD_TEST( fd_slow_conn_initiate_key_update( cc, sim.now ) == 0 );
+    FD_TEST( fd_slow_conn_initiate_key_update( cc ) == 0 );
     sim.cli.ep.metrics.key_update_tx_cnt++;
     /* Queue 2 more streams in key phase 1 */
     for( ulong s=2UL; s<4UL; s++ ) {
@@ -2262,7 +2262,7 @@ FD_UNIT_TEST( rec_chaos_impaired_network ) {
 }
 
 FD_UNIT_TEST( rec_ctrl_retx_pending_and_tls_retx_rem ) {
-  FD_TEST( sizeof(fd_slow_conn_t) == 896UL );
+  FD_TEST( sizeof(fd_slow_conn_t) == 832UL );
 
   /* 1. fd_slow_tls_tx_retx_rem tracks pending CRYPTO retx bytes and
         strictly decreases on fd_slow_tls_tx_advance (including clear). */
@@ -2304,8 +2304,9 @@ FD_UNIT_TEST( rec_ctrl_retx_pending_and_tls_retx_rem ) {
     sc->hs_done_acked     = 0U;
     sc->hs_done_queued    = 1U;
     sc->ctrl_retx_pending = 0U;
-    ulong sz0 = fd_slow_tx_1rtt_ctrl( sc, tx_buf, sizeof(tx_buf), sim.srv.ep.inflight_pool, 8U, now );
-    FD_TEST( sz0 > 0UL && sc->ctrl_retx_pending == 0U && sc->ctrl_has_hs_done == 1U );
+    int   is_retx = 1;
+    ulong sz0 = fd_slow_tx_1rtt_ctrl( sc, tx_buf, sizeof(tx_buf), sim.srv.ep.inflight_pool, 8U, now, &is_retx );
+    FD_TEST( sz0 > 0UL && !is_retx && sc->ctrl_retx_pending == 0U && sc->ctrl_has_hs_done == 1U );
 
     /* ACK-triggered packet-threshold loss sets ctrl_retx_pending = 1 */
     ulong ctrl_pn = sc->ctrl_pn;
@@ -2320,17 +2321,17 @@ FD_UNIT_TEST( rec_ctrl_retx_pending_and_tls_retx_rem ) {
     sc->pto_probe_budget   = 0U;
     fd_slow_ack_recv( &sc->ack_rx, sc->ack_rx.largest_rx_pn + 1UL, now + 2000000L, 1, 0L );
     sc->ack_rx.ack_needed = FD_SLOW_ACK_IMMEDIATE;
-    ulong sz_ack = fd_slow_tx_1rtt_ctrl( sc, tx_buf, sizeof(tx_buf), sim.srv.ep.inflight_pool, 8U, now + 2000000L );
-    FD_TEST( sz_ack > 0UL );
+    ulong sz_ack = fd_slow_tx_1rtt_ctrl( sc, tx_buf, sizeof(tx_buf), sim.srv.ep.inflight_pool, 8U, now + 2000000L, &is_retx );
+    FD_TEST( sz_ack > 0UL && !is_retx );
     FD_TEST( sc->hs_done_queued == 1U && sc->ctrl_retx_pending == 1U );
 
     /* Restore cwnd -> actual retransmission clears ctrl_retx_pending to 0 */
     sc->cc.bytes_in_flight = saved_bif;
-    ulong sz1 = fd_slow_tx_1rtt_ctrl( sc, tx_buf, sizeof(tx_buf), sim.srv.ep.inflight_pool, 8U, now + 3000000L );
-    FD_TEST( sz1 > 0UL && sc->hs_done_queued == 0U && sc->ctrl_retx_pending == 0U );
+    ulong sz1 = fd_slow_tx_1rtt_ctrl( sc, tx_buf, sizeof(tx_buf), sim.srv.ep.inflight_pool, 8U, now + 3000000L, &is_retx );
+    FD_TEST( sz1 > 0UL && is_retx && sc->hs_done_queued == 0U && sc->ctrl_retx_pending == 0U );
 
     /* PTO re-queues HANDSHAKE_DONE with ctrl_retx_pending = 1 */
-    long pto_dl = fd_slow_conn_next_pto_deadline( sc, NULL, sim.srv.ep.inflight_pool, now + 3000000L );
+    long pto_dl = fd_slow_conn_next_pto_deadline( sc, NULL, sim.srv.ep.inflight_pool );
     FD_TEST( pto_dl != LONG_MAX );
     FD_TEST( fd_slow_conn_on_pto( sc, NULL, sim.srv.ep.inflight_pool, pto_dl ) == 1UL );
     FD_TEST( sc->hs_done_queued == 1U && sc->ctrl_retx_pending == 1U );
@@ -2340,14 +2341,14 @@ FD_UNIT_TEST( rec_ctrl_retx_pending_and_tls_retx_rem ) {
     fd_memset( &ack, 0, sizeof(ack) );
     ack.largest_acked = sc->ctrl_pn;
     ack.first_range   = 0UL;
-    FD_TEST( fd_slow_conn_on_ack( sc, &ack, sim.srv.ep.inflight_pool, pto_dl + 1000L, NULL ) == 0 );
+    FD_TEST( fd_slow_conn_on_ack( sc, &ack, sim.srv.ep.inflight_pool, pto_dl + 1000L ) == 0 );
     FD_TEST( sc->hs_done_acked == 1U && sc->ctrl_retx_pending == 0U );
 
     /* Bare 1-RTT PING PTO probe leaves ctrl_retx_pending == 0 */
     sc->send_ping = 1U;
-    ulong sz_p = fd_slow_tx_1rtt_ctrl( sc, tx_buf, sizeof(tx_buf), sim.srv.ep.inflight_pool, 8U, pto_dl + 2000L );
-    FD_TEST( sz_p > 0UL && sc->ctrl_retx_pending == 0U );
-    long ping_pto = fd_slow_conn_next_pto_deadline( sc, NULL, sim.srv.ep.inflight_pool, pto_dl + 2000L );
+    ulong sz_p = fd_slow_tx_1rtt_ctrl( sc, tx_buf, sizeof(tx_buf), sim.srv.ep.inflight_pool, 8U, pto_dl + 2000L, &is_retx );
+    FD_TEST( sz_p > 0UL && !is_retx && sc->ctrl_retx_pending == 0U );
+    long ping_pto = fd_slow_conn_next_pto_deadline( sc, NULL, sim.srv.ep.inflight_pool );
     FD_TEST( ping_pto != LONG_MAX );
     FD_TEST( fd_slow_conn_on_pto( sc, NULL, sim.srv.ep.inflight_pool, ping_pto ) == 1UL );
     FD_TEST( sc->send_ping == 1U && sc->ctrl_retx_pending == 0U );

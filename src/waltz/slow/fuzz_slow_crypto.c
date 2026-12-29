@@ -8,7 +8,6 @@
 static uchar g_plain [ FD_SLOW_PKT_SZ_MAX + 64UL ];
 static uchar g_enc1  [ FD_SLOW_PKT_SZ_MAX + 64UL ];
 static uchar g_enc2  [ FD_SLOW_PKT_SZ_MAX + 64UL ];
-static uchar g_snap  [ FD_SLOW_PKT_SZ_MAX + 64UL ];
 static uchar g_dec   [ FD_SLOW_PKT_SZ_MAX + 64UL ];
 
 static int
@@ -25,23 +24,22 @@ fuzz_pn_decode( uchar const * data,
                 ulong         size ) {
   if( size < 17UL ) return;
 
-  ulong largest_pn = read_u64_le( data );
-  ulong trunc_pn   = read_u64_le( data + 8UL );
-  uint  raw_nbits  = data[ 16 ];
+  ulong largest_pn = FD_LOAD( ulong, data );
+  ulong trunc_pn   = FD_LOAD( ulong, data + 8UL );
+  uint  raw_len    = data[ 16 ];
 
-  ulong res_raw = fd_slow_pn_decode( largest_pn, trunc_pn, raw_nbits );
+  ulong res_raw = fd_slow_pn_decode( largest_pn, trunc_pn, raw_len );
   FD_TEST( res_raw == FD_SLOW_PN_NONE || res_raw <= FD_SLOW_PN_MAX );
 
-  static uint const valid_nbits[ 4 ] = { 8U, 16U, 24U, 32U };
-  uint nbits = valid_nbits[ raw_nbits & 3U ];
-  ulong res = fd_slow_pn_decode( largest_pn, trunc_pn, nbits );
+  uint  len = 1U + (raw_len & 3U);
+  ulong res = fd_slow_pn_decode( largest_pn, trunc_pn, len );
   FD_TEST( res == FD_SLOW_PN_NONE || res <= FD_SLOW_PN_MAX );
 
-  ulong res_none = fd_slow_pn_decode( FD_SLOW_PN_NONE, trunc_pn, nbits );
+  ulong res_none = fd_slow_pn_decode( FD_SLOW_PN_NONE, trunc_pn, len );
   FD_TEST( res_none == FD_SLOW_PN_NONE || res_none <= FD_SLOW_PN_MAX );
 
   /* Roundtrip check inside the 32-bit half-window */
-  ulong base_pn = (raw_nbits & 4U) ? FD_SLOW_PN_NONE : (largest_pn & FD_SLOW_PN_MAX);
+  ulong base_pn = (raw_len & 4U) ? FD_SLOW_PN_NONE : (largest_pn & FD_SLOW_PN_MAX);
   ulong delta   = trunc_pn & ((1UL << 30) - 1UL);
   ulong target_pn;
   if( base_pn == FD_SLOW_PN_NONE ) {
@@ -59,7 +57,7 @@ fuzz_pn_decode( uchar const * data,
   uchar pn_buf[ 4 ] = { 0 };
   fd_slow_pn_write( pn_buf, target_pn, pn_len );
   ulong read_back = fd_slow_pn_read( pn_buf, pn_len );
-  ulong decoded   = fd_slow_pn_decode( base_pn, read_back, pn_len * 8U );
+  ulong decoded   = fd_slow_pn_decode( base_pn, read_back, pn_len );
   FD_TEST( decoded == target_pn );
   FD_FUZZ_MUST_BE_COVERED;
 }
@@ -90,12 +88,13 @@ fuzz_key_derivation( uchar const * data,
 
   uchar ku_k [ FD_SLOW_KEY_SZ ];
   uchar ku_iv[ FD_SLOW_IV_SZ  ];
-  fd_slow_key_derive_update( ku_k, ku_iv, ku_sec );
+  fd_slow_key_derive( ku_k, ku_iv, NULL, ku_sec );
 
   fd_slow_key_t key[ 1 ];
-  fd_slow_key_t key_next[ 1 ];
   fd_slow_key_init( key, srv_sec );
-  fd_slow_key_update_pkt( key_next, ku_sec, key->hp );
+  fd_slow_key_t key_next[ 1 ] = { *key };
+  key_next->aead_cnt = 7UL;
+  fd_slow_key_update( key_next, ku_sec );
 
   /* RFC 9001 Section 6.1: header protection key stays fixed on Key Update. */
   FD_TEST( memcmp( key_next->hp, key->hp, FD_SLOW_KEY_SZ ) == 0 );
@@ -103,18 +102,75 @@ fuzz_key_derivation( uchar const * data,
   FD_TEST( memcmp( key_next->iv,  ku_iv, FD_SLOW_IV_SZ ) == 0 );
   FD_TEST( key_next->aead_cnt == 0UL );
 
-  uchar saved_hp[ FD_SLOW_KEY_SZ ];
-  fd_memcpy( saved_hp, key->hp, FD_SLOW_KEY_SZ );
-  fd_slow_key_update_pkt( key, ku_sec, key->hp );
-  FD_TEST( memcmp( key->hp, saved_hp, FD_SLOW_KEY_SZ ) == 0 );
-
   fd_slow_key_fini( key );
   fd_slow_key_fini( key_next );
-  fd_slow_key_zero( init_sec, sizeof(init_sec) );
-  fd_slow_key_zero( cli_sec,  sizeof(cli_sec)  );
-  fd_slow_key_zero( srv_sec,  sizeof(srv_sec)  );
-  fd_slow_key_zero( ku_sec,   sizeof(ku_sec)   );
+  fd_memzero_explicit( init_sec, sizeof(init_sec) );
+  fd_memzero_explicit( cli_sec,  sizeof(cli_sec)  );
+  fd_memzero_explicit( srv_sec,  sizeof(srv_sec)  );
+  fd_memzero_explicit( ku_sec,   sizeof(ku_sec)   );
   FD_FUZZ_MUST_BE_COVERED;
+}
+
+/* synth_plain_pkt writes an unprotected packet to g_plain and returns
+   its size, which may be too small for its header.  tile_body repeats
+   the body bytes up to sz_sel to reach large packet sizes from short
+   fuzzer inputs. */
+
+static ulong
+synth_plain_pkt( uchar const * body,
+                 ulong         body_sz,
+                 int           tile_body,
+                 ulong         sz_sel,
+                 uchar         h0,
+                 ulong         pktnum_off,
+                 ulong         pktnum ) {
+  ulong pkt_sz = fd_ulong_min( tile_body ? sz_sel : body_sz, FD_SLOW_PKT_SZ_MAX );
+  for( ulong i=0UL; i<pkt_sz; i++ ) g_plain[ i ] = body_sz ? body[ i % body_sz ] : h0;
+  uint pn_len = fd_slow_h0_pktnum_len( h0 );
+  if( pkt_sz >= pktnum_off + pn_len ) {
+    g_plain[ 0 ] = h0;
+    fd_slow_pn_write( g_plain + pktnum_off, pktnum, pn_len );
+  }
+  return pkt_sz;
+}
+
+/* test_open_fails checks that pkt, which has its header protection
+   removed, fails to authenticate, and that this wipes only the payload.
+   pkt is unchanged on return. */
+
+static void
+test_open_fails( uchar const *         pkt,
+                 ulong                 pkt_sz,
+                 ulong                 pktnum_off,
+                 ulong                 pktnum,
+                 fd_slow_key_t const * key ) {
+  ulong hdr_sz   = pktnum_off + fd_slow_h0_pktnum_len( pkt[ 0 ] );
+  int   in_bound = hdr_sz + FD_SLOW_TAG_SZ <= pkt_sz;
+  ulong c_sz     = in_bound ? pkt_sz - hdr_sz - FD_SLOW_TAG_SZ : 0UL;
+
+  fd_memcpy( g_dec, pkt, pkt_sz );
+  FD_TEST( fd_slow_pkt_decrypt( g_dec, pkt_sz, pktnum_off, pktnum, key->pkt, key->iv ) == 0UL );
+  if( !in_bound ) {
+    FD_TEST( memcmp( g_dec, pkt, pkt_sz ) == 0 );
+    return;
+  }
+  FD_TEST( memcmp( g_dec, pkt, hdr_sz ) == 0 );
+  FD_TEST( is_all_zero( g_dec + hdr_sz, c_sz ) );
+  FD_TEST( memcmp( g_dec + hdr_sz + c_sz, pkt + hdr_sz + c_sz, FD_SLOW_TAG_SZ ) == 0 );
+}
+
+/* test_open_ok checks that pkt decrypts to g_plain. */
+
+static void
+test_open_ok( uchar const *         pkt,
+              ulong                 pkt_sz,
+              ulong                 pktnum_off,
+              ulong                 pktnum,
+              fd_slow_key_t const * key ) {
+  ulong plain_sz = pkt_sz - FD_SLOW_TAG_SZ;
+  fd_memcpy( g_dec, pkt, pkt_sz );
+  FD_TEST( fd_slow_pkt_decrypt( g_dec, pkt_sz, pktnum_off, pktnum, key->pkt, key->iv ) == plain_sz );
+  FD_TEST( memcmp( g_dec, g_plain, plain_sz ) == 0 );
 }
 
 static void
@@ -123,202 +179,64 @@ fuzz_crypto_roundtrip_and_trial( uchar const * data,
                                  int           synth_large ) {
   if( size < 48UL ) return;
 
-  uchar secret[ FD_SLOW_SECRET_SZ ];
-  fd_memcpy( secret, data, FD_SLOW_SECRET_SZ );
-  ulong pktnum_raw = read_u64_le( data + 32UL );
-  ulong hdr_sel    = read_u16_le( data + 40UL );
-  ulong sz_sel     = read_u16_le( data + 42UL );
-  ulong flip_sel   = read_u16_le( data + 44UL );
+  ulong pktnum     = FD_LOAD( ulong, data + 32UL ) & FD_SLOW_PN_MAX;
+  ulong hdr_sel    = FD_LOAD( ushort, data + 40UL );
+  ulong sz_sel     = FD_LOAD( ushort, data + 42UL );
+  ulong flip_sel   = FD_LOAD( ushort, data + 44UL );
   uchar flags      = data[ 46 ];
-  uchar h0_seed    = data[ 47 ];
-
-  uchar const * rest    = data + 48UL;
-  ulong         rest_sz = size - 48UL;
-
-  ulong pktnum = pktnum_raw & FD_SLOW_PN_MAX;
-  ulong pkt_sz;
-  if( synth_large ) {
-    /* Synthesize up to maximum packet size from short fuzzer inputs. */
-    pkt_sz = (ulong)sz_sel;
-    if( pkt_sz > FD_SLOW_PKT_SZ_MAX ) pkt_sz = FD_SLOW_PKT_SZ_MAX;
-    if( rest_sz ) {
-      for( ulong i=0UL; i<pkt_sz; i++ ) g_plain[ i ] = rest[ i % rest_sz ];
-    } else {
-      fd_memset( g_plain, (int)flags, pkt_sz );
-    }
-  } else {
-    pkt_sz = rest_sz > FD_SLOW_PKT_SZ_MAX ? FD_SLOW_PKT_SZ_MAX : rest_sz;
-    if( pkt_sz ) fd_memcpy( g_plain, rest, pkt_sz );
-  }
-
-  uint  pn_len     = (uint)( h0_seed & 3U ) + 1U;
+  uchar h0         = data[ 47 ];
   ulong pktnum_off = 1UL + (hdr_sel % 48UL);
   if( flags & 1U ) {
-    pn_len     = 1U;
+    h0         = (uchar)( h0 & ~0x03U );
     pktnum_off = 1UL;
   }
-  ulong hdr_sz = pktnum_off + (ulong)pn_len;
-
-  if( pkt_sz >= hdr_sz ) {
-    g_plain[ 0 ] = (uchar)( (h0_seed & ~0x03U) | (pn_len - 1U) );
-    fd_slow_pn_write( g_plain + pktnum_off, pktnum, pn_len );
-  }
+  ulong hdr_sz = pktnum_off + fd_slow_h0_pktnum_len( h0 );
+  ulong pkt_sz = synth_plain_pkt( data + 48UL, size - 48UL, synth_large, sz_sel, h0, pktnum_off, pktnum );
 
   uchar next_secret[ FD_SLOW_SECRET_SZ ];
-  fd_slow_secret_update( next_secret, secret );
+  fd_slow_secret_update( next_secret, data );
+  fd_slow_key_t k_cur[ 1 ];
+  fd_slow_key_init( k_cur, data );
+  fd_slow_key_t k_next[ 1 ] = { *k_cur };
+  fd_slow_key_update( k_next, next_secret );
 
-  uchar pkt_key[ FD_SLOW_KEY_SZ ];
-  uchar pkt_iv [ FD_SLOW_IV_SZ  ];
-  uchar hp_key [ FD_SLOW_KEY_SZ ];
-  fd_slow_key_derive( pkt_key, pkt_iv, hp_key, secret );
-
-  fd_slow_key_t k_cur [ 1 ];
-  fd_slow_key_t k_next[ 1 ];
-  fd_slow_key_init( k_cur, secret );
-  fd_slow_key_update_pkt( k_next, next_secret, k_cur->hp );
-
-  ulong out_max = sizeof(g_enc1);
-  if( flags & 2U ) {
-    out_max = pkt_sz;
-  }
-
-  ulong enc1_sz = fd_slow_pkt_encrypt(
-      g_plain, pkt_sz, g_enc1, out_max, hdr_sz, pktnum, hp_key, pkt_key, pkt_iv );
-  ulong enc2_sz = fd_slow_pkt_encrypt_key(
-      g_plain, pkt_sz, g_enc2, out_max, hdr_sz, pktnum, k_cur );
-
-  FD_TEST( enc1_sz == enc2_sz );
-
-  if( enc1_sz == 0UL ) {
+  ulong out_max = (flags & 2U) ? pkt_sz : sizeof(g_enc1);
+  ulong enc_sz  = fd_slow_pkt_encrypt_key( g_plain, pkt_sz, g_enc1, out_max, hdr_sz, pktnum, k_cur );
+  if( enc_sz == 0UL ) {
     FD_TEST( k_cur->aead_cnt == 0UL );
-    fd_slow_key_fini( k_cur );
-    fd_slow_key_fini( k_next );
     FD_FUZZ_MUST_BE_COVERED;
     return;
   }
-
-  FD_TEST( enc1_sz == pkt_sz + FD_SLOW_TAG_SZ );
-  FD_TEST( enc1_sz <= FD_SLOW_PKT_SZ_MAX );
-  FD_TEST( memcmp( g_enc1, g_enc2, enc1_sz ) == 0 );
+  FD_TEST( enc_sz == pkt_sz + FD_SLOW_TAG_SZ );
+  FD_TEST( enc_sz <= FD_SLOW_PKT_SZ_MAX );
   FD_TEST( k_cur->aead_cnt == 1UL );
 
   /* Verify in-place encryption matches out-of-place output */
-  fd_memcpy( g_dec, g_plain, pkt_sz );
-  ulong enc_ip = fd_slow_pkt_encrypt(
-      g_dec, pkt_sz, g_dec, sizeof(g_dec), hdr_sz, pktnum, hp_key, pkt_key, pkt_iv );
-  FD_TEST( enc_ip == enc1_sz );
-  FD_TEST( memcmp( g_dec, g_enc1, enc1_sz ) == 0 );
+  fd_memcpy( g_enc2, g_plain, pkt_sz );
+  FD_TEST( fd_slow_pkt_encrypt_key( g_enc2, pkt_sz, g_enc2, sizeof(g_enc2), hdr_sz, pktnum, k_cur ) == enc_sz );
+  FD_TEST( memcmp( g_enc2, g_enc1, enc_sz ) == 0 );
 
-  ulong dec_hdr1 = fd_slow_pkt_decrypt_hdr( g_enc1, enc1_sz, pktnum_off, hp_key );
-  ulong dec_hdr2 = fd_slow_pkt_decrypt_hdr( g_enc2, enc1_sz, pktnum_off, k_cur->hp );
-  FD_TEST( dec_hdr1 == hdr_sz );
-  FD_TEST( dec_hdr2 == hdr_sz );
-  FD_TEST( memcmp( g_enc1, g_enc2, enc1_sz ) == 0 );
+  FD_TEST( fd_slow_pkt_decrypt_hdr( g_enc1, enc_sz, pktnum_off, k_cur->hp ) == hdr_sz );
   FD_TEST( memcmp( g_enc1, g_plain, hdr_sz ) == 0 );
 
-  fd_memcpy( g_snap, g_enc1, enc1_sz );
-  ulong c_sz = enc1_sz - hdr_sz - FD_SLOW_TAG_SZ;
-
-  /* Wrong-key in-place decryption must fail and wipe only the payload. */
-  ulong wrong_ip = fd_slow_pkt_decrypt_key( g_enc1, enc1_sz, pktnum_off, pktnum, k_next );
-  FD_TEST( wrong_ip == 0UL );
-  FD_TEST( k_next->aead_cnt == 1UL );
-  FD_TEST( memcmp( g_enc1, g_snap, hdr_sz ) == 0 );
-  FD_TEST( is_all_zero( g_enc1 + hdr_sz, c_sz ) );
-  FD_TEST( memcmp( g_enc1 + hdr_sz + c_sz, g_snap + hdr_sz + c_sz, FD_SLOW_TAG_SZ ) == 0 );
-
-  fd_memcpy( g_enc1, g_snap, enc1_sz );
-  ulong wrong_raw = fd_slow_pkt_decrypt( g_enc1, enc1_sz, pktnum_off, pktnum, k_next->pkt, k_next->iv );
-  FD_TEST( wrong_raw == 0UL );
-  FD_TEST( memcmp( g_enc1, g_snap, hdr_sz ) == 0 );
-  FD_TEST( is_all_zero( g_enc1 + hdr_sz, c_sz ) );
-  FD_TEST( memcmp( g_enc1 + hdr_sz + c_sz, g_snap + hdr_sz + c_sz, FD_SLOW_TAG_SZ ) == 0 );
-
-  /* Wrong-key out-of-place decryption preserves source and wipes output. */
-  fd_memcpy( g_enc1, g_snap, enc1_sz );
-  fd_memset( g_dec, 0xaa, pkt_sz );
-  ulong wrong_out = fd_slow_pkt_decrypt_out( g_dec, sizeof(g_dec), g_enc1, enc1_sz, pktnum_off, pktnum, k_next->pkt, k_next->iv );
-  FD_TEST( wrong_out == 0UL );
-  FD_TEST( memcmp( g_enc1, g_snap, enc1_sz ) == 0 );
-  FD_TEST( is_all_zero( g_dec + hdr_sz, c_sz ) );
-
-  /* Wrong packet number fails and wipes payload */
-  ulong bad_pn = (pktnum ^ 1UL) & FD_SLOW_PN_MAX;
-  ulong wrong_pn = fd_slow_pkt_decrypt( g_enc1, enc1_sz, pktnum_off, bad_pn, pkt_key, pkt_iv );
-  FD_TEST( wrong_pn == 0UL );
-  FD_TEST( memcmp( g_enc1, g_snap, hdr_sz ) == 0 );
-  FD_TEST( is_all_zero( g_enc1 + hdr_sz, c_sz ) );
-  FD_TEST( memcmp( g_enc1 + hdr_sz + c_sz, g_snap + hdr_sz + c_sz, FD_SLOW_TAG_SZ ) == 0 );
-
-  /* Valid decryption roundtrips */
-  fd_memcpy( g_enc1, g_snap, enc1_sz );
-  ulong ok_out = fd_slow_pkt_decrypt_out( g_dec, sizeof(g_dec), g_enc1, enc1_sz, pktnum_off, pktnum, pkt_key, pkt_iv );
-  FD_TEST( ok_out == pkt_sz );
-  FD_TEST( memcmp( g_dec, g_plain, pkt_sz ) == 0 );
-  FD_TEST( memcmp( g_enc1, g_snap, enc1_sz ) == 0 );
-
-  ulong ok_ip = fd_slow_pkt_decrypt( g_enc1, enc1_sz, pktnum_off, pktnum, pkt_key, pkt_iv );
-  FD_TEST( ok_ip == pkt_sz );
-  FD_TEST( memcmp( g_enc1, g_plain, pkt_sz ) == 0 );
-
-  ulong ok_key_ip = fd_slow_pkt_decrypt_key( g_enc2, enc1_sz, pktnum_off, pktnum, k_cur );
-  FD_TEST( ok_key_ip == pkt_sz );
-  FD_TEST( memcmp( g_enc2, g_plain, pkt_sz ) == 0 );
+  /* Wrong key and wrong packet number */
+  test_open_fails( g_enc1, enc_sz, pktnum_off, pktnum,                          k_next );
+  test_open_fails( g_enc1, enc_sz, pktnum_off, (pktnum ^ 1UL) & FD_SLOW_PN_MAX, k_cur  );
+  test_open_ok   ( g_enc1, enc_sz, pktnum_off, pktnum,                          k_cur  );
 
   /* Single-bit tamper check across header, ciphertext, or tag */
-  fd_memcpy( g_enc1, g_snap, enc1_sz );
-  ulong flip_idx = flip_sel % enc1_sz;
-  g_enc1[ flip_idx ] ^= (uchar)( 1U << (flags & 7U) );
-  fd_memcpy( g_enc2, g_enc1, enc1_sz );
-  ulong tamper_out = fd_slow_pkt_decrypt_out( g_dec, sizeof(g_dec), g_enc2, enc1_sz, pktnum_off, pktnum, pkt_key, pkt_iv );
-  FD_TEST( tamper_out == 0UL );
-  FD_TEST( memcmp( g_enc2, g_enc1, enc1_sz ) == 0 );
-  ulong tamper_res = fd_slow_pkt_decrypt( g_enc1, enc1_sz, pktnum_off, pktnum, pkt_key, pkt_iv );
-  FD_TEST( tamper_res == 0UL );
-  ulong tamper_pn_sz  = (ulong)fd_slow_h0_pktnum_len( g_enc2[ 0 ] ) + 1UL;
-  ulong tamper_hdr_sz = pktnum_off + tamper_pn_sz;
-  if( tamper_hdr_sz + FD_SLOW_TAG_SZ <= enc1_sz ) {
-    ulong tamper_c_sz = enc1_sz - tamper_hdr_sz - FD_SLOW_TAG_SZ;
-    FD_TEST( memcmp( g_enc1, g_enc2, tamper_hdr_sz ) == 0 );
-    FD_TEST( is_all_zero( g_enc1 + tamper_hdr_sz, tamper_c_sz ) );
-    FD_TEST( memcmp( g_enc1 + tamper_hdr_sz + tamper_c_sz,
-                     g_enc2 + tamper_hdr_sz + tamper_c_sz, FD_SLOW_TAG_SZ ) == 0 );
-  } else {
-    FD_TEST( memcmp( g_enc1, g_enc2, enc1_sz ) == 0 );
-  }
+  g_enc1[ flip_sel % enc_sz ] ^= (uchar)( 1U << (flags & 7U) );
+  test_open_fails( g_enc1, enc_sz, pktnum_off, pktnum, k_cur );
 
   /* Key-phase trial decrypt across a Key Update */
-  k_next->aead_cnt = 0UL;
-  ulong ku_enc_sz = fd_slow_pkt_encrypt_key( g_plain, pkt_sz, g_enc1, sizeof(g_enc1), hdr_sz, pktnum, k_next );
-  FD_TEST( ku_enc_sz == enc1_sz );
-  ulong ku_hdr = fd_slow_pkt_decrypt_hdr( g_enc1, ku_enc_sz, pktnum_off, k_cur->hp );
-  FD_TEST( ku_hdr == hdr_sz );
-  fd_memcpy( g_snap, g_enc1, ku_enc_sz );
-  fd_memset( g_dec, 0xaa, pkt_sz );
-  FD_TEST( fd_slow_pkt_decrypt_out( g_dec, sizeof(g_dec), g_snap, ku_enc_sz, pktnum_off, pktnum, k_cur->pkt, k_cur->iv ) == 0UL );
-  FD_TEST( memcmp( g_snap, g_enc1, ku_enc_sz ) == 0 );
-  FD_TEST( is_all_zero( g_dec + hdr_sz, c_sz ) );
-  FD_TEST( fd_slow_pkt_decrypt_key( g_enc1, ku_enc_sz, pktnum_off, pktnum, k_cur ) == 0UL );
-  FD_TEST( memcmp( g_enc1, g_snap, hdr_sz ) == 0 );
-  FD_TEST( is_all_zero( g_enc1 + hdr_sz, c_sz ) );
-  FD_TEST( memcmp( g_enc1 + hdr_sz + c_sz, g_snap + hdr_sz + c_sz, FD_SLOW_TAG_SZ ) == 0 );
-  fd_memcpy( g_enc1, g_snap, ku_enc_sz );
-  FD_TEST( fd_slow_pkt_decrypt_key( g_enc1, ku_enc_sz, pktnum_off, pktnum, k_next ) == pkt_sz );
-  FD_TEST( memcmp( g_enc1, g_plain, pkt_sz ) == 0 );
+  FD_TEST( fd_slow_pkt_encrypt_key( g_plain, pkt_sz, g_enc1, sizeof(g_enc1), hdr_sz, pktnum, k_next ) == enc_sz );
+  FD_TEST( fd_slow_pkt_decrypt_hdr( g_enc1, enc_sz, pktnum_off, k_cur->hp ) == hdr_sz );
+  test_open_fails( g_enc1, enc_sz, pktnum_off, pktnum, k_cur  );
+  test_open_ok   ( g_enc1, enc_sz, pktnum_off, pktnum, k_next );
 
-  /* RFC 9001 Section 6.6 AEAD limits */
+  /* RFC 9001 Section 6.6 confidentiality limit */
   k_cur->aead_cnt = FD_SLOW_AEAD_CONF_LIMIT;
-  FD_TEST( fd_slow_key_conf_limit_reached( k_cur ) );
-  FD_TEST( fd_slow_pkt_encrypt_key( g_plain, pkt_sz, g_enc1, sizeof(g_enc1), hdr_sz, pktnum, k_cur ) == 0UL );
-
-  k_cur->aead_cnt = FD_SLOW_AEAD_INTG_LIMIT;
-  FD_TEST( fd_slow_key_intg_limit_reached( k_cur->aead_cnt ) );
-  fd_memcpy( g_enc1, g_snap, ku_enc_sz );
-  FD_TEST( fd_slow_pkt_decrypt_key( g_enc1, ku_enc_sz, pktnum_off, pktnum, k_cur ) == 0UL );
-  FD_TEST( memcmp( g_enc1, g_snap, ku_enc_sz ) == 0 );
-
-  fd_slow_key_fini( k_cur );
-  fd_slow_key_fini( k_next );
+  FD_TEST( fd_slow_pkt_encrypt_key( g_plain, pkt_sz, g_enc2, sizeof(g_enc2), hdr_sz, pktnum, k_cur ) == 0UL );
   FD_FUZZ_MUST_BE_COVERED;
 }
 
@@ -327,15 +245,14 @@ fuzz_raw_bounds( uchar const * data,
                  ulong         size ) {
   if( size < 24UL ) return;
 
-  ulong arg0   = read_u64_le( data );
-  ulong arg1   = read_u64_le( data + 8UL );
-  ulong arg2   = read_u64_le( data + 16UL );
+  ulong arg0   = FD_LOAD( ulong, data );
+  ulong arg1   = FD_LOAD( ulong, data + 8UL );
+  ulong arg2   = FD_LOAD( ulong, data + 16UL );
   uchar const * body = data + 24UL;
   ulong body_sz = size - 24UL;
   if( body_sz > FD_SLOW_PKT_SZ_MAX + 32UL ) body_sz = FD_SLOW_PKT_SZ_MAX + 32UL;
 
-  static uchar const zkey[ FD_SLOW_KEY_SZ ] = { 0x11, 0x22, 0x33, 0x44 };
-  static uchar const ziv [ FD_SLOW_IV_SZ  ] = { 0x55, 0x66, 0x77, 0x88 };
+  fd_slow_key_t key[ 1 ] = {{ .pkt = { 0x11, 0x22, 0x33, 0x44 }, .iv = { 0x55, 0x66, 0x77, 0x88 }, .hp = { 0x11, 0x22, 0x33, 0x44 } }};
 
   ulong pkt_sz     = body_sz;
   ulong hdr_sz     = arg0 % (pkt_sz + 32UL);
@@ -343,50 +260,28 @@ fuzz_raw_bounds( uchar const * data,
   ulong out_max    = arg2 % (sizeof(g_enc1) + 1UL);
   ulong pktnum     = arg2;
 
-  if( pkt_sz ) fd_memcpy( g_plain, body, pkt_sz );
-  (void)fd_slow_pkt_encrypt( g_plain, pkt_sz, g_enc1, out_max, hdr_sz, pktnum, zkey, zkey, ziv );
+  fd_memcpy( g_plain, body, pkt_sz );
+  (void)fd_slow_pkt_encrypt_key( g_plain, pkt_sz, g_enc1, out_max, hdr_sz, pktnum, key );
 
-  if( pkt_sz ) fd_memcpy( g_enc2, body, pkt_sz );
-  (void)fd_slow_pkt_decrypt_hdr( g_enc2, pkt_sz, pktnum_off, zkey );
+  fd_memcpy( g_enc2, body, pkt_sz );
+  (void)fd_slow_pkt_decrypt_hdr( g_enc2, pkt_sz, pktnum_off, key->hp );
 
-  if( pkt_sz ) fd_memcpy( g_snap, g_enc2, pkt_sz );
-  ulong dec_res = fd_slow_pkt_decrypt( g_enc2, pkt_sz, pktnum_off, pktnum, zkey, ziv );
-  if( dec_res == 0UL && pkt_sz ) {
-    int bounds_ok = (pkt_sz <= FD_SLOW_PKT_SZ_MAX) &&
-                    (pktnum <= FD_SLOW_PN_MAX) &&
-                    (pktnum_off >= 1UL && pktnum_off < pkt_sz);
-    ulong b_hdr_sz = 0UL;
-    if( bounds_ok ) {
-      ulong pn_sz = (ulong)fd_slow_h0_pktnum_len( g_snap[ 0 ] ) + 1UL;
-      if( pn_sz > pkt_sz - pktnum_off ) {
-        bounds_ok = 0;
-      } else {
-        b_hdr_sz = pktnum_off + pn_sz;
-        if( pkt_sz - b_hdr_sz < FD_SLOW_TAG_SZ ) bounds_ok = 0;
-      }
+  if( pktnum_off >= 1UL && pktnum_off < pkt_sz && pkt_sz <= FD_SLOW_PKT_SZ_MAX && pktnum <= FD_SLOW_PN_MAX ) {
+    fd_memcpy( g_dec, g_enc2, pkt_sz );
+    if( !fd_slow_pkt_decrypt( g_dec, pkt_sz, pktnum_off, pktnum, key->pkt, key->iv ) ) {
+      test_open_fails( g_enc2, pkt_sz, pktnum_off, pktnum, key );
     }
-    if( bounds_ok ) {
-      ulong b_c_sz = pkt_sz - b_hdr_sz - FD_SLOW_TAG_SZ;
-      FD_TEST( memcmp( g_enc2, g_snap, b_hdr_sz ) == 0 );
-      FD_TEST( is_all_zero( g_enc2 + b_hdr_sz, b_c_sz ) );
-      FD_TEST( memcmp( g_enc2 + b_hdr_sz + b_c_sz,
-                       g_snap + b_hdr_sz + b_c_sz, FD_SLOW_TAG_SZ ) == 0 );
-    } else {
-      FD_TEST( memcmp( g_enc2, g_snap, pkt_sz ) == 0 );
-    }
-  }
-
-  if( pkt_sz ) fd_memcpy( g_enc1, g_snap, pkt_sz );
-  (void)fd_slow_pkt_decrypt_out( g_dec, out_max, g_snap, pkt_sz, pktnum_off, pktnum, zkey, ziv );
-  if( pkt_sz ) {
-    FD_TEST( memcmp( g_snap, g_enc1, pkt_sz ) == 0 );
+  } else {
+    fd_memcpy( g_enc1, g_enc2, pkt_sz );
+    FD_TEST( fd_slow_pkt_decrypt( g_enc2, pkt_sz, pktnum_off, pktnum, key->pkt, key->iv ) == 0UL );
+    FD_TEST( memcmp( g_enc2, g_enc1, pkt_sz ) == 0 );
   }
 
   /* Oversized packet rejection */
-  FD_TEST( fd_slow_pkt_encrypt( g_plain, FD_SLOW_PKT_SZ_MAX - FD_SLOW_TAG_SZ + 1UL,
-                                g_enc1, sizeof(g_enc1), 10UL, 0UL, zkey, zkey, ziv ) == 0UL );
-  FD_TEST( fd_slow_pkt_decrypt_hdr( g_enc1, FD_SLOW_PKT_SZ_MAX + 1UL, 5UL, zkey ) == 0UL );
-  FD_TEST( fd_slow_pkt_decrypt( g_enc1, FD_SLOW_PKT_SZ_MAX + 1UL, 5UL, 0UL, zkey, ziv ) == 0UL );
+  FD_TEST( fd_slow_pkt_encrypt_key( g_plain, FD_SLOW_PKT_SZ_MAX - FD_SLOW_TAG_SZ + 1UL,
+                                    g_enc1, sizeof(g_enc1), 10UL, 0UL, key ) == 0UL );
+  FD_TEST( fd_slow_pkt_decrypt_hdr( g_enc1, FD_SLOW_PKT_SZ_MAX + 1UL, 5UL, key->hp ) == 0UL );
+  FD_TEST( fd_slow_pkt_decrypt( g_enc1, FD_SLOW_PKT_SZ_MAX + 1UL, 5UL, 0UL, key->pkt, key->iv ) == 0UL );
   FD_FUZZ_MUST_BE_COVERED;
 }
 

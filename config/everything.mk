@@ -452,19 +452,19 @@ make-tool = $(eval $(call _make-tool,$(1),$(2),$(3)))
 rfiles = $(filter-out $(patsubst %/,%,$(wildcard $(1)*/ $(1).[!.]*/ $(1)..?*/)),$(wildcard $(1)* $(1).[!.]* $(1)..?*)) $(foreach d,$(wildcard $(1)*/ $(1).[!.]*/ $(1)..?*/),$(call rfiles,$(d)))
 
 ##############################
-# Usage: $(call make-proof,name,source_file)
+# Usage: $(call make-proof,name,source_file[,cbmc_flags])
 
 define _make-proof
 
 .PHONY: $(1)
 $(1):
-	$(CBMC) $(MKPATH)$(2) --c17 -DCBMC --function cbmc_main
+	$(CBMC) $(MKPATH)$(2) --c17 -DCBMC --function cbmc_main $(3)
 
 proof: $(1)
 
 endef
 
-make-proof = $(eval $(call _make-proof,$(1),$(2)))
+make-proof = $(eval $(call _make-proof,$(1),$(2),$(3)))
 
 ##############################
 ## GENERIC RULES

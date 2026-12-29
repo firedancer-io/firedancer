@@ -3,13 +3,13 @@
 
 /* fd_slow_ip_guard.h -- Per-IPv4 and /24 handshake slot admission guard
 
-   Enforces per-IPv4 and per-/24 handshake quotas using keyed
-   SipHash-1-3 tables.  An IP exceeding its cap can only self-evict its
-   own oldest slot, and an unverified Initial can never evict a verified
+   Enforces per-IPv4 and per-/24 handshake quotas using a table keyed by
+   SipHash-1-3.  An IP exceeding its cap can only self-evict its own
+   oldest slot, and an unverified Initial can never evict a verified
    handshake slot. */
 
 #include "fd_slow_base.h"
-#include "../../util/bits/fd_bits.h"
+#include "../../util/log/fd_log.h"
 
 /* Constants **********************************************************/
 
@@ -31,7 +31,7 @@
 #define FD_SLOW_IP_GUARD_ERR_SUBNET_LIMIT     (-3)
 #define FD_SLOW_IP_GUARD_ERR_POOL_FULL        (-4)
 
-#define FD_SLOW_IP_GUARD_ALIGN                (64UL)
+#define FD_SLOW_IP_GUARD_ALIGN                (128UL)
 
 /* Configuration ******************************************************/
 
@@ -46,80 +46,92 @@ struct fd_slow_ip_guard_cfg {
 
 typedef struct fd_slow_ip_guard_cfg fd_slow_ip_guard_cfg_t;
 
-/* Internal structures */
+/* Internal structures ************************************************/
 
-struct __attribute__((aligned(32))) fd_slow_ip_guard_entry {
-  uint key;        /* IPv4 address or /24 prefix (network byte order) */
-  uint bucket;     /* hash bucket index */
-  uint chain_prev; /* hash chain previous entry */
-  uint chain_next; /* hash chain next entry */
-  uint hs_head;    /* oldest slot for this key */
-  uint hs_tail;    /* newest slot for this key */
-  uint hs_cnt;     /* active slots for this key */
-  uint free_next;  /* free-list next when unallocated */
-};
-
-typedef struct fd_slow_ip_guard_entry fd_slow_ip_guard_entry_t;
-
-FD_STATIC_ASSERT( sizeof(fd_slow_ip_guard_entry_t) == 32UL, fengshui );
+/* fd_slow_ip_guard_slot_t tracks one handshake.  An active slot is in
+   the FIFO of its source IP and in the global FIFO of its verified
+   state. */
 
 struct __attribute__((aligned(64))) fd_slow_ip_guard_slot {
-  uint  ip4;
-  uint  ip_entry_idx;
-  uint  s24_entry_idx;
+  uint  next;      /* global FIFO, or slot pool free list */
+  uint  prev;
+  uint  ip_next;   /* per-IP FIFO */
   uint  ip_prev;
-  uint  ip_next;
-  uint  s24_prev;
-  uint  s24_next;
-  uint  glob_prev;
-  uint  glob_next;
-  uint  free_next;
-  long  birthtime;
-  long  verified_ts;
-  uint  active   : 1;
-  uint  verified : 1;
+  uint  ip_entry;  /* source counter indices */
+  uint  s24_entry;
+  long  birth_ts;  /* admission time */
+  long  fifo_ts;   /* time added to the current global FIFO */
+  uchar active;
+  uchar verified;
 };
 
 typedef struct fd_slow_ip_guard_slot fd_slow_ip_guard_slot_t;
 
-FD_STATIC_ASSERT( sizeof(fd_slow_ip_guard_slot_t) == 64UL, fengshui );
+#define DLIST_NAME  fd_slow_ip_guard_fifo
+#define DLIST_ELE_T fd_slow_ip_guard_slot_t
+#define DLIST_IDX_T uint
+#include "../../util/tmpl/fd_dlist.c"
 
-struct __attribute__((aligned(64))) fd_slow_ip_guard {
-  /* SipHash-1-3 hash key (zeroized on delete) */
-  ulong sip_k0;
-  ulong sip_k1;
+#define DLIST_NAME  fd_slow_ip_guard_ip_fifo
+#define DLIST_ELE_T fd_slow_ip_guard_slot_t
+#define DLIST_IDX_T uint
+#define DLIST_NEXT  ip_next
+#define DLIST_PREV  ip_prev
+#include "../../util/tmpl/fd_dlist.c"
 
-  /* Configuration */
-  uint  max_hs;
-  uint  chain_cnt;          /* hash bucket count, power of 2 at least twice max_hs */
-  uint  max_hs_per_ip;
-  uint  max_hs_per_slash24; /* 0 disables subnet limit */
-  long  per_ip_evict_min_age_ns;
-  long  unverified_ttl_ns;
-  long  hs_ttl_ns;
+#define POOL_NAME  fd_slow_ip_guard_slot_pool
+#define POOL_T     fd_slow_ip_guard_slot_t
+#define POOL_IDX_T uint
+#include "../../util/tmpl/fd_pool.c"
 
-  /* Occupancy & FIFO queues */
-  uint  active_cnt;
-  uint  unverified_cnt;
-  uint  verified_cnt;
-  uint  free_head;
-  uint  unverified_head;
-  uint  unverified_tail;
-  uint  verified_head;
-  uint  verified_tail;
+/* fd_slow_ip_guard_key_t identifies the source of a handshake, either an
+   IPv4 address or a /24.  Carrying the SipHash of src lets one hash
+   serve lookup, insert and remove. */
 
-  /* Entry pools */
-  uint  ip_free_head;
-  uint  ip_used_cnt;
-  uint  s24_free_head;
-  uint  s24_used_cnt;
+struct fd_slow_ip_guard_key {
+  ulong src;  /* IPv4 address, or fd_slow_ip_guard_s24_src */
+  ulong hash;
+};
 
-  /* Byte offsets from start of guard */
-  ulong slots_off;
-  ulong ip_entries_off;
-  ulong ip_buckets_off;
-  ulong s24_entries_off;
-  ulong s24_buckets_off;
+typedef struct fd_slow_ip_guard_key fd_slow_ip_guard_key_t;
+
+/* fd_slow_ip_guard_entry_t counts the active slots of one source.  It
+   exists while cnt>0. */
+
+struct fd_slow_ip_guard_entry {
+  fd_slow_ip_guard_key_t     key;
+  uint                       next;  /* hash chain, or entry pool free list */
+  uint                       prev;
+  uint                       cnt;
+  fd_slow_ip_guard_ip_fifo_t hs[1]; /* slots of an IPv4 address, oldest first (unused for /24) */
+};
+
+typedef struct fd_slow_ip_guard_entry fd_slow_ip_guard_entry_t;
+
+#define POOL_NAME  fd_slow_ip_guard_entry_pool
+#define POOL_T     fd_slow_ip_guard_entry_t
+#define POOL_IDX_T uint
+#include "../../util/tmpl/fd_pool.c"
+
+#define MAP_NAME             fd_slow_ip_guard_map
+#define MAP_ELE_T            fd_slow_ip_guard_entry_t
+#define MAP_KEY_T            fd_slow_ip_guard_key_t
+#define MAP_IDX_T            uint
+#define MAP_KEY_EQ(a,b)      ((a)->src==(b)->src)
+#define MAP_KEY_HASH(k,seed) ((void)(seed), (k)->hash)
+#define MAP_OPTIMIZE_RANDOM_ACCESS_REMOVAL 1
+#include "../../util/tmpl/fd_map_chain.c"
+
+struct __attribute__((aligned(FD_SLOW_IP_GUARD_ALIGN))) fd_slow_ip_guard {
+  ulong                      sip_k0;     /* SipHash-1-3 key (zeroized on delete) */
+  ulong                      sip_k1;
+  fd_slow_ip_guard_cfg_t     cfg;        /* with defaults resolved */
+
+  fd_slow_ip_guard_fifo_t    fifo[2];    /* active slots, oldest first, indexed by verified */
+
+  fd_slow_ip_guard_slot_t *  slots;      /* pool of max_hs, all acquired slots are active */
+  fd_slow_ip_guard_entry_t * entries;    /* pool of one per IP and one per /24 for each slot */
+  fd_slow_ip_guard_map_t *   map;        /* key -> entry */
 };
 
 typedef struct fd_slow_ip_guard fd_slow_ip_guard_t;
@@ -136,6 +148,14 @@ FD_PROTOTYPES_BEGIN
 FD_FN_CONST static inline uint
 fd_slow_ip4_slash24( uint ip4_net ) {
   return ip4_net & fd_uint_bswap( 0xffffff00U );
+}
+
+/* fd_slow_ip_guard_s24_src returns the source id of the /24 containing
+   ip4.  Bit 32 keeps it distinct from any IPv4 address. */
+
+FD_FN_CONST static inline ulong
+fd_slow_ip_guard_s24_src( uint ip4 ) {
+  return (1UL<<32) | (ulong)fd_slow_ip4_slash24( ip4 );
 }
 
 /* fd_slow_ip_guard_cfg_default returns the default handshake guard
@@ -168,7 +188,8 @@ FD_FN_CONST ulong
 fd_slow_ip_guard_footprint( uint max_hs );
 
 /* fd_slow_ip_guard_new formats shmem as a guard using cfg and the
-   SipHash-1-3 key.  Returns the guard on success, or NULL on error. */
+   SipHash-1-3 key.  Returns a guard that is ready to use without a join,
+   or NULL on error. */
 
 fd_slow_ip_guard_t *
 fd_slow_ip_guard_new( void *                         shmem,
@@ -184,8 +205,10 @@ fd_slow_ip_guard_delete( fd_slow_ip_guard_t * guard );
 
 /* Core Operations ****************************************************/
 
-/* fd_slow_ip_guard_evict_victim checks handshake admission and any
-   eviction victim before Initial decryption.  Returns a guard status. */
+/* fd_slow_ip_guard_evict_victim checks whether a handshake from ip4
+   would be admitted.  Sets *out_victim_idx, which is required, to the
+   slot that admission would evict, or IDX_NULL if none.  Returns OK or
+   EVICT_* if admission would succeed, and ERR_* otherwise. */
 
 int
 fd_slow_ip_guard_evict_victim( fd_slow_ip_guard_t const * guard,
@@ -195,7 +218,8 @@ fd_slow_ip_guard_evict_victim( fd_slow_ip_guard_t const * guard,
                                uint *                     out_victim_idx );
 
 /* fd_slow_ip_guard_admit admits a slot for ip4, reporting any evicted
-   slot for caller teardown.  Returns status; no-op on error. */
+   slot for caller teardown (out_evicted_idx may be NULL).  Returns
+   status; no-op on error. */
 
 int
 fd_slow_ip_guard_admit( fd_slow_ip_guard_t * guard,
@@ -206,7 +230,8 @@ fd_slow_ip_guard_admit( fd_slow_ip_guard_t * guard,
                         uint *               out_evicted_idx );
 
 /* fd_slow_ip_guard_mark_verified promotes an active unverified slot to
-   the global verified FIFO queue at timestamp now (idempotent). */
+   the global verified FIFO queue at timestamp now (idempotent).
+   Returns OK, or ERR_INVAL if hs_idx is not an active slot. */
 
 int
 fd_slow_ip_guard_mark_verified( fd_slow_ip_guard_t * guard,
@@ -214,7 +239,8 @@ fd_slow_ip_guard_mark_verified( fd_slow_ip_guard_t * guard,
                                 long                 now );
 
 /* fd_slow_ip_guard_release releases an active handshake slot and frees
-   any emptied IPv4 or /24 table entries. */
+   any emptied IPv4 or /24 table entries.  Returns OK, or ERR_INVAL if
+   hs_idx is not an active slot. */
 
 int
 fd_slow_ip_guard_release( fd_slow_ip_guard_t * guard,
@@ -241,11 +267,12 @@ fd_slow_ip_guard_slash24_cnt( fd_slow_ip_guard_t const * guard,
 
 FD_FN_PURE static inline uint
 fd_slow_ip_guard_active_cnt( fd_slow_ip_guard_t const * guard ) {
-  return guard ? guard->active_cnt : 0U;
+  return (uint)fd_slow_ip_guard_slot_pool_used( guard->slots );
 }
 
 /* fd_slow_ip_guard_verify validates all internal lists, hash chains,
-   and counts of guard.  Returns 0 if valid, non-zero otherwise. */
+   and counts of guard.  Returns 0 if valid, -1 otherwise (logs
+   details). */
 
 int
 fd_slow_ip_guard_verify( fd_slow_ip_guard_t const * guard );

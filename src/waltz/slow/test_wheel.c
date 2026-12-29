@@ -50,12 +50,11 @@ assert_singleton_bucket( uint idx ) {
 static void
 new_wheel( long now ) {
   fd_memset( pool, 0, sizeof(pool) );
-  FD_TEST( fd_wheel_new( wheel, pool, now )==wheel );
+  fd_wheel_init( wheel, pool, now );
 }
 
 static void
 assert_empty_map( fd_wheel_t const * w ) {
-  FD_TEST( fd_wheel_is_empty( w ) );
   FD_TEST( fd_wheel_cnt( w )==0UL );
   FD_TEST( fd_wheel_next_deadline( w )==LONG_MAX );
   for( uint lvl=0U; lvl<FD_WHEEL_LEVEL_CNT; lvl++ ) {
@@ -75,22 +74,10 @@ FD_UNIT_TEST( lifecycle ) {
 
   FD_TEST( wheel->pool==pool );
   FD_TEST( wheel->base==base );
-  FD_TEST( fd_wheel_range()==FD_WHEEL_RANGE( FD_WHEEL_LEVEL_CNT-1 ) );
   assert_empty_map( wheel );
 
-  long top_base = (long)fd_ulong_align_dn( (ulong)base, (ulong)FD_WHEEL_BUCKET( FD_WHEEL_LEVEL_CNT-1 ) );
-  FD_TEST( !fd_wheel_insert_is_safe( wheel, base-1L ) );
-  FD_TEST(  fd_wheel_insert_is_safe( wheel, base ) );
-  FD_TEST(  fd_wheel_insert_is_safe( wheel, top_base+fd_wheel_range()-1L ) );
-  FD_TEST( !fd_wheel_insert_is_safe( wheel, top_base+fd_wheel_range() ) );
-  FD_TEST( !fd_wheel_insert_is_safe( wheel, LONG_MAX ) );
-  FD_TEST( !fd_wheel_insert_is_safe( wheel, LONG_MIN ) );
-
-  FD_TEST( fd_wheel_delete( wheel )==wheel );
+  fd_wheel_fini( wheel );
   FD_TEST( wheel->pool==NULL );
-  FD_TEST( wheel->base==LONG_MAX );
-  FD_TEST( !fd_wheel_insert_is_safe( wheel, LONG_MAX-1L ) );
-  FD_TEST(  fd_wheel_insert_is_safe( wheel, LONG_MAX ) );
 }
 
 FD_UNIT_TEST( insert_levels ) {
@@ -138,7 +125,7 @@ FD_UNIT_TEST( insert_clamps ) {
   new_wheel( 7777777L );
   long base     = wheel->base;
   long top_base = (long)fd_ulong_align_dn( (ulong)base, (ulong)FD_WHEEL_BUCKET( FD_WHEEL_LEVEL_CNT-1 ) );
-  long max_dead = top_base + fd_wheel_range() - 1L;
+  long max_dead = top_base + FD_WHEEL_RANGE( 3 ) - 1L;
 
   struct {
     uint idx;
@@ -148,7 +135,7 @@ FD_UNIT_TEST( insert_clamps ) {
   } cases[] = {
     { 0U, LONG_MIN,                   base,     0U },
     { 1U, base-1234L,                 base,     0U },
-    { 2U, top_base+fd_wheel_range(),  max_dead, FD_WHEEL_LEVEL_CNT-1U },
+    { 2U, top_base+FD_WHEEL_RANGE( 3 ), max_dead, FD_WHEEL_LEVEL_CNT-1U },
     { 3U, LONG_MAX,                   max_dead, FD_WHEEL_LEVEL_CNT-1U }
   };
 
@@ -160,7 +147,7 @@ FD_UNIT_TEST( insert_clamps ) {
     assert_singleton_bucket( cases[ i ].idx );
     /* Clamped top-level timer must not wrap onto the current slot. */
     if( cases[ i ].level==FD_WHEEL_LEVEL_CNT-1U ) {
-      FD_TEST( fd_wheel_next_deadline( wheel )==top_base + fd_wheel_range() );
+      FD_TEST( fd_wheel_next_deadline( wheel )==top_base + FD_WHEEL_RANGE( 3 ) );
     }
   }
 }
@@ -364,7 +351,7 @@ FD_UNIT_TEST( advance_large_jump ) {
   FD_TEST( pool[ 3 ].level==3U );
 
   struct callback_log log[1] = {{0}};
-  drain_wheel( wheel, 2L*fd_wheel_range(), log );
+  drain_wheel( wheel, 2L*FD_WHEEL_RANGE( 3 ), log );
 
   FD_TEST( log->cnt==4U );
   uint seen[ 4 ] = {0};
@@ -706,6 +693,18 @@ oracle_cb( void *             vctx,
   st->fired_cnt++;
 }
 
+/* oracle_min_end returns the earliest end of a bucket with an active
+   timer, or LONG_MAX if there is none. */
+
+static long
+oracle_min_end( struct oracle_state const * st ) {
+  long min = LONG_MAX;
+  for( uint i=0U; i<TEST_POOL_CNT; i++ ) {
+    if( st->active[ i ] ) min = fd_long_min( min, st->exp_end[ i ] );
+  }
+  return min;
+}
+
 FD_UNIT_TEST( randomized_oracle ) {
   fd_rng_t _rng[1];
   fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 0x510CAFEU, 0UL ) );
@@ -722,14 +721,9 @@ FD_UNIT_TEST( randomized_oracle ) {
     if( op < 4U ) {
       uint idx = fd_rng_uint( rng ) % TEST_POOL_CNT;
       if( !st->active[ idx ] ) {
-        long off;
-        uint bucket_pick = fd_rng_uint( rng ) % 5U;
-        if( bucket_pick==0U )      off = (long)(fd_rng_ulong( rng ) % (ulong)FD_WHEEL_RANGE( 0 ));
-        else if( bucket_pick==1U ) off = (long)(fd_rng_ulong( rng ) % (ulong)FD_WHEEL_RANGE( 1 ));
-        else if( bucket_pick==2U ) off = (long)(fd_rng_ulong( rng ) % (ulong)FD_WHEEL_RANGE( 2 ));
-        else if( bucket_pick==3U ) off = (long)(fd_rng_ulong( rng ) % (ulong)FD_WHEEL_RANGE( 3 ));
-        else                       off = (long)(fd_rng_ulong( rng ) % (2UL * (ulong)FD_WHEEL_RANGE( 3 ))) - 100000L;
-
+        uint pick = fd_rng_uint( rng ) % 5U;
+        long off  = pick<FD_WHEEL_LEVEL_CNT ? (long)(fd_rng_ulong( rng ) % (ulong)FD_WHEEL_RANGE( pick ))
+                                            : (long)(fd_rng_ulong( rng ) % (2UL * (ulong)FD_WHEEL_RANGE( 3 ))) - 100000L;
         insert_timer( idx, wheel->base + off );
         uint lvl = (uint)pool[ idx ].level;
         ulong b  = (ulong)FD_WHEEL_BUCKET( lvl );
@@ -766,27 +760,21 @@ FD_UNIT_TEST( randomized_oracle ) {
       active_cnt -= n;
       long aligned_now = (long)fd_ulong_align_dn( (ulong)now, (ulong)FD_WHEEL_BUCKET( 0 ) );
       if( n < budget ) {
-        FD_TEST( wheel->base >= aligned_now || active_cnt==0UL );
-        for( uint i=0U; i<TEST_POOL_CNT; i++ ) {
-          if( st->active[ i ] ) FD_TEST( st->exp_end[ i ] > aligned_now );
-        }
+        FD_TEST( wheel->base >= aligned_now );
+        FD_TEST( oracle_min_end( st ) > aligned_now );
       }
     }
 
     FD_TEST( fd_wheel_cnt( wheel )==active_cnt );
-    long min_exp = LONG_MAX;
-    for( uint i=0U; i<TEST_POOL_CNT; i++ ) {
-      if( st->active[ i ] && st->exp_end[ i ] < min_exp ) min_exp = st->exp_end[ i ];
-    }
     if( wheel->base==wheel->insert_base ) {
-      FD_TEST( fd_wheel_next_deadline( wheel )==min_exp );
+      FD_TEST( fd_wheel_next_deadline( wheel )==oracle_min_end( st ) );
     } else if( active_cnt > 0UL ) {
       FD_TEST( fd_wheel_next_deadline( wheel )<=wheel->insert_base );
     }
   }
 
   fd_wheel_timer_t * t;
-  while( (t = fd_wheel_pop_expired( wheel, now + 2L * fd_wheel_range() )) ) {
+  while( (t = fd_wheel_pop_expired( wheel, now + 2L * FD_WHEEL_RANGE( 3 ) )) ) {
     oracle_cb( st, t );
   }
   assert_empty_map( wheel );
@@ -801,7 +789,7 @@ FD_UNIT_TEST( persistent_cursor_o1_rearm_and_sibling_remove ) {
   static uchar            tag[ N_TOT ];
   fd_wheel_t wheel[ 1 ];
   long t0 = 1000000000L;
-  fd_wheel_new( wheel, big_pool, t0 );
+  fd_wheel_init( wheel, big_pool, t0 );
 
   /* Drain expired timers in small chunks while re-arming each into the future. */
   for( uint i=0U; i<N_EXP; i++ ) {

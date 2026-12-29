@@ -27,8 +27,15 @@ create_guard( fd_slow_ip_guard_cfg_t const * cfg,
   return g;
 }
 
+static uint
+verified_cnt( fd_slow_ip_guard_t const * g ) {
+  uint cnt = 0U;
+  for( uint i=0U; i<g->cfg.max_hs; i++ ) cnt += g->slots[ i ].active && g->slots[ i ].verified;
+  return cnt;
+}
+
 FD_UNIT_TEST( lifecycle_and_zeroization ) {
-  FD_TEST( fd_slow_ip_guard_align() == 64UL );
+  FD_TEST( fd_slow_ip_guard_align() == 128UL );
   FD_TEST( fd_slow_ip_guard_footprint( 0U ) == 0UL );
   FD_TEST( fd_slow_ip_guard_footprint( FD_SLOW_IP_GUARD_MAX_HS_LIMIT + 1U ) == 0UL );
 
@@ -208,9 +215,8 @@ FD_UNIT_TEST( verified_vs_unverified_priority ) {
     FD_TEST( fd_slow_ip_guard_admit( g, make_ip4( 10, 0, 1, (uchar)i ), 1, 100L, &ver_slots[ i ], &ev ) == FD_SLOW_IP_GUARD_OK );
     FD_TEST( fd_slow_ip_guard_admit( g, make_ip4( 10, 0, 2, (uchar)i ), 0, 100L, &unv_slots[ i ], &ev ) == FD_SLOW_IP_GUARD_OK );
   }
-  FD_TEST( g->active_cnt == 16U );
-  FD_TEST( g->verified_cnt == 8U );
-  FD_TEST( g->unverified_cnt == 8U );
+  FD_TEST( fd_slow_ip_guard_active_cnt( g ) == 16U );
+  FD_TEST( verified_cnt( g ) == 8U );
 
   /* Unverified Initial rejected while existing unverified slots are fresh */
   uint victim = 0U;
@@ -222,8 +228,8 @@ FD_UNIT_TEST( verified_vs_unverified_priority ) {
     FD_TEST( fd_slow_ip_guard_admit( g, make_ip4( 10, 0, 4, (uchar)i ), 1, 200L, &hs, &ev ) == FD_SLOW_IP_GUARD_OK );
     FD_TEST( ev == unv_slots[ i ] );
   }
-  FD_TEST( g->verified_cnt == 16U );
-  FD_TEST( g->unverified_cnt == 0U );
+  FD_TEST( fd_slow_ip_guard_active_cnt( g ) == 16U );
+  FD_TEST( verified_cnt( g ) == 16U );
 
   /* Unverified Initial cannot evict verified slots regardless of age */
   uint hs = 0U;
@@ -247,8 +253,9 @@ FD_UNIT_TEST( hash_collision_stress_siphash13 ) {
 
   fd_slow_ip_guard_t * g = create_guard( &cfg, 0x0f1e2d3c4b5a6978UL, 0x8796a5b4c3d2e1f0UL );
 
-  /* Multiples of chain_cnt would collide in bucket 0 under an unkeyed hash */
-  uint step = g->chain_cnt;
+  /* Multiples of chain_cnt would collide in chain 0 under an unkeyed hash */
+  ulong chain_cnt = fd_slow_ip_guard_map_chain_cnt( g->map );
+  uint  step      = (uint)chain_cnt;
   for( uint i=0U; i<max_hs; i++ ) {
     uint ip = i * step;
     uint hs = 0U;
@@ -257,15 +264,14 @@ FD_UNIT_TEST( hash_collision_stress_siphash13 ) {
   }
 
   /* SipHash-1-3 keeps maximum chain length bounded */
-  uint const *                     buckets = (uint const *)( (uchar const *)g + g->ip_buckets_off );
-  fd_slow_ip_guard_entry_t const * entries = (fd_slow_ip_guard_entry_t const *)( (uchar const *)g + g->ip_entries_off );
-  uint max_chain = 0U;
-  for( uint b=0U; b<g->chain_cnt; b++ ) {
+  uint const * chains    = fd_slow_ip_guard_map_private_chain_const( g->map );
+  uint         max_chain = 0U;
+  for( ulong c=0UL; c<chain_cnt; c++ ) {
     uint len = 0U;
-    for( uint idx=buckets[ b ]; idx!=FD_SLOW_IP_GUARD_IDX_NULL; idx=entries[ idx ].chain_next ) len++;
+    for( uint idx=chains[ c ]; idx!=FD_SLOW_IP_GUARD_IDX_NULL; idx=g->entries[ idx ].next ) len++;
     if( len > max_chain ) max_chain = len;
   }
-  FD_LOG_NOTICE(( "SipHash-1-3 adversarial 1024-key max chain len = %u (buckets=%u)", max_chain, g->chain_cnt ));
+  FD_LOG_NOTICE(( "SipHash-1-3 adversarial 1024-key max chain len = %u (chains=%lu)", max_chain, chain_cnt ));
   FD_TEST( max_chain <= 12U );
   FD_TEST( fd_slow_ip_guard_verify( g ) == 0 );
 
@@ -336,9 +342,8 @@ FD_UNIT_TEST( randomized_stress_and_invariants ) {
       active_shadow[ i ] = 0U;
     }
   }
-  FD_TEST( g->active_cnt == 0U );
-  FD_TEST( g->ip_used_cnt == 0U );
-  FD_TEST( g->s24_used_cnt == 0U );
+  FD_TEST( fd_slow_ip_guard_active_cnt( g ) == 0U );
+  FD_TEST( fd_slow_ip_guard_entry_pool_used( g->entries ) == 0UL );
   FD_TEST( fd_slow_ip_guard_verify( g ) == 0 );
 
   fd_rng_delete( fd_rng_leave( rng ) );

@@ -107,9 +107,9 @@ fuzz_wheel( uchar const * data,
     .fired_this_call = 0U
   };
 
-  long now = (long)( read_u64_le( data ) & ((1UL << 58) - 1UL) );
-  fd_wheel_new( wheel, pool, now );
-  FD_TEST( fd_wheel_is_empty( wheel ) );
+  long now = (long)( FD_LOAD( ulong, data ) & ((1UL << 58) - 1UL) );
+  fd_wheel_init( wheel, pool, now );
+  FD_TEST( fd_wheel_cnt( wheel ) == 0UL );
   FD_TEST( fd_wheel_next_deadline( wheel ) == LONG_MAX );
 
   uchar const * p   = data + 8UL;
@@ -119,7 +119,7 @@ fuzz_wheel( uchar const * data,
   while( rem >= 6UL && ops < 128U ) {
     uchar  op = p[ 0 ] % 6U;
     uchar  a1 = p[ 1 ];
-    uint   a2 = read_u32_le( p + 2UL );
+    uint   a2 = FD_LOAD( uint, p + 2UL );
     p   += 6UL;
     rem -= 6UL;
     ops++;
@@ -148,7 +148,6 @@ fuzz_wheel( uchar const * data,
       }
       if( dl < 0L ) dl = LONG_MAX - 1L;
 
-      (void)fd_wheel_insert_is_safe( wheel, dl );
       pool[ idx ].deadline = dl;
       meta[ idx ]          = (ulong)a2;
       fd_wheel_insert( wheel, &pool[ idx ] );
@@ -173,7 +172,7 @@ fuzz_wheel( uchar const * data,
       if( (a1 & 7U) == 0U ) {
         step = -(long)( a2 & 0xffffU );
       } else if( (a1 & 7U) == 1U ) {
-        step = (long)fd_wheel_range() + (long)( a2 & 0xffffffU );
+        step = FD_WHEEL_RANGE( 3 ) + (long)( a2 & 0xffffffU );
       } else {
         step = (long)( (ulong)(a2 & 0x3fffffU) << (a1 & 7U) );
       }
@@ -243,13 +242,12 @@ fuzz_wheel( uchar const * data,
     }
 
     FD_TEST( fd_wheel_cnt( wheel ) == live_cnt );
-    FD_TEST( fd_wheel_is_empty( wheel ) == (live_cnt == 0UL) );
     if( live_cnt == 0UL ) {
       FD_TEST( fd_wheel_next_deadline( wheel ) == LONG_MAX );
     }
   }
 
-  fd_wheel_delete( wheel );
+  fd_wheel_fini( wheel );
 }
 
 /* ACK tracker ********************************************************/
@@ -323,7 +321,7 @@ fuzz_ack( uchar const * data,
   while( rem >= 4UL && ops < 128U ) {
     uchar op = p[ 0 ] % 5U;
     uchar a1 = p[ 1 ];
-    ushort a2 = read_u16_le( p + 2UL );
+    ushort a2 = FD_LOAD( ushort, p + 2UL );
     p   += 4UL;
     rem -= 4UL;
     ops++;
@@ -335,14 +333,14 @@ fuzz_ack( uchar const * data,
     case 1U: {
       ulong pn;
       if( (a1 & 7U) == 0U ) {
-        pn = FD_SLOW_ACK_PN_MAX + 1UL + (ulong)a2;
+        pn = FD_SLOW_PN_MAX + 1UL + (ulong)a2;
       } else if( (a1 & 7U) == 1U ) {
         pn = base_pn + (ulong)( a2 & 511U );
       } else {
         long delta = (long)(a2 & 511U) - 256L;
         if( delta < 0L && (ulong)(-delta) > base_pn ) pn = 0UL;
         else pn = (ulong)((long)base_pn + delta);
-        if( pn > FD_SLOW_ACK_PN_MAX ) pn = FD_SLOW_ACK_PN_MAX;
+        if( pn > FD_SLOW_PN_MAX ) pn = FD_SLOW_PN_MAX;
       }
 
       int ack_elicit   = (a1 >> 3) & 1;
@@ -381,7 +379,7 @@ fuzz_ack( uchar const * data,
       FD_TEST( cnt <= max_r );
       FD_TEST( cnt <= FD_SLOW_ACK_RANGE_MAX );
 
-      if( ack.largest_rx_pn == FD_SLOW_ACK_PN_NONE || max_r == 0U ) {
+      if( ack.largest_rx_pn == FD_SLOW_PN_NONE || max_r == 0U ) {
         FD_TEST( cnt == 0U );
       } else {
         FD_TEST( cnt >= 1U );
@@ -431,7 +429,7 @@ struct shadow_ele {
   ulong  pktnum;
   long   sent_ts;
   ushort pkt_bytes;
-  uchar  flags;
+  uchar  type;
   uchar  live;
 };
 
@@ -445,7 +443,7 @@ inflight_count_cb( void *                     vctx,
                    fd_slow_inflight_t const * ele ) {
   struct cb_count_ctx * c = (struct cb_count_ctx *)vctx;
   c->cnt++;
-  if( ele->flags & FD_SLOW_INFLIGHT_FLAG_IN_FLIGHT ) c->bytes += ele->pkt_bytes;
+  c->bytes += ele->pkt_bytes;
 }
 
 static void
@@ -481,7 +479,7 @@ fuzz_inflight( uchar const * data,
     uchar  op = p[ 0 ] % 6U;
     uchar  a1 = p[ 1 ];
     uchar  a2 = p[ 2 ];
-    ushort a3 = read_u16_le( p + 3UL );
+    ushort a3 = FD_LOAD( ushort, p + 3UL );
     p   += 5UL;
     rem -= 5UL;
     ops++;
@@ -495,17 +493,16 @@ fuzz_inflight( uchar const * data,
       if( a1 == 0xffU ) {
         FD_TEST( fd_slow_inflight_insert(
             list, pool, &page_cnt, max_pages,
-            FD_SLOW_INFLIGHT_PKTNUM_MAX + 1UL, now, 1200U,
-            FD_SLOW_INFLIGHT_TYPE_STREAM, FD_SLOW_INFLIGHT_FLAG_IN_FLIGHT ) == NULL );
+            FD_SLOW_PN_MAX + 1UL, now, 1200U,
+            FD_SLOW_INFLIGHT_TYPE_STREAM ) == NULL );
         break;
       }
       ulong  pn    = next_pn + pn_step;
       ushort bytes = (ushort)( a3 % 1500U );
-      uchar  type  = (uchar)( 1U + (a2 % 9U) );
-      uchar  flags = (uchar)( a2 & 3U );
+      uchar  type  = (uchar)( a2 % (FD_SLOW_INFLIGHT_TYPE_DGRAM + 1U) );
 
       fd_slow_inflight_t * ele = fd_slow_inflight_insert(
-          list, pool, &page_cnt, max_pages, pn, now, bytes, type, flags );
+          list, pool, &page_cnt, max_pages, pn, now, bytes, type );
       if( ele ) {
         FD_TEST( page_cnt <= max_pages );
         next_pn = pn;
@@ -514,7 +511,7 @@ fuzz_inflight( uchar const * data,
           .pktnum    = pn,
           .sent_ts   = now,
           .pkt_bytes = bytes,
-          .flags     = flags,
+          .type      = type,
           .live      = 1
         };
       }
@@ -538,13 +535,15 @@ fuzz_inflight( uchar const * data,
 
       ulong exp_cnt   = 0UL;
       ulong exp_bytes = 0UL;
+      ulong exp_ae    = 0UL;
       for( uint j=0U; j<sh_cnt; j++ ) {
         if( !sh[ j ].live ) continue;
         for( uint i=0U; i<actual; i++ ) {
           if( sh[ j ].pktnum >= ranges[ i ].lo && sh[ j ].pktnum <= ranges[ i ].hi ) {
             sh[ j ].live = 0;
             exp_cnt++;
-            if( sh[ j ].flags & FD_SLOW_INFLIGHT_FLAG_IN_FLIGHT ) exp_bytes += sh[ j ].pkt_bytes;
+            exp_bytes += sh[ j ].pkt_bytes;
+            exp_ae    += sh[ j ].type != FD_SLOW_INFLIGHT_TYPE_PADDING;
             break;
           }
         }
@@ -554,7 +553,7 @@ fuzz_inflight( uchar const * data,
       struct cb_count_ctx cb = { 0 };
       fd_slow_inflight_ack_res_init( &res );
       fd_slow_inflight_ack_cursor_t cur;
-      fd_slow_inflight_ack_cursor_init( &cur, list );
+      fd_slow_inflight_ack_cursor_seek( &cur, pool, list->tail );
       for( uint i=0U; i<actual; i++ ) {
         fd_slow_inflight_t ele;
         while( fd_slow_inflight_ack_range_pop(
@@ -564,6 +563,7 @@ fuzz_inflight( uchar const * data,
       }
       FD_TEST( res.acked_cnt   == exp_cnt );
       FD_TEST( res.acked_bytes == exp_bytes );
+      FD_TEST( res.ack_eliciting_cnt == exp_ae );
       FD_TEST( cb.cnt          == exp_cnt );
       FD_TEST( cb.bytes        == exp_bytes );
       FD_FUZZ_MUST_BE_COVERED;
@@ -583,7 +583,7 @@ fuzz_inflight( uchar const * data,
               (now - sh[ j ].sent_ts >= loss_delay) ) ) {
           sh[ j ].live = 0;
           exp_cnt++;
-          if( sh[ j ].flags & FD_SLOW_INFLIGHT_FLAG_IN_FLIGHT ) exp_bytes += sh[ j ].pkt_bytes;
+          exp_bytes += sh[ j ].pkt_bytes;
         }
       }
 
@@ -636,7 +636,8 @@ fuzz_inflight( uchar const * data,
     }
     if( !live_total ) sh_cnt = 0U;
 
-    FD_TEST( fd_slow_inflight_next_sent_ts( list, pool ) == expected_oldest_ts );
+    fd_slow_inflight_t const * head = fd_slow_inflight_peek_head( list, pool );
+    FD_TEST( ( head ? head->sent_ts : -1L ) == expected_oldest_ts );
     FD_TEST( fd_slow_inflight_verify( list, pool, page_cnt ) == 0 );
   }
 
@@ -651,30 +652,24 @@ fuzz_inflight( uchar const * data,
 static void
 fuzz_loss( uchar const * data,
            ulong         size ) {
-  if( size < 16UL ) return;
+  if( size < 8UL ) return;
 
   fd_slow_rtt_t rtt;
   fd_slow_cc_t  cc;
   fd_slow_rtt_init( &rtt );
 
-  ulong init_dgram = read_u64_le( data );
-  long  now        = (long)read_u64_le( data + 8UL );
-  fd_slow_cc_init( &cc, init_dgram );
+  long now = FD_LOAD( long, data );
+  fd_slow_cc_init( &cc );
 
-  FD_TEST( cc.max_dgram_sz >= FD_SLOW_CC_MIN_DGRAM_SZ );
-  FD_TEST( cc.max_dgram_sz <= FD_SLOW_CC_MAX_DGRAM_SZ );
-  FD_TEST( cc.cwnd >= cc.min_cwnd );
-  FD_TEST( cc.cwnd <= FD_SLOW_CC_CWND_MAX );
-
-  uchar const * p   = data + 16UL;
-  ulong         rem = size - 16UL;
+  uchar const * p   = data + 8UL;
+  ulong         rem = size - 8UL;
   uint          ops = 0U;
 
   while( rem >= 12UL && ops < 128U ) {
     uchar op = p[ 0 ] % 7U;
     uchar a1 = p[ 1 ];
-    ushort a2 = read_u16_le( p + 2UL );
-    long   v0 = (long)read_u64_le( p + 4UL );
+    ushort a2 = FD_LOAD( ushort, p + 2UL );
+    long   v0 = FD_LOAD( long, p + 4UL );
     p   += 12UL;
     rem -= 12UL;
     ops++;
@@ -686,13 +681,13 @@ fuzz_loss( uchar const * data,
       long max_ack_del = (a1 & 1U) ? -(long)a2 : ((long)a2 * 1000000L);
       int  confirmed   = (a1 >> 1) & 1;
       fd_slow_rtt_update( &rtt, latest_rtt, ack_delay, max_ack_del, confirmed, now );
-      FD_TEST( rtt.has_sample == 1 );
+      FD_TEST( rtt.latest_rtt >= 1L );
       FD_TEST( rtt.smoothed_rtt >= 1L );
       FD_TEST( rtt.rttvar >= 0L );
       FD_TEST( rtt.min_rtt >= 1L );
       long ld = fd_slow_loss_delay( &rtt );
       FD_TEST( ld >= FD_SLOW_GRANULARITY_NS );
-      long pto = fd_slow_pto_ns( &rtt, max_ack_del, (a1 >> 2) & 1, cc.pto_cnt );
+      long pto = fd_slow_pto_ns( &rtt, (a1 & 4U) ? max_ack_del : 0L, cc.pto_cnt );
       FD_TEST( pto > 0L );
       FD_TEST( pto <= LONG_MAX / 2L );
       long pcp = fd_slow_persistent_congestion_period( &rtt, max_ack_del );
@@ -712,7 +707,7 @@ fuzz_loss( uchar const * data,
     case 2U: {
       ulong acked = (a1 & 1U) ? (ulong)a2 : ((ulong)v0 & 0xffffffUL);
       long  sent  = now - (long)(a2 & 0xfffU) * 1000L;
-      fd_slow_cc_on_acked( &cc, acked, sent, (a1 >> 1) & 1 );
+      fd_slow_cc_on_acked( &cc, acked, sent );
       FD_TEST( cc.pto_cnt == 0U );
       break;
     }
@@ -726,11 +721,15 @@ fuzz_loss( uchar const * data,
 
     case 4U: {
       long max_ack_del = (long)(a2 & 0xffU) * 1000000L;
-      long t0 = rtt.first_rtt_ts + (long)(a1 & 15U) * 1000000L;
-      long t1 = t0 + (v0 & 0x3ffffffffL);
-      int  pc = fd_slow_cc_on_persistent_congestion( &cc, &rtt, max_ack_del, t0, t1 );
-      if( pc ) {
-        FD_TEST( cc.cwnd == cc.min_cwnd );
+      long t0 = fd_long_sat_add( rtt.first_rtt_ts, (long)(a1 & 15U) * 1000000L );
+      long t1 = fd_long_sat_add( t0, v0 & 0x3ffffffffL );
+      int  pc = rtt.latest_rtt && t1 - t0 > fd_slow_persistent_congestion_period( &rtt, max_ack_del );
+      ulong cwnd = cc.cwnd;
+      fd_slow_cc_on_persistent_congestion( &cc, &rtt, max_ack_del, t0, t1 );
+      if( !pc ) {
+        FD_TEST( cc.cwnd == cwnd );
+      } else {
+        FD_TEST( cc.cwnd == FD_SLOW_CC_CWND_MIN );
         FD_TEST( cc.recovery_start_ts == LONG_MIN );
       }
       break;
@@ -738,7 +737,7 @@ fuzz_loss( uchar const * data,
 
     default: {
       fd_slow_cc_on_pto( &cc );
-      long pto = fd_slow_pto_ns( &rtt, 25000000L, a1 & 1, cc.pto_cnt );
+      long pto = fd_slow_pto_ns( &rtt, (a1 & 1U) ? 25000000L : 0L, cc.pto_cnt );
       FD_TEST( pto > 0L );
       FD_TEST( pto <= LONG_MAX / 2L );
       break;
@@ -746,7 +745,7 @@ fuzz_loss( uchar const * data,
 
     }
 
-    FD_TEST( cc.cwnd >= cc.min_cwnd );
+    FD_TEST( cc.cwnd >= FD_SLOW_CC_CWND_MIN );
     FD_TEST( cc.cwnd <= FD_SLOW_CC_CWND_MAX );
   }
 }

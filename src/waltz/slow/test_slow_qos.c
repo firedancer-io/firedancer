@@ -10,12 +10,11 @@ static uchar __attribute__((aligned(FD_SLOW_QOS_ALIGN))) g_qos_mem[ TEST_QOS_MEM
 static fd_slow_qos_t *
 create_qos( ulong hs_cnt,
             ulong init_cnt,
-            ulong budget,
             int   is_server ) {
   ulong fp = fd_slow_qos_footprint( hs_cnt, init_cnt );
   FD_TEST( fp > 0UL );
   FD_TEST( fp <= sizeof(g_qos_mem) );
-  fd_slow_qos_t * q = fd_slow_qos_new( g_qos_mem, hs_cnt, init_cnt, budget, is_server );
+  fd_slow_qos_t * q = fd_slow_qos_new( g_qos_mem, hs_cnt, init_cnt, is_server );
   FD_TEST( (void *)q == (void *)g_qos_mem );
   return q;
 }
@@ -51,12 +50,12 @@ FD_UNIT_TEST( lifecycle_and_validation ) {
   FD_TEST( fd_slow_qos_footprint( 15UL, 16UL ) == 0UL );
   FD_TEST( fd_slow_qos_footprint( 16UL, 30UL ) == 0UL );
 
-  FD_TEST( fd_slow_qos_new( NULL, 16UL, 16UL, 4UL, 1 ) == NULL );
-  FD_TEST( fd_slow_qos_new( g_qos_mem + 1, 16UL, 16UL, 4UL, 1 ) == NULL );
-  FD_TEST( fd_slow_qos_new( g_qos_mem, 15UL, 16UL, 4UL, 1 ) == NULL );
+  FD_TEST( fd_slow_qos_new( NULL, 16UL, 16UL, 1 ) == NULL );
+  FD_TEST( fd_slow_qos_new( g_qos_mem + 1, 16UL, 16UL, 1 ) == NULL );
+  FD_TEST( fd_slow_qos_new( g_qos_mem, 15UL, 16UL, 1 ) == NULL );
   FD_TEST( fd_slow_qos_delete( NULL ) == NULL );
 
-  fd_slow_qos_t * q = create_qos( 16UL, 16UL, 4UL, 1 );
+  fd_slow_qos_t * q = create_qos( 16UL, 16UL, 1 );
   FD_TEST( !fd_slow_qos_has_pending_lh( q ) );
   FD_TEST( fd_slow_qos_peek_lh( q ) == NULL );
   FD_TEST( fd_slow_qos_delete( q ) == g_qos_mem );
@@ -109,11 +108,11 @@ FD_UNIT_TEST( pre_crypto_classifier ) {
   FD_TEST( fd_slow_qos_classify( NULL, 100UL, 1 ) == FD_SLOW_QOS_TIER_DROP );
   FD_TEST( fd_slow_qos_classify( buf, 0UL, 1 ) == FD_SLOW_QOS_TIER_DROP );
 
-  fd_slow_qos_t * q = create_qos( 8UL, 8UL, 8UL, 1 );
+  fd_slow_qos_t * q = create_qos( 8UL, 8UL, 1 );
   build_1rtt_pkt( buf, 64UL, 1U );
   FD_TEST( fd_slow_qos_ingest( q, 1U, 2U, 3U, 4U, buf, FD_SLOW_QOS_SLOT_MTU + 1UL, 10L ) == FD_SLOW_QOS_TIER_DROP );
   FD_TEST( q->metrics.oversize_drop_cnt == 1UL );
-  FD_TEST( q->metrics.filter_drop_cnt == 1UL );
+  FD_TEST( q->metrics.hdr_invalid_drop_cnt == 0UL );
   fd_slow_qos_delete( q );
 }
 
@@ -155,7 +154,7 @@ drain_lh_inline( fd_slow_qos_t *       q,
 }
 
 FD_UNIT_TEST( strict_three_tier_ordering ) {
-  fd_slow_qos_t * q = create_qos( 16UL, 16UL, 32UL, 1 );
+  fd_slow_qos_t * q = create_qos( 16UL, 16UL, 1 );
 
   uchar bufs[ 9 ][ 1200 ];
   build_long_hdr_pkt( bufs[ 0 ], 1200UL, 0U, 300U );
@@ -181,7 +180,7 @@ FD_UNIT_TEST( strict_three_tier_ordering ) {
   }
 
   /* Drain Long Headers with Handshake ahead of Initial */
-  ulong lh_drained = drain_lh_inline( q, q->max_long_hdr_per_tick, &log );
+  ulong lh_drained = drain_lh_inline( q, 32UL, &log );
   FD_TEST( lh_drained == 6UL );
   FD_TEST( log.cnt == 9UL );
 
@@ -201,7 +200,7 @@ FD_UNIT_TEST( strict_three_tier_ordering ) {
 }
 
 FD_UNIT_TEST( exact_byte_and_metadata_preservation ) {
-  fd_slow_qos_t * q = create_qos( 8UL, 8UL, 8UL, 1 );
+  fd_slow_qos_t * q = create_qos( 8UL, 8UL, 1 );
 
   uchar hs_buf[ 1472 ];
   uchar init_buf[ 1357 ];
@@ -248,7 +247,7 @@ FD_UNIT_TEST( exact_byte_and_metadata_preservation ) {
 
 FD_UNIT_TEST( initial_100k_flood_1rtt_unstarved ) {
   /* Flood 100,000 Initials across 100 ticks alongside Handshake and 1-RTT */
-  fd_slow_qos_t * q = create_qos( 64UL, 64UL, 8UL, 1 );
+  fd_slow_qos_t * q = create_qos( 64UL, 64UL, 1 );
 
   uchar init_pkt[ 1200 ];
   uchar short_init_pkt[ 512 ];
@@ -272,7 +271,7 @@ FD_UNIT_TEST( initial_100k_flood_1rtt_unstarved ) {
       uint t = fd_slow_qos_ingest( q, 0x01010101U, 1234U, 0x02020202U, 8009U,
                                    init_pkt, sizeof(init_pkt), (long)tick );
       FD_TEST( t == FD_SLOW_QOS_TIER_INITIAL );
-      FD_TEST( fd_slow_qos_init_cnt( q ) <= 64UL );
+      FD_TEST( fd_slow_qos_cnt( q, FD_SLOW_QOS_TIER_INITIAL ) <= 64UL );
     }
     for( ulong i=0UL; i<50UL; i++ ) {
       FD_TEST( fd_slow_qos_ingest( q, 0x01010101U, 1234U, 0x02020202U, 8009U,
@@ -298,7 +297,7 @@ FD_UNIT_TEST( initial_100k_flood_1rtt_unstarved ) {
     FD_TEST( tick_1rtt == 10UL );
     FD_TEST( tick_lh   ==  0UL );
 
-    while( tick_lh < q->max_long_hdr_per_tick ) {
+    while( tick_lh < 8UL ) {
       fd_slow_qos_slot_t const * sl = fd_slow_qos_peek_lh( q );
       if( !sl ) break;
       uint tier = sl->tier;
@@ -321,16 +320,16 @@ FD_UNIT_TEST( initial_100k_flood_1rtt_unstarved ) {
   FD_TEST( rx_hs_total   ==  200UL );
   FD_TEST( rx_init_total ==  600UL ); /* 6 budget slots per tick after 2 Handshakes */
 
-  FD_TEST( q->metrics.hs_drop_cnt            ==      0UL );
+  FD_TEST( q->metrics.ring_full_cnt[ FD_SLOW_QOS_TIER_HANDSHAKE ]            ==      0UL );
   FD_TEST( q->metrics.initial_short_drop_cnt ==   5000UL );
-  FD_TEST( q->init_tail + q->metrics.init_drop_cnt == 100000UL );
-  FD_TEST( q->metrics.init_drop_cnt > 99000UL );
+  FD_TEST( q->ring[ FD_SLOW_QOS_TIER_INITIAL ].tail + q->metrics.ring_full_cnt[ FD_SLOW_QOS_TIER_INITIAL ] == 100000UL );
+  FD_TEST( q->metrics.ring_full_cnt[ FD_SLOW_QOS_TIER_INITIAL ] > 99000UL );
 
   fd_slow_qos_delete( q );
 }
 
 FD_UNIT_TEST( ring_wraparound_and_drop_tail ) {
-  fd_slow_qos_t * q = create_qos( 8UL, 8UL, 32UL, 1 );
+  fd_slow_qos_t * q = create_qos( 8UL, 8UL, 1 );
   uchar pkt[ 64 ];
 
   /* Overflowing an 8-slot ring drop-tails the excess packets */
@@ -338,32 +337,32 @@ FD_UNIT_TEST( ring_wraparound_and_drop_tail ) {
     build_long_hdr_pkt( pkt, sizeof(pkt), 2U, seq );
     fd_slow_qos_ingest( q, 1U, 2U, 3U, 4U, pkt, sizeof(pkt), (long)seq );
   }
-  FD_TEST( fd_slow_qos_hs_cnt( q ) == 8UL );
-  FD_TEST( q->metrics.hs_drop_cnt == 4UL );
+  FD_TEST( fd_slow_qos_cnt( q, FD_SLOW_QOS_TIER_HANDSHAKE ) == 8UL );
+  FD_TEST( q->metrics.ring_full_cnt[ FD_SLOW_QOS_TIER_HANDSHAKE ] == 4UL );
 
   struct dispatch_log log = {0};
   FD_TEST( drain_lh_inline( q, 5UL, &log ) == 5UL );
   for( uint i=0U; i<5U; i++ ) FD_TEST( log.rec[ i ].seq == i );
-  FD_TEST( fd_slow_qos_hs_cnt( q ) == 3UL );
+  FD_TEST( fd_slow_qos_cnt( q, FD_SLOW_QOS_TIER_HANDSHAKE ) == 3UL );
 
   /* Enqueue across ring wraparound and verify FIFO order */
   for( uint seq=100U; seq<105U; seq++ ) {
     build_long_hdr_pkt( pkt, sizeof(pkt), 2U, seq );
     fd_slow_qos_ingest( q, 1U, 2U, 3U, 4U, pkt, sizeof(pkt), (long)seq );
   }
-  FD_TEST( fd_slow_qos_hs_cnt( q ) == 8UL );
+  FD_TEST( fd_slow_qos_cnt( q, FD_SLOW_QOS_TIER_HANDSHAKE ) == 8UL );
 
   log.cnt = 0UL;
   FD_TEST( drain_lh_inline( q, 16UL, &log ) == 8UL );
   uint exp[ 8 ] = { 5U, 6U, 7U, 100U, 101U, 102U, 103U, 104U };
   for( uint i=0U; i<8U; i++ ) FD_TEST( log.rec[ i ].seq == exp[ i ] );
-  FD_TEST( fd_slow_qos_hs_cnt( q ) == 0UL );
+  FD_TEST( fd_slow_qos_cnt( q, FD_SLOW_QOS_TIER_HANDSHAKE ) == 0UL );
 
   fd_slow_qos_delete( q );
 }
 
 FD_UNIT_TEST( peek_consume_interleaved_tier_race ) {
-  fd_slow_qos_t * q = create_qos( 8UL, 8UL, 8UL, 1 );
+  fd_slow_qos_t * q = create_qos( 8UL, 8UL, 1 );
 
   uchar init_pkt[ 1200 ];
   uchar hs_pkt  [  128 ];
@@ -378,13 +377,13 @@ FD_UNIT_TEST( peek_consume_interleaved_tier_race ) {
 
   /* Handshake arrives after Initial was peeked but before consume */
   FD_TEST( fd_slow_qos_ingest( q, 5U, 6U, 7U, 8U, hs_pkt, sizeof(hs_pkt), 20L ) == FD_SLOW_QOS_TIER_HANDSHAKE );
-  FD_TEST( fd_slow_qos_hs_cnt( q )   == 1UL );
-  FD_TEST( fd_slow_qos_init_cnt( q ) == 1UL );
+  FD_TEST( fd_slow_qos_cnt( q, FD_SLOW_QOS_TIER_HANDSHAKE )   == 1UL );
+  FD_TEST( fd_slow_qos_cnt( q, FD_SLOW_QOS_TIER_INITIAL ) == 1UL );
 
   /* Consuming the peeked tier must pop Initial, leaving Handshake intact */
   fd_slow_qos_consume_lh( q, peeked_tier );
-  FD_TEST( fd_slow_qos_init_cnt( q ) == 0UL );
-  FD_TEST( fd_slow_qos_hs_cnt( q )   == 1UL );
+  FD_TEST( fd_slow_qos_cnt( q, FD_SLOW_QOS_TIER_INITIAL ) == 0UL );
+  FD_TEST( fd_slow_qos_cnt( q, FD_SLOW_QOS_TIER_HANDSHAKE )   == 1UL );
 
   sl = fd_slow_qos_peek_lh( q );
   FD_TEST( sl != NULL );

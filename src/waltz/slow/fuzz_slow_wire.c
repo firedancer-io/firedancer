@@ -202,16 +202,14 @@ craft_initial_pkt( uchar *       out,
 
   uchar init_sec[ FD_SLOW_SECRET_SZ ];
   uchar dir_sec [ FD_SLOW_SECRET_SZ ];
-  uchar pkt_key [ FD_SLOW_KEY_SZ ];
-  uchar pkt_iv  [ FD_SLOW_IV_SZ  ];
-  uchar hp_key  [ FD_SLOW_KEY_SZ ];
+  fd_slow_key_t key;
   fd_slow_initial_secret( init_sec, dcid, dcid_len );
   if( as_client ) fd_slow_initial_client_secret( dir_sec, init_sec );
   else            fd_slow_initial_server_secret( dir_sec, init_sec );
-  fd_slow_key_derive( pkt_key, pkt_iv, hp_key, dir_sec );
+  fd_slow_key_init( &key, dir_sec );
 
-  ulong enc_sz = fd_slow_pkt_encrypt(
-      out, hdr_sz + frames_sz + pad, out, out_max, hdr_sz, pn, hp_key, pkt_key, pkt_iv );
+  ulong enc_sz = fd_slow_pkt_encrypt_key(
+      out, hdr_sz + frames_sz + pad, out, out_max, hdr_sz, pn, &key );
   if( enc_sz && corrupt_aead ) out[ enc_sz - 1UL ] ^= 0x01U;
   return enc_sz;
 }
@@ -227,9 +225,7 @@ craft_handshake_pkt( uchar *       out,
                      uint          pn_len,
                      uchar const * frames,
                      ulong         frames_sz,
-                     uchar const   hp_key [ FD_SLOW_KEY_SZ ],
-                     uchar const   pkt_key[ FD_SLOW_KEY_SZ ],
-                     uchar const   pkt_iv [ FD_SLOW_IV_SZ  ],
+                     fd_slow_key_t * key,
                      uchar         res_bits,
                      int           corrupt_aead ) {
   if( pn_len < 1U || pn_len > 4U ) pn_len = 1U;
@@ -244,8 +240,8 @@ craft_handshake_pkt( uchar *       out,
   if( frames_sz ) fd_memcpy( out + hdr_sz, frames, frames_sz );
   if( pad ) fd_memset( out + hdr_sz + frames_sz, 0, pad );
 
-  ulong enc_sz = fd_slow_pkt_encrypt(
-      out, hdr_sz + frames_sz + pad, out, out_max, hdr_sz, pn, hp_key, pkt_key, pkt_iv );
+  ulong enc_sz = fd_slow_pkt_encrypt_key(
+      out, hdr_sz + frames_sz + pad, out, out_max, hdr_sz, pn, key );
   if( enc_sz && corrupt_aead ) out[ enc_sz - 1UL ] ^= 0x80U;
   return enc_sz;
 }
@@ -261,9 +257,7 @@ craft_1rtt_pkt( uchar *       out,
                 int           spin,
                 uchar const * frames,
                 ulong         frames_sz,
-                uchar const   hp_key [ FD_SLOW_KEY_SZ ],
-                uchar const   pkt_key[ FD_SLOW_KEY_SZ ],
-                uchar const   pkt_iv [ FD_SLOW_IV_SZ  ],
+                fd_slow_key_t * key,
                 uchar         res_bits,
                 int           corrupt_aead ) {
   if( pn_len < 1U || pn_len > 4U ) pn_len = 1U;
@@ -277,41 +271,21 @@ craft_1rtt_pkt( uchar *       out,
   if( frames_sz ) fd_memcpy( out + hdr_sz, frames, frames_sz );
   if( pad ) fd_memset( out + hdr_sz + frames_sz, 0, pad );
 
-  ulong enc_sz = fd_slow_pkt_encrypt(
-      out, hdr_sz + frames_sz + pad, out, out_max, hdr_sz, pn, hp_key, pkt_key, pkt_iv );
+  ulong enc_sz = fd_slow_pkt_encrypt_key(
+      out, hdr_sz + frames_sz + pad, out, out_max, hdr_sz, pn, key );
   if( enc_sz && corrupt_aead ) out[ enc_sz - 1UL ] ^= 0x40U;
   return enc_sz;
 }
 
 static fd_slow_conn_t *
 seed_conn_base( slow_test_ep_t * ep,
-                ulong            our_cid,
                 uint             peer_ip4,
                 ushort           peer_port,
                 uint             self_ip4,
                 ushort           self_port,
                 long             now ) {
-  FD_TEST( ep->conn_free_head != FD_SLOW_IDX_NULL );
-  uint idx = ep->conn_free_head;
-  fd_slow_conn_t * conn = &ep->conn_pool[ idx ];
-  ep->conn_free_head = conn->free_next;
-  ep->conn_free_cnt--;
-  conn->free_next = FD_SLOW_IDX_NULL;
-
-  (void)our_cid;
-  ulong alloc_cid = 0UL;
-  FD_TEST( fd_slow_cid_map_alloc( &ep->cid_map, ep->rng, idx, &alloc_cid ) == 0 );
-
-  fd_slow_conn_init(
-      conn, idx, alloc_cid,
-      peer_ip4, peer_port, self_ip4, self_port, ep->cfg.is_server,
-      ep->cfg.initial_max_data,
-      ep->cfg.initial_max_stream_data_uni,
-      ep->cfg.initial_max_streams_uni,
-      ep->cfg.max_dgram_frame_sz,
-      ep->cfg.idle_timeout_ns,
-      now );
-  conn->in_cid_map   = 1U;
+  fd_slow_conn_t * conn = slow_test_conn_acquire( ep, peer_ip4, peer_port, self_ip4, self_port, now );
+  FD_TEST( conn );
   conn->peer_cid.len = (uchar)FD_SLOW_CID_SZ;
   ulong pcid = 0x1122334455667788UL;
   FD_STORE( ulong, conn->peer_cid.buf, pcid );
@@ -321,10 +295,7 @@ seed_conn_base( slow_test_ep_t * ep,
   conn->tx_init_max_stream_data_uni = 4096UL;
   conn->tx_max_dgram_sz             = ep->cfg.max_dgram_frame_sz;
 
-  ep->metrics.conn_created_cnt++;
-  ep->metrics.conn_active_cnt++;
-
-  slow_test_arm_timer( ep, conn, FD_SLOW_TIMER_IDLE, conn->idle_deadline );
+  fd_slow_timer_arm( &ep->wheel, conn, FD_SLOW_TIMER_EXPIRE, conn->expire_deadline );
   return conn;
 }
 
@@ -342,21 +313,20 @@ seed_hs_for_conn( slow_test_ep_t * ep,
     FD_TEST( fd_slow_ip_guard_admit( ep->ip_guard, conn->peer_ip4, verified, now, &hs_idx, &ev ) == FD_SLOW_IP_GUARD_OK );
     FD_TEST( ev == FD_SLOW_IP_GUARD_IDX_NULL );
   } else {
-    FD_TEST( ep->hs_free_head != FD_SLOW_IDX_NULL );
-    hs_idx = ep->hs_free_head;
-    ep->hs_free_head = ep->hs_pool[ hs_idx ].free_next;
-    ep->hs_pool[ hs_idx ].free_next = FD_SLOW_IDX_NULL;
+    FD_TEST( ep->hs_free_cnt );
+    hs_idx = ep->hs_free[ --ep->hs_free_cnt ];
   }
 
   conn->hs_idx = hs_idx;
   fd_slow_hs_t * hs = &ep->hs_pool[ hs_idx ];
-  fd_slow_hs_init( hs, hs_idx, conn->conn_idx, odcid, FD_SLOW_CID_SZ, verified, now );
+  fd_slow_hs_init( hs, conn->conn_idx, odcid, FD_SLOW_CID_SZ, verified, now );
   hs->has_peer_scid  = 1U;
   hs->rx_bytes_unval = 2400UL;
   fd_slow_hs_derive_init_keys( hs, odcid, FD_SLOW_CID_SZ, ep->cfg.is_server );
-  fd_slow_hs_set_hs_keys( hs, hs_rx_sec, hs_tx_sec );
+  fd_slow_hs_set_keys( hs, FD_SLOW_ENC_HANDSHAKE, hs_rx_sec, hs_tx_sec );
   if( ep->cfg.is_server ) {
-    FD_TEST( fd_slow_odcid_map_insert_hs( &ep->odcid_map, conn, hs ) == 0 );
+    hs->odcid_key = fd_slow_odcid_key( conn->peer_ip4, conn->peer_port, odcid, FD_SLOW_CID_SZ );
+    fd_slow_odcid_map_ele_insert( ep->odcid_map, hs, ep->hs_pool );
   }
 
   ep->metrics.hs_created_cnt++;
@@ -371,12 +341,10 @@ seed_hs_for_conn( slow_test_ep_t * ep,
       fd_slow_inflight_t * ele = fd_slow_inflight_insert(
           &hs->inflight[ lvl ], ep->inflight_pool,
           &hs->inflight_page_cnt[ lvl ], ep->cfg.max_inflight_pages_per_conn,
-          hs->tx_pn[ lvl ]++, now, 128U, FD_SLOW_INFLIGHT_TYPE_CRYPTO,
-          FD_SLOW_INFLIGHT_FLAG_IN_FLIGHT | FD_SLOW_INFLIGHT_FLAG_ACK_ELICITING );
+          hs->tx_pn[ lvl ]++, now, 128U, FD_SLOW_INFLIGHT_TYPE_CRYPTO );
       FD_TEST( ele != NULL );
       ele->crypto.off = (uint)(p * 32UL);
       ele->crypto.sz  = 32U;
-      hs->inflight_bytes[ lvl ] += 128UL;
       hs->last_ae_tx_ts[ lvl ]   = now;
       fd_slow_cc_on_sent( &conn->cc, 128UL );
     }
@@ -468,7 +436,7 @@ run_mode_initial_retry( slow_test_ep_t * ep,
         ulong rscid = 0x55aa000000000001UL | ((ulong)step << 8) | (ulong)ctrl;
         FD_STORE( ulong, dcid, rscid );
         ulong msz = fd_slow_retry_token_mint(
-            ep->retry, tok_buf, sip, sport, rscid, scid, 8UL, *now, ep->cfg.retry_ttl_ns );
+            ep->retry, tok_buf, &(fd_slow_retry_bind_t){ sip, sport, rscid }, scid, 8UL, *now, ep->cfg.retry_ttl_ns );
         if( msz ) {
           tok_p   = tok_buf;
           tok_len = msz;
@@ -493,7 +461,7 @@ run_mode_initial_retry( slow_test_ep_t * ep,
         FD_STORE( ulong, dcid, rscid );
         long past = (*now > ep->cfg.retry_ttl_ns + 1000000L) ? (*now - ep->cfg.retry_ttl_ns - 1000000L) : 1L;
         ulong msz = fd_slow_retry_token_mint(
-            ep->retry, tok_buf, sip, sport, rscid, scid, 8UL, past, ep->cfg.retry_ttl_ns );
+            ep->retry, tok_buf, &(fd_slow_retry_bind_t){ sip, sport, rscid }, scid, 8UL, past, ep->cfg.retry_ttl_ns );
         if( msz ) {
           tok_p   = tok_buf;
           tok_len = msz;
@@ -536,21 +504,19 @@ run_mode_initial_retry( slow_test_ep_t * ep,
         uchar rtok[ 32 ];
         ulong rtok_len = 1UL + (ulong)(sub & 31U);
         for( ulong i=0UL; i<rtok_len; i++ ) rtok[ i ] = (uchar)(i ^ ctrl);
-        dgram_sz = fd_slow_enc_retry_pkt(
-            dgram, sizeof(dgram), hs->odcid.buf, hs->odcid.len,
-            our_cid_b, 8UL, srv_scid, 8UL, rtok, rtok_len );
+        fd_slow_long_pkt_t ipkt = { .dcid = hs->odcid, .scid.len = 8U };
+        fd_memcpy( ipkt.scid.buf, our_cid_b, 8UL );
+        dgram_sz = fd_slow_enc_retry_pkt( dgram, sizeof(dgram), &ipkt, srv_scid, 8UL, rtok, rtok_len );
         if( dgram_sz && (ctrl & 4U) ) dgram[ dgram_sz - 1UL ] ^= 0x01U;
       } else {
         uchar const * key_dcid = hs->has_rscid ? hs->rscid.buf : hs->odcid.buf;
         ulong         key_dlen = hs->has_rscid ? (ulong)hs->rscid.len : (ulong)hs->odcid.len;
         uchar init_sec[ FD_SLOW_SECRET_SZ ];
         uchar srv_sec [ FD_SLOW_SECRET_SZ ];
-        uchar pkt_key [ FD_SLOW_KEY_SZ ];
-        uchar pkt_iv  [ FD_SLOW_IV_SZ  ];
-        uchar hp_key  [ FD_SLOW_KEY_SZ ];
+        fd_slow_key_t key;
         fd_slow_initial_secret( init_sec, key_dcid, key_dlen );
         fd_slow_initial_server_secret( srv_sec, init_sec );
-        fd_slow_key_derive( pkt_key, pkt_iv, hp_key, srv_sec );
+        fd_slow_key_init( &key, srv_sec );
 
         ulong pn     = (ulong)(sub & 7U);
         uint  pn_len = 1U + (ctrl & 1U);
@@ -562,8 +528,8 @@ run_mode_initial_retry( slow_test_ep_t * ep,
           if( (ctrl & 0x80U) && (sub & 0x08U) ) dgram[ 0 ] |= 0x04U;
           if( frames_sz ) fd_memcpy( dgram + hdr_sz, frames, frames_sz );
           if( pad ) fd_memset( dgram + hdr_sz + frames_sz, 0, pad );
-          dgram_sz = fd_slow_pkt_encrypt(
-              dgram, hdr_sz + frames_sz + pad, dgram, sizeof(dgram), hdr_sz, pn, hp_key, pkt_key, pkt_iv );
+          dgram_sz = fd_slow_pkt_encrypt_key(
+              dgram, hdr_sz + frames_sz + pad, dgram, sizeof(dgram), hdr_sz, pn, &key );
         }
       }
 
@@ -586,7 +552,6 @@ run_mode_handshake( slow_test_ep_t * ep,
                     long *           now ) {
   uint   peer_ip   = slow_test_ip4( 10, 1, 0, 2 );
   ushort peer_port = 51000U;
-  ulong  our_cid   = 0x0102030405060708UL;
   uchar  odcid[ 8 ] = { 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8 };
   uchar  hs_rx_sec[ FD_SLOW_SECRET_SZ ];
   uchar  hs_tx_sec[ FD_SLOW_SECRET_SZ ];
@@ -594,12 +559,10 @@ run_mode_handshake( slow_test_ep_t * ep,
     hs_rx_sec[ i ] = (uchar)(0x30U + i);
     hs_tx_sec[ i ] = (uchar)(0x70U + i);
   }
-  uchar hs_hp_key [ FD_SLOW_KEY_SZ ];
-  uchar hs_pkt_key[ FD_SLOW_KEY_SZ ];
-  uchar hs_iv     [ FD_SLOW_IV_SZ  ];
-  fd_slow_key_derive( hs_pkt_key, hs_iv, hs_hp_key, hs_rx_sec );
+  fd_slow_key_t hs_key;
+  fd_slow_key_init( &hs_key, hs_rx_sec );
 
-  fd_slow_conn_t * conn = seed_conn_base( ep, our_cid, peer_ip, peer_port, self_ip, self_port, *now );
+  fd_slow_conn_t * conn = seed_conn_base( ep, peer_ip, peer_port, self_ip, self_port, *now );
   seed_hs_for_conn( ep, conn, odcid, hs_rx_sec, hs_tx_sec, (fuzz_cur_u8( cur ) & 1U), *now );
   fuzz_slow_verify_ep_invariants( ep );
 
@@ -628,19 +591,17 @@ run_mode_handshake( slow_test_ep_t * ep,
       ulong pn = (ctrl & 0x08U) ? (ulong)(fmode & 3U) : next_hs_pn++;
       dgram_sz = craft_handshake_pkt(
           dgram, sizeof(dgram), our_cid_b, 8UL, conn->peer_cid.buf, conn->peer_cid.len,
-          pn, pn_len, frames, frames_sz, hs_hp_key, hs_pkt_key, hs_iv, res_bits, bad_aead );
+          pn, pn_len, frames, frames_sz, &hs_key, res_bits, bad_aead );
     } else {
       ulong pn = (ctrl & 0x08U) ? (ulong)(fmode & 3U) : next_init_pn++;
       uchar const * dcid_p = (ctrl & 0x10U) ? odcid : our_cid_b;
       uchar init_sec[ FD_SLOW_SECRET_SZ ];
       uchar dir_sec [ FD_SLOW_SECRET_SZ ];
-      uchar ipk[ FD_SLOW_KEY_SZ ];
-      uchar iiv[ FD_SLOW_IV_SZ  ];
-      uchar ihp[ FD_SLOW_KEY_SZ ];
+      fd_slow_key_t ikey;
       fd_slow_initial_secret( init_sec, odcid, 8UL );
       if( ep->cfg.is_server ) fd_slow_initial_client_secret( dir_sec, init_sec );
       else                    fd_slow_initial_server_secret( dir_sec, init_sec );
-      fd_slow_key_derive( ipk, iiv, ihp, dir_sec );
+      fd_slow_key_init( &ikey, dir_sec );
 
       ulong pad = ((ulong)pn_len + frames_sz < 4UL) ? (4UL - (ulong)pn_len - frames_sz) : 0UL;
       ulong min_tot = ep->cfg.is_server ? FD_SLOW_MTU_MIN : 0UL;
@@ -657,8 +618,8 @@ run_mode_handshake( slow_test_ep_t * ep,
         if( res_bits ) dgram[ 0 ] |= (res_bits & 0x0cU);
         if( frames_sz ) fd_memcpy( dgram + hdr_sz, frames, frames_sz );
         if( pad ) fd_memset( dgram + hdr_sz + frames_sz, 0, pad );
-        dgram_sz = fd_slow_pkt_encrypt(
-            dgram, hdr_sz + frames_sz + pad, dgram, sizeof(dgram), hdr_sz, pn, ihp, ipk, iiv );
+        dgram_sz = fd_slow_pkt_encrypt_key(
+            dgram, hdr_sz + frames_sz + pad, dgram, sizeof(dgram), hdr_sz, pn, &ikey );
         if( dgram_sz && bad_aead ) dgram[ dgram_sz - 1UL ] ^= 0x01U;
       }
     }
@@ -682,7 +643,6 @@ run_mode_1rtt( slow_test_ep_t * ep,
                long *           now ) {
   uint   peer_ip   = slow_test_ip4( 10, 2, 0, 2 );
   ushort peer_port = 52000U;
-  ulong  our_cid   = 0x1020304050607080UL;
 
   uchar app_rx_sec[ FD_SLOW_SECRET_SZ ];
   uchar app_tx_sec[ FD_SLOW_SECRET_SZ ];
@@ -691,29 +651,23 @@ run_mode_1rtt( slow_test_ep_t * ep,
     app_tx_sec[ i ] = (uchar)(0x99U - i * 2U);
   }
 
-  uchar dummy_k [ FD_SLOW_KEY_SZ ];
-  uchar dummy_iv[ FD_SLOW_IV_SZ  ];
-  uchar hp_key  [ FD_SLOW_KEY_SZ ];
-  fd_slow_key_derive( dummy_k, dummy_iv, hp_key, app_rx_sec );
-
-  fd_slow_conn_t * conn = seed_conn_base( ep, our_cid, peer_ip, peer_port, self_ip, self_port, *now );
+  fd_slow_conn_t * conn = seed_conn_base( ep, peer_ip, peer_port, self_ip, self_port, *now );
   conn->state                = FD_SLOW_CONN_STATE_ACTIVE;
+  fd_slow_conn_refresh_idle( conn, *now );
   conn->hs_confirmed         = (uint)(fuzz_cur_u8( cur ) & 1U);
-  conn->established_notified = 1U;
+  ep->notified_gen[ conn->conn_idx ] = conn->conn_gen + 1U;
   fd_slow_conn_set_app_keys( conn, app_rx_sec, app_tx_sec );
 
-  static uchar const seed_types[ 4 ] = {
+  static uchar const seed_types[ 3 ] = {
     FD_SLOW_INFLIGHT_TYPE_PING,
     FD_SLOW_INFLIGHT_TYPE_STREAM,
-    FD_SLOW_INFLIGHT_TYPE_DGRAM,
-    FD_SLOW_INFLIGHT_TYPE_APP
+    FD_SLOW_INFLIGHT_TYPE_DGRAM
   };
-  for( uint i=0U; i<4U; i++ ) {
+  for( uint i=0U; i<3U; i++ ) {
     fd_slow_inflight_t * ele = fd_slow_inflight_insert(
         &conn->inflight, ep->inflight_pool,
         &conn->inflight_page_cnt, ep->cfg.max_inflight_pages_per_conn,
-        conn->tx_pktnum++, *now, 100U, seed_types[ i ],
-        FD_SLOW_INFLIGHT_FLAG_IN_FLIGHT | FD_SLOW_INFLIGHT_FLAG_ACK_ELICITING );
+        conn->tx_pktnum++, *now, 100U, seed_types[ i ] );
     FD_TEST( ele != NULL );
     conn->last_ae_tx_ts = *now;
     fd_slow_cc_on_sent( &conn->cc, 100UL );
@@ -731,7 +685,7 @@ run_mode_1rtt( slow_test_ep_t * ep,
 
     if( conn->state == FD_SLOW_CONN_STATE_ACTIVE ) {
       if( (ctrl & 0x0fU) == 0x0eU ) {
-        (void)slow_test_ep_key_update( ep, conn, *now );
+        (void)slow_test_ep_key_update( ep, conn );
         fuzz_slow_verify_ep_invariants( ep );
       } else if( (ctrl & 0x0fU) == 0x0dU ) {
         uchar msg[ 32 ] = { 0 };
@@ -750,19 +704,18 @@ run_mode_1rtt( slow_test_ep_t * ep,
     uchar frames[ 512 ];
     ulong frames_sz = build_frames( frames, sizeof(frames), cur, fmode, FD_SLOW_ENC_APP, conn->tx_pktnum, 1 );
 
-    uchar const * use_key = conn->rx_key.pkt;
-    uchar const * use_iv  = conn->rx_key.iv;
-    int           use_kp  = (int)conn->key_phase;
+    fd_slow_key_t use_key  = conn->rx_key;
+    int           use_kp   = (int)conn->key_phase;
     int           bad_aead = 0;
 
     uint kp_sel = (ctrl >> 4) & 3U;
     if( kp_sel == 1U ) {
-      use_key = conn->rx_next_pkt;
-      use_iv  = conn->rx_next_iv;
+      fd_memcpy( use_key.pkt, conn->rx_next_pkt, FD_SLOW_KEY_SZ );
+      fd_memcpy( use_key.iv,  conn->rx_next_iv,  FD_SLOW_IV_SZ  );
       use_kp  = (int)(conn->key_phase ^ 1U);
     } else if( kp_sel == 2U && conn->has_rx_prev ) {
-      use_key = conn->rx_prev_pkt;
-      use_iv  = conn->rx_prev_iv;
+      fd_memcpy( use_key.pkt, conn->rx_prev_pkt, FD_SLOW_KEY_SZ );
+      fd_memcpy( use_key.iv,  conn->rx_prev_iv,  FD_SLOW_IV_SZ  );
       use_kp  = (int)(conn->key_phase ^ 1U);
     } else if( kp_sel == 3U && (fmode & 0x80U) ) {
       bad_aead = 1;
@@ -784,7 +737,7 @@ run_mode_1rtt( slow_test_ep_t * ep,
     uchar dgram[ FD_SLOW_UDP_PAYLOAD_MAX ];
     ulong dgram_sz = craft_1rtt_pkt(
         dgram, sizeof(dgram), our_cid_b, 8UL, pn, pn_len, use_kp, (int)(ctrl & 1U),
-        frames, frames_sz, hp_key, use_key, use_iv, res_bits, bad_aead );
+        frames, frames_sz, &use_key, res_bits, bad_aead );
 
     uint   sip   = ((ctrl & 0x0fU) == 0x0bU) ? (peer_ip ^ 1U) : peer_ip;
     ushort sport = peer_port;
@@ -873,7 +826,7 @@ LLVMFuzzerTestOneInput( uchar const * data,
     break;
   }
 
-  for( uint t=0U; t<16U && (ep.metrics.conn_active_cnt > 0UL || !fd_wheel_is_empty( &ep.wheel )); t++ ) {
+  for( uint t=0U; t<16U && (ep.metrics.conn_active_cnt > 0UL || fd_wheel_cnt( &ep.wheel ) > 0UL); t++ ) {
     now += 1000000000L;
     slow_test_ep_service( &ep, now );
     fuzz_slow_verify_ep_invariants( &ep );
@@ -882,7 +835,7 @@ LLVMFuzzerTestOneInput( uchar const * data,
   FD_TEST( ep.metrics.conn_active_cnt == 0UL );
   FD_TEST( ep.metrics.hs_active_cnt   == 0UL );
   FD_TEST( ep.conn_free_cnt           == ep.cfg.conn_cnt );
-  FD_TEST( fd_wheel_is_empty( &ep.wheel ) );
+  FD_TEST( fd_wheel_cnt( &ep.wheel ) == 0UL );
   FD_TEST( fd_slow_inflight_pool_free( ep.inflight_pool ) == (ulong)ep.cfg.inflight_page_cnt );
   FD_TEST( fd_slow_ip_guard_active_cnt( ep.ip_guard ) == 0U );
   FD_TEST( fd_slow_ip_guard_verify( ep.ip_guard ) == 0 );

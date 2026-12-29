@@ -98,9 +98,9 @@ FD_UNIT_TEST( rfc9001_initial_keys ) {
   FD_TEST( fd_memeq( iv,  expected_server_iv,  12UL ) );
   FD_TEST( fd_memeq( hp,  expected_server_hp,  16UL ) );
 
-  fd_slow_key_zero( init_secret, sizeof(init_secret) );
-  fd_slow_key_zero( cli_secret,  sizeof(cli_secret)  );
-  fd_slow_key_zero( srv_secret,  sizeof(srv_secret)  );
+  fd_memzero_explicit( init_secret, sizeof(init_secret) );
+  fd_memzero_explicit( cli_secret,  sizeof(cli_secret)  );
+  fd_memzero_explicit( srv_secret,  sizeof(srv_secret)  );
   for( ulong i=0UL; i<32UL; i++ ) {
     FD_TEST( init_secret[ i ] == 0U );
     FD_TEST( cli_secret [ i ] == 0U );
@@ -117,18 +117,19 @@ FD_UNIT_TEST( rfc9001_client_initial_fixture ) {
   fd_memcpy( plain + hdr_sz, rfc9001_initial_payload, rfc9001_initial_payload_sz );
 
   /* Out-of-place and in-place encryption */
+  fd_slow_key_t k[1];
+  fd_slow_key_init( k, expected_client_initial_secret );
+  FD_TEST( k->aead_cnt == 0UL );
+
   uchar enc[ 2048 ];
-  ulong enc_sz = fd_slow_pkt_encrypt(
-      plain, plain_sz, enc, sizeof(enc), hdr_sz, 2UL,
-      expected_client_hp, expected_client_key, expected_client_iv );
+  ulong enc_sz = fd_slow_pkt_encrypt_key( plain, plain_sz, enc, sizeof(enc), hdr_sz, 2UL, k );
+  FD_TEST( k->aead_cnt == 1UL );
   FD_TEST( enc_sz == rfc9001_initial_encrypted_sz );
   FD_TEST( fd_memeq( enc, rfc9001_initial_encrypted, rfc9001_initial_encrypted_sz ) );
 
   uchar enc_ip[ 2048 ];
   fd_memcpy( enc_ip, plain, plain_sz );
-  ulong enc_ip_sz = fd_slow_pkt_encrypt(
-      enc_ip, plain_sz, enc_ip, sizeof(enc_ip), hdr_sz, 2UL,
-      expected_client_hp, expected_client_key, expected_client_iv );
+  ulong enc_ip_sz = fd_slow_pkt_encrypt_key( enc_ip, plain_sz, enc_ip, sizeof(enc_ip), hdr_sz, 2UL, k );
   FD_TEST( enc_ip_sz == rfc9001_initial_encrypted_sz );
   FD_TEST( fd_memeq( enc_ip, rfc9001_initial_encrypted, rfc9001_initial_encrypted_sz ) );
 
@@ -144,24 +145,9 @@ FD_UNIT_TEST( rfc9001_client_initial_fixture ) {
   FD_TEST( dec_sz == plain_sz );
   FD_TEST( fd_memeq( enc, plain, plain_sz ) );
 
-  /* Key-object wrapper API and zeroization */
-  fd_slow_key_t k[1];
-  fd_slow_key_init( k, expected_client_initial_secret );
-  FD_TEST( k->aead_cnt == 0UL );
-
-  uchar enc_k[ 2048 ];
-  ulong enc_k_sz = fd_slow_pkt_encrypt_key( plain, plain_sz, enc_k, sizeof(enc_k), hdr_sz, 2UL, k );
-  FD_TEST( enc_k_sz == rfc9001_initial_encrypted_sz );
-  FD_TEST( k->aead_cnt == 1UL );
-  FD_TEST( fd_memeq( enc_k, rfc9001_initial_encrypted, rfc9001_initial_encrypted_sz ) );
-
-  ulong k_hdr_sz = fd_slow_pkt_decrypt_hdr( enc_k, enc_k_sz, pn_off, k->hp );
-  FD_TEST( k_hdr_sz == hdr_sz );
-
-  uchar out_k[ 2048 ];
-  ulong k_dec_sz = fd_slow_pkt_decrypt_out( out_k, sizeof(out_k), enc_k, enc_k_sz, pn_off, 2UL, k->pkt, k->iv );
-  FD_TEST( k_dec_sz == plain_sz );
-  FD_TEST( fd_memeq( out_k, plain, plain_sz ) );
+  FD_TEST( fd_slow_pkt_decrypt_hdr( enc_ip, enc_ip_sz, pn_off, k->hp ) == hdr_sz );
+  FD_TEST( fd_slow_pkt_decrypt( enc_ip, enc_ip_sz, pn_off, 2UL, k->pkt, k->iv ) == plain_sz );
+  FD_TEST( fd_memeq( enc_ip, plain, plain_sz ) );
 
   fd_slow_key_fini( k );
   uchar const * kb = (uchar const *)k;
@@ -195,16 +181,18 @@ FD_UNIT_TEST( rfc9001_key_update_preserves_hp ) {
   FD_TEST( fd_memeq( next_secret, expected_ku, 32UL ) );
 
   fd_slow_key_t k0[ 1 ];
-  fd_slow_key_t k1[ 1 ];
   fd_slow_key_init( k0, secret );
-  fd_slow_key_update_pkt( k1, next_secret, k0->hp );
+  fd_slow_key_t k1[ 1 ] = { *k0 };
+  k1->aead_cnt = 7UL;
+  fd_slow_key_update( k1, next_secret );
+  FD_TEST( k1->aead_cnt == 0UL );
 
   FD_TEST( fd_memeq( k1->pkt, expected_key, 16UL ) );
   FD_TEST( fd_memeq( k1->iv,  expected_iv,  12UL ) );
   /* RFC 9001 Section 6.1: header protection key stays fixed across Key Update. */
   FD_TEST( fd_memeq( k1->hp, k0->hp, FD_SLOW_KEY_SZ ) );
 
-  /* Key-phase trial decryption: out-of-place leaves source intact, in-place wipes payload. */
+  /* Key-phase trial decryption: failure wipes the payload. */
   uchar dcid[ 8 ] = { 1, 2, 3, 4, 5, 6, 7, 8 };
   uchar pkt[ 256 ];
   ulong hdr_sz = fd_slow_enc_1rtt_hdr( pkt, sizeof(pkt), dcid, 8UL, 0x1234UL, 2U, 1, 0 );
@@ -224,23 +212,12 @@ FD_UNIT_TEST( rfc9001_key_update_preserves_hp ) {
   uchar snap[ 256 ];
   fd_memcpy( snap, wire, wire_sz );
 
-  uchar trial_out[ 256 ];
-  fd_memset( trial_out, 0xaa, sizeof(trial_out) );
-  FD_TEST( fd_slow_pkt_decrypt_out( trial_out, sizeof(trial_out), wire, wire_sz, pn_off, 0x1234UL, k0->pkt, k0->iv ) == 0UL );
-  FD_TEST( fd_memeq( wire, snap, wire_sz ) );
-  for( ulong i=hdr_sz; i<plain_sz; i++ ) FD_TEST( trial_out[ i ] == 0U );
-
   uchar bad_ip[ 256 ];
-  fd_memcpy( bad_ip, snap, wire_sz );
-  FD_TEST( fd_slow_pkt_decrypt_key( bad_ip, wire_sz, pn_off, 0x1234UL, k0 ) == 0UL );
-  FD_TEST( k0->aead_cnt == 1UL );
-  for( ulong i=hdr_sz; i<plain_sz; i++ ) FD_TEST( bad_ip[ i ] == 0U );
-
   fd_memcpy( bad_ip, snap, wire_sz );
   FD_TEST( fd_slow_pkt_decrypt( bad_ip, wire_sz, pn_off, 0x1234UL, k0->pkt, k0->iv ) == 0UL );
   for( ulong i=hdr_sz; i<plain_sz; i++ ) FD_TEST( bad_ip[ i ] == 0U );
 
-  ulong dec_sz = fd_slow_pkt_decrypt_key( wire, wire_sz, pn_off, 0x1234UL, k1 );
+  ulong dec_sz = fd_slow_pkt_decrypt( wire, wire_sz, pn_off, 0x1234UL, k1->pkt, k1->iv );
   FD_TEST( dec_sz == plain_sz );
   FD_TEST( fd_memeq( wire + hdr_sz, msg, sizeof(msg) ) );
 
@@ -268,7 +245,7 @@ FD_UNIT_TEST( header_sample_bounds_and_all_pn_lengths ) {
         ulong dec_hdr = fd_slow_pkt_decrypt_hdr( out, enc_sz, 9UL, k->hp );
         FD_TEST( dec_hdr == hdr_sz );
         FD_TEST( fd_slow_pn_read( out + 9UL, pn_sz ) == 0x05UL );
-        ulong dec_sz = fd_slow_pkt_decrypt_key( out, enc_sz, 9UL, 0x05UL, k );
+        ulong dec_sz = fd_slow_pkt_decrypt( out, enc_sz, 9UL, 0x05UL, k->pkt, k->iv );
         FD_TEST( dec_sz == hdr_sz + pay_sz );
         FD_TEST( fd_memeq( out, pkt, hdr_sz + pay_sz ) );
       } else {
@@ -288,7 +265,7 @@ FD_UNIT_TEST( header_sample_bounds_and_all_pn_lengths ) {
         pkt, hdr_sz + pay_sz, out, sizeof(out), hdr_sz, 0x09UL, k );
     FD_TEST( enc_sz == hdr_sz + pay_sz + FD_SLOW_TAG_SZ );
     FD_TEST( fd_slow_pkt_decrypt_hdr( out, enc_sz, 1UL + dcid_sz, k->hp ) == hdr_sz );
-    FD_TEST( fd_slow_pkt_decrypt_key( out, enc_sz, 1UL + dcid_sz, 0x09UL, k ) == hdr_sz + pay_sz );
+    FD_TEST( fd_slow_pkt_decrypt( out, enc_sz, 1UL + dcid_sz, 0x09UL, k->pkt, k->iv ) == hdr_sz + pay_sz );
     FD_TEST( fd_memeq( out, pkt, hdr_sz + pay_sz ) );
   }
 
@@ -296,52 +273,42 @@ FD_UNIT_TEST( header_sample_bounds_and_all_pn_lengths ) {
   static uchar big_pkt[ 4096 ];
   static uchar big_enc[ 4096 ];
   static uchar big_bad[ 4096 ];
-  static uchar big_out[ 4096 ];
   ulong big_hdr = fd_slow_enc_1rtt_hdr( big_pkt, sizeof(big_pkt), rfc9001_odcid, 8UL, 0x777UL, 4U, 0, 0 );
   for( ulong i=big_hdr; i<3500UL; i++ ) big_pkt[ i ] = (uchar)( i * 131UL );
   ulong big_enc_sz = fd_slow_pkt_encrypt_key( big_pkt, 3500UL, big_enc, sizeof(big_enc), big_hdr, 0x777UL, k );
   FD_TEST( big_enc_sz == 3500UL + FD_SLOW_TAG_SZ );
   FD_TEST( fd_slow_pkt_decrypt_hdr( big_enc, big_enc_sz, 9UL, k->hp ) == big_hdr );
 
-  fd_memset( big_out, 0xaa, sizeof(big_out) );
-  FD_TEST( fd_slow_pkt_decrypt_out( big_out, sizeof(big_out), big_enc, big_enc_sz, 9UL, 0x778UL, k->pkt, k->iv ) == 0UL );
-  for( ulong i=big_hdr; i<3500UL; i++ ) FD_TEST( big_out[ i ] == 0U );
-
   fd_memcpy( big_bad, big_enc, big_enc_sz );
-  FD_TEST( fd_slow_pkt_decrypt_key( big_bad, big_enc_sz, 9UL, 0x778UL, k ) == 0UL );
+  FD_TEST( fd_slow_pkt_decrypt( big_bad, big_enc_sz, 9UL, 0x778UL, k->pkt, k->iv ) == 0UL );
   for( ulong i=big_hdr; i<3500UL; i++ ) FD_TEST( big_bad[ i ] == 0U );
 
-  FD_TEST( fd_slow_pkt_decrypt_key( big_enc, big_enc_sz, 9UL, 0x777UL, k ) == 3500UL );
+  FD_TEST( fd_slow_pkt_decrypt( big_enc, big_enc_sz, 9UL, 0x777UL, k->pkt, k->iv ) == 3500UL );
   FD_TEST( fd_memeq( big_enc, big_pkt, 3500UL ) );
 
   fd_slow_key_fini( k );
 }
 
 FD_UNIT_TEST( malformed_oob_and_limits ) {
+  fd_slow_key_t k[1];
+  fd_slow_key_init( k, expected_client_initial_secret );
   uchar buf[ 128 ];
   uchar out[ 128 ];
   fd_memset( buf, 0x41, sizeof(buf) );
   buf[ 0 ] = 0x43;
 
   /* Out-of-range packet numbers */
-  FD_TEST( fd_slow_pkt_encrypt( buf, 64UL, out, sizeof(out), 13UL, 1UL<<62,
-                                expected_client_hp, expected_client_key, expected_client_iv ) == 0UL );
-  FD_TEST( fd_slow_pkt_encrypt( buf, 64UL, out, sizeof(out), 13UL, ULONG_MAX,
-                                expected_client_hp, expected_client_key, expected_client_iv ) == 0UL );
+  FD_TEST( fd_slow_pkt_encrypt_key( buf, 64UL, out, sizeof(out), 13UL, 1UL<<62, k ) == 0UL );
+  FD_TEST( fd_slow_pkt_encrypt_key( buf, 64UL, out, sizeof(out), 13UL, ULONG_MAX, k ) == 0UL );
   FD_TEST( fd_slow_pkt_decrypt( buf, 64UL, 9UL, 1UL<<62,
                                 expected_client_key, expected_client_iv ) == 0UL );
 
   /* Oversized packet inputs and undersized output buffers */
-  FD_TEST( fd_slow_pkt_encrypt( buf, FD_SLOW_PKT_SZ_MAX - FD_SLOW_TAG_SZ + 1UL, out, 70000UL, 13UL, 1UL,
-                                expected_client_hp, expected_client_key, expected_client_iv ) == 0UL );
-  FD_TEST( fd_slow_pkt_encrypt( buf, 65536UL, out, 70000UL, 13UL, 1UL,
-                                expected_client_hp, expected_client_key, expected_client_iv ) == 0UL );
-  FD_TEST( fd_slow_pkt_encrypt( buf, ULONG_MAX, out, ULONG_MAX, 13UL, 1UL,
-                                expected_client_hp, expected_client_key, expected_client_iv ) == 0UL );
-  FD_TEST( fd_slow_pkt_encrypt( buf, 64UL, out, 64UL, 13UL, 1UL,
-                                expected_client_hp, expected_client_key, expected_client_iv ) == 0UL );
-  FD_TEST( fd_slow_pkt_encrypt( buf, 64UL, out, 10UL, 13UL, 1UL,
-                                expected_client_hp, expected_client_key, expected_client_iv ) == 0UL );
+  FD_TEST( fd_slow_pkt_encrypt_key( buf, FD_SLOW_PKT_SZ_MAX - FD_SLOW_TAG_SZ + 1UL, out, 70000UL, 13UL, 1UL, k ) == 0UL );
+  FD_TEST( fd_slow_pkt_encrypt_key( buf, 65536UL, out, 70000UL, 13UL, 1UL, k ) == 0UL );
+  FD_TEST( fd_slow_pkt_encrypt_key( buf, ULONG_MAX, out, ULONG_MAX, 13UL, 1UL, k ) == 0UL );
+  FD_TEST( fd_slow_pkt_encrypt_key( buf, 64UL, out, 64UL, 13UL, 1UL, k ) == 0UL );
+  FD_TEST( fd_slow_pkt_encrypt_key( buf, 64UL, out, 10UL, 13UL, 1UL, k ) == 0UL );
 
   /* Header and payload decryption bounds */
   FD_TEST( fd_slow_pkt_decrypt_hdr( buf, 0UL,  9UL,       expected_client_hp ) == 0UL );
@@ -357,8 +324,7 @@ FD_UNIT_TEST( malformed_oob_and_limits ) {
 
   /* Bit-flip detection across header, ciphertext, and tag */
   ulong hdr_sz = fd_slow_enc_1rtt_hdr( buf, sizeof(buf), rfc9001_odcid, 8UL, 99UL, 2U, 0, 0 );
-  ulong enc_sz = fd_slow_pkt_encrypt( buf, hdr_sz + 16UL, out, sizeof(out), hdr_sz, 99UL,
-                                      expected_client_hp, expected_client_key, expected_client_iv );
+  ulong enc_sz = fd_slow_pkt_encrypt_key( buf, hdr_sz + 16UL, out, sizeof(out), hdr_sz, 99UL, k );
   FD_TEST( enc_sz == hdr_sz + 16UL + FD_SLOW_TAG_SZ );
   FD_TEST( fd_slow_pkt_decrypt_hdr( out, enc_sz, 9UL, expected_client_hp ) == hdr_sz );
 
@@ -370,35 +336,28 @@ FD_UNIT_TEST( malformed_oob_and_limits ) {
                                   expected_client_key, expected_client_iv ) == 0UL );
   }
 
-  /* RFC 9001 Section 6.6 AEAD limits */
-  fd_slow_key_t k[1];
-  fd_slow_key_init( k, expected_client_initial_secret );
+  /* RFC 9001 Section 6.6 confidentiality limit */
   k->aead_cnt = FD_SLOW_AEAD_CONF_LIMIT;
-  FD_TEST( fd_slow_key_conf_limit_reached( k ) );
   FD_TEST( fd_slow_pkt_encrypt_key( buf, hdr_sz + 16UL, out, sizeof(out), hdr_sz, 100UL, k ) == 0UL );
-
-  k->aead_cnt = FD_SLOW_AEAD_INTG_LIMIT;
-  FD_TEST( fd_slow_key_intg_limit_reached( k->aead_cnt ) );
-  FD_TEST( fd_slow_pkt_decrypt_key( out, enc_sz, 9UL, 99UL, k ) == 0UL );
   fd_slow_key_fini( k );
 }
 
 FD_UNIT_TEST( pn_decode_rfc9000_appendix_a3 ) {
   /* RFC 9000 Appendix A.3 example */
-  FD_TEST( fd_slow_pn_decode( 0xa82f30eaUL, 0x9b32UL, 16U ) == 0xa82f9b32UL );
+  FD_TEST( fd_slow_pn_decode( 0xa82f30eaUL, 0x9b32UL, 2U ) == 0xa82f9b32UL );
 
   /* First packet, forward wraparound, and backward reordering */
-  FD_TEST( fd_slow_pn_decode( FD_SLOW_PN_NONE, 0UL,    8U  ) == 0UL );
-  FD_TEST( fd_slow_pn_decode( FD_SLOW_PN_NONE, 2UL,    32U ) == 2UL );
-  FD_TEST( fd_slow_pn_decode( FD_SLOW_PN_NONE, 0xffUL, 8U  ) == 0xffUL );
-  FD_TEST( fd_slow_pn_decode( 0xa82f9b32UL, 0x0001UL, 16U ) == 0xa8300001UL );
-  FD_TEST( fd_slow_pn_decode( 0x100UL, 0xffUL, 8U ) == 0xffUL );
+  FD_TEST( fd_slow_pn_decode( FD_SLOW_PN_NONE, 0UL,    1U ) == 0UL );
+  FD_TEST( fd_slow_pn_decode( FD_SLOW_PN_NONE, 2UL,    4U ) == 2UL );
+  FD_TEST( fd_slow_pn_decode( FD_SLOW_PN_NONE, 0xffUL, 1U ) == 0xffUL );
+  FD_TEST( fd_slow_pn_decode( 0xa82f9b32UL, 0x0001UL, 2U ) == 0xa8300001UL );
+  FD_TEST( fd_slow_pn_decode( 0x100UL, 0xffUL, 1U ) == 0xffUL );
 
   /* Overflow and invalid bit widths */
-  FD_TEST( fd_slow_pn_decode( FD_SLOW_PN_MAX, 0UL, 8U ) == FD_SLOW_PN_NONE );
-  FD_TEST( fd_slow_pn_decode( 0UL, 0UL, 0U  ) == FD_SLOW_PN_NONE );
-  FD_TEST( fd_slow_pn_decode( 0UL, 0UL, 12U ) == FD_SLOW_PN_NONE );
-  FD_TEST( fd_slow_pn_decode( 0UL, 0UL, 40U ) == FD_SLOW_PN_NONE );
+  FD_TEST( fd_slow_pn_decode( FD_SLOW_PN_MAX, 0UL, 1U ) == FD_SLOW_PN_NONE );
+  FD_TEST( fd_slow_pn_decode( 0UL, 0UL, 0U ) == FD_SLOW_PN_NONE );
+  FD_TEST( fd_slow_pn_decode( 0UL, 0UL, 5U ) == FD_SLOW_PN_NONE );
+  FD_TEST( fd_slow_pn_decode( 0UL, 0UL, 8U ) == FD_SLOW_PN_NONE );
 
   /* RFC 9000 Appendix A.2 encoding length helper */
   FD_TEST( fd_slow_pn_enc_len( 0UL,        FD_SLOW_PN_NONE ) == 1U );

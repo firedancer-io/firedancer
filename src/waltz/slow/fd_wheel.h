@@ -65,64 +65,34 @@ struct fd_wheel {
   long               insert_base;      /* logical clock for insert placement and clamping */
   long               drain_target;     /* active sweep target, or LONG_MIN when idle */
   ulong              timer_cnt;
-  uint               drain_lvl;        /* active sweep level */
-  uint               drain_step;       /* active sweep bucket offset */
-  uint               drain_next;       /* next timer index in active bucket */
-  uint               drain_in_bkt : 1; /* set while walking an active bucket chain */
+  uint               drain_lvl;        /* sweep level */
+  uint               drain_step;       /* offset of the next bucket to sweep, from the bucket of base */
+  uint               drain_next;       /* next timer to check in the current bucket, or FD_WHEEL_IDX_NULL */
 };
 
 typedef struct fd_wheel fd_wheel_t;
 
 FD_PROTOTYPES_BEGIN
 
-/* fd_wheel_new initializes wheel bound to pool with initial time now
-   and returns wheel. */
+/* fd_wheel_init initializes an empty wheel for the timers in pool at
+   time now. */
 
-fd_wheel_t *
-fd_wheel_new( fd_wheel_t *       wheel,
-              fd_wheel_timer_t * pool,
-              long               now );
+void
+fd_wheel_init( fd_wheel_t *       wheel,
+               fd_wheel_timer_t * pool,
+               long               now );
 
-/* fd_wheel_delete detaches wheel from its pool without relinking
-   timers and returns wheel. */
+/* fd_wheel_fini detaches wheel from its pool, leaving the links of
+   installed timers stale. */
 
-void *
-fd_wheel_delete( fd_wheel_t * wheel );
-
-/* fd_wheel_range returns the nanosecond span covered across all wheel
-   levels. */
-
-FD_FN_CONST static inline long
-fd_wheel_range( void ) {
-  return FD_WHEEL_RANGE( FD_WHEEL_LEVEL_CNT - 1 );
-}
+void
+fd_wheel_fini( fd_wheel_t * wheel );
 
 /* fd_wheel_cnt returns the number of timers currently in wheel. */
 
 FD_FN_PURE static inline ulong
 fd_wheel_cnt( fd_wheel_t const * wheel ) {
   return wheel->timer_cnt;
-}
-
-/* fd_wheel_is_empty returns 1 if wheel holds no timers, 0 otherwise. */
-
-FD_FN_PURE static inline int
-fd_wheel_is_empty( fd_wheel_t const * wheel ) {
-  return wheel->timer_cnt == 0UL;
-}
-
-/* fd_wheel_insert_is_safe returns 1 if deadline fits inside the wheel
-   range without clamping, 0 otherwise. */
-
-FD_FN_PURE static inline int
-fd_wheel_insert_is_safe( fd_wheel_t const * wheel,
-                         long               deadline ) {
-  long base = wheel->insert_base;
-  if( deadline < base ) return 0;
-  ulong max_lvl = FD_WHEEL_LEVEL_CNT - 1U;
-  ulong base_b  = (ulong)base     >> FD_WHEEL_SHIFT( max_lvl );
-  ulong dead_b  = (ulong)deadline >> FD_WHEEL_SHIFT( max_lvl );
-  return (dead_b - base_b) < (ulong)FD_WHEEL_BUCKET_CNT;
 }
 
 /* fd_wheel_insert installs an unlinked timer into wheel, clamping its

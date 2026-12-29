@@ -87,8 +87,7 @@ fd_slow_cli_close( fd_slow_cli_t * cli,
                    ulong           err_code,
                    ulong           frame_type );
 
-/* fd_slow_cli_rx processes a UDP datagram, decrypting it in place.
-   FD_SLOW_BUF_PAD bytes past the end of dgram must be readable. */
+/* fd_slow_cli_rx processes a UDP datagram, decrypting it in place. */
 
 void
 fd_slow_cli_rx( fd_slow_cli_t * cli,
@@ -106,7 +105,10 @@ fd_slow_cli_tx_next( fd_slow_cli_t * cli,
                      long            now );
 
 /* fd_slow_cli_tx_stream writes a packet carrying encoded STREAM frames
-   with data_sz total stream bytes to dst.  Returns its size, or 0. */
+   with data_sz total stream bytes to dst.  Each frame must have an
+   explicit length, as an ACK frame may follow.  The caller must first
+   check flow control and congestion control.  Returns the packet size,
+   or 0 on failure. */
 
 ulong
 fd_slow_cli_tx_stream( fd_slow_cli_t * cli,

@@ -38,7 +38,7 @@ $(call make-unit-test,test_slow_loss,test_slow_loss,fd_waltz fd_util)
 $(call run-unit-test,test_slow_loss)
 
 # Composable QUIC primitives (TLS adapter, conn/HS primitives, zero-copy TX)
-$(call add-hdrs,fd_slow_tls.h fd_slow_conn.h fd_slow_tx.h)
+$(call add-hdrs,fd_slow_tls.h fd_slow_conn.h fd_slow_timer.h fd_slow_tx.h)
 $(call add-objs,fd_slow_tls fd_slow_conn fd_slow_tx,fd_waltz)
 $(call make-unit-test,test_slow,test_slow,fd_waltz fd_tls fd_ballet fd_util)
 $(call run-unit-test,test_slow)
@@ -58,4 +58,4 @@ $(call make-fuzz-test,fuzz_slow_actor,fuzz_slow_actor,fd_waltz fd_tls fd_ballet 
 endif
 
 # CBMC formal proofs
-$(call make-proof,proof_slow,fd_slow_proofs.c)
+$(call make-proof,proof_slow,fd_slow_proofs.c,--unwind 21)

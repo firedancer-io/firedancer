@@ -9,18 +9,18 @@
    caller-supplied workspace memory. */
 
 #include "fd_slow_base.h"
-#include "../../util/bits/fd_bits.h"
 
 /* Constants **********************************************************/
 
-#define FD_SLOW_QOS_TIER_DROP          (0U)
-#define FD_SLOW_QOS_TIER_1RTT          (1U)
-#define FD_SLOW_QOS_TIER_HANDSHAKE     (2U)
-#define FD_SLOW_QOS_TIER_INITIAL       (3U)
+/* Queued tiers come first and index fd_slow_qos_t ring */
+#define FD_SLOW_QOS_TIER_HANDSHAKE     (0U)
+#define FD_SLOW_QOS_TIER_INITIAL       (1U)
+#define FD_SLOW_QOS_RING_CNT           (2UL)
+#define FD_SLOW_QOS_TIER_1RTT          (2U)
+#define FD_SLOW_QOS_TIER_DROP          (3U)
 
-#define FD_SLOW_QOS_SLOT_MTU           (1500UL)
+#define FD_SLOW_QOS_SLOT_MTU           (FD_SLOW_UDP_PAYLOAD_MAX)
 #define FD_SLOW_QOS_1RTT_MIN_SZ        (1UL + FD_SLOW_CID_SZ + 20UL) /* 29 B min 1-RTT */
-#define FD_SLOW_QOS_INITIAL_MIN_SZ     (1200UL) /* RFC 9000 Section 14.1 */
 #define FD_SLOW_QOS_RING_MAX           (1UL << 20)
 
 #define FD_SLOW_QOS_ALIGN              (64UL)
@@ -33,8 +33,8 @@ struct __attribute__((aligned(64))) fd_slow_qos_slot {
   uint   dst_ip4;     /* local IPv4 (network byte order) */
   ushort src_port;    /* peer UDP port (host byte order) */
   ushort dst_port;    /* local UDP port (host byte order) */
-  uint   sz   : 16;   /* payload length in bytes */
-  uint   tier :  2;   /* Handshake or Initial tier */
+  ushort sz;          /* payload length in bytes */
+  uchar  tier;        /* Handshake or Initial tier */
   uchar  buf[ FD_SLOW_QOS_SLOT_MTU ];
 };
 
@@ -42,35 +42,30 @@ typedef struct fd_slow_qos_slot fd_slow_qos_slot_t;
 
 FD_STATIC_ASSERT( sizeof(fd_slow_qos_slot_t) == 1536UL, fengshui );
 
+/* Each dropped datagram counts towards exactly one of these */
+
 struct fd_slow_qos_metrics {
-  ulong hs_drop_cnt;
-  ulong init_drop_cnt;
+  ulong ring_full_cnt[ FD_SLOW_QOS_RING_CNT ];
   ulong initial_short_drop_cnt;
   ulong oversize_drop_cnt;
   ulong verneg_drop_cnt;
-  ulong filter_drop_cnt;
+  ulong hdr_invalid_drop_cnt;
 };
 
 typedef struct fd_slow_qos_metrics fd_slow_qos_metrics_t;
 
+struct fd_slow_qos_ring {
+  fd_slow_qos_slot_t * slot;
+  ulong                slot_cnt;  /* power of 2 */
+  ulong                head;      /* monotonic dequeue cursor */
+  ulong                tail;      /* monotonic enqueue cursor */
+};
+
+typedef struct fd_slow_qos_ring fd_slow_qos_ring_t;
+
 struct __attribute__((aligned(64))) fd_slow_qos {
-  ulong hs_cap;                   /* power-of-2 Tier 2 ring capacity */
-  ulong hs_mask;
-  ulong hs_head;                  /* monotonic dequeue cursor */
-  ulong hs_tail;                  /* monotonic enqueue cursor */
-
-  ulong init_cap;                 /* power-of-2 Tier 3 ring capacity */
-  ulong init_mask;
-  ulong init_head;                /* monotonic dequeue cursor */
-  ulong init_tail;                /* monotonic enqueue cursor */
-
-  ulong max_long_hdr_per_tick;    /* per-tick CPU budget for Tier 2+3 draining */
-  uint  is_server : 1;            /* 1 enforces 1200-byte minimum Initial size */
-
-  /* Byte offsets from start of qos */
-  ulong hs_ring_off;
-  ulong init_ring_off;
-
+  fd_slow_qos_ring_t    ring[ FD_SLOW_QOS_RING_CNT ];  /* indexed by tier */
+  int                   is_server;                     /* 1 enforces FD_SLOW_MTU_MIN on Initials */
   fd_slow_qos_metrics_t metrics;
 };
 
@@ -94,16 +89,21 @@ fd_slow_qos_classify( uchar const * buf,
   uchar h0 = buf[ 0 ];
   if( FD_LIKELY( ( h0 & 0xC0U ) == 0x40U ) )                          return FD_SLOW_QOS_TIER_1RTT;
   if( FD_UNLIKELY( ( h0 & 0xC0U ) != 0xC0U ) )                        return FD_SLOW_QOS_TIER_DROP;
-  if( FD_UNLIKELY( FD_LOAD( uint, buf + 1 ) != fd_uint_bswap( 1U ) ) ) return FD_SLOW_QOS_TIER_DROP;
+  if( FD_UNLIKELY( FD_LOAD( uint, buf + 1 ) != fd_uint_bswap( FD_SLOW_QUIC_V1 ) ) ) return FD_SLOW_QOS_TIER_DROP;
 
+  /* Indexed by [is_server][long packet type].  Only clients accept Retry. */
   static uchar const lut[ 2 ][ 4 ] = {
-    { FD_SLOW_QOS_TIER_INITIAL, FD_SLOW_QOS_TIER_DROP,
-      FD_SLOW_QOS_TIER_HANDSHAKE, FD_SLOW_QOS_TIER_HANDSHAKE },
-    { FD_SLOW_QOS_TIER_INITIAL, FD_SLOW_QOS_TIER_DROP,
-      FD_SLOW_QOS_TIER_HANDSHAKE, FD_SLOW_QOS_TIER_DROP },
+    { [ FD_SLOW_PKT_INITIAL   ] = FD_SLOW_QOS_TIER_INITIAL,
+      [ FD_SLOW_PKT_ZERO_RTT  ] = FD_SLOW_QOS_TIER_DROP,
+      [ FD_SLOW_PKT_HANDSHAKE ] = FD_SLOW_QOS_TIER_HANDSHAKE,
+      [ FD_SLOW_PKT_RETRY     ] = FD_SLOW_QOS_TIER_HANDSHAKE },
+    { [ FD_SLOW_PKT_INITIAL   ] = FD_SLOW_QOS_TIER_INITIAL,
+      [ FD_SLOW_PKT_ZERO_RTT  ] = FD_SLOW_QOS_TIER_DROP,
+      [ FD_SLOW_PKT_HANDSHAKE ] = FD_SLOW_QOS_TIER_HANDSHAKE,
+      [ FD_SLOW_PKT_RETRY     ] = FD_SLOW_QOS_TIER_DROP },
   };
   uint tier = (uint)lut[ !!is_server ][ ( h0 >> 4 ) & 0x03U ];
-  if( FD_UNLIKELY( is_server && tier == FD_SLOW_QOS_TIER_INITIAL && sz < FD_SLOW_QOS_INITIAL_MIN_SZ ) ) {
+  if( FD_UNLIKELY( is_server && tier == FD_SLOW_QOS_TIER_INITIAL && sz < FD_SLOW_MTU_MIN ) ) {
     return FD_SLOW_QOS_TIER_DROP;
   }
   return tier;
@@ -125,13 +125,13 @@ fd_slow_qos_footprint( ulong hs_ring_cnt,
                        ulong init_ring_cnt );
 
 /* fd_slow_qos_new formats shmem as an fd_slow_qos_t with the given ring
-   capacities and per-tick Long Header budget.  Returns qos or NULL. */
+   capacities.  Returns a qos that is ready to use without a join, or
+   NULL on error. */
 
 fd_slow_qos_t *
 fd_slow_qos_new( void * shmem,
                  ulong  hs_ring_cnt,
                  ulong  init_ring_cnt,
-                 ulong  max_long_hdr_per_tick,
                  int    is_server );
 
 /* fd_slow_qos_delete unformats qos and returns the underlying memory
@@ -140,22 +140,17 @@ fd_slow_qos_new( void * shmem,
 void *
 fd_slow_qos_delete( fd_slow_qos_t * qos );
 
-/* Ring Occupancy Helpers *********************************************/
+/* Ring Occupancy *****************************************************/
 
-/* fd_slow_qos_hs_cnt returns the number of queued Handshake slots. */
-
-FD_FN_PURE static inline ulong
-fd_slow_qos_hs_cnt( fd_slow_qos_t const * qos ) {
-  __CPROVER_assert( qos->hs_tail - qos->hs_head <= qos->hs_cap, "hs ring occupancy <= cap" );
-  return qos->hs_tail - qos->hs_head;
-}
-
-/* fd_slow_qos_init_cnt returns the number of queued Initial slots. */
+/* fd_slow_qos_cnt returns the number of queued slots of a Long Header
+   tier. */
 
 FD_FN_PURE static inline ulong
-fd_slow_qos_init_cnt( fd_slow_qos_t const * qos ) {
-  __CPROVER_assert( qos->init_tail - qos->init_head <= qos->init_cap, "init ring occupancy <= cap" );
-  return qos->init_tail - qos->init_head;
+fd_slow_qos_cnt( fd_slow_qos_t const * qos,
+                 uint                  tier ) {
+  fd_slow_qos_ring_t const * ring = &qos->ring[ tier ];
+  __CPROVER_assert( ring->tail - ring->head <= ring->slot_cnt, "qos ring occupancy <= slot_cnt" );
+  return ring->tail - ring->head;
 }
 
 /* fd_slow_qos_has_pending_lh returns 1 if either Long Header ring is
@@ -163,13 +158,28 @@ fd_slow_qos_init_cnt( fd_slow_qos_t const * qos ) {
 
 FD_FN_PURE static inline int
 fd_slow_qos_has_pending_lh( fd_slow_qos_t const * qos ) {
-  return ( qos->hs_tail != qos->hs_head ) || ( qos->init_tail != qos->init_head );
+  return fd_slow_qos_cnt( qos, FD_SLOW_QOS_TIER_HANDSHAKE ) || fd_slow_qos_cnt( qos, FD_SLOW_QOS_TIER_INITIAL );
 }
 
 /* Ingest & Drain API *************************************************/
 
-/* fd_slow_qos_ingest classifies an incoming UDP datagram, returning
-   1-RTT inline, enqueueing Long Headers, or dropping invalid packets. */
+/* fd_slow_qos_push copies a datagram of up to FD_SLOW_QOS_SLOT_MTU bytes
+   to the ring of a Long Header tier, or drops it if the ring is full. */
+
+void
+fd_slow_qos_push( fd_slow_qos_t * qos,
+                  uint            tier,
+                  uint            src_ip4,
+                  ushort          src_port,
+                  uint            dst_ip4,
+                  ushort          dst_port,
+                  uchar const *   buf,
+                  ulong           sz,
+                  long            rx_ts );
+
+/* fd_slow_qos_ingest classifies an incoming UDP datagram and returns
+   its tier.  Long Headers are copied to the ring of their tier, or
+   dropped if it is full.  1-RTT is left to the caller to process. */
 
 uint
 fd_slow_qos_ingest( fd_slow_qos_t * qos,

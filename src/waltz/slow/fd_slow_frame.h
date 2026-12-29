@@ -48,8 +48,7 @@ struct fd_slow_frame_ack {
   ulong         ect0;
   ulong         ect1;
   ulong         ecn_ce;
-  uint          has_ecn : 1;
-  uint          _rsvd   : 31;
+  uchar         has_ecn;     /* 1 if ect0, ect1, and ecn_ce were sent */
 };
 
 typedef struct fd_slow_frame_ack fd_slow_frame_ack_t;
@@ -92,8 +91,7 @@ struct fd_slow_frame {
       ulong         off;
       ulong         sz;
       uchar const * data;
-      uint          fin   : 1;
-      uint          _rsvd : 31;
+      uchar         fin;
     } stream;
 
     struct {
@@ -110,12 +108,10 @@ struct fd_slow_frame {
     } max_streams;
 
     struct {
-      ulong seq;
-      ulong retire_prior_to;
-      uint  cid_len : 5;
-      uint  _rsvd   : 27;
-      uchar cid[ FD_SLOW_CID_SZ_MAX ];
-      uchar reset_token[ 16 ];
+      ulong         seq;
+      ulong         retire_prior_to;
+      fd_slow_cid_t cid;
+      uchar         reset_token[ 16 ];
     } new_cid;
 
     struct {
@@ -146,19 +142,14 @@ typedef struct fd_slow_frame fd_slow_frame_t;
 /* fd_slow_ack_range_iter_t iterates descending [lo, hi] ACK ranges. */
 
 struct fd_slow_ack_range_iter {
-  uchar const * ptr;
+  uchar const * ptr;        /* wire bytes after the range [lo, hi] */
   ulong         rem_sz;
-  ulong         rem_ranges;
-  ulong         smallest;
-  ulong         first_lo;
-  ulong         first_hi;
-  uint          emitted_first : 1;
-  uint          _rsvd         : 31;
+  ulong         rem_ranges; /* ranges left to yield, including [lo, hi] */
+  ulong         lo;
+  ulong         hi;
 };
 
 typedef struct fd_slow_ack_range_iter fd_slow_ack_range_iter_t;
-
-/* fd_slow_ack_range_t is defined in fd_slow_base.h. */
 
 /* Packet-level frame iterator enforcing non-empty packet & frame cap */
 
@@ -168,11 +159,10 @@ struct fd_slow_frame_iter {
   ulong         off;
   uint          frame_cnt;       /* non-PADDING frames decoded so far */
   uint          total_frame_cnt; /* including PADDING */
+  uint          ack_cnt;         /* ACK frames decoded so far */
   uint          max_frames;      /* default FD_SLOW_FRAME_CNT_MAX */
-  uint          err       : 16;  /* FD_SLOW_ERR_* on failure */
-  uint          enc_level : 3;   /* FD_SLOW_ENC_* (4 = invalid) */
-  uint          ack_cnt   : 3;   /* ACK frames decoded so far */
-  uint          _rsvd     : 10;
+  uint          enc_level;       /* FD_SLOW_ENC_* */
+  uint          err;             /* FD_SLOW_ERR_* on failure */
 };
 
 typedef struct fd_slow_frame_iter fd_slow_frame_iter_t;
@@ -195,7 +185,7 @@ fd_slow_frame_is_ack_eliciting( uchar type ) {
 
 /* fd_slow_frame_dec decodes one QUIC frame from buf at enc_level,
    coalescing contiguous PADDING bytes.  Returns bytes consumed, or 0 on
-   error and writes the error code to err_out if non-NULL. */
+   error (out is undefined).  Sets *err_out to FD_SLOW_ERR_*. */
 
 ulong
 fd_slow_frame_dec( fd_slow_frame_t * out,
@@ -204,16 +194,27 @@ fd_slow_frame_dec( fd_slow_frame_t * out,
                    uint              enc_level,
                    uint *            err_out );
 
-/* fd_slow_frame_dec_padded decodes one QUIC frame like
-   fd_slow_frame_dec, allowed to read up to FD_SLOW_BUF_PAD bytes out of
-   bounds past the end of buf. */
+/* fd_slow_ack_range_dec decodes the (gap, length) pair of an additional
+   ACK range from buf.  On entry, *lo is the smallest packet number of
+   the preceding range.  Sets [*lo, *hi] to the decoded range and returns
+   bytes consumed, or returns 0 if malformed. */
 
-ulong
-fd_slow_frame_dec_padded( fd_slow_frame_t * out,
-                          uchar const *     buf,
-                          ulong             sz,
-                          uint              enc_level,
-                          uint *            err_out );
+static inline ulong
+fd_slow_ack_range_dec( uchar const * buf,
+                       ulong         sz,
+                       ulong *       lo,
+                       ulong *       hi ) {
+  ulong gap = 0UL;
+  ulong len = 0UL;
+  ulong n0  = fd_slow_varint_dec( buf, sz, &gap );
+  if( FD_UNLIKELY( !n0 ) ) return 0UL;
+  ulong n1  = fd_slow_varint_dec( buf + n0, sz - n0, &len );
+  if( FD_UNLIKELY( !n1 ) ) return 0UL;
+  if( FD_UNLIKELY( gap + len + 2UL > *lo ) ) return 0UL;
+  *hi = *lo - gap - 2UL;
+  *lo = *hi - len;
+  return n0 + n1;
+}
 
 /* fd_slow_ack_range_iter_init initializes an iterator over the
    descending packet number ranges of a validated ACK frame, capped at
@@ -223,19 +224,13 @@ static inline void
 fd_slow_ack_range_iter_init( fd_slow_ack_range_iter_t *  iter,
                              fd_slow_frame_ack_t const * ack,
                              ulong                       max_ranges ) {
-  ulong addl_cap = FD_SLOW_FRAME_ACK_RANGE_MAX - 1UL;
-  if( max_ranges > addl_cap ) max_ranges = addl_cap;
-  ulong cap = ack->range_cnt < max_ranges ? ack->range_cnt : max_ranges;
   __CPROVER_assert( ack->first_range <= ack->largest_acked, "validated ACK first_range <= largest_acked" );
-  ulong first_lo      = ack->largest_acked - ack->first_range;
-  iter->ptr           = ack->ranges_ptr;
-  iter->rem_sz        = ack->ranges_sz;
-  iter->rem_ranges    = cap;
-  iter->smallest      = first_lo;
-  iter->first_lo      = first_lo;
-  iter->first_hi      = ack->largest_acked;
-  iter->emitted_first = 0U;
-  iter->_rsvd         = 0U;
+  max_ranges       = fd_ulong_min( max_ranges, FD_SLOW_FRAME_ACK_RANGE_MAX - 1UL );
+  iter->ptr        = ack->ranges_ptr;
+  iter->rem_sz     = ack->ranges_sz;
+  iter->rem_ranges = 1UL + fd_ulong_min( ack->range_cnt, max_ranges );
+  iter->lo         = ack->largest_acked - ack->first_range;
+  iter->hi         = ack->largest_acked;
 }
 
 /* fd_slow_ack_range_iter_next yields the next descending packet number
@@ -246,46 +241,15 @@ static inline int
 fd_slow_ack_range_iter_next( fd_slow_ack_range_iter_t * iter,
                              ulong *                    out_lo,
                              ulong *                    out_hi ) {
-  if( !iter->emitted_first ) {
-    iter->emitted_first = 1U;
-    *out_lo = iter->first_lo;
-    *out_hi = iter->first_hi;
-    return 1;
-  }
   if( !iter->rem_ranges ) return 0;
-
-  ulong gap = 0UL;
-  ulong len = 0UL;
-  ulong n1  = fd_slow_varint_dec( iter->ptr, iter->rem_sz, &gap );
-  if( FD_UNLIKELY( !n1 ) ) {
-    iter->rem_ranges = 0UL;
-    return 0;
+  *out_lo = iter->lo;
+  *out_hi = iter->hi;
+  if( --iter->rem_ranges ) {
+    ulong n = fd_slow_ack_range_dec( iter->ptr, iter->rem_sz, &iter->lo, &iter->hi );
+    if( FD_UNLIKELY( !n ) ) iter->rem_ranges = 0UL;
+    iter->ptr    += n;
+    iter->rem_sz -= n;
   }
-  iter->ptr    += n1;
-  iter->rem_sz -= n1;
-
-  ulong n2  = fd_slow_varint_dec( iter->ptr, iter->rem_sz, &len );
-  if( FD_UNLIKELY( !n2 ) ) {
-    iter->rem_ranges = 0UL;
-    return 0;
-  }
-  iter->ptr    += n2;
-  iter->rem_sz -= n2;
-
-  if( FD_UNLIKELY( iter->smallest < 2UL || gap > iter->smallest - 2UL ) ) {
-    iter->rem_ranges = 0UL;
-    return 0;
-  }
-  ulong hi = iter->smallest - gap - 2UL;
-  if( FD_UNLIKELY( len > hi ) ) {
-    iter->rem_ranges = 0UL;
-    return 0;
-  }
-  ulong lo = hi - len;
-  iter->smallest = lo;
-  iter->rem_ranges--;
-  *out_lo = lo;
-  *out_hi = hi;
   return 1;
 }
 
@@ -299,113 +263,43 @@ fd_slow_frame_iter_init( fd_slow_frame_iter_t * iter,
                          ulong                  sz,
                          uint                   enc_level,
                          uint                   max_frames ) {
-  iter->buf             = buf;
-  iter->sz              = sz;
-  iter->off             = 0UL;
-  iter->frame_cnt       = 0U;
-  iter->total_frame_cnt = 0U;
-  iter->max_frames      = max_frames ? max_frames : (uint)FD_SLOW_FRAME_CNT_MAX;
-  iter->err             = FD_SLOW_ERR_NO_ERROR;
-  iter->enc_level       = (enc_level <= 3U) ? (enc_level & 7U) : 4U;
-  iter->ack_cnt         = 0U;
-  iter->_rsvd           = 0U;
+  *iter = (fd_slow_frame_iter_t) {
+    .buf        = buf,
+    .sz         = sz,
+    .max_frames = max_frames ? max_frames : (uint)FD_SLOW_FRAME_CNT_MAX,
+    .enc_level  = enc_level
+  };
 }
 
 /* fd_slow_frame_iter_next decodes the next frame while enforcing
-   non-empty packets and the frame cap.  Returns 1 if a frame was
-   decoded, 0 at end of packet, or -1 on error. */
+   non-empty packets and the frame caps.  Returns 1 if a frame was
+   decoded, 0 at end of packet, or -1 on error (sets iter->err). */
 
 static inline int
 fd_slow_frame_iter_next( fd_slow_frame_iter_t * iter,
                          fd_slow_frame_t *      out ) {
   if( iter->off >= iter->sz ) {
-    if( FD_UNLIKELY( !iter->total_frame_cnt ) ) {
-      iter->err = FD_SLOW_ERR_PROTOCOL_VIOLATION;
-      return -1;
-    }
-    return 0;
+    if( FD_LIKELY( iter->sz ) ) return 0;
+    iter->err = FD_SLOW_ERR_PROTOCOL_VIOLATION;
+    return -1;
   }
 
-  uint err = FD_SLOW_ERR_NO_ERROR;
-  ulong n = fd_slow_frame_dec(
-      out, iter->buf + iter->off, iter->sz - iter->off, (uint)iter->enc_level, &err );
+  uint  err; /* local so that iter can live in registers */
+  ulong n = fd_slow_frame_dec( out, iter->buf + iter->off, iter->sz - iter->off, iter->enc_level, &err );
   if( FD_UNLIKELY( !n ) ) {
-    iter->err = err & 0xffffU;
+    iter->err = err;
     return -1;
   }
 
   iter->off += n;
-  uint tot = iter->total_frame_cnt + 1U;
-  iter->total_frame_cnt = tot;
-  if( FD_UNLIKELY( (ulong)tot > (ulong)iter->max_frames * 2UL ) ) {
+  iter->total_frame_cnt++;
+  iter->frame_cnt += (uint)( out->type != FD_SLOW_FRAME_PADDING );
+  iter->ack_cnt   += (uint)( out->type == FD_SLOW_FRAME_ACK );
+  if( FD_UNLIKELY( (ulong)iter->total_frame_cnt > 2UL*(ulong)iter->max_frames ||
+                   iter->frame_cnt > iter->max_frames                         ||
+                   iter->ack_cnt   > FD_SLOW_FRAME_ACK_CNT_MAX ) ) {
     iter->err = FD_SLOW_ERR_PROTOCOL_VIOLATION;
     return -1;
-  }
-  if( out->type != FD_SLOW_FRAME_PADDING ) {
-    uint fc = iter->frame_cnt + 1U;
-    iter->frame_cnt = fc;
-    if( FD_UNLIKELY( fc > iter->max_frames ) ) {
-      iter->err = FD_SLOW_ERR_PROTOCOL_VIOLATION;
-      return -1;
-    }
-    if( FD_UNLIKELY( out->type == FD_SLOW_FRAME_ACK ) ) {
-      uint ac = iter->ack_cnt + 1U;
-      if( FD_UNLIKELY( ac > FD_SLOW_FRAME_ACK_CNT_MAX ) ) {
-        iter->err = FD_SLOW_ERR_PROTOCOL_VIOLATION;
-        return -1;
-      }
-      iter->ack_cnt = ac & 7U;
-    }
-  }
-  return 1;
-}
-
-/* fd_slow_frame_iter_next_padded behaves like fd_slow_frame_iter_next,
-   allowed to read up to FD_SLOW_BUF_PAD bytes out of bounds past the
-   end of the packet buffer. */
-
-static inline int
-fd_slow_frame_iter_next_padded( fd_slow_frame_iter_t * iter,
-                                fd_slow_frame_t *      out ) {
-  if( iter->off >= iter->sz ) {
-    if( FD_UNLIKELY( !iter->total_frame_cnt ) ) {
-      iter->err = FD_SLOW_ERR_PROTOCOL_VIOLATION;
-      return -1;
-    }
-    return 0;
-  }
-
-  __CPROVER_assert( iter->sz <= ULONG_MAX - FD_SLOW_BUF_PAD, "padded iter sz overflow" );
-  uint err = FD_SLOW_ERR_NO_ERROR;
-  ulong n = fd_slow_frame_dec_padded(
-      out, iter->buf + iter->off, iter->sz - iter->off, (uint)iter->enc_level, &err );
-  if( FD_UNLIKELY( !n ) ) {
-    iter->err = err & 0xffffU;
-    return -1;
-  }
-
-  iter->off += n;
-  uint tot = iter->total_frame_cnt + 1U;
-  iter->total_frame_cnt = tot;
-  if( FD_UNLIKELY( (ulong)tot > (ulong)iter->max_frames * 2UL ) ) {
-    iter->err = FD_SLOW_ERR_PROTOCOL_VIOLATION;
-    return -1;
-  }
-  if( out->type != FD_SLOW_FRAME_PADDING ) {
-    uint fc = iter->frame_cnt + 1U;
-    iter->frame_cnt = fc;
-    if( FD_UNLIKELY( fc > iter->max_frames ) ) {
-      iter->err = FD_SLOW_ERR_PROTOCOL_VIOLATION;
-      return -1;
-    }
-    if( FD_UNLIKELY( out->type == FD_SLOW_FRAME_ACK ) ) {
-      uint ac = iter->ack_cnt + 1U;
-      if( FD_UNLIKELY( ac > FD_SLOW_FRAME_ACK_CNT_MAX ) ) {
-        iter->err = FD_SLOW_ERR_PROTOCOL_VIOLATION;
-        return -1;
-      }
-      iter->ack_cnt = ac & 7U;
-    }
   }
   return 1;
 }

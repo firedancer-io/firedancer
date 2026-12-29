@@ -24,7 +24,7 @@ FD_UNIT_TEST( init_and_empty ) {
   fd_slow_ack_t ack[1];
   fd_slow_ack_init( ack );
 
-  FD_TEST( ack->largest_rx_pn==FD_SLOW_ACK_PN_NONE );
+  FD_TEST( ack->largest_rx_pn==FD_SLOW_PN_NONE );
   FD_TEST( ack->ack_needed==FD_SLOW_ACK_NONE );
   FD_TEST( ack->ack_eliciting_cnt==0U );
   FD_TEST( ack->ack_deadline==LONG_MAX );
@@ -33,8 +33,8 @@ FD_UNIT_TEST( init_and_empty ) {
   /* Only invalid packet numbers are rejected before the first packet. */
   FD_TEST( !fd_slow_ack_is_dup( ack, 0UL ) );
   FD_TEST( !fd_slow_ack_is_dup( ack, 12345UL ) );
-  FD_TEST( !fd_slow_ack_is_dup( ack, FD_SLOW_ACK_PN_MAX ) );
-  FD_TEST(  fd_slow_ack_is_dup( ack, FD_SLOW_ACK_PN_MAX + 1UL ) );
+  FD_TEST( !fd_slow_ack_is_dup( ack, FD_SLOW_PN_MAX ) );
+  FD_TEST(  fd_slow_ack_is_dup( ack, FD_SLOW_PN_MAX + 1UL ) );
   FD_TEST(  fd_slow_ack_is_dup( ack, ULONG_MAX ) );
 
   fd_slow_ack_range_t ranges[ 8 ];
@@ -296,6 +296,7 @@ FD_UNIT_TEST( delayed_ack_state_machine ) {
   FD_TEST( fd_slow_ack_recv( ack, 2UL, 2000000L, 1, max_delay )==1 );
   FD_TEST( ack->ack_needed==FD_SLOW_ACK_IMMEDIATE );
   FD_TEST( ack->ack_eliciting_cnt==2U );
+  FD_TEST( ack->ack_deadline==2000000L );
   FD_TEST(  fd_slow_ack_should_send( ack, 2000000L ) );
 
   fd_slow_ack_on_ack_sent( ack );
@@ -306,6 +307,7 @@ FD_UNIT_TEST( delayed_ack_state_machine ) {
   /* Forward gap and out-of-order fill-in both trigger immediate ACK. */
   FD_TEST( fd_slow_ack_recv( ack, 5UL, 3000000L, 1, max_delay )==1 );
   FD_TEST( ack->ack_needed==FD_SLOW_ACK_IMMEDIATE );
+  FD_TEST( ack->ack_deadline==3000000L );
   FD_TEST( fd_slow_ack_should_send( ack, 3000000L ) );
   fd_slow_ack_on_ack_sent( ack );
 
@@ -316,6 +318,7 @@ FD_UNIT_TEST( delayed_ack_state_machine ) {
   /* Zero max_ack_delay triggers an immediate ACK on the first packet. */
   FD_TEST( fd_slow_ack_recv( ack, 6UL, 5000000L, 1, 0L )==1 );
   FD_TEST( ack->ack_needed==FD_SLOW_ACK_IMMEDIATE );
+  FD_TEST( ack->ack_deadline==5000000L );
 }
 
 int
