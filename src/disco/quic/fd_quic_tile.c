@@ -1218,7 +1218,7 @@ after_credit( fd_quic_ctx_t *     ctx,
   fd_slow_qos_slot_t const * sl = fd_slow_qos_peek_lh( ctx->qos );
   if( FD_LIKELY( !sl ) ) return;
 
-  ctx->rx_tick = fd_clock_tile_wallclock_to_tickcount( ctx->clock, sl->rx_ts );
+  ctx->rx_tick = sl->rx_ts;
   quic_process_lh_dgram( ctx, sl );
   fd_slow_qos_consume_lh( ctx->qos, (uint)sl->tier );
   (void)quic_service_timers( ctx );
@@ -1321,16 +1321,19 @@ quic_rx_quic_frame( fd_quic_ctx_t * ctx,
   fd_eth_hdr_t * eth;
   fd_ip4_hdr_t * ip4;
   fd_udp_hdr_t * udp;
-  if( FD_UNLIKELY( sz < sizeof(fd_ip4_udp_hdrs_t) + FD_SLOW_QOS_1RTT_MIN_SZ ||
-                   !fd_ip4_udp_hdr_strip( ctx->buffer, sz, &pkt, &pkt_sz, &eth, &ip4, &udp ) ||
+  if( FD_UNLIKELY( !fd_ip4_udp_hdr_strip( ctx->buffer, sz, &pkt, &pkt_sz, &eth, &ip4, &udp ) ||
                    !quic_net_hdrs_valid( eth, ip4, udp, sz - sizeof(fd_eth_hdr_t) ) ) ) {
     FD_MCNT_INC( QUIC, PKT_DROPPED_NET_HEADER_INVALID, 1UL );
+    return;
+  }
+  if( FD_UNLIKELY( pkt_sz < FD_SLOW_QOS_1RTT_MIN_SZ ) ) {
+    FD_MCNT_INC( QUIC, PKT_DROPPED_UNDERSIZE, 1UL );
     return;
   }
 
   ushort src_port = fd_ushort_bswap( udp->net_sport );
   uint   tier     = fd_slow_qos_ingest( ctx->qos, ip4->saddr, src_port, ip4->daddr, fd_ushort_bswap( udp->net_dport ),
-                                        pkt, pkt_sz, ctx->now );
+                                        pkt, pkt_sz, ctx->rx_tick );
   if( FD_UNLIKELY( tier != FD_SLOW_QOS_TIER_1RTT ) ) return;
 
   /* Clients may send 1-RTT right behind the Handshake packets that
@@ -1338,7 +1341,7 @@ quic_rx_quic_frame( fd_quic_ctx_t * ctx,
   fd_tpu_conn_t * tpu_conn = quic_conn_query( ctx, FD_LOAD( ulong, pkt + 1UL ) );
   if( FD_UNLIKELY( tpu_conn && tpu_conn->conn->state == FD_SLOW_CONN_STATE_HANDSHAKING ) ) {
     fd_slow_qos_push( ctx->qos, FD_SLOW_QOS_TIER_HANDSHAKE, ip4->saddr, src_port, ip4->daddr,
-                      fd_ushort_bswap( udp->net_dport ), pkt, pkt_sz, ctx->now );
+                      fd_ushort_bswap( udp->net_dport ), pkt, pkt_sz, ctx->rx_tick );
     return;
   }
   quic_rx_1rtt( ctx, tpu_conn, ip4->saddr, src_port, pkt, pkt_sz );

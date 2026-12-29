@@ -689,7 +689,7 @@ test_1rtt_priority_and_ip_guard( void ) {
 
   /* Frames below the 29B UDP floor drop in after_frag before qos ingest. */
   {
-    ulong err_before     = FD_MCNT_GET( QUIC, PKT_DROPPED_NET_HEADER_INVALID );
+    ulong err_before     = FD_MCNT_GET( QUIC, PKT_DROPPED_UNDERSIZE );
     ulong invalid_before = th.ctx->qos->metrics.hdr_invalid_drop_cnt;
     uchar short_pay[ FD_SLOW_QOS_1RTT_MIN_SZ - 1UL ];
     fd_memset( short_pay, 0x43, sizeof(short_pay) );
@@ -698,7 +698,7 @@ test_1rtt_priority_and_ip_guard( void ) {
         eth, sizeof(eth), atk_ip4, 55555U, srv_ip4, srv_port, short_pay, sizeof(short_pay) );
     FD_TEST( eth_sz == FD_QUIC_TX_HDR_SZ + FD_SLOW_QOS_1RTT_MIN_SZ - 1UL );
     tile_inject_eth( &th, eth, eth_sz, DST_PROTO_TPU_QUIC, atk_ip4, 55555U, FD_QUIC_TX_HDR_SZ );
-    FD_TEST( FD_MCNT_GET( QUIC, PKT_DROPPED_NET_HEADER_INVALID ) == err_before + 1UL );
+    FD_TEST( FD_MCNT_GET( QUIC, PKT_DROPPED_UNDERSIZE ) == err_before + 1UL );
     FD_TEST( th.ctx->qos->metrics.hdr_invalid_drop_cnt == invalid_before );
   }
 
