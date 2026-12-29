@@ -120,43 +120,6 @@ struct __attribute__((packed)) fd_vm_rust_account_info {
 
 typedef struct fd_vm_rust_account_info fd_vm_rust_account_info_t;
 
-/* fd_vm_v2_account_meta_t is part of the sol_invoke_signed_v2 ABI.  The
-   instruction itself is a fd_vm_c_instruction_t. */
-
-#define FD_VM_V2_ACCOUNT_META_ALIGN (2UL)
-#define FD_VM_V2_ACCOUNT_META_SIZE  (4UL)
-
-struct __attribute__((packed)) fd_vm_v2_account_meta {
-  ushort account_index; /* index into the caller's instruction accounts */
-  uchar  is_writable;
-  uchar  is_signer;
-};
-
-typedef struct fd_vm_v2_account_meta fd_vm_v2_account_meta_t;
-
-/* fd_vm_runtime_account_t is the header of an account serialized into
-   the ABIv1 input region.  Account data follows immediately after. */
-
-#define FD_VM_RUNTIME_ACCOUNT_ALIGN (8UL)
-#define FD_VM_RUNTIME_ACCOUNT_SIZE  (88UL)
-
-struct __attribute__((packed)) fd_vm_runtime_account {
-  uchar borrow_state;
-  uchar is_signer;
-  uchar is_writable;
-  uchar executable;
-  uchar _padding_0[4];
-  uchar pubkey[32];
-  uchar owner[32];
-  ulong lamports;
-  ulong data_len;
-};
-
-typedef struct fd_vm_runtime_account fd_vm_runtime_account_t;
-
-FD_STATIC_ASSERT( sizeof(fd_vm_v2_account_meta_t)==FD_VM_V2_ACCOUNT_META_SIZE, layout );
-FD_STATIC_ASSERT( sizeof(fd_vm_runtime_account_t)==FD_VM_RUNTIME_ACCOUNT_SIZE, layout );
-
 /* These define the in-memory layout of Rc<Refcell<T>> types to
    facilitate checks on Rust AccountInfo fields.
  */
@@ -193,7 +156,7 @@ typedef struct fd_vm_rc_refcell_ref fd_vm_rc_refcell_ref_t;
 /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L263-L286
 
    This struct caches the result of a translated CallerAccount,
-   which could be translated from the Rust, C, or v2 ABI.
+   which could be translated from either the Rust or C ABI.
    It serves the same purpose as the corresponding struct in Agave.
    Essentially, it caches the results of translations that have been
    performed leading up to the CPI.

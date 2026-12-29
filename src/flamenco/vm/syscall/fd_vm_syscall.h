@@ -867,24 +867,6 @@ FD_VM_SYSCALL_DECL( cpi_c );
 
 FD_VM_SYSCALL_DECL( cpi_rust );
 
-/* syscall(a2437f44) "sol_invoke_signed_v2"
-   Dispatch a cross-program invocation (SIMD-0670).  Accounts are given
-   as indices into the caller's instruction accounts.
-
-   Inputs:
-
-     arg0 - instruction VA (fd_vm_c_instruction_t, with accounts_addr
-            pointing to fd_vm_v2_account_meta_t[ accounts_len ])
-     arg1 - signers seeds VA
-     arg2 - signers seeds cnt
-     arg3 - ignored
-     arg4 - ignored
-
-   Programs owned by the deprecated loader fail with
-   FD_VM_SYSCALL_ERR_UNALIGNED_POINTER. */
-
-FD_VM_SYSCALL_DECL( sol_invoke_signed_v2 );
-
 /* fd_vm_syscall_crypto ***********************************************/
 
 /* FD_VM_SYSCALL_SOL_ALT_BN128_{ADD,SUB,MUL,PAIRING} specifies the curve operation. */

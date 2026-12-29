@@ -313,7 +313,6 @@ env_build( fd_svm_mini_t *        mini,
     arm[ 1UL + i ].acc             = g_acct_entries[ cfg->outer[i].acct_idx ];
     arm[ 1UL + i ].touched           = &txn_out->accounts.touched[ 1UL + cfg->outer[i].acct_idx ];
     arm[ 1UL + i ].original_data_len = cfg->accts[ cfg->outer[i].acct_idx ].dlen;
-    arm[ 1UL + i ].vm_addr           = FD_VM_MEM_MAP_INPUT_REGION_START + block;
     arm[ 1UL + i ].vm_key_addr       = FD_VM_MEM_MAP_INPUT_REGION_START + block + 8UL;
     arm[ 1UL + i ].vm_owner_addr     = FD_VM_MEM_MAP_INPUT_REGION_START + block + 40UL;
     arm[ 1UL + i ].vm_lamports_addr  = FD_VM_MEM_MAP_INPUT_REGION_START + block + 72UL;
@@ -586,41 +585,6 @@ c_cpi_build( fd_vm_t *              vm,
 }
 
 /* -------------------------------------------------------------------------- *
- * v2 ABI CPI memory builder                                                  *
- * -------------------------------------------------------------------------- */
-
-#define V2_METAS_OFF sizeof(fd_vm_c_instruction_t)
-
-static ulong
-v2_cpi_build( fd_vm_t *              vm,
-              cpi_test_cfg_t const * cfg ) {
-  fd_vm_v2_account_meta_t * metas = (fd_vm_v2_account_meta_t *)( vm->heap + V2_METAS_OFF );
-  for( ulong i=0UL; i<cfg->n_infos; i++ ) {
-    metas[i] = (fd_vm_v2_account_meta_t){
-      .account_index = (ushort)( 1UL+i ), /* 0 is the callee program */
-      .is_writable   = cfg->cpi_meta_writable[i],
-      .is_signer     = cfg->cpi_meta_signer  [i],
-    };
-  }
-
-  ulong prog_off = V2_METAS_OFF + cfg->n_infos*sizeof(fd_vm_v2_account_meta_t);
-  ulong data_off = prog_off + sizeof(fd_pubkey_t);
-  memcpy( vm->heap+prog_off, callee_program_pubkey.uc, sizeof(fd_pubkey_t) );
-  vm->heap[ data_off ] = 0;
-
-  *(fd_vm_c_instruction_t *)vm->heap = (fd_vm_c_instruction_t){
-    .program_id_addr = HEAP_VA( prog_off ),
-    .accounts_addr   = HEAP_VA( V2_METAS_OFF ),
-    .accounts_len    = cfg->n_infos,
-    .data_addr       = HEAP_VA( data_off ),
-    .data_len        = 1UL,
-  };
-
-  setup_input_region_for_cfg( vm, cfg );
-  return HEAP_VA( 0UL );
-}
-
-/* -------------------------------------------------------------------------- *
  * Test runners                                                               *
  * -------------------------------------------------------------------------- */
 
@@ -704,40 +668,11 @@ run_one( fd_svm_mini_t *  mini,
   return fn( mini->vm, instr_va, infos_va, n_infos, signers_va, signers_cnt );
 }
 
-static int
-run_one_v2( fd_svm_mini_t *  mini,
-            cpi_test_cfg_t * cfg ) {
-  env_build( mini, cfg );
-  fd_vm_t * vm       = mini->vm;
-  ulong     instr_va = v2_cpi_build( vm, cfg );
-
-  ulong signers_h   = 4096UL;
-  ulong signers_cnt = 0UL;
-  ulong signers_va  = build_signers_in_heap( vm, cfg, &signers_h, &signers_cnt );
-
-  if( cfg->pre_cpi_hook ) cfg->pre_cpi_hook( cfg );
-
-  return fd_vm_syscall_sol_invoke_signed_v2( vm, instr_va, signers_va, signers_cnt, 0UL, 0UL );
-}
-
 static void
 run_matrix( fd_svm_mini_t *  mini,
             cpi_test_cfg_t * cfg,
             char const *     name,
             int              expected_err[2][2] ) {
-  /* Run v2 only when account infos are neither omitted nor corrupted */
-  int has_v2 = 1;
-  for( ulong i=0UL; i<cfg->n_infos; i++ ) {
-    info_spec_t const * info = &cfg->infos[i];
-    if( info->omit | info->bad_key | info->bad_owner | info->bad_lamports | info->bad_data ) has_v2 = 0;
-  }
-  for( int dep=0; dep<2*has_v2; dep++ ) {
-    cfg->is_deprecated = dep;
-    int want = dep ? FD_VM_SYSCALL_ERR_UNALIGNED_POINTER : expected_err[0][1];
-    int got  = run_one_v2( mini, cfg );
-    if( FD_UNLIKELY( got!=want ) ) FD_LOG_ERR(( "%s: dep=%d abi=v2 expected=%d got=%d", name, dep, want, got ));
-  }
-
   for( int dep=0; dep<2; dep++ ) {
     for( int abi=0; abi<2; abi++ ) {
       cfg->is_deprecated = dep;
@@ -2721,24 +2656,22 @@ test_cpi_caller_input_bounds_after_shrink( fd_svm_mini_t * mini ) {
    bytes never change. */
 static void
 test_cpi_callee_materializes_shared_caller_region( fd_svm_mini_t * mini ) {
-  uint cpi_hashes[3] = {
+  uint cpi_hashes[2] = {
     fd_murmur3_32( "sol_invoke_signed_rust", 22UL, 0U ),
     fd_murmur3_32( "sol_invoke_signed_c",    19UL, 0U ),
-    fd_murmur3_32( "sol_invoke_signed_v2",   20UL, 0U ),
   };
   static uchar staging[ ACCT_BUF_SZ ] __attribute__((aligned(8)));
 
-  for( int abi=0; abi<3; abi++ ) {
+  for( int abi=0; abi<2; abi++ ) {
     cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
     cfg->accts[0].dlen      = 64UL;
     cfg->accts[0].data_fill = 0x5AU;
     cfg->text_sz            = build_write_data_text( cfg->text_buf, 0UL, 0xAB, 8UL );
     env_build( mini, cfg );
     fd_vm_t * vm = mini->vm;
-    ulong instr_va, infos_va=0UL, n_infos=0UL;
-    if(      abi==0 ) rust_cpi_build( vm, cfg, &instr_va, &infos_va, &n_infos );
-    else if( abi==1 ) c_cpi_build   ( vm, cfg, &instr_va, &infos_va, &n_infos );
-    else              instr_va = v2_cpi_build( vm, cfg );
+    ulong instr_va, infos_va, n_infos;
+    if( abi==0 ) rust_cpi_build( vm, cfg, &instr_va, &infos_va, &n_infos );
+    else         c_cpi_build   ( vm, cfg, &instr_va, &infos_va, &n_infos );
 
     fd_acc_t * acc    = g_acct_entries[0];   /* make it a shared lazy write */
     uchar *    shared = acc->data;
@@ -2775,100 +2708,6 @@ test_cpi_callee_materializes_shared_caller_region( fd_svm_mini_t * mini ) {
     FD_TEST( acc->data==staging && input_regs[1].haddr==(ulong)staging );
     for( ulong i=0UL; i<64UL; i++ ) FD_TEST( shared[ i ]==0x5A );
   }
-}
-
-/* ===== sol_invoke_signed_v2 ===== */
-
-static void
-hook_v2_swap_keys( cpi_test_cfg_t const * cfg ) {
-  (void)cfg;
-  memcpy( input_buf + canonical_key_off( 0UL ), acct2_pubkey.uc, 32 );
-  memcpy( input_buf + canonical_key_off( 1UL ), acct1_pubkey.uc, 32 );
-}
-
-static void
-hook_v2_unknown_key( cpi_test_cfg_t const * cfg ) {
-  (void)cfg;
-  memcpy( input_buf + canonical_key_off( 0UL ), acct7_pubkey.uc, 32 );
-}
-
-static void
-test_v2( fd_svm_mini_t * mini ) {
-  fd_vm_t *      vm = mini->vm;
-  cpi_test_cfg_t cfg[1];
-
-  /* CU charge: 946 + 8 + 1*34/250 + 1*80/250 + 8/250 + callee (2 instr) */
-  simple_writable_cfg( cfg );
-  FD_TEST( run_one_v2( mini, cfg )==FD_VM_SUCCESS );
-  FD_TEST( FD_VM_COMPUTE_UNIT_LIMIT - vm->cu==FD_VM_INVOKE_UNITS+2UL );
-
-  /* Caller changes reach the callee, callee changes reach the caller */
-  cfg->pre_cpi_hook = hook_dlen_to_100;
-  FD_TEST( run_one_v2( mini, cfg )==FD_VM_SUCCESS );
-  FD_TEST( g_acct_entries[0]->data_len==100UL );
-  FD_TEST( input_regs[1].region_sz==100U );
-  cfg->text_sz = build_set_data_len_text( cfg->text_buf, 0UL, 4UL );
-  FD_TEST( run_one_v2( mini, cfg )==FD_VM_SUCCESS );
-  FD_TEST( g_acct_entries[0]->data_len==4UL );
-  FD_TEST( FD_LOAD( ulong, input_buf+canonical_dlen_off( 0UL ) )==4UL );
-  FD_TEST( input_regs[1].region_sz==4U );
-
-  /* Out of bounds account index.  USHORT_MAX is a sentinel elsewhere. */
-  simple_writable_cfg( cfg );
-  ushort const bad_idx[2] = { 2, USHORT_MAX };
-  for( ulong i=0UL; i<2UL; i++ ) {
-    env_build( mini, cfg );
-    ulong instr_va = v2_cpi_build( vm, cfg );
-    FD_STORE( ushort, vm->heap+V2_METAS_OFF, bad_idx[i] );
-    FD_TEST( fd_vm_syscall_sol_invoke_signed_v2( vm, instr_va, 0UL, 0UL, 0UL, 0UL )==FD_EXECUTOR_INSTR_ERR_MISSING_ACC );
-    FD_TEST( vm->instr_ctx->txn_out->err.exec_err==FD_EXECUTOR_INSTR_ERR_MISSING_ACC );
-  }
-
-  /* Flags must be 0 or 1 */
-  for( ulong i=2UL; i<4UL; i++ ) {
-    env_build( mini, cfg );
-    ulong instr_va = v2_cpi_build( vm, cfg );
-    vm->heap[ V2_METAS_OFF+i ] = 2;
-    FD_TEST( fd_vm_syscall_sol_invoke_signed_v2( vm, instr_va, 0UL, 0UL, 0UL, 0UL )==FD_EXECUTOR_INSTR_ERR_INVALID_ARG );
-  }
-
-  /* An unmapped instruction faults before CUs are charged */
-  env_build( mini, cfg );
-  v2_cpi_build( vm, cfg );
-  FD_TEST( fd_vm_syscall_sol_invoke_signed_v2( vm, 0UL, 0UL, 0UL, 0UL, 0UL )==FD_VM_SYSCALL_ERR_SEGFAULT );
-  FD_TEST( vm->cu==FD_VM_COMPUTE_UNIT_LIMIT );
-
-  /* Account metas are 2 byte aligned */
-  for( ulong off=1UL; off<3UL; off++ ) {
-    env_build( mini, cfg );
-    ulong instr_va = v2_cpi_build( vm, cfg );
-    memcpy( vm->heap+1024UL+off, vm->heap+V2_METAS_OFF, sizeof(fd_vm_v2_account_meta_t) );
-    ((fd_vm_c_instruction_t *)vm->heap)->accounts_addr = HEAP_VA( 1024UL+off );
-    FD_TEST( fd_vm_syscall_sol_invoke_signed_v2( vm, instr_va, 0UL, 0UL, 0UL, 0UL )==
-             ( off==1UL ? FD_VM_SYSCALL_ERR_SEGFAULT : FD_VM_SUCCESS ) );
-  }
-
-  /* Account metas may not live in the input region */
-  env_build( mini, cfg );
-  ulong instr_va = v2_cpi_build( vm, cfg );
-  ulong metas_off = canonical_data_off( 4UL );
-  memcpy( input_buf+metas_off, vm->heap+V2_METAS_OFF, sizeof(fd_vm_v2_account_meta_t) );
-  ((fd_vm_c_instruction_t *)vm->heap)->accounts_addr = FD_VM_MEM_MAP_INPUT_REGION_START+metas_off;
-  FD_TEST( fd_vm_syscall_sol_invoke_signed_v2( vm, instr_va, 0UL, 0UL, 0UL, 0UL )==FD_VM_SYSCALL_ERR_INVALID_POINTER );
-
-  /* Accounts are matched by the keys in the caller's input region */
-  cfg->pre_cpi_hook = hook_v2_unknown_key;
-  FD_TEST( run_one_v2( mini, cfg )==FD_EXECUTOR_INSTR_ERR_MISSING_ACC );
-
-  cfg->n_accts = cfg->n_outer = cfg->n_infos = 2UL;
-  cfg->accts[1]     = cfg->accts[0];
-  cfg->accts[1].pubkey = &acct2_pubkey;
-  cfg->outer[1]     = (outer_acct_spec_t){ .acct_idx=1, .is_writable=1 };
-  cfg->infos[1]     = (info_spec_t){ .acct_idx=1 };
-  cfg->pre_cpi_hook = NULL;
-  FD_TEST( run_one_v2( mini, cfg )==FD_VM_SUCCESS );
-  cfg->pre_cpi_hook = hook_v2_swap_keys;
-  FD_TEST( run_one_v2( mini, cfg )==FD_VM_SYSCALL_ERR_INVALID_POINTER );
 }
 
 int
@@ -2979,8 +2818,6 @@ main( int argc, char ** argv ) {
   test_callee_cu_exhaustion_during         ( mini );
   test_cpi_caller_input_bounds_after_shrink( mini );
   test_cpi_callee_materializes_shared_caller_region( mini );
-
-  test_v2( mini );
 
   FD_LOG_NOTICE(( "pass" ));
   fd_svm_test_halt( mini );
