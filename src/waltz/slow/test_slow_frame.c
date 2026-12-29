@@ -27,28 +27,22 @@ FD_UNIT_TEST( padding_coalescing_and_ping ) {
   FD_TEST( f->type == FD_SLOW_FRAME_PING );
   FD_TEST( fd_slow_frame_is_ack_eliciting( f->type ) );
 
-  /* Verify exact-bounds and padded PADDING scanners across all tail
-     boundaries (1..129 bytes, both all-zero and terminated by PING) */
+  /* Verify the PADDING scanner across all tail boundaries (1..129 bytes,
+     both all-zero and terminated by PING) */
   ulong const pad_lens[] = { 1UL, 2UL, 7UL, 8UL, 9UL, 15UL, 31UL, 32UL, 33UL,
                              63UL, 64UL, 65UL, 100UL, 127UL, 128UL, 129UL };
   for( ulong i=0UL; i<sizeof(pad_lens)/sizeof(pad_lens[0]); i++ ) {
     ulong plen = pad_lens[ i ];
-    uchar pbuf[ 256 + FD_SLOW_BUF_PAD ];
+    uchar pbuf[ 256 ];
     fd_memset( pbuf, 0x99, sizeof(pbuf) );
     fd_memset( pbuf, 0x00, plen );
     /* All-zero buffer of exact length plen */
     FD_TEST( fd_slow_frame_dec( f, pbuf, plen, FD_SLOW_ENC_APP, &err ) == plen );
     FD_TEST( f->type == FD_SLOW_FRAME_PADDING );
     FD_TEST( f->padding.sz == plen );
-    FD_TEST( fd_slow_frame_dec_padded( f, pbuf, plen, FD_SLOW_ENC_APP, &err ) == plen );
-    FD_TEST( f->type == FD_SLOW_FRAME_PADDING );
-    FD_TEST( f->padding.sz == plen );
     /* Terminated by PING at offset plen */
     pbuf[ plen ] = FD_SLOW_FRAME_PING;
     FD_TEST( fd_slow_frame_dec( f, pbuf, plen + 1UL, FD_SLOW_ENC_APP, &err ) == plen );
-    FD_TEST( f->type == FD_SLOW_FRAME_PADDING );
-    FD_TEST( f->padding.sz == plen );
-    FD_TEST( fd_slow_frame_dec_padded( f, pbuf, plen + 1UL, FD_SLOW_ENC_APP, &err ) == plen );
     FD_TEST( f->type == FD_SLOW_FRAME_PADDING );
     FD_TEST( f->padding.sz == plen );
   }
@@ -216,8 +210,8 @@ FD_UNIT_TEST( all_frames_roundtrip ) {
   FD_TEST( f->type == FD_SLOW_FRAME_NEW_CID );
   FD_TEST( f->new_cid.seq == 5UL );
   FD_TEST( f->new_cid.retire_prior_to == 2UL );
-  FD_TEST( f->new_cid.cid_len == 8U );
-  FD_TEST( fd_memeq( f->new_cid.cid, cid, 8UL ) );
+  FD_TEST( f->new_cid.cid.len == 8U );
+  FD_TEST( fd_memeq( f->new_cid.cid.buf, cid, 8UL ) );
   FD_TEST( fd_memeq( f->new_cid.reset_token, rst, 16UL ) );
 
   /* Invalid NEW_CID (retire_prior_to > seq or cid_len==0) rejected */
@@ -318,34 +312,34 @@ FD_UNIT_TEST( all_frames_roundtrip ) {
 
   /* STREAM: tight exact-size buffer and 1-byte-short rejection */
   ulong s_exact = fd_slow_enc_stream( buf, sizeof(buf), 6UL, 32UL, sdata, sizeof(sdata), 1, 1 );
-  uchar tight[ 64 + FD_SLOW_BUF_PAD ];
+  uchar tight[ 64 ];
   fd_memset( tight, 0, sizeof(tight) );
   FD_TEST( fd_slow_enc_stream( tight, s_exact - 1UL, 6UL, 32UL, sdata, sizeof(sdata), 1, 1 ) == 0UL );
   FD_TEST( fd_slow_enc_stream( tight, s_exact,       6UL, 32UL, sdata, sizeof(sdata), 1, 1 ) == s_exact );
-  FD_TEST( fd_slow_frame_dec_padded( f, tight, s_exact, FD_SLOW_ENC_APP, &err ) == s_exact );
+  FD_TEST( fd_slow_frame_dec( f, tight, s_exact, FD_SLOW_ENC_APP, &err ) == s_exact );
   FD_TEST( f->type == FD_SLOW_FRAME_STREAM );
   FD_TEST( f->stream.stream_id == 6UL );
   FD_TEST( f->stream.off == 32UL );
   FD_TEST( f->stream.sz == sizeof(sdata) );
   FD_TEST( f->stream.fin == 1U );
 
-  /* ACK: tight exact-size buffer + padded decoder parity */
+  /* ACK: tight exact-size buffer */
   fd_slow_ack_range_t tr[ 2 ] = { { .lo = 10UL, .hi = 15UL }, { .lo = 2UL, .hi = 5UL } };
   ulong a_exact = fd_slow_enc_ack( buf, sizeof(buf), tr, 2UL, 9UL );
   FD_TEST( a_exact > 0UL );
   FD_TEST( fd_slow_enc_ack( tight, a_exact - 1UL, tr, 2UL, 9UL ) == 0UL );
   FD_TEST( fd_slow_enc_ack( tight, a_exact,       tr, 2UL, 9UL ) == a_exact );
-  FD_TEST( fd_slow_frame_dec_padded( f, tight, a_exact, FD_SLOW_ENC_APP, &err ) == a_exact );
+  FD_TEST( fd_slow_frame_dec( f, tight, a_exact, FD_SLOW_ENC_APP, &err ) == a_exact );
   FD_TEST( f->type == FD_SLOW_FRAME_ACK );
   FD_TEST( f->ack.largest_acked == 15UL );
   FD_TEST( f->ack.range_cnt == 1UL );
 
-  /* Padded frame iterator parity */
+  /* Frame iterator over the same buffer */
   fd_slow_frame_iter_t pit[1];
   fd_slow_frame_iter_init( pit, tight, a_exact, FD_SLOW_ENC_APP, 64U );
-  FD_TEST( fd_slow_frame_iter_next_padded( pit, f ) == 1 );
+  FD_TEST( fd_slow_frame_iter_next( pit, f ) == 1 );
   FD_TEST( f->type == FD_SLOW_FRAME_ACK );
-  FD_TEST( fd_slow_frame_iter_next_padded( pit, f ) == 0 );
+  FD_TEST( fd_slow_frame_iter_next( pit, f ) == 0 );
 
   /* Truncated TP value by 1 byte */
   fd_slow_tp_t trunc_tp_out[1];
@@ -434,7 +428,6 @@ FD_UNIT_TEST( transport_params_roundtrip_and_validation ) {
   tp->initial_max_streams_uni             = 32UL;
   tp->ack_delay_exponent                  = 3UL;
   tp->max_ack_delay                       = 25UL;
-  tp->disable_active_migration            = 1U;
   tp->active_connection_id_limit          = 2UL;
   tp->max_datagram_frame_size             = 1232UL;
 
@@ -468,7 +461,7 @@ FD_UNIT_TEST( transport_params_roundtrip_and_validation ) {
   FD_TEST( dec->initial_max_data == 1048576UL );
   FD_TEST( dec->initial_max_stream_data_uni == 4096UL );
   FD_TEST( dec->initial_max_streams_uni == 32UL );
-  FD_TEST( dec->disable_active_migration == 1U );
+  FD_TEST( dec->present_mask & FD_SLOW_TP_BIT_DISABLE_ACTIVE_MIGRATION );
   FD_TEST( dec->max_datagram_frame_size == 1232UL );
 
   /* Decoding server-only parameters when peer_is_server == 0 MUST fail */
@@ -514,7 +507,7 @@ FD_UNIT_TEST( ack_frame_cnt_and_range_caps ) {
   FD_TEST( one_sz > 0UL );
 
   /* Exactly 2 ACK frames in one packet are accepted */
-  uchar two_acks[ 64 + FD_SLOW_BUF_PAD ];
+  uchar two_acks[ 64 ];
   fd_memset( two_acks, 0, sizeof(two_acks) );
   fd_memcpy( two_acks,          one_ack, one_sz );
   fd_memcpy( two_acks + one_sz, one_ack, one_sz );
@@ -528,15 +521,8 @@ FD_UNIT_TEST( ack_frame_cnt_and_range_caps ) {
   FD_TEST( f->type == FD_SLOW_FRAME_ACK );
   FD_TEST( fd_slow_frame_iter_next( it, f ) == 0 );
 
-  fd_slow_frame_iter_init( it, two_acks, 2UL * one_sz, FD_SLOW_ENC_APP, 64U );
-  FD_TEST( fd_slow_frame_iter_next_padded( it, f ) == 1 );
-  FD_TEST( f->type == FD_SLOW_FRAME_ACK );
-  FD_TEST( fd_slow_frame_iter_next_padded( it, f ) == 1 );
-  FD_TEST( f->type == FD_SLOW_FRAME_ACK );
-  FD_TEST( fd_slow_frame_iter_next_padded( it, f ) == 0 );
-
   /* 3rd ACK frame in one packet is rejected with PROTOCOL_VIOLATION */
-  uchar three_acks[ 96 + FD_SLOW_BUF_PAD ];
+  uchar three_acks[ 96 ];
   fd_memset( three_acks, 0, sizeof(three_acks) );
   fd_memcpy( three_acks,               one_ack, one_sz );
   fd_memcpy( three_acks + one_sz,      one_ack, one_sz );
@@ -548,14 +534,6 @@ FD_UNIT_TEST( ack_frame_cnt_and_range_caps ) {
   FD_TEST( fd_slow_frame_iter_next( it, f ) == 1 );
   FD_TEST( f->type == FD_SLOW_FRAME_ACK );
   FD_TEST( fd_slow_frame_iter_next( it, f ) == -1 );
-  FD_TEST( it->err == FD_SLOW_ERR_PROTOCOL_VIOLATION );
-
-  fd_slow_frame_iter_init( it, three_acks, 3UL * one_sz, FD_SLOW_ENC_APP, 64U );
-  FD_TEST( fd_slow_frame_iter_next_padded( it, f ) == 1 );
-  FD_TEST( f->type == FD_SLOW_FRAME_ACK );
-  FD_TEST( fd_slow_frame_iter_next_padded( it, f ) == 1 );
-  FD_TEST( f->type == FD_SLOW_FRAME_ACK );
-  FD_TEST( fd_slow_frame_iter_next_padded( it, f ) == -1 );
   FD_TEST( it->err == FD_SLOW_ERR_PROTOCOL_VIOLATION );
 
   /* ACK frame with 80 ranges is capped at <= 64 total ranges by range iterator */

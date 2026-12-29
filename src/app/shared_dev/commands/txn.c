@@ -69,7 +69,7 @@ txn_service( fd_slow_cli_t * cli,
   }
 
   for(;;) {
-    uchar   rx_buf[ FD_SLOW_UDP_PAYLOAD_MAX + FD_SLOW_BUF_PAD ] = {0};
+    uchar   rx_buf[ FD_SLOW_UDP_PAYLOAD_MAX ] = {0};
     ssize_t rx_sz = recv( sock_fd, rx_buf, FD_SLOW_UDP_PAYLOAD_MAX, 0 );
     if( rx_sz < 0 ) {
       /* The peer may not be listening yet */

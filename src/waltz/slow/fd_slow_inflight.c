@@ -8,47 +8,28 @@ fd_slow_inflight_insert( fd_slow_inflight_list_t * list,
                          ulong                     pktnum,
                          long                      sent_ts,
                          ushort                    pkt_bytes,
-                         uchar                     type,
-                         uchar                     flags ) {
-  if( FD_UNLIKELY( pktnum > FD_SLOW_INFLIGHT_PKTNUM_MAX ) ) return NULL;
+                         uchar                     type ) {
+  if( FD_UNLIKELY( !fd_slow_inflight_avail( list, pool, *page_cnt, max_pages, pktnum ) ) ) return NULL;
 
   fd_slow_inflight_page_t * tail = NULL;
-
   if( !fd_slow_inflight_list_is_empty( list, pool ) ) {
-    fd_slow_inflight_page_t * cur = fd_slow_inflight_list_ele_peek_tail( list, pool );
-    FD_DCHECK_CRIT( cur->used_cnt >= 1U && cur->used_cnt <= FD_SLOW_INFLIGHT_PAGE_ELE_CNT,
-                    "inflight page used_cnt corrupt" );
-
-    ulong last_pn = cur->pktnum_base + (ulong)cur->pktnum_range;
-    FD_CHECK_CRIT( pktnum >= last_pn, "pktnum moved backwards" );
-
-    long last_ts = cur->ele[ cur->used_cnt - 1U ].sent_ts;
-    if( FD_UNLIKELY( sent_ts < last_ts ) ) sent_ts = last_ts;
-
-    if( cur->used_cnt < FD_SLOW_INFLIGHT_PAGE_ELE_CNT &&
-        (pktnum - cur->pktnum_base) <= (ulong)UINT_MAX ) {
-      tail = cur;
-    }
+    tail = fd_slow_inflight_list_ele_peek_tail( list, pool );
+    fd_slow_inflight_t const * last = &tail->ele[ tail->used_cnt - 1U ];
+    FD_CHECK_CRIT( pktnum >= last->pktnum, "pktnum moved backwards" );
+    sent_ts = fd_long_max( sent_ts, last->sent_ts );
   }
 
-  if( FD_UNLIKELY( !tail ) ) {
-    if( FD_UNLIKELY( (page_cnt && *page_cnt >= max_pages) ||
-                     !fd_slow_inflight_pool_free( pool ) ) ) {
-      return NULL;
-    }
+  if( FD_UNLIKELY( !tail || tail->used_cnt == FD_SLOW_INFLIGHT_PAGE_ELE_CNT ) ) {
     tail = fd_slow_inflight_pool_ele_acquire( pool );
-    tail->pktnum_base  = pktnum;
-    tail->pktnum_range = 0U;
-    tail->live_set     = 0U;
-    tail->used_cnt     = 0U;
+    tail->pktnum_base = pktnum;
+    tail->live_set    = 0U;
+    tail->used_cnt    = 0U;
     fd_slow_inflight_list_ele_push_tail( list, tail, pool );
-    if( page_cnt ) (*page_cnt)++;
+    (*page_cnt)++;
   }
 
-  /* Strictly monotonic append; never backfill cleared bits. */
   uint slot = tail->used_cnt++;
-  tail->live_set     |= (1U << slot);
-  tail->pktnum_range  = (uint)( pktnum - tail->pktnum_base );
+  tail->live_set |= 1U << slot;
 
   fd_slow_inflight_t * ele = &tail->ele[ slot ];
   fd_memset( ele, 0, sizeof(*ele) );
@@ -56,8 +37,24 @@ fd_slow_inflight_insert( fd_slow_inflight_list_t * list,
   ele->sent_ts   = sent_ts;
   ele->pkt_bytes = pkt_bytes;
   ele->type      = type;
-  ele->flags     = flags;
   return ele;
+}
+
+/* slot_free clears a live slot of page and releases the page
+   once it has none left. */
+
+static inline void
+slot_free( fd_slow_inflight_list_t * list,
+           fd_slow_inflight_page_t * pool,
+           uint *                    page_cnt,
+           fd_slow_inflight_page_t * page,
+           int                       slot ) {
+  page->live_set = fd_uint_clear_bit( page->live_set, slot );
+  if( page->live_set ) return;
+  FD_CHECK_CRIT( *page_cnt > 0U, "inflight page_cnt underflow" );
+  fd_slow_inflight_list_ele_remove( list, page, pool );
+  fd_slow_inflight_pool_ele_release( pool, page );
+  (*page_cnt)--;
 }
 
 int
@@ -74,77 +71,33 @@ fd_slow_inflight_ack_range_pop( fd_slow_inflight_ack_cursor_t * cursor,
 
   while( cursor->page_idx != UINT_MAX ) {
     fd_slow_inflight_page_t * page = &pool[ cursor->page_idx ];
-    ulong p_lo = page->pktnum_base;
-    ulong p_hi = p_lo + (ulong)page->pktnum_range;
 
-    if( !cursor->in_range ) {
-      /* Skip pages wholly above this ACK range. */
-      if( p_lo > hi ) {
-        cursor->page_idx = page->prev;
-        continue;
-      }
-      /* Stop without advancing so lower ranges can inspect this page. */
-      if( p_hi < lo ) {
-        return 0;
-      }
-      cursor->rem_live = page->live_set;
-      cursor->in_range = 1U;
+    /* Move on once the rest of the page is above the range */
+    if( !cursor->rem_live || page->pktnum_base > hi ) {
+      fd_slow_inflight_ack_cursor_seek( cursor, pool, page->prev );
+      continue;
     }
 
-    while( cursor->rem_live ) {
-      uint i = (uint)fd_uint_find_lsb( cursor->rem_live );
-      cursor->rem_live &= cursor->rem_live - 1U;
-      fd_slow_inflight_t * ele = &page->ele[ i ];
-      ulong pn = ele->pktnum;
-      if( pn < lo ) continue;
-      if( pn > hi ) {
-        cursor->rem_live = 0U;
-        break;
-      }
+    int                        slot = fd_uint_find_msb( cursor->rem_live );
+    fd_slow_inflight_t const * ele  = &page->ele[ slot ];
+    if( ele->pktnum < lo ) return 0; /* left for lower ranges */
+    cursor->rem_live = fd_uint_clear_bit( cursor->rem_live, slot );
+    if( ele->pktnum > hi ) continue;
 
-      if( out_ele ) *out_ele = *ele;
-
-      if( res ) {
-        res->acked_cnt++;
-        if( ele->flags & FD_SLOW_INFLIGHT_FLAG_IN_FLIGHT ) {
-          res->acked_bytes += (ulong)ele->pkt_bytes;
-        }
-        if( ele->flags & FD_SLOW_INFLIGHT_FLAG_ACK_ELICITING ) {
-          res->ack_eliciting_cnt++;
-        }
-        if( res->largest_acked_pn == ULONG_MAX || pn > res->largest_acked_pn ) {
-          res->largest_acked_pn      = pn;
-          res->largest_acked_sent_ts = ele->sent_ts;
-        }
-      }
-
-      page->live_set &= ~(1U << i);
-      if( page->live_set == 0U ) {
-        uint cur_idx  = cursor->page_idx;
-        uint prev_idx = page->prev;
-        fd_slow_inflight_list_idx_remove( list, cur_idx, pool );
-        fd_slow_inflight_pool_idx_release( pool, cur_idx );
-        if( page_cnt ) {
-          FD_CHECK_CRIT( *page_cnt > 0U, "inflight page_cnt underflow" );
-          (*page_cnt)--;
-        }
-        cursor->page_idx = prev_idx;
-        cursor->rem_live = 0U;
-        cursor->in_range = 0U;
-      }
-      return 1;
+    if( !res->acked_cnt || ele->pktnum == res->largest_acked_pn ) { /* oldest frame of the newest packet */
+      res->largest_acked_pn      = ele->pktnum;
+      res->largest_acked_sent_ts = ele->sent_ts;
     }
+    res->acked_cnt++;
+    res->acked_bytes       += (ulong)ele->pkt_bytes;
+    res->ack_eliciting_cnt += (ulong)( ele->type != FD_SLOW_INFLIGHT_TYPE_PADDING );
+    if( out_ele ) *out_ele = *ele;
 
-    cursor->in_range = 0U;
-    if( p_lo >= lo ) {
-      /* Lower descending ranges cannot match this page; step backward. */
-      cursor->page_idx = page->prev;
-    } else {
-      /* Keep cursor here for remaining older frames in this page. */
-      return 0;
-    }
+    /* Leave the page before it can be released */
+    if( !cursor->rem_live ) fd_slow_inflight_ack_cursor_seek( cursor, pool, page->prev );
+    slot_free( list, pool, page_cnt, page, slot );
+    return 1;
   }
-
   return 0;
 }
 
@@ -154,25 +107,46 @@ fd_slow_inflight_remove( fd_slow_inflight_list_t * list,
                          uint *                    page_cnt,
                          ulong                     pktnum0,
                          ulong                     pktnum1 ) {
-  if( FD_UNLIKELY( pktnum0 >= pktnum1 || fd_slow_inflight_list_is_empty( list, pool ) ) ) {
-    return;
-  }
+  if( FD_UNLIKELY( pktnum0 >= pktnum1 ) ) return;
+  fd_slow_inflight_ack_res_t    res[1];
   fd_slow_inflight_ack_cursor_t cursor[1];
-  fd_slow_inflight_ack_cursor_init( cursor, list );
-  while( fd_slow_inflight_ack_range_pop( cursor, list, pool, page_cnt,
-                                         pktnum0, pktnum1 - 1UL, NULL, NULL ) ) {
-  }
+  fd_slow_inflight_ack_res_init( res );
+  fd_slow_inflight_ack_cursor_seek( cursor, pool, list->tail );
+  while( fd_slow_inflight_ack_range_pop( cursor, list, pool, page_cnt, pktnum0, pktnum1 - 1UL, res, NULL ) ) {}
 }
 
-void
+ulong
 fd_slow_inflight_remove_all( fd_slow_inflight_list_t * list,
                              fd_slow_inflight_page_t * pool,
                              uint *                    page_cnt ) {
+  ulong bytes = 0UL;
   while( !fd_slow_inflight_list_is_empty( list, pool ) ) {
-    uint page_idx = (uint)fd_slow_inflight_list_idx_pop_head( list, pool );
-    fd_slow_inflight_pool_idx_release( pool, page_idx );
+    fd_slow_inflight_page_t * page = fd_slow_inflight_list_ele_pop_head( list, pool );
+    for( uint live=page->live_set; live; live=fd_uint_pop_lsb( live ) ) {
+      fd_slow_inflight_t const * ele = &page->ele[ fd_uint_find_lsb( live ) ];
+      bytes += (ulong)ele->pkt_bytes;
+    }
+    fd_slow_inflight_pool_ele_release( pool, page );
   }
-  if( page_cnt ) *page_cnt = 0U;
+  *page_cnt = 0U;
+  return bytes;
+}
+
+/* track_lost_run extends or restarts the run of lost packets in
+   res, and records the run that spans the most time.  It feeds the RFC
+   9002 Section 7.6.2 persistent congestion check. */
+
+static inline void
+track_lost_run( fd_slow_inflight_loss_res_t * res,
+                ulong                         pktnum,
+                long                          sent_ts ) {
+  if( pktnum + 1UL == res->run_next_pn ) return; /* another frame of the same packet */
+  if( pktnum != res->run_next_pn ) res->run_earliest_ts = sent_ts;
+  res->run_next_pn = pktnum + 1UL;
+  if( sent_ts - res->run_earliest_ts > res->pc_latest_ts - res->pc_earliest_ts ) {
+    res->pc_earliest_ts = res->run_earliest_ts;
+    res->pc_latest_ts   = sent_ts;
+  }
 }
 
 int
@@ -184,84 +158,17 @@ fd_slow_inflight_loss_pop( fd_slow_inflight_list_t *     list,
                            long                          loss_delay,
                            fd_slow_inflight_loss_res_t * res,
                            fd_slow_inflight_t *          out_ele ) {
-  if( FD_UNLIKELY( largest_acked == ULONG_MAX || fd_slow_inflight_list_is_empty( list, pool ) ) ) {
-    return 0;
-  }
-  if( loss_delay < 0L ) loss_delay = 0L;
+  fd_slow_inflight_t const * ele = fd_slow_inflight_peek_head( list, pool );
+  if( !ele || !fd_slow_inflight_is_lost( ele->pktnum, ele->sent_ts, largest_acked, now, loss_delay ) ) return 0;
 
-  uint                      page_idx = list->head;
-  fd_slow_inflight_page_t * page     = &pool[ page_idx ];
-  FD_DCHECK_CRIT( page->live_set != 0U, "invariant violation: empty inflight page" );
-
-  uint                 i   = (uint)fd_uint_find_lsb( page->live_set );
-  fd_slow_inflight_t * ele = &page->ele[ i ];
-
-  if( ele->pktnum >= largest_acked ) {
-    return 0;
-  }
-
-  int pkt_lost  = (largest_acked - ele->pktnum) >= FD_SLOW_INFLIGHT_PKT_THRESHOLD;
-  int time_lost = (now >= ele->sent_ts) &&
-                  (((ulong)now - (ulong)ele->sent_ts) >= (ulong)loss_delay);
-
-  if( !(pkt_lost || time_lost) ) {
-    if( res ) {
-      ulong nl_u = (ulong)ele->sent_ts + (ulong)loss_delay;
-      res->next_loss_ts = (nl_u < (ulong)ele->sent_ts || nl_u > (ulong)LONG_MAX)
-                        ? LONG_MAX : (long)nl_u;
-    }
-    return 0;
-  }
-
+  res->lost_cnt++;
+  res->lost_bytes          += (ulong)ele->pkt_bytes;
+  res->largest_lost_sent_ts = ele->sent_ts;
+  if( ele->type != FD_SLOW_INFLIGHT_TYPE_PADDING ) track_lost_run( res, ele->pktnum, ele->sent_ts );
   if( out_ele ) *out_ele = *ele;
 
-  if( res ) {
-    res->lost_cnt++;
-    if( ele->flags & FD_SLOW_INFLIGHT_FLAG_IN_FLIGHT ) {
-      res->lost_bytes += (ulong)ele->pkt_bytes;
-    }
-    if( res->earliest_lost_sent_ts == LONG_MAX || ele->sent_ts < res->earliest_lost_sent_ts ) {
-      res->earliest_lost_sent_ts = ele->sent_ts;
-    }
-    res->largest_lost_sent_ts = ele->sent_ts;
-    res->largest_lost_pn      = ele->pktnum;
-
-    /* Track the widest multi-packet contiguous ACK-eliciting lost run
-       for RFC 9002 Section 7.6.2 persistent congestion detection. */
-    if( ele->flags & FD_SLOW_INFLIGHT_FLAG_ACK_ELICITING ) {
-      ulong pn = ele->pktnum;
-      if( res->prev_lost_pn != FD_SLOW_PN_NONE && pn == res->prev_lost_pn ) {
-        /* Secondary frame in the same lost packet; keep current run */
-      } else if( res->prev_lost_pn != FD_SLOW_PN_NONE && pn == res->prev_lost_pn + 1UL ) {
-        res->prev_lost_pn  = pn;
-        res->run_latest_ts = ele->sent_ts;
-        if( res->run_latest_ts > res->run_earliest_ts ) {
-          ulong run_span  = (ulong)res->run_latest_ts - (ulong)res->run_earliest_ts;
-          ulong best_span = (res->pc_earliest_ts < res->pc_latest_ts)
-                          ? ((ulong)res->pc_latest_ts - (ulong)res->pc_earliest_ts)
-                          : 0UL;
-          if( run_span > best_span ) {
-            res->pc_earliest_ts = res->run_earliest_ts;
-            res->pc_latest_ts   = res->run_latest_ts;
-          }
-        }
-      } else {
-        res->prev_lost_pn    = pn;
-        res->run_earliest_ts = ele->sent_ts;
-        res->run_latest_ts   = ele->sent_ts;
-      }
-    }
-  }
-
-  page->live_set &= ~(1U << i);
-  if( page->live_set == 0U ) {
-    fd_slow_inflight_list_idx_remove( list, page_idx, pool );
-    fd_slow_inflight_pool_idx_release( pool, page_idx );
-    if( page_cnt ) {
-      FD_CHECK_CRIT( *page_cnt > 0U, "inflight page_cnt underflow" );
-      (*page_cnt)--;
-    }
-  }
+  fd_slow_inflight_page_t * page = fd_slow_inflight_list_ele_peek_head( list, pool );
+  slot_free( list, pool, page_cnt, page, (int)( ele - page->ele ) );
   return 1;
 }
 
@@ -269,54 +176,33 @@ int
 fd_slow_inflight_verify( fd_slow_inflight_list_t const * list,
                          fd_slow_inflight_page_t const * pool,
                          uint                            expected_page_cnt ) {
-  if( fd_slow_inflight_list_is_empty( list, pool ) ) {
-    if( list->head != UINT_MAX || list->tail != UINT_MAX ) return -1;
-    if( expected_page_cnt != 0U ) return -2;
-    return 0;
-  }
 
-  if( list->head == UINT_MAX || list->tail == UINT_MAX ) return -3;
+# define TEST(c) do {                                                            \
+    if( FD_UNLIKELY( !(c) ) ) { FD_LOG_WARNING(( "FAIL: %s", #c )); return -1; } \
+  } while(0)
 
-  ulong pool_max  = fd_slow_inflight_pool_max( pool );
-  uint  cnt       = 0U;
-  uint  prev_idx  = UINT_MAX;
-  uint  cur_idx   = list->head;
-  ulong prev_pn   = 0UL;
-  long  prev_ts   = LONG_MIN;
-  int   have_prev = 0;
+  TEST( !fd_slow_inflight_list_verify( list, fd_slow_inflight_pool_max( pool ), pool ) );
 
-  while( cur_idx != UINT_MAX ) {
-    if( (ulong)cur_idx >= pool_max ) return -4;
-    if( cnt >= expected_page_cnt ) return -5;
-
-    fd_slow_inflight_page_t const * page = &pool[ cur_idx ];
-    if( page->prev != prev_idx ) return -6;
-    if( page->used_cnt == 0U || page->used_cnt > FD_SLOW_INFLIGHT_PAGE_ELE_CNT ) return -7;
-    if( page->live_set == 0U ) return -8;
-    if( (page->live_set >> page->used_cnt) != 0U ) return -9;
-
-    if( page->ele[ 0 ].pktnum != page->pktnum_base ) return -10;
-    if( page->ele[ page->used_cnt - 1U ].pktnum !=
-        page->pktnum_base + (ulong)page->pktnum_range ) return -11;
-
+  uint  cnt     = 0U;
+  ulong prev_pn = 0UL;
+  long  prev_ts = LONG_MIN;
+  for( fd_slow_inflight_list_iter_t iter = fd_slow_inflight_list_iter_fwd_init( list, pool );
+       !fd_slow_inflight_list_iter_done( iter, list, pool );
+       iter = fd_slow_inflight_list_iter_fwd_next( iter, list, pool ) ) {
+    fd_slow_inflight_page_t const * page = fd_slow_inflight_list_iter_ele_const( iter, list, pool );
+    TEST( page->used_cnt && page->used_cnt <= FD_SLOW_INFLIGHT_PAGE_ELE_CNT );
+    TEST( page->live_set && !(page->live_set >> page->used_cnt) );
+    TEST( page->ele[ 0 ].pktnum == page->pktnum_base );
     for( uint i=0U; i<page->used_cnt; i++ ) {
-      fd_slow_inflight_t const * ele = &page->ele[ i ];
-      if( ele->pktnum > FD_SLOW_INFLIGHT_PKTNUM_MAX ) return -12;
-      if( have_prev ) {
-        if( ele->pktnum  < prev_pn ) return -13;
-        if( ele->sent_ts < prev_ts ) return -14;
-      }
-      prev_pn   = ele->pktnum;
-      prev_ts   = ele->sent_ts;
-      have_prev = 1;
+      TEST( page->ele[ i ].pktnum  >= prev_pn && page->ele[ i ].pktnum <= FD_SLOW_PN_MAX );
+      TEST( page->ele[ i ].sent_ts >= prev_ts );
+      prev_pn = page->ele[ i ].pktnum;
+      prev_ts = page->ele[ i ].sent_ts;
     }
-
-    prev_idx = cur_idx;
-    cur_idx  = page->next;
     cnt++;
   }
+  TEST( cnt == expected_page_cnt );
 
-  if( prev_idx != list->tail ) return -15;
-  if( cnt != expected_page_cnt ) return -16;
+# undef TEST
   return 0;
 }

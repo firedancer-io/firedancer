@@ -18,15 +18,10 @@
 #define FD_SLOW_UDP_PAYLOAD_MAX (1472UL)  /* Standard Ethernet IPv4 UDP payload */
 #define FD_SLOW_PKT_SZ_MAX      (65535UL) /* Max QUIC packet size supported */
 
-/* Extra trailing bytes required past the end of a packet buffer so
-   padded codecs can safely read or write slightly out of bounds
-   without per-byte bounds checks. */
-
-#define FD_SLOW_BUF_PAD         (64UL)
-
 #define FD_SLOW_VARINT_MAX      ((1UL<<62)-1UL)
 #define FD_SLOW_PN_MAX          ((1UL<<62)-1UL)
 #define FD_SLOW_PN_NONE         (ULONG_MAX)
+#define FD_SLOW_STATIC_STREAMS_MAX (1UL<<60) /* RFC 9000 Section 4.6 max stream count */
 
 /* RFC 9001 Section 6.6 AES-128-GCM AEAD usage limits */
 
@@ -43,16 +38,11 @@
 
 /* QUIC v1 long packet types (RFC 9000 Section 17.2) */
 
-#define FD_QUICv1_LPKT_INITIAL   (0U)
-#define FD_QUICv1_LPKT_ZERO_RTT  (1U)
-#define FD_QUICv1_LPKT_HANDSHAKE (2U)
-#define FD_QUICv1_LPKT_RETRY     (3U)
-
-#define FD_SLOW_PKT_INITIAL      FD_QUICv1_LPKT_INITIAL   /* 0 */
-#define FD_SLOW_PKT_ZERO_RTT     FD_QUICv1_LPKT_ZERO_RTT  /* 1 */
-#define FD_SLOW_PKT_HANDSHAKE    FD_QUICv1_LPKT_HANDSHAKE /* 2 */
-#define FD_SLOW_PKT_RETRY        FD_QUICv1_LPKT_RETRY     /* 3 */
-#define FD_SLOW_PKT_ONE_RTT      (4U)
+#define FD_SLOW_PKT_INITIAL     (0U)
+#define FD_SLOW_PKT_ZERO_RTT    (1U)
+#define FD_SLOW_PKT_HANDSHAKE   (2U)
+#define FD_SLOW_PKT_RETRY       (3U)
+#define FD_SLOW_PKT_ONE_RTT     (4U)      /* Short Header */
 
 /* RFC 9000 Section 20.1 QUIC transport error codes */
 
@@ -83,17 +73,6 @@ struct fd_slow_cid {
 };
 
 typedef struct fd_slow_cid fd_slow_cid_t;
-
-/* Inclusive QUIC packet-number ACK range [lo, hi]. */
-
-#define FD_SLOW_ACK_RANGE_MAX (128U)
-
-struct fd_slow_ack_range {
-  ulong lo;
-  ulong hi;
-};
-
-typedef struct fd_slow_ack_range fd_slow_ack_range_t;
 
 FD_PROTOTYPES_BEGIN
 
@@ -150,110 +129,50 @@ fd_slow_varint_enc( uchar * out,
   return 8UL;
 }
 
-/* fd_slow_varint_dec_padded decodes a QUIC varint into out_v, allowed
-   to read up to FD_SLOW_BUF_PAD bytes out of bounds past the end of in.
-   Returns bytes consumed (1, 2, 4, or 8), or 0 if truncated. */
-
-static inline __attribute__((always_inline)) ulong
-fd_slow_varint_dec_padded( uchar const * in,
-                           ulong         in_sz,
-                           ulong *       out_v ) {
-  if( FD_UNLIKELY( !in_sz ) ) return 0UL;
-  __CPROVER_assert( __CPROVER_r_ok( in, 8UL ), "varint dec padded in readable" );
-  __CPROVER_assert( __CPROVER_w_ok( out_v, sizeof(ulong) ), "varint dec padded out_v writable" );
-  ulong raw = fd_ulong_bswap( FD_LOAD( ulong, in ) );
-  uint  tag = (uint)( raw >> 62 );
-  ulong sz  = 1UL << tag;
-  if( FD_UNLIKELY( in_sz < sz ) ) return 0UL;
-  uint shift = 66U - (8U << tag);
-  __CPROVER_assert( shift < 64U, "varint dec shift < 64" );
-  *out_v = (raw << 2) >> shift;
-  return sz;
-}
-
-/* fd_slow_varint_res_t holds the decoded value and byte count returned
-   by fd_slow_varint_dec_tail. */
-
-struct fd_slow_varint_res {
-  ulong v;
-  ulong sz;
-};
-
-typedef struct fd_slow_varint_res fd_slow_varint_res_t;
-
-/* fd_slow_varint_dec_tail decodes a QUIC varint from a buffer shorter
-   than 8 bytes without reading past the end.  Returns a zero byte count
-   if truncated. */
-
-static inline fd_slow_varint_res_t
-fd_slow_varint_dec_tail( uchar const * in,
-                         ulong         in_sz ) {
-  fd_slow_varint_res_t r = { 0UL, 0UL };
-  if( FD_UNLIKELY( !in_sz ) ) return r;
-  uchar b0 = in[ 0 ];
-  if( FD_LIKELY( b0 < 0x40U ) ) {
-    r.v  = (ulong)b0;
-    r.sz = 1UL;
-    return r;
-  }
-  if( FD_LIKELY( b0 < 0x80U ) ) {
-    if( FD_UNLIKELY( in_sz < 2UL ) ) return r;
-    r.v  = (ulong)( fd_ushort_bswap( FD_LOAD( ushort, in ) ) & 0x3fffU );
-    r.sz = 2UL;
-    return r;
-  }
-  if( FD_LIKELY( b0 < 0xc0U ) ) {
-    if( FD_UNLIKELY( in_sz < 4UL ) ) return r;
-    r.v  = (ulong)( fd_uint_bswap( FD_LOAD( uint, in ) ) & 0x3fffffffU );
-    r.sz = 4UL;
-    return r;
-  }
-  return r;
-}
-
-/* fd_slow_varint_dec decodes a QUIC varint into out_v without reading
-   past the end of in.  Returns bytes consumed (1, 2, 4, or 8), or 0 if
-   truncated. */
+/* fd_slow_varint_dec decodes a QUIC varint into out_v.  Returns bytes
+   consumed (1, 2, 4, or 8), or 0 if truncated. */
 
 static inline __attribute__((always_inline)) ulong
 fd_slow_varint_dec( uchar const * in,
                     ulong         in_sz,
                     ulong *       out_v ) {
-  if( FD_LIKELY( in_sz >= 8UL ) ) {
-    __CPROVER_assert( __CPROVER_r_ok( in, 8UL ), "varint dec in readable" );
-    __CPROVER_assert( __CPROVER_w_ok( out_v, sizeof(ulong) ), "varint dec out_v writable" );
-    ulong raw   = fd_ulong_bswap( FD_LOAD( ulong, in ) );
-    uint  tag   = (uint)( raw >> 62 );
-    uint  shift = 66U - (8U << tag);
-    __CPROVER_assert( shift < 64U, "varint dec shift < 64" );
-    *out_v = (raw << 2) >> shift;
-    return 1UL << tag;
+  if( FD_UNLIKELY( !in_sz ) ) return 0UL;
+  uchar b0 = in[ 0 ];
+  if( b0 < 0x40U ) {
+    *out_v = (ulong)b0;
+    return 1UL;
   }
-  fd_slow_varint_res_t r = fd_slow_varint_dec_tail( in, in_sz );
-  if( FD_LIKELY( r.sz ) ) {
-    __CPROVER_assert( __CPROVER_w_ok( out_v, sizeof(ulong) ), "varint dec tail out_v writable" );
-    *out_v = r.v;
+  if( b0 < 0x80U ) {
+    if( FD_UNLIKELY( in_sz < 2UL ) ) return 0UL;
+    *out_v = (ulong)( fd_ushort_bswap( FD_LOAD( ushort, in ) ) & 0x3fffU );
+    return 2UL;
   }
-  return r.sz;
+  if( b0 < 0xc0U ) {
+    if( FD_UNLIKELY( in_sz < 4UL ) ) return 0UL;
+    *out_v = (ulong)( fd_uint_bswap( FD_LOAD( uint, in ) ) & 0x3fffffffU );
+    return 4UL;
+  }
+  if( FD_UNLIKELY( in_sz < 8UL ) ) return 0UL;
+  *out_v = fd_ulong_bswap( FD_LOAD( ulong, in ) ) & FD_SLOW_VARINT_MAX;
+  return 8UL;
 }
 
 /* QUIC Packet Number Encoding and Reconstruction (RFC 9000 App. A) */
 
-/* fd_slow_pn_decode reconstructs a 62-bit packet number per RFC 9000
-   Appendix A.3, or returns FD_SLOW_PN_NONE on invalid input or overflow. */
+/* fd_slow_pn_decode reconstructs a 62-bit packet number from its pn_len
+   low bytes per RFC 9000 Appendix A.3.  Returns FD_SLOW_PN_NONE if
+   pn_len is not in [1,4], largest_pn is invalid, or on overflow. */
 
 static inline ulong
 fd_slow_pn_decode( ulong largest_pn,
                    ulong trunc_pn,
-                   uint  pn_nbits ) {
-  if( FD_UNLIKELY( pn_nbits < 8U || pn_nbits > 32U || (pn_nbits & 7U) ) ) {
-    return FD_SLOW_PN_NONE;
-  }
+                   uint  pn_len ) {
+  if( FD_UNLIKELY( (pn_len - 1U) > 3U ) ) return FD_SLOW_PN_NONE;
   if( FD_UNLIKELY( largest_pn != FD_SLOW_PN_NONE && largest_pn > FD_SLOW_PN_MAX ) ) {
     return FD_SLOW_PN_NONE;
   }
   ulong expected_pn  = largest_pn + 1UL; /* wraps ULONG_MAX -> 0 */
-  ulong pn_win       = 1UL << pn_nbits;
+  ulong pn_win       = 1UL << (pn_len * 8U);
   ulong pn_hwin      = pn_win >> 1;
   ulong pn_mask      = pn_win - 1UL;
   ulong candidate_pn = ( expected_pn & ~pn_mask ) | ( trunc_pn & pn_mask );

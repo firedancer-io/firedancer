@@ -4,282 +4,219 @@
 #include "fd_slow_qos.h"
 
 static fd_slow_retry_t g_retry[ 1 ];
-static uchar g_guard_mem[ 65536UL ]  __attribute__((aligned(64)));
+static uchar g_guard_mem[ 65536UL ]  __attribute__((aligned(FD_SLOW_IP_GUARD_ALIGN)));
 static uchar g_qos_mem  [ 262144UL ] __attribute__((aligned(64)));
 
 /* Part 1: fd_slow_retry **********************************************/
 
 struct minted_tok {
-  int    valid;
-  uchar  tok[ FD_SLOW_RETRY_TOKEN_SZ ];
-  uint   ip4;
-  ushort port;
-  ulong  rscid;
-  uchar  odcid[ FD_SLOW_RETRY_CID_MAX ];
-  ulong  odcid_len;
-  long   issued_ts;
-  long   expire_ts;
-  ulong  rot_epoch;
-  int    redeemed;
+  int                  valid;
+  uchar                tok[ FD_SLOW_RETRY_TOKEN_SZ ];
+  fd_slow_retry_bind_t bind;
+  fd_slow_cid_t        odcid;
+  long                 expire_ts;
+  ulong                rot_epoch;
+  int                  redeemed;
 };
+
+typedef struct minted_tok minted_tok_t;
+
+#define RETRY_MAX_TTL (10000000000L)
+
+/* verify_token checks a token and commits it on success.  The check
+   must not count anything in the Bloom filters. */
+
+static int
+verify_token( fd_slow_retry_t *            retry,
+              uchar const *                tok,
+              ulong                        tok_sz,
+              fd_slow_retry_bind_t const * bind,
+              long                         now,
+              fd_slow_cid_t *              odcid ) {
+  ulong b0 = retry->slots[ 0 ].bloom_cnt;
+  ulong b1 = retry->slots[ 1 ].bloom_cnt;
+  int   rc = fd_slow_retry_token_check( retry, tok, tok_sz, bind, now, RETRY_MAX_TTL, odcid );
+  FD_TEST( retry->slots[ 0 ].bloom_cnt == b0 );
+  FD_TEST( retry->slots[ 1 ].bloom_cnt == b1 );
+  if( rc == FD_SLOW_RETRY_OK ) {
+    fd_slow_retry_token_commit( retry, tok );
+    FD_TEST( retry->slots[ 0 ].bloom_cnt + retry->slots[ 1 ].bloom_cnt == b0 + b1 + 1UL );
+  }
+  return rc;
+}
+
+/* fuzz_retry_mint fills m with a new token for a client derived from
+   the operation arguments. */
+
+static void
+fuzz_retry_mint( fd_slow_retry_t * retry,
+                 minted_tok_t *    m,
+                 uchar             a1,
+                 ushort            a2,
+                 uint              a3,
+                 long              now,
+                 ulong             epoch ) {
+  *m = (minted_tok_t){
+    .valid     = 1,
+    .bind      = { .ip4 = a3, .port = a2, .rscid = ((ulong)a3 << 32) | (ulong)a2 | 1UL },
+    .odcid     = { .len = (uchar)( a1 % 21U ) },
+    .expire_ts = now + (long)( 1U + (a2 % 5000U) ) * 1000000L,
+    .rot_epoch = epoch
+  };
+  for( ulong i=0UL; i<m->odcid.len; i++ ) m->odcid.buf[ i ] = (uchar)( a1 + i );
+  ulong n = fd_slow_retry_token_mint( retry, m->tok, &m->bind, m->odcid.buf, m->odcid.len, now, m->expire_ts - now );
+  FD_TEST( n == FD_SLOW_RETRY_TOKEN_SZ );
+  FD_FUZZ_MUST_BE_COVERED;
+}
+
+/* fuzz_retry_pkt sends the token m in a Retry packet through the
+   client. */
+
+static void
+fuzz_retry_pkt( minted_tok_t const * m,
+                uchar                a1,
+                uint                 a3 ) {
+  fd_slow_long_pkt_t ipkt = { .dcid = m->odcid, .scid.len = (uchar)( (a1 >> 3) % 21U ) };
+  for( ulong i=0UL; i<ipkt.scid.len; i++ ) ipkt.scid.buf[ i ] = (uchar)( 0x30U + i + a1 );
+
+  uchar pkt[ 256 ];
+  ulong pkt_sz = fd_slow_enc_retry_pkt( pkt, sizeof(pkt), &ipkt, (uchar const *)&m->bind.rscid, 8UL, m->tok, FD_SLOW_RETRY_TOKEN_SZ );
+  FD_TEST( pkt_sz == 7UL + ipkt.scid.len + 8UL + FD_SLOW_RETRY_TOKEN_SZ + FD_SLOW_TAG_SZ );
+
+  /* The client rejects an SCID that equals the ODCID */
+  int expected = m->odcid.len == 8U && FD_LOAD( ulong, m->odcid.buf ) == m->bind.rscid ? FD_SLOW_RETRY_ERR_INVALID
+                                                                                    : FD_SLOW_RETRY_OK;
+  fd_slow_long_pkt_t rpkt;
+  FD_TEST( fd_slow_retry_pkt_client_verify( &rpkt, pkt, pkt_sz, m->odcid.buf, m->odcid.len ) == expected );
+  if( expected == FD_SLOW_RETRY_OK ) {
+    FD_TEST( rpkt.scid.len == 8U );
+    FD_TEST( FD_LOAD( ulong, rpkt.scid.buf ) == m->bind.rscid );
+    FD_TEST( rpkt.token_len == FD_SLOW_RETRY_TOKEN_SZ );
+    FD_TEST( memcmp( pkt + rpkt.token_off, m->tok, FD_SLOW_RETRY_TOKEN_SZ ) == 0 );
+  }
+
+  pkt[ a3 % pkt_sz ] ^= 0x01U;
+  FD_TEST( fd_slow_retry_pkt_client_verify( &rpkt, pkt, pkt_sz, m->odcid.buf, m->odcid.len ) == FD_SLOW_RETRY_ERR_INVALID );
+  FD_FUZZ_MUST_BE_COVERED;
+}
+
+/* fuzz_retry_redeem verifies the unmodified token m. */
+
+static void
+fuzz_retry_redeem( fd_slow_retry_t * retry,
+                   minted_tok_t *    m,
+                   long              now,
+                   ulong             epoch ) {
+  ulong committed = retry->slots[ 0 ].bloom_cnt + retry->slots[ 1 ].bloom_cnt;
+  fd_slow_cid_t odcid;
+  int rc = verify_token( retry, m->tok, FD_SLOW_RETRY_TOKEN_SZ, &m->bind, now, &odcid );
+  if( epoch - m->rot_epoch >= 2UL ) {
+    FD_TEST( rc == FD_SLOW_RETRY_ERR_INVALID ); /* key was replaced by two rotations */
+  } else if( now >= m->expire_ts ) {
+    FD_TEST( rc == FD_SLOW_RETRY_ERR_EXPIRED );
+  } else if( m->redeemed ) {
+    FD_TEST( rc == FD_SLOW_RETRY_ERR_REPLAY );
+  } else if( rc == FD_SLOW_RETRY_OK ) {
+    FD_TEST( odcid.len == m->odcid.len );
+    FD_TEST( memcmp( odcid.buf, m->odcid.buf, FD_SLOW_CID_SZ_MAX ) == 0 );
+    m->redeemed = 1;
+  } else {
+    /* Bloom false positive is possible only after at least one commit */
+    FD_TEST( rc == FD_SLOW_RETRY_ERR_REPLAY );
+    FD_TEST( committed );
+  }
+  FD_FUZZ_MUST_BE_COVERED;
+}
+
+/* fuzz_retry_mismatch verifies the token m after corrupting it or
+   changing one field of the client it is bound to. */
+
+static void
+fuzz_retry_mismatch( fd_slow_retry_t *    retry,
+                     minted_tok_t const * m,
+                     uchar                a1,
+                     uint                 a3,
+                     long                 now ) {
+  minted_tok_t bad = *m;
+  switch( (a1 >> 3) & 3U ) {
+  case 0U: bad.tok[ a3 % FD_SLOW_RETRY_TOKEN_SZ ] ^= 0x80U; break;
+  case 1U: bad.bind.ip4   ^= 1U;  break;
+  case 2U: bad.bind.port  ^= 1U;  break;
+  default: bad.bind.rscid ^= 1UL; break;
+  }
+  fd_slow_cid_t odcid;
+  FD_TEST( verify_token( retry, bad.tok, FD_SLOW_RETRY_TOKEN_SZ, &bad.bind, now, &odcid ) == FD_SLOW_RETRY_ERR_INVALID );
+  FD_FUZZ_MUST_BE_COVERED;
+}
 
 static void
 fuzz_retry( uchar const * data,
             ulong         size ) {
   if( size < 48UL ) return;
 
-  uchar secret[ FD_SLOW_RETRY_SECRET_SZ ];
-  uchar iv_mask[ FD_SLOW_RETRY_IV_SZ ];
-  fd_memcpy( secret,  data,      FD_SLOW_RETRY_SECRET_SZ );
-  fd_memcpy( iv_mask, data + 16, FD_SLOW_RETRY_IV_SZ );
-  uint  inst_id  = read_u32_le( data + 28UL );
-  ulong bloom_k0 = read_u64_le( data + 32UL );
-  ulong bloom_k1 = read_u64_le( data + 40UL );
-
-  fd_slow_retry_t * retry = fd_slow_retry_init( g_retry, secret, iv_mask, inst_id, bloom_k0, bloom_k1 );
-  FD_TEST( retry == g_retry );
+  long now = 1000000000L; /* 1 s */
+  fd_slow_retry_secret_t secret = FD_LOAD( fd_slow_retry_secret_t, data );
+  fd_slow_retry_t *      retry  = g_retry;
+  fd_slow_retry_init( retry, &secret, now );
 
   uchar const * p   = data + 48UL;
   ulong         rem = size - 48UL;
 
-  {
-    uchar out_odcid[ FD_SLOW_RETRY_CID_MAX ];
-    ulong out_odcid_len = 0UL;
-    ulong out_rscid     = 0UL;
-    ulong b0 = retry->slots[ 0 ].bloom_cnt;
-    ulong b1 = retry->slots[ 1 ].bloom_cnt;
-
-    int rc = fd_slow_retry_token_verify(
-        retry, p, rem, inst_id, (ushort)bloom_k0, bloom_k1, 1000000L, 60000000000L,
-        out_odcid, &out_odcid_len, &out_rscid );
-    if( rc != FD_SLOW_RETRY_OK ) {
-      /* Failed verification must not update Bloom counts */
-      FD_TEST( retry->slots[ 0 ].bloom_cnt == b0 );
-      FD_TEST( retry->slots[ 1 ].bloom_cnt == b1 );
-    }
-
-    uchar         cli_rscid[ FD_SLOW_RETRY_CID_MAX ];
-    ulong         cli_rscid_len = 0UL;
-    uchar const * cli_tok       = NULL;
-    ulong         cli_tok_sz    = 0UL;
-    int prc = fd_slow_retry_pkt_client_verify(
-        p, rem, data, (ulong)(inst_id % 21U),
-        cli_rscid, &cli_rscid_len, &cli_tok, &cli_tok_sz );
-    if( prc == FD_SLOW_RETRY_OK ) {
-      FD_TEST( cli_rscid_len <= FD_SLOW_RETRY_CID_MAX );
-      FD_TEST( cli_tok >= p );
-      FD_TEST( cli_tok <= p + rem );
-      FD_TEST( cli_tok_sz > 0UL );
-      FD_TEST( cli_tok_sz <= (ulong)((p + rem) - cli_tok) );
-    }
+  /* Raw input as a token and as a Retry packet */
+  fd_slow_retry_bind_t bind = { .ip4 = secret.instance_id, .port = (ushort)secret.bloom_k0, .rscid = secret.bloom_k1 };
+  fd_slow_cid_t        odcid;
+  fd_slow_long_pkt_t   rpkt;
+  (void)verify_token( retry, p, rem, &bind, 1000000L, &odcid );
+  if( fd_slow_retry_pkt_client_verify( &rpkt, p, rem, data, (ulong)(secret.instance_id % 21U) ) == FD_SLOW_RETRY_OK ) {
+    FD_TEST( rpkt.scid.len <= FD_SLOW_CID_SZ_MAX );
+    FD_TEST( rpkt.token_len > 0U );
+    FD_TEST( (ulong)rpkt.token_off + rpkt.token_len + FD_SLOW_TAG_SZ == rem );
   }
 
-  struct minted_tok saved[ 8 ];
-  fd_memset( saved, 0, sizeof(saved) );
-  long  now       = 1000000000L; /* 1 s */
-  ulong cur_epoch = 0UL;
+  minted_tok_t saved[ 8 ] = { 0 };
+  ulong epoch = 0UL;
 
-  uint ops = 0U;
-  while( rem >= 8UL && ops < 64U ) {
-    uchar op = p[ 0 ] % 6U;
-    uchar a1 = p[ 1 ];
-    ushort a2 = read_u16_le( p + 2UL );
-    uint   a3 = read_u32_le( p + 4UL );
+  for( uint ops=0U; rem >= 8UL && ops < 64U; ops++ ) {
+    uchar  op = p[ 0 ] % 6U;
+    uchar  a1 = p[ 1 ];
+    ushort a2 = FD_LOAD( ushort, p + 2UL );
+    uint   a3 = FD_LOAD( uint, p + 4UL );
     p   += 8UL;
     rem -= 8UL;
-    ops++;
 
-    if( a1 & 0x80U ) {
-      now += (long)(a2 & 0xfffU) * 1000000L;
-    }
+    if( a1 & 0x80U ) now += (long)(a2 & 0xfffU) * 1000000L;
+    minted_tok_t * m = &saved[ a1 & 7U ];
 
     switch( op ) {
-    case 0U: { /* Mint token directly */
-      uint slot = a1 & 7U;
-      uint   ip4       = a3;
-      ushort port      = a2;
-      ulong  rscid     = ((ulong)a3 << 32) | (ulong)a2 | 1UL;
-      ulong  odcid_len = (ulong)( a1 % 21U );
-      uchar  odcid[ FD_SLOW_RETRY_CID_MAX ];
-      for( ulong i=0UL; i<odcid_len; i++ ) odcid[ i ] = (uchar)( a1 + i );
-      long ttl_ns = (long)( 1U + (a2 % 5000U) ) * 1000000L;
-
-      ulong n = fd_slow_retry_token_mint(
-          retry, saved[ slot ].tok, ip4, port, rscid, odcid, odcid_len, now, ttl_ns );
-      FD_TEST( n == FD_SLOW_RETRY_TOKEN_SZ );
-      saved[ slot ].valid     = 1;
-      saved[ slot ].ip4       = ip4;
-      saved[ slot ].port      = port;
-      saved[ slot ].rscid     = rscid;
-      saved[ slot ].odcid_len = odcid_len;
-      if( odcid_len ) fd_memcpy( saved[ slot ].odcid, odcid, odcid_len );
-      saved[ slot ].issued_ts = now;
-      saved[ slot ].expire_ts = now + ttl_ns;
-      saved[ slot ].rot_epoch = cur_epoch;
-      saved[ slot ].redeemed  = 0;
-      FD_FUZZ_MUST_BE_COVERED;
+    case 0U:
+      fuzz_retry_mint( retry, m, a1, a2, a3, now, epoch );
       break;
-    }
-
-    case 1U: { /* Create and verify full Retry packet */
-      uint   slot      = a1 & 7U;
-      uint   ip4       = a3;
-      ushort port      = a2;
-      ulong  rscid     = ((ulong)a3 << 32) ^ ((ulong)a2 * 0x9e3779b97f4a7c15UL);
-      ulong  scid_len  = (ulong)( (a1 >> 3) % 21U );
-      ulong  odcid_len = (ulong)( a2 % 21U );
-      uchar  scid [ FD_SLOW_RETRY_CID_MAX ];
-      uchar  odcid[ FD_SLOW_RETRY_CID_MAX ];
-      for( ulong i=0UL; i<scid_len;  i++ ) scid [ i ] = (uchar)( 0x30U + i + a1 );
-      for( ulong i=0UL; i<odcid_len; i++ ) odcid[ i ] = (uchar)( 0x70U + i + a1 );
-      long ttl_ns = (long)( 1U + (a2 % 5000U) ) * 1000000L;
-
-      uchar pkt[ FD_SLOW_RETRY_PKT_LOCAL_MAX + 16UL ];
-      ulong pkt_sz = fd_slow_retry_pkt_create(
-          retry, pkt, sizeof(pkt), ip4, port, scid, scid_len, odcid, odcid_len, rscid, now, ttl_ns );
-      FD_TEST( pkt_sz > 0UL );
-      FD_TEST( pkt_sz <= FD_SLOW_RETRY_PKT_LOCAL_MAX );
-
-      uchar         out_rscid[ FD_SLOW_RETRY_CID_MAX ];
-      ulong         out_rscid_len = 0UL;
-      uchar const * out_tok       = NULL;
-      ulong         out_tok_sz    = 0UL;
-      int vrc = fd_slow_retry_pkt_client_verify(
-          pkt, pkt_sz, odcid, odcid_len, out_rscid, &out_rscid_len, &out_tok, &out_tok_sz );
-      FD_TEST( vrc == FD_SLOW_RETRY_OK );
-      FD_TEST( out_rscid_len == FD_SLOW_RETRY_LOCAL_CID_SZ );
-      FD_TEST( out_tok_sz == FD_SLOW_RETRY_TOKEN_SZ );
-
-      uchar bad_pkt[ FD_SLOW_RETRY_PKT_LOCAL_MAX + 16UL ];
-      fd_memcpy( bad_pkt, pkt, pkt_sz );
-      bad_pkt[ a3 % pkt_sz ] ^= 0x01U;
-      FD_TEST( fd_slow_retry_pkt_client_verify(
-          bad_pkt, pkt_sz, odcid, odcid_len, out_rscid, &out_rscid_len, &out_tok, &out_tok_sz )
-          == FD_SLOW_RETRY_ERR_INVALID );
-
-      fd_memcpy( saved[ slot ].tok, out_tok, FD_SLOW_RETRY_TOKEN_SZ );
-      saved[ slot ].valid     = 1;
-      saved[ slot ].ip4       = ip4;
-      saved[ slot ].port      = port;
-      saved[ slot ].rscid     = rscid;
-      saved[ slot ].odcid_len = odcid_len;
-      if( odcid_len ) fd_memcpy( saved[ slot ].odcid, odcid, odcid_len );
-      saved[ slot ].issued_ts = now;
-      saved[ slot ].expire_ts = now + ttl_ns;
-      saved[ slot ].rot_epoch = cur_epoch;
-      saved[ slot ].redeemed  = 0;
-      FD_FUZZ_MUST_BE_COVERED;
+    case 1U:
+      fuzz_retry_mint( retry, m, a1, a2, a3, now, epoch );
+      fuzz_retry_pkt( m, a1, a3 );
       break;
-    }
-
-    case 2U: { /* Verify saved token */
-      uint slot = a1 & 7U;
-      if( !saved[ slot ].valid ) break;
-      struct minted_tok * m = &saved[ slot ];
-
-      uchar out_odcid[ FD_SLOW_RETRY_CID_MAX ];
-      ulong out_odcid_len = 0UL;
-      ulong out_rscid     = 0UL;
-      ulong b0 = retry->slots[ 0 ].bloom_cnt;
-      ulong b1 = retry->slots[ 1 ].bloom_cnt;
-
-      int rc = fd_slow_retry_token_verify(
-          retry, m->tok, FD_SLOW_RETRY_TOKEN_SZ,
-          m->ip4, m->port, m->rscid, now, 10000000000L,
-          out_odcid, &out_odcid_len, &out_rscid );
-
-      if( cur_epoch - m->rot_epoch >= 2UL ) {
-        /* Evicted after two rotations; must fail without updating Bloom */
-        FD_TEST( rc == FD_SLOW_RETRY_ERR_INVALID );
-        FD_TEST( retry->slots[ 0 ].bloom_cnt == b0 );
-        FD_TEST( retry->slots[ 1 ].bloom_cnt == b1 );
-      } else if( now < m->issued_ts ) {
-        FD_TEST( rc == FD_SLOW_RETRY_ERR_INVALID );
-      } else if( now >= m->expire_ts ) {
-        FD_TEST( rc == FD_SLOW_RETRY_ERR_EXPIRED );
-        FD_TEST( retry->slots[ 0 ].bloom_cnt == b0 );
-        FD_TEST( retry->slots[ 1 ].bloom_cnt == b1 );
-      } else if( m->redeemed ) {
-        FD_TEST( rc == FD_SLOW_RETRY_ERR_REPLAY );
-      } else {
-        /* Bloom false positive is possible only after at least one commit */
-        if( b0 == 0UL && b1 == 0UL ) {
-          FD_TEST( rc == FD_SLOW_RETRY_OK );
-        } else {
-          FD_TEST( rc == FD_SLOW_RETRY_OK || rc == FD_SLOW_RETRY_ERR_REPLAY );
-        }
-        if( rc == FD_SLOW_RETRY_OK ) {
-          FD_TEST( out_odcid_len == m->odcid_len );
-          if( m->odcid_len ) FD_TEST( memcmp( out_odcid, m->odcid, m->odcid_len ) == 0 );
-          FD_TEST( out_rscid == m->rscid );
-          m->redeemed = 1;
-        }
-      }
-      FD_FUZZ_MUST_BE_COVERED;
+    case 2U:
+      if( m->valid ) fuzz_retry_redeem( retry, m, now, epoch );
       break;
-    }
-
-    case 3U: { /* Verify mutated token or mismatched tuple */
-      uint slot = a1 & 7U;
-      if( !saved[ slot ].valid ) break;
-      struct minted_tok * m = &saved[ slot ];
-
-      uchar bad_tok[ FD_SLOW_RETRY_TOKEN_SZ ];
-      fd_memcpy( bad_tok, m->tok, FD_SLOW_RETRY_TOKEN_SZ );
-      uint   ip4   = m->ip4;
-      ushort port  = m->port;
-      ulong  rscid = m->rscid;
-      switch( (a1 >> 3) & 3U ) {
-      case 0U:
-        bad_tok[ a3 % FD_SLOW_RETRY_TOKEN_SZ ] ^= 0x80U;
-        break;
-      case 1U:
-        ip4 ^= 1U;
-        break;
-      case 2U:
-        port ^= 1U;
-        break;
-      default:
-        rscid ^= 1UL;
-        break;
-      }
-
-      ulong b0 = retry->slots[ 0 ].bloom_cnt;
-      ulong b1 = retry->slots[ 1 ].bloom_cnt;
-      int rc = fd_slow_retry_token_verify(
-          retry, bad_tok, FD_SLOW_RETRY_TOKEN_SZ,
-          ip4, port, rscid, now, 10000000000L, NULL, NULL, NULL );
-      FD_TEST( rc == FD_SLOW_RETRY_ERR_INVALID );
-      FD_TEST( retry->slots[ 0 ].bloom_cnt == b0 );
-      FD_TEST( retry->slots[ 1 ].bloom_cnt == b1 );
-      FD_FUZZ_MUST_BE_COVERED;
+    case 3U:
+      if( m->valid ) fuzz_retry_mismatch( retry, m, a1, a3, now );
       break;
-    }
-
     case 4U: { /* Rotate server secret */
-      uchar new_sec[ FD_SLOW_RETRY_SECRET_SZ ];
-      uchar new_iv [ FD_SLOW_RETRY_IV_SZ ];
-      for( ulong i=0UL; i<FD_SLOW_RETRY_SECRET_SZ; i++ ) new_sec[ i ] = (uchar)( a1 ^ a3 ^ (uint)i );
-      for( ulong i=0UL; i<FD_SLOW_RETRY_IV_SZ;     i++ ) new_iv [ i ] = (uchar)( a2 ^ (uint)(i * 13UL) );
-      fd_slow_retry_rotate_at( retry, new_sec, new_iv, a3, bloom_k0 ^ (ulong)a3, bloom_k1 ^ (ulong)a2, now );
-      cur_epoch++;
-      (void)fd_slow_retry_needs_rotate_at( retry, now );
+      secret.key    [ a2 % FD_SLOW_RETRY_SECRET_SZ ] ^= (uchar)( a1 | 1U );
+      secret.iv_mask[ a2 % FD_SLOW_RETRY_IV_SZ     ] ^= (uchar)a3;
+      secret.instance_id = a3;
+      secret.bloom_k0   ^= (ulong)a3;
+      secret.bloom_k1   ^= (ulong)a2;
+      fd_slow_retry_rotate( retry, &secret, now );
+      epoch++;
+      (void)fd_slow_retry_needs_rotate( retry, now );
       FD_FUZZ_MUST_BE_COVERED;
       break;
     }
-
-    default: { /* Invalid arguments and integrity tag helpers */
-      FD_TEST( fd_slow_retry_token_mint( retry, saved[ 0 ].tok, a3, a2, 1UL, data, 21UL, now, 1000L ) == 0UL );
-      FD_TEST( fd_slow_retry_token_mint( retry, saved[ 0 ].tok, a3, a2, 1UL, data, 8UL,  now, 0L    ) == 0UL );
-      uchar pseudo[ 128 ];
-      ulong od_len = (ulong)( a1 % 21U );
-      ulong ps = fd_slow_retry_pseudo( pseudo, sizeof(pseudo), data, od_len, iv_mask, FD_SLOW_RETRY_IV_SZ );
-      FD_TEST( ps == 1UL + od_len + FD_SLOW_RETRY_IV_SZ );
-      uchar tag[ FD_SLOW_RETRY_TAG_SZ ];
-      fd_slow_retry_integrity_tag( tag, pseudo, ps );
-      FD_TEST( fd_slow_retry_integrity_tag_verify( tag, pseudo, ps ) == FD_SLOW_RETRY_OK );
-      tag[ a1 % FD_SLOW_RETRY_TAG_SZ ] ^= 0x04U;
-      FD_TEST( fd_slow_retry_integrity_tag_verify( tag, pseudo, ps ) == FD_SLOW_RETRY_ERR_INVALID );
+    default: { /* Invalid arguments */
+      uchar tok[ FD_SLOW_RETRY_TOKEN_SZ ];
+      FD_TEST( fd_slow_retry_token_mint( retry, tok, &bind, data, 21UL, now, 1000L ) == 0UL );
+      FD_TEST( fd_slow_retry_token_mint( retry, tok, &bind, data, 8UL,  now, 0L    ) == 0UL );
       break;
     }
     }
@@ -305,8 +242,8 @@ fuzz_ip_guard( uchar const * data,
     .hs_ttl_ns               = (long)(data[ 6 ] & 15U) * 20000000L,
   };
 
-  ulong sip_k0 = read_u64_le( data + 8UL );
-  ulong sip_k1 = read_u64_le( data + 16UL );
+  ulong sip_k0 = FD_LOAD( ulong, data + 8UL );
+  ulong sip_k1 = FD_LOAD( ulong, data + 16UL );
 
   ulong fp = fd_slow_ip_guard_footprint( max_hs );
   FD_TEST( fp > 0UL );
@@ -435,6 +372,19 @@ fuzz_ip_guard( uchar const * data,
 /* Part 3: fd_slow_qos ************************************************/
 
 static ulong
+synth_long_hdr_pkt( uchar * out,
+                    uchar   h0,
+                    uchar   seed,
+                    ulong   sz ) {
+  fd_memset( out, (int)seed, sz );
+  out[ 0 ] = h0;
+  FD_STORE( uint, out + 1UL, fd_uint_bswap( FD_SLOW_QUIC_V1 ) );
+  out[  5 ] = 8U; /* DCID length */
+  out[ 14 ] = 8U; /* SCID length */
+  return sz;
+}
+
+static ulong
 synth_quic_pkt( uchar * out,
                 ulong   out_max,
                 uchar   kind,
@@ -447,54 +397,11 @@ synth_quic_pkt( uchar * out,
     out[ 0 ] = (uchar)( 0x40U | (seed & 0x3fU) ); /* Short header with Fixed Bit set */
     return sz;
   }
-  case 1U: { /* Valid Handshake Long Header */
-    ulong sz = 48UL + (ulong)( seed & 63U );
-    fd_memset( out, (int)seed, sz );
-    out[ 0 ] = 0xe0U;
-    out[ 1 ] = 0;
-    out[ 2 ] = 0;
-    out[ 3 ] = 0;
-    out[ 4 ] = 1;
-    out[ 5 ] = 8;
-    out[ 14 ] = 8;
-    return sz;
-  }
-  case 2U: { /* Valid 1200-byte Initial Long Header */
-    ulong sz = 1200UL + (ulong)( seed & 63U );
-    fd_memset( out, (int)seed, sz );
-    out[ 0 ] = 0xc0U;
-    out[ 1 ] = 0;
-    out[ 2 ] = 0;
-    out[ 3 ] = 0;
-    out[ 4 ] = 1;
-    out[ 5 ] = 8;
-    out[ 14 ] = 8;
-    return sz;
-  }
-  case 3U: { /* Undersized Initial */
-    ulong sz = 64UL + (ulong)( seed & 63U );
-    fd_memset( out, (int)seed, sz );
-    out[ 0 ] = 0xc0U;
-    out[ 1 ] = 0;
-    out[ 2 ] = 0;
-    out[ 3 ] = 0;
-    out[ 4 ] = 1;
-    out[ 5 ] = 8;
-    out[ 14 ] = 8;
-    return sz;
-  }
-  case 4U: { /* Retry Long Header */
-    ulong sz = 64UL;
-    fd_memset( out, (int)seed, sz );
-    out[ 0 ] = 0xf0U;
-    out[ 1 ] = 0;
-    out[ 2 ] = 0;
-    out[ 3 ] = 0;
-    out[ 4 ] = 1;
-    out[ 5 ] = 8;
-    out[ 14 ] = 8;
-    return sz;
-  }
+  /* Valid Handshake, valid 1200-byte Initial, undersized Initial, Retry */
+  case 1U: return synth_long_hdr_pkt( out, 0xe0U, seed,   48UL + (ulong)( seed & 63U ) );
+  case 2U: return synth_long_hdr_pkt( out, 0xc0U, seed, 1200UL + (ulong)( seed & 63U ) );
+  case 3U: return synth_long_hdr_pkt( out, 0xc0U, seed,   64UL + (ulong)( seed & 63U ) );
+  case 4U: return synth_long_hdr_pkt( out, 0xf0U, seed,   64UL );
   default: { /* Malformed or oversize packet */
     ulong sz = (seed & 1U) ? 1600UL : (ulong)( seed & 31U );
     if( sz > out_max ) sz = out_max;
@@ -520,7 +427,7 @@ fuzz_qos( uchar const * data,
   ulong fp = fd_slow_qos_footprint( hs_cap, init_cap );
   FD_TEST( fp > 0UL );
   FD_TEST( fp <= sizeof(g_qos_mem) );
-  fd_slow_qos_t * qos = fd_slow_qos_new( g_qos_mem, hs_cap, init_cap, budget, is_srv );
+  fd_slow_qos_t * qos = fd_slow_qos_new( g_qos_mem, hs_cap, init_cap, is_srv );
   FD_TEST( qos );
 
   static uchar pkt_buf[ 8 ][ 1600 ];
@@ -560,7 +467,7 @@ fuzz_qos( uchar const * data,
     case 2U: { /* Peek and consume Long Header */
       fd_slow_qos_slot_t const * slot = fd_slow_qos_peek_lh( qos );
       if( slot ) {
-        if( fd_slow_qos_hs_cnt( qos ) > 0UL ) {
+        if( fd_slow_qos_cnt( qos, FD_SLOW_QOS_TIER_HANDSHAKE ) > 0UL ) {
           FD_TEST( slot->tier == FD_SLOW_QOS_TIER_HANDSHAKE );
         } else {
           FD_TEST( slot->tier == FD_SLOW_QOS_TIER_INITIAL );
@@ -601,8 +508,8 @@ fuzz_qos( uchar const * data,
     }
     }
 
-    FD_TEST( fd_slow_qos_hs_cnt( qos )   <= hs_cap );
-    FD_TEST( fd_slow_qos_init_cnt( qos ) <= init_cap );
+    FD_TEST( fd_slow_qos_cnt( qos, FD_SLOW_QOS_TIER_HANDSHAKE ) <= hs_cap );
+    FD_TEST( fd_slow_qos_cnt( qos, FD_SLOW_QOS_TIER_INITIAL )   <= init_cap );
     FD_FUZZ_MUST_BE_COVERED;
   }
 

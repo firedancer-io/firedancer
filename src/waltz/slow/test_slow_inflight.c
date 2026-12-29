@@ -1,4 +1,5 @@
 #include "fd_slow_inflight.h"
+#include "test_slow_enc.h"
 #include "../../util/fd_util.h"
 #include "../../util/tmpl/fd_unit_test.c"
 
@@ -18,11 +19,17 @@ make_pool( void ) {
   return pool;
 }
 
+static long
+oldest_sent_ts( fd_slow_inflight_list_t const * list,
+                fd_slow_inflight_page_t const * pool ) {
+  fd_slow_inflight_t const * head = fd_slow_inflight_peek_head( list, pool );
+  return head ? head->sent_ts : -1L;
+}
+
 struct cb_log {
   ulong cnt;
   ulong sum_bytes;
   ulong pns[ 512 ];
-  ulong tags[ 512 ];
 };
 
 static void
@@ -30,7 +37,6 @@ record_ele( struct cb_log *            log,
             fd_slow_inflight_t const * ele ) {
   FD_TEST( log->cnt < 512UL );
   log->pns [ log->cnt ] = ele->pktnum;
-  log->tags[ log->cnt ] = ele->app.tag;
   log->sum_bytes += ele->pkt_bytes;
   log->cnt++;
 }
@@ -44,7 +50,7 @@ ack_ranges( fd_slow_inflight_list_t *    list,
             fd_slow_inflight_ack_res_t * res ) {
   fd_slow_inflight_ack_res_init( res );
   fd_slow_inflight_ack_cursor_t cursor[1];
-  fd_slow_inflight_ack_cursor_init( cursor, list );
+  fd_slow_inflight_ack_cursor_seek( cursor, pool, list->tail );
   for( uint i=0U; i<range_cnt; i++ ) {
     while( fd_slow_inflight_ack_range_pop( cursor, list, pool, page_cnt, ranges[ i ].lo, ranges[ i ].hi, res, NULL ) ) {}
   }
@@ -58,16 +64,14 @@ FD_UNIT_TEST( insert_monotonic_and_page_cap ) {
   uint const max_pages = 3U;
 
   FD_TEST( fd_slow_inflight_verify( list, pool, page_cnt )==0 );
-  FD_TEST( fd_slow_inflight_next_sent_ts( list, pool )==-1L );
+  FD_TEST( oldest_sent_ts( list, pool )==-1L );
 
   for( ulong i=0UL; i<3UL * FD_SLOW_INFLIGHT_PAGE_ELE_CNT; i++ ) {
     fd_slow_inflight_t * ele = fd_slow_inflight_insert(
         list, pool, &page_cnt, max_pages,
         i, 1000L + (long)i * 10L, 1200U,
-        FD_SLOW_INFLIGHT_TYPE_STREAM,
-        FD_SLOW_INFLIGHT_FLAG_IN_FLIGHT | FD_SLOW_INFLIGHT_FLAG_ACK_ELICITING );
+        FD_SLOW_INFLIGHT_TYPE_STREAM );
     FD_TEST( ele!=NULL );
-    ele->stream.stream_id = i * 4UL;
   }
   FD_TEST( page_cnt==3U );
   FD_TEST( fd_slow_inflight_pool_free( pool )==TEST_POOL_MAX - 3UL );
@@ -76,16 +80,15 @@ FD_UNIT_TEST( insert_monotonic_and_page_cap ) {
   /* Per-connection page quota blocks insert even while pool has free pages. */
   FD_TEST( fd_slow_inflight_insert(
       list, pool, &page_cnt, max_pages,
-      72UL, 2000L, 1200U, FD_SLOW_INFLIGHT_TYPE_PING,
-      FD_SLOW_INFLIGHT_FLAG_IN_FLIGHT )==NULL );
+      3UL * FD_SLOW_INFLIGHT_PAGE_ELE_CNT, 2000L, 1200U, FD_SLOW_INFLIGHT_TYPE_PING )==NULL );
   FD_TEST( page_cnt==3U );
 
-  /* Freeing the first page advances list head and next_sent_ts. */
+  /* Freeing the first page advances the list head and oldest send time. */
   fd_slow_inflight_remove( list, pool, &page_cnt, 0UL, FD_SLOW_INFLIGHT_PAGE_ELE_CNT );
   FD_TEST( page_cnt==2U );
   FD_TEST( fd_slow_inflight_pool_free( pool )==TEST_POOL_MAX - 2UL );
   FD_TEST( fd_slow_inflight_verify( list, pool, page_cnt )==0 );
-  FD_TEST( fd_slow_inflight_next_sent_ts( list, pool )==1000L + (long)FD_SLOW_INFLIGHT_PAGE_ELE_CNT * 10L );
+  FD_TEST( oldest_sent_ts( list, pool )==1000L + (long)FD_SLOW_INFLIGHT_PAGE_ELE_CNT * 10L );
 
   /* Cleared tail slots are never backfilled, so next insert allocates a page. */
   ulong tail_first_pn = 2UL * FD_SLOW_INFLIGHT_PAGE_ELE_CNT;
@@ -94,8 +97,7 @@ FD_UNIT_TEST( insert_monotonic_and_page_cap ) {
   FD_TEST( fd_slow_inflight_verify( list, pool, page_cnt )==0 );
   fd_slow_inflight_t * next_ele = fd_slow_inflight_insert(
       list, pool, &page_cnt, max_pages,
-      100UL, 5000L, 100U, FD_SLOW_INFLIGHT_TYPE_PING,
-      FD_SLOW_INFLIGHT_FLAG_IN_FLIGHT );
+      100UL, 5000L, 100U, FD_SLOW_INFLIGHT_TYPE_PING );
   FD_TEST( next_ele!=NULL );
   FD_TEST( page_cnt==3U );
   FD_TEST( fd_slow_inflight_verify( list, pool, page_cnt )==0 );
@@ -114,23 +116,28 @@ FD_UNIT_TEST( giant_pktnum_skip_and_high_pn ) {
   fd_slow_inflight_list_new( list );
   uint page_cnt = 0U;
 
-  /* A jump wider than UINT_MAX must start a new page rather than truncate. */
+  /* A jump wider than 32 bits stays exact. */
   FD_TEST( fd_slow_inflight_insert( list, pool, &page_cnt, 8U, 0UL, 100L, 1200U,
-                                    FD_SLOW_INFLIGHT_TYPE_PING, FD_SLOW_INFLIGHT_FLAG_IN_FLIGHT )!=NULL );
+                                    FD_SLOW_INFLIGHT_TYPE_PING )!=NULL );
   FD_TEST( page_cnt==1U );
 
   ulong high_pn = (1UL << 33) + 7UL;
   FD_TEST( fd_slow_inflight_insert( list, pool, &page_cnt, 8U, high_pn, 200L, 1200U,
-                                    FD_SLOW_INFLIGHT_TYPE_PING, FD_SLOW_INFLIGHT_FLAG_IN_FLIGHT )!=NULL );
-  FD_TEST( page_cnt==2U );
+                                    FD_SLOW_INFLIGHT_TYPE_PING )!=NULL );
+  FD_TEST( page_cnt==1U );
 
   /* Accept maximum 62-bit packet number and reject anything larger. */
-  FD_TEST( fd_slow_inflight_insert( list, pool, &page_cnt, 8U, FD_SLOW_INFLIGHT_PKTNUM_MAX, 300L, 1200U,
-                                    FD_SLOW_INFLIGHT_TYPE_PING, FD_SLOW_INFLIGHT_FLAG_IN_FLIGHT )!=NULL );
-  FD_TEST( page_cnt==3U );
-  FD_TEST( fd_slow_inflight_insert( list, pool, &page_cnt, 8U, FD_SLOW_INFLIGHT_PKTNUM_MAX + 1UL, 400L, 1200U,
-                                    FD_SLOW_INFLIGHT_TYPE_PING, FD_SLOW_INFLIGHT_FLAG_IN_FLIGHT )==NULL );
+  FD_TEST( fd_slow_inflight_insert( list, pool, &page_cnt, 8U, FD_SLOW_PN_MAX, 300L, 1200U,
+                                    FD_SLOW_INFLIGHT_TYPE_PING )!=NULL );
+  FD_TEST( fd_slow_inflight_insert( list, pool, &page_cnt, 8U, FD_SLOW_PN_MAX + 1UL, 400L, 1200U,
+                                    FD_SLOW_INFLIGHT_TYPE_PING )==NULL );
   FD_TEST( fd_slow_inflight_verify( list, pool, page_cnt )==0 );
+
+  fd_slow_ack_range_t const high = { high_pn, high_pn };
+  fd_slow_inflight_ack_res_t res[1];
+  ack_ranges( list, pool, &page_cnt, &high, 1U, res );
+  FD_TEST( res->acked_cnt==1UL );
+  FD_TEST( res->largest_acked_pn==high_pn );
 
   fd_slow_inflight_remove_all( list, pool, &page_cnt );
   FD_TEST( fd_slow_inflight_pool_free( pool )==TEST_POOL_MAX );
@@ -142,31 +149,27 @@ FD_UNIT_TEST( backward_ack_ranges_single_pass ) {
   fd_slow_inflight_list_new( list );
   uint page_cnt = 0U;
 
-  /* Insert 100 packets across five pages, with a secondary frame on PN 50. */
+  /* Insert 100 packets across four pages, with a secondary frame on PN 50. */
   for( ulong pn=0UL; pn<100UL; pn++ ) {
     fd_slow_inflight_t * e = fd_slow_inflight_insert(
         list, pool, &page_cnt, 16U,
         pn, 10000L + (long)pn * 100L, (ushort)(1000UL + pn),
-        FD_SLOW_INFLIGHT_TYPE_APP,
-        FD_SLOW_INFLIGHT_FLAG_IN_FLIGHT | FD_SLOW_INFLIGHT_FLAG_ACK_ELICITING );
+        FD_SLOW_INFLIGHT_TYPE_DGRAM );
     FD_TEST( e!=NULL );
-    e->app.tag = 0xAA0000UL + pn;
     if( pn==50UL ) {
       fd_slow_inflight_t * e2 = fd_slow_inflight_insert(
           list, pool, &page_cnt, 16U,
           pn, 10000L + (long)pn * 100L, 0U,
-          FD_SLOW_INFLIGHT_TYPE_PING,
-          FD_SLOW_INFLIGHT_FLAG_ACK_ELICITING );
+          FD_SLOW_INFLIGHT_TYPE_PING );
       FD_TEST( e2!=NULL );
-      e2->app.tag = 0xBB0050UL;
     }
   }
-  FD_TEST( page_cnt==5U );
+  FD_TEST( page_cnt==4U );
   FD_TEST( fd_slow_inflight_verify( list, pool, page_cnt )==0 );
 
   fd_slow_ack_range_t ranges[] = {
     { 95UL, 99UL },
-    { 70UL, 90UL },
+    { 59UL, 90UL },
     { 50UL, 50UL },
     { 20UL, 48UL },
     {  0UL,  5UL }
@@ -176,7 +179,7 @@ FD_UNIT_TEST( backward_ack_ranges_single_pass ) {
   fd_slow_inflight_ack_res_t res[1];
   fd_slow_inflight_ack_res_init( res );
   fd_slow_inflight_ack_cursor_t cur[1];
-  fd_slow_inflight_ack_cursor_init( cur, list );
+  fd_slow_inflight_ack_cursor_seek( cur, pool, list->tail );
   for( uint r=0U; r<5U; r++ ) {
     fd_slow_inflight_t ele;
     while( fd_slow_inflight_ack_range_pop( cur, list, pool, &page_cnt,
@@ -185,13 +188,13 @@ FD_UNIT_TEST( backward_ack_ranges_single_pass ) {
     }
   }
 
-  FD_TEST( res->acked_cnt==63UL );
-  FD_TEST( res->ack_eliciting_cnt==63UL );
-  FD_TEST( log->cnt==63UL );
+  FD_TEST( res->acked_cnt==74UL );
+  FD_TEST( res->ack_eliciting_cnt==74UL );
+  FD_TEST( log->cnt==74UL );
   FD_TEST( res->largest_acked_pn==99UL );
   FD_TEST( res->largest_acked_sent_ts==10000L + 99L * 100L );
   FD_TEST( res->acked_bytes==log->sum_bytes );
-  /* Two fully acknowledged pages must be released back to the pool. */
+  /* One fully acknowledged page must be released back to the pool. */
   FD_TEST( page_cnt==3U );
   FD_TEST( fd_slow_inflight_pool_free( pool )==TEST_POOL_MAX - 3UL );
   FD_TEST( fd_slow_inflight_verify( list, pool, page_cnt )==0 );
@@ -204,7 +207,7 @@ FD_UNIT_TEST( backward_ack_ranges_single_pass ) {
 
   fd_slow_ack_range_t all_range = { 0UL, 99UL };
   ack_ranges( list, pool, &page_cnt, &all_range, 1U, res );
-  FD_TEST( res->acked_cnt==38UL );
+  FD_TEST( res->acked_cnt==27UL );
   FD_TEST( page_cnt==0U );
   FD_TEST( fd_slow_inflight_pool_free( pool )==TEST_POOL_MAX );
   FD_TEST( fd_slow_inflight_verify( list, pool, page_cnt )==0 );
@@ -221,10 +224,8 @@ FD_UNIT_TEST( loss_detection_packet_and_time_threshold ) {
     fd_slow_inflight_t * e = fd_slow_inflight_insert(
         list, pool, &page_cnt, 8U,
         pn, 10000000L + (long)pn * 1000000L, 1200U,
-        FD_SLOW_INFLIGHT_TYPE_STREAM,
-        FD_SLOW_INFLIGHT_FLAG_IN_FLIGHT | FD_SLOW_INFLIGHT_FLAG_ACK_ELICITING );
+        FD_SLOW_INFLIGHT_TYPE_STREAM );
     FD_TEST( e!=NULL );
-    e->app.tag = pn;
   }
 
   /* Acknowledging PN 5 triggers packet-threshold loss on PNs 0 through 2. */
@@ -244,10 +245,9 @@ FD_UNIT_TEST( loss_detection_packet_and_time_threshold ) {
 
   FD_TEST( lres->lost_cnt==3UL );
   FD_TEST( lres->lost_bytes==3UL * 1200UL );
-  FD_TEST( lres->largest_lost_pn==2UL );
-  FD_TEST( lres->earliest_lost_sent_ts==10000000L );
+  FD_TEST( lost_ele.pktnum==2UL );
   FD_TEST( lres->largest_lost_sent_ts==12000000L );
-  FD_TEST( lres->next_loss_ts==23000000L );
+  FD_TEST( fd_slow_inflight_next_loss_ts( list, pool, 5UL, loss_delay )==23000000L );
   FD_TEST( llog->cnt==3UL );
   FD_TEST( llog->pns[ 0 ]==0UL );
   FD_TEST( llog->pns[ 1 ]==1UL );
@@ -261,8 +261,8 @@ FD_UNIT_TEST( loss_detection_packet_and_time_threshold ) {
     record_ele( llog, &lost_ele );
   }
   FD_TEST( lres->lost_cnt==1UL );
-  FD_TEST( lres->largest_lost_pn==3UL );
-  FD_TEST( lres->next_loss_ts==24000000L );
+  FD_TEST( lost_ele.pktnum==3UL );
+  FD_TEST( fd_slow_inflight_next_loss_ts( list, pool, 5UL, loss_delay )==24000000L );
 
   /* At 100 ms, PN 4 is lost while packets above largest_acked stay live. */
   llog->cnt = 0UL;
@@ -271,9 +271,9 @@ FD_UNIT_TEST( loss_detection_packet_and_time_threshold ) {
     record_ele( llog, &lost_ele );
   }
   FD_TEST( lres->lost_cnt==1UL );
-  FD_TEST( lres->largest_lost_pn==4UL );
-  FD_TEST( lres->next_loss_ts==LONG_MAX );
-  FD_TEST( fd_slow_inflight_next_sent_ts( list, pool )==16000000L );
+  FD_TEST( lost_ele.pktnum==4UL );
+  FD_TEST( fd_slow_inflight_next_loss_ts( list, pool, 5UL, loss_delay )==LONG_MAX );
+  FD_TEST( oldest_sent_ts( list, pool )==16000000L );
   FD_TEST( fd_slow_inflight_verify( list, pool, page_cnt )==0 );
 
   fd_slow_inflight_remove_all( list, pool, &page_cnt );
@@ -319,8 +319,7 @@ FD_UNIT_TEST( randomized_oracle ) {
         ushort sz = (ushort)(100U + (fd_rng_uint( rng ) % 1300U));
         fd_slow_inflight_t * e = fd_slow_inflight_insert(
             list, pool, &page_cnt, max_pages,
-            pn, now, sz, FD_SLOW_INFLIGHT_TYPE_STREAM,
-            FD_SLOW_INFLIGHT_FLAG_IN_FLIGHT | FD_SLOW_INFLIGHT_FLAG_ACK_ELICITING );
+            pn, now, sz, FD_SLOW_INFLIGHT_TYPE_STREAM );
         if( e ) {
           ref[ ref_cnt++ ] = (struct oracle_ele){
             .pktnum = pn, .sent_ts = now, .pkt_bytes = sz, .live = 1
@@ -395,11 +394,12 @@ FD_UNIT_TEST( randomized_oracle ) {
 
       fd_slow_inflight_loss_res_t lres[1];
       fd_slow_inflight_loss_res_init( lres );
-      while( fd_slow_inflight_loss_pop( list, pool, &page_cnt, largest_acked, now, loss_delay, lres, NULL ) ) {}
+      fd_slow_inflight_t lost_ele = { .pktnum = ULONG_MAX };
+      while( fd_slow_inflight_loss_pop( list, pool, &page_cnt, largest_acked, now, loss_delay, lres, &lost_ele ) ) {}
       FD_TEST( lres->lost_cnt==exp_lost );
       FD_TEST( lres->lost_bytes==exp_bytes );
-      FD_TEST( lres->largest_lost_pn==exp_hi_pn );
-      FD_TEST( lres->next_loss_ts==exp_next_ts );
+      FD_TEST( lost_ele.pktnum==exp_hi_pn );
+      FD_TEST( fd_slow_inflight_next_loss_ts( list, pool, largest_acked, loss_delay )==exp_next_ts );
     }
 
     FD_TEST( fd_slow_inflight_verify( list, pool, page_cnt )==0 );
@@ -410,7 +410,7 @@ FD_UNIT_TEST( randomized_oracle ) {
         break;
       }
     }
-    FD_TEST( fd_slow_inflight_next_sent_ts( list, pool )==exp_oldest );
+    FD_TEST( oldest_sent_ts( list, pool )==exp_oldest );
   }
 
   fd_slow_inflight_remove_all( list, pool, &page_cnt );
@@ -430,21 +430,20 @@ FD_UNIT_TEST( ack_range_fast_exit_and_loss_gate ) {
   for( ulong pn=100UL; pn<150UL; pn++ ) {
     FD_TEST( fd_slow_inflight_insert(
         list, pool, &page_cnt, 16U, pn, (long)(1000L + (long)(pn - 100UL) * 100L), 1200U,
-        FD_SLOW_INFLIGHT_TYPE_STREAM,
-        FD_SLOW_INFLIGHT_FLAG_IN_FLIGHT | FD_SLOW_INFLIGHT_FLAG_ACK_ELICITING ) != NULL );
+        FD_SLOW_INFLIGHT_TYPE_STREAM ) != NULL );
   }
-  FD_TEST( page_cnt == 3U );
+  FD_TEST( page_cnt == 2U );
 
   /* A stale range below the head page exits without walking the list. */
   fd_slow_inflight_ack_cursor_t cur[1];
-  fd_slow_inflight_ack_cursor_init( cur, list );
+  fd_slow_inflight_ack_cursor_seek( cur, pool, list->tail );
   uint tail_before = cur->page_idx;
   fd_slow_inflight_ack_res_t res[1];
   fd_slow_inflight_ack_res_init( res );
   FD_TEST( fd_slow_inflight_ack_range_pop( cur, list, pool, &page_cnt, 0UL, 99UL, res, NULL ) == 0 );
   FD_TEST( cur->page_idx == tail_before );
   FD_TEST( res->acked_cnt == 0UL );
-  FD_TEST( page_cnt == 3U );
+  FD_TEST( page_cnt == 2U );
 
   /* Time loss applies only when the head packet is older than largest_acked. */
   FD_TEST( fd_slow_inflight_next_loss_ts( list, pool, FD_SLOW_PN_NONE, 500L ) == LONG_MAX );
@@ -462,17 +461,16 @@ FD_UNIT_TEST( persistent_congestion_contiguous_run ) {
   fd_slow_inflight_list_t   list[1];
   fd_slow_inflight_list_new( list );
   uint  page_cnt = 0U;
-  uchar ae_flags = FD_SLOW_INFLIGHT_FLAG_IN_FLIGHT | FD_SLOW_INFLIGHT_FLAG_ACK_ELICITING;
 
   /* An acknowledged packet in the middle breaks the contiguous lost run. */
   FD_TEST( fd_slow_inflight_insert( list, pool, &page_cnt, 8U, 0UL, 1000000000L, 1200U,
-                                    FD_SLOW_INFLIGHT_TYPE_STREAM, ae_flags ) != NULL );
+                                    FD_SLOW_INFLIGHT_TYPE_STREAM ) != NULL );
   FD_TEST( fd_slow_inflight_insert( list, pool, &page_cnt, 8U, 1UL, 2000000000L, 1200U,
-                                    FD_SLOW_INFLIGHT_TYPE_STREAM, ae_flags ) != NULL );
+                                    FD_SLOW_INFLIGHT_TYPE_STREAM ) != NULL );
   FD_TEST( fd_slow_inflight_insert( list, pool, &page_cnt, 8U, 2UL, 5000000000L, 1200U,
-                                    FD_SLOW_INFLIGHT_TYPE_STREAM, ae_flags ) != NULL );
+                                    FD_SLOW_INFLIGHT_TYPE_STREAM ) != NULL );
   FD_TEST( fd_slow_inflight_insert( list, pool, &page_cnt, 8U, 5UL, 6000000000L, 1200U,
-                                    FD_SLOW_INFLIGHT_TYPE_STREAM, ae_flags ) != NULL );
+                                    FD_SLOW_INFLIGHT_TYPE_STREAM ) != NULL );
 
   fd_slow_ack_range_t acks[ 2 ] = { { 5UL, 5UL }, { 1UL, 1UL } };
   fd_slow_inflight_ack_res_t ares[1];
@@ -483,35 +481,32 @@ FD_UNIT_TEST( persistent_congestion_contiguous_run ) {
   fd_slow_inflight_loss_res_init( lres );
   while( fd_slow_inflight_loss_pop( list, pool, &page_cnt, 5UL, 7000000000L, 100000000L, lres, NULL ) ) {}
   FD_TEST( lres->lost_cnt == 2UL );
-  FD_TEST( lres->earliest_lost_sent_ts == 1000000000L );
   FD_TEST( lres->largest_lost_sent_ts  == 5000000000L );
-  FD_TEST( lres->pc_earliest_ts == LONG_MAX );
-  FD_TEST( lres->pc_latest_ts   == LONG_MIN );
+  FD_TEST( lres->pc_earliest_ts == lres->pc_latest_ts );
 
   /* Multiple frames in one lost packet do not form a multi-packet run. */
   FD_TEST( fd_slow_inflight_insert( list, pool, &page_cnt, 8U, 10UL, 10000000000L, 1200U,
-                                    FD_SLOW_INFLIGHT_TYPE_STREAM, ae_flags ) != NULL );
+                                    FD_SLOW_INFLIGHT_TYPE_STREAM ) != NULL );
   FD_TEST( fd_slow_inflight_insert( list, pool, &page_cnt, 8U, 10UL, 10000000000L, 0U,
-                                    FD_SLOW_INFLIGHT_TYPE_PING,   FD_SLOW_INFLIGHT_FLAG_ACK_ELICITING ) != NULL );
+                                    FD_SLOW_INFLIGHT_TYPE_PING ) != NULL );
   fd_slow_inflight_loss_res_init( lres );
   while( fd_slow_inflight_loss_pop( list, pool, &page_cnt, 15UL, 12000000000L, 100000000L, lres, NULL ) ) {}
   FD_TEST( lres->lost_cnt == 2UL );
-  FD_TEST( lres->pc_earliest_ts == LONG_MAX );
-  FD_TEST( lres->pc_latest_ts   == LONG_MIN );
+  FD_TEST( lres->pc_earliest_ts == lres->pc_latest_ts );
 
   /* Between two contiguous lost runs, the wider time span is recorded. */
   FD_TEST( fd_slow_inflight_insert( list, pool, &page_cnt, 8U, 20UL, 20000000000L, 1200U,
-                                    FD_SLOW_INFLIGHT_TYPE_STREAM, ae_flags ) != NULL );
+                                    FD_SLOW_INFLIGHT_TYPE_STREAM ) != NULL );
   FD_TEST( fd_slow_inflight_insert( list, pool, &page_cnt, 8U, 21UL, 20500000000L, 1200U,
-                                    FD_SLOW_INFLIGHT_TYPE_STREAM, ae_flags ) != NULL );
+                                    FD_SLOW_INFLIGHT_TYPE_STREAM ) != NULL );
   FD_TEST( fd_slow_inflight_insert( list, pool, &page_cnt, 8U, 23UL, 21000000000L, 1200U,
-                                    FD_SLOW_INFLIGHT_TYPE_STREAM, ae_flags ) != NULL );
+                                    FD_SLOW_INFLIGHT_TYPE_STREAM ) != NULL );
   FD_TEST( fd_slow_inflight_insert( list, pool, &page_cnt, 8U, 24UL, 22000000000L, 1200U,
-                                    FD_SLOW_INFLIGHT_TYPE_STREAM, ae_flags ) != NULL );
+                                    FD_SLOW_INFLIGHT_TYPE_STREAM ) != NULL );
   FD_TEST( fd_slow_inflight_insert( list, pool, &page_cnt, 8U, 24UL, 22000000000L, 0U,
-                                    FD_SLOW_INFLIGHT_TYPE_PING,   FD_SLOW_INFLIGHT_FLAG_ACK_ELICITING ) != NULL );
+                                    FD_SLOW_INFLIGHT_TYPE_PING ) != NULL );
   FD_TEST( fd_slow_inflight_insert( list, pool, &page_cnt, 8U, 25UL, 24000000000L, 1200U,
-                                    FD_SLOW_INFLIGHT_TYPE_STREAM, ae_flags ) != NULL );
+                                    FD_SLOW_INFLIGHT_TYPE_STREAM ) != NULL );
 
   fd_slow_inflight_loss_res_init( lres );
   while( fd_slow_inflight_loss_pop( list, pool, &page_cnt, 30UL, 25000000000L, 100000000L, lres, NULL ) ) {}

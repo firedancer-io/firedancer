@@ -116,7 +116,7 @@ FD_UNIT_TEST( conf_initial_min_sz_and_retry_hardening ) {
 
   /* Tampered Retry token is rejected */
   slow_test_pkt_t tampered = retried_init;
-  fd_slow_initial_pkt_t parsed;
+  fd_slow_long_pkt_t parsed;
   FD_TEST( fd_slow_parse_initial( &parsed, tampered.buf, tampered.sz ) );
   FD_TEST( parsed.token_len == FD_SLOW_RETRY_TOKEN_SZ );
   tampered.buf[ parsed.token_off + 10U ] ^= 0x01U;
@@ -149,7 +149,7 @@ FD_UNIT_TEST( conf_initial_min_sz_and_retry_hardening ) {
   FD_TEST( srv.ep.metrics.hs_active_cnt == 0UL );
   slow_test_tx_q_init( &srv.tx_q );
 
-  /* Expired Retry token triggers INVALID_TOKEN */
+  /* Expired Retry token is dropped silently */
   fd_slow_conn_t * cc2 = slow_test_ep_connect( &cli.ep, sip, 8000U, cip, 50002U, NULL, now );
   FD_TEST( cc2 );
   FD_TEST( slow_test_tx_q_pop( &cli.tx_q, &init1 ) );
@@ -166,7 +166,7 @@ FD_UNIT_TEST( conf_initial_min_sz_and_retry_hardening ) {
   slow_test_ep_service( &srv.ep, now );
   FD_TEST( srv.ep.metrics.conn_err_retry_expired_cnt == 1UL );
   FD_TEST( srv.ep.metrics.hs_active_cnt == 0UL );
-  FD_TEST( slow_test_tx_q_pop( &srv.tx_q, &retry_pkt ) );
+  FD_TEST( !slow_test_tx_q_pop( &srv.tx_q, &retry_pkt ) );
 
   slow_test_owned_ep_destroy( &cli );
   slow_test_owned_ep_destroy( &srv );
@@ -284,9 +284,8 @@ FD_UNIT_TEST( conf_frameless_reserved_bits_and_optimistic_ack ) {
 
     uchar sec1[ 32 ];
     fd_slow_secret_update( sec1, cc->tx_secret );
-    fd_slow_key_t k1;
-    fd_slow_key_init( &k1, sec1 );
-    fd_slow_key_update_pkt( &k1, sec1, cc->tx_key.hp );
+    fd_slow_key_t k1 = cc->tx_key;
+    fd_slow_key_update( &k1, sec1 );
 
     uchar ping[ 1 ] = { FD_SLOW_FRAME_PING };
     uchar buf[ 128 ];
@@ -298,7 +297,7 @@ FD_UNIT_TEST( conf_frameless_reserved_bits_and_optimistic_ack ) {
     FD_TEST( sc->key_phase == 0U );
 
     fd_slow_key_fini( &k1 );
-    fd_slow_key_zero( sec1, sizeof(sec1) );
+    fd_memzero_explicit( sec1, sizeof(sec1) );
     slow_test_owned_ep_destroy( &cli );
     slow_test_owned_ep_destroy( &srv );
   }
@@ -351,12 +350,10 @@ FD_UNIT_TEST( conf_consecutive_peer_key_update_and_forged_phase ) {
   uchar sec2[ 32 ];
   fd_slow_secret_update( sec1, cc->tx_secret );
   fd_slow_secret_update( sec2, sec1 );
-  fd_slow_key_t k1;
-  fd_slow_key_t k2;
-  fd_slow_key_init( &k1, sec1 );
-  fd_slow_key_update_pkt( &k1, sec1, cc->tx_key.hp );
-  fd_slow_key_init( &k2, sec2 );
-  fd_slow_key_update_pkt( &k2, sec2, cc->tx_key.hp );
+  fd_slow_key_t k1 = cc->tx_key;
+  fd_slow_key_t k2 = cc->tx_key;
+  fd_slow_key_update( &k1, sec1 );
+  fd_slow_key_update( &k2, sec2 );
 
   uchar ping[ 1 ] = { FD_SLOW_FRAME_PING };
   uchar buf1[ 128 ];
@@ -378,8 +375,8 @@ FD_UNIT_TEST( conf_consecutive_peer_key_update_and_forged_phase ) {
 
   fd_slow_key_fini( &k1 );
   fd_slow_key_fini( &k2 );
-  fd_slow_key_zero( sec1, sizeof(sec1) );
-  fd_slow_key_zero( sec2, sizeof(sec2) );
+  fd_memzero_explicit( sec1, sizeof(sec1) );
+  fd_memzero_explicit( sec2, sizeof(sec2) );
   slow_test_owned_ep_destroy( &cli );
   slow_test_owned_ep_destroy( &srv );
 }
@@ -402,7 +399,7 @@ FD_UNIT_TEST( conf_crypto_overflow_illegal_frames_idle_and_aead_intg ) {
     slow_test_ep_service( &srv.ep, now );
 
     fd_slow_hs_t * shs = &srv.ep.hs_pool[ 0 ];
-    FD_TEST( shs->active );
+    FD_TEST( shs->conn_idx == srv.ep.rec.last_conn->conn_idx );
     uchar dummy[ 8 ] = {1,2,3,4,5,6,7,8};
     FD_TEST( fd_slow_tls_hs_rx( &shs->tls, FD_SLOW_ENC_INITIAL, FD_SLOW_CRYPTO_RX_MAX, dummy, 8UL ) == -1 );
     FD_TEST( shs->tls.err_code == FD_SLOW_ERR_CRYPTO_BUFFER_EXCEEDED );
@@ -467,8 +464,9 @@ FD_UNIT_TEST( conf_crypto_overflow_illegal_frames_idle_and_aead_intg ) {
 
   /* Inbound stream ID and flow-control limits */
   {
-    fd_slow_conn_t c;
-    fd_slow_conn_init( &c, 0U, 1UL, cip, 1000U, sip, 8000U, 1, 6000UL, 4096UL, 8UL, 0UL, 30000000000L, now );
+    fd_slow_conn_t c = {0};
+    fd_slow_conn_init( &c, 1UL, cip, 1000U, sip, 8000U,
+                       &(fd_slow_conn_cfg_t){ 1, 6000UL, 4096UL, 8UL, 0UL, 30000000000L, 3000000000L }, now );
     FD_TEST( fd_slow_conn_rx_stream_check( &c, (7UL << 2) | 2UL, 0UL, 4096UL ) == FD_SLOW_ERR_NO_ERROR );
     FD_TEST( fd_slow_conn_rx_stream_check( &c, (8UL << 2) | 2UL, 0UL,    1UL ) == FD_SLOW_ERR_STREAM_LIMIT_ERROR );
     FD_TEST( fd_slow_conn_rx_stream_check( &c, (6UL << 2) | 2UL, 0UL, 4097UL ) == FD_SLOW_ERR_FLOW_CONTROL_ERROR );

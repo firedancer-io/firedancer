@@ -48,24 +48,13 @@ FD_UNIT_TEST( varint_roundtrip_and_bounds ) {
   FD_TEST( fd_slow_varint_dec( nonmin2, 2UL, &v ) == 2UL );
   FD_TEST( v == 0x25UL );
 
-  /* Encoder writes exact byte count and matches padded decoder */
+  /* Encoder writes exact byte count */
   for( ulong i=0UL; i<sizeof(vals)/sizeof(vals[0]); i++ ) {
     uchar exact_buf[ 16 ];
     fd_memset( exact_buf, 0xa5, sizeof(exact_buf) );
     ulong esz = fd_slow_varint_enc( exact_buf, sizeof(exact_buf), vals[ i ] );
     FD_TEST( esz == exp_sz[ i ] );
     for( ulong k=esz; k<sizeof(exact_buf); k++ ) FD_TEST( exact_buf[ k ] == 0xa5U );
-
-    uchar pad_buf[ 16 + FD_SLOW_BUF_PAD ];
-    fd_memset( pad_buf, 0x5a, sizeof(pad_buf) );
-    ulong psz = fd_slow_varint_enc( pad_buf, 16UL, vals[ i ] );
-
-    ulong pv = 0UL;
-    for( ulong t=0UL; t<psz; t++ ) {
-      FD_TEST( fd_slow_varint_dec_padded( pad_buf, t, &pv ) == 0UL );
-    }
-    FD_TEST( fd_slow_varint_dec_padded( pad_buf, psz, &pv ) == psz );
-    FD_TEST( pv == vals[ i ] );
   }
 
   /* Packet number read and write across lengths 1 to 4 */
@@ -78,7 +67,7 @@ FD_UNIT_TEST( varint_roundtrip_and_bounds ) {
     FD_TEST( fd_slow_pn_read( pbuf, pl ) == pn_vals[ pl - 1U ] );
   }
 
-  /* Short Header encode and peek across all valid CID lengths */
+  /* Short Header encode and parse across all valid CID lengths */
   uchar full_cid[ FD_SLOW_CID_SZ_MAX ];
   for( ulong i=0UL; i<FD_SLOW_CID_SZ_MAX; i++ ) full_cid[ i ] = (uchar)(0x30U + i);
   for( ulong cl=0UL; cl<=FD_SLOW_CID_SZ_MAX; cl++ ) {
@@ -86,74 +75,56 @@ FD_UNIT_TEST( varint_roundtrip_and_bounds ) {
     fd_memset( pkt, 0x77, sizeof(pkt) );
     ulong h = fd_slow_enc_1rtt_hdr( pkt, sizeof(pkt), full_cid, cl, 0xabUL, 2U, 0, 1 );
     FD_TEST( h == 1UL + cl + 2UL );
-    fd_slow_hdr_t pk[1];
-    FD_TEST( fd_slow_peek_hdr_dcid( pk, pkt, 21UL + cl, cl ) == pk );
-    FD_TEST( pk->dcid_sz == cl );
-    if( cl ) FD_TEST( fd_memeq( pk->dcid_long, full_cid, cl ) );
+    ulong pn_off = 0UL;
+    FD_TEST( fd_slow_parse_1rtt( pkt, 21UL + cl, cl, &pn_off ) == 21UL + cl );
+    FD_TEST( pn_off == 1UL + cl );
+    if( cl ) FD_TEST( fd_memeq( pkt + 1UL, full_cid, cl ) );
   }
 }
 
-FD_UNIT_TEST( peek_hdr_fixes ) {
-  fd_slow_hdr_t peek[1];
+FD_UNIT_TEST( hdr_validation ) {
+  /* Long Header fixed bit, version, and CID bounds */
+  uchar work[ 1200 ];
+  fd_slow_long_pkt_t ipkt[1];
+  FD_TEST( rfc9001_initial_encrypted_sz == sizeof(work) );
+  fd_memcpy( work, rfc9001_initial_encrypted, sizeof(work) );
+  FD_TEST( fd_slow_parse_initial( ipkt, work, 0UL ) == 0UL );
 
-  FD_TEST( fd_slow_peek_hdr( peek, (uchar const *)"", 0UL ) == NULL );
-
-  /* RFC 9001 Client Initial fixture */
-  FD_TEST( fd_slow_peek_hdr( peek, rfc9001_initial_encrypted, rfc9001_initial_encrypted_sz ) == peek );
-  FD_TEST( peek->h0 == rfc9001_initial_encrypted[ 0 ] );
-  FD_TEST( peek->version == FD_SLOW_QUIC_V1 );
-  FD_TEST( peek->dcid_sz == 8U );
   static uchar const exp_dcid[ 8 ] = { 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08 };
-  FD_TEST( fd_memeq( peek->dcid_long, exp_dcid, 8UL ) );
+  FD_TEST( fd_slow_parse_initial( ipkt, work, sizeof(work) ) == sizeof(work) );
+  FD_TEST( ipkt->dcid.len == 8U );
+  FD_TEST( fd_memeq( ipkt->dcid.buf, exp_dcid, 8UL ) );
 
-  /* Long Header validation: fixed bit, version negotiation, and CID bounds */
-  uchar bad_lh[ 32 ];
-  fd_memcpy( bad_lh, rfc9001_initial_encrypted, 32UL );
-  bad_lh[ 0 ] &= (uchar)~0x40U;
-  FD_TEST( fd_slow_peek_hdr( peek, bad_lh, sizeof(bad_lh) ) == NULL );
+  work[ 0 ] &= (uchar)~0x40U;
+  FD_TEST( fd_slow_parse_initial( ipkt, work, sizeof(work) ) == 0UL );
+  work[ 0 ] |= 0x40U;
+  work[ 1 ] = 0x12;
+  FD_TEST( fd_slow_parse_initial( ipkt, work, sizeof(work) ) == 0UL );
+  work[ 1 ] = 0x00;
+  work[ 5 ] = 21;
+  FD_TEST( fd_slow_parse_initial( ipkt, work, sizeof(work) ) == 0UL );
 
-  uchar vn[ 16 ] = { 0x80, 0,0,0,0, 4, 1,2,3,4, 0 };
-  FD_TEST( fd_slow_peek_hdr( peek, vn, sizeof(vn) ) == peek );
-  FD_TEST( peek->h0 == 0x80U );
-  FD_TEST( peek->version == 0U );
-  FD_TEST( peek->dcid_sz == 4U );
-
-  uchar bad_ver[ 16 ] = { 0xc0, 0x12,0x34,0x56,0x78, 4, 1,2,3,4, 0 };
-  FD_TEST( fd_slow_peek_hdr( peek, bad_ver, sizeof(bad_ver) ) == NULL );
-
-  uchar bad_cid[ 32 ] = { 0xc0, 0,0,0,1, 21 };
-  FD_TEST( fd_slow_peek_hdr( peek, bad_cid, sizeof(bad_cid) ) == NULL );
-
-  /* Short Header length, fixed bit, and variable DCID length */
+  /* Short Header length, fixed bit, and DCID length */
   uchar sh[ 32 ];
   fd_memset( sh, 0, sizeof(sh) );
   sh[ 0 ] = 0x40;
-  fd_memcpy( sh + 1UL, exp_dcid, 8UL );
-  FD_TEST( fd_slow_peek_hdr( peek, sh, 28UL ) == NULL );
-  FD_TEST( fd_slow_peek_hdr( peek, sh, 29UL ) == peek );
-  FD_TEST( peek->h0 == 0x40U );
-  FD_TEST( peek->version == 0U );
-  FD_TEST( peek->dcid_sz == 8U );
-  FD_TEST( fd_memeq( peek->dcid_long, exp_dcid, 8UL ) );
-
+  FD_TEST( fd_slow_parse_1rtt( sh, 28UL, 8UL, NULL ) ==  0UL );
+  FD_TEST( fd_slow_parse_1rtt( sh, 29UL, 8UL, NULL ) == 29UL );
+  FD_TEST( fd_slow_parse_1rtt( sh, 21UL, 0UL, NULL ) == 21UL );
   sh[ 0 ] = 0x00;
-  FD_TEST( fd_slow_peek_hdr( peek, sh, 29UL ) == NULL );
-
-  sh[ 0 ] = 0x41;
-  FD_TEST( fd_slow_peek_hdr_dcid( peek, sh, 21UL, 0UL ) == peek );
-  FD_TEST( peek->dcid_sz == 0U );
+  FD_TEST( fd_slow_parse_1rtt( sh, 29UL, 8UL, NULL ) ==  0UL );
 }
 
 FD_UNIT_TEST( initial_handshake_0rtt_1rtt_roundtrip ) {
   /* RFC 9001 Client Initial encrypted fixture */
-  fd_slow_initial_pkt_t ipkt[1];
+  fd_slow_long_pkt_t ipkt[1];
   ulong parsed = fd_slow_parse_initial( ipkt, rfc9001_initial_encrypted, rfc9001_initial_encrypted_sz );
   FD_TEST( parsed == 1200UL );
-  FD_TEST( ipkt->dcid_len == 8U );
-  FD_TEST( ipkt->scid_len == 0U );
+  FD_TEST( ipkt->dcid.len == 8U );
+  FD_TEST( ipkt->scid.len == 0U );
   FD_TEST( ipkt->token_len == 0U );
   FD_TEST( ipkt->pktnum_off == 18UL );
-  FD_TEST( ipkt->payload_len == 1182UL );
+  FD_TEST( ipkt->total_sz - ipkt->pktnum_off == 1182UL );
 
   /* Initial packet with a 300-byte token */
   uchar dcid[ 12 ] = { 1,2,3,4,5,6,7,8,9,10,11,12 };
@@ -171,37 +142,36 @@ FD_UNIT_TEST( initial_handshake_0rtt_1rtt_roundtrip ) {
   ulong total_sz = (hdr_sz - 2UL) + 48UL;
 
   FD_TEST( fd_slow_parse_initial( ipkt, buf, total_sz ) == total_sz );
-  FD_TEST( ipkt->dcid_len == 12U );
-  FD_TEST( fd_memeq( ipkt->dcid, dcid, 12UL ) );
-  FD_TEST( ipkt->scid_len == 20U );
-  FD_TEST( fd_memeq( ipkt->scid, scid, 20UL ) );
+  FD_TEST( ipkt->dcid.len == 12U );
+  FD_TEST( fd_memeq( ipkt->dcid.buf, dcid, 12UL ) );
+  FD_TEST( ipkt->scid.len == 20U );
+  FD_TEST( fd_memeq( ipkt->scid.buf, scid, 20UL ) );
   FD_TEST( ipkt->token_len == 300U );
   FD_TEST( fd_memeq( buf + ipkt->token_off, tok, 300UL ) );
   FD_TEST( ipkt->pktnum_off == hdr_sz - 2UL );
-  FD_TEST( ipkt->payload_len == 48UL );
+  FD_TEST( ipkt->total_sz - ipkt->pktnum_off == 48UL );
   FD_TEST( ipkt->total_sz == total_sz );
 
   /* Handshake packet with variable-length CIDs */
   hdr_sz = fd_slow_enc_handshake_hdr( buf, sizeof(buf), scid, 17UL, dcid, 5UL, 40UL, 7UL, 1U );
   FD_TEST( hdr_sz > 0UL );
   total_sz = (hdr_sz - 1UL) + 40UL;
-  fd_slow_handshake_pkt_t hpkt[1];
+  fd_slow_long_pkt_t hpkt[1];
   FD_TEST( fd_slow_parse_handshake( hpkt, buf, total_sz ) == total_sz );
-  FD_TEST( hpkt->dcid_len == 17U );
-  FD_TEST( fd_memeq( hpkt->dcid, scid, 17UL ) );
-  FD_TEST( hpkt->scid_len == 5U );
-  FD_TEST( fd_memeq( hpkt->scid, dcid, 5UL ) );
+  FD_TEST( hpkt->dcid.len == 17U );
+  FD_TEST( fd_memeq( hpkt->dcid.buf, scid, 17UL ) );
+  FD_TEST( hpkt->scid.len == 5U );
+  FD_TEST( fd_memeq( hpkt->scid.buf, dcid, 5UL ) );
   FD_TEST( hpkt->pktnum_off == hdr_sz - 1UL );
-  FD_TEST( hpkt->payload_len == 40UL );
+  FD_TEST( hpkt->total_sz - hpkt->pktnum_off == 40UL );
 
   /* 1-RTT Short Header */
   hdr_sz = fd_slow_enc_1rtt_hdr( buf, sizeof(buf), dcid, 8UL, 0x123456UL, 3U, 1, 1 );
   FD_TEST( hdr_sz == 12UL );
   FD_TEST( fd_slow_h0_hdr_form( buf[ 0 ] ) == 0U );
-  FD_TEST( fd_slow_h0_fixed_bit( buf[ 0 ] ) == 1U );
-  FD_TEST( fd_slow_h0_spin( buf[ 0 ] ) == 1U );
+  FD_TEST( (buf[ 0 ] & 0x60U) == 0x60U );
   FD_TEST( fd_slow_h0_key_phase( buf[ 0 ] ) == 1U );
-  FD_TEST( fd_slow_h0_pktnum_len( buf[ 0 ] ) == 2U );
+  FD_TEST( fd_slow_h0_pktnum_len( buf[ 0 ] ) == 3U );
   FD_TEST( fd_slow_h0_reserved_bits_ok( buf[ 0 ] ) );
   buf[ 0 ] |= 0x08U;
   FD_TEST( !fd_slow_h0_reserved_bits_ok( buf[ 0 ] ) );
@@ -224,40 +194,33 @@ FD_UNIT_TEST( retry_rfc9001_appendix_a4 ) {
     0x90, 0x58, 0xfb, 0x3f, 0x0f, 0x24, 0x96, 0xba
   };
 
-  fd_slow_retry_pkt_t rpkt[1];
+  fd_slow_long_pkt_t rpkt[1];
   FD_TEST( fd_slow_parse_retry( rpkt, rfc_retry, sizeof(rfc_retry) ) == sizeof(rfc_retry) );
-  FD_TEST( rpkt->dcid_len == 0U );
-  FD_TEST( rpkt->scid_len == 8U );
+  FD_TEST( rpkt->dcid.len == 0U );
+  FD_TEST( rpkt->scid.len == 8U );
   FD_TEST( rpkt->token_len == 5U );
   FD_TEST( fd_memeq( rfc_retry + rpkt->token_off, "token", 5UL ) );
 
   /* Verify the RFC 9001 Appendix A.4 integrity tag directly */
-  uchar rfc_pseudo[ 1UL + sizeof(odcid) + 20UL ];
-  rfc_pseudo[ 0 ] = (uchar)sizeof(odcid);
-  fd_memcpy( rfc_pseudo + 1UL, odcid, sizeof(odcid) );
-  fd_memcpy( rfc_pseudo + 1UL + sizeof(odcid), rfc_retry, 20UL );
   uchar tag[ FD_SLOW_TAG_SZ ];
-  fd_slow_retry_integrity_tag( tag, rfc_pseudo, sizeof(rfc_pseudo) );
+  fd_slow_retry_integrity_tag( tag, odcid, sizeof(odcid), rfc_retry, 20UL );
   FD_TEST( fd_memeq( tag, rfc_retry + 20UL, FD_SLOW_TAG_SZ ) );
 
   /* Encode a Retry packet (unused low header bits zeroed) and verify its tag */
   uchar out[ 128 ];
   uchar const scid[ 8 ] = { 0xf0, 0x67, 0xa5, 0x50, 0x2a, 0x42, 0x62, 0xb5 };
-  ulong rsz = fd_slow_enc_retry_pkt(
-      out, sizeof(out), odcid, 8UL, NULL, 0UL, scid, 8UL, (uchar const *)"token", 5UL );
+  fd_slow_long_pkt_t ipkt = { .dcid.len = 8U };
+  fd_memcpy( ipkt.dcid.buf, odcid, 8UL );
+  ulong rsz = fd_slow_enc_retry_pkt( out, sizeof(out), &ipkt, scid, 8UL, (uchar const *)"token", 5UL );
   FD_TEST( rsz == 36UL );
   FD_TEST( out[ 0 ] == 0xf0U );
   FD_TEST( fd_memeq( out + 1UL, rfc_retry + 1UL, 19UL ) );
-  uchar enc_pseudo[ 1UL + sizeof(odcid) + 20UL ];
-  enc_pseudo[ 0 ] = (uchar)sizeof(odcid);
-  fd_memcpy( enc_pseudo + 1UL, odcid, sizeof(odcid) );
-  fd_memcpy( enc_pseudo + 1UL + sizeof(odcid), out, 20UL );
-  fd_slow_retry_integrity_tag( tag, enc_pseudo, sizeof(enc_pseudo) );
+  fd_slow_retry_integrity_tag( tag, odcid, sizeof(odcid), out, 20UL );
   FD_TEST( fd_memeq( out + 20UL, tag, FD_SLOW_TAG_SZ ) );
   FD_TEST( fd_slow_parse_retry( rpkt, out, rsz ) == rsz );
 
   /* Zero-length token must be rejected */
-  FD_TEST( fd_slow_enc_retry_pkt( out, sizeof(out), odcid, 8UL, NULL, 0UL, scid, 8UL, (uchar const *)"", 0UL ) == 0UL );
+  FD_TEST( fd_slow_enc_retry_pkt( out, sizeof(out), &ipkt, scid, 8UL, (uchar const *)"", 0UL ) == 0UL );
   uchar empty_tok_retry[ 31 ];
   fd_memcpy( empty_tok_retry, rfc_retry, 15UL );
   fd_memcpy( empty_tok_retry + 15UL, rfc_retry + 20UL, 16UL );
@@ -291,22 +254,22 @@ FD_UNIT_TEST( coalesced_datagram ) {
   fd_slow_coalesce_t it[1];
   fd_slow_coalesce_init( it, dgram, off, 8UL );
 
-  uchar const * p = NULL;
-  ulong psz = 0UL;
+  ulong p     = 0UL;
+  ulong psz   = 0UL;
   uint  ptype = 99U;
 
   FD_TEST( fd_slow_coalesce_next( it, &p, &psz, &ptype ) == 1 );
-  FD_TEST( p == dgram );
+  FD_TEST( p == 0UL );
   FD_TEST( psz == p1_sz );
   FD_TEST( ptype == FD_SLOW_PKT_INITIAL );
 
   FD_TEST( fd_slow_coalesce_next( it, &p, &psz, &ptype ) == 1 );
-  FD_TEST( p == dgram + p1_sz );
+  FD_TEST( p == p1_sz );
   FD_TEST( psz == p2_sz );
   FD_TEST( ptype == FD_SLOW_PKT_HANDSHAKE );
 
   FD_TEST( fd_slow_coalesce_next( it, &p, &psz, &ptype ) == 1 );
-  FD_TEST( p == dgram + p1_sz + p2_sz );
+  FD_TEST( p == p1_sz + p2_sz );
   FD_TEST( psz == p3_sz );
   FD_TEST( ptype == FD_SLOW_PKT_ONE_RTT );
 

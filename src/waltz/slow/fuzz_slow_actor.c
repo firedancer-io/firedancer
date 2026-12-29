@@ -107,12 +107,10 @@ inject_spoofed_initial_flood( actor_ep_t * srv,
 
       uchar init_sec[ FD_SLOW_SECRET_SZ ];
       uchar cli_sec [ FD_SLOW_SECRET_SZ ];
-      uchar ipk     [ FD_SLOW_KEY_SZ    ];
-      uchar iiv     [ FD_SLOW_IV_SZ     ];
-      uchar ihp     [ FD_SLOW_KEY_SZ    ];
+      fd_slow_key_t ikey;
       fd_slow_initial_secret( init_sec, dcid, 8UL );
       fd_slow_initial_client_secret( cli_sec, init_sec );
-      fd_slow_key_derive( ipk, iiv, ihp, cli_sec );
+      fd_slow_key_init( &ikey, cli_sec );
 
       ulong fsz  = 1UL;
       ulong pad  = 1150UL;
@@ -121,7 +119,7 @@ inject_spoofed_initial_flood( actor_ep_t * srv,
       if( hdr_sz && hdr_sz + fsz + pad + FD_SLOW_TAG_SZ <= sizeof(pkt) ) {
         pkt[ hdr_sz ] = 0x01U;
         fd_memset( pkt + hdr_sz + 1UL, 0, pad );
-        ulong enc_sz = fd_slow_pkt_encrypt( pkt, hdr_sz + fsz + pad, pkt, sizeof(pkt), hdr_sz, 0UL, ihp, ipk, iiv );
+        ulong enc_sz = fd_slow_pkt_encrypt_key( pkt, hdr_sz + fsz + pad, pkt, sizeof(pkt), hdr_sz, 0UL, &ikey );
         if( enc_sz ) {
           (void)slow_test_ep_rx_pkt( &srv->ep, sip, sport, srv->ip4, srv->base_port, pkt, enc_sz, now );
         }
@@ -322,7 +320,7 @@ LLVMFuzzerTestOneInput( uchar const * data,
         if( (arg0 & 0x80U) && eps[ ei ].has_last_stream ) {
           ulong off = (ulong)(fuzz_cur_u8( &cur ) & 0x7fU);
           (void)slow_test_ep_send_stream_frame(
-              &eps[ ei ].ep, c, eps[ ei ].last_stream_id, off, payload, sz, fin, NULL, now );
+              &eps[ ei ].ep, c, eps[ ei ].last_stream_id, off, payload, sz, fin, 0, NULL, now );
         } else {
           ulong sid = 0UL;
           if( slow_test_ep_send_uni_stream( &eps[ ei ].ep, c, &sid, payload, sz, fin, NULL, now ) == SLOW_TEST_SEND_OK ) {
@@ -439,7 +437,7 @@ LLVMFuzzerTestOneInput( uchar const * data,
         if( arg0 & 0x80U ) {
           c->tx_key.aead_cnt = (arg0 & 0x40U) ? FD_SLOW_AEAD_CONF_LIMIT : (FD_SLOW_AEAD_CONF_LIMIT - 1UL);
         } else {
-          (void)slow_test_ep_key_update( &eps[ ei ].ep, c, now );
+          (void)slow_test_ep_key_update( &eps[ ei ].ep, c );
         }
       }
       break;
@@ -465,17 +463,9 @@ LLVMFuzzerTestOneInput( uchar const * data,
       break;
 
     case ACT_OP_ROTATE_RETRY: {
-      uchar sec[ FD_SLOW_RETRY_SECRET_SZ ];
-      uchar ivm[ FD_SLOW_RETRY_IV_SZ ];
-      for( ulong k=0UL; k<sizeof(sec); k++ ) sec[ k ] = (uchar)(arg0 ^ (uchar)(k * 17U + op_i));
-      for( ulong k=0UL; k<sizeof(ivm); k++ ) ivm[ k ] = (uchar)(arg0 ^ (uchar)(k * 29U + op_i));
-      fd_slow_retry_rotate_at(
-          eps[ 0 ].ep.retry, sec, ivm,
-          0x1000U + op_i,
-          0x0123456789abcdefUL ^ (ulong)arg0,
-          0xfedcba9876543210UL ^ (ulong)op_i,
-          now );
-      eps[ 0 ].ep.last_retry_rotate_ts = now;
+      fd_slow_retry_secret_t secret;
+      fd_slow_retry_secret_gen( &secret, eps[ 0 ].ep.rng );
+      fd_slow_retry_rotate( eps[ 0 ].ep.retry, &secret, now );
       break;
     }
 
@@ -516,7 +506,7 @@ LLVMFuzzerTestOneInput( uchar const * data,
     int any_left = 0;
     for( uint i=0U; i<ACTOR_NUM_EPS; i++ ) {
       if( eps[ i ].ep.metrics.conn_active_cnt > 0UL ||
-          !fd_wheel_is_empty( &eps[ i ].ep.wheel ) ||
+          fd_wheel_cnt( &eps[ i ].ep.wheel ) > 0UL ||
           fd_slow_qos_has_pending_lh( eps[ i ].ep.qos ) ) {
         any_left = 1;
       }
@@ -532,7 +522,7 @@ LLVMFuzzerTestOneInput( uchar const * data,
     FD_TEST( ep->metrics.conn_active_cnt == 0UL );
     FD_TEST( ep->metrics.hs_active_cnt   == 0UL );
     FD_TEST( ep->conn_free_cnt           == ep->cfg.conn_cnt );
-    FD_TEST( fd_wheel_is_empty( &ep->wheel ) );
+    FD_TEST( fd_wheel_cnt( &ep->wheel ) == 0UL );
     FD_TEST( fd_slow_inflight_pool_free( ep->inflight_pool ) == (ulong)ep->cfg.inflight_page_cnt );
     FD_TEST( fd_slow_ip_guard_active_cnt( ep->ip_guard ) == 0U );
     FD_TEST( fd_slow_ip_guard_verify( ep->ip_guard ) == 0 );

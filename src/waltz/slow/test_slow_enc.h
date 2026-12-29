@@ -8,7 +8,77 @@
 #include "fd_slow_frame.h"
 #include "fd_slow_pkt.h"
 
+/* fd_slow_ack_range_t is the inclusive packet number range [lo,hi] */
+
+struct fd_slow_ack_range {
+  ulong lo;
+  ulong hi;
+};
+
+typedef struct fd_slow_ack_range fd_slow_ack_range_t;
+
 FD_PROTOTYPES_BEGIN
+
+/* enc_len_pn appends the Length and packet number fields of a Long
+   Header at out+off.  Returns the header size, or 0 on error. */
+
+static inline ulong
+enc_len_pn( uchar * out,
+            ulong   out_max,
+            ulong   off,
+            ulong   payload_len,
+            ulong   pktnum,
+            uint    pn_len ) {
+  ulong n = fd_slow_varint_enc( out + off, out_max - off, payload_len );
+  if( !n || (ulong)pn_len > out_max - off - n ) return 0UL;
+  fd_slow_pn_write( out + off + n, pktnum, pn_len );
+  return off + n + (ulong)pn_len;
+}
+
+/* enc_varints encodes a frame made of a one byte type and the cnt varints
+   at v into out.  Returns bytes written, or 0 on error. */
+
+static inline ulong
+enc_varints( uchar *       out,
+             ulong         out_max,
+             uchar         type,
+             ulong const * v,
+             ulong         cnt ) {
+  if( FD_UNLIKELY( !out_max ) ) return 0UL;
+  out[ 0 ] = type;
+  ulong off = 1UL;
+  for( ulong i=0UL; i<cnt; i++ ) {
+    ulong n = fd_slow_varint_enc( out + off, out_max - off, v[ i ] );
+    if( FD_UNLIKELY( !n ) ) return 0UL;
+    off += n;
+  }
+  return off;
+}
+
+/* fd_slow_enc_initial_hdr encodes an unprotected QUIC v1 Initial
+   header into out.  Returns header bytes written, or 0 on error. */
+
+static inline ulong
+fd_slow_enc_initial_hdr( uchar *       out,
+                         ulong         out_max,
+                         uchar const * dcid,
+                         ulong         dcid_len,
+                         uchar const * scid,
+                         ulong         scid_len,
+                         uchar const * token,
+                         ulong         token_len,
+                         ulong         payload_len,
+                         ulong         pktnum,
+                         uint          pn_len ) {
+  if( (pn_len - 1U) > 3U || pktnum > FD_SLOW_PN_MAX || (token_len && !token) ) return 0UL;
+  ulong off = fd_slow_enc_lh_prefix( out, out_max, FD_SLOW_PKT_INITIAL, pn_len, dcid, dcid_len, scid, scid_len );
+  if( !off ) return 0UL;
+  ulong n = fd_slow_varint_enc( out + off, out_max - off, token_len );
+  if( !n || token_len > out_max - off - n ) return 0UL;
+  off += n;
+  if( token_len ) fd_memcpy( out + off, token, token_len );
+  return enc_len_pn( out, out_max, off + token_len, payload_len, pktnum, pn_len );
+}
 
 /* fd_slow_enc_handshake_hdr encodes an unprotected QUIC v1 Handshake
    header into out.  Returns header bytes written, or 0 on error. */
@@ -23,25 +93,9 @@ fd_slow_enc_handshake_hdr( uchar *       out,
                            ulong         payload_len,
                            ulong         pktnum,
                            uint          pn_len ) {
-  if( dcid_len > FD_SLOW_CID_SZ_MAX || scid_len > FD_SLOW_CID_SZ_MAX ) return 0UL;
   if( (pn_len - 1U) > 3U || pktnum > FD_SLOW_PN_MAX ) return 0UL;
-  ulong len_vsz = fd_slow_varint_sz( payload_len );
-  if( !len_vsz || 7UL + dcid_len + scid_len + len_vsz + (ulong)pn_len > out_max ) return 0UL;
-
-  ulong off = 0UL;
-  out[ off ] = (uchar)( 0xc0U | (FD_SLOW_PKT_HANDSHAKE << 4) | (pn_len - 1U) );
-  off += 1UL;
-  FD_STORE( uint, out + off, fd_uint_bswap( FD_SLOW_QUIC_V1 ) );
-  off += 4UL;
-  out[ off++ ] = (uchar)dcid_len;
-  if( dcid_len ) fd_memcpy( out + off, dcid, dcid_len );
-  off += dcid_len;
-  out[ off++ ] = (uchar)scid_len;
-  if( scid_len ) fd_memcpy( out + off, scid, scid_len );
-  off += scid_len;
-  off += fd_slow_varint_enc( out + off, len_vsz, payload_len );
-  fd_slow_pn_write( out + off, pktnum, pn_len );
-  return off + (ulong)pn_len;
+  ulong off = fd_slow_enc_lh_prefix( out, out_max, FD_SLOW_PKT_HANDSHAKE, pn_len, dcid, dcid_len, scid, scid_len );
+  return off ? enc_len_pn( out, out_max, off, payload_len, pktnum, pn_len ) : 0UL;
 }
 
 /* fd_slow_enc_1rtt_hdr encodes an unprotected QUIC v1 Short Header
@@ -137,19 +191,7 @@ fd_slow_enc_reset_stream( uchar * out,
                           ulong   stream_id,
                           ulong   app_err_code,
                           ulong   final_size ) {
-  ulong s_sz = fd_slow_varint_sz( stream_id );
-  ulong e_sz = fd_slow_varint_sz( app_err_code );
-  ulong f_sz = fd_slow_varint_sz( final_size );
-  if( FD_UNLIKELY( !s_sz || !e_sz || !f_sz ) ) return 0UL;
-  ulong need = 1UL + s_sz + e_sz + f_sz;
-  if( FD_UNLIKELY( need > out_max ) ) return 0UL;
-
-  ulong off = 0UL;
-  out[ off++ ] = FD_SLOW_FRAME_RESET_STREAM;
-  off += fd_slow_varint_enc( out + off, out_max - off, stream_id );
-  off += fd_slow_varint_enc( out + off, out_max - off, app_err_code );
-  off += fd_slow_varint_enc( out + off, out_max - off, final_size );
-  return off;
+  return enc_varints( out, out_max, FD_SLOW_FRAME_RESET_STREAM, (ulong[]){ stream_id, app_err_code, final_size }, 3UL );
 }
 
 /* fd_slow_enc_stop_sending encodes a STOP_SENDING frame into out.
@@ -160,17 +202,7 @@ fd_slow_enc_stop_sending( uchar * out,
                           ulong   out_max,
                           ulong   stream_id,
                           ulong   app_err_code ) {
-  ulong s_sz = fd_slow_varint_sz( stream_id );
-  ulong e_sz = fd_slow_varint_sz( app_err_code );
-  if( FD_UNLIKELY( !s_sz || !e_sz ) ) return 0UL;
-  ulong need = 1UL + s_sz + e_sz;
-  if( FD_UNLIKELY( need > out_max ) ) return 0UL;
-
-  ulong off = 0UL;
-  out[ off++ ] = FD_SLOW_FRAME_STOP_SENDING;
-  off += fd_slow_varint_enc( out + off, out_max - off, stream_id );
-  off += fd_slow_varint_enc( out + off, out_max - off, app_err_code );
-  return off;
+  return enc_varints( out, out_max, FD_SLOW_FRAME_STOP_SENDING, (ulong[]){ stream_id, app_err_code }, 2UL );
 }
 
 /* fd_slow_enc_max_data encodes a MAX_DATA frame into out.  Returns
@@ -180,10 +212,7 @@ static inline ulong
 fd_slow_enc_max_data( uchar * out,
                       ulong   out_max,
                       ulong   max_data ) {
-  if( FD_UNLIKELY( out_max < 1UL ) ) return 0UL;
-  out[ 0 ] = FD_SLOW_FRAME_MAX_DATA;
-  ulong n = fd_slow_varint_enc( out + 1UL, out_max - 1UL, max_data );
-  return n ? (1UL + n) : 0UL;
+  return enc_varints( out, out_max, FD_SLOW_FRAME_MAX_DATA, &max_data, 1UL );
 }
 
 /* fd_slow_enc_max_stream_data encodes a MAX_STREAM_DATA frame into out.
@@ -194,17 +223,7 @@ fd_slow_enc_max_stream_data( uchar * out,
                              ulong   out_max,
                              ulong   stream_id,
                              ulong   max_stream_data ) {
-  ulong s_sz = fd_slow_varint_sz( stream_id );
-  ulong m_sz = fd_slow_varint_sz( max_stream_data );
-  if( FD_UNLIKELY( !s_sz || !m_sz ) ) return 0UL;
-  ulong need = 1UL + s_sz + m_sz;
-  if( FD_UNLIKELY( need > out_max ) ) return 0UL;
-
-  ulong off = 0UL;
-  out[ off++ ] = FD_SLOW_FRAME_MAX_STREAM_DATA;
-  off += fd_slow_varint_enc( out + off, out_max - off, stream_id );
-  off += fd_slow_varint_enc( out + off, out_max - off, max_stream_data );
-  return off;
+  return enc_varints( out, out_max, FD_SLOW_FRAME_MAX_STREAM_DATA, (ulong[]){ stream_id, max_stream_data }, 2UL );
 }
 
 /* fd_slow_enc_max_streams encodes a unidirectional or bidirectional
@@ -215,10 +234,8 @@ fd_slow_enc_max_streams( uchar * out,
                          ulong   out_max,
                          int     is_uni,
                          ulong   max_streams ) {
-  if( FD_UNLIKELY( out_max < 1UL || max_streams > (1UL<<60) ) ) return 0UL;
-  out[ 0 ] = is_uni ? FD_SLOW_FRAME_MAX_STREAMS_UNI : FD_SLOW_FRAME_MAX_STREAMS_BIDI;
-  ulong n = fd_slow_varint_enc( out + 1UL, out_max - 1UL, max_streams );
-  return n ? (1UL + n) : 0UL;
+  if( FD_UNLIKELY( max_streams > (1UL<<60) ) ) return 0UL;
+  return enc_varints( out, out_max, is_uni ? FD_SLOW_FRAME_MAX_STREAMS_UNI : FD_SLOW_FRAME_MAX_STREAMS_BIDI, &max_streams, 1UL );
 }
 
 /* fd_slow_enc_new_cid encodes a NEW_CONNECTION_ID frame into out.
@@ -273,85 +290,16 @@ static inline uint
 fd_slow_ack_extract_ranges( fd_slow_ack_t const * ack,
                             fd_slow_ack_range_t * out_ranges,
                             uint                  max_ranges ) {
-  ulong hi_pn = ack->largest_rx_pn;
-  if( FD_UNLIKELY( hi_pn == FD_SLOW_ACK_PN_NONE || !max_ranges ) ) {
-    return 0U;
+  uint cnt = 0U;
+  for( ulong k=0UL; k<FD_SLOW_ACK_WIN_BITS; k++ ) {
+    if( !( ( ack->mask[ k>>6 ] >> (k & 63UL) ) & 1UL ) ) continue;
+    ulong pn = ack->largest_rx_pn - k;
+    if( !cnt || out_ranges[ cnt-1U ].lo != pn+1UL ) {
+      if( cnt == max_ranges ) break;
+      out_ranges[ cnt++ ].hi = pn;
+    }
+    out_ranges[ cnt-1U ].lo = pn;
   }
-
-  uint cap       = fd_uint_min( max_ranges, FD_SLOW_ACK_RANGE_MAX );
-  uint cnt       = 0U;
-  int  in_run    = 0;
-  uint run_start = 0U;
-
-  for( uint wi=0U; wi<FD_SLOW_ACK_WIN_WORDS; wi++ ) {
-    ulong w    = ack->mask[ wi ];
-    uint  base = wi << 6;
-
-    if( w == ~0UL ) {
-      if( !in_run ) {
-        run_start = base;
-        in_run    = 1;
-      }
-      continue;
-    }
-    if( w == 0UL ) {
-      if( in_run ) {
-        out_ranges[ cnt ].hi = hi_pn - (ulong)run_start;
-        out_ranges[ cnt ].lo = hi_pn - (ulong)(base - 1U);
-        cnt++;
-        if( cnt >= cap ) return cnt;
-        in_run = 0;
-      }
-      continue;
-    }
-
-    uint b = 0U;
-    if( in_run ) {
-      if( !(w & 1UL) ) {
-        out_ranges[ cnt ].hi = hi_pn - (ulong)run_start;
-        out_ranges[ cnt ].lo = hi_pn - (ulong)(base - 1U);
-        cnt++;
-        if( cnt >= cap ) return cnt;
-        in_run = 0;
-      } else {
-        /* Partial word with bit 0 set always has a zero bit inside it. */
-        uint z = (uint)fd_ulong_find_lsb( ~w );
-        out_ranges[ cnt ].hi = hi_pn - (ulong)run_start;
-        out_ranges[ cnt ].lo = hi_pn - (ulong)(base + z - 1U);
-        cnt++;
-        if( cnt >= cap ) return cnt;
-        in_run = 0;
-        b  = z;
-        w >>= z;
-      }
-    }
-
-    while( w ) {
-      uint s = (uint)fd_ulong_find_lsb( w );
-      b  += s;
-      w >>= s;
-      /* Bit 0 is set and the word is not all ones, so the run ends here. */
-      uint run1 = (uint)fd_ulong_find_lsb( ~w );
-      if( b + run1 == 64U ) {
-        run_start = base + b;
-        in_run    = 1;
-        break;
-      }
-      out_ranges[ cnt ].hi = hi_pn - (ulong)(base + b);
-      out_ranges[ cnt ].lo = hi_pn - (ulong)(base + b + run1 - 1U);
-      cnt++;
-      if( cnt >= cap ) return cnt;
-      b  += run1;
-      w >>= run1;
-    }
-  }
-
-  if( in_run && cnt < cap ) {
-    out_ranges[ cnt ].hi = hi_pn - (ulong)run_start;
-    out_ranges[ cnt ].lo = hi_pn - 255UL;
-    cnt++;
-  }
-
   return cnt;
 }
 

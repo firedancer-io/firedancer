@@ -106,6 +106,7 @@ cbmc_memzero_explicit( void * dst,
 #include "fd_slow_pkt.c"
 #include "fd_slow_crypto.c"
 #include "fd_slow_qos.c"
+#include "fd_slow_tx.c"
 
 /* Bounds-checking stubs for external AES primitives that return
    symbolic outputs so proofs check framing without unrolling cipher
@@ -212,41 +213,32 @@ proof_varint( void ) {
                       "varint_sz in {1,2,4,8}" );
   }
 
-  uchar buf[ 16UL + FD_SLOW_BUF_PAD ];
+  uchar buf[ 16 ];
 
   ulong n_ex = fd_slow_varint_enc( buf, out_max, v );
 
   if( expect_sz && out_max >= expect_sz ) {
     __CPROVER_assert( n_ex == expect_sz, "varint enc returns minimal size" );
 
-    ulong dec_ex  = 0UL;
-    ulong dec_pad = 0UL;
-    __CPROVER_assert( fd_slow_varint_dec       ( buf, expect_sz, &dec_ex  ) == expect_sz, "varint dec exact roundtrip sz" );
-    __CPROVER_assert( fd_slow_varint_dec_padded( buf, expect_sz, &dec_pad ) == expect_sz, "varint dec padded roundtrip sz" );
-    __CPROVER_assert( dec_ex == v && dec_pad == v, "varint roundtrip value" );
+    ulong dec = 0UL;
+    __CPROVER_assert( fd_slow_varint_dec( buf, expect_sz, &dec ) == expect_sz, "varint dec roundtrip sz" );
+    __CPROVER_assert( dec == v, "varint roundtrip value" );
 
     ulong trunc_sz;
     __CPROVER_assume( trunc_sz < expect_sz );
-    __CPROVER_assert( fd_slow_varint_dec       ( buf, trunc_sz, &dec_ex  ) == 0UL, "varint dec exact rejects truncated" );
-    __CPROVER_assert( fd_slow_varint_dec_padded( buf, trunc_sz, &dec_pad ) == 0UL, "varint dec padded rejects truncated" );
+    __CPROVER_assert( fd_slow_varint_dec( buf, trunc_sz, &dec ) == 0UL, "varint dec rejects truncated" );
   } else {
     __CPROVER_assert( n_ex == 0UL, "varint enc rejects invalid/short" );
   }
 
-  /* Check equivalence when reads may extend up to FD_SLOW_BUF_PAD bytes past the buffer end. */
-  uchar raw[ 8UL + FD_SLOW_BUF_PAD ];
+  /* Decode symbolic wire bytes */
+  uchar raw[ 8 ];
   ulong in_sz;
   __CPROVER_assume( in_sz <= 8UL );
   ulong v1 = 0UL;
-  ulong v2 = 0UL;
-  ulong r1 = fd_slow_varint_dec       ( raw, in_sz, &v1 );
-  ulong r2 = fd_slow_varint_dec_padded( raw, in_sz, &v2 );
-  __CPROVER_assert( r1 == r2, "varint dec exact == padded on symbolic wire" );
+  ulong r1 = fd_slow_varint_dec( raw, in_sz, &v1 );
   __CPROVER_assert( r1 <= in_sz, "varint dec consumed <= in_sz" );
-  if( r1 ) {
-    __CPROVER_assert( v1 == v2, "varint dec values match" );
-    __CPROVER_assert( v1 <= FD_SLOW_VARINT_MAX, "varint dec <= VARINT_MAX" );
-  }
+  if( r1 ) __CPROVER_assert( v1 <= FD_SLOW_VARINT_MAX, "varint dec <= VARINT_MAX" );
 }
 
 /* Proof 2: QUIC Packet Number codec **********************************/
@@ -266,8 +258,8 @@ proof_pn( void ) {
 
   ulong largest_pn;
   ulong trunc_pn;
-  uint  pn_nbits;
-  ulong full = fd_slow_pn_decode( largest_pn, trunc_pn, pn_nbits );
+  uint  dec_len;
+  ulong full = fd_slow_pn_decode( largest_pn, trunc_pn, dec_len );
   __CPROVER_assert( full == FD_SLOW_PN_NONE || full <= FD_SLOW_PN_MAX, "pn_decode range" );
 
   ulong largest_acked;
@@ -279,11 +271,10 @@ proof_pn( void ) {
 
 static void
 proof_frame( void ) {
-  uchar buf[ FD_SLOW_CBMC_MAX_SZ + FD_SLOW_BUF_PAD ];
+  uchar buf[ FD_SLOW_CBMC_MAX_SZ ];
   uchar out[ 40 ];
   uchar data[ 8 ];
-  fd_slow_frame_t f_ex;
-  fd_slow_frame_t f_pad;
+  fd_slow_frame_t f;
   ulong sz;
   uint  enc_level;
   __CPROVER_assume( sz <= FD_SLOW_CBMC_MAX_SZ );
@@ -291,23 +282,19 @@ proof_frame( void ) {
   uint sub;
   switch( sub ) {
   case 0U: {
-    /* Check PADDING scanner equivalence with FD_SLOW_BUF_PAD trailing slack. */
-    ulong p_ex  = scan_padding_exact ( buf, sz );
-    ulong p_pad = scan_padding_padded( buf, sz );
-    __CPROVER_assert( p_ex == p_pad, "scan_padding exact == padded" );
-    __CPROVER_assert( p_ex <= sz,    "scan_padding <= sz" );
+    __CPROVER_assume( sz );
+    ulong n = dec_padding( &f, buf, sz, 1UL );
+    __CPROVER_assert( n >= 1UL && n <= sz, "dec_padding in [1, sz]" );
     break;
   }
   case 1U: {
-    /* Verify exact-bounds frame decoding performs no over-reads. */
-    uchar ex_buf[ FD_SLOW_CBMC_MAX_SZ ];
-    uint err_ex = 0U;
-    ulong n_ex = fd_slow_frame_dec( &f_ex, ex_buf, sz, enc_level, &err_ex );
-    __CPROVER_assert( n_ex <= sz, "frame_dec consumed <= sz" );
-    if( n_ex && f_ex.type == FD_SLOW_FRAME_ACK ) {
-      __CPROVER_assert( f_ex.ack.first_range <= f_ex.ack.largest_acked, "ack first_range <= largest" );
+    uint  err = 0U;
+    ulong n   = fd_slow_frame_dec( &f, buf, sz, enc_level, &err );
+    __CPROVER_assert( n <= sz, "frame_dec consumed <= sz" );
+    if( n && f.type == FD_SLOW_FRAME_ACK ) {
+      __CPROVER_assert( f.ack.first_range <= f.ack.largest_acked, "ack first_range <= largest" );
       fd_slow_ack_range_iter_t riter;
-      fd_slow_ack_range_iter_init( &riter, &f_ex.ack, 4UL );
+      fd_slow_ack_range_iter_init( &riter, &f.ack, 4UL );
       ulong lo = 0UL;
       ulong hi = 0UL;
       int ok = fd_slow_ack_range_iter_next( &riter, &lo, &hi );
@@ -316,10 +303,9 @@ proof_frame( void ) {
     break;
   }
   case 2U: {
-    /* Step the frame iterator that may read up to FD_SLOW_BUF_PAD bytes past the buffer end. */
     fd_slow_frame_iter_t iter;
     fd_slow_frame_iter_init( &iter, buf, sz, enc_level, 4U );
-    int rc = fd_slow_frame_iter_next_padded( &iter, &f_pad );
+    int rc = fd_slow_frame_iter_next( &iter, &f );
     __CPROVER_assert( rc == -1 || rc == 0 || rc == 1, "frame_iter rc in {-1,0,1}" );
     __CPROVER_assert( iter.off <= iter.sz, "frame_iter off <= sz" );
     break;
@@ -367,25 +353,18 @@ proof_pkt( void ) {
 
   uint sub;
   switch( sub ) {
-  case 0U: {
-    fd_slow_hdr_t peek;
-    if( fd_slow_peek_hdr_dcid( &peek, buf, sz, short_dcid_sz ) ) {
-      __CPROVER_assert( peek.dcid_sz <= FD_SLOW_CID_SZ_MAX, "peek dcid_sz <= max" );
-    }
-    break;
-  }
   case 1U: {
-    fd_slow_initial_pkt_t ipkt;
+    fd_slow_long_pkt_t ipkt;
     ulong ni = fd_slow_parse_initial( &ipkt, buf, sz );
     __CPROVER_assert( ni <= sz, "parse_initial <= sz" );
     if( ni ) {
-      __CPROVER_assert( ipkt.dcid_len <= FD_SLOW_CID_SZ_MAX && ipkt.scid_len <= FD_SLOW_CID_SZ_MAX, "initial cid bounds" );
-      __CPROVER_assert( ipkt.payload_len >= 20UL, "initial payload >= 20" );
+      __CPROVER_assert( ipkt.dcid.len <= FD_SLOW_CID_SZ_MAX && ipkt.scid.len <= FD_SLOW_CID_SZ_MAX, "initial cid bounds" );
+      __CPROVER_assert( ipkt.total_sz <= sz && ipkt.pktnum_off <= sz && ipkt.pktnum_off + 20UL <= ipkt.total_sz, "initial payload >= 20" );
     }
     break;
   }
   case 2U: {
-    fd_slow_handshake_pkt_t hpkt;
+    fd_slow_long_pkt_t hpkt;
     ulong nh = fd_slow_parse_handshake( &hpkt, buf, sz );
     __CPROVER_assert( nh <= sz, "parse_handshake <= sz" );
     break;
@@ -399,32 +378,43 @@ proof_pkt( void ) {
   case 4U: {
     fd_slow_coalesce_t citer;
     fd_slow_coalesce_init( &citer, buf, sz, short_dcid_sz );
-    uchar const * pkt_p = NULL;
+    ulong pkt_off = 0UL;
     ulong pkt_sz = 0UL;
     uint  pkt_ty = 0U;
-    int rc = fd_slow_coalesce_next( &citer, &pkt_p, &pkt_sz, &pkt_ty );
+    int rc = fd_slow_coalesce_next( &citer, &pkt_off, &pkt_sz, &pkt_ty );
     __CPROVER_assert( citer.off <= citer.sz, "coalesce off <= sz" );
-    if( rc > 0 ) __CPROVER_assert( pkt_sz <= sz, "coalesce pkt_sz <= sz" );
+    if( rc > 0 ) __CPROVER_assert( pkt_off <= sz && pkt_sz <= sz - pkt_off, "coalesce pkt in datagram" );
     break;
   }
   case 5U: {
     ulong out_max;
     ulong dcid_len;
     ulong scid_len;
-    ulong token_len;
-    ulong payload_len;
-    ulong pktnum;
+    uint  pkt_type;
     uint  pn_len;
     uchar dcid[ FD_SLOW_CID_SZ_MAX ];
     uchar scid[ FD_SLOW_CID_SZ_MAX ];
-    uchar tok[ 8 ];
     __CPROVER_assume( out_max   <= sizeof(out) );
     __CPROVER_assume( dcid_len  <= FD_SLOW_CID_SZ_MAX );
     __CPROVER_assume( scid_len  <= FD_SLOW_CID_SZ_MAX );
-    __CPROVER_assume( token_len <= sizeof(tok) );
-    ulong wi = fd_slow_enc_initial_hdr( out, out_max, dcid, dcid_len, scid, scid_len,
-                                        tok, token_len, payload_len, pktnum, pn_len );
-    __CPROVER_assert( wi <= out_max, "enc_initial_hdr <= out_max" );
+    __CPROVER_assume( pkt_type  <= 3U );
+    __CPROVER_assume( pn_len >= 1U && pn_len <= 4U );
+    ulong wi = fd_slow_enc_lh_prefix( out, out_max, pkt_type, pn_len, dcid, dcid_len, scid, scid_len );
+    __CPROVER_assert( wi <= out_max, "enc_lh_prefix <= out_max" );
+    break;
+  }
+  case 6U: {
+    ulong            out_max;
+    uint             enc_level;
+    fd_slow_conn_t   conn;
+    fd_slow_hs_t     hs;
+    fd_slow_tx_pkt_t pkt;
+    __CPROVER_assume( out_max            <= sizeof(out)             );
+    __CPROVER_assume( enc_level          <= FD_SLOW_ENC_HANDSHAKE   );
+    __CPROVER_assume( hs.retry_token_len <= FD_SLOW_RETRY_TOKEN_CAP );
+    if( fd_slow_tx_pkt_begin( &pkt, out, out_max, &conn, &hs, enc_level ) ) {
+      __CPROVER_assert( pkt.hdr_sz + 4UL + FD_SLOW_TAG_SZ <= out_max, "tx header leaves room for payload and tag" );
+    }
     break;
   }
   default:
@@ -438,9 +428,7 @@ static void
 proof_crypto( void ) {
   uchar pkt[ 28 ];
   uchar out[ 44 ];
-  uchar hp_key [ FD_SLOW_KEY_SZ ];
-  uchar pkt_key[ FD_SLOW_KEY_SZ ];
-  uchar pkt_iv [ FD_SLOW_IV_SZ  ];
+  fd_slow_key_t key;
   ulong pkt_sz;
   ulong out_max;
   ulong hdr_sz;
@@ -453,25 +441,18 @@ proof_crypto( void ) {
   uint sub;
   switch( sub ) {
   case 0U: {
-    ulong enc_sz = fd_slow_pkt_encrypt( pkt, pkt_sz, out, out_max, hdr_sz, pktnum,
-                                        hp_key, pkt_key, pkt_iv );
+    ulong enc_sz = fd_slow_pkt_encrypt_key( pkt, pkt_sz, out, out_max, hdr_sz, pktnum, &key );
     __CPROVER_assert( enc_sz <= out_max, "pkt_encrypt <= out_max" );
     break;
   }
   case 1U: {
-    ulong uhdr = fd_slow_pkt_decrypt_hdr( pkt, pkt_sz, pktnum_off, hp_key );
+    ulong uhdr = fd_slow_pkt_decrypt_hdr( pkt, pkt_sz, pktnum_off, key.hp );
     __CPROVER_assert( uhdr <= pkt_sz, "pkt_decrypt_hdr <= pkt_sz" );
     break;
   }
   case 2U: {
-    ulong dec_in = fd_slow_pkt_decrypt( pkt, pkt_sz, pktnum_off, pktnum, pkt_key, pkt_iv );
+    ulong dec_in = fd_slow_pkt_decrypt( pkt, pkt_sz, pktnum_off, pktnum, key.pkt, key.iv );
     __CPROVER_assert( dec_in <= pkt_sz, "pkt_decrypt <= pkt_sz" );
-    break;
-  }
-  case 3U: {
-    ulong dec_out = fd_slow_pkt_decrypt_out( out, out_max, pkt, pkt_sz, pktnum_off, pktnum,
-                                             pkt_key, pkt_iv );
-    __CPROVER_assert( dec_out <= out_max, "pkt_decrypt_out <= out_max" );
     break;
   }
   default:
@@ -489,7 +470,7 @@ proof_qos( void ) {
   __CPROVER_assume( sz <= sizeof(pkt) );
 
   uint cls = fd_slow_qos_classify( pkt, sz, is_server );
-  __CPROVER_assert( cls <= FD_SLOW_QOS_TIER_INITIAL, "qos_classify tier in [0, 3]" );
+  __CPROVER_assert( cls <= FD_SLOW_QOS_TIER_DROP, "qos_classify tier in [0, 3]" );
 
   ulong hs_cnt;
   ulong init_cnt;
@@ -500,28 +481,22 @@ proof_qos( void ) {
     __CPROVER_assert( fp == 0UL, "qos footprint rejects invalid counts" );
   }
 
+  /* At most one ring is used, so both can share a slot */
   fd_slow_qos_slot_t slot;
-  if( cls == FD_SLOW_QOS_TIER_HANDSHAKE || cls == FD_SLOW_QOS_TIER_INITIAL ) {
-    write_slot( &slot, 1U, 2U, 3U, 4U, pkt, sz, 100L, cls );
-    __CPROVER_assert( slot.tier == cls && slot.sz == sz, "qos slot fields match" );
+  fd_slow_qos_t      q = { .is_server = is_server };
+  q.ring[ FD_SLOW_QOS_TIER_HANDSHAKE ] = (fd_slow_qos_ring_t){ .slot = &slot, .slot_cnt = 1UL };
+  q.ring[ FD_SLOW_QOS_TIER_INITIAL   ] = (fd_slow_qos_ring_t){ .slot = &slot, .slot_cnt = 1UL };
 
-    fd_slow_qos_t q;
-    q.hs_cap               = 4UL;
-    q.hs_mask              = 3UL;
-    q.init_cap             = 4UL;
-    q.init_mask            = 3UL;
-    q.hs_head              = 0UL;
-    q.hs_tail              = (cls == FD_SLOW_QOS_TIER_HANDSHAKE) ? 1UL : 0UL;
-    q.init_head            = 0UL;
-    q.init_tail            = (cls == FD_SLOW_QOS_TIER_INITIAL  ) ? 1UL : 0UL;
-
-    __CPROVER_assert( fd_slow_qos_hs_cnt( &q )   <= q.hs_cap,   "hs_cnt <= cap" );
-    __CPROVER_assert( fd_slow_qos_init_cnt( &q ) <= q.init_cap, "init_cnt <= cap" );
-    __CPROVER_assert( fd_slow_qos_has_pending_lh( &q ) == 1,    "pending LH before consume" );
-
-    fd_slow_qos_consume_lh( &q, slot.tier );
-    __CPROVER_assert( !fd_slow_qos_has_pending_lh( &q ), "drained after consume" );
+  uint tier = fd_slow_qos_ingest( &q, 1U, 2U, 3U, 4U, pkt, sz, 100L );
+  __CPROVER_assert( tier == cls, "ingest returns the classified tier" );
+  if( tier < FD_SLOW_QOS_RING_CNT ) {
+    __CPROVER_assert( slot.tier == tier && slot.sz == sz,       "qos slot fields match" );
+    __CPROVER_assert( fd_slow_qos_cnt( &q, tier ) == 1UL,       "slot queued" );
+    __CPROVER_assert( fd_slow_qos_peek_lh( &q ) == &slot,       "peek returns the queued slot" );
+    __CPROVER_assert( fd_slow_qos_has_pending_lh( &q ),         "pending LH before consume" );
+    fd_slow_qos_consume_lh( &q, tier );
   }
+  __CPROVER_assert( !fd_slow_qos_has_pending_lh( &q ), "drained after consume" );
 }
 
 void

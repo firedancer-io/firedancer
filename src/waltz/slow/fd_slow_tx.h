@@ -17,8 +17,6 @@ struct fd_slow_tx_pkt {
   uchar *         buf;
   ulong           buf_max;        /* max encrypted size including 16B tag */
   ulong           hdr_sz;         /* unprotected header length */
-  ulong           pktnum_off;     /* offset of PN field from buf */
-  ulong           len_field_off;  /* offset of 2B Length varint (Long Hdr) */
   ulong           payload_off;    /* current write cursor */
   ulong           pktnum;
   uint            pn_len              : 3; /* encoded packet number byte length */
@@ -34,7 +32,8 @@ typedef struct fd_slow_tx_pkt fd_slow_tx_pkt_t;
 FD_PROTOTYPES_BEGIN
 
 /* fd_slow_tx_pkt_begin initializes a packet builder and writes an
-   unprotected QUIC header into buf.  Returns 1 on success, 0 on error. */
+   unprotected QUIC header into buf.  hs is only used by Initial and
+   Handshake packets.  Returns 1 on success, 0 on error. */
 
 int
 fd_slow_tx_pkt_begin( fd_slow_tx_pkt_t * pkt,
@@ -51,15 +50,14 @@ int
 fd_slow_tx_1rtt_begin( fd_slow_tx_pkt_t * pkt,
                        uchar *            buf,
                        ulong              buf_max,
-                       fd_slow_conn_t *   conn,
-                       long               now );
+                       fd_slow_conn_t *   conn );
 
 /* fd_slow_tx_pkt_rem returns the maximum frame bytes that can still be
    appended to pkt (reserving 16 bytes for the AEAD MAC tag). */
 
 FD_FN_PURE static inline ulong
 fd_slow_tx_pkt_rem( fd_slow_tx_pkt_t const * pkt ) {
-  if( FD_UNLIKELY( !pkt || pkt->buf_max < pkt->payload_off + FD_SLOW_TAG_SZ ) ) return 0UL;
+  if( FD_UNLIKELY( pkt->buf_max < pkt->payload_off + FD_SLOW_TAG_SZ ) ) return 0UL;
   return pkt->buf_max - pkt->payload_off - FD_SLOW_TAG_SZ;
 }
 
@@ -147,18 +145,27 @@ ulong
 fd_slow_tx_pkt_finish( fd_slow_tx_pkt_t * pkt,
                        ulong              min_total_sz );
 
-/* fd_slow_tx_1rtt_finish finishes and encrypts a 1-RTT packet with no
-   minimum datagram padding.  Returns encrypted size, or 0 on failure. */
+/* fd_slow_tx_1rtt_finish finishes a 1-RTT packet without padding it to a
+   minimum size and updates the keepalive, PTO, and ACK state of conn for
+   it.  ack_sent is 1 if pkt acknowledges conn->ack_rx.  Call before
+   charging the packet to congestion control, as an ack-eliciting packet
+   sent while cwnd is full uses up a PTO probe.  Returns size or 0. */
 
-static inline ulong
-fd_slow_tx_1rtt_finish( fd_slow_tx_pkt_t * pkt ) {
-  return fd_slow_tx_pkt_finish( pkt, 0UL );
-}
+ulong
+fd_slow_tx_1rtt_finish( fd_slow_tx_pkt_t * pkt,
+                        fd_slow_conn_t *   conn,
+                        int                ack_sent,
+                        long               now );
 
 /* Direct caller-buffer TX helpers ************************************/
 
+#define FD_SLOW_HS_TX_AMP_BLOCKED    (1) /* data held back by the anti-amplification limit */
+#define FD_SLOW_HS_TX_RETX_INITIAL   (2) /* packet resends lost Initial CRYPTO data */
+#define FD_SLOW_HS_TX_RETX_HANDSHAKE (4) /* packet resends lost Handshake CRYPTO data */
+
 /* fd_slow_hs_tx_pkt builds one pending Initial or Handshake packet,
-   enforcing padding, cwnd, and anti-amplification.  Returns size or 0. */
+   enforcing padding, cwnd, and anti-amplification.  Returns size or 0.
+   If opt_flags is non-NULL, sets it to a mask of FD_SLOW_HS_TX_*. */
 
 ulong
 fd_slow_hs_tx_pkt( fd_slow_conn_t *          conn,
@@ -168,10 +175,12 @@ fd_slow_hs_tx_pkt( fd_slow_conn_t *          conn,
                    fd_slow_inflight_page_t * inflight_pool,
                    uint                      max_inflight_pages,
                    long                      now,
-                   int *                     out_amp_blocked );
+                   int *                     opt_flags );
 
 /* fd_slow_tx_1rtt_ctrl builds a 1-RTT control packet when control or
-   ACK frames are pending and permitted by cwnd.  Returns size or 0. */
+   ACK frames are pending and permitted by cwnd.  Returns size or 0.  If
+   opt_is_retx is non-NULL, sets it to 1 if the packet resends lost
+   control frames, else 0. */
 
 ulong
 fd_slow_tx_1rtt_ctrl( fd_slow_conn_t *          conn,
@@ -179,10 +188,13 @@ fd_slow_tx_1rtt_ctrl( fd_slow_conn_t *          conn,
                       ulong                     buf_max,
                       fd_slow_inflight_page_t * inflight_pool,
                       uint                      max_inflight_pages,
-                      long                      now );
+                      long                      now,
+                      int *                     opt_is_retx );
 
 /* fd_slow_tx_conn_close builds a CONNECTION_CLOSE packet at the highest
-   available encryption level into buf.  Returns encrypted bytes or 0. */
+   available encryption level into buf.  Returns encrypted bytes or 0.
+   If opt_amp_blocked is non-NULL, sets it to 1 if the anti-amplification
+   limit left no room for the packet, else 0. */
 
 ulong
 fd_slow_tx_conn_close( fd_slow_conn_t * conn,
@@ -192,16 +204,7 @@ fd_slow_tx_conn_close( fd_slow_conn_t * conn,
                        ulong            err_code,
                        ulong            frame_type,
                        int              is_app,
-                       int *            out_amp_blocked );
-
-/* fd_slow_tx_invalid_token builds a stateless server Initial
-   CONNECTION_CLOSE for an expired Retry token.  Returns bytes or 0. */
-
-ulong
-fd_slow_tx_invalid_token( uchar *                       buf,
-                          ulong                         buf_max,
-                          fd_slow_initial_pkt_t const * ipkt,
-                          ulong                         server_scid );
+                       int *            opt_amp_blocked );
 
 FD_PROTOTYPES_END
 

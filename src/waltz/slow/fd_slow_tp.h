@@ -46,6 +46,7 @@
 #define FD_SLOW_TP_BIT_INIT_SCID                (1U << 15)
 #define FD_SLOW_TP_BIT_RETRY_SCID               (1U << 16)
 #define FD_SLOW_TP_BIT_MAX_DATAGRAM_FRAME_SIZE  (1U << 17)
+#define FD_SLOW_TP_BIT_CNT                      18U
 
 /* RFC 9000 Section 18.2 defaults and bounds */
 
@@ -74,7 +75,6 @@ struct fd_slow_tp {
   ulong         max_ack_delay;              /* < 16384 ms, default 25 */
   ulong         active_connection_id_limit; /* >= 2, default 2 */
   ulong         max_datagram_frame_size;    /* RFC 9221 (0 = disabled) */
-  uchar         disable_active_migration;   /* 1 if present */
 };
 
 typedef struct fd_slow_tp fd_slow_tp_t;
@@ -91,13 +91,14 @@ fd_slow_tp_init_defaults( fd_slow_tp_t * tp );
    RFC 9000 rules and skipping unknown IDs.  Returns FD_SLOW_ERR_NO_ERROR
    on success or a transport error code. */
 
-int
+uint
 fd_slow_tp_dec( fd_slow_tp_t * out,
                 uchar const *  buf,
                 ulong          sz,
                 int            peer_is_server );
 
-/* fd_slow_tp_enc encodes all present transport parameters into out,
+/* fd_slow_tp_enc encodes all present transport parameters except
+   PREFERRED_ADDRESS, whose value is not kept by fd_slow_tp_t, into out,
    validating role and RFC 9000 bounds.  Returns bytes written, or 0 on
    error or insufficient space. */
 

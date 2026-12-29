@@ -1,203 +1,33 @@
 #include "fd_slow_ip_guard.h"
 #include "../../ballet/siphash13/fd_siphash13.h"
-#include "../../util/log/fd_log.h"
 
 #define IDX_NULL FD_SLOW_IP_GUARD_IDX_NULL
 
-/* Internal accessors *************************************************/
-
-static inline fd_slow_ip_guard_slot_t *
-guard_slots( fd_slow_ip_guard_t * g ) {
-  return (fd_slow_ip_guard_slot_t *)( (uchar *)g + g->slots_off );
-}
-
-static inline fd_slow_ip_guard_slot_t const *
-guard_slots_const( fd_slow_ip_guard_t const * g ) {
-  return (fd_slow_ip_guard_slot_t const *)( (uchar const *)g + g->slots_off );
-}
-
-static inline fd_slow_ip_guard_entry_t *
-guard_ip_entries( fd_slow_ip_guard_t * g ) {
-  return (fd_slow_ip_guard_entry_t *)( (uchar *)g + g->ip_entries_off );
-}
-
-static inline fd_slow_ip_guard_entry_t const *
-guard_ip_entries_const( fd_slow_ip_guard_t const * g ) {
-  return (fd_slow_ip_guard_entry_t const *)( (uchar const *)g + g->ip_entries_off );
-}
-
-static inline uint *
-guard_ip_buckets( fd_slow_ip_guard_t * g ) {
-  return (uint *)( (uchar *)g + g->ip_buckets_off );
-}
-
-static inline uint const *
-guard_ip_buckets_const( fd_slow_ip_guard_t const * g ) {
-  return (uint const *)( (uchar const *)g + g->ip_buckets_off );
-}
-
-static inline fd_slow_ip_guard_entry_t *
-guard_s24_entries( fd_slow_ip_guard_t * g ) {
-  return (fd_slow_ip_guard_entry_t *)( (uchar *)g + g->s24_entries_off );
-}
-
-static inline fd_slow_ip_guard_entry_t const *
-guard_s24_entries_const( fd_slow_ip_guard_t const * g ) {
-  return (fd_slow_ip_guard_entry_t const *)( (uchar const *)g + g->s24_entries_off );
-}
-
-static inline uint *
-guard_s24_buckets( fd_slow_ip_guard_t * g ) {
-  return (uint *)( (uchar *)g + g->s24_buckets_off );
-}
-
-static inline uint const *
-guard_s24_buckets_const( fd_slow_ip_guard_t const * g ) {
-  return (uint const *)( (uchar const *)g + g->s24_buckets_off );
-}
-
-/* Overflow-safe age check */
+/* age_at_least returns 1 if ts is min_age or more before now, without
+   overflowing for any input. */
 
 static inline int
 age_at_least( long now,
-              long birthtime,
+              long ts,
               long min_age ) {
-  if( min_age <= 0L )   return 1;
-  if( now < birthtime ) return 0;
-  return ( (ulong)now - (ulong)birthtime ) >= (ulong)min_age;
-}
-
-static inline uint
-calc_chain_cnt( uint max_hs ) {
-  ulong want = fd_ulong_max( 2UL * (ulong)max_hs, 16UL );
-  return (uint)fd_ulong_pow2_up( want );
-}
-
-static inline uint
-hash_bucket( fd_slow_ip_guard_t const * g,
-             uint                       key,
-             uint                       domain ) {
-  ulong msg = ( (ulong)domain << 32 ) | (ulong)key;
-  ulong h   = fd_siphash13_hash( &msg, sizeof(msg), g->sip_k0, g->sip_k1 );
-  return (uint)( h & ( (ulong)g->chain_cnt - 1UL ) );
-}
-
-/* Hash-table helpers (doubly-linked chains) **************************/
-
-static uint
-table_find( fd_slow_ip_guard_t const *       g,
-            fd_slow_ip_guard_entry_t const * entries,
-            uint const *                     buckets,
-            uint                             key,
-            uint                             domain ) {
-  uint b   = hash_bucket( g, key, domain );
-  uint idx = buckets[ b ];
-  while( idx != IDX_NULL ) {
-    if( FD_LIKELY( entries[ idx ].key == key ) ) return idx;
-    idx = entries[ idx ].chain_next;
-  }
-  return IDX_NULL;
-}
-
-static uint
-table_find_or_insert( fd_slow_ip_guard_t *       g,
-                      fd_slow_ip_guard_entry_t * entries,
-                      uint *                     buckets,
-                      uint *                     free_head,
-                      uint *                     used_cnt,
-                      uint                       key,
-                      uint                       domain ) {
-  uint b   = hash_bucket( g, key, domain );
-  uint idx = buckets[ b ];
-  while( idx != IDX_NULL ) {
-    if( FD_LIKELY( entries[ idx ].key == key ) ) return idx;
-    idx = entries[ idx ].chain_next;
-  }
-
-  uint e_idx = *free_head;
-  FD_CHECK_CRIT( e_idx != IDX_NULL, "ip_guard entry pool exhausted" );
-  fd_slow_ip_guard_entry_t * e = &entries[ e_idx ];
-  *free_head = e->free_next;
-  (*used_cnt)++;
-
-  uint old_head = buckets[ b ];
-  e->key        = key;
-  e->bucket     = b;
-  e->chain_prev = IDX_NULL;
-  e->chain_next = old_head;
-  e->hs_head    = IDX_NULL;
-  e->hs_tail    = IDX_NULL;
-  e->hs_cnt     = 0U;
-  e->free_next  = IDX_NULL;
-
-  if( old_head != IDX_NULL ) entries[ old_head ].chain_prev = e_idx;
-  buckets[ b ] = e_idx;
-  return e_idx;
-}
-
-static void
-table_remove_entry( fd_slow_ip_guard_entry_t * entries,
-                    uint *                     buckets,
-                    uint *                     free_head,
-                    uint *                     used_cnt,
-                    uint                       e_idx ) {
-  fd_slow_ip_guard_entry_t * e = &entries[ e_idx ];
-  uint prev = e->chain_prev;
-  uint next = e->chain_next;
-
-  if( prev != IDX_NULL ) entries[ prev ].chain_next = next;
-  else                   buckets[ e->bucket ]       = next;
-  if( next != IDX_NULL ) entries[ next ].chain_prev = prev;
-
-  e->key        = 0U;
-  e->bucket     = IDX_NULL;
-  e->chain_prev = IDX_NULL;
-  e->chain_next = IDX_NULL;
-  e->hs_head    = IDX_NULL;
-  e->hs_tail    = IDX_NULL;
-  e->hs_cnt     = 0U;
-  e->free_next  = *free_head;
-  *free_head    = e_idx;
-  (*used_cnt)--;
-}
-
-/* Global FIFO list helpers *******************************************/
-
-static inline void
-glob_push_tail( fd_slow_ip_guard_slot_t * slots,
-                uint *                    head,
-                uint *                    tail,
-                uint *                    cnt,
-                uint                      hs_idx ) {
-  fd_slow_ip_guard_slot_t * s = &slots[ hs_idx ];
-  uint old_tail = *tail;
-  s->glob_prev  = old_tail;
-  s->glob_next  = IDX_NULL;
-  if( old_tail != IDX_NULL ) slots[ old_tail ].glob_next = hs_idx;
-  else                       *head                       = hs_idx;
-  *tail = hs_idx;
-  (*cnt)++;
-}
-
-static inline void
-glob_unlink( fd_slow_ip_guard_slot_t * slots,
-             uint *                    head,
-             uint *                    tail,
-             uint *                    cnt,
-             uint                      hs_idx ) {
-  fd_slow_ip_guard_slot_t * s = &slots[ hs_idx ];
-  uint prev = s->glob_prev;
-  uint next = s->glob_next;
-  if( prev != IDX_NULL ) slots[ prev ].glob_next = next;
-  else                   *head                   = next;
-  if( next != IDX_NULL ) slots[ next ].glob_prev = prev;
-  else                   *tail                   = prev;
-  s->glob_prev = IDX_NULL;
-  s->glob_next = IDX_NULL;
-  (*cnt)--;
+  return min_age<=0L || ( now>=ts && (ulong)now-(ulong)ts>=(ulong)min_age );
 }
 
 /* Lifecycle **********************************************************/
+
+/* Every slot can need its own IP entry and its own /24 entry */
+
+static inline ulong
+entry_max( uint max_hs ) {
+  return 2UL*(ulong)max_hs;
+}
+
+/* Two or more chains per entry keep chains short in a full table */
+
+static inline ulong
+chain_cnt( uint max_hs ) {
+  return fd_ulong_pow2_up( 2UL*entry_max( max_hs ) );
+}
 
 ulong
 fd_slow_ip_guard_align( void ) {
@@ -207,16 +37,13 @@ fd_slow_ip_guard_align( void ) {
 ulong
 fd_slow_ip_guard_footprint( uint max_hs ) {
   if( FD_UNLIKELY( max_hs == 0U || max_hs > FD_SLOW_IP_GUARD_MAX_HS_LIMIT ) ) return 0UL;
-  uint chain_cnt = calc_chain_cnt( max_hs );
 
-  FD_SCRATCH_ALLOC_INIT( l, 0UL );
-  FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_slow_ip_guard_t),       sizeof(fd_slow_ip_guard_t) );
-  FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_slow_ip_guard_slot_t),  sizeof(fd_slow_ip_guard_slot_t)  * (ulong)max_hs    );
-  FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_slow_ip_guard_entry_t), sizeof(fd_slow_ip_guard_entry_t) * (ulong)max_hs    );
-  FD_SCRATCH_ALLOC_APPEND( l, 64UL,                              sizeof(uint)                     * (ulong)chain_cnt );
-  FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_slow_ip_guard_entry_t), sizeof(fd_slow_ip_guard_entry_t) * (ulong)max_hs    );
-  FD_SCRATCH_ALLOC_APPEND( l, 64UL,                              sizeof(uint)                     * (ulong)chain_cnt );
-  return FD_SCRATCH_ALLOC_FINI( l, fd_slow_ip_guard_align() );
+  ulong l = FD_LAYOUT_INIT;
+  l = FD_LAYOUT_APPEND( l, alignof(fd_slow_ip_guard_t),         sizeof(fd_slow_ip_guard_t) );
+  l = FD_LAYOUT_APPEND( l, fd_slow_ip_guard_slot_pool_align(),  fd_slow_ip_guard_slot_pool_footprint( max_hs ) );
+  l = FD_LAYOUT_APPEND( l, fd_slow_ip_guard_entry_pool_align(), fd_slow_ip_guard_entry_pool_footprint( entry_max( max_hs ) ) );
+  l = FD_LAYOUT_APPEND( l, fd_slow_ip_guard_map_align(),        fd_slow_ip_guard_map_footprint( chain_cnt( max_hs ) ) );
+  return FD_LAYOUT_FINI( l, FD_SLOW_IP_GUARD_ALIGN );
 }
 
 fd_slow_ip_guard_t *
@@ -225,77 +52,31 @@ fd_slow_ip_guard_new( void *                         shmem,
                       ulong                          sip_k0,
                       ulong                          sip_k1 ) {
   if( FD_UNLIKELY( !shmem || !cfg ) ) return NULL;
-  if( FD_UNLIKELY( !fd_ulong_is_aligned( (ulong)shmem, fd_slow_ip_guard_align() ) ) ) return NULL;
-  if( FD_UNLIKELY( cfg->max_hs == 0U || cfg->max_hs > FD_SLOW_IP_GUARD_MAX_HS_LIMIT ) ) return NULL;
+  if( FD_UNLIKELY( !fd_ulong_is_aligned( (ulong)shmem, FD_SLOW_IP_GUARD_ALIGN ) ) ) return NULL;
+  if( FD_UNLIKELY( !fd_slow_ip_guard_footprint( cfg->max_hs ) ) ) return NULL;
 
-  uint max_hs    = cfg->max_hs;
-  uint chain_cnt = calc_chain_cnt( max_hs );
+  ulong max_hs  = cfg->max_hs;
+  ulong ele_max = entry_max( cfg->max_hs );
+  ulong chains  = chain_cnt( cfg->max_hs );
 
   FD_SCRATCH_ALLOC_INIT( l, shmem );
-  fd_slow_ip_guard_t *       g           = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_slow_ip_guard_t),       sizeof(fd_slow_ip_guard_t) );
-  fd_slow_ip_guard_slot_t *  slots       = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_slow_ip_guard_slot_t),  sizeof(fd_slow_ip_guard_slot_t)  * (ulong)max_hs    );
-  fd_slow_ip_guard_entry_t * ip_entries  = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_slow_ip_guard_entry_t), sizeof(fd_slow_ip_guard_entry_t) * (ulong)max_hs    );
-  uint *                     ip_buckets  = FD_SCRATCH_ALLOC_APPEND( l, 64UL,                              sizeof(uint)                     * (ulong)chain_cnt );
-  fd_slow_ip_guard_entry_t * s24_entries = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_slow_ip_guard_entry_t), sizeof(fd_slow_ip_guard_entry_t) * (ulong)max_hs    );
-  uint *                     s24_buckets = FD_SCRATCH_ALLOC_APPEND( l, 64UL,                              sizeof(uint)                     * (ulong)chain_cnt );
-  FD_SCRATCH_ALLOC_FINI( l, fd_slow_ip_guard_align() );
+  fd_slow_ip_guard_t * g = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_slow_ip_guard_t),         sizeof(fd_slow_ip_guard_t) );
+  void * slots_mem       = FD_SCRATCH_ALLOC_APPEND( l, fd_slow_ip_guard_slot_pool_align(),  fd_slow_ip_guard_slot_pool_footprint( max_hs ) );
+  void * entries_mem     = FD_SCRATCH_ALLOC_APPEND( l, fd_slow_ip_guard_entry_pool_align(), fd_slow_ip_guard_entry_pool_footprint( ele_max ) );
+  void * map_mem         = FD_SCRATCH_ALLOC_APPEND( l, fd_slow_ip_guard_map_align(),        fd_slow_ip_guard_map_footprint( chains ) );
 
   fd_memset( g, 0, sizeof(fd_slow_ip_guard_t) );
+  g->sip_k0 = sip_k0;
+  g->sip_k1 = sip_k1;
+  g->cfg    = *cfg;
+  if( !g->cfg.max_hs_per_ip      ) g->cfg.max_hs_per_ip      = FD_SLOW_IP_GUARD_DEFAULT_PER_IP;
+  if( !g->cfg.max_hs_per_slash24 ) g->cfg.max_hs_per_slash24 = UINT_MAX;
 
-  g->sip_k0                  = sip_k0;
-  g->sip_k1                  = sip_k1;
-  g->max_hs                  = max_hs;
-  g->chain_cnt               = chain_cnt;
-  g->max_hs_per_ip           = cfg->max_hs_per_ip ? cfg->max_hs_per_ip : FD_SLOW_IP_GUARD_DEFAULT_PER_IP;
-  g->max_hs_per_slash24      = cfg->max_hs_per_slash24;
-  g->per_ip_evict_min_age_ns = cfg->per_ip_evict_min_age_ns;
-  g->unverified_ttl_ns       = cfg->unverified_ttl_ns;
-  g->hs_ttl_ns               = cfg->hs_ttl_ns;
-
-  g->active_cnt      = 0U;
-  g->unverified_cnt  = 0U;
-  g->verified_cnt    = 0U;
-  g->free_head       = 0U;
-  g->unverified_head = IDX_NULL;
-  g->unverified_tail = IDX_NULL;
-  g->verified_head   = IDX_NULL;
-  g->verified_tail   = IDX_NULL;
-  g->ip_free_head    = 0U;
-  g->ip_used_cnt     = 0U;
-  g->s24_free_head   = 0U;
-  g->s24_used_cnt    = 0U;
-
-  g->slots_off       = (ulong)( (uchar *)slots       - (uchar *)g );
-  g->ip_entries_off  = (ulong)( (uchar *)ip_entries  - (uchar *)g );
-  g->ip_buckets_off  = (ulong)( (uchar *)ip_buckets  - (uchar *)g );
-  g->s24_entries_off = (ulong)( (uchar *)s24_entries - (uchar *)g );
-  g->s24_buckets_off = (ulong)( (uchar *)s24_buckets - (uchar *)g );
-
-  for( uint i=0U; i<max_hs; i++ ) {
-    fd_memset( &slots[ i ], 0, sizeof(fd_slow_ip_guard_slot_t) );
-    slots[ i ].ip_entry_idx  = IDX_NULL;
-    slots[ i ].s24_entry_idx = IDX_NULL;
-    slots[ i ].ip_prev       = IDX_NULL;
-    slots[ i ].ip_next       = IDX_NULL;
-    slots[ i ].s24_prev      = IDX_NULL;
-    slots[ i ].s24_next      = IDX_NULL;
-    slots[ i ].glob_prev     = IDX_NULL;
-    slots[ i ].glob_next     = IDX_NULL;
-    slots[ i ].free_next     = ( i + 1U < max_hs ) ? ( i + 1U ) : IDX_NULL;
-
-    ip_entries[ i ] = (fd_slow_ip_guard_entry_t) {
-      .key = 0U, .bucket = IDX_NULL, .chain_prev = IDX_NULL, .chain_next = IDX_NULL,
-      .hs_head = IDX_NULL, .hs_tail = IDX_NULL, .hs_cnt = 0U,
-      .free_next = ( i + 1U < max_hs ) ? ( i + 1U ) : IDX_NULL
-    };
-    s24_entries[ i ] = ip_entries[ i ];
-  }
-
-  for( uint b=0U; b<chain_cnt; b++ ) {
-    ip_buckets [ b ] = IDX_NULL;
-    s24_buckets[ b ] = IDX_NULL;
-  }
-
+  for( ulong i=0UL; i<2UL; i++ ) fd_slow_ip_guard_fifo_join( fd_slow_ip_guard_fifo_new( &g->fifo[ i ] ) );
+  g->slots   = fd_slow_ip_guard_slot_pool_join ( fd_slow_ip_guard_slot_pool_new ( slots_mem,   max_hs  ) );
+  g->entries = fd_slow_ip_guard_entry_pool_join( fd_slow_ip_guard_entry_pool_new( entries_mem, ele_max ) );
+  g->map     = fd_slow_ip_guard_map_join       ( fd_slow_ip_guard_map_new       ( map_mem,     chains, 0UL ) );
+  for( ulong i=0UL; i<max_hs; i++ ) g->slots[ i ].active = 0;
   return g;
 }
 
@@ -307,6 +88,50 @@ fd_slow_ip_guard_delete( fd_slow_ip_guard_t * guard ) {
   return (void *)guard;
 }
 
+/* Source entries *****************************************************/
+
+static inline fd_slow_ip_guard_key_t
+entry_key( fd_slow_ip_guard_t const * g,
+           ulong                      src ) {
+  return (fd_slow_ip_guard_key_t){ .src = src, .hash = fd_siphash13_hash( &src, sizeof(ulong), g->sip_k0, g->sip_k1 ) };
+}
+
+static inline fd_slow_ip_guard_entry_t const *
+entry_query( fd_slow_ip_guard_t const * g,
+             ulong                      src ) {
+  fd_slow_ip_guard_key_t key = entry_key( g, src );
+  return fd_slow_ip_guard_map_ele_query_const( g->map, &key, NULL, g->entries );
+}
+
+/* entry_ref counts a new slot against src, creating the entry if needed.
+   Returns the entry. */
+
+static fd_slow_ip_guard_entry_t *
+entry_ref( fd_slow_ip_guard_t * g,
+           ulong                src ) {
+  fd_slow_ip_guard_key_t     key = entry_key( g, src );
+  fd_slow_ip_guard_entry_t * e   = fd_slow_ip_guard_map_ele_query( g->map, &key, NULL, g->entries );
+  if( !e ) {
+    e      = fd_slow_ip_guard_entry_pool_ele_acquire( g->entries );
+    e->key = key;
+    e->cnt = 0U;
+    fd_slow_ip_guard_ip_fifo_join( fd_slow_ip_guard_ip_fifo_new( e->hs ) );
+    fd_slow_ip_guard_map_ele_insert( g->map, e, g->entries );
+  }
+  e->cnt++;
+  return e;
+}
+
+/* entry_unref undoes entry_ref, freeing the entry with its last slot. */
+
+static void
+entry_unref( fd_slow_ip_guard_t *       g,
+             fd_slow_ip_guard_entry_t * e ) {
+  if( --e->cnt ) return;
+  fd_slow_ip_guard_map_ele_remove_fast( g->map, e, g->entries );
+  fd_slow_ip_guard_entry_pool_ele_release( g->entries, e );
+}
+
 /* Core Operations ****************************************************/
 
 int
@@ -315,127 +140,51 @@ fd_slow_ip_guard_evict_victim( fd_slow_ip_guard_t const * g,
                                int                        verified,
                                long                       now,
                                uint *                     out_victim_idx ) {
-  if( out_victim_idx ) *out_victim_idx = IDX_NULL;
-  if( FD_UNLIKELY( !g ) ) return FD_SLOW_IP_GUARD_ERR_INVAL;
+  fd_slow_ip_guard_slot_t const * slots = g->slots;
+  *out_victim_idx = IDX_NULL;
 
-  fd_slow_ip_guard_slot_t  const * slots      = guard_slots_const( g );
-  fd_slow_ip_guard_entry_t const * ip_entries = guard_ip_entries_const( g );
-  uint                     const * ip_buckets = guard_ip_buckets_const( g );
-
-  /* Per-IPv4 cap allows same-IP self-eviction only */
-  uint ip_e_idx = table_find( g, ip_entries, ip_buckets, ip4, 0U );
-  if( ip_e_idx != IDX_NULL && ip_entries[ ip_e_idx ].hs_cnt >= g->max_hs_per_ip ) {
-    uint victim = ip_entries[ ip_e_idx ].hs_head;
-    FD_DCHECK_CRIT( victim < g->max_hs && slots[ victim ].active, "corrupt per-IP FIFO head" );
-
-    /* Unverified Initial cannot evict a verified handshake */
-    if( !verified && slots[ victim ].verified ) {
-      return FD_SLOW_IP_GUARD_ERR_IP_LIMIT;
-    }
-    if( age_at_least( now, slots[ victim ].birthtime, g->per_ip_evict_min_age_ns ) ) {
-      if( out_victim_idx ) *out_victim_idx = victim;
-      return FD_SLOW_IP_GUARD_EVICT_SAME_IP;
-    }
-    return FD_SLOW_IP_GUARD_ERR_IP_LIMIT;
+  /* An IP at its cap can only replace its own oldest slot */
+  fd_slow_ip_guard_entry_t const * ip = entry_query( g, ip4 );
+  if( ip && ip->cnt >= g->cfg.max_hs_per_ip ) {
+    ulong victim = fd_slow_ip_guard_ip_fifo_idx_peek_head( ip->hs, slots );
+    if( !verified && slots[ victim ].verified ) return FD_SLOW_IP_GUARD_ERR_IP_LIMIT;
+    if( !age_at_least( now, slots[ victim ].birth_ts, g->cfg.per_ip_evict_min_age_ns ) ) return FD_SLOW_IP_GUARD_ERR_IP_LIMIT;
+    *out_victim_idx = (uint)victim;
+    return FD_SLOW_IP_GUARD_EVICT_SAME_IP;
   }
 
-  /* Per-/24 subnet cap */
-  if( g->max_hs_per_slash24 > 0U ) {
-    fd_slow_ip_guard_entry_t const * s24_entries = guard_s24_entries_const( g );
-    uint                     const * s24_buckets = guard_s24_buckets_const( g );
-    uint s24_key   = fd_slow_ip4_slash24( ip4 );
-    uint s24_e_idx = table_find( g, s24_entries, s24_buckets, s24_key, 1U );
-    if( s24_e_idx != IDX_NULL && s24_entries[ s24_e_idx ].hs_cnt >= g->max_hs_per_slash24 ) {
-      return FD_SLOW_IP_GUARD_ERR_SUBNET_LIMIT;
-    }
-  }
+  if( fd_slow_ip_guard_slash24_cnt( g, ip4 ) >= g->cfg.max_hs_per_slash24 ) return FD_SLOW_IP_GUARD_ERR_SUBNET_LIMIT;
+  if( FD_LIKELY( fd_slow_ip_guard_slot_pool_free( g->slots ) ) ) return FD_SLOW_IP_GUARD_OK;
 
-  if( FD_LIKELY( g->active_cnt < g->max_hs ) ) {
-    return FD_SLOW_IP_GUARD_OK;
-  }
-
-  /* Global pool full: evict unverified slots before verified ones */
-  if( g->unverified_head != IDX_NULL ) {
-    uint victim = g->unverified_head;
-    if( verified || age_at_least( now, slots[ victim ].birthtime, g->unverified_ttl_ns ) ) {
-      if( out_victim_idx ) *out_victim_idx = victim;
+  /* Table full.  A verified Initial replaces the oldest unverified slot
+     at any age, else the oldest verified slot past its TTL.  An
+     unverified Initial only replaces an unverified slot past its TTL. */
+  long const min_age[ 2 ] = { verified ? 0L : g->cfg.unverified_ttl_ns, g->cfg.hs_ttl_ns };
+  for( int v=0; v<=!!verified; v++ ) {
+    if( fd_slow_ip_guard_fifo_is_empty( &g->fifo[ v ], slots ) ) continue;
+    ulong victim = fd_slow_ip_guard_fifo_idx_peek_head( &g->fifo[ v ], slots );
+    if( age_at_least( now, slots[ victim ].fifo_ts, min_age[ v ] ) ) {
+      *out_victim_idx = (uint)victim;
       return FD_SLOW_IP_GUARD_EVICT_GLOBAL;
     }
   }
-
-  /* Verified slots are only evicted by verified Initials past hs_ttl_ns */
-  if( verified && g->verified_head != IDX_NULL ) {
-    uint victim = g->verified_head;
-    if( age_at_least( now, slots[ victim ].verified_ts, g->hs_ttl_ns ) ) {
-      if( out_victim_idx ) *out_victim_idx = victim;
-      return FD_SLOW_IP_GUARD_EVICT_GLOBAL;
-    }
-  }
-
   return FD_SLOW_IP_GUARD_ERR_POOL_FULL;
 }
 
 int
 fd_slow_ip_guard_release( fd_slow_ip_guard_t * g,
                           uint                 hs_idx ) {
-  if( FD_UNLIKELY( !g ) )                  return FD_SLOW_IP_GUARD_ERR_INVAL;
-  if( FD_UNLIKELY( hs_idx >= g->max_hs ) ) return FD_SLOW_IP_GUARD_ERR_INVAL;
+  if( FD_UNLIKELY( hs_idx >= g->cfg.max_hs || !g->slots[ hs_idx ].active ) ) return FD_SLOW_IP_GUARD_ERR_INVAL;
 
-  fd_slow_ip_guard_slot_t * slots = guard_slots( g );
-  fd_slow_ip_guard_slot_t * s     = &slots[ hs_idx ];
-  if( FD_UNLIKELY( !s->active ) ) return FD_SLOW_IP_GUARD_ERR_INVAL;
+  fd_slow_ip_guard_slot_t *  s  = &g->slots[ hs_idx ];
+  fd_slow_ip_guard_entry_t * ip = &g->entries[ s->ip_entry ];
+  fd_slow_ip_guard_ip_fifo_ele_remove( ip->hs, s, g->slots );
+  entry_unref( g, ip );
+  entry_unref( g, &g->entries[ s->s24_entry ] );
 
-  fd_slow_ip_guard_entry_t * ip_entries = guard_ip_entries( g );
-  uint *                     ip_buckets = guard_ip_buckets( g );
-  uint                       ip_e_idx   = s->ip_entry_idx;
-  fd_slow_ip_guard_entry_t * ip_e       = &ip_entries[ ip_e_idx ];
-
-  if( s->ip_prev != IDX_NULL ) slots[ s->ip_prev ].ip_next = s->ip_next;
-  else                         ip_e->hs_head               = s->ip_next;
-  if( s->ip_next != IDX_NULL ) slots[ s->ip_next ].ip_prev = s->ip_prev;
-  else                         ip_e->hs_tail               = s->ip_prev;
-  ip_e->hs_cnt--;
-  if( ip_e->hs_cnt == 0U ) {
-    table_remove_entry( ip_entries, ip_buckets, &g->ip_free_head, &g->ip_used_cnt, ip_e_idx );
-  }
-
-  if( s->s24_entry_idx != IDX_NULL ) {
-    fd_slow_ip_guard_entry_t * s24_entries = guard_s24_entries( g );
-    uint *                     s24_buckets = guard_s24_buckets( g );
-    uint                       s24_e_idx   = s->s24_entry_idx;
-    fd_slow_ip_guard_entry_t * s24_e       = &s24_entries[ s24_e_idx ];
-
-    if( s->s24_prev != IDX_NULL ) slots[ s->s24_prev ].s24_next = s->s24_next;
-    else                          s24_e->hs_head                = s->s24_next;
-    if( s->s24_next != IDX_NULL ) slots[ s->s24_next ].s24_prev = s->s24_prev;
-    else                          s24_e->hs_tail                = s->s24_prev;
-    s24_e->hs_cnt--;
-    if( s24_e->hs_cnt == 0U ) {
-      table_remove_entry( s24_entries, s24_buckets, &g->s24_free_head, &g->s24_used_cnt, s24_e_idx );
-    }
-  }
-
-  if( s->verified ) {
-    glob_unlink( slots, &g->verified_head, &g->verified_tail, &g->verified_cnt, hs_idx );
-  } else {
-    glob_unlink( slots, &g->unverified_head, &g->unverified_tail, &g->unverified_cnt, hs_idx );
-  }
-
-  s->ip4           = 0U;
-  s->ip_entry_idx  = IDX_NULL;
-  s->s24_entry_idx = IDX_NULL;
-  s->ip_prev       = IDX_NULL;
-  s->ip_next       = IDX_NULL;
-  s->s24_prev      = IDX_NULL;
-  s->s24_next      = IDX_NULL;
-  s->birthtime     = 0L;
-  s->verified_ts   = 0L;
-  s->active        = 0U;
-  s->verified      = 0U;
-  s->free_next     = g->free_head;
-  g->free_head     = hs_idx;
-  g->active_cnt--;
-
+  fd_slow_ip_guard_fifo_ele_remove( &g->fifo[ s->verified ], s, g->slots );
+  s->active = 0;
+  fd_slow_ip_guard_slot_pool_ele_release( g->slots, s );
   return FD_SLOW_IP_GUARD_OK;
 }
 
@@ -446,83 +195,26 @@ fd_slow_ip_guard_admit( fd_slow_ip_guard_t * g,
                         long                 now,
                         uint *               out_hs_idx,
                         uint *               out_evicted_idx ) {
-  if( out_hs_idx      ) *out_hs_idx      = IDX_NULL;
-  if( out_evicted_idx ) *out_evicted_idx = IDX_NULL;
-  if( FD_UNLIKELY( !g || !out_hs_idx ) ) {
-    return FD_SLOW_IP_GUARD_ERR_INVAL;
-  }
+  *out_hs_idx = IDX_NULL;
+  uint victim;
+  int  rc = fd_slow_ip_guard_evict_victim( g, ip4, verified, now, &victim );
+  if( out_evicted_idx ) *out_evicted_idx = victim;
+  if( rc < 0 ) return rc;
+  if( victim != IDX_NULL ) fd_slow_ip_guard_release( g, victim );
 
-  uint victim = IDX_NULL;
-  int  rc     = fd_slow_ip_guard_evict_victim( g, ip4, verified, now, &victim );
-  if( rc < 0 ) {
-    return rc;
-  }
+  fd_slow_ip_guard_slot_t *  s   = fd_slow_ip_guard_slot_pool_ele_acquire( g->slots );
+  fd_slow_ip_guard_entry_t * ip  = entry_ref( g, ip4 );
+  fd_slow_ip_guard_entry_t * s24 = entry_ref( g, fd_slow_ip_guard_s24_src( ip4 ) );
+  s->ip_entry  = (uint)( ip  - g->entries );
+  s->s24_entry = (uint)( s24 - g->entries );
+  s->birth_ts  = now;
+  s->fifo_ts   = now;
+  s->active    = 1;
+  s->verified  = !!verified;
+  fd_slow_ip_guard_ip_fifo_ele_push_tail( ip->hs, s, g->slots );
+  fd_slow_ip_guard_fifo_ele_push_tail( &g->fifo[ s->verified ], s, g->slots );
 
-  if( rc == FD_SLOW_IP_GUARD_EVICT_SAME_IP || rc == FD_SLOW_IP_GUARD_EVICT_GLOBAL ) {
-    FD_CHECK_CRIT( fd_slow_ip_guard_release( g, victim ) == FD_SLOW_IP_GUARD_OK,
-                   "ip_guard failed to evict selected victim" );
-    if( out_evicted_idx ) *out_evicted_idx = victim;
-  }
-
-  uint hs_idx = g->free_head;
-  FD_CHECK_CRIT( hs_idx != IDX_NULL, "ip_guard slot free list unexpectedly empty" );
-
-  fd_slow_ip_guard_slot_t * slots = guard_slots( g );
-  fd_slow_ip_guard_slot_t * s     = &slots[ hs_idx ];
-  g->free_head = s->free_next;
-
-  fd_slow_ip_guard_entry_t * ip_entries = guard_ip_entries( g );
-  uint *                     ip_buckets = guard_ip_buckets( g );
-  uint ip_e_idx = table_find_or_insert( g, ip_entries, ip_buckets,
-                                        &g->ip_free_head, &g->ip_used_cnt,
-                                        ip4, 0U );
-  fd_slow_ip_guard_entry_t * ip_e = &ip_entries[ ip_e_idx ];
-
-  s->ip4          = ip4;
-  s->ip_entry_idx = ip_e_idx;
-  s->ip_prev      = ip_e->hs_tail;
-  s->ip_next      = IDX_NULL;
-  if( ip_e->hs_tail != IDX_NULL ) slots[ ip_e->hs_tail ].ip_next = hs_idx;
-  else                            ip_e->hs_head                  = hs_idx;
-  ip_e->hs_tail = hs_idx;
-  ip_e->hs_cnt++;
-
-  if( g->max_hs_per_slash24 > 0U ) {
-    fd_slow_ip_guard_entry_t * s24_entries = guard_s24_entries( g );
-    uint *                     s24_buckets = guard_s24_buckets( g );
-    uint s24_key   = fd_slow_ip4_slash24( ip4 );
-    uint s24_e_idx = table_find_or_insert( g, s24_entries, s24_buckets,
-                                           &g->s24_free_head, &g->s24_used_cnt,
-                                           s24_key, 1U );
-    fd_slow_ip_guard_entry_t * s24_e = &s24_entries[ s24_e_idx ];
-
-    s->s24_entry_idx = s24_e_idx;
-    s->s24_prev      = s24_e->hs_tail;
-    s->s24_next      = IDX_NULL;
-    if( s24_e->hs_tail != IDX_NULL ) slots[ s24_e->hs_tail ].s24_next = hs_idx;
-    else                             s24_e->hs_head                   = hs_idx;
-    s24_e->hs_tail = hs_idx;
-    s24_e->hs_cnt++;
-  } else {
-    s->s24_entry_idx = IDX_NULL;
-    s->s24_prev      = IDX_NULL;
-    s->s24_next      = IDX_NULL;
-  }
-
-  s->free_next   = IDX_NULL;
-  s->birthtime   = now;
-  s->verified_ts = verified ? now : 0L;
-  s->active      = 1U;
-  s->verified    = verified ? 1U : 0U;
-
-  if( s->verified ) {
-    glob_push_tail( slots, &g->verified_head, &g->verified_tail, &g->verified_cnt, hs_idx );
-  } else {
-    glob_push_tail( slots, &g->unverified_head, &g->unverified_tail, &g->unverified_cnt, hs_idx );
-  }
-
-  g->active_cnt++;
-  *out_hs_idx = hs_idx;
+  *out_hs_idx = (uint)( s - g->slots );
   return FD_SLOW_IP_GUARD_OK;
 }
 
@@ -530,18 +222,14 @@ int
 fd_slow_ip_guard_mark_verified( fd_slow_ip_guard_t * g,
                                 uint                 hs_idx,
                                 long                 now ) {
-  if( FD_UNLIKELY( !g ) )                  return FD_SLOW_IP_GUARD_ERR_INVAL;
-  if( FD_UNLIKELY( hs_idx >= g->max_hs ) ) return FD_SLOW_IP_GUARD_ERR_INVAL;
+  if( FD_UNLIKELY( hs_idx >= g->cfg.max_hs || !g->slots[ hs_idx ].active ) ) return FD_SLOW_IP_GUARD_ERR_INVAL;
+  fd_slow_ip_guard_slot_t * s = &g->slots[ hs_idx ];
+  if( s->verified ) return FD_SLOW_IP_GUARD_OK;
 
-  fd_slow_ip_guard_slot_t * slots = guard_slots( g );
-  fd_slow_ip_guard_slot_t * s     = &slots[ hs_idx ];
-  if( FD_UNLIKELY( !s->active ) ) return FD_SLOW_IP_GUARD_ERR_INVAL;
-  if( s->verified )               return FD_SLOW_IP_GUARD_OK;
-
-  glob_unlink   ( slots, &g->unverified_head, &g->unverified_tail, &g->unverified_cnt, hs_idx );
-  s->verified    = 1U;
-  s->verified_ts = now;
-  glob_push_tail( slots, &g->verified_head,   &g->verified_tail,   &g->verified_cnt,   hs_idx );
+  fd_slow_ip_guard_fifo_ele_remove   ( &g->fifo[ 0 ], s, g->slots );
+  fd_slow_ip_guard_fifo_ele_push_tail( &g->fifo[ 1 ], s, g->slots );
+  s->verified = 1;
+  s->fifo_ts  = now;
   return FD_SLOW_IP_GUARD_OK;
 }
 
@@ -550,174 +238,84 @@ fd_slow_ip_guard_mark_verified( fd_slow_ip_guard_t * g,
 uint
 fd_slow_ip_guard_ip_cnt( fd_slow_ip_guard_t const * g,
                          uint                       ip4 ) {
-  if( FD_UNLIKELY( !g ) ) return 0U;
-  fd_slow_ip_guard_entry_t const * entries = guard_ip_entries_const( g );
-  uint                     const * buckets = guard_ip_buckets_const( g );
-  uint idx = table_find( g, entries, buckets, ip4, 0U );
-  return idx != IDX_NULL ? entries[ idx ].hs_cnt : 0U;
+  fd_slow_ip_guard_entry_t const * e = entry_query( g, ip4 );
+  return e ? e->cnt : 0U;
 }
 
 uint
 fd_slow_ip_guard_slash24_cnt( fd_slow_ip_guard_t const * g,
                               uint                       ip4 ) {
-  if( FD_UNLIKELY( !g || g->max_hs_per_slash24 == 0U ) ) return 0U;
-  fd_slow_ip_guard_entry_t const * entries = guard_s24_entries_const( g );
-  uint                     const * buckets = guard_s24_buckets_const( g );
-  uint idx = table_find( g, entries, buckets, fd_slow_ip4_slash24( ip4 ), 1U );
-  return idx != IDX_NULL ? entries[ idx ].hs_cnt : 0U;
+  fd_slow_ip_guard_entry_t const * e = entry_query( g, fd_slow_ip_guard_s24_src( ip4 ) );
+  return e ? e->cnt : 0U;
 }
 
-/* Full structural invariant verifier *********************************/
+#define TEST(c) do {                                                           \
+    if( FD_UNLIKELY( !(c) ) ) { FD_LOG_WARNING(( "FAIL: %s", #c )); return -1; } \
+  } while(0)
+
+/* verify_entry checks the slots counted by the entry at idx. */
 
 static int
-verify_table( fd_slow_ip_guard_t const *       g,
-              fd_slow_ip_guard_slot_t const *  slots,
-              fd_slow_ip_guard_entry_t const * entries,
-              uint const *                     buckets,
-              uint                             free_head,
-              uint                             used_cnt,
-              uint                             cap_per_entry,
-              uint                             domain,
-              int                              is_s24 ) {
-  uint free_cnt = 0U;
-  uint idx      = free_head;
-  while( idx != IDX_NULL ) {
-    if( idx >= g->max_hs || free_cnt >= g->max_hs ) return 100;
-    if( entries[ idx ].hs_cnt != 0U )               return 101;
-    idx = entries[ idx ].free_next;
-    free_cnt++;
-  }
-  if( free_cnt + used_cnt != g->max_hs ) return 102;
+verify_entry( fd_slow_ip_guard_t const * g,
+              ulong                      idx ) {
+  fd_slow_ip_guard_slot_t  const * slots = g->slots;
+  fd_slow_ip_guard_entry_t const * e     = &g->entries[ idx ];
 
-  uint seen_entries = 0U;
-  uint seen_slots   = 0U;
-
-  for( uint b=0U; b<g->chain_cnt; b++ ) {
-    uint prev  = IDX_NULL;
-    uint e_idx = buckets[ b ];
-    while( e_idx != IDX_NULL ) {
-      if( e_idx >= g->max_hs || seen_entries >= g->max_hs ) return 103;
-      fd_slow_ip_guard_entry_t const * e = &entries[ e_idx ];
-      if( e->bucket != b )                                  return 104;
-      if( e->chain_prev != prev )                           return 105;
-      if( hash_bucket( g, e->key, domain ) != b )           return 106;
-      if( e->hs_cnt == 0U || e->hs_cnt > cap_per_entry )    return 107;
-
-      for( uint k = buckets[ b ]; k != e_idx; k = entries[ k ].chain_next ) {
-        if( entries[ k ].key == e->key ) return 108;
-      }
-
-      uint sprev = IDX_NULL;
-      uint sidx  = e->hs_head;
-      uint scnt  = 0U;
-      while( sidx != IDX_NULL ) {
-        if( sidx >= g->max_hs || scnt >= e->hs_cnt ) return 109;
-        fd_slow_ip_guard_slot_t const * s = &slots[ sidx ];
-        if( !s->active )                             return 110;
-        if( is_s24 ) {
-          if( s->s24_entry_idx != e_idx )            return 111;
-          if( fd_slow_ip4_slash24( s->ip4 ) != e->key ) return 112;
-          if( s->s24_prev != sprev )                 return 113;
-          sprev = sidx;
-          sidx  = s->s24_next;
-        } else {
-          if( s->ip_entry_idx != e_idx )             return 114;
-          if( s->ip4 != e->key )                     return 115;
-          if( s->ip_prev != sprev )                  return 116;
-          sprev = sidx;
-          sidx  = s->ip_next;
-        }
-        scnt++;
-      }
-      if( scnt != e->hs_cnt || sprev != e->hs_tail ) return 117;
-
-      seen_slots += scnt;
-      seen_entries++;
-      prev  = e_idx;
-      e_idx = e->chain_next;
-    }
+  TEST( entry_query( g, e->key.src )==e );
+  if( e->key.src>>32 ) { /* /24 */
+    ulong cnt = 0UL;
+    for( ulong i=0UL; i<g->cfg.max_hs; i++ ) cnt += slots[ i ].active && slots[ i ].s24_entry==idx;
+    TEST( cnt && cnt==e->cnt && cnt<=g->cfg.max_hs_per_slash24 );
+    return 0;
   }
 
-  if( seen_entries != used_cnt )            return 118;
-  if( is_s24 && g->max_hs_per_slash24 == 0U ) {
-    if( seen_slots != 0U )                  return 119;
-  } else {
-    if( seen_slots != g->active_cnt )       return 120;
+  ulong cnt = 0UL;
+  TEST( !fd_slow_ip_guard_ip_fifo_verify( e->hs, g->cfg.max_hs, slots ) );
+  for( fd_slow_ip_guard_ip_fifo_iter_t iter = fd_slow_ip_guard_ip_fifo_iter_fwd_init( e->hs, slots );
+       !fd_slow_ip_guard_ip_fifo_iter_done( iter, e->hs, slots );
+       iter = fd_slow_ip_guard_ip_fifo_iter_fwd_next( iter, e->hs, slots ) ) {
+    fd_slow_ip_guard_slot_t const * s = fd_slow_ip_guard_ip_fifo_iter_ele_const( iter, e->hs, slots );
+    TEST( s->active && s->ip_entry==idx );
+    TEST( entry_query( g, fd_slow_ip_guard_s24_src( (uint)e->key.src ) )==&g->entries[ s->s24_entry ] );
+    cnt++;
   }
+  TEST( cnt && cnt==e->cnt && cnt<=g->cfg.max_hs_per_ip );
   return 0;
 }
 
 int
 fd_slow_ip_guard_verify( fd_slow_ip_guard_t const * g ) {
-  if( !g )                                                   return 1;
-  if( g->max_hs == 0U || g->active_cnt > g->max_hs )         return 2;
-  if( g->unverified_cnt + g->verified_cnt != g->active_cnt ) return 3;
-  if( !fd_ulong_is_pow2( g->chain_cnt ) )                    return 4;
+  TEST( g );
+  fd_slow_ip_guard_slot_t const * slots = g->slots;
 
-  fd_slow_ip_guard_slot_t const * slots = guard_slots_const( g );
-
-  uint free_cnt = 0U;
-  uint idx      = g->free_head;
-  while( idx != IDX_NULL ) {
-    if( idx >= g->max_hs || free_cnt >= g->max_hs ) return 10;
-    if( slots[ idx ].active )                       return 11;
-    idx = slots[ idx ].free_next;
-    free_cnt++;
-  }
-  if( free_cnt + g->active_cnt != g->max_hs ) return 12;
-
-  uint scan_active = 0U;
-  uint scan_ver    = 0U;
-  uint scan_unver  = 0U;
-  for( uint i=0U; i<g->max_hs; i++ ) {
-    if( slots[ i ].active ) {
-      scan_active++;
-      if( slots[ i ].verified ) scan_ver++;
-      else                      scan_unver++;
+  ulong fifo_cnt = 0UL;
+  for( ulong v=0UL; v<2UL; v++ ) {
+    fd_slow_ip_guard_fifo_t const * fifo = &g->fifo[ v ];
+    TEST( !fd_slow_ip_guard_fifo_verify( fifo, g->cfg.max_hs, slots ) );
+    for( fd_slow_ip_guard_fifo_iter_t iter = fd_slow_ip_guard_fifo_iter_fwd_init( fifo, slots );
+         !fd_slow_ip_guard_fifo_iter_done( iter, fifo, slots );
+         iter = fd_slow_ip_guard_fifo_iter_fwd_next( iter, fifo, slots ) ) {
+      fd_slow_ip_guard_slot_t const * s = fd_slow_ip_guard_fifo_iter_ele_const( iter, fifo, slots );
+      TEST( s->active && s->verified==v );
+      fifo_cnt++;
     }
   }
-  if( scan_active != g->active_cnt || scan_ver != g->verified_cnt || scan_unver != g->unverified_cnt ) {
-    return 13;
+  TEST( fifo_cnt==fd_slow_ip_guard_slot_pool_used( slots ) );
+
+  TEST( !fd_slow_ip_guard_map_verify( g->map, entry_max( g->cfg.max_hs ), g->entries ) );
+  ulong entry_cnt    = 0UL;
+  ulong ref_cnt[ 2 ] = {0}; /* slots counted by IP entries, by /24 entries */
+  for( fd_slow_ip_guard_map_iter_t iter = fd_slow_ip_guard_map_iter_init( g->map, g->entries );
+       !fd_slow_ip_guard_map_iter_done( iter, g->map, g->entries );
+       iter = fd_slow_ip_guard_map_iter_next( iter, g->map, g->entries ) ) {
+    ulong idx = fd_slow_ip_guard_map_iter_idx( iter, g->map, g->entries );
+    TEST( !verify_entry( g, idx ) );
+    ref_cnt[ g->entries[ idx ].key.src>>32 ] += g->entries[ idx ].cnt;
+    entry_cnt++;
   }
-
-  uint prev = IDX_NULL;
-  uint cur  = g->unverified_head;
-  uint cnt  = 0U;
-  while( cur != IDX_NULL ) {
-    if( cur >= g->max_hs || cnt >= g->unverified_cnt ) return 20;
-    if( !slots[ cur ].active || slots[ cur ].verified ) return 21;
-    if( slots[ cur ].glob_prev != prev )                return 22;
-    prev = cur;
-    cur  = slots[ cur ].glob_next;
-    cnt++;
-  }
-  if( cnt != g->unverified_cnt || prev != g->unverified_tail ) return 23;
-
-  prev = IDX_NULL;
-  cur  = g->verified_head;
-  cnt  = 0U;
-  while( cur != IDX_NULL ) {
-    if( cur >= g->max_hs || cnt >= g->verified_cnt )     return 30;
-    if( !slots[ cur ].active || !slots[ cur ].verified ) return 31;
-    if( slots[ cur ].glob_prev != prev )                 return 32;
-    prev = cur;
-    cur  = slots[ cur ].glob_next;
-    cnt++;
-  }
-  if( cnt != g->verified_cnt || prev != g->verified_tail ) return 33;
-
-  int rc = verify_table( g, slots,
-                         guard_ip_entries_const( g ), guard_ip_buckets_const( g ),
-                         g->ip_free_head, g->ip_used_cnt,
-                         g->max_hs_per_ip, 0U, 0 );
-  if( rc ) return rc;
-
-  uint s24_cap = g->max_hs_per_slash24 ? g->max_hs_per_slash24 : g->max_hs;
-  rc = verify_table( g, slots,
-                     guard_s24_entries_const( g ), guard_s24_buckets_const( g ),
-                     g->s24_free_head, g->s24_used_cnt,
-                     s24_cap, 1U, 1 );
-  if( rc ) return rc + 200;
-
+  TEST( ref_cnt[ 0 ]==fifo_cnt && ref_cnt[ 1 ]==fifo_cnt );
+  TEST( fd_slow_ip_guard_entry_pool_used( g->entries )==entry_cnt );
   return 0;
 }
+
+#undef TEST

@@ -1,60 +1,52 @@
 #include "fd_wheel.h"
 #include "../../util/log/fd_log.h"
 
-fd_wheel_t *
-fd_wheel_new( fd_wheel_t *       wheel,
-              fd_wheel_timer_t * pool,
-              long               now ) {
-  for( ulong i=0UL; i<FD_WHEEL_LEVEL_CNT; i++ ) {
-    for( ulong j=0UL; j<FD_WHEEL_BUCKET_CNT; j++ ) {
-      wheel->map[ i ][ j ] = FD_WHEEL_IDX_NULL;
-    }
-    for( ulong w=0UL; w<FD_WHEEL_BITMAP_WORDS; w++ ) {
-      wheel->non_empty[ i ][ w ] = 0UL;
-    }
-  }
-  long aligned        = (long)fd_ulong_align_dn( (ulong)now, (ulong)FD_WHEEL_BUCKET( 0 ) );
-  wheel->pool         = pool;
-  wheel->base         = aligned;
-  wheel->insert_base  = aligned;
-  wheel->drain_target = LONG_MIN;
-  wheel->timer_cnt    = 0UL;
+/* sweep_reset rewinds the drain cursor for a sweep up to target, or
+   idles it if target is LONG_MIN. */
+
+static inline void
+sweep_reset( fd_wheel_t * wheel,
+             long         target ) {
+  wheel->drain_target = target;
   wheel->drain_lvl    = 0U;
   wheel->drain_step   = 0U;
   wheel->drain_next   = FD_WHEEL_IDX_NULL;
-  wheel->drain_in_bkt = 0U;
-  return wheel;
 }
 
-void *
-fd_wheel_delete( fd_wheel_t * wheel ) {
-  wheel->pool         = NULL;
-  wheel->base         = LONG_MAX;
-  wheel->insert_base  = LONG_MAX;
-  wheel->drain_target = LONG_MIN;
-  wheel->timer_cnt    = 0UL;
-  wheel->drain_lvl    = 0U;
-  wheel->drain_step   = 0U;
-  wheel->drain_next   = FD_WHEEL_IDX_NULL;
-  wheel->drain_in_bkt = 0U;
-  return wheel;
+void
+fd_wheel_init( fd_wheel_t *       wheel,
+               fd_wheel_timer_t * pool,
+               long               now ) {
+  for( ulong i=0UL; i<FD_WHEEL_LEVEL_CNT; i++ ) {
+    for( ulong j=0UL; j<FD_WHEEL_BUCKET_CNT; j++ ) wheel->map[ i ][ j ] = FD_WHEEL_IDX_NULL;
+  }
+  fd_memset( wheel->non_empty, 0, sizeof(wheel->non_empty) );
+  long aligned       = (long)fd_ulong_align_dn( (ulong)now, (ulong)FD_WHEEL_BUCKET( 0 ) );
+  wheel->pool        = pool;
+  wheel->base        = aligned;
+  wheel->insert_base = aligned;
+  wheel->timer_cnt   = 0UL;
+  sweep_reset( wheel, LONG_MIN );
+}
+
+void
+fd_wheel_fini( fd_wheel_t * wheel ) {
+  wheel->pool = NULL;
 }
 
 /* wheel_level picks the finest level whose bucket ring spans deadline
-   from base without wrapping, adjusting up one level on bucket borrow. */
+   from base without wrapping.  If a level spans deadline, all coarser
+   levels do too, so this is the number of levels that don't. */
 
 static inline uint
 wheel_level( long base,
              long deadline ) {
-  ulong d   = (ulong)deadline - (ulong)base;
-  uint  lvl = (uint)fd_ulong_find_msb( (d >> (FD_WHEEL_LG_GRANULE + FD_WHEEL_LG_BUCKET_CNT - FD_WHEEL_LG_STEP)) | 1UL )
-              / (uint)FD_WHEEL_LG_STEP;
-  lvl = fd_uint_min( lvl, FD_WHEEL_LEVEL_CNT - 1U );
-  ulong shift  = (ulong)FD_WHEEL_SHIFT( lvl );
-  ulong base_b = (ulong)base     >> shift;
-  ulong dead_b = (ulong)deadline >> shift;
-  lvl += (uint)( lvl < FD_WHEEL_LEVEL_CNT - 1U && (dead_b - base_b) >= (ulong)FD_WHEEL_BUCKET_CNT );
-  return lvl;
+  uint level = 0U;
+  for( uint i=0U; i<FD_WHEEL_LEVEL_CNT-1U; i++ ) {
+    ulong dist = ((ulong)deadline >> FD_WHEEL_SHIFT( i )) - ((ulong)base >> FD_WHEEL_SHIFT( i ));
+    level += (uint)( dist >= (ulong)FD_WHEEL_BUCKET_CNT );
+  }
+  return level;
 }
 
 void
@@ -65,23 +57,14 @@ fd_wheel_insert( fd_wheel_t *       wheel,
   FD_CHECK_CRIT( idx_ul < (ulong)FD_WHEEL_IDX_NULL, "timer index out of range" );
   uint               idx    = (uint)idx_ul;
 
-  long base = wheel->insert_base;
-  if( FD_UNLIKELY( timer->deadline < base ) ) {
-    timer->deadline = base;
-  }
-  ulong top_bucket = (ulong)FD_WHEEL_BUCKET( FD_WHEEL_LEVEL_CNT - 1 );
-  ulong top_base   = (ulong)base & ~(top_bucket - 1UL);
-  ulong max_dead_u = top_base + (ulong)FD_WHEEL_RANGE( FD_WHEEL_LEVEL_CNT - 1 ) - 1UL;
-  if( FD_UNLIKELY( max_dead_u < top_base || max_dead_u > (ulong)LONG_MAX ) ) {
-    max_dead_u = (ulong)LONG_MAX;
-  }
-  if( FD_UNLIKELY( (ulong)timer->deadline > max_dead_u ) ) {
-    timer->deadline = (long)max_dead_u;
-  }
+  long  base    = wheel->insert_base;
+  uint  top     = FD_WHEEL_LEVEL_CNT - 1U;
+  ulong top_end = (((ulong)base >> FD_WHEEL_SHIFT( top )) + FD_WHEEL_BUCKET_CNT) << FD_WHEEL_SHIFT( top );
+  long  max     = (long)fd_ulong_min( top_end - 1UL, (ulong)LONG_MAX );
+  timer->deadline = fd_long_min( fd_long_max( timer->deadline, base ), max );
 
   uint level = wheel_level( base, timer->deadline );
   uint slot  = FD_WHEEL_SLOT( level, timer->deadline );
-  FD_DCHECK_CRIT( level < FD_WHEEL_LEVEL_CNT, "unreachable" );
 
   timer->level = level & 0x3U;
   timer->prev  = FD_WHEEL_IDX_NULL;
@@ -102,8 +85,7 @@ fd_wheel_remove( fd_wheel_t *       wheel,
 
   uint level = (uint)timer->level;
   uint slot  = FD_WHEEL_SLOT( level, timer->deadline );
-  FD_CHECK_CRIT( level < FD_WHEEL_LEVEL_CNT, "corruption detected" );
-  FD_CHECK_CRIT( wheel->timer_cnt > 0UL,     "corruption detected" );
+  FD_CHECK_CRIT( wheel->timer_cnt > 0UL, "corruption detected" );
 
   uint prev = timer->prev;
   uint next = timer->next;
@@ -125,9 +107,7 @@ fd_wheel_remove( fd_wheel_t *       wheel,
     pool[ next ].prev = prev & FD_WHEEL_IDX_NULL;
   }
 
-  if( FD_UNLIKELY( wheel->drain_in_bkt && idx == wheel->drain_next ) ) {
-    wheel->drain_next = next;
-  }
+  if( FD_UNLIKELY( idx == wheel->drain_next ) ) wheel->drain_next = next;
 
   timer->prev = FD_WHEEL_IDX_NULL;
   timer->next = FD_WHEEL_IDX_NULL;
@@ -135,177 +115,95 @@ fd_wheel_remove( fd_wheel_t *       wheel,
   return timer;
 }
 
+/* find_bucket scans the bucket ring of lvl for a non-empty bucket at
+   offsets [off,cnt) from bucket start.  Returns the first such offset,
+   or a value >=cnt if there is none. */
+
+static inline uint
+find_bucket( fd_wheel_t const * wheel,
+             uint               lvl,
+             ulong              start,
+             uint               off,
+             uint               cnt ) {
+  while( off < cnt ) {
+    uint  slot = (uint)( start + off ) & (FD_WHEEL_BUCKET_CNT - 1U);
+    ulong bits = wheel->non_empty[ lvl ][ slot >> 6 ] >> (slot & 63U);
+    if( bits ) return off + (uint)fd_ulong_find_lsb( bits );
+    off += 64U - (slot & 63U);
+  }
+  return off;
+}
+
 long
 fd_wheel_next_deadline( fd_wheel_t const * wheel ) {
   if( FD_UNLIKELY( !wheel->timer_cnt ) ) return LONG_MAX;
 
-  long best = LONG_MAX;
-  long base = wheel->base;
-
+  ulong best = (ulong)LONG_MAX;
   for( uint lvl=0U; lvl<FD_WHEEL_LEVEL_CNT; lvl++ ) {
-    ulong bucket     = (ulong)FD_WHEEL_BUCKET( lvl );
-    ulong u_cur      = (ulong)base & ~(bucket - 1UL);
-    uint  start_slot = (uint)((u_cur >> FD_WHEEL_SHIFT( lvl )) & (FD_WHEEL_BUCKET_CNT - 1U));
-    uint  w0         = start_slot >> 6;
-    uint  b0         = start_slot & 63U;
+    ulong start = (ulong)wheel->base >> FD_WHEEL_SHIFT( lvl );
+    uint  off   = find_bucket( wheel, lvl, start, 0U, FD_WHEEL_BUCKET_CNT );
+    if( off < FD_WHEEL_BUCKET_CNT ) best = fd_ulong_min( best, (start + off + 1UL) << FD_WHEEL_SHIFT( lvl ) );
+  }
 
-    uint found_slot = UINT_MAX;
+  /* An unfinished sweep may still have expired timers to return */
+  if( FD_UNLIKELY( wheel->base < wheel->insert_base ) ) best = fd_ulong_min( best, (ulong)wheel->insert_base );
+  return (long)best;
+}
 
-    ulong m = wheel->non_empty[ lvl ][ w0 ] & (~0UL << b0);
-    if( m ) {
-      found_slot = (w0 << 6) | (uint)fd_ulong_find_lsb( m );
-    } else {
-      for( uint k=1U; k<FD_WHEEL_BITMAP_WORDS; k++ ) {
-        uint  w  = (w0 + k) & (FD_WHEEL_BITMAP_WORDS - 1U);
-        ulong mw = wheel->non_empty[ lvl ][ w ];
-        if( mw ) {
-          found_slot = (w << 6) | (uint)fd_ulong_find_lsb( mw );
-          break;
-        }
-      }
-      if( found_slot == UINT_MAX && b0 > 0U ) {
-        ulong ml = wheel->non_empty[ lvl ][ w0 ] & ((1UL << b0) - 1UL);
-        if( ml ) {
-          found_slot = (w0 << 6) | (uint)fd_ulong_find_lsb( ml );
-        }
-      }
+/* sweep_next_bucket points drain_next at the first timer of the next
+   non-empty bucket that ends by drain_target.  Returns 0 if all such
+   buckets were swept, 1 otherwise. */
+
+static int
+sweep_next_bucket( fd_wheel_t * wheel ) {
+  for( ; wheel->drain_lvl<FD_WHEEL_LEVEL_CNT; wheel->drain_lvl++, wheel->drain_step=0U ) {
+    uint  lvl   = wheel->drain_lvl;
+    ulong start = (ulong)wheel->base         >> FD_WHEEL_SHIFT( lvl );
+    ulong end   = (ulong)wheel->drain_target >> FD_WHEEL_SHIFT( lvl );
+    uint  cnt   = (uint)fd_ulong_min( end - start, FD_WHEEL_BUCKET_CNT );
+    uint  off   = find_bucket( wheel, lvl, start, wheel->drain_step, cnt );
+    if( off < cnt ) {
+      wheel->drain_next = wheel->map[ lvl ][ (start + off) & (FD_WHEEL_BUCKET_CNT - 1U) ];
+      wheel->drain_step = off + 1U;
+      return 1;
     }
-
-    if( found_slot == UINT_MAX ) continue;
-
-    uint  offset = (found_slot - start_slot) & (FD_WHEEL_BUCKET_CNT - 1U);
-    ulong span   = ((ulong)offset + 1UL) << FD_WHEEL_SHIFT( lvl );
-    ulong cand_u = u_cur + span;
-    long  cand   = (cand_u < u_cur || cand_u > (ulong)LONG_MAX) ? LONG_MAX : (long)cand_u;
-    if( cand < best ) best = cand;
   }
-
-  if( FD_UNLIKELY( base < wheel->insert_base && best > wheel->insert_base ) ) {
-    best = wheel->insert_base;
-  }
-
-  return best;
+  return 0;
 }
 
 fd_wheel_timer_t *
 fd_wheel_pop_expired( fd_wheel_t * wheel,
                       long         now ) {
-  long aligned_now = (long)fd_ulong_align_dn( (ulong)now, (ulong)FD_WHEEL_BUCKET( 0 ) );
+  now = (long)fd_ulong_align_dn( (ulong)now, (ulong)FD_WHEEL_BUCKET( 0 ) );
 
-  for(;;) {
-    if( FD_UNLIKELY( !wheel->timer_cnt ) ) {
-      if( aligned_now > wheel->base )        wheel->base        = aligned_now;
-      if( aligned_now > wheel->insert_base ) wheel->insert_base = aligned_now;
-      wheel->drain_target = LONG_MIN;
-      wheel->drain_lvl    = 0U;
-      wheel->drain_step   = 0U;
-      wheel->drain_next   = FD_WHEEL_IDX_NULL;
-      wheel->drain_in_bkt = 0U;
-      return NULL;
+  while( wheel->timer_cnt ) {
+    if( wheel->drain_target == LONG_MIN || FD_UNLIKELY( now < wheel->drain_target ) ) {
+      if( now <= wheel->base ) return NULL;
+      sweep_reset( wheel, now );
     }
+    wheel->insert_base = fd_long_max( wheel->insert_base, now );
 
-    if( wheel->drain_target == LONG_MIN || FD_UNLIKELY( aligned_now < wheel->drain_target ) ) {
-      if( FD_UNLIKELY( aligned_now <= wheel->base ) ) return NULL;
-      wheel->drain_target = aligned_now;
-      if( aligned_now > wheel->insert_base ) wheel->insert_base = aligned_now;
-      wheel->drain_lvl    = 0U;
-      wheel->drain_step   = 0U;
-      wheel->drain_next   = FD_WHEEL_IDX_NULL;
-      wheel->drain_in_bkt = 0U;
-    } else if( aligned_now > wheel->insert_base ) {
-      wheel->insert_base = aligned_now;
-    }
-
-    long target = wheel->drain_target;
-    long base   = wheel->base;
-
-    while( wheel->drain_lvl < FD_WHEEL_LEVEL_CNT ) {
-      uint  lvl    = wheel->drain_lvl;
-      ulong bucket = (ulong)FD_WHEEL_BUCKET( lvl );
-      ulong u_cur  = (ulong)base & ~(bucket - 1UL);
-      ulong rel    = (ulong)target - u_cur;
-      if( rel < bucket ) {
-        wheel->drain_lvl++;
-        wheel->drain_step   = 0U;
-        wheel->drain_in_bkt = 0U;
+    while( wheel->drain_next != FD_WHEEL_IDX_NULL || sweep_next_bucket( wheel ) ) {
+      fd_wheel_timer_t * timer = &wheel->pool[ wheel->drain_next ];
+      /* Timers inserted during the sweep can share a bucket with expired ones */
+      if( FD_UNLIKELY( timer->deadline >= wheel->drain_target ) ) {
+        wheel->drain_next = timer->next;
         continue;
       }
-
-      ulong steps = rel >> FD_WHEEL_SHIFT( lvl );
-      uint  cnt   = steps >= (ulong)FD_WHEEL_BUCKET_CNT ? FD_WHEEL_BUCKET_CNT : (uint)steps;
-      uint  start = (uint)((u_cur >> FD_WHEEL_SHIFT( lvl )) & (FD_WHEEL_BUCKET_CNT - 1U));
-
-      while( wheel->drain_step < cnt ) {
-        uint slot = (start + wheel->drain_step) & (FD_WHEEL_BUCKET_CNT - 1U);
-
-        if( !wheel->drain_in_bkt ) {
-          uint  w    = slot >> 6;
-          uint  b    = slot & 63U;
-          uint  rem  = cnt - wheel->drain_step;
-          uint  span = 64U - b;
-          if( rem < span ) span = rem;
-          ulong mask = (~0UL >> (64U - span)) << b;
-          ulong bits = wheel->non_empty[ lvl ][ w ] & mask;
-          if( !bits ) {
-            wheel->drain_step += span;
-            continue;
-          }
-          uint hit_bit       = (uint)fd_ulong_find_lsb( bits );
-          wheel->drain_step += hit_bit - b;
-          slot               = (w << 6) | hit_bit;
-          wheel->drain_next  = wheel->map[ lvl ][ slot ];
-          wheel->drain_in_bkt = 1U;
-        }
-
-        while( wheel->drain_next != FD_WHEEL_IDX_NULL ) {
-          uint               idx   = wheel->drain_next;
-          fd_wheel_timer_t * timer = &wheel->pool[ idx ];
-          wheel->drain_next        = timer->next;
-
-          if( FD_UNLIKELY( timer->deadline >= target ) ) continue;
-
-          uint prev = timer->prev;
-          uint next = timer->next;
-          if( prev != FD_WHEEL_IDX_NULL ) {
-            wheel->pool[ prev ].next = next;
-          } else {
-            wheel->map[ lvl ][ slot ] = next;
-            if( next == FD_WHEEL_IDX_NULL ) {
-              wheel->non_empty[ lvl ][ slot >> 6 ] &= ~(1UL << (slot & 63U));
-            }
-          }
-          if( next != FD_WHEEL_IDX_NULL ) {
-            wheel->pool[ next ].prev = prev & FD_WHEEL_IDX_NULL;
-          }
-          timer->prev = FD_WHEEL_IDX_NULL;
-          timer->next = FD_WHEEL_IDX_NULL;
-          wheel->timer_cnt--;
-          if( wheel->timer_cnt == 0UL ) {
-            if( aligned_now > wheel->base ) wheel->base = aligned_now;
-            wheel->drain_target = LONG_MIN;
-            wheel->drain_lvl    = 0U;
-            wheel->drain_step   = 0U;
-            wheel->drain_next   = FD_WHEEL_IDX_NULL;
-            wheel->drain_in_bkt = 0U;
-          }
-          return timer;
-        }
-
-        wheel->drain_in_bkt = 0U;
-        wheel->drain_step++;
+      fd_wheel_remove( wheel, timer ); /* also advances drain_next */
+      if( !wheel->timer_cnt ) {
+        wheel->base = fd_long_max( wheel->base, now );
+        sweep_reset( wheel, LONG_MIN );
       }
-
-      wheel->drain_lvl++;
-      wheel->drain_step   = 0U;
-      wheel->drain_in_bkt = 0U;
+      return timer;
     }
 
-    wheel->base         = target;
-    wheel->drain_target = LONG_MIN;
-    wheel->drain_lvl    = 0U;
-    wheel->drain_step   = 0U;
-    wheel->drain_next   = FD_WHEEL_IDX_NULL;
-    wheel->drain_in_bkt = 0U;
-    if( aligned_now <= wheel->base ) return NULL;
+    wheel->base = wheel->drain_target;
+    sweep_reset( wheel, LONG_MIN );
   }
+
+  wheel->base        = fd_long_max( wheel->base,        now );
+  wheel->insert_base = fd_long_max( wheel->insert_base, now );
+  sweep_reset( wheel, LONG_MIN );
+  return NULL;
 }

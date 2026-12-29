@@ -9,12 +9,10 @@
    packets cannot shift the replay window. */
 
 #include "fd_slow_base.h"
-#include "../../util/bits/fd_bits.h"
 
 #define FD_SLOW_ACK_WIN_WORDS  (4UL)
 #define FD_SLOW_ACK_WIN_BITS   (256UL)
-#define FD_SLOW_ACK_PN_NONE    (ULONG_MAX)
-#define FD_SLOW_ACK_PN_MAX     ((1UL << 62) - 1UL)
+#define FD_SLOW_ACK_RANGE_MAX  (128U)  /* most ranges the window can hold */
 #define FD_SLOW_ACK_RANGE_DEF  (16U)
 
 #define FD_SLOW_ACK_NONE       (0U)
@@ -22,7 +20,7 @@
 #define FD_SLOW_ACK_IMMEDIATE  (2U)
 
 struct fd_slow_ack {
-  ulong largest_rx_pn;                  /* highest authenticated PN, or FD_SLOW_ACK_PN_NONE */
+  ulong largest_rx_pn;                  /* highest authenticated PN, or FD_SLOW_PN_NONE */
   ulong mask[ FD_SLOW_ACK_WIN_WORDS ];  /* bit k marks largest_rx_pn minus k as received */
   long  largest_rx_ts;                  /* receive timestamp of largest_rx_pn in ns */
   long  ack_deadline;                   /* delayed-ACK deadline in ns, or LONG_MAX */
@@ -42,7 +40,7 @@ FD_PROTOTYPES_BEGIN
 
 static inline fd_slow_ack_t *
 fd_slow_ack_init( fd_slow_ack_t * ack ) {
-  ack->largest_rx_pn     = FD_SLOW_ACK_PN_NONE;
+  ack->largest_rx_pn     = FD_SLOW_PN_NONE;
   ack->mask[ 0 ]         = 0UL;
   ack->mask[ 1 ]         = 0UL;
   ack->mask[ 2 ]         = 0UL;
@@ -61,9 +59,9 @@ fd_slow_ack_init( fd_slow_ack_t * ack ) {
 FD_FN_PURE static inline int
 fd_slow_ack_is_dup( fd_slow_ack_t const * ack,
                     ulong                 pn ) {
-  if( FD_UNLIKELY( pn > FD_SLOW_ACK_PN_MAX ) ) return 1;
+  if( FD_UNLIKELY( pn > FD_SLOW_PN_MAX ) ) return 1;
   ulong hi = ack->largest_rx_pn;
-  if( FD_UNLIKELY( hi == FD_SLOW_ACK_PN_NONE ) ) return 0;
+  if( FD_UNLIKELY( hi == FD_SLOW_PN_NONE ) ) return 0;
   if( pn > hi ) return 0;
   ulong delta = hi - pn;
   if( FD_UNLIKELY( delta >= FD_SLOW_ACK_WIN_BITS ) ) return 1;

@@ -54,7 +54,7 @@ typedef struct {
   struct mmsghdr tx_msgs[IO_VEC_CNT];
   struct iovec   rx_iovecs[IO_VEC_CNT];
   struct iovec   tx_iovecs[IO_VEC_CNT];
-  uchar          rx_bufs[IO_VEC_CNT][ 2048UL + FD_SLOW_BUF_PAD ];
+  uchar          rx_bufs[IO_VEC_CNT][ 2048UL ];
   uchar          tx_bufs[IO_VEC_CNT][2048];
 
   ulong tx_idx;
@@ -417,10 +417,9 @@ unprivileged_init( fd_topo_t const *      topo,
     stream_buf_reset( ctx );
 
     for( ulong i = 0; i < IO_VEC_CNT; i++ ) {
-      /* leave space for padding */
       ctx->rx_iovecs[i] = (struct iovec) {
         .iov_base = ctx->rx_bufs[i],
-        .iov_len  = sizeof(ctx->rx_bufs[i]) - FD_SLOW_BUF_PAD
+        .iov_len  = sizeof(ctx->rx_bufs[i])
       };
       ctx->rx_msgs[i] = (struct mmsghdr) {
         .msg_hdr = {
