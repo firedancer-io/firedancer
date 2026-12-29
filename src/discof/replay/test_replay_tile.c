@@ -5920,6 +5920,36 @@ test_wfs_shred_version_deferral( void ) {
   FD_LOG_NOTICE(( "pass: test_wfs_shred_version_deferral" ));
 }
 
+/* A leader bank is the one bank not taken by an OK FEC, so taking it
+   while draining could starve the redelivery replay asked for, which
+   would then DROP silently.  Becoming leader leaves drain, and the next
+   DROP enters it again and asks again, once. */
+
+static void
+test_drain_rotor_fecs_leader_bank( fd_wksp_t * wksp ) {
+  static fd_replay_tile_t ctx[ 1 ];
+  fd_hash_t root_id = { .ul = { 0xBEEFUL } };
+  fd_hash_t id1     = { .ul = { 201UL } };
+  setup_ag_leader_ctx( ctx, wksp, &root_id, &id1 );
+  ulong out_idx = ctx->replay_out->idx;
+
+  ctx->drain_rotor_fecs = 1;                        /* a redelivery is in flight */
+  FD_TEST( try_become_leader( ctx, test_stem, FD_METRICS_SAMPLE_REASON_LEADER_START, 0UL ) );
+  FD_TEST( ctx->is_leader && ctx->leader_bank && !ctx->drain_rotor_fecs );
+
+  ulong     seq1       = test_stem_seqs[ out_idx ];
+  fd_hash_t parent_bid = { .ul = { 0xF00DUL } };    /* not held: DROP */
+  fd_hash_t mr1        = { .ul = { 301UL } };
+  fd_hash_t mr2        = { .ul = { 302UL } };
+  FD_TEST( !deliver_rotor_fec( ctx, 7UL, 0U, 6UL, &parent_bid, &mr1, 0, 0 ) );
+  FD_TEST( ctx->drain_rotor_fecs && test_stem_seqs[ out_idx ]==seq1+1UL );
+  check_missing_fec( ctx, seq1, ctx->notified_root_slot, &ctx->notified_root );
+  FD_TEST( !deliver_rotor_fec( ctx, 8UL, 0U, 7UL, &parent_bid, &mr2, 0, 0 ) ); /* draining again: no second ask */
+  FD_TEST( ctx->drain_rotor_fecs && test_stem_seqs[ out_idx ]==seq1+1UL );
+
+  FD_LOG_NOTICE(( "pass: test_drain_rotor_fecs_leader_bank" ));
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -5974,6 +6004,7 @@ main( int     argc,
   test_drain_rotor_fecs( wksp );                    fd_wksp_reset( wksp, 42U );
   test_drain_rotor_fecs_skip_wait_reentry( wksp );  fd_wksp_reset( wksp, 42U );
   test_drain_rotor_fecs_root_moved( wksp );         fd_wksp_reset( wksp, 42U );
+  test_drain_rotor_fecs_leader_bank( wksp );        fd_wksp_reset( wksp, 42U );
   test_process_rotor_fec_skip_replayed( wksp );     fd_wksp_reset( wksp, 42U );
   test_process_rotor_fec_update_parent_prefix( wksp ); fd_wksp_reset( wksp, 42U );
   test_process_rotor_fec_optimistic_bank( wksp, 0 ); fd_wksp_reset( wksp, 42U );

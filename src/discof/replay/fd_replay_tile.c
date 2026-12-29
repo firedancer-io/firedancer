@@ -1692,6 +1692,13 @@ prepare_leader_bank( fd_replay_tile_t *        ctx,
     FD_LOG_CRIT(( "invariant violation: bank is NULL for slot %lu", slot ));
   }
 
+  /* The only bank not taken by an OK FEC, which would have ended a
+     drain.  While draining it may be the bank the redelivery replay
+     asked for needs: that FEC then evicts its own parent for room and
+     DROPs silently, and nothing asks again.  Leave drain so the next
+     DROP sends another REPLAY_SIG_MISSING_FEC. */
+  ctx->drain_rotor_fecs = 0;
+
   /* pin the cost tracker for the duration of the leader slot */
   fd_cost_tracker_store_pin( fd_bank_cost_tracker( ctx->leader_bank ), ctx->leader_bank->cost_tracker_fork_id );
 
