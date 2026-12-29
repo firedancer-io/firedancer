@@ -11,14 +11,8 @@ main( int     argc,
   fd_memset( v5->inflation_rewards_collector.uc, 0x33, 32UL );
   fd_memset( v5->block_revenue_collector.uc,     0x44, 32UL );
   fd_memset( v5->bls_pubkey_compressed,          0x55, FD_BLS_PUBKEY_COMPRESSED_SZ );
-  v5->inflation_rewards_commission_bps_len        = 2;
-  v5->inflation_rewards_commission_bps_epochs[ 0 ] = 5UL;
-  v5->inflation_rewards_commission_bps[ 0 ]        = 1234;
-  v5->inflation_rewards_commission_bps_epochs[ 1 ] = 12UL;
-  v5->inflation_rewards_commission_bps[ 1 ]        = 4321;
-  v5->block_revenue_commission_bps_len            = 1;
-  v5->block_revenue_commission_bps_epochs[ 0 ]     = 5UL;
-  v5->block_revenue_commission_bps[ 0 ]            = 5678;
+  v5->inflation_rewards_commission_bps            = 4321;
+  v5->block_revenue_commission_bps                = 5678;
   v5->pending_delegator_rewards                   = 999UL;
   v5->accumulated_lamports_len                    = 2U;
   v5->accumulated_lamports[ 0 ]                   = (fd_vote_epoch_credits_t){ .epoch=ULONG_MAX, .credits=ULONG_MAX, .prev_credits=ULONG_MAX };
@@ -35,14 +29,6 @@ main( int     argc,
   FD_TEST( fd_vote_epoch_credits_is_alpenglow_marker( (fd_vote_epoch_credits_t const *)&out->epoch_credits[ 0 ] ) );
   FD_TEST( out->epoch_credits[ 1 ].epoch==8UL && out->epoch_credits[ 1 ].credits==50UL );
   FD_TEST( out->slot==4242UL && out->timestamp==1700000000L );
-
-
-  v5->block_revenue_commission_bps_len = 0;
-  FD_TEST( fd_ssmanifest_vote_stakes_from_v5( out, v5 )==-1 );
-  v5->block_revenue_commission_bps_len = 1;
-  v5->inflation_rewards_commission_bps_len = (uint)( FD_VOTE_STATE_V5_COMMISSION_MAX+1UL );
-  FD_TEST( fd_ssmanifest_vote_stakes_from_v5( out, v5 )==-1 );
-  v5->inflation_rewards_commission_bps_len = 2;
 
   v5->accumulated_lamports_len = (uint)FD_VOTE_STATE_V5_ACCUMULATED_LAMPORTS_MAX+1U;
   FD_TEST( fd_ssmanifest_vote_stakes_from_v5( out, v5 )==-1 );

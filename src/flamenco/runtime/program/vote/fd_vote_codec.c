@@ -430,21 +430,6 @@ FD_STATIC_ASSERT( V5_OFF( inflation_rewards_collector      )==WIRE_OFF_V4_INFLAT
 FD_STATIC_ASSERT( V5_OFF( block_revenue_collector          )==WIRE_OFF_V4_BLOCK_REVENUE_COLLECTOR,      v5_layout );
 FD_STATIC_ASSERT( sizeof(fd_vote_state_v5_authorized_voter_t)==WIRE_AUTH_VOTER_SZ,                      v5_layout );
 
-static void
-v5_commission_load( uchar const *                   data,
-                    uint                            kind,
-                    fd_vote_state_v5_commission_t * out ) {
-  int   block      = kind==fd_commission_kind_enum_block_revenue;
-  ulong len_off    = block ? V5_OFF( block_revenue_commission_bps_len    ) : V5_OFF( inflation_rewards_commission_bps_len    );
-  ulong epochs_off = block ? V5_OFF( block_revenue_commission_bps_epochs ) : V5_OFF( inflation_rewards_commission_bps_epochs );
-  ulong bps_off    = block ? V5_OFF( block_revenue_commission_bps        ) : V5_OFF( inflation_rewards_commission_bps        );
-  out->len = FD_LOAD( uint, data+len_off );
-  for( ulong i=0UL; i<FD_VOTE_STATE_V5_COMMISSION_MAX; i++ ) {
-    out->epoch[ i ] = FD_LOAD( ulong,  data+epochs_off+i*sizeof(ulong)  );
-    out->bps  [ i ] = FD_LOAD( ushort, data+bps_off   +i*sizeof(ushort) );
-  }
-}
-
 /**********************************************************************/
 /* Vote account state -- direct field accessors                       */
 /* These read fields directly from raw bincode-encoded vote account   */
@@ -479,10 +464,7 @@ fd_vote_account_commission_bps( uchar const * data,
       return 0;
     case fd_vote_state_versioned_enum_v5: {
       CHECK( data_sz==FD_VOTE_STATE_V5_SZ );
-      fd_vote_state_v5_commission_t c;
-      v5_commission_load( data, fd_commission_kind_enum_inflation_rewards, &c );
-      CHECK( fd_vote_state_v5_commission_is_valid( &c ) );
-      *out = fd_vote_state_v5_commission_latest( &c );
+      *out = FD_LOAD( ushort, data+V5_OFF( inflation_rewards_commission_bps ) );
       if( !commission_rate_in_basis_points ) *out = (ushort)( (*out/100U)*100U );
       return 0;
     }
@@ -518,10 +500,7 @@ fd_vote_account_block_revenue_commission_bps( uchar const * data,
       return 0;
     case fd_vote_state_versioned_enum_v5: {
       CHECK( data_sz==FD_VOTE_STATE_V5_SZ );
-      fd_vote_state_v5_commission_t c;
-      v5_commission_load( data, fd_commission_kind_enum_block_revenue, &c );
-      CHECK( fd_vote_state_v5_commission_is_valid( &c ) );
-      *out = fd_vote_state_v5_commission_latest( &c );
+      *out = FD_LOAD( ushort, data+V5_OFF( block_revenue_commission_bps ) );
       return 0;
     }
     case fd_vote_state_versioned_enum_v4:
@@ -696,12 +675,10 @@ seek_authorized_voters( uchar const *  data,
 
     case fd_vote_state_versioned_enum_v5: {
       CHECK( data_sz==FD_VOTE_STATE_V5_SZ );
-      ulong cnt = FD_LOAD( uint, data+V5_OFF( authorized_voters_len ) );
-      CHECK( cnt<=MAX_AUTHORIZED_VOTERS );
       *out_discriminant = discriminant;
-      *out_ptr          = data+V5_OFF( authorized_voters );
-      *out_remaining    = data_sz-V5_OFF( authorized_voters );
-      *out_cnt          = cnt;
+      *out_ptr          = data+V5_OFF( authorized_voter );
+      *out_remaining    = data_sz-V5_OFF( authorized_voter );
+      *out_cnt          = 1UL;
       return 0;
     }
 
@@ -777,6 +754,11 @@ fd_vote_account_authorized_voter( uchar const * data,
   ulong         remaining;
   ulong         cnt;
   CHECK( !seek_authorized_voters( data, data_sz, &discriminant, &ptr, &remaining, &cnt ) );
+
+  if( discriminant==fd_vote_state_versioned_enum_v5 ) {
+    fd_memcpy( out, ptr+8UL, 32UL );
+    return 0;
+  }
 
   /* Take the last entry whose epoch is at or before the requested one. */
   int found = 0;
@@ -860,27 +842,11 @@ fd_vote_account_is_valid_v5( uchar const * data,
   };
   if( FD_UNLIKELY( !fd_validator_location_is_valid( &location ) ) ) return 0;
 
-  fd_vote_state_v5_commission_t commission;
-  v5_commission_load( data, fd_commission_kind_enum_inflation_rewards, &commission );
-  if( FD_UNLIKELY( !fd_vote_state_v5_commission_is_valid( &commission ) ) ) return 0;
-  v5_commission_load( data, fd_commission_kind_enum_block_revenue, &commission );
-  if( FD_UNLIKELY( !fd_vote_state_v5_commission_is_valid( &commission ) ) ) return 0;
-
-  ulong         av_len = FD_LOAD( uint, data+V5_OFF( authorized_voters_len ) );
-  uchar const * av     = data+V5_OFF( authorized_voters );
-  if( FD_UNLIKELY( av_len>MAX_AUTHORIZED_VOTERS ) ) return 0;
-  for( ulong i=1UL; i<av_len; i++ ) {
-    if( FD_UNLIKELY( FD_LOAD( ulong, av+i*WIRE_AUTH_VOTER_SZ )<=FD_LOAD( ulong, av+(i-1UL)*WIRE_AUTH_VOTER_SZ ) ) ) return 0;
-  }
-
   ulong         ec_len = FD_LOAD( uint, data+V5_OFF( accumulated_lamports_len ) );
   uchar const * ec     = data+V5_OFF( accumulated_lamports );
   if( FD_UNLIKELY( ec_len>FD_VOTE_STATE_V5_ACCUMULATED_LAMPORTS_MAX ) ) return 0;
 
-  if( FD_UNLIKELY( FD_LOAD( ulong, data+V5_OFF( rank_epoch ) )!=ULONG_MAX || FD_LOAD( ushort, data+V5_OFF( rank ) )!=USHORT_MAX ) ) return 0;
-
-  return fd_mem_iszero( av+av_len*WIRE_AUTH_VOTER_SZ, (MAX_AUTHORIZED_VOTERS-av_len)*WIRE_AUTH_VOTER_SZ ) &&
-         fd_mem_iszero( ec+ec_len*sizeof(fd_vote_epoch_credits_t),
+  return fd_mem_iszero( ec+ec_len*sizeof(fd_vote_epoch_credits_t),
                         (FD_VOTE_STATE_V5_ACCUMULATED_LAMPORTS_MAX-ec_len)*sizeof(fd_vote_epoch_credits_t) ) &&
          fd_mem_iszero( data+FD_VOTE_STATE_V5_PAD_OFF, FD_VOTE_STATE_V5_PAD_SZ );
 }
@@ -941,12 +907,8 @@ fd_vote_state_versioned_new( fd_vote_state_versioned_t * self,
       break;
     case fd_vote_state_versioned_enum_v5:
       memset( &self->v5, 0, sizeof(fd_vote_state_v5_t) );
-      self->v5.inflation_rewards_commission_bps_len = 1;
-      self->v5.block_revenue_commission_bps_len     = 1;
-      self->v5.latest_vote                          = ULONG_MAX;
-      self->v5.root_slot                            = ULONG_MAX;
-      self->v5.rank_epoch                           = ULONG_MAX;
-      self->v5.rank                                 = USHORT_MAX;
+      self->v5.latest_vote = ULONG_MAX;
+      self->v5.root_slot   = ULONG_MAX;
       break;
     default:
       return NULL;
@@ -1111,20 +1073,12 @@ fd_vote_state_versioned_serialize( fd_vote_state_versioned_t const * self,
     }
 
     case fd_vote_state_versioned_enum_v5: {
-      fd_validator_location_t       location = self->v5.location;
-      fd_vote_state_v5_commission_t inflation_commission;
-      fd_vote_state_v5_commission_t block_commission;
-      fd_vote_state_v5_commission_get( &self->v5, fd_commission_kind_enum_inflation_rewards, &inflation_commission );
-      fd_vote_state_v5_commission_get( &self->v5, fd_commission_kind_enum_block_revenue,     &block_commission     );
+      fd_validator_location_t location = self->v5.location;
       CHECK( buf_sz>=FD_VOTE_STATE_V5_SZ );
-      CHECK( self->v5.authorized_voters_len<=MAX_AUTHORIZED_VOTERS );
       CHECK( self->v5.accumulated_lamports_len<=FD_VOTE_STATE_V5_ACCUMULATED_LAMPORTS_MAX );
       CHECK( fd_validator_location_is_valid( &location ) );
-      CHECK( fd_vote_state_v5_commission_is_valid( &inflation_commission ) );
-      CHECK( fd_vote_state_v5_commission_is_valid( &block_commission     ) );
-      CHECK( self->v5.rank_epoch==ULONG_MAX && self->v5.rank==USHORT_MAX );
-      fd_memcpy( out, &self->v5, offsetof( fd_vote_state_v5_t, _pad ) );
-      fd_memset( out+offsetof( fd_vote_state_v5_t, _pad ), 0, FD_VOTE_STATE_V5_PAD_SZ );
+      fd_memcpy( out, &self->v5, sizeof(fd_vote_state_v5_t) );
+      fd_memset( out+sizeof(fd_vote_state_v5_t), 0, FD_VOTE_STATE_V5_PAD_SZ );
       break;
     }
 

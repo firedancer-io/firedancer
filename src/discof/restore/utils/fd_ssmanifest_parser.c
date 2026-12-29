@@ -1401,15 +1401,9 @@ FD_STATIC_ASSERT( sizeof(epoch_credits_t)==sizeof(fd_vote_epoch_credits_t), v5_e
 int
 fd_ssmanifest_vote_stakes_from_v5( fd_snapshot_manifest_vote_stakes_t * out,
                                    fd_vote_state_v5_t const *           v5 ) {
-  fd_vote_state_v5_commission_t inflation_commission;
-  fd_vote_state_v5_commission_t block_commission;
-  fd_vote_state_v5_commission_get( v5, fd_commission_kind_enum_inflation_rewards, &inflation_commission );
-  fd_vote_state_v5_commission_get( v5, fd_commission_kind_enum_block_revenue,     &block_commission     );
-  if( FD_UNLIKELY( v5->accumulated_lamports_len>FD_VOTE_STATE_V5_ACCUMULATED_LAMPORTS_MAX ||
-                   !fd_vote_state_v5_commission_is_valid( &inflation_commission ) ||
-                   !fd_vote_state_v5_commission_is_valid( &block_commission ) ) ) return -1;
-  out->commission           = fd_vote_state_v5_commission_latest( &inflation_commission );
-  out->commission_block_bps = fd_vote_state_v5_commission_latest( &block_commission     );
+  if( FD_UNLIKELY( v5->accumulated_lamports_len>FD_VOTE_STATE_V5_ACCUMULATED_LAMPORTS_MAX ) ) return -1;
+  out->commission           = v5->inflation_rewards_commission_bps;
+  out->commission_block_bps = v5->block_revenue_commission_bps;
   memcpy( out->identity,             v5->node_pubkey.uc,                 32UL );
   memcpy( out->commission_inflation, v5->inflation_rewards_collector.uc, 32UL );
   memcpy( out->commission_block,     v5->block_revenue_collector.uc,     32UL );

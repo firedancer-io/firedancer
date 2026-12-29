@@ -116,7 +116,7 @@ fd_authorized_voters_get_and_update_authorized_voter( fd_vote_state_versioned_t 
     case fd_vote_state_versioned_enum_v4:
       return fd_vote_state_v4_get_and_update_authorized_voter( &self->v4, current_epoch, pubkey );
     case fd_vote_state_versioned_enum_v5:
-      return fd_vote_state_v5_get_and_update_authorized_voter( &self->v5, current_epoch, pubkey );
+      return fd_vote_state_v5_get_and_update_authorized_voter( &self->v5, pubkey );
     default:
       FD_LOG_CRIT(( "unsupported vote state versioned discriminant: %u", self->kind ));
   }

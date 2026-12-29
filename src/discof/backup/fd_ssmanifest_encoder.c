@@ -237,25 +237,18 @@ ENCODE_FN {
     PUSH_VAL( ulong, data_length );
 
     if( has_location ) {
-      ulong epoch_key = epoch_stakes_key( bank, enc->epoch_idx );
-      ulong ec_skip   = fd_ulong_sat_sub( ec_cnt, FD_VOTE_STATE_V5_ACCUMULATED_LAMPORTS_MAX );
+      ulong ec_skip = fd_ulong_sat_sub( ec_cnt, FD_VOTE_STATE_V5_ACCUMULATED_LAMPORTS_MAX );
       fd_vote_state_v5_t v5 = {
         .node_pubkey                             = ele->node_account,
         .inflation_rewards_collector             = inflation_collector,
         .block_revenue_collector                 = block_collector,
-        .inflation_rewards_commission_bps_len    = 1,
-        .block_revenue_commission_bps_len        = 1,
         .pending_delegator_rewards               = ele->pending_delegator_rewards,
         .location                                = ele->location,
-        .inflation_rewards_commission_bps_epochs = { epoch_key },
-        .inflation_rewards_commission_bps        = { ele->commission },
-        .block_revenue_commission_bps_epochs     = { epoch_key },
-        .block_revenue_commission_bps            = { ele->block_revenue_commission_bps },
+        .inflation_rewards_commission_bps        = ele->commission,
+        .block_revenue_commission_bps            = ele->block_revenue_commission_bps,
         .latest_vote                             = ULONG_MAX,
         .root_slot                               = ULONG_MAX,
-        .accumulated_lamports_len                = (uint)( ec_cnt-ec_skip ),
-        .rank_epoch                              = ULONG_MAX,
-        .rank                                    = USHORT_MAX
+        .accumulated_lamports_len                = (uint)( ec_cnt-ec_skip )
       };
       memcpy( v5.bls_pubkey_compressed, ele->bls_key, FD_BLS_PUB_COMPRESSED_SZ );
       for( ulong j=ec_skip; j<ec_cnt; j++ ) {

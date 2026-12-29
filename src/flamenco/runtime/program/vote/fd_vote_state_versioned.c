@@ -87,25 +87,6 @@ fd_vsv_get_authorized_withdrawer( fd_vote_state_versioned_t * self ) {
   }
 }
 
-static ushort
-v5_latest_commission_bps( fd_vote_state_v5_t const * v5,
-                          uint                       kind ) {
-  fd_vote_state_v5_commission_t c;
-  fd_vote_state_v5_commission_get( v5, kind, &c );
-  return fd_vote_state_v5_commission_latest( &c );
-}
-
-static void
-v5_schedule_commission( fd_vote_state_v5_t * v5,
-                        uint                 kind,
-                        ulong                current_epoch,
-                        ushort               bps ) {
-  fd_vote_state_v5_commission_t c;
-  fd_vote_state_v5_commission_get( v5, kind, &c );
-  fd_vote_state_v5_commission_schedule( &c, current_epoch+2UL, bps );
-  fd_vote_state_v5_commission_set( v5, kind, &c );
-}
-
 uchar
 fd_vsv_get_commission( fd_vote_state_versioned_t * self ) {
   switch( self->kind ) {
@@ -114,7 +95,7 @@ fd_vsv_get_commission( fd_vote_state_versioned_t * self ) {
     case fd_vote_state_versioned_enum_v4:
       return (uchar)fd_ushort_min( (ushort)UCHAR_MAX, (ushort)( self->v4.inflation_rewards_commission_bps/100 ) );
     case fd_vote_state_versioned_enum_v5:
-      return (uchar)fd_ushort_min( (ushort)UCHAR_MAX, (ushort)( v5_latest_commission_bps( &self->v5, fd_commission_kind_enum_inflation_rewards )/100 ) );
+      return (uchar)fd_ushort_min( (ushort)UCHAR_MAX, (ushort)( self->v5.inflation_rewards_commission_bps/100 ) );
     default:
       FD_LOG_CRIT(( "unsupported vote state version: %u", self->kind ));
   }
@@ -347,7 +328,6 @@ fd_vsv_set_new_authorized_voter( fd_exec_instr_ctx_t *       ctx,
           ctx,
           &self->v5,
           authorized_pubkey,
-          current_epoch,
           target_epoch,
           bls_pubkey,
           authorized_withdrawer_signer,
@@ -415,8 +395,7 @@ fd_vsv_set_inflation_rewards_collector( fd_vote_state_versioned_t * self,
 
 void
 fd_vsv_set_commission( fd_vote_state_versioned_t * self,
-                       uchar                       commission,
-                       ulong                       current_epoch ) {
+                       uchar                       commission ) {
   switch( self->kind ) {
     case fd_vote_state_versioned_enum_v3:
       self->v3.commission = commission;
@@ -425,7 +404,7 @@ fd_vsv_set_commission( fd_vote_state_versioned_t * self,
       self->v4.inflation_rewards_commission_bps = (ushort)( commission*100 );
       break;
     case fd_vote_state_versioned_enum_v5:
-      v5_schedule_commission( &self->v5, fd_commission_kind_enum_inflation_rewards, current_epoch, (ushort)( commission*100 ) );
+      self->v5.inflation_rewards_commission_bps = (ushort)( commission*100 );
       break;
     default:
       FD_LOG_CRIT(( "unsupported vote state version: %u", self->kind ));
@@ -434,14 +413,13 @@ fd_vsv_set_commission( fd_vote_state_versioned_t * self,
 
 void
 fd_vsv_set_inflation_rewards_commission_bps( fd_vote_state_versioned_t * self,
-                                             ushort                      commission_bps,
-                                             ulong                       current_epoch ) {
+                                             ushort                      commission_bps ) {
   switch( self->kind ) {
     case fd_vote_state_versioned_enum_v4:
       self->v4.inflation_rewards_commission_bps = commission_bps;
       break;
     case fd_vote_state_versioned_enum_v5:
-      v5_schedule_commission( &self->v5, fd_commission_kind_enum_inflation_rewards, current_epoch, commission_bps );
+      self->v5.inflation_rewards_commission_bps = commission_bps;
       break;
     case fd_vote_state_versioned_enum_v3:
       /* No-op for v3 */
@@ -453,14 +431,13 @@ fd_vsv_set_inflation_rewards_commission_bps( fd_vote_state_versioned_t * self,
 
 void
 fd_vsv_set_block_revenue_commission_bps( fd_vote_state_versioned_t * self,
-                                         ushort                      commission_bps,
-                                         ulong                       current_epoch ) {
+                                         ushort                      commission_bps ) {
   switch( self->kind ) {
     case fd_vote_state_versioned_enum_v4:
       self->v4.block_revenue_commission_bps = commission_bps;
       break;
     case fd_vote_state_versioned_enum_v5:
-      v5_schedule_commission( &self->v5, fd_commission_kind_enum_block_revenue, current_epoch, commission_bps );
+      self->v5.block_revenue_commission_bps = commission_bps;
       break;
     case fd_vote_state_versioned_enum_v3:
       /* No-op for v3 */
@@ -746,8 +723,7 @@ fd_vsv_has_tower_votes( fd_vote_state_versioned_t const * self ) {
 }
 
 int
-fd_vsv_try_convert_to_v5( fd_vote_state_versioned_t * self,
-                          ulong                       current_epoch ) {
+fd_vsv_try_convert_to_v5( fd_vote_state_versioned_t * self ) {
   switch( self->kind ) {
     case fd_vote_state_versioned_enum_v5:
       return FD_EXECUTOR_INSTR_SUCCESS;
@@ -756,42 +732,30 @@ fd_vsv_try_convert_to_v5( fd_vote_state_versioned_t * self,
       ulong                av_cnt  = fd_vote_authorized_voters_treap_ele_cnt( state->authorized_voters.treap );
       ulong                ec_cnt  = deq_fd_vote_epoch_credits_t_cnt( state->epoch_credits );
       ulong                ec_skip = fd_ulong_sat_sub( ec_cnt, FD_VOTE_STATE_V5_ACCUMULATED_LAMPORTS_MAX );
-      if( FD_UNLIKELY( !state->has_bls_pubkey_compressed ||
-                       av_cnt>MAX_AUTHORIZED_VOTERS ) ) {
+      if( FD_UNLIKELY( !state->has_bls_pubkey_compressed || !av_cnt ) ) {
         return FD_EXECUTOR_INSTR_ERR_INVALID_ACC_DATA;
       }
+
+      fd_vote_authorized_voters_treap_rev_iter_t av_iter = fd_vote_authorized_voters_treap_rev_iter_init( state->authorized_voters.treap, state->authorized_voters.pool );
+      fd_vote_authorized_voter_t const *         av_last = fd_vote_authorized_voters_treap_rev_iter_ele_const( av_iter, state->authorized_voters.pool );
 
       fd_vote_state_v5_t v5 = {
         .node_pubkey                                 = state->node_pubkey,
         .authorized_withdrawer                       = state->authorized_withdrawer,
         .inflation_rewards_collector                 = state->inflation_rewards_collector,
         .block_revenue_collector                     = state->block_revenue_collector,
-        .inflation_rewards_commission_bps_len        = 1,
-        .block_revenue_commission_bps_len            = 1,
         .pending_delegator_rewards                   = state->pending_delegator_rewards,
-        .inflation_rewards_commission_bps_epochs     = { current_epoch+2UL },
-        .inflation_rewards_commission_bps            = { state->inflation_rewards_commission_bps },
-        .block_revenue_commission_bps_epochs         = { current_epoch+2UL },
-        .block_revenue_commission_bps                = { state->block_revenue_commission_bps },
+        .inflation_rewards_commission_bps            = state->inflation_rewards_commission_bps,
+        .block_revenue_commission_bps                = state->block_revenue_commission_bps,
         .latest_vote                                 = deq_fd_landed_vote_t_empty( state->votes ) ? ULONG_MAX : deq_fd_landed_vote_t_peek_tail_const( state->votes )->lockout.slot,
         .root_slot                                   = state->has_root_slot ? state->root_slot : ULONG_MAX,
-        .authorized_voters_len                       = (uint)av_cnt,
+        .authorized_voter                            = { .epoch=av_last->epoch, .pubkey=av_last->pubkey },
         .accumulated_lamports_len                    = (uint)( ec_cnt-ec_skip ),
-        .last_timestamp                              = state->last_timestamp,
-        .rank_epoch                                  = ULONG_MAX,
-        .rank                                        = USHORT_MAX
+        .last_timestamp                              = state->last_timestamp
       };
       fd_memcpy( v5.bls_pubkey_compressed, state->bls_pubkey_compressed, FD_BLS_PUBKEY_COMPRESSED_SZ );
 
       ulong i = 0UL;
-      for( fd_vote_authorized_voters_treap_fwd_iter_t iter = fd_vote_authorized_voters_treap_fwd_iter_init( state->authorized_voters.treap, state->authorized_voters.pool );
-           !fd_vote_authorized_voters_treap_fwd_iter_done( iter );
-           iter = fd_vote_authorized_voters_treap_fwd_iter_next( iter, state->authorized_voters.pool ) ) {
-        fd_vote_authorized_voter_t const * voter = fd_vote_authorized_voters_treap_fwd_iter_ele_const( iter, state->authorized_voters.pool );
-        v5.authorized_voters[ i++ ] = (fd_vote_state_v5_authorized_voter_t){ .epoch=voter->epoch, .pubkey=voter->pubkey };
-      }
-
-      i = 0UL;
       for( deq_fd_vote_epoch_credits_t_iter_t iter = deq_fd_vote_epoch_credits_t_iter_init( state->epoch_credits );
            !deq_fd_vote_epoch_credits_t_iter_done( state->epoch_credits, iter );
            iter = deq_fd_vote_epoch_credits_t_iter_next( state->epoch_credits, iter ) ) {

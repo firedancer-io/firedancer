@@ -791,8 +791,13 @@ test_manifest_v5_vote_accounts( fd_svm_mini_t * mini,
         fd_memeq( chunk_buf+56UL+data_len, fd_solana_vote_program_id.uc, 32UL ) &&
         fd_vote_state_versioned_deserialize( vsv, chunk_buf+56UL, data_len ) ) {
       vsv->v4.has_bls_pubkey_compressed = 1;
+      if( !fd_vote_authorized_voters_treap_ele_cnt( vsv->v4.authorized_voters.treap ) ) {
+        fd_vote_authorized_voter_t * voter = fd_vote_authorized_voters_pool_ele_acquire( vsv->v4.authorized_voters.pool );
+        fd_memset( voter, 0, sizeof(fd_vote_authorized_voter_t) );
+        fd_vote_authorized_voters_treap_ele_insert( vsv->v4.authorized_voters.treap, voter, vsv->v4.authorized_voters.pool );
+      }
       uchar v5[ FD_VOTE_STATE_V5_SZ ];
-      FD_TEST( !fd_vsv_try_convert_to_v5( vsv, 0UL ) );
+      FD_TEST( !fd_vsv_try_convert_to_v5( vsv ) );
       vsv->v5.location = LOC_FRA;
       FD_TEST( !fd_vote_state_versioned_serialize( vsv, v5, sizeof(v5) ) );
       if( bad_len_off==ULONG_MAX ) bad_len_off = v5_sz+48UL;

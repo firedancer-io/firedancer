@@ -887,7 +887,7 @@ test_update_commission_collector_v5_state( fd_svm_mini_t * mini ) {
   build_v4_vote_state( data, node, withdrawer, vote5, node, bls_pubkey );
   static fd_vote_state_versioned_t vsv[1];
   FD_TEST( fd_vote_state_versioned_deserialize( vsv, data, sizeof(data) ) );
-  FD_TEST( !fd_vsv_try_convert_to_v5( vsv, 0UL ) );
+  FD_TEST( !fd_vsv_try_convert_to_v5( vsv ) );
   vsv->v5.location    = LOC_FRA;
   vsv->v5.latest_vote = 1234UL;
   FD_TEST( !fd_vote_state_versioned_serialize( vsv, data, sizeof(data) ) );
@@ -970,15 +970,11 @@ test_update_commission_bps_v5_state( fd_svm_mini_t * mini ) {
   build_v4_vote_state( data, node, withdrawer, vote5, node, bls_pubkey );
   static fd_vote_state_versioned_t vsv[1];
   FD_TEST( fd_vote_state_versioned_deserialize( vsv, data, sizeof(data) ) );
-  FD_TEST( !fd_vsv_try_convert_to_v5( vsv, 0UL ) );
+  FD_TEST( !fd_vsv_try_convert_to_v5( vsv ) );
   vsv->v5.location = LOC_FRA;
-  fd_vote_state_v5_commission_t block_before;
-  fd_vote_state_v5_commission_get( &vsv->v5, fd_commission_kind_enum_block_revenue, &block_before );
+  ushort block_before = vsv->v5.block_revenue_commission_bps;
   FD_TEST( !fd_vote_state_versioned_serialize( vsv, data, sizeof(data) ) );
   create_account_raw( env->mini->runtime->accdb, env->bank->accdb_fork_id, vote5, 1000000000UL, FD_VOTE_STATE_V5_SZ, data, &fd_solana_vote_program_id );
-
-  fd_sol_sysvar_clock_t clock[1];
-  FD_TEST( fd_sysvar_clock_read( env->mini->runtime->accdb, env->bank->accdb_fork_id, clock ) );
 
   uchar const instr_accts[ 2 ] = { 1, 0 };
   char        hex[ 4096 ];
@@ -990,12 +986,8 @@ test_update_commission_bps_v5_state( fd_svm_mini_t * mini ) {
 
     FD_TEST( !fd_vsv_deserialize( env->txn_out->accounts.account[ 1 ], vsv ) );
     FD_TEST( vsv->kind==fd_vote_state_versioned_enum_v5 );
-    fd_vote_state_v5_commission_t c;
-    fd_vote_state_v5_commission_get( &vsv->v5, fd_commission_kind_enum_inflation_rewards, &c );
-    FD_TEST( c.len==( clock->epoch==0UL ? 1UL : 2UL ) );
-    FD_TEST( c.epoch[ c.len-1UL ]==clock->epoch+2UL && c.bps[ c.len-1UL ]==bps[ i ] );
-    fd_vote_state_v5_commission_get( &vsv->v5, fd_commission_kind_enum_block_revenue, &c );
-    FD_TEST( fd_memeq( &c, &block_before, sizeof(c) ) );
+    FD_TEST( vsv->v5.inflation_rewards_commission_bps==bps[ i ] );
+    FD_TEST( vsv->v5.block_revenue_commission_bps==block_before );
   }
 
   #undef HEX_VOTE5
@@ -1046,7 +1038,7 @@ test_tower_votes_rejected_on_v5_state( fd_svm_mini_t * mini ) {
   static fd_vote_state_versioned_t vsv[1];
   FD_TEST( fd_vote_state_versioned_deserialize( vsv, v4_data, sizeof(v4_data) ) );
   create_account_raw( env->mini->runtime->accdb, env->bank->accdb_fork_id, vote4, 1000000000UL, 3762UL, v4_data, &fd_solana_vote_program_id );
-  FD_TEST( !fd_vsv_try_convert_to_v5( vsv, 0UL ) );
+  FD_TEST( !fd_vsv_try_convert_to_v5( vsv ) );
   vsv->v5.location = LOC_FRA;
   uchar v5_data[ FD_VOTE_STATE_V5_SZ ] = { 0 };
   FD_TEST( !fd_vote_state_versioned_serialize( vsv, v5_data, sizeof(v5_data) ) );
@@ -1081,7 +1073,6 @@ test_authorize_voter_v5_state( fd_svm_mini_t * mini ) {
   fd_pubkey_t payer[1];     fd_hex_decode( payer,     HEX_PAYER,     32 );
   fd_pubkey_t collector[1]; fd_hex_decode( collector, HEX_COLLECTOR, 32 );
   fd_pubkey_t vote5[1];     fd_memset( vote5, 0x5e, 32UL );
-  fd_pubkey_t full5[1];     fd_memset( full5, 0x5f, 32UL );
 
   uchar bls_pubkey[ FD_BLS_PUBKEY_COMPRESSED_SZ ];
   fd_memset( bls_pubkey, 0x5c, FD_BLS_PUBKEY_COMPRESSED_SZ );
@@ -1089,18 +1080,10 @@ test_authorize_voter_v5_state( fd_svm_mini_t * mini ) {
   build_v4_vote_state( data, payer, payer, collector, collector, bls_pubkey );
   static fd_vote_state_versioned_t vsv[1];
   FD_TEST( fd_vote_state_versioned_deserialize( vsv, data, sizeof(data) ) );
-  FD_TEST( !fd_vsv_try_convert_to_v5( vsv, 0UL ) );
+  FD_TEST( !fd_vsv_try_convert_to_v5( vsv ) );
   vsv->v5.location = LOC_FRA;
   FD_TEST( !fd_vote_state_versioned_serialize( vsv, data, sizeof(data) ) );
   create_account_raw( env->mini->runtime->accdb, env->bank->accdb_fork_id, vote5, 1000000000UL, FD_VOTE_STATE_V5_SZ, data, &fd_solana_vote_program_id );
-
-  for( ulong i=1UL; i<MAX_AUTHORIZED_VOTERS; i++ ) {
-    vsv->v5.authorized_voters[ i ] = (fd_vote_state_v5_authorized_voter_t){ .epoch=999UL+i, .pubkey=*payer };
-  }
-  vsv->v5.authorized_voters_len = MAX_AUTHORIZED_VOTERS;
-  uchar full_data[ FD_VOTE_STATE_V5_SZ ] = { 0 };
-  FD_TEST( !fd_vote_state_versioned_serialize( vsv, full_data, sizeof(full_data) ) );
-  create_account_raw( env->mini->runtime->accdb, env->bank->accdb_fork_id, full5, 1000000000UL, FD_VOTE_STATE_V5_SZ, full_data, &fd_solana_vote_program_id );
 
   uchar authorize_ix[ 4+32+4 ] = { 0 };
   authorize_ix[ 0 ] = 1;
@@ -1112,12 +1095,23 @@ test_authorize_voter_v5_state( fd_svm_mini_t * mini ) {
   exec_txn_hex( env, hex, 1, 0 );
   FD_TEST( !fd_vsv_deserialize( env->txn_out->accounts.account[ 1 ], vsv ) );
   FD_TEST( vsv->kind==fd_vote_state_versioned_enum_v5 );
-  FD_TEST( fd_pubkey_eq( &vsv->v5.authorized_voters[ vsv->v5.authorized_voters_len-1UL ].pubkey, collector ) );
+  fd_sol_sysvar_clock_t clock[1];
+  FD_TEST( fd_sysvar_clock_read( env->mini->runtime->accdb, env->bank->accdb_fork_id, clock ) );
+  FD_TEST( fd_pubkey_eq( &vsv->v5.authorized_voter.pubkey, collector ) );
+  FD_TEST( vsv->v5.authorized_voter.epoch==clock->leader_schedule_epoch+1UL );
 
-  build_vote_ix_hex( hex, '8', payer, full5, authorize_accts, 3, authorize_ix, (uchar)sizeof(authorize_ix) );
-  exec_txn_hex( env, hex, 0, FD_EXECUTOR_INSTR_ERR_INVALID_INSTR_DATA );
-  fd_acc_t acc = fd_accdb_read_one( env->mini->runtime->accdb, env->bank->accdb_fork_id, full5->key );
-  FD_TEST( acc.data_len==FD_VOTE_STATE_V5_SZ && !memcmp( acc.data, full_data, FD_VOTE_STATE_V5_SZ ) );
+  uchar after[ FD_VOTE_STATE_V5_SZ ];
+  fd_acc_t acc = fd_accdb_read_one( env->mini->runtime->accdb, env->bank->accdb_fork_id, vote5->key );
+  FD_TEST( acc.data_len==FD_VOTE_STATE_V5_SZ );
+  fd_memcpy( after, acc.data, FD_VOTE_STATE_V5_SZ );
+  fd_accdb_unread_one( env->mini->runtime->accdb, &acc );
+
+  memcpy( authorize_ix+4, vote5->key, 32UL );
+  build_vote_ix_hex( hex, '8', payer, vote5, authorize_accts, 3, authorize_ix, (uchar)sizeof(authorize_ix) );
+  exec_txn_hex( env, hex, 0, FD_EXECUTOR_INSTR_ERR_CUSTOM_ERR );
+  FD_TEST( env->txn_out->err.custom_err==FD_VOTE_ERR_TOO_SOON_TO_REAUTHORIZE );
+  acc = fd_accdb_read_one( env->mini->runtime->accdb, env->bank->accdb_fork_id, vote5->key );
+  FD_TEST( acc.data_len==FD_VOTE_STATE_V5_SZ && !memcmp( acc.data, after, FD_VOTE_STATE_V5_SZ ) );
   fd_accdb_unread_one( env->mini->runtime->accdb, &acc );
 
   FD_LOG_NOTICE(( "test_authorize_voter_v5_state... ok" ));
@@ -1202,16 +1196,15 @@ test_update_location_success( fd_svm_mini_t * mini ) {
   fd_acc_t acc = fd_accdb_read_one( env->mini->runtime->accdb, env->bank->accdb_fork_id, vote->key );
   FD_TEST( acc.lamports==1000000000UL );
   fd_accdb_unread_one( env->mini->runtime->accdb, &acc );
-  FD_TEST( FD_LOAD( ulong, after1+608 )==ULONG_MAX && FD_LOAD( ushort, after1+616 )==USHORT_MAX );
-  FD_TEST( fd_mem_iszero( after1+618, FD_VOTE_STATE_V5_SZ-618UL ) );
+  FD_TEST( fd_mem_iszero( after1+400, FD_VOTE_STATE_V5_SZ-400UL ) );
   FD_TEST( FD_LOAD( int, after1+132 )==LOC_FRA.x && FD_LOAD( int, after1+136 )==LOC_FRA.y && FD_LOAD( int, after1+140 )==LOC_FRA.z );
   FD_TEST( fd_memeq( after1+4,   payer->key, 32UL ) );
   FD_TEST( fd_memeq( after1+36,  payer->key, 32UL ) );
-  FD_TEST( fd_memeq( after1+240, bls,        FD_BLS_PUBKEY_COMPRESSED_SZ ) );
-  fd_sol_sysvar_clock_t clock[1];
-  FD_TEST( fd_sysvar_clock_read( env->mini->runtime->accdb, env->bank->accdb_fork_id, clock ) );
-  FD_TEST( FD_LOAD( uint, after1+152 )==1U && FD_LOAD( ulong, after1+160 )==clock->epoch+2UL && FD_LOAD( ushort, after1+192 )==10000 );
-  FD_TEST( FD_LOAD( uint, after1+156 )==1U && FD_LOAD( ulong, after1+200 )==clock->epoch+2UL && FD_LOAD( ushort, after1+232 )==10000 );
+  FD_TEST( fd_memeq( after1+152, bls,        FD_BLS_PUBKEY_COMPRESSED_SZ ) );
+  FD_TEST( FD_LOAD( ulong, after1+200 )==ULONG_MAX && FD_LOAD( ulong, after1+208 )==ULONG_MAX );
+  FD_TEST( FD_LOAD( ulong, after1+232 )==0UL && fd_memeq( after1+240, payer->key, 32UL ) );
+  FD_TEST( FD_LOAD( ushort, after1+272 )==10000 && FD_LOAD( ushort, after1+274 )==10000 );
+  FD_TEST( FD_LOAD( uint, after1+276 )==0U );
   fd_pubkey_t voter;
   FD_TEST( !fd_vote_account_authorized_voter( after1, sz1, ULONG_MAX, &voter ) && fd_pubkey_eq( &voter, payer ) );
 
@@ -1260,7 +1253,7 @@ test_update_location_errors( fd_svm_mini_t * mini ) {
   create_account_raw( env->mini->runtime->accdb, env->bank->accdb_fork_id, v4_nobls, 1000000000UL, FD_VOTE_STATE_V4_SZ, data, &fd_solana_vote_program_id );
   fd_memset( data, 0, sizeof(data) ); build_v3_vote_state( data, payer, payer, payer, 1UL, 10 );
   create_account_raw( env->mini->runtime->accdb, env->bank->accdb_fork_id, v3,       1000000000UL, FD_VOTE_STATE_V3_SZ, data, &fd_solana_vote_program_id );
-  fd_memset( data, 0, sizeof(data) ); build_v4_vote_state( data, other, payer, collector, collector, bls );
+  fd_memset( data, 0, sizeof(data) ); build_v4_vote_state( data, payer, other, collector, collector, bls );
   create_account_raw( env->mini->runtime->accdb, env->bank->accdb_fork_id, other,    1000000000UL, FD_VOTE_STATE_V4_SZ, data, &fd_solana_vote_program_id );
   fd_memset( data, 0, sizeof(data) );
   create_account_raw( env->mini->runtime->accdb, env->bank->accdb_fork_id, uninit,   1000000000UL, FD_VOTE_STATE_V4_SZ, data, &fd_solana_vote_program_id );
@@ -1293,6 +1286,9 @@ test_update_location_errors( fd_svm_mini_t * mini ) {
   send_update_location( env, 0x36, payer, sys,      &LOC_FRA,  0UL, 0, FD_EXECUTOR_INSTR_ERR_INVALID_ACC_OWNER );
   send_update_location( env, 0x37, payer, uninit,   &LOC_FRA,  0UL, 0, FD_EXECUTOR_INSTR_ERR_INVALID_ACC_DATA );
   send_update_location( env, 0x38, payer, v4_small, &LOC_FRA,  0UL, 0, FD_EXECUTOR_INSTR_ERR_INVALID_ACC_DATA );
+  send_update_location( env, 0x39, payer, v3,       &bad[ 0 ], 0UL, 0, FD_EXECUTOR_INSTR_ERR_INVALID_ACC_DATA );
+  send_update_location( env, 0x3a, payer, v4_big,   &bad[ 0 ], 0UL, 0, FD_EXECUTOR_INSTR_ERR_INVALID_ACC_DATA );
+  send_update_location( env, 0x3b, payer, uninit,   &bad[ 0 ], 0UL, 0, FD_EXECUTOR_INSTR_ERR_INVALID_ACC_DATA );
 
   uchar ix[ 16 ];
   update_location_ix( ix, &LOC_FRA );
@@ -1303,6 +1299,10 @@ test_update_location_errors( fd_svm_mini_t * mini ) {
   build_update_location_hex( hex, 0x41, payer, v4_bls, ix, 16 );
   memcpy( hex+2UL+128UL, "010004", 6UL );
   exec_txn_hex( env, hex, 0, FD_EXECUTOR_INSTR_ERR_READONLY_DATA_MODIFIED );
+
+  uchar one_acct[ 1 ] = { 1 };
+  build_vote_ix_hex( hex, 'a', payer, v4_bls, one_acct, 1, ix, 16 );
+  exec_txn_hex( env, hex, 0, FD_EXECUTOR_INSTR_ERR_MISSING_ACC );
 
   read_account( env, v4_bls, after, &after_sz );
   FD_TEST( after_sz==before_sz && fd_memeq( before, after, before_sz ) );
@@ -1345,14 +1345,14 @@ test_update_location_authority( fd_svm_mini_t * mini ) {
   fd_pubkey_t vb[1];        fd_memset( vb,    0xa2, 32UL );
   fd_pubkey_t vc[1];        fd_memset( vc,    0xa3, 32UL );
   fd_pubkey_t vd[1];        fd_memset( vd,    0xa4, 32UL );
+  fd_pubkey_t ve[1];        fd_memset( ve,    0xa5, 32UL );
   uchar bls[ FD_BLS_PUBKEY_COMPRESSED_SZ ];
   fd_memset( bls, 0x5c, FD_BLS_PUBKEY_COMPRESSED_SZ );
 
   uchar data[ FD_VOTE_STATE_V4_SZ ];
   fd_memset( data, 0, sizeof(data) ); build_v4_vote_state( data, payer, payer, collector, collector, bls );
   create_account_raw( env->mini->runtime->accdb, env->bank->accdb_fork_id, va, 1000000000UL, FD_VOTE_STATE_V4_SZ, data, &fd_solana_vote_program_id );
-  fd_memset( data, 0, sizeof(data) ); build_v4_vote_state( data, payer, payer, collector, collector, bls );
-  fd_memcpy( data+4UL, node->key, 32UL );
+  fd_memset( data, 0, sizeof(data) ); build_v4_vote_state( data, node, payer, collector, collector, bls );
   create_account_raw( env->mini->runtime->accdb, env->bank->accdb_fork_id, vb, 1000000000UL, FD_VOTE_STATE_V4_SZ, data, &fd_solana_vote_program_id );
   fd_memset( data, 0, sizeof(data) ); build_v4_vote_state( data, payer, payer, collector, collector, bls );
   add_second_voter( data, 6UL, other );
@@ -1360,28 +1360,32 @@ test_update_location_authority( fd_svm_mini_t * mini ) {
   fd_memset( data, 0, sizeof(data) ); build_v4_vote_state( data, payer, payer, collector, collector, bls );
   add_second_voter( data, 4UL, other );
   create_account_raw( env->mini->runtime->accdb, env->bank->accdb_fork_id, vd, 1000000000UL, FD_VOTE_STATE_V4_SZ, data, &fd_solana_vote_program_id );
+  fd_memset( data, 0, sizeof(data) ); build_v4_vote_state( data, payer, other, collector, collector, bls );
+  create_account_raw( env->mini->runtime->accdb, env->bank->accdb_fork_id, ve, 1000000000UL, FD_VOTE_STATE_V4_SZ, data, &fd_solana_vote_program_id );
 
   uchar out[ 8192 ]; ulong out_sz;
 
   send_update_location( env, 0x50, payer, va, &LOC_FRA, 0UL, 1, 0 );
   read_account( env, va, out, &out_sz );
-  FD_TEST( FD_LOAD( uint, out+304 )==1U && FD_LOAD( ulong, out+312 )==5UL && fd_memeq( out+320, payer->key, 32UL ) );
+  FD_TEST( FD_LOAD( ulong, out+232 )==0UL && fd_memeq( out+240, payer->key, 32UL ) );
 
   send_update_location( env, 0x51, payer, vb, &LOC_FRA, 0UL, 1, 0 );
   read_account( env, vb, out, &out_sz );
-  FD_TEST( fd_memeq( out+4, node->key, 32UL ) );
-  FD_TEST( FD_LOAD( uint, out+304 )==1U && FD_LOAD( ulong, out+312 )==5UL && fd_memeq( out+320, payer->key, 32UL ) );
+  FD_TEST( fd_memeq( out+4, node->key, 32UL ) && fd_memeq( out+36, payer->key, 32UL ) );
+  FD_TEST( FD_LOAD( ulong, out+232 )==0UL && fd_memeq( out+240, node->key, 32UL ) );
 
   send_update_location( env, 0x52, payer, vc, &LOC_FRA, 0UL, 1, 0 );
   read_account( env, vc, out, &out_sz );
-  FD_TEST( FD_LOAD( uint, out+304 )==2U );
-  FD_TEST( FD_LOAD( ulong, out+312 )==5UL && fd_memeq( out+320, payer->key, 32UL ) );
-  FD_TEST( FD_LOAD( ulong, out+352 )==6UL && fd_memeq( out+360, other->key, 32UL ) );
+  FD_TEST( FD_LOAD( ulong, out+232 )==6UL && fd_memeq( out+240, other->key, 32UL ) );
+
+  send_update_location( env, 0x53, payer, vd, &LOC_FRA, 0UL, 1, 0 );
+  read_account( env, vd, out, &out_sz );
+  FD_TEST( FD_LOAD( ulong, out+232 )==4UL && fd_memeq( out+240, other->key, 32UL ) );
 
   uchar before[ 8192 ]; ulong before_sz;
-  read_account( env, vd, before, &before_sz );
-  send_update_location( env, 0x53, payer, vd, &LOC_FRA, 0UL, 0, FD_EXECUTOR_INSTR_ERR_MISSING_REQUIRED_SIGNATURE );
-  read_account( env, vd, out, &out_sz );
+  read_account( env, ve, before, &before_sz );
+  send_update_location( env, 0x54, payer, ve, &LOC_FRA, 0UL, 0, FD_EXECUTOR_INSTR_ERR_MISSING_REQUIRED_SIGNATURE );
+  read_account( env, ve, out, &out_sz );
   FD_TEST( out_sz==before_sz && fd_memeq( before, out, before_sz ) );
 
   FD_LOG_NOTICE(( "test_update_location_authority... ok" ));
