@@ -52,15 +52,11 @@ FD_UNIT_TEST( lifecycle_and_zeroization ) {
   FD_TEST( fd_slow_ip_guard_delete( g ) == g_guard_mem );
   FD_TEST( g->sip_k0 == 0UL );
   FD_TEST( g->sip_k1 == 0UL );
-
-  FD_TEST( fd_slow_ip4_slash24( make_ip4( 192, 168, 42, 99 ) ) == make_ip4( 192, 168, 42, 0 ) );
-  FD_TEST( fd_slow_ip4_slash24( make_ip4(  10,  20, 30, 255 ) ) == make_ip4(  10,  20, 30, 0 ) );
 }
 
 FD_UNIT_TEST( single_ip4_flood_honest_ips_preserved ) {
   fd_slow_ip_guard_cfg_t cfg = fd_slow_ip_guard_cfg_default( 128U );
   cfg.max_hs_per_ip           = 4U;
-  cfg.max_hs_per_slash24      = 32U;
   cfg.per_ip_evict_min_age_ns = 100000000L; /* 100 ms */
 
   fd_slow_ip_guard_t * g = create_guard( &cfg, 0xdeadbeefcafebabeUL, 0x0123456789abcdefUL );
@@ -147,62 +143,9 @@ FD_UNIT_TEST( same_ip_fifo_self_eviction ) {
   fd_slow_ip_guard_delete( g );
 }
 
-FD_UNIT_TEST( slash24_subnet_flood ) {
-  fd_slow_ip_guard_cfg_t cfg = fd_slow_ip_guard_cfg_default( 128U );
-  cfg.max_hs_per_ip      = 4U;
-  cfg.max_hs_per_slash24 = 32U;
-
-  fd_slow_ip_guard_t * g = create_guard( &cfg, 0x1234UL, 0x5678UL );
-
-  uint bot_slots[ 32 ];
-  uint admitted = 0U;
-  uint rejected = 0U;
-  for( uint d=1U; d<=200U; d++ ) {
-    uint ip = make_ip4( 198, 51, 100, (uchar)d );
-    uint hs = 0U;
-    uint ev = 0U;
-    int rc = fd_slow_ip_guard_admit( g, ip, 1, 1000L, &hs, &ev );
-    if( rc == FD_SLOW_IP_GUARD_OK ) {
-      FD_TEST( admitted < 32U );
-      bot_slots[ admitted++ ] = hs;
-    } else {
-      FD_TEST( rc == FD_SLOW_IP_GUARD_ERR_SUBNET_LIMIT );
-      rejected++;
-    }
-  }
-  FD_TEST( admitted == 32U );
-  FD_TEST( rejected == 168U );
-  FD_TEST( fd_slow_ip_guard_slash24_cnt( g, make_ip4( 198, 51, 100, 1 ) ) == 32U );
-
-  /* Distinct /24 subnet remains unaffected */
-  for( uint d=1U; d<=10U; d++ ) {
-    uint ip = make_ip4( 203, 0, 113, (uchar)d );
-    uint hs = 0U;
-    uint ev = 0U;
-    FD_TEST( fd_slow_ip_guard_admit( g, ip, 1, 1000L, &hs, &ev ) == FD_SLOW_IP_GUARD_OK );
-  }
-  FD_TEST( fd_slow_ip_guard_active_cnt( g ) == 42U );
-
-  for( uint i=0U; i<5U; i++ ) {
-    FD_TEST( fd_slow_ip_guard_release( g, bot_slots[ i ] ) == FD_SLOW_IP_GUARD_OK );
-  }
-  for( uint d=201U; d<=205U; d++ ) {
-    uint hs = 0U;
-    uint ev = 0U;
-    FD_TEST( fd_slow_ip_guard_admit( g, make_ip4( 198, 51, 100, (uchar)d ), 1, 1000L, &hs, &ev ) == FD_SLOW_IP_GUARD_OK );
-  }
-  uint hs = 0U;
-  uint ev = 0U;
-  FD_TEST( fd_slow_ip_guard_admit( g, make_ip4( 198, 51, 100, 206 ), 1, 1000L, &hs, &ev ) == FD_SLOW_IP_GUARD_ERR_SUBNET_LIMIT );
-  FD_TEST( fd_slow_ip_guard_verify( g ) == 0 );
-
-  fd_slow_ip_guard_delete( g );
-}
-
 FD_UNIT_TEST( verified_vs_unverified_priority ) {
   fd_slow_ip_guard_cfg_t cfg = fd_slow_ip_guard_cfg_default( 16U );
   cfg.max_hs_per_ip      = 4U;
-  cfg.max_hs_per_slash24 = 0U; /* disabled */
   cfg.unverified_ttl_ns  = 500L;
   cfg.hs_ttl_ns          = 3000L;
 
@@ -248,8 +191,7 @@ FD_UNIT_TEST( verified_vs_unverified_priority ) {
 FD_UNIT_TEST( hash_collision_stress_siphash13 ) {
   uint max_hs = 1024U;
   fd_slow_ip_guard_cfg_t cfg = fd_slow_ip_guard_cfg_default( max_hs );
-  cfg.max_hs_per_ip      = 4U;
-  cfg.max_hs_per_slash24 = 0U; /* disabled */
+  cfg.max_hs_per_ip = 4U;
 
   fd_slow_ip_guard_t * g = create_guard( &cfg, 0x0f1e2d3c4b5a6978UL, 0x8796a5b4c3d2e1f0UL );
 
@@ -281,7 +223,6 @@ FD_UNIT_TEST( hash_collision_stress_siphash13 ) {
 FD_UNIT_TEST( randomized_stress_and_invariants ) {
   fd_slow_ip_guard_cfg_t cfg = fd_slow_ip_guard_cfg_default( 64U );
   cfg.max_hs_per_ip           = 4U;
-  cfg.max_hs_per_slash24      = 16U;
   cfg.per_ip_evict_min_age_ns = 50L;
   cfg.unverified_ttl_ns       = 100L;
   cfg.hs_ttl_ns               = 300L;
@@ -352,9 +293,8 @@ FD_UNIT_TEST( randomized_stress_and_invariants ) {
 
 FD_UNIT_TEST( mark_verified_monotonic_verified_ts ) {
   fd_slow_ip_guard_cfg_t cfg = fd_slow_ip_guard_cfg_default( 4U );
-  cfg.max_hs_per_ip      = 4U;
-  cfg.max_hs_per_slash24 = 0U;
-  cfg.hs_ttl_ns          = 3000L;
+  cfg.max_hs_per_ip = 4U;
+  cfg.hs_ttl_ns     = 3000L;
 
   fd_slow_ip_guard_t * g = create_guard( &cfg, 0x555UL, 0x666UL );
 

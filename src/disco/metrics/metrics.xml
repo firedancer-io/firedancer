@@ -444,7 +444,7 @@ deliberate exception with lint-allow="<rule id>")
 
 <enum name="QuicHandshakeDropReason">
     <int value="0" name="PoolFull" label="All handshake slots busy (max_concurrent_handshakes)" />
-    <int value="1" name="PeerLimit" label="Too many handshakes from one IP or /24 subnet" />
+    <int value="1" name="PeerLimit" label="Too many handshakes from one IP" />
     <int value="2" name="Evicted" label="Unfinished handshake replaced by a newer one" />
 </enum>
 

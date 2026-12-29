@@ -362,7 +362,7 @@
             },
             "fields": {
                 "pool_full":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "All handshake slots busy (max_concurrent_handshakes)" },
-                "peer_limit": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Too many handshakes from one IP or /24 subnet" },
+                "peer_limit": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Too many handshakes from one IP" },
                 "evicted":    { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Unfinished handshake replaced by a newer one" }
             }
         },
